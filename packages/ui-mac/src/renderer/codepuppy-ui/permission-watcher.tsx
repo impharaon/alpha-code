@@ -8,7 +8,8 @@
 //
 import { createEffect, createSignal, on, onCleanup, Show, type Accessor } from "solid-js"
 import { unwrap } from "solid-js/store"
-import { PermissionDialog } from "./PermissionDialog"
+import { createPermissionDecisionCommand, PermissionDialog } from "./PermissionDialog"
+import { autoApprovable } from "./permission-auto-approve"
 import { createPermissionV2Feed } from "./session-workspace/session-permission-feed"
 import type { AuthState } from "../../preload/types"
 import { subscribeAuthState } from "../auth-recovery"
@@ -24,6 +25,8 @@ export function PermissionWatcher(props: {
   directory: Accessor<string | undefined>
   projectID?: string
   directoryContext?: { server: string; origin: string }
+  /** 设置「自动批准权限」(#668);缺省 = 关。 */
+  autoApprove?: Accessor<boolean>
 }) {
   const sync = useServerSync()
   const approval = async (request: PermissionRequest): Promise<ApprovalRequest> => {
@@ -62,8 +65,25 @@ export function PermissionWatcher(props: {
   onCleanup(subscribeAuthState(setAuth))
   onCleanup(() => feed.dispose())
 
+  // #668:开关打开时,可自动放行的请求(permission-auto-approve.ts)直接回「允许一次」,不呈现;回复失败的那条回到卡上。
+  const attempted = new Set<string>()
+  const [autoFailed, setAutoFailed] = createSignal<ReadonlySet<string>>(new Set())
+  const automatic = (request: ApprovalRequest) => props.autoApprove?.() === true && autoApprovable(request) && !autoFailed().has(request.id)
+  createEffect(() => {
+    if (!feed.state.ready) return
+    for (const request of feed.state.requests) {
+      if (!automatic(request) || attempted.has(request.id)) continue
+      attempted.add(request.id)
+      const raw = unwrap(request)
+      feed.reply(raw.id, createPermissionDecisionCommand(raw, "once")).catch((error) => {
+        console.error("[permission] auto-approve failed", raw.id, error)
+        setAutoFailed((failed) => new Set([...failed, raw.id]))
+      })
+    }
+  })
+
   return (
-    <Show when={feed.state.ready && feed.state.requests[0]} keyed>
+    <Show when={feed.state.ready && feed.state.requests.find((request) => !automatic(request))} keyed>
       {(request) => {
         // 呈现前还原 raw 对象。这是**纵深防御,不是承重判据**(REQ-090 #561 更正):承重的是
         // exactFactRecord 自己的判据域(自有可枚举字符串键)。unwrap 只把顶层换回 raw —— solid

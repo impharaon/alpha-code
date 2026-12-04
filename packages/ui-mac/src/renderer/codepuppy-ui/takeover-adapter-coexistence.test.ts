@@ -98,10 +98,10 @@ describe("REQ-125 C7:ComposerTakeover 删除后零引用(棘轮)", () => {
     }
     expect(offenders).toEqual([])
     // 唯一路径本身在场且保持 Blocker-2 的 fail-closed 闸:呈现严格以 ready 为闸,
-    // 且不存在任何让位条件(claim 判断消失后 Show 条件只剩 ready × 队首请求)。
+    // 且不存在任何让位条件(Show 条件只剩 ready × 第一条不归「自动批准权限」(#668)自动回复的请求)。
     const watcher = read(path.join(CODEPUPPY_UI, "permission-watcher.tsx"))
     expect(watcher).toContain("createPermissionV2Feed(")
-    expect(watcher).toContain("feed.state.ready && feed.state.requests[0]")
+    expect(watcher).toContain("feed.state.ready && feed.state.requests.find((request) => !automatic(request))")
     expect(watcher).toContain("<PermissionDialog")
     // dock 侧无决定提交路径:feed 的 reply 是拒绝桩,不携带任何放行网络调用。
     const dock = read(path.join(CODEPUPPY_UI, "session-workspace", "session-composer-dock.tsx"))

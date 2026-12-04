@@ -26,7 +26,7 @@ const HOSTS: Host[] = [
   { title: "BC4 shared package token dialog uses main declarations and one credential writer", cases: "test-component/package-account-dialog.cases.ts", pass: 14, args: ["--max-concurrency", "2"], timeout: 60_000 },
   { title: "BC1 production source results render real records, isolate selection, and follow the current query", cases: "test-component/plugin-source-results.cases.ts", pass: 12, args: ["--max-concurrency", "2"], timeout: 60_000 },
   { title: "the production ExtensionDetail header states the recorded artifact digest, or says it is not recorded; a document tool's runtime section reads the bundled runtime (#1564)", cases: "test-component/receipt-artifact-display.cases.ts", pass: 6, timeout: 60_000 },
-  { title: "#1911 会话三块界面真组件:时间线富块(挂载/坏格式/离线流程图与晚到结果丢弃/流式不重挂/排序导出展开/高度占位/[mm:ss])、右栏唯一预览与前后历史、文件页签、云产物下载卡、停靠审批与阻断同意分离、连接器多选表单与排队输入", cases: "test-component/session-preview-surfaces.cases.ts", pass: 13, timeout: 120_000 },
+  { title: "#1911 会话三块界面真组件:时间线富块(挂载/坏格式/离线流程图与晚到结果丢弃/流式不重挂/排序导出展开/高度占位/[mm:ss])、右栏唯一预览与前后历史、文件页签、云产物下载卡、停靠审批与阻断同意分离、连接器多选表单与排队输入;设置「自动批准权限」开关", cases: "test-component/session-preview-surfaces.cases.ts", pass: 15, timeout: 120_000 },
   { title: "#652 会话内连发三条:第 2、3 条真发出去并渲染出回复", cases: "test-component/session-second-send.cases.ts", pass: 11, timeout: 60_000 },
   { title: "use-projects 恢复语义(8 例)+ REQ-126 供给回报(2 例)+ #692 非 Git 侧栏(1 例)+ #882 catalog.updated 接线(1 例)+ REQ-236 首页斜杠命令档位(1 例)+ #1560 首发显式模型(1 例)+ #1739 session.idle 取账户现值(1 例)", cases: "test-component/use-projects.cases.ts", pass: 17, timeout: 120_000 },
 ]

@@ -27,6 +27,7 @@ import { RootShell, ShellRoutes, AppShell, WorkspaceTerminal, leaveBeforeDelete,
 import { recordWorkspaceOpen } from "./codepuppy-ui/workspace-writable"
 import { requestWorkspaceFile } from "./features/preview"
 import { SessionInfo } from "./features/memory"
+import { settingsStore } from "./features/settings"
 import { restoredHistory, rememberRoute } from "./reload-place"
 import { MemoryRouter, type MemoryRouterProps } from "@solidjs/router"
 import { createComponent, mergeProps } from "solid-js"
@@ -410,7 +411,11 @@ function Window(props: { route: Accessor<Route>; engine: EngineServer }) {
         <McpSignInDialog signIns={sync.mcp.signIns} openLink={(url) => window.api.openLink(url)} />
       </CodePuppyBoundary>
       <CodePuppyBoundary name="PermissionWatcher">
-        <PermissionWatcher directory={workspaceDirectory} directoryContext={directoryContext()} />
+        <PermissionWatcher
+          directory={workspaceDirectory}
+          directoryContext={directoryContext()}
+          autoApprove={() => settingsStore().value()?.permissions.autoApprove === true}
+        />
       </CodePuppyBoundary>
       <CodePuppyBoundary name="CodePuppyOnboarding">
         <CodePuppyOnboarding />

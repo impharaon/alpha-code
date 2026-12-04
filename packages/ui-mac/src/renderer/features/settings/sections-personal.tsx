@@ -149,7 +149,7 @@ export function RunPermissionsSection(props: SectionProps) {
             {...props}
             rowKey="permissions.autoApprove"
             title="自动批准权限"
-            description="命中自动接受规则的请求直接放行"
+            description="普通审批自动允许一次;访问工作区外的文件夹和安装扩展仍会询问"
             checked={current().permissions.autoApprove}
             change={(v) => (s) => ({ ...s, permissions: { ...s.permissions, autoApprove: v } })}
           />

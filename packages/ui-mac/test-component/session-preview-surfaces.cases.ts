@@ -20,7 +20,7 @@ const solidWeb = await import("solid-js/web/dist/web.js")
 mock.module("solid-js/web", () => solidWeb)
 const solidStore = await import("solid-js/store/dist/store.js")
 mock.module("solid-js/store", () => solidStore)
-const { createSignal } = solid
+const { createComponent, createSignal } = solid
 const { render } = solidWeb
 
 Bun.plugin({
@@ -57,6 +57,8 @@ Bun.plugin({
 }
 
 const timeline = await import("../src/renderer/features/timeline/index")
+const { fakeEngine, fakeEngineServer, EngineProviders } = await import("./fake-engine.fixture")
+const { PermissionWatcher } = await import("../src/renderer/codepuppy-ui/permission-watcher")
 const preview = await import("../src/renderer/features/preview/index")
 const dock = await import("../src/renderer/features/session-dock/index")
 type PreviewSource = import("../src/renderer/features/preview/preview-history").PreviewSource
@@ -376,5 +378,65 @@ describe("输入框上方的停靠区(AC-14)", () => {
     click(byLabel("立即插入"))
     click(byLabel("移除"))
     expect(queued).toEqual(["now:q1", "rm:q1"])
+  })
+})
+
+// #668:设置里的「自动批准权限」由窗口唯一的审批面(PermissionWatcher)消费 —— 真同步 store + 真收据账本,引擎在 fetch 后面。
+// 反向验证(实测):watcher 去掉自动回复那段 ⇒ 第一条转红;判定不再排除工作区外目录 ⇒ 第一条转红(它被自动放行)。
+describe("设置「自动批准权限」(#668)", () => {
+  type Raw = { id: string; sessionID: string; action: string; resources: string[]; save?: string[]; metadata?: Record<string, unknown> }
+  const raw = (id: string, extra: Partial<Raw> = {}): Raw => ({ id, sessionID: "s1", action: "shell", resources: ["ls"], save: ["ls *"], ...extra })
+
+  async function mountWatcher(autoApprove: boolean, requests: Raw[]) {
+    let engine: ReturnType<typeof fakeEngine>
+    engine = fakeEngine([
+      ["GET", /^\/api\/session\/([^/]+)\/permission\/([^/]+)$/, (_, m) => {
+        const found = (engine.state.permissions as Raw[]).find((item) => item.id === m[2])
+        return found ? Response.json({ data: found }) : Response.json({ _tag: "PermissionNotFoundError", requestID: m[2], message: "gone" }, { status: 404 })
+      }],
+      ["POST", /^\/api\/session\/([^/]+)\/permission\/([^/]+)\/reply$/, (call, m) => {
+        engine.state.permissions = (engine.state.permissions as Raw[]).filter((item) => item.id !== m[2])
+        engine.push({ type: "permission.replied", location: { directory: "/p" }, data: { sessionID: m[1], requestID: m[2], reply: call.body.decision } })
+        return new Response(null, { status: 204 })
+      }],
+    ])
+    engine.state.permissions = requests
+    Object.assign((window as unknown as { api: Record<string, unknown> }).api, { auth: { getState: () => new Promise(() => {}), subscribe: () => () => {} } })
+    const server = fakeEngineServer(engine)
+    mount(() =>
+      createComponent(EngineProviders, {
+        server,
+        get children() {
+          return createComponent(PermissionWatcher, { directory: () => "/p", autoApprove: () => autoApprove })
+        },
+      }),
+    )
+    const replies = () => engine.calls.filter((call) => call.method === "POST" && call.path.endsWith("/reply")).map((call) => `${call.path.split("/")[5]}:${call.body.decision}`)
+    return { engine, replies }
+  }
+
+  const waitFor = async (check: () => boolean) => {
+    for (let i = 0; i < 200 && !check(); i++) await flush(5)
+    expect(check()).toBe(true)
+  }
+  const dialogDecisions = () => document.querySelectorAll("[data-permission-decision]").length
+
+  test("开:普通审批直接「允许一次」不弹卡;工作区外目录与安装仍弹卡,不替用户回复", async () => {
+    const { replies } = await mountWatcher(true, [
+      raw("per_a"),
+      raw("per_b", { action: "external_directory", resources: ["/outside/*"], save: ["/outside/*"] }),
+      raw("per_c", { action: "codepuppy_hub_install", resources: ["*"], save: [], metadata: { policy: { askedBy: "ruleset", install: { name: "x", source: "catalog" } } } }),
+    ])
+    await waitFor(() => replies().includes("per_a:once"))
+    await waitFor(() => dialogDecisions() > 0)
+    await flush(20)
+    expect(replies()).toEqual(["per_a:once"])
+  })
+
+  test("关(默认):每个请求都弹卡,零自动回复", async () => {
+    const { replies } = await mountWatcher(false, [raw("per_a")])
+    await waitFor(() => dialogDecisions() > 0)
+    await flush(20)
+    expect(replies()).toEqual([])
   })
 })

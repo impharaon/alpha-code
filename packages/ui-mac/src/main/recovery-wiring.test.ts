@@ -22,9 +22,11 @@ describe("REQ-090 Recovery wiring ratchet", () => {
     const boot = read("db-safety-boot.ts").split("// ── 菜单动作")[0]!
     expect(boot).not.toContain("dialog.showMessageBox")
     expect(boot).not.toContain("dialog.showErrorBox")
-    const renderer = read("../renderer/index.tsx")
-    expect(renderer.match(/recovery: RuntimeRecoveryHost/g)).toHaveLength(1)
-    expect(renderer.match(/<RecoverySurface \/>/g)).toHaveLength(1)
+    // 新外壳没有 AppInterface 的 recovery 槽:窗口(index.tsx)或外壳根(shell/root.tsx)直接挂 RuntimeRecoveryHost,全窗恰一处;
+    // 它里面恰一个 RecoverySurface(启动期那份在 recovery-entry.tsx,走独立窗口)。
+    const shells = read("../renderer/index.tsx") + read("../renderer/shell/root.tsx")
+    expect(shells.match(/<RuntimeRecoveryHost \/>/g)).toHaveLength(1)
+    expect(read("../renderer/codepuppy-ui/RuntimeRecoveryHost.tsx").match(/<RecoverySurface\b/g)).toHaveLength(1)
   })
 
 })

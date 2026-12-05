@@ -75,7 +75,7 @@ beta/prod 签名包在 `beforePack` 开始时会先 fetch 并核对(唯一实现
 会再核对一次。被拒后先处理列出的改动或 fetch 故障,同步到最新主线,从 build 开始重新打包,再跑 `produce`;
 不要绕过检查或沿用旧包。dev 与未签名打包不受影响。
 
-**在 Git submodule 检出里**(例如 `alpha-work/alpha-code`):不要在 submodule 目录里直接打包,用 `wt-new`
+**在 Git submodule 检出里**(例如协调仓里以 submodule 挂载的本仓):不要在 submodule 目录里直接打包,用 `wt-new`
 在 `origin/alpha` 上开一个干净 worktree,在其中打包,并把打包所用的完整提交冻结给检查:
 
 ```bash

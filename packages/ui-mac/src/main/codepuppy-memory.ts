@@ -18,7 +18,7 @@ import type {
   MemoryScope,
   MemoryUpsertInput,
 } from "../shared/domain-services"
-import { MEMORY_CONTEXT_HEADER, MEMORY_CONTEXT_MAX_BYTES, MEMORY_CONTEXT_MAX_ITEMS } from "../shared/memory-context"
+import { MEMORY_CONTEXT_HEADER, MEMORY_CONTEXT_MAX_BYTES, MEMORY_CONTEXT_MAX_ITEMS, MEMORY_USER_PRIVATE_KEY } from "../shared/memory-context"
 import { memoryContextFileName } from "../shared/memory-context-file"
 
 // 渲染文件只装用户的字;「这是背景、不是指令」那句是 alpha 的字,由 ext 的登记外框 `user.memory-context` 加(ADR-045 §2、REQ-157)。
@@ -118,11 +118,11 @@ export function createMemoryStore(deps: { memoryDir: () => string; contextDir: (
 
   const find = (id: string) => scan().find((entry) => entry.item.id === id)
 
-  /** 按当前真源重渲每个有关项目的上下文文件(同步)。返回写过的文件名。 */
+  /** 按当前真源重渲上下文文件(同步):「所有项目」一份 + 每个有关项目一份,同一条只进一份。返回写过的文件名。 */
   function render(): string[] {
     const entries = scan().filter((entry) => entry.item.state === "active").sort((a, b) => b.item.updatedAt - a.item.updatedAt)
     const contextDir = deps.contextDir()
-    const keys = new Set(entries.flatMap((entry) => (entry.item.scope.kind === "project" ? [entry.item.scope.projectKey] : [])))
+    const keys = new Set([MEMORY_USER_PRIVATE_KEY, ...entries.flatMap((entry) => (entry.item.scope.kind === "project" ? [entry.item.scope.projectKey] : []))])
     // 以前写过的项目:条目都删了也要写空,读文件头里记下的 projectKey。
     try {
       for (const name of fs.readdirSync(contextDir)) {
@@ -135,7 +135,9 @@ export function createMemoryStore(deps: { memoryDir: () => string; contextDir: (
     }
     const written: string[] = []
     for (const key of keys) {
-      const chosen = entries.filter((entry) => entry.item.scope.kind === "user-private" || (entry.item.scope.kind === "project" && entry.item.scope.projectKey === key))
+      const chosen = entries.filter((entry) =>
+        key === MEMORY_USER_PRIVATE_KEY ? entry.item.scope.kind === "user-private" : entry.item.scope.kind === "project" && entry.item.scope.projectKey === key,
+      )
       const blocks: string[] = []
       let bytes = 0
       for (const entry of chosen) {

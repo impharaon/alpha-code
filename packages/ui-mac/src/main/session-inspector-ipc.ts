@@ -7,9 +7,8 @@ import * as path from "node:path"
 import { BrowserWindow, dialog, ipcMain } from "electron"
 import type { EngineConnection } from "./engine-authorization"
 import { engineClient, type EngineClient } from "./engine-client"
-import { memoryContextFileName } from "./codepuppy-memory"
+import { readMemoryContext } from "../shared/memory-context-file"
 import {
-  memoryProjectKey,
   type ContextBreakdownResult,
   type ContextSource,
   type SessionExportFormat,
@@ -100,7 +99,8 @@ export function createSessionInspector(deps: {
         const bytes = fileBytes(instruction.file)
         if (bytes) sources.push({ kind: "instruction", id: instruction.id, label: instruction.label, bytes })
       }
-      const memoryBytes = fileBytes(path.join(deps.memoryContextDir(), memoryContextFileName(memoryProjectKey(ref.directory))))
+      // 量的是真进对话的正文(去掉文件头、两份拼起来),没有条目就是 0,不把空文件的头算进去。
+      const memoryBytes = Buffer.byteLength(readMemoryContext(deps.memoryContextDir(), ref.directory))
       if (memoryBytes) sources.push({ kind: "memory", id: "memory-context", label: "长期记忆", bytes: memoryBytes })
       const location = { location: { directory: ref.directory } }
       const [skills, models, messages] = await Promise.all([

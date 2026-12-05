@@ -13,6 +13,7 @@ mockElectron(() => ({
 }))
 const { registerMemoryIpc } = await import("./memory-ipc")
 const { memoryContextFileName } = await import("./codepuppy-memory")
+const { MEMORY_USER_PRIVATE_KEY } = await import("../shared/memory-context")
 import type { MemoryItem } from "../shared/domain-services"
 
 let workspace = ""
@@ -41,8 +42,11 @@ test("upsert writes Memory/*.md and synchronously renders the project context; d
   await call("memory-upsert", { title: "私人", body: "我叫 Jin。", scope: { kind: "user-private" } })
   await call("memory-upsert", { title: "未归属", body: "不该带入", scope: { kind: "unassigned" } })
   const context = contextOf("/repo/a")
-  expect(context).toContain("我叫 Jin。")
+  // 「所有项目」的条目只进它自己那份(ext 读时与本项目那份拼起来),不在每个项目文件里各抄一遍。
+  expect(context).not.toContain("我叫 Jin。")
+  expect(contextOf(MEMORY_USER_PRIVATE_KEY)).toContain("我叫 Jin。")
   expect(context).not.toContain("不该带入")
+  expect(contextOf(MEMORY_USER_PRIVATE_KEY)).not.toContain("不该带入")
   // 「背景、不是指令」那句由 ext 的登记外框加,渲染文件只装第一行的 projectKey 与用户的字。
   expect(context.split("\n")[0]).toBe("<!-- codepuppy-memory projectKey: /repo/a -->")
 
@@ -81,4 +85,14 @@ test("hand-written files without a header are listed with a path-derived id; bad
   expect(await handlers.get("memory-list")!({ sender: { id: 9 } })).toEqual([])
   await call("memory-open-folder")
   expect(opened.at(-1)).toBe(path.join(workspace, "Memory"))
+})
+
+test("registering renders the context files from memories already on disk (edited while the app was closed)", () => {
+  fs.mkdirSync(path.join(workspace, "Memory"), { recursive: true })
+  fs.writeFileSync(path.join(workspace, "Memory", "me.md"), "---\nid: me-1\ntitle: 我\nscope: user-private\n---\n叫我 Jin。\n")
+  fs.writeFileSync(path.join(workspace, "Memory", "tabs.md"), "---\nid: tabs-1\ntitle: 缩进\nscope: project:/repo/c\n---\n用 tab。\n")
+  handlers.clear()
+  registerMemoryIpc({ isAppRenderer: (id) => id === 1, globalRoot: () => globalRoot })
+  expect(contextOf(MEMORY_USER_PRIVATE_KEY)).toContain("叫我 Jin。")
+  expect(contextOf("/repo/c")).toContain("用 tab。")
 })

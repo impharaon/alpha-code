@@ -60,6 +60,12 @@ export function registerMemoryIpc(input: { isAppRenderer: (id: number) => boolea
       if (!win.webContents.isDestroyed() && input.isAppRenderer(win.webContents.id)) win.webContents.send("memory-changed")
   }
   const watcher = watchMemory({ store, dir: memoryDir, changed })
+  // 启动时按磁盘上已有的记忆重渲一次:关着应用时改过的条目,第一条消息就带对的那份。
+  try {
+    store.render()
+  } catch (error) {
+    console.warn("[memory] startup render failed", error)
+  }
   const allowed = (event: Electron.IpcMainInvokeEvent) => input.isAppRenderer(event.sender.id)
   const denied = { ok: false, code: "invalid", message: "not an app window" } as const
   const writable = () => {

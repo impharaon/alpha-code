@@ -546,6 +546,18 @@ describe("③l 长期记忆:本项目的渲染文件每次请求现读,删掉即
       expect(systemOf(yield* runContext(input, SEES))).toEqual(input)
     }),
   )
+  it.live("只有「所有项目」的记忆(本项目一条都没有)也带入;同一条只出现一次", () =>
+    Effect.gen(function* () {
+      const store = memoryStore()
+      yield* activate(visionModels)
+      yield* activate(CodePuppyExt)
+      const input = ["base system"]
+      expect(store.upsert({ title: "我", body: "CP-MEM-ONLY-PRIVATE 叫我 Jin。", scope: { kind: "user-private" } })).toMatchObject({ ok: true })
+      const withMemory = systemOf(yield* runContext(input, SEES))
+      expect(unexplainedSystem(input, withMemory)).toEqual([])
+      expect(withMemory[1]!.split("CP-MEM-ONLY-PRIVATE")).toHaveLength(2)
+    }),
+  )
   it.live("启动文档 memory.injectDisabled ⇒ 文件在也不带入", () =>
     Effect.gen(function* () {
       republish({ memory: { injectDisabled: true } })

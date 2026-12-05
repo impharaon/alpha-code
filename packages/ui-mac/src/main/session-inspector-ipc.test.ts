@@ -7,6 +7,7 @@ import { mockElectron } from "../../test-component/electron-mock"
 mockElectron(() => ({ ipcMain: { handle: () => {} }, BrowserWindow: { getAllWindows: () => [] }, dialog: {} }))
 const { createSessionInspector } = await import("./session-inspector-ipc")
 const { memoryContextFileName } = await import("./codepuppy-memory")
+const { MEMORY_CONTEXT_HEADER, MEMORY_USER_PRIVATE_KEY } = await import("../shared/memory-context")
 
 const tokens = (input: number, output: number, read: number) => ({ input, output, reasoning: 0, cache: { read, write: 0 } })
 const MESSAGES = [
@@ -70,6 +71,20 @@ test("context breakdown lists injected rules, project memory and skills with byt
     windowTokens: 200_000,
   })
   expect(await setup({ running: false }).inspector.contextBreakdown({ directory: "/repo", sessionID: "ses_1" })).toMatchObject({ ok: false, code: "unavailable" })
+})
+
+test("memory bytes are what reaches the conversation: header-only files count 0, the 所有项目 file and the project file add up", async () => {
+  const { inspector, root } = setup()
+  const memoryOf = async () =>
+    ((await inspector.contextBreakdown({ directory: "/repo", sessionID: "ses_1" })) as { sources: Array<{ kind: string; bytes: number }> }).sources.find((source) => source.kind === "memory")
+  const write = (key: string, text: string) => fs.writeFileSync(path.join(root, "memory-context", memoryContextFileName(key)), text)
+  write("/repo", `${MEMORY_CONTEXT_HEADER} /repo -->\n`)
+  write(MEMORY_USER_PRIVATE_KEY, `${MEMORY_CONTEXT_HEADER} ${MEMORY_USER_PRIVATE_KEY} -->\n`)
+  expect(await memoryOf()).toBeUndefined()
+  write(MEMORY_USER_PRIVATE_KEY, `${MEMORY_CONTEXT_HEADER} ${MEMORY_USER_PRIVATE_KEY} -->\n## 我 [m1]\n叫我 Jin。\n`)
+  expect((await memoryOf())?.bytes).toBe(Buffer.byteLength("## 我 [m1]\n叫我 Jin。"))
+  write("/repo", `${MEMORY_CONTEXT_HEADER} /repo -->\n## 缩进 [m2]\n用 tab。\n`)
+  expect((await memoryOf())?.bytes).toBe(Buffer.byteLength("## 我 [m1]\n叫我 Jin。\n\n## 缩进 [m2]\n用 tab。"))
 })
 
 test("export writes markdown or json only after the user picks a path; cancelling writes nothing", async () => {

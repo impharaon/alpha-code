@@ -250,7 +250,7 @@ cases 文件头记录了逐条反向验证(去掉身份比较、坏格式收起�
 | `app-shell.cases.ts` 14、`domain-surfaces.cases.ts` 12、`home-right-panel.cases.ts` 3 | 全绿 |
 | `model-contract.test.ts` 21(不再挂起)、`PermissionDialog.test.ts` 77、`files-core` 15、后台问题 9、深链 / 路由棘轮 73 | 全绿 |
 
-  - **仍红、归后续**:`subprocess-cases.test.ts` 五行 —— `new-session-workspace`(48/66,余下 18 条的替身仍按 v1 形状写 `projects.sdk()`,需改成 `EngineClient`)、`session-second-send`、`use-projects`(120 秒超时)、`hub-three-pages`、`mcp-needs-auth-wiring`(都还按已删 barrel 铺替身,可改用 `fake-engine.fixture.ts`);`session-timeline.cases.ts` 22 条(binding 段、#1503 旧产物面板、BC4、C5、process fold);`terminal-engine-adapter.test` 11、`file-viewer.test` 3、`session-rail-files.test` 6、`codepuppy-composer-model.component.test` 64、`session-timeline-selection.test` 1;四个浏览器用例(`composer-popover-gap`、`tooltip`、`cloud-preflight`、`risk-tag`)超时。brief 要求新增的 SessionDock(排队 / 子助手 / SchemaForm)、ContextMeter、会话 `⋯` 统计 / 导出、右栏改动数与终端指示、离开守卫挂载断言未加。设置里的「自动批准」开关在冻结自动应答删除后无消费方(`features/settings/sections-personal.tsx:150`,#668 须接线或删除)。
+  - 本条记下的「仍红」已由 Pass 3D(`624cf92285`…`6c35bda981`)转绿,见下方 Pass 3D 一条;设置「自动批准」由 Pass 3C 接回。
 
 - 2026-12-05 · **Wave 3 Pass 3C(`5b08bf3bb6`…本提交,PARTIAL)**。
   - 已做:设置「自动批准权限」接回消费方(#668):窗口唯一审批面 `PermissionWatcher` 读 `settings.permissions.autoApprove`,开时普通会话审批经同一本收据账本直接回「允许一次」、不弹卡;工作区外目录(`external_directory` / `metadata.directoryAccess`,写须经 main 围栏授权)、定制中心安装(`metadata.policy.install` / `codepuppy_hub_*`)与自动回复失败的那条照旧弹卡。判定在 `codepuppy-ui/permission-auto-approve.ts`;设置行说明改成它现在做的事(样张原文「命中自动接受规则」已无对应机制)。审批提交入口清单未增项(仍是 `services/engine-approvals.ts`)。
@@ -268,7 +268,21 @@ cases 文件头记录了逐条反向验证(去掉身份比较、坏格式收起�
 | `file-viewer.test.ts`、`session-rail-files.test.ts`、`session-timeline-selection.test.ts` | 全绿;`openFileViewer` 不开预览 ⇒ 转红(实测) |
 | `ui-mac` / `ext` typecheck、设计系统门、north-star、docs-gates、`bin/check-light`、`ALPHA_ENV=dev` 构建 | 0 错误 / exit 0 |
 
-  - **仍红、归后续**:`subprocess-cases.test.ts` 五行 —— `hub-three-pages`(5)、`mcp-needs-auth-wiring`(12)、`new-session-workspace`(约 18,替身仍按 v1 `projects.sdk()` 与旧 server 形状)、`session-second-send`(11,无 `EngineSyncProvider`;时间线读同步 store,发送须经 2.x `session.next.*` 投影,宜改用 `fake-engine.fixture.ts`)、`use-projects`(4,`#594` / `#577` / R1 恢复语义用例按旧自探与 client 重建写);`terminal-engine-adapter.test.ts` 11(源码棘轮与 keep-alive 两相位重挂用例针对已退役的上游 `useTerminal` 粘合层,现由 `stores/terminal-channel` 的常驻仿真器视图承担,需按新机制重写或删除并补 `createEngineOutput` 聚焦 / 深底 / 环境段用例);`session-timeline.cases.ts` 22 条未处理。brief 要求的外壳挂载断言(SessionDock 排队 / 子助手 / SchemaForm、ContextMeter、会话 `⋯` 统计 / 导出、右栏改动数与终端指示、离开守卫)未加。
+  - 本条记下的「仍红」已由 Pass 3D 转绿,见下一条。
+
+- 2026-12-05 · **Wave 3 Pass 3D + Gemini R1 修复(`624cf92285`…本提交)**。
+  - Pass 3D:`hub-three-pages`、`mcp-needs-auth-wiring`、`use-projects`、`session-second-send`、`new-session-workspace` 改由 `fake-engine.fixture.ts` / `EngineClient` 边界驱动;终端、时间线与 `session-mounted-slots` 用例跑在原生引擎 store 上;停靠区、上下文圆环、会话 `⋯`、右栏角标与离开守卫的外壳挂载断言在 `session-mounted-slots.cases.ts`。
+  - Gemini 4 Carbon R1(`FIX-THEN-MERGE`,0 Blocker / 6 Major / 4 Minor + 2 ARCH)全部吸收:① 外框顶栏是唯一顶栏,会话面包屑挂进它的标题位,顶栏右侧加右栏开关;⌘K 文件与富块「在预览中打开」展开右栏,新对话 / 首页右栏取走 ⌘K 文件;② `session.inbox.cancelled` 撤掉排队气泡、`delivery.changed` 重读,排队栏动作做完立即重读;③「所有项目」记忆单独渲染、启动渲染一次,ext 与上下文圆环同读 `readMemoryContext`,空文件计 0 字节;④ 每张 `datatable` 富块默认可导出 CSV;⑤ 问题与后台活动四个模式都在,「回到对话」直接打开归档项目里的会话;⑥ 连接器应用在右栏唯一「预览」页签打开(进前后历史),删掉独立的 `McpAppRail`,换会话清空预览;另:冷启动页签读回即写回、系统通知点开回到会话、`isAppRenderer` 改读 `productWindows()`、`session-mounted-slots` 并入子进程宿主表(第 19 行)。
+
+| 证明 | 结果 |
+| --- | --- |
+| `subprocess-cases.test.ts` | 19 / 0(app-shell 15、session-preview-surfaces 17、session-mounted-slots 6) |
+| `session-timeline.test.ts` + `codepuppy-session-workspace.test.ts` | 26 / 0(时间线子进程 135 条) |
+| `memory-ipc`、`session-inspector-ipc`、`engine-sync`、`host-seams`、P-15、`locale-regression` | 63 / 0;ext `context-injection` 48 / 0 |
+| 变异转红(实测) | 去掉 `inbox.cancelled` 投影 / 排队栏重读 / CSV 默认导出 / 换会话清空预览,各自那条转红 |
+| `ui-mac` / `ext` typecheck、设计系统门(110 格 550 处)、`docs-gates`、north-star、`ALPHA_ENV=dev` 构建 | 0 错误 / exit 0 |
+
+  - 未覆盖:系统通知点开回到会话只有类型检查与 P-15 登记簿证明(`index.tsx` 的 `Window` 没有组件用例);`.gate-tests` 改动让本 PR 的门选全部测试。
 
 ## Slice 4 · 发版 v0.3.2(#1912)
 

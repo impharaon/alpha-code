@@ -140,8 +140,9 @@ describe("#1376 sync-upstream 过滤表 与 north-star 守卫清单 的关系", 
     ])
     const j = printJurisdiction(PROD_GUARD)
     expect(j.upstreamPaths).toEqual(["packages"])
-    // 冻结前端的落点是 Code Puppy 自有包(`#1668`);上游的 app/ui 不在自有清单里。
-    expect(j.owned).toEqual(expect.arrayContaining(["codepuppy-app", "codepuppy-ui"]))
+    // 自有清单里是 Code Puppy 自有包(冻结前端落点已随 ADR-056 删除,`#1912`);上游的 app/ui 不在里面。
+    expect(j.owned).toEqual(expect.arrayContaining(["codepuppy-kernel", "codepuppy-contracts-consumer"]))
+    expect(j.owned).not.toContain("codepuppy-app")
     expect(j.owned).not.toContain("app")
     expect(j.owned).not.toContain("ui")
     // parseExcludes 自己核对两种读法一致。
@@ -160,9 +161,9 @@ describe("#1376 sync-upstream 过滤表 与 north-star 守卫清单 的关系", 
   })
 
   test("变异臂 ①:过滤表放行一个 Code Puppy 自有包 ⇒ 红,并认出它是自有包(读的是守卫本体的打印)", () => {
-    const wf = mutateFilter(SYNC_WORKFLOW, (l) => l.replace(" | grep -v '^CHANGELOG.md$'", () => " | grep -v '^packages/codepuppy-app/' | grep -v '^CHANGELOG.md$'"))
+    const wf = mutateFilter(SYNC_WORKFLOW, (l) => l.replace(" | grep -v '^CHANGELOG.md$'", () => " | grep -v '^packages/codepuppy-kernel/' | grep -v '^CHANGELOG.md$'"))
     const v = relationViolations(parseFilter(wf), printJurisdiction(PROD_GUARD), parseExcludes(GUARD_SOURCE)).join("\n")
-    expect(v).toContain("(Code Puppy 自有包):packages/codepuppy-app/")
+    expect(v).toContain("(Code Puppy 自有包):packages/codepuppy-kernel/")
   })
 
   test("变异臂 ②:守卫辖区扩到过滤表的条目上(CHANGELOG.md)⇒ 红,且读的是守卫本体的打印", () => {

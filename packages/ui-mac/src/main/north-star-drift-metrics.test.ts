@@ -81,8 +81,8 @@ const ADDED_FILE = "packages/core/src/brand-new-codepuppy-leaf.ts"
 /** carve-out:alpha 自有包。 */
 const CODEPUPPY_PKG_FILE = "packages/ui-mac/src/main/codepuppy-owned.ts"
 const EXT_PKG_FILE = "packages/ext/src/codepuppy-ext-leaf.ts"
-/** carve-out:冻结前端的落点(`#1668` 起也是 alpha 自有包;原来的 roundtrip carve-out ② 已撤)。 */
-const FROZEN_FRONTEND_FILE = "packages/codepuppy-app/src/frontend-leaf.ts"
+/** carve-out:插件包内核(ADR-052),同为 Code Puppy 自有包。 */
+const KERNEL_PKG_FILE = "packages/codepuppy-kernel/src/kernel-leaf.ts"
 
 /** 夹具里那次**已知大小**的上游漂移:两个文件、+2 增、−1 删。 */
 const EXPECTED_DRIFT_FILES = 2
@@ -108,7 +108,7 @@ function driftFixture(forkAgeDays: number) {
       [ADOPTED_FILE]: "p1\np2\n",
       [CODEPUPPY_PKG_FILE]: "codepuppy1\n",
       [EXT_PKG_FILE]: "ext1\n",
-      [FROZEN_FRONTEND_FILE]: "front1\n",
+      [KERNEL_PKG_FILE]: "kernel1\n",
     },
     ageEnv(forkAgeDays),
   )
@@ -128,7 +128,7 @@ function driftFixture(forkAgeDays: number) {
       // ④⑤⑥ 三个自有包:各改一行,都不该计入
       [CODEPUPPY_PKG_FILE]: "codepuppy1\nalpha2\nalpha3\n",
       [EXT_PKG_FILE]: "ext1\next2\next3\n",
-      [FROZEN_FRONTEND_FILE]: "front1\nfront2\nfront3\n",
+      [KERNEL_PKG_FILE]: "kernel1\nkernel2\nkernel3\n",
     },
     ageEnv(0),
   )

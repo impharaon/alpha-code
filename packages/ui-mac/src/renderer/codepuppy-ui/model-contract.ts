@@ -1,6 +1,7 @@
 import type { EngineClient } from "../services/engine-client"
 import type { ModelInfo as ModelV2Info, ModelSelection as ModelRef } from "../../shared/engine-types"
 import { CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID } from "../../shared/codepuppy-config"
+import { withoutTitleAlias } from "../../shared/codepuppy-model-types"
 import { subscribeCatalogUpdated } from "../runtime-recovery"
 import { ENGINE_FETCH_TIMEOUT_MS } from "./model-picker-logic"
 
@@ -380,7 +381,8 @@ export function createModelContract(sdk: () => Client | undefined, options: Mode
       const result = await client.api.model.list({ location: { directory } }, { signal: requestBudget(signal) }).catch((cause: unknown) => {
         throw new ModelContractError("list", cause, { stage: "list", kind: failureKind(cause, statusOf(cause)) })
       })
-      return result.data as ModelV2Info[]
+      // 引擎给有档位的模型多写的 `none`(只为标题选档)不是用户档位:输入框的档位 chip 不列它。
+      return (result.data as ModelV2Info[]).map((model) => ({ ...model, variants: withoutTitleAlias(model.variants) }))
     },
 
     async current(sessionID: string): Promise<ModelRef | undefined> {

@@ -290,6 +290,7 @@ cases 文件头记录了逐条反向验证(去掉身份比较、坏格式收起�
 - 范围:版本号、`CHANGELOG.md`、签名与公证的 macOS 包;发布与流量切换须 owner 明确授权(生产门)。
 
 - 准备(2026-12-05,#1912):`ALPHA_ENV=prod OPENCODE_CHANNEL=prod bun run release:prep 0.3.2` 一次完成版本号、两处 consumer pin、`bun.lock` 与离线目录回放(目录仍为 `2026-12-03.1`,无变化);`CHANGELOG.md` 写入 `0.3.2`;北极星自有包清单拿掉已删除的五个冻结前端落点。打包、签名公证与发布留待 delivery-ship 与 owner 授权。
+- 发布(2026-12-05,#1912):`Code Puppy v0.3.2` 签名并经 Apple 公证后发布为 GitHub Release `v0.3.2`(非 draft/prerelease,2026-12-05T04:12:29Z),tag 指向来源提交 `d117e2b56946a59c07c5612e1249511d96dd9c05`,资产含 dmg/zip、两个 blockmap、`latest-mac.yml`、release manifest 与 `.sig`、SBOM;`release:verify 0.3.2` 通过,GitHub 与香港中继的 `latest-mac.yml` 均回 HTTP 200。
 
 ### 偏离记录
 - `release:prep` 的预检要在 `ALPHA_ENV=prod OPENCODE_CHANNEL=prod` 下跑:不带时 prod 构建配置检查报 `[environments] ALPHA_ENV missing`(第一次运行即停在此处,版本文件已写、重跑幂等)。

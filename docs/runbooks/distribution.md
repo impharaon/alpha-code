@@ -6,7 +6,7 @@ kind: runbook
 status: active
 owners:
   - Code Puppy maintainers
-last_reviewed: 2026-11-21
+last_reviewed: 2026-12-05
 review_after: 2026-12-21
 ---
 
@@ -69,10 +69,32 @@ git worktree add --detach <路径> origin/alpha
 cd <路径>
 ```
 
-beta/prod 签名包在 `beforePack` 开始时会先 fetch 并核对:有未提交改动(含未跟踪文件)、HEAD 与
-`origin/alpha` 不同、或 fetch 失败都会拒绝,列出改动文件或差异提交。`produce --channel prod|beta`
-会再核对一次;打包途中主线前进也会拒绝生成 manifest。被拒后先处理列出的改动或 fetch 故障,
-同步到最新主线,从 build 开始重新打包,再跑 `produce`;不要绕过检查或沿用旧包。dev 与未签名打包不受影响。
+beta/prod 签名包在 `beforePack` 开始时会先 fetch 并核对(唯一实现 `packages/ui-mac/scripts/release-source.ts`):
+有未提交改动(含未跟踪文件)、HEAD 不在 `origin/alpha` 主线上(不是其祖先)、HEAD 与冻结的发布源
+`CODEPUPPY_RELEASE_SOURCE_COMMIT` 不同、或 fetch 失败都会拒绝,列出改动文件或差异提交。`produce --channel prod|beta`
+会再核对一次。被拒后先处理列出的改动或 fetch 故障,同步到最新主线,从 build 开始重新打包,再跑 `produce`;
+不要绕过检查或沿用旧包。dev 与未签名打包不受影响。
+
+**在 Git submodule 检出里**(例如 `alpha-work/alpha-code`):不要在 submodule 目录里直接打包,用 `wt-new`
+在 `origin/alpha` 上开一个干净 worktree,在其中打包,并把打包所用的完整提交冻结给检查:
+
+```bash
+export CODEPUPPY_RELEASE_SOURCE_COMMIT="$(git rev-parse HEAD)"   # 完整 SHA,在该 worktree 内取
+```
+
+**发版准备与发布后核对(规范命令)**:
+
+```bash
+# 开启发版准备 PR 之前,在发版分支的检出里跑(只改工作区,不提交、不推送):抬全部版本副本 + HUSKY=0 bun install
+# 写回 bun.lock + 刷新签名 V2 离线目录 + 离线预检;任一阶段失败即停并打印阶段码,同版本重跑不产生改动。
+ALPHA_ENV=prod OPENCODE_CHANNEL=prod bun run release:prep <版本>
+
+# `gh release create`(下文 ④)之后,只读核对已发布物:manifest 与 .sig 验签、字段逐项比对,
+# feed 与其声明的 arm64 DMG 都回 200,DMG 字节与 SHA-256 一致。
+ALPHA_ENV=prod OPENCODE_CHANNEL=prod bun run release:verify <版本> --repo impharaon/alpha-code --channel prod
+```
+
+`release:prep` 覆盖下文 ①′、① 与 ①a 的手工步骤;手工步骤保留作排障参考。
 
 ```bash
 # 前端合并复验(REQ-012,546-sync 静默回归教训——v0.1.0 就是跳过这步翻的车):

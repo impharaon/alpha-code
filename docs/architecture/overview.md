@@ -6,7 +6,7 @@ kind: architecture
 status: active
 owners:
   - alpha-code maintainers
-last_reviewed: 2026-07-20
+last_reviewed: 2026-12-05
 review_after: 2027-01-13
 ---
 
@@ -20,10 +20,12 @@ Claude Code distribution.
 
 | Surface | Owner |
 |---|---|
-| Electron desktop shell and product UI | `packages/ui-mac` |
+| Electron main process, preload, and the whole desktop renderer (`design-system` → `services` + `stores` → `features` → `shell`, ADR-056) | `packages/ui-mac` |
 | Code Puppy extension seams | `packages/ext` |
-| Frozen frontend application and component layer | `packages/app`, `packages/ui` |
+| Plugin package grammar and shared validator | `packages/codepuppy-kernel` (`@codepuppy/kernel`) |
+| Pinned cross-repository contract consumer | `packages/codepuppy-contracts-consumer` (`@codepuppy/contracts-consumer`) |
 | Local engine and synchronized upstream packages | governed fork integration |
+| Upstream `packages/app`, `packages/ui` | unused upstream mirrors; Code Puppy neither imports nor ships them |
 | Model gateway, cloud jobs, metering | `alpha-platform` |
 | Public identity/account/billing UX | `alpha-web` |
 | Claude Code plugin packaging | `alpha-code-plugin` |

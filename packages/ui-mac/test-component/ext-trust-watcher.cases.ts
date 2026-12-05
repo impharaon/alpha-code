@@ -1,4 +1,4 @@
-// #1713:沿用 draft-route-gate 的 happy-dom / Solid 真组件宿主;只替换 IPC 与路由上下文。
+// #1713:happy-dom / Solid 真组件宿主;只替换 IPC 与路由上下文。
 import { encodeDirectory } from "../src/shared/route-manifest"
 import { afterAll, afterEach, beforeEach, expect, mock, test } from "bun:test"
 import { transformAsync } from "@babel/core"

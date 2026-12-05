@@ -670,6 +670,12 @@ export const MAX_WORKSPACES = 32
 
 export const LOCAL_SIDECAR_SERVER_KEY = "sidecar"
 
+/** Renderer tab store read by the workspace union (`opencode.global.dat` with the three tab keys). */
+export const GLOBAL_RENDERER_STORE = "opencode.global.dat"
+export const TABS_KEY = "tabs"
+export const TABS_RECENT_KEY = "tabs.recent"
+export const TABS_INFO_KEY = "tabs.info"
+
 export type WorkspaceUnionSources = {
   /** `opencode.global.dat` 的 `tabs`(JSON 字符串或裸数组)。 */
   tabs: unknown
@@ -770,6 +776,11 @@ export function workspaceCandidatesFromStore(sources: WorkspaceUnionSources): st
       if (!isRecord(t)) continue
       if (t.type === "draft") {
         if (t.server === LOCAL_SIDECAR_SERVER_KEY && typeof t.directory === "string") out.push(t.directory)
+        continue
+      }
+      // 现行窗口外壳(renderer/stores/tabs.tsx)的会话页签自带目录。
+      if (t.type === "session" && t.server === LOCAL_SIDECAR_SERVER_KEY && typeof t.directory === "string") {
+        out.push(t.directory)
         continue
       }
       if (typeof t.server === "string" && t.server === LOCAL_SIDECAR_SERVER_KEY && typeof t.sessionID === "string") {

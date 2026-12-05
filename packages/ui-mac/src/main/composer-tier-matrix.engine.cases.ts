@@ -32,9 +32,8 @@ import type { OpenCodeEvent } from "@opencode/client/promise"
 import type { ShellCapture } from "@opencode/plugin/promise/shell"
 import { ProtectedFiles } from "../../../schema/src/codepuppy-protected-files"
 import { TEST_ROOT_KEY, isInside } from "../../../../scripts/test-isolation/env"
-import type { Part } from "../engine-adapter/contract/v1"
-import { createReceiptLedger } from "../engine-adapter/contract/receipts"
-import { createProjector } from "../engine-adapter/opencode2/events"
+import type { Part } from "../shared/engine-types"
+import { createProjector } from "../renderer/services/engine-events"
 import { createShellRunState, shellRunProps, transitionShellRun, viewShellRun } from "../../../session-ui/src/tools/run-machine"
 import { assertEngineSandboxed, engineSandbox } from "../../test-component/engine-sandbox"
 import { allowProject, codepuppyEngine, fakeMainReceived, policyStore, probe, scriptedModel, textOf, type Running } from "../../test-component/codepuppy-engine"
@@ -587,7 +586,7 @@ async function observeProtected(directory: string, agent: Tier) {
   const events: OpenCodeEvent[] = []
   const project = createProjector(api, (_directory, event) => {
     if (event.type === "message.part.updated" && event.properties.part.type === "tool") parts.push(event.properties.part)
-  }, createReceiptLedger())
+  })
   const controller = new AbortController()
   const ready = Promise.withResolvers<void>()
   const reader = (async () => {

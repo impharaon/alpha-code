@@ -1,10 +1,11 @@
 // `#733`(REQ-130):`needs_auth` 从引擎状态一路到用户能点的按钮 —— 整条链跑生产件。
 //
 // 独立进程运行:真实 Solid DOM 构建 + **真实** `useExtensions` + **真实** `ExtensionHub`。
-// 唯一的替身是 SDK client 本身(它对面是引擎的 HTTP 服务),其余每一跳都是生产代码:
+// 唯一的替身是引擎的 HTTP 服务(`fakeEngine` 站在原生客户端的 `fetch` 后面),其余每一跳都是生产代码:
 //
-//   engine `mcp.status` → `loadStatus()` 的状态投影 → `InstalledState.needsAuth`
-//   → hub 的状态文案与按钮 → `ext.authenticateMcp()` → SDK `POST /mcp/:name/auth/authenticate`
+//   `GET /api/mcp` → `loadStatus()` 的状态投影 → `InstalledState.needsAuth`
+//   → hub 的状态文案与按钮 → `ext.authenticateMcp()` → `services/engine-mcp-signin` 的 `authenticateMcp`
+//   → 引擎的 OAuth 集成(`/api/integration/:id/connect/oauth` 发起、轮询到终态)→ 重读 `GET /api/mcp`
 //
 // **为什么不能只测其中一段**:把投影单独测了、把按钮单独测了,中间那一跳断掉两边照样全绿 ——
 // 那正是 CLAUDE.md 里「断言的粒度不能比缺陷粗一格」与「没测生产接线」两条讲的事。
@@ -47,72 +48,51 @@ Bun.plugin({
   },
 })
 
-// ── SDK client 替身 = 引擎 HTTP 面的边界。它之内的每一行都是生产代码 ────────────────────────
+// ── 引擎 HTTP 面的边界(`fakeEngine`)。它之内的每一行都是生产代码 ─────────────────────────────
 type StatusMap = Record<string, { status: string; error?: string }>
 let engineStatus: StatusMap = {}
+/** 记的是引擎收到的「发起 OAuth」请求(按集成认回 MCP 名)。 */
 const authenticateCalls: Array<{ name: string }> = []
 const installCatalogCalls: unknown[] = []
 let directoryPickerCalls = 0
-/** authenticate 返回什么由用例决定:
- *   - `succeed`  = 授权后引擎报 connected;
- *   - `reject`   = SDK 以 `{error}` resolve(v2 默认 `throwOnError:false`,HTTP 400/404 **不会抛**);
- *   - `http-200-but-failed` = **端点成功、授权没成**。`POST /mcp/:name/auth/authenticate` 的
- *     success 类型就是 `MCP.Status`(五臂联合),所以 200 + `{status:"failed"}` 是**合法响应**。
- *     审计 M1 正是这一格:按「不再 needs_auth」判成功,用户会看到「已重新登录」而 MCP 仍不可用。 */
+/** 授权的引擎侧结局由用例决定:
+ *   - `succeed`  = OAuth 完成,引擎报 connected;
+ *   - `reject`   = 引擎拒绝发起 OAuth(HTTP 400);
+ *   - `http-200-but-failed` = **授权流程完成、MCP 仍连不上**:OAuth 尝试回 complete,而这个 server 的状态是
+ *     failed。审计 M1 正是这一格:按「不再 needs_auth」判成功,用户会看到「已重新登录」而 MCP 仍不可用。 */
 let authenticateBehaviour: "succeed" | "reject" | "http-200-but-failed" = "succeed"
-
-/** `#1106` connect 的引擎侧结局由用例决定(生产 `MCP.connect` 对 enabled:false 定义照常连,
- *  结局只会是三臂之一,**不可能**回到 disabled):
- *   - `needs_auth`    = doomed 真定义:401 → needs_auth(把 boot 里那次尝试搬到 hub 时刻的主线);
- *   - `econnrefused`  = kill-switch 的 WITHHELD 中和条目:127.0.0.1:1 毫秒级拒绝 → failed;
- *   - `connected`     = 凭证其实已经在(别处授权完成)。 */
-let connectBehaviour: "needs_auth" | "econnrefused" | "connected" = "needs_auth"
-const connectCalls: Array<{ name: string }> = []
-
-const emptyStream = { [Symbol.asyncIterator]: async function* () {} }
-const fakeClient = {
-  mcp: {
-    status: async () => ({ data: engineStatus as unknown, error: undefined }),
-    connect: async (parameters: { name: string }) => {
-      connectCalls.push({ name: parameters.name })
-      if (connectBehaviour === "econnrefused") {
-        engineStatus = { ...engineStatus, [parameters.name]: { status: "failed", error: "connect ECONNREFUSED 127.0.0.1:1" } }
-      } else if (connectBehaviour === "connected") {
-        engineStatus = { ...engineStatus, [parameters.name]: { status: "connected" } }
-      } else {
-        engineStatus = { ...engineStatus, [parameters.name]: { status: "needs_auth" } }
-      }
-      return { data: {}, error: undefined }
-    },
-    disconnect: async () => ({ data: {}, error: undefined }),
-    add: async () => ({ data: {}, error: undefined }),
-    auth: {
-      authenticate: async (parameters: { name: string }) => {
-        authenticateCalls.push({ name: parameters.name })
-        if (authenticateBehaviour === "reject") return { data: undefined, error: { _tag: "McpUnsupportedOAuthError" } }
-        if (authenticateBehaviour === "http-200-but-failed") {
-          // HTTP 层完全成功(无 error),body 是合法的 failed 臂;引擎那边这个 server 依旧连不上。
-          engineStatus = { ...engineStatus, [parameters.name]: { status: "failed", error: "token rejected by resource server" } }
-          return { data: { status: "failed", error: "token rejected by resource server" }, error: undefined }
-        }
-        // 授权成功 = 引擎那边这个 server 现在连上了。下一次 loadStatus 会读到它。
-        engineStatus = { ...engineStatus, [parameters.name]: { status: "connected" } }
-        return { data: { status: "connected" }, error: undefined }
-      },
-    },
-  },
-  app: { agents: async () => ({ data: [], error: undefined }) },
-  global: {
-    event: async () => ({ stream: emptyStream }),
-    dispose: async () => ({ data: {}, error: undefined }),
-  },
-}
 const clientDirectories: Array<string | undefined> = []
 let statusesByDirectory: Record<string, StatusMap> | undefined
-mock.module("@opencode-ai/sdk/v2/client", () => ({ createOpencodeClient: (options: { directory?: string }) => {
-  clientDirectories.push(options.directory)
-  return { ...fakeClient, mcp: { ...fakeClient.mcp, status: async () => ({ data: statusesByDirectory ? statusesByDirectory[options.directory ?? ""] : engineStatus }) } }
-} }))
+
+/** 每个 MCP 一个 OAuth 集成(id = `mcp-<名>`),生产按 `metadata.source === "mcp"` 与名字认回。 */
+const integrationName = (id: string) => decodeURIComponent(id).replace(/^mcp-/, "")
+const { fakeEngine } = await import("./fake-engine.fixture")
+const engine = fakeEngine([
+  ["GET", /^\/api\/mcp$/, (call) => {
+    const directory = call.query.get("location[directory]") ?? undefined
+    clientDirectories.push(directory)
+    const statuses = statusesByDirectory ? (statusesByDirectory[directory ?? ""] ?? {}) : engineStatus
+    return Response.json({ data: Object.entries(statuses).map(([name, status]) => ({ name, status })) })
+  }],
+  ["GET", /^\/api\/agent$/, () => Response.json({ data: [] })],
+  ["GET", /^\/api\/integration$/, () =>
+    Response.json({ data: Object.keys(statusesByDirectory ? Object.assign({}, ...Object.values(statusesByDirectory)) : engineStatus).map((name) => ({ id: `mcp-${name}`, name, metadata: { source: "mcp" } })) })],
+  ["GET", /^\/api\/integration\/([^/]+)$/, (_, m) => Response.json({ data: { id: m[1], methods: [{ type: "oauth", id: "oauth" }] } })],
+  ["POST", /^\/api\/integration\/([^/]+)\/connect\/oauth$/, (_, m) => {
+    const name = integrationName(m[1]!)
+    authenticateCalls.push({ name })
+    if (authenticateBehaviour === "reject") return Response.json({ message: "McpUnsupportedOAuthError" }, { status: 400 })
+    return Response.json({ data: { attemptID: `att-${name}`, url: `https://auth.example/${name}`, paste: false, time: { expires: Date.now() + 60_000 } } })
+  }],
+  ["GET", /^\/api\/integration\/([^/]+)\/connect\/oauth\/[^/]+$/, (_, m) => {
+    const name = integrationName(m[1]!)
+    // 授权流程本身完成;完成之后引擎那边这个 server 是什么状态由用例定。
+    engineStatus = authenticateBehaviour === "http-200-but-failed"
+      ? { ...engineStatus, [name]: { status: "failed", error: "token rejected by resource server" } }
+      : { ...engineStatus, [name]: { status: "connected" } }
+    return Response.json({ data: { status: "complete" } })
+  }],
+])
 
 // 云连接器卡只在「已登录 + platform」时展示状态与动作。`#624` 起 `platformStatus` 也进判据,
 // 故这里改成**可驱动**的:用例设完 `authStateForCase` 再 mount,订阅时回放当前值。
@@ -131,6 +111,7 @@ mock.module("../src/renderer/codepuppy-ui/Banner", () => ({ Banner: () => null }
 Object.defineProperty(window, "api", {
   configurable: true,
   value: {
+    openLink: async () => {},
     openDirectoryPicker: async () => {
       directoryPickerCalls++
       return "/picked-during-install"
@@ -182,19 +163,20 @@ const { ToastViewport, dismissToast } = await import("../src/renderer/codepuppy-
 const { setHubSection } = await import("../src/renderer/extensions/ext-hub-state")
 
 const disposals: Array<() => void> = []
-const flush = () => new Promise((resolve) => setTimeout(resolve, 0))
 
-async function waitFor(assertion: () => void) {
+/** 授权要等生产的轮询间隔(`MCP_AUTH_POLL_MS`,发起后与完成后各一次),所以按时长等,不按轮数。 */
+async function waitFor(assertion: () => void, within = 5_000) {
   let failure: unknown
-  for (let attempt = 0; attempt < 120; attempt++) {
+  const deadline = Date.now() + within
+  do {
     try {
       assertion()
       return
     } catch (error) {
       failure = error
-      await flush()
+      await new Promise((resolve) => setTimeout(resolve, 5))
     }
-  }
+  } while (Date.now() < deadline)
   throw failure
 }
 
@@ -209,7 +191,7 @@ function mount() {
   const dispose = render(
     () =>
       createComponent(ExtensionHub, {
-        server: () => ({ baseUrl: "http://127.0.0.1:65535" }) as never,
+        server: () => ({ baseUrl: "http://127.0.0.1:4096", fetch: engine.fetch }),
         open: () => true,
         onClose: () => {},
       }),
@@ -231,10 +213,8 @@ function reset() {
   publishActiveSessionIdentity({ sessionID: "ses_1645", directory: "/current", serverKey: "local" })
   authenticateCalls.length = 0
   installCatalogCalls.length = 0
-  connectCalls.length = 0
   directoryPickerCalls = 0
   authenticateBehaviour = "succeed"
-  connectBehaviour = "needs_auth"
   authStateForCase = { status: "logged-in", mode: "platform", platformStatus: "ready" }
 }
 

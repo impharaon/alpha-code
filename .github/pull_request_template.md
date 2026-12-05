@@ -57,11 +57,8 @@ Choose exactly one and provide paths or a reason:
       → **两侧同改**:renderer 是 `contextIsolation` + `sandbox`,里面没有 `ipcRenderer`,
       preload 那一行是唯一到达路径。只加 main 侧 = 写了一段长得像「已有能力」的死代码
       (`packages/ui-mac/src/main/ipc-channel-binding-census.test.ts` 会点名)。
-      → 动 `window.api` 的形状还要看
-      [ADR-034](../.claude/rules/adrs/ADR-034-frontend-rolling-pin.md) 钉住的前端:
-      `packages/app/src/app.tsx` 里是 `window.api?.setTitlebar?.(…)` —— **可选链会让改名静默 no-op**,
-      没有任何门会红。要动就重生 `frontend/codepuppy-patches/codepuppy-frontend.patch` 并跑
-      `bash scripts/assert-frontend-patch-roundtrip.sh`。
+      → 动 `window.api` 的形状:renderer 里凡是 `window.api?.x?.(…)` 的**可选链调用会让改名静默 no-op**,
+      没有任何门会红 —— 改名时把 renderer 里的调用点一起搜出来改掉(前端只有 `packages/ui-mac/src/renderer` 一份,ADR-056)。
 
 - [ ] **从既有 ledger / receipt 恢复** —— 用户盘上 `<root>/installs.json` 的
       v1 receipts / v2 records / v3 `packageGraphs`+`claims`

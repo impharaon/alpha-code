@@ -115,9 +115,6 @@ const CODEPUPPY_EDIT = { 1: 'export const l1 = "alpha" // alpha takeover' }
 const UPSTREAM_FAR = { 12: 'export const l12 = "upstream" // upstream change' }
 const UPSTREAM_SAME = { 1: 'export const l1 = "upstream" // upstream change' }
 
-const VENDOR_TGZ = "vendor/opencode-ai-client-1.17.13.tgz"
-const TGZ_BYTES = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff])
-
 type Shape =
   /** 上游只改非接管文件 */
   | "plain"
@@ -131,7 +128,7 @@ type Shape =
 type Fixture = { repo: string; work: string; oldDev: string; newDev: string; oldAlpha: string }
 
 /**
- * 真实世界的缩比:dev = 上游(含 ADR-034 的 pin 前端),alpha = 前端 SOT 补丁 + 生产守卫副本 +
+ * 真实世界的缩比:dev = 上游,alpha = 生产守卫副本 +
  * 改过的接管文件;dev 前进一步。结束时工作树停在 dev —— 与生产里 intake 运行时一致
  * (上一步 `Fast-forward dev` 刚 checkout 了它)。
  */
@@ -144,35 +141,12 @@ function fixture(
   mkdirSync(repo, { recursive: true })
 
   git(repo, ["init", "-q", "-b", "dev"])
-  write(repo, "packages/app/src/app.tsx", "export function App() {\n  return null // upstream\n}\n")
-  write(repo, "packages/app/package.json", `${JSON.stringify({ name: "app" }, null, 2)}\n`)
-  write(repo, "packages/ui/src/button.tsx", "export const button = 1\n")
-  write(
-    repo,
-    "packages/session-ui/package.json",
-    `${JSON.stringify({ name: "session-ui", dependencies: { "@opencode-ai/client": `file:../app/${VENDOR_TGZ}` } }, null, 2)}\n`,
-  )
   write(repo, ENGINE, "export const engine = 1\n")
   write(repo, TAKEOVER, takeoverBody())
   write(repo, "bun.lock", '{\n  "lockfileVersion": 1\n}\n')
   const pin = commitAll(repo, "upstream pin")
 
   git(repo, ["checkout", "-q", "-b", "alpha"])
-  write(repo, "packages/app/src/app.tsx", "export function App() {\n  return AppSurfaces() // alpha seam\n}\n")
-  write(
-    repo,
-    "packages/app/package.json",
-    `${JSON.stringify({ name: "app", exports: { "./surface/session": "./src/pages/session.tsx" } }, null, 2)}\n`,
-  )
-  write(repo, `packages/app/${VENDOR_TGZ}`, TGZ_BYTES)
-  commitAll(repo, "alpha frontend delta")
-  const patch = Bun.spawnSync(["git", "diff", "--binary", pin, "--", "packages/app", "packages/ui"], {
-    cwd: repo,
-    env: { PATH: BASE_PATH, ...GIT_ENV },
-  })
-  if (patch.exitCode !== 0) throw new Error(`夹具生成 SOT 补丁失败:${patch.stderr.toString()}`)
-  write(repo, "frontend/frontend-pin.lock", `pin=${pin} # fixture\n`)
-  write(repo, "frontend/codepuppy-patches/codepuppy-frontend.patch", patch.stdout.toString())
   // 生产守卫的原样副本 —— 接管清单只有它一份。
   mkdirSync(join(repo, "scripts"), { recursive: true })
   copyFileSync(GUARD, join(repo, "scripts/north-star-guard.sh"))
@@ -180,7 +154,7 @@ function fixture(
   write(repo, TAKEOVER, takeoverBody(CODEPUPPY_EDIT))
   if (shape === "unregistered") write(repo, ENGINE, "export const engine = 2 // alpha\n")
   for (const [path, body] of Object.entries(opts.alphaFiles ?? {})) write(repo, path, body)
-  const oldAlpha = commitAll(repo, "alpha: SOT + takeover")
+  const oldAlpha = commitAll(repo, "alpha: takeover")
 
   git(repo, ["checkout", "-q", "dev"])
   if (shape === "plain") write(repo, ENGINE, "export const engine = 9 // upstream only\n")

@@ -3,8 +3,9 @@
 // 端到端的用户可观察判据在 test-component/file-viewer.cases.ts(真 Dialog 驱动,断言落在
 // 朝 main 去的 native-view-place 放置那条边)。这里只钉两件那份用例照不到的事:
 //   ①计数器本身(嵌套模态、重复 release);
-//   ②settings 这个**不走 dialog-core 模态栈**的生产者确实上报了 —— 它的组件用例跑在
-//     独立 Vite bundle 里(自带一份 modal-presence 实例),模块级断言够不着,故为源级 ratchet。
+//   ②不走 dialog-core 模态栈的生产者确实上报了(外壳的对话框栈、⌘K 面板),而设置页在新外壳里是一个模式、
+//     不是叠在工作区上的整页 —— 原生视图经 desktopMode() 让位;它们的组件用例跑在独立 bundle 里
+//     (自带一份 modal-presence 实例),模块级断言够不着,故为源级 ratchet。
 
 import { describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
@@ -12,7 +13,9 @@ import { join } from "node:path"
 import { enterModal, modalPresent, subscribeModalPresence } from "./modal-presence"
 
 const dialogCore = readFileSync(join(import.meta.dir, "dialog-core.ts"), "utf8")
-const settings = readFileSync(join(import.meta.dir, "settings.tsx"), "utf8")
+const shellDialogs = readFileSync(join(import.meta.dir, "../stores/dialog.tsx"), "utf8")
+const palette = readFileSync(join(import.meta.dir, "../features/command-palette/command-palette.tsx"), "utf8")
+const shellMode = readFileSync(join(import.meta.dir, "../shell/mode.ts"), "utf8")
 const overlayView = readFileSync(
   join(import.meta.dir, "session-rail/files/file-viewer-view.tsx"),
   "utf8",
@@ -74,9 +77,16 @@ describe("#1173 producers and the single consumer are wired", () => {
     })
   })
 
-  test("the settings page reports presence (a full page over the workspace, not on the dialog stack)", () => {
-    expect(settings).toContain(`import { enterModal } from "./modal-presence"`)
-    expect(settings).toContain("onCleanup(enterModal())")
+  test("the shell dialog stack and the ⌘K palette report presence (not on the dialog-core stack)", () => {
+    expect(shellDialogs).toContain(`import { enterModal } from "../codepuppy-ui/modal-presence"`)
+    expect(shellDialogs).toContain("leaveModal = enterModal()")
+    expect(palette).toContain(`import { enterModal } from "../../codepuppy-ui/modal-presence"`)
+    expect(palette).toContain("onCleanup(enterModal())")
+  })
+
+  test("the settings page yields native views as a shell mode: setShellMode writes the flag desktopMode() reads", () => {
+    expect(shellMode).toContain(`setSettingsOpen(mode === "settings")`)
+    expect(placementStore).toContain(`if (settingsOpen()) return "settings"`)
   })
 
   test("the window placement source is the consumer and forwards to main's coordinator (design §4.3)", () => {

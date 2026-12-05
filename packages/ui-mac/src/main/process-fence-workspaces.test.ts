@@ -19,9 +19,10 @@ import {
   writeWorkspaceTruth,
 } from "./process-fence-workspaces"
 import { environmentMutableRoot } from "./codepuppy-environment"
-import { GLOBAL_RENDERER_STORE, TABS_INFO_KEY, TABS_KEY, TABS_RECENT_KEY } from "./tabs-preclean"
+import { GLOBAL_RENDERER_STORE, TABS_INFO_KEY, TABS_KEY, TABS_RECENT_KEY } from "./process-fence-profile"
 import { createDeepLinkQueue } from "./deep-link-queue"
 import { relativeImportClosure } from "./process-fence-write-sites"
+import { createTabsState, TABS_STORAGE } from "../renderer/stores/tabs"
 
 const STATE_ROOT = "/Users/alpha/Library/Application Support/codepuppy-state"
 const eligibilityFixture = {
@@ -267,6 +268,44 @@ describe("bootFenceWorkspaceTruth —— 播种 / 装载 + 检疫 / 坏文件不
       expect(readFileSync(truthPath, "utf8")).toBe('{"v":1,"workspaces":["/Users/alpha/proj-new","/Users/alpha/proj-s"]}\n')
       expect(tracker.quarantined).toEqual(["/Users/alpha/Library/LaunchAgents"])
     })
+  })
+
+  test("现行窗口外壳的页签 store(renderer/stores/tabs.tsx)写进的就是这个文件这个键;会话页签自带目录,开过的项目进真源,关掉就出", async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "fence-ws-")))
+    try {
+      const truthPath = join(dir, "prod.json")
+      const tracker = bootFenceWorkspaceTruth({ ...eligibilityFixture, truthPath, store: { tabs: undefined, recent: undefined, info: undefined }, fs: { ...fs, writeLayerFile }, log: () => {} })
+      // renderer 的宿主存储 = 一个桶名下的 key/value;IPC store-set 落到 main 后就是 noteRendererStoreSet(桶, 键, 值)。
+      const bucket = (name: string) => ({
+        getItem: async () => null,
+        setItem: async (key: string, value: string) => void tracker.noteRendererStoreSet(name, key, value),
+        removeItem: async (key: string) => void tracker.noteRendererStoreDelete(name, key),
+      })
+      const tabs = createTabsState(bucket(TABS_STORAGE.bucket), () => "d1")
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      tracker.userOpened.register({ server: "sidecar", directory: "/Users/alpha/proj-s" })
+      tracker.userOpened.register({ server: "sidecar", directory: "/Users/alpha/proj-d" })
+      tabs.addSessionTab({ server: "sidecar", sessionId: "ses_1", directory: "/Users/alpha/proj-s" })
+      tabs.newDraft({ server: "sidecar", directory: "/Users/alpha/proj-d" })
+      expect(readFileSync(truthPath, "utf8")).toBe('{"v":1,"workspaces":["/Users/alpha/proj-s","/Users/alpha/proj-d"]}\n')
+      // 草稿发出:目录随草稿转到会话页签,不丢
+      tabs.promoteDraft("d1", { server: "sidecar", sessionId: "ses_2" })
+      expect(readFileSync(truthPath, "utf8")).toBe('{"v":1,"workspaces":["/Users/alpha/proj-s","/Users/alpha/proj-d"]}\n')
+      tabs.removeTab("sidecar\nses_1")
+      expect(readFileSync(truthPath, "utf8")).toBe('{"v":1,"workspaces":["/Users/alpha/proj-d"]}\n')
+      // 对照臂:同样的页签写进别的桶(此前的 default.dat)⇒ 真源一个字都不动
+      const stray = createTabsState(bucket("default.dat"), () => "d2")
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      stray.addSessionTab({ server: "sidecar", sessionId: "ses_3", directory: "/Users/alpha/proj-s" })
+      expect(readFileSync(truthPath, "utf8")).toBe('{"v":1,"workspaces":["/Users/alpha/proj-d"]}\n')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("旧版本留在同一个键里的页签形状(会话页签目录在 tabs.info)照旧读", () => {
+    expect(workspacesFromRendererTabs({ tabs: JSON.stringify([{ type: "session", server: "sidecar", sessionID: "s1" }]), recent: undefined, info: JSON.stringify({ "sidecar\n/session/s1": { directory: "/Users/alpha/legacy" } }) })).toEqual(["/Users/alpha/legacy"])
+    expect(workspacesFromRendererTabs({ tabs: JSON.stringify([{ type: "session", server: "sidecar", sessionId: "s1", directory: "/Users/alpha/now" }, { type: "session", server: "wsl:x", sessionId: "s2", directory: "/Users/alpha/remote" }]), recent: undefined, info: undefined })).toEqual(["/Users/alpha/now"])
   })
 
   test("只认 opencode.global.dat 的三个 tab 键:别的 store / 别的键 / 内容没变 ⇒ 一个字节不写", () => {

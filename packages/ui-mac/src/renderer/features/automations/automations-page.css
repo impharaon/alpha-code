@@ -1,0 +1,3 @@
+/* 既有自动化面板在外壳主区内按文档流排版(不再贴窗口定位)。 */
+.ui-feature-host[data-feature="automations"] { flex: 1; min-height: 0; height: 100%; display: flex; flex-direction: column; overflow: auto; }
+.ui-feature-host[data-feature="automations"] > .codepuppy-page { position: static; inset: auto; flex: 1; min-height: 0; border-radius: 0; box-shadow: none; }

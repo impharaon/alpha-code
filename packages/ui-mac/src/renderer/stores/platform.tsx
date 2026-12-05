@@ -1,6 +1,6 @@
 // Slice 2c(#1910,ADR-056 决定 2「PlatformProvider / useWslServers」):窗口级宿主能力的 Solid 上下文。
 //
-// 取代冻结包 `@opencode-ai/app` 的 `PlatformProvider`/`usePlatform`/`useWslServers`。宿主能力本体见
+// 取代冻结包 `冻结 app 包` 的 `PlatformProvider`/`usePlatform`/`useWslServers`。宿主能力本体见
 // `services/platform.ts`;这里只负责把它交给组件树,以及把 WSL 连接状态做成可订阅的信号
 // (先读一次快照,再收 `state` 事件;非 Windows 没有 `wslServers`,信号恒为 undefined)。
 import { createContext, createSignal, onCleanup, useContext, type Accessor, type ParentProps } from "solid-js"

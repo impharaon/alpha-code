@@ -1,6 +1,6 @@
 // R-08 (design §4.8, AC-06) release:prep's version stage, offline: the strict version parser, the channel rule, and the
 // write of packages/ui-mac/package.json + every consumer pin (the same enumeration #1255 judges), on a synthetic tree
-// with the real pin layout. `bun install`, the catalog sync and the sampler run only in a real prep.
+// with the real pin layout. `bun install` and the catalog sync run only in a real prep.
 import { afterEach, describe, expect, test } from "bun:test"
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"

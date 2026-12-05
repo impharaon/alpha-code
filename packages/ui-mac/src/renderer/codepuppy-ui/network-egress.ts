@@ -1,16 +1,17 @@
-import { ServerScope } from "../../../../codepuppy-app/src/utils/server-scope"
 import { createStore, reconcile } from "solid-js/store"
 import type { EgressApproval, NetworkEgressApi, RuntimeTier, SessionRef } from "../../shared/network-egress-wire"
 import { sandboxApplied, sandboxGeneration } from "./sandbox-state"
+
+/** The built-in sidecar, or the server whose key is the canonical local engine URL. */
+const isLocalServer = (key: string, canonicalLocal?: string) => key === "sidecar" || key === canonicalLocal
 
 export async function networkSessionRef(identity: { serverKey?: string; directory: string; sessionID: string }): Promise<SessionRef | undefined> {
   const generation = sandboxGeneration()
   if (!sandboxApplied() || generation === undefined || typeof window === "undefined") return
   if (identity.serverKey) {
-    const key = identity.serverKey as Parameters<typeof ServerScope.fromServerKey>[0]
-    if (ServerScope.fromServerKey(key) !== ServerScope.local) {
+    if (!isLocalServer(identity.serverKey)) {
       const local = await window.api.awaitInitialization()
-      if (ServerScope.fromServerKey(key, local.url as typeof key) !== ServerScope.local) return
+      if (!isLocalServer(identity.serverKey, local.url)) return
     }
   }
   if (generation !== sandboxGeneration()) throw new Error("network egress: engine generation changed")

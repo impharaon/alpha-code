@@ -324,9 +324,8 @@ docs/architecture/claude-plugin-corpus-component-scale.md	alpha-web	1	external-a
 docs/architecture/claude-plugin-corpus-component-scale.md	ARCH-alpha-code-claude-plugin-corpus-component-scale	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 docs/architecture/codepuppy-connection-lifetime.md	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 docs/architecture/codepuppy-connection-lifetime.md	ARCH-alpha-code-codepuppy-connection-lifetime	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-docs/architecture/constraints.md	alpha-code	17	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
+docs/architecture/constraints.md	alpha-code	15	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 docs/architecture/constraints.md	./alpha-cloud-authority alpha-cloud-authority alpha-code	1	upstream	导出路径由未接管的上游文件 packages/plugin/package.json 声明,改名要先接管那个文件(另需 ADR)
-docs/architecture/constraints.md	.code-puppy alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 docs/architecture/constraints.md	ARCH-alpha-code-constraints	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 docs/architecture/engine-command-and-event-surface.md	alpha-code	3	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 docs/architecture/engine-command-and-event-surface.md	alpha-web alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
@@ -528,73 +527,6 @@ docs/runbooks/uninstall.md	alpha-code	1	external-anchor	GitHub 仓库名 alpha-c
 docs/runbooks/uninstall.md	Support/alpha-code/	1	historical	REQ-053 旧版行为记录中的 S14 前桌面目录；保留历史内容，不作为当前清空范围
 docs/runbooks/uninstall.md	/.alpha/	2	historical	记录退役根 .alpha(已退役、零读写)的历史说明
 docs/runbooks/uninstall.md	RUNBOOK-alpha-code-uninstall	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/app.tsx	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/app.tsx	Alpha	1	historical	冻结的 0.1.26 前端,不可编辑:#1668 的退出条件要求这棵树与已发布的 0.1.26 逐字节一致,注释里的旧品牌词随冻结原样保留
-packages/codepuppy-app/src/i18n/am.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/ar.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/az.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/bg.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/bn.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/br.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/bs.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/ca.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/cs.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/da.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/de.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/dv.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/dz.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/el.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/en.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/es.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/et.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/fa.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/fi.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/fo.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/fr.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/hi.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/hr.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/hu.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/hy.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/id.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/is.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/it.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/ja.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/ka.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/km.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/ko.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/lo.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/lt.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/lv.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/mk.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/mn.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/ms.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/my.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/ne.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/nl.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/no.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/pa.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/pl.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/ro.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/ru.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/si.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/sk.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/sl.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/sq.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/sr.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/sv.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/tg.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/th.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/tk.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/tr.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/uk.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/ur.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/uz.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/vi.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/i18n/zht.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/pages/draft-route-gate.tsx	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/codepuppy-app/src/pages/layout/deep-links.ts	Alpha	1	historical	冻结的 0.1.26 前端,不可编辑:#1668 的退出条件要求这棵树与已发布的 0.1.26 逐字节一致,注释里的旧品牌词随冻结原样保留
-packages/codepuppy-app/src/pages/session/timeline/message-timeline.tsx	--v2-alpha-light-2 --v2-alpha-light-0	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-app/src/surface/terminal.ts	Alpha	1	historical	冻结的 0.1.26 前端,不可编辑:#1668 的退出条件要求这棵树与已发布的 0.1.26 逐字节一致,注释里的旧品牌词随冻结原样保留
 packages/codepuppy-contracts-consumer/alpha-platform.lock.json	contracts/v1/alpha-wire-contracts.schema.json	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/codepuppy-contracts-consumer/alpha-platform.lock.json	contracts/v1/fixtures/consumers/alpha-code-224/cloud-and-artifact.json	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/codepuppy-contracts-consumer/alpha-platform.lock.json	contracts/v1/fixtures/consumers/alpha-web-22/platform-access-claims.json	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
@@ -656,153 +588,6 @@ packages/codepuppy-contracts-consumer/src/decode.ts	../vendor/alpha-web/contract
 packages/codepuppy-contracts-consumer/src/decode.ts	../vendor/alpha-web/contracts/web-chat-archive/turn-upload-response.v1.schema.json	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/codepuppy-contracts-consumer/src/decode.ts	alpha-platform.lock.json alpha-web.lock.json	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/alpha-wire-contracts.schema.json	文件名	1	external-anchor	文件名由别的仓定义并按锁文件 / vendor 逐字节钉住:仓库名派生的锁文件名、alpha-platform 产出的 vendor 文件名,owner D3 未裁仓库名,不改
-packages/codepuppy-session-ui/src/v2/components/prompt-input/index.tsx	--v2-alpha-light-20 --v2-alpha-light-0	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/script/colors.txt	--v2-alpha-dark-8	2	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/script/colors.txt	--v2-alpha-dark-10	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/script/colors.txt	--v2-alpha-dark-20	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/script/colors.txt	--v2-alpha-dark-4	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/script/colors.txt	--v2-alpha-light-12	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/script/colors.txt	--v2-alpha-light-24	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/script/colors.txt	--v2-alpha-dark-40	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/script/colors.txt	--v2-alpha-light-100	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/script/colors.txt	--v2-alpha-light-0	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/components/list.stories.tsx	Alpha	3	upstream	上游 OpenCode 原文里的普通英文词 Alpha(透明度色阶 Alpha Dark / Light 的说明、stories 的 Alpha / Beta / Gamma 示例值),不是品牌;#1668 原样恢复的 0.1.26 前端,不改
-packages/codepuppy-ui/src/components/select.stories.tsx	Alpha	1	upstream	上游 OpenCode 原文里的普通英文词 Alpha(透明度色阶 Alpha Dark / Light 的说明、stories 的 Alpha / Beta / Gamma 示例值),不是品牌;#1668 原样恢复的 0.1.26 前端,不改
-packages/codepuppy-ui/src/components/tabs.stories.tsx	Alpha	2	upstream	上游 OpenCode 原文里的普通英文词 Alpha(透明度色阶 Alpha Dark / Light 的说明、stories 的 Alpha / Beta / Gamma 示例值),不是品牌;#1668 原样恢复的 0.1.26 前端,不改
-packages/codepuppy-ui/src/theme/themes/oc-2.json	--v2-alpha-dark-8	2	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/themes/oc-2.json	--v2-alpha-dark-10	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/themes/oc-2.json	--v2-alpha-dark-20	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/themes/oc-2.json	--v2-alpha-dark-4	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/themes/oc-2.json	--v2-alpha-light-12	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/themes/oc-2.json	--v2-alpha-light-24	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/themes/oc-2.json	--v2-alpha-dark-40	4	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/themes/oc-2.json	--v2-alpha-light-100	2	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/themes/oc-2.json	--v2-alpha-light-0	2	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/themes/oc-2.json	--v2-alpha-dark-4 --v2-alpha-dark-8 --v2-alpha-dark-12 --v2-alpha-dark-0	3	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/themes/oc-2.json	--v2-alpha-dark-10 --v2-alpha-dark-14 --v2-alpha-dark-0	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/themes/oc-2.json	--v2-alpha-dark-20 --v2-alpha-light-14 --v2-alpha-dark-6 --v2-alpha-dark-0	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/themes/oc-2.json	--v2-alpha-dark-8 --v2-alpha-dark-10	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/themes/oc-2.json	--v2-alpha-dark-10 --v2-alpha-dark-20	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/themes/oc-2.json	--v2-alpha-light-6	2	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/themes/oc-2.json	--v2-alpha-light-8	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/themes/oc-2.json	--v2-alpha-light-10	2	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/themes/oc-2.json	--v2-alpha-light-20	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/themes/oc-2.json	--v2-alpha-dark-24	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/themes/oc-2.json	--v2-alpha-dark-60	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/themes/oc-2.json	--v2-alpha-dark-30 --v2-alpha-light-16 --v2-alpha-light-6	3	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/themes/oc-2.json	--v2-alpha-dark-40 --v2-alpha-light-20 --v2-alpha-light-10	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/themes/oc-2.json	--v2-alpha-dark-40 --v2-alpha-light-40 --v2-alpha-light-0 --v2-alpha-light-30	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/themes/oc-2.json	--v2-alpha-light-10 --v2-alpha-light-0 --v2-alpha-light-16	2	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/v2/default-primitives.ts	Alpha	1	upstream	上游 OpenCode 原文里的普通英文词 Alpha(透明度色阶 Alpha Dark / Light 的说明、stories 的 Alpha / Beta / Gamma 示例值),不是品牌;#1668 原样恢复的 0.1.26 前端,不改
-packages/codepuppy-ui/src/theme/v2/mapping.ts	v2-alpha-dark-8	2	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/v2/mapping.ts	v2-alpha-dark-10	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/v2/mapping.ts	v2-alpha-dark-20	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/v2/mapping.ts	v2-alpha-dark-4	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/v2/mapping.ts	v2-alpha-light-12	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/v2/mapping.ts	v2-alpha-light-24	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/v2/mapping.ts	v2-alpha-dark-40	2	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/v2/mapping.ts	v2-alpha-light-100	2	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/v2/mapping.ts	v2-alpha-light-0	2	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/v2/mapping.ts	--v2-alpha-dark-4 --v2-alpha-dark-8 --v2-alpha-dark-12 --v2-alpha-dark-0	3	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/v2/mapping.ts	--v2-alpha-dark-10 --v2-alpha-dark-14 --v2-alpha-dark-0	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/v2/mapping.ts	--v2-alpha-dark-20 --v2-alpha-light-14 --v2-alpha-dark-6 --v2-alpha-dark-0	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/v2/mapping.ts	--v2-alpha-dark-40	2	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/v2/mapping.ts	--v2-alpha-dark-8 --v2-alpha-dark-10	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/v2/mapping.ts	--v2-alpha-dark-10 --v2-alpha-dark-20	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/v2/mapping.ts	v2-alpha-light-6	2	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/v2/mapping.ts	v2-alpha-light-8	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/v2/mapping.ts	v2-alpha-light-10	2	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/v2/mapping.ts	v2-alpha-light-20	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/v2/mapping.ts	v2-alpha-dark-24	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/v2/mapping.ts	v2-alpha-dark-60	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/v2/mapping.ts	--v2-alpha-dark-30 --v2-alpha-light-16 --v2-alpha-light-6	3	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/v2/mapping.ts	--v2-alpha-dark-40 --v2-alpha-light-20 --v2-alpha-light-10	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/v2/mapping.ts	--v2-alpha-dark-40 --v2-alpha-light-40 --v2-alpha-light-0 --v2-alpha-light-30	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/v2/mapping.ts	--v2-alpha-light-10 --v2-alpha-light-0 --v2-alpha-light-16	2	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/theme/v2/resolve.ts	Alpha	1	upstream	上游 OpenCode 原文里的普通英文词 Alpha(透明度色阶 Alpha Dark / Light 的说明、stories 的 Alpha / Beta / Gamma 示例值),不是品牌;#1668 原样恢复的 0.1.26 前端,不改
-packages/codepuppy-ui/src/v2/components/avatar-v2.css	--v2-alpha-light-16 --v2-alpha-light-0	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/components/button-v2.css	--v2-alpha-light-20 --v2-alpha-light-0	3	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/components/checkbox-v2.css	--v2-alpha-light-6 --v2-alpha-light-0	2	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/components/checkbox-v2.css	--v2-alpha-light-20 --v2-alpha-light-0	2	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/components/icon-button-v2.css	--v2-alpha-light-20 --v2-alpha-light-0	3	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/components/inline-input-v2.css	--v2-alpha-light-2 --v2-alpha-light-0	2	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/components/line-comment-v2.css	--v2-alpha-light-2 --v2-alpha-light-0	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/components/project-avatar-v2.css	--v2-alpha-light-16 --v2-alpha-light-0	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/components/project-avatar-v2.css	--v2-alpha-dark-20	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/components/radio-v2.css	--v2-alpha-light-6 --v2-alpha-light-0	2	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/components/radio-v2.css	--v2-alpha-light-20 --v2-alpha-light-0	2	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/components/select-v2.css	--v2-alpha-light-2 --v2-alpha-light-0	3	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/components/switch-v2.css	--v2-alpha-light-0 --v2-alpha-light-20	2	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/components/switch-v2.css	--v2-alpha-light-0 --v2-alpha-light-10	2	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/components/text-input-v2.css	--v2-alpha-light-2 --v2-alpha-light-0	2	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/components/textarea-v2.css	--v2-alpha-light-2 --v2-alpha-light-0	2	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/colors.css	Alpha	2	upstream	上游 OpenCode 原文里的普通英文词 Alpha(透明度色阶 Alpha Dark / Light 的说明、stories 的 Alpha / Beta / Gamma 示例值),不是品牌;#1668 原样恢复的 0.1.26 前端,不改
-packages/codepuppy-ui/src/v2/styles/colors.css	--v2-alpha-dark-100:	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/colors.css	--v2-alpha-dark-90:	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/colors.css	--v2-alpha-dark-80:	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/colors.css	--v2-alpha-dark-70:	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/colors.css	--v2-alpha-dark-60:	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/colors.css	--v2-alpha-dark-50:	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/colors.css	--v2-alpha-dark-40:	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/colors.css	--v2-alpha-dark-30:	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/colors.css	--v2-alpha-dark-24:	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/colors.css	--v2-alpha-dark-20:	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/colors.css	--v2-alpha-dark-16:	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/colors.css	--v2-alpha-dark-14:	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/colors.css	--v2-alpha-dark-12:	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/colors.css	--v2-alpha-dark-10:	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/colors.css	--v2-alpha-dark-8:	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/colors.css	--v2-alpha-dark-6:	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/colors.css	--v2-alpha-dark-4:	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/colors.css	--v2-alpha-dark-2:	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/colors.css	--v2-alpha-dark-0:	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/colors.css	--v2-alpha-light-100:	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/colors.css	--v2-alpha-light-90:	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/colors.css	--v2-alpha-light-80:	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/colors.css	--v2-alpha-light-70:	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/colors.css	--v2-alpha-light-60:	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/colors.css	--v2-alpha-light-50:	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/colors.css	--v2-alpha-light-40:	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/colors.css	--v2-alpha-light-30:	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/colors.css	--v2-alpha-light-24:	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/colors.css	--v2-alpha-light-20:	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/colors.css	--v2-alpha-light-16:	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/colors.css	--v2-alpha-light-14:	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/colors.css	--v2-alpha-light-12:	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/colors.css	--v2-alpha-light-10:	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/colors.css	--v2-alpha-light-8:	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/colors.css	--v2-alpha-light-6:	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/colors.css	--v2-alpha-light-4:	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/colors.css	--v2-alpha-light-2:	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/colors.css	--v2-alpha-light-0:	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/theme.css	--v2-alpha-dark-8	6	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/theme.css	--v2-alpha-dark-10	6	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/theme.css	--v2-alpha-dark-20	6	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/theme.css	--v2-alpha-dark-4	2	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/theme.css	--v2-alpha-light-12	2	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/theme.css	--v2-alpha-light-24	2	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/theme.css	--v2-alpha-dark-40	10	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/theme.css	--v2-alpha-light-100	4	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/theme.css	--v2-alpha-light-0	9	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/theme.css	--v2-alpha-dark-4 --v2-alpha-dark-8	6	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/theme.css	--v2-alpha-dark-12 --v2-alpha-dark-0	6	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/theme.css	--v2-alpha-dark-10 --v2-alpha-dark-14	2	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/theme.css	--v2-alpha-dark-0	4	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/theme.css	--v2-alpha-light-14 --v2-alpha-dark-6	2	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/theme.css	--v2-alpha-light-6	7	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/theme.css	--v2-alpha-light-8	2	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/theme.css	--v2-alpha-light-10	8	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/theme.css	--v2-alpha-light-20	3	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/theme.css	--v2-alpha-dark-24	2	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/theme.css	--v2-alpha-light-30	3	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/theme.css	--v2-alpha-dark-30	9	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/theme.css	--v2-alpha-light-16	7	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/theme.css	--v2-alpha-light-40	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/theme.css	--v2-alpha-dark-60	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/theme.css	--v2-alpha-light-16 --v2-alpha-light-6	3	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/theme.css	--v2-alpha-dark-40 --v2-alpha-light-20	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/theme.css	--v2-alpha-dark-40 --v2-alpha-light-40	1	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
-packages/codepuppy-ui/src/v2/styles/theme.css	--v2-alpha-light-10 --v2-alpha-light-0	2	upstream	上游 OpenCode v2 设计体系的透明度色阶名(--v2-alpha-*,alpha 指透明度,不是品牌);#1668 把 0.1.26 前端原样恢复到 Code Puppy 路径,色阶名随上游,不改
 packages/ext/README.md	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ext/package.json	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ext/src/cloud-vision.ts	alpha-platform	3	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
@@ -826,22 +611,6 @@ packages/ui-mac/scripts/export-codepuppy-names.ts	alpha-code	1	external-anchor	G
 packages/ui-mac/scripts/export-codepuppy-names.ts	cloud_cloud_	2	retired-guard	#1568 第一方命名导出器的旧名判据本身
 packages/ui-mac/scripts/release-manifest.ts	impharaon/alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/scripts/target-arch.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/engine-adapter/fixtures/catalog.json	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/engine-adapter/fixtures/command.json	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/engine-adapter/fixtures/continue.json	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/engine-adapter/fixtures/events.json	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/engine-adapter/fixtures/files.json	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/engine-adapter/fixtures/lineage.json	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/engine-adapter/fixtures/parity.json	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/engine-adapter/fixtures/passthrough.json	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/engine-adapter/fixtures/permission-asked.json	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/engine-adapter/fixtures/permission-reply.json	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/engine-adapter/fixtures/question.json	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/engine-adapter/fixtures/read-tool.json	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/engine-adapter/fixtures/routes.json	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/engine-adapter/fixtures/todo.json	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/engine-adapter/fixtures/tools.json	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/engine-adapter/fixtures/turn-diff.json	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/main/artifact-ipc.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/main/artifact-manifest.ts	alpha-code	2	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/main/artifact-service.ts	alpha-code	2	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
@@ -984,11 +753,6 @@ packages/ui-mac/src/renderer/codepuppy-ui/brand-icon.tsx	alpha-code	1	external-a
 packages/ui-mac/src/renderer/codepuppy-ui/codepuppy-composer.css	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/renderer/codepuppy-ui/codepuppy-composer.tsx	alpha-code	2	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/renderer/codepuppy-ui/codepuppy-new-session.tsx	/Alpha	1	historical	ADR-025 历史目录名 Alpha 的路径字面量或原名记录，本票冻结路径名，不作为现行品牌改写
-packages/ui-mac/src/renderer/codepuppy-ui/codepuppy-session-search-test-runtime.tsx	/repos/alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/renderer/codepuppy-ui/codepuppy-session-search-test-runtime.tsx	prj_alpha-code	3	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/renderer/codepuppy-ui/codepuppy-session-search-test-runtime.tsx	/repos/alpha-web prj_alpha-web	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/renderer/codepuppy-ui/codepuppy-session-search-test-runtime.tsx	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/renderer/codepuppy-ui/codepuppy-session-search-test-runtime.tsx	alpha-web /repos/alpha-web	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/renderer/codepuppy-ui/default-workspace.ts	alpha-code /Alpha	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改；同一行 ~/Alpha 是历史工作目录字面量，本票冻结路径名
 packages/ui-mac/src/renderer/codepuppy-ui/default-workspace.ts	/Alpha	1	historical	ADR-025 历史目录名 Alpha 的路径字面量或原名记录，本票冻结路径名，不作为现行品牌改写
 packages/ui-mac/src/renderer/codepuppy-ui/model-picker-core.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
@@ -1002,27 +766,11 @@ packages/ui-mac/src/renderer/extensions/catalog-types.ts	alpha-platform	1	extern
 packages/ui-mac/src/renderer/i18n/en.ts	alpha-platform	2	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/renderer/i18n/zh.ts	alpha-platform	2	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/renderer/logo-codepuppy.tsx	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/renderer/sidebar/codepuppy-sidebar.tsx	alpha-platform	3	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/renderer/sidebar/codepuppy-sidebar.tsx	alpha-code /Alpha	2	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改；同一行 ~/Alpha 是历史工作目录字面量，本票冻结路径名
-packages/ui-mac/src/renderer/sidebar/codepuppy-sidebar.tsx	/Alpha	3	historical	ADR-025 历史目录名 Alpha 的路径字面量或原名记录，本票冻结路径名，不作为现行品牌改写
-packages/ui-mac/src/renderer/sidebar/shell-commands-test-runtime.tsx	/repos/alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/renderer/sidebar/shell-commands-test-runtime.tsx	prj_alpha-code	7	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/renderer/sidebar/shell-commands-test-runtime.tsx	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/renderer/sidebar/sidebar-state.ts	alpha.sidebar.collapsed	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
 packages/ui-mac/src/renderer/sidebar/sidebar-state.ts	alpha.sidebar.expanded	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
 packages/ui-mac/src/renderer/sidebar/sidebar-state.ts	alpha.sidebar.hidden	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
 packages/ui-mac/src/renderer/sidebar/sidebar-state.ts	alpha.sidebar.viewed	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
-packages/ui-mac/src/renderer/sidebar/start-draft-test-runtime.tsx	/repos/alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/renderer/sidebar/start-draft-test-runtime.tsx	prj_alpha-code	2	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/renderer/sidebar/start-draft-test-runtime.tsx	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/renderer/sidebar/start-draft-test-runtime.tsx	/Users/tester/Alpha	1	user-content	测试夹具或生成器里模拟的用户内容（样例标题、目录、供应商或连接名称），不是产品品牌
-packages/ui-mac/src/renderer/sidebar/start-draft-test-runtime.tsx	/Alpha	2	user-content	测试夹具或生成器里模拟的用户内容（样例标题、目录、供应商或连接名称），不是产品品牌
-packages/ui-mac/src/renderer/sidebar/start-draft-test-runtime.tsx	Alpha	1	user-content	测试夹具或生成器里模拟的用户内容（样例标题、目录、供应商或连接名称），不是产品品牌
 packages/ui-mac/src/renderer/sidebar/use-projects.ts	/Alpha	2	historical	ADR-025 历史目录名 Alpha 的路径字面量或原名记录，本票冻结路径名，不作为现行品牌改写
-packages/ui-mac/src/renderer/surface-remount-test-runtime.tsx	/repos/alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/renderer/surface-remount-test-runtime.tsx	prj_alpha-code alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/renderer/surface-remount-test-runtime.tsx	prj_alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/renderer/surface-remount-test-runtime.tsx	/Users/tester/Alpha	1	user-content	测试夹具或生成器里模拟的用户内容（样例标题、目录、供应商或连接名称），不是产品品牌
 packages/ui-mac/src/renderer/theme-codepuppy.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/shared/catalog-curation.ts	alpha-web	4	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/shared/catalog-curation.ts	alpha-web@a7f79c6 alpha-web	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
@@ -1045,9 +793,6 @@ packages/ui-mac/src/shared/office-preview.ts	alpha-code	1	external-anchor	GitHub
 packages/ui-mac/test-component/inline-preview.fixture.ts	../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/producer/artifact-list.json	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/test-component/process-fold.fixture.ts	alpha-cloud	1	historical	#1568 已改掉的旧模型可见名 / 注册常量,这里是描述旧名的历史说明
 packages/ui-mac/test-fixtures/claude-plugin-corpus.json	Alpha	1	third-party	#848 从 ~/.claude/plugins/marketplaces 采集的真实插件语料逐字快照，保留第三方原文
-packages/ui-mac/test-fixtures/engine-adapter-sampler/sample.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/test-live/req087/harness.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/test-live/req087/webhost/main.tsx	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/test-visual/cloud-preflight.tsx	../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/producer/account-status.json	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/test-visual/cloud-preflight.tsx	../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/producer/cloud-job-accepted.json	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 scripts/artifact-memory-gate.sh	alpha-work	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
@@ -1064,7 +809,6 @@ scripts/disable-upstream-workflows.sh	impharaon/alpha-code	1	external-anchor	Git
 scripts/known-fails-compare.py	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 scripts/module-size-ratchet.tsv	alpha-web alpha-ask alpha-code	1	historical	#1568 已改掉的旧模型可见名 / 注册常量,这里是描述旧名的历史说明
 scripts/worktree-link-deps.sh	@alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/engine-adapter/fixtures/approval-actions.json	alpha-code	1	external-anchor	#1697 放回 r4:采样出处中的真实仓库名,不是产品旧品牌。
 packages/ui-mac/test-component/hub-package.fixture.json	impharaon/alpha-web	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含由仓库名派生的 producer 夹具来源),保留真实样本外部锚点
 packages/ui-mac/test-fixtures/plugin-helper/catalog-scope/provenance.json	https://github.com/impharaon/alpha-code	1	external-anchor	真实目录来源的 GitHub 仓库地址；用于定位 pinned commit 与摘要，不是产品名称
 packages/ui-mac/test-fixtures/plugin-helper/catalog/catalog.json	alpha-code alpha-catalog.json	1	historical	正式目录 2026-11-15.1 的原始说明；provenance 钉住整文件摘要，历史样本不改写
@@ -1072,14 +816,8 @@ packages/ui-mac/test-fixtures/plugin-helper/catalog/catalog.json	alpha-web	1	his
 packages/ui-mac/test-fixtures/plugin-helper/catalog/catalog.json	alpha-work alpha-code :Alpha	3	historical	正式目录三个办公连接器的 REQ-133 历史来源说明；保留原始样本及其已记录摘要
 packages/ui-mac/test-fixtures/plugin-helper/catalog/catalog.json	alpha-work alpha-code :Alpha alpha-web Alpha alpha-code@e77cb02f3	1	historical	正式目录办公连接器的历史 intake 与字节来源记录；保留原始样本及其已记录摘要
 packages/ui-mac/test-fixtures/plugin-helper/catalog/catalog.json	alpha-web alpha-work	1	historical	正式目录套件的 REQ-105/REQ-135 历史来源说明；保留原始样本及其已记录摘要
-packages/ui-mac/src/engine-adapter/fixtures/catalog.json	tidepool-alpha-free	2	third-party	#1668 / 9d919e6096 重采:真实引擎 GET /api/model 返回的第三方模型原名,来源见同文件 _source;保留样本字节,处数由 old-name-scan.ts 的 hitTokens 实测。
-packages/ui-mac/src/engine-adapter/fixtures/catalog.json	Alpha	2	third-party	#1761 / e7dc2837e4 重采:真实引擎模型目录的第三方模型名称,来源见 fixture _source;保留样本,处数由 old-name-scan.ts 的 hitTokens 实测。
-packages/ui-mac/src/engine-adapter/fixtures/routes.json	tidepool-alpha-free	2	third-party	#1668 / 9d919e6096 重采:真实引擎 GET /api/model 返回的第三方模型原名,来源见同文件 _source;保留样本字节,处数由 old-name-scan.ts 的 hitTokens 实测。
-packages/ui-mac/src/engine-adapter/fixtures/routes.json	Alpha	2	third-party	#1761 / e7dc2837e4 重采:真实引擎模型目录的第三方模型名称,来源见 fixture _source;保留样本,处数由 old-name-scan.ts 的 hitTokens 实测。
 packages/ui-mac/icons/source/make-icons.py	Image.alpha_composite	1	third-party	#1784: Pillow module API; not a product name.
 packages/ui-mac/icons/source/make-icons.py	flat.alpha_composite	1	third-party	#1784: Pillow image API; not a product name.
-packages/ui-mac/src/engine-adapter/fixtures/catalog.json	seaglass-alpha-free	2	third-party	#1761 / e7dc2837e4 重采:真实引擎模型目录的第三方模型 ID,来源见 fixture _source;保留样本,处数由 old-name-scan.ts 的 hitTokens 实测。
-packages/ui-mac/src/engine-adapter/fixtures/routes.json	seaglass-alpha-free	2	third-party	#1761 / e7dc2837e4 重采:真实引擎模型目录的第三方模型 ID,来源见 fixture _source;保留样本,处数由 old-name-scan.ts 的 hitTokens 实测。
 packages/ui-mac/resources/pinned-files.json	https://github.com/impharaon/alpha-code/releases/download/v0.2.8/video-whisper-large-v3-turbo-q5_0.bin	1	external-anchor	#1775 D3:既有公开正式 release 的固定资产/对应源代码位置；仓库 URL 是发布外部锚点，待 orchestrator 发布，不能改品牌词元
 packages/ui-mac/resources/pinned-files.json	https://github.com/impharaon/alpha-code/releases/download/v0.2.8/video-tessdata-fast-4.1.0-chi_sim.traineddata	1	external-anchor	#1775 D3:既有公开正式 release 的固定资产/对应源代码位置；仓库 URL 是发布外部锚点，待 orchestrator 发布，不能改品牌词元
 packages/ui-mac/resources/pinned-files.json	https://github.com/impharaon/alpha-code/releases/download/v0.2.8/video-tessdata-fast-4.1.0-chi_tra.traineddata	1	external-anchor	#1775 D3:既有公开正式 release 的固定资产/对应源代码位置；仓库 URL 是发布外部锚点，待 orchestrator 发布，不能改品牌词元
@@ -1139,7 +877,6 @@ packages/ui-mac/resources/pinned-files.json	https://github.com/impharaon/alpha-c
 packages/ui-mac/resources/pinned-files.json	https://github.com/impharaon/alpha-code/releases/download/v0.2.8/LibreOffice_26.8.3_Win_x86-64.msi	1	external-anchor	#1760 r2:已公开的 LibreOffice 原字节副本；仓库 URL 是固定发布外部锚点，不能改品牌词元
 packages/ui-mac/scripts/document-quality/SOURCES.md	/.cache/alpha-orch/2026-11-26/doc-pilot/harness/ /.cache/alpha-orch/2026-11-25/office-pilot/	1	historical	#1761 切片八:实测任务与评分材料的出处,记录 2026-11-25/26 两次 pilot 的本机证据目录(带日期的历史事实),不改
 packages/ui-mac/scripts/document-quality/host.ts	alpha-web	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-
 docs/runbooks/distribution.md	ALPHA_ENV	3	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
 packages/ui-mac/package.json	ALPHA_ENV	2	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
 packages/ui-mac/scripts/test-preload.ts	process.env.ALPHA_ENV	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
@@ -1151,11 +888,8 @@ packages/codepuppy-contracts-consumer/src/config.ts	../vendor/alpha-platform/con
 packages/codepuppy-contracts-consumer/src/config.ts	../vendor/alpha-platform/contracts/config/limits.v1.schema.json	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
 packages/codepuppy-contracts-consumer/src/config.ts	ALPHA_ENV	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
 packages/ui-mac/src/main/platform-config.ts	import.meta.env.ALPHA_ENV	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
-
 packages/ui-mac/src/shared/data/egress-static.v1.json	alpha-web	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
-
 packages/ui-mac/src/shared/codepuppy-config.ts	ALPHA_ENV	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
-
 .github/workflows/codepuppy-windows-build.yml	ALPHA_ENV:	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
 CLAUDE.md	ALPHA_ENV	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
 docs/architecture/2026-09-08-managed-policy-and-hook-abort-decision.md	packages/ui-mac/src/shared/host-extension-package-contract/alpha-package-envelope-v1.schema.json	1	historical	带日期的调研 / 决策记录,记录的是当时的名字
@@ -1182,3 +916,5 @@ docs/design/current/conversation-timeline/components.md	alpha-work	2	external-an
 docs/design/current/customization-center/components.md	alpha-work	2	external-anchor	GitHub 仓库名 alpha-work(#1886 设计稿的出处指向协调仓的 frames/spec 路径),外部仓库标识,owner D3 未裁,不改
 docs/design/current/session-workspace/components.md	alpha-work	2	external-anchor	GitHub 仓库名 alpha-work(#1886 设计稿的出处指向协调仓的 frames/spec 路径),外部仓库标识,owner D3 未裁,不改
 packages/codepuppy-contracts-consumer/src/pipelines.ts	../vendor/alpha-platform/contracts/v1/cloud-pipeline-registry.json	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
+packages/ui-mac/src/main/codepuppy-bootstrap-build.ts	env.ALPHA_MEMORY_INJECT_DISABLE	1	external-anchor	ADR-045 §4 names ALPHA_MEMORY_INJECT_DISABLE as the memory one-key-off; the ADR text is authoritative and owner-protected.
+packages/util/src/codepuppy-bootstrap.ts	ALPHA_MEMORY_INJECT_DISABLE	1	external-anchor	ADR-045 §4 names ALPHA_MEMORY_INJECT_DISABLE as the memory one-key-off; the ADR text is authoritative and owner-protected.

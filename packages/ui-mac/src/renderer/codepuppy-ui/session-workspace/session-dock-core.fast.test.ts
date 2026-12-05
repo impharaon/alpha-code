@@ -1,14 +1,13 @@
 // REQ-125 C7:dock 纯逻辑核 + 斜杠来源登记的契约。
 
 import { describe, expect, test } from "bun:test"
-import type { Message, ModelV2Info, QuestionInfo, Session, Todo } from "@opencode-ai/sdk/v2/client"
-import type { ElicitationField, McpElicitationRequest } from "../../../engine-adapter/contract/elicitation"
+import type { Message, QuestionInfo, Session, Todo } from "../../../shared/engine-types"
+import type { ElicitationField, McpElicitationRequest } from "../../../shared/engine-types"
 import { hrefFor } from "../../../shared/route-manifest"
 import { projectTimelineRows } from "../session-timeline/timeline-model"
 import {
   childParentHref,
   childSessionFacts,
-  contextUsagePercent,
   createComposerDraftStash,
   elicitationAnswer,
   elicitationComplete,
@@ -50,34 +49,6 @@ const assistant = (input: {
   }) as unknown as Message
 
 const user = (id: string): Message => ({ id, sessionID: "ses_1", role: "user" }) as unknown as Message
-
-const model = (providerID: string, id: string, context: number): ModelV2Info =>
-  ({ id, providerID, limit: { context, output: 8192 } }) as unknown as ModelV2Info
-
-describe("contextUsagePercent:typed messages × model catalog,事实不足 = null", () => {
-  test("最后一条带 token 的 assistant 消息按其模型上限折算百分比", () => {
-    const messages = [
-      user("msg-1"),
-      assistant({ id: "msg-2", providerID: "alpha", modelID: "opus", tokens: { input: 90_000 } }),
-      assistant({ id: "msg-3", providerID: "alpha", modelID: "opus", tokens: { input: 30_000, read: 8_000 } }),
-      assistant({ id: "msg-4", providerID: "alpha", modelID: "opus" }), // 零 token,跳过
-    ]
-    expect(contextUsagePercent(messages, [model("alpha", "opus", 100_000)])).toBe(38)
-  })
-
-  test("无消息 / 无目录 / 模型缺上限 → null(ring 不渲染,不装有数据)", () => {
-    const messages = [assistant({ id: "msg-1", providerID: "alpha", modelID: "opus", tokens: { input: 10 } })]
-    expect(contextUsagePercent(undefined, [model("alpha", "opus", 1000)])).toBeNull()
-    expect(contextUsagePercent(messages, [])).toBeNull()
-    expect(contextUsagePercent(messages, [model("alpha", "other", 1000)])).toBeNull()
-    expect(contextUsagePercent([user("msg-1")], [model("alpha", "opus", 1000)])).toBeNull()
-  })
-
-  test("超限封顶 100", () => {
-    const messages = [assistant({ id: "msg-1", providerID: "a", modelID: "m", tokens: { input: 5_000 } })]
-    expect(contextUsagePercent(messages, [model("a", "m", 1_000)])).toBe(100)
-  })
-})
 
 describe("todoDockVisible:仅运行中且有未完成项时停靠", () => {
   const todo = (status: string): Todo => ({ content: "task", status }) as unknown as Todo

@@ -18,7 +18,7 @@ command.init.description                                  text      command-desc
 command.init.template                                     text      command-template        3487    8192   43%
 command.review.description                                text      command-description       58    1024    6%
 command.review.template                                   text      command-template        4672    8192   57%
-instruction.codepuppy-behavior                            text      instruction             2757    8192   34%
+instruction.codepuppy-behavior                            text      instruction             3258    8192   40%
 instruction.codepuppy-identity                            text      instruction              568    1024   55%
 instruction.codepuppy-identity+cloudReady                 text      instruction              787    1024   77%
 instruction.codepuppy-identity+websearch                  text      instruction              724    1024   71%
@@ -133,6 +133,7 @@ tool-failure.websearch.payment_required                   wrapper   tool-failure
 tool-failure.websearch.unauthorized                       wrapper   tool-failure              48    1024    5%
 tool-failure.websearch.unexpected_status                  wrapper   tool-failure              58    1024    6%
 tool-failure.websearch.upstream                           wrapper   tool-failure              52    1024    5%
+user.memory-context                                       wrapper   system                   157    1024   15%
 vision.transcript                                         wrapper   vision-block             119    1024   12%
 vision.video-ocr                                          wrapper   vision-block              88    1024    9%
 rebrand.identity-default                                  rebrand   system                    66     512   13%
@@ -142,7 +143,7 @@ rebrand.identity-kimi                                     rebrand   system      
 rebrand.identity-meta                                     rebrand   system                    84     512   16%
 rebrand.identity-trinity                                  rebrand   system                    97     512   19%
 rebrand.tool-use-meta                                     rebrand   system                    33     512    6%
-fragments: 142; injected bytes: 35341; declared limits total: 206336
+fragments: 143; injected bytes: 35999; declared limits total: 207360
 references (paths / verbs / definitions supplied by others — carry no Code Puppy text, not counted):
   ref.mcp                /mcp               MCP server 定义(type / url / oauth / headers):项目 MCP 经 ext 的 mcp.transform 补缺;ui-mac 主进程直写配置(codepuppy-config-injection.ts / mcp-default-deny.ts / ext-disabled-injection.ts);工具表是远端 server 的字。#1897:桌面不再注入云 MCP
   ref.schema             /$schema           ui-mac 无继承 config 时种下的 JSON Schema URL(codepuppy-config-injection.ts:91)

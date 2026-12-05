@@ -3,18 +3,12 @@ import { join } from "node:path"
 import { FRONTEND_SURFACE_MANIFEST } from "../../shared/frontend-surface-manifest"
 
 const root = join(import.meta.dir, "../../../")
-const rendererIndex = Bun.file(join(root, "src/renderer/index.tsx"))
-const settingsSurface = Bun.file(join(root, "src/renderer/codepuppy-ui/settings.tsx"))
+const appShell = Bun.file(join(root, "src/renderer/shell/app-shell.tsx"))
+const settingsDir = join(root, "src/renderer/features/settings")
+const settingsSources = async () =>
+  (await Promise.all(["settings-page.tsx", "settings-sidebar.tsx", "sections-personal.tsx", "sections-system.tsx", "settings-store.ts"].map((name) => Bun.file(join(settingsDir, name)).text()))).join("\n")
 const mainIpc = Bun.file(join(root, "src/main/ipc.ts"))
 const migration = Bun.file(join(root, "src/main/migrate.ts"))
-const upstreamPatch = Bun.file(join(root, "scripts/patch-upstream.ts"))
-const sidebarCss = Bun.file(join(root, "src/renderer/sidebar/sidebar.css"))
-const appLayout = Bun.file(join(root, "../codepuppy-app/src/pages/layout.tsx"))
-// pin e11dbd020:上游把 home / new-session 的 `useSettingsCommand()` 挪进了各自的 controller hook。
-const appHome = Bun.file(join(root, "../codepuppy-app/src/pages/home/home-projects-controller.tsx"))
-const appNewSession = Bun.file(join(root, "../codepuppy-app/src/pages/new-session/use-new-session-commands.tsx"))
-const appSession = Bun.file(join(root, "../codepuppy-app/src/pages/session.tsx"))
-const appSettingsDialog = Bun.file(join(root, "../codepuppy-app/src/components/settings-dialog.tsx"))
 
 describe("Alpha Settings ownership ratchets", () => {
   test("manifest registers one Alpha-owned overlay mount", () => {
@@ -24,43 +18,19 @@ describe("Alpha Settings ownership ratchets", () => {
       owner: "codepuppy.settings",
       lineage: "codepuppy",
       mount: { kind: "overlay", host: "app-root" },
-      source: "packages/ui-mac/src/renderer/codepuppy-ui/settings.tsx",
+      source: "packages/ui-mac/src/renderer/features/settings/settings-page.tsx",
     })
   })
 
-  test("deletes the observer/reskin path and mounts the Alpha surface exactly once", async () => {
+  test("the Code Puppy settings page is mounted exactly once, by the AppShell", async () => {
     expect(await Bun.file(join(root, "src/renderer/codepuppy-ui/settings-back-button.ts")).exists()).toBeFalse()
     expect(await Bun.file(join(root, "src/renderer/codepuppy-ui/settings-reskin.css")).exists()).toBeFalse()
-    const source = await rendererIndex.text()
-    expect(source).not.toContain("setupSettingsBackButton")
-    expect(source).not.toContain("settings-reskin.css")
-    expect(source.match(/<CodePuppySettings\b/g)).toHaveLength(1)
-    expect(source).toContain("openSettings()")
-    expect(await settingsSurface.text()).not.toContain("<Portal")
-    expect(await upstreamPatch.text()).not.toContain("settings-v2")
-    expect(await sidebarCss.text()).not.toContain("settings-v2")
-    expect(source).toContain("settings: settingsAuthorityCoordinator")
-    expect(source).not.toContain("settingsAuthorityStorage")
-  })
-
-  test("all ui-mac Settings entrypoints short-circuit to the Alpha owner", async () => {
-    const guard = "if (platform.openSettings) return platform.openSettings()"
-    const layout = await appLayout.text()
-    expect(layout.indexOf(guard)).toBeGreaterThan(-1)
-    expect(layout.indexOf(guard)).toBeLessThan(layout.indexOf("<x.DialogSettings />"))
-
-    const settingsDialog = await appSettingsDialog.text()
-    expect(settingsDialog.indexOf(guard)).toBeGreaterThan(-1)
-    expect(settingsDialog.indexOf(guard)).toBeLessThan(settingsDialog.indexOf('import("@/components/settings-v2")'))
-
-    for (const source of [await appHome.text(), await appNewSession.text(), await appSession.text()]) {
-      expect(source).toContain(`import { useSettingsCommand } from "@/components/settings-dialog"`)
-      expect(source).toContain("useSettingsCommand()")
-    }
+    expect((await appShell.text()).match(/<SettingsPage\b/g)).toHaveLength(1)
+    expect(await settingsSources()).not.toContain("<Portal")
   })
 
   test("Settings surface never reaches the generic store bridge", async () => {
-    const surface = await settingsSurface.text()
+    const surface = await settingsSources()
     expect(surface).not.toMatch(/storeGet|storeSet|storeDelete|storeClear/)
     expect(surface).not.toMatch(/default\.dat|settings\.v3/)
 
@@ -102,7 +72,6 @@ describe("Alpha Settings ownership ratchets", () => {
     const windows = await Bun.file(join(root, "src/main/windows.ts")).text()
     // 灯的下沿 = y16 + 12px 直径 = 28,在顶栏高 44 之内:页面顶边在灯之下。
     expect(windows).toContain("trafficLightPosition: { x: 18, y: 16 }")
-    const source = await settingsSurface.text()
-    expect(source).not.toContain("codepuppy-settings-back")
+    expect(await settingsSources()).not.toContain("codepuppy-settings-back")
   })
 })

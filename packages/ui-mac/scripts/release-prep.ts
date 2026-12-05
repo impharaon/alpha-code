@@ -6,10 +6,9 @@
 //   2. version: packages/ui-mac/package.json + every alpha-code consumer pin's consumer_version, then `bun install`
 //      with HUSKY=0 (bun writes bun.lock); core.hooksPath and .githooks must be unchanged, and no copy may drift;
 //   3. catalog: the existing sync-catalog-snapshot.mjs (signed stable Catalog V2, remote only);
-//   4. samples: when a fixture's engine identity drifted, run the sampler's default set once, then require none stale;
-//   5. preflight (verifyReleasePreparation): replay the stored catalog snapshot offline, upstream anchors, old-name scan,
+//   4. preflight (verifyReleasePreparation): replay the stored catalog snapshot offline, old-name scan,
 //      and the packaging gate's plain-Node electron-vite config load.
-// A rerun with the same version and the same signed catalog changes nothing and does not resample.
+// A rerun with the same version and the same signed catalog changes nothing.
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
@@ -17,7 +16,6 @@ import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { channelStatePath, refreshChannelCatalog } from "../src/main/catalog-channels"
 import { openPackagesStore } from "../src/main/packages-store/index"
-import { engineIdentity, staleFixtures, type EngineIdentity } from "../test-fixtures/engine-adapter-sampler/engine-identity"
 import { checkMainBuildConfiguration } from "./packaging-gate"
 import {
   ReleaseError,
@@ -32,19 +30,15 @@ import {
 import { runReleaseCli } from "./release-verify"
 
 const UI_MAC = "packages/ui-mac"
-const SAMPLER = "packages/ui-mac/test-fixtures/engine-adapter-sampler/sample.ts"
-const FIXTURE_DIR = "packages/ui-mac/src/engine-adapter/fixtures"
 const CATALOG_SNAPSHOT = "packages/ui-mac/resources/catalog-v2/snapshot.json"
 const CATALOG_METADATA = "packages/ui-mac/src/renderer/extensions/codepuppy-catalog.snapshot.json"
-const PREFLIGHT_TESTS = ["src/renderer/codepuppy-ui/upstream-anchors.test.ts", "src/main/old-name-scan.test.ts"]
+const PREFLIGHT_TESTS = ["src/main/old-name-scan.test.ts"]
 
 export type ReleasePreparationReceipt = {
   version: ReleaseVersion
   sourceCommit: string
   changedPaths: readonly string[]
   catalog: { version: string; snapshotDigest: string; sha256: string }
-  fixtureIdentity: EngineIdentity
-  resampled: boolean
 }
 
 export async function prepareDesktopRelease(input: { repoRoot: string; version: string }): Promise<ReleasePreparationReceipt> {
@@ -59,16 +53,9 @@ export async function prepareDesktopRelease(input: { repoRoot: string; version: 
   const sync = spawnSync("bun", ["scripts/sync-catalog-snapshot.mjs"], { cwd: join(root, UI_MAC), stdio: "inherit" })
   if (sync.status !== 0) throw new ReleaseError("release-prep-catalog", `sync-catalog-snapshot.mjs exited ${sync.status ?? sync.signal} (offline, invalid signature/tree or a sequence rollback)`)
 
-  let resampled = false
-  if (staleFixtures(readFixtures(root), engineIdentity(root)).length > 0) {
-    const sample = spawnSync("bun", [SAMPLER], { cwd: root, stdio: "inherit" })
-    if (sample.status !== 0) throw new ReleaseError("release-prep-fixtures", `${SAMPLER} exited ${sample.status ?? sample.signal}`)
-    resampled = true
-  }
-
   const verified = await verifyReleasePreparation({ repoRoot: root, version })
   const changedPaths = [...new Set([...synchronized, ...porcelainPaths(root).filter((path) => !before.has(path))])].sort()
-  return { ...verified, changedPaths, resampled }
+  return { ...verified, changedPaths }
 }
 
 /** Version source + every consumer pin, then `bun install`; returns the paths whose bytes changed. */
@@ -109,19 +96,16 @@ export function writeReleaseVersion(root: string, version: ReleaseVersion): stri
   return edits.map(([path]) => path)
 }
 
-/** The read-only half of prep, reused by release:cut on its detached checkout: nothing is refreshed or resampled. */
+/** The read-only half of prep, reused by release:cut on its detached checkout: nothing is refreshed. */
 export async function verifyReleasePreparation(input: {
   repoRoot: string
   version: ReleaseVersion
-}): Promise<Omit<ReleasePreparationReceipt, "changedPaths" | "resampled">> {
+}): Promise<Omit<ReleasePreparationReceipt, "changedPaths">> {
   const root = input.repoRoot
   const notPrepared = (detail: string) => new ReleaseError("release-source-not-prepared", `${detail} — run release:prep ${input.version} and land it on origin/alpha`)
   if (shippedVersion(root) !== input.version) throw notPrepared(`${SHIPPED_VERSION_FILE} is ${shippedVersion(root)}, not ${input.version}`)
   const drift = driftingSites(root)
   if (drift.length > 0) throw notPrepared(`version copies drifted: ${drift.map((site) => `${site.where} = ${site.declared}`).join("; ")}`)
-  const fixtureIdentity = engineIdentity(root)
-  const stale = staleFixtures(readFixtures(root), fixtureIdentity)
-  if (stale.length > 0) throw notPrepared(`stale engine fixtures: ${stale.join("; ")}`)
   const catalog = await verifyStoredCatalog(root)
 
   const ui = join(root, UI_MAC)
@@ -137,7 +121,7 @@ export async function verifyReleasePreparation(input: {
 
   const head = spawnSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" })
   if (head.status !== 0) throw new ReleaseError("release-prep-git", `git rev-parse HEAD failed: ${head.stderr.trim()}`)
-  return { version: input.version, sourceCommit: head.stdout.trim(), catalog, fixtureIdentity }
+  return { version: input.version, sourceCommit: head.stdout.trim(), catalog }
 }
 
 /**
@@ -171,16 +155,7 @@ async function verifyStoredCatalog(root: string) {
   }
 }
 
-function readFixtures(root: string): Record<string, { _engine?: EngineIdentity }> {
-  const dir = join(root, FIXTURE_DIR)
-  return Object.fromEntries(
-    readdirSync(dir)
-      .filter((name) => name.endsWith(".json"))
-      .map((name) => [name, JSON.parse(readFileSync(join(dir, name), "utf8")) as { _engine?: EngineIdentity }]),
-  )
-}
-
-/** The sampler and bun.lock must come from the Bun the repository pins (root packageManager). */
+/** bun.lock must come from the Bun the repository pins (root packageManager). */
 function assertPinnedBun(root: string) {
   const pinned = (JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { packageManager?: string }).packageManager
   const bun = spawnSync("bun", ["--version"], { encoding: "utf8" })

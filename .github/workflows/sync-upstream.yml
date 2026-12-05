@@ -42,8 +42,8 @@
 name: sync-upstream
 
 on:
-  # 定时同步(2026-07-21 重开):日常 sync 只进引擎。`#1668` 起冻结前端住在 packages/codepuppy-{app,ui}
-  # (pin + SOT 补丁,见 frontend/README.md),上游 packages/{app,ui} 原样跟着上游走,sync 不再还原前端。
+  # 定时同步(2026-07-21 重开):日常 sync 只进引擎。前端是 Code Puppy 自有的 packages/ui-mac renderer
+  # (ADR-056),上游 packages/{app,ui} 原样跟着上游走,sync 不碰前端。
   schedule:
     - cron: "0 6 * * *" # daily 06:00 UTC
   workflow_dispatch: {}
@@ -214,9 +214,8 @@ jobs:
       - name: Merge `dev` into `alpha` (local only, no push)
         run: |
           git checkout alpha
-          # `#1668`:冻结前端搬到 packages/codepuppy-{app,ui}(上游没有这两条路径),packages/{app,ui} 是上游原样、
-          # Code Puppy 不用 —— 原来合并后把它们还原成 pin + 补丁的 `apply_codepuppy_frontend_delta` 已删。
-          # 那两个目录上的冲突不再是「预期冲突」:alpha 不改它们,冲突即未登记的偏离(下面的 else 分支)。
+          # packages/{app,ui} 是上游原样、Code Puppy 不用(前端在 packages/ui-mac,ADR-056)。
+          # 那两个目录上的冲突不是「预期冲突」:alpha 不改它们,冲突即未登记的偏离(下面的 else 分支)。
           if git merge --no-edit --no-ff dev -m "chore(sync): merge upstream dev into alpha"; then
             exit 0
           fi
@@ -337,31 +336,6 @@ jobs:
           path: sync-artifact/
           retention-days: 1
           if-no-files-found: error
-
-      # REQ-012 前端锚点 tripwire(镜像上面的 ADR-015 prompt tripwire):reskin 挂的上游 data-* 锚点
-      # 是非公开契约,sync 改名/删除不产生 git 冲突 → file-diff 守卫测不出(546-sync 静默回归实锤,
-      # 见 docs/audits/2026-07-03-frontend-reskin-regression.md)。合并后跑锚点契约测试(纯 node 内建,
-      # 无需 install);断裂 → warning + step summary 要求人工视觉复验(不阻断同步——PR 门禁 codepuppy-ci
-      # 与发布 runbook 是硬闸)。
-      - name: Frontend anchor tripwire (REQ-012 — human visual review required)
-        run: |
-          if (cd packages/ui-mac && bun test src/renderer/codepuppy-ui/upstream-anchors.test.ts) > /tmp/anchor-test.log 2>&1; then
-            echo "Anchor contract intact this sync."
-          else
-            {
-              echo "## ⚠️ 上游 sync 破坏了前端 reskin 锚点契约(REQ-012)"
-              echo ""
-              echo "锚点契约测试失败——上游改名/删除/搬包了 reskin 依赖的 data-* 锚点。**发布前必须**:"
-              echo "1. \`cd packages/ui-mac && bun test src/renderer/codepuppy-ui/upstream-anchors.test.ts\` 看断点;"
-              echo "2. 更新 reskin CSS / 跑 \`bun scripts/gen-upstream-anchors.ts\` 刷新清单;"
-              echo "3. CDP 截图关键屏(首页/会话/模型卡/composer/时间线)视觉复验([[visual-verify-required]])。"
-              echo ""
-              echo '```'
-              tail -40 /tmp/anchor-test.log
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
-            echo "::warning title=REQ-012 anchor tripwire::upstream sync broke reskin anchor contract — visual re-verify required before any release"
-          fi
 
       # S39 复盘病灶 2(2026-07-12):ADR-020 预警过「冻结前端 ↔ 新引擎的运行时契约漂移,
       # typecheck 测不全,真机冒烟兜底」——此前冒烟从未机械化,sync 后引擎行为变化只能等真机撞见

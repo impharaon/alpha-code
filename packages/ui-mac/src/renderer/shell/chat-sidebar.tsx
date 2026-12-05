@@ -1,0 +1,247 @@
+// 对话模式的上下文左栏:项目与会话树(#1911 3A,AC-02,已批样张 #shell-chat;spec 能力保留表「项目与会话管理」)。
+// 会话改名 / 复制内容 / 删除,项目新建对话 / 归档,以及「已归档 N 个项目」一键恢复 —— 都走既有项目 store
+// (`use-projects`)与既有归档记录(`sidebar-state`),这里只换成设计系统的左栏与菜单。
+import { createEffect, createMemo, createSignal, For, on, Show } from "solid-js"
+import { clearHiddenProjects, hiddenProjects, hideProject } from "../sidebar/sidebar-state"
+import { projectSidebarGroups } from "../sidebar/project-display"
+import type { CodePuppyProject, CodePuppyProjectsApi, CodePuppySession } from "../sidebar/use-projects"
+import { sessionDisplayTitle } from "../codepuppy-ui/session-title"
+import {
+  AlertDialog,
+  Button,
+  ContextualSidebar,
+  Dialog,
+  DropdownMenu,
+  EmptyState,
+  Icon,
+  IconButton,
+  Input,
+  SidebarBody,
+  SidebarFooter,
+  SidebarHeader,
+  SidebarItem,
+  SidebarSearchTrigger,
+  SidebarSection,
+  Skeleton,
+  toast,
+} from "../design-system"
+
+/** 左栏里可见的项目:去掉归档的,「/」虚拟项目按真实目录拆开(与旧侧栏同一个投影)。 */
+export function visibleProjectGroups(projects: CodePuppyProject[], hidden: ReadonlySet<string>): CodePuppyProject[] {
+  return projectSidebarGroups(projects).filter((project) => !hidden.has(project.worktree))
+}
+
+/** 归档了、但仍是已知项目的数量(决定「已归档 N」是否出现)。 */
+export function archivedProjectCount(projects: CodePuppyProject[], hidden: ReadonlySet<string>): number {
+  const known = new Set(projectSidebarGroups(projects).map((project) => project.worktree))
+  return [...hidden].filter((worktree) => known.has(worktree)).length
+}
+
+export type ChatSidebarProps = {
+  projects: CodePuppyProjectsApi
+  activeSessionId?: () => string | undefined
+  onOpenSession: (session: CodePuppySession) => void
+  /** 删之前要做的事(本机插件会话先结束);抛错就不删。 */
+  onBeforeDelete?: (session: CodePuppySession) => Promise<void>
+  onNewChat: (directory?: string) => void
+  onOpenProject: () => void
+  onSearch: () => void
+  searchShortcut?: string
+  copyText?: (text: string) => Promise<void>
+}
+
+export function ChatSidebar(props: ChatSidebarProps) {
+  const store = () => props.projects.store
+  const groups = createMemo(() => visibleProjectGroups(store().projects, hiddenProjects()))
+  const archived = createMemo(() => archivedProjectCount(store().projects, hiddenProjects()))
+  const [renaming, setRenaming] = createSignal<{ id: string; title: string }>()
+  const [deleting, setDeleting] = createSignal<CodePuppySession>()
+  const copy = (text: string) => (props.copyText ?? ((value: string) => navigator.clipboard.writeText(value)))(text)
+
+  const copySession = async (session: CodePuppySession) => {
+    const text = await props.projects.copySession(session.id)
+    if (text === undefined) return toast.error("没能取到对话内容")
+    await copy(text).then(
+      () => toast.success("已复制对话内容"),
+      () => toast.error("没能写入剪贴板"),
+    )
+  }
+  const archive = (project: CodePuppyProject) => {
+    hideProject(project.worktree)
+    void props.projects.reload()
+  }
+  const restoreAll = () => {
+    clearHiddenProjects()
+    void props.projects.reload()
+  }
+
+  return (
+    <ContextualSidebar label="对话">
+      <SidebarHeader
+        title="对话"
+        actions={
+          <>
+            <IconButton icon="folder-open" label="打开项目" onClick={() => props.onOpenProject()} />
+            <IconButton icon="plus" label="新建对话" onClick={() => props.onNewChat()} />
+          </>
+        }
+      />
+      <SidebarSearchTrigger onOpen={props.onSearch} shortcut={props.searchShortcut} />
+      <SidebarBody>
+        <Show when={store().ready} fallback={<Skeleton lines={5} />}>
+          <Show
+            when={!store().error}
+            fallback={
+              <EmptyState
+                icon="circle-alert"
+                title="读不到项目与对话"
+                actions={
+                  <Button size="sm" variant="secondary" icon="refresh" onClick={() => void props.projects.reload()}>
+                    重试
+                  </Button>
+                }
+              />
+            }
+          >
+            <Show
+              when={groups().length > 0}
+              fallback={
+                <EmptyState
+                  icon="message"
+                  title="还没有对话"
+                  actions={
+                    <Button size="sm" variant="primary" icon="plus" onClick={() => props.onNewChat()}>
+                      新建对话
+                    </Button>
+                  }
+                />
+              }
+            >
+              <For each={groups()}>
+                {(project) => (
+                  <SidebarSection
+                    title={project.name}
+                    actions={
+                      <DropdownMenu
+                        label={`${project.name} 的操作`}
+                        triggerClass="ui-iconbtn sm"
+                        placement="bottom-end"
+                        trigger={<Icon name="more" size={14} />}
+                        entries={[
+                          { label: "在此项目新建对话", icon: "plus", onSelect: () => props.onNewChat(project.worktree) },
+                          { label: "归档项目", icon: "archive", onSelect: () => archive(project) },
+                        ]}
+                      />
+                    }
+                  >
+                    <For each={project.sessions}>
+                      {(session) => (
+                        <SidebarItem
+                          label={sessionDisplayTitle(session.title)}
+                          active={props.activeSessionId?.() === session.id}
+                          onSelect={() => props.onOpenSession(session)}
+                          actions={
+                            <DropdownMenu
+                              label="对话操作"
+                              triggerClass="ui-iconbtn sm"
+                              placement="bottom-end"
+                              trigger={<Icon name="more" size={14} />}
+                              entries={[
+                                { label: "重命名", icon: "pencil", onSelect: () => setRenaming({ id: session.id, title: session.title }) },
+                                { label: "复制对话内容", icon: "copy", onSelect: () => void copySession(session) },
+                                { kind: "separator" },
+                                { label: "删除", icon: "trash", danger: true, onSelect: () => setDeleting(session) },
+                              ]}
+                            />
+                          }
+                        />
+                      )}
+                    </For>
+                  </SidebarSection>
+                )}
+              </For>
+            </Show>
+          </Show>
+        </Show>
+      </SidebarBody>
+      <Show when={archived() > 0}>
+        <SidebarFooter>
+          <Button size="sm" variant="ghost" icon="archive" onClick={restoreAll}>
+            {`已归档 ${archived()} 个项目 · 全部恢复`}
+          </Button>
+        </SidebarFooter>
+      </Show>
+      <RenameDialog
+        target={renaming()}
+        onClose={() => setRenaming(undefined)}
+        onCommit={async (id, title) => {
+          if (!(await props.projects.renameSession(id, title))) throw new Error("改名没有成功,可以再试一次")
+        }}
+      />
+      <AlertDialog
+        open={deleting() !== undefined}
+        onOpenChange={(open) => !open && setDeleting(undefined)}
+        title="删除这个对话?"
+        description={`「${sessionDisplayTitle(deleting()?.title ?? "")}」和它的全部消息会被删除。`}
+        confirmLabel="删除"
+        tone="danger"
+        onConfirm={async () => {
+          const target = deleting()
+          if (!target) return
+          await props.onBeforeDelete?.(target)
+          if (!(await props.projects.deleteSession(target.id))) throw new Error("删除没有成功,可以再试一次")
+        }}
+      />
+    </ContextualSidebar>
+  )
+}
+
+function RenameDialog(props: { target: { id: string; title: string } | undefined; onClose: () => void; onCommit: (id: string, title: string) => Promise<void> }) {
+  const [value, setValue] = createSignal("")
+  const [error, setError] = createSignal<string>()
+  const [saving, setSaving] = createSignal(false)
+  const open = () => props.target !== undefined
+  createEffect(
+    on(
+      () => props.target,
+      (target) => {
+        setValue(target ? target.title : "")
+        setError(undefined)
+      },
+    ),
+  )
+  const commit = async () => {
+    const target = props.target
+    const title = value().trim()
+    if (!target || !title) return
+    setSaving(true)
+    setError(undefined)
+    try {
+      await props.onCommit(target.id, title)
+      props.onClose()
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setSaving(false)
+    }
+  }
+  return (
+    <Dialog
+      open={open()}
+      onOpenChange={(next) => !next && props.onClose()}
+      title="重命名对话"
+      footer={
+        <>
+          <Button variant="ghost" onClick={() => props.onClose()}>
+            取消
+          </Button>
+          <Button variant="primary" loading={saving()} disabled={!value().trim()} onClick={() => void commit()}>
+            保存
+          </Button>
+        </>
+      }
+    >
+      <Input label="名称" value={value()} onChange={setValue} onCommit={() => void commit()} error={error()} />
+    </Dialog>
+  )
+}

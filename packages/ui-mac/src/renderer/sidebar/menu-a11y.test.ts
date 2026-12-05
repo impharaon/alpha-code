@@ -38,15 +38,6 @@ describe("sidebar menu accessibility behavior", () => {
     expect(document.activeElement).toBe(trigger)
   })
 
-  test("project and session menus both use the focus and Escape behavior", async () => {
-    const source = await Bun.file(new URL("./codepuppy-sidebar.tsx", import.meta.url)).text()
-    expect(source.match(/ref=\{focusFirstMenuItem\}/g)).toHaveLength(2)
-    expect(source.match(/onKeyDown=\{\(event\) => dismissMenuOnEscape/g)).toHaveLength(2)
-    expect(source.match(/dismissMenu\(\(\) => setMenuFor\(null\), projectMenuTrigger\)/g)).toHaveLength(3)
-    // `#1668` R6:会话菜单拿掉「分享对话」后,dismissMenu 调用点剩背景遮罩、复制、删除三处。
-    expect(source.match(/dismissMenu\(\(\) => setSessionMenu\(null\), sessionMenuTrigger\)/g)).toHaveLength(3)
-  })
-
   test("activating a menu item closes the menu and restores trigger focus", async () => {
     const trigger = document.createElement("button")
     const menu = document.createElement("div")

@@ -1,0 +1,688 @@
+// #1911 3A 设置与 ⌘K 的真组件用例:babel-preset-solid 编译真实组件,happy-dom 挂载,只断言用户看得到、
+// 点得到的结果。独立进程运行(mock.module("solid-js") 会污染同进程其它文件),宿主见 src/renderer/subprocess-cases.test.ts。
+//
+// 反向验证(实测):settings-store 失败分支把这一行的在途改动丢掉 ⇒「失败保留选择」那条转红;外壳 keepAlive 去掉 chat ⇒
+// 「对话工作区隐藏不卸载」那条转红;自动化面板里放回冻结 `useServer()` ⇒「挂进新外壳」那条转红。
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
+import { transformAsync } from "@babel/core"
+import presetTypescript from "@babel/preset-typescript"
+import { GlobalRegistrator } from "@happy-dom/global-registrator"
+import presetSolid from "babel-preset-solid"
+
+GlobalRegistrator.register()
+const solid = await import("solid-js/dist/solid.js")
+mock.module("solid-js", () => solid)
+const solidWeb = await import("solid-js/web/dist/web.js")
+mock.module("solid-js/web", () => solidWeb)
+const solidStore = await import("solid-js/store/dist/store.js")
+mock.module("solid-js/store", () => solidStore)
+const { createRoot, createSignal } = solid
+const { render } = solidWeb
+
+Bun.plugin({
+  name: "app-shell-component-tests",
+  setup(builder) {
+    builder.onLoad({ filter: /packages\/ui-mac\/src\/.*\.tsx$/ }, async (args) => {
+      const transformed = await transformAsync(await Bun.file(args.path).text(), {
+        filename: args.path,
+        presets: [
+          [presetSolid, { generate: "dom", hydratable: false }],
+          [presetTypescript, { allExtensions: true, isTSX: true, onlyRemoveTypeImports: true }],
+        ],
+        sourceMaps: "inline",
+      })
+      return { contents: transformed?.code ?? "", loader: "js" }
+    })
+    // 定制中心经旧依赖链带进 Vite 的 `?worker&url` 导入;本用例不跑 worker,给一个空地址。
+    builder.onResolve({ filter: /\?worker&url$/ }, (args) => ({ path: args.path, namespace: "worker-url-stub" }))
+    builder.onLoad({ filter: /.*/, namespace: "worker-url-stub" }, () => ({ contents: 'export default ""', loader: "js" }))
+  },
+})
+
+const settings = await import("../src/renderer/features/settings/index")
+const palette = await import("../src/renderer/features/command-palette/index")
+const { CODEPUPPY_SETTINGS_DEFAULTS } = await import("../src/shared/settings-adapters")
+type CodePuppySettings = import("../src/shared/settings-adapters").CodePuppySettings
+type SettingsStoreApi = import("../src/renderer/features/settings/settings-store").SettingsStoreApi
+
+let host: HTMLDivElement
+let dispose: (() => void) | undefined
+const flush = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms))
+const mount = (view: () => unknown) => {
+  dispose = render(view as () => Element, host)
+}
+const text = (node: Element | null | undefined) => node?.textContent?.replace(/\s+/g, " ").trim() ?? ""
+const click = (node: Element | null | undefined) => (node as HTMLElement).dispatchEvent(new MouseEvent("click", { bubbles: true }))
+const key = (node: Element | null | undefined, name: string) =>
+  (node as HTMLElement).dispatchEvent(new KeyboardEvent("keydown", { key: name, bubbles: true, cancelable: true }))
+const typeInto = (input: Element | null | undefined, value: string) => {
+  const element = input as HTMLInputElement
+  element.value = value
+  element.dispatchEvent(new InputEvent("input", { bubbles: true, data: value }))
+}
+
+beforeEach(() => {
+  host = document.createElement("div")
+  document.body.appendChild(host)
+})
+afterEach(() => {
+  dispose?.()
+  dispose = undefined
+  host.remove()
+  document.body.innerHTML = ""
+})
+
+/** 假的设置权威:可控的读结果与一次性写失败;记录每一次写。 */
+function fakeApi(read: Awaited<ReturnType<SettingsStoreApi["read"]>>) {
+  let current: CodePuppySettings = read.ok ? read.value : CODEPUPPY_SETTINGS_DEFAULTS
+  const calls: string[] = []
+  const state = { failNext: false }
+  const write = (kind: "update" | "repair") => async (change?: (value: CodePuppySettings) => CodePuppySettings) => {
+    calls.push(kind)
+    await flush()
+    if (state.failNext) {
+      state.failNext = false
+      throw new Error("settings update failed: write-failed")
+    }
+    const base = kind === "repair" ? CODEPUPPY_SETTINGS_DEFAULTS : current
+    current = change ? change(base) : base
+    return { value: current, revision: String(calls.length) }
+  }
+  const api: SettingsStoreApi = {
+    read: async () => read,
+    update: write("update"),
+    repair: write("repair"),
+    subscribe: () => () => {},
+  }
+  return { api, calls, state, current: () => current }
+}
+
+const AGENT_ROW = "助手完成时通知"
+const rowOf = (title: string) => [...host.querySelectorAll(".sr-row")].find((row) => text(row).startsWith(title))
+const switchIn = (row: Element | undefined) => row?.querySelector("input") as HTMLInputElement | null
+
+describe("设置页自动保存", () => {
+  test("切换开关即保存:行尾依次显示正在保存 / 已保存,值写进权威", async () => {
+    const fake = fakeApi({ ok: true, value: CODEPUPPY_SETTINGS_DEFAULTS, revision: "0" })
+    const store = createRoot(() => settings.createSettingsStore(fake.api, { savedHintMs: 20 }))
+    mount(() => settings.SettingsPage({ section: "notifications", store }))
+    await flush(5)
+    expect(rowOf(AGENT_ROW)).toBeDefined()
+    const before = switchIn(rowOf(AGENT_ROW))!.checked
+    click(switchIn(rowOf(AGENT_ROW)))
+    expect(text(rowOf(AGENT_ROW)!.querySelector(".save"))).toBe("正在保存")
+    await flush(5)
+    expect(fake.calls).toEqual(["update"])
+    expect(fake.current().notifications.agent).toBe(!before)
+    expect(text(rowOf(AGENT_ROW)!.querySelector(".save.ok"))).toBe("已保存")
+    await flush(40)
+    expect(rowOf(AGENT_ROW)!.querySelector(".save")).toBeNull()
+  })
+
+  test("写入失败只标这一行并保留刚才的选择;重试重放同一个改动后保存成功", async () => {
+    const fake = fakeApi({ ok: true, value: CODEPUPPY_SETTINGS_DEFAULTS, revision: "0" })
+    const store = createRoot(() => settings.createSettingsStore(fake.api, { savedHintMs: 20 }))
+    mount(() => settings.SettingsPage({ section: "notifications", store }))
+    await flush(5)
+    const before = switchIn(rowOf(AGENT_ROW))!.checked
+    fake.state.failNext = true
+    click(switchIn(rowOf(AGENT_ROW)))
+    await flush(5)
+    const failed = rowOf(AGENT_ROW)!
+    expect(failed.classList.contains("is-error")).toBe(true)
+    expect(text(failed.querySelector(".save.err"))).toBe("写入失败")
+    expect(switchIn(failed)!.checked).toBe(!before)
+    expect(fake.current().notifications.agent).toBe(before)
+    click([...failed.querySelectorAll("button")].find((button) => text(button) === "重试"))
+    await flush(5)
+    expect(fake.calls).toEqual(["update", "update"])
+    expect(fake.current().notifications.agent).toBe(!before)
+    expect(rowOf(AGENT_ROW)!.classList.contains("is-error")).toBe(false)
+  })
+
+  test("本地设置损坏:显示默认值与恢复横幅;改一项即以默认值重基写回,横幅消失", async () => {
+    const fake = fakeApi({ ok: false, code: "authority-invalid", revision: "r" })
+    const store = createRoot(() => settings.createSettingsStore(fake.api, { savedHintMs: 20 }))
+    mount(() => settings.SettingsPage({ section: "notifications", store }))
+    await flush(5)
+    expect(text(host)).toContain("本地设置已损坏")
+    expect(switchIn(rowOf(AGENT_ROW))!.checked).toBe(CODEPUPPY_SETTINGS_DEFAULTS.notifications.agent)
+    click(switchIn(rowOf(AGENT_ROW)))
+    await flush(5)
+    expect(fake.calls).toEqual(["repair"])
+    expect(fake.current().notifications.agent).toBe(!CODEPUPPY_SETTINGS_DEFAULTS.notifications.agent)
+    expect(text(host)).not.toContain("本地设置已损坏")
+  })
+
+  test("本地设置损坏时「恢复默认设置」显式覆写", async () => {
+    const fake = fakeApi({ ok: false, code: "authority-invalid", revision: "r" })
+    const store = createRoot(() => settings.createSettingsStore(fake.api))
+    mount(() => settings.SettingsPage({ section: "general", store }))
+    await flush(5)
+    click([...host.querySelectorAll("button")].find((button) => text(button) === "恢复默认设置"))
+    await flush(5)
+    expect(fake.calls).toEqual(["repair"])
+    expect(store.phase()).toBe("ready")
+    expect(text(host)).not.toContain("本地设置已损坏")
+  })
+
+  test("失败文案按结果码给出可读原因", () => {
+    expect(settings.failureText(new Error("x: revision-conflict"))).toBe("设置刚被别处改过,请重试")
+    expect(settings.failureText(new Error("boom"))).toBe("保存失败")
+  })
+})
+
+describe("⌘K 搜索与命令", () => {
+  const sources = (ran: string[]) => [
+    {
+      group: "设置" as const,
+      items: () => [{ id: "set:appearance", group: "设置" as const, label: "外观", keywords: ["主题"], run: () => ran.push("appearance") }],
+    },
+    {
+      group: "对话" as const,
+      items: () => [
+        { id: "ses:1", group: "对话" as const, label: "修复登录", sub: "app", run: () => ran.push("ses1") },
+        { id: "ses:2", group: "对话" as const, label: "主题切换讨论", sub: "app", run: () => ran.push("ses2") },
+      ],
+    },
+    {
+      group: "项目文件" as const,
+      // 假的文件搜索:只认得「主题」,其余返回空(像真的文件搜索一样不硬凑结果)。
+      search: async (query: string) =>
+        query === "主题" ? [{ id: `file:${query}`, group: "项目文件" as const, label: `${query}.ts`, run: () => ran.push(`file:${query}`) }] : [],
+    },
+  ]
+  const input = () => document.querySelector(".ui-cmdk-q") as HTMLInputElement | null
+  const options = () => [...document.querySelectorAll("[role=option]")]
+  const ids = () => options().map((option) => option.getAttribute("data-palette-item"))
+
+  test("输入即分组过滤,命中片段高亮;项目文件在输入停稳后出现", async () => {
+    const [open, setOpen] = createSignal(true)
+    mount(() => palette.CommandPalette({ get open() { return open() }, onOpenChange: setOpen, sources: sources([]), debounceMs: 5 }))
+    await flush()
+    expect(ids()).toEqual(["set:appearance", "ses:1", "ses:2"])
+    typeInto(input(), "主题")
+    await flush(20)
+    expect(ids()).toEqual(["set:appearance", "ses:2", "file:主题"])
+    expect(text(document.querySelector("[data-palette-item='ses:2'] mark"))).toBe("主题")
+    expect([...document.querySelectorAll("[role=listbox] [role=group]")].map((group) => group.getAttribute("aria-label"))).toEqual(["设置", "对话", "项目文件"])
+  })
+
+  test("上下键移动选中(回绕),回车先关面板再执行选中项", async () => {
+    const ran: string[] = []
+    const [open, setOpen] = createSignal(true)
+    mount(() => palette.CommandPalette({ get open() { return open() }, onOpenChange: setOpen, sources: sources(ran), debounceMs: 5 }))
+    await flush()
+    expect(options()[0]!.getAttribute("aria-selected")).toBe("true")
+    key(input(), "ArrowUp")
+    expect(options()[2]!.getAttribute("aria-selected")).toBe("true")
+    key(input(), "ArrowDown")
+    key(input(), "ArrowDown")
+    expect(options()[1]!.getAttribute("aria-selected")).toBe("true")
+    key(input(), "Enter")
+    expect(open()).toBe(false)
+    await flush()
+    expect(ran).toEqual(["ses1"])
+  })
+
+  test("没有匹配时说没有找到;Esc 关闭", async () => {
+    const [open, setOpen] = createSignal(true)
+    mount(() => palette.CommandPalette({ get open() { return open() }, onOpenChange: setOpen, sources: sources([]), debounceMs: 5 }))
+    await flush()
+    typeInto(input(), "zzzz")
+    await flush(20)
+    expect(options()).toHaveLength(0)
+    expect(text(document.querySelector("[data-command-palette]"))).toContain("没有找到匹配的内容")
+    key(input(), "Escape")
+    await flush()
+    expect(open()).toBe(false)
+  })
+})
+
+describe("外壳", () => {
+  test("窄栏切模式:对话工作区离开时隐藏不卸载;设置页标题随分区;左栏「搜索」打开 ⌘K 且能搜到设置项", async () => {
+    // 外壳挂载时读的窗口能力:账户状态、设置权威、已装扩展。只给到这条路径用得到的部分。
+    ;(window as unknown as { api: unknown }).api = {
+      auth: { subscribe: () => () => {}, getState: async () => ({ signedIn: false }) },
+      settings: { read: async () => ({ ok: true, value: CODEPUPPY_SETTINGS_DEFAULTS, revision: "0" }) },
+      ext: { listInstalls: async () => ({ global: [], project: [] }) },
+      activity: { snapshot: async () => ({ revision: 0, items: [] }), onUpdate: () => () => {}, cancel: async () => ({ ok: true }) },
+    }
+    const { CommandProvider } = await import("../src/renderer/stores/commands")
+    const { ThemeProvider } = await import("../src/renderer/stores/theme")
+    const shell = await import("../src/renderer/shell/index")
+    const project = {
+      id: "p1",
+      worktree: "/work/app",
+      name: "app",
+      directories: ["/work/app"],
+      sessions: [{ id: "s1", title: "修复登录", directory: "/work/app", projectID: "p1", updated: Date.now() }],
+      loaded: true,
+    }
+    const projects = { store: { projects: [project], ready: true, error: false }, reload: async () => {} } as never
+    const opened: string[] = []
+    mount(() =>
+      CommandProvider({
+        mac: true,
+        get children() {
+          return ThemeProvider({
+            defaultThemeId: "codepuppy",
+            get children() {
+              return shell.AppShell({
+                projects,
+                server: () => undefined,
+                directory: () => "/work/app",
+                chat: () => {
+                  const node = document.createElement("div")
+                  node.setAttribute("data-test-chat", "")
+                  node.textContent = "草稿还在"
+                  return node
+                },
+                onOpenSession: (session) => opened.push(session.id),
+                onNewChat: () => {},
+                onOpenProject: () => {},
+                railApi: { login() {}, logout() {}, openLink() {}, checkUpdates() {}, installUpdate() {}, subscribeUpdater: () => () => {} },
+              })
+            },
+          })
+        },
+      }),
+    )
+    await flush(5)
+    const railButton = (label: string) => host.querySelector(`.rail [aria-label="${label}"]`)
+    const chat = () => host.querySelector("[data-test-chat]")
+    expect(railButton("对话")!.getAttribute("aria-current")).toBe("page")
+    expect(text(host.querySelector(".tb-title"))).toBe("对话")
+    expect(text(host.querySelector(".box"))).toContain("修复登录")
+    const chatNode = chat()
+    expect(chatNode).not.toBeNull()
+
+    click(railButton("设置"))
+    await flush(5)
+    expect(railButton("设置")!.getAttribute("aria-current")).toBe("page")
+    expect(text(host.querySelector(".tb-title"))).toBe("设置 › 常规")
+    expect(chat()).toBe(chatNode)
+    expect((chat()!.closest(".ui-shell-slot") as HTMLElement).hidden).toBe(true)
+
+    click(railButton("对话"))
+    await flush(5)
+    expect(chat()).toBe(chatNode)
+    expect((chat()!.closest(".ui-shell-slot") as HTMLElement).hidden).toBe(false)
+
+    click([...host.querySelectorAll("button")].find((button) => text(button).startsWith("搜索")))
+    await flush(5)
+    const input = document.querySelector(".ui-cmdk-q")
+    expect(input).not.toBeNull()
+    typeInto(input, "修复")
+    await flush(5)
+    key(input, "Enter")
+    await flush(5)
+    expect(opened).toEqual(["s1"])
+  })
+
+  test("自动化与定制中心在新外壳的主区里挂得上(不在旧 AppInterface 里,也不借冻结 provider)", async () => {
+    // 没列出的窗口能力一律给「空回答」:订阅类返回撤销函数,其余异步返回 undefined。本条只看两个面板挂没挂进主区。
+    const permissive = (name: string): unknown =>
+      new Proxy(function () {}, {
+        get: (_target, prop) => (prop === "then" ? undefined : permissive(String(prop))),
+        apply: () => (/^(subscribe|on[A-Z])/.test(name) ? () => {} : Promise.resolve(undefined)),
+      })
+    const stub = (explicit: Record<string, unknown>): unknown =>
+      new Proxy(explicit, {
+        get: (target, prop) => {
+          const value = target[String(prop)]
+          if (value === undefined) return prop === "then" ? undefined : permissive(String(prop))
+          return value && typeof value === "object" && !Array.isArray(value) ? stub(value as Record<string, unknown>) : value
+        },
+      })
+    ;(window as unknown as { api: unknown }).api = stub({
+      auth: { subscribe: () => () => {}, getState: async () => ({ status: "logged-out", mode: "byok" }) },
+      settings: { read: async () => ({ ok: true, value: CODEPUPPY_SETTINGS_DEFAULTS, revision: "0" }) },
+      ext: { listInstalls: async () => ({ global: [], project: [] }) },
+      activity: { snapshot: async () => ({ revision: 0, items: [] }), onUpdate: () => () => {}, cancel: async () => ({ ok: true }) },
+      automations: {
+        list: async () => ({ tasks: [], state: { pausedAll: false }, loginItem: false }),
+        onEvent: () => () => {},
+        loginItem: async () => ({ openAtLogin: false }),
+        cloudSync: async () => ({ schedules: [], pulled: { pulled: 0 } }),
+      },
+    })
+    const { MemoryRouter, Route } = await import("@solidjs/router")
+    const { CommandProvider } = await import("../src/renderer/stores/commands")
+    const { ThemeProvider } = await import("../src/renderer/stores/theme")
+    const shell = await import("../src/renderer/shell/index")
+    shell.setShellMode("chat")
+    const projects = { store: { projects: [], ready: true, error: false }, reload: async () => {} } as never
+    const view = () =>
+      CommandProvider({
+        mac: true,
+        get children() {
+          return ThemeProvider({
+            defaultThemeId: "codepuppy",
+            get children() {
+              return shell.AppShell({
+                projects,
+                server: () => undefined,
+                directory: () => undefined,
+                chat: () => document.createElement("div"),
+                onOpenSession: () => {},
+                onNewChat: () => {},
+                onOpenProject: () => {},
+                railApi: { login() {}, logout() {}, openLink() {}, checkUpdates() {}, installUpdate() {}, subscribeUpdater: () => () => {} },
+              })
+            },
+          })
+        },
+      })
+    mount(() => MemoryRouter({ get children() { return Route({ path: "*", component: view }) } }))
+    await flush(5)
+    const railButton = (label: string) => host.querySelector(`.rail [aria-label="${label}"]`)
+
+    click(railButton("自动化"))
+    await flush(20)
+    const automations = host.querySelector('.ui-shell-slot[data-mode="automations"]')
+    expect(automations?.querySelector('[data-top-level-page="automation"]')).not.toBeNull()
+
+    click(railButton("定制中心"))
+    await flush(20)
+    const extensions = host.querySelector('.ui-shell-slot[data-mode="extensions"]')
+    expect(extensions?.querySelector('[role="region"], [data-top-level-page]')).not.toBeNull()
+    expect(text(extensions)).toContain("连接器")
+  })
+
+  test("设置页的账户、模型、记忆、运行环境四节挂的是 3C 的页面(不是占位),页头只有一个", async () => {
+    const permissive = (name: string): unknown =>
+      new Proxy(function () {}, {
+        get: (_target, prop) => (prop === "then" ? undefined : permissive(String(prop))),
+        apply: () => (/^(subscribe|on[A-Z])/.test(name) ? () => {} : Promise.resolve(undefined)),
+      })
+    const stub = (explicit: Record<string, unknown>): unknown =>
+      new Proxy(explicit, {
+        get: (target, prop) => {
+          const value = target[String(prop)]
+          if (value === undefined) return prop === "then" ? undefined : permissive(String(prop))
+          return value && typeof value === "object" && !Array.isArray(value) ? stub(value as Record<string, unknown>) : value
+        },
+      })
+    ;(window as unknown as { api: unknown }).api = stub({
+      auth: { subscribe: () => () => {}, getState: async () => ({ status: "signed-out", mode: "platform" }) },
+      settings: { read: async () => ({ ok: true, value: CODEPUPPY_SETTINGS_DEFAULTS, revision: "0" }) },
+      ext: { listInstalls: async () => ({ global: [], project: [] }) },
+      activity: { snapshot: async () => ({ revision: 0, items: [] }), onUpdate: () => () => {}, cancel: async () => ({ ok: true }) },
+      extensionStorage: { snapshot: async () => ({ state: "ready", result: { code: "ok", blobsTotal: 3204, sweepableCount: 12, sweptCount: 0, keptByGrace: 4, warningCount: 0 } }) },
+      memory: { list: async () => [], onChange: () => () => {} },
+      runtimes: { status: async () => [{ id: "cli", state: "unsupported", detail: "这个版本不提供命令行工具", actions: [] }], onChange: () => () => {} },
+      models: { catalog: async () => ({ pricingBasisModelId: "flash", platformModels: [], byokProviders: [] }), subscribeCatalog: () => () => {} },
+      providers: { keyStatus: async () => ({}) },
+      account: { summary: async () => ({ error: "not-authenticated" }), dailyUsage: async () => ({ error: "not-authenticated" }), transactions: async () => ({ error: "not-authenticated" }) },
+    })
+    const { CommandProvider } = await import("../src/renderer/stores/commands")
+    const { ThemeProvider } = await import("../src/renderer/stores/theme")
+    const { MemoryRouter, Route } = await import("@solidjs/router")
+    const shell = await import("../src/renderer/shell/index")
+    const projects = { store: { projects: [], ready: true, error: false }, reload: async () => {} } as never
+    const view = () =>
+      CommandProvider({
+        mac: true,
+        get children() {
+          return ThemeProvider({
+            defaultThemeId: "codepuppy",
+            get children() {
+              return shell.AppShell({
+                projects,
+                server: () => undefined,
+                directory: () => "/work/app",
+                chat: () => document.createElement("div"),
+                onOpenSession: () => {},
+                onNewChat: () => {},
+                onOpenProject: () => {},
+                railApi: { login() {}, logout() {}, openLink() {}, checkUpdates() {}, installUpdate() {}, subscribeUpdater: () => () => {} },
+              })
+            },
+          })
+        },
+      })
+    mount(() => MemoryRouter({ get children() { return Route({ path: "*", component: view }) } }))
+    const page = () => host.querySelector('.ui-shell-slot[data-mode="settings"]')
+    for (const section of ["account", "models", "memory", "runtimes"] as const) {
+      shell.openSettingsSection(section)
+      await flush(30)
+      expect(text(page())).not.toContain("这一节的内容还在加载")
+      expect(page()!.querySelectorAll("h1").length).toBe(1)
+    }
+    expect(text(page())).toContain("这个版本不提供命令行工具")
+    shell.openSettingsSection("memory")
+    await flush(30)
+    // 可回收缓存只出现一次(3C 的那组;设置页自己的扩展存储组只在没挂 3C 页时兜底)。
+    expect(text(page()).split("3,204").length - 1).toBe(1)
+    shell.openSettingsSection("account")
+    await flush(30)
+    expect(text(page())).toContain("登录后可以查看账户与用量")
+  })
+})
+
+describe("单一顶栏与顶栏右侧", () => {
+  test("会话面包屑进外框唯一顶栏;右栏开关在对话模式;问题与后台活动四个模式都在;归档项目里的来源会话照样打开", async () => {
+    const item = { id: "a1", kind: "cloud-job", title: "生成报告", status: "running", origin: { directory: "/archived/app", sessionID: "s_archived" }, cancellable: false, startedAt: Date.now(), updatedAt: Date.now() }
+    // 四个模式都要挂得上:没列出的窗口能力给「空回答」(与上面定制中心那条同一做法)。
+    const permissive = (name: string): unknown =>
+      new Proxy(function () {}, {
+        get: (_target, prop) => (prop === "then" ? undefined : permissive(String(prop))),
+        apply: () => (/^(subscribe|on[A-Z])/.test(name) ? () => {} : Promise.resolve(undefined)),
+      })
+    const stub = (explicit: Record<string, unknown>): unknown =>
+      new Proxy(explicit, {
+        get: (target, prop) => {
+          const value = target[String(prop)]
+          if (value === undefined) return prop === "then" ? undefined : permissive(String(prop))
+          return value && typeof value === "object" && !Array.isArray(value) ? stub(value as Record<string, unknown>) : value
+        },
+      })
+    ;(window as unknown as { api: unknown }).api = stub({
+      auth: { subscribe: () => () => {}, getState: async () => ({ status: "logged-out", mode: "byok" }) },
+      settings: { read: async () => ({ ok: true, value: CODEPUPPY_SETTINGS_DEFAULTS, revision: "0" }) },
+      ext: { listInstalls: async () => ({ global: [], project: [] }) },
+      activity: { snapshot: async () => ({ revision: 1, items: [item] }), onUpdate: () => () => {}, cancel: async () => ({ ok: true }) },
+      automations: {
+        list: async () => ({ tasks: [], state: { pausedAll: false }, loginItem: false }),
+        onEvent: () => () => {},
+        loginItem: async () => ({ openAtLogin: false }),
+        cloudSync: async () => ({ schedules: [], pulled: { pulled: 0 } }),
+      },
+    })
+    const { MemoryRouter, Route } = await import("@solidjs/router")
+    const { CommandProvider } = await import("../src/renderer/stores/commands")
+    const { ThemeProvider } = await import("../src/renderer/stores/theme")
+    const shell = await import("../src/renderer/shell/index")
+    const workspace = await import("../src/renderer/codepuppy-ui/session-workspace/session-workspace-test-runtime")
+    const rightPanel = await import("../src/renderer/codepuppy-ui/session-workspace/right-panel-state")
+    const problems = await import("../src/renderer/codepuppy-ui/problems")
+    rightPanel.setRightPanelOpen(false)
+    const opened: Array<{ id: string; directory: string }> = []
+    shell.setShellMode("chat")
+    const projects = { store: { projects: [], ready: true, error: false }, reload: async () => {} } as never
+    const view = () =>
+      CommandProvider({
+        mac: true,
+        get children() {
+          return ThemeProvider({
+            defaultThemeId: "codepuppy",
+            get children() {
+              return shell.AppShell({
+                projects,
+                server: () => undefined,
+                directory: () => "/tmp/workspace",
+                activeSessionId: () => "ses_idle",
+                chat: () => workspace.SessionWorkspaceHarness(),
+                onOpenSession: (session) => opened.push({ id: session.id, directory: session.directory }),
+                onNewChat: () => {
+                  throw new Error("有来源会话时不该开新对话")
+                },
+                onOpenProject: () => {},
+                railApi: { login() {}, logout() {}, openLink() {}, checkUpdates() {}, installUpdate() {}, subscribeUpdater: () => () => {} },
+              })
+            },
+          })
+        },
+      })
+    mount(() => MemoryRouter({ get children() { return Route({ path: "*", component: view }) } }))
+    await flush(10)
+    // 单一顶栏(#574):全窗只有外框的一个 header,会话面包屑在它的标题位里,工作区不再自带顶栏。
+    expect(document.querySelectorAll("header")).toHaveLength(1)
+    expect(host.querySelector(".tb .tb-title [data-codepuppy-session-workspace-topbar]")).not.toBeNull()
+    expect(text(host.querySelector(".tb-title"))).toContain("整理架构说明")
+    expect(host.querySelector(".a-swk-topbar")).toBeNull()
+
+    // 右栏开关在顶栏右侧,读写全应用唯一的开合。
+    const toggle = () => host.querySelector<HTMLButtonElement>(".tb-right [data-codepuppy-right-rail-toggle]")
+    expect(toggle()!.getAttribute("aria-expanded")).toBe("false")
+    expect(host.querySelector("[data-codepuppy-session-rail-host]")).toBeNull()
+    click(toggle())
+    await flush(5)
+    expect(rightPanel.rightPanelOpen()).toBe(true)
+    expect(toggle()!.getAttribute("aria-expanded")).toBe("true")
+    expect(host.querySelector("[data-codepuppy-session-rail-host]")).not.toBeNull()
+    rightPanel.setRightPanelOpen(false)
+
+    // 问题与后台活动:四个模式都在;会话菜单与右栏开关只在对话模式。
+    problems.putProblem({ key: "p1", title: "连接器断开", attention: true })
+    for (const mode of ["extensions", "automations", "settings", "chat"] as const) {
+      shell.setShellMode(mode)
+      await flush(20)
+      expect(host.querySelector(".tb-right .cp-activity__trigger")).not.toBeNull()
+      expect(text(host.querySelector(".tb-right"))).toContain("问题 1")
+      expect(toggle() === null).toBe(mode !== "chat")
+    }
+
+    // 「回到对话」:来源会话不在侧栏清单里(归档项目)也直接打开它,不退回开新对话。
+    shell.setShellMode("settings")
+    await flush(5)
+    click(host.querySelector(".tb-right .cp-activity__trigger"))
+    await flush(10)
+    click(document.querySelector('[aria-label="回到对话"]'))
+    await flush(5)
+    expect(opened).toEqual([{ id: "s_archived", directory: "/archived/app" }])
+    expect(shell.shellMode()).toBe("chat")
+    problems.forgetProblem("p1")
+  })
+})
+
+// REQ-147(ac#1207)更新状态条:旧账户浮层随旧侧栏删除,呈现落在窄栏的 `UpdaterPill`,「检查更新」在头像菜单里。
+describe("窄栏更新状态条(REQ-147)", () => {
+  const VERSION_SENTINEL = "9.9.7-ac1207-sentinel"
+  const MESSAGE_SENTINEL = "boom-ac1207-sentinel"
+  type UpdaterState = import("../src/shared/updater-types").UpdaterState
+
+  async function mountShell(initial?: UpdaterState) {
+    const calls = { check: 0, install: 0 }
+    let push: ((state: UpdaterState) => void) | undefined
+    ;(window as unknown as { api: unknown }).api = {
+      auth: { subscribe: () => () => {}, getState: async () => ({ status: "logged-out", mode: "byok" }) },
+      activity: { snapshot: async () => ({ revision: 0, items: [] }), onUpdate: () => () => {}, cancel: async () => ({ ok: true }) },
+    }
+    const { CommandProvider } = await import("../src/renderer/stores/commands")
+    const { ThemeProvider } = await import("../src/renderer/stores/theme")
+    const shell = await import("../src/renderer/shell/index")
+    shell.setShellMode("chat")
+    const projects = { store: { projects: [], ready: true, error: false }, reload: async () => {} } as never
+    mount(() =>
+      CommandProvider({
+        mac: true,
+        get children() {
+          return ThemeProvider({
+            defaultThemeId: "codepuppy",
+            get children() {
+              return shell.AppShell({
+                projects,
+                server: () => undefined,
+                directory: () => undefined,
+                chat: () => document.createElement("div"),
+                onOpenSession: () => {},
+                onNewChat: () => {},
+                onOpenProject: () => {},
+                railApi: {
+                  login() {},
+                  logout() {},
+                  openLink() {},
+                  checkUpdates: () => void calls.check++,
+                  installUpdate: () => void calls.install++,
+                  subscribeUpdater: (cb) => {
+                    push = cb
+                    if (initial) cb(initial)
+                    return () => {}
+                  },
+                },
+              })
+            },
+          })
+        },
+      }),
+    )
+    await flush(5)
+    return {
+      calls,
+      push: async (state: UpdaterState) => {
+        expect(push, "窄栏应已订阅更新状态").toBeDefined()
+        push!(state)
+        await flush(5)
+      },
+    }
+  }
+  const pill = () => document.querySelector(".ui-updater-pill")
+
+  test("AC1:头像菜单点「检查更新」后,五个状态各有可见文案且互不相同(载荷哨兵逐字出现)", async () => {
+    const shell = await mountShell()
+    expect(pill(), "初始(disabled)不画更新条").toBeNull()
+    const trigger = host.querySelector('.rail [aria-label="账户与偏好"]') ?? host.querySelector(".rail-btn[aria-haspopup]")
+    expect(trigger, "窄栏头像菜单未挂载").not.toBeNull()
+    trigger!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" }))
+    click(trigger)
+    await flush(10)
+    const item = [...document.querySelectorAll('[role="menuitem"]')].find((node) => text(node).startsWith("检查更新"))
+    expect(item, "菜单里没有「检查更新」").toBeDefined()
+    item!.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, button: 0, pointerType: "mouse" }))
+    click(item)
+    await flush(10)
+    expect(shell.calls.check).toBe(1)
+
+    const states: UpdaterState[] = [
+      { status: "checking" },
+      { status: "downloading", version: VERSION_SENTINEL },
+      { status: "ready", version: VERSION_SENTINEL },
+      { status: "up-to-date" },
+      { status: "error", message: MESSAGE_SENTINEL },
+    ]
+    const copies: string[] = []
+    for (const state of states) {
+      await shell.push(state)
+      const el = pill()
+      expect(el, `status=${state.status} 应有可见呈现`).not.toBeNull()
+      expect(el!.getAttribute("data-status")).toBe(state.status)
+      const copy = text(el)
+      expect(copy.length).toBeGreaterThan(0)
+      expect(copy.includes("codepuppy.updater."), `裸 i18n key:${copy}`).toBe(false)
+      copies.push(copy)
+    }
+    expect(new Set(copies).size, copies.join(" | ")).toBe(states.length)
+    expect(copies[1]).toContain(VERSION_SENTINEL)
+    expect(copies[2]).toContain(VERSION_SENTINEL)
+    expect(copies[4]).toContain(MESSAGE_SENTINEL)
+  })
+
+  test("AC2:订阅回放 ready(重启恢复投影)→ 零交互即可见安装入口,点它调 install", async () => {
+    const shell = await mountShell({ status: "ready", version: VERSION_SENTINEL })
+    const el = pill()
+    expect(el, "ready 回放后更新条直接可见").not.toBeNull()
+    expect(text(el)).toContain(VERSION_SENTINEL)
+    const install = [...el!.querySelectorAll("button")].find((button) => !button.getAttribute("aria-label"))
+    expect(install, "ready 态应有安装按钮").toBeDefined()
+    click(install)
+    await flush(5)
+    expect(shell.calls.install).toBe(1)
+  })
+
+  test("反例:未主动检查时 up-to-date 不显示(可见性由映射门控,不是常亮)", async () => {
+    await mountShell({ status: "up-to-date" })
+    expect(pill()).toBeNull()
+  })
+})

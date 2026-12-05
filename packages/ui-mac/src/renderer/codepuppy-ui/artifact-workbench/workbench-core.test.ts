@@ -13,7 +13,6 @@ import {
   sortRunUsages,
   type DownloadPhase,
 } from "./workbench-core"
-import { recallSelection, rememberSelection } from "./workbench-state"
 
 const RUN = "job_wb12"
 
@@ -213,29 +212,3 @@ describe("排序 / 格式化", () => {
   })
 })
 
-describe("选中持久化(REQ-094 AC#3;fake storage)", () => {
-  function fakeStorage(): Pick<Storage, "getItem" | "setItem"> & { data: Map<string, string> } {
-    const data = new Map<string, string>()
-    return {
-      data,
-      getItem: (k: string) => data.get(k) ?? null,
-      setItem: (k: string, v: string) => void data.set(k, v),
-    }
-  }
-  test("remember → recall 闭环;删除 = null", () => {
-    const s = fakeStorage()
-    rememberSelection("/proj/a", { runId: "job_1", artifactKey: "art_job_1_0_deadbeef" }, s)
-    rememberSelection("/proj/b", { runId: "job_2", artifactKey: null }, s)
-    expect(recallSelection("/proj/a", s)).toEqual({ runId: "job_1", artifactKey: "art_job_1_0_deadbeef" })
-    expect(recallSelection("/proj/b", s)).toEqual({ runId: "job_2", artifactKey: null })
-    rememberSelection("/proj/a", null, s)
-    expect(recallSelection("/proj/a", s)).toBeNull()
-  })
-  test("损坏的存储内容 → 安全空档(不抛)", () => {
-    const s = fakeStorage()
-    s.data.set("codepuppy-workbench-selection-v1", "{not json")
-    expect(recallSelection("/proj/a", s)).toBeNull()
-    s.data.set("codepuppy-workbench-selection-v1", JSON.stringify({ "/proj/a": { runId: 42 } }))
-    expect(recallSelection("/proj/a", s)).toBeNull()
-  })
-})

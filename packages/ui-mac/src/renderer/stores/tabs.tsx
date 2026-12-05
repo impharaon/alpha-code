@@ -2,15 +2,19 @@
 //
 // 取代冻结包 `context/tabs.tsx` 的数据面:页签是 `session`(某服务器上的一个会话)或 `draft`(尚未发出的新对话,
 // 带目标服务器与目录)。导航不在这里:`newDraft` 只返回新页签,由外壳决定跳转。持久化只存这份数组的 JSON
-// (宿主存储 `codepuppy.window.dat` 的 `tabs` 键),读回时逐项校验,坏项丢弃,不需要旧包的 tabs-preclean。
+// (宿主存储 `opencode.global.dat` 的 `tabs` 键),读回时逐项校验,坏项丢弃。
+//
+// 存在哪是 main 的输入:进程围栏的工作区清单(main/process-fence-workspaces.ts)只认这个文件的这个键;草稿与会话页签都带
+// 目录,main 才拿得到「开着哪些项目」。旧版本写在同一个键里的页签形状(会话页签无目录,目录在 `tabs.info`)main 照旧读。
+// 当前看着的页签记在同一个文件的 `tabs.recent`(`{ key: tabKey }`):main 的模型目录探针与工作区围栏把它当作首屏目录。
 import { createContext, createSignal, useContext, type Accessor, type ParentProps } from "solid-js"
 import type { PlatformStorage } from "../services/platform"
 
-export type SessionTab = { type: "session"; server: string; sessionId: string }
+export type SessionTab = { type: "session"; server: string; sessionId: string; directory?: string }
 export type DraftTab = { type: "draft"; draftID: string; server: string; directory: string; worktree?: string }
 export type Tab = SessionTab | DraftTab
 
-export const TABS_STORAGE = { bucket: "codepuppy.window.dat", key: "tabs" } as const
+export const TABS_STORAGE = { bucket: "opencode.global.dat", key: "tabs", recentKey: "tabs.recent" } as const
 
 export const tabKey = (tab: Tab) => (tab.type === "draft" ? `draft:${tab.draftID}` : `${tab.server}\n${tab.sessionId}`)
 
@@ -32,7 +36,7 @@ export function parseTabs(raw: string | null | undefined): Tab[] {
     if (!item || typeof item !== "object") continue
     const tab: Tab | undefined =
       item.type === "session" && isString(item.server) && isString(item.sessionId)
-        ? { type: "session", server: item.server, sessionId: item.sessionId }
+        ? { type: "session", server: item.server, sessionId: item.sessionId, ...(isString(item.directory) ? { directory: item.directory } : {}) }
         : item.type === "draft" && isString(item.draftID) && isString(item.server) && typeof item.directory === "string"
           ? { type: "draft", draftID: item.draftID, server: item.server, directory: item.directory, ...(isString(item.worktree) ? { worktree: item.worktree } : {}) }
           : undefined
@@ -52,9 +56,9 @@ export function updateDraft(tabs: readonly Tab[], draftID: string, patch: Partia
   return tabs.map((tab) => (tab.type === "draft" && tab.draftID === draftID ? { ...tab, ...patch } : tab))
 }
 
-/** 草稿发出后原位换成会话页签(位置不变)。 */
+/** 草稿发出后原位换成会话页签(位置不变,目录随草稿带过去)。 */
 export function promoteDraft(tabs: readonly Tab[], draftID: string, session: Omit<SessionTab, "type">): Tab[] {
-  return tabs.map((tab) => (tab.type === "draft" && tab.draftID === draftID ? { type: "session", ...session } : tab))
+  return tabs.map((tab) => (tab.type === "draft" && tab.draftID === draftID ? { type: "session", directory: tab.directory, ...session } : tab))
 }
 
 export function removeServerTabs(tabs: readonly Tab[], server: string): Tab[] {
@@ -71,6 +75,8 @@ export type TabsState = {
   addSessionTab(tab: Omit<SessionTab, "type">): void
   removeTab(key: string): void
   removeServer(server: string): void
+  /** 当前看着的页签(写进 `tabs.recent`;同一个页签不重复写)。 */
+  markRecent(tab: Tab): void
 }
 
 /** 组件外可用的页签状态(Provider 与测试共用)。读回之前的改动叠在读回结果之上,不丢。 */
@@ -84,15 +90,19 @@ export function createTabsState(storage: PlatformStorage, newID: () => string = 
     setAll(next)
     if (ready()) void storage.setItem(TABS_STORAGE.key, JSON.stringify(next))
   }
+  /** 读回(或读失败)之后:把读回之前的改动叠上去;有这种改动就立刻写回(冷启动深链打开的页签不只活在内存里)。 */
+  const settle = (loaded: readonly Tab[]) => {
+    const changed = pending.length > 0
+    for (const change of pending.splice(0)) loaded = change(loaded)
+    setAll(loaded)
+    setReady(true)
+    if (changed) void storage.setItem(TABS_STORAGE.key, JSON.stringify(loaded))
+  }
   void storage.getItem(TABS_STORAGE.key).then(
-    (raw) => {
-      let loaded: readonly Tab[] = parseTabs(raw)
-      for (const change of pending.splice(0)) loaded = change(loaded)
-      setAll(loaded)
-      setReady(true)
-    },
-    () => setReady(true),
+    (raw) => settle(parseTabs(raw)),
+    () => settle([]),
   )
+  let recent: string | undefined
   return {
     ready,
     all,
@@ -107,6 +117,12 @@ export function createTabsState(storage: PlatformStorage, newID: () => string = 
     addSessionTab: (tab) => commit((tabs) => addSessionTab(tabs, tab)),
     removeTab: (key) => commit((tabs) => tabs.filter((tab) => tabKey(tab) !== key)),
     removeServer: (server) => commit((tabs) => removeServerTabs(tabs, server)),
+    markRecent(tab) {
+      const key = tabKey(tab)
+      if (key === recent) return
+      recent = key
+      void storage.setItem(TABS_STORAGE.recentKey, JSON.stringify({ key }))
+    },
   }
 }
 

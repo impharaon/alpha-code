@@ -9,6 +9,7 @@ import {
   onCleanup,
   onMount,
   Show,
+  on,
   untrack,
   type Accessor,
   type JSX,
@@ -22,9 +23,10 @@ import { t } from "../../i18n"
 import { rovingKey, rovingTabIndex } from "../roving-focus"
 import { topbarTitleHost } from "../shell-chrome-state"
 import { acceptedEngineChannel, type CodePuppyTerminalEngineChannel } from "../session-rail/terminal/terminal-rail-core"
-import { McpAppRail } from "../mcp/mcp-app-rail"
-import { createMcpAppView } from "../mcp/mcp-app-view"
+import { onMcpViewRequest } from "../mcp/mcp-app-view"
 import { TerminalRailPanel } from "../session-rail/terminal/terminal-rail-panel"
+import { createPreviewStore, pendingWorkspaceFile, SessionRightRail, takeWorkspaceFile, type PreviewStore, type RailTab } from "../../features/preview"
+import type { FileNode } from "../../../shared/engine-types"
 import { terminalRailAnyRunning } from "../session-rail/terminal/terminal-rail-state"
 import {
   clampRailWidth,
@@ -34,7 +36,7 @@ import {
   rememberRailWidth,
 } from "./rail-width"
 import { rightPanelOpen, setRightPanelOpen } from "./right-panel-state"
-import { sameSessionIdentity, type CodePuppySessionIdentity, type CodePuppySessionLiveSnapshot } from "./session-workspace-core"
+import { identityKey, sameSessionIdentity, type CodePuppySessionIdentity, type CodePuppySessionLiveSnapshot } from "./session-workspace-core"
 import type { TimelineMediaSource, TimelineTurnWait } from "../session-timeline/timeline-model"
 
 export interface CodePuppySessionLiveContext {
@@ -617,6 +619,93 @@ function RightRail(props: {
   )
 }
 
+/** 会话右栏的文件页签取数(工作区目录树、产物归属的父会话)。 */
+export type SessionRailFilesSource = {
+  listDir: (directory: string, sub: string) => Promise<FileNode[]>
+  parentOf?: (sessionID: string) => Promise<string | null | undefined>
+}
+
+const PREVIEW_TAB: Record<Exclude<SessionRailPanel, "artifacts">, RailTab> = { review: "review", files: "files", terminal: "terminal" }
+
+/**
+ * ADR-058 决定 1:会话右栏 = 常驻「审查 | 文件 | 终端」+ 唯一动态「预览」(features/preview 的 SessionRightRail)。
+ * 宽度、拖拽与开合沿用 createRightRail 的状态;页签由预览 store 持有,两边互相跟随。
+ */
+function SessionPreviewRail(props: {
+  state: RightRailState
+  preview: PreviewStore
+  live: CodePuppySessionLiveContext
+  files?: SessionRailFilesSource
+  reviewCount?: () => number | undefined
+  terminalActive?: () => boolean
+}) {
+  const state = props.state
+  const rail = state.rail
+  // 面板 → 页签:右栏从收起到展开的那一刻,若正要显示预览(收起时点了时间线里的产出 / 图片),预览优先,
+  // 不被面板记忆的页签盖掉;展开之后面板换了(顶栏、审查跳转、终端命令)页签才跟随。
+  createEffect(
+    on(state.panel, (kind, previous) => {
+      if (!kind || kind === "artifacts") return
+      if (previous === undefined && untrack(props.preview.tab) === "preview") return
+      untrack(() => props.preview.tab() !== PREVIEW_TAB[kind] && props.preview.selectTab(PREVIEW_TAB[kind]))
+    }),
+  )
+  // 页签 → 面板:只跟随用户真的换了页签,且只在右栏展开时。挂载那一刻不跟 —— 否则每打开一段会话都会把默认收起的右栏
+  // 撑开(右栏开合全应用只有 right-panel-state 一个开关,默认收起)。
+  createEffect(
+    on(
+      props.preview.tab,
+      (tab) => {
+        const current = untrack(state.panel)
+        if (tab !== "preview" && current !== undefined && current !== tab) untrack(() => state.openPanel(tab))
+      },
+      { defer: true },
+    ),
+  )
+  return (
+    <Show when={state.panel() && props.live.current()?.identity} keyed>
+      {(identity) => (
+        <aside
+          id="codepuppy-session-rail-host"
+          class="a-swk-rail-host"
+          data-codepuppy-session-rail-host
+          data-codepuppy-session-rail-panel={state.panel()}
+          aria-label={t("codepuppy.session.railHost")}
+          style={{ width: `${state.railWidth()}px` }}
+          ref={(element) => onMount(() => state.measureWorkspace(element.parentElement))}
+        >
+          <div
+            class="a-swk-rail-grip"
+            classList={{ "a-swk-rail-grip--active": state.resizing() }}
+            role="separator"
+            aria-orientation="vertical"
+            aria-label={t("codepuppy.session.railResize")}
+            aria-valuemin={RAIL_MIN_WIDTH}
+            aria-valuemax={state.railMax()}
+            aria-valuenow={state.railWidth()}
+            tabIndex={0}
+            onPointerDown={state.startResize}
+            onKeyDown={state.onGripKey}
+          />
+          <SessionRightRail
+            store={props.preview}
+            reviewCount={props.reviewCount}
+            terminalActive={props.terminalActive}
+            review={() => <CodePuppyBoundary name="SessionPanelReview">{state.rendererFor("review")?.(rail)}</CodePuppyBoundary>}
+            terminal={() => <CodePuppyBoundary name="SessionPanelTerminal">{state.rendererFor("terminal")?.(rail)}</CodePuppyBoundary>}
+            files={{
+              workspace: { serverKey: identity.serverKey, directory: identity.directory },
+              sessionID: identity.sessionID,
+              listDir: (sub) => props.files?.listDir(identity.directory, sub) ?? Promise.resolve([]),
+              parentOf: props.files?.parentOf,
+            }}
+          />
+        </aside>
+      )}
+    </Show>
+  )
+}
+
 /**
  * 首页右栏:只有「文件」「终端」两页,复用会话页同一套页签条、文件视图与终端视图
  * (审查与产物只在对话里出现)。开合读全应用唯一的 right-panel-state。
@@ -624,6 +713,12 @@ function RightRail(props: {
  */
 export function WorkspaceRightPanel(props: Omit<RightRailInput, "kinds">) {
   const state = createRightRail(mergeProps(props, { kinds: WORKSPACE_RAIL_PANELS }))
+  // ⌘K 文件结果投递到本项目:在文件页签的查看器里打开(取走即清)。
+  createEffect(() => {
+    pendingWorkspaceFile()
+    const relPath = takeWorkspaceFile(props.live.current()?.identity.directory)
+    if (relPath) untrack(() => state.rail.openFileViewer(relPath))
+  })
   return <RightRail state={state} terminalRunning={() => terminalRailAnyRunning() === true} />
 }
 
@@ -639,6 +734,10 @@ export function SessionWorkspaceShell(props: {
   composer?: () => JSX.Element
   panels?: SessionRailPanelRenderers
   railMeta?: SessionRailMeta
+  /** 右栏文件页签取数;缺席 = 文件树为空。 */
+  files?: SessionRailFilesSource
+  /** 唯一预览 store(会话页持有,时间线正文的岛展开与时间戳跳转也用它);缺席 = 自建一份。 */
+  preview?: PreviewStore
   /** 真引擎 channel(#554 适配器投影;缺席 = 终端面板 fail-closed 空态)。 */
   terminalChannel?: Accessor<CodePuppyTerminalEngineChannel | undefined>
   /** REQ-159 `#1322`:这一代引擎装上了进程围栏(引擎自报,宿主经 sandbox-state 投影);缺席 = 终端面不告知。 */
@@ -650,10 +749,56 @@ export function SessionWorkspaceShell(props: {
   turnWait?: Accessor<TimelineTurnWait | undefined>
 }) {
   const right = createRightRail(mergeProps(props, { kinds: RAIL_PANELS }))
-  const rail = right.rail
-  // An open MCP App view for this session takes the right-rail slot; the rail's panels stay mounted underneath.
-  const mcpView = createMcpAppView(() => props.live.current()?.identity.sessionID)
-  const mcpViewId = createMemo(() => mcpView()?.viewId)
+  const preview = props.preview ?? createPreviewStore()
+  const workspaceOf = () => {
+    const identity = props.live.current()?.identity
+    return identity ? { serverKey: identity.serverKey, directory: identity.directory } : undefined
+  }
+  // 时间线的联动全部落到唯一预览位:产物与文件在预览页签打开,改动跳审查页签。
+  const rail: SessionRailApi = {
+    ...right.rail,
+    jumpToReview: (file) => {
+      right.rail.jumpToReview(file)
+      preview.selectTab("review")
+    },
+    focusArtifact: (artifactId, runId) => {
+      const workspace = workspaceOf()
+      if (!workspace) return
+      if (runId) preview.open({ kind: "RunArtifact", workspace, runId, artifactId })
+      else preview.selectTab("files")
+      right.openPanel(right.panel() && right.panel() !== "artifacts" ? right.panel()! : "files")
+    },
+    openFileViewer: (file) => {
+      const workspace = workspaceOf()
+      const sessionID = props.live.current()?.identity.sessionID
+      if (!workspace) return
+      if (typeof file === "string") preview.open({ kind: "WorkspaceFile", workspace, relPath: file })
+      // #1503:时间线内联的 data: 图片没有文件路径,按产生它的 part 在预览页签打开(同名的两张各是各的)。
+      else if (sessionID && file.mime.startsWith("image/") && file.url.startsWith("data:"))
+        preview.open({ kind: "InlineMedia", workspace, sessionID, partID: file.partID, name: file.name, mime: file.mime, url: file.url as `data:${string}` })
+      else preview.selectTab("files")
+      right.openPanel(right.panel() && right.panel() !== "artifacts" ? right.panel()! : "files")
+    },
+  }
+  // 预览状态按会话持有:换会话就清空,上一段的预览(含连接器应用)不在下一段里重新打开。
+  // 用 computed:须先于右栏按新身份重挂,否则新挂的预览会先把上一段的内容再打开一次。
+  createComputed(
+    on(
+      () => identityKey(props.live.current()?.identity),
+      () => preview.reset(),
+      { defer: true },
+    ),
+  )
+  // ADR-058 决定 1:时间线卡片里的连接器应用在右栏唯一「预览」页签打开(进前后历史),不另盖一层侧栏。
+  onMount(() =>
+    onCleanup(
+      onMcpViewRequest((request) => {
+        if (request.owner.sessionID !== props.live.current()?.identity.sessionID) return
+        preview.open({ kind: "McpAppDescriptor", ...request })
+        setRightPanelOpen(true)
+      }),
+    ),
+  )
   const reviewCount = () => props.railMeta?.reviewCount?.()
   // Production state path (integration audit Major-2): the panel-published projection is
   // the default truth; railMeta.terminalRunning stays the explicit override channel.
@@ -692,16 +837,14 @@ export function SessionWorkspaceShell(props: {
           </div>
         </section>
       </main>
-      <Show when={mcpViewId()} keyed>
-        {(_viewId) => (
-          <aside class="a-swk-rail-host" data-codepuppy-mcp-rail-host aria-label={t("codepuppy.session.railHost")}>
-            <McpAppRail view={untrack(mcpView)!} />
-          </aside>
-        )}
-      </Show>
-      <div style={{ display: mcpViewId() === undefined ? "contents" : "none" }}>
-        <RightRail state={right} reviewCount={reviewCount} terminalRunning={terminalRunning} />
-      </div>
+      <SessionPreviewRail
+        state={right}
+        preview={preview}
+        live={props.live}
+        files={props.files}
+        reviewCount={reviewCount}
+        terminalActive={() => terminalRunning() || (props.terminalChannel?.()?.instances().length ?? 0) > 0}
+      />
     </div>
   )
 }

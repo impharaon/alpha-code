@@ -10,7 +10,7 @@
 // 每一格走的都是生产函数:已应用目录(上游 V4 producer fixture 钉成 LKG)+ 全部直连 key → 生产 injectCodePuppyConfig
 // (buildCodePuppyModelConfig → engineModelConfig,档位写成 2.x 的 `variants: [{ id, settings, body }]`)→ 嵌进 sidecar 的引擎 + 真 ext;
 // picker 行 = 生产 buildModelPickerRows(已应用目录 + 引擎自己的 GET /api/model);发送 = 生产 buildPromptRequest + v1PromptModelFields
-// 写出的 v1 `prompt_async` 请求体,经生产引擎适配器(engine-adapter createEngineFetch → routes.ts 的 prompt:switchModel 带 variant,
+// 写出的发送体,经生产 renderer 原生客户端(services/engine-client.ts promptAsync:switchModel 带 variant,
 // 再 session.prompt)进引擎 —— 与桌面 composer 发的是同一个请求。唯一的改动是端点:每个 provider 的 baseURL(内联文档与 models 底表)
 // 指向本机桩 `/p/<provider>/v1`。桩按发送正文里的标记把每个请求体归到它那一格(主请求与标题请求都带用户那句话)。
 //
@@ -20,25 +20,26 @@
 // (packages/core/src/session/context.ts:94-123、:191-203),Code Puppy 的档 id 是 chip 标签,所以 engineModelConfig 在有档位的模型的
 // 档位表末尾多写一档 `none`(TITLE_VARIANT_ALIAS)= 第一档的原样拷贝,让 2.x 自己挑它。判据 judgeTitle:标题请求体的推理控制参数与
 // `thinking` 原文 == 第一档那次发送的主请求体。反向臂:注入里去掉这一档 ⇒ 标题跟着所选的档走,点名红。
-// 用户看不见这一档:矩阵组的 UI 侧那条判适配器给冻结界面的 v1 provider 列表里,每个模型的档位恰好是目录的(桌面 chip 读目录)。
+// 用户看不见这一档:矩阵组的 UI 侧那条判原生客户端给界面的 provider 列表里,每个模型的档位恰好是目录的(桌面 chip 读目录)。
 //
 // HOME / XDG 全在临时沙箱里;key 是刻意不像真密钥的测试值,只发到本机桩。
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import fs from "node:fs"
 import path from "node:path"
-import { createOpencodeClient, type ModelV2Info } from "@opencode-ai/sdk/v2/client"
+import type { ModelInfo as ModelV2Info } from "../shared/engine-types"
 import { assertEngineSandboxed, engineSandbox } from "../../test-component/engine-sandbox"
 import { codepuppyEngine, type Running } from "../../test-component/codepuppy-engine"
 import { v4Snapshot } from "../../test-component/effective-catalog.fixture"
-import { createEngineFetch } from "../engine-adapter/index"
-import { normalizeProviderList } from "../../../codepuppy-app/src/context/global-sync/utils"
+import { createEngineClient } from "../renderer/services/engine-client"
 import { buildModelPickerRows, type ModelPickerRow } from "../renderer/codepuppy-ui/model-picker-core"
 import { buildPromptRequest, DEFAULT_PERM, v1PromptModelFields } from "../renderer/codepuppy-ui/composer-state"
 import { createModelContract } from "../renderer/codepuppy-ui/model-contract"
+import type { ModelInfo } from "../shared/engine-types"
 import { byokModelMeta, isByokEngineId, TITLE_VARIANT_ALIAS } from "../shared/codepuppy-model-types"
 import { getModelCatalog } from "./codepuppy-models"
 import { pinAppliedCatalog, writeCatalogSnapshot } from "./codepuppy-live-allowlist"
 import { secretFilePath } from "./codepuppy-secret-files"
+import type { PromptPartInput } from "../renderer/services/engine-shapes"
 
 const sandbox = engineSandbox()
 
@@ -109,13 +110,13 @@ type Machine = {
   rows: ModelPickerRow[]
   userData: string
   send: (row: ModelPickerRow, variant?: string) => Promise<Sent>
-  /** 冻结界面拿到的 v1 provider 列表(经生产适配器 GET /provider)与同一时刻引擎自己的 2.x 清单。 */
+  /** 界面拿到的 provider 列表(经生产原生客户端)与同一时刻引擎自己的 2.x 清单。 */
   lists: () => Promise<{
     v1: { all: Array<{ id: string; models: Record<string, { variants?: Record<string, unknown> }> }> }
     providers: unknown[]
     models: ModelV2Info[]
-    /** composer 的模型合同(生产 createModelContract + 冻结 v1 SDK 客户端,`client.v2.model.list`)经生产适配器拿到的清单。 */
-    composer: { data?: ModelV2Info[]; error?: string }
+    /** composer 的模型合同(生产 createModelContract + 原生客户端)拿到的清单。 */
+    composer: { data?: ModelInfo[]; error?: string }
   }>
 }
 type InjectedProviders = Record<string, { settings?: { baseURL?: string }; models?: Record<string, Injected> }>
@@ -178,20 +179,16 @@ async function machine(name: string, mutate?: (models: (providerID: string, id: 
     query: "",
   })
 
-  // 冻结界面的 v1 请求经生产适配器进引擎(适配器的 2.x 客户端发往引擎源,交给引擎的原始分发)
-  const origin = "http://codepuppy-sidecar.invalid"
-  const adapter = createEngineFetch({ isEngineOrigin: (candidate) => candidate === origin, fetch: (async (input: RequestInfo | URL, init?: RequestInit) => engine.fetch(new Request(input, init))) as typeof fetch })
-  const directory = `directory=${encodeURIComponent(host.projectDirectory)}`
+  // 界面的请求经生产 renderer 原生客户端进引擎(发往引擎源,交给引擎的原始分发)
+  const client = createEngineClient({ type: "http", http: { url: "http://codepuppy-sidecar.invalid" } }, { fetch: (async (input: RequestInfo | URL, init?: RequestInit) => engine.fetch(new Request(input, init))) as typeof fetch })
   const send = async (row: ModelPickerRow, variant?: string): Promise<Sent> => {
     const marker = `[cp-badge:${++sends}]`
-    const created = await adapter(`${origin}/session?${directory}`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })
-    const sessionID = ((await created.json()) as { id: string }).id
+    const sessionID = (await client.session.create({ directory: host.projectDirectory })).id
     const request = buildPromptRequest({ text: `hi ${marker}`, model: row.model, effort: variant ?? null, perm: DEFAULT_PERM, agent: null })
-    const sent = await adapter(`${origin}/session/${sessionID}/prompt_async?${directory}`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ parts: request.parts, ...(request.agent ? { agent: request.agent } : {}), ...v1PromptModelFields(request.model) }),
-    })
+    const accepted = await client.session.promptAsync(sessionID, { parts: request.parts as PromptPartInput[], ...(request.agent ? { agent: request.agent } : {}), ...v1PromptModelFields(request.model) }).then(
+      () => 204,
+      () => 500,
+    )
     await engine.send("POST", `/api/experimental/session/${sessionID}/wait`)
     const mine = () => captured.filter((entry) => Array.isArray(entry.body.messages) && JSON.stringify(entry.body.messages).includes(marker))
     const isTitle = (body: Body) => (body.messages as Array<{ role?: string; content?: unknown }>).some((message) => message.role === "system" && JSON.stringify(message.content).includes(TITLE_PROMPT))
@@ -203,7 +200,7 @@ async function machine(name: string, mutate?: (models: (providerID: string, id: 
     const mains = mine().filter((entry) => !isTitle(entry.body))
     const titles = mine().filter((entry) => isTitle(entry.body))
     return {
-      accepted: sent.status,
+      accepted,
       error: failed ? `${failed.type ?? "error"}: ${failed.message ?? ""}` : undefined,
       main: mains.length === 1 ? mains[0]!.body : null,
       title: titles.length === 1 ? titles[0]!.body : null,
@@ -211,9 +208,8 @@ async function machine(name: string, mutate?: (models: (providerID: string, id: 
     }
   }
   const lists = async () => {
-    const v1 = await (await adapter(`${origin}/provider?${directory}`)).json()
+    const v1 = await client.catalog.providers(host.projectDirectory)
     const raw = { providers: (await engine.send("GET", "/api/provider")).json?.data ?? [], models: ((await engine.send("GET", "/api/model")).json?.data ?? []) as ModelV2Info[] }
-    const client = createOpencodeClient({ baseUrl: origin, fetch: adapter as typeof fetch })
     const composer = await createModelContract(() => client)
       .list(host.projectDirectory)
       .then(
@@ -486,7 +482,7 @@ describe("REQ-153 #1266/#1267:矩阵(嵌入式 OpenCode 2 · 本机桩 · 双向
     expect(result.verdicts.length).toBe(result.cells)
   }, 300_000)
 
-  test("矩阵 UI 侧:冻结界面的 v1 provider 列表与 composer 的模型清单(GET /api/model)都经生产适配器拿到,每个模型的档位恰好是目录的(`none` 不可见);同一份引擎清单不经适配器剥离 ⇒ 每个有档模型多出 `none`", async () => {
+  test("矩阵 UI 侧:界面的 provider 列表与 composer 的模型清单(GET /api/model)都经生产原生客户端拿到,每个模型的档位恰好是目录的(`none` 不可见);引擎自己的清单每个有档模型多出 `none`", async () => {
     const target = await real()
     const { v1, providers, models, composer } = await target.lists()
     const tiered = target.rows.filter((row) => row.model.variants.length > 0)
@@ -495,18 +491,13 @@ describe("REQ-153 #1266/#1267:矩阵(嵌入式 OpenCode 2 · 本机桩 · 双向
     expect(tiered.map((row) => ({ key: rowKey(row), engine: models.find((model) => model.providerID === row.model.providerID && model.id === row.model.id)?.variants.map((variant) => variant.id) }))).toEqual(
       tiered.map((row) => ({ key: rowKey(row), engine: [...row.model.variants, TITLE_VARIANT_ALIAS] })),
     )
-    // 生产适配器(GET /provider → toV1ProviderList)给冻结界面的:每一行的档位 == 目录的 chip(含无档行)
+    // 生产原生客户端(catalog.providers → toProviderList)给界面的:每一行的档位 == 目录的 chip(含无档行)
     const shown = (row: ModelPickerRow) => Object.keys(v1.all.find((provider) => provider.id === row.model.providerID)?.models[row.model.id]?.variants ?? {})
     expect(target.rows.map((row) => ({ key: rowKey(row), variants: shown(row) }))).toEqual(target.rows.map((row) => ({ key: rowKey(row), variants: row.model.variants })))
-    // composer 的模型合同(生产 createModelContract → 冻结 v1 SDK 的 `client.v2.model.list` → 生产适配器 GET /api/model):清单拿得到
+    // composer 的模型合同(生产 createModelContract → 原生客户端 GET /api/model):清单拿得到
     // (拿不到 ⇒ 模型链一直 recovering、发送按钮不亮、平台行停在「正在同步…」),每一行的档位 == 目录的 chip
     expect(composer.error).toBeUndefined()
     const listed = (row: ModelPickerRow) => composer.data?.find((model) => model.providerID === row.model.providerID && model.id === row.model.id)?.variants.map((variant) => variant.id)
     expect(target.rows.map((row) => ({ key: rowKey(row), variants: listed(row) }))).toEqual(target.rows.map((row) => ({ key: rowKey(row), variants: row.model.variants })))
-    // 已知的坏:同一份引擎清单直接交冻结 app 的归一函数(适配器不剥)⇒ 每个有档模型多出 `none`
-    const raw = normalizeProviderList(providers as never, models as never)
-    expect(tiered.map((row) => ({ key: rowKey(row), variants: Object.keys(raw.all.get(row.model.providerID)?.models[row.model.id]?.variants ?? {}) }))).toEqual(
-      tiered.map((row) => ({ key: rowKey(row), variants: [...row.model.variants, TITLE_VARIANT_ALIAS] })),
-    )
   }, 120_000)
 })

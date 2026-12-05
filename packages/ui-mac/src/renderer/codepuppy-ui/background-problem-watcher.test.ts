@@ -1,11 +1,11 @@
 import type { LaunchSnapshot } from "../../../../util/src/codepuppy-connector-launch"
 // `#1687` SPEC-error-message-lifetime v2 AC-01 / AC-05 / AC-06:连不上的工具服务只进「未恢复问题」入口,不弹提示。
 // 真挂生产 BackgroundProblemWatcher + ToastViewport + ProblemsEntry(vite 构建同 toast-lifetime.test.ts);
-// 状态来源是替身 fetch:`GET /mcp` 回当前状态表,`GET /global/event` 是可推送的 SSE 流 —— 走的是
+// 状态来源是替身 fetch:`GET /api/mcp` 回当前状态表,`GET /api/event` 是可推送的 SSE 流 —— 走的是
 // 观察件真实使用的 SDK 客户端与订阅,不是绕过它们的内部函数。假定时器推进时间。
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, jest, test } from "bun:test"
-import appPlugin from "@opencode-ai/app/vite"
+import solidPlugin from "vite-plugin-solid"
 import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -18,7 +18,7 @@ const runtimeDirectory = mkdtempSync(join(tmpdir(), "codepuppy-connector-watcher
 await build({
   configFile: false,
   logLevel: "silent",
-  plugins: [appPlugin.at(-1)!],
+  plugins: [solidPlugin()],
   build: {
     emptyOutDir: true,
     outDir: runtimeDirectory,
@@ -46,20 +46,25 @@ function engine(initial: Record<string, unknown>) {
   const fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     const request = input instanceof Request ? input : new Request(String(input), init)
     const path = new URL(request.url).pathname
-    if (path === "/mcp" && request.method === "GET") {
+    if (path === "/api/mcp" && request.method === "GET") {
       statusReads.push(Date.now())
-      return new Response(JSON.stringify(status), { headers: { "content-type": "application/json" } })
+      return Response.json({ data: Object.entries(status).map(([name, value]) => ({ name, status: value })) })
     }
-    const auth = path.match(/^\/mcp\/([^/]+)\/auth\/authenticate$/)
-    if (auth) {
-      auths.push(decodeURIComponent(auth[1]!))
-      return new Response(JSON.stringify({ status: "connected" }), { headers: { "content-type": "application/json" } })
+    // 2.x 的授权走 integration:列表 → 详情(方法)→ 发起 OAuth → 完成(真实形状见 session-timeline.cases.ts BC4)。
+    const integration = path.match(/^\/api\/integration(?:\/mcp_([^/]+))?(\/connect\/oauth(\/attempt)?)?$/)
+    if (integration) {
+      if (!integration[1]) return Response.json({ data: Object.keys(status).map((name) => ({ id: `mcp_${name}`, name, metadata: { source: "mcp" } })) })
+      if (!integration[2]) return Response.json({ data: { methods: [{ type: "oauth", id: "oauth" }] } })
+      if (!integration[3]) {
+        auths.push(decodeURIComponent(integration[1]))
+        return Response.json({ data: { attemptID: "attempt", url: "https://auth.example/authorize", instructions: "", mode: "auto", paste: true, time: { created: 1, expires: 2 } } })
+      }
+      return Response.json({ data: { status: "complete" } })
     }
-    if (path === "/global/event") {
+    if (path === "/api/event") {
       const body = new ReadableStream<Uint8Array>({
         start(controller) {
-          push = (type) =>
-            controller.enqueue(encoder.encode(`data: ${JSON.stringify({ directory: "/w", payload: { type, properties: {} } })}\n\n`))
+          push = (type) => controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type, location: { directory: "/w" }, data: {} })}\n\n`))
         },
       })
       return new Response(body, { headers: { "content-type": "text/event-stream" } })
@@ -74,7 +79,7 @@ function engine(initial: Record<string, unknown>) {
       status = next
     },
     /** 引擎报一次 MCP 变化事件(观察件据此重读状态)。 */
-    emit(type = "mcp.tools.changed") {
+    emit(type = "mcp.status.changed") {
       push?.(type)
     },
   }
@@ -241,11 +246,12 @@ describe("#1687 v2 connector failures go only to the entry", () => {
   })
 })
 
-test("production wiring: index.tsx mounts the connector watcher inside the app", () => {
+test("production wiring: the window mounts the connector watcher on the active engine connection", () => {
   const source = readFileSync(join(import.meta.dir, "../index.tsx"), "utf8")
-  const watcher = source.indexOf("<BackgroundProblemWatcher server={sidebarServer} />")
-  expect(watcher).toBeGreaterThan(source.indexOf("<AppInterface"))
-  expect(watcher).toBeLessThan(source.indexOf("</AppInterface>"))
+  const window = source.indexOf("function Window(")
+  const watcher = source.indexOf("<BackgroundProblemWatcher server={serverInfo} />")
+  expect(window).toBeGreaterThan(-1)
+  expect(watcher).toBeGreaterThan(window)
 })
 
 // Functional component proof; no clock advance or timing assertion.

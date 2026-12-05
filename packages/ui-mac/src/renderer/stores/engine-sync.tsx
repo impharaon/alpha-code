@@ -169,6 +169,13 @@ export function createEngineSync(input: { client: EngineClient; openLink?: (url:
   const children = new Map<string, Child>()
   const listeners = new Set<EngineSyncListener>()
   const [global, setGlobal] = createStore({ connected: false, projects: [] as Project[], sessionNotFound: undefined as { directory: string; sessionID: string } | undefined })
+  /** 会话 → 所在目录(路由只带会话 id);打开、列出、事件里见过的会话都记下。 */
+  const [located, setLocated] = createStore<Record<string, string>>({})
+  /** 每个已打开会话往前翻页的游标(没有 = 已到最早)与在途状态。 */
+  const [paging, setPaging] = createStore<Record<string, { next?: string; loading: boolean }>>({})
+  const locate = (sessionID: string, directory: string) => {
+    if (located[sessionID] !== directory) setLocated(sessionID, directory)
+  }
 
   function child(directory: string) {
     const existing = children.get(directory)
@@ -237,6 +244,7 @@ export function createEngineSync(input: { client: EngineClient; openLink?: (url:
   async function syncSession(directory: string, sessionID: string, limit = 80) {
     const target = child(directory)
     target.loaded.add(sessionID)
+    locate(sessionID, directory)
     try {
       const [info, page] = await Promise.all([client.session.get(sessionID), client.session.messages(sessionID, { limit })])
       target.setState(
@@ -248,6 +256,7 @@ export function createEngineSync(input: { client: EngineClient; openLink?: (url:
           if (page.diff) draft.session_diff[sessionID] = page.diff
         }),
       )
+      setPaging(sessionID, { next: page.next, loading: false })
     } catch (error) {
       if (!isNotFound(error)) throw error
       target.loaded.delete(sessionID)
@@ -269,7 +278,41 @@ export function createEngineSync(input: { client: EngineClient; openLink?: (url:
     if (event.type === "vcs.branch.updated") void client.vcs.get(directory).then((vcs) => target.setState("vcs", vcs), () => {})
   }
 
+  /** 只知道会话 id 时打开它:先问引擎它在哪个目录,再读消息。 */
+  async function openSession(sessionID: string) {
+    const known = located[sessionID]
+    const directory = known ?? (await client.directories.of(sessionID).catch((error) => (isNotFound(error) ? undefined : Promise.reject(error))))
+    if (!directory) return setGlobal("sessionNotFound", { directory: "", sessionID })
+    client.directories.remember(sessionID, directory)
+    await syncSession(directory, sessionID)
+  }
+
+  /** 往前读一页更早的消息,并在已有消息之前。 */
+  async function loadOlder(sessionID: string) {
+    const directory = located[sessionID]
+    const cursor = paging[sessionID]?.next
+    if (!directory || !cursor || paging[sessionID]?.loading) return
+    setPaging(sessionID, "loading", true)
+    try {
+      const page = await client.session.messages(sessionID, { before: cursor })
+      child(directory).setState(
+        produce((draft) => {
+          const known = new Set((draft.message[sessionID] ?? []).map((message) => message.id))
+          const older = page.messages.filter((item) => !known.has(item.info.id))
+          draft.message[sessionID] = [...older.map((item) => item.info), ...(draft.message[sessionID] ?? [])]
+          for (const item of older) draft.part[item.info.id] = item.parts
+        }),
+      )
+      setPaging(sessionID, { next: page.next, loading: false })
+    } catch (error) {
+      setPaging(sessionID, "loading", false)
+      throw error
+    }
+  }
+
   function apply(directory: string, event: EngineEvent) {
+    const info = (event.properties as { info?: Session }).info
+    if ((event.type === "session.created" || event.type === "session.updated") && info) locate(info.id, info.directory)
     if (event.type === "server.connected") {
       setGlobal("connected", true)
       void refreshProjects()
@@ -327,7 +370,26 @@ export function createEngineSync(input: { client: EngineClient; openLink?: (url:
       const target = child(directory)
       return { state: target.state, ready: () => target.booting ?? Promise.resolve(), refresh: () => bootstrap(directory) }
     },
-    session: { sync: syncSession },
+    session: {
+      sync: syncSession,
+      open: openSession,
+      /** 会话所在目录(还不知道 = undefined)。 */
+      directoryOf: (sessionID: string): string | undefined => located[sessionID],
+      /** 会话所在目录的 store(还不知道目录 = undefined)。 */
+      state(sessionID: string): DirectoryState | undefined {
+        const directory = located[sessionID]
+        return directory ? child(directory).state : undefined
+      },
+      history: {
+        more: (sessionID: string) => !!paging[sessionID]?.next,
+        loading: (sessionID: string) => !!paging[sessionID]?.loading,
+        loadMore: loadOlder,
+      },
+      loaded: (sessionID: string) => {
+        const directory = located[sessionID]
+        return !!directory && !!children.get(directory)?.loaded.has(sessionID)
+      },
+    },
     refreshProjects,
     clearSessionNotFound: () => setGlobal("sessionNotFound", undefined),
     /** 测试与无事件流的场合:把一帧直接归约进来。 */

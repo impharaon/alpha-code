@@ -195,6 +195,16 @@ describe("catalog-liveness 探针目录解析(#564 R2)", () => {
     expect(resolveCatalogProbeDirectory({ tabs, recent, info })).toBe("/Users/u/Documents/workspace")
   })
 
+  test("现行窗口外壳的会话页签自带目录:recent 指它 → 页签上的 directory(不必查 tabs.info)", () => {
+    const shellTabs = JSON.stringify([
+      { type: "session", server: "sidecar", sessionId: "ses_a", directory: "/Users/u/one" },
+      { type: "session", server: "sidecar", sessionId: "ses_b", directory: "/Users/u/two" },
+      { type: "session", server: "wsl:Ubuntu", sessionId: "ses_c", directory: "/home/u/three" },
+    ])
+    expect(resolveCatalogProbeDirectory({ tabs: shellTabs, recent: JSON.stringify({ key: "sidecar\nses_b" }), info: undefined })).toBe("/Users/u/two")
+    expect(resolveCatalogProbeDirectory({ tabs: shellTabs, recent: JSON.stringify({ key: "wsl:Ubuntu\nses_c" }), info: undefined })).toBeUndefined()
+  })
+
   test("非本地引擎的 tab 不供靶:wsl draft 与 ssh session 都解析为 undefined(本地看门狗判不了别的引擎)", () => {
     expect(resolveCatalogProbeDirectory({ tabs, recent: JSON.stringify({ key: "draft:d-wsl" }), info })).toBeUndefined()
     expect(
@@ -222,7 +232,7 @@ describe("catalog-liveness 探针目录解析(#564 R2)", () => {
     expect(resolveCatalogProbeDirectory({ tabs, recent: JSON.stringify({ key: sessionKey }), info: noDir })).toBeUndefined()
   })
 
-  test("裸对象形态(legacy 写入)与 JSON 字符串同容忍度 —— 与 tabs-preclean 的 decodeStoreValue 同款", () => {
+  test("裸对象形态(legacy 写入)与 JSON 字符串同容忍度", () => {
     const bareTabs = [{ type: "draft", draftID: "d-obj", server: "sidecar", directory: "/Users/u/proj" }]
     const bareRecent = { key: "draft:d-obj" }
     expect(resolveCatalogProbeDirectory({ tabs: bareTabs, recent: bareRecent, info: {} })).toBe("/Users/u/proj")

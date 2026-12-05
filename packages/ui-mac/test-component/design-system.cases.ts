@@ -189,6 +189,54 @@ describe("R1 修复:Slider / RadioGroup", () => {
   })
 })
 
+describe("Tabs 键盘契约(C21 AC2)", () => {
+  test("横排:←→ / Home / End 切页签;↑↓ 与带修饰键的方向键不切、不阻止默认行为、照常冒泡到窗口", async () => {
+    const [value, setValue] = createSignal<"a" | "b" | "c">("a")
+    const item = (key: "a" | "b" | "c") => ({ value: key, label: key.toUpperCase(), content: () => `panel-${key}` })
+    mount(() => ds.Tabs({ label: "测试页签", value: value(), onChange: setValue, items: [item("a"), item("b"), item("c")] }))
+    await flush()
+    const tab = (key: string) => host.querySelector<HTMLElement>(`.ui-tab[data-key='${key}']`)!
+    const seen: string[] = []
+    const onWindow = (event: KeyboardEvent) => seen.push(event.key)
+    window.addEventListener("keydown", onWindow)
+    const press = (key: string, init: KeyboardEventInit = {}) => {
+      const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...init })
+      ;(document.activeElement as HTMLElement).dispatchEvent(event)
+      return event
+    }
+    try {
+      tab("a").focus()
+      // 导航键仍归页签条:切页签并阻止默认行为。
+      expect(press("ArrowRight").defaultPrevented).toBe(true)
+      await flush()
+      expect(value()).toBe("b")
+      expect(document.activeElement).toBe(tab("b"))
+      press("End")
+      await flush()
+      expect(value()).toBe("c")
+      press("Home")
+      await flush()
+      expect(value()).toBe("a")
+
+      // 不归页签条的键:原样交还。
+      const passThrough = [
+        press("ArrowDown"),
+        press("ArrowUp"),
+        press("ArrowRight", { ctrlKey: true, altKey: true }),
+        press("ArrowLeft", { metaKey: true }),
+        press("End", { altKey: true }),
+      ]
+      await flush()
+      expect(passThrough.map((event) => event.defaultPrevented)).toEqual([false, false, false, false, false])
+      expect(value()).toBe("a")
+      expect(document.activeElement).toBe(tab("a"))
+      expect(seen.slice(-5)).toEqual(["ArrowDown", "ArrowUp", "ArrowRight", "ArrowLeft", "End"])
+    } finally {
+      window.removeEventListener("keydown", onWindow)
+    }
+  })
+})
+
 describe("SettingRow", () => {
   test("idle / saving / saved / error 四态在行尾就地呈现,失败只标这一行并给重试", () => {
     const [status, setStatus] = createSignal<"idle" | "saving" | "saved" | "error">("idle")

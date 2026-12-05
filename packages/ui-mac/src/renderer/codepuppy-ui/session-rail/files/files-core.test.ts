@@ -1,8 +1,4 @@
 import { describe, expect, test } from "bun:test"
-// Real upstream implementations, imported only here to prove the parity clones stay honest.
-import { base64Encode } from "../../../../../../codepuppy-core-util/src/util/encode"
-import { createPathHelpers } from "../../../../../../codepuppy-app/src/context/file/path"
-import { SessionRouteKey, SessionStateKey, type ServerScope } from "../../../../../../codepuppy-app/src/utils/server-scope"
 import {
   base64UrlEncode,
   canonicalRelPath,
@@ -204,7 +200,7 @@ describe("REQ-125 C3 files-core — path discipline (baseline §③.3)", () => {
   })
 })
 
-describe("REQ-125 C3 files-core — parity with the upstream encodings", () => {
+describe("REQ-125 C3 files-core — tab and key encodings", () => {
   const samples = [
     "src/app.ts",
     "docs/架构说明.md",
@@ -214,30 +210,29 @@ describe("REQ-125 C3 files-core — parity with the upstream encodings", () => {
     "percent/100%.txt",
   ]
 
-  test("base64UrlEncode matches @opencode-ai/core base64Encode", () => {
+  // The upstream oracles left with the frozen packages (#1911 I-4); these are independent ones for the same encodings:
+  // unpadded base64url, `${scope}\0${dir}/${session}` keys, and `file://` + per-segment percent-encoding.
+  const independentTab = (rel: string) => `file://${rel.split("/").map(encodeURIComponent).join("/")}`
+
+  test("base64UrlEncode is unpadded base64url of the UTF-8 bytes", () => {
     for (const value of [ROOT, "简体中文路径/工作区", "emoji 🚀 dir", ""]) {
-      expect(base64UrlEncode(value)).toBe(base64Encode(value))
+      expect(base64UrlEncode(value)).toBe(Buffer.from(value, "utf8").toString("base64url"))
     }
   })
 
-  test("sessionStateKey matches the upstream layout tab-store key", () => {
-    const scope = "local" as ServerScope
-    const expected = SessionStateKey.from(scope, SessionRouteKey.fromRoute(base64Encode(ROOT), "ses_123"))
-    expect(sessionStateKey("local", ROOT, "ses_123")).toBe(expected)
+  test("sessionStateKey is scope NUL base64url(directory) / session", () => {
+    expect(sessionStateKey("local", ROOT, "ses_123")).toBe(`local\u0000${Buffer.from(ROOT).toString("base64url")}/ses_123`)
   })
 
-  test("relPathToTab matches upstream path.tab for workspace-relative inputs", () => {
-    const upstream = createPathHelpers(() => ROOT)
+  test("relPathToTab is file:// plus per-segment percent-encoding of workspace-relative inputs", () => {
     for (const sample of samples) {
-      expect(relPathToTab(sample)).toBe(upstream.tab(sample))
+      expect(relPathToTab(sample)).toBe(independentTab(sample))
     }
   })
 
-  test("relPathFromTab matches upstream pathFromTab for relative tabs and drops hostile ones", () => {
-    const upstream = createPathHelpers(() => ROOT)
+  test("relPathFromTab round-trips relative tabs and drops hostile ones", () => {
     for (const sample of samples) {
-      const tab = upstream.tab(sample)
-      expect(relPathFromTab(tab)).toBe(upstream.pathFromTab(tab))
+      expect(relPathFromTab(independentTab(sample))).toBe(sample)
     }
     expect(relPathFromTab("review")).toBeUndefined()
     // Hardened divergence: a tab decoding to an absolute/escaping path is refused, not returned.

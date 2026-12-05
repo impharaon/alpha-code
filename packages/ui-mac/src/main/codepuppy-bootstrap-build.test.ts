@@ -4,6 +4,7 @@ import { layoutPaths } from "./user-data-layout"
 import { describe, expect, test } from "bun:test"
 import { userInfo } from "node:os"
 import { buildCodePuppyBootstrap, usableExportedPaths, type CodePuppyBootstrapInput } from "./codepuppy-bootstrap-build"
+import { parseCodePuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import { secretFileRef } from "./codepuppy-secret-files"
 
 const input = (overrides: Partial<CodePuppyBootstrapInput> = {}): CodePuppyBootstrapInput => ({
@@ -182,6 +183,17 @@ describe("buildCodePuppyBootstrap(G3:开关与引擎设置,§4.4 表)", () => {
     }
     const killSwitchOf = (value: string | undefined) => buildCodePuppyBootstrap(input({ env: { CODEPUPPY_WEBSEARCH_DISABLE: value } })).webSearch.killSwitch
     expect([killSwitchOf("yes"), killSwitchOf("0"), killSwitchOf("")]).toEqual([true, false, false])
+  })
+
+  test("ADR-045 长期记忆一键关:CODEPUPPY_MEMORY_INJECT_DISABLE 或 ALPHA_MEMORY_INJECT_DISABLE 开 ⇒ memory.injectDisabled;都没开 ⇒ 字段缺席;解析器拒绝其它形状", () => {
+    const memoryOf = (env: Record<string, string | undefined>) => buildCodePuppyBootstrap(input({ env })).memory
+    expect(memoryOf({})).toBeUndefined()
+    expect(memoryOf({ CODEPUPPY_MEMORY_INJECT_DISABLE: "0", ALPHA_MEMORY_INJECT_DISABLE: "" })).toBeUndefined()
+    expect(memoryOf({ CODEPUPPY_MEMORY_INJECT_DISABLE: "1" })).toEqual({ injectDisabled: true })
+    expect(memoryOf({ ALPHA_MEMORY_INJECT_DISABLE: "yes" })).toEqual({ injectDisabled: true })
+    const document = JSON.parse(JSON.stringify(buildCodePuppyBootstrap(input())))
+    expect(() => parseCodePuppyBootstrap({ ...document, memory: { injectDisabled: false } })).toThrow("memory.injectDisabled")
+    expect(() => parseCodePuppyBootstrap({ ...document, memory: { injectDisabled: true, extra: 1 } })).toThrow()
   })
 
   test("两个引擎开关用同一个判法,空串就是没设(没设:不拉 models.dev、文件监听开)", () => {

@@ -1,12 +1,10 @@
-import { useServer } from "../codepuppy-ui/providers"
 import { recordWorkspaceOpen } from "../codepuppy-ui/workspace-writable"
 // 自动化(定时任务)面板 —— REQ-021 A1 的全部用户面:任务列表 / 一句话新建(确定性解析 →
 // 预览卡逐字段可改)/ 详情(编辑 + 运行历史 + 回跳会话)。全页覆盖内容区(镜像 extension-hub
 // 的 Portal 形制);数据全走 window.api.automations(调度与执行在 main),本组件零引擎耦合。
 // 诚实边界(A1.3):应用未运行不执行 —— 页头常驻明示 +「登录时启动」开关。
 
-import { createMemo, createSignal, For, onCleanup, Show } from "solid-js"
-import { useNavigate } from "@solidjs/router"
+import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js"
 import { Portal } from "solid-js/web"
 import { t } from "../i18n"
 import { pushToast } from "../codepuppy-ui/Toast"
@@ -15,10 +13,9 @@ import type { AutomationRunRecord, AutomationSchedule, AutomationTask } from "..
 import { AUTOMATION_DEFAULTS } from "../../shared/automation-types"
 import { describeSchedule, isValidCron, parseCron } from "../../shared/automation-schedule"
 import { parseAutomationText } from "../../shared/automation-nl"
-import { hrefFor } from "../../shared/route-manifest"
 import { subscribeAuthState } from "../auth-recovery"
 import { Svg } from "../extensions/ext-presentation"
-import { automationOpen, setAutomationOpen } from "./automation-state"
+import { automationFilter, automationMatchesFilter, automationOpen, automationRequest, automationRunOpener, clearAutomationRequest, setAutomationOpen } from "./automation-state"
 import { automationActionCopy, scheduleRefusalCopy } from "./schedule-refusal-copy"
 import { cloudDisabledReasonCopy } from "./cloud-disabled-reason-copy"
 import { fmtWhen } from "./automation-when"
@@ -96,9 +93,8 @@ function statusDot(r: AutomationRunRecord | undefined): { cls: string; label: st
   return { cls: "err", label: r.status === "timeout" ? t("codepuppy.auto.lastTimeout") : t("codepuppy.auto.lastFailed") }
 }
 
-export function AutomationPanel() {
-  const navigate = useNavigate()
-  const servers = useServer()
+/** `mount`(#1911 3A):新外壳把面板挂进自己的主区;缺省时沿用 #root 下的独立宿主。 */
+export function AutomationPanel(props: { mount?: HTMLElement } = {}) {
   const [tasks, setTasks] = createSignal<ListedTask[]>([])
   const [pausedAll, setPausedAll] = createSignal(false)
   const [loginItem, setLoginItem] = createSignal(false)
@@ -169,10 +165,12 @@ export function AutomationPanel() {
     return o
   })
 
-  const host = document.createElement("div")
-  host.setAttribute("data-codepuppy-automations", "")
-  document.getElementById("root")?.appendChild(host)
-  onCleanup(() => host.remove())
+  const host = props.mount ?? document.createElement("div")
+  if (!props.mount) {
+    host.setAttribute("data-codepuppy-automations", "")
+    document.getElementById("root")?.appendChild(host)
+    onCleanup(() => host.remove())
+  }
 
   const onKey = (e: KeyboardEvent) => {
     if (e.key !== "Escape" || !automationOpen()) return
@@ -242,6 +240,8 @@ export function AutomationPanel() {
     setView("edit")
   }
 
+  // #1911 3A:左栏的筛选决定列哪些任务;左栏点一条任务或模板,这里取走请求并打开它。
+  const visibleTasks = createMemo(() => tasks().filter((task) => automationMatchesFilter(task, automationFilter(), pausedAll())))
   const startEdit = (task: ListedTask) => {
     setEditing(task)
     setFName(task.name)
@@ -256,6 +256,20 @@ export function AutomationPanel() {
     setFErr("")
     setView("edit")
   }
+
+  createEffect(() => {
+    const target = automationRequest()
+    if (!target) return
+    if (target.kind === "template") {
+      clearAutomationRequest()
+      startDailyTemplate()
+      return
+    }
+    const task = tasks().find((item) => item.id === target.id)
+    if (!task) return
+    clearAutomationRequest()
+    startEdit(task)
+  })
 
   const pickDir = async () => {
     const picked = await window.api.openDirectoryPicker({ title: t("codepuppy.auto.pickProject") })
@@ -338,14 +352,14 @@ export function AutomationPanel() {
     // IPC 照样能显示,所以这里**到得了**;如实提示,不挑一个 server 瞎跳(fail-closed)。
     const connection = await window.api.automations.connection().catch(() => undefined)
     const key = connection?.serverKey
-    if (!key) {
+    const open = automationRunOpener()
+    if (!key || !open) {
       pushToast({ kind: "error", title: t("codepuppy.home.engineUnavailable") })
       return
     }
     await recordWorkspaceOpen(key, task.target.projectDir)
-    servers.add({ type: "http", http: { url: connection!.url }, displayName: "后台自动化" })
     setAutomationOpen(false)
-    navigate(hrefFor.session(key, sessionID))
+    open({ serverKey: key, url: connection!.url }, sessionID)
   }
 
   const projectName = (dir: string) => dir.split("/").filter(Boolean).pop() ?? dir
@@ -437,10 +451,10 @@ export function AutomationPanel() {
                 >
                   <div class="codepuppy-auto-grp">
                     {t("codepuppy.auto.tasks")}
-                    <span class="codepuppy-auto-grp-n">{tasks().length}</span>
+                    <span class="codepuppy-auto-grp-n">{visibleTasks().length}</span>
                   </div>
                   <div class="codepuppy-auto-list" data-paused={pausedAll() ? "" : undefined}>
-                    <For each={tasks()}>
+                    <For each={visibleTasks()}>
                       {(task) => {
                         const dot = () => statusDot(task.lastRun)
                         return (

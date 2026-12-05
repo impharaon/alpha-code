@@ -23,4 +23,11 @@ export const dict = {
   "desktop.cli.installed.message": "تم تثبيت CLI في {{path}}\n\nأعد تشغيل الطرفية لاستخدام الأمر 'opencode'.",
   "desktop.cli.failed.title": "فشل التثبيت",
   "desktop.cli.failed.message": "فشل تثبيت CLI: {{error}}",
+  "command.palette": "لوحة الأوامر",
+  "common.goBack": "رجوع",
+  "common.goForward": "التقدم",
+  "error.dev.rootNotFound": "لم يتم العثور على العنصر الجذري. هل نسيت إضافته إلى index.html؟ أو ربما تمت كتابة سمة id بشكل خاطئ؟",
+  "session.error.notFound": "تعذّر العثور على هذه المحادثة",
+  "session.error.notFound.description": "ربما تم حذفها.",
+  "session.error.notFound.newSession": "العودة إلى محادثة جديدة",
 }

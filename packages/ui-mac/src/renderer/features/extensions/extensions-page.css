@@ -1,0 +1,3 @@
+/* 既有定制中心在外壳主区内按文档流排版(不再贴窗口定位)。 */
+.ui-feature-host[data-feature="extensions"] { flex: 1; min-height: 0; height: 100%; display: flex; flex-direction: column; overflow: auto; }
+.ui-feature-host[data-feature="extensions"] > .codepuppy-page { position: static; inset: auto; flex: 1; min-height: 0; border-radius: 0; box-shadow: none; }

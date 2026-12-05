@@ -37,9 +37,9 @@ import { createToolPolicyClient } from "./tool-policy-client"
 import { defaultPolicyBaseDir } from "../../../ext/src/policy/resolver"
 import { policyWorkspace } from "../../../ext/src/policy/index"
 import { publishProviderAllowList, providerAllowList } from "../../../ext/src/provider-allow"
-import { createOpencodeClient } from "@opencode-ai/sdk/v2/client"
-import { createEngineFetch } from "../engine-adapter/index"
+import { createEngineClient } from "../renderer/services/engine-client"
 import { buildPromptRequest, permLocksAgent, v1PromptModelFields } from "../renderer/codepuppy-ui/composer-state"
+import type { PromptPartInput } from "../renderer/services/engine-shapes"
 import { toolCardHeadOf } from "../renderer/codepuppy-ui/session-timeline/cards/tool-card-model"
 
 type Arm = "production" | "fresh" | "control" | "noprecreate"
@@ -654,16 +654,9 @@ describe.if(ARM === "fresh")("fresh machine: no engine data directory, no ~/.ope
     const file = path.join(planDir, "cf-plan.md")
     // the plan chip is selectable in this tier (the other two force their own agent)
     expect(permLocksAgent("allow")).toBe(false)
-    // the renderer's client over the production adapter, dispatched in-process (the fenced process may only reach the egress proxy port)
-    const ORIGIN = "http://codepuppy-sidecar.invalid"
-    const adapter = createEngineFetch({
-      isEngineOrigin: (origin) => origin === ORIGIN,
-      fetch: ((input: RequestInfo | URL, init?: RequestInit) => running.fetch(new Request(input, init))) as typeof fetch,
-    }) as typeof fetch
-    const client = createOpencodeClient({ baseUrl: ORIGIN, fetch: adapter })
-    const created = (await client.session.create({ directory: m.ws } as never)) as { data?: { id: string }; error?: unknown }
-    expect(created.error).toBeUndefined()
-    const sessionID = created.data!.id
+    // the renderer's native client, dispatched in-process (the fenced process may only reach the egress proxy port)
+    const client = createEngineClient({ type: "http", http: { url: "http://codepuppy-sidecar.invalid" } }, { fetch: ((input: RequestInfo | URL, init?: RequestInit) => running.fetch(new Request(input, init))) as typeof fetch })
+    const sessionID = (await client.session.create({ directory: m.ws })).id
     const platformModel = Object.keys((m.host.content.providers.codepuppy?.models ?? {}) as Record<string, unknown>)[0] ?? "m"
     const asked: string[] = []
     /** One composer send in the 全部批准 tier with the plan agent chosen; waits for the turn to settle, refusing (and recording) any approval. */
@@ -671,8 +664,7 @@ describe.if(ARM === "fresh")("fresh machine: no engine data directory, no ~/.ope
       const req = buildPromptRequest({ text, model: null, effort: null, perm: "allow", agent: "plan" })
       expect(req.agent).toBe("plan")
       const before = model.requests.length
-      const sent = (await client.session.promptAsync({ sessionID, directory: m.ws, parts: req.parts, agent: req.agent, ...v1PromptModelFields({ providerID: "codepuppy", id: platformModel }) } as never)) as { error?: unknown }
-      expect(sent.error).toBeUndefined()
+      await client.session.promptAsync(sessionID, { parts: req.parts as PromptPartInput[], agent: req.agent, ...v1PromptModelFields({ providerID: "codepuppy", id: platformModel }) })
       const settled = running.send("POST", `/api/experimental/session/${sessionID}/wait`)
       for (let i = 0; i < 400; i++) {
         if (await Promise.race([settled.then(() => true), Bun.sleep(40).then(() => false)])) break
@@ -698,8 +690,8 @@ describe.if(ARM === "fresh")("fresh machine: no engine data directory, no ~/.ope
     expect(asked).toEqual([])
     expect(fs.readFileSync(file, "utf8")).toBe("# cf13 plan\n")
 
-    // the card: the v1 timeline page through the adapter, then the production card model
-    const page = (await (await adapter(`${ORIGIN}/session/${sessionID}/message?limit=50`, { headers: { "x-opencode-directory": encodeURIComponent(m.ws) } })).json()) as Array<{ parts: any[] }>
+    // the card: the timeline page through the renderer's native client, then the production card model
+    const page = (await client.session.messages(sessionID, { limit: 50 })).messages as Array<{ parts: any[] }>
     const write = page.flatMap((message) => message.parts).find((part) => part.type === "tool" && part.tool === "write")
     expect(write, JSON.stringify(page)).toBeDefined()
     expect(write.state.status).toBe("completed")

@@ -72,8 +72,15 @@ export const isByokEngineId = (providerID: string): boolean => providerID.endsWi
 /** `#1662`(REQ-153 #1237 的标题规则):引擎配置给每个有档位的模型多写的一档,内容是档位表第一档的原样拷贝。
  *  0.1.26 的标题等辅助调用取第一档;2.x 的标题选档只认 id 为 none / minimal / low 的档(packages/core/src/session/context.ts
  *  的 MINIMAL_REASONING_VARIANTS),所以 id 必须逐字是 `none`。写它的是 main/codepuppy-models.ts `engineModel`,
- *  剥它的是 engine-adapter/v1-shapes.ts `toV1ProviderList`(用户看不见、选不到)。 */
+ *  剥它的是 `withoutTitleAlias`:界面的 provider 列表、引擎客户端的模型清单与 composer 的模型合同都经它(用户看不见、选不到)。 */
 export const TITLE_VARIANT_ALIAS = "none"
+
+/** 剥掉引擎配置给有档位的模型末尾多写的 `none`(第一档的拷贝,只为标题选档);它不是用户档位。 */
+export function withoutTitleAlias<V extends { id: string }>(variants: readonly V[]): V[] {
+  const overlay = ({ id: _id, ...rest }: V) => JSON.stringify(rest)
+  const first = variants[0]
+  return variants.filter((variant, index) => !(index > 0 && variant.id === TITLE_VARIANT_ALIAS && overlay(variant) === overlay(first!)))
+}
 
 /** BYOK 行的展示名、推理能力与**推理档位**的**唯一**派生函数,只读 BYOK 目录自己的逐模型元数据
  *  (`ByokProvider.modelMeta`)。REQ-237 `#1556`:此前没有槽的模型借**平台同名条目**的 name/reasoning/variants ——

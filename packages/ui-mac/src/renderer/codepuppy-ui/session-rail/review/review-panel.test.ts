@@ -32,8 +32,6 @@ describe("REQ-125 C2 I1 whitelist and token static ratchets", () => {
 
   test("review sources never import upstream session components or touch upstream DOM", () => {
     const forbidden = [
-      "@opencode-ai/session-ui",
-      "@opencode-ai/ui/",
       "@pierre/",
       "app/pages/session",
       "app/src/pages",
@@ -50,12 +48,12 @@ describe("REQ-125 C2 I1 whitelist and token static ratchets", () => {
   })
 
   test("data flows only through the typed channel in the container; the view is channel-free", () => {
-    expect(container).toContain('import { useServerSync } from "@opencode-ai/app"')
+    expect(container).toContain('import { useServerSync } from "../../../stores/engine-sync"')
     // REQ-142: the panel projects the latest turn's diffs from the synced message
     // store; the structurally-dead session_diff channel must stay gone.
     expect(container).toContain("turnDiffsOf(")
     expect(container).not.toContain("session_diff")
-    expect(view).not.toContain("@opencode-ai/app")
+    expect(view).not.toContain("stores/engine-sync")
     // The diff itself is never recomputed: the server patch is parsed with the
     // whitelisted jsdiff engine, in core only.
     expect(core).toContain('from "diff"')

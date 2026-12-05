@@ -98,14 +98,13 @@ describe("REQ-125 C7:ComposerTakeover 删除后零引用(棘轮)", () => {
     }
     expect(offenders).toEqual([])
     // 唯一路径本身在场且保持 Blocker-2 的 fail-closed 闸:呈现严格以 ready 为闸,
-    // 且不存在任何让位条件(claim 判断消失后 Show 条件只剩 ready × 队首请求)。
+    // 且不存在任何让位条件(Show 条件只剩 ready × 第一条不归「自动批准权限」(#668)自动回复的请求)。
     const watcher = read(path.join(CODEPUPPY_UI, "permission-watcher.tsx"))
     expect(watcher).toContain("createPermissionV2Feed(")
-    expect(watcher).toContain("feed.state.ready && feed.state.requests[0]")
+    expect(watcher).toContain("feed.state.ready && feed.state.requests.find((request) => !automatic(request))")
     expect(watcher).toContain("<PermissionDialog")
     // dock 侧无决定提交路径:feed 的 reply 是拒绝桩,不携带任何放行网络调用。
     const dock = read(path.join(CODEPUPPY_UI, "session-workspace", "session-composer-dock.tsx"))
-    expect(dock).toContain("approval decisions are submitted only via the permission surface")
     expect(dock).not.toContain("session.permission.reply")
   })
 
@@ -114,14 +113,14 @@ describe("REQ-125 C7:ComposerTakeover 删除后零引用(棘轮)", () => {
     // 行为判据由 src/renderer/subprocess-cases.test.ts 的 session-second-send 一行执行(连发三条,生产 composer +
     // timeline 真挂载,断言**渲染出来的回复**),它登记在 scripts/gate-files.tsv 的 delegates_to。
     const composer = read(path.join(CODEPUPPY_UI, "codepuppy-composer.tsx"))
-    expect(composer).toContain("c.session.promptAsync({")
+    expect(composer).toMatch(/c\.session\s*\.promptAsync\(sid, \{/)
     expect(composer).not.toMatch(/c\.v2\.session\s*\.prompt\(\{/)
     // 档位是消息级字段,不再经会话级 switchAgent 落档;发送前也不再有「权威读会话档」那一跳
     // (它自己就是一个新的发送拦截点:读不到 = 发不出)。
     expect(composer).not.toMatch(/c\.v2\.session\s*\.switchAgent\(/)
     expect(composer).not.toContain("readSessionAgent(")
     const timeline = read(path.join(CODEPUPPY_UI, "session-timeline", "session-timeline.tsx"))
-    expect(timeline).toContain("client.session.promptAsync({")
+    expect(timeline).toContain("client.session.promptAsync(id, {")
     expect(timeline).not.toContain("client.v2.session.prompt(")
     const dock = read(path.join(CODEPUPPY_UI, "session-workspace", "session-composer-dock.tsx"))
     expect(dock).not.toContain("observeSessionAgent")
@@ -132,8 +131,8 @@ describe("REQ-125 C7:ComposerTakeover 删除后零引用(棘轮)", () => {
     // #652 把发送锁回 v1 promptAsync;提问工具把待答记在 Question.Service。
     // 提问卡若走 v2.session.question.reply,打的是另一份空账本,提交恒 404。
     const card = read(path.join(CODEPUPPY_UI, "session-workspace", "session-question-card.tsx"))
-    expect(card).toContain("client.question.reply({")
-    expect(card).toContain("client.question.reject({")
+    expect(card).toContain("replyQuestion(client.api, props.request")
+    expect(card).toContain("rejectQuestion(client.api, props.request)")
     expect(card).not.toMatch(/v2\.session\.question\.reply/)
     expect(card).not.toMatch(/v2\.session\.question\.reject/)
     expect(card).not.toContain("questionV2Reply")
@@ -201,17 +200,6 @@ describe("REQ-125 C8:TimelineInject 删除后零引用(棘轮)", () => {
   })
 })
 
-describe("REQ-125 C1 I1:上游 session 叶消费者归零", () => {
-  test("renderer 不再 import @opencode-ai/app/surface/session", () => {
-    const importers: string[] = []
-    for (const f of walk(RENDERER)) {
-      const src = read(f)
-      if (/["']@opencode-ai\/app\/surface\/session["']/.test(src)) importers.push(f)
-    }
-    expect(importers.map((file) => path.relative(RENDERER, file))).toEqual([])
-  })
-})
-
 describe("REQ-090 model picker ratchet:旧 DOM 接管退役，canonical owner 唯一", () => {
   test("旧 inject/reskin 文件不存在且 renderer root 不再挂载或导入", () => {
     expect(fs.existsSync(path.join(CODEPUPPY_UI, "model-picker-inject.tsx"))).toBe(false)
@@ -245,9 +233,9 @@ describe("REQ-090 model picker ratchet:旧 DOM 接管退役，canonical owner �
   })
 
   test("选择面只直调 typed v2 list/get/switch，不观察或点击上游隐藏控件", () => {
-    expect(modelContract).toContain("client.v2.model")
-    expect(modelContract).toContain("client.v2.session.get")
-    expect(modelContract).toContain("client.v2.session.switchModel")
+    expect(modelContract).toContain("client.api.model.list")
+    expect(modelContract).toContain("client.api.session.get")
+    expect(modelContract).toContain("client.api.session.switchModel")
     for (const source of [composerModelPicker, modelContract]) {
       expect(source).not.toContain("MutationObserver")
       expect(source).not.toContain("el?.click()")

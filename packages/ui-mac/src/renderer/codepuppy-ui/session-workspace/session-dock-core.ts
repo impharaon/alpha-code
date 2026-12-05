@@ -1,37 +1,8 @@
 // REQ-125 C7:composer dock 的纯逻辑核(typed 数据 → UI 判定,零 DOM)。
 
-import type { Message, ModelV2Info, QuestionInfo, QuestionRequest, Session, Todo } from "../../../engine-adapter/contract/v1"
-import type { ElicitationField, ElicitationValue, McpElicitationRequest } from "../../../engine-adapter/contract/elicitation"
+import type { Message, QuestionInfo, QuestionRequest, Session, Todo } from "../../../shared/engine-types"
+import type { ElicitationField, ElicitationValue, McpElicitationRequest } from "../../../shared/engine-types"
 import type { TimelineTurnWait } from "../session-timeline/timeline-model"
-
-/**
- * 上下文用量百分比:最后一条带 token 的 assistant 消息的 token 总量 / 该消息模型的
- * context 上限(与上游 session-context-metrics 同一口径,alpha 自持实现)。
- * 任一事实缺失(无消息 / 模型不在目录 / 无上限)→ null,ring 不渲染 —— 不装有数据。
- */
-export function contextUsagePercent(
-  messages: readonly Message[] | undefined,
-  models: readonly ModelV2Info[] | undefined,
-): number | null {
-  if (!messages?.length || !models?.length) return null
-  for (let index = messages.length - 1; index >= 0; index--) {
-    const message = messages[index]!
-    if (message.role !== "assistant") continue
-    const total =
-      message.tokens.input +
-      message.tokens.output +
-      message.tokens.reasoning +
-      message.tokens.cache.read +
-      message.tokens.cache.write
-    if (total <= 0) continue
-    const limit = models.find(
-      (model) => model.providerID === message.providerID && model.id === message.modelID,
-    )?.limit.context
-    if (!limit || limit <= 0) return null
-    return Math.max(0, Math.min(100, Math.round((total / limit) * 100)))
-  }
-  return null
-}
 
 /**
  * SDK 结果按失败处理的统一判据:Promise rejection 之外,throwOnError:false 档位的

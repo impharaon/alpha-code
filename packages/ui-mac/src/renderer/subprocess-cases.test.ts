@@ -11,12 +11,11 @@ const UI_MAC = join(import.meta.dir, "../..")
 type Host = { title: string; cases: string; pass: number; args?: string[]; cwd?: string; timeout: number }
 
 const HOSTS: Host[] = [
-  { title: "账户浮层按「订阅×余额」四象限如实呈现(chip 三态 + 用量两行 + 无余额格静默)", cases: "test-component/account-quadrant.cases.ts", pass: 18, timeout: 120_000 },
-  { title: "账户浮层显示当前版本号与构建身份(版本来自 window.api.appVersion、登录/登出两分支;#237 复制一行 + 三种包的标记 + 提交未知)", cases: "test-component/account-version.cases.ts", pass: 7, timeout: 120_000 },
   { title: "#1553 附件卡:读取路径标签随引擎能力与登录状态变化、发送前拒绝、读取结果与重新读取(真组件用例)", cases: "test-component/attachment-cards.cases.ts", pass: 16, timeout: 60_000 },
+  { title: "#1911 3A 外壳切模式与对话保活、自动化与定制中心挂进新外壳、设置页自动保存(正在保存 / 已保存 / 失败保留选择并重试 / 本地设置损坏重基与恢复)与 ⌘K(分组过滤、高亮、异步文件、上下回绕、回车执行、Esc 关闭);窄栏更新状态条五态互异、ready 回放可安装、未主动检查不显示已是最新;单一顶栏(会话面包屑进外框标题位)、右栏开关、问题与后台活动四个模式都在、归档项目的来源会话照样打开", cases: "test-component/app-shell.cases.ts", pass: 15, timeout: 120_000 },
   { title: "#1557 模型目录刷新失败不在全局层(真组件用例)", cases: "test-component/catalog-failure-banner.cases.ts", pass: 3, timeout: 60_000 },
-  { title: "#1909 设计系统真组件:七态状态、四态边界、禁用原因、设置行保存态、SchemaForm 校验与多选、DataTable 排序与 CSV、Chart、排队栏与审批卡、Slider 受控按键、RadioGroup 禁用原因项", cases: "test-component/design-system.cases.ts", pass: 17, timeout: 120_000 },
-  { title: "#903 /new-session 非法 draft 与水合中的真组件用例", cases: "test-component/draft-route-gate.cases.ts", pass: 5, timeout: 60_000 },
+  { title: "#1909 设计系统真组件:七态状态、四态边界、禁用原因、设置行保存态、SchemaForm 校验与多选、DataTable 排序与 CSV、Chart、排队栏与审批卡、Slider 受控按键、RadioGroup 禁用原因项、Tabs 键盘契约(↑↓ 与带修饰键的方向键原样交还)", cases: "test-component/design-system.cases.ts", pass: 18, timeout: 120_000 },
+  { title: "#1911 Slice 3C 真组件:活动胶囊空闲不占位/先快照后增量/真实取消与回到对话、账户与用量、模型矩阵与密钥测连通、记忆与可回收缓存、上下文圆环、运行环境与 WSL 设置对话框", cases: "test-component/domain-surfaces.cases.ts", pass: 12, timeout: 120_000 },
   { title: "package safe view and admission traverse the production ExtensionHub card and ExtensionDetail paths", cases: "test-component/ext-package-detail-wiring.cases.ts", pass: 15, timeout: 60_000 },
   { title: "项目信任组件:不完整下次再查、已有决定不再查、允许后重载(ext-trust-watcher.cases.ts,3 条)", cases: "test-component/ext-trust-watcher.cases.ts", pass: 3, timeout: 60_000 },
   { title: "desktop-ui-refresh BR-05 首页右栏(文件/终端)按项目挂载的真组件用例", cases: "test-component/home-right-panel.cases.ts", pass: 3, timeout: 60_000 },
@@ -27,8 +26,9 @@ const HOSTS: Host[] = [
   { title: "BC4 shared package token dialog uses main declarations and one credential writer", cases: "test-component/package-account-dialog.cases.ts", pass: 14, args: ["--max-concurrency", "2"], timeout: 60_000 },
   { title: "BC1 production source results render real records, isolate selection, and follow the current query", cases: "test-component/plugin-source-results.cases.ts", pass: 12, args: ["--max-concurrency", "2"], timeout: 60_000 },
   { title: "the production ExtensionDetail header states the recorded artifact digest, or says it is not recorded; a document tool's runtime section reads the bundled runtime (#1564)", cases: "test-component/receipt-artifact-display.cases.ts", pass: 6, timeout: 60_000 },
+  { title: "#1911 3D-2 会话工作区槽位挂进生产外壳(fake-engine):停靠区排队输入(移除后立刻刷新)、上下文圆环、会话菜单、右栏角标与本机插件离开守卫", cases: "test-component/session-mounted-slots.cases.ts", pass: 6, args: ["--timeout", "20000"], timeout: 120_000 },
+  { title: "#1911 会话三块界面真组件:时间线富块(挂载/坏格式/离线流程图与晚到结果丢弃/流式不重挂/排序导出展开/高度占位/[mm:ss])、右栏唯一预览与前后历史、页签角标/运行点/预览标题就地更新不重挂正文、文件页签、云产物下载卡、停靠审批与阻断同意分离、连接器多选表单与排队输入;设置「自动批准权限」开关", cases: "test-component/session-preview-surfaces.cases.ts", pass: 17, timeout: 120_000 },
   { title: "#652 会话内连发三条:第 2、3 条真发出去并渲染出回复", cases: "test-component/session-second-send.cases.ts", pass: 11, timeout: 60_000 },
-  { title: "footer 更新条:AC1 五状态呈现互不相同 / AC2 ready 回放即见安装入口 / up-to-date 不常亮", cases: "test-component/updater-surface.cases.ts", pass: 3, timeout: 120_000 },
   { title: "use-projects 恢复语义(8 例)+ REQ-126 供给回报(2 例)+ #692 非 Git 侧栏(1 例)+ #882 catalog.updated 接线(1 例)+ REQ-236 首页斜杠命令档位(1 例)+ #1560 首发显式模型(1 例)+ #1739 session.idle 取账户现值(1 例)", cases: "test-component/use-projects.cases.ts", pass: 17, timeout: 120_000 },
 ]
 

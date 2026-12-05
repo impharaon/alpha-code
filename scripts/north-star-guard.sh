@@ -95,17 +95,18 @@ UPSTREAM_PATHS="packages"
 
 # carve-out:Code Puppy 自有的 workspace 包 —— `origin/dev` 里**根本没有**这些路径
 # (ADR-004 后果②:新增 workspace 包必然改写根 bun.lock;ADR-016 前端接管;REQ-224 契约消费者;
-# `#1668` 冻结前端的五个落点 `codepuppy-{app,ui,session-ui,sdk-v1,core-util}`,其中 `codepuppy-{app,ui}`
-# 另由 ADR-034 的 pin + SOT 补丁 roundtrip 门逐字节判 —— 那道门比本门更强,连「改了但没重生补丁」都红)。
+# `codepuppy-kernel` 插件包内核(ADR-052);以及 `#1668` 的五个冻结前端落点 `codepuppy-{app,ui,session-ui,sdk-v1,core-util}` ——
+# 它们随 ADR-056 删除(#1911),**删除本身**相对 origin/alpha 是 D,不在豁免里就会被判成删了上游文件;
+# 这次删除落到 origin/alpha 之后,这五个词从清单拿掉)。
 # 为什么是整包豁免、而不是走 ADR-043 的逐文件谓词:那个谓词要求每个文件**自报家门**
 # (`codepuppy-*` 命名或写一行 marker),而这些包里成千上万个文件全归 Code Puppy 管 —— 逐文件登记
 # 只会把「改自己的代码」变成一道恒红门。
 # **这张清单由下面的运行期自检逐条对着上游镜像验一遍**:把一个真上游包写进来,是绕开整道门
 # 最便宜的一步(一行配置换一整个包的豁免),它不能只靠人看。
-CODEPUPPY_OWNED_PACKAGES="ext ui-mac codepuppy-contracts-consumer codepuppy-app codepuppy-ui codepuppy-session-ui codepuppy-sdk-v1 codepuppy-core-util codepuppy-kernel"
+CODEPUPPY_OWNED_PACKAGES="ext ui-mac codepuppy-contracts-consumer codepuppy-kernel codepuppy-app codepuppy-ui codepuppy-session-ui codepuppy-sdk-v1 codepuppy-core-util"
 
-# `#1668`:原来的 carve-out ②(ROUNDTRIP_PACKAGES="app ui")已撤。冻结前端搬到上面的 `codepuppy-{app,ui}`
-# 落点之后,`packages/{app,ui}` 是上游 2.x 原样、Code Puppy 不用,回到普通上游路径,本门照常判。
+# `#1668`:原来的 carve-out ②(ROUNDTRIP_PACKAGES="app ui")已撤。`packages/{app,ui}` 是上游 2.x 原样、
+# Code Puppy 不用(前端在 packages/ui-mac,ADR-056),是普通上游路径,本门照常判。
 
 # carve-out 落成 pathspec。刻意**不**并进下面的 UPSTREAM_EXCLUDES:那张表的语义是
 # 「ADR-033/035/038/041/042 逐文件**收编**」,与「这个包根本不归本门管」不是一回事,混在

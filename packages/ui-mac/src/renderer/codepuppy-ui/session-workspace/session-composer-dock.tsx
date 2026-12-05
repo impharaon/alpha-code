@@ -7,25 +7,23 @@ import { SessionNetworkEgressCards } from "../network-egress-card"
 //   任务类停靠;**引擎工具权限审批呈现统一走独立 Permission surface**(PermissionDialog,owner 裁决
 //   2026-07-25)—— dock 不渲引擎工具权限卡,只以 PermissionV2 typed feed(fail-closed)驱动
 //   composer 的审批挂起提示;
-// - live status / 上下文用量 / 斜杠命令捕获经 ComposerSessionDockApi 注入 composer;
+// - live status / 斜杠命令捕获经 ComposerSessionDockApi 注入 composer(上下文圆环由 composer 自己挂 ContextMeter);
 // - 一切异步结果绑定 serverKey+directory+sessionID(C1 live context 原语,I8)。
 
-import { createPermissionChannelSource, useServerSDK, useServerSync } from "@opencode-ai/app"
-import type { ModelV2Info, Todo } from "../../../engine-adapter/contract/v1"
+import type { McpElicitationReply, McpElicitationRequest, Todo } from "../../../shared/engine-types"
 import { useNavigate } from "@solidjs/router"
-import type { McpElicitationReply, McpElicitationRequest, McpElicitationSettled } from "../../../engine-adapter/contract/elicitation"
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js"
+import { useServerSync } from "../../stores/engine-sync"
+import { replyElicitation as sendElicitationReply } from "../../services/engine-mcp-signin"
 import { hrefFor } from "../../../shared/route-manifest"
 import { t } from "../../i18n"
 import type { CodePuppyProjectsApi } from "../../sidebar/use-projects"
 import type { ComposerSessionDockApi, ComposerSlashCapture } from "../codepuppy-composer"
-import { createModelContract } from "../model-contract"
 import type { TimelineTurnWait } from "../session-timeline/timeline-model"
 import { SessionComposerMount, type SessionComposerEditRequest } from "./session-composer-mount"
 import {
   childParentHref,
   childSessionFacts,
-  contextUsagePercent,
   createComposerDraftStash,
   headPendingElicitation,
   headPendingQuestion,
@@ -35,11 +33,10 @@ import {
   todoDone,
   turnWaitOf,
 } from "./session-dock-core"
-import { createPermissionV2Feed, type PermissionV2Feed } from "./session-permission-feed"
-import { SessionElicitationCard } from "./session-elicitation-card"
+import { SessionDock, createInboxQueue, inboxApiOf, type InboxQueue, type QueuedItem, type SubagentCard } from "../../features/session-dock"
 import { SessionQuestionCard } from "./session-question-card"
 import { recordSessionSlashOrigin } from "./session-slash-origin"
-import { type CodePuppySessionIdentity, identityKey } from "./session-workspace-core"
+import { identityKey } from "./session-workspace-core"
 import type { CodePuppySessionLiveContext } from "./session-workspace-shell"
 
 export function SessionComposerDock(props: {
@@ -55,152 +52,123 @@ export function SessionComposerDock(props: {
   registerComposerFocus?: (focus: () => void) => () => void
   /** `#1588` AC3:workspace「打开模型选择器」通道的登记口,原样交给 composer;缺席 = 不登记。 */
   registerComposerModelPicker?: (open: () => void) => () => void
+  /** 排队消息「编辑」:撤回这一条,原文放回输入框;缺席 = 不提供编辑。 */
+  requestEdit?: (text: string) => void
 }) {
-  const serverSDK = useServerSDK()
-  const serverSync = useServerSync()
+  const sync = useServerSync()
   const navigate = useNavigate()
   const identity = () => props.live.current()?.identity
   const running = () => props.live.current()?.activity === "running"
   // per-identity 草稿暂存(I8):child-session 门翻转卸载 composer 时按身份捕获草稿,门翻回同一
   // 身份时经 initialText 注入,避免 info 迟到→门翻转丢失正在输入的草稿。
   const draftStash = createComposerDraftStash()
-  // 目录作用域 SDK(typed 事件按类型分发;refcount 由 memo 的 onCleanup 管理)。
-  const dirSDK = createMemo(() => {
+  /** 当前身份所在目录的同步 store(审批、提问、MCP 输入、待办、消息都在这里,按会话 id 取)。 */
+  const state = () => {
     const bound = identity()
-    return bound ? serverSDK().ensureDirSdkContext(bound.directory) : undefined
+    return bound ? sync.directory(bound.directory).state : undefined
+  }
+
+  /* ── 审批挂起提示:审批呈现与决定提交都不在 dock(owner 裁决 2026-07-25,统一走审批面);
+        这里只读同一份同步 store 里本会话待审的请求,给输入框的挂起提示供事实。fail-closed:目录还没引导好 = 无挂起。 */
+  const pendingApprovals = createMemo(() => {
+    const bound = identity()
+    const current = state()
+    return bound && current?.status === "ready" ? (current.permission[bound.sessionID] ?? []) : []
   })
+  const approvalPending = createMemo(() => pendingApprovals().length > 0)
 
-  /* ── 审批 feed:随会话身份重建;身份失效的结果一律丢弃(I8)。
-        审批呈现与决定提交都不在 dock(owner 裁决 2026-07-25,统一走独立 Permission
-        surface);feed 只为 composer 的审批挂起提示(placeholder + 权限 chip)供事实,
-        与 PermissionWatcher 同一 fail-closed 实现 —— 未就绪 = 无审批挂起。
-        #668:读面是 **v1 + v2 两条通道的合并**(createPermissionChannelSource,与 Permission
-        surface 同一实现)。此前只订 v2,而 ADR-036 之后真正在跑的是 v1 —— 于是 v1 的每一次
-        审批请求既不弹卡也不亮 chip,回合无声挂起。dock 仍**无引擎权限决定提交路径**。 ────────── */
-  const [feed, setFeed] = createSignal<PermissionV2Feed | undefined>(undefined)
-  createEffect(
-    on(
-      () => identityKey(identity()),
-      () => {
-        setFeed(undefined)
-        const bound = identity()
-        const sdk = dirSDK()
-        if (!bound || !sdk) return
-        const accepted = () => props.live.accepts(bound)
-        const channels = createPermissionChannelSource({
-          sessionID: () => bound.sessionID,
-          sdk: () => sdk,
-          messages: () => serverSync().session.data.message[bound.sessionID],
-          accepts: accepted,
-        })
-        const nextFeed = createPermissionV2Feed({
-          list: () => channels.list(),
-          // dock 无决定提交路径:审批决定只能经独立 Permission surface 提交。
-          reply: () => Promise.reject(new Error("approval decisions are submitted only via the permission surface")),
-        })
-        const stopChannels = channels.subscribe({
-          asked: (request) => {
-            if (!accepted()) return
-            nextFeed.apply({ type: "asked", request })
-          },
-          replied: (receipt) => {
-            if (!accepted()) return
-            nextFeed.apply({ type: "replied", receipt })
-          },
-          connected: () => nextFeed.load(),
-        })
-        nextFeed.load()
-        setFeed(nextFeed)
-        onCleanup(() => {
-          stopChannels()
-          nextFeed.dispose()
-        })
-      },
-    ),
-  )
-
-  // fail-closed:feed 未就绪(缺席/读不到)= 无审批挂起可提示。依赖的不变量与强制手段:
-  // ready 仅在「最近一次 list 成功且无新拉取在途」为 true(session-permission-feed 的
-  // Blocker-1 语义,其测试锁定);引擎权限提示为纯只读投影；联网批准由独立 main 服务裁决。
-  const approvalPending = createMemo(() => {
-    const active = feed()
-    return !!active?.state.ready && active.state.requests.length > 0
-  })
-
-  /* ── todo / question:typed sync 通道,读当前身份对应的会话 ─────────────────────── */
+  /* ── todo / question:读当前身份对应的会话 ─────────────────────── */
   const todos = createMemo(() => {
     const bound = identity()
-    return bound ? (serverSync().session.data.todo[bound.sessionID] ?? []) : []
+    return bound ? (state()?.todo[bound.sessionID] ?? []) : []
   })
   const question = createMemo(() => {
     const bound = identity()
-    return bound ? headPendingQuestion(serverSync().session.data.question[bound.sessionID]) : undefined
+    return bound ? headPendingQuestion(state()?.question[bound.sessionID]) : undefined
   })
-  /* ── I-01:MCP 服务端要用户输入。这个目录的待答列表 + 事件增量,重连后重拉;本会话的先答,再答不归会话的。
-        身份切换即整份丢弃(I8)。 ────────────────────────────────────────────────────────────────────── */
-  const [elicitations, setElicitations] = createSignal<readonly McpElicitationRequest[]>([])
-  const elicitationPath = (directory: string, path: string) => `${path}?directory=${encodeURIComponent(directory)}`
-  createEffect(
-    on(
-      () => identityKey(identity()),
-      () => {
-        setElicitations([])
-        const bound = identity()
-        const sdk = dirSDK()
-        if (!bound || !sdk) return
-        const accepted = () => props.live.accepts(bound)
-        let generation = 0
-        const load = () => {
-          const mine = ++generation
-          void props.projects
-            .engineRequest(elicitationPath(bound.directory, "/codepuppy/elicitation"))
-            ?.then((response) => (response.ok ? (response.json() as Promise<McpElicitationRequest[]>) : undefined))
-            .then(
-              (listed) => {
-                if (listed && mine === generation && accepted()) setElicitations(listed)
-              },
-              () => {},
-            )
-        }
-        // 自有事件不在冻结界面的事件类型表里;目录频道按类型分发,运行时照收(server.connected 也转到目录频道,#1214)。
-        const listen = sdk.event.on as unknown as (type: string, handler: (event: { properties: unknown }) => void) => () => void
-        const stops = [
-          listen("codepuppy.elicitation.asked", (event) => {
-            if (!accepted()) return
-            const request = event.properties as McpElicitationRequest
-            setElicitations((list) => [...list.filter((item) => item.id !== request.id), request])
-          }),
-          listen("codepuppy.elicitation.settled", (event) => {
-            if (!accepted()) return
-            const { requestID } = event.properties as McpElicitationSettled
-            setElicitations((list) => list.filter((item) => item.id !== requestID))
-          }),
-          listen("server.connected", () => load()),
-        ]
-        load()
-        onCleanup(() => {
-          generation++
-          stops.forEach((stop) => stop())
-        })
-      },
-    ),
-  )
+  /* ── I-01:MCP 服务端要用户输入。本会话的先答,再答不归会话的(sessionID = "global");身份切换即换一份(I8)。 */
+  const elicitations = createMemo((): readonly McpElicitationRequest[] => {
+    const bound = identity()
+    const current = state()
+    return bound && current ? [...(current.elicitation[bound.sessionID] ?? []), ...(current.elicitation["global"] ?? [])] : []
+  })
   const elicitation = createMemo(() => {
     const bound = identity()
     return bound && !question() ? headPendingElicitation(elicitations(), bound.sessionID) : undefined
   })
   const replyElicitation = (request: McpElicitationRequest) => async (reply: McpElicitationReply) => {
     const bound = identity()
-    const pending = bound && props.live.accepts(bound)
-      ? props.projects.engineRequest(elicitationPath(bound.directory, `/codepuppy/elicitation/${encodeURIComponent(request.id)}/reply`), {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(reply),
-        })
-      : undefined
-    const response = await pending
-    if (!response?.ok) throw new Error(`elicitation reply failed: ${response?.status ?? "not connected"}`)
-    setElicitations((list) => list.filter((item) => item.id !== request.id))
+    if (!bound || !props.live.accepts(bound)) throw new Error("elicitation reply failed: not connected")
+    await sendElicitationReply(sync.client.api, request, reply, bound.directory)
+  }
+
+  /* ── AC-14 子助手:本会话派出去、还在跑的子会话(parentID = 本会话,引擎会话状态 busy / retry);点开去那段对话。 */
+  const subagents = createMemo((): SubagentCard[] => {
+    const bound = identity()
+    const current = state()
+    if (!bound || !current) return []
+    const running = (id: string) => ["busy", "retry"].includes(current.session_status[id]?.type ?? "idle")
+    return current.session
+      .filter((session) => session.parentID === bound.sessionID && running(session.id))
+      .map((session) => ({
+        id: session.id,
+        title: session.title,
+        agent: t("codepuppy.session.childTitle"),
+        status: "running" as const,
+        onOpen: () => navigate(hrefFor.session(bound.serverKey, session.id)),
+      }))
+  })
+
+  /* ── AC-14 排队的后续输入:引擎收件箱(session.inbox)是权威;本会话的状态/消息变化时重读一次(在途只读一份)。 */
+  const [queued, setQueued] = createSignal<readonly QueuedItem[]>([])
+  const [inbox, setInbox] = createSignal<InboxQueue>()
+  /** 当前会话收件箱的重读(在途只读一份);换会话随之换掉。 */
+  let refreshQueued: (() => Promise<void>) | undefined
+  createEffect(
+    on(
+      () => identity()?.sessionID,
+      (sessionID) => {
+        setQueued([])
+        setInbox(undefined)
+        if (!sessionID) return
+        const queue = createInboxQueue({ api: inboxApiOf(sync.client.api), sessionID, onChange: setQueued })
+        let reading = false
+        let again = false
+        const refresh = async () => {
+          if (reading) return void (again = true)
+          reading = true
+          try {
+            do {
+              again = false
+              await queue.refresh()
+            } while (again)
+          } catch (error) {
+            console.warn("[session] inbox read failed", sessionID, error)
+          } finally {
+            reading = false
+          }
+        }
+        setInbox(queue)
+        refreshQueued = refresh
+        void refresh()
+        onCleanup(
+          sync.on((_directory, event) => {
+            if (event.type !== "session.status" && event.type !== "message.updated" && event.type !== "message.removed") return
+            const properties = event.properties as { sessionID?: string; info?: { sessionID?: string } }
+            if ((properties.sessionID ?? properties.info?.sessionID) === sessionID) void refresh()
+          }),
+        )
+      },
+    ),
+  )
+  /** 排队栏的动作(立即插入 / 移除 / 清空 / 改回输入框):做完立刻重读收件箱,排队栏不等下一条引擎事件才更新。 */
+  const queuedAction = (run: (queue: InboxQueue) => Promise<unknown>) => {
+    const queue = inbox()
+    const refresh = refreshQueued
+    if (queue)
+      void run(queue)
+        .catch((error) => console.warn("[session] inbox action failed", error))
+        .then(() => (inbox() === queue ? refresh?.() : undefined))
   }
 
   // `#1399`:两个投影都已按当前身份收窄(feed 随身份重建、question 按 sessionID 读),发布值天然 I8;
@@ -208,7 +176,7 @@ export function SessionComposerDock(props: {
   createEffect(() =>
     props.publishTurnWait?.(turnWaitOf({
       approvalPending: approvalPending(),
-      approvalSource: feed()?.state.requests[0]?.source,
+      approvalSource: pendingApprovals()[0]?.tool && { type: "tool" as const, ...pendingApprovals()[0]!.tool! },
       questionPending: question() !== undefined || elicitation() !== undefined,
     })),
   )
@@ -218,66 +186,28 @@ export function SessionComposerDock(props: {
   const revert = createMemo(() => {
     const bound = identity()
     if (!bound) return undefined
-    const sessions = serverSync().session.data
-    return revertDockFacts(sessions.info[bound.sessionID]?.revert, sessions.message[bound.sessionID])
+    const current = state()
+    return revertDockFacts(current?.session.find((item) => item.id === bound.sessionID)?.revert, current?.message[bound.sessionID])
   })
   const childSession = createMemo(() => {
     const bound = identity()
     if (!bound) return undefined
-    const info = serverSync().session.data.info
-    const session = info[bound.sessionID]
+    const sessions = state()?.session ?? []
+    const session = sessions.find((item) => item.id === bound.sessionID)
     const parentID = session?.parentID
-    return childSessionFacts(session, parentID ? info[parentID] : undefined)
-  })
-
-  /* ── 上下文用量:messages(typed sync)× 模型目录(typed model contract) ─────────── */
-  const modelContract = createModelContract(() => serverSDK().client)
-  const [models, setModels] = createSignal<{ directory: string; models: ModelV2Info[] } | undefined>(undefined)
-  createEffect(
-    on(
-      () => identity()?.directory,
-      (directory) => {
-        setModels(undefined)
-        if (!directory) return
-        let stale = false
-        // #882:目录就绪屏障不再自带 deadline,取消必须由调用方给 —— 否则每次目录切换都会留下
-        // 一条自己跑到天荒地老的探针循环(`stale` 只挡住结果落地,挡不住等待本身)。
-        const cancel = new AbortController()
-        modelContract.list(directory, cancel.signal).then(
-          (listed) => {
-            if (stale || identity()?.directory !== directory) return
-            setModels({ directory, models: listed })
-          },
-          () => {
-            /* 目录事实缺失 → ring 保持隐藏(不装有数据) */
-          },
-        )
-        onCleanup(() => {
-          stale = true
-          cancel.abort(new Error("session dock directory changed"))
-        })
-      },
-    ),
-  )
-  const usage = createMemo(() => {
-    const bound = identity()
-    const listed = models()
-    if (!bound || !listed || listed.directory !== bound.directory) return null
-    return contextUsagePercent(serverSync().session.data.message[bound.sessionID], listed.models)
+    return childSessionFacts(session, parentID ? sessions.find((item) => item.id === parentID) : undefined)
   })
 
   const dockApi: ComposerSessionDockApi = {
     messages: () => {
       const bound = identity()
-      return bound ? serverSync().session.data.message[bound.sessionID] : undefined
+      return bound ? state()?.message[bound.sessionID] : undefined
     },
     messagesReady: () => {
       const bound = identity()
-      const session = serverSync().session
-      return !!bound && !(session.history.loading(bound.sessionID) && !session.history.more(bound.sessionID)) && session.data.message[bound.sessionID] !== undefined
+      return !!bound && state()?.message[bound.sessionID] !== undefined
     },
     running,
-    contextUsage: usage,
     approvalPending,
     registerFocus: (focus) => props.registerComposerFocus?.(focus) ?? (() => {}),
     registerModelPicker: (open) => props.registerComposerModelPicker?.(open) ?? (() => {}),
@@ -304,15 +234,23 @@ export function SessionComposerDock(props: {
             request={request}
             identity={identity}
             accepts={props.live.accepts}
-            client={() => dirSDK()?.client}
+            client={() => sync.client}
           />
         )}
       </Show>
-      <Show when={elicitation()} keyed>
-        {(request) => (
-          <SessionElicitationCard request={request} reply={replyElicitation(request)} openLink={(url) => window.api.openLink(url)} />
-        )}
-      </Show>
+      <SessionDock
+        subagents={subagents()}
+        elicitations={elicitation() ? [elicitation()!] : []}
+        onElicitationReply={(request, reply) => replyElicitation(request)(reply)}
+        queued={queued()}
+        onQueuedInsertNow={(id) => queuedAction((queue) => queue.insertNow(id))}
+        onQueuedEdit={props.requestEdit ? (id) => queuedAction(async (queue) => {
+          const text = await queue.takeBack(id)
+          if (text !== undefined) props.requestEdit?.(text)
+        }) : undefined}
+        onQueuedRemove={(id) => queuedAction((queue) => queue.remove(id))}
+        onQueuedClear={() => queuedAction((queue) => queue.clear())}
+      />
       <Show when={todoDockVisible({ todos: todos(), running: running() })}>
         <SessionTodoCard todos={todos()} />
       </Show>

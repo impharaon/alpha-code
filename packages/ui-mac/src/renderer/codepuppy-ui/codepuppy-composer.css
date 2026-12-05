@@ -348,38 +348,6 @@
   color: var(--a-text-tertiary);
 }
 
-/* ── 上下文用量 ring(session:typed 通道取数,alpha 自绘;REQ-125 C7 终结 DOM 收养)── */
-.a-comp-usage {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex: none;
-  height: 30px;
-  padding: 0 9px 0 7px;
-  border-radius: var(--a-radius-md);
-  color: var(--a-text-secondary);
-  font-size: var(--a-text-sm);
-  font-weight: var(--a-weight-medium);
-}
-.a-comp-usage-ring {
-  position: relative;
-  flex: none;
-  width: 14px;
-  height: 14px;
-  border-radius: var(--a-radius-full);
-  background: conic-gradient(var(--a-text-tertiary) var(--a-comp-usage-fill, 0%), var(--a-bg-inset) 0);
-}
-.a-comp-usage-ring::after {
-  content: "";
-  position: absolute;
-  inset: 3px;
-  border-radius: var(--a-radius-full);
-  background: var(--a-surface);
-}
-.a-comp-usage-num {
-  font-variant-numeric: tabular-nums;
-}
-
 /* 审批挂起时权限 chip **不变色**(票 1550,owner 2026-10-30「一档一色」推翻 2026-07-25 #619 的琥珀挂起提示):
    等待审批由审批卡本身表达;chip 只说当前是哪一档。判据:perm-tier-color.test.ts。 */
 

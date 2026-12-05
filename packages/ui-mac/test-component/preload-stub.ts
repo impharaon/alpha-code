@@ -79,6 +79,12 @@ function createBaseStub(data: PreloadStubData, overrides: PreloadStubOverrides) 
       start: overrides.authStart ?? (async () => {}),
     },
     account: { summary: overrides.accountSummary ?? (async () => data.account) },
+    // design §4.6:composer 自带上下文圆环(features/memory ContextMeter),挂 composer 就会读它;没有真 main,如实「不可用」(圆环不画)。
+    sessionInspector: {
+      contextBreakdown: async () => ({ ok: false as const, code: "unavailable" as const, message: "no main process in component tests" }),
+      stats: async () => ({ ok: false as const, code: "unavailable" as const, message: "no main process in component tests" }),
+      exportSession: async () => ({ ok: false as const, code: "unavailable" as const, message: "no main process in component tests" }),
+    },
     providers: {
       keyStatus: overrides.keyStatus ?? (async () => data.providerKeys),
       add: overrides.providerAdd ?? (async () => ({ ok: true as const })),
@@ -190,6 +196,10 @@ export type AbsentOnPurposeKey =
   | "workspaceFile"
   | "railPreview"
   | "automations"
+  // design §4.6(Slice 3C):活动 / 记忆 / 会话检查 / 运行环境 —— 各自的 cases 经 extras 注入。
+  | "activity"
+  | "memory"
+  | "runtimes"
 
 /** 造出桩对象;`extras` 是本 cases 文件独有的那几个键(类 ② / 文件自己的记录点)。 */
 export function createPreloadStub(

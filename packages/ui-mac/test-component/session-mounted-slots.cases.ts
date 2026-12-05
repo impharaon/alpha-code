@@ -1,0 +1,471 @@
+// #1911 3D-2 —— 会话工作区的槽位在**生产外壳里真挂上**(不是各组件单独渲染)。
+//
+// 挂的是 index.tsx 的那一棵树:RootShell(宿主 → 主题 → 命令 → 对话框 → 页签/布局 → 引擎服务器 + 连接门)
+// → ShellRoutes(内存路由,起在本机 sidecar 的会话地址)→ AppShell(顶栏「⋯」= SessionInfo)→ WorkspaceTerminal
+// → CodePuppySessionWorkspace。引擎是 fake-engine.fixture(真原生客户端 + 真同步 store,引擎站在 fetch 后面),
+// 主进程是 preload 桩。判据只看挂出来的 DOM 与引擎 / 主进程收到的调用。
+//
+// 宿主是 src/renderer/subprocess-cases.test.ts 的一行(独立子进程,mock 不泄漏)。
+// 四组,每组都做过一次变异验证(把生产里对应的那一行拿掉,本组当场变红,改回后全绿):
+//   停靠区 = session-composer-dock.tsx 的 `queued={queued()}` 换成 `queued={[]}`;圆环 = 拿掉 `<ContextMeter …/>`;
+//   右栏 = 拿掉审查页签的 `count`;离开守卫 = session-lifecycle.ts 拿掉 `event.preventDefault()`。
+//   1. 停靠区:排队的后续输入、跑着的子助手卡、MCP 要用户填的表单(SchemaForm)都挂在会话页的输入框上方;
+//   2. 输入框区的上下文圆环 + 顶栏「⋯」里的会话统计与 Markdown / JSON 导出;
+//   3. 右栏「审查」页签的改动文件数角标、「终端」页签的运行点;
+//   4. 从本机插件会话离开时,先等 main 的 pluginSessionLeave 回执,再放行路由。
+import { transformAsync } from "@babel/core"
+import presetTypescript from "@babel/preset-typescript"
+import { GlobalRegistrator } from "@happy-dom/global-registrator"
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
+import presetSolid from "babel-preset-solid"
+import type { AccountSummary, AuthState } from "../src/preload/types"
+import type { ProviderKeyStatus } from "../src/shared/codepuppy-model-types"
+import type { CodePuppyProjectsApi } from "../src/renderer/sidebar/use-projects"
+import { installPreloadStub } from "./preload-stub"
+import { effectiveCatalogFixture } from "./effective-catalog.fixture"
+
+GlobalRegistrator.register()
+const solid = await import("solid-js/dist/solid.js")
+mock.module("solid-js", () => solid)
+const solidWeb = await import("solid-js/web/dist/web.js")
+mock.module("solid-js/web", () => solidWeb)
+const storeRuntime = await import("solid-js/store/dist/store.js")
+mock.module("solid-js/store", () => storeRuntime)
+
+class ObserverStub {
+  callback: (entries: { target: Element; isIntersecting: boolean }[], observer: ObserverStub) => void
+  constructor(callback: ObserverStub["callback"]) {
+    this.callback = callback
+  }
+  observe(el: Element) {
+    this.callback([{ target: el, isIntersecting: true }], this)
+  }
+  unobserve() {}
+  disconnect() {}
+}
+;(globalThis as { IntersectionObserver?: unknown }).IntersectionObserver = ObserverStub
+;(globalThis as { ResizeObserver?: unknown }).ResizeObserver = class {
+  observe() {}
+  unobserve() {}
+  disconnect() {}
+}
+
+// 终端输出流走 WebSocket:这里只需要它能开、能关(运行点看的是工作区里开着的 PTY,不看输出)。
+class QuietSocket {
+  readyState = 0
+  binaryType = "blob"
+  private listeners = new Map<string, Array<(event: unknown) => void>>()
+  constructor(readonly url: string) {
+    queueMicrotask(() => {
+      this.readyState = 1
+      for (const listener of this.listeners.get("open") ?? []) listener({})
+    })
+  }
+  addEventListener(type: string, listener: (event: unknown) => void) {
+    this.listeners.set(type, [...(this.listeners.get(type) ?? []), listener])
+  }
+  removeEventListener() {}
+  send() {}
+  close() {
+    this.readyState = 3
+  }
+}
+;(globalThis as { WebSocket?: unknown }).WebSocket = QuietSocket
+
+Bun.plugin({
+  name: "session-mounted-slots-component-test",
+  setup(builder) {
+    builder.onLoad({ filter: /packages\/ui-mac\/src\/.*\.tsx$/ }, async (args) => {
+      const transformed = await transformAsync(await Bun.file(args.path).text(), {
+        filename: args.path,
+        presets: [
+          [presetSolid, { generate: "dom", hydratable: false }],
+          [presetTypescript, { allExtensions: true, isTSX: true, onlyRemoveTypeImports: true }],
+        ],
+        sourceMaps: "inline",
+      })
+      return { contents: transformed?.code ?? "", loader: "js" }
+    })
+  },
+})
+
+const DIRECTORY = "/tmp/workspace"
+const SESSION = "ses_main"
+const CHILD = "ses_child"
+
+/* ── 主进程桩:上下文圆环、会话统计 / 导出、插件会话生命周期 ───────────────────── */
+const main = {
+  exports: [] as Array<{ directory: string; sessionID: string; format: string }>,
+  breakdownReads: [] as Array<{ directory: string; sessionID: string }>,
+  viewed: [] as Array<string | undefined>,
+  leaves: [] as Array<{ sessionId: string; action: string; reason: string }>,
+  /** 每次 leave 交回去的回执;用例自己决定什么时候放行。 */
+  releaseLeave: () => {},
+}
+function resetMain() {
+  main.exports = []
+  main.breakdownReads = []
+  main.viewed = []
+  main.leaves = []
+  main.releaseLeave = () => {}
+}
+
+const catalog = effectiveCatalogFixture()
+const keys = Object.fromEntries(catalog.byokProviders.map((provider) => [provider.id, { configured: false, source: "none" }])) as ProviderKeyStatus
+const loggedIn: AuthState = { status: "logged-in", mode: "platform" }
+const summary: AccountSummary = {
+  balanceFen: 0,
+  walletUsedFen: 0,
+  plan: {
+    id: "pro",
+    name: "Pro",
+    status: "active",
+    window5h: { usedCredits: 0, limitCredits: 100, resetsInMin: 0 },
+    window7d: { usedCredits: 0, limitCredits: 100, resetsInMin: 0 },
+    renewsAt: "",
+    daysLeft: 10,
+  },
+  usage: { todayTokens: 0, weekTokens: 0, tasksThisMonth: 0 },
+  usageSeries: [],
+}
+installPreloadStub({ catalog, account: summary, providerKeys: keys, auth: loggedIn }, {}, {
+  sessionInspector: {
+    contextBreakdown: async (ref: { directory: string; sessionID: string }) => {
+      main.breakdownReads.push(ref)
+      return { ok: true, usedTokens: 42_000, windowTokens: 128_000, sources: [{ kind: "instruction", id: "agents", label: "AGENTS.md", bytes: 2048 }] }
+    },
+    stats: async () => ({
+      ok: true,
+      messages: 7,
+      userTurns: 3,
+      toolCalls: 11,
+      tokens: { input: 12_000, output: 3_400, cacheRead: 900 },
+      startedAt: Date.UTC(2026, 11, 1),
+      updatedAt: Date.UTC(2026, 11, 2),
+    }),
+    exportSession: async (input: { directory: string; sessionID: string; format: string }) => {
+      main.exports.push(input)
+      return { ok: true, savedTo: `/tmp/out.${input.format === "json" ? "json" : "md"}` }
+    },
+  },
+  pluginSessionViewed: async (sessionId: string | undefined) => void main.viewed.push(sessionId),
+  pluginSessionLeave: (input: { sessionId: string; action: string; reason: string }) => {
+    main.leaves.push(input)
+    return new Promise<void>((resolve) => (main.releaseLeave = resolve))
+  },
+  onMenuCommand: () => () => {},
+  // 时间线上方的运行时隔离条读本机插件视图;这段对话里没有隔离的插件。
+  ext: {
+    hostCode: { view: async () => ({ ok: true, value: [] }) },
+    onHubViewChanged: () => () => {},
+    listInstalls: async () => null,
+    configHealth: async () => ({ broken: false }),
+  },
+  activity: { snapshot: async () => ({ revision: 0, items: [] }), onUpdate: () => () => {}, cancel: async () => ({ ok: true }) },
+} as never)
+
+const { RootShell, ShellRoutes, AppShell, WorkspaceTerminal } = await import("../src/renderer/shell")
+const { CodePuppySessionWorkspace } = await import("../src/renderer/codepuppy-ui/session-workspace/codepuppy-session-workspace")
+const { SessionInfo } = await import("../src/renderer/features/memory")
+const { CODEPUPPY_THEME, CODEPUPPY_THEME_ID } = await import("../src/renderer/theme-codepuppy")
+const { hrefFor } = await import("../src/shared/route-manifest")
+const { useServerSync } = await import("../src/renderer/stores/engine-sync")
+const { setRightPanelOpen } = await import("../src/renderer/codepuppy-ui/session-workspace/right-panel-state")
+const { createEngineServer } = await import("../src/renderer/stores/engine-server")
+const router = await import("@solidjs/router")
+const engineFixture = await import("./fake-engine.fixture")
+type EngineRoute = import("./fake-engine.fixture").EngineRoute
+
+/* ── 假引擎上的这一段对话 ───────────────────────────────────────────────────── */
+const session = (id: string, parentID?: string) => ({
+  id,
+  projectID: "prj_1",
+  location: { directory: DIRECTORY },
+  title: parentID ? "检查依赖" : "整理架构说明",
+  ...(parentID ? { parentID } : {}),
+  time: { created: 1, updated: 1 },
+})
+const turn = [
+  { id: "msg_u1", type: "user", text: "改一下 a.ts 和 b.ts", time: { created: 1 } },
+  { id: "msg_a1", type: "assistant", agent: "build", model: { id: "m", providerID: "p" }, content: [{ type: "text", text: "改好了" }], time: { created: 2 } },
+]
+const diffs = [
+  { file: "src/a.ts", status: "modified", patch: "+a", additions: 1, deletions: 0 },
+  { file: "src/b.ts", status: "added", patch: "+b", additions: 1, deletions: 0 },
+]
+type Scene = { inbox: unknown[]; forms: unknown[]; active: Record<string, unknown>; ptys: unknown[]; diffs: unknown[] }
+const defaultScene = (): Scene => ({
+  inbox: [{ id: "inb_1", type: "user", payload: { text: "之后再跑一遍测试" }, delivery: "queue", time: { created: 5 } }],
+  forms: [
+    {
+      id: "frm_e",
+      sessionID: SESSION,
+      title: "需要访问令牌",
+      metadata: { kind: "mcp-elicitation", server: "docs", message: "填一个令牌" },
+      fields: [{ key: "token", title: "令牌", type: "string" }],
+    },
+  ],
+  active: { [CHILD]: {} },
+  diffs,
+  ptys: [{ id: "pty_1", title: "Terminal 1", command: "zsh", args: [], cwd: DIRECTORY, status: "running", pid: 1 }],
+})
+
+function sceneRoutes(scene: Scene): EngineRoute[] {
+  const json = (value: unknown) => Response.json(value)
+  return [
+    ["GET", /^\/api\/session\/active$/, () => json({ data: scene.active })],
+    ["GET", /^\/api\/session$/, () => json({ data: [session(SESSION), session(CHILD, SESSION)], cursor: {} })],
+    ["GET", /^\/api\/session\/([^/]+)\/message$/, (_, m) => json({ data: m[1] === SESSION ? [...turn].reverse() : [], cursor: {} })],
+    ["GET", /^\/api\/session\/([^/]+)\/inbox$/, (_, m) => json({ data: m[1] === SESSION ? scene.inbox : [] })],
+    // 撤回一条排队输入:只改收件箱,不推任何引擎事件 —— 排队栏要靠动作做完后的重读更新。
+    ["DELETE", /^\/api\/session\/([^/]+)\/inbox\/([^/]+)$/, (_, m) => {
+      scene.inbox = (scene.inbox as Array<{ id: string }>).filter((item) => item.id !== m[2])
+      return new Response(null, { status: 204 })
+    }],
+    ["GET", /^\/api\/session\/([^/]+)\/diff$/, (_, m) => json({ data: m[1] === SESSION ? scene.diffs : [] })],
+    ["GET", /^\/api\/session\/([^/]+)$/, (_, m) => json({ data: m[1] === CHILD ? session(CHILD, SESSION) : session(m[1]!) })],
+    ["GET", /^\/api\/form$/, () => json({ data: scene.forms })],
+    ["GET", /^\/api\/pty$/, () => json({ data: scene.ptys })],
+    ["GET", /^\/api\/pty\/([^/]+)$/, (_, m) => json({ data: (scene.ptys as Array<{ id: string }>).find((pty) => pty.id === m[1]) })],
+    ["PUT", /^\/api\/pty\/([^/]+)$/, (_, m) => json({ data: (scene.ptys as Array<{ id: string }>).find((pty) => pty.id === m[1]) })],
+    ["POST", /^\/api\/pty\/([^/]+)\/connect-token$/, () => json({ data: { ticket: "t1" } })],
+  ]
+}
+
+const projects = {
+  store: { projects: [], ready: true, error: false },
+  reload: async () => {},
+  createSession: async () => undefined,
+  startChat: async () => undefined,
+  sdk: () => undefined,
+  engineRequest: () => undefined,
+  renameSession: async () => false,
+  deleteSession: async () => false,
+  copySession: async () => undefined,
+  ensureDefaultWorkspace: async () => true,
+} as unknown as CodePuppyProjectsApi
+
+const disposers: Array<() => void> = []
+afterEach(() => {
+  while (disposers.length) disposers.pop()!()
+  document.body.innerHTML = ""
+  resetMain()
+})
+
+const tick = () => new Promise((resolve) => setTimeout(resolve, 0))
+async function waitFor(assertion: () => void, deadlineMs = 4_000) {
+  let failure: unknown
+  for (const deadline = Date.now() + deadlineMs; Date.now() < deadline; ) {
+    try {
+      assertion()
+      return
+    } catch (error) {
+      failure = error
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+  }
+  throw failure
+}
+const text = (node: Element | null | undefined) => node?.textContent?.replace(/\s+/g, " ").trim() ?? ""
+const click = (node: Element | null | undefined) => {
+  node?.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" }))
+  node?.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, button: 0, pointerType: "mouse" }))
+  ;(node as HTMLElement | null | undefined)?.click()
+}
+
+/** 生产 index.tsx 的窗口(只取会话页要用的那几件:外壳、顶栏「⋯」、对话叶、工作区终端)。 */
+function SessionWindow(props: { onNavigate: (navigate: (href: string) => void) => void }) {
+  const sync = useServerSync()
+  const location = router.useLocation()
+  props.onNavigate(router.useNavigate())
+  const sessionId = solid.createMemo(() => {
+    const match = /\/session\/([^/?]+)/.exec(location.pathname)
+    return match ? decodeURIComponent(match[1]!) : undefined
+  })
+  const directory = () => {
+    const id = sessionId()
+    return id ? sync.session.directoryOf(id) : undefined
+  }
+  const sessionRef = solid.createMemo(() => {
+    const id = sessionId()
+    const dir = directory()
+    return id && dir ? { directory: dir, sessionID: id } : undefined
+  })
+  return AppShell({
+    projects,
+    server: () => undefined,
+    directory,
+    activeSessionId: sessionId,
+    chatTitle: () => "整理架构说明",
+    mac: true,
+    railApi: { login() {}, logout() {}, openLink() {}, checkUpdates() {}, installUpdate() {}, subscribeUpdater: () => () => {} },
+    sessionMenu: () =>
+      solidWeb.Show({
+        get when() {
+          return sessionRef()
+        },
+        keyed: true,
+        children: (ref: { directory: string; sessionID: string }) => SessionInfo({ session: ref, triggerLabel: "会话统计与导出" }),
+      }),
+    chat: () =>
+      WorkspaceTerminal({
+        workspace: directory,
+        get children() {
+          return CodePuppySessionWorkspace({ projects })
+        },
+      }),
+    onOpenSession: () => {},
+    onNewChat: () => {},
+    onOpenProject: () => {},
+  })
+}
+
+async function mountShell(scene = defaultScene()) {
+  const engine = engineFixture.fakeEngine(sceneRoutes(scene))
+  const server = createEngineServer({
+    defaultServer: "sidecar" as never,
+    servers: () => [engineFixture.SIDECAR],
+    client: { fetch: engine.fetch },
+    openLink: () => {},
+  })
+  const buckets = new Map<string, ReturnType<typeof engineFixture.memoryStorage>>()
+  const storage = (name = "default.dat") => buckets.get(name) ?? (buckets.set(name, engineFixture.memoryStorage()), buckets.get(name)!)
+  const platform = {
+    os: "macos" as const,
+    version: "0.0.0-test",
+    openLink: () => {},
+    restart: async () => {},
+    notify: async () => {},
+    storage,
+    fetch: engine.fetch,
+    checkUpdate: async () => ({ updateAvailable: false }),
+    installUpdate: async () => {},
+    webviewZoom: () => 1,
+  }
+  let navigate: (href: string) => void = () => {}
+  const history = router.createMemoryHistory()
+  history.set({ value: hrefFor.session("sidecar", SESSION) })
+  const host = document.createElement("div")
+  document.body.append(host)
+  const dispose = solidWeb.render(
+    () =>
+      RootShell({
+        platform: platform as never,
+        mac: true,
+        defaultThemeId: CODEPUPPY_THEME_ID,
+        themes: [CODEPUPPY_THEME],
+        engine: server,
+        onMenuCommand: () => () => {},
+        get children() {
+          return ShellRoutes({
+            router: ((routerProps: Record<string, unknown>) => router.MemoryRouter({ ...routerProps, history } as never)) as never,
+            render: () => SessionWindow({ onNavigate: (next) => (navigate = next) }),
+          })
+        },
+      }) as never,
+    host,
+  )
+  disposers.push(() => {
+    dispose()
+    server.dispose()
+  })
+  return { host, engine, history, navigate: (href: string) => navigate(href), path: () => history.get() }
+}
+
+const workspace = (host: HTMLElement) => host.querySelector("[data-codepuppy-session-dock]")
+
+describe("停靠区挂在会话页的输入框上方(真外壳 + 假引擎)", () => {
+  test("排队的后续输入、跑着的子助手卡、MCP 表单都在 dock 里,dock 里有输入框", async () => {
+    const { host } = await mountShell()
+    await waitFor(() => expect(workspace(host)).not.toBeNull())
+    const dock = () => workspace(host)!
+    await waitFor(() => expect(dock().querySelector('section[aria-label="排队的输入"]')).not.toBeNull())
+    expect(text(dock().querySelector('section[aria-label="排队的输入"]'))).toContain("之后再跑一遍测试")
+    await waitFor(() => expect(dock().querySelector('[aria-label="子助手:检查依赖"]')).not.toBeNull())
+    await waitFor(() => expect(text(dock())).toContain("需要访问令牌"))
+    // SchemaForm:表单字段与「由『docs』发起」页脚都在同一张卡里。
+    const form = dock().querySelector("form")
+    expect(form, "MCP 提问应渲染成表单").not.toBeNull()
+    expect(text(form)).toContain("令牌")
+    expect(text(dock())).toContain("由「docs」发起")
+  })
+
+  test("排队栏「移除」做完立刻重读收件箱,不等下一条引擎事件", async () => {
+    const { host } = await mountShell()
+    await waitFor(() => expect(workspace(host)?.querySelector('section[aria-label="排队的输入"]')).toBeTruthy())
+    click(workspace(host)!.querySelector('section[aria-label="排队的输入"] [aria-label="移除"]'))
+    await waitFor(() => expect(workspace(host)!.querySelector('section[aria-label="排队的输入"]')).toBeNull())
+  })
+})
+
+describe("输入框区的上下文圆环与顶栏「⋯」", () => {
+  test("圆环按本会话读 main 的上下文用量;顶栏「⋯」给统计,导出 Markdown / JSON 都交给 main", async () => {
+    const { host } = await mountShell()
+    await waitFor(() => expect(host.querySelector(".cp-context__trigger")).not.toBeNull())
+    const ring = host.querySelector(".cp-context__trigger")!
+    expect(workspace(host)!.contains(ring), "圆环应挂在会话页输入框区").toBe(true)
+    expect(ring.getAttribute("aria-label")).toBe("上下文 33%")
+    expect(main.breakdownReads.at(-1)).toEqual({ directory: DIRECTORY, sessionID: SESSION })
+
+    const menu = host.querySelector('[aria-label="会话统计与导出"]')
+    expect(menu, "顶栏应有会话「⋯」").not.toBeNull()
+    expect(workspace(host)!.contains(menu)).toBe(false)
+    click(menu)
+    await waitFor(() => expect(text(document.querySelector(".cp-session-info"))).toContain("你的提问"))
+    const info = document.querySelector(".cp-session-info")!
+    expect(text(info)).toContain("工具调用11")
+    const button = (label: string) => [...info.querySelectorAll("button")].find((node) => text(node) === label)
+    click(button("导出 Markdown"))
+    await waitFor(() => expect(main.exports).toHaveLength(1))
+    click(button("导出 JSON"))
+    await waitFor(() => expect(main.exports).toHaveLength(2))
+    expect(main.exports).toEqual([
+      { directory: DIRECTORY, sessionID: SESSION, format: "markdown" },
+      { directory: DIRECTORY, sessionID: SESSION, format: "json" },
+    ])
+  })
+})
+
+describe("右栏页签的角标与运行点", () => {
+  // ADR-058 / SPEC §3.1:右栏默认收起,用户点顶栏右栏开关或可预览项才展开;角标与运行点长在展开后的页签上。
+  beforeEach(() => setRightPanelOpen(true))
+  afterEach(() => setRightPanelOpen(false))
+  const tab = (host: HTMLElement, label: string) => [...host.querySelectorAll(".pv-rail-root .ui-tab")].find((node) => text(node).startsWith(label))
+  test("审查 = 本回合改动的文件数,终端 = 工作区开着终端时亮点", async () => {
+    // 没有排队输入:排着的那条会被当成最新的用户消息,本回合改动挂不到它上面(见 test.ts 头注的观察)。
+    const scene = defaultScene()
+    scene.inbox = []
+    const { host } = await mountShell(scene)
+    await waitFor(() => expect(tab(host, "审查")?.querySelector(".ui-badge.count")).toBeTruthy())
+    expect(text(tab(host, "审查")!.querySelector(".ui-badge.count"))).toBe("2")
+    await waitFor(() => expect(tab(host, "终端")?.querySelector('[aria-label="运行中"]')).toBeTruthy())
+  })
+
+  test("反例:没改文件、没开终端 ⇒ 两个都不画", async () => {
+    const scene = defaultScene()
+    scene.ptys = []
+    scene.diffs = []
+    const { host, engine } = await mountShell(scene)
+    await waitFor(() => expect(engine.calls.some((call) => call.path === `/api/session/${SESSION}/diff`)).toBe(true))
+    for (let round = 0; round < 10; round++) await tick()
+    expect(tab(host, "审查")!.querySelector(".ui-badge.count")).toBeNull()
+    await waitFor(() => expect(engine.calls.some((call) => call.path === "/api/pty")).toBe(true))
+    expect(tab(host, "终端")!.querySelector('[aria-label="运行中"]')).toBeNull()
+  })
+})
+
+describe("离开本机插件会话先等 SessionEnd 回执", () => {
+  test("导航被拦在会话上,main 回执落下后才去首页", async () => {
+    const shell = await mountShell()
+    await waitFor(() => expect(main.viewed).toContain(SESSION))
+    shell.navigate(hrefFor.home())
+    await waitFor(() => expect(main.leaves).toHaveLength(1))
+    expect(main.leaves[0]).toEqual({ sessionId: SESSION, action: "leave", reason: "clear" })
+    for (let round = 0; round < 10; round++) await tick()
+    expect(shell.path(), "回执前不离开").toBe(hrefFor.session("sidecar", SESSION))
+    expect(workspace(shell.host), "回执前会话页还在").not.toBeNull()
+    main.releaseLeave()
+    await waitFor(() => expect(shell.path()).toBe(hrefFor.home()))
+    expect(main.leaves).toHaveLength(1)
+  })
+})

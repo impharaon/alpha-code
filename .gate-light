@@ -44,12 +44,9 @@ scripts/old-name-exceptions.tsv
 !.github/**/*.md
 !.opencode/**/*.md
 !docs/**/*.md
-!frontend/**/*.md
 !packages/app/**/*.md
 !packages/cli/**/*.md
 !packages/client/**/*.md
-!packages/codepuppy-app/**/*.md
-!packages/codepuppy-ui/**/*.md
 !packages/core/**/*.md
 !packages/ext/**/*.md
 !packages/plugin/**/*.md

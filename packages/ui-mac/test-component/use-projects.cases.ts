@@ -15,7 +15,7 @@ import { transformAsync } from "@babel/core"
 import presetTypescript from "@babel/preset-typescript"
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import presetSolid from "babel-preset-solid"
-import type { ModelV2Info } from "@opencode-ai/sdk/v2/client"
+import type { ModelInfo as ModelV2Info } from "../src/shared/engine-types"
 import type { JSX } from "solid-js"
 import type { SidecarGenerationState, AccountSummary, AuthState } from "../src/preload/types"
 import type { EffectiveCatalog, ProviderKeyStatus } from "../src/shared/codepuppy-model-types"
@@ -55,7 +55,7 @@ Bun.plugin({
   },
 })
 
-const command = { options: [], trigger: () => {} } as unknown as CodePuppyComposerRuntimeProps["command"]
+const command = { options: () => [], trigger: () => {} } as unknown as CodePuppyComposerRuntimeProps["command"]
 mock.module("../src/renderer/codepuppy-ui/providers", () => ({ useCommand: () => command }))
 
 // —— preload 桥 stub:subscribe 捕获 runtime-recovery 的内部回调,getState 提供「现值」 ——
@@ -142,156 +142,89 @@ installPreloadStub(
   },
 )
 
-// —— 引擎 stub:/global/health 按开关回答;#692 用例按需启用完整 project/session/SSE 路由 ——
+// —— 引擎:真原生客户端经 `fakeEngine` 的 `fetch` 打到内存里的 2.x 路由(每条用例一台新的,事件流随用例丢弃)——
+// 健康探测 = `GET /api/info`(按开关回答并计数);会话 / 项目 / 发送 / 命令 / 档位与模型 / 目录就绪 marker 都是 2.x 形状。
 let healthReachable = false
 let healthProbes = 0
-let sidebarScenario = false
-let experimentalPageRequests = 0
-const projectSessionDirectories: string[] = []
-let globalEventController: ReadableStreamDefaultController<Uint8Array> | undefined
-const encoder = new TextEncoder()
-/** #1560:首发发送用例 —— 记下 session.command / promptAsync 真正发给引擎的请求体。 */
-let sendScenario = false
-const sendBodies: Array<{ path: string; body: Record<string, unknown> }> = []
-
-const jsonResponse = (body: unknown, headers?: Record<string, string>) =>
-  new Response(JSON.stringify(body), {
-    status: 200,
-    headers: { "content-type": "application/json", ...headers },
-  })
-
-/** REQ-236 AC3:首页斜杠命令场景 —— `/command` 登记一条 review,`/session/:id/command` 记下真请求体。 */
-let commandScenario = false
-const commandBodies: Array<Record<string, unknown>> = []
-
-globalThis.fetch = ((input: unknown, init?: RequestInit) => {
-  const url = String(input instanceof URL ? input.href : ((input as { url?: string })?.url ?? input))
-  if (url.includes("/global/health")) {
+/** `GET /api/location` 被问到的目录 = 引擎为它建了实例(#692:绝不能是 `/`)。 */
+const locatedDirectories: string[] = []
+/** 不带项目 / 目录的全局会话分页请求(`first` 或游标),#692:每次都要两页取完。 */
+const globalPages: string[] = []
+/** 目录就绪 marker(#882):`GET /api/provider/<marker>` 之前 404、之后 200。 */
+let markerReady = false
+let onMarkerProbe: () => void = () => {}
+const sessionInfo = (id: string, directory: string, projectID: string, title: string, created: number) => ({
+  id, projectID, title, location: { directory }, time: { created, updated: created }, cost: 0,
+  tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+})
+const SESSIONS = Object.fromEntries(
+  [
+    sessionInfo("ses-documents", "/Users/tester/Documents", "global", "Greeting", 100),
+    sessionInfo("ses-root", "/", "global", "Must stay hidden", 95),
+    sessionInfo("ses-other-project", "/repos/elsewhere", "git-elsewhere", "Not global", 90),
+    sessionInfo("ses-desktop", "/Users/tester/Desktop", "global", "Loose notes", 80),
+    sessionInfo("ses-live", "/Users/tester/Downloads", "global", "Live loose chat", 110),
+    ...["ses-1", "ses_1573", "ses_home", "ses_elsewhere", "ses_pending_home", "ses_pending_error"].map((id) => sessionInfo(id, "/repos/alpha-code", "git-alpha", id, 1)),
+  ].map((session) => [session.id, session]),
+)
+/** 第一页恰好 200 条(满页 ⇒ 生产要翻下一页):三条 global 夹具之外用别的项目的会话填满。 */
+const firstGlobalPage = [
+  SESSIONS["ses-documents"],
+  SESSIONS["ses-root"],
+  SESSIONS["ses-other-project"],
+  ...Array.from({ length: 197 }, (_, index) => sessionInfo(`ses-filler-${index}`, `/repos/filler-${index}`, "git-filler", "filler", 50)),
+]
+const { fakeEngine, fakeEngineServer, EngineProviders, SIDECAR } = await import("./fake-engine.fixture")
+type FakeEngine = ReturnType<typeof fakeEngine>
+const engineRoutes = (): Parameters<typeof fakeEngine>[0] => [
+  ["GET", /^\/api\/info$/, () => {
     healthProbes++
-    return Promise.resolve(new Response("{}", { status: healthReachable ? 200 : 503 }))
-  }
-  if (commandScenario) {
-    const parsed = new URL(url)
-    if (parsed.pathname === "/command") return Promise.resolve(jsonResponse([{ name: "review", source: "command" }]))
-    if (/^\/session\/[^/]+\/command$/.test(parsed.pathname)) {
-      const text = input instanceof Request ? input.text() : Promise.resolve(String(init?.body ?? ""))
-      return text.then((body) => {
-        commandBodies.push(JSON.parse(body) as Record<string, unknown>)
-        return jsonResponse({ info: { id: "msg_1573" }, parts: [] })
-      })
-    }
-  }
-  if (sendScenario) {
-    const parsed = new URL(url)
-    if (parsed.pathname === "/command") return Promise.resolve(jsonResponse([{ name: "review" }]))
-    if (/^\/session\/[^/]+\/(command|prompt_async)$/.test(parsed.pathname)) {
-      return (input as Request)
-        .clone()
-        .json()
-        .then((body: Record<string, unknown>) => {
-          sendBodies.push({ path: parsed.pathname, body })
-          return parsed.pathname.endsWith("/command")
-            ? jsonResponse({ info: { id: "msg_cmd" }, parts: [] })
-            : new Response(null, { status: 204 })
-        })
-    }
-  }
-  if (sidebarScenario) {
-    const parsed = new URL(url)
-    if (parsed.pathname === "/project") {
-      return Promise.resolve(
-        jsonResponse([
-          { id: "global", name: "global", worktree: "/", sandboxes: [] },
-          { id: "git-alpha", name: "alpha-code", worktree: "/repos/alpha-code", sandboxes: [] },
-        ]),
-      )
-    }
-    if (parsed.pathname === "/session") {
-      projectSessionDirectories.push(parsed.searchParams.get("directory") ?? "")
-      return Promise.resolve(jsonResponse([]))
-    }
-    if (parsed.pathname === "/experimental/session") {
-      experimentalPageRequests++
-      const cursor = parsed.searchParams.get("cursor")
-      if (!cursor) {
-        return Promise.resolve(
-          jsonResponse(
-            [
-              {
-                id: "ses-documents",
-                title: "Greeting",
-                directory: "/Users/tester/Documents",
-                projectID: "global",
-                time: { created: 100, updated: 100 },
-                project: { id: "global", name: "global", worktree: "/" },
-              },
-              {
-                id: "ses-root",
-                title: "Must stay hidden",
-                directory: "/",
-                projectID: "global",
-                time: { created: 95, updated: 95 },
-                project: { id: "global", name: "global", worktree: "/" },
-              },
-              {
-                id: "ses-other-project",
-                title: "Not global",
-                directory: "/repos/elsewhere",
-                projectID: "git-elsewhere",
-                time: { created: 90, updated: 90 },
-                project: { id: "git-elsewhere", name: "elsewhere", worktree: "/repos/elsewhere" },
-              },
-            ],
-            { "x-next-cursor": "90" },
-          ),
-        )
-      }
-      return Promise.resolve(
-        jsonResponse([
-          {
-            id: "ses-desktop",
-            title: "Loose notes",
-            directory: "/Users/tester/Desktop",
-            projectID: "global",
-            time: { created: 80, updated: 80 },
-            project: { id: "global", name: "global", worktree: "/" },
-          },
-        ]),
-      )
-    }
-    if (parsed.pathname === "/global/event") {
-      return Promise.resolve(
-        new Response(
-          new ReadableStream<Uint8Array>({
-            start(controller) {
-              globalEventController = controller
-              controller.enqueue(encoder.encode(": connected\n\n"))
-            },
-          }),
-          { status: 200, headers: { "content-type": "text/event-stream" } },
-        ),
-      )
-    }
-  }
-  return new Promise(() => {})
-}) as typeof fetch
+    return healthReachable ? Response.json({ version: "2.2.6" }) : Response.json({ message: "starting" }, { status: 503 })
+  }],
+  ["GET", /^\/api\/project$/, () =>
+    Response.json([
+      { id: "global", canonical: "/", time: { created: 0, updated: 0 }, sandboxes: [] },
+      { id: "git-alpha", canonical: "/repos/alpha-code", vcs: "git", name: "alpha-code", time: { created: 0, updated: 0 }, sandboxes: [] },
+    ])],
+  ["GET", /^\/api\/location$/, (call) => {
+    const directory = call.query.get("location[directory]") ?? ""
+    locatedDirectories.push(directory)
+    return Response.json({ directory, project: { id: directory === "/repos/alpha-code" ? "git-alpha" : "prj_other", canonical: directory } })
+  }],
+  ["GET", /^\/api\/session$/, (call) => {
+    if (call.query.get("project") || call.query.get("directory")) return Response.json({ data: [], cursor: {} })
+    globalPages.push(call.query.get("cursor") ?? "first")
+    return call.query.get("cursor")
+      ? Response.json({ data: [SESSIONS["ses-desktop"]], cursor: {} })
+      : Response.json({ data: firstGlobalPage, cursor: { next: "page-2" } })
+  }],
+  // 「查询桥炸了」那条用例要的是「真的走到了 session.create」:引擎这边不答。
+  ["POST", /^\/api\/session$/, () => new Promise<Response>(() => {})],
+  ["GET", /^\/api\/session\/(ses[^/]*)$/, (_, m) =>
+    SESSIONS[m[1]!] ? Response.json({ data: SESSIONS[m[1]!] }) : Response.json({ message: "not found" }, { status: 404 })],
+  ["POST", /^\/api\/session\/[^/]+\/(agent|model|command)$/, () => new Response(null, { status: 204 })],
+  ["POST", /^\/api\/session\/([^/]+)\/prompt$/, (_, m) => Response.json({ data: { id: `msg_${m[1]}`, sessionID: m[1] } })],
+  ["GET", /^\/api\/command$/, () => Response.json({ data: [{ name: "review", source: "command" }] })],
+  ["GET", /^\/api\/skill$/, () => Response.json({ data: [] })],
+  ["GET", /^\/api\/provider\/([^/]+)$/, (_, m) => {
+    onMarkerProbe()
+    return markerReady ? Response.json({ data: { id: decodeURIComponent(m[1]!) } }) : Response.json({ _tag: "ProviderNotFoundError", message: "Provider not found" }, { status: 404 })
+  }],
+  ["GET", /^\/api\/model$/, () => Response.json({ data: [info("alpha", "m")] })],
+]
+let engine: FakeEngine = fakeEngine(engineRoutes())
+/** 这条用例里引擎收到的写请求(方法 + 路径 + 请求体),按到达顺序。 */
+const engineWrites = () => engine.calls.filter((call) => call.method === "POST" || call.method === "PATCH").map((call) => ({ path: call.path, body: call.body }))
+/** 推一帧 2.x 原始事件(`{ type, location?, data }`),生产的投影器把它变成自有事件帧。 */
+const pushEvent = (type: string, data: Record<string, unknown>, directory?: string) =>
+  engine.push({ type, ...(directory ? { location: { directory } } : {}), data })
 
 // #1642: production timeline binding, driven by the same public store shape as session-second-send.cases.ts.
 let pendingSessionID = "ses_pending_1642"
-const pendingData = { message: {} as Record<string, unknown[]>, part: {} as Record<string, unknown[]>, session_status: {} }
-mock.module("@opencode-ai/app", () => ({
-  useLayout: () => ({ tabs: () => ({ all: () => [], active: () => undefined }) }),
-  useServerSDK: () => () => ({ client: {} }),
-  useServerSync: () => () => ({
-    data: { provider: { all: new Map() } },
-    session: { sync: async () => {}, data: pendingData, history: { more: () => false, loading: () => false } },
-  }),
-}))
 mock.module("@solidjs/router", () => ({ useNavigate: () => () => {} }))
 mock.module("../src/renderer/codepuppy-ui/session-workspace/codepuppy-session-workspace", () => ({
   useCodePuppySessionLiveContext: () => ({ current: () => ({ identity: { serverKey: "sidecar", directory: "/repos/alpha-code", sessionID: pendingSessionID } }) }),
 }))
-mock.module("@opencode-ai/session-ui/markdown", () => ({ Markdown: () => document.createElement("div") }))
 class PendingObserver {
   observe() {}
   unobserve() {}
@@ -317,7 +250,7 @@ const { composerModel, setComposerModel, setComposerAgent, resetComposerModelPro
 const { createModelContract } = await import("../src/renderer/codepuppy-ui/model-contract")
 const { CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID } = await import("../src/shared/codepuppy-config")
 
-const serverInfo: ServerInfo = { baseUrl: "http://127.0.0.1:19099" }
+const serverInfo: ServerInfo = { baseUrl: SIDECAR.http.url, fetch: ((input, init) => engine.fetch(input, init)) as typeof fetch }
 const tick = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms))
 async function waitFor(assertion: () => void, timeoutMs = 3_000) {
   const deadline = Date.now() + timeoutMs
@@ -353,6 +286,18 @@ function mountView(view: () => JSX.Element) {
   activeDisposals.push(dispose)
   return host
 }
+/** 生产时间线读外壳的同步 store:挂在真 EngineProviders 里,同一台假引擎。 */
+function mountTimeline() {
+  const server = fakeEngineServer(engine)
+  return mountView(() =>
+    createComponent(EngineProviders, {
+      server,
+      get children() {
+        return createComponent(CodePuppySessionTimeline, {})
+      },
+    }),
+  )
+}
 const buttonByText = (host: HTMLElement, text: string) =>
   [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === text)
 
@@ -360,14 +305,11 @@ afterEach(() => {
   fallbackTimers.splice(0).forEach((timer) => clearTimeout(timer))
   activeDisposals.splice(0).forEach((dispose) => dispose())
   document.body.replaceChildren()
-  sidebarScenario = false
-  commandScenario = false
-  commandBodies.splice(0)
-  sendScenario = false
-  sendBodies.splice(0)
-  experimentalPageRequests = 0
-  projectSessionDirectories.splice(0)
-  globalEventController = undefined
+  engine = fakeEngine(engineRoutes())
+  globalPages.splice(0)
+  locatedDirectories.splice(0)
+  markerReady = false
+  onMarkerProbe = () => {}
   setComposerModel(null)
   setComposerAgent(null)
   resetComposerModelProjection()
@@ -641,13 +583,12 @@ test("REQ-126 不变量5:默认目录**查询**桥炸了不得连坐 —— 普�
   defaultDirReply = DEFAULT_WORKSPACE_DIR
 })
 
-// REQ-236 AC3(`#1573`):首页斜杠命令经**真** startChat → 真 SDK client → fetch 的请求体带档位 agent。
+// REQ-236 AC3(`#1573`):首页斜杠命令经**真** startChat → 真原生客户端 → 引擎先收到档位 agent、再收到命令。
 // 缺席时引擎以默认助手运行命令,「只读」「请求审批」被整段绕过(方案 §1.3)。会话内那一处的请求体在
 // session-second-send.cases.ts 断言;首页 composer 把档位交给 startChat 也在那里断言。
 // 变异验证:把 use-projects.ts 命令请求里的 `agent` 删掉,本用例「请求审批」「只读」两格转红。
-test("REQ-236 AC3:首页斜杠命令的 session.command 请求体 —— 全部批准不带 agent、请求审批 codepuppy-ask、只读 codepuppy-readonly", async () => {
+test("REQ-236 AC3:首页斜杠命令之前落到会话的档位 —— 全部批准不换 agent、请求审批 codepuppy-ask、只读 codepuppy-readonly", async () => {
   healthReachable = true
-  commandScenario = true
   const { api } = mountHook(0)
   bridgeCb!({ status: "recovering", generation: 1, reason: "boot" })
   await waitFor(() => expect(api.sdk()).toBeDefined())
@@ -658,7 +599,7 @@ test("REQ-236 AC3:首页斜杠命令的 session.command 请求体 —— 全部�
   Object.assign(window.api, {
     awaitInitialization: async () => ({ url: serverInfo.baseUrl }),
     networkEgress: { setTier: async (input: typeof tierInputs[number]) => {
-      expect(commandBodies).toHaveLength(0)
+      expect(engineWrites().filter((write) => write.path.endsWith("/command"))).toHaveLength(0)
       tierInputs.push(input)
       return { ok: true, value: { revision: tierInputs.length } }
     } },
@@ -667,15 +608,18 @@ test("REQ-236 AC3:首页斜杠命令的 session.command 请求体 —— 全部�
   try {
   const seen: Record<string, unknown> = {}
   for (const perm of ["allow", "ask", "readonly"] as const) {
-    commandBodies.splice(0)
+    engine.calls.splice(0)
     // existingSessionID:跳过建会话,直接走命令分支(与「重试复用孤儿会话」同一条路径)。
     const id = await api.startChat("/repos/alpha-code", "/review HEAD~1", [], { perm, existingSessionID: "ses_1573" })
     expect(id).toBe("ses_1573")
     expect(tierInputs.at(-1)).toMatchObject({ tier: perm, session: { generation: 1, sessionID: id } })
-    expect(commandBodies).toHaveLength(1)
-    expect(commandBodies[0]!["command"]).toBe("review")
-    expect(commandBodies[0]!["arguments"]).toBe("HEAD~1")
-    seen[perm] = "agent" in commandBodies[0]! ? commandBodies[0]!["agent"] : "<absent>"
+    // 2.x:档位先落到会话(`POST /agent`),再发命令;两条都在同一次 startChat 里、命令在后。
+    const writes = engineWrites()
+    const commands = writes.filter((write) => write.path === `/api/session/${id}/command`)
+    expect(commands).toEqual([{ path: `/api/session/${id}/command`, body: { name: "review", text: "HEAD~1" } }])
+    const agent = writes.findIndex((write) => write.path === `/api/session/${id}/agent`)
+    if (agent >= 0) expect(agent).toBeLessThan(writes.indexOf(commands[0]!))
+    seen[perm] = agent >= 0 ? writes[agent]!.body.agent : "<absent>"
   }
   expect(seen).toEqual({ allow: "<absent>", ask: "codepuppy-ask", readonly: "codepuppy-readonly" })
   } finally {
@@ -687,18 +631,20 @@ test("REQ-236 AC3:首页斜杠命令的 session.command 请求体 —— 全部�
 })
 
 test("#692 非 Git 会话冷加载与 SSE 新建都进入真实目录项目,且从不实例化或显示根目录", async () => {
-  sidebarScenario = true
   const { api } = mountHook(60_000)
 
-  // runtime-recovery 会向新订阅者回放上一条 ready;等待真实 project.list + 两页全局索引完成。
+  // runtime-recovery 会向新订阅者回放上一条 ready;等待真实 project.list + 两页全局会话索引完成。
   await waitFor(() => {
     const global = api.store.projects.find((project) => project.id === "global")
     expect(global?.loaded).toBe(true)
     expect(global?.sessions.map((session) => session.id).sort()).toEqual(["ses-desktop", "ses-documents"])
   })
-  expect(experimentalPageRequests).toBe(2)
-  expect(projectSessionDirectories).toEqual(["/repos/alpha-code"])
-  expect(projectSessionDirectories).not.toContain("/")
+  // 流连上(server.connected)会再拉一次:每一次都从第一页翻到第二页,一页都不少。
+  expect(globalPages.length).toBeGreaterThanOrEqual(2)
+  expect(globalPages.filter((page) => page === "first").length).toBe(globalPages.filter((page) => page === "page-2").length)
+  expect(new Set(globalPages)).toEqual(new Set(["first", "page-2"]))
+  expect([...new Set(locatedDirectories)]).toEqual(["/repos/alpha-code"])
+  expect(locatedDirectories).not.toContain("/")
 
   // 生产 display transform 按真实目录拆成侧栏项目,内部 "/" 会话不留下「全局」残桶。
   let groups = projectSidebarGroups(api.store.projects)
@@ -707,28 +653,9 @@ test("#692 非 Git 会话冷加载与 SSE 新建都进入真实目录项目,且�
   expect(groups.map((project) => project.worktree)).not.toContain("/")
   expect(groups.find((project) => project.worktree === "/Users/tester/Documents")?.sessions[0]?.title).toBe("Greeting")
 
-  // 新会话不等 reload:global SSE 事件按 projectID 命中内部哨兵,立刻生成真实目录分组。
-  await waitFor(() => expect(globalEventController).toBeDefined())
-  globalEventController!.enqueue(
-    encoder.encode(
-      `data: ${JSON.stringify({
-        directory: "/Users/tester/Downloads",
-        project: "global",
-        payload: {
-          type: "session.created",
-          properties: {
-            info: {
-              id: "ses-live",
-              title: "Live loose chat",
-              directory: "/Users/tester/Downloads",
-              projectID: "global",
-              time: { created: 110, updated: 110 },
-            },
-          },
-        },
-      })}\n\n`,
-    ),
-  )
+  // 新会话不等 reload:2.x 事件流的 session.created 经投影器取回会话,按 projectID 命中内部哨兵,立刻生成真实目录分组。
+  await waitFor(() => expect(engine.connections()).toBeGreaterThan(0))
+  pushEvent("session.created", { sessionID: "ses-live" }, "/Users/tester/Downloads")
   await waitFor(() => {
     groups = projectSidebarGroups(api.store.projects)
     expect(groups.find((project) => project.worktree === "/Users/tester/Downloads")?.sessions[0]?.id).toBe("ses-live")
@@ -738,30 +665,25 @@ test("#692 非 Git 会话冷加载与 SSE 新建都进入真实目录项目,且�
 test("#882 global 事件流把 catalog.updated 按 directory 派发给就绪屏障(接线层,不是等价链)", async () => {
   // 没有这一条,use-projects 里那个 case 可以被整段删掉而全仓仍然全绿 —— model-contract 的
   // 单测只驱动 notifyCatalogUpdated,证明不了「引擎真发的那条事件走到了这个函数」。
-  sidebarScenario = true
   const { api } = mountHook(60_000)
   await waitFor(() => expect(api.sdk()).toBeDefined())
-  await waitFor(() => expect(globalEventController).toBeDefined())
+  await waitFor(() => expect(engine.connections()).toBeGreaterThan(0))
 
   const woken: string[] = []
   const unsubscribe = subscribeCatalogUpdated("/repos/alpha-code", () => woken.push("/repos/alpha-code"))
   const unsubscribeOther = subscribeCatalogUpdated("/repos/elsewhere", () => woken.push("/repos/elsewhere"))
 
-  const emit = (frame: Record<string, unknown>) =>
-    globalEventController!.enqueue(encoder.encode(`data: ${JSON.stringify(frame)}\n\n`))
-
   // 控制组:同一条流上的**别的**事件类型不得唤醒任何人(否则这个 case 只是「流是通的」)。
-  emit({ directory: "/repos/alpha-code", project: "git-alpha", payload: { type: "server.heartbeat", properties: {} } })
+  pushEvent("server.heartbeat", {}, "/repos/alpha-code")
   await tick(20)
   expect(woken).toEqual([])
 
-  // 真事实:引擎每次 CatalogV2.finalize 都发这条,envelope 带 directory(实跑记录见
-  // docs/architecture/2026-08-10-catalog-readiness-signals.md)。
-  emit({ directory: "/repos/alpha-code", project: "git-alpha", payload: { type: "catalog.updated", properties: {} } })
+  // 2.x 的目录变化是 agent / command / skill.updated(带 location),投影器把它们合成 catalog.updated。
+  pushEvent("skill.updated", {}, "/repos/alpha-code")
   await waitFor(() => expect(woken).toEqual(["/repos/alpha-code"]))
 
   // 按 directory 分派:另一个目录的提交只唤醒那个目录的等待者。
-  emit({ directory: "/repos/elsewhere", project: "git-elsewhere", payload: { type: "catalog.updated", properties: {} } })
+  pushEvent("command.updated", {}, "/repos/elsewhere")
   await waitFor(() => expect(woken).toEqual(["/repos/alpha-code", "/repos/elsewhere"]))
 
   unsubscribe()
@@ -776,40 +698,26 @@ test("#882 global 事件流把 catalog.updated 按 directory 派发给就绪屏�
   // 第二次探针看到的 tick 数是 0;事件比兜底慢(或整条链被删)⇒ 兜底先赢,读到 ≥1,当场红。
   let fallbackTicks = 0
   const ticksAtProbe: number[] = []
-  let markerReady = false
-  const contract = createModelContract(
-    () =>
-      ({
-        v2: {
-          provider: {
-            get: async () => {
-              ticksAtProbe.push(fallbackTicks)
-              return markerReady
-                ? { data: { data: { id: CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID } } }
-                : { error: { message: "Provider not found" }, response: { status: 404 } }
-            },
-          },
-          model: { list: async () => ({ data: { data: [info("alpha", "m")] } }) },
-        },
-      }) as never,
-    {
-      wait: (delayMs: number) =>
-        new Promise<void>((resolve) => {
-          const timer = setTimeout(() => {
-            fallbackTicks++
-            resolve()
-          }, delayMs)
-          fallbackTimers.push(timer)
-        }),
-    },
-  )
+  onMarkerProbe = () => ticksAtProbe.push(fallbackTicks)
+  const { createEngineClient } = await import("../src/renderer/services/engine-client")
+  const client = createEngineClient(SIDECAR, { fetch: engine.fetch })
+  const contract = createModelContract(() => client, {
+    wait: (delayMs: number) =>
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          fallbackTicks++
+          resolve()
+        }, delayMs)
+        fallbackTimers.push(timer)
+      }),
+  })
 
   const listing = contract.list("/repos/alpha-code")
   await waitFor(() => expect(ticksAtProbe.length).toBe(1))
   expect(ticksAtProbe).toEqual([0])
 
   markerReady = true
-  emit({ directory: "/repos/alpha-code", project: "git-alpha", payload: { type: "catalog.updated", properties: {} } })
+  pushEvent("agent.updated", {}, "/repos/alpha-code")
   await waitFor(() => expect(ticksAtProbe.length).toBe(2))
   // 判据:第二次探针是**事件**推动的 —— 它发生时一个兜底 tick 都还没烧掉。
   expect(ticksAtProbe[1]).toBe(0)
@@ -817,30 +725,28 @@ test("#882 global 事件流把 catalog.updated 按 directory 派发给就绪屏�
 })
 
 test("#1739 ③ global 事件流上一轮对话结束(session.idle)取一次账户现值,别的事件不取", async () => {
-  sidebarScenario = true
   const { api } = mountHook(60_000)
   await waitFor(() => expect(api.sdk()).toBeDefined())
-  await waitFor(() => expect(globalEventController).toBeDefined())
-  const emit = (frame: Record<string, unknown>) =>
-    globalEventController!.enqueue(encoder.encode(`data: ${JSON.stringify(frame)}\n\n`))
+  await waitFor(() => expect(engine.connections()).toBeGreaterThan(0))
 
   // 控制组:同一条流上的别的事件不取(否则这条只是「流是通的」)。
   const before = accountReads
-  emit({ directory: "/repos/alpha-code", project: "git-alpha", payload: { type: "server.heartbeat", properties: {} } })
+  pushEvent("server.heartbeat", {}, "/repos/alpha-code")
   await tick(20)
   expect(accountReads).toBe(before)
 
-  emit({ directory: "/repos/alpha-code", project: "git-alpha", payload: { type: "session.idle", properties: { sessionID: "ses-1" } } })
+  // 2.x 回合以 execution.succeeded 收尾,投影器据此合成 session.idle。
+  pushEvent("session.execution.succeeded", { sessionID: "ses-1" }, "/repos/alpha-code")
   await waitFor(() => expect(accountReads).toBe(before + 1))
 })
 
-test("#1560 首发:显式选择的模型随首条消息与斜杠命令发出(含档位),未显式时两条都不带", async () => {
-  sendScenario = true
+test("#1560 首发:显式选择的模型随首条消息与斜杠命令落到会话(含档位),未显式时两条都不带", async () => {
   const { api } = mountHook(60_000)
   await waitFor(() => expect(api.sdk()).toBeDefined())
   const chosen = { providerID: "deepseek-byok", id: "deepseek-v4-flash", variant: "高" }
   // existingSessionID:只验投递那一段(建会话不在本票范围),不触发 session.create / 侧栏刷新。
   const opts = { existingSessionID: "ses_home", model: chosen }
+  engine.calls.splice(0)
 
   expect(await api.startChat("/repos/alpha-code", "你好", undefined, opts)).toBe("ses_home")
   expect(await api.startChat("/repos/alpha-code", "/review 默认", undefined, opts)).toBe("ses_home")
@@ -849,30 +755,17 @@ test("#1560 首发:显式选择的模型随首条消息与斜杠命令发出(含
     "ses_home",
   )
 
-  expect(sendBodies.map((entry) => entry.path)).toEqual([
-    "/session/ses_home/prompt_async",
-    "/session/ses_home/command",
-    "/session/ses_home/prompt_async",
-    "/session/ses_home/command",
+  // 2.x:模型先落到会话(`POST /model`),再投递。未显式时建会话用的默认模型不外溢到投递 —— 一次 `/model` 都没有;
+  // 显式时首条消息与斜杠命令之前各落一次,带档位。
+  const pinned = { path: "/api/session/ses_home/model", body: { model: { providerID: "deepseek-byok", id: "deepseek-v4-flash", variant: "高" } } }
+  expect(engineWrites()).toEqual([
+    { path: "/api/session/ses_home/prompt", body: { text: "你好" } },
+    { path: "/api/session/ses_home/command", body: { name: "review", text: "默认" } },
+    pinned,
+    { path: "/api/session/ses_home/prompt", body: { text: "你好" } },
+    pinned,
+    { path: "/api/session/ses_home/command", body: { name: "review", text: "显式" } },
   ])
-  const [defaultPrompt, defaultCommand, explicitPrompt, explicitCommand] = sendBodies.map((entry) => entry.body)
-  // 未显式:建会话用的默认模型不外溢到投递请求 —— agent / 命令推荐照旧作默认。
-  for (const body of [defaultPrompt!, defaultCommand!]) {
-    expect("model" in body).toBe(false)
-    expect("variant" in body).toBe(false)
-  }
-  expect(defaultCommand).toMatchObject({ command: "review", arguments: "默认" })
-  expect(explicitPrompt).toMatchObject({
-    model: { providerID: "deepseek-byok", modelID: "deepseek-v4-flash" },
-    variant: "高",
-    parts: [{ type: "text", text: "你好" }],
-  })
-  expect(explicitCommand).toMatchObject({
-    command: "review",
-    arguments: "显式",
-    model: "deepseek-byok/deepseek-v4-flash",
-    variant: "高",
-  })
 })
 
 // PNG bytes reused from attachment-cards.cases.ts; SSE envelope follows the existing #882 fixture.
@@ -883,17 +776,14 @@ const pendingImage = {
   url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
 }
 test("#1642 AC1 首页 startChat 返回并跳转前已有临时文字图片,纯文字不临时显示", async () => {
-  sendScenario = true
   pendingSessionID = "ses_pending_home"
-  pendingData.message[pendingSessionID] = []
   const { api } = mountHook(60_000)
   await waitFor(() => expect(api.sdk()).toBeDefined())
   expect(await api.startChat("/repos/alpha-code", "只发文字", [], { existingSessionID: pendingSessionID })).toBe(
     pendingSessionID,
   )
-  const host = mountView(() => solid.createComponent(CodePuppySessionTimeline, {}) as HTMLElement)
-  await tick()
-  expect(host.querySelector("[data-codepuppy-timeline-empty]")).not.toBeNull()
+  const host = mountTimeline()
+  await waitFor(() => expect(host.querySelector("[data-codepuppy-timeline-empty]")).not.toBeNull())
   expect(
     await api.startChat("/repos/alpha-code", "首页图片", [pendingImage], { existingSessionID: pendingSessionID }),
   ).toBe(pendingSessionID)
@@ -902,28 +792,20 @@ test("#1642 AC1 首页 startChat 返回并跳转前已有临时文字图片,纯�
   expect(host.querySelector(".a-tl-attachments img")?.getAttribute("src")).toBe(pendingImage.url)
   expect(host.querySelector("[data-codepuppy-timeline-empty]")).toBeNull()
   expect(host.querySelector("[data-codepuppy-timeline-row=process]")).toBeNull()
-  expect(pendingData.message[pendingSessionID]).toEqual([])
   failImageSends(pendingSessionID)
 })
 
 test("#1642 AC3 session.error 按会话撤销且只提示一次,sidecar 换代清空其余临时消息", async () => {
-  sendScenario = true
-  sidebarScenario = true
   pendingSessionID = "ses_pending_error"
-  pendingData.message[pendingSessionID] = []
   const { api } = mountHook(60_000)
   await waitFor(() => expect(api.sdk()).toBeDefined())
-  await waitFor(() => expect(globalEventController).toBeDefined())
-  const host = mountView(() => solid.createComponent(CodePuppySessionTimeline, {}) as HTMLElement)
+  await waitFor(() => expect(engine.connections()).toBeGreaterThan(0))
+  const host = mountTimeline()
   mountView(() => solid.createComponent(ToastViewport, {}) as HTMLElement)
   document.querySelectorAll<HTMLButtonElement>(".a-toast-x").forEach((button) => button.click())
   await api.startChat("/repos/alpha-code", "会失败的图片", [pendingImage], { existingSessionID: pendingSessionID })
-  const emit = (sessionID: string) =>
-    globalEventController!.enqueue(
-      encoder.encode(
-        `data: ${JSON.stringify({ directory: "/repos/alpha-code", payload: { type: "session.error", properties: { sessionID, error: { name: "UnknownError", data: { message: "hook failed" } } } } })}\n\n`,
-      ),
-    )
+  // 2.x 回合失败是 execution.failed,投影器据此合成 session.error。
+  const emit = (sessionID: string) => pushEvent("session.execution.failed", { sessionID, error: { message: "hook failed" } }, "/repos/alpha-code")
   emit("ses_elsewhere")
   await tick()
   expect(host.querySelectorAll(".a-tl-user")).toHaveLength(1)

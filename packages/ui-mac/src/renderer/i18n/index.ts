@@ -17,23 +17,9 @@ import { dict as desktopAr } from "./ar"
 import { dict as desktopNo } from "./no"
 import { dict as desktopBr } from "./br"
 import { dict as desktopBs } from "./bs"
+import { DESKTOP_NATIVE_ENGLISH } from "../../shared/desktop-menu-contract"
+import { DESKTOP_NATIVE_TRANSLATIONS as native } from "../../shared/desktop-native-translations"
 
-import { dict as appEn } from "../../../../codepuppy-app/src/i18n/en"
-import { dict as appZh } from "../../../../codepuppy-app/src/i18n/zh"
-import { dict as appZht } from "../../../../codepuppy-app/src/i18n/zht"
-import { dict as appKo } from "../../../../codepuppy-app/src/i18n/ko"
-import { dict as appDe } from "../../../../codepuppy-app/src/i18n/de"
-import { dict as appEs } from "../../../../codepuppy-app/src/i18n/es"
-import { dict as appFr } from "../../../../codepuppy-app/src/i18n/fr"
-import { dict as appDa } from "../../../../codepuppy-app/src/i18n/da"
-import { dict as appJa } from "../../../../codepuppy-app/src/i18n/ja"
-import { dict as appPl } from "../../../../codepuppy-app/src/i18n/pl"
-import { dict as appRu } from "../../../../codepuppy-app/src/i18n/ru"
-import { dict as appUk } from "../../../../codepuppy-app/src/i18n/uk"
-import { dict as appAr } from "../../../../codepuppy-app/src/i18n/ar"
-import { dict as appNo } from "../../../../codepuppy-app/src/i18n/no"
-import { dict as appBr } from "../../../../codepuppy-app/src/i18n/br"
-import { dict as appBs } from "../../../../codepuppy-app/src/i18n/bs"
 
 export type Locale =
   | "en"
@@ -53,9 +39,8 @@ export type Locale =
   | "br"
   | "bs"
 
-type RawDictionary = typeof appEn & typeof desktopEn
-// Values widened to `string` (same as upstream packages/desktop): since pin e11dbd020 the app dict spreads
-// DESKTOP_NATIVE_ENGLISH, and its literal-typed entries collide with ui-mac's own desktop.* copies.
+type RawDictionary = typeof DESKTOP_NATIVE_ENGLISH & typeof desktopEn
+// Values widened to `string`: DESKTOP_NATIVE_ENGLISH's literal-typed entries collide with the dictionaries' own copies.
 type Dictionary = Record<keyof i18n.Flatten<RawDictionary>, string>
 
 const LOCALES: readonly Locale[] = [
@@ -152,25 +137,25 @@ function pickLocale(value: unknown): Locale | null {
   return parseLocale(record.locale)
 }
 
-const base = i18n.flatten({ ...appEn, ...desktopEn })
+const base = i18n.flatten({ ...DESKTOP_NATIVE_ENGLISH, ...desktopEn })
 
 function build(locale: Locale): Dictionary {
   if (locale === "en") return base
-  if (locale === "zh") return { ...base, ...i18n.flatten(appZh), ...i18n.flatten(desktopZh) }
-  if (locale === "zht") return { ...base, ...i18n.flatten(appZht), ...i18n.flatten(desktopZht) }
-  if (locale === "de") return { ...base, ...i18n.flatten(appDe), ...i18n.flatten(desktopDe) }
-  if (locale === "es") return { ...base, ...i18n.flatten(appEs), ...i18n.flatten(desktopEs) }
-  if (locale === "fr") return { ...base, ...i18n.flatten(appFr), ...i18n.flatten(desktopFr) }
-  if (locale === "da") return { ...base, ...i18n.flatten(appDa), ...i18n.flatten(desktopDa) }
-  if (locale === "ja") return { ...base, ...i18n.flatten(appJa), ...i18n.flatten(desktopJa) }
-  if (locale === "pl") return { ...base, ...i18n.flatten(appPl), ...i18n.flatten(desktopPl) }
-  if (locale === "ru") return { ...base, ...i18n.flatten(appRu), ...i18n.flatten(desktopRu) }
-  if (locale === "uk") return { ...base, ...i18n.flatten(appUk), ...i18n.flatten(desktopUk) }
-  if (locale === "ar") return { ...base, ...i18n.flatten(appAr), ...i18n.flatten(desktopAr) }
-  if (locale === "no") return { ...base, ...i18n.flatten(appNo), ...i18n.flatten(desktopNo) }
-  if (locale === "br") return { ...base, ...i18n.flatten(appBr), ...i18n.flatten(desktopBr) }
-  if (locale === "bs") return { ...base, ...i18n.flatten(appBs), ...i18n.flatten(desktopBs) }
-  return { ...base, ...i18n.flatten(appKo), ...i18n.flatten(desktopKo) }
+  if (locale === "zh") return { ...base, ...native.zh, ...i18n.flatten(desktopZh) }
+  if (locale === "zht") return { ...base, ...native.zht, ...i18n.flatten(desktopZht) }
+  if (locale === "de") return { ...base, ...native.de, ...i18n.flatten(desktopDe) }
+  if (locale === "es") return { ...base, ...native.es, ...i18n.flatten(desktopEs) }
+  if (locale === "fr") return { ...base, ...native.fr, ...i18n.flatten(desktopFr) }
+  if (locale === "da") return { ...base, ...native.da, ...i18n.flatten(desktopDa) }
+  if (locale === "ja") return { ...base, ...native.ja, ...i18n.flatten(desktopJa) }
+  if (locale === "pl") return { ...base, ...native.pl, ...i18n.flatten(desktopPl) }
+  if (locale === "ru") return { ...base, ...native.ru, ...i18n.flatten(desktopRu) }
+  if (locale === "uk") return { ...base, ...native.uk, ...i18n.flatten(desktopUk) }
+  if (locale === "ar") return { ...base, ...native.ar, ...i18n.flatten(desktopAr) }
+  if (locale === "no") return { ...base, ...native.no, ...i18n.flatten(desktopNo) }
+  if (locale === "br") return { ...base, ...native.br, ...i18n.flatten(desktopBr) }
+  if (locale === "bs") return { ...base, ...native.bs, ...i18n.flatten(desktopBs) }
+  return { ...base, ...native.ko, ...i18n.flatten(desktopKo) }
 }
 
 const state = {

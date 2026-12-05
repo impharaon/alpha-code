@@ -1,15 +1,6 @@
 import { timelineAttachmentsOf } from "./timeline-attachments"
 import { describe, expect, test } from "bun:test"
-import type {
-  AssistantMessage,
-  FilePart,
-  Message,
-  Part,
-  ReasoningPart,
-  TextPart,
-  ToolPart,
-  UserMessage,
-} from "@opencode-ai/sdk/v2/client"
+import type { AssistantMessage, FilePart, Message, Part, ReasoningPart, TextPart, ToolPart, UserMessage } from "../../../shared/engine-types"
 import {
   artifactLinksOf,
   boundedText,

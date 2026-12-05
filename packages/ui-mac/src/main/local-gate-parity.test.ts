@@ -41,9 +41,6 @@ const DOCS_GATES_LIB = readFileSync(resolve(REPO_ROOT, "scripts/docs-gates.sh"),
 /** `#889`:north-star 守卫本体 —— CI 与本地跑的是同一份字节。 */
 const NORTH_STAR_GUARD = "scripts/north-star-guard.sh"
 const GUARD_SCRIPT = readFileSync(resolve(REPO_ROOT, NORTH_STAR_GUARD), "utf8")
-/** `#1247`:north-star 把 packages/{app,ui} 让给了这道门 —— 两处的覆盖面必须是同一条线。 */
-const ROUNDTRIP_GUARD = "scripts/assert-frontend-patch-roundtrip.sh"
-const ROUNDTRIP_GUARD_SCRIPT = readFileSync(resolve(REPO_ROOT, ROUNDTRIP_GUARD), "utf8")
 const REQUIRED_CONTEXTS_FILE = readFileSync(resolve(REPO_ROOT, ".github/required-contexts.txt"), "utf8")
 /** 本地门(`gate`)签在被推送提交上的 commit status 名 —— 分支保护要求的就是它;仓内只有 runbook 这句话。 */
 const CI_RUNBOOK = readFileSync(resolve(REPO_ROOT, "docs/runbooks/ci.md"), "utf8")
@@ -332,26 +329,6 @@ describe("#777 本地门与 codepuppy-ci 的对照表", () => {
     expect(bashArrayItems(GUARD_SCRIPT, "UPSTREAM_EXCLUDES")).toContain(":(exclude)packages/core/src/environment/environment.ts")
     for (const file of ["plugin/supervisor.ts", "plugin/module.ts", "plugin.ts"]) expect(bashArrayItems(GUARD_SCRIPT, "UPSTREAM_EXCLUDES")).toContain(":(exclude)packages/core/src/" + file)
     expect(bashArrayItems(GUARD_SCRIPT, "UPSTREAM_EXCLUDES").length, "守卫脚本里的 ADR-033 收编白名单没解析到").toBeGreaterThanOrEqual(3)
-  })
-
-  // ── `#1247` / ADR-044 / `#1668`:两道门的边界必须是同一条线 ─────────────────────────
-  // `#1668` 起冻结前端落在 `packages/codepuppy-{app,ui}`:north-star 把它们当 Code Puppy 自有包整包豁免,
-  // 它们的投影判据是 ADR-034 的 roundtrip 门(tree sha 逐字节)。有人从自有清单里删掉一个落点,
-  // 每次合法的冻结前端改动都会被 north-star 判成破北极星 ⇒ 恒红门 ⇒ `--no-verify`;有人给 roundtrip 门
-  // 加了落点而没进自有清单,同样恒红。这一条把「roundtrip 门的每个落点都在自有清单里」变成断言。
-  // 诚实边界:它钉的是**两行配置互相一致**,钉不住「roundtrip 门真的覆盖了那两棵树」——
-  // 后者的行为判据在 packages/ui-mac/src/main/frontend-patch-roundtrip.test.ts。
-  test("#1668:assert-frontend-patch-roundtrip.sh 的每个落点都在 north-star 的自有包清单里", () => {
-    const owned = /^CODEPUPPY_OWNED_PACKAGES="([^"]+)"/m.exec(GUARD_SCRIPT)?.[1].trim().split(/\s+/)
-    expect(owned, "守卫脚本里没解析到 CODEPUPPY_OWNED_PACKAGES —— 本条会空对空地绿").toBeDefined()
-    const roundtrip = /^PACKAGES="([^"]+)"/m.exec(ROUNDTRIP_GUARD_SCRIPT)?.[1].trim().split(/\s+/)
-    expect(roundtrip, `${ROUNDTRIP_GUARD} 里没解析到 PACKAGES —— 本条会空对空地绿`).toBeDefined()
-    const landings = roundtrip!.map((pair) => pair.split(":")[1]?.replace(/^packages\//, ""))
-    expect(landings.length, "解析退化成空清单").toBeGreaterThanOrEqual(2)
-    for (const landing of landings) {
-      expect(landing, `${ROUNDTRIP_GUARD} 的 PACKAGES 不再是「补丁路径:落点」对`).toBeTruthy()
-      expect(owned, `roundtrip 落点 packages/${landing} 不在 north-star 的自有包清单里 —— 改它会被判成破北极星`).toContain(landing!)
-    }
   })
 
   // ── `#889`:比较基准只有一个家 ────────────────────────────────────────────────

@@ -65,7 +65,7 @@ const forcedDenied = new Set<string>()
 const { currentConfigFenceRoots, spawnLocalServer } = await import("./server")
 const { registerIpcHandlers } = await import("./ipc")
 const { bootFenceWorkspaceTruth, writeWorkspaceTruth, readWorkspaceTruthOrThrow } = await import("./process-fence-workspaces")
-const { GLOBAL_RENDERER_STORE, TABS_INFO_KEY } = await import("./tabs-preclean")
+const { GLOBAL_RENDERER_STORE, TABS_INFO_KEY } = await import("./process-fence-profile")
 const { creditDanglingSweepForSpawn, resetDanglingSweepLatchForTests } = await import("./dangling-sweep-latch")
 
 const model = scriptedModel()

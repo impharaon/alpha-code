@@ -1,8 +1,8 @@
 import { writeLayerFile } from "./layer-file"
 import { normalizeEngineConfigDocument, checkEngineConfigDocument, configureMainEngineStorage } from "../../test-component/codepuppy-bootstrap-fixture"
-import sample from "../engine-adapter/fixtures/permission-asked.json"
-import { toV1PermissionRequest } from "../engine-adapter/opencode2/v1-shapes"
-import { permissionV1Fingerprint } from "../../../codepuppy-app/src/context/permission-v1-adapter"
+import sample from "../../test-fixtures/engine-samples/permission-asked.json"
+import { toPermissionRequest } from "../shared/engine-types"
+import { requestFingerprint } from "../shared/permission-fingerprint"
 import { createDirectoryWriteApproval } from "./directory-write-approval"
 // Same production handlers, truth tracker and spawnLocalServer listener. Only Electron UI, profile planning
 // and worker readiness are substituted; real kernel containment is checked in process-fence-extension.cases.ts.
@@ -15,6 +15,8 @@ import type { FenceRevisionCommand } from "../shared/execution-wire"
 import type { WorkspaceWriteProbeCommand } from "./workspace-write-probe"
 
 mock.module("virtual:opencode-server", () => ({ normalizeEngineConfigDocument, checkEngineConfigDocument }))
+// The sampled JSON widens the source tag to string; it is the tool source.
+const folderRequest = () => toPermissionRequest({ ...sample.frame.data, source: { ...sample.frame.data.source, type: "tool" }, action: "external_directory", resources: [join(run,"B/*")], save: [join(run,"B/*")], metadata: { directoryAccess: { access: "write", targets: [{ absolute: join(run,"B/a"), directory: join(run,"B") }] } } })
 const handlers = new Map<string, (...args: unknown[]) => unknown>()
 const events = new EventEmitter()
 const logs: string[] = []
@@ -112,8 +114,7 @@ beforeEach(async () => {
   await spawnGeneration()
   registerIpcHandlers({ isAppRenderer: (id: number) => id === 1, directoryWrites: createDirectoryWriteApproval({
     eligibility: { homeDir: join(run, "home"), appStateRoot: join(run, "state"), configFenceRoots: () => [], realpath: realpathSync.native, isDirectory: () => true }, tracker, sidecar: () => listener,
-    // The sampled JSON widens the source tag to string; it is the tool source.
-    current: async () => toV1PermissionRequest({ ...sample.frame.data, source: { ...sample.frame.data.source, type: "tool" }, action: "external_directory", resources: [join(run,"B/*")], save: [join(run,"B/*")], metadata: { directoryAccess: { access: "write", targets: [{ absolute: join(run,"B/a"), directory: join(run,"B") }] } } }),
+    current: async () => folderRequest(),
   }), fenceWorkspaces: tracker, probeWorkspaceWrite: probe, grantWorkspaceWrite: async (input: Parameters<typeof tracker.grantWrite>[0]) => { await tracker.grantWrite(input, listener) },
     updater: { subscribe: () => () => {} },
   } as unknown as Parameters<typeof registerIpcHandlers>[0])
@@ -376,7 +377,7 @@ test("grant request book timeout is failed; no live sidecar is failed rather tha
 test("directory approval IPC accepts only the presenting app frame and never turns description or sidecar messages into a grant", async () => {
   const frame = {}, sender = Object.assign(new EventEmitter(), { id: 1, mainFrame: frame })
   const event = { sender, senderFrame: frame }
-  const input = { server: "sidecar", sessionID: sample.frame.data.sessionID, requestID: sample.frame.data.id, requestFingerprint: permissionV1Fingerprint(sample.frame.data.id), targets: [{ absolute: join(run, "B/a"), directory: join(run, "B") }] }
+  const input = { server: "sidecar", sessionID: sample.frame.data.sessionID, requestID: sample.frame.data.id, requestFingerprint: await requestFingerprint(folderRequest()), targets: [{ absolute: join(run, "B/a"), directory: join(run, "B") }] }
   const description = await handlers.get("directory-access-describe")!(event, input) as { snapshotID: string }
   expect(plans).toHaveLength(0)
   expect(tracker.userOpened.has("sidecar", join(run,"B"))).toBe(false)

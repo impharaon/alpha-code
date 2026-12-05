@@ -10,8 +10,3 @@
 @media (prefers-reduced-motion: reduce) {
   .a-mcp-task__fill[data-indeterminate] { animation: none; transition: none; }
 }
-.a-mcp-rail { display: flex; flex-direction: column; height: 100%; }
-.a-mcp-rail__top { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--a-border-faint); background: var(--a-bg-chrome); }
-.a-mcp-rail__title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.a-mcp-rail__notice { display: flex; align-items: center; gap: 8px; padding: 6px 12px; background: var(--a-bg-muted); }
-.a-mcp-rail__host { flex: 1; min-height: 0; }

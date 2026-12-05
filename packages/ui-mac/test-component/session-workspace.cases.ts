@@ -30,8 +30,6 @@ Bun.plugin({
 const runtime = await import("../src/renderer/codepuppy-ui/session-workspace/session-workspace-test-runtime")
 const rightPanel = await import("../src/renderer/codepuppy-ui/session-workspace/right-panel-state")
 const terminalPanelModule = await import("../src/renderer/codepuppy-ui/session-rail/terminal/terminal-rail-panel")
-const { SessionElicitationCard } = await import("../src/renderer/codepuppy-ui/session-workspace/session-elicitation-card")
-import type { ElicitationField, McpElicitationReply } from "../src/engine-adapter/contract/elicitation"
 const disposers: Array<() => void> = []
 
 beforeEach(() => {
@@ -75,6 +73,25 @@ const railTabs = (host: HTMLElement) =>
     kind: tab.getAttribute("data-codepuppy-session-rail-tab"),
     label: tab.textContent,
   }))
+
+// ADR-058 决定 1:会话右栏是 features/preview 的 SessionRightRail —— 三个常驻页签「审查 | 文件 | 终端」(设计系统 Tabs,
+// Kobalte 页签条)+ 唯一动态「预览」;没有「产物」页签。首页右栏仍是只有文件与终端的旧页签条(railTabs)。
+const sessionTab = (host: HTMLElement, kind: string) => host.querySelector<HTMLButtonElement>(`.pv-rail-root .ui-tab[data-key='${kind}']`)!
+const sessionTabs = (host: HTMLElement) =>
+  [...host.querySelectorAll<HTMLElement>(".pv-rail-root .ui-tab")].map((tab) => {
+    // 页签名之外还可能挂着运行点 / 角标(它们自带读屏文字),名称只取页签自己的文字。
+    const name = tab.cloneNode(true) as HTMLElement
+    name.querySelectorAll(".ui-status, .ui-badge").forEach((node) => node.remove())
+    return { kind: tab.getAttribute("data-key"), label: name.textContent }
+  })
+const selected = (tab: HTMLElement) => tab.getAttribute("aria-selected") === "true"
+/** Kobalte 的页签在指针按下时切换(与真实点击同一顺序)。 */
+function press(element: HTMLElement) {
+  element.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }))
+  element.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0 }))
+  element.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }))
+  element.click()
+}
 
 function mountQuestion() {
   const host = document.createElement("div")
@@ -165,15 +182,15 @@ describe("REQ-125 session workspace real Solid mount", () => {
   })
 
   // desktop-ui-refresh BR-05 / AC-02(右栏部分):首页右栏只有文件与终端,对话里四页齐全。
-  test("conversation rail has all four pages in order: 审查 / 文件 / 终端 / 产物", async () => {
+  test("conversation rail has the three resident pages in order: 审查 / 文件 / 终端 (no 产物 page)", async () => {
     const host = mount()
     await flush()
-    expect(railTabs(host)).toEqual([
+    expect(sessionTabs(host)).toEqual([
       { kind: "review", label: "审查" },
       { kind: "files", label: "文件" },
       { kind: "terminal", label: "终端" },
-      { kind: "artifacts", label: "产物" },
     ])
+    expect(host.querySelector(".pv-rail-root .ui-tab[data-key='artifacts']")).toBeNull()
   })
 
   test("home rail (workspace panel) has exactly 文件 / 终端, even when review and artifacts renderers exist", async () => {
@@ -220,7 +237,7 @@ describe("REQ-125 session workspace real Solid mount", () => {
   test("the terminal focus handoff also follows a toggle that did not come from the rail itself", async () => {
     const host = mount()
     await flush()
-    host.querySelector<HTMLButtonElement>("[data-codepuppy-session-rail-tab='terminal']")!.click()
+    press(sessionTab(host, "terminal"))
     await flush()
     expect(runtime.terminalChannelCalls).toEqual(["requestFocus:pty_1"])
     rightPanel.setRightPanelOpen(false)
@@ -293,60 +310,65 @@ describe("REQ-125 session workspace real Solid mount", () => {
     expect(host.querySelector("[data-codepuppy-session-workspace-topbar]")!.textContent).not.toContain("α")
   })
 
-  test("tabs fail closed while a lane has not landed its renderer; terminal has a built-in fallback", async () => {
+  test("resident tabs never dead-end while a lane has not landed its renderer: files is built in, terminal falls back", async () => {
     const host = mountPartial({ review: () => "review-only" })
     await flush()
-
-    const tab = (kind: string) => host.querySelector<HTMLButtonElement>(`[data-codepuppy-session-rail-tab='${kind}']`)!
-    expect(tab("review").disabled).toBe(false)
-    expect(tab("files").disabled).toBe(true)
-    expect(tab("artifacts").disabled).toBe(true)
-    // Terminal is never a dead tab: the shell carries the built-in C550 panel as fallback.
-    expect(tab("terminal").disabled).toBe(false)
+    expect(sessionTabs(host).map((tab) => tab.kind)).toEqual(["review", "files", "terminal"])
+    for (const kind of ["review", "files", "terminal"]) expect(sessionTab(host, kind).disabled).toBe(false)
     const topbarButtons = host.querySelectorAll<HTMLButtonElement>(".a-swk-panel-button")
     expect(topbarButtons[0]!.disabled).toBe(false)
 
-    tab("artifacts").click()
+    // 文件页签是右栏自带的(目录树 + 本次产出),不等某条车道接上渲染器。
+    press(sessionTab(host, "files"))
     await flush()
-    expect(host.querySelector("[data-codepuppy-session-rail-host]")?.getAttribute("data-codepuppy-session-rail-panel")).toBe(
-      "review",
-    )
+    expect(host.querySelector(".pv-rail-root")!.getAttribute("data-rail-tab")).toBe("files")
+    expect(selected(sessionTab(host, "files"))).toBe(true)
 
-    tab("terminal").click()
+    // Terminal is never a dead tab: the shell carries the built-in C550 panel as fallback.
+    press(sessionTab(host, "terminal"))
     await flush()
-    const terminalHost = host.querySelector("[data-codepuppy-session-rail-panel-host='terminal']")
-    expect(terminalHost).not.toBeNull()
-    expect(terminalHost!.querySelector("[data-codepuppy-terminal-panel]")).not.toBeNull()
+    expect(host.querySelector(".pv-rail-root")!.getAttribute("data-rail-tab")).toBe("terminal")
+    expect(host.querySelector(".pv-rail-root [data-codepuppy-terminal-panel]")).not.toBeNull()
   })
 
   test("review badge and terminal dot follow the rail meta channels, fail-closed by default", async () => {
     const host = mount()
     await flush()
-    const reviewTab = host.querySelector<HTMLButtonElement>("[data-codepuppy-session-rail-tab='review']")!
-    const terminalTab = host.querySelector<HTMLButtonElement>("[data-codepuppy-session-rail-tab='terminal']")!
+    const badge = () => sessionTab(host, "review").querySelector(".ui-badge.count")
+    const dot = () => sessionTab(host, "terminal").querySelector("[aria-label='运行中']")
 
-    expect(reviewTab.querySelector("[data-codepuppy-session-review-count]")).toBeNull()
-    expect(terminalTab.querySelector("[data-codepuppy-session-terminal-dot]")).toBeNull()
+    // fail-closed:没有运行信号、工作区也没开终端 ⇒ 不画点。
+    runtime.setSessionWorkspaceTerminalOpen(false)
+    await flush()
+    expect(badge()).toBeNull()
+    expect(dot()).toBeNull()
 
     runtime.setSessionWorkspaceReviewCount(3)
     runtime.setSessionWorkspaceTerminalRunning(true)
     await flush()
-    expect(reviewTab.querySelector("[data-codepuppy-session-review-count]")!.textContent).toBe("3")
-    expect(terminalTab.querySelector("[data-codepuppy-session-terminal-dot]")).not.toBeNull()
+    expect(badge()!.textContent).toBe("3")
+    expect(dot()).not.toBeNull()
 
     runtime.setSessionWorkspaceReviewCount(0)
     runtime.setSessionWorkspaceTerminalRunning(false)
     await flush()
-    expect(reviewTab.querySelector("[data-codepuppy-session-review-count]")).toBeNull()
-    expect(terminalTab.querySelector("[data-codepuppy-session-terminal-dot]")).toBeNull()
+    expect(badge()).toBeNull()
+    expect(dot()).toBeNull()
+
+    // ADR-058:运行点 = 运行信号 或 这个工作区开着终端。开着 PTY 时即使不在运行也亮,PTY 清空后熄灭。
+    runtime.setSessionWorkspaceTerminalOpen(true)
+    await flush()
+    expect(dot()).not.toBeNull()
+    runtime.setSessionWorkspaceTerminalOpen(false)
+    await flush()
+    expect(dot()).toBeNull()
   })
 
   test("terminal dot aggregates the publisher registry; concurrent panels never clobber each other", async () => {
     // No railMeta at all — the shell must fall back to the panel-published projection.
     const host = mountPartial({ review: () => "review-only" })
     await flush()
-    const dot = () =>
-      host.querySelector("[data-codepuppy-session-rail-tab='terminal'] [data-codepuppy-session-terminal-dot]")
+    const dot = () => sessionTab(host, "terminal").querySelector("[aria-label='运行中']")
     expect(dot()).toBeNull()
 
     // Two real terminal panels publish concurrently (every renderer path mounts this same
@@ -481,7 +503,7 @@ describe("REQ-125 session workspace real Solid mount", () => {
     expect(rail().style.width).toBe("500px")
 
     // Per-panel memory: the files panel keeps its own width.
-    host.querySelector<HTMLButtonElement>("[data-codepuppy-session-rail-tab='files']")!.click()
+    press(sessionTab(host, "files"))
     await flush()
     expect(rail().style.width).toBe("400px")
 
@@ -492,27 +514,28 @@ describe("REQ-125 session workspace real Solid mount", () => {
     expect(JSON.parse(localStorage.getItem("codepuppy-session-rail-widths-v1")!)).toEqual({ review: 500, files: 384 })
 
     // Back to review: remembered width is restored.
-    host.querySelector<HTMLButtonElement>("[data-codepuppy-session-rail-tab='review']")!.click()
+    press(sessionTab(host, "review"))
     await flush()
     expect(rail().style.width).toBe("500px")
   })
 
-  test("arrow keys move between enabled tabs only", async () => {
+  test("arrow keys move between the resident tabs", async () => {
     const host = mount()
     await flush()
-    const tab = (kind: string) => host.querySelector<HTMLButtonElement>(`[data-codepuppy-session-rail-tab='${kind}']`)!
+    const tab = (kind: string) => sessionTab(host, kind)
+    tab("review").focus()
 
     tab("review").dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }))
     await flush()
-    expect(tab("files").classList.contains("a-swk-rail-tab--on")).toBe(true)
+    expect(selected(tab("files"))).toBe(true)
 
     tab("files").dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true, cancelable: true }))
     await flush()
-    expect(tab("review").classList.contains("a-swk-rail-tab--on")).toBe(true)
+    expect(selected(tab("review"))).toBe(true)
 
     tab("review").dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true, cancelable: true }))
     await flush()
-    expect(tab("artifacts").classList.contains("a-swk-rail-tab--on")).toBe(true)
+    expect(selected(tab("terminal"))).toBe(true)
   })
 
   test("C21 AC2: every question group carries its own name", async () => {
@@ -587,39 +610,39 @@ describe("REQ-125 session workspace real Solid mount", () => {
   test("C21 AC2: the rail tablist roves on ←→ and keeps one Tab landing point", async () => {
     const host = mount()
     await flush()
-    const tab = (kind: string) => host.querySelector<HTMLButtonElement>(`[data-codepuppy-session-rail-tab='${kind}']`)!
+    // ADR-058:会话右栏页签条是设计系统 Tabs(Kobalte 横向 tablist)。
+    const tab = (kind: string) => sessionTab(host, kind)
     const key = (name: string, init: KeyboardEventInit = {}) =>
       new KeyboardEvent("keydown", { key: name, bubbles: true, cancelable: true, ...init })
 
-    // 页签条是横排 flex(.a-swk-rail-tabs),所以键表就是 W3C 横向 tablist 的那张:←→ + Home/End。
+    // 页签条是横排的,所以键表就是 W3C 横向 tablist 的那张:←→ + Home/End。
+    tab("review").focus()
     tab("review").dispatchEvent(key("ArrowRight"))
     await flush()
-    expect(tab("files").classList.contains("a-swk-rail-tab--on")).toBe(true)
+    expect(selected(tab("files"))).toBe(true)
     expect(document.activeElement).toBe(tab("files"))
 
     tab("files").dispatchEvent(key("ArrowLeft"))
     await flush()
-    expect(tab("review").classList.contains("a-swk-rail-tab--on")).toBe(true)
+    expect(selected(tab("review"))).toBe(true)
 
     // ↑↓ 属于纵向 tablist。横排页签条吞掉它就是把页面滚动抢走 —— 必须原样交还。
     const down = key("ArrowDown")
     tab("review").dispatchEvent(down)
     await flush()
     expect(down.defaultPrevented).toBe(false)
-    expect(tab("review").classList.contains("a-swk-rail-tab--on")).toBe(true)
+    expect(selected(tab("review"))).toBe(true)
 
     // 带修饰键的方向键归系统(Cmd+→ 导航、VoiceOver 光标是 Ctrl+Option+方向键)。
     const vo = key("ArrowRight", { ctrlKey: true, altKey: true })
     tab("review").dispatchEvent(vo)
     await flush()
     expect(vo.defaultPrevented).toBe(false)
-    expect(tab("review").classList.contains("a-swk-rail-tab--on")).toBe(true)
+    expect(selected(tab("review"))).toBe(true)
 
-    // 整条页签条在 Tab 序列里只占一个落点(禁用页签也不例外)。
-    const tabs = [...host.querySelectorAll<HTMLButtonElement>("[data-codepuppy-session-rail-tab]")]
-    const landing = tabs
-      .filter((element) => element.tabIndex === 0)
-      .map((element) => element.dataset.codepuppySessionRailTab)
+    // 整条页签条在 Tab 序列里只占一个落点。
+    const tabs = [...host.querySelectorAll<HTMLButtonElement>(".pv-rail-root .ui-tab")]
+    const landing = tabs.filter((element) => element.tabIndex === 0).map((element) => element.getAttribute("data-key"))
     expect(landing).toEqual(["review"])
     expect(tabs.filter((element) => element.tabIndex === -1)).toHaveLength(tabs.length - 1)
 
@@ -628,7 +651,7 @@ describe("REQ-125 session workspace real Solid mount", () => {
     tab("review").dispatchEvent(escape)
     await flush()
     expect(escape.defaultPrevented).toBe(false)
-    expect(tab("review").classList.contains("a-swk-rail-tab--on")).toBe(true)
+    expect(selected(tab("review"))).toBe(true)
   })
 
   // #905:一个右栏面板渲染期抛错,只能降级它自己的区域 —— composer(含未发送草稿)与时间线
@@ -658,7 +681,9 @@ describe("REQ-125 session workspace real Solid mount", () => {
     expect(topbar()).not.toBeNull()
 
     // The failed region itself shows a local reload action, scoped to that panel's host.
-    const reviewPanelHost = host.querySelector("[data-codepuppy-session-rail-panel-host='review']")!
+    // ADR-058:审查正文在右栏的审查页签面板里(Kobalte 只挂当前页签的面板)。
+    expect(selected(sessionTab(host, "review"))).toBe(true)
+    const reviewPanelHost = host.querySelector(".pv-rail-root [role='tabpanel']")!
     expect(reviewPanelHost.querySelector("[data-harness-panel='review']")).toBeNull()
     const reloadButton = reviewPanelHost.querySelector<HTMLButtonElement>(".a-boundary-btn")
     expect(reloadButton).not.toBeNull()
@@ -727,63 +752,53 @@ describe("REQ-159 #1322 workspace read-only disclosure on the topbar (AC2)", () 
 })
 
 
-describe("SessionElicitationCard", () => {
-  function mountElicitation(fields: readonly ElicitationField[], reply: (answer: McpElicitationReply) => Promise<void>, openLink = (_url: string) => {}) {
-    const host = document.createElement("div")
-    document.body.append(host)
-    disposers.push(solidWeb.render(() => solid.createComponent(SessionElicitationCard, {
-      request: { id: "form-card", sessionID: "ses_card", server: "docs", title: "Input", fields }, reply, openLink,
-    }), host))
-    return host
-  }
-
-  test.each(["accept", "decline", "cancel"] as const)("the %s button sends its exact action", async (action) => {
-    const replies: McpElicitationReply[] = []
-    const host = mountElicitation([{ key: "name", type: "string", default: "Ada" }], async answer => { replies.push(answer) })
-    const buttons = host.querySelectorAll<HTMLButtonElement>(".a-swk-question-actions button")
-    expect(buttons).toHaveLength(3)
-    buttons[["accept", "decline", "cancel"].indexOf(action)]!.click()
-    await flush()
-    expect(replies).toEqual([action === "accept" ? { action, content: { name: "Ada" } } : { action }])
-  })
-
-  test("renders field descriptions alongside titles, including boolean labels", () => {
-    const host = mountElicitation([
-      { key: "name", type: "string", title: "Your name", description: "Use your full name" },
-      { key: "consent", type: "boolean", title: "Consent", description: "Read the terms first" },
-    ], async () => {})
-    for (const text of ["Your name", "Use your full name", "Consent", "Read the terms first"]) expect(host.textContent).toContain(text)
-  })
-
-  test.each(["https://example.com/login", "http://localhost/login", "mailto:user@example.com", "javascript:alert(1)", "file:///tmp/private", "data:text/plain,private", "not a URL"])("external link guard validates %s", (url) => {
-    const opened: string[] = []
-    const host = mountElicitation([{ key: "elicitation", type: "external", url }], async () => {}, link => { opened.push(link) })
-    host.querySelector<HTMLButtonElement>(".a-swk-question-options button")!.click()
-    expect(opened).toEqual(url.startsWith("http:") || url.startsWith("https:") ? [url] : [])
-  })
-
-  test("a pending reply returns the card after 30 seconds and ignores the late result", async () => {
-    jest.useFakeTimers()
+// ADR-058 决定 1:时间线卡片里的连接器应用只在右栏唯一「预览」页签打开(进前后历史),不另盖一层侧栏;
+// 每次请求由预览页签向 main 开一次视图,卡片后续的工具数据按调用 id 找得到它。
+describe("MCP App opens in the single preview tab", () => {
+  test("a card's request opens the collapsed rail on 预览 with one main open; another session's request is ignored", async () => {
+    const viewModule = await import("../src/renderer/codepuppy-ui/mcp/mcp-app-view")
+    const api = (window as unknown as { api?: Record<string, unknown> }).api
+    const acts: Array<{ action: string }> = []
+    const owner = { directory: "/tmp/workspace", serverKey: "sidecar", sessionID: "ses_idle", toolCallID: "call_view" }
+    ;(window as unknown as { api: Record<string, unknown> }).api = {
+      ...api,
+      nativeView: { place: async () => ({ ok: true }) },
+      mcpView: {
+        subscribe: () => () => {},
+        act: async (action: { action: string }) => {
+          acts.push(action)
+          return { ok: true, viewId: "v1", view: { viewId: "v1", owner, resourceUri: "ui://reports/view", title: "销售图表", serverName: "BI", status: "open" } }
+        },
+      },
+    }
     try {
-      const pending = Promise.withResolvers<void>()
-      const replies: McpElicitationReply[] = []
-      const host = mountElicitation([{ key: "name", type: "string", default: "Ada" }], answer => { replies.push(answer); return pending.promise })
-      const buttons = host.querySelectorAll<HTMLButtonElement>(".a-swk-question-actions button")
-      buttons[0]!.click()
-      expect([...buttons].every(button => button.disabled)).toBe(true)
-      jest.advanceTimersByTime(29_999)
-      expect(host.querySelector('[role="alert"]')).toBeNull()
-      jest.advanceTimersByTime(1)
-      expect([...buttons].every(button => !button.disabled)).toBe(true)
-      expect(host.querySelector('[role="alert"]')).not.toBeNull()
-      expect(host.querySelector<HTMLInputElement>("input")!.value).toBe("Ada")
-      pending.resolve()
+      rightPanel.setRightPanelOpen(false)
+      const host = mount()
       await flush()
-      expect(host.querySelector('[role="alert"]')).not.toBeNull()
-      buttons[2]!.click()
-      expect(replies).toEqual([{ action: "accept", content: { name: "Ada" } }, { action: "cancel" }])
+      expect(host.querySelector("[data-codepuppy-session-rail-host]")).toBeNull()
+
+      viewModule.requestMcpView({ owner: { ...owner, sessionID: "ses_other" }, resourceUri: "ui://reports/view" })
+      await flush()
+      expect(host.querySelector("[data-codepuppy-session-rail-host]")).toBeNull()
+      expect(acts).toEqual([])
+
+      viewModule.requestMcpView({ owner, resourceUri: "ui://reports/view", tool: { input: { range: "1d" } } })
+      for (let i = 0; i < 5; i++) await flush()
+      expect(rightPanel.rightPanelOpen()).toBe(true)
+      expect(host.querySelector("[data-codepuppy-mcp-rail-host]")).toBeNull()
+      expect(selected(sessionTab(host, "preview"))).toBe(true)
+      expect(host.querySelector("[data-preview-source='McpAppDescriptor']")).not.toBeNull()
+      expect(acts).toEqual([{ action: "open", owner, resourceUri: "ui://reports/view", tool: { input: { range: "1d" } } } as never])
+      expect(viewModule.openedMcpView("call_view")).toBe("v1")
+
+      // 离开这段会话:预览随会话身份卸下,main 里的视图关掉,卡片不再找得到它。
+      runtime.setSessionWorkspaceSnapshot({ identity: { ...owner, sessionID: "ses_next" } as never, project: "workspace", title: "下一段", activity: "idle" })
+      for (let i = 0; i < 3; i++) await flush()
+      expect(acts.at(-1)).toEqual({ action: "close", viewId: "v1" } as never)
+      expect(viewModule.openedMcpView("call_view")).toBeUndefined()
     } finally {
-      jest.useRealTimers()
+      rightPanel.setRightPanelOpen(false)
+      ;(window as unknown as { api?: Record<string, unknown> }).api = api
     }
   })
 })

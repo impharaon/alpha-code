@@ -443,38 +443,34 @@ describe("REQ-108 files panel → viewer linkage", () => {
   })
 })
 
-describe("REQ-108 shell linkage (openFileViewer / activePanel)", () => {
-  test("openFileViewer switches to the files panel and mints an identity-bound, seq-fresh target", async () => {
+describe("REQ-108 shell linkage (openFileViewer → the rail's single preview tab)", () => {
+  // ADR-058 决定 1:时间线「打开文件」落到会话右栏唯一的「预览」页签(SessionRightRail),不再有独立的文件查看目标。
+  test("openFileViewer opens the file in the preview tab and selects it; a second file replaces it in place", async () => {
+    // 预览页签里的查看器会去读文件;这条用例只断言页签与选择,读不到即可。
+    const api = ((window as unknown as { api?: Record<string, unknown> }).api ??= {})
+    api.workspaceFile = {
+      openRead: async () => ({ ok: false, code: "not-found" }),
+      readChunk: async () => ({ ok: false, code: "not-found" }),
+      closeRead: async () => {},
+    }
     const shell = runtime.createShellCaseHarness()
     const host = mount(shell.Shell)
     await flush()
-    // rail api 在 files 面板首次渲染时被捕获(与既有 shell 用例同法)。
-    host.querySelector<HTMLButtonElement>("[data-codepuppy-session-rail-tab='files']")!.click()
-    await flush()
+    const root = () => host.querySelector(".pv-rail-root")
+    const tabs = () => [...host.querySelectorAll("[role='tab']")].map((tab) => tab.textContent?.trim() ?? "")
+    expect(root()?.getAttribute("data-rail-tab")).toBe("review")
+    expect(tabs().some((label) => label.includes("a.md"))).toBe(false)
+
     shell.rail()!.openFileViewer("docs/a.md")
     await flush()
-    expect(
-      host.querySelector("[data-codepuppy-session-rail-tab='files']")!.classList.contains("a-swk-rail-tab--on"),
-    ).toBe(true)
-    const first = shell.rail()!.fileViewerTarget()
-    expect(first?.file).toBe("docs/a.md")
-    expect(first?.identity).toEqual(shell.identity)
-    expect(shell.rail()!.activePanel()).toBe("files")
+    expect(root()?.getAttribute("data-rail-tab")).toBe("preview")
+    expect(tabs().filter((label) => label.includes("a.md"))).toHaveLength(1)
 
-    // 同文件再次请求 → 新 seq(消费端能识别为新请求)。
-    shell.rail()!.openFileViewer("docs/a.md")
+    shell.rail()!.openFileViewer("docs/b.md")
     await flush()
-    expect(shell.rail()!.fileViewerTarget()?.seq).not.toBe(first?.seq)
-
-    // I8:切会话即失效。
-    shell.setSnapshot({
-      identity: { serverKey: "sidecar", directory: "/tmp/workspace", sessionID: "ses_other" },
-      project: "workspace",
-      title: "另一个会话",
-      activity: "idle",
-    })
-    await flush()
-    expect(shell.rail()!.fileViewerTarget()).toBeUndefined()
+    expect(root()?.getAttribute("data-rail-tab")).toBe("preview")
+    expect(tabs().some((label) => label.includes("a.md"))).toBe(false)
+    expect(tabs().filter((label) => label.includes("b.md"))).toHaveLength(1)
   })
 })
 

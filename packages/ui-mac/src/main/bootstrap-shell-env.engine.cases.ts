@@ -8,7 +8,7 @@ import path from "node:path"
 import { assertEngineSandboxed, engineSandbox } from "../../test-component/engine-sandbox"
 import { codepuppyEngine, scriptedModel } from "../../test-component/codepuppy-engine"
 import { createSidecarEnv } from "./sidecar-env"
-import { toV1Messages } from "../engine-adapter/opencode2/v1-shapes"
+import { toMessages } from "../renderer/services/engine-shapes"
 
 const sandbox = engineSandbox()
 
@@ -30,7 +30,7 @@ test("随包技能的 shell 路径与 0.2.0 相同;变量只进入工具子进�
     expect(sent.status).toBe(200)
     expect((await engine.send("POST", `/api/experimental/session/${id}/wait`)).status).toBe(204)
     const stored = await engine.send("GET", `/api/session/${id}/message?order=asc&limit=200`)
-    const tool = toV1Messages(id, stored.json.data).flatMap((message) => message.parts).find((part) => part.type === "tool" && part.tool === "shell")
+    const tool = toMessages(id, stored.json.data).flatMap((message) => message.parts).find((part) => part.type === "tool" && part.tool === "shell")
     if (!tool || tool.type !== "tool" || tool.state.status !== "completed") throw new Error("真实 shell 工具没有成功完成")
     expect(tool.state.metadata?.exit).toBe(0)
     console.log(JSON.stringify({ root: expected, output: tool.state.output }))

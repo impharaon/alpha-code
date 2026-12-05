@@ -1,4 +1,5 @@
 import { desktopOS } from "../desktop-os"
+import { ContextMeter } from "../features/memory"
 import { Dialog } from "./Dialog"
 import { setSessionNetworkTier } from "./network-egress"
 // CodePuppyComposer — REQ-055/REQ-125 C7:alpha 唯一的 composer 组件(用户拍板 2026-07-07:「一个 CSS
@@ -757,8 +758,6 @@ export type ComposerSessionDockApi = {
   messagesReady?: () => boolean
   /** live 运行态(session_status typed 通道;不再轮询)。 */
   running: () => boolean
-  /** 上下文用量百分比(0-100);null = 事实不足,ring 不渲染。 */
-  contextUsage: () => number | null
   /** 当前会话是否有挂起审批(驱动占位文案与权限 chip 琥珀态)。 */
   approvalPending: () => boolean
   /** 斜杠命令发送成功后的捕获回调。 */
@@ -1182,9 +1181,12 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
      2.5s 轮询)。状态未知(dock 缺席)= false —— 不显示停止按钮(C28:不装能停)。 */
   const running = () => (props.mode === "session" && props.sessionDock?.running()) || false
   const approvalPending = () => (props.mode === "session" && props.sessionDock?.approvalPending()) || false
-  const contextUsage = createMemo(() =>
-    props.mode === "session" ? (props.sessionDock?.contextUsage() ?? null) : null,
-  )
+  /** 上下文圆环的会话(只在会话页;首页没有会话)。 */
+  const contextSession = createMemo(() => {
+    const directory = props.directory()
+    const sessionID = props.sessionID?.()
+    return props.mode === "session" && directory && sessionID ? { directory, sessionID } : undefined
+  })
   // `#1318` AC3:把「聚焦输入框」登记给会话页的焦点通道(时间线空回合行「修改后再试」消费)。
   onMount(() => {
     if (props.mode !== "session") return
@@ -1794,7 +1796,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
     const sid = props.sessionID?.()
     if (!c || !sid) return
     try {
-      await abortUserTurn(props.sessionDock?.messages?.(), () => c.session.abort({ sessionID: sid, directory: props.directory() } as any))
+      await abortUserTurn(props.sessionDock?.messages?.(), () => c.session.abort(sid))
     } catch {
       pushToast({ kind: "error", title: t("codepuppy.composer.abortFailed") })
     }
@@ -1980,31 +1982,24 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
       if (interrupted()) return
       const slash = routeSlash(body)
       if (slash) {
-        const { data: cmds } = await c.command
-          .list({ directory: dir } as any)
-          .catch(() => ({ data: undefined }) as const)
+        const cmds = await c.catalog.commands(dir).catch(() => undefined)
         if (interrupted()) return
-        const matched = Array.isArray(cmds) ? cmds.find((x: any) => x?.name === slash.name) : undefined
+        const matched = cmds?.find((x) => x.name === slash.name)
         if (matched) {
           // REQ-236 E5:命令带档位 agent(与普通发送同一张表);缺席时引擎以默认助手运行,档位被绕过。
           const tier = tierAgent(submittedPerm)
-          const { data: commanded, error } = await c.session.command({
-            sessionID: sid,
-            directory: dir,
-            command: slash.name,
-            arguments: slash.args,
-            ...(tier ? { agent: tier } : {}),
-            ...v1CommandModelFields(submittedExplicitModel),
-          } as any)
+          const commanded = await c.session
+            .command(sid, { command: slash.name, arguments: slash.args, ...(tier ? { agent: tier } : {}), ...v1CommandModelFields(submittedExplicitModel) })
+            .then((reply) => ({ reply, failed: false }), () => ({ reply: undefined, failed: true }))
           if (interrupted()) return
-          if (error) {
+          if (commanded.failed) {
             pushToast({ kind: "error", title: t("codepuppy.composer.commandFailed") })
             return
           }
           // REQ-125 C7:send 当下捕获命令来源(上游不保留);assistant messageID 用于时间线对齐。
           // E3/E4:来源只读 `/command` 响应里注册方声明的 `source`(基线 §6/T3 禁从名字反推);
           // 声明缺席/非法 → 不带 source,chip 回通用形。
-          const assistantMessageID = (commanded as { info?: { id?: string } } | undefined)?.info?.id
+          const assistantMessageID = commanded.reply?.info.id
           const slashSource = slashSourceOf(matched)
           props.sessionDock?.onSlashCommand?.({
             sessionID: sid,
@@ -2035,20 +2030,10 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
       // 随 v2 发送一起退役 —— 留着它只会在每次发送前多两次网络往返,并把「读不到会话档」
       // 变成一个新的发送拦截点。
       const undo = stageImageSend(sid, req.parts, { agent: req.agent, model: req.model })
-      const request = c.session.promptAsync({
-        sessionID: sid,
-        directory: dir,
-        parts: req.parts,
-        ...(req.agent ? { agent: req.agent } : {}),
-        ...v1PromptModelFields(submittedExplicitModel),
-      } as any)
-      const { error } = await (undo
-        ? request.catch((error: unknown) => {
-            undo()
-            throw error
-          })
-        : request)
-      if (error) {
+      const failed = await c.session
+        .promptAsync(sid, { parts: req.parts as never, ...(req.agent ? { agent: req.agent } : {}), ...v1PromptModelFields(submittedExplicitModel) })
+        .then(() => false, () => true)
+      if (failed) {
         undo?.()
         if (!interrupted()) pushToast({ kind: "error", title: t("codepuppy.composer.sendFailed") })
         return
@@ -2241,21 +2226,8 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
         <PermChip />
         <PlanChip />
         <div class="a-comp-grow" />
-        {/* 上下文用量 ring(session:sessionDock 从 typed 通道计算注入;事实不足 = null 不渲染;
-            home 无会话无用量,不渲染 —— 收养上游 DOM 节点的 takeover 机制已随 REQ-125 C7 终结) */}
-        <Show when={contextUsage() !== null}>
-          <Tooltip label={t("codepuppy.composer.contextUsage", { percent: contextUsage()! })}>
-            <span
-              class="a-comp-usage"
-              tabindex="0"
-              role="img"
-              aria-label={t("codepuppy.composer.contextUsage", { percent: contextUsage()! })}
-            >
-              <span class="a-comp-usage-ring" style={{ "--a-comp-usage-fill": `${contextUsage()}%` }} aria-hidden="true" />
-              <span class="a-comp-usage-num">{contextUsage()}%</span>
-            </span>
-          </Tooltip>
-        </Show>
+        {/* 上下文圆环 + 本次带入了什么(AC-12;features/memory 的 ContextMeter,数据来自 main 读引擎会话)。首页无会话,不渲染。 */}
+        <ContextMeter session={contextSession()} refreshKey={running()} />
         <ModelChip
           contract={modelContract}
           directory={props.directory}

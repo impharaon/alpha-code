@@ -1,6 +1,6 @@
 // Slice 2c(#1910,ADR-056 决定 2「PlatformProvider / useWslServers」):WSL 连接管理的自有跨进程契约。
 //
-// 逐字承接冻结包 `@opencode-ai/app/wsl/types`;preload 的 `wslServers` 面、main 的 WSL 管理器与 renderer 的连接选择
+// 逐字承接冻结包 `冻结 app 包/wsl/types`;preload 的 `wslServers` 面、main 的 WSL 管理器与 renderer 的连接选择
 // (`wsl/connections.ts`)读同一份,零 import。
 
 export type WslRuntimeCheck = {

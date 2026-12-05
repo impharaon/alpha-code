@@ -25,4 +25,11 @@ export const dict = {
     "CLI wurde in {{path}} installiert\n\nStarten Sie Ihr Terminal neu, um den Befehl 'opencode' zu verwenden.",
   "desktop.cli.failed.title": "Installation fehlgeschlagen",
   "desktop.cli.failed.message": "CLI konnte nicht installiert werden: {{error}}",
+  "command.palette": "Befehlspalette",
+  "common.goBack": "Zurück",
+  "common.goForward": "Vorwärts navigieren",
+  "error.dev.rootNotFound": "Wurzelelement nicht gefunden. Haben Sie vergessen, es in Ihre index.html aufzunehmen? Oder wurde das ID-Attribut falsch geschrieben?",
+  "session.error.notFound": "Diese Unterhaltung wurde nicht gefunden",
+  "session.error.notFound.description": "Sie wurde möglicherweise gelöscht.",
+  "session.error.notFound.newSession": "Zurück zu einer neuen Unterhaltung",
 }

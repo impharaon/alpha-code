@@ -1,4 +1,4 @@
-import { Icon } from "@opencode-ai/ui/icon"
+import { Icon } from "../design-system"
 import { useLocation } from "@solidjs/router"
 import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js"
 import { Portal } from "solid-js/web"
@@ -122,7 +122,7 @@ export default function SurfaceMapInspector() {
         aria-keyshortcuts="Meta+Shift+M Control+Shift+M"
         onClick={show}
       >
-        <Icon name="code-lines" size="small" />
+        <Icon name="code" size={14} />
         <span>MAP</span>
         <kbd>{navigator.userAgent.includes("Mac") ? "⌘⇧M" : "Ctrl⇧M"}</kbd>
       </button>
@@ -150,7 +150,7 @@ export default function SurfaceMapInspector() {
                 <code>{window.location.pathname}</code>
               </div>
               <button type="button" class="a-smap-close" aria-label={t("codepuppy.surfaceMap.close")} onClick={close}>
-                <Icon name="close" />
+                <Icon name="x" />
               </button>
             </header>
 
@@ -222,7 +222,7 @@ export default function SurfaceMapInspector() {
                   <div class="a-smap-filters">
                     <label class="a-smap-search">
                       <span>{t("codepuppy.sidebar.search")}</span>
-                      <div><Icon name="magnifying-glass" size="small" /><input ref={search} value={query()} onInput={(event) => setQuery(event.currentTarget.value)} placeholder={t("codepuppy.surfaceMap.searchPlaceholder")} /></div>
+                      <div><Icon name="search" size={14} /><input ref={search} value={query()} onInput={(event) => setQuery(event.currentTarget.value)} placeholder={t("codepuppy.surfaceMap.searchPlaceholder")} /></div>
                     </label>
                     <label>
                       <span>{t("codepuppy.surfaceMap.mountType")}</span>

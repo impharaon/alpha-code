@@ -1,6 +1,6 @@
 // Slice 2c(#1910,ADR-056 决定 2「main / preload / shared 跨层类型」):桌面原生菜单与原生文案的自有契约。
 //
-// 逐字承接冻结包 `@opencode-ai/app` 的 `desktop-menu.ts` 与 `i18n/desktop-native.ts` 中 main 实际消费的部分
+// 逐字承接冻结包 `冻结 app 包` 的 `desktop-menu.ts` 与 `i18n/desktop-native.ts` 中 main 实际消费的部分
 // (`DESKTOP_MENU`、`desktopMenuVisible`、菜单类型、`DESKTOP_NATIVE_ENGLISH` 与语种清单),纯数据、零 import,
 // main(`menu.ts`)、shared(`desktop-menu-policy.ts`)与 renderer 读同一份。2d 切消费方时从这里取,冻结包随 2e 删除。
 

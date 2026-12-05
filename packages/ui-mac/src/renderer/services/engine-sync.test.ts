@@ -9,6 +9,10 @@ import { errorData, toMessages } from "./engine-shapes"
 import { createEngineSync, emptyDirectory, reduceDirectory } from "../stores/engine-sync"
 import { createApprovalFeed } from "../stores/engine-permissions"
 import { createEngineServer } from "../stores/engine-server"
+import { requestFingerprint } from "../../shared/permission-fingerprint"
+import { toPermissionRequest } from "../../shared/engine-types"
+import { turnDiffsOf } from "../codepuppy-ui/session-rail/review/review-turn-diffs"
+import { SESSION_DEFAULT_AGENT_KEY } from "../../shared/permission-tier"
 
 const D = "/work/app"
 const S = "ses_1"
@@ -150,6 +154,22 @@ describe("engine sync: live projection into the directory store", () => {
     sync.dispose()
   })
 
+  test("review turn supply: at the turn boundary the 2.x diff from the turn's user message reaches the review panel's reader", async () => {
+    const { engine, sync, state, event } = await connected()
+    engine.state.messages = [user("msg_u", "edit b"), assistant("msg_a", [{ type: "text", text: "done" }])]
+    engine.state.diff = [{ file: "b.txt", status: "added", patch: "+line", additions: 1, deletions: 0 }]
+    event("session.text.ended", { assistantMessageID: "msg_a", ordinal: 0 })
+    await waitFor(() => !!state.message[S]?.length, "messages")
+    // 反向臂:回合边界之前没人去取 2.x 的逐回合 diff ⇒ 审阅面板读到空。
+    expect(turnDiffsOf(state.message[S])).toEqual([])
+    event("session.execution.succeeded", {})
+    await waitFor(() => (turnDiffsOf(state.message[S]) ?? []).length === 1, "turn diff")
+    expect(turnDiffsOf(state.message[S])).toEqual(engine.state.diff)
+    const diffCall = engine.calls.find((call) => call.path === `/api/session/${S}/diff`)
+    expect(diffCall?.query.get("from")).toBe("msg_u")
+    sync.dispose()
+  })
+
   test("a queued inbox input shows at once and is replaced by the delivered message, not duplicated", async () => {
     const { engine, sync, state, event } = await connected()
     engine.state.messages = [user("msg_u", "hi"), assistant("msg_a", [{ type: "text", text: "busy" }])]
@@ -166,6 +186,25 @@ describe("engine sync: live projection into the directory store", () => {
     engine.state.inbox = [{ id: "msg_q", type: "user", payload: { text: "queued" }, time: { created: 10 } }]
     const page = await sync.client.session.messages(S, { limit: 20 })
     expect(page.messages.map((item) => item.info.id)).toContain("msg_q")
+    sync.dispose()
+  })
+
+  test("a cancelled queued input leaves the timeline; a delivery change refreshes the page", async () => {
+    const { engine, sync, state, event } = await connected()
+    engine.state.messages = [user("msg_u", "hi"), assistant("msg_a", [{ type: "text", text: "busy" }])]
+    event("session.inbox.enqueued", { inboxID: "msg_z", item: { type: "user", payload: { text: "later" } } })
+    await waitFor(() => !!state.message[S]?.some((message) => message.id === "msg_z"), "queued bubble")
+
+    const reads = () => engine.calls.filter((call) => call.path === `/api/session/${S}/message`).length
+    const before = reads()
+    event("session.inbox.delivery.changed", { inboxID: "msg_z", delivery: "steer" })
+    await waitFor(() => reads() > before, "snapshot after delivery change")
+
+    event("session.inbox.cancelled", { inboxID: "msg_z" })
+    await waitFor(() => !state.message[S]?.some((message) => message.id === "msg_z"), "cancelled bubble removed")
+    // 撤回的那条改回输入框后重新排队:同一 id 再出现,不被「已发过」挡掉。
+    event("session.inbox.enqueued", { inboxID: "msg_z", item: { type: "user", payload: { text: "later, edited" } } })
+    await waitFor(() => (state.part.msg_z?.[0] as { text?: string } | undefined)?.text === "later, edited", "re-queued bubble")
     sync.dispose()
   })
 
@@ -248,6 +287,45 @@ describe("approvals, questions and MCP input", () => {
     sync.dispose()
   })
 
+  test("receipt ledger (ADR-033): a reject lists the same session's cascade, another session's request stays, late replied frames still count", async () => {
+    const { engine, sync } = await connected()
+    engine.state.permissions = [permission("per_a1"), permission("per_a2"), permission("per_b1", "ses_2")]
+    engine.state.onReply = (requestID) => {
+      if (requestID !== "per_a1") return
+      // 引擎按会话级联:A2 随 A1 一起被拒;它的 replied 帧晚于回复响应才到。
+      engine.state.permissions = engine.state.permissions.filter((item: any) => item.id !== "per_a2")
+      setTimeout(() => engine.push({ type: "permission.replied", data: { sessionID: S, requestID: "per_a2", reply: "reject" } }), 30)
+    }
+    await sync.directory(D).refresh()
+    const feed = createApprovalFeed({ sync, directory: D, sessionID: () => S })
+    const listed = await feed.list()
+    const a1 = listed.find((item) => item.id === "per_a1")!
+    const outcome = await feed.decide("per_a1", { decisionID: "dec_a1", decision: "reject", requestFingerprint: a1.fingerprint })
+    expect(outcome).toMatchObject({ type: "receipt", receipt: { requestID: "per_a1", decision: "reject", resolvedRequestIDs: ["per_a1", "per_a2"] } })
+    expect(engine.state.permissions.map((item: any) => item.id)).toEqual(["per_b1"])
+    sync.dispose()
+  })
+
+  test("receipt ledger (ADR-033): the fingerprint is the displayed snapshot's sha256; one over the engine's raw fields is a conflict and no reply is sent", async () => {
+    const { engine, sync } = await connected()
+    const raw = permission("per_f")
+    engine.state.permissions = [raw]
+    await sync.directory(D).refresh()
+    const feed = createApprovalFeed({ sync, directory: D, sessionID: () => S })
+    const [shown] = await feed.list()
+    expect(shown!.fingerprint).toBe(await requestFingerprint(toPermissionRequest(raw as never)))
+    let replies = 0
+    engine.state.onReply = () => replies++
+    // 反向臂:按引擎原始字段(action / resources / save / source)算的指纹不是交出的那份快照。
+    const rawFields = await requestFingerprint({ ...(raw as never), permission: raw.action, patterns: raw.resources, always: raw.save, metadata: {} })
+    expect(rawFields).not.toBe(shown!.fingerprint)
+    expect(await feed.decide("per_f", { decisionID: "dec_raw", decision: "once", requestFingerprint: rawFields })).toEqual({ type: "conflict" })
+    expect(replies).toBe(0)
+    expect(await feed.decide("per_f", { decisionID: "dec_ok", decision: "once", requestFingerprint: shown!.fingerprint })).toMatchObject({ type: "receipt" })
+    expect(replies).toBe(1)
+    sync.dispose()
+  })
+
   test("questions and MCP elicitations project from forms and reply on the right route", async () => {
     const { engine, sync, state, event } = await connected()
     const question = { id: "frm_q", sessionID: S, title: "Q", metadata: { kind: "question" }, fields: [{ title: "Pick", description: "Which?", type: "select", options: [{ label: "A" }] }] }
@@ -270,6 +348,23 @@ describe("approvals, questions and MCP input", () => {
     event("form.replied", { id: "frm_q", answer: { q0: "A" } })
     engine.push({ type: "form.cancelled", location: { directory: D }, data: { sessionID: "global", id: "frm_e" } })
     await waitFor(() => !state.question[S]?.length && !state.elicitation.global?.length, "settled forms")
+    sync.dispose()
+  })
+
+  test("MCP elicitation replies: accept carries the answer, a plain cancel carries no reason", async () => {
+    const { engine, sync, state, event } = await connected()
+    event("form.created", { form: { id: "frm_a", sessionID: S, title: "Login", metadata: { kind: "mcp-elicitation", server: "gh", message: "Sign in" }, fields: [{ key: "user", type: "string" }] } })
+    event("form.created", { form: { id: "frm_c", sessionID: S, title: "Open", metadata: { kind: "mcp-elicitation", server: "web" }, fields: [] } })
+    await waitFor(() => state.elicitation[S]?.length === 2, "two elicitations")
+    const feed = createApprovalFeed({ sync, directory: D, sessionID: () => S })
+    const [accept, cancel] = feed.elicitations()
+    expect(accept).toMatchObject({ id: "frm_a", server: "gh", message: "Sign in" })
+    await feed.replyElicitation(accept!, { action: "accept", content: { user: "me" } })
+    expect(engine.calls.at(-1)).toMatchObject({ method: "POST", path: `/api/session/${S}/form/frm_a/reply`, body: { answer: { user: "me" } } })
+    await feed.replyElicitation(cancel!, { action: "cancel" })
+    const cancelled = engine.calls.at(-1)!
+    expect(cancelled).toMatchObject({ method: "DELETE", path: `/api/session/${S}/form/frm_c` })
+    expect(cancelled.query.get("message") ?? cancelled.body?.message ?? null).toBeNull()
     sync.dispose()
   })
 })
@@ -354,4 +449,43 @@ describe("reducer and message shapes", () => {
     expect(listed.map((item) => item.info.role)).toEqual(["user", "assistant"])
     expect(listed[1]!.info).toMatchObject({ parentID: "msg_u", error: { name: "ProviderAuthError", data: { message: "no key" } } })
   })
+})
+
+// S-11(DESIGN-local-plugin-install §4.14):新默认助手(包默认、用户 default_agent)只带新会话,不强切已运行会话。ext 在会话第一条
+// 消息时把当时的默认钉进会话 metadata;这里判 renderer 的一半:不带 agent 的消息回到钉住的那个,不跟随助手列表后来的第一项。
+// 假 2.x 引擎按引擎的规则选助手(会话记着 agent 就用它),经生产的 createEngineClient → promptAsync 发消息,看每一轮由哪个助手跑。
+test("a session keeps the default it started with when a later default appears", async () => {
+  const sessions: Record<string, { agent?: string; pinned?: string }> = { ses_running: { agent: "build", pinned: "build" }, ses_led: { agent: "adlc-orchestrator", pinned: "adlc-orchestrator" } }
+  const state = { agents: ["adlc-orchestrator", "build", "plan"], turns: [] as string[] }
+  const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = new Request(input, init)
+    const path = new URL(request.url).pathname
+    if (path === "/api/agent") return Response.json({ data: state.agents.map((id) => ({ id })) })
+    const match = /^\/api\/session\/([^/]+)(\/agent|\/prompt)?$/.exec(path)
+    const session = match && sessions[match[1]!]
+    if (!match || !session) return new Response(`unexpected ${request.method} ${path}`, { status: 500 })
+    if (request.method === "GET")
+      return Response.json({ data: { ...sessionInfo(match[1]), agent: session.agent, ...(session.pinned ? { metadata: { [SESSION_DEFAULT_AGENT_KEY]: session.pinned } } : {}) } })
+    const body = (await request.json()) as { agent?: string }
+    if (match[2] === "/agent") session.agent = body.agent
+    if (match[2] !== "/prompt") return new Response(null, { status: 204 })
+    state.turns.push(session.agent ?? state.agents[0]!)
+    return Response.json({ data: { id: "msg_turn" } })
+  }) as typeof globalThis.fetch
+  const client = createEngineClient(SIDECAR, { fetch })
+  const send = async (sessionID: string, agent?: string) => {
+    await client.session.promptAsync(sessionID, { parts: [{ type: "text", text: "work" }], ...(agent ? { agent } : {}) })
+    return state.turns.at(-1)
+  }
+  expect(await send("ses_running")).toBe("build")
+  expect(await send("ses_running", "codepuppy-ask")).toBe("codepuppy-ask")
+  expect(await send("ses_running")).toBe("build")
+  expect(await send("ses_running", "plan")).toBe("plan")
+  expect(await send("ses_running")).toBe("build")
+  expect(await send("ses_led", "codepuppy-readonly")).toBe("codepuppy-readonly")
+  expect(await send("ses_led")).toBe("adlc-orchestrator")
+  // The pinned package agent left with its package: the session takes today's default instead of a missing agent.
+  state.agents = ["build", "plan"]
+  expect(await send("ses_led", "codepuppy-ask")).toBe("codepuppy-ask")
+  expect(await send("ses_led")).toBe("build")
 })

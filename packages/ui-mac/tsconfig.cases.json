@@ -8,7 +8,6 @@
     "types": ["vite/client", "node", "electron", "bun"],
     "rootDir": "../.."
   },
-  "references": [{ "path": "../codepuppy-app" }],
   "files": ["src/renderer/env.d.ts", "src/main/env.d.ts", "test-component/untyped-modules.d.ts", "../ext/src/wasm-asset.d.ts"],
   "include": ["src/**/*.cases.ts", "test-component/**/*.cases.ts", "native/*/test/**/*.ts", "packaging-gate/**/*.ts"],
   "exclude": []

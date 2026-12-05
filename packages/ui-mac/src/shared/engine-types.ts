@@ -53,7 +53,24 @@ export type SessionStatus =
   | { type: "busy" }
   | { type: "retry"; attempt: number; message: string; metadata?: { codepuppyNetLayer: string }; next: number }
 
+/** 用户消息上的模型引用(v1 形状)。输入框/模型选择器选中的是 `ModelSelection`,两者同义不同形。 */
 export type ModelRef = { providerID: string; modelID: string; variant?: string }
+
+/** 输入框与模型选择器选中的模型(2.x `/api/model` 的 id 形状)。 */
+export type ModelSelection = { id: string; providerID: string; variant?: string }
+
+/** 2.x `/api/model` 的一项:模型选择器读 `variants`、`status`、`limit.context`,输入框读 `capabilities.input`。 */
+export type ModelInfo = {
+  id: string
+  providerID: string
+  family?: string
+  name: string
+  capabilities: { tools: boolean; input: string[]; output: string[] }
+  variants: Array<{ id: string; headers: Record<string, string>; body: Record<string, unknown> }>
+  status: "alpha" | "beta" | "deprecated" | "active"
+  enabled: boolean
+  limit: { context: number; input?: number; output: number }
+} & Record<string, unknown>
 
 export type UserMessage = {
   id: string
@@ -87,6 +104,8 @@ export type AssistantMessage = {
   cost: number
   tokens: Tokens
   finish?: string
+  /** 压缩摘要回合的助手消息。 */
+  summary?: boolean
 }
 
 export type Message = UserMessage | AssistantMessage
@@ -99,7 +118,9 @@ export type FilePart = PartBase & {
   mime: string
   filename?: string
   url: string
-  source?: { type: "file"; text: { value: string; start: number; end: number }; path: string }
+  source?:
+    | { type: "file"; text: { value: string; start: number; end: number }; path: string }
+    | { type: "resource"; text: { value: string; start: number; end: number }; clientName: string; uri: string }
 }
 export type AgentPart = PartBase & { type: "agent"; name: string; source?: { value: string; start: number; end: number } }
 export type CompactionPart = PartBase & { type: "compaction"; auto: boolean }
@@ -238,6 +259,7 @@ export type McpElicitationRequest = {
   readonly fields: readonly ElicitationField[]
 }
 export type ElicitationValue = string | number | boolean | readonly string[]
+export type McpElicitationSettled = { readonly sessionID: string; readonly requestID: string }
 export type McpElicitationReply =
   | { readonly action: "accept"; readonly content: Readonly<Record<string, ElicitationValue>> }
   | { readonly action: "decline" }
@@ -287,7 +309,7 @@ export type ApprovalRequest = {
   expiresAt: null
   save?: string[]
   metadata?: Record<string, unknown>
-  source?: { type: "tool"; messageID: string; callID: string }
+  source?: ApprovalSource
 }
 
 export type ApprovalCommand = { decisionID: string; decision: PermissionDecision; requestFingerprint: string; message?: string }
@@ -303,16 +325,21 @@ export type ApprovalReceipt = {
   resolvedRequestIDs: string[]
 }
 
+/** 审批或提问来自哪次工具调用。 */
+export type ApprovalSource = { type: "tool"; messageID: string; callID: string }
+
+export type QuestionInfo = {
+  question: string
+  header: string
+  options: Array<{ label: string; description: string }>
+  multiple?: boolean
+  custom?: boolean
+}
+
 export type QuestionRequest = {
   id: string
   sessionID: string
-  questions: Array<{
-    question: string
-    header: string
-    options: Array<{ label: string; description: string }>
-    multiple?: boolean
-    custom?: boolean
-  }>
+  questions: QuestionInfo[]
   tool?: { messageID: string; callID: string }
 }
 
@@ -341,7 +368,7 @@ export type EngineEventMap = {
   "question.replied": { sessionID: string; requestID: string; answers: string[][] }
   "question.rejected": { sessionID: string; requestID: string }
   "elicitation.asked": McpElicitationRequest
-  "elicitation.settled": { sessionID: string; requestID: string }
+  "elicitation.settled": McpElicitationSettled
   "mcp.status.changed": Record<string, unknown>
   "mcp.resources.changed": Record<string, unknown>
   "file.watcher.updated": { file: string; event: "add" | "unlink" | "change" }

@@ -13,7 +13,7 @@
 
 import { createEffect, createMemo, createSignal, Show, untrack } from "solid-js"
 import { useSearchParams } from "@solidjs/router"
-import { ServerConnection, useTabs } from "@opencode-ai/app"
+import { useTabs } from "../stores/tabs"
 import { type CodePuppyProjectsApi } from "../sidebar/use-projects"
 import { CodePuppyComposer, ComposerTrayShell } from "./codepuppy-composer"
 import { createDefaultWorkspaceDir } from "./default-workspace"
@@ -60,12 +60,12 @@ export function CodePuppyNewSession(props: {
   // 里建的 draft 也要钉住;key 缺席时不猜 —— 那时 store 无 client,`startChat` 本来也发不出去。
   createEffect(() => {
     const key = props.serverKey()
-    if (!key || tabs.draft(props.draftId).server === key) return
-    tabs.updateDraft(props.draftId, { server: ServerConnection.Key.make(key) })
+    if (!key || tabs.draft(props.draftId)?.server === key) return
+    tabs.updateDraft(props.draftId, { server: key })
   })
 
   const projects = createMemo(() => visibleWorkspaces(store.projects))
-  const directory = createMemo(() => tabs.draft(props.draftId).directory)
+  const directory = createMemo(() => tabs.draft(props.draftId)?.directory)
   // 未显式选择时落默认对话目录 `~/Alpha`(ADR-025 §3,owner 2026-07-28 改判)。这里是**呈现**
   // 口径:chip 按它显示;draft 真正带哪个目录由建 draft 的入口决定(CODE-C)。
   const defaultWs = createDefaultWorkspaceDir()
@@ -83,7 +83,7 @@ export function CodePuppyNewSession(props: {
   })
   // 上游关闭 draft 不通知暂存(tabs.tsx 的 removeTab 只清 tabs/persisted draft,只读不改),
   // 所以每次读写都按「tabs 里还活着的 draft」剪一次 —— 关掉的 draft 不会永久占着内容。
-  const liveDraftIds = () => tabs.store.flatMap((tab) => (tab.type === "draft" ? [tab.draftID] : []))
+  const liveDraftIds = () => tabs.all().flatMap((tab) => (tab.type === "draft" ? [tab.draftID] : []))
 
   // 切目录 = 整叶重挂,composer 的文本/mention/附件是组件本地信号 —— 取回叶外暂存(按 draftID
   // keyed,跨目录稳定;取回即消费)。首次挂载无暂存时才用 deep link 的预填。

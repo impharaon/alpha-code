@@ -5,7 +5,6 @@ import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import solidPlugin from "vite-plugin-solid"
 import { defineConfig } from "vite"
-import { UPSTREAM_LOGO_ALIAS } from "../scripts/upstream-logo-alias.ts"
 
 const providersStub = fileURLToPath(new URL("./providers-stub.ts", import.meta.url))
 
@@ -26,6 +25,5 @@ export default defineConfig({
     },
     solidPlugin(),
   ],
-  resolve: { alias: [UPSTREAM_LOGO_ALIAS] },
   server: { port: 5199, strictPort: true, fs: { allow: [fileURLToPath(new URL("../../..", import.meta.url))] } },
 })

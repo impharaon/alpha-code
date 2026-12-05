@@ -61,3 +61,13 @@ export function toCsv(columns: ReadonlyArray<{ key: string; label: string }>, ro
 export function csvFileContent(columns: ReadonlyArray<{ key: string; label: string }>, rows: ReadonlyArray<Row>): string {
   return `﻿${toCsv(columns, rows)}`
 }
+
+/** 「导出 CSV」的默认去处:在本机存成文件(浏览器下载)。调用方没给自己的导出时用它。 */
+export function downloadCsvFile(content: string, fileName: string): void {
+  const url = URL.createObjectURL(new Blob([content], { type: "text/csv;charset=utf-8" }))
+  const anchor = document.createElement("a")
+  anchor.href = url
+  anchor.download = fileName
+  anchor.click()
+  URL.revokeObjectURL(url)
+}

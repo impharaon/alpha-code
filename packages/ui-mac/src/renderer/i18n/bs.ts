@@ -25,4 +25,11 @@ export const dict = {
     "CLI je instaliran u {{path}}\n\nRestartuj terminal da bi koristio komandu 'opencode'.",
   "desktop.cli.failed.title": "Instalacija nije uspjela",
   "desktop.cli.failed.message": "Neuspjela instalacija CLI-a: {{error}}",
+  "command.palette": "Paleta komandi",
+  "common.goBack": "Nazad",
+  "common.goForward": "Naprijed",
+  "error.dev.rootNotFound": "Korijenski element nije pronađen. Da li si zaboravio da ga dodaš u index.html? Ili je možda id atribut pogrešno napisan?",
+  "session.error.notFound": "Ovaj razgovor nije pronađen",
+  "session.error.notFound.description": "Možda je obrisan.",
+  "session.error.notFound.newSession": "Nazad na novi razgovor",
 }

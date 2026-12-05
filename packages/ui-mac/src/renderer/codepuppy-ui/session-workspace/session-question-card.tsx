@@ -1,23 +1,24 @@
 // SessionQuestionCard —— 提问卡(question typed 通道;回答绑 requestID)。
-// #1008:提交必须走 v1 `client.question.reply/reject`(#652 会话发送同一代次)。v2
-// `session.question.reply` 写的是另一份空账本,桌面点「提交回答」恒 404。
+// 提交走引擎的会话表单回复 / 取消(services/engine-approvals 的 replyQuestion / rejectQuestion)。
 //
 // 从 session-composer-dock 抽出:这一族是纯呈现,一切从 props 进来,不碰 ServerSDK/Router
 // 上下文 —— 与 files-view / terminal-rail-panel 同形制,于是能被真 Solid 挂载测试直接驱动。
 // C21 AC2 的 radiogroup 键盘契约(方向键、单一 Tab 落点、组名、单选不可取消)就靠那层测试咬住。
 
-import type { createOpencodeClient, QuestionRequest } from "../../../engine-adapter/contract/v1"
+import type { QuestionRequest } from "../../../shared/engine-types"
+import type { EngineClient } from "../../services/engine-client"
+import { rejectQuestion, replyQuestion } from "../../services/engine-approvals"
 import { createMemo, createSignal, For, Show } from "solid-js"
 import { t } from "../../i18n"
 import { rovingKey, rovingTabIndex } from "../roving-focus"
-import { questionAnswersComplete, sdkResultFailed } from "./session-dock-core"
+import { questionAnswersComplete } from "./session-dock-core"
 import type { CodePuppySessionIdentity } from "./session-workspace-core"
 
 export function SessionQuestionCard(props: {
   request: QuestionRequest
   identity: () => CodePuppySessionIdentity | undefined
   accepts: (identity: CodePuppySessionIdentity) => boolean
-  client: () => ReturnType<typeof createOpencodeClient> | undefined
+  client: () => EngineClient | undefined
 }) {
   const [selections, setSelections] = createSignal<string[][]>(props.request.questions.map(() => []))
   const [custom, setCustom] = createSignal<string[]>(props.request.questions.map(() => ""))
@@ -64,24 +65,9 @@ export function SessionQuestionCard(props: {
     if (!bound || !client || !props.accepts(bound) || props.request.sessionID !== bound.sessionID) return
     setSubmitting(true)
     setFailed(false)
-    const call =
-      kind === "reply"
-        ? client.question.reply({
-            requestID: props.request.id,
-            directory: bound.directory,
-            answers: answers() as string[][],
-          })
-        : client.question.reject({ requestID: props.request.id, directory: bound.directory })
+    const call = kind === "reply" ? replyQuestion(client.api, props.request, answers() as string[][]) : rejectQuestion(client.api, props.request)
     call.then(
-      (result) => {
-        // throwOnError:false 档位的 { error } 信封同样是失败(审计 minor:4xx 不装成功)。
-        if (sdkResultFailed(result)) {
-          setSubmitting(false)
-          setFailed(true)
-          return
-        }
-        setSubmitting(false)
-      },
+      () => setSubmitting(false),
       () => {
         setSubmitting(false)
         setFailed(true)

@@ -6,7 +6,7 @@ import type { AgentInfo, CommandInfo, FileSystemEntry, ModelDefaultOutput, Model
 import { makeEngineApi, type EngineApi } from "../../shared/engine-types"
 import type { Agent, Command, EngineInternalDirectories, FileContent, FileNode, MessageWithParts, Part, Path, Project, Provider, ProviderList, ServerConnection as Conn, Session, Todo } from "../../shared/engine-types"
 import { SESSION_DEFAULT_AGENT_KEY } from "../../shared/permission-tier"
-import { TITLE_VARIANT_ALIAS } from "../../shared/codepuppy-model-types"
+import { withoutTitleAlias } from "../../shared/codepuppy-model-types"
 import { baseID, CONTINUE_METADATA_KEY, queuedUserMessage, syntheticText, todosOf, toMessages, toPrompt, toQueued, toSession, turnAnchor, withTurnDiffs, type PromptPartInput } from "./engine-shapes"
 
 // ── 服务器连接身份 ─────────────────────────────────────────────────────────────────────────────
@@ -94,13 +94,6 @@ export async function isListedProject(api: EngineApi, project: { id: string; can
   if (!internal.defaultWorkspace.includes(project.canonical)) return true
   const roots = await api.session.list({ project: project.id as never, parentID: null, archived: false, limit: 1 })
   return roots.data.length > 0
-}
-
-/** 引擎配置给有档位的模型末尾多写的 `none`(第一档的拷贝,只为标题选档)不是用户档位,剥掉。 */
-export function withoutTitleAlias<V extends { id: string }>(variants: readonly V[]): V[] {
-  const overlay = ({ id: _id, ...rest }: V) => JSON.stringify(rest)
-  const first = variants[0]
-  return variants.filter((variant, index) => !(index > 0 && variant.id === TITLE_VARIANT_ALIAS && overlay(variant) === overlay(first!)))
 }
 
 export function toProviderList(providers: ProviderListOutput["data"], models: ModelListOutput["data"], defaultModel: ModelDefaultOutput["data"] | undefined): ProviderList {

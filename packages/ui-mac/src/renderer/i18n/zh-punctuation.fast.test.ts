@@ -5,7 +5,6 @@
 // 手段自证:内嵌坏样本必命中、干净样本与英文 / 数字上下文必不命中、扫描量有下限(0 条即假绿)。
 import { describe, expect, test } from "bun:test"
 import { dict as zh } from "./zh"
-import { dict as appZh } from "../../../../codepuppy-app/src/i18n/zh"
 import { halfWidthHits, scan, toFullWidth, VERBATIM_KEYS } from "../../../scripts/scan-zh-punctuation"
 
 /** 已整理的面(键前缀)。新面整理完就把前缀加进来,别的面还没整理,不在这里。 */
@@ -56,8 +55,8 @@ describe("已整理的面:中文旁没有半角标点", () => {
     expect(hits.map((hit) => `${hit.key}: ${hit.value}`)).toEqual([])
   })
 
-  test("找不到对话的几句(应用词典)也是全角", () => {
-    const notFound = Object.entries(appZh).filter(([key]) => key.startsWith("session.error.notFound"))
+  test("找不到对话的几句也是全角", () => {
+    const notFound = Object.entries(zh).filter(([key]) => key.startsWith("session.error.notFound"))
     expect(notFound.length).toBeGreaterThanOrEqual(3)
     expect(scan(Object.fromEntries(notFound) as Record<string, string>)).toEqual([])
   })
@@ -73,7 +72,7 @@ describe("已整理的面:没有原词", () => {
 
   test("找不到对话不写服务器名、对话编号与「标签页」", () => {
     const text = ["session.error.notFound", "session.error.notFound.description", "session.error.notFound.newSession"]
-      .map((key) => (appZh as Record<string, string>)[key])
+      .map((key) => (zh as Record<string, string>)[key])
       .join("")
     expect(text).toBe("找不到这段对话它可能已经被删除。回到新对话")
     expect(text).not.toMatch(/Local Server|ses_|标签页|服务器/)

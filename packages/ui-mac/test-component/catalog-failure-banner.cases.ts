@@ -47,7 +47,7 @@ Bun.plugin({
   },
 })
 
-// providers 转口 `@opencode-ai/app`(整棵冻结前端);本闸只用到 useContractHealth,替身即可。
+// providers 还带命令 store;本闸只用到 useContractHealth,替身即可。
 const [contractFailure, setContractFailure] = createSignal<ContractFailure | null>(null)
 mock.module("../src/renderer/codepuppy-ui/providers", () => ({ useContractHealth: () => contractFailure }))
 

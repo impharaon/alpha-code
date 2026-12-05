@@ -1,5 +1,4 @@
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
-import { createOpencodeClient } from "@opencode-ai/sdk/v2/client"
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test"
 import { fetchStub } from "../../../test-component/fetch-stub"
 import { mkdtemp, mkdir, rm } from "node:fs/promises"
@@ -15,11 +14,12 @@ import type { useExtensions } from "./use-extensions"
 import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../../test-component/engine-sandbox"
 import { buildEngineServerOptions } from "../../main/engine-server-options"
 import { engineAuthorization } from "../../main/engine-authorization"
-import { createEngineFetch } from "../../engine-adapter"
+import { createEngineClient } from "../services/engine-client"
+import { createMcpControl } from "../services/engine-mcp-signin"
 
 // `#1662` parity B6:v1 版起的是已删的 `packages/opencode/src/index.ts serve`。现在引擎是嵌进 sidecar 的那台 2.x 引擎
-// (沙箱里、本进程内、真监听端口);冻结界面的 v1 SDK 请求经生产的引擎适配器(src/engine-adapter,`engineFetch` 的同一个
-// createEngineFetch)译成 2.x 的 `/api/*` 再到引擎,口令由这里按 main 的做法补上。沙箱必须在任何引擎模块装载之前就位。
+// (沙箱里、本进程内、真监听端口);生产 hook 经原生客户端直接打 2.x 的 `/api/*`,口令由这里按 main 的做法补上。
+// 沙箱必须在任何引擎模块装载之前就位。
 const sandbox = engineSandbox()
 const PASSWORD = "cp-parity-recovery"
 
@@ -31,15 +31,13 @@ let runtime: { createRoot: typeof createRoot; useExtensions: typeof useExtension
 let engine: { url: string; close: () => Promise<void> } | undefined
 let engineUrl: string
 let projectDirectory: string
-/** 生产的引擎适配器:v1 路径 → 2.x `/api/*`;出网前补上引擎口令(生产里由 main 的 onBeforeSendHeaders 补)。 */
-const adapter = createEngineFetch({
-  isEngineOrigin: (origin) => origin === new URL(engineUrl).origin,
-  fetch: fetchStub(async (input, init) => {
-    const request = new Request(input, init)
-    request.headers.set("authorization", engineAuthorization(PASSWORD))
-    return transport(request)
-  }),
-})
+/** 出网前补上引擎口令(生产里由 main 的 onBeforeSendHeaders 补);hook 不带目录,代理按本项目补上目录头。 */
+function authed(request: Request) {
+  const next = new Request(request)
+  next.headers.set("authorization", engineAuthorization(PASSWORD))
+  if (!next.headers.has("x-opencode-directory")) next.headers.set("x-opencode-directory", encodeURIComponent(projectDirectory))
+  return transport(next)
+}
 let statusPath: string
 let captured: Record<string, { status: string }>
 const disposers: (() => void)[] = []
@@ -70,9 +68,8 @@ function recover(port: number) {
   proxies.push(Bun.serve({
     hostname: "127.0.0.1", port,
     fetch: (request) => {
-      const url = new URL(new URL(request.url).pathname, engineUrl)
-      url.searchParams.set("directory", projectDirectory)
-      return adapter(new Request(url, request))
+      const from = new URL(request.url)
+      return authed(new Request(new URL(`${from.pathname}${from.search}`, engineUrl), request))
     },
   }))
   emit("ready")
@@ -133,15 +130,13 @@ beforeAll(async () => {
     }))
     return ((await listed.json()) as { data?: Array<{ name: string }> }).data?.some((server) => server.name === "recovery-sample") === true
   })
-  // Derive the observed HTTP path from the SDK operation that the production hook uses.
-  const client = createOpencodeClient({ baseUrl: engineUrl, fetch: fetchStub(async (request) => {
-    statusPath = new URL(request instanceof Request ? request.url : String(request)).pathname
-    // The SDK client hands its fetch a Request.
-    return adapter(request as Request)
+  // Derive the observed HTTP path from the same native client operation the production hook uses.
+  const client = createEngineClient({ type: "http", http: { url: engineUrl } }, { fetch: fetchStub(async (input, init) => {
+    const request = new Request(input, init)
+    statusPath = new URL(request.url).pathname
+    return authed(request)
   }) })
-  const response = await client.mcp.status({ directory: projectDirectory }, { signal: AbortSignal.timeout(10_000) })
-  expect(response.response.ok).toBe(true)
-  captured = response.data!
+  captured = (await createMcpControl(client.api).list(projectDirectory)) as Record<string, { status: string }>
   expect(captured["recovery-sample"]).toEqual({ status: "disabled" })
 
   const entry = join(root, "runtime.ts")
@@ -159,7 +154,7 @@ beforeAll(async () => {
       rollupOptions: { output: { inlineDynamicImports: true } },
     },
   })
-  // happy-dom brings its own fetch-layer globals; the engine adapter (and Bun's fetch it calls) run on the runtime's
+  // happy-dom brings its own fetch-layer globals; the engine client (and Bun's fetch it calls) run on the runtime's
   // own Request / Headers / AbortSignal, as in the renderer's real browser. Keep those.
   const native = { Request, Response, Headers, AbortController, AbortSignal, URL, URLSearchParams, ReadableStream, Blob, FormData }
   GlobalRegistrator.register()

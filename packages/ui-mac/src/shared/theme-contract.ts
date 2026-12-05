@@ -1,7 +1,7 @@
 // Slice 2c(#1910,ADR-056 决定 2「useTheme」):桌面主题的自有契约。
 //
-// 类型逐字承接冻结包 `@opencode-ai/ui/theme/types` 中主题文件的形状(`DesktopTheme` 的 palette / seeds 两种写法),
-// `ColorScheme` 承接 `@opencode-ai/ui/theme/context`。旧包的 `resolveThemeVariant` 会展开数百个旧界面变量,而
+// 类型逐字承接冻结包 `冻结 ui 包/theme/types` 中主题文件的形状(`DesktopTheme` 的 palette / seeds 两种写法),
+// `ColorScheme` 承接 `冻结 ui 包/theme/context`。旧包的 `resolveThemeVariant` 会展开数百个旧界面变量,而
 // ADR-057 之后界面令牌唯一来源是 `design-system/tokens.css`;跨进程仍要用的只剩窗口底色(main 在页面绘制前给
 // `BrowserWindow` 设背景,`windows.ts`)。这里只解出 `background-base`,色彩算法逐字承接旧包 `theme/color.ts` 与
 // `theme/resolve.ts`,同一输入得到同一十六进制值;返回类型只含这一个键,别处想取别的旧变量会在类型上报错。零 import。

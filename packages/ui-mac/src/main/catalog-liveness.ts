@@ -203,7 +203,7 @@ export function decideCatalogLiveness(
 // 固定探 ~/Alpha(空目录、全场最快收敛)= 断言了一个更容易满足的事实 —— 票面自己的复现
 // 场景(多 tab + 大仓)下几秒 confirmed 永久解除,大仓 224s 0 模型看门狗一次都不裁决。
 // 正解:探**用户首屏实际目录**。main 侧今天就拿得到、零新增 IPC —— renderer 的 tab 状态经
-// store-set IPC 持久化在 main 自己的 electron store(opencode.global.dat,与 tabs-preclean
+// store-set IPC 持久化在 main 自己的 electron store(opencode.global.dat,与工作区围栏同一组键
 // 同一契约面):`tabs.recent`.key 指首屏 tab;draft tab 在 `tabs` 里带裸 directory;
 // session tab 的目录在 `tabs.info[key].directory`(rememberSessionInfo 随会话加载写入)。
 // 两份真实生产 store 实读验证过全部三种形状(2026-08-11,#564 R2)。
@@ -215,7 +215,7 @@ import path from "node:path"
 /** 本地 sidecar 的 ServerConnection.Key(app/src/context/server.tsx:230 Key.make("sidecar"))。 */
 export const LOCAL_SIDECAR_SERVER_KEY = "sidecar"
 
-/** store 值可能是 JSON 字符串(renderer AsyncStorage 写入形态)或裸对象 —— 与 tabs-preclean
+/** store 值可能是 JSON 字符串(renderer AsyncStorage 写入形态)或裸对象 —— 与工作区围栏同一组键
  *  的 decodeStoreValue 同容忍度;认不出返回 undefined(fail-open 到默认目录)。 */
 function parseStoreValue(raw: unknown): unknown {
   if (typeof raw === "string") {
@@ -260,8 +260,17 @@ export function resolveCatalogProbeDirectory(sources: CatalogProbeDirectorySourc
     return absoluteDirectoryOrUndefined(draft.directory)
   }
 
-  // session tabKey = `${server}\n${sessionHref(server, sessionId)}`(app/src/context/tabs.tsx)。
   if (!key.startsWith(`${LOCAL_SIDECAR_SERVER_KEY}\n`)) return undefined
+  // 现行窗口外壳(renderer/stores/tabs.tsx):会话页签 key = `${server}\n${sessionId}`,页签自带目录。
+  const tabs = parseStoreValue(sources.tabs)
+  if (Array.isArray(tabs)) {
+    const own = tabs.find(
+      (t): t is Record<string, unknown> =>
+        !!t && typeof t === "object" && (t as Record<string, unknown>).type === "session" && (t as Record<string, unknown>).server === LOCAL_SIDECAR_SERVER_KEY && `${LOCAL_SIDECAR_SERVER_KEY}\n${(t as Record<string, unknown>).sessionId}` === key,
+    )
+    if (own) return absoluteDirectoryOrUndefined(own.directory)
+  }
+  // 旧形状:session tabKey = `${server}\n${sessionHref(server, sessionId)}`,目录在 `tabs.info`。
   const info = parseStoreValue(sources.info)
   if (!info || typeof info !== "object" || Array.isArray(info)) return undefined
   const entry = (info as Record<string, unknown>)[key]

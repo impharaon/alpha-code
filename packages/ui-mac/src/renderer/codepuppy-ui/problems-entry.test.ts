@@ -4,7 +4,7 @@
 // 观察件待 owner 裁决 R4,AC-05/06 的启动行为用「窗口内失败、随后恢复 / 一直失败」的测试来源证明。
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, jest, test } from "bun:test"
-import appPlugin from "@opencode-ai/app/vite"
+import solidPlugin from "vite-plugin-solid"
 import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -12,14 +12,14 @@ import { pathToFileURL } from "node:url"
 import { build } from "vite"
 import type * as Runtime from "./toast-lifetime-test-runtime"
 import { dict as zh } from "../i18n/zh"
-import { toV1Messages } from "../../engine-adapter/opencode2/v1-shapes"
+import { toMessages } from "../services/engine-shapes"
 import { projectTimelineRows } from "./session-timeline/timeline-model"
 
 const runtimeDirectory = mkdtempSync(join(tmpdir(), "codepuppy-problems-entry-"))
 await build({
   configFile: false,
   logLevel: "silent",
-  plugins: [appPlugin.at(-1)!],
+  plugins: [solidPlugin()],
   build: {
     emptyOutDir: true,
     outDir: runtimeDirectory,
@@ -281,7 +281,7 @@ describe("#1687 startup quiet window", () => {
 
 // `#1669`:用户自己发出的那一轮失败,在 #1687 的规则下照样留在它的回合上。两条 2.x 消息页取自嵌入式引擎的真记录
 // (turn-failure.engine.cases.ts「BYOK Key 无效」与「平台凭据读不到」两例,`GET /api/session/:id/message?order=asc`,712cafff27):
-// 同一个原因(auth)、一条带助手消息、一条只有回合末的 idle。经生产适配器(toV1Messages)与时间线模型(projectTimelineRows)
+// 同一个原因(auth)、一条带助手消息、一条只有回合末的 idle。经生产投影(toMessages)与时间线模型(projectTimelineRows)
 // 投成回合错误行,挂真 TurnErrorCard。对照臂:同一句话若走弹出提示(pushToast 报错),启动静默窗口里屏幕上什么都没有。
 const BYOK_401_TURN = [{"id":"msg_1d3318250001YvQmOGb7csAAbR","time":{"created":1794544599632},"type":"agent-switched","agent":"build"},{"id":"msg_1d3318251001oKlVr1sN6teyug","time":{"created":1794544599633},"type":"model-switched","model":{"id":"deepseek-flash","providerID":"deepseek-byok"}},{"id":"msg_1d3318252001pG37Ua7bpz2iox","time":{"created":1794544599638},"text":"fake key turn","type":"user"},{"id":"msg_1d3318260001q0F4NCbblUP645","time":{"created":1794544599661,"completed":1794544599668},"type":"assistant","agent":"build","model":{"id":"deepseek-flash","providerID":"deepseek-byok","variant":"default"},"content":[],"finish":"error","error":{"type":"provider.auth","message":"Authentication Fails, Your api key: ****-key is invalid","status":401,"response":{"body":"{\"error\":{\"message\":\"Authentication Fails, Your api key: ****-key is invalid\",\"type\":\"authentication_error\",\"param\":null,\"code\":\"invalid_request_error\"}}"}}},{"id":"msg_1d3318276001407R51rZdsjdJO","time":{"created":1794544599670},"type":"idle","outcome":"failed","error":{"type":"provider.auth","message":"Authentication Fails, Your api key: ****-key is invalid","status":401,"response":{"body":"{\"error\":{\"message\":\"Authentication Fails, Your api key: ****-key is invalid\",\"type\":\"authentication_error\",\"param\":null,\"code\":\"invalid_request_error\"}}"}}}]
 const CREDENTIAL_TURN = [{"id":"msg_1d33183df001l7hbhOa1Ile6oo","time":{"created":1794544600031},"type":"agent-switched","agent":"build"},{"id":"msg_1d33183df0024nEYnP9nRuL8A8","time":{"created":1794544600031},"type":"model-switched","model":{"id":"m","providerID":"codepuppy"}},{"id":"msg_1d33183e000106V27TFXc7kDdF","time":{"created":1794544600035},"text":"credential gone","type":"user"},{"id":"msg_1d33183eb001zis0PXpYJRN964","time":{"created":1794544600043},"type":"idle","outcome":"failed","error":{"type":"provider.auth","message":"Code Puppy platform credential could not be read — the request was not sent. Retry, or sign in again."}}]
@@ -292,7 +292,7 @@ test("#1669: a turn failure from the user's own send stays on its turn card thro
   const pages: unknown[][] = [BYOK_401_TURN]
   const rows = () =>
     pages.flatMap((page, index) => {
-      const messages = toV1Messages(`ses_cp1669_${index}`, page as never)
+      const messages = toMessages(`ses_cp1669_${index}`, page as never)
       return projectTimelineRows({
         messages: messages.map((item) => item.info),
         partsOf: (id) => messages.find((item) => item.info.id === id)?.parts ?? [],
@@ -365,8 +365,10 @@ test("R6: a platform catalog refresh failure is a background problem; refresh su
 test("production wiring: index.tsx starts the quiet window at renderer boot and mounts the catalog source", () => {
   const source = readFileSync(join(import.meta.dir, "../index.tsx"), "utf8")
   expect(source).toMatch(/^beginStartupQuiet\(\)$/m)
-  const app = source.indexOf("<AppInterface")
+  // 窗口(路由里渲染的 Window)挂它;Window 之外的位置拿不到路由与引擎连接。
+  const window = source.indexOf("function Window(")
   const watcher = source.indexOf("<CatalogProblemWatcher />")
-  expect(watcher).toBeGreaterThan(app)
-  expect(watcher).toBeLessThan(source.indexOf("</AppInterface>"))
+  expect(window).toBeGreaterThan(-1)
+  expect(watcher).toBeGreaterThan(window)
+  expect(watcher).toBeLessThan(source.indexOf("function ChatMain("))
 })

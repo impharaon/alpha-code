@@ -1,10 +1,6 @@
-import {
-  ServerConnection,
-  type MaybePreloadableComponent,
-  useCommand,
-  useServerSDK,
-  useServerSync,
-} from "@opencode-ai/app"
+import { useCommand } from "../../stores/commands"
+import { useServer } from "../../stores/engine-server"
+import { useServerSync } from "../../stores/engine-sync"
 import { useLocation } from "@solidjs/router"
 import { createContext, createEffect, createMemo, createSignal, onCleanup, untrack, type ParentProps, useContext } from "solid-js"
 import { parseRoute } from "../../../shared/route-manifest"
@@ -12,9 +8,9 @@ import { t } from "../../i18n"
 import type { CodePuppyProjectsApi } from "../../sidebar/use-projects"
 import { abortUserTurn } from "./user-stopped-turns"
 import { pushToast } from "../Toast"
-import { SessionRailArtifacts } from "../session-rail/artifacts/session-rail-artifacts"
-import { localArtifactsRevision, type SessionMessageWithParts } from "../session-rail/artifacts/local-artifacts"
-import { SessionRailFiles } from "../session-rail/files/session-rail-files"
+import { createPreviewStore, pendingWorkspaceFile, takeWorkspaceFile, type PreviewSource } from "../../features/preview"
+import { setRightPanelOpen } from "./right-panel-state"
+import { TimelineRichProvider } from "../session-timeline/timeline-markdown"
 import { reviewChangeCount } from "../session-rail/review/review-core"
 import { turnDiffsOf } from "../session-rail/review/review-turn-diffs"
 import { SessionRailReviewPanel } from "../session-rail/review/review-panel"
@@ -60,18 +56,21 @@ function SessionLiveProvider(props: ParentProps<{ value: CodePuppySessionLiveCon
 
 export function CodePuppySessionWorkspace(props: { projects: CodePuppyProjectsApi }) {
   const location = useLocation()
-  const serverSDK = useServerSDK()
-  const serverSync = useServerSync()
+  const server = useServer()
+  const sync = useServerSync()
+  const client = () => sync.client
+  const sessionState = (sessionID: string) => sync.session.state(sessionID)
+  const sessionInfo = (sessionID: string) => sessionState(sessionID)?.session.find((item) => item.id === sessionID)
   // `#1588` AC3:回合错误卡「新对话」走侧栏注册的同一条「新对话」命令(唯一入口,REQ-126)。
   const command = useCommand()
   const current = createMemo(() => {
     const route = parseRoute(location.pathname, location.search)
-    const session = route.kind === "session" && route.id ? serverSync().session.data.info[route.id] : undefined
+    const session = route.kind === "session" && route.id ? sessionInfo(route.id) : undefined
     return sessionLiveSnapshotOf({
       route,
-      providerServerKey: ServerConnection.key(serverSDK().server),
+      providerServerKey: server.key,
       session,
-      status: route.kind === "session" && route.id ? serverSync().session.data.session_status[route.id] : undefined,
+      status: route.kind === "session" && route.id ? sessionState(route.id)?.session_status[route.id] : undefined,
     })
   })
   const live: CodePuppySessionLiveContext = {
@@ -90,7 +89,7 @@ export function CodePuppySessionWorkspace(props: { projects: CodePuppyProjectsAp
   createEffect(() => discardStaleEditRequest(editRequest(), current()?.identity, () => setEditRequest(undefined)))
   const canEditUserMessage = createMemo(() => {
     const identity = current()?.identity
-    const info = identity ? serverSync().session.data.info[identity.sessionID] : undefined
+    const info = identity ? sessionInfo(identity.sessionID) : undefined
     return canEditUserMessageForSession(identity, info)
   })
   // 编辑重发与附件「重新读取」共用一个预填通道;修订号由这里统一发,两种请求不会撞号而被当成同一次。
@@ -98,10 +97,10 @@ export function CodePuppySessionWorkspace(props: { projects: CodePuppyProjectsAp
   const editUserMessage = createSessionEditUserMessageHandler({
     current,
     accepts: live.accepts,
-    canEdit: (identity) => canEditUserMessageForSession(identity, serverSync().session.data.info[identity.sessionID]),
+    canEdit: (identity) => canEditUserMessageForSession(identity, sessionInfo(identity.sessionID)),
     session: () => ({
-      abort: (input) => abortUserTurn(serverSync().session.data.message[input.sessionID], () => serverSDK().client.session.abort(input)),
-      revert: (input) => serverSDK().client.session.revert(input),
+      abort: (input) => abortUserTurn(sessionState(input.sessionID)?.message[input.sessionID], () => client().session.abort(input.sessionID)),
+      revert: (input) => client().session.revert(input.sessionID, input.messageID),
     }),
     apply: (request) => setEditRequest({ ...request, revision: ++composerRequestRevision }),
     reject: (error) => {
@@ -124,29 +123,22 @@ export function CodePuppySessionWorkspace(props: { projects: CodePuppyProjectsAp
   }
   // REQ-236 `#1552` AC4:产物面板「本次对话」的后代判定沿 v1 `session.get` 的 parentID 上溯 —— 冷启动 renderer
   // 只有根会话,不能拿已加载的会话列表判。查不到(信封带 error / 抛错)= 失败,由面板按「不属于」处理。
-  const sessionParentOf = (sessionID: string) =>
-    serverSDK()
-      .client.session.get({ sessionID })
-      .then((result) => {
-        if (!result.data) throw new Error("session lookup failed")
-        return result.data.parentID ?? null
-      })
+  const sessionParentOf = (sessionID: string) => client().session.get(sessionID).then((session) => session.parentID ?? null)
   // DESIGN-local-session-artifacts §4.3:产物面板的本机产物读引擎持久化的整条会话(v1 `session.messages` 不带 limit,适配器升序拉全);
   // 同步 store(只有分页窗口)只用来触发重读 —— 写成事实的修订串变了,面板就重读全量。
-  const sessionMessagesOf = (sessionID: string) =>
-    serverSDK()
-      .client.session.messages({ sessionID })
-      .then((result) => {
-        if (!result.data) throw new Error("session messages failed")
-        return result.data as readonly SessionMessageWithParts[]
-      })
-  const localRevision = createMemo(() => {
+  // ADR-058 决定 1:右栏唯一预览;时间线正文的岛展开、[mm:ss] 跳转与右栏共用这一份。
+  const preview = createPreviewStore()
+  /** 在唯一预览位打开并展开右栏(右栏默认收起,不展开就看不到)。 */
+  const showPreview = (source: PreviewSource) => {
+    preview.open(source)
+    setRightPanelOpen(true)
+  }
+  // ⌘K 文件结果:外壳投递到本目录的文件,在预览页签打开(取走即清)。
+  createEffect(() => {
+    pendingWorkspaceFile()
     const identity = current()?.identity
-    if (!identity) return ""
-    const data = serverSync().session.data
-    return localArtifactsRevision(identity.directory, identity.sessionID, (sessionID) =>
-      (data.message[sessionID] ?? []).map((info) => ({ info, parts: data.part[info.id] ?? [] })),
-    )
+    const relPath = takeWorkspaceFile(identity?.directory)
+    if (identity && relPath) showPreview({ kind: "WorkspaceFile", workspace: { serverKey: identity.serverKey, directory: identity.directory }, relPath })
   })
   // #554:真引擎 channel(I8 三元身份铸造)。TerminalProvider 随上游 SessionProviders 包住
   // 本叶,适配器可直接消费;引擎或会话身份缺席时为 undefined,面板 fail-closed 空态。
@@ -163,16 +155,17 @@ export function CodePuppySessionWorkspace(props: { projects: CodePuppyProjectsAp
   const reviewCount = createMemo(() => {
     const identity = current()?.identity
     if (!identity) return undefined
-    return reviewChangeCount(turnDiffsOf(serverSync().session.data.message[identity.sessionID]))
+    return reviewChangeCount(turnDiffsOf(sessionState(identity.sessionID)?.message[identity.sessionID]))
   })
   // Idempotent badge-level load (same guard as the review panel's): the tab strip needs the
   // count even when the review panel has not been visited yet.
+  // 路由只带会话 id:进入会话即问引擎它在哪个目录并读消息(身份因此才解得出来)。
   createEffect(() => {
-    const identity = current()?.identity
-    if (!identity) return
-    if (!serverSync().ready) return
-    if (untrack(() => serverSync().session.data.message[identity.sessionID] !== undefined)) return
-    void serverSync().session.sync(identity.sessionID)
+    const route = parseRoute(location.pathname, location.search)
+    if (route.kind !== "session" || !route.id) return
+    const id = route.id
+    if (untrack(() => sync.session.loaded(id))) return
+    void sync.session.open(id).catch((error) => console.error("[session] open failed", id, error))
   })
   // `#1361`:把此刻解出的身份登记到壳层活会话通道。设置页「工具」节挂在 `AppInterface` 的 children 上,
   // 在 `ServerSyncProvider` **之外** —— 它读不到上面这份 session info,只能读被 worktree-filter 过滤过的
@@ -186,7 +179,16 @@ export function CodePuppySessionWorkspace(props: { projects: CodePuppyProjectsAp
       <SessionLiveProvider value={live}>
         <SessionWorkspaceShell
           live={live}
-          timeline={(rail) => (<>
+          timeline={(rail) => (<TimelineRichProvider
+            value={{
+              owner: (messageID) => {
+                const identity = current()?.identity
+                return identity ? { workspace: { serverKey: identity.serverKey, directory: identity.directory }, sessionID: identity.sessionID, messageID } : undefined
+              },
+              onExpand: showPreview,
+              onSeekMedia: preview.seekMedia,
+            }}
+          >
             <RuntimeQuarantineBanner directory={current()?.identity.directory} />
             <CodePuppySessionTimeline
               rail={rail}
@@ -198,7 +200,7 @@ export function CodePuppySessionWorkspace(props: { projects: CodePuppyProjectsAp
               onNewSession={() => command.trigger("session.new")}
               chooseModel={composerModelPicker.current}
             />
-          </>)}
+          </TimelineRichProvider>)}
           composer={() => (
             <SessionComposerDock
               live={live}
@@ -207,21 +209,19 @@ export function CodePuppySessionWorkspace(props: { projects: CodePuppyProjectsAp
               publishTurnWait={setTurnWait}
               registerComposerFocus={composerFocus.register}
               registerComposerModelPicker={composerModelPicker.register}
+              requestEdit={(text) => {
+                const key = identityKey(current()?.identity)
+                if (key) setEditRequest({ identityKey: key, revision: ++composerRequestRevision, text })
+              }}
             />
           )}
           panels={{
             review: (rail) => <SessionRailReviewPanel live={live} rail={rail} />,
-            files: (rail) => <SessionRailFiles live={live} rail={rail} />,
-            artifacts: (rail) => (
-              <SessionRailArtifacts
-                live={live}
-                rail={rail}
-                parentOf={sessionParentOf}
-                messagesOf={sessionMessagesOf}
-                localRevision={localRevision}
-              />
-            ),
+            // 文件页签的内容在 SessionRightRail 里(目录树 + 本次产出);这里只登记它可用。
+            files: () => null,
           }}
+          preview={preview}
+          files={{ listDir: (directory, sub) => client().file.list(directory, sub), parentOf: sessionParentOf }}
           railMeta={{ reviewCount }}
           terminalChannel={terminalChannel}
           sandbox={sandboxApplied}
@@ -234,11 +234,4 @@ export function CodePuppySessionWorkspace(props: { projects: CodePuppyProjectsAp
   )
 }
 
-export function codepuppySessionWorkspaceSurface(projects: CodePuppyProjectsApi): MaybePreloadableComponent {
-  const Surface: MaybePreloadableComponent = () => <CodePuppySessionWorkspace projects={projects} />
-  // #574 单一顶栏:工作区 46px 顶栏是会话页唯一 header(自带窗口拖拽区,见
-  // session-workspace.css)。静态声明后,上游 NewLayout 在 session 路由不再渲染窗口
-  // Titlebar;home/newSession 等其余路由与未注入模式保持上游 Titlebar 原样。
-  Surface.ownsTitlebar = true
-  return Surface
-}
+

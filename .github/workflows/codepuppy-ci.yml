@@ -20,14 +20,6 @@
 #                     grep/rg/file classify the whole file as binary and return **nothing**, so
 #                     "I grepped, there is none" becomes a lie. Runs on docs-only PRs too, hence
 #                     this job's checkout is unconditional.
-#                     ③ packages/{app,ui} == pin + SOT patch (#976, ADR-034): sync-upstream rebuilds
-#                     those two directories from `frontend/frontend-pin.lock` + `frontend/codepuppy-patches/
-#                     codepuppy-frontend.patch`, so anything committed there but NOT regenerated into the
-#                     patch is deleted silently on the next sync (it really happened: f420fe2bb…7281627ed
-#                     carried a vendored .tgz the patch did not have, for two days, with nothing red).
-#                     Lives in THIS job because it needs the pin object — the `test` job checkout is
-#                     shallow, which is why the same-family axis inside scripts/bun-test-app.sh has
-#                     never once executed in CI ("未比对: pin … 的对象本地取不到").
 #   typecheck       — tsgo on the Code Puppy packages a PR can actually touch.
 #   test            — vendored contract hashes/fixtures plus alpha package unit tests.
 #   seed-assets     — B7: asserts electron-builder extraResources (REQ-023 vendored agent/plugin,
@@ -131,21 +123,6 @@ jobs:
         # 不存在。行为判据 = packages/ui-mac/src/main/north-star-guard.test.ts(起真 git 仓、
         # 造真的上游改动、跑这个脚本本体,断言它真的点名了那个文件)。
         run: bash scripts/north-star-guard.sh
-      # `#976`:第三条源码卫生断言 —— 冻结前端 `packages/codepuppy-{app,ui}`(`#1668` 起的落点)必须能由 pin + SOT 补丁逐字重建。
-      # 它落在**这个** job 而不是 test job:test 的 checkout 是浅的(fetch-depth 默认 1),
-      # 而 scripts/bun-test-app.sh 里那半边同类判据因此在 CI 上**从来没执行过** —— 实测 CI 日志
-      # 原文「未比对:pin 849c2598 的对象本地取不到(浅克隆/未 fetch)」。这里 fetch-depth: 0,
-      # 且 pin 是 alpha 历史的祖先 ⇒ 对象必然在,取不到只可能是接线坏了,故 ROUNDTRIP_REQUIRE_PIN=1
-      # 关掉本地那一档 exit 2 逃生门。
-      # `if:` 刻意**不是** `needs.detect.outputs.code == 'true'`:`packages/codepuppy-{app,ui}` 下有 tracked 的 .md,
-      # 纯 .md 变更被 detect 判成 code=false,而它们同样是补丁投影的一部分。
-      # 本门的判据面是「pin+patch 重建出来的那棵树」,与 detect 的代码/文档分类不是同一个集合。
-      - name: Assert packages/codepuppy-app + packages/codepuppy-ui == pinned upstream + SOT patch (#976)
-        if: ${{ !cancelled() }}
-        env:
-          ROUNDTRIP_REQUIRE_PIN: "1"
-        run: bash scripts/assert-frontend-patch-roundtrip.sh
-
   typecheck:
     name: typecheck (alpha packages)
     needs: detect
@@ -287,17 +264,6 @@ jobs:
         # 里逐测试点名的已知红放行,**清单外的红拦住并点名**;与 codepuppy-check [5/10] 同一条命令、
         # 同一份清单。判官与作废轴见 scripts/known-fails-compare.py。
         run: CODEPUPPY_KNOWN_FAILS_FILE=scripts/known-fails.tsv bash scripts/bun-test-floor.sh 3000 packages/ui-mac src
-      # `#946`:packages/app 走滚动 pin(ADR-034),上游测试随 pin 一起来,其中 i18n parity
-      # 在 pin 849c2598 上就是红的(上游 locale 键滞后)—— 整包塞进 bun-test-floor 会造一道
-      # 恒红门(#754 形态),而完全不跑则让写在 packages/app 里的 alpha 判据「合并前跑不到」
-      # (#933:一处真红瞒过一整轮,含一轮对抗审计)。判据在 scripts/bun-test-app.sh:
-      # CI=1 钉上游自己的 CI 口径(整包唯一按 CI 分支的就是 parity 的 skipIf ⇒ 既有红不进门、
-      # 新红默认拒),再把 codepuppy-frontend.patch 里的 alpha 判据文件逐个点名重跑
-      # (逐文件重跑并判**精确条数** —— 删文件/删用例/skipIf 包住都当场红,整包地板抓不到)。
-      - name: bun test (app rolling pin, alpha 判据入门)
-        if: needs.detect.outputs.code == 'true'
-        run: bash scripts/bun-test-app.sh
-
   seed-assets:
     name: seed assets present
     needs: detect

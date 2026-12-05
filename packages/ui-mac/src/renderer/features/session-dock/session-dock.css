@@ -1,0 +1,7 @@
+/* 输入框上方的停靠区(AC-14)。只用令牌。 */
+.sd-dock { display: flex; flex-direction: column; gap: var(--a-space-2); }
+.sd-subagent { border-radius: var(--a-radius-md); box-shadow: inset 0 0 0 1px var(--a-border); background: var(--a-surface); }
+.sd-subagent-h { display: inline-flex; align-items: center; gap: var(--a-space-2); min-width: 0; }
+.sd-resources { display: flex; flex-direction: column; gap: var(--a-space-1); }
+.sd-cmd { font-family: var(--a-font-mono); font-size: var(--a-text-sm); white-space: pre-wrap; word-break: break-all; }
+.sd-lead { margin: 0 0 var(--a-space-2); font-size: var(--a-text-sm); color: var(--a-text-secondary); }

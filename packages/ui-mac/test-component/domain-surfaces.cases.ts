@@ -1,0 +1,381 @@
+// #1911 Slice 3C 真组件用例:活动胶囊、账户与用量、模型与服务商、记忆与存储(含上下文圆环)、运行环境。
+// 用 babel-preset-solid 编译真实 feature 组件,在 happy-dom 里挂载;window.api 只放本文件要的那几个 preload 面(§4.6 五个服务 +
+// 既有 auth / cloud / models / providers / extensionStorage),断言用户看得到、点得到的结果与真正发出去的调用。
+// 宿主见 src/renderer/subprocess-cases.test.ts。
+//
+// 反向验证(实测):把 ActivityPill 外层的 `items().length > 0` 门去掉 ⇒「空闲不占位」转红;把 activity-state 里暂存早到增量那段
+// 去掉 ⇒「快照之前到的增量不丢」转红;把 RuntimesPage 的 act() 改成不调 installOrUpdate ⇒「安装」转红。
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
+import { transformAsync } from "@babel/core"
+import presetTypescript from "@babel/preset-typescript"
+import { GlobalRegistrator } from "@happy-dom/global-registrator"
+import presetSolid from "babel-preset-solid"
+import type { ActivityDelta, ActivityItem, MemoryItem, RuntimeStatus } from "../src/shared/domain-services"
+
+GlobalRegistrator.register()
+const solid = await import("solid-js/dist/solid.js")
+mock.module("solid-js", () => solid)
+const solidWeb = await import("solid-js/web/dist/web.js")
+mock.module("solid-js/web", () => solidWeb)
+const solidStore = await import("solid-js/store/dist/store.js")
+mock.module("solid-js/store", () => solidStore)
+const { render } = solidWeb
+
+Bun.plugin({
+  name: "domain-surfaces-component-tests",
+  setup(builder) {
+    builder.onLoad({ filter: /packages\/ui-mac\/src\/.*\.tsx$/ }, async (args) => {
+      const transformed = await transformAsync(await Bun.file(args.path).text(), {
+        filename: args.path,
+        presets: [
+          [presetSolid, { generate: "dom", hydratable: false }],
+          [presetTypescript, { allExtensions: true, isTSX: true, onlyRemoveTypeImports: true }],
+        ],
+        sourceMaps: "inline",
+      })
+      return { contents: transformed?.code ?? "", loader: "js" }
+    })
+  },
+})
+
+const { ActivityPill } = await import("../src/renderer/features/activity/index")
+const { AccountUsagePage } = await import("../src/renderer/features/account/index")
+const { ModelsProvidersPage } = await import("../src/renderer/features/models/index")
+const { MemoryStoragePage, ContextMeter } = await import("../src/renderer/features/memory/index")
+const { RuntimesPage, RuntimesSettings } = await import("../src/renderer/features/runtimes/index")
+
+let host: HTMLDivElement
+let dispose: (() => void) | undefined
+const flush = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms))
+const mount = (view: () => unknown) => {
+  dispose = render(view as () => Element, host)
+}
+const text = (node: Element | null | undefined) => node?.textContent?.replace(/\s+/g, " ").trim() ?? ""
+const click = (node: Element | null | undefined) => (node as HTMLElement).dispatchEvent(new MouseEvent("click", { bubbles: true }))
+const byText = (root: ParentNode, selector: string, wanted: string) => [...root.querySelectorAll(selector)].find((node) => text(node) === wanted || node.getAttribute("aria-label") === wanted)
+const api = (surfaces: Record<string, unknown>) => {
+  ;(window as unknown as { api: Record<string, unknown> }).api = surfaces
+}
+
+beforeEach(() => {
+  host = document.createElement("div")
+  document.body.appendChild(host)
+})
+afterEach(() => {
+  dispose?.()
+  dispose = undefined
+  host.remove()
+  document.body.innerHTML = ""
+})
+
+const item = (id: string, status: ActivityItem["status"], extra: Partial<ActivityItem> = {}): ActivityItem => ({
+  id, kind: "artifact-download", title: `文件 ${id}`, status, cancellable: status === "running", startedAt: 1, updatedAt: 2, ...extra,
+})
+
+function activityApi(initial: { revision: number; items: ActivityItem[] }) {
+  let push: (delta: ActivityDelta) => void = () => {}
+  let resolveSnapshot: (value: { revision: number; items: ActivityItem[] }) => void = () => {}
+  const cancels: string[] = []
+  const snapshot = new Promise<{ revision: number; items: ActivityItem[] }>((resolve) => (resolveSnapshot = resolve))
+  api({
+    activity: {
+      snapshot: () => snapshot,
+      onUpdate: (cb: (delta: ActivityDelta) => void) => ((push = cb), () => {}),
+      cancel: async (id: string) => (cancels.push(id), { ok: true }),
+    },
+  })
+  return { push: (delta: ActivityDelta) => push(delta), release: () => resolveSnapshot(initial), cancels }
+}
+
+describe("ActivityPill", () => {
+  test("空闲不占位:没有任何活动时不渲染任何东西", async () => {
+    const feed = activityApi({ revision: 0, items: [] })
+    mount(() => ActivityPill({}))
+    feed.release()
+    await flush(10)
+    expect(host.innerHTML).toBe("")
+  })
+
+  test("先取在途快照再接增量:快照之前到的增量不丢,旧版本的增量不复活已移除的条目", async () => {
+    const feed = activityApi({ revision: 3, items: [item("a", "running", { progress: { done: 86, total: 212, unit: "bytes" } })] })
+    mount(() => ActivityPill({}))
+    feed.push({ revision: 2, upserts: [item("stale", "running")], removed: [] })
+    feed.push({ revision: 4, upserts: [item("b", "running", { kind: "mcp-task", title: "同步议题" })], removed: [] })
+    feed.release()
+    await flush(10)
+    const trigger = host.querySelector(".cp-activity__trigger")
+    expect(trigger?.getAttribute("aria-label")).toBe("后台活动:2 项进行中")
+    click(trigger)
+    await flush(20)
+    const rows = [...document.body.querySelectorAll("[data-activity-id]")].map((node) => node.getAttribute("data-activity-id"))
+    expect(rows.sort()).toEqual(["a", "b"])
+    expect(text(document.body.querySelector('[data-activity-id="a"]'))).toContain("86 B / 212 B")
+  })
+
+  test("取消发给 main 的真实取消口;完成的进「最近完成」;全部移除后整个入口消失", async () => {
+    const feed = activityApi({ revision: 1, items: [item("a", "running"), item("done", "success", { updatedAt: 5 })] })
+    mount(() => ActivityPill({}))
+    feed.release()
+    await flush(10)
+    click(host.querySelector(".cp-activity__trigger"))
+    await flush(20)
+    click(byText(document.body, "button", "取消 文件 a"))
+    await flush(10)
+    expect(feed.cancels).toEqual(["a"])
+    expect(document.body.querySelector('[aria-label="最近完成"] [data-activity-id="done"]')).not.toBeNull()
+    feed.push({ revision: 2, upserts: [], removed: ["a", "done"] })
+    await flush(10)
+    expect(host.querySelector(".cp-activity__trigger")).toBeNull()
+  })
+
+  test("有来源对话的条目可以回到那段对话", async () => {
+    const feed = activityApi({ revision: 1, items: [item("r", "running", { kind: "cloud-run", origin: { directory: "/p", sessionID: "ses_1" } })] })
+    const opened: unknown[] = []
+    mount(() => ActivityPill({ onOpenOrigin: (origin: unknown) => opened.push(origin) }))
+    feed.release()
+    await flush(10)
+    click(host.querySelector(".cp-activity__trigger"))
+    await flush(20)
+    click(byText(document.body, "button", "回到对话"))
+    expect(opened).toEqual([{ directory: "/p", sessionID: "ses_1" }])
+  })
+})
+
+describe("AccountUsagePage", () => {
+  test("余额、5h / 7d 额度与重置时间、近 7 日 token 与花费、账单;没有自动充值", async () => {
+    const billing: string[] = []
+    api({
+      auth: { getState: async () => ({ status: "signed-in", mode: "platform", account: { email: "jin@example.com" } }), subscribe: () => () => {} },
+      cloud: { openBillingPage: async (page: string) => void billing.push(page) },
+      account: {
+        summary: async () => ({
+          balanceFen: 128450,
+          walletUsedFen: 0,
+          plan: { id: "pro", name: "专业版", status: "active", window5h: { usedCredits: 62, limitCredits: 100, resetsInMin: 30 }, window7d: { usedCredits: 38, limitCredits: 100, resetsInMin: 6000 }, renewsAt: "", daysLeft: 3 },
+          usage: { todayTokens: 0, weekTokens: 0, tasksThisMonth: 0 },
+          usageSeries: [],
+        }),
+        dailyUsage: async () => ({ days: Array.from({ length: 7 }, (_, index) => ({ date: `2026-12-0${index + 1}`, tokens: 10_000 * (index + 1), spendFen: 100 })) }),
+        transactions: async () => ({ transactions: [{ seq: 1, opId: "o", kind: "usage_settled", domain: "wallet", amount: -284, createdAt: Date.UTC(2026, 11, 4, 2, 21) }] }),
+      },
+    })
+    mount(() => AccountUsagePage({ now: () => Date.UTC(2026, 11, 4) }))
+    await flush(30)
+    const page = text(host)
+    expect(page).toContain("jin@example.com")
+    expect(page).toContain("专业版")
+    expect(page).toContain("¥1,284.50")
+    expect(host.querySelector('[role="meter"][aria-label="5 小时额度"]')?.getAttribute("aria-valuenow")).toBe("62")
+    expect(host.querySelector('[role="meter"][aria-label="7 天额度"]')?.getAttribute("aria-valuenow")).toBe("38")
+    expect(page).toContain("合计 28.0 万 token")
+    expect(page).toContain("花费 ¥7.00")
+    expect(page).toContain("用量结算")
+    expect(page).toContain("−¥2.84")
+    expect(page).not.toContain("自动充值")
+    click(byText(host, "button", "充值"))
+    expect(billing).toEqual(["recharge"])
+  })
+
+  test("未登录时说清楚,不显示空图表", async () => {
+    api({
+      auth: { getState: async () => ({ status: "signed-out", mode: "platform" }), subscribe: () => () => {} },
+      cloud: { openBillingPage: async () => {} },
+      account: { summary: async () => ({ error: "not-authenticated" }), dailyUsage: async () => ({ error: "not-authenticated" }), transactions: async () => ({ error: "not-authenticated" }) },
+    })
+    mount(() => AccountUsagePage({}))
+    await flush(30)
+    expect(text(host)).toContain("登录后可以查看账户与用量")
+  })
+})
+
+describe("ModelsProvidersPage", () => {
+  test("平台模型矩阵给出窗口、单次输出、识图与倍率;自带密钥保存前可以测连通,密钥只发给 main", async () => {
+    const tests: unknown[] = []
+    const saved: unknown[] = []
+    api({
+      models: {
+        catalog: async () => ({
+          pricingBasisModelId: "flash",
+          platformModels: [
+            { id: "opus", name: "Claude Opus 5.5", brand: "anthropic", pricing: { input: 5, output: 5 }, limit: { context: 1_000_000, output: 128_000 }, imageInput: true },
+            { id: "flash", name: "DeepSeek V4 Flash", brand: "deepseek", pricing: { input: 1, output: 1 }, limit: { context: 128_000, output: 32_000 }, imageInput: false },
+          ],
+          byokProviders: [{ id: "anthropic", name: "Anthropic", compat: "anthropic", baseURL: "https://api.anthropic.com", models: ["claude"] }],
+        }),
+        subscribeCatalog: () => () => {},
+      },
+      providers: {
+        keyStatus: async () => ({ anthropic: { configured: true, source: "keychain", hint: "3f9a" } }),
+        test: async (input: unknown) => (tests.push(input), { ok: true, ms: 320 }),
+        setKey: async (id: string, key: string) => (saved.push([id, key]), { ok: true }),
+        removeKey: async () => ({ ok: true }),
+      },
+    })
+    mount(() => ModelsProvidersPage())
+    await flush(30)
+    const page = text(host)
+    expect(page).toContain("可用 · ••••3f9a")
+    expect(page).toContain("100 万")
+    expect(page).toContain("12.8 万")
+    expect(page).toContain("×5.0")
+    expect(page).toContain("基准")
+    click(byText(host, "button", "更新密钥"))
+    await flush(20)
+    const input = document.body.querySelector('.ui-dialog input[type="password"]') as HTMLInputElement
+    input.value = "sk-new"
+    input.dispatchEvent(new InputEvent("input", { bubbles: true, data: "sk-new" }))
+    await flush()
+    click(byText(document.body, "button", "测试"))
+    await flush(10)
+    expect(tests).toEqual([{ compat: "anthropic", baseURL: "https://api.anthropic.com", apiKey: "sk-new", model: "claude" }])
+    expect(text(document.body)).toContain("连通,320 毫秒")
+    click(byText(document.body, "button", "保存"))
+    await flush(10)
+    expect(saved).toEqual([["anthropic", "sk-new"]])
+  })
+})
+
+describe("MemoryStoragePage 与 ContextMeter", () => {
+  const memory = (id: string, state: MemoryItem["state"], scope: MemoryItem["scope"]): MemoryItem => ({ id, title: `记忆 ${id}`, scope, revision: "r1", relPath: `Memory/${id}.md`, updatedAt: 1, state })
+
+  test("长期记忆:候选可确认、条目可删除(只删点的那条)、可打开文件夹;可回收缓存的数字直接给出", async () => {
+    const calls: unknown[] = []
+    api({
+      extensionStorage: {
+        snapshot: async () => ({ state: "ready", result: { code: "ok", blobsTotal: 3204, sweepableCount: 12, sweptCount: 0, keptByGrace: 4, warningCount: 0 } }),
+        inspect: async () => ({ code: "ok", blobsTotal: 3204, sweepableCount: 12, sweptCount: 0, keptByGrace: 4, warningCount: 0 }),
+        collect: async () => (calls.push("collect"), { code: "ok", blobsTotal: 3192, sweepableCount: 0, sweptCount: 12, keptByGrace: 4, warningCount: 0 }),
+      },
+      memory: {
+        list: async () => [memory("a", "active", { kind: "project", projectKey: "/repo" }), memory("c", "candidate", { kind: "user-private" })],
+        read: async () => ({ ok: false, code: "not-found", message: "" }),
+        upsert: async () => ({ ok: false, code: "invalid", message: "" }),
+        delete: async (ids: string[]) => (calls.push(["delete", ids]), { ok: true, deleted: ids }),
+        confirmCandidate: async (id: string) => (calls.push(["confirm", id]), { ok: true, item: memory(id, "active", { kind: "user-private" }) }),
+        openFolder: async () => void calls.push("open"),
+        onChange: () => () => {},
+      },
+    })
+    mount(() => MemoryStoragePage({ projectDirectory: "/repo" }))
+    await flush(30)
+    const page = text(host)
+    expect(page).toContain("3,204")
+    expect(page).toContain("待确认")
+    expect(page).toContain("本项目")
+    expect(page).toContain("所有项目")
+    click(byText(host, "button", "确认"))
+    click(byText(host, "button", "删除 记忆 a"))
+    click(byText(host, "button", "打开记忆文件夹"))
+    click(byText(host, "button", "立即回收"))
+    await flush(10)
+    expect(calls).toEqual([["confirm", "c"], ["delete", ["a"]], "open", "collect"])
+  })
+
+  test("上下文圆环:已用 / 窗口,点开看本次带入的规则、技能与记忆", async () => {
+    const refs: unknown[] = []
+    api({
+      sessionInspector: {
+        contextBreakdown: async (ref: unknown) => (
+          refs.push(ref),
+          { ok: true, usedTokens: 88_000, windowTokens: 200_000, sources: [{ kind: "instruction", id: "i", label: "Code Puppy 行为规则", bytes: 2048 }, { kind: "skill", id: "s", label: "代码审查", bytes: 40 }, { kind: "memory", id: "m", label: "长期记忆", bytes: 900 }] }
+        ),
+      },
+    })
+    mount(() => ContextMeter({ session: { directory: "/repo", sessionID: "ses_1" } }))
+    await flush(20)
+    const trigger = host.querySelector(".cp-context__trigger")
+    expect(trigger?.getAttribute("aria-label")).toBe("上下文 44%")
+    click(trigger)
+    await flush(20)
+    const panel = text(document.body)
+    expect(panel).toContain("8.8 万 / 20.0 万")
+    expect(panel).toContain("Code Puppy 行为规则")
+    expect(panel).toContain("2.0 KB")
+    expect(panel).toContain("代码审查")
+    expect(refs[0]).toEqual({ directory: "/repo", sessionID: "ses_1" })
+  })
+})
+
+describe("RuntimesPage", () => {
+  test("组件就绪结果一目了然;安装走 main 的安装器;WSL 只跳设置", async () => {
+    const installs: string[] = []
+    const opened: string[] = []
+    const status: RuntimeStatus[] = [
+      { id: "libreoffice", state: "ready", version: "24.8", actions: [] },
+      { id: "sensevoice", state: "missing", version: "2024-07-17", actions: ["install"] },
+      { id: "cli", state: "unsupported", detail: "这个版本不提供命令行工具", actions: [] },
+      { id: "wsl", state: "ready", actions: ["open-settings"] },
+    ]
+    api({ runtimes: { status: async () => status, installOrUpdate: async (id: string) => (installs.push(id), { ok: true }), onChange: () => () => {} } })
+    mount(() => RuntimesPage({ onOpenSettings: (id: string) => opened.push(id) }))
+    await flush(30)
+    expect(host.querySelector('[data-runtime="libreoffice"]')?.getAttribute("data-state")).toBe("ready")
+    expect(text(host)).toContain("这个版本不提供命令行工具")
+    click(byText(host, "button", "安装"))
+    click(byText(host, "button", "打开设置"))
+    await flush(10)
+    expect(installs).toEqual(["sensevoice"])
+    expect(opened).toEqual(["wsl"])
+  })
+})
+
+describe("运行环境 → WSL 设置(spec 设置能力保留映射「WSL」)", () => {
+  test("「打开设置」打开 WSL 对话框:本体与发行版状态来自 main;连接、启动、移除、刷新都交给 main", async () => {
+    const calls: string[] = []
+    let push: (event: { type: "state"; state: unknown }) => void = () => {}
+    const state = {
+      runtime: { available: true, version: "2.3.24", error: null },
+      installed: [
+        { name: "Ubuntu", version: 2, isDefault: true },
+        { name: "Debian", version: 2, isDefault: false },
+      ],
+      online: [],
+      distroProbes: {},
+      opencodeChecks: {},
+      pendingRestart: false,
+      servers: [{ config: { id: "wsl:Ubuntu", distro: "Ubuntu" }, runtime: { kind: "stopped" } }],
+      job: null,
+    }
+    const wsl = {
+      getState: async () => state,
+      subscribe: (cb: typeof push) => ((push = cb), () => {}),
+      probeRuntime: async () => void calls.push("probe"),
+      refreshDistros: async () => void calls.push("distros"),
+      installWsl: async () => void calls.push("install-wsl"),
+      installDistro: async () => {},
+      probeAddable: async () => {},
+      installOpencode: async () => {},
+      openTerminal: async (name: string) => void calls.push(`terminal:${name}`),
+      addServer: async (distro: string) => (calls.push(`add:${distro}`), { id: `wsl:${distro}`, distro }),
+      removeServer: async (id: string) => void calls.push(`remove:${id}`),
+      startServer: async (id: string) => void calls.push(`start:${id}`),
+    }
+    api({ runtimes: { status: async () => [{ id: "wsl", state: "ready", actions: ["open-settings"] }], installOrUpdate: async () => ({ ok: true }), onChange: () => () => {} } })
+    mount(() => RuntimesSettings({ wsl: wsl as never }))
+    await flush(30)
+    expect(document.querySelector("[data-wsl-settings]")).toBeNull()
+    click(byText(host, "button", "打开设置"))
+    await flush(30)
+    const dialog = document.querySelector("[data-wsl-settings]")!
+    expect(dialog).not.toBeNull()
+    expect(text(dialog)).toContain("版本 2.3.24")
+    expect(text(dialog)).toContain("已停止")
+    click(byText(dialog, "button", "启动"))
+    await flush(10)
+    click(byText(dialog, "button", "连接"))
+    await flush(10)
+    push({ type: "state", state: { ...state, servers: [{ config: { id: "wsl:Ubuntu", distro: "Ubuntu" }, runtime: { kind: "failed", message: "端口被占用" } }] } })
+    await flush(10)
+    expect(text(document.querySelector("[data-wsl-settings]"))).toContain("端口被占用")
+    click(byText(document.body, "button", "刷新"))
+    await flush(10)
+    expect(calls).toEqual(["start:wsl:Ubuntu", "add:Debian", "probe", "distros"])
+  })
+
+  test("没有 WSL 管理器(非 Windows)时不出「打开设置」", async () => {
+    api({ runtimes: { status: async () => [{ id: "wsl", state: "ready", actions: ["open-settings"] }], installOrUpdate: async () => ({ ok: true }), onChange: () => () => {} } })
+    mount(() => RuntimesSettings({}))
+    await flush(30)
+    expect(byText(host, "button", "打开设置")).toBeUndefined()
+  })
+})

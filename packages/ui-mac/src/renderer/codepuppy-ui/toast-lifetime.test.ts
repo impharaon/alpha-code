@@ -4,7 +4,7 @@
 // 后台状态来源用公开入口 `reportProblem` / `resolveProblem` 注册测试来源(工具服务连接的观察件待 R4 裁决)。
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import { afterAll, afterEach, beforeEach, describe, expect, jest, test } from "bun:test"
-import appPlugin from "@opencode-ai/app/vite"
+import solidPlugin from "vite-plugin-solid"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { readFileSync } from "node:fs"
@@ -17,7 +17,7 @@ const runtimeDirectory = mkdtempSync(join(tmpdir(), "codepuppy-toast-lifetime-")
 await build({
   configFile: false,
   logLevel: "silent",
-  plugins: [appPlugin.at(-1)!],
+  plugins: [solidPlugin()],
   build: {
     emptyOutDir: true,
     outDir: runtimeDirectory,
@@ -203,9 +203,11 @@ describe("#1687 user-action toasts", () => {
 test("production wiring: index.tsx mounts the route follower inside the app's router, next to the viewport", () => {
   // 上面的用例挂的是同形 harness;这一条守住生产挂载点本身(删掉 index.tsx 那一行 ⇒ 红)。
   const source = readFileSync(join(import.meta.dir, "../index.tsx"), "utf8")
-  const app = source.indexOf("<AppInterface")
+  // Window 由 ShellRoutes 在路由里渲染:跟随器挂在 Window 里、紧挨提示视口。
+  const window = source.indexOf("function Window(")
   const follower = source.indexOf("<ToastRouteFollower />")
-  expect(app).toBeGreaterThan(-1)
-  expect(follower).toBeGreaterThan(app)
-  expect(follower).toBeLessThan(source.indexOf("</AppInterface>"))
+  expect(window).toBeGreaterThan(-1)
+  expect(follower).toBeGreaterThan(window)
+  expect(follower).toBeLessThan(source.indexOf("function ChatMain("))
+  expect(follower - source.indexOf("<ToastViewport />")).toBeLessThan(80)
 })

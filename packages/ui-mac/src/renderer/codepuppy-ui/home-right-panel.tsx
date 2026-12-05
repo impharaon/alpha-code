@@ -4,14 +4,15 @@
 // 进了对话才出现。页签条、文件视图、终端视图全部是会话页右栏的同一套 —— 本文件只做首页的接线:
 // 项目身份(sessionID 为空)、目录绑定的终端 provider、文件面板的无会话变体。
 // 开合读 session-workspace/right-panel-state 的全应用唯一信号(顶栏右侧开关读写它)。
-import { createMemo, Show } from "solid-js"
+import { createEffect, createMemo, Show } from "solid-js"
+import { pendingWorkspaceFile } from "../features/preview"
 import { sandboxApplied } from "./sandbox-state"
 import { HomeRailFiles } from "./session-rail/files/session-rail-files"
 import {
   useCodePuppyTerminalEngineChannel,
   WorkspaceTerminalScope,
 } from "./session-rail/terminal/terminal-engine-adapter"
-import { rightPanelOpen } from "./session-workspace/right-panel-state"
+import { rightPanelOpen, setRightPanelOpen } from "./session-workspace/right-panel-state"
 import {
   sameSessionIdentity,
   type CodePuppySessionIdentity,
@@ -31,6 +32,11 @@ export function HomeRightPanel(props: { directory: () => string | undefined; ser
     undefined,
     { equals: (left, right) => (left && right ? sameSessionIdentity(left, right) : left === right) },
   )
+  // ⌘K 文件结果投递到本项目:右栏默认收起,先展开;文件由右栏的文件页签取走并打开。
+  createEffect(() => {
+    const request = pendingWorkspaceFile()
+    if (request && request.directory === identity()?.directory) setRightPanelOpen(true)
+  })
   return (
     <Show when={rightPanelOpen() ? identity() : undefined} keyed>
       {(current) => (

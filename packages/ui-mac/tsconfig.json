@@ -19,7 +19,6 @@
     "outDir": "node_modules/.ts-dist",
     "types": ["vite/client", "node", "electron"]
   },
-  "references": [{ "path": "../codepuppy-app" }],
   "files": ["src/renderer/env.d.ts"],
   "include": ["resources/video-mcp/**/*.ts", "src", "benchmarks", "package.json"],
   "exclude": ["src/**/*.test.ts", "src/**/*.cases.ts", "benchmarks/**/dist"]

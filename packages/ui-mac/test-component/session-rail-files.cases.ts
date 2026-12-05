@@ -315,40 +315,24 @@ describe("REQ-125 C3 files panel real Solid mount", () => {
     expect(nested.closest("[role='listitem']")).toBe(dirRow.parentElement)
   })
 
-  test("shell rail strip: files tab mounts the panel, jump-to-review switches tabs and keeps files alive", async () => {
+  test("session rail: 审查 | 文件 | 终端 resident tabs; jump-to-review switches back to review; the topbar toggle closes and reopens", async () => {
+    // ADR-058 决定 1:会话右栏是 SessionRightRail(常驻三页签 + 唯一预览);文件页签的内容由它自己画。
     const shell = runtime.createShellCaseHarness()
     const host = mount(shell.Shell)
     await flush()
+    const root = () => host.querySelector(".pv-rail-root")
+    const tab = (label: string) => [...host.querySelectorAll<HTMLButtonElement>("[role='tab']")].find((item) => item.textContent?.trim().startsWith(label))
+    expect(["审查", "文件", "终端"].map((label) => !!tab(label))).toEqual([true, true, true])
+    expect(root()?.getAttribute("data-rail-tab")).toBe("review")
 
-    const tab = (kind: string) => host.querySelector<HTMLButtonElement>(`[data-codepuppy-session-rail-tab='${kind}']`)!
-    expect(tab("review").classList.contains("a-swk-rail-tab--on")).toBe(true)
-    expect(tab("files")).not.toBeNull()
-    expect(tab("terminal")).not.toBeNull()
-    expect(host.querySelector("[data-codepuppy-session-rail-panel-host='review']")).not.toBeNull()
-    expect(host.querySelector("[data-codepuppy-session-rail-panel-host='files']")).toBeNull()
-
-    tab("files").click()
+    tab("文件")!.click()
     await flush()
-    expect(host.querySelector("[data-codepuppy-session-rail-panel='files']")).not.toBeNull()
-    const filesHost = host.querySelector("[data-codepuppy-session-rail-panel-host='files']")!
-    expect(filesHost.querySelector("[data-fake-files-panel]")).not.toBeNull()
-    expect(filesHost.classList.contains("a-swk-rail-panel--hidden")).toBe(false)
-    expect(
-      host
-        .querySelector("[data-codepuppy-session-rail-panel-host='review']")!
-        .classList.contains("a-swk-rail-panel--hidden"),
-    ).toBe(true)
+    expect(root()?.getAttribute("data-rail-tab")).toBe("files")
 
     shell.rail()!.jumpToReview("button.css")
     await flush()
-    expect(tab("review").classList.contains("a-swk-rail-tab--on")).toBe(true)
+    expect(root()?.getAttribute("data-rail-tab")).toBe("review")
     expect(host.querySelector("[data-fake-review-panel]")!.textContent).toBe("button.css")
-    // files stays mounted (state preserved), merely hidden
-    expect(
-      host
-        .querySelector("[data-codepuppy-session-rail-panel-host='files']")!
-        .classList.contains("a-swk-rail-panel--hidden"),
-    ).toBe(true)
 
     // Close via the rail toggle (the rail itself carries no close button: one toggle, top right).
     const topbarButtons = host.querySelectorAll<HTMLButtonElement>(".a-swk-panel-button")
@@ -356,11 +340,9 @@ describe("REQ-125 C3 files panel real Solid mount", () => {
     await flush()
     expect(host.querySelector("[data-codepuppy-session-rail-host]")).toBeNull()
 
-    // Reopen via the same toggle: visited panels were reset, review (last panel) is active.
     topbarButtons[1]!.click()
     await flush()
-    expect(host.querySelector("[data-codepuppy-session-rail-panel='review']")).not.toBeNull()
-    expect(host.querySelector("[data-codepuppy-session-rail-panel-host='files']")).toBeNull()
+    expect(root()?.getAttribute("data-rail-tab")).toBe("review")
   })
 
   test("review target is identity-bound and cleared on session switch (I8)", async () => {
@@ -369,8 +351,6 @@ describe("REQ-125 C3 files panel real Solid mount", () => {
     await flush()
 
     // Session A mints a target — it carries A's identity triple.
-    host.querySelector<HTMLButtonElement>("[data-codepuppy-session-rail-tab='files']")!.click()
-    await flush()
     shell.rail()!.jumpToReview("a.ts")
     await flush()
     expect(host.querySelector("[data-fake-review-panel]")!.textContent).toBe("a.ts")

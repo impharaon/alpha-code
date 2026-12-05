@@ -155,8 +155,134 @@ last_reviewed: 2026-12-04
 
 3C 开工前先核实 design §10「已知未闭合」②③(MCP 后台任务快照端口、CLI 与语音模型安装器入口)。
 
+### 3A 改动(本车道已提交,未接线到入口)
+- `shell/`:`RootShell`(Platform/Theme/Command/Dialog/Tabs/Layout/EngineServer 栈、引擎健康门与恢复、菜单命令桥、回合完成/出错/待批准系统通知、按服务器与目录键控的终端通道)与 `ShellRoutes`(规范路由、`/:dir` → 新对话入口、旧 `/:dir/session/:id` 单服务器时转规范地址否则回首页);`AppShell`(48px 窄栏 + 头像菜单、四模式 248px 左栏均带可见「搜索… ⌘K」、对话保活 `display:none`、顶栏「问题 N」与会话 ⋯ / 活动胶囊插槽、更新就绪胶囊)。`renderer/index.tsx` 未改,由整合方切换。
+- `features/command-palette`:分组搜索(设置/对话/项目文件/扩展/快捷操作)、异步文件查询防抖可取消、上下回绕、回车先关后执行、Esc 归还焦点。
+- `features/settings`:720px 分组卡片 + 左栏;`settings-store` 经 `settingsAuthorityCoordinator` 自动保存,行尾保存中/已保存/失败+重试且保留输入,`authority-invalid` 横幅与显式恢复;常规/外观/通知/快捷键/运行权限/工具权限/联网批准/记忆存储/诊断与恢复;账户/模型/记忆/运行环境四个插槽留给 3C(`registerSettingsSlot`)。
+- `features/{extensions,automations}`:上下文左栏(分类与已装项、筛选与任务)+ 原面板经 `mount` 挂进主区,能力不减。
+- 冻结 provider 退出两个面板(编排器裁决,第二次提交):`AutomationPanel` 不再借冻结 `useServer()`/路由;「打开运行会话」由外壳登记(`registerAutomationRunOpener`):新外壳在 `ShellRoutes` 出口把后台自动化引擎加进自有 `stores/engine-server`(新增 `add`)再导航,旧外壳在旧侧栏用原逻辑登记,行为逐条相同。`ExtensionHub` 本身没有冻结 provider 依赖(经查只剩 3D 的 `use-extensions.ts` 走 v1 客户端,未动)。自动化测试运行时去掉冻结 Platform/Server provider,编译改用 `vite-plugin-solid`。
+- 提示音:`renderer/assets/audio/` 自有 45 段 `.aac`(冻结 app 实际播放的就是 `.aac`,不是 `.mp3`;全拷,用户设置里选过的任一段都还认得),`services/notification-sound.ts` 惰性加载;外壳按 `CodePuppySettings.sounds` 三个开关响,与系统通知各自独立;子会话的完成与出错不提醒(与原通知同口径)。
+- 令牌:`design-system/tokens.css` 删旧 `:root` 值层,V2 三块同时作用于 `:root` 与 `.ui-root`;旧界面仍引用而 V2 没有的令牌并在各块末尾,10 个零引用旧令牌删除;对比度/权限色断言改读选择器列表。
+
+### 3A 证明
+- `bun scripts/assert-frontend-design-system.ts`:新五层零违规、存量 667 处与登记簿逐格相等;`bun run --cwd packages/ui-mac typecheck` 0 错;模块体积三条超阈告警均为既有大文件(+4～19 行)。
+- `test-component/app-shell.cases.ts`(9 条,宿主表一行):外壳切模式且对话保活、设置页自动保存三态与失败保留选择后重试、本地设置损坏重基与显式恢复、⌘K 分组/高亮/异步文件/回绕/回车/Esc。反向验证实测:失败分支丢掉在途改动 ⇒ 重试条转红;`keepAlive` 去掉 chat ⇒ 外壳条转红。
+- `app-shell.cases.ts` 增至 10 条:自动化与定制中心挂进新外壳主区(不在 AppInterface 里);在面板里放回冻结 `useServer()` 实测转红。`automation-cloud-refusal.test.ts` 39 条(去掉冻结 provider 后,运行会话改由宿主登记的打开方式接收,断言收到的服务器与会话)。
+- 纯逻辑:`search.test.ts`、`keybinds.test.ts`、`shell/routes.test.ts`(含通知开关、提示音开关、子会话不提醒、45 段音频随 ui-mac 自带)共 16 条;相关既有 26 个测试文件 348 条全绿(含对比度、权限色、设置面、扩展 IPC 咽喉、auth 单点接线、P-15 导航登记)。
+
 ### 偏离记录
-暂无
+- 3A:用户气泡色随旧值层退役,由 #1550 蓝色取样值改为已批 V2 样张中性灰(U-05);对比度断言期望值改取样张,深色提及色回归对照比值 3.23 → 4.08(仍判红)。
+- 3A:面板迁出冻结 provider 与提示音按编排器裁决补齐(见改动);音频用 `.aac` 而非裁决写的 `.mp3`,因为冻结 app 实际播放的是 `.aac`。旧侧栏(`codepuppy-sidebar.tsx`,既有超阈大文件)多 9 行用于登记旧外壳的打开方式,随旧外壳一起删。
+- 3A:打包后提示音的真机播放未验(Vite 把 `.aac` 当静态资源打包,未跑 electron-vite 构建与真机)。
+- 3A:工具权限「全局 | 当前项目」的全局档无后端(策略按目录分区),未虚构,作为待定意图返回;「按次计费」徽标加在既有工具权限组头。
+- 3A:`route-manifest.ts` / `frontend-surface-manifest.ts` 本片无需新增条目,未改。
+
+### 改动(3B,本车道已提交,未接线)
+
+- `features/timeline/`:`RichMarkdown`(流式 morphdom + 读位保持 + `[mm:ss]` 跳转)、`createRichBlockRegistry`(岛身份 = 内容 hash × 布局键,同身份不重挂,卸载时释放)、`richBlockHeights` 高度缓存、mermaid / chart / datatable(排序、CSV、展开到预览)/ callout / `$`·`$$` 公式,坏内容保留原文并给出局部提示。
+- `features/preview/`:`PreviewHistory`(四种来源描述符,`< >` 前后翻、打开新来源截掉前进段)、`createPreviewStore`、`SessionRightRail`(审查 | 文件 | 终端 + 唯一动态预览页签)、`FilesPanel`(全部 / 本次产出、本次对话 / 项目全部、项目用量)、`PreviewPane`(工作区文件、本机/云产物、MCP 应用、富块快照)、`createArtifactDelivery`(云产物下载 → 复核 → 失败可重试、可取消)、`NativeSlot`(经 `claimNativeView` 交给 main 协调器)、媒体跳转桥。
+- `features/session-dock/`:`createInboxQueue`(list ∪ 实时事件,插入 = steer、移除 = 取消、编辑 = 取消后交回原文)、`SessionDock`(非阻断审批停靠卡与阻断同意框分开、子代理进度、`SchemaForm` 连接器提问含多选)。
+- `main/codepuppy-behavior.ts`:行为提示末尾加富块窄摘要 `RICH_BLOCK_PROMPT_SUMMARY`(≤300 B),`config-injection-throat.test.ts` 与 `renderRichBlockPromptSummary()` 逐字比对;`context-injection-inventory.snapshot.txt` 重生。
+
+### 证明(3B)
+
+| AC | 判据 |
+| --- | --- |
+| AC-05～AC-07 | `preview-history.test.ts`、`artifact-delivery.test.ts`、`media.test.ts`;`session-preview-surfaces.cases.ts` 的右栏 / 文件面板 / 交付卡用例 |
+| AC-08 | `math.test.ts`、`mermaid.test.ts`;cases 的富块挂载、坏格式(含真排版器报语法错、无孤儿节点)、合法流程图进图示外框、晚到结果丢弃、流式不重挂、排序导出展开、高度占位、`[mm:ss]`;真 Chrome(playwright-core `channel: "chrome"`)对 `renderMermaid` 实测:三节点流程图排成净化后的 SVG(深色主题、无 foreignObject/script)、语法错返回「流程图语法有误:第 3 行附近」、body 无残留,恶意 SVG 的 script / onload / onclick / foreignObject 被去掉;Vite 构建中 mermaid 为独立懒加载 chunk(入口 33 KB) |
+| AC-09 | `config-injection-throat.test.ts`「#1911 富块模型感知」;`context-injection.test.ts` |
+| AC-14(时间线 / 输入框回路) | `inbox-queue.test.ts`、`elicitation.test.ts`;cases 的停靠区审批 vs 同意、多选与排队 |
+
+cases 文件头记录了逐条反向验证(去掉身份比较、坏格式收起原文、不截前进段、关闭预览顺序颠倒、流程图结果不核对岛是否还活着,各自对应用例转红)。`ALPHA_ENV=dev` 构建通过;三块界面尚未接线,所以生产包里暂时没有 mermaid chunk,懒加载拆包由同一模块的独立 Vite 构建确认。
+
+### 偏离记录
+
+- 3B:`katex` 由 ui-mac 直接依赖(锁文件已有同版本,经 codepuppy-ui 引入),不是新依赖。
+- 3B:离线流程图新增依赖 `mermaid@11.17.2`(精确钉版;编排器 Wave 3B 裁决按 ADR-058 决定 4 授权,版本取 11.x 最新稳定)。`bun.lock` 仍只有一份 `solid-js`。`features/timeline/mermaid.ts` 第一次遇到流程图才 `import("mermaid")`,strict 安全级、关 HTML 标签,结果 SVG 再经 DOMPurify(SVG 档,禁 script / foreignObject / 事件属性)才进页面;语法错先在 parse 拦下,渲染失败也清掉排版器留在 body 的临时节点。深浅色进布局键,切换时重排。
+- 3B:`services/markdown-stream.ts` 不在本车道文件清单,因同一调用链缺陷修改一行:岛 hash 不计围栏尾部空行(否则流式续写每段都拆掉重挂上一个岛);`host-seams.test.ts` 仍绿。
+- 3B:工作区文件的文本/代码/表格类预览复用旧 `FileViewerView`,产物渲染复用旧 `RENDERER_COMPONENTS` 与 run 归属判定;迁移到新层留给后续切片。
+- 3B:Office 版式失败时提示改用快速查看或其他应用;LibreOffice 组件引导归 3C 组件就绪状态,本车道未做。
+- 3B:三块界面尚未接进生产会话页(接线归集成)。
+
+### 3C 活动 + 账户用量 + 模型/BYOK + 记忆与组件
+
+- 契约:§4.6 类型集中在 `shared/domain-services.ts`;main 各一个 `*-ipc.ts`(activity / memory / session-inspector / runtimes,账户在 `account-ipc.ts` 加 `account-daily-usage`),preload 同名命名空间,renderer `services/*` 只转发,界面在 `features/{activity,account,models,memory,runtimes}`,各自经 `index.ts` 导出。
+- 顺序:main 服务与测试 → preload → renderer 服务与五个界面 → 真组件用例(`test-component/domain-surfaces.cases.ts`,宿主 `renderer/subprocess-cases.test.ts` 精确 10 条)。
+- §10 ② 核实:MCP 后台任务没有快照端口,活动汇聚器从 `mcp.task.changed` 事件累积,`mcp.location.closed` / `mcp.engine.stopped` 时清掉;取消走 `tasks.cancel`。云任务与产物下载在 `cloud-ipc.ts` 原调用链上报。
+- §10 ③ 核实:语音模型与 LibreOffice 复用 `pinnedFileAuthority` 下载;LibreOffice 只在核验后写的 `document-runtime.json` 对得上钉版且 soffice 在位时算就绪,只下载未解压算未就绪。CLI 原先在 main 没有处理器,按编排器裁决补上:`main/cli-installer.ts` 写 `~/.local/bin/codepuppy`(打开 app;`codepuppy <目录>` 走既有 `opencode://open-project` 深链),`ipc.ts` 注册 `install-cli`,运行环境页与菜单共用同一安装器;只装 macOS 安装版,不覆盖别人的同名文件。
+- 记忆进对话(ADR-045,编排器裁决):OpenCode 2 的插件没有 `config` 钩子,注入配置里的 `instructions` 又是整个引擎共用的,所以 ext 改在每次请求的 `session.context` 钩子按本 Location 的 projectKey 现读 main 渲染的文件,追加登记过的外框 `user.memory-context`(背景、不是指令那句在外框里,文件只装用户的字)。projectKey / 目录 / 上限在零依赖的 `shared/memory-context.ts`,文件名在 `shared/memory-context-file.ts`;一键关 `CODEPUPPY_MEMORY_INJECT_DISABLE` / `ALPHA_MEMORY_INJECT_DISABLE` 由 main 读、经启动文档可选字段 `memory.injectDisabled` 交给 ext(`CODEPUPPY_*` 不进 sidecar 环境)。
+- 证明:AC-10 `activity-ipc.test.ts`(快照 + 增量、取消转交来源、云任务七态投影、MCP 任务)+ 用例「空闲不占位 / 先快照后增量 / 取消与回到对话」;AC-11 `codepuppy-account.test.ts` 近七日聚合 + 用例「账户与用量」「模型矩阵与密钥测连通」;AC-12 `memory-ipc.test.ts`(写入即同步渲染、候选确认后才带入、未归属不带入)+ ext `context-injection.test.ts` ③l(真宿主 + 真 CodePuppyExt + main 的真记忆存储:保存后下一次请求多一段登记过的记忆段、删除后不再带入、一键关不带)+ `session-inspector-ipc.test.ts` + 用例「记忆与可回收缓存」「上下文圆环」;AC-14 会话统计 / 导出 `session-inspector-ipc.test.ts`、运行环境 `runtimes-ipc.test.ts`(含 CLI 安装 / 修复 / 不覆盖、启动脚本把任意目录逐字节编成深链)+ 用例。反向:去掉空闲门、去掉早到增量缓冲、去掉安装调用、拿掉记忆钩子、去掉 soffice 在位判据、去掉启动脚本的逐字节编码,对应用例各自转红。
+
+### 偏离记录
+- 2026-12-04 · 3C:ADR-045 的接缝在 2.x 上改走 `session.context` 钩子(见上);删除后**下一次请求**即不再带入,已发出的请求不改写。ADR-045 正文仍写 v1 的 `cfg.instructions`,订正归 ADR 维护方。
+- 2026-12-04 · 3C:CLI 入口只是打开 app 的启动脚本 —— 本版本没有独立的命令行二进制(引擎嵌在 app 里,RunAsNode fuse 关);Windows / 开发版显示不支持;`~/.local/bin` 是否在 PATH 按主进程的 PATH 判断。
+- 2026-12-04 · 3C:上下文构成不含 MCP 来源 —— 引擎不给 MCP 说明的字节数,不估算。
+- 2026-12-04 · 3C:近七日花费按账本第一页 200 条、UTC 日切分聚合;超过 200 条的会少算。
+- 2026-12-04 · 3C:主进程层非测试源码 +982 行,超 `scripts/module-size-ratchet.tsv` 的 tree 基线(警告不拦);该表不在本车道文件内,抬基线留给整合者按实测一次处理。
+- 2026-12-04 · 3C:界面接进外壳所需的 props(`onOpenOrigin`、`onOpenSettings`、`projectDirectory`、`SessionRef`)由 3A 整合时传入,本车道不改 `shell/**`。
+- 2026-12-04 · 3D · `electron.vite.config.ts` 不再引 `@opencode-ai/app/vite` 与冻结 app 的 `publicDir`:插件自有在 `scripts/renderer-vite.ts`(Solid、Tailwind、渠道常量、ES worker),图标/主题预载/字体在 `src/renderer/public/`。**仍保留一项过渡**:`@` 别名指向冻结 app 源码 —— 只要 `index.tsx` 还挂 `AppInterface`,冻结 app 内部的 `@/…` 导入就要靠它解析;卸壳删包的同一提交删掉它。
+- 2026-12-04 · 3D · i18n 词典自有化:ui-mac 自有代码实际只读冻结 app 词典 1120 个键里的 97 个 —— 90 个 `desktop.*` 原生文案(跨进程契约,原生菜单要用)按语种放 `shared/desktop-native-translations.ts`(英文原文仍是 `desktop-menu-contract.ts`),另 7 个界面键并入 16 份自有词典。其余 1000 余键只服务冻结 app 自己的界面,随冻结包删除,不搬。
+- 2026-12-04 · 3D · **有状态消费方的数据源切换未在本车道完成**:`PermissionWatcher`/`PermissionDialog`(含 `engine-v1:` 指纹回落与只在 v1 卡上可达的「本次会话/在此项目」三种按钮判定)、`terminal-engine-adapter.tsx`、`review-panel.tsx`、`use-projects.ts`、`use-extensions.ts`、`package-account-auth.ts`、`background-problem-watcher.tsx`、`codepuppy-composer.tsx`/`composer-autocomplete.tsx` 的客户端、`pending-image-sends.ts`、`UpstreamDialogHost.tsx`。它们要读的 `useServer`/`useServerSync`/`useTerminalEngineHandle`/MCP 登录登记处,都要由 3A 外壳在同一棵 provider 树里各建一份;在 `AppInterface` 仍挂载时单独切任何一个,都会出现两份同步、两份登录登记处或无 provider 可读(ADR-037 决策 5)。指纹回落须与审批卡改读 `stores/engine-permissions` 同一提交删,且按钮判定改按请求事实(`metadata.policy`)而不是指纹前缀;`v2` 那一支与 `grantScope: project` 是否仍可达,按 2d 记录③在该提交先确认(`engine-adapter` 从不发项目范围)。归集成提交(挂 AppShell 的同一提交)。
+- 2026-12-04 · 3D · 纯模块只切了类型来源与数据源无关的部分(模型选择器/默认模型/输入框状态/模型契约/停靠区模型列表/MCP 登录卡改读 `shared/engine-types`);仍由冻结 store 喂数据的(`pending-image-sends`、时间线 `Message`/`Part`)保持 v1 类型,实测一切就在调用点断开(`session-timeline.tsx:152`)。
+- 2026-12-04 · 3D · 权威登记册 `adr033-decision-receipt`、`l1r-review-turn-supply` 改指 `renderer/services/engine-{approvals,events}.ts`,证明用例在 `services/engine-sync.test.ts`(原生客户端走生产连线、引擎换成内存实现),各带一次变异转红记录;未新增真引擎 `*.engine.cases.ts`。
+
+### 集成(3A + 3B + 3C + 3D 合入之后)
+
+- 已接线(`b0a9355880`):`AppShell` 是组合点,挂上 3C 的四节设置页(账户与用量、模型与服务商、记忆与存储、运行环境;卸载时撤)与顶栏 `ActivityPill`(「回到对话」:来源会话在侧栏清单里就打开,否则在来源目录开新对话)。四个 3C 页面去掉自带的 `PageScaffold`,页头由设置页给,一节一个标题;「记忆与存储」里 3A 的扩展存储组只在 3C 页没挂时兜底,可回收缓存只出现一次。证明:`test-component/app-shell.cases.ts`「设置页的账户、模型、记忆、运行环境四节挂的是 3C 的页面」(宿主行 10 → 11 条);去掉一条 `registerSettingsSlot` 实测转红。
+- 2026-12-04 · **`RootShell` 切换、卸 `AppInterface`、删五个冻结包 / `.tgz` / `engine-adapter/` / `frontend/` / `tabs-preclean` 未做**。brief 按「约 10 个有状态消费方」估算;实测(本分支 `e93301fa3d`):① 生产代码 34 个文件、15,822 行仍从冻结包或 `src/engine-adapter/` 取数据或类型 —— 时间线(`timeline-model` 1,614、`tool-card-model` 1,912、`tool-cards` 1,161、`process-fold` 766 等)、输入框停靠区与工作区、审阅、文件栏、终端、侧栏(`codepuppy-sidebar` 1,596、`use-projects` 809)、定制中心(`use-extensions` 1,191)、审批卡(766)、`composer-autocomplete`(852)、`index.tsx`(637,经 `AppInterface` 的 home / newSession / session 三个 surface、引导、恢复、深链);它们调的是冻结 v1 SDK(`client.session.promptAsync`、`client.file.list`、`client.find.files`…)与冻结 `useServerSync().session.data`,新 `services/engine-client` 与 `stores/engine-sync` 的入口与形状不同,逐个改调用点;② 96 个测试 / 用例 / 替身文件引冻结包或适配器(含单一审批面、会话第二次发送、时间线、`use-projects` 的真组件闸门),删包前要改到新 store 或随旧件删除;③ `src/engine-adapter/` 约 6 万行(含测试)。按 ADR-037 决策 5 这些只能在同一次切换里一起换代,不能先挂 `RootShell` 再逐个迁。建议拆分(依赖顺序,各自带真组件闸门):**I-1** 会话工作区数据层(时间线、停靠区、审阅、文件、终端改读 `stores/engine-sync` / `services/engine-client`;`timeline-markdown` 换 `features/timeline` 的 `RichMarkdown`,右栏换 `features/preview` 的 `SessionRightRail`,停靠区换 `features/session-dock`);**I-2** 侧栏项目、定制中心、后台问题、新对话、审批卡(同提交删 `engine-v1:` 指纹回落);**I-3** `index.tsx` 改挂 `RootShell` + `ShellRoutes` + `AppShell`(⌘K 文件结果打开到唯一预览页签),删 `@` 别名;**I-4** 删五包、`.tgz`、`engine-adapter/`、`frontend/`、`tabs-preclean`,同步 `codepuppy-check.sh` / `codepuppy-ci.yml`、north-star、`.gate-*`、各登记簿与文档。
+- 2026-12-04 · 运行环境页 WSL 的「打开设置」本次没接:新外壳里没有 WSL 设置面(旧入口在 `renderer/wsl/`),按钮在缺 `onOpenSettings` 时不显示;随 I-3 接到 WSL 连接管理。
+- 2026-12-04 · **I-4 已做(删包与登记)**:五个冻结包与 `.tgz`、`src/engine-adapter/`、`frontend/`(pin + 补丁)、`brand-i18n`/`patch-upstream`/锚点审计、`assert-frontend-patch-roundtrip.sh`、`tabs-preclean`(键常量并入 `process-fence-profile.ts`)删除;`bun install` 后单一 solid-js;`packages/ui-mac` 下(含测试)零处导入冻结包或适配器。本地门 `[2/14]` 与 CI 同名步、`bun-test-app` 两侧同删;north-star 自有包清单暂留五个已删包名(删除本身相对 `origin/alpha` 是 D,落主线后拿掉);`.gate-tests`/`.gate-light`/旧名、导航、设计与墙钟登记表去掉已删文件;权威登记册两项改指 `services/engine-sync.test.ts` / `engine-mcp-signin.ts`;界面清单的路由、侧栏、设置、搜索指向 `shell/` 与 `features/`。
+- 2026-12-04 · **I-4 之后仍红、归后续**(均因 Pass 1 的消费方改写而非删包):① P-15 `project-writable-navigation.test.ts` —— 新外壳的侧栏开项目 / 开会话与 ⌘K 打开会话不再先 `await recordWorkspaceOpen`(原 R1/R2/R4 在已删的旧侧栏与会话搜索里),这是围栏工作区登记的安全缺口,要在 `shell/chat-sidebar.tsx` 与命令面板接回再重登导航表;② `sessionNotFound`(`stores/engine-sync.tsx`)没有任何界面渲染,旧「找不到对话」页随冻结 app 删除;③「未恢复问题」入口 `sidebar/problems-entry.tsx` 保留但新外壳未挂载;④ 真组件用例里按旧形状写的:审批卡 12 条(卡片已不再画范围/期限事实)、终端适配器胶水与保活 8 条、文件栏 2 条、后台问题入口 5 条、时间线 binding 段(其替身改到 `stores/engine-sync` 前不生效)、`subprocess-cases` 中 `useCommand` 缺 provider 的 9 行、`model-contract.test.ts` 挂起;⑤ 打包版原生资源 `test-live/packaged-natives` 已改到原生客户端与 `pty-client`,未在打好的包上实跑。
+
+- 2026-12-04 · **Wave 3 Pass 3B(`a4efcdf44f`…本提交,PARTIAL)**。
+  - 已做:WSL「打开设置」接上 `features/runtimes/WslSettingsDialog.tsx`(118 行,设计系统零违规;读 `wslServers`:运行时、待重启、各发行版连接 / 启动 / 终端 / 移除、刷新),取代上一条「本次没接」;外壳重新写 `opencode.global.dat` 的 `tabs.recent`,main 的模型目录探针认新外壳的会话页签目录;深链回到自有消费端 `renderer/deep-link-bridge.ts`(校验、按序分发、只在本机服务器上消费;Pass 1 的 `drainDeepLinks` 只跳最后一条且不校验);`cli-installer` 启动脚本的深链前缀改由清单派生;`route-upstream-shape.test.ts` 随上游 Route 树删除而退役(外壳只经清单解析路径,`shell/routes.test.ts`);账户页改用单一登录态订阅;P-15 导航表重登深链三处。
+  - AC-14 审批卡:停靠审批只有 `PermissionDialog` 一张(编排器 Wave 3 派发书裁决);`features/session-dock` 的 `approvals` 槽生产不传,仅设计系统样张用例覆盖,未删。
+  - 测试夹具:`test-component/fake-engine.fixture.ts`(真原生客户端 + 真页签 / 布局 / 引擎服务器 / 同步 store,引擎在 `fetch` 后面)。
+
+| 证明 | 结果 |
+| --- | --- |
+| `bun run --cwd packages/ui-mac typecheck`、`--cwd packages/ext typecheck` | 0 错误(2,219 / 1,461 文件) |
+| `bun scripts/assert-frontend-design-system.ts` | exit 0(新五层零违规,存量 111 格 552 处与登记簿相等) |
+| `bash scripts/assert-module-size.sh` | exit 2(告警,不拦) |
+| `north-star-guard.sh` / `docs-gates.sh` / `bin/check-light` | 0 / 0 / 0 |
+| `ALPHA_ENV=dev bun run --cwd packages/ui-mac build` | exit 0 |
+| P-15、本地门对齐、旧名扫描、审批挂载棘轮 | 全绿 |
+| `app-shell.cases.ts` 14、`domain-surfaces.cases.ts` 12、`home-right-panel.cases.ts` 3 | 全绿 |
+| `model-contract.test.ts` 21(不再挂起)、`PermissionDialog.test.ts` 77、`files-core` 15、后台问题 9、深链 / 路由棘轮 73 | 全绿 |
+
+  - 本条记下的「仍红」已由 Pass 3D(`624cf92285`…`6c35bda981`)转绿,见下方 Pass 3D 一条;设置「自动批准」由 Pass 3C 接回。
+
+- 2026-12-05 · **Wave 3 Pass 3C(`5b08bf3bb6`…本提交,PARTIAL)**。
+  - 已做:设置「自动批准权限」接回消费方(#668):窗口唯一审批面 `PermissionWatcher` 读 `settings.permissions.autoApprove`,开时普通会话审批经同一本收据账本直接回「允许一次」、不弹卡;工作区外目录(`external_directory` / `metadata.directoryAccess`,写须经 main 围栏授权)、定制中心安装(`metadata.policy.install` / `codepuppy_hub_*`)与自动回复失败的那条照旧弹卡。判定在 `codepuppy-ui/permission-auto-approve.ts`;设置行说明改成它现在做的事(样张原文「命中自动接受规则」已无对应机制)。审批提交入口清单未增项(仍是 `services/engine-approvals.ts`)。
+  - 共享 preload 桩补 `sessionInspector`(输入框自带上下文圆环,缺它页面在模型 chip 前就抛错 —— 浏览器 `tooltip` / `composer-popover-gap` 超时的根因);视觉 harness 的输入框场景给 `EngineClient` 形状的客户端;`plugin-search-layout` 本就绿。
+  - `codepuppy-composer-model.cases.ts` 经 `engineClientOf` 把记账假体摆成 `services/engine-client` 边界(载荷原样记账,`{ error }` 信封 = 抛错);命令登记是 accessor;载荷不再带目录(客户端按会话自己解)。
+  - 右栏联动用例改指 `SessionRightRail`:`openFileViewer` 落唯一预览页签、第二个文件就地替换;常驻三页签、跳审查、顶栏开合。`SessionRailFiles` 只剩首页右栏在用。
+  - 时间线选区浏览器页去掉已删的 `MarkedProvider` / session-ui 样式。
+
+| 证明 | 结果 |
+| --- | --- |
+| `session-preview-surfaces.cases.ts`(宿主行 13 → 15)「设置「自动批准权限」(#668)」两条 | 全绿;判定不再排除工作区外目录 ⇒ 第一条转红(实测) |
+| 审批挂载棘轮、`takeover-adapter-coexistence`、`PermissionDialog`、P-15、进程围栏工作区、注入咽喉、目录写审批、本地门对齐、旧名扫描 | 180 / 0 |
+| `codepuppy-composer-model.component.test.ts` | 绿(子进程 127 条,原 64 红) |
+| `tooltip` / `composer-popover-gap` / `plugin-search-layout` 浏览器用例 | 4 / 3 / 1 全绿 |
+| `file-viewer.test.ts`、`session-rail-files.test.ts`、`session-timeline-selection.test.ts` | 全绿;`openFileViewer` 不开预览 ⇒ 转红(实测) |
+| `ui-mac` / `ext` typecheck、设计系统门、north-star、docs-gates、`bin/check-light`、`ALPHA_ENV=dev` 构建 | 0 错误 / exit 0 |
+
+  - 本条记下的「仍红」已由 Pass 3D 转绿,见下一条。
+
+- 2026-12-05 · **Wave 3 Pass 3D + Gemini R1 修复(`624cf92285`…本提交)**。
+  - Pass 3D:`hub-three-pages`、`mcp-needs-auth-wiring`、`use-projects`、`session-second-send`、`new-session-workspace` 改由 `fake-engine.fixture.ts` / `EngineClient` 边界驱动;终端、时间线与 `session-mounted-slots` 用例跑在原生引擎 store 上;停靠区、上下文圆环、会话 `⋯`、右栏角标与离开守卫的外壳挂载断言在 `session-mounted-slots.cases.ts`。
+  - Gemini 4 Carbon R1(`FIX-THEN-MERGE`,0 Blocker / 6 Major / 4 Minor + 2 ARCH)全部吸收:① 外框顶栏是唯一顶栏,会话面包屑挂进它的标题位,顶栏右侧加右栏开关;⌘K 文件与富块「在预览中打开」展开右栏,新对话 / 首页右栏取走 ⌘K 文件;② `session.inbox.cancelled` 撤掉排队气泡、`delivery.changed` 重读,排队栏动作做完立即重读;③「所有项目」记忆单独渲染、启动渲染一次,ext 与上下文圆环同读 `readMemoryContext`,空文件计 0 字节;④ 每张 `datatable` 富块默认可导出 CSV;⑤ 问题与后台活动四个模式都在,「回到对话」直接打开归档项目里的会话;⑥ 连接器应用在右栏唯一「预览」页签打开(进前后历史),删掉独立的 `McpAppRail`,换会话清空预览;另:冷启动页签读回即写回、系统通知点开回到会话、`isAppRenderer` 改读 `productWindows()`、`session-mounted-slots` 并入子进程宿主表(第 19 行)。
+
+| 证明 | 结果 |
+| --- | --- |
+| `subprocess-cases.test.ts` | 19 / 0(app-shell 15、session-preview-surfaces 17、session-mounted-slots 6) |
+| `session-timeline.test.ts` + `codepuppy-session-workspace.test.ts` | 26 / 0(时间线子进程 135 条) |
+| `memory-ipc`、`session-inspector-ipc`、`engine-sync`、`host-seams`、P-15、`locale-regression` | 63 / 0;ext `context-injection` 48 / 0 |
+| 变异转红(实测) | 去掉 `inbox.cancelled` 投影 / 排队栏重读 / CSV 默认导出 / 换会话清空预览,各自那条转红 |
+| `ui-mac` / `ext` typecheck、设计系统门(110 格 550 处)、`docs-gates`、north-star、`ALPHA_ENV=dev` 构建 | 0 错误 / exit 0 |
+
+  - 未覆盖:系统通知点开回到会话只有类型检查与 P-15 登记簿证明(`index.tsx` 的 `Window` 没有组件用例);`.gate-tests` 改动让本 PR 的门选全部测试。
 
 ## Slice 4 · 发版 v0.3.2(#1912)
 

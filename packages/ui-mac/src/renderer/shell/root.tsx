@@ -1,0 +1,222 @@
+// 窗口根:自有提供者栈 + 引擎连接门 + 路由 + 菜单命令桥 + 系统通知(#1911 3A,plan 2d-5 的外壳一侧)。
+//
+// 提供者顺序 = 依赖顺序:宿主(Platform)→ 主题 → 命令 → 对话框 → 页签/布局 → 引擎服务器(含同步 store)→
+// 连接门;工作区终端由对话叶按目录各包一份(WorkspaceTerminal)。路由只认 shared/route-manifest 的解析器(routes.ts),外壳不写第二张路由表。
+import { MemoryRouter, Route as RouterRoute, useBeforeLeave, useLocation, useNavigate } from "@solidjs/router"
+import { createEffect, createMemo, createSignal, onCleanup, onMount, Show, type Accessor, type JSX } from "solid-js"
+import type { DesktopTheme } from "../../shared/theme-contract"
+import { hrefFor, type Route } from "../../shared/route-manifest"
+import type { Platform } from "../services/platform"
+import { PlatformProvider, usePlatform } from "../stores/platform"
+import { ThemeProvider } from "../stores/theme"
+import { CommandProvider, useCommand } from "../stores/commands"
+import { DialogProvider } from "../stores/dialog"
+import { TabsProvider, TABS_STORAGE } from "../stores/tabs"
+import { LayoutProvider } from "../stores/layout"
+import { EngineServerProvider, ServerConnection, useServer, type EngineServer } from "../stores/engine-server"
+import { useServerSync } from "../stores/engine-sync"
+import { TerminalChannelProvider } from "../stores/terminal-channel"
+import { Button, EmptyState, Toaster } from "../design-system"
+import { settingsStore } from "../features/settings"
+import { registerAutomationRunOpener } from "../automations/automation-state"
+import { notificationFor, remindsFor, soundFor } from "./notifications"
+import { playNotificationSound } from "../services/notification-sound"
+import { resolveShellRoute } from "./routes"
+import { createPluginLeaveGuard, pluginSessionOf, windowPluginSessionBridge, type PluginSessionBridge } from "./session-lifecycle"
+
+export type RootShellProps = {
+  platform: Platform
+  mac: boolean
+  defaultThemeId: string
+  themes?: readonly DesktopTheme[]
+  engine: EngineServer
+  /** 连接门里的「重启本地引擎」。 */
+  restartEngine?: () => Promise<boolean>
+  /** 主进程菜单命令(id)的来源;缺省读 `window.api.onMenuCommand`。 */
+  onMenuCommand?: (listener: (id: string) => void) => () => void
+  /** 点系统通知时回到那个对话。 */
+  openSession?: (directory: string, sessionID: string) => void
+  children: JSX.Element
+}
+
+export function RootShell(props: RootShellProps) {
+  const storage = props.platform.storage()
+  return (
+    <PlatformProvider value={props.platform}>
+      <ThemeProvider defaultThemeId={props.defaultThemeId} themes={props.themes}>
+        <CommandProvider mac={props.mac}>
+          <DialogProvider>
+            <TabsProvider storage={props.platform.storage(TABS_STORAGE.bucket)}>
+              <LayoutProvider storage={storage}>
+                <EngineServerProvider server={props.engine}>
+                  <EngineGate engine={props.engine} restartEngine={props.restartEngine}>
+                    <MenuCommandBridge subscribe={props.onMenuCommand} />
+                    <TurnNotifications platform={props.platform} openSession={props.openSession} />
+                    {props.children}
+                  </EngineGate>
+                </EngineServerProvider>
+                <Toaster />
+              </LayoutProvider>
+            </TabsProvider>
+          </DialogProvider>
+        </CommandProvider>
+      </ThemeProvider>
+    </PlatformProvider>
+  )
+}
+
+/** 引擎连接门:第一次探活前显示启动屏;连不上给重试、重启本地引擎,有别的服务器时可以换过去。 */
+export function EngineGate(props: { engine: EngineServer; restartEngine?: () => Promise<boolean>; children: JSX.Element }) {
+  const [restarting, setRestarting] = createSignal(false)
+  onMount(() => onCleanup(props.engine.pollHealth()))
+  const healthy = () => props.engine.healthy()
+  const others = () => props.engine.list.filter((conn) => ServerConnection.key(conn) !== props.engine.key)
+  const restart = async () => {
+    if (!props.restartEngine) return
+    setRestarting(true)
+    try {
+      await props.restartEngine()
+      await props.engine.checkHealth()
+    } finally {
+      setRestarting(false)
+    }
+  }
+  return (
+    <Show
+      when={healthy() === true}
+      fallback={
+        <div class="ui-root ui-engine-gate" data-engine-gate={healthy() === undefined ? "starting" : "unreachable"}>
+          <Show when={healthy() === false} fallback={<EmptyState icon="loader" title="正在启动本地引擎" />}>
+            <EmptyState
+              icon="circle-alert"
+              title="连不上引擎"
+              description={props.engine.current?.displayName}
+              actions={
+                <>
+                  <Button variant="secondary" icon="refresh" onClick={() => void props.engine.checkHealth()}>
+                    重试
+                  </Button>
+                  <Show when={props.restartEngine}>
+                    <Button variant="primary" loading={restarting()} onClick={() => void restart()}>
+                      重启本地引擎
+                    </Button>
+                  </Show>
+                  <Show when={others()[0]}>
+                    {(next) => (
+                      <Button variant="ghost" onClick={() => props.engine.setActive(ServerConnection.key(next()))}>
+                        {`换到 ${next().displayName ?? next().http.url}`}
+                      </Button>
+                    )}
+                  </Show>
+                </>
+              }
+            />
+          </Show>
+        </div>
+      }
+    >
+      {props.children}
+    </Show>
+  )
+}
+
+/** 主进程菜单(新建对话、打开设置、侧栏开关、前进后退…)派发到同一个命令服务。 */
+function MenuCommandBridge(props: { subscribe?: (listener: (id: string) => void) => () => void }) {
+  const command = useCommand()
+  const subscribe = props.subscribe ?? ((listener: (id: string) => void) => window.api.onMenuCommand(listener))
+  onCleanup(subscribe((id) => command.trigger(id, "menu")))
+  return null
+}
+
+function TurnNotifications(props: { platform: Platform; openSession?: (directory: string, sessionID: string) => void }) {
+  const sync = useServerSync()
+  const settings = settingsStore()
+  onCleanup(
+    sync.on((directory, event) => {
+      const parentOf = (sessionID: string) => sync.directory(directory).state.session.find((session) => session.id === sessionID)?.parentID
+      if (!remindsFor(event, parentOf)) return
+      const current = settings.value()
+      void playNotificationSound(soundFor(event, current?.sounds))
+      const notice = notificationFor(event, current?.notifications)
+      if (!notice) return
+      void props.platform.notify(notice.title, notice.body, () => props.openSession?.(directory, notice.sessionID))
+    }),
+  )
+  return null
+}
+
+/**
+ * 每个工作区(服务器 + 目录)一份终端会话;换工作区时按键重建,旧的随之释放。
+ * 只包对话叶(会话 / 新对话 / 首页),不包路由:键一变,被包住的子树整棵重建 —— 包住路由就等于每开一个会话把路由重置回起点。
+ */
+export function WorkspaceTerminal(props: { workspace: Accessor<string | undefined>; children: JSX.Element }) {
+  const platform = usePlatform()
+  const engine = useServer()
+  const mac = platform.os === "macos"
+  const key = createMemo(() => {
+    const directory = props.workspace()
+    const conn = engine.current
+    return directory && conn ? `${ServerConnection.key(conn)}\n${conn.http.url}\n${directory}` : undefined
+  })
+  return (
+    <Show when={key()} keyed fallback={props.children}>
+      {(_) => (
+        <TerminalChannelProvider endpoint={{ url: engine.current!.http.url, directory: props.workspace()!, fetch: platform.fetch }} mac={mac} openLink={platform.openLink}>
+          {props.children}
+        </TerminalChannelProvider>
+      )}
+    </Show>
+  )
+}
+
+/**
+ * 路由:一条通配路由,地址经 route-manifest 解析;需要改写的地址(`/:dir`、旧会话地址)就地导航,其余交给 render。
+ * `router` 缺省用内存路由(桌面应用没有地址栏);集成方可传入带重载恢复的同型路由。
+ */
+export function ShellRoutes(props: { render: (route: Accessor<Route>) => JSX.Element; router?: typeof MemoryRouter }) {
+  const Router = props.router ?? MemoryRouter
+  return (
+    <Router>
+      <RouterRoute path="*all" component={() => <RouteOutlet render={props.render} />} />
+    </Router>
+  )
+}
+
+function RouteOutlet(props: { render: (route: Accessor<Route>) => JSX.Element }) {
+  const location = useLocation()
+  const navigate = useNavigate()
+  const server = useServer()
+  const outcome = createMemo(() => resolveShellRoute(location.pathname, location.search, server.list.map((conn) => ServerConnection.key(conn))))
+  createEffect(() => {
+    const next = outcome()
+    if (next.kind === "redirect") navigate(next.href, { replace: true })
+  })
+  // 自动化面板「打开运行会话」:后台自动化引擎加进本窗口的服务器清单,再去它的规范会话地址。
+  onCleanup(
+    registerAutomationRunOpener((connection, sessionID) => {
+      const key = server.add({ type: "http", http: { url: connection.url }, displayName: "后台自动化" })
+      navigate(hrefFor.session(key, sessionID))
+    }),
+  )
+  const route = createMemo<Route | undefined>((previous) => {
+    const next = outcome()
+    return next.kind === "render" ? next.route : previous
+  })
+  return (
+    <>
+      <PluginSessionLifecycle />
+      <Show when={route()}>{(current) => props.render(current)}</Show>
+    </>
+  )
+}
+
+/** 路由内:上报正在看的本机插件会话,并守住离开(等 SessionEnd 回执,见 session-lifecycle.ts)。 */
+export function PluginSessionLifecycle(props: { bridge?: PluginSessionBridge }) {
+  const location = useLocation()
+  const bridge = props.bridge ?? windowPluginSessionBridge()
+  const warn = (error: unknown) => console.warn("runtime-failed: package session view", error)
+  createEffect(() => void bridge.viewed(pluginSessionOf(location.pathname)).catch(warn))
+  onCleanup(() => void bridge.viewed(undefined).catch(warn))
+  useBeforeLeave(createPluginLeaveGuard({ current: () => location.pathname, leave: (input) => bridge.leave(input) }))
+  return null
+}

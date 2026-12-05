@@ -5,7 +5,7 @@ import { testEgressDial } from "../../test-component/egress-upstream-fixture"
 // Model fixture uses HTTPS through the same CONNECT port, so the production network profile is unmodified.
 import { afterAll, beforeAll, expect, test } from "bun:test"
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
-import appPlugin from "@opencode-ai/app/vite"
+import solidPlugin from "vite-plugin-solid"
 import { build } from "vite"
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, realpathSync, writeFileSync, symlinkSync, lstatSync, readlinkSync, renameSync, rmSync } from "node:fs"
 import { join, dirname } from "node:path"
@@ -222,8 +222,7 @@ beforeAll(async () => {
   attach(await readiness)
   await until(() => activity.snapshot().complete, "initial activity snapshot")
   const out = join(root, "render")
-  // @opencode-ai/app/vite is typed against its own vite copy; its last entry is the Solid plugin.
-  await build({ configFile: false, logLevel: "silent", plugins: [(appPlugin as unknown as import("vite").PluginOption[]).at(-1)], build: { outDir: out, lib: { entry: join(import.meta.dir, "../renderer/codepuppy-ui/network-egress-test-runtime.tsx"), formats: ["es"], fileName: () => "runtime.js" }, rollupOptions: { output: { inlineDynamicImports: true } } } })
+  await build({ configFile: false, logLevel: "silent", plugins: [solidPlugin()], build: { outDir: out, lib: { entry: join(import.meta.dir, "../renderer/codepuppy-ui/network-egress-test-runtime.tsx"), formats: ["es"], fileName: () => "runtime.js" }, rollupOptions: { output: { inlineDynamicImports: true } } } })
   GlobalRegistrator.register()
   Object.assign(globalThis, nativeHTTP)
   runtime = await import(pathToFileURL(join(out, "runtime.js")).href)

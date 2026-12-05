@@ -1,4 +1,4 @@
-import { ProviderIcon } from "@opencode-ai/ui/provider-icon"
+import { ProviderMark } from "../design-system/icons"
 import { brandIconId, NEUTRAL_BRAND_ICON } from "./model-picker-core"
 
 /** alpha-code#1558 品牌图标格(批准稿 docs/design/2026-10-30-req236-model-picker/frame.html):中性底 + 单色品牌图形,
@@ -16,7 +16,7 @@ export function BrandIcon(props: { brand?: string; size?: "sm" | "lg" }) {
       data-brand-icon={icon()}
       aria-hidden="true"
     >
-      <ProviderIcon id={icon()} />
+      <ProviderMark id={icon()} />
     </span>
   )
 }

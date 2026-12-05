@@ -91,7 +91,7 @@ const { writeShellEnvCache } = await import("./shell-env-cache")
 const { forkedSecretNames, resolveShellProbeRoots, preferAppEnv, preplanConfigFenceRoots, pushCredentialsToSidecar, SIDECAR_ENDPOINT_KEYS, spawnLocalServer, startupShellProbeFence } = await import("./server")
 const { configFenceLocations, resolveEngineRoots } = await import("./process-fence-profile")
 const { bootFenceWorkspaceTruth, readWorkspaceTruthOrThrow, writeWorkspaceTruth } = await import("./process-fence-workspaces")
-const { GLOBAL_RENDERER_STORE, TABS_KEY } = await import("./tabs-preclean")
+const { GLOBAL_RENDERER_STORE, TABS_KEY } = await import("./process-fence-profile")
 const { requestCatalogRefresh } = await import("./catalog-refresher")
 const { appliedCatalogPath, writeCatalogSnapshot } = await import("./codepuppy-live-allowlist")
 // REQ-159 `#1321`:生产 spawnLocalServer 在 fork 前做围栏计划(真 store / 真 sandbox-exec / 真原生模块路径);

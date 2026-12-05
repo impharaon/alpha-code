@@ -1,7 +1,7 @@
 // REQ-229 / REQ-230 视觉 harness 入口。场景经 `?scene=` 选择,`?theme=dark` 切深色。
 // 挂的全是生产组件(SessionTimelineView / ProcessRow / PermissionDialog / CodePuppyComposerRuntime);
 // 只有数据(消息、part、模型目录)与 IPC(window.api、SDK)是桩。
-import type { ModelV2Info, PermissionV2Request } from "@opencode-ai/sdk/v2/client"
+import type { ApprovalRequest as PermissionV2Request, ModelInfo as ModelV2Info } from "../src/shared/engine-types"
 import { render } from "solid-js/web"
 import { createSignal, type JSX } from "solid-js"
 import { researchTurn } from "../test-component/process-fold.fixture"
@@ -120,29 +120,26 @@ const projects = {
   reload: async () => {},
   createSession: async () => undefined,
   startChat: async () => undefined,
-  // 输入框场景:「+」菜单的助手一节与托盘「文件」的变更文件来自引擎,这里给一小组固定数据。
+  // 输入框场景:「+」菜单的助手一节与托盘「文件」的变更文件来自引擎,这里给一小组固定数据(形状 = services/engine-client 的 EngineClient)。
   sdk: () =>
     scene.startsWith("composer-")
       ? ({
-          v2: {
+          api: {
             agent: {
               list: async () => ({
-                data: {
-                  data: [
-                    { id: "general", description: "General-purpose agent", mode: "subagent" },
-                    { id: "explore", description: "Fast agent for exploring codebases", mode: "subagent" },
-                    { id: "docs", description: "写文档：报告、规范、设计说明", mode: "subagent" },
-                  ],
-                },
+                data: [
+                  { id: "general", description: "General-purpose agent", mode: "subagent" },
+                  { id: "explore", description: "Fast agent for exploring codebases", mode: "subagent" },
+                  { id: "docs", description: "写文档：报告、规范、设计说明", mode: "subagent" },
+                ],
               }),
             },
+            mcp: { resource: { catalog: async () => ({ data: { resources: [], templates: [] } }) } },
           },
-          command: { list: async () => ({ data: [] }) },
-          find: { files: async () => ({ data: ["src/config/pricing.ts"] }) },
-          vcs: {
-            status: async () => ({
-              data: [{ file: "/Users/me/orbit-web/src/pages/Pricing.tsx" }, { file: "/Users/me/orbit-web/src/config/pricing.ts" }],
-            }),
+          catalog: { commands: async () => [] },
+          file: {
+            find: async () => ["src/config/pricing.ts"],
+            status: async () => [{ file: "/Users/me/orbit-web/src/pages/Pricing.tsx" }, { file: "/Users/me/orbit-web/src/config/pricing.ts" }],
           },
         } as never)
       : undefined,

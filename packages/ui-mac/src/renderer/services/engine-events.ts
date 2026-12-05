@@ -5,7 +5,8 @@
 //   · location.shutdown → server.instance.disposed;agent/command/skill.updated → catalog.updated;project.updated(筛掉
 //     Code Puppy 自己的目录);permission.* / form.*(提问、MCP elicitation);
 //   · session.execution.* 合成 session.status / idle / error;会话属性变化重取会话;
-//   · 消息:流式增量直接转 message.part.delta;结构性事件后按存储重取最近一页,只发有变化的;收件箱排着的先投影,投递时换成落成那条;
+//   · 消息:流式增量直接转 message.part.delta;结构性事件后按存储重取最近一页,只发有变化的;收件箱排着的先投影,投递时换成落成那条,
+//     撤回时删掉;
 //     回退提交删掉的逐条 message.removed;回合边界取逐回合 diff(session.diff + 挂回用户消息 + 文件变化)。
 import type { SessionMessageInfo } from "@opencode/client/promise"
 import type { EngineApi, EngineRawEvent, EngineEvent, EngineInternalDirectories, Part, Session } from "../../shared/engine-types"
@@ -20,7 +21,7 @@ export const SNAPSHOT_WINDOW = 20
 const set = (...items: string[]) => new Set(items)
 const sessionEvents = (...names: string[]) => new Set(names.map((name) => `session.${name}`))
 export const SNAPSHOT_EVENTS = sessionEvents(
-  ...["inbox.enqueued", "inbox.delivered", "step.started", "step.streamed", "step.ended", "step.failed", "text.ended", "reasoning.ended"],
+  ...["inbox.enqueued", "inbox.delivered", "inbox.delivery.changed", "step.started", "step.streamed", "step.ended", "step.failed", "text.ended", "reasoning.ended"],
   ...["tool.input.started", "tool.input.ended", "tool.called", "tool.progress", "tool.success", "tool.failed", "synthetic", "skill.activated"],
   ...["shell.started", "shell.ended", "compaction.started", "compaction.ended", "compaction.failed", "message.content.updated"],
   ...["revert.staged", "revert.cleared", "revert.committed"],
@@ -236,6 +237,12 @@ export function createProjector(api: EngineApi, emit: EngineEmit, internalDirect
       queued.get(sessionID)?.delete(data.inboxID)
       if (queued.get(sessionID)?.size === 0) queued.delete(sessionID)
       delivered.set(sessionID, (delivered.get(sessionID) ?? new Set()).add(data.inboxID))
+    }
+    // 排着的输入被撤回(删掉、改回输入框):它投影出的那条用户消息一起撤掉,不留在时间线上。
+    if (type === "session.inbox.cancelled" && queued.get(sessionID)?.delete(data.inboxID)) {
+      if (queued.get(sessionID)?.size === 0) queued.delete(sessionID)
+      emitted.delete(`message:${data.inboxID}`)
+      emit(directory, { type: "message.removed", properties: { sessionID, messageID: data.inboxID } })
     }
     if (type === "session.revert.cleared") staged.delete(sessionID)
     if (type === "session.revert.committed") {

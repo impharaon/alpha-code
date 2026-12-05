@@ -1,14 +1,6 @@
 // `#1473`(REQ-229 AC1–AC3)工作过程投影:从生产装配(projectTimelineRows)出发。
 import { describe, expect, test } from "bun:test"
-import type {
-  AssistantMessage,
-  Message,
-  Part,
-  ReasoningPart,
-  TextPart,
-  ToolPart,
-  UserMessage,
-} from "@opencode-ai/sdk/v2/client"
+import type { AssistantMessage, Message, Part, ReasoningPart, TextPart, ToolPart, UserMessage } from "../../../shared/engine-types"
 import { RESEARCH_TURN_MS, RESEARCH_USER, researchTurn } from "../../../../test-component/process-fold.fixture"
 import {
   buildProcessSteps,

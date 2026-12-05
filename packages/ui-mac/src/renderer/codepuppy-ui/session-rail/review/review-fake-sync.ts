@@ -1,9 +1,9 @@
-// REQ-125 C2 / REQ-142 — test-only fake of the `useServerSync` typed channel.
-// The component cases install it via `mock.module("@opencode-ai/app", …)` so the
+// REQ-125 C2 / REQ-142 — test-only fake of the `useServerSync` store (stores/engine-sync).
+// The component cases install it via `mock.module("…/stores/engine-sync", …)` so the
 // real data containers run against a controllable, keyed store with the same
-// shape as the upstream channel: the synced `message` store keyed by sessionID
-// (REQ-142: turn diffs live on the turn's user message), an idempotent
-// `session.sync` loader, `ready`, and the global project list.
+// shape as the store the panel reads: `directory(dir).state` (status + the synced
+// `message` map keyed by sessionID; REQ-142: turn diffs live on the turn's user
+// message), an idempotent `session.sync` loader, and the global project list.
 import { createSignal } from "solid-js"
 
 export interface FakeProject {
@@ -18,29 +18,33 @@ const [projects, setProjects] = createSignal<FakeProject[]>(DEFAULT_PROJECTS)
 const [messages, setMessages] = createSignal<Record<string, unknown[] | undefined>>({})
 const syncCalls: string[] = []
 
-const sync = () => ({
-  get ready() {
-    return ready()
-  },
-  data: {
-    get project() {
+const sync = {
+  global: {
+    get projects() {
       return projects()
     },
   },
-  session: {
-    data: {
-      get message() {
-        return messages()
+  directory(_directory: string) {
+    return {
+      state: {
+        get status() {
+          return ready() ? ("ready" as const) : ("loading" as const)
+        },
+        get message() {
+          return messages()
+        },
       },
-    },
-    sync(sessionID: string) {
+    }
+  },
+  session: {
+    sync(_directory: string, sessionID: string) {
       syncCalls.push(sessionID)
       return Promise.resolve()
     },
   },
-})
+}
 
-/** Drop-in for the real `useServerSync` export: returns an accessor to the channel. */
+/** Drop-in for the real `useServerSync` export (stores/engine-sync): the same store shape the panel reads. */
 export function useServerSync() {
   return sync
 }

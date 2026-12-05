@@ -18,7 +18,9 @@ import { pushToast } from "./Toast"
 // 授权后若仍要登录,下一次读状态会把它放回来。
 import { createEffect, createResource, createSignal, onCleanup, type Accessor } from "solid-js"
 // CLIENT subpath only — the v2 barrel pulls Node-only deps that break the renderer (see ADR-008).
-import { createOpencodeClient } from "../../engine-adapter/contract/v1"
+import { createEngineClient, type EngineClient } from "../services/engine-client"
+import { streamEngineEvents } from "../services/engine-events"
+import { authenticateMcp, createMcpControl, createMcpSignIns } from "../services/engine-mcp-signin"
 import type { ServerInfo } from "../sidebar/use-projects"
 import { isConnected, isDisabled, isPending, needsAuth } from "../extensions/use-extensions"
 import { catalog } from "../extensions/catalog-source"
@@ -28,7 +30,7 @@ import { t } from "../i18n"
 import { putProblem } from "./problems"
 import { resolveProblem, startupQuietEnded } from "./Toast"
 
-type Client = ReturnType<typeof createOpencodeClient>
+type Client = EngineClient
 
 const keyOf = (name: string) => `connector\0${name}`
 
@@ -61,14 +63,20 @@ export function BackgroundProblemWatcher(props: { server: Accessor<ServerInfo | 
     if (!c) return
     let data: Record<string, unknown> | undefined
     try {
-      const r = await c.mcp.status({} as never)
-      if (r.error || !r.data) return
-      data = r.data as Record<string, unknown>
+      data = await createMcpControl(c.api).list()
     } catch {
       return
     }
     if (disposed || gen !== generation) return
     setStatus({ data })
+  }
+
+  /** 授权走窗口的同一份登录登记(壳层给了就用它,登录对话框据此显示)。 */
+  const authenticate = (c: Client, name: string, directory?: string) => {
+    const shared = props.server()?.auth
+    return shared
+      ? shared.mcp.authenticate(directory, name)
+      : authenticateMcp(c.api, { name, directory, openLink: (url) => window.api.openLink(url), track: createMcpSignIns().track })
   }
 
   createEffect(() => {
@@ -87,7 +95,7 @@ export function BackgroundProblemWatcher(props: { server: Accessor<ServerInfo | 
         const key = `connector\0${JSON.stringify([snapshot.identity.directory, snapshot.identity.server, snapshot.sidecarGeneration, snapshot.identity.attempt])}`
         next.add(key)
         putProblem({ key, title: `${displayName(name)} · ${presentation.reason}`, detail: presentation.detail, attention: false,
-          ...(presentation.action ? { action: { label: presentation.action.label, run: () => { void runConnectorLaunchAction(snapshot, presentation.action!.kind, (server) => c.mcp.auth.authenticate({ name: server, directory: snapshot.identity.directory })).catch((error) => pushToast({ kind: "error", title: error instanceof Error ? error.message : String(error) })) } } } : {}),
+          ...(presentation.action ? { action: { label: presentation.action.label, run: () => { void runConnectorLaunchAction(snapshot, presentation.action!.kind, (server) => authenticate(c, server, snapshot.identity.directory)).catch((error) => pushToast({ kind: "error", title: error instanceof Error ? error.message : String(error) })) } } } : {}),
         })
         continue
       }
@@ -100,7 +108,7 @@ export function BackgroundProblemWatcher(props: { server: Accessor<ServerInfo | 
           title: t("codepuppy.problems.connectorNeedsAuth", { name: title }),
           action: {
             label: t("codepuppy.ext.mcpAuthorize"),
-            run: () => void c.mcp.auth.authenticate({ name }).catch(() => undefined).then(() => readStatus()),
+            run: () => void authenticate(c, name).catch(() => undefined).then(() => readStatus()),
           },
           attention: true,
         })
@@ -118,16 +126,19 @@ export function BackgroundProblemWatcher(props: { server: Accessor<ServerInfo | 
   })
 
   async function follow(c: Client, signal: AbortSignal, gen: number) {
-    try {
-      const { stream } = await c.global.event({ signal } as never)
-      for await (const event of stream as AsyncIterable<{ payload?: { type?: string } }>) {
-        if (gen !== generation) break
-        const type = event?.payload?.type ?? ""
-        if (type.startsWith("mcp") || type === "server.instance.disposed") void readStatus()
-      }
-    } catch {
-      /* aborted on cleanup / transient; SDK auto-reconnects */
+    const onEvent = (_directory: string, event: { type: string }) => {
+      if (gen !== generation) return
+      if (event.type.startsWith("mcp") || event.type === "server.instance.disposed") void readStatus()
     }
+    const shared = props.server()?.events
+    if (shared) {
+      const stop = shared(onEvent)
+      signal.addEventListener("abort", stop, { once: true })
+      return
+    }
+    await streamEngineEvents(c.api, onEvent, { signal, internalDirectories: c.internalDirectories }).catch(() => {
+      /* aborted on cleanup / transient */
+    })
   }
 
   onCleanup(
@@ -157,7 +168,7 @@ export function BackgroundProblemWatcher(props: { server: Accessor<ServerInfo | 
     })
     void startupQuietEnded().then(() => {
       if (disposed || gen !== generation) return
-      client = createOpencodeClient({ baseUrl: info.baseUrl, ...(info.fetch ? { fetch: info.fetch } : {}) })
+      client = createEngineClient({ type: "sidecar", variant: "base", http: { url: info.baseUrl } }, info.fetch ? { fetch: info.fetch } : {})
       setWatching(true)
       void readStatus()
       void follow(client, abort.signal, gen)

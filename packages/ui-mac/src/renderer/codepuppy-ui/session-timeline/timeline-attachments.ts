@@ -13,7 +13,7 @@
 //   没有调用时看本机读取工具的逐服务状态(引擎 mcp.status,当下重新取):不可用 ⇒「读取失败:没有启动」;
 //   回合还在跑 ⇒ 准备中「等待本机读取工具」/ 就绪「已存到本机，等助手读取」;回合结束 ⇒「这一轮助手没有读取」。
 import { mediaAttachmentOf, VIDEO_MCP_NAME, type MediaAttachment } from "../../../shared/media-attachment"
-import type { FilePart, Part } from "../../../engine-adapter/contract/v1"
+import type { FilePart, Part } from "../../../shared/engine-types"
 import {
   ATTACHMENT_READ_TOOL,
   attachmentAbsolutePath,

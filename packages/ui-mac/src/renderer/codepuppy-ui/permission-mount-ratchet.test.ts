@@ -5,21 +5,10 @@ import { join, relative, resolve } from "node:path"
 import { frontendSurfaceById } from "../../shared/frontend-surface-manifest"
 
 const root = resolve(import.meta.dir, "../../../../..")
-const legacyDock = resolve(root, "packages/codepuppy-app/src/pages/session/composer/session-permission-dock.tsx")
-const composerRegion = await Bun.file(
-  resolve(root, "packages/codepuppy-app/src/pages/session/composer/session-composer-region.tsx"),
-).text()
-const composerState = await Bun.file(
-  resolve(root, "packages/codepuppy-app/src/pages/session/composer/session-composer-state.ts"),
-).text()
 const composerReskin = await Bun.file(
   resolve(root, "packages/ui-mac/src/renderer/codepuppy-ui/composer-reskin.css"),
 ).text()
 const renderer = await Bun.file(resolve(root, "packages/ui-mac/src/renderer/index.tsx")).text()
-const app = await Bun.file(resolve(root, "packages/codepuppy-app/src/app.tsx")).text()
-// #668:PermissionSurfaceClient 工厂从 app.tsx 抽成模块(闸门要挂载生产接线点,见下方白名单
-// 注释)。挂载唯一性的判据因此在两份文件上一起数,不是换个地方就不数了。
-const permissionSurface = await Bun.file(resolve(root, "packages/codepuppy-app/src/context/permission-surface.tsx")).text()
 const watcher = await Bun.file(
   resolve(root, "packages/ui-mac/src/renderer/codepuppy-ui/permission-watcher.tsx"),
 ).text()
@@ -28,20 +17,13 @@ const permissionDialog = await Bun.file(
 ).text()
 
 describe("Alpha Permission unique-mount ratchet", () => {
-  test("deletes the upstream dock, legacy submission path, and dedicated reskin", async () => {
-    expect(await Bun.file(legacyDock).exists()).toBeFalse()
-    expect(composerRegion).not.toContain("SessionPermissionDock")
-    expect(composerState).not.toContain("client.permission.respond")
+  test("the dedicated permission reskin stays deleted", async () => {
     expect(composerReskin).not.toContain('data-kind="permission"')
     expect(composerReskin).not.toContain("permission-patterns")
   })
 
-  test("mounts exactly once through the current Session SDK seam and records Alpha ownership", () => {
+  test("mounts exactly once from the window entry and records Code Puppy ownership", () => {
     expect(renderer.match(/<PermissionWatcher\b/g)).toHaveLength(1)
-    expect(renderer).toContain("permission: (props) =>")
-    expect(app).toContain("props.surfaces?.permission")
-    expect(`${app}${permissionSurface}`.match(/component=\{PermissionSurface\}/g)).toHaveLength(1)
-    expect(app).toContain("createPermissionSurfaceMount")
     expect(watcher).not.toContain("createOpencodeClient")
     expect(watcher).not.toContain("global.event")
     expect(frontendSurfaceById("inline.permission")).toMatchObject({
@@ -194,7 +176,7 @@ describe("审批决定提交入口:单一引用面白名单棘轮(#619 R3 Blocke
    *
    *  ── `#1662` 引擎 2.x 换代(`#1668` 适配器)显式更新 ──────────────────────────────────────
    *
-   *  6) 新增 `packages/ui-mac/src/engine-adapter/permission-replies.ts`(`permission.reply`;`#1697` 起回执账本归约定 `engine-adapter/contract/receipts.ts`,这个调用在审批端口 `engine-adapter/opencode2/approvals.ts`):冻结的 0.1.26 界面不改,
+   *  6) 新增引擎适配器的 `permission-replies.ts`(`permission.reply`;`#1697` 起回执账本归适配器约定层 `receipts.ts`,这个调用在适配器审批端口 `approvals.ts`):冻结的 0.1.26 界面不改,
    *     它照旧经上面已登记的入口(permission-surface / permission-v1-adapter / use-extensions)发 v1 / v2 回复;这些请求
    *     经 engineFetch 进适配器的路由表(routes.ts),由这一个模块合成回执并把决定交给 2.x 引擎(2.x 客户端的
    *     `api.permission.reply`:目标请求一次,「本次会话内允许」时再给已被新规则覆盖的同会话待审请求各回 `once`)。
@@ -205,17 +187,16 @@ describe("审批决定提交入口:单一引用面白名单棘轮(#619 R3 Blocke
    *  7) 新增 `packages/ui-mac/src/renderer/services/engine-approvals.ts`(`permission.reply`,`#1910` 2b,ADR-056 决定 2):
    *     6) 的审批端口在 Code Puppy 自有 services 层的替身 —— 同一份回执合同(回复前重读比指纹、了结集合取自
    *     `permission.replied`、幂等重放、陈旧 409),直接对原生 `@opencode/client` 回复。2e 删 `engine-adapter/` 时
-   *     6) 那条 `engine-adapter/opencode2/approvals.ts` 随之从本清单移除,只留这一条。 */
+   *     6) 那条适配器审批端口随之从本清单移除,只留这一条。
+   *
+   *  ── `#1911` 冻结前端与引擎适配器退役(ADR-056)显式更新 ─────────────────────────────────
+   *
+   *  8) `packages/codepuppy-{app,…}` 与 ui-mac 的引擎适配器目录整体删除:1)~6) 的冻结界面入口与适配器
+   *     出口随之消失(扫描根只剩 ui-mac/src)。审批的唯一提交方 = 7) 的 services/engine-approvals.ts。 */
   const SANCTIONED_ENTRY_HOLDERS = [
     // #1652 / #1724(I-11):turning a managed connector off rejects only its own pending approvals, and only main's
     // convergeManagedMcp does it (the Hub's renderer entry was retired); no grant is permitted.
     { file: "packages/ui-mac/src/main/package-mcp-activation.ts", token: "permission.reply", rejectOnly: true },
-    { file: "packages/codepuppy-app/src/context/permission-surface.tsx", token: "permission.reply" },
-    { file: "packages/codepuppy-app/src/context/permission-v1-adapter.ts", token: "permission.reply" },
-    { file: "packages/codepuppy-app/src/context/permission.tsx", token: "permission.reply" },
-    { file: "packages/codepuppy-app/src/utils/server-compat.ts", token: "permission.reply" },
-    { file: "packages/codepuppy-app/src/utils/server-compat.ts", token: "permission.respond" },
-    { file: "packages/ui-mac/src/engine-adapter/opencode2/approvals.ts", token: "permission.reply" },
     { file: "packages/ui-mac/src/renderer/services/engine-approvals.ts", token: "permission.reply" },
   ] as const
 
@@ -226,7 +207,7 @@ describe("审批决定提交入口:单一引用面白名单棘轮(#619 R3 Blocke
   test("permission 决定提交入口(reply/respond,含方括号等义形态)只出现在白名单接线点", () => {
     const offenders: Array<{ file: string; token: string }> = []
     const seen = new Set<string>()
-    for (const scanRoot of [resolve(root, "packages/codepuppy-app/src"), resolve(root, "packages/ui-mac/src")]) {
+    for (const scanRoot of [resolve(root, "packages/ui-mac/src")]) {
       for (const filePath of walkProduction(scanRoot)) {
         const normalized = normalize(readFileSync(filePath, "utf8"))
         for (const token of DECISION_ENTRY_TOKENS) {

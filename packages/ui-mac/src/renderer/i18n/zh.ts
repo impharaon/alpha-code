@@ -2530,4 +2530,11 @@ export const dict = {
   "codepuppy.mcp.rail.gotIt": "知道了",
   "codepuppy.mcp.rail.linkBlocked": "已阻止打开外部链接",
   "codepuppy.mcp.rail.requestBlocked": "已阻止该视图访问未允许的地址",
+  "command.palette": "命令面板",
+  "common.goBack": "返回",
+  "common.goForward": "前进",
+  "error.dev.rootNotFound": "未找到根元素。你是不是忘了把它添加到 index.html？或者 id 属性拼写错了？",
+  "session.error.notFound": "找不到这段对话",
+  "session.error.notFound.description": "它可能已经被删除。",
+  "session.error.notFound.newSession": "回到新对话",
 }

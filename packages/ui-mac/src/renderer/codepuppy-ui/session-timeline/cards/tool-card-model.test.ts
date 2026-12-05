@@ -1,7 +1,8 @@
 // REQ-125 C6 / #879 — 工具卡纯模型:identity 分派、四态、有界输出体、redactor 接线。
 // T1/T2/T5/T6/T7 的 mutation/negative gates 在 tool-card-provenance-gates.test.ts。
 import { describe, expect, test } from "bun:test"
-import type { ToolDisplaySnapshotV1, ToolPart, ToolState } from "@opencode-ai/sdk/v2/client"
+import type { ToolPart, ToolState } from "../../../../shared/engine-types"
+import type { ToolDisplaySnapshotV1 } from "@opencode/schema/tool-identity"
 import {
   boundedBlock,
   contextGroupSummaryOf,

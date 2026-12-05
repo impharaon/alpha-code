@@ -20,13 +20,6 @@ export type PermissionFingerprintFacts = {
 
 export type PermissionDecision = "once" | "always" | "reject"
 
-export const PERMISSION_V1_FINGERPRINT_PREFIX = "engine-v1:"
-
-/** 冻结界面 v1 通道给卡片铸的指纹(wire 上不带回;回复前复核时与快照指纹二者择一相等即可)。 */
-export function permissionV1Fingerprint(requestID: string): string {
-  return `${PERMISSION_V1_FINGERPRINT_PREFIX}${requestID}`
-}
-
 /** Canonical JSON:键按 localeCompare 排序、丢 undefined、数组保序。 */
 export function canonicalJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`

@@ -1,6 +1,6 @@
 // Slice 2c(#1910,ADR-056 决定 2):自动更新状态的自有契约。
 //
-// 逐字承接冻结包 `@opencode-ai/app/updater` 的 `UpdaterState` 联合;main 的 `updater-controller.ts`、preload 的类型面与
+// 逐字承接冻结包 `冻结 app 包/updater` 的 `UpdaterState` 联合;main 的 `updater-controller.ts`、preload 的类型面与
 // renderer 的更新入口(`sidebar/updater-state-surface.ts`)读同一份,零 import。
 
 export type UpdaterState =

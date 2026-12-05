@@ -2,7 +2,7 @@
 // (local-artifacts.engine.cases.ts 实跑:write 的入参 path/filePath 与 codepuppyDisplay → display、patch 的
 // metadata.files[] {relativePath, type:"add"}、subagent 的 metadata.sessionId、execute 的 metadata.toolCalls[])。
 import { describe, expect, test } from "bun:test"
-import type { Part } from "../../../../engine-adapter/contract/v1"
+import type { Part } from "../../../../shared/engine-types"
 import { SCOPE_ANCESTRY_MAX_DEPTH } from "./artifacts-core"
 import { localArtifactsRevision, readLocalArtifacts, scanLocalArtifacts, type SessionMessageWithParts } from "./local-artifacts"
 

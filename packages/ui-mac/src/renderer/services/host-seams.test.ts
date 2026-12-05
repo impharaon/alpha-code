@@ -3,7 +3,7 @@
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { DESKTOP_MENU, DESKTOP_NATIVE_ENGLISH, DESKTOP_NATIVE_LOCALES, desktopMenuVisible, type DesktopMenuEntry } from "../../shared/desktop-menu-contract"
-import { approveDirectoryBeforeReply, canonicalJson, permissionV1Fingerprint, prepareDirectoryWriteApproval, requestFingerprint } from "../../shared/permission-fingerprint"
+import { approveDirectoryBeforeReply, canonicalJson, prepareDirectoryWriteApproval, requestFingerprint } from "../../shared/permission-fingerprint"
 import { resolveColorMode, resolveThemeVariant, type DesktopTheme } from "../../shared/theme-contract"
 import type { WslServersEvent, WslServersPlatform, WslServersState } from "../../shared/wsl-types"
 import { CODEPUPPY_THEME } from "../theme-codepuppy"
@@ -58,7 +58,6 @@ describe("permission fingerprint (shared, ADR-033 receipt snapshot)", () => {
     expect(await requestFingerprint(request)).toBe("0913922fd0537981667df97374cffe7e7feba65c602620517c81bb846d883465")
     expect(await requestFingerprint({ ...request, tool: undefined })).toBe("44a291f287376488cc1fb1d646da4b9ad38ab803afd25b48b4c469ac30acf246")
     expect(await requestFingerprint({ ...request, patterns: ["/tmp/b/*"] })).not.toBe(await requestFingerprint(request))
-    expect(permissionV1Fingerprint("per_1")).toBe("engine-v1:per_1")
   })
 
   test("directory approval runs only for the clicked decision, same origin, until withdrawn", async () => {
@@ -240,7 +239,7 @@ describe("window stores: tabs, layout, commands, terminal, platform", () => {
     const raw = JSON.stringify([{ type: "session", server: "s", sessionId: "1" }, { type: "session", server: "s", sessionId: "1" }, { type: "draft", draftID: "d", server: "s", directory: "/w" }, { type: "x" }, 3])
     const tabs = parseTabs(raw)
     expect(tabs).toHaveLength(2)
-    expect(promoteDraft(tabs, "d", { server: "s", sessionId: "2" })[1]).toEqual({ type: "session", server: "s", sessionId: "2" } satisfies Tab)
+    expect(promoteDraft(tabs, "d", { server: "s", sessionId: "2" })[1]).toEqual({ type: "session", server: "s", sessionId: "2", directory: "/w" } satisfies Tab)
     expect(parseTabs("{")).toEqual([])
   })
 
@@ -252,9 +251,32 @@ describe("window stores: tabs, layout, commands, terminal, platform", () => {
     await tick()
     expect(state.ready()).toBe(true)
     expect(state.all().map((tab) => (tab.type === "draft" ? tab.draftID : tab.sessionId))).toEqual(["1", "draft_1"])
+    // 读回之前的改动(冷启动深链打开的页签)一读回就写进存储,不等下一次改动。
+    expect(JSON.parse(storage.data.get("tabs")!).map((tab: Tab) => (tab.type === "draft" ? tab.draftID : tab.sessionId))).toEqual(["1", "draft_1"])
     state.updateDraft(draft.draftID, { directory: "/other" })
     expect(state.draft("draft_1")?.directory).toBe("/other")
     expect(JSON.parse(storage.writes.at(-1)![1])).toHaveLength(2)
+  })
+
+  test("tabs: when the stored list cannot be read, changes made before that still persist", async () => {
+    const storage = { ...memoryStorage(), getItem: async () => Promise.reject(new Error("unreadable")) }
+    const state = createTabsState(storage, () => "draft_1")
+    state.newDraft({ server: "s", directory: "/w" })
+    await tick()
+    expect(state.ready()).toBe(true)
+    expect(JSON.parse(storage.data.get("tabs")!)).toEqual([{ type: "draft", draftID: "draft_1", server: "s", directory: "/w" }])
+  })
+
+  test("tabs.recent: the tab being looked at is written as { key } next to the tab list, once per change", async () => {
+    const storage = memoryStorage()
+    const state = createTabsState(storage, () => "draft_1")
+    await tick()
+    const draft = state.newDraft({ server: "sidecar", directory: "/w" })
+    state.markRecent(draft)
+    state.markRecent(draft)
+    state.markRecent({ type: "session", server: "sidecar", sessionId: "ses_1", directory: "/p" })
+    const recent = storage.writes.filter(([key]) => key === "tabs.recent").map(([, value]) => JSON.parse(value))
+    expect(recent).toEqual([{ key: "draft:draft_1" }, { key: "sidecar\nses_1" }])
   })
 
   test("layout file tabs: neighbour takes over on close, per-session persistence", async () => {

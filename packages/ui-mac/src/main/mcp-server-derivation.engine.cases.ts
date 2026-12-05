@@ -21,8 +21,8 @@ import { createManagedMcpConvergence } from "./package-mcp-activation"
 import { credentialsPublished } from "./sidecar-credentials"
 import { findRecordV2 } from "./packages-store/queries"
 import { setInstallStateByKey } from "./ext-install-planner"
-import { createEngineFetch } from "../engine-adapter"
-import { createOpencodeClient } from "../engine-adapter/contract/v1"
+import { createEngineClient } from "../renderer/services/engine-client"
+import { createMcpControl } from "../renderer/services/engine-mcp-signin"
 
 const sandbox = engineSandbox()
 const model = scriptedModel()
@@ -58,24 +58,19 @@ test("disabled local MCP survives startup and the installed-list enable path con
   const engine = await host.start()
   engines.push(engine)
   const origin = new URL(engine.url).origin
-  const client = createOpencodeClient({
-    baseUrl: origin, directory: host.slot.projectDirectory,
-    fetch: createEngineFetch({
-      isEngineOrigin: (value) => value === origin,
-      fetch: ((input, init) => engine.fetch(new Request(input, init))) as typeof fetch,
-    }) as typeof fetch,
-  })
-  expect((await client.mcp.status({}, { throwOnError: true })).data?.["local-files"]).toEqual({ status: "disabled" })
+  const mcp = createMcpControl(createEngineClient({ type: "http", http: { url: origin } }, { fetch: ((input, init) => engine.fetch(new Request(input, init))) as typeof fetch }).api)
+  const statusOf = async () => (await mcp.list(host.slot.projectDirectory))["local-files"]
+  expect(await statusOf()).toEqual({ status: "disabled" })
   expect(fs.existsSync(pidFile)).toBe(false)
   expect(await setInstallStateByKey({ type: "mcp", name: "local-files", scope: "global", state: "enabled" }, {
      advisoryGate: () => ({ allowed: true }), resolveEntry: async () => null, resolvePackage: async () => { throw Error("not a catalog package") },
   })).toEqual({ ok: true })
   expect(findRecordV2(root, "mcp", "local-files")?.desiredState).toBe("enabled")
   await createManagedMcpConvergence({ credentialsPublished, root: () => root, awaitServer: async () => ({ url: engine.url, username: "opencode", password: `cp-${name}` }), directory: () => host.projectDirectory, userDataPath: () => userData })(["local-files"])
-  let status = (await client.mcp.status({}, { throwOnError: true })).data?.["local-files"]
+  let status = await statusOf()
   for (let attempt = 0; status?.status === "pending" && attempt < 100; attempt++) {
     await Bun.sleep(100)
-    status = (await client.mcp.status({}, { throwOnError: true })).data?.["local-files"]
+    status = await statusOf()
   }
   expect(status).toEqual({ status: "connected" })
   expect(fs.existsSync(pidFile)).toBe(true)

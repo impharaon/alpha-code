@@ -1,8 +1,9 @@
 // Icon / BrandIcon:lucide 线性图标(1.75 描边)与真实品牌标记。尺寸与描边写在 svg 自身属性上,
 // 同时带尺寸类(s12/s14/s18/s20),在 .ui-root 里与样式表的尺寸规则一致;没有 label 时对读屏隐藏。
 import { BRAND_PATHS, ICON_PATHS, type BrandName, type IconName } from "./icon-paths"
+import { PROVIDER_MARKS, type ProviderMarkName } from "./provider-marks"
 
-export type { BrandName, IconName }
+export type { BrandName, IconName, ProviderMarkName }
 export type IconSize = 12 | 14 | 16 | 18 | 20
 
 const STROKE: Record<IconSize, number> = { 12: 2.2, 14: 2, 16: 1.75, 18: 1.6, 20: 1.5 }
@@ -42,4 +43,10 @@ export function BrandIcon(props: { name: BrandName; size?: 14 | 16 | 20 | 24 | 3
       innerHTML={BRAND_PATHS[props.name]}
     />
   )
+}
+
+/** 模型供应商的单色品牌图形(随 currentColor,尺寸由外层样式定);表外 id 用通用图形。装饰性,读屏不读。 */
+export function ProviderMark(props: { id: string }) {
+  const mark = () => PROVIDER_MARKS[(props.id in PROVIDER_MARKS ? props.id : "synthetic") as ProviderMarkName]
+  return <svg data-provider-mark={props.id} viewBox={mark().viewBox} aria-hidden="true" innerHTML={mark().body} />
 }

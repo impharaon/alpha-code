@@ -16,7 +16,7 @@ import { testEgressDial } from "../../test-component/egress-upstream-fixture"
 //     决定者标记(`#1698`)在生产构建器写的启动文档 network.egressProxy 里;
 //   · 真 webfetch 入口(OpenCode 2 自己的 webfetch):一个本机 OpenAI 兼容替身(平台节点经启动文档的 platform.modelProxyBaseURL 指向它)让模型一次调用
 //     六个 webfetch,引擎照常执行、照常结算、照常落库;本文件经引擎监听端口读回**持久化的消息**,再用桌面的生产适配层
-//     (engine-adapter/v1-shapes.ts toV1Messages)投影成时间线读的工具记录。
+//     (renderer/services/engine-shapes.ts toMessages)投影成时间线读的工具记录。
 // 五种靶 ⇒ metadata.codepuppyNetFailure.layer:代理 403 ⇒ policy、`.invalid` ⇒ dns(503)、拒连 ⇒ tcp(502)、拨号黑洞 ⇒ tcp(504)、
 // 隧道开了上游只收不回 ⇒ tls-silent;第六个用 webfetch 自己的期限 ⇒ timeout。
 // main 臂:同一 Electron node 不设代理直连只收不回的监听 ⇒ 生产分类模块按 main 路径说 connect-timeout(不是 tls-silent)。
@@ -49,8 +49,8 @@ import { credentialLayout, readCredentialTable, secretFilePath } from "./codepup
 import { buildCodePuppyBootstrap } from "./codepuppy-bootstrap-build"
 import { writeEngineConfigForFork } from "./engine-explicit-config"
 import { ISOLATED_KEYS, isInside, isolatedEnv, testRoot } from "../../../../scripts/test-isolation/env"
-import { toV1Messages } from "../engine-adapter/opencode2/v1-shapes"
-import type { ToolPart } from "@opencode-ai/sdk/v2/client"
+import { toMessages } from "../renderer/services/engine-shapes"
+import type { ToolPart } from "../shared/engine-types"
 import { toolCardBodyOf } from "../renderer/codepuppy-ui/session-timeline/cards/tool-card-model"
 import { netFailureCopy } from "../renderer/codepuppy-ui/net-failure-copy"
 import { setLocale } from "../renderer/i18n"
@@ -272,8 +272,8 @@ describeDarwin("`#1572` AC4 真栈:Electron 内嵌 node + 真出网代理 + 真 
     const session = (await api("POST", "/api/session", { location: { directory: workspace }, model: { id: "m", providerID: "codepuppy" } }))!.data as { id: string }
     await api("POST", `/api/session/${session.id}/prompt`, { text: "fetch them" })
     await api("POST", `/api/experimental/session/${session.id}/wait`)
-    const stored = (await api("GET", `/api/session/${session.id}/message?order=asc&limit=200`))!.data as Parameters<typeof toV1Messages>[1]
-    records = toV1Messages(session.id, stored)
+    const stored = (await api("GET", `/api/session/${session.id}/message?order=asc&limit=200`))!.data as Parameters<typeof toMessages>[1]
+    records = toMessages(session.id, stored)
       .flatMap((m) => m.parts)
       .filter((p): p is (typeof p & ToolRecord) => p.type === "tool" && (p as { tool?: string }).tool === "webfetch")
     console.log(`[#1572 真栈] ${records.map((r) => `${r.state.input.url?.split("/")[2]} → ${r.state.status} ${JSON.stringify(r.state.metadata?.codepuppyNetFailure)}`).join(" | ")}`)

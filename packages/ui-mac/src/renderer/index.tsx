@@ -156,6 +156,9 @@ function RestoredRouter(props: MemoryRouterProps) {
   return createComponent(MemoryRouter, mergeProps(props, { history: restoredHistory() }))
 }
 
+/** 点系统通知回到那段对话:通知监听在路由之外(RootShell),导航在路由里的窗口(Window)登记。 */
+let openFromNotification: ((directory: string, sessionID: string) => void) | undefined
+
 /** 当前对话所在目录:会话按引擎登记的目录,新对话按草稿目录。终端(按目录各一份)、权限、定制中心「本项目」都读它。 */
 const [workspaceDirectory, setWorkspaceDirectory] = createSignal<string | undefined>()
 
@@ -219,6 +222,7 @@ render(() => {
               themes={[CODEPUPPY_THEME]}
               engine={engine}
               restartEngine={() => platform.restart().then(() => true)}
+              openSession={(directory, sessionID) => openFromNotification?.(directory, sessionID)}
             >
               <ShellRoutes router={RestoredRouter} render={(route) => <Window route={route} engine={engine} />} />
             </RootShell>
@@ -308,6 +312,12 @@ function Window(props: { route: Accessor<Route>; engine: EngineServer }) {
     tabs.addSessionTab({ server: key, sessionId: session.id, directory: session.directory })
     navigate(hrefFor.session(key, session.id))
   }
+  // 系统通知「回到对话」:切到对话模式,按 R2 同一条路打开(登记 + 导航)。
+  openFromNotification = (directory, sessionID) => {
+    setShellMode("chat")
+    void openSession({ id: sessionID, directory, title: "", projectID: "", updated: 0 })
+  }
+  onCleanup(() => (openFromNotification = undefined))
   /** R4:⌘K 搜索结果打开一段对话。 */
   const openSearchResult = async (session: CodePuppySession) => {
     const key = serverKey()

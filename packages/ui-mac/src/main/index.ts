@@ -910,7 +910,7 @@ const main = Effect.gen(function* () {
   if (networkEgress) configureEgressGrantApproval(networkEgress)
   registerNetworkEgressIpcHandlers({ ipc: ipcMain, windows: productWindows, service: networkEgress })
   // #1886 r2:MCP 2026 的三处界面 —— 技能同意条、任务卡、右栏 App 视图 —— 都经交互用引擎的运行面中继(Option B)。
-  const isAppRenderer = (id: number) => BrowserWindow.getAllWindows().some((window) => window.webContents.id === id)
+  const isAppRenderer = (id: number) => productWindows().some((window) => window.webContents.id === id)
   const mcpAppBindings = new Set<string>()
   registerMcpIpc({ isAppRenderer, consents: mcpSkillConsents, runtime: mcpRuntime, onTaskChange: onMcpRuntimeChange, appBindings: mcpAppBindings })
   registerActivityIpc({ isAppRenderer })

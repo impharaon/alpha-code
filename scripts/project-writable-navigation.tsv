@@ -35,6 +35,8 @@ packages/ui-mac/src/renderer/index.tsx	startChat	navigate	1	consume:user-consume
 packages/ui-mac/src/renderer/index.tsx	startChat	hrefFor.newSession	1	consume:user-consume
 packages/ui-mac/src/renderer/index.tsx	Window	reference openSession	1	reference:R2
 packages/ui-mac/src/renderer/index.tsx	openSession	recordWorkspaceOpen	1	record:R2
+packages/ui-mac/src/renderer/index.tsx	Window	reference openSession	2	reference:R2
+packages/ui-mac/src/renderer/index.tsx	openSession	reference openSession	1	reference:R2
 packages/ui-mac/src/renderer/index.tsx	openSession	navigate	1	consume:user-consume
 packages/ui-mac/src/renderer/index.tsx	openSession	hrefFor.session	1	consume:user-consume
 packages/ui-mac/src/renderer/index.tsx	Window	reference openSearchResult	1	reference:R4

@@ -189,6 +189,25 @@ describe("engine sync: live projection into the directory store", () => {
     sync.dispose()
   })
 
+  test("a cancelled queued input leaves the timeline; a delivery change refreshes the page", async () => {
+    const { engine, sync, state, event } = await connected()
+    engine.state.messages = [user("msg_u", "hi"), assistant("msg_a", [{ type: "text", text: "busy" }])]
+    event("session.inbox.enqueued", { inboxID: "msg_z", item: { type: "user", payload: { text: "later" } } })
+    await waitFor(() => !!state.message[S]?.some((message) => message.id === "msg_z"), "queued bubble")
+
+    const reads = () => engine.calls.filter((call) => call.path === `/api/session/${S}/message`).length
+    const before = reads()
+    event("session.inbox.delivery.changed", { inboxID: "msg_z", delivery: "steer" })
+    await waitFor(() => reads() > before, "snapshot after delivery change")
+
+    event("session.inbox.cancelled", { inboxID: "msg_z" })
+    await waitFor(() => !state.message[S]?.some((message) => message.id === "msg_z"), "cancelled bubble removed")
+    // 撤回的那条改回输入框后重新排队:同一 id 再出现,不被「已发过」挡掉。
+    event("session.inbox.enqueued", { inboxID: "msg_z", item: { type: "user", payload: { text: "later, edited" } } })
+    await waitFor(() => (state.part.msg_z?.[0] as { text?: string } | undefined)?.text === "later, edited", "re-queued bubble")
+    sync.dispose()
+  })
+
   test("events that arrive while the bootstrap snapshot is in flight win over that snapshot", async () => {
     const engine = fakeEngine()
     engine.state.active = { [S]: {} }

@@ -122,6 +122,8 @@ export function SessionComposerDock(props: {
   /* ── AC-14 排队的后续输入:引擎收件箱(session.inbox)是权威;本会话的状态/消息变化时重读一次(在途只读一份)。 */
   const [queued, setQueued] = createSignal<readonly QueuedItem[]>([])
   const [inbox, setInbox] = createSignal<InboxQueue>()
+  /** 当前会话收件箱的重读(在途只读一份);换会话随之换掉。 */
+  let refreshQueued: (() => Promise<void>) | undefined
   createEffect(
     on(
       () => identity()?.sessionID,
@@ -147,6 +149,7 @@ export function SessionComposerDock(props: {
           }
         }
         setInbox(queue)
+        refreshQueued = refresh
         void refresh()
         onCleanup(
           sync.on((_directory, event) => {
@@ -158,9 +161,14 @@ export function SessionComposerDock(props: {
       },
     ),
   )
+  /** 排队栏的动作(立即插入 / 移除 / 清空 / 改回输入框):做完立刻重读收件箱,排队栏不等下一条引擎事件才更新。 */
   const queuedAction = (run: (queue: InboxQueue) => Promise<unknown>) => {
     const queue = inbox()
-    if (queue) void run(queue).catch((error) => console.warn("[session] inbox action failed", error))
+    const refresh = refreshQueued
+    if (queue)
+      void run(queue)
+        .catch((error) => console.warn("[session] inbox action failed", error))
+        .then(() => (inbox() === queue ? refresh?.() : undefined))
   }
 
   // `#1399`:两个投影都已按当前身份收窄(feed 随身份重建、question 按 sessionID 读),发布值天然 I8;

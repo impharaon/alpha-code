@@ -289,5 +289,7 @@ cases 文件头记录了逐条反向验证(去掉身份比较、坏格式收起�
 - 依据:owner U-05「本session 作为 0.3.2 的发包全部纳入本期开发」;发布流程归 delivery-ship。
 - 范围:版本号、`CHANGELOG.md`、签名与公证的 macOS 包;发布与流量切换须 owner 明确授权(生产门)。
 
+- 准备(2026-12-05,#1912):`ALPHA_ENV=prod OPENCODE_CHANNEL=prod bun run release:prep 0.3.2` 一次完成版本号、两处 consumer pin、`bun.lock` 与离线目录回放(目录仍为 `2026-12-03.1`,无变化);`CHANGELOG.md` 写入 `0.3.2`;北极星自有包清单拿掉已删除的五个冻结前端落点。打包、签名公证与发布留待 delivery-ship 与 owner 授权。
+
 ### 偏离记录
-暂无
+- `release:prep` 的预检要在 `ALPHA_ENV=prod OPENCODE_CHANNEL=prod` 下跑:不带时 prod 构建配置检查报 `[environments] ALPHA_ENV missing`(第一次运行即停在此处,版本文件已写、重跑幂等)。

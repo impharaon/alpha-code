@@ -7,6 +7,7 @@ import {
   Button,
   Chart,
   DataTable,
+  downloadCsvFile,
   EntityDetailHeader,
   InlineNotice,
   QuotaMeter,
@@ -109,18 +110,9 @@ export function AccountUsagePage(props: { now?: () => number }) {
       </SettingGroup>
       <AsyncBoundary state={asState(ledger(), ledger.loading, refetchLedger, (value) => value.transactions.length === 0)} empty={<InlineNotice tone="neutral">还没有账单记录</InlineNotice>}>
         {(value: { transactions: AccountTransaction[] }) => (
-          <DataTable label="账单" title="账单" columns={columns} rows={rows(value.transactions)} rowKey={(row) => String(row.seq)} exportName="账单" onExportCsv={(content, name) => downloadCsv(content, name)} />
+          <DataTable label="账单" title="账单" columns={columns} rows={rows(value.transactions)} rowKey={(row) => String(row.seq)} exportName="账单" onExportCsv={downloadCsvFile} />
         )}
       </AsyncBoundary>
     </>
   )
-}
-
-function downloadCsv(content: string, fileName: string) {
-  const url = URL.createObjectURL(new Blob([content], { type: "text/csv;charset=utf-8" }))
-  const anchor = document.createElement("a")
-  anchor.href = url
-  anchor.download = fileName
-  anchor.click()
-  URL.revokeObjectURL(url)
 }

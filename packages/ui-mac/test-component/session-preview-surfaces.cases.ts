@@ -91,7 +91,7 @@ const CALLOUT = "```callout warning 9 月退款率升到 3.8%\n集中在**两款
 const MATH = "```math\n\\Delta m = \\sum_i w_i m_i\n```"
 const owner = { workspace: { serverKey: "local", directory: "/p" }, sessionID: "s1", messageID: "m1" }
 
-describe("时间线富块(AC-08)", () => {
+describe("时间线富块", () => {
   test("图表、数据表、提示、公式都在回答里直接可读;行内公式也排好", () => {
     mount(() => timeline.RichMarkdown({ text: ["毛利率 $m = (R - C) / R$。", CHART, TABLE, CALLOUT, MATH].join("\n\n") }))
     expect(host.querySelectorAll("[data-rich-state='ready']").length).toBe(4)
@@ -205,6 +205,37 @@ describe("时间线富块(AC-08)", () => {
     expect(expanded).toEqual([{ kind: "RichBlockSnapshot", ...owner, blockKey: "b0", contentHash: expect.any(String), markdown: expect.stringContaining('"columns"') }])
   })
 
+  test("没给导出去处的数据表(时间线正文、展开的快照)也有「导出 CSV」,存成本机文件", async () => {
+    const downloads: Array<{ name: string; content: string }> = []
+    const createURL = URL.createObjectURL
+    const revokeURL = URL.revokeObjectURL
+    const anchorClick = HTMLAnchorElement.prototype.click
+    const blobs = new Map<string, Blob>()
+    URL.createObjectURL = (blob: Blob) => {
+      const url = `blob:test/${blobs.size}`
+      blobs.set(url, blob)
+      return url
+    }
+    URL.revokeObjectURL = () => {}
+    let pending: Promise<void> | undefined
+    HTMLAnchorElement.prototype.click = function (this: HTMLAnchorElement) {
+      const name = this.download
+      pending = blobs.get(this.getAttribute("href")!)!.text().then((content) => void downloads.push({ name, content }))
+    }
+    try {
+      mount(() => timeline.RichMarkdown({ text: TABLE }))
+      click(byLabel("导出 CSV"))
+      await pending
+      expect(downloads).toHaveLength(1)
+      expect(downloads[0]!.name).toBe("数据表.csv")
+      expect(downloads[0]!.content).toContain("地区,营收")
+    } finally {
+      URL.createObjectURL = createURL
+      URL.revokeObjectURL = revokeURL
+      HTMLAnchorElement.prototype.click = anchorClick
+    }
+  })
+
   test("记住的高度在重新挂载时先占位,读者正在看的位置不跳", () => {
     const heights = timeline.createHeightCache()
     mount(() => timeline.RichMarkdown({ text: CHART, heights, layoutKey: () => "w20" }))
@@ -230,7 +261,7 @@ describe("时间线富块(AC-08)", () => {
 const ws = { serverKey: "local", directory: "/p" }
 const snapshot = (kind: string, body: string): PreviewSource => ({ kind: "RichBlockSnapshot", workspace: ws, sessionID: "s1", messageID: "m1", blockKey: kind, contentHash: kind, markdown: `\`\`\`${kind}\n${body}\n\`\`\`\n` })
 
-describe("右栏唯一预览(AC-05)", () => {
+describe("右栏唯一预览", () => {
   test("三个常驻页签;打开内容才出现一个预览页签,继续打开就地替换,前后可翻,关闭后回到文件", async () => {
     const store = preview.createPreviewStore()
     mount(() =>
@@ -366,7 +397,7 @@ describe("右栏唯一预览(AC-05)", () => {
   })
 })
 
-describe("输入框上方的停靠区(AC-14)", () => {
+describe("输入框上方的停靠区", () => {
   const request = (id: string) => ({
     id,
     sessionID: "s1",

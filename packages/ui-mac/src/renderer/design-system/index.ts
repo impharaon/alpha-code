@@ -36,7 +36,7 @@ export * from "./patterns/approval"
 
 // Tier 4 数据、代码与富媒体
 export * from "./rich/data-table"
-export { compareCells, csvFileContent, nextSort, sortRows, toCsv, type Cell, type Row, type SortDir, type SortState } from "./rich/table"
+export { compareCells, csvFileContent, downloadCsvFile, nextSort, sortRows, toCsv, type Cell, type Row, type SortDir, type SortState } from "./rich/table"
 export * from "./rich/chart"
 export { chartColor, niceScale } from "./rich/chart-geometry"
 export * from "./rich/code"

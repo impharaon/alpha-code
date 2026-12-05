@@ -7,7 +7,7 @@
 import { marked } from "marked"
 import type { JSX } from "solid-js"
 import { render } from "solid-js/web"
-import { Chart, DataTable, DiagramFrame, Icon, IconButton, InlineNotice, type DataColumn, type IconName } from "../../design-system"
+import { Chart, DataTable, DiagramFrame, downloadCsvFile, Icon, IconButton, InlineNotice, type DataColumn, type IconName } from "../../design-system"
 import { parseRichFence, type CalloutTone, type RichBlockKind, type RichBlockResult, type TableCell } from "../../../shared/rich-block-manifest"
 import { sanitizeMarkdownHtml } from "../../services/markdown-stream"
 import type { PreviewSource, WorkspaceIdentity } from "../preview"
@@ -26,7 +26,7 @@ export type RichBlockRegistryOptions = {
   owner?: () => RichBlockOwner | undefined
   /** 给出则每块出现「在预览中打开」。 */
   onExpand?: (snapshot: RichBlockSnapshotSource) => void
-  /** 数据表导出 CSV(内容带 BOM、建议文件名);不给则不显示导出。 */
+  /** 数据表导出 CSV(内容带 BOM、建议文件名);不给就存成本机文件(每张数据表都能导出)。 */
   onExportCsv?: (content: string, fileName: string) => void
   onCopyError?: (message: string) => void
   heights?: HeightCache
@@ -191,7 +191,7 @@ function RichBlockView(props: { result: Extract<RichBlockResult, { ok: true }>; 
           rows={value.spec.rows}
           rowKey={(_, index) => String(index)}
           dense
-          onExportCsv={props.options.onExportCsv}
+          onExportCsv={props.options.onExportCsv ?? downloadCsvFile}
           exportName="数据表"
           actions={props.onExpand ? <ExpandButton onExpand={props.onExpand} /> : undefined}
         />

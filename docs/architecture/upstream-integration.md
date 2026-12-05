@@ -6,7 +6,7 @@ kind: architecture
 status: active
 owners:
   - alpha-code maintainers
-last_reviewed: 2026-10-30
+last_reviewed: 2026-12-05
 review_after: 2027-01-30
 ---
 
@@ -33,51 +33,44 @@ verifies (exact commit-sha match), and pushes that bundle. It never executes any
 code from the merged tree, so the push token is never in the same process as
 code sourced from `anomalyco/opencode`.
 
-`packages/app` and `packages/ui` are not ordinary upstream mirrors. Under
-ADR-034 (B: monthly pin + patch) they are a **projection** of the upstream pin
-recorded in [`frontend/frontend-pin.lock`](../../frontend/frontend-pin.lock)
-plus the single Code Puppy SOT patch
-[`frontend/codepuppy-patches/codepuppy-frontend.patch`](../../frontend/codepuppy-patches/codepuppy-frontend.patch).
-After every merge, `apply_codepuppy_frontend_delta` rebuilds them
-(`rm -rf` → `git checkout <pin> --` → `git apply --3way`) and must preserve the
-typed `AppSurfaces` seam, the REQ-088 narrow export, and the vendored client
-tarball; each is a loud-fail. The frontend only moves forward through the
-monthly bump described in [`frontend/README.md`](../../frontend/README.md).
+`packages/app` and `packages/ui` are ordinary upstream directories. Under
+ADR-056 (shipped in `v0.3.2`, `#1910`/`#1911`) the whole desktop UI lives in
+[`packages/ui-mac`](../../packages/ui-mac): Electron main, preload and the
+layered renderer (`design-system` → `services` + `stores` → `features` →
+`shell`). Code Puppy neither imports nor ships upstream `packages/{app,ui}`; they
+merge in unchanged and [`scripts/north-star-guard.sh`](../../scripts/north-star-guard.sh)
+guards them like every other upstream package. The five frozen v1 packages
+(`packages/codepuppy-{app,ui,session-ui,sdk-v1,core-util}`), the vendored client
+`.tgz` tarballs and the `frontend/` pin + patch track (ADR-034) are retired and
+deleted; no sync step rebuilds or restores any frontend tree.
 
 ### Step order on the conflict path is load-bearing (`#1272`)
 
-`packages/session-ui/package.json` depends on the vendored client tarball
-directly (`"@opencode-ai/client": "file:../app/vendor/<name>.tgz"`), and that
-binary exists **only inside the SOT patch** — the pin has no
-`packages/app/vendor` at all (measured 2026-09-06:
-`git ls-tree 849c2598 packages/app/vendor` prints nothing). So any `bun install`
-that runs before `apply_codepuppy_frontend_delta` re-applies the patch is looking at
-a tree where the file it needs is absent, and it dies with
-`… failed to resolve`.
+Historical context: until ADR-056 the frontend was a projection of an upstream
+pin plus a Code Puppy patch, re-applied after every merge, and a vendored client
+tarball existed only inside that patch. Until `#1272` the conflict branch ran
+`bun install` before re-applying the patch, so the install died with
+`… failed to resolve` and the loud-fail written for that case never printed. The
+judgement was right; the order was wrong. The patch step is gone now, but the
+order lesson still holds for the lockfile.
 
-Until `#1272` the conflict branch did exactly that — it resolved conflicts by
-checking out the bare pin, then ran `bun install`, and only afterwards re-applied
-the patch. That path was therefore **structurally unusable**, and the
-`VENDORED` loud-fail written for precisely this case (it names the exact file and
-points at `git diff --binary` / the monthly bump) never got the chance to print.
-The judgement was right; the order was wrong.
-
-The order is now: conclude the merge → `apply_codepuppy_frontend_delta` → `bun install`
-→ commit the regenerated `bun.lock`. The lockfile step is not optional: the
-conflict branch resolves `bun.lock` with `--theirs`, i.e. upstream's copy, which
-does not contain Code Puppy's workspace packages; only an install that runs against
-the final tree regenerates a lockfile that matches what gets pushed.
+The order is now: conclude the merge → `bun install` → commit the regenerated
+`bun.lock`. The lockfile step is not optional: the conflict branch resolves
+`bun.lock` with `--theirs`, i.e. upstream's copy, which does not contain Code
+Puppy's workspace packages; only an install that runs against the final tree
+regenerates a lockfile that matches what gets pushed. A conflict in
+`packages/{app,ui}` is no longer expected: Code Puppy does not edit them, so it is
+an unregistered deviation and the step aborts.
 
 The gate is
 [`packages/ui-mac/src/main/sync-upstream-merge-order.test.ts`](../../packages/ui-mac/src/main/sync-upstream-merge-order.test.ts).
 It parses that step's `run` body out of the workflow with `Bun.YAML`, executes it
 with `bash -e` (what Actions uses for a `run:` with no `shell:` key) against a
-real throwaway git repository, and observes a stub `bun` that records whether the
-vendored asset was on disk at the moment install was called. Two of its nine
-cases are **mutation arms**: they swap the two lines back to the pre-`#1272`
-order and assert the same fixture dies with `failed to resolve` and prints no
-`::error::` at all — the gate is proven to detect the known-bad before it is
-trusted about the unknown-good.
+real throwaway git repository, and asserts the outcome: a clean merge runs no
+install, an expected conflict installs only after the merge concludes, and an
+`app`/`ui` conflict aborts. Each refusal carries a control arm that restores the
+known-bad body and must reach a different outcome — the gate is proven to detect
+the known-bad before it is trusted about the unknown-good.
 
 ### A failing sync had no reader for two months (`#995`)
 
@@ -160,7 +153,7 @@ an overlapping one aborted the whole run (`#1408`, 19 consecutive failures from
    fails with `takeover upgrade review required` (需要升级审查). The alert
    workflow files it under that step name like any other failure.
 3. **Named residual conflicts.** With the list excluded, any remaining conflict
-   outside `bun.lock` and `packages/{app,ui}` fails as
+   outside `bun.lock` and the root `CHANGELOG.md` fails as
    「未登记的偏离:按 ADR-029 登记或还原」 (it used to say "the only-add discipline
    was broken", which was false for annexed files).
 4. **Assert after merge.** `Takeover paths unchanged by merge` re-reads the list

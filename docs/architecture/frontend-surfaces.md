@@ -6,7 +6,7 @@ kind: architecture
 status: active
 owners:
   - alpha-code maintainers
-last_reviewed: 2026-07-22
+last_reviewed: 2026-12-05
 review_after: 2027-01-18
 ---
 
@@ -49,37 +49,48 @@ A Code Puppy-looking takeover that still depends on an upstream DOM anchor is
 rewrite the static lineage; it selects the upstream leaf for that renderer
 lifetime.
 
-Recovery has two lifecycle slots under one Code Puppy owner: a dedicated renderer window before the
-product window for DbSafety decisions, and one runtime overlay host for sidecar and surface
-incidents. Generic upstream Dialog consumers opt into the single Code Puppy Dialog host; Model/Provider
-and Permission remain explicitly outside that migration until their owning lines replace them.
+## Window shell (ADR-056..058, shipped in `v0.3.2`)
 
-`overlay.settings` is a Code Puppy-owned full-page overlay with one renderer mount.
-The desktop platform's `openSettings` seam routes sidebar, command, menu, and
-fallback-home entrypoints to that owner, so the Code Puppy host never mounts an
-upstream Settings dialog or depends on its DOM. Its durable Settings authority
-is also excluded from the generic renderer store bridge and is reachable only
-through the typed Settings adapter. A desktop Platform coordinator serializes
-that adapter's reads and writes, then publishes each successful full value and
-opaque revision to both the Code Puppy overlay and the upstream `SettingsProvider`.
-Context setters submit field-level transforms through the same coordinator, so
-they rebase on the current authority instead of persisting a stale full-store
-snapshot.
+The renderer has no upstream application host. `RootShell`
+(`packages/ui-mac/src/renderer/shell/root.tsx`) owns the provider stack in
+dependency order — platform host → theme → commands → dialogs → tabs/layout →
+engine server and its sync store (`stores/` + `services/`) → engine connection
+gate — and `AppShell` (`shell/app-shell.tsx`) composes the window:
 
-That single mount sits in the shell, **outside every `ServerSyncProvider`**: the
-upstream providers are mounted per route subtree, while the Settings overlay is an
-`AppInterface` child. `useServerSync()` is therefore structurally unavailable to it,
-so a Settings section that needs to know which project the user is standing in cannot
-read `session.data.info[id]` the way the session surface does. The shell exposes one
-`CodePuppySessionIdentity` channel instead (`codepuppy-ui/active-session-directory.ts`): the
-session surface — the one face that does hold `ServerSync` — publishes the identity it
-has already resolved, and the Settings resolver
-(`codepuppy-ui/settings-directory.ts`) reads the sidebar project list first and falls back
-to that channel. The fallback is what keeps the two faces on one value: the sidebar list
-is deliberately filtered (`sidebar/worktree-filter.ts` drops archived projects, a
-home-directory root, and the global `/` bucket), so without it a session that works fine
-on the session page resolves to no project in Settings. Both misses still mean *no*
-directory — the sections stay fail-closed and never fall back to a default project.
+- **Four modes** — 对话 / 定制中心 / 自动化 / 设置 (`shell/mode.ts` is the single
+  writer). Settings is a dedicated mode rendered by `features/settings`, not an
+  overlay above another page. Only 对话 is kept alive: leaving it hides it with
+  `display: none`, so drafts, reading position, and terminals survive the switch.
+- **Command palette** (`features/command-palette`, `⌘K`) collects sessions,
+  files, settings sections, extensions, and commands from `shell/palette-sources.ts`.
+- **Session right rail** (`features/preview/session-right-rail.tsx`) has three
+  permanent tabs 审查 | 文件 | 终端 plus at most one dynamic 预览 tab; there is no
+  separate artifacts tab. Native `WebContentsView` previews and MCP app views are
+  shown, hidden, and positioned only by the main-process `NativeViewCoordinator`
+  (`packages/ui-mac/src/main/native-view-coordinator.ts`), which reads the
+  current mode and modal state, so leaving 对话 or opening a modal hides them.
+- **Approvals** — non-blocking task and MCP requests dock above the composer as
+  `ApprovalDockCard` (`features/session-dock`), so the conversation stays
+  readable; cases that require explicit agreement use the blocking
+  `ConsentDialog`. Both come from `design-system/patterns/approval.tsx`.
+
+Recovery has two lifecycle slots under one Code Puppy owner: a dedicated renderer
+window before the product window for DbSafety decisions, and one runtime overlay
+host for engine and surface incidents.
+
+The manifest still records Settings as `overlay.settings` with an `app-root`
+host; its durable Settings authority is excluded from the generic renderer store
+bridge and is reachable only through the typed Settings adapter, which serializes
+reads and writes and rebases field-level changes on the current authority instead
+of persisting a stale full-store snapshot. The Settings page receives the active
+workspace directory from the shell. Surfaces outside a session subtree, such as
+定制中心, read the project through the `CodePuppySessionIdentity` channel
+(`codepuppy-ui/active-session-directory.ts`, resolved by
+`codepuppy-ui/settings-directory.ts`): the session surface publishes the identity
+it has resolved, and the resolver reads the sidebar project list first and falls
+back to that channel, because the sidebar list is filtered
+(`sidebar/worktree-filter.ts`). A miss means *no* directory — those sections stay
+fail-closed and never fall back to a default project.
 
 The inventory is intentionally limited to top-level ownership boundaries. Tabs,
 popovers, controls, and render helpers belong to their enclosing surface unless
@@ -114,10 +125,12 @@ shell document path may differ. Code that decides product navigation reads the
 router location; shell diagnostics may read `window.location` but must not treat
 `/index.html` as the current product page.
 
-Router providers, layouts, and route registration remain upstream-owned and are
-not duplicated by this contract. A primary workspace that needs deep links and
-navigation history belongs on a route; a transient confirmation or contextual
-picker remains an overlay.
+Router providers, layouts, and route registration are Code Puppy-owned (ADR-056)
+and are not duplicated by this contract: `ShellRoutes`
+(`packages/ui-mac/src/renderer/shell/root.tsx`) mounts one `MemoryRouter` whose
+only parser is `route-manifest.ts` via `shell/routes.ts`. A primary workspace that
+needs deep links and navigation history belongs on a route; a transient
+confirmation or contextual picker remains an overlay.
 
 ## Development inspector
 

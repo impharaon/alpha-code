@@ -2,7 +2,7 @@
   "kind": "schema",
   "contract": "ModelCatalogV4",
   "consumer": "alpha-code",
-  "consumer_version": "0.3.1",
+  "consumer_version": "0.3.2",
   "expect": "valid",
   "value": {
     "schema_version": 4,

@@ -251,9 +251,20 @@ describe("window stores: tabs, layout, commands, terminal, platform", () => {
     await tick()
     expect(state.ready()).toBe(true)
     expect(state.all().map((tab) => (tab.type === "draft" ? tab.draftID : tab.sessionId))).toEqual(["1", "draft_1"])
+    // 读回之前的改动(冷启动深链打开的页签)一读回就写进存储,不等下一次改动。
+    expect(JSON.parse(storage.data.get("tabs")!).map((tab: Tab) => (tab.type === "draft" ? tab.draftID : tab.sessionId))).toEqual(["1", "draft_1"])
     state.updateDraft(draft.draftID, { directory: "/other" })
     expect(state.draft("draft_1")?.directory).toBe("/other")
     expect(JSON.parse(storage.writes.at(-1)![1])).toHaveLength(2)
+  })
+
+  test("tabs: when the stored list cannot be read, changes made before that still persist", async () => {
+    const storage = { ...memoryStorage(), getItem: async () => Promise.reject(new Error("unreadable")) }
+    const state = createTabsState(storage, () => "draft_1")
+    state.newDraft({ server: "s", directory: "/w" })
+    await tick()
+    expect(state.ready()).toBe(true)
+    expect(JSON.parse(storage.data.get("tabs")!)).toEqual([{ type: "draft", draftID: "draft_1", server: "s", directory: "/w" }])
   })
 
   test("tabs.recent: the tab being looked at is written as { key } next to the tab list, once per change", async () => {

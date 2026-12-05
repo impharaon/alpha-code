@@ -90,14 +90,17 @@ export function createTabsState(storage: PlatformStorage, newID: () => string = 
     setAll(next)
     if (ready()) void storage.setItem(TABS_STORAGE.key, JSON.stringify(next))
   }
+  /** 读回(或读失败)之后:把读回之前的改动叠上去;有这种改动就立刻写回(冷启动深链打开的页签不只活在内存里)。 */
+  const settle = (loaded: readonly Tab[]) => {
+    const changed = pending.length > 0
+    for (const change of pending.splice(0)) loaded = change(loaded)
+    setAll(loaded)
+    setReady(true)
+    if (changed) void storage.setItem(TABS_STORAGE.key, JSON.stringify(loaded))
+  }
   void storage.getItem(TABS_STORAGE.key).then(
-    (raw) => {
-      let loaded: readonly Tab[] = parseTabs(raw)
-      for (const change of pending.splice(0)) loaded = change(loaded)
-      setAll(loaded)
-      setReady(true)
-    },
-    () => setReady(true),
+    (raw) => settle(parseTabs(raw)),
+    () => settle([]),
   )
   let recent: string | undefined
   return {

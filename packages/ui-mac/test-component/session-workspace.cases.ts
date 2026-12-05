@@ -751,3 +751,54 @@ describe("REQ-159 #1322 workspace read-only disclosure on the topbar (AC2)", () 
   })
 })
 
+
+// ADR-058 决定 1:时间线卡片里的连接器应用只在右栏唯一「预览」页签打开(进前后历史),不另盖一层侧栏;
+// 每次请求由预览页签向 main 开一次视图,卡片后续的工具数据按调用 id 找得到它。
+describe("MCP App opens in the single preview tab", () => {
+  test("a card's request opens the collapsed rail on 预览 with one main open; another session's request is ignored", async () => {
+    const viewModule = await import("../src/renderer/codepuppy-ui/mcp/mcp-app-view")
+    const api = (window as unknown as { api?: Record<string, unknown> }).api
+    const acts: Array<{ action: string }> = []
+    const owner = { directory: "/tmp/workspace", serverKey: "sidecar", sessionID: "ses_idle", toolCallID: "call_view" }
+    ;(window as unknown as { api: Record<string, unknown> }).api = {
+      ...api,
+      nativeView: { place: async () => ({ ok: true }) },
+      mcpView: {
+        subscribe: () => () => {},
+        act: async (action: { action: string }) => {
+          acts.push(action)
+          return { ok: true, viewId: "v1", view: { viewId: "v1", owner, resourceUri: "ui://reports/view", title: "销售图表", serverName: "BI", status: "open" } }
+        },
+      },
+    }
+    try {
+      rightPanel.setRightPanelOpen(false)
+      const host = mount()
+      await flush()
+      expect(host.querySelector("[data-codepuppy-session-rail-host]")).toBeNull()
+
+      viewModule.requestMcpView({ owner: { ...owner, sessionID: "ses_other" }, resourceUri: "ui://reports/view" })
+      await flush()
+      expect(host.querySelector("[data-codepuppy-session-rail-host]")).toBeNull()
+      expect(acts).toEqual([])
+
+      viewModule.requestMcpView({ owner, resourceUri: "ui://reports/view", tool: { input: { range: "1d" } } })
+      for (let i = 0; i < 5; i++) await flush()
+      expect(rightPanel.rightPanelOpen()).toBe(true)
+      expect(host.querySelector("[data-codepuppy-mcp-rail-host]")).toBeNull()
+      expect(selected(sessionTab(host, "preview"))).toBe(true)
+      expect(host.querySelector("[data-preview-source='McpAppDescriptor']")).not.toBeNull()
+      expect(acts).toEqual([{ action: "open", owner, resourceUri: "ui://reports/view", tool: { input: { range: "1d" } } } as never])
+      expect(viewModule.openedMcpView("call_view")).toBe("v1")
+
+      // 离开这段会话:预览随会话身份卸下,main 里的视图关掉,卡片不再找得到它。
+      runtime.setSessionWorkspaceSnapshot({ identity: { ...owner, sessionID: "ses_next" } as never, project: "workspace", title: "下一段", activity: "idle" })
+      for (let i = 0; i < 3; i++) await flush()
+      expect(acts.at(-1)).toEqual({ action: "close", viewId: "v1" } as never)
+      expect(viewModule.openedMcpView("call_view")).toBeUndefined()
+    } finally {
+      rightPanel.setRightPanelOpen(false)
+      ;(window as unknown as { api?: Record<string, unknown> }).api = api
+    }
+  })
+})

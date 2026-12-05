@@ -47,7 +47,6 @@ const EXTERNALIZED_SURFACES = [
   "codepuppy-ui/artifact-html-preview/ArtifactHtmlPreview.tsx",
   "codepuppy-ui/composer-autocomplete.tsx",
   "codepuppy-ui/home-draft-discard-notice.ts",
-  "codepuppy-ui/mcp/mcp-app-rail.tsx",
   "codepuppy-ui/model-picker-add.tsx",
   "codepuppy-ui/model-picker-core.ts",
   "codepuppy-ui/session-rail/files/files-view.tsx",

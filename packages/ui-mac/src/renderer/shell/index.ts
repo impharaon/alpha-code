@@ -8,5 +8,5 @@ export { ChatSidebar, visibleProjectGroups, archivedProjectCount } from "./chat-
 export { problemItems } from "./palette-problems"
 export { commandItems, extensionItems, fileSource, relativeDay, sessionItems, settingsItems } from "./palette-sources"
 export { RailAccountMenu, UpdaterPill, avatarInitials, windowRailMenuApi, type RailMenuApi } from "./rail-menu"
-export { ProblemsTrigger, ChatTopbarRight } from "./topbar"
+export { ProblemsTrigger, TopbarRight } from "./topbar"
 export { createPluginLeaveGuard, leaveBeforeDelete, pluginSessionOf, type PluginSessionBridge } from "./session-lifecycle"

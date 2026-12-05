@@ -42,6 +42,12 @@ export function createPreviewStore(initial: { tab?: Exclude<RailTab, "preview"> 
       if (tab() === "preview") setTab("files")
       setPreviewOpen(false)
     },
+    /** 换了一段会话:清空预览与历史(状态按会话持有,上一段的文件、产出与应用不带进下一段)。 */
+    reset() {
+      if (tab() === "preview") setTab("files")
+      setPreviewOpen(false)
+      setHistory(EMPTY_HISTORY)
+    },
     /** 回答里的 [mm:ss]:跳到当前预览中的音视频。 */
     seekMedia: (seconds: number) => media.seek(seconds),
   }

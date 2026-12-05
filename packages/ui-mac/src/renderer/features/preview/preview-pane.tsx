@@ -23,7 +23,10 @@ import {
   type IconName,
   type PreviewHistory as FrameHistory,
 } from "../../design-system"
-import type { McpViewReply } from "../../../shared/mcp-app"
+import type { McpViewReply, McpViewState } from "../../../shared/mcp-app"
+import { mcpAppRailView } from "../../../shared/mcp-extension-views"
+import { t } from "../../i18n"
+import { recordMcpView } from "../../codepuppy-ui/mcp/mcp-app-view"
 import { createFileViewerIO, createFileViewerOverlayIO } from "../../codepuppy-ui/session-rail/files/file-viewer-io"
 import { createFileViewerState } from "../../codepuppy-ui/session-rail/files/file-viewer-state"
 import { FileViewerView } from "../../codepuppy-ui/session-rail/files/file-viewer-view"
@@ -437,9 +440,20 @@ function McpAppPreview(props: { source: Source<"McpAppDescriptor">; history: Fra
     const current = reply()
     return current?.ok ? current.viewId : undefined
   }
+  // 卡片后续的工具数据(运行中打开、随后完成)按调用 id 送到这个视图。
+  createEffect(() => recordMcpView(props.source.owner.toolCallID, viewId()))
+  // 视图拦下了外链或请求:在预览框里告知(不回显被拦的地址),可「知道了」或关闭视图。
+  const [state, setState] = createSignal<McpViewState>()
+  onCleanup(window.api.mcpView.subscribe((next) => next.viewId === viewId() && setState(next)))
+  const notice = () => {
+    const current = state() ?? (reply()?.ok ? (reply() as Extract<McpViewReply, { ok: true }>).view : undefined)
+    return current ? mcpAppRailView(current, t).notice : undefined
+  }
   onCleanup(() => {
     const id = viewId()
-    if (id) void window.api.mcpView.act({ action: "close", viewId: id })
+    if (!id) return
+    recordMcpView(props.source.owner.toolCallID, undefined)
+    void window.api.mcpView.act({ action: "close", viewId: id })
   })
   return (
     <DocumentPreviewFrame title={reply()?.ok ? (reply() as Extract<McpViewReply, { ok: true }>).view.title : sourceTitle(props.source)} icon="plug" history={props.history} isolated>
@@ -455,6 +469,20 @@ function McpAppPreview(props: { source: Source<"McpAppDescriptor">; history: Fra
           )}
         </Match>
         <Match when={viewId()}>
+          <Show when={notice()}>
+            {(current) => (
+              <InlineNotice
+                tone="warning"
+                actions={current().actions.map((item) => (
+                  <Button size="xs" variant="secondary" onClick={() => void window.api.mcpView.act({ action: item.action, viewId: viewId()! })}>
+                    {item.label}
+                  </Button>
+                ))}
+              >
+                <span>{current().text}</span>
+              </InlineNotice>
+            )}
+          </Show>
           <NativeSlot host="mcpView" targetId={viewId} label="连接器应用" />
         </Match>
       </Switch>

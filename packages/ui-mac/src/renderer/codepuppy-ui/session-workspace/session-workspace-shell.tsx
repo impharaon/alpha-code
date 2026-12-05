@@ -23,10 +23,9 @@ import { t } from "../../i18n"
 import { rovingKey, rovingTabIndex } from "../roving-focus"
 import { topbarTitleHost } from "../shell-chrome-state"
 import { acceptedEngineChannel, type CodePuppyTerminalEngineChannel } from "../session-rail/terminal/terminal-rail-core"
-import { McpAppRail } from "../mcp/mcp-app-rail"
-import { createMcpAppView } from "../mcp/mcp-app-view"
+import { onMcpViewRequest } from "../mcp/mcp-app-view"
 import { TerminalRailPanel } from "../session-rail/terminal/terminal-rail-panel"
-import { createPreviewStore, SessionRightRail, type PreviewStore, type RailTab } from "../../features/preview"
+import { createPreviewStore, pendingWorkspaceFile, SessionRightRail, takeWorkspaceFile, type PreviewStore, type RailTab } from "../../features/preview"
 import type { FileNode } from "../../../shared/engine-types"
 import { terminalRailAnyRunning } from "../session-rail/terminal/terminal-rail-state"
 import {
@@ -37,7 +36,7 @@ import {
   rememberRailWidth,
 } from "./rail-width"
 import { rightPanelOpen, setRightPanelOpen } from "./right-panel-state"
-import { sameSessionIdentity, type CodePuppySessionIdentity, type CodePuppySessionLiveSnapshot } from "./session-workspace-core"
+import { identityKey, sameSessionIdentity, type CodePuppySessionIdentity, type CodePuppySessionLiveSnapshot } from "./session-workspace-core"
 import type { TimelineMediaSource, TimelineTurnWait } from "../session-timeline/timeline-model"
 
 export interface CodePuppySessionLiveContext {
@@ -714,6 +713,12 @@ function SessionPreviewRail(props: {
  */
 export function WorkspaceRightPanel(props: Omit<RightRailInput, "kinds">) {
   const state = createRightRail(mergeProps(props, { kinds: WORKSPACE_RAIL_PANELS }))
+  // ⌘K 文件结果投递到本项目:在文件页签的查看器里打开(取走即清)。
+  createEffect(() => {
+    pendingWorkspaceFile()
+    const relPath = takeWorkspaceFile(props.live.current()?.identity.directory)
+    if (relPath) untrack(() => state.rail.openFileViewer(relPath))
+  })
   return <RightRail state={state} terminalRunning={() => terminalRailAnyRunning() === true} />
 }
 
@@ -775,9 +780,25 @@ export function SessionWorkspaceShell(props: {
       right.openPanel(right.panel() && right.panel() !== "artifacts" ? right.panel()! : "files")
     },
   }
-  // An open MCP App view for this session takes the right-rail slot; the rail's panels stay mounted underneath.
-  const mcpView = createMcpAppView(() => props.live.current()?.identity.sessionID)
-  const mcpViewId = createMemo(() => mcpView()?.viewId)
+  // 预览状态按会话持有:换会话就清空,上一段的预览(含连接器应用)不在下一段里重新打开。
+  // 用 computed:须先于右栏按新身份重挂,否则新挂的预览会先把上一段的内容再打开一次。
+  createComputed(
+    on(
+      () => identityKey(props.live.current()?.identity),
+      () => preview.reset(),
+      { defer: true },
+    ),
+  )
+  // ADR-058 决定 1:时间线卡片里的连接器应用在右栏唯一「预览」页签打开(进前后历史),不另盖一层侧栏。
+  onMount(() =>
+    onCleanup(
+      onMcpViewRequest((request) => {
+        if (request.owner.sessionID !== props.live.current()?.identity.sessionID) return
+        preview.open({ kind: "McpAppDescriptor", ...request })
+        setRightPanelOpen(true)
+      }),
+    ),
+  )
   const reviewCount = () => props.railMeta?.reviewCount?.()
   // Production state path (integration audit Major-2): the panel-published projection is
   // the default truth; railMeta.terminalRunning stays the explicit override channel.
@@ -816,23 +837,14 @@ export function SessionWorkspaceShell(props: {
           </div>
         </section>
       </main>
-      <Show when={mcpViewId()} keyed>
-        {(_viewId) => (
-          <aside class="a-swk-rail-host" data-codepuppy-mcp-rail-host aria-label={t("codepuppy.session.railHost")}>
-            <McpAppRail view={untrack(mcpView)!} />
-          </aside>
-        )}
-      </Show>
-      <div style={{ display: mcpViewId() === undefined ? "contents" : "none" }}>
-        <SessionPreviewRail
-          state={right}
-          preview={preview}
-          live={props.live}
-          files={props.files}
-          reviewCount={reviewCount}
-          terminalActive={() => terminalRunning() || (props.terminalChannel?.()?.instances().length ?? 0) > 0}
-        />
-      </div>
+      <SessionPreviewRail
+        state={right}
+        preview={preview}
+        live={props.live}
+        files={props.files}
+        reviewCount={reviewCount}
+        terminalActive={() => terminalRunning() || (props.terminalChannel?.()?.instances().length ?? 0) > 0}
+      />
     </div>
   )
 }

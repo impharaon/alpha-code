@@ -1,8 +1,9 @@
-// 对话模式顶栏右侧:后台活动胶囊位(3C 挂)、「问题 N」入口、会话「⋯」菜单位(#1911 3A;spec 能力保留表「Problems 问题入口」)。
-// 没有未恢复问题时「问题」入口不占位;有就列出每条与它现有的处理入口。
+// 顶栏右侧(#1911 3A;已批样张 frames.js):「问题 N」入口与后台活动胶囊四个模式都在;对话模式另有会话「⋯」菜单位与
+// 右栏开关(spec 能力保留表「Problems 问题入口」)。没有未恢复问题时「问题」入口不占位;有就列出每条与它现有的处理入口。
 import { For, Show, type JSX } from "solid-js"
 import { takeProblemAction, unresolvedProblems } from "../codepuppy-ui/problems"
-import { Button, Icon, Popover } from "../design-system"
+import { rightPanelOpen, toggleRightPanel } from "../codepuppy-ui/session-workspace/right-panel-state"
+import { Button, Icon, IconButton, Popover } from "../design-system"
 
 export function ProblemsTrigger() {
   const count = () => unresolvedProblems().length
@@ -46,12 +47,24 @@ export function ProblemsTrigger() {
   )
 }
 
-export function ChatTopbarRight(props: { activity?: () => JSX.Element; sessionMenu?: () => JSX.Element }) {
+/** 顶栏右侧:问题与后台活动四个模式都在;会话菜单与右栏开关只在对话模式。 */
+export function TopbarRight(props: { chat: boolean; activity?: () => JSX.Element; sessionMenu?: () => JSX.Element }) {
   return (
     <>
-      {props.activity?.()}
       <ProblemsTrigger />
-      {props.sessionMenu?.()}
+      {props.activity?.()}
+      <Show when={props.chat}>
+        {props.sessionMenu?.()}
+        <IconButton
+          icon="panel-right"
+          label={rightPanelOpen() ? "收起右栏" : "展开右栏"}
+          active={rightPanelOpen()}
+          aria-expanded={rightPanelOpen()}
+          aria-controls="codepuppy-session-rail-host"
+          data-codepuppy-right-rail-toggle
+          onClick={toggleRightPanel}
+        />
+      </Show>
     </>
   )
 }

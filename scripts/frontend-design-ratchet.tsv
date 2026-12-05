@@ -48,7 +48,6 @@ packages/ui-mac/src/renderer/codepuppy-ui/composer-a11y-test-runtime.tsx	intrins
 packages/ui-mac/src/renderer/codepuppy-ui/composer-a11y-test-runtime.tsx	test-runtime-file	1
 packages/ui-mac/src/renderer/codepuppy-ui/composer-autocomplete.tsx	intrinsic-control	2
 packages/ui-mac/src/renderer/codepuppy-ui/dialog-test-runtime.ts	test-runtime-file	1
-packages/ui-mac/src/renderer/codepuppy-ui/mcp/mcp-app-rail.tsx	intrinsic-control	2
 packages/ui-mac/src/renderer/codepuppy-ui/mcp/mcp-skill-consent-bar.tsx	intrinsic-control	3
 packages/ui-mac/src/renderer/codepuppy-ui/mcp/mcp-task-status.tsx	intrinsic-control	2
 packages/ui-mac/src/renderer/codepuppy-ui/model-picker-add.tsx	intrinsic-control	18

@@ -3,7 +3,7 @@
 // 48px 窄栏只放四个模式与头像菜单;每个模式一条 248px 上下文左栏,顶部都是可见的「搜索… ⌘K」。对话工作区访问过
 // 就一直挂着,离开时 display:none(草稿、阅读位置、终端不断);模式由 shell/mode 写进既有开合信号,原生视图放置读
 // 同一个事实让位。时间线、输入框、右栏与活动胶囊是 3B / 3C / 3D 的内容,经 props 挂进来,外壳不读它们的状态。
-import { createMemo, createSignal, onCleanup, onMount, Show, type Accessor, type JSX } from "solid-js"
+import { createMemo, createSignal, onCleanup, onMount, type Accessor, type JSX } from "solid-js"
 import type { DesktopMode } from "../../shared/native-view"
 import type { WslServersPlatform } from "../../shared/wsl-types"
 import { AppShell as Frame, type ShellModule } from "../design-system"
@@ -29,7 +29,8 @@ import { commandItems, extensionItems, fileSource, sessionItems, settingsItems }
 import { problemItems } from "./palette-problems"
 import { takeProblemAction, unresolvedProblems } from "../codepuppy-ui/problems"
 import { RailAccountMenu, UpdaterPill, windowRailMenuApi, type RailMenuApi } from "./rail-menu"
-import { ChatTopbarRight } from "./topbar"
+import { TopbarRight } from "./topbar"
+import { setTopbarTitleHost } from "../codepuppy-ui/shell-chrome-state"
 import { visibleProjectGroups } from "./chat-sidebar"
 import { hiddenProjects } from "../sidebar/sidebar-state"
 import "../design-system/components.css"
@@ -134,12 +135,12 @@ export function AppShell(props: AppShellProps) {
     setShellMode("chat")
     ;(props.onOpenSearchResult ?? props.onOpenSession)(session)
   }
-  /** 活动胶囊「回到对话」:来源会话在侧栏清单里就打开它,不在(或没有会话)就在来源目录开新对话。 */
+  /** 活动胶囊「回到对话」:有来源会话就打开它(归档项目里的会话不在侧栏清单里,也照样打开);没有会话才在来源目录开新对话。 */
   const openOrigin = (origin: ActivityOrigin) => {
     setShellMode("chat")
-    const session = origin.sessionID ? props.projects.store.projects.flatMap((project) => project.sessions).find((entry) => entry.id === origin.sessionID) : undefined
-    if (session) props.onOpenSession(session)
-    else props.onNewChat(origin.directory)
+    if (!origin.sessionID) return props.onNewChat(origin.directory)
+    const listed = props.projects.store.projects.flatMap((project) => project.sessions).find((entry) => entry.id === origin.sessionID)
+    props.onOpenSession(listed ?? { id: origin.sessionID, directory: origin.directory, title: "", projectID: "", updated: 0 })
   }
   const activity = () => (props.activity ? props.activity() : <ActivityPill onOpenOrigin={openOrigin} />)
 
@@ -181,6 +182,10 @@ export function AppShell(props: AppShellProps) {
     }
   }
 
+  // 对话页的会话面包屑渲染进外框顶栏唯一的标题位(单一顶栏,#574):工作区经 topbarTitleHost 挂进来。
+  onCleanup(() => setTopbarTitleHost(undefined))
+  const sessionCrumb = () => shellMode() === "chat" && props.activeSessionId?.() !== undefined
+
   const title = () => {
     const mode = shellMode()
     if (mode === "chat") return props.chatTitle?.() ?? MODE_TITLE.chat
@@ -196,13 +201,18 @@ export function AppShell(props: AppShellProps) {
         onModeChange={setShellMode}
         keepAlive={["chat"]}
         subtleMain={shellMode() === "settings"}
-        title={<span class="ellipsis">{title()}</span>}
+        title={
+          <>
+            <span class="ellipsis" hidden={sessionCrumb()}>
+              {title()}
+            </span>
+            <span class="tb-title-host" hidden={!sessionCrumb()} ref={setTopbarTitleHost} data-codepuppy-topbar-title-host />
+          </>
+        }
         topbarRight={
           <>
             <UpdaterPill api={rail()} solicited={solicited} setSolicited={setSolicited} />
-            <Show when={shellMode() === "chat"}>
-              <ChatTopbarRight activity={activity} sessionMenu={props.sessionMenu} />
-            </Show>
+            <TopbarRight chat={shellMode() === "chat"} activity={activity} sessionMenu={props.sessionMenu} />
           </>
         }
         sidebar={sidebar()}

@@ -5275,40 +5275,13 @@ describe("#1886 MCP tool card: background task and interactive view", () => {
   })
 })
 
-// #1886 r6: Major 4 (the open reply mounts the view), Major 7 (leaving the session closes it), Major 8 (validated icon).
+// #1886 r6: Major 8 (validated icon). The view lifecycle (one open, closed on leaving the session) is the preview tab's, in session-workspace.cases.ts.
 describe("#1886 r6 MCP view lifecycle and tool icon", () => {
   const display = { identity: { source: "mcp", origin: "reports", name: "build" }, technicalId: "reports_build", authority: { kind: "not-asserted" } }
   const settle = async () => {
     for (let i = 0; i < 5; i++) await new Promise((resolve) => setTimeout(resolve, 0))
   }
   const png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
-
-  test("an open reply's view shows without a change event; switching sessions closes it in main", async () => {
-    const viewModule = await import("../src/renderer/codepuppy-ui/mcp/mcp-app-view")
-    const solid = await import("solid-js")
-    const api = (window as unknown as { api?: Record<string, unknown> }).api
-    const acts: unknown[] = []
-    ;(window as unknown as { api: Record<string, unknown> }).api = { ...api, mcpView: { subscribe: () => () => {}, act: async (action: unknown) => (acts.push(action), { ok: false, reason: "view-closed" }) } }
-    try {
-      const [session, setSession] = solid.createSignal<string | undefined>("ses_1")
-      let current: (() => unknown) | undefined
-      const dispose = solid.createRoot((done) => {
-        current = viewModule.createMcpAppView(session)
-        return done
-      })
-      await settle()
-      const view = { viewId: "v1", owner: { directory: "/w", serverKey: "k", sessionID: "ses_1", toolCallID: "c" }, resourceUri: "ui://x" as const, title: "T", serverName: "S", status: "open" as const }
-      viewModule.showMcpView(view)
-      expect(current!()).toEqual(view)
-      setSession("ses_2")
-      await settle()
-      expect(current!()).toBeUndefined()
-      expect(acts).toEqual([{ action: "close", viewId: "v1" }])
-      dispose()
-    } finally {
-      ;(window as unknown as { api?: Record<string, unknown> }).api = api
-    }
-  })
 
   test("a validated tool icon shows on the step row; without one the row keeps its usual icon", async () => {
     runtime.setTimelineIntentsEnabled(true)

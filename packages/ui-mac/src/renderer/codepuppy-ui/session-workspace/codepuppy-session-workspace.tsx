@@ -8,7 +8,8 @@ import { t } from "../../i18n"
 import type { CodePuppyProjectsApi } from "../../sidebar/use-projects"
 import { abortUserTurn } from "./user-stopped-turns"
 import { pushToast } from "../Toast"
-import { createPreviewStore, pendingWorkspaceFile, takeWorkspaceFile } from "../../features/preview"
+import { createPreviewStore, pendingWorkspaceFile, takeWorkspaceFile, type PreviewSource } from "../../features/preview"
+import { setRightPanelOpen } from "./right-panel-state"
 import { TimelineRichProvider } from "../session-timeline/timeline-markdown"
 import { reviewChangeCount } from "../session-rail/review/review-core"
 import { turnDiffsOf } from "../session-rail/review/review-turn-diffs"
@@ -127,12 +128,17 @@ export function CodePuppySessionWorkspace(props: { projects: CodePuppyProjectsAp
   // 同步 store(只有分页窗口)只用来触发重读 —— 写成事实的修订串变了,面板就重读全量。
   // ADR-058 决定 1:右栏唯一预览;时间线正文的岛展开、[mm:ss] 跳转与右栏共用这一份。
   const preview = createPreviewStore()
+  /** 在唯一预览位打开并展开右栏(右栏默认收起,不展开就看不到)。 */
+  const showPreview = (source: PreviewSource) => {
+    preview.open(source)
+    setRightPanelOpen(true)
+  }
   // ⌘K 文件结果:外壳投递到本目录的文件,在预览页签打开(取走即清)。
   createEffect(() => {
     pendingWorkspaceFile()
     const identity = current()?.identity
     const relPath = takeWorkspaceFile(identity?.directory)
-    if (identity && relPath) preview.open({ kind: "WorkspaceFile", workspace: { serverKey: identity.serverKey, directory: identity.directory }, relPath })
+    if (identity && relPath) showPreview({ kind: "WorkspaceFile", workspace: { serverKey: identity.serverKey, directory: identity.directory }, relPath })
   })
   // #554:真引擎 channel(I8 三元身份铸造)。TerminalProvider 随上游 SessionProviders 包住
   // 本叶,适配器可直接消费;引擎或会话身份缺席时为 undefined,面板 fail-closed 空态。
@@ -179,7 +185,7 @@ export function CodePuppySessionWorkspace(props: { projects: CodePuppyProjectsAp
                 const identity = current()?.identity
                 return identity ? { workspace: { serverKey: identity.serverKey, directory: identity.directory }, sessionID: identity.sessionID, messageID } : undefined
               },
-              onExpand: (snapshot) => preview.open(snapshot),
+              onExpand: showPreview,
               onSeekMedia: preview.seekMedia,
             }}
           >

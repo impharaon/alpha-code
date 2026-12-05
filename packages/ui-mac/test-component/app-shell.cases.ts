@@ -101,7 +101,7 @@ const AGENT_ROW = "助手完成时通知"
 const rowOf = (title: string) => [...host.querySelectorAll(".sr-row")].find((row) => text(row).startsWith(title))
 const switchIn = (row: Element | undefined) => row?.querySelector("input") as HTMLInputElement | null
 
-describe("设置页自动保存(AC-04)", () => {
+describe("设置页自动保存", () => {
   test("切换开关即保存:行尾依次显示正在保存 / 已保存,值写进权威", async () => {
     const fake = fakeApi({ ok: true, value: CODEPUPPY_SETTINGS_DEFAULTS, revision: "0" })
     const store = createRoot(() => settings.createSettingsStore(fake.api, { savedHintMs: 20 }))
@@ -172,7 +172,7 @@ describe("设置页自动保存(AC-04)", () => {
   })
 })
 
-describe("⌘K 搜索与命令(AC-13)", () => {
+describe("⌘K 搜索与命令", () => {
   const sources = (ran: string[]) => [
     {
       group: "设置" as const,
@@ -239,7 +239,7 @@ describe("⌘K 搜索与命令(AC-13)", () => {
   })
 })
 
-describe("外壳(AC-02 / AC-13)", () => {
+describe("外壳", () => {
   test("窄栏切模式:对话工作区离开时隐藏不卸载;设置页标题随分区;左栏「搜索」打开 ⌘K 且能搜到设置项", async () => {
     // 外壳挂载时读的窗口能力:账户状态、设置权威、已装扩展。只给到这条路径用得到的部分。
     ;(window as unknown as { api: unknown }).api = {
@@ -458,6 +458,112 @@ describe("外壳(AC-02 / AC-13)", () => {
     shell.openSettingsSection("account")
     await flush(30)
     expect(text(page())).toContain("登录后可以查看账户与用量")
+  })
+})
+
+describe("单一顶栏与顶栏右侧", () => {
+  test("会话面包屑进外框唯一顶栏;右栏开关在对话模式;问题与后台活动四个模式都在;归档项目里的来源会话照样打开", async () => {
+    const item = { id: "a1", kind: "cloud-job", title: "生成报告", status: "running", origin: { directory: "/archived/app", sessionID: "s_archived" }, cancellable: false, startedAt: Date.now(), updatedAt: Date.now() }
+    // 四个模式都要挂得上:没列出的窗口能力给「空回答」(与上面定制中心那条同一做法)。
+    const permissive = (name: string): unknown =>
+      new Proxy(function () {}, {
+        get: (_target, prop) => (prop === "then" ? undefined : permissive(String(prop))),
+        apply: () => (/^(subscribe|on[A-Z])/.test(name) ? () => {} : Promise.resolve(undefined)),
+      })
+    const stub = (explicit: Record<string, unknown>): unknown =>
+      new Proxy(explicit, {
+        get: (target, prop) => {
+          const value = target[String(prop)]
+          if (value === undefined) return prop === "then" ? undefined : permissive(String(prop))
+          return value && typeof value === "object" && !Array.isArray(value) ? stub(value as Record<string, unknown>) : value
+        },
+      })
+    ;(window as unknown as { api: unknown }).api = stub({
+      auth: { subscribe: () => () => {}, getState: async () => ({ status: "logged-out", mode: "byok" }) },
+      settings: { read: async () => ({ ok: true, value: CODEPUPPY_SETTINGS_DEFAULTS, revision: "0" }) },
+      ext: { listInstalls: async () => ({ global: [], project: [] }) },
+      activity: { snapshot: async () => ({ revision: 1, items: [item] }), onUpdate: () => () => {}, cancel: async () => ({ ok: true }) },
+      automations: {
+        list: async () => ({ tasks: [], state: { pausedAll: false }, loginItem: false }),
+        onEvent: () => () => {},
+        loginItem: async () => ({ openAtLogin: false }),
+        cloudSync: async () => ({ schedules: [], pulled: { pulled: 0 } }),
+      },
+    })
+    const { MemoryRouter, Route } = await import("@solidjs/router")
+    const { CommandProvider } = await import("../src/renderer/stores/commands")
+    const { ThemeProvider } = await import("../src/renderer/stores/theme")
+    const shell = await import("../src/renderer/shell/index")
+    const workspace = await import("../src/renderer/codepuppy-ui/session-workspace/session-workspace-test-runtime")
+    const rightPanel = await import("../src/renderer/codepuppy-ui/session-workspace/right-panel-state")
+    const problems = await import("../src/renderer/codepuppy-ui/problems")
+    rightPanel.setRightPanelOpen(false)
+    const opened: Array<{ id: string; directory: string }> = []
+    shell.setShellMode("chat")
+    const projects = { store: { projects: [], ready: true, error: false }, reload: async () => {} } as never
+    const view = () =>
+      CommandProvider({
+        mac: true,
+        get children() {
+          return ThemeProvider({
+            defaultThemeId: "codepuppy",
+            get children() {
+              return shell.AppShell({
+                projects,
+                server: () => undefined,
+                directory: () => "/tmp/workspace",
+                activeSessionId: () => "ses_idle",
+                chat: () => workspace.SessionWorkspaceHarness(),
+                onOpenSession: (session) => opened.push({ id: session.id, directory: session.directory }),
+                onNewChat: () => {
+                  throw new Error("有来源会话时不该开新对话")
+                },
+                onOpenProject: () => {},
+                railApi: { login() {}, logout() {}, openLink() {}, checkUpdates() {}, installUpdate() {}, subscribeUpdater: () => () => {} },
+              })
+            },
+          })
+        },
+      })
+    mount(() => MemoryRouter({ get children() { return Route({ path: "*", component: view }) } }))
+    await flush(10)
+    // 单一顶栏(#574):全窗只有外框的一个 header,会话面包屑在它的标题位里,工作区不再自带顶栏。
+    expect(document.querySelectorAll("header")).toHaveLength(1)
+    expect(host.querySelector(".tb .tb-title [data-codepuppy-session-workspace-topbar]")).not.toBeNull()
+    expect(text(host.querySelector(".tb-title"))).toContain("整理架构说明")
+    expect(host.querySelector(".a-swk-topbar")).toBeNull()
+
+    // 右栏开关在顶栏右侧,读写全应用唯一的开合。
+    const toggle = () => host.querySelector<HTMLButtonElement>(".tb-right [data-codepuppy-right-rail-toggle]")
+    expect(toggle()!.getAttribute("aria-expanded")).toBe("false")
+    expect(host.querySelector("[data-codepuppy-session-rail-host]")).toBeNull()
+    click(toggle())
+    await flush(5)
+    expect(rightPanel.rightPanelOpen()).toBe(true)
+    expect(toggle()!.getAttribute("aria-expanded")).toBe("true")
+    expect(host.querySelector("[data-codepuppy-session-rail-host]")).not.toBeNull()
+    rightPanel.setRightPanelOpen(false)
+
+    // 问题与后台活动:四个模式都在;会话菜单与右栏开关只在对话模式。
+    problems.putProblem({ key: "p1", title: "连接器断开", attention: true })
+    for (const mode of ["extensions", "automations", "settings", "chat"] as const) {
+      shell.setShellMode(mode)
+      await flush(20)
+      expect(host.querySelector(".tb-right .cp-activity__trigger")).not.toBeNull()
+      expect(text(host.querySelector(".tb-right"))).toContain("问题 1")
+      expect(toggle() === null).toBe(mode !== "chat")
+    }
+
+    // 「回到对话」:来源会话不在侧栏清单里(归档项目)也直接打开它,不退回开新对话。
+    shell.setShellMode("settings")
+    await flush(5)
+    click(host.querySelector(".tb-right .cp-activity__trigger"))
+    await flush(10)
+    click(document.querySelector('[aria-label="回到对话"]'))
+    await flush(5)
+    expect(opened).toEqual([{ id: "s_archived", directory: "/archived/app" }])
+    expect(shell.shellMode()).toBe("chat")
+    problems.forgetProblem("p1")
   })
 })
 

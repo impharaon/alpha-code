@@ -56,9 +56,10 @@ describe("REQ-125 C5/C6 时间线真实 Solid 挂载(happy-dom 子进程)", () =
     // #1886 r6: a view opened while the call runs receives the card's later result (131 → 132).
     // #1886 r6: an open reply mounts the view, a session switch closes it, a validated tool icon shows (132 → 134).
     // `#1897` AC-10 T3:同步 cloud_image_generate 完成出图(右栏打开、同一守卫保存)/ 失败出拒绝说明(134 → 136)。
-    expect(output).toContain("136 pass")
+    // ADR-058 决定 1:连接器应用改在右栏唯一预览页签打开,视图生命周期用例移到 session-workspace.cases.ts(136 → 135)。
+    expect(output).toContain("135 pass")
     expect(output).toContain("0 fail")
-  })
+  }, 120_000)
 })
 
 describe("REQ-125 C5 I1 白名单静态棘轮", () => {

@@ -5,7 +5,10 @@
 // → CodePuppySessionWorkspace。引擎是 fake-engine.fixture(真原生客户端 + 真同步 store,引擎站在 fetch 后面),
 // 主进程是 preload 桩。判据只看挂出来的 DOM 与引擎 / 主进程收到的调用。
 //
-// 四组,每组都做过一次变异验证(把生产里对应的那一行拿掉,本组当场变红;记录见 session-mounted-slots.test.ts 头注):
+// 宿主是 src/renderer/subprocess-cases.test.ts 的一行(独立子进程,mock 不泄漏)。
+// 四组,每组都做过一次变异验证(把生产里对应的那一行拿掉,本组当场变红,改回后全绿):
+//   停靠区 = session-composer-dock.tsx 的 `queued={queued()}` 换成 `queued={[]}`;圆环 = 拿掉 `<ContextMeter …/>`;
+//   右栏 = 拿掉审查页签的 `count`;离开守卫 = session-lifecycle.ts 拿掉 `event.preventDefault()`。
 //   1. 停靠区:排队的后续输入、跑着的子助手卡、MCP 要用户填的表单(SchemaForm)都挂在会话页的输入框上方;
 //   2. 输入框区的上下文圆环 + 顶栏「⋯」里的会话统计与 Markdown / JSON 导出;
 //   3. 右栏「审查」页签的改动文件数角标、「终端」页签的运行点;
@@ -214,6 +217,11 @@ function sceneRoutes(scene: Scene): EngineRoute[] {
     ["GET", /^\/api\/session$/, () => json({ data: [session(SESSION), session(CHILD, SESSION)], cursor: {} })],
     ["GET", /^\/api\/session\/([^/]+)\/message$/, (_, m) => json({ data: m[1] === SESSION ? [...turn].reverse() : [], cursor: {} })],
     ["GET", /^\/api\/session\/([^/]+)\/inbox$/, (_, m) => json({ data: m[1] === SESSION ? scene.inbox : [] })],
+    // 撤回一条排队输入:只改收件箱,不推任何引擎事件 —— 排队栏要靠动作做完后的重读更新。
+    ["DELETE", /^\/api\/session\/([^/]+)\/inbox\/([^/]+)$/, (_, m) => {
+      scene.inbox = (scene.inbox as Array<{ id: string }>).filter((item) => item.id !== m[2])
+      return new Response(null, { status: 204 })
+    }],
     ["GET", /^\/api\/session\/([^/]+)\/diff$/, (_, m) => json({ data: m[1] === SESSION ? scene.diffs : [] })],
     ["GET", /^\/api\/session\/([^/]+)$/, (_, m) => json({ data: m[1] === CHILD ? session(CHILD, SESSION) : session(m[1]!) })],
     ["GET", /^\/api\/form$/, () => json({ data: scene.forms })],
@@ -380,6 +388,13 @@ describe("停靠区挂在会话页的输入框上方(真外壳 + 假引擎)", ()
     expect(form, "MCP 提问应渲染成表单").not.toBeNull()
     expect(text(form)).toContain("令牌")
     expect(text(dock())).toContain("由「docs」发起")
+  })
+
+  test("排队栏「移除」做完立刻重读收件箱,不等下一条引擎事件", async () => {
+    const { host } = await mountShell()
+    await waitFor(() => expect(workspace(host)?.querySelector('section[aria-label="排队的输入"]')).toBeTruthy())
+    click(workspace(host)!.querySelector('section[aria-label="排队的输入"] [aria-label="移除"]'))
+    await waitFor(() => expect(workspace(host)!.querySelector('section[aria-label="排队的输入"]')).toBeNull())
   })
 })
 

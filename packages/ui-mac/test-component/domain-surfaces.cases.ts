@@ -87,7 +87,7 @@ function activityApi(initial: { revision: number; items: ActivityItem[] }) {
   return { push: (delta: ActivityDelta) => push(delta), release: () => resolveSnapshot(initial), cancels }
 }
 
-describe("ActivityPill(AC-10)", () => {
+describe("ActivityPill", () => {
   test("空闲不占位:没有任何活动时不渲染任何东西", async () => {
     const feed = activityApi({ revision: 0, items: [] })
     mount(() => ActivityPill({}))
@@ -141,7 +141,7 @@ describe("ActivityPill(AC-10)", () => {
   })
 })
 
-describe("AccountUsagePage(AC-11)", () => {
+describe("AccountUsagePage", () => {
   test("余额、5h / 7d 额度与重置时间、近 7 日 token 与花费、账单;没有自动充值", async () => {
     const billing: string[] = []
     api({
@@ -188,7 +188,7 @@ describe("AccountUsagePage(AC-11)", () => {
   })
 })
 
-describe("ModelsProvidersPage(AC-11)", () => {
+describe("ModelsProvidersPage", () => {
   test("平台模型矩阵给出窗口、单次输出、识图与倍率;自带密钥保存前可以测连通,密钥只发给 main", async () => {
     const tests: unknown[] = []
     const saved: unknown[] = []
@@ -235,7 +235,7 @@ describe("ModelsProvidersPage(AC-11)", () => {
   })
 })
 
-describe("MemoryStoragePage 与 ContextMeter(AC-12)", () => {
+describe("MemoryStoragePage 与 ContextMeter", () => {
   const memory = (id: string, state: MemoryItem["state"], scope: MemoryItem["scope"]): MemoryItem => ({ id, title: `记忆 ${id}`, scope, revision: "r1", relPath: `Memory/${id}.md`, updatedAt: 1, state })
 
   test("长期记忆:候选可确认、条目可删除(只删点的那条)、可打开文件夹;可回收缓存的数字直接给出", async () => {
@@ -296,7 +296,7 @@ describe("MemoryStoragePage 与 ContextMeter(AC-12)", () => {
   })
 })
 
-describe("RuntimesPage(AC-12)", () => {
+describe("RuntimesPage", () => {
   test("组件就绪结果一目了然;安装走 main 的安装器;WSL 只跳设置", async () => {
     const installs: string[] = []
     const opened: string[] = []

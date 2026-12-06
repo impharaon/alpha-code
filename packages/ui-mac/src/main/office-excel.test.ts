@@ -105,6 +105,115 @@ assert selected()=={'Quarter':['Q2'],'Region':['East']},selected()
 assert total()==5000
 `))
 
+  test("a slicer keeps a number item apart from text with the same digits when the source is sorted", () => run(`
+from excel_mcp.operations.slicer_manage import list_slicers
+book=Workbook();data=book.active;data.title='Data'
+for row in [['Code','Amount'],['1',100],[1,10],['2',1]]:data.append(row)
+book.create_sheet('Summary');book.save(path)
+OfficeExcel.objects(str(path),'create_pivot_table',json.dumps({'sheet':'Summary','at':'A1','source':'Data!A1:B4','row_fields':['Code'],'value_fields':[{'field':'Amount'}]}))
+OfficeExcel.objects(str(path),'add_slicer',json.dumps({'sheet':'Summary','target':{'sheet':'Summary','name':'PivotTable1'},'field':'Code','at':'E2','selected_items':['1']}))
+from excel_mcp.operations.pivot_rebuild import field_labels
+from excel_mcp.operations.slicer_index import caches
+from excel_mcp.operations.slicer_xml import with_pivot_items
+def total():
+ summary=load_workbook(path)['Summary']
+ return next(summary.cell(row,2).value for row in range(1,20) if summary.cell(row,1).value=='Grand Total')
+def shown():
+ with OfficeExcel.edit(str(path)) as w:
+  pivot=w['Summary']._pivots[0];labels=field_labels(pivot.cache.cacheFields[0])
+  return [labels[i.x] for i in pivot.pivotFields[0].items if i.t!='default' and not i.h]
+number=lambda value:not isinstance(value,str) and value==1
+# The PivotTable and its slicer show the number 1, not the text '1' (two items with the same digits).
+with OfficeExcel.edit(str(path)) as w:
+ pivot=w['Summary']._pivots[0];labels=field_labels(pivot.cache.cacheFields[0])
+ for item in pivot.pivotFields[0].items:
+  if item.t!='default':item.h=None if number(labels[item.x]) else True
+ for link,info in caches(w).values():
+  link.target.data=with_pivot_items(link.target.data.decode('utf-8'),[(x,number(labels[x])) for x in range(len(labels))],set()).encode('utf-8')
+assert [type(v) for v in shown()]==[float],shown()
+# Ascending by Amount reorders the items and makes the PivotTable again: the figures add up the number 1's row only.
+result=OfficeExcel.apply_edit(json.dumps({'path':str(path),'action':'sort','sheet':'Data','range':'A1:B4','sortBy':[{'column':'Amount'}]}))
+assert result['diagnostics']==[],result['diagnostics']
+assert [type(v) for v in shown()]==[float],shown()
+assert total()==10,total()
+`))
+
+  test("when every selected slicer value leaves the source the slicer selects nothing and the pivot shows no figures", () => run(`${quarters}
+result=OfficeExcel.apply_edit(json.dumps({'path':str(path),'action':'replace','query':'East','replacement':'North','exact':True}))
+assert {'kind':'slicer-item-removed','field':'Region','value':'East'} in result['diagnostics'],result['diagnostics']
+assert not [d for d in result['diagnostics'] if d['kind']=='pivot-not-rebuilt'],result['diagnostics']
+assert selected()=={'Quarter':['Q2','Q4'],'Region':[]},selected()
+summary=load_workbook(path)['Summary']
+totals=[summary.cell(row,2).value for row in range(1,20) if summary.cell(row,1).value=='Grand Total']
+assert totals in ([],[None],[0]),totals
+`))
+
+  test("two PivotTables on one cache are made again together, each keeping the items of its own fields", () => run(`
+from excel_mcp.operations import slicer_pivot
+from excel_mcp.operations.slicer_manage import list_slicers
+book=Workbook();data=book.active;data.title='Data'
+for row in [['Quarter','Region','Amount'],['Q1','East',1000],['Q2','East',5000],['Q3','West',2000],['Q4','East',10000],['Q2','West',700]]:data.append(row)
+book.create_sheet('Summary');book.save(path)
+OfficeExcel.objects(str(path),'create_pivot_table',json.dumps({'sheet':'Summary','at':'A1','source':'Data!A1:C6','row_fields':['Quarter'],'value_fields':[{'field':'Amount'}]}))
+OfficeExcel.objects(str(path),'create_pivot_table',json.dumps({'sheet':'Summary','at':'J1','source':'Data!A1:C6','row_fields':['Region'],'value_fields':[{'field':'Amount'}]}))
+with OfficeExcel.edit(str(path)) as w:
+ first,second=sorted(w['Summary']._pivots,key=lambda p:p.name)
+ slicer_pivot.share_caches(w)
+ slicer_pivot.ensure_items(first.cache,[f.name for f in first.cache.cacheFields].index('Region'))
+ second.cacheId=first.cacheId;second.cache=first.cache
+OfficeExcel.objects(str(path),'add_slicer',json.dumps({'sheet':'Summary','target':{'sheet':'Summary','name':'PivotTable2'},'field':'Region','at':'E2','selected_items':['East']}))
+def check():
+ with zipfile.ZipFile(path) as archive:
+  caches=[n for n in archive.namelist() if n.startswith('xl/pivotCache/pivotCacheDefinition')]
+  assert len(caches)==1,caches
+ summary=load_workbook(path)['Summary']
+ grand=lambda column:[summary.cell(row,column+1).value for row in range(1,20) if summary.cell(row,column).value=='Grand Total']
+ assert grand(1)==[18700],grand(1)
+ assert grand(10)==[16000],grand(10)
+ pivots={p.name:p for p in summary._pivots}
+ cache=pivots['PivotTable2'].cache
+ assert cache.cacheFields[[f.name for f in cache.cacheFields].index('Region')].sharedItems._fields
+check()
+result=OfficeExcel.apply_edit(json.dumps({'path':str(path),'action':'sort','sheet':'Data','range':'A1:C6','sortBy':[{'column':'Amount','order':'descending'}]}))
+assert result['diagnostics']==[],result['diagnostics']
+with OfficeExcel.edit(str(path)) as w:assert [s.selected_items for s in list_slicers(w,w['Summary'])]==[['East']]
+check()
+`))
+
+  test("sorting under a stored color filter re-applies it to the cells' current fills", () => run(`
+from openpyxl.styles import PatternFill
+from excel_mcp.operations.filters import AutoFilter,apply_auto_filter
+book=Workbook();data=book.active;data.title='Data'
+for row in [['Region','Amount'],['East',3],['West',1],['East',4],['West',2]]:data.append(row)
+yellow=lambda:PatternFill(fill_type='solid',fgColor='FFFFFF00')
+data['A2'].fill=yellow();data['A4'].fill=yellow()
+book.save(path)
+with OfficeExcel.edit(str(path)) as w:apply_auto_filter(w['Data'],AutoFilter(range='A1:B5',filters=[{'column':'Region','type':'color','color':'FFFF00'}]),lambda area:{},None)
+assert [load_workbook(path)['Data'].row_dimensions[row].hidden for row in range(2,6)]==[False,True,False,True]
+# The fill of the 'West 1' row changes after filtering: its hidden mark is now stale.
+with OfficeExcel.edit(str(path)) as w:w['Data']['A3'].fill=yellow()
+OfficeExcel.apply_edit(json.dumps({'path':str(path),'action':'sort','sheet':'Data','range':'A1:B5','sortBy':[{'column':'Amount'}]}))
+sheet=load_workbook(path)['Data']
+assert [sheet.cell(row,2).value for row in range(2,6)]==[1,2,3,4]
+assert [sheet.cell(row,2).value for row in range(2,6) if not sheet.row_dimensions[row].hidden]==[1,3,4]
+`))
+
+  test("an empty filter column (a hidden button and no criterion) filters nothing, so the other criteria still apply after a sort", () => run(`
+from openpyxl.worksheet.filters import FilterColumn as StoredColumn
+from excel_mcp.operations.filters import AutoFilter,apply_auto_filter
+book=Workbook();data=book.active;data.title='Data'
+for row in [['Region','Amount'],['East',3],['West',1],['East',4],['West',2]]:data.append(row)
+book.save(path)
+with OfficeExcel.edit(str(path)) as w:apply_auto_filter(w['Data'],AutoFilter(range='A1:B5',filters=[{'column':'Region','type':'values','values':['East']}]),lambda area:{},None)
+with OfficeExcel.edit(str(path)) as w:
+ w['Data'].auto_filter.filterColumn.append(StoredColumn(colId=1,hiddenButton=True))
+ w['Data']['A3']='East'
+OfficeExcel.apply_edit(json.dumps({'path':str(path),'action':'sort','sheet':'Data','range':'A1:B5','sortBy':[{'column':'Amount'}]}))
+sheet=load_workbook(path)['Data']
+assert [sheet.cell(row,2).value for row in range(2,6)]==[1,2,3,4]
+assert [sheet.cell(row,2).value for row in range(2,6) if not sheet.row_dimensions[row].hidden]==[1,3,4]
+`))
+
   test("sorting a filtered range hides the rows that fail the stored criteria, wherever they moved", () => run(`
 from excel_mcp.operations.filters import AutoFilter,apply_auto_filter
 book=Workbook();data=book.active;data.title='Data'

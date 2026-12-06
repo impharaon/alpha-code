@@ -4,8 +4,11 @@
 //   2. 有交接但键不等 ⇒ 丢弃交接(不回跳那台服务器),落到下一条;
 //   3. 本页第一次挂载路由 ⇒ 用重载前的位置;之后的挂载不再用它;
 //   4. 否则从「/」起步。交接与重载位置都是用一次即清。
+// 起点的判定在 reload-place-store.ts(不引路由库;单测进程里 @solidjs/router 的服务端构建一加载就抛);
+// reload-place.ts 的 RestoredMemoryRouter 用它建 MemoryRouter 的 history,挂载那一跳由
+// test-component/automation-run-route.cases.ts 在真路由里守着。
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
-import { handOffRoute, resetRouteHandOffForTests, restoredHistory } from "./reload-place"
+import { handOffRoute, resetRouteHandOffForTests, routeStart } from "./reload-place-store"
 
 const PLACE = "codepuppy.place.v1"
 const values = new Map<string, string>()
@@ -30,7 +33,7 @@ afterEach(() => {
   performance.getEntriesByType = original.entries
 })
 
-const start = (serverKey: string) => restoredHistory(serverKey).get()
+const start = (serverKey: string) => routeStart(serverKey) ?? "/"
 
 describe("#1951 路由交接绑定目标服务器", () => {
   test("交接的键 = 挂载时的服务器 ⇒ 从交接的地址起步;只用一次", () => {

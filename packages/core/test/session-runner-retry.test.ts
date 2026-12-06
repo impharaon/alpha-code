@@ -127,6 +127,7 @@ describe("toSessionError", () => {
     expect(dns.type).toBe("provider.transport")
     expect(parseFailureCode(dns.message)).toEqual({
       code: "dns",
+      host: "opencode.ai", // DESIGN-v033-plugins-preview-office §4.3: the request host rides in the prefix
       text: "Can't reach opencode.ai. Check the network connection. (getaddrinfo ENOTFOUND opencode.ai)",
     })
     const tcp = toSessionError(refused)

@@ -388,7 +388,10 @@ export function DeliveryCard(props: { phase: DeliveryPhase; size?: number; onSta
                 {formatBytes(downloading().bytes)}
                 {downloading().total !== undefined ? ` / ${formatBytes(downloading().total!)}` : ""}
               </span>
-              <progress class="pv-progress-bar" max={100} value={downloading().percent ?? undefined} aria-label="下载进度" />
+              {/* 进度条的 value 只收有限数:还没有百分比时不给 value,进度条是不定态(给 undefined 会抛错,下载起不来,#1969)。 */}
+              <Show when={Number.isFinite(downloading().percent)} fallback={<progress class="pv-progress-bar" max={100} aria-label="下载进度" />}>
+                <progress class="pv-progress-bar" max={100} value={downloading().percent!} aria-label="下载进度" />
+              </Show>
               <Button variant="ghost" size="sm" onClick={() => props.onCancel()}>
                 取消
               </Button>

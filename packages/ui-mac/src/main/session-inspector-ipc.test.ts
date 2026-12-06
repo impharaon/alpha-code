@@ -4,8 +4,18 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { mockElectron } from "../../test-component/electron-mock"
 
-mockElectron(() => ({ ipcMain: { handle: () => {} }, BrowserWindow: { getAllWindows: () => [] }, dialog: {} }))
-const { createSessionInspector } = await import("./session-inspector-ipc")
+const dialogOptions: unknown[] = []
+mockElectron(() => ({
+  ipcMain: { handle: () => {} },
+  BrowserWindow: { getAllWindows: () => [], getFocusedWindow: () => null },
+  dialog: {
+    showSaveDialog: async (options: unknown) => {
+      dialogOptions.push(options)
+      return { canceled: true }
+    },
+  },
+}))
+const { createSessionInspector, chooseSavePathInDialog } = await import("./session-inspector-ipc")
 const { memoryContextFileName } = await import("./codepuppy-memory")
 const { MEMORY_CONTEXT_HEADER, MEMORY_USER_PRIVATE_KEY } = await import("../shared/memory-context")
 
@@ -100,4 +110,42 @@ test("export writes markdown or json only after the user picks a path; cancellin
   const cancelled = setup({ save: null })
   expect(await cancelled.inspector.exportSession({ directory: "/repo", sessionID: "ses_1", format: "json" })).toEqual({ ok: false, code: "cancelled" })
   expect(fs.existsSync(path.join(cancelled.root, "out"))).toBe(false)
+})
+
+test("#1938 the save dialog starts in the session's folder; a save inside it reports the workspace-relative path, a save elsewhere does not", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cp-export-"))
+  const workspace = path.join(root, "proj")
+  fs.mkdirSync(path.join(workspace, "exports"), { recursive: true })
+  // 会话目录经符号链接给出:比的是真实路径,不是字面前缀。
+  const linked = path.join(root, "linked")
+  fs.symlinkSync(workspace, linked)
+  const asked: unknown[][] = []
+  let target: string | null = path.join(linked, "exports", "q3.md")
+  const inspector = createSessionInspector({
+    engine: async () => engine(),
+    instructionFiles: () => [],
+    memoryContextDir: () => root,
+    chooseSavePath: async (...args: unknown[]) => {
+      asked.push(args)
+      return target
+    },
+  })
+  expect(await inspector.exportSession({ directory: linked, sessionID: "ses_1", format: "markdown" })).toEqual({
+    ok: true,
+    savedTo: target,
+    savedInWorkspace: { relPath: "exports/q3.md" },
+  })
+  expect(asked).toEqual([["Q3 留存.md", linked]])
+  target = path.join(root, "elsewhere.md")
+  expect(await inspector.exportSession({ directory: linked, sessionID: "ses_1", format: "markdown" })).toEqual({ ok: true, savedTo: target })
+  // 名字以 .. 开头的项目内文件仍在项目里;项目旁边的同前缀目录不在。
+  fs.mkdirSync(path.join(root, "proj-old"))
+  target = path.join(root, "proj-old", "x.md")
+  expect(await inspector.exportSession({ directory: workspace, sessionID: "ses_1", format: "json" })).toEqual({ ok: true, savedTo: target })
+  target = path.join(workspace, "..notes.json")
+  expect(await inspector.exportSession({ directory: workspace, sessionID: "ses_1", format: "json" })).toEqual({ ok: true, savedTo: target, savedInWorkspace: { relPath: "..notes.json" } })
+
+  dialogOptions.length = 0
+  expect(await chooseSavePathInDialog("会话.md", "/repo")).toBeNull()
+  expect(dialogOptions).toEqual([{ defaultPath: path.join("/repo", "会话.md") }])
 })

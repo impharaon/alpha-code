@@ -321,6 +321,17 @@ export function CodePuppySessionTimeline(props: CodePuppySessionTimelineProps = 
         },
       )
     },
+    // 本地交付卡 / 生图卡「查看大图」/ 正文链接 → 右栏唯一预览(§4.11)。路径先证明为工作区内的相对路径,证明不了零动作。
+    get openWorkspaceFile() {
+      const rail = props.rail
+      if (!rail) return undefined
+      return (intent: { path: string }) => {
+        const identity = live.current()?.identity
+        if (!identity) return
+        const relative = reviewPathOf(intent.path, identity.directory)
+        if (relative !== undefined) rail.openFileViewer(relative)
+      }
+    },
     // write/edit pill 与 diffsum 行 → 右栏审查面板的文件卡。路径必须先被证明为
     // 安全 workspace-relative(reviewPathOf,审计 Major-2):证明不了 → 零动作,
     // 不打面板、不递路径。未知但合法的文件由 review 面板静默不聚焦。

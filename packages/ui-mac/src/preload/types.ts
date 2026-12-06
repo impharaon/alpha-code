@@ -671,6 +671,7 @@ import type {
   RailPreviewStatusChangedEvent,
   WorkspaceFileActionResult,
   WorkspaceFileChunkResult,
+  WorkspaceFileDigestResult,
   WorkspaceFileOpenResult,
   WorkspaceFileStatResult,
 } from "../shared/file-viewer"
@@ -686,6 +687,7 @@ export type {
   RailPreviewStatusChangedEvent,
   WorkspaceFileActionResult,
   WorkspaceFileChunkResult,
+  WorkspaceFileDigestResult,
   WorkspaceFileOpenResult,
   WorkspaceFileStatResult,
 } from "../shared/file-viewer"
@@ -1378,6 +1380,8 @@ export type ElectronAPI = {
     saveCopy: (directory: string, relPath: string) => Promise<WorkspaceFileActionResult>
     /** 批量只查状态(与查看器打开同一个守卫;不读内容)。与入参同序同长。 */
     stat: (directory: string, relPaths: string[]) => Promise<WorkspaceFileStatResult[]>
+    /** #1922:批量取当前内容摘要(同一守卫,只读、流式)。与入参同序同长。 */
+    digest: (directory: string, relPaths: string[]) => Promise<WorkspaceFileDigestResult[]>
   }
   railPreview: {
     open: (

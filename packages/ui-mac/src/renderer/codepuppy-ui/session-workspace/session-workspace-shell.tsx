@@ -23,7 +23,9 @@ import { topbarTitleHost } from "../shell-chrome-state"
 import { acceptedEngineChannel, type CodePuppyTerminalEngineChannel } from "../session-rail/terminal/terminal-rail-core"
 import { onMcpViewRequest } from "../mcp/mcp-app-view"
 import { TerminalRailPanel } from "../session-rail/terminal/terminal-rail-panel"
-import { createPreviewStore, SessionRightRail, type PreviewStore, type RailTab } from "../../features/preview"
+import { createPreviewStore, SessionRightRail, type LocalWritesSource, type PreviewStore, type RailTab } from "../../features/preview"
+import { useServerSyncIfMounted } from "../../stores/engine-sync"
+import { localArtifactsRevision } from "../session-rail/artifacts/local-artifacts"
 import type { FileNode, TurnPhase } from "../../../shared/engine-types"
 import { terminalRailAnyRunning } from "../session-rail/terminal/terminal-rail-state"
 import {
@@ -66,15 +68,6 @@ export interface SessionRailReviewTarget {
   file: string
 }
 
-// REQ-108(#244):files→viewer linkage 的孪生形状。`seq` 让同一文件的重复请求也能被消费端
-// 识别为新请求(与 review focusTarget 的「fresh request retriggers」同一语义)。
-export interface SessionRailFileViewerTarget {
-  identity: CodePuppySessionIdentity
-  file: string | TimelineMediaSource
-  seq: number
-  origin?: HTMLElement
-}
-
 // Narrow api handed to injected panels. `jumpToReview` implements the approved linkage contract
 // (badged file row → review panel's file card); the review lane consumes `reviewTarget`.
 // `focusArtifact` is the C4 twin for timeline artifact rows; the artifacts panel consumes
@@ -84,8 +77,10 @@ export interface SessionRailApi {
   jumpToReview: (file: string) => void
   artifactTarget: Accessor<ArtifactFocusRequest | undefined>
   focusArtifact: (artifactId: string, runId?: string) => void
-  /** REQ-108(#244):审查文件卡「查看整份文件」→ 文件面板查看器(一跳可达的第二跳)。 */
-  fileViewerTarget: Accessor<SessionRailFileViewerTarget | undefined>
+  /**
+   * 在右栏唯一「预览」页签打开一个工作区文件或时间线内联图片(DESIGN-v033-plugins-preview-office §4.11)。
+   * 面板与时间线拿到的是同一个外层对象,审查卡「查看整份文件」也进预览。
+   */
   openFileViewer: (file: string | TimelineMediaSource) => void
   /** 当前激活面板 —— files 面板据此兑现「切面板 = 读取终止 / 叠放销毁」(AC5/设计 §4)。 */
   activePanel: Accessor<SessionRailPanel | undefined>
@@ -361,8 +356,6 @@ function createRightRail(props: RightRailInput) {
   const panel = createMemo<SessionRailPanel | undefined>(() => (rightPanelOpen() ? activeKind() : undefined))
   const [reviewTarget, setReviewTarget] = createSignal<SessionRailReviewTarget>()
   const [artifactTarget, setArtifactTarget] = createSignal<ArtifactFocusRequest>()
-  const [fileViewerTarget, setFileViewerTarget] = createSignal<SessionRailFileViewerTarget>()
-  let fileViewerSeq = 0
   // I8: any change of the live session identity (including to undefined) invalidates every
   // pending linkage target — none may ever be consumed by another session.
   createEffect((previous: CodePuppySessionIdentity | undefined) => {
@@ -370,7 +363,6 @@ function createRightRail(props: RightRailInput) {
     if (previous && !sameSessionIdentity(previous, identity)) {
       setReviewTarget(undefined)
       setArtifactTarget(undefined)
-      setFileViewerTarget(undefined)
     }
     return identity
   })
@@ -462,21 +454,9 @@ function createRightRail(props: RightRailInput) {
       setArtifactTarget({ identity, artifactId, runId, origin: active instanceof HTMLElement ? active : undefined })
       openPanel("artifacts")
     },
-    fileViewerTarget: () => {
-      const target = fileViewerTarget()
-      return target && props.live.accepts(target.identity) ? target : undefined
-    },
-    openFileViewer: (file) => {
-      const identity = props.live.current()?.identity
-      if (!identity) return
-      const active = document.activeElement
-      setFileViewerTarget({
-        identity,
-        file,
-        seq: ++fileViewerSeq,
-        origin: active instanceof HTMLElement ? active : undefined,
-      })
-      openPanel("files")
+    // 内层只切到文件面板;会开预览的是 previewRail 包出来的外层对象(时间线与面板都拿它)。
+    openFileViewer: () => {
+      if (props.live.current()?.identity) openPanel("files")
     },
     activePanel: panel,
   }
@@ -547,6 +527,8 @@ const PREVIEW_TAB: Record<Exclude<SessionRailPanel, "artifacts">, RailTab> = { r
  */
 function SessionPreviewRail(props: {
   state: RightRailState
+  /** 外层右栏对象(previewRail):面板渲染用它,审查卡「查看整份文件」等入口才进预览。 */
+  rail: SessionRailApi
   preview: PreviewStore
   live: CodePuppySessionLiveContext
   files?: SessionRailFilesSource
@@ -554,7 +536,29 @@ function SessionPreviewRail(props: {
   terminalActive?: () => boolean
 }) {
   const state = props.state
-  const rail = state.rail
+  const rail = props.rail
+  // 「本次产出」的本机写成(§4.10):整条会话从引擎读全量;同步 store 的写成修订串只做重读触发。
+  // 不在同步提供者里(组件挂载件)就不接 —— 只列运行产物。
+  const sync = useServerSyncIfMounted()
+  const localWrites = (identity: CodePuppySessionIdentity): LocalWritesSource | undefined =>
+    sync && identity.sessionID
+      ? {
+          messagesOf: (sessionID) => sync.client.session.messages(sessionID).then((page) => page.messages),
+          revision: () =>
+            localArtifactsRevision(identity.directory, identity.sessionID, (sessionID) => {
+              const store = sync.session.state(sessionID)
+              return (store?.message[sessionID] ?? []).map((info) => ({ info, parts: store?.part[info.id] ?? [] }))
+            }),
+        }
+      : undefined
+  // `#1938`:工作区文件变动(引擎的 file.watcher.updated)让文件页签重读受影响的当前目录。
+  const fileChanges = (identity: CodePuppySessionIdentity) =>
+    sync
+      ? (listener: (path: string) => void) =>
+          sync.on((directory, event) => {
+            if (directory === identity.directory && event.type === "file.watcher.updated") listener(event.properties.file)
+          })
+      : undefined
   // 面板 → 页签:右栏从收起到展开的那一刻,若正要显示预览(收起时点了时间线里的产出 / 图片),预览优先,
   // 不被面板记忆的页签盖掉;展开之后面板换了(顶栏、审查跳转、终端命令)页签才跟随。
   createEffect(
@@ -612,12 +616,51 @@ function SessionPreviewRail(props: {
               sessionID: identity.sessionID,
               listDir: (sub) => props.files?.listDir(identity.directory, sub) ?? Promise.resolve([]),
               parentOf: props.files?.parentOf,
+              local: localWrites(identity),
+              changes: fileChanges(identity),
             }}
           />
         </aside>
       )}
     </Show>
   )
+}
+
+/**
+ * 会开预览的外层右栏对象(DESIGN-v033-plugins-preview-office §4.11):时间线卡片与右栏面板拿到的都是它。
+ * 产物与文件在唯一「预览」页签打开,改动跳审查页签;内层 createRightRail 只管面板开合与身份失效。
+ */
+function previewRail(right: RightRailState, preview: PreviewStore, live: CodePuppySessionLiveContext): SessionRailApi {
+  const workspaceOf = () => {
+    const identity = live.current()?.identity
+    return identity ? { serverKey: identity.serverKey, directory: identity.directory } : undefined
+  }
+  const filesPanel = () => right.openPanel(right.panel() && right.panel() !== "artifacts" ? right.panel()! : "files")
+  return {
+    ...right.rail,
+    jumpToReview: (file) => {
+      right.rail.jumpToReview(file)
+      preview.selectTab("review")
+    },
+    focusArtifact: (artifactId, runId) => {
+      const workspace = workspaceOf()
+      if (!workspace) return
+      if (runId) preview.open({ kind: "RunArtifact", workspace, runId, artifactId })
+      else preview.selectTab("files")
+      filesPanel()
+    },
+    openFileViewer: (file) => {
+      const workspace = workspaceOf()
+      const sessionID = live.current()?.identity.sessionID
+      if (!workspace) return
+      if (typeof file === "string") preview.open({ kind: "WorkspaceFile", workspace, relPath: file })
+      // #1503:时间线内联的 data: 图片没有文件路径,按产生它的 part 在预览页签打开(同名的两张各是各的)。
+      else if (sessionID && file.mime.startsWith("image/") && file.url.startsWith("data:"))
+        preview.open({ kind: "InlineMedia", workspace, sessionID, partID: file.partID, name: file.name, mime: file.mime, url: file.url as `data:${string}` })
+      else preview.selectTab("files")
+      filesPanel()
+    },
+  }
 }
 
 /**
@@ -631,6 +674,7 @@ export function WorkspaceRightPanel(props: Omit<RightRailInput, "kinds"> & { pre
   return (
     <SessionPreviewRail
       state={state}
+      rail={previewRail(state, preview, props.live)}
       preview={preview}
       live={props.live}
       files={props.files}
@@ -667,36 +711,8 @@ export function SessionWorkspaceShell(props: {
 }) {
   const right = createRightRail(mergeProps(props, { kinds: RAIL_PANELS }))
   const preview = props.preview ?? createPreviewStore()
-  const workspaceOf = () => {
-    const identity = props.live.current()?.identity
-    return identity ? { serverKey: identity.serverKey, directory: identity.directory } : undefined
-  }
   // 时间线的联动全部落到唯一预览位:产物与文件在预览页签打开,改动跳审查页签。
-  const rail: SessionRailApi = {
-    ...right.rail,
-    jumpToReview: (file) => {
-      right.rail.jumpToReview(file)
-      preview.selectTab("review")
-    },
-    focusArtifact: (artifactId, runId) => {
-      const workspace = workspaceOf()
-      if (!workspace) return
-      if (runId) preview.open({ kind: "RunArtifact", workspace, runId, artifactId })
-      else preview.selectTab("files")
-      right.openPanel(right.panel() && right.panel() !== "artifacts" ? right.panel()! : "files")
-    },
-    openFileViewer: (file) => {
-      const workspace = workspaceOf()
-      const sessionID = props.live.current()?.identity.sessionID
-      if (!workspace) return
-      if (typeof file === "string") preview.open({ kind: "WorkspaceFile", workspace, relPath: file })
-      // #1503:时间线内联的 data: 图片没有文件路径,按产生它的 part 在预览页签打开(同名的两张各是各的)。
-      else if (sessionID && file.mime.startsWith("image/") && file.url.startsWith("data:"))
-        preview.open({ kind: "InlineMedia", workspace, sessionID, partID: file.partID, name: file.name, mime: file.mime, url: file.url as `data:${string}` })
-      else preview.selectTab("files")
-      right.openPanel(right.panel() && right.panel() !== "artifacts" ? right.panel()! : "files")
-    },
-  }
+  const rail = previewRail(right, preview, props.live)
   // 预览状态按会话持有:换会话就清空,上一段的预览(含连接器应用)不在下一段里重新打开。
   // 用 computed:须先于右栏按新身份重挂,否则新挂的预览会先把上一段的内容再打开一次。
   createComputed(
@@ -756,6 +772,7 @@ export function SessionWorkspaceShell(props: {
       </main>
       <SessionPreviewRail
         state={right}
+        rail={rail}
         preview={preview}
         live={props.live}
         files={props.files}

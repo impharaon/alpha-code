@@ -223,6 +223,20 @@ describe("只有一个 solid-js", () => {
   })
 })
 
+describe("附件标签(#1958 R1)", () => {
+  const css = readFileSync(join(import.meta.dir, "components.css"), "utf8")
+  const rule = (selector: string) =>
+    [...css.matchAll(/(^|\n)([^{}\n]+)\{([^}]*)\}/g)].filter((m) => m[2]!.trim() === selector).map((m) => m[3]!).join(";")
+
+  test("可点的标签主体不叫 .main(会被 .ui-root .main 的纵向排布吃掉);「旧版本」与叉号不换行、不被挤压", () => {
+    expect(css).not.toMatch(/\.ui-chip \.main\b/)
+    expect(rule(".ui-chip .chip-main")).toContain("display: inline-flex")
+    expect(rule(".ui-chip .sz")).toContain("flex: none")
+    expect(rule(".ui-chip .sz")).toContain("white-space: nowrap")
+    expect(rule(".ui-chip .x")).toContain("flex: none")
+  })
+})
+
 describe("V2 运行权限色(#1550 一档一色)", () => {
   const css = readFileSync(join(import.meta.dir, "tokens.css"), "utf8")
   const v2 = css.slice(css.indexOf("\n.ui-root {"))

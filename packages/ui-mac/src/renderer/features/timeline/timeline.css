@@ -8,3 +8,4 @@
 .rich-md .ui-math-error { text-decoration: underline wavy var(--a-warning); text-underline-offset: 3px; }
 .rich-md .ui-math .katex { font-size: 1.05em; }
 .rich-md .ui-math-block { overflow-x: auto; }
+.rich-md .md-link-hint { margin-inline-start: var(--a-space-2); font-size: var(--a-text-sm); color: var(--a-text-secondary); }

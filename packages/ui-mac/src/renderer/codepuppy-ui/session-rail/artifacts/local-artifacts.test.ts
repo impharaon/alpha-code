@@ -15,8 +15,8 @@ const write = (path: string, end: number, status = "completed") =>
   tool("write", { status, input: { path, filePath: path, content: "x" }, metadata: {}, time: { start: end - 1, end } }, { display: builtin("write") })
 const patchAdd = (files: Array<{ relativePath: string; type: string }>, end: number) =>
   tool("patch", { status: "completed", input: { patchText: "" }, metadata: { files }, time: { start: end - 1, end } }, { display: builtin("patch") })
-const documentPart = (sourcePath: string, end: number, status = "completed", artifactPath = sourcePath) =>
-  tool("codepuppy_document", { status, input: { action: "render" }, metadata: { codepuppyDocument: { schemaVersion: 1, artifact: { checkId: "check", kind: artifactPath === sourcePath ? "xlsx" : "design", sourcePath, sourceSha256: "a".repeat(64), artifactPath, artifactSha256: "b".repeat(64) } } }, time: { start: end - 1, end } }, { display: { identity: { source: "plugin", origin: "/bundle/ext/server.js", name: "codepuppy_document" }, technicalId: "codepuppy_document", authority: { kind: "codepuppy-bundled", bindingId: "document-tool", evidenceDigest: "a".repeat(64) }, readable: "codepuppy:document", location: { kind: "local" } } })
+const documentPart = (sourcePath: string, end: number, status = "completed", artifactPath = sourcePath, outcome?: string) =>
+  tool("codepuppy_document", { status, input: { action: "render" }, metadata: { codepuppyDocument: { schemaVersion: 1, artifact: { checkId: "check", kind: artifactPath === sourcePath ? "xlsx" : "design", sourcePath, sourceSha256: "a".repeat(64), artifactPath, artifactSha256: "b".repeat(64) }, ...(outcome ? { outcome } : {}) } }, time: { start: end - 1, end } }, { display: { identity: { source: "plugin", origin: "/bundle/ext/server.js", name: "codepuppy_document" }, technicalId: "codepuppy_document", authority: { kind: "codepuppy-bundled", bindingId: "document-tool", evidenceDigest: "a".repeat(64) }, readable: "codepuppy:document", location: { kind: "local" } } })
 const subagent = (child: string, end: number) =>
   tool("subagent", { status: "completed", input: { agent: "general", subagent_type: "general" }, metadata: { sessionID: child, sessionId: child }, time: { start: end - 1, end } }, { display: builtin("subagent") })
 const page = (...parts: Part[]): SessionMessageWithParts[] => [{ info: { id: "msg", sessionID: "s", role: "assistant" } as never, parts }]
@@ -88,6 +88,32 @@ describe("scanLocalArtifacts", () => {
   })
 })
 
+describe("#1922 文档工具回执随条目带上(DESIGN-v033-plugins-preview-office §4.10)", () => {
+  test("结局与该路径的摘要随条目带上;同一路径之后被 write / patch 写过的,回执作废", async () => {
+    const pages: Record<string, SessionMessageWithParts[]> = {
+      ses: page(
+        documentPart(`${DIR}/deck.pptx`, 10, "completed", `${DIR}/deck.pptx`, "rendered"),
+        documentPart(`${DIR}/poster.html`, 11, "completed", `${DIR}/poster.png`, "failed"),
+        documentPart(`${DIR}/old.xlsx`, 12),
+        documentPart(`${DIR}/memo.xlsx`, 13, "completed", `${DIR}/memo.xlsx`, "rendered"),
+        patchAdd([{ relativePath: "memo.xlsx", type: "update" }], 14),
+        documentPart(`${DIR}/plan.xlsx`, 15, "completed", `${DIR}/plan.xlsx`, "rendered"),
+        subagent("ses_c", 16),
+      ),
+      ses_c: page(write("plan.xlsx", 20)),
+    }
+    const items = await readLocalArtifacts(DIR, "ses", async (id) => pages[id]!)
+    const receipts = Object.fromEntries(items.map((item) => [item.path, item.receipt]))
+    expect(receipts["deck.pptx"]).toEqual({ outcome: "rendered", sha256: "b".repeat(64) })
+    expect(receipts["poster.html"]).toEqual({ outcome: "failed", sha256: "a".repeat(64) })
+    expect(receipts["poster.png"]).toEqual({ outcome: "failed", sha256: "b".repeat(64) })
+    expect(receipts["old.xlsx"]).toEqual({ sha256: "b".repeat(64) })
+    expect(receipts["memo.xlsx"]).toBeUndefined()
+    expect(receipts["plan.xlsx"]).toBeUndefined()
+    expect(items.find((item) => item.path === "plan.xlsx")?.sessionID).toBe("ses_c")
+  })
+})
+
 describe("readLocalArtifacts", () => {
   test("跨会话合并:同一路径只留最近一次;最近在前;子会话的条目记它自己的会话", async () => {
     const pages: Record<string, SessionMessageWithParts[]> = {
@@ -132,5 +158,17 @@ describe("localArtifactsRevision", () => {
     expect(before).toBe("a.md@1")
     pages.ses_c = page(write("sub.md", 5))
     expect(localArtifactsRevision(DIR, "ses", (id) => pages[id] ?? [])).toBe("sub.md@5\na.md@1")
+  })
+
+  test("#1922 R1 回执作废与回执内容都改变修订串:检查过的文件之后被 patch 改了,或结局 / 摘要不同,面板都要重读", () => {
+    const checked = documentPart(`${DIR}/memo.xlsx`, 13, "completed", `${DIR}/memo.xlsx`, "rendered")
+    const pages: Record<string, SessionMessageWithParts[]> = { ses: page(checked) }
+    const before = localArtifactsRevision(DIR, "ses", (id) => pages[id] ?? [])
+    pages.ses = page(checked, patchAdd([{ relativePath: "memo.xlsx", type: "update" }], 14))
+    expect(localArtifactsRevision(DIR, "ses", (id) => pages[id] ?? [])).not.toBe(before)
+    const pending = localArtifactsRevision(DIR, "ses", () => page(documentPart(`${DIR}/memo.xlsx`, 13, "completed", `${DIR}/memo.xlsx`, "pending")))
+    expect(pending).not.toBe(before)
+    // 与回执无关的条目照旧(写成的纯文本没有回执)。
+    expect(localArtifactsRevision(DIR, "ses", () => page(write("a.md", 1)))).toBe("a.md@1")
   })
 })

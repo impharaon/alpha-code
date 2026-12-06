@@ -72,11 +72,33 @@ export function sessionMarkdown(session: Session, messages: Message[]): string {
 
 const safeFileName = (title: string) => title.replace(/[\\/:*?"<>|\r\n]+/g, " ").trim().slice(0, 60) || "session"
 
+/**
+ * 写成的文件落在会话工作区里时,给出它的工作区相对路径(`#1938`:文件页签据此刷新);落在别处或判不出来 = undefined。
+ * 两边都取真实路径再比,符号链接给出的工作区也算;renderer 不自己比路径。
+ */
+export function workspaceRelativeOf(directory: string, file: string): string | undefined {
+  try {
+    const relative = path.relative(fs.realpathSync(directory), fs.realpathSync(file))
+    if (!relative || path.isAbsolute(relative) || relative === ".." || relative.startsWith(`..${path.sep}`)) return undefined
+    return relative.split(path.sep).join("/")
+  } catch {
+    return undefined
+  }
+}
+
+/** 保存框从会话目录起步(`#1938`);用户仍可另选位置。取消 = null。 */
+export async function chooseSavePathInDialog(defaultName: string, directory: string): Promise<string | null> {
+  const window = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0]
+  const options = { defaultPath: path.join(directory, defaultName) }
+  const result = window ? await dialog.showSaveDialog(window, options) : await dialog.showSaveDialog(options)
+  return result.canceled || !result.filePath ? null : result.filePath
+}
+
 export function createSessionInspector(deps: {
   engine: () => Promise<Inspectable | null>
   instructionFiles: () => Array<{ id: string; label: string; file: string }>
   memoryContextDir: () => string
-  chooseSavePath: (defaultName: string) => Promise<string | null>
+  chooseSavePath: (defaultName: string, directory: string) => Promise<string | null>
 }) {
   async function load(ref: SessionRef) {
     const client = await deps.engine()
@@ -131,7 +153,7 @@ export function createSessionInspector(deps: {
         return { ok: false, code: "io", message: error instanceof Error ? error.message : String(error) }
       }
       const extension = ref.format === "json" ? "json" : "md"
-      const target = await deps.chooseSavePath(`${safeFileName(loaded.session.title ?? loaded.session.id)}.${extension}`)
+      const target = await deps.chooseSavePath(`${safeFileName(loaded.session.title ?? loaded.session.id)}.${extension}`, ref.directory)
       if (!target) return { ok: false, code: "cancelled" }
       const content = ref.format === "json" ? JSON.stringify({ session: loaded.session, messages }, null, 2) : sessionMarkdown(loaded.session, messages)
       try {
@@ -139,7 +161,8 @@ export function createSessionInspector(deps: {
       } catch (error) {
         return { ok: false, code: "io", message: error instanceof Error ? error.message : String(error) }
       }
-      return { ok: true, savedTo: target }
+      const relPath = workspaceRelativeOf(ref.directory, target)
+      return relPath ? { ok: true, savedTo: target, savedInWorkspace: { relPath } } : { ok: true, savedTo: target }
     },
   }
 }
@@ -163,12 +186,7 @@ export function registerSessionInspectorIpc(input: {
     },
     instructionFiles: input.instructionFiles,
     memoryContextDir: input.memoryContextDir,
-    chooseSavePath: async (defaultName) => {
-      const window = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0]
-      const options = { defaultPath: defaultName }
-      const result = window ? await dialog.showSaveDialog(window, options) : await dialog.showSaveDialog(options)
-      return result.canceled || !result.filePath ? null : result.filePath
-    },
+    chooseSavePath: chooseSavePathInDialog,
   })
   const unavailable = { ok: false, code: "not-found", message: "invalid session" } as const
   ipcMain.handle("session-context-breakdown", (event, raw: unknown) => {

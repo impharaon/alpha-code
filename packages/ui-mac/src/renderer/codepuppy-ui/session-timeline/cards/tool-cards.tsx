@@ -11,6 +11,7 @@ import { createEffect, createMemo, createResource, createSignal, For, type JSX, 
 import type { McpTaskView } from "@opencode/util/codepuppy-mcp-runtime"
 import type { McpViewToolData } from "../../../../shared/mcp-app"
 import { t } from "../../../i18n"
+import { Button } from "../../../design-system"
 import { allowanceMessageKey, allowanceResetDate, formatAllowanceReset } from "../../../allowance-presentation"
 import { egressDenialCopy, egressDenialOfFailure, netFailureCopy } from "../../net-failure-copy"
 import { routeArtifact } from "../../artifact-workbench/renderers/registry"
@@ -1140,6 +1141,24 @@ export function TimelineMediaRow(props: { media: TimelineMediaSource }) {
 }
 
 // ── 产物链接行(§⑥ 已批形态) ──────────────────────────────────────────────
+/** `#1922`:本回合本机写成的文档 —— 点开在右栏唯一预览(与「本次产出」同一个工作区文件来源);没有打开入口时按钮不可点。 */
+export function TimelineLocalDeliveries(props: { row: Extract<TimelineRow, { kind: "localDeliveries" }> }) {
+  const intents = useTimelineIntents()
+  return (
+    <div class="a-tl-row a-artrows" data-codepuppy-timeline-row="localDeliveries" role="list" aria-label={t("codepuppy.timeline.localDeliveriesLabel")}>
+      <For each={props.row.files}>
+        {(file) => (
+          <div role="listitem">
+            <Button variant="ghost" size="sm" icon="file" disabled={!intents.openWorkspaceFile} onClick={() => intents.openWorkspaceFile?.({ path: file.path })}>
+              {file.name}
+            </Button>
+          </div>
+        )}
+      </For>
+    </div>
+  )
+}
+
 export function TimelineArtifactRows(props: { row: Extract<TimelineRow, { kind: "artifacts" }> }) {
   const intents = useTimelineIntents()
   return (

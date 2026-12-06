@@ -9,6 +9,7 @@ import {
   REVIEW_PATCH_MAX_LINES,
   reviewChangeCount,
   reviewFileChangeOf,
+  reviewHunkOf,
   reviewIdentityKeyOf,
   reviewPatchOversized,
   reviewPhaseOf,
@@ -16,6 +17,7 @@ import {
   splitReviewPath,
   splitRowsOf,
 } from "./review-core"
+import { latestReviewTurnOf, turnDiffsOf } from "./review-turn-diffs"
 
 const FULL_CONTEXT_PATCH = [
   "--- codepuppy-ui/button.css",
@@ -263,5 +265,52 @@ describe("REQ-125 C4 badge count shares the fail-closed narrowing (integration a
         { file: "c.ts" },
       ]),
     ).toBe(2)
+  })
+})
+
+describe("#1958 comment anchors: the turn and the hunk snapshot", () => {
+  test("latestReviewTurnOf names the latest user message and its diffs; turnDiffsOf keeps its semantics", () => {
+    expect(latestReviewTurnOf(undefined)).toBeUndefined()
+    expect(latestReviewTurnOf([])).toBeUndefined()
+    expect(latestReviewTurnOf([{ role: "assistant", id: "a1" }])).toBeUndefined()
+    const diffs = [{ file: "a.ts" }]
+    const messages = [
+      { role: "user", id: "u1", summary: { diffs: [{ file: "old.ts" }] } },
+      { role: "assistant", id: "a1" },
+      { role: "user", id: "u2", summary: { diffs } },
+      null,
+    ]
+    expect(latestReviewTurnOf(messages)).toEqual({ messageID: "u2", diffs })
+    // A fresh turn without a summary yet, or a malformed one: the turn is still the latest, with no diffs.
+    expect(latestReviewTurnOf([...messages, { role: "user", id: "u3" }])).toEqual({ messageID: "u3", diffs: [] })
+    expect(latestReviewTurnOf([{ role: "user", id: "u4", summary: { diffs: { bad: true } } }])).toEqual({ messageID: "u4", diffs: [] })
+    expect(latestReviewTurnOf([{ role: "user", summary: { diffs } }])).toEqual({ messageID: "", diffs })
+
+    expect(turnDiffsOf(undefined)).toBeUndefined()
+    expect(turnDiffsOf([])).toEqual([])
+    expect(turnDiffsOf(messages)).toBe(diffs)
+  })
+
+  test("reviewHunkOf cuts the change block around the line plus three context lines, with a recomputed header", () => {
+    expect(reviewHunkOf(FULL_CONTEXT_PATCH, "new", 4)).toBe(
+      ["@@ -1,6 +1,7 @@", " ctx1", " ctx2", " ctx3", "-old line", "+new line A", "+new line B", " mid1", " mid2"].join("\n"),
+    )
+    // A deleted line answers on the old side; the block stops at the neighbouring change.
+    expect(reviewHunkOf(FULL_CONTEXT_PATCH, "old", 7)).toBe(
+      ["@@ -5,5 +6,4 @@", " mid1", " mid2", "-gone", " tail1", " tail2"].join("\n"),
+    )
+    // An unchanged line: itself plus its context.
+    expect(reviewHunkOf(FULL_CONTEXT_PATCH, "new", 2)).toBe(["@@ -1,3 +1,3 @@", " ctx1", " ctx2", " ctx3"].join("\n"))
+    // Later hunks of a gapped patch keep their real line numbers.
+    expect(reviewHunkOf(GAPPED_PATCH, "new", 22)).toBe(["@@ -20,3 +21,3 @@", " d1", "-x", "+y", " d2"].join("\n"))
+  })
+
+  test("reviewHunkOf: an empty side names the line before; unknown lines and bad patches give nothing", () => {
+    const added = ["--- n.md", "+++ n.md", "@@ -0,0 +1,2 @@", "+# 架构", "+说明正文", ""].join("\n")
+    expect(reviewHunkOf(added, "new", 1)).toBe(["@@ -0,0 +1,2 @@", "+# 架构", "+说明正文"].join("\n"))
+    expect(reviewHunkOf(FULL_CONTEXT_PATCH, "new", 99)).toBeUndefined()
+    expect(reviewHunkOf(FULL_CONTEXT_PATCH, "old", 5 + 100)).toBeUndefined()
+    expect(reviewHunkOf("not a patch", "new", 1)).toBeUndefined()
+    expect(reviewHunkOf("x".repeat(REVIEW_PATCH_MAX_LENGTH + 1), "new", 1)).toBeUndefined()
   })
 })

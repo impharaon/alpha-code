@@ -172,6 +172,7 @@ const { hrefFor } = await import("../src/shared/route-manifest")
 const { useServerSync } = await import("../src/renderer/stores/engine-sync")
 const { setRightPanelOpen } = await import("../src/renderer/codepuppy-ui/session-workspace/right-panel-state")
 const { createEngineServer } = await import("../src/renderer/stores/engine-server")
+const reviewComments = await import("../src/renderer/stores/session-review-comments")
 const router = await import("@solidjs/router")
 const engineFixture = await import("./fake-engine.fixture")
 type EngineRoute = import("./fake-engine.fixture").EngineRoute
@@ -195,7 +196,7 @@ const diffs = [
   { file: "src/a.ts", status: "modified", patch: "+a", additions: 1, deletions: 0 },
   { file: "src/b.ts", status: "added", patch: "+b", additions: 1, deletions: 0 },
 ]
-type Scene = { inbox: unknown[]; forms: unknown[]; active: Record<string, unknown>; ptys: unknown[]; diffs: unknown[]; roots?: string[] }
+type Scene = { inbox: unknown[]; forms: unknown[]; active: Record<string, unknown>; ptys: unknown[]; diffs: unknown[]; roots?: string[]; projects?: unknown[] }
 const defaultScene = (): Scene => ({
   inbox: [{ id: "inb_1", type: "user", payload: { text: "之后再跑一遍测试" }, delivery: "queue", time: { created: 5 } }],
   forms: [
@@ -216,6 +217,7 @@ function sceneRoutes(scene: Scene): EngineRoute[] {
   const json = (value: unknown) => Response.json(value)
   return [
     ["GET", /^\/api\/session\/active$/, () => json({ data: scene.active })],
+    ["GET", /^\/api\/project$/, () => json(scene.projects ?? [])],
     ["GET", /^\/api\/session$/, () => json({ data: [...(scene.roots ?? [SESSION]).map((id) => session(id)), session(CHILD, SESSION)], cursor: {} })],
     ["GET", /^\/api\/session\/([^/]+)\/message$/, (_, m) => json({ data: m[1] === SESSION ? [...turn].reverse() : [], cursor: {} })],
     ["GET", /^\/api\/session\/([^/]+)\/inbox$/, (_, m) => json({ data: m[1] === SESSION ? scene.inbox : [] })],
@@ -520,6 +522,56 @@ describe("右栏页签的角标与运行点", () => {
     expect(tab(host, "审查")!.querySelector(".ui-badge.count")).toBeNull()
     await waitFor(() => expect(engine.calls.some((call) => call.path === "/api/pty")).toBe(true))
     expect(tab(host, "终端")!.querySelector('[aria-label="运行中"]')).toBeNull()
+  })
+})
+
+describe("#1958 输入框里的审查评论标签跳回审查页签的那一行", () => {
+  const PATCH = ["--- a/src/a.ts", "+++ b/src/a.ts", "@@ -1,2 +1,2 @@", " keep", "-old", "+new", ""].join("\n")
+  const KEY = `sidecar\u0000${DIRECTORY}\u0000${SESSION}`
+  afterEach(() => {
+    for (const comment of reviewComments.sessionReviewComments.list(KEY)) reviewComments.sessionReviewComments.remove(KEY, comment.id)
+    setRightPanelOpen(false)
+  })
+  test("右栏收着:点标签 ⇒ 右栏展开在「审查」页签,该文件展开,焦点落在评论的那一行", async () => {
+    const scene = defaultScene()
+    scene.inbox = []
+    scene.diffs = [{ file: "src/a.ts", status: "modified", patch: PATCH, additions: 1, deletions: 1 }]
+    // 审查面只在版本管理下的项目里列改动。
+    scene.projects = [{ id: "prj_1", canonical: DIRECTORY, vcs: "git", name: "workspace", time: { created: 0, updated: 0 }, sandboxes: [] }]
+    const { host } = await mountShell(scene)
+    await waitFor(() => expect(workspace(host)).not.toBeNull())
+    reviewComments.sessionReviewComments.add(KEY, {
+      file: "src/a.ts",
+      side: "new",
+      line: 2,
+      kind: "add",
+      snippet: "new",
+      source: { turnMessageID: "msg_u1", diffFingerprint: reviewComments.reviewDiffFingerprint(PATCH) },
+      note: "改成新的",
+    })
+    const chip = () => host.querySelector("[data-review-comment-chip]")
+    await waitFor(() => expect(chip()).not.toBeNull())
+    await waitFor(() => expect(chip()!.hasAttribute("data-outdated"), "本回合、本 patch:不是旧版本").toBe(false))
+    expect(host.querySelector(".pv-rail-root"), "右栏起初收着").toBeNull()
+
+    click(chip()!.querySelector("button.chip-main"))
+    const reviewTab = () => [...host.querySelectorAll(".pv-rail-root .ui-tab")].find((node) => text(node).startsWith("审查"))
+    await waitFor(() => expect(reviewTab()?.getAttribute("aria-selected")).toBe("true"))
+    await waitFor(() => expect(host.querySelector('[data-review-file="src/a.ts"]')?.classList.contains("a-rvw-file--open")).toBe(true))
+    await waitFor(() => {
+      const focused = document.activeElement as HTMLElement | null
+      expect(focused?.classList.contains("a-rvw-dl--add")).toBe(true)
+      expect(text(focused)).toContain("new")
+    })
+
+    // 右栏开着、停在别的页签:再点一次 ⇒ 切回「审查」,焦点回到那一行。
+    const filesTab = () => [...host.querySelectorAll(".pv-rail-root .ui-tab")].find((node) => text(node).startsWith("文件"))
+    click(filesTab())
+    await waitFor(() => expect(filesTab()?.getAttribute("aria-selected")).toBe("true"))
+    ;(document.activeElement as HTMLElement | null)?.blur()
+    click(chip()!.querySelector("button.chip-main"))
+    await waitFor(() => expect(reviewTab()?.getAttribute("aria-selected")).toBe("true"))
+    await waitFor(() => expect((document.activeElement as HTMLElement | null)?.classList.contains("a-rvw-dl--add")).toBe(true))
   })
 })
 

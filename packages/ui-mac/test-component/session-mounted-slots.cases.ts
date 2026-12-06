@@ -554,7 +554,7 @@ describe("#1958 输入框里的审查评论标签跳回审查页签的那一行"
     await waitFor(() => expect(chip()!.hasAttribute("data-outdated"), "本回合、本 patch:不是旧版本").toBe(false))
     expect(host.querySelector(".pv-rail-root"), "右栏起初收着").toBeNull()
 
-    click(chip()!.querySelector("button.main"))
+    click(chip()!.querySelector("button.chip-main"))
     const reviewTab = () => [...host.querySelectorAll(".pv-rail-root .ui-tab")].find((node) => text(node).startsWith("审查"))
     await waitFor(() => expect(reviewTab()?.getAttribute("aria-selected")).toBe("true"))
     await waitFor(() => expect(host.querySelector('[data-review-file="src/a.ts"]')?.classList.contains("a-rvw-file--open")).toBe(true))
@@ -569,7 +569,7 @@ describe("#1958 输入框里的审查评论标签跳回审查页签的那一行"
     click(filesTab())
     await waitFor(() => expect(filesTab()?.getAttribute("aria-selected")).toBe("true"))
     ;(document.activeElement as HTMLElement | null)?.blur()
-    click(chip()!.querySelector("button.main"))
+    click(chip()!.querySelector("button.chip-main"))
     await waitFor(() => expect(reviewTab()?.getAttribute("aria-selected")).toBe("true"))
     await waitFor(() => expect((document.activeElement as HTMLElement | null)?.classList.contains("a-rvw-dl--add")).toBe(true))
   })

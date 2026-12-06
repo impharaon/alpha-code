@@ -2448,8 +2448,8 @@ describe("#1958 审查行内评论接进输入框:只有评论也能发、审核
     expect(second!.hasAttribute("data-outdated")).toBe(true)
     expect(second!.textContent).toContain("旧版本")
 
-    first!.querySelector<HTMLButtonElement>("button.main")!.click()
-    second!.querySelector<HTMLButtonElement>("button.main")!.click()
+    first!.querySelector<HTMLButtonElement>("button.chip-main")!.click()
+    second!.querySelector<HTMLButtonElement>("button.chip-main")!.click()
     expect(selected).toEqual([
       { id: current.id, outdated: false },
       { id: outdated.id, outdated: true },
@@ -2458,6 +2458,70 @@ describe("#1958 审查行内评论接进输入框:只有评论也能发、审核
     second!.querySelector<HTMLButtonElement>("button.x")!.click()
     await waitFor(() => expect(chips(mounted.host)).toHaveLength(1))
     expect(sessionReviewComments.list(key).map((comment) => comment.id)).toEqual([current.id])
+    mounted.dispose()
+  })
+
+  const blockedNotice = (host: HTMLElement) => host.querySelector("[data-codepuppy-composer-blocked]")
+
+  test("R1 斜杠命令只审核命令本身:待发评论里的词拦不住命令,评论原样留着;不是命令的斜杠照常带评论审核", async () => {
+    const checked: string[] = []
+    installApi({ moderation: async (text) => (checked.push(text), text.includes("赌博")) })
+    const sdk = fakeSdk()
+    const comment = addComment("这里提到了赌博两个字")
+    const mounted = sessionMount(sdk)
+    await waitFor(() => expect(composerModel()?.id).toBe(catalog.platformModels[0]!.id))
+
+    const textarea = mounted.host.querySelector("textarea") as HTMLTextAreaElement
+    input(textarea as unknown as HTMLInputElement, "/review src")
+    await waitFor(() => expect(sendButton(mounted.host).disabled).toBe(false))
+    sendButton(mounted.host).click()
+    await waitFor(() => expect(sdk.commandCalls).toHaveLength(1))
+    expect(checked).toEqual(["/review src"])
+    expect(blockedNotice(mounted.host)).toBeNull()
+    expect(sessionReviewComments.list(key).map((entry) => entry.id)).toEqual([comment.id])
+
+    // 目录里没有的斜杠按普通消息发,评论随它一起发 —— 审核的就是那一整段。
+    input(textarea as unknown as HTMLInputElement, "/nope x")
+    await waitFor(() => expect(sendButton(mounted.host).disabled).toBe(false))
+    sendButton(mounted.host).click()
+    await waitFor(() => expect(blockedNotice(mounted.host)).not.toBeNull())
+    const block = serializeReviewComments([{ comment, outdated: false }])!
+    expect(checked.at(-1)).toBe(`/nope x\n${block}`)
+    expect(sdk.promptAsyncCalls).toHaveLength(0)
+    mounted.dispose()
+  })
+
+  test("R1 只有评论被拦下:删掉评论或改了评论,提示消失;原样再发被放行、发送成功后提示不留", async () => {
+    let lexicon = true
+    installApi({ moderation: async (text) => lexicon && text.includes("赌博") })
+    const sdk = fakeSdk()
+    const bad = addComment("赌博")
+    const mounted = sessionMount(sdk)
+    await waitFor(() => expect(composerModel()?.id).toBe(catalog.platformModels[0]!.id))
+    await waitFor(() => expect(sendButton(mounted.host).disabled).toBe(false))
+
+    // ① 删掉唯一一条评论:要发的东西变成空的,提示不能还对着空输入框说没发出去。
+    sendButton(mounted.host).click()
+    await waitFor(() => expect(blockedNotice(mounted.host)).not.toBeNull())
+    sessionReviewComments.remove(key, bad.id)
+    await waitFor(() => expect(blockedNotice(mounted.host)).toBeNull())
+
+    // ② 改了评论:要发的东西变了,提示消失。
+    const again = addComment("还是赌博")
+    await waitFor(() => expect(sendButton(mounted.host).disabled).toBe(false))
+    sendButton(mounted.host).click()
+    await waitFor(() => expect(blockedNotice(mounted.host)).not.toBeNull())
+    sessionReviewComments.update(key, again.id, "还是赌博,换个说法")
+    await waitFor(() => expect(blockedNotice(mounted.host)).toBeNull())
+
+    // ③ 原样再发、这次放行:发送成功,评论清掉,提示不留。
+    sendButton(mounted.host).click()
+    await waitFor(() => expect(blockedNotice(mounted.host)).not.toBeNull())
+    lexicon = false
+    sendButton(mounted.host).click()
+    await waitFor(() => expect(sdk.promptAsyncCalls).toHaveLength(1))
+    await waitFor(() => expect(sessionReviewComments.list(key)).toHaveLength(0))
+    await waitFor(() => expect(blockedNotice(mounted.host)).toBeNull())
     mounted.dispose()
   })
 })

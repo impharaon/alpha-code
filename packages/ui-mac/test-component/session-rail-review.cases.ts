@@ -502,6 +502,88 @@ describe("REQ-125 C2 review panel real Solid mount", () => {
     await flush()
     expect(card("codepuppy-ui/button.css").classList.contains("a-rvw-file--open")).toBe(true)
   })
+
+  test("#1958 R1 a jump to a file absent from a settled list is dropped: a later diff adding that file does not steal focus", async () => {
+    const host = mount()
+    await flush()
+    const textarea = document.createElement("textarea")
+    document.body.append(textarea)
+
+    // Settled list without big.txt (an outdated comment's file): nothing to open, and nothing kept for later.
+    runtime.setReviewFocusTarget("big.txt", { side: "new", line: 420 })
+    await flush()
+    expect(host.querySelector('[data-review-file="big.txt"]')).toBeNull()
+
+    textarea.focus()
+    runtime.setReviewChanges([...runtime.defaultReviewChanges(), runtime.bigFoldReviewChange()])
+    await flush()
+    await flush()
+    expect(host.querySelector('[data-review-file="big.txt"]')!.classList.contains("a-rvw-file--open")).toBe(false)
+    expect(document.activeElement).toBe(textarea)
+
+    // While the list is still loading, the same jump waits for its card and applies once it exists.
+    runtime.setReviewPhase("loading")
+    runtime.setReviewChanges([])
+    await flush()
+    runtime.setReviewFocusTarget("big.txt")
+    await flush()
+    runtime.setReviewChanges([runtime.bigFoldReviewChange()])
+    runtime.setReviewPhase("changes")
+    await flush()
+    expect(host.querySelector('[data-review-file="big.txt"]')!.classList.contains("a-rvw-file--open")).toBe(true)
+    expect(document.activeElement).toBe(headOf(host, "big.txt"))
+    textarea.remove()
+  })
+
+  test("#1958 R1 closing the editor hands focus back: to the control that opened it, else to its line", async () => {
+    const host = mount()
+    await flush()
+    runtime.setReviewPinnedComments([{ id: "c1", file: "codepuppy-ui/button.css", side: "new", line: 4, note: "第一条" }])
+    headOf(host, "codepuppy-ui/button.css").click()
+    await flush()
+    const add = () => host.querySelector('[data-review-file="codepuppy-ui/button.css"] .a-rvw-dl--add')!
+    const plus = () => add().querySelector<HTMLButtonElement>(".a-rvw-cmt")!
+
+    // Esc: back to the "+" that opened it.
+    plus().focus()
+    plus().click()
+    await flush()
+    expect(document.activeElement).toBe(editorOf(host)!.querySelector("textarea"))
+    key(editorOf(host)!.querySelector("textarea")!, "Escape")
+    await flush()
+    expect(editorOf(host)).toBeNull()
+    expect(document.activeElement).toBe(plus())
+
+    // ⌘Enter: confirmed, focus back on the "+".
+    plus().focus()
+    plus().click()
+    await flush()
+    typeNote(editorOf(host)!, "确认后回到加号")
+    key(editorOf(host)!.querySelector("textarea")!, "Enter", { metaKey: true })
+    await flush()
+    expect(runtime.reviewCommentLog()).toHaveLength(1)
+    expect(document.activeElement).toBe(plus())
+
+    // Cancel button, opened without the "+" holding focus: back to the line itself.
+    plus().blur()
+    plus().click()
+    await flush()
+    ;[...editorOf(host)!.querySelectorAll("button")].find((button) => button.textContent === "取消")!.click()
+    await flush()
+    expect(document.activeElement).toBe(add())
+
+    // Save on an existing comment: its pencil is gone with the row it sat in, so the line takes focus.
+    const pencil = host.querySelector<HTMLButtonElement>('[data-review-comment="c1"] button[aria-label="编辑评论"]')!
+    pencil.focus()
+    pencil.click()
+    await flush()
+    typeNote(editorOf(host)!, "第一条,改过")
+    await flush()
+    ;[...editorOf(host)!.querySelectorAll("button")].find((button) => button.textContent === "保存")!.click()
+    await flush()
+    expect(runtime.reviewEditLog()).toEqual([{ id: "c1", note: "第一条,改过" }])
+    expect(document.activeElement).toBe(add())
+  })
 })
 
 describe("REQ-125 C2 / REQ-142 data container against the typed channel", () => {
@@ -620,6 +702,39 @@ describe("REQ-125 C2 / REQ-142 data container against the typed channel", () => 
     expect(host.querySelector(".a-rvw-fbody")).not.toBeNull()
     expect(host.querySelector("[data-review-comment]")).toBeNull()
     expect(store.list(containerRuntime.containerSessionKey())).toHaveLength(1)
+  })
+
+  test("#1958 R1 an editor left open across a diff refresh saves what it was opened on (snippet, hunk, turn, patch)", async () => {
+    const host = mountContainer()
+    await flush()
+    const diff = containerRuntime.containerDiffFixture()
+    fakeSync.fakeSyncSetMessages("ses_a", [fakeSync.fakeSyncUserMessage("msg_u1", [diff])])
+    await flush()
+
+    host.querySelector<HTMLButtonElement>(".a-rvw-fhead")!.click()
+    await flush()
+    await openEditorOn(host.querySelector(".a-rvw-dl--add")!)
+    typeNote(editorOf(host)!, "开的时候评的是 focus-visible 这一版")
+
+    // Same turn, the line has moved on while the note is being written.
+    fakeSync.fakeSyncSetMessages("ses_a", [
+      fakeSync.fakeSyncUserMessage("msg_u1", [{ ...diff, patch: diff.patch.replace("focus-visible", "focus-within") }]),
+    ])
+    await flush()
+    key(editorOf(host)!.querySelector("textarea")!, "Enter", { metaKey: true })
+    await flush()
+
+    const [comment] = containerRuntime.containerCommentStore().list(containerRuntime.containerSessionKey())
+    expect(comment).toMatchObject({
+      line: 1,
+      kind: "add",
+      snippet: ".a-btn:focus-visible { box-shadow: var(--a-ring-focus); }",
+      hunk: ["@@ -1,1 +1,1 @@", "-.a-btn:focus { outline: none; }", "+.a-btn:focus-visible { box-shadow: var(--a-ring-focus); }"].join("\n"),
+      source: { turnMessageID: "msg_u1", diffFingerprint: reviewDiffFingerprint(diff.patch) },
+      note: "开的时候评的是 focus-visible 这一版",
+    })
+    // It is about the version it was opened on, so it is not pinned under the refreshed line.
+    expect(host.querySelector("[data-review-comment]")).toBeNull()
   })
 
   test("#1958 a chip's jump request is consumed once and takes the panel to that line", async () => {

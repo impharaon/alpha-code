@@ -22,7 +22,7 @@ describe("REQ-125 C2 review panel behavior", () => {
     })
     const output = `${result.stdout.toString()}${result.stderr.toString()}`
     if (result.exitCode !== 0) throw new Error(output)
-    expect(output).toContain("22 pass")
+    expect(output).toContain("25 pass")
     expect(output).toContain("0 fail")
   })
 })
@@ -73,6 +73,19 @@ describe("REQ-125 C2 I1 whitelist and token static ratchets", () => {
     ).toEqual([])
     expect(css).not.toMatch(/#[0-9a-f]{3,8}\b|rgba?\(|oklch\(/i)
     expect(css).toContain("@media (prefers-reduced-motion: reduce)")
+  })
+
+  test("#1958 R1 the line \"+\" keeps its own size and colour over the shared icon-button rules", () => {
+    // `.ui-iconbtn.sm` (24px) and `.ui-iconbtn:hover` (transparent) are 0,2,0: an unscoped `.a-rvw-cmt` loses to both.
+    const rule = (selector: string) => css.match(new RegExp(`(?:^|\\n)${selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*\\{([^}]*)\\}`))?.[1] ?? ""
+    expect(css).not.toMatch(/(?:^|\n)\.a-rvw-cmt\s*\{/)
+    const base = rule(".a-rvw-root .ui-iconbtn.a-rvw-cmt")
+    expect(base).toContain("width: 17px")
+    expect(base).toContain("height: 17px")
+    expect(base).toContain("background: var(--a-accent-solid)")
+    const hover = rule(".a-rvw-root .ui-iconbtn.a-rvw-cmt:hover")
+    expect(hover).toContain("background: var(--a-accent-solid)")
+    expect(hover).toContain("color: var(--a-text-on-accent)")
   })
 
   test("the shell exposes the rail slot and the workspace wires the review panel into it", () => {

@@ -34,8 +34,9 @@ export function SessionComposerMount(props: {
       const key = identityKey(props.identity())
       if (!key) return undefined
       const edit = props.editRequest?.()
-      if (edit?.identityKey === key) return { key, revision: edit.revision, initialText: edit.text, initialAttachments: edit.attachments }
-      return { key, revision: 0, initialText: props.drafts.restore(key), initialAttachments: undefined }
+      if (edit?.identityKey === key) return { key, revision: edit.revision, initialText: edit.text, initialMentions: undefined, initialAttachments: edit.attachments, initialPendingReads: undefined }
+      const draft = props.drafts.restore(key)
+      return { key, revision: 0, initialText: draft?.text, initialMentions: draft?.mentions, initialAttachments: draft?.attachments, initialPendingReads: draft?.pendingReads }
     },
     undefined,
     {
@@ -57,8 +58,10 @@ export function SessionComposerMount(props: {
           serverKey={() => props.identity()?.serverKey}
           sessionDock={props.dock}
           initialText={mounted.initialText}
+          initialMentions={mounted.initialMentions}
           initialAttachments={mounted.initialAttachments}
-          onDraftCapture={(draft) => props.drafts.capture(mounted.key, draft)}
+          initialPendingReads={mounted.initialPendingReads}
+          onDraftSnapshot={(draft) => props.drafts.capture(mounted.key, draft)}
         />
       )}
     </Show>

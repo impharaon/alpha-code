@@ -14,6 +14,7 @@ import type { McpElicitationReply, McpElicitationRequest, Todo } from "../../../
 import { useNavigate } from "@solidjs/router"
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js"
 import { useServerSync } from "../../stores/engine-sync"
+import { sessionDraftStash } from "../../stores/session-drafts"
 import { replyElicitation as sendElicitationReply } from "../../services/engine-mcp-signin"
 import { hrefFor } from "../../../shared/route-manifest"
 import { t } from "../../i18n"
@@ -24,7 +25,6 @@ import { SessionComposerMount, type SessionComposerEditRequest } from "./session
 import {
   childParentHref,
   childSessionFacts,
-  createComposerDraftStash,
   headPendingElicitation,
   headPendingQuestion,
   revertDockFacts,
@@ -59,9 +59,9 @@ export function SessionComposerDock(props: {
   const navigate = useNavigate()
   const identity = () => props.live.current()?.identity
   const running = () => props.live.current()?.activity === "running"
-  // per-identity 草稿暂存(I8):child-session 门翻转卸载 composer 时按身份捕获草稿,门翻回同一
-  // 身份时经 initialText 注入,避免 info 迟到→门翻转丢失正在输入的草稿。
-  const draftStash = createComposerDraftStash()
+  // per-identity 草稿暂存(I8):composer 卸载(child-session 门翻转、切会话、整个工作区重挂)时按身份捕获草稿,
+  // 回到同一身份时注入。暂存在窗口级 store 里,不随本组件重挂丢失(#1957)。
+  const draftStash = sessionDraftStash
   /** 当前身份所在目录的同步 store(审批、提问、MCP 输入、待办、消息都在这里,按会话 id 取)。 */
   const state = () => {
     const bound = identity()

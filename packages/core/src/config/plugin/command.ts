@@ -207,6 +207,15 @@ function decode(directory: string, filepath: string, content: string | undefined
 // codepuppy ── end
 
 type InstructionNode = { source: string } | { boundValue: string }
+
+// codepuppy(#1944) ── a `$` that continues a word or another `$` is not a parameter (spreadsheet references `$B$5`,
+// `A$7`), and a position must end at a word boundary (amounts `$5.00`, `$1,000`, `$5k`); such prose stays literal.
+const PARAMETER_START = "(?<![\\w$])\\$"
+const POSITION_END = "(?!\\w|[.,]\\d)"
+const POSITIONS = new RegExp(PARAMETER_START + "([1-9]\\d*)" + POSITION_END, "g")
+const CLAUDE_PARAMETERS = new RegExp(PARAMETER_START + "(?:ARGUMENTS(?:\\[\\d+\\])?|\\d+" + POSITION_END + "|[A-Za-z_][A-Za-z_0-9]*)", "g")
+const PARAMETERS = new RegExp(PARAMETER_START + "(?:ARGUMENTS|[1-9]\\d*" + POSITION_END + ")", "g")
+// codepuppy ── end
 type TemplateNode = { kind: "text" | "shell"; parts: InstructionNode[]; delimiter?: "`" | "```" }
 
 // Compile source boundaries before inserting values. A bound value can occur inside a static shell node.
@@ -251,17 +260,25 @@ function evaluateTemplate(
   return Effect.gen(function* () {
     const nodes = instructionNodes(input)
     const args = parseArguments(input.rawArguments, input.syntax)
-    const last = Math.max(0, ...nodes.flatMap(node => node.parts.flatMap(part => "source" in part ? [...part.source.matchAll(/\$([1-9]\d*)/g)].map(match => Number(match[1])) : [])))
+    // codepuppy(#1944) ── a position is a parameter when an argument fills it or the template declares it as a slot
+    // ($1..$k with no gap); anything else, such as the amount in "Budget $100.", is prose and stays literal.
+    const positions = new Set(nodes.flatMap(node => node.parts.flatMap(part => "source" in part ? [...part.source.matchAll(POSITIONS)].map(match => Number(match[1])) : [])))
+    let declared = 0
+    while (positions.has(declared + 1)) declared++
+    const last = Math.max(0, ...[...positions].filter(position => position <= args.length || position <= declared))
+    // codepuppy ── end
     let hasArguments = false
     const parameter = (token: string, kind: TemplateNode["kind"]): string | string[] | undefined => {
       if (input.syntax === "literal") return
       if (token === "$ARGUMENTS") { hasArguments = true; return kind === "shell" ? args : input.rawArguments }
       const index = token.match(input.syntax === "claude" ? /^\$(?:ARGUMENTS\[(\d+)\]|(\d+))$/ : /^\$([1-9]\d*)$/)
       if (index) {
-        hasArguments = true
         const position = Number(index[1] ?? index[2])
         const offset = position - (input.syntax === "claude" ? 0 : 1)
-        if (offset >= args.length) return input.syntax === "opencode" ? "" : token
+        // codepuppy(#1944) ── only a filled position uses the arguments up; an unfilled one leaves them to be appended.
+        if (offset >= args.length) return input.syntax === "opencode" && position <= declared ? "" : token
+        hasArguments = true
+        // codepuppy ── end
         return input.syntax === "opencode" && position === last ? kind === "shell" ? args.slice(offset) : args.slice(offset).join(" ") : args[offset]!
       }
       if (input.syntax !== "claude") return
@@ -294,7 +311,7 @@ function bindTemplateNode(node: TemplateNode, syntax: PreparedInstruction["synta
   const pieces: ({ source: string } | { values: readonly string[] })[] = []
   for (const part of node.parts) {
     if ("boundValue" in part) { pieces.push({ values: [part.boundValue] }); continue }
-    const pattern = syntax === "claude" ? /\$(?:ARGUMENTS(?:\[\d+\])?|\d+|[A-Za-z_][A-Za-z_0-9]*)/g : /\$(?:ARGUMENTS|[1-9]\d*)/g
+    const pattern = syntax === "claude" ? CLAUDE_PARAMETERS : PARAMETERS // codepuppy(#1944)
     let end = 0
     for (const match of part.source.matchAll(pattern)) {
       pieces.push({ source: part.source.slice(end, match.index) })

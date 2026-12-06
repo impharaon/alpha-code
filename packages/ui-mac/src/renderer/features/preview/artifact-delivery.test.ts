@@ -58,9 +58,10 @@ describe("createArtifactDelivery", () => {
   })
 
   test("下载失败带原因,重试走同一条路并成功", async () => {
-    const { api, calls } = fakeApi([{ ok: false, error: "network", detail: "连接被重置" }, ok])
+    // 原因按失败码给一句用户读得懂的话;main 的 detail 只进日志,不上界面(#1969)。
+    const { api, calls } = fakeApi([{ ok: false, error: "network", detail: "socket hang up" }, ok])
     const delivery = createArtifactDelivery(api, target)
-    expect(await delivery.start()).toEqual({ status: "failed", stage: "download", message: "连接被重置" })
+    expect(await delivery.start()).toEqual({ status: "failed", stage: "download", message: "网络中断了,可以重试" })
     expect(calls.verify).toBe(0)
     expect(await delivery.start()).toEqual({ status: "ready", verification: "verified" })
     expect(calls.download).toBe(2)

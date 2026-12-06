@@ -395,6 +395,53 @@ describe("右栏唯一预览", () => {
     expect(text(host)).not.toContain("已下载并校验")
     expect(calls).toEqual(["start", "cancel", "start"])
   })
+
+  test("纯云产物点「下载并打开」:请求到达宿主,还没有百分比时显示下载中(进度条不定态);下载到的文件对不上时说人话、不露哈希,重试再取一次", async () => {
+    const api = (window as unknown as { api: Record<string, unknown> }).api
+    const requests: string[] = []
+    let report: ((progress: { runId: string; artifactId: string; bytes: number; total?: number; percent?: number }) => void) | undefined
+    let finish: ((result: unknown) => void) | undefined
+    api.runArtifacts = { inspect: async () => ({ ok: false, reason: "not-found" }) }
+    api.cloud = {
+      downloadArtifact: (_directory: string, _runId: string, artifact: { id: string }) => {
+        requests.push(artifact.id)
+        return new Promise((resolve) => (finish = resolve))
+      },
+      cancelArtifactDownload: async () => ({ ok: true }),
+      onArtifactProgress: (listener: typeof report) => {
+        report = listener
+        return () => (report = undefined)
+      },
+    }
+    try {
+      const store = preview.createPreviewStore()
+      mount(() => preview.SessionRightRail({ store, review: () => "审查正文", terminal: () => "终端正文", files: { workspace: ws, sessionID: "s1", listDir: async () => [] } }))
+      store.open({ kind: "RunArtifact", workspace: ws, runId: "run-1", artifactId: "art-1", cloudMeta: { id: "art-1", name: "图.png", size: 2048 } })
+      await flush()
+      click(byText("button", "下载并打开"))
+      await flush()
+      expect(requests).toEqual(["art-1"])
+      expect(text(host)).toContain("正在下载")
+      const bar = () => host.querySelector("progress")
+      expect(bar() !== null && !bar()!.hasAttribute("value")).toBe(true)
+      report?.({ runId: "run-1", artifactId: "art-1", bytes: 1024, total: 2048, percent: 50 })
+      await flush()
+      expect(bar()?.getAttribute("value")).toBe("50")
+      finish?.({ ok: false, error: "sha256-mismatch", detail: `expected sha256 ${"a".repeat(64)}, got ${"b".repeat(64)}` })
+      await flush()
+      const alert = text(host.querySelector("[role='alert']"))
+      expect(alert).toContain("校验未通过")
+      expect(alert).toContain("不一致")
+      expect(alert).not.toMatch(/sha256|expected|[0-9a-f]{16}/i)
+      click(byText("button", "重试"))
+      await flush()
+      expect(requests).toEqual(["art-1", "art-1"])
+      expect(text(host)).toContain("正在下载")
+    } finally {
+      delete api.runArtifacts
+      delete api.cloud
+    }
+  })
 })
 
 describe("输入框上方的停靠区", () => {

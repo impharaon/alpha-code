@@ -1,9 +1,10 @@
 // 对话模式的上下文左栏:项目与会话树(#1911 3A,AC-02,已批样张 #shell-chat;spec 能力保留表「项目与会话管理」)。
-// 会话改名 / 复制内容 / 删除,项目新建对话 / 归档,以及「已归档 N 个项目」一键恢复 —— 都走既有项目 store
+// 会话改名 / 复制内容 / 删除,项目新建对话 / 归档,以及「已归档 N 个项目」逐个或全部恢复 —— 都走既有项目 store
 // (`use-projects`)与既有归档记录(`sidebar-state`),这里只换成设计系统的左栏与菜单。
 import { createEffect, createMemo, createSignal, For, on, Show } from "solid-js"
-import { clearHiddenProjects, hiddenProjects, hideProject } from "../sidebar/sidebar-state"
+import { clearHiddenProjects, hiddenProjects, hideProject, unhideProject } from "../sidebar/sidebar-state"
 import { projectSidebarGroups } from "../sidebar/project-display"
+import { projectLabel } from "../sidebar/route"
 import type { CodePuppyProject, CodePuppyProjectsApi, CodePuppySession } from "../sidebar/use-projects"
 import { sessionDisplayTitle } from "../codepuppy-ui/session-title"
 import {
@@ -16,6 +17,7 @@ import {
   Icon,
   IconButton,
   Input,
+  type MenuEntry,
   SidebarBody,
   SidebarFooter,
   SidebarHeader,
@@ -31,10 +33,13 @@ export function visibleProjectGroups(projects: CodePuppyProject[], hidden: Reado
   return projectSidebarGroups(projects).filter((project) => !hidden.has(project.worktree))
 }
 
-/** 归档了、但仍是已知项目的数量(决定「已归档 N」是否出现)。 */
-export function archivedProjectCount(projects: CodePuppyProject[], hidden: ReadonlySet<string>): number {
-  const known = new Set(projectSidebarGroups(projects).map((project) => project.worktree))
-  return [...hidden].filter((worktree) => known.has(worktree)).length
+/**
+ * 已归档的项目,按归档先后。归档记录本身就是唯一权威:数据层为了不对归档项目发任何请求,已经把它们从项目清单里拿掉,
+ * 不能再拿清单去交叉(#1925)。重名目录显示完整路径,恢复的就是点的那一个。
+ */
+export function archivedProjects(hidden: ReadonlySet<string>): Array<{ worktree: string; name: string }> {
+  const entries = [...hidden].map((worktree) => ({ worktree, name: projectLabel(worktree) }))
+  return entries.map((entry) => (entries.some((other) => other !== entry && other.name === entry.name) ? { ...entry, name: entry.worktree } : entry))
 }
 
 export type ChatSidebarProps = {
@@ -53,7 +58,7 @@ export type ChatSidebarProps = {
 export function ChatSidebar(props: ChatSidebarProps) {
   const store = () => props.projects.store
   const groups = createMemo(() => visibleProjectGroups(store().projects, hiddenProjects()))
-  const archived = createMemo(() => archivedProjectCount(store().projects, hiddenProjects()))
+  const archived = createMemo(() => archivedProjects(hiddenProjects()))
   const [renaming, setRenaming] = createSignal<{ id: string; title: string }>()
   const [deleting, setDeleting] = createSignal<CodePuppySession>()
   const copy = (text: string) => (props.copyText ?? ((value: string) => navigator.clipboard.writeText(value)))(text)
@@ -70,10 +75,18 @@ export function ChatSidebar(props: ChatSidebarProps) {
     hideProject(project.worktree)
     void props.projects.reload()
   }
+  const restore = (worktree: string) => {
+    unhideProject(worktree)
+    void props.projects.reload()
+  }
   const restoreAll = () => {
     clearHiddenProjects()
     void props.projects.reload()
   }
+  const archivedEntries = (): MenuEntry[] => [
+    ...archived().map((project): MenuEntry => ({ label: `恢复「${project.name}」`, icon: "undo", onSelect: () => restore(project.worktree) })),
+    ...(archived().length > 1 ? [{ kind: "separator" } as const, { label: "全部恢复", icon: "undo", onSelect: restoreAll } as const] : []),
+  ]
 
   return (
     <ContextualSidebar label="对话">
@@ -164,11 +177,20 @@ export function ChatSidebar(props: ChatSidebarProps) {
           </Show>
         </Show>
       </SidebarBody>
-      <Show when={archived() > 0}>
+      <Show when={archived().length > 0}>
         <SidebarFooter>
-          <Button size="sm" variant="ghost" icon="archive" onClick={restoreAll}>
-            {`已归档 ${archived()} 个项目 · 全部恢复`}
-          </Button>
+          <DropdownMenu
+            label={`已归档 ${archived().length} 个项目`}
+            triggerClass="ui-btn ui-btn--ghost ui-btn--sm"
+            placement="bottom-start"
+            trigger={
+              <>
+                <Icon name="archive" size={14} />
+                <span>{`已归档 ${archived().length} 个项目`}</span>
+              </>
+            }
+            entries={archivedEntries()}
+          />
         </SidebarFooter>
       </Show>
       <RenameDialog
@@ -241,7 +263,7 @@ function RenameDialog(props: { target: { id: string; title: string } | undefined
         </>
       }
     >
-      <Input label="名称" value={value()} onChange={setValue} onCommit={() => void commit()} error={error()} />
+      <Input label="名称" value={value()} onChange={setValue} onSubmit={() => void commit()} error={error()} />
     </Dialog>
   )
 }

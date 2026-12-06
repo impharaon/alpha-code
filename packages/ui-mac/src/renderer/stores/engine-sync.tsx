@@ -209,6 +209,9 @@ export function createEngineSync(input: { client: EngineClient; openLink?: (url:
         group([...new Map([...listed, ...live].filter((item) => !target.settled.has(item.id)).map((item) => [item.id, item])).values()])
       const live = <T,>(list: Record<string, T[]>) => Object.values(list).flat().filter((item) => target.asked.has((item as { id: string }).id))
       if (generation !== target.generation) return
+      // 列出来的会话也记下所在目录(#1957):否则第一次点开同一工作区里没开过的会话时,工作区键会短暂变成「未知」,
+      // 整个对话工作区连同输入框一起重挂。
+      if (sessions.status === "fulfilled") for (const listed of sessions.value) locate(listed.id, listed.directory)
       target.setState(
         produce((draft) => {
           if (path.status === "fulfilled") draft.path = path.value

@@ -206,6 +206,10 @@ export function useCodePuppyProjects(
   // that endpoint creates a root Instance and restores the recursive watcher/git/skills scan B4
   // removed. The experimental global index is database-backed and gives us the same root-session
   // metadata without instantiating `/`; page it completely, then retain only this internal project.
+  // 普通目录在左栏里按**确切目录**各成一个项目(project-display.ts),归档也只记那一个目录;所以这里按确切目录
+  // 判,不按前缀 —— 否则归档父目录 /tmp/p 会把独立的 /tmp/p/c 一起藏掉,恢复 /tmp/p/c 后它两边都找不到(#1925)。
+  const hiddenLooseDirectory = (directory: string | undefined) => !!directory && shouldSkipWorktree(directory, hiddenProjects())
+
   async function loadGlobalSessions(projectID: string) {
     const c = client
     if (!c) return
@@ -217,7 +221,7 @@ export function useCodePuppyProjects(
       if (gen !== generation) return
       for (const raw of listed) {
         if (raw.projectID !== projectID) continue
-        if (isUnderSkippedWorktree(raw.directory, hiddenProjects())) continue
+        if (hiddenLooseDirectory(raw.directory)) continue
         const session = toSession(raw)
         if (session) sessions.push(session)
       }
@@ -298,7 +302,7 @@ export function useCodePuppyProjects(
     const i = indexByProjectID(projectID)
     if (i >= 0) {
       const project = store.projects[i]
-      if (project.worktree === GLOBAL_WORKTREE && isUnderSkippedWorktree(directory, hiddenProjects())) return
+      if (project.worktree === GLOBAL_WORKTREE && hiddenLooseDirectory(directory)) return
       return project.worktree === GLOBAL_WORKTREE ? loadGlobalSessions(project.id) : loadSessions(project.worktree)
     }
     const j = indexByDirectory(directory)
@@ -330,7 +334,7 @@ export function useCodePuppyProjects(
     }
     // The global sentinel is shared by every loose directory, so projectID alone would otherwise
     // bypass the existing hidden/root event guard and repopulate an archived or unsafe directory.
-    if (store.projects[i].worktree === GLOBAL_WORKTREE && isUnderSkippedWorktree(session.directory, hiddenProjects()))
+    if (store.projects[i].worktree === GLOBAL_WORKTREE && hiddenLooseDirectory(session.directory))
       return
     setStore(
       "projects",

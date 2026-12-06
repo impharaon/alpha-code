@@ -139,46 +139,51 @@ export function AccountUsagePage(props: { now?: () => number }) {
         }
       >
         <AsyncBoundary state={summaryState()}>
-          {(value: AccountSummary) => (
-            <>
-              <EntityDetailHeader
-                title={auth()?.account?.email ?? "已登录"}
-                badge={<span class="cp-account__plan">{value.plan.status === "active" ? value.plan.name : "未开通会员"}</span>}
-                meta={<span class="cp-num">余额 {yuan(value.balanceFen)}</span>}
-                actions={
-                  <>
-                    <Show when={value.plan.status === "none"}>
-                      <Button variant="secondary" icon="arrow-up-right" onClick={() => openBilling(accountIdentity.openPlans)}>
-                        查看套餐
-                      </Button>
-                    </Show>
-                    <Button variant="primary" icon="wallet" onClick={() => openBilling(accountIdentity.openRecharge)}>
-                      充值
-                    </Button>
-                  </>
-                }
-              />
-              <Show when={value.plan.status === "active" ? value.plan : undefined}>
-                {(plan) => (
-                  <SettingGroup title="会员额度">
-                    <div class="cp-account__meters">
-                      <Show when={plan().window5h}>
-                        {(quota) => (
-                          <QuotaMeter label="5 小时额度" used={quota().usedCredits} total={quota().limitCredits} footStart={remainingCredits(quota())} footEnd={resetText(quota().resetsInMin, now())} />
-                        )}
-                      </Show>
-                      <QuotaMeter
-                        label="7 天额度"
-                        used={plan().window7d.usedCredits}
-                        total={plan().window7d.limitCredits}
-                        footStart={remainingCredits(plan().window7d)}
-                        footEnd={resetText(plan().window7d.resetsInMin, now())}
-                      />
-                    </div>
-                  </SettingGroup>
-                )}
-              </Show>
-            </>
+          {() => (
+            // 边界的 ready 分支只渲染一次;同一个账号的共享现值被别处(菜单打开、回到窗口)取新时,这里按新值重画。
+            <Show when={accountSummary()} keyed>
+              {(value) => (
+                <>
+                  <EntityDetailHeader
+                    title={auth()?.account?.email ?? "已登录"}
+                    badge={<span class="cp-account__plan">{value.plan.status === "active" ? value.plan.name : "未开通会员"}</span>}
+                    meta={<span class="cp-num">余额 {yuan(value.balanceFen)}</span>}
+                    actions={
+                      <>
+                        <Show when={value.plan.status === "none"}>
+                          <Button variant="secondary" icon="arrow-up-right" onClick={() => openBilling(accountIdentity.openPlans)}>
+                            查看套餐
+                          </Button>
+                        </Show>
+                        <Button variant="primary" icon="wallet" onClick={() => openBilling(accountIdentity.openRecharge)}>
+                          充值
+                        </Button>
+                      </>
+                    }
+                  />
+                  <Show when={value.plan.status === "active" ? value.plan : undefined}>
+                    {(plan) => (
+                      <SettingGroup title="会员额度">
+                        <div class="cp-account__meters">
+                          <Show when={plan().window5h}>
+                            {(quota) => (
+                              <QuotaMeter label="5 小时额度" used={quota().usedCredits} total={quota().limitCredits} footStart={remainingCredits(quota())} footEnd={resetText(quota().resetsInMin, now())} />
+                            )}
+                          </Show>
+                          <QuotaMeter
+                            label="7 天额度"
+                            used={plan().window7d.usedCredits}
+                            total={plan().window7d.limitCredits}
+                            footStart={remainingCredits(plan().window7d)}
+                            footEnd={resetText(plan().window7d.resetsInMin, now())}
+                          />
+                        </div>
+                      </SettingGroup>
+                    )}
+                  </Show>
+                </>
+              )}
+            </Show>
           )}
         </AsyncBoundary>
         <SettingGroup title="最近 7 日用量与花费">

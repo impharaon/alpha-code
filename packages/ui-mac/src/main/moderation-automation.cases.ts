@@ -26,9 +26,21 @@ const engine: { created: unknown[]; prompted: unknown[]; down: boolean } = { cre
 /** 落盘的 run 文件:`status.json` 的内容就是本票在自动化侧的用户可观察面。 */
 const runFiles: Array<{ runId: string; files: Record<string, string> }> = []
 
+/** 主进程发给窗口的 `automation-event`:自动化左栏只在收到它时刷新(DESIGN-v033-shell-layout-a11y §4.4)。 */
+const sent: Array<{ channel: string; event: unknown }> = []
+const liveWindow = { isDestroyed: () => false, webContents: { send: (channel: string, event: unknown) => void sent.push({ channel, event }) } }
+const closedWindow = {
+  isDestroyed: () => true,
+  webContents: {
+    send: () => {
+      throw new Error("sent to a destroyed window")
+    },
+  },
+}
+
 mock.module("electron", () => ({
   app: { getLoginItemSettings: () => ({ openAtLogin: false }), setLoginItemSettings: () => {} },
-  BrowserWindow: { getAllWindows: () => [] },
+  BrowserWindow: { getAllWindows: () => [liveWindow, closedWindow] },
   Notification: class {
     show() {}
   },
@@ -78,7 +90,7 @@ const { initModerationKeywords, resetModerationKeywordsForTests, MODERATION_BLOC
   "./moderation-keywords"
 )
 const { saveAutomation, getAutomation, readAutomationState, writeAutomationState } = await import("./codepuppy-automations")
-const { startAutomationScheduler, runAutomationNow } = await import("./automation-scheduler")
+const { startAutomationScheduler, runAutomationNow, rearmAutomations } = await import("./automation-scheduler")
 const { initAutomationLlm, llmParseAutomation } = await import("./automation-llm")
 const { unattendedRuns } = await import("./codepuppy-unattended")
 const { buildUnattendedAck } = await import("./codepuppy-sidecar-messages")
@@ -256,5 +268,28 @@ test("#1592 用 AI 解析:临时会话建不出来 ⇒ automation-parse-unavaila
     })
   } finally {
     engine.down = false
+  }
+})
+
+// ── DESIGN-v033-shell-layout-a11y §4.4(`#1908` F04):新建、删除自动化后左栏要跟着变 ──────────────────
+// 左栏只在收到 `automation-event` 时刷新;主进程的保存、删除、启停、全部暂停之后都只调 `rearmAutomations()`。
+// 所以它的每条路径(含全部暂停时的提前返回)都要给存活窗口发一次 `tasks-changed`,已销毁的窗口不发。
+// 去掉任一路径上的那一次广播,对应那一条当场红。
+
+test("§4.4 重排之后给每个存活窗口发一次 tasks-changed,已销毁的窗口不发", () => {
+  sent.length = 0
+  rearmAutomations()
+  expect(sent).toEqual([{ channel: "automation-event", event: { type: "tasks-changed" } }])
+})
+
+test("§4.4 全部暂停时重排提前返回,也照样发一次 tasks-changed", () => {
+  const state = readAutomationState()
+  writeAutomationState({ ...state, pausedAll: true })
+  try {
+    sent.length = 0
+    rearmAutomations()
+    expect(sent).toEqual([{ channel: "automation-event", event: { type: "tasks-changed" } }])
+  } finally {
+    writeAutomationState(state)
   }
 })

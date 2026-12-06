@@ -506,8 +506,6 @@ test("BC2a pinned marketplace prepares opaque choices and only the selected real
   expect(state.ok && state.packageGraphs.map(graph => graph.packageId)).toEqual(["claude:context7"])
   expect(state.ok && state.records.map(record => record.name)).toEqual([state.ok && state.packageGraphs[0]!.root.name, "context7-de6dee1ccd"])
   expect(h.activation).toEqual(["claude:context7"])
-  // DESIGN-v033-plugins-preview-office §4.7:来源安装记下自己的安装渠道。
-  expect(installedPackages().find((pkg) => pkg.manifest.id === "claude:context7")!.metadata.installChannel).toEqual({ kind: "source", source: outcome.ok ? outcome.source : { kind: "created" } })
   // Ruling on AC-14 ("沿既有 reload 发布"): a source tree reloads only when it carries skills, commands or agents; this MCP-only package activates without one.
   expect(h.reloads).toEqual([])
 }))

@@ -170,6 +170,29 @@ describe("设置页自动保存", () => {
     expect(settings.failureText(new Error("x: revision-conflict"))).toBe("设置刚被别处改过,请重试")
     expect(settings.failureText(new Error("boom"))).toBe("保存失败")
   })
+
+  test("账户、模型、运行环境三节之间直接互切(六个方向):页头与正文都换成选中的那一节", async () => {
+    const bodies = { account: "余额与近七日用量", models: "自带密钥与平台模型", runtimes: "本机组件" } as const
+    const offs = (Object.keys(bodies) as (keyof typeof bodies)[]).map((id) =>
+      settings.registerSettingsSlot(id, () => Object.assign(document.createElement("p"), { textContent: bodies[id] })),
+    )
+    try {
+      const fake = fakeApi({ ok: true, value: CODEPUPPY_SETTINGS_DEFAULTS, revision: "0" })
+      const store = createRoot(() => settings.createSettingsStore(fake.api))
+      const [section, setSection] = createSignal<keyof typeof bodies>("account")
+      mount(() => settings.SettingsPage({ get section() { return section() }, store }))
+      await flush(5)
+      for (const next of ["models", "runtimes", "account", "runtimes", "models", "account"] as const) {
+        setSection(next)
+        await flush()
+        expect(text(host.querySelector("h1"))).toBe(settings.settingsSection(next).label)
+        const body = text(host.querySelector("[data-settings-section]"))
+        expect(body).toBe(bodies[next])
+      }
+    } finally {
+      for (const off of offs) off()
+    }
+  })
 })
 
 describe("⌘K 搜索与命令", () => {

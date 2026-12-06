@@ -161,8 +161,22 @@ const isNotFound = (error: unknown) => /NotFound/.test((error as { name?: string
 
 export type EngineSync = ReturnType<typeof createEngineSync>
 
-export function createEngineSync(input: { client: EngineClient; openLink?: (url: string) => void; onActivity?: () => void }) {
+export function createEngineSync(input: {
+  client: EngineClient
+  openLink?: (url: string) => void
+  onActivity?: () => void
+  /** 测试可注入的退避等待,默认是随 signal 取消的 setTimeout。 */
+  sleep?: (ms: number, signal: AbortSignal) => Promise<void>
+}) {
   const { client } = input
+  const wait =
+    input.sleep ??
+    ((ms: number, signal: AbortSignal) =>
+      new Promise<void>((resolve) => {
+        if (signal.aborted) return resolve()
+        const timer = setTimeout(resolve, ms)
+        signal.addEventListener("abort", () => (clearTimeout(timer), resolve()), { once: true })
+      }))
   const api = client.api
   const ledger = createReceiptLedger(createApprovalEngine(api))
   const mcpControl = createMcpControl(api)
@@ -369,11 +383,7 @@ export function createEngineSync(input: { client: EngineClient; openLink?: (url:
         backoff = Math.min(backoff * 2, 10_000)
         // reconnect() 在退避中途中止 current ⇒ 立刻醒来重订;醒来即用掉这次重订请求,不留给下一次掉线当快路。
         const wake = AbortSignal.any([own.signal, current.signal])
-        await new Promise<void>((resolve) => {
-          if (wake.aborted) return resolve()
-          const timer = setTimeout(resolve, delay)
-          wake.addEventListener("abort", () => (clearTimeout(timer), resolve()), { once: true })
-        })
+        await wait(delay, wake)
         resubscribeNow = false
       }
     })()

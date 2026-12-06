@@ -161,9 +161,9 @@ async function waitFor(check: () => boolean, label: string) {
   throw new Error(`timed out waiting for ${label}`)
 }
 
-async function connected(engine = fakeEngine()) {
+async function connected(engine = fakeEngine(), sleep?: (ms: number, signal: AbortSignal) => Promise<void>) {
   const client = createEngineClient(SIDECAR, { fetch: engine.fetch })
-  const sync = createEngineSync({ client })
+  const sync = createEngineSync({ client, sleep })
   const seen: Array<{ directory: string; event: EngineEvent }> = []
   sync.on((directory, event) => seen.push({ directory, event }))
   const dir = sync.directory(D)
@@ -516,9 +516,9 @@ describe("approvals, questions and MCP input", () => {
 // DESIGN-v033-core-reliability §4.1(#1918 #1919 #1920):连接状态 = 探活 + 事件流活动。假引擎的 `/api/info` 可以回 503(引擎忙或死),
 // 事件流可以只发心跳注释帧或整条断开;时钟可控。断言只看 EngineServer.connection() 的投影与事件流真实被重订了几次。
 describe("engine connection liveness: probe plus stream activity (#1918 #1920)", () => {
-  function liveServer(engine = fakeEngine()) {
+  function liveServer(engine = fakeEngine(), sleep?: (ms: number, signal: AbortSignal) => Promise<void>) {
     let clock = 1_000_000
-    const server = createEngineServer({ defaultServer: "sidecar" as Conn.Key, servers: () => [SIDECAR], client: { fetch: engine.fetch }, now: () => clock })
+    const server = createEngineServer({ defaultServer: "sidecar" as Conn.Key, servers: () => [SIDECAR], client: { fetch: engine.fetch }, now: () => clock, sleep })
     return { engine, server, sync: server.sync()!, advance: (ms: number) => void (clock += ms) }
   }
   async function streaming(live: ReturnType<typeof liveServer>) {
@@ -599,20 +599,28 @@ describe("engine connection liveness: probe plus stream activity (#1918 #1920)",
 
   // DESIGN-v033-core-reliability §4.1(#1919 R1):探活发现引擎回来了而事件流还在退避里等 ⇒ 立刻重订,不让它把退避睡完。
   test("a probe that finds the engine ready again wakes an event stream still waiting to retry", async () => {
-    const live = liveServer()
+    const waits: Array<{ ms: number; aborted: boolean; release: () => void }> = []
+    const sleep = (ms: number, signal: AbortSignal) =>
+      new Promise<void>((resolve) => {
+        const entry = { ms, aborted: signal.aborted, release: () => resolve() }
+        waits.push(entry)
+        if (signal.aborted) return resolve()
+        signal.addEventListener("abort", () => ((entry.aborted = true), resolve()), { once: true })
+      })
+    const live = liveServer(fakeEngine(), sleep)
     live.engine.state.eventDown = true
     live.engine.state.infoDown = true
     live.sync.start()
-    await waitFor(() => live.engine.subscriptions() === 1, "the first subscription was refused")
-    await new Promise((resolve) => setTimeout(resolve, 50))
+    await waitFor(() => waits.length === 1, "the refused stream entered retry sleep")
+    expect(waits[0]!.ms).toBe(1_000)
     expect(live.sync.global.connected).toBe(false)
     live.engine.state.eventDown = false
     live.engine.state.infoDown = false
-    const probed = Date.now()
+    // 绝不释放退避等待:只有探活叫醒了 signal 才能进入第 2 次订阅。
     await live.server.checkHealth()
     expect(live.server.connection().phase).toBe("ready")
     await waitFor(() => live.engine.subscriptions() === 2 && live.sync.global.connected, "the waiting stream was woken")
-    expect(Date.now() - probed).toBeLessThan(600)
+    expect(waits[0]!.aborted).toBe(true)
     live.sync.dispose()
   })
 
@@ -631,16 +639,28 @@ describe("engine sync reconnect (#1918)", () => {
     return { count: () => count, stop }
   }
 
+  const controllableSleep = () => {
+    const waits: Array<{ ms: number; aborted: boolean; release: () => void }> = []
+    const sleep = (ms: number, signal: AbortSignal) =>
+      new Promise<void>((resolve) => {
+        const entry = { ms, aborted: signal.aborted, release: () => resolve() }
+        waits.push(entry)
+        if (signal.aborted) return resolve()
+        signal.addEventListener("abort", () => ((entry.aborted = true), resolve()), { once: true })
+      })
+    return { waits, sleep }
+  }
+
   test("reconnect() resubscribes at once without clearing the store and announces the recovered transport", async () => {
     const seen = recovered()
+    const timer = controllableSleep()
     try {
-      const { engine, sync, state } = await connected()
+      const { engine, sync, state } = await connected(fakeEngine(), timer.sleep)
       await waitFor(() => state.session.length === 1, "bootstrap")
       expect(seen.count()).toBe(0)
-      const started = Date.now()
       sync.reconnect("stream-stall")
       await waitFor(() => engine.subscriptions() === 2 && sync.global.connected, "resubscribed")
-      expect(Date.now() - started).toBeLessThan(800)
+      expect(timer.waits).toHaveLength(0)
       await waitFor(() => seen.count() === 1, "transport recovery announced")
       expect(state.session.map((item) => item.id)).toEqual([S])
       await waitFor(() => engine.connections() === 1, "the old stream was released")
@@ -651,14 +671,14 @@ describe("engine sync reconnect (#1918)", () => {
 
   test("after a stream that connected drops, the retry delay starts over at one second", async () => {
     const seen = recovered()
+    const delays: number[] = []
     try {
-      const { engine, sync } = await connected()
+      const { engine, sync } = await connected(fakeEngine(), async (ms) => void delays.push(ms))
       for (const round of [2, 3]) {
-        const dropped = Date.now()
         engine.drop()
         await waitFor(() => engine.subscriptions() === round && sync.global.connected, `reconnect ${round}`)
-        expect(Date.now() - dropped).toBeLessThan(1_800)
       }
+      expect(delays).toEqual([1_000, 1_000])
       await waitFor(() => seen.count() === 2, "each reconnect announced")
       sync.dispose()
     } finally {
@@ -668,7 +688,8 @@ describe("engine sync reconnect (#1918)", () => {
 
   // DESIGN-v033-core-reliability §4.1(#1919 R1):投影一帧时的 HTTP 读带着这条流的中止信号;中止后它既不拖住重订,迟到的应答也写不回 store。
   test("a projection stuck on an HTTP read does not hold the stream: reconnect() aborts the read, resubscribes, and the late answer writes nothing back", async () => {
-    const { engine, sync, state, seen, event } = await connected()
+    const timer = controllableSleep()
+    const { engine, sync, state, seen, event } = await connected(fakeEngine(), timer.sleep)
     await waitFor(() => state.session.length === 1, "bootstrap")
     const release = Promise.withResolvers<void>()
     engine.state.hold = { path: `/api/session/${S}`, release: release.promise, data: { ...sessionInfo(), title: "stale" } }
@@ -676,10 +697,10 @@ describe("engine sync reconnect (#1918)", () => {
     event("session.renamed", {})
     await waitFor(() => engine.calls.slice(before).some((call) => call.path === `/api/session/${S}`), "the projection is reading the session")
     const held = engine.calls.slice(before).find((call) => call.path === `/api/session/${S}`)!
-    const started = Date.now()
     sync.reconnect("stream-stall")
+    // release 尚未兑现:能直接进入第 2 次订阅本身就证明卡住的读没拖住流。
     await waitFor(() => engine.subscriptions() === 2 && sync.global.connected, "resubscribed past the stuck projection")
-    expect(Date.now() - started).toBeLessThan(800)
+    expect(timer.waits).toHaveLength(0)
     expect(held.signal?.aborted).toBe(true)
     release.resolve()
     await new Promise((resolve) => setTimeout(resolve, 50))
@@ -689,22 +710,28 @@ describe("engine sync reconnect (#1918)", () => {
   })
 
   test("reconnect() during the retry delay subscribes at once and leaves no stale fast path behind", async () => {
-    const { engine, sync } = await connected()
+    const timer = controllableSleep()
+    const { engine, sync } = await connected(fakeEngine(), timer.sleep)
     engine.state.eventDown = true
     engine.drop()
-    // 掉线后 1 秒那次重订被拒 ⇒ 循环进入 2 秒的退避。
-    await waitFor(() => engine.subscriptions() === 2, "the first retry was refused")
-    await new Promise((resolve) => setTimeout(resolve, 50))
+    await waitFor(() => timer.waits.length === 1, "first 1s backoff entered")
+    expect(timer.waits[0]!.ms).toBe(1_000)
+    timer.waits[0]!.release()
+    // 第 1 次重订被拒 ⇒ 循环进入 2 秒退避。
+    await waitFor(() => timer.waits.length === 2, "second 2s backoff entered")
+    expect(timer.waits[1]!.ms).toBe(2_000)
     engine.state.eventDown = false
-    const woken = Date.now()
+    // 不释放 2 秒退避:只有 reconnect() 叫醒它才能立刻进入第 3 次订阅。
     sync.reconnect("probe-failures")
     await waitFor(() => engine.subscriptions() === 3 && sync.global.connected, "the sleeping retry was woken")
-    expect(Date.now() - woken).toBeLessThan(800)
-    // 唤醒用掉了这次重订请求:接下来的掉线照常从 1 秒退避,不立刻重订。
+    expect(timer.waits[1]!.aborted).toBe(true)
+    // 唤醒用掉了这次重订请求:接下来的掉线照常进 1 秒退避(不跳过等待直接订阅)。
     engine.state.eventDown = true
     engine.drop()
-    await new Promise((resolve) => setTimeout(resolve, 400))
+    await waitFor(() => timer.waits.length === 3, "next drop enters 1s backoff instead of fast path")
+    expect(timer.waits[2]!.ms).toBe(1_000)
     expect(engine.subscriptions()).toBe(3)
+    timer.waits[2]!.release()
     await waitFor(() => engine.subscriptions() === 4, "the retry after one second")
     sync.dispose()
   })

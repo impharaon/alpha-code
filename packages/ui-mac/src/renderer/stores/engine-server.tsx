@@ -41,6 +41,7 @@ export function createEngineServer(input: {
   client?: EngineClientOptions
   openLink?: (url: string) => void
   now?: () => number
+  sleep?: (ms: number, signal: AbortSignal) => Promise<void>
 }) {
   const now = input.now ?? Date.now
   const [state, setState] = createStore({ active: input.defaultServer, connection: {} as Record<string, EngineConnectionState> })
@@ -68,7 +69,7 @@ export function createEngineServer(input: {
     if (cached?.identity === identity(conn)) return cached
     cached?.sync.dispose()
     const client = createEngineClient(conn, input.client)
-    const created = { identity: identity(conn), client, sync: createEngineSync({ client, openLink: input.openLink, onActivity: () => activity(resolved) }) }
+    const created = { identity: identity(conn), client, sync: createEngineSync({ client, openLink: input.openLink, onActivity: () => activity(resolved), sleep: input.sleep }) }
     clients.set(resolved, created)
     return created
   }

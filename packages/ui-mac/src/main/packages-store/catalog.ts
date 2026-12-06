@@ -64,13 +64,15 @@ export async function commitCatalogPackage(userDataPath: string, prepared: Await
   const prior = store.read(db => db.prepare("SELECT desired_state FROM packages WHERE package_id = ? AND scope = ? AND scope_key = ?").get(prepared.manifest.id, target.scope, target.scopeKey))
   // `#1889`: a global install of a seed package is preinstalled, so removing it later leaves a tombstone.
   const preinstalled = target.scope === "global" && seedPackageIds(resourcesRoot()).has(prepared.manifest.id) ? true : undefined
+  // DESIGN-v033-plugins-preview-office §4.7: the channel is recorded in the same commit as the package.
+  const installMetadata = { installChannel: { kind: "catalog" as const, catalogId: prepared.manifest.id } }
   if (prior) {
-    const result = await upgradePreservingPreferences(store, userDataPath, { manifest: prepared.manifest, scope, readFile, secrets, grants, preinstalled })
+    const result = await upgradePreservingPreferences(store, userDataPath, { manifest: prepared.manifest, scope, readFile, secrets, grants, preinstalled, installMetadata })
   if (result.skipped) throw Error("Package update was not applied")
     return { ...result, enabled: prior.desired_state === "enabled" }
   }
   const ready = isPackageReadyToEnable(prepared.manifest, secrets)
-  const result = await installPackage(store, userDataPath, { manifest: prepared.manifest, componentStates: new Map(prepared.manifest.entries.map(entry => [entry.id, ready])), scope, componentNames: exactComponentNames(prepared.manifest), readFile, secrets, grants, preinstalled, desiredState: ready ? "enabled" : "disabled" })
+  const result = await installPackage(store, userDataPath, { manifest: prepared.manifest, componentStates: new Map(prepared.manifest.entries.map(entry => [entry.id, ready])), scope, componentNames: exactComponentNames(prepared.manifest), readFile, secrets, grants, preinstalled, installMetadata, desiredState: ready ? "enabled" : "disabled" })
   return { ...result, enabled: ready }
 }
 export async function fetchPackageAsset(ref: PackageAssetRef, fetchImpl: typeof fetch = mainOutboundFetch) {

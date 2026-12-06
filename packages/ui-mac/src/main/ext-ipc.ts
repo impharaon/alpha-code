@@ -725,7 +725,7 @@ const packageUpdates = createPackageUpdateChecker({
       const loaded = await packageAdmissionDeps.loadVerifiedCatalog()
       if (loaded.source === "none") return
       const item = loaded.catalog.usable.find(item => item.manifest.id === id)
-      return item ? item.manifest.version ?? loaded.catalog.version : undefined
+      return item ? { listed: true as const, version: item.manifest.version ?? loaded.catalog.version } : { listed: false as const }
     },
   })
 

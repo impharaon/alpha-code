@@ -1,4 +1,4 @@
-import type { PackageSourceV1, PackageUpdateCheckV1 } from "../shared/plugin-install"
+import type { PackageSourceV1, PackageUpdateCheckV1, PackageUpdateUnknownReason } from "../shared/plugin-install"
 import { catalogVersionLess } from "./catalog-channels"
 import type { PackageGraphV1 } from "../shared/installed-package-view"
 import { pluginContentDigest, sourceOf } from "./package-source"
@@ -15,9 +15,10 @@ export type InstalledPackageForUpdate = { graph: PackageGraphV1; version: string
 export function createPackageUpdateChecker(deps: {
   installed: () => InstalledPackageForUpdate[]
   sources: Sources
-  catalogVersion: (packageId: string) => Promise<string | undefined>
+  /** DESIGN-v033-plugins-preview-office §4.7: undefined = the catalog could not be read. */
+  catalogVersion: (packageId: string) => Promise<{ listed: true; version: string } | { listed: false } | undefined>
 }) {
-  const unknown = (packageId: string, reason: "unreachable" | "no-source"): PackageUpdateCheckV1 => ({ packageId, status: "unknown", reason })
+  const unknown = (packageId: string, reason: PackageUpdateUnknownReason): PackageUpdateCheckV1 => ({ packageId, status: "unknown", reason })
 
   /** A single candidate for the newer content at `source`, with its comparable label; undefined when it cannot be found. */
   async function latestCandidate(graph: PackageGraphV1, source: Exclude<PackageSourceV1, { kind: "catalog" | "created" }>) {
@@ -43,7 +44,7 @@ export function createPackageUpdateChecker(deps: {
       for (const root of roots) {
         const capture = await deps.sources.captureGit(root, "HEAD").catch(() => undefined)
         const prepared = capture && await deps.sources.prepareCapture(capture).catch(() => undefined)
-        const entry = prepared?.kind === "marketplace" ? prepared.entries.find(item => item.displayName === source.entryName) : undefined
+        const entry = prepared?.kind === "marketplace" ? prepared.entries.find(item => item.pluginKey === source.entryName) : undefined
         if (entry && deps.sources.isCommandCandidate(entry.id)) {
           const commit = capture?.source.commit
           return commit ? { candidateId: entry.id, installed: source.commit.slice(0, 12), latest: commit.slice(0, 12), changed: commit !== source.commit } : null
@@ -57,7 +58,8 @@ export function createPackageUpdateChecker(deps: {
     // A local folder: the same path captured again; changed content is a different content digest.
     if (!source.path) return
     const prepared = await deps.sources.prepareCapture(await deps.sources.captureFolder(source.path))
-    const candidateId = prepared.kind === "package" ? prepared.candidateId : prepared.entries.find(item => "local:" + item.displayName.toLowerCase().replace(/[^a-z0-9._-]/g, "-") === graph.packageId)?.id
+    // DESIGN-v033-plugins-preview-office §4.7: a folder marketplace entry is found again by its stable plugin key, not its display name.
+    const candidateId = prepared.kind === "package" ? prepared.candidateId : prepared.entries.find(item => "local:" + item.pluginKey.toLowerCase().replace(/[^a-z0-9._-]/g, "-") === graph.packageId)?.id
     if (candidateId && deps.sources.isCommandCandidate(candidateId)) return null
     const latest = candidateId && (await converted(candidateId))
     if (!candidateId || !latest) return
@@ -70,8 +72,11 @@ export function createPackageUpdateChecker(deps: {
     if (!source || source.kind === "created" || (source.kind === "local-folder" && !source.path)) return unknown(graph.packageId, "no-source")
     try {
       if (source.kind === "catalog") {
-        const latest = await deps.catalogVersion(graph.packageId)
-        if (!latest || !version) return unknown(graph.packageId, "unreachable")
+        const listing = await deps.catalogVersion(graph.packageId)
+        if (!listing) return unknown(graph.packageId, "unreachable")
+        if (!listing.listed) return unknown(graph.packageId, "not-listed")
+        const latest = listing.version
+        if (!version) return unknown(graph.packageId, "unreachable")
         return catalogVersionLess(version, latest)
           ? { packageId: graph.packageId, status: "available", installed: version, latest, upgrade: { kind: "catalog", catalogId: graph.packageId } }
           : { packageId: graph.packageId, status: "current", installed: version }

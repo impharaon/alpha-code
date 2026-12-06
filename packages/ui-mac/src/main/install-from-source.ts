@@ -229,6 +229,7 @@ export async function installCapturedPlugin(
       : {}),
     secrets: secretValues,
     installMetadata: {
+      installChannel: { kind: "source", source }, // DESIGN-v033-plugins-preview-office §4.7
       ...(sameScope?.metadata.mcpVersions ? { mcpVersions: sameScope.metadata.mcpVersions } : {}),
       ...("commandSource" in converted && converted.commandSource
         ? {

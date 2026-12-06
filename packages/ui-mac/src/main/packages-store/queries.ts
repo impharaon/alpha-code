@@ -1,6 +1,6 @@
 import type { InstallRecordV2 } from "../../shared/installed-package-view"
 import { packageScope } from "./packages"
-import { readInstallMetadata } from "../../shared/package-install-metadata"
+import { packageInstallChannel, readInstallMetadata } from "../../shared/package-install-metadata"
 import { decodePluginPackageV2 } from "@codepuppy/kernel"
 import { dirname, join } from "node:path"
 import { layoutPaths } from "../user-data-layout"
@@ -29,6 +29,17 @@ export function installedPackages(userDataPath = desktopUserDataPath()) {
   }))
 }
 
+type InstalledRow = ReturnType<typeof installedPackages>[number]
+// DESIGN-v033-plugins-preview-office §4.7 / R10: origin and source follow the install channel; a catalog channel is
+// catalog whatever ownership.curated says. Rows without a channel keep the earlier derivation (read side only).
+const channelOf = (item: InstalledRow) => packageInstallChannel(item.metadata, item.manifest.source)
+function originOf(item: InstalledRow) {
+  const channel = channelOf(item)
+  if (channel === "catalog") return "catalog" as const
+  if (channel === undefined && (item.manifest.ownership.curated || item.manifest.source.kind === "bundled")) return "catalog" as const
+  return item.manifest.source.kind === "created" ? "created" as const : item.manifest.provider === "claude-code" ? "imported-claude" as const : "imported" as const
+}
+
 /** Existing IPC presentation is derived; graphs and receipts are never persisted. */
 export function packageView() {
   const rows = installedPackages()
@@ -37,7 +48,7 @@ export function packageView() {
   const records: InstallRecordV2[] = rows.flatMap(item => {
     const common = { schemaVersion: 2 as const, environment: environmentFromMutableRoot(layoutPaths(desktopUserDataPath()).engine)!.environment, scope: item.scope === "global" ? { kind: "global" as const } : { kind: "project" as const, projectPath: item.scope.project, projectPathHash: item.scopeKey },
       version: item.manifest.version, manifestDigest: item.digest, desiredState: item.enabled ? "enabled" as const : "disabled" as const, generation: item.generation,
-      origin: item.manifest.source.kind === "listing" || item.manifest.ownership.curated || item.manifest.source.kind === "bundled" ? "catalog" as const : item.manifest.source.kind === "created" ? "created" as const : item.manifest.provider === "claude-code" ? "imported-claude" as const : "imported" as const, installedAt: item.installedAt, updatedAt: item.updatedAt }
+      origin: originOf(item), installedAt: item.installedAt, updatedAt: item.updatedAt }
     return [...(native(item) ? [] : [{ ...common, id: item.manifest.id, kind: "bundle" as const, name: packageKey(item.scope === "global" ? "global" : "project", item.scopeKey, item.manifest.id), files: [item.root] }]),
       ...item.entries.flatMap(({ entry, hostName, enabled }) => entry.kind === "skill" || entry.kind === "mcp" || entry.kind === "agent" || entry.kind === "command" || entry.kind === "cloud" ? [{ ...common, id: componentId(item, entry.id), kind: entry.kind, name: hostName, ...(["mcp", "agent", "command"].includes(entry.kind) ? { configKey: entry.kind + "." + hostName } : {}), desiredState: item.enabled && enabled ? "enabled" as const : "disabled" as const, files: [join(item.root, entry.sourcePath)] }] : [])]
   })
@@ -51,7 +62,7 @@ export function packageView() {
     const notRunning = [...diagnosticNotRunning(item.manifest.diagnostics), ...item.manifest.entries.flatMap(entry => entry.kind === "opencode-plugin" && !item.grants.includes("host-code") ? [{ kind: "plugin" as const, sourceName: entry.sourceName, reason: "native-js-plugin" as const }] : [])]
     return { packageId: item.manifest.id, envelopeDigest: item.digest, installedGraphDigest: item.digest, displayName: native(item) && !item.entries.some(item => item.entry.kind === "cloud") ? undefined : item.manifest.presentation?.displayName ?? item.manifest.name, root, children,
       ...(item.manifest.materialization === "copy" ? { pluginTree: { treeDigest: item.manifest.treeDigest, storeKey: "bundle--" + key } } : { pluginLink: { bindingId: item.manifest.link.bindingId, storeKey: "bundle--" + key } }),
-      ...(native(item) ? {} : { source: item.manifest.ownership.curated ? { kind: "catalog" as const } : sourceOf({ source: item.manifest.source }, publisher) }), ...(item.scope === "global" ? {} : { effect: { kind: "project" as const, projectPath: item.scope.project, projectPathHash: item.scopeKey } }),
+      ...(native(item) ? {} : { source: channelOf(item) === "catalog" || channelOf(item) === undefined && item.manifest.ownership.curated ? { kind: "catalog" as const } : sourceOf({ source: item.manifest.source }, publisher) }), ...(item.scope === "global" ? {} : { effect: { kind: "project" as const, projectPath: item.scope.project, projectPathHash: item.scopeKey } }),
       ...(notRunning.length ? { notRunning } : {}),
       declarations: item.entries.flatMap(({ entry, hostName }): PackageDeclarationV1[] => entry.kind === "mcp" || entry.kind === "skill" || entry.kind === "agent" || entry.kind === "command" ? [{ componentId: componentId(item, entry.id), kind: entry.kind, hostName, sourceName: entry.sourceName,
         ...(entry.kind === "mcp" ? { mcp: pluginMcpConfig(entry) } : {}), secretNeeds: item.manifest.secrets.filter(need => need.componentId === entry.id).map(need => ({ needId: need.id, label: need.label })),

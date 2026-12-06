@@ -55,7 +55,7 @@ type IndexedSourceCandidate = { candidate: CandidateV1 } & (
 type SourceCandidate = IndexedSourceCandidate | { kind: "captured"; candidate: { id: string; displayName?: string }; source?: MarketplaceEntry["source"]; capture(): Promise<Capture> }
 export type PreparedPluginSourceV1 =
   | { kind: "package"; candidateId: string; displayName: string }
-  | { kind: "marketplace"; entries: { id: string; displayName: string; description: string; source: "local-folder" | "claude-marketplace" | "codex-marketplace" }[] }
+  | { kind: "marketplace"; entries: { id: string; pluginKey: string; displayName: string; description: string; source: "local-folder" | "claude-marketplace" | "codex-marketplace" }[] }
 
 /** Private picker/Git preparation transport; the frozen candidate and install DTOs stay unchanged. */
 export type PreparePluginSourceInputV1 = { kind: "folder" } | { kind: "git"; url: string }
@@ -434,10 +434,10 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
             const origin: Omit<Source, "locator"> = capture.source.kind === "folder"
               ? { kind: "folder", ecosystem, entryName: entry.name }
               : { kind: "marketplace", ...(capture.source.repository ? { repository: capture.source.repository } : {}), ...(capture.source.commit ? { commit: capture.source.commit } : {}), ecosystem, entryName: entry.name }
-            return [{ id: issue(async () => Object.assign(await captureCommand(source, origin), inline), source), displayName: entry.name, description: entry.description, source: label }]
+            return [{ id: issue(async () => Object.assign(await captureCommand(source, origin), inline), source), pluginKey: entry.name, displayName: entry.name, description: entry.description, source: label }]
           }
           if (source.kind === "npm")
-            return [{ id: issue(() => captureMarketplaceNpm(source, { ecosystem, entryName: entry.name }, entry)), displayName: entry.name, description: entry.description, source: label }]
+            return [{ id: issue(() => captureMarketplaceNpm(source, { ecosystem, entryName: entry.name }, entry)), pluginKey: entry.name, displayName: entry.name, description: entry.description, source: label }]
           const prefix = source.kind === "path" ? source.path.replace(/\/$/, "") : source.path ?? ""
           const provenance: Source = capture.source.kind === "folder"
             ? { ...capture.source, ecosystem, entryName: entry.name }
@@ -452,12 +452,12 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
             if (!nodes.length) throw Error("Selected marketplace subtree is missing")
             return { source: provenance, ...inline, materialization: "copy" as const, nodes, readFile: (path: string) => capture.readFile(base + path) }
           })
-          return [{ id, displayName: entry.name, description: entry.description, source: label }]
+          return [{ id, pluginKey: entry.name, displayName: entry.name, description: entry.description, source: label }]
         })
         if (plugin && !marketplace.entries.some(entry => entry.source.kind === "path" && entry.source.path === ".")) {
           const id = issue(async () => capture)
           const converted = await convertCandidate(id)
-          entries.push({ id, displayName: converted.ok ? converted.package.name : "plugin", description: "", source: capture.source.kind === "folder" ? "local-folder" : ecosystem === "claude" ? "claude-marketplace" : "codex-marketplace" })
+          entries.push({ id, pluginKey: converted.ok ? converted.package.name : "plugin", displayName: converted.ok ? converted.package.name : "plugin", description: "", source: capture.source.kind === "folder" ? "local-folder" : ecosystem === "claude" ? "claude-marketplace" : "codex-marketplace" })
         }
         return { kind: "marketplace", entries }
       }

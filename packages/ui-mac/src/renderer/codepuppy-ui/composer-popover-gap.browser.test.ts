@@ -163,6 +163,14 @@ test("#1928 宽输入框:三颗芯片原样在工具条上,「更多」不出现
     expect(bar.composer).toBeGreaterThan(560)
     expect({ perm: bar.perm, effort: bar.effort, more: bar.more }).toEqual({ perm: true, effort: true, more: false })
     expectSingleRow(bar)
+
+    await page.locator(".a-chip-perm").click()
+    await page.locator('[data-perm="unsandboxed"]').click()
+    await page.getByRole("dialog").waitFor()
+    await page.getByRole("button", { name: "取消", exact: true }).click()
+    await page.getByRole("dialog").waitFor({ state: "detached" })
+    expect(await page.evaluate(() => document.activeElement === document.querySelector(".a-chip-perm")), "确认关闭后焦点没回到看得见的权限芯片").toBe(true)
+    expect(await page.evaluate(() => document.querySelector("#root")?.getAttribute("aria-hidden") ?? null), "确认关闭后页面仍对读屏隐藏").toBe(null)
   } finally {
     await page.close()
   }
@@ -197,6 +205,7 @@ for (const width of [480, 420]) {
       await page.getByRole("button", { name: "取消", exact: true }).click()
       await page.getByRole("dialog").waitFor({ state: "detached" })
       expect(await page.evaluate(() => document.activeElement === document.querySelector("[data-kind='more'] button")), "确认关闭后焦点没回到看得见的「更多」").toBe(true)
+      expect(await page.evaluate(() => document.querySelector("#root")?.getAttribute("aria-hidden") ?? null), "确认关闭后页面仍对读屏隐藏").toBe(null)
 
       await more.click()
       await page.getByRole("menuitem", { name: /全部批准 · 无沙盒/ }).click()

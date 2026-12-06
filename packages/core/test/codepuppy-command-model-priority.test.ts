@@ -82,6 +82,23 @@ it.live("package instruction renders source nodes before bound values and argume
   expect(yield* render(["No placeholders"], "raw input")).toBe("No placeholders\n\nARGUMENTS: raw input")
 }))
 
+// #1944:随包表格技能(codepuppy-plugins office-docs/xlsx/SKILL.md)正文里的绝对引用 `$B$5`、混合引用与金额,
+// 不是位置参数 —— 它们原样保留,用户带的文件名与任务照常接到末尾。
+it.live("spreadsheet references and amounts in instruction prose stay literal and the user's request still arrives", () => Effect.gen(function* () {
+  const prose = "Cross-sheet: `='Assumptions Inputs'!$B$5`. Growth `=B5*(1+$B$6)`, mixed A$7, amounts $5.00 and $1,000, unit ($mm)."
+  const request = '季度经营明细.xlsx "在 Summary 表算出毛利率"'
+  expect((yield* runCommand({ template: prose }, {})).prompts).toEqual([prose + "\n\ngo"])
+  const location = yield* Location.Service
+  const render = (source: string, syntax: "claude" | "codex" | "opencode", rawArguments = request) =>
+    Effect.promise(() => renderPackageInstruction(location, { parts: [source], rawArguments, arguments: [], syntax, cwd: location.directory }))
+  expect(yield* render(prose, "claude")).toBe(prose + "\n\nARGUMENTS: " + request)
+  expect(yield* render(prose, "codex")).toBe(prose + "\n\nARGUMENTS: " + request)
+  expect(yield* render(prose, "opencode")).toBe(prose + "\n\n" + request)
+  // 真正的位置参数照常替换,同一段里的单元格引用不被第 5~9 个参数顶掉。
+  expect(yield* render("Fill =SUM($B$5:$B$9) for $0", "claude", "a b c d e f g h i j")).toBe("Fill =SUM($B$5:$B$9) for a")
+  expect(yield* render("Fill =SUM($B$5:$B$9) for $1", "opencode", "a b c d e f g h i j")).toBe("Fill =SUM($B$5:$B$9) for a b c d e f g h i j")
+}))
+
 it.live("native and package inline shells inherit process PATH and HOME", () => Effect.gen(function* () {
   const source = "!`printf '%s\\n%s' \"$PATH\" \"$HOME\"`"
   const expected = process.env.PATH + "\n" + process.env.HOME

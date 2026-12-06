@@ -15,11 +15,14 @@ from excel_mcp.config import Limits
 from excel_mcp.errors import InvalidArgumentError
 from excel_mcp.operations.pivot_cache import cache_value
 from excel_mcp.operations.pivot_definition import date_filter
-from excel_mcp.operations.pivot_fields import distinct, item_text
+from excel_mcp.operations.pivot_fields import distinct, item_text, sort_key
 from excel_mcp.operations.pivot_index import sheet_pivots
 from excel_mcp.operations.pivot_options import DatePeriod
 from excel_mcp.operations.pivot_rebuild import can_rebuild, field_labels, rebuild
-from excel_mcp.operations.pivot_source import Results, Value
+from excel_mcp.operations.pivot_source import Results, Value, read_source
+from excel_mcp.operations.slicer_index import caches
+from excel_mcp.operations.slicer_xml import with_pivot_items
+from excel_mcp.package import state_of
 from excel_mcp.package.lazy_records import LazyRecords
 from excel_mcp.text import quoted
 from excel_mcp.workspace import worksheets
@@ -185,15 +188,86 @@ def _apply(workbook, group, change, limits, results) -> bool:
     if not all((can_rebuild(c.pivot) for c in group)):
         group[0].pivot.cache.refreshOnLoad = True
         return False
-    _rebuild_all(workbook, group, change, limits, results)
+    rebuild_cache_group(workbook, group, change, limits, results)
     return True
 
-def _rebuild_all(workbook, group, change, limits, results) -> None:
-    made = [rebuild(workbook, c.sheet, c.pivot, change, limits, results) for c in group]
-    for connected, pivot in zip(group, made, strict=True):
-        pivot.cache = made[0].cache
-        connected.pivot.cache = made[0].cache
+@dataclass(frozen=True)
+class _Shown:
+    """Which values of a field were shown (a slicer's selection), by value, as Excel compares them."""
+    every: bool
+    keys: frozenset
+    texts: dict
+
+def _shown(values: list[Value], items: list[tuple[int, bool]]) -> _Shown:
+    on = [values[x] for x, shown in items if shown]
+    return _Shown(len(on) == len(items), frozenset((sort_key(v) for v in on)), {sort_key(v): item_text(v) for v in on})
+
+def _shows(shown: _Shown, present: set) -> tuple[set, list[str]]:
+    """The values to show among ``present`` and the shown ones that are gone. A field that keeps
+    none of its shown values shows all, as a PivotTable made again without ``show_items`` does."""
+    if shown.every:
+        return (present, [])
+    kept = shown.keys & present
+    gone = [shown.texts[k] for k in shown.keys - present]
+    return (kept if kept else present, gone)
+
+def rebuild_cache_group(workbook: Workbook, group: list[Connected], change, limits: Limits, results: Results) -> list[tuple[str, str]]:
+    """Make the PivotTables of one cache again, keeping what their fields and slicers show by
+    value: the cache lists its items anew, in the order the source now gives them.
+
+    What is shown is read once, the PivotTables are made once over one cache, and the items of
+    every slicer of the cache and of its PivotTables' fields are set once, so slicers sharing
+    the cache do not overwrite each other. Returns the (field, value) of shown values that the
+    source no longer has; they are no longer shown. On failure nothing has been changed but
+    the PivotTables' sheets, which the caller restores."""
+    state = state_of(workbook)
+    tabs = {(state.sheet_ids.get(c.sheet), c.pivot.name) for c in group}
+    cache = group[0].pivot.cache
+    names = [f.name for f in cache.cacheFields]
+    slicers = [(link, info, _shown(values_of(cache, names.index(info.field)), info.items)) for link, info in caches(workbook).values() if info.kind == 'pivot' and tabs & set(info.pivots)]
+    fields = {info.field for _, info, _ in slicers}
+    pivots = [{name: _shown(values_of(cache, names.index(name)), [(i.x, not i.h) for i in c.pivot.pivotFields[names.index(name)].items if i.t != 'default']) for name in fields if c.pivot.pivotFields[names.index(name)].items} for c in group]
+    origin = cache.cacheSource.worksheetSource
+    source = read_source(workbook[origin.sheet], origin.ref, limits.max_pivot_source_cells, results)
+    present = {column.name.strip().casefold(): {item_text(v).casefold() for v in column.values} for column in source.columns}
+
+    def kept(request):
+        request = change(request)
+        def limited(field):
+            texts = present.get(field.field.strip().casefold())
+            items = [t for t in field.show_items if texts is None or t.strip().casefold() in texts]
+            return field.model_copy(update={'show_items': items}) if items != field.show_items else field
+        return type(request)(**{**vars(request), 'fields': [limited(f) for f in request.fields], 'filtered': [limited(f) for f in request.filtered]})
+    made = [rebuild(workbook, c.sheet, c.pivot, kept, limits, results) for c in group]
+    shared = made[0].cache
+    for pivot in made:
+        pivot.cache = shared
+    positions = {name: [f.name for f in shared.cacheFields].index(name) for name in fields}
+    for name, position in positions.items():
+        ensure_items(shared, position)
+        for pivot in made:
+            ensure_pivot_items(pivot, position)
+    keys = {name: [sort_key(v) for v in values_of(shared, position)] for name, position in positions.items()}
+    gone: list[tuple[str, str]] = []
+    for pivot, recorded in zip(made, pivots, strict=True):
+        for name, shown in recorded.items():
+            chosen, _ = _shows(shown, set(keys[name]))
+            for item in pivot.pivotFields[positions[name]].items:
+                if item.t != 'default':
+                    item.h = None if keys[name][item.x] in chosen else True
+    texts = []
+    for link, info, shown in slicers:
+        position = positions[info.field]
+        chosen, lost = _shows(shown, set(keys[info.field]))
+        gone += [(info.field, text) for text in lost if (info.field, text) not in gone]
+        items = [(x, keys[info.field][x] in chosen) for x in slicer_order(shared, position, info.sort == 'descending')]
+        texts.append((link, with_pivot_items(link.target.data.decode('utf-8'), items, empty_items(shared, position))))
+    for connected in group:
+        connected.pivot.cache = shared
     group[:] = [Connected(c.sheet, p) for c, p in zip(group, made, strict=True)]
+    for link, text in texts:
+        link.target.data = text.encode('utf-8')
+    return gone
 
 def _only_dates(field: CacheField) -> bool:
     """Whether the field holds dates and nothing else (blanks aside), as a timeline needs."""

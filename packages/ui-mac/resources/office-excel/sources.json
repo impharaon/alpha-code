@@ -6,7 +6,8 @@
     "Selected operation/schema and static dependency closure; no MCP/HTTP/CSV/VBA entrypoints",
     "Removed non-format file/cell/text/pivot-field quotas rather than increasing caps",
     "Current-edit formula results and save hook supplied by OfficeExcel; source-hash guard before atomic save",
-    "Resolve relationship prefixes from local sheet xmlns declarations in package/scan.py"
+    "Resolve relationship prefixes from local sheet xmlns declarations in package/scan.py",
+    "Edited in place after vendoring (#1952): rebuilt pivot caches keep slicer and field selections by value per cache group (slicer_pivot.rebuild_cache_group), and sorting re-applies stored filter criteria (filter_criteria.stored_filter)"
   ],
   "files": [
     {
@@ -417,7 +418,7 @@
     {
       "path": "excel_mcp/operations/filter_criteria.py",
       "sourceSha256": "8863c30e383b657f7cc6498562c3f69d551703648c9333c55efca3d3f6aed925",
-      "sha256": "b216667778ec42f9c58a0c2f180819ffcb29d57dc11f99d4255799efe4ab52ea"
+      "sha256": "ceb01e676bd8c3aee6221cc69d77b62a30a3bb5e8af8cba6130d3487a3692aaa"
     },
     {
       "path": "excel_mcp/operations/filters.py",
@@ -532,7 +533,7 @@
     {
       "path": "excel_mcp/operations/slicer_pivot.py",
       "sourceSha256": "5623977b342bf636f26b3e827818032b5ab7b523a4674fcb63c346d1e66ac93f",
-      "sha256": "3f8491117ed0e511a6679b6ba1529dadabba459b700708dbf22fce6fb9f6a14e"
+      "sha256": "e79c4a973fd4f6a39f95b61aa2cfb38a79e57c4c15651d6336e9f4ba62a9a0d2"
     },
     {
       "path": "excel_mcp/operations/slicer_place.py",
@@ -547,7 +548,7 @@
     {
       "path": "excel_mcp/operations/slicer_xml.py",
       "sourceSha256": "d3aed785e85a441a1ece6b775e6d4814aafdca5f052d1d299724603ea4738d1c",
-      "sha256": "0925e771ec49d71bb0778747e3f680ba045cc9f2eff82a798d3bed9807511911"
+      "sha256": "352ef273d38df098e25f2175b9ca3b258a75c6a81337609606655622c660a04b"
     },
     {
       "path": "excel_mcp/operations/slicers.py",
@@ -557,7 +558,7 @@
     {
       "path": "excel_mcp/operations/sorting.py",
       "sourceSha256": "7ef2d77c18a27db5fcc323afc700912585108ccce32bde7610f04110ec241f64",
-      "sha256": "2b57616b630bfd2c9714a856584b93bcce73aa0947b6bc97a9b0cfcb305386ca"
+      "sha256": "fd3e7283195818127fb235500dc01aaab4c7ddb8ba67d5ce9036759d6f18b9f5"
     },
     {
       "path": "excel_mcp/operations/sparkline_style.py",

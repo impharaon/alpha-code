@@ -1813,6 +1813,23 @@ describe("#1553 附件卡读取结果:只按会话里的真实读取调用与逐
     const unread = run({ msg_u1: parts.msg_u1! }, { services: connected })[0]!
     expect(unread.kind === "user" && unread.rev !== user.rev).toBe(true)
   })
+
+  // DESIGN-v033 §4.11.2 (#1960), §10 R25:a Code Mode read whose output masking hid keeps `attachment` (the staged
+  // relative path, set by ext only for this session's real attachment) instead of its input; it still counts as read.
+  test("#1960 经 Code Mode 的读取被遮盖隐藏后,凭 attachment 事实仍算「已读取」;别的附件的 attachment 不算", () => {
+    const base = { msg_u1: [textPart("prt_u", "msg_u1", "看看"), staged("prt_s", "msg_u1", docMeta)] }
+    const execute = (toolCalls: object[]) =>
+      toolPart("prt_x", "msg_a1", "execute", {
+        state: { status: "completed", input: { code: "…" }, output: "Secret masking failed", title: "", metadata: { output: "Secret masking failed", toolCalls }, time: { start: 0, end: 1 } },
+      } as Partial<ToolPart>)
+    const hidden = (attachment: string, status = "completed") => execute([{ tool: "codepuppy-word.read_docx", status, attachment }])
+    expect(readsOf(run({ ...base, msg_a1: [hidden(docMeta.path)] }, { services: connected }))).toEqual(["read"])
+    expect(readsOf(run({ ...base, msg_a1: [hidden(docMeta.path, "error")] }, { services: connected }))).toEqual(["failed:unreadable"])
+    expect(readsOf(run({ ...base, msg_a1: [hidden(`attachments/${UUID}/别的.docx`)] }, { services: connected }))).toEqual(["not-read"])
+    expect(readsOf(run({ ...base, msg_a1: [execute([{ tool: "my-word.read_docx", status: "completed", attachment: docMeta.path }])] }, { services: connected }))).toEqual(["not-read"])
+    // The unmasked path is read as before: the inner call's input path.
+    expect(readsOf(run({ ...base, msg_a1: [execute([{ tool: "codepuppy-word.read_docx", status: "completed", input: { path: absolute } }])] }, { services: connected }))).toEqual(["read"])
+  })
 })
 
 

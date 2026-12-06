@@ -2459,6 +2459,21 @@ describe("v7 BR-11: after-the-fact approval of a write refused mid-command", () 
     expect(texts(exit).join("\n")).toContain("touch: /outside-a/b.txt: Operation not permitted")
   }))
 
+  // DESIGN-v033 §4.12 (#1961), §10 R27: a command that fails without naming a refused write goes back with the
+  // nothing-produced sentence after its own output, once; a command that succeeds does not get it.
+  it.live("#1961 a non-zero exit is told nothing was produced; a zero exit is not", () => Effect.gen(function* () {
+    const { NOTHING_PRODUCED_NOTE } = require("../context-injection") as typeof import("../context-injection")
+    const r6 = fakeWriteScope()
+    const { session } = yield* setup({ internal: [ShellTool.Plugin], records: NEUTRAL, readWriteScope: r6.scope })
+    const failed = texts(yield* shellCall(session.id, { command: `echo "report.docx not written" >&2; exit 3` }, "call_f"))
+    expect(failed.join("\n")).toContain("Exited with code 3")
+    expect(failed.at(-1)).toBe(NOTHING_PRODUCED_NOTE)
+    expect(failed.filter((text) => text === NOTHING_PRODUCED_NOTE)).toHaveLength(1)
+    const succeeded = texts(yield* shellCall(session.id, { command: "echo done" }, "call_ok"))
+    expect(succeeded.join("\n")).toContain("done")
+    expect(succeeded).not.toContain(NOTHING_PRODUCED_NOTE)
+  }))
+
   // v8 BR-08 (design v7 §4.2, R1-F1): `mkdir ~/newfolder` refused directly in HOME asks for that path itself, and the card
   // carries `{ P, HOME }` — main's real paths — so R4 judges it as a new path again, never as a folder P.
   it.live("a new path directly in HOME asks for that path, carried to R4 as { P, HOME }", () => Effect.gen(function* () {

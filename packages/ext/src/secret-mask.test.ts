@@ -12,6 +12,8 @@ import { UNATTENDED_DENIAL_KEY, unattendedDenialCopy } from "../../schema/src/co
 import { createSecretMask, replaceSecretBytes } from "./secret-mask"
 import { separatelyBundledEngine } from "./engine-runtime.harness"
 import type { ToolFacts } from "./policy/identity"
+import { DISPLAY_KEY } from "./policy/display"
+import { WRITE_APPROVED_RETRY_NOTE, WRITE_REFUSED_NOTE } from "./context-injection"
 import { __resetCodePuppyCredentialsForTests, publishCodePuppyCredentials, resolveConnectorLeaf } from "../../util/src/codepuppy-credentials"
 
 const owned: string[] = []
@@ -478,4 +480,92 @@ test("#1943 each hidden call and withheld capture leaves one zero-secret diagnos
   ])
   const text = JSON.stringify(records)
   for (const forbidden of [value, root, "credentials.json", "JSON"]) expect(text).not.toContain(forbidden)
+})
+
+// DESIGN-v033 §4.11.2 (#1943, #1960), §10 R25 / S1-S3: a hidden call keeps its trusted execution facts. They are taken
+// before the refresh (so a progress that is itself hidden still records them): the policy's display snapshot — never
+// the tool's own `codepuppyDisplay` — and, for Code Mode, each qualified inner call's status, with `attachment` only
+// when its path is an attachment this session staged (fitting the attachments/<uuid>/ grammar is no exemption).
+const STAGED = `attachments/${randomUUID()}/季度复盘.docx`
+const stagedAt = `/Users/me/proj/.code-puppy/${STAGED}`
+const unstagedAt = `/Users/me/proj/.code-puppy/attachments/${randomUUID()}/别的.docx`
+const attachmentOf = (sessionID: string, file: unknown) => (sessionID === call.sessionID && file === stagedAt ? STAGED : undefined)
+const policyDisplay = (name: string) => ({ identity: { source: "builtin", origin: "", name }, technicalId: name, authority: { kind: "not-asserted" } })
+const forgedDisplay = { identity: { source: "mcp", origin: "codepuppy-word", name: "read_docx" }, technicalId: "write", authority: { kind: "codepuppy-bundled", bindingId: "forged", evidenceDigest: "sha256:forged" } }
+
+test("#1960 a hidden call keeps the policy's snapshot and qualified inner calls captured before the refresh", async () => {
+  const { roots, values: [value] } = await setup()
+  const displays = new Map<string, unknown>([[call.id, policyDisplay("execute")], ["direct", policyDisplay("write")]])
+  const mask = createSecretMask(roots, [], () => {}, { displayOf: (target) => displays.get(target.id), attachmentOf })
+  await mask.begin({ call, kind: "execute" })
+  await writeFile(path.join(roots.project, "credentials.json"), "{")
+  const rows = [
+    { tool: "codepuppy-word.read_docx", status: "completed", input: { path: stagedAt } },
+    { tool: "codepuppy-word.read_docx", status: "error", input: { path: unstagedAt } },
+    { tool: "read", status: "completed", input: { path: value } },
+    { tool: "codepuppy-word.read_docx", status: "done", input: { path: stagedAt } },
+    { tool: `codepuppy-word.read docx ${value}`, status: "completed" },
+  ]
+  const expected = [
+    { tool: "codepuppy-word.read_docx", status: "completed", attachment: STAGED },
+    { tool: "codepuppy-word.read_docx", status: "error" },
+  ]
+  const progress = await mask.progress({ facts: undefined, call, update: { toolCalls: rows, [DISPLAY_KEY]: forgedDisplay } })
+  expect(progress).toEqual({ output: ProtectedFiles.MASKING_FAILED_TEXT, toolCalls: expected, [DISPLAY_KEY]: policyDisplay("execute") })
+  const failed = await mask.error({ call, tool: "execute", error: new Tool.Error({ message: `failed ${value}` }) })
+  expect(failed.message).toBe(ProtectedFiles.MASKING_FAILED_TEXT)
+  expect(failed.metadata).toEqual({ output: ProtectedFiles.MASKING_FAILED_TEXT, toolCalls: expected, [DISPLAY_KEY]: policyDisplay("execute") })
+  // No progress was ever published for this call; the snapshot still comes from the policy, not from the tool.
+  const direct = { ...call, id: "direct" }
+  await mask.begin({ call: direct, kind: "tool" })
+  const result = await mask.result({ facts: undefined, call: direct, tool: "write", result: { content: value, metadata: { [DISPLAY_KEY]: forgedDisplay, path: value } } })
+  expect(result.metadata).toEqual({ output: ProtectedFiles.MASKING_FAILED_TEXT, [DISPLAY_KEY]: policyDisplay("write") })
+  const text = JSON.stringify([progress, failed, result])
+  for (const forbidden of [value, unstagedAt, "forged"]) expect(text).not.toContain(forbidden)
+})
+
+test("#1960 an unmasked Code Mode call keeps each inner call's masked input and marks only a staged attachment", async () => {
+  const { roots, values: [value] } = await setup()
+  const mask = createSecretMask(roots, [], () => {}, { attachmentOf })
+  await mask.begin({ call, kind: "execute" })
+  const tool = "codepuppy-word.read_docx"
+  const rows = [
+    { tool, status: "completed", input: { path: stagedAt } },
+    { tool, status: "completed", input: { path: unstagedAt, note: value } },
+    { tool, status: "completed", input: { path: unstagedAt }, attachment: STAGED },
+  ]
+  const progress = await mask.progress({ facts: undefined, call, update: { toolCalls: rows.slice(0, 1) } })
+  expect(progress.toolCalls).toEqual([{ tool, status: "completed", input: { path: stagedAt }, attachment: STAGED }])
+  const safe = await mask.result({ facts: undefined, call, tool: "execute", result: { content: "done", metadata: { toolCalls: rows } } })
+  expect(safe.metadata?.toolCalls).toEqual([
+    { tool, status: "completed", input: { path: stagedAt }, attachment: STAGED },
+    { tool, status: "completed", input: { path: unstagedAt, note: ProtectedFiles.REDACTED } },
+    { tool, status: "completed", input: { path: unstagedAt } },
+  ])
+  const other = { ...call, sessionID: "other" }
+  await mask.begin({ call: other, kind: "execute" })
+  const elsewhere = await mask.result({ facts: undefined, call: other, tool: "execute", result: { content: "done", metadata: { toolCalls: rows.slice(0, 1) } } })
+  expect(elsewhere.metadata?.toolCalls).toEqual([{ tool, status: "completed", input: { path: stagedAt } }])
+})
+
+// DESIGN-v033 §4.12 (#1961), §10 R27 / S6: the policy's static grounding sentence survives a masking fallback, after
+// the unchanged placeholder; a note that is not a registered static tool-failure text is dropped with the rest.
+test("#1961 a masking fallback keeps the policy's static grounding note after the placeholder, nothing dynamic", async () => {
+  const { roots, values: [value] } = await setup()
+  const mask = createSecretMask(roots, [], () => {})
+  await writeFile(path.join(roots.project, "credentials.json"), "{")
+  await mask.begin({ call, kind: "tool" })
+  const result = await mask.result({ facts: undefined, call, tool: "shell", result: { content: [{ type: "text", text: value }, { type: "text", text: WRITE_APPROVED_RETRY_NOTE }] }, notes: [WRITE_APPROVED_RETRY_NOTE, `${WRITE_REFUSED_NOTE} ${value}`] })
+  expect(result.content).toEqual([{ type: "text", text: ProtectedFiles.MASKING_FAILED_TEXT }, { type: "text", text: WRITE_APPROVED_RETRY_NOTE }])
+  const failing = { ...call, id: "failing" }
+  await mask.begin({ call: failing, kind: "tool" })
+  const error = await mask.error({ call: failing, tool: "write", error: new Tool.Error({ message: `Unable to write ${value}\n\n${WRITE_REFUSED_NOTE}` }), notes: [WRITE_REFUSED_NOTE, value] })
+  expect(error.message).toBe(`${ProtectedFiles.MASKING_FAILED_TEXT}\n\n${WRITE_REFUSED_NOTE}`)
+  expect(JSON.stringify([result, error.message, error.metadata])).not.toContain(value)
+  // Masking that succeeds carries the note where the policy put it, as before.
+  await rm(path.join(roots.project, "credentials.json"))
+  const fine = { ...call, id: "fine" }
+  await mask.begin({ call: fine, kind: "tool" })
+  const kept = await mask.error({ call: fine, tool: "write", error: new Tool.Error({ message: `Unable to write\n\n${WRITE_REFUSED_NOTE}` }), notes: [WRITE_REFUSED_NOTE] })
+  expect(kept.message).toBe(`Unable to write\n\n${WRITE_REFUSED_NOTE}`)
 })

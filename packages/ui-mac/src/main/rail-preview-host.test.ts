@@ -86,15 +86,40 @@ class FakeViewWebContents {
   /** #1936:main 在 did-finish-load 之后 await 宿主页的 settled Promise 一次;用例决定它何时、以何兑现。 */
   scripts: Array<[string, boolean | undefined]> = []
   settled: Promise<unknown> = new Promise(() => {})
+  /** #1926:Office 宿主页 `__codepuppyOfficeZoom` 的回答(false = 宿主页还没挂上它)。 */
+  officeZoomAnswer: unknown = true
   executeJavaScript(code: string, userGesture?: boolean) {
     this.scripts.push([code, userGesture])
+    if (code.includes("__codepuppyOfficeZoom")) return Promise.resolve(this.officeZoomAnswer)
     return this.settled
+  }
+  /** #1926:页面缩放因子(main 经 setZoomFactor 写)。 */
+  zoomFactors: number[] = []
+  setZoomFactor(factor: number) {
+    this.zoomFactors.push(factor)
+  }
+  /** #1926:Chromium 内置 PDF 阅读器的扩展 frame;null = 阅读器还没挂上。 */
+  viewerFrame: FakeFrame | null = null
+  get mainFrame() {
+    return { url: this.loadedUrls[0] ?? "", framesInSubtree: [{ url: this.loadedUrls[0] ?? "" }, ...(this.viewerFrame ? [this.viewerFrame] : [])] }
   }
   isDestroyed() {
     return this.closed
   }
   close() {
     this.closed = true
+  }
+}
+
+class FakeFrame {
+  scripts: string[] = []
+  constructor(
+    public url: string,
+    public answer: unknown,
+  ) {}
+  executeJavaScript(code: string) {
+    this.scripts.push(code)
+    return Promise.resolve(this.answer)
   }
 }
 
@@ -335,7 +360,8 @@ describe("view creation & lifecycle", () => {
     expect({ visible: view.visible, bounds: view.bounds }).toEqual({ visible: false, bounds: { x: 0, y: 0, width: 0, height: 0 } })
     const url = view.webContents.loadedUrls[0]!
     expect(url.startsWith(`${HTML_PREVIEW_SCHEME}://`)).toBe(true)
-    expect(url.endsWith("/doc.pdf#toolbar=0")).toBe(true)
+    // #1926(DESIGN-v033-shell-layout-a11y §4.6):适合宽度 —— 内置阅读器随视图改宽重新适配,缩栏不再裁切。
+    expect(url.endsWith("/doc.pdf#toolbar=0&view=FitH")).toBe(true)
   })
 
   test("the coordinator's placement shows it at CSS bounds × zoom; a mode switch hides it again", () => {
@@ -1117,6 +1143,7 @@ describe("PPTX 高保真:计划、转换校验与缓存、暂存与认领", () =
     const staged = FakeWebContentsView.instances[1]!
     expect(staged.opts.webPreferences.plugins).toBe(true)
     expect(staged.visible).toBe(false)
+    expect(staged.webContents.loadedUrls[0]!.endsWith("#toolbar=0&view=FitH")).toBe(true)
     expect(win.children).toHaveLength(2)
     if (native.ok) expect(railPreviewStatus(native.previewId).ok).toBe(true)
     expect(await railPreviewPlan(target())).toEqual({ engine: "pdf", cached: true, slides: 3 })
@@ -1275,5 +1302,117 @@ describe("PPTX 高保真:计划、转换校验与缓存、暂存与认领", () =
     const { sender } = attach()
     expect(await ipcHandlers.get("rail-preview-plan")!({ sender }, { kind: "nope" })).toEqual({ engine: "native", reason: "invalid" })
     expect(await ipcHandlers.get("rail-preview-open-high-fidelity")!({ sender }, target(), { x: "bad" })).toEqual({ ok: false, code: "invalid" })
+  })
+})
+
+// #1926(DESIGN-v033-shell-layout-a11y §4.6):预览缩放只作用于已打开、已装载的原生视图。默认适合宽度;百分比按 ZOOM_STEPS。
+// html / xlsx 走页面缩放因子;docx 先让宿主页停掉自己的适配再走缩放因子;pptx 交给查看器自己的缩放(缩放因子保持 1);
+// pdf 的页面缩放因子不缩文档(S1 实测),改由内置阅读器自己的缩放接口执行,阅读位置由阅读器保留。
+describe("#1926 rail-preview-set-zoom", () => {
+  const outDir = path.join(import.meta.dir, "..", "..", "out", OFFICE_PREVIEW_OUT_DIR)
+  let madeAssets = false
+  beforeAll(() => {
+    if (fs.existsSync(path.join(outDir, "app.js"))) return
+    fs.mkdirSync(outDir, { recursive: true })
+    for (const name of Object.keys(OFFICE_PREVIEW_ASSETS)) fs.writeFileSync(path.join(outDir, name), `/*${name}*/`)
+    madeAssets = true
+  })
+  afterAll(() => {
+    if (madeAssets) fs.rmSync(outDir, { recursive: true, force: true })
+  })
+
+  const PDF_VIEWER = "chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/index.html"
+  const setZoom = async (previewId: unknown, zoom: unknown) =>
+    await ipcHandlers.get("rail-preview-set-zoom")!({ sender: new FakeSender() }, previewId, zoom)
+  function ready(name: string, content: string, kind: Parameters<typeof openRailPreview>[3]) {
+    registerRailPreviewIpcHandlers()
+    const { sender } = attach()
+    write(name, content)
+    const result = openRailPreview(sender as never, root, name, kind, BOUNDS)
+    if (!result.ok) throw new Error(`open failed: ${result.code}`)
+    const view = FakeWebContentsView.instances.at(-1)!
+    view.webContents.emit("did-finish-load")
+    return { view, previewId: result.previewId }
+  }
+
+  test("html:百分比写页面缩放因子,适合宽度回到 1", async () => {
+    const { view, previewId } = ready("a.html", "<html></html>", "html")
+    expect(await setZoom(previewId, { kind: "percent", value: 150 })).toEqual({ ok: true })
+    expect(await setZoom(previewId, { kind: "fit-width" })).toEqual({ ok: true })
+    expect(view.webContents.zoomFactors).toEqual([1.5, 1])
+  })
+
+  test("没有这个视图、视图已关、还在装载:{ ok:false },什么都不缩放", async () => {
+    registerRailPreviewIpcHandlers()
+    expect(await setZoom("rp_missing", { kind: "percent", value: 150 })).toEqual({ ok: false })
+    const { sender } = attach()
+    write("b.html", "<html></html>")
+    const loading = openRailPreview(sender as never, root, "b.html", "html", BOUNDS)
+    if (!loading.ok) throw new Error("open failed")
+    const view = FakeWebContentsView.instances.at(-1)!
+    expect(await setZoom(loading.previewId, { kind: "percent", value: 150 })).toEqual({ ok: false })
+    view.webContents.emit("did-finish-load")
+    closeRailPreview(loading.previewId)
+    expect(await setZoom(loading.previewId, { kind: "percent", value: 150 })).toEqual({ ok: false })
+    expect(view.webContents.zoomFactors).toEqual([])
+  })
+
+  test("参数校验:形状不对、百分比不在档位里、previewId 不是字符串 ⇒ { ok:false },不执行任何脚本", async () => {
+    const { view, previewId } = ready("c.docx", "PK", "office-docx")
+    const before = view.webContents.scripts.length
+    for (const zoom of [
+      null,
+      "fit-width",
+      { kind: "percent", value: 133 },
+      { kind: "percent", value: "100" },
+      { kind: "percent", value: "100);alert(1" },
+      { kind: "zoom", value: 100 },
+    ])
+      expect(await setZoom(previewId, zoom)).toEqual({ ok: false })
+    expect(await setZoom(42, { kind: "fit-width" })).toEqual({ ok: false })
+    expect(view.webContents.scripts.length).toBe(before)
+    expect(view.webContents.zoomFactors).toEqual([])
+  })
+
+  test("docx:宿主页先收模式(只拿到重新序列化的合法值),再写缩放因子;适合宽度时因子回到 1", async () => {
+    const { view, previewId } = ready("d.docx", "PK", "office-docx")
+    expect(await setZoom(previewId, { kind: "percent", value: 125, extra: "</script>" })).toEqual({ ok: true })
+    const sent = view.webContents.scripts.at(-1)![0]
+    expect(sent).toContain('{"kind":"percent","value":125}')
+    expect(sent).not.toContain("extra")
+    expect(await setZoom(previewId, { kind: "fit-width" })).toEqual({ ok: true })
+    expect(view.webContents.scripts.at(-1)![0]).toContain('{"kind":"fit-width"}')
+    expect(view.webContents.zoomFactors).toEqual([1.25, 1])
+  })
+
+  test("宿主页还没挂上缩放入口(仍在渲染):{ ok:false },缩放因子不动", async () => {
+    const { view, previewId } = ready("e.docx", "PK", "office-docx")
+    view.webContents.officeZoomAnswer = false
+    expect(await setZoom(previewId, { kind: "percent", value: 150 })).toEqual({ ok: false })
+    expect(view.webContents.zoomFactors).toEqual([])
+  })
+
+  test("pptx:缩放交给查看器(宿主页收到所选值),页面缩放因子保持 1;xlsx:宿主页收模式,缩放因子随百分比", async () => {
+    const pptx = ready("f.pptx", "PK", "office-pptx")
+    expect(await setZoom(pptx.previewId, { kind: "percent", value: 200 })).toEqual({ ok: true })
+    expect(pptx.view.webContents.scripts.at(-1)![0]).toContain('{"kind":"percent","value":200}')
+    expect(pptx.view.webContents.zoomFactors).toEqual([1])
+    const xlsx = ready("g.xlsx", "PK", "office-xlsx")
+    expect(await setZoom(xlsx.previewId, { kind: "percent", value: 150 })).toEqual({ ok: true })
+    expect(xlsx.view.webContents.zoomFactors).toEqual([1.5])
+  })
+
+  test("pdf:缩放经内置阅读器的扩展 frame 执行,不写页面缩放因子;阅读器没挂上或接口不在 ⇒ { ok:false }", async () => {
+    const { view, previewId } = ready("h.pdf", "%PDF-1.7", "pdf")
+    expect(await setZoom(previewId, { kind: "percent", value: 200 })).toEqual({ ok: false })
+    view.webContents.viewerFrame = new FakeFrame(PDF_VIEWER, true)
+    expect(await setZoom(previewId, { kind: "percent", value: 200 })).toEqual({ ok: true })
+    expect(await setZoom(previewId, { kind: "fit-width" })).toEqual({ ok: true })
+    expect(view.webContents.viewerFrame.scripts[0]).toContain('{"kind":"percent","value":200}')
+    expect(view.webContents.viewerFrame.scripts[1]).toContain('{"kind":"fit-width"}')
+    view.webContents.viewerFrame.answer = false
+    expect(await setZoom(previewId, { kind: "percent", value: 50 })).toEqual({ ok: false })
+    expect(view.webContents.zoomFactors).toEqual([])
+    expect(view.webContents.scripts.some(([code]) => code.includes("viewport"))).toBe(false)
   })
 })

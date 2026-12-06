@@ -477,7 +477,7 @@ describe("REQ-125 session workspace real Solid mount", () => {
     expect(rail().style.width).toBe("720px")
     window.dispatchEvent(pointer("pointerup", 200))
     await flush()
-    expect(JSON.parse(localStorage.getItem("codepuppy-session-rail-widths-v1")!)).toEqual({ review: 720 })
+    expect(localStorage.getItem("codepuppy-session-rail-width-v2")).toBe("720")
 
     // Keyboard shares the same ceiling: widening at the ceiling is a no-op.
     grip().dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true, cancelable: true }))
@@ -508,7 +508,7 @@ describe("REQ-125 session workspace real Solid mount", () => {
     await setWorkspace(760)
     expect(rail().style.width).toBe("320px")
     expect(grip().getAttribute("aria-valuemax")).toBe("320")
-    expect(JSON.parse(localStorage.getItem("codepuppy-session-rail-widths-v1")!)).toEqual({ review: 720 })
+    expect(localStorage.getItem("codepuppy-session-rail-width-v2")).toBe("720")
 
     // Widening restores what the user chose — the memory was never touched.
     await setWorkspace(1500)
@@ -516,7 +516,8 @@ describe("REQ-125 session workspace real Solid mount", () => {
     expect(grip().getAttribute("aria-valuemax")).toBe("1020")
   })
 
-  test("rail width is remembered per panel and restored on tab switch", async () => {
+  // #1926(DESIGN-v033-shell-layout-a11y §4.6 / R8):右栏只记一份宽度 —— 切页签不再 400 → 833 → 609 地跳。
+  test("one rail width is shared by every tab: switching tabs never changes it", async () => {
     const host = mount()
     await flush()
     const root = () => host.querySelector<HTMLElement>("[data-codepuppy-session-workspace]")!
@@ -532,21 +533,20 @@ describe("REQ-125 session workspace real Solid mount", () => {
     await flush()
     expect(rail().style.width).toBe("500px")
 
-    // Per-panel memory: the files panel keeps its own width.
+    // The files tab opens at the same width the user dragged in review.
     press(sessionTab(host, "files"))
     await flush()
-    expect(rail().style.width).toBe("400px")
+    expect(rail().style.width).toBe("500px")
 
-    // Keyboard resize on the separator, clamped at the floor.
+    // Keyboard resize on the separator changes the one width.
     grip().dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }))
     await flush()
-    expect(rail().style.width).toBe("384px")
-    expect(JSON.parse(localStorage.getItem("codepuppy-session-rail-widths-v1")!)).toEqual({ review: 500, files: 384 })
+    expect(rail().style.width).toBe("484px")
+    expect(localStorage.getItem("codepuppy-session-rail-width-v2")).toBe("484")
 
-    // Back to review: remembered width is restored.
     press(sessionTab(host, "review"))
     await flush()
-    expect(rail().style.width).toBe("500px")
+    expect(rail().style.width).toBe("484px")
   })
 
   test("arrow keys move between the resident tabs", async () => {

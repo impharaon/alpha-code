@@ -237,6 +237,21 @@ describe("Tabs 键盘契约(C21 AC2)", () => {
   })
 })
 
+describe("Tabs.fill(#1929)", () => {
+  test("fill 时页签根带 ui-tabs-root fill,页签面板是根的直接子元素;不传时没有 fill", async () => {
+    const item = (key: "a" | "b") => ({ value: key, label: key.toUpperCase(), content: () => `panel-${key}` })
+    mount(() => [
+      ds.Tabs({ label: "铺满", value: "a", onChange: () => {}, items: [item("a"), item("b")], fill: true, class: "extra" }),
+      ds.Tabs({ label: "不铺满", value: "a", onChange: () => {}, items: [item("a"), item("b")] }),
+    ])
+    await flush()
+    const [filled, plain] = [...host.querySelectorAll<HTMLElement>("[role='tablist']")].map((list) => list.parentElement!)
+    expect([...filled!.classList]).toEqual(expect.arrayContaining(["ui-tabs-root", "fill", "extra"]))
+    expect(filled!.querySelector(":scope > [role='tabpanel']")?.textContent).toBe("panel-a")
+    expect(plain!.classList.contains("fill")).toBe(false)
+  })
+})
+
 describe("SettingRow", () => {
   test("idle / saving / saved / error 四态在行尾就地呈现,失败只标这一行并给重试", () => {
     const [status, setStatus] = createSignal<"idle" | "saving" | "saved" | "error">("idle")

@@ -817,3 +817,86 @@ describe("native document: pushed load state, retry, missing content, PPTX swap"
     expect(harness.calls.overlayPlans).toEqual([])
   })
 })
+
+// #1926(DESIGN-v033-shell-layout-a11y §4.6):原生载体自带缩放条 —— 会话右栏与首页右栏经 NativeDocument 拥有同一条。
+// 默认适合宽度;「−」「+」按档位走(从适合宽度出发以 100% 为基准);「原始大小」= 100%;main 拒绝时留在原值。
+describe("#1926 native document zoom bar", () => {
+  const bar = (host: HTMLElement) => host.querySelector<HTMLElement>("[data-codepuppy-preview-zoom]")
+  const value = (host: HTMLElement) => bar(host)!.querySelector("[data-codepuppy-preview-zoom-value]")!.textContent
+  const byLabel = (host: HTMLElement, label: string) =>
+    [...bar(host)!.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.getAttribute("aria-label") === label || button.textContent === label)!
+
+  test("就绪后才出现;默认适合宽度;+/− 按档位走并交给 main;原始大小 = 100%;适合宽度切回", async () => {
+    const harness = runtime.createViewerHarness({ files: {}, overlayLoad: "loading" })
+    const host = mount(harness.View)
+    await flush()
+    harness.viewer().open("report.pdf")
+    await flushTimers()
+    expect(bar(host)).toBeNull()
+    harness.setOverlayLoad("rp_1", "ready")
+    harness.pushStatus("rp_1")
+    await flushTimers()
+
+    expect(bar(host)!.getAttribute("role")).toBe("toolbar")
+    expect(value(host)).toBe("适合宽度")
+    expect(byLabel(host, "适合宽度").getAttribute("aria-pressed")).toBe("true")
+
+    byLabel(host, "放大").click()
+    await flushTimers()
+    byLabel(host, "放大").click()
+    await flushTimers()
+    byLabel(host, "缩小").click()
+    await flushTimers()
+    expect(value(host)).toBe("110%")
+    expect(byLabel(host, "适合宽度").getAttribute("aria-pressed")).toBe("false")
+    byLabel(host, "原始大小").click()
+    await flushTimers()
+    expect(value(host)).toBe("100%")
+    expect(byLabel(host, "原始大小").getAttribute("aria-pressed")).toBe("true")
+    byLabel(host, "适合宽度").click()
+    await flushTimers()
+    expect(value(host)).toBe("适合宽度")
+    expect(harness.calls.overlayZoom).toEqual([
+      { previewId: "rp_1", zoom: { kind: "percent", value: 110 } },
+      { previewId: "rp_1", zoom: { kind: "percent", value: 125 } },
+      { previewId: "rp_1", zoom: { kind: "percent", value: 110 } },
+      { previewId: "rp_1", zoom: { kind: "percent", value: 100 } },
+      { previewId: "rp_1", zoom: { kind: "fit-width" } },
+    ])
+  })
+
+  test("走到最大(300%)/ 最小(50%)再按不再请求", async () => {
+    const harness = runtime.createViewerHarness({ files: {} })
+    const host = mount(harness.View)
+    await flush()
+    harness.viewer().open("report.pdf")
+    await flushTimers()
+    for (let i = 0; i < 9; i++) {
+      byLabel(host, "放大").click()
+      await flushTimers()
+    }
+    expect(value(host)).toBe("300%")
+    expect(harness.calls.overlayZoom.map((call) => (call.zoom.kind === "percent" ? call.zoom.value : 0))).toEqual([110, 125, 150, 175, 200, 250, 300])
+    byLabel(host, "原始大小").click()
+    await flushTimers()
+    for (let i = 0; i < 6; i++) {
+      byLabel(host, "缩小").click()
+      await flushTimers()
+    }
+    expect(value(host)).toBe("50%")
+    expect(harness.calls.overlayZoom.slice(8).map((call) => (call.zoom.kind === "percent" ? call.zoom.value : 0))).toEqual([90, 75, 67, 50])
+  })
+
+  test("main 拒绝(视图已关、宿主页还在渲染、取不到阅读位置)⇒ 缩放条留在原值", async () => {
+    const harness = runtime.createViewerHarness({ files: {}, zoomResult: { ok: false } })
+    const host = mount(harness.View)
+    await flush()
+    harness.viewer().open("report.pdf")
+    await flushTimers()
+    byLabel(host, "放大").click()
+    await flushTimers()
+    expect(harness.calls.overlayZoom).toEqual([{ previewId: "rp_1", zoom: { kind: "percent", value: 110 } }])
+    expect(value(host)).toBe("适合宽度")
+    expect(byLabel(host, "适合宽度").getAttribute("aria-pressed")).toBe("true")
+  })
+})

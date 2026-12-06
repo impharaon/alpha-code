@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { clampRailWidth, railMaxWidth, readRailWidths, rememberRailWidth } from "./rail-width"
+import { clampRailWidth, railMaxWidth, readRailWidth, rememberRailWidth } from "./rail-width"
 
 // REQ-140 anchors are the values owner approved in docs/design/2026-08-28-req140-rail-width
 // (floor 320, session column 480, ceiling = workspace − 480), written here as independent
@@ -55,27 +55,31 @@ describe("REQ-140 rail width contract", () => {
 
   test("a narrow window never rewrites the remembered width — the storage clamp has no ceiling", () => {
     const storage = memoryStorage()
-    rememberRailWidth("review", 900, storage)
-    expect(readRailWidths(storage)).toEqual({ review: 900 })
+    rememberRailWidth(900, storage)
+    expect(readRailWidth(storage)).toBe(900)
     // Displayed at a 760px workspace the rail shows 320; widening back to 1500 restores 900.
-    expect(clampRailWidth(readRailWidths(storage).review, 760)).toBe(320)
-    expect(clampRailWidth(readRailWidths(storage).review, 1500)).toBe(900)
+    expect(clampRailWidth(readRailWidth(storage), 760)).toBe(320)
+    expect(clampRailWidth(readRailWidth(storage), 1500)).toBe(900)
   })
 
-  test("round-trips per-panel widths and re-validates on read", () => {
-    const storage = memoryStorage()
-    rememberRailWidth("review", 520, storage)
-    rememberRailWidth("artifacts", 100, storage)
-    expect(readRailWidths(storage)).toEqual({ review: 520, artifacts: 320 })
+  // #1926(DESIGN-v033-shell-layout-a11y §4.6 / R8):右栏只记一份宽度,切页签不跳变;新键单值,旧的分面板键不读、不迁移。
+  test("one width for every tab under the v2 key; the retired per-panel key is never read", () => {
+    const storage = memoryStorage({ "codepuppy-session-rail-widths-v1": '{"review":520,"files":700}' })
+    expect(readRailWidth(storage)).toBeUndefined()
+    rememberRailWidth(100, storage)
+    expect(readRailWidth(storage)).toBe(320)
+    expect(storage.getItem("codepuppy-session-rail-width-v2")).toBe("320")
+    expect(storage.getItem("codepuppy-session-rail-widths-v1")).toBe('{"review":520,"files":700}')
+    rememberRailWidth(455.6, storage)
+    expect(readRailWidth(storage)).toBe(456)
   })
 
-  test("hostile or corrupt storage yields an empty map, never a throw", () => {
-    expect(readRailWidths(memoryStorage({ "codepuppy-session-rail-widths-v1": "not json" }))).toEqual({})
-    expect(readRailWidths(memoryStorage({ "codepuppy-session-rail-widths-v1": '["array"]' }))).toEqual({})
-    expect(
-      readRailWidths(memoryStorage({ "codepuppy-session-rail-widths-v1": '{"review":"wide","files":420}' })),
-    ).toEqual({ files: 420 })
-    expect(readRailWidths(null)).toEqual({})
+  test("hostile or corrupt storage reads as no remembered width, never a throw", () => {
+    expect(readRailWidth(memoryStorage({ "codepuppy-session-rail-width-v2": "not json" }))).toBeUndefined()
+    expect(readRailWidth(memoryStorage({ "codepuppy-session-rail-width-v2": '"wide"' }))).toBeUndefined()
+    expect(readRailWidth(memoryStorage({ "codepuppy-session-rail-width-v2": '{"review":420}' }))).toBeUndefined()
+    expect(readRailWidth(memoryStorage({ "codepuppy-session-rail-width-v2": "200" }))).toBe(320)
+    expect(readRailWidth(null)).toBeUndefined()
     const throwing = {
       getItem: () => {
         throw new Error("denied")
@@ -84,7 +88,7 @@ describe("REQ-140 rail width contract", () => {
         throw new Error("denied")
       },
     }
-    expect(readRailWidths(throwing)).toEqual({})
-    expect(() => rememberRailWidth("review", 400, throwing)).not.toThrow()
+    expect(readRailWidth(throwing)).toBeUndefined()
+    expect(() => rememberRailWidth(400, throwing)).not.toThrow()
   })
 })

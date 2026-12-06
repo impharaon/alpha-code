@@ -458,6 +458,15 @@ describe("右栏唯一预览", () => {
     expect([...host.querySelectorAll("[role='radio'], .ui-seg-item")].map((node) => text(node))).toEqual(["全部", "本次产出"])
   })
 
+  test("#1929 右栏页签铺满高度:页签根由设计系统的 Tabs.fill 撑开,面板是它的直接子元素(终端的 100% 高度有了确定的参照)", async () => {
+    const store = preview.createPreviewStore()
+    mount(() => preview.SessionRightRail({ store, terminal: () => "终端正文", files: { workspace: ws, sessionID: "s1", listDir: async () => [] } }))
+    await flush()
+    const tabsRoot = host.querySelector(".pv-rail-root > .ui-tabs-root")
+    expect(tabsRoot?.classList.contains("fill")).toBe(true)
+    expect(tabsRoot?.querySelector(":scope > [role='tabpanel']")).not.toBeNull()
+  })
+
   test("#1921 展开的富块快照里的链接,在同一个预览位置打开这个工作区的文件", async () => {
     const store = preview.createPreviewStore()
     mount(() => preview.SessionRightRail({ store, terminal: () => "终端正文", files: { workspace: ws, sessionID: "s1", listDir: async () => [] } }))

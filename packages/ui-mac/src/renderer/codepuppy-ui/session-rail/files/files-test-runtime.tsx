@@ -29,6 +29,7 @@ import type {
   RailPreviewOfficeOutcome,
   RailPreviewOpenResult,
   RailPreviewStatusChangedEvent,
+  RailPreviewZoom,
   WorkspaceFileChunkResult,
 } from "../../../../shared/file-viewer"
 import type { HighFidelityOpenResult, PptxPreviewPlan } from "../../../../shared/office-preview"
@@ -181,6 +182,8 @@ export interface ViewerHarnessCalls {
   /** #1964:PPTX 计划与高保真打开(按路径)。 */
   overlayPlans: string[]
   overlayHighFidelity: string[]
+  /** #1926:预览缩放请求(按视图)。 */
+  overlayZoom: Array<{ previewId: string; zoom: RailPreviewZoom }>
   /** 经生产放置源(stores/native-view)真正发往 main 协调器的每一份放置。 */
   placements: NativePlacement[]
 }
@@ -199,6 +202,8 @@ export function createViewerHarness(options: {
   highFidelityResult?: HighFidelityOpenResult
   /** true = 高保真打开挂起,由 releaseHighFidelity() 放行(测转换在途时的版式失败)。 */
   gateHighFidelity?: boolean
+  /** #1926:main 对缩放请求的回答(缺省 ok)。 */
+  zoomResult?: { ok: boolean }
 }) {
   const calls: ViewerHarnessCalls = {
     openRead: [],
@@ -212,6 +217,7 @@ export function createViewerHarness(options: {
     overlayClaims: [],
     overlayPlans: [],
     overlayHighFidelity: [],
+    overlayZoom: [],
     placements: [],
   }
   // 放置源走生产 store → services → window.api.nativeView.place;这里只截住朝 main 去的那条边。
@@ -305,6 +311,10 @@ export function createViewerHarness(options: {
     plan: (path) => {
       calls.overlayPlans.push(path)
       return Promise.resolve(options.pptxPlan ?? { engine: "native", reason: "runtime-not-ready" })
+    },
+    setZoom: (previewId, zoom) => {
+      calls.overlayZoom.push({ previewId, zoom })
+      return Promise.resolve(options.zoomResult ?? { ok: true })
     },
     openHighFidelity: (path) => {
       calls.overlayHighFidelity.push(path)

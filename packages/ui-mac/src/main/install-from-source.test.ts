@@ -63,9 +63,11 @@ async function sourceHarness(temporary: string) {
   const root = layoutPaths(temporary).engine
   const activation: string[] = []
   const reloads: string[] = []
+  /** The scope each content reload was requested for (DESIGN-v033-core-reliability §4.4: the package's own scope). */
+  const reloadScopes: unknown[] = []
   const install = createSourceInstaller({ sources, userDataPath: temporary,
     catalogInstall: async () => ({ ok: false, code: "unknown-id", detail: "no catalog entries in this controlled search" }),
-    activateMcp: async (id) => { activation.push(id) }, reloadSkills: (id) => { reloads.push(id) },
+    activateMcp: async (id) => { activation.push(id) }, reloadSkills: (...args: unknown[]) => { reloads.push(args[0] as string); reloadScopes.push(args[1]) },
   })
   const candidate = async (query: string, source = "claude-marketplace") => (await sources.searchSources(query)).candidates.find((row) => row.source === source)!.id
   const request = (candidateId: string, requestId = "request_a2_01") => ({ requestId, source: { kind: "candidate" as const, candidateId }, effect: { kind: "all-projects" as const }, via: "chat" as const })
@@ -74,7 +76,7 @@ async function sourceHarness(temporary: string) {
     await new Promise<void>(resolve => setImmediate(resolve))
     return result
   }
-  return { install: installAndApply, installContent: install, sources, root, temporary, activation, reloads, candidate, request, fetched }
+  return { install: installAndApply, installContent: install, sources, root, temporary, activation, reloads, reloadScopes, candidate, request, fetched }
 }
 
 test("whole plugin skills retain sibling directories and root resources", () => installerHarness(async h => {
@@ -233,7 +235,8 @@ test("E3 remote definition publication retains its project-only scope", () => in
   mkdirSync(project)
   expect(await h.install({ ...h.request(await h.candidate("context7")), effect: { kind: "project", directory: project } })).toMatchObject({ ok: true })
   expect(readMcpLeafStrict("context7-de6dee1ccd")).toEqual({ ok: true, value: undefined })
-  expect(readMcpLeafStrict("context7-de6dee1ccd", join(project, ".codepuppy/codepuppy.jsonc"))).toMatchObject({ ok: true, value: { type: "remote", url: "https://mcp.context7.com/mcp?client=claude-code-plugin" } })
+  // DESIGN-v033-core-reliability §4.5 / R29(#1919):项目文件里的托管包 MCP 只有中和形态,连接只由托管收敛打开。
+  expect(readMcpLeafStrict("context7-de6dee1ccd", join(project, ".codepuppy/codepuppy.jsonc"))).toMatchObject({ ok: true, value: { type: "remote", url: "http://127.0.0.1:1/codepuppy-mcp-disabled", disabled: true } })
   expect(packageEngineDocument(h.temporary, "global").mcp).toBeUndefined()
 
 }))
@@ -423,7 +426,8 @@ test("D3 completed real source search admits an own package despite unrelated ca
   const state = readPackageLedgerStateV1(h.root)
   expect(state.ok && state.records.every((record) => record.origin === "created" && record.desiredState === "enabled")).toBe(true)
   expect(state.ok && state.packageGraphs).toHaveLength(1)
-  expect(h.reloads).toEqual(["mine:own-report"])
+  // DESIGN-v033-core-reliability §4.4: a newly installed skill reaches the engine through the hot skill paths; nothing reloads.
+  expect(h.reloads).toEqual([])
   const second = await h.install({ ...h.request("unused", "create_second"), source: { kind: "created", draft: ownDraft(search.searchId, "another-report") } })
   expect(second).toMatchObject({ ok: true, packageId: "mine:another-report" })
   const after = readPackageLedgerStateV1(h.root)
@@ -583,7 +587,8 @@ test("R14 A6 an unresolved environment URL preserves installed content until run
  expect(readMcpLeafStrict(installed.installed[0]!.hostName)).toMatchObject({ok:true,value:{url:"${WHOLE_URL}"}})
 }))
 
-for(const kind of ["agent","command"] as const)test("R14 A7 catalog "+kind+" schedules a non-force content reload",()=>installerHarness(async h=>{
+// DESIGN-v033-core-reliability §4.4 (#1919): package agents and commands hot-load from the explicit layer; their install requests no reload.
+for(const kind of ["agent","command"] as const)test("R14 A7 catalog "+kind+" installs without a content reload",()=>installerHarness(async h=>{
  const {mixedBundleFixture}=await import("../../test-component/package-mixed-bundle.fixture")
  const {installCatalogFromSource}=await import("./install-from-source")
  const {resolveVerifiedPackageV1}=await import("./package-installability")
@@ -602,7 +607,7 @@ for(const kind of ["agent","command"] as const)test("R14 A7 catalog "+kind+" sch
  expect(result).toMatchObject({ok:true})
  expect(reloads).toEqual([])
  await new Promise<void>(resolve=>setImmediate(resolve))
- expect(reloads).toEqual([envelope.id])
+ expect(reloads).toEqual([])
 }))
 
 
@@ -997,7 +1002,8 @@ test("a custom MCP never inherits a source package's validation privilege", () =
   expect(readMcpLeafStrict(name)).toMatchObject({ ok: true, value: { url: "https://mcp.context7.com/mcp?client=claude-code-plugin" } })
 }))
 
-test("catalog cloud content requests its startup refresh after installation has returned", () => installerHarness(async h => {
+// DESIGN-v033-core-reliability §4.4 (#1919): a cloud entry's Location rebuild comes from the ledger commit's delta, never from an unconditional content reload.
+test("catalog cloud content requests no content reload of its own", () => installerHarness(async h => {
   const { createSourceInstaller, installCatalogFromSource } = await import("./install-from-source")
   const { resolveVerifiedPackageV1 } = await import("./package-installability")
   const cloud = catalogFixture().usable.find(item => item.manifest.id === "package:cloud-image")!.manifest
@@ -1010,7 +1016,7 @@ test("catalog cloud content requests its startup refresh after installation has 
   expect(await installer({ requestId: "cloud_deferred_refresh", source: { kind: "catalog", catalogId: cloud.id }, effect: { kind: "all-projects" }, via: "hub" })).toMatchObject({ ok: true })
   expect(reloads).toEqual([])
   await new Promise<void>(resolve => setImmediate(resolve))
-  expect(reloads).toEqual([cloud.id])
+  expect(reloads).toEqual([])
 }))
 
 /** DESIGN-local-plugin-install §4.16: the locator runs under the real fence renderers; rules come from the same planners. */
@@ -1088,6 +1094,43 @@ test("command marketplace source installs the printed plugin in place", () => in
   expect(existsSync(join(h.root, "ext-store", graph.pluginLink!.storeKey))).toBe(false)
   expect(listTree(printed)).toEqual(original)
   expect(readFileSync(join(printed, script), "utf8")).toBe("#!/bin/sh\necho changed in place\n")
+}))
+
+// DESIGN-v033-core-reliability §4.4 (#1919 R1): a linked package's skills are read in place, so reinstalling it unchanged (same manifest) is the
+// one source install whose skill content can change without a ledger delta. Only that reinstall requests a content reload, for the package's own scope.
+test("only an unchanged reinstall of a linked package with skills requests a content reload, scoped to the package", () => installerHarness(async h => {
+  await commandSourceFence(h)
+  const printed = realpathSync.native(mkdtempSync(join(h.temporary, "relink-output-")))
+  cpSync(join(fixtureRoot, "standard", "claude-plugin-dev"), printed, { recursive: true })
+  const market = join(h.temporary, "market")
+  commandMarketplace(market, `printf '%s\\n' '${printed}'`)
+  const choose = async () => {
+    const prepared = await h.sources.prepareCapture(await h.sources.captureFolder(market))
+    if (prepared.kind !== "marketplace") throw Error("expected marketplace entries")
+    return prepared.entries.find(entry => entry.displayName === "xcode")!.id
+  }
+  const project = realpathSync.native(mkdtempSync(join(h.temporary, "relink-project-")))
+  const inProject = (request: ReturnType<typeof h.request>) => ({ ...request, effect: { kind: "project" as const, directory: project } })
+  const first = await h.install(h.request(await choose(), "relink_first"))
+  if (!first.ok) throw Error(first.detail)
+  expect(first.installed.some(entry => entry.kind === "skill")).toBe(true)
+  expect(h.reloads).toEqual([])
+  // A file the skill uses is edited where it is linked; the manifest stays the same, so only the reinstall can tell the engine to reread it.
+  writeFileSync(join(printed, "skills/hook-development/scripts/hook-linter.sh"), "#!/bin/sh\necho edited in place\n")
+  expect(await h.install(h.request(await choose(), "relink_again"))).toMatchObject({ ok: true, packageId: first.packageId, alreadyInstalled: true })
+  expect(h.reloads).toEqual([first.packageId])
+  expect(h.reloadScopes).toEqual(["global"])
+  expect(await h.install(inProject(h.request(await choose(), "relink_project_first")))).toMatchObject({ ok: true, packageId: first.packageId })
+  expect(h.reloads).toEqual([first.packageId])
+  expect(await h.install(inProject(h.request(await choose(), "relink_project_again")))).toMatchObject({ ok: true, alreadyInstalled: true })
+  expect(h.reloads).toEqual([first.packageId, first.packageId])
+  expect(h.reloadScopes).toEqual(["global", { project }])
+  // An edited skill declaration changes the manifest: the ledger commit's own delta rebuilds the Location, so no content reload is added.
+  const skill = join(printed, "skills/hook-development/SKILL.md")
+  writeFileSync(skill, readFileSync(skill, "utf8").replace("description:", "description: Updated in place."))
+  const updated = await h.install(h.request(await choose(), "relink_update"))
+  expect(updated.ok && updated.alreadyInstalled).toBeFalsy()
+  expect(h.reloads).toEqual([first.packageId, first.packageId])
 }))
 
 test("a removed printed directory is named as missing while its linked package stays installed", () => installerHarness(async h => {
@@ -1190,7 +1233,8 @@ test("real xcode command failure names the command and its error while the marke
   expect(installed.ok && installed.installed.map(entry => entry.sourceName)).toEqual(["frontend-design"])
 }))
 
-test("a command/agent-only plugin reloads so its commands and agents appear without a restart (I-05)", () => installerHarness(async h => {
+// DESIGN-v033-core-reliability §4.4 (#1919): its commands and agents hot-load (config.updated observers / the runtime snapshot watch); no reload.
+test("a command/agent-only plugin installs without a content reload (I-05)", () => installerHarness(async h => {
   const capture = await captureStandardFixture("claude:feature-dev")
   const converted = await convertPluginTree(capture, pluginSourceIdentity(capture.source))
   expect(converted.package.entries.some(entry => entry.kind === "skill")).toBe(false)
@@ -1198,7 +1242,7 @@ test("a command/agent-only plugin reloads so its commands and agents appear with
   const outcome = await h.install(h.request("real_feature_dev"))
   if (!outcome.ok) throw Error(outcome.detail)
   expect(outcome.installed.map(entry => entry.kind).sort()).toEqual(["agent", "agent", "agent", "command"])
-  expect(h.reloads).toEqual([outcome.packageId])
+  expect(h.reloads).toEqual([])
 }))
 
 test("declarative OpenCode content installs; native code requires S17's prepared binding", () => installerHarness(async h => {

@@ -23,7 +23,7 @@ test("同一个 bundle 以两个不同的 URL 求值两次 ⇒ 两个模块记�
   expect(first.processState()).toBe(second.processState())
   expect(listeners).toHaveLength(1)
   for (const listener of listeners)
-    listener({ data: buildReloadRequest({ generation: 7, scope: "global", items: [{ id: "skill:writer", scope: "global" }], reason: "installed skill writer" }) })
+    listener({ data: buildReloadRequest({ origin: "ledger-commit", generation: 7, scope: "global", items: [{ id: "skill:writer", scope: "global" }], reason: "installed skill writer" }) })
   await first.processState().reloads.settled()
   // 没有登记任何 Location ⇒ 直接 reloaded(下一次加载读新状态);关键是**只报一次**。
   expect(reports()).toEqual([{ type: "codepuppy.reload.report", generation: 7, scope: "global", outcome: "reloaded", directories: [] }])

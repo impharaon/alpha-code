@@ -977,7 +977,6 @@ export const dict = {
   "codepuppy.ext.packageSomeEnabled": "{{count}} 个已启用",
   "codepuppy.ext.packageFromCatalog": "来自官方目录",
   "codepuppy.ext.packageRemoving": "移除中…",
-  "codepuppy.ext.packageRemovedPendingReload": "已移除，但应用尚未加载这次改动。请重启 Code Puppy。",
   "codepuppy.ext.componentOwnedByPackage": "此技能属于扩展包「{{pack}}」，需要随整个包一起移除。",
   "codepuppy.ext.removeWholePackage": "移除整个扩展包",
   "codepuppy.ext.verifyPending": "待核实",

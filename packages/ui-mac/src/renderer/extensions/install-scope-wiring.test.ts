@@ -141,7 +141,8 @@ describe("REQ-136 wiring: only catalog MCP may submit Current project", () => {
     // REQ-234 `#1529`:renderer 不再 dispose 任何实例 —— 重载只经 `ext-reload-request` 交给 ext 调度器;
     // 项目 MCP 装完由 main 安装体请求**只重载该项目目录**,这里只重读该项目的收据与三档状态。
     expect(hook).not.toContain(".dispose(")
-    expect(hook).toContain("extIpc.reloadRequest({ scope, items, reason")
+    // DESIGN-v033-core-reliability §4.4(#1919):每个请求带来源,force 只随用户「立即重载」。
+    expect(hook).toContain('extIpc.reloadRequest(force ? { origin: "user-reload-now", scope, items, reason, force: true } : { origin: "ledger-commit", scope, items, reason })')
     expect(hook).toContain('loadInstalls(target.target.scope === "project" ? target.target.projectDir : undefined)')
     expect(hook).toContain('if (event.type === "server.instance.disposed") {')
     const onAdd = source.slice(source.indexOf("const onAdd = async"), source.indexOf("const closePackageAuthz ="))
@@ -167,7 +168,8 @@ describe("REQ-136 wiring: only catalog MCP may submit Current project", () => {
     )
     const uninstall = functionSlice(hook, "uninstall", "setInstallState")
     expect(uninstall).toContain('receipt.scope === "project"')
-    expect(uninstall).toContain("requestReload({ directory: selectedProjectDir! }")
+    // DESIGN-v033-core-reliability §4.4(#1919):项目 MCP 由 main 托管收敛就地移除,渲染进程不再补发重载(行为见 hub-three-pages.cases.ts)。
+    expect(uninstall).not.toContain("requestReload(")
     // I-11:全局 MCP 的运行时移除归 main 的 convergeManagedMcp;项目分支照旧在前、渲染进程不再按名断开全局连接器。
     expect(uninstall).not.toContain("client?.mcp.disconnect")
     expect(source).toContain('res.reason === "reload-pending"')

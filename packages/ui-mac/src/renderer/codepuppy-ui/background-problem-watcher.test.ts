@@ -13,6 +13,7 @@ import { pathToFileURL } from "node:url"
 import { build } from "vite"
 import type * as Runtime from "./toast-lifetime-test-runtime"
 import { dict as zh } from "../i18n/zh"
+import { serverInfoFor } from "../../../test-component/server-info.fixture"
 
 const runtimeDirectory = mkdtempSync(join(tmpdir(), "codepuppy-connector-watcher-"))
 await build({
@@ -72,7 +73,7 @@ function engine(initial: Record<string, unknown>) {
     return new Response("{}", { status: 404 })
   }
   return {
-    server: () => ({ baseUrl: "http://127.0.0.1:4096", fetch: fetch as typeof globalThis.fetch }),
+    server: ((info) => () => info)(serverInfoFor({ baseUrl: "http://127.0.0.1:4096", fetch: fetch as typeof globalThis.fetch })),
     statusReads,
     auths,
     set(next: Record<string, unknown>) {

@@ -17,6 +17,9 @@
 //     token-duplicate    tokens.css 同一个规则块里重复声明同一令牌,或值为空
 //   文件:
 //     test-runtime-file  生产 renderer 里的 *-test-runtime.*
+//   引擎连接(ADR-056 决定 2,DESIGN-v033-core-reliability §4.3):
+//     engine-client-owner  调用 createEngineClient / streamEngineEvents 的地方不是它们唯一的属主
+//                          (stores/engine-server.tsx 构造客户端、stores/engine-sync.tsx 订事件流);全部区域零容忍
 //
 // 怎么判:design-system/ 与 stores|services|features|shell/ 五个新目录零容忍(design-system 内部可以用原生元素
 // 实现组件,但不得用原生 title、不得写颜色字面量、不得向上导入);renderer 其余存量路径按
@@ -44,6 +47,7 @@ export const RULES = [
   "import-direction",
   "dynamic-import",
   "test-runtime-file",
+  "engine-client-owner",
 ] as const
 export type Rule = (typeof RULES)[number]
 export type Violation = { path: string; rule: Rule; line: number; detail: string }
@@ -66,6 +70,13 @@ const POLICY: Record<Rule, Record<Zone, "forbid" | "ratchet" | "allow">> = {
   "import-direction": { "design-system": "forbid", strict: "forbid", legacy: "allow" },
   "dynamic-import": { "design-system": "forbid", strict: "forbid", legacy: "allow" },
   "test-runtime-file": { "design-system": "forbid", strict: "forbid", legacy: "ratchet" },
+  "engine-client-owner": { "design-system": "forbid", strict: "forbid", legacy: "forbid" },
+}
+
+/** 每服务器一个原生客户端、一条事件流:这两个函数在渲染端生产代码里各只有一个调用点(只减不增)。 */
+const ENGINE_CONNECTION_OWNERS: Record<string, string> = {
+  createEngineClient: `${RENDERER}/stores/engine-server.tsx`,
+  streamEngineEvents: `${RENDERER}/stores/engine-sync.tsx`,
 }
 
 export function zoneOf(path: string): Zone {
@@ -287,6 +298,11 @@ export function checkTsx(path: string, source: string): { violations: Violation[
     }
     if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
       imports.push({ specifier: stringValue(node.arguments[0]), line: line(node) })
+    }
+    if (ts.isCallExpression(node)) {
+      const callee = ts.isIdentifier(node.expression) ? node.expression.text : ts.isPropertyAccessExpression(node.expression) ? node.expression.name.text : undefined
+      const owner = callee !== undefined && Object.hasOwn(ENGINE_CONNECTION_OWNERS, callee) ? ENGINE_CONNECTION_OWNERS[callee] : undefined
+      if (owner !== undefined && owner !== path) violations.push({ path, rule: "engine-client-owner", line: line(node), detail: `${callee}() 只由 ${owner.slice(RENDERER.length + 1)} 调用` })
     }
     ts.forEachChild(node, visit)
   }

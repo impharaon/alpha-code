@@ -34,12 +34,14 @@ export const MESSAGE_PAGE = 200
 const startsTurn = (message: SessionMessageInfo) =>
   message.type === "user" || message.type === "shell" || (message.type === "synthetic" && !!message.description?.trim())
 
-export async function recentMessages(api: EngineApi, sessionID: string, options: { limit?: number; cursor?: string; through?: string }) {
+/** `signal`:调用方(事件流的投影)中止时一并中止这些读(DESIGN-v033-core-reliability §4.1)。 */
+export async function recentMessages(api: EngineApi, sessionID: string, options: { limit?: number; cursor?: string; through?: string; signal?: AbortSignal }) {
+  const read = options.signal ? { signal: options.signal } : undefined
   if (options.limit === undefined && options.cursor === undefined && options.through === undefined) {
     const all: SessionMessageInfo[] = []
     let cursor: string | undefined
     for (;;) {
-      const page = await api.message.list({ sessionID, limit: MESSAGE_PAGE, ...(cursor ? { cursor } : { order: "asc" }) })
+      const page = await api.message.list({ sessionID, limit: MESSAGE_PAGE, ...(cursor ? { cursor } : { order: "asc" }) }, read)
       all.push(...page.data)
       if (page.data.length < MESSAGE_PAGE || !page.cursor.next) break
       cursor = page.cursor.next
@@ -47,7 +49,7 @@ export async function recentMessages(api: EngineApi, sessionID: string, options:
     return { context: all, ids: new Set(all.map((message) => message.id)), next: undefined }
   }
   const limit = options.limit ?? MESSAGE_PAGE
-  const first = await api.message.list({ sessionID, limit, ...(options.cursor ? { cursor: options.cursor } : { order: "desc" }) })
+  const first = await api.message.list({ sessionID, limit, ...(options.cursor ? { cursor: options.cursor } : { order: "desc" }) }, read)
   const page = [...first.data]
   const ids = new Set(page.map((message) => message.id))
   const next = first.data.length >= limit && first.cursor.next ? first.cursor.next : undefined
@@ -59,7 +61,7 @@ export async function recentMessages(api: EngineApi, sessionID: string, options:
     return !!oldest && !startsTurn(oldest) && !older.some(startsTurn)
   }
   while (cursor && first.data.length >= limit && needsContext()) {
-    const more = await api.message.list({ sessionID, limit: MESSAGE_PAGE, cursor })
+    const more = await api.message.list({ sessionID, limit: MESSAGE_PAGE, cursor }, read)
     older.push(...more.data)
     if (options.through) for (const message of more.data) ids.add(message.id)
     if (more.data.length < MESSAGE_PAGE || !more.cursor.next) break
@@ -73,10 +75,10 @@ export function createSessionDirectories(api: EngineApi) {
   const known = new Map<string, string>()
   return {
     remember: (sessionID: string, directory: string) => void known.set(sessionID, directory),
-    async of(sessionID: string) {
+    async of(sessionID: string, signal?: AbortSignal) {
       const hit = known.get(sessionID)
       if (hit) return hit
-      const session = await api.session.get({ sessionID })
+      const session = await api.session.get({ sessionID }, signal ? { signal } : undefined)
       known.set(sessionID, session.location.directory)
       return session.location.directory
     },
@@ -90,10 +92,10 @@ export function toProject(project: { id: string; canonical: string; vcs?: string
 }
 
 /** `#1669`:Code Puppy 自己的目录不算项目;默认对话目录有了对话才算。 */
-export async function isListedProject(api: EngineApi, project: { id: string; canonical: string }, internal: EngineInternalDirectories) {
+export async function isListedProject(api: EngineApi, project: { id: string; canonical: string }, internal: EngineInternalDirectories, signal?: AbortSignal) {
   if (internal.scratch.includes(project.canonical)) return false
   if (!internal.defaultWorkspace.includes(project.canonical)) return true
-  const roots = await api.session.list({ project: project.id as never, parentID: null, archived: false, limit: 1 })
+  const roots = await api.session.list({ project: project.id as never, parentID: null, archived: false, limit: 1 }, signal ? { signal } : undefined)
   return roots.data.length > 0
 }
 

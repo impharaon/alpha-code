@@ -67,6 +67,7 @@ let statusesByDirectory: Record<string, StatusMap> | undefined
 /** 每个 MCP 一个 OAuth 集成(id = `mcp-<名>`),生产按 `metadata.source === "mcp"` 与名字认回。 */
 const integrationName = (id: string) => decodeURIComponent(id).replace(/^mcp-/, "")
 const { fakeEngine } = await import("./fake-engine.fixture")
+const { serverInfoFor } = await import("./server-info.fixture")
 const engine = fakeEngine([
   ["GET", /^\/api\/mcp$/, (call) => {
     const directory = call.query.get("location[directory]") ?? undefined
@@ -191,7 +192,7 @@ function mount() {
   const dispose = render(
     () =>
       createComponent(ExtensionHub, {
-        server: () => ({ baseUrl: "http://127.0.0.1:4096", fetch: engine.fetch }),
+        server: ((info) => () => info)(serverInfoFor({ baseUrl: "http://127.0.0.1:4096", fetch: engine.fetch })),
         open: () => true,
         onClose: () => {},
       }),

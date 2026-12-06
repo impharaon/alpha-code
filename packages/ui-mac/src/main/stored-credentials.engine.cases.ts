@@ -1,5 +1,5 @@
 import { closePackagesStore } from "./packages-store/service"
-import { packageStoreFixture, seedInstalledPackage } from "../../test-component/package-store-fixture"
+import { packageStoreFixture } from "../../test-component/package-store-fixture"
 import { layoutPaths } from "./user-data-layout"
 import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
 import { readCredentialTable, credentialLayout, secretFilePath } from "./codepuppy-secret-files"
@@ -21,7 +21,7 @@ import { codepuppyEngine, scriptedModel, type Running } from "../../test-compone
 import { mainCredentialTable } from "../../test-component/credential-table"
 import { writeMcpSecretVersioned } from "./codepuppy-mcp-secrets"
 import { writeEngineConfigForFork } from "./engine-explicit-config"
-import { answerCredentialsMessage, createCredentialRequester, CREDENTIALS_PULL_TIMEOUT_MS, type CredentialsMessage } from "./sidecar-credentials"
+import { answerCredentialsMessage, createCredentialRecovery, createCredentialRequester, CREDENTIALS_PULL_TIMEOUT_MS, type CredentialsMessage } from "./sidecar-credentials"
 
 const sandbox = engineSandbox()
 const model = scriptedModel()
@@ -40,7 +40,8 @@ afterAll(async () => {
 
 /** 生产凭据通道,两侧之间一条可以扣回复的进程内端口。`hold()` 扣住下一条带 id 的回复;`drop()` 让下一条请求石沉大海(main 卡住)。 */
 function channel() {
-  const respawns: string[] = []
+  /** DESIGN-v033-core-reliability §4.6:main 的恢复(推当前整表、等回执,再请求 credential-recovery 重载)每次请求的那次重载记在这里。 */
+  const recoveries: string[] = []
   const log: string[] = []
   let holdNext = false
   let dropNext = false
@@ -55,6 +56,16 @@ function channel() {
       held.push(deliver)
     } else queueMicrotask(deliver)
   }
+  const table = () => {
+    const read = mainCredentialTable()
+    return Object.fromEntries(Object.entries(read).map(([file, entry]) => [file, file in overlay ? { ...entry, value: overlay[file]! } : entry]))
+  }
+  // 生产的恢复;这条进程内端口上整表推送即发布(sidecar 侧 publishAcknowledged 的效果),所以发布完就算收到回执。
+  const recovery = createCredentialRecovery({
+    push: async () => publishCodePuppyCredentials(table()),
+    requestReload: (reason) => void recoveries.push(reason),
+    log: (line) => void log.push(line),
+  })
   const requester = createCredentialRequester(
     (message) =>
       queueMicrotask(() => {
@@ -65,11 +76,7 @@ function channel() {
             return
           }
         }
-        const table = () => {
-          const read = mainCredentialTable()
-          return Object.fromEntries(Object.entries(read).map(([file, entry]) => [file, file in overlay ? { ...entry, value: overlay[file]! } : entry]))
-        }
-        answerCredentialsMessage(message, { table, post: toSidecar, respawn: () => void respawns.push("credential-change"), log: (line) => void log.push(line) })
+        answerCredentialsMessage(message, { table, post: toSidecar, recover: (reason) => recovery.recover(reason), log: (line) => void log.push(line) })
       }),
     (line) => void log.push(line),
   )
@@ -81,7 +88,7 @@ function channel() {
     pending: () => held.length,
     overlay: (values: Record<string, string>) => void (overlay = values),
     close: (reason: string) => requester.close(reason),
-    respawns,
+    recoveries,
     requests,
     log,
   }
@@ -105,14 +112,20 @@ async function machine(name: string) {
     environment: { TOKEN: ref, CODEPUPPY_ENV_DUMP: dump, CODEPUPPY_ENV_DUMP_VARS: "TOKEN" },
   })
   const firstRef = token("v-0000aaaa", "FAKE-CRED-alpha-1")
-  const host = codepuppyEngine({ sandbox, name, modelBaseURL: model.baseURL, mcp: { alpha: leaf(firstRef) } })
+  // DESIGN-v033-core-reliability §4.5 / R29:托管包连接器在显式文件里只是中和条目,只由 main 的托管收敛启动,它的 {file:} 在 main 里解析,
+  // 不经引擎的装载前拉取。这里证明的是拉取那道闸本身(C-a),所以 alpha 是用户自己 config.jsonc 里的本地连接器:引擎经显式文件读它,
+  // {file:} 只能由装载前拉取从表里代入。
+  const userConfig = layoutPaths(userData).config
+  const configure = (ref: string) => fs.writeFileSync(userConfig, JSON.stringify({ mcp: { servers: { alpha: leaf(ref) } } }))
+  configure(firstRef)
+  const host = codepuppyEngine({ sandbox, name, modelBaseURL: model.baseURL })
   expect(host.userData).toBe(userData)
-  /** Main commits the managed connector revision, then projects the explicit image before the next Location loads. */
+  /** The user's config names a new token revision; main re-projects the explicit image before the next Location loads. */
   const commit = async (ref: string) => {
-    await seedInstalledPackage({ id: "mcp:alpha", kind: "mcp", name: "alpha", leaf: leaf(ref) }, userData)
+    configure(ref)
     writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialLayout({ userDataPath: (codepuppyBootstrap()).paths.userData }).tables), normalizeEngineConfigDocument)
   }
-  let running = await host.start()
+  const running = await host.start()
   engines.push(running)
   let locations = 0
   /** 新开一个 Location(新目录)并等 alpha 连上;返回 alpha 在这个 Location 里拿到的 TOKEN。 */
@@ -141,13 +154,7 @@ async function machine(name: string) {
     }
     return { status, token: seen }
   }
-  const restart = async () => {
-    await running.close()
-    running = await host.start()
-    engines.push(running)
-    return running
-  }
-  return { host, userData, token, commit, load, restart, running: () => running }
+  return { host, userData, token, commit, load, running: () => running }
 }
 
 test("AC-02 / E4 / E6:连接器的令牌经装载前拉取从内存表来;运行中换版本、删掉之后的下一次装载拿到盘上当前值;表里的值与盘上不同 ⇒ 引擎用表里的", async () => {
@@ -172,7 +179,7 @@ test("AC-02 / E4 / E6:连接器的令牌经装载前拉取从内存表来;运行
   // 删掉这个版本的令牌(卸载 / 换号清理)⇒ 下一次装载里它不在表里
   fs.rmSync(path.dirname(file), { recursive: true })
   expect((await m.load()).token).toBe("")
-  expect(wire.respawns).toEqual([])
+  expect(wire.recoveries).toEqual([])
 }, 120_000)
 
 test("AC-05 / E11:一次装载的拉取回复被扣住,其间提交新版本,另一个 Location 的装载拿到新值;扣住的那份迟到之后不发布", async () => {
@@ -200,7 +207,7 @@ test("AC-05 / E11:一次装载的拉取回复被扣住,其间提交新版本,另
   expect((await m.load()).token).toBe("FAKE-CRED-alpha-3-from-table")
 }, 120_000)
 
-test(`AC-05 / E12:main ${CREDENTIALS_PULL_TIMEOUT_MS / 1000} 秒不回复 ⇒ 这次装载不用旧表(盘上新值,不是表里旧值)、引擎发 credentials.unavailable、main 请求 credential-change;重启后的新一代拿到当前值;端口关闭同样不用旧表`, async () => {
+test(`AC-05 / E12:main ${CREDENTIALS_PULL_TIMEOUT_MS / 1000} 秒不回复 ⇒ 这次装载不用旧表(盘上新值,不是表里旧值)、引擎发 credentials.unavailable、main 推当前整表并请求一次 credential-recovery 重载(不重启引擎);同一台引擎接下来的装载拿到当前值;端口关闭同样不用旧表`, async () => {
   const m = await machine("stored-timeout")
   const wire = channel()
   wire.install()
@@ -214,17 +221,16 @@ test(`AC-05 / E12:main ${CREDENTIALS_PULL_TIMEOUT_MS / 1000} 秒不回复 ⇒ �
   expect(Date.now() - started).toBeGreaterThanOrEqual(CREDENTIALS_PULL_TIMEOUT_MS - 100)
   expect(timedOut.token).not.toBe("FAKE-CRED-alpha-1") // never the published table
   expect(timedOut.token).toBe("FAKE-CRED-alpha-rewritten") // slice ② interim: the engine's own read (C1 makes it empty)
-  for (let i = 0; i < 100 && wire.respawns.length === 0; i++) await Bun.sleep(20)
-  expect(wire.respawns).toEqual(["credential-change"])
-  // the restart main requests: a new generation, whose start carries the current table and whose loads pull again
-  const engine = await m.restart()
-  wire.install()
-  expect((await m.load(engine)).token).toBe("FAKE-CRED-alpha-rewritten")
+  for (let i = 0; i < 100 && wire.recoveries.length === 0; i++) await Bun.sleep(20)
+  // DESIGN-v033-core-reliability §4.6: recovery instead of a restart — the current table is published, then one non-forced reload
+  expect(wire.recoveries).toEqual(["pull-timeout"])
+  // the same engine, no restart: its next load carries the current value
+  expect((await m.load()).token).toBe("FAKE-CRED-alpha-rewritten")
 
   // port closed while a pull is in flight ⇒ the same: no old table
   fs.writeFileSync(first, "FAKE-CRED-alpha-after-close")
   wire.hold()
-  const closing = m.load(engine)
+  const closing = m.load()
   for (let i = 0; i < 250 && wire.pending() === 0; i++) await Bun.sleep(20)
   expect(wire.pending()).toBe(1)
   wire.close("sidecar stopping")
@@ -245,7 +251,7 @@ test("实现期修订 1:存放点里一项读不出(mode 000)⇒ 引擎照常起
     expect(await m.load()).toEqual({ status: "connected", token: "FAKE-CRED-alpha-1" })
     const { mainCredentialTable: table } = await import("../../test-component/credential-table")
     expect(table()[lockedFile]).toBeUndefined()
-    expect(wire.respawns).toEqual([])
+    expect(wire.recoveries).toEqual([])
   } finally {
     fs.chmodSync(lockedFile, 0o600)
   }

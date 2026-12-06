@@ -195,6 +195,7 @@ const { SessionComposerDock } = await import(
 // 生产是 preload 桥背后被围栏的 sidecar)。
 const { setSandboxStateForTests } = await import("../src/renderer/codepuppy-ui/sandbox-state")
 const { resetWorkspaceWritableForTests } = await import("../src/renderer/codepuppy-ui/workspace-writable")
+const { resetWindowWorkspaceForTests } = await import("../src/renderer/stores/window-workspace")
 const { resetSessionSlashOrigins, sessionSlashOriginsFor } = await import(
   "../src/renderer/codepuppy-ui/session-workspace/session-slash-origin"
 )
@@ -482,6 +483,8 @@ beforeEach(() => {
   promoteCalls.splice(0)
   setSandboxStateForTests(undefined)
   resetWorkspaceWritableForTests()
+  // DESIGN-v033-core-reliability §4.2(#1920):首页 chip 的显式选择住在窗口级 store,跨挂载存活;每条用例是一个新窗口。
+  resetWindowWorkspaceForTests()
   document.body.replaceChildren()
 })
 

@@ -145,13 +145,29 @@ export type ReloadReportMessage = {
   /** failed:失败原因;waiting:在等什么(「2 session(s) busy」/「status of <dir> unknown」)。 */
   error?: string
 }
+/** DESIGN-v033-core-reliability §4.4:谁要的这次重载。只有 user-reload-now 可以带 force。 */
+export const RELOAD_ORIGINS = [
+  "user-reload-now",
+  "ledger-commit",
+  "native-source",
+  "skill-content",
+  "model-catalog",
+  "connector-workspace",
+  "credential-recovery",
+  "host-code",
+] as const
+export type ReloadOrigin = (typeof RELOAD_ORIGINS)[number]
+export function isReloadOrigin(value: unknown): value is ReloadOrigin {
+  return typeof value === "string" && (RELOAD_ORIGINS as readonly string[]).includes(value)
+}
 export type ReloadRequestMessage = {
   type: "codepuppy.reload.request"
   generation: number
+  origin: ReloadOrigin
   scope: ReloadScope
   items: ReloadItem[]
   reason: string
-  /** 用户显式「现在重载」:只跳过「等空闲」这一条,不跳过状态查不到(§2.6)。 */
+  /** 用户显式「现在重载」(origin user-reload-now):只跳过「等空闲」这一条,不跳过状态查不到(§2.6)。 */
   force?: true
 }
 export type HubViewReplyMessage =
@@ -324,7 +340,7 @@ export function parseReloadScope(value: unknown): ReloadScope | undefined {
   return { directory: value.directory }
 }
 
-function parseReloadItems(value: unknown): ReloadItem[] | undefined {
+export function parseReloadItems(value: unknown): ReloadItem[] | undefined {
   if (!Array.isArray(value) || value.length > 256) return
   const items: ReloadItem[] = []
   for (const item of value) {
@@ -463,11 +479,13 @@ export function parseReloadRequest(value: unknown): ReloadRequestMessage | undef
   if (!isRecord(value) || value.type !== "codepuppy.reload.request") return
   const scope = parseReloadScope(value.scope)
   const items = parseReloadItems(value.items)
-  if (!isId(value.generation) || !scope || !items || !isText(value.reason)) return
+  if (!isId(value.generation) || !scope || !items || !isText(value.reason) || !isReloadOrigin(value.origin)) return
   if (value.force !== undefined && value.force !== true) return
+  if (value.force === true && value.origin !== "user-reload-now") return
   return {
     type: "codepuppy.reload.request",
     generation: value.generation,
+    origin: value.origin,
     scope,
     items,
     reason: value.reason,
@@ -477,6 +495,7 @@ export function parseReloadRequest(value: unknown): ReloadRequestMessage | undef
 
 export function buildReloadRequest(input: {
   generation: number
+  origin: ReloadOrigin
   scope: ReloadScope
   items: ReloadItem[]
   reason: string
@@ -485,6 +504,7 @@ export function buildReloadRequest(input: {
   return {
     type: "codepuppy.reload.request",
     generation: input.generation,
+    origin: input.origin,
     scope: input.scope === "global" ? "global" : { directory: input.scope.directory },
     items: input.items.map((item) => ({ id: item.id, scope: item.scope })),
     reason: input.reason,

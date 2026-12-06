@@ -633,6 +633,10 @@ export async function registerPackageInvocations(
   }
   const changed = () => {
     void revoke().catch((cause) => input.log("runtime-failed: package invocation cancellation: " + String(cause)))
+    // DESIGN-v033-core-reliability §4.4 / R29(#1919):项目包的 agent / command 不写全局显式文件;快照前进时这一 Location
+    // 经引擎既有的热加载重读它们,不重建 Location、不重启引擎。
+    void context.agent.reload().catch((cause) => input.log("runtime-failed: package agent reload: " + String(cause)))
+    void context.command.reload().catch((cause) => input.log("runtime-failed: package command reload: " + String(cause)))
   }
   const stopSnapshot = watchRuntimeSnapshot(input.root, changed, input.log)
   return {

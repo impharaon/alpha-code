@@ -19,7 +19,7 @@ export function bindConnectorWorkspace(input: { identity: Pick<LaunchIdentity, "
     if (!explicit(global.value)) return { kind: "location" }
     const written = writeWorkspace(mcpPluginTargetPath(), server, { ...global.value, cwd: input.folder })
     if (!written.ok) return { kind: "failed", detail: written.reason }
-    reload({ scope: "global", items: [{ id: `mcp:${server}`, scope: "global" }], reason: `connector ${server} working directory changed` })
+    reload({ origin: "connector-workspace", scope: "global", items: [{ id: `mcp:${server}`, scope: "global" }], reason: `connector ${server} working directory changed` })
     return { kind: "cwd" }
   }
   const project = projectDirectoryIdentity(input.identity.directory)
@@ -34,7 +34,7 @@ export function bindConnectorWorkspace(input: { identity: Pick<LaunchIdentity, "
     return written.ok ? { kind: "cwd" as const } : { kind: "failed" as const, detail: written.reason }
   })
   if (!result.ok) return { kind: "failed", detail: result.reason }
-  if (result.value.kind === "cwd") reload({ scope: { directory: project.directory }, items: [{ id: `mcp:${server}`, scope: "project" }], reason: `connector ${server} working directory changed` })
+  if (result.value.kind === "cwd") reload({ origin: "connector-workspace", scope: { directory: project.directory }, items: [{ id: `mcp:${server}`, scope: "project" }], reason: `connector ${server} working directory changed` })
   return result.value
 }
 

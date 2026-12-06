@@ -87,6 +87,7 @@ const calls = {
   packageState: [] as Array<{ packageId: string; state: string }>,
   packageSecrets: [] as Array<{ packageId: string; secrets: Record<string, string> }>,
   packageRemove: [] as string[],
+  reloadRequest: [] as unknown[],
   auth: [] as string[],
   links: [] as string[],
 }
@@ -98,6 +99,7 @@ const agentInfo = (id: string, mode: "primary" | "subagent", description?: strin
   id, name: id, mode, hidden: false, request: { settings: {} }, permissions: [], ...(description ? { description } : {}),
 })
 const { fakeEngine } = await import("./fake-engine.fixture")
+const { serverInfoFor } = await import("./server-info.fixture")
 const engine = fakeEngine([
   ["GET", /^\/api\/mcp$/, () => Response.json({ data: Object.entries(mcpStates).map(([name, status]) => ({ name, status })) })],
   ["GET", /^\/api\/agent$/, () => Response.json({ data: [agentInfo("build", "primary"), agentInfo("docs-writer", "subagent", "写文档:报告、规范、设计说明。")] })],
@@ -182,7 +184,7 @@ Object.defineProperty(window, "api", {
         return { ok: false as const, canceled: true, detail: "canceled" }
       },
       hubView: async () => ({ directory: "/", rows: hubRows, warnings: hubWarnings }),
-      reloadRequest: async () => ({ ok: true as const, generation: 1 }),
+      reloadRequest: async (input: unknown) => { calls.reloadRequest.push(input); return { ok: true as const, generation: 1 } },
       onSourcesSearchProgress: () => () => {},
       onHubViewChanged: (listener: () => void) => { hubListeners.add(listener); return () => { hubListeners.delete(listener) } },
       builtinRead: async () => ({
@@ -333,7 +335,7 @@ function mount(section: "connectors" | "skills" | "agents" = "connectors") {
   document.body.append(root)
   disposals.push(
     render(
-      () => createComponent(ExtensionHub, { server: () => ({ baseUrl: "http://127.0.0.1:4096", fetch: engine.fetch, auth: windowAuth }), open: () => true, onClose: () => {} }),
+      () => createComponent(ExtensionHub, { server: ((info) => () => info)(serverInfoFor({ baseUrl: "http://127.0.0.1:4096", fetch: engine.fetch, auth: windowAuth })), open: () => true, onClose: () => {} }),
       root,
     ),
   )
@@ -361,7 +363,7 @@ function reset() {
   leaveApplying = false
   calls.importSkillFolder = 0
   nativeMain = undefined
-  for (const list of [calls.filePicker, calls.installCatalog, calls.setInstallState, calls.uninstall, calls.builtinApply, calls.installPackage, calls.packageState, calls.packageSecrets, calls.packageRemove, calls.auth, calls.links]) list.length = 0
+  for (const list of [calls.filePicker, calls.installCatalog, calls.setInstallState, calls.uninstall, calls.builtinApply, calls.installPackage, calls.packageState, calls.packageSecrets, calls.packageRemove, calls.reloadRequest, calls.auth, calls.links]) list.length = 0
 }
 afterAll(async () => {
   reset()
@@ -533,6 +535,9 @@ test("AC5 每页顶部「已安装」一组,已装行的「…」含停用 / 移
   await openMenu(q("[data-more]", row))
   click(q("[data-menu-item='remove']"))
   await waitFor(() => expect(calls.uninstall).toEqual([expect.objectContaining({ type: "skill", name: "conventional-commits" })]))
+  // DESIGN-v033-core-reliability §4.4(#1919):停用与移除之后由 main 按账本差集决定要不要重载,渲染进程一次也不请求。
+  await flush()
+  expect(calls.reloadRequest).toEqual([])
   // 已装的不再在「推荐」里重复出现;出厂内置技能不在「推荐」里。
   expect(html(q("[data-entry='skill:conventional-commits']"))).toBeNull()
   expect(html(q("[data-entry='skill:skill-creator']"))).toBeNull()
@@ -1007,6 +1012,9 @@ test("package management uses the existing permission editor and removes once wi
   finishRemoval()
   await waitFor(() => expect(calls.packageRemove).toEqual([entry.id]))
   await waitFor(() => expect(q('[data-installed-package]')).toBeNull())
+  // DESIGN-v033-core-reliability §4.4(#1919):整包移除后的收敛由 main 在账本提交时发起,渲染进程不补发重载。
+  await flush()
+  expect(calls.reloadRequest).toEqual([])
   expect(q('[data-installed-row="mcp:supabase"]')).toBeNull()
   expect(q('[data-installed-row="skill:supabase"]')).toBeNull()
   expect(document.body.textContent).not.toContain(entry.id)
@@ -1094,7 +1102,7 @@ test("package management navigation survives a closed hub and a later reopen", a
   root.className = "a-ui"
   document.body.append(root)
   disposals.push(render(() => createComponent(ExtensionHub, {
-    server: () => ({ baseUrl: "http://127.0.0.1:4096", fetch: engine.fetch, auth: windowAuth }),
+    server: ((info) => () => info)(serverInfoFor({ baseUrl: "http://127.0.0.1:4096", fetch: engine.fetch, auth: windowAuth })),
     open: extHubOpen,
     onClose: () => setExtHubOpen(false),
   }), root))

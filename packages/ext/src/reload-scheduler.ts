@@ -25,6 +25,10 @@
 //     下一次事件;连败 3 次停止自动重试(仍报最后一条 failed)。绝不降级成「可用」。
 //   · 一直忙(> 5 分钟):只记一行日志,继续等 —— 不打断(约束 4);用户要立刻生效走 force。
 //
+// 凭据恢复(DESIGN-v033-core-reliability §4.6):origin credential-recovery 的请求在没有已就绪(ready)的 Location 时不报完成 ——
+// 冷启动首个 Location 的配置装载早于它的登记,已经用空表装完了;记作待办,第一个 ready 到来再按上面的规则重载一次。
+// 活动查询未知时不靠事件叫醒(可能永远不来):有界自己重试,连续 MAX_FAILURES 次仍未知 ⇒ 报 failed 并给具名原因。
+//
 // 实例登记:每个 Location 的 ext `setup` 登记 { directory, token };**只因该 setup 返回的 Cleanup 注销**,且只注销
 // 自己那一份(重建时新 setup 与旧 Cleanup 的先后不定)。登记接口缺口:引擎没有「暂停会话准入」,两次查空闲与重载之间
 // 仍可能有新回合被准入(基线 §2.6 登记在案,本模块不假装覆盖)。
@@ -32,7 +36,7 @@
 // 报给 main 的 `error` 文本会原样出现在定制中心(只进 title),所以只写给人看的短句,不放异常原文与内部细节;
 // 细节进本进程日志。
 
-import type { ReloadOutcome, ReloadScope } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
+import type { ReloadOrigin, ReloadOutcome, ReloadScope } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
 import type { EngineFetch } from "../../ui-mac/src/main/in-process-engine"
 
 /** 进程内调用的结果:非 2xx 记 `error.status`;2xx 时 `data` 是响应体(204 为 null)。 */
@@ -61,6 +65,8 @@ export function inProcessEngineRequest(engineFetch: EngineFetch, directory: stri
 export type ReloadRequestInput = {
   /** main 的代际;进程内请求没有。 */
   generation?: number
+  /** main 的请求来源;进程内请求没有。 */
+  origin?: ReloadOrigin
   scope: ReloadScope
   reason: string
   force?: boolean
@@ -72,6 +78,8 @@ export type ReloadScheduler = {
   /** token = 登记方自己的身份;同目录重建后,旧 Cleanup 迟到的注销不得注销新的那一份。 */
   register(directory: string, token: object): void
   unregister(directory: string, token: object): void
+  /** 该 Location 的 setup 走完了(与 hubBridge.locationReady 同处调用)。 */
+  ready(directory: string, token: object): void
   request(input: ReloadRequestInput): void
   /** 一轮执行结束了(`session.execution.succeeded` / `failed` / `interrupted`)或别的值得重判的时刻。 */
   poke(): void
@@ -79,7 +87,7 @@ export type ReloadScheduler = {
   settled(): Promise<void>
 }
 
-type Queued = { generation?: number; scope: ReloadScope; reason: string; force: boolean; since: number }
+type Queued = { generation?: number; origin?: ReloadOrigin; scope: ReloadScope; reason: string; force: boolean; since: number }
 
 const STATUS_TIMEOUT_MS = 3_000
 /** After a failed reload, when the scheduler judges again by itself (a busy engine still waits for its session events). */
@@ -87,6 +95,7 @@ const RETRY_DELAY_MS = 1_000
 const MAX_FAILURES = 3
 const LONG_WAIT_MS = 5 * 60 * 1000
 const UNAVAILABLE = "engine status unavailable — restart the app if this persists"
+const UNAVAILABLE_GAVE_UP = `engine status unavailable ${MAX_FAILURES} times — use reload now or restart the app`
 
 export function createReloadScheduler(deps: {
   /** 进程内引擎;sidecar 在 `start()` 的 Transform 里同步发布,ext 只在 setup 之后取(I1 第 3 条)。 */
@@ -102,8 +111,11 @@ export function createReloadScheduler(deps: {
   const retryDelayMs = deps.retryDelayMs ?? RETRY_DELAY_MS
   const now = deps.now ?? Date.now
   const instances = new Map<string, object>()
+  const readyInstances = new Map<string, object>()
   let queue: Queued[] = []
   let failures = 0
+  let unknowns = 0
+  let heldLogged = false
   let running: Promise<void> | undefined
   let again = false
   const lastWaiting = new Map<number, string>()
@@ -160,14 +172,22 @@ export function createReloadScheduler(deps: {
   }
 
   async function runOnce(): Promise<void> {
+    // 凭据恢复:还没有就绪的 Location ⇒ 留在队列里、不报,第一个 ready 再判。
+    const held = readyInstances.size === 0 ? queue.filter((item) => item.origin === "credential-recovery") : []
+    if (held.length > 0 && !heldLogged) {
+      heldLogged = true
+      deps.log(`[@codepuppy/ext] reload: credential recovery waits for the first ready Location`)
+    }
+    if (held.length === 0) heldLogged = false
+    const candidates = queue.filter((item) => !held.includes(item))
     // 目录没加载 ⇒ 下一次加载读到新状态,直接结束(不为一个不存在的实例去重建全部 Location)。
-    const unloaded = queue.filter((item) => item.scope !== "global" && !instances.has(item.scope.directory))
+    const unloaded = candidates.filter((item) => item.scope !== "global" && !instances.has(item.scope.directory))
     for (const item of unloaded)
       deps.log(`[@codepuppy/ext] reload: nothing loaded for ${item.scope === "global" ? "any directory" : item.scope.directory} — the next load reads the new state (${item.reason})`)
     reportAll(unloaded, "reloaded", [])
     settle(unloaded)
-    if (queue.length === 0) return
-    const members = [...queue]
+    const members = queue.filter((item) => !held.includes(item))
+    if (members.length === 0) return
     const directories = [...instances.keys()]
     const reasons = [...new Set(members.map((member) => member.reason))].join("; ")
     if (directories.length === 0) {
@@ -188,9 +208,19 @@ export function createReloadScheduler(deps: {
       const seen = await busy(call)
       if (seen === "unknown") {
         deps.error(`[@codepuppy/ext] reload: zero reload — engine session activity unknown${force ? " (force does not override this)" : ""}`)
+        unknowns += 1
+        if (unknowns >= MAX_FAILURES) {
+          unknowns = 0
+          deps.error(`[@codepuppy/ext] reload: engine session activity unknown ${MAX_FAILURES}x — giving up (${reasons})`)
+          reportAll(members, "failed", directories, UNAVAILABLE_GAVE_UP)
+          settle(members)
+          return
+        }
         reportAll(members, "waiting", directories, UNAVAILABLE)
+        retryLater()
         return
       }
+      unknowns = 0
       if (!force && seen > 0) {
         const first = members[0]!
         if (now() - first.since > LONG_WAIT_MS && longWaitLogged !== first) {
@@ -246,17 +276,25 @@ export function createReloadScheduler(deps: {
 
   return {
     register(directory, token) {
-      // 不在这里重判:登记发生在该 Location 自己的 setup 里,此刻它还没加载完。
+      // 不在这里重判:登记发生在该 Location 自己的 setup 里,此刻它还没加载完(同目录重建的新一份也还没就绪)。
       instances.set(directory, token)
+      if (readyInstances.get(directory) !== token) readyInstances.delete(directory)
     },
     unregister(directory, token) {
       if (instances.get(directory) === token) instances.delete(directory)
+      if (readyInstances.get(directory) === token) readyInstances.delete(directory)
+    },
+    ready(directory, token) {
+      if (instances.get(directory) !== token) return
+      readyInstances.set(directory, token)
+      if (queue.length > 0) tick()
     },
     request(input) {
       // main 在 sidecar ready 时会重发全部在途代际:同一 generation 只排一次(幂等)。
       if (input.generation !== undefined && queue.some((item) => item.generation === input.generation)) return tick()
       queue.push({
         ...(input.generation !== undefined ? { generation: input.generation } : {}),
+        ...(input.origin !== undefined ? { origin: input.origin } : {}),
         scope: input.scope === "global" ? "global" : { directory: input.scope.directory },
         reason: input.reason,
         force: input.force === true,

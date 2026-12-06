@@ -130,6 +130,13 @@ export const probeSetups = () => ((globalThis as Record<string, unknown>)[PROBE_
 /** 假 main 收到的每一条消息(按到达顺序),判「安装请求到没到 main」用。 */
 export const fakeMainReceived: Array<{ type: string }> = []
 
+/**
+ * DESIGN-v033-core-reliability §4.4 / R29:托管包 MCP 在显式热层里只是中和条目,生产里只有 main 的托管收敛启动它们 —— 引擎接上时与
+ * 每个 Location 就绪(ext 发 `codepuppy.package.location.ready`)时各一次(ext-ipc 的 applyPackageMcp,不等结果)。假 main 照做:
+ * 在跑的每台宿主登记一个监听,收到 Location 就绪就对它自己装的那几个连接器收敛。
+ */
+const locationReadyListeners = new Set<() => void>()
+
 /** 定制中心安装要问 main 要目录视图:main 由一个假 parentPort 扮演(ext 在装载时取它,同 packages/ext/src/plugin-host.test.ts)。 */
 function fakeMainPort() {
   const holder = process as unknown as { parentPort?: unknown }
@@ -140,6 +147,7 @@ function fakeMainPort() {
     postMessage: (message: { type: string; id: number; directory?: string }) =>
       queueMicrotask(async () => {
         fakeMainReceived.push(message)
+        if (message.type === "codepuppy.package.location.ready") for (const listener of locationReadyListeners) listener()
         const reply =
           message.type === "codepuppy.hub.view.request"
             ? buildHubViewReply(message.id, { view: { directory: message.directory ?? "", rows: [row as never], warnings: [] } })
@@ -208,9 +216,12 @@ export type HostOptions = {
   egressProxy?: string
   directModelProxyBaseURL?: string
   routeRef?: `{file:${string}}`
-  /** 用户在 Code Puppy 里加的本地 MCP(codepuppy.jsonc 里的 `probe`,引擎经显式文件读它),每次 tools/call 记进这个文件。 */
+  /**
+   * 用户在 Code Puppy 里加的本地 MCP `probe`,每次 tools/call 记进这个文件。与 `mcp` 一样装成托管包(用户自己加的连接器在生产里就是包),
+   * 显式文件里是中和条目,由假 main 的托管收敛启动(见 locationReadyListeners)。
+   */
   mcpCallLog?: string
-  /** codepuppy.jsonc 里另加的 MCP 服务器(名字 → 定义);注入在 codepuppyEngine() 里就合并用户文件,所以要在这里给。 */
+  /** 另加的托管包 MCP(名字 → 定义),同上。 */
   mcp?: Record<string, unknown>
   /** 项目目录里的文件(相对路径 → 内容),例如 `opencode.json`。 */
   projectFiles?: Record<string, string>
@@ -357,11 +368,11 @@ export function codepuppyEngine(options: HostOptions) {
   for (const [file, body] of Object.entries(options.projectFiles ?? {})) fs.writeFileSync(path.join(slot.projectDirectory, file), body)
 
   let installedMcp = false
+  const definitions = { ...(options.mcpCallLog ? { probe: { type: "local" as const, command: [process.execPath, MCP_FIXTURE], environment: { CODEPUPPY_MCP_CALL_LOG: options.mcpCallLog } } } : {}), ...options.mcp }
   const start = async (): Promise<Running> => {
     if (!installedMcp && (options.mcpCallLog || options.mcp)) {
       try { packagesStore(userData) }
       catch { await closePackagesStore(); packageStoreFixture(userData); mcpLedgerRoots.add(userData) }
-      const definitions = { ...(options.mcpCallLog ? { probe: { type: "local" as const, command: [process.execPath, MCP_FIXTURE], environment: { CODEPUPPY_MCP_CALL_LOG: options.mcpCallLog } } } : {}), ...options.mcp }
       for (const [name, leaf] of Object.entries(definitions)) {
         if (installedPackages(userData).some(pkg => pkg.entries.some(item => item.entry.kind === "mcp" && item.hostName === name))) continue
         await seedInstalledPackage({ id: "mcp:" + name, kind: "mcp", name, leaf }, userData)
@@ -415,12 +426,35 @@ export function codepuppyEngine(options: HostOptions) {
     const ready = async () => (!withExt || (await status("codepuppy.ext")) === "active") && (await status("test.engine-probe")) === "active"
     for (let i = 0; i < 200 && !(await ready()); i++) await Bun.sleep(50)
     if (withExt && (await status("codepuppy.ext")) !== "active") throw new Error("the real ext is not active in the embedded engine")
+    // 见 locationReadyListeners:引擎接上时与之后每个 Location 就绪时,收敛本台装的连接器,不等结果(生产 main 也不等)。进程里同一时刻只有
+    // 一份包账本;它不是本台的(多台宿主的用例换过账本)就不收敛 —— main 只收敛自己的账本。
+    let onLocationReady: (() => void) | undefined
+    const managed = Object.keys(definitions)
+    if (managed.length) {
+      const { createManagedMcpConvergence } = await import("../src/main/package-mcp-activation")
+      const converge = createManagedMcpConvergence({
+        root: () => globalRoot,
+        awaitServer: async () => ({ url: engine.url, username: "opencode", password }),
+        directory: () => slot.projectDirectory,
+        userDataPath: () => userData,
+        credentialsPublished: async () => {},
+      })
+      onLocationReady = () => {
+        try { packagesStore(userData) } catch { return }
+        void converge(managed).catch(() => undefined)
+      }
+      locationReadyListeners.add(onLocationReady)
+      onLocationReady()
+    }
     return {
       send,
       fetch: (request) => fetch!(request),
       url: engine.url,
       authorization: engineAuthorization(password),
-      close: () => engine.close(),
+      close: () => {
+        if (onLocationReady) locationReadyListeners.delete(onLocationReady)
+        return engine.close()
+      },
     }
   }
   return { start, reinject, slot, projectDirectory: slot.projectDirectory, userData, injection, explicit, content }

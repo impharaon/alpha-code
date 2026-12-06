@@ -201,9 +201,10 @@ test.each(["deleted workspace", "moved SQLite", "decryption failure"])(
   },
 )
 // SPEC-engine-config-fence BR-03(片 ② 单元 A 审查 Major):每次 spawn 先清掉上一代的运行期目录,再由恢复建这一代的新目录并把新的
-// {file:} 引用写进 codepuppy.jsonc。fork 那一刻 main 写的显式文件必须是按恢复之后的 codepuppy.jsonc 合成的 —— 引用指向这一代的文件、
-// 文件在;按恢复之前合成则引用的是刚被清掉的上一代文件(引擎把缺失的 {file:} 当空串,官方数据库连接器带着空 DSN 起来)。
-test("the explicit engine config at fork is composed after the official connector restore: its DSN reference is this generation's file and it exists", async () => {
+// {file:} 引用写进 codepuppy.jsonc;恢复之后派生的定义引用这一代的文件、文件在。
+// DESIGN-v033-core-reliability §4.5 / R29(#1919):fork 那一刻 main 写的显式文件对托管包 MCP 只有中和形态、不带任何 DSN 引用 ——
+// 连接只由托管收敛按恢复之后的定义打开,显式文件里不可能残留上一代被清掉的引用。
+test("the explicit engine config at fork carries only the neutral form of the official connector; the restored definition references this generation's file", async () => {
   const database = join(home, "fixture.db")
   new Database(database).close()
   await seed("dbhub-readonly", `sqlite://${database}`)
@@ -212,13 +213,15 @@ test("the explicit engine config at fork is composed after the official connecto
   const previous = refOf(JSON.stringify(projection()))
   expect(previous).toBeDefined()
   await first.listener.stop()
-  let atFork: { ref?: string; exists?: boolean; jsonc?: string } = {}
+  let atFork: { ref?: string; neutral?: boolean; exists?: boolean; jsonc?: string } = {}
   const result = await spawn(new Child(), () => {
-    const ref = refOf(readFileSync(join(home, "userData", "state/engine", "user-last-good.jsonc"), "utf8"))
-    atFork = { ref, exists: ref !== undefined && existsSync(ref), jsonc: refOf(JSON.stringify(projection())) }
+    const explicit = readFileSync(join(home, "userData", "state/engine", "user-last-good.jsonc"), "utf8")
+    const jsonc = refOf(JSON.stringify(projection()))
+    atFork = { ref: refOf(explicit), neutral: explicit.includes("http://127.0.0.1:1/codepuppy-mcp-disabled"), exists: jsonc !== undefined && existsSync(jsonc), jsonc }
   })
   expect(atFork.jsonc).not.toBe(previous)
-  expect(atFork.ref).toBe(atFork.jsonc)
+  expect(atFork.ref).toBeUndefined()
+  expect(atFork.neutral).toBe(true)
   expect(atFork.exists).toBe(true)
   await result.listener.stop()
 })

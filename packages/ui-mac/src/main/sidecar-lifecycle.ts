@@ -16,7 +16,7 @@ export const SIDECAR_RESPAWN_TRIGGERS = [
   "identity-change",
   "provider-change",
   "byok-change",
-  "connector-change",
+  "host-code",
   "credential-change",
   // 用户在恢复面 / 输入框状态行点「重启引擎」(§2.6:renderer 只发意图,引擎停摆走 retry-engine)。
   "retry-engine",
@@ -99,50 +99,38 @@ export function armRespawnGenerationTerminal(opts: {
   )
 }
 
+/** DESIGN-v033-core-reliability §4.6:请求时观察到的、最近一次已开始读取环境与凭据的 fork 的代。 */
+export type SidecarRespawnRequest = { trigger: SidecarRespawnTrigger; observedGeneration: number }
+
 // 单飞 + 一轮排队。排队期间再来的请求并进同一次 follow-up:它在跑的那一刻读取当刻的 env 与凭据文件,
 // 所以一次 fork 覆盖排队期间所有变化;时间线记第一个排队的原因(都是白名单内的具名原因)。
-export function createSidecarRespawnQueue(run: (trigger: SidecarRespawnTrigger) => Promise<boolean>) {
+// DESIGN-v033-core-reliability §4.6:请求观察到的代早于「最近一次已开始的 fork」⇒ 那次 fork 已重读全部环境与凭据,丢弃;
+// 合并时保留观察到的最新代(同代保留先到的原因)。
+export function createSidecarRespawnQueue(run: (trigger: SidecarRespawnTrigger) => Promise<boolean>, latestForkStarted: () => number) {
   let active: Promise<boolean> | null = null
-  let queued: SidecarRespawnTrigger | null = null
+  let queued: SidecarRespawnRequest | null = null
+  let last: Promise<boolean> = Promise.resolve(true)
+  const covered = (request: SidecarRespawnRequest) => request.observedGeneration < latestForkStarted()
 
-  const drain = async (trigger: SidecarRespawnTrigger): Promise<boolean> => {
-    const healthy = await run(trigger)
+  const drain = async (request: SidecarRespawnRequest): Promise<boolean> => {
+    const healthy = await run(request.trigger)
     const next = queued
     queued = null
-    if (!next) return healthy
+    if (!next || covered(next)) return healthy
     return drain(next)
   }
 
-  return (trigger: SidecarRespawnTrigger): Promise<boolean> => {
+  return (request: SidecarRespawnRequest): Promise<boolean> => {
     if (active) {
-      queued = queued ?? trigger
+      if (!queued || request.observedGeneration > queued.observedGeneration) queued = request
       return active
     }
-    active = drain(trigger).finally(() => {
+    if (covered(request)) return last
+    active = drain(request).finally(() => {
       active = null
     })
+    last = active
     return active
-  }
-}
-
-/**
- * SPEC-stored-credentials-fence §4.2(② 审查第 1 条):引擎拉取凭据表超时 / 主进程读不出表时请求的 credential-change 重启。boot 那一代的请求可能
- * 早于 main 的重启队列建好 —— 记下,队列建好(attach)时补发一次(同 index.ts 的 pendingAuthRespawn);之后的请求直接转给队列。
- */
-export function createDeferredRespawn() {
-  let target: ((trigger: SidecarRespawnTrigger) => unknown) | undefined
-  let pending: SidecarRespawnTrigger | undefined
-  return {
-    request(trigger: SidecarRespawnTrigger): void {
-      if (target) void target(trigger)
-      else pending ??= trigger
-    },
-    attach(queue: (trigger: SidecarRespawnTrigger) => unknown): void {
-      target = queue
-      const replay = pending
-      pending = undefined
-      if (replay) void queue(replay)
-    },
   }
 }
 

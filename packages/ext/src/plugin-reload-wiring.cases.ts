@@ -58,7 +58,7 @@ it.live("main 的重载请求 ⇒ 等全部会话空闲 ⇒ 恰好一次 locatio
     yield* Effect.scoped(
       Effect.gen(function* () {
         yield* activate(CodePuppyExt)
-        deliver(buildReloadRequest({ generation: 7, scope: "global", items: [{ id: "skill:writer", scope: "global" }], reason: "installed skill writer" }))
+        deliver(buildReloadRequest({ origin: "ledger-commit", generation: 7, scope: "global", items: [{ id: "skill:writer", scope: "global" }], reason: "installed skill writer" }))
         yield* settled()
         expect(reports()).toEqual([
           { type: "codepuppy.reload.report", generation: 7, scope: "global", outcome: "waiting", directories: [directory], error: "1 session(s) busy" },
@@ -77,7 +77,7 @@ it.live("main 的重载请求 ⇒ 等全部会话空闲 ⇒ 恰好一次 locatio
       }),
     )
     // 插件作用域释放 ⇒ ext 的 Cleanup 注销本 Location ⇒ 该目录的请求不再触发重载
-    deliver(buildReloadRequest({ generation: 8, scope: { directory }, items: [{ id: "mcp:x", scope: "project" }], reason: "project mcp" }))
+    deliver(buildReloadRequest({ origin: "ledger-commit", generation: 8, scope: { directory }, items: [{ id: "mcp:x", scope: "project" }], reason: "project mcp" }))
     yield* settled()
     expect(engine.reloads).toBe(1)
     expect(reports().at(-1)).toEqual({ type: "codepuppy.reload.report", generation: 8, scope: { directory }, outcome: "reloaded", directories: [] })
@@ -90,10 +90,29 @@ it.live("package state request with force reloads while an answer is still runni
     const before = engine.reloads
     const directory = (yield* Location.Service).directory
     yield* activate(CodePuppyExt)
-    deliver(buildReloadRequest({ generation: 19, scope: "global", items: [{ id: "package:supabase", scope: "global" }], reason: "package switch", force: true }))
+    deliver(buildReloadRequest({ origin: "user-reload-now", generation: 19, scope: "global", items: [{ id: "package:supabase", scope: "global" }], reason: "package switch", force: true }))
     yield* settled()
     expect(engine.busy).toBe(true)
     expect(engine.reloads).toBe(before + 1)
     expect(reports().at(-1)).toEqual({ type: "codepuppy.reload.report", generation: 19, scope: "global", outcome: "reloaded", directories: [directory] })
+  }),
+)
+
+// DESIGN-v033-core-reliability §4.6 F2a:冷启动时凭据恢复的请求早于任何 Location 就绪 ⇒ 不报完成;这个 Location 的 setup 走完(ready)
+// ⇒ 恰好一次非强制重载并报 reloaded。反向臂:不把 origin 交给调度器或不在 setup 末尾报 ready ⇒ 立即报 reloaded(directories 空)或永不重载。
+it.live("credential recovery requested before any Location is ready waits for the first ready Location, then reloads once", () =>
+  Effect.gen(function* () {
+    engine.busy = false
+    const before = engine.reloads
+    const directory = (yield* Location.Service).directory
+    deliver(buildReloadRequest({ origin: "credential-recovery", generation: 30, scope: "global", items: [], reason: "credential recovery (pull-timeout)" }))
+    yield* settled()
+    expect(reports().some((report) => report?.type === "codepuppy.reload.report" && report.generation === 30)).toBe(false)
+    expect(engine.reloads).toBe(before)
+    yield* activate(CodePuppyExt)
+    yield* until(() => engine.reloads > before)
+    yield* settled()
+    expect(engine.reloads).toBe(before + 1)
+    expect(reports().at(-1)).toEqual({ type: "codepuppy.reload.report", generation: 30, scope: "global", outcome: "reloaded", directories: [directory] })
   }),
 )

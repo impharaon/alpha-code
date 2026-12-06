@@ -144,13 +144,13 @@ import { mainCloudHttp, archiveFetch, archiveSend, catalogChannelFetch } from ".
 import { setMainOutboundFetch, electronMainOutboundFetch } from "./main-outbound"
 import { upstreamProxyDecision } from "./network-egress-upstream"
 import { SIDECAR_EGRESS_NO_PROXY } from "./sidecar-env"
-import { refreshSidecarProxyEnvironment } from "./server"
+import { refreshConfiguredEgressDestinations, refreshSidecarProxyEnvironment } from "./server"
 import { setCatalogChannelDefaultFetch } from "./catalog-channels"
 import { initModerationKeywords, notifyModerationAuthChanged } from "./moderation-keywords"
 import { registerModerationIpcHandlers } from "./moderation-ipc"
 import { errorOutcome, initStartupTimeline, markStartupTimeline } from "./startup-timeline"
 import { awaitBootRenewalGrace, createAuthRenewalScheduler } from "./auth-renewal"
-import { createSidecarRespawnReadiness, armRespawnGenerationTerminal, createSidecarRespawnQueue, planUnhealthyForkRetry, type SidecarRespawnTrigger, createDeferredRespawn } from "./sidecar-lifecycle"
+import { createSidecarRespawnReadiness, armRespawnGenerationTerminal, createSidecarRespawnQueue, planUnhealthyForkRetry, type SidecarRespawnTrigger } from "./sidecar-lifecycle"
 import { armBootGenerationTerminal, createSidecarGenerationState, type SidecarGenerationState } from "./sidecar-generation"
 
 // #1895 R1:插件目录的默认传输经 MainCloudHttpClient(`none` 域)。装在模块求值时 —— 早于任何 refreshRemoteCatalog
@@ -229,6 +229,8 @@ function endSessionGrants(reason: SessionGrantsEndedEventWire["reason"]) {
 let automationEngine: ReturnType<typeof createAutomationEngine> | undefined
 let quittingApp = false
 let sidecarGen = 0
+/** DESIGN-v033-core-reliability §4.6:最近一次开始读取环境与凭据的 fork 的代;重启请求带着它,早于它的请求已被那次 fork 覆盖。 */
+let forkStartedGeneration = 0
 // #395/#428:startup reconcile 发现「本应禁用的扩展无法保证从引擎配置移除」或退休桥无法确认
 // 已断链时置位 —— 首个 sidecar fork 前 fail-closed 阻断,绝不让引擎依赖未收敛的旧桥/配置启动。
 let bootEnforcementGap: string[] | null = null
@@ -770,8 +772,6 @@ const main = Effect.gen(function* () {
   // I8:main 内部的连接(带口令);renderer 经 await-initialization 只拿到 rendererEngineView 投影出的 `{ url }`。
   let authScheduler: ReturnType<typeof createAuthRenewalScheduler> | null = null
   let pendingAuthRespawn: SidecarRespawnTrigger | null = null
-  // SPEC-stored-credentials-fence §4.2:引擎拉取凭据表超时 / 主进程读不出表 ⇒ credential-change;boot 那一代早于重启队列,记下、队列建好后补发
-  const credentialRespawn = createDeferredRespawn()
 
   yield* Effect.promise(() => app.whenReady())
   markStartupTimeline("main.app.ready")
@@ -1006,11 +1006,12 @@ const main = Effect.gen(function* () {
     registryChannel,
     () => Effect.runPromise(Deferred.await(serverReady)),
     homedir(),
-    { stop: () => killSidecar(), refresh: () => requestSidecarRespawn?.("connector-change") ?? Promise.resolve(false) },
+    { stop: () => killSidecar(), refresh: () => requestSidecarRespawn?.("host-code") ?? Promise.resolve(false) },
     (directory) => server?.projectConfigView(directory) ?? Promise.resolve(undefined),
     () => automationEngine?.connection() ?? Promise.reject(Error("runtime-unavailable")),
     // #1897(ADR-055):原生云工具交给 main 执行;就绪态只看凭据与续期态。
     { call: (request, connection) => cloudNativeTools.call(request, connection), cancel: (id, connection) => cloudNativeTools.cancel(id, connection), access: cloudNativeAccess, admissionSettled: cloudRunAdmissionSettled },
+    () => void refreshConfiguredEgressDestinations(app.getPath("userData")),
   )
   // #1897:云能力就绪态变化推给两台引擎;云任务回流推给两台,发起会话所在的那台受理(另一台答 elsewhere)。
   onCloudAccessChanged(() => {
@@ -1415,6 +1416,7 @@ const main = Effect.gen(function* () {
     const { listener } = yield* Effect.promise(() => {
       const started = performance.now()
       markStartupTimeline("main.sidecar.boot.fork.start", { generation: spawnGen })
+      forkStartedGeneration = spawnGen
       applyAuthEnv() // Refresh app-filled preferred addresses before egress and bootstrap derivation.
       const spawning = spawnLocalServer(hostname, port, password, {
         userDataPath: app.getPath("userData"),
@@ -1426,8 +1428,6 @@ const main = Effect.gen(function* () {
         codepuppySidecar,
         connectorWorkspace,
         fenceRun: fenceWorkspaces, // INT-safety R3: this run's writable history carries into the next generation
-        // DESIGN-stored-credentials-fence §4.2:引擎拉取凭据表超时 / 主进程读不出表 ⇒ 既有的 credential-change 重启
-        requestRespawn: (trigger) => credentialRespawn.request(trigger),
       })
       void spawning.then(
         () =>
@@ -1565,6 +1565,7 @@ const main = Effect.gen(function* () {
         selfHeal = noteSpawn(selfHeal, Date.now())
         const started = performance.now()
         markStartupTimeline("main.sidecar.respawn.fork.start", { generation: spawnGen, reason: trigger })
+        forkStartedGeneration = spawnGen
         applyAuthEnv() // Refresh app-filled preferred addresses before egress and bootstrap derivation.
         const spawning = spawnLocalServer(hostname, port, password, {
           userDataPath: app.getPath("userData"),
@@ -1576,8 +1577,6 @@ const main = Effect.gen(function* () {
           codepuppySidecar,
           connectorWorkspace,
           fenceRun: fenceWorkspaces, // INT-safety R3: this run's writable history carries into the next generation
-          // DESIGN-stored-credentials-fence §4.2:引擎拉取凭据表超时 / 主进程读不出表 ⇒ 既有的 credential-change 重启
-          requestRespawn: (trigger) => credentialRespawn.request(trigger),
         })
         void spawning.then(
           () =>
@@ -1645,12 +1644,13 @@ const main = Effect.gen(function* () {
       }
     })
   }
-  // 单飞 + 一轮排队合并(排队期间的请求由同一次 follow-up fork 覆盖)。
-  const respawnSidecar = createSidecarRespawnQueue(doRespawnSidecar)
+  // 单飞 + 一轮排队合并(排队期间的请求由同一次 follow-up fork 覆盖);DESIGN-v033-core-reliability §4.6:请求带观察到的 fork 代,
+  // 早于最近一次已开始 fork 的请求丢弃(那次 fork 已重读全部环境与凭据)。
+  const respawnQueue = createSidecarRespawnQueue(doRespawnSidecar, () => forkStartedGeneration)
+  const respawnSidecar = (trigger: SidecarRespawnTrigger) => respawnQueue({ trigger, observedGeneration: forkStartedGeneration })
 
   requestSidecarRespawn = respawnSidecar // B5:崩溃自愈复用同一互斥/合并入口
   consumeHostCodeRecovery()
-  credentialRespawn.attach(respawnSidecar)
   if (pendingAuthRespawn && bootForkTokenGeneration !== getTokenGeneration()) void respawnSidecar(pendingAuthRespawn)
   pendingAuthRespawn = null
   setProviderLifecycleDeps({ refreshRuntime: () => respawnSidecar("provider-change") })

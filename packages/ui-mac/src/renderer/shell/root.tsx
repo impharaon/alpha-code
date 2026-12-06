@@ -16,7 +16,7 @@ import { LayoutProvider } from "../stores/layout"
 import { EngineServerProvider, ServerConnection, useServer, type EngineServer } from "../stores/engine-server"
 import { useServerSync } from "../stores/engine-sync"
 import { TerminalChannelProvider } from "../stores/terminal-channel"
-import { Button, EmptyState, Toaster } from "../design-system"
+import { Banner, Button, EmptyState, Toaster } from "../design-system"
 import { settingsStore } from "../features/settings"
 import { registerAutomationRunOpener } from "../automations/automation-state"
 import { notificationFor, remindsFor, soundFor } from "./notifications"
@@ -65,11 +65,15 @@ export function RootShell(props: RootShellProps) {
   )
 }
 
-/** 引擎连接门:第一次探活前显示启动屏;连不上给重试、重启本地引擎,有别的服务器时可以换过去。 */
+/**
+ * 引擎连接门(DESIGN-v033-core-reliability §4.1):首次就绪前显示启动屏;从未就绪且连不上给重试、重启本地引擎,有别的服务器时可以换过去。
+ * I-A1:某服务器首次就绪之后,探活或事件流出状况都**不再卸载**工作台(路由、首页选择、草稿、终端都留着),只在上方显示非阻断横幅,
+ * 文案与动作同上。只有切服务器与引擎换代的整页重载会重建工作台。
+ */
 export function EngineGate(props: { engine: EngineServer; restartEngine?: () => Promise<boolean>; children: JSX.Element }) {
   const [restarting, setRestarting] = createSignal(false)
   onMount(() => onCleanup(props.engine.pollHealth()))
-  const healthy = () => props.engine.healthy()
+  const connection = () => props.engine.connection()
   const others = () => props.engine.list.filter((conn) => ServerConnection.key(conn) !== props.engine.key)
   const restart = async () => {
     if (!props.restartEngine) return
@@ -81,40 +85,43 @@ export function EngineGate(props: { engine: EngineServer; restartEngine?: () => 
       setRestarting(false)
     }
   }
+  const actions = () => (
+    <>
+      <Button variant="secondary" icon="refresh" onClick={() => void props.engine.checkHealth()}>
+        重试
+      </Button>
+      <Show when={props.restartEngine}>
+        <Button variant="primary" loading={restarting()} onClick={() => void restart()}>
+          重启本地引擎
+        </Button>
+      </Show>
+      <Show when={others()[0]}>
+        {(next) => (
+          <Button variant="ghost" onClick={() => props.engine.setActive(ServerConnection.key(next()))}>
+            {`换到 ${next().displayName ?? next().http.url}`}
+          </Button>
+        )}
+      </Show>
+    </>
+  )
   return (
     <Show
-      when={healthy() === true}
+      when={connection().everReady}
       fallback={
-        <div class="ui-root ui-engine-gate" data-engine-gate={healthy() === undefined ? "starting" : "unreachable"}>
-          <Show when={healthy() === false} fallback={<EmptyState icon="loader" title="正在启动本地引擎" />}>
-            <EmptyState
-              icon="circle-alert"
-              title="连不上引擎"
-              description={props.engine.current?.displayName}
-              actions={
-                <>
-                  <Button variant="secondary" icon="refresh" onClick={() => void props.engine.checkHealth()}>
-                    重试
-                  </Button>
-                  <Show when={props.restartEngine}>
-                    <Button variant="primary" loading={restarting()} onClick={() => void restart()}>
-                      重启本地引擎
-                    </Button>
-                  </Show>
-                  <Show when={others()[0]}>
-                    {(next) => (
-                      <Button variant="ghost" onClick={() => props.engine.setActive(ServerConnection.key(next()))}>
-                        {`换到 ${next().displayName ?? next().http.url}`}
-                      </Button>
-                    )}
-                  </Show>
-                </>
-              }
-            />
+        <div class="ui-root ui-engine-gate" data-engine-gate={connection().phase === "unreachable" ? "unreachable" : "starting"}>
+          <Show when={connection().phase === "unreachable"} fallback={<EmptyState icon="loader" title="正在启动本地引擎" />}>
+            <EmptyState icon="circle-alert" title="连不上引擎" description={props.engine.current?.displayName} actions={actions()} />
           </Show>
         </div>
       }
     >
+      <Show when={connection().phase === "reconnecting"}>
+        <div class="ui-engine-reconnect" data-engine-gate="reconnecting">
+          <Banner tone="warning" actions={actions()}>
+            {props.engine.current?.displayName ? `连不上引擎 · ${props.engine.current.displayName}` : "连不上引擎"}
+          </Banner>
+        </div>
+      </Show>
       {props.children}
     </Show>
   )

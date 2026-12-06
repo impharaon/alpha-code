@@ -6,7 +6,7 @@ import { canonicalJson, sha256Hex, type PluginPackageV2 } from "@codepuppy/kerne
 import type { InstallOutcomeV1, InstallRequestV1 } from "../shared/plugin-install"
 import { createPluginSources, allPluginSourcesSucceeded, pluginRuntimeIdentity } from "./plugin-sources"
 import { convertCreatedPlugin } from "./created-plugin"
-import { installPackage, setPackageState, packageScope } from "./packages-store/packages"
+import { installPackage, setPackageState, packageScope, type PackageScope } from "./packages-store/packages"
 import { installedPackages } from "./packages-store/queries"
 import { packagesStore } from "./packages-store/service"
 import { readRuntimeSnapshot } from "../shared/extension-runtime-snapshot-read"
@@ -27,19 +27,21 @@ type Dependencies = {
   >
   catalogInstall(catalogId: string, request: InstallRequestV1): Promise<InstallOutcomeV1>
   activateMcp(packageId: string): Promise<unknown>
-  reloadSkills(packageId: string): void
+  /** DESIGN-v033-core-reliability §4.4「已装包的技能内容变更」: a non-forced Location rebuild for the package's own scope. */
+  reloadSkills(packageId: string, scope: PackageScope): void
 }
 
 /** Source capture and conversion stay private; a single ledger transaction publishes the entire package. */
 export function createSourceInstaller(deps: Dependencies) {
-  const publish = (outcome: InstallOutcomeV1) => {
+  // DESIGN-v033-core-reliability §4.4 (#1919): new skills, agents and commands hot-load, and a changed manifest reaches the engine
+  // through the ledger commit's own delta. `contentReload` is set only for the one install neither covers (see below).
+  const publish = (outcome: InstallOutcomeV1, contentReload?: PackageScope) => {
     if (outcome.ok)
       setImmediate(() => {
         void deps
           .activateMcp(outcome.packageId)
           .catch(() => console.warn("[plugin-install] Installed connectors await runtime convergence"))
-        if (!outcome.installed.length || outcome.installed.some((item) => item.kind !== "mcp"))
-          deps.reloadSkills(outcome.packageId)
+        if (contentReload) deps.reloadSkills(outcome.packageId, contentReload)
       })
     return outcome
   }
@@ -90,7 +92,14 @@ export function createSourceInstaller(deps: Dependencies) {
         return publish(outcome.ok ? { ...outcome, resolvedToCatalog: catalog } : outcome)
       }
       const outcome = await installCapturedPlugin(deps.userDataPath, converted, scope)
-      return publish(outcome)
+      // A linked package's skills are read in place: reinstalling it unchanged (same manifest, so no ledger delta) is how
+      // edited skill content reaches the engine. Scoped to where the package lives (the realpath its ledger graph records).
+      const relinked =
+        outcome.ok &&
+        outcome.alreadyInstalled === true &&
+        converted.capture.materialization === "link" &&
+        outcome.installed.some((item) => item.kind === "skill")
+      return publish(outcome, relinked ? (capturedScope.projectPath ? { project: capturedScope.projectPath } : "global") : undefined)
     })().catch((cause: unknown): InstallOutcomeV1 => {
       console.warn(
         "[plugin-install] Package installation could not be committed",

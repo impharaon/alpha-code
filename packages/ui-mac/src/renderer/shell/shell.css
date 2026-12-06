@@ -11,5 +11,7 @@
 .ui-app-shell .ui-shell-slot[hidden] { display: none; }
 .ui-engine-gate { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: var(--a-bg-chrome); color: var(--a-text); -webkit-app-region: drag; }
 .ui-engine-gate .ui-btn { -webkit-app-region: no-drag; }
+/* 首次就绪之后断连:工作台照常挂着,横幅浮在顶部、不挡输入(DESIGN-v033-core-reliability §4.1)。 */
+.ui-engine-reconnect { position: fixed; top: 44px; left: 50%; transform: translateX(-50%); z-index: var(--a-z-dropdown); max-width: min(640px, calc(100vw - 32px)); -webkit-app-region: no-drag; }
 /* 会话面包屑的挂点(单一顶栏 #574):对话页打开着会话时,工作区把「项目 / 标题 / 状态」挂进来。 */
 .ui-app-shell .tb-title-host:not([hidden]) { display: flex; align-items: center; gap: 6px; min-width: 0; }

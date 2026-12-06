@@ -16,6 +16,7 @@ import { buildEngineServerOptions } from "../../main/engine-server-options"
 import { engineAuthorization } from "../../main/engine-authorization"
 import { createEngineClient } from "../services/engine-client"
 import { createMcpControl } from "../services/engine-mcp-signin"
+import { serverInfoFor } from "../../../test-component/server-info.fixture"
 
 // `#1662` parity B6:v1 版起的是已删的 `packages/opencode/src/index.ts serve`。现在引擎是嵌进 sidecar 的那台 2.x 引擎
 // (沙箱里、本进程内、真监听端口);生产 hook 经原生客户端直接打 2.x 的 `/api/*`,口令由这里按 main 的做法补上。
@@ -98,7 +99,8 @@ function mount(port: number, delayFailure?: Promise<void>) {
   }) as typeof fetch
   const hook = runtime.createRoot((dispose) => {
     disposers.push(dispose)
-    return runtime.useExtensions(() => ({ baseUrl: `http://127.0.0.1:${port}` }))
+    const info = serverInfoFor({ baseUrl: `http://127.0.0.1:${port}` })
+    return runtime.useExtensions(() => info)
   })
   return { hook, requests: () => requests, refused: () => refused, settled: () => settled }
 }

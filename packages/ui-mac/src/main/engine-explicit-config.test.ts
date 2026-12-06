@@ -20,6 +20,7 @@ import { customProviderSecretName, secretFilePath } from "./codepuppy-secret-fil
 import { testBootstrap } from "../../test-component/codepuppy-bootstrap-fixture"
 import { recordForkBootstrap, __resetForkBootstrapsForTests } from "./fork-bootstrap"
 import { pinAppliedCatalog, writeCatalogSnapshot } from "./codepuppy-live-allowlist"
+import { NEUTRALIZED_MCP_SERVER } from "./mcp-default-deny"
 const LAYER: ExplicitLayer = {
   policies: [
     { action: "provider.use", resource: "*", effect: "deny" },
@@ -254,8 +255,9 @@ test("ledger projects global agent and MCP together and removes the final projec
     await installPackage(store, input.userDataPath, install)
     let document = parse(fs.readFileSync(file, "utf8"))
     expect(Object.keys(document.agents).length).toBeGreaterThan(1)
+    // DESIGN-v033-core-reliability §4.5 / R29(#1919):托管包 MCP 在热层只写中和形态 —— 显式文件监视不得先于托管收敛启动它(唯一启动方)。
     const server = Object.keys(document.mcp.servers)[0]!
-    expect(JSON.stringify(document.mcp.servers[server])).toContain(layoutPaths(input.userDataPath).mcpSecrets + "/" + server + "/")
+    expect(document.mcp.servers[server]).toEqual(NEUTRALIZED_MCP_SERVER)
     expect(JSON.stringify(document)).not.toContain("fixture-token")
     expect(fs.readFileSync(input.userConfig, "utf8")).toBe(userText)
     await uninstallPackage(store, manifest.id, "global")
@@ -268,6 +270,7 @@ test("ledger projects global agent and MCP together and removes the final projec
     const parsed = parse(projected)
     expect(parsed.agents).toEqual({ personal: { prompt: "project" } })
     expect(Object.keys(parsed.mcp.servers)).toHaveLength(2)
+    expect(Object.entries(parsed.mcp.servers).filter(([name]) => name !== "personal").map(([, server]) => server)).toEqual([NEUTRALIZED_MCP_SERVER])
     expect(parsed.commands).toBeUndefined()
     await uninstallPackage(store, manifest.id, { project })
     expect(parse(fs.readFileSync(projectFile, "utf8")).mcp.servers).toEqual({ personal: { transport: "stdio", command: "tool" } })

@@ -837,7 +837,8 @@ describe("spawnLocalServer", () => {
       super.postMessage(message)
     }
   }
-  const spawnWith = async (child: CredentialChild, respawns: string[]) => {
+  /** `recoveries`:给了就接一个只记 credentialRecovery 的宿主(spawn 期间只会调到它的 receive / attach,两者在这里都不做事)。 */
+  const spawnWith = async (child: CredentialChild, respawns: string[], recoveries?: string[]) => {
     creditDanglingSweepForSpawn()
     return spawnLocalServer("127.0.0.1", 4099, "password", {
       userDataPath,
@@ -845,8 +846,13 @@ describe("spawnLocalServer", () => {
       planFence: fakePlanFence,
       fork: (() => child) as unknown as typeof import("electron").utilityProcess.fork,
       requestRespawn: (trigger) => void respawns.push(trigger),
+      ...(recoveries
+        ? { codepuppySidecar: { receive: () => false, attach: () => () => {}, credentialRecovery: (reason: string) => void recoveries.push(reason) } as unknown as import("./hub-view").CodePuppySidecarHost }
+        : {}),
     })
   }
+  /** DESIGN-v033-core-reliability §4.6:恢复推给这一代的整表(带 revision,等回执);别的 credentials 消息(start、拉取回复、续期推送)不算。 */
+  const recoveryPushes = (child: CredentialChild, from: number) => child.posted.slice(from).filter((message) => message.type === "credentials" && typeof message.revision === "number")
 
   // INT-mcp-and-plugin-platform I-04: the policy proxy also hosts the per-plugin MCP proxy (configurePluginMcpProxy). Windows and Linux
   // have no fence, so the engine is not routed through it, but it must still start or every loopback plugin MCP fails "unavailable".
@@ -897,11 +903,12 @@ describe("spawnLocalServer", () => {
     } finally { child.emit("exit", 0); await proxy.close() }
   })
 
-  test("I-20 T1 / P / T2:start 带存放点整表;credentials.request 同步回复当刻盘上的表;续期推整表;unavailable ⇒ credential-change;退出后推送跳过", async () => {
+  test("I-20 T1 / P / T2:start 带存放点整表;credentials.request 同步回复当刻盘上的表;续期推整表;unavailable ⇒ 推当前整表、回执后请求 credential-recovery 重载(不重启引擎);退出后推送跳过", async () => {
     process.env.CODEPUPPY_API_KEY = "FAKE-platform-A"
     const child = new CredentialChild()
     const respawns: string[] = []
-    const result = await spawnWith(child, respawns)
+    const recoveries: string[] = []
+    const result = await spawnWith(child, respawns, recoveries)
     await result.health.wait
     const key = secretFilePath(userDataPath, "CODEPUPPY_API_KEY")
     const start = child.posted.find((message) => message.type === "start")!
@@ -922,8 +929,16 @@ describe("spawnLocalServer", () => {
     expect(pushed.credentials[key].value).toBe("FAKE-platform-C")
 
     expect(respawns).toEqual([])
+    const beforeRecovery = child.posted.length
     child.emit("message", { type: "credentials.unavailable", id: 8 })
-    expect(respawns).toEqual(["credential-change"])
+    // DESIGN-v033-core-reliability §4.6(#1919):不重启 —— 先把当前整表推给这一代,回执到了才请求非强制的 credential-recovery 重载。
+    const [recovery] = recoveryPushes(child, beforeRecovery)
+    expect(recovery?.credentials[key].value).toBe("FAKE-platform-C")
+    expect(recoveries).toEqual([])
+    child.emit("message", { type: "credentials.published", revision: recovery!.revision })
+    for (let turn = 0; turn < 5 && !recoveries.length; turn++) await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(recoveries).toEqual(["pull-timeout"])
+    expect(respawns).toEqual([])
 
     await result.listener.stop()
     const after = child.posted.length
@@ -932,16 +947,25 @@ describe("spawnLocalServer", () => {
     delete process.env.CODEPUPPY_API_KEY
   })
 
-  // ② 审查第 1 条 (b):一次卡住会发两次 unavailable(一次装载拉两份文档、几个 Location 同时装载)⇒ 每一代只请求一次重启
-  test("I-20:同一代里 credentials.unavailable 来几次都只请求一次 credential-change", async () => {
+  // ② 审查第 1 条 (b):一次卡住会发两次 unavailable(一次装载拉两份文档、几个 Location 同时装载)⇒ 这一代只恢复一次
+  // (DESIGN-v033-core-reliability §4.6:在途时再来的并进同一次 —— 一次整表推送、回执后一次 credential-recovery 重载,不重启引擎)
+  test("I-20 / §4.6:同一代里 credentials.unavailable 来几次都只推一次整表、只请求一次 credential-recovery 重载,不重启", async () => {
     const child = new CredentialChild()
     const respawns: string[] = []
-    const result = await spawnWith(child, respawns)
+    const recoveries: string[] = []
+    const result = await spawnWith(child, respawns, recoveries)
     await result.health.wait
+    const before = child.posted.length
     child.emit("message", { type: "credentials.unavailable", id: 1 })
     child.emit("message", { type: "credentials.unavailable", id: 2 })
     child.emit("message", { type: "credentials.unavailable", id: 3 })
-    expect(respawns).toEqual(["credential-change"])
+    const pushes = recoveryPushes(child, before)
+    expect(pushes).toHaveLength(1)
+    child.emit("message", { type: "credentials.published", revision: pushes[0]!.revision })
+    for (let turn = 0; turn < 5 && !recoveries.length; turn++) await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(recoveries).toEqual(["pull-timeout"])
+    expect(recoveryPushes(child, before)).toHaveLength(1)
+    expect(respawns).toEqual([])
     await result.listener.stop()
   })
 

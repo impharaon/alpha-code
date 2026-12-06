@@ -397,7 +397,8 @@ const require = __cjs_mod__.createRequire(import.meta.url);
     engine.proc.on("message", (message) => {
       if ((message as { type?: string }).type === "codepuppy.reload.report") reports.push(message as (typeof reports)[number])
     })
-    engine.proc.send!(buildReloadRequest({ generation, scope: "global", items: [], reason: "#1531 fenced reload probe" }))
+    // DESIGN-v033-core-reliability §4.4(#1919):请求必须带来源,缺了 ext 的 parseReloadRequest 整条丢弃(不报告)。探针是一次普通的非强制重载。
+    engine.proc.send!(buildReloadRequest({ generation, origin: "ledger-commit", scope: "global", items: [], reason: "#1531 fenced reload probe" }))
     const deadline = Date.now() + 30_000
     while (Date.now() < deadline && !reports.some((r) => r.generation === generation)) await new Promise((r) => setTimeout(r, 100))
     return reports.filter((r) => r.generation === generation)

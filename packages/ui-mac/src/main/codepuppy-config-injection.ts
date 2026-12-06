@@ -37,7 +37,7 @@ import { injectMcpDefaultDeny, NEUTRALIZED_MCP_SERVER } from "./mcp-default-deny
 import type { ChannelName } from "./catalog-channels"
 
 import { publishProviderAllowList } from "../../../ext/src/provider-allow"
-import { disabledPackageComponents, engineModelsPath, explicitConfigPath } from "./engine-config-inputs"
+import { engineModelsPath, explicitConfigPath } from "./engine-config-inputs"
 import { TIER_READ_ONLY_RESOURCES } from "../../../ext/src/hub-tools"
 
 // Inject alpha-code's customizations into opencode via OPENCODE_CONFIG_CONTENT. This env var is
@@ -489,13 +489,12 @@ export function injectCodePuppyConfig(
     // #223:env 层的 keyless force-off 压不住 `OPENCODE_EXPERIMENTAL` umbrella(见 cloud-web-search.ts)。必须排在 agent 注入之后。
     applyWebSearchDenies(config, { killSwitch })
 
-    // Main's explicit image contains installed definitions; only runtime intent comes from the snapshot.
+    // 包 MCP 名在 fork 时内联中和(热层同样只写中和形态,§4.5);连接只由托管收敛开关。包 agent 启停只由热层表达,不在这里冻结(R10)。
     for (const pkg of readRuntimeSnapshot(codepuppyGlobalRoot())?.packages ?? []) for (const item of pkg.entries) {
       if (!item.hostName || item.entry.kind !== "mcp") continue
       injectedMcpNames.add(item.hostName)
       config.mcp = { ...config.mcp, servers: { ...config.mcp?.servers, [item.hostName]: { ...NEUTRALIZED_MCP_SERVER } } }
     }
-    for (const item of disabledPackageComponents(codepuppyGlobalRoot())) if (item.kind === "agent") config.agents = { ...config.agents, [item.name]: { disabled: true } }
 
     // #535 / REQ-109 T6(基线 §② G1、§③):账本禁用覆盖落定后,枚举真实用户全局
     // XDG config 的三个文件。非治理 MCP 以末序 enabled:false 压住;治理 MCP 不复制、不改写。

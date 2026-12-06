@@ -567,7 +567,7 @@ test("model catalogs hot apply atomically and reload only at the existing idle b
   scheduler.register("/current", {})
   coordinator.attach(request => scheduler.request(request))
   const notices: number[] = []
-  const reload = () => coordinator.request({ scope: "global", items: [], reason: "model catalog updated" })
+  const reload = () => coordinator.request({ origin: "model-catalog", scope: "global", items: [], reason: "model catalog updated" })
   applyDownloadedModelCatalog(userData, 7, () => notices.push(getEffectiveCatalog(userData).platformModels.length), reload)
   expect(JSON.parse(readFileSync(appliedCatalogPath(userData), "utf8")).generation).toBe(7)
   expect(getEffectiveCatalog(userData).applied).toEqual(getEffectiveCatalog(userData).downloaded)

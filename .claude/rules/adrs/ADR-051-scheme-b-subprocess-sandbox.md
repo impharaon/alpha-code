@@ -6,7 +6,7 @@ kind: adr
 status: accepted
 date: 2026-11-30
 owners: [owner]
-last_reviewed: 2026-11-30
+last_reviewed: 2026-12-06
 related: [ADR-029, ADR-048, ADR-050]
 ---
 
@@ -49,3 +49,14 @@ related: [ADR-029, ADR-048, ADR-050]
 - 凭据主进程保管与 ADR-050 输出遮盖四档保留；不改变 Schema → Core/Protocol → Server 依赖方向，不切换引擎代际 API。升级上游时复核上述四处接缝与 L1 端口。
 
 已核：Codex（GPT-6）按已授权设计登记，未新增接管或产品限制；遗留实测与批准条件归设计 §2/§10，规格与 UX 仍待 owner 审批。
+
+## 修订（2026-12-06，`#1919`）：声明式变更在 Location 级收敛，不重启引擎
+
+依据：owner 2026-12-06 裁决（编排器转述，记于 [DESIGN-v033-core-reliability](../../../docs/specs/v033-core-reliability/design.md) §2「已定勿重开」①）：声明式插件 / MCP / 连接器变更在 Location 级收敛，**不重启** sidecar 引擎进程；只有宿主可执行代码变更才重启引擎。机制与收敛表以该设计 §4.4、§4.5 为唯一权威（R28），本段只登记对本 ADR 的影响。
+
+- **重启范围收窄。** 引擎重启只剩宿主可执行代码一类：`opencode-plugin` 组件与原生 `plugin` 来源（`origin: "host-code"`，Location 空闲后经重启队列执行）。包 MCP 安装 / 启停 / 卸载（含自建连接器）由托管收敛逐 Location 生效；全局与项目包 agent / command、技能路径经显式层与热加载生效；技能内容、原生来源开关、模型目录、连接器工作区走非强制 Location 重载。三者都不重启引擎。
+- **进程围栏不变。** 连接器增删不改变 `PlanProcessFenceInput`，不发 `FenceRevisionCommand`；本 ADR 的修订推送仍只管写入范围。
+- **出网放行集热替换。** 账本提交在托管 MCP 收敛之前整份替换动态半场；派生失败照旧清空（fail-closed），移除连接器后只会更严。fork 时那一次刷新保留。
+- **单一启动方。** 托管包 MCP 在显式热层只以中和形态出现，连接只由托管收敛经引擎运行时覆盖层控制；配置层不得独立启动它。
+- **凭据恢复同一方向。** 拉取超时与读表失败不再重启引擎，改为推当前整表并请求一次非强制 `credential-recovery` 重载（DESIGN-v033-core-reliability §4.6；DESIGN-stored-credentials-fence §4.2 的同步记录）。
+- **不变项。** 上文接管清单、派生地板、文件工作进程与四档会话权限的判据不变；本修订不新增接管、不新增用户确认或等待。

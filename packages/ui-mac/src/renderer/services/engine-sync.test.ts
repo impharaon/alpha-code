@@ -8,7 +8,8 @@ import { ELICITATION_DECLINED, mcpStatus } from "./engine-mcp-signin"
 import { errorData, toMessages } from "./engine-shapes"
 import { createEngineSync, emptyDirectory, reduceDirectory } from "../stores/engine-sync"
 import { createApprovalFeed } from "../stores/engine-permissions"
-import { createEngineServer } from "../stores/engine-server"
+import { createEngineServer, HEALTH_TIMEOUT_MS, SERVER_HEARTBEAT_MS, STREAM_STALL_MS } from "../stores/engine-server"
+import { subscribeSseReconnected } from "../runtime-recovery"
 import { requestFingerprint } from "../../shared/permission-fingerprint"
 import { toPermissionRequest } from "../../shared/engine-types"
 import { turnDiffsOf } from "../codepuppy-ui/session-rail/review/review-turn-diffs"
@@ -21,7 +22,7 @@ const user = (id: string, text: string) => ({ id, type: "user", text, time: { cr
 const assistant = (id: string, content: unknown[]) => ({ id, type: "assistant", agent: "build", model: { id: "m", providerID: "p" }, content, time: { created: 2 } })
 const permission = (id: string, sessionID = S) => ({ id, sessionID, action: "shell", resources: ["ls"], save: ["ls *"], source: { type: "tool", messageID: "msg_a", id: "call_1" } })
 
-type Call = { method: string; path: string; query: URLSearchParams; headers: Headers; body: any }
+type Call = { method: string; path: string; query: URLSearchParams; headers: Headers; body: any; signal?: AbortSignal | null }
 
 function fakeEngine() {
   const encoder = new TextEncoder()
@@ -39,6 +40,12 @@ function fakeEngine() {
     files: {} as Record<string, Array<{ name: string; type: "file" | "directory" }>>,
     active: {} as Record<string, unknown>,
     gate: undefined as Promise<void> | undefined,
+    /** 探活失败(引擎忙或死,`/api/info` 回 503)。 */
+    infoDown: false,
+    /** 事件流订不上(`/api/event` 回 503)。 */
+    eventDown: false,
+    /** 下一次 GET `path` 等到 `release` 才答,答的是 `data`;它不理会请求的中止 —— 迟到的应答照样送达(一次性)。 */
+    hold: undefined as { path: string; release: Promise<void>; data: unknown } | undefined,
     onReply: (_requestID: string) => {},
     skills: [] as Array<{ id: string }>,
     inboxGate: undefined as Promise<void> | undefined,
@@ -51,19 +58,24 @@ function fakeEngine() {
   const json = (value: unknown, status = 200) => Response.json(value, { status })
   const empty = () => new Response(null, { status: 204 })
   const routes: Array<[string, RegExp, (call: Call, match: RegExpMatchArray) => Response | Promise<Response>]> = [
-    ["GET", /^\/api\/event$/, () => {
+    ["GET", /^\/api\/event$/, (call) => {
+      if (state.eventDown) return json({ message: "down" }, 503)
       let own: ReadableStreamDefaultController<Uint8Array>
       const body = new ReadableStream<Uint8Array>({
         start(controller) {
           own = controller
           streams.add(controller)
           controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "server.connected", data: {} })}\n\n`))
+          // 真 fetch 在请求被中止时断开响应体;假引擎照做,否则被中止的旧流会一直算在连接数里。
+          call.signal?.addEventListener("abort", () => {
+            if (streams.delete(controller)) controller.error(new DOMException("aborted", "AbortError"))
+          }, { once: true })
         },
         cancel: () => void streams.delete(own),
       })
       return new Response(body, { headers: { "content-type": "text/event-stream" } })
     }],
-    ["GET", /^\/api\/info$/, () => json({ version: "2.2.6" })],
+    ["GET", /^\/api\/info$/, () => (state.infoDown ? json({ message: "busy" }, 503) : json({ version: "2.2.6" }))],
     ["GET", /^\/api\/location$/, () => json({ directory: D, project: { id: "prj_1", canonical: D } })],
     ["GET", /^\/api\/session$/, (call) => json({ data: state.sessions.filter((item) => !call.query.get("project") || item.projectID === call.query.get("project")), cursor: {} })],
     ["GET", /^\/api\/session\/active$/, () => json({ data: state.active })],
@@ -111,15 +123,32 @@ function fakeEngine() {
   const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input))
     const method = init?.method ?? "GET"
-    const call: Call = { method, path: url.pathname, query: url.searchParams, headers: new Headers(init?.headers), body: init?.body ? JSON.parse(String(init.body)) : undefined }
+    const call: Call = { method, path: url.pathname, query: url.searchParams, headers: new Headers(init?.headers), body: init?.body ? JSON.parse(String(init.body)) : undefined, signal: init?.signal }
     calls.push(call)
+    const hold = state.hold
+    if (hold && method === "GET" && url.pathname === hold.path) {
+      state.hold = undefined
+      await hold.release
+      return json({ data: hold.data })
+    }
     for (const [verb, pattern, handle] of routes) {
       const match = url.pathname.match(pattern)
       if (verb === method && match) return handle(call, match)
     }
     return Response.json({ message: `unrouted ${method} ${url.pathname}` }, { status: 500 })
   }) as typeof globalThis.fetch
-  return { fetch, push, calls, state, connections: () => streams.size }
+  /** 服务端心跳(注释帧,不带事件)。 */
+  const heartbeat = () => {
+    for (const controller of streams) controller.enqueue(encoder.encode(": heartbeat\n\n"))
+  }
+  /** 服务端把现有事件流全部断开。 */
+  const drop = () => {
+    for (const controller of [...streams]) {
+      streams.delete(controller)
+      controller.close()
+    }
+  }
+  return { fetch, push, calls, state, heartbeat, drop, connections: () => streams.size, subscriptions: () => calls.filter((call) => call.path === "/api/event").length }
 }
 
 const SIDECAR: Conn.Any = { type: "sidecar", variant: "base", http: { url: "http://127.0.0.1:4096", username: "opencode", password: "pw" } }
@@ -132,9 +161,9 @@ async function waitFor(check: () => boolean, label: string) {
   throw new Error(`timed out waiting for ${label}`)
 }
 
-async function connected(engine = fakeEngine()) {
+async function connected(engine = fakeEngine(), sleep?: (ms: number, signal: AbortSignal) => Promise<void>) {
   const client = createEngineClient(SIDECAR, { fetch: engine.fetch })
-  const sync = createEngineSync({ client })
+  const sync = createEngineSync({ client, sleep })
   const seen: Array<{ directory: string; event: EngineEvent }> = []
   sync.on((directory, event) => seen.push({ directory, event }))
   const dir = sync.directory(D)
@@ -480,6 +509,230 @@ describe("approvals, questions and MCP input", () => {
     const cancelled = engine.calls.at(-1)!
     expect(cancelled).toMatchObject({ method: "DELETE", path: `/api/session/${S}/form/frm_c` })
     expect(cancelled.query.get("message") ?? cancelled.body?.message ?? null).toBeNull()
+    sync.dispose()
+  })
+})
+
+// DESIGN-v033-core-reliability §4.1(#1918 #1919 #1920):连接状态 = 探活 + 事件流活动。假引擎的 `/api/info` 可以回 503(引擎忙或死),
+// 事件流可以只发心跳注释帧或整条断开;时钟可控。断言只看 EngineServer.connection() 的投影与事件流真实被重订了几次。
+describe("engine connection liveness: probe plus stream activity (#1918 #1920)", () => {
+  function liveServer(engine = fakeEngine(), sleep?: (ms: number, signal: AbortSignal) => Promise<void>) {
+    let clock = 1_000_000
+    const server = createEngineServer({ defaultServer: "sidecar" as Conn.Key, servers: () => [SIDECAR], client: { fetch: engine.fetch }, now: () => clock, sleep })
+    return { engine, server, sync: server.sync()!, advance: (ms: number) => void (clock += ms) }
+  }
+  async function streaming(live: ReturnType<typeof liveServer>) {
+    live.sync.start()
+    await waitFor(() => live.sync.global.connected, "event stream")
+    await waitFor(() => live.server.connection().everReady, "stream activity marks ready")
+  }
+
+  test("before the first ready one failed probe still says starting; two quiet failures say unreachable; a passing probe says ready", async () => {
+    const live = liveServer()
+    live.engine.state.infoDown = true
+    expect(live.server.connection().phase).toBe("cold-booting")
+    await live.server.checkHealth()
+    expect(live.server.connection()).toMatchObject({ phase: "cold-booting", quietProbeFailures: 1, everReady: false })
+    live.advance(10_000)
+    await live.server.checkHealth()
+    expect(live.server.connection()).toMatchObject({ phase: "unreachable", quietProbeFailures: 2, everReady: false })
+    expect(live.server.healthy()).toBe(false)
+    live.engine.state.infoDown = false
+    live.advance(10_000)
+    await live.server.checkHealth()
+    expect(live.server.connection()).toMatchObject({ phase: "ready", quietProbeFailures: 0, everReady: true })
+    expect(live.server.healthy()).toBe(true)
+  })
+
+  test("any stream frame marks ready, even before a probe passed", async () => {
+    const live = liveServer()
+    live.engine.state.infoDown = true
+    await streaming(live)
+    expect(live.server.connection()).toMatchObject({ phase: "ready", everReady: true })
+    expect(live.server.connection().lastActivityAt).toBeNumber()
+  })
+
+  test("a busy engine whose probes time out but whose stream still beats stays ready and is not resubscribed", async () => {
+    const live = liveServer()
+    await streaming(live)
+    live.engine.state.infoDown = true
+    for (const _ of [1, 2, 3]) {
+      live.advance(10_000)
+      const before = live.server.connection().lastActivityAt
+      live.engine.heartbeat()
+      await waitFor(() => live.server.connection().lastActivityAt !== before, "heartbeat")
+      await live.server.checkHealth()
+      expect(live.server.connection()).toMatchObject({ phase: "ready", quietProbeFailures: 0 })
+    }
+    expect(live.engine.subscriptions()).toBe(1)
+  })
+
+  test("after ready, two quiet failed probes reconnect the stream (phase reconnecting); the next server.connected is ready again", async () => {
+    const live = liveServer()
+    await streaming(live)
+    live.advance(1_000)
+    await live.server.checkHealth()
+    live.engine.state.infoDown = true
+    live.advance(10_000)
+    await live.server.checkHealth()
+    expect(live.server.connection()).toMatchObject({ phase: "ready", quietProbeFailures: 1 })
+    live.advance(10_000)
+    await live.server.checkHealth()
+    expect(live.server.connection()).toMatchObject({ phase: "reconnecting", everReady: true })
+    expect(live.server.healthy()).toBe(false)
+    await waitFor(() => live.engine.subscriptions() === 2, "the stream was resubscribed")
+    await waitFor(() => live.server.connection().phase === "ready", "the new stream's server.connected")
+    await waitFor(() => live.engine.connections() === 1, "the old stream was released")
+  })
+
+  test("a half-open stream (no frame for longer than two heartbeats plus a probe) is resubscribed while the phase stays ready", async () => {
+    const live = liveServer()
+    await streaming(live)
+    live.advance(STREAM_STALL_MS - 1_000)
+    await live.server.checkHealth()
+    expect(live.engine.subscriptions()).toBe(1)
+    live.advance(2_000)
+    await live.server.checkHealth()
+    expect(live.server.connection().phase).toBe("ready")
+    await waitFor(() => live.engine.subscriptions() === 2, "the stalled stream was resubscribed")
+  })
+
+  // DESIGN-v033-core-reliability §4.1(#1919 R1):探活发现引擎回来了而事件流还在退避里等 ⇒ 立刻重订,不让它把退避睡完。
+  test("a probe that finds the engine ready again wakes an event stream still waiting to retry", async () => {
+    const waits: Array<{ ms: number; aborted: boolean; release: () => void }> = []
+    const sleep = (ms: number, signal: AbortSignal) =>
+      new Promise<void>((resolve) => {
+        const entry = { ms, aborted: signal.aborted, release: () => resolve() }
+        waits.push(entry)
+        if (signal.aborted) return resolve()
+        signal.addEventListener("abort", () => ((entry.aborted = true), resolve()), { once: true })
+      })
+    const live = liveServer(fakeEngine(), sleep)
+    live.engine.state.eventDown = true
+    live.engine.state.infoDown = true
+    live.sync.start()
+    await waitFor(() => waits.length === 1, "the refused stream entered retry sleep")
+    expect(waits[0]!.ms).toBe(1_000)
+    expect(live.sync.global.connected).toBe(false)
+    live.engine.state.eventDown = false
+    live.engine.state.infoDown = false
+    // 绝不释放退避等待:只有探活叫醒了 signal 才能进入第 2 次订阅。
+    await live.server.checkHealth()
+    expect(live.server.connection().phase).toBe("ready")
+    await waitFor(() => live.engine.subscriptions() === 2 && live.sync.global.connected, "the waiting stream was woken")
+    expect(waits[0]!.aborted).toBe(true)
+    live.sync.dispose()
+  })
+
+  test("the stall window is two server heartbeats plus the probe timeout, and the heartbeat is the server's own", async () => {
+    const source = await Bun.file(new URL("../../../../server/src/handlers/event.ts", import.meta.url)).text()
+    expect(source).toContain(`Stream.tick("${SERVER_HEARTBEAT_MS / 1_000} seconds")`)
+    expect(STREAM_STALL_MS).toBe(2 * SERVER_HEARTBEAT_MS + HEALTH_TIMEOUT_MS)
+  })
+})
+
+describe("engine sync reconnect (#1918)", () => {
+  const recovered = () => {
+    ;(globalThis as { window?: unknown }).window ??= new EventTarget()
+    let count = 0
+    const stop = subscribeSseReconnected(() => count++)
+    return { count: () => count, stop }
+  }
+
+  const controllableSleep = () => {
+    const waits: Array<{ ms: number; aborted: boolean; release: () => void }> = []
+    const sleep = (ms: number, signal: AbortSignal) =>
+      new Promise<void>((resolve) => {
+        const entry = { ms, aborted: signal.aborted, release: () => resolve() }
+        waits.push(entry)
+        if (signal.aborted) return resolve()
+        signal.addEventListener("abort", () => ((entry.aborted = true), resolve()), { once: true })
+      })
+    return { waits, sleep }
+  }
+
+  test("reconnect() resubscribes at once without clearing the store and announces the recovered transport", async () => {
+    const seen = recovered()
+    const timer = controllableSleep()
+    try {
+      const { engine, sync, state } = await connected(fakeEngine(), timer.sleep)
+      await waitFor(() => state.session.length === 1, "bootstrap")
+      expect(seen.count()).toBe(0)
+      sync.reconnect("stream-stall")
+      await waitFor(() => engine.subscriptions() === 2 && sync.global.connected, "resubscribed")
+      expect(timer.waits).toHaveLength(0)
+      await waitFor(() => seen.count() === 1, "transport recovery announced")
+      expect(state.session.map((item) => item.id)).toEqual([S])
+      await waitFor(() => engine.connections() === 1, "the old stream was released")
+    } finally {
+      seen.stop()
+    }
+  })
+
+  test("after a stream that connected drops, the retry delay starts over at one second", async () => {
+    const seen = recovered()
+    const delays: number[] = []
+    try {
+      const { engine, sync } = await connected(fakeEngine(), async (ms) => void delays.push(ms))
+      for (const round of [2, 3]) {
+        engine.drop()
+        await waitFor(() => engine.subscriptions() === round && sync.global.connected, `reconnect ${round}`)
+      }
+      expect(delays).toEqual([1_000, 1_000])
+      await waitFor(() => seen.count() === 2, "each reconnect announced")
+      sync.dispose()
+    } finally {
+      seen.stop()
+    }
+  })
+
+  // DESIGN-v033-core-reliability §4.1(#1919 R1):投影一帧时的 HTTP 读带着这条流的中止信号;中止后它既不拖住重订,迟到的应答也写不回 store。
+  test("a projection stuck on an HTTP read does not hold the stream: reconnect() aborts the read, resubscribes, and the late answer writes nothing back", async () => {
+    const timer = controllableSleep()
+    const { engine, sync, state, seen, event } = await connected(fakeEngine(), timer.sleep)
+    await waitFor(() => state.session.length === 1, "bootstrap")
+    const release = Promise.withResolvers<void>()
+    engine.state.hold = { path: `/api/session/${S}`, release: release.promise, data: { ...sessionInfo(), title: "stale" } }
+    const before = engine.calls.length
+    event("session.renamed", {})
+    await waitFor(() => engine.calls.slice(before).some((call) => call.path === `/api/session/${S}`), "the projection is reading the session")
+    const held = engine.calls.slice(before).find((call) => call.path === `/api/session/${S}`)!
+    sync.reconnect("stream-stall")
+    // release 尚未兑现:能直接进入第 2 次订阅本身就证明卡住的读没拖住流。
+    await waitFor(() => engine.subscriptions() === 2 && sync.global.connected, "resubscribed past the stuck projection")
+    expect(timer.waits).toHaveLength(0)
+    expect(held.signal?.aborted).toBe(true)
+    release.resolve()
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(seen.some(({ event }) => event.type === "session.updated" && (event.properties as { info: { title: string } }).info.title === "stale")).toBe(false)
+    expect(state.session.map((item) => item.title)).toEqual(["t"])
+    sync.dispose()
+  })
+
+  test("reconnect() during the retry delay subscribes at once and leaves no stale fast path behind", async () => {
+    const timer = controllableSleep()
+    const { engine, sync } = await connected(fakeEngine(), timer.sleep)
+    engine.state.eventDown = true
+    engine.drop()
+    await waitFor(() => timer.waits.length === 1, "first 1s backoff entered")
+    expect(timer.waits[0]!.ms).toBe(1_000)
+    timer.waits[0]!.release()
+    // 第 1 次重订被拒 ⇒ 循环进入 2 秒退避。
+    await waitFor(() => timer.waits.length === 2, "second 2s backoff entered")
+    expect(timer.waits[1]!.ms).toBe(2_000)
+    engine.state.eventDown = false
+    // 不释放 2 秒退避:只有 reconnect() 叫醒它才能立刻进入第 3 次订阅。
+    sync.reconnect("probe-failures")
+    await waitFor(() => engine.subscriptions() === 3 && sync.global.connected, "the sleeping retry was woken")
+    expect(timer.waits[1]!.aborted).toBe(true)
+    // 唤醒用掉了这次重订请求:接下来的掉线照常进 1 秒退避(不跳过等待直接订阅)。
+    engine.state.eventDown = true
+    engine.drop()
+    await waitFor(() => timer.waits.length === 3, "next drop enters 1s backoff instead of fast path")
+    expect(timer.waits[2]!.ms).toBe(1_000)
+    expect(engine.subscriptions()).toBe(3)
+    timer.waits[2]!.release()
+    await waitFor(() => engine.subscriptions() === 4, "the retry after one second")
     sync.dispose()
   })
 })

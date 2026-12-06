@@ -997,8 +997,6 @@ export const dict = {
   "codepuppy.ext.packageSomeEnabled": "{{count}} enabled",
   "codepuppy.ext.packageFromCatalog": "From the official catalog",
   "codepuppy.ext.packageRemoving": "Removing…",
-  "codepuppy.ext.packageRemovedPendingReload":
-    "Removed, but the app has not loaded this change yet. Restart Code Puppy.",
   "codepuppy.ext.componentOwnedByPackage": "This skill belongs to extension package “{{pack}}” and must be removed with the whole package.",
   "codepuppy.ext.removeWholePackage": "Remove the whole package",
   "codepuppy.ext.verifyPending": "Unverified",

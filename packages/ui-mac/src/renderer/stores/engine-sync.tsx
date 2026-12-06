@@ -10,6 +10,7 @@ import { createStore, produce, reconcile, type SetStoreFunction } from "solid-js
 import type { EngineEvent, FileDiff, McpElicitationRequest, McpStatus, Message, Part, Path, PermissionRequest, Project, QuestionRequest, Session, SessionStatus, Todo, VcsInfo } from "../../shared/engine-types"
 import type { EngineClient } from "../services/engine-client"
 import { streamEngineEvents } from "../services/engine-events"
+import { notifySseReconnected } from "../runtime-recovery"
 import { createApprovalEngine, createReceiptLedger, toPermissionRequest, toQuestion } from "../services/engine-approvals"
 import { authenticateMcp, createMcpControl, createMcpSignIns, toMcpElicitation } from "../services/engine-mcp-signin"
 
@@ -160,8 +161,22 @@ const isNotFound = (error: unknown) => /NotFound/.test((error as { name?: string
 
 export type EngineSync = ReturnType<typeof createEngineSync>
 
-export function createEngineSync(input: { client: EngineClient; openLink?: (url: string) => void }) {
+export function createEngineSync(input: {
+  client: EngineClient
+  openLink?: (url: string) => void
+  onActivity?: () => void
+  /** 测试可注入的退避等待,默认是随 signal 取消的 setTimeout。 */
+  sleep?: (ms: number, signal: AbortSignal) => Promise<void>
+}) {
   const { client } = input
+  const wait =
+    input.sleep ??
+    ((ms: number, signal: AbortSignal) =>
+      new Promise<void>((resolve) => {
+        if (signal.aborted) return resolve()
+        const timer = setTimeout(resolve, ms)
+        signal.addEventListener("abort", () => (clearTimeout(timer), resolve()), { once: true })
+      }))
   const api = client.api
   const ledger = createReceiptLedger(createApprovalEngine(api))
   const mcpControl = createMcpControl(api)
@@ -318,6 +333,10 @@ export function createEngineSync(input: { client: EngineClient; openLink?: (url:
     if ((event.type === "session.created" || event.type === "session.updated") && info) locate(info.id, info.directory)
     if (event.type === "server.connected") {
       setGlobal("connected", true)
+      // DESIGN-v033-core-reliability §4.1 规则 8:连上了 ⇒ 下次断开从 1 秒重新退避;不是第一次连上 ⇒ 告诉停跑的消费链传输已恢复。
+      backoff = 1_000
+      if (everConnected) notifySseReconnected()
+      everConnected = true
       void refreshProjects()
       for (const known of children.keys()) void bootstrap(known)
     } else if (event.type === "project.updated") {
@@ -339,17 +358,43 @@ export function createEngineSync(input: { client: EngineClient; openLink?: (url:
   }
 
   let controller: AbortController | undefined
-  /** 订事件流;断了按 1s → 10s 退避重订。重订的 server.connected 触发全部目录重新引导。 */
+  /** 当前这一条事件流;reconnect() 只中止它,不中止整个循环。 */
+  let stream: AbortController | undefined
+  let resubscribeNow = false
+  let backoff = 1_000
+  let everConnected = false
+  /** 订事件流;断了按 1s → 10s 退避重订(连上过就从 1s 重来)。重订的 server.connected 触发全部目录重新引导。 */
   function start() {
     if (controller) return
     const own = (controller = new AbortController())
     void (async () => {
-      for (let delay = 1_000; !own.signal.aborted; delay = Math.min(delay * 2, 10_000)) {
-        await streamEngineEvents(api, apply, { signal: own.signal, internalDirectories: client.internalDirectories }).catch((error) => console.error("[engine] event stream failed", error))
+      while (!own.signal.aborted) {
+        const current = (stream = new AbortController())
+        await streamEngineEvents(api, apply, { signal: AbortSignal.any([own.signal, current.signal]), internalDirectories: client.internalDirectories, onActivity: input.onActivity }).catch((error) =>
+          console.error("[engine] event stream failed", error),
+        )
         setGlobal("connected", false)
-        if (!own.signal.aborted) await new Promise((resolve) => setTimeout(resolve, delay))
+        if (own.signal.aborted) break
+        if (resubscribeNow) {
+          resubscribeNow = false
+          continue
+        }
+        const delay = backoff
+        backoff = Math.min(backoff * 2, 10_000)
+        // reconnect() 在退避中途中止 current ⇒ 立刻醒来重订;醒来即用掉这次重订请求,不留给下一次掉线当快路。
+        const wake = AbortSignal.any([own.signal, current.signal])
+        await wait(delay, wake)
+        resubscribeNow = false
       }
     })()
+  }
+
+  /** 非终结:中止当前事件流,由 start() 的循环立即重订;不清 store、不换 client、不触发 dispose(§4.1)。 */
+  function reconnect(reason: "stream-stall" | "probe-failures" | "probe-recovered") {
+    if (!controller || !stream) return
+    console.warn("[engine] event stream resubscribing", reason)
+    resubscribeNow = true
+    stream.abort()
   }
 
   return {
@@ -363,6 +408,7 @@ export function createEngineSync(input: { client: EngineClient; openLink?: (url:
     },
     global,
     start,
+    reconnect,
     dispose: () => (controller?.abort(), (controller = undefined)),
     on(listener: EngineSyncListener) {
       listeners.add(listener)

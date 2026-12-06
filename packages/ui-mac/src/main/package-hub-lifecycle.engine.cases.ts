@@ -323,7 +323,8 @@ test("real Supabase package exposes both enabled generation skills", async () =>
     const names = (await send("GET", "/api/skill")).json.data.map((skill: { name: string }) => skill.name)
     return ["supabase", "supabase-postgres-best-practices"].every(name => names.includes(name))
   }, "installed Supabase skill read-back")
-  expect(locationReloads).toBeGreaterThan(beforeReloads)
+  // DESIGN-v033-core-reliability §4.4 (#1919 R1): newly installed skills reach the real engine through the hot skill paths; no Location is rebuilt.
+  expect(locationReloads).toBe(beforeReloads)
   expect(refreshes).toBe(beforeRefreshes)
   const { readPackageLedgerStateV1 } = await import("./packages-store/queries")
   const installed = readPackageLedgerStateV1(root)
@@ -417,10 +418,8 @@ test("real desktop package lifecycle asks twice, applies a busy switch, and remo
   await action("ext-set-package-state", { packageId: "package:github", state: "enabled" })
   await until(async () => (await mcpStatus("github")) === "connected", "final connector reenable")
   const refreshBeforeRemove = refreshes
+  // DESIGN-v033-core-reliability §4.4:移除由 main 托管收敛就地生效,渲染进程不再补发重载。
   expect(await invoke("ext-uninstall-package", "package:github")).toMatchObject({ ok: true })
-  expect(
-    await invoke("ext-reload-request", { scope: "global", items: [], reason: "uninstalled package package:github" }),
-  ).toMatchObject({ ok: true })
   await until(async () => !(await mcpStatus("github")), "removed runtime connector")
   await until(async () => (await githubTools()).length === 0, "disabled GitHub tool inventory")
   expect(await githubTools()).toEqual([])
@@ -457,7 +456,6 @@ test("all package skills leave and return to the callable inventory and disappea
   expect((await packageSkills()).map((skill) => skill.name).sort()).toEqual(names)
   expect((await packageSkills()).every((skill) => skill.content.length > 20)).toBe(true)
   expect(await invoke("ext-uninstall-package", "package:supabase")).toMatchObject({ ok: true })
-  expect(await invoke("ext-reload-request", { scope: "global", items: [], reason: "uninstalled package package:supabase" })).toMatchObject({ ok: true })
   await until(async () => (await packageSkills()).length === 0 && !(await mcpStatus("supabase")), "all package runtime entries removed")
   expect(await packageSkills()).toEqual([])
   const after = readPackageLedgerStateV1(root)
@@ -472,16 +470,8 @@ test("removing a package whose remote connector is in the engine launch config l
   await action("ext-install-package", "package:supabase")
   expect(await refreshEngine()).toBe(true)
   await until(async () => !!(await mcpStatus("supabase")), "remote connector carried by the launch config")
-  const requested = reloadRequests.length
+  // DESIGN-v033-core-reliability §4.4:移除经托管收敛与热层就地生效,不重建 Location;热层的配置重读也不能把它带回来。
   expect(await invoke("ext-uninstall-package", "package:supabase")).toMatchObject({ ok: true })
-  expect(await invoke("ext-reload-request", { scope: "global", items: [], reason: "uninstalled package package:supabase" })).toMatchObject({ ok: true })
-  await until(() => reloadRequests.length > requested, "removal reload requested")
-  const pending = reloadRequests.slice(requested)
-  await until(() => pending.every((request) => reloadReports.some((report) => report.generation === request.generation && report.outcome === "reloaded")), "removal reload reported")
-  await until(async () => {
-    const plugins = (await send("GET", "/api/plugin")).json.data as Array<{ id: string; state: { status: string } }>
-    return plugins.some((plugin) => plugin.id === "codepuppy.ext" && plugin.state.status === "active")
-  }, "engine ready after removal")
   await until(async () => !(await mcpStatus("supabase")), "removed remote connector stays gone")
   await Bun.sleep(500)
   expect(await mcpStatus("supabase")).toBeUndefined()
@@ -532,7 +522,9 @@ test("package command switch withdraws and restores the real engine declaration"
   await action("ext-set-package-state", { packageId: "package:generic-bundle", state: "enabled" })
   await until(async () => (await commands()).includes("generic-bundle-command"), "enabled package command")
   expect(await commands()).toContain("generic-bundle-command")
+  // DESIGN-v033-core-reliability §4.4:全局包命令的启停不重建 Location —— 经显式文件与 config.updated 热加载,所以和开启一样等它生效。
   await action("ext-set-package-state", { packageId: "package:generic-bundle", state: "disabled" })
+  await until(async () => !(await commands()).includes("generic-bundle-command"), "disabled package command withdrawn")
   expect(await commands()).not.toContain("generic-bundle-command")
   await action("ext-set-package-state", { packageId: "package:generic-bundle", state: "enabled" })
   await until(async () => (await commands()).includes("generic-bundle-command"), "re-enabled package command read-back")
@@ -675,6 +667,8 @@ test("plugin MCP connects in a Location created after engine ready", async () =>
   }
 }, 120_000)
 
+// DESIGN-v033-core-reliability §4.4 (#1919 R1): a fresh skills-only install posts no reload; the content reload a linked reinstall posts
+// (origin skill-content, the package's own items) is posted through the production IPC, and the unrelated plugin MCP must survive it.
 test("plugin MCP remains connected after a skills-only package reload", async () => {
   const plugin = await installLocationPluginFixture("skills_reload_plugin")
   let skills: string | undefined
@@ -692,6 +686,9 @@ test("plugin MCP remains connected after a skills-only package reload", async ()
     expect(installed).toMatchObject({ ok: true })
     if (!installed.ok || !("packageId" in installed)) throw Error("Skills fixture not installed")
     skills = installed.packageId
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(reloadRequests.length).toBe(before)
+    expect(await invoke("ext-reload-request", { origin: "skill-content", scope: "global", items: [{ id: skills, scope: "global" }], reason: "skills package content changed" })).toMatchObject({ ok: true })
     await until(() => reloadRequests.length > before, "skills package reload requested")
     const pending = reloadRequests.slice(before)
     await until(() => pending.every(request => reloadReports.some(report => report.generation === request.generation && report.outcome === "reloaded")), "skills package reload finished")

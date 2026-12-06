@@ -40,7 +40,15 @@ const STREAM_EVENTS = set("session.text.started", "session.text.delta", "session
 const TOOL_START_EVENTS = set("session.tool.input.started", "session.tool.called")
 const shellPreview = (text: string) => (text.length <= 30_000 ? text : "...\n\n" + text.slice(-30_000))
 
-export function createProjector(api: EngineApi, emit: EngineEmit, internalDirectories: () => Promise<EngineInternalDirectories> = async () => NO_INTERNAL_DIRECTORIES) {
+/**
+ * `signal`(DESIGN-v033-core-reliability §4.1,#1919 R1):这条事件流的中止信号。投影里的每次 HTTP 读都带着它,中止即断;
+ * 中止之后这个投影器一帧也不再发 —— 迟到的应答写不回已经换了新流的 store。
+ */
+export function createProjector(api: EngineApi, write: EngineEmit, internalDirectories: () => Promise<EngineInternalDirectories> = async () => NO_INTERNAL_DIRECTORIES, signal?: AbortSignal) {
+  const emit: EngineEmit = (directory, event) => {
+    if (!signal?.aborted) write(directory, event)
+  }
+  const read = signal ? { signal } : undefined
   const directories = createSessionDirectories(api)
   const blocks = new Map<string, string[]>()
   const emitted = new Map<string, string>()
@@ -107,13 +115,13 @@ export function createProjector(api: EngineApi, emit: EngineEmit, internalDirect
   }
 
   async function snapshot(directory: string, sessionID: string, refreshTurnDiff = false) {
-    const page = await recentMessages(api, sessionID, { limit: SNAPSHOT_WINDOW })
+    const page = await recentMessages(api, sessionID, { limit: SNAPSHOT_WINDOW, signal })
     for (const message of page.context) if (message.type === "assistant") blocks.set(message.id, contentKeys(message.content))
     const listed = toMessages(sessionID, withProgress(page.context))
     noteStaged(sessionID, page.context, listed)
     const anchor = turnAnchor(listed, page.context)
     if (refreshTurnDiff && anchor) {
-      const diff = await api.session.diff({ sessionID, from: anchor.from }).catch((error) => void console.error("[engine] turn diff failed", sessionID, anchor.from, error))
+      const diff = await api.session.diff({ sessionID, from: anchor.from }, read).catch((error) => void (signal?.aborted || console.error("[engine] turn diff failed", sessionID, anchor.from, error)))
       if (diff) {
         turnDiffs.set(anchor.attach, diff)
         emit(directory, { type: "session.diff", properties: { sessionID, diff } })
@@ -138,7 +146,7 @@ export function createProjector(api: EngineApi, emit: EngineEmit, internalDirect
   async function streamPartID(sessionID: string, messageID: string, key: string) {
     let keys = blocks.get(messageID)
     if (!keys) {
-      const message = (await recentMessages(api, sessionID, { through: messageID })).context.find((item) => item.id === messageID)
+      const message = (await recentMessages(api, sessionID, { through: messageID, signal })).context.find((item) => item.id === messageID)
       keys = message?.type === "assistant" ? contentKeys(message.content) : []
       blocks.set(messageID, keys)
     }
@@ -151,9 +159,9 @@ export function createProjector(api: EngineApi, emit: EngineEmit, internalDirect
     let cursor = 0
     let output = ""
     const id = await streamPartID(sessionID, messageID, `tool:${callID}`)
-    while (progress.has(callID)) {
-      const page = await api.shell.output({ id: shellID, cursor, location: { directory } }).catch((error) => void (progress.has(callID) && console.error("[engine] shell output read failed", shellID, error)))
-      if (!page || !progress.has(callID)) return
+    while (progress.has(callID) && !signal?.aborted) {
+      const page = await api.shell.output({ id: shellID, cursor, location: { directory } }, read).catch((error) => void (progress.has(callID) && !signal?.aborted && console.error("[engine] shell output read failed", shellID, error)))
+      if (!page || !progress.has(callID) || signal?.aborted) return
       cursor = page.data.cursor
       if (page.data.output) {
         output = shellPreview(output + page.data.output)
@@ -226,7 +234,7 @@ export function createProjector(api: EngineApi, emit: EngineEmit, internalDirect
   }
 
   async function sessionInfo(directory: string, sessionID: string, type: "session.created" | "session.updated") {
-    const info = toSession(await api.session.get({ sessionID }))
+    const info = toSession(await api.session.get({ sessionID }, read))
     sessions.set(sessionID, info)
     emit(directory, { type, properties: { info } })
   }
@@ -238,13 +246,13 @@ export function createProjector(api: EngineApi, emit: EngineEmit, internalDirect
     if (type === "server.connected") return emit("global", { type, properties: {} })
     const sessionID: string | undefined = typeof data.sessionID === "string" ? data.sessionID : undefined
     if (sessionID && frame.location?.directory) directories.remember(sessionID, frame.location.directory)
-    const directory = frame.location?.directory ?? (sessionID ? await directories.of(sessionID).catch(() => "global") : "global")
+    const directory = frame.location?.directory ?? (sessionID ? await directories.of(sessionID, signal).catch(() => "global") : "global")
 
     if (PASS_THROUGH.has(type)) return emit(directory, { type, properties: data } as EngineEvent)
     if (type === "location.shutdown") return emit(directory, { type: "server.instance.disposed", properties: { directory } })
     if (type === "agent.updated" || type === "command.updated" || type === "skill.updated") return emit(directory, { type: "catalog.updated", properties: {} })
     if (event.type === "project.updated") {
-      if (!(await isListedProject(api, event.data, await internalDirectories()))) return
+      if (!(await isListedProject(api, event.data, await internalDirectories(), signal))) return
       return emit(directory, { type: "project.updated", properties: toProject(event.data) })
     }
     if (event.type === "permission.asked") return emit(directory, { type: "permission.asked", properties: toPermissionRequest(event.data) })
@@ -291,7 +299,7 @@ export function createProjector(api: EngineApi, emit: EngineEmit, internalDirect
     if (type === "session.revert.staged") {
       const boundary = data.revert.messageID as string
       staged.set(sessionID, { boundary, doomed: new Set(), ids: new Set() })
-      const page = await recentMessages(api, sessionID, { through: boundary })
+      const page = await recentMessages(api, sessionID, { through: boundary, signal })
       noteStaged(sessionID, page.context, toMessages(sessionID, page.context))
     }
     if (type === "session.inbox.enqueued") {
@@ -334,12 +342,24 @@ export function createProjector(api: EngineApi, emit: EngineEmit, internalDirect
   }
 }
 
-/** 订阅引擎事件流并投影;中止即退订。单个事件投影失败只记下,不断流。 */
-export async function streamEngineEvents(api: EngineApi, emit: EngineEmit, options: { signal: AbortSignal; internalDirectories?: () => Promise<EngineInternalDirectories> }) {
-  const project = createProjector(api, emit, options.internalDirectories)
+/**
+ * 订阅引擎事件流并投影;中止即退订。单个事件投影失败只记下,不断流。
+ * 中止时正在投影的那一帧不等它读完(它的读已随信号中止,迟到的应答也发不出去),立即返回,好让调用方马上重订。
+ */
+export async function streamEngineEvents(
+  api: EngineApi,
+  emit: EngineEmit,
+  options: { signal: AbortSignal; internalDirectories?: () => Promise<EngineInternalDirectories>; /** 事件流上收到任何一帧(含心跳注释帧)。 */ onActivity?: () => void },
+) {
+  const { signal } = options
+  const project = createProjector(api, emit, options.internalDirectories, signal)
+  const aborted = new Promise<void>((resolve) => (signal.aborted ? resolve() : signal.addEventListener("abort", () => resolve(), { once: true })))
   try {
-    for await (const event of api.event.subscribe({ signal: options.signal })) await project(event).catch((error) => console.error("[engine] event projection failed", event.type, error))
+    for await (const event of api.event.subscribe({ signal, onActivity: options.onActivity })) {
+      await Promise.race([project(event).catch((error) => void (signal.aborted || console.error("[engine] event projection failed", event.type, error))), aborted])
+      if (signal.aborted) return
+    }
   } catch (error) {
-    if (!options.signal.aborted) throw error
+    if (!signal.aborted) throw error
   }
 }

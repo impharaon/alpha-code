@@ -94,7 +94,7 @@ describe("I2:main-only 写者在 sidecar 闭包里没有调用方", () => {
     // Projection writers are outside the child import graph; injection imports only pure inputs.
     expect(importers).toEqual([])
     expect(closure).not.toContain("packages/ui-mac/src/main/engine-explicit-config.ts")
-    expect(valueImports("packages/ui-mac/src/main/codepuppy-config-injection.ts", /(^|\/)engine-config-inputs(\.ts)?$/).names.sort()).toEqual(["disabledPackageComponents", "engineModelsPath", "explicitConfigPath"])
+    expect(valueImports("packages/ui-mac/src/main/codepuppy-config-injection.ts", /(^|\/)engine-config-inputs(\.ts)?$/).names.sort()).toEqual(["engineModelsPath", "explicitConfigPath"])
   })
 
   // 片 ③(DESIGN §4.5、§4.7;措辞经编排器接受):§4.5 冻结的缺省写者(CLI 与单测用)就在 resolver.ts 里直接调这两个写者,而 resolver.ts 在闭包里 ——

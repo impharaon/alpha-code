@@ -14,8 +14,12 @@
 
 import {
   buildReloadRequest,
+  isReloadOrigin,
+  parseReloadItems,
+  parseReloadScope,
   type HubStateReason,
   type ReloadItem,
+  type ReloadOrigin,
   type ReloadOutcome,
   type ReloadReportMessage,
   type ReloadRequestMessage,
@@ -23,15 +27,85 @@ import {
 } from "./codepuppy-sidecar-messages"
 import { syncExplicitConfig } from "./engine-explicit-config"
 
-export type ReloadRequestInput = { scope: ReloadScope; items: ReloadItem[]; reason: string; force?: boolean; connectorChange?: boolean }
+export type { ReloadOrigin } from "./codepuppy-sidecar-messages"
+
+/** DESIGN-v033-core-reliability §4.4:强制只属于用户的「立即重载」;其他来源一律等会话空闲。 */
+export type ReloadRequestInput =
+  | { origin: "user-reload-now"; scope: ReloadScope; items: ReloadItem[]; reason: string; force: true }
+  | { origin: Exclude<ReloadOrigin, "user-reload-now">; scope: ReloadScope; items: ReloadItem[]; reason: string; force?: never }
+
+/** IPC `ext-reload-request` 的严格解码:来源必填且认识;force 只能搭配 user-reload-now,且它必须带 force。 */
+export function reloadRequestFromIpc(raw: unknown): { ok: true; request: ReloadRequestInput } | { ok: false; reason: string } {
+  const invalid = { ok: false as const, reason: "Invalid reload request" }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return invalid
+  const input = raw as Record<string, unknown>
+  const scope = parseReloadScope(input.scope)
+  const items = parseReloadItems(input.items)
+  if (!scope || !items || typeof input.reason !== "string" || !isReloadOrigin(input.origin)) return invalid
+  if (input.origin === "user-reload-now")
+    return input.force === true ? { ok: true, request: { origin: input.origin, scope, items, reason: input.reason, force: true } } : invalid
+  if (input.force !== undefined) return invalid
+  return { ok: true, request: { origin: input.origin, scope, items, reason: input.reason } }
+}
+
+/** 一个作用域里一个已装包的指纹:组件 ID → 种类、摘要、启停。 */
+export type LedgerPackage = { packageId: string; components: { id: string; kind: string; digest: string; enabled: boolean }[] }
+
+/**
+ * 账本提交前后的差集(§4.4):只含新增、移除、摘要或启停有变的包 ID 及其变了的组件 ID;没变就是空,不发请求。
+ * `rebuild`:差集里有云条目,或已装技能的内容变了(两侧都在、摘要不同)⇒ 需要非强制重建 Location;
+ * 其余(技能增删启停、agent / command / MCP)经热层与托管收敛就地生效。
+ */
+export function ledgerDelta(before: readonly LedgerPackage[], after: readonly LedgerPackage[]): { items: string[]; rebuild: boolean } {
+  const items: string[] = []
+  let rebuild = false
+  const was = new Map(before.map((pkg) => [pkg.packageId, pkg]))
+  const now = new Map(after.map((pkg) => [pkg.packageId, pkg]))
+  for (const packageId of new Set([...was.keys(), ...now.keys()])) {
+    const old = new Map((was.get(packageId)?.components ?? []).map((part) => [part.id, part]))
+    const next = new Map((now.get(packageId)?.components ?? []).map((part) => [part.id, part]))
+    const changed = [...new Set([...old.keys(), ...next.keys()])].filter((id) => {
+      const a = old.get(id), b = next.get(id)
+      return !a || !b || a.kind !== b.kind || a.digest !== b.digest || a.enabled !== b.enabled
+    })
+    if (!changed.length) continue
+    for (const id of [packageId, ...changed]) if (!items.includes(id)) items.push(id)
+    for (const id of changed) {
+      const a = old.get(id), b = next.get(id)
+      if (a?.kind === "cloud" || b?.kind === "cloud" || (a && b && b.kind === "skill" && a.digest !== b.digest)) rebuild = true
+    }
+  }
+  return { items, rebuild }
+}
+
+/** 一个已装包图的组件 ID;`projectPath` 缺席 = 全局安装(与账本 `effect.projectPath` 同一个 realpath)。 */
+export type ScopedPackageGraph = { packageId: string; projectPath?: string; componentIds: readonly string[] }
+
+/**
+ * §4.4「已装包的技能内容变更」(#1919 R1):链接安装的包原样重装(清单没变,账本无差集)是盘上技能内容进引擎的唯一入口。
+ * 按包实际所在的作用域非强制重建 Location;条目只取该作用域里这个包图的包 ID 与组件 ID,读不到包图时只剩包 ID。
+ */
+export function skillContentReload(packageId: string, scope: "global" | { project: string }, graphs: readonly ScopedPackageGraph[]): ReloadRequestInput {
+  const projectPath = scope === "global" ? undefined : scope.project
+  const graph = graphs.find(graph => graph.packageId === packageId && graph.projectPath === projectPath)
+  const itemScope = projectPath === undefined ? "global" as const : "project" as const
+  return {
+    origin: "skill-content",
+    scope: projectPath === undefined ? "global" : { directory: projectPath },
+    items: [packageId, ...(graph?.componentIds ?? [])].map(id => ({ id, scope: itemScope })),
+    reason: `relinked package content ${packageId}`,
+  }
+}
 
 type GenerationRecord = {
   generation: number
+  origin: ReloadOrigin
   scope: ReloadScope
   items: ReloadItem[]
   reason: string
   force: boolean
-  connectorChange: boolean
+  /** 只有宿主代码(origin host-code)为 true:重载完成后经重启队列重启引擎。 */
+  restartEngine: boolean
   applying?: boolean
   requestedAt: number
   reportedAt?: number
@@ -68,7 +142,8 @@ export function createReloadCoordinator(deps: {
   log: (line: string) => void
   /** 任何会改变「待重载」原因的事件之后调用(hub-view 据此推 `ext-hub-view-changed`)。 */
   onChange: () => void
-  restartConnectors?: () => Promise<boolean>
+  /** 宿主代码变更:ext 报 reloaded(各 Location 已空闲)之后重启引擎。 */
+  restartEngine?: () => Promise<boolean>
   applyPackageMcp?: (items: readonly ReloadItem[], phase: "engine-ready" | "reload") => Promise<void>
   now?: () => number
 }): ReloadCoordinator {
@@ -91,6 +166,7 @@ export function createReloadCoordinator(deps: {
       post(
         buildReloadRequest({
           generation: record.generation,
+          origin: record.origin,
           scope: record.scope,
           items: record.items,
           reason: record.reason,
@@ -106,18 +182,20 @@ export function createReloadCoordinator(deps: {
     request(input) {
       const record: GenerationRecord = {
         generation: ++seq,
+        origin: input.origin,
         scope: input.scope,
         items: input.items,
         reason: input.reason,
         force: input.force === true,
-        connectorChange: input.connectorChange === true || [...inFlight.values()].some(
-          (other) => other.connectorChange && !other.applying && coversScope(input.scope, other.scope),
+        // 覆盖一个还在等的宿主代码代(例如用户「立即重载」越过等待)⇒ 这一代也带着它的重启。
+        restartEngine: input.origin === "host-code" || [...inFlight.values()].some(
+          (other) => other.restartEngine && !other.applying && coversScope(input.scope, other.scope),
         ),
         requestedAt: now(),
       }
       inFlight.set(record.generation, record)
       deps.log(
-        `reload: generation ${record.generation} requested (${describeScope(record.scope)}${record.force ? ", force" : ""}) — ${record.reason}`,
+        `reload: generation ${record.generation} requested by ${record.origin} (${describeScope(record.scope)}${record.force ? ", force" : ""}) — ${record.reason}`,
       )
       send(record)
       deps.onChange()
@@ -135,9 +213,9 @@ export function createReloadCoordinator(deps: {
         void restarting.then(() => { if (inFlight.has(report.generation)) coordinator.receiveReport(report) })
         return
       }
-      if (report.outcome === "reloaded" && record.connectorChange) {
-        // ext has checked every instance idle (or honored force) and disposed it. Only a fresh
-        // engine drops startup environment overrides; keep these requests pending until ready.
+      if (report.outcome === "reloaded" && record.restartEngine) {
+        // ext has checked every instance idle (or honored force) and disposed it. Host code only takes
+        // effect in a fresh engine; keep these requests pending until it is ready.
         const covered = [...inFlight.values()]
         for (const other of covered) {
           other.applying = true
@@ -145,14 +223,14 @@ export function createReloadCoordinator(deps: {
           delete other.error
         }
         restarting = (async () => {
-          const ok = await deps.restartConnectors?.().catch(() => false)
+          const ok = await deps.restartEngine?.().catch(() => false)
           for (const other of covered) {
             delete other.applying
             if (ok) inFlight.delete(other.generation)
             else {
-              other.connectorChange = true
+              other.restartEngine = true
               other.outcome = "failed"
-              other.error = "official-connector-needs-reentry: runtime refresh failed"
+              other.error = "engine restart for host code failed"
             }
           }
           deps.onChange()
@@ -204,7 +282,7 @@ export function createReloadCoordinator(deps: {
     pendingFor(directory, itemID) {
       let latest: GenerationRecord | undefined
       for (const record of inFlight.values())
-        if (covers(record.scope, directory) && (!itemID || (record.connectorChange && record.items.some((item) => item.id === itemID))) && (!latest || record.generation > latest.generation)) latest = record
+        if (covers(record.scope, directory) && (!itemID || record.items.some((item) => item.id === itemID)) && (!latest || record.generation > latest.generation)) latest = record
       if (!latest) return
       if (latest.outcome === "failed") return { code: "reload-failed", ...(latest.error ? { detail: latest.error } : {}) }
       if (latest.outcome === "waiting") return { code: "reload-waiting", ...(latest.error ? { detail: latest.error } : {}) }

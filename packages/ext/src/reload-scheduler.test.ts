@@ -241,6 +241,90 @@ describe("reload-scheduler(I5 规则,OpenCode 2 进程级路由)", () => {
     expect(engine.state.reloads).toBe(1)
   })
 
+  // DESIGN-v033-core-reliability §4.6 F2a:冷启动首个 Location 在登记之前就用空表装完了;凭据恢复不能当「下次装载读新状态」直接报完成。
+  test("凭据恢复:还没有就绪的 Location ⇒ 记待办、不报完成;第一个 ready 到来 ⇒ 恰好一次非强制重载;别的来源仍是「无实例即完成」", async () => {
+    const engine = fakeEngine()
+    const { s, reports } = scheduler(engine.fetch)
+    s.request({ generation: 20, origin: "credential-recovery", scope: "global", reason: "credential recovery (pull-timeout)" })
+    s.request({ generation: 21, origin: "model-catalog", scope: "global", reason: "model catalog updated" })
+    await s.settled()
+    expect(engine.state.reloads).toBe(0)
+    expect(reports).toEqual([{ generation: 21, scope: "global", outcome: "reloaded", directories: [] }])
+    const token = {}
+    s.register("/a", token)
+    s.poke()
+    await s.settled()
+    expect(engine.state.reloads).toBe(0)
+    expect(reports).toHaveLength(1)
+    engine.state.active = { ses_1: running }
+    s.ready("/a", token)
+    await s.settled()
+    expect(engine.state.reloads).toBe(0)
+    expect(reports.at(-1)).toEqual({ generation: 20, scope: "global", outcome: "waiting", directories: ["/a"], error: "1 session(s) busy" })
+    engine.state.active = {}
+    s.poke()
+    await s.settled()
+    expect(engine.state.reloads).toBe(1)
+    expect(reports.at(-1)).toEqual({ generation: 20, scope: "global", outcome: "reloaded", directories: ["/a"] })
+  })
+
+  test("凭据恢复:已登记但还没就绪 ⇒ 仍记待办;另一个 token 的 ready 不算", async () => {
+    const engine = fakeEngine()
+    const { s, reports } = scheduler(engine.fetch)
+    const token = {}
+    s.register("/a", token)
+    s.ready("/a", {})
+    s.request({ generation: 22, origin: "credential-recovery", scope: "global", reason: "credential recovery (table-unreadable)" })
+    await s.settled()
+    expect(engine.state.reloads).toBe(0)
+    expect(reports).toEqual([])
+    s.ready("/a", token)
+    await s.settled()
+    expect(engine.state.reloads).toBe(1)
+    expect(reports).toEqual([{ generation: 22, scope: "global", outcome: "reloaded", directories: ["/a"] }])
+  })
+
+  // DESIGN-v033-core-reliability §4.6 F2c:活动查询未知时没有任何事件会再叫醒它 —— 自己有界重试,连续 3 次未知 ⇒ 报 failed 具名原因;会话忙仍只等、不重载。
+  test("活动查询未知 ⇒ 不等事件、自己有界重试;恢复了就照常重载", async () => {
+    const engine = fakeEngine("throw")
+    const reports: ReloadReport[] = []
+    const s = createReloadScheduler({ engine: () => engine.fetch, report: (r) => void reports.push(r), log: () => {}, error: () => {}, statusTimeoutMs: 20, retryDelayMs: 10 })
+    s.register("/a", {})
+    s.request({ generation: 23, origin: "ledger-commit", scope: "global", reason: "x" })
+    await s.settled()
+    expect(reports.map((r) => r.outcome)).toEqual(["waiting"])
+    engine.state.active = {}
+    for (const deadline = Date.now() + 2_000; engine.state.reloads === 0 && Date.now() < deadline; ) await Bun.sleep(5)
+    await s.settled()
+    expect(engine.state.reloads).toBe(1)
+    expect(reports.map((r) => r.outcome)).toEqual(["waiting", "reloaded"])
+  })
+
+  test("活动查询连续 3 次未知 ⇒ 报 failed 具名原因、不重载、不再自己重试;会话忙只报 waiting 不重试", async () => {
+    const engine = fakeEngine(500)
+    const reports: ReloadReport[] = []
+    const s = createReloadScheduler({ engine: () => engine.fetch, report: (r) => void reports.push(r), log: () => {}, error: () => {}, statusTimeoutMs: 20, retryDelayMs: 10 })
+    s.register("/a", {})
+    s.request({ generation: 24, origin: "ledger-commit", scope: "global", reason: "x" })
+    for (const deadline = Date.now() + 2_000; !reports.some((r) => r.outcome === "failed") && Date.now() < deadline; ) await Bun.sleep(5)
+    await s.settled()
+    expect(engine.state.reloads).toBe(0)
+    expect(reports.map((r) => r.outcome)).toEqual(["waiting", "failed"])
+    expect(reports.at(-1)?.error).toBe("engine status unavailable 3 times — use reload now or restart the app")
+    const statusChecks = () => engine.state.requests.filter((request) => new URL(request.url).pathname === "/api/session/active").length
+    const checksAfterFailure = statusChecks()
+    await Bun.sleep(60)
+    expect(statusChecks()).toBe(checksAfterFailure)
+    engine.state.active = { ses_1: running }
+    s.request({ generation: 25, origin: "ledger-commit", scope: "global", reason: "y" })
+    await s.settled()
+    const busyChecks = statusChecks()
+    await Bun.sleep(60)
+    expect(statusChecks()).toBe(busyChecks)
+    expect(engine.state.reloads).toBe(0)
+    expect(reports.at(-1)).toEqual({ generation: 25, scope: "global", outcome: "waiting", directories: ["/a"], error: "1 session(s) busy" })
+  })
+
   test("只因同一个 token 注销:同目录重建后,旧 Cleanup 迟到的注销不注销新的那一份", async () => {
     const engine = fakeEngine()
     const { s, reports } = scheduler(engine.fetch)

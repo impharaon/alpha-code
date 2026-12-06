@@ -58,7 +58,7 @@ import { desktopResourcesRequired, type DesktopResourceSource, type DesktopResou
 import { defaultDesktopResourceSource, forkDesktopResources } from "./fork-desktop-resources"
 import { syncSecretFiles } from "./codepuppy-secret-files"
 import { buildCredentialTable, mainCredentialLayout } from "./codepuppy-credential-table"
-import { answerCredentialsMessage, attachCredentialPublication, type CredentialsMessage } from "./sidecar-credentials"
+import { answerCredentialsMessage, attachCredentialPublication, createCredentialRecovery, type CredentialsMessage } from "./sidecar-credentials"
 import { customProviderSecretValues } from "./codepuppy-byok-keys"
 import { ignoredConfigProviderBlocks, ignoredConfigRemoteMcpEntries } from "./ext-config"
 import { readCustomProviderRecords } from "./custom-provider-records"
@@ -232,11 +232,6 @@ export type SpawnLocalServerOptions = {
   codepuppySidecar?: CodePuppySidecarHost
   /** R8: rewrite an explicit connector cwd through its existing writer; `location` means the chosen folder is the reconnect Location. */
   connectorWorkspace?: (identity: { directory: string; server: string }, folder: string) => import("./connector-workspace-binding").ConnectorWorkspaceBinding
-  /**
-   * DESIGN-stored-credentials-fence §4.2:引擎拉取凭据表超时(`credentials.unavailable`)或主进程读不出表时,请求既有的 `credential-change` 重启
-   * (index.ts 接到 requestSidecarRespawn:既有队列与自愈阶梯,有界)。
-   */
-  requestRespawn?: (trigger: "credential-change") => void
 }
 
 /** DESIGN-stored-credentials-fence §4.3:T1 / P / T2 的整表(codepuppy-credential-table.ts,测试里扮演 main 的也用它)。 */
@@ -358,7 +353,8 @@ export function __resetIgnoredConfigProvidersLogForTests(): void {
 /** sidecar 子进程树按 endpoint 放行的键:网页、平台模型代理与账户;`cloud`、`mcp` 不在内(#1897)。 */
 export const SIDECAR_ENDPOINT_KEYS: ReadonlySet<string> = new Set(["web", "platform", "account"])
 
-function refreshConfiguredEgressDestinations(userDataPath: string) {
+/** fork 时一次;DESIGN-v033-core-reliability §4.5(#1919):托管 MCP 收敛之前再热替换一次(失败同样清空,绝不保留旧集合)。 */
+export function refreshConfiguredEgressDestinations(userDataPath: string) {
   const selection = endpointRouteSelection()
   try {
     let mcpServers: ReturnType<typeof installedMcpDestinations> = []
@@ -1215,21 +1211,26 @@ export async function spawnLocalServer(
         launches,
       })
     : undefined
+  // secrets 设计 v3.6 §4.3.2:这一代写盘后有回执推送的发送口(start 发出之后才登记;子进程退出即撤)
+  let credentialPublication: ReturnType<typeof attachCredentialPublication> | undefined
+  // DESIGN-v033-core-reliability §4.6(修订 DESIGN-stored-credentials-fence §4.2):拉取超时 / 读表失败不重启引擎 —— 推当前整表(T2a,等回执),
+  // 读不出就有界退避重试,成功后请求一次非强制的 credential-recovery 重载;一次卡住来的好几次合并成一次,这一代退出即停。
+  const credentialRecovery = createCredentialRecovery({
+    push: () => credentialPublication?.push() ?? Promise.reject(new Error("credential channel not attached")),
+    requestReload: (reason) => options.codepuppySidecar?.credentialRecovery(reason),
+    log: (line) => getLogger()?.warn(line),
+  })
   // DESIGN-stored-credentials-fence §4.2:引擎装载配置之前的拉取 —— 同步建表并回复(收到与回复之间没有 await)。
-  let credentialRespawnRequested = false
   const credentialReplies = {
     table: () => credentialTable(options.userDataPath, credentialLog),
     post: (message: CredentialsMessage) => control.post(message),
-    // 一次卡住会来好几次(一次装载拉两份文档、几个 Location 同时装载):每一代只请求一次重启(② 审查第 1 条)
-    respawn: () => {
-      if (credentialRespawnRequested) return
-      credentialRespawnRequested = true
-      options.requestRespawn?.("credential-change")
+    recover: (reason: "pull-timeout" | "table-unreadable") => {
+      // 非当前代(已退出)的子进程发来的不处理。
+      if (exited) return void getLogger()?.warn(`Code Puppy credentials: ${reason} from an exited engine generation ignored`)
+      credentialRecovery.recover(reason)
     },
     log: (line: string) => getLogger()?.warn(line),
   }
-  // secrets 设计 v3.6 §4.3.2:这一代写盘后有回执推送的发送口(start 发出之后才登记;子进程退出即撤)
-  let credentialPublication: ReturnType<typeof attachCredentialPublication> | undefined
   // SPEC-engine-config-fence BR-03(DESIGN-engine-config-fence §4.5):ext 的工具策略改写由 main 写进这一代 sidecar 环境算出的数据目录(ext 读的同一处),写完再回复
   const toolPolicyBaseDir = defaultPolicyBaseDir(engineStorage.data)
   // #1886 r2:任务卡、App 视图只对交互用引擎;自动化那一代照样中继技能同意,但不接管界面。
@@ -1315,6 +1316,7 @@ export async function spawnLocalServer(
     for (const pending of pendingProxies.values()) pending.reject(Error("Sidecar exited before plugin MCP proxy publication"))
     pendingProxies.clear()
     if (state.pushCredentialTable === pushThisGeneration) state.pushCredentialTable = undefined
+    credentialRecovery.close()
     credentialPublication?.detach()
     clearOfficialConnectorRuntimeOnExit(runtimeGeneration)
     stopExplicitConfigWatch()

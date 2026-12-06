@@ -139,11 +139,11 @@ describe("hub-bridge", () => {
   test("main → ext 的重载请求:挂上处理者之前到的按序缓存、挂上时补交;形状不对的丢弃;报告过得了 main 的解析", () => {
     const { port, sent, deliver } = fakePort()
     const bridge = createHubBridge(port, { log: () => {} })
-    deliver(buildReloadRequest({ generation: 1, scope: "global", items: [], reason: "early" }))
+    deliver(buildReloadRequest({ origin: "ledger-commit", generation: 1, scope: "global", items: [], reason: "early" }))
     deliver({ type: "codepuppy.reload.request", generation: 2, scope: "everywhere", items: [], reason: "bad" })
     const got: number[] = []
     bridge.onReloadRequest((message) => void got.push(message.generation))
-    deliver(buildReloadRequest({ generation: 3, scope: { directory: "/w" }, items: [], reason: "late", force: true }))
+    deliver(buildReloadRequest({ origin: "user-reload-now", generation: 3, scope: { directory: "/w" }, items: [], reason: "late", force: true }))
     expect(got).toEqual([1, 3])
     bridge.report({ generation: 3, scope: { directory: "/w" }, outcome: "waiting", directories: ["/w"], error: "1 session(s) busy" })
     expect(parseCodePuppySidecarInbound(sent.at(-1))).toEqual({

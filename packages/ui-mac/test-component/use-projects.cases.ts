@@ -236,6 +236,7 @@ const { ToastViewport } = await import("../src/renderer/codepuppy-ui/Toast")
 const { failImageSends } = await import("../src/renderer/codepuppy-ui/pending-image-sends")
 
 const { useCodePuppyProjects } = await import("../src/renderer/sidebar/use-projects")
+const { serverInfoFor } = await import("./server-info.fixture")
 const { projectSidebarGroups } = await import("../src/renderer/sidebar/project-display")
 const { replayRuntimeRecoveryState, subscribeCatalogUpdated, subscribeRuntimeRecovery } = await import(
   "../src/renderer/runtime-recovery"
@@ -250,7 +251,7 @@ const { composerModel, setComposerModel, setComposerAgent, resetComposerModelPro
 const { createModelContract } = await import("../src/renderer/codepuppy-ui/model-contract")
 const { CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID } = await import("../src/shared/codepuppy-config")
 
-const serverInfo: ServerInfo = { baseUrl: SIDECAR.http.url, fetch: ((input, init) => engine.fetch(input, init)) as typeof fetch }
+const serverInfo: ServerInfo = serverInfoFor({ baseUrl: SIDECAR.http.url, fetch: ((input, init) => engine.fetch(input, init)) as typeof fetch })
 const tick = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms))
 async function waitFor(assertion: () => void, timeoutMs = 3_000) {
   const deadline = Date.now() + timeoutMs
@@ -401,11 +402,14 @@ test("R1 Major1:自探建立的 provisional 连接,同代权威 ready 必须强�
   const provisional = api.sdk()
 
   // 同代权威 ready:不得因「同 generation 且已有 client」跳过 —— provisional 连接可能
-  // 应答自将死的旧进程,必须重建 client + 重拉 + 重订阅(以 client 身份变化为证)。
+  // 应答自将死的旧进程,必须重拉 + 重订阅。客户端是服务器唯一的那一个(DESIGN-v033-core-reliability §4.3,
+  // 不再按连接自建),所以以「项目又重拉了一次」为证。
+  const projectReads = () => engine.calls.filter((call) => call.path === "/api/project").length
+  const before = projectReads()
   bridgeCb!({ status: "ready", generation: 6, reason: "structural" })
-  await tick()
-  expect(api.sdk()).toBeDefined()
-  expect(api.sdk()).not.toBe(provisional)
+  await waitFor(() => expect(projectReads()).toBeGreaterThan(before))
+  expect(api.sdk()).toBe(provisional)
+  expect(api.sdk()).toBe(serverInfo.client)
 })
 
 test("R1 Major2:迟到的 getState 回放不得回退新状态;完全相同的 ready 允许重复广播", async () => {

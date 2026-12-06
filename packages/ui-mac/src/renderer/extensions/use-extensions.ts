@@ -16,8 +16,7 @@ import { CN_MIRROR_ENV } from "../../shared/cn-mirrors"
 import { createStore } from "solid-js/store"
 import { createEffect, createMemo, createSignal, on, onCleanup, untrack, type Accessor } from "solid-js"
 // CLIENT subpath only — the v2 barrel pulls Node-only deps that break the renderer (see ADR-008).
-import { createEngineClient, type EngineClient } from "../services/engine-client"
-import { streamEngineEvents } from "../services/engine-events"
+import { type EngineClient } from "../services/engine-client"
 import { authenticateMcp as authenticateEngineMcp, createMcpControl, createMcpSignIns } from "../services/engine-mcp-signin"
 import type { ServerInfo } from "../sidebar/use-projects"
 import type { CatalogEntry, InstalledState, McpConfig, McpInstallSpec, RuntimeCheck } from "./catalog-types"
@@ -119,9 +118,7 @@ export type ActionResult =
 type ExtApi = ElectronAPI["ext"]
 type Awaited1<T> = T extends Promise<infer U> ? U : never
 
-export type LocalPackageUninstallResult =
-  | (Extract<Awaited1<ReturnType<ExtApi["uninstallPackage"]>>, { ok: true }> & { reloadPending?: true })
-  | Extract<Awaited1<ReturnType<ExtApi["uninstallPackage"]>>, { ok: false }>
+export type LocalPackageUninstallResult = Awaited1<ReturnType<ExtApi["uninstallPackage"]>>
 
 // ── REQ-128 Phase 4 `#810`:签名 package / 套件安装意图的数据层形状 ──────────────────────────
 //
@@ -368,8 +365,8 @@ export interface ExtensionsApi {
   revokeSession(catalogId: string, directory: string, name: string): Promise<ActionResult>
   /** Uninstall any installed item by its receipt (fs/plugin/mcp) — files/config/secrets + receipt. */
   uninstall(receipt: InstallReceipt): Promise<ActionResult>
-  /** REQ-104 #395:启停(global 收据;project 组无开关)。main 侧账本+投影原子翻转;
-   *  fs 类翻转后 dispose 引擎使投影生效;mcp 的 live connect 由调用方按需衔接。 */
+  /** REQ-104 #395:启停(global 收据;project 组无开关)。main 侧账本+投影原子翻转,
+   *  是否重建 Location 由 main 按账本差集决定(DESIGN-v033-core-reliability §4.4)。 */
   setInstallState(receipt: InstallReceipt, state: "enabled" | "disabled", opts?: { confirmExpiredReview?: boolean }): Promise<ActionResult>
   /** True if this catalog entry is already installed (MCP via SDK truth; others via receipts). */
   isInstalled(entry: CatalogEntry | CatalogPackageViewV1): boolean
@@ -384,7 +381,7 @@ export interface ExtensionsApi {
   /** REQ-234 `#1529`:「现在重载(会打断正在输出的回答)」—— 唯一的强制入口。缺省 = 全部;给目录 = 只重载那个项目。
    *  只是请 ext 调度器跳过「等空闲」,结果看 `store.hubRows`。返回 false = 请求本身没被受理。 */
   refreshEngine(directory?: string): Promise<boolean>
-  /** REQ-234 `#1529`:请 ext 调度器在所有会话空闲时重载全部(内置治理面板、导入 agent 等)。返回 false = 没受理。 */
+  /** REQ-234 `#1529`:请 ext 调度器在所有会话空闲时重载全部(内置治理面板)。返回 false = 没受理。 */
   requestEngineReload(reason: string): Promise<boolean>
   /** REQ-018 T7:刷新引擎已知的 agents(内置 + 自建)供 Agent tab 呈现。 */
   reloadAgents(): Promise<void>
@@ -578,7 +575,7 @@ export function useExtensions(
    *  不在这里 dispose、不等它发生。返回 false = 请求本身没被受理(这时才如实说「要重启」)。 */
   async function requestReload(scope: ReloadScope, reason: string, items: ReloadItem[] = [], force = false): Promise<boolean> {
     try {
-      const r = await extIpc.reloadRequest({ scope, items, reason, ...(force ? { force: true } : {}) })
+      const r = await extIpc.reloadRequest(force ? { origin: "user-reload-now", scope, items, reason, force: true } : { origin: "ledger-commit", scope, items, reason })
       return r?.ok === true
     } catch {
       return false
@@ -862,24 +859,21 @@ export function useExtensions(
     const built = uninstallIntentFor(receipt, selectedProjectDir)
     if (!built.ok) return { ok: false, reason: built.reason }
     const res = await extIpc.uninstallV2(built.intent)
+    // DESIGN-v033-core-reliability §4.4(#1919):重载请求只由 main 按账本差集发;MCP 由 main 的托管收敛就地移除,
+    // 技能 / agent / 命令经热层生效。渲染进程在这里不再补发重载。
     if (res.ok && receipt.type === "mcp" && receipt.scope === "project") {
-      const requested = await requestReload({ directory: selectedProjectDir! }, `uninstalled project mcp ${receipt.name}`)
       setStore("mcp", withoutProjectOnlyLiveMcp(store.mcp, [receipt], store.receipts))
       await Promise.all([loadInstalls(selectedProjectDir), loadStatus(), loadHubView()])
-      return requested ? res : { ...res, reason: "reload-pending" }
+      return res
     }
-    // I-11:main 在同一次卸载后经 convergeManagedMcp 把该名从已加载的 Location 移除。
     await Promise.all([loadStatus(), loadInstalls()])
-    // fs/plugin removal needs a rescan(REQ-234 `#1529`:请 ext 调度器重载);cloud 只动账本(引擎无状态)无需重载。
-    if (res.ok && receipt.type !== "mcp" && receipt.type !== "cloud") await requestReload("global", `uninstalled ${receipt.type} ${receipt.name}`)
     void loadHubView()
     if (receipt.type === "agent") void loadAgents()
     return res
   }
 
-  /** REQ-104 #395:启停(仅 global 收据;project 组无开关)。main 侧原子翻转(mcp/agent/plugin =
-   *  journaled config 事务 + 账本;skill = 账本,投影由引擎侧注入门消费);fs 类随后 dispose 引擎
-   *  使投影立即生效;mcp 的 live connect/disconnect 由调用方(hub 开关)按语义衔接。 */
+  /** REQ-104 #395:启停(仅 global 收据;project 组无开关)。main 侧原子翻转(账本 + 热层投影);
+   *  MCP 由 main 托管收敛,要不要重建 Location 由 main 按账本差集决定(DESIGN-v033-core-reliability §4.4)。 */
   async function setInstallState(
     receipt: InstallReceipt,
     state: "enabled" | "disabled",
@@ -896,12 +890,8 @@ export function useExtensions(
     if (!res.ok) return res
     // I-11(design v9 §5):有账本记录的全局 MCP 由 main 收敛(只拒它自己的待答审批再断开),渲染进程不再拒审批或连断。
     await loadInstalls()
-    // Codex r1 Blocker 3:账本已翻(committed),但 fs 类的运行面靠重载生效。REQ-234 `#1529`:重载交给 ext 调度器
-    // (等会话空闲);请求没被受理才如实回 reload-pending,其余由该行的三档状态说。
-    const requested =
-      receipt.type === "mcp" || receipt.type === "cloud" || (await requestReload("global", `set ${receipt.type} ${receipt.name} ${state}`, [{ id: receipt.id, scope: "global" }]))
+    // DESIGN-v033-core-reliability §4.4(#1919):要不要重建由 main 按账本差集决定;仍在途时由该行的三档状态说。
     void loadHubView()
-    if (!requested) return { ok: true, reason: "reload-pending" }
     if (receipt.type === "agent") void loadAgents()
     return res
   }
@@ -944,15 +934,11 @@ export function useExtensions(
         void loadHubView()
       }
     }
+    // 只经服务器的共享事件流(DESIGN-v033-core-reliability §4.3);没给就没有事件。
     const shared = server()?.events
-    if (shared) {
-      const stop = shared(onEvent)
-      abort.signal.addEventListener("abort", stop, { once: true })
-      return
-    }
-    await streamEngineEvents(c.api, onEvent, { signal: abort.signal, internalDirectories: c.internalDirectories }).catch(() => {
-      /* aborted on cleanup / transient */
-    })
+    if (!shared) return
+    const stop = shared(onEvent)
+    abort.signal.addEventListener("abort", stop, { once: true })
   }
 
   // A2 (lazy): stay dormant until the hub is first opened — no mcp.status fetch / 3rd SSE at startup.
@@ -966,7 +952,7 @@ export function useExtensions(
     activated = true
     const gen = ++generation
     abortRef = new AbortController()
-    client = createEngineClient({ type: "sidecar", variant: "base", http: { url: info.baseUrl } }, info.fetch ? { fetch: info.fetch } : {})
+    client = info.client
     setStore("mcp", {})
     void loadStatus()
     void loadInstalls()
@@ -1142,11 +1128,8 @@ export function useExtensions(
     const r = await extIpc.uninstallPackage(packageId)
     if (!r.ok) return r
     await loadInstalls()
-    // G20 的第二半:整包移除之后不重载 ⇒ 那些技能仍然被引擎注入着,一直到下次重启。
-    // REQ-234 `#1529`:请 ext 调度器重载;请求没被受理如实回 reloadPending,由调用方说「待重载」。
-    const requested = await requestReload("global", `uninstalled package ${packageId}`)
+    // DESIGN-v033-core-reliability §4.4(#1919):整包移除后的技能 / 连接器收敛与必要的重建都由 main 在提交时按差集发起。
     void loadHubView()
-    if (!requested) return { ...r, reloadPending: true }
     return r
   }
 

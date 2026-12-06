@@ -144,12 +144,14 @@ export function createSecretMask(
     // Preserve the engine's actual class prototype across the separately bundled extension boundary.
     return Object.create(Object.getPrototypeOf(cause), Object.fromEntries(Object.entries({ ...fields, _tag: source._tag }).map(([key, value]) => [key, { value, enumerable: true, configurable: true, writable: true }])))
   }
-  const metadata = (value?: Tool.Metadata): Tool.Metadata => {
-    const { [DISPLAY_KEY]: display, ...dynamic } = value ?? {}
+  // Design §4.11.2, S2: whatever `codepuppyDisplay` the payload carries is dropped; only the policy's snapshot for this
+  // call (taken at begin) is attached. A plugin tool outside the display wrapper can report its own through progress.
+  const metadata = (value: Tool.Metadata | undefined, state: CallState | undefined): Tool.Metadata => {
+    const { [DISPLAY_KEY]: _, ...dynamic } = value ?? {}
     const masked = project(dynamic)
     return {
       ...(typeof masked === "object" && masked !== null ? masked : { output: ProtectedFiles.REDACTED }),
-      ...(display === undefined ? {} : { [DISPLAY_KEY]: display }),
+      ...(state?.display === undefined ? {} : { [DISPLAY_KEY]: state.display }),
     }
   }
   // The policy's own unattended denial survives hiding so the automation still records the run failed; its sentence is
@@ -268,7 +270,7 @@ export function createSecretMask(
   }
   const finishProgress = async (state: CallState | undefined, failed: boolean, call: MaskCall) => {
     if (!state?.publish) return
-    const safe = failed ? hiddenMetadata(state) : { ...withAttachments(state, call, metadata(state.last), state.last?.toolCalls), ...state.runtime }
+    const safe = failed ? hiddenMetadata(state) : { ...withAttachments(state, call, metadata(state.last, state), state.last?.toolCalls), ...state.runtime }
     await state.publish(safe)
     state.published = safe
   }
@@ -403,7 +405,7 @@ export function createSecretMask(
               : input.result.content === undefined
                 ? undefined
                 : await Promise.all(input.result.content.map((item, index) => index >= fixed || (item.type === "text" && index === fixed - 1 && item.text === runtime.notice) ? Promise.resolve(item) : content(item))),
-          metadata: { ...withAttachments(state, input.call, metadata(payload.metadata), input.result.metadata?.toolCalls), ...shellRuntime(payload.metadata, input.facts).fields, ...(view ? { truncated: payload.metadata?.truncated } : {}) },
+          metadata: { ...withAttachments(state, input.call, metadata(payload.metadata, state), input.result.metadata?.toolCalls), ...shellRuntime(payload.metadata, input.facts).fields, ...(view ? { truncated: payload.metadata?.truncated } : {}) },
         }
         await finishProgress(state, false, input.call)
         return result
@@ -442,7 +444,7 @@ export function createSecretMask(
         const error = new Constructor({
           message: text(input.error.message),
           error: permissionCause(input.error, "mask"),
-          metadata: withAttachments(state, input.call, metadata(await mutationProjection(raw, state) as Tool.Metadata), raw.toolCalls),
+          metadata: withAttachments(state, input.call, metadata(await mutationProjection(raw, state) as Tool.Metadata, state), raw.toolCalls),
         })
         await finishProgress(state, false, input.call)
         return error
@@ -474,7 +476,7 @@ export function createSecretMask(
         if (state?.failed) throw secretMaskFailure("HIDDEN_PRIOR", "Hidden tool output")
         const runtime = shellRuntime(input.update, input.facts).fields
         if (state) { state.last = input.update; state.runtime = runtime }
-        const safe = { ...withAttachments(state, input.call, metadata(input.update), input.update.toolCalls), ...runtime }
+        const safe = { ...withAttachments(state, input.call, metadata(input.update, state), input.update.toolCalls), ...runtime }
         if (state) state.published = safe
         return safe
       } catch (cause) {

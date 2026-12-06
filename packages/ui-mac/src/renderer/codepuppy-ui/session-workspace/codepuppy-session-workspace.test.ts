@@ -185,8 +185,10 @@ describe("REQ-125 C1b I1 and Recovery static ratchets", () => {
   test("composer instance is keyed by identity; the per-identity stash captures/restores on remount (I8-bound)", () => {
     // The gate unmounts the composer when a session turns out to be a child (info late). A
     // per-identity draft stash captures the draft on that unmount and re-injects it on remount,
-    // so unmount is not unrecoverable loss.
-    expect(dock).toContain("createComposerDraftStash")
+    // so unmount is not unrecoverable loss. The stash is window-level (#1957): the dock itself
+    // remounts on a project switch, so a stash created inside it would drop every draft.
+    expect(dock).toContain('import { sessionDraftStash } from "../../stores/session-drafts"')
+    expect(dock).not.toContain("createComposerDraftStash")
     expect(dock).toMatch(/<SessionComposerMount\b[\s\S]*?drafts=\{draftStash\}/)
     // Root fix (round 4): the composer instance is KEYED by identity — a same-workspace session
     // switch tears down the old instance (its cleanup captures under its own keyed key) and
@@ -196,9 +198,9 @@ describe("REQ-125 C1b I1 and Recovery static ratchets", () => {
     expect(composerMount).toContain("when={mount()}")
     expect(composerMount).toContain("keyed")
     // restore/capture use the memoized mounted identity key, never a cleanup-time re-read of identity().
-    expect(composerMount).toContain("initialText: props.drafts.restore(key)")
+    expect(composerMount).toContain("const draft = props.drafts.restore(key)")
     expect(composerMount).toContain("initialText={mounted.initialText}")
-    expect(composerMount).toMatch(/onDraftCapture=\{[^}]*props\.drafts\.capture\(mounted\.key,\s*draft\)/)
+    expect(composerMount).toMatch(/onDraftSnapshot=\{[^}]*props\.drafts\.capture\(mounted\.key,\s*draft\)/)
     expect(composerMount).not.toMatch(/capture\(identityKey\(/)
     // Identity undefined ⇒ no composer, just a light placeholder (mounts once identity resolves;
     // avoids the empty-key drop).

@@ -146,8 +146,14 @@ test("main watcher updates user last-good and factory skills separately; malform
   const until=async(check:()=>boolean)=>{for(let n=0;n<80;n++){if(check())return true;await Bun.sleep(25)}return false}
   const atomic=(file:string,text:string)=>{fs.writeFileSync(file+".tmp",text);fs.renameSync(file+".tmp",file)}
   try {
-    atomic(input.userConfig,'{"commands":{"two":{"template":"2"}}}')
-    expect(await until(()=>fs.readFileSync(files.explicitConfig,"utf8").includes('"two"'))).toBe(true)
+    // fs.watch can return before the OS has finished registering the directory (macOS FSEvents under load), so a write made
+    // right after it may produce no event. Re-issue the same write until the first event is observed; later steps need no retry.
+    let seen=false
+    for(let attempt=0;attempt<6&&!seen;attempt++){
+      atomic(input.userConfig,'{"commands":{"two":{"template":"2"}}}')
+      seen=await until(()=>fs.readFileSync(files.explicitConfig,"utf8").includes('"two"'))
+    }
+    expect(seen).toBe(true)
     const good=fs.readFileSync(files.explicitConfig,"utf8")
     atomic(input.userConfig,"{broken")
     expect(await until(()=>logs.some(line=>line.includes("keeping the previous engine config")))).toBe(true)

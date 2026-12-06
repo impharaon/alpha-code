@@ -4,7 +4,7 @@ export { RootShell, EngineGate, ShellRoutes, WorkspaceTerminal, PluginSessionLif
 export { resolveShellRoute, type ShellRouteOutcome } from "./routes"
 export { notificationFor, type ShellNotification } from "./notifications"
 export { setShellMode, shellMode, openSettingsSection, settingsSectionNow } from "./mode"
-export { ChatSidebar, visibleProjectGroups, archivedProjectCount } from "./chat-sidebar"
+export { ChatSidebar, visibleProjectGroups, archivedProjects } from "./chat-sidebar"
 export { problemItems } from "./palette-problems"
 export { commandItems, extensionItems, fileSource, relativeDay, sessionItems, settingsItems } from "./palette-sources"
 export { RailAccountMenu, UpdaterPill, avatarInitials, windowRailMenuApi, type RailMenuApi } from "./rail-menu"

@@ -358,7 +358,8 @@ export function createEngineClient(conn: Conn.Any, options: EngineClientOptions 
   const file = {
     async list(directory: string, sub = ""): Promise<FileNode[]> {
       const listed = await api.file.list({ ...at(directory), ...(sub ? { path: sub } : {}) })
-      return toFileNodes(sub ? `${directory}/${sub}` : directory, listed.data)
+      // 条目 path 恒相对请求的 location(项目根),不相对 sub:基准永远是项目根,否则子目录名会被拼两次(#1942)。
+      return toFileNodes(directory, listed.data)
     },
     async read(directory: string, filePath: string, signal?: AbortSignal): Promise<FileContent> {
       const url = `${origin}/api/fs/read/${filePath.split("/").map(encodeURIComponent).join("/")}?location%5Bdirectory%5D=${encodeURIComponent(directory)}`

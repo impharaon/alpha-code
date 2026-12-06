@@ -170,6 +170,29 @@ describe("设置页自动保存", () => {
     expect(settings.failureText(new Error("x: revision-conflict"))).toBe("设置刚被别处改过,请重试")
     expect(settings.failureText(new Error("boom"))).toBe("保存失败")
   })
+
+  test("账户、模型、运行环境三节之间直接互切(六个方向):页头与正文都换成选中的那一节", async () => {
+    const bodies = { account: "余额与近七日用量", models: "自带密钥与平台模型", runtimes: "本机组件" } as const
+    const offs = (Object.keys(bodies) as (keyof typeof bodies)[]).map((id) =>
+      settings.registerSettingsSlot(id, () => Object.assign(document.createElement("p"), { textContent: bodies[id] })),
+    )
+    try {
+      const fake = fakeApi({ ok: true, value: CODEPUPPY_SETTINGS_DEFAULTS, revision: "0" })
+      const store = createRoot(() => settings.createSettingsStore(fake.api))
+      const [section, setSection] = createSignal<keyof typeof bodies>("account")
+      mount(() => settings.SettingsPage({ get section() { return section() }, store }))
+      await flush(5)
+      for (const next of ["models", "runtimes", "account", "runtimes", "models", "account"] as const) {
+        setSection(next)
+        await flush()
+        expect(text(host.querySelector("h1"))).toBe(settings.settingsSection(next).label)
+        const body = text(host.querySelector("[data-settings-section]"))
+        expect(body).toBe(bodies[next])
+      }
+    } finally {
+      for (const off of offs) off()
+    }
+  })
 })
 
 describe("⌘K 搜索与命令", () => {
@@ -458,6 +481,92 @@ describe("外壳", () => {
     shell.openSettingsSection("account")
     await flush(30)
     expect(text(page())).toContain("登录后可以查看账户与用量")
+  })
+})
+
+describe("对话左栏", () => {
+  const session = (id: string, title: string, directory: string) => ({ id, title, directory, projectID: "p_" + directory, updated: 1 })
+  const project = (worktree: string, sessions: ReturnType<typeof session>[]) => ({
+    id: "p_" + worktree,
+    worktree,
+    name: worktree.split("/").pop()!,
+    directories: [worktree],
+    sessions,
+    loaded: true,
+  })
+  /** 假的项目 store:只记录改名请求。 */
+  function fakeProjects(projects: ReturnType<typeof project>[]) {
+    const renames: Array<[string, string]> = []
+    const api = {
+      store: { projects, ready: true, error: false },
+      reload: async () => {},
+      renameSession: async (id: string, title: string) => {
+        renames.push([id, title])
+        return true
+      },
+      copySession: async () => undefined,
+      deleteSession: async () => true,
+    }
+    return { api: api as never, renames }
+  }
+  /** Kobalte 菜单在指针按下时打开、在指针抬起时选中(与真实点击同一顺序)。 */
+  const press = (node: Element | null | undefined) => {
+    node!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }))
+    node!.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }))
+    click(node)
+  }
+  const menuItem = (label: string) => [...document.querySelectorAll('[role="menuitem"]')].find((node) => text(node) === label)
+  // happy-dom 没有动画事件,关闭的 Kobalte 弹窗留在 DOM 里带 data-closed;只看打开着的那一个。
+  const openDialog = () => document.querySelector(".ui-dialog:not([data-closed])")
+  const dialogButton = (label: string) => [...(openDialog()?.querySelectorAll("button") ?? [])].find((node) => text(node) === label)
+  const nameInput = () => openDialog()?.querySelector<HTMLInputElement>("input") ?? null
+
+  test("改名弹窗:点「取消」或按 Esc 不保存编辑值(焦点离开输入框也不算确认);只有回车或「保存」才保存", async () => {
+    const shell = await import("../src/renderer/shell/index")
+    const fake = fakeProjects([project("/work/app", [session("s1", "原来的名字", "/work/app")])])
+    mount(() => shell.ChatSidebar({ projects: fake.api, onOpenSession: () => {}, onNewChat: () => {}, onOpenProject: () => {}, onSearch: () => {} }))
+    await flush(5)
+    const openRename = async () => {
+      press(host.querySelector('[aria-label="对话操作"]'))
+      await flush(10)
+      press(menuItem("重命名"))
+      await flush(10)
+      expect(nameInput()!.value).toBe("原来的名字")
+    }
+
+    // 点「取消」:真实浏览器里按下按钮先让输入框失焦,再触发按钮。
+    await openRename()
+    typeInto(nameInput(), "取消掉的名字")
+    nameInput()!.dispatchEvent(new FocusEvent("blur"))
+    click(dialogButton("取消"))
+    await flush(10)
+    expect(fake.renames).toEqual([])
+    expect(openDialog() === null).toBe(true)
+
+    // 按 Esc:同样只关闭,不保存。
+    await openRename()
+    typeInto(nameInput(), "按掉的名字")
+    const escaped = nameInput()!
+    key(escaped, "Escape")
+    escaped.dispatchEvent(new FocusEvent("blur"))
+    await flush(10)
+    expect(fake.renames).toEqual([])
+    expect(openDialog() === null).toBe(true)
+
+    // 回车确认:保存一次。
+    await openRename()
+    typeInto(nameInput(), "回车的名字")
+    key(nameInput(), "Enter")
+    await flush(10)
+    expect(fake.renames).toEqual([["s1", "回车的名字"]])
+
+    // 「保存」按钮:保存一次(失焦本身不再额外保存)。
+    await openRename()
+    typeInto(nameInput(), "按钮的名字")
+    nameInput()!.dispatchEvent(new FocusEvent("blur"))
+    click(dialogButton("保存"))
+    await flush(10)
+    expect(fake.renames).toEqual([["s1", "回车的名字"], ["s1", "按钮的名字"]])
   })
 })
 

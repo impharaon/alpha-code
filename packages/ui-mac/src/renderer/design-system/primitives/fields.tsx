@@ -18,6 +18,8 @@ type FieldBase = {
   onChange: (value: string) => void
   /** 值确定时(失焦 / 回车)回调,用于「值确定才提交」的设置项。 */
   onCommit?: (value: string) => void
+  /** 只在回车时回调(输入法选字的回车除外):弹窗里的「确认」,失焦、Esc、取消都不算(#1924)。 */
+  onSubmit?: (value: string) => void
 }
 
 function Frame(props: FieldBase & { children: JSX.Element; counter?: string }) {
@@ -67,7 +69,11 @@ export function Input(props: FieldBase & { type?: "text" | "email" | "url" | "pa
           type={local.type ?? "text"}
           placeholder={field.placeholder}
           onBlur={(event) => field.onCommit?.(event.currentTarget.value)}
-          onKeyDown={(event) => event.key === "Enter" && field.onCommit?.(event.currentTarget.value)}
+          onKeyDown={(event) => {
+            if (event.key !== "Enter") return
+            field.onCommit?.(event.currentTarget.value)
+            if (!event.isComposing) field.onSubmit?.(event.currentTarget.value)
+          }}
         />
         {local.suffix}
       </div>

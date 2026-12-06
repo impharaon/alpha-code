@@ -31,6 +31,21 @@ export function phaseOfVerify(result: ArtifactInspectResult): DeliveryPhase {
   return { status: "failed", stage: "verify", message: state === "mismatch" ? "文件内容与记录的校验值不一致" : "文件不在磁盘上" }
 }
 
+/**
+ * main 的下载失败码 → 用户读得懂的一句话。`detail` 只给日志(里面是期望与实收的 sha256、字节数等),
+ * 不进界面;完整性不符归「校验未通过」(#1969)。
+ */
+function phaseOfDownloadFailure(error: string): Extract<DeliveryPhase, { status: "failed" }> {
+  const failed = (stage: "download" | "verify", message: string) => ({ status: "failed" as const, stage, message })
+  if (error === "sha256-mismatch" || error === "size-mismatch") return failed("verify", "下载到的文件和云端记录的不一致,可以重试")
+  if (error === "network" || error === "retryable" || /^http-5\d\d$/.test(error)) return failed("download", "网络中断了,可以重试")
+  if (error === "not-authenticated" || error === "unauthorized" || error === "forbidden") return failed("download", "登录已失效,重新登录后再试")
+  if (error === "not-found") return failed("download", "云端已经没有这个文件")
+  if (error === "over-limit") return failed("download", "文件超出允许下载的大小")
+  if (error === "disk") return failed("download", "没能写进本机磁盘")
+  return failed("download", "下载没有完成,可以重试")
+}
+
 export function deliveryBusy(phase: DeliveryPhase) {
   return phase.status === "downloading" || phase.status === "verifying"
 }
@@ -67,7 +82,7 @@ export function createArtifactDelivery(api: DeliveryApi, target: DeliveryTarget)
       }
       if (mine !== attempt) return phase
       if (!downloaded.ok) {
-        set(downloaded.cancelled ? { status: "cancelled" } : { status: "failed", stage: "download", message: downloaded.detail ?? downloaded.error })
+        set(downloaded.cancelled ? { status: "cancelled" } : phaseOfDownloadFailure(downloaded.error))
         return phase
       }
       set({ status: "verifying" })

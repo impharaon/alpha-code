@@ -176,7 +176,7 @@ const firstGlobalPage = [
 ]
 const { fakeEngine, fakeEngineServer, EngineProviders, SIDECAR } = await import("./fake-engine.fixture")
 type FakeEngine = ReturnType<typeof fakeEngine>
-const engineRoutes = (): Parameters<typeof fakeEngine>[0] => [
+const engineRoutes = (): NonNullable<Parameters<typeof fakeEngine>[0]> => [
   ["GET", /^\/api\/info$/, () => {
     healthProbes++
     return healthReachable ? Response.json({ version: "2.2.6" }) : Response.json({ message: "starting" }, { status: 503 })
@@ -660,6 +660,115 @@ test("#692 非 Git 会话冷加载与 SSE 新建都进入真实目录项目,且�
     groups = projectSidebarGroups(api.store.projects)
     expect(groups.find((project) => project.worktree === "/Users/tester/Downloads")?.sessions[0]?.id).toBe("ses-live")
   })
+})
+
+test("#1925 归档项目后左栏留有「已归档 N 个项目」入口:列出被归档的项目(Git 项目与普通目录都算),可逐个恢复", async () => {
+  const { clearHiddenProjects, hiddenProjects } = await import("../src/renderer/sidebar/sidebar-state")
+  const { ChatSidebar } = await import("../src/renderer/shell/chat-sidebar")
+  clearHiddenProjects()
+  try {
+    const { api } = mountHook(60_000)
+    await waitFor(() => expect(api.store.projects.find((project) => project.id === "global")?.loaded).toBe(true))
+    const host = mountView(() => createComponent(ChatSidebar, { projects: api, onOpenSession: () => {}, onNewChat: () => {}, onOpenProject: () => {}, onSearch: () => {} }))
+    /** Kobalte 菜单在指针按下时打开、在指针抬起时选中(与真实点击同一顺序)。 */
+    const press = (node: Element | null | undefined) => {
+      expect(node instanceof HTMLElement).toBe(true)
+      node!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }))
+      node!.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }))
+      ;(node as HTMLElement).click()
+    }
+    const menuItem = (label: string) => [...document.querySelectorAll('[role="menuitem"]')].find((node) => node.textContent?.trim() === label)
+    const section = (name: string) => host.querySelector(`section[aria-label="${name}"]`)
+    const archivedEntry = () => host.querySelector('[aria-label^="已归档"]')
+    // 归档 / 恢复之后侧栏会重拉项目与会话,重拉中的左栏会重建分组;等它落定再点下一个菜单。
+    const settle = () => tick(60)
+    const archive = async (name: string) => {
+      press(host.querySelector(`[aria-label="${name} 的操作"]`))
+      await tick(10)
+      press(menuItem("归档项目"))
+      await waitFor(() => expect(section(name) === null).toBe(true))
+      await settle()
+    }
+    await waitFor(() => expect(section("alpha-code") !== null && section("Documents") !== null).toBe(true))
+    expect(archivedEntry() === null).toBe(true)
+
+    await archive("alpha-code")
+    await archive("Documents")
+    await waitFor(() => expect(archivedEntry()?.getAttribute("aria-label")).toBe("已归档 2 个项目"))
+
+    // 打开入口:看得到每一个被归档的项目,只恢复点的那一个。
+    press(archivedEntry())
+    await tick(10)
+    expect(menuItem("恢复「Documents」") instanceof HTMLElement).toBe(true)
+    press(menuItem("恢复「alpha-code」"))
+    await waitFor(() => expect(section("alpha-code") !== null).toBe(true))
+    await settle()
+    expect(section("Documents") === null).toBe(true)
+    expect([...hiddenProjects()]).toEqual(["/Users/tester/Documents"])
+    await waitFor(() => expect(archivedEntry()?.getAttribute("aria-label")).toBe("已归档 1 个项目"))
+
+    press(archivedEntry())
+    await tick(10)
+    press(menuItem("恢复「Documents」"))
+    await waitFor(() => expect(section("Documents") !== null).toBe(true))
+    expect(archivedEntry() === null).toBe(true)
+  } finally {
+    clearHiddenProjects()
+  }
+})
+
+test("#1925 先归档子目录 /tmp/p/c、再归档父目录 /tmp/p,恢复子目录后它回到左栏,不随父目录一起藏着", async () => {
+  const { clearHiddenProjects, hiddenProjects } = await import("../src/renderer/sidebar/sidebar-state")
+  const { ChatSidebar } = await import("../src/renderer/shell/chat-sidebar")
+  clearHiddenProjects()
+  // 两个普通目录各有一段对话:父目录 /tmp/p 与它下面的 /tmp/p/c,左栏里是两个独立的项目。
+  engine = fakeEngine([
+    ["GET", /^\/api\/session$/, (call) =>
+      call.query.get("project") || call.query.get("directory")
+        ? Response.json({ data: [], cursor: {} })
+        : Response.json({ data: [sessionInfo("ses-parent", "/tmp/p", "global", "Parent chat", 100), sessionInfo("ses-child", "/tmp/p/c", "global", "Child chat", 90)], cursor: {} })],
+    ...engineRoutes(),
+  ])
+  try {
+    const { api } = mountHook(60_000)
+    await waitFor(() => expect(api.store.projects.find((project) => project.id === "global")?.loaded).toBe(true))
+    const host = mountView(() => createComponent(ChatSidebar, { projects: api, onOpenSession: () => {}, onNewChat: () => {}, onOpenProject: () => {}, onSearch: () => {} }))
+    const press = (node: Element | null | undefined) => {
+      expect(node instanceof HTMLElement).toBe(true)
+      node!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }))
+      node!.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }))
+      ;(node as HTMLElement).click()
+    }
+    const menuItem = (label: string) => [...document.querySelectorAll('[role="menuitem"]')].find((node) => node.textContent?.trim() === label)
+    const section = (name: string) => host.querySelector(`section[aria-label="${name}"]`)
+    const archivedEntry = () => host.querySelector('[aria-label^="已归档"]')
+    const settle = () => tick(60)
+    const archive = async (name: string) => {
+      press(host.querySelector(`[aria-label="${name} 的操作"]`))
+      await tick(10)
+      press(menuItem("归档项目"))
+      await waitFor(() => expect(section(name) === null).toBe(true))
+      await settle()
+    }
+    await waitFor(() => expect(section("p") !== null && section("c") !== null).toBe(true))
+
+    await archive("c")
+    await archive("p")
+    await waitFor(() => expect(archivedEntry()?.getAttribute("aria-label")).toBe("已归档 2 个项目"))
+
+    press(archivedEntry())
+    await tick(10)
+    press(menuItem("恢复「c」"))
+    await settle()
+    expect([...hiddenProjects()]).toEqual(["/tmp/p"])
+    await waitFor(() => expect(archivedEntry()?.getAttribute("aria-label")).toBe("已归档 1 个项目"))
+    // 恢复的子目录回到左栏,带着它自己的对话;父目录仍归档着。
+    await waitFor(() => expect(section("c") !== null).toBe(true))
+    expect(section("c")?.textContent).toContain("Child chat")
+    expect(section("p") === null).toBe(true)
+  } finally {
+    clearHiddenProjects()
+  }
 })
 
 test("#882 global 事件流把 catalog.updated 按 directory 派发给就绪屏障(接线层,不是等价链)", async () => {

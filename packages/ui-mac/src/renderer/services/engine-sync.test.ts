@@ -36,6 +36,7 @@ function fakeEngine() {
     sessions: [sessionInfo()] as Array<ReturnType<typeof sessionInfo>>,
     mcp: [] as unknown[],
     diff: [] as unknown[],
+    files: {} as Record<string, Array<{ name: string; type: "file" | "directory" }>>,
     active: {} as Record<string, unknown>,
     gate: undefined as Promise<void> | undefined,
     onReply: (_requestID: string) => {},
@@ -90,6 +91,12 @@ function fakeEngine() {
     ["GET", /^\/api\/mcp$/, () => json({ data: state.mcp })],
     ["GET", /^\/api\/vcs$/, () => json({ data: { branch: { current: "main", default: "main" } } })],
     ["GET", /^\/api\/project$/, () => json(state.projects)],
+    // 2.x fs.list:列出 `path`(相对请求的 location)的直接子项;条目 path 恒相对 location,不相对 `path`。
+    ["GET", /^\/api\/fs\/list$/, (call) => {
+      const sub = call.query.get("path") ?? ""
+      const children = state.files[sub]
+      return children ? json({ data: children.map((child) => ({ path: (sub ? `${sub}/` : "") + child.name + (child.type === "directory" ? "/" : ""), type: child.type })) }) : json({ _tag: "FileNotFoundError", message: "missing" }, 404)
+    }],
   ]
   const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input))
@@ -413,6 +420,38 @@ describe("MCP failure codes, project filtering, server switching", () => {
     expect(server.client()).not.toBe(first)
     expect(await server.checkHealth()).toBe(true)
     expect(server.healthy()).toBe(true)
+  })
+
+  test("listing a nested folder keeps each entry's own path: no folder name is joined twice (#1942)", async () => {
+    const engine = fakeEngine()
+    engine.state.files = {
+      "": [{ name: "QA-Quality-R1", type: "directory" }, { name: "root.pdf", type: "file" }],
+      "QA-Quality-R1": [{ name: "a", type: "directory" }, { name: "report.docx", type: "file" }],
+      "QA-Quality-R1/a/b": [{ name: "c.pdf", type: "file" }],
+    }
+    const client = createEngineClient(SIDECAR, { fetch: engine.fetch })
+    const pick = (nodes: Awaited<ReturnType<typeof client.file.list>>) => nodes.map(({ name, path, absolute, type }) => ({ name, path, absolute, type }))
+    expect(pick(await client.file.list(D))).toEqual([
+      { name: "QA-Quality-R1", path: "QA-Quality-R1", absolute: `${D}/QA-Quality-R1`, type: "directory" },
+      { name: "root.pdf", path: "root.pdf", absolute: `${D}/root.pdf`, type: "file" },
+    ])
+    expect(pick(await client.file.list(D, "QA-Quality-R1"))).toEqual([
+      { name: "a", path: "QA-Quality-R1/a", absolute: `${D}/QA-Quality-R1/a`, type: "directory" },
+      { name: "report.docx", path: "QA-Quality-R1/report.docx", absolute: `${D}/QA-Quality-R1/report.docx`, type: "file" },
+    ])
+    expect(pick(await client.file.list(D, "QA-Quality-R1/a/b"))).toEqual([
+      { name: "c.pdf", path: "QA-Quality-R1/a/b/c.pdf", absolute: `${D}/QA-Quality-R1/a/b/c.pdf`, type: "file" },
+    ])
+  })
+
+  test("sessions listed when a folder loads are located before anyone opens them (#1957)", async () => {
+    const engine = fakeEngine()
+    engine.state.sessions = [sessionInfo(), sessionInfo("ses_unopened")]
+    const sync = createEngineSync({ client: createEngineClient(SIDECAR, { fetch: engine.fetch }) })
+    await sync.directory(D).ready()
+    // 第一次点开同一工作区里没开过的会话:它所在的目录已经知道,工作区键不会短暂变成未知。
+    expect(sync.session.directoryOf("ses_unopened")).toBe(D)
+    expect(sync.session.state("ses_unopened")).toBe(sync.directory(D).state)
   })
 
   test("opening a session that no longer exists raises sessionNotFound instead of throwing", async () => {

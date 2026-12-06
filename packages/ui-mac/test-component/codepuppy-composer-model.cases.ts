@@ -2500,8 +2500,8 @@ describe("REQ-125 C558 SessionComposerMount 按身份 keyed:切会话草稿正�
     type(taB, "B-draft") // 继续在 B 编辑(根修前会误入 A 键)
     await flush()
     mounted.dispose() // 卸载 B 实例 → 捕获 B-draft@keyB
-    expect(drafts.restore(identityKey(identityFor("B")))).toBe("B-draft")
-    expect(drafts.restore(identityKey(identityFor("A")))).toBe("A-draft")
+    expect(drafts.restore(identityKey(identityFor("B")))?.text).toBe("B-draft")
+    expect(drafts.restore(identityKey(identityFor("A")))?.text).toBe("A-draft")
   })
 
   test("② undefined→B:B 键正常捕获(身份未定不挂 composer,无空键丢弃)", async () => {
@@ -2519,7 +2519,7 @@ describe("REQ-125 C558 SessionComposerMount 按身份 keyed:切会话草稿正�
     type(taB, "B-draft")
     await flush()
     mounted.dispose() // 捕获 B-draft@keyB(非空键)
-    expect(drafts.restore(identityKey(identityFor("B")))).toBe("B-draft")
+    expect(drafts.restore(identityKey(identityFor("B")))?.text).toBe("B-draft")
   })
 
   test("③ A→B→回 A:重挂经 stash 往返恢复 A 草稿", async () => {
@@ -2565,7 +2565,7 @@ describe("REQ-125 C558 SessionComposerMount 按身份 keyed:切会话草稿正�
     const edited = ta(mounted.host)!
     expect(edited).not.toBe(original)
     expect(edited.value).toBe("历史消息原文")
-    expect(drafts.restore(key)).toBe("尚未发送的草稿")
+    expect(drafts.restore(key)?.text).toBe("尚未发送的草稿")
     mounted.dispose()
   })
 

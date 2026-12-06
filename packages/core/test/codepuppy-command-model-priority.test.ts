@@ -82,6 +82,40 @@ it.live("package instruction renders source nodes before bound values and argume
   expect(yield* render(["No placeholders"], "raw input")).toBe("No placeholders\n\nARGUMENTS: raw input")
 }))
 
+// #1944:随包表格技能(codepuppy-plugins office-docs/xlsx/SKILL.md)正文里的绝对引用 `$B$5`、混合引用与金额,
+// 不是位置参数 —— 它们原样保留,用户带的文件名与任务照常接到末尾。
+it.live("spreadsheet references and amounts in instruction prose stay literal and the user's request still arrives", () => Effect.gen(function* () {
+  const prose = "Cross-sheet: `='Assumptions Inputs'!$B$5`. Growth `=B5*(1+$B$6)`, mixed A$7, amounts $5.00 and $1,000, unit ($mm)."
+  const request = '季度经营明细.xlsx "在 Summary 表算出毛利率"'
+  expect((yield* runCommand({ template: prose }, {})).prompts).toEqual([prose + "\n\ngo"])
+  const location = yield* Location.Service
+  const render = (source: string, syntax: "claude" | "codex" | "opencode", rawArguments = request) =>
+    Effect.promise(() => renderPackageInstruction(location, { parts: [source], rawArguments, arguments: [], syntax, cwd: location.directory }))
+  expect(yield* render(prose, "claude")).toBe(prose + "\n\nARGUMENTS: " + request)
+  expect(yield* render(prose, "codex")).toBe(prose + "\n\nARGUMENTS: " + request)
+  expect(yield* render(prose, "opencode")).toBe(prose + "\n\n" + request)
+  // 真正的位置参数照常替换,同一段里的单元格引用不被第 5~9 个参数顶掉。
+  expect(yield* render("Fill =SUM($B$5:$B$9) for $0", "claude", "a b c d e f g h i j")).toBe("Fill =SUM($B$5:$B$9) for a")
+  expect(yield* render("Fill =SUM($B$5:$B$9) for $1", "opencode", "a b c d e f g h i j")).toBe("Fill =SUM($B$5:$B$9) for a b c d e f g h i j")
+}))
+
+// #1944:整数金额 `$100` 与位置参数同形,但没有哪个用户参数填得到它 —— 它不算「用掉了参数」,原样留在正文里,
+// 用户的文件名与任务照常接到末尾。真正声明了的位置($1、$2…)照旧替换,缺了的照旧留空。
+it.live("an integer amount that no argument fills stays literal and does not swallow the user's request", () => Effect.gen(function* () {
+  const request = "季度.xlsx 算毛利率"
+  expect((yield* runCommand({ template: "Budget $100." }, {})).prompts).toEqual(["Budget $100.\n\ngo"])
+  const location = yield* Location.Service
+  const render = (source: string, syntax: "claude" | "codex" | "opencode", rawArguments = request) =>
+    Effect.promise(() => renderPackageInstruction(location, { parts: [source], rawArguments, arguments: [], syntax, cwd: location.directory }))
+  expect(yield* render("Budget $100.", "claude")).toBe("Budget $100.\n\nARGUMENTS: " + request)
+  expect(yield* render("Budget $100.", "codex")).toBe("Budget $100.\n\nARGUMENTS: " + request)
+  expect(yield* render("Budget $100.", "opencode")).toBe("Budget $100.\n\n" + request)
+  // 同段里有真位置参数:$1 拿到全部参数(它是最后一个声明的位置),$100 仍是金额。
+  expect(yield* render("Analyze $1. Budget $100.", "opencode")).toBe("Analyze " + request + ". Budget $100.")
+  // 声明了却没给的位置仍按原语义留空。
+  expect(yield* render("Compare $1 with $2", "opencode", "a")).toBe("Compare a with")
+}))
+
 it.live("native and package inline shells inherit process PATH and HOME", () => Effect.gen(function* () {
   const source = "!`printf '%s\\n%s' \"$PATH\" \"$HOME\"`"
   const expected = process.env.PATH + "\n" + process.env.HOME

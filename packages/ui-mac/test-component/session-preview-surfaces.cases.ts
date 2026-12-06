@@ -388,6 +388,104 @@ describe("右栏唯一预览", () => {
     expect([...host.querySelectorAll("[role='radio'], .ui-seg-item")].map((node) => text(node))).toEqual(["全部", "本次产出"])
   })
 
+  test("#1922 #1968 #1971 本次产出:本机写成的文档带检查状态;每个任务都问云清单,云端取不到时本地照列、可重试,不说没有产出", async () => {
+    const api = (window as unknown as { api: Record<string, any> }).api
+    const B = "b".repeat(64)
+    const usage = { totalRecordedBytes: 1, totalDiskBytes: 1, totalArtifacts: 1, limits: { artifactMaxBytes: 1, runMaxBytes: 1, runMaxCount: 1, projectMaxBytes: 100 }, runs: [{ runId: "run-1", artifactCount: 1, recordedBytes: 1, diskBytes: 1, legacyBytes: 0, missingCount: 0, readOnly: false, updatedAt: null, sessionID: "s1" }] }
+    const descriptor = { schemaVersion: 1, id: "art_1", name: "报告.md", size: 1, sha256: B }
+    api.runArtifacts = {
+      projectUsage: async () => ({ ok: true, usage }),
+      list: async () => ({ ok: true, entries: [{ descriptor, local: { state: "verified", bytesOnDisk: 1, savedPath: "报告.md", warnings: [] } }], legacyFiles: [] }),
+    }
+    let cloudCalls = 0
+    api.cloud = { artifacts: async () => (++cloudCalls === 1 ? { error: "offline" } : { artifacts: [descriptor, { id: "art_2", name: "兄弟.xlsx", size: 3 }] }) }
+    const digests: string[][] = []
+    api.workspaceFile.digest = async (_dir: string, paths: string[]) => {
+      digests.push(paths)
+      return paths.map((path) => (path === "out/deck.pptx" ? { ok: true, sha256: B } : { ok: true, sha256: "c".repeat(64) }))
+    }
+    const display = { identity: { source: "plugin", origin: "/bundle/ext/server.js", name: "codepuppy_document" }, technicalId: "codepuppy_document", authority: { kind: "codepuppy-bundled", bindingId: "document-tool", evidenceDigest: B }, readable: "codepuppy:document", location: { kind: "local" } }
+    const render = { id: "prt_d", sessionID: "s1", messageID: "m", type: "tool", tool: "codepuppy_document", callID: "c1", display, state: { status: "completed", input: { action: "render" }, metadata: { codepuppyDocument: { schemaVersion: 1, outcome: "rendered", artifact: { checkId: "c", kind: "pptx", sourcePath: "/p/out/deck.pptx", sourceSha256: B, artifactPath: "/p/out/deck.pptx", artifactSha256: B } } }, time: { start: 1, end: 2 } } }
+    const writeMd = { id: "prt_w", sessionID: "s1", messageID: "m", type: "tool", tool: "write", callID: "c2", display: { identity: { source: "builtin", origin: "", name: "write" }, technicalId: "write", authority: { kind: "not-asserted" }, location: { kind: "local" } }, state: { status: "completed", input: { filePath: "/p/notes.md", content: "x" }, metadata: {}, time: { start: 3, end: 4 } } }
+    try {
+      const store = preview.createPreviewStore()
+      mount(() =>
+        preview.FilesPanel({
+          workspace: ws,
+          sessionID: "s1",
+          listDir: async () => [],
+          onOpen: store.open,
+          initialFilter: "produced",
+          local: { messagesOf: async () => [{ info: { id: "m", sessionID: "s1", role: "assistant" } as never, parts: [render, writeMd] as never }], revision: () => "" },
+        }),
+      )
+      for (let i = 0; i < 10; i++) await flush()
+      const row = (name: string) => byLabel(name)?.closest(".ui-dir")
+      expect(text(row("deck.pptx"))).toContain("已检查")
+      expect(text(row("notes.md"))).toContain("未经结构检查")
+      expect(digests).toEqual([["notes.md", "out/deck.pptx"]])
+      expect(text(row("报告.md"))).toContain("已校验")
+      expect(text(host)).toContain("云端产出暂时取不到")
+      expect(text(host)).not.toContain("还没有产出文件")
+      click(byText("button", "重试"))
+      for (let i = 0; i < 10; i++) await flush()
+      expect(cloudCalls).toBe(2)
+      expect(text(row("兄弟.xlsx"))).toContain("在云端")
+      expect(text(row("报告.md"))).toContain("已校验")
+      expect(text(host)).not.toContain("云端产出暂时取不到")
+      click(byLabel("deck.pptx"))
+      expect(store.history().entries.at(-1)).toEqual({ kind: "WorkspaceFile", workspace: ws, relPath: "out/deck.pptx" })
+    } finally {
+      delete api.runArtifacts
+      delete api.cloud
+      delete api.workspaceFile.digest
+    }
+  })
+
+  test("#1967 未落盘的产物点开重下:下载请求带上完整的清单描述符,不退化成只有编号", async () => {
+    const api = (window as unknown as { api: Record<string, any> }).api
+    const descriptor = { schemaVersion: 1, id: "art_9", name: "季报.xlsx", size: 2048, sha256: "d".repeat(64), contentRef: { kind: "http-stream", url: "/v1/cloud/artifacts/art_9/content", auth: "bearer" } }
+    const usage = { totalRecordedBytes: 0, totalDiskBytes: 0, totalArtifacts: 1, limits: { artifactMaxBytes: 1, runMaxBytes: 1, runMaxCount: 1, projectMaxBytes: 100 }, runs: [{ runId: "run-9", artifactCount: 1, recordedBytes: 0, diskBytes: 0, legacyBytes: 0, missingCount: 1, readOnly: false, updatedAt: null, sessionID: "s1" }] }
+    const requested: unknown[] = []
+    api.runArtifacts = {
+      projectUsage: async () => ({ ok: true, usage }),
+      list: async () => ({ ok: true, entries: [{ descriptor, local: { state: "missing", warnings: [] } }], legacyFiles: [] }),
+      inspect: async () => ({ ok: true, entry: { descriptor, local: { state: "missing", warnings: [] } } }),
+    }
+    api.cloud = {
+      artifacts: async () => ({ artifacts: [] }),
+      downloadArtifact: (_directory: string, _runId: string, artifact: unknown) => {
+        requested.push(artifact)
+        return new Promise(() => {})
+      },
+      cancelArtifactDownload: async () => ({ ok: true }),
+      onArtifactProgress: () => () => {},
+    }
+    try {
+      const store = preview.createPreviewStore()
+      mount(() => preview.SessionRightRail({ store, terminal: () => "终端正文", files: { workspace: ws, sessionID: "s1", listDir: async () => [], initialFilter: "produced" } }))
+      for (let i = 0; i < 10; i++) await flush()
+      click(byLabel("季报.xlsx"))
+      for (let i = 0; i < 5; i++) await flush()
+      expect(store.history().entries.at(-1)).toEqual({ kind: "RunArtifact", workspace: ws, runId: "run-9", artifactId: "art_9", cloudMeta: descriptor as never })
+      click(byText("button", "下载并打开"))
+      await flush()
+      expect(requested).toEqual([descriptor])
+      // 从时间线产物行打开(来源不带云元数据):本地清单里的描述符照样随重下送出。
+      dispose?.()
+      const fromTimeline = preview.createPreviewStore()
+      mount(() => preview.SessionRightRail({ store: fromTimeline, terminal: () => "终端正文", files: { workspace: ws, sessionID: "s1", listDir: async () => [] } }))
+      fromTimeline.open({ kind: "RunArtifact", workspace: ws, runId: "run-9", artifactId: "art_9" })
+      for (let i = 0; i < 5; i++) await flush()
+      click(byText("button", "下载并打开"))
+      await flush()
+      expect(requested).toEqual([descriptor, descriptor])
+    } finally {
+      delete api.runArtifacts
+      delete api.cloud
+    }
+  })
+
   test("云产物下载卡:进度可取消,校验未通过可重试,未校验不会显示成已校验", () => {
     const [phase, setPhase] = createSignal<import("../src/renderer/features/preview/artifact-delivery").DeliveryPhase>({ status: "idle" })
     const calls: string[] = []

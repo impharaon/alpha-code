@@ -26,7 +26,7 @@ describe("document runtime", () => {
   })
 })
 
-import { isRenderRequest, isRenderResult, documentMetadata, documentArtifactFromMetadata, documentHost, publishDocumentHost, type DocumentHost, type RenderResult } from "./codepuppy-document.js"
+import { isRenderRequest, isRenderResult, documentMetadata, documentArtifactFromMetadata, documentOutcomeFromMetadata, documentHost, publishDocumentHost, type DocumentHost, type RenderResult } from "./codepuppy-document.js"
 describe("document render receipts", () => {
   const artifact = { checkId: "check", kind: "pdf" as const, sourcePath: "/workspace/report.pdf", sourceSha256: "a".repeat(64), artifactPath: "/workspace/report.pdf", artifactSha256: "a".repeat(64) }
   test("all normal result arms retain one shared, validated artifact envelope", () => {
@@ -40,6 +40,15 @@ describe("document render receipts", () => {
     const rendered = results[2]
     if (rendered.status !== "rendered") throw Error("fixture")
     expect(isRenderResult({ ...rendered, receipt: { ...rendered.receipt, pageCount: 2 } })).toBe(false)
+  })
+  test("#1922 the metadata records the render outcome; an absent or unknown outcome reads as not checked", () => {
+    const rendered: RenderResult = { status: "rendered", receipt: { ...artifact, id: "render", revision: 0, renderer: "pdfium", rendererVersion: "test", pageCount: 1, pages: [{ number: 1, path: "/workspace/.document-output/1.png", sha256: "b".repeat(64), width: 2, height: 3 }], template: null, diagnostics: [] } }
+    expect(documentOutcomeFromMetadata(documentMetadata(rendered))).toBe("rendered")
+    expect(documentOutcomeFromMetadata(documentMetadata({ status: "failed", code: "structure", detail: "no master", artifact }))).toBe("failed")
+    expect(documentOutcomeFromMetadata(documentMetadata({ status: "pending", checkId: "check", artifact, runtime: { phase: "preparing", stage: "verify" } }))).toBe("pending")
+    expect(documentOutcomeFromMetadata({ codepuppyDocument: { schemaVersion: 1, artifact } })).toBeUndefined()
+    expect(documentOutcomeFromMetadata({ codepuppyDocument: { schemaVersion: 1, artifact, outcome: "ok" } })).toBeUndefined()
+    expect(documentOutcomeFromMetadata({ codepuppyDocument: { schemaVersion: 2, artifact, outcome: "rendered" } })).toBeUndefined()
   })
   test("request geometry and design output obey the frozen business shape", () => {
     expect(isRenderRequest({ kind: "pdf", path: "/workspace/report.pdf", dpi: 0.25 })).toBe(true)

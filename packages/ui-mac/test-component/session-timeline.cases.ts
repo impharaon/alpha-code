@@ -2366,6 +2366,27 @@ describe("REQ-125 C6 折叠组/错误/重试/媒体/产物行", () => {
     expect(host.querySelector("[data-codepuppy-timeline-row='media'] .a-media-row")).not.toBeNull()
   })
 
+  test("#1922 本地交付卡:本回合本机写成的文档逐个列出,点开在右栏预览;没有打开入口时按钮不可点", async () => {
+    const host = mount()
+    runtime.setTimelineIntentsEnabled(true)
+    runtime.setTimelineRows([
+      { kind: "localDeliveries", key: "localDeliveries:msg_u1", rev: "out/周报.md|deck.pptx", files: [{ path: "out/周报.md", name: "周报.md" }, { path: "deck.pptx", name: "deck.pptx" }] },
+    ] as never)
+    await flush()
+    const card = host.querySelector("[data-codepuppy-timeline-row='localDeliveries']")!
+    expect(card.getAttribute("role")).toBe("list")
+    const buttons = [...card.querySelectorAll<HTMLButtonElement>("[role='listitem'] button")]
+    expect(buttons.map((el) => el.textContent)).toEqual(["周报.md", "deck.pptx"])
+    buttons[0]!.click()
+    expect(runtime.getIntentLog().openWorkspaceFile).toEqual([{ path: "out/周报.md" }])
+    runtime.setTimelineIntentsEnabled(false)
+    await flush()
+    const off = [...host.querySelectorAll<HTMLButtonElement>("[data-codepuppy-timeline-row='localDeliveries'] [role='listitem'] button")]
+    expect(off.every((el) => el.getAttribute("aria-disabled") === "true")).toBe(true)
+    off[1]!.click()
+    expect(runtime.getIntentLog().openWorkspaceFile).toEqual([{ path: "out/周报.md" }])
+  })
+
   test("产物链接行:§⑥ 可预览强调/不可预览中性,点击仍发 focusArtifact(runId+name)", async () => {
     const host = mount()
     runtime.setTimelineIntentsEnabled(true)

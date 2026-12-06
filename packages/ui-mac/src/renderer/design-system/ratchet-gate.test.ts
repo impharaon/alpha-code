@@ -166,6 +166,9 @@ describe("页面根留在外壳主区的文档流里", () => {
       '[data-top-level-page="hub"] { position: fixed }',
       ".codepuppy-settings-page { position: fixed !important }",
       "@media (min-width: 1px) { .codepuppy-auto-page { position: absolute } }",
+      // 伪元素在 :is() 里面:这条规则仍然落在页面根上(主体不是伪元素)。
+      ":is(.codepuppy-page, ::before) { position: fixed }",
+      ".x, .codepuppy-page::before, .codepuppy-ext-page { position: fixed }",
     ]) {
       expect(positioned(css).length, css).toBe(1)
     }
@@ -180,6 +183,9 @@ describe("页面根留在外壳主区的文档流里", () => {
       '.ui-feature-host[data-feature="extensions"] > .codepuppy-page { position: static }',
       ".x:not(.codepuppy-page) { position: absolute }",
       '.a[title="a, .codepuppy-page"] { position: fixed }',
+      // 主体是伪元素:定位的是页面里画出来的那一层,不是页面根。
+      ".codepuppy-ext-page::before { position: absolute }",
+      "[data-top-level-page]:after { position: absolute }",
     ]) {
       expect(positioned(css), css).toEqual([])
     }

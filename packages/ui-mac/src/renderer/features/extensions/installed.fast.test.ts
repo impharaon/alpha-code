@@ -2,7 +2,7 @@
 // 只列全局与当前项目的包;归属与条目键都带作用域。
 import { describe, expect, test } from "bun:test"
 import type { InstallLedgerView, InstallReceipt, InstalledPackageV1, InstalledPackagesResultV1 } from "../../../preload/types"
-import { installedEntries, packageLabel, packageOwnerKey, packageOwners, packageSections, sectionOfType } from "./installed"
+import { findManagedPackage, installedEntries, packageLabel, packageOwnerKey, packageOwners, packageSections, sectionOfType } from "./installed"
 
 const HASH = "0123456789abcdef0123456789abcdef"
 const pack = (packageId: string, components: Array<[string, string]>, extra: Partial<InstalledPackageV1> = {}): InstalledPackageV1 => ({
@@ -68,11 +68,12 @@ describe("installedEntries", () => {
     expect(installedEntries(ok([here]), LEDGER, "/work/app")!.find((entry) => entry.kind === "package")).toMatchObject({ key: "package:project:package:here", scope: "project" })
   })
 
-  test("同名的全局包与项目包互不顶替:两条各自成一条", () => {
+  test("同名的全局包与项目包互不顶替:两条各自成一条,各自带着打开它时要用的作用域", () => {
     const global = pack("package:same", [["skill", "s"]], { displayName: "Same" })
     const project = pack("package:same", [["skill", "s"]], { displayName: "Same", effect: { kind: "project", projectPath: "/work/app", projectPathHash: "h" } })
-    const keys = installedEntries(ok([global, project]), ledger([], []), "/work/app")!.map((entry) => entry.key)
-    expect(keys).toEqual(["package:global:package:same", "package:project:package:same"])
+    const entries = installedEntries(ok([global, project]), ledger([], []), "/work/app")!
+    expect(entries.map((entry) => entry.key)).toEqual(["package:global:package:same", "package:project:package:same"])
+    expect(entries.map((entry) => (entry.kind === "package" ? entry.packageScope : undefined))).toEqual([{ kind: "global" }, { kind: "project", projectPath: "/work/app" }])
   })
 
   test("包图读不出时返回 undefined(调用方说读不到),不退回账本里的包键记录", () => {
@@ -94,6 +95,18 @@ describe("归属、分区与名字", () => {
     expect(packageSections(office)).toEqual(["connectors", "skills"])
     expect(packageSections(pack("p", [["agent", "a"], ["command", "c"], ["skill", "s"]]))).toEqual(["connectors", "skills", "agents"])
     expect(["mcp", "plugin", "bundle", "cloud", "skill", "command", "agent"].map((type) => sectionOfType(type as InstallReceipt["type"]))).toEqual(["connectors", "connectors", "connectors", "connectors", "skills", "skills", "agents"])
+  })
+
+  test("findManagedPackage:同一个包装在全局与本项目时按作用域取对那一份;没给作用域才只按 id 取第一份", () => {
+    const global = pack("package:same", [["skill", "s"]], { displayName: "Same" })
+    const project = pack("package:same", [["skill", "s"]], { displayName: "Same", effect: { kind: "project", projectPath: "/work/app", projectPathHash: "h" } })
+    const packages = [global, project]
+    expect(findManagedPackage(packages, { packageId: "package:same", scope: { kind: "project", projectPath: "/work/app" } })).toBe(project)
+    expect(findManagedPackage(packages, { packageId: "package:same", scope: { kind: "global" } })).toBe(global)
+    expect(findManagedPackage([project, global], { packageId: "package:same", scope: { kind: "global" } })).toBe(global)
+    expect(findManagedPackage(packages, { packageId: "package:same" })).toBe(global)
+    expect(findManagedPackage(packages, { packageId: "package:same", scope: { kind: "project", projectPath: "/work/other" } })).toBeUndefined()
+    expect(findManagedPackage(packages, { packageId: "package:none" })).toBeUndefined()
   })
 
   test("packageLabel:显示名 → 目录名 → 根组件名;空白不算", () => {

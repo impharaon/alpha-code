@@ -517,6 +517,78 @@ describe("外壳", () => {
     expect(text(extensions?.querySelector("[data-manage-heading]"))).toBe("Chrome DevTools")
   })
 
+  test("从设置页经「查看」或项目信任打开定制中心(setExtHubOpen / toggleExtHub):外壳切到定制中心模式,设置页让位", async () => {
+    const permissive = (name: string): unknown =>
+      new Proxy(function () {}, {
+        get: (_target, prop) => (prop === "then" ? undefined : permissive(String(prop))),
+        apply: () => (/^(subscribe|on[A-Z])/.test(name) ? () => {} : Promise.resolve(undefined)),
+      })
+    const stub = (explicit: Record<string, unknown>): unknown =>
+      new Proxy(explicit, {
+        get: (target, prop) => {
+          const value = target[String(prop)]
+          if (value === undefined) return prop === "then" ? undefined : permissive(String(prop))
+          return value && typeof value === "object" && !Array.isArray(value) ? stub(value as Record<string, unknown>) : value
+        },
+      })
+    ;(window as unknown as { api: unknown }).api = stub({
+      auth: { subscribe: () => () => {}, getState: async () => ({ status: "logged-out", mode: "byok" }) },
+      settings: { read: async () => ({ ok: true, value: CODEPUPPY_SETTINGS_DEFAULTS, revision: "0" }) },
+      ext: { listInstalls: async () => ({ global: [], project: [], warnings: [] }), installedPackages: async () => ({ ok: true, packages: [] }) },
+      activity: { snapshot: async () => ({ revision: 0, items: [] }), onUpdate: () => () => {}, cancel: async () => ({ ok: true }) },
+    })
+    const { MemoryRouter, Route } = await import("@solidjs/router")
+    const { CommandProvider } = await import("../src/renderer/stores/commands")
+    const { ThemeProvider } = await import("../src/renderer/stores/theme")
+    const shell = await import("../src/renderer/shell/index")
+    const hub = await import("../src/renderer/extensions/ext-hub-state")
+    shell.setShellMode("settings")
+    const projects = { store: { projects: [], ready: true, error: false }, reload: async () => {} } as never
+    const view = () =>
+      CommandProvider({
+        mac: true,
+        get children() {
+          return ThemeProvider({
+            defaultThemeId: "codepuppy",
+            get children() {
+              return shell.AppShell({
+                projects,
+                server: () => undefined,
+                directory: () => "/work/app",
+                chat: () => document.createElement("div"),
+                onOpenSession: () => {},
+                onNewChat: () => {},
+                onOpenProject: () => {},
+                railApi: { login() {}, logout() {}, openLink() {}, checkUpdates() {}, installUpdate() {}, subscribeUpdater: () => () => {} },
+              })
+            },
+          })
+        },
+      })
+    mount(() => MemoryRouter({ get children() { return Route({ path: "*", component: view }) } }))
+    await flush(5)
+    const railButton = (label: string) => host.querySelector(`.rail [aria-label="${label}"]`)
+    const inExtensions = () => {
+      expect(shell.shellMode()).toBe("extensions")
+      expect(railButton("定制中心")!.getAttribute("aria-current")).toBe("page")
+      expect(railButton("设置")!.getAttribute("aria-current")).toBeNull()
+      expect(host.querySelector('.ui-shell-slot[data-mode="extensions"] [data-top-level-page="hub"]')).not.toBeNull()
+    }
+    expect(shell.shellMode()).toBe("settings")
+
+    // 「未恢复问题 → 查看」(ext-ipc 的常驻提示)与项目信任提示都走 setExtHubOpen(true)。
+    hub.setExtHubOpen(true)
+    await flush(20)
+    inExtensions()
+
+    shell.setShellMode("settings")
+    await flush(5)
+    expect(shell.shellMode()).toBe("settings")
+    hub.toggleExtHub()
+    await flush(20)
+    inExtensions()
+  })
+
   test("设置页的账户、模型、记忆、运行环境四节挂的是 3C 的页面(不是占位),页头只有一个", async () => {
     const permissive = (name: string): unknown =>
       new Proxy(function () {}, {

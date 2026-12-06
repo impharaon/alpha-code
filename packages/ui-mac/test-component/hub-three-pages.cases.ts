@@ -207,11 +207,11 @@ Object.defineProperty(window, "api", {
   },
 })
 
-const { createComponent, createSignal } = solid
+const { createComponent, createEffect, createRoot, createSignal } = solid
 const { render } = solidWeb
 // 必须**动态** import:静态 import 会在 registrator 之前牵出 solid-js。
 const { ExtensionHub } = await import("../src/renderer/extensions/extension-hub")
-const { openExtHubAt, openPackageManagement, extHubOpen, setExtHubOpen, setHubSection, takeHubLocateTarget } = await import("../src/renderer/extensions/ext-hub-state")
+const { openExtHubAt, openPackageManagement, extHubOpen, hubSection, setExtHubOpen, setHubSection, takeHubLocateTarget } = await import("../src/renderer/extensions/ext-hub-state")
 // [#1908] 主区页签只在侧栏收起时出现(展开时由左栏分类切换);本文件的用例默认在收起态里点页签。
 const { setSidebarCollapsed } = await import("../src/renderer/sidebar/sidebar-state")
 
@@ -1239,6 +1239,114 @@ test("#1908 F06 / #1973 左栏「已安装」只列包的显示名与独立条�
   } finally {
     Object.assign(window.api.ext, previous)
   }
+})
+
+test("#1908 换分类(左栏、⌘K、「查看」)清掉本页搜索、回到「推荐」分段,不停在旧的搜索结果上", async () => {
+  reset()
+  mount("skills")
+  await waitFor(() => expect(q('[data-segment="system"]')).toBeInstanceOf(HTMLElement))
+  click(q('[data-segment="system"]'))
+  await waitFor(() => expect(q('[data-segment="system"]')?.hasAttribute("data-on")).toBe(true))
+  setHubSection("agents")
+  await waitFor(() => expect(q('[data-segment="recommended"]')?.hasAttribute("data-on")).toBe(true))
+  expect(q('[data-segment="system"]')?.hasAttribute("data-on")).toBe(false)
+
+  const { createPluginSources } = await import("../src/main/plugin-sources")
+  const { fixtureFetch } = await import("../test-fixtures/plugin-helper/source-fetch")
+  const answer = await createPluginSources({ catalog: async () => [], fetch: fixtureFetch }).searchSources("context7")
+  const previous = { sourcesSearch: window.api.ext.sourcesSearch }
+  Object.assign(window.api.ext, { sourcesSearch: async () => answer })
+  try {
+    const input = q<HTMLInputElement>('input[type="search"]')!
+    input.value = "context7"
+    input.dispatchEvent(new Event("input", { bubbles: true }))
+    await waitFor(() => expect(q("[data-source-candidate]")).not.toBeNull())
+    // 侧栏展开时主区没有页签:换分类只能经左栏(setHubSection),它得把搜索一起清掉。
+    setHubSection("connectors")
+    await waitFor(() => expect(html(q("[data-source-candidate]"))).toBeNull())
+    expect(q<HTMLInputElement>('input[type="search"]')!.value).toBe("")
+    expect(q(".codepuppy-ext-ph-desc")?.textContent).toBe(zh["codepuppy.ext.connectorsSub"])
+    expect(q("[data-group='bundles']")).toBeInstanceOf(HTMLElement)
+  } finally {
+    Object.assign(window.api.ext, previous)
+  }
+})
+
+test("#1908 同一个包装在全局与本项目:openPackageManagement 与左栏按作用域打开对的那一份", async () => {
+  reset()
+  pathname = hrefFor.directory("/work/app")
+  const dual = (effect?: InstalledPackageV1["effect"]): InstalledPackageV1 => ({
+    packageId: "mine:dual", installedGraphDigest: "sha256:" + "f".repeat(64), displayName: "Dual", rootComponentName: "dual",
+    version: "1.0.0", origin: "created", desiredState: "enabled", source: { kind: "created" },
+    ...(effect ? { effect } : {}),
+    components: [{ componentId: "user:dual", kind: "skill", name: "dual", required: true, desiredState: "enabled" }],
+  })
+  installedPackages = [dual(), dual({ kind: "project", projectPath: "/work/app", projectPathHash: "a".repeat(64) })]
+  receipts = [receipt("user:dual", "dual", "skill")]
+  projectReceipts = [{ ...receipt("user:dual", "dual", "skill"), scope: "project" }]
+  mount("connectors")
+  const detailText = () => q(".codepuppy-ext-detail")?.textContent ?? ""
+
+  openPackageManagement("mine:dual", "connectors", { kind: "project", projectPath: "/work/app" })
+  await waitFor(() => expect(detailText()).toContain("生效范围"))
+  expect(detailText()).toContain("仅当前项目")
+  openPackageManagement("mine:dual", "connectors", { kind: "global" })
+  await waitFor(() => expect(detailText()).toContain("我的所有项目"))
+  expect(detailText()).not.toContain("仅当前项目")
+
+  // 左栏两条同名:带「本项目」的那条打开项目那一份。
+  const { ExtensionsSidebar } = await import("../src/renderer/features/extensions/index")
+  const side = document.createElement("div")
+  side.id = "sidebar-host"
+  document.body.append(side)
+  disposals.push(render(() => createComponent(ExtensionsSidebar, { projectDir: "/work/app", onSearch: () => {} }), side))
+  const rows = () => qa('#sidebar-host section[aria-label="已安装"] .cs-item')
+  await waitFor(() => expect(rows().map((row) => row.querySelector(".lbl")?.textContent)).toEqual(["Dual", "Dual"]))
+  const projectRow = rows().find((row) => row.querySelector(".meta")?.textContent === "本项目")
+  click(projectRow?.querySelector(".cs-hit") ?? null)
+  await waitFor(() => expect(detailText()).toContain("仅当前项目"))
+})
+
+test("#1908 先定好分区与目标再打开定制中心:它一打开就在目标那一页(不先在旧分区开一下)", () => {
+  reset()
+  setExtHubOpen(false)
+  setHubSection("connectors")
+  const opened: string[] = []
+  const dispose = createRoot((done: () => void) => {
+    createEffect(() => {
+      if (extHubOpen()) opened.push(hubSection())
+    })
+    return done
+  })
+  try {
+    openPackageManagement("package:any", "skills")
+    expect(opened).toEqual(["skills"])
+    setExtHubOpen(false)
+    opened.length = 0
+    openExtHubAt("agents")
+    expect(opened).toEqual(["agents"])
+  } finally {
+    dispose()
+    setExtHubOpen(false)
+  }
+})
+
+test("#1908 指向的包已不在:不停在管理页;之后从列表里点开别的包,焦点不被旧的指向抢到标题上", async () => {
+  reset()
+  const entry = await realInstalledPackage(1)
+  mount("connectors")
+  await waitFor(() => expect(q(`[data-installed-package="${entry.id}"]`)).toBeInstanceOf(HTMLElement))
+  openPackageManagement("package:removed")
+  await flush()
+  await flush()
+  expect(html(q("[data-package-detail]"))).toBeNull()
+
+  click(q(`[data-installed-package="${entry.id}"] [data-more]`))
+  await waitFor(() => expect(q('[data-menu-item="manage"]')).toBeInstanceOf(HTMLElement))
+  click(q('[data-menu-item="manage"]'))
+  await waitFor(() => expect(q("[data-package-detail]")?.getAttribute("data-package-detail")).toBe(entry.id))
+  await flush()
+  expect((document.activeElement as HTMLElement | null)?.hasAttribute("data-manage-heading") ?? false).toBe(false)
 })
 
 test("official credential dialogs reuse DSN and PAT help and report credential save failures", async () => {

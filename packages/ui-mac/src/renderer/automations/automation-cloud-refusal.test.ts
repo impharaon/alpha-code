@@ -1071,7 +1071,7 @@ describe("#1951 运行记录按 target 给入口", () => {
 })
 
 // [#1908] 自动化页回到外壳主区的文档流以后,⌘K、结果抽屉这类叠在页上的对话框用 Esc 关闭时,不能连带退出
-// 自动化页;页面自己的编辑态与它里面的内嵌确认(role="alertdialog")照旧由 Esc 退回列表。
+// 自动化页;页面自己的内嵌确认(role="alertdialog")由 Esc 只收起确认,编辑态再按一次 Esc 才退回列表。
 describe("自动化页的 Esc", () => {
   const page = () => document.querySelector('[data-top-level-page="automation"]')
   const escape = (target: EventTarget = document) => {
@@ -1111,16 +1111,29 @@ describe("自动化页的 Esc", () => {
     expect(page()).not.toBeNull()
   })
 
-  test("页面自己的内嵌确认在场时,Esc 照旧从编辑退回列表", async () => {
+  test("页面自己的内嵌确认在场时,Esc 只收起确认,没保存的编辑原样留着;再按一次才退回列表", async () => {
     await openCreateForm()
+    const name = query<HTMLInputElement>(".codepuppy-auto-form .codepuppy-auto-input")
+    name.value = "整理笔记(未保存)"
+    name.dispatchEvent(new Event("input", { bubbles: true }))
     click(buttonByText(zh["codepuppy.auto.permStandard"]))
     await flush()
     click(query(".codepuppy-auto-actions .codepuppy-ext-add[data-variant='primary']"))
     await flush()
     expect(document.querySelector("[data-codepuppy-auto-standard-confirm]"), "可写档的内嵌确认没出现").not.toBeNull()
+
     escape()
     await flush()
     expect(document.querySelector("[data-codepuppy-auto-standard-confirm]")).toBeNull()
+    expect(document.querySelector(".codepuppy-auto-form"), "表单被丢掉了").not.toBeNull()
+    expect(query<HTMLInputElement>(".codepuppy-auto-form .codepuppy-auto-input").value).toBe("整理笔记(未保存)")
+    expect(buttonByText(zh["codepuppy.auto.permStandard"]).getAttribute("data-on"), "可改文件的选择被改回了").toBe("")
+    expect(document.querySelector(".codepuppy-auto-nl")).toBeNull()
+    expect(runtime.saveCalls()).toHaveLength(0)
+
+    escape()
+    await flush()
+    expect(document.querySelector(".codepuppy-auto-form")).toBeNull()
     expect(document.querySelector(".codepuppy-auto-nl"), "没有退回列表").not.toBeNull()
     expect(page()).not.toBeNull()
   })

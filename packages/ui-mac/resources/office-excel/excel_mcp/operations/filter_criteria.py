@@ -57,7 +57,8 @@ def column_filter(sheet: Worksheet, area: CellRange, item: FilterColumn, values:
 
 def stored_filter(sheet: Worksheet, area: CellRange, column: xl.FilterColumn, values: FormulaResults) -> Test | None:
     """The test of a criterion as the file stores it, made as `column_filter` makes it from a
-    request; None for a criterion this server does not write, such as Excel's date periods."""
+    request; None for a criterion this server cannot read, such as Excel's date periods or an
+    icon filter. A column with no criterion at all shows every row."""
     if column.filters is not None:
         stored = column.filters
         if any((g.dateTimeGrouping != 'day' or g.month is None or g.day is None for g in stored.dateGroupItem)):
@@ -69,6 +70,11 @@ def stored_filter(sheet: Worksheet, area: CellRange, column: xl.FilterColumn, va
         if not conditions or len(conditions) > 2 or None in conditions:
             return None
         return compare_filter(conditions, 'and' if column.customFilters._and else 'or')[1]
+    if column.colorFilter is not None:
+        return _stored_color(sheet, column.colorFilter)
+    if column.iconFilter is None and column.dynamicFilter is None and column.top10 is None:
+        # A filter column with no criterion (Excel writes one for a hidden button) shows every row.
+        return lambda cell, value: True
     numbers = _numbers(sheet, area, column.colId, values)
     if column.top10 is not None:
         top = column.top10
@@ -78,6 +84,27 @@ def stored_filter(sheet: Worksheet, area: CellRange, column: xl.FilterColumn, va
     if column.dynamicFilter is not None and column.dynamicFilter.type in ('aboveAverage', 'belowAverage'):
         return average_filter('above_average' if column.dynamicFilter.type == 'aboveAverage' else 'below_average', numbers)[1]
     return None
+
+def _stored_color(sheet: Worksheet, stored: xl.ColorFilter) -> Test | None:
+    """The test of a stored cell-color filter: the fill of its differential style, as `_color_filter`
+    writes it (or as Excel does, with the color in the pattern's background). None for a font-color
+    filter or a style this server cannot read."""
+    if stored.cellColor is False or stored.dxfId is None:
+        return None
+    styles = sheet.parent._differential_styles
+    if not 0 <= stored.dxfId < len(styles.dxf):
+        return None
+    fill = styles.dxf[stored.dxfId].fill
+    if not isinstance(fill, PatternFill):
+        return None
+    color = fill.fgColor if fill.fill_type == 'solid' else fill.bgColor
+    rgb = getattr(color, 'rgb', None)
+    if not isinstance(rgb, str) or getattr(color, 'type', 'rgb') != 'rgb':
+        return None
+
+    def test(cell: Cell | MergedCell, value: object) -> bool:
+        return cell.fill.fill_type == 'solid' and cell.fill.fgColor.rgb == rgb
+    return test
 
 def _stored_condition(stored: xl.CustomFilter) -> FilterCondition | None:
     """The request condition a stored custom filter was written from."""

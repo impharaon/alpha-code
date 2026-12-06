@@ -13,12 +13,13 @@ from openpyxl.workbook import Workbook
 from openpyxl.worksheet.worksheet import Worksheet
 from excel_mcp.config import Limits
 from excel_mcp.errors import InvalidArgumentError
-from excel_mcp.operations.pivot_cache import cache_value
+from excel_mcp.operations.pivot_cache import cache_item, cache_value
 from excel_mcp.operations.pivot_definition import date_filter
 from excel_mcp.operations.pivot_fields import distinct, item_text, sort_key
 from excel_mcp.operations.pivot_index import sheet_pivots
 from excel_mcp.operations.pivot_options import DatePeriod
 from excel_mcp.operations.pivot_rebuild import can_rebuild, field_labels, rebuild
+from excel_mcp.operations.pivot_records import PivotRecords, SharedIndex
 from excel_mcp.operations.pivot_source import Results, Value, read_source
 from excel_mcp.operations.slicer_index import caches
 from excel_mcp.operations.slicer_xml import with_pivot_items
@@ -46,14 +47,24 @@ def values_of(cache: CacheDefinition, position: int) -> list[Value]:
     return field_labels(cache.cacheFields[position])
 
 def ensure_items(cache: CacheDefinition, position: int) -> None:
-    """Give the cache the field's items, as Excel does when a slicer needs them."""
+    """Give the cache the field's items, as Excel does when a slicer needs them.
+
+    The records are those read from the file (LazyRecords) or those a PivotTable made again just
+    wrote (PivotRecords); the items come in the order the records first hold them, as a cache made
+    with the field shared lists them."""
     field = cache.cacheFields[position]
     if field.sharedItems is None:
         return
     if field.sharedItems._fields or cache.records is None:
         return
     records = cache.records
-    assert isinstance(records, LazyRecords)
+    if isinstance(records, PivotRecords):
+        shared = distinct([row[position] for row in records.rows])
+        field.sharedItems._fields = [cache_item(value) for value in shared.values]
+        records.rows = [(*row[:position], SharedIndex(index), *row[position + 1:]) for row, index in zip(records.rows, shared.index, strict=True)]
+        return
+    if not isinstance(records, LazyRecords):
+        raise InvalidArgumentError(f'The pivot cache records of field {field.name!r} cannot be shared here.')
     inline = records.column(position)
     shared = distinct([cache_value(item) for item in inline])
     first_seen = {}
@@ -182,13 +193,23 @@ def _set_period(group: list[Connected], position: int, name: str, period: tuple[
             number = max((f.id or 0 for f in pivot.filters), default=0) + 1
             pivot.filters.append(date_filter(position, DatePeriod(name, *period), number))
 
+def cache_members(workbook: Workbook, cache_id: int) -> list[Connected]:
+    """Every PivotTable of the workbook on the cache with ``cache_id``."""
+    return [Connected(sheet, pivot) for sheet in worksheets(workbook) for pivot in sheet_pivots(sheet) if pivot.cacheId == cache_id]
+
 def _apply(workbook, group, change, limits, results) -> bool:
     """Recalculate the cells of the PivotTables, or for PivotTables this server did not make,
-    leave them and ask Excel to refresh when the file is opened. True when recalculated."""
-    if not all((can_rebuild(c.pivot) for c in group)):
+    leave them and ask Excel to refresh when the file is opened. True when recalculated.
+
+    Every PivotTable on the cache is made again, as they share one cache the file writes once;
+    ``change`` applies to the group's PivotTables only."""
+    everyone = cache_members(workbook, group[0].pivot.cacheId) or list(group)
+    if not all((can_rebuild(c.pivot) for c in everyone)):
         group[0].pivot.cache.refreshOnLoad = True
         return False
-    rebuild_cache_group(workbook, group, change, limits, results)
+    named = {(c.sheet.title, c.pivot.name) for c in group}
+    rebuild_cache_group(workbook, everyone, change, limits, results, changed=named)
+    group[:] = [c for c in everyone if (c.sheet.title, c.pivot.name) in named]
     return True
 
 @dataclass(frozen=True)
@@ -204,14 +225,14 @@ def _shown(values: list[Value], items: list[tuple[int, bool]]) -> _Shown:
 
 def _shows(shown: _Shown, present: set) -> tuple[set, list[str]]:
     """The values to show among ``present`` and the shown ones that are gone. A field that keeps
-    none of its shown values shows all, as a PivotTable made again without ``show_items`` does."""
+    none of its shown values shows none: the selection stays empty, it does not turn into all."""
     if shown.every:
         return (present, [])
     kept = shown.keys & present
     gone = [shown.texts[k] for k in shown.keys - present]
-    return (kept if kept else present, gone)
+    return (kept, gone)
 
-def rebuild_cache_group(workbook: Workbook, group: list[Connected], change, limits: Limits, results: Results) -> list[tuple[str, str]]:
+def rebuild_cache_group(workbook: Workbook, group: list[Connected], change, limits: Limits, results: Results, changed: set | None = None) -> list[tuple[str, str]]:
     """Make the PivotTables of one cache again, keeping what their fields and slicers show by
     value: the cache lists its items anew, in the order the source now gives them.
 
@@ -219,7 +240,10 @@ def rebuild_cache_group(workbook: Workbook, group: list[Connected], change, limi
     every slicer of the cache and of its PivotTables' fields are set once, so slicers sharing
     the cache do not overwrite each other. Returns the (field, value) of shown values that the
     source no longer has; they are no longer shown. On failure nothing has been changed but
-    the PivotTables' sheets, which the caller restores."""
+    the PivotTables' sheets, which the caller restores.
+
+    ``change`` applies to the PivotTables named in ``changed`` as (sheet title, name), or to all.
+    Items are matched by value (`sort_key`), so the number 1 and the text '1' stay apart."""
     state = state_of(workbook)
     tabs = {(state.sheet_ids.get(c.sheet), c.pivot.name) for c in group}
     cache = group[0].pivot.cache
@@ -229,19 +253,43 @@ def rebuild_cache_group(workbook: Workbook, group: list[Connected], change, limi
     pivots = [{name: _shown(values_of(cache, names.index(name)), [(i.x, not i.h) for i in c.pivot.pivotFields[names.index(name)].items if i.t != 'default']) for name in fields if c.pivot.pivotFields[names.index(name)].items} for c in group]
     origin = cache.cacheSource.worksheetSource
     source = read_source(workbook[origin.sheet], origin.ref, limits.max_pivot_source_cells, results)
-    present = {column.name.strip().casefold(): {item_text(v).casefold() for v in column.values} for column in source.columns}
+    present = {column.name.strip().casefold(): {sort_key(v) for v in column.values} for column in source.columns}
+    texts = {column.name.strip().casefold(): {item_text(v).casefold() for v in column.values} for column in source.columns}
 
-    def kept(request):
-        request = change(request)
-        def limited(field):
-            texts = present.get(field.field.strip().casefold())
-            items = [t for t in field.show_items if texts is None or t.strip().casefold() in texts]
-            return field.model_copy(update={'show_items': items}) if items != field.show_items else field
-        return type(request)(**{**vars(request), 'fields': [limited(f) for f in request.fields], 'filtered': [limited(f) for f in request.filtered]})
-    made = [rebuild(workbook, c.sheet, c.pivot, kept, limits, results) for c in group]
+    def limited(field):
+        name = field.field.strip().casefold()
+        if name not in present:
+            return field
+        if field._show_keys is not None:
+            if field._show_keys <= present[name]:
+                return field
+            copy = field.model_copy()
+            copy._show_keys = field._show_keys & present[name]
+            return copy
+        items = [t for t in field.show_items if t.strip().casefold() in texts[name]]
+        if items == field.show_items:
+            return field
+        copy = field.model_copy(update={'show_items': items})
+        if not items:
+            # None of the shown values is left: the field shows none, not all as no show_items does.
+            copy._show_keys = frozenset()
+        return copy
+
+    def kept_for(connected: Connected):
+        applies = changed is None or (connected.sheet.title, connected.pivot.name) in changed
+        def kept(request):
+            request = change(request) if applies else request
+            return type(request)(**{**vars(request), 'fields': [limited(f) for f in request.fields], 'filtered': [limited(f) for f in request.filtered], 'keep_empty': True})
+        return kept
+    made = [rebuild(workbook, c.sheet, c.pivot, kept_for(c), limits, results) for c in group]
     shared = made[0].cache
     for pivot in made:
         pivot.cache = shared
+    # Each PivotTable was made over its own new cache; they keep the first. Every field any of them
+    # lists, and every slicer's field, needs its items in that one cache.
+    used = sorted({p for pivot in made for p, f in enumerate(pivot.pivotFields) if f.axis is not None or f.items})
+    for position in used:
+        ensure_items(shared, position)
     positions = {name: [f.name for f in shared.cacheFields].index(name) for name in fields}
     for name, position in positions.items():
         ensure_items(shared, position)

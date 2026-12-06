@@ -43,6 +43,8 @@ class PivotRequest:
     'Date ranges that records must fall in, as timelines do.'
     shown: dict[str, list[str]] = field(default_factory=dict)
     "The items shown of date groups and of the dates they group, by field name such as\n    'Months (Date)'; as slicers choose them."
+    keep_empty: bool = False
+    'Made again after its source or a slicer changed: a table no record reaches is kept, showing\n    no figures, as Excel shows it, rather than refused.'
 
 def create_pivot(workbook: Workbook, source_sheet: Worksheet, source_range: str, target_sheet: Worksheet, target_cell: str, request: PivotRequest, limits: Limits, results: Results, *, copy_of_name: bool=False) -> tuple[str, CellRange]:
     source = read_source(source_sheet, source_range, limits.max_pivot_source_cells, results)
@@ -93,7 +95,7 @@ def create_pivot(workbook: Workbook, source_sheet: Worksheet, source_range: str,
 
 def _axes(source: Source, calculated: list[CalcField], specs: list[DataSpec], on_rows: list[AxisField], on_columns: list[AxisField], pages: list[AxisField], request: PivotRequest) -> tuple[Axis, Axis, Aggregator]:
     """The lines of both axes, from the records the chosen items leave."""
-    records = _visible_records(source, [*on_rows, *on_columns, *pages], request.periods)
+    records = _visible_records(source, [*on_rows, *on_columns, *pages], request.periods, request.keep_empty)
     row_keys = _keys(source, on_rows)
     column_keys = _keys(source, on_columns)
     aggregator = Aggregator(source, calculated, specs, row_keys, column_keys, records)
@@ -123,11 +125,11 @@ def _check_distinct(source: Source, rows: list[int], columns: list[int], filters
     if repeated:
         raise InvalidArgumentError(f'Each field can be used once in rows, columns and filters; repeated: {sorted(repeated)}.')
 
-def _visible_records(source: Source, fields: list[AxisField], periods: list[DatePeriod]) -> list[int]:
+def _visible_records(source: Source, fields: list[AxisField], periods: list[DatePeriod], keep_empty: bool) -> list[int]:
     hiding = [field for field in fields if field.visible is not None]
     ranges = [(source.columns[source.field_index(p.field)].values, p) for p in periods]
     records = [record for record in range(source.record_count) if all((field.positions[record] in (field.visible or ()) for field in hiding)) and all((p.start <= values[record] <= p.end for values, p in ranges))]
-    if not records:
+    if not records and not keep_empty:
         raise InvalidArgumentError('The items chosen leave no data to summarize.')
     return records
 

@@ -92,7 +92,9 @@ def prepare_save(workbook):
             except Exception as error: failed(sheet,pivot,error);continue
             if not isinstance(old,Exception) and current == old: continue
             groups.setdefault(pivot.cacheId,[]).append(slicer_pivot.Connected(sheet,pivot))
-    for group in groups.values():
+    for cache_id,changed in groups.items():
+        # Every PivotTable on the cache is made again, not only those whose source changed: they share one cache.
+        group = slicer_pivot.cache_members(workbook,cache_id) or changed
         connected = list(group)
         if not all(pivot_rebuild.can_rebuild(c.pivot) for c in group):
             group[0].pivot.cache.refreshOnLoad = True

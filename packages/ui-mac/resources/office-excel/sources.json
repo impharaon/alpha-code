@@ -418,7 +418,7 @@
     {
       "path": "excel_mcp/operations/filter_criteria.py",
       "sourceSha256": "8863c30e383b657f7cc6498562c3f69d551703648c9333c55efca3d3f6aed925",
-      "sha256": "ceb01e676bd8c3aee6221cc69d77b62a30a3bb5e8af8cba6130d3487a3692aaa"
+      "sha256": "65733fe221f38d45a6347faecd72a58906ea58fc3b441c1c23c52862e1bce295"
     },
     {
       "path": "excel_mcp/operations/filters.py",
@@ -438,17 +438,17 @@
     {
       "path": "excel_mcp/operations/pivot.py",
       "sourceSha256": "7df54e68551ef95e2e9885b172289f2f1528353f49809c8aee27038dde41869a",
-      "sha256": "8a2ff73cc9ec76c6e21dab078c1843944bfa7df3248ca333391fd0a6c78929f6"
+      "sha256": "12f289aa1a2176e0b86052d4aae1b7fdbddadd30f3d170896dccc8bcc2ff968a"
     },
     {
       "path": "excel_mcp/operations/pivot_axis.py",
       "sourceSha256": "9d58fae0fba17b737e8b7299be88aff34e89084f52b4e0ca01014bfe4b331261",
-      "sha256": "32880df680c023b98793553e0279e556dc2a2fc0d2dcda2de1be15c8d501571c"
+      "sha256": "829aa727b073e95f40d4bfbbe82d8903e757a434909da1a7e4cb82c6752808ef"
     },
     {
       "path": "excel_mcp/operations/pivot_cache.py",
       "sourceSha256": "377c3ff882d825a0ea65a132e1afe5ebc4d6e724b711320b115b8967f5d1082e",
-      "sha256": "d40680030e453c68ba4cabfc6611fb3c3c21e67695776c56172786e07fd8d4f4"
+      "sha256": "2f3ea416cbcf05d9f5e026e5b801e996f7aff7843249aaecb2fe7877471eaaee"
     },
     {
       "path": "excel_mcp/operations/pivot_calc.py",
@@ -463,7 +463,7 @@
     {
       "path": "excel_mcp/operations/pivot_fields.py",
       "sourceSha256": "1f5ee613bb7dec8fcd769a31dfa6132853afcc187306c19aa4a6f23787838aeb",
-      "sha256": "4d8a90af1b5b2e94abaff03d75311c6a6f37ccf27556600ce2c5bc27880cb512"
+      "sha256": "3aac8b5430eee5416d18eeefbc203771c8872be9bd578ef9a2f645a44bb03099"
     },
     {
       "path": "excel_mcp/operations/pivot_groups.py",
@@ -478,12 +478,12 @@
     {
       "path": "excel_mcp/operations/pivot_options.py",
       "sourceSha256": "f6a2dac1aecd522403d7a821a79a5d497bad3661dec5e12f7f152acc5a56e81b",
-      "sha256": "4ad54e6cdf5a690eef280c01c31b8730ce320e85764fc3b52cb6725c7c5be996"
+      "sha256": "54256e0049cbe07a637a3b4e3362f8ba88677ca9867539af0fba16df796ce7b9"
     },
     {
       "path": "excel_mcp/operations/pivot_rebuild.py",
       "sourceSha256": "004089a66f67ffbb796d3d7df10eedab04c6fcd7d6baa428e648ac4826f0ad0f",
-      "sha256": "ffc7ea3f3c94f1d6dcbdb9d78cde6c35035d141116fca4f2d82fde29b681c1ba"
+      "sha256": "0d193a95a4edffe6e0d6442cd43abd1a9f74db0d46e2a1cee0ccfdc85b3b2b01"
     },
     {
       "path": "excel_mcp/operations/pivot_records.py",
@@ -533,7 +533,7 @@
     {
       "path": "excel_mcp/operations/slicer_pivot.py",
       "sourceSha256": "5623977b342bf636f26b3e827818032b5ab7b523a4674fcb63c346d1e66ac93f",
-      "sha256": "e79c4a973fd4f6a39f95b61aa2cfb38a79e57c4c15651d6336e9f4ba62a9a0d2"
+      "sha256": "d97d8ebc1a9d0d5c6da21734d4c2e7c4792d8c198fbe6f49fbee44f7f9b0e9fe"
     },
     {
       "path": "excel_mcp/operations/slicer_place.py",

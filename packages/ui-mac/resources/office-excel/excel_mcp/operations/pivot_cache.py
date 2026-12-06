@@ -25,6 +25,10 @@ def build_cache(setup: FieldSetup, calculated: list[CalcField]) -> CacheDefiniti
     fields += [CacheField(name=item.name, numFmtId=0, formula=item.formula, databaseField=False) for item in calculated]
     cache = CacheDefinition(cacheSource=CacheSource(type='worksheet', worksheetSource=WorksheetSource(ref=source.ref, sheet=source.sheet)), cacheFields=fields, refreshedBy=REFRESHED_BY, refreshedDate=to_excel(dt.datetime.now(dt.UTC).replace(tzinfo=None)), createdVersion=6, refreshedVersion=6, minRefreshableVersion=3, recordCount=source.record_count)
     cache.records = _records(setup)
+    # Writing the cache gives it the id of its one relationship, to the records. openpyxl writes a
+    # cache once for the PivotTables that share it by finding it among those written by value, so
+    # a new cache carries that id from the start, as one read from a file does.
+    cache.id = 'rId1'
     return cache
 
 def _base_group(setup: FieldSetup, position: int) -> FieldGroup | None:

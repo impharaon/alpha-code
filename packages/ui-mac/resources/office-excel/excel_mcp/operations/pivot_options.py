@@ -3,7 +3,7 @@
 import datetime as dt
 from dataclasses import dataclass
 from typing import Literal
-from pydantic import Field
+from pydantic import Field, PrivateAttr
 from excel_mcp.inputs import InputModel
 Function = Literal['sum', 'count', 'average', 'min', 'max']
 ShowAs = Literal['percent_of_total', 'percent_of_row', 'percent_of_column', 'percent_of_parent_row', 'percent_of_parent_column', 'percent_of_parent', 'difference_from', 'percent_difference_from', 'percent_of', 'running_total', 'percent_running_total', 'rank_ascending', 'rank_descending']
@@ -31,6 +31,11 @@ class PivotField(InputModel):
     sort_by: str | None = Field(default=None, description="Sort by this value field's total, e.g. 'Sum of Units'.")
     group_dates: list[DateUnit] = Field(default=[], description="Group a date field, e.g. ['years', 'months'] (largest first).")
     group_numbers: NumberGroup | None = Field(default=None, description='Group numbers into ranges.')
+    # Code Puppy: the shown items by value (`sort_key`), set when a PivotTable is made again from its
+    # own definition. Text alone cannot tell the number 1 from the text '1', and an empty set shows
+    # nothing (a slicer whose chosen values all left the source), where empty show_items shows all.
+    # Not part of the request a client sends.
+    _show_keys: frozenset | None = PrivateAttr(default=None)
 
 class CalculatedField(InputModel):
     name: str = Field(description="e.g. 'Revenue'.")

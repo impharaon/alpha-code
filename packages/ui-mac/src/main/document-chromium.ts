@@ -241,6 +241,8 @@ export async function renderDocumentChromium(
           height: image.getSize().height,
         })
       } else {
+        // #1972: the self-check pages are what the model inspects; a scrollbar is no part of the document.
+        await contents.insertCSS("html{scrollbar-width:none}::-webkit-scrollbar{display:none}")
         for (let y = 0; y < height; y += viewport.height) {
           if (timedOut) throw Error("document capture timeout")
           const scroll = (await contents.executeJavaScript(

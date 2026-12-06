@@ -381,7 +381,7 @@ export function createDocumentRenderer(input: {
         if (!documentRecord(result)) throw Error("invalid fixed renderer output")
         if (result.status === "failed")
           return failed(
-            ["invalid-input", "source-changed", "conversion", "raster", "disk"].includes(String(result.code))
+            ["invalid-input", "source-changed", "conversion", "raster", "disk", "structure"].includes(String(result.code))
               ? (result.code as "conversion")
               : "raster",
             String(result.detail),

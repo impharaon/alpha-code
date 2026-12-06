@@ -1176,7 +1176,7 @@ export const dict = {
   "codepuppy.wb.office.checkingNote": "结构检查通过后才会提供系统预览。",
   "codepuppy.wb.office.openPending": "结构检查完成后可用",
   "codepuppy.wb.office.rejectedTitle": "无法安全预览这份文档。",
-  "codepuppy.wb.office.rejectedDetail": "结构检查发现：{reason}。文件仍已保存且没有被修改。",
+  "codepuppy.wb.office.rejectedDetail": "结构检查发现：{{reason}}。文件仍已保存且没有被修改。",
   "codepuppy.wb.office.structureFailed": "结构检查未通过",
   "codepuppy.wb.office.reason": "原因",
   "codepuppy.wb.office.rejection.invalid": "这不是一份有效的 Office 文档",

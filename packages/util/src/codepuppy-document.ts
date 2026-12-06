@@ -79,7 +79,7 @@ export type RenderReceipt = DocumentArtifactRecord & { id: string; revision: 0 |
 export type RenderResult =
   | { status: "rendered"; receipt: RenderReceipt }
   | { status: "pending"; checkId: string; artifact: DocumentArtifactRecord; runtime: DocumentRuntimeState }
-  | { status: "failed"; code: "invalid-input" | "source-missing" | "runtime" | "conversion" | "raster" | "disk" | "source-changed" | "timeout"; detail: string; artifact?: DocumentArtifactRecord }
+  | { status: "failed"; code: "invalid-input" | "source-missing" | "runtime" | "conversion" | "raster" | "disk" | "source-changed" | "timeout" | "structure"; detail: string; artifact?: DocumentArtifactRecord }
 export type DocumentToolMetadata = { codepuppyDocument: { schemaVersion: 1; artifact: DocumentArtifactRecord } }
 export type FormulaError = { sheet: string; cell: string; formula: string; error: string }
 export type DocumentIssue = { page: number; detail: string }
@@ -175,7 +175,7 @@ export function isDocumentEnvironment(value: unknown): value is DocumentEnvironm
 export function isRenderResult(value: unknown): value is RenderResult {
   if (!documentRecord(value)) return false
   if (value.status === "pending") return text(value.checkId) && isDocumentArtifactRecord(value.artifact) && isDocumentRuntimeState(value.runtime)
-  if (value.status === "failed") return ["invalid-input", "source-missing", "runtime", "conversion", "raster", "disk", "source-changed", "timeout"].includes(String(value.code)) && typeof value.detail === "string" && (value.artifact === undefined || isDocumentArtifactRecord(value.artifact))
+  if (value.status === "failed") return ["invalid-input", "source-missing", "runtime", "conversion", "raster", "disk", "source-changed", "timeout", "structure"].includes(String(value.code)) && typeof value.detail === "string" && (value.artifact === undefined || isDocumentArtifactRecord(value.artifact))
   if (value.status !== "rendered" || !isDocumentArtifactRecord(value.receipt)) return false
   const receipt = value.receipt as DocumentArtifactRecord & Record<string, unknown>
   return text(receipt.id) && (receipt.revision === 0 || receipt.revision === 1) && ["libreoffice-pdfium", "pdfium", "chromium"].includes(String(receipt.renderer)) && typeof receipt.rendererVersion === "string" && Array.isArray(receipt.pages) && receipt.pages.length > 0 && receipt.pageCount === receipt.pages.length && receipt.pages.every((page, index) => documentRecord(page) && page.number === index + 1 && absolute(page.path) && documentDigest(page.sha256) && count(page.width) && page.width > 0 && count(page.height) && page.height > 0) && Array.isArray(receipt.diagnostics) && receipt.diagnostics.every((item) => typeof item === "string") && (receipt.template === null || isRenderTemplateSource(receipt.template))

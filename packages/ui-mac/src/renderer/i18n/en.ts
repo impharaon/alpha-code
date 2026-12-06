@@ -1195,7 +1195,7 @@ export const dict = {
   "codepuppy.wb.office.checkingNote": "The structure check runs before any system preview is offered.",
   "codepuppy.wb.office.openPending": "Available after the structure check finishes",
   "codepuppy.wb.office.rejectedTitle": "This document cannot be previewed safely.",
-  "codepuppy.wb.office.rejectedDetail": "The structure check found: {reason}. The file remains saved and unchanged.",
+  "codepuppy.wb.office.rejectedDetail": "The structure check found: {{reason}}. The file remains saved and unchanged.",
   "codepuppy.wb.office.structureFailed": "Structure check did not pass",
   "codepuppy.wb.office.reason": "Reason",
   "codepuppy.wb.office.rejection.invalid": "This is not a valid Office document",

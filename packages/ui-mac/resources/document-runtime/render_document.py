@@ -116,6 +116,55 @@ def related(archive, part, kind):
     return [target for target, external, rel_type in relationships(archive, part).values() if not external and rel_type.endswith('/' + kind)]
 
 
+def pptx_structure(archive):
+    """What a presentation lacks that PowerPoint and Keynote need to open it, or None (#1962).
+
+    Every slide, slide master, slide layout and theme a relationship names must be a part of the package; a relationship
+    to an external target names no part."""
+    names = set(archive.namelist())
+    presentation = 'ppt/presentation.xml'
+    targets = relationships(archive, presentation)
+    slides = []
+    for slide in ET.fromstring(archive.read(presentation)).iter(P + 'sldId'):
+        rid = slide.get('{' + RELATIONSHIPS + '}id')
+        target, external, _ = targets.get(rid, ('', True, ''))
+        if external or target not in names:
+            return 'slide ' + str(rid) + ' (' + (target or 'no relationship') + ') is not in the package'
+        slides.append(target)
+    masters = related(archive, presentation, 'slideMaster')
+    if not masters:
+        return 'the presentation has no slide master'
+    layouts = []
+    for slide in slides:
+        found = related(archive, slide, 'slideLayout')
+        if not found:
+            return slide + ' has no slide layout'
+        layouts += [(layout, slide) for layout in found]
+    for master in masters:
+        if master not in names:
+            return 'slide master ' + master + ' is not in the package'
+        layouts += [(layout, master) for layout in related(archive, master, 'slideLayout')]
+    for layout, owner in layouts:
+        if layout not in names:
+            return 'slide layout ' + layout + ' of ' + owner + ' is not in the package'
+        found = related(archive, layout, 'slideMaster')
+        if not found:
+            return layout + ' has no slide master'
+        for master in found:
+            if master not in names:
+                return 'slide master ' + master + ' of ' + layout + ' is not in the package'
+            if master not in masters:
+                masters.append(master)
+    for master in masters:
+        themes = related(archive, master, 'theme')
+        if not themes:
+            return master + ' has no theme'
+        for theme in themes:
+            if theme not in names:
+                return 'theme ' + theme + ' of ' + master + ' is not in the package'
+    return None
+
+
 def theme_color(theme, slot):
     node = theme.find(A + 'themeElements/' + A + 'clrScheme/' + A + slot)
     for child in node if node is not None else []:
@@ -314,6 +363,8 @@ def render(job):
         with zipfile.ZipFile(snapshot) as archive:
             if part not in archive.namelist() or '[Content_Types].xml' not in archive.namelist():
                 raise RenderFailure('invalid-input', 'requested kind does not match the Office container')
+            if kind == 'pptx' and (missing := pptx_structure(archive)):
+                raise RenderFailure('structure', missing)
             if kind == 'docx':
                 document_xml = ET.fromstring(archive.read(part))
                 w = W

@@ -403,6 +403,46 @@ exit 0
     writeFileSync(at, await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" }))
     return at
   }
+  // #1962: PowerPoint and Keynote cannot open a deck whose slides, masters, layouts or themes are not in its package; the
+  // check says what is missing before the deck is delivered. Targets resolve as OPC relationships; external ones are not parts.
+  test.each([
+    ["the slide masters", (name: string) => name.startsWith("ppt/slideMasters/"), "slide master ppt/slideMasters/"],
+    ["the slide layouts", (name: string) => name.startsWith("ppt/slideLayouts/"), "slide layout ppt/slideLayouts/"],
+    ["the themes", (name: string) => name.startsWith("ppt/theme/"), "theme ppt/theme/"],
+    ["its second slide", (name: string) => name === "ppt/slides/slide2.xml", "ppt/slides/slide2.xml"],
+  ] as const)("a deck without %s fails the structure check, naming what is missing", async (_, drop, missing) => {
+    const o = office()
+    const path = await deck(o, "applyTemplate")
+    const zip = await jszip().loadAsync(readFileSync(path))
+    for (const name of Object.keys(zip.files)) if (drop(name)) zip.remove(name)
+    writeFileSync(path, await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" }))
+    const result = await o.render(o.caller, { kind: "pptx", path })
+    expect(result).toMatchObject({ status: "failed", code: "structure" })
+    expect(result.status === "failed" ? result.detail : "").toContain(missing)
+  })
+  test("a deck written by hand without any master fails the structure check (#1962)", async () => {
+    const o = office()
+    const zip = new (jszip())()
+    zip.file("[Content_Types].xml", `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/><Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/></Types>`)
+    zip.file("_rels/.rels", `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/></Relationships>`)
+    zip.file("ppt/presentation.xml", `<?xml version="1.0" encoding="UTF-8"?><p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId2"/></p:sldIdLst><p:sldSz cx="12192000" cy="6858000"/></p:presentation>`)
+    zip.file("ppt/_rels/presentation.xml.rels", `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/><Relationship Id="rId9" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com/deck" TargetMode="External"/></Relationships>`)
+    zip.file("ppt/slides/slide1.xml", `<?xml version="1.0" encoding="UTF-8"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree/></p:cSld></p:sld>`)
+    const path = join(o.root, "手写.pptx")
+    writeFileSync(path, await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" }))
+    const result = await o.render(o.caller, { kind: "pptx", path })
+    expect(result).toMatchObject({ status: "failed", code: "structure" })
+    expect(result.status === "failed" ? result.detail : "").toContain("no slide master")
+  })
+  test("a deck whose slide links to a web page passes the structure check: an external target is not a part", async () => {
+    const o = office()
+    const path = await deck(o, "applyTemplate")
+    const zip = await jszip().loadAsync(readFileSync(path))
+    const rels = "ppt/slides/_rels/slide1.xml.rels"
+    zip.file(rels, (await zip.file(rels).async("string")).replace("</Relationships>", `<Relationship Id="rId99" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="https://example.com/layout.xml" TargetMode="External"/></Relationships>`))
+    writeFileSync(path, await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" }))
+    expect((await o.render(o.caller, { kind: "pptx", path })).status).toBe("rendered")
+  })
   const ATTACHMENT = ".codepuppy/attachments/0a6d2b8e-6f0e-4a52-9a0c-5c7d8c1f2e3a/公司模板.pptx"
   const digest = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex")
 

@@ -19,6 +19,7 @@ function fixture() {
   const caller = { location: { directory: root }, sessionID: "ses_document" } as DocumentCaller
   const captures: { x: number; y: number; width: number; height: number }[] = []
   const scripts: string[] = []
+  const order: string[] = []
   const events = new Map<string, (event: { preventDefault(): void }) => void>()
   let handler!: (request: Request) => Promise<Response>
   let network!: (details: { url: string }, callback: (value: { cancel: boolean }) => void) => void
@@ -75,9 +76,14 @@ function fixture() {
             const match = script.match(/scrollTo\(0, (\d+)\)/)
             return match ? Math.min(Number(match[1]), 5) : undefined
           },
+          insertCSS: async (css: string) => {
+            order.push(`css ${css}`)
+            return "key"
+          },
           capturePage: async (rect: (typeof captures)[number]) => {
             if (fail) throw Error("actual capture failure")
             captures.push(rect)
+            order.push("capture")
             const fixtures = join(import.meta.dir, "fixtures/document-runtime")
             const png = readFileSync(join(fixtures, `canvas-${rect.width}-${rect.height}.png`))
             return { toPNG: () => png, getSize: () => ({ width: rect.width, height: rect.height }) }
@@ -93,6 +99,7 @@ function fixture() {
     digest,
     captures,
     scripts,
+    order,
     facade,
     events,
     network: () => network,
@@ -144,6 +151,26 @@ describe("document Chromium", () => {
     })
     expect(prevented).toBe(true)
     expect(f.destroyed()).toBe(true)
+  })
+  test("hides scrollbars once, before the first paginated capture, so no self-check page shows one (#1972)", async () => {
+    const f = fixture()
+    const result = await renderDocumentChromium(
+      {
+        caller: f.caller,
+        checkId: "check",
+        revision: 0,
+        request: { kind: "html", path: f.path, viewport: { width: 2, height: 3 } },
+        sourceSha256: f.digest,
+      },
+      f.facade,
+    )
+    expect(result.status).toBe("rendered")
+    expect(f.order).toEqual([
+      "css html{scrollbar-width:none}::-webkit-scrollbar{display:none}",
+      "capture",
+      "capture",
+      "capture",
+    ])
   })
   test("exports the complete source canvas as a real PNG and records both actual files", async () => {
     const f = fixture()

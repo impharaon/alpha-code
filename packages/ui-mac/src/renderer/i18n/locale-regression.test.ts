@@ -94,6 +94,25 @@ describe("locale regression gate", () => {
     setLocale("en")
   })
 
+  // [#1937] 占位文法只有 {{name}}(index.ts 的 resolveTemplate);单花括号 {name} 会原样显示给用户。
+  test("dictionary values use only {{name}} placeholders", () => {
+    const single = /(?<!\{)\{[A-Za-z_][A-Za-z0-9_]*\}(?!\})/
+    expect(single.test("found: {reason}.")).toBe(true)
+    expect(single.test("found: {{reason}}.")).toBe(false)
+    const dictionaries = { ar, br, bs, da, de, en, es, fr, ja, ko, no, pl, ru, uk, zh, zht }
+    const hits = Object.entries(dictionaries).flatMap(([locale, dict]) =>
+      Object.entries(dict as Record<string, unknown>)
+        .filter(([, value]) => typeof value === "string" && single.test(value))
+        .map(([key, value]) => `${locale} ${key}: ${value}`),
+    )
+    expect(hits).toEqual([])
+    for (const locale of ["en", "zh"] as const) {
+      setLocale(locale)
+      expect(t("codepuppy.wb.office.rejectedDetail", { reason: "encrypted" })).toContain("encrypted")
+    }
+    setLocale("en")
+  })
+
   // [#918] 云端拒收带的是分类码(`denied_paths_unenforceable_for_execution_form`)。
   // 少了这两条文案,`t()` 会把 key 原样吐回去 —— 用户在错误行上看到的就是一个开发者标识符,
   // 而不是「你要的那条限制,这个作业形态强制不了」。所以两个 locale 各自必须真的解析出人话。

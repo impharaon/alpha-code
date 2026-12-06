@@ -1022,10 +1022,10 @@ async function commandSourceFence(h: { temporary: string }) {
 }
 
 /** The recorded official marketplace with only the xcode entry's command replaced (controlled variant of the real entry). */
-function commandMarketplace(directory: string, command: string, mode = "link") {
+function commandMarketplace(directory: string, command: string, mode = "link", timeout?: number) {
   const document = JSON.parse(readFileSync(join(fixtureRoot, ".claude-plugin/marketplace.json"), "utf8")) as { plugins: { name: string; source: Record<string, unknown> }[] }
   const xcode = document.plugins.find(entry => entry.name === "xcode")!
-  xcode.source = { ...xcode.source, command, mode }
+  xcode.source = { ...xcode.source, command, mode, ...(timeout === undefined ? {} : { timeout }) }
   mkdirSync(join(directory, ".claude-plugin"), { recursive: true })
   writeFileSync(join(directory, ".claude-plugin/marketplace.json"), JSON.stringify(document, null, 2))
 }
@@ -1171,11 +1171,18 @@ test("a copy-mode command source installs a snapshot that survives the printed d
 test("real xcode command failure names the command and its error while the marketplace's other entries install", () => installerHarness(async h => {
   await commandSourceFence(h)
   const command = "xcrun agent plugin path --plugin-format claude"
-  // Observe this machine's actual outcome of the recorded command first; the assertion follows reality, never a stand-in.
-  const observed = Bun.spawnSync(["/bin/sh", "-c", command], { cwd: homedir(), env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: homedir() } })
-  const xcode = await h.candidate("xcode")
-  const outcome = await h.install(h.request(xcode, "request_real_xcode"))
-  if (observed.exitCode !== 0)
+  // Xcode 26.6's `xcrun agent` is a long-running MCP bridge that never exits on its own, so both the probe and the
+  // installed entry run it under the same short bound (the entry's own `timeout`); the recorded command stays unchanged.
+  const timeoutSeconds = 3
+  const observed = Bun.spawnSync(["/bin/sh", "-c", command], { cwd: homedir(), env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: homedir() }, stdin: "ignore", timeout: timeoutSeconds * 1000, killSignal: "SIGKILL" })
+  const market = join(h.temporary, "market")
+  commandMarketplace(market, command, "link", timeoutSeconds)
+  const prepared = await h.sources.prepareCapture(await h.sources.captureFolder(market))
+  if (prepared.kind !== "marketplace") throw Error("expected marketplace entries")
+  const outcome = await h.install(h.request(prepared.entries.find(entry => entry.displayName === "xcode")!.id, "request_real_xcode"))
+  // Follow this machine's actual outcome of the recorded command; the assertion is never a stand-in.
+  if (observed.exitCode === null) expect(outcome).toMatchObject({ ok: false, code: "source-unreachable", detail: expect.stringContaining(`Command "${command}" did not finish within ${timeoutSeconds} seconds`) })
+  else if (observed.exitCode !== 0)
     expect(outcome).toEqual({ ok: false, code: "source-unreachable", detail: `Command "${command}" exited with ${observed.exitCode}: ${observed.stderr.toString().trim()}` })
   else expect(outcome.ok).toBe(true)
   const other = await h.candidate("frontend-design")

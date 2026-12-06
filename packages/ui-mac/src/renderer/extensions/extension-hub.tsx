@@ -698,10 +698,7 @@ export function ExtensionHub(props: {
       setPackRemoval(retained.length > 0 ? { packageId, label, retained } : null)
       setManagedPackageId(null)
       await refetchPackages()
-      flash(
-        r.reloadPending ? t("codepuppy.ext.packageRemovedPendingReload") : t("codepuppy.ext.packageRemovedName", { name: label }),
-        r.reloadPending ? "info" : "success",
-      )
+      flash(t("codepuppy.ext.packageRemovedName", { name: label }), "success")
     } finally {
       markPackBusy(packageId, false)
     }
@@ -848,7 +845,7 @@ export function ExtensionHub(props: {
         return
       }
       setAgentPreview(null)
-      await ext.requestEngineReload("imported agent")
+      // DESIGN-v033-core-reliability §4.4(#1919):导入的 agent 落账本后经热层生效,不另请重载。
       void ext.reloadAgents()
       flash(t("codepuppy.ext.importAgentDone", { name: pv.name }), "success")
     } finally {

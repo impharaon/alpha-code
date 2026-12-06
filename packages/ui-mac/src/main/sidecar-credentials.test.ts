@@ -301,6 +301,28 @@ describe("写盘后有回执的整表推送", () => {
     }
   })
 
+  // #1919 R1:读不出整表是这一次写盘的事,不是那一代退出 —— 同 push() 的口径:不发、不记在途,它留在登记里。
+  test("读表抛 ⇒ 这次写盘不发、不记在途,这一代仍在:下一次写盘照常发给它", async () => {
+    let readable = false
+    const { posted, port } = generation(() => {
+      if (!readable) throw new Error("ENOTDIR: /u/secret")
+      return TABLE
+    })
+    try {
+      credentialStoreWritten()
+      expect(posted).toEqual([])
+      expect(await settled(credentialsPublished())).toBe(true)
+      readable = true
+      credentialStoreWritten()
+      expect(posted).toMatchObject([{ type: "credentials", credentials: TABLE }])
+      expect(await settled(credentialsPublished())).toBe(false)
+      expect(port.receive({ type: "credentials.published", revision: (posted[0] as { revision: number }).revision })).toBe(true)
+      expect(await settled(credentialsPublished())).toBe(true)
+    } finally {
+      port.detach()
+    }
+  })
+
   test("sidecar 侧:先发布整表,再在同一处理函数里回执", () => {
     try {
       const replies: unknown[] = []

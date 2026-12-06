@@ -1340,7 +1340,11 @@ export const layer = (options?: Options) =>
         }),
         disconnect: Effect.fn("MCP.disconnect")(function* (server) {
           const name = ServerName.make(server)
-          yield* interruptReconnect(yield* requireServer(name))
+          const current = yield* requireServer(name)
+          yield* interruptReconnect(current)
+          // codepuppy(#1963): same order as connect — a start still in its handshake holds the server lock; interrupt it
+          // first so disconnect does not wait out the start's timeout.
+          if (current.starting) yield* Fiber.interrupt(current.starting)
           yield* transition(
             Effect.gen(function* () {
               const entry = yield* requireServer(name)

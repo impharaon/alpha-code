@@ -204,7 +204,7 @@ async function doPull(): Promise<{ pulled: number } | { error: string }> {
       target: { kind: "cloud-job" as const, jobId: job.job_id },
       runDir: (saved as { ok?: boolean; dir?: string }).ok ? (saved as { dir?: string }).dir : undefined,
       summary:
-        st !== "completed" ? `云端执行 ${st}` : delivered ? "云端定时执行完成(结果已拉回)" : "云端定时执行完成,但结果没有全部存到本机",
+        st !== "completed" ? `云端执行 ${st}` : delivered ? "云端定时执行完成（结果已拉回）" : "云端定时执行完成，但结果没有全部存到本机",
     }
     target.lastRun = record
     target.history = [record, ...(target.history ?? [])].slice(0, 30)

@@ -73,8 +73,8 @@ export class McpToolError extends Error {
   constructor(input: { code: "trusted_preparation_missing" } | { code: "trusted_preparation_refuted"; tools: string[] }) {
     super(
       input.code === "trusted_preparation_refuted"
-        ? "视频组件和应用登记的不一致,这次没有调用。(trusted_preparation_refuted)"
-        : "这次调用缺少应用的授权准备,没有调用。(trusted_preparation_missing)",
+        ? "视频组件和应用登记的不一致，这次没有调用。（trusted_preparation_refuted）"
+        : "这次调用缺少应用的授权准备，没有调用。（trusted_preparation_missing）",
     )
     this.name = "McpToolError"
     this.code = input.code

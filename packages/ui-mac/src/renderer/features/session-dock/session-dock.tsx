@@ -89,7 +89,7 @@ export function SessionDock(props: SessionDockProps) {
         {(request) => <GenericFormCard request={request} source={props.sourceOf?.(request.sessionID)} onReply={props.onFormReply} onCancel={props.onFormCancel} />}
       </For>
       <For each={props.approvals ?? []}>
-        {(request, index) => <ApprovalCard request={request} index={index()} total={props.approvals!.length} risk={props.riskOf?.(request)} onDecide={props.onApprovalDecide} />}
+        {(request, index) => <ApprovalCard request={request} index={index()} total={props.approvals!.length} risk={props.riskOf?.(request)} source={props.sourceOf?.(request.sessionID)} onDecide={props.onApprovalDecide} />}
       </For>
       <QueuedInputsBar
         items={props.queued ?? []}
@@ -135,7 +135,7 @@ function SubagentProgress(props: { card: SubagentCard }) {
   )
 }
 
-function ApprovalCard(props: { request: ApprovalRequest; index: number; total: number; risk?: RiskLevel; onDecide?: SessionDockProps["onApprovalDecide"] }) {
+function ApprovalCard(props: { request: ApprovalRequest; index: number; total: number; risk?: RiskLevel; source?: string; onDecide?: SessionDockProps["onApprovalDecide"] }) {
   const [pending, setPending] = createSignal(false)
   const [error, setError] = createSignal<string>()
   const head = approvalTitle(props.request.action)
@@ -158,6 +158,7 @@ function ApprovalCard(props: { request: ApprovalRequest; index: number; total: n
       risk={props.risk}
       pending={pending()}
       allowSession={(props.request.save?.length ?? 0) > 0}
+      provenance={props.source ? <span class="faint">{props.source}</span> : undefined}
       status={
         <Show when={props.total > 1}>
           <span class="faint num">

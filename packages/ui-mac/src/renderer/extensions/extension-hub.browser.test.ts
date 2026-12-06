@@ -1,17 +1,24 @@
 import { afterAll, beforeAll, expect, test } from "bun:test"
-import { resolve } from "node:path"
+import { existsSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join, resolve } from "node:path"
 import { chromium, type Browser } from "playwright-core"
 import { createServer, type ViteDevServer } from "vite"
 
 // DESIGN-v033-shell-layout-a11y §4.10(#1940):定制中心「本机文件」行的目录小字。挂的是 test-visual/pages.tsx 的 hub-native
 // 场景(生产页面外框 + 生产 CSS + 生产 Tooltip);截断与横滚只有真浏览器量得出来。
+const HARNESS = [resolve(import.meta.dir, "../../../test-visual/pages.vite.config.ts"), resolve(import.meta.dir, "../../../test-visual/pages.tsx"), resolve(import.meta.dir, "./extension-hub.tsx")]
 let browser: Browser
 let server: ViteDevServer
 let base: string
 
 beforeAll(async () => {
+  // 场景与外壳源码:写成字面路径,改它们时 affected-tests 会选中本文件。
+  for (const file of HARNESS) if (!existsSync(file)) throw new Error(`场景文件不在:${file}`)
   server = await createServer({
-    configFile: resolve(import.meta.dir, "../../../test-visual/pages.vite.config.ts"),
+    configFile: HARNESS[0],
+    // 与 test-visual/vite.config.ts 同一个依赖缓存目录:真浏览器文件并行跑时不争 packages/ui-mac/node_modules/.vite。
+    cacheDir: join(tmpdir(), "vite-browser"),
     envFile: false,
     logLevel: "error",
     server: { port: 0, strictPort: false },

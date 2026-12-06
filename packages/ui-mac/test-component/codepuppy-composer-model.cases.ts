@@ -6109,4 +6109,20 @@ describe("#1959 / #1947 窗口级输入框通道:首页与会话页输入框都�
     expect(document.body.querySelectorAll('[data-codepuppy-picker-owner="codepuppy.composer-model"]')).toHaveLength(0)
     localStorage.removeItem("codepuppy.onboarding.done")
   })
+
+  test("窗口级通道:输入框挂上之前就到的「打开模型选择」,挂上后照样打开(有工作区开选择器,没有先引导选工作区)", async () => {
+    installApi()
+    const { requestComposer } = await import("../src/renderer/stores/composer-channel")
+    const props = { mode: "home" as const, projects, command, modelContract: { list: async () => platformModels, current: async () => undefined, switch: async () => {} } }
+    requestComposer("openModelPicker", { kind: "home" })
+    const home = mount(() => createComponent(CodePuppyComposerRuntime, { ...props, directory: () => "/workspace" }))
+    await waitFor(() => expect(document.body.querySelectorAll('[data-codepuppy-picker-owner="codepuppy.composer-model"]')).toHaveLength(1))
+    home.dispose()
+    document.body.replaceChildren()
+
+    let needWorkspace = 0
+    requestComposer("openModelPicker", { kind: "home" })
+    mount(() => createComponent(CodePuppyComposerRuntime, { ...props, directory: () => undefined, onNeedWorkspace: () => void (needWorkspace += 1) }))
+    await waitFor(() => expect(needWorkspace).toBe(1))
+  })
 })

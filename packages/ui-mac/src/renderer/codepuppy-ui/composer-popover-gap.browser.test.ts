@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test"
+import { existsSync } from "node:fs"
 import { resolve } from "node:path"
 import { chromium, type Browser, type Page } from "playwright-core"
 import { createServer, type ViteDevServer } from "vite"
@@ -9,13 +10,16 @@ import { createServer, type ViteDevServer } from "vite"
 // happy-dom 没有几何,只能在真浏览器里量。量的是**入场动画结束后**的终态:.a-pop 的 a-pop-in 首帧带
 // translateY(6px) scale(0.98),那一帧下沿恰好贴住输入框(0px、宽 ×0.98)—— 0.2.4 实包验收量到的 0px / 333.2 宽
 // 就是这一帧(窗口没在出帧),不是终态版式。
+const HARNESS = [resolve(import.meta.dir, "../../../test-visual/vite.config.ts"), resolve(import.meta.dir, "../../../test-visual/main.tsx")]
 let browser: Browser
 let server: ViteDevServer
 let base: string
 
 beforeAll(async () => {
+  // 场景与外壳源码:写成字面路径,改它们时 affected-tests 会选中本文件。
+  for (const file of HARNESS) if (!existsSync(file)) throw new Error(`场景文件不在:${file}`)
   server = await createServer({
-    configFile: resolve("test-visual/vite.config.ts"),
+    configFile: HARNESS[0],
     envFile: false,
     logLevel: "error",
     server: { port: 0, strictPort: false },
@@ -219,3 +223,37 @@ for (const width of [480, 420]) {
     }
   })
 }
+
+test("#1928 360px 窗口:模型选择器不越出窗口(左右各留 12px)", async () => {
+  const page = await browser.newPage({ viewport: { width: 360, height: 800 }, locale: "zh-CN" })
+  try {
+    await page.goto(`${base}?scene=composer-session`, { waitUntil: "networkidle" })
+    await page.waitForFunction(() => (window as unknown as { __harnessReady?: boolean }).__harnessReady === true)
+    await page.locator(".a-chip-model").click()
+    const pop = page.locator(".a-pop-fixed")
+    await pop.waitFor()
+    const box = (await pop.boundingBox())!
+    expect(box.x, "模型选择器越出窗口左边").toBeGreaterThanOrEqual(12)
+    expect(box.x + box.width, "模型选择器越出窗口右边").toBeLessThanOrEqual(360 - 12)
+  } finally {
+    await page.close()
+  }
+})
+
+test("#1928 确认框开着时窗口跨过断点:取消后焦点回到现在看得见的那个按钮(芯片 → 「更多」)", async () => {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, locale: "zh-CN" })
+  try {
+    await page.goto(`${base}?scene=composer-session`, { waitUntil: "networkidle" })
+    await page.waitForFunction(() => (window as unknown as { __harnessReady?: boolean }).__harnessReady === true)
+    await page.locator(".a-chip-perm").click()
+    await page.locator('[data-perm="unsandboxed"]').click()
+    await page.getByRole("dialog").waitFor()
+    await page.setViewportSize({ width: 480, height: 800 })
+    await page.waitForFunction(() => (document.querySelector("[data-kind='more'] button")?.getClientRects().length ?? 0) > 0)
+    await page.getByRole("button", { name: "取消", exact: true }).click()
+    await page.getByRole("dialog").waitFor({ state: "detached" })
+    expect(await page.evaluate(() => document.activeElement === document.querySelector("[data-kind='more'] button")), "焦点没回到看得见的「更多」").toBe(true)
+  } finally {
+    await page.close()
+  }
+})

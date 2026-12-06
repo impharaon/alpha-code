@@ -23,7 +23,9 @@ import { topbarTitleHost } from "../shell-chrome-state"
 import { acceptedEngineChannel, type CodePuppyTerminalEngineChannel } from "../session-rail/terminal/terminal-rail-core"
 import { onMcpViewRequest } from "../mcp/mcp-app-view"
 import { TerminalRailPanel } from "../session-rail/terminal/terminal-rail-panel"
-import { createPreviewStore, SessionRightRail, type PreviewStore, type RailTab } from "../../features/preview"
+import { createPreviewStore, SessionRightRail, type LocalWritesSource, type PreviewStore, type RailTab } from "../../features/preview"
+import { useServerSyncIfMounted } from "../../stores/engine-sync"
+import { localArtifactsRevision } from "../session-rail/artifacts/local-artifacts"
 import type { FileNode, TurnPhase } from "../../../shared/engine-types"
 import { terminalRailAnyRunning } from "../session-rail/terminal/terminal-rail-state"
 import {
@@ -555,6 +557,20 @@ function SessionPreviewRail(props: {
 }) {
   const state = props.state
   const rail = state.rail
+  // 「本次产出」的本机写成(§4.10):整条会话从引擎读全量;同步 store 的写成修订串只做重读触发。
+  // 不在同步提供者里(组件挂载件)就不接 —— 只列运行产物。
+  const sync = useServerSyncIfMounted()
+  const localWrites = (identity: CodePuppySessionIdentity): LocalWritesSource | undefined =>
+    sync && identity.sessionID
+      ? {
+          messagesOf: (sessionID) => sync.client.session.messages(sessionID).then((page) => page.messages),
+          revision: () =>
+            localArtifactsRevision(identity.directory, identity.sessionID, (sessionID) => {
+              const store = sync.session.state(sessionID)
+              return (store?.message[sessionID] ?? []).map((info) => ({ info, parts: store?.part[info.id] ?? [] }))
+            }),
+        }
+      : undefined
   // 面板 → 页签:右栏从收起到展开的那一刻,若正要显示预览(收起时点了时间线里的产出 / 图片),预览优先,
   // 不被面板记忆的页签盖掉;展开之后面板换了(顶栏、审查跳转、终端命令)页签才跟随。
   createEffect(
@@ -612,6 +628,7 @@ function SessionPreviewRail(props: {
               sessionID: identity.sessionID,
               listDir: (sub) => props.files?.listDir(identity.directory, sub) ?? Promise.resolve([]),
               parentOf: props.files?.parentOf,
+              local: localWrites(identity),
             }}
           />
         </aside>

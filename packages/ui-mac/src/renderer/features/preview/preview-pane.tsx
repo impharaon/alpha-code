@@ -35,6 +35,7 @@ import { deriveCards, formatBytes } from "../../codepuppy-ui/artifact-workbench/
 import { routeArtifact } from "../../codepuppy-ui/artifact-workbench/renderers/registry"
 import { RENDERER_COMPONENTS, type PreviewContext } from "../../codepuppy-ui/artifact-workbench/renderers/renderer-views"
 import type { RailPreviewKind } from "../../../shared/file-viewer"
+import type { ArtifactDescriptor } from "../../../shared/cloud-artifact-descriptor"
 import { RichMarkdown } from "../timeline"
 import { createArtifactDelivery, windowDeliveryApi, type DeliveryPhase } from "./artifact-delivery"
 import { mediaKindOf } from "./media"
@@ -175,7 +176,8 @@ function BytesView(props: { load: () => Promise<BytesResult>; name: string; stor
 
 type ArtifactInfo =
   | { where: "disk"; verification: "verified" | "unverified"; name: string; context: PreviewContext }
-  | { where: "cloud"; name: string; size?: number }
+  /** `descriptor`:本地清单里「未落盘」的那条描述符;重下优先用它(`#1967`)。 */
+  | { where: "cloud"; name: string; size?: number; descriptor?: ArtifactDescriptor }
   | { where: "failed"; reason: string; name: string }
 
 async function resolveArtifact(source: Source<"RunArtifact">): Promise<ArtifactInfo> {
@@ -187,7 +189,8 @@ async function resolveArtifact(source: Source<"RunArtifact">): Promise<ArtifactI
     if (source.cloudMeta) return { where: "cloud", name: fallbackName, size: source.cloudMeta.size }
     return { where: "failed", reason: inspected.reason, name: fallbackName }
   }
-  if (inspected.entry.local.state === "missing") return { where: "cloud", name: inspected.entry.descriptor.name, size: inspected.entry.descriptor.size }
+  if (inspected.entry.local.state === "missing")
+    return { where: "cloud", name: inspected.entry.descriptor.name, size: inspected.entry.descriptor.size, descriptor: inspected.entry.descriptor }
   const verified = await window.api.runArtifacts.verify(directory, source.runId, source.artifactId)
   if (!verified.ok) return { where: "failed", reason: verified.reason, name: inspected.entry.descriptor.name }
   const entry = verified.entry
@@ -257,7 +260,7 @@ function RunArtifactPreview(props: { source: Source<"RunArtifact">; store: Previ
           )}
         </Match>
         <Match when={info()?.where === "cloud" && (info() as Extract<ArtifactInfo, { where: "cloud" }>)}>
-          {(cloud) => <CloudArtifactDelivery source={props.source} size={cloud().size} onReady={() => setTick((n) => n + 1)} />}
+          {(cloud) => <CloudArtifactDelivery source={props.source} size={cloud().size} descriptor={cloud().descriptor} onReady={() => setTick((n) => n + 1)} />}
         </Match>
         <Match when={info()?.where === "disk" && (info() as Extract<ArtifactInfo, { where: "disk" }>)}>
           {(disk) => <DiskArtifactBody source={props.source} info={disk()} store={props.store} />}
@@ -340,8 +343,8 @@ function ArtifactRailPreview(props: { source: Source<"RunArtifact">; kind: RailP
   )
 }
 
-function CloudArtifactDelivery(props: { source: Source<"RunArtifact">; size?: number; onReady: () => void }) {
-  const meta = props.source.cloudMeta ?? { id: props.source.artifactId }
+function CloudArtifactDelivery(props: { source: Source<"RunArtifact">; size?: number; descriptor?: ArtifactDescriptor; onReady: () => void }) {
+  const meta = props.descriptor ?? props.source.cloudMeta ?? { id: props.source.artifactId }
   const delivery = createArtifactDelivery(windowDeliveryApi(), { directory: props.source.workspace.directory, runId: props.source.runId, artifact: meta })
   const [phase, setPhase] = createSignal<DeliveryPhase>(delivery.phase())
   onCleanup(delivery.subscribe(setPhase))

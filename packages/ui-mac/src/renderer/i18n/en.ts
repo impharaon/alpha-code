@@ -1974,6 +1974,7 @@ export const dict = {
     "This computer's own network policy blocked the request — {{authority}} is not on the list of destinations this app is allowed to reach. The model service and your key are not at fault, and sending again will hit the same block.",
   "codepuppy.timeline.retrying": "Retrying automatically (attempt {{attempt}})…",
   "codepuppy.timeline.artifactsLabel": "Artifacts from this turn",
+  "codepuppy.timeline.localDeliveriesLabel": "Files written in this turn",
   "codepuppy.timeline.writeLines": "{{count}} lines total",
   "codepuppy.timeline.diffUnavailable": "Change too large to show inline",
   "codepuppy.timeline.badgeAdd": "Added",

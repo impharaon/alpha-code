@@ -6,6 +6,7 @@
 import { createMemo, createResource, createSignal, For, Show } from "solid-js"
 import {
   Breadcrumb,
+  Button,
   DirectoryRow,
   EmptyState,
   Icon,
@@ -18,11 +19,12 @@ import {
   type Crumb,
   type Status,
 } from "../../design-system"
-import type { CloudArtifactMeta } from "../../../preload/types"
 import type { FileNode } from "../../../shared/engine-types"
-import { deriveCards, formatBytes, sortRunUsages, type ArtifactCard, type ArtifactCardState } from "../../codepuppy-ui/artifact-workbench/workbench-core"
+import { formatBytes, sortRunUsages, type ArtifactCardState } from "../../codepuppy-ui/artifact-workbench/workbench-core"
 import { createRunOwnership } from "../../codepuppy-ui/session-rail/artifacts/artifacts-core"
+import { readLocalArtifacts, type SessionMessageWithParts } from "../../codepuppy-ui/session-rail/artifacts/local-artifacts"
 import type { PreviewSource, WorkspaceIdentity } from "./preview-history"
+import { artifactSource, deliveriesEmpty, loadRun, openable, readLocalDeliveries, runDeliveries, type CloudListState, type RunGroup, type TurnDeliveries } from "./turn-deliveries"
 
 export type FilesFilter = "all" | "produced"
 export type ArtifactScope = "session" | "project"
@@ -36,6 +38,14 @@ export type FilesPanelProps = {
   parentOf?: (sessionID: string) => Promise<string | null | undefined>
   onOpen: (source: PreviewSource) => void
   initialFilter?: FilesFilter
+  /** 「本次对话」里本机写成的交付件(§4.10);缺席 = 只列运行产物。 */
+  local?: LocalWritesSource
+}
+
+/** 本机写成的读取来源:整条会话从引擎读(全量);同步 store 的写成修订串只做重读触发,不当数据源。 */
+export type LocalWritesSource = {
+  messagesOf: (sessionID: string) => Promise<readonly SessionMessageWithParts[]>
+  revision: () => string
 }
 
 /** 交付卡状态 → 显示状态(「本次产出」与云作业结果同一张表)。 */
@@ -140,9 +150,6 @@ export function relativeOf(directory: string, node: FileNode): string {
   return candidate.startsWith(base) ? candidate.slice(base.length) : node.path.replace(/^\/+/, "")
 }
 
-/** 一个 run 的交付清单:本地清单读不到记 `failure`;平台那份读不到记 `cloudFailure`(可重试)。 */
-export type RunGroup = { runId: string; cards: ArtifactCard[]; failure?: string; cloudFailure?: string }
-
 function ProducedFiles(props: FilesPanelProps) {
   const [scope, setScope] = createSignal<ArtifactScope>("session")
   const ownerOf = createRunOwnership(props.sessionID, props.parentOf ?? (async () => null))
@@ -158,7 +165,7 @@ function ProducedFiles(props: FilesPanelProps) {
     const current = usage()
     return current?.ok ? current.usage : undefined
   })
-  const [groups] = createResource(
+  const [groups, { mutate }] = createResource(
     () => {
       const current = usage()
       return current?.ok ? ([current.usage, scope()] as const) : undefined
@@ -169,6 +176,34 @@ function ProducedFiles(props: FilesPanelProps) {
       return Promise.all(owned.filter((run) => run !== undefined).map((run) => loadRun(props.workspace.directory, run.runId)))
     },
   )
+  // 本次对话里本机写成的交付件(§4.10):只在「本次对话」范围读;同步 store 的写成修订串变了就重读全量。
+  // 「项目全部」不扫会话(成本不可控),只列运行产物。
+  const [local] = createResource(
+    () => {
+      const source = props.local
+      if (!source || !props.sessionID || scope() !== "session") return undefined
+      return { source, revision: source.revision() }
+    },
+    ({ source }) =>
+      readLocalDeliveries(
+        () => readLocalArtifacts(props.workspace.directory, props.sessionID, source.messagesOf),
+        (paths) => window.api.workspaceFile.digest(props.workspace.directory, paths),
+      ),
+  )
+  // 云清单取不到时的重试:只重读这一个任务,其余组不动。
+  const retryRun = (runId: string) =>
+    void loadRun(props.workspace.directory, runId).then((next) => mutate((previous) => previous?.map((group) => (group.runId === runId ? next : group))))
+  const deliveries = createMemo((): TurnDeliveries | undefined => {
+    if (!usage()?.ok || groups.loading || local.loading) return undefined
+    return {
+      local: local() ?? { status: "ok", entries: [] },
+      runs: (groups() ?? []).map((group) => runDeliveries(group, () => retryRun(group.runId))),
+    }
+  })
+  const localEntries = () => {
+    const current = deliveries()?.local
+    return current?.status === "ok" ? current.entries.filter((entry) => entry.origin === "local-write") : []
+  }
   return (
     <>
       <div class="pv-files-head">
@@ -194,31 +229,69 @@ function ProducedFiles(props: FilesPanelProps) {
           <span>{(usage() as { reason?: string }).reason}</span>
         </InlineNotice>
       </Show>
-      <Show when={!groups.loading} fallback={<Skeleton lines={4} />}>
+      <Show when={usage()?.ok === false || deliveries()} fallback={<Skeleton lines={4} />}>
         <Show
-          when={(groups() ?? []).some((group) => group.cards.length > 0 || group.failure)}
+          when={!deliveries() || !deliveriesEmpty(deliveries()!)}
           fallback={<EmptyState icon="package" title={scope() === "session" ? "这次对话还没有产出文件" : "这个项目还没有产出文件"} />}
         >
-          <For each={groups() ?? []}>
-            {(group) => (
-              <Show when={group.cards.length > 0 || group.failure}>
-                <div class="pv-run-h num">{group.runId}</div>
-                <Show when={group.failure}>
+          <Show when={deliveries()?.local.status === "failed" && (deliveries()!.local as { message: string })}>
+            {(failed) => (
+              <InlineNotice tone="warning" title="读不到本次对话写成的文件">
+                <span>{failed().message}</span>
+              </InlineNotice>
+            )}
+          </Show>
+          <Show when={localEntries().length > 0}>
+            <div class="pv-run-h">本机写成</div>
+            <div role="list" aria-label="本机写成的文件">
+              <For each={localEntries()}>
+                {(entry) => (
+                  <DirectoryRow
+                    name={entry.name}
+                    description={entry.path !== entry.name ? entry.path : undefined}
+                    lead={<Icon name="file" size={16} />}
+                    badge={<StatusIndicator status={entry.checked ? "success" : "idle"} label={entry.checked ? "已检查" : "未经结构检查"} variant="pill" />}
+                    onOpen={() => props.onOpen({ kind: "WorkspaceFile", workspace: props.workspace, relPath: entry.path })}
+                  />
+                )}
+              </For>
+            </div>
+          </Show>
+          <For each={deliveries()?.runs ?? []}>
+            {(run) => (
+              <Show when={run.entries.length > 0 || run.localFailure || run.cloud.status === "failed"}>
+                <div class="pv-run-h num">{run.runId}</div>
+                <Show when={run.localFailure}>
                   {(reason) => (
                     <InlineNotice tone="warning">
                       <span>{reason()}</span>
                     </InlineNotice>
                   )}
                 </Show>
-                <div role="list" aria-label={`产出 ${group.runId}`}>
-                  <For each={group.cards}>
+                <Show when={run.cloud.status === "failed" && (run.cloud as Extract<CloudListState, { status: "failed" }>)}>
+                  {(cloud) => (
+                    <InlineNotice
+                      tone="warning"
+                      title="云端产出暂时取不到"
+                      actions={
+                        <Button size="sm" variant="secondary" icon="refresh" onClick={() => cloud().retry()}>
+                          重试
+                        </Button>
+                      }
+                    >
+                      <span>{cloud().message}</span>
+                    </InlineNotice>
+                  )}
+                </Show>
+                <div role="list" aria-label={`产出 ${run.runId}`}>
+                  <For each={run.entries.flatMap((entry) => (entry.origin === "run" ? [entry.card] : []))}>
                     {(card) => (
                       <DirectoryRow
                         name={card.name}
                         description={card.bytes !== null ? formatBytes(card.bytes) : undefined}
                         lead={<Icon name="file" size={16} />}
                         badge={<StatusIndicator status={CARD_STATUS[card.state].status} label={CARD_STATUS[card.state].label} variant="pill" />}
-                        onOpen={openable(card) ? () => props.onOpen(artifactSource(props.workspace, group.runId, card)) : undefined}
+                        onOpen={openable(card) ? () => props.onOpen(artifactSource(props.workspace, run.runId, card)) : undefined}
                       />
                     )}
                   </For>
@@ -230,32 +303,4 @@ function ProducedFiles(props: FilesPanelProps) {
       </Show>
     </>
   )
-}
-
-/** 一个 run 的交付清单(「本次产出」与云作业结果共用这一份读取,DESIGN-v033-plugins-preview-office §4.9)。 */
-export async function loadRun(directory: string, runId: string): Promise<RunGroup> {
-  const listed = await window.api.runArtifacts
-    .list(directory, runId)
-    .catch((error: unknown) => ({ ok: false as const, reason: error instanceof Error ? error.message : String(error) }))
-  // 每个 run 都问平台有哪些产物(§4.10):本机已经下好一件时,同一任务还在云端的兄弟件也要列出来;按 id 去重、本机优先(deriveCards)。
-  const cloud = await window.api.cloud.artifacts(runId).catch((error: unknown) => ({ error: error instanceof Error ? error.message : String(error) }))
-  const cloudArtifacts: CloudArtifactMeta[] | undefined = "error" in cloud ? undefined : cloud.artifacts
-  const cloudFailure = "error" in cloud ? { cloudFailure: cloud.error } : {}
-  if (!listed.ok) return { runId, cards: deriveCards({ entries: [], legacyFiles: [], cloudArtifacts }), failure: listed.reason, ...cloudFailure }
-  return { runId, cards: deriveCards({ entries: listed.entries, legacyFiles: listed.legacyFiles, cloudArtifacts }), ...cloudFailure }
-}
-
-/** 有清单身份(或平台身份)的才能按三元身份打开;盘上未登记的文件没有身份,不冒充。 */
-export function openable(card: ArtifactCard) {
-  return card.state !== "legacy"
-}
-
-export function artifactSource(workspace: WorkspaceIdentity, runId: string, card: ArtifactCard): PreviewSource {
-  return { ...artifactTarget(runId, card), workspace }
-}
-
-/** 交付卡的产物来源(还没绑定工作区):云端独有的项带清单描述;一次性预览请求与 artifactSource 共用。 */
-export function artifactTarget(runId: string, card: ArtifactCard): Omit<Extract<PreviewSource, { kind: "RunArtifact" }>, "workspace"> {
-  const cloudMeta = card.state === "cloud-only" && card.downloadPayload ? (card.downloadPayload as CloudArtifactMeta) : undefined
-  return { kind: "RunArtifact", runId, artifactId: card.descriptor?.id ?? card.key, ...(cloudMeta ? { cloudMeta } : {}) }
 }

@@ -6,10 +6,10 @@
 // 配置在审查面板。身份 = 会话目录内的 POSIX 相对路径,同一路径只留最近一次。
 import type { Message, Part, ToolPart } from "../../../../shared/engine-types"
 import { normalizePosixPath } from "../../../../shared/attachment-path"
-import { DOCUMENT_WORK_DIR, documentArtifactFromMetadata } from "../../../../../../util/src/codepuppy-document"
+import { DOCUMENT_WORK_DIR, documentArtifactFromMetadata, documentOutcomeFromMetadata, type DocumentOutcome } from "../../../../../../util/src/codepuppy-document"
 import { isDocumentTool, taskCardInfoOf, toolCardDispatchOf } from "../../session-timeline/cards/tool-card-model"
 import { splitViewerPath, viewerPlanFor } from "../files/file-viewer-core"
-import { SCOPE_ANCESTRY_MAX_DEPTH } from "./artifacts-core"
+import { SCOPE_ANCESTRY_MAX_DEPTH } from "../../../stores/session-tree"
 
 /** v1 `session.messages` 的单项形状;同步 store 也按此拼。 */
 export type SessionMessageWithParts = { info: Message; parts: readonly Part[] }
@@ -24,6 +24,11 @@ export interface LocalArtifact {
   /** 写成它的 part 所在会话(当前会话或其子会话)与 part id。 */
   sessionID: string
   partID: string
+  /**
+   * #1922(DESIGN-v033-plugins-preview-office §4.10):写成它的文档工具回执 —— 结局(旧记录缺席)与回执里这条路径的摘要。
+   * 只有文档工具写成的条目带;之后同一路径被 write / patch 写过就作废(不带)。「已检查」另要当前摘要相等。
+   */
+  receipt?: { outcome?: DocumentOutcome; sha256: string }
 }
 
 export interface LocalArtifactScan {
@@ -31,6 +36,8 @@ export interface LocalArtifactScan {
   items: LocalArtifact[]
   /** 这批消息里子代理调用指向的子会话 id(去重,保持首见顺序)。 */
   childSessionIDs: string[]
+  /** #1922:这批消息里 write / patch 写过的路径与时刻(任何类型);晚于回执的写入让回执作废。 */
+  touched: Array<{ path: string; at: number }>
 }
 
 const toPosix = (value: string) => value.replaceAll("\\", "/")
@@ -54,14 +61,22 @@ function isDocument(path: string): boolean {
   return plan.kind === "text" && (plan.view === "markdown" || plan.view === "csv" || plan.view === "text")
 }
 
-type Candidate = { path: string; document: boolean }
+type Candidate = { path: string; document: boolean; receipt?: LocalArtifact["receipt"] }
 
 /** 一条工具 part 写成的候选路径(未判目录、未判类型之外的准入都在这里)。 */
 function candidatesOf(part: ToolPart): Candidate[] {
   if (part.state.status !== "completed") return []
   if (isDocumentTool(part)) {
     const artifact = documentArtifactFromMetadata(part.state.metadata)
-    return artifact ? [...new Set([artifact.sourcePath, artifact.artifactPath])].map((path) => ({ path, document: true })) : []
+    if (!artifact) return []
+    const outcome = documentOutcomeFromMetadata(part.state.metadata)
+    const receipt = (sha256: string) => ({ ...(outcome ? { outcome } : {}), sha256 })
+    // 同一路径(PPTX 等)的回执以成品摘要为准;源与成品不同时各自核对自己的那一份。
+    if (artifact.sourcePath === artifact.artifactPath) return [{ path: artifact.artifactPath, document: true, receipt: receipt(artifact.artifactSha256) }]
+    return [
+      { path: artifact.sourcePath, document: true, receipt: receipt(artifact.sourceSha256) },
+      { path: artifact.artifactPath, document: true, receipt: receipt(artifact.artifactSha256) },
+    ]
   }
   const dispatch = toolCardDispatchOf(part)
   if (dispatch.metadataOnly) return []
@@ -80,6 +95,25 @@ function candidatesOf(part: ToolPart): Candidate[] {
   return []
 }
 
+/** 候选 → 会话目录内的相对路径;目录外、工作目录 `.document-output` 下、或不是文档类型的 → undefined。 */
+function admittedPath(directory: string, candidate: Candidate): string | undefined {
+  const path = relativeInside(directory, candidate.path)
+  if (!path || path.split("/").includes(DOCUMENT_WORK_DIR) || (!candidate.document && !isDocument(path))) return undefined
+  return path
+}
+
+/** write / patch 这一条 part 写过的全部路径(不论类型、不论新建还是修改);回执作废只看它。 */
+function touchedBy(part: ToolPart): string[] {
+  if (part.state.status !== "completed" || isDocumentTool(part)) return []
+  const dispatch = toolCardDispatchOf(part)
+  if (dispatch.metadataOnly) return []
+  if (dispatch.kind === "write") return candidatesOf(part).map((candidate) => candidate.path)
+  if (dispatch.kind !== "apply_patch") return []
+  const files = (part.state.metadata as { files?: unknown } | undefined)?.files
+  if (!Array.isArray(files)) return []
+  return files.flatMap((file: { relativePath?: unknown } | null) => (typeof file?.relativePath === "string" ? [file.relativePath] : []))
+}
+
 /** 不抛:形状不对的 part 一律跳过(健壮性,不是限制)。 */
 export function scanLocalArtifacts(
   directory: string,
@@ -88,6 +122,7 @@ export function scanLocalArtifacts(
 ): LocalArtifactScan {
   const items: LocalArtifact[] = []
   const children: string[] = []
+  const touched: LocalArtifactScan["touched"] = []
   for (const message of messages) {
     for (const part of message?.parts ?? []) {
       if (part?.type !== "tool") continue
@@ -97,27 +132,42 @@ export function scanLocalArtifacts(
         const end = (part.state as { time?: { end?: unknown } }).time?.end
         if (typeof end !== "number" || !Number.isFinite(end)) continue
         for (const candidate of candidatesOf(part)) {
-          const path = relativeInside(directory, candidate.path)
-          if (!path || path.split("/").includes(DOCUMENT_WORK_DIR) || (!candidate.document && !isDocument(path))) continue
-          items.push({ path, name: splitViewerPath(path).name, writtenAt: end, sessionID, partID: part.id })
+          const path = admittedPath(directory, candidate)
+          if (!path) continue
+          items.push({ path, name: splitViewerPath(path).name, writtenAt: end, sessionID, partID: part.id, ...(candidate.receipt ? { receipt: candidate.receipt } : {}) })
+        }
+        for (const raw of touchedBy(part)) {
+          const path = relativeInside(directory, raw)
+          if (path) touched.push({ path, at: end })
         }
       } catch {
         // 形状异常的 part:跳过
       }
     }
   }
-  return { items, childSessionIDs: children }
+  return { items, childSessionIDs: children, touched }
 }
 
-/** 跨会话合并:按 path 去重留最近一次;最近写成在前,同刻按 path 升序。 */
-export function mergeLocalArtifacts(scans: readonly (readonly LocalArtifact[])[]): LocalArtifact[] {
+/**
+ * 跨会话合并:按 path 去重留最近一次;最近写成在前,同刻按 path 升序。
+ * 回执之后同一路径又被 write / patch 写过(`touched`,含修改已有文件)的,回执作废。
+ */
+export function mergeLocalArtifacts(scans: readonly (readonly LocalArtifact[])[], touched: LocalArtifactScan["touched"] = []): LocalArtifact[] {
   const latest = new Map<string, LocalArtifact>()
   for (const items of scans)
     for (const item of items) {
       const seen = latest.get(item.path)
       if (!seen || item.writtenAt > seen.writtenAt) latest.set(item.path, item)
     }
-  return [...latest.values()].sort((a, b) => b.writtenAt - a.writtenAt || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+  const lastTouch = new Map<string, number>()
+  for (const touch of touched) lastTouch.set(touch.path, Math.max(lastTouch.get(touch.path) ?? -Infinity, touch.at))
+  return [...latest.values()]
+    .map((item) => {
+      if (!item.receipt || (lastTouch.get(item.path) ?? -Infinity) <= item.writtenAt) return item
+      const { receipt: _void, ...rest } = item
+      return rest
+    })
+    .sort((a, b) => b.writtenAt - a.writtenAt || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
 }
 
 /**
@@ -131,12 +181,14 @@ export async function readLocalArtifacts(
 ): Promise<LocalArtifact[]> {
   const visited = new Set([sessionID])
   const scans: LocalArtifact[][] = []
+  const touched: LocalArtifactScan["touched"] = []
   let level = [sessionID]
   for (let depth = 0; level.length > 0 && depth <= SCOPE_ANCESTRY_MAX_DEPTH; depth += 1) {
     const results = await Promise.all(level.map(async (id) => scanLocalArtifacts(directory, id, await messagesOf(id))))
     level = []
     for (const scan of results) {
       scans.push(scan.items)
+      touched.push(...scan.touched)
       for (const child of scan.childSessionIDs)
         if (!visited.has(child)) {
           visited.add(child)
@@ -144,7 +196,22 @@ export async function readLocalArtifacts(
         }
     }
   }
-  return mergeLocalArtifacts(scans)
+  return mergeLocalArtifacts(scans, touched)
+}
+
+/**
+ * 时间线回合尾部的本地交付卡(§4.10):这一条 part 在会话目录内写成的文档(与「本次产出」同一套准入与排除)。
+ * 证明不了在会话目录内的不出。
+ */
+export function localWritesOf(directory: string, part: ToolPart): Array<{ path: string; name: string }> {
+  try {
+    return candidatesOf(part).flatMap((candidate) => {
+      const path = admittedPath(directory, candidate)
+      return path ? [{ path, name: splitViewerPath(path).name }] : []
+    })
+  } catch {
+    return []
+  }
 }
 
 /**

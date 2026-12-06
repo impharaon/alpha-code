@@ -1952,6 +1952,7 @@ export const dict = {
     "这台电脑上的网络策略拦下了这次请求 —— {{authority}} 不在本应用允许访问的地址名单里。不是模型服务的问题，也不是你的 API 密钥的问题；原样再发一次仍会被同一道策略拦下。",
   "codepuppy.timeline.retrying": "自动重试中（第 {{attempt}} 次）…",
   "codepuppy.timeline.artifactsLabel": "本回合产物",
+  "codepuppy.timeline.localDeliveriesLabel": "本回合写成的文件",
   "codepuppy.timeline.writeLines": "全文 {{count}} 行",
   "codepuppy.timeline.diffUnavailable": "改动过大，不在此内联展示",
   "codepuppy.timeline.badgeAdd": "新增",

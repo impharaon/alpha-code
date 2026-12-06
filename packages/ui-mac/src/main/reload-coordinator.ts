@@ -78,6 +78,25 @@ export function ledgerDelta(before: readonly LedgerPackage[], after: readonly Le
   return { items, rebuild }
 }
 
+/** 一个已装包图的组件 ID;`projectPath` 缺席 = 全局安装(与账本 `effect.projectPath` 同一个 realpath)。 */
+export type ScopedPackageGraph = { packageId: string; projectPath?: string; componentIds: readonly string[] }
+
+/**
+ * §4.4「已装包的技能内容变更」(#1919 R1):链接安装的包原样重装(清单没变,账本无差集)是盘上技能内容进引擎的唯一入口。
+ * 按包实际所在的作用域非强制重建 Location;条目只取该作用域里这个包图的包 ID 与组件 ID,读不到包图时只剩包 ID。
+ */
+export function skillContentReload(packageId: string, scope: "global" | { project: string }, graphs: readonly ScopedPackageGraph[]): ReloadRequestInput {
+  const projectPath = scope === "global" ? undefined : scope.project
+  const graph = graphs.find(graph => graph.packageId === packageId && graph.projectPath === projectPath)
+  const itemScope = projectPath === undefined ? "global" as const : "project" as const
+  return {
+    origin: "skill-content",
+    scope: projectPath === undefined ? "global" : { directory: projectPath },
+    items: [packageId, ...(graph?.componentIds ?? [])].map(id => ({ id, scope: itemScope })),
+    reason: `relinked package content ${packageId}`,
+  }
+}
+
 type GenerationRecord = {
   generation: number
   origin: ReloadOrigin

@@ -83,7 +83,7 @@ import { decodeCatalogInstallIntent, decodeSetStateIntent, decodeUninstallIntent
 import { GATED_WRITE_CHANNELS, HUB_READ_CHANNELS, LOCAL_PACKAGE_READ_CHANNELS } from "./ext-write-channels"
 // REQ-234 `#1529`:三档状态的唯一权威 + 重载请求方/记录方 + parentPort `codepuppy.*` 分发(基线 §2.2 / §2.5 / §2.6)。
 import { createCodePuppySidecarHost, createHubRequestStages, createHubViewService, type CodePuppySidecarHost } from "./hub-view"
-import { createReloadCoordinator, ledgerDelta, reloadRequestFromIpc, type LedgerPackage } from "./reload-coordinator"
+import { createReloadCoordinator, ledgerDelta, reloadRequestFromIpc, skillContentReload, type LedgerPackage } from "./reload-coordinator"
 import { bindConnectorWorkspace } from "./connector-workspace-binding"
 import type { CatalogPackageViewV1 } from "../shared/catalog-package-view"
 import { isHubRequestId } from "./codepuppy-sidecar-messages"
@@ -423,12 +423,6 @@ registerPackageCatalogReadIpcHandlers(
     (channel, handler) => ipcMain.handle(channel, handler),
     () => refreshRemoteCatalog(userDataPath, registryChannel),
   )
-
-const packageReloadItems = (packageId: string) => {
-    const state = readPackageLedgerStateV1(codepuppyGlobalRoot(), { sideEffectFree: true })
-    const graph = state.ok ? state.packageGraphs.find((entry) => entry.packageId === packageId) : undefined
-    return [packageId, ...(graph ? [graph.root, ...graph.children].map((node) => node.componentId) : [])].map((id) => ({ id, scope: "global" as const }))
-  }
 
 ipcMain.handle("ext-package-authorization", async (_event: IpcMainInvokeEvent, packageId: unknown) => {
     await ledgerReady
@@ -812,9 +806,11 @@ ipcMain.handle(LOCAL_PACKAGE_READ_CHANNELS.preparePluginSource, (_event: IpcMain
 
 const activatePackageMcp = (packageId: string) => convergeManagedMcp(managedMcpNamesOf(codepuppyGlobalRoot(), packageId))
 
-const reloadPackageSkills = (packageId: string) => {
-  if (reloads.pendingFor(codepuppyUserWorkspaceDir())) return
-  reloads.request({ origin: "skill-content", scope: "global", items: packageReloadItems(packageId), reason: `installed package content ${packageId}` })
+// DESIGN-v033-core-reliability §4.4(#1919 R1):只有链接包原样重装会走到这里;按包自己的作用域发,不看默认目录有没有在途代(在途代不一定含它)。
+const reloadPackageSkills = (packageId: string, scope: "global" | { project: string }) => {
+  const state = readPackageLedgerStateV1(codepuppyGlobalRoot(), { sideEffectFree: true })
+  const graphs = state.ok ? state.packageGraphs.map(graph => ({ packageId: graph.packageId, ...(graph.effect?.kind === "project" ? { projectPath: graph.effect.projectPath } : {}), componentIds: [graph.root, ...graph.children].map(node => node.componentId) })) : []
+  reloads.request(skillContentReload(packageId, scope, graphs))
 }
 
 

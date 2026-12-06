@@ -380,7 +380,7 @@ test("#1531:项目作用域安装 ⇒ 发往 ext 的是 { scope:{ directory }, i
   const result = await installTwice({ catalogId: projectEntry.id, scope: { scope: "project", projectDir } })
   expect(result.ok, JSON.stringify(result)).toBe(true)
   // MCP installation is live; an explicit project reload still preserves the scoped envelope.
-  expect(await handlers.get("ext-reload-request")!({ sender: { id: 1 } }, { scope: { directory: projectDir }, items: [{ id: projectEntry.id, scope: "project" }], reason: "project scope check" })).toMatchObject({ ok: true })
+  expect(await handlers.get("ext-reload-request")!({ sender: { id: 1 } }, { origin: "ledger-commit", scope: { directory: projectDir }, items: [{ id: projectEntry.id, scope: "project" }], reason: "project scope check" })).toMatchObject({ ok: true })
   expect(toSidecar.at(-1)).toMatchObject({
     type: "codepuppy.reload.request",
     scope: { directory: projectDir },
@@ -545,7 +545,7 @@ test("BC2b old Hub skill import and plugin confirmation transports are retired",
 test("BC2b ordinary reload transport stays active after old import transports retire",async()=>{
  const reload=handlers.get("ext-reload-request")
  expect(reload).toBeFunction()
- const result=await reload!({sender:{id:1}},{scope:"global",items:[],reason:"normal reload after local import retirement"})
+ const result=await reload!({sender:{id:1}},{origin:"ledger-commit",scope:"global",items:[],reason:"normal reload after local import retirement"})
  expect(result).toMatchObject({ok:true})
  expect((result as {generation:number}).generation).toBeGreaterThan(0)
 })

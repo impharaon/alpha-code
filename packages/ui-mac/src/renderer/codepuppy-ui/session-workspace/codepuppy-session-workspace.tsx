@@ -13,7 +13,8 @@ import { setRightPanelOpen } from "./right-panel-state"
 import { TimelineRichProvider } from "../session-timeline/timeline-markdown"
 import { reviewChangeCount } from "../session-rail/review/review-core"
 import { turnDiffsOf } from "../session-rail/review/review-turn-diffs"
-import { SessionRailReviewPanel } from "../session-rail/review/review-panel"
+import { SessionRailReviewPanel, type ReviewFocusRequest } from "../session-rail/review/review-panel"
+import { sessionReviewComments, type ReviewLineComment } from "../../stores/session-review-comments"
 import { useCodePuppyTerminalEngineChannel } from "../session-rail/terminal/terminal-engine-adapter"
 import { RuntimeQuarantineBanner } from "../../extensions/runtime-plugins"
 import { CodePuppySessionTimeline } from "../session-timeline/session-timeline"
@@ -121,6 +122,20 @@ export function CodePuppySessionWorkspace(props: { projects: CodePuppyProjectsAp
       attachments: [stagedComposerAttachment(staged, identity.directory)],
     })
   }
+  // `#1958`:输入框评论标签的跳回 —— 展开右栏、选中审查页签,把审查面带到那一行(过期评论只到文件卡)。
+  // 请求按会话身份铸造,审查面取走即清(未挂载时等它挂载再取)。先开右栏再选页签:右栏从收起到展开时
+  // 会按面板记忆同步一次页签,反过来会被它盖掉。
+  const [reviewFocusRequest, setReviewFocusRequest] = createSignal<ReviewFocusRequest | undefined>(undefined)
+  const jumpToReviewComment = (comment: ReviewLineComment, outdated: boolean) => {
+    const key = identityKey(current()?.identity)
+    if (!key) return
+    setReviewFocusRequest({
+      key,
+      target: outdated ? { file: comment.file } : { file: comment.file, side: comment.side, line: comment.line },
+    })
+    setRightPanelOpen(true)
+    preview.selectTab("review")
+  }
   // REQ-236 `#1552` AC4:产物面板「本次对话」的后代判定沿 v1 `session.get` 的 parentID 上溯 —— 冷启动 renderer
   // 只有根会话,不能拿已加载的会话列表判。查不到(信封带 error / 抛错)= 失败,由面板按「不属于」处理。
   const sessionParentOf = (sessionID: string) => client().session.get(sessionID).then((session) => session.parentID ?? null)
@@ -209,6 +224,7 @@ export function CodePuppySessionWorkspace(props: { projects: CodePuppyProjectsAp
               publishTurnWait={setTurnWait}
               registerComposerFocus={composerFocus.register}
               registerComposerModelPicker={composerModelPicker.register}
+              selectReviewComment={jumpToReviewComment}
               requestEdit={(text) => {
                 const key = identityKey(current()?.identity)
                 if (key) setEditRequest({ identityKey: key, revision: ++composerRequestRevision, text })
@@ -216,7 +232,15 @@ export function CodePuppySessionWorkspace(props: { projects: CodePuppyProjectsAp
             />
           )}
           panels={{
-            review: (rail) => <SessionRailReviewPanel live={live} rail={rail} />,
+            review: (rail) => (
+              <SessionRailReviewPanel
+                live={live}
+                rail={rail}
+                comments={sessionReviewComments}
+                focusRequest={reviewFocusRequest}
+                onFocusRequestDone={() => setReviewFocusRequest(undefined)}
+              />
+            ),
             // 文件页签的内容在 SessionRightRail 里(目录树 + 本次产出);这里只登记它可用。
             files: () => null,
           }}

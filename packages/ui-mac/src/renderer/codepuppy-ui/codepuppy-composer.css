@@ -1185,3 +1185,18 @@
   :root:not([data-color-scheme="light"]):not([data-color-scheme="dark"]) .a-chip-perm[data-mode="unsandboxed"],
   :root:not([data-color-scheme="light"]):not([data-color-scheme="dark"]) .a-perm-confirm { color: var(--a-bg-canvas); }
 }
+
+/* `#1958`:审查行内评论的上下文条(复用设计系统 AttachmentChip),位于附件条下方、输入框上方。 */
+.a-comp-cmts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--a-space-2);
+  padding: var(--a-space-3) 14px 2px;
+}
+.a-comp-atts + .a-comp-cmts {
+  padding-top: var(--a-space-2);
+}
+.a-comp-cmt {
+  display: inline-flex;
+  min-width: 0;
+}

@@ -417,3 +417,26 @@ describe("QueuedInputsBar 与 ApprovalDockCard", () => {
     expect(decisions).toEqual(["reject", "session", "once"])
   })
 })
+
+describe("AttachmentChip", () => {
+  test("#1958 onSelect 让标签主体成为键盘可达的按钮,叉号仍只移除;没有 onSelect 时主体不是按钮", () => {
+    const calls: string[] = []
+    mount(() => [
+      ds.AttachmentChip({ name: 'file.ts:42 · "改成可配置"', icon: "message", size: "旧版本", onSelect: () => calls.push("select"), onRemove: () => calls.push("remove") }),
+      ds.AttachmentChip({ name: "report.pdf", size: "1.2 MB", onRemove: () => calls.push("remove-plain") }),
+    ])
+    const [selectable, plain] = [...host.querySelectorAll(".ui-chip")]
+    const main = selectable!.querySelector("button.chip-main") as HTMLButtonElement
+    expect(text(main.querySelector(".ui-ellipsis"))).toBe('file.ts:42 · "改成可配置"')
+    expect(text(main.querySelector(".sz"))).toBe("旧版本")
+    expect(main.getAttribute("type")).toBe("button")
+    main.focus()
+    expect(document.activeElement).toBe(main)
+    click(main)
+    click(selectable!.querySelector("button.x"))
+    expect(calls).toEqual(["select", "remove"])
+    expect(selectable!.querySelectorAll("button")).toHaveLength(2)
+    expect(plain!.querySelector("button.chip-main")).toBeNull()
+    expect(plain!.querySelectorAll("button")).toHaveLength(1)
+  })
+})

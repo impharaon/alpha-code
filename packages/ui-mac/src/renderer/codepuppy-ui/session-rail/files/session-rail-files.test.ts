@@ -124,9 +124,8 @@ describe("REQ-125 C3 design-token and shell-seam ratchets", () => {
 
   test("shell state machine carries the files panel isomorphic to review/terminal", () => {
     expect(shell).toContain(`export type SessionRailPanel = "review" | "files" | "terminal" | "artifacts"`)
-    expect(shell).toContain(`data-codepuppy-session-rail-tab={kind}`)
     expect(shell).toContain("jumpToReview")
-    // ADR-058 决定 1:会话页的文件页签由右栏 SessionRightRail 画(SessionRailFiles 只留在首页右栏)。
+    // ADR-058 决定 1 / DESIGN-v033-plugins-preview-office §4.11:会话页与首页的文件页签都由右栏 SessionRightRail 画。
     expect(shell).toContain("<SessionRightRail")
   })
 

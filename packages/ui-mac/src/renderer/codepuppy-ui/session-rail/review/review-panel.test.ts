@@ -77,7 +77,7 @@ describe("REQ-125 C2 I1 whitelist and token static ratchets", () => {
 
   test("the shell exposes the rail slot and the workspace wires the review panel into it", () => {
     expect(shell).toContain("SessionRailPanelRenderers")
-    expect(shell).toContain("renderPanel(rail)")
+    expect(shell).toContain('state.rendererFor("review")?.(rail)')
     expect(workspace).toContain("SessionRailReviewPanel")
     // Production assembly must hand the rail api through, or the files→review
     // linkage silently dies at the last joint (integration audit Major-1).

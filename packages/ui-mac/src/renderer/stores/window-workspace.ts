@@ -66,6 +66,19 @@ export function useWindowWorkspace(): WindowWorkspace {
   }))
 }
 
+/**
+ * 测试用:丢掉本窗口那一份,下一次 useWindowWorkspace() 从空状态重建。同一个测试进程里的多条用例共用一个「窗口」,
+ * 不重置的话前一条用例在首页 chip 里的显式选择会留给后面的用例(与 resetWorkspaceWritableForTests 同一类)。
+ */
+export function resetWindowWorkspaceForTests(): void {
+  shared = undefined
+  try {
+    sessionStorage.removeItem(KEY)
+  } catch {
+    // 没有 sessionStorage 的环境里本来就没存下什么。
+  }
+}
+
 function readSaved(): unknown {
   try {
     return JSON.parse(sessionStorage.getItem(KEY) ?? "null")

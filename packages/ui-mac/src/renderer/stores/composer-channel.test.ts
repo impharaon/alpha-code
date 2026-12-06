@@ -6,6 +6,8 @@ import { createComposerChannel, registerComposer, requestComposer, type Composer
 
 const session = (sessionID: string): ComposerTarget => ({ kind: "session", sessionID })
 const home: ComposerTarget = { kind: "home" }
+/** 一直在对话模式(请求都可交付)。 */
+const inChat = () => true
 
 /** 一个登记进通道的输入框;`label` 区分同一目标的两次挂载。 */
 function composer(target: ComposerTarget, calls: string[], label = target.kind === "home" ? "home" : target.sessionID): ComposerHandle {
@@ -15,7 +17,7 @@ function composer(target: ComposerTarget, calls: string[], label = target.kind =
 describe("composer channel (#1959)", () => {
   test("a request runs at once on the registered composer of its target, never on another one", () => {
     const calls: string[] = []
-    const channel = createComposerChannel()
+    const channel = createComposerChannel(inChat)
     channel.register(composer(session("old"), calls))
     channel.register(composer(session("new"), calls))
     channel.register(composer(home, calls))
@@ -26,7 +28,7 @@ describe("composer channel (#1959)", () => {
 
   test("a request for a composer that is not registered yet waits for it; other registrations do not take it; it runs once", () => {
     const calls: string[] = []
-    const channel = createComposerChannel()
+    const channel = createComposerChannel(inChat)
     channel.register(composer(session("old"), calls))
     channel.request("focus", session("new"))
     channel.register(composer(session("other"), calls))
@@ -39,7 +41,7 @@ describe("composer channel (#1959)", () => {
 
   test("only the last request is kept, including one that already ran", () => {
     const calls: string[] = []
-    const channel = createComposerChannel()
+    const channel = createComposerChannel(inChat)
     channel.request("focus", session("s1"))
     channel.request("openModelPicker", home)
     channel.register(composer(session("s1"), calls))
@@ -55,7 +57,7 @@ describe("composer channel (#1959)", () => {
 
   test("unregistering removes only that registration", () => {
     const calls: string[] = []
-    const channel = createComposerChannel()
+    const channel = createComposerChannel(inChat)
     const offFirst = channel.register(composer(session("x"), calls, "first"))
     // 按身份重挂时新实例先登记、旧实例后清理。
     const offSecond = channel.register(composer(session("x"), calls, "second"))
@@ -69,10 +71,36 @@ describe("composer channel (#1959)", () => {
 
   test("a dropped request does not run when its composer registers later", () => {
     const calls: string[] = []
-    const channel = createComposerChannel()
+    const channel = createComposerChannel(inChat)
     channel.request("focus", session("s"))
     channel.dropPending()
     channel.register(composer(session("s"), calls))
+    expect(calls).toEqual([])
+  })
+
+  test("a request made outside chat mode is dropped: not run on a registered composer, not queued for a later one (R1)", () => {
+    const calls: string[] = []
+    let chat = false
+    const channel = createComposerChannel(() => chat)
+    channel.register(composer(session("s"), calls))
+    channel.request("focus", session("s"))
+    channel.register(composer(session("s"), calls, "s-again"))
+    chat = true
+    channel.register(composer(session("s"), calls, "s-third"))
+    expect(calls).toEqual([])
+    channel.request("focus", session("s"))
+    expect(calls).toEqual(["focus:s-third"])
+  })
+
+  test("a queued request is not delivered while outside chat mode, and is gone afterwards (R1)", () => {
+    const calls: string[] = []
+    let chat = true
+    const channel = createComposerChannel(() => chat)
+    channel.request("focus", session("s"))
+    chat = false
+    channel.register(composer(session("s"), calls))
+    chat = true
+    channel.register(composer(session("s"), calls, "s-again"))
     expect(calls).toEqual([])
   })
 

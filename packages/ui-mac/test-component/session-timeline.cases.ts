@@ -767,6 +767,43 @@ describe("REQ-125 C5 Major-3:连续锚定(settling)", () => {
     expect(scrollEl.scrollTop).toBe(120)
     expect(anchorRow.getBoundingClientRect().top).toBe(10)
   })
+
+  /** 对话槽隐藏 / 回来:容器尺寸与矩形一起变(隐藏时全 0)。 */
+  function setHidden(scrollEl: HTMLElement, anchorRow: HTMLElement, geometry: { rowBase: number }, hidden: boolean) {
+    layout(scrollEl, { clientWidth: hidden ? 0 : 400, clientHeight: 0 })
+    scrollEl.getBoundingClientRect = () => (hidden ? rectOf(0, 0) : rectOf(0, 600))
+    anchorRow.getBoundingClientRect = () => (hidden ? rectOf(0, 0) : rectOf(geometry.rowBase - scrollEl.scrollTop, 20))
+  }
+
+  test("⑥ #1970 R1 离开对话期间更早的消息加载完成、时限也到了:隐藏时不复位、不丢锚;回来后第一次高度变化按原锚补偿", async () => {
+    const { scrollEl, anchorRow, geometry, ro } = await mountAnchored({ pendingLoad: true, settleTimeoutMs: 50 })
+    setHidden(scrollEl, anchorRow, geometry, true)
+    runtime.resolvePendingLoads()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(scrollEl.scrollTop).toBe(0)
+    await new Promise((resolve) => setTimeout(resolve, 80))
+
+    // 回来:更早的消息把锚推下 100。
+    geometry.rowBase = 110
+    setHidden(scrollEl, anchorRow, geometry, false)
+    ro.trigger()
+    expect(scrollEl.scrollTop).toBe(100)
+    expect(anchorRow.getBoundingClientRect().top).toBe(10)
+  })
+
+  test("⑦ #1970 R1 回来后第一次回调是滚动事件(浏览器恢复滚动位置):先按原锚补偿,不拿此刻的位置重捕获锚", async () => {
+    const { scrollEl, anchorRow, geometry } = await mountAnchored({ pendingLoad: true })
+    setHidden(scrollEl, anchorRow, geometry, true)
+    runtime.resolvePendingLoads()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    geometry.rowBase = 110
+    setHidden(scrollEl, anchorRow, geometry, false)
+    scrollEl.dispatchEvent(new Event("scroll"))
+    await flush()
+    expect(scrollEl.scrollTop).toBe(100)
+    expect(anchorRow.getBoundingClientRect().top).toBe(10)
+  })
 })
 
 describe("REQ-125 C5 Major-1:Markdown 引擎窗口化", () => {

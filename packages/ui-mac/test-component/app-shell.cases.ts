@@ -339,6 +339,31 @@ describe("⌘K 搜索与命令", () => {
     expect(ran).toEqual(["act", "open"])
     expect(document.activeElement).toBe(composer)
   })
+
+  test("关了马上又打开:上一次关闭推迟的还焦点不抢新一轮的焦点,也不丢打开面板前的位置(#1959 R1)", async () => {
+    const opener = outside("textarea")
+    opener.focus()
+    let refocused = 0
+    opener.addEventListener("focus", () => void (refocused += 1))
+    const [open, setOpen] = createSignal(false)
+    mount(() => palette.CommandPalette({ get open() { return open() }, onOpenChange: setOpen, sources: sources([]), debounceMs: 5 }))
+    setOpen(true)
+    await flush(5)
+    input()!.focus()
+    // Esc 关闭、面板卸载;Kobalte 的还焦点排在下一个宏任务里 —— 不等它,立刻再打开。
+    key(input(), "Escape")
+    document.querySelector("[data-command-palette]")?.dispatchEvent(Object.assign(new Event("animationend"), { animationName: "" }))
+    expect(document.querySelector("[data-command-palette]")).toBeNull()
+    setOpen(true)
+    await flush(5)
+    expect(refocused).toBe(0)
+    input()!.focus()
+    key(input(), "Escape")
+    await flush()
+    await settleClose()
+    expect(document.activeElement).toBe(opener)
+    expect(refocused).toBe(1)
+  })
 })
 
 describe("窗口级输入框通道(#1959)", () => {
@@ -367,6 +392,23 @@ describe("窗口级输入框通道(#1959)", () => {
     expect(calls).toEqual(["focus:new"])
     offLater()
     offOld()
+  })
+
+  test("离开对话之后才到的请求(⌘K 打开会话的等待在切到设置之后才结束)直接丢弃,回到对话也不执行(R1)", async () => {
+    const shell = await import("../src/renderer/shell/index")
+    const channel = await import("../src/renderer/stores/composer-channel")
+    shell.setShellMode("chat")
+    const calls: string[] = []
+    shell.setShellMode("settings")
+    channel.requestComposer("focus", { kind: "session", sessionID: "late" })
+    shell.setShellMode("chat")
+    const off = channel.registerComposer({
+      target: { kind: "session", sessionID: "late" },
+      focus: () => void calls.push("focus"),
+      openModelPicker: () => void calls.push("model"),
+    })
+    expect(calls).toEqual([])
+    off()
   })
 })
 

@@ -3,13 +3,13 @@ id: DESIGN-v033-plugins-preview-office
 title: 0.3.3 审批 / 插件 / 自动化与产物 / 预览 / 办公保真（Wave 1 + Wave 2）技术设计
 summary: 冻结 Wave 1 与 Wave 2 的跨层契约：窗口级待答请求投影（父会话汇总子会话提问与审批、未知表单走通用表单），出网批准按「谁在看」投影且拒绝分态；插件包安装前后同一份能力视图、云表单按输入契约生成、安装渠道与上游来源正交；视频可信准备关联三态、绝不静默发空；自动化运行记录区分本机会话与云作业；失败码保留主机名与平台登记码；交付集合合并本机写成与运行产物和云清单；首页与会话共用唯一预览、正文相对链接与生图卡进预览；PPTX 双引擎（原生补图表与字符引用、LibreOffice 就绪时转 PDF 并按内容哈希缓存）；Excel 重建透视时按值身份重映射切片器；审查行内评论进会话级状态并随发送序列化。
 kind: tech-design
-status: draft
+status: approved
 spec: SPEC-desktop-ux-standardization
 spec_version: 1
 review:
-  rounds: 1
-  reviewed_sha: 287fbe9a6e
-  verdict: "R1 fix-then-freeze (Codex gpt-6-astra xhigh + Gemini gemini-4-carbon high, orchestrator-consolidated); 10 groups absorbed (§10 R1 absorption table); awaiting orchestrator freeze"
+  rounds: 2
+  reviewed_sha: 015131e043
+  verdict: "approved — R1 fix-then-freeze (10 groups absorbed); R2 dual-model confirmation (Codex gpt-6-astra + Gemini gemini-4-carbon) closed all R1 findings and raised 3 contract defects (§4.2 focus exemption, §4.9 artifact opener host and server identity), all absorbed (§10 R2 absorption table)"
 owners: [owner]
 last_reviewed: 2026-12-06
 ---
@@ -112,6 +112,9 @@ last_reviewed: 2026-12-06
 | 左栏打开会话、新对话、⌘K 都用**活动**服务器的键 | `renderer/index.tsx:300-327`（`serverKey()` = 活动服务器） | 看过一次自动化会话后，左栏的普通会话会被拼成自动化引擎的地址；需要回到主服务器 |
 | 面板在点击那一刻读自动化引擎连接 | `renderer/automations/automation-panel.tsx:348-361`（`window.api.automations.connection()`） | 这一点已经成立，设计保留，不缓存连接 |
 | 云定时任务的结果按作业 id 落进目标项目的 run 目录；renderer 没有按作业 id 打开结果的界面 | `main/codepuppy-cloud-schedules.ts:176-189`（`saveRun(projectDir, job.job_id, …)`）、`:203-205`（`runDir`）；`preload/index.ts:427`、`:429`（`cloud.status(jobId)`、`cloud.artifacts(jobId)`）；运行行现有「打开文件夹」：`renderer/automations/automation-panel.tsx:835-836` | 云作业结果是一个以 `jobId` 为 `runId` 的运行产物 run，宿主要新建（§4.9） |
+| 首页右栏只在首页路由挂着：`ChatMain` 是互斥的 `<Switch>`，在会话页时 `HomeRightPanel` 不存在；「外壳投递、右栏取走」的一次性预览请求已有先例 | `renderer/index.tsx:459-533`（`<Switch>` 在 `:471-531`）；`codepuppy-ui/CodePuppyHome.tsx:182`；`features/preview/file-request.ts:5-20`（⌘K 文件结果由 `index.tsx:369-373` 投递，`home-right-panel.tsx:35-39`、`codepuppy-session-workspace.tsx:138`、`session-workspace-shell.tsx:718` 取走） | 云作业交付项的「打开」不能登记在首页右栏，改由始终挂着的 `Window` 登记，经同一个一次性请求投递（§4.9，§10 R28） |
+| 左栏、⌘K「对话」、系统通知的数据源都是**活动**服务器；活动胶囊的来源只有目录与会话 id，没有服务器；`EngineGate`「换到 …」直接改活动服务器 | `renderer/index.tsx:241-264`（`serverInfo` 取 `server.current`，事件用 `sync.on`）；`shell/app-shell.tsx:130-158`；`shell/root.tsx:106`、`:131-146`（通知监听活动的 `useServerSync()`）；`shared/domain-services.ts:16` | 只把入口的键换成主引擎，会把自动化引擎列出的会话 id 拼到主引擎地址上。数据源与键必须一起绑定（§4.9） |
+| 模态焦点只在面板内循环；面板 DOM 一变就把焦点拉回面板 | `codepuppy-ui/dialog-core.ts:57-70`（`focusGuard` 只取面板内可聚焦项）、`:71-77`（`containFocus`）、`:142`、`:223`（观察栈顶面板）；`codepuppy-ui/Dialog.tsx:92-97`、`:119-124`（首尾守卫） | 只豁免 `inert` 与 `onFocusIn`，批准卡点得到却 Tab 不到，安装确认框的进度更新还会把焦点抢走（§4.2） |
 | 费用提示不分本机与云 | `renderer/automations/automation-panel.tsx:416`、`:792`；`renderer/i18n/zh.ts:273` | `#1965` |
 | 一句话解析的分隔符集合里没有全角「，；：」 | `shared/automation-nl.ts:66`（`od -c` 实测只有 ASCII `,` `;` `:`） | `#1592` |
 
@@ -248,8 +251,25 @@ export type EgressNotice = {
   - 两处都复用 `NetworkEgressCard`（`renderer/codepuppy-ui/network-egress-card.tsx`），不新增批准步骤，卡片和按钮不变。
 - **窗口级宿主的层级**：
   - 宿主是 `document.body` 下的顶层**非模态** Portal，带标记 `data-codepuppy-modal-exempt`，固定在窗口上沿居中，`z-index: var(--a-z-toast)`，高于模态层与 `.a-dialog-backdrop`（`--a-z-modal`）。
-  - `dialog-core.ts` 的 `updateLayers`（`:185-208`）跳过带这个标记的节点，不给它加 `inert` / `aria-hidden`；`onFocusIn`（`:162-165`）对落在豁免节点内的焦点不拉回对话框。其余节点的模态行为不变。
-  - 这样定制中心的安装确认框开着时，OAuth 批准卡仍然看得见、点得动（`#1956` 的另一半）。
+  - **豁免在 `dialog-core.ts` 里只有一个判据，四处都用它**：
+
+    ```ts
+    // renderer/codepuppy-ui/dialog-core.ts 增
+    export const MODAL_EXEMPT_ATTR = "data-codepuppy-modal-exempt"
+    function modalExempt(node: EventTarget | null): boolean       // node 是 Element，且 closest(`[${MODAL_EXEMPT_ATTR}]`) 存在
+    function exemptHosts(document: Document): HTMLElement[]       // 文档顺序的全部豁免宿主（带标记、已挂载）
+    /** 豁免宿主自己的焦点守卫调用：把焦点交回栈顶对话框。1 = 面板第一个可聚焦项，-1 = 最后一个；栈空时什么也不做。 */
+    export function returnFocusToDialog(document: Document, direction: 1 | -1): void
+    ```
+
+    1. **层级**：`updateLayers`（`:185-208`）遍历 `body` 的直接子节点时，它自己或它的直接子节点带标记（Solid `Portal` 的容器下第一层就是宿主根）就按「没有对话框」处理，还原原有的 `inert` / `aria-hidden`，不加。同一处顺带设宿主里 `[data-dialog-focus-guard]` 的 `tabindex`：栈非空为 `0`，栈空为 `-1`。没有对话框时宿主不多出 Tab 停靠点。
+    2. **焦点进入**：`onFocusIn`（`:162-165`）对 `modalExempt(event.target)` 直接返回，不拉回对话框。
+    3. **Tab 遍历**：`focusGuard`（`:57-70`）在跨出面板边界的那一步，也就是向前 Tab 落到 `end` 守卫、向后落到 `start` 守卫（`Dialog.tsx:92-97`、`:119-124`），先去豁免宿主：向前取 `exemptHosts` 里第一个可聚焦项，向后取最后一个。没有可聚焦的豁免项时照现状在面板内回绕。宿主的首尾各有一个守卫（与 `Dialog.tsx` 同一写法），`onFocus` 调 `returnFocusToDialog(document, 1 | -1)`：从宿主末尾向前回到面板第一项，从宿主开头向后回到面板最后一项。键盘焦点因此按「面板 → 批准卡 → 面板」循环，背景照旧够不到。
+    4. **对话框更新不抢焦点**：`containFocus`（`:71-77`）在活动元素满足 `modalExempt` 时直接返回。栈顶面板一有 DOM 变化，`:142` 的观察者（`:223` 起观察面板）就调 `containFocus`；有了这一条，安装确认框里的进度更新不会把焦点从批准卡上拉走。
+    5. **卡片退场**：宿主里最后一张卡落定退场、而焦点正在宿主内时，宿主先调 `returnFocusToDialog(document, 1)`，焦点不掉回 `body`。
+
+    非豁免的节点模态行为不变：仍然 `inert` + `aria-hidden`，焦点进入仍被拉回。
+  - 这样定制中心的安装确认框开着时，OAuth 批准卡仍然看得见、点得动，键盘也能 Tab 进去（`#1956` 的另一半）。
 - **拒绝分态**：
   - **通知带原因**：`notice`（`:44-48`）增加可选 `detail`。用户拒绝的落定（`settle`，`:66-67`）发 `detail: "user-denied"`；通行证因目标不是公网地址被撤回（`denyPass`，`:207-209`，由 `network-egress-proxy.ts:398` 在 `ENONPUBLIC` 时触发）发 `detail: "non-public"`。
   - **给模型的说明**：ext 侧 `NETWORK_EGRESS_NOTE` 常量（`packages/ext/src/context-injection.ts:635-636`）拆成下表五种情形各一句，每句都像现在一样在注入清单里登记（`:693-694` 的 `defineText` 写法，两个 sink 各一条）；`networkEgressNote(state, detail)` 只在已登记的句子里选，不拼字符串。`packages/ext/src/network-egress.ts` 三处追加点（`:132`、`:150`、`:159`）按该请求最后一次通知的 `state`、`detail` 取句。`context-injection-inventory.snapshot.txt` 随之更新。
@@ -420,12 +440,37 @@ export type AutomationRunRecord = {
   target?: AutomationRunTarget        // 取代 sessionID / enginePurpose；缺席 = 这次没有可打开的结果
 }
 
-// renderer/reload-place.ts 增：一次性的路由交接（不是重载恢复）
-export function handOffRoute(href: string): void          // 下一次路由挂载从 href 起步，用一次即清
-// restoredHistory() 的起点 = 交接的路由 ?? 重载前的路由（:9-14）
+// renderer/reload-place.ts 增：一次性的路由交接（不是重载恢复），绑定目标服务器
+export function handOffRoute(serverKey: string, href: string): void
+// restoredHistory()（:9-14）在每次路由挂载时决定起点，依次：
+//   1. 有交接且 handOff.serverKey === 挂载时的 server.key ⇒ 用 href；
+//   2. 有交接但键不等 ⇒ 丢弃交接（不回跳到那台服务器），落到下一条；
+//   3. 本页第一次挂载路由 ⇒ 用重载前的位置（restoredRoute，现状）；之后的挂载不再用它；
+//   4. 否则从 "/" 起步。
+// 交接与重载位置都是用一次即清。
 
 // renderer/stores/engine-server.tsx 增
-primaryKey: Conn.Key                                      // = createEngineServer 的 input.defaultServer（:19-25），本机主引擎
+primaryKey: Conn.Key            // 用户在浏览的服务器：初值 input.defaultServer（:19-25）；只由 choose 改，自动化引擎的加入与打开不改它
+choose(key: Conn.Key): void     // 用户明确选服务器：同时设 primaryKey 与活动服务器；EngineGate「换到 …」（shell/root.tsx:106）改调它
+// setActive（:74-75）保留，只给下面「路由定服务器」的规则用
+
+// renderer/features/preview/file-request.ts 改：一次性预览请求，从「工作区文件」放宽到预览来源
+export type PreviewRequest = {
+  directory: string
+  // = PreviewSource 的这两种去掉 workspace（preview-history.ts:11-13；cloudMeta 按 §4.10 放宽）；取走的一方用自己的工作区身份补上
+  target:
+    | { kind: "WorkspaceFile"; relPath: string }
+    | { kind: "RunArtifact"; runId: string; artifactId: string; cloudMeta?: CloudArtifactMeta | ArtifactDescriptor }
+}
+export function requestPreview(request: PreviewRequest): void
+export const pendingPreview: Accessor<PreviewRequest | undefined>
+export function takePreview(directory: string | undefined): PreviewRequest["target"] | undefined   // 目录相符才取走，取走即清
+// 现有 requestWorkspaceFile / pendingWorkspaceFile / takeWorkspaceFile（:5-20）并入这一组，⌘K 文件结果改调 requestPreview
+
+// renderer/automations/automation-state.ts 增（与 registerAutomationRunOpener 同一写法）
+export type RunArtifactOpener = (input: { directory: string; target: Extract<PreviewRequest["target"], { kind: "RunArtifact" }> }) => void
+export function registerRunArtifactOpener(opener: RunArtifactOpener): () => void
+export function runArtifactOpener(): RunArtifactOpener | undefined
 
 // renderer/automations/cloud-job-result.tsx（新，automations 内部组件）
 export function CloudJobResultSheet(props: {
@@ -439,22 +484,36 @@ export function CloudJobResultSheet(props: {
 
 - **写入**：`main/automation-scheduler.ts:322`、`:347` 写 `local-session`。`main/codepuppy-cloud-schedules.ts:203-209` 写 `cloud-job`，不再把作业 id 写进会话字段。旧记录不迁移，缺 `target` 即不可打开（原则 6）。
 - **一条规则：路由所指的服务器就是活动服务器**。
-  - 切活动服务器会卸载并重挂整个路由（§2.1）。所以凡是要换服务器的导航，都先 `handOffRoute(href)`，再改活动服务器；重挂后的路由从 `href` 起步。不在旧路由里调 `navigate`，那时它已被卸载。
-  - `RouteOutlet`（`root.tsx:185` 起）增加一个 effect：解析出的路由所指的服务器（会话地址的 `serverKey`；新对话草稿的 `server`）在 `server.list` 里、且不等于活动服务器时，`handOffRoute(当前地址)` 后 `server.setActive(那个键)`（`engine-server.tsx:74-75`）。不在清单里的键照现状交给 `gone` 处理。
+  - 切活动服务器会卸载并重挂整个路由（§2.1）。所以凡是要换服务器的导航，都先 `handOffRoute(目标键, href)`，再改活动服务器；重挂后的路由从 `href` 起步。不在旧路由里调 `navigate`，那时它已被卸载。
+  - `RouteOutlet`（`root.tsx:185` 起）增加一个 effect，按路由定活动服务器：会话地址用它的 `serverKey`，新对话草稿用草稿的 `server`，首页用 `primaryKey`。这个键在 `server.list` 里、且不等于活动服务器时，`handOffRoute(那个键, 当前地址)` 后 `server.setActive(那个键)`。不在清单里的键照现状交给 `gone` 处理。
+  - 交接绑定目标服务器（上面代码块的挂载规则）。目标服务器连不上时，`EngineGate`（`root.tsx:69-121`）不挂路由；用户若点「换到 …」，`choose` 把活动服务器换走，下一次挂载时键不等，交接即丢弃，不会再跳回那台连不上的服务器。用户点「重试」且目标恢复时，交接照常生效。
+  - 重载前的位置只给本页第一次路由挂载用。之后因换服务器而重挂，不会再把人送回重载前的那段会话。
   - `renderer/index.tsx:266-269` 的 `sessionId` 只在 `route.serverKey` 等于活动服务器时才给出；不等时说明正在切换，不解析。`:465-469` 的 `gone` 同样只在两者相等、且引导完成后才判定。
+- **会话条目的服务器身份与数据源一致**：
+  - **不变式**：任何「打开会话」的入口，拼进地址的服务器键都取自**列出或发出这个会话的那个数据源**，不取「当前活动服务器」，也不凭空补 `primaryKey`。由此自动化引擎的会话 id 不会被拼到主引擎的地址上，主引擎的会话也不会被拼到自动化引擎上。
+  - **左栏与 ⌘K「对话」**：数据源从「活动服务器」改为 `primaryKey`。`renderer/index.tsx:257-264` 的 `serverInfo` 改用 `primaryKey` 那台的连接，事件与鉴权用 `server.sync(primaryKey)`。`useCodePuppyProjects(serverInfo)` 因此始终列用户在浏览的那台服务器的项目与会话；`shell/app-shell.tsx:154` 的「对话」结果来自同一份 `projects`。这两处的条目一律用 `primaryKey` 打开（`index.tsx:308-327`）。看自动化会话时，左栏照样是用户自己的项目与会话，点任何一条都按上面的规则切回。
+  - **首页、新对话、打开项目**：`index.tsx:289-306`、`:329` 用 `primaryKey`。
+  - **自动化会话**：只经自动化面板打开，键取点击时读到的自动化连接（见下一条）。
+  - **系统通知**：`TurnNotifications`（`root.tsx:131-146`）监听的是活动服务器的同步 store。发通知时记下当时的 `server.key`，`openSession` 改为 `(serverKey, directory, sessionID)`，按这个键打开（`index.tsx:225`、`:316-320`）。
+  - **活动胶囊「回到对话」**（`app-shell.tsx:138-143`）：活动条目的来源只有目录与会话 id，没有服务器（`shared/domain-services.ts:16`）。会话在 `projects` 里就用 `primaryKey`；不在（例如归档项目）时，先用 `server.client(primaryKey).session.get(id)` 核实：存在才用 `primaryKey` 打开；不存在而自动化引擎在跑、且它那里有这个会话，就经自动化会话的打开方式打开；两边都没有，才在来源目录开新对话。
+  - ⌘K 文件结果与工作区目录照旧跟当前活动服务器走，它们不拼会话地址。
 - **打开本机会话**：`AutomationRunOpener`（`automation-state.ts:62-76`）的实现（`root.tsx:195-199`）对 `local-session` 依次做：
   1. `setShellMode("chat")`（`shell/mode.ts:15-19`，唯一写入口）；
   2. 由面板在点击那一刻读到的连接算出键 `ServerConnection.key({ type: "http", http: { url } })`，得到 `href = hrefFor.session(key, sessionID)`；
-  3. 键已是活动服务器时直接 `navigate(href)`；否则先 `handOffRoute(href)`，再 `server.add(…)`（`add` 会设为活动）。
+  3. 键已是活动服务器时直接 `navigate(href)`；否则先 `handOffRoute(key, href)`，再 `server.add(…)`（`add` 会设为活动，不改 `primaryKey`）。
 
   连接永远在点击时读（`automation-panel.tsx:348-361` 现状），opener 不缓存地址：自动化引擎每次启动换端口（`automation-engine.ts:30-37`），换了端口就是另一个键。鉴权头仍由 main 的 `onBeforeSendHeaders` 补（`main/windows.ts:263-269`），renderer 不持有口令。
-- **回到主引擎**：左栏打开会话、新对话、⌘K 打开会话、系统通知回到对话（`renderer/index.tsx:300-327`）一律用 `server.primaryKey` 拼地址，不再用活动服务器的键。看过自动化会话之后点这些入口，地址指向主引擎，上面的规则自动把活动服务器切回去。
 - **打开云作业**：
   - 运行行对 `cloud-job` 显示「查看结果」，点开 `CloudJobResultSheet`，挂在自动化面板里，由面板的本地状态持有 `{ directory, jobId }`。外壳是 ADR-057 的 `Sheet`（`renderer/design-system/spatial/surfaces.tsx:9`，右侧）。
   - 内容有两部分：
     - 状态一行：`window.api.cloud.status(jobId)`（`preload/index.ts:427`），用 `StatusIndicator` 显示；
     - 交付清单：与 §4.10 的 run 读取同一个实现，`runId = jobId`。也就是本地 manifest 并上云清单，按 `deriveCards` 合并，云清单失败可重试。
-  - 每一项「打开」先 `setShellMode("chat")`，再回到该项目的首页，在首页右栏的唯一预览里打开 `RunArtifact { workspace: directory, runId: jobId, artifactId }`（§4.11）。首页右栏登记一个打开函数，登记写法与 `registerAutomationRunOpener` 相同；没有登记时这个动作不显示。
+  - **「打开」的登记点是始终挂着的 `Window`**（`renderer/index.tsx:237` 起），不是首页右栏：`ChatMain`（`:459-533`）里是互斥的 `<Switch>`（`:471-531`），从一段会话进入自动化时 `HomeRightPanel`（`codepuppy-ui/CodePuppyHome.tsx:182`）根本没挂。`Window` 用 `registerRunArtifactOpener` 登记，写法与 ⌘K 文件结果的 `openFile`（`index.tsx:369-373`）相同：
+    1. `requestPreview({ directory, target })`，`target` 就是这张交付卡的产物来源（`runId = jobId`，云端独有的项带清单描述符，§4.10）；
+    2. `setShellMode("chat")`；
+    3. 当前工作区目录已是 `directory` 时到此为止；否则 `startChat(directory)`，它用 `primaryKey`。
+  - 请求由绑定到同一 `directory` 的右栏挂上后取走：首页右栏（`codepuppy-ui/home-right-panel.tsx:35-39` 现有的那段，见到本目录的请求先展开右栏）与会话工作区（`codepuppy-session-workspace.tsx:138`、`session-workspace-shell.tsx:718`）。取走的一方补上自己的工作区身份，交给本页的 `PreviewStore.open`。取走即清，换目录不会让别的项目的预览打开它；目录先变、右栏后挂也不丢，因为请求等的是目录相符的那一个。
+  - 因为登记点始终在，只要这个 `jobId` 有交付项，每一项都显示「打开」。
   - 「用其他应用打开」走现有的 `runArtifacts.openExternal`。运行行原有的「打开文件夹」（`automation-panel.tsx:835-836`）保留。
 - **费用文案**：`automation-panel.tsx:416`、`:792` 按任务的 `execution` 选文案，`local` 用 `codepuppy.auto.platformCost`，`cloud` 用 `zh.ts:351-355` 已有的云端键；全局提示行在两种任务都有时两句都显示。
 - **分隔符**：`shared/automation-nl.ts:66` 的 `stripPrompt` 字符集补全角的「，」「；」「：」，与已有的「。」「、」并列。
@@ -498,9 +557,9 @@ export type TurnDeliveries = {
 
 - **首页**（`#1933`）：
   - `HomeRightPanel` 改挂 `SessionRightRail`，与会话页同一个组件。`SessionRightRail` 的 `review` 属性改为可选（`features/preview/session-right-rail.tsx:14`），缺席时不出审查页签；首页不传。
-  - `PreviewStore` 由首页按项目身份持有，换项目就 `reset`。首页右栏同时登记一个「在首页预览里打开」的函数，供 §4.9 的云作业结果调用。
+  - `PreviewStore` 由首页按项目身份持有，换项目就 `reset`。首页右栏不登记任何打开函数：⌘K 文件结果与 §4.9 的云作业交付项都经一次性预览请求（`features/preview/file-request.ts` 的 `requestPreview`）投递，首页右栏见到本目录的请求先展开，再由右栏取走、`preview.open(…)`。
   - 旧的 `WorkspaceRightPanel`、`HomeRailFiles` 以及二者与新页签之间的双向同步退役（`session-workspace-shell.tsx:646-667` 的面板↔页签 effect 只剩会话页内部这一处）。
-  - ⌘K 文件结果改为直接 `preview.open({ kind: "WorkspaceFile", … })`。
+  - ⌘K 文件结果仍由 `Window` 发请求（`index.tsx:369-373`），首页取走后改为 `preview.open({ kind: "WorkspaceFile", … })`，不再交给 `HomeRailFiles`。
 - **会话页右栏用外层的右栏对象**：`SessionPreviewRail`（`session-workspace-shell.tsx:634` 起，渲染在 `:840`）增加属性 `rail: SessionRailApi`，由外层传入 `:758-781` 那个会开预览的对象，面板渲染（`:693-694` 的 `rendererFor(kind)?.(rail)`）改用它，不再用 `:643` 的 `state.rail`。旧查看器的 `fileViewerTarget`（`:90`、`:347`、`:452-456`）及其读方随之删除。这样审查卡「查看整份文件」等入口都进预览。
 - **正文链接**（`#1921`）：
   - `RichMarkdown` 增加属性 `links?: { directory: string; onOpenWorkspaceFile(relPath: string): void }`。点击处理（`rich-markdown.tsx:123-128`）判定顺序固定：
@@ -738,7 +797,7 @@ export function latestReviewTurnOf(messages: readonly unknown[] | undefined): { 
 | 表单投影与回复 | services | `services/engine-events.ts:188-198`；`services/engine-approvals.ts:14-30`、`:247-252`；`services/engine-mcp-signin.ts:22-33`、`:38-45`（`located`）；`packages/schema/src/form.ts:28-51`、`:112-120`、`:173-177`；`packages/core/src/form.ts:236-262`；**开口**：renderer 内事件 `form.asked` / `form.settled` 与 `state.form`（§4.1） |
 | 通用表单渲染 | features/session-dock | `design-system/patterns/form.tsx:13`（`FormField`）；**开口**：`FormFieldsForm`（按 `Form.Field[]` 与 `when` 渲染，§4.1） |
 | 出网批准状态机 | main | `main/network-egress-approval.ts:44-48`（`notice`）、`:49-61`（`collect`）、`:62-69`（`settle`）、`:126-141`（`listApprovals`）、`:207-209`（`denyPass`）；`main/network-egress-proxy.ts:398`；`main/network-egress-ipc.ts:19-24`；`shared/network-egress-wire.ts:15-25`、`:47`、`:51`、`:66-72`；**开口**：`listApprovals({ viewer })`、`EgressNotice.detail`（§4.2） |
-| 窗口级宿主位置与层级 | shell / codepuppy-ui | `shell/app-shell.tsx:83`、`:202`（`keepAlive`）；`shell/mode.ts:13-19`；`codepuppy-ui/dialog-core.ts:162-165`、`:185-208`、`:248`；`design-system/tokens.css:143-144`；**开口**：`data-codepuppy-modal-exempt` 豁免 |
+| 窗口级宿主位置与层级 | shell / codepuppy-ui | `shell/app-shell.tsx:83`、`:202`（`keepAlive`）；`shell/mode.ts:13-19`；`codepuppy-ui/dialog-core.ts:57-77`、`:142`、`:162-165`、`:185-208`、`:223`、`:248`；`codepuppy-ui/Dialog.tsx:92-97`、`:119-124`；`design-system/tokens.css:143-144`；**开口**：`MODAL_EXEMPT_ATTR` 与 `modalExempt`（层级、焦点进入、Tab 遍历、`containFocus` 四处共用）、`returnFocusToDialog`、宿主自己的首尾守卫 |
 | 给模型的出网说明 | ext | `packages/ext/src/context-injection.ts:635-636`、`:693-694`；`packages/ext/src/network-egress.ts:132`、`:150`、`:159`；`packages/ext/src/context-injection-inventory.snapshot.txt`；**开口**：五句登记文本与 `networkEgressNote(state, detail)` |
 | 拒绝原因类别 | shared | `shared/egress-denial.ts:52-64`、`:67-69`；**开口**：`egressPolicyDenialOf().detail` |
 | 失败码前缀 | schema / core / renderer | `packages/schema/src/codepuppy-net-failure.ts:208-220`；`packages/core/src/session/to-session-error.ts:57-60`；**开口**：`host` 段（§4.3） |
@@ -749,8 +808,8 @@ export function latestReviewTurnOf(messages: readonly unknown[] | undefined): { 
 | 包账本写入与查询 | main | `main/packages-store/catalog.ts:59`；`main/package-admission.ts:147-155`；`main/packages-store/packages.ts:186`、`:360-372`；`main/install-from-source.ts:222-230`；`main/packages-store/queries.ts:40`、`:54`；`shared/package-install-metadata.ts:16`；`main/package-updates.ts:60`、`:68-81`；`main/ext-ipc.ts:739-744`；`main/plugin-sources.ts:58`；`MarketplaceEntry.name`（`packages/codepuppy-kernel/src/plugin-package.ts:251`）；**开口**：`installChannel`、按键合并、`not-listed`、`catalogVersion` 三态返回、`pluginKey`（§4.7） |
 | 第一方 MCP 绑定 | shared / main / core | `shared/plugin-mcp-config.ts:120`、`:135`；`main/package-mcp-activation.ts:131`、`:232`；`packages/core/src/mcp/codepuppy-first-party-mcp.ts:74`（`declaredFirstPartyBinding`）、`:95`；`mcp/client.ts:422-423`、`:828` |
 | 可信准备关联 | core | `packages/core/src/mcp/codepuppy-pinned-files.ts:88-143`；`codepuppy-first-party-mcp.ts:152-189`；`mcp/client.ts:731`、`:807-829`；`tool/mcp.ts:95-107`；`mcp/index.ts:1366-1369`、`:1636-1645`；`main/mcp-app-bridge.ts:77-81`；`main/mcp-app-services.ts:41-50`；**开口**：三态与两个拒绝码；Apps 调用带 `sessionID` 与 `appCallID` 准备（§4.8） |
-| 自动化运行记录与路由 | main / renderer | `shared/automation-types.ts:15-26`；`main/automation-scheduler.ts:322`、`:347`；`main/codepuppy-cloud-schedules.ts:176-189`、`:203-209`；`main/automation-engine.ts:30-37`；`main/index.ts:1086`；`automations/automation-state.ts:62-76`；`automations/automation-panel.tsx:348-361`、`:835-836`；`shell/root.tsx:185`、`:195-199`；`stores/engine-server.tsx:19-25`、`:74-83`、`:106-112`；`reload-place.ts:9-14`；`reload-place-store.ts:33-59`；`index.tsx:218-228`、`:266-269`、`:300-327`、`:465-469`；`shared/route-manifest.ts:568`（`hrefFor.session`）；**开口**：`AutomationRunTarget`、`handOffRoute`、`EngineServer.primaryKey`、路由定服务器的 effect（§4.9） |
-| 云作业结果宿主 | automations | `preload/index.ts:427`、`:429`；`design-system/spatial/surfaces.tsx:9`（`Sheet`）；`design-system/cross-cutting.tsx:11`（`StatusIndicator`）；**开口**：`automations/cloud-job-result.tsx` 的 `CloudJobResultSheet`，首页预览的登记式打开函数（§4.9、§4.11） |
+| 自动化运行记录与路由 | main / renderer | `shared/automation-types.ts:15-26`；`main/automation-scheduler.ts:322`、`:347`；`main/codepuppy-cloud-schedules.ts:176-189`、`:203-209`；`main/automation-engine.ts:30-37`；`main/index.ts:1086`；`automations/automation-state.ts:62-76`；`automations/automation-panel.tsx:348-361`、`:835-836`；`shell/root.tsx:69-121`（`EngineGate`，「换到 …」在 `:106`）、`:131-146`、`:185`、`:195-199`；`shell/app-shell.tsx:130-158`；`stores/engine-server.tsx:19-25`、`:74-83`、`:106-112`；`reload-place.ts:9-14`；`reload-place-store.ts:33-59`；`index.tsx:218-228`、`:225`、`:241-264`、`:266-269`、`:289-329`、`:465-469`；`shared/domain-services.ts:16`；`shared/route-manifest.ts:568`（`hrefFor.session`）；**开口**：`AutomationRunTarget`、`handOffRoute(serverKey, href)`、`EngineServer.primaryKey` 与 `choose`、左栏 / ⌘K / 通知按数据源取键、路由定服务器的 effect（§4.9） |
+| 云作业结果宿主 | automations | `preload/index.ts:427`、`:429`；`design-system/spatial/surfaces.tsx:9`（`Sheet`）；`design-system/cross-cutting.tsx:11`（`StatusIndicator`）；`renderer/index.tsx:237`（`Window`）、`:369-373`；`features/preview/file-request.ts:5-20`；`automations/automation-state.ts:62-76`；**开口**：`automations/cloud-job-result.tsx` 的 `CloudJobResultSheet`；`Window` 登记的 `registerRunArtifactOpener`；`PreviewRequest` 放宽到 `RunArtifact`（§4.9、§4.11） |
 | 本机产物提取与检查结局 | features/preview / util | `codepuppy-ui/session-rail/artifacts/local-artifacts.ts:60-82`（`candidatesOf`）、`:84-110`、`:127-148`、`:154-178`；`packages/util/src/codepuppy-document.ts:59`、`:64-67`、`:163-170`；`main/workspace-file-service.ts:230`；`shared/file-viewer.ts:59`；**开口**：`codepuppyDocument.outcome`、`window.api.workspaceFile.digest`（§4.10） |
 | 时间线回合尾部 | codepuppy-ui | `codepuppy-ui/session-timeline/timeline-model.ts:1324`（`pushToolTrailing`）、`:1354-1366`；`codepuppy-ui/session-timeline/cards/tool-card-model.ts:125`；**开口**：跳过自检截图、挂本地交付卡（§4.10） |
 | 运行产物与云清单 | features/preview | `features/preview/files-panel.tsx:233-239`；`codepuppy-ui/artifact-workbench/workbench-core.ts:47-104`；`window.api.cloud.artifacts`（`preload/index.ts:429`）；**开口**：`TurnDeliveries`（§4.10） |
@@ -782,7 +841,7 @@ export function latestReviewTurnOf(messages: readonly unknown[] | undefined): { 
 - **包账本**：`installChannel` 与包行在同一事务里写入；失败时整次安装回滚，沿用 `packages-store` 现有事务。安装元数据按键合并（§4.7），调用方没给的键保留。旧行不回填，读出时缺 `installChannel` 即走读侧分类。
 - **已安装能力视图**：`ext-installed-capabilities` 只读账本；账本读不出（`PackagesStoreError`）时返回 `null`，组件按「目录视图」一路显示，不报第二种错。
 - **自动化记录**：新记录只写 `target`。旧记录没有 `target`，不可打开，不迁移、不推断。
-- **换服务器的导航**：交接的路由只用一次即清。改活动服务器后若同步 store 建不起来（连不上），`EngineGate` 照现状显示连接失败与「换服务器」；交接的路由随下一次路由挂载被消费，不会滞留到之后的无关挂载。
+- **换服务器的导航**：交接的路由绑定目标服务器，只用一次即清。改活动服务器后若同步 store 建不起来（连不上），`EngineGate` 照现状显示连接失败与「换到 …」；用户换到别的服务器后，下一次挂载时键不等，交接即丢弃，不会跳回连不上的那台。重载前的位置只给本页第一次挂载用，之后因换服务器的重挂不再回到它，不会在两台服务器之间来回跳。
 - **云清单**：每个 run 每次进入「本次产出」都拉一次，失败不重试，重试由用户点按钮触发。合并以 descriptor id 为唯一键，本地条目优先。
 - **「已检查」摘要**：`workspaceFile.digest` 读不出（文件已删、越界）时，该条 `checked = false`，不报错卡。
 - **高保真缓存与暂存**：
@@ -812,7 +871,7 @@ export function latestReviewTurnOf(messages: readonly unknown[] | undefined): { 
 | 第一方 MCP 绑定 | `shared/plugin-mcp-config.ts` | first-party 声明比对 | 「是否随包」只有一个表达式（`:120` 现有那个）；比对规则不放宽 |
 | 可信准备三态、Apps 准备 | `packages/core/src/mcp/codepuppy-pinned-files.ts`、`mcp/index.ts`（均已接管） | first-party 声明比对 | 规则不放宽；不新增接管文件；升级复核清单沿用 ADR-047 |
 | 自动化寻址与路由 | `shared/` 类型、main 写入、renderer `shell/root.tsx`、`reload-place.ts`、`stores/engine-server.tsx` | `engine-server` 多服务器能力、路由清单 | 「路由所指即活动服务器」一条规则；服务器切换仍只经 `engine-server`；路由交接复用重载恢复的同一个起点函数 |
-| 云作业结果 | `automations/cloud-job-result.tsx` | §4.10 的 run 读取、`Sheet`、首页预览 | 不另建预览面；打开交给首页右栏（ADR-058 决定 1） |
+| 云作业结果 | `automations/cloud-job-result.tsx`；`Window` 登记打开函数 | §4.10 的 run 读取、`Sheet`、`features/preview` 的一次性预览请求 | 不另建预览面；交付项进对应项目右栏的唯一预览（ADR-058 决定 1） |
 | 交付集合与「已检查」 | `features/preview`；`packages/util/src/codepuppy-document.ts`（alpha 自有）；main 摘要 IPC | `local-artifacts.ts`、`deriveCards`、文档工具回执 | 同一份交付集合供「本次产出」与时间线使用（K2）；「已检查」只认回执结局加当前摘要 |
 | 首页预览、右栏对象 | `codepuppy-ui/home-right-panel.tsx` → `features/preview`；`session-workspace-shell.tsx` | `SessionRightRail`、`PreviewStore`、外层 `SessionRailApi` | ADR-058 决定 1；旧 `WorkspaceRightPanel`、`HomeRailFiles` 与 `fileViewerTarget` 退役 |
 | 原生载体、暂存视图 | `features/preview/native-document.tsx`；main `rail-preview-host.ts` | `NativeViewCoordinator`、现有打开入口的圈禁与加固 | ADR-058 决定 3：显隐仍只由协调器决定；两份 renderer 实现合为一份（K2：更好）；暂存与认领在 main 一处 |
@@ -865,7 +924,7 @@ export function latestReviewTurnOf(messages: readonly unknown[] | undefined): { 
 | **R1（订正审计；R1 补充）** 子会话页的提问卡没有被 `childSession()` 隐藏；`#1954` 的确定原因是父会话按自身 id 读、目录只列根会话（重连也只列根会话）、未知表单被丢弃、提交检查只认本会话，以及父会话代答子会话审批时因子会话消息未载入、找不到助手身份而被自动拒绝。另一个未确认的成因按 §2.3 的停止条件，复现一次即判定 | `session-composer-dock.tsx:85-94`、`:231-240`、`:263`；`engine-sync.tsx:201`、`:220`、`:316-333`；`engine-events.ts:188-193`；`session-question-card.tsx:65`；`permission-watcher.tsx:32-35`；`PermissionDialog.tsx:145-147` |
 | **R2（R1 修订）** 待答请求是派生投影，不建第二份持有者；后代关系的唯一来源是 `parentID`，子会话用协议已有的 `parentID` 过滤读取，并且**并进目录 store 的引导代次**，重连随引导一起恢复，不另起一条读取。`"global"` 桶照旧并入树投影。审批的助手身份按「已载入消息 → 会话记录 → `session.get`」取，核实规则不放宽 | K2；`schema/src/session.ts:40`、`:79-89`；`engine-sync.tsx:198-232` |
 | **R3（R1 修订）** 未知的表单类型按引擎的 `Form.Field` 渲染（`FormFieldsForm`），每次值变化按 `when` 重算可见字段，`hidden` 不显示；**不**交给 `SchemaForm`。字段类型认不出才显示「暂时无法在这里填写」加取消；永不静默丢弃。生命周期齐全：引导时从同一次 `form.list` 恢复，`form.replied` / `form.cancelled` 翻成 `form.settled` 进 `SETTLES`，`"global"` 回复带目录头 | `engine-events.ts:192-198`；`schema/src/form.ts:28-51`；`core/src/form.ts:236-262`；`engine-sync.tsx:204`、`:140-141`；`engine-mcp-signin.ts:38-45`；SPEC-desktop-ux AC-14「提问能完成」 |
-| **R4（R1 修订）** 出网批准在 main 仍只有一份状态机；改的是「谁算观看者」：显式 `viewer`，隐藏的停靠区不列出。归属恒为 unknown、`recipients` 只是碰巧在跑的会话，所以等待中的卡片**不看 `recipients`**、一律交给当前可见的观看者；session 观看者另外能看到自己子树（`tree`）的卡片；window 观看者不做 `contains` 核对；`Result` 如实解开。窗口级宿主是 `body` 下的非模态顶层，带显式豁免，不被模态对话框置为 inert | brief「do NOT create a second OAuth state machine in main」；`network-egress-approval.ts:49-61`、`:126-141`；`network-egress-wire.ts:20`、`:47`；`app-shell.tsx:202`；`dialog-core.ts:162-165`、`:185-208` |
+| **R4（R1 修订）** 出网批准在 main 仍只有一份状态机；改的是「谁算观看者」：显式 `viewer`，隐藏的停靠区不列出。归属恒为 unknown、`recipients` 只是碰巧在跑的会话，所以等待中的卡片**不看 `recipients`**、一律交给当前可见的观看者；session 观看者另外能看到自己子树（`tree`）的卡片；window 观看者不做 `contains` 核对；`Result` 如实解开。窗口级宿主是 `body` 下的非模态顶层，带显式豁免，不被模态对话框置为 inert。**R2 补全**：豁免用同一个判据覆盖层级、焦点进入、Tab 遍历与 `containFocus` 四处，宿主有自己的首尾守卫，键盘能 Tab 进批准卡，对话框更新不抢走它的焦点 | brief「do NOT create a second OAuth state machine in main」；`network-egress-approval.ts:49-61`、`:126-141`；`network-egress-wire.ts:20`、`:47`；`app-shell.tsx:202`；`dialog-core.ts:57-77`、`:142`、`:162-165`、`:185-208`、`:223`；`Dialog.tsx:92-97`、`:119-124` |
 | **R5（R1 修订）** 拒绝分态：卡片与失败卡用同一行文本里已有的原因类别；出网通知增加 `detail`（`user-denied` 来自用户拒绝的落定，`non-public` 来自通行证撤回），不另开通道；给模型的说明拆成五句，每句都在注入清单里登记。文案不提档位 | `egress-denial.ts:52-69`；`network-egress-approval.ts:44-48`、`:66-67`、`:207-209`；`network-egress-proxy.ts:398`；`context-injection.ts:635-636`、`:693-694`；tool-network-egress v4 |
 | **R6（订正 brief）** `errorData` 并没有丢弃 `route_usage_stopped`：它走尾标与 JSON `code`，已被 `platformFailureOf` 识别。真正的缺口是 402 状态门与缺少重试。按 brief 仍把前缀中的非网络登记码保留为 `codepuppyFailureCode`，这一项无害且补全了投影 | `allowance-presentation.ts:21`、`:93`；`timeline-model.ts:1167-1174`；`tool-cards.tsx:947` |
 | **R7** 主机名写进前缀的 `\|host` 段，不改 `SessionStructuredError` 的形状；解析严格，不合文法时视为不带 host | `to-session-error.ts:57-60` 已接管块；ADR-047 不新增接管 |
@@ -889,13 +948,14 @@ export function latestReviewTurnOf(messages: readonly unknown[] | undefined): { 
 | **R25（R1 修订）** 原生载体合为一份，加载态由 main 推送；推送点是加载完成、加载失败、Office 结局落定与被拦路径新增四处；Office 结局由宿主页挂的 Promise 经现有读通道告知，不设计时器；提取内容只在退回文字视图时才算；轮询退役 | K2；`preview-pane.tsx:315-325`；`file-viewer-view.tsx:418-420`；`rail-preview-host.ts:192-195`、`:633-666`；`src/office-preview/index.ts:27-34`；`file-viewer-state.ts:220` |
 | **R26（R1 补充）** 交付集合在「本次对话」范围接入本机写成，在「项目全部」范围只列运行产物；时间线回合尾部不再把文档自检截图当交付，改挂本地交付卡 | `local-artifacts.ts` 的成本模型；DESIGN-local-session-artifacts §4.1；`timeline-model.ts:1324`、`:1354-1366`；`tool-card-model.ts:125` |
 | **R27** 每个 run 都拉云清单（不再看本地是否为空）；失败显示为可重试的错误，不显示为空态 | `files-panel.tsx:238`；`#1968`、`#1971` |
-| **R28（R1 修订）** 自动化运行记录以判别联合区分本机会话与云作业。一条规则：路由所指的服务器就是活动服务器；换服务器前先把目标地址交接给下一次路由挂载，因为切活动服务器会卸载整个路由；左栏、新对话、⌘K、通知回到对话一律用主引擎的键，看过自动化会话后自动切回。连接在点击时读、不缓存。云作业结果由自动化面板里的 `CloudJobResultSheet` 显示，交付项在首页右栏的唯一预览里打开 | `codepuppy-cloud-schedules.ts:176-209`；`engine-server.tsx:74-83`、`:106-112`；`reload-place-store.ts:33-59`；`root.tsx:195-199`；`index.tsx:266-269`、`:300-327`、`:465-469`；`automation-panel.tsx:348-361` |
+| **R28（R1 修订）** 自动化运行记录以判别联合区分本机会话与云作业。一条规则：路由所指的服务器就是活动服务器；换服务器前先把目标地址交接给下一次路由挂载，因为切活动服务器会卸载整个路由；连接在点击时读、不缓存。**R2 修订**：会话地址里的键只取自列出或发出这个会话的数据源；左栏与 ⌘K「对话」的数据源绑定 `primaryKey`（只由用户明确选服务器的 `choose` 改），通知按发出它的服务器打开，活动胶囊先在主引擎核实，所以自动化引擎的会话 id 不会进主引擎地址，看自动化会话时左栏仍是用户自己的项目、点一下即回。交接绑定目标服务器，挂载时键不等即丢弃；重载位置只给本页第一次挂载。云作业结果由自动化面板里的 `CloudJobResultSheet` 显示；「打开」由始终挂着的 `Window` 登记，经一次性预览请求投到对应项目的右栏，交付项有就显示 | `codepuppy-cloud-schedules.ts:176-209`；`engine-server.tsx:74-83`、`:106-112`；`reload-place-store.ts:33-59`；`root.tsx:106`、`:131-146`、`:195-199`；`app-shell.tsx:130-158`；`index.tsx:241-264`、`:266-269`、`:289-329`、`:369-373`、`:459-533`、`:465-469`；`file-request.ts:5-20`；`domain-services.ts:16`；`automation-panel.tsx:348-361` |
 
-**审查**：R1 由编排器并行派两个非作者模型族做对抗审查，合并为 10 组后一次吸收；结论登记在下表，逐组落点见文末「R1 吸收表」。
+**审查**：R1 由编排器并行派两个非作者模型族做对抗审查，合并为 10 组后一次吸收；R2 由同两个模型族复核，确认 R1 全部关闭，另提三处契约缺陷，一次吸收后冻结。结论登记在下表，逐组落点见文末「R1 吸收表」「R2 吸收表」。
 
 | 轮/审查版本与范围 | 审计方 | finding 及处置 | 改了什么/验证证据 | 没改的及去向 |
 | --- | --- | --- | --- | --- |
 | R1 / `287fbe9a6e` / 全文 | Codex `gpt-6-astra`（xhigh）；Google Antigravity `gemini-4-carbon`（high）（编排器合并为 G1–G10） | G1 随包第一方 MCP 绑定与 Apps 准备；G2 出网卡的可见观看者、模态层级与拒绝分态；G3 子会话审批身份、重连保子树、`"global"` 桶、条件字段与表单生命周期；G4 换服务器卸载路由、回到主引擎、云作业结果宿主；G5 高保真暂存换手、缓存名、转换作业根、推送与按需提取、大文件内容类型表、OPC 目标存在性；G6 时间线自检截图、「已检查」判据、生图卡、右栏对象、正文链接、导出回执；G7 评论接进输入框、锚点与过期、标签跳回、拆分视图；G8 以缓存组重映射、`refreshOnLoad`、排序后筛选；G9 账本合成能力视图、契约字段名与保留控件、元数据合并与读侧分类、稳定插件键；G10 路径与命名订正 —— 全部吸收 | 见文末「R1 吸收表」；每处引用的接缝都在 `287fbe9a6e` 上逐条读过；docs 索引 / 链接 / NUL 闸通过 | 无未吸收项；owner 2026-12-06 的两项裁决（PPTX 双引擎与 200 页界线、会话级行内评论）与「零 v1 复活」未重开 |
+| R2 / `015131e043` / 全文（复核 R1 吸收） | Codex `gpt-6-astra`；Google Antigravity `gemini-4-carbon`（编排器合并） | R1 的全部 Blocker、Major、Minor 两方均确认关闭。新提三处契约缺陷，全部吸收：①云作业交付项「打开」登记在首页右栏，而首页右栏在会话页不存在（`#1951`）；②只换入口的键、不换数据源，自动化引擎的会话 id 会进主引擎地址；交接不绑服务器，换到别的服务器后仍会跳回（`#1951`）；③豁免只覆盖 `inert` 与 `onFocusIn`，Tab 进不去批准卡，`containFocus` 会抢走焦点（`#1956`） | 见文末「R2 吸收表」；三处接缝在 `015131e043` 上逐条读过；docs 索引 / 链接 / NUL 闸通过 | 无未吸收项；冻结为 `approved` |
 
 **R1 与代码不符之处**（finding 的方向成立，但代码事实与 finding 的写法不同，以下按代码为准）：
 
@@ -921,7 +981,6 @@ export function latestReviewTurnOf(messages: readonly unknown[] | undefined): { 
 | `local-artifacts.ts` 迁入 `features/preview` | 目录归属更清楚 | Layer 迁移票的范围 | 对应 Layer 迁移时 |
 | 识别 shell 写成的交付件 | `#1962` 那份 PPTX 就是 shell 写的，现在不进「本次产出」 | 要么解析任意 shell 命令，要么对工作区做前后差异，都超出 DESIGN-local-session-artifacts §4.1 的范围，需要另行设计 | 真机上 shell 写交付件成为常见形态时 |
 | 对话模式里、路由会话页上开着模态框时，等待中的出网卡也交给窗口级宿主 | 这时停靠区被模态层置为 inert，卡看得见点不动 | 对话模式下会等出网批准的模态框今天没有找到实例（定制中心、设置、自动化都是独立模式）；为未见的情形加分支是投机 | 真机出现「对话里开着对话框、出网卡点不动」时 |
-| 看自动化会话期间，左栏仍按活动服务器（自动化引擎）列项目 | 左栏短暂显示自动化引擎的工作区 | 现状行为；点左栏任一入口即按主引擎的键切回（§4.9），不影响到达 | 有用户反馈左栏在自动化会话里令人困惑时 |
 
 **R1 吸收表**
 
@@ -937,3 +996,11 @@ export function latestReviewTurnOf(messages: readonly unknown[] | undefined): { 
 | G8 切片器以缓存组重映射、排序后筛选 | `#1952` / R22 | §2.2（缓存合并与 `refreshOnLoad`、现成项规则、排序不重算隐藏三行）；§4.14 全节重写（`share_caches`、`rebuild_cache_group`、`sort_key`、`refreshOnLoad`、筛选重算与随行搬）；§4.16「透视重建、切片器与筛选」；§5；§6 | R22 |
 | G9 包能力视图、云表单、安装渠道 | `#1955`、`#1724`、`#1945`、`#1935` / R8–R10 | §2.1（`packageDetail` 只查目录、契约字段名与保留控件、`queries.ts:40`、marketplace 键、整份替换元数据）；§4.5 重写（`InstalledPackageCapabilitiesV1`、账本只读 IPC）；§4.6（去前缀、中文标签、保留 code-review 与 office-report）；§4.7 重写（按键合并、读侧分类、三态 `catalogVersion`、`pluginKey`）；§4.16 相关行；§5；§6 | R8、R9、R10 |
 | G10 路径与命名订正 | — | `allowance-presentation.ts` 改为 `renderer/` 根下（§2.1、§4.3、§4.16）；`identityKey` 指向 `codepuppy-ui/session-workspace/session-workspace-core.ts:71`（§4.15、§4.16）；`cloud-image-card.tsx:241-251`（§2.2、§4.11、§4.16）；输入框指向 `codepuppy-ui/codepuppy-composer.tsx:2106`（§4.15、§4.16）；`onOpenWorkspaceFile` / `openWorkspaceFile` 命名统一（§4.11 首段、R13）；本表 | R13 |
+
+**R2 吸收表**
+
+| 缺陷 | 票 / 裁决 | 改了哪些小节 |
+| --- | --- | --- |
+| 云作业交付项的「打开」登记在首页右栏，在会话页时它不存在；换目录会重置预览 | `#1951` / R28 | §2.1（`ChatMain` 互斥、一次性请求先例）；§4.9（`registerRunArtifactOpener` 由 `Window` 登记，`PreviewRequest` 放宽到 `RunArtifact`，取走的一方补工作区身份，交付项有就显示「打开」）；§4.11 首页不登记打开函数、⌘K 取走后 `preview.open`；§4.16「云作业结果宿主」；§6 |
+| 入口只换键、不换数据源；交接不绑服务器 | `#1951` / R28 | §2.1（左栏、⌘K、通知的数据源是活动服务器；活动来源无服务器；`EngineGate` 直接改活动服务器）；§4.9（不变式、左栏与 ⌘K 数据源绑 `primaryKey`、`choose`、通知带键、活动胶囊先核实、`handOffRoute(serverKey, href)` 挂载时键不等即丢弃、重载位置只用于首次挂载）；§4.16「自动化运行记录与路由」；§5「换服务器的导航」；留档删去「左栏仍按自动化引擎列项目」一行（已由本条解决） |
+| 豁免只覆盖层级与焦点进入：Tab 进不去，`containFocus` 抢焦点 | `#1956` / R4 | §2.1（焦点只在面板内循环）；§4.2（`modalExempt` 一个判据四处用、宿主首尾守卫与 `returnFocusToDialog`、`containFocus` 早返回、卡片退场交还焦点）；§4.16「窗口级宿主位置与层级」 |

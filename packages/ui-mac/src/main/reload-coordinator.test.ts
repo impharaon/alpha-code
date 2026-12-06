@@ -7,7 +7,7 @@ import { join } from "node:path"
 import type { ReloadRequestMessage } from "./codepuppy-sidecar-messages"
 import { watchExplicitSources, writeFactoryConfig, writeUserEngineConfig } from "./engine-explicit-config"
 import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
-import { createReloadCoordinator, ledgerDelta, reloadRequestFromIpc, type LedgerPackage } from "./reload-coordinator"
+import { createReloadCoordinator, ledgerDelta, reloadRequestFromIpc, skillContentReload, type LedgerPackage } from "./reload-coordinator"
 
 function setup() {
   const logs: string[] = []
@@ -323,5 +323,24 @@ describe("reload origin, delta and restart (#1919)", () => {
     const cloud = pkg("package:k", [part("cloud:k", "cloud")])
     expect(ledgerDelta([], [cloud])).toEqual({ items: ["package:k", "cloud:k"], rebuild: true })
     expect(ledgerDelta([cloud], [])).toEqual({ items: ["package:k", "cloud:k"], rebuild: true })
+  })
+
+  test("技能内容重载(#1919 R1):按包自己的作用域重建,条目只取该作用域里这个包图的组件", () => {
+    const graphs = [
+      { packageId: "local:dev", componentIds: ["bundle:dev", "skill:dev-global"] },
+      { packageId: "local:dev", projectPath: "/p", componentIds: ["bundle:dev", "skill:dev-project"] },
+      { packageId: "local:other", componentIds: ["skill:other"] },
+    ]
+    expect(skillContentReload("local:dev", "global", graphs)).toEqual({
+      origin: "skill-content", scope: "global", reason: "relinked package content local:dev",
+      items: [{ id: "local:dev", scope: "global" }, { id: "bundle:dev", scope: "global" }, { id: "skill:dev-global", scope: "global" }],
+    })
+    expect(skillContentReload("local:dev", { project: "/p" }, graphs)).toEqual({
+      origin: "skill-content", scope: { directory: "/p" }, reason: "relinked package content local:dev",
+      items: [{ id: "local:dev", scope: "project" }, { id: "bundle:dev", scope: "project" }, { id: "skill:dev-project", scope: "project" }],
+    })
+    // 账本里读不到这个包图时仍按作用域重建,条目只剩包 ID —— 绝不退回全局。
+    expect(skillContentReload("local:dev", { project: "/q" }, graphs)).toMatchObject({ scope: { directory: "/q" }, items: [{ id: "local:dev", scope: "project" }] })
+    expect(skillContentReload("local:dev", "global", graphs)).not.toHaveProperty("force")
   })
 })

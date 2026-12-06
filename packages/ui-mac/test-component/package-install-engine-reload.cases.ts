@@ -449,6 +449,14 @@ function entryCard(name: string): HTMLElement {
   return card!
 }
 
+/** package:supabase 的包 ID 与它在全局包图里的组件 ID(内容重载的条目)。 */
+function supabaseReloadItems(): Array<{ id: string; scope: "global" }> {
+  const state = readPackageLedgerStateV1(globalRoot)
+  if (!state.ok) throw Error(state.reason)
+  const graph = state.packageGraphs.find((entry) => entry.packageId === "package:supabase" && !entry.effect)!
+  return [graph.packageId, graph.root.componentId, ...graph.children.map((node) => node.componentId)].map((id) => ({ id, scope: "global" as const }))
+}
+
 function ledgerPackageIds(): string[] {
   const state = readPackageLedgerStateV1(globalRoot)
   return state.ok ? state.packageGraphs.map((graph) => graph.packageId).sort() : ["<unreadable>"]
@@ -550,12 +558,19 @@ test("④ `#1529` AC3:ext 报告重载失败 ⇒ 已安装列表如实「待重�
   clearToasts()
   await installBundleThroughUi(BUNDLE_PENDING_NAME)
   expect(reloadRequests.length).toBe(reloadsBefore)
-  // A skill-bearing package retains its non-force reload and truthful failure surface.
+  // DESIGN-v033-core-reliability §4.4 (#1919 R1): a newly installed skill-bearing package hot-loads its skills; the install posts no reload.
   click(q('[data-package-card="package:supabase"] .codepuppy-ext-add'))
-  await waitFor(() => expect(ledgerPackageIds()).toContain("package:supabase"))
+  await waitFor(() => expect(desktopResults.get("package:supabase")).toMatchObject({ ok: true }))
+  expect(ledgerPackageIds()).toContain("package:supabase")
+  // Activation and any content reload are published one event turn after the install returns (plan r3 AC-14, design §4.2).
+  await new Promise((resolve) => setImmediate(resolve))
+  await flush()
+  expect(reloadRequests.length).toBe(reloadsBefore)
+  expect(await call("ext-set-package-state", { packageId: "package:supabase", state: "enabled" })).toMatchObject({ ok: true })
+  // A skill content change (a linked package reinstalled as is) posts the same non-force reload for the package's components; its failure surface follows.
+  expect(await call("ext-reload-request", { origin: "skill-content", scope: "global", items: supabaseReloadItems(), reason: "skill content changed (fixture)" })).toMatchObject({ ok: true })
   await waitFor(() => expect(reloadRequests.length).toBe(reloadsBefore + 1))
   expect(reloadRequests.at(-1)).not.toHaveProperty("force", true)
-  expect(await call("ext-set-package-state", { packageId: "package:supabase", state: "enabled" })).toMatchObject({ ok: true })
   // 引擎(ext 调度器)对**所有在途**的重载报失败 —— 它们都覆盖当前目录。
   for (const request of reloadRequests)
     codepuppySidecar.receive(
@@ -769,13 +784,16 @@ test("busy package switch converges in place: no reload request, no Location rel
   }
 })
 
- test("package reload requests address graph component identities", async () => {
-  const requests: Array<{ items?: Array<{ id: string }> }> = []
-  const detach = codepuppySidecar.attach((message) => { requests.push(message as { items?: Array<{ id: string }> }) })
+// DESIGN-v033-core-reliability §4.4 (#1919 R1): reinstalling an unchanged catalog package leaves its manifest and the ledger as they were —
+// there is nothing for the engine to reread, so no reload is posted (only a linked package's unchanged reinstall is a content change).
+test("reinstalling an unchanged catalog package posts no reload", async () => {
+  const requests: unknown[] = []
+  const detach = codepuppySidecar.attach((message) => { requests.push(message) })
   try {
     expect(await call("ext-install-package", "package:supabase")).toMatchObject({ ok: true })
-    // Activation and its reload are published one event turn after the install returns (plan r3 AC-14, design §4.2).
-    await waitFor(() => expect(requests.at(-1)?.items?.map((item) => item.id)).toEqual(expect.arrayContaining((() => { const state = readPackageLedgerStateV1(globalRoot); if (!state.ok) throw Error(state.reason); const graph = state.packageGraphs.find(graph => graph.packageId === "package:supabase")!; return [graph.packageId, graph.root.componentId, ...graph.children.map(node => node.componentId)] })())))
+    await new Promise((resolve) => setImmediate(resolve))
+    await flush()
+    expect(requests).toEqual([])
   } finally { detach("test end") }
 })
 

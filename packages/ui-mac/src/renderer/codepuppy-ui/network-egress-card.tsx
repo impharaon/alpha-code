@@ -9,6 +9,9 @@ import { RiskTag } from "./RiskTag"
 import { t } from "../i18n"
 import "./permission-dialog.css"
 
+/** 已绑上本机会话观看者的停靠区个数。窗口级宿主只在一个都没有时列,同一时刻一张请求只有一处列它。 */
+const [boundSessionViewers, setBoundSessionViewers] = createSignal(0)
+
 /**
  * 对话停靠区的出网卡(DESIGN-v033-plugins-preview-office §4.2):只在看得见(对话模式、本会话是路由会话)时以 session 观看者列出,
  * tree = 本会话及其子助手;`display: none` 的停靠区不登记为观看者。其它时候窗口级宿主列。
@@ -40,16 +43,25 @@ export function SessionNetworkEgressCards(props: {
     undefined,
     { equals: (a, b) => JSON.stringify(a) === JSON.stringify(b) },
   )
+  // 真的绑上本机会话才算这个停靠区在列:自动化引擎上的会话、SSH 会话、已经不在的会话都绑不上,请求仍由窗口级宿主列。
+  const bound = createMemo(() => viewer() !== undefined)
+  createEffect(() => {
+    if (!bound()) return
+    setBoundSessionViewers((count) => count + 1)
+    onCleanup(() => setBoundSessionViewers((count) => count - 1))
+  })
   return <Show when={viewer()} keyed>{(bound) => <NetworkEgressCards viewer={bound} api={window.api.networkEgress} />}</Show>
 }
 
 /**
- * 窗口级出网宿主(§4.2):不在「对话模式下的路由会话」时(含首页、定制中心、自动化、设置)以 window 观看者列出。
+ * 窗口级出网宿主(§4.2):没有停靠区绑上本机会话观看者时(首页、定制中心、自动化、设置,以及自动化引擎 / SSH / 已不在的会话)
+ * 以 window 观看者列出。`active` 只给测试覆盖;缺省即这条规则。
  * body 下的顶层非模态 Portal,带豁免标记:安装确认框开着时批准卡照样看得见、点得动、Tab 得进;首尾守卫把焦点交回对话框。
  */
-export function WindowNetworkEgressHost(props: { api: NetworkEgressApi; active: () => boolean }) {
+export function WindowNetworkEgressHost(props: { api: NetworkEgressApi; active?: () => boolean }) {
+  const active = () => (props.active ? props.active() : boundSessionViewers() === 0)
   return (
-    <Show when={props.active()}>
+    <Show when={active()}>
       <Portal>
         <WindowNetworkEgressLayer api={props.api} />
       </Portal>

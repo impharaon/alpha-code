@@ -251,9 +251,9 @@ export function AppShell(props: AppShellProps) {
         }}
       />
       <CommandPalette open={paletteOpen()} onOpenChange={setPaletteOpen} sources={sources()} />
-      {/* 出网批准(DESIGN-v033-plugins-preview-office §4.2):对话模式下的路由会话由它的停靠区列,其它时候(含首页)由窗口级宿主列;同一时刻只有一处。 */}
+      {/* 出网批准(DESIGN-v033-plugins-preview-office §4.2):停靠区绑上本机会话观看者时由它列,其它时候(含首页、自动化引擎上的会话)由窗口级宿主列;同一时刻只有一处。 */}
       <Show when={window.api?.networkEgress}>
-        {(api) => <WindowNetworkEgressHost api={api()} active={() => !sessionCrumb()} />}
+        {(api) => <WindowNetworkEgressHost api={api()} />}
       </Show>
     </>
   )

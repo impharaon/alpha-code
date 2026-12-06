@@ -1,15 +1,15 @@
 ---
 id: DESIGN-v033-shell-layout-a11y
 title: 0.3.3 外壳流式布局、几何、阅读位置与无障碍（Wave 3）技术设计
-summary: Wave 3 的跨层契约草案：根文档复位；定制中心与自动化页去掉 Portal 与 fixed，回到外壳主区的文档流，并由前端门禁新增两条规则防止复发；已安装列表与 ⌘K 统一按扩展包投影，不再显示包哈希，选中即进入该包管理页；右栏宽度统一记一份，预览可适合宽度与缩放；终端、侧栏、输入框工具条、卡片路径与时间输入的几何修正；离开对话时冻结时间线引擎窗口，阅读位置不丢；账户菜单与设置同源；命令面板按最佳匹配排组并把焦点交给输入框；开关可访问名、自动化行键盘可开、文档语言随界面；后台活动区分主动取消与失败、按次计时、弹层不越界、显示来源；首次引导「继续」打开模型选择；基准、更新日志与历史工具名三处收尾。
+summary: 冻结 Wave 3 的跨层契约：根文档复位；定制中心与自动化页去掉 Portal 与 fixed，回到外壳主区的文档流，并由前端门禁新增两条规则防止复发；已安装列表与 ⌘K 统一按扩展包投影，不再显示包哈希，选中即进入该包管理页；右栏宽度统一记一份，预览可适合宽度与缩放；终端、侧栏、输入框工具条、卡片路径与时间输入的几何修正；离开对话时冻结时间线引擎窗口，阅读位置不丢；账户菜单与设置同源；命令面板按最佳匹配排组并把焦点交给输入框；开关可访问名、自动化行键盘可开、文档语言随界面；后台活动区分主动取消与失败、按次计时、弹层不越界、显示来源；首次引导「继续」打开模型选择；基准、更新日志与历史工具名三处收尾。
 kind: tech-design
-status: draft
+status: approved
 spec: SPEC-desktop-ux-standardization
 spec_version: 1
 review:
-  rounds: 1
-  reviewed_sha: "9632bb55c6"
-  verdict: "R1 双模型对抗审查(Codex gpt-6-astra xhigh、Google Antigravity gemini-4-carbon high)合计 4 Blocker / 13 Major / 7 Minor,合并为 G1–G10 一次吸收(§10 R1 吸收表);待 R2 确认后冻结"
+  rounds: 2
+  reviewed_sha: "2029312e48"
+  verdict: "approved — R1 双模型对抗审查(Codex gpt-6-astra xhigh、Google Antigravity gemini-4-carbon high)4 Blocker / 13 Major / 7 Minor 合并为 G1–G10 一次吸收;R2 双模型确认:Gemini RECOMMEND MERGE,Codex 确认 R1 全部关闭并提 3 处细化(PPTX 缩放时序、PDF 手动缩放与阅读位置、账户页账本与用量随账号),连同 G4 一行澄清一并吸收(§10 R2 吸收表)"
 owners: [owner]
 last_reviewed: 2026-12-06
 ---
@@ -18,7 +18,7 @@ last_reviewed: 2026-12-06
 
 本文只记决定：跨 `packages/ui-mac`（main、preload、renderer、`office-preview`、`benchmarks/`）与 `scripts/` 的契约、落点、失败语义及送审前裁决。改哪些文件、先后顺序和具体用例，由实现会话按 `delivery-spec` §1 选定的执行计划决定。§3、§7 已退役，编号不复用。下文 `file:line` 均在本 worktree 的 `4f8b08fdb0` 上读过；Wave 0-A1、0-A2、0-B 已在这个提交里，Wave 1 / Wave 2 只有冻结的设计、尚未合入代码（§8 的开工依赖）。路径省略 `packages/ui-mac/src/` 前缀时写作 `main/…`、`renderer/…`、`shared/…`、`preload/…`；renderer 内的短路径相对 `renderer/`。
 
-`status: draft`：送 R1 双模型对抗审查（Codex + Google Antigravity），吸收后再冻结。
+`status: approved`：经 R1、R2 两轮双模型对抗审查（Codex + Google Antigravity）吸收后冻结，审查记录见 §10。
 
 ## 1. 基线
 
@@ -154,7 +154,7 @@ last_reviewed: 2026-12-06
 
 ### 2.7 停止条件（尚未实测，影响有界）
 
-- **S1 PDF 的适合宽度与缩放机制**：Electron 42.3.3 内置 PDF 阅读器是否认 `#view=FitH`（并在视图改宽后保持适合宽度），以及 `webContents.setZoomFactor` 是否驱动文档缩放。实现第一步用一份多页 PDF 在 833px 打开、拖到 384px，分别量这两条。结论只影响 §4.6 PDF 一行的实现方式，不改契约。`setZoomFactor` 不成立时按 §4.6 重新装载（带版本参数、真实保存与恢复阅读位置）；阅读位置也恢复不了，PDF 只给「适合宽度」（R1 G5）。
+- **S1 PDF 的适合宽度与缩放机制**：Electron 42.3.3 内置 PDF 阅读器是否认 `#view=FitH`（并在视图改宽后保持适合宽度），以及 `webContents.setZoomFactor` 是否驱动文档缩放。实现第一步用一份多页 PDF 在 833px 打开、拖到 384px，分别量这两条。结论只影响 §4.6 PDF 一行的实现方式，不改契约（适合宽度、手动缩放、阅读位置三项都要）。`setZoomFactor` 不成立时按 §4.6 重新装载（带版本参数、读出并精确恢复阅读位置）；阅读位置也读不出或复位不了，停下回到本设计修订，换能保持位置的渲染方式，不去掉手动缩放（R2 #2）。
 - **S2 R19 的卡片身份**：§2.3 从代码推出 R19 是生图卡的直出图片。若用 QA 样例复现时发现是别的卡片，同一条尺寸规则落到那张卡片上即可，不改 §4.6。
 - **S3 #1970 修复后的残余偏移**：Chromium 对 `display: none` 子树里的滚动容器会在重新显示时恢复滚动位置（QA 的旧历史对照为零偏移即此）。§4.11 修复后若仍有偏移，在模式切换时补「离开记锚、回来按锚复位」，复用 `findAnchor` / `anchorDelta`，只回改 §4.11。
 - **S4 输入框「更多」的断点**：数值由实测整条工具条的固有宽度得出（§4.9），写进 CSS 一处，不作为选项。
@@ -249,10 +249,14 @@ last_reviewed: 2026-12-06
   - 默认 `fit-width`；缩放状态属于这次打开的预览（预览 store 的当前描述符），不持久化，不进历史。
   - **工具条挂在载体组件里（R1 G5）**：缩放条放进 Wave 2 新建的唯一原生载体组件 `features/preview/native-document.tsx`（Wave 2 设计 §4.11；`4f8b08fdb0` 上还不存在），会话右栏与首页右栏（`codepuppy-ui/home-right-panel.tsx`）经它拥有同一条，首页不另写。内容：「适合宽度」切换、「−」「+」（按 `ZOOM_STEPS` 走）、当前值（`fit-width` 显示「适合宽度」，否则百分比）；「原始大小」= 100%。用设计系统的 `IconButton` / `SegmentedControl`，不新增组件。
   - **百分比模式先停自动适配（R1 G5）**：页面缩放会缩小 CSS 视口，宿主页的自适配会把它抵消（PPTX 查看器在 `ResizeObserver` 里重算 `fitScale`，`@file-viewer/pptx` `dist/viewer.js:859-897`）；DOCX 若用 `transform: scale()` 还会留下未缩放的盒宽。宿主页没有 preload，模式由 main 经 `executeJavaScript` 调宿主页挂在 `window` 上的 `__codepuppyOfficeZoom(zoom)`（与 Wave 2 的 `__codepuppyOfficeSettled` 同一条通道）；main 先校验 `RailPreviewZoom` 形状，只把 `JSON.stringify` 后的合法值拼进去。
-    - pptx：`fit-width` 沿用 `fitMode: "contain"`（`office-preview/index.ts:70-72`）；百分比调查看器自己的 `setZoom(value)`（`viewer.js:246-249` 按当前 `fitScale` 换算），宿主在自己的 `ResizeObserver` 里对同一个值再调一次，有效比例不随栏宽漂移。不改查看器内部选项。
+    - pptx：`fit-width` 沿用 `fitMode: "contain"`（`office-preview/index.ts:70-72`）；百分比调查看器自己的 `setZoom(value)`（`viewer.js:246-249` 按**当时的** `fitScale` 换算）。栏宽变化时查看器自己的 `ResizeObserver` 只排一帧（`viewer.js:863-877` 的 `requestAnimationFrame`），`fitScale` 要到那一帧的 `resize()`（`:894`）才更新；宿主若在自己的 `ResizeObserver` 回调里同步再调 `setZoom`，用的是旧 `fitScale`（例如 0.5 → 0.25 时，选中的 100% 停在 50%）。所以宿主在回调里排两帧（`requestAnimationFrame` 套一层 `requestAnimationFrame`），在查看器那一帧的 `resize()` 跑完之后再对同一个值调 `setZoom(value)`；多次连续改宽只保留最后一次。判据：栏宽从 833 拖到 384，再拖回 833，`viewer.currentZoomPercent` 始终等于所选值（±1）。不改查看器内部选项（R2 #1）。
     - docx：`fit-width` 时页面按容器宽度用 CSS `zoom` 缩到 `min(1, 可用宽 / 页宽)`（`zoom` 参与布局，不留未缩放的盒宽），随 `ResizeObserver` 重算；百分比时宿主把这层 `zoom` 置 1，由 main `webContents.setZoomFactor(value / 100)`。
     - html、xlsx：`fit-width` 时缩放因子为 1（xlsx 画布不缩放）；百分比走 `setZoomFactor`。
-  - **pdf（R1 G5）**：`loadRailPreview` 与 Wave 2 的 `stageRailPreview` 两处装载地址都用 `#toolbar=0&view=FitH`，改宽后保持适合宽度。手动缩放先按 S1 实测 `setZoomFactor`：它能驱动文档缩放，就与 html 同路，阅读位置由 Chromium 保留。必须重新装载时：同一地址只改片段会被插件忽略，所以地址加一个递增的版本查询参数；而且必须真实保存与恢复阅读位置（重载前取当前页与页内偏移，装载后按 `#page=` 与偏移复位）。**回到第 1 页不是可接受的回退**；两条都做不到，PDF 只给「适合宽度」，不出百分比按钮，S1 结论写回本节。
+  - **pdf（R1 G5、R2 #2）**：`#1926` 的三项契约对 PDF 一项不降：适合宽度、手动缩放、阅读位置保持。
+    - 适合宽度：`loadRailPreview` 与 Wave 2 的 `stageRailPreview` 两处装载地址都用 `#toolbar=0&view=FitH`，改宽后保持适合宽度。
+    - 手动缩放先按 S1 实测 `setZoomFactor`：它能驱动文档缩放，就与 html 同路，不重新装载，滚动位置由 Chromium 原生保留。
+    - 必须重新装载时：同一地址只改片段会被插件忽略，所以地址加一个递增的版本查询参数；并且必须读出并精确恢复阅读位置（重载前取当前页与页内滚动偏移，装载后按 `#page=` 与偏移复位）。
+    - 内置阅读器既不随 `setZoomFactor` 缩放、又读不出或复位不了阅读位置：这是 S1 的停止条件。停下回到本设计修订，改用能报告并恢复位置的渲染方式（内置阅读器的脚本接口，或在隔离视图里用 PDFium 画布渲染），三项契约照旧。**不得去掉手动缩放按钮，不得回到第 1 页。** S1 结论写回本节。
   - 预览 host 没有在打开的视图时，`setZoom` 返回 `{ ok: false }`，工具条恢复为当前视图的值。
 - **时间线图片**（R19）：`cards.css` 给直出图片与渲染器图片同一条规则：`.a-ig-pic > img, .a-ig-pic .a-wb-image img { width: 100%; height: 100%; object-fit: contain }`。点图进预览已有（`.a-ig-pic` 的点击，Wave 2 §4.11 把「查看大图」并进预览），不改。
 - 不在本票：浅色外壳下 PDF 阅读器下方的深灰底（留档）。
@@ -332,8 +336,10 @@ last_reviewed: 2026-12-06
 ### 4.13 账户菜单与设置同源（`#1934`）
 
 - **一份取值（R1 G3）**：
-  - `AccountUsagePage` 的摘要改读 `accountSummary()`，进页面时 `refreshAccountSummary()`；`services/account.ts` 的 `summary` 只剩 `readAccountSummary` 一个调用点。账本与七日用量不在共享现值里，照旧各取。
-  - 登出与换号（`AuthState.identityEpoch` 或 `status` 变化）时 `clearAccountSummary()`。由 `account-summary.ts` 自己订阅 `subscribeAuthState`（`auth-recovery.ts:292`），与它已有的窗口焦点监听同处，不挂在某个组件上；文件头 `:7` 的过时说法一并改掉。
+  - 账号身份只有一个写法：`account-summary.ts` 导出 `accountIdentityKey(state: AuthState | undefined): string | undefined`，已登录时为 `${identityEpoch ?? ""}\u0000${account?.email ?? ""}`，否则 `undefined`（与输入框模型链按 `identityEpoch` 判换号同一口径，`codepuppy-composer.tsx:1264-1266`）。
+  - `AccountUsagePage` 的摘要改读 `accountSummary()`，进页面时 `refreshAccountSummary()`；`services/account.ts` 的 `summary` 只剩 `readAccountSummary` 一个调用点。
+  - 登出与换号（`accountIdentityKey` 变化）时 `clearAccountSummary()`。由 `account-summary.ts` 自己订阅 `subscribeAuthState`（`auth-recovery.ts:292`），与它已有的窗口焦点监听同处，不挂在某个组件上；文件头 `:7` 的过时说法一并改掉。
+  - **账本与七日用量随账号（R2 #3）**：`AccountUsagePage.tsx:43-44` 的两个资源今天没有任何账号依赖，未登录时的结果与 A 账号的数据换号后会留在页上。改为以 `accountIdentityKey(auth())` 为资源的来源：键为 `undefined`（未登录、尚未读到登录态）时不取，并 `mutate(undefined)` 清掉已显示的值；键变化时先 `mutate(undefined)` 再取；取值回来时只在发出时的键仍等于当前键时采纳，否则丢弃（与 `readAccountSummary` 的代号规则同一不变量）。这两份数据不进共享现值。
   - 打开订阅或充值页（`accountIdentity.openRecharge`、「查看套餐」）之前 `markAccountSummaryStale()`，付款回来下一次回到窗口一定重取。
 - **菜单**：`RailAccountMenu` 的登录态初值为 `undefined`（尚未读到）；`DropdownMenu` 增加可选 `onOpenChange?: (open: boolean) => void`，菜单打开时 `refreshAccountSummary()`。条目由纯函数 `accountMenuEntries(auth: AuthState | undefined, summary: AccountSummary | null, actions)` 给出（便于单测）：
 
@@ -385,8 +391,8 @@ last_reviewed: 2026-12-06
 
 - **R1 G4 订正**：清理在已有包账本或清理标记时直接返回（`layout-cleanup.ts:24-25`），也拿不到当前版本；在清理里补日志既覆盖不全，又写不出版本比较。改为：
   - `layout-cleanup.ts` 不再删 `opencode.updater`（从 `:83-96` 的旧文件清单里拿掉这一项）。
-  - `main/updater.ts` 的 `persistence.get()`（`:128-135`）先读当代记录（`settings.json` 的 `updater.ready`）；没有时读根目录旧文件 `join(app.getPath("userData"), "opencode.updater")` 里同一个键 `ready` 的 `version`。读不出或形状不对就当没有。`persistence.clear()` 同时删两处（旧文件 `rmSync(…, { force: true })`）。
-  - 判定与日志全部沿用 `updater.start()` 里的恢复控制器（`updater-controller.ts:153-163`）：`isNewer` 比较，`logger.log("updater restore decision", { version, currentVersion, decision })`。不新于当前版本 → `clear-not-newer`，两处都删；新于当前版本 → 照常恢复，之后由现有 `set` 写进当代位置（旧格式只读不写）。
+  - `main/updater.ts` 的 `persistence.get()`（`:128-135`）先读当代记录（`settings.json` 的 `updater.ready`）。没有时读根目录旧文件 `join(app.getPath("userData"), "opencode.updater")` 里同一个键 `ready` 的 `version`：形状对就先用现有的 `store.set(key, { version })` 写进当代位置，紧接着 `rmSync(旧文件, { force: true })`，再返回这条记录；读不出或形状不对也删旧文件，返回 `undefined`。当代记录在、而旧文件还在（上次在两步之间中断）时，顺手删旧文件。`persistence.clear()` 只管当代位置。
+  - 判定与日志全部沿用 `updater.start()` 里的恢复控制器（`updater-controller.ts:153-163`）：`isNewer` 比较，`logger.log("updater restore decision", { version, currentVersion, decision })`。三个分支都不再见到旧文件：`clear-not-newer` 由现有 `clear()` 删当代记录；`restore-ready`（新于当前版本、恢复成就绪）与 `keep-disabled` 保留当代记录。旧格式只读，不回写（R2 G4 澄清：`restore-ready` 分支旧文件同样已删）。
 - 不变量：旧物理存储与当代格式各有一条同形的恢复决策日志；新旧判定只有更新器一份。
 
 ### 4.20 历史工具卡的旧名显示（`#1669` 子观察）
@@ -432,12 +438,12 @@ last_reviewed: 2026-12-06
 
 - **本地存储键**：右栏宽度新键 `codepuppy-session-rail-width-v2`（单值）、左栏宽度 `codepuppy.sidebar.width`（只存最后一次提交的值，各窗口运行时各自一份）、项目收起集合（新键）。读不出、不合法一律回默认，不抛到界面。旧的分面板宽度键与「展开集合」键不读、不迁移、不删除（原则 6）。
 - **已安装投影**：包图读不出（`ok: false`）时左栏显示「读不到已安装列表」、⌘K 不列扩展，不退回账本记录（否则哈希回来）。账本读失败沿用现状。
-- **预览缩放**：`setZoom` 对已关闭或不存在的预览返回 `{ ok: false }`；宿主页还没挂上 `__codepuppyOfficeZoom`（仍在渲染）时也返回 `{ ok: false }`，工具条留在原值。PDF 走重新装载时，装载失败沿用现有失败呈现（Wave 2 §4.11 的加载态推送），阅读位置取不到就不重新装载。缩放不持久化。
+- **预览缩放**：`setZoom` 对已关闭或不存在的预览返回 `{ ok: false }`；宿主页还没挂上 `__codepuppyOfficeZoom`（仍在渲染）时也返回 `{ ok: false }`，工具条留在原值。PDF 走重新装载时，装载失败沿用现有失败呈现（Wave 2 §4.11 的加载态推送）；某次取不到阅读位置时，这一次缩放不执行、`setZoom` 返回 `{ ok: false }`，工具条留在原值（不跳回第 1 页）。缩放不持久化。
 - **自动化广播**：`broadcast` 只给存活窗口发；`rearmAutomations` 抛错的路径沿用现状，不额外重试。
 - **输入框通道**：没有目标相同的输入框登记时请求挂起；离开对话模式即丢弃。不设超时。
-- **账户现值**：登出、换号时清空；清空之后仍在途的取值不写回（`account-summary.ts` 既有的代号）。
+- **账户现值**：登出、换号时清空；清空之后仍在途的取值不写回（`account-summary.ts` 既有的代号）。账户页的账本与七日用量按同一个 `accountIdentityKey` 清空、重取，旧键的回复丢弃。
 - **下载计次**：`attempt` 只在进程内递增，不持久化；重启后从 1 开始，与上一进程的条目 id 不同（上一进程的条目已随进程消失）。
-- **旧更新记录**：旧文件读不出或形状不对就当没有；删除失败不影响启动（`force: true`）。清理本身的「失败继续」语义（`layout-cleanup.ts:26-32` 的 `attempt`）不变。
+- **旧更新记录**：旧文件读不出或形状不对就当没有，同样删除；删除失败不影响启动（`force: true`），下次读取再删。清理本身的「失败继续」语义（`layout-cleanup.ts:26-32` 的 `attempt`）不变。
 - **基准**：子进程被杀（无结果文件）时，父进程把该轮记为 `failedPhase: "unknown"`。
 
 ## 6. 架构落点
@@ -534,16 +540,17 @@ last_reviewed: 2026-12-06
 | **R23** 引导「继续」打开模型选择；`#1947` 因为要登记输入框通道而进 W3-A | #1947 预期；§8 文件不相交 |
 | **R24** `#1948` 因为与页面流改同一个 `automation-panel.tsx` 而进 W3-A；派发书示例把它列在 B，示例让位于「零重叠」这条硬约束 | §8 |
 | **R25** 基准就绪判据用时间线自己的属性；部分结果保留 | #1939 预期「保留已经量到的结果；测试退出失败可独立定位」 |
-| **R26（R1 改写）** 旧更新记录不在清理时删，交给更新器：读得出就按 `isNewer` 判、写同形决策日志，判定后删除；旧格式只读不写 | #1559 评论；`layout-cleanup.ts:24-25`；`updater-controller.ts:153-163`；R1 G4 |
+| **R26（R1 改写、R2 澄清）** 旧更新记录不在清理时删，交给更新器：读出后移进当代位置并删除旧文件，再由恢复控制器按 `isNewer` 判、写同形决策日志；三个分支（清掉、恢复成就绪、更新停用时保留）都不留旧文件；旧格式只读不写 | #1559 评论；`layout-cleanup.ts:24-25`；`updater-controller.ts:153-163`；R1 G4 |
 | **R27** 历史工具名只做显示别名，表封闭两条 | W07.3（`historical-tool-names-three.csv`）；ADR-041 决策 4 |
 | **R28** 开发者详情的 technical-id 不改写；W07.3 里「开发者详情可见旧前缀」这一半不在本设计闭合 | ADR-041 决策 4（快照不可覆盖）；该面是排障面 |
 | **R29（订正派发书）** `dialog-core.ts` 的 `MODAL_EXEMPT_ATTR` 在 `4f8b08fdb0` 上不存在，由 Wave 1 §4.2 引入；本设计不改 `dialog-core.ts`。页面去掉 Portal 后仍在 `#root` 内，与 Wave 1 在 `body` 下的非模态宿主互不影响 | `grep MODAL_EXEMPT_ATTR` 为空；DESIGN-v033-plugins-preview-office R4 |
 
-**审查**：R1 已由编排器并行派两个非作者模型族做对抗审查，合并为 G1–G10 一次吸收（下表与「R1 吸收表」）。R2 由编排器做针对性的确认审查，之后冻结；`status` 保持 `draft`。
+**审查**：R1 由编排器并行派两个非作者模型族做对抗审查，合并为 G1–G10 一次吸收（「R1 吸收表」）。R2 由同两族做确认审查：R1 全部关闭，Codex 另提 3 处细化，连同 Gemini 的一行澄清一次吸收（「R2 吸收表」），随后冻结为 `approved`。
 
 | 轮/审查版本与范围 | 审计方 | finding 及处置 | 改了什么/验证证据 | 没改的及去向 |
 | --- | --- | --- | --- | --- |
 | R1 @ `9632bb55c6`，全文 | Codex `gpt-6-astra` / xhigh：8 Major、4 Minor；Google Antigravity `gemini-4-carbon` / high：4 Blocker、5 Major、3 Minor。编排器合并去重为 G1–G10 | 全部采纳；G1、G5、G6、G8、G10 五组按事实订正后采纳（见吸收表「订正」列） | §2.2–§2.6 订正与补行；§4.1–§4.3、§4.6、§4.8–§4.10、§4.12–§4.15、§4.17、§4.19–§4.21、§5、§6、§8、R16、R26；文档检查（索引、NUL、相对链接）通过 | 无；S1（PDF 缩放机制）仍在实现第一步实测，结论写回 §4.6 |
+| R2 @ `2029312e48`，R1 改动面 | Google Antigravity `gemini-4-carbon`：`RECOMMEND: MERGE`，R1 的 Blocker、Major、Minor 全部关闭，另提 G4 一行澄清；Codex `gpt-6-astra`：R1 全部关闭，新写入的 R1 文本里 3 处 Major 细化 | 4 项全部采纳 | §4.6 PPTX 缩放时序与 PDF 三项契约、§2.7 S1、§4.13 账本与用量随账号、§4.19 旧文件在三个分支都删、§5、R26、R1 吸收表 G5 行；冻结 `approved`，重生 `docs/README.md`；文档检查（索引、NUL、相对链接）通过 | 无 |
 
 **R1 吸收表**
 
@@ -553,12 +560,21 @@ last_reviewed: 2026-12-06
 | G2 命令面板焦点与引导 | 受控对话框没有触发器，关闭后焦点落到 `BODY`；异步打开会话时旧输入框会先吃掉焦点请求；引导「继续」在没有工作区时静默无响应 | §2.4 订正；§4.12：记 opener 并在 `onCloseAutoFocus` 还焦点，`claimsFocus` 的结果除外；通道请求绑定目标会话；`ModelChip` 登记回调与点击合成一个函数（含 `onNeedWorkspace`）；`renderer/index.tsx` 进 §4.21 与 W3-A | — |
 | G3 账户同源 | 设置页绕过共享现值；登出不清空；付款回来不重取；未登录出三张错误卡；无会员没有「查看套餐」；额度表标题重复 | §2.4 订正；§4.13：设置页读 `accountSummary()`，`account-summary.ts` 订阅 `subscribeAuthState` 清空，打开付款页前 `markAccountSummaryStale()`，一张登录引导卡，「查看套餐」，脚注「剩余 N 额度」；三个文件进 §4.21 与 W3-B | — |
 | G4 旧更新记录 | 清理在已初始化的目录里不跑、也拿不到当前版本，在清理里补日志覆盖不全且无法比较版本 | §2.6 订正；§4.19 重写：清理不再删旧文件，更新器 `persistence.get/clear` 兼读兼删旧文件，判定与日志沿用恢复控制器；`updater.ts` 进 W3-B；R26 改写 | — |
-| G5 预览缩放 | 页面缩放会被宿主页的自适配抵消（PPTX `fitScale`、DOCX `transform`）；PDF 只改了一处装载；重新装载会回到第 1 页；工具条位置没定，首页右栏会漏 | §4.6：百分比先停自动适配（PPTX `setZoom`、DOCX CSS `zoom` 置 1 + `setZoomFactor`），宿主页经 `__codepuppyOfficeZoom` 收模式；PDF 两处装载都 `#view=FitH`，重载须带版本参数并真实恢复阅读位置，做不到就只给「适合宽度」；工具条挂在 `native-document.tsx`；两个文件进 W3-A | `native-document.tsx` 在 `4f8b08fdb0` 上不存在，是 Wave 2 新建的文件；本批开工依赖 Wave 2 合入（§8 已写） |
+| G5 预览缩放 | 页面缩放会被宿主页的自适配抵消（PPTX `fitScale`、DOCX `transform`）；PDF 只改了一处装载；重新装载会回到第 1 页；工具条位置没定，首页右栏会漏 | §4.6：百分比先停自动适配（PPTX `setZoom`、DOCX CSS `zoom` 置 1 + `setZoomFactor`），宿主页经 `__codepuppyOfficeZoom` 收模式；PDF 两处装载都 `#view=FitH`，重载须带版本参数并真实恢复阅读位置（R2 #2 收紧：不得去掉手动缩放，做不到即 S1 停止条件）；工具条挂在 `native-document.tsx`；两个文件进 W3-A | `native-document.tsx` 在 `4f8b08fdb0` 上不存在，是 Wave 2 新建的文件；本批开工依赖 Wave 2 合入（§8 已写） |
 | G6 输入框「更多」 | 「更多」绕过无沙盒确认，也丢了禁用原因与自定义助手名；模型标签可被压成 0；弹层在窄窗口越界 | §4.9 重写：确认 `Dialog` 上提到 `CodePuppyComposer` 共用，选项走 `pickPerm` 并带禁用原因；模型标签 `min-width: 84px`；输入框与活动弹层 `max-width: calc(100vw - 24px)` | 原稿的「窗口最小 420×520」引的是恢复窗口；主窗口不设最小宽度。§2.3、§4.9、§4.17 已改 |
 | G7 门禁精度与 Esc | `page-root-position` 把带 `.a-ui` 的规则也当页面根；选择器列表没切开；自动化页的全局 Esc 会被 ⌘K 与抽屉的 Esc 连带触发 | §4.2：页面根标记限三种，按深度 0 逗号切开，补一个不报的例子；Esc 监听先判 `defaultPrevented` 与在场对话框 | — |
 | G8 左栏几何 | 非受控拖拽与 `aria-valuemax` 缺失；有效宽度在内联变量与 CSS 覆盖两处写；整行标题做按钮会把菜单按钮嵌进去；宽度应按窗口 | §4.2、§4.8：受控 `useDragWidth`，`onMove` 实时、`onCommit` 落盘；有效宽度只在 `AppShell` 写一处；只有标题区是按钮，菜单为兄弟；宽度每个窗口一份 signal，存储只作初值 | 产品窗口没有跨重启稳定的身份（`windows.ts:178`），所以不造窗口键，按「运行时各窗口一份、存储存最后一次提交」落地 |
 | G9 自动化行与旧名扫描 | `DirectoryRow` 没有 `meta`；行是 `listitem` 而列表不是 `list`；旧前缀常量会被旧名扫描判红 | §4.10：`DirectoryRow.meta`、`.codepuppy-auto-list` 加 `role="list"`，`catalog.tsx` 进 W3-A；§4.20：`old-name-exceptions.tsv` 登记两行 `migration-source`，进 W3-B | — |
 | G10 无障碍收尾 | 开关的说明与禁用原因没落到 Input；`<html lang>` 首帧是 `en`；无 DOM 的单测加载 i18n 会抛；卡片路径标签没有上限 | §4.14：`aria-describedby` 合成两类 id；§4.1 `index.html` 初值、§4.15 加 `document` 判断；§4.10 路径标签 `max-width: 45%` | 首帧取 `zh-Hans` 而不是建议的 `zh-CN`：与运行时 `htmlLangOf("zh")` 同值，首帧到运行时不翻转；意图（首帧即中文）不变 |
+
+**R2 吸收表**
+
+| 项 | 发现 | 处置与落点 |
+| --- | --- | --- |
+| Codex R2 #1 PPTX 缩放时序 | 查看器的 `ResizeObserver` 把 `fitScale` 的更新排到下一帧（`viewer.js:863-877`、`:894`），宿主在回调里同步调 `setZoom` 用的是旧值，100% 会停在 50% | §4.6：宿主排两帧，等查看器那一帧 `resize()` 跑完再对同一值调 `setZoom`；判据按 `currentZoomPercent` 写明 |
+| Codex R2 #2 PDF 手动缩放 | R1 文本允许「做不到就只给适合宽度、不出百分比按钮」，违反 `#1926` | §4.6、§2.7 S1、§5：三项契约（适合宽度、手动缩放、阅读位置）一项不降；先 `setZoomFactor`，重载须精确恢复位置，都不行即 S1 停止条件、回到设计换能保持位置的渲染方式；单次取不到位置时这一次缩放不执行，不跳回第 1 页 |
+| Codex R2 #3 账户页账本与七日用量 | `AccountUsagePage.tsx:43-44` 的两个资源与账号身份无关，换号后会显示上一个账号的账本与用量 | §4.13：`accountIdentityKey` 一个写法；两个资源以它为来源，未登录不取并清空，键变化先清后取，旧键的回复丢弃；§5 同步 |
+| Gemini R2 G4 澄清 | 旧文件只在 `clear-not-newer` 分支被删，`restore-ready` 分支会留下它 | §4.19：读出旧记录即写进当代位置并删旧文件，三个分支都不留旧文件，判定与日志仍只在恢复控制器；R26 同步 |
 
 **留档**
 

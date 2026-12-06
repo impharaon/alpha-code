@@ -119,7 +119,7 @@ function mountRoutes(primaryRoutes: Parameters<typeof engineFixture.fakeEngine>[
   return { server, seen, where, primary, automation }
 }
 
-describe("#1951 打开自动化运行会话到得了那段会话", () => {
+describe("打开自动化运行会话到得了那段会话", () => {
   test("面板点「打开会话」⇒ 路由落在后台自动化引擎的那段会话;活动服务器换过去,用户在浏览的服务器不变;对话模式", async () => {
     const { server, where } = mountRoutes()
     await waitFor(() => expect(where()).toEqual({ kind: "home", serverKey: undefined, id: undefined }))

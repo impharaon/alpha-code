@@ -70,6 +70,7 @@ const { fakeEngine, fakeEngineServer, EngineProviders } = await import("./fake-e
 const { PermissionWatcher } = await import("../src/renderer/codepuppy-ui/permission-watcher")
 const preview = await import("../src/renderer/features/preview/index")
 const dock = await import("../src/renderer/features/session-dock/index")
+const inspector = await import("../src/renderer/services/session-inspector")
 type PreviewSource = import("../src/renderer/features/preview/preview-history").PreviewSource
 
 let host: HTMLDivElement
@@ -82,6 +83,21 @@ const text = (node: Element | null | undefined) => node?.textContent?.replace(/\
 const click = (node: Element | null | undefined) => (node as HTMLElement).dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }))
 const byText = (selector: string, label: string) => [...host.querySelectorAll(selector)].find((node) => text(node) === label)
 const byLabel = (label: string) => host.querySelector(`[aria-label='${label}']`)
+/** 点一下链接,返回事件到达文档时是否已被阻止(= 窗口不会导航);测试自己随后阻止,happy-dom 不真的跳走。 */
+const prevented = (anchor: Element | null | undefined) => {
+  let seen = false
+  const watch = (event: Event) => {
+    seen = event.defaultPrevented
+    event.preventDefault()
+  }
+  document.addEventListener("click", watch)
+  ;(anchor as HTMLElement).dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }))
+  document.removeEventListener("click", watch)
+  return seen
+}
+const anchorOf = (label: string) => [...host.querySelectorAll("a")].find((node) => text(node) === label)
+const linkHints = () => [...host.querySelectorAll("[role='status']")].map((node) => text(node))
+const OUTSIDE_HINT = "这个链接指向的文件不在当前项目里"
 
 beforeEach(() => {
   host = document.createElement("div")
@@ -265,6 +281,42 @@ describe("时间线富块", () => {
     expect(seeks).toEqual([192])
     expect(host.querySelector("code a[data-seek]")).toBeNull()
   })
+
+  test("#1921 正文链接:工作区里的文件交给预览打开;锚点、越界、项目外都不导航,越界的说一句;邮件交给系统,网址交给全局外开", () => {
+    const opened: string[] = []
+    const sent: string[] = []
+    const api = (window as unknown as { api: Record<string, unknown> }).api
+    const openLink = api.openLink
+    api.openLink = (url: string) => void sent.push(url)
+    try {
+      mount(() =>
+        timeline.RichMarkdown({
+          text: "[相对](./docs/a.md) [绝对](/p/out/b%20c.md?x=1#top) [越界](../etc/passwd) [项目外](/etc/hosts) [锚点](#top) [邮件](mailto:hi@example.com) [网址](https://example.com/a)",
+          links: { directory: "/p", onOpenWorkspaceFile: (relPath: string) => void opened.push(relPath) },
+        }),
+      )
+      expect(prevented(anchorOf("相对"))).toBe(true)
+      expect(prevented(anchorOf("绝对"))).toBe(true)
+      expect(opened).toEqual(["docs/a.md", "out/b c.md"])
+      expect(linkHints()).toEqual([])
+      expect(prevented(anchorOf("越界"))).toBe(true)
+      expect(linkHints()).toEqual([OUTSIDE_HINT])
+      expect(prevented(anchorOf("项目外"))).toBe(true)
+      expect(linkHints()).toEqual([OUTSIDE_HINT])
+      expect(prevented(anchorOf("锚点"))).toBe(true)
+      expect(prevented(anchorOf("邮件"))).toBe(true)
+      expect(sent).toEqual(["mailto:hi@example.com"])
+      expect(prevented(anchorOf("网址"))).toBe(false)
+      expect(opened).toEqual(["docs/a.md", "out/b c.md"])
+    } finally {
+      api.openLink = openLink
+    }
+    // 没给打开去处(没有工作区的地方):照样不让窗口导航,只说一句。
+    dispose?.()
+    mount(() => timeline.RichMarkdown({ text: "[相对](docs/a.md)" }))
+    expect(prevented(anchorOf("相对"))).toBe(true)
+    expect(linkHints()).toEqual([OUTSIDE_HINT])
+  })
 })
 
 const ws = { serverKey: "local", directory: "/p" }
@@ -386,6 +438,89 @@ describe("右栏唯一预览", () => {
     click(byLabel("a.md"))
     expect(store.history().entries).toEqual([{ kind: "WorkspaceFile", workspace: ws, relPath: "docs/a.md" }])
     expect([...host.querySelectorAll("[role='radio'], .ui-seg-item")].map((node) => text(node))).toEqual(["全部", "本次产出"])
+  })
+
+  test("#1921 展开的富块快照里的链接,在同一个预览位置打开这个工作区的文件", async () => {
+    const store = preview.createPreviewStore()
+    mount(() => preview.SessionRightRail({ store, terminal: () => "终端正文", files: { workspace: ws, sessionID: "s1", listDir: async () => [] } }))
+    store.open({ kind: "RichBlockSnapshot", workspace: ws, sessionID: "s1", messageID: "m1", blockKey: "prose", contentHash: "h", markdown: "明细在 [季度表](data/q3.xlsx)。\n" })
+    await flush()
+    expect(prevented(anchorOf("季度表"))).toBe(true)
+    await flush()
+    expect(preview.currentSource(store.history())).toEqual({ kind: "WorkspaceFile", workspace: ws, relPath: "data/q3.xlsx" })
+  })
+
+  test("#1938 文件页签随文件变动与导出回执刷新:同一帧的多次变动只重读一次当前目录,列表不闪、已有的行不重建;别处的变动与存到项目外的导出不刷新", async () => {
+    const store = preview.createPreviewStore()
+    const node = (path: string, type: "file" | "directory" = "file") => ({ name: path.split("/").pop()!, path, absolute: `/p/${path}`, type, ignored: false })
+    const tree = new Map<string, ReturnType<typeof node>[]>([["", [node("README.md"), node("docs", "directory")]], ["docs", [node("docs/a.md")]]])
+    const listed: string[] = []
+    let hold: Promise<void> | undefined
+    const listDir = async (sub: string) => {
+      listed.push(sub)
+      if (hold) await hold
+      return tree.get(sub) ?? []
+    }
+    const listeners = new Set<(path: string) => void>()
+    const changes = (listener: (path: string) => void) => {
+      listeners.add(listener)
+      return () => void listeners.delete(listener)
+    }
+    const emit = (path: string) => listeners.forEach((listener) => listener(path))
+    mount(() => preview.FilesPanel({ workspace: ws, sessionID: "s1", listDir, onOpen: store.open, changes }))
+    await flush()
+    const rows = () => [...host.querySelectorAll("[role='list'] .ui-dir .nm")].map((row) => text(row))
+    const rowOf = (name: string) => byLabel(name)?.closest(".ui-dir")
+    const readme = rowOf("README.md")
+    expect(rows()).toEqual(["docs", "README.md"])
+
+    tree.set("", [node("README.md"), node("docs", "directory"), node("report.md")])
+    let release!: () => void
+    hold = new Promise<void>((resolve) => (release = resolve))
+    listed.length = 0
+    emit("/p/report.md")
+    emit("report.md")
+    emit("/p/docs/x.md")
+    await flush(40)
+    expect(listed).toEqual([""])
+    expect(host.querySelector("[aria-label='工作区文件']")).not.toBeNull()
+    expect(host.querySelector(".ui-skel")).toBeNull()
+    hold = undefined
+    release()
+    await flush(10)
+    expect(rows()).toEqual(["docs", "README.md", "report.md"])
+    expect(rowOf("README.md")).toBe(readme)
+
+    click(byLabel("docs"))
+    await flush()
+    listed.length = 0
+    emit("/p/other.md")
+    emit("/elsewhere/docs/a.md")
+    await flush(40)
+    expect(listed).toEqual([])
+    emit("/p/docs/b.md")
+    await flush(40)
+    expect(listed).toEqual(["docs"])
+
+    const api = (window as unknown as { api: Record<string, unknown> }).api
+    const saved = { ok: true, savedTo: "/p/docs/会话.md", savedInWorkspace: { relPath: "docs/会话.md" } }
+    let receipt: unknown = saved
+    api.sessionInspector = { exportSession: async () => receipt }
+    try {
+      listed.length = 0
+      await inspector.sessionInspectorService.exportSession({ directory: "/p", sessionID: "s1", format: "markdown" })
+      await flush(40)
+      expect(listed).toEqual(["docs"])
+      listed.length = 0
+      receipt = { ok: true, savedTo: "/tmp/会话.md" }
+      await inspector.sessionInspectorService.exportSession({ directory: "/p", sessionID: "s1", format: "markdown" })
+      receipt = saved
+      await inspector.sessionInspectorService.exportSession({ directory: "/q", sessionID: "s1", format: "markdown" })
+      await flush(40)
+      expect(listed).toEqual([])
+    } finally {
+      delete api.sessionInspector
+    }
   })
 
   test("#1922 #1968 #1971 本次产出:本机写成的文档带检查状态;每个任务都问云清单,云端取不到时本地照列、可重试,不说没有产出", async () => {

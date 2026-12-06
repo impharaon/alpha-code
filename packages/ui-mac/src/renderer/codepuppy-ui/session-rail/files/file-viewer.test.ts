@@ -74,17 +74,18 @@ describe("REQ-108 drill-down composition & linkage ratchets", () => {
   test("wiring composes viewer over the resident tree and honors deactivation", () => {
     expect(wiring).toContain("createFileViewerState")
     expect(wiring).toContain("openViewer")
-    expect(wiring).toContain("fileViewerTarget")
+    // #1933:「查看整份文件」改由面板拿到的外层右栏对象进唯一预览,旧查看器不再读独立的文件查看目标。
+    expect(wiring).not.toContain("fileViewerTarget")
     expect(wiring).toContain("viewer.deactivate()")
     expect(wiring).toContain("treeLayer.inert")
     expect(wiring).toContain("viewer.dispose()")
   })
 
-  test("shell mints identity-bound viewer targets and exposes the active panel", () => {
-    expect(shell).toContain("SessionRailFileViewerTarget")
+  test("shell exposes openFileViewer and the active panel; no separate viewer target survives (#1933)", () => {
+    expect(shell).not.toContain("SessionRailFileViewerTarget")
+    expect(shell).not.toContain("fileViewerTarget")
     expect(shell).toContain("openFileViewer")
     expect(shell).toContain("activePanel: panel")
-    expect(shell).toContain("setFileViewerTarget(undefined)")
   })
 
   test("review card offers view-whole-file except for deletions", () => {

@@ -2387,6 +2387,38 @@ describe("REQ-125 C6 折叠组/错误/重试/媒体/产物行", () => {
     expect(runtime.getIntentLog().openWorkspaceFile).toEqual([{ path: "out/周报.md" }])
   })
 
+  test("#1921 正文里的相对链接:工作区内的文件在右栏预览打开,越出项目的只提示、不导航;没有打开入口时同样不导航", async () => {
+    const host = mount()
+    runtime.setTimelineIntentsEnabled(true)
+    runtime.setTimelineRows(
+      assistantFixture([
+        { id: "prt_link", sessionID: "ses_1", messageID: "msg_a1", type: "text", text: "写好了 [周报](./out/%E5%91%A8%E6%8A%A5.md),原稿在 [外面](../secret.md)。" },
+      ]),
+    )
+    await flush()
+    const linkOf = (label: string) => [...host.querySelectorAll<HTMLAnchorElement>(".rich-md a")].find((a) => a.textContent === label)!
+    const prevented = (anchor: Element) => {
+      let seen = false
+      const watch = (event: Event) => {
+        seen = event.defaultPrevented
+        event.preventDefault()
+      }
+      document.addEventListener("click", watch)
+      anchor.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }))
+      document.removeEventListener("click", watch)
+      return seen
+    }
+    expect(prevented(linkOf("周报"))).toBe(true)
+    expect(runtime.getIntentLog().openWorkspaceFile).toEqual([{ path: "out/周报.md" }])
+    expect(prevented(linkOf("外面"))).toBe(true)
+    expect(runtime.getIntentLog().openWorkspaceFile).toEqual([{ path: "out/周报.md" }])
+    expect(host.querySelector(".rich-md [role='status']")?.textContent).toBe("这个链接指向的文件不在当前项目里")
+    runtime.setTimelineIntentsEnabled(false)
+    await flush()
+    expect(prevented(linkOf("周报"))).toBe(true)
+    expect(runtime.getIntentLog().openWorkspaceFile).toEqual([{ path: "out/周报.md" }])
+  })
+
   test("产物链接行:§⑥ 可预览强调/不可预览中性,点击仍发 focusArtifact(runId+name)", async () => {
     const host = mount()
     runtime.setTimelineIntentsEnabled(true)
@@ -4565,7 +4597,9 @@ describe("REQ-236 #1552 生图卡", () => {
     expect(host.querySelector("[data-cloud-image-state]")!.textContent).toBe(i18n.t("codepuppy.timeline.image.done"))
     expect(files.reads).toEqual([`${DIRECTORY}|generated/lighthouse.png`])
     host.querySelector<HTMLElement>("[data-cloud-image-pic]")!.click()
-    expect(runtime.getIntentLog().openFile).toEqual([{ path: "generated/lighthouse.png" }])
+    // #1921:「查看大图」在右栏唯一预览里打开这张图,不再跳到审查页签。
+    expect(runtime.getIntentLog().openWorkspaceFile).toEqual([{ path: "generated/lighthouse.png" }])
+    expect(runtime.getIntentLog().openFile).toEqual([])
     host.querySelector<HTMLButtonElement>("[data-cloud-image-save]")!.click()
     await settleCard()
     expect(files.saved).toEqual([`${DIRECTORY}|generated/lighthouse.png`])

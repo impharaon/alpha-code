@@ -1121,7 +1121,7 @@
     },
     {
       "id": "stored-credentials-in-memory",
-      "decision": "引擎进程里(引擎与 ext)凭据的值与在场性只来自主进程交来的进程内凭据表:fork 时随 start 交整表,续期写盘后整表推送,引擎每次装载显式文件与内联内容之前各自向主进程拉一次整表;配置里的 {file:} 只在封闭清单的凭据位置、按条目的接收方绑定代入(inline 条目只从内联文档,连接器条目只在同名条目),其它位置与其它文档留给引擎自己的读法;拉取出错、超时、端口关闭都不用旧表,错误与超时接既有 credential-change 重启(SPEC-stored-credentials-fence BR-02、BR-03、BR-05)。",
+      "decision": "引擎进程里(引擎与 ext)凭据的值与在场性只来自主进程交来的进程内凭据表:fork 时随 start 交整表,续期写盘后整表推送,引擎每次装载显式文件与内联内容之前各自向主进程拉一次整表;配置里的 {file:} 只在封闭清单的凭据位置、按条目的接收方绑定代入(inline 条目只从内联文档,连接器条目只在同名条目),其它位置与其它文档留给引擎自己的读法;拉取出错、超时、端口关闭都不用旧表;超时与读表失败时主进程推当前整表并请求一次非强制 credential-recovery 重载,不重启引擎(SPEC-stored-credentials-fence BR-02、BR-03、BR-05;DESIGN-v033-core-reliability §4.6)。",
       "adr": [
         "ADR-047"
       ],
@@ -1151,7 +1151,7 @@
         },
         {
           "file": "packages/ui-mac/src/main/engine-cases.test.ts",
-          "name": "凭据经装载前拉取从内存表来;运行中新增 / 删除 / 表与盘不同都按表;扣住的回复不让另一 Location 用旧值;超时与端口关闭不用旧表并请求 credential-change;存放点里一项读不出不挡引擎(stored-credentials.engine.cases.ts,4 条)"
+          "name": "凭据经装载前拉取从内存表来;运行中新增 / 删除 / 表与盘不同都按表;扣住的回复不让另一 Location 用旧值;超时与端口关闭不用旧表、超时后推当前整表并请求 credential-recovery 重载(不重启引擎);存放点里一项读不出不挡引擎(stored-credentials.engine.cases.ts,4 条)"
         },
         {
           "file": "packages/ui-mac/src/main/stored-credentials-fence.engine.scenario.test.ts",

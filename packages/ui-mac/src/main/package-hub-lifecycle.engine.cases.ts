@@ -521,7 +521,9 @@ test("package command switch withdraws and restores the real engine declaration"
   await action("ext-set-package-state", { packageId: "package:generic-bundle", state: "enabled" })
   await until(async () => (await commands()).includes("generic-bundle-command"), "enabled package command")
   expect(await commands()).toContain("generic-bundle-command")
+  // DESIGN-v033-core-reliability §4.4:全局包命令的启停不重建 Location —— 经显式文件与 config.updated 热加载,所以和开启一样等它生效。
   await action("ext-set-package-state", { packageId: "package:generic-bundle", state: "disabled" })
+  await until(async () => !(await commands()).includes("generic-bundle-command"), "disabled package command withdrawn")
   expect(await commands()).not.toContain("generic-bundle-command")
   await action("ext-set-package-state", { packageId: "package:generic-bundle", state: "enabled" })
   await until(async () => (await commands()).includes("generic-bundle-command"), "re-enabled package command read-back")

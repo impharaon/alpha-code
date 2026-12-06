@@ -1,5 +1,5 @@
 import { closePackagesStore } from "./packages-store/service"
-import { packageStoreFixture, seedInstalledPackage } from "../../test-component/package-store-fixture"
+import { packageStoreFixture } from "../../test-component/package-store-fixture"
 import { layoutPaths } from "./user-data-layout"
 import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
 import { readCredentialTable, credentialLayout, secretFilePath } from "./codepuppy-secret-files"
@@ -112,11 +112,17 @@ async function machine(name: string) {
     environment: { TOKEN: ref, CODEPUPPY_ENV_DUMP: dump, CODEPUPPY_ENV_DUMP_VARS: "TOKEN" },
   })
   const firstRef = token("v-0000aaaa", "FAKE-CRED-alpha-1")
-  const host = codepuppyEngine({ sandbox, name, modelBaseURL: model.baseURL, mcp: { alpha: leaf(firstRef) } })
+  // DESIGN-v033-core-reliability §4.5 / R29:托管包连接器在显式文件里只是中和条目,只由 main 的托管收敛启动,它的 {file:} 在 main 里解析,
+  // 不经引擎的装载前拉取。这里证明的是拉取那道闸本身(C-a),所以 alpha 是用户自己 config.jsonc 里的本地连接器:引擎经显式文件读它,
+  // {file:} 只能由装载前拉取从表里代入。
+  const userConfig = layoutPaths(userData).config
+  const configure = (ref: string) => fs.writeFileSync(userConfig, JSON.stringify({ mcp: { servers: { alpha: leaf(ref) } } }))
+  configure(firstRef)
+  const host = codepuppyEngine({ sandbox, name, modelBaseURL: model.baseURL })
   expect(host.userData).toBe(userData)
-  /** Main commits the managed connector revision, then projects the explicit image before the next Location loads. */
+  /** The user's config names a new token revision; main re-projects the explicit image before the next Location loads. */
   const commit = async (ref: string) => {
-    await seedInstalledPackage({ id: "mcp:alpha", kind: "mcp", name: "alpha", leaf: leaf(ref) }, userData)
+    configure(ref)
     writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialLayout({ userDataPath: (codepuppyBootstrap()).paths.userData }).tables), normalizeEngineConfigDocument)
   }
   const running = await host.start()

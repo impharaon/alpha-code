@@ -141,6 +141,13 @@ await server.connect(new StdioServerTransport())
   Object.assign(host.content, { model: "codepuppy/m" })
   directory = host.projectDirectory
   running = await host.start()
+  // DESIGN-v033-core-reliability §4.4 / R29:这两个连接器是托管包,由 main 的托管收敛启动(引擎接上时发起、不等结果);跑任务之前等它们连上。
+  const connectorStatus = async () => {
+    const servers = ((await running.send("GET", "/api/mcp")).json?.data ?? []) as Array<{ name: string; status: { status: string } }>
+    return Object.fromEntries(["probe", "elicitor"].map((name) => [name, servers.find((server) => server.name === name)?.status.status]))
+  }
+  for (let i = 0; i < 200 && Object.values(await connectorStatus()).some((status) => status !== "connected"); i++) await Bun.sleep(50)
+  expect(await connectorStatus()).toEqual({ probe: "connected", elicitor: "connected" })
   const detachMain = mainHost.attach(post)
   const detachRuns = unattendedRuns.attach(post)
   detach = reason => { detachRuns(reason); detachMain(reason) }

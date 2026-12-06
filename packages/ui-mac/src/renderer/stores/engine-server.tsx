@@ -107,8 +107,11 @@ export function createEngineServer(input: {
     const previousProbe = probedAt.get(resolved)
     probedAt.set(resolved, now())
     const current = connectionOf(resolved)
-    if (healthy) update(resolved, { quietProbeFailures: 0, phase: "ready", everReady: true })
-    else {
+    if (healthy) {
+      update(resolved, { quietProbeFailures: 0, phase: "ready", everReady: true })
+      // #1919 R1:探活刚把引擎判回 ready,事件流却还在退避里等 ⇒ 叫醒它立刻重订。
+      if (current.phase !== "ready" && !target.sync.global.connected) target.sync.reconnect("probe-recovered")
+    } else {
       // 规则 4:上一次探活之后有过流活动(引擎在忙着推事件)的失败不计数。
       const streamed = current.lastActivityAt !== undefined && (previousProbe === undefined || current.lastActivityAt > previousProbe)
       const failures = streamed ? 0 : current.quietProbeFailures + 1

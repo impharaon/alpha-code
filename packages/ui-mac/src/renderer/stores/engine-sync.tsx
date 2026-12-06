@@ -367,13 +367,20 @@ export function createEngineSync(input: { client: EngineClient; openLink?: (url:
         }
         const delay = backoff
         backoff = Math.min(backoff * 2, 10_000)
-        await new Promise((resolve) => setTimeout(resolve, delay))
+        // reconnect() 在退避中途中止 current ⇒ 立刻醒来重订;醒来即用掉这次重订请求,不留给下一次掉线当快路。
+        const wake = AbortSignal.any([own.signal, current.signal])
+        await new Promise<void>((resolve) => {
+          if (wake.aborted) return resolve()
+          const timer = setTimeout(resolve, delay)
+          wake.addEventListener("abort", () => (clearTimeout(timer), resolve()), { once: true })
+        })
+        resubscribeNow = false
       }
     })()
   }
 
   /** 非终结:中止当前事件流,由 start() 的循环立即重订;不清 store、不换 client、不触发 dispose(§4.1)。 */
-  function reconnect(reason: "stream-stall" | "probe-failures") {
+  function reconnect(reason: "stream-stall" | "probe-failures" | "probe-recovered") {
     if (!controller || !stream) return
     console.warn("[engine] event stream resubscribing", reason)
     resubscribeNow = true

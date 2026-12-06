@@ -272,11 +272,11 @@ function projectsApi(projects: CodePuppyProject[]): CodePuppyProjectsApi {
     store: { projects, ready: true, error: false },
     reload: async () => {},
     createSession: async () => undefined,
-    startChat: async (directory: string, body: string, parts?: unknown[], opts?: Parameters<CodePuppyProjectsApi["startChat"]>[3]) => {
+    startChat: async (directory: string, body: string, parts: unknown[] | undefined, opts: Parameters<CodePuppyProjectsApi["startChat"]>[3]) => {
       startChatCalls.push({ directory, body, parts: parts ?? [] })
       startChatOptions.push(opts)
       if (startChatGate) await startChatGate.promise
-      return "session-1"
+      return { sessionID: "session-1" }
     },
     // 生产 composer 调 services/engine-client 的 EngineClient:`promptAsync(会话, 载荷)` / `command(会话, 载荷)` /
     // `abort(会话)` / `catalog.commands(目录)`,模型链与 @ 菜单读 `api.*`(去掉信封后的值)。这里把记账的假体摆成那个边界,
@@ -310,6 +310,7 @@ function projectsApi(projects: CodePuppyProject[]): CodePuppyProjectsApi {
           // #652 起会话内发送与首页 startChat 同走 promptAsync。
           promptAsync: async (sessionID: string, body: Record<string, unknown>) => {
             promptAsyncCalls.push({ sessionID, ...body })
+            return { admitted: true as const }
           },
           // #582:斜杠命中注册表 ⇒ 走引擎命令通道;回这条命令那个回合的助手消息(其 id 是登记的对齐锚)。
           command: async (sessionID: string, body: Record<string, unknown>) => {

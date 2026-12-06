@@ -468,6 +468,11 @@ describe("REQ-125 C5 行模型投影:消息 → 行", () => {
     const empty = project([user, assistantMsg("msg_a1", "msg_u1", { finish: "unknown" } as never)], userParts, "idle")
     expect(empty.map((row) => row.kind)).toEqual(["user", "divider"])
     expect(empty[1]).toMatchObject({ kind: "divider", label: "emptyTurn" })
+    // §4.8 扩面:finish=stop、有输出 token 但一个字都没有,同样是空回合;回合还在跑时不提前判。
+    const emptyStop = project([user, assistantMsg("msg_a1", "msg_u1", { finish: "stop", tokens: { input: 9, output: 4, reasoning: 0 } } as never)], userParts, "idle")
+    expect(emptyStop.map((row) => row.kind)).toEqual(["user", "divider"])
+    const stillRunning = project([user, assistantMsg("msg_a1", "msg_u1", { finish: "stop" } as never)], userParts, "busy")
+    expect(stillRunning.some((row) => row.kind === "divider")).toBe(false)
 
     // 对照臂:旧「正在思考」胶囊的行类型不再存在于任何结局里。
     for (const rows of [done, aborted, failed, empty])

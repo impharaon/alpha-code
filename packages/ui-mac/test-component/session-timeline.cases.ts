@@ -3153,7 +3153,8 @@ describe("#589 真实继续生成闸门(生产绑定层挂载,引擎 HTTP 层观
   }
 
   /** 续写落到引擎的样子:2.x 用户消息正文「继续」+ 续写标记(读回时标成 synthetic,不冒充用户发言)。 */
-  const CONTINUE_PROMPT = { text: "继续", metadata: { [engineShapes.CONTINUE_METADATA_KEY]: true } }
+  // `#1932`(DESIGN-v033 §4.7):续写同样排队、带客户端铸的 messageID。
+  const CONTINUE_PROMPT = { text: "继续", metadata: { [engineShapes.CONTINUE_METADATA_KEY]: true }, delivery: "queue", id: expect.stringMatching(/^msg_/) }
 
   test.each([
     ["ask", "plan", "codepuppy-ask"],

@@ -74,7 +74,7 @@ function diagnostic(): ConnectorLaunchDiagnostic {
 
 test("assistant receives the real command exit and stderr on its first message and reuses a failed send's session", async () => {
   const value = diagnostic()
-  const calls: Array<{ text: string; existing?: string }> = []
+  const calls: Array<{ text: string; existing?: string; messageID: string }> = []
   const navigated: string[] = []
   const handoff = createConnectorAssistantHandoff({
     api: { diagnostic: async () => ({ ok: true, value }) },
@@ -83,9 +83,9 @@ test("assistant receives the real command exit and stderr on its first message a
       navigated.push(id)
     },
     startChat: async (_directory, text, _parts, options) => {
-      calls.push({ text, existing: options?.existingSessionID })
-      options?.onSessionCreated?.("ses_fixture")
-      return calls.length === 1 ? undefined : "ses_fixture"
+      calls.push({ text, existing: options.existingSessionID, messageID: options.messageID })
+      options.onSessionCreated?.("ses_fixture")
+      return calls.length === 1 ? { kind: "ambiguous", cause: "transport" } : { sessionID: "ses_fixture" }
     },
   })
   const first = handoff(value.identity)
@@ -94,6 +94,8 @@ test("assistant receives the real command exit and stderr on its first message a
   await handoff(value.identity)
   expect(calls).toHaveLength(2)
   expect(calls[1]?.existing).toBe("ses_fixture")
+  // `#1918`:重发同一次尝试的诊断消息沿用同一 messageID,引擎侧幂等。
+  expect(calls[1]?.messageID).toBe(calls[0]!.messageID)
   const text = calls[0]!.text
   expect(text).toContain(JSON.stringify(value.requestedCommand, null, 2).split("\n")[1]!.trim())
   expect(text).toContain('"exitCode": 23')

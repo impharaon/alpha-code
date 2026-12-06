@@ -87,6 +87,8 @@ const record = {
 let sessionGone = false
 let imageFailure: "response" | "throw" | undefined
 let holdImagePrompts = false
+/** `#1918`:发送请求的回执丢在路上 —— 引擎已受理(`after-admit`)或根本没收到(`before-admit`)。 */
+let transportBreak: "after-admit" | "before-admit" | undefined
 const sessionInfo = () => ({
   id: SESSION_ID, projectID: "prj_1", title: "整理架构说明", location: { directory: DIRECTORY },
   time: { created: 1, updated: 1 }, cost: 0, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
@@ -99,10 +101,11 @@ const assistantMessage = (id: string, text: string | undefined, created: number)
 const messagesOf = (engine: FakeEngine, sessionID = SESSION_ID) => (engine.state.messages[sessionID] ??= []) as EngineMessage[]
 
 /** 引擎受理一条发送:用户消息 + 助手回复落表(与 2.x 存储同形)。 */
-function admit(engine: FakeEngine, sessionID: string, text: string, files?: unknown[]) {
+function admit(engine: FakeEngine, sessionID: string, text: string, files?: unknown[], id?: string) {
   const n = ++record.seq
-  messagesOf(engine, sessionID).push(userMessage(`msg_u${n}`, text, 1000 + n, files), assistantMessage(`msg_a${n}`, `回复第 ${n} 条`, 1000 + n))
-  return `msg_u${n}`
+  const userID = id ?? `msg_u${n}`
+  messagesOf(engine, sessionID).push(userMessage(userID, text, 1000 + n, files), assistantMessage(`msg_a${n}`, `回复第 ${n} 条`, 1000 + n))
+  return userID
 }
 const refuse = () => (record.refused++, Response.json({ _tag: "SessionNotFoundError", message: "Session not found" }, { status: 404 }))
 /** 2.x 的 prompt 只带 uri 与名字;落表时引擎补上 mime(图片附件都是 png)。 */
@@ -125,9 +128,13 @@ const routes = (engine: () => FakeEngine) => [
     if (imageFailure === "throw") throw new Error("send failed")
     if (imageFailure === "response") return Response.json({ message: "boom" }, { status: 500 })
     if (holdImagePrompts) return Response.json({ data: { id: `msg_held${record.prompts.length}` } })
-    const id = admit(engine(), sessionID, String(call.body.text ?? ""), storedFiles(call.body.files))
+    if (transportBreak === "before-admit") throw new TypeError("socket hang up")
+    // 2.x 按请求里的 messageID 落库(先到者赢);同 id 重发不重复入队。
+    if (typeof call.body.id === "string" && messagesOf(engine()).some((message) => message.id === call.body.id)) return Response.json({ data: { id: call.body.id } })
+    const id = admit(engine(), sessionID, String(call.body.text ?? ""), storedFiles(call.body.files), typeof call.body.id === "string" ? call.body.id : undefined)
     // 回合收尾:投影器按存储重取消息、发 message.updated,再合成 idle。
     for (const type of ["session.step.ended", "session.execution.succeeded"]) engine().push({ type, location: { directory: DIRECTORY }, data: { sessionID } })
+    if (transportBreak === "after-admit") throw new TypeError("socket hang up")
     return Response.json({ data: { id } })
   }],
   ["GET", /^\/api\/command$/, () => Response.json({ data: record.commands })],
@@ -245,14 +252,14 @@ const projects = {
   createSession: async () => undefined,
   /** 首页入口:与生产 use-projects.startChat 同样的两步(建会话 + 发送),经同一个原生客户端。
    *  第一条消息走的就是这条 —— #652 里它一直是好的,坏的只有会话页那条。 */
-  startChat: async (directory: string, text: string, extraParts?: unknown[], opts?: Record<string, unknown>) => {
+  startChat: async (directory: string, text: string, extraParts: unknown[] | undefined, opts: { messageID: string } & Record<string, unknown>) => {
     record.startChatOpts.push(opts)
     try {
       const created = await client.session.create({ directory })
-      await client.session.promptAsync(created.id, { parts: [{ type: "text", text }, ...((extraParts as never[]) ?? [])] })
-      return created.id
+      const sent = await client.session.promptAsync(created.id, { messageID: opts.messageID, delivery: "queue", parts: [{ type: "text", text }, ...((extraParts as never[]) ?? [])] })
+      return sent.admitted ? { sessionID: created.id } : sent.failure
     } catch {
-      return undefined
+      return { kind: "definite" as const, error: "selection-failed" as const }
     }
   },
   sdk: () => client,
@@ -346,6 +353,7 @@ function publish(sync: { apply: (directory: string, event: never) => void }, mes
 
 beforeEach(() => {
   holdImagePrompts = false
+  transportBreak = undefined
   imageFailure = undefined
   sessionGone = false
   failImageSends()
@@ -365,6 +373,50 @@ afterEach(() => {
   resetComposerModelProjection()
 })
 afterAll(() => GlobalRegistrator.unregister())
+
+// `#1918` / `#1932`(DESIGN-v033-core-reliability §4.7):普通发送一律排队、带提交快照的 messageID;草稿只在引擎确认受理后清除,
+// 回执丢失时只读对账、绝不自动重发。变异验证:把会话页 composer 的 `delivery: "queue"` 删掉,或在 `admitted` 之前清草稿,本组转红。
+describe("#1918 / #1932 发送准入:排队、幂等 messageID、只读对账", () => {
+  test("会话页普通发送排队且带 messageID;引擎已受理而回执丢失 ⇒ 对账确认、草稿清空、只发一次", async () => {
+    const host = mountSessionSurface(() => false)
+    await waitFor(() => expect(composerModel()?.id).toBe(catalog.platformModels[0]!.id))
+    transportBreak = "after-admit"
+    await send(host, "session", "回执丢了的一条")
+    await waitFor(() => expect(surfaceOf(host, "session").querySelector("textarea")!.value).toBe(""))
+    expect(record.prompts).toHaveLength(1)
+    expect(record.prompts[0]!.body).toMatchObject({ delivery: "queue", text: "回执丢了的一条" })
+    expect(String(record.prompts[0]!.body.id)).toMatch(/^msg_/)
+    expect(messagesOf(engine).filter((message) => message.id === record.prompts[0]!.body.id)).toHaveLength(1)
+  })
+
+  test("引擎根本没收到 ⇒ 草稿保留;用户再按发送沿用同一 messageID,改了内容才换新 id", async () => {
+    const host = mountSessionSurface(() => false)
+    await waitFor(() => expect(composerModel()?.id).toBe(catalog.platformModels[0]!.id))
+    transportBreak = "before-admit"
+    await send(host, "session", "断网时的一条")
+    await waitFor(() => expect(record.prompts).toHaveLength(1))
+    await flush()
+    await flush()
+    const textarea = surfaceOf(host, "session").querySelector("textarea")!
+    expect(textarea.value).toBe("断网时的一条")
+    transportBreak = undefined
+    await send(host, "session", "断网时的一条")
+    await waitFor(() => expect(textarea.value).toBe(""))
+    expect(record.prompts.map((prompt) => prompt.body.id)).toEqual([record.prompts[0]!.body.id, record.prompts[0]!.body.id])
+    await send(host, "session", "新的一条")
+    await waitFor(() => expect(record.prompts).toHaveLength(3))
+    expect(record.prompts[2]!.body.id).not.toBe(record.prompts[0]!.body.id)
+  })
+
+  test("首页首发排队并把提交快照的 messageID 交给 startChat", async () => {
+    const host = mountSessionSurface(() => false)
+    await waitFor(() => expect(composerModel()?.id).toBe(catalog.platformModels[0]!.id))
+    await send(host, "home", "首页第一条")
+    await waitFor(() => expect(record.prompts).toHaveLength(1))
+    expect(String(record.startChatOpts[0]?.messageID)).toMatch(/^msg_/)
+    expect(record.prompts[0]!.body).toMatchObject({ id: record.startChatOpts[0]?.messageID, delivery: "queue" })
+  })
+})
 
 describe("#652 会话内连发三条:每一条都必须渲染出来", () => {
   test("第 1 条走首页、第 2/3 条走会话页 —— 三条都渲染出回复(生产那条分界线本身)", async () => {
@@ -472,7 +524,7 @@ describe("REQ-236 AC3:斜杠命令带档位 agent(与普通发送同一张档位
       expect(record.writes).toHaveLength(0)
       release!()
       await waitFor(() => expect(commandsSent()).toHaveLength(1))
-      expect(commandsSent()[0]!.body).toEqual({ name: "review", text: "" })
+      expect(commandsSent()[0]!.body).toEqual({ name: "review", text: "", delivery: "queue" })
       const agent = record.writes.findIndex((write) => write.path === `/api/session/${SESSION_ID}/agent`)
       if (agent >= 0) expect(agent).toBeLessThan(record.writes.indexOf(commandsSent()[0]!))
       seen[perm] = agent >= 0 ? record.writes[agent]!.body.agent : "<absent>"

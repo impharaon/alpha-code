@@ -294,6 +294,31 @@ describe("REQ-125 session workspace real Solid mount", () => {
     expect(status()!.getAttribute("role")).toBe("status")
   })
 
+  // `#1946`(DESIGN-v033 §4.8):运行中按阶段显示真实已等待时长(取阶段的 since),不编百分比、不设上限;沿用已批的时长文案。
+  test("running status shows how long the current turn phase has been waiting, from the phase's real start", async () => {
+    const host = mount()
+    await flush()
+    const status = () => host.querySelector<HTMLElement>("[data-codepuppy-session-status]")
+    const runningIn = (phase: { kind: "awaiting-first-token" | "running-tool"; since: number; toolCallID?: string } | undefined) =>
+      runtime.setSessionWorkspaceSnapshot({
+        identity: { serverKey: "sidecar", directory: "/tmp/workspace", sessionID: "ses_running" },
+        project: "workspace",
+        title: "整理架构说明",
+        activity: "running",
+        ...(phase ? { phase: phase as never } : {}),
+      })
+    runningIn(undefined)
+    await flush()
+    expect(status()!.textContent).toBe("正在生成")
+    runningIn({ kind: "awaiting-first-token", since: Date.now() - 12_400 })
+    await flush()
+    expect(status()!.textContent).toBe("正在生成12 秒")
+    expect(status()!.querySelector<HTMLElement>("[data-codepuppy-turn-phase]")!.dataset.codepuppyTurnPhase).toBe("awaiting-first-token")
+    runningIn({ kind: "running-tool", since: Date.now() - 125_000, toolCallID: "call_1" })
+    await flush()
+    expect(status()!.textContent).toBe("正在生成2 分 5 秒")
+  })
+
   test("breadcrumb shows the project name, and no legacy α glyph when the project name is missing", async () => {
     const host = mount()
     await flush()

@@ -70,6 +70,16 @@ describe("REQ-125 C1a typed live session context", () => {
   })
 })
 
+describe("#1946 turn phase reaches the live snapshot", () => {
+  test("a busy status carries its phase into the snapshot; idle and retry carry none", () => {
+    const route = parseRoute("/L3RtcC9wcm9q/session/ses_1")
+    const phase = { kind: "running-tool" as const, since: 5, toolCallID: "call_1" }
+    expect(sessionLiveSnapshotOf({ route, providerServerKey: "sidecar", status: { type: "busy", phase } })?.phase).toEqual(phase)
+    expect(sessionLiveSnapshotOf({ route, providerServerKey: "sidecar", status: { type: "busy" } })?.phase).toBeUndefined()
+    expect(sessionLiveSnapshotOf({ route, providerServerKey: "sidecar", status: { type: "idle" } })?.phase).toBeUndefined()
+  })
+})
+
 describe("REQ-125 C1a I8 session switch isolation", () => {
   const active = {
     serverKey: "sidecar",

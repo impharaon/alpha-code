@@ -167,6 +167,9 @@ const summary: AccountSummary = {
  * 这里把记账的假体原样摆成那个边界:composer 交出的会话与载荷原封不动记下;假体回 `{ error }` 信封 = 引擎拒绝 =
  * EngineClient 抛错(原生客户端对非 2xx 抛)。命令的回执是 `/command` 响应里的助手消息(`data`)。
  */
+/** `#1918`:`startChat` 的结果 —— 有会话 id = 引擎确认受理;没有 = 未确认(这里统一记成落点没备好)。 */
+const startedAs = (id: string | undefined) => (id ? { sessionID: id } : ({ kind: "definite", error: "selection-failed" } as const))
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function engineClientOf(fake: any) {
   const accepted = <T,>(value: T): T => {
@@ -197,7 +200,15 @@ function engineClientOf(fake: any) {
     },
     session: {
       ...session,
-      promptAsync: async (sessionID: string, body: Record<string, unknown>) => void accepted(await session.promptAsync({ sessionID, ...body })),
+      // `#1918`:EngineClient.promptAsync 不抛错,回受理结果;假体的 `{ error }` 信封 = 引擎带类型拒绝(definite)。
+      promptAsync: async (sessionID: string, body: Record<string, unknown>) => {
+        try {
+          accepted(await session.promptAsync({ sessionID, ...body }))
+          return { admitted: true }
+        } catch {
+          return { admitted: false, failure: { kind: "definite", error: "invalid-request" } }
+        }
+      },
       command: async (sessionID: string, body: Record<string, unknown>) => (accepted(await session.command({ sessionID, ...body })) as { data?: unknown })?.data,
       abort: async (sessionID: string) => void accepted(await session.abort({ sessionID })),
     },
@@ -209,7 +220,7 @@ const projects = {
   store: { projects: [], ready: true, error: false },
   reload: async () => {},
   createSession: async () => undefined,
-  startChat: async () => undefined,
+  startChat: async () => startedAs(undefined),
   sdk: () => undefined,
   renameSession: async () => false,
   deleteSession: async () => false,
@@ -847,7 +858,7 @@ describe("CodePuppyComposer production model seam", () => {
           ...projects,
           startChat: async () => {
             submissions++
-            return "session-new"
+            return startedAs("session-new")
           },
         },
         directory: () => "/workspace",
@@ -902,7 +913,7 @@ describe("CodePuppyComposer production model seam", () => {
           ...projects,
           startChat: async () => {
             submissions++
-            return "session-new"
+            return startedAs("session-new")
           },
         },
         directory: () => "/workspace",
@@ -957,7 +968,7 @@ describe("CodePuppyComposer production model seam", () => {
           ...projects,
           startChat: async () => {
             submissions++
-            return "session-new"
+            return startedAs("session-new")
           },
         },
         directory: () => "/workspace",
@@ -988,7 +999,7 @@ describe("CodePuppyComposer production model seam", () => {
         mode: "home",
         projects: {
           ...projects,
-          startChat: async () => started.promise,
+          startChat: async () => startedAs(await started.promise),
         },
         directory: () => "/workspace",
         command,
@@ -1037,7 +1048,7 @@ describe("CodePuppyComposer production model seam", () => {
           ...projects,
           startChat: async () => {
             submissions++
-            return "session-new"
+            return startedAs("session-new")
           },
         },
         directory: () => "/workspace",
@@ -1086,13 +1097,13 @@ describe("CodePuppyComposer production model seam", () => {
           startChat: async (_dir, _text, _parts, opts) => {
             if (opts?.existingSessionID) {
               // 复用路径:绝不应该走到"新建"分支——如果走到了,`created` 会多一条,断言会抓到。
-              return deliverOk ? opts.existingSessionID : undefined
+              return startedAs(deliverOk ? opts.existingSessionID : undefined)
             }
             const id = `orphan-${created.length + 1}`
             created.push(id)
             opts?.onSessionCreated?.(id)
             // 会话建成、但首条消息没能投递出去(网络抖动/引擎重启等)——函数整体仍报失败。
-            return deliverOk ? id : undefined
+            return startedAs(deliverOk ? id : undefined)
           },
         },
         directory: () => "/workspace",
@@ -1987,14 +1998,15 @@ describe("#652 会话发送走 v1 promptAsync(与首页同一条)+ 停止键诚�
       parts: [{ type: "text", text: "跑一下测试" }],
     })
 
-    // 运行中:发送键换停止形态,Enter 仍是同一条 v1 路径(引擎侧 ensureRunning 把这条消息
-    // 并进正在跑的 loop —— 占位文案「发送后排队」在 v1 上同样成立,不需要 delivery 档位)。
+    // 运行中:发送键换停止形态,Enter 仍是同一条发送路径。`#1932`(DESIGN-v033 §4.7):普通发送一律排队,
+    // 排在上一回合的终稿之后;steer 只来自停靠区的「立即插入」。
     setRunning(true)
     await waitFor(() => expect(mounted.host.querySelector(".a-comp-stop")).not.toBeNull())
     pressEnter(typeText(mounted.host, "补一个用例"))
     await waitFor(() => expect(sdk.promptAsyncCalls).toHaveLength(2))
     expect(sdk.promptAsyncCalls[1]).toMatchObject({ sessionID: "A", parts: [{ type: "text", text: "补一个用例" }] })
-    expect("delivery" in sdk.promptAsyncCalls[1]!).toBe(false)
+    expect(sdk.promptAsyncCalls[1]).toMatchObject({ delivery: "queue" })
+    expect(sdk.promptAsyncCalls[0]).toMatchObject({ delivery: "queue" })
 
     // #652 的核心:新引擎那条链一次都不被碰 —— 它没有 MCP、没有 alpha 插件钩子、且拿不到凭证。
     expect(sdk.v2Prompts).toEqual([])
@@ -2211,7 +2223,7 @@ describe("#1560 会话内发送:显式选择的模型随消息与命令发出,�
           ...projects,
           startChat: async (_dir, _text, _parts, opts) => {
             calls.push(opts)
-            return `ses_${calls.length}`
+            return startedAs(`ses_${calls.length}`)
           },
         },
         directory: () => "/workspace",
@@ -2329,7 +2341,7 @@ describe("#1560 会话内发送:显式选择的模型随消息与命令发出,�
           // 与生产 startChat 同口径:建会话时把 opts.model 写成该会话的模型。
           startChat: async (_dir, _text, _parts, opts) => {
             if (opts?.model) world.models["ses_r1_home"] = opts.model
-            return "ses_r1_home"
+            return startedAs("ses_r1_home")
           },
         },
         directory: () => "/ws1560",
@@ -2659,7 +2671,7 @@ describe("#570 档位按会话归属:切会话不把上一个会话的档位带�
       sdk: () => engineClientOf(sdk.client) as never,
       startChat: async (_dir: string, _text: string, _parts?: unknown[], options?: { agent?: string }) => {
         startedChats.push({ agent: options?.agent })
-        return newSessionID
+        return startedAs(newSessionID)
       },
     }) satisfies CodePuppyProjectsApi
 
@@ -2982,7 +2994,7 @@ describe("#570 档位按会话归属:切会话不把上一个会话的档位带�
             sdk: () => engineClientOf(sdk.client) as never,
             startChat: async (_dir: string, _text: string, _parts?: unknown[], options?: { agent?: string }) => {
               startedChats.push({ agent: options?.agent })
-              return gate.promise
+              return startedAs(await gate.promise)
             },
           } satisfies CodePuppyProjectsApi,
           directory: () => "/ws",
@@ -3767,7 +3779,7 @@ describe("REQ-109 #595 BYOK 可选择性(真 DOM)", () => {
           ...projects,
           startChat: async () => {
             chats++
-            return undefined
+            return startedAs(undefined)
           },
         },
         directory: () => "/workspace",
@@ -3815,7 +3827,7 @@ describe("REQ-109 #595 BYOK 可选择性(真 DOM)", () => {
           ...projects,
           startChat: async () => {
             chats++
-            return undefined
+            return startedAs(undefined)
           },
         },
         directory: () => "/workspace",
@@ -4411,7 +4423,7 @@ describe("#1353 发送前按已同步的关键词拦截并提示", () => {
           ...projects,
           startChat: async (_dir, body) => {
             startChatCalls.push(body)
-            return "s1"
+            return startedAs("s1")
           },
         },
         directory: () => "/workspace",
@@ -5278,7 +5290,7 @@ describe("media attachments in the production composer", () => {
     } } })
     const mounted = mount(() => createComponent(CodePuppyComposerRuntime, {
       mode: "home", directory: () => "/project", command, initialText: "总结视频",
-      projects: { ...projects, startChat: async (_directory, _text, parts) => { sent.push(parts ?? []); return "session" } },
+      projects: { ...projects, startChat: async (_directory, _text, parts) => { sent.push(parts ?? []); return startedAs("session") } },
       modelContract: { list: async () => platformModels, current: async () => undefined, switch: async () => {} },
     }))
     await waitFor(() => expect(composerModel()).not.toBeNull())

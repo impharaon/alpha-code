@@ -115,21 +115,26 @@ export function RailAccountMenu(props: {
   const refreshOnOpen = (open: boolean) => {
     if (open && accountIdentityKey(auth()) !== undefined) refreshAccountSummary()
   }
+  // 选中时调的函数只建一次:菜单开着时账户现值回来、条目重算,没变的项才是「同一项」,节点与键盘焦点留在原处。
+  const schemes = SCHEMES.map((scheme) => ({ ...scheme, select: () => props.setColorScheme(scheme.value) }))
+  const openSettings = () => props.onOpenSettings()
+  const checkUpdates = () => props.api.checkUpdates()
+  const openHelp = () => props.api.openLink(FEEDBACK_URL)
   const entries = (): MenuEntry[] => [
     ...accountMenuEntries(auth(), accountSummary(), actions),
     { kind: "separator" },
-    ...SCHEMES.map(
+    ...schemes.map(
       (scheme): MenuEntry => ({
         // 当前选中的方案打勾,其余显示各自图标。
         label: scheme.label,
         icon: scheme.value === props.colorScheme() ? "check" : scheme.icon,
-        onSelect: () => props.setColorScheme(scheme.value),
+        onSelect: scheme.select,
       }),
     ),
     { kind: "separator" },
-    { label: "设置", icon: "settings", shortcut: "Mod+,", onSelect: props.onOpenSettings },
-    { label: "检查更新", icon: "refresh", onSelect: props.api.checkUpdates },
-    { label: "帮助与反馈", icon: "circle-help", onSelect: () => props.api.openLink(FEEDBACK_URL) },
+    { label: "设置", icon: "settings", shortcut: "Mod+,", onSelect: openSettings },
+    { label: "检查更新", icon: "refresh", onSelect: checkUpdates },
+    { label: "帮助与反馈", icon: "circle-help", onSelect: openHelp },
   ]
   return (
     <DropdownMenu

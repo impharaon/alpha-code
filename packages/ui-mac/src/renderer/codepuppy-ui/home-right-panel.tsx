@@ -1,19 +1,20 @@
-// 首页右栏(desktop-ui-refresh BR-05,冻结稿 #home-right-panel;owner U-02)。
+// 首页右栏(desktop-ui-refresh BR-05,冻结稿 #home-right-panel;owner U-02;DESIGN-v033-plugins-preview-office §4.11)。
 //
-// 首页还没有对话,右栏只给当前项目(未选时就是默认工作区)的「文件」「终端」两页;「审查」「产物」
-// 进了对话才出现。页签条、文件视图、终端视图全部是会话页右栏的同一套 —— 本文件只做首页的接线:
-// 项目身份(sessionID 为空)、目录绑定的终端 provider、文件面板的无会话变体。
+// 首页还没有对话,右栏只给当前项目(未选时就是默认工作区)的「文件」「终端」与唯一动态「预览」;「审查」进了对话才出现。
+// 右栏本体与会话页是同一个 SessionRightRail —— 本文件只做首页的接线:项目身份(sessionID 为空)、目录绑定的终端 provider、
+// 按项目持有的预览 store,以及一次性预览请求(⌘K 文件结果、云作业交付项)的取走。
 // 开合读 session-workspace/right-panel-state 的全应用唯一信号(顶栏右侧开关读写它)。
-import { createEffect, createMemo, Show } from "solid-js"
-import { pendingPreview } from "../features/preview"
+import { createComputed, createEffect, createMemo, on, Show, untrack } from "solid-js"
+import { createPreviewStore, pendingPreview, takePreview, type PreviewSource } from "../features/preview"
+import { useServerSync } from "../stores/engine-sync"
 import { sandboxApplied } from "./sandbox-state"
-import { HomeRailFiles } from "./session-rail/files/session-rail-files"
 import {
   useCodePuppyTerminalEngineChannel,
   WorkspaceTerminalScope,
 } from "./session-rail/terminal/terminal-engine-adapter"
 import { rightPanelOpen, setRightPanelOpen } from "./session-workspace/right-panel-state"
 import {
+  identityKey,
   sameSessionIdentity,
   type CodePuppySessionIdentity,
   type CodePuppySessionLiveSnapshot,
@@ -32,24 +33,34 @@ export function HomeRightPanel(props: { directory: () => string | undefined; ser
     undefined,
     { equals: (left, right) => (left && right ? sameSessionIdentity(left, right) : left === right) },
   )
-  // ⌘K 文件结果投递到本项目:右栏默认收起,先展开;文件由右栏的文件页签取走并打开。
-  // 运行产物要进唯一预览位,首页这一版右栏还没有预览位(§4.11 换成 SessionRightRail 之后才有),不展开、不取走,留给会话页。
+  // 预览按项目持有:换项目就清空,上一个项目的预览不在下一个里重新打开;右栏收起再展开不丢。
+  const preview = createPreviewStore()
+  createComputed(on(() => identityKey(identity()), () => preview.reset(), { defer: true }))
+  // 投递到本项目的一次性预览请求:取走、补上本项目的工作区身份,在唯一预览位打开并展开右栏(右栏默认收起)。
+  // 目录不符的请求留着,等那个项目的右栏挂上来取(从别的项目打开交付项时,新对话页随后才挂)。
   createEffect(() => {
-    const request = pendingPreview()
-    if (request?.target.kind === "WorkspaceFile" && request.directory === identity()?.directory) setRightPanelOpen(true)
+    pendingPreview()
+    const current = identity()
+    const target = takePreview(current?.directory)
+    if (!current || !target) return
+    untrack(() => {
+      preview.open({ ...target, workspace: { serverKey: current.serverKey, directory: current.directory } } as PreviewSource)
+      setRightPanelOpen(true)
+    })
   })
   return (
     <Show when={rightPanelOpen() ? identity() : undefined} keyed>
       {(current) => (
         <WorkspaceTerminalScope directory={current.directory}>
-          <HomeRail identity={current} />
+          <HomeRail identity={current} preview={preview} />
         </WorkspaceTerminalScope>
       )}
     </Show>
   )
 }
 
-function HomeRail(props: { identity: CodePuppySessionIdentity }) {
+function HomeRail(props: { identity: CodePuppySessionIdentity; preview: ReturnType<typeof createPreviewStore> }) {
+  const sync = useServerSync()
   const snapshot: CodePuppySessionLiveSnapshot = {
     identity: props.identity,
     project: props.identity.directory,
@@ -64,15 +75,10 @@ function HomeRail(props: { identity: CodePuppySessionIdentity }) {
   return (
     <WorkspaceRightPanel
       live={live}
-      panels={{
-        files: (rail) => (
-          <HomeRailFiles
-            directory={props.identity.directory}
-            stillCurrent={() => live.accepts(props.identity)}
-            rail={rail}
-          />
-        ),
-      }}
+      // 文件页签的内容在 SessionRightRail 里(目录树 + 本次产出);这里只登记它可用。
+      panels={{ files: () => null }}
+      preview={props.preview}
+      files={{ listDir: (directory, sub) => sync.client.file.list(directory, sub) }}
       terminalChannel={terminalChannel}
       sandbox={sandboxApplied}
     />

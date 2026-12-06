@@ -18,7 +18,7 @@
 import { useLayout } from "../../../stores/layout"
 import { useServer } from "../../../stores/engine-server"
 import { useServerSync } from "../../../stores/engine-sync"
-import { createEffect, createMemo, createSignal, onCleanup, Show, untrack } from "solid-js"
+import { createEffect, createMemo, onCleanup, Show, untrack } from "solid-js"
 import type { CodePuppySessionLiveContext, SessionRailApi } from "../../session-workspace/session-workspace-shell"
 import { turnDiffsOf } from "../review/review-turn-diffs"
 import { sessionStateKey, statusByFile } from "./files-core"
@@ -79,37 +79,6 @@ function FilesPanel(props: { live: CodePuppySessionLiveContext; rail: SessionRai
         setActive: (tab) => tabs.setActive(tab),
       }}
       jumpToReview={(path) => props.rail.jumpToReview(path)}
-      rail={props.rail}
-    />
-  )
-}
-
-/**
- * 首页右栏的「文件」:只认项目目录,没有会话 —— 没有改动标,「已打开」列表只活在本面板里。
- * 其余(树、筛选、查看器、监听刷新)与会话页同一份 `WorkspaceFilesPanel`。
- */
-export function HomeRailFiles(props: { directory: string; stillCurrent: () => boolean; rail: SessionRailApi }) {
-  const [opened, setOpened] = createSignal<string[]>([])
-  const [active, setActive] = createSignal<string | undefined>(undefined)
-  return (
-    <WorkspaceFilesPanel
-      directory={props.directory}
-      stillCurrent={props.stillCurrent}
-      changeKinds={() => new Map()}
-      openedTabs={{
-        all: opened,
-        active,
-        open: (tab) => {
-          setOpened((current) => (current.includes(tab) ? current : [...current, tab]))
-          setActive(tab)
-        },
-        close: (tab) => {
-          setOpened((current) => current.filter((item) => item !== tab))
-          setActive((current) => (current === tab ? undefined : current))
-        },
-        setActive: (tab) => setActive(tab),
-      }}
-      jumpToReview={() => {}}
       rail={props.rail}
     />
   )

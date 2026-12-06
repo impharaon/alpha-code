@@ -140,7 +140,7 @@ export function relativeOf(directory: string, node: FileNode): string {
   return candidate.startsWith(base) ? candidate.slice(base.length) : node.path.replace(/^\/+/, "")
 }
 
-/** 一个 run 的交付清单:本地清单读不到记 `failure`;问了平台、平台那份读不到记 `cloudFailure`(可重试)。 */
+/** 一个 run 的交付清单:本地清单读不到记 `failure`;平台那份读不到记 `cloudFailure`(可重试)。 */
 export type RunGroup = { runId: string; cards: ArtifactCard[]; failure?: string; cloudFailure?: string }
 
 function ProducedFiles(props: FilesPanelProps) {
@@ -237,13 +237,10 @@ export async function loadRun(directory: string, runId: string): Promise<RunGrou
   const listed = await window.api.runArtifacts
     .list(directory, runId)
     .catch((error: unknown) => ({ ok: false as const, reason: error instanceof Error ? error.message : String(error) }))
-  // 本地清单读不到或还是空的,才去问平台有哪些产物(避免每次列表都对每个任务发一次网络请求)。
-  const asked = !listed.ok || listed.entries.length === 0
-  const cloud = asked
-    ? await window.api.cloud.artifacts(runId).catch((error: unknown) => ({ error: error instanceof Error ? error.message : String(error) }))
-    : undefined
-  const cloudArtifacts: CloudArtifactMeta[] | undefined = cloud && !("error" in cloud) ? cloud.artifacts : undefined
-  const cloudFailure = cloud && "error" in cloud ? { cloudFailure: cloud.error } : {}
+  // 每个 run 都问平台有哪些产物(§4.10):本机已经下好一件时,同一任务还在云端的兄弟件也要列出来;按 id 去重、本机优先(deriveCards)。
+  const cloud = await window.api.cloud.artifacts(runId).catch((error: unknown) => ({ error: error instanceof Error ? error.message : String(error) }))
+  const cloudArtifacts: CloudArtifactMeta[] | undefined = "error" in cloud ? undefined : cloud.artifacts
+  const cloudFailure = "error" in cloud ? { cloudFailure: cloud.error } : {}
   if (!listed.ok) return { runId, cards: deriveCards({ entries: [], legacyFiles: [], cloudArtifacts }), failure: listed.reason, ...cloudFailure }
   return { runId, cards: deriveCards({ entries: listed.entries, legacyFiles: listed.legacyFiles, cloudArtifacts }), ...cloudFailure }
 }

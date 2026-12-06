@@ -48,7 +48,8 @@ import {
   type PendingAttachmentRead,
 } from "./composer-attachments-core"
 import { ComposerAttachmentStrip } from "./attachment-cards"
-import { AttachmentChip } from "../design-system"
+import { AttachmentChip, DropdownMenu, Icon, type IconName, type MenuEntry } from "../design-system"
+import { registerComposer, type ComposerTarget } from "../stores/composer-channel"
 import {
   reviewCommentChipLabel,
   reviewCommentOutdated,
@@ -251,7 +252,8 @@ export function ChipPopover(props: {
       // 「接入其它服务」对话框开着时弹层先收起(只是看不见,对话框关掉后弹层随之关闭)。
       visibility: customServiceOpen() ? "hidden" : undefined,
       "min-width": `${minW}px`,
-      "max-width": `${Math.round(vw - 16)}px`,
+      // §4.9:输入框里弹出的菜单与选择器不宽于窗口减 24px,窄窗口也不越界。
+      "max-width": `${Math.round(vw - 24)}px`,
     }
     let room: number
     if (wr && wrap?.dataset.codepuppyComposerWrap === "home") {
@@ -478,16 +480,64 @@ const permLabel = (mode: PermMode) => t(PERM_TEXT[mode].label)
 
 type CommandApi = ReturnType<typeof useCommand>
 
-export function PermChip(props: { platform?: ReturnType<typeof desktopOS> } = {}) {
-  const mac = () => (props.platform ?? desktopOS()) === "macos"
+/** 菜单里一档的名字:macOS 的「自动」写明项目内沙盒(芯片菜单与「更多」同一句)。 */
+const permMenuLabel = (mode: PermMode, mac: boolean) => (mode === "allow" && mac ? t("codepuppy.composer.permAutoSandbox") : permLabel(mode))
+
+/** 运行权限的唯一选择入口(DESIGN-v033-shell-layout-a11y §4.9,#1928 R1 G6):芯片与「更多」都走 `pick`,
+ *  没有第二份状态。选无沙盒先弹同一个确认(`PermConfirmDialog`,输入框里只挂一个);确认关闭后焦点回到
+ *  发起这次选择的那个触发按钮 —— 用户点得到的那个就是当前看得见的那个。 */
+export type PermPicker = {
+  mac: () => boolean
+  pick: (mode: PermMode, trigger: () => HTMLElement | undefined) => void
+  confirming: () => boolean
+  returnFocus: () => HTMLElement | undefined
+  cancel: () => void
+  enable: () => void
+}
+
+export function createPermPicker(platform?: ReturnType<typeof desktopOS>): PermPicker {
   const [confirming, setConfirming] = createSignal(false)
+  let returnTo: () => HTMLElement | undefined = () => undefined
+  return {
+    mac: () => (platform ?? desktopOS()) === "macos",
+    confirming,
+    returnFocus: () => returnTo(),
+    pick(mode, trigger) {
+      if (mode === "unsandboxed" && composerPerm() !== "unsandboxed") {
+        returnTo = trigger
+        // 弹层已收起、刚才的选项不在了:先把焦点放回触发按钮,确认框才把它记成关闭后回去的地方(否则记成页面本身)。
+        trigger()?.focus()
+        setConfirming(true)
+        return
+      }
+      setComposerPerm(mode)
+      trigger()?.focus()
+    },
+    cancel: () => setConfirming(false),
+    enable: () => {
+      setComposerPerm("unsandboxed")
+      setConfirming(false)
+    },
+  }
+}
+
+export function PermConfirmDialog(props: { picker: PermPicker }) {
+  return (
+    <Dialog open={props.picker.confirming()} onClose={props.picker.cancel} title={t("codepuppy.composer.permUnsandboxedConfirm")}
+      description={t(props.picker.mac() ? "codepuppy.composer.permUnsandboxedBody" : "codepuppy.composer.permUnsandboxedBodyOther")}
+      restoreFocus={props.picker.returnFocus}
+      footer={<><button class="a-btn" type="button" autofocus onClick={props.picker.cancel}>{t("codepuppy.composer.permCancel")}</button><button class="a-btn a-perm-confirm" type="button" onClick={props.picker.enable}>{t("codepuppy.composer.permUnsandboxedEnable")}</button></>}
+    />
+  )
+}
+
+export function PermChip(props: { picker: PermPicker }) {
+  const mac = () => props.picker.mac()
   const { isOpen, toggle, close } = useChip()
   let btn: HTMLButtonElement | undefined
   const pick = (mode: PermMode) => {
     close()
-    if (mode === "unsandboxed" && composerPerm() !== "unsandboxed") { setConfirming(true); return }
-    setComposerPerm(mode)
-    btn?.focus()
+    props.picker.pick(mode, () => btn)
   }
   return (
     <div class="a-pop-wrap" data-kind="perm">
@@ -516,18 +566,13 @@ export function PermChip(props: { platform?: ReturnType<typeof desktopOS> } = {}
                 data-perm={mode}
                 onClick={() => pick(mode)}
               >
-                {PERM_ICON[mode]()} {mode === "allow" && mac() ? t("codepuppy.composer.permAutoSandbox") : permLabel(mode)} <span class="a-pop-desc">{mode === "allow" && !mac() ? t("codepuppy.composer.permAutoOtherHint") : t(PERM_TEXT[mode].hint)}</span>
+                {PERM_ICON[mode]()} {permMenuLabel(mode, mac())} <span class="a-pop-desc">{mode === "allow" && !mac() ? t("codepuppy.composer.permAutoOtherHint") : t(PERM_TEXT[mode].hint)}</span>
               </button>
             )}
           </For>
           <Show when={!mac()}><div class="a-pop-note" data-perm-platform="">{t("codepuppy.composer.permNoSandbox")}</div></Show>
         </ChipPopover>
       </Show>
-      <Dialog open={confirming()} onClose={() => setConfirming(false)} title={t("codepuppy.composer.permUnsandboxedConfirm")}
-        description={t(mac() ? "codepuppy.composer.permUnsandboxedBody" : "codepuppy.composer.permUnsandboxedBodyOther")}
-        restoreFocus={() => btn}
-        footer={<><button class="a-btn" type="button" autofocus onClick={() => setConfirming(false)}>{t("codepuppy.composer.permCancel")}</button><button class="a-btn a-perm-confirm" type="button" onClick={() => { setComposerPerm("unsandboxed"); setConfirming(false) }}>{t("codepuppy.composer.permUnsandboxedEnable")}</button></>}
-      />
     </div>
   )
 }
@@ -536,15 +581,15 @@ export function PermChip(props: { platform?: ReturnType<typeof desktopOS> } = {}
  * (build,不出控件);"plan"/第三方主档 = chip 呈现,点击关闭;开关入口在统一装配弹窗,
  * Shift+Tab 快捷切换;权限档压 agent 时(readonly / ask,`#1413`:permLocksAgent)模式不生效
  * (buildPromptRequest 强制该档的 agent),chip 如实置灰并在 title 里点名是哪一档压的。 */
+/** 权限档压住档位时的原因(计划芯片的悬停提示与「更多」的计划组同一句)。 */
+const planLockedReason = () => t("codepuppy.composer.planLocked", { tier: permLabel(composerPerm()) })
+
 function PlanChip() {
   const label = () => (composerAgent() === "plan" ? t("codepuppy.composer.plan") : composerAgent())
   const locked = () => permLocksAgent(composerPerm())
   // #1543(owner 2026-10-26 取代 #1476):底栏不写原因正文 —— 被权限档压住时芯片置灰,
   // 原因进悬停提示(Tooltip 同时经 aria-describedby 交给读屏)。
-  const tip = () =>
-    locked()
-      ? `${t("codepuppy.composer.planLocked", { tier: permLabel(composerPerm()) })} · ${t("codepuppy.composer.planEnabled")}`
-      : t("codepuppy.composer.planEnabled")
+  const tip = () => (locked() ? `${planLockedReason()} · ${t("codepuppy.composer.planEnabled")}` : t("codepuppy.composer.planEnabled"))
   return (
     <Show when={composerAgent()}>
       <Tooltip label={tip()}>
@@ -574,20 +619,19 @@ function ModelChip(props: {
   hasWorkspace: () => boolean
   /** alpha-code#1558:当前所选模型的品牌;缺省 = 中性图形(未选 / 自定义节点 / 目录未到)。 */
   brand: () => string | undefined
-  /** `#1588` AC3:把「打开模型选择器」登记给会话页(回合错误卡「换模型」);缺席 = 不登记。 */
-  registerOpen?: (open: () => void) => () => void
+  /** 把「打开模型选择」交给输入框:会话页的「换模型」(`#1588` AC3)与窗口级通道(首次引导,#1947)都经它。 */
+  registerOpen: (open: () => void) => () => void
 }) {
   const { isOpen, toggle, close } = useChip()
   let btn: HTMLButtonElement | undefined
-  // 打开推到下一个宏任务:触发它的那次点击还要冒泡到 document,useChip 的外部点击监听会把同一拍打开的浮层关掉。
-  onMount(() => {
-    const unregister = props.registerOpen?.(() =>
-      setTimeout(() => {
-        if (!isOpen() && props.hasWorkspace()) toggle()
-      }, 0),
-    )
-    if (unregister) onCleanup(unregister)
-  })
+  /** 打开模型选择的唯一入口:按钮点击与登记出去的回调都走它(#1947)。零工作区不留死点(REQ-054①):
+   *  先引导选工作区,与发送按钮同一分支。 */
+  const openModelPicker = () => {
+    if (!props.hasWorkspace()) return props.onNeedWorkspace?.()
+    if (!isOpen()) toggle()
+  }
+  // 登记出去的那份推到下一个宏任务:触发它的那次点击还要冒泡到 document,useChip 的外部点击监听会把同一拍打开的浮层关掉。
+  onMount(() => onCleanup(props.registerOpen(() => setTimeout(openModelPicker, 0))))
   const label = () => {
     const projection = composerModelProjection()
     if (projection.status === "loading") return t("codepuppy.composer.modelReading")
@@ -604,12 +648,8 @@ function ModelChip(props: {
           aria-expanded={isOpen()}
           onClick={(e) => {
             stop(e)
-            if (!props.hasWorkspace()) {
-              // 零工作区不留死点(REQ-054①):引导先选工作区,与发送按钮同一分支。
-              props.onNeedWorkspace?.()
-              return
-            }
-            toggle()
+            if (isOpen()) close()
+            else openModelPicker()
           }}
         >
           {/* 图标跟着标签走:读取中 / 读取失败时标签不是模型名,图标也不是品牌。 */}
@@ -635,6 +675,32 @@ function ModelChip(props: {
   )
 }
 
+/** 推理档的派生状态(芯片与「更多」同一份):档位、能不能调、为什么不能调、选一档。 */
+function createEffortState(props: {
+  onSelect: (model: NonNullable<ReturnType<typeof composerModel>>) => Promise<void>
+  modelChainReady: () => boolean
+}) {
+  const variants = () => composerModel()?.variants ?? []
+  const supported = () => variants().length > 0
+  return {
+    variants,
+    supported,
+    blocked: () => composerModelProjection().status !== "ready" || !props.modelChainReady(),
+    /** 「为什么不能用」;能用时为 undefined。#1543:芯片原因进悬停提示,「更多」里写在每一项上。 */
+    reason: () => {
+      if (composerModelProjection().status === "loading") return t("codepuppy.composer.effortModelLoading")
+      if (composerModelProjection().status === "error") return t("codepuppy.composer.effortModelFailed")
+      if (!props.modelChainReady()) return t("codepuppy.composer.effortChainPending")
+      if (!composerModel()) return t("codepuppy.composer.effortNeedsModel")
+      return supported() ? undefined : t("codepuppy.composer.effortUnsupported")
+    },
+    select: (variant: string | null) => {
+      const model = composerModel()
+      return model ? props.onSelect(withModelVariant(model, variant)) : Promise.resolve()
+    },
+  }
+}
+
 /* ── effort chip:档位定义取目录 variants；session 当前值是服务端 Model.Ref 的 UI 投影。
  *    全链 ready 后才允许调档；无模型时弹层内嵌模型选择器就地选，有模型无档位时如实说明原因。── */
 function EffortChip(props: {
@@ -646,27 +712,9 @@ function EffortChip(props: {
 }) {
   const { isOpen, toggle, close } = useChip()
   let btn: HTMLButtonElement | undefined
-  const variants = () => composerModel()?.variants ?? []
-  const supported = () => variants().length > 0
+  const { variants, supported, blocked, reason, select } = createEffortState(props)
   const current = () => composerEffortSel() ?? t("codepuppy.composer.default")
-  const blocked = () => composerModelProjection().status !== "ready" || !props.modelChainReady()
-  const selectVariant = (variant: string | null) => {
-    const model = composerModel()
-    if (!model) return
-    void props
-      .onSelect(withModelVariant(model, variant))
-      .then(close)
-      .catch(() => {})
-  }
-  /** 芯片「为什么不能用」的原因;能用时为 undefined。#1543(owner 2026-10-26 取代 #1476):底栏不写原因正文,
-   *  原因进芯片的悬停提示(Tooltip 同时经 aria-describedby 交给读屏);浮层里的说明不变。 */
-  const reason = () => {
-    if (composerModelProjection().status === "loading") return t("codepuppy.composer.effortModelLoading")
-    if (composerModelProjection().status === "error") return t("codepuppy.composer.effortModelFailed")
-    if (!props.modelChainReady()) return t("codepuppy.composer.effortChainPending")
-    if (!composerModel()) return t("codepuppy.composer.effortNeedsModel")
-    return supported() ? undefined : t("codepuppy.composer.effortUnsupported")
-  }
+  const selectVariant = (variant: string | null) => void select(variant).then(close).catch(() => {})
   return (
     <div class="a-pop-wrap" data-kind="effort">
       <Tooltip label={reason() ?? t("codepuppy.composer.effortTitle")}>
@@ -740,6 +788,82 @@ function EffortChip(props: {
         </ChipPopover>
       </Show>
     </div>
+  )
+}
+
+/* ── 「更多」(DESIGN-v033-shell-layout-a11y §4.9,#1928):输入框窄于断点时权限、计划、推理档收进这里 ──
+ * 三组各一个标题,当前值带勾;每一项调的就是对应芯片的处理(权限走 `PermPicker.pick`,含无沙盒确认;计划带权限档压住时的
+ * 原因与自定义助手的名字;推理带芯片同一句不可用原因)。谁显示由 codepuppy-composer.css 的容器查询决定,不另设状态。 */
+function MoreChip(props: {
+  picker: PermPicker
+  onSelect: (model: NonNullable<ReturnType<typeof composerModel>>) => Promise<void>
+  modelChainReady: () => boolean
+}) {
+  let wrap: HTMLSpanElement | undefined
+  const trigger = () => wrap?.querySelector<HTMLElement>("button") ?? undefined
+  const effort = createEffortState(props)
+  const mark = (on: boolean): IconName => (on ? "circle-check" : "circle")
+  const planValue = (agent: string | null) => (agent === null ? t("codepuppy.composer.planOff") : agent === "plan" ? t("codepuppy.composer.plan") : agent)
+  const label = () =>
+    t("codepuppy.composer.moreLabel", {
+      perm: permLabel(composerPerm()),
+      plan: planValue(composerAgent()),
+      effort: effort.supported() ? (composerEffortSel() ?? t("codepuppy.composer.default")) : "—",
+    })
+  // 选中调的函数每项只建一次:菜单开着时条目重算,没变的项沿用原节点,键盘焦点留在原处(design-system/menu.tsx)。
+  const handlers = new Map<string, () => void>()
+  const handler = (key: string, run: () => void) => handlers.get(key) ?? (handlers.set(key, run), run)
+  const entries = (): MenuEntry[] => {
+    const agent = composerAgent()
+    const locked = permLocksAgent(composerPerm()) ? { message: planLockedReason() } : undefined
+    const why = effort.reason()
+    return [
+      { kind: "label", label: t("codepuppy.composer.permissions") },
+      ...PERM_MODES.map(
+        (mode): MenuEntry => ({
+          label: permMenuLabel(mode, props.picker.mac()),
+          icon: mark(composerPerm() === mode),
+          onSelect: handler(`perm:${mode}`, () => props.picker.pick(mode, trigger)),
+        }),
+      ),
+      { kind: "separator" },
+      { kind: "label", label: t("codepuppy.composer.planMode") },
+      { label: t("codepuppy.composer.planOff"), icon: mark(agent === null), onSelect: handler("plan:off", () => setComposerAgent(null)) },
+      { label: t("codepuppy.composer.plan"), icon: mark(agent === "plan"), disabledReason: locked, onSelect: handler("plan:plan", () => setComposerAgent("plan")) },
+      ...(agent !== null && agent !== "plan"
+        ? [{ label: agent, icon: mark(true), disabledReason: locked, onSelect: handler(`plan:${agent}`, () => setComposerAgent(agent)) } satisfies MenuEntry]
+        : []),
+      { kind: "separator" },
+      { kind: "label", label: t("codepuppy.composer.effort") },
+      ...[null, ...effort.variants()].map(
+        (variant): MenuEntry => ({
+          label: variant ?? t("codepuppy.composer.default"),
+          icon: mark(composerEffortSel() === variant),
+          disabledReason: why ? { message: why } : undefined,
+          onSelect: handler(`effort:${variant ?? ""}`, () => void effort.select(variant).catch(() => {})),
+        }),
+      ),
+    ]
+  }
+  return (
+    <span class="a-pop-wrap" data-kind="more" ref={wrap}>
+      <DropdownMenu
+        label={label()}
+        triggerClass="a-chip a-chip-more"
+        contentClass="a-comp-more-menu"
+        placement="bottom-start"
+        // 非模态,与被它替下的三个芯片弹层一致。模态菜单收起后隔一帧才撤掉它给页面加的读屏隐藏;无沙盒确认框
+        // 若在这一帧里打开,会把这份隐藏记成「原状」、关闭时写回,整页从此对读屏不可见(真浏览器实测)。
+        modal={false}
+        entries={entries()}
+        trigger={
+          <>
+            <Icon name="more" size={14} />
+            {t("codepuppy.composer.more")}
+          </>
+        }
+      />
+    </span>
   )
 }
 
@@ -1214,6 +1338,25 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
     const unregister = props.sessionDock?.registerFocus?.(() => taRef?.focus())
     if (unregister) onCleanup(unregister)
   })
+  // 模型芯片交出的「打开模型选择」:会话页另外登记给会话工作区的通道(时间线「换模型」,`#1588` AC3)。
+  let modelPicker: (() => void) | undefined
+  const registerModelPicker = (open: () => void) => {
+    modelPicker = open
+    const unregister = props.mode === "session" ? props.sessionDock?.registerModelPicker?.(open) : undefined
+    return () => {
+      if (modelPicker === open) modelPicker = undefined
+      unregister?.()
+    }
+  }
+  // 窗口级输入框通道(DESIGN-v033-shell-layout-a11y §4.12,#1959、#1947):首页与会话页都登记,⌘K 打开会话后的聚焦与
+  // 首次引导的「选择模型」按目标交给对的那个输入框。会话页按当前 sessionID 登记,换代即重登。
+  createEffect(() => {
+    const sessionID = props.sessionID?.()
+    const target: ComposerTarget | undefined =
+      props.mode === "home" ? { kind: "home" } : sessionID ? { kind: "session", sessionID } : undefined
+    if (target) onCleanup(registerComposer({ target, focus: () => taRef?.focus(), openModelPicker: () => modelPicker?.() }))
+  })
+  const permPicker = createPermPicker()
   const placeholder = () => {
     if (approvalPending()) return t("codepuppy.composer.placeholderDecision")
     if (running()) return t("codepuppy.composer.placeholderQueue")
@@ -2339,8 +2482,13 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
       </Switch>
       <div class="a-comp-bar">
         <AddButton expanded={auto.assembleOpen("plus")} onOpen={() => auto.toggleAssemble("plus")} />
-        <PermChip />
+        <PermChip picker={permPicker} />
         <PlanChip />
+        <MoreChip
+          picker={permPicker}
+          onSelect={selectComposerModel}
+          modelChainReady={() => modelChainState() === "ready" && !runtimeUnavailable()}
+        />
         <div class="a-comp-grow" />
         {/* 上下文圆环 + 本次带入了什么(AC-12;features/memory 的 ContextMeter,数据来自 main 读引擎会话)。首页无会话,不渲染。 */}
         <ContextMeter session={contextSession()} refreshKey={running()} />
@@ -2353,7 +2501,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
           onNeedWorkspace={props.onNeedWorkspace}
           hasWorkspace={hasWorkspace}
           brand={() => modelBrandOf(composerModel(), modelCatalog())}
-          registerOpen={props.mode === "session" ? props.sessionDock?.registerModelPicker : undefined}
+          registerOpen={registerModelPicker}
         />
         <EffortChip
           contract={modelContract}
@@ -2405,6 +2553,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
       onPlugins={() => setExtHubOpen(true)}
     />
     <auto.Menu />
+    <PermConfirmDialog picker={permPicker} />
     </div>
   )
 }

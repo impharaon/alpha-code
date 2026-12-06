@@ -15,6 +15,7 @@
 .a-comp {
   position: relative;
   z-index: 2; /* 压在托盘之上:托盘上缘缩进输入框下沿 14px */
+  container-type: inline-size; /* §4.9(#1928):工具条按输入框自身的宽度收「更多」,不看窗口 */
 }
 .a-comp-input {
   display: block;
@@ -40,13 +41,14 @@
   outline: none !important;
   box-shadow: none !important;
 }
+/* §4.9(#1928):工具条永远单行,发送永远在最右。窄了先截模型标签(不窄于 84px),输入框窄于断点再把权限、计划、
+ * 推理档收进「更多」(见文件末尾的容器查询)。 */
 .a-comp-bar {
   display: flex;
   align-items: center;
   gap: 4px;
-  min-height: 44px; /* 窄容器(会话页+审查面板)chips 换行时允许长高 —— 溢出框外=点不到(真机实测) */
-  flex-wrap: wrap;
-  row-gap: 0;
+  min-height: 44px;
+  flex-wrap: nowrap;
   padding: 6px 8px 8px 10px;
 }
 /* 对话页的输入区更矮(稿 .dock .comp-input) */
@@ -167,8 +169,13 @@
   outline: 2px dashed var(--a-accent);
   outline-offset: -2px;
 }
-/* 模型名先截断省略,尽量保住单行 */
+/* 模型名先截断省略,保住单行;最窄 84px,不会被压没(§4.9 R1 G6)。芯片外层与按钮都允许收窄,标签才收得动。 */
+.a-pop-wrap[data-kind="model"],
+.a-chip-model {
+  min-width: 0;
+}
 .a-chip-model .a-chip-label {
+  min-width: 84px;
   max-width: 132px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1199,4 +1206,35 @@
 .a-comp-cmt {
   display: inline-flex;
   min-width: 0;
+}
+
+/* ── §4.9(#1928)「更多」──
+ * 断点 = 实测整条工具条的固有宽度:最长的权限档(全部批准 · 无沙盒)+ 计划 + 上下文圆环 + 推理档 + 截到 84px 的模型标签,
+ * 输入框内宽 557px(test-visual 场景 composer-session,Chrome 实测),取 560。比它窄就收起三颗低频芯片,露出「更多」。 */
+.a-pop-wrap[data-kind="more"] {
+  display: none;
+}
+@container (width < 560px) {
+  .a-pop-wrap[data-kind="perm"],
+  .a-chip-plan,
+  .a-pop-wrap[data-kind="effort"] {
+    display: none;
+  }
+  .a-pop-wrap[data-kind="more"] {
+    display: inline-flex;
+  }
+}
+/* 输入框里弹出的菜单不宽于窗口;禁用原因折到第二行时这一项随之长高。 */
+.a-comp-more-menu {
+  max-width: calc(100vw - 24px);
+}
+.a-comp-more-menu .ui-option {
+  height: auto;
+  min-height: 30px;
+  padding-block: 5px;
+  white-space: normal;
+}
+/* 工具条里看得见的控件一样高:上下文圆环的按钮与芯片、发送键同为 30px。 */
+.a-comp-bar .cp-context__trigger {
+  height: 30px;
 }

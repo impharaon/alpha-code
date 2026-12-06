@@ -97,6 +97,48 @@ function fixture() {
   }
   return { root, source, caller, input, deferred, queried: () => queried }
 }
+describe("document preview conversion", () => {
+  test("a cancellation that lands while the converted PDF is being resolved removes the job and reports cancelled", async () => {
+    const f = fixture()
+    const { pptxContainer } = await import("../../ui-mac/test-component/office-container.fixture")
+    const source = join(f.root, "deck.pptx")
+    writeFileSync(source, pptxContainer())
+    const libreoffice = join(f.input.documentRuntimeRoot, "libreoffice")
+    mkdirSync(libreoffice, { recursive: true })
+    writeFileSync(join(libreoffice, "soffice"), "")
+    const controller = new AbortController()
+    let pdf = ""
+    const convert = createDocumentPreviewConverter({
+      python: "/bundled/python3",
+      assets: f.input.assets,
+      documentRuntimeRoot: f.input.documentRuntimeRoot,
+      renderScript: join(f.root, "render_document.py"),
+      execute: async (job) => {
+        mkdirSync(join(job.jobRoot, "pdf"))
+        pdf = join(job.jobRoot, "pdf", "source.pdf")
+        writeFileSync(pdf, "%PDF-1.7\n")
+        return { stdout: JSON.stringify({ status: "converted", pdfPath: pdf, pdfSha256: "c".repeat(64) }), stderr: "", exitCode: 0 }
+      },
+    })
+    const fs = await import("node:fs/promises")
+    const resolve = fs.realpath
+    const cancelling = spyOn(fs, "realpath").mockImplementation((async (file: unknown, ...rest: unknown[]) => {
+      if (file === pdf) controller.abort()
+      return (resolve as (...args: unknown[]) => Promise<unknown>)(file, ...rest)
+    }) as never)
+    try {
+      const result = await convert(
+        { sourcePath: source, sourceSha256: createHash("sha256").update(readFileSync(source)).digest("hex"), python: "/bundled/python3", soffice: join(libreoffice, "soffice") },
+        controller.signal,
+      )
+      expect(result).toEqual({ status: "failed", code: "timeout", detail: "preview conversion cancelled" })
+      expect(readdirSync(join(f.input.documentRuntimeRoot, "jobs"))).toEqual([])
+    } finally {
+      cancelling.mockRestore()
+    }
+  })
+})
+
 describe("document render", () => {
   test("invalid business parameters do no filesystem/environment work", async () => {
     const f = fixture()

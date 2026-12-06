@@ -206,6 +206,7 @@ const {
   closeRailPreview,
   configureRailPreviewHighFidelity,
   openRailPreviewHighFidelity,
+  purgeRailPreviewJobs,
   railPreviewPlan,
   openRailPreview,
   openRailPreviewArtifact,
@@ -1191,6 +1192,49 @@ describe("PPTX 高保真:计划、转换校验与缓存、暂存与认领", () =
     expect(await opening).toMatchObject({ ok: false, code: "conversion-failed", detail: "file not found" })
     if (native.ok) expect(railPreviewStatus(native.previewId).ok).toBe(true)
     expect(FakeWebContentsView.instances[1]!.webContents.closed).toBe(true)
+  })
+
+  test("超过查看器上限的 PDF:转换回执不进缓存;缓存里已有的不算命中", async () => {
+    const source = deck()
+    const { sender } = attach()
+    const oversize = (file: string) => {
+      fs.writeFileSync(file, PDF)
+      fs.truncateSync(file, FILE_VIEWER_DOC_MAX_BYTES + 1)
+    }
+    convert = async () => {
+      const receipt = converted()
+      oversize(receipt.pdfPath)
+      return { ...receipt, pdfSha256: sha(fs.readFileSync(receipt.pdfPath)) }
+    }
+    expect(await openRailPreviewHighFidelity(sender as never, target(), BOUNDS)).toMatchObject({ ok: false, code: "conversion-failed" })
+    expect(fs.existsSync(cacheDir) ? fs.readdirSync(cacheDir) : []).toEqual([])
+    expect(fs.readdirSync(jobsDir)).toEqual([])
+    fs.mkdirSync(cacheDir, { recursive: true })
+    oversize(path.join(cacheDir, `${sha(fs.readFileSync(source))}.${PIN}.pdf`))
+    expect(await railPreviewPlan(target())).toEqual({ engine: "pdf", cached: false, slides: 3 })
+  })
+
+  test("暂存视图还在装载时这次被作废(读者关掉了预览)⇒ 暂存视图立刻销毁,不等它装载完", async () => {
+    deck()
+    const { sender } = attach()
+    const native = openRailPreview(sender as never, root, "deck.pptx", "office-pptx", BOUNDS)
+    const opening = openRailPreviewHighFidelity(sender as never, target(), BOUNDS)
+    for (let index = 0; index < 20 && FakeWebContentsView.instances.length < 2; index++) await new Promise((resolve) => setImmediate(resolve))
+    const staged = FakeWebContentsView.instances[1]!
+    expect(staged.webContents.closed).toBe(false)
+    if (native.ok) closeRailPreview(native.previewId)
+    expect(staged.webContents.closed).toBe(true)
+    expect(await opening).toMatchObject({ ok: false, detail: "superseded by a newer preview" })
+  })
+
+  test("启动清扫:jobs 下残留的 preview-* 作业目录删掉,别的目录不碰", () => {
+    fs.mkdirSync(path.join(jobsDir, "preview-orphan", "pdf"), { recursive: true })
+    fs.writeFileSync(path.join(jobsDir, "preview-orphan", "pdf", "source.pdf"), PDF)
+    fs.mkdirSync(path.join(jobsDir, "render-session-job"), { recursive: true })
+    purgeRailPreviewJobs()
+    expect(fs.readdirSync(jobsDir)).toEqual(["render-session-job"])
+    configureRailPreviewHighFidelity(undefined)
+    expect(() => purgeRailPreviewJobs()).not.toThrow()
   })
 
   test("IPC:计划与高保真打开都登记;坏参数 fail-closed", async () => {

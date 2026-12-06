@@ -450,6 +450,21 @@ describe("切换会话各自保留未发送的草稿", () => {
     expect(thumbs(shell.host)).toBe(0)
     expect(shell.engine.calls.filter((call) => /\/prompt$/.test(call.path))).toEqual([])
   })
+
+  test("超过两万字的未发送草稿,切到别的会话再回来一字不少(输入框本身不限长)", async () => {
+    const shell = await mountShell({ ...defaultScene(), inbox: [], forms: [], roots: [SESSION, OTHER] })
+    await waitFor(() => expect(input(shell.host) !== null).toBe(true))
+    const long = "季度经营明细逐行核对。".repeat(2_000) + "最后这句是用户的真正要求"
+    expect(long.length > 20_000).toBe(true)
+    typeDraft(input(shell.host)!, long)
+
+    // 草稿暂存是窗口级的,上一条用例留下的别的会话草稿还在;这里只关心 A 的这一段回来时完整。
+    await switchTo(shell, OTHER)
+    await switchTo(shell, SESSION)
+    await waitFor(() => expect(input(shell.host)?.value.length).toBe(long.length))
+    expect(input(shell.host)?.value === long).toBe(true)
+    expect(shell.engine.calls.filter((call) => /\/prompt$/.test(call.path))).toEqual([])
+  })
 })
 
 describe("输入框区的上下文圆环与顶栏「⋯」", () => {

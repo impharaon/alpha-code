@@ -26,7 +26,7 @@ import { acceptedEngineChannel, type CodePuppyTerminalEngineChannel } from "../s
 import { onMcpViewRequest } from "../mcp/mcp-app-view"
 import { TerminalRailPanel } from "../session-rail/terminal/terminal-rail-panel"
 import { createPreviewStore, pendingWorkspaceFile, SessionRightRail, takeWorkspaceFile, type PreviewStore, type RailTab } from "../../features/preview"
-import type { FileNode } from "../../../shared/engine-types"
+import type { FileNode, TurnPhase } from "../../../shared/engine-types"
 import { terminalRailAnyRunning } from "../session-rail/terminal/terminal-rail-state"
 import {
   clampRailWidth,
@@ -216,6 +216,21 @@ function WorkspaceTopbar(props: {
   turnWait?: Accessor<TimelineTurnWait | undefined>
 }) {
   const snapshot = () => props.live.current()
+  // `#1946`(DESIGN-v033 §4.8,R1 audit):运行中说当前阶段在做什么;没有阶段沿用「正在生成」。
+  const phaseLabel = (phase: TurnPhase | undefined) => {
+    switch (phase?.kind) {
+      case "admitted":
+        return t("codepuppy.session.statusAdmitted")
+      case "awaiting-first-token":
+        return t("codepuppy.session.statusAwaitingReply")
+      case "streaming":
+        return t("codepuppy.session.statusStreaming")
+      case "running-tool":
+        return t("codepuppy.session.statusRunningTool")
+      default:
+        return t("codepuppy.session.statusRunning")
+    }
+  }
   // `#1588` AC4(批准稿 #conv-header):与时间线工作过程标题同一优先级 —— 在等你 > 重试 > 生成;空闲不显示。
   const status = () => {
     const current = snapshot()
@@ -224,7 +239,7 @@ function WorkspaceTopbar(props: {
     if (wait?.kind === "approval") return { kind: "approval", label: t("codepuppy.session.statusWaitApproval") }
     if (wait?.kind === "question") return { kind: "question", label: t("codepuppy.session.statusWaitQuestion") }
     if (current.retrying) return { kind: "retry", label: t("codepuppy.session.statusRetrying") }
-    return { kind: "running", label: t("codepuppy.session.statusRunning") }
+    return { kind: "running", label: phaseLabel(current.phase) }
   }
   // `#1946`(DESIGN-v033 §4.8):当前回合阶段的真实已等待时长(now − since);不估进度、不设上限。
   const [now, setNow] = createSignal(Date.now())
@@ -266,7 +281,8 @@ function WorkspaceTopbar(props: {
             {current().label}
             <Show when={phaseWaited()}>
               {(waited) => (
-                <span class="a-swk-status-elapsed" data-codepuppy-turn-phase={waited().kind}>
+                // 时长每秒在变:对读屏隐藏,播报区只在阶段换了时说一次。
+                <span class="a-swk-status-elapsed" data-codepuppy-turn-phase={waited().kind} aria-hidden="true">
                   {waited().label}
                 </span>
               )}

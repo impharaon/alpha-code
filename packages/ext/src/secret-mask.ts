@@ -58,6 +58,8 @@ type CallState = {
   display?: ToolDisplaySnapshotV1
   /** Code Mode only: the inner calls as trusted facts, taken before each refresh. */
   toolCalls?: TrustedToolCall[]
+  /** Code Mode only: the grounding sentences the policy gave its inner calls (design §4.12), for this call's fallback. */
+  innerNotes?: Set<string>
   last?: Tool.Metadata
   published?: Tool.Metadata
   publish?: ToolContext["progress"]
@@ -208,6 +210,18 @@ export function createSecretMask(
   })
   /** Design §4.12, S6: the policy's grounding sentences a fallback keeps; only registered static tool-failure texts. */
   const groundingNotes = (notes: readonly string[] | undefined) => (notes ?? []).filter(isStaticToolFailureText)
+  /**
+   * A Code Mode inner call's grounding sentence reaches the model inside the outer call's output, so the outer call keeps
+   * it for its own fallback — only what the policy passed for the inner call, never read back from dynamic text.
+   */
+  const carryNotes = (call: MaskCall, tool: string, notes: readonly string[] | undefined) => {
+    const root = calls.get(toolCallKey(call))
+    if (root?.kind !== "execute" || tool === "execute") return
+    for (const note of groundingNotes(notes)) (root.innerNotes ??= new Set()).add(note)
+  }
+  /** What a fallback appends after the placeholder: this call's own notes, then its inner calls', each once. */
+  const fallbackNotes = (state: CallState | undefined, notes: readonly string[] | undefined) =>
+    [...new Set([...groundingNotes(notes), ...(state?.innerNotes ?? [])])]
   const content = async (item: Tool.Content): Promise<Tool.Content> => {
     if (item.type === "text") return { type: "text", text: text(item.text) }
     if (item.uri.startsWith("data:")) {
@@ -381,6 +395,7 @@ export function createSecretMask(
     result: async (input: { call: MaskCall; tool: string; facts: ToolFacts | undefined; result: Tool.Result; notes?: readonly string[] }): Promise<Tool.Result> => {
       const state = stateOf(input.call, input.tool)
       noteToolCalls(state, input.call, input.result.metadata)
+      carryNotes(input.call, input.tool, input.notes)
       try {
         if (!admitted(input.call)) throw secretMaskFailure("LOCATION_RELEASED", "Location released")
         await files.refresh()
@@ -421,7 +436,7 @@ export function createSecretMask(
           failed("progress", "call-hidden", cause, "tool-payload", input.tool)
         }
         const line = (value: string) => ({ type: "text" as const, text: value })
-        return { content: [line(ProtectedFiles.MASKING_FAILED_TEXT), ...groundingNotes(input.notes).map(line)], metadata: safe }
+        return { content: [line(ProtectedFiles.MASKING_FAILED_TEXT), ...fallbackNotes(state, input.notes).map(line)], metadata: safe }
       } finally {
         if (state) calls.delete(toolCallKey(input.call))
         settle()
@@ -430,6 +445,7 @@ export function createSecretMask(
     error: async (input: { call: MaskCall; tool: string; error: Tool.Error; notes?: readonly string[] }): Promise<Tool.Error> => {
       const state = stateOf(input.call, input.tool)
       noteToolCalls(state, input.call, input.error.metadata)
+      carryNotes(input.call, input.tool, input.notes)
       // Masking keeps the incoming class: Core recognises its errors by class (as in policy/display.ts).
       const Constructor = input.error.constructor as typeof ToolError
       try {
@@ -458,7 +474,7 @@ export function createSecretMask(
           failed("progress", "call-hidden", cause, "tool-payload", input.tool)
         }
         return new Constructor({
-          message: [ProtectedFiles.MASKING_FAILED_TEXT, ...groundingNotes(input.notes)].join("\n\n"),
+          message: [ProtectedFiles.MASKING_FAILED_TEXT, ...fallbackNotes(state, input.notes)].join("\n\n"),
           error: permissionCause(input.error, "hide"),
           metadata: hiddenMetadata(state, input.error.metadata),
         })

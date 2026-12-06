@@ -13,7 +13,7 @@ import { createSecretMask, replaceSecretBytes } from "./secret-mask"
 import { separatelyBundledEngine } from "./engine-runtime.harness"
 import type { ToolFacts } from "./policy/identity"
 import { DISPLAY_KEY } from "./policy/display"
-import { WRITE_APPROVED_RETRY_NOTE, WRITE_REFUSED_NOTE } from "./context-injection"
+import { NOTHING_PRODUCED_NOTE, WRITE_APPROVED_RETRY_NOTE, WRITE_REFUSED_NOTE } from "./context-injection"
 import { __resetCodePuppyCredentialsForTests, publishCodePuppyCredentials, resolveConnectorLeaf } from "../../util/src/codepuppy-credentials"
 
 const owned: string[] = []
@@ -590,4 +590,30 @@ test("#1943 a tool's own codepuppyDisplay never passes the unmasked path; only t
   const failing = await mask.error({ call: unknown, tool: "probe", error: new Tool.Error({ message: "failed", metadata: { [DISPLAY_KEY]: forged } }) })
   expect(failing.metadata).toEqual({})
   for (const output of [progress, result, bare, failing.metadata]) expect(JSON.stringify(output)).not.toContain(value)
+})
+
+// DESIGN-v033 §4.12, S6, R27 (R1 audit): a Code Mode inner call's grounding sentence reaches the model through the outer
+// call's output. When that output falls back to the placeholder, the outer call keeps its inner calls' registered static
+// notes (only the ones the policy passed, never read back from dynamic text), once each.
+test.each(["result", "error"] as const)("#1961 a Code Mode %s that falls back keeps its inner calls' grounding notes", async (terminal) => {
+  const { roots, values: [value] } = await setup()
+  const mask = createSecretMask(roots, [], () => {})
+  await mask.begin({ call, kind: "execute" })
+  const other = { ...call, id: "other" }
+  await mask.begin({ call: other, kind: "execute" })
+  await writeFile(path.join(roots.project, "credentials.json"), "{")
+  const inner = (tool: string, notes: string[]) =>
+    mask.error({ call, tool, error: new Tool.Error({ message: `Unable to write ${value}\n\n${notes[0] ?? ""}` }), notes })
+  await inner("codepuppy-word_write_docx", [NOTHING_PRODUCED_NOTE])
+  await inner("write", [WRITE_REFUSED_NOTE, `${WRITE_REFUSED_NOTE} ${value}`])
+  await inner("codepuppy-excel_excel_edit", [NOTHING_PRODUCED_NOTE])
+  const outer = terminal === "result"
+    ? (await mask.result({ facts: undefined, call, tool: "execute", result: { content: `ran ${value}`, metadata: { toolCalls: [] } } })).content
+    : (await mask.error({ call, tool: "execute", error: new Tool.Error({ message: `failed ${value}` }) })).message
+  const expected = [ProtectedFiles.MASKING_FAILED_TEXT, NOTHING_PRODUCED_NOTE, WRITE_REFUSED_NOTE]
+  expect(outer).toEqual(terminal === "result" ? expected.map((text) => ({ type: "text", text })) : expected.join("\n\n"))
+  expect(JSON.stringify(outer)).not.toContain(value)
+  // Another Code Mode call's inner notes stay with it.
+  const separate = await mask.result({ facts: undefined, call: other, tool: "execute", result: { content: "ran" } })
+  expect(separate.content).toEqual([{ type: "text", text: ProtectedFiles.MASKING_FAILED_TEXT }])
 })

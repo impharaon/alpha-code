@@ -202,6 +202,23 @@ test("#1551 定时任务拉回:产物没全部存到本机 ⇒ 历史记 failed,
     // #1951:作业 id 不是会话 id,不写进会话字段(过去写在 sessionID 里,运行行据此拼了一个打不开的会话地址)。
     expect(record && "sessionID" in record).toBe(false)
     expect(record?.summary).not.toContain("结果已拉回")
+    // 中文提示用全角标点。
+    expect(record?.summary).toBe("云端定时执行完成，但结果没有全部存到本机")
+  } finally {
+    automations = []
+    jobStatus = { error: "unused" }
+    saveResult = { ok: false, reason: "unused" }
+  }
+})
+
+test("定时任务拉回:产物全部存到本机 ⇒ 历史记 ok,摘要写「结果已拉回」(全角标点)", async () => {
+  automations = [{ ...TASK, cloudScheduleId: "sched_ok" }]
+  jobStatus = { job_id: "job_ok", status: "completed" }
+  saveResult = { ok: true, dir: "/project/.codepuppy/runs/job_ok", files: ["status.json"], warnings: [], failures: [] }
+  responses.push({ status: 200, body: JSON.stringify({ jobs: [{ schedule_id: "sched_ok", job_id: "job_ok", fired_at: 1_761_800_000_000 }] }) })
+  try {
+    expect(await schedules.pullCloudScheduleRuns()).toEqual({ pulled: 1 })
+    expect(savedTasks.at(-1)?.lastRun).toMatchObject({ status: "ok", summary: "云端定时执行完成（结果已拉回）" })
   } finally {
     automations = []
     jobStatus = { error: "unused" }

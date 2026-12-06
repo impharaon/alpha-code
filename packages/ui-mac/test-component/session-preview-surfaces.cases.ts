@@ -484,6 +484,18 @@ describe("输入框上方的停靠区", () => {
     expect(document.querySelector("[role='alertdialog']")).not.toBeNull()
   })
 
+  test("子会话发起的审批卡标出来源;本会话的不标", () => {
+    mount(() =>
+      dock.SessionDock({
+        approvals: [{ ...request("p1"), sessionID: "ses_child" }, request("p2")],
+        sourceOf: (sessionID: string) => (sessionID === "ses_child" ? "子会话 · 整理测试" : undefined),
+      }),
+    )
+    const cards = [...host.querySelectorAll(".ui-approval")]
+    expect(text(cards[0])).toContain("子会话 · 整理测试")
+    expect(text(cards[1])).not.toContain("子会话")
+  })
+
   test("连接器提问用表单作答(含多选);排队的后续输入可插入、移除", async () => {
     const replies: unknown[] = []
     const queued: string[] = []
@@ -524,7 +536,7 @@ describe("设置「自动批准权限」(#668)", () => {
   type Raw = { id: string; sessionID: string; action: string; resources: string[]; save?: string[]; metadata?: Record<string, unknown> }
   const raw = (id: string, extra: Partial<Raw> = {}): Raw => ({ id, sessionID: "s1", action: "shell", resources: ["ls"], save: ["ls *"], ...extra })
 
-  async function mountWatcher(autoApprove: boolean, requests: Raw[]) {
+  async function mountWatcher(autoApprove: boolean, requests: Raw[], sessions: unknown[] = []) {
     let engine: ReturnType<typeof fakeEngine>
     engine = fakeEngine([
       ["GET", /^\/api\/session\/([^/]+)\/permission\/([^/]+)$/, (_, m) => {
@@ -538,6 +550,7 @@ describe("设置「自动批准权限」(#668)", () => {
       }],
     ])
     engine.state.permissions = requests
+    engine.state.sessions = sessions
     Object.assign((window as unknown as { api: Record<string, unknown> }).api, { auth: { getState: () => new Promise(() => {}), subscribe: () => () => {} } })
     const server = fakeEngineServer(engine)
     mount(() =>
@@ -575,5 +588,19 @@ describe("设置「自动批准权限」(#668)", () => {
     await waitFor(() => dialogDecisions() > 0)
     await flush(20)
     expect(replies()).toEqual([])
+  })
+
+  // DESIGN-v033-plugins-preview-office §4.1:子会话发起的审批,卡头标出来源(子会话 + 标题);本会话发起的不标。
+  test("子会话发起的审批在卡头写明「子会话 · 标题」;根会话发起的不写", async () => {
+    const sessions = [
+      { id: "s1", projectID: "prj_1", location: { directory: "/p" }, title: "主对话", time: { created: 1, updated: 1 } },
+      { id: "ses_child", projectID: "prj_1", parentID: "s1", location: { directory: "/p" }, title: "整理测试", time: { created: 2, updated: 2 } },
+    ]
+    await mountWatcher(false, [raw("per_child", { sessionID: "ses_child" })], sessions)
+    await waitFor(() => document.querySelector(".a-permission-panel-title")?.textContent?.includes("子会话 · 整理测试") === true)
+    document.body.replaceChildren()
+    await mountWatcher(false, [raw("per_root")], sessions)
+    await waitFor(() => dialogDecisions() > 0)
+    expect(document.querySelector(".a-permission-panel-title")?.textContent).not.toContain("子会话")
   })
 })

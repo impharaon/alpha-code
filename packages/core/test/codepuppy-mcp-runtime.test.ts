@@ -1646,7 +1646,7 @@ test("a managed call without a trusted preparation is refused by name and never 
     const missing = await f.pinned.withCall({ signal: new AbortController().signal, deadline: Date.now() + 10_000, run: async (meta) => { sent++; return meta } }).catch((error: unknown) => error)
     expect(missing).toBeInstanceOf(McpToolError)
     expect(missing).toMatchObject({ code: "trusted_preparation_missing" })
-    expect((missing as Error).message).toContain("这次调用缺少应用的授权准备")
+    expect((missing as Error).message).toBe("这次调用缺少应用的授权准备，没有调用。（trusted_preparation_missing）")
     expect(sent).toBe(0)
   } finally { await f.close() }
 })
@@ -1662,7 +1662,7 @@ test("a refuted declaration refuses calls by name and recovers when the same con
     const refuted = await call().catch((error: unknown) => error)
     expect(refuted).toBeInstanceOf(McpToolError)
     expect(refuted).toMatchObject({ code: "trusted_preparation_refuted", tools: ["own"] })
-    expect((refuted as Error).message).toContain("视频组件和应用登记的不一致")
+    expect((refuted as Error).message).toBe("视频组件和应用登记的不一致，这次没有调用。（trusted_preparation_refuted）")
     expect(sent).toBe(0)
     await expect(f.request({})).rejects.toMatchObject({ code: -32600 })
     // 同一连接再次列出与声明一致的工具(例如服务器热更新后):回到 matched。

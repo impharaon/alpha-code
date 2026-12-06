@@ -158,10 +158,24 @@ function build(locale: Locale): Dictionary {
   return { ...base, ...native.ko, ...i18n.flatten(desktopKo) }
 }
 
+/** `<html lang>` 用的 BCP 47 标签(#1953):简体写 zh-Hans(与 index.html 首帧的初值同值),繁体 zh-Hant,巴西葡语 pt-BR,其余原样。 */
+export function htmlLangOf(locale: Locale): string {
+  if (locale === "zh") return "zh-Hans"
+  if (locale === "zht") return "zh-Hant"
+  if (locale === "br") return "pt-BR"
+  return locale
+}
+
+/** 文档语言随界面语言。没有 DOM 的单测照常加载本模块;`dir` 不改。 */
+function applyDocumentLang(locale: Locale) {
+  if (typeof document !== "undefined") document.documentElement.lang = htmlLangOf(locale)
+}
+
 const state = {
   locale: detectLocale(),
   init: undefined as Promise<Locale> | undefined,
 }
+applyDocumentLang(state.locale)
 
 const [dictionary, setDictionary] = createSignal(build(state.locale))
 const translate = i18n.translator(dictionary, i18n.resolveTemplate)
@@ -178,6 +192,7 @@ export function currentLocale(): Locale {
 export function setLocale(locale: Locale) {
   state.locale = locale
   setDictionary(build(locale))
+  applyDocumentLang(locale)
   return locale
 }
 

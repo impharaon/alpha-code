@@ -47,9 +47,17 @@ function Entries(props: { parts: MenuParts; entries: ReadonlyArray<MenuEntry> })
   )
 }
 
-export function DropdownMenu(props: { trigger: JSX.Element; triggerClass?: string; label: string; entries: ReadonlyArray<MenuEntry>; placement?: "bottom-start" | "bottom-end" }) {
+export function DropdownMenu(props: {
+  trigger: JSX.Element
+  triggerClass?: string
+  label: string
+  entries: ReadonlyArray<MenuEntry>
+  placement?: "bottom-start" | "bottom-end"
+  /** 菜单打开 / 关闭时回调(例如打开时取新菜单里要显示的数)。 */
+  onOpenChange?: (open: boolean) => void
+}) {
   return (
-    <KDropdownMenu placement={props.placement ?? "bottom-end"} gutter={4}>
+    <KDropdownMenu placement={props.placement ?? "bottom-end"} gutter={4} onOpenChange={props.onOpenChange}>
       <KDropdownMenu.Trigger class={props.triggerClass ?? "ui-iconbtn"} aria-label={props.label}>
         {props.trigger}
       </KDropdownMenu.Trigger>

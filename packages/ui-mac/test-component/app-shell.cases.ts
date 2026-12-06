@@ -897,6 +897,148 @@ describe("对话左栏", () => {
     await flush(10)
     expect(fake.renames).toEqual([["s1", "回车的名字"], ["s1", "按钮的名字"]])
   })
+
+  // #1927(DESIGN-v033-shell-layout-a11y §4.8):项目标题收起/展开、会话行缩进、打开收起项目里的会话会展开它。
+  test("#1927 项目可收起:标题是带 aria-expanded 的按钮(菜单不嵌在里面);收起后不显示会话;打开它里面的会话就展开并滚到那一行", async () => {
+    const sidebarState = await import("../src/renderer/sidebar/sidebar-state")
+    const shell = await import("../src/renderer/shell/index")
+    const fake = fakeProjects([
+      project("/work/app", [session("s1", "修复登录", "/work/app")]),
+      project("/work/site", [session("s2", "改首页", "/work/site")]),
+    ])
+    const [active, setActive] = createSignal<string | undefined>("s2")
+    const scrolled: string[] = []
+    const original = HTMLElement.prototype.scrollIntoView
+    HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
+      scrolled.push(text(this))
+    }
+    try {
+      mount(() =>
+        shell.ChatSidebar({ projects: fake.api, activeSessionId: active, onOpenSession: () => {}, onNewChat: () => {}, onOpenProject: () => {}, onSearch: () => {} }),
+      )
+      await flush(5)
+      const titleOf = (name: string) => [...host.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")].find((button) => text(button) === name)
+      expect(titleOf("app")!.getAttribute("aria-expanded")).toBe("true")
+      expect(titleOf("app")!.querySelector("[aria-label='app 的操作']")).toBeNull()
+      expect(host.querySelector("[aria-label='app 的操作']")).not.toBeNull()
+      const row = (label: string) => [...host.querySelectorAll(".cs-item")].find((item) => text(item) === label)
+      expect(row("修复登录")!.classList.contains("sub")).toBe(true)
+
+      click(titleOf("app"))
+      await flush(5)
+      expect(titleOf("app")!.getAttribute("aria-expanded")).toBe("false")
+      expect(row("修复登录")).toBeUndefined()
+      expect(sidebarState.isProjectCollapsed("/work/app")).toBe(true)
+      expect(row("改首页")).not.toBeUndefined()
+
+      setActive("s1")
+      await flush(5)
+      expect(titleOf("app")!.getAttribute("aria-expanded")).toBe("true")
+      expect(row("修复登录")).not.toBeUndefined()
+      expect(scrolled).toContain("修复登录")
+    } finally {
+      HTMLElement.prototype.scrollIntoView = original
+      sidebarState.setProjectCollapsed("/work/app", false)
+    }
+  })
+
+  test("#1927 同名项目消歧:重名显示「名称 · 父目录名」,父目录也重名退到完整路径;已归档用同一规则", async () => {
+    const shell = await import("../src/renderer/shell/index")
+    const fake = fakeProjects([
+      project("/a/client/app", [session("s1", "一", "/a/client/app")]),
+      project("/b/server/app", [session("s2", "二", "/b/server/app")]),
+      project("/c/web/site", [session("s3", "三", "/c/web/site")]),
+      project("/d/web/site", [session("s4", "四", "/d/web/site")]),
+      project("/e/docs", [session("s5", "五", "/e/docs")]),
+    ])
+    mount(() => shell.ChatSidebar({ projects: fake.api, onOpenSession: () => {}, onNewChat: () => {}, onOpenProject: () => {}, onSearch: () => {} }))
+    await flush(5)
+    const titles = [...host.querySelectorAll("button[aria-expanded]")].map((button) => text(button))
+    expect(titles).toEqual(["app · client", "app · server", "/c/web/site", "/d/web/site", "docs"])
+    expect(shell.archivedProjects(new Set(["/a/client/app", "/b/server/app", "/e/docs"])).map((entry) => entry.name)).toEqual([
+      "app · client",
+      "app · server",
+      "docs",
+    ])
+  })
+})
+
+describe("左栏宽度(#1927)", () => {
+  test("拖分隔条实时改根上的 --ui-sidebar-w,松手才写 codepuppy.sidebar.width;键盘每步 16;四个模式共用;收起时为 0 且没有分隔条", async () => {
+    ;(window as unknown as { api: unknown }).api = {
+      auth: { subscribe: () => () => {}, getState: async () => ({ signedIn: false }) },
+      settings: { read: async () => ({ ok: true, value: CODEPUPPY_SETTINGS_DEFAULTS, revision: "0" }) },
+      ext: { listInstalls: async () => ({ global: [], project: [] }) },
+      activity: { snapshot: async () => ({ revision: 0, items: [] }), onUpdate: () => () => {}, cancel: async () => ({ ok: true }) },
+    }
+    const sidebarState = await import("../src/renderer/sidebar/sidebar-state")
+    localStorage.removeItem("codepuppy.sidebar.width")
+    sidebarState.setSidebarWidth(248)
+    sidebarState.setSidebarCollapsed(false)
+    const { CommandProvider } = await import("../src/renderer/stores/commands")
+    const { ThemeProvider } = await import("../src/renderer/stores/theme")
+    const shell = await import("../src/renderer/shell/index")
+    const projects = { store: { projects: [], ready: true, error: false }, reload: async () => {} } as never
+    mount(() =>
+      CommandProvider({
+        mac: true,
+        get children() {
+          return ThemeProvider({
+            defaultThemeId: "codepuppy",
+            get children() {
+              return shell.AppShell({
+                projects,
+                server: () => undefined,
+                directory: () => "/work/app",
+                chat: () => "对话正文",
+                onOpenSession: () => {},
+                onNewChat: () => {},
+                onOpenProject: () => {},
+                railApi: { login() {}, logout() {}, openLink() {}, checkUpdates() {}, installUpdate() {}, subscribeUpdater: () => () => {} },
+              })
+            },
+          })
+        },
+      }),
+    )
+    await flush(5)
+    const root = () => host.querySelector<HTMLElement>(".ui-app-shell")!
+    const width = () => root().style.getPropertyValue("--ui-sidebar-w")
+    const sep = () => host.querySelector<HTMLElement>(".ui-app-shell [role='separator'][aria-label='调整左栏宽度']")
+    try {
+      expect(width()).toBe("248px")
+      expect(sep()!.getAttribute("aria-valuemin")).toBe("200")
+      expect(sep()!.getAttribute("aria-valuemax")).toBe(String(Math.max(200, window.innerWidth - 48 - 480)))
+
+      sep()!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, clientX: 248 }))
+      window.dispatchEvent(new PointerEvent("pointermove", { clientX: 300 }))
+      await flush()
+      expect(width()).toBe("300px")
+      expect(localStorage.getItem("codepuppy.sidebar.width")).toBeNull()
+      window.dispatchEvent(new PointerEvent("pointerup", { clientX: 300 }))
+      await flush()
+      expect(localStorage.getItem("codepuppy.sidebar.width")).toBe("300")
+
+      key(sep(), "ArrowRight")
+      await flush()
+      expect(width()).toBe("316px")
+      expect(localStorage.getItem("codepuppy.sidebar.width")).toBe("316")
+
+      click(host.querySelector(`.rail [aria-label="设置"]`))
+      await flush(5)
+      expect(width()).toBe("316px")
+      expect(sep()).not.toBeNull()
+
+      sidebarState.setSidebarCollapsed(true)
+      await flush()
+      expect(width()).toBe("0px")
+      expect(sep()).toBeNull()
+    } finally {
+      sidebarState.setSidebarCollapsed(false)
+      sidebarState.setSidebarWidth(248)
+      localStorage.removeItem("codepuppy.sidebar.width")
+    }
+  })
 })
 
 describe("单一顶栏与顶栏右侧", () => {

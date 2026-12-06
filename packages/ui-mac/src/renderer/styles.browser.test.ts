@@ -108,3 +108,26 @@ test("时间线生图卡:大图整张缩进方形画框(直出图片与渲染器
     expect(boxes).toEqual([{ frame: 300, inside: true }, { frame: 300, inside: true }])
   } finally { await page.close() }
 })
+
+// #1927 / #1930(DESIGN-v033-shell-layout-a11y §4.1 / §4.2 / §4.8):外壳高度跟随 #root(不是视口);
+// 顶栏标题与左栏同读一个有效宽度 --ui-sidebar-w(收起时为 0),左栏本身也读它。
+test("外壳高度跟随 #root;顶栏标题与左栏读同一个有效宽度 --ui-sidebar-w", async () => {
+  const page = await layoutPage({ width: 1000, height: 700 }, ["styles.css", "design-system/components.css"], `
+    <div id="root" style="height: 500px">
+      <div class="ui-root ui-app-shell fr" style="--ui-sidebar-w: 0px">
+        <header class="tb"><div class="tb-title">对话</div></header>
+        <div class="box"><aside class="cs"></aside><main class="main"></main></div>
+      </div>
+    </div>`)
+  try {
+    const measure = () =>
+      page.evaluate(() => ({
+        shell: document.querySelector(".ui-app-shell")!.getBoundingClientRect().height,
+        title: document.querySelector(".tb-title")!.getBoundingClientRect().left,
+        sidebar: document.querySelector(".cs")!.getBoundingClientRect().width,
+      }))
+    expect({ ...(await measure()), sidebar: undefined }).toEqual({ shell: 500, title: 64, sidebar: undefined })
+    await page.evaluate(() => (document.querySelector(".ui-app-shell") as HTMLElement).style.setProperty("--ui-sidebar-w", "300px"))
+    expect(await measure()).toEqual({ shell: 500, title: 364, sidebar: 300 })
+  } finally { await page.close() }
+})

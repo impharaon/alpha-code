@@ -252,6 +252,94 @@ describe("Tabs.fill(#1929)", () => {
   })
 })
 
+describe("左栏调宽与项目标题(#1927)", () => {
+  const sep = () => host.querySelector<HTMLElement>(".ui-app-shell [role='separator']")
+  const shellRoot = () => host.querySelector<HTMLElement>(".ui-app-shell")!
+
+  test("AppShell 在左栏右缘挂受控分隔条:拖动实时 onMove、松手 onCommit,按键 ±16;有效宽度只写在根上的 --ui-sidebar-w", async () => {
+    const [width, setWidth] = createSignal(300)
+    const moves: number[] = []
+    const commits: number[] = []
+    mount(() =>
+      ds.AppShell({
+        modules: [{ id: "chat", label: "对话", icon: "message" }],
+        mode: "chat",
+        onModeChange: () => {},
+        pages: { chat: () => "主区" },
+        sidebar: ds.ContextualSidebar({ label: "左栏", children: "列表" }),
+        get sidebarWidth() {
+          return width()
+        },
+        sidebarResize: {
+          min: 200,
+          max: () => 520,
+          onMove: (next: number) => {
+            moves.push(next)
+            setWidth(next)
+          },
+          onCommit: (next: number) => commits.push(next),
+        },
+      }),
+    )
+    await flush()
+    expect(shellRoot().style.getPropertyValue("--ui-sidebar-w")).toBe("300px")
+    expect([sep()!.getAttribute("aria-valuemin"), sep()!.getAttribute("aria-valuemax"), sep()!.getAttribute("aria-valuenow")]).toEqual(["200", "520", "300"])
+    expect(sep()!.getAttribute("aria-orientation")).toBe("vertical")
+
+    sep()!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, clientX: 300 }))
+    window.dispatchEvent(new PointerEvent("pointermove", { clientX: 360 }))
+    await flush()
+    expect(shellRoot().style.getPropertyValue("--ui-sidebar-w")).toBe("360px")
+    expect(commits).toEqual([])
+    window.dispatchEvent(new PointerEvent("pointermove", { clientX: 900 }))
+    window.dispatchEvent(new PointerEvent("pointerup", { clientX: 900 }))
+    await flush()
+    expect(moves).toEqual([360, 520])
+    expect(commits).toEqual([520])
+    expect(sep()!.getAttribute("aria-valuenow")).toBe("520")
+
+    sep()!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true, cancelable: true }))
+    await flush()
+    expect(commits).toEqual([520, 504])
+    expect(shellRoot().style.getPropertyValue("--ui-sidebar-w")).toBe("504px")
+  })
+
+  test("没有左栏时没有分隔条;不传 sidebarWidth 时根上不写 --ui-sidebar-w", async () => {
+    mount(() => ds.AppShell({ modules: [{ id: "chat", label: "对话", icon: "message" }], mode: "chat", onModeChange: () => {}, pages: { chat: () => "主区" } }))
+    await flush()
+    expect(sep()).toBeNull()
+    expect(shellRoot().style.getPropertyValue("--ui-sidebar-w")).toBe("")
+  })
+
+  test("SidebarSection 可收起:只有标题是带 aria-expanded 的按钮,操作按钮是它的兄弟不嵌套;收起时不渲染子项", async () => {
+    const [collapsed, setCollapsed] = createSignal(false)
+    let toggles = 0
+    mount(() =>
+      ds.SidebarSection({
+        title: "app",
+        get collapsible() {
+          return { collapsed: collapsed(), onToggle: () => (toggles++, setCollapsed(!collapsed())) }
+        },
+        actions: ds.IconButton({ icon: "more", label: "app 的操作", onClick: () => {} }),
+        children: ds.SidebarItem({ label: "修复登录", onSelect: () => {}, sub: true }),
+      }),
+    )
+    await flush()
+    const title = () => [...host.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")]
+    expect(title().length).toBe(1)
+    expect(text(title()[0])).toBe("app")
+    expect(title()[0].getAttribute("aria-expanded")).toBe("true")
+    expect(title()[0].querySelector("button")).toBeNull()
+    expect(host.querySelector("[aria-label='app 的操作']")!.closest("button[aria-expanded]")).toBeNull()
+    expect(text(host)).toContain("修复登录")
+    click(title()[0])
+    await flush()
+    expect(toggles).toBe(1)
+    expect(title()[0].getAttribute("aria-expanded")).toBe("false")
+    expect(text(host)).not.toContain("修复登录")
+  })
+})
+
 describe("SettingRow", () => {
   test("idle / saving / saved / error 四态在行尾就地呈现,失败只标这一行并给重试", () => {
     const [status, setStatus] = createSignal<"idle" | "saving" | "saved" | "error">("idle")

@@ -167,7 +167,10 @@ describe("AC1: one server never answering does not hold back another", () => {
 
 // ── #1963(DESIGN-v033-core-reliability §4.9.2)─────────────────────────────────────────────────────────────────────
 // Red if reconcile still handshook a changed or added server inline: `add` (a state reload, the same notification the
-// plugin activation batch awaits) would return only after the 3 s handshake. The server still connects in the background.
+// plugin activation batch awaits) would wait on a handshake the fixture holds open until the test removes its gate file,
+// which the test only does after `add` returned — so `add` never returns and the test times out. The proof is the order
+// (add returns, the server is still pending with its process launched, then the gate opens and it connects), not a
+// duration, so a loaded machine cannot turn it red (#1300).
 describe("#1963: reconcile starts a changed or added server in the background", () => {
   // DESIGN-v033 §4.9.3: the reconcile diagnostic carries names, kinds and booleans only — never a definition value.
   const logs: string[] = []
@@ -180,20 +183,22 @@ describe("#1963: reconcile starts a changed or added server in the background", 
       Effect.gen(function* () {
         yield* connected("ok")
         const mcp = yield* Mcp.Service
-        const timed = <A, E, R>(effect: import("effect").Effect.Effect<A, E, R>) =>
+        // Returns once the start reconcile forked is held at its gate: process launched, handshake still open.
+        const addedWhileGated = (environment: Record<string, string>) =>
           Effect.gen(function* () {
-            const started = Date.now()
-            yield* effect
-            return Date.now() - started
+            const gate = file("reconcile-gate")
+            const pidFile = file("reconcile-gate.pid")
+            fs.writeFileSync(gate, "")
+            yield* mcp.add("slow", local({ ...environment, CODEPUPPY_MCP_GATE_FILE: gate, CODEPUPPY_MCP_PID_FILE: pidFile }, { timeout: new ConfigMCP.Timeout({ startup: 600_000 }) }))
+            expect(fs.existsSync(gate)).toBe(true)
+            expect((yield* statusOf("slow"))?.status).toBe("pending")
+            yield* until(Effect.sync(() => (fs.existsSync(pidFile) ? true : undefined)), "gated start launched")
+            expect((yield* statusOf("slow"))?.status).toBe("pending")
+            fs.rmSync(gate)
+            yield* connected("slow")
           })
-        const added = yield* timed(mcp.add("slow", local({ CODEPUPPY_MCP_INIT_DELAY_MS: "3000" })))
-        expect(added).toBeLessThan(1_500)
-        expect((yield* statusOf("slow"))?.status).toBe("pending")
-        yield* connected("slow")
-        const changed = yield* timed(mcp.add("slow", local({ CODEPUPPY_MCP_INIT_DELAY_MS: "3000", CODEPUPPY_MCP_RENAMED: "1" })))
-        expect(changed).toBeLessThan(1_500)
-        expect((yield* statusOf("slow"))?.status).toBe("pending")
-        yield* connected("slow")
+        yield* addedWhileGated({})
+        yield* addedWhileGated({ CODEPUPPY_MCP_RENAMED: "1" })
         expect((yield* toolNames).toSorted()).toEqual(["ok/echo", "slow/echo"])
         const records = reconciled().map(([, fields]) => fields)
         expect(records).toContainEqual({ server: "ok", change: "boot", inActivation: false, startForked: true })

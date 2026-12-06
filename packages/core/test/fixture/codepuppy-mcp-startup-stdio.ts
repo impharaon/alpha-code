@@ -3,6 +3,7 @@
 //   CODEPUPPY_MCP_HANG=1          never read stdin, so `initialize` is never answered
 //   CODEPUPPY_MCP_HANG_FILE       like CODEPUPPY_MCP_HANG, but only while this file exists at launch
 //   CODEPUPPY_MCP_INIT_DELAY_MS   wait before reading stdin (the handshake takes at least this long)
+//   CODEPUPPY_MCP_GATE_FILE       hold the handshake open while this file exists; removing it releases the handshake
 //   CODEPUPPY_MCP_STARTUP_LOG     append "+" at launch and "-" when answering tools/list (the end of startup)
 //   CODEPUPPY_MCP_TOOLS_FILE      serve this JSON array of tool definitions instead of `echo`
 //   CODEPUPPY_MCP_CALL_LOG        append "<tool>\n" when a tools/call starts
@@ -48,6 +49,7 @@ if (env.CODEPUPPY_MCP_HANG || (env.CODEPUPPY_MCP_HANG_FILE && existsSync(env.COD
   setInterval(() => {}, 1 << 30)
   await new Promise(() => {})
 }
+if (env.CODEPUPPY_MCP_GATE_FILE) while (existsSync(env.CODEPUPPY_MCP_GATE_FILE)) await Bun.sleep(20)
 if (env.CODEPUPPY_MCP_INIT_DELAY_MS) await Bun.sleep(Number(env.CODEPUPPY_MCP_INIT_DELAY_MS))
 
 const server = new Server({ name: "codepuppy-mcp-startup", version: "1.0.0" }, { capabilities: { tools: {} } })

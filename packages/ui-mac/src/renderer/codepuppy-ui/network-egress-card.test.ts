@@ -198,3 +198,40 @@ test("#1956 隐藏的对话停靠区不登记为观看者；窗口级宿主在 b
     expect(await request).toBe("user-denied")
   } finally { list.mockRestore() }
 })
+
+// DESIGN-v033-plugins-preview-office §4.2:窗口级宿主看的是停靠区有没有真的绑上本机会话的观看者,不是「是不是在看一个会话」。
+// 自动化引擎上的会话、SSH 会话、已经不在的会话都绑不上本机会话 —— 这时请求由窗口级宿主列,不能两边都没人列。
+test("the window host lists while the dock has no bound local session viewer, and steps aside once one is bound", async () => {
+  const f = await fixture(false, ["ses_a"])
+  Object.defineProperty(window, "api", { configurable: true, value: { awaitInitialization: async () => ({ url: "http://127.0.0.1:1234" }), networkEgress: f.service.api } })
+  runtime.setSandboxStateForTests({ status: "ready", generation: 1, reason: "boot", fence: "applied" })
+  void f.service.request("oauth.example.com", 443)
+  const [identity, setIdentity] = runtime.createSignal<{ serverKey: string; directory: string; sessionID: string } | undefined>({ serverKey: "automation", directory: "/project", sessionID: "ses_a" })
+  const [visible, setVisible] = runtime.createSignal(true)
+  const dock = document.createElement("div")
+  document.body.append(dock)
+  disposers.push(runtime.render(() => runtime.createComponent(runtime.SessionNetworkEgressCards, { identity, visible, descendants: () => [] }), dock))
+  const shell = document.createElement("div")
+  document.body.append(shell)
+  disposers.push(runtime.render(() => runtime.createComponent(runtime.WindowNetworkEgressHost, { api: f.service.api }), shell))
+  const windowHost = () => document.querySelector<HTMLElement>(".a-network-egress-host")
+  await flush()
+  // 自动化引擎上的会话:停靠区绑不上本机会话,窗口级宿主列出这张卡。
+  expect(dock.querySelector("[data-network-egress-cards]")).toBeNull()
+  expect(windowHost()?.textContent).toContain("oauth.example.com:443")
+  // 换到本机会话:停靠区绑上观看者并列出卡,窗口级宿主让开。
+  setIdentity({ serverKey: "sidecar", directory: "/project", sessionID: "ses_a" })
+  await flush()
+  expect(dock.textContent).toContain("oauth.example.com:443")
+  expect(windowHost()).toBeNull()
+  // 停靠区藏起来(离开对话模式)或会话已经不在:窗口级宿主重新列。
+  setVisible(false)
+  await flush()
+  expect(windowHost()?.textContent).toContain("oauth.example.com:443")
+  setVisible(true)
+  await flush()
+  expect(windowHost()).toBeNull()
+  setIdentity(undefined)
+  await flush()
+  expect(windowHost()?.textContent).toContain("oauth.example.com:443")
+})

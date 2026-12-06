@@ -95,6 +95,11 @@
   font-weight: var(--a-weight-medium);
 }
 
+.a-swk-status-elapsed {
+  font-variant-numeric: tabular-nums;
+  color: var(--a-text-tertiary);
+}
+
 .a-swk-status-dot {
   flex: none;
   width: 6px;

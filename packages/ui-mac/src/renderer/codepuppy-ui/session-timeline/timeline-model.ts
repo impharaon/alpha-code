@@ -954,27 +954,23 @@ function cappedField(value: unknown, max = FOOTNOTE_FIELD_MAX_CHARS): string | u
  * 旧指标不得与未终结/失败内容混用;复制动作随行同门)。字段独立诚实缺席(I2)。
  */
 /**
- * REQ-160 AC3(`#1318` / `#1325`)—— 「助手回合跑完了,却一个字都没回」。
+ * REQ-160 AC3(`#1318` / `#1325`)—— 「助手回合跑完了,却一个字都没回」;DESIGN-v033-core-reliability §4.8(R18)扩面。
  *
- * 四条**同时**成立才算(票面 §Scope,owner 2026-09-11 复述确认):
- *   ① 回合已结束(有 `finish`,且不是被用户中止 —— 那是中断行的辖区);
- *   ② `finish` 为 `unknown`;
- *   ③ 这一回合没有渲染出任何可见正文(投影层的 `emitted === 0`);
- *   ④ `tokens.output === 0`。
- *
- * **少一条都不算。** 尤其 ③:`finish=unknown` 但有正文的回合**不是**这一类(票面 Non-goals
- * 明写),把它算进来会把正常回复标成异常。
- *
- * 这是**启发式**:存储里没有 error、也没有任何内容安全枚举(票面 §Context)。所以呈现层只
- * 陈述确知的事实,原因以可能性给出 —— 见设计稿 2026-09-11-req160-empty-turn-row §4。
+ * 一个回合同时满足才算:
+ *   ① 正常结束 —— 最后一个助手消息已完成(`time.completed` 是数),且不是压缩摘要;
+ *   ② 回合内所有助手消息都没有 `error`(被用户中止 / 真错误各有自己的行);
+ *   ③ 没有任何非空白 `text`(`reasoning` 不算回复),也没有图文等可见附件;
+ *   ④ 没有任何 `tool` 调用。
+ * 不再要求 `finish === "unknown"` 与 `tokens.output === 0`。仍是启发式:呈现层沿用已批的行与「可能」措辞,只陈述确知的事实。
+ * 回合是否还在跑由调用方判(在跑的回合不判)。
  */
-export function isEmptyUnknownTurn(assistant: AssistantMessage, emitted: number): boolean {
-  if (emitted > 0) return false
-  if (assistant.error) return false // 被中止 / 真错误各有自己的行
-  const finish = (assistant as { finish?: unknown }).finish
-  if (finish !== "unknown") return false
-  const tokens = (assistant as { tokens?: { output?: unknown } }).tokens
-  return typeof tokens === "object" && tokens !== null && tokens.output === 0
+export function isEmptyTurn(assistants: readonly AssistantMessage[], partsOf: (messageID: string) => readonly Part[]): boolean {
+  const last = assistants.at(-1)
+  if (!last || typeof last.time.completed !== "number" || last.summary) return false
+  if (assistants.some((assistant) => assistant.error)) return false
+  return !assistants.some((assistant) =>
+    partsOf(assistant.id).some((part) => (part.type === "text" && !!part.text?.trim()) || part.type === "tool" || part.type === "file"),
+  )
 }
 
 export function footnoteOf(
@@ -1431,18 +1427,19 @@ export function projectTimelineRows(input: TimelineProjectionInput): TimelineRow
           userMessageID: userMessage.id,
           label: "interrupted",
         })
-      else if (isEmptyUnknownTurn(assistant, emitted))
-        trailing.push({
-          kind: "divider",
-          key: `emptyTurn:${assistant.id}`,
-          rev: "emptyTurn",
-          userMessageID: userMessage.id,
-          label: "emptyTurn",
-        })
     }
+    const lastAssistant = assistants.at(-1)
+    if (lastAssistant && !(userMessage.id === activeUserID && input.status !== "idle") && isEmptyTurn(assistants, input.partsOf))
+      trailing.push({
+        kind: "divider",
+        key: `emptyTurn:${lastAssistant.id}`,
+        rev: "emptyTurn",
+        userMessageID: userMessage.id,
+        label: "emptyTurn",
+      })
 
     // 回答 = 最后一次工具调用之后的文字;没有时把最后一段过渡话提出来当回答;
-    // 一个字都没有时什么也不提(空回合判定沿用上面的 emitted 计数,不受影响)。
+    // 一个字都没有时什么也不提(空回合判定见 isEmptyTurn)。
     let lastTool = -1
     items.forEach((item, index) => {
       if (item.type === "tool") lastTool = index

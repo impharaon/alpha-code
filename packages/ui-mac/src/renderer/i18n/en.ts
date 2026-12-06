@@ -1711,6 +1711,10 @@ export const dict = {
 
   "codepuppy.session.session": "Chat",
   "codepuppy.session.statusRunning": "Generating",
+  "codepuppy.session.statusAdmitted": "Starting",
+  "codepuppy.session.statusAwaitingReply": "Waiting for a reply",
+  "codepuppy.session.statusStreaming": "Replying",
+  "codepuppy.session.statusRunningTool": "Using a tool",
   "codepuppy.session.statusWaitApproval": "Waiting for your approval",
   "codepuppy.session.statusWaitQuestion": "Waiting for your answer",
   "codepuppy.session.statusRetrying": "Retrying",

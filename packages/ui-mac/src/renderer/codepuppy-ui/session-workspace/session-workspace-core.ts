@@ -2,6 +2,7 @@ import { createSignal } from "solid-js"
 import type { Route } from "../../../shared/route-manifest"
 import { projectLabel } from "../../sidebar/route"
 import { sessionDisplayTitle } from "../session-title"
+import type { TurnPhase } from "../../../shared/engine-types"
 
 export interface CodePuppySessionIdentity {
   serverKey: string
@@ -16,6 +17,8 @@ export interface CodePuppySessionLiveSnapshot {
   activity: "idle" | "running"
   /** `#1588` AC4:运行中的那一种是自动重试(session_status=retry);顶栏据此写「正在重试」。 */
   retrying?: true
+  /** `#1946`:运行中的回合阶段(忙碌状态带阶段事实时才有);顶栏据它显示已等待时长。 */
+  phase?: TurnPhase
 }
 
 export interface CodePuppySessionRecord {
@@ -29,7 +32,7 @@ export function sessionLiveSnapshotOf(input: {
   route: Route
   providerServerKey: string
   session?: CodePuppySessionRecord
-  status?: { type: string }
+  status?: { type: string; phase?: TurnPhase }
 }): CodePuppySessionLiveSnapshot | undefined {
   if (input.route.kind !== "session" || !input.route.id) return undefined
   if (input.route.serverKey && input.route.serverKey !== input.providerServerKey) return undefined
@@ -51,6 +54,7 @@ export function sessionLiveSnapshotOf(input: {
     title: input.session ? sessionDisplayTitle(input.session.title.trim()) : "",
     activity: input.status?.type && input.status.type !== "idle" ? "running" : "idle",
     ...(input.status?.type === "retry" ? { retrying: true as const } : {}),
+    ...(input.status?.type === "busy" && input.status.phase ? { phase: input.status.phase } : {}),
   }
 }
 

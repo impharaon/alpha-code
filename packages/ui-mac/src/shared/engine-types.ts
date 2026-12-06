@@ -50,8 +50,20 @@ export type Session = {
 
 export type SessionStatus =
   | { type: "idle" }
-  | { type: "busy" }
+  /** `#1946`(DESIGN-v033 §4.8):bootstrap 由 session.active() 得知忙碌时尚无阶段事实,留空直到下一个事件。 */
+  | { type: "busy"; phase?: TurnPhase }
   | { type: "retry"; attempt: number; message: string; metadata?: { codepuppyNetLayer: string }; next: number }
+
+/** 回合阶段:由流上既有事件投影,`since` 取进入该阶段的事件时间;界面只显示已等待时长,不设上限或超时动作。 */
+export type TurnPhase =
+  /** 空闲会话收到 session.inbox.enqueued,到 session.execution.started 之前(忙碌会话的排队条目由停靠区呈现) */
+  | { kind: "admitted"; since: number }
+  /** session.execution.started / session.step.started,本步尚无 text/reasoning 起始 */
+  | { kind: "awaiting-first-token"; since: number }
+  /** session.text.started|delta、session.reasoning.started|delta */
+  | { kind: "streaming"; since: number }
+  /** session.tool.input.started|called → tool.success|failed */
+  | { kind: "running-tool"; since: number; toolCallID: string }
 
 /** 用户消息上的模型引用(v1 形状)。输入框/模型选择器选中的是 `ModelSelection`,两者同义不同形。 */
 export type ModelRef = { providerID: string; modelID: string; variant?: string }

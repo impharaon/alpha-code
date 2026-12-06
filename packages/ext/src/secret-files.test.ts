@@ -413,3 +413,88 @@ test("a credential table this bundle cannot parse rejects the refresh", async ()
   await files.refresh()
   files.dispose()
 })
+
+// DESIGN-v033 §4.11.1 (#1943): a path no process can read is unavailable, not a masking failure. Red if ENOTDIR,
+// ENAMETOOLONG or ELOOP on a tracked protected path rejects the refresh (every later output in the Location is then
+// hidden), if the unavailability is not recorded, or if the record carries the path.
+test("#1943 a tracked protected path no process can read is unavailable, recorded once without its path", async () => {
+  const { roots } = await setup()
+  const diagnostics: Record<string, unknown>[] = []
+  const files = createSecretFiles(roots, [], (diagnostic) => void diagnostics.push(diagnostic))
+  await writeFile(path.join(roots.project, "notes.txt"), "not a directory")
+  await symlink("loop", path.join(roots.project, "loop"))
+  for (const file of [
+    path.join(roots.project, "notes.txt", ".env"),
+    path.join(roots.project, "x".repeat(300), ".env"),
+    path.join(roots.project, "loop", ".env"),
+  ])
+    files.track(ProtectedFiles.match({ path: file, roots })!)
+  await files.refresh()
+  await files.refresh()
+  expect(diagnostics.map((diagnostic) => diagnostic.errorCode).toSorted()).toEqual(["ELOOP", "ENAMETOOLONG", "ENOTDIR"])
+  for (const diagnostic of diagnostics)
+    expect(diagnostic).toEqual({ event: "secret-mask.failed", phase: "scan", errorCode: diagnostic.errorCode, sourceKind: "env", outcome: "file-unavailable" })
+  expect(JSON.stringify(diagnostics)).not.toContain(roots.project)
+  files.dispose()
+})
+
+// DESIGN-v033 §4.11.1 (#1943): the read-only credential store connection waits out a brief write lock (250 ms busy
+// timeout); a lock held longer still fails the refresh (BR-07), named SQLITE_BUSY for the store's classification, while
+// the values read earlier stay in collection as added protection only. Runs on production Node SQLite.
+test("#1943 a read-only SQLite store waits out a brief lock; a long lock fails the refresh as SQLITE_BUSY", async () => {
+  const { root, roots } = await setup()
+  const bundle = await Bun.build({
+    entrypoints: [path.join(import.meta.dir, "secret-files.ts"), path.join(import.meta.dir, "secret-diagnostics.ts")],
+    target: "node",
+    format: "esm",
+  })
+  expect(bundle.success).toBe(true)
+  for (const output of bundle.outputs) await writeFile(path.join(root, path.basename(output.path)), await output.text())
+  await writeFile(
+    path.join(root, "driver.mjs"),
+    `
+import { DatabaseSync } from 'node:sqlite';
+import { spawn } from 'node:child_process';
+import { mkdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { createSecretFiles } from './secret-files.js';
+import { secretMaskDiagnostic } from './secret-diagnostics.js';
+const roots = JSON.parse(process.argv[2]);
+const directory = join(roots.home, '.config', 'gcloud'); mkdirSync(directory, {recursive:true});
+const database = join(directory, 'access_tokens.db');
+const writer = new DatabaseSync(database);
+writer.exec(readFileSync(process.argv[3], 'utf8'));
+writer.prepare('INSERT INTO access_tokens(account_id,access_token,token_expiry) VALUES (?,?,?)').run('fixture-account', 'fixture-early-sql-token', 'metadata-expiry');
+writer.close();
+const lock = async (ms) => {
+  const child = spawn(process.execPath, ['--no-warnings', '-e', "const {DatabaseSync}=require('node:sqlite');const d=new DatabaseSync(process.argv[1]);d.exec('BEGIN EXCLUSIVE');d.exec(\\"UPDATE access_tokens SET access_token='fixture-locked-sql-token'\\");console.log('locked');setTimeout(()=>{d.exec('COMMIT');d.close();process.exit(0)},Number(process.argv[2]))", database, String(ms)], { stdio: ['ignore', 'pipe', 'inherit'] });
+  const exited = new Promise((resolve) => child.on('exit', resolve));
+  await new Promise((resolve) => child.stdout.once('data', resolve));
+  return { exited };
+};
+const files = createSecretFiles(roots);
+const values = () => files.values().map((value) => Buffer.from(value).toString());
+let held = await lock(120); await files.refresh(); await held.exited;
+// The value the brief lock committed: the read waited for it instead of failing at once.
+const brief = values().includes('fixture-locked-sql-token');
+// A committed change first, so the next refresh sees a new store version and really opens the database again.
+const changed = new DatabaseSync(database); changed.exec("UPDATE access_tokens SET access_token='fixture-second-sql-token'"); changed.close();
+held = await lock(1500); let long;
+try { await files.refresh(); long = 'refreshed' } catch (cause) { long = secretMaskDiagnostic({ phase: 'begin', outcome: 'call-hidden', cause, sourceKind: 'unknown' }) }
+await held.exited;
+console.log(JSON.stringify({ brief, long, kept: values().includes('fixture-locked-sql-token') && !values().includes('fixture-second-sql-token') }));
+files.dispose();
+`,
+  )
+  const child = Bun.spawn(
+    ["node", "--no-warnings", path.join(root, "driver.mjs"), JSON.stringify(roots), new URL(fixture("gcloud.sql")).pathname],
+    { stdout: "pipe", stderr: "pipe" },
+  )
+  const [output, errors, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited])
+  expect(exit, errors).toBe(0)
+  expect(JSON.parse(output)).toEqual({
+    brief: true,
+    long: { event: "secret-mask.failed", phase: "begin", errorCode: "SQLITE_BUSY", sourceKind: "gcp-access-tokens", outcome: "call-hidden" },
+    kept: true,
+  })
+}, 20_000)

@@ -1686,6 +1686,11 @@ export const dict = {
   "codepuppy.session.session": "对话",
   // `#1588` AC4(批准稿 #conv-header):顶栏状态与时间线同一个等待信号;空闲不显示。
   "codepuppy.session.statusRunning": "正在生成",
+  // `#1946`(DESIGN-v033 §4.8):运行中按回合阶段说它在做什么。
+  "codepuppy.session.statusAdmitted": "正在准备",
+  "codepuppy.session.statusAwaitingReply": "等待回复",
+  "codepuppy.session.statusStreaming": "正在回复",
+  "codepuppy.session.statusRunningTool": "正在使用工具",
   "codepuppy.session.statusWaitApproval": "等你批准",
   "codepuppy.session.statusWaitQuestion": "等你回答",
   "codepuppy.session.statusRetrying": "正在重试",

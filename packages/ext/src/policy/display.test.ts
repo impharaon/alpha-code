@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test"
 import { Tool } from "../../../schema/src/tool"
 import { ToolFailure } from "../../../ai/src/schema/errors"
-import { attachNetFailure, attachTerminal, attachUnattendedDenial, attachWriteDenied, refusedWritePaths, refusedWriteNote } from "./display"
-import { CONTEXT_INJECTIONS, WRITE_APPROVED_RETRY_ID, WRITE_APPROVED_RETRY_NOTE, WRITE_REFUSED_NOTE } from "../context-injection"
+import { attachFailureGrounding, attachNetFailure, attachTerminal, attachUnattendedDenial, attachWriteDenied, refusedWritePaths, refusedWriteNote } from "./display"
+import { CONTEXT_INJECTIONS, NOTHING_PRODUCED_ID, NOTHING_PRODUCED_NOTE, WRITE_APPROVED_RETRY_ID, WRITE_APPROVED_RETRY_NOTE, WRITE_REFUSED_NOTE, explainToolFailure } from "../context-injection"
+import type { ToolFacts } from "./identity"
 
 // The real plugin Error constructor; error shape/cause chain matches the real-engine fixture
 // ui-mac/src/main/fence-write-denied.engine.cases.ts. No synthetic main eligibility authority.
@@ -145,4 +146,82 @@ test("AB4: an approved refusal gets the retry instruction instead of the stop in
   expect(shell(true).at(-1)).toBe(WRITE_APPROVED_RETRY_NOTE)
   expect(shell(true)).not.toContain(WRITE_REFUSED_NOTE)
   expect(shell(false).at(-1)).toBe(WRITE_REFUSED_NOTE)
+})
+
+// DESIGN-v033 §4.12 (#1961), §10 R27: a call that did not finish is grounded with one registered static sentence —
+// the file it meant to create or change does not exist. Red if a failed write/edit/patch, first-party document tool,
+// shell (error, timeout, signal, non-zero exit) or subagent call goes back without it, if it stacks with the EPERM
+// sentence, or if a call that did finish (or one that is not ours) gets it.
+const facts = (identity: { source: string; origin: string; name: string }, bundled = false) =>
+  ({
+    technicalId: identity.name,
+    permission: identity.name,
+    identity,
+    authority: bundled ? { kind: "codepuppy-bundled", bindingId: "b", evidenceDigest: "sha256:e" } : { kind: "not-asserted" },
+    location: { kind: "local" },
+  }) as unknown as ToolFacts
+const builtin = (name: string) => facts({ source: "builtin", origin: "", name })
+const shellDone = (output: Record<string, unknown>) => ({
+  tool: "shell",
+  input: { command: "make" },
+  status: "completed" as const,
+  result: { output: { output: "make: *** [all] Error 2", truncated: false, status: "completed", ...output }, content: [{ type: "text", text: "make: *** [all] Error 2" }], metadata: { status: "completed" } },
+})
+
+test("#1961 a failed write, document tool, shell or subagent call is told nothing was produced, once", () => {
+  const failing: Array<[ReturnType<typeof errorEvent>, ToolFacts]> = [
+    [errorEvent("write", { path: "/p/report.docx" }, { code: "EACCES" }), builtin("write")],
+    [errorEvent("edit", { path: "/p/a.ts" }, new Error("oldString not found")), builtin("edit")],
+    [errorEvent("patch", { patch: "x" }, new Error("bad hunk")), builtin("patch")],
+    [errorEvent("codepuppy-excel_excel_edit", { path: "/p/a.xlsx" }, new Error("sheet missing")), facts({ source: "mcp", origin: "codepuppy-excel", name: "excel_edit" }, true)],
+    [errorEvent("codepuppy_document", { request: {} }, new Error("render failed")), facts({ source: "plugin", origin: "/ext/plugin.js", name: "codepuppy_document" }, true)],
+    [errorEvent("shell", { command: "make" }, new Error("Command cancelled")), builtin("shell")],
+    [errorEvent("subagent", { agent: "general" }, new Error("declined")), builtin("subagent")],
+  ]
+  for (const [event, toolFacts] of failing) {
+    expect({ tool: event.tool, note: attachFailureGrounding(event, false, toolFacts) }).toEqual({ tool: event.tool, note: NOTHING_PRODUCED_NOTE })
+    expect(event.error.message).toBe(`Unable to write\n\n${NOTHING_PRODUCED_NOTE}`)
+  }
+  for (const output of [{ exit: 2 }, { timeout: true }, { signal: "SIGKILL" }]) {
+    const event = shellDone(output)
+    expect(attachFailureGrounding(event, false, builtin("shell"))).toBe(NOTHING_PRODUCED_NOTE)
+    expect(event.result.content.map((part) => part.text)).toEqual(["make: *** [all] Error 2", NOTHING_PRODUCED_NOTE])
+  }
+})
+
+test("#1961 the EPERM sentence takes priority and the two never stack", () => {
+  const write = errorEvent("write", { path: "/p/a.txt" }, eperm())
+  expect(attachFailureGrounding(write, false, builtin("write"))).toBe(WRITE_REFUSED_NOTE)
+  expect(write.error.message).toBe(`Unable to write\n\n${WRITE_REFUSED_NOTE}`)
+  const shell = shellDone({ exit: 1, output: "touch: /outside/b.txt: Operation not permitted" })
+  expect(attachFailureGrounding(shell, false, builtin("shell"))).toBe(WRITE_REFUSED_NOTE)
+  expect(shell.result.content.map((part) => part.text)).toEqual(["make: *** [all] Error 2", WRITE_REFUSED_NOTE])
+  const approved = shellDone({ exit: 1, output: "touch: /outside/b.txt: Operation not permitted" })
+  expect(attachFailureGrounding(approved, true, builtin("shell"))).toBe(WRITE_APPROVED_RETRY_NOTE)
+  expect(approved.result.content.map((part) => part.text)).not.toContain(NOTHING_PRODUCED_NOTE)
+})
+
+test("#1961 a call that finished, a background shell, a read, and a look-alike tool are left as they are", () => {
+  const unchanged: Array<[Parameters<typeof attachFailureGrounding>[0], ToolFacts | undefined]> = [
+    [shellDone({ exit: 0 }), builtin("shell")],
+    [shellDone({ status: "running", shellID: "sh_1" }), builtin("shell")],
+    [{ tool: "write", input: { path: "/p/a.txt" }, status: "completed", result: { output: "Wrote file", content: [{ type: "text", text: "Wrote file" }] } }, builtin("write")],
+    [errorEvent("read", { path: "/p/a.txt" }, new Error("not found")), builtin("read")],
+    [errorEvent("excel_edit", { path: "/p/a.xlsx" }, new Error("x")), facts({ source: "mcp", origin: "my-excel", name: "excel_edit" })],
+    [errorEvent("codepuppy-excel_excel_edit", { path: "/p/a.xlsx" }, new Error("x")), facts({ source: "mcp", origin: "codepuppy-excel", name: "excel_edit" })],
+    [errorEvent("codepuppy-video_info", { source: {} }, new Error("x")), facts({ source: "mcp", origin: "codepuppy-video", name: "info" }, true)],
+    [errorEvent("codepuppy_document", { request: {} }, new Error("x")), facts({ source: "plugin", origin: "", name: "codepuppy_document" })],
+    [errorEvent("unknown", {}, new Error("x")), undefined],
+  ]
+  for (const [event, toolFacts] of unchanged) {
+    const before = JSON.stringify(event)
+    expect({ tool: event.tool, note: attachFailureGrounding(event, false, toolFacts) }).toEqual({ tool: event.tool, note: undefined })
+    expect(JSON.stringify(event)).toBe(before)
+  }
+})
+
+test("#1961 the nothing-produced sentence is one registered static tool-failure text", () => {
+  expect(explainToolFailure(NOTHING_PRODUCED_NOTE)).toEqual({ ok: true, id: NOTHING_PRODUCED_ID, kind: "text" })
+  expect(NOTHING_PRODUCED_NOTE).toMatch(/do not .*name or link/i)
+  expect(NOTHING_PRODUCED_NOTE).toMatch(/tell the user/i)
 })

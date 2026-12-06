@@ -4208,6 +4208,41 @@ it.live("an unavailable document projection leaves the merged project Office MCP
   expect(mcp.servers.get("codepuppy-word")).toMatchObject({ type: "local", command })
 }))
 
+// DESIGN-v033 §4.9.3 point 3 (#1963): red if the transform stops recording, records a definition value (the merged
+// command carries the workspace and resource paths), or misses the server it redefined.
+it.live("#1963 mcp.transform records only the redefined server names, its duration and the IPC it awaited", () => Effect.gen(function* () {
+  const resources = realpathSync(join(import.meta.dir, "../../ui-mac/resources"))
+  env({}, { officeMcpManifest: join(resources, "../src/main/fixtures/office-mcp/tools.json") })
+  const location = yield* Location.Service
+  mkdirSync(join(location.directory, ".codepuppy"), { recursive: true })
+  const command = codepuppyOfficeInstallCommand("word").map((value) => value.replaceAll("{codepuppyResources}", resources).replaceAll("{workspace}", location.directory))
+  writeFileSync(join(location.directory, ".codepuppy/codepuppy.jsonc"), JSON.stringify({ mcp: { "codepuppy-word": { type: "local", command } } }))
+  decide(location.directory, true)
+  const mcp = recordingMcp({})
+  const prefix = "[@codepuppy/ext] mcp.transform "
+  const lines: string[] = []
+  const original = console.log
+  console.log = (...args: unknown[]) => void lines.push(args.map(String).join(" "))
+  try {
+    yield* activate(CodePuppyExt, { mcp })
+    for (let attempt = 0; attempt < 50 && !lines.some((line) => line.startsWith(prefix)); attempt++)
+      yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 10)))
+  } finally {
+    console.log = original
+  }
+  const recorded = lines.filter((line) => line.startsWith(prefix))
+  const records = recorded.map((line) => JSON.parse(line.slice(prefix.length)))
+  expect(records.length).toBeGreaterThan(0)
+  for (const record of records) {
+    expect(Object.keys(record).toSorted()).toEqual(["awaitedIpc", "durationMs", "servers"])
+    expect(typeof record.durationMs).toBe("number")
+    expect(record.awaitedIpc.every((ipc: string) => ipc === "python-environment" || ipc === "native-sources")).toBe(true)
+  }
+  expect(records.some((record) => record.servers.includes("codepuppy-word"))).toBe(true)
+  expect(recorded.join("\n")).not.toContain(location.directory)
+  expect(recorded.join("\n")).not.toContain(resources)
+}))
+
 it.live("model timeout tail includes post-activation config providers, preserves explicit values and replays on plugin.updated", () =>
   Effect.gen(function* () {
     env({}, { modelTimeouts: { headersMs: 12345, chunkMs: 67890 } })

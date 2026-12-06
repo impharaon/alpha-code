@@ -12,6 +12,7 @@ import { setSessionNetworkTier } from "../network-egress"
 // continueTurn(中断态续钮)接 composer 同一条会话发送入口(#652 起 = v1
 // session.promptAsync),不另建通道;写入面用同一个原生客户端。
 import { useServerSync } from "../../stores/engine-sync"
+import { mintMessageID } from "../../services/engine-client"
 import type { ProviderList } from "../../../shared/engine-types"
 import { useNavigate } from "@solidjs/router"
 import { createEffect, createMemo, createSignal, on, onCleanup, type Accessor } from "solid-js"
@@ -391,10 +392,14 @@ export function CodePuppySessionTimeline(props: CodePuppySessionTimelineProps = 
       const agent = tierAgent(submittedPerm) ?? composerAgent()
       await setSessionNetworkTier(identity, submittedPerm)
       if (epoch() !== `${identity.serverKey} ${identity.directory} ${identity.sessionID}`) return
-      await sync.client.session.promptAsync(id, {
+      const sent = await sync.client.session.promptAsync(id, {
+        messageID: mintMessageID(),
+        delivery: "queue",
         ...(agent ? { agent } : {}),
         parts: [{ type: "text", text: t("codepuppy.timeline.continuePrompt"), synthetic: true }],
       })
+      // 未确认受理 ⇒ rejection 交给视图,由中断行就地给出失败提示。
+      if (!sent.admitted) throw new Error(`continue not admitted: ${sent.failure.kind}`)
     },
   }
 

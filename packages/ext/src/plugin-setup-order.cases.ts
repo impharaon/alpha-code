@@ -19,6 +19,8 @@ mock.module("./policy/index", () => ({
       onPackagePermissionRequest: () => () => {},
       dispose: () => { order.push("disposePolicy") },
       videoToolFacts: async () => () => ({ kind: "builtin" }),
+      // DESIGN-v033 §4.11.2 (#1960):setup 把它交给附件读取钩子,形状与 createSessionStagedAttachments 相同。
+      stagedAttachments: { stage: () => {}, attachmentOf: () => undefined },
       seal: async () => {
         order.push("seal")
       },

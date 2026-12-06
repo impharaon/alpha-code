@@ -14,7 +14,9 @@ import { Error as ToolError } from "@opencode/plugin/promise/tool"
 import { parseToolDisplaySnapshot, type ToolDisplaySnapshotV1 } from "../../../schema/src/tool-identity"
 import { classifyNetFailure, engineNetFailurePath } from "../../../schema/src/codepuppy-net-failure"
 import type { ToolFacts } from "./identity"
-import { WRITE_APPROVED_RETRY_NOTE, WRITE_REFUSED_NOTE } from "../context-injection"
+import { NOTHING_PRODUCED_NOTE, WRITE_APPROVED_RETRY_NOTE, WRITE_REFUSED_NOTE } from "../context-injection"
+import { ShellResult } from "../../../core/src/shell/result"
+import { CODEPUPPY_OFFICE_CONNECTORS } from "../../../ui-mac/src/shared/office-advisories"
 
 export const DISPLAY_KEY = "codepuppyDisplay"
 
@@ -140,30 +142,22 @@ export function refusedWritePaths(output: string): readonly string[] {
   return [...paths]
 }
 
-/** Append a stop instruction without inventing a cause. This hook has no main-process open-register facts,
- * so neither a known path nor a project-relative EPERM can select the precise unopened-project snippet.
- * `approved`: the user approved the refused folder after the fact (BR-11), so the shell result gets the retry instruction. */
-export function attachWriteDenied(
-  event:
-    | { tool: string; input?: unknown; status: "completed"; result: { output?: unknown; content?: unknown; metadata?: Record<string, unknown> } & Record<string, unknown> }
-    | { tool: string; input?: unknown; status: "error"; error: InstanceType<typeof ToolError> },
-  approved: boolean,
-) {
-  if (event.status === "error") {
-    if (!FILE_WRITE_TOOLS.has(event.tool) || !writeWasRefused(event.error.error ?? event.error)) return
-    const Constructor = event.error.constructor as typeof ToolError
-    event.error = new Constructor({
-      message: `${event.error.message}\n\n${WRITE_REFUSED_NOTE}`,
-      ...(event.error.error === undefined ? {} : { error: event.error.error }),
-      ...(event.error.metadata === undefined ? {} : { metadata: event.error.metadata }),
-    })
-    return
-  }
-  if (event.tool !== "shell") return
-  const output = (event.result.output as { output?: unknown } | undefined)?.output
-  if (typeof output !== "string") return
-  const note = refusedWriteNote(approved ? "approved" : /operation not permitted/i.test(output) ? "refused" : undefined)
-  if (!note) return
+type GroundingEvent =
+  | { tool: string; input?: unknown; status: "completed"; result: { output?: unknown; content?: unknown; metadata?: Record<string, unknown> } & Record<string, unknown> }
+  | { tool: string; input?: unknown; status: "error"; error: InstanceType<typeof ToolError> }
+
+/** The one rewrite of a failed call's message: a registered sentence after the tool's own text, class and cause kept. */
+function appendErrorNote(event: Extract<GroundingEvent, { status: "error" }>, note: string) {
+  const Constructor = event.error.constructor as typeof ToolError
+  event.error = new Constructor({
+    message: `${event.error.message}\n\n${note}`,
+    ...(event.error.error === undefined ? {} : { error: event.error.error }),
+    ...(event.error.metadata === undefined ? {} : { metadata: event.error.metadata }),
+  })
+}
+
+/** The same for a result: the sentence goes after the content the model reads. */
+function appendResultNote(event: Extract<GroundingEvent, { status: "completed" }>, note: string, fallback: string) {
   const content = event.result.content
   event.result = {
     ...event.result,
@@ -171,8 +165,104 @@ export function attachWriteDenied(
       ? [...content, { type: "text", text: note }]
       : typeof content === "string"
         ? `${content}\n\n${note}`
-        : [{ type: "text", text: output }, { type: "text", text: note }],
+        : [{ type: "text", text: fallback }, { type: "text", text: note }],
   }
+}
+
+/** Append a stop instruction without inventing a cause. This hook has no main-process open-register facts,
+ * so neither a known path nor a project-relative EPERM can select the precise unopened-project snippet.
+ * `approved`: the user approved the refused folder after the fact (BR-11), so the shell result gets the retry instruction.
+ * Returns the sentence it appended. */
+export function attachWriteDenied(event: GroundingEvent, approved: boolean): string | undefined {
+  if (event.status === "error") {
+    if (!FILE_WRITE_TOOLS.has(event.tool) || !writeWasRefused(event.error.error ?? event.error)) return
+    appendErrorNote(event, WRITE_REFUSED_NOTE)
+    return WRITE_REFUSED_NOTE
+  }
+  if (event.tool !== "shell") return
+  const output = (event.result.output as { output?: unknown } | undefined)?.output
+  if (typeof output !== "string") return
+  const note = refusedWriteNote(approved ? "approved" : /operation not permitted/i.test(output) ? "refused" : undefined)
+  if (!note) return
+  appendResultNote(event, note, output)
+  return note
+}
+
+/** The first-party Office servers' names (the bundled registry, one copy). */
+const DOCUMENT_SERVERS: ReadonlySet<string> = new Set(CODEPUPPY_OFFICE_CONNECTORS.map((connector) => connector.name))
+
+/**
+ * A first-party document tool: a tool of a bundled Office server, or the extension's own `codepuppy_document`, each only
+ * with the authority Code Puppy minted from the bundled manifest (a look-alike name is not ours).
+ */
+function isFirstPartyDocumentTool(facts: ToolFacts): boolean {
+  if (facts.authority.kind !== "codepuppy-bundled") return false
+  const { source, origin, name } = facts.identity
+  return (source === "mcp" && DOCUMENT_SERVERS.has(origin)) || (source === "plugin" && name === "codepuppy_document")
+}
+
+/**
+ * DESIGN-v033 §4.12 (#1961): did this call end without finishing what it was asked to produce? A failed builtin
+ * write/edit/patch, first-party document tool or subagent; a shell call that failed, or that completed (not in the
+ * background) with the engine's own "did not finish normally" notice — timeout, signal, non-zero exit.
+ */
+function producedNothing(event: GroundingEvent, facts: ToolFacts): boolean {
+  if (event.status === "error") return failureProducesNothing(facts)
+  if (facts.identity.source !== "builtin" || facts.identity.name !== "shell") return false
+  const output = event.result.output as { status?: unknown; exit?: number; signal?: string; timeout?: boolean } | undefined
+  return output !== undefined && output.status !== "running" && ShellResult.notice(output) !== undefined
+}
+
+/** The failed calls that leave nothing behind: builtin shell / subagent / write / edit / patch, first-party document tools. */
+function failureProducesNothing(facts: ToolFacts): boolean {
+  const builtin = facts.identity.source === "builtin" ? facts.identity.name : undefined
+  return builtin === "shell" || builtin === "subagent" || (builtin !== undefined && FILE_WRITE_TOOLS.has(builtin)) || isFirstPartyDocumentTool(facts)
+}
+
+/**
+ * ADR-038 (#1214 AC2): the engine's approval-deadline failure (`Permission.unansweredError`, marked `unanswered`), on its
+ * own or as the cause of a Tool error. Its fixed text already says the call was not allowed, and the desktop card and the
+ * model read it verbatim. Checked by its mark, not its class: the shipped extension has its own copy of the engine modules.
+ */
+function isUnansweredAsk(error: unknown): boolean {
+  const marked = (value: unknown) => typeof value === "object" && value !== null && (value as { unanswered?: unknown }).unanswered === true
+  return marked(error) || (typeof error === "object" && error !== null && marked((error as { error?: unknown }).error))
+}
+
+/**
+ * `execute.before` refusal (design §4.12, R1 audit): a call refused before it ran — denied by name, its ask declined —
+ * never reaches `execute.after`, so the refusal itself carries the nothing-produced sentence after its own reason. A Tool
+ * error keeps its class, cause and metadata; anything else (the engine's decline from an ask) becomes the cause of a Tool
+ * error, as the plugin host would wrap it, so the step still ends on the decline. Returns the error to throw.
+ * An approval that ran out its deadline goes back untouched: see `isUnansweredAsk`.
+ */
+export function groundRefusal(error: unknown, facts: ToolFacts | undefined): unknown {
+  if (!facts || !failureProducesNothing(facts) || isUnansweredAsk(error)) return error
+  const message = (reason: string) => (reason ? `${reason}\n\n${NOTHING_PRODUCED_NOTE}` : NOTHING_PRODUCED_NOTE)
+  if (error instanceof ToolError || (typeof error === "object" && error !== null && (error as { _tag?: unknown })._tag === "Tool.Error")) {
+    const failure = error as InstanceType<typeof ToolError>
+    const Constructor = failure.constructor as typeof ToolError
+    return new Constructor({
+      message: message(failure.message),
+      ...(failure.error === undefined ? {} : { error: failure.error }),
+      ...(failure.metadata === undefined ? {} : { metadata: failure.metadata }),
+    })
+  }
+  return new ToolError({ message: message(error instanceof Error ? error.message : String(error)), error })
+}
+
+/**
+ * `execute.after` body: the one grounding sentence a call that did not finish goes back with (design §4.12, R27). The EPERM
+ * sentence (or, after an approval, the retry one) wins; otherwise the nothing-produced sentence. Never both. Returns the
+ * sentence it appended — a registered static text the masking fallback keeps after its placeholder.
+ */
+export function attachFailureGrounding(event: GroundingEvent, approved: boolean, facts: ToolFacts | undefined): string | undefined {
+  const written = attachWriteDenied(event, approved)
+  if (written || !facts || !producedNothing(event, facts)) return written
+  if (event.status === "error" && isUnansweredAsk(event.error)) return undefined
+  if (event.status === "error") appendErrorNote(event, NOTHING_PRODUCED_NOTE)
+  else appendResultNote(event, NOTHING_PRODUCED_NOTE, String((event.result.output as { output?: unknown } | undefined)?.output ?? ""))
+  return NOTHING_PRODUCED_NOTE
 }
 
 export const NET_FAILURE_KEY = "codepuppyNetFailure"

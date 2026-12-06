@@ -314,7 +314,15 @@ const require = __cjs_mod__.createRequire(import.meta.url);
       config: { type: "local", command: ["node", join(fixtures, "mcp-probe.mjs"), ws, esc, arm] },
     })
     expect(added.status, `mcp add ${JSON.stringify(added.json).slice(0, 500)}`).toBe(204)
-    const mcp = await api(engine, "GET", "/api/mcp")
+    // `#1963`(DESIGN-v033 §4.9.2):加进来的 server 在后台握手,add 返回时还是 pending —— 读它落定之后的状态。
+    type McpServer = { name: string; status: { status?: string } }
+    let mcpStatus: McpServer["status"] | undefined
+    for (let i = 0; i < 100; i++) {
+      const servers = ((await api(engine, "GET", "/api/mcp")).json as { data?: McpServer[] }).data ?? []
+      mcpStatus = servers.find((server) => server.name === "codepuppy1321probe")?.status
+      if (mcpStatus !== undefined && mcpStatus.status !== "pending") break
+      await new Promise((r) => setTimeout(r, 100))
+    }
     const config = await api(engine, "GET", "/api/config")
     // 让 PTY / MCP 子进程把写盘做完
     await new Promise((r) => setTimeout(r, 1500))
@@ -323,7 +331,7 @@ const require = __cjs_mod__.createRequire(import.meta.url);
       shellExit: shellMessage?.exit,
       ptyDefaultStatus: ptyDefault.status,
       ptyCommandStatus: ptyCommand.status,
-      mcpStatus: ((mcp.json as { data?: Array<{ name: string; status: unknown }> }).data ?? []).find((s) => s.name === "codepuppy1321probe")?.status,
+      mcpStatus,
       // 2.x 的 GET /api/config = 这个 Location 的配置文档数组(低 → 高);生效的 `shell` 取自其中写了它的文档。
       configShell: (() => {
         const entries = config.json as Array<{ type: string; info?: { shell?: unknown } }>

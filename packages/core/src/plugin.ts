@@ -12,6 +12,7 @@ import { Cause, Context, Effect, Exit, Latch, Layer, Logger, Queue, References, 
 import { Bus } from "./bus.js"
 import { PluginHost } from "./plugin/host.js"
 import { type Failure, type Generation, Service } from "./plugin/service.js"
+import { activationCaller, InActivation } from "./plugin/codepuppy-activation.js"
 import { State } from "./state.js"
 
 export { awaitActivation, type Failure, type Generation, type Interface, Service } from "./plugin/service.js"
@@ -28,8 +29,12 @@ const layer = Layer.effect(
     const ready = yield* Latch.make(true)
     const pending = new Set<object>()
     let closed = false
+    // codepuppy(#1963): DESIGN-v033 §4.9.3 —— 首次激活开始的时刻(就绪闩第一次被扣住:supervisor 接下激活工作或
+    // 首次 activate),作为等闩诊断的零点。等闩只可能发生在它之后,所以等闩记录里它恒有值。
+    let activationStartedAt: number | undefined
     const holdUnsafe = () => {
       if (closed) return Effect.void
+      activationStartedAt ??= Date.now()
       const token = {}
       pending.add(token)
       ready.closeUnsafe()
@@ -112,8 +117,12 @@ const layer = Layer.effect(
         ids.add(definition.id)
       }
 
+      // codepuppy(#1963): 激活扣住就绪闩的跨度(零秘密:只有阶段与毫秒)。
       yield* Effect.acquireUseRelease(
-        hold(),
+        hold().pipe(
+          Effect.map((release) => ({ release, heldAt: Date.now() })),
+          Effect.tap(() => Effect.logInfo("plugin.activation", { phase: "held", heldMs: 0 })),
+        ),
         () =>
           lock.withPermit(
             Effect.gen(function* () {
@@ -184,11 +193,13 @@ const layer = Layer.effect(
 
                   inventory = snapshot()
                 }),
-              )
+                // codepuppy(#1963): State 通知在本纤程里跑完,MCP 收敛据此记「落在激活内」。
+              ).pipe(Effect.provideService(InActivation, true))
               yield* publish(inventory)
             }),
           ),
-        (release) => release,
+        ({ release, heldAt }) =>
+          release.pipe(Effect.andThen(Effect.logInfo("plugin.activation", { phase: "released", heldMs: Date.now() - heldAt }))),
       )
     })
 
@@ -263,7 +274,18 @@ const layer = Layer.effect(
     return Service.of({
       activate,
       close,
-      awaitActivation: ready.await,
+      // codepuppy(#1963): DESIGN-v033 §4.9.3 第四点 —— 准入前(prompt)与运行器(runner)等就绪闩多久;没等就不记。
+      awaitActivation: Effect.gen(function* () {
+        const started = Date.now()
+        yield* ready.await
+        const waitedMs = Date.now() - started
+        if (waitedMs === 0) return
+        yield* Effect.logInfo("plugin.awaitActivation", {
+          caller: yield* activationCaller,
+          waitedMs,
+          sinceActivationStartMs: started - (activationStartedAt ?? started),
+        })
+      }),
       hold,
       list,
       gui,

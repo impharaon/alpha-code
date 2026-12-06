@@ -39,7 +39,7 @@ export function bindHubEntry(enter: () => void): void {
 }
 
 const [navigation, setNavigation] = createSignal(0)
-const navigate = () => setNavigation((count) => count + 1)
+const bumpHubNavigation = () => setNavigation((count) => count + 1)
 
 // 外壳的那一步(setShellMode("extensions"))会回调 setExtHubOpen(true);回调时只把定制中心打开,不再进一次。
 let entering = false
@@ -48,7 +48,7 @@ let entering = false
  * 定制中心挂载时直接停在目标那一页,不先在旧分区开一下再换。
  */
 function enter(): void {
-  navigate()
+  bumpHubNavigation()
   entering = true
   try {
     enterHub()
@@ -78,7 +78,7 @@ export function hubSection(): HubSection {
 
 export function setHubSection(value: HubSection): void {
   setSection(value)
-  navigate()
+  bumpHubNavigation()
 }
 
 // `#1691`:从「未恢复问题」入口的「查看」打开时要定位的那一行(已安装行键)。那一行出现即取走(滚到可见并高亮);

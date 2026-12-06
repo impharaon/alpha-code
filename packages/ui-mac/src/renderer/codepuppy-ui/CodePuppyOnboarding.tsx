@@ -8,6 +8,7 @@ import { Portal } from "solid-js/web"
 import type { AuthState } from "../../preload/types"
 import { t } from "../i18n"
 import { subscribeAuthState } from "../auth-recovery"
+import { requestComposer } from "../stores/composer-channel"
 import brandMark from "../brand/brand-mark.png"
 import { Button } from "./Button"
 import "./onboarding.css"
@@ -29,13 +30,15 @@ export function CodePuppyOnboarding() {
     setDismissed(true)
   }
   // Primary CTA drives the active step: signed-out → start login (step 1); signed-in → finish onboarding
-  // and drop into the home where step 2/3 (pick model · open project) happen with the real composer.
+  // and open the home composer's model picker (step 2, #1947 — the step the card says is in progress).
+  // With no workspace yet the composer's single "open model picker" path asks for one first (same as its chip).
   const primary = () => {
     if (!loggedIn()) {
       void window.api.auth.start()
       return
     }
     finish()
+    requestComposer("openModelPicker", { kind: "home" })
   }
   return (
     <Show when={!dismissed()}>

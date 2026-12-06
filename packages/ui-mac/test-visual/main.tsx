@@ -106,7 +106,14 @@ const summary: AccountSummary = {
   usage: { todayTokens: 0, weekTokens: 0, tasksThisMonth: 0 },
   usageSeries: [],
 } as AccountSummary
-installPreloadStub({ catalog, account: summary, providerKeys: keys, auth: { status: "logged-in", mode: "platform" } as never })
+// 输入框场景的会话页带上下文圆环(工具条里的每个控件同高,#1928):给一份已读到的上下文用量。
+installPreloadStub(
+  { catalog, account: summary, providerKeys: keys, auth: { status: "logged-in", mode: "platform" } as never },
+  {},
+  scene.startsWith("composer-")
+    ? { sessionInspector: { contextBreakdown: async () => ({ ok: true, sources: [], usedTokens: 24_000, windowTokens: 128_000 }) } }
+    : {},
+)
 
 const modelContract: ModelContract = {
   list: async () => platformModels,

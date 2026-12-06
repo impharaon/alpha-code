@@ -86,14 +86,18 @@ export function DropdownMenu(props: {
   placement?: "bottom-start" | "bottom-end"
   /** 菜单打开 / 关闭时回调(例如打开时取新菜单里要显示的数)。 */
   onOpenChange?: (open: boolean) => void
+  /** 弹出层上多加的类(调用方按自己的位置约束弹层,例如输入框里的菜单不宽于窗口)。 */
+  contentClass?: string
+  /** false:菜单开着时不把页面其余部分标成读屏隐藏(与同一工具条上的弹层一样);缺省为模态。 */
+  modal?: boolean
 }) {
   return (
-    <KDropdownMenu placement={props.placement ?? "bottom-end"} gutter={4} onOpenChange={props.onOpenChange}>
+    <KDropdownMenu placement={props.placement ?? "bottom-end"} gutter={4} modal={props.modal} onOpenChange={props.onOpenChange}>
       <KDropdownMenu.Trigger class={props.triggerClass ?? "ui-iconbtn"} aria-label={props.label}>
         {props.trigger}
       </KDropdownMenu.Trigger>
       <KDropdownMenu.Portal>
-        <KDropdownMenu.Content class="ui-root ui-pop static">
+        <KDropdownMenu.Content class={["ui-root ui-pop static", props.contentClass].filter(Boolean).join(" ")}>
           <Entries parts={KDropdownMenu} entries={props.entries} />
         </KDropdownMenu.Content>
       </KDropdownMenu.Portal>

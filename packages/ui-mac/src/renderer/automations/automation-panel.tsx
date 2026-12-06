@@ -20,7 +20,7 @@ import { automationActionCopy, scheduleRefusalCopy } from "./schedule-refusal-co
 import { cloudDisabledReasonCopy } from "./cloud-disabled-reason-copy"
 import { fmtWhen } from "./automation-when"
 import { CloudJobResultSheet } from "./cloud-job-result"
-import { Button } from "../design-system"
+import { Button, DirectoryRow } from "../design-system"
 import "./automation-panel.css"
 
 type ListedTask = AutomationTask & { nextFireAt: number | null; running: boolean }
@@ -465,101 +465,103 @@ export function AutomationPanel() {
                     {t("codepuppy.auto.tasks")}
                     <span class="codepuppy-auto-grp-n">{visibleTasks().length}</span>
                   </div>
-                  <div class="codepuppy-auto-list" data-paused={pausedAll() ? "" : undefined}>
+                  <div class="codepuppy-auto-list" role="list" data-paused={pausedAll() ? "" : undefined}>
                     <For each={visibleTasks()}>
                       {(task) => {
                         const dot = () => statusDot(task.lastRun)
+                        // §4.10(#1948):设计系统的目录行 —— 任务名是行的主按钮(键盘可达、回车打开详情),「立即运行」与开关在动作槽里并列。
                         return (
-                          <div class="codepuppy-auto-row" data-clickable="" data-off={!task.enabled || pausedAll() ? "" : undefined} onClick={() => startEdit(task)}>
-                            <span class="codepuppy-auto-mono" data-st={task.running ? "run" : dot().cls} title={dot().label}>
-                              <Svg d="M4 5.5h16v14.5H4zM4 10h16M8.5 3.5v4M15.5 3.5v4" />
-                            </span>
-                            <div class="codepuppy-auto-row-body">
-                              <div class="codepuppy-auto-row-nm">
-                                <b>{task.name}</b>
-                              </div>
-                              {/* 每个任务一行:周期 · 项目 · 权限(云端任务另标「云端」) */}
-                              <div class="codepuppy-auto-row-ds">
-                                {[
-                                  describeSchedule(task.schedule),
-                                  projectName(task.target.projectDir),
-                                  task.permissionProfile === "standard" ? t("codepuppy.auto.permStandard") : t("codepuppy.auto.permReadonly"),
-                                  ...(task.execution === "cloud" ? [t("codepuppy.auto.execCloud")] : []),
-                                ].join(" · ")}
-                              </div>
-                            </div>
-                            <div class="codepuppy-auto-row-st">
-                              <span class="codepuppy-auto-when">
-                                {task.running
-                                  ? t("codepuppy.auto.runningNow")
-                                  : task.enabled && !pausedAll()
-                                    ? `${t("codepuppy.auto.next")} ${fmtWhen(task.nextFireAt)}`
-                                    : task.disabledReason === "consecutive_failures"
-                                      ? t("codepuppy.auto.disabledBreaker", { n: AUTOMATION_DEFAULTS.failureBreaker })
-                                      : t("codepuppy.auto.disabled")}
+                          <DirectoryRow
+                            name={task.name}
+                            onOpen={() => startEdit(task)}
+                            lead={
+                              <span class="codepuppy-auto-mono" data-st={task.running ? "run" : dot().cls}>
+                                <Svg d="M4 5.5h16v14.5H4zM4 10h16M8.5 3.5v4M15.5 3.5v4" />
                               </span>
-                              <small>
-                                <Show when={task.cloudScheduleId && cloudStates().get(task.cloudScheduleId!)?.disabled_reason}>
-                                  {(reason) => (
-                                    <>
-                                      {/* [#778] 每个停用理由各说各的;不认识的走兜底,不归进任何已知理由 */}
-                                      {cloudDisabledReasonCopy(reason())}
-                                      <Show when={task.lastRun}>{" · "}</Show>
-                                    </>
-                                  )}
-                                </Show>
-                                <Show when={task.lastRun} fallback={dot().label}>
-                                  {dot().label} · {fmtWhen(Date.parse(task.lastRun!.at))}
-                                  {/* [#1592] 已知原因出人话;原始报错只留在运行记录,不上列表行。 */}
-                                  <Show when={automationActionCopy(task.lastRun!.reasonCode)}>{(copy) => <> · {copy()}</>}</Show>
-                                </Show>
-                              </small>
-                            </div>
-                            <button
-                              class="codepuppy-ext-inline-cta"
-                              disabled={task.running || runNowBusy() === task.id}
-                              data-codepuppy-auto-run-now={task.id}
-                              // [#1592 AC2] 云端任务的手动运行其实在本机执行(平台没有立即触发接口)—— 如实标注,行为不变。
-                              title={
-                                task.execution === "cloud"
-                                  ? t("codepuppy.auto.runNowLocalHint")
-                                  : t("codepuppy.auto.runNowHint", { cap: AUTOMATION_DEFAULTS.dailyRunCap })
-                              }
-                              onClick={(e) => {
-                                e.stopPropagation()
-                                setRunNowBusy(task.id)
-                                void window.api.automations
-                                  .runNow(task.id)
-                                  .then((r) => {
-                                    if (!r.ok) pushToast({ kind: "error", title: automationActionCopy(r.code) ?? t("codepuppy.auto.runNowFailed") })
-                                  })
-                                  .finally(() => {
-                                    setRunNowBusy(null)
-                                    void refresh()
-                                  })
-                              }}
-                            >
-                              {runNowBusy() === task.id
-                                ? t("codepuppy.auto.runNowBusy")
-                                : task.execution === "cloud"
-                                  ? t("codepuppy.auto.runNowLocal")
-                                  : t("codepuppy.auto.runNow")}
-                            </button>
-                            <button
-                              class="codepuppy-ext-sw"
-                              data-on={task.enabled ? "" : undefined}
-                              aria-label={task.enabled ? t("codepuppy.ext.enabled") : t("codepuppy.ext.disabled")}
-                              onClick={(e) => {
-                                e.stopPropagation()
-                                void window.api.automations.toggle(task.id, !task.enabled).then((r) => {
-                                  // [#994] 云端没停掉/没开起来:开关随 refresh 回到原状态,并说明原因(不再静默弹回)。
-                                  if (!r.ok)
-                                    pushToast({ kind: "error", title: t("codepuppy.auto.toggleFailed"), detail: r.code ? scheduleRefusalCopy(r.code, r.netLayer) : undefined })
-                                  void refresh()
-                                })
-                              }}
-                            />
-                          </div>
+                            }
+                            // 每个任务一行:周期 · 项目 · 权限(云端任务另标「云端」)
+                            description={[
+                              describeSchedule(task.schedule),
+                              projectName(task.target.projectDir),
+                              task.permissionProfile === "standard" ? t("codepuppy.auto.permStandard") : t("codepuppy.auto.permReadonly"),
+                              ...(task.execution === "cloud" ? [t("codepuppy.auto.execCloud")] : []),
+                            ].join(" · ")}
+                            meta={
+                              <div class="codepuppy-auto-row-st" data-off={!task.enabled || pausedAll() ? "" : undefined}>
+                                <span class="codepuppy-auto-when">
+                                  {task.running
+                                    ? t("codepuppy.auto.runningNow")
+                                    : task.enabled && !pausedAll()
+                                      ? `${t("codepuppy.auto.next")} ${fmtWhen(task.nextFireAt)}`
+                                      : task.disabledReason === "consecutive_failures"
+                                        ? t("codepuppy.auto.disabledBreaker", { n: AUTOMATION_DEFAULTS.failureBreaker })
+                                        : t("codepuppy.auto.disabled")}
+                                </span>
+                                <small>
+                                  <Show when={task.cloudScheduleId && cloudStates().get(task.cloudScheduleId!)?.disabled_reason}>
+                                    {(reason) => (
+                                      <>
+                                        {/* [#778] 每个停用理由各说各的;不认识的走兜底,不归进任何已知理由 */}
+                                        {cloudDisabledReasonCopy(reason())}
+                                        <Show when={task.lastRun}>{" · "}</Show>
+                                      </>
+                                    )}
+                                  </Show>
+                                  <Show when={task.lastRun} fallback={dot().label}>
+                                    {dot().label} · {fmtWhen(Date.parse(task.lastRun!.at))}
+                                    {/* [#1592] 已知原因出人话;原始报错只留在运行记录,不上列表行。 */}
+                                    <Show when={automationActionCopy(task.lastRun!.reasonCode)}>{(copy) => <> · {copy()}</>}</Show>
+                                  </Show>
+                                </small>
+                              </div>
+                            }
+                            action={
+                              <>
+                                <button
+                                  class="codepuppy-ext-inline-cta"
+                                  disabled={task.running || runNowBusy() === task.id}
+                                  data-codepuppy-auto-run-now={task.id}
+                                  // [#1592 AC2] 云端任务的手动运行其实在本机执行(平台没有立即触发接口)—— 如实标注,行为不变。
+                                  title={
+                                    task.execution === "cloud"
+                                      ? t("codepuppy.auto.runNowLocalHint")
+                                      : t("codepuppy.auto.runNowHint", { cap: AUTOMATION_DEFAULTS.dailyRunCap })
+                                  }
+                                  onClick={() => {
+                                    setRunNowBusy(task.id)
+                                    void window.api.automations
+                                      .runNow(task.id)
+                                      .then((r) => {
+                                        if (!r.ok) pushToast({ kind: "error", title: automationActionCopy(r.code) ?? t("codepuppy.auto.runNowFailed") })
+                                      })
+                                      .finally(() => {
+                                        setRunNowBusy(null)
+                                        void refresh()
+                                      })
+                                  }}
+                                >
+                                  {runNowBusy() === task.id
+                                    ? t("codepuppy.auto.runNowBusy")
+                                    : task.execution === "cloud"
+                                      ? t("codepuppy.auto.runNowLocal")
+                                      : t("codepuppy.auto.runNow")}
+                                </button>
+                                <button
+                                  class="codepuppy-ext-sw"
+                                  data-on={task.enabled ? "" : undefined}
+                                  aria-label={task.enabled ? t("codepuppy.ext.enabled") : t("codepuppy.ext.disabled")}
+                                  onClick={() => {
+                                    void window.api.automations.toggle(task.id, !task.enabled).then((r) => {
+                                      // [#994] 云端没停掉/没开起来:开关随 refresh 回到原状态,并说明原因(不再静默弹回)。
+                                      if (!r.ok)
+                                        pushToast({ kind: "error", title: t("codepuppy.auto.toggleFailed"), detail: r.code ? scheduleRefusalCopy(r.code, r.netLayer) : undefined })
+                                      void refresh()
+                                    })
+                                  }}
+                                />
+                              </>
+                            }
+                          />
                         )
                       }}
                     </For>

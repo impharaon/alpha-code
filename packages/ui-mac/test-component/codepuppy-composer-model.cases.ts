@@ -5815,3 +5815,314 @@ describe("media attachments in the production composer", () => {
     expect(resumed.host.querySelector('.a-comp-att[data-kind="audio"]')).toBeNull()
   })
 })
+
+// ── DESIGN-v033-shell-layout-a11y §4.9(#1928):输入框「更多」与三颗芯片同一套处理函数 ──────────────────────
+// happy-dom 不跑容器查询:「更多」与三颗芯片同时在 DOM 里,这里只断言行为(同一份状态、同一个确认、同样的禁用原因);
+// 窄窗口下谁显示、工具条单行与发送在最右由 composer-popover-gap.browser.test.ts 在真浏览器里量。
+const { ICON_PATHS } = await import("../src/renderer/design-system/icon-paths")
+describe("#1928 输入框「更多」:三组选项与芯片同一套处理,无沙盒同样先确认", () => {
+  const withVariants = catalog.platformModels.find((model) => model.variants)
+  const withoutVariants = catalog.platformModels.find((model) => !model.variants)
+  const switched: Array<{ id: string; variant?: string }> = []
+  const mountSession = (modelID: string) =>
+    mount(() =>
+      createComponent(CodePuppyComposerRuntime, {
+        mode: "session",
+        projects,
+        directory: () => "/A",
+        sessionID: () => "A",
+        command,
+        modelContract: {
+          list: async () => platformModels,
+          current: async () => ({ providerID: catalog.platformProvider.id, id: modelID }),
+          switch: async (_sessionID, model) => void switched.push({ id: model.id, variant: model.variant }),
+        },
+      }),
+    )
+  const moreTrigger = (host: HTMLElement) => host.querySelector<HTMLElement>('[data-kind="more"] button')
+  const openMore = async (host: HTMLElement) => {
+    const trigger = moreTrigger(host)
+    expect(trigger, "输入框里没有「更多」").not.toBeNull()
+    trigger!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" }))
+    trigger!.click()
+    await waitFor(() => expect(document.querySelector("[role='menu']")).not.toBeNull())
+  }
+  const groups = () => [...document.querySelectorAll("[role='menu'] .ui-pop-label")].map((node) => node.textContent)
+  const items = () => [...document.querySelectorAll<HTMLElement>("[role='menu'] [role='menuitem']")]
+  const labelOf = (node: Element) => node.querySelector(".grow")?.firstChild?.textContent ?? ""
+  const itemNamed = (label: string) => items().find((node) => labelOf(node) === label)
+  // 图标源串写的是自闭合标签,DOM 序列化出来是成对标签:按同样方式序列化一次再比。
+  const checkedMarkup = () => {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg")
+    svg.innerHTML = ICON_PATHS["circle-check"]
+    return svg.innerHTML
+  }
+  const current = () => items().filter((node) => node.querySelector("svg")?.innerHTML === checkedMarkup()).map(labelOf)
+  const choose = async (label: string) => {
+    const node = itemNamed(label)
+    expect(node, `「更多」里没有「${label}」:${items().map(labelOf).join(" / ")}`).toBeDefined()
+    node!.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, button: 0, pointerType: "mouse" }))
+    node!.click()
+    await flush()
+    await flush()
+  }
+  const dialogs = () => [...document.querySelectorAll<HTMLElement>("[role='dialog']")]
+  const dialogButton = (label: string) => [...(dialogs()[0]?.querySelectorAll<HTMLButtonElement>("button") ?? [])].find((button) => button.textContent === label)
+
+  test("前提:夹具里有档位与无档位的模型各一个", () => {
+    expect({ withVariants: withVariants?.id, withoutVariants: withoutVariants?.id }).toEqual({ withVariants: expect.any(String), withoutVariants: expect.any(String) })
+  })
+
+  test("触发按钮的可访问名写出当前三个值,随值变化", async () => {
+    installApi()
+    const mounted = mountSession(withVariants!.id)
+    await waitFor(() => expect(composerModel()?.id).toBe(withVariants!.id))
+    await waitFor(() => expect(moreTrigger(mounted.host)?.getAttribute("aria-label")).toBe("更多：自动 · 计划关 · 推理 默认"))
+    setComposerPerm("ask")
+    setComposerAgent("plan")
+    await waitFor(() => expect(moreTrigger(mounted.host)?.getAttribute("aria-label")).toBe("更多：请求审批 · 计划 · 推理 默认"))
+    mounted.dispose()
+  })
+
+  test("三组各一个标题,当前值带勾;选「只读」与芯片是同一份档位", async () => {
+    installApi()
+    const mounted = mountSession(withVariants!.id)
+    await waitFor(() => expect(composerModel()?.id).toBe(withVariants!.id))
+    await openMore(mounted.host)
+    expect(groups()).toEqual(["会话权限", "计划模式", "推理强度"])
+    for (const label of ["只读", "请求审批", "全部批准 · 无沙盒", "计划关", "计划", "默认", ...Object.keys(withVariants!.variants!)])
+      expect(itemNamed(label), `「更多」缺少「${label}」`).toBeDefined()
+    expect(current()).toHaveLength(3)
+    expect(current()).toContain("计划关")
+    expect(current()).toContain("默认")
+    await choose("只读")
+    expect(mounted.host.querySelector(".a-chip-perm")?.getAttribute("data-mode")).toBe("readonly")
+    mounted.dispose()
+  })
+
+  test("从「更多」选无沙盒:先弹与芯片同一个确认,取消不变、确认才切;芯片那条路径也只有这一个对话框", async () => {
+    installApi()
+    const mounted = mountSession(withVariants!.id)
+    await waitFor(() => expect(composerModel()?.id).toBe(withVariants!.id))
+    await openMore(mounted.host)
+    await choose("全部批准 · 无沙盒")
+    await waitFor(() => expect(dialogs()).toHaveLength(1))
+    expect(dialogs()[0]!.textContent).toContain("开启全部批准（无沙盒）？")
+    expect(mounted.host.querySelector(".a-chip-perm")?.getAttribute("data-mode"), "没确认就切到了无沙盒").toBe("allow")
+    click(dialogButton("取消") ?? null)
+    await waitFor(() => expect(dialogs()).toHaveLength(0))
+    expect(mounted.host.querySelector(".a-chip-perm")?.getAttribute("data-mode")).toBe("allow")
+
+    await openMore(mounted.host)
+    await choose("全部批准 · 无沙盒")
+    await waitFor(() => expect(dialogs()).toHaveLength(1))
+    click(dialogButton("开启无沙盒") ?? null)
+    await waitFor(() => expect(mounted.host.querySelector(".a-chip-perm")?.getAttribute("data-mode")).toBe("unsandboxed"))
+
+    setComposerPerm("allow")
+    await flush()
+    click(mounted.host.querySelector(".a-chip-perm"))
+    await waitFor(() => expect(document.querySelector("[data-perm='unsandboxed']")).not.toBeNull())
+    click(document.querySelector("[data-perm='unsandboxed']"))
+    await waitFor(() => expect(dialogs()).toHaveLength(1))
+    expect(mounted.host.querySelector(".a-chip-perm")?.getAttribute("data-mode")).toBe("allow")
+    mounted.dispose()
+  })
+
+  test("计划组:被权限档压住时「计划」禁用并写原因;自定义助手显示它自己的名字", async () => {
+    installApi()
+    const mounted = mountSession(withVariants!.id)
+    await waitFor(() => expect(composerModel()?.id).toBe(withVariants!.id))
+    setComposerPerm("readonly")
+    await openMore(mounted.host)
+    const plan = itemNamed("计划")!
+    expect(plan.getAttribute("aria-disabled")).toBe("true")
+    expect(plan.querySelector(".ui-option-why")?.textContent).toBe(zh["codepuppy.composer.planLocked"].replace("{{tier}}", "只读"))
+    expect(itemNamed("计划关")?.getAttribute("aria-disabled")).not.toBe("true")
+    mounted.dispose()
+    document.body.replaceChildren()
+
+    setComposerPerm("allow")
+    const custom = mountSession(withVariants!.id)
+    await waitFor(() => expect(composerModel()?.id).toBe(withVariants!.id))
+    // 档位按会话归属:输入框挂上时会认领本会话的档位,所以挂上之后再选自定义助手。
+    setComposerAgent("docs")
+    await waitFor(() => expect(moreTrigger(custom.host)?.getAttribute("aria-label")).toContain(" · docs · "))
+    await openMore(custom.host)
+    expect(current()).toContain("docs")
+    custom.dispose()
+  })
+
+  test("推理组:无档位的模型逐项禁用并写芯片同一句原因;有档位的模型选一档走芯片同一处理", async () => {
+    installApi()
+    const off = mountSession(withoutVariants!.id)
+    await waitFor(() => expect(composerModel()?.id).toBe(withoutVariants!.id))
+    await waitFor(() => expect(moreTrigger(off.host)?.getAttribute("aria-label")).toBe("更多：自动 · 计划关 · 推理 —"))
+    await openMore(off.host)
+    const effort = itemNamed("默认")!
+    expect(effort.getAttribute("aria-disabled")).toBe("true")
+    expect(effort.querySelector(".ui-option-why")?.textContent).toBe("当前模型不支持推理档")
+    off.dispose()
+    document.body.replaceChildren()
+
+    switched.length = 0
+    const on = mountSession(withVariants!.id)
+    await waitFor(() => expect(composerModel()?.id).toBe(withVariants!.id))
+    const tier = Object.keys(withVariants!.variants!)[0]!
+    await openMore(on.host)
+    await choose(tier)
+    await waitFor(() => expect(switched).toContainEqual({ id: withVariants!.id, variant: tier }))
+    await waitFor(() => expect(moreTrigger(on.host)?.getAttribute("aria-label")).toBe(`更多：自动 · 计划关 · 推理 ${tier}`))
+    on.dispose()
+  })
+})
+
+// ── DESIGN-v033-shell-layout-a11y §4.12(#1959、#1947):生产输入框登记到窗口级输入框通道 ──────────────────────
+// 通道本身的纯逻辑在 stores/composer-channel.test.ts;这里断言真输入框真的登记了、交出的是自己的焦点与模型选择。
+describe("#1959 / #1947 窗口级输入框通道:首页与会话页输入框都登记", () => {
+  const identityFor = (sessionID: string) => ({ serverKey: "sidecar", directory: "/ws", sessionID })
+  const dockApi = { running: () => false, approvalPending: () => false, onSlashCommand: () => {} }
+  const keyedProjects = {
+    ...projects,
+    store: {
+      ...projects.store,
+      projects: [
+        {
+          id: "p1",
+          name: "ws",
+          worktree: "/ws",
+          sessions: [
+            { id: "A", directory: "/ws", title: "旧的那段对话", projectID: "p1", updated: 2 },
+            { id: "B", directory: "/ws", title: "修复登录按钮", projectID: "p1", updated: 1 },
+          ],
+        },
+      ],
+    },
+    sdk: () =>
+      engineClientOf({
+        v2: {
+          model: { list: async () => ({ data: { data: platformModels } }) },
+          session: {
+            get: async ({ sessionID }: { sessionID: string }) => ({ data: { data: { id: sessionID, model: undefined, agent: undefined } } }),
+            switchModel: async () => ({}),
+          },
+        },
+      }) as never,
+  } as unknown as CodePuppyProjectsApi
+  const textarea = (host: HTMLElement) => host.querySelector<HTMLTextAreaElement>("textarea.a-comp-input")
+
+  test("⌘K 选中一段会话并回车:面板关闭后焦点落在那段会话的输入框里,还挂着的旧会话输入框拿不走", async () => {
+    installApi()
+    const palette = await import("../src/renderer/features/command-palette/index")
+    const { sessionItems } = await import("../src/renderer/shell/palette-sources")
+    const { requestComposer } = await import("../src/renderer/stores/composer-channel")
+    const drafts = createComposerDraftStash()
+    const [identity, setIdentity] = createSignal(identityFor("A"))
+    const workspace = mount(() => createComponent(SessionComposerMount, { identity, projects: keyedProjects, dock: dockApi, drafts }))
+    await waitFor(() => expect(textarea(workspace.host)).not.toBeNull())
+    const oldComposer = textarea(workspace.host)!
+    // renderer/index.tsx 的 openSearchResult:等工作区登记 → 加页签 → 导航 → 请求聚焦。路由换会话是异步的,
+    // 请求先于新会话的输入框到达,这段时间旧会话的输入框还登记着。
+    const routed = deferred<void>()
+    const opened: string[] = []
+    const openSession = async (session: { id: string }) => {
+      opened.push(session.id)
+      requestComposer("focus", { kind: "session", sessionID: session.id })
+      await routed.promise
+      setIdentity(identityFor(session.id))
+    }
+    const [open, setOpen] = createSignal(false)
+    mount(() =>
+      palette.CommandPalette({
+        get open() {
+          return open()
+        },
+        onOpenChange: setOpen,
+        sources: [{ group: "对话", items: () => sessionItems(keyedProjects.store.projects as never, openSession) }],
+        debounceMs: 5,
+      }),
+    )
+    setOpen(true)
+    await waitFor(() => expect(document.querySelector(".ui-cmdk-q")).not.toBeNull())
+    const query = document.querySelector<HTMLInputElement>(".ui-cmdk-q")!
+    query.focus()
+    input(query, "修复登录按钮")
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    query.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }))
+    await flush()
+    document.querySelector("[data-command-palette]")?.dispatchEvent(Object.assign(new Event("animationend"), { animationName: "" }))
+    await flush()
+    expect(opened, "回车没有打开选中的会话 —— 本次测量作废").toEqual(["B"])
+    expect(document.activeElement === oldComposer, "旧会话的输入框把焦点请求吃掉了").toBe(false)
+    routed.resolve()
+    await waitFor(() => expect(textarea(workspace.host) === oldComposer, "会话没有换成 B").toBe(false))
+    await waitFor(() => expect(document.activeElement === textarea(workspace.host), "打开的会话输入框没有拿到焦点").toBe(true))
+    await flush()
+    expect(document.activeElement === textarea(workspace.host), "面板关闭后焦点被抢回").toBe(true)
+  })
+
+  test("首次引导:已登录点「继续」后收起并打开首页输入框的模型选择", async () => {
+    installApi()
+    localStorage.removeItem("codepuppy.onboarding.done")
+    const { CodePuppyOnboarding } = await import("../src/renderer/codepuppy-ui/CodePuppyOnboarding")
+    mount(() =>
+      createComponent(CodePuppyComposerRuntime, {
+        mode: "home",
+        projects,
+        directory: () => "/workspace",
+        command,
+        modelContract: { list: async () => platformModels, current: async () => undefined, switch: async () => {} },
+      }),
+    )
+    mount(() => createComponent(CodePuppyOnboarding, {}))
+    const next = () => document.querySelector<HTMLButtonElement>("[data-codepuppy-onboarding] .a-btn")
+    await waitFor(() => expect(next()?.textContent).toBe("继续"))
+    click(next())
+    await waitFor(() => expect(document.querySelector("[data-codepuppy-onboarding]")).toBeNull())
+    await waitFor(() => expect(document.body.querySelectorAll('[data-codepuppy-picker-owner="codepuppy.composer-model"]')).toHaveLength(1))
+    localStorage.removeItem("codepuppy.onboarding.done")
+  })
+
+  test("首次引导:还没有工作区时「继续」先引导选工作区,与点模型芯片同一条路,不静默无响应", async () => {
+    installApi()
+    localStorage.removeItem("codepuppy.onboarding.done")
+    const { CodePuppyOnboarding } = await import("../src/renderer/codepuppy-ui/CodePuppyOnboarding")
+    let needWorkspace = 0
+    const home = mount(() =>
+      createComponent(CodePuppyComposerRuntime, {
+        mode: "home",
+        projects,
+        directory: () => undefined,
+        command,
+        onNeedWorkspace: () => void (needWorkspace += 1),
+        modelContract: { list: async () => platformModels, current: async () => undefined, switch: async () => {} },
+      }),
+    )
+    // 对照:点模型芯片在没有工作区时走的就是这条路。
+    click(home.host.querySelector('[data-kind="model"] > button'))
+    expect(needWorkspace).toBe(1)
+    mount(() => createComponent(CodePuppyOnboarding, {}))
+    const next = () => document.querySelector<HTMLButtonElement>("[data-codepuppy-onboarding] .a-btn")
+    await waitFor(() => expect(next()?.textContent).toBe("继续"))
+    click(next())
+    await waitFor(() => expect(needWorkspace).toBe(2))
+    expect(document.body.querySelectorAll('[data-codepuppy-picker-owner="codepuppy.composer-model"]')).toHaveLength(0)
+    localStorage.removeItem("codepuppy.onboarding.done")
+  })
+
+  test("窗口级通道:输入框挂上之前就到的「打开模型选择」,挂上后照样打开(有工作区开选择器,没有先引导选工作区)", async () => {
+    installApi()
+    const { requestComposer } = await import("../src/renderer/stores/composer-channel")
+    const props = { mode: "home" as const, projects, command, modelContract: { list: async () => platformModels, current: async () => undefined, switch: async () => {} } }
+    requestComposer("openModelPicker", { kind: "home" })
+    const home = mount(() => createComponent(CodePuppyComposerRuntime, { ...props, directory: () => "/workspace" }))
+    await waitFor(() => expect(document.body.querySelectorAll('[data-codepuppy-picker-owner="codepuppy.composer-model"]')).toHaveLength(1))
+    home.dispose()
+    document.body.replaceChildren()
+
+    let needWorkspace = 0
+    requestComposer("openModelPicker", { kind: "home" })
+    mount(() => createComponent(CodePuppyComposerRuntime, { ...props, directory: () => undefined, onNeedWorkspace: () => void (needWorkspace += 1) }))
+    await waitFor(() => expect(needWorkspace).toBe(1))
+  })
+})

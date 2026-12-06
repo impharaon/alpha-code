@@ -1,5 +1,6 @@
-// 活动条目的人话:进度、用时、单位。数字一律 tabular-nums 呈现。
+// 活动条目的人话:进度、用时、单位、来源。数字一律 tabular-nums 呈现。
 import type { ActivityItem } from "../../services/activity"
+import { projectLabel } from "../../sidebar/route"
 
 const MB = 1024 * 1024
 
@@ -20,6 +21,11 @@ export function progressText(item: ActivityItem) {
 export function progressRatio(item: ActivityItem) {
   const progress = item.progress
   return progress?.total ? Math.min(progress.done / progress.total, 1) : undefined
+}
+
+/** 来源项目名:同名任务据它区分(§4.17,`#1908` 补-活动来源);没有来源目录 ⇒ undefined。 */
+export function originText(item: ActivityItem) {
+  return item.origin?.directory ? projectLabel(item.origin.directory) : undefined
 }
 
 export function elapsedText(from: number, to: number) {

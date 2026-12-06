@@ -676,7 +676,10 @@ describe("extension storage typed adapter", () => {
     expect(JSON.stringify(result)).not.toContain(userData)
     expect(existsSync(join(ledger.paths.runtime, "a".repeat(64)))).toBe(true)
     const collected = await adapter.collect()
-    expect(collected).toMatchObject({ code: "ok", sweptCount: 1 })
+    // DESIGN-v033-shell-layout-a11y §4.5(`#1908` 补-回收计数):结果摊的是回收**后**的数量 —— 回收完不能
+    // 还显示「可回收 1」,要用户再点一次才归零。
+    expect(collected).toEqual({ code: "ok", blobsTotal: 1, sweepableCount: 0, sweptCount: 1, keptByGrace: 0, warningCount: 0 })
+    expect(adapter.snapshot()).toEqual({ state: "ready", result: collected })
     expect(existsSync(join(ledger.paths.runtime, "a".repeat(64)))).toBe(false)
   })
 

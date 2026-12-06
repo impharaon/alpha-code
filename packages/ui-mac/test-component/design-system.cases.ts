@@ -256,6 +256,51 @@ describe("SettingRow", () => {
   })
 })
 
+// #1941(DESIGN-v033-shell-layout-a11y §4.14):读屏读的是 Kobalte 那个真正的 <input>,名字与说明都要落在它上面,不是根元素上。
+describe("开关的可访问名与说明(#1941)", () => {
+  const readIds = (attribute: string | null) => (attribute ?? "").split(" ").filter(Boolean).map((id) => text(document.getElementById(id)))
+
+  test("ariaLabel / ariaLabelledBy 落在 <input> 上,根元素不带名字;Checkbox 同形", () => {
+    mount(() => [
+      ds.Switch({ checked: false, onChange() {}, ariaLabel: "自动保存" }),
+      ds.Switch({ checked: false, onChange() {}, ariaLabelledBy: "outer-title" }),
+      ds.Checkbox({ checked: true, onChange() {}, ariaLabel: "包含子目录" }),
+    ])
+    const [byLabel, byReference, checkbox] = [...host.querySelectorAll("input")]
+    expect(byLabel!.getAttribute("role")).toBe("switch")
+    expect(byLabel!.getAttribute("aria-label")).toBe("自动保存")
+    expect(byReference!.getAttribute("aria-labelledby")).toBe("outer-title")
+    expect(checkbox!.getAttribute("aria-label")).toBe("包含子目录")
+    for (const root of host.querySelectorAll(".ui-choice")) expect(root.hasAttribute("aria-label")).toBe(false)
+  })
+
+  test("设置行里没给名字的开关以行标题为名;行说明与禁用原因一起落到 aria-describedby;自带名字的不被行标题覆盖", () => {
+    mount(() => [
+      ds.SettingRow({
+        title: "显示自定义助手",
+        description: "在助手选择里列出你创建或导入的助手",
+        get control() {
+          return ds.Switch({ checked: false, onChange() {}, disabledReason: ds.disabledReason("先登录才能改") })
+        },
+      }),
+      ds.SettingRow({
+        title: "更新后显示版本说明",
+        description: "每次更新后打开一次",
+        get control() {
+          return ds.Switch({ checked: true, onChange() {}, ariaLabel: "更新后显示版本说明" })
+        },
+      }),
+    ])
+    const [unnamed, named] = [...host.querySelectorAll('input[role="switch"]')]
+    expect(readIds(unnamed!.getAttribute("aria-labelledby"))).toEqual(["显示自定义助手"])
+    expect(readIds(unnamed!.getAttribute("aria-describedby")).sort()).toEqual(["先登录才能改", "在助手选择里列出你创建或导入的助手"].sort())
+
+    expect(named!.getAttribute("aria-label")).toBe("更新后显示版本说明")
+    expect(named!.hasAttribute("aria-labelledby")).toBe(false)
+    expect(readIds(named!.getAttribute("aria-describedby"))).toEqual(["每次更新后打开一次"])
+  })
+})
+
 describe("SchemaForm", () => {
   const schema = {
     type: "object",

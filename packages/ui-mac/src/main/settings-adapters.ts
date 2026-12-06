@@ -124,7 +124,7 @@ export function createExtensionStorageAdapter(userDataPath: string) {
       const before = inspect()
       if (collect) await packagesStore().mutate("set-state", async () => {}, () => ({ value: undefined, afterCommit: [{ kind: "gc" }] }))
       const after = inspect()
-      current.result = { code: "ok", ...before, sweptCount: before.blobsTotal - after.blobsTotal, keptByGrace: 0, warningCount: collect ? after.sweepableCount : 0 }
+      current.result = { code: "ok", ...after, sweptCount: before.blobsTotal - after.blobsTotal, keptByGrace: 0, warningCount: collect ? after.sweepableCount : 0 }
     } catch { current.result = emptyStorageResult("fail-closed") }
     current.state = "ready"
     return { ...current.result }

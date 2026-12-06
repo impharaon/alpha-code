@@ -1,17 +1,29 @@
-// #1739:账户状态(订阅 / 余额 / 5 小时与 7 日用量)在渲染层只有这一份。账户面板、模型选择器、输入框(能否用平台模型)
-// 都读它;取值只走 `readAccountSummary`(三处原来各取各的,谁取到谁自己知道,别人要等下一次登录事件)。
+// #1739:账户状态(订阅 / 余额 / 5 小时与 7 日用量)在渲染层只有这一份。头像菜单、设置「账户与用量」、模型选择器、
+// 输入框(能否用平台模型)都读它;取值只走 `readAccountSummary`(三处原来各取各的,谁取到谁自己知道,别人要等下一次登录事件)。
 //
 // 取值时刻(SPEC-account-balance-presentation BR-04):登录身份变化时各消费方自己的首取(保持原样)、回到应用窗口时
-// (距上次取值超过 30 秒)、打开账户面板时、一轮对话结束后。不轮询、不持久化。
+// (距上次取值超过 30 秒)、打开头像菜单或「账户与用量」时、一轮对话结束后。不轮询、不持久化。
 // 失败:只有成功的回复才会成为共享现值;失败保留上一次的内容,不清空、不报错。
-// 换号:侧栏在登录身份变化 / 登出时调 `clearAccountSummary`,代号前进 —— 较早发出、较晚回来的回复(可能属于上一个账号)
-// 不再写进共享现值(消费方自己那一份回复照旧自己处理,#1686)。
+// 换号(#1934):本模块自己订阅登录态(`subscribeAuthState`,与回到窗口的监听同处),登出或账号身份变了就清空,代号前进 ——
+// 较早发出、较晚回来的回复(可能属于上一个账号)不再写进共享现值(消费方自己那一份回复照旧自己处理,#1686)。
 
 import { createSignal } from "solid-js"
-import type { AccountSummary } from "../preload/types"
+import type { AccountSummary, AuthState } from "../preload/types"
+import { subscribeAuthState } from "./auth-recovery"
+import { accountService } from "./services/account"
 
 /** 回到应用窗口时「上次取值已经太旧」的门槛;语义同云任务表单预检区的焦点刷新(cloud-preflight.tsx)。 */
 export const ACCOUNT_SUMMARY_STALE_MS = 30_000
+
+/**
+ * 账号身份的唯一写法(#1934):共享现值、头像菜单、设置「账户与用量」都按它判「换了一个账号」。
+ * 已登录时由登录代与邮箱组成 —— 签发端不给邮箱、不先退出就换号时只有登录代在变(与输入框模型链同一口径);
+ * 未登录或尚未读到登录态时没有身份。凭证续期只改 platformStatus,身份不变。
+ */
+export function accountIdentityKey(state: AuthState | undefined): string | undefined {
+  if (state?.status !== "logged-in") return undefined
+  return `${state.identityEpoch ?? ""}\u0000${state.account?.email ?? ""}`
+}
 
 const [shared, setShared] = createSignal<AccountSummary | null>(null)
 /** 当前账号最近一次成功取到的账户状态;未取到 / 已登出 / 换号后为 null。 */
@@ -33,19 +45,36 @@ export function markAccountSummaryStale() {
   walletPageOpened = true
 }
 
-let watchingFocus = false
+/** 本模块上一次见到的账号身份;尚未收到登录态时为 undefined(与已登出的 `{ key: undefined }` 不同)。 */
+let seenIdentity: { key: string | undefined } | undefined
 
-/** 渲染层里唯一调 `window.api.account.summary()` 的地方。原样返回回复;成功的回复同时成为共享现值。 */
-export function readAccountSummary() {
-  if (!watchingFocus) {
-    // 回到应用窗口(付款回来的那一下)由本模块自己盯,随应用一直在,不挂在某个组件上。
-    watchingFocus = true
-    window.addEventListener("focus", refreshAccountSummaryIfStale)
+function followIdentity(state: AuthState) {
+  const key = accountIdentityKey(state)
+  const switched = seenIdentity !== undefined && seenIdentity.key !== key
+  seenIdentity = { key }
+  if (switched || key === undefined) clearAccountSummary()
+}
+
+let stopWatching: (() => void) | undefined
+
+/** 回到应用窗口(付款回来的那一下)与登录身份变化,都由本模块自己盯,随应用一直在,不挂在某个组件上。 */
+function watch() {
+  if (stopWatching) return
+  window.addEventListener("focus", refreshAccountSummaryIfStale)
+  const unsubscribe = subscribeAuthState(followIdentity)
+  stopWatching = () => {
+    window.removeEventListener("focus", refreshAccountSummaryIfStale)
+    unsubscribe()
   }
+}
+
+/** 渲染层里唯一调 `accountService.summary()` 的地方。原样返回回复;成功的回复同时成为共享现值。 */
+export function readAccountSummary() {
+  watch()
   const mine = generation
   const seq = ++sent
   requestedAt = Date.now()
-  return window.api.account.summary().then(
+  return accountService.summary().then(
     (result) => {
       if (isSummary(result)) {
         if (mine === generation && seq > published) {
@@ -71,7 +100,7 @@ export function clearAccountSummary() {
   setShared(null)
 }
 
-/** 打开账户面板 / 一轮对话结束:现在就取。失败静默(保留已显示的内容)。 */
+/** 打开头像菜单 / 「账户与用量」、一轮对话结束:现在就取。失败静默(保留已显示的内容)。 */
 export function refreshAccountSummary() {
   void readAccountSummary().catch(() => {})
 }
@@ -83,7 +112,10 @@ export function refreshAccountSummaryIfStale() {
   refreshAccountSummary()
 }
 
-/** 测试用:清空共享现值与取值记录。 */
+/** 测试用:清空共享现值与取值记录,摘掉回到窗口与登录态的监听(下一次取值重新挂上)。 */
 export function resetAccountSummaryForTests() {
+  stopWatching?.()
+  stopWatching = undefined
+  seenIdentity = undefined
   clearAccountSummary()
 }

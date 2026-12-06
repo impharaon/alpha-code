@@ -38,6 +38,42 @@ function readPackagedFeed(): PackagedFeed | null {
   }
 }
 
+function readyRecord(value: unknown): UpdaterReadyRecord | undefined {
+  if (!value || typeof value !== "object" || !("version" in value) || typeof value.version !== "string") return
+  return { version: value.version }
+}
+
+type LegacyRead = { record: UpdaterReadyRecord } | { discarded: "unreadable" | "invalid-shape" | "invalid-version" } | undefined
+
+/**
+ * [#1559] 旧版物理更新记录(键同为 `ready`)。没有文件、或文件里没有 `ready`(旧版清过记录后的空存储)⇒ undefined;
+ * 读不出、形状不对、版本号不是更新器比较得了的 SemVer ⇒ 坏记录,交回原因,不迁移。
+ */
+function readLegacyRecord(file: string, comparable: (version: string) => boolean): LegacyRead {
+  if (!fs.existsSync(file)) return
+  let document: unknown
+  try {
+    document = JSON.parse(fs.readFileSync(file, "utf8"))
+  } catch {
+    return { discarded: "unreadable" }
+  }
+  if (!document || typeof document !== "object" || Array.isArray(document)) return { discarded: "invalid-shape" }
+  if (!(key in document)) return
+  const record = readyRecord((document as Record<string, unknown>)[key])
+  if (!record) return { discarded: "invalid-shape" }
+  if (!comparable(record.version)) return { discarded: "invalid-version" }
+  return { record }
+}
+
+/** 删不掉不影响启动,下次读取再删。 */
+function removeLegacyRecord(file: string) {
+  try {
+    fs.rmSync(file, { force: true })
+  } catch {
+    // 留给下一次启动。
+  }
+}
+
 export function setupAutoUpdater(stop: () => Promise<void>) {
   const logger = getLogger()
   const envInfo = getCodePuppyEnvironment()
@@ -87,6 +123,15 @@ export function setupAutoUpdater(stop: () => Promise<void>) {
   })
 
   const store = getStore(UPDATER_STORE)
+  // 与 isNewer 同一把尺子:electron-updater 自己的 SemVer 比较不了的版本号(会在恢复判定里抛错、中断启动检查)就是坏记录。
+  const comparable = (version: string) => {
+    try {
+      autoUpdater.currentVersion.compare(version)
+      return true
+    } catch {
+      return false
+    }
+  }
   let feedHost: string = UPDATE_FEED_HOSTS[0]
   // DESIGN-domestic-cloud-connectivity §4.6:每次检查先经香港转发入口、再 github.com;经转发下载失败时同一轮改走直连一次。
   const feeds = feedHostBackend({
@@ -107,6 +152,8 @@ export function setupAutoUpdater(stop: () => Promise<void>) {
   })
   return createUpdaterController({
     enabled,
+    // An old ready record must not expose an install path on uncertified Windows: it is still judged and logged, never restored as ready.
+    restorable: !manualWindows,
     currentVersion: app.getVersion(),
     backend: {
       checkForUpdates: () => {
@@ -127,11 +174,21 @@ export function setupAutoUpdater(stop: () => Promise<void>) {
     },
     persistence: {
       get() {
-        // An old ready record must not expose an install path on uncertified Windows.
-        if (manualWindows) return
-        const value = store.get(key)
-        if (!value || typeof value !== "object" || !("version" in value) || typeof value.version !== "string") return
-        return { version: value.version } satisfies UpdaterReadyRecord
+        // [#1559] 旧版物理存储(userData 根下的同名文件)只读不写:读出即移进当代位置并删掉,判定与决策日志只在恢复控制器。
+        // 当代记录已在时,旧文件是上次在两步之间中断的残留,同样删掉。坏的旧记录不迁,删掉并留一条丢弃日志。
+        // 未获正式签名的 Windows 也走这里(旧文件不留),记录由控制器判定但不恢复成可安装(restorable)。
+        const legacy = path.join(app.getPath("userData"), UPDATER_STORE)
+        const current = readyRecord(store.get(key))
+        if (current) {
+          removeLegacyRecord(legacy)
+          return current
+        }
+        const read = readLegacyRecord(legacy, comparable)
+        if (read && "discarded" in read) logger.log("updater legacy record discarded", { reason: read.discarded })
+        const migrated = read && "record" in read ? read.record : undefined
+        if (migrated) store.set(key, migrated)
+        removeLegacyRecord(legacy)
+        return migrated
       },
       set: (value) => store.set(key, value),
       clear: () => store.delete(key),

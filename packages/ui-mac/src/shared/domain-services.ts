@@ -77,7 +77,11 @@ export type RuntimeStatus = {
   progress?: { done: number; total?: number }
   actions: RuntimeAction[]
 }
-export type RuntimeInstallResult = { ok: true } | { ok: false; code: "unsupported" | "busy" | "failed"; message?: string }
+/** `cancelled` = 用户主动取消了这一次下载,不是失败(§4.16,`#1974`)。 */
+export type RuntimeInstallResult =
+  | { ok: true }
+  | { ok: false; code: "unsupported" | "busy" | "failed"; message?: string }
+  | { ok: false; code: "cancelled" }
 export const RUNTIME_IDS: readonly RuntimeId[] = ["libreoffice", "sensevoice", "cli", "wsl"]
 
 /** 记忆的项目归属键(规则唯一住在 memory-context.ts,ext 读渲染文件用同一个函数)。 */

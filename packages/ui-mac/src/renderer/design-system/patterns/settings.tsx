@@ -1,8 +1,9 @@
 // SettingGroup / SettingRow:设置页的分组卡与行。没有「保存」按钮 —— 改动由设置 store 串行提交,
 // 行尾只显示这一行自己的保存状态;失败只标红这一行并给重试,其他行照常可改。
-import { createUniqueId, Match, Show, Switch, type JSX } from "solid-js"
+import { children, createUniqueId, Match, Show, Switch, type JSX } from "solid-js"
 import { Icon } from "../icons"
 import { Button } from "../primitives/button"
+import { SettingRowLabelContext, type SettingRowLabel } from "../primitives/toggles"
 
 export type SaveStatus = "idle" | "saving" | "saved" | "error"
 
@@ -41,6 +42,15 @@ export function SettingRow(props: {
   nested?: boolean
 }) {
   const id = createUniqueId()
+  // 说明只解析一次:既要渲染,又要决定行内控件的 aria-describedby 指不指向它。
+  const description = children(() => props.description)
+  // 行内开关没有自己的名字时以行标题为名,行说明落到它的 aria-describedby(#1941)。
+  const label: SettingRowLabel = {
+    titleId: `sr-${id}`,
+    get descriptionId() {
+      return description() ? `srd-${id}` : undefined
+    },
+  }
   return (
     <div
       class={["sr-row", props.nested ? "nested" : "", props.status === "error" ? "is-error" : ""].filter(Boolean).join(" ")}
@@ -56,8 +66,10 @@ export function SettingRow(props: {
           {props.title}
           {props.badge}
         </div>
-        <Show when={props.description}>
-          <div class="s">{props.description}</div>
+        <Show when={description()}>
+          <div class="s" id={`srd-${id}`}>
+            {description()}
+          </div>
         </Show>
       </div>
       <div class="r">
@@ -93,7 +105,7 @@ export function SettingRow(props: {
         <Show when={props.value}>
           <span class="val">{props.value}</span>
         </Show>
-        {props.control}
+        <SettingRowLabelContext.Provider value={label}>{props.control}</SettingRowLabelContext.Provider>
       </div>
     </div>
   )

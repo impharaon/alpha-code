@@ -42,6 +42,9 @@ Bun.plugin({
 const settings = await import("../src/renderer/features/settings/index")
 const palette = await import("../src/renderer/features/command-palette/index")
 const { CODEPUPPY_SETTINGS_DEFAULTS } = await import("../src/shared/settings-adapters")
+// 共享的账户现值与登录态订阅是模块级的(与外壳导入的是同一个实例);头像菜单账户段的用例之间要清掉。
+const accountState = await import("../src/renderer/account-summary")
+const { resetAuthRecoveryForTests } = await import("../src/renderer/auth-recovery")
 type CodePuppySettings = import("../src/shared/settings-adapters").CodePuppySettings
 type SettingsStoreApi = import("../src/renderer/features/settings/settings-store").SettingsStoreApi
 
@@ -883,6 +886,203 @@ describe("窄栏更新状态条(REQ-147)", () => {
   test("反例:未主动检查时 up-to-date 不显示(可见性由映射门控,不是常亮)", async () => {
     await mountShell({ status: "up-to-date" })
     expect(pill()).toBeNull()
+  })
+})
+
+// #1934(DESIGN-v033-shell-layout-a11y §4.13):头像菜单的账户段与设置「账户与用量」读同一份登录态与同一份账户现值。
+// 尚未读到登录态不当未登录;已登录没邮箱写「已登录」;摘要三类分开;登出 / 换号之后不再显示上一个账号的数。
+// 反向验证(实测):把菜单的登录态初值改回 `{ status: "logged-out" }` ⇒「尚未读到」转红;去掉 DropdownMenu 的打开回调 ⇒
+// 「打开菜单就取」转红;「查看套餐」不先标记过期 ⇒「回到窗口一定重取」转红。
+describe("头像菜单的账户段(#1934)", () => {
+  type AuthState = import("../src/preload/types").AuthState
+  type AccountSummary = import("../src/preload/types").AccountSummary
+
+  const signedIn: AuthState = { status: "logged-in", mode: "platform", platformStatus: "ready", identityEpoch: 1 }
+  const loggedOut: AuthState = { status: "logged-out", mode: "byok" }
+  const activeSummary: AccountSummary = {
+    balanceFen: 128450,
+    walletUsedFen: 0,
+    plan: { id: "pro", name: "专业版", status: "active", window5h: { usedCredits: 62, limitCredits: 100, resetsInMin: 30 }, window7d: { usedCredits: 38, limitCredits: 100, resetsInMin: 6000 }, renewsAt: "", daysLeft: 3 },
+    usage: { todayTokens: 12_345, weekTokens: 0, tasksThisMonth: 0 },
+    usageSeries: [],
+  }
+
+  /** main 那一侧:登录态(首读可以先压住,模拟「尚未读到」)、账户摘要、订阅页。 */
+  function accountMain(first: AuthState | undefined, summary: AccountSummary = activeSummary) {
+    let current = first
+    let push: (state: AuthState) => void = () => {}
+    let releaseFirst: ((state: AuthState) => void) | undefined
+    const seen = { summary: 0, billing: [] as string[], login: 0, logout: 0 }
+    ;(window as unknown as { api: unknown }).api = {
+      auth: {
+        getState: () => (current ? Promise.resolve(current) : new Promise<AuthState>((resolve) => (releaseFirst = resolve))),
+        subscribe: (callback: (state: AuthState) => void) => ((push = callback), () => {}),
+        start: async () => {},
+      },
+      account: { summary: async () => (seen.summary++, summary) },
+      cloud: { openBillingPage: async (page: string) => void seen.billing.push(page) },
+    }
+    return {
+      seen,
+      set: async (state: AuthState) => {
+        current = state
+        releaseFirst?.(state)
+        releaseFirst = undefined
+        push(state)
+        await flush(30)
+      },
+    }
+  }
+
+  async function mountMenu(seen: { login: number; logout: number }) {
+    const shell = await import("../src/renderer/shell/index")
+    mount(() =>
+      shell.RailAccountMenu({
+        api: {
+          login: () => void seen.login++,
+          logout: () => void seen.logout++,
+          openLink() {},
+          checkUpdates() {},
+          installUpdate() {},
+          subscribeUpdater: () => () => {},
+        },
+        colorScheme: () => "light",
+        setColorScheme() {},
+        onOpenSettings() {},
+      }),
+    )
+    await flush(30)
+    return shell
+  }
+
+  const openMenu = async () => {
+    const trigger = host.querySelector('[aria-label="账户与偏好"]')
+    expect(trigger, "头像菜单未挂载").not.toBeNull()
+    trigger!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" }))
+    click(trigger)
+    await flush(30)
+  }
+  /** 菜单里按顺序出现的标签与条目文字。 */
+  const menuLines = () => [...document.querySelectorAll(".ui-pop-label, [role='menuitem']")].map((node) => text(node))
+  const chooseItem = async (label: string) => {
+    const item = [...document.querySelectorAll('[role="menuitem"]')].find((node) => text(node) === label)
+    expect(item, `菜单里没有「${label}」`).toBeDefined()
+    item!.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, button: 0, pointerType: "mouse" }))
+    click(item)
+    await flush(30)
+  }
+
+  beforeEach(() => {
+    resetAuthRecoveryForTests()
+    accountState.resetAccountSummaryForTests()
+  })
+  afterEach(() => {
+    resetAuthRecoveryForTests()
+    accountState.resetAccountSummaryForTests()
+  })
+
+  test("尚未读到登录态时写「正在读取账户…」,既不出登录也不出退出;读到未登录后只给「登录」", async () => {
+    const main = accountMain(undefined)
+    await mountMenu(main.seen)
+    await openMenu()
+    expect(menuLines()).toContain("正在读取账户…")
+    for (const absent of ["未登录", "登录", "退出登录"]) expect(menuLines()).not.toContain(absent)
+
+    await main.set(loggedOut)
+    expect(menuLines()).toContain("未登录")
+    expect(menuLines()).toContain("登录")
+    expect(menuLines()).not.toContain("退出登录")
+    await chooseItem("登录")
+    expect(main.seen.login).toBe(1)
+  })
+
+  test("已登录没有邮箱:写「已登录」与计费方式;打开菜单就取账户现值,会员、余额、今日用量分开写;「账户与用量」进设置的账户一节", async () => {
+    const main = accountMain(signedIn)
+    const shell = await mountMenu(main.seen)
+    expect(host.querySelector('[role="img"]')?.getAttribute("aria-label")).toBe("已登录")
+    expect(text(host.querySelector('[role="img"]'))).toBe("我")
+    const reads = main.seen.summary
+    await openMenu()
+    expect(main.seen.summary).toBe(reads + 1)
+
+    const lines = menuLines()
+    expect(lines[0]).toBe("已登录")
+    expect(lines).toContain("平台计费")
+    expect(lines).not.toContain("未登录")
+    expect(lines).not.toContain("登录")
+    expect(lines).toContain("退出登录")
+    expect(lines.some((line) => line.startsWith("专业版 · 7 天 剩余 62 额度 · ") && line.endsWith("重置"))).toBe(true)
+    expect(lines.some((line) => line.startsWith("5 小时 剩余 38 额度 · ") && line.endsWith("重置"))).toBe(true)
+    expect(lines).toContain("余额 ¥1,284.50")
+    expect(lines).toContain("今日 1.2 万 token")
+    expect(lines).not.toContain("查看套餐")
+
+    await chooseItem("账户与用量")
+    expect(shell.shellMode()).toBe("settings")
+    expect(shell.settingsSectionNow()).toBe("account")
+    shell.setShellMode("chat")
+  })
+
+  test("没有会员给「查看套餐」:先标记过期再打开订阅页,回到窗口一定重取", async () => {
+    const main = accountMain(signedIn, { ...activeSummary, plan: { id: "none", status: "none" } })
+    await mountMenu(main.seen)
+    await openMenu()
+    expect(menuLines()).toContain("余额 ¥1,284.50")
+    await chooseItem("查看套餐")
+    expect(main.seen.billing).toEqual(["subscription"])
+    const beforeFocus = main.seen.summary
+    window.dispatchEvent(new Event("focus"))
+    await flush(30)
+    expect(main.seen.summary).toBe(beforeFocus + 1)
+  })
+
+  // R1 审计:菜单开着时账户现值才回来,整份条目重建 ⇒ 键盘焦点所在的「退出登录」节点被拆掉,焦点掉到 body,回车不起作用。
+  test("用键盘打开菜单、焦点移到「退出登录」之后账户现值才回来:焦点仍在同一个节点上,回车照样退出", async () => {
+    const main = accountMain(signedIn)
+    const replies: Array<(summary: AccountSummary) => void> = []
+    ;(window as unknown as { api: { account: { summary: () => Promise<AccountSummary> } } }).api.account.summary = () => {
+      main.seen.summary++
+      return new Promise<AccountSummary>((resolve) => replies.push(resolve))
+    }
+    await mountMenu(main.seen)
+    const trigger = host.querySelector('[aria-label="账户与偏好"]') as HTMLElement
+    trigger.focus()
+    key(trigger, "Enter")
+    await flush(30)
+    expect(replies.length, "打开菜单应发出一次取值").toBe(1)
+    expect(text(document.activeElement)).toBe("账户与用量")
+    key(document.activeElement, "ArrowDown")
+    await flush(30)
+    const logout = document.activeElement as HTMLElement
+    expect(text(logout)).toBe("退出登录")
+
+    replies[0]!(activeSummary)
+    await flush(30)
+    expect(menuLines()).toContain("余额 ¥1,284.50")
+    expect(logout.isConnected, "「退出登录」的节点被拆掉重建了").toBe(true)
+    expect(document.activeElement, "焦点掉出了菜单").toBe(logout)
+
+    key(document.activeElement, "Enter")
+    await flush(30)
+    expect(main.seen.logout).toBe(1)
+  })
+
+  test("换号、登出之后菜单不再显示上一个账号的数", async () => {
+    const accountA: AuthState = { ...signedIn, account: { email: "a@example.com" } }
+    const main = accountMain(accountA)
+    await mountMenu(main.seen)
+    await openMenu()
+    expect(menuLines()[0]).toBe("a@example.com")
+    expect(menuLines()).toContain("余额 ¥1,284.50")
+
+    await main.set({ ...signedIn, identityEpoch: 2, account: { email: "b@example.com" } })
+    expect(menuLines()[0]).toBe("b@example.com")
+    expect(menuLines()).not.toContain("余额 ¥1,284.50")
+    expect(accountState.accountSummary()).toBeNull()
+
+    await main.set(loggedOut)
+    expect(menuLines()).toContain("未登录")
+    expect(menuLines().some((line) => line.startsWith("余额") || line.startsWith("今日") || line.startsWith("专业版"))).toBe(false)
   })
 })
 

@@ -785,6 +785,8 @@ const cacheNameOf = (sourceSha256: string, pinSha256: string) => `${sourceSha256
 
 function cachedPdf(file: string): boolean {
   try {
+    // 查看器只装载不超过 FILE_VIEWER_DOC_MAX_BYTES 的文件;更大的缓存装不出来,不算命中。
+    if (fs.statSync(file).size > FILE_VIEWER_DOC_MAX_BYTES) return false
     const fd = fs.openSync(file, "r")
     try {
       const head = Buffer.alloc(5)
@@ -847,6 +849,8 @@ function cacheConverted(raw: unknown, jobsDir: string, cacheDir: string, name: s
     const inside = path.relative(jobRoot, pdf)
     if (path.isAbsolute(inside) || inside === ".." || inside.startsWith(`..${path.sep}`))
       return { ok: false, code: "conversion-failed", detail: "converted PDF escaped its job" }
+    if (fs.statSync(pdf).size > FILE_VIEWER_DOC_MAX_BYTES)
+      return { ok: false, code: "conversion-failed", detail: "converted PDF is larger than the viewer can open" }
     const bytes = fs.readFileSync(pdf)
     if (!bytes.length || !bytes.subarray(0, 5).equals(Buffer.from("%PDF-")) || sha256Of(bytes) !== raw.pdfSha256)
       return { ok: false, code: "conversion-failed", detail: "converted PDF identity mismatch" }
@@ -938,7 +942,11 @@ export async function openRailPreviewHighFidelity(
     if (!current()) return superseded
     const staged = stageRailPreview(sender, { root: cacheDir, relPath: name, kind: "pdf" })
     if (!staged) return { ok: false, code: "conversion-failed", detail: "cached PDF could not be opened" }
+    // 作废(新的打开、关掉预览)落在装载途中:暂存视图立刻销毁,不等它装载完。
+    const dispose = () => closeRecord(staged, "closed")
+    controller.signal.addEventListener("abort", dispose, { once: true })
     const load = await loadOf(staged)
+    controller.signal.removeEventListener("abort", dispose)
     if (load !== "ready" || !current()) {
       closeRecord(staged, "closed")
       return current() ? { ok: false, code: "conversion-failed", detail: staged.loadFailure?.description ?? "staged preview did not load" } : superseded
@@ -946,6 +954,29 @@ export async function openRailPreviewHighFidelity(
     return { ok: true, previewId: staged.previewId }
   } finally {
     if (highFidelityInFlight.get(sender) === controller) highFidelityInFlight.delete(sender)
+  }
+}
+
+/**
+ * 启动清扫:上次运行里 ext 已转换完、main 却没来得及收走(取消、崩溃)的 `jobs/preview-*` 作业目录。
+ * 只碰预览作业的前缀,文档会话的作业目录不在这里管。
+ */
+export function purgeRailPreviewJobs() {
+  const jobs = highFidelity?.jobsDir()
+  if (!jobs) return
+  let entries: string[]
+  try {
+    entries = fs.readdirSync(jobs)
+  } catch {
+    return
+  }
+  for (const entry of entries) {
+    if (!entry.startsWith(DOCUMENT_PREVIEW_JOB_PREFIX)) continue
+    try {
+      fs.rmSync(path.join(jobs, entry), { recursive: true, force: true, maxRetries: 3 })
+    } catch {
+      // 下次再说
+    }
   }
 }
 

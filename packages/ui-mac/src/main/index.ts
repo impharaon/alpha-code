@@ -60,7 +60,7 @@ import { cloudNativeAccess, cloudNativeTools, cloudRunAdmissionSettled, onCloudA
 import { registerArtifactIpcHandlers } from "./artifact-ipc"
 import { initializeArtifactQuotaEnvironment } from "./artifact-service"
 import { registerHtmlPreviewIpcHandlers } from "./html-preview-host"
-import { configureRailPreviewHighFidelity, purgeRailPreviewPartitions, registerRailPreviewIpcHandlers } from "./rail-preview-host"
+import { configureRailPreviewHighFidelity, purgeRailPreviewJobs, purgeRailPreviewPartitions, registerRailPreviewIpcHandlers } from "./rail-preview-host"
 import { createDocumentPreviewClient } from "./document-preview-client"
 import { generationBootstrap } from "./fork-bootstrap"
 import { registerNativeViewIpc } from "./native-view-coordinator"
@@ -1078,6 +1078,8 @@ const main = Effect.gen(function* () {
   // 叠放载体的 session 必须落盘(PDF viewer 是扩展,内存 profile 里不装载 —— 见
   // rail-preview-host 文件头)。上次运行崩溃会留下分区目录,开机扫一次尾。
   purgeRailPreviewPartitions()
+  // #1964:上次运行没收走的高保真预览作业目录(ext 转换完、main 已取消或崩溃)。
+  purgeRailPreviewJobs()
   // 自动化(REQ-021 A1/ADR-022):IPC + 主进程调度器。执行链等 serverReady(与 renderer 同一
   // Deferred;respawn 后 url/password 不变故一次 await 长期有效)。应用未运行不执行(诚实边界)。
   registerAutomationIpcHandlers()

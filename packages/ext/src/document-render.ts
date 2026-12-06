@@ -576,9 +576,12 @@ export function createDocumentPreviewConverter(input: {
       if (result.status !== "converted" || typeof result.pdfPath !== "string" || typeof result.pdfSha256 !== "string")
         return failed("conversion", "renderer omitted the converted PDF")
       const pdfPath = await realpath(result.pdfPath)
-      if (!insideOf(await realpath(jobRoot), pdfPath)) return failed("conversion", "converted PDF escaped its job")
+      const job = await realpath(jobRoot)
+      if (!insideOf(job, pdfPath)) return failed("conversion", "converted PDF escaped its job")
+      // 取消可能落在上面几次 await 之间:main 已不再等这份回执,作业目录交不出去就由这里删。
+      if (combined.aborted) return failed("timeout", signal.aborted ? "preview conversion cancelled" : "preview conversion timed out")
       keep = true
-      return { status: "converted", jobRoot: await realpath(jobRoot), pdfPath, pdfSha256: result.pdfSha256 }
+      return { status: "converted", jobRoot: job, pdfPath, pdfSha256: result.pdfSha256 }
     } catch (error) {
       if (combined.aborted) return failed("timeout", signal.aborted ? "preview conversion cancelled" : "preview conversion timed out")
       return failed("disk", error instanceof Error ? error.message : String(error))

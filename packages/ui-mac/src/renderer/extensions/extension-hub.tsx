@@ -280,9 +280,9 @@ export function ExtensionHub(props: {
     const state = installedPackages()
     const owners = new Map<string, { packageId: string; label: string }>()
     if (!state || !state.ok) return owners
-    const byId = new Map(state.packages.map((pack) => [pack.packageId, pack]))
+    const packagesById = new Map(state.packages.map((pack) => [pack.packageId, pack]))
     for (const [key, owner] of packageOwners(state.packages, projectDir())) {
-      const pack = byId.get(owner.packageId)
+      const pack = packagesById.get(owner.packageId)
       owners.set(key, { packageId: owner.packageId, label: pack ? packLabel(pack) : owner.packageId })
     }
     return owners

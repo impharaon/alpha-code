@@ -127,9 +127,13 @@ def pptx_structure(archive):
     slides = []
     for slide in ET.fromstring(archive.read(presentation)).iter(P + 'sldId'):
         rid = slide.get('{' + RELATIONSHIPS + '}id')
-        target, external, _ = targets.get(rid, ('', True, ''))
+        target, external, rel_type = targets.get(rid, ('', True, ''))
         if external or target not in names:
             return 'slide ' + str(rid) + ' (' + (target or 'no relationship') + ') is not in the package'
+        # The OPC relationship type is what makes the part a slide; a slide id that names a master or any other part
+        # opens in no presentation program.
+        if not rel_type.endswith('/slide'):
+            return 'slide ' + str(rid) + ' (' + target + ') is not a slide relationship'
         slides.append(target)
     masters = related(archive, presentation, 'slideMaster')
     if not masters:
@@ -363,8 +367,13 @@ def render(job):
         with zipfile.ZipFile(snapshot) as archive:
             if part not in archive.namelist() or '[Content_Types].xml' not in archive.namelist():
                 raise RenderFailure('invalid-input', 'requested kind does not match the Office container')
-            if kind == 'pptx' and (missing := pptx_structure(archive)):
-                raise RenderFailure('structure', missing)
+            if kind == 'pptx':
+                try:
+                    missing = pptx_structure(archive)
+                except ET.ParseError as error:
+                    raise RenderFailure('structure', 'malformed presentation XML: ' + str(error)) from error
+                if missing:
+                    raise RenderFailure('structure', missing)
             if kind == 'docx':
                 document_xml = ET.fromstring(archive.read(part))
                 w = W

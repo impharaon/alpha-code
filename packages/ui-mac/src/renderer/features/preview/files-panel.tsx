@@ -3,7 +3,7 @@
 // 全部 = 工作区文件,逐层浏览;本次产出 = 运行产物,范围可在「本次对话 / 项目全部」之间切换(跨任务浏览),
 // 顶部是项目级产物用量。点任一项都在唯一预览位置打开。产物的归属按记录的发起会话向上解析(不依赖已加载的会话列表),
 // 平台上还没落盘的产物也列出来,点开后在预览里下载并复核。
-import { createMemo, createResource, createSignal, For, Show } from "solid-js"
+import { createMemo, createResource, createSignal, For, onCleanup, Show, untrack } from "solid-js"
 import {
   Breadcrumb,
   Button,
@@ -20,6 +20,8 @@ import {
   type Status,
 } from "../../design-system"
 import type { FileNode } from "../../../shared/engine-types"
+import { onWorkspaceFileSaved } from "../../services/session-inspector"
+import { reviewPathOf } from "../../services/workspace-path"
 import { formatBytes, sortRunUsages, type ArtifactCardState } from "../../codepuppy-ui/artifact-workbench/workbench-core"
 import { createRunOwnership } from "../../codepuppy-ui/session-rail/artifacts/artifacts-core"
 import { readLocalArtifacts, type SessionMessageWithParts } from "../../codepuppy-ui/session-rail/artifacts/local-artifacts"
@@ -40,6 +42,11 @@ export type FilesPanelProps = {
   initialFilter?: FilesFilter
   /** 「本次对话」里本机写成的交付件(§4.10);缺席 = 只列运行产物。 */
   local?: LocalWritesSource
+  /**
+   * 工作区文件变动(引擎给的原样路径,绝对或相对;返回退订)。生产 = 同步通道的 `file.watcher.updated`(`#1938`);
+   * 缺席 = 只随会话导出回执刷新。
+   */
+  changes?: (listener: (path: string) => void) => () => void
 }
 
 /** 本机写成的读取来源:整条会话从引擎读(全量);同步 store 的写成修订串只做重读触发,不当数据源。 */
@@ -82,17 +89,48 @@ export function FilesPanel(props: FilesPanelProps) {
 }
 
 function WorkspaceFiles(props: FilesPanelProps) {
-  const [path, setPath] = createSignal("")
-  const [nodes] = createResource(
+  const [path, setPathSignal] = createSignal("")
+  // 同一路径、同一名字与类型的条目沿用上一次的对象:刷新后已有的行不重建(焦点与选中跟着行走)。
+  let known = new Map<string, FileNode>()
+  const [nodes, { refetch }] = createResource(
     path,
     async (sub) => {
       try {
-        return { ok: true as const, nodes: sortNodes(await props.listDir(sub)) }
+        const next = new Map<string, FileNode>()
+        const listed = sortNodes(await props.listDir(sub)).map((node) => {
+          const key = `${node.type}\u0000${relativeOf(props.workspace.directory, node)}\u0000${node.name}`
+          const kept = known.get(key) ?? node
+          next.set(key, kept)
+          return kept
+        })
+        known = next
+        return { ok: true as const, nodes: listed }
       } catch (error) {
         return { ok: false as const, reason: error instanceof Error ? error.message : String(error) }
       }
     },
   )
+  // `#1938` 刷新:文件变动或导出回执落在当前目录之下时,只重读当前目录;同一帧里的多次合成一次。
+  // 刷新期间列表原样留着(不换成骨架),换目录时才出骨架。
+  const [refreshing, setRefreshing] = createSignal(false)
+  const setPath = (sub: string) => {
+    setRefreshing(false)
+    setPathSignal(sub)
+  }
+  let frame: number | undefined
+  const touch = (changed: string | undefined) => {
+    if (changed === undefined || frame !== undefined) return
+    const current = untrack(path)
+    if (current && changed !== current && !changed.startsWith(`${current}/`)) return
+    frame = requestAnimationFrame(() => {
+      frame = undefined
+      setRefreshing(true)
+      void Promise.resolve(refetch()).finally(() => setRefreshing(false))
+    })
+  }
+  onCleanup(() => frame !== undefined && cancelAnimationFrame(frame))
+  if (props.changes) onCleanup(props.changes((raw) => touch(reviewPathOf(raw, props.workspace.directory))))
+  onCleanup(onWorkspaceFileSaved((saved) => saved.directory === props.workspace.directory && touch(saved.relPath)))
   const crumbs = createMemo((): Crumb[] => {
     const parts = path() ? path().split("/") : []
     const root: Crumb = { label: props.workspace.directory.split("/").pop() || props.workspace.directory, onSelect: parts.length ? () => setPath("") : undefined }
@@ -101,12 +139,12 @@ function WorkspaceFiles(props: FilesPanelProps) {
   return (
     <>
       <Breadcrumb items={crumbs()} />
-      <Show when={!nodes.loading} fallback={<Skeleton lines={5} />}>
+      <Show when={!nodes.loading || refreshing()} fallback={<Skeleton lines={5} />}>
         <Show
-          when={nodes()?.ok && (nodes() as { ok: true; nodes: FileNode[] })}
+          when={nodes.latest?.ok && (nodes.latest as { ok: true; nodes: FileNode[] })}
           fallback={
             <InlineNotice tone="error" title="列不出这个目录">
-              <span>{(nodes() as { reason?: string } | undefined)?.reason}</span>
+              <span>{(nodes.latest as { reason?: string } | undefined)?.reason}</span>
             </InlineNotice>
           }
         >

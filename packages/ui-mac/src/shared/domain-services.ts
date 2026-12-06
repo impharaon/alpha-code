@@ -61,7 +61,10 @@ export type SessionStatsResult =
     }
   | { ok: false; code: "not-found"; message: string }
 export type SessionExportFormat = "markdown" | "json"
-export type SessionExportResult = { ok: true; savedTo: string } | { ok: false; code: "cancelled" | "not-found" | "io"; message?: string }
+/** `savedInWorkspace`:存进了会话工作区时它的工作区相对路径(main 判定;文件页签据此刷新)。 */
+export type SessionExportResult =
+  | { ok: true; savedTo: string; savedInWorkspace?: { relPath: string } }
+  | { ok: false; code: "cancelled" | "not-found" | "io"; message?: string }
 
 // ── runtimes ──────────────────────────────────────────────────────────────
 export type RuntimeId = "libreoffice" | "sensevoice" | "cli" | "wsl"

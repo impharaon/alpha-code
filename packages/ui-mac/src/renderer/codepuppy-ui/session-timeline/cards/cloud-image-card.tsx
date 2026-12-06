@@ -241,7 +241,8 @@ export function CloudImageCard(props: { row: CloudImageRow }) {
   const focus = () => {
     const rel = generatedPath()
     if (rel) {
-      intents.openFile?.({ path: rel })
+      // #1921:「查看大图」在右栏唯一预览里打开这张图(openFile 是审查页签,不复用)。
+      intents.openWorkspaceFile?.({ path: rel })
       return
     }
     const found = local()

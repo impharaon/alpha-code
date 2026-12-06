@@ -1092,26 +1092,8 @@ export function turnDiffsOf(message: UserMessage): {
 }
 
 // ── 面板联动的路径纪律(I1,审计 Major-2) ───────────────────────────────────
-const DRIVE_LETTER_RE = /^[A-Za-z]:/
-
-/**
- * 把「在面板打开」目标证明为安全的 workspace-relative 路径(review 面板货币):
- * 只接受 ①位于 identity.directory 之下的绝对路径(剥前缀)②本就相对的路径;
- * 归一(\→/)后不得残留 ".."/"."/空段/盘符/绝对残留。无法证明 → undefined,
- * 消费侧零动作(pill/diffsum 同门;不把工作区外的路径递进 jumpToReview)。
- */
-export function reviewPathOf(path: string, directory: string): string | undefined {
-  const normalized = path.replaceAll("\\", "/")
-  const root = directory.replaceAll("\\", "/").replace(/\/+$/, "")
-  let relative: string | undefined
-  if (root && normalized.startsWith(`${root}/`)) relative = normalized.slice(root.length + 1)
-  else if (!normalized.startsWith("/") && !DRIVE_LETTER_RE.test(normalized)) relative = normalized
-  if (!relative) return undefined
-  if (DRIVE_LETTER_RE.test(relative)) return undefined
-  const segments = relative.split("/")
-  if (segments.some((segment) => segment.length === 0 || segment === "." || segment === "..")) return undefined
-  return relative
-}
+// 证明本体在 services/workspace-path(正文链接与时间线共用这一处);这里保留原导出名。
+export { reviewPathOf } from "../../services/workspace-path"
 
 // ── 斜杠命令 chip:登记按 assistant messageID 对齐所属回合 ───────────────────
 /** fail-closed:登记缺席/字段非法/对不上回合 → undefined(不出 chip)。 */

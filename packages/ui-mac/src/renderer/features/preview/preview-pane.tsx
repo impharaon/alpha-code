@@ -492,7 +492,10 @@ function RichSnapshotPreview(props: { source: Source<"RichBlockSnapshot">; store
   return (
     <DocumentPreviewFrame title={sourceTitle(props.source)} icon="chart" history={props.history}>
       <div class="pv-rich">
-        <RichMarkdown text={props.source.markdown} />
+        <RichMarkdown
+          text={props.source.markdown}
+          links={{ directory: props.source.workspace.directory, onOpenWorkspaceFile: (relPath) => props.store.open({ kind: "WorkspaceFile", workspace: props.source.workspace, relPath }) }}
+        />
       </div>
     </DocumentPreviewFrame>
   )

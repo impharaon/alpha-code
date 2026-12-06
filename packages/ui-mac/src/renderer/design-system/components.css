@@ -133,6 +133,8 @@
 
 /* Tabs(切换异构面板)与 SegmentedControl(同一视图的筛选) */
 .ui-tabs { display: flex; align-items: stretch; gap: 16px; height: 36px; box-shadow: inset 0 -1px 0 var(--a-border-faint); }
+.ui-tabs-root.fill { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.ui-tabs-root.fill > [role="tabpanel"] { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; }
 .ui-tab { position: relative; display: inline-flex; align-items: center; gap: 6px; padding: 0 2px; font-size: var(--a-text-base); color: var(--a-text-secondary); white-space: nowrap; cursor: pointer; }
 .ui-tab:hover { color: var(--a-text); }
 .ui-tab[aria-selected="true"] { color: var(--a-text); font-weight: var(--a-weight-medium); }

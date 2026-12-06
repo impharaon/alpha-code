@@ -1,6 +1,5 @@
 /* 右栏与唯一预览(ADR-058 决定 1～3)。只用令牌。 */
 .pv-rail-root { display: flex; flex-direction: column; height: 100%; min-height: 0; }
-.pv-rail-root > [role="tabpanel"] { flex: 1; min-height: 0; overflow: auto; }
 .pv-pane { display: flex; flex-direction: column; height: 100%; min-height: 0; }
 .pv-pane > .ui-preview { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .pv-pane .ui-preview-body { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: var(--a-space-2); }
@@ -27,5 +26,7 @@
 .pv-row-meta { font-size: var(--a-text-xs); color: var(--a-text-tertiary); font-variant-numeric: tabular-nums; }
 /* #1936 / #1964:原生载体 —— 骨架叠在占位上,装载就绪才认领原生视图位置。 */
 .pv-native-doc { display: flex; flex-direction: column; flex: 1; min-height: 0; gap: var(--a-space-2); }
+.pv-zoom { display: flex; align-items: center; justify-content: flex-end; gap: var(--a-space-1); padding: 0 var(--a-space-2); }
+.pv-zoom-value { min-width: 5em; text-align: center; font-size: var(--a-text-sm); color: var(--a-text-secondary); }
 .pv-native-doc-stage { position: relative; display: flex; flex-direction: column; flex: 1; min-height: 0; }
 .pv-native-doc-loading { position: absolute; inset: 0; padding: var(--a-space-3); pointer-events: none; }

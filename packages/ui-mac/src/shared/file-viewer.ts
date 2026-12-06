@@ -91,6 +91,23 @@ export function officeSubtypeOfKind(kind: RailPreviewKind): "docx" | "pptx" | "x
 
 export type RailPreviewBounds = { x: number; y: number; width: number; height: number }
 
+/**
+ * 右栏原生预览的缩放(#1926,DESIGN-v033-shell-layout-a11y §4.6)。默认适合宽度;百分比只取 ZOOM_STEPS 里的档位。
+ * 属于这一次打开的预览,不持久化、不进历史。
+ */
+export type RailPreviewZoom = { kind: "fit-width" } | { kind: "percent"; value: ZoomStep }
+export const ZOOM_STEPS = [50, 67, 75, 90, 100, 110, 125, 150, 175, 200, 250, 300] as const
+export type ZoomStep = (typeof ZOOM_STEPS)[number]
+
+/** 只认这两种形状;合法值重新构造一份(多余的键不带出去)。 */
+export function railPreviewZoomOf(value: unknown): RailPreviewZoom | undefined {
+  if (!value || typeof value !== "object") return undefined
+  const zoom = value as { kind?: unknown; value?: unknown }
+  if (zoom.kind === "fit-width") return { kind: "fit-width" }
+  if (zoom.kind === "percent" && (ZOOM_STEPS as readonly unknown[]).includes(zoom.value)) return { kind: "percent", value: zoom.value as ZoomStep }
+  return undefined
+}
+
 export type RailPreviewOpenResult =
   | { ok: true; previewId: string }
   | { ok: false; code: FileViewerRefusal }

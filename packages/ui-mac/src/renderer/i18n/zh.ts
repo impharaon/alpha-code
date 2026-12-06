@@ -2576,4 +2576,12 @@ export const dict = {
   "session.error.notFound": "找不到这段对话",
   "session.error.notFound.description": "它可能已经被删除。",
   "session.error.notFound.newSession": "回到新对话",
+  // #1926 右栏预览缩放条
+  "codepuppy.preview.zoom.toolbar": "缩放",
+  "codepuppy.preview.zoom.fitWidth": "适合宽度",
+  "codepuppy.preview.zoom.actualSize": "原始大小",
+  "codepuppy.preview.zoom.in": "放大",
+  "codepuppy.preview.zoom.out": "缩小",
+  "codepuppy.preview.zoom.atMax": "已经是最大",
+  "codepuppy.preview.zoom.atMin": "已经是最小",
 }

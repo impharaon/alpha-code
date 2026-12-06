@@ -506,6 +506,7 @@ const api: ElectronAPI = {
       ipcRenderer.invoke("rail-preview-open-artifact", directory, runId, artifactId, kind, bounds),
     close: (previewId) => ipcRenderer.invoke("rail-preview-close", previewId),
     status: (previewId) => ipcRenderer.invoke("rail-preview-status", previewId),
+    setZoom: (previewId, zoom) => ipcRenderer.invoke("rail-preview-set-zoom", previewId, zoom),
     onClosed: (cb) => {
       const handler = (_: unknown, e: RailPreviewClosedEvent) => cb(e)
       ipcRenderer.on("rail-preview-closed", handler)

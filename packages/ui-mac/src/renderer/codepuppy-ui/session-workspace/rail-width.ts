@@ -2,11 +2,13 @@
 // floor 320px, default 400px, and NO fixed ceiling — the effective ceiling is
 // `workspace width − 480px`, where 480px is the session column's minimum usable width and the
 // workspace is `.a-swk-root`'s measured width (window minus the project sidebar).
+// #1926 (DESIGN-v033-shell-layout-a11y §4.6 / R8): one width for the whole rail — every tab opens at
+// the width the user last dragged to. The per-panel v1 key is not read and not migrated.
 // Mirrors workbench-state.ts storage discipline: localStorage is a convenience cache, every
 // read is re-validated and clamped, and storage failures can never throw into the UI.
 //
 // Two clamps, deliberately different (design §3 「窗口变化」):
-//   - storage (readRailWidths / rememberRailWidth) clamps the floor only, so a narrow window
+//   - storage (readRailWidth / rememberRailWidth) clamps the floor only, so a narrow window
 //     never rewrites what the user chose; widening the window restores it;
 //   - display (the shell) passes the measured workspace width, so the visible rail converges
 //     onto the current ceiling in real time.
@@ -16,7 +18,7 @@ export const RAIL_DEFAULT_WIDTH = 400
 /** Session column's minimum usable width — owner decision 2026-08-28. */
 export const SESSION_MIN_WIDTH = 480
 
-const WIDTHS_KEY = "codepuppy-session-rail-widths-v1"
+const WIDTH_KEY = "codepuppy-session-rail-width-v2"
 
 type StorageLike = Pick<Storage, "getItem" | "setItem">
 
@@ -47,33 +49,23 @@ export function clampRailWidth(value: number | undefined, workspaceWidth?: numbe
   return Math.max(RAIL_MIN_WIDTH, max === undefined ? width : Math.min(max, width))
 }
 
-export function readRailWidths(storage: StorageLike | null = defaultStorage()): Record<string, number> {
-  if (!storage) return {}
+/** The one remembered rail width, or `undefined` when none is stored (or storage is unreadable). */
+export function readRailWidth(storage: StorageLike | null = defaultStorage()): number | undefined {
+  if (!storage) return undefined
   try {
-    const raw = storage.getItem(WIDTHS_KEY)
-    if (!raw) return {}
+    const raw = storage.getItem(WIDTH_KEY)
+    if (!raw) return undefined
     const parsed = JSON.parse(raw) as unknown
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {}
-    const out: Record<string, number> = {}
-    for (const [panel, width] of Object.entries(parsed as Record<string, unknown>)) {
-      if (typeof width === "number" && Number.isFinite(width)) out[panel] = clampRailWidth(width)
-    }
-    return out
+    return typeof parsed === "number" && Number.isFinite(parsed) ? clampRailWidth(parsed) : undefined
   } catch {
-    return {}
+    return undefined
   }
 }
 
-export function rememberRailWidth(
-  panel: string,
-  width: number,
-  storage: StorageLike | null = defaultStorage(),
-): void {
-  if (!storage || !panel) return
+export function rememberRailWidth(width: number, storage: StorageLike | null = defaultStorage()): void {
+  if (!storage) return
   try {
-    const map = readRailWidths(storage)
-    map[panel] = clampRailWidth(width)
-    storage.setItem(WIDTHS_KEY, JSON.stringify(map))
+    storage.setItem(WIDTH_KEY, JSON.stringify(clampRailWidth(width)))
   } catch {
     /* quota/serialization — width memory is a convenience, never a failure source */
   }

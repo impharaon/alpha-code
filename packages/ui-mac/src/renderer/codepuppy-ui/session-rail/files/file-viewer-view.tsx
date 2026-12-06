@@ -383,6 +383,7 @@ function OverlayRegion(props: {
     status: (previewId) => props.overlayIO.status(previewId),
     onStatusChanged: (cb) => props.overlayIO.onStatusChanged(cb),
     onClosed: (cb) => props.overlayIO.onClosed(cb),
+    setZoom: (previewId, zoom) => props.overlayIO.setZoom(previewId, zoom),
     // 叠放层活在原生层级上,DOM 的 z-index/inert 对它无效:强模态、切模块时的让位由窗口级放置源统一并入。
     claim: (_host, previewId, bounds) => props.overlayIO.claim(previewId, bounds),
     highFidelity: {

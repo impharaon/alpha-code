@@ -10,6 +10,7 @@ import type {
   RailPreviewOpenResult,
   RailPreviewStatus,
   RailPreviewStatusChangedEvent,
+  RailPreviewZoom,
 } from "../../../../shared/file-viewer"
 import type { HighFidelityOpenResult, PptxPreviewPlan } from "../../../../shared/office-preview"
 import type { FileViewerIO } from "./file-viewer-state"
@@ -30,6 +31,8 @@ export interface FileViewerOverlayIO {
   /** #1964 design §4.12:PPTX 的零成本计划与转换暂存(工作区文件身份)。 */
   plan: (path: string) => Promise<PptxPreviewPlan>
   openHighFidelity: (path: string, bounds: RailPreviewBounds) => Promise<HighFidelityOpenResult>
+  /** #1926:缩放已装载的视图。 */
+  setZoom: (previewId: string, zoom: RailPreviewZoom) => Promise<{ ok: boolean }>
 }
 
 export function createFileViewerIO(directory: string): FileViewerIO {
@@ -54,5 +57,6 @@ export function createFileViewerOverlayIO(directory: string): FileViewerOverlayI
     plan: (path) => window.api.railPreview.plan({ kind: "workspace", directory, relPath: path }),
     openHighFidelity: (path, bounds) =>
       window.api.railPreview.openHighFidelity({ kind: "workspace", directory, relPath: path }, bounds),
+    setZoom: (previewId, zoom) => window.api.railPreview.setZoom(previewId, zoom),
   }
 }

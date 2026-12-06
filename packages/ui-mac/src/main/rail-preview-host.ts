@@ -10,7 +10,7 @@ import { hardenPreviewSession, hardenPreviewContents } from "./preview-isolation
 //     realpath/symlink/身份守卫供给,不再经 artifact manifest。
 //
 // PDF(owner 裁决 2026-08-28):用 Chromium 内置 viewer(该 view 单独 plugins:true),
-// 一律 `#toolbar=0` 装载(下载/打印按钮整条不存在);纵深:before-input-event 拦
+// 一律 `#toolbar=0&view=FitH` 装载(下载/打印按钮整条不存在;#1926 适合宽度,改宽后阅读器自己重新适配);纵深:before-input-event 拦
 // Cmd/Ctrl+P、Cmd/Ctrl+S,隔离 session 的 will-download 兜底 preventDefault。
 // PDF 响应不带 HTML_PREVIEW_CSP(那是 HTML 文档策略,`sandbox` 指令会禁掉 viewer 插件);
 // 隔离不靠它 —— 进程/session/网络/导航面与 html 完全同组。
@@ -96,6 +96,8 @@ import {
   type RailPreviewKind,
   type RailPreviewOpenResult,
   type RailPreviewStatus,
+  type RailPreviewZoom,
+  railPreviewZoomOf,
 } from "../shared/file-viewer"
 
 type ElectronFacade = Pick<typeof electronNs, "app" | "ipcMain" | "session"> & {
@@ -622,7 +624,7 @@ function createPreview(
     officeSubtype !== null
       ? `${HTML_PREVIEW_SCHEME}://${token}/${OFFICE_PREVIEW_HOST_PATH}?kind=${officeSubtype}`
       : `${HTML_PREVIEW_SCHEME}://${token}/${relPath.split("/").map(encodeURIComponent).join("/")}${
-          kind === "pdf" ? "#toolbar=0" : ""
+          kind === "pdf" ? "#toolbar=0&view=FitH" : ""
         }`
   // 装载失败由 did-fail-load 落进记录并推送;这里只吞掉 loadURL 自己的 rejection。
   void Promise.resolve(view.webContents.loadURL(target)).catch(() => {})
@@ -684,6 +686,56 @@ export function setRailPreviewVisible(previewId: string, visible: boolean): { ok
   }
   record.view.setVisible(visible === true)
   return { ok: true }
+}
+
+/** Chromium 内置 PDF 阅读器(mime handler 扩展)的 origin:它的界面与缩放接口住在这个扩展 frame 里。 */
+const PDF_VIEWER_ORIGIN = "chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/"
+
+/**
+ * #1926 PDF 缩放。S1 实测(Electron 42.3.3,DESIGN-v033-shell-layout-a11y §2.7):页面缩放因子不缩 PDF 文档
+ * (阅读器反过来把自己的缩放写进因子);阅读器自己的 viewport 接口能缩放,并按比例保留顶端的阅读位置,
+ * 不需要重新装载。接口或阅读位置读不到 ⇒ 这一次不缩放,如实回 false(不跳回第 1 页)。
+ * 只拼校验后重新序列化的值,不拼任何来自页面或文件的字符串。
+ */
+function pdfZoomScript(zoom: RailPreviewZoom): string {
+  return `(() => {
+  const viewport = document.querySelector("pdf-viewer")?.viewport_
+  if (!viewport || typeof viewport.setZoom !== "function" || typeof viewport.setFittingType !== "function" || !viewport.position) return false
+  const zoom = ${JSON.stringify(zoom)}
+  if (zoom.kind === "fit-width") viewport.setFittingType("fit-to-width")
+  else viewport.setZoom(zoom.value / 100)
+  return true
+})()`
+}
+
+/**
+ * #1926(design §4.6):缩放已装载的原生视图。html / docx / xlsx 的百分比走页面缩放因子;Office 先让宿主页收模式
+ * (docx 停掉自己的适配,pptx 由查看器自己缩放,缩放因子保持 1);pdf 走内置阅读器。没有这个视图、还在装载、
+ * 宿主页还没挂上缩放入口 ⇒ { ok:false },调用方的工具条留在原值。
+ */
+export async function setRailPreviewZoom(previewId: string, zoom: RailPreviewZoom): Promise<{ ok: boolean }> {
+  const record = previews.get(previewId)
+  if (!record || record.closed || record.load !== "ready" || record.view.webContents.isDestroyed()) return { ok: false }
+  const wc = record.view.webContents
+  try {
+    if (record.kind === "pdf") {
+      const viewer = wc.mainFrame.framesInSubtree.find((frame) => frame.url.startsWith(PDF_VIEWER_ORIGIN))
+      if (!viewer) return { ok: false }
+      return { ok: (await viewer.executeJavaScript(pdfZoomScript(zoom))) === true && !record.closed }
+    }
+    const subtype = officeSubtypeOfKind(record.kind)
+    if (subtype !== null) {
+      const accepted = await wc.executeJavaScript(
+        `typeof window.__codepuppyOfficeZoom === "function" && window.__codepuppyOfficeZoom(${JSON.stringify(zoom)}) === true`,
+        false,
+      )
+      if (accepted !== true || record.closed) return { ok: false }
+    }
+    wc.setZoomFactor(zoom.kind === "percent" && subtype !== "pptx" ? zoom.value / 100 : 1)
+    return { ok: true }
+  } catch {
+    return { ok: false }
+  }
 }
 
 export function closeRailPreview(previewId: string): { ok: boolean } {
@@ -1012,6 +1064,10 @@ export function registerRailPreviewIpcHandlers() {
   electronRef.ipcMain.handle("rail-preview-close", (_e: IpcMainInvokeEvent, previewId: unknown) =>
     str(previewId) ? closeRailPreview(previewId) : { ok: false as const },
   )
+  electronRef.ipcMain.handle("rail-preview-set-zoom", async (_e: IpcMainInvokeEvent, previewId: unknown, zoom: unknown) => {
+    const valid = railPreviewZoomOf(zoom)
+    return str(previewId) && valid ? await setRailPreviewZoom(previewId, valid) : { ok: false as const }
+  })
   electronRef.ipcMain.handle("rail-preview-status", (_e: IpcMainInvokeEvent, previewId: unknown) =>
     str(previewId) ? railPreviewStatus(previewId) : ({ ok: false, reason: "invalid arguments" } satisfies RailPreviewStatus),
   )

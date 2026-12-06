@@ -32,7 +32,7 @@ import {
   clampRailWidth,
   RAIL_MIN_WIDTH,
   railMaxWidth,
-  readRailWidths,
+  readRailWidth,
   rememberRailWidth,
 } from "./rail-width"
 import { rightPanelOpen, setRightPanelOpen } from "./right-panel-state"
@@ -366,10 +366,11 @@ function createRightRail(props: RightRailInput) {
     }
     return identity
   })
-  // Per-panel rail width, persisted (REQ-140 contract: floor 320, ceiling = workspace − 480,
-  // remembered per panel). The remembered value is the user's choice and is never rewritten by a
-  // window change; only the displayed width converges onto the current ceiling.
-  const [widths, setWidths] = createSignal<Record<string, number>>(readRailWidths())
+  // One rail width for every tab, persisted (REQ-140 contract: floor 320, ceiling = workspace − 480;
+  // #1926: shared, so switching tabs never changes the width). The remembered value is the user's
+  // choice and is never rewritten by a window change; only the displayed width converges onto the
+  // current ceiling.
+  const [storedWidth, setStoredWidth] = createSignal<number | undefined>(readRailWidth())
   const [resizing, setResizing] = createSignal(false)
   // Measured width of the rail's container (`.a-swk-root` on the session page; the home split
   // on home — window minus the project sidebar). 0 = not measured yet; the CSS twin
@@ -387,10 +388,7 @@ function createRightRail(props: RightRailInput) {
     onCleanup(() => window.removeEventListener("resize", onResize))
   })
   const railMax = () => railMaxWidth(workspaceWidth())
-  const railWidth = () => {
-    const kind = panel()
-    return clampRailWidth(kind ? widths()[kind] : undefined, workspaceWidth())
-  }
+  const railWidth = () => clampRailWidth(storedWidth(), workspaceWidth())
   // #554 焦点交接请求端(上游 terminal.toggle 语义):终端面板从关到开 → 对当前激活实例发
   // 聚焦请求(须先于面板挂载,上游 Terminal 挂载时一次性消费);从开到关 → 撤销未消费的
   // 请求,防陈旧请求日后误触发。经 I8 闸:身份不被当前会话接受的 channel 一律不触碰。
@@ -461,35 +459,31 @@ function createRightRail(props: RightRailInput) {
     activePanel: panel,
   }
 
-  const applyWidth = (kind: SessionRailPanel, value: number) => {
-    setWidths((current) => ({ ...current, [kind]: clampRailWidth(value, workspaceWidth()) }))
-  }
+  const applyWidth = (value: number) => setStoredWidth(clampRailWidth(value, workspaceWidth()))
   const startResize = (event: PointerEvent) => {
-    const kind = panel()
-    if (!kind) return
+    if (!panel()) return
     event.preventDefault()
     const startX = event.clientX
     const startWidth = railWidth()
     setResizing(true)
-    const move = (ev: PointerEvent) => applyWidth(kind, startWidth + (startX - ev.clientX))
+    const move = (ev: PointerEvent) => applyWidth(startWidth + (startX - ev.clientX))
     const stop = () => {
       window.removeEventListener("pointermove", move)
       window.removeEventListener("pointerup", stop)
       setResizing(false)
-      rememberRailWidth(kind, clampRailWidth(widths()[kind] ?? startWidth, workspaceWidth()))
+      rememberRailWidth(railWidth())
     }
     window.addEventListener("pointermove", move)
     window.addEventListener("pointerup", stop)
   }
   const onGripKey = (event: KeyboardEvent) => {
-    const kind = panel()
-    if (!kind) return
+    if (!panel()) return
     const step = event.key === "ArrowLeft" ? 16 : event.key === "ArrowRight" ? -16 : 0
     if (step === 0) return
     event.preventDefault()
     const next = clampRailWidth(railWidth() + step, workspaceWidth())
-    applyWidth(kind, next)
-    rememberRailWidth(kind, next)
+    applyWidth(next)
+    rememberRailWidth(next)
   }
 
   return {

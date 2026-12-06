@@ -257,6 +257,11 @@ last_reviewed: 2026-12-06
     - 手动缩放先按 S1 实测 `setZoomFactor`：它能驱动文档缩放，就与 html 同路，不重新装载，滚动位置由 Chromium 原生保留。
     - 必须重新装载时：同一地址只改片段会被插件忽略，所以地址加一个递增的版本查询参数；并且必须读出并精确恢复阅读位置（重载前取当前页与页内滚动偏移，装载后按 `#page=` 与偏移复位）。
     - 内置阅读器既不随 `setZoomFactor` 缩放、又读不出或复位不了阅读位置：这是 S1 的停止条件。停下回到本设计修订，改用能报告并恢复位置的渲染方式（内置阅读器的脚本接口，或在隔离视图里用 PDFium 画布渲染），三项契约照旧。**不得去掉手动缩放按钮，不得回到第 1 页。** S1 结论写回本节。
+    - **S1 结论（2026-12-06，`#1926` 实现第一步实测，Electron 42.3.3，与生产同形的 `WebContentsView` + `persist:` 分区 + `plugins: true`，6 页 PDF）**：
+      - `#toolbar=0&view=FitH`：833px 打开为 fit-to-width（阅读器缩放 0.9903），拖到 384px 自动重算为 0.4467，拖回 833 回到 0.9903。只用 `#toolbar=0` 时适配类型为 none，384px 下仍停在 0.9903（即 QA 看到的右侧截断）。适合宽度成立。
+      - `webContents.setZoomFactor(2 / 0.5 / 1)`：`getZoomFactor()` 随之变化，但阅读器缩放停在 0.4467、页面宽度不变 —— **不驱动文档缩放**（阅读器反过来把自己的缩放写进因子）。
+      - 内置阅读器的脚本接口（扩展 frame `chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/` 内 `pdf-viewer` 的 `viewport_`）：滚到第 3 页（y 1500）后 `setZoom(1.5)` ⇒ 适配类型 none、仍在第 3 页（y 按比例变为 5037）；此时改宽 700px 缩放与位置不变；`setFittingType("fit-to-width")` ⇒ 0.8293、仍在第 3 页，再改宽 384 ⇒ 0.4467、仍在第 3 页。**能缩放、能保留阅读位置、不需要重新装载。**
+      - 因此 PDF 走本节第 4 条点名的「内置阅读器的脚本接口」：main 经 `executeJavaScript` 在该扩展 frame 里调 `viewport_.setZoom(value / 100)` / `setFittingType("fit-to-width")`，只拼校验后重新序列化的 `RailPreviewZoom`；接口或位置读不到 ⇒ `{ ok: false }`，缩放条留在原值。不加版本参数、不重新装载；三项契约不变。
   - 预览 host 没有在打开的视图时，`setZoom` 返回 `{ ok: false }`，工具条恢复为当前视图的值。
 - **时间线图片**（R19）：`cards.css` 给直出图片与渲染器图片同一条规则：`.a-ig-pic > img, .a-ig-pic .a-wb-image img { width: 100%; height: 100%; object-fit: contain }`。点图进预览已有（`.a-ig-pic` 的点击，Wave 2 §4.11 把「查看大图」并进预览），不改。
 - 不在本票：浅色外壳下 PDF 阅读器下方的深灰底（留档）。

@@ -2605,4 +2605,12 @@ export const dict = {
   "session.error.notFound": "This conversation can't be found",
   "session.error.notFound.description": "It may have been deleted.",
   "session.error.notFound.newSession": "Back to a new conversation",
+  // #1926 右栏预览缩放条
+  "codepuppy.preview.zoom.toolbar": "Zoom",
+  "codepuppy.preview.zoom.fitWidth": "Fit width",
+  "codepuppy.preview.zoom.actualSize": "Actual size",
+  "codepuppy.preview.zoom.in": "Zoom in",
+  "codepuppy.preview.zoom.out": "Zoom out",
+  "codepuppy.preview.zoom.atMax": "Already at the largest size",
+  "codepuppy.preview.zoom.atMin": "Already at the smallest size",
 }

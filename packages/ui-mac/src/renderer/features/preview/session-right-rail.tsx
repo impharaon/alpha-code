@@ -67,7 +67,7 @@ export function SessionRightRail(props: SessionRightRailProps) {
   const items = createMemo((): TabItem<RailTab>[] => (props.store.previewOpen() ? [...resident, preview] : resident))
   return (
     <div class="pv-rail-root" data-rail-tab={props.store.tab()}>
-      <Tabs label="右栏" value={props.store.tab()} onChange={props.store.selectTab} items={items()} />
+      <Tabs label="右栏" value={props.store.tab()} onChange={props.store.selectTab} items={items()} fill />
     </div>
   )
 }

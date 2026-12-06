@@ -298,6 +298,7 @@ function ArtifactRailPreview(props: { source: Source<"RunArtifact">; kind: RailP
     status: (id) => window.api.railPreview.status(id),
     onStatusChanged: (cb) => window.api.railPreview.onStatusChanged(cb),
     onClosed: (cb) => window.api.railPreview.onClosed(cb),
+    setZoom: (id, zoom) => window.api.railPreview.setZoom(id, zoom),
     highFidelity: {
       plan: () => window.api.railPreview.plan(target),
       open: (bounds) => window.api.railPreview.openHighFidelity(target, bounds),

@@ -260,17 +260,25 @@ function evaluateTemplate(
   return Effect.gen(function* () {
     const nodes = instructionNodes(input)
     const args = parseArguments(input.rawArguments, input.syntax)
-    const last = Math.max(0, ...nodes.flatMap(node => node.parts.flatMap(part => "source" in part ? [...part.source.matchAll(POSITIONS)].map(match => Number(match[1])) : []))) // codepuppy(#1944)
+    // codepuppy(#1944) ── a position is a parameter when an argument fills it or the template declares it as a slot
+    // ($1..$k with no gap); anything else, such as the amount in "Budget $100.", is prose and stays literal.
+    const positions = new Set(nodes.flatMap(node => node.parts.flatMap(part => "source" in part ? [...part.source.matchAll(POSITIONS)].map(match => Number(match[1])) : [])))
+    let declared = 0
+    while (positions.has(declared + 1)) declared++
+    const last = Math.max(0, ...[...positions].filter(position => position <= args.length || position <= declared))
+    // codepuppy ── end
     let hasArguments = false
     const parameter = (token: string, kind: TemplateNode["kind"]): string | string[] | undefined => {
       if (input.syntax === "literal") return
       if (token === "$ARGUMENTS") { hasArguments = true; return kind === "shell" ? args : input.rawArguments }
       const index = token.match(input.syntax === "claude" ? /^\$(?:ARGUMENTS\[(\d+)\]|(\d+))$/ : /^\$([1-9]\d*)$/)
       if (index) {
-        hasArguments = true
         const position = Number(index[1] ?? index[2])
         const offset = position - (input.syntax === "claude" ? 0 : 1)
-        if (offset >= args.length) return input.syntax === "opencode" ? "" : token
+        // codepuppy(#1944) ── only a filled position uses the arguments up; an unfilled one leaves them to be appended.
+        if (offset >= args.length) return input.syntax === "opencode" && position <= declared ? "" : token
+        hasArguments = true
+        // codepuppy ── end
         return input.syntax === "opencode" && position === last ? kind === "shell" ? args.slice(offset) : args.slice(offset).join(" ") : args[offset]!
       }
       if (input.syntax !== "claude") return

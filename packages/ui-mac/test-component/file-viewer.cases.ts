@@ -512,6 +512,26 @@ describe("#1229 office layout rendering in the rail file viewer", () => {
     })
   }
 
+  test("版式画布打开时不预先计算文字提取;只有退回文字视图时才算一次(#1964 R25)", async () => {
+    const harness = runtime.createViewerHarness({
+      files: { "deck.pptx": { content: officeFixtures.pptxContainer() } },
+    })
+    mount(harness.View)
+    harness.viewer().open("deck.pptx")
+    for (let i = 0; i < 6; i++) await flushTimers()
+    const layout = harness.viewer().filePhase()
+    expect(layout?.phase === "office" ? { carrier: layout.carrier, content: layout.content } : layout).toEqual({
+      carrier: "layout",
+      content: undefined,
+    })
+    harness.viewer().demoteOfficeToText("RENDER_FAILED")
+    const text = harness.viewer().filePhase()
+    expect(text?.phase === "office" ? { carrier: text.carrier, status: text.content?.status } : text).toEqual({
+      carrier: "text",
+      status: "text",
+    })
+  })
+
   test("载体子类型由容器结构决定,不由扩展名:xlsx 字节戴 .docx 名 ⇒ 结构闸拒,零载体", async () => {
     const { harness, host } = await mountOffice("mislabelled.docx", officeFixtures.xlsxContainer())
     // 冲突由 presentOfficeStructure 裁为 type-mismatch —— 既不按扩展名渲染,也不按结构渲染。

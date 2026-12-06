@@ -41,7 +41,7 @@ describe("Office structure status presentation", () => {
     ["NOT_ZIP", "invalid-document"],
     ["ZIP_EOCD_MISSING", "invalid-document"],
     ["ZIP_ENCRYPTED", "encrypted"],
-    ["ZIP_ENTRY_LIMIT", "safety-limit"],
+    ["ZIP_DECLARED_RATIO_LIMIT", "safety-limit"],
     ["ZIP_INFLATE_TIMEOUT", "safety-limit"],
     ["ZIP_ENTRY_PATH", "unsafe-path"],
     ["ZIP_SYMLINK_ENTRY", "unsafe-path"],

@@ -264,6 +264,7 @@ export function createViewerHarness(options: {
         previewId,
         open: true,
         blockedPaths: [],
+        load: "ready" as const,
         ...(options.overlayOfficeOutcome ? { office: options.overlayOfficeOutcome } : {}),
       }),
     onClosed: (cb) => {

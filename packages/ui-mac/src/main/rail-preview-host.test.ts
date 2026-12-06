@@ -83,6 +83,13 @@ class FakeViewWebContents {
     this.loadedUrls.push(url)
     return Promise.resolve()
   }
+  /** #1936:main 在 did-finish-load 之后 await 宿主页的 settled Promise 一次;用例决定它何时、以何兑现。 */
+  scripts: Array<[string, boolean | undefined]> = []
+  settled: Promise<unknown> = new Promise(() => {})
+  executeJavaScript(code: string, userGesture?: boolean) {
+    this.scripts.push([code, userGesture])
+    return this.settled
+  }
   isDestroyed() {
     return this.closed
   }
@@ -823,5 +830,131 @@ describe("run artifact in the rail (design §4.3 rail-preview-open-artifact)", (
       reason: "artifact not found",
     })
     expect(FakeWebContentsView.instances).toHaveLength(0)
+  })
+})
+
+describe("#1936 加载态与状态推送(取代轮询)", () => {
+  const outDir = path.join(import.meta.dir, "..", "..", "out", OFFICE_PREVIEW_OUT_DIR)
+  let madeAssets = false
+  beforeAll(() => {
+    if (fs.existsSync(path.join(outDir, "app.js"))) return
+    fs.mkdirSync(outDir, { recursive: true })
+    for (const name of Object.keys(OFFICE_PREVIEW_ASSETS)) fs.writeFileSync(path.join(outDir, name), `/*${name}*/`)
+    madeAssets = true
+  })
+  afterAll(() => {
+    if (madeAssets) fs.rmSync(outDir, { recursive: true, force: true })
+  })
+
+  const pushes = (sender: FakeSender, previewId: string) =>
+    sender.sent.filter(([channel, payload]) => channel === "rail-preview-status-changed" && (payload as { previewId: string }).previewId === previewId)
+      .length
+  const tick = async () => {
+    for (let i = 0; i < 4; i++) await Promise.resolve()
+  }
+  function open(name: string, content: string, kind: Parameters<typeof openRailPreview>[3]) {
+    const { sender } = attach()
+    write(name, content)
+    const result = openRailPreview(sender as never, root, name, kind, BOUNDS)
+    if (!result.ok) throw new Error(`open failed: ${result.code}`)
+    const view = FakeWebContentsView.instances.at(-1)!
+    return { sender, view, previewId: result.previewId }
+  }
+
+  test("装载中 ⇒ loading;did-finish-load ⇒ ready,并推送一次", () => {
+    const { sender, view, previewId } = open("a.html", "<html></html>", "html")
+    expect(railPreviewStatus(previewId)).toMatchObject({ ok: true, load: "loading" })
+    expect(pushes(sender, previewId)).toBe(0)
+    view.webContents.emit("did-finish-load")
+    expect(railPreviewStatus(previewId)).toMatchObject({ ok: true, load: "ready" })
+    expect(railPreviewStatus(previewId)).not.toHaveProperty("loadFailure")
+    expect(pushes(sender, previewId)).toBe(1)
+  })
+
+  test("主框架 did-fail-load ⇒ failed + 具体原因并推送;子框架失败与 ERR_ABORTED 不算;落定后不再翻转", () => {
+    const { sender, view, previewId } = open("a.pdf", "%PDF-1.7", "pdf")
+    view.webContents.emit("did-fail-load", {}, -3, "ERR_ABORTED", "x", true)
+    view.webContents.emit("did-fail-load", {}, -105, "ERR_NAME_NOT_RESOLVED", "x", false)
+    expect(railPreviewStatus(previewId)).toMatchObject({ load: "loading" })
+    expect(pushes(sender, previewId)).toBe(0)
+    view.webContents.emit("did-fail-load", {}, -6, "ERR_FILE_NOT_FOUND", "x", true)
+    expect(railPreviewStatus(previewId)).toMatchObject({
+      ok: true,
+      load: "failed",
+      loadFailure: { code: -6, description: "ERR_FILE_NOT_FOUND" },
+    })
+    expect(pushes(sender, previewId)).toBe(1)
+    view.webContents.emit("did-finish-load")
+    expect(railPreviewStatus(previewId)).toMatchObject({ load: "failed" })
+    expect(pushes(sender, previewId)).toBe(1)
+  })
+
+  test("Office:did-finish-load 之后 await 宿主页的 settled Promise 一次;结局与缺失能力名落进记录并推送", async () => {
+    registerRailPreviewIpcHandlers()
+    const { sender, view, previewId } = open("deck.pptx", "PK fake", "office-pptx")
+    let resolve!: (value: unknown) => void
+    view.webContents.settled = new Promise((r) => (resolve = r))
+    view.webContents.emit("did-finish-load")
+    expect(view.webContents.scripts).toEqual([["window.__codepuppyOfficeSettled", false]])
+    expect(railPreviewStatus(previewId)).toMatchObject({ load: "ready", office: { status: "pending" } })
+    expect(pushes(sender, previewId)).toBe(1)
+    resolve({
+      status: "rendered",
+      subtype: "pptx",
+      detail: "231 slide(s)",
+      charts: "settled",
+      missing: ["pptx-charts", "x".repeat(100), 42],
+    })
+    await tick()
+    expect(railPreviewStatus(previewId)).toMatchObject({
+      office: { status: "rendered", detail: "231 slide(s)", missing: ["pptx-charts", "x".repeat(64)] },
+    })
+    expect(pushes(sender, previewId)).toBe(2)
+    // 读状态不再去宿主页取一遍(轮询的那条读通道退役):脚本仍只执行过那一次。
+    await ipcHandlers.get("rail-preview-status")!({ sender }, previewId)
+    expect(view.webContents.scripts).toHaveLength(1)
+  })
+
+  test("Office 失败结局照原样落进记录;无缺失时不带 missing", async () => {
+    const failed = open("a.docx", "PK fake", "office-docx")
+    failed.view.webContents.settled = Promise.resolve({ status: "failed", subtype: "docx", code: "RENDER_FAILED", detail: "boom" })
+    failed.view.webContents.emit("did-finish-load")
+    await tick()
+    expect(railPreviewStatus(failed.previewId)).toMatchObject({ office: { status: "failed", code: "RENDER_FAILED", detail: "boom" } })
+    const clean = open("b.docx", "PK fake", "office-docx")
+    clean.view.webContents.settled = Promise.resolve({ status: "rendered", subtype: "docx", detail: "1 page(s)", charts: "settled", missing: [] })
+    clean.view.webContents.emit("did-finish-load")
+    await tick()
+    const status = railPreviewStatus(clean.previewId)
+    expect(status).toMatchObject({ office: { status: "rendered", detail: "1 page(s)" } })
+    expect(status.ok && status.office).not.toHaveProperty("missing")
+  })
+
+  test("等待随视图销毁而失败 ⇒ 记录保持 pending,不推断成功,也不多推送", async () => {
+    const { sender, view, previewId } = open("deck.pptx", "PK fake", "office-pptx")
+    view.webContents.settled = Promise.reject(new Error("Render frame was disposed"))
+    view.webContents.emit("did-finish-load")
+    await tick()
+    expect(railPreviewStatus(previewId)).toMatchObject({ load: "ready", office: { status: "pending" } })
+    expect(pushes(sender, previewId)).toBe(1)
+  })
+
+  test("被拦路径新增一条推送一次;同一路径再被拦不重复推送", async () => {
+    const { sender, previewId } = open("deck.pptx", "PK fake", "office-pptx")
+    const token = tokenOf(FakeWebContentsView.instances.at(-1)!)
+    const ses = sessions.at(-1)!
+    await serve(ses, `${HTML_PREVIEW_SCHEME}://${token}/__codepuppy_office__/other.js`)
+    expect(pushes(sender, previewId)).toBe(1)
+    await serve(ses, `${HTML_PREVIEW_SCHEME}://${token}/__codepuppy_office__/other.js`)
+    expect(pushes(sender, previewId)).toBe(1)
+    await serve(ses, `${HTML_PREVIEW_SCHEME}://${token}/__codepuppy_office__/third.js`)
+    expect(pushes(sender, previewId)).toBe(2)
+  })
+
+  test("关闭之后迟到的装载事件不再推送", () => {
+    const { sender, view, previewId } = open("a.html", "<html></html>", "html")
+    closeRailPreview(previewId)
+    view.webContents.emit("did-finish-load")
+    expect(pushes(sender, previewId)).toBe(0)
   })
 })

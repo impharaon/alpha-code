@@ -74,13 +74,17 @@ async function surfaceOf(bytes: Uint8Array) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 describe("AC5 honest-failure matrix — container layer (real bytes)", () => {
-  test("1. over-budget container (>512 entries) → safety-limit card, benign twin passes", async () => {
-    const overBudget: Entry[] = docxShell(docBody("hi"))
-    for (let i = 0; i < 600; i++) overBudget.push([`extra/f${i}.xml`, "<a/>"])
+  test("1. over-budget container (declared compression ratio) → safety-limit card, benign twin passes", async () => {
+    const overBudget: Entry[] = [...docxShell(docBody("hi")), ["extra/bomb.xml", "x".repeat(512 * 1024)]]
     const bad = await surfaceOf(await zip(overBudget))
     expect(bad.detection.status).toBe("rejected")
-    if (bad.detection.status === "rejected") expect(bad.detection.code).toBe("ZIP_ENTRY_LIMIT")
+    if (bad.detection.status === "rejected") expect(bad.detection.code).toBe("ZIP_DECLARED_RATIO_LIMIT")
     expect(bad.structure).toMatchObject({ status: "rejected", quickLook: false, category: "safety-limit" })
+
+    // #1964:条目数本身不是预算(231 页样本有 513 个条目)—— 600 个小条目照常通过。
+    const many: Entry[] = docxShell(docBody("hi"))
+    for (let i = 0; i < 600; i++) many.push([`extra/f${i}.xml`, "<a/>"])
+    expect((await surfaceOf(await zip(many))).structure).toMatchObject({ status: "pass", quickLook: true })
 
     // control: same shell, few entries → detected + pass (proves the cap, not the shell, red it)
     const ok = await surfaceOf(await zip(docxShell(docBody("hi"))))

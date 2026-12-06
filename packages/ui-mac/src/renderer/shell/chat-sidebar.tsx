@@ -65,6 +65,8 @@ export function ChatSidebar(props: ChatSidebarProps) {
   let revealed: string | undefined
   createEffect(() => {
     const id = props.activeSessionId?.()
+    // 离开会话(新对话、首页)即清掉:之后再打开同一个会话算一次新的打开。
+    if (!id) revealed = undefined
     if (!id || id === revealed) return
     const owner = groups().find((project) => project.sessions.some((session) => session.id === id))
     if (!owner) return

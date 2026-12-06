@@ -2,16 +2,18 @@
  * #1926(DESIGN-v033-shell-layout-a11y §4.6):Office 宿主页的缩放模式。main 校验形状后经 executeJavaScript 调
  * `window.__codepuppyOfficeZoom(zoom)`;百分比的页面缩放因子由 main 设,这里只负责先停掉会抵消它的自动适配。
  *
- * - pptx:适合宽度 = 查看器的 contain 适配(用户缩放回到 100%);百分比走查看器自己的 `setZoom`。栏宽变化后
- *   查看器要到它自己那一帧 `resize()` 才更新 fitScale,所以这里排两帧再对同一值调 `setZoom`,连续改宽只留最后一次。
+ * - pptx:适合宽度 = 查看器的 contain 适配(用户缩放回到 100%);百分比 = 用户缩放取「所选值 / fitScale」。不经它的
+ *   `setZoom`:那里先把入参夹到 [25, 300]、再把换算结果夹到 600,窄栏 + 大幻灯片时两头都会漂(适合宽度变成 120%,
+ *   200% 变成 180%)。直接写用户缩放再 `refreshLayout()`(它只排一帧 `resize()`);查看器没有这个入口时才退回 `setZoom`。
+ *   栏宽变化后查看器要到它自己那一帧 `resize()` 才更新 fitScale,所以这里排两帧再按新 fitScale 重写,连续改宽只留最后一次。
  * - docx:适合宽度用 CSS `zoom`(参与布局,不留未缩放的盒宽)把页缩到 `min(1, 可用宽 / 页宽)`;百分比把它置 1。
  * - xlsx:画布不缩放,只记模式。
  */
 
 import { railPreviewZoomOf, type RailPreviewZoom } from "../shared/file-viewer"
 
-/** 只用查看器的公开 `setZoom`;读它的 fitScale 只为算出「用户缩放 = 100%」那一档(contain 适配本身)。 */
-export type PptxZoomTarget = { setZoom(percent: number): Promise<void> }
+/** 查看器的公开入口;另读写它的 fitScale / userZoomPercent 两个字段(见文件头)。 */
+export type PptxZoomTarget = { setZoom(percent: number): Promise<void>; refreshLayout?(): void }
 
 export type OfficeZoomOptions =
   | { subtype: "pptx"; root: HTMLElement; viewer: PptxZoomTarget }
@@ -49,10 +51,16 @@ export function createOfficeZoom(options: OfficeZoomOptions): OfficeZoom {
     options.root.style.zoom = String(Math.round(scale * 10000) / 10000)
   }
 
-  const pptxFit = () => {
+  /** pptx:把实际缩放定到 `percent`(适合宽度 = 用户缩放 100%)。 */
+  const pptxZoom = (zoom: RailPreviewZoom) => {
     if (options.subtype !== "pptx") return
-    const fitScale = (options.viewer as unknown as { fitScale?: number }).fitScale
-    void options.viewer.setZoom((typeof fitScale === "number" && fitScale > 0 ? fitScale : 1) * 100)
+    const viewer = options.viewer
+    const internal = viewer as unknown as { fitScale?: number; userZoomPercent?: number }
+    const fitScale = typeof internal.fitScale === "number" && internal.fitScale > 0 ? internal.fitScale : 1
+    if (typeof viewer.refreshLayout === "function" && typeof internal.userZoomPercent === "number") {
+      internal.userZoomPercent = zoom.kind === "fit-width" ? 100 : zoom.value / fitScale
+      viewer.refreshLayout()
+    } else void viewer.setZoom(zoom.kind === "fit-width" ? fitScale * 100 : zoom.value)
   }
 
   return {
@@ -65,10 +73,7 @@ export function createOfficeZoom(options: OfficeZoomOptions): OfficeZoom {
       if (options.subtype === "docx") {
         if (zoom.kind === "fit-width") fitDocx()
         else options.root.style.zoom = "1"
-      } else if (options.subtype === "pptx") {
-        if (zoom.kind === "fit-width") pptxFit()
-        else void options.viewer.setZoom(zoom.value)
-      }
+      } else pptxZoom(zoom)
       return true
     },
     resized() {
@@ -77,13 +82,12 @@ export function createOfficeZoom(options: OfficeZoomOptions): OfficeZoom {
         return
       }
       if (options.subtype !== "pptx" || mode.kind !== "percent") return
-      const value = mode.value
-      const viewer = options.viewer
+      const zoom = mode
       if (pending) cancelAnimationFrame(pending)
       pending = requestAnimationFrame(() => {
         pending = requestAnimationFrame(() => {
           pending = 0
-          void viewer.setZoom(value)
+          pptxZoom(zoom)
         })
       })
     },

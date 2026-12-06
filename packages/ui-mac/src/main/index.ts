@@ -60,7 +60,9 @@ import { cloudNativeAccess, cloudNativeTools, cloudRunAdmissionSettled, onCloudA
 import { registerArtifactIpcHandlers } from "./artifact-ipc"
 import { initializeArtifactQuotaEnvironment } from "./artifact-service"
 import { registerHtmlPreviewIpcHandlers } from "./html-preview-host"
-import { purgeRailPreviewPartitions, registerRailPreviewIpcHandlers } from "./rail-preview-host"
+import { configureRailPreviewHighFidelity, purgeRailPreviewJobs, purgeRailPreviewPartitions, registerRailPreviewIpcHandlers } from "./rail-preview-host"
+import { createDocumentPreviewClient } from "./document-preview-client"
+import { generationBootstrap } from "./fork-bootstrap"
 import { registerNativeViewIpc } from "./native-view-coordinator"
 import { registerWorkspaceFileIpcHandlers } from "./workspace-file-service"
 import { registerAutomationIpcHandlers } from "./automation-ipc"
@@ -925,7 +927,7 @@ const main = Effect.gen(function* () {
     ],
     memoryContextDir: () => join(codepuppyGlobalRoot(), MEMORY_CONTEXT_DIR),
   })
-  registerRuntimesIpc({
+  const runtimes = registerRuntimesIpc({
     isAppRenderer,
     manifest: readPinnedFiles(),
     launcherPlatform: hostLauncherPlatform(),
@@ -1061,6 +1063,14 @@ const main = Effect.gen(function* () {
   // Design §4.11 / S-02: a successful preview open reaches the same project's package language runtime in ext.
   registerWorkspaceFileIpcHandlers((workspaceDir, file) => codepuppySidecar.openLanguageFile(workspaceDir, pathToFileURL(file).href))
   registerRailPreviewIpcHandlers()
+  // #1964 design §4.12:PPTX 高保真预览 —— 就绪判据取 runtimes,Python 取本代 ext 收到的同一份,转换走 ext 的插件 RPC(围栏内)。
+  configureRailPreviewHighFidelity({
+    libreoffice: () => runtimes.libreofficeReady(),
+    python: () => generationBootstrap()?.documents?.python,
+    cacheDir: () => layoutPaths(app.getPath("userData")).officePreview,
+    jobsDir: () => join(layoutPaths(app.getPath("userData")).documentRuntime, "jobs"),
+    convert: createDocumentPreviewClient({ awaitServer: () => Effect.runPromise(Deferred.await(serverReady)) }),
+  })
   registerNativeViewIpc({
     ipcMain,
     windowOf: (sender) => BrowserWindow.fromWebContents(sender as Electron.WebContents),
@@ -1068,6 +1078,8 @@ const main = Effect.gen(function* () {
   // 叠放载体的 session 必须落盘(PDF viewer 是扩展,内存 profile 里不装载 —— 见
   // rail-preview-host 文件头)。上次运行崩溃会留下分区目录,开机扫一次尾。
   purgeRailPreviewPartitions()
+  // #1964:上次运行没收走的高保真预览作业目录(ext 转换完、main 已取消或崩溃)。
+  purgeRailPreviewJobs()
   // 自动化(REQ-021 A1/ADR-022):IPC + 主进程调度器。执行链等 serverReady(与 renderer 同一
   // Deferred;respawn 后 url/password 不变故一次 await 长期有效)。应用未运行不执行(诚实边界)。
   registerAutomationIpcHandlers()

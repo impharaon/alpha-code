@@ -25,3 +25,7 @@
 .pv-usage-line { display: flex; justify-content: space-between; font-size: var(--a-text-xs); color: var(--a-text-tertiary); font-variant-numeric: tabular-nums; }
 .pv-run-h { font-size: var(--a-text-xs); color: var(--a-text-tertiary); margin-top: var(--a-space-2); }
 .pv-row-meta { font-size: var(--a-text-xs); color: var(--a-text-tertiary); font-variant-numeric: tabular-nums; }
+/* #1936 / #1964:原生载体 —— 骨架叠在占位上,装载就绪才认领原生视图位置。 */
+.pv-native-doc { display: flex; flex-direction: column; flex: 1; min-height: 0; gap: var(--a-space-2); }
+.pv-native-doc-stage { position: relative; display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.pv-native-doc-loading { position: absolute; inset: 0; padding: var(--a-space-3); pointer-events: none; }

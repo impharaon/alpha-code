@@ -163,6 +163,9 @@ export async function renderDocumentChromium(
     contents.setBackgroundThrottling(false)
     const capture = async (): Promise<RenderResult> => {
       await contents.loadURL(`${scheme}://${token}/source.html`)
+      // #1972: the self-check pages are what the model inspects; a scrollbar is no part of the document. It goes before
+      // the measurement, so the height and every page boundary come from the reflowed, scrollbar-free layout.
+      if (input.request.kind !== "design") await contents.insertCSS("html{scrollbar-width:none}::-webkit-scrollbar{display:none}")
       const dimensions = (await contents.executeJavaScript(ready)) as {
         width: number
         height: number

@@ -105,3 +105,32 @@ test.each(["conversion", "timeout"] as const)("document workflow titles end afte
     expect(documentSessionActive(location, caller.sessionID)).toBe(false)
   } finally { await cleanup(); fs.rmSync(root, { recursive: true, force: true }) }
 })
+
+describe("document preview RPC", () => {
+  test("registers codepuppy.document-preview/convertPdf and hands the call's signal to the converter", async () => {
+    const { registerDocumentPreview, DOCUMENT_PREVIEW_RPC_DEFINITION } = await import("./document-register")
+    const registered: Array<{ definition: { id: string; methods: Record<string, unknown> }; handlers: Record<string, (input: unknown, call: { signal: AbortSignal }) => Promise<unknown>> }> = []
+    const root = "/tmp/codepuppy-preview-rpc-test"
+    await registerDocumentPreview(
+      { rpc: { register: async (definition: never, handlers: never) => void registered.push({ definition, handlers }) } } as never,
+      { python: "/bundled/python3", assets: root, documentRuntimeRoot: `${root}/runtime`, render: `${root}/render_document.py` },
+    )
+    expect(registered.map((entry) => ({ id: entry.definition.id, methods: Object.keys(entry.definition.methods) }))).toEqual([
+      { id: "codepuppy.document-preview", methods: ["convertPdf"] },
+    ])
+    expect(DOCUMENT_PREVIEW_RPC_DEFINITION.id).toBe("codepuppy.document-preview")
+    const convert = registered[0]!.handlers.convertPdf!
+    // 入参不可信:坏形状、另一个 Python 都在任何文件系统动作之前被拒。
+    expect(await convert({ sourcePath: "x" }, { signal: new AbortController().signal })).toEqual({
+      status: "failed",
+      code: "invalid-input",
+      detail: "invalid preview conversion parameters",
+    })
+    expect(
+      await convert(
+        { sourcePath: "/a.pptx", sourceSha256: "a".repeat(64), python: "/other/python3", soffice: "/x/soffice" },
+        { signal: new AbortController().signal },
+      ),
+    ).toEqual({ status: "failed", code: "invalid-input", detail: "python is not the bundled interpreter" })
+  })
+})

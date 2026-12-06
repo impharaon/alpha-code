@@ -1,10 +1,16 @@
 import type { Plugin } from "@opencode/plugin"
 import type { PinnedFiles } from "../../util/src/codepuppy-pinned-files"
-import { documentHost, publishDocumentHost, type DocumentCaller, type DocumentHost } from "../../util/src/codepuppy-document"
+import {
+  DOCUMENT_PREVIEW_RPC,
+  documentHost,
+  publishDocumentHost,
+  type DocumentCaller,
+  type DocumentHost,
+} from "../../util/src/codepuppy-document"
 import { createDocumentHostBridge } from "./document-host-bridge"
 import type { HubBridge } from "./hub-bridge"
 import { createDocumentInspection, subscribeDocumentChecks } from "./document-check"
-import { createDocumentRenderer } from "./document-render"
+import { createDocumentPreviewConverter, createDocumentRenderer } from "./document-render"
 import { createDocumentTool } from "./document-tool"
 import { createDocumentRuntimeVerifier } from "./document-runtime-verify"
 
@@ -125,6 +131,31 @@ export async function registerDocumentTools(
     stopReady()
     await cleanup()
   }
+}
+
+/** Pass-through Standard Schema (same as the tool-policy RPC): the converter decodes its own input. */
+const ANY = { "~standard": { version: 1, vendor: "codepuppy", validate: (value: unknown) => ({ value }) } } as const
+
+/** #1964 design §4.12: the preview conversion RPC main calls; conversion stays inside the fence (ADR-051). */
+export const DOCUMENT_PREVIEW_RPC_DEFINITION = {
+  id: DOCUMENT_PREVIEW_RPC.id,
+  methods: { [DOCUMENT_PREVIEW_RPC.methods.convertPdf]: { input: ANY, output: ANY } },
+  events: {},
+} as const
+
+export async function registerDocumentPreview(
+  context: Pick<Plugin.Context, "rpc">,
+  resources: { python: string; assets: string; documentRuntimeRoot: string; render: string },
+) {
+  const convert = createDocumentPreviewConverter({
+    python: resources.python,
+    assets: resources.assets,
+    documentRuntimeRoot: resources.documentRuntimeRoot,
+    renderScript: resources.render,
+  })
+  await context.rpc.register(DOCUMENT_PREVIEW_RPC_DEFINITION as never, {
+    [DOCUMENT_PREVIEW_RPC.methods.convertPdf]: (input: unknown, call: { signal: AbortSignal }) => convert(input, call.signal),
+  } as never)
 }
 
 export function recordDocumentPageView(

@@ -668,11 +668,13 @@ import type {
   RailPreviewKind,
   RailPreviewOpenResult,
   RailPreviewStatus,
+  RailPreviewStatusChangedEvent,
   WorkspaceFileActionResult,
   WorkspaceFileChunkResult,
   WorkspaceFileOpenResult,
   WorkspaceFileStatResult,
 } from "../shared/file-viewer"
+import type { HighFidelityOpenResult, OfficePreviewTarget, PptxPreviewPlan } from "../shared/office-preview"
 export type {
   FileViewerRefusal,
   RailPreviewBounds,
@@ -681,6 +683,7 @@ export type {
   RailPreviewKind,
   RailPreviewOpenResult,
   RailPreviewStatus,
+  RailPreviewStatusChangedEvent,
   WorkspaceFileActionResult,
   WorkspaceFileChunkResult,
   WorkspaceFileOpenResult,
@@ -1394,6 +1397,12 @@ export type ElectronAPI = {
     close: (previewId: string) => Promise<{ ok: boolean }>
     status: (previewId: string) => Promise<RailPreviewStatus>
     onClosed: (cb: (e: RailPreviewClosedEvent) => void) => () => void
+    /** #1936:状态变化由 main 推送(装载落定、Office 结局、拦截条目),renderer 收到再读一次 status。 */
+    onStatusChanged: (cb: (e: RailPreviewStatusChangedEvent) => void) => () => void
+    /** #1964 design §4.12:PPTX 零成本计划(原生 / PDF,是否已缓存)。 */
+    plan: (target: OfficePreviewTarget) => Promise<PptxPreviewPlan>
+    /** 转换 → 校验 → 缓存 → 暂存一个隐藏、已就绪的 PDF 视图;认领它即换下当前预览。 */
+    openHighFidelity: (target: OfficePreviewTarget, bounds: RailPreviewBounds) => Promise<HighFidelityOpenResult>
   }
   // 自动化定时任务(REQ-021 A1/ADR-022):CRUD + 全局暂停 + 登录时启动;调度/执行全在 main,
   // renderer 只读列表(含 nextFireAt/running 计算态)并订阅 automation-event 推送。

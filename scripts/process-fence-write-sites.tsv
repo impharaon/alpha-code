@@ -6,6 +6,9 @@
 # 重生:bun packages/ui-mac/scripts/process-fence-write-sites.ts --write(只写签名,不改已填的根)。
 packages/ext/src/document-render.ts	mkdir	job	W1
 packages/ext/src/document-render.ts	writeFile	join(job, "render.json")	W1
+packages/ext/src/document-render.ts	mkdir	jobRoot	W3
+packages/ext/src/document-render.ts	rm	jobRoot	W3
+packages/ext/src/document-render.ts	writeFile	join(jobRoot, "render.json")	W3
 packages/ext/src/plugin-package-hooks.ts	chmodSync	transcript	W11+W12
 packages/ext/src/plugin-package-hooks.ts	mkdtempSync	join(tmpdir(), "codepuppy-plugin-session-")	W11+W12
 packages/ext/src/plugin-package-hooks.ts	rmSync	directory	W11+W12

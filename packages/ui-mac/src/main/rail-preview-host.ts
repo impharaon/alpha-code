@@ -64,19 +64,32 @@ import {
   HTML_PREVIEW_SCHEME,
 } from "../shared/html-preview"
 import {
+  HUGE_DECK_SLIDES,
   OFFICE_PREVIEW_ASSETS,
   OFFICE_PREVIEW_CSP,
   OFFICE_PREVIEW_DOCUMENT_PATH,
   OFFICE_PREVIEW_HOST_PATH,
   OFFICE_PREVIEW_OUT_DIR,
   OFFICE_PREVIEW_PREFIX,
+  isOfficePreviewTarget,
+  type HighFidelityOpenResult,
+  type OfficePreviewTarget,
+  type PptxPreviewPlan,
 } from "../shared/office-preview"
+import { detectOoxmlContainer } from "../shared/ooxml"
+import {
+  DOCUMENT_PREVIEW_JOB_PREFIX,
+  isConvertPdfResult,
+  type ConvertPdfInput,
+} from "../../../util/src/codepuppy-document"
 import {
   FILE_VIEWER_DOC_MAX_BYTES,
   isRailPreviewKind,
   officeSubtypeOfKind,
   type FileViewerRefusal,
+  type RailPreviewLoad,
   type RailPreviewOfficeOutcome,
+  type RailPreviewStatusChangedEvent,
   type RailPreviewBounds,
   type RailPreviewClosedEvent,
   type RailPreviewCloseReason,
@@ -182,16 +195,32 @@ type RailPreviewRecord = {
   blockedPaths: string[]
   /** 挂在宿主窗口/发起 renderer 上的清理监听(closeRecord 时摘除,防累积)。 */
   detach?: () => void
-  /** Office 宿主页最近一次上报的结局(#1229);非 office 载体恒 undefined。 */
+  /** Office 宿主页落定的结局(#1229);非 office 载体恒 undefined。 */
   office?: RailPreviewOfficeOutcome
+  /** #1936:装载态,只从 loading 走到 ready 或 failed。 */
+  load: RailPreviewLoad
+  loadFailure?: { code: number; description: string }
+  /** #1964 §4.12:高保真暂存视图 —— 隐藏、不替换当前预览;被认领才成为这个 sender 的当前预览。 */
+  staged: boolean
+  /** 装载落定(或视图关闭)时回调一次;暂存等待用。 */
+  loaded?: (load: RailPreviewLoad) => void
 }
 
 const previews = new Map<string, RailPreviewRecord>()
 const tokens = new Map<string, RailPreviewRecord>()
 
+/** #1936:状态变了就告诉发起它的 renderer(它收到后读一次状态);关闭之后不再推送。 */
+function pushStatus(record: RailPreviewRecord) {
+  if (record.closed || record.sender.isDestroyed()) return
+  const event: RailPreviewStatusChangedEvent = { previewId: record.previewId }
+  record.sender.send("rail-preview-status-changed", event)
+}
+
 function recordBlocked(record: RailPreviewRecord, entry: string) {
   if (record.blockedPaths.length >= HTML_PREVIEW_MAX_BLOCKED_ENTRIES) return
-  if (!record.blockedPaths.includes(entry)) record.blockedPaths.push(entry)
+  if (record.blockedPaths.includes(entry)) return
+  record.blockedPaths.push(entry)
+  pushStatus(record)
 }
 
 function safeOrigin(rawUrl: string): string {
@@ -372,6 +401,29 @@ function hardenViewContents(record: RailPreviewRecord) {
     const key = (input.key ?? "").toLowerCase()
     if (key === "p" || key === "s") event.preventDefault()
   })
+  // #1936:装载态由这两个事件维护,只从 loading 走一次。子框架失败不算;ERR_ABORTED(-3)是被取消的
+  // 那次导航(本视图的导航面全拒),不是这份文档装载失败。
+  wc.on("did-finish-load", () => {
+    if (record.closed || record.load !== "loading") return
+    record.load = "ready"
+    record.loaded?.("ready")
+    pushStatus(record)
+    if (officeSubtypeOfKind(record.kind) !== null) void awaitOfficeSettled(record)
+  })
+  wc.on(
+    "did-fail-load",
+    (_event: ElectronEvent, errorCode: number, errorDescription: string, _url: string, isMainFrame: boolean) => {
+      if (record.closed || record.load !== "loading" || !isMainFrame || errorCode === -3) return
+      record.load = "failed"
+      record.loadFailure = {
+        code: typeof errorCode === "number" ? errorCode : -1,
+        description: String(errorDescription ?? "").slice(0, 200),
+      }
+      writeLog("rail-preview", "load failed", { previewId: record.previewId, code: record.loadFailure.code }, "error")
+      record.loaded?.("failed")
+      pushStatus(record)
+    },
+  )
   wc.on("render-process-gone", (_event: ElectronEvent, details: RenderProcessGoneDetails) => {
     writeLog(
       "rail-preview",
@@ -388,6 +440,7 @@ function hardenViewContents(record: RailPreviewRecord) {
 function closeRecord(record: RailPreviewRecord, reason: RailPreviewCloseReason) {
   if (record.closed) return
   record.closed = true
+  record.loaded?.("failed")
   tokens.delete(record.token)
   previews.delete(record.previewId)
   try {
@@ -447,9 +500,12 @@ function sanitizeBounds(bounds: RailPreviewBounds): RailPreviewBounds | null {
  * 别的预览或关掉了预览,这次打开就作废 —— 不建视图,也不替换掉后来的那个。
  */
 const openGeneration = new WeakMap<WebContents, number>()
+/** #1964 §4.12:每个 sender 在途的高保真转换;同一 renderer 再开、关预览时取消它(打开代数同样作用于暂存)。 */
+const highFidelityInFlight = new WeakMap<WebContents, AbortController>()
 const nextOpenGeneration = (sender: WebContents) => {
   const next = (openGeneration.get(sender) ?? 0) + 1
   openGeneration.set(sender, next)
+  highFidelityInFlight.get(sender)?.abort()
   return next
 }
 
@@ -484,9 +540,21 @@ function openRailPreviewNow(
   if (!resolved.ok) return refuse(resolved.code)
   if (resolved.file.size > FILE_VIEWER_DOC_MAX_BYTES) return refuse("too-large")
 
-  // 唯一右栏 preview surface:同一 renderer 的旧叠放先销毁(reason=replaced)。
+  // 唯一右栏 preview surface:同一 renderer 的旧叠放(含暂存)先销毁(reason=replaced)。
   for (const record of [...previews.values()]) if (record.sender === sender) closeRecord(record, "replaced")
+  const record = createPreview(sender, win, workspaceDir, relPath, kind, resolved.file.size, false)
+  return { ok: true, previewId: record.previewId }
+}
 
+function createPreview(
+  sender: WebContents,
+  win: BrowserWindowT,
+  workspaceDir: string,
+  relPath: string,
+  kind: RailPreviewKind,
+  rootBytes: number,
+  staged: boolean,
+): RailPreviewRecord {
   const token = crypto.randomBytes(16).toString("hex")
   const previewId = `rp_${crypto.randomBytes(6).toString("hex")}`
   const partition = `${RAIL_PREVIEW_PARTITION_PREFIX}${previewId}`
@@ -498,7 +566,7 @@ function openRailPreviewNow(
     kind,
     workspaceDir,
     rootRelPath: relPath,
-    rootBytes: resolved.file.size,
+    rootBytes,
     partition,
     ses,
     view: undefined as unknown as WebContentsViewT, // 紧随其后赋值(hardenSession 只用 ses/previewId)
@@ -506,6 +574,8 @@ function openRailPreviewNow(
     sender,
     closed: false,
     blockedPaths: [],
+    load: "loading",
+    staged,
   }
   hardenSession(ses, record)
 
@@ -554,13 +624,10 @@ function openRailPreviewNow(
       : `${HTML_PREVIEW_SCHEME}://${token}/${relPath.split("/").map(encodeURIComponent).join("/")}${
           kind === "pdf" ? "#toolbar=0" : ""
         }`
-  void Promise.resolve(view.webContents.loadURL(target)).catch(
-    (error) => {
-      writeLog("rail-preview", "load failed", { previewId, code: (error as { errno?: number })?.errno ?? -1 }, "error")
-    },
-  )
-  writeLog("rail-preview", "opened", { previewId, kind })
-  return { ok: true, previewId }
+  // 装载失败由 did-fail-load 落进记录并推送;这里只吞掉 loadURL 自己的 rejection。
+  void Promise.resolve(view.webContents.loadURL(target)).catch(() => {})
+  writeLog("rail-preview", staged ? "staged" : "opened", { previewId, kind })
+  return record
 }
 
 export type RailPreviewArtifactOpenResult = RailPreviewOpenResult | { ok: false; code: "artifact-error"; reason: string }
@@ -607,6 +674,14 @@ export function setRailPreviewBounds(previewId: string, bounds: RailPreviewBound
 export function setRailPreviewVisible(previewId: string, visible: boolean): { ok: boolean } {
   const record = previews.get(previewId)
   if (!record || record.closed) return { ok: false }
+  // #1964 §4.12 认领:renderer 的占位换到暂存视图,协调器要显示它 —— 在 main 一步完成换手:暂存视图成为这个
+  // sender 的当前预览,之后关掉原来的那个。显隐仍只由协调器决定(ADR-058 决定 3)。
+  if (visible === true && record.staged) {
+    record.staged = false
+    for (const other of [...previews.values()])
+      if (other !== record && other.sender === record.sender) closeRecord(other, "replaced")
+    writeLog("rail-preview", "staged preview claimed", { previewId })
+  }
   record.view.setVisible(visible === true)
   return { ok: true }
 }
@@ -622,44 +697,286 @@ export function closeRailPreview(previewId: string): { ok: boolean } {
 export function railPreviewStatus(previewId: string): RailPreviewStatus {
   const record = previews.get(previewId)
   if (!record) return { ok: false, reason: "unknown or closed preview" }
-  const base = { ok: true as const, previewId, open: !record.closed, blockedPaths: [...record.blockedPaths] }
+  const base = {
+    ok: true as const,
+    previewId,
+    open: !record.closed,
+    blockedPaths: [...record.blockedPaths],
+    load: record.load,
+    ...(record.loadFailure ? { loadFailure: { ...record.loadFailure } } : {}),
+  }
   return officeSubtypeOfKind(record.kind) === null ? base : { ...base, office: record.office ?? { status: "pending" } }
 }
 
 /**
- * status 的**唯一生产入口**:先把宿主页的结局刷新一遍,再读。IPC handler 与取证 harness
- * 都走这一个函数 —— 免得「测的那条路」和「用户走的那条路」是两条(本仓点名过的假绿形态)。
+ * 宿主页的结局只接受已知形状:detail 截短、缺失能力名逐项截到 64 字符 ——
+ * 宿主页说什么都不会成为 main 的行为。认不出的形状返回 undefined(记录保持 pending)。
  */
-export async function railPreviewStatusRefreshed(previewId: string): Promise<RailPreviewStatus> {
-  const record = previews.get(previewId)
-  if (record) await refreshOfficeOutcome(record)
-  return railPreviewStatus(previewId)
+function officeOutcomeOf(raw: unknown): RailPreviewOfficeOutcome | undefined {
+  if (!raw || typeof raw !== "object") return undefined
+  const value = raw as { status?: unknown; code?: unknown; detail?: unknown; missing?: unknown }
+  const detail = typeof value.detail === "string" ? value.detail.slice(0, 200) : ""
+  if (value.status === "failed")
+    return { status: "failed", code: typeof value.code === "string" ? value.code.slice(0, 64) : "RENDER_FAILED", detail }
+  if (value.status !== "rendered") return undefined
+  const missing = Array.isArray(value.missing)
+    ? [...new Set(value.missing.filter((name): name is string => typeof name === "string" && name.length > 0).map((name) => name.slice(0, 64)))].slice(0, 32)
+    : []
+  return missing.length > 0 ? { status: "rendered", detail, missing } : { status: "rendered", detail }
 }
 
 /**
- * 把 Office 宿主页写下的结局取回来。宿主页在隔离世界里只暴露一个属性,这里**只读它**、
- * 只接受三种已知形状、并把 detail 截短 —— 宿主页说什么都不会成为 main 的行为。
- * 读不到(还没渲染完 / 已关闭)一律当 `pending`,绝不当成功。
+ * #1936(design §4.11):宿主页没有 preload,结局经现有的 executeJavaScript 读通道告知 ——
+ * 宿主页挂的 `__codepuppyOfficeSettled` 在落定时兑现,main 在 did-finish-load 之后 await 它一次,
+ * 写进记录再推送。视图销毁时这次等待随之失败,记录保持 pending;不设计时器,不推断成功。
  */
-async function refreshOfficeOutcome(record: RailPreviewRecord): Promise<void> {
-  if (record.closed || officeSubtypeOfKind(record.kind) === null) return
-  if (record.view.webContents.isDestroyed()) return
+async function awaitOfficeSettled(record: RailPreviewRecord): Promise<void> {
+  if (record.closed || record.view.webContents.isDestroyed()) return
+  let raw: unknown
   try {
-    const raw = (await record.view.webContents.executeJavaScript(
-      "window.__codepuppyOfficeOutcome ?? null",
-      false,
-    )) as { status?: unknown; code?: unknown; detail?: unknown } | null
-    if (!raw || typeof raw.status !== "string") return
-    const detail = typeof raw.detail === "string" ? raw.detail.slice(0, 200) : ""
-    if (raw.status === "rendered") record.office = { status: "rendered", detail }
-    else if (raw.status === "failed")
-      record.office = {
-        status: "failed",
-        code: typeof raw.code === "string" ? raw.code.slice(0, 64) : "RENDER_FAILED",
-        detail,
-      }
+    raw = await record.view.webContents.executeJavaScript("window.__codepuppyOfficeSettled", false)
   } catch {
-    // 宿主页还没就绪 / 已销毁 —— 保持 pending
+    return
+  }
+  const outcome = officeOutcomeOf(raw)
+  if (record.closed || !outcome) return
+  record.office = outcome
+  pushStatus(record)
+}
+
+// ---- #1964 design §4.12:PPTX 高保真通道(计划、围栏内转换、校验与缓存、暂存视图)----
+
+export type RailPreviewHighFidelity = {
+  /** `runtimes-ipc` 的就绪判据;不就绪返回 undefined。 */
+  libreoffice: () => { executable: string; pinSha256: string } | undefined
+  /** 随包的 Office Python(与文档 `environment` 回答同一来源)。 */
+  python: () => string | undefined
+  /** `cache/office-preview`(ADR-052 可重建层)。 */
+  cacheDir: () => string
+  /** `runtimes/document-runtime/jobs`:ext 的预览作业目录只能落在它下面。 */
+  jobsDir: () => string
+  /** 插件 RPC `codepuppy.document-preview/convertPdf`;结果由这里校验,不信任。 */
+  convert: (input: ConvertPdfInput, directory: string, signal: AbortSignal) => Promise<unknown>
+}
+
+let highFidelity: RailPreviewHighFidelity | undefined
+export function configureRailPreviewHighFidelity(deps: RailPreviewHighFidelity | undefined) {
+  highFidelity = deps
+}
+
+type ResolvedTarget = { ok: true; abs: string; size: number } | { ok: false }
+
+async function resolvePreviewTarget(target: OfficePreviewTarget): Promise<ResolvedTarget> {
+  if (target.kind === "workspace") {
+    const resolved = resolveWorkspaceFile(target.directory, target.relPath)
+    return resolved.ok && resolved.file.size <= FILE_VIEWER_DOC_MAX_BYTES ? { ok: true, abs: resolved.file.abs, size: resolved.file.size } : { ok: false }
+  }
+  if (!resolveArtifact(target.directory, target.runId, target.artifactId).ok) return { ok: false }
+  const checked = await verifyArtifact(target.directory, target.runId, target.artifactId)
+  if (!checked.ok || checked.entry.local.state !== "verified") return { ok: false }
+  const runDir = safeResolveInCodePuppy(target.directory, "runs", target.runId)
+  if (!runDir) return { ok: false }
+  const resolved = resolveWorkspaceFile(runDir, checked.entry.local.savedPath)
+  return resolved.ok && resolved.file.size <= FILE_VIEWER_DOC_MAX_BYTES ? { ok: true, abs: resolved.file.abs, size: resolved.file.size } : { ok: false }
+}
+
+const sha256Of = (bytes: Uint8Array) => crypto.createHash("sha256").update(bytes).digest("hex")
+const cacheNameOf = (sourceSha256: string, pinSha256: string) => `${sourceSha256}.${pinSha256}.pdf`
+
+function cachedPdf(file: string): boolean {
+  try {
+    // 查看器只装载不超过 FILE_VIEWER_DOC_MAX_BYTES 的文件;更大的缓存装不出来,不算命中。
+    if (fs.statSync(file).size > FILE_VIEWER_DOC_MAX_BYTES) return false
+    const fd = fs.openSync(file, "r")
+    try {
+      const head = Buffer.alloc(5)
+      return fs.readSync(fd, head, 0, 5, 0) === 5 && head.toString("latin1") === "%PDF-"
+    } finally {
+      fs.closeSync(fd)
+    }
+  } catch {
+    return false
+  }
+}
+
+async function readPptx(target: OfficePreviewTarget): Promise<{ ok: true; abs: string; bytes: Uint8Array; slides: number } | { ok: false }> {
+  const source = await resolvePreviewTarget(target)
+  if (!source.ok) return { ok: false }
+  let bytes: Uint8Array
+  try {
+    bytes = new Uint8Array(fs.readFileSync(source.abs))
+  } catch {
+    return { ok: false }
+  }
+  const detection = await detectOoxmlContainer(bytes)
+  if (detection.status !== "detected" || detection.subtype !== "pptx") return { ok: false }
+  return { ok: true, abs: source.abs, bytes, slides: detection.slides ?? 0 }
+}
+
+/** 零成本计划:不下载、不解压、不转换;只读就绪判据、中央目录的幻灯片数与缓存。 */
+export async function railPreviewPlan(target: unknown): Promise<PptxPreviewPlan> {
+  if (!isOfficePreviewTarget(target)) return { engine: "native", reason: "invalid" }
+  const ready = highFidelity?.libreoffice()
+  if (!highFidelity || !ready || !highFidelity.python()) return { engine: "native", reason: "runtime-not-ready" }
+  const source = await readPptx(target)
+  if (!source.ok) return { engine: "native", reason: "invalid" }
+  if (source.slides >= HUGE_DECK_SLIDES) return { engine: "native", reason: "huge-deck" }
+  const cached = cachedPdf(path.join(highFidelity.cacheDir(), cacheNameOf(sha256Of(source.bytes), ready.pinSha256)))
+  return { engine: "pdf", cached, slides: source.slides }
+}
+
+/**
+ * ext 交回的回执只当线索:作业目录必须是 `jobs/preview-*` 的直接子目录,PDF 经 realpath 后在它之内、以 `%PDF-` 开头、
+ * sha256 与回执相同(校验方式照抄 document-runtime 的探针校验)。通过后先写临时文件再原子改名进缓存;
+ * 无论通过与否,这次的作业目录都删掉。
+ */
+function cacheConverted(raw: unknown, jobsDir: string, cacheDir: string, name: string): HighFidelityOpenResult | undefined {
+  if (!isConvertPdfResult(raw)) return { ok: false, code: "conversion-failed", detail: "invalid conversion receipt" }
+  if (raw.status === "failed")
+    return raw.code === "source-changed"
+      ? { ok: false, code: "source-changed", detail: raw.detail.slice(0, 200) }
+      : { ok: false, code: "conversion-failed", detail: `${raw.code}: ${raw.detail}`.slice(0, 200) }
+  let jobRoot: string
+  try {
+    jobRoot = fs.realpathSync(raw.jobRoot)
+    if (path.dirname(jobRoot) !== fs.realpathSync(jobsDir) || !path.basename(jobRoot).startsWith(DOCUMENT_PREVIEW_JOB_PREFIX))
+      return { ok: false, code: "conversion-failed", detail: "conversion job is outside the preview job root" }
+  } catch {
+    return { ok: false, code: "conversion-failed", detail: "conversion job is missing" }
+  }
+  try {
+    const pdf = fs.realpathSync(raw.pdfPath)
+    const inside = path.relative(jobRoot, pdf)
+    if (path.isAbsolute(inside) || inside === ".." || inside.startsWith(`..${path.sep}`))
+      return { ok: false, code: "conversion-failed", detail: "converted PDF escaped its job" }
+    if (fs.statSync(pdf).size > FILE_VIEWER_DOC_MAX_BYTES)
+      return { ok: false, code: "conversion-failed", detail: "converted PDF is larger than the viewer can open" }
+    const bytes = fs.readFileSync(pdf)
+    if (!bytes.length || !bytes.subarray(0, 5).equals(Buffer.from("%PDF-")) || sha256Of(bytes) !== raw.pdfSha256)
+      return { ok: false, code: "conversion-failed", detail: "converted PDF identity mismatch" }
+    fs.mkdirSync(cacheDir, { recursive: true })
+    const temporary = path.join(cacheDir, `.${name}.${crypto.randomBytes(6).toString("hex")}.tmp`)
+    try {
+      fs.writeFileSync(temporary, bytes, { mode: 0o600 })
+      fs.renameSync(temporary, path.join(cacheDir, name))
+    } catch (error) {
+      fs.rmSync(temporary, { force: true })
+      return { ok: false, code: "conversion-failed", detail: `cache write failed: ${(error as Error).message}`.slice(0, 200) }
+    }
+    return undefined
+  } catch (error) {
+    return { ok: false, code: "conversion-failed", detail: String((error as Error)?.message ?? error).slice(0, 200) }
+  } finally {
+    fs.rmSync(jobRoot, { recursive: true, force: true })
+  }
+}
+
+/**
+ * 暂存一个**隐藏**的 pdf 视图,不关当前预览(现有打开入口会先关旧的 —— 读者正看着的原生预览就没了)。
+ * 每个 sender 至多一个暂存视图,再暂存先销毁上一个。圈禁、预算、会话加固与现有打开同一套。
+ */
+export function stageRailPreview(
+  sender: WebContents,
+  input: { root: string; relPath: string; kind: "pdf" },
+): RailPreviewRecord | undefined {
+  const win = electronRef.BrowserWindow.fromWebContents(sender)
+  if (!win) return undefined
+  const resolved = resolveWorkspaceFile(input.root, input.relPath)
+  if (!resolved.ok || resolved.file.size > FILE_VIEWER_DOC_MAX_BYTES) return undefined
+  for (const record of [...previews.values()]) if (record.sender === sender && record.staged) closeRecord(record, "replaced")
+  return createPreview(sender, win, input.root, input.relPath, input.kind, resolved.file.size, true)
+}
+
+const loadOf = (record: RailPreviewRecord) =>
+  new Promise<RailPreviewLoad>((resolve) => {
+    if (record.closed) return resolve("failed")
+    if (record.load !== "loading") return resolve(record.load)
+    record.loaded = resolve
+  })
+
+/**
+ * 转换 → 校验 → 缓存 → 暂存 → 就绪,才返回暂存视图的 id;缓存命中直接暂存,不调 ext。
+ * 发起之后同一 renderer 若已开了别的预览或关了预览,这次作废(在途转换以 AbortSignal 取消,暂存视图销毁)。
+ */
+export async function openRailPreviewHighFidelity(
+  sender: WebContents,
+  target: unknown,
+  bounds: RailPreviewBounds,
+): Promise<HighFidelityOpenResult> {
+  if (!isOfficePreviewTarget(target) || !sanitizeBounds(bounds) || !electronRef.BrowserWindow.fromWebContents(sender))
+    return { ok: false, code: "invalid" }
+  const deps = highFidelity
+  const ready = deps?.libreoffice()
+  const python = deps?.python()
+  if (!deps || !ready || !python) return { ok: false, code: "runtime-not-ready" }
+  // 这也是一次打开:还在核验的产物打开等更早的打开就此作废(不在 PDF 底下再冒出一个原生视图);上一个高保真转换一并取消。
+  const generation = nextOpenGeneration(sender)
+  const controller = new AbortController()
+  highFidelityInFlight.set(sender, controller)
+  const current = () => !controller.signal.aborted && (openGeneration.get(sender) ?? 0) === generation
+  const superseded: HighFidelityOpenResult = { ok: false, code: "invalid", detail: "superseded by a newer preview" }
+  try {
+    const source = await readPptx(target)
+    if (!source.ok) return { ok: false, code: "invalid" }
+    if (!current()) return superseded
+    const name = cacheNameOf(sha256Of(source.bytes), ready.pinSha256)
+    const cacheDir = deps.cacheDir()
+    if (!cachedPdf(path.join(cacheDir, name))) {
+      let raw: unknown
+      try {
+        raw = await deps.convert(
+          { sourcePath: source.abs, sourceSha256: sha256Of(source.bytes), python, soffice: ready.executable },
+          target.directory,
+          controller.signal,
+        )
+      } catch (error) {
+        if (!current()) return superseded
+        return { ok: false, code: "conversion-failed", detail: String((error as Error)?.message ?? error).slice(0, 200) }
+      }
+      const failure = cacheConverted(raw, deps.jobsDir(), cacheDir, name)
+      if (failure) {
+        writeLog("rail-preview", "high fidelity conversion failed", { code: failure.ok ? "" : failure.code }, "warn")
+        return failure
+      }
+    }
+    if (!current()) return superseded
+    const staged = stageRailPreview(sender, { root: cacheDir, relPath: name, kind: "pdf" })
+    if (!staged) return { ok: false, code: "conversion-failed", detail: "cached PDF could not be opened" }
+    // 作废(新的打开、关掉预览)落在装载途中:暂存视图立刻销毁,不等它装载完。
+    const dispose = () => closeRecord(staged, "closed")
+    controller.signal.addEventListener("abort", dispose, { once: true })
+    const load = await loadOf(staged)
+    controller.signal.removeEventListener("abort", dispose)
+    if (load !== "ready" || !current()) {
+      closeRecord(staged, "closed")
+      return current() ? { ok: false, code: "conversion-failed", detail: staged.loadFailure?.description ?? "staged preview did not load" } : superseded
+    }
+    return { ok: true, previewId: staged.previewId }
+  } finally {
+    if (highFidelityInFlight.get(sender) === controller) highFidelityInFlight.delete(sender)
+  }
+}
+
+/**
+ * 启动清扫:上次运行里 ext 已转换完、main 却没来得及收走(取消、崩溃)的 `jobs/preview-*` 作业目录。
+ * 只碰预览作业的前缀,文档会话的作业目录不在这里管。
+ */
+export function purgeRailPreviewJobs() {
+  const jobs = highFidelity?.jobsDir()
+  if (!jobs) return
+  let entries: string[]
+  try {
+    entries = fs.readdirSync(jobs)
+  } catch {
+    return
+  }
+  for (const entry of entries) {
+    if (!entry.startsWith(DOCUMENT_PREVIEW_JOB_PREFIX)) continue
+    try {
+      fs.rmSync(path.join(jobs, entry), { recursive: true, force: true, maxRetries: 3 })
+    } catch {
+      // 下次再说
+    }
   }
 }
 
@@ -686,13 +1003,17 @@ export function registerRailPreviewIpcHandlers() {
         ? await openRailPreviewArtifact(e.sender, dir, runId, artifactId, kind, bounds as RailPreviewBounds)
         : ({ ok: false, code: "invalid-path" } satisfies RailPreviewOpenResult),
   )
+  electronRef.ipcMain.handle("rail-preview-plan", async (_e: IpcMainInvokeEvent, target: unknown) => await railPreviewPlan(target))
+  electronRef.ipcMain.handle(
+    "rail-preview-open-high-fidelity",
+    async (e: IpcMainInvokeEvent, target: unknown, bounds: unknown) =>
+      await openRailPreviewHighFidelity(e.sender, target, bounds as RailPreviewBounds),
+  )
   electronRef.ipcMain.handle("rail-preview-close", (_e: IpcMainInvokeEvent, previewId: unknown) =>
     str(previewId) ? closeRailPreview(previewId) : { ok: false as const },
   )
-  electronRef.ipcMain.handle("rail-preview-status", async (_e: IpcMainInvokeEvent, previewId: unknown) =>
-    str(previewId)
-      ? await railPreviewStatusRefreshed(previewId)
-      : ({ ok: false, reason: "invalid arguments" } satisfies RailPreviewStatus),
+  electronRef.ipcMain.handle("rail-preview-status", (_e: IpcMainInvokeEvent, previewId: unknown) =>
+    str(previewId) ? railPreviewStatus(previewId) : ({ ok: false, reason: "invalid arguments" } satisfies RailPreviewStatus),
   )
 }
 

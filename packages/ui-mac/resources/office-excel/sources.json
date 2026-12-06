@@ -6,7 +6,8 @@
     "Selected operation/schema and static dependency closure; no MCP/HTTP/CSV/VBA entrypoints",
     "Removed non-format file/cell/text/pivot-field quotas rather than increasing caps",
     "Current-edit formula results and save hook supplied by OfficeExcel; source-hash guard before atomic save",
-    "Resolve relationship prefixes from local sheet xmlns declarations in package/scan.py"
+    "Resolve relationship prefixes from local sheet xmlns declarations in package/scan.py",
+    "Edited in place after vendoring (#1952): rebuilt pivot caches keep slicer and field selections by value per cache group (slicer_pivot.rebuild_cache_group), and sorting re-applies stored filter criteria (filter_criteria.stored_filter)"
   ],
   "files": [
     {
@@ -417,7 +418,7 @@
     {
       "path": "excel_mcp/operations/filter_criteria.py",
       "sourceSha256": "8863c30e383b657f7cc6498562c3f69d551703648c9333c55efca3d3f6aed925",
-      "sha256": "b216667778ec42f9c58a0c2f180819ffcb29d57dc11f99d4255799efe4ab52ea"
+      "sha256": "65733fe221f38d45a6347faecd72a58906ea58fc3b441c1c23c52862e1bce295"
     },
     {
       "path": "excel_mcp/operations/filters.py",
@@ -437,17 +438,17 @@
     {
       "path": "excel_mcp/operations/pivot.py",
       "sourceSha256": "7df54e68551ef95e2e9885b172289f2f1528353f49809c8aee27038dde41869a",
-      "sha256": "8a2ff73cc9ec76c6e21dab078c1843944bfa7df3248ca333391fd0a6c78929f6"
+      "sha256": "12f289aa1a2176e0b86052d4aae1b7fdbddadd30f3d170896dccc8bcc2ff968a"
     },
     {
       "path": "excel_mcp/operations/pivot_axis.py",
       "sourceSha256": "9d58fae0fba17b737e8b7299be88aff34e89084f52b4e0ca01014bfe4b331261",
-      "sha256": "32880df680c023b98793553e0279e556dc2a2fc0d2dcda2de1be15c8d501571c"
+      "sha256": "829aa727b073e95f40d4bfbbe82d8903e757a434909da1a7e4cb82c6752808ef"
     },
     {
       "path": "excel_mcp/operations/pivot_cache.py",
       "sourceSha256": "377c3ff882d825a0ea65a132e1afe5ebc4d6e724b711320b115b8967f5d1082e",
-      "sha256": "d40680030e453c68ba4cabfc6611fb3c3c21e67695776c56172786e07fd8d4f4"
+      "sha256": "2f3ea416cbcf05d9f5e026e5b801e996f7aff7843249aaecb2fe7877471eaaee"
     },
     {
       "path": "excel_mcp/operations/pivot_calc.py",
@@ -462,7 +463,7 @@
     {
       "path": "excel_mcp/operations/pivot_fields.py",
       "sourceSha256": "1f5ee613bb7dec8fcd769a31dfa6132853afcc187306c19aa4a6f23787838aeb",
-      "sha256": "4d8a90af1b5b2e94abaff03d75311c6a6f37ccf27556600ce2c5bc27880cb512"
+      "sha256": "3aac8b5430eee5416d18eeefbc203771c8872be9bd578ef9a2f645a44bb03099"
     },
     {
       "path": "excel_mcp/operations/pivot_groups.py",
@@ -477,12 +478,12 @@
     {
       "path": "excel_mcp/operations/pivot_options.py",
       "sourceSha256": "f6a2dac1aecd522403d7a821a79a5d497bad3661dec5e12f7f152acc5a56e81b",
-      "sha256": "4ad54e6cdf5a690eef280c01c31b8730ce320e85764fc3b52cb6725c7c5be996"
+      "sha256": "54256e0049cbe07a637a3b4e3362f8ba88677ca9867539af0fba16df796ce7b9"
     },
     {
       "path": "excel_mcp/operations/pivot_rebuild.py",
       "sourceSha256": "004089a66f67ffbb796d3d7df10eedab04c6fcd7d6baa428e648ac4826f0ad0f",
-      "sha256": "ffc7ea3f3c94f1d6dcbdb9d78cde6c35035d141116fca4f2d82fde29b681c1ba"
+      "sha256": "0d193a95a4edffe6e0d6442cd43abd1a9f74db0d46e2a1cee0ccfdc85b3b2b01"
     },
     {
       "path": "excel_mcp/operations/pivot_records.py",
@@ -532,7 +533,7 @@
     {
       "path": "excel_mcp/operations/slicer_pivot.py",
       "sourceSha256": "5623977b342bf636f26b3e827818032b5ab7b523a4674fcb63c346d1e66ac93f",
-      "sha256": "3f8491117ed0e511a6679b6ba1529dadabba459b700708dbf22fce6fb9f6a14e"
+      "sha256": "d97d8ebc1a9d0d5c6da21734d4c2e7c4792d8c198fbe6f49fbee44f7f9b0e9fe"
     },
     {
       "path": "excel_mcp/operations/slicer_place.py",
@@ -547,7 +548,7 @@
     {
       "path": "excel_mcp/operations/slicer_xml.py",
       "sourceSha256": "d3aed785e85a441a1ece6b775e6d4814aafdca5f052d1d299724603ea4738d1c",
-      "sha256": "0925e771ec49d71bb0778747e3f680ba045cc9f2eff82a798d3bed9807511911"
+      "sha256": "352ef273d38df098e25f2175b9ca3b258a75c6a81337609606655622c660a04b"
     },
     {
       "path": "excel_mcp/operations/slicers.py",
@@ -557,7 +558,7 @@
     {
       "path": "excel_mcp/operations/sorting.py",
       "sourceSha256": "7ef2d77c18a27db5fcc323afc700912585108ccce32bde7610f04110ec241f64",
-      "sha256": "2b57616b630bfd2c9714a856584b93bcce73aa0947b6bc97a9b0cfcb305386ca"
+      "sha256": "fd3e7283195818127fb235500dc01aaab4c7ddb8ba67d5ce9036759d6f18b9f5"
     },
     {
       "path": "excel_mcp/operations/sparkline_style.py",

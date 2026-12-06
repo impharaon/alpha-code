@@ -674,6 +674,8 @@
 
 /* 真内容画在 main 的 WebContentsView 上;这里只是 bounds 容器(证据形态见设计 §4)。 */
 .a-fv-isoregion {
+  display: flex;
+  flex-direction: column;
   flex: 1;
   min-height: 0;
   background: var(--a-bg-subtle);

@@ -38,7 +38,8 @@ import type { RailPreviewKind } from "../../../shared/file-viewer"
 import { RichMarkdown } from "../timeline"
 import { createArtifactDelivery, windowDeliveryApi, type DeliveryPhase } from "./artifact-delivery"
 import { mediaKindOf } from "./media"
-import { NativeSlot, boundsOf } from "./native-slot"
+import { NativeDocument, type NativeDocumentIO } from "./native-document"
+import { NativeSlot } from "./native-slot"
 import { objectUrlOf, readArtifactBytes, readWorkspaceBytes, sanitizeSvg, workspaceReadApi, type BytesResult } from "./preview-io"
 import { sourceKey, sourceTitle, type PreviewSource } from "./preview-history"
 import type { PreviewStore } from "./preview-store"
@@ -284,43 +285,20 @@ function DiskArtifactBody(props: { source: Source<"RunArtifact">; info: Extract<
 /** 网页 / PDF / Office:main 复核为 verified 才建原生视图;网页另可在独立隔离窗口打开。 */
 function ArtifactRailPreview(props: { source: Source<"RunArtifact">; kind: RailPreviewKind }) {
   const { directory } = props.source.workspace
-  const [slot, setSlot] = createSignal<HTMLElement>()
-  const [previewId, setPreviewId] = createSignal<string>()
+  const identity = { directory, runId: props.source.runId, artifactId: props.source.artifactId }
+  const target = { kind: "artifact" as const, ...identity }
   const [failure, setFailure] = createSignal<string>()
   const [officeFailure, setOfficeFailure] = createSignal<string>()
-  createEffect(() => {
-    const element = slot()
-    if (!element) return
-    let live = true
-    let opened: string | undefined
-    void window.api.railPreview.openArtifact(directory, props.source.runId, props.source.artifactId, props.kind, boundsOf(element)).then((result) => {
-      if (!live) {
-        if (result.ok) void window.api.railPreview.close(result.previewId)
-        return
-      }
-      if (!result.ok) return setFailure("reason" in result ? result.reason : `无法在预览中打开(${result.code})`)
-      opened = result.previewId
-      setPreviewId(result.previewId)
-      if (props.kind.startsWith("office-")) watchOffice(result.previewId)
-    })
-    const stop = window.api.railPreview.onClosed((event) => {
-      if (event.previewId === opened && event.reason === "crashed") setFailure("预览进程意外退出")
-    })
-    onCleanup(() => {
-      live = false
-      stop()
-      if (opened) void window.api.railPreview.close(opened)
-    })
-  })
-  const watchOffice = (id: string) => {
-    const poll = async (attempt: number) => {
-      if (previewId() !== id) return
-      const status = await window.api.railPreview.status(id)
-      if (!status.ok || !status.office) return
-      if (status.office.status === "failed") return setOfficeFailure(status.office.detail)
-      if (status.office.status === "pending" && attempt < 40) setTimeout(() => void poll(attempt + 1), 250)
-    }
-    void poll(0)
+  const io: NativeDocumentIO = {
+    open: (bounds) => window.api.railPreview.openArtifact(directory, identity.runId, identity.artifactId, props.kind, bounds),
+    close: (id) => void window.api.railPreview.close(id),
+    status: (id) => window.api.railPreview.status(id),
+    onStatusChanged: (cb) => window.api.railPreview.onStatusChanged(cb),
+    onClosed: (cb) => window.api.railPreview.onClosed(cb),
+    highFidelity: {
+      plan: () => window.api.railPreview.plan(target),
+      open: (bounds) => window.api.railPreview.openHighFidelity(target, bounds),
+    },
   }
   return (
     <div class="pv-rail">
@@ -345,7 +323,19 @@ function ArtifactRailPreview(props: { source: Source<"RunArtifact">; kind: RailP
           </Button>
         </div>
       </Show>
-      <NativeSlot host="railPreview" targetId={previewId} label="文件预览" onElement={setSlot} />
+      <Show when={!failure()}>
+        <NativeDocument
+          io={io}
+          kind={props.kind}
+          label="文件预览"
+          onRefused={(result) => setFailure(result.reason ?? `无法在预览中打开(${result.code})`)}
+          onCrashed={() => setFailure("预览进程意外退出")}
+          onOfficeFailed={setOfficeFailure}
+          onOfficeRecovered={() => setOfficeFailure(undefined)}
+          quickLook={() => void window.api.runArtifacts.quickLook(identity)}
+          openWith={() => void window.api.runArtifacts.openExternal(identity.directory, identity.runId, identity.artifactId)}
+        />
+      </Show>
     </div>
   )
 }

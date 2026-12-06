@@ -27,8 +27,8 @@ import { parseJsonModel } from "../../artifact-workbench/renderers/json-model"
 import { parseMarkdownModel } from "../../artifact-workbench/renderers/markdown-model"
 import { extensionOf } from "../../artifact-workbench/renderers/registry"
 import { HTML_PREVIEW_MAX_BLOCKED_ENTRIES } from "../../../../shared/html-preview"
-import type { RailPreviewBounds } from "../../../../shared/file-viewer"
-import type { NativeViewClaim } from "../../../stores/native-view"
+import { officeSubtypeOfKind, type FileViewerRefusal } from "../../../../shared/file-viewer"
+import { NativeDocument, type NativeDocumentIO } from "../../../features/preview/native-document"
 import type { FileViewerOverlayIO } from "./file-viewer-io"
 import type { FileViewerState, ViewerFilePhase } from "./file-viewer-state"
 
@@ -365,7 +365,7 @@ function OfficeContent(props: {
 }
 
 /**
- * 叠放内容区:effect 独占 open/close;bounds 由 ResizeObserver + window resize 跟随。
+ * 叠放内容区:打开、状态推送、认领与关闭由 NativeDocument 独占(#1936:不轮询;装载就绪才认领位置)。
  * DOM 里只有这个占位容器 —— 真内容画在 main 的 WebContentsView 上。
  */
 function OverlayRegion(props: {
@@ -376,72 +376,19 @@ function OverlayRegion(props: {
   /** 仅 office 载体使用:宿主页报渲染失败时的回调。 */
   onLayoutFailed?: (reason: string) => void
 }) {
-  let region: HTMLDivElement | undefined
   const [blocked, setBlocked] = createSignal<number>(0)
-
-  const boundsOf = (): RailPreviewBounds => {
-    const rect = region!.getBoundingClientRect()
-    return { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
-  }
-
-  createEffect(() => {
-    if (!props.active()) return
-    const path = props.state.current()?.path
-    if (!path || !region) return
-    let previewId: string | undefined
-    let slot: NativeViewClaim | undefined
-    let disposed = false
-
-    void props.overlayIO.open(path, props.phase.overlay, boundsOf()).then((result) => {
-      if (disposed) {
-        if (result.ok) props.overlayIO.close(result.previewId)
-        return
-      }
-      if (!result.ok) {
-        // 载体守卫拒绝 → 与读取路径同一套四态映射(main 已 fail-closed)。
-        props.state.applyRefusal(result.code)
-        return
-      }
-      previewId = result.previewId
-      // 叠放层活在原生层级上,DOM 的 z-index/inert 对它无效:强模态、切模块时的让位由窗口级放置源
-      // (stores/native-view)统一并入,这里只认领位置并跟随占位矩形。
-      slot = props.overlayIO.claim(previewId, boundsOf())
-    })
-
-    const push = () => {
-      slot?.update(boundsOf())
-    }
-    const observer = new ResizeObserver(push)
-    observer.observe(region)
-    window.addEventListener("resize", push)
-
-    const poll = setInterval(() => {
-      if (!previewId) return
-      void props.overlayIO.status(previewId).then((status) => {
-        if (disposed || !status.ok) return
-        setBlocked(status.blockedPaths.length)
-        // #1229:版式宿主页在另一个进程里,它画没画出来只能经 main 转告。
-        // 报「失败」就换回文字提取那块画布 —— 不让用户对着空白等下去。
-        if (status.office?.status === "failed") props.onLayoutFailed?.(status.office.detail || status.office.code)
-      })
-    }, 1500)
-
-    const offClosed = props.overlayIO.onClosed((event) => {
-      if (disposed || !previewId || event.previewId !== previewId) return
-      if (event.reason === "crashed") props.state.applyRefusal("read-failed")
-    })
-
-    onCleanup(() => {
-      disposed = true
-      clearInterval(poll)
-      offClosed()
-      observer.disconnect()
-      window.removeEventListener("resize", push)
-      slot?.release()
-      slot = undefined
-      if (previewId) props.overlayIO.close(previewId)
-      previewId = undefined
-    })
+  const ioFor = (path: string): NativeDocumentIO => ({
+    open: (bounds) => props.overlayIO.open(path, props.phase.overlay, bounds),
+    close: (previewId) => props.overlayIO.close(previewId),
+    status: (previewId) => props.overlayIO.status(previewId),
+    onStatusChanged: (cb) => props.overlayIO.onStatusChanged(cb),
+    onClosed: (cb) => props.overlayIO.onClosed(cb),
+    // 叠放层活在原生层级上,DOM 的 z-index/inert 对它无效:强模态、切模块时的让位由窗口级放置源统一并入。
+    claim: (_host, previewId, bounds) => props.overlayIO.claim(previewId, bounds),
+    highFidelity: {
+      plan: () => props.overlayIO.plan(path),
+      open: (bounds) => props.overlayIO.openHighFidelity(path, bounds),
+    },
   })
 
   const blockedLabel = () =>
@@ -458,7 +405,25 @@ function OverlayRegion(props: {
           <Show when={blocked() > 0}> · {blockedLabel()}</Show>
         </div>
       </Show>
-      <div class="a-fv-isoregion" ref={region} data-codepuppy-fv-overlay-region aria-label={t("codepuppy.fileViewer.overlayRegion")} />
+      <div class="a-fv-isoregion" data-codepuppy-fv-overlay-region aria-label={t("codepuppy.fileViewer.overlayRegion")}>
+        <Show when={props.active() ? props.state.current()?.path : undefined} keyed>
+          {(path) => (
+            <NativeDocument
+              io={ioFor(path)}
+              kind={props.phase.overlay}
+              label={t("codepuppy.fileViewer.overlayRegion")}
+              // 载体守卫拒绝 → 与读取路径同一套四态映射(main 已 fail-closed)。
+              onRefused={(result) => props.state.applyRefusal(result.code as FileViewerRefusal)}
+              onCrashed={() => props.state.applyRefusal("read-failed")}
+              // #1229:版式宿主页报「失败」就换回文字提取那块画布 —— 不让用户对着空白等下去。
+              onOfficeFailed={(detail) => props.onLayoutFailed?.(detail)}
+              onBlocked={setBlocked}
+              // 工作区文件没有快速查看通道;缺项时给「用其他应用打开」。
+              openWith={officeSubtypeOfKind(props.phase.overlay) ? () => props.state.openExternal() : undefined}
+            />
+          )}
+        </Show>
+      </div>
     </div>
   )
 }

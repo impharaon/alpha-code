@@ -12,7 +12,12 @@
 
 import { createSignal } from "solid-js"
 import type { TimelineMediaSource } from "../../session-timeline/timeline-model"
-import { detectOoxmlContainer, OOXML_LIMITS, type OoxmlSubtype } from "../../artifact-workbench/renderers/ooxml"
+import {
+  detectOoxmlContainer,
+  OOXML_LIMITS,
+  type OoxmlDetection,
+  type OoxmlSubtype,
+} from "../../artifact-workbench/renderers/ooxml"
 import {
   presentOfficeStructure,
   type OfficeStructurePresentation,
@@ -110,6 +115,11 @@ export function createFileViewerState(io: FileViewerIO) {
   const [filePhase, setFilePhase] = createSignal<ViewerFilePhase>()
 
   let epoch = 0
+  /**
+   * 当前 office 文件过了结构闸的检测结果(#1964 R25):版式画布打开时不立刻算文字提取 ——
+   * 大演示文稿多做一遍没用到的提取。只有退回文字视图时才用它算一次。
+   */
+  let officeDetection: OoxmlDetection | undefined
   let activeReadId: string | undefined
 
   const abortRead = () => {
@@ -152,6 +162,7 @@ export function createFileViewerState(io: FileViewerIO) {
   const load = async (entry: ViewerEntry, opts: { excerpt: boolean }) => {
     abortRead()
     const mine = epoch
+    officeDetection = undefined
     setFilePhase({ phase: "loading", bytesRead: 0 })
 
     if (entry.plan.kind === "overlay") {
@@ -212,12 +223,14 @@ export function createFileViewerState(io: FileViewerIO) {
         status: "checking" as const,
         quickLook: false as const,
       }
+      officeDetection = structure.status === "pass" ? detection : undefined
       done({
         phase: "office",
         subtype: detection.status === "detected" ? detection.subtype : null,
         claimedSubtype: entry.plan.claimedSubtype,
         structure,
-        content: structure.status === "pass" ? officeViewerContentOf(detection) : undefined,
+        // 过了结构闸 ⇒ 先走版式画布,提取内容按需(demoteOfficeToText);没过闸的不提取。
+        content: undefined,
         totalBytes,
         // 只有过了结构闸的容器才配拿到版式画布 —— 畸形/加密/超限的一律不进渲染库。
         carrier: structure.status === "pass" ? "layout" : "text",
@@ -279,6 +292,7 @@ export function createFileViewerState(io: FileViewerIO) {
   /** 返回树(取消按钮与返回箭头共用):停读、清状态。 */
   const close = () => {
     abortRead()
+    officeDetection = undefined
     setCurrent(undefined)
     setFilePhase(undefined)
   }
@@ -312,7 +326,8 @@ export function createFileViewerState(io: FileViewerIO) {
   const demoteOfficeToText = (reason: string) => {
     const phase = filePhase()
     if (phase?.phase !== "office" || phase.carrier === "text") return
-    setFilePhase({ ...phase, carrier: "text", layoutFailure: reason.slice(0, 200) })
+    const content = phase.content ?? (officeDetection ? officeViewerContentOf(officeDetection) : undefined)
+    setFilePhase({ ...phase, carrier: "text", content, layoutFailure: reason.slice(0, 200) })
   }
 
   const loadExcerpt = () => {

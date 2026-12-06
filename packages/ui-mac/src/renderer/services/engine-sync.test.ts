@@ -42,6 +42,10 @@ function fakeEngine() {
     gate: undefined as Promise<void> | undefined,
     /** 探活失败(引擎忙或死,`/api/info` 回 503)。 */
     infoDown: false,
+    /** 事件流订不上(`/api/event` 回 503)。 */
+    eventDown: false,
+    /** 下一次 GET `path` 等到 `release` 才答,答的是 `data`;它不理会请求的中止 —— 迟到的应答照样送达(一次性)。 */
+    hold: undefined as { path: string; release: Promise<void>; data: unknown } | undefined,
     onReply: (_requestID: string) => {},
   }
   const push = (event: Record<string, unknown>) => {
@@ -51,6 +55,7 @@ function fakeEngine() {
   const empty = () => new Response(null, { status: 204 })
   const routes: Array<[string, RegExp, (call: Call, match: RegExpMatchArray) => Response | Promise<Response>]> = [
     ["GET", /^\/api\/event$/, (call) => {
+      if (state.eventDown) return json({ message: "down" }, 503)
       let own: ReadableStreamDefaultController<Uint8Array>
       const body = new ReadableStream<Uint8Array>({
         start(controller) {
@@ -110,6 +115,12 @@ function fakeEngine() {
     const method = init?.method ?? "GET"
     const call: Call = { method, path: url.pathname, query: url.searchParams, headers: new Headers(init?.headers), body: init?.body ? JSON.parse(String(init.body)) : undefined, signal: init?.signal }
     calls.push(call)
+    const hold = state.hold
+    if (hold && method === "GET" && url.pathname === hold.path) {
+      state.hold = undefined
+      await hold.release
+      return json({ data: hold.data })
+    }
     for (const [verb, pattern, handle] of routes) {
       const match = url.pathname.match(pattern)
       if (verb === method && match) return handle(call, match)
@@ -478,6 +489,25 @@ describe("engine connection liveness: probe plus stream activity (#1918 #1920)",
     await waitFor(() => live.engine.subscriptions() === 2, "the stalled stream was resubscribed")
   })
 
+  // DESIGN-v033-core-reliability §4.1(#1919 R1):探活发现引擎回来了而事件流还在退避里等 ⇒ 立刻重订,不让它把退避睡完。
+  test("a probe that finds the engine ready again wakes an event stream still waiting to retry", async () => {
+    const live = liveServer()
+    live.engine.state.eventDown = true
+    live.engine.state.infoDown = true
+    live.sync.start()
+    await waitFor(() => live.engine.subscriptions() === 1, "the first subscription was refused")
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(live.sync.global.connected).toBe(false)
+    live.engine.state.eventDown = false
+    live.engine.state.infoDown = false
+    const probed = Date.now()
+    await live.server.checkHealth()
+    expect(live.server.connection().phase).toBe("ready")
+    await waitFor(() => live.engine.subscriptions() === 2 && live.sync.global.connected, "the waiting stream was woken")
+    expect(Date.now() - probed).toBeLessThan(600)
+    live.sync.dispose()
+  })
+
   test("the stall window is two server heartbeats plus the probe timeout, and the heartbeat is the server's own", async () => {
     const source = await Bun.file(new URL("../../../../server/src/handlers/event.ts", import.meta.url)).text()
     expect(source).toContain(`Stream.tick("${SERVER_HEARTBEAT_MS / 1_000} seconds")`)
@@ -526,6 +556,49 @@ describe("engine sync reconnect (#1918)", () => {
     } finally {
       seen.stop()
     }
+  })
+
+  // DESIGN-v033-core-reliability §4.1(#1919 R1):投影一帧时的 HTTP 读带着这条流的中止信号;中止后它既不拖住重订,迟到的应答也写不回 store。
+  test("a projection stuck on an HTTP read does not hold the stream: reconnect() aborts the read, resubscribes, and the late answer writes nothing back", async () => {
+    const { engine, sync, state, seen, event } = await connected()
+    await waitFor(() => state.session.length === 1, "bootstrap")
+    const release = Promise.withResolvers<void>()
+    engine.state.hold = { path: `/api/session/${S}`, release: release.promise, data: { ...sessionInfo(), title: "stale" } }
+    const before = engine.calls.length
+    event("session.renamed", {})
+    await waitFor(() => engine.calls.slice(before).some((call) => call.path === `/api/session/${S}`), "the projection is reading the session")
+    const held = engine.calls.slice(before).find((call) => call.path === `/api/session/${S}`)!
+    const started = Date.now()
+    sync.reconnect("stream-stall")
+    await waitFor(() => engine.subscriptions() === 2 && sync.global.connected, "resubscribed past the stuck projection")
+    expect(Date.now() - started).toBeLessThan(800)
+    expect(held.signal?.aborted).toBe(true)
+    release.resolve()
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(seen.some(({ event }) => event.type === "session.updated" && (event.properties as { info: { title: string } }).info.title === "stale")).toBe(false)
+    expect(state.session.map((item) => item.title)).toEqual(["t"])
+    sync.dispose()
+  })
+
+  test("reconnect() during the retry delay subscribes at once and leaves no stale fast path behind", async () => {
+    const { engine, sync } = await connected()
+    engine.state.eventDown = true
+    engine.drop()
+    // 掉线后 1 秒那次重订被拒 ⇒ 循环进入 2 秒的退避。
+    await waitFor(() => engine.subscriptions() === 2, "the first retry was refused")
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    engine.state.eventDown = false
+    const woken = Date.now()
+    sync.reconnect("probe-failures")
+    await waitFor(() => engine.subscriptions() === 3 && sync.global.connected, "the sleeping retry was woken")
+    expect(Date.now() - woken).toBeLessThan(800)
+    // 唤醒用掉了这次重订请求:接下来的掉线照常从 1 秒退避,不立刻重订。
+    engine.state.eventDown = true
+    engine.drop()
+    await new Promise((resolve) => setTimeout(resolve, 400))
+    expect(engine.subscriptions()).toBe(3)
+    await waitFor(() => engine.subscriptions() === 4, "the retry after one second")
+    sync.dispose()
   })
 })
 

@@ -10,10 +10,13 @@ import { SessionNetworkEgressCards } from "../network-egress-card"
 // - live status / 斜杠命令捕获经 ComposerSessionDockApi 注入 composer(上下文圆环由 composer 自己挂 ContextMeter);
 // - 一切异步结果绑定 serverKey+directory+sessionID(C1 live context 原语,I8)。
 
-import type { McpElicitationReply, McpElicitationRequest, Todo } from "../../../shared/engine-types"
+import type { FormRequest, McpElicitationReply, McpElicitationRequest, PermissionRequest, QuestionRequest, Todo } from "../../../shared/engine-types"
 import { useNavigate } from "@solidjs/router"
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js"
 import { useServerSync } from "../../stores/engine-sync"
+import { createPendingRequests, type PendingRequestRef } from "../../stores/pending-requests"
+import { shellMode } from "../../shell/mode"
+import { cancelForm, replyForm } from "../../services/engine-approvals"
 import { sessionDraftStash } from "../../stores/session-drafts"
 import { replyElicitation as sendElicitationReply } from "../../services/engine-mcp-signin"
 import { hrefFor } from "../../../shared/route-manifest"
@@ -25,7 +28,6 @@ import { SessionComposerMount, type SessionComposerEditRequest } from "./session
 import {
   childParentHref,
   childSessionFacts,
-  headPendingElicitation,
   headPendingQuestion,
   revertDockFacts,
   sdkResultFailed,
@@ -68,12 +70,43 @@ export function SessionComposerDock(props: {
     return bound ? sync.directory(bound.directory).state : undefined
   }
 
-  /* ── 审批挂起提示:审批呈现与决定提交都不在 dock(owner 裁决 2026-07-25,统一走审批面);
-        这里只读同一份同步 store 里本会话待审的请求,给输入框的挂起提示供事实。fail-closed:目录还没引导好 = 无挂起。 */
-  const pendingApprovals = createMemo(() => {
+  /* ── §4.1:本会话及其子助手(整棵子树)上的待答请求。投影不持有请求,请求仍在目录 store;
+        停靠区绑定会话时登记子树,引导(含重连后的重新引导)会把子树一起读回。 */
+  const pending = createPendingRequests(sync)
+  createEffect(
+    on(
+      () => {
+        const bound = identity()
+        return bound ? `${bound.directory}\u0000${bound.sessionID}` : undefined
+      },
+      () => {
+        const bound = identity()
+        if (bound) onCleanup(sync.trackTree(bound.directory, bound.sessionID))
+      },
+    ),
+  )
+  const treeRefs = createMemo((): readonly PendingRequestRef[] => {
     const bound = identity()
+    return bound ? pending.forTree(bound.sessionID) : []
+  })
+  function pick<T extends { id: string }>(kind: PendingRequestRef["kind"], bucket: (sessionID: string) => readonly T[] | undefined): T[] {
+    return treeRefs()
+      .filter((ref) => ref.kind === kind)
+      .flatMap((ref) => bucket(ref.sessionID)?.find((request) => request.id === ref.requestID) ?? [])
+  }
+  /** 子会话发起的请求在卡头标出来源(子会话 + 标题);本会话与 "global" 不标。 */
+  const sourceOf = (sessionID: string) => {
+    const bound = identity()
+    if (!bound || sessionID === bound.sessionID || sessionID === "global") return undefined
+    const title = state()?.session.find((session) => session.id === sessionID)?.title
+    return title ? `${t("codepuppy.session.childTitle")} · ${title}` : t("codepuppy.session.childTitle")
+  }
+
+  /* ── 审批挂起提示:审批呈现与决定提交都不在 dock(owner 裁决 2026-07-25,统一走审批面);
+        这里只读同一份同步 store 里本会话(含子助手)待审的请求,给输入框的挂起提示供事实。fail-closed:目录还没引导好 = 无挂起。 */
+  const pendingApprovals = createMemo((): PermissionRequest[] => {
     const current = state()
-    return bound && current?.status === "ready" ? (current.permission[bound.sessionID] ?? []) : []
+    return current?.status === "ready" ? pick("permission", (sessionID) => current.permission[sessionID]) : []
   })
   const approvalPending = createMemo(() => pendingApprovals().length > 0)
 
@@ -83,22 +116,47 @@ export function SessionComposerDock(props: {
     return bound ? (state()?.todo[bound.sessionID] ?? []) : []
   })
   const question = createMemo(() => {
-    const bound = identity()
-    return bound ? headPendingQuestion(state()?.question[bound.sessionID]) : undefined
-  })
-  /* ── I-01:MCP 服务端要用户输入。本会话的先答,再答不归会话的(sessionID = "global");身份切换即换一份(I8)。 */
-  const elicitations = createMemo((): readonly McpElicitationRequest[] => {
-    const bound = identity()
     const current = state()
-    return bound && current ? [...(current.elicitation[bound.sessionID] ?? []), ...(current.elicitation["global"] ?? [])] : []
+    return current ? headPendingQuestion(pick<QuestionRequest>("question", (sessionID) => current.question[sessionID])) : undefined
+  })
+  /* ── I-01:MCP 服务端要用户输入。本会话(含子助手)的先答,再答不归会话的(sessionID = "global");身份切换即换一份(I8)。 */
+  const elicitations = createMemo((): readonly McpElicitationRequest[] => {
+    const current = state()
+    if (!current) return []
+    const all = pick<McpElicitationRequest>("elicitation", (sessionID) => current.elicitation[sessionID])
+    return [...all.filter((request) => request.sessionID !== "global"), ...all.filter((request) => request.sessionID === "global")]
   })
   const elicitation = createMemo(() => {
     const bound = identity()
-    return bound && !question() ? headPendingElicitation(elicitations(), bound.sessionID) : undefined
+    // 子树里的先答(按出现先后),再答 "global";与 headPendingElicitation 同一取舍,只是「本会话」扩成整棵子树。
+    return bound && !question() ? elicitations()[0] : undefined
   })
+  /* ── §4.1 通用表单(两个转换器都不认的引擎表单):与连接器提问同一档,一次答一条。 */
+  const form = createMemo((): FormRequest | undefined => {
+    const current = state()
+    if (!current || question() || elicitation()) return undefined
+    const all = pick<FormRequest>("form", (sessionID) => current.form[sessionID])
+    return all.find((request) => request.sessionID !== "global") ?? all[0]
+  })
+  /** 提交前校验:请求必须来自本会话、它的子助手或 "global"(§4.1);身份已切换的提交直接拒绝。 */
+  const boundFor = (request: { sessionID: string }) => {
+    const bound = identity()
+    if (!bound || !props.live.accepts(bound)) throw new Error("form reply failed: not connected")
+    if (request.sessionID !== "global" && !pending.within(bound.sessionID, request.sessionID)) throw new Error("form reply failed: request is outside this session")
+    return bound
+  }
+  const answerForm = async (request: FormRequest, answer: Record<string, string | number | boolean | string[]>) => {
+    const bound = boundFor(request)
+    await replyForm(sync.client.api, request, answer, bound.directory)
+  }
+  const dismissForm = async (request: FormRequest) => {
+    const bound = boundFor(request)
+    await cancelForm(sync.client.api, request, bound.directory).catch((error) => console.warn("[session] form cancel failed", request.id, error))
+  }
   const replyElicitation = (request: McpElicitationRequest) => async (reply: McpElicitationReply) => {
     const bound = identity()
     if (!bound || !props.live.accepts(bound)) throw new Error("elicitation reply failed: not connected")
+    if (request.sessionID !== "global" && !pending.within(bound.sessionID, request.sessionID)) throw new Error("elicitation reply failed: request is outside this session")
     await sendElicitationReply(sync.client.api, request, reply, bound.directory)
   }
 
@@ -177,7 +235,7 @@ export function SessionComposerDock(props: {
     props.publishTurnWait?.(turnWaitOf({
       approvalPending: approvalPending(),
       approvalSource: pendingApprovals()[0]?.tool && { type: "tool" as const, ...pendingApprovals()[0]!.tool! },
-      questionPending: question() !== undefined || elicitation() !== undefined,
+      questionPending: question() !== undefined || elicitation() !== undefined || form() !== undefined,
     })),
   )
   onCleanup(() => props.publishTurnWait?.(undefined))
@@ -227,7 +285,11 @@ export function SessionComposerDock(props: {
 
   return (
     <div class="a-swk-dock" data-codepuppy-session-dock>
-      <SessionNetworkEgressCards identity={identity} />
+      <SessionNetworkEgressCards
+        identity={identity}
+        visible={() => shellMode() === "chat"}
+        descendants={(sessionID) => pending.descendants(sessionID)}
+      />
       <Show when={question()} keyed>
         {(request) => (
           <SessionQuestionCard
@@ -235,6 +297,8 @@ export function SessionComposerDock(props: {
             identity={identity}
             accepts={props.live.accepts}
             client={() => sync.client}
+            within={pending.within}
+            source={sourceOf(request.sessionID)}
           />
         )}
       </Show>
@@ -242,6 +306,10 @@ export function SessionComposerDock(props: {
         subagents={subagents()}
         elicitations={elicitation() ? [elicitation()!] : []}
         onElicitationReply={(request, reply) => replyElicitation(request)(reply)}
+        forms={form() ? [form()!] : []}
+        onFormReply={answerForm}
+        onFormCancel={dismissForm}
+        sourceOf={sourceOf}
         queued={queued()}
         onQueuedInsertNow={(id) => queuedAction((queue) => queue.insertNow(id))}
         onQueuedEdit={props.requestEdit ? (id) => queuedAction(async (queue) => {

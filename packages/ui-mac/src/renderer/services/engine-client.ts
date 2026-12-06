@@ -293,11 +293,11 @@ export function createEngineClient(conn: Conn.Any, options: EngineClientOptions 
   }
 
   const session = {
-    async list(input: { directory?: string; roots?: boolean; search?: string; scope?: "project" } = {}): Promise<Session[]> {
+    async list(input: { directory?: string; roots?: boolean; parentID?: string; search?: string; scope?: "project" } = {}): Promise<Session[]> {
       const project = input.scope === "project" && input.directory ? (await api.location.get(at(input.directory))).project.id : undefined
       const sessions = await allSessions({
         ...(project ? { project } : input.directory ? { directory: input.directory } : {}),
-        ...(input.roots ? { parentID: null } : {}),
+        ...(input.roots ? { parentID: null } : input.parentID ? { parentID: input.parentID as never } : {}),
         ...(input.search ? { search: input.search } : {}),
       })
       return sessions.map(toSession)

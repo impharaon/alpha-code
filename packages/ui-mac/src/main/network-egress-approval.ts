@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto"
-import { activitySession, sessionRefKey, networkActivityKey, type Destination, type EgressPass, type EgressApproval, type EgressChange, type EgressDecisionReceipt, type NetworkActivity, type NetworkEgressApi, type RememberedSite, type SessionRef } from "../shared/network-egress-wire"
+import { activitySession, sessionRefKey, networkActivityKey, type Destination, type EgressPass, type EgressApproval, type EgressChange, type EgressDecisionReceipt, type EgressNoticeDetail, type EgressViewer, type NetworkActivity, type NetworkEgressApi, type RememberedSite, type SessionRef } from "../shared/network-egress-wire"
 import { admitUserEgressGrant, EGRESS_GRANT_PROMPT_TIMEOUT_MS, type EgressGrantOutcome, type EgressPassBasis } from "./network-egress-grants"
 import type { createEgressPassLog } from "./network-egress-passes"
 import { siteContains, siteForHost } from "./network-egress-sites"
@@ -12,8 +12,9 @@ type ApprovalGroup = {
   activities: Map<string, NetworkActivity>
   waiters: Map<string, { deadline: number; finish(outcome: EgressGrantOutcome): void }>
   receipt?: EgressDecisionReceipt
-  // Conversations shown while nobody ran tools (design §4.9). They see the card; notices still go to recipients only.
-  viewers: Map<string, SessionRef>
+  // Whoever was showing while the request waited (window host or a conversation dock; DESIGN-v033-plugins-preview-office §4.2).
+  // They see the card; notices still go to recipients only.
+  viewers: Set<string>
 }
 
 export function createNetworkEgressApproval(deps: {
@@ -41,11 +42,12 @@ export function createNetworkEgressApproval(deps: {
     const target = admitUserEgressGrant(host, port)
     return !!target && (temporary.has(key(target.host, port)) || sites.some((entry) => siteContains(entry.site, target.host)))
   }
-  const notice = (group: ApprovalGroup, state: "waiting" | "denied" | "timed-out" | "unavailable" | "allowed") => {
+  const notice = (group: ApprovalGroup, state: "waiting" | "denied" | "timed-out" | "unavailable" | "allowed", detail?: EgressNoticeDetail) => {
     if (!group.approval.recipients.length) return
     deps.activity.publish({ type: "codepuppy.network.notice", requestID: group.approval.requestID, destination: group.approval.destination, state,
-      sessions: group.approval.recipients, activities: [...group.activities.values()], attribution: "unknown" })
+      sessions: group.approval.recipients, activities: [...group.activities.values()], attribution: "unknown", ...(detail ? { detail } : {}) })
   }
+  const viewerKey = (viewer: EgressViewer) => (viewer.kind === "window" ? "window" : sessionRefKey(viewer.session))
   const collect = (group: ApprovalGroup) => {
     const activities = deps.activity.snapshot().activities
     const recipients = new Map(group.approval.recipients.map((session) => [sessionRefKey(session), session]))
@@ -63,7 +65,8 @@ export function createNetworkEgressApproval(deps: {
     group.receipt = receipt
     group.approval.state = "resolved"
     group.approval.decision = receipt.decision
-    notice(group, receipt.decision === "deny" ? "denied" : "allowed")
+    if (receipt.decision === "deny") notice(group, "denied", "user-denied")
+    else notice(group, "allowed")
     for (const waiter of [...group.waiters.values()]) waiter.finish(receipt.decision === "deny" ? "user-denied" : "granted")
     changed("approvals")
   }
@@ -124,13 +127,17 @@ export function createNetworkEgressApproval(deps: {
       return { ok: true, value: { revision } }
     },
     async listApprovals(input) {
-      if (!deps.available || !await deps.activity.contains(input.session)) return { ok: false, code: "unavailable" }
+      const { viewer } = input
+      // The window host has no conversation, so only a conversation viewer is checked against the engine.
+      if (!deps.available || (viewer.kind === "session" && !await deps.activity.contains(viewer.session))) return { ok: false, code: "unavailable" }
       return linearize(() => {
-        const viewer = sessionRefKey(input.session)
-        // A trusted window listing this session is showing it. A waiting request that no running tool can
-        // receive goes to whoever is showing a conversation now (design §4.9).
-        cards.forEach((group) => { if (!group.receipt && group.waiters.size && !group.approval.recipients.length) group.viewers.set(viewer, input.session) })
-        const visible = [...cards.values()].filter((group) => group.viewers.has(viewer) || group.approval.recipients.some((session) => sessionRefKey(session) === viewer))
+        const key = viewerKey(viewer)
+        const tree = new Set(viewer.kind === "session" ? [viewer.session, ...viewer.tree].map(sessionRefKey) : [])
+        // Attribution is always unknown and recipients are only the sessions that happened to run tools while it
+        // waited, so a waiting request goes to whoever is visibly showing now (window host or the routed dock).
+        cards.forEach((group) => { if (!group.receipt && group.waiters.size) group.viewers.add(key) })
+        // A conversation also sees requests its own tree (itself and its sub-agents) received.
+        const visible = [...cards.values()].filter((group) => group.viewers.has(key) || group.approval.recipients.some((session) => tree.has(sessionRefKey(session))))
         const value = visible.map((group) => structuredClone(group.approval))
         // A settled result is delivered once, then its request identity and receipt can retire.
         visible.forEach((group) => { if (group.receipt) cards.delete(group.approval.requestID) })
@@ -205,7 +212,7 @@ export function createNetworkEgressApproval(deps: {
     pass,
     recordPass(record: EgressPass) { deps.passes?.record(record); changed("settings") },
     denyPass(id: string, destination: Destination, basis: EgressPassBasis) {
-      deps.activity.publish({ type: "codepuppy.network.notice", requestID: id, destination, state: "denied", sessions: basis.sessions.map((entry) => entry.session), activities: deps.activity.snapshot().activities, attribution: "unknown" })
+      deps.activity.publish({ type: "codepuppy.network.notice", requestID: id, destination, state: "denied", sessions: basis.sessions.map((entry) => entry.session), activities: deps.activity.snapshot().activities, attribution: "unknown", detail: "non-public" })
     },
     request(host: string, port: number, signal?: AbortSignal): Promise<EgressGrantOutcome> {
       if (!deps.available || signal?.aborted) return Promise.resolve("approval-unavailable")
@@ -216,7 +223,7 @@ export function createNetworkEgressApproval(deps: {
       const deadline = now() + (deps.timeoutMs ?? EGRESS_GRANT_PROMPT_TIMEOUT_MS)
       const group: ApprovalGroup = pending.get(destinationKey) ?? {
         approval: { requestID: randomUUID(), destination: target, site: siteForHost(target.host), attribution: { kind: "unknown" }, recipients: [], createdAt: new Date(now()).toISOString(), connectionDeadlineAt: new Date(deadline).toISOString(), state: "pending" },
-        generation: deps.activity.snapshot().generation, activities: new Map(), waiters: new Map(), viewers: new Map(),
+        generation: deps.activity.snapshot().generation, activities: new Map(), waiters: new Map(), viewers: new Set(),
       }
       pending.set(destinationKey, group)
       cards.set(group.approval.requestID, group)

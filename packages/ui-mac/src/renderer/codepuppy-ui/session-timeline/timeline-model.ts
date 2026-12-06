@@ -26,7 +26,7 @@ import type {
   ToolPart,
   UserMessage,
 } from "../../../shared/engine-types"
-import { egressPolicyDenialOf } from "../../../shared/egress-denial"
+import { egressPolicyDenialOf, type EgressDenialDetail } from "../../../shared/egress-denial"
 import { isNetFailureLayer, type NetFailureLayer } from "@opencode/schema/codepuppy-net-failure"
 import { cloudOperationOfPart, isCloudFacadeToolPart } from "../cloud-facade-identity"
 import type { CodePuppySessionIdentity } from "../session-workspace/session-workspace-core"
@@ -284,7 +284,7 @@ export type TimelineRow =
       name: string
       message: string
       /** `#1382`:这次失败是**这台电脑上的出网策略**拒的,带上被拒的目的地。缺席 = 普通失败,文案不变。 */
-      egressDenied?: { authority: string }
+      egressDenied?: { authority: string; detail?: EgressDenialDetail }
       /** `#1572`:引擎结算时认出的网络层(`http` 不在此列 —— 那一层沿用原文案)。缺席 = 认不出,文案不变。 */
       netLayer?: NetFailureLayer
       /** `#1572`:模型请求一个 HTTP 应答都没拿到、层又认不出(引擎记 `codepuppyNetCode: "unattributed"`)。 */
@@ -1133,7 +1133,7 @@ export function turnErrorOf(
 ): {
   name: string
   message: string
-  egressDenied?: { authority: string }
+  egressDenied?: { authority: string; detail?: EgressDenialDetail }
   netLayer?: NetFailureLayer
   netUnattributed?: true
   cause?: TurnErrorCause
@@ -1556,7 +1556,7 @@ export function projectTimelineRows(input: TimelineProjectionInput): TimelineRow
       rows.push({
         kind: "turnError",
         key: `turn-error:${userMessage.id}`,
-        rev: `${turnError.name}§${turnError.message}§${turnError.egressDenied?.authority ?? ""}§${turnError.netLayer ?? (turnError.netUnattributed ? "unattributed" : "")}§${turnError.cause ?? ""}§${turnError.statusCode ?? ""}§${turnError.allowance ? `${turnError.allowance.windows.join("+")}|${turnError.allowance.resetAt ?? ""}|${turnError.allowance.resetsInMin ?? ""}` : ""}`,
+        rev: `${turnError.name}§${turnError.message}§${turnError.egressDenied?.authority ?? ""}|${turnError.egressDenied?.detail ?? ""}§${turnError.netLayer ?? (turnError.netUnattributed ? "unattributed" : "")}§${turnError.cause ?? ""}§${turnError.statusCode ?? ""}§${turnError.allowance ? `${turnError.allowance.windows.join("+")}|${turnError.allowance.resetAt ?? ""}|${turnError.allowance.resetsInMin ?? ""}` : ""}`,
         userMessageID: userMessage.id,
         name: turnError.name,
         message: turnError.message,

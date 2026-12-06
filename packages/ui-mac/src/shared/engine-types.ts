@@ -2,7 +2,7 @@
 // (时间线、停靠区、审阅、文件栏、侧栏、定制中心、审批卡)只读这里,不再取冻结 v1 SDK(`@opencode-ai/*`)或
 // `engine-adapter/contract/*`。形状沿用今天消费方读的那份(0.1.26 界面认的字段),只列被读到的;2.x 引擎自己的类型
 // 只按需从 `@opencode/client/promise` 取纯类型。
-import { OpenCode as EngineLibrary, type FileDiffInfo, type McpServer, type OpenCodeClient, type OpenCodeEvent, type PermissionRequest as EnginePermissionRequest, type SessionStructuredError } from "@opencode/client/promise"
+import { OpenCode as EngineLibrary, type FileDiffInfo, type FormInfo, type McpServer, type OpenCodeClient, type OpenCodeEvent, type PermissionRequest as EnginePermissionRequest, type SessionStructuredError } from "@opencode/client/promise"
 
 // ── 原生引擎客户端 ─────────────────────────────────────────────────────────────────────────────
 // 引擎客户端库的标识符只在这里出现一次:renderer/ 的品牌门禁(i18n/locale-regression.test.ts)按大写产品名扫源码,
@@ -272,6 +272,12 @@ export type McpElicitationRequest = {
 }
 export type ElicitationValue = string | number | boolean | readonly string[]
 export type McpElicitationSettled = { readonly sessionID: string; readonly requestID: string }
+/**
+ * 提问与连接器提问两个转换器都不认的表单(DESIGN-v033-plugins-preview-office §4.1):`id`、`sessionID` 抄自 `form`
+ * (同步 store 按顶层的 id 与 sessionID 记账),`form` 原样携带引擎的 Form.Info,不改协议。`sessionID` 可为 "global"。
+ */
+export type FormRequest = { readonly id: string; readonly sessionID: string; readonly form: FormInfo }
+export type FormSettled = { readonly sessionID: string; readonly requestID: string }
 export type McpElicitationReply =
   | { readonly action: "accept"; readonly content: Readonly<Record<string, ElicitationValue>> }
   | { readonly action: "decline" }
@@ -381,6 +387,8 @@ export type EngineEventMap = {
   "question.rejected": { sessionID: string; requestID: string }
   "elicitation.asked": McpElicitationRequest
   "elicitation.settled": McpElicitationSettled
+  "form.asked": FormRequest
+  "form.settled": FormSettled
   "mcp.status.changed": Record<string, unknown>
   "mcp.resources.changed": Record<string, unknown>
   "file.watcher.updated": { file: string; event: "add" | "unlink" | "change" }

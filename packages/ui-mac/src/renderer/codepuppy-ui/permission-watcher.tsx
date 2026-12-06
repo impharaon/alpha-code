@@ -15,7 +15,8 @@ import type { AuthState } from "../../preload/types"
 import { subscribeAuthState } from "../auth-recovery"
 import type { ApprovalReceipt, ApprovalRequest, PermissionRequest } from "../../shared/engine-types"
 import { useServerSync } from "../stores/engine-sync"
-import { resolveApprovalAgent, toApprovalRequest } from "../services/engine-approvals"
+import { toApprovalRequest } from "../services/engine-approvals"
+import { resolveRequestAgent } from "../stores/pending-requests"
 
 /**
  * 审批面的数据源 = 服务器同步 store 里当前工作区目录的待审请求;交出前经收据账本记下快照指纹(sha256),
@@ -31,8 +32,9 @@ export function PermissionWatcher(props: {
   const sync = useServerSync()
   const approval = async (request: PermissionRequest): Promise<ApprovalRequest> => {
     const directory = props.directory()
-    const messages = directory ? sync.directory(directory).state.message[request.sessionID] : undefined
-    return toApprovalRequest(request, await sync.ledger.show(request), resolveApprovalAgent(messages, request.tool?.messageID))
+    // §4.1:「谁在请求」依次取已载入消息 → 本目录 store 的会话记录 → 一次 session.get;子助手的请求不再因消息没载入被判未核实。
+    const shown = await sync.ledger.show(request)
+    return toApprovalRequest(request, shown, directory ? await resolveRequestAgent(sync, directory, request) : undefined)
   }
   const feed = createPermissionV2Feed({
     list: async () => {

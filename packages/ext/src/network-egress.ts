@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto"
 // Use the host constructor: local plugin reloads must not invalidate the shared tool schema.
 import { Error } from "@opencode/plugin/promise/tool"
 import type { Tool } from "../../schema/src/tool"
-import { NETWORK_EGRESS_NOTE } from "./context-injection"
+import { networkEgressNote } from "./context-injection"
 import type { Plugin } from "@opencode/plugin"
 import { activitySession, networkActivityKey, parseNetworkActivity, sessionRefKey, type EgressNotice, type SessionRef, type NetworkActivity, type NetworkActivityReply, type NetworkInbound, type NetworkOutbound } from "../../ui-mac/src/shared/network-egress-wire"
 
@@ -63,6 +63,16 @@ export function createNetworkEgress(deps: {
       }
     }).catch(() => { deps.log("network egress: activity delivery failed"); void synchronize() })
     return queue
+  }
+  // `#1757`:每个请求按它最后一次通知的态与原因取已登记的那一句;同一句只说一次。
+  const notesFor = (session: SessionRef, requests: string[]) => {
+    const current = notices.get(sessionRefKey(session))
+    const sentences = requests.flatMap((id) => {
+      const notice = current?.get(id)
+      if (!notice || notice.state === "allowed") return []
+      return [notice.state === "denied" ? networkEgressNote("denied", notice.detail) : networkEgressNote(notice.state)]
+    })
+    return [...new Set(sentences)]
   }
   const consume = (session: SessionRef, requests: string[]) => {
     const current = notices.get(sessionRefKey(session))
@@ -129,7 +139,8 @@ export function createNetworkEgress(deps: {
         // Core derives the model-visible failure from a cause with a message, and from this error's message otherwise
         // (to-session-error.ts), so the notice travels in that cause's message too; the original stays its `cause`.
         const causeMessage = cause instanceof globalThis.Error ? cause.message : cause === undefined ? "" : String(cause)
-        const noted = (message: string) => `${message}\n\n${NETWORK_EGRESS_NOTE}`
+        const note = notesFor(marker.session, requests).join("\n\n")
+        const noted = (message: string) => `${message}\n\n${note}`
         event.error = new Constructor({
           message: requests.length ? noted(event.error.message) : event.error.message,
           ...(cause === undefined ? {} : { error: requests.length && causeMessage ? new globalThis.Error(noted(causeMessage), { cause }) : cause }),
@@ -147,7 +158,9 @@ export function createNetworkEgress(deps: {
       const requests = marker.requests.filter((id) => notices.get(sessionRefKey(marker.session))?.has(id))
       if (!requests.length) return false
       const content = event.result.content
-      event.result = { ...event.result, content: Array.isArray(content) ? [...content, { type: "text", text: NETWORK_EGRESS_NOTE }] : typeof content === "string" ? `${content}\n\n${NETWORK_EGRESS_NOTE}` : [{ type: "text", text: NETWORK_EGRESS_NOTE }] }
+      const notes = notesFor(marker.session, requests)
+      const parts = notes.map((text) => ({ type: "text" as const, text }))
+      event.result = { ...event.result, content: Array.isArray(content) ? [...content, ...parts] : typeof content === "string" ? `${content}\n\n${notes.join("\n\n")}` : parts }
       consume(marker.session, requests)
       return true
     },
@@ -156,7 +169,7 @@ export function createNetworkEgress(deps: {
       const session = { generation, directory, sessionID: event.sessionID }
       const current = notices.get(sessionRefKey(session))
       if (!current?.size) return
-      event.system.push({ type: "text", text: NETWORK_EGRESS_NOTE })
+      for (const text of notesFor(session, [...current.keys()])) event.system.push({ type: "text", text })
       consume(session, [...current.keys()])
     },
     async run(directory: string, tool: string, context: Record<string, unknown>, execute: () => Promise<unknown>) {

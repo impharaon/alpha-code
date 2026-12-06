@@ -19,6 +19,10 @@ export function SessionQuestionCard(props: {
   identity: () => CodePuppySessionIdentity | undefined
   accepts: (identity: CodePuppySessionIdentity) => boolean
   client: () => EngineClient | undefined
+  /** §4.1:提问可能来自本会话的子助手;缺席 = 只认本会话。 */
+  within?: (ancestorID: string, sessionID: string) => boolean
+  /** 子会话发起时的来源标注(子会话 + 标题)。 */
+  source?: string
 }) {
   const [selections, setSelections] = createSignal<string[][]>(props.request.questions.map(() => []))
   const [custom, setCustom] = createSignal<string[]>(props.request.questions.map(() => ""))
@@ -62,7 +66,9 @@ export function SessionQuestionCard(props: {
     const bound = props.identity()
     const client = props.client()
     // I8:提交绑定发起时刻的身份 + request ID;身份已切换/通道缺席的提交直接丢弃。
-    if (!bound || !client || !props.accepts(bound) || props.request.sessionID !== bound.sessionID) return
+    const inside = props.within ?? ((ancestorID: string, sessionID: string) => ancestorID === sessionID)
+    if (!bound || !client || !props.accepts(bound)) return
+    if (props.request.sessionID !== "global" && !inside(bound.sessionID, props.request.sessionID)) return
     setSubmitting(true)
     setFailed(false)
     const call = kind === "reply" ? replyQuestion(client.api, props.request, answers() as string[][]) : rejectQuestion(client.api, props.request)
@@ -82,6 +88,11 @@ export function SessionQuestionCard(props: {
       role="group"
       aria-label={t("codepuppy.session.questionTitle")}
     >
+      <Show when={props.source}>
+        <span class="a-swk-question-kicker" data-codepuppy-request-source>
+          {props.source}
+        </span>
+      </Show>
       <For each={props.request.questions}>
         {(info, index) => (
           <div class="a-swk-question-item">

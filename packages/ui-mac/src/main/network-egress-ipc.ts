@@ -1,5 +1,5 @@
 import type { BrowserWindow, IpcMain, IpcMainInvokeEvent } from "electron"
-import { hasEgressKeys, isEgressDecision, parseSessionRef, parseSiteKey } from "../shared/network-egress-wire"
+import { hasEgressKeys, isEgressDecision, parseEgressViewer, parseSessionRef, parseSiteKey } from "../shared/network-egress-wire"
 import type { NetworkEgressApprovalService } from "./network-egress-approval"
 
 export function registerNetworkEgressIpcHandlers(deps: {
@@ -17,10 +17,10 @@ export function registerNetworkEgressIpcHandlers(deps: {
     return deps.service?.api.setTier({ session, tier: input.tier }) ?? unavailable
   })
   deps.ipc.handle("network-egress-list-approvals", (event, input: unknown) => {
-    if (!trusted(event) || !hasEgressKeys(input, ["session"])) return invalid
-    const session = parseSessionRef(input.session)
-    if (!session) return invalid
-    return deps.service?.api.listApprovals({ session }) ?? unavailable
+    if (!trusted(event) || !hasEgressKeys(input, ["viewer"])) return invalid
+    const viewer = parseEgressViewer(input.viewer)
+    if (!viewer) return invalid
+    return deps.service?.api.listApprovals({ viewer }) ?? unavailable
   })
   deps.ipc.handle("network-egress-decide", (event, input: unknown) => {
     if (!trusted(event) || !hasEgressKeys(input, ["requestID", "decision"]) || typeof input.requestID !== "string" || !isEgressDecision(input.decision)) return invalid

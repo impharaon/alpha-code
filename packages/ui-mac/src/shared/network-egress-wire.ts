@@ -47,9 +47,16 @@ export type EgressSettings =
 export type EgressError = "unavailable" | "invalid-input" | "not-found" | "io"
 export type Result<T> = { ok: true; value: T } | { ok: false; code: EgressError }
 export type EgressChange = { revision: number; kind: "approvals" | "settings" }
+/**
+ * 「谁在看」(DESIGN-v033-plugins-preview-office §4.2):窗口级宿主(非对话模式,或对话模式下没有路由会话)
+ * 或正在看某段会话的停靠区;tree = 本会话及其后代(§4.1 descendants)。等待中的卡交给当前可见的观看者。
+ */
+export type EgressViewer = { kind: "window" } | { kind: "session"; session: SessionRef; tree: SessionRef[] }
+/** 拒绝的原因:用户拒绝,或目标不是公网地址(通行证被撤回)。只在 state === "denied" 时出现。 */
+export type EgressNoticeDetail = "user-denied" | "non-public"
 export interface NetworkEgressApi {
   setTier(input: { session: SessionRef; tier: RuntimeTier }): Promise<Result<{ revision: number }>>
-  listApprovals(input: { session: SessionRef }): Promise<Result<EgressApproval[]>>
+  listApprovals(input: { viewer: EgressViewer }): Promise<Result<EgressApproval[]>>
   decide(input: { requestID: string; decision: EgressDecision }): Promise<Result<EgressDecisionReceipt>>
   settings(): Promise<Result<EgressSettings>>
   revoke(input: { site: SiteKey }): Promise<Result<{ revision: number }>>
@@ -71,6 +78,7 @@ export type EgressNotice = {
   sessions: SessionRef[]
   activities: NetworkActivity[]
   attribution: "unknown"
+  detail?: EgressNoticeDetail
 }
 export type NetworkInbound = NetworkActivityCommand | NetworkActivitySnapshot
 export type NetworkOutbound = NetworkActivityReply | NetworkRuntimeAttached | NetworkSnapshotRequest | EgressNotice | UnfenceReply
@@ -89,6 +97,15 @@ export function parseSessionRef(value: unknown): SessionRef | undefined {
   if (!isEgressSequence(value.generation) || !Schema.is(SessionID)(value.sessionID)) return
   if (typeof value.directory !== "string" || !(/^(?:\/|[a-z]:[\\/])/i.test(value.directory))) return
   return { generation: value.generation, sessionID: value.sessionID, directory: value.directory }
+}
+
+export function parseEgressViewer(value: unknown): EgressViewer | undefined {
+  if (hasEgressKeys(value, ["kind"]) && value.kind === "window") return { kind: "window" }
+  if (!hasEgressKeys(value, ["kind", "session", "tree"]) || value.kind !== "session" || !Array.isArray(value.tree)) return
+  const session = parseSessionRef(value.session)
+  const tree = value.tree.map(parseSessionRef)
+  if (!session || tree.some((item) => !item)) return
+  return { kind: "session", session, tree: tree.filter((item) => item !== undefined) }
 }
 
 export function parseSiteKey(value: unknown): SiteKey | undefined {
@@ -130,7 +147,11 @@ export function parseNetworkOutbound(value: unknown): NetworkOutbound | undefine
   if (hasEgressKeys(value, ["type", "id", "seq", "ok"]) && value.type === "codepuppy.network.activity.reply"
     && isEgressSequence(value.id) && isEgressSequence(value.seq) && typeof value.ok === "boolean")
     return { type: value.type, id: value.id, seq: value.seq, ok: value.ok }
-  if (!hasEgressKeys(value, ["type", "requestID", "destination", "state", "sessions", "activities", "attribution"]) || value.type !== "codepuppy.network.notice") return
+  const noticeKeys = ["type", "requestID", "destination", "state", "sessions", "activities", "attribution"]
+  const withDetail = value !== null && typeof value === "object" && Object.hasOwn(value, "detail")
+  if (!hasEgressKeys(value, withDetail ? [...noticeKeys, "detail"] : noticeKeys) || value.type !== "codepuppy.network.notice") return
+  const detail = value.detail
+  if (detail !== undefined && (value.state !== "denied" || (detail !== "user-denied" && detail !== "non-public"))) return
   if (typeof value.requestID !== "string" || value.attribution !== "unknown" || !Array.isArray(value.sessions) || !Array.isArray(value.activities)) return
   if (!hasEgressKeys(value.destination, ["host", "port"]) || typeof value.destination.host !== "string"
     || typeof value.destination.port !== "number" || !Number.isInteger(value.destination.port) || value.destination.port < 1 || value.destination.port > 65535) return
@@ -139,7 +160,8 @@ export function parseNetworkOutbound(value: unknown): NetworkOutbound | undefine
   const activities = value.activities.map(parseNetworkActivity)
   if (sessions.some((item) => !item) || activities.some((item) => !item)) return
   return { type: value.type, requestID: value.requestID, destination: { host: value.destination.host, port: value.destination.port }, state: value.state,
-    sessions: sessions.filter((item) => item !== undefined), activities: activities.filter((item) => item !== undefined), attribution: "unknown" }
+    sessions: sessions.filter((item) => item !== undefined), activities: activities.filter((item) => item !== undefined), attribution: "unknown",
+    ...(detail === "user-denied" || detail === "non-public" ? { detail } : {}) }
 }
 
 export function isEgressDecision(value: unknown): value is EgressDecision {

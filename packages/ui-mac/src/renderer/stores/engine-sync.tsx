@@ -7,12 +7,13 @@
 // 归约是对普通对象的就地修改(reduceDirectory),store 用 `produce` 包它;不依赖 effect,在 bun 的服务端 Solid 下也可测。
 import { createContext, onCleanup, useContext, type JSX } from "solid-js"
 import { createStore, produce, reconcile, type SetStoreFunction } from "solid-js/store"
-import type { EngineEvent, FileDiff, McpElicitationRequest, McpStatus, Message, Part, Path, PermissionRequest, Project, QuestionRequest, Session, SessionStatus, Todo, VcsInfo } from "../../shared/engine-types"
+import type { EngineEvent, FileDiff, FormRequest, McpElicitationRequest, McpStatus, Message, Part, Path, PermissionRequest, Project, QuestionRequest, Session, SessionStatus, Todo, VcsInfo } from "../../shared/engine-types"
 import type { EngineClient } from "../services/engine-client"
 import { streamEngineEvents } from "../services/engine-events"
 import { notifySseReconnected } from "../runtime-recovery"
 import { createApprovalEngine, createReceiptLedger, toPermissionRequest, toQuestion } from "../services/engine-approvals"
 import { authenticateMcp, createMcpControl, createMcpSignIns, toMcpElicitation } from "../services/engine-mcp-signin"
+import { SCOPE_ANCESTRY_MAX_DEPTH } from "./session-tree"
 
 export type DirectoryState = {
   status: "loading" | "ready" | "error"
@@ -26,6 +27,8 @@ export type DirectoryState = {
   permission: Record<string, PermissionRequest[]>
   question: Record<string, QuestionRequest[]>
   elicitation: Record<string, McpElicitationRequest[]>
+  /** 提问与连接器提问两个转换器都不认的表单(§4.1);"global" 桶照样按目录收。 */
+  form: Record<string, FormRequest[]>
   mcp: Record<string, McpStatus>
   message: Record<string, Message[]>
   part: Record<string, Part[]>
@@ -45,6 +48,7 @@ export const emptyDirectory = (): DirectoryState => ({
   permission: {},
   question: {},
   elicitation: {},
+  form: {},
   mcp: {},
   message: {},
   part: {},
@@ -75,7 +79,7 @@ export function reduceDirectory(state: DirectoryState, event: EngineEvent) {
       const id = event.properties.sessionID
       state.session = state.session.filter((item) => item.id !== id)
       for (const message of state.message[id] ?? []) delete state.part[message.id]
-      for (const key of ["message", "session_status", "session_error", "session_diff", "todo", "permission", "question", "elicitation"] as const) delete state[key][id]
+      for (const key of ["message", "session_status", "session_error", "session_diff", "todo", "permission", "question", "elicitation", "form"] as const) delete state[key][id]
       return
     }
     case "session.usage.updated": {
@@ -132,14 +136,20 @@ export function reduceDirectory(state: DirectoryState, event: EngineEvent) {
     case "elicitation.settled":
       drop(state.elicitation, event.properties.sessionID, event.properties.requestID)
       return
+    case "form.asked":
+      upsert((state.form[event.properties.sessionID] ??= []), { ...event.properties })
+      return
+    case "form.settled":
+      drop(state.form, event.properties.sessionID, event.properties.requestID)
+      return
     case "catalog.updated":
       state.catalog++
       return
   }
 }
 
-const SETTLES: Partial<Record<EngineEvent["type"], true>> = { "permission.replied": true, "question.replied": true, "question.rejected": true, "elicitation.settled": true }
-const ASKS: Partial<Record<EngineEvent["type"], true>> = { "permission.asked": true, "question.asked": true, "elicitation.asked": true }
+const SETTLES: Partial<Record<EngineEvent["type"], true>> = { "permission.replied": true, "question.replied": true, "question.rejected": true, "elicitation.settled": true, "form.settled": true }
+const ASKS: Partial<Record<EngineEvent["type"], true>> = { "permission.asked": true, "question.asked": true, "elicitation.asked": true, "form.asked": true }
 const group = <T extends { id: string; sessionID: string }>(items: readonly T[]) =>
   items.reduce<Record<string, T[]>>((all, item) => ((all[item.sessionID] ??= []).push(item), all), {})
 
@@ -149,6 +159,8 @@ type Child = {
   loaded: Set<string>
   settled: Set<string>
   asked: Map<string, { sessionID: string; id: string }>
+  /** 停靠区登记过的会话(引用计数):引导时连它们的整棵子树一起读回(§4.1)。 */
+  trees: Map<string, number>
   booting?: Promise<void>
   /** 每次引导加一;被更新的引导顶替的那次丢掉自己的快照。 */
   generation: number
@@ -196,7 +208,7 @@ export function createEngineSync(input: {
     const existing = children.get(directory)
     if (existing) return existing
     const [state, setState] = createStore(emptyDirectory())
-    const created: Child = { state, setState, loaded: new Set(), settled: new Set(), asked: new Map(), generation: 0 }
+    const created: Child = { state, setState, loaded: new Set(), settled: new Set(), asked: new Map(), trees: new Map(), generation: 0 }
     children.set(directory, created)
     void bootstrap(directory)
     return created
@@ -224,6 +236,10 @@ export function createEngineSync(input: {
         group([...new Map([...listed, ...live].filter((item) => !target.settled.has(item.id)).map((item) => [item.id, item])).values()])
       const live = <T,>(list: Record<string, T[]>) => Object.values(list).flat().filter((item) => target.asked.has((item as { id: string }).id))
       if (generation !== target.generation) return
+      // §4.1:登记过的会话的子树并进同一个引导代次 —— 重连的重新引导也走这里,子树不会被根列表冲掉;读完再判一次代次。
+      const subtree = sessions.status === "fulfilled" && target.trees.size ? await readSubtree(directory, [...target.trees.keys()]) : []
+      if (generation !== target.generation) return
+      for (const listed of subtree) locate(listed.id, listed.directory)
       // 列出来的会话也记下所在目录(#1957):否则第一次点开同一工作区里没开过的会话时,工作区键会短暂变成「未知」,
       // 整个对话工作区连同输入框一起重挂。
       if (sessions.status === "fulfilled") for (const listed of sessions.value) locate(listed.id, listed.directory)
@@ -232,7 +248,7 @@ export function createEngineSync(input: {
           if (path.status === "fulfilled") draft.path = path.value
           if (vcs.status === "fulfilled") draft.vcs = vcs.value
           if (mcp.status === "fulfilled") draft.mcp = mcp.value
-          if (sessions.status === "fulfilled") draft.session = [...sessions.value].sort(byID)
+          if (sessions.status === "fulfilled") draft.session = [...new Map([...sessions.value, ...subtree].map((item) => [item.id, item])).values()].sort(byID)
           if (active.status === "fulfilled") {
             const busy = new Set(active.value)
             for (const id of Object.keys(draft.session_status)) if (!busy.has(id) && draft.session_status[id]!.type !== "idle") draft.session_status[id] = { type: "idle" }
@@ -242,6 +258,8 @@ export function createEngineSync(input: {
           if (forms.status === "fulfilled") {
             draft.question = fresh(forms.value.flatMap((form) => toQuestion(form) ?? []), live(draft.question))
             draft.elicitation = fresh(forms.value.flatMap((form) => toMcpElicitation(form) ?? []), live(draft.elicitation))
+            const generic = forms.value.flatMap((form): FormRequest[] => (toQuestion(form) || toMcpElicitation(form) ? [] : [{ id: form.id, sessionID: form.sessionID, form }]))
+            draft.form = fresh(generic, live(draft.form))
           }
           draft.status = sessions.status === "fulfilled" ? "ready" : "error"
         }),
@@ -256,6 +274,56 @@ export function createEngineSync(input: {
       // 引导中途抛错也不能把事件永远压在缓冲里。
       if (generation === target.generation && target.buffer) replay(directory, target)
     })
+  }
+
+  /** 逐层读这些会话的子会话(按 parentID;深度上限 SCOPE_ANCESTRY_MAX_DEPTH,访问集合防环)。读不出的那一支记日志、不中断。 */
+  async function readSubtree(directory: string, roots: readonly string[]): Promise<Session[]> {
+    const found = new Map<string, Session>()
+    const visited = new Set(roots)
+    let level = [...roots]
+    for (let depth = 0; level.length > 0 && depth < SCOPE_ANCESTRY_MAX_DEPTH; depth += 1) {
+      const lists = await Promise.allSettled(level.map((parentID) => client.session.list({ directory, parentID })))
+      const next: string[] = []
+      lists.forEach((listed, index) => {
+        if (listed.status === "rejected") return console.error("[engine] child sessions read failed", level[index], listed.reason)
+        for (const session of listed.value) {
+          if (visited.has(session.id)) continue
+          visited.add(session.id)
+          found.set(session.id, session)
+          next.push(session.id)
+        }
+      })
+      level = next
+    }
+    return [...found.values()]
+  }
+
+  /** 停靠区绑定会话时登记;已经引导完的目录稍后补读这棵子树(引导进行中则由那次引导带上)。 */
+  function trackTree(directory: string, sessionID: string) {
+    const target = child(directory)
+    const first = !target.trees.has(sessionID)
+    target.trees.set(sessionID, (target.trees.get(sessionID) ?? 0) + 1)
+    if (first)
+      queueMicrotask(() => {
+        if (target.booting || !target.trees.has(sessionID)) return
+        const generation = target.generation
+        void readSubtree(directory, [sessionID]).then((subtree) => {
+          if (generation !== target.generation || !target.trees.has(sessionID)) return
+          // 只补还不在列表里的会话:已有的记录由事件维护,这里换掉它们的对象会让按记录键控的界面重挂、重新登记、再读一遍。
+          const missing = subtree.filter((listed) => !target.state.session.some((session) => session.id === listed.id))
+          if (!missing.length) return
+          for (const listed of missing) locate(listed.id, listed.directory)
+          target.setState(produce((draft) => missing.forEach((listed) => upsert(draft.session, listed))))
+        })
+      })
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      const count = (target.trees.get(sessionID) ?? 1) - 1
+      if (count > 0) target.trees.set(sessionID, count)
+      else target.trees.delete(sessionID)
+    }
   }
 
   /** 打开一个会话:读消息(收件箱、回合改动一起)与会话信息;不在了记 sessionNotFound。 */
@@ -370,7 +438,7 @@ export function createEngineSync(input: {
     void (async () => {
       while (!own.signal.aborted) {
         const current = (stream = new AbortController())
-        await streamEngineEvents(api, apply, { signal: AbortSignal.any([own.signal, current.signal]), internalDirectories: client.internalDirectories, onActivity: input.onActivity }).catch((error) =>
+        await streamEngineEvents(api, apply, { signal: AbortSignal.any([own.signal, current.signal]), internalDirectories: client.internalDirectories, onActivity: input.onActivity, directories: client.directories }).catch((error) =>
           console.error("[engine] event stream failed", error),
         )
         setGlobal("connected", false)
@@ -409,6 +477,7 @@ export function createEngineSync(input: {
     global,
     start,
     reconnect,
+    trackTree,
     dispose: () => (controller?.abort(), (controller = undefined)),
     on(listener: EngineSyncListener) {
       listeners.add(listener)

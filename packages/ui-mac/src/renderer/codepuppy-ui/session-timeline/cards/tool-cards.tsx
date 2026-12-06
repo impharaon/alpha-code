@@ -12,7 +12,7 @@ import type { McpTaskView } from "@opencode/util/codepuppy-mcp-runtime"
 import type { McpViewToolData } from "../../../../shared/mcp-app"
 import { t } from "../../../i18n"
 import { allowanceMessageKey, allowanceResetDate, formatAllowanceReset } from "../../../allowance-presentation"
-import { netFailureCopy } from "../../net-failure-copy"
+import { egressDenialCopy, egressDenialOfFailure, netFailureCopy } from "../../net-failure-copy"
 import { routeArtifact } from "../../artifact-workbench/renderers/registry"
 import { CopyButton } from "../../CopyButton"
 import type { TimelineMediaSource, TimelineRow, TurnErrorCause } from "../timeline-model"
@@ -692,6 +692,8 @@ export function ToolStepDetail(props: { part: ToolPart }) {
     const value = body()
     return value.type === "error" && !head().askTimedOut ? value : undefined
   }
+  // `#1757`:失败原文里写着本机出网拒绝(含原因)时,卡片按原因说一句人话。
+  const egressDenied = createMemo(() => egressDenialOfFailure(props.part.state.status === "error" ? props.part.state.error : undefined))
   return (
     <div class="a-tl-pf-detail" data-codepuppy-step-detail>
       <Show when={video()}>{(value) => <div class="a-tc-facts" data-codepuppy-video-progress>{t(value().key as Parameters<typeof t>[0])} · {value().amount}</div>}</Show>
@@ -783,8 +785,16 @@ export function ToolStepDetail(props: { part: ToolPart }) {
         {(err) => (
           <div class="a-tc-err" role="alert">
             <ToolErrorHead message={err().message} />
+            {/* `#1757`:本机出网策略拒的,按拒绝原因说一句(你拒绝了 / 不是公网地址 / 超时 / 不可用);原文字不动。 */}
+            <Show when={egressDenied()}>
+              {(denied) => (
+                <div class="a-tc-net" data-codepuppy-egress-denied={denied().detail ?? "policy"}>
+                  {egressDenialCopy(denied())}
+                </div>
+              )}
+            </Show>
             {/* `#1572`:认得出卡在哪一层就在原错误文字之上加一句;原文字不动(认不出时整块逐字不变)。 */}
-            <Show when={err().netLayer}>
+            <Show when={!egressDenied() && err().netLayer}>
               {(layer) => (
                 <div class="a-tc-net" data-codepuppy-net-layer={layer()}>
                   {netFailureCopy(layer(), err().host)}
@@ -1072,7 +1082,7 @@ function TurnErrorDefaultBody(props: { row: Extract<TimelineRow, { kind: "turnEr
           </Show>
         }
       >
-        {(denied) => <p>{t("codepuppy.timeline.turnErrorEgressBlocked", { authority: denied().authority })}</p>}
+        {(denied) => <p data-codepuppy-egress-denied={denied().detail ?? "policy"}>{egressDenialCopy(denied())}</p>}
       </Show>
       {/* 说出了联网失败卡在哪(或明确是中途断开)⇒ 错误名与引擎原文只进开发者详情(0.2.4 owner「总是有这些报错」);
           围栏拒绝与认不出的保持已批帧的 mono 错误码。 */}

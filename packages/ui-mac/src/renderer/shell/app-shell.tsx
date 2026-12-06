@@ -3,7 +3,7 @@
 // 48px 窄栏只放四个模式与头像菜单;每个模式一条 248px 上下文左栏,顶部都是可见的「搜索… ⌘K」。对话工作区访问过
 // 就一直挂着,离开时 display:none(草稿、阅读位置、终端不断);模式由 shell/mode 写进既有开合信号,原生视图放置读
 // 同一个事实让位。时间线、输入框、右栏与活动胶囊是 3B / 3C / 3D 的内容,经 props 挂进来,外壳不读它们的状态。
-import { createMemo, createSignal, onCleanup, onMount, type Accessor, type JSX } from "solid-js"
+import { createMemo, createSignal, onCleanup, onMount, Show, type Accessor, type JSX } from "solid-js"
 import type { DesktopMode } from "../../shared/native-view"
 import type { WslServersPlatform } from "../../shared/wsl-types"
 import { AppShell as Frame, type ShellModule } from "../design-system"
@@ -31,6 +31,7 @@ import { takeProblemAction, unresolvedProblems } from "../codepuppy-ui/problems"
 import { RailAccountMenu, UpdaterPill, windowRailMenuApi, type RailMenuApi } from "./rail-menu"
 import { TopbarRight } from "./topbar"
 import { setTopbarTitleHost } from "../codepuppy-ui/shell-chrome-state"
+import { WindowNetworkEgressHost } from "../codepuppy-ui/network-egress-card"
 import { visibleProjectGroups } from "./chat-sidebar"
 import { hiddenProjects } from "../sidebar/sidebar-state"
 import "../design-system/components.css"
@@ -235,6 +236,10 @@ export function AppShell(props: AppShellProps) {
         }}
       />
       <CommandPalette open={paletteOpen()} onOpenChange={setPaletteOpen} sources={sources()} />
+      {/* 出网批准(DESIGN-v033-plugins-preview-office §4.2):对话模式下的路由会话由它的停靠区列,其它时候(含首页)由窗口级宿主列;同一时刻只有一处。 */}
+      <Show when={window.api?.networkEgress}>
+        {(api) => <WindowNetworkEgressHost api={api()} active={() => !sessionCrumb()} />}
+      </Show>
     </>
   )
 }

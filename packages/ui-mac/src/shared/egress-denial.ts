@@ -49,7 +49,7 @@ const AUTHORITY_MAX_CHARS = 260
  *
  * 认不出 ⇒ `undefined`,调用方保持原文案不变。
  */
-export function egressPolicyDenialOf(text: string | undefined | null): { authority: string } | undefined {
+export function egressPolicyDenialOf(text: string | undefined | null): { authority: string; detail: EgressDenialDetail | undefined } | undefined {
   if (typeof text !== "string" || text.length === 0) return undefined
   const prefixAt = text.indexOf(EGRESS_DENIED_BODY_PREFIX)
   if (prefixAt < 0) return undefined
@@ -60,11 +60,15 @@ export function egressPolicyDenialOf(text: string | undefined | null): { authori
   const authority = text.slice(authorityAt, markerAt)
   if (authority.length === 0 || authority.length > AUTHORITY_MAX_CHARS) return undefined
   if (!AUTHORITY_SHAPE.test(authority)) return undefined
-  return { authority }
+  // `#1757`:同一行的「— why」里本来就写着原因类别(`egressDenialDescription` 那句);逐字认回,认不出就不归类。
+  const rest = text.slice(markerAt + marker.length)
+  const why = rest.startsWith(" — ") ? rest.slice(3).split("\n", 1)[0]!.trim() : ""
+  return { authority, detail: EGRESS_DENIAL_DETAILS.find((detail) => egressDenialDescription(detail) === why) }
 }
 
 
 export type EgressDenialDetail = "user-denied" | "approval-timeout" | "approval-unavailable" | "non-public"
+const EGRESS_DENIAL_DETAILS: readonly EgressDenialDetail[] = ["user-denied", "approval-timeout", "approval-unavailable", "non-public"]
 export function egressDenialDescription(detail: EgressDenialDetail): string {
   if (detail === "user-denied") return "the user denied this connection"
   if (detail === "approval-timeout") return "the connection failed because nobody decided before the approval deadline; approve and retry"

@@ -687,7 +687,7 @@ async function run() {
   )
   await click(`document.querySelector('[data-codepuppy-session-search-result="${seeds.R4}"]')`)
   await normal("R4", directories.R4)
-  await waitFor(() => !!getAutomation(task.id)?.history?.[0]?.sessionID, "real automatic run history")
+  await waitFor(() => getAutomation(task.id)?.history?.[0]?.target?.kind === "local-session", "real automatic run history")
   assert(!tracker.userOpened.has("sidecar", directories.R5), "automatic run must not register")
   assert(!existsSync(join(directories.R5, "auto-before.txt")), "automatic run must not write arbitrary target")
   report.automaticRun = getAutomation(task.id)?.history?.[0]

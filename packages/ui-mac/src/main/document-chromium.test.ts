@@ -71,6 +71,7 @@ function fixture() {
           },
           executeJavaScript: async (script: string) => {
             scripts.push(script)
+            if (script.includes("document.fonts.ready")) order.push("measure")
             if (script.includes("document.fonts.ready"))
               return { width: 2, height: 8, canvasWidth: 8, canvasHeight: 4, imageErrors: 1 }
             const match = script.match(/scrollTo\(0, (\d+)\)/)
@@ -152,7 +153,7 @@ describe("document Chromium", () => {
     expect(prevented).toBe(true)
     expect(f.destroyed()).toBe(true)
   })
-  test("hides scrollbars once, before the first paginated capture, so no self-check page shows one", async () => {
+  test("hides scrollbars once, before the page is measured, so pagination uses the scrollbar-free height and no self-check page shows one", async () => {
     const f = fixture()
     const result = await renderDocumentChromium(
       {
@@ -167,6 +168,7 @@ describe("document Chromium", () => {
     expect(result.status).toBe("rendered")
     expect(f.order).toEqual([
       "css html{scrollbar-width:none}::-webkit-scrollbar{display:none}",
+      "measure",
       "capture",
       "capture",
       "capture",
@@ -188,6 +190,8 @@ describe("document Chromium", () => {
     expect(result.status).toBe("rendered")
     if (result.status !== "rendered") throw Error(JSON.stringify(result))
     expect(f.captures).toEqual([{ x: 0, y: 0, width: 8, height: 4 }])
+    // 设计稿按声明的画布截一张,滚动条样式不碰。
+    expect(f.order).toEqual(["measure", "capture"])
     expect(result.receipt.sourcePath).toBe(f.path)
     expect(result.receipt.artifactPath).toBe(outputPath)
     expect(createHash("sha256").update(readFileSync(outputPath)).digest("hex")).toBe(result.receipt.artifactSha256)

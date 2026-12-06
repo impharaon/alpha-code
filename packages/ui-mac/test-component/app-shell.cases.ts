@@ -219,16 +219,18 @@ describe("⌘K 搜索与命令", () => {
   const options = () => [...document.querySelectorAll("[role=option]")]
   const ids = () => options().map((option) => option.getAttribute("data-palette-item"))
 
-  test("输入即分组过滤,命中片段高亮;项目文件在输入停稳后出现", async () => {
+  test("输入即分组过滤,命中片段高亮;项目文件在输入停稳后出现;组按最佳匹配排(#1959)", async () => {
     const [open, setOpen] = createSignal(true)
     mount(() => palette.CommandPalette({ get open() { return open() }, onOpenChange: setOpen, sources: sources([]), debounceMs: 5 }))
     await flush()
     expect(ids()).toEqual(["set:appearance", "ses:1", "ses:2"])
     typeInto(input(), "主题")
     await flush(20)
-    expect(ids()).toEqual(["set:appearance", "ses:2", "file:主题"])
+    // 标题以「主题」开头的会话与文件排在只靠关键词命中的设置之前;同分按固定组序。
+    expect(ids()).toEqual(["ses:2", "file:主题", "set:appearance"])
     expect(text(document.querySelector("[data-palette-item='ses:2'] mark"))).toBe("主题")
-    expect([...document.querySelectorAll("[role=listbox] [role=group]")].map((group) => group.getAttribute("aria-label"))).toEqual(["设置", "对话", "项目文件"])
+    expect([...document.querySelectorAll("[role=listbox] [role=group]")].map((group) => group.getAttribute("aria-label"))).toEqual(["对话", "项目文件", "设置"])
+    expect(options()[0]!.getAttribute("aria-selected")).toBe("true")
   })
 
   test("上下键移动选中(回绕),回车先关面板再执行选中项", async () => {
@@ -259,6 +261,154 @@ describe("⌘K 搜索与命令", () => {
     key(input(), "Escape")
     await flush()
     expect(open()).toBe(false)
+  })
+
+  /**
+   * happy-dom 没有 CSS 动画:关闭后 Kobalte 的面板停在「正在退场」。补一次退场结束让它真的卸载
+   * (真窗口里由面板的退场动画结束触发);卸载后 Kobalte 在下一个宏任务里处理关闭时的焦点。
+   */
+  const settleClose = async () => {
+    document.querySelector("[data-command-palette]")?.dispatchEvent(Object.assign(new Event("animationend"), { animationName: "" }))
+    await flush(5)
+    expect(document.querySelector("[data-command-palette]")).toBeNull()
+  }
+  /** 面板外、打开面板前用户所在的位置(例如输入框)。 */
+  const outside = (tag: "button" | "textarea") => document.body.appendChild(document.createElement(tag))
+
+  test("Esc 关闭:焦点回到打开面板前的位置,不落到页面根上(#1959)", async () => {
+    const opener = outside("textarea")
+    opener.focus()
+    const [open, setOpen] = createSignal(false)
+    mount(() => palette.CommandPalette({ get open() { return open() }, onOpenChange: setOpen, sources: sources([]), debounceMs: 5 }))
+    setOpen(true)
+    await flush(5)
+    input()!.focus()
+    expect(document.activeElement).toBe(input())
+    key(input(), "Escape")
+    await flush()
+    expect(open()).toBe(false)
+    await settleClose()
+    expect(document.activeElement).toBe(opener)
+  })
+
+  test("回车执行原地动作后焦点回到原处;自己接管焦点的结果(打开会话)关闭后不被抢回(#1959)", async () => {
+    const opener = outside("button")
+    const composer = outside("textarea")
+    const ran: string[] = []
+    const items: Parameters<typeof palette.CommandPalette>[0]["sources"] = [
+      { group: "快捷操作", items: () => [{ id: "cmd:act", group: "快捷操作", label: "原地动作", run: () => ran.push("act") }] },
+      {
+        group: "对话",
+        items: () => [
+          {
+            id: "ses:open",
+            group: "对话",
+            label: "打开会话",
+            claimsFocus: true,
+            run: () => {
+              ran.push("open")
+              composer.focus()
+            },
+          },
+        ],
+      },
+    ]
+    const [open, setOpen] = createSignal(false)
+    mount(() => palette.CommandPalette({ get open() { return open() }, onOpenChange: setOpen, sources: items, debounceMs: 5 }))
+
+    opener.focus()
+    setOpen(true)
+    await flush(5)
+    input()!.focus()
+    typeInto(input(), "原地")
+    await flush(5)
+    key(input(), "Enter")
+    await flush()
+    await settleClose()
+    expect(ran).toEqual(["act"])
+    expect(document.activeElement).toBe(opener)
+
+    setOpen(true)
+    await flush(5)
+    input()!.focus()
+    typeInto(input(), "打开会话")
+    await flush(5)
+    key(input(), "Enter")
+    await flush()
+    await settleClose()
+    expect(ran).toEqual(["act", "open"])
+    expect(document.activeElement).toBe(composer)
+  })
+
+  test("关了马上又打开:上一次关闭推迟的还焦点不抢新一轮的焦点,也不丢打开面板前的位置(#1959 R1)", async () => {
+    const opener = outside("textarea")
+    opener.focus()
+    let refocused = 0
+    opener.addEventListener("focus", () => void (refocused += 1))
+    const [open, setOpen] = createSignal(false)
+    mount(() => palette.CommandPalette({ get open() { return open() }, onOpenChange: setOpen, sources: sources([]), debounceMs: 5 }))
+    setOpen(true)
+    await flush(5)
+    input()!.focus()
+    // Esc 关闭、面板卸载;Kobalte 的还焦点排在下一个宏任务里 —— 不等它,立刻再打开。
+    key(input(), "Escape")
+    document.querySelector("[data-command-palette]")?.dispatchEvent(Object.assign(new Event("animationend"), { animationName: "" }))
+    expect(document.querySelector("[data-command-palette]")).toBeNull()
+    setOpen(true)
+    await flush(5)
+    expect(refocused).toBe(0)
+    input()!.focus()
+    key(input(), "Escape")
+    await flush()
+    await settleClose()
+    expect(document.activeElement).toBe(opener)
+    expect(refocused).toBe(1)
+  })
+})
+
+describe("窗口级输入框通道(#1959)", () => {
+  test("请求只交给目标会话的输入框;离开对话模式即丢弃挂起的请求,回到对话也不抢焦点", async () => {
+    const shell = await import("../src/renderer/shell/index")
+    const channel = await import("../src/renderer/stores/composer-channel")
+    shell.setShellMode("chat")
+    const calls: string[] = []
+    const composer = (sessionID: string) => ({
+      target: { kind: "session" as const, sessionID },
+      focus: () => void calls.push(`focus:${sessionID}`),
+      openModelPicker: () => void calls.push(`model:${sessionID}`),
+    })
+    const offOld = channel.registerComposer(composer("old"))
+    // ⌘K 打开新会话:登记工作区的那段等待里旧会话的输入框还挂着,请求不归它。
+    channel.requestComposer("focus", { kind: "session", sessionID: "new" })
+    expect(calls).toEqual([])
+    const offNew = channel.registerComposer(composer("new"))
+    expect(calls).toEqual(["focus:new"])
+    offNew()
+
+    channel.requestComposer("focus", { kind: "session", sessionID: "later" })
+    shell.setShellMode("settings")
+    shell.setShellMode("chat")
+    const offLater = channel.registerComposer(composer("later"))
+    expect(calls).toEqual(["focus:new"])
+    offLater()
+    offOld()
+  })
+
+  test("离开对话之后才到的请求(⌘K 打开会话的等待在切到设置之后才结束)直接丢弃,回到对话也不执行(R1)", async () => {
+    const shell = await import("../src/renderer/shell/index")
+    const channel = await import("../src/renderer/stores/composer-channel")
+    shell.setShellMode("chat")
+    const calls: string[] = []
+    shell.setShellMode("settings")
+    channel.requestComposer("focus", { kind: "session", sessionID: "late" })
+    shell.setShellMode("chat")
+    const off = channel.registerComposer({
+      target: { kind: "session", sessionID: "late" },
+      focus: () => void calls.push("focus"),
+      openModelPicker: () => void calls.push("model"),
+    })
+    expect(calls).toEqual([])
+    off()
   })
 })
 

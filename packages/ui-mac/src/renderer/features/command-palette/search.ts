@@ -4,7 +4,7 @@ import type { IconName } from "../../design-system"
 
 export type PaletteGroup = "设置" | "对话" | "项目文件" | "扩展" | "快捷操作"
 
-/** 分组的显示顺序(与已批样张 #command-palette 一致)。 */
+/** 分组的显示顺序(与已批样张 #command-palette 一致):空查询按它排组,有查询时同分的组按它排。 */
 export const GROUP_ORDER: readonly PaletteGroup[] = ["设置", "对话", "项目文件", "扩展", "快捷操作"]
 
 export type PaletteItem = {
@@ -18,6 +18,8 @@ export type PaletteItem = {
   icon?: IconName
   /** 不显示但参与匹配的词。 */
   keywords?: readonly string[]
+  /** 执行后自己把焦点交给目标(如打开会话后的输入框):面板关闭时不把焦点还给打开前的位置。 */
+  claimsFocus?: true
   run: () => void
 }
 
@@ -70,7 +72,11 @@ function isSubsequence(needle: string, haystack: string) {
 
 export type RankedGroup = { group: PaletteGroup; items: PaletteItem[] }
 
-/** 本地过滤 + 排序 + 分组截断;`remote` 是异步来源已经返回的结果(按组,原顺序保留)。 */
+/**
+ * 本地过滤 + 排序 + 分组截断;`remote` 是异步来源已经返回的结果(按组,组内保留来源给的顺序)。
+ * 有查询时组按「组内显示出来的最高分」降序排,同分按 `GROUP_ORDER`;异步结果用同一个 `matchScore` 参与组排序。
+ * 默认高亮是第一项 —— 完全相同的会话标题因此排在最前(#1959)。空查询仍按 `GROUP_ORDER`。
+ */
 export function rankItems(query: string, local: readonly PaletteItem[], remote: readonly PaletteItem[] = []): RankedGroup[] {
   const limit = query.trim() ? GROUP_LIMIT : EMPTY_QUERY_LIMIT
   const scored = local
@@ -78,10 +84,15 @@ export function rankItems(query: string, local: readonly PaletteItem[], remote: 
     .filter((entry) => entry.score > 0)
     .sort((a, b) => b.score - a.score || a.index - b.index)
     .map((entry) => entry.item)
-  return GROUP_ORDER.map((group) => ({
+  const groups = GROUP_ORDER.map((group) => ({
     group,
     items: [...scored.filter((item) => item.group === group), ...remote.filter((item) => item.group === group)].slice(0, limit),
   })).filter((entry) => entry.items.length > 0)
+  if (!query.trim()) return groups
+  return groups
+    .map((entry, order) => ({ entry, order, best: Math.max(...entry.items.map((item) => matchScore(query, item))) }))
+    .sort((a, b) => b.best - a.best || a.order - b.order)
+    .map(({ entry }) => entry)
 }
 
 /** 高亮:label 里第一处与查询相同的片段标成 mark(不区分大小写);没有连续命中就整段不标。 */

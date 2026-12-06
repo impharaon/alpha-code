@@ -29,15 +29,15 @@ function write(place: ReloadPlace): void {
   }
 }
 
-/** 当前页面由重载本窗口而来。 */
-function reloaded(): boolean {
+/** 当前页面由重载本窗口而来(窗口级工作区选择 stores/window-workspace.ts 用同一个判据)。 */
+export function pageWasReloaded(): boolean {
   const navigation = performance.getEntriesByType?.("navigation")[0] as { type?: string } | undefined
   return navigation?.type === "reload"
 }
 
 /** 本窗口重载之前所在的位置;不是重载来的页面(或什么都没存下)⇒ 空。 */
 export function placeAfterReload(): ReloadPlace {
-  return reloaded() ? read() : {}
+  return pageWasReloaded() ? read() : {}
 }
 
 /** 路由每变一次记一次(侧栏的路由 effect)。 */

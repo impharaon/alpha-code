@@ -22,7 +22,7 @@ const user = (id: string, text: string) => ({ id, type: "user", text, time: { cr
 const assistant = (id: string, content: unknown[]) => ({ id, type: "assistant", agent: "build", model: { id: "m", providerID: "p" }, content, time: { created: 2 } })
 const permission = (id: string, sessionID = S) => ({ id, sessionID, action: "shell", resources: ["ls"], save: ["ls *"], source: { type: "tool", messageID: "msg_a", id: "call_1" } })
 
-type Call = { method: string; path: string; query: URLSearchParams; headers: Headers; body: any }
+type Call = { method: string; path: string; query: URLSearchParams; headers: Headers; body: any; signal?: AbortSignal | null }
 
 function fakeEngine() {
   const encoder = new TextEncoder()
@@ -50,13 +50,17 @@ function fakeEngine() {
   const json = (value: unknown, status = 200) => Response.json(value, { status })
   const empty = () => new Response(null, { status: 204 })
   const routes: Array<[string, RegExp, (call: Call, match: RegExpMatchArray) => Response | Promise<Response>]> = [
-    ["GET", /^\/api\/event$/, () => {
+    ["GET", /^\/api\/event$/, (call) => {
       let own: ReadableStreamDefaultController<Uint8Array>
       const body = new ReadableStream<Uint8Array>({
         start(controller) {
           own = controller
           streams.add(controller)
           controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "server.connected", data: {} })}\n\n`))
+          // 真 fetch 在请求被中止时断开响应体;假引擎照做,否则被中止的旧流会一直算在连接数里。
+          call.signal?.addEventListener("abort", () => {
+            if (streams.delete(controller)) controller.error(new DOMException("aborted", "AbortError"))
+          }, { once: true })
         },
         cancel: () => void streams.delete(own),
       })
@@ -104,7 +108,7 @@ function fakeEngine() {
   const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input))
     const method = init?.method ?? "GET"
-    const call: Call = { method, path: url.pathname, query: url.searchParams, headers: new Headers(init?.headers), body: init?.body ? JSON.parse(String(init.body)) : undefined }
+    const call: Call = { method, path: url.pathname, query: url.searchParams, headers: new Headers(init?.headers), body: init?.body ? JSON.parse(String(init.body)) : undefined, signal: init?.signal }
     calls.push(call)
     for (const [verb, pattern, handle] of routes) {
       const match = url.pathname.match(pattern)
@@ -447,6 +451,8 @@ describe("engine connection liveness: probe plus stream activity (#1918 #1920)",
   test("after ready, two quiet failed probes reconnect the stream (phase reconnecting); the next server.connected is ready again", async () => {
     const live = liveServer()
     await streaming(live)
+    live.advance(1_000)
+    await live.server.checkHealth()
     live.engine.state.infoDown = true
     live.advance(10_000)
     await live.server.checkHealth()
@@ -457,7 +463,7 @@ describe("engine connection liveness: probe plus stream activity (#1918 #1920)",
     expect(live.server.healthy()).toBe(false)
     await waitFor(() => live.engine.subscriptions() === 2, "the stream was resubscribed")
     await waitFor(() => live.server.connection().phase === "ready", "the new stream's server.connected")
-    expect(live.engine.connections()).toBe(1)
+    await waitFor(() => live.engine.connections() === 1, "the old stream was released")
   })
 
   test("a half-open stream (no frame for longer than two heartbeats plus a probe) is resubscribed while the phase stays ready", async () => {
@@ -499,7 +505,7 @@ describe("engine sync reconnect (#1918)", () => {
       expect(Date.now() - started).toBeLessThan(800)
       await waitFor(() => seen.count() === 1, "transport recovery announced")
       expect(state.session.map((item) => item.id)).toEqual([S])
-      expect(engine.connections()).toBe(1)
+      await waitFor(() => engine.connections() === 1, "the old stream was released")
     } finally {
       seen.stop()
     }

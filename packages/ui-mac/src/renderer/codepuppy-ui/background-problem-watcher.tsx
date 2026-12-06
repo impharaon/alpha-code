@@ -18,8 +18,7 @@ import { pushToast } from "./Toast"
 // 授权后若仍要登录,下一次读状态会把它放回来。
 import { createEffect, createResource, createSignal, onCleanup, type Accessor } from "solid-js"
 // CLIENT subpath only — the v2 barrel pulls Node-only deps that break the renderer (see ADR-008).
-import { createEngineClient, type EngineClient } from "../services/engine-client"
-import { streamEngineEvents } from "../services/engine-events"
+import { type EngineClient } from "../services/engine-client"
 import { authenticateMcp, createMcpControl, createMcpSignIns } from "../services/engine-mcp-signin"
 import type { ServerInfo } from "../sidebar/use-projects"
 import { isConnected, isDisabled, isPending, needsAuth } from "../extensions/use-extensions"
@@ -125,20 +124,16 @@ export function BackgroundProblemWatcher(props: { server: Accessor<ServerInfo | 
     listed = next
   })
 
-  async function follow(c: Client, signal: AbortSignal, gen: number) {
+  /** 只经服务器的共享事件流订阅(DESIGN-v033-core-reliability §4.3);没给就没有事件。 */
+  function follow(signal: AbortSignal, gen: number) {
     const onEvent = (_directory: string, event: { type: string }) => {
       if (gen !== generation) return
       if (event.type.startsWith("mcp") || event.type === "server.instance.disposed") void readStatus()
     }
     const shared = props.server()?.events
-    if (shared) {
-      const stop = shared(onEvent)
-      signal.addEventListener("abort", stop, { once: true })
-      return
-    }
-    await streamEngineEvents(c.api, onEvent, { signal, internalDirectories: c.internalDirectories }).catch(() => {
-      /* aborted on cleanup / transient */
-    })
+    if (!shared) return
+    const stop = shared(onEvent)
+    signal.addEventListener("abort", stop, { once: true })
   }
 
   onCleanup(
@@ -168,10 +163,10 @@ export function BackgroundProblemWatcher(props: { server: Accessor<ServerInfo | 
     })
     void startupQuietEnded().then(() => {
       if (disposed || gen !== generation) return
-      client = createEngineClient({ type: "sidecar", variant: "base", http: { url: info.baseUrl } }, info.fetch ? { fetch: info.fetch } : {})
+      client = info.client
       setWatching(true)
       void readStatus()
-      void follow(client, abort.signal, gen)
+      follow(abort.signal, gen)
     })
   })
 

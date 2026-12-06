@@ -22,6 +22,7 @@ import { createEngineServer, ServerConnection, useServer, type EngineServer } fr
 import { useServerSync } from "./stores/engine-sync"
 import { tabKey, useTabs } from "./stores/tabs"
 import { useTheme } from "./stores/theme"
+import { useWindowWorkspace } from "./stores/window-workspace"
 import type { Platform, PlatformStorage } from "./services/platform"
 import { RootShell, ShellRoutes, AppShell, WorkspaceTerminal, leaveBeforeDelete, setShellMode } from "./shell"
 import { recordWorkspaceOpen } from "./codepuppy-ui/workspace-writable"
@@ -242,6 +243,7 @@ function Window(props: { route: Accessor<Route>; engine: EngineServer }) {
   const sync = useServerSync()
   const tabs = useTabs()
   const theme = useTheme()
+  const windowWorkspace = useWindowWorkspace()
 
   // 窗口底色跟主题走(原生窗口在重绘前先用它铺底,避免闪白)。
   createEffect(() => {
@@ -258,7 +260,9 @@ function Window(props: { route: Accessor<Route>; engine: EngineServer }) {
   const serverInfo = createMemo<ServerInfo | undefined>(() => {
     const conn = server.current
     if (!conn) return undefined
-    return { baseUrl: conn.http.url, fetch: (input, init) => globalThis.fetch(input, init), events: (listener) => sync.on(listener), auth: sync }
+    const client = server.client()
+    if (!client) return undefined
+    return { baseUrl: conn.http.url, fetch: (input, init) => globalThis.fetch(input, init), events: (listener) => sync.on(listener), auth: sync, client }
   })
   const projects = useCodePuppyProjects(serverInfo)
   const serverKey = () => (server.current ? ServerConnection.key(server.current) : undefined)
@@ -274,7 +278,10 @@ function Window(props: { route: Accessor<Route>; engine: EngineServer }) {
   createEffect(() => {
     const id = sessionId()
     const draft = draftId()
-    const directory = id ? sync.session.directoryOf(id) : draft ? tabs.draft(draft)?.directory : undefined
+    // DESIGN-v033-core-reliability §4.2(#1920):重连 / 重载期间会话目录还没重新定位时沿用这个会话上次已解析的目录,终端不因此重建。
+    const located = id ? sync.session.directoryOf(id) : undefined
+    if (id && located) untrack(() => windowWorkspace.rememberSessionDirectory(id, located))
+    const directory = id ? (located ?? untrack(() => windowWorkspace.lastSessionDirectory(id))) : draft ? tabs.draft(draft)?.directory : undefined
     setWorkspaceDirectory(directory)
     // 当前页签进 `tabs.recent`:main 的模型目录探针与工作区围栏把它当首屏目录(重载、深链进来的会话也补一个带目录的页签)。
     const key = serverKey()
@@ -289,6 +296,8 @@ function Window(props: { route: Accessor<Route>; engine: EngineServer }) {
   const newChat = (directory?: string, prompt?: string) => {
     setShellMode("chat")
     const key = serverKey()
+    // 新对话入口是用户显式的重新开始:首页回到默认对话目录(ADR-025),不沿用上次在首页 chip 里选的项目。
+    if (!directory) windowWorkspace.chooseHome(undefined)
     if (!directory || !key) return navigate(hrefFor.home())
     const draft = tabs.newDraft({ server: key, directory })
     navigate(hrefFor.newSession(draft.draftID, prompt))

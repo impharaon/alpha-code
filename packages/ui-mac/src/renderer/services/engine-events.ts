@@ -265,10 +265,14 @@ export function createProjector(api: EngineApi, emit: EngineEmit, internalDirect
 }
 
 /** 订阅引擎事件流并投影;中止即退订。单个事件投影失败只记下,不断流。 */
-export async function streamEngineEvents(api: EngineApi, emit: EngineEmit, options: { signal: AbortSignal; internalDirectories?: () => Promise<EngineInternalDirectories> }) {
+export async function streamEngineEvents(
+  api: EngineApi,
+  emit: EngineEmit,
+  options: { signal: AbortSignal; internalDirectories?: () => Promise<EngineInternalDirectories>; /** 事件流上收到任何一帧(含心跳注释帧)。 */ onActivity?: () => void },
+) {
   const project = createProjector(api, emit, options.internalDirectories)
   try {
-    for await (const event of api.event.subscribe({ signal: options.signal })) await project(event).catch((error) => console.error("[engine] event projection failed", event.type, error))
+    for await (const event of api.event.subscribe({ signal: options.signal, onActivity: options.onActivity })) await project(event).catch((error) => console.error("[engine] event projection failed", event.type, error))
   } catch (error) {
     if (!options.signal.aborted) throw error
   }

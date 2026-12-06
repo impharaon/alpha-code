@@ -16,8 +16,7 @@ import { CN_MIRROR_ENV } from "../../shared/cn-mirrors"
 import { createStore } from "solid-js/store"
 import { createEffect, createMemo, createSignal, on, onCleanup, untrack, type Accessor } from "solid-js"
 // CLIENT subpath only — the v2 barrel pulls Node-only deps that break the renderer (see ADR-008).
-import { createEngineClient, type EngineClient } from "../services/engine-client"
-import { streamEngineEvents } from "../services/engine-events"
+import { type EngineClient } from "../services/engine-client"
 import { authenticateMcp as authenticateEngineMcp, createMcpControl, createMcpSignIns } from "../services/engine-mcp-signin"
 import type { ServerInfo } from "../sidebar/use-projects"
 import type { CatalogEntry, InstalledState, McpConfig, McpInstallSpec, RuntimeCheck } from "./catalog-types"
@@ -944,15 +943,11 @@ export function useExtensions(
         void loadHubView()
       }
     }
+    // 只经服务器的共享事件流(DESIGN-v033-core-reliability §4.3);没给就没有事件。
     const shared = server()?.events
-    if (shared) {
-      const stop = shared(onEvent)
-      abort.signal.addEventListener("abort", stop, { once: true })
-      return
-    }
-    await streamEngineEvents(c.api, onEvent, { signal: abort.signal, internalDirectories: c.internalDirectories }).catch(() => {
-      /* aborted on cleanup / transient */
-    })
+    if (!shared) return
+    const stop = shared(onEvent)
+    abort.signal.addEventListener("abort", stop, { once: true })
   }
 
   // A2 (lazy): stay dormant until the hub is first opened — no mcp.status fetch / 3rd SSE at startup.
@@ -966,7 +961,7 @@ export function useExtensions(
     activated = true
     const gen = ++generation
     abortRef = new AbortController()
-    client = createEngineClient({ type: "sidecar", variant: "base", http: { url: info.baseUrl } }, info.fetch ? { fetch: info.fetch } : {})
+    client = info.client
     setStore("mcp", {})
     void loadStatus()
     void loadInstalls()

@@ -9,7 +9,26 @@ import { createEngineSync, EngineSyncProvider, type EngineSync } from "./engine-
 
 /** 活动服务器的健康探测间隔(与冻结 app 同值)。 */
 export const HEALTH_POLL_MS = 10_000
-const HEALTH_TIMEOUT_MS = 3_000
+export const HEALTH_TIMEOUT_MS = 3_000
+/** 服务端事件流的心跳周期 —— 与 packages/server/src/handlers/event.ts 的 `Stream.tick("15 seconds")` 是同一个值(一致性检查在 engine-sync.test.ts)。 */
+export const SERVER_HEARTBEAT_MS = 15_000
+/** 事件流多久没有任何一帧(含心跳注释帧)就判半开、重订:两次心跳加一次探活超时(DESIGN-v033-core-reliability §4.1 规则 7)。 */
+export const STREAM_STALL_MS = 2 * SERVER_HEARTBEAT_MS + HEALTH_TIMEOUT_MS
+/** 「两次探活之间没有任何流活动」的探活失败到几次才算连不上(容忍一次瞬时失败的最小值)。 */
+const QUIET_FAILURES_LIMIT = 2
+
+export type EngineConnectionPhase = "cold-booting" | "unreachable" | "ready" | "reconnecting"
+export type EngineConnectionState = {
+  phase: EngineConnectionPhase
+  /** 进入当前 phase 的时刻(ms) */
+  since: number
+  /** 最近一次收到事件流任何一帧(含 `: heartbeat` 注释帧)的时刻;从未收到为 undefined */
+  lastActivityAt?: number
+  /** 「两次探活之间没有任何流活动」前提下连续失败的探活次数 */
+  quietProbeFailures: number
+  /** 这个服务器是否曾进入过 ready(探活成功或收到流活动都算) */
+  everReady: boolean
+}
 
 /** 同一服务器换了地址或口令就是另一个连接(新客户端);名字等展示字段不算。 */
 const identity = (conn: Conn.Any) => `${ServerConnection.key(conn)}\n${conn.http.url}\n${conn.http.username ?? ""}\n${conn.http.password ?? ""}`
@@ -21,9 +40,14 @@ export function createEngineServer(input: {
   servers: Accessor<readonly Conn.Any[]>
   client?: EngineClientOptions
   openLink?: (url: string) => void
+  now?: () => number
 }) {
-  const [state, setState] = createStore({ active: input.defaultServer, health: {} as Record<string, boolean | undefined> })
+  const now = input.now ?? Date.now
+  const [state, setState] = createStore({ active: input.defaultServer, connection: {} as Record<string, EngineConnectionState> })
   const clients = new Map<string, { identity: string; client: EngineClient; sync: EngineSync }>()
+  /** 每个服务器上一次探活结束的时刻(判「这次失败之前有没有流活动」)与上一次因停顿而重订的时刻。 */
+  const probedAt = new Map<string, number>()
+  const resubscribedAt = new Map<string, number>()
 
   // 运行中临时加入的连接(后台自动化引擎等);与传入清单按 key 去重,传入的优先。
   const [added, setAdded] = createStore<Conn.Http[]>([])
@@ -44,19 +68,57 @@ export function createEngineServer(input: {
     if (cached?.identity === identity(conn)) return cached
     cached?.sync.dispose()
     const client = createEngineClient(conn, input.client)
-    const created = { identity: identity(conn), client, sync: createEngineSync({ client, openLink: input.openLink }) }
+    const created = { identity: identity(conn), client, sync: createEngineSync({ client, openLink: input.openLink, onActivity: () => activity(resolved) }) }
     clients.set(resolved, created)
     return created
+  }
+
+  const connectionOf = (key: string): EngineConnectionState => state.connection[key] ?? { phase: "cold-booting", since: now(), quietProbeFailures: 0, everReady: false }
+  function update(key: string, change: Partial<EngineConnectionState>) {
+    const previous = connectionOf(key)
+    const next = { ...previous, ...change }
+    if (next.phase !== previous.phase || !state.connection[key]) next.since = now()
+    setState("connection", key, next)
+  }
+
+  /** 规则 3:收到任何一帧 ⇒ ready。 */
+  function activity(key: string) {
+    update(key, { lastActivityAt: now(), quietProbeFailures: 0, phase: "ready", everReady: true })
+  }
+
+  /** 规则 7:首次 ready 之后事件流停顿超过窗口 ⇒ 重订(不改 phase,HTTP 探活可能照样成功)。 */
+  function checkStall(key: string) {
+    const current = connectionOf(key)
+    if (!current.everReady) return
+    const reference = Math.max(current.lastActivityAt ?? current.since, resubscribedAt.get(key) ?? 0)
+    if (now() - reference <= STREAM_STALL_MS) return
+    resubscribedAt.set(key, now())
+    clients.get(key)?.sync.reconnect("stream-stall")
   }
 
   async function checkHealth(key: Conn.Key = state.active) {
     const target = entry(key)
     if (!target) return false
+    const resolved = ServerConnection.key(target.client.connection)
     const healthy = await Promise.race([
       target.client.health().then(() => true, () => false),
       new Promise<boolean>((resolve) => setTimeout(() => resolve(false), HEALTH_TIMEOUT_MS)),
     ])
-    setState("health", ServerConnection.key(target.client.connection), healthy)
+    const previousProbe = probedAt.get(resolved)
+    probedAt.set(resolved, now())
+    const current = connectionOf(resolved)
+    if (healthy) update(resolved, { quietProbeFailures: 0, phase: "ready", everReady: true })
+    else {
+      // 规则 4:上一次探活之后有过流活动(引擎在忙着推事件)的失败不计数。
+      const streamed = current.lastActivityAt !== undefined && (previousProbe === undefined || current.lastActivityAt > previousProbe)
+      const failures = streamed ? 0 : current.quietProbeFailures + 1
+      const quiet = failures >= QUIET_FAILURES_LIMIT
+      // 规则 5 / 6:首次 ready 前不足两次仍是「正在启动」;之后两次进入重连,并重订事件流。
+      const phase: EngineConnectionPhase = current.everReady ? (quiet ? "reconnecting" : current.phase) : quiet ? "unreachable" : "cold-booting"
+      update(resolved, { quietProbeFailures: failures, phase })
+      if (current.everReady && quiet) target.sync.reconnect("probe-failures")
+    }
+    checkStall(resolved)
     return healthy
   }
 
@@ -85,8 +147,10 @@ export function createEngineServer(input: {
     /** 活动(或指定)服务器的原生客户端。 */
     client: (key?: Conn.Key) => entry(key)?.client,
     sync: (key?: Conn.Key) => entry(key)?.sync,
-    /** undefined = 还没探过。 */
-    healthy: (key: Conn.Key = state.active) => state.health[key],
+    /** 这个服务器的连接状态(探活 + 事件流活动,DESIGN-v033-core-reliability §4.1)。 */
+    connection: (key: Conn.Key = state.active): EngineConnectionState => connectionOf(key),
+    /** phase === "ready" 的派生。 */
+    healthy: (key: Conn.Key = state.active) => connectionOf(key).phase === "ready",
     checkHealth,
     /** 定时探活动服务器;返回停止函数。 */
     pollHealth() {

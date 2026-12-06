@@ -241,6 +241,7 @@ const desktopCalls: string[] = []
 const desktopIpcCalls: string[] = []
 const desktopResults = new Map<string, unknown>()
 const realUseExtensionsModule = await import("../src/renderer/extensions/use-extensions")
+const { serverInfoFor } = await import("./server-info.fixture")
 const realUseExtensions = realUseExtensionsModule.useExtensions
 let hubApi: ReturnType<typeof realUseExtensions>
 mock.module("../src/renderer/extensions/use-extensions", () => ({
@@ -393,7 +394,7 @@ document.body.append(root)
 const toastHost = document.body.appendChild(document.createElement("div"))
 const disposeToasts = render(() => createComponent(ToastViewport, {}), toastHost)
 const disposeHub = render(
-  () => createComponent(ExtensionHub, { server: () => ({ baseUrl: "http://127.0.0.1:39131" }), open: () => true, onClose: () => {}, directories }),
+  () => createComponent(ExtensionHub, { server: ((info) => () => info)(serverInfoFor({ baseUrl: "http://127.0.0.1:39131" })), open: () => true, onClose: () => {}, directories }),
   root,
 )
 

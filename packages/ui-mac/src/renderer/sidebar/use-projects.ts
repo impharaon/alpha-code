@@ -7,8 +7,7 @@ import { setSessionNetworkTier } from "../codepuppy-ui/network-egress"
 import { createStore, produce } from "solid-js/store"
 import { createEffect, onCleanup, type Accessor } from "solid-js"
 import type { EngineEvent, ModelSelection as ModelRef, Session } from "../../shared/engine-types"
-import { createEngineClient, type EngineClient } from "../services/engine-client"
-import { streamEngineEvents } from "../services/engine-events"
+import { type EngineClient } from "../services/engine-client"
 import type { McpAuthenticator } from "../extensions/package-account-auth"
 import type { SidecarGenerationState } from "../../preload/types"
 import { projectLabel } from "./route"
@@ -28,7 +27,8 @@ import { tierAgent, v1CommandModelFields, v1PromptModelFields, type PermMode } f
 
 /**
  * I8:renderer 只拿到引擎源地址;认证头由 main 对引擎源补上(`#1668`)。`events` = 壳层同一服务器的事件流
- * (stores/engine-sync 的 `on`),给了就不再单独订一条;没给(组件测试)就自己订。
+ * (stores/engine-sync 的 `on`),是唯一的事件来源 —— 没给就没有事件(组件测试自己注入假的);`client` = 该服务器唯一的原生客户端
+ * (EngineServer.client),hook 不再自建(DESIGN-v033-core-reliability §4.3)。
  */
 export interface ServerInfo {
   baseUrl: string
@@ -36,6 +36,8 @@ export interface ServerInfo {
   events?: (listener: (directory: string, event: EngineEvent) => void) => () => void
   /** 连接器授权走窗口的同一份登录登记(登录对话框据此显示)。 */
   auth?: McpAuthenticator
+  /** 该服务器唯一的原生客户端 = EngineServer.client(key)。 */
+  client: EngineClient
 }
 
 export interface CodePuppySession {
@@ -591,37 +593,11 @@ export function useCodePuppyProjects(
     const gen = generation
     const abort = abortRef
     const shared = serverInfo?.events
-    if (shared) {
-      const stop = shared((directory, event) => {
-        if (gen === generation) onEvent(directory, event)
-      })
-      abort.signal.addEventListener("abort", stop, { once: true })
-      return
-    }
-    let retry = 0
-    let connected = false
-    while (gen === generation && !abort.signal.aborted) {
-      try {
-        await streamEngineEvents(
-          c.api,
-          (directory, event) => {
-            if (gen !== generation) return
-            if (event.type === "server.connected") {
-              retry = 0
-              if (connected) notifySseReconnected()
-              connected = true
-            }
-            onEvent(directory, event)
-          },
-          { signal: abort.signal, internalDirectories: c.internalDirectories },
-        )
-      } catch {
-        // The sidecar generation bridge normally rebuilds the client. This bounded loop also covers
-        // an isolated stream drop without requiring a page reload.
-      }
-      if (gen !== generation || abort.signal.aborted) return
-      await new Promise((resolve) => setTimeout(resolve, Math.min(4_000, 250 * 2 ** retry++)))
-    }
+    if (!shared) return
+    const stop = shared((directory, event) => {
+      if (gen === generation) onEvent(directory, event)
+    })
+    abort.signal.addEventListener("abort", stop, { once: true })
   }
 
   let abortRef = new AbortController()
@@ -639,7 +615,7 @@ export function useCodePuppyProjects(
     abortRef.abort()
     abortRef = new AbortController()
     connectedSidecarGeneration = sidecarGeneration
-    client = createEngineClient({ type: "sidecar", variant: "base", http: { url: info.baseUrl } }, info.fetch ? { fetch: info.fetch } : {})
+    client = info.client
     markStartupTimeline("renderer.projects.connect", { reason, generation: sidecarGeneration })
 
     void loadProjects()
@@ -657,8 +633,7 @@ export function useCodePuppyProjects(
     probeOverrides?.probe ??
     (async (info: ServerInfo): Promise<boolean> => {
       try {
-        const probe = createEngineClient({ type: "sidecar", variant: "base", http: { url: info.baseUrl } }, info.fetch ? { fetch: info.fetch } : {})
-        return await Promise.race([probe.health().then(() => true), new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 2_000))])
+        return await Promise.race([info.client.health().then(() => true), new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 2_000))])
       } catch {
         return false
       }

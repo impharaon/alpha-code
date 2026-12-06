@@ -14,6 +14,7 @@ import { HomeRightPanel } from "./home-right-panel"
 import { noteHomeComposerUnmountDraft } from "./home-draft-discard-notice"
 import { launchDraftPending } from "./launch-draft-handoff"
 import { createDefaultWorkspaceDir } from "./default-workspace"
+import { useWindowWorkspace } from "../stores/window-workspace"
 import { CodePuppyWorkspaceChip, visibleWorkspaces } from "./workspace-chip"
 import { useWorkspaceWritable } from "./workspace-writable"
 import { pushToast } from "./Toast"
@@ -48,7 +49,16 @@ export function CodePuppyHome(props: {
 
   const visibleProjects = createMemo(() => visibleWorkspaces(store.projects))
 
-  const [chosenWs, setChosenWs] = createSignal<string | undefined>(undefined)
+  // DESIGN-v033-core-reliability §4.2(#1920):显式选择住在窗口级,连接门、重连、整页重载都不清除;只对它所属的服务器生效。
+  const windowWorkspace = useWindowWorkspace()
+  const chosenWs = () => {
+    const choice = windowWorkspace.homeChoice()
+    return choice && choice.serverKey === props.serverKey() ? choice.directory : undefined
+  }
+  const setChosenWs = (directory: string | undefined) => {
+    const serverKey = props.serverKey()
+    windowWorkspace.chooseHome(directory && serverKey ? { serverKey, directory } : undefined)
+  }
   const [wsOpen, setWsOpen] = createSignal(false)
 
   // REQ-071/ADR-025(2026-07-28 修订):未显式选择 ⇒ **默认对话目录 `~/Alpha` 权威**。原先是

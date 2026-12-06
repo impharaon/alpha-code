@@ -61,13 +61,17 @@ export function startAutomationScheduler(deps: { awaitServer: (directory: string
   tick.unref()
 }
 
-/** 全量重排(启动/resume/任务增删改/暂停切换后调用,幂等)。 */
+/**
+ * 全量重排(启动/resume/任务增删改/暂停切换后调用,幂等)。保存、删除、启停、全部暂停都经这里,
+ * 左栏只在收到 `automation-event` 时刷新 ⇒ 每条路径末尾都发一次 `tasks-changed`(§4.4,`#1908` F04)。
+ */
 export function rearmAutomations(): void {
   for (const t of timers.values()) clearTimeout(t)
   timers.clear()
   const state = readAutomationState()
   if (state.pausedAll) {
     plannedAt.clear()
+    broadcast({ type: "tasks-changed" })
     return
   }
   const now = new Date()
@@ -79,6 +83,7 @@ export function rearmAutomations(): void {
     armTask(task, now)
   }
   for (const id of [...plannedAt.keys()]) if (!alive.has(id)) plannedAt.delete(id)
+  broadcast({ type: "tasks-changed" })
 }
 
 function armTask(task: AutomationTask, now: Date): void {

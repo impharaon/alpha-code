@@ -279,11 +279,27 @@ const OUT_OF_FLOW = /^(fixed|absolute)(\s*!important)?$/i
 // 主体是伪元素(::before 之类)时,定位的是页面里画出来的那一层,不是页面根本身。
 const PSEUDO_ELEMENT = /::|:(before|after|first-line|first-letter)(?![\w-])/i
 
-/** 规则落到的元素里有没有页面根(data-top-level-page,或以 -page 结尾的类)。 */
+/** 只留最外层:括号与方括号里的内容去掉(:is(…, ::before) 里的伪元素不让整个主体变成伪元素)。 */
+function outerLevel(compound: string): string {
+  let depth = 0
+  let text = ""
+  for (const ch of compound) {
+    if (ch === "(" || ch === "[") {
+      if (depth === 0) text += ch
+      depth++
+    } else if (ch === ")" || ch === "]") {
+      depth = Math.max(0, depth - 1)
+      if (depth === 0) text += ch
+    } else if (depth === 0) text += ch
+  }
+  return text
+}
+
+/** 规则落到的元素里有没有页面根(data-top-level-page,或以 -page 结尾的类)。主体本身是伪元素才不算。 */
 export function targetsPageRoot(selector: string): boolean {
   return splitSelectorList(selector).some((one) => {
     const subject = withoutNegationsAndStrings(subjectCompound(one))
-    return PAGE_ROOT_MARKER.test(subject) && !PSEUDO_ELEMENT.test(subject)
+    return PAGE_ROOT_MARKER.test(subject) && !PSEUDO_ELEMENT.test(outerLevel(subject))
   })
 }
 

@@ -37,7 +37,7 @@ export function ExtensionsSidebar(props: { projectDir?: string; onSearch: () => 
   const inSection = createMemo(() => installed().filter((entry) => entry.sections.includes(hubSection())))
   const countOf = (section: HubSection) => installed().filter((entry) => entry.sections.includes(section)).length
   const open = (entry: InstalledEntry) => {
-    if (entry.kind === "package") openPackageManagement(entry.packageId, hubSection())
+    if (entry.kind === "package") openPackageManagement(entry.packageId, hubSection(), entry.packageScope)
     else openExtHubAt(entry.sections[0], installedRowKey(entry.type, entry.name))
   }
   return (

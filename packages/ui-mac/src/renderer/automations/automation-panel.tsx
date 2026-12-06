@@ -172,9 +172,11 @@ export function AutomationPanel() {
   const onKey = (e: KeyboardEvent) => {
     if (e.key !== "Escape" || !automationOpen()) return
     // #1908:页面在外壳主区里,与 ⌘K、结果抽屉这类叠层并存。别处已经处理掉的 Esc,或页外还开着对话框时,
-    // 这一下 Esc 归那一层;页面自己的内嵌确认(页内的 role="alertdialog")不算,Esc 照旧从编辑退回列表。
+    // 这一下 Esc 归那一层。页面自己的内嵌确认(页内的 role="alertdialog")在场时,Esc 只收起这个确认,
+    // 没保存的编辑原样留着;再按一次才从编辑退回列表。
     if (e.defaultPrevented) return
     if ([...document.querySelectorAll('[role="dialog"], [role="alertdialog"]')].some((overlay) => !pageRoot?.contains(overlay))) return
+    if (standardConfirmOpen()) return void setStandardConfirmOpen(false)
     if (view() === "edit") return backToList()
     setAutomationOpen(false)
   }

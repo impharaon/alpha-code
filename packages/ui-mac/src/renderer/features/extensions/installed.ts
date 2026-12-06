@@ -2,12 +2,12 @@
 // 读同一份。包以包为一条(显示名,永不取包键),包内组件不单列;只看全局与当前项目的包,归属与条目键都带作用域 ——
 // 同名的全局包与项目包、全局安装与项目安装各自成一条,互不顶替。
 import type { InstallLedgerView, InstallReceiptType, InstalledPackageV1, InstalledPackagesResultV1 } from "../../../preload/types"
-import type { HubSection } from "../../extensions/ext-hub-state"
+import type { HubSection, PackageManagementTarget, PackageScopeRef } from "../../extensions/ext-hub-state"
 
 type Scope = "global" | "project"
 
 export type InstalledEntry =
-  | { kind: "package"; key: `package:${Scope}:${string}`; packageId: string; name: string; sections: readonly HubSection[]; scope: Scope }
+  | { kind: "package"; key: `package:${Scope}:${string}`; packageId: string; name: string; sections: readonly HubSection[]; scope: Scope; packageScope: PackageScopeRef }
   | { kind: "item"; key: string; name: string; type: InstallReceiptType; sections: readonly [HubSection]; scope: Scope }
 
 const HUB_ORDER: readonly HubSection[] = ["connectors", "skills", "agents"]
@@ -25,6 +25,21 @@ export function packageOwnerKey(scope: Scope, kind: string, name: string): strin
 }
 
 const scopeOf = (pack: Pick<InstalledPackageV1, "effect">): Scope => (pack.effect ? "project" : "global")
+
+/** 包装在哪里(打开它的管理页时带上,同一个包装在全局与项目里时才分得清)。 */
+export function packageScopeOf(pack: Pick<InstalledPackageV1, "effect">): PackageScopeRef {
+  return pack.effect ? { kind: "project", projectPath: pack.effect.projectPath } : { kind: "global" }
+}
+
+/** 管理目标对应的那个已装包:给了作用域就按 id 与作用域一起找,没给只按 id(第一份)。 */
+export function findManagedPackage<T extends Pick<InstalledPackageV1, "packageId" | "effect">>(packages: readonly T[], target: PackageManagementTarget): T | undefined {
+  const scope = target.scope
+  return packages.find((pack) => {
+    if (pack.packageId !== target.packageId) return false
+    if (!scope) return true
+    return scope.kind === "global" ? !pack.effect : pack.effect?.projectPath === scope.projectPath
+  })
+}
 
 /** 当前看得见的包:全局包,加上落在当前项目的项目包。 */
 const visible = (pack: InstalledPackageV1, projectDir?: string) => !pack.effect || pack.effect.projectPath === projectDir
@@ -61,7 +76,7 @@ export function installedEntries(packages: InstalledPackagesResultV1, ledger: In
   for (const pack of packages.packages) {
     if (!visible(pack, projectDir)) continue
     const scope = scopeOf(pack)
-    entries.push({ kind: "package", key: `package:${scope}:${pack.packageId}`, packageId: pack.packageId, name: packageLabel(pack), sections: packageSections(pack), scope })
+    entries.push({ kind: "package", key: `package:${scope}:${pack.packageId}`, packageId: pack.packageId, name: packageLabel(pack), sections: packageSections(pack), scope, packageScope: packageScopeOf(pack) })
   }
   const owners = packageOwners(packages.packages, projectDir)
   const items = new Map<string, InstalledEntry>()

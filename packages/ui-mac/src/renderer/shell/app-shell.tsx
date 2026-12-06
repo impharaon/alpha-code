@@ -178,7 +178,7 @@ export function AppShell(props: AppShellProps) {
       group: "扩展" as const,
       items: () =>
         extensionItems(installed(), (item) =>
-          item.kind === "package" ? openPackageManagement(item.packageId, item.sections[0]) : openExtHubAt(item.sections[0], installedRowKey(item.type, item.name)),
+          item.kind === "package" ? openPackageManagement(item.packageId, item.sections[0], item.packageScope) : openExtHubAt(item.sections[0], installedRowKey(item.type, item.name)),
         ),
     },
     { group: "快捷操作" as const, items: () => [...problemItems(unresolvedProblems(), takeProblemAction, () => setShellMode("chat")), ...commandItems(command.options(), mac())] },

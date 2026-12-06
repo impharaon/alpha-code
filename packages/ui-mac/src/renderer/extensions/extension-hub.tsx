@@ -74,8 +74,8 @@ const MCP_ADDRESS_REJECTION_KEY = {
 import type { AuthorizationConfirmationWire, CapabilityDiffWire } from "../../shared/ext-capability-authorization"
 import type { Catalog, CatalogEntry, InstalledState } from "./catalog-types"
 import type { AuthState, InstallReceipt, InstallReceiptType, InstalledPackageV1 } from "../../preload/types"
-import { hubNavigation, hubSection, installedRowKey, setHubSection, takeHubLocateTarget, takePackageManagementTarget, type HubSection } from "./ext-hub-state"
-import { packageLabel, packageOwnerKey, packageOwners, packageSections, sectionOfType } from "../features/extensions"
+import { hubNavigation, hubSection, installedRowKey, setHubSection, takeHubLocateTarget, takePackageManagementRequest, type HubSection, type PackageManagementTarget } from "./ext-hub-state"
+import { findManagedPackage, packageLabel, packageOwnerKey, packageOwners, packageScopeOf, packageSections, sectionOfType } from "../features/extensions"
 import { sidebarCollapsed } from "../sidebar/sidebar-state"
 import { parseFailureCode } from "@opencode/schema/codepuppy-net-failure"
 import { extensionError, mcpFailureReason, catalogDescription, iconFor, iconForRow, MoreMenu, PackageLogo, typeLabel, Svg, HubIc, KitIc, lineIconFor, RowStatus, type MoreMenuItem } from "./ext-presentation"
@@ -461,7 +461,12 @@ export function ExtensionHub(props: {
     })
   // REQ-019 T2:详情页目标(catalog 条目或引擎 agent)。非空 = 当前 tab 内下钻显示详情页。
   const [detail, setDetail] = createSignal<DetailTarget | null>(null)
-  const [managedPackageId, setManagedPackageId] = createSignal<string | null>(null)
+  // 管理页的目标:包 id 加作用域(#1908:同一个包装在全局与本项目时两份分得清;只知道 id 的入口不带作用域)。
+  const [managedTarget, setManagedTarget] = createSignal<PackageManagementTarget | null>(null)
+  const managedPackageId = () => managedTarget()?.packageId ?? null
+  const setManagedPackageId = (packageId: string | null) => setManagedTarget(packageId === null ? null : { packageId })
+  /** 从一行已装包打开它的管理页:带上这一份的作用域。 */
+  const managePackage = (pack: InstalledPackageV1) => setManagedTarget({ packageId: pack.packageId, scope: packageScopeOf(pack) })
   // 管理页名称下的说明:与列表行同一来源(目录视图 → 目录条目 → 组成类型)。
   const managedDescription = (pack: InstalledPackageV1) => {
     const entry = installableEntries().find((candidate) => candidate.id === pack.packageId)
@@ -471,22 +476,13 @@ export function ExtensionHub(props: {
       packageComponentEntries(pack.components).map((component) => typeLabel(component.kind as InstallReceipt["type"])).join(" · ")
     )
   }
-  const managedPackage = () => { const state = installedPackages(); return state?.ok ? state.packages.find((pack) => pack.packageId === managedPackageId()) : undefined }
-  // #1908 F03:每一次从外面进入定制中心或切换分类(侧栏、⌘K、页签、「查看」……都经 ext-hub-state 计一次导航)都离开
-  // 旧的详情 / 管理页;导航带着包就停在那个包的管理页,并在它出现时把焦点交给标题。
+  const managedPackage = () => {
+    const state = installedPackages()
+    const target = managedTarget()
+    return state?.ok && target ? findManagedPackage(state.packages, target) : undefined
+  }
+  // 导航指向一个包时,它的管理页出现就把焦点交给标题(只这一次;导航效果在下面,分段声明之后)。
   const [focusManaged, setFocusManaged] = createSignal(false)
-  createEffect(
-    on([hubNavigation, () => props.open()], ([, open]) => {
-      if (!open) return
-      setDetail(null)
-      setManagedPackageId(null)
-      setManagedNativeKey(null)
-      const target = takePackageManagementTarget()
-      if (!target) return
-      setManagedPackageId(target)
-      setFocusManaged(true)
-    }),
-  )
   createEffect(() => {
     if (!focusManaged() || !managedPackage()) return
     setFocusManaged(false)
@@ -494,7 +490,11 @@ export function ExtensionHub(props: {
   })
   createEffect(() => {
     const state = installedPackages()
-    if (managedPackageId() && !installedPackages.loading && state?.ok && !managedPackage()) setManagedPackageId(null)
+    if (managedPackageId() && !installedPackages.loading && state?.ok && !managedPackage()) {
+      // 指向的包已不在:回到列表,这次指向的焦点也作废(之后从列表里点开别的包不被它抢走焦点)。
+      setManagedPackageId(null)
+      setFocusManaged(false)
+    }
   })
   // 安装确认框 + #348 capability 授权两阶段状态机 —— REQ-234 `#1531` 起住在 install-confirm.tsx,与 agent 安装守望者共用
   // 同一份(这里是定制中心那一个实例)。Skill 在这里直装(Q1),plugin 只从详情页进确认框(Q2)。
@@ -729,6 +729,24 @@ export function ExtensionHub(props: {
     setSegment("recommended")
     setHubSection(key)
   }
+  // #1908 F03:每一次从外面进入定制中心或切换分类(左栏、⌘K、页签、「查看」……都经 ext-hub-state 计一次导航)都离开
+  // 旧的详情 / 管理页,与页签一样清掉本页搜索、分段回到「推荐」(侧栏展开时没有页签,换分类只走这里);
+  // 导航带着包就停在那个包(按作用域)的管理页,并在它出现时把焦点交给标题。
+  createEffect(
+    on([hubNavigation, () => props.open()], ([, open]) => {
+      if (!open) return
+      setDetail(null)
+      setManagedPackageId(null)
+      setManagedNativeKey(null)
+      setQuery("")
+      setSegment("recommended")
+      setFocusManaged(false)
+      const target = takePackageManagementRequest()
+      if (!target) return
+      setManagedTarget(target)
+      setFocusManaged(true)
+    }),
+  )
   const openEntryDetail = (e: CatalogEntry) => setDetail({ kind: "entry", entry: e })
   const openPackageDetail = (view: CatalogPackageViewV1) =>
     setDetail({ kind: "package", view: currentPackageView(view), source: catalogSource() })
@@ -1657,7 +1675,7 @@ export function ExtensionHub(props: {
       label: t("codepuppy.ext.packageManage"),
       onSelect: () => {
         setDetail(null)
-        setManagedPackageId(pack.packageId)
+        managePackage(pack)
       },
     },
     {
@@ -1732,7 +1750,7 @@ export function ExtensionHub(props: {
           },
         ]
       if (auth.items.some((item) => item.kind === "secret" && !item.saved))
-        return [{ key: "token", label: t("codepuppy.ext.packageFillToken"), separatorAfter: true, onSelect: () => setManagedPackageId(pack().packageId) }]
+        return [{ key: "token", label: t("codepuppy.ext.packageFillToken"), separatorAfter: true, onSelect: () => managePackage(pack()) }]
       return []
     }
     // 说明行只有一行;非目录来源(本地文件夹、我的插件、市场)把来源接在后面,同名的包才分得清。
@@ -1821,7 +1839,7 @@ export function ExtensionHub(props: {
     }
     return (
       <Show when={runtimePlugins.rows().find(item => item.packageId === pack().packageId && item.scopeKey === (pack().effect?.projectPathHash ?? ""))} fallback={<DeclarativePackageRow />}>
-        {item => <RuntimePluginRow item={item()} changed={refreshRuntimePlugins} manage={() => setManagedPackageId(pack().packageId)} />}
+        {item => <RuntimePluginRow item={item()} changed={refreshRuntimePlugins} manage={() => managePackage(pack())} />}
       </Show>
     )
     function DeclarativePackageRow() { return (
@@ -1830,7 +1848,7 @@ export function ExtensionHub(props: {
         data-installed-package={pack().packageId}
         data-package-origin={pack().origin ?? ""}
         data-clickable=""
-        onClick={() => setManagedPackageId(pack().packageId)}
+        onClick={() => managePackage(pack())}
       >
         <span class="codepuppy-ext-kit-ic">
           <Show when={lineIconFor(pack().packageId)} fallback={

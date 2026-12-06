@@ -36,6 +36,32 @@ describe("command palette ranking", () => {
     expect(GROUP_ORDER[0]).toBe("设置")
   })
 
+  test("a non-empty query orders groups by their best match, ties keep the approved order; an exact session title comes first (#1959)", () => {
+    const local = [
+      item("set", "设置", "对话", { keywords: ["新对话"] }),
+      item("ses", "对话", "新对话"),
+      item("cmd", "快捷操作", "新建对话"),
+    ]
+    const ranked = rankItems("新对话", local)
+    expect(ranked.map((entry) => entry.group)).toEqual(["对话", "设置", "快捷操作"])
+    // 默认高亮是第一项:完全相同的会话标题。
+    expect(ranked[0]!.items[0]!.id).toBe("ses")
+
+    const tied = rankItems("git", [item("set", "设置", "github"), item("cmd", "快捷操作", "git"), item("ext", "扩展", "git")])
+    expect(tied.map((entry) => entry.group)).toEqual(["扩展", "快捷操作", "设置"])
+
+    // 空查询仍按固定组序。
+    expect(rankItems("", local).map((entry) => entry.group)).toEqual(["设置", "对话", "快捷操作"])
+  })
+
+  test("remote results take part in group ordering by the same score and keep the source's order inside their group (#1959)", () => {
+    const local = [item("ses", "对话", "readme 修订")]
+    const remote = [item("f1", "项目文件", "readme-old.txt"), item("f2", "项目文件", "README")]
+    const ranked = rankItems("readme", local, remote)
+    expect(ranked.map((entry) => entry.group)).toEqual(["项目文件", "对话"])
+    expect(ranked[0]!.items.map((entry) => entry.id)).toEqual(["f1", "f2"])
+  })
+
   test("empty query shows every source in order with the smaller cap, and remote results append to their group", () => {
     const local = Array.from({ length: 9 }, (_, i) => item(`s${i}`, "对话", `会话 ${i}`))
     const ranked = rankItems("", local, [item("f", "项目文件", "src/app.ts")])

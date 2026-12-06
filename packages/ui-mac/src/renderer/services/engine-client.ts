@@ -321,7 +321,10 @@ export function createEngineClient(conn: Conn.Any, options: EngineClientOptions 
       try {
         await selectAgent(sessionID, body.agent)
         await selectModel(sessionID, body.model, body.variant)
-      } catch {
+      } catch (error) {
+        // 会话已不存在要照实报出来:调用方据此放弃这个会话(首页重建),而不是一直对着它重试。
+        const failure = classifySendFailure(error)
+        if (failure.kind === "definite" && failure.error === "session-not-found") return { admitted: false, failure }
         return { admitted: false, failure: { kind: "definite", error: "selection-failed" } }
       }
       const target = { sessionID, id: body.messageID, delivery: body.delivery }

@@ -909,11 +909,11 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
   // REQ-085(#259):home 模式下,`startChat` 可能"session 建成但首条消息没投递成功"——原地
   // 重试如果无脑重跑 `startChat`,会在同一份失败草稿上再建一个新 session,留下一具打不开的
   // 空壳(AC3 明令禁止"重试产生重复 Session")。这里记下上一次已建成但未投递成功的
-  // {directory, sessionID};下次提交若目录未变就把它传回 `startChat` 复用,只重投递消息、
-  // 不重建 session。目录变了(用户显式换了工作区,或换代/登出把整条链拉到不同 generation)
-  // 视为放弃那个孤儿——不同目录/generation 下这个 id 不一定还能用,盲目复用会把"投递失败"
-  // 换成"session not found"这种更难恢复的错误,不如老实重新建一个。
-  let homePendingSession: { directory: string; sessionID: string } | undefined
+  // {serverKey, directory, sessionID};下次提交若服务器与目录都没变就把它传回 `startChat` 复用,
+  // 只重投递消息(同一 messageID,引擎幂等 + 只读对账)、不重建 session。同一服务器换血(sidecar 重启)
+  // 不放弃它:会话还在库里,忘掉它重试就会多建一个空壳、换一个 messageID。换了服务器或目录视为放弃;
+  // 引擎回 session-not-found(会话真的没了)也放弃,下一次老实重建。
+  let homePendingSession: { serverKey: string | undefined; directory: string; sessionID: string } | undefined
   // `#1918`(DESIGN-v033 §4.7):上一次未确认受理的提交快照。内容与落点不变再按发送 = 同一 messageID(引擎幂等);
   // 一改即作废重铸。只在引擎确认受理之后清掉。
   let pendingSubmission: PromptSubmission | undefined
@@ -1925,9 +1925,11 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
       await whenSettled(submittedServerKey, dir)
       if (interrupted()) return
       if (props.mode === "home") {
-        // REQ-085(#259):目录不变才复用上一次的孤儿 session——换目录等于放弃它,老实重建。
+        // REQ-085(#259):服务器与目录都不变才复用上一次的孤儿 session——换了任一个等于放弃它,老实重建。
         const reuseSessionID =
-          homePendingSession && homePendingSession.directory === dir ? homePendingSession.sessionID : undefined
+          homePendingSession && homePendingSession.serverKey === submittedServerKey && homePendingSession.directory === dir
+            ? homePendingSession.sessionID
+            : undefined
         const submission = (pendingSubmission = promptSubmission(pendingSubmission, {
           directory: dir,
           sessionID: reuseSessionID,
@@ -1941,22 +1943,20 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
           perm: submittedPerm,
           existingSessionID: reuseSessionID,
           onSessionCreated: (createdId) => {
-            homePendingSession = { directory: dir, sessionID: createdId }
+            homePendingSession = { serverKey: submittedServerKey, directory: dir, sessionID: createdId }
             // 建好会话后回填:下次在同一会话上重发仍是同一份提交、同一 messageID。
             if (pendingSubmission === submission) pendingSubmission = { ...submission, sessionID: createdId }
           },
         })
-        if (interrupted()) {
-          // 换代/登出打断了在途请求:后续重试极可能落在不同的 generation 上,这个 id 未必
-          // 还能用——盲目复用会把"投递失败"换成"session not found",不如老实重建。
-          homePendingSession = undefined
-          return
-        }
         if (!("sessionID" in started)) {
-          // 未确认受理:草稿与 messageID 都留着,用户再按发送即同 id 幂等重发(不自动重发)。
-          pushToast({ kind: "error", title: t("codepuppy.composer.sendFailed") })
+          // 未确认受理:草稿与 messageID 都留着,用户再按发送即同 id 幂等重发(不自动重发)。换血打断时同样保留
+          // 原会话与提交身份 —— 重试回到原会话只读对账。只有会话真的没了才放弃它。
+          if (started.kind === "definite" && started.error === "session-not-found") homePendingSession = undefined
+          // 换血打断的那一次已由恢复提示说明,不再叠一条发送失败。
+          if (!interrupted()) pushToast({ kind: "error", title: t("codepuppy.composer.sendFailed") })
           return
         }
+        // 引擎已确认受理:这是事实,换血不撤回它 —— 照常清草稿、进入会话,否则用户再按一次就是重复发送。
         const id = started.sessionID
         // 整条链(含消息投递)成功落定:不再是待重试的孤儿,清掉记账。
         homePendingSession = undefined
@@ -2065,8 +2065,8 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
         if (!interrupted()) pushToast({ kind: "error", title: t("codepuppy.composer.sendFailed") })
         return
       }
+      // 引擎已确认受理:换血打断也照常清草稿(受理是事实;留着草稿,再按一次就是重复发送)。
       pendingSubmission = undefined
-      if (interrupted()) return
       setText("")
       setMentions([])
       setAttachments([])

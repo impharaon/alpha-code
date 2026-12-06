@@ -3,13 +3,13 @@ id: DESIGN-v033-core-reliability
 title: 0.3.3 核心可靠性接缝（引擎活性、Location 级收敛、回合准入、遮盖故障隔离）技术设计
 summary: 冻结 Wave 0-A 三簇的跨层契约：引擎连接门不再因探活失败卸载工作台、每服务器单客户端单事件流、重载只发差集且仅用户「立即重载」可强制、声明式插件与连接器变更在 Location 内收敛不重启引擎、凭据拉取超时不再重启引擎；发送带客户端 messageID 幂等对账、普通发送一律排队、回合阶段投影与空回合判定；冷启动时 MCP 收敛不再扣住插件就绪闩；遮盖诊断零秘密、执行事实与正文分两层、失败写入接地。
 kind: tech-design
-status: draft
+status: approved
 spec: SPEC-desktop-ux-standardization
 spec_version: 1
 review:
-  rounds: 0
-  reviewed_sha: ""
-  verdict: ""
+  rounds: 1
+  reviewed_sha: 13d09f9814
+  verdict: approved
 owners: [owner]
 last_reviewed: 2026-12-06
 ---
@@ -109,11 +109,11 @@ last_reviewed: 2026-12-06
 
 ### 4.1 引擎连接生命周期（`#1918`、`#1919`、`#1920`）
 
-权威：`renderer/stores/engine-server.tsx` 的 `EngineServer`（server 级，ADR-056 决定 4）。连接门 `shell/root.tsx` 只消费它的投影。
+权威：`renderer/stores/engine-server.tsx` 的 `EngineServer`（server 级，ADR-056 决定 4）。连接门 `shell/root.tsx` 只消费它的投影；传输由 `stores/engine-sync.tsx` 持有。
 
 ```ts
 // stores/engine-server.tsx —— 每个服务器 key 一份
-export type EngineConnectionPhase = "cold-booting" | "ready" | "reconnecting"
+export type EngineConnectionPhase = "cold-booting" | "unreachable" | "ready" | "reconnecting"
 export type EngineConnectionState = {
   phase: EngineConnectionPhase
   /** 进入当前 phase 的时刻(ms) */
@@ -122,34 +122,42 @@ export type EngineConnectionState = {
   lastActivityAt?: number
   /** 「两次探活之间没有任何流活动」前提下连续失败的探活次数 */
   quietProbeFailures: number
-  /** 这个服务器是否曾进入过 ready(决定连接门的渲染方式) */
+  /** 这个服务器是否曾进入过 ready(探活成功或收到流活动都算) */
   everReady: boolean
 }
 // EngineServer 新增只读访问器;既有 healthy(key) 保留为 phase === "ready" 的派生,不再单独写入
 connection(key?: Conn.Key): EngineConnectionState
+
+// stores/engine-sync.tsx —— 开口
+createEngineSync(input: { client: EngineClient; openLink?: (url: string) => void; onActivity?: () => void })
+/** 非终结:中止当前事件流,由 `start()` 的既有循环立即重订;不清 store、不换 client、不触发 dispose */
+EngineSync.reconnect(reason: "stream-stall" | "probe-failures"): void
 ```
 
 推导规则（冻结）：
 
-1. **输入只有两个**：事件流活动（`streamEngineEvents` 把 `onActivity` 透传给 `EngineSync`，由 sync 回报给 server，见 §4.3）与既有探活（`HEALTH_POLL_MS`、`HEALTH_TIMEOUT_MS` 原值不变）。
-2. 探活成功 ⇒ `quietProbeFailures = 0`，`phase = "ready"`，`everReady = true`。
-3. 收到任何流活动 ⇒ 更新 `lastActivityAt`、`quietProbeFailures = 0`；`phase` 若非 `ready` 则转 `ready`。
-4. 探活失败（含超时）时，只有「上一次探活之后没有任何流活动」才计数：`quietProbeFailures += 1`；否则不计。
-5. `everReady && quietProbeFailures >= 2` ⇒ `phase = "reconnecting"`，并**主动替换传输**：中止当前事件流，由 `engine-sync.tsx:340-350` 既有退避循环重连；`EngineClient` 与 `EngineSync` 对象不换（连接身份未变，`engine-server.tsx:39-50`）。
-6. `!everReady` 时沿用今天的冷启动语义：探活从未成功为 `cold-booting`；一次明确失败后显示既有「连不上引擎」面。
+1. **输入只有两个**：事件流活动（`streamEngineEvents` 把 `onActivity` 透传给 `EngineSync`，再经 `createEngineSync` 的 `onActivity` 回报给 server）与既有探活（`HEALTH_POLL_MS`、`HEALTH_TIMEOUT_MS` 原值不变）。
+2. 探活成功 ⇒ `quietProbeFailures = 0`、`phase = "ready"`、`everReady = true`。
+3. 收到任何流活动 ⇒ 更新 `lastActivityAt`、`quietProbeFailures = 0`、`phase = "ready"`、`everReady = true`。
+4. 探活失败（含超时）只有在「上一次探活之后没有任何流活动」时才计数。
+5. `!everReady`：`quietProbeFailures < 2` 一律 `cold-booting`（首个探活在引擎尚未监听时失败，不再在 0 ms 闪出「连不上引擎」）；`>= 2` ⇒ `unreachable`。
+6. `everReady && quietProbeFailures >= 2` ⇒ `phase = "reconnecting"`，并调用 `sync.reconnect("probe-failures")`。
+7. **半开事件流独立检测**：`everReady` 且 `now - lastActivityAt > STREAM_STALL_MS` ⇒ `sync.reconnect("stream-stall")`，`phase` 不因此改变（HTTP 探活可能仍成功）。`STREAM_STALL_MS = 2 × 服务端心跳周期 + HEALTH_TIMEOUT_MS = 33 s`；渲染端的心跳周期与 `packages/server/src/handlers/event.ts:23` 的 `"15 seconds"` 用一致性检查绑定，不各写一份（K2）。
+8. `EngineSync` 收到 `server.connected`：退避延迟复位到 `1_000`（`engine-sync.tsx:340-350`）；若这不是该 sync 的第一次连接，调用 `notifySseReconnected()`（`renderer/runtime-recovery.ts:100`）——接替将被删除的 `sidebar/use-projects.ts:607`，保住 `codepuppy-composer.tsx:1772` 的恢复路径。
 
 连接门渲染（冻结）：
 
 | 条件 | 渲染 | 子树 |
 | --- | --- | --- |
-| `!everReady` | 既有冷启动面（`root.tsx:88-115` 的 starting / unreachable 与三个动作） | 不挂载 |
-| `everReady && phase === "ready"` | 子树 | 挂载 |
-| `everReady && phase === "reconnecting"` | 子树 + 顶部非阻断提示：沿用现有文案「连不上引擎」与现有动作「重试」「重启本地引擎」「换到 …」，组件取设计系统既有的提示条（ADR-057 Tier 3 `InlineNotice/Banner`） | **保持挂载** |
+| `cold-booting` | 既有启动面「正在启动本地引擎」（`root.tsx:89`） | 不挂载 |
+| `unreachable` | 既有「连不上引擎」与三个动作（`root.tsx:90-113`） | 不挂载 |
+| `ready` | 子树 | 挂载 |
+| `reconnecting` | 子树 + 顶部非阻断提示：沿用现有文案「连不上引擎」与动作「重试」「重启本地引擎」「换到 …」，组件取设计系统既有提示条（ADR-057 Tier 3 `InlineNotice/Banner`） | **保持挂载** |
 
 不变量：
 
 - **I-A1** 子树（`MenuCommandBridge`、`TurnNotifications`、`ShellRoutes` 及其下全部）在某服务器首次 `ready` 之后，**不因该服务器的探活或事件流状态而卸载**。只有用户主动切换服务器（`setActive`，`EngineServerProvider` 的 keyed `<Show>`）与引擎换代引发的整页重载（I-11 / BR-07）会重建子树。
-- **I-A2** 不新增阈值配置项、不新增等待：阈值 2 是「容忍一次瞬时失败」的最小值；节拍沿用既有常量。提示条不阻挡任何输入。
+- **I-A2** 不新增配置项、不新增用户等待：阈值 2 是「容忍一次瞬时失败」的最小值，节拍沿用既有常量，停顿窗口由服务端心跳派生。提示条不阻挡任何输入。
 
 ### 4.2 窗口级工作区选择（`#1920`）
 
@@ -192,8 +200,8 @@ streamEngineEvents(api: EngineApi, emit: EngineEmit, options: { signal: AbortSig
 
 - `EngineClient` 只由 `EngineServer` 按连接身份构造（`engine-server.tsx:46`）；渲染端其余生产代码不得自行 `createEngineClient` 连接已在清单中的服务器。`use-projects`、`use-extensions`、`background-problem-watcher` 一律取 `ServerInfo.client`。
 - 事件只经 `sync.on`（`engine-sync.tsx:364-367`）订阅；`streamEngineEvents` 的生产调用点只有 `engine-sync.tsx` 的启动循环。三个 hook 的后备事件流删除：没有 `events` 就没有事件，测试夹具自行注入假的 `events`。
-- 对尚未加入服务器清单的候选地址做一次性连通探测（如 `use-projects.ts:652-662`）可以构造临时客户端，但不得订阅事件流。
-- 机械门：ADR-057 的 CI 静态检查加一条——渲染端生产代码中 `createEngineClient` 与 `streamEngineEvents` 的调用点集合等于上述两处（探测例外按函数名白名单），只减不增。
+- `use-projects.ts:652` 的 `probeEngine` 改用 `ServerInfo.client.health()`，不再构造临时客户端；`engine-server.tsx:46` 是渲染端唯一的生产 `createEngineClient` 调用点。
+- 机械门：ADR-057 的 CI 静态检查加一条——渲染端生产代码中 `createEngineClient` 与 `streamEngineEvents` 的调用点集合等于上述两处，只减不增。
 
 ### 4.4 重载请求、作用域与 `force`（`#1919`）
 
@@ -225,8 +233,9 @@ export type ReloadRequestInput =
 
 | 变更 | 收敛机制 | 重建 Location | 重启引擎 |
 | --- | --- | --- | --- |
-| 包 MCP 安装 / 启停 / 卸载（含自建连接器） | ① main 先热刷新出网放行集（§4.5）；② `syncExplicitConfig()`；③ `createManagedMcpConvergence` 按名逐 Location 收敛（`package-mcp-activation.ts:90-103`） | 否 | 否 |
-| 包 agent / command 安装 / 启停 / 卸载 | `syncExplicitConfig()` ⇒ 引擎监视显式文件 ⇒ `config.updated` ⇒ agent / command 观察者热加载（`config/plugin/entry-observer.ts:20`） | 否 | 否 |
+| 包 MCP 安装 / 启停 / 卸载（含自建连接器） | ① main 先热刷新出网放行集（§4.5）；② `syncExplicitConfig()`，显式层投影把托管包 MCP 名写成中和形态（§4.5）；③ `createManagedMcpConvergence` 按名逐 Location 收敛（`package-mcp-activation.ts:90-103`） | 否 | 否 |
+| 全局包 agent / command 安装 / 启停 / 卸载 | `syncExplicitConfig()` ⇒ 引擎监视显式文件 ⇒ `config.updated` ⇒ agent / command 观察者热加载（`config/plugin/entry-observer.ts:20`） | 否 | 否 |
+| 项目包 agent / command 安装 / 启停 / 卸载 | 项目包不写全局显式文件；ext 在 `plugin-package-invocation.ts:637` 的 `watchRuntimeSnapshot` 回调里调用既有 `context.agent.reload()` 与 `context.command.reload()`（`packages/plugin/src/promise/agent.ts:16`、`command.ts:25`） | 否 | 否 |
 | 技能路径变更（随包技能目录、生成目录） | 同上，`skills.paths` 在显式层 | 否 | 否 |
 | 已装包的技能**内容**变更、原生来源开关、`cloud` 条目、模型目录、连接器工作区 | 非强制重载请求（只带差集 `items`） | 是（空闲后） | 否 |
 | 宿主可执行代码（`opencode-plugin` 组件、原生 `plugin` 来源） | `origin: "host-code"`，空闲后重启 | — | 是 |
@@ -236,8 +245,8 @@ export type ReloadRequestInput =
 ### 4.5 ADR-051 围栏、出网与 fork 时冻结内容（`#1919`）
 
 - **进程围栏不动**：连接器增删不改变 `PlanProcessFenceInput`（`process-fence-plan.ts:304-343` 无 MCP 输入），不发 `FenceRevisionCommand`；ADR-051 的修订推送仍只管写入范围（`server.ts:1048-1115`）。
-- **出网放行集热替换（开口）**：`refreshConfiguredEgressDestinations(userDataPath)`（`server.ts:361`，今为模块私有）导出，由账本提交路径在托管 MCP 收敛之前调用；它整份替换动态半场（`network-egress-derived.ts:158`），代理按 CONNECT 逐次判定，替换即生效。fork 时那一次调用（`server.ts:832`）保留。
-- **fork 时内联内容只放与代际无关的治理**（开口）：`codepuppy-config-injection.ts:498` 的「停用包 agent 内联 `{disabled:true}`」删除——启停意图只由 main 写的显式层表达（`projections.ts:25` 已跳过停用项）。包 MCP 名的内联中和（`:493-496`）保留：它对「包 MCP 只由托管收敛启动」是与代际无关的事实。若实现会话发现别的消费者依赖内联停用（例如与用户自定义 agent 同名），返回 `SEAM-CHANGE-NEEDED`，不得改回 fork 时冻结。
+- **出网放行集热替换（开口）**：`refreshConfiguredEgressDestinations(userDataPath)`（`server.ts:361`，今为模块私有）导出，由账本提交路径在托管 MCP 收敛之前调用；它整份替换动态半场（`network-egress-derived.ts:158`），代理按 CONNECT 逐次判定，替换即生效。fork 时那一次调用（`server.ts:832`）保留。**失败语义原样**：派生失败时清空动态半场（`server.ts:391-394`），已安装 MCP 目的地读不出时该半段为空（`:364-366`）——移除连接器后刷新失败只会更严，绝不保留旧集合（fail-closed）。
+- **fork 时内联内容只放与代际无关的治理**（开口）：`codepuppy-config-injection.ts:498` 的「停用包 agent 内联 `{disabled:true}`」删除——启停意图只由 main 写的显式层表达（`projections.ts:25` 已跳过停用项）。包 MCP 名的中和同时写进热层：`packageEngineDocument`（`projections.ts:43`）对托管包 MCP 只输出 `NEUTRALIZED_MCP_SERVER`（`mcp-default-deny.ts:24`）形态，因此 fork 之后才安装的包 MCP 也不会被显式层监视先行启动，托管收敛始终是唯一启动方；fork 时内联中和（`:493-496`）保留。若实现会话发现别的消费者依赖内联停用（例如与用户自定义 agent 同名），返回 `SEAM-CHANGE-NEEDED`，不得改回 fork 时冻结。
 - `ext-ipc.ts:264`、`:268` 的 `startupDefinitions` / `customMcpDefinitions` 不再驱动重启；保留与否由实现会话按差集计算的需要决定。
 
 ### 4.6 凭据拉取失败与重启去重（`#1919`；修订 DESIGN-stored-credentials-fence §4.2 的恢复路径）
@@ -251,13 +260,18 @@ deps: {
   recover: (reason: "pull-timeout" | "table-unreadable") => void
   log: (line: string) => void
 }
+// main/codepuppy-sidecar-messages.ts —— ReloadRequestMessage(:149-155)与 buildReloadRequest(:478-491)增 origin: ReloadOrigin
+// packages/ext/src/reload-scheduler.ts —— 开口
+ready(directory: string, token: unknown): void   // plugin.ts:723-724 与 hubBridge.locationReady 同处调用
 // main/sidecar-lifecycle.ts —— 重启请求带观察到的代
 export type SidecarRespawnRequest = { trigger: SidecarRespawnTrigger; observedGeneration: number }
 ```
 
-- `credentials.unavailable`（拉取 10 秒无回复）⇒ `recover("pull-timeout")`：main 读表、经 T2a 推送并等回执（`credentialsPublished`），随后请求 `credential-recovery` 非强制重载。那次装载照旧不用任何表（AC-05「不使用旧表」不变）；恢复后的重载读到当前值；**不重启引擎**。
-- main 读表失败 ⇒ 照旧回 `error`，`recover("table-unreadable")` 挂到下一次凭据存储写入信号（`credentialStoreWritten`，`sidecar-credentials.ts:188-195`）上执行；不加定时器、不重启。
-- 重启队列丢弃 `observedGeneration` 早于「最近一次已开始 fork」的请求（那次 fork 开始时已重读全部环境与凭据，覆盖了该请求）；同代重复请求合并。仍会重启引擎的触发只剩：宿主代码（§4.4）、身份在场性变化（`index.ts:797-803`）、`provider-change`、`byok-change`、崩溃自愈。
+- **拉取超时**：`credentials.unavailable`（`sidecar-credentials.ts:73-82`）⇒ `recover("pull-timeout")`：main 读表、经 T2a 推送并等回执（`credentialsPublished`），随后请求 `credential-recovery` 非强制重载。那次装载照旧不用任何表（AC-05「不使用旧表」不变）；**不重启引擎**。
+- **读表失败**：照旧回 `error`；main 按有界退避重试读表与推送（1 s 起倍增，封顶既有 `CREDENTIALS_PULL_TIMEOUT_MS`），直到成功或该代结束；其间 `credentialStoreWritten`（`sidecar-credentials.ts:188-195`）到来则立即重试一次。成功后同样请求 `credential-recovery`。
+- **冷启动首个 Location**：`Config.load()` 早于 `reloads.register`（ext `plugin.ts:138`），此时 `instances.size === 0`（`reload-scheduler.ts:171-177`）会把请求当「下次装载读新状态」直接报 `reloaded`——但正在装载的那个 Location 已经用空表装完。规则：`origin === "credential-recovery"` 且没有已就绪（`ready`）的 Location 时，调度器记一个待办而不报完成；第一个 `ready(directory)` 到来时执行一次非强制重载。其他 origin 的「无实例即完成」语义不变。
+- **活动查询未知**：`busy()` 返回 `unknown`（`reload-scheduler.ts:187-191`）时不再停在 `waiting` 无人唤醒，改为复用既有 `retryLater()`（`:113`）有界重试，连续 `MAX_FAILURES`（`:87`）次仍未知 ⇒ 报 `failed` 并给具名原因。会话忙碌 ⇒ `waiting` 且不重载的不变量不变。
+- 重启队列丢弃 `observedGeneration` 早于「最近一次已开始 fork」的请求（那次 fork 已重读全部环境与凭据）；同代重复请求合并。仍会重启引擎的触发只剩：宿主代码（§4.4）、身份在场性变化（`index.ts:797-803`）、`provider-change`、`byok-change`、崩溃自愈。
 - 来自非当前代子进程的 `credentials.*` 消息忽略并记一行（不含值）。
 
 ### 4.7 发送幂等、对账与排队（`#1918`、`#1932`）
@@ -286,6 +300,7 @@ export type PromptSubmission = {
 }
 ```
 
+- **首页入口（开口）**：`projects.startChat`（`use-projects.ts:87-101` 声明、`:433-498` 实现）接收 `PromptSubmission.messageID` 并以 `{ sessionID } | SendFailure` 结果取代今天的 `undefined`；技能入口与命令入口（`engine-client.ts:271`、`:275`）同样显式带 `delivery: "queue"`。
 - **铸造与复用**：用户按下发送时，对当前草稿内容生成一次 `PromptSubmission`。内容（`snapshot` 任一字段）未变时再次发送复用同一 `messageID`；内容一改即作废并在下次发送时重铸。首页沿用 `homePendingSession` 复用已建会话（`codepuppy-composer.tsx:1925-1926`）。
 - **错误分类**：`selectAgent` / `selectModel` 失败、或 `session.prompt` 返回带类型的引擎错误 ⇒ `definite`。传输断开、请求超时、无类型 5xx ⇒ `ambiguous`。
 - **对账（只读，不自动重发）**：`ambiguous` 时依次检查 ① `session.inbox.list({ sessionID })` 含该 id；② `message.list({ sessionID, order: "desc" })` 的最新一页含该 id；③ 对账期间事件流上出现 `session.inbox.enqueued` / `session.inbox.delivered` 且 id 相同。任一命中 ⇒ `admitted: true`。均未命中 ⇒ 按失败呈现，草稿保留、`messageID` 保留，用户再按发送即同 id 幂等重发。
@@ -300,7 +315,7 @@ export type PromptSubmission = {
 // services/engine-events.ts 合成的 session.status
 type SessionStatus =
   | { type: "idle" }
-  | { type: "busy"; phase: TurnPhase }
+  | { type: "busy"; phase?: TurnPhase }   // bootstrap(engine-sync.tsx:221)由 session.active() 得知忙碌时尚无阶段事实,留空直到下一个事件
   | ({ type: "retry"; attempt: number; next: number } & ReturnType<typeof errorData>) // 既有形状(engine-events.ts:257-258),即 provider_retrying
 export type TurnPhase =
   | { kind: "admitted"; since: number }            // 空闲会话收到 session.inbox.enqueued,到 session.execution.started 之前
@@ -312,7 +327,7 @@ export type TurnPhase =
 
 - `since` 取进入该阶段的事件时间；UI 用 `now - since` 显示已等待时长，不设任何上限或超时动作。
 - 转移：`retry.scheduled` ⇒ `retry`；回合结束事件（`TURN_END_EVENTS`，`engine-events.ts:34`）⇒ `idle`；其余按上表最近一次事件。阶段文案与呈现位置由 UX 在既有会话停靠区决定，不新增确认或控件。
-- **空回合判定**（`isEmptyUnknownTurn` 改名为 `isEmptyTurn`，取代 `timeline-model.ts:971`）：一个回合同时满足 ① 以 `session.execution.succeeded` 结束（非中断、非失败）；② 回合内所有助手消息无 `error`；③ 无任何非空白 `text` part（`reasoning` 不算回复）；④ 无任何 `tool` part ⇒ 呈现既有 `EmptyTurnRow`（`session-timeline-view.tsx:806-830`）与已批文案（`zh.ts:1809-1811`），不改文案、不新增断言。不再要求 `finish === "unknown"` 与 `tokens.output === 0`。
+- **空回合判定**（`isEmptyUnknownTurn` 改名为 `isEmptyTurn`，取代 `timeline-model.ts:971`）：一个回合同时满足 ① 以 `session.execution.succeeded` 结束（非中断、非失败），且其助手消息 `typeof time.completed === "number"`、不是压缩摘要（`!summary`）；② 回合内所有助手消息无 `error`；③ 无任何非空白 `text` part（`reasoning` 不算回复）；④ 无任何 `tool` part ⇒ 呈现既有 `EmptyTurnRow`（`session-timeline-view.tsx:806-830`）与已批文案（`zh.ts:1809-1811`），不改文案、不新增断言。不再要求 `finish === "unknown"` 与 `tokens.output === 0`。
 
 ### 4.9 冷启动准入不被连接器握手扣住（`#1963`）
 
@@ -324,7 +339,8 @@ export type TurnPhase =
 
 #### 4.9.2 修法（落在既有接管文件 `packages/core/src/mcp/index.ts`，不新增接管）
 
-收敛中「定义已变」与「新出现」的服务器，按首次启动同样的形状处理：`replaceServer` 同步完成释放旧条目、登记新条目（`register`）与停用分支，`entry.connection.start` 以 `fork(... locks.withLock(name), Effect.ensuring(entry.startup.open))` 后台进行，`entry.starting` 记下该 fiber（与 `:1129-1135` 同形）。`reconcile()` 返回不再等握手。移除与 Location 关闭路径照旧先打断 `entry.starting`（`:1148` 的既有顺序）。
+- 收敛中「定义已变」与「新出现」的服务器，按首次启动同样的形状处理：`replaceServer` 同步完成释放旧条目、登记新条目（`register`）与停用分支，`entry.connection.start` 以 `fork(... locks.withLock(name), Effect.ensuring(entry.startup.open))` 后台进行，`entry.starting` 记下该 fiber（与 `:1129-1135` 同形）。`reconcile()` 返回不再等握手。移除与 Location 关闭路径照旧先打断 `entry.starting`（`:1148` 的既有顺序）。
+- `MCP.connect`（`:1296-1308`）在取 `locks.withLock(name)` 之前先 `Fiber.interrupt(entry.starting)`（与 `:1148` 同序），不与在途的后台启动并行起第二次握手，也不会在 connect 时杀掉一个已连上的启动。托管收敛的 `add` → `connect`（`package-mcp-activation.ts:258-259`）因此在同一把服务器锁下串行收敛到一个连接。
 
 #### 4.9.3 诊断跨度（真机确认用，零秘密）
 
@@ -335,9 +351,9 @@ export type TurnPhase =
 | `mcp.reconcile` | core（`mcp/index.ts` 收敛内） | `{ server, change: "boot" \| "changed" \| "added" \| "removed", inActivation: boolean, startForked: boolean }` |
 | `plugin.activation` | core（`plugin.ts` 激活 hold 的获取与释放） | `{ phase: "held" \| "released", heldMs }` |
 | `mcp.transform` | ext（`plugin.ts:470-505`） | `{ servers: string[] /* 本次改了定义的服务器名 */, durationMs, awaitedIpc: ("python-environment" \| "native-sources")[] }` |
-| `session.prompt` | ext（`policy/index.ts:406` 的 `session.prompt` 钩子，触发于就绪闩之后） | `{ sessionID, sinceLocationSetupMs }` |
+| `plugin.awaitActivation` | core（`plugin.ts:266` 的 `awaitActivation`，即 `prompt.ts:40` 与 `runner/llm.ts:78`、`:225` 的等待点） | `{ caller: "prompt" \| "runner" \| "other", waitedMs, sinceActivationStartMs }`，以该 Location 首次激活开始（≈ Location 创建、含 `Config.load` 之后）为零点 |
 
-停止条件：一次冷启动中 `session.prompt` 与 `plugin.activation released` 的时刻差小于 1 秒、且无 `change: "changed"｜"added"` 落在 `inActivation: true` 的握手上 ⇒ 修法已覆盖；否则按日志定位的那一跳返回本节修订。服务器名是用户配置键，不属于秘密。
+停止条件：一次冷启动中 `plugin.awaitActivation` 的 `waitedMs` 小于 1 秒、且无 `change: "changed"｜"added"` 落在 `inActivation: true` 的握手上 ⇒ 修法已覆盖；否则按日志定位的那一跳返回本节修订。服务器名是用户配置键，不属于秘密。
 
 ### 4.10 遮盖诊断（`#1943`、`#1960`）
 
@@ -354,7 +370,7 @@ export type SecretMaskDiagnostic = {
   /** 来源种类,取自受保护文件的既有分类(packages/schema/src/codepuppy-protected-files.ts),不含路径 */
   sourceKind: "env-file" | "credential-file" | "credential-store-sqlite" | "config" | "shell-capture" | "tool-payload" | "unknown"
   /** 遮盖产生的处置 */
-  outcome: "file-unavailable" | "file-values-retained" | "call-hidden" | "capture-withheld"
+  outcome: "file-unavailable" | "call-hidden" | "capture-withheld"
   tool?: string          // 工具技术名,可选
 }
 ```
@@ -368,9 +384,10 @@ export type SecretMaskDiagnostic = {
 
 | 类别 | errno / 情形 | 处置 | 是否算遮盖失败 |
 | --- | --- | --- | --- |
-| 任何进程都拿不到 | `ENOENT`、`ENOTDIR`、`EACCES`、`EPERM`、`ELOOP`、`EISDIR`、`ENAMETOOLONG` | 视为不可用、无值（扩大 `secret-files.ts:269-282` 的放行集） | 否 |
-| 本 Location 内曾成功采集过、这次暂时读不到 | `SQLITE_BUSY` / `SQLITE_LOCKED` / 其他瞬时 IO | 保留该文件上次已知值继续遮盖，下次刷新再读 | 否（§10 R23） |
-| 从未成功采集、且其他进程可能读得到 | 首次即锁、解析失败等 | 现行 BR-07：本 Location 内遮盖视为出错，调用隐藏 | 是（按文件隔离须经 BR-07 修订，§10 R24） |
+| 任何进程都拿不到 | `ENOENT`、`ENOTDIR`、`EACCES`、`EPERM`、`ELOOP`、`EISDIR`、`ENAMETOOLONG` | 视为不可用、无值（扩大 `secret-files.ts:269-282` 的放行集）；`literalTarget` 逐跳 `readlink`（`:240-254`）用同一放行集 | 否 |
+| 可读，但这次读失败（`SQLITE_BUSY` / `SQLITE_LOCKED`、解析失败、其他 IO） | 只读打开 SQLite 凭据库时设 250 ms 忙等超时（`secret-files.ts:296` 的 `DatabaseSync`），吸收毫秒级写锁；仍失败 ⇒ 该文件此前采集的旧值继续参与遮盖（尽力保护），但这次刷新**算遮盖失败**，按 BR-07 整段隐藏 | 是 |
+
+旧值只作附加保护，从不被当成「已采集当前内容」：被锁文件在锁住期间可能已从 S1 换成 S2，把刷新失败当成功就会漏出 S2（BR-03、BR-07）。
 
 #### 4.11.2 两层输出
 
@@ -382,18 +399,22 @@ export type SecretMaskDiagnostic = {
   type TrustedExecutionFacts = {
     status: "completed" | "error"                     // 引擎给的调用结局
     // shell 调用:secret-mask.ts 既有 shellRuntime(...).fields 原样保留(AC-08 退出码可见),形状不在此重定义
-    [DISPLAY_KEY]?: ToolDisplaySnapshotV1             // 只取策略按 callID 的快照,经 parseToolDisplaySnapshot 重验
+    [DISPLAY_KEY]?: ToolDisplaySnapshotV1             // 只取策略按 callID 的快照(display.ts 的 snapshotOf),经 parseToolDisplaySnapshot 重验
     toolCalls?: Array<{                               // 仅 Code Mode execute
       tool: string                                    // 必须匹配 /^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+$/
       status: "running" | "completed" | "error"
-      attachment?: string                             // 仅当入参 path 解析为本 Location 的暂存附件路径(attachment-path.ts 文法)时保留其相对路径
+      attachment?: string                             // 见下方「附件」规则
     }>
   }
   ```
 
-- **动态正文层**（`output`、`content`、错误消息、其余 metadata）：照旧遮盖；遮盖出错按 BR-07 整段换成 `MASKING_FAILED_TEXT`。
+- **动态正文层**（`output`、`content`、错误消息、工具入参、其余 metadata）：照旧遮盖；遮盖出错按 BR-07 整段换成 `MASKING_FAILED_TEXT`。
 
-规则：`hiddenMetadata`（`secret-mask.ts:126-131`）改为由 `TrustedExecutionFacts` 构造：`codepuppyDisplay` 来自策略的按调用快照（`display.ts` 的 `snapshotOf(callID)`），不论首个 progress 是否已发布；`toolCalls` 由引擎原始 `toolCalls` 按上式白名单投影，而不是清空。渲染端 `officeCallsOf`（`timeline-attachments.ts:90-104`）改为读 `attachment` 字段判定「已读取」，失败分支读 `status`。
+规则：
+
+- **采集时机**：`secret-mask` 在调用 `files.refresh()` **之前**把可信事实（显示快照、内层调用的 `tool` / `status` / `attachment`）记进该调用的 `CallState`；`hiddenMetadata`（`secret-mask.ts:126-131`）只由这些事实构造，`codepuppyDisplay` 取 `snapshotOf(call.id)`，不论首个 progress 是否已发布；`toolCalls` 按上式白名单投影，而不是清空。
+- **附件**：`attachment` 只在内层调用入参的 `path` 等于**这次会话里真实暂存过的附件**时出现，值为其相对路径（`attachments/<uuid>/<名>`）。来源 = ext 内按会话登记的暂存附件集 `SessionStagedAttachments`：`createAttachmentReaderHooks`（`packages/ext/src/attachment-reader-hooks.ts:86`）在 `session.hook.context` 里用 `stagedAttachmentOfText`（`:43`）认出暂存附件时登记 `(MaskCall.sessionID, path)`（`secret-mask.ts:28` 的 `MaskCall` 带 `sessionID`）。只符合路径文法、却不在登记集里的路径一律不保留——文法本身不构成豁免。
+- **未遮盖的正常路径**：照旧保留经遮盖投影的原始 `input`，另加 `attachment`；渲染端判定改为 `call.attachment === meta.path || isTargetPath(call.input?.path, target)`（`timeline-attachments.ts:90-104`、`:115-130`），正常回合与 `local-artifacts.ts` 的读法都不变。
 
 #### 4.11.3 排空
 
@@ -402,7 +423,8 @@ export type SecretMaskDiagnostic = {
 
 ### 4.12 失败写入接地（`#1961`）
 
-- **给模型的接地句**：在 `tool-failure` sink（`context-injection.ts:614-615`）登记一条新文本 `NOTHING_PRODUCED_NOTE`，经 `display.ts` 现有的错误改写点（`attachWriteDenied` 同位）追加到下列失败结局：`write`、`edit`、`patch`、第一方文档工具、`shell`（状态 `error`，含超时）、`subagent`（拒绝或错误）。语义：这次调用没有完成，它本要创建或修改的文件不能视为存在；不要把它当成结果写出名字或链接，要告诉用户没有生成。已有的 EPERM 专用句（`WRITE_REFUSED_NOTE`）优先，二者不叠加。文本受 REQ-157 注入登记簿与快照（`packages/ext/src/context-injection-inventory.snapshot.txt`）约束。
+- **给模型的接地句**：在 `tool-failure` sink（`context-injection.ts:614-615`）登记一条新文本 `NOTHING_PRODUCED_NOTE`，经 `display.ts` 现有的结果改写点（`attachWriteDenied` 同位，`:146-160`）追加到下列失败结局：`write`、`edit`、`patch`、第一方文档工具的 `error`；`shell` 的 `error`（含超时）**以及** `status === "completed"` 但退出码非 0；`subagent` 的拒绝或错误。语义：这次调用没有完成，它本要创建或修改的文件不能视为存在；不要把它当成结果写出名字或链接，要告诉用户没有生成。已有的 EPERM 专用句（`WRITE_REFUSED_NOTE`）优先，二者不叠加。文本受 REQ-157 注入登记簿与快照（`packages/ext/src/context-injection-inventory.snapshot.txt`）约束。
+- **遮盖回落时保留**：这两句是策略注入的静态文本、零动态内容。遮盖失败的结果与错误路径（`secret-mask.ts:321-332`、`:355-365`）在 BR-07 占位句 `MASKING_FAILED_TEXT` 之后原样附上它们，占位句措辞不变；任何动态内容仍整段隐藏。
 - **界面交付面**：「本次产出」仍只认「已完成回执 ∧ stat 为 present」（`local-artifacts.ts:58-80`、`artifacts-core.ts:144-163`），不新增界面；§4.11.2 恢复来源快照后，成功写入不再被 `metadataOnly` 漏掉。
 
 ### 4.13 接缝图
@@ -415,17 +437,19 @@ export type SecretMaskDiagnostic = {
 | 探活 | stores | `renderer/services/engine-client.ts:395` `health`；`renderer/stores/engine-server.tsx:52-61` |
 | 同步连接与重连循环 | stores | `renderer/stores/engine-sync.tsx:171`、`:316-332`、`:340-350` |
 | 连接状态投影 | shell | **开口**：`EngineServer.connection(key)`（§4.1） |
+| 同步传输重订与活动回报 | stores | `renderer/stores/engine-sync.tsx:340-350`（`start` 循环）；`renderer/runtime-recovery.ts:100` `notifySseReconnected`；**开口**：`createEngineSync({ onActivity })`、`EngineSync.reconnect(reason)`（§4.1） |
 | 唯一事件订阅 | features / sidebar / extensions | `renderer/stores/engine-sync.tsx:364-367` `on` |
 | 唯一客户端 | 同上 | `renderer/stores/engine-server.tsx:86` `client`；**开口**：`ServerInfo.client`（`sidebar/use-projects.ts:33-39`） |
 | 重载位置持久范围 | stores | `renderer/reload-place-store.ts:33-58` |
 | 窗口级选择 | features / shell | **开口**：`stores/window-workspace.ts`（§4.2） |
 | 重载请求与报告 | main | `main/reload-coordinator.ts:106-125`、`:127-177`、`:204-212`；**开口**：`origin`、`restartEngine`（§4.4） |
-| 重载执行与忙碌等待 | ext | `packages/ext/src/reload-scheduler.ts:161-224`、`:245-257` |
+| 重载执行与忙碌等待 | ext | `packages/ext/src/reload-scheduler.ts:87`、`:113`、`:161-224`、`:245-257`；登记 `packages/ext/src/plugin.ts:138`；**开口**：`ready(directory, token)`、请求消息 `origin`（`main/codepuppy-sidecar-messages.ts:149-155`、`:478-491`） |
+| 项目包 agent / command 热加载 | ext | `packages/ext/src/plugin-package-invocation.ts:637`；`packages/plugin/src/promise/agent.ts:16`、`command.ts:25` |
 | Location 重建 | ext → engine | `packages/protocol/src/groups/location.ts:51-58`；`packages/core/src/location-service-map.ts:20-36` |
 | 包 MCP 运行时收敛 | main | `main/package-mcp-activation.ts:90-103`；`main/ext-ipc.ts:234-258` |
 | 显式层写入 | main | `main/reload-coordinator.ts:23` 引入的 `syncExplicitConfig`；`main/engine-explicit-config.ts:35` `EXPLICIT_CONFIG_FILE` |
 | 显式层热加载 | engine | `packages/core/src/config/discovery.ts:148`、`config/watch.ts:20`、`config.ts:371-394`、`config/plugin/mcp.ts:24-31`、`config/plugin/entry-observer.ts:20` |
-| 内联配置去运行时意图 | main | **开口**：删除 `main/codepuppy-config-injection.ts:498` |
+| 内联配置去运行时意图、热层中和 | main | **开口**：删除 `main/codepuppy-config-injection.ts:498`；`main/packages-store/projections.ts:43` 输出 `NEUTRALIZED_MCP_SERVER`（`main/mcp-default-deny.ts:24`） |
 | 出网放行集热替换 | main | `main/network-egress-derived.ts:158` `setConfiguredEgressDestinations`；**开口**：导出 `main/server.ts:361` `refreshConfiguredEgressDestinations` |
 | 围栏修订（不用于连接器） | main ↔ sidecar | `shared/execution-wire.ts:18-26`、`:68-80`；`main/server.ts:1048-1115` |
 | 凭据推送回执 | main ↔ sidecar | `main/sidecar-credentials.ts:188-200` |
@@ -433,14 +457,16 @@ export type SecretMaskDiagnostic = {
 | 重启队列按代去重 | main | `main/sidecar-lifecycle.ts:104-126`、`:132-147`；**开口**：`SidecarRespawnRequest.observedGeneration` |
 | 幂等准入 | renderer → engine | `packages/protocol/src/groups/session.ts:337-356`；`packages/core/src/session/session.ts:155-194`；`session/inbox.ts:177-188` |
 | 消息 id 铸造 | renderer | `packages/schema/src/session-message.ts:21-25` `SessionMessage.ID.create`（渲染端已合法引用 `@opencode/schema`，例 `codepuppy-ui/net-failure-copy.ts:6`） |
-| 发送 | renderer | `renderer/services/engine-client.ts:255-263`；**开口**：必填 `messageID`、`delivery`，返回 `admitted` |
+| 发送 | renderer | `renderer/services/engine-client.ts:255-263`、`:271`、`:275`；`sidebar/use-projects.ts:87-101`、`:433-498`；**开口**：必填 `messageID`、`delivery`，返回 `admitted` / `SendFailure` |
 | 对账读 | renderer | `renderer/features/session-dock/inbox-queue.ts:25-29`（`session.inbox.list`）；`renderer/services/engine-client.ts:49`（`message.list`） |
 | 立即插入 | renderer | `renderer/features/session-dock/inbox-queue.ts:84` |
 | 阶段事件 | renderer services | `renderer/services/engine-events.ts:23-35`、`:205-262` |
 | 空回合呈现 | renderer | `codepuppy-ui/session-timeline/session-timeline-view.tsx:806-830`；`i18n/zh.ts:1809-1811` |
 | 就绪闩 | engine | `packages/core/src/plugin.ts:115-160`、`:266`；`session/prompt.ts:40`；`session/runner/llm.ts:78`、`:225` |
-| MCP 收敛后台启动 | engine | `packages/core/src/mcp/index.ts:979-996`、`:1104-1153`、`:1205`（既有接管文件，ADR-041 等） |
+| MCP 收敛后台启动、connect 先打断 | engine | `packages/core/src/mcp/index.ts:979-996`、`:1104-1153`、`:1205`、`:1296-1308`（既有接管文件，ADR-041 等） |
 | 诊断记录点 | engine / ext | `mcp/index.ts`、`plugin.ts`（既有接管）；`packages/ext/src/plugin.ts:470-505`；`packages/ext/src/policy/index.ts:406` |
+| 暂存附件按会话登记 | ext | `packages/ext/src/attachment-reader-hooks.ts:43`、`:86`；`packages/ext/src/secret-mask.ts:28`（`MaskCall.sessionID`）；**开口**：`SessionStagedAttachments` |
+| SQLite 忙等、readlink 放行集 | ext | `packages/ext/src/secret-files.ts:296`（`DatabaseSync`）、`:240-254` |
 | 遮盖路径 | ext | `packages/ext/src/secret-mask.ts:44-52`、`:110-131`、`:192-197`、`:289-386`；`secret-files.ts:101-168`、`:213-224`、`:269-282`；**开口**：`secret-diagnostics.ts`（§4.10） |
 | 来源快照 | ext | `packages/ext/src/policy/display.ts:19-29`、`:52-57`、`:79`、`:87` |
 | Code Mode 内层回执 | engine → ext | `packages/core/src/codemode/tool.ts:30-34`、`:169-176` |
@@ -454,11 +480,11 @@ export type SecretMaskDiagnostic = {
 - **准入幂等窗口**：同一 `messageID` 的第一次准入生效，之后同 id 请求返回已有记录（`inbox.ts:177-188`）。请求到达引擎后客户端断开不影响准入（`session.ts:156` 不可中断）。唯一可达的「丢消息」窗口是请求从未到达引擎：对账查不到 ⇒ 草稿与 id 都在，用户重按即补发。
 - **对账竞态**：对账读与引擎写可能交错；事件流命中、inbox 命中、消息列表命中三者任一即确认，均未命中按失败呈现但保留 id——即使引擎稍后才落库，用户重发仍是同 id，不重复。
 - **重载代际**：差集为空不发请求；同作用域的新代覆盖旧代（`reload-coordinator.ts:173-174` 原样）。`restartEngine` 代在 ext 报 `reloaded` 前不触发重启；ext 报 `waiting`（会话忙）时保持待定，不超时、不升级为强制。
-- **凭据恢复**：推表回执与恢复重载按顺序执行；回执未到前不发重载。恢复重载失败沿用调度器既有失败计数与具名失败（`reload-scheduler.ts` 的 `MAX_FAILURES`）。
-- **出网放行热替换**：替换在托管 MCP 收敛之前完成；替换失败按既有日志记录并保持旧集合（`server.ts:366` 已有的降级语义），连接器连接会被代理拒绝并以既有出网失败呈现，不静默。
-- **按文件保留旧值**：保留的旧值只存在本 Location 内存，随 `files.dispose()` 清除；从不落盘。
+- **凭据恢复**：推表回执与恢复重载按顺序执行；回执未到前不发重载。没有已就绪 Location 时恢复挂起到第一个 `ready`；恢复重载失败或活动查询持续未知沿用调度器既有失败计数与具名失败（`MAX_FAILURES`）。
+- **出网放行热替换**：替换在托管 MCP 收敛之前完成；替换失败清空动态半场（`server.ts:391-394`），连接器连接被代理拒绝并以既有出网失败呈现，不静默、不保留旧集合。
+- **旧值与刷新失败**：旧值只存在本 Location 内存，随 `files.dispose()` 清除、从不落盘；它只做附加遮盖，刷新失败照旧算遮盖失败（§4.11.1）。
 - **MCP 后台启动**：收敛返回后，`awaitStartup` 与 `connected` 仍以 `entry.startup` 闩为准；被替换期间旧条目已释放，调用到该服务器的工具等新闩。Location 关闭时打断后台启动，客户端收尾关闭传输（`mcp/index.ts:1144-1147` 既有注释描述的路径）。
-- **托管收敛的 add → connect 顺序**：main 的托管收敛先 `experimental.mcp.add` 再 `experimental.mcp.connect`（`package-mcp-activation.ts:258-259`）。今天 add 触发的收敛同步握手，connect 落在握手之后；改为后台启动后，两者由同一服务器锁 `locks.withLock(name)` 串行。实现会话须核实 `connect` 遇到同名启动在途时的行为（等它、或接管它，不得并行起第二个连接）；若需改 `connect` 才能保证，按 `SEAM-CHANGE-NEEDED` 返回本节。
+- **托管收敛的 add → connect**：由 §4.9.2 冻结的 `MCP.connect` 先打断在途启动再取锁，二者在同一服务器锁下收敛到一个连接。
 - 不涉及数据库结构、持久格式或迁移。
 
 ## 6. 架构落点
@@ -485,10 +511,11 @@ export type SecretMaskDiagnostic = {
 - **安全面**（A3）：威胁边界 = ext 进程内的遮盖投影到助手、工具卡与会话记录。不变量：
   - **S1** 遮盖失败时，`TrustedExecutionFacts` 之外的一切字段都被替换；该类型的每个字段来自闭集枚举、引擎退出状态、策略按调用快照（经 schema 重验），或暂存附件路径文法——都不是工具输出、工具入参或文件内容的拷贝。
   - **S2** 工具自带的同名 `codepuppyDisplay` 永远不被采信；快照只来自策略按 callID 的存储。
-  - **S3** `toolCalls[].tool` 不满足限定名文法即丢弃整条；`attachment` 只在入参路径规范化后等于本 Location 暂存附件路径时出现，其文件名早已以明文存在于用户消息元数据（`attachment-path.ts:5`），不新增披露。
+  - **S3** `toolCalls[].tool` 不满足限定名文法即丢弃整条；`attachment` 只在入参路径等于本会话登记过的真实暂存附件时出现（文法不构成豁免），其文件名早已以明文存在于该会话的用户消息元数据（`attachment-path.ts:5`），不新增披露。
   - **S4** 诊断日志不含值、内容、路径、命令、入参、输出、错误原文（§4.10）。
-  - **S5** 按文件保留的旧值只用于遮盖，不进入任何输出、日志或磁盘。
-  - 残留风险（§10 R23、R24 详述）：被锁文件在锁住期间内容变化，新值在下一次成功刷新前不在遮盖集中。
+  - **S5** 旧值只用于附加遮盖，不进入任何输出、日志或磁盘；它永不把一次失败的刷新变成「遮盖成功」。
+  - **S6** 遮盖失败时随占位句保留的只有策略注入的静态接地句（§4.12），零动态内容。
+  - 残留风险：可读但一时读不到的文件会让该 Location 的调用按 BR-07 隐藏，250 ms 忙等只吸收瞬时写锁；按文件隔离须经 BR-07 修订（§10 R24）。
 
 ## 8. 拆分决定
 
@@ -503,7 +530,7 @@ export type SecretMaskDiagnostic = {
 | 送审前裁决 | 依据与适用版本 |
 | --- | --- |
 | **R1** 连接门在首次 ready 后永不卸载子树；断连只显示非阻断提示条，复用现有文案与三个动作；冷启动面不变 | `root.tsx:85-120` 是 `#1918` 清空输入、`#1920` 选择丢失的共同放大器；提示条不新增步骤（CLAUDE.md 原则 1）；`1d8f1db551` |
-| **R2** 活性 = 探活 + 事件流活动；只有「两次探活之间无任何流活动」的失败才计数，连续 2 次进入 reconnecting 并替换传输；不新增时间常量 | 心跳 15 s（`event.ts:13-25`）、轮询 10 s（`engine-server.tsx:11`）：流活着时 20 s 内至少一帧，2 次静默失败即可信；2 是容忍一次瞬时失败的最小值，不是用户限制 |
+| **R2** 活性 = 探活 + 事件流活动；只有「两次探活之间无任何流活动」的失败才计数，首次 ready 前不足 2 次失败保持「正在启动」，之后 2 次进入 reconnecting；半开事件流按心跳派生的 33 s 停顿窗口独立重订 | 心跳 15 s（`event.ts:23`）、轮询 10 s（`engine-server.tsx:11`）；R1 F3：HTTP 探活成功不代表事件流活着，且首个探活常在引擎监听前失败 |
 | **R3（订正审计）** 生产渲染端已是每服务器一条事件流；剩余重复是 HTTP 客户端与后备流 | `index.tsx:258-262`、`use-projects.ts:584-621`、`use-extensions.ts:930-957`、`background-problem-watcher.tsx:127-179` |
 | **R4** `ServerInfo` 增 `client`；三个 hook 不再自建客户端、后备流删除；CI 静态门只减不增 | ADR-056 决定 2；ADR-057 的棘轮门是既有机制 |
 | **R5** 首页显式选择与会话最后目录进 window 级 store，持久范围同重载位置 | `CodePuppyHome.tsx:51`；`index.tsx:274-286`；`reload-place-store.ts:33-58`；ADR-025 默认目录口径不变 |
@@ -513,36 +540,39 @@ export type SecretMaskDiagnostic = {
 | **R9** 连接器变更不动进程围栏、不发围栏修订；出网放行集在 main 热替换 | `process-fence-plan.ts:304-343` 无 MCP 输入；`network-egress-derived.ts:158` 整份替换、代理逐次判定；ADR-051 修订推送语义保持「只管写入范围」 |
 | **R10** fork 时内联内容只放与代际无关的治理；删除内联停用 agent | `codepuppy-config-injection.ts:498` 与 `config.ts:337-342` 的层序是 agent 启停须重启的根因；`projections.ts:25` 已在热层跳过停用项 |
 | **R11** 不新增按 Location 重建端点；作用域收窄靠少发、差集、非强制 | `location.ts:51-58`、`location-service-map.ts:20-36` 只有全量重建；新增端点要接管 `protocol` / `server` 上游文件，代价高于收益（ADR-029） |
-| **R12** 凭据拉取超时 / 读表失败不再重启引擎：推表（T2a）+ 非强制恢复重载；读表失败挂到下一次存储写入；重启队列按观察代去重 | `sidecar-credentials.ts:119-141`；SPEC-stored-credentials-fence AC-05 要求「不使用旧表、进入恢复路径、用户不需重启」——恢复路径的选择属该设计 §4.2，不是规格条文 |
+| **R12** 凭据拉取超时 / 读表失败不再重启引擎：推表（T2a）+ 非强制恢复重载；读表失败有界退避重试；无已就绪 Location 时恢复挂起到第一个 `ready`；活动查询未知有界重试；重启队列按观察代去重 | `sidecar-credentials.ts:119-141`；`reload-scheduler.ts:171-177`、`:187-191`；ext `plugin.ts:138`；SPEC-stored-credentials-fence AC-05；R1 F2 三处恢复缺口 |
 | **R13** 本设计修订 DESIGN-stored-credentials-fence §4.2 的恢复路径（重启 → 推表 + 重载）；规格不变；该设计的消费方需在实现提交中同步引用 | 同上；`delivery-design` §4「新证据使设计失效时只回改受影响小节并通知消费方」 |
 | **R14** `messageID` 按提交快照铸造（`SessionMessage.ID.create`），内容不变则复用 | `session-message.ts:21-25`；`inbox.ts:177-188` 先到者赢 |
 | **R15** 传输类错误只读对账、不自动重发；未确认即按失败呈现但保留草稿与 id | 审计综合「禁止盲目重发」；自动重发是用户看不见的动作；同 id 手动重发由引擎保证不重复 |
 | **R16** 普通发送恒为 `queue`（不按忙闲选择）；`steer` 只来自「立即插入」 | `inbox.ts:53-57`、`:582-585`：空闲时 queue 立即被取；客户端忙闲有竞态；`inbox-queue.ts:84` 现成；SPEC-desktop-ux-standardization AC-14 |
 | **R17** 阶段作为 `session.status` busy 变体的字段，不另开通道 | K2；`engine-events.ts:256-262` 已在此合成状态 |
 | **R18** 空回合判定扩面（结束、无错误、无可见文本、无工具调用），沿用 owner 2026-09-11 批准的行与文案，不加新文案 | `timeline-model.ts:956-978`；`session-timeline-view.tsx:806-830`；`zh.ts:1807-1811` 的「可能」措辞不是断言，满足「不臆断内容审查」；文案为产品所有，改动须回规格 |
-| **R19（订正审计）** `#1963` 的阻塞点是准入前的插件就绪闩被 MCP 收敛同步握手扣住，不是 2 秒宽限失效；修法落既有接管文件，不新增接管 | §2.2 逐跳证据：`prompt.ts:40` → `plugin.ts:115-160` → `state.ts:96-112` → `mcp/index.ts:1205` → `:1141-1152` → `:979-996`；宽限在准入之后（`context.ts:127-133`）；实测准入时刻 ≈ 握手时长 + 1.5 s（23.568 / 51.586 / 19.54–20.30 s） |
+| **R19（订正审计）** `#1963` 的阻塞点是准入前的插件就绪闩被 MCP 收敛同步握手扣住，不是 2 秒宽限失效；收敛改后台启动，`MCP.connect` 先打断在途启动再取锁；不新增接管 | §2.2 逐跳证据；`mcp/index.ts:1148`、`:1296-1308`；实测准入时刻 ≈ 握手时长 + 1.5 s；R1 F6 |
 | **R20** 真机诊断四点（§4.9.3），只记名字、阶段、毫秒 | 未定分支只有「冷启动的定义改写是否晚于首次收敛」；停止条件已写明 |
 | **R21** 遮盖诊断闭集形状单独成模块，`sourceKind` 以受保护文件分类为唯一权威 | 七处 `catch {}`（§2.3）；K2 |
 | **R22** 「任何进程都拿不到字节」的 errno 视为不可用、不算遮盖失败 | 这些文件的内容不可能出现在同用户进程的输出里；`EACCES` / `EPERM` 已按此处理（`secret-files.ts:269-282`） |
-| **R23** 曾采集过的文件暂时读不到时保留上次已知值继续遮盖，不算遮盖失败 | 遮盖集对已知内容完整；残留风险仅为锁住期间内容变化——**请双审重点攻击此条是否仍在 BR-07「遮盖这一步本身出错」之外** |
+| **R23（R1 撤回原裁决）** 可读文件一时读不到时，旧值只作附加保护，这次刷新仍算遮盖失败、按 BR-07 隐藏；SQLite 凭据库只读打开设 250 ms 忙等吸收瞬时写锁 | R1 F1（两家一致）：把刷新失败当成功会在 S1→S2 期间漏出 S2，违反 BR-03、BR-07；250 ms 为编排器裁定值，只缩短误隐藏、不放宽规则 |
 | **R24** 从未采集成功且他人可读的文件：本设计**不**放宽，维持 BR-07 整段隐藏；「只隐藏触及该路径的调用」需要 SPEC-secrets-usable-not-visible BR-07 修订，走规格变更、由 owner 决定 | BR-07 原文：「遮盖这一步本身出错时，这一次的输出整段不交给助手」（`secrets-usable-not-visible/spec.md:62`）；按文件隔离会让间接读取（复制、管道、进程打印）漏出该文件秘密，是对安全承诺的收窄；先用 R21 的诊断看这一类在真机上占多少 |
-| **R25** 遮盖失败仍保留可信执行事实层，字段与文法按 §4.11.2；来源快照只取策略存储 | BR-07 隐藏的是「输出」；状态、退出码（AC-08 已要求可见）、来源快照、内层调用的工具名与结局是执行事实；S1～S3 |
+| **R25** 遮盖失败仍保留可信执行事实层（§4.11.2）；事实在刷新前采集；来源快照只取策略存储；附件路径只在等于本会话登记的真实暂存附件时保留，正常路径保留原始入参并加 `attachment` | BR-07 隐藏的是「输出」；AC-08；R1 F7：仅凭路径文法豁免可被构造路径外带数据 |
 | **R26** 排空沿用既有机制，SPEC5-03 不变；虚假释放由 R6、R8 消除 | `secret-mask.ts:44-52`、`:215-218` |
-| **R27** 失败写入接地复用 `tool-failure` sink 新增一句；交付面不新增界面，靠来源快照恢复不漏成功写入 | `context-injection.ts:614-615`；`display.ts:146-160`；`local-artifacts.ts:58-80` 的 `metadataOnly` 分支 |
-| **R28** ADR-051 的 owner 修订（声明式变更 Location 级收敛）在本设计双审吸收后，由编排器在 ADR-051 追加修订段，引用本设计 §4.4、§4.5；本次提交不改 ADR 文件 | ADR 属受保护规则资产；docs 契约不要求同提交更新 |
+| **R27** 失败写入接地复用 `tool-failure` sink 新增一句，覆盖 shell 非零退出；遮盖回落时静态接地句随占位句保留；交付面不新增界面 | `context-injection.ts:614-615`；`display.ts:146-160`；`secret-mask.ts:321-332`、`:355-365`；R1 F8 |
+| **R28** ADR-051 的 owner 修订（声明式变更 Location 级收敛）由编排器在 ADR-051 追加修订段，引用本设计 §4.4、§4.5；本次提交不改 ADR 文件 | ADR 属受保护规则资产；docs 契约不要求同提交更新 |
+| **R29** 项目包 agent / command 经运行时快照监视直接热加载；托管包 MCP 中和写进热层，运行时安装的包也只由托管收敛启动 | R1 F5：项目包不写全局显式文件；fork 后安装的包不在内联中和清单里 |
+| **R30** 出网放行热替换失败沿用清空语义，绝不保留旧集合 | R1 F4；`server.ts:391-394` |
+| **R31** 首页 `startChat` 开口带 `messageID` 与结果分类；技能 / 命令入口带 `delivery`；忙碌阶段可空；空回合须已完成且非摘要；`#1963` 第四个诊断点锚在 core `awaitActivation`；`probeEngine` 复用共享客户端；`literalTarget` 放行集与 R22 同步 | R1 F9（Gemini，含两条 ARCH-NOTE） |
 
-本设计尚未送审（`review.rounds: 0`）。按 `delivery-review` §2、§6 应送两家非作者模型族并行对抗审查；审查结论登记在下表。
+R1 由编排器派两家非作者模型族并行对抗审查，合并处置后一次吸收；结论登记在下表。
 
 | 轮/审查版本与范围 | 审计方 | finding 及处置 | 改了什么/验证证据 | 没改的及去向 |
 | --- | --- | --- | --- | --- |
-| — | — | — | — | — |
+| R1 / `13d09f9814` / 全文 | Codex `gpt-6-astra`；Google Antigravity `gemini-4-carbon`（编排器合并处置） | F1 Blocker（两家）R23 把锁住刷新当成功会漏 S2 —— 吸收；F2 Blocker（两家）凭据恢复三处缺口：冷启动首 Location、读表失败无人唤醒、活动查询未知永久等待 —— 吸收；F3 Major（两家）半开事件流、冷启动 0 ms 闪屏与 `everReady`、`EngineSync` 接缝未开 —— 吸收；F4 Major（Codex）出网刷新失败须 fail-closed —— 吸收；F5 Major（两家）运行时安装包 MCP 双属主、项目包 agent/command 不热加载 —— 吸收；F6 Major（Gemini）`MCP.connect` 与在途启动并行 —— 吸收；F7 Major（两家）附件路径文法豁免可外带、正常路径与刷新前采集 —— 吸收；F8 Major（两家）shell 非零退出与遮盖回落丢接地句 —— 吸收；F9 Minor + 两条 ARCH-NOTE（Gemini）—— 吸收 | §4.1、§4.3、§4.4、§4.5、§4.6、§4.7、§4.8、§4.9.2、§4.9.3、§4.11、§4.12、§4.13、§5、§6、§10 R2、R12、R19、R23、R25、R27、R29～R31；docs 索引 / 链接 / NUL 闸通过 | 无未吸收项；BR-07 按文件隔离（R24）仍走规格变更由 owner 决定 |
 
 **留档**
 
 | 提议 | 实际影响或未核实点 | 为什么现在不做 | 什么情况再看 |
 | --- | --- | --- | --- |
 | BYOK / provider 变更改走 T2 热推表而非重启 | `index.ts:1653-1663` 仍重启；与 `#1919` 无直接关系 | 不在 10 张票范围；凭据热推的覆盖面需单独核 | 真机再见因换键引起的整页重载 |
-| 锁住的浏览器 SQLite 用只读快照方式读取 | 可能把 R24 一类变成 R23 一类 | 需先由 R21 诊断确认 `#1943` / `#1960` 的实际诱因 | 诊断显示主要为 `SQLITE_BUSY` 且首次即锁 |
+| 锁住的浏览器 SQLite 用只读快照方式读取 | 可能进一步减少「可读但一时读不到」造成的隐藏 | 需先由 R21 诊断确认 `#1943` / `#1960` 的实际诱因 | 诊断显示主要为 `SQLITE_BUSY` 且首次即锁 |
 | 遮盖失败时给模型的占位句附上退出状态 | 有助于模型判断命令已成功（`#1961` 重试那一轮） | BR-07 规定助手看到的句子；是否附加属规格措辞 | 规格修订 BR-07 时一并评估 |
 | 助手正文里的本地相对链接点击行为 | 只有 `a.external-link` 被拦截（`renderer/index.tsx:180-183`），其他锚点的默认导航未核实 | 交付面已接地，正文链接不是交付物；未见用户可达缺陷 | 出现正文链接打开了不存在文件的报告 |
 | Location 级单独重建端点 | 可进一步缩小「技能内容 / 原生来源」重建范围 | R11：需接管上游 `protocol` / `server` | 非强制全量重建在真机上仍造成可感知打断 |

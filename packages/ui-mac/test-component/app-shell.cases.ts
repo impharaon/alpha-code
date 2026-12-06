@@ -404,13 +404,112 @@ describe("外壳", () => {
     click(railButton("自动化"))
     await flush(20)
     const automations = host.querySelector('.ui-shell-slot[data-mode="automations"]')
-    expect(automations?.querySelector('[data-top-level-page="automation"]')).not.toBeNull()
+    // [#1908] 页面根是外壳主区宿主的直接子节点(不经 Portal 包一层、不 fixed 盖在外壳上)。
+    expect(automations?.querySelector('.ui-feature-host[data-feature="automations"] > [data-top-level-page="automation"]')).not.toBeNull()
 
     click(railButton("定制中心"))
     await flush(20)
     const extensions = host.querySelector('.ui-shell-slot[data-mode="extensions"]')
-    expect(extensions?.querySelector('[role="region"], [data-top-level-page]')).not.toBeNull()
+    expect(extensions?.querySelector('.ui-feature-host[data-feature="extensions"] > [data-top-level-page="hub"]')).not.toBeNull()
     expect(text(extensions)).toContain("连接器")
+  })
+
+  test("⌘K「扩展」列包的显示名(不列包键与包内组件);回车切到定制中心并打开那个包的管理页", async () => {
+    const HASH = "0123456789abcdef0123456789abcdef"
+    const permissive = (name: string): unknown =>
+      new Proxy(function () {}, {
+        get: (_target, prop) => (prop === "then" ? undefined : permissive(String(prop))),
+        apply: () => (/^(subscribe|on[A-Z])/.test(name) ? () => {} : Promise.resolve(undefined)),
+      })
+    const stub = (explicit: Record<string, unknown>): unknown =>
+      new Proxy(explicit, {
+        get: (target, prop) => {
+          const value = target[String(prop)]
+          if (value === undefined) return prop === "then" ? undefined : permissive(String(prop))
+          return value && typeof value === "object" && !Array.isArray(value) ? stub(value as Record<string, unknown>) : value
+        },
+      })
+    const receipt = (type: string, name: string) => ({ id: `${type}:${name}`, name, type, scope: "global", installedAt: "2026-12-06T00:00:00.000Z", origin: "catalog" })
+    const devtools = {
+      packageId: "package:chrome-devtools", installedGraphDigest: "sha256:" + "a".repeat(64), displayName: "Chrome DevTools", rootComponentName: "chrome-devtools",
+      version: null, origin: "catalog", desiredState: "enabled",
+      components: [{ componentId: "mcp:chrome-devtools", kind: "mcp", name: "chrome-devtools", required: true, desiredState: "enabled" }],
+    }
+    ;(window as unknown as { api: unknown }).api = stub({
+      auth: { subscribe: () => () => {}, getState: async () => ({ status: "logged-out", mode: "byok" }) },
+      settings: { read: async () => ({ ok: true, value: CODEPUPPY_SETTINGS_DEFAULTS, revision: "0" }) },
+      activity: { snapshot: async () => ({ revision: 0, items: [] }), onUpdate: () => () => {}, cancel: async () => ({ ok: true }) },
+      toolPolicy: { inventory: async () => ({ ok: false, reason: "fixture" }) },
+      ext: {
+        listInstalls: async () => ({ global: [receipt("bundle", HASH), receipt("mcp", "chrome-devtools"), receipt("mcp", "git")], project: [], warnings: [] }),
+        installedPackages: async () => ({ ok: true, packages: [devtools] }),
+        packageDetail: async () => null,
+        installedCapabilities: async (packageId: string) => ({
+          packageId, scope: "global", presentation: { displayName: "Chrome DevTools", version: "" },
+          components: [{ componentId: "mcp:chrome-devtools", kind: "mcp", name: "chrome-devtools" }], cloudEntries: [], secretNeeds: [],
+        }),
+        packageAuthorization: async (packageId: string) => ({ ok: true, packageId, items: [] }),
+        hubView: async () => ({ directory: "/work/app", rows: [], warnings: [] }),
+        inventoryView: async () => ({ catalogVersion: null, catalogChannel: null, rows: [], warnings: [] }),
+        remoteCatalog: async () => ({ source: "none" }),
+        nativeSources: async () => ({ ok: true, rows: [] }),
+        factorySkillIds: async () => [],
+        sessionGrants: async () => ({ grants: [] }),
+        advisoryActive: async () => ({ ids: [], fresh: true }),
+        hostCode: { view: async () => ({ ok: true, value: [] }) },
+        onHubViewChanged: () => () => {},
+      },
+    })
+    const { MemoryRouter, Route } = await import("@solidjs/router")
+    const { CommandProvider } = await import("../src/renderer/stores/commands")
+    const { ThemeProvider } = await import("../src/renderer/stores/theme")
+    const shell = await import("../src/renderer/shell/index")
+    shell.setShellMode("settings")
+    const projects = { store: { projects: [], ready: true, error: false }, reload: async () => {} } as never
+    const view = () =>
+      CommandProvider({
+        mac: true,
+        get children() {
+          return ThemeProvider({
+            defaultThemeId: "codepuppy",
+            get children() {
+              return shell.AppShell({
+                projects,
+                server: () => undefined,
+                directory: () => "/work/app",
+                chat: () => document.createElement("div"),
+                onOpenSession: () => {},
+                onNewChat: () => {},
+                onOpenProject: () => {},
+                railApi: { login() {}, logout() {}, openLink() {}, checkUpdates() {}, installUpdate() {}, subscribeUpdater: () => () => {} },
+              })
+            },
+          })
+        },
+      })
+    mount(() => MemoryRouter({ get children() { return Route({ path: "*", component: view }) } }))
+    await flush(5)
+    const railButton = (label: string) => host.querySelector(`.rail [aria-label="${label}"]`)
+    expect(railButton("设置")!.getAttribute("aria-current")).toBe("page")
+
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true, cancelable: true }))
+    await flush(20)
+    const input = document.querySelector(".ui-cmdk-q")
+    expect(input).not.toBeNull()
+    const extensionOptions = () => [...document.querySelectorAll('[role=option][data-palette-item^="extension:"]')]
+    expect(extensionOptions().map((option) => option.getAttribute("data-palette-item"))).toEqual(["extension:package:global:package:chrome-devtools", "extension:mcp:git"])
+    expect(extensionOptions().map((option) => text(option)).join(" ")).not.toContain(HASH)
+    expect(text(extensionOptions()[0])).toContain("Chrome DevTools")
+
+    typeInto(input, "Chrome")
+    await flush(20)
+    expect([...document.querySelectorAll("[role=option]")].map((option) => option.getAttribute("data-palette-item"))).toEqual(["extension:package:global:package:chrome-devtools"])
+    key(input, "Enter")
+    await flush(30)
+    expect(railButton("定制中心")!.getAttribute("aria-current")).toBe("page")
+    const extensions = host.querySelector('.ui-shell-slot[data-mode="extensions"]')
+    expect(extensions?.querySelector('[data-package-detail="package:chrome-devtools"]')).not.toBeNull()
+    expect(text(extensions?.querySelector("[data-manage-heading]"))).toBe("Chrome DevTools")
   })
 
   test("设置页的账户、模型、记忆、运行环境四节挂的是 3C 的页面(不是占位),页头只有一个", async () => {

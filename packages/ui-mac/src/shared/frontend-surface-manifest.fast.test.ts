@@ -43,9 +43,9 @@ describe("frontend surface manifest", () => {
     expect(frontendSurfaceIdForRoute(parseRoute("/not/a/known/route"))).toBe("inline.surface-recovery")
   })
 
-  test("covers all four composition mount kinds", () => {
+  test("covers all five composition mount kinds", () => {
     expect(new Set(FRONTEND_SURFACE_MANIFEST.map((surface) => surface.mount.kind))).toEqual(
-      new Set(["route", "overlay", "inline", "boot"]),
+      new Set(["route", "overlay", "inline", "boot", "shell-mode"]),
     )
   })
 

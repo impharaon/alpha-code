@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { join } from "node:path"
 import { FRONTEND_SURFACE_MANIFEST } from "../../shared/frontend-surface-manifest"
+import { checkCss } from "../../../../../scripts/assert-frontend-design-system"
 
 const root = join(import.meta.dir, "../../../")
 const appShell = Bun.file(join(root, "src/renderer/shell/app-shell.tsx"))
@@ -11,14 +12,22 @@ const mainIpc = Bun.file(join(root, "src/main/ipc.ts"))
 const migration = Bun.file(join(root, "src/main/migrate.ts"))
 
 describe("Alpha Settings ownership ratchets", () => {
-  test("manifest registers one Alpha-owned overlay mount", () => {
+  test("三个模式页都挂在外壳主区的模式槽里(shell-mode),不是全页浮层", () => {
     const entries = FRONTEND_SURFACE_MANIFEST.filter((surface) => surface.id === "overlay.settings")
     expect(entries).toHaveLength(1)
     expect(entries[0]).toMatchObject({
       owner: "codepuppy.settings",
       lineage: "codepuppy",
-      mount: { kind: "overlay", host: "app-root" },
+      mount: { kind: "shell-mode", mode: "settings", slot: "main" },
       source: "packages/ui-mac/src/renderer/features/settings/settings-page.tsx",
+    })
+    const mounts = Object.fromEntries(
+      FRONTEND_SURFACE_MANIFEST.filter((surface) => ["overlay.extensions", "overlay.automations", "overlay.settings"].includes(surface.id)).map((surface) => [surface.id, surface.mount]),
+    )
+    expect(mounts).toEqual({
+      "overlay.extensions": { kind: "shell-mode", mode: "extensions", slot: "main" },
+      "overlay.automations": { kind: "shell-mode", mode: "automations", slot: "main" },
+      "overlay.settings": { kind: "shell-mode", mode: "settings", slot: "main" },
     })
   })
 
@@ -54,15 +63,22 @@ describe("Alpha Settings ownership ratchets", () => {
     expect(source).not.toContain('from "./migrate"')
   })
 
-  test("#1550 AC2 / 新外壳:设置页铺在常驻顶栏与窄轨之外,不会落在 macOS 红绿灯下,也不画退出键", async () => {
-    // 原先设置页 `position: fixed; inset: 0` 铺满整窗,靠头部顶部留白让开红绿灯(#1550)。
-    // 新外壳里红绿灯在常驻顶栏上,设置页是顶栏 / 窄轨右下方的工作面页面:顶边 = 顶栏高,左边 = 窄轨宽,
-    // 不再盖住窗口按钮带 —— 让位由令牌 `--a-topbar-h` / `--a-rail-w` 承担(值在 tokens.css),不是碰巧写的数。
-    const css = (await Bun.file(join(root, "src/renderer/codepuppy-ui/settings.css")).text()).replace(/\/\*[\s\S]*?\*\//g, "")
-    const page = css.match(/\.codepuppy-settings-page \{([^}]*)\}/)?.[1] ?? ""
-    expect(page).toContain("top: var(--a-topbar-h);")
-    expect(page).toContain("left: var(--a-rail-w);")
-    expect(page).not.toContain("inset: 0;")
+  test("#1550 AC2 / 新外壳:模式页在常驻顶栏与窄轨之外的主区里排版,页面根的样式不把自己钉在窗口上,也不画退出键", async () => {
+    // 原先设置页 `position: fixed; inset: 0` 铺满整窗,靠头部顶部留白让开红绿灯(#1550)。新外壳里红绿灯在常驻顶栏上,
+    // 三个模式页都是外壳主区模式槽里的普通文档流:页面根(定制中心、自动化、设置)的样式里没有 fixed / absolute,
+    // 让位由外壳的网格与令牌 `--a-topbar-h` / `--a-rail-w` 承担(值在 tokens.css),不是各页自己按窗口算的数。
+    const pages = [
+      "src/renderer/codepuppy-ui/settings.css",
+      "src/renderer/extensions/extension-hub.css",
+      "src/renderer/automations/automation-panel.css",
+      "src/renderer/sidebar/sidebar.css",
+      "src/renderer/features/extensions/extensions-page.css",
+      "src/renderer/features/automations/automations-page.css",
+    ]
+    for (const page of pages) {
+      const found = checkCss(`packages/ui-mac/${page}`, await Bun.file(join(root, page)).text()).filter((violation) => violation.rule === "page-root-position")
+      expect(found, page).toEqual([])
+    }
     const tokens = await Bun.file(join(root, "src/renderer/design-system/tokens.css")).text()
     expect(tokens).toMatch(/--a-topbar-h:\s*44px;/)
     // owner 2026-11-18/19:右 / 下灰边 4px;工作面圆角 = 窗口圆角 16 − gap(同心),不是另写的数。

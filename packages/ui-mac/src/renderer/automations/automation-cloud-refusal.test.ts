@@ -1069,3 +1069,59 @@ describe("#1951 运行记录按 target 给入口", () => {
     expect(remaining?.textContent).toContain("在云端")
   })
 })
+
+// [#1908] 自动化页回到外壳主区的文档流以后,⌘K、结果抽屉这类叠在页上的对话框用 Esc 关闭时,不能连带退出
+// 自动化页;页面自己的编辑态与它里面的内嵌确认(role="alertdialog")照旧由 Esc 退回列表。
+describe("自动化页的 Esc", () => {
+  const page = () => document.querySelector('[data-top-level-page="automation"]')
+  const escape = (target: EventTarget = document) => {
+    const event = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })
+    target.dispatchEvent(event)
+  }
+  async function openList(): Promise<void> {
+    disposers.push(runtime.render(() => runtime.AutomationRefusalHarness(), query<HTMLElement>("#root")))
+    runtime.openPanel()
+    await flush()
+    expect(page(), "自动化页没打开").not.toBeNull()
+  }
+
+  test("页上叠着对话框时按 Esc,自动化页留着;对话框走了以后 Esc 照常退出", async () => {
+    await openList()
+    for (const role of ["dialog", "alertdialog"]) {
+      const overlay = document.createElement("div")
+      overlay.setAttribute("role", role)
+      document.body.append(overlay)
+      escape()
+      await flush()
+      expect(page(), `${role} 在场时 Esc 不该退出自动化页`).not.toBeNull()
+      overlay.remove()
+    }
+    escape()
+    await flush()
+    expect(page()).toBeNull()
+  })
+
+  test("别处已经处理掉的 Esc(defaultPrevented)不连带退出自动化页", async () => {
+    await openList()
+    const owner = document.createElement("div")
+    owner.addEventListener("keydown", (event) => event.preventDefault())
+    document.body.append(owner)
+    escape(owner)
+    await flush()
+    expect(page()).not.toBeNull()
+  })
+
+  test("页面自己的内嵌确认在场时,Esc 照旧从编辑退回列表", async () => {
+    await openCreateForm()
+    click(buttonByText(zh["codepuppy.auto.permStandard"]))
+    await flush()
+    click(query(".codepuppy-auto-actions .codepuppy-ext-add[data-variant='primary']"))
+    await flush()
+    expect(document.querySelector("[data-codepuppy-auto-standard-confirm]"), "可写档的内嵌确认没出现").not.toBeNull()
+    escape()
+    await flush()
+    expect(document.querySelector("[data-codepuppy-auto-standard-confirm]")).toBeNull()
+    expect(document.querySelector(".codepuppy-auto-nl"), "没有退回列表").not.toBeNull()
+    expect(page()).not.toBeNull()
+  })
+})

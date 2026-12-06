@@ -207,11 +207,13 @@ Object.defineProperty(window, "api", {
   },
 })
 
-const { createComponent } = solid
+const { createComponent, createSignal } = solid
 const { render } = solidWeb
 // 必须**动态** import:静态 import 会在 registrator 之前牵出 solid-js。
 const { ExtensionHub } = await import("../src/renderer/extensions/extension-hub")
 const { openExtHubAt, openPackageManagement, extHubOpen, setExtHubOpen, setHubSection, takeHubLocateTarget } = await import("../src/renderer/extensions/ext-hub-state")
+// [#1908] 主区页签只在侧栏收起时出现(展开时由左栏分类切换);本文件的用例默认在收起态里点页签。
+const { setSidebarCollapsed } = await import("../src/renderer/sidebar/sidebar-state")
 
 const disposals: Array<() => void> = []
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0))
@@ -335,6 +337,7 @@ async function openMenu(trigger: Element | null) {
 }
 
 function mount(section: "connectors" | "skills" | "agents" = "connectors") {
+  setSidebarCollapsed(true)
   setHubSection(section)
   const root = document.createElement("div")
   root.id = "root"
@@ -348,6 +351,7 @@ function mount(section: "connectors" | "skills" | "agents" = "connectors") {
   )
 }
 function reset() {
+  setSidebarCollapsed(true)
   authStateForCase = LOGGED_OUT
   secretFailure = undefined
   projectReceipts = []
@@ -1133,6 +1137,109 @@ test("package management navigation survives a closed hub and a later reopen", a
   expect(calls.packageState).toEqual([])
 })
 
+
+// ── [#1908] 定制中心回到外壳主区:页签跟侧栏走、导航重置管理页、左栏读同一份已安装投影 ─────────────────────────
+
+test("#1908 主区页签只在侧栏收起时出现;侧栏展开时由左栏分类切换", async () => {
+  reset()
+  mount()
+  await waitFor(() => expect(qa(".codepuppy-ext-tab")).toHaveLength(3))
+  setSidebarCollapsed(false)
+  await waitFor(() => expect(html(q(".codepuppy-ext-tabs"))).toBeNull())
+  expect(qa(".codepuppy-ext-tab")).toHaveLength(0)
+  // 页面本身还在:分组照常渲染,只是没有第二套分类入口。
+  expect(q("[data-group='bundles']")).toBeInstanceOf(HTMLElement)
+  setSidebarCollapsed(true)
+  await waitFor(() => expect(qa(".codepuppy-ext-tab")).toHaveLength(3))
+})
+
+test("#1908 F03 每一次进入或切换分类都离开旧的管理页:换分类回到列表,再次指向某个包就停在那个包与指定分类", async () => {
+  reset()
+  const entry = await realInstalledPackage(1)
+  mount("connectors")
+  openPackageManagement(entry.id)
+  await waitFor(() => expect(q("[data-package-detail]")?.getAttribute("data-package-detail")).toBe(entry.id))
+  setHubSection("skills")
+  await waitFor(() => expect(html(q("[data-package-detail]"))).toBeNull())
+  expect(q('[data-tab="skills"]')?.hasAttribute("data-active")).toBe(true)
+  openPackageManagement(entry.id, "skills")
+  await waitFor(() => expect(q("[data-package-detail]")?.getAttribute("data-package-detail")).toBe(entry.id))
+  expect(q('[data-tab="skills"]')?.hasAttribute("data-active")).toBe(true)
+  openExtHubAt("agents")
+  await waitFor(() => expect(html(q("[data-package-detail]"))).toBeNull())
+  expect(q('[data-tab="agents"]')?.hasAttribute("data-active")).toBe(true)
+  expect(calls.installPackage).toEqual([])
+})
+
+test("#1908 F06 / #1973 左栏「已安装」只列包的显示名与独立条目,不列别的项目的包;跟着当前项目与安装变化重读;点包打开管理页、焦点落在标题", async () => {
+  reset()
+  const entry = await realInstalledPackage(1)
+  const HASH = "0123456789abcdef0123456789abcdef"
+  const label = "Supabase 工具包"
+  installedPackages = [
+    { ...installedPackages[0]!, displayName: label },
+    {
+      packageId: "package:elsewhere", installedGraphDigest: "sha256:" + "d".repeat(64), displayName: "Elsewhere Pack", rootComponentName: "elsewhere-mcp",
+      version: null, origin: "catalog", desiredState: "enabled",
+      components: [{ componentId: "mcp:elsewhere-mcp", kind: "mcp", name: "elsewhere-mcp", required: true, desiredState: "enabled" }],
+      effect: { kind: "project", projectPath: "/work/other", projectPathHash: "h-other" },
+    },
+  ]
+  receipts.push(receipt("bundle:" + HASH, HASH, "bundle"), receipt("mcp:git", "git", "mcp"))
+  const dirs: Array<string | undefined> = []
+  const previous = { listInstalls: window.api.ext.listInstalls }
+  Object.assign(window.api.ext, {
+    listInstalls: async (projectDir?: string) => {
+      dirs.push(projectDir)
+      return { global: receipts, project: projectReceipts, warnings: [] }
+    },
+  })
+  try {
+    mount("connectors")
+    const { ExtensionsSidebar } = await import("../src/renderer/features/extensions/index")
+    const [projectDir, setProjectDir] = createSignal<string | undefined>("/work/app")
+    const side = document.createElement("div")
+    side.id = "sidebar-host"
+    document.body.append(side)
+    disposals.push(render(() => createComponent(ExtensionsSidebar, { get projectDir() { return projectDir() }, onSearch: () => {} }), side))
+    const installedNames = () => qa('#sidebar-host section[aria-label="已安装"] .cs-item .lbl').map((node) => node.textContent)
+
+    await waitFor(() => expect(installedNames()).toEqual(["git", label]))
+    expect(installedNames().join(" ")).not.toContain(HASH)
+    // 包内组件由包那一条代表,不单列。
+    expect(installedNames()).not.toContain("supabase")
+    expect(dirs).toContain("/work/app")
+
+    // 换到另一个项目:左栏按新目录重读,那个项目的包出现。
+    setProjectDir("/work/other")
+    await waitFor(() => expect(installedNames()).toEqual(["Elsewhere Pack", "git", label]))
+    expect(dirs).toContain("/work/other")
+    setProjectDir("/work/app")
+    await waitFor(() => expect(installedNames()).toEqual(["git", label]))
+
+    // 别处装了新东西(main 发 hub-view-changed):左栏自己重读,不用切分类。
+    installedPackages = [
+      ...installedPackages,
+      {
+        packageId: "package:later", installedGraphDigest: "sha256:" + "e".repeat(64), displayName: "Later Pack", rootComponentName: "later-mcp",
+        version: null, origin: "catalog", desiredState: "enabled",
+        components: [{ componentId: "mcp:later-mcp", kind: "mcp", name: "later-mcp", required: true, desiredState: "enabled" }],
+      },
+    ]
+    for (const listener of hubListeners) listener()
+    await waitFor(() => expect(installedNames()).toEqual(["git", "Later Pack", label]))
+
+    // 点包:主区打开这个包的管理页,焦点落在管理页标题上(键盘与读屏从这里开始)。
+    const item = qa('#sidebar-host section[aria-label="已安装"] .cs-item').find((node) => node.querySelector(".lbl")?.textContent === label)
+    click(item?.querySelector(".cs-hit") ?? null)
+    await waitFor(() => expect(q("[data-package-detail]")?.getAttribute("data-package-detail")).toBe(entry.id))
+    await waitFor(() => expect((document.activeElement as HTMLElement | null)?.hasAttribute("data-manage-heading")).toBe(true))
+    expect(document.activeElement?.textContent).toBe(label)
+    expect(calls.installPackage).toEqual([])
+  } finally {
+    Object.assign(window.api.ext, previous)
+  }
+})
 
 test("official credential dialogs reuse DSN and PAT help and report credential save failures", async () => {
   for (const [name, variable, help] of [["dbhub-readonly", "DSN", "codepuppy.ext.officialSqliteDsn"], ["github-official", "GITHUB_PERSONAL_ACCESS_TOKEN", "codepuppy.ext.officialGithubPat"]] as const) {

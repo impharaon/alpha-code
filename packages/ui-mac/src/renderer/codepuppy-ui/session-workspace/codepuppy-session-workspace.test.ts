@@ -256,8 +256,10 @@ describe("REQ-125 C1b I1 and Recovery static ratchets", () => {
   test("`#1361`:会话页登记活会话身份,壳层设置面据此回落", () => {
     expect(tsx).toContain(`createEffect(() => publishActiveSessionIdentity(current()?.identity))`)
     expect(tsx).toContain(`onCleanup(() => publishActiveSessionIdentity(undefined))`)
-    // 新外壳(#1911 3A):设置与定制中心「本项目」读壳层的当前工作区,它与会话页同源 —— 引擎登记的会话目录。
-    expect(rendererIndex).toContain(`const directory = id ? sync.session.directoryOf(id) : draft ? tabs.draft(draft)?.directory : undefined`)
+    // 新外壳(#1911 3A):设置与定制中心「本项目」读壳层的当前工作区,它与会话页同源 —— 引擎登记的会话目录;
+    // 重连中还没重新定位时沿用这个会话上次解析过的目录(DESIGN-v033-core-reliability §4.2,#1920),没有会话才取草稿的目录。
+    expect(rendererIndex).toContain(`const located = id ? sync.session.directoryOf(id) : undefined`)
+    expect(rendererIndex).toContain(`const directory = id ? (located ?? untrack(() => windowWorkspace.lastSessionDirectory(id))) : draft ? tabs.draft(draft)?.directory : undefined`)
     expect(rendererIndex).toContain(`directory={workspaceDirectory}`)
   })
 })

@@ -717,6 +717,60 @@ test("#1925 归档项目后左栏留有「已归档 N 个项目」入口:列出�
   }
 })
 
+test("#1925 先归档子目录 /tmp/p/c、再归档父目录 /tmp/p,恢复子目录后它回到左栏,不随父目录一起藏着", async () => {
+  const { clearHiddenProjects, hiddenProjects } = await import("../src/renderer/sidebar/sidebar-state")
+  const { ChatSidebar } = await import("../src/renderer/shell/chat-sidebar")
+  clearHiddenProjects()
+  // 两个普通目录各有一段对话:父目录 /tmp/p 与它下面的 /tmp/p/c,左栏里是两个独立的项目。
+  engine = fakeEngine([
+    ["GET", /^\/api\/session$/, (call) =>
+      call.query.get("project") || call.query.get("directory")
+        ? Response.json({ data: [], cursor: {} })
+        : Response.json({ data: [sessionInfo("ses-parent", "/tmp/p", "global", "Parent chat", 100), sessionInfo("ses-child", "/tmp/p/c", "global", "Child chat", 90)], cursor: {} })],
+    ...engineRoutes(),
+  ])
+  try {
+    const { api } = mountHook(60_000)
+    await waitFor(() => expect(api.store.projects.find((project) => project.id === "global")?.loaded).toBe(true))
+    const host = mountView(() => createComponent(ChatSidebar, { projects: api, onOpenSession: () => {}, onNewChat: () => {}, onOpenProject: () => {}, onSearch: () => {} }))
+    const press = (node: Element | null | undefined) => {
+      expect(node instanceof HTMLElement).toBe(true)
+      node!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }))
+      node!.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }))
+      ;(node as HTMLElement).click()
+    }
+    const menuItem = (label: string) => [...document.querySelectorAll('[role="menuitem"]')].find((node) => node.textContent?.trim() === label)
+    const section = (name: string) => host.querySelector(`section[aria-label="${name}"]`)
+    const archivedEntry = () => host.querySelector('[aria-label^="已归档"]')
+    const settle = () => tick(60)
+    const archive = async (name: string) => {
+      press(host.querySelector(`[aria-label="${name} 的操作"]`))
+      await tick(10)
+      press(menuItem("归档项目"))
+      await waitFor(() => expect(section(name) === null).toBe(true))
+      await settle()
+    }
+    await waitFor(() => expect(section("p") !== null && section("c") !== null).toBe(true))
+
+    await archive("c")
+    await archive("p")
+    await waitFor(() => expect(archivedEntry()?.getAttribute("aria-label")).toBe("已归档 2 个项目"))
+
+    press(archivedEntry())
+    await tick(10)
+    press(menuItem("恢复「c」"))
+    await settle()
+    expect([...hiddenProjects()]).toEqual(["/tmp/p"])
+    await waitFor(() => expect(archivedEntry()?.getAttribute("aria-label")).toBe("已归档 1 个项目"))
+    // 恢复的子目录回到左栏,带着它自己的对话;父目录仍归档着。
+    await waitFor(() => expect(section("c") !== null).toBe(true))
+    expect(section("c")?.textContent).toContain("Child chat")
+    expect(section("p") === null).toBe(true)
+  } finally {
+    clearHiddenProjects()
+  }
+})
+
 test("#882 global 事件流把 catalog.updated 按 directory 派发给就绪屏障(接线层,不是等价链)", async () => {
   // 没有这一条,use-projects 里那个 case 可以被整段删掉而全仓仍然全绿 —— model-contract 的
   // 单测只驱动 notifyCatalogUpdated,证明不了「引擎真发的那条事件走到了这个函数」。

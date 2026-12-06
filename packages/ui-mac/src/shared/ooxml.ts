@@ -137,6 +137,8 @@ export type OoxmlDetection =
       mime: (typeof OOXML_SUBTYPES)[OoxmlSubtype]["mime"]
       entryCount: number
       uncompressedBytes: number
+      /** 仅 pptx:中央目录里 `ppt/slides/slideN.xml` 的个数。 */
+      slides?: number
       /**
        * REQ-123 (#1174):bytes of allowlisted content parts, present iff the caller passed
        * `retainContentParts: true`. Only this "detected" variant carries the field — the
@@ -472,6 +474,8 @@ export async function detectOoxmlContainer(
       mime: facts.mime,
       entryCount: preflight.entries.length,
       uncompressedBytes: total,
+      // #1964:演示文稿的幻灯片数取自中央目录(高保真预览的「超大」界线用它),不解析内容。
+      ...(subtype === "pptx" ? { slides: preflight.entries.filter((entry) => PPTX_SLIDE_PART.test(entry.filename)).length } : {}),
     } as const
     if (options.retainContentParts !== true) return detected
     const parts = new Map<string, Uint8Array>()
@@ -889,6 +893,9 @@ function notOoxml(code: OoxmlErrorCode, detail?: string): Exclude<OoxmlDetection
 function now(): number {
   return performance.now()
 }
+
+/** 中央目录里的一张幻灯片(#1964:超大演示文稿的界线只数它,不解析内容)。 */
+const PPTX_SLIDE_PART = /^ppt\/slides\/slide[0-9]+\.xml$/
 
 /** Container identity for the fixed renderer, independent of preview byte/page budgets. */
 export async function documentContainerKind(bytes: Uint8Array) {

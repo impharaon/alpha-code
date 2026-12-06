@@ -9,7 +9,9 @@ import type {
   RailPreviewKind,
   RailPreviewOpenResult,
   RailPreviewStatus,
+  RailPreviewStatusChangedEvent,
 } from "../../../../shared/file-viewer"
+import type { HighFidelityOpenResult, PptxPreviewPlan } from "../../../../shared/office-preview"
 import type { FileViewerIO } from "./file-viewer-state"
 import { claimNativeView, type NativeViewClaim } from "../../../stores/native-view"
 
@@ -23,6 +25,11 @@ export interface FileViewerOverlayIO {
   close: (previewId: string) => void
   status: (previewId: string) => Promise<RailPreviewStatus>
   onClosed: (cb: (event: RailPreviewClosedEvent) => void) => () => void
+  /** #1936:main 推送状态变化,收到再读一次 status(取代轮询)。 */
+  onStatusChanged: (cb: (event: RailPreviewStatusChangedEvent) => void) => () => void
+  /** #1964 design §4.12:PPTX 的零成本计划与转换暂存(工作区文件身份)。 */
+  plan: (path: string) => Promise<PptxPreviewPlan>
+  openHighFidelity: (path: string, bounds: RailPreviewBounds) => Promise<HighFidelityOpenResult>
 }
 
 export function createFileViewerIO(directory: string): FileViewerIO {
@@ -43,5 +50,9 @@ export function createFileViewerOverlayIO(directory: string): FileViewerOverlayI
     close: (previewId) => void window.api.railPreview.close(previewId),
     status: (previewId) => window.api.railPreview.status(previewId),
     onClosed: (cb) => window.api.railPreview.onClosed(cb),
+    onStatusChanged: (cb) => window.api.railPreview.onStatusChanged(cb),
+    plan: (path) => window.api.railPreview.plan({ kind: "workspace", directory, relPath: path }),
+    openHighFidelity: (path, bounds) =>
+      window.api.railPreview.openHighFidelity({ kind: "workspace", directory, relPath: path }, bounds),
   }
 }

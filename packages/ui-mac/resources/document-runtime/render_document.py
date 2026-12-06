@@ -386,7 +386,9 @@ def render(job):
                         fields[-1]['instruction'] += node.text or ''
                     elif fields and fields[-1]['result'] and node.tag == w + 't':
                         fields[-1]['text'] += node.text or ''
-        template = template_of(root, kind, snapshot, config.get('templates', []), diagnostics)
+        # #1964 design §4.12: a preview conversion only needs the PDF. No template comparison, no page rasters.
+        preview = config.get('purpose') == 'preview'
+        template = None if preview else template_of(root, kind, snapshot, config.get('templates', []), diagnostics)
         output = root / 'pdf'
         output.mkdir()
         profile = Path(config['profileRoot']).resolve(strict=True)
@@ -418,6 +420,10 @@ def render(job):
         pdf = output / ('source.pdf')
         if not pdf.is_file() or not pdf.stat().st_size:
             raise RenderFailure('conversion', 'LibreOffice did not create a fresh nonempty PDF')
+        if preview:
+            if digest(source) != config['sourceSha256']:
+                raise RenderFailure('source-changed', 'source changed during conversion; original file retained')
+            return {'status': 'converted', 'pdfPath': str(pdf), 'pdfSha256': digest(pdf)}
     elif kind == 'pdf':
         pdf = snapshot
     else:

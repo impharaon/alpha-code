@@ -60,7 +60,9 @@ import { cloudNativeAccess, cloudNativeTools, cloudRunAdmissionSettled, onCloudA
 import { registerArtifactIpcHandlers } from "./artifact-ipc"
 import { initializeArtifactQuotaEnvironment } from "./artifact-service"
 import { registerHtmlPreviewIpcHandlers } from "./html-preview-host"
-import { purgeRailPreviewPartitions, registerRailPreviewIpcHandlers } from "./rail-preview-host"
+import { configureRailPreviewHighFidelity, purgeRailPreviewPartitions, registerRailPreviewIpcHandlers } from "./rail-preview-host"
+import { createDocumentPreviewClient } from "./document-preview-client"
+import { generationBootstrap } from "./fork-bootstrap"
 import { registerNativeViewIpc } from "./native-view-coordinator"
 import { registerWorkspaceFileIpcHandlers } from "./workspace-file-service"
 import { registerAutomationIpcHandlers } from "./automation-ipc"
@@ -925,7 +927,7 @@ const main = Effect.gen(function* () {
     ],
     memoryContextDir: () => join(codepuppyGlobalRoot(), MEMORY_CONTEXT_DIR),
   })
-  registerRuntimesIpc({
+  const runtimes = registerRuntimesIpc({
     isAppRenderer,
     manifest: readPinnedFiles(),
     launcherPlatform: hostLauncherPlatform(),
@@ -1061,6 +1063,14 @@ const main = Effect.gen(function* () {
   // Design §4.11 / S-02: a successful preview open reaches the same project's package language runtime in ext.
   registerWorkspaceFileIpcHandlers((workspaceDir, file) => codepuppySidecar.openLanguageFile(workspaceDir, pathToFileURL(file).href))
   registerRailPreviewIpcHandlers()
+  // #1964 design §4.12:PPTX 高保真预览 —— 就绪判据取 runtimes,Python 取本代 ext 收到的同一份,转换走 ext 的插件 RPC(围栏内)。
+  configureRailPreviewHighFidelity({
+    libreoffice: () => runtimes.libreofficeReady(),
+    python: () => generationBootstrap()?.documents?.python,
+    cacheDir: () => layoutPaths(app.getPath("userData")).officePreview,
+    jobsDir: () => join(layoutPaths(app.getPath("userData")).documentRuntime, "jobs"),
+    convert: createDocumentPreviewClient({ awaitServer: () => Effect.runPromise(Deferred.await(serverReady)) }),
+  })
   registerNativeViewIpc({
     ipcMain,
     windowOf: (sender) => BrowserWindow.fromWebContents(sender as Electron.WebContents),

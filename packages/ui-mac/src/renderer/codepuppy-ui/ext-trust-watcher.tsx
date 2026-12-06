@@ -54,7 +54,7 @@ export function ExtTrustWatcher(props: { server: Accessor<ServerInfo | undefined
         }
         if (r.prompted && r.granted) {
           // 请 ext 调度器重载 → 实例重建 → ext 信任门重读 consent → 项目扩展在重载之后的下一条消息可用
-          await extIpc.reloadRequest({ scope: "global", reason: "project trusted" }).catch(() => null)
+          await extIpc.reloadRequest({ origin: "ledger-commit", scope: "global", items: [], reason: "project trusted" }).catch(() => null)
           pushToast({ kind: "success", title: t("codepuppy.ext.trustGranted") })
         }
         // REQ-063:外部生态导入门(.claude/.agents skills + CLAUDE.md)——信任门之后串行,
@@ -63,7 +63,7 @@ export function ExtTrustWatcher(props: { server: Accessor<ServerInfo | undefined
         if (ext.persistError)
           pushToast({ kind: "error", title: t("codepuppy.ext.trustPersistFailed"), detail: t("codepuppy.ext.trustPersistDetail"), action: viewIn("skills") })
         if (ext.prompted && ext.imported) {
-          await extIpc.reloadRequest({ scope: "global", reason: "external skills imported" }).catch(() => null)
+          await extIpc.reloadRequest({ origin: "ledger-commit", scope: "global", items: [], reason: "external skills imported" }).catch(() => null)
           pushToast({
             kind: "success",
             title: t("codepuppy.ext.externalImported"),

@@ -141,7 +141,8 @@ describe("REQ-136 wiring: only catalog MCP may submit Current project", () => {
     // REQ-234 `#1529`:renderer 不再 dispose 任何实例 —— 重载只经 `ext-reload-request` 交给 ext 调度器;
     // 项目 MCP 装完由 main 安装体请求**只重载该项目目录**,这里只重读该项目的收据与三档状态。
     expect(hook).not.toContain(".dispose(")
-    expect(hook).toContain("extIpc.reloadRequest({ scope, items, reason")
+    // DESIGN-v033-core-reliability §4.4(#1919):每个请求带来源,force 只随用户「立即重载」。
+    expect(hook).toContain('extIpc.reloadRequest(force ? { origin: "user-reload-now", scope, items, reason, force: true } : { origin: "ledger-commit", scope, items, reason })')
     expect(hook).toContain('loadInstalls(target.target.scope === "project" ? target.target.projectDir : undefined)')
     expect(hook).toContain('if (event.type === "server.instance.disposed") {')
     const onAdd = source.slice(source.indexOf("const onAdd = async"), source.indexOf("const closePackageAuthz ="))

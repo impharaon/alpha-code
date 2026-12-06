@@ -358,7 +358,8 @@ export function __resetIgnoredConfigProvidersLogForTests(): void {
 /** sidecar 子进程树按 endpoint 放行的键:网页、平台模型代理与账户;`cloud`、`mcp` 不在内(#1897)。 */
 export const SIDECAR_ENDPOINT_KEYS: ReadonlySet<string> = new Set(["web", "platform", "account"])
 
-function refreshConfiguredEgressDestinations(userDataPath: string) {
+/** fork 时一次;DESIGN-v033-core-reliability §4.5(#1919):托管 MCP 收敛之前再热替换一次(失败同样清空,绝不保留旧集合)。 */
+export function refreshConfiguredEgressDestinations(userDataPath: string) {
   const selection = endpointRouteSelection()
   try {
     let mcpServers: ReturnType<typeof installedMcpDestinations> = []

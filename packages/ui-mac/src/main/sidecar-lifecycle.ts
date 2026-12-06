@@ -16,7 +16,7 @@ export const SIDECAR_RESPAWN_TRIGGERS = [
   "identity-change",
   "provider-change",
   "byok-change",
-  "connector-change",
+  "host-code",
   "credential-change",
   // 用户在恢复面 / 输入框状态行点「重启引擎」(§2.6:renderer 只发意图,引擎停摆走 retry-engine)。
   "retry-engine",

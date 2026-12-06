@@ -1196,14 +1196,14 @@ export type ElectronAPI = {
     /** #408:会话结束事件(蓄意停止 = sidecar-stop / 崩溃 = sidecar-exit)—— 收到即把全部会话
      *  开关归位;respawn 后的 renderer reload 重查空集 = 双保险。返回退订函数。 */
     onSessionGrantsEnded: (cb: (e: SessionGrantsEndedEventWire) => void) => () => void
-    /** REQ-234 `#1529`:请 ext 调度器重载 —— global 或某项目目录;等同一引擎实例上所有会话空闲再动手,
-     *  `force` = 用户点了「现在重载(会打断正在输出的回答)」。只记一笔、立即返回 generation,不等重载。 */
-    reloadRequest: (input: {
-      scope: "global" | { directory: string }
-      items?: ReloadItem[]
-      reason: string
-      force?: boolean
-    }) => Promise<{ ok: true; generation: number } | { ok: false; reason: string }>
+    /** REQ-234 `#1529`:请 ext 调度器重载 —— global 或某项目目录;等同一引擎实例上所有会话空闲再动手。
+     *  DESIGN-v033-core-reliability §4.4:`force` 只属于用户点的「立即重载」(会打断正在输出的回答);别的来源带 force 一律被拒。
+     *  只记一笔、立即返回 generation,不等重载。 */
+    reloadRequest: (
+      input:
+        | { origin: "user-reload-now"; scope: "global" | { directory: string }; items: ReloadItem[]; reason: string; force: true }
+        | { origin: "ledger-commit"; scope: "global" | { directory: string }; items: ReloadItem[]; reason: string },
+    ) => Promise<{ ok: true; generation: number } | { ok: false; reason: string }>
     /** REQ-234 `#1529`:「已安装 / 待重载 / 可用」—— main 对 (id, scope, directory) 即时算出的唯一权威,
      *  agent 工具读的是同一份。directory 缺省 = 引擎初始工作区。纯读。 */
     hubView: (directory?: string) => Promise<HubView>

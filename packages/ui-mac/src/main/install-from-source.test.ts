@@ -233,7 +233,8 @@ test("E3 remote definition publication retains its project-only scope", () => in
   mkdirSync(project)
   expect(await h.install({ ...h.request(await h.candidate("context7")), effect: { kind: "project", directory: project } })).toMatchObject({ ok: true })
   expect(readMcpLeafStrict("context7-de6dee1ccd")).toEqual({ ok: true, value: undefined })
-  expect(readMcpLeafStrict("context7-de6dee1ccd", join(project, ".codepuppy/codepuppy.jsonc"))).toMatchObject({ ok: true, value: { type: "remote", url: "https://mcp.context7.com/mcp?client=claude-code-plugin" } })
+  // DESIGN-v033-core-reliability §4.5 / R29(#1919):项目文件里的托管包 MCP 只有中和形态,连接只由托管收敛打开。
+  expect(readMcpLeafStrict("context7-de6dee1ccd", join(project, ".codepuppy/codepuppy.jsonc"))).toMatchObject({ ok: true, value: { type: "remote", url: "http://127.0.0.1:1/codepuppy-mcp-disabled", disabled: true } })
   expect(packageEngineDocument(h.temporary, "global").mcp).toBeUndefined()
 
 }))

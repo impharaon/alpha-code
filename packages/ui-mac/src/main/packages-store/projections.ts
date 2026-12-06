@@ -13,6 +13,7 @@ import { layoutPaths } from "../user-data-layout"
 import { writeLayerFile } from "../layer-file"
 import { safeResolveInCodePuppy } from "../codepuppy-workdir"
 import { generationBootstrap } from "../fork-bootstrap"
+import { NEUTRALIZED_MCP_SERVER } from "../mcp-default-deny"
 
 /** Definitions contain only private file references. Credential values never enter a projection. */
 export function packageEngineDocument(userDataPath: string, scope: "global" | { scopeKey: string; projectPath: string }, purpose: EnginePurpose = "interactive"): Record<string, unknown> {
@@ -72,12 +73,21 @@ export function packageEngineDocument(userDataPath: string, scope: "global" | { 
   return { ...(skills.length ? { skills } : {}), ...(Object.keys(agents).length ? { agents } : {}), ...(Object.keys(commands).length ? { commands } : {}), ...(Object.keys(servers).length ? { mcp: { servers } } : {}) }
 }
 
+/**
+ * DESIGN-v033-core-reliability §4.5 / R29(#1919):写进热层(显式文件、项目文件)的托管包 MCP 一律是中和形态 ——
+ * 引擎监视显式文件不得先行启动它,fork 之后才安装的也一样;连接只由托管收敛经运行时覆盖层开关(唯一启动方)。
+ */
+export function neutralizePackageMcp(document: Record<string, unknown>): Record<string, unknown> {
+  if (!record(document.mcp) || !record(document.mcp.servers)) return document
+  return { ...document, mcp: { ...document.mcp, servers: Object.fromEntries(Object.keys(document.mcp.servers).map((name) => [name, { ...NEUTRALIZED_MCP_SERVER }])) } }
+}
+
 const OWNED = /^\/\/ codepuppy-packages:([^\r\n]*)\r?\n/m
 /** The comment records only the last projection's owned keys so removal can leave user entries intact. */
 export function writeProjectPackageProjection(userDataPath: string, scopeKey: string, projectPath: string) {
   const file = safeResolveInCodePuppy(projectPath, "codepuppy.jsonc")
   if (!file) throw Error("Project extension configuration identity cannot be confirmed")
-  const projected = packageEngineDocument(userDataPath, { scopeKey, projectPath })
+  const projected = neutralizePackageMcp(packageEngineDocument(userDataPath, { scopeKey, projectPath }))
   if (!existsSync(file) && (!record(projected.mcp) || !record(projected.mcp.servers) || !Object.keys(projected.mcp.servers).length)) return
   const original = existsSync(file) ? readFileSync(file, "utf8") : "{}\n"
   const errors: ParseError[] = []

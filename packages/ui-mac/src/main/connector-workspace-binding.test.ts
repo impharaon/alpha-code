@@ -44,7 +44,7 @@ test("R8 chosen folder replaces an explicit connector cwd through the existing w
   const folder = path.join(root, "chosen")
   expect(bindConnectorWorkspace({ identity: { directory: path.join(root, "project"), server: "git-tools" }, folder }, (request) => reloads.push(request))).toEqual({ kind: "cwd" })
   expect(readMcpLeafStrict("git-tools")).toEqual({ ok: true, value: { ...original, cwd: folder } })
-  expect(reloads).toEqual([{ scope: "global", items: [{ id: "mcp:git-tools", scope: "global" }], reason: "connector git-tools working directory changed" }])
+  expect(reloads).toEqual([{ origin: "connector-workspace", scope: "global", items: [{ id: "mcp:git-tools", scope: "global" }], reason: "connector git-tools working directory changed" }])
 })
 
 test("R8 a declaration without an explicit cwd follows the chosen Location and writes nothing", () => {
@@ -73,7 +73,7 @@ test("R8 a project definition's explicit cwd is replaced in that project's own c
   expect(bindConnectorWorkspace({ identity: { directory: path.join(root, "project"), server: "git-tools" }, folder }, (request) => reloads.push(request))).toEqual({ kind: "cwd" })
   expect(JSON.parse(fs.readFileSync(file, "utf8")).mcp.servers).toEqual({ "git-tools": { ...original, cwd: folder }, other: { type: "local", command: ["uvx", "other"], cwd: "/kept" } })
   expect(readMcpLeafStrict("git-tools")).toEqual({ ok: true, value: undefined })
-  expect(reloads).toEqual([{ scope: { directory: path.join(root, "project") }, items: [{ id: "mcp:git-tools", scope: "project" }], reason: "connector git-tools working directory changed" }])
+  expect(reloads).toEqual([{ origin: "connector-workspace", scope: { directory: path.join(root, "project") }, items: [{ id: "mcp:git-tools", scope: "project" }], reason: "connector git-tools working directory changed" }])
 })
 
 test("R8 a global definition of the same name is the effective one; the project copy stays", () => {

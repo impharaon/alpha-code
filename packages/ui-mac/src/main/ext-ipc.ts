@@ -19,7 +19,7 @@ import { videoCacheRoot } from "./codepuppy-video-environment"
 import { checkConnectorRuntimeDependencies, hostProgramEnvironment } from "./connector-runtime-dependencies"
 import { connectorPackageRunner } from "@opencode/util/codepuppy-command-head"
 import { engineClient } from "./engine-client"
-import { pluginPackageStoreKey } from "../shared/installed-package-view"
+import { pluginPackageStoreKey, type PackageGraphV1 } from "../shared/installed-package-view"
 import type { ProjectConfigView } from "@opencode/schema/codepuppy-project-config"
 import { projectExecutableRows } from "./codepuppy-ext-trust"
 
@@ -83,10 +83,10 @@ import { decodeSetStateIntent, decodeUninstallIntent, installCatalog, setInstall
 import { GATED_WRITE_CHANNELS, HUB_READ_CHANNELS, LOCAL_PACKAGE_READ_CHANNELS } from "./ext-write-channels"
 // REQ-234 `#1529`:三档状态的唯一权威 + 重载请求方/记录方 + parentPort `codepuppy.*` 分发(基线 §2.2 / §2.5 / §2.6)。
 import { createCodePuppySidecarHost, createHubRequestStages, createHubViewService, type CodePuppySidecarHost } from "./hub-view"
-import { createReloadCoordinator } from "./reload-coordinator"
+import { createReloadCoordinator, ledgerDelta, reloadRequestFromIpc, type LedgerPackage } from "./reload-coordinator"
 import { bindConnectorWorkspace } from "./connector-workspace-binding"
 import type { CatalogPackageViewV1 } from "../shared/catalog-package-view"
-import { isHubRequestId, parseReloadScope, type ReloadItem } from "./codepuppy-sidecar-messages"
+import { isHubRequestId } from "./codepuppy-sidecar-messages"
 import { packageVersionFromRecordsV1 } from "./packages-store/queries"
 
 import { projectScopeIdentity } from "./packages-store/queries"
@@ -135,6 +135,8 @@ export function registerExtIpcHandlers(
   awaitAutomation: () => Promise<EngineConnection> = () => Promise.reject(Error("runtime-unavailable")),
   /** #1897(ADR-055):原生云工具在 main 的执行面与就绪态(cloud-ipc,main/index.ts 接线);缺席 ⇒ not-authenticated / logged-out。 */
   cloud?: Parameters<typeof createCodePuppySidecarHost>[0]["cloud"],
+  /** DESIGN-v033-core-reliability §4.5(#1919):托管 MCP 收敛之前热替换出网放行集(server.ts,main/index.ts 接线;失败即清空)。 */
+  refreshEgress?: () => void,
 ) {
 assertCodePuppyEnvironmentIdentity()
   const ledgerReady = Promise.resolve()
@@ -232,6 +234,8 @@ const mcpDependencyErrors = new Map<string, string>()
 const mcpDependencyKey = (directory: string, name: string) => JSON.stringify([directory, name])
 
 const convergeManagedMcp = async (names: readonly string[]) => {
+    // DESIGN-v033-core-reliability §4.5(#1919):连接器增删的出网放行先在 main 热替换,收敛再连;失败清空动态半场(fail-closed)。
+    refreshEgress?.()
     const results = await runManagedMcp(names)
     for (const result of results) {
       const key = mcpDependencyKey(result.directory, result.name)
@@ -243,7 +247,7 @@ const convergeManagedMcp = async (names: readonly string[]) => {
   }
 
 const reloads = createReloadCoordinator({
-    restartConnectors: () => officialRuntime?.refresh() ?? Promise.resolve(false),
+    restartEngine: () => officialRuntime?.refresh() ?? Promise.resolve(false),
     applyPackageMcp: async (items, phase) => {
       const state = readPackageLedgerStateV1(codepuppyGlobalRoot(), { sideEffectFree: true })
       if (!state.ok) return
@@ -261,39 +265,32 @@ const automationReloads = createReloadCoordinator({ log: line => getLogger()?.lo
 const hostCodeDefinitions = () => packagesStoreForRead(userDataPath)?.read(db => JSON.stringify(db.prepare("SELECT p.pkg,p.manifest_digest,p.desired_state,c.entry_id,c.enabled,c.tripped_at,c.runtime_digest FROM packages p JOIN components c ON c.pkg = p.pkg WHERE c.kind = 'opencode-plugin' ORDER BY p.pkg,c.entry_id").all()))
 let previousHostCodeDefinitions = hostCodeDefinitions()
 
-const startupDefinitions = () => JSON.stringify(installedPackages().flatMap(pkg => pkg.entries.filter(item => pkg.enabled && item.enabled && ["cloud", "agent", "command"].includes(item.entry.kind)).map(item => [pkg.scopeKey, pkg.digest, item.entry.id])))
-const skillDefinitions = () => JSON.stringify(installedPackages().flatMap(pkg => pkg.entries.filter(item => pkg.enabled && item.enabled && item.entry.kind === "skill").map(item => [pkg.scopeKey, pkg.digest, item.entry.id])))
-// Custom connector definitions change the next generation's frozen egress/process fence.
-// Their enabled state is applied live, so switches never enter this fingerprint.
-const customMcpDefinitions = () => JSON.stringify(installedPackages().filter(pkg => pkg.manifest.source.kind === "created").flatMap(pkg => pkg.entries.filter(item => item.entry.kind === "mcp").map(item => [pkg.scopeKey, pkg.digest, item.entry.id])))
-const packageDefinitions = () => JSON.stringify(installedPackages().map(pkg => [pkg.scopeKey, pkg.manifest.id, pkg.digest]))
-let previousStartupDefinitions = startupDefinitions()
-let previousSkillDefinitions = skillDefinitions()
-let previousCustomMcpDefinitions = customMcpDefinitions()
-let previousPackageDefinitions = packageDefinitions()
+// DESIGN-v033-core-reliability §4.4(#1919):提交后只按作用域发差集;声明式变更经热层、托管收敛与快照监视就地生效,
+// 只有技能内容 / 云条目要非强制重建 Location,只有宿主代码在空闲后重启引擎。
+const ledgerScopeOf = (scope: "global" | { project: string }) => (graph: PackageGraphV1) =>
+  scope === "global" ? !graph.effect : graph.effect?.kind === "project" && graph.effect.projectPath === scope.project
+const ledgerPackagesIn = (state: ReturnType<typeof readPackageLedgerStateV1>, scope: "global" | { project: string }): LedgerPackage[] => {
+  if (!state.ok) return []
+  const enabled = new Map(state.records.map(record => [record.id, record.desiredState === "enabled"]))
+  return state.packageGraphs.filter(ledgerScopeOf(scope)).map(graph => ({
+    packageId: graph.packageId,
+    components: [graph.root, ...graph.children].map(node => ({ id: node.componentId, kind: node.kind, digest: node.manifestDigest, enabled: enabled.get(node.componentId) ?? enabled.get(graph.packageId) ?? true })),
+  }))
+}
+let previousLedger = readPackageLedgerStateV1(codepuppyGlobalRoot(), { sideEffectFree: true })
 setPackagesReload(scope => {
+  const ledger = readPackageLedgerStateV1(codepuppyGlobalRoot(), { sideEffectFree: true })
+  const delta = ledgerDelta(ledgerPackagesIn(previousLedger, scope), ledgerPackagesIn(ledger, scope))
+  previousLedger = ledger
   const nextHostCode = hostCodeDefinitions()
   const hostCodeChanged = nextHostCode !== previousHostCodeDefinitions
   previousHostCodeDefinitions = nextHostCode
-  const nextStartup = startupDefinitions()
-  const nextSkills = skillDefinitions()
-  const nextCustomMcp = customMcpDefinitions()
-  const nextPackages = packageDefinitions()
-  const connectorChange = nextStartup !== previousStartupDefinitions || nextCustomMcp !== previousCustomMcpDefinitions
-  const skillsChanged = nextSkills !== previousSkillDefinitions
-  const force = nextPackages === previousPackageDefinitions
-  previousStartupDefinitions = nextStartup
-  previousSkillDefinitions = nextSkills
-  previousCustomMcpDefinitions = nextCustomMcp
-  previousPackageDefinitions = nextPackages
-  if (hostCodeChanged) { void officialRuntime?.refresh(); notifyHubViewChanged(); return }
-  if (!connectorChange && !skillsChanged) return
-  const state = readPackageLedgerStateV1(codepuppyGlobalRoot())
-  const graphs = state.ok ? state.packageGraphs.filter(graph => scope === "global" ? !graph.effect : graph.effect?.kind === "project" && graph.effect.projectPath === scope.project) : []
-  const items = graphs.flatMap(graph => [graph.packageId, graph.root.componentId, ...graph.children.map(node => node.componentId)]).map(id => ({ id, scope: scope === "global" ? "global" as const : "project" as const }))
-  const request = { scope: scope === "global" ? "global" as const : { directory: scope.project }, items, reason: "package ledger committed", connectorChange, force }
-  reloads.request(request)
-  automationReloads.request({ ...request, connectorChange: false })
+  const items = delta.items.map(id => ({ id, scope: scope === "global" ? "global" as const : "project" as const }))
+  const target = scope === "global" ? "global" as const : { directory: scope.project }
+  if (hostCodeChanged) reloads.request({ origin: "host-code", scope: "global", items, reason: "host code changed" })
+  else if (delta.rebuild) reloads.request({ origin: "ledger-commit", scope: target, items, reason: "package ledger committed" })
+  if (delta.rebuild) automationReloads.request({ origin: "ledger-commit", scope: target, items, reason: "package ledger committed" })
+  notifyHubViewChanged()
 })
 
 const hubRequests = createHubRequestStages({ log: (line) => getLogger()?.warn(line), onChange: notifyHubViewChanged })
@@ -316,7 +313,7 @@ const nativeSources = createNativeSources({
     },
     pending: (directory) => reloads.pendingFor(directory ?? codepuppyUserWorkspaceDir()) !== undefined,
     defaultDirectory: () => codepuppyUserWorkspaceDir(),
-    requestReload: (reason, kind) => { if (kind === "plugin") { void officialRuntime?.refresh(); return }; void reloads.request({ scope: "global", items: [], reason, force: true }) },
+    requestReload: (reason, kind) => void reloads.request({ origin: kind === "plugin" ? "host-code" : "native-source", scope: "global", items: [], reason }),
     log: (line) => getLogger()?.warn(line),
   })
 
@@ -431,12 +428,6 @@ const packageReloadItems = (packageId: string) => {
     const state = readPackageLedgerStateV1(codepuppyGlobalRoot(), { sideEffectFree: true })
     const graph = state.ok ? state.packageGraphs.find((entry) => entry.packageId === packageId) : undefined
     return [packageId, ...(graph ? [graph.root, ...graph.children].map((node) => node.componentId) : [])].map((id) => ({ id, scope: "global" as const }))
-  }
-
-const packageNeedsStartupRefresh = (packageId: string) => {
-    const state = readPackageLedgerStateV1(codepuppyGlobalRoot(), { sideEffectFree: true })
-    const graph = state.ok && state.packageGraphs.find(entry => entry.packageId === packageId)
-    return !!graph && [graph.root, ...graph.children].some(node => node.kind === "cloud" || node.kind === "agent" || node.kind === "command")
   }
 
 ipcMain.handle("ext-package-authorization", async (_event: IpcMainInvokeEvent, packageId: unknown) => {
@@ -823,14 +814,23 @@ const activatePackageMcp = (packageId: string) => convergeManagedMcp(managedMcpN
 
 const reloadPackageSkills = (packageId: string) => {
   if (reloads.pendingFor(codepuppyUserWorkspaceDir())) return
-  reloads.request({ scope: "global", items: packageReloadItems(packageId), reason: `installed package content ${packageId}`, connectorChange: packageNeedsStartupRefresh(packageId) })
+  reloads.request({ origin: "skill-content", scope: "global", items: packageReloadItems(packageId), reason: `installed package content ${packageId}` })
 }
 
 
   const sourceInstaller = createSourceInstaller({ userDataPath, sources: pluginSources, activateMcp: activatePackageMcp, reloadSkills: reloadPackageSkills,
     catalogInstall: (id, request) => installCatalogFromSource(id, request, { admission: packageAdmissionDeps, catalogInstall: intent => installCatalog(intent, plannerDeps()) }) })
-  const { persistMcpBody } = { persistMcpBody: (name: string, server: Record<string, unknown>, vars?: string[]) => installCustomMcp(userDataPath, name, server, vars) }
-  const removeMcpLegacyBody = (name: unknown) => uninstallByKey({ type: "mcp", name, scope: "global" })
+  // DESIGN-v033-core-reliability §4.4(#1919):自建连接器的增删由托管收敛逐 Location 生效,不重建 Location、不重启引擎。
+  const persistMcpBody = async (name: string, server: Record<string, unknown>, vars?: string[]) => {
+    const result = await installCustomMcp(userDataPath, name, server, vars)
+    if (result.ok) await convergeManagedMcp([result.name])
+    return result
+  }
+  const removeMcpLegacyBody = async (name: unknown) => {
+    const result = await uninstallByKey({ type: "mcp", name, scope: "global" })
+    if (result.ok && typeof name === "string") await convergeManagedMcp([name])
+    return result
+  }
   const importAgentConfirmBody = async (previewId: unknown) => {
     const issued = typeof previewId === "string" ? issuedAgentImports.get(previewId) : undefined
     if (!issued) return { ok: false, reason: "Preview is unavailable" }
@@ -857,12 +857,11 @@ const reloadPackageSkills = (packageId: string) => {
     persistMcp: persistMcpBody,
     importAgentConfirm: importAgentConfirmBody,
     reloadRequest: async (input: unknown) => {
-      if (!input || typeof input !== "object") return { ok: false, reason: "Invalid reload request" }
-      const raw = input as Record<string, unknown>
-      const scope = parseReloadScope(raw.scope)
-      if (!scope || typeof raw.reason !== "string" || !Array.isArray(raw.items) || raw.items.some(item => !item || typeof item.id !== "string" || !["global", "project"].includes(item.scope))) return { ok: false, reason: "Invalid reload request" }
+      const decoded = reloadRequestFromIpc(input)
+      if (!decoded.ok) return decoded
+      const { scope } = decoded.request
       if (scope !== "global" && !resolveProjectEntry(scope.directory).ok) return { ok: false, reason: "Project identity cannot be confirmed" }
-      return { ok: true, ...reloads.request({ scope, items: raw.items as ReloadItem[], reason: raw.reason, force: raw.force === true }) }
+      return { ok: true, ...reloads.request(decoded.request) }
     },
   }
 
@@ -904,7 +903,7 @@ ipcMain.handle(GATED_WRITE_CHANNELS.installCatalog, barrier(async (intent: unkno
 ipcMain.handle(GATED_WRITE_CHANNELS.uninstallV2, barrier(async (intent: unknown) => {
     const result = await gatedWrite.uninstallV2(intent)
     const decoded = decodeUninstallIntent(intent)
-    if (decoded.ok && decoded.intent.scope === "global" && decoded.intent.type === "mcp") await convergeManagedMcp([decoded.intent.name])
+    if (decoded.ok && decoded.intent.type === "mcp") await convergeManagedMcp([decoded.intent.name])
     return result
   }))
 
@@ -1153,7 +1152,7 @@ const ecosystemPackageInstaller: EcosystemPackageInstaller = async (source) => {
 
 const ecosystemGlobalSkillInstaller = (dir: string) => ecosystemPackageInstaller({ dir })
   const reloadModelCatalog = () => {
-    const request = { scope: "global" as const, items: [], reason: "model catalog updated" }
+    const request = { origin: "model-catalog" as const, scope: "global" as const, items: [], reason: "model catalog updated" }
     reloads.request(request)
     automationReloads.request(request)
   }

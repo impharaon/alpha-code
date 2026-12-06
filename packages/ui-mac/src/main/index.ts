@@ -144,7 +144,7 @@ import { mainCloudHttp, archiveFetch, archiveSend, catalogChannelFetch } from ".
 import { setMainOutboundFetch, electronMainOutboundFetch } from "./main-outbound"
 import { upstreamProxyDecision } from "./network-egress-upstream"
 import { SIDECAR_EGRESS_NO_PROXY } from "./sidecar-env"
-import { refreshSidecarProxyEnvironment } from "./server"
+import { refreshConfiguredEgressDestinations, refreshSidecarProxyEnvironment } from "./server"
 import { setCatalogChannelDefaultFetch } from "./catalog-channels"
 import { initModerationKeywords, notifyModerationAuthChanged } from "./moderation-keywords"
 import { registerModerationIpcHandlers } from "./moderation-ipc"
@@ -1006,11 +1006,12 @@ const main = Effect.gen(function* () {
     registryChannel,
     () => Effect.runPromise(Deferred.await(serverReady)),
     homedir(),
-    { stop: () => killSidecar(), refresh: () => requestSidecarRespawn?.("connector-change") ?? Promise.resolve(false) },
+    { stop: () => killSidecar(), refresh: () => requestSidecarRespawn?.("host-code") ?? Promise.resolve(false) },
     (directory) => server?.projectConfigView(directory) ?? Promise.resolve(undefined),
     () => automationEngine?.connection() ?? Promise.reject(Error("runtime-unavailable")),
     // #1897(ADR-055):原生云工具交给 main 执行;就绪态只看凭据与续期态。
     { call: (request, connection) => cloudNativeTools.call(request, connection), cancel: (id, connection) => cloudNativeTools.cancel(id, connection), access: cloudNativeAccess, admissionSettled: cloudRunAdmissionSettled },
+    () => void refreshConfiguredEgressDestinations(app.getPath("userData")),
   )
   // #1897:云能力就绪态变化推给两台引擎;云任务回流推给两台,发起会话所在的那台受理(另一台答 elsewhere)。
   onCloudAccessChanged(() => {

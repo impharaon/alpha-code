@@ -1,6 +1,6 @@
 import type { EnginePurpose } from "../shared/host-code"
 import { explicitConfigPath, engineModelsPath } from "./engine-config-inputs"
-export { explicitConfigPath, engineModelsPath, disabledPackageComponents } from "./engine-config-inputs"
+export { explicitConfigPath, engineModelsPath } from "./engine-config-inputs"
 import { platformLimits } from "./platform-config"
 import { desktopUserDataPath } from "./user-data-path"
 import { layoutPaths } from "./user-data-layout"
@@ -29,7 +29,7 @@ import { skillGenerationLiveDirs } from "../../../ext/src/gen-skill-paths"
 import { CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID } from "../shared/codepuppy-config"
 import { PROJECT_HIDDEN_DIR } from "../shared/project-hidden-dir"
 import { buildCodePuppyModelConfig, engineModelConfig, type CodePuppyModelConfig } from "./codepuppy-models"
-import { mergePackageEngineDocument, packageEngineDocument } from "./packages-store/projections"
+import { mergePackageEngineDocument, neutralizePackageMcp, packageEngineDocument } from "./packages-store/projections"
 import { USER_DATA_LAYOUT } from "./user-data-layout"
 
 export const EXPLICIT_CONFIG_FILE = "user-last-good.jsonc"
@@ -104,7 +104,7 @@ export function writeUserEngineConfig(file: string, userConfig: string | undefin
   const checked = normalize(rebased).check
   if (checked.status === "rejected") return { userError: checked.reason, ...(diagnostics.length ? { diagnostics } : {}) }
   const userDataPath = path.resolve(path.dirname(file), "../..")
-  const installed = packageEngineDocument(userDataPath, "global", purpose)
+  const installed = neutralizePackageMcp(packageEngineDocument(userDataPath, "global", purpose))
   const bootstrap = tryCodePuppyBootstrap()
   const models = buildCodePuppyModelConfig(userDataPath, bootstrap?.paths.userData === userDataPath ? { disabled: bootstrap.switches.modelsDisabled, baseURL: bootstrap.platform.modelProxyBaseURL, defaultModel: bootstrap.platform.defaultModelOverride } : {})
   const custom = models ? engineModelConfig(models).providers : {}

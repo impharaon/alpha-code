@@ -20,7 +20,7 @@ describe("sidecar respawn triggers", () => {
       "identity-change",
       "provider-change",
       "byok-change",
-      "connector-change",
+      "host-code",
       "credential-change",
       "retry-engine",
     ])

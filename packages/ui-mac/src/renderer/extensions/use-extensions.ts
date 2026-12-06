@@ -577,7 +577,7 @@ export function useExtensions(
    *  不在这里 dispose、不等它发生。返回 false = 请求本身没被受理(这时才如实说「要重启」)。 */
   async function requestReload(scope: ReloadScope, reason: string, items: ReloadItem[] = [], force = false): Promise<boolean> {
     try {
-      const r = await extIpc.reloadRequest({ scope, items, reason, ...(force ? { force: true } : {}) })
+      const r = await extIpc.reloadRequest(force ? { origin: "user-reload-now", scope, items, reason, force: true } : { origin: "ledger-commit", scope, items, reason })
       return r?.ok === true
     } catch {
       return false

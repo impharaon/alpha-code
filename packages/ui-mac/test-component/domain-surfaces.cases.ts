@@ -40,6 +40,9 @@ Bun.plugin({
 
 const { ActivityPill } = await import("../src/renderer/features/activity/index")
 const { AccountUsagePage } = await import("../src/renderer/features/account/index")
+// 与页面导入的是同一个模块实例:共享的账户现值与登录态订阅是模块级的,账户用例之间要清掉。
+const accountState = await import("../src/renderer/account-summary")
+const { resetAuthRecoveryForTests } = await import("../src/renderer/auth-recovery")
 const { ModelsProvidersPage } = await import("../src/renderer/features/models/index")
 const { MemoryStoragePage, ContextMeter } = await import("../src/renderer/features/memory/index")
 const { RuntimesPage, RuntimesSettings } = await import("../src/renderer/features/runtimes/index")
@@ -141,50 +144,207 @@ describe("ActivityPill", () => {
   })
 })
 
+// #1934(DESIGN-v033-shell-layout-a11y §4.13):摘要读共享现值(与头像菜单、模型选择器同一份);账本与七日用量按账号身份取,
+// 登出 / 换号即清,旧账号迟到的回复丢掉;未登录只有一张登录引导卡。
+// 反向验证(实测):把摘要改回 `accountService.summary()` 自己取 ⇒「摘要就是共享现值」与「换号」转红;把账本 / 七日用量的来源
+// 改回不依赖账号 ⇒「换号」「登出」转红。
 describe("AccountUsagePage", () => {
-  test("余额、5h / 7d 额度与重置时间、近 7 日 token 与花费、账单;没有自动充值", async () => {
-    const billing: string[] = []
+  type AuthStateFixture = import("../src/preload/types").AuthState
+  type AccountSummaryFixture = import("../src/preload/types").AccountSummary
+
+  const accountA: AuthStateFixture = { status: "logged-in", mode: "platform", platformStatus: "ready", identityEpoch: 1, account: { email: "a@example.com" } }
+  const accountB: AuthStateFixture = { status: "logged-in", mode: "platform", platformStatus: "ready", identityEpoch: 2, account: { email: "b@example.com" } }
+  const loggedOut: AuthStateFixture = { status: "logged-out", mode: "platform" }
+
+  const activeSummary = (balanceFen: number): AccountSummaryFixture => ({
+    balanceFen,
+    walletUsedFen: 0,
+    plan: { id: "pro", name: "专业版", status: "active", window5h: { usedCredits: 62, limitCredits: 100, resetsInMin: 30 }, window7d: { usedCredits: 38, limitCredits: 100, resetsInMin: 6000 }, renewsAt: "", daysLeft: 3 },
+    usage: { todayTokens: 0, weekTokens: 0, tasksThisMonth: 0 },
+    usageSeries: [],
+  })
+  const dailyOf = (tokens: number) => ({ days: Array.from({ length: 7 }, (_, index) => ({ date: `2026-12-0${index + 1}`, tokens: tokens * (index + 1), spendFen: 100 })) })
+  const ledgerOf = (amount: number) => ({ transactions: [{ seq: 1, opId: "o", kind: "usage_settled", domain: "wallet", amount, createdAt: Date.UTC(2026, 11, 4, 2, 21) }] })
+
+  /** main 那一侧的账户面:登录态可以推送;各条回复按当时的登录态给出,账本与七日用量可以压住不回。 */
+  function accountApi(
+    initial: AuthStateFixture,
+    replies: {
+      summary: (auth: AuthStateFixture) => unknown
+      daily?: (auth: AuthStateFixture) => Promise<unknown>
+      ledger?: (auth: AuthStateFixture) => Promise<unknown>
+    },
+  ) {
+    let current = initial
+    let push: (state: AuthStateFixture) => void = () => {}
+    const seen = { summary: 0, daily: 0, ledger: 0, billing: [] as string[], signIns: 0 }
     api({
-      auth: { getState: async () => ({ status: "signed-in", mode: "platform", account: { email: "jin@example.com" } }), subscribe: () => () => {} },
-      cloud: { openBillingPage: async (page: string) => void billing.push(page) },
+      auth: {
+        getState: async () => current,
+        subscribe: (callback: (state: AuthStateFixture) => void) => ((push = callback), () => {}),
+        start: async () => void seen.signIns++,
+      },
+      cloud: { openBillingPage: async (page: string) => void seen.billing.push(page) },
       account: {
-        summary: async () => ({
-          balanceFen: 128450,
-          walletUsedFen: 0,
-          plan: { id: "pro", name: "专业版", status: "active", window5h: { usedCredits: 62, limitCredits: 100, resetsInMin: 30 }, window7d: { usedCredits: 38, limitCredits: 100, resetsInMin: 6000 }, renewsAt: "", daysLeft: 3 },
-          usage: { todayTokens: 0, weekTokens: 0, tasksThisMonth: 0 },
-          usageSeries: [],
-        }),
-        dailyUsage: async () => ({ days: Array.from({ length: 7 }, (_, index) => ({ date: `2026-12-0${index + 1}`, tokens: 10_000 * (index + 1), spendFen: 100 })) }),
-        transactions: async () => ({ transactions: [{ seq: 1, opId: "o", kind: "usage_settled", domain: "wallet", amount: -284, createdAt: Date.UTC(2026, 11, 4, 2, 21) }] }),
+        summary: async () => (seen.summary++, replies.summary(current)),
+        dailyUsage: () => (seen.daily++, replies.daily ? replies.daily(current) : Promise.resolve(dailyOf(10_000))),
+        transactions: () => (seen.ledger++, replies.ledger ? replies.ledger(current) : Promise.resolve(ledgerOf(-284))),
       },
     })
+    return {
+      seen,
+      set: async (state: AuthStateFixture) => {
+        current = state
+        push(state)
+        await flush(30)
+      },
+    }
+  }
+
+  beforeEach(() => {
+    resetAuthRecoveryForTests()
+    accountState.resetAccountSummaryForTests()
+  })
+  afterEach(() => {
+    resetAuthRecoveryForTests()
+    accountState.resetAccountSummaryForTests()
+  })
+
+  test("余额、5h / 7d 额度(标题只写一次,脚注是剩余额度与重置时间)、近 7 日 token 与花费、账单;没有自动充值;摘要就是共享现值", async () => {
+    let balance = 128450
+    const main = accountApi(accountA, { summary: () => activeSummary(balance) })
     mount(() => AccountUsagePage({ now: () => Date.UTC(2026, 11, 4) }))
     await flush(30)
     const page = text(host)
-    expect(page).toContain("jin@example.com")
+    expect(page).toContain("a@example.com")
     expect(page).toContain("专业版")
     expect(page).toContain("¥1,284.50")
-    expect(host.querySelector('[role="meter"][aria-label="5 小时额度"]')?.getAttribute("aria-valuenow")).toBe("62")
-    expect(host.querySelector('[role="meter"][aria-label="7 天额度"]')?.getAttribute("aria-valuenow")).toBe("38")
+    const meter5h = host.querySelector('[role="meter"][aria-label="5 小时额度"]')!
+    const meter7d = host.querySelector('[role="meter"][aria-label="7 天额度"]')!
+    expect(meter5h.getAttribute("aria-valuenow")).toBe("62")
+    expect(meter7d.getAttribute("aria-valuenow")).toBe("38")
+    expect(text(meter5h).split("5 小时额度").length - 1).toBe(1)
+    expect(text(meter7d).split("7 天额度").length - 1).toBe(1)
+    expect(text(meter5h.querySelector(".ui-meter-f"))).toContain("剩余 38 额度")
+    expect(text(meter7d.querySelector(".ui-meter-f"))).toContain("剩余 62 额度")
     expect(page).toContain("合计 28.0 万 token")
     expect(page).toContain("花费 ¥7.00")
     expect(page).toContain("用量结算")
     expect(page).toContain("−¥2.84")
     expect(page).not.toContain("自动充值")
+
+    // 别处(菜单打开、回到窗口……)取新了共享现值,本页跟着变,本页自己不再取。
+    balance = 99900
+    const reads = main.seen.summary
+    accountState.refreshAccountSummary()
+    await flush(30)
+    expect(main.seen.summary).toBe(reads + 1)
+    expect(text(host)).toContain("¥999.00")
+    expect(accountState.accountSummary()?.balanceFen).toBe(99900)
+
+    // 打开充值页之前标记过期:付款回来不到 30 秒,回到窗口也一定重取。
     click(byText(host, "button", "充值"))
-    expect(billing).toEqual(["recharge"])
+    expect(main.seen.billing).toEqual(["recharge"])
+    const beforeFocus = main.seen.summary
+    window.dispatchEvent(new Event("focus"))
+    await flush(30)
+    expect(main.seen.summary).toBe(beforeFocus + 1)
   })
 
-  test("未登录时说清楚,不显示空图表", async () => {
-    api({
-      auth: { getState: async () => ({ status: "signed-out", mode: "platform" }), subscribe: () => () => {} },
-      cloud: { openBillingPage: async () => {} },
-      account: { summary: async () => ({ error: "not-authenticated" }), dailyUsage: async () => ({ error: "not-authenticated" }), transactions: async () => ({ error: "not-authenticated" }) },
+  test("未登录:整页只有一张登录引导卡,不出带重试的错误卡,也不去取账户数据;「登录」打开登录", async () => {
+    const main = accountApi(loggedOut, {
+      summary: () => ({ error: "not-authenticated" }),
+      daily: async () => ({ error: "not-authenticated" }),
+      ledger: async () => ({ error: "not-authenticated" }),
     })
     mount(() => AccountUsagePage({}))
     await flush(30)
-    expect(text(host)).toContain("登录后可以查看账户与用量")
+    expect(text(host).split("登录后可以查看账户与用量").length - 1).toBe(1)
+    expect(host.querySelectorAll('[role="alert"]').length).toBe(0)
+    expect(byText(host, "button", "重试")).toBeUndefined()
+    expect(host.querySelector('[role="meter"]')).toBeNull()
+    expect({ summary: main.seen.summary, daily: main.seen.daily, ledger: main.seen.ledger }).toEqual({ summary: 0, daily: 0, ledger: 0 })
+    click(byText(host, "button", "登录"))
+    await flush()
+    expect(main.seen.signIns).toBe(1)
+  })
+
+  test("没有会员:页头「查看套餐」与「充值」并列;打开套餐页之前标记过期,回到窗口一定重取", async () => {
+    const main = accountApi(accountA, { summary: () => ({ ...activeSummary(500), plan: { id: "none", status: "none" } }) })
+    mount(() => AccountUsagePage({ now: () => Date.UTC(2026, 11, 4) }))
+    await flush(30)
+    expect(text(host)).toContain("未开通会员")
+    expect(host.querySelector('[role="meter"]')).toBeNull()
+    expect(byText(host, "button", "充值")).toBeDefined()
+    click(byText(host, "button", "查看套餐"))
+    await flush()
+    expect(main.seen.billing).toEqual(["subscription"])
+    const beforeFocus = main.seen.summary
+    window.dispatchEvent(new Event("focus"))
+    await flush(30)
+    expect(main.seen.summary).toBe(beforeFocus + 1)
+  })
+
+  test("已登录但摘要取不到:说清原因并给重试,重试成功后显示", async () => {
+    let fail = true
+    accountApi(accountA, { summary: () => (fail ? { error: "network" } : activeSummary(128450)) })
+    mount(() => AccountUsagePage({ now: () => Date.UTC(2026, 11, 4) }))
+    await flush(30)
+    expect(text(host)).toContain("暂时连不上账户服务")
+    fail = false
+    click(byText(host, "button", "重试"))
+    await flush(30)
+    expect(text(host)).toContain("¥1,284.50")
+    expect(text(host)).not.toContain("暂时连不上账户服务")
+  })
+
+  test("换号:上一个账号的摘要、账本与七日用量不留;换号前发出、换号后才回来的回复丢掉", async () => {
+    const held: Array<{ who: string; kind: "daily" | "ledger"; resolve: (value: unknown) => void }> = []
+    const hold = (kind: "daily" | "ledger") => (auth: AuthStateFixture) =>
+      new Promise<unknown>((resolve) => held.push({ who: auth.account?.email ?? "", kind, resolve }))
+    const release = (who: string, kind: "daily" | "ledger", value: unknown) =>
+      held.filter((entry) => entry.who === who && entry.kind === kind).forEach((entry) => entry.resolve(value))
+    const main = accountApi(accountA, {
+      summary: (auth) => activeSummary(auth.account?.email === "b@example.com" ? 500 : 128450),
+      daily: hold("daily"),
+      ledger: hold("ledger"),
+    })
+    mount(() => AccountUsagePage({ now: () => Date.UTC(2026, 11, 4) }))
+    await flush(30)
+    expect(text(host)).toContain("¥1,284.50")
+
+    await main.set(accountB)
+    release("b@example.com", "ledger", ledgerOf(-284))
+    release("b@example.com", "daily", dailyOf(10_000))
+    await flush(10)
+    // A 的账本与用量是换号之前发出的,这时才回来。
+    release("a@example.com", "ledger", ledgerOf(10_000))
+    release("a@example.com", "daily", dailyOf(1))
+    await flush(30)
+
+    const page = text(host)
+    expect(page).toContain("b@example.com")
+    expect(page).not.toContain("a@example.com")
+    expect(page).toContain("¥5.00")
+    expect(page).not.toContain("¥1,284.50")
+    expect(page).toContain("−¥2.84")
+    expect(page).not.toContain("+¥100.00")
+    expect(page).toContain("合计 28.0 万 token")
+    expect(page).not.toContain("合计 28 token")
+  })
+
+  test("登出:换成登录引导卡,上一个账号的数一个不留,共享现值也清空", async () => {
+    const main = accountApi(accountA, { summary: () => activeSummary(128450) })
+    mount(() => AccountUsagePage({ now: () => Date.UTC(2026, 11, 4) }))
+    await flush(30)
+    expect(text(host)).toContain("¥1,284.50")
+    expect(text(host)).toContain("−¥2.84")
+
+    await main.set(loggedOut)
+    const page = text(host)
+    expect(page).toContain("登录后可以查看账户与用量")
+    for (const gone of ["a@example.com", "¥1,284.50", "−¥2.84", "合计"]) expect(page).not.toContain(gone)
+    expect(accountState.accountSummary()).toBeNull()
   })
 })
 

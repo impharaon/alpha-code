@@ -27,20 +27,26 @@ export function CommandPalette(props: {
   const [remote, setRemote] = createSignal<readonly PaletteItem[]>([])
   const [active, setActive] = createSignal(0)
   const listId = createUniqueId()
-  /** 打开面板前焦点所在的元素;关闭时还给它。 */
+  /** 打开面板前焦点所在的元素(面板外);关闭时还给它。 */
   let opener: HTMLElement | undefined
+  /** 面板关了,Kobalte 推迟到下一个宏任务的还焦点还没轮到。 */
+  let restorePending = false
   /** 本次关闭由一个自己接管焦点的结果触发。 */
   let claimed = false
+  const outsidePalette = (element: Element | null) =>
+    element instanceof HTMLElement && element !== document.body && !element.closest("[data-command-palette]") ? element : undefined
 
   createEffect(() => {
     if (!props.open) return
-    const focused = document.activeElement
-    opener = focused instanceof HTMLElement && focused !== document.body ? focused : undefined
+    // 关了马上又打开:上一次的还焦点还没轮到,焦点此刻在页面根上(或还在退场的面板里)—— 沿用上一次记下的位置。
+    opener = outsidePalette(document.activeElement) ?? (restorePending ? opener : undefined)
+    restorePending = false
     claimed = false
     setQuery("")
     setRemote([])
     setActive(0)
     onCleanup(enterModal())
+    onCleanup(() => (restorePending = true))
   })
 
   // 异步来源:输入停稳后查询;新输入作废上一次。
@@ -81,6 +87,9 @@ export function CommandPalette(props: {
 
   const restoreFocus = (event: Event) => {
     event.preventDefault()
+    // 面板已经又打开了:这是上一轮关闭推迟下来的回调,不动焦点(新一轮关闭时再还)。
+    if (props.open) return
+    restorePending = false
     if (claimed) return
     if (opener?.isConnected) opener.focus({ preventScroll: true })
   }

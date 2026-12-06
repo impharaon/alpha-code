@@ -149,6 +149,8 @@ export function SessionTimelineView(props: SessionTimelineViewProps) {
   // 因此 prepend 开始即锁锚进入 settling 窗口:凡内容高度变化(ResizeObserver)就
   // 重算并再应用 anchorDelta,直到稳定(连续 2 次无位移)或超时;加载期间用户滚动
   // → 以滚动后的首个可见行重捕获锚,继续 settling(不放弃、不拉拽)。
+  // `#1970`:对话槽隐藏时量不出锚 —— 不复位、不丢锚,记下欠一次补偿(held);时限在隐藏期间到了也不丢,
+  // 记为 expired。回来后第一次回调(高度变化或滚动事件)先按原锚补偿,expired 的补偿完即结束。
   const SETTLE_QUIET_EVENTS = 2
   const SETTLE_TIMEOUT_MS = 2000
 
@@ -157,6 +159,8 @@ export function SessionTimelineView(props: SessionTimelineViewProps) {
     anchor: { el: Element; top: number } | undefined
     loadDone: boolean
     quiet: number
+    held: boolean
+    expired: boolean
     timer?: ReturnType<typeof setTimeout>
   }
   let settling: SettlingState | undefined
@@ -189,9 +193,17 @@ export function SessionTimelineView(props: SessionTimelineViewProps) {
       endSettling()
       return false
     }
+    if (hidden()) {
+      state.held = true
+      return true
+    }
+    state.held = false
     if (!state.anchor || !state.anchor.el.isConnected) state.anchor = findAnchor()
     const anchor = state.anchor
-    if (!anchor) return true
+    if (!anchor) {
+      if (state.expired) endSettling()
+      return true
+    }
     const containerTop = scrollRef.getBoundingClientRect().top
     const nextTop = anchor.el.getBoundingClientRect().top - containerTop
     const delta = anchorDelta(anchor.top, nextTop)
@@ -199,10 +211,8 @@ export function SessionTimelineView(props: SessionTimelineViewProps) {
       // 复位量只由锚偏移导出 —— 锚下方(底部流式)的增高不改变锚偏移,天然免疫。
       scrollRef.scrollTop += delta
       state.quiet = 0
-      return true
-    }
-    state.quiet += 1
-    if (state.loadDone && state.quiet >= SETTLE_QUIET_EVENTS) endSettling()
+    } else state.quiet += 1
+    if (state.expired || (delta === 0 && state.loadDone && state.quiet >= SETTLE_QUIET_EVENTS)) endSettling()
     return true
   }
 
@@ -215,8 +225,16 @@ export function SessionTimelineView(props: SessionTimelineViewProps) {
     // settling 的生命周期上限在进入那一刻无条件建立,不依赖任何后续事件
     // (load 挂起/中途换代都不会让 settling 泄漏);用户滚动重锚只换锚,
     // 复用同一 timer,不重置时限。
-    settling = { epoch, anchor: findAnchor(), loadDone: false, quiet: 0 }
-    settling.timer = setTimeout(endSettling, props.settleTimeoutMs ?? SETTLE_TIMEOUT_MS)
+    const state: SettlingState = { epoch, anchor: findAnchor(), loadDone: false, quiet: 0, held: false, expired: false }
+    settling = state
+    state.timer = setTimeout(() => {
+      if (settling === state && hidden()) {
+        state.expired = true
+        state.held = true
+        return
+      }
+      endSettling()
+    }, props.settleTimeoutMs ?? SETTLE_TIMEOUT_MS)
     void props
       .onLoadOlder()
       .catch(() => {
@@ -240,11 +258,14 @@ export function SessionTimelineView(props: SessionTimelineViewProps) {
     const el = scrollRef
     if (!el || hidden()) return
     if (settling) {
-      if (settling.epoch === props.epoch) {
+      if (settling.epoch !== props.epoch) endSettling()
+      // `#1970`:离开期间欠下的补偿先做(回来时浏览器恢复滚动位置可能先来一次滚动事件),不拿此刻的位置重捕获锚。
+      else if (settling.held) applySettling()
+      else {
         // 审计口径:加载期间滚动 → 以滚动后的首个可见行为新锚,继续 settling。
         settling.anchor = findAnchor()
         settling.quiet = 0
-      } else endSettling()
+      }
     }
     setAtBottom(isAtBottom(el.scrollTop, el.clientHeight, el.scrollHeight))
     // 失败后不随滚动自动再试:由那一行的「重试」重新发起(不在顶部反复撞同一个失败)。
@@ -290,8 +311,9 @@ export function SessionTimelineView(props: SessionTimelineViewProps) {
   onMount(() => {
     if (typeof ResizeObserver === "undefined" || !columnRef) return
     const observer = new ResizeObserver(() => {
-      if (hidden()) return
+      // settling 在隐藏时只记下欠一次补偿(见 applySettling);其余高度变化隐藏时不处理。
       if (applySettling()) return
+      if (hidden()) return
       if (!prepend.busy(props.epoch) && atBottom()) scrollToEnd()
     })
     observer.observe(columnRef)

@@ -214,7 +214,13 @@
   stroke-linecap: round;
   stroke-linejoin: round;
 }
-/* 任务行是设计系统的目录行(§4.10,#1948);停用的任务名称与状态转淡。 */
+/* 任务行是设计系统的目录行(§4.10,#1948):行尾「立即运行」与开关同一行、居中,中间 14px。 */
+.codepuppy-auto-list .ui-dir > .act {
+  display: inline-flex;
+  align-items: center;
+  gap: 14px;
+}
+/* 停用的任务名称与状态转淡。 */
 .codepuppy-auto-list .ui-dir:has(> .codepuppy-auto-row-st[data-off]) .nm,
 .codepuppy-auto-row-st[data-off] {
   color: var(--a-text-tertiary);

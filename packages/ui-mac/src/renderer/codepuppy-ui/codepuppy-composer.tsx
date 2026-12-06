@@ -246,13 +246,14 @@ export function ChipPopover(props: {
     const vh = window.innerHeight
     const wrap = a.closest<HTMLElement>("[data-codepuppy-composer-wrap]")
     const wr = wrap?.getBoundingClientRect()
+    const min = Math.min(minW, Math.round(vw - 24))
     const next: JSX.CSSProperties = {
       position: "fixed",
       "z-index": "var(--a-z-dropdown)",
       // 「接入其它服务」对话框开着时弹层先收起(只是看不见,对话框关掉后弹层随之关闭)。
       visibility: customServiceOpen() ? "hidden" : undefined,
-      "min-width": `${minW}px`,
-      // §4.9:输入框里弹出的菜单与选择器不宽于窗口减 24px,窄窗口也不越界。
+      // §4.9:输入框里弹出的菜单与选择器不宽于窗口减 24px,窄窗口也不越界;最小宽度同样让给窗口。
+      "min-width": `${min}px`,
       "max-width": `${Math.round(vw - 24)}px`,
     }
     let room: number
@@ -269,8 +270,10 @@ export function ChipPopover(props: {
     next["--a-pop-max-h"] = `${Math.max(120, Math.floor(room))}px`
     if (props.align === "right") {
       const send = wrap?.querySelector<HTMLElement>(".a-comp-send")?.getBoundingClientRect()
-      next.right = `${Math.round(Math.max(8, vw - (send ? send.right : r.right)))}px`
-    } else next.left = `${Math.round(Math.min(Math.max(8, r.left), vw - minW - 8))}px`
+      // 左缘也留 12px:右对齐时按弹层实际宽度把它往右推回窗口里。
+      const width = Math.max(min, popover?.offsetWidth ?? 0)
+      next.right = `${Math.round(Math.max(12, Math.min(vw - (send ? send.right : r.right), vw - 12 - width)))}px`
+    } else next.left = `${Math.round(Math.max(12, Math.min(r.left, vw - min - 12)))}px`
     return next
   }
   const escape = () => {
@@ -291,6 +294,7 @@ export function ChipPopover(props: {
   window.addEventListener("resize", onResize)
   window.addEventListener("keydown", onWindowKey, true)
   onMount(() => {
+    onResize() // 挂上后量到实际宽度再定一次位
     queueMicrotask(() =>
       (
         popover?.querySelector<HTMLElement>(
@@ -501,7 +505,13 @@ export function createPermPicker(platform?: ReturnType<typeof desktopOS>): PermP
   return {
     mac: () => (platform ?? desktopOS()) === "macos",
     confirming,
-    returnFocus: () => returnTo(),
+    // 确认框开着时窗口跨过断点,原来那个按钮被收起:回到同一输入框里现在看得见的那个(芯片或「更多」)。
+    returnFocus: () => {
+      const original = returnTo()
+      if (!original || original.getClientRects().length > 0) return original
+      const visible = [...(original.closest(".a-comp")?.querySelectorAll<HTMLElement>(".a-chip-perm, [data-kind='more'] button") ?? [])]
+      return visible.find((button) => button.getClientRects().length > 0) ?? original
+    },
     pick(mode, trigger) {
       if (mode === "unsandboxed" && composerPerm() !== "unsandboxed") {
         returnTo = trigger
@@ -631,7 +641,8 @@ function ModelChip(props: {
     if (!isOpen()) toggle()
   }
   // 登记出去的那份推到下一个宏任务:触发它的那次点击还要冒泡到 document,useChip 的外部点击监听会把同一拍打开的浮层关掉。
-  onMount(() => onCleanup(props.registerOpen(() => setTimeout(openModelPicker, 0))))
+  // 在组件体里同步登记:输入框随后才向窗口级通道登记,通道里先到的「打开模型选择」交付时这里已经接得住(#1947)。
+  onCleanup(props.registerOpen(() => setTimeout(openModelPicker, 0)))
   const label = () => {
     const projection = composerModelProjection()
     if (projection.status === "loading") return t("codepuppy.composer.modelReading")

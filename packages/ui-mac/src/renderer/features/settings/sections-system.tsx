@@ -138,10 +138,11 @@ export function ExtensionStorageGroup(props: { api: NonNullable<SystemApis["exte
   )
 }
 
+/** 按挂进来的那份内容键控:账户 / 模型 / 运行环境三节共用设置页同一个分支,换节时必须换正文(#1923)。 */
 function Slot(props: { id: SettingsSlotId; directory: string | undefined; fallback?: JSX.Element }) {
   return (
-    <Show when={settingsSlot(props.id)} fallback={props.fallback ?? <EmptyState icon="info" title="这一节的内容还在加载" />}>
-      {(render) => render()({ directory: props.directory })}
+    <Show when={settingsSlot(props.id)} keyed fallback={props.fallback ?? <EmptyState icon="info" title="这一节的内容还在加载" />}>
+      {(render) => render({ directory: props.directory })}
     </Show>
   )
 }

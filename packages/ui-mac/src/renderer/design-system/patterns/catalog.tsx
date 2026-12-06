@@ -12,9 +12,17 @@ export function CatalogCard(props: { label: string; children: JSX.Element; colum
 
 /**
  * 目录条目:整行可点(打开详情),行尾动作独立可点。整行点击靠覆盖层按钮实现,
- * 不把动作按钮嵌在另一个按钮里。
+ * 不把动作按钮嵌在另一个按钮里。`meta`:名称与说明右侧、动作之前的状态(例如下次运行与上次结果),调用方自带版式。
  */
-export function DirectoryRow(props: { name: string; description?: string; lead?: JSX.Element; badge?: JSX.Element; action?: JSX.Element; onOpen?: () => void }) {
+export function DirectoryRow(props: {
+  name: string
+  description?: string
+  lead?: JSX.Element
+  badge?: JSX.Element
+  meta?: JSX.Element
+  action?: JSX.Element
+  onOpen?: () => void
+}) {
   return (
     <div class="ui-dir" role="listitem">
       <Show when={props.onOpen}>
@@ -30,6 +38,7 @@ export function DirectoryRow(props: { name: string; description?: string; lead?:
           <div class="ds">{props.description}</div>
         </Show>
       </div>
+      {props.meta}
       <Show when={props.action}>
         <span class="act">{props.action}</span>
       </Show>

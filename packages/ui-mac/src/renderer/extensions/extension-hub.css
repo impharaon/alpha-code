@@ -278,7 +278,8 @@
 }
 @container (max-width: 620px) {
   .codepuppy-ext-grid {
-    grid-template-columns: 1fr;
+    /* 与两列同样 minmax(0, …):单列时长路径 / 长名称不把列撑出页面(§4.10,#1940)。 */
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -426,10 +427,12 @@
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
   font-size: var(--a-text-base);
   white-space: nowrap;
 }
 .codepuppy-ext-kit-ttl b {
+  flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -516,6 +519,17 @@
   .codepuppy-ext-st .a-ic {
     animation: none;
   }
+}
+/* §4.10(#1940):本机文件条目名称后的目录小字。路径先收缩、名称后收缩;小字自身不超过标题行的 45%,名称至少留一半;
+ * 截断处用省略号,完整路径在悬停提示里。它就是标题行的弹性项(提示组件不另包一层),所以收缩权重也放在这里。 */
+.codepuppy-ext-st[data-native-directory] {
+  display: block;
+  flex: 0 10 auto;
+  min-width: 0;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* ── Empty state ────────────────────────────────────────────────────────────── */

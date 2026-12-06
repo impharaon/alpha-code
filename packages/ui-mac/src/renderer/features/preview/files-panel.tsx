@@ -38,7 +38,8 @@ export type FilesPanelProps = {
   initialFilter?: FilesFilter
 }
 
-const CARD_STATUS: Record<ArtifactCardState, { status: Status; label: string }> = {
+/** 交付卡状态 → 显示状态(「本次产出」与云作业结果同一张表)。 */
+export const CARD_STATUS: Record<ArtifactCardState, { status: Status; label: string }> = {
   verified: { status: "success", label: "已校验" },
   unverified: { status: "warning", label: "未校验" },
   mismatch: { status: "error", label: "校验未通过" },
@@ -139,7 +140,8 @@ export function relativeOf(directory: string, node: FileNode): string {
   return candidate.startsWith(base) ? candidate.slice(base.length) : node.path.replace(/^\/+/, "")
 }
 
-type RunGroup = { runId: string; cards: ArtifactCard[]; failure?: string }
+/** 一个 run 的交付清单:本地清单读不到记 `failure`;问了平台、平台那份读不到记 `cloudFailure`(可重试)。 */
+export type RunGroup = { runId: string; cards: ArtifactCard[]; failure?: string; cloudFailure?: string }
 
 function ProducedFiles(props: FilesPanelProps) {
   const [scope, setScope] = createSignal<ArtifactScope>("session")
@@ -230,15 +232,20 @@ function ProducedFiles(props: FilesPanelProps) {
   )
 }
 
-async function loadRun(directory: string, runId: string): Promise<RunGroup> {
+/** 一个 run 的交付清单(「本次产出」与云作业结果共用这一份读取,DESIGN-v033-plugins-preview-office §4.9)。 */
+export async function loadRun(directory: string, runId: string): Promise<RunGroup> {
   const listed = await window.api.runArtifacts
     .list(directory, runId)
     .catch((error: unknown) => ({ ok: false as const, reason: error instanceof Error ? error.message : String(error) }))
   // 本地清单读不到或还是空的,才去问平台有哪些产物(避免每次列表都对每个任务发一次网络请求)。
-  const cloud = !listed.ok || listed.entries.length === 0 ? await window.api.cloud.artifacts(runId).catch(() => undefined) : undefined
+  const asked = !listed.ok || listed.entries.length === 0
+  const cloud = asked
+    ? await window.api.cloud.artifacts(runId).catch((error: unknown) => ({ error: error instanceof Error ? error.message : String(error) }))
+    : undefined
   const cloudArtifacts: CloudArtifactMeta[] | undefined = cloud && !("error" in cloud) ? cloud.artifacts : undefined
-  if (!listed.ok) return { runId, cards: deriveCards({ entries: [], legacyFiles: [], cloudArtifacts }), failure: listed.reason }
-  return { runId, cards: deriveCards({ entries: listed.entries, legacyFiles: listed.legacyFiles, cloudArtifacts }) }
+  const cloudFailure = cloud && "error" in cloud ? { cloudFailure: cloud.error } : {}
+  if (!listed.ok) return { runId, cards: deriveCards({ entries: [], legacyFiles: [], cloudArtifacts }), failure: listed.reason, ...cloudFailure }
+  return { runId, cards: deriveCards({ entries: listed.entries, legacyFiles: listed.legacyFiles, cloudArtifacts }), ...cloudFailure }
 }
 
 /** 有清单身份(或平台身份)的才能按三元身份打开;盘上未登记的文件没有身份,不冒充。 */
@@ -247,6 +254,11 @@ export function openable(card: ArtifactCard) {
 }
 
 export function artifactSource(workspace: WorkspaceIdentity, runId: string, card: ArtifactCard): PreviewSource {
+  return { ...artifactTarget(runId, card), workspace }
+}
+
+/** 交付卡的产物来源(还没绑定工作区):云端独有的项带清单描述;一次性预览请求与 artifactSource 共用。 */
+export function artifactTarget(runId: string, card: ArtifactCard): Omit<Extract<PreviewSource, { kind: "RunArtifact" }>, "workspace"> {
   const cloudMeta = card.state === "cloud-only" && card.downloadPayload ? (card.downloadPayload as CloudArtifactMeta) : undefined
-  return { kind: "RunArtifact", workspace, runId, artifactId: card.descriptor?.id ?? card.key, ...(cloudMeta ? { cloudMeta } : {}) }
+  return { kind: "RunArtifact", runId, artifactId: card.descriptor?.id ?? card.key, ...(cloudMeta ? { cloudMeta } : {}) }
 }

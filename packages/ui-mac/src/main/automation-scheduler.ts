@@ -318,8 +318,7 @@ async function executeTask(task: AutomationTask): Promise<AutomationRunRecord> {
       at,
       status,
       durationMs: Date.now() - started,
-      sessionID,
-      enginePurpose: "automation",
+      ...(sessionID ? { target: { kind: "local-session" as const, engine: "automation" as const, sessionID } } : {}),
       runDir: saved.ok ? saved.dir : undefined,
       summary: denial ?? firstLine.slice(0, 120),
     }
@@ -343,8 +342,7 @@ async function executeTask(task: AutomationTask): Promise<AutomationRunRecord> {
       at,
       status,
       durationMs: Date.now() - started,
-      sessionID,
-      enginePurpose: "automation",
+      ...(sessionID ? { target: { kind: "local-session" as const, engine: "automation" as const, sessionID } } : {}),
       runDir: saved.ok ? saved.dir : undefined,
       summary,
     }

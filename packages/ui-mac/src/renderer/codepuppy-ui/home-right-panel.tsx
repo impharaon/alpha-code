@@ -5,7 +5,7 @@
 // 项目身份(sessionID 为空)、目录绑定的终端 provider、文件面板的无会话变体。
 // 开合读 session-workspace/right-panel-state 的全应用唯一信号(顶栏右侧开关读写它)。
 import { createEffect, createMemo, Show } from "solid-js"
-import { pendingWorkspaceFile } from "../features/preview"
+import { pendingPreview } from "../features/preview"
 import { sandboxApplied } from "./sandbox-state"
 import { HomeRailFiles } from "./session-rail/files/session-rail-files"
 import {
@@ -33,9 +33,10 @@ export function HomeRightPanel(props: { directory: () => string | undefined; ser
     { equals: (left, right) => (left && right ? sameSessionIdentity(left, right) : left === right) },
   )
   // ⌘K 文件结果投递到本项目:右栏默认收起,先展开;文件由右栏的文件页签取走并打开。
+  // 运行产物要进唯一预览位,首页这一版右栏还没有预览位(§4.11 换成 SessionRightRail 之后才有),不展开、不取走,留给会话页。
   createEffect(() => {
-    const request = pendingWorkspaceFile()
-    if (request && request.directory === identity()?.directory) setRightPanelOpen(true)
+    const request = pendingPreview()
+    if (request?.target.kind === "WorkspaceFile" && request.directory === identity()?.directory) setRightPanelOpen(true)
   })
   return (
     <Show when={rightPanelOpen() ? identity() : undefined} keyed>

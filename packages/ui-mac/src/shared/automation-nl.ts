@@ -63,7 +63,8 @@ function stripPrompt(input: string, ...phrases: (string | undefined)[]): string 
   for (const p of phrases) {
     if (p) out = out.replace(p, " ")
   }
-  out = out.replace(/^[\s,,。.;;、::\-—]+|[\s,,。.;;、::\-—]+$/g, "").trim()
+  // `#1592`:中文输入法打出的是全角「，」「；」「：」,与半角同样当分隔符去掉。
+  out = out.replace(/^[\s,,，。.;;；、::：\-—]+|[\s,,，。.;;；、::：\-—]+$/g, "").trim()
   return out.length > 0 ? out : input.trim()
 }
 

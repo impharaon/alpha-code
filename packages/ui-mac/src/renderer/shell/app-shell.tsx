@@ -65,6 +65,11 @@ export type AppShellProps = {
   onOpenSession: (session: CodePuppySession) => void
   /** ⌘K 里的对话结果;缺省同 `onOpenSession`。 */
   onOpenSearchResult?: (session: CodePuppySession) => void
+  /**
+   * 活动胶囊「回到对话」的第二步:后台自动化引擎在跑、且它那里有这个会话 ⇒ 经自动化会话的打开方式打开,返回 true;
+   * 否则 false(DESIGN-v033-plugins-preview-office §4.9)。缺省视为没有。
+   */
+  onOpenAutomationSession?: (sessionID: string) => Promise<boolean>
   /** 删对话之前(本机插件会话先结束);抛错就不删。 */
   onBeforeDeleteSession?: (session: CodePuppySession) => Promise<void>
   onNewChat: (directory?: string) => void
@@ -136,14 +141,24 @@ export function AppShell(props: AppShellProps) {
     setShellMode("chat")
     ;(props.onOpenSearchResult ?? props.onOpenSession)(session)
   }
-  /** 活动胶囊「回到对话」:有来源会话就打开它(归档项目里的会话不在侧栏清单里,也照样打开);没有会话才在来源目录开新对话。 */
-  const openOrigin = (origin: ActivityOrigin) => {
+  /**
+   * 活动胶囊「回到对话」(DESIGN-v033-plugins-preview-office §4.9):活动条目的来源只有目录与会话 id,没有服务器。
+   * 会话在左栏清单里(清单列的就是用户在浏览的那台)就按它打开;不在(例如归档项目)时先问那台引擎有没有它,有才按它打开;
+   * 没有、而后台自动化引擎有 ⇒ 经自动化会话的打开方式打开;两边都没有,才在来源目录开新对话。
+   */
+  const openOrigin = async (origin: ActivityOrigin) => {
     setShellMode("chat")
-    if (!origin.sessionID) return props.onNewChat(origin.directory)
-    const listed = props.projects.store.projects.flatMap((project) => project.sessions).find((entry) => entry.id === origin.sessionID)
-    props.onOpenSession(listed ?? { id: origin.sessionID, directory: origin.directory, title: "", projectID: "", updated: 0 })
+    const sessionID = origin.sessionID
+    if (!sessionID) return props.onNewChat(origin.directory)
+    const listed = props.projects.store.projects.flatMap((project) => project.sessions).find((entry) => entry.id === sessionID)
+    if (listed) return props.onOpenSession(listed)
+    const client = props.server()?.client
+    const found = client ? await client.session.get(sessionID).then(() => true, () => false) : false
+    if (found) return props.onOpenSession({ id: sessionID, directory: origin.directory, title: "", projectID: "", updated: 0 })
+    if (await (props.onOpenAutomationSession?.(sessionID) ?? Promise.resolve(false)).catch(() => false)) return
+    props.onNewChat(origin.directory)
   }
-  const activity = () => (props.activity ? props.activity() : <ActivityPill onOpenOrigin={openOrigin} />)
+  const activity = () => (props.activity ? props.activity() : <ActivityPill onOpenOrigin={(origin) => void openOrigin(origin)} />)
 
   const openFile = (directory: string, relPath: string) => {
     setShellMode("chat")

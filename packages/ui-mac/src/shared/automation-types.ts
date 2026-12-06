@@ -12,12 +12,21 @@ export type AutomationSchedule =
 
 export type AutomationRunStatus = "ok" | "failed" | "timeout" | "skipped-overlap" | "skipped-cap"
 
+/**
+ * 这次运行可打开的结果在哪(DESIGN-v033-plugins-preview-office §4.9,`#1951`):
+ * - 本机运行:后台自动化引擎里的那段会话;
+ * - 云端定时运行:目标项目里 runId = jobId 的运行产物 run(结果按作业 id 落盘)。
+ */
+export type AutomationRunTarget =
+  | { kind: "local-session"; engine: "automation"; sessionID: string }
+  | { kind: "cloud-job"; jobId: string }
+
 export interface AutomationRunRecord {
   at: string // ISO,触发时刻
   status: AutomationRunStatus
   durationMs?: number
-  sessionID?: string
-  enginePurpose?: "automation"
+  /** 可打开的结果;缺席 = 这次没有可打开的结果。旧记录(只有会话字段)不迁移、不推断,一律不可打开。 */
+  target?: AutomationRunTarget
   /** 目标项目内的 run 目录(绝对路径),ok/failed/timeout 时存在。 */
   runDir?: string
   /** 最终回复首行(运行历史用),或失败原因(日志串,只进运行记录)。 */

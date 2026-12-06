@@ -44,7 +44,9 @@ export function createEngineServer(input: {
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>
 }) {
   const now = input.now ?? Date.now
-  const [state, setState] = createStore({ active: input.defaultServer, connection: {} as Record<string, EngineConnectionState> })
+  // `primary` = 用户在浏览的服务器(左栏、⌘K「对话」、首页、新对话按它);`active` = 路由所指的服务器(DESIGN-v033-plugins-preview-office §4.9)。
+  // 打开一段自动化会话只换 active;只有用户明确选服务器(choose)才改 primary。
+  const [state, setState] = createStore({ active: input.defaultServer, primary: input.defaultServer, connection: {} as Record<string, EngineConnectionState> })
   const clients = new Map<string, { identity: string; client: EngineClient; sync: EngineSync }>()
   /** 每个服务器上一次探活结束的时刻(判「这次失败之前有没有流活动」)与上一次因停顿而重订的时刻。 */
   const probedAt = new Map<string, number>()
@@ -136,9 +138,18 @@ export function createEngineServer(input: {
     get list() {
       return list()
     },
+    /** 用户在浏览的服务器:初值是默认服务器;只由 choose 改,自动化引擎的加入与打开不改它。 */
+    get primaryKey(): Conn.Key {
+      return state.primary
+    },
     isLocal: () => ServerConnection.local(current()),
+    /** 只给「路由所指即活动服务器」那条规则用(shell/root.tsx 的路由出口);用户选服务器走 choose。 */
     setActive(key: Conn.Key) {
       if (state.active !== key) setState("active", key)
+    },
+    /** 用户明确选服务器(连接门「换到 …」):同时设用户在浏览的服务器与活动服务器。 */
+    choose(key: Conn.Key) {
+      setState({ primary: key, active: key })
     },
     /** 加入一个 HTTP 连接(同 key 则更新)并设为活动;返回它的 key。 */
     add(conn: Conn.Http): Conn.Key {
@@ -150,6 +161,11 @@ export function createEngineServer(input: {
     },
     /** 活动(或指定)服务器的原生客户端。 */
     client: (key?: Conn.Key) => entry(key)?.client,
+    /**
+     * 清单之外一个连接的一次性客户端,只做只读查询(活动胶囊「回到对话」先问后台自动化引擎有没有这段会话,
+     * DESIGN-v033-plugins-preview-office §4.9):不加入清单、不改活动服务器、不开事件流。
+     */
+    lookup: (conn: Conn.Http): EngineClient => createEngineClient(conn, input.client),
     sync: (key?: Conn.Key) => entry(key)?.sync,
     /** 这个服务器的连接状态(探活 + 事件流活动,DESIGN-v033-core-reliability §4.1)。 */
     connection: (key: Conn.Key = state.active): EngineConnectionState => connectionOf(key),

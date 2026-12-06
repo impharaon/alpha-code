@@ -25,7 +25,7 @@ import { topbarTitleHost } from "../shell-chrome-state"
 import { acceptedEngineChannel, type CodePuppyTerminalEngineChannel } from "../session-rail/terminal/terminal-rail-core"
 import { onMcpViewRequest } from "../mcp/mcp-app-view"
 import { TerminalRailPanel } from "../session-rail/terminal/terminal-rail-panel"
-import { createPreviewStore, pendingWorkspaceFile, SessionRightRail, takeWorkspaceFile, type PreviewStore, type RailTab } from "../../features/preview"
+import { createPreviewStore, pendingPreview, SessionRightRail, takePreview, type PreviewStore, type RailTab } from "../../features/preview"
 import type { FileNode, TurnPhase } from "../../../shared/engine-types"
 import { terminalRailAnyRunning } from "../session-rail/terminal/terminal-rail-state"
 import {
@@ -751,11 +751,11 @@ function SessionPreviewRail(props: {
  */
 export function WorkspaceRightPanel(props: Omit<RightRailInput, "kinds">) {
   const state = createRightRail(mergeProps(props, { kinds: WORKSPACE_RAIL_PANELS }))
-  // ⌘K 文件结果投递到本项目:在文件页签的查看器里打开(取走即清)。
+  // ⌘K 文件结果投递到本项目:在文件页签的查看器里打开(取走即清)。这一版右栏只有文件查看器,运行产物不取走、留给会话页的预览位。
   createEffect(() => {
-    pendingWorkspaceFile()
-    const relPath = takeWorkspaceFile(props.live.current()?.identity.directory)
-    if (relPath) untrack(() => state.rail.openFileViewer(relPath))
+    if (pendingPreview()?.target.kind !== "WorkspaceFile") return
+    const target = takePreview(props.live.current()?.identity.directory)
+    if (target?.kind === "WorkspaceFile") untrack(() => state.rail.openFileViewer(target.relPath))
   })
   return <RightRail state={state} terminalRunning={() => terminalRailAnyRunning() === true} />
 }

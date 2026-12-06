@@ -26,12 +26,11 @@ import { useWindowWorkspace } from "./stores/window-workspace"
 import type { Platform, PlatformStorage } from "./services/platform"
 import { RootShell, ShellRoutes, AppShell, WorkspaceTerminal, leaveBeforeDelete, setShellMode } from "./shell"
 import { recordWorkspaceOpen } from "./codepuppy-ui/workspace-writable"
-import { requestWorkspaceFile } from "./features/preview"
+import { requestPreview } from "./features/preview"
 import { SessionInfo } from "./features/memory"
 import { settingsStore } from "./features/settings"
-import { restoredHistory, rememberRoute } from "./reload-place"
-import { MemoryRouter, type MemoryRouterProps } from "@solidjs/router"
-import { createComponent, mergeProps } from "solid-js"
+import { RestoredMemoryRouter, rememberRoute } from "./reload-place"
+import { automationRunOpener, registerRunArtifactOpener } from "./automations/automation-state"
 import { createDeepLinkConsumer, createDeepLinkPublisher, deepLinkEvent, makeEventListener } from "./deep-link-bridge"
 import { CODEPUPPY_THEME, CODEPUPPY_THEME_ID } from "./theme-codepuppy"
 import { Splash } from "./logo-codepuppy"
@@ -152,13 +151,8 @@ const askMainForInternalDirectories = () =>
     throw error
   }))
 
-/** I-11 / BR-07:sidecar 换代会整页重载;路由从重载前的位置起步。 */
-function RestoredRouter(props: MemoryRouterProps) {
-  return createComponent(MemoryRouter, mergeProps(props, { history: restoredHistory() }))
-}
-
-/** 点系统通知回到那段对话:通知监听在路由之外(RootShell),导航在路由里的窗口(Window)登记。 */
-let openFromNotification: ((directory: string, sessionID: string) => void) | undefined
+/** 点系统通知回到那段对话:通知监听在路由之外(RootShell),导航在路由里的窗口(Window)登记;按发出通知的那台服务器打开。 */
+let openFromNotification: ((serverKey: string, directory: string, sessionID: string) => void) | undefined
 
 /** 当前对话所在目录:会话按引擎登记的目录,新对话按草稿目录。终端(按目录各一份)、权限、定制中心「本项目」都读它。 */
 const [workspaceDirectory, setWorkspaceDirectory] = createSignal<string | undefined>()
@@ -223,9 +217,10 @@ render(() => {
               themes={[CODEPUPPY_THEME]}
               engine={engine}
               restartEngine={() => platform.restart().then(() => true)}
-              openSession={(directory, sessionID) => openFromNotification?.(directory, sessionID)}
+              openSession={(serverKey, directory, sessionID) => openFromNotification?.(serverKey, directory, sessionID)}
             >
-              <ShellRoutes router={RestoredRouter} render={(route) => <Window route={route} engine={engine} />} />
+              {/* I-11 / BR-07 与 §4.9:路由起点按挂载时的活动服务器(换服务器的交接,或本页第一次挂载时重载前的位置)。 */}
+              <ShellRoutes router={RestoredMemoryRouter} render={(route) => <Window route={route} engine={engine} />} />
             </RootShell>
           )
         }}
@@ -256,20 +251,23 @@ function Window(props: { route: Accessor<Route>; engine: EngineServer }) {
   // I-11 / BR-07:记下位置,重载后从这里起步。
   createEffect(() => rememberRoute(`${location.pathname}${location.search}`))
 
-  // 侧栏、首页与定制中心用的引擎连接 = 活动服务器,事件与连接器授权共用它的同步 store(不另开事件流)。
+  // 侧栏、⌘K「对话」、首页与定制中心用的引擎连接 = 用户在浏览的服务器(primaryKey),事件与连接器授权共用它的同步 store
+  // (不另开事件流)。看着后台自动化会话时(活动服务器是自动化引擎),左栏照样是用户自己的项目与会话(DESIGN-v033-plugins-preview-office §4.9)。
   const serverInfo = createMemo<ServerInfo | undefined>(() => {
-    const conn = server.current
-    if (!conn) return undefined
-    const client = server.client()
-    if (!client) return undefined
-    return { baseUrl: conn.http.url, fetch: (input, init) => globalThis.fetch(input, init), events: (listener) => sync.on(listener), auth: sync, client }
+    const key = server.primaryKey
+    const conn = server.list.find((item) => ServerConnection.key(item) === key)
+    const client = server.client(key)
+    const primary = server.sync(key)
+    if (!conn || !client || !primary) return undefined
+    return { baseUrl: conn.http.url, fetch: (input, init) => globalThis.fetch(input, init), events: (listener) => primary.on(listener), auth: primary, client }
   })
   const projects = useCodePuppyProjects(serverInfo)
   const serverKey = () => (server.current ? ServerConnection.key(server.current) : undefined)
 
+  // 地址里的服务器与活动服务器不等 = 正在切换(路由出口的规则正把活动服务器换过去),这时不解析会话。
   const sessionId = createMemo(() => {
     const route = props.route()
-    return route.kind === "session" && route.serverKey && route.id ? route.id : undefined
+    return route.kind === "session" && route.serverKey && route.serverKey === serverKey() && route.id ? route.id : undefined
   })
   const draftId = createMemo(() => {
     const route = props.route()
@@ -292,10 +290,10 @@ function Window(props: { route: Accessor<Route>; engine: EngineServer }) {
     })
   })
 
-  /** 新对话:给了目录就落一个草稿;没给就回首页(首页输入框默认落默认对话目录,ADR-025)。 */
+  /** 新对话:给了目录就落一个草稿;没给就回首页(首页输入框默认落默认对话目录,ADR-025)。草稿落在用户在浏览的服务器。 */
   const newChat = (directory?: string, prompt?: string) => {
     setShellMode("chat")
-    const key = serverKey()
+    const key = server.primaryKey
     // 新对话入口是用户显式的重新开始:首页回到默认对话目录(ADR-025),不沿用上次在首页 chip 里选的项目。
     if (!directory) windowWorkspace.chooseHome(undefined)
     if (!directory || !key) return navigate(hrefFor.home())
@@ -307,30 +305,27 @@ function Window(props: { route: Accessor<Route>; engine: EngineServer }) {
   /** R1:用户在某个目录开新对话(左栏项目菜单、打开项目、⌘N、活动胶囊回到来源目录、⌘K 文件结果)。 */
   // 三处都把导航写在登记之后的同一个函数里,P-15 的结构检查才看得见先后。
   const startChat = async (directory?: string) => {
-    const key = serverKey()
+    const key = server.primaryKey
     if (!directory || !key) return newChat(directory)
     await recordWorkspaceOpen(key, directory)
     setShellMode("chat")
     navigate(hrefFor.newSession(tabs.newDraft({ server: key, directory }).draftID))
   }
-  /** R2:左栏(与活动胶囊)打开一段对话。 */
-  const openSession = async (session: CodePuppySession) => {
-    const key = serverKey()
-    if (!key) return
+  /** R2:左栏(与活动胶囊、系统通知)打开一段对话。键取列出或发出这段对话的那个数据源:左栏 = 用户在浏览的服务器,通知 = 发出它的服务器。 */
+  const openSession = async (session: CodePuppySession, key: string = server.primaryKey) => {
     await recordWorkspaceOpen(key, session.directory)
     tabs.addSessionTab({ server: key, sessionId: session.id, directory: session.directory })
     navigate(hrefFor.session(key, session.id))
   }
-  // 系统通知「回到对话」:切到对话模式,按 R2 同一条路打开(登记 + 导航)。
-  openFromNotification = (directory, sessionID) => {
+  // 系统通知「回到对话」:切到对话模式,按 R2 同一条路打开(登记 + 导航),用发出通知的那台服务器的键。
+  openFromNotification = (key, directory, sessionID) => {
     setShellMode("chat")
-    void openSession({ id: sessionID, directory, title: "", projectID: "", updated: 0 })
+    void openSession({ id: sessionID, directory, title: "", projectID: "", updated: 0 }, key)
   }
   onCleanup(() => (openFromNotification = undefined))
   /** R4:⌘K 搜索结果打开一段对话。 */
   const openSearchResult = async (session: CodePuppySession) => {
-    const key = serverKey()
-    if (!key) return
+    const key = server.primaryKey
     await recordWorkspaceOpen(key, session.directory)
     tabs.addSessionTab({ server: key, sessionId: session.id, directory: session.directory })
     navigate(hrefFor.session(key, session.id))
@@ -376,9 +371,30 @@ function Window(props: { route: Accessor<Route>; engine: EngineServer }) {
     return signal.aborted ? [] : found
   }
   const openFile = (directory: string, relPath: string) => {
-    requestWorkspaceFile({ directory, relPath })
+    requestPreview({ directory, target: { kind: "WorkspaceFile", relPath } })
     if (workspaceDirectory() === directory) return
     void startChat(directory)
+  }
+  // 云作业结果里的交付项(DESIGN-v033-plugins-preview-office §4.9):登记在始终挂着的窗口里(首页右栏在会话页不存在),
+  // 与 ⌘K 文件结果同一写法 —— 投递一次性预览请求,目录相符的右栏取走、补上工作区身份后打开。
+  onCleanup(
+    registerRunArtifactOpener(({ directory, target }) => {
+      requestPreview({ directory, target })
+      setShellMode("chat")
+      if (workspaceDirectory() === directory) return
+      void startChat(directory)
+    }),
+  )
+  // 活动胶囊「回到对话」的第二步:用户在浏览的服务器没有这段对话时,看后台自动化引擎有没有;有就经自动化会话的打开方式打开。
+  // 连接在点击时读(自动化引擎每次启动换端口);鉴权头由 main 补,renderer 不持有口令。
+  const openAutomationSession = async (sessionID: string) => {
+    const connection = await window.api.automations.connection().catch(() => undefined)
+    const open = automationRunOpener()
+    if (!connection || !open) return false
+    const engine = server.lookup({ type: "http", http: { url: connection.url } })
+    if (!(await engine.session.get(sessionID).then(() => true, () => false))) return false
+    open(connection, sessionID)
+    return true
   }
 
   /** 顶栏「⋯」:会话统计与导出(AC-14);只在打开着一段会话时出现。 */
@@ -416,6 +432,7 @@ function Window(props: { route: Accessor<Route>; engine: EngineServer }) {
           )}
           onOpenSession={(session) => void openSession(session)}
           onOpenSearchResult={(session) => void openSearchResult(session)}
+          onOpenAutomationSession={openAutomationSession}
           onBeforeDeleteSession={(session) => leaveBeforeDelete(serverKey(), session.id)}
           onNewChat={(directory) => void startChat(directory)}
           onOpenProject={() => void openProject()}
@@ -470,11 +487,11 @@ function ChatMain(props: { route: Accessor<Route>; projects: CodePuppyProjectsAp
   const tabs = useTabs()
   const sync = useServerSync()
   const route = props.route
-  /** 地址里的会话在引擎里已经不存在(被删 / 换了服务器):给一张卡,不留空白页。 */
+  /** 地址里的会话在引擎里已经不存在(被删 / 换了服务器):给一张卡,不留空白页。地址里的服务器还不是活动服务器(正在切换)时不判。 */
   const gone = createMemo(() => {
     const current = route()
     const missing = sync.global.sessionNotFound
-    return current.kind === "session" && !!current.id && missing?.sessionID === current.id ? missing : undefined
+    return current.kind === "session" && !!current.id && current.serverKey === props.serverKey() && missing?.sessionID === current.id ? missing : undefined
   })
   return (
     <Switch

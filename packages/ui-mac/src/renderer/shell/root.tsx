@@ -15,10 +15,13 @@ import { TabsProvider, TABS_STORAGE } from "../stores/tabs"
 import { LayoutProvider } from "../stores/layout"
 import { EngineServerProvider, ServerConnection, useServer, type EngineServer } from "../stores/engine-server"
 import { useServerSync } from "../stores/engine-sync"
+import { useTabs } from "../stores/tabs"
 import { TerminalChannelProvider } from "../stores/terminal-channel"
 import { Banner, Button, EmptyState, Toaster } from "../design-system"
 import { settingsStore } from "../features/settings"
 import { registerAutomationRunOpener } from "../automations/automation-state"
+import { handOffRoute } from "../reload-place"
+import { setShellMode } from "./mode"
 import { notificationFor, remindsFor, soundFor } from "./notifications"
 import { playNotificationSound } from "../services/notification-sound"
 import { resolveShellRoute } from "./routes"
@@ -34,8 +37,8 @@ export type RootShellProps = {
   restartEngine?: () => Promise<boolean>
   /** 主进程菜单命令(id)的来源;缺省读 `window.api.onMenuCommand`。 */
   onMenuCommand?: (listener: (id: string) => void) => () => void
-  /** 点系统通知时回到那个对话。 */
-  openSession?: (directory: string, sessionID: string) => void
+  /** 点系统通知时回到那个对话:按发出通知的那台服务器的键打开(DESIGN-v033-plugins-preview-office §4.9)。 */
+  openSession?: (serverKey: string, directory: string, sessionID: string) => void
   children: JSX.Element
 }
 
@@ -97,7 +100,7 @@ export function EngineGate(props: { engine: EngineServer; restartEngine?: () => 
       </Show>
       <Show when={others()[0]}>
         {(next) => (
-          <Button variant="ghost" onClick={() => props.engine.setActive(ServerConnection.key(next()))}>
+          <Button variant="ghost" onClick={() => props.engine.choose(ServerConnection.key(next()))}>
             {`换到 ${next().displayName ?? next().http.url}`}
           </Button>
         )}
@@ -135,8 +138,9 @@ function MenuCommandBridge(props: { subscribe?: (listener: (id: string) => void)
   return null
 }
 
-function TurnNotifications(props: { platform: Platform; openSession?: (directory: string, sessionID: string) => void }) {
+function TurnNotifications(props: { platform: Platform; openSession?: (serverKey: string, directory: string, sessionID: string) => void }) {
   const sync = useServerSync()
+  const server = useServer()
   const settings = settingsStore()
   onCleanup(
     sync.on((directory, event) => {
@@ -146,7 +150,9 @@ function TurnNotifications(props: { platform: Platform; openSession?: (directory
       void playNotificationSound(soundFor(event, current?.sounds))
       const notice = notificationFor(event, current?.notifications)
       if (!notice) return
-      void props.platform.notify(notice.title, notice.body, () => props.openSession?.(directory, notice.sessionID))
+      // 监听的是活动服务器的同步 store:记下发出通知时的那台服务器,按它打开(不拼到别的服务器的地址上)。
+      const serverKey = server.key
+      void props.platform.notify(notice.title, notice.body, () => props.openSession?.(serverKey, directory, notice.sessionID))
     }),
   )
   return null
@@ -193,21 +199,42 @@ function RouteOutlet(props: { render: (route: Accessor<Route>) => JSX.Element })
   const location = useLocation()
   const navigate = useNavigate()
   const server = useServer()
+  const tabs = useTabs()
   const outcome = createMemo(() => resolveShellRoute(location.pathname, location.search, server.list.map((conn) => ServerConnection.key(conn))))
   createEffect(() => {
     const next = outcome()
     if (next.kind === "redirect") navigate(next.href, { replace: true })
   })
-  // 自动化面板「打开运行会话」:后台自动化引擎加进本窗口的服务器清单,再去它的规范会话地址。
+  // 自动化面板「打开运行会话」(DESIGN-v033-plugins-preview-office §4.9,§10 R28):换活动服务器会卸载本路由,所以不在这里 navigate,
+  // 先把目标地址交接给重挂的路由,再加入后台自动化引擎(add 设为活动、不改用户在浏览的服务器)。键由面板在点击那一刻读到的连接算出:
+  // 自动化引擎每次启动换端口,换了端口就是另一个键。
   onCleanup(
     registerAutomationRunOpener((connection, sessionID) => {
-      const key = server.add({ type: "http", http: { url: connection.url }, displayName: "后台自动化" })
-      navigate(hrefFor.session(key, sessionID))
+      setShellMode("chat")
+      const conn = { type: "http" as const, http: { url: connection.url }, displayName: "后台自动化" }
+      const key = ServerConnection.key(conn)
+      const href = hrefFor.session(key, sessionID)
+      if (key === server.key) return navigate(href)
+      handOffRoute(key, href)
+      server.add(conn)
     }),
   )
   const route = createMemo<Route | undefined>((previous) => {
     const next = outcome()
     return next.kind === "render" ? next.route : previous
+  })
+  // 一条规则:路由所指的服务器就是活动服务器。会话地址用它的服务器,新对话草稿用草稿的服务器,首页用用户在浏览的服务器;
+  // 那台在清单里、又不是活动服务器 ⇒ 把当前地址交接给重挂的路由,再改活动服务器。不在清单里的键照旧交给「对话已不存在」处理。
+  createEffect(() => {
+    const current = route()
+    if (!current) return
+    const target = current.kind === "session" ? current.serverKey : current.kind === "newSession" ? tabs.draft(current.draftId)?.server : current.kind === "home" ? server.primaryKey : undefined
+    if (!target || target === server.key) return
+    const conn = server.list.find((item) => ServerConnection.key(item) === target)
+    if (!conn) return
+    const key = ServerConnection.key(conn)
+    handOffRoute(key, `${location.pathname}${location.search}`)
+    server.setActive(key)
   })
   return (
     <>

@@ -989,9 +989,10 @@ describe("CodePuppyComposer production model seam", () => {
     mounted.dispose()
   })
 
-  test("换血打断在途发送时保留草稿并显示明确中断状态", async () => {
-    const started = deferred<string>()
+  test("换血打断在途发送且引擎未确认受理:保留草稿并显示明确中断状态", async () => {
+    const started = deferred<string | undefined>()
     let submitted = 0
+    let calls = 0
     installApi({ auth: async () => loggedOut })
     const toasts = mount(() => createComponent(ToastViewport, {}))
     const mounted = mount(() =>
@@ -999,7 +1000,10 @@ describe("CodePuppyComposer production model seam", () => {
         mode: "home",
         projects: {
           ...projects,
-          startChat: async () => startedAs(await started.promise),
+          startChat: async () => {
+            calls++
+            return startedAs(await started.promise)
+          },
         },
         directory: () => "/workspace",
         command,
@@ -1018,6 +1022,57 @@ describe("CodePuppyComposer production model seam", () => {
     const send = mounted.host.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!
     await waitFor(() => expect(send.disabled).toBe(false))
     send.click()
+    await waitFor(() => expect(calls).toBe(1))
+    window.dispatchEvent(
+      new CustomEvent("alpha:runtime-recovery", {
+        detail: { status: "recovering", generation: 7, reason: "structural" },
+      }),
+    )
+    started.resolve(undefined)
+
+    await waitFor(() => expect(document.body.textContent).toContain(zh["codepuppy.composer.generationInterrupted"]))
+    for (let i = 0; i < 5; i++) await flush()
+    expect(mounted.host.querySelector<HTMLTextAreaElement>("textarea")?.value).toBe("保留这段草稿")
+    expect(submitted).toBe(0)
+    expect(document.body.textContent).not.toContain(zh["codepuppy.composer.sendFailed"])
+    mounted.dispose()
+    toasts.dispose()
+  })
+
+  // R1 审计:受理是引擎确认过的事实,换血不撤回它 —— 留着草稿,用户再按发送就是一条用户以为没发出去的消息。
+  test("换血打断在途发送但引擎已确认受理:清草稿并进入新会话", async () => {
+    const started = deferred<string | undefined>()
+    const submitted: string[] = []
+    let calls = 0
+    installApi({ auth: async () => loggedOut })
+    const mounted = mount(() =>
+      createComponent(CodePuppyComposerRuntime, {
+        mode: "home",
+        projects: {
+          ...projects,
+          startChat: async () => {
+            calls++
+            return startedAs(await started.promise)
+          },
+        },
+        directory: () => "/workspace",
+        command,
+        modelContract: {
+          list: async () => [info("deepseek-byok", "deepseek-v4-flash")],
+          current: async () => undefined,
+          switch: async () => {},
+        },
+        initialText: "已经发出去了",
+        onSubmitted: (id) => {
+          submitted.push(id)
+        },
+      }),
+    )
+
+    const send = mounted.host.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!
+    await waitFor(() => expect(send.disabled).toBe(false))
+    send.click()
+    await waitFor(() => expect(calls).toBe(1))
     window.dispatchEvent(
       new CustomEvent("alpha:runtime-recovery", {
         detail: { status: "recovering", generation: 7, reason: "structural" },
@@ -1025,11 +1080,115 @@ describe("CodePuppyComposer production model seam", () => {
     )
     started.resolve("session-new")
 
-    await waitFor(() => expect(document.body.textContent).toContain(zh["codepuppy.composer.generationInterrupted"]))
-    expect(mounted.host.querySelector<HTMLTextAreaElement>("textarea")?.value).toBe("保留这段草稿")
-    expect(submitted).toBe(0)
+    await waitFor(() => expect(mounted.host.querySelector<HTMLTextAreaElement>("textarea")?.value).toBe(""))
+    expect(submitted).toEqual(["session-new"])
     mounted.dispose()
-    toasts.dispose()
+  })
+
+  // R1 审计:同一服务器换血(sidecar 重启)后会话还在库里。把建好的会话忘掉,重试就会再建一个空壳会话、换一个 messageID,
+  // 而引擎可能已经收下了第一份 —— 重试必须回到原会话、原 messageID,让引擎的幂等与只读对账起作用。
+  test("同一服务器换血打断未确认的首发:重试沿用原会话与原 messageID,不再建第二个会话", async () => {
+    const gate = deferred<void>()
+    const created: string[] = []
+    const calls: Array<{ messageID: string; existingSessionID?: string }> = []
+    installApi({ auth: async () => loggedOut })
+    const mounted = mount(() =>
+      createComponent(CodePuppyComposerRuntime, {
+        mode: "home",
+        projects: {
+          ...projects,
+          startChat: async (_dir, _text, _parts, opts) => {
+            calls.push({ messageID: opts.messageID, ...(opts.existingSessionID ? { existingSessionID: opts.existingSessionID } : {}) })
+            if (opts.existingSessionID) return startedAs(opts.existingSessionID)
+            const id = `orphan-${created.length + 1}`
+            created.push(id)
+            opts.onSessionCreated?.(id)
+            await gate.promise
+            return startedAs(undefined)
+          },
+        },
+        directory: () => "/workspace",
+        command,
+        modelContract: {
+          list: async () => [info("deepseek-byok", "deepseek-v4-flash")],
+          current: async () => undefined,
+          switch: async () => {},
+        },
+        initialText: "hello",
+      }),
+    )
+
+    const send = mounted.host.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!
+    await waitFor(() => expect(send.disabled).toBe(false))
+    send.click()
+    await waitFor(() => expect(created).toEqual(["orphan-1"]))
+    window.dispatchEvent(
+      new CustomEvent("alpha:runtime-recovery", {
+        detail: { status: "recovering", generation: 7, reason: "structural" },
+      }),
+    )
+    gate.resolve()
+    for (let i = 0; i < 5; i++) await flush()
+    expect(mounted.host.querySelector<HTMLTextAreaElement>("textarea")?.value).toBe("hello")
+    window.dispatchEvent(
+      new CustomEvent("alpha:runtime-recovery", {
+        detail: { status: "ready", generation: 8, reason: "structural" },
+      }),
+    )
+    await waitFor(() => expect(send.disabled).toBe(false))
+    send.click()
+    await waitFor(() => expect(calls).toHaveLength(2))
+    expect(calls[1]).toEqual({ messageID: calls[0]!.messageID, existingSessionID: "orphan-1" })
+    await waitFor(() => expect(mounted.host.querySelector<HTMLTextAreaElement>("textarea")?.value).toBe(""))
+    expect(created).toEqual(["orphan-1"])
+    mounted.dispose()
+  })
+
+  // R1 审计:原会话已经不在了(session-not-found),再复用它只会一直失败;丢掉孤儿记账,下一次老实建新会话。
+  test("重试时原会话已不存在:丢掉孤儿记账,下一次重新建会话", async () => {
+    const created: string[] = []
+    const calls: Array<{ messageID: string; existingSessionID?: string }> = []
+    installApi({ auth: async () => loggedOut })
+    const mounted = mount(() =>
+      createComponent(CodePuppyComposerRuntime, {
+        mode: "home",
+        projects: {
+          ...projects,
+          startChat: async (_dir, _text, _parts, opts) => {
+            calls.push({ messageID: opts.messageID, ...(opts.existingSessionID ? { existingSessionID: opts.existingSessionID } : {}) })
+            if (opts.existingSessionID) return { kind: "definite", error: "session-not-found" } as const
+            const id = `orphan-${created.length + 1}`
+            created.push(id)
+            opts.onSessionCreated?.(id)
+            return startedAs(created.length > 1 ? id : undefined)
+          },
+        },
+        directory: () => "/workspace",
+        command,
+        modelContract: {
+          list: async () => [info("deepseek-byok", "deepseek-v4-flash")],
+          current: async () => undefined,
+          switch: async () => {},
+        },
+        initialText: "hello",
+      }),
+    )
+
+    const send = mounted.host.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!
+    await waitFor(() => expect(send.disabled).toBe(false))
+    send.click()
+    await waitFor(() => expect(calls).toHaveLength(1))
+    await waitFor(() => expect(send.disabled).toBe(false))
+    send.click()
+    await waitFor(() => expect(calls).toHaveLength(2))
+    expect(calls[1]?.existingSessionID).toBe("orphan-1")
+    await waitFor(() => expect(send.disabled).toBe(false))
+    send.click()
+    await waitFor(() => expect(calls).toHaveLength(3))
+    expect(calls[2]?.existingSessionID).toBeUndefined()
+    await waitFor(() => expect(mounted.host.querySelector<HTMLTextAreaElement>("textarea")?.value).toBe(""))
+    expect(created).toEqual(["orphan-1", "orphan-2"])
+    mounted.dispose()
   })
 
   test("KEY 读取失败由外层失败态呈现并阻止提交；picker 重试会重跑整条链", async () => {
@@ -3420,6 +3579,33 @@ describe("REQ-125 C558 发送在途与草稿捕获互斥(#652 起 = v1 promptAsy
     mounted.dispose() // text()="draft B" ≠ submittedText → 照常捕获
     expect(captured).toEqual(["draft B"]) // 在途编辑的新草稿不丢
     release({ data: { id: "msg" } })
+  })
+
+  // R1 审计:会话内同理 —— 引擎确认受理之后换血,草稿也要清掉;留着它,用户再按一次就是重复发送。
+  test("发送在途换血,引擎随后确认受理:清草稿", async () => {
+    installApi()
+    let release: (v: unknown) => void = () => {}
+    let called = false
+    const mounted = draftMount(
+      fakeSdk(() => {
+        called = true
+        return new Promise((res) => (release = res))
+      }),
+      () => {},
+    )
+    await waitFor(() => expect(composerModel()?.id).toBe(catalog.platformModels[0]!.id))
+    const el = typeInto(mounted.host, "admitted before the respawn")
+    await waitFor(() => expect(sendDisabled(mounted.host)).toBe(false))
+    enter(el)
+    await waitFor(() => expect(called).toBe(true))
+    window.dispatchEvent(
+      new CustomEvent("alpha:runtime-recovery", {
+        detail: { status: "recovering", generation: 7, reason: "structural" },
+      }),
+    )
+    release({ data: { id: "msg" } })
+    await waitFor(() => expect(el.value).toBe(""))
+    mounted.dispose()
   })
 
   test("发送失败→卸载:文本仍可恢复(sending 落回 false,capture 拿到失败保留文本)", async () => {

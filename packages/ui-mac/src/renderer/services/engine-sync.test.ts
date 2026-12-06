@@ -643,6 +643,27 @@ describe("send admission: client messageID, queue delivery, read-only reconcilia
     expect(prompts(engine)).toHaveLength(before)
   })
 
+  test("a session gone while its agent or model is being selected stays session-not-found, and nothing is sent", async () => {
+    const engine = fakeEngine()
+    const gone = new Set<string>()
+    const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input))
+      const method = init?.method ?? "GET"
+      if (gone.has(`${method} ${url.pathname}`)) return Response.json({ _tag: "SessionNotFoundError", message: "gone" }, { status: 404 })
+      return engine.fetch(input, init)
+    }) as typeof globalThis.fetch
+    const client = createEngineClient(SIDECAR, { fetch })
+    const notFound = { admitted: false, failure: { kind: "definite", error: "session-not-found" } }
+    gone.add(`POST /api/session/${S}/agent`)
+    expect(await client.session.promptAsync(S, { messageID: mintMessageID(), delivery: "queue", agent: "plan", parts: text("hi") })).toEqual(notFound)
+    gone.add(`GET /api/session/${S}`)
+    expect(await client.session.promptAsync(S, { messageID: mintMessageID(), delivery: "queue", parts: text("hi") })).toEqual(notFound)
+    gone.clear()
+    gone.add(`POST /api/session/${S}/model`)
+    expect(await client.session.promptAsync(S, { messageID: mintMessageID(), delivery: "queue", model: { providerID: "p", modelID: "m" }, parts: text("hi") })).toEqual(notFound)
+    expect(prompts(engine)).toHaveLength(0)
+  })
+
   test("never seen by the engine: ambiguous failure, and the user's own resend with the same id is the only retry", async () => {
     const engine = fakeEngine()
     engine.state.onPrompt = () => {

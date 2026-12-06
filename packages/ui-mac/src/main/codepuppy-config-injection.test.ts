@@ -49,9 +49,9 @@ import { ModelsDevPlugin } from "@opencode/core/plugin/models-dev"
 import { WellKnownPlugin } from "@opencode/core/wellknown/plugin"
 import BrowserPlugin from "../../../plugin-browser/src/index"
 import { engineModelsPath, explicitConfigPath, writeEngineConfigForFork } from "./engine-explicit-config"
-import { disabledPackageComponents } from "./engine-config-inputs"
 import { codepuppyGlobalRoot } from "./engine-config-truth"
-import { runtimeSnapshotPath } from "../shared/extension-runtime-snapshot-read"
+import { readRuntimeSnapshot, runtimeSnapshotPath } from "../shared/extension-runtime-snapshot-read"
+import { pluginText } from "@codepuppy/kernel"
 import { customProviderSecretName, secretFilePath } from "./codepuppy-secret-files"
 import { packageStoreFixture } from "../../test-component/package-store-fixture"
 import { installCustomMcp } from "./packages-store/custom"
@@ -689,11 +689,28 @@ describe("web search 主权在 2.x 权限规则里仍成立(#223)", () => {
       }] }))
     }
     // 前提自证:两个读者都确实看见了那个关掉的云组件。
-    for (const root of readers) expect(disabledPackageComponents(root)).toEqual([{ kind: "cloud", name: "code-review" }])
+    for (const root of readers) expect(readRuntimeSnapshot(root)?.packages[0]?.entries.map(item => [item.entry.kind, item.entry.sourceName, item.enabled])).toEqual([["cloud", "code-review", false]])
 
     const disabled = inject(EXT_DIR)
     expect(disabled.config.mcp?.servers?.codepuppy).toBeUndefined()
     expect(fs.readFileSync(layoutPaths(userData).identity, "utf8")).toBe(identity)
+  })
+
+  // DESIGN-v033-core-reliability §4.5 / R10(#1919):fork 时冻结的内联配置只放与代际无关的治理;包 agent 的启停只由 main 写的热层表达
+  // (投影本就跳过停用项),否则 agent 启停必须重启引擎才生效。
+  test("停用的包 agent 不进 fork 时的内联配置", () => {
+    const entry = { id: "agent:reviewer", kind: "agent", sourceName: "reviewer", sourcePath: "agent.md", instruction: pluginText("review", "instruction"),
+      invocation: { fork: false, userInvocable: true, implicitInvocation: true, allowedTools: [], deniedTools: [], arguments: [], argumentSyntax: "literal", paths: [], preloadSkills: [] } }
+    for (const file of new Set([codepuppyGlobalRoot(), layoutPaths(userData).engine].map(runtimeSnapshotPath))) {
+      fs.mkdirSync(path.dirname(file), { recursive: true })
+      const revision = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")).revision + 1 : 1
+      fs.writeFileSync(file, JSON.stringify({ v: 1, revision, projectTrust: [], enabledSkillDirs: [], packages: [{
+        packageId: "package:reviewer", name: "reviewer", provider: "claude-code", packageRoot: path.join(tmp, "reviewer"), pluginData: path.join(tmp, "reviewer-data"),
+        manifestDigest: "sha256:0", hostCode: false, scope: "global", entries: [{ entry, hostName: "reviewer", enabled: false, tripped: false }], secrets: [], options: {}, secretRefs: {}, grants: [],
+      }] }))
+    }
+    expect(readRuntimeSnapshot(codepuppyGlobalRoot())?.packages[0]?.entries[0]?.enabled).toBe(false)
+    expect(inject(EXT_DIR).config.agents?.reviewer).toBeUndefined()
   })
 
   test("`#1698` 继承/伪造的旧云 MCP 交接变量与地址变量没有人读:注入面不长出任何云 server", () => {

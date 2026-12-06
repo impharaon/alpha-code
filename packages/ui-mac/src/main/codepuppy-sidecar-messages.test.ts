@@ -127,21 +127,35 @@ describe("codepuppy-sidecar-messages — 入站只认三种(I6)", () => {
   test("main 构造的重载请求过得了 ext 侧的严格解析;force 只有 true 一种取值", () => {
     const built = buildReloadRequest({
       generation: 2,
+      origin: "user-reload-now",
       scope: { directory: "/work/a" },
       items: [{ id: "skill:writer", scope: "global" }],
       reason: "installed skill writer",
       force: true,
     })
     expect(parseReloadRequest(built)).toEqual(built)
-    expect(parseReloadRequest(buildReloadRequest({ generation: 3, scope: "global", items: [], reason: "x" }))).toEqual({
+    expect(parseReloadRequest(buildReloadRequest({ generation: 3, origin: "ledger-commit", scope: "global", items: [], reason: "x" }))).toEqual({
       type: "codepuppy.reload.request",
       generation: 3,
+      origin: "ledger-commit",
       scope: "global",
       items: [],
       reason: "x",
     })
     expect(parseReloadRequest({ ...built, force: false })).toBeUndefined()
     expect(parseReloadRequest({ ...built, items: [{ id: "x", scope: "everywhere" }] })).toBeUndefined()
+  })
+
+  // DESIGN-v033-core-reliability §4.4(#1919):每个请求带来源;强制只属于用户的「立即重载」。
+  test("重载请求带来源:缺来源、未知来源、非「立即重载」带 force 一律作废", () => {
+    const built = buildReloadRequest({ generation: 4, origin: "credential-recovery", scope: "global", items: [], reason: "x" })
+    expect(built.origin).toBe("credential-recovery")
+    expect(parseReloadRequest(built)?.origin).toBe("credential-recovery")
+    const { origin: _origin, ...missing } = built
+    expect(parseReloadRequest(missing)).toBeUndefined()
+    expect(parseReloadRequest({ ...built, origin: "anything" })).toBeUndefined()
+    expect(parseReloadRequest({ ...built, force: true })).toBeUndefined()
+    expect(parseReloadRequest({ ...built, origin: "user-reload-now", force: true })?.force).toBe(true)
   })
 })
 

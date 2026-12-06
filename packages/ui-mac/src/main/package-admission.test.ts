@@ -69,6 +69,17 @@ test("a package installed from the catalog reads back as catalog even when it is
   const view = packageView()
   expect(view.packageGraphs.find(graph => graph.packageId === manifest.id)?.source).toEqual({ kind: "catalog" })
   expect(view.records.filter(record => record.id.startsWith(manifest.id) || record.kind === "bundle").every(record => record.origin === "catalog")).toBe(true)
+  // 它在目录之外的上游来源另作 upstreamOrigin,只用于展示。
+  expect(view.packageGraphs.find(graph => graph.packageId === manifest.id)?.upstreamOrigin).toMatchObject({ kind: "git", repository: "https://github.com/example/upstream" })
+})
+
+// §4.7:目录自己打包的包(listing 来源)没有目录之外的上游,不投影 upstreamOrigin。
+test("a catalog package whose source is the catalog listing itself has no upstream origin", async () => {
+  expect(catalog().usable[0]!.manifest.source.kind).toBe("listing")
+  expect(await installDesktopPackageV1(packageId(), deps())).toMatchObject({ ok: true })
+  const graph = packageView().packageGraphs.find(item => item.packageId === packageId())!
+  expect(graph.source).toEqual({ kind: "catalog" })
+  expect(graph).not.toHaveProperty("upstreamOrigin")
 })
 
 test("installing a removed preinstalled package from the catalog clears its tombstone", async () => {

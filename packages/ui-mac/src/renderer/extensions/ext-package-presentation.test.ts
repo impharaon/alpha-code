@@ -47,6 +47,23 @@ test("local and Git sources show where the package really came from", () => {
     .toBe("https://github.com/acme/plug · v2 · 0123456789ab · plugins/x")
 })
 
+// DESIGN-v033-plugins-preview-office §4.7:目录渠道装的包,来源仍是目录;上游来源只作展示,另起一行。
+test("a catalog package's upstream origin is shown apart from its source; fields the upstream lacks are left out", () => {
+  const view = installedPackagePresentation({
+    origin: "catalog",
+    source: { kind: "catalog" },
+    upstreamOrigin: { kind: "marketplace", ecosystem: "claude", repository: "anthropics/claude-plugins-official", commit: "b5b01ac4", path: "external_plugins/github", entryName: "github" },
+  })
+  expect(view.sourceKey).toBe("codepuppy.ext.packageSourceHub")
+  expect(view.upstream).toEqual({ key: "codepuppy.ext.packageSourceClaude", detail: "anthropics/claude-plugins-official · b5b01ac4 · external_plugins/github" })
+  expect(zh["codepuppy.ext.packageUpstream" as keyof typeof zh]).toBe("上游来源")
+  expect(en["codepuppy.ext.packageUpstream" as keyof typeof en]).toBeString()
+  // 目录清单里的上游可能只写了仓库:缺的字段不显示,也不出错。
+  const partial = installedPackagePresentation({ origin: "catalog", source: { kind: "catalog" }, upstreamOrigin: { kind: "git", repository: "https://github.com/example/upstream", path: "" } as never })
+  expect(partial.upstream).toEqual({ key: "codepuppy.ext.packageSourceGit", detail: "https://github.com/example/upstream" })
+  expect(installedPackagePresentation({ origin: "catalog", source: { kind: "catalog" } }).upstream).toBeUndefined()
+})
+
 test("each graph notRunning reason has human display data without interpreting its kind or source name", () => {
   const reasons: NotRunningReasonV1[] = ["kind-not-supported-yet", "needs-plugin-files", "unresolved-app-id", "native-js-plugin", "invalid-definition", "missing-entry"]
   const result = installedPackagePresentation({ origin: "catalog", notRunning: reasons.map((reason) => ({ kind: "plugin", sourceName: "source entry", reason })) })

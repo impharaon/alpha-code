@@ -229,6 +229,39 @@ describe("#1963: connect interrupts a start still in its handshake", () => {
   )
 })
 
+// R1 audit: red if MCP.disconnect waited for the lock an in-flight start holds through its handshake (here up to its
+// 600 s timeout) instead of interrupting that start first, the way connect does.
+describe("#1963: disconnect interrupts a start still in its handshake", () => {
+  const hangFile = file("hang-disconnect")
+  const pidFile = file("hang-disconnect.pid")
+  fs.writeFileSync(hangFile, "")
+  testEffect(
+    mcpLayer({ late: local({ CODEPUPPY_MCP_HANG_FILE: hangFile, CODEPUPPY_MCP_PID_FILE: pidFile }, { timeout: new ConfigMCP.Timeout({ startup: 600_000 }) }) }),
+  ).live(
+    "disconnect ends the hung start at once and leaves the server disconnected",
+    () =>
+      Effect.gen(function* () {
+        const pid = yield* until(Effect.sync(() => (fs.existsSync(pidFile) ? Number(fs.readFileSync(pidFile, "utf8")) || undefined : undefined)), "hung start spawned")
+        expect((yield* statusOf("late"))?.status).toBe("pending")
+        const exit = yield* (yield* Mcp.Service).disconnect("late").pipe(Effect.timeout("5 seconds"), Effect.exit)
+        expect(Exit.isSuccess(exit)).toBe(true)
+        expect((yield* statusOf("late"))?.status).toBe("disabled")
+        yield* until(
+          Effect.sync(() => {
+            try {
+              process.kill(pid, 0)
+              return undefined
+            } catch {
+              return true
+            }
+          }),
+          "hung start's process gone",
+        )
+      }).pipe(Effect.ensuring(Effect.sync(() => fs.rmSync(hangFile, { force: true })))),
+    15_000,
+  )
+})
+
 // ── AC2 ──────────────────────────────────────────────────────────────────────────────────────────────────────────
 // Red if the client stopped naming the cause (the message alone is upstream wording a consumer would have to parse).
 describe("AC2: a start that fails names its cause", () => {

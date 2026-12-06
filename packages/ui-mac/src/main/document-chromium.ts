@@ -163,6 +163,9 @@ export async function renderDocumentChromium(
     contents.setBackgroundThrottling(false)
     const capture = async (): Promise<RenderResult> => {
       await contents.loadURL(`${scheme}://${token}/source.html`)
+      // #1972: the self-check pages are what the model inspects; a scrollbar is no part of the document. It goes before
+      // the measurement, so the height and every page boundary come from the reflowed, scrollbar-free layout.
+      if (input.request.kind !== "design") await contents.insertCSS("html{scrollbar-width:none}::-webkit-scrollbar{display:none}")
       const dimensions = (await contents.executeJavaScript(ready)) as {
         width: number
         height: number
@@ -241,8 +244,6 @@ export async function renderDocumentChromium(
           height: image.getSize().height,
         })
       } else {
-        // #1972: the self-check pages are what the model inspects; a scrollbar is no part of the document.
-        await contents.insertCSS("html{scrollbar-width:none}::-webkit-scrollbar{display:none}")
         for (let y = 0; y < height; y += viewport.height) {
           if (timedOut) throw Error("document capture timeout")
           const scroll = (await contents.executeJavaScript(

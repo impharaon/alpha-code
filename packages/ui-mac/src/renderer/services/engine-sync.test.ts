@@ -8,7 +8,8 @@ import { ELICITATION_DECLINED, mcpStatus } from "./engine-mcp-signin"
 import { errorData, toMessages } from "./engine-shapes"
 import { createEngineSync, emptyDirectory, reduceDirectory } from "../stores/engine-sync"
 import { createApprovalFeed } from "../stores/engine-permissions"
-import { createEngineServer } from "../stores/engine-server"
+import { createEngineServer, HEALTH_TIMEOUT_MS, SERVER_HEARTBEAT_MS, STREAM_STALL_MS } from "../stores/engine-server"
+import { subscribeSseReconnected } from "../runtime-recovery"
 import { requestFingerprint } from "../../shared/permission-fingerprint"
 import { toPermissionRequest } from "../../shared/engine-types"
 import { turnDiffsOf } from "../codepuppy-ui/session-rail/review/review-turn-diffs"
@@ -39,6 +40,8 @@ function fakeEngine() {
     files: {} as Record<string, Array<{ name: string; type: "file" | "directory" }>>,
     active: {} as Record<string, unknown>,
     gate: undefined as Promise<void> | undefined,
+    /** 探活失败(引擎忙或死,`/api/info` 回 503)。 */
+    infoDown: false,
     onReply: (_requestID: string) => {},
   }
   const push = (event: Record<string, unknown>) => {
@@ -59,7 +62,7 @@ function fakeEngine() {
       })
       return new Response(body, { headers: { "content-type": "text/event-stream" } })
     }],
-    ["GET", /^\/api\/info$/, () => json({ version: "2.2.6" })],
+    ["GET", /^\/api\/info$/, () => (state.infoDown ? json({ message: "busy" }, 503) : json({ version: "2.2.6" }))],
     ["GET", /^\/api\/location$/, () => json({ directory: D, project: { id: "prj_1", canonical: D } })],
     ["GET", /^\/api\/session$/, (call) => json({ data: state.sessions.filter((item) => !call.query.get("project") || item.projectID === call.query.get("project")), cursor: {} })],
     ["GET", /^\/api\/session\/active$/, () => json({ data: state.active })],
@@ -109,7 +112,18 @@ function fakeEngine() {
     }
     return Response.json({ message: `unrouted ${method} ${url.pathname}` }, { status: 500 })
   }) as typeof globalThis.fetch
-  return { fetch, push, calls, state, connections: () => streams.size }
+  /** 服务端心跳(注释帧,不带事件)。 */
+  const heartbeat = () => {
+    for (const controller of streams) controller.enqueue(encoder.encode(": heartbeat\n\n"))
+  }
+  /** 服务端把现有事件流全部断开。 */
+  const drop = () => {
+    for (const controller of [...streams]) {
+      streams.delete(controller)
+      controller.close()
+    }
+  }
+  return { fetch, push, calls, state, heartbeat, drop, connections: () => streams.size, subscriptions: () => calls.filter((call) => call.path === "/api/event").length }
 }
 
 const SIDECAR: Conn.Any = { type: "sidecar", variant: "base", http: { url: "http://127.0.0.1:4096", username: "opencode", password: "pw" } }
@@ -373,6 +387,139 @@ describe("approvals, questions and MCP input", () => {
     expect(cancelled).toMatchObject({ method: "DELETE", path: `/api/session/${S}/form/frm_c` })
     expect(cancelled.query.get("message") ?? cancelled.body?.message ?? null).toBeNull()
     sync.dispose()
+  })
+})
+
+// DESIGN-v033-core-reliability §4.1(#1918 #1919 #1920):连接状态 = 探活 + 事件流活动。假引擎的 `/api/info` 可以回 503(引擎忙或死),
+// 事件流可以只发心跳注释帧或整条断开;时钟可控。断言只看 EngineServer.connection() 的投影与事件流真实被重订了几次。
+describe("engine connection liveness: probe plus stream activity (#1918 #1920)", () => {
+  function liveServer(engine = fakeEngine()) {
+    let clock = 1_000_000
+    const server = createEngineServer({ defaultServer: "sidecar" as Conn.Key, servers: () => [SIDECAR], client: { fetch: engine.fetch }, now: () => clock })
+    return { engine, server, sync: server.sync()!, advance: (ms: number) => void (clock += ms) }
+  }
+  async function streaming(live: ReturnType<typeof liveServer>) {
+    live.sync.start()
+    await waitFor(() => live.sync.global.connected, "event stream")
+    await waitFor(() => live.server.connection().everReady, "stream activity marks ready")
+  }
+
+  test("before the first ready one failed probe still says starting; two quiet failures say unreachable; a passing probe says ready", async () => {
+    const live = liveServer()
+    live.engine.state.infoDown = true
+    expect(live.server.connection().phase).toBe("cold-booting")
+    await live.server.checkHealth()
+    expect(live.server.connection()).toMatchObject({ phase: "cold-booting", quietProbeFailures: 1, everReady: false })
+    live.advance(10_000)
+    await live.server.checkHealth()
+    expect(live.server.connection()).toMatchObject({ phase: "unreachable", quietProbeFailures: 2, everReady: false })
+    expect(live.server.healthy()).toBe(false)
+    live.engine.state.infoDown = false
+    live.advance(10_000)
+    await live.server.checkHealth()
+    expect(live.server.connection()).toMatchObject({ phase: "ready", quietProbeFailures: 0, everReady: true })
+    expect(live.server.healthy()).toBe(true)
+  })
+
+  test("any stream frame marks ready, even before a probe passed", async () => {
+    const live = liveServer()
+    live.engine.state.infoDown = true
+    await streaming(live)
+    expect(live.server.connection()).toMatchObject({ phase: "ready", everReady: true })
+    expect(live.server.connection().lastActivityAt).toBeNumber()
+  })
+
+  test("a busy engine whose probes time out but whose stream still beats stays ready and is not resubscribed", async () => {
+    const live = liveServer()
+    await streaming(live)
+    live.engine.state.infoDown = true
+    for (const _ of [1, 2, 3]) {
+      live.advance(10_000)
+      const before = live.server.connection().lastActivityAt
+      live.engine.heartbeat()
+      await waitFor(() => live.server.connection().lastActivityAt !== before, "heartbeat")
+      await live.server.checkHealth()
+      expect(live.server.connection()).toMatchObject({ phase: "ready", quietProbeFailures: 0 })
+    }
+    expect(live.engine.subscriptions()).toBe(1)
+  })
+
+  test("after ready, two quiet failed probes reconnect the stream (phase reconnecting); the next server.connected is ready again", async () => {
+    const live = liveServer()
+    await streaming(live)
+    live.engine.state.infoDown = true
+    live.advance(10_000)
+    await live.server.checkHealth()
+    expect(live.server.connection()).toMatchObject({ phase: "ready", quietProbeFailures: 1 })
+    live.advance(10_000)
+    await live.server.checkHealth()
+    expect(live.server.connection()).toMatchObject({ phase: "reconnecting", everReady: true })
+    expect(live.server.healthy()).toBe(false)
+    await waitFor(() => live.engine.subscriptions() === 2, "the stream was resubscribed")
+    await waitFor(() => live.server.connection().phase === "ready", "the new stream's server.connected")
+    expect(live.engine.connections()).toBe(1)
+  })
+
+  test("a half-open stream (no frame for longer than two heartbeats plus a probe) is resubscribed while the phase stays ready", async () => {
+    const live = liveServer()
+    await streaming(live)
+    live.advance(STREAM_STALL_MS - 1_000)
+    await live.server.checkHealth()
+    expect(live.engine.subscriptions()).toBe(1)
+    live.advance(2_000)
+    await live.server.checkHealth()
+    expect(live.server.connection().phase).toBe("ready")
+    await waitFor(() => live.engine.subscriptions() === 2, "the stalled stream was resubscribed")
+  })
+
+  test("the stall window is two server heartbeats plus the probe timeout, and the heartbeat is the server's own", async () => {
+    const source = await Bun.file(new URL("../../../../server/src/handlers/event.ts", import.meta.url)).text()
+    expect(source).toContain(`Stream.tick("${SERVER_HEARTBEAT_MS / 1_000} seconds")`)
+    expect(STREAM_STALL_MS).toBe(2 * SERVER_HEARTBEAT_MS + HEALTH_TIMEOUT_MS)
+  })
+})
+
+describe("engine sync reconnect (#1918)", () => {
+  const recovered = () => {
+    ;(globalThis as { window?: unknown }).window ??= new EventTarget()
+    let count = 0
+    const stop = subscribeSseReconnected(() => count++)
+    return { count: () => count, stop }
+  }
+
+  test("reconnect() resubscribes at once without clearing the store and announces the recovered transport", async () => {
+    const seen = recovered()
+    try {
+      const { engine, sync, state } = await connected()
+      await waitFor(() => state.session.length === 1, "bootstrap")
+      expect(seen.count()).toBe(0)
+      const started = Date.now()
+      sync.reconnect("stream-stall")
+      await waitFor(() => engine.subscriptions() === 2 && sync.global.connected, "resubscribed")
+      expect(Date.now() - started).toBeLessThan(800)
+      await waitFor(() => seen.count() === 1, "transport recovery announced")
+      expect(state.session.map((item) => item.id)).toEqual([S])
+      expect(engine.connections()).toBe(1)
+    } finally {
+      seen.stop()
+    }
+  })
+
+  test("after a stream that connected drops, the retry delay starts over at one second", async () => {
+    const seen = recovered()
+    try {
+      const { engine, sync } = await connected()
+      for (const round of [2, 3]) {
+        const dropped = Date.now()
+        engine.drop()
+        await waitFor(() => engine.subscriptions() === round && sync.global.connected, `reconnect ${round}`)
+        expect(Date.now() - dropped).toBeLessThan(1_800)
+      }
+      await waitFor(() => seen.count() === 2, "each reconnect announced")
+      sync.dispose()
+    } finally {
+      seen.stop()
+    }
   })
 })
 

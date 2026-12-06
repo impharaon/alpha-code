@@ -78,6 +78,22 @@ describe("TSX:原生控件、冒充 role、原生 title", () => {
   })
 })
 
+describe("每服务器单客户端单事件流(DESIGN-v033-core-reliability §4.3)", () => {
+  const OWNERS = { client: `${RENDERER}/stores/engine-server.tsx`, stream: `${RENDERER}/stores/engine-sync.tsx` }
+  test("已知的坏:存量与新目录里自建引擎客户端或自订事件流", () => {
+    expect(rules(tsx(`const c = createEngineClient(conn, {})`, LEGACY))).toEqual(["engine-client-owner"])
+    expect(rules(tsx(`void streamEngineEvents(api, emit, { signal })`, `${RENDERER}/sidebar/use-projects.ts`))).toEqual(["engine-client-owner"])
+    expect(rules(tsx(`const c = services.createEngineClient(conn)`, FEATURE))).toEqual(["engine-client-owner"])
+    expect(rules(tsx(`void streamEngineEvents(api, emit, { signal })`, OWNERS.client))).toEqual(["engine-client-owner"])
+    expect(judge(tsx(`const c = createEngineClient(conn, {})`, LEGACY), [])).toHaveLength(1)
+  })
+  test("合法:两个属主各自的那一处、类型引用与定义本身", () => {
+    expect(tsx(`const client = createEngineClient(conn, input.client)`, OWNERS.client)).toEqual([])
+    expect(tsx(`await streamEngineEvents(api, apply, { signal })`, OWNERS.stream)).toEqual([])
+    expect(tsx(`export type EngineClient = ReturnType<typeof createEngineClient>\nexport function createEngineClient(conn) {}`, `${RENDERER}/services/engine-client.ts`)).toEqual([])
+  })
+})
+
 describe("CSS:颜色字面量与令牌唯一声明源", () => {
   test("已知的坏:hex、颜色函数、命名色、var() 回退里的字面量", () => {
     for (const [property, value] of [

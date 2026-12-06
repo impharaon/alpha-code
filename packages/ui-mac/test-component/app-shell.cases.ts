@@ -795,3 +795,94 @@ describe("窄栏更新状态条(REQ-147)", () => {
     expect(pill()).toBeNull()
   })
 })
+
+// DESIGN-v033-core-reliability §4.1 I-A1(#1918 #1919 #1920):连接门在首次就绪之后不再卸载工作台;断连只在工作台上方显示非阻断横幅,
+// 沿用现有文案与动作。反向验证:门改回 `<Show when={healthy() === true}>` ⇒「重连期间工作台不卸载」这一条转红。
+describe("引擎连接门", () => {
+  type Phase = "cold-booting" | "unreachable" | "ready" | "reconnecting"
+  function gateEngine() {
+    const [connection, setConnection] = createSignal({ phase: "cold-booting" as Phase, since: 0, quietProbeFailures: 0, everReady: false })
+    const calls = { checks: 0, switched: [] as string[] }
+    const engine = {
+      connection: () => connection(),
+      healthy: () => connection().phase === "ready",
+      pollHealth: () => () => {},
+      checkHealth: async () => (calls.checks++, false),
+      list: [
+        { type: "sidecar", variant: "base", http: { url: "http://127.0.0.1:4096" }, displayName: "本机" },
+        { type: "http", http: { url: "http://10.0.0.2:4096" }, displayName: "工作站" },
+      ],
+      key: "sidecar",
+      current: { type: "sidecar", variant: "base", http: { url: "http://127.0.0.1:4096" }, displayName: "本机" },
+      setActive: (key: string) => void calls.switched.push(key),
+    }
+    const set = (phase: Phase, everReady: boolean) => setConnection({ phase, since: 0, quietProbeFailures: phase === "ready" ? 0 : 2, everReady })
+    return { engine: engine as never, set, calls }
+  }
+
+  test("冷启动显示正在启动;从未就绪且连不上给重试、重启本地引擎与换到别的服务器,工作台不挂", async () => {
+    const shell = await import("../src/renderer/shell/index")
+    const gate = gateEngine()
+    let built = 0
+    mount(() =>
+      shell.EngineGate({
+        engine: gate.engine,
+        restartEngine: async () => true,
+        get children() {
+          built++
+          const node = document.createElement("div")
+          node.setAttribute("data-test-workbench", "")
+          return node
+        },
+      }),
+    )
+    expect(host.querySelector('[data-engine-gate="starting"]')).not.toBeNull()
+    expect(text(host)).toContain("正在启动本地引擎")
+    gate.set("unreachable", false)
+    await flush()
+    expect(host.querySelector('[data-engine-gate="unreachable"]')).not.toBeNull()
+    expect([...host.querySelectorAll("button")].map((button) => text(button))).toEqual(["重试", "重启本地引擎", "换到 工作站"])
+    expect(host.querySelector("[data-test-workbench]")).toBeNull()
+    expect(built).toBe(0)
+  })
+
+  test("首次就绪之后重连期间工作台不卸载:同一个节点留着,上方横幅给重试;回到就绪横幅消失", async () => {
+    const shell = await import("../src/renderer/shell/index")
+    const gate = gateEngine()
+    let built = 0
+    let released = 0
+    mount(() =>
+      shell.EngineGate({
+        engine: gate.engine,
+        restartEngine: async () => true,
+        get children() {
+          built++
+          solid.onCleanup(() => released++)
+          const node = document.createElement("div")
+          node.setAttribute("data-test-workbench", "")
+          return node
+        },
+      }),
+    )
+    gate.set("ready", true)
+    await flush()
+    const workbench = host.querySelector("[data-test-workbench]")
+    expect(workbench).not.toBeNull()
+    expect(host.querySelector(".ui-banner")).toBeNull()
+    gate.set("reconnecting", true)
+    await flush()
+    expect(host.querySelector("[data-test-workbench]")).toBe(workbench)
+    expect([built, released]).toEqual([1, 0])
+    const banner = host.querySelector(".ui-banner")
+    expect(text(banner)).toContain("连不上引擎")
+    const retry = [...banner!.querySelectorAll("button")].find((button) => text(button) === "重试")
+    click(retry)
+    await flush()
+    expect(gate.calls.checks).toBe(1)
+    gate.set("ready", true)
+    await flush()
+    expect(host.querySelector(".ui-banner")).toBeNull()
+    expect(host.querySelector("[data-test-workbench]")).toBe(workbench)
+    expect([built, released]).toEqual([1, 0])
+  })
+})

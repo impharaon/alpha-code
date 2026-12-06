@@ -203,6 +203,72 @@ describe("engine sync: live projection into the directory store", () => {
     expect(phases().slice(-2)).toEqual(["awaiting-first-token", "idle"])
   })
 
+  // DESIGN-v033 §4.8 (R1 audit): the phases of one session as the store saw them (`busy:<kind>`, plain `busy`, `retry`, `idle`).
+  const statusesOf = (seen: Array<{ event: EngineEvent }>, sessionID = S) =>
+    seen.flatMap(({ event: frame }) => {
+      if (frame.type !== "session.status" || frame.properties.sessionID !== sessionID) return []
+      const status = frame.properties.status
+      if (status.type !== "busy") return [status.type]
+      return [status.phase ? `${status.phase.kind}${"toolCallID" in status.phase ? `:${status.phase.toolCallID}` : ""}` : "busy"]
+    })
+  const enqueue = (engine: ReturnType<typeof fakeEngine>, inboxID: string, type = "user", sessionID = S) =>
+    engine.push({ type: "session.inbox.enqueued", created: 2_000, location: { directory: D }, data: { sessionID, inboxID, item: { type, data: { text: "queued" } } } })
+
+  test("#1946 a queued send keeps a retrying session's retry, and a session the bootstrap found running stays busy", async () => {
+    const { engine, state, seen, event } = await connected()
+    engine.state.messages = [user("msg_u", "hi"), assistant("msg_a", [])]
+    event("session.execution.started", {})
+    event("session.retry.scheduled", { attempt: 1, at: 9_000, error: { message: "overloaded" } })
+    await waitFor(() => state.session_status[S]?.type === "retry", "retry")
+    enqueue(engine, "msg_q")
+    await waitFor(() => !!state.message[S]?.some((message) => message.id === "msg_q"), "queued bubble")
+    expect(state.session_status[S]?.type).toBe("retry")
+    expect(statusesOf(seen)).toEqual(["awaiting-first-token", "retry"])
+
+    const running = fakeEngine()
+    running.state.active = { [S]: {} }
+    const bootstrapped = await connected(running)
+    expect(bootstrapped.state.session_status[S]).toEqual({ type: "busy" })
+    enqueue(running, "msg_r")
+    await waitFor(() => !!bootstrapped.state.message[S]?.some((message) => message.id === "msg_r"), "queued bubble on a running session")
+    expect(bootstrapped.state.session_status[S]).toEqual({ type: "busy" })
+    expect(statusesOf(bootstrapped.seen)).toEqual([])
+  })
+
+  test("#1946 only a user send admits an idle session; cancelling the only queued send before it starts returns it to idle", async () => {
+    const { engine, state, seen } = await connected()
+    const other = "ses_2"
+    // A synthetic item (a plan switch that does not resume, an idle subagent's completion) starts no turn.
+    enqueue(engine, "msg_syn", "synthetic")
+    enqueue(engine, "msg_o", "user", other)
+    await waitFor(() => statusesOf(seen, other).length === 1, "the other session admitted")
+    expect(statusesOf(seen)).toEqual([])
+    expect(state.session_status[S]?.type ?? "idle").toBe("idle")
+
+    enqueue(engine, "msg_a1")
+    enqueue(engine, "msg_a2")
+    await waitFor(() => statusesOf(seen).length === 1, "admitted")
+    engine.push({ type: "session.inbox.cancelled", location: { directory: D }, data: { sessionID: S, inboxID: "msg_a1" } })
+    await waitFor(() => !state.message[S]?.some((message) => message.id === "msg_a1"), "first cancel applied")
+    expect(state.session_status[S]?.type).toBe("busy")
+    engine.push({ type: "session.inbox.cancelled", location: { directory: D }, data: { sessionID: S, inboxID: "msg_a2" } })
+    await waitFor(() => state.session_status[S]?.type === "idle", "idle after the last cancel")
+    expect(statusesOf(seen)).toEqual(["admitted", "idle"])
+  })
+
+  test("#1946 with concurrent tool calls the phase stays on running a tool until the last one finishes", async () => {
+    const { engine, state, seen, event } = await connected()
+    engine.state.messages = [user("msg_u", "hi"), assistant("msg_a", [])]
+    event("session.execution.started", {})
+    event("session.tool.input.started", { assistantMessageID: "msg_a", id: "call_slow" })
+    event("session.tool.input.started", { assistantMessageID: "msg_a", id: "call_fast" })
+    event("session.tool.success", { assistantMessageID: "msg_a", id: "call_fast" })
+    event("session.tool.success", { assistantMessageID: "msg_a", id: "call_slow" })
+    event("session.execution.succeeded", {})
+    await waitFor(() => state.session_status[S]?.type === "idle", "idle")
+    expect(statusesOf(seen)).toEqual(["awaiting-first-token", "running-tool:call_slow", "running-tool:call_fast", "running-tool:call_slow", "awaiting-first-token", "idle"])
+  })
+
   test("review turn supply: at the turn boundary the 2.x diff from the turn's user message reaches the review panel's reader", async () => {
     const { engine, sync, state, event } = await connected()
     engine.state.messages = [user("msg_u", "edit b"), assistant("msg_a", [{ type: "text", text: "done" }])]

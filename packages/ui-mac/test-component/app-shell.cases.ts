@@ -953,7 +953,8 @@ describe("对话左栏", () => {
     ])
     mount(() => shell.ChatSidebar({ projects: fake.api, onOpenSession: () => {}, onNewChat: () => {}, onOpenProject: () => {}, onSearch: () => {} }))
     await flush(5)
-    const titles = [...host.querySelectorAll("button[aria-expanded]")].map((button) => text(button))
+    // 菜单触发按钮也带 aria-expanded(还带 aria-haspopup);项目标题按钮不带。
+    const titles = [...host.querySelectorAll("button[aria-expanded]:not([aria-haspopup])")].map((button) => text(button))
     expect(titles).toEqual(["app · client", "app · server", "/c/web/site", "/d/web/site", "docs"])
     expect(shell.archivedProjects(new Set(["/a/client/app", "/b/server/app", "/e/docs"])).map((entry) => entry.name)).toEqual([
       "app · client",

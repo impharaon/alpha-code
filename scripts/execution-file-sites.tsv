@@ -75,6 +75,13 @@ packages/ext/src/document-render.ts	realpath	source.file.abs	metadata	只获取�
 packages/ext/src/document-render.ts	realpath	value.path	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
 packages/ext/src/document-render.ts	realpath	work	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
 packages/ext/src/document-render.ts	writeFile	join(job, "render.json")	engine-fixed	文档宿主绑定的 jobRoot/render.json；原文输入已走 readExecutionFile
+packages/ext/src/document-render.ts	mkdir	jobRoot	engine-fixed	高保真预览的作业目录 <userDataPath>/runtimes/document-runtime/jobs/preview-*(render.json 与失败清理);源文件只经 readExecutionFile 读
+packages/ext/src/document-render.ts	realpath	join(input.documentRuntimeRoot, "libreoffice")	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/document-render.ts	realpath	jobRoot	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/document-render.ts	realpath	request.soffice	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/document-render.ts	realpath	result.pdfPath	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/document-render.ts	rm	jobRoot	engine-fixed	高保真预览的作业目录 <userDataPath>/runtimes/document-runtime/jobs/preview-*(render.json 与失败清理);源文件只经 readExecutionFile 读
+packages/ext/src/document-render.ts	writeFile	join(jobRoot, "render.json")	engine-fixed	高保真预览的作业目录 <userDataPath>/runtimes/document-runtime/jobs/preview-*(render.json 与失败清理);源文件只经 readExecutionFile 读
 packages/ext/src/document-runtime-verify.ts	realpath	path	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
 packages/ext/src/document-runtime-verify.ts	realpath	root	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
 packages/ext/src/execution.ts	readFile	path	execution-host	readExecutionFile 优先宿主 files；直接 readFile 仅用于未发布宿主的 CLI／非 macOS

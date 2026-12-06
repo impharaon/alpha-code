@@ -5851,7 +5851,13 @@ describe("#1928 输入框「更多」:三组选项与芯片同一套处理,无�
   const items = () => [...document.querySelectorAll<HTMLElement>("[role='menu'] [role='menuitem']")]
   const labelOf = (node: Element) => node.querySelector(".grow")?.firstChild?.textContent ?? ""
   const itemNamed = (label: string) => items().find((node) => labelOf(node) === label)
-  const current = () => items().filter((node) => node.querySelector("svg")?.innerHTML === ICON_PATHS["circle-check"]).map(labelOf)
+  // 图标源串写的是自闭合标签,DOM 序列化出来是成对标签:按同样方式序列化一次再比。
+  const checkedMarkup = () => {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg")
+    svg.innerHTML = ICON_PATHS["circle-check"]
+    return svg.innerHTML
+  }
+  const current = () => items().filter((node) => node.querySelector("svg")?.innerHTML === checkedMarkup()).map(labelOf)
   const choose = async (label: string) => {
     const node = itemNamed(label)
     expect(node, `「更多」里没有「${label}」:${items().map(labelOf).join(" / ")}`).toBeDefined()
@@ -5937,8 +5943,10 @@ describe("#1928 输入框「更多」:三组选项与芯片同一套处理,无�
     document.body.replaceChildren()
 
     setComposerPerm("allow")
-    setComposerAgent("docs")
     const custom = mountSession(withVariants!.id)
+    await waitFor(() => expect(composerModel()?.id).toBe(withVariants!.id))
+    // 档位按会话归属:输入框挂上时会认领本会话的档位,所以挂上之后再选自定义助手。
+    setComposerAgent("docs")
     await waitFor(() => expect(moreTrigger(custom.host)?.getAttribute("aria-label")).toContain(" · docs · "))
     await openMore(custom.host)
     expect(current()).toContain("docs")

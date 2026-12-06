@@ -5,10 +5,13 @@
 // 每行的条数是这张表的判据,整张表的行数登记在 scripts/gate-files.tsv。
 import { expect, test } from "bun:test"
 import { join } from "node:path"
+import { prepareEngineNpmPackages } from "../../test-component/engine-npm-cache"
 
 const UI_MAC = join(import.meta.dir, "../..")
 
-type Host = { title: string; cases: string; pass: number; args?: string[]; cwd?: string; timeout: number }
+// `npm`: public packages the case's engines start as `npx <specifier>` in more than one Location; the host installs each
+// once and every Location runs that install, as the sidecar's prepared launch does in production (engine-npm-cache.ts).
+type Host = { title: string; cases: string; pass: number; args?: string[]; cwd?: string; timeout: number; npm?: string[] }
 
 const HOSTS: Host[] = [
   { title: "决定记录:路径、通道、围栏、start() 选项、注入文档、引擎里的 ext / 供应商 / 云 MCP 缺席(#1897)/ 账户分区 / 出网归类、两个凭据头(bootstrap-launch-parity.engine.cases.ts,1 条)", cases: "src/main/bootstrap-launch-parity.engine.cases.ts", pass: 1, args: ["--timeout", "120000"], timeout: 300_000 },
@@ -19,7 +22,7 @@ const HOSTS: Host[] = [
   { title: "项目插件按生产信任放行、用户全局与用户 deny 照常(engine-plugin-policy.engine.cases.ts,6 条)", cases: "src/main/engine-plugin-policy.engine.cases.ts", pass: 6, args: ["--timeout", "120000"], timeout: 300_000 },
   { title: "核验过的身份 + 摘要不同的 enabled 记录:三档零询问、照常执行;用户设成询问照旧问;#1897 原生云工具:只读两档状态查询零询问、付费工具先问(hub-read-approval-verified.engine.cases.ts,2 条)", cases: "src/main/hub-read-approval-verified.engine.cases.ts", pass: 2, args: ["--timeout", "120000"], timeout: 300_000 },
   { title: "真引擎的 capabilities.input.image:直连按目录、平台一律不能、自定义只认用户声明;删掉注入的输入能力 ⇒ 包括非视觉模型都退回上游默认 image:true;`#1896` L2:limit 逐模型等于目录值,去掉内联 limit 即不等;O4:真请求的 max_tokens 取目录上限、不越过剩余窗口,去掉内联 limit 回落 32000(image-input-capability.engine.cases.ts,6 条)", cases: "src/main/image-input-capability.engine.cases.ts", pass: 6, args: ["--timeout", "120000"], timeout: 300_000 },
-  { title: "A2 actual package install reaches two Locations and rebuild (two real-engine cases)", cases: "src/main/install-from-source.engine.cases.ts", pass: 2, args: ["--max-concurrency", "2", "--timeout", "180000"], timeout: 360_000 },
+  { title: "A2 actual package install reaches two Locations and rebuild (two real-engine cases)", cases: "src/main/install-from-source.engine.cases.ts", pass: 2, args: ["--max-concurrency", "2", "--timeout", "180000"], timeout: 360_000, npm: ["@playwright/mcp@latest"] },
   { title: "ADR-045 接缝在 OpenCode 2 上:进上下文、改写即更新、删掉即不再生效;不列进配置 ⇒ 0 段(memory-seam.engine.cases.ts,2 条)", cases: "src/main/memory-seam.engine.cases.ts", pass: 2, args: ["--timeout", "90000"], timeout: 300_000 },
   { title: "desktop package lifecycle uses main IPC, the real ext scheduler and sandbox engine", cases: "src/main/package-hub-lifecycle.engine.cases.ts", pass: 11, args: ["--max-concurrency", "2", "--timeout", "180000"], timeout: 240_000 },
   { title: "就绪探针走 2.x 路由及关闭态登录:登录前 needs_auth、登录后同名同 URL connected、换名 needs_auth、引擎拒绝 ⇒ ok:false、v1 路由拿不到状态(package-mcp-oauth.engine.cases.ts,4 条)", cases: "src/main/package-mcp-oauth.engine.cases.ts", pass: 4, args: ["--timeout", "90000"], timeout: 300_000 },
@@ -39,15 +42,16 @@ const HOSTS: Host[] = [
 
 test.each(HOSTS)(
   "$title",
-  async ({ cases, pass, args = [], cwd = ".", timeout }) => {
+  async ({ cases, pass, args = [], cwd = ".", timeout, npm }) => {
+    const packages = npm ? await prepareEngineNpmPackages(npm) : undefined
     const child = Bun.spawn([process.execPath, "test", ...args, join(UI_MAC, cases)], {
       cwd: join(UI_MAC, cwd),
-      env: process.env,
+      env: packages?.env ?? process.env,
       stdout: "pipe",
       stderr: "pipe",
     })
     const guard = setTimeout(() => child.kill(), timeout)
-    const [stdout, stderr, exitCode] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited])
+    const [stdout, stderr, exitCode] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]).finally(() => packages?.close())
     clearTimeout(guard)
     const output = `${stdout}${stderr}`
     expect(exitCode, output).toBe(0)

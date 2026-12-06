@@ -51,6 +51,16 @@ describe("本机写成", () => {
     })
   })
 
+  test("#1922 R1 摘要通道当场抛错(没装上、不是 Promise)同样只让条目算未检查,不让整份失败", async () => {
+    const local = await readLocalDeliveries(
+      async () => [item("a.pptx", { outcome: "rendered", sha256: B })],
+      (() => {
+        throw new TypeError("window.api.workspaceFile.digest is not a function")
+      }) as never,
+    )
+    expect(local).toMatchObject({ status: "ok", entries: [{ path: "a.pptx", checked: false }] })
+  })
+
   test("摘要读不出(通道抛错)只让条目算未检查,清单照列;会话读不出 = 整份失败;一条都没有就不问摘要", async () => {
     const broken = await readLocalDeliveries(
       async () => [item("a.pptx", { outcome: "rendered", sha256: B })],

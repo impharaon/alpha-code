@@ -317,6 +317,24 @@ describe("时间线富块", () => {
     expect(prevented(anchorOf("相对"))).toBe(true)
     expect(linkHints()).toEqual([OUTSIDE_HINT])
   })
+
+  test("#1921 R1 正文链接:伪造的外开标记不算数、缺 // 的 http: 不当网址;file:// 指向项目里的文件同样在预览打开", () => {
+    const opened: string[] = []
+    mount(() =>
+      timeline.RichMarkdown({
+        text: '前言 <a class="external-link" href="docs/a.md">伪装</a> [半截](http:report.md) [文件](file:///p/docs/b.md)',
+        links: { directory: "/p", onOpenWorkspaceFile: (relPath: string) => void opened.push(relPath) },
+      }),
+    )
+    const forged = anchorOf("伪装")!
+    expect(prevented(forged)).toBe(true)
+    // 本处处理了的链接不再留外开标记,全局外开不会再碰它。
+    expect(forged.classList.contains("external-link")).toBe(false)
+    expect(prevented(anchorOf("半截"))).toBe(true)
+    expect(linkHints()).toEqual([OUTSIDE_HINT])
+    expect(prevented(anchorOf("文件"))).toBe(true)
+    expect(opened).toEqual(["docs/a.md", "docs/b.md"])
+  })
 })
 
 const ws = { serverKey: "local", directory: "/p" }
@@ -523,6 +541,49 @@ describe("右栏唯一预览", () => {
     }
   })
 
+  test("#1938 R1 文件页签:首次列目录还没回来时来了变动,照样是骨架、不报列不出;重叠的两次刷新先回来一个也不闪骨架", async () => {
+    const store = preview.createPreviewStore()
+    const node = (path: string) => ({ name: path, path, absolute: `/p/${path}`, type: "file" as const, ignored: false })
+    const gates: Array<() => void> = []
+    let gated = true
+    const listDir = async () => {
+      if (gated) await new Promise<void>((resolve) => gates.push(resolve))
+      return [node("README.md")]
+    }
+    const listeners = new Set<(path: string) => void>()
+    const changes = (listener: (path: string) => void) => {
+      listeners.add(listener)
+      return () => void listeners.delete(listener)
+    }
+    const emit = (path: string) => listeners.forEach((listener) => listener(path))
+    mount(() => preview.FilesPanel({ workspace: ws, sessionID: "s1", listDir, onOpen: store.open, changes }))
+    await flush()
+    const rows = () => [...host.querySelectorAll("[role='list'] .ui-dir .nm")].map((row) => text(row))
+    emit("/p/new.md")
+    await flush(40)
+    expect(text(host)).not.toContain("列不出这个目录")
+    expect(host.querySelector(".ui-skel")).not.toBeNull()
+    gated = false
+    gates.splice(0).forEach((release) => release())
+    await flush(10)
+    expect(rows()).toEqual(["README.md"])
+
+    gated = true
+    emit("/p/a.md")
+    await flush(40)
+    emit("/p/b.md")
+    await flush(40)
+    expect(gates.length).toBe(2)
+    gates.shift()!()
+    await flush(10)
+    expect(host.querySelector(".ui-skel")).toBeNull()
+    expect(rows()).toEqual(["README.md"])
+    gated = false
+    gates.splice(0).forEach((release) => release())
+    await flush(10)
+    expect(rows()).toEqual(["README.md"])
+  })
+
   test("#1922 #1968 #1971 本次产出:本机写成的文档带检查状态;每个任务都问云清单,云端取不到时本地照列、可重试,不说没有产出", async () => {
     const api = (window as unknown as { api: Record<string, any> }).api
     const B = "b".repeat(64)
@@ -573,6 +634,132 @@ describe("右栏唯一预览", () => {
     } finally {
       delete api.runArtifacts
       delete api.cloud
+      delete api.workspaceFile.digest
+    }
+  })
+
+  // #1922 R1:「本次产出」的本机写成 —— 文件变动、同步抖动、摘要通道缺席、换范围。
+  const NO_RUNS = { totalRecordedBytes: 0, totalDiskBytes: 0, totalArtifacts: 0, limits: { artifactMaxBytes: 1, runMaxBytes: 1, runMaxCount: 1, projectMaxBytes: 100 }, runs: [] }
+  const SHA_B = "b".repeat(64)
+  const renderedDeck = () => ({
+    id: "prt_d", sessionID: "s1", messageID: "m", type: "tool", tool: "codepuppy_document", callID: "c1",
+    display: { identity: { source: "plugin", origin: "/bundle/ext/server.js", name: "codepuppy_document" }, technicalId: "codepuppy_document", authority: { kind: "codepuppy-bundled", bindingId: "document-tool", evidenceDigest: SHA_B }, readable: "codepuppy:document", location: { kind: "local" } },
+    state: { status: "completed", input: { action: "render" }, metadata: { codepuppyDocument: { schemaVersion: 1, outcome: "rendered", artifact: { checkId: "c", kind: "pptx", sourcePath: "/p/out/deck.pptx", sourceSha256: SHA_B, artifactPath: "/p/out/deck.pptx", artifactSha256: SHA_B } } }, time: { start: 1, end: 2 } },
+  })
+  const deckPage = () => [{ info: { id: "m", sessionID: "s1", role: "assistant" } as never, parts: [renderedDeck()] as never }]
+
+  test("#1922 R1 本次产出:文件在外面被改了「已检查」随之作废;同步只是抖动不重读、不闪;修订真变了照常重读,期间清单留着", async () => {
+    const api = (window as unknown as { api: Record<string, any> }).api
+    api.runArtifacts = { projectUsage: async () => ({ ok: true, usage: NO_RUNS }) }
+    let current = SHA_B
+    let digestCalls = 0
+    api.workspaceFile.digest = async (_dir: string, paths: string[]) => {
+      digestCalls++
+      return paths.map(() => ({ ok: true, sha256: current }))
+    }
+    let reads = 0
+    let hold: Promise<void> | undefined
+    const messagesOf = async () => {
+      reads++
+      if (hold) await hold
+      return deckPage()
+    }
+    const [tick, setTick] = createSignal(0)
+    const [revision, setRevision] = createSignal("r1")
+    const listeners = new Set<(path: string) => void>()
+    const changes = (listener: (path: string) => void) => {
+      listeners.add(listener)
+      return () => void listeners.delete(listener)
+    }
+    const emit = (path: string) => listeners.forEach((listener) => listener(path))
+    try {
+      const store = preview.createPreviewStore()
+      mount(() =>
+        preview.FilesPanel({
+          workspace: ws,
+          sessionID: "s1",
+          listDir: async () => [],
+          onOpen: store.open,
+          initialFilter: "produced",
+          local: { messagesOf, revision: () => (tick(), revision()) },
+          changes,
+        }),
+      )
+      for (let i = 0; i < 10; i++) await flush()
+      const row = () => byLabel("deck.pptx")?.closest(".ui-dir")
+      expect(text(row())).toContain("已检查")
+      const settled = reads
+      setTick(1)
+      setTick(2)
+      await flush(5)
+      expect(reads).toBe(settled)
+      expect(host.querySelector(".ui-skel")).toBeNull()
+
+      const digested = digestCalls
+      emit("/p/other.md")
+      await flush(40)
+      expect(digestCalls).toBe(digested)
+      current = "c".repeat(64)
+      emit("/p/out/deck.pptx")
+      for (let i = 0; i < 6; i++) await flush(10)
+      expect(digestCalls).toBeGreaterThan(digested)
+      expect(text(row())).toContain("未经结构检查")
+
+      let release!: () => void
+      hold = new Promise<void>((resolve) => (release = resolve))
+      const before = reads
+      setRevision("r2")
+      await flush(5)
+      expect(reads).toBeGreaterThan(before)
+      expect(host.querySelector(".ui-skel")).toBeNull()
+      expect(row()).not.toBeNull()
+      hold = undefined
+      release()
+      for (let i = 0; i < 6; i++) await flush()
+      expect(row()).not.toBeNull()
+    } finally {
+      delete api.runArtifacts
+      delete api.workspaceFile.digest
+    }
+  })
+
+  test("#1922 R1 本次产出:摘要通道没装上时本机写成的文件照列、算未检查,不报读不到", async () => {
+    const api = (window as unknown as { api: Record<string, any> }).api
+    api.runArtifacts = { projectUsage: async () => ({ ok: true, usage: NO_RUNS }) }
+    delete api.workspaceFile.digest
+    try {
+      const store = preview.createPreviewStore()
+      mount(() =>
+        preview.FilesPanel({ workspace: ws, sessionID: "s1", listDir: async () => [], onOpen: store.open, initialFilter: "produced", local: { messagesOf: async () => deckPage(), revision: () => "" } }),
+      )
+      for (let i = 0; i < 10; i++) await flush()
+      expect(text(byLabel("deck.pptx")?.closest(".ui-dir"))).toContain("未经结构检查")
+      expect(text(host)).not.toContain("读不到本次对话写成的文件")
+    } finally {
+      delete api.runArtifacts
+    }
+  })
+
+  test("#1922 R1 本次产出:换到「项目全部」不再列本次对话本机写成的文件", async () => {
+    const api = (window as unknown as { api: Record<string, any> }).api
+    api.runArtifacts = { projectUsage: async () => ({ ok: true, usage: NO_RUNS }) }
+    api.workspaceFile.digest = async (_dir: string, paths: string[]) => paths.map(() => ({ ok: true, sha256: SHA_B }))
+    try {
+      const store = preview.createPreviewStore()
+      mount(() =>
+        preview.FilesPanel({ workspace: ws, sessionID: "s1", listDir: async () => [], onOpen: store.open, initialFilter: "produced", local: { messagesOf: async () => deckPage(), revision: () => "" } }),
+      )
+      for (let i = 0; i < 10; i++) await flush()
+      expect(byLabel("本机写成的文件")).not.toBeNull()
+      host.querySelector(".ui-select")!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }))
+      await flush()
+      click([...document.querySelectorAll("[role='option']")].find((option) => text(option).includes("项目全部")))
+      for (let i = 0; i < 10; i++) await flush()
+      expect(text(host.querySelector(".ui-select"))).toContain("项目全部")
+      expect(byLabel("本机写成的文件")).toBeNull()
+      expect(text(host)).toContain("这个项目还没有产出文件")
+    } finally {
+      delete api.runArtifacts
       delete api.workspaceFile.digest
     }
   })

@@ -159,4 +159,16 @@ describe("localArtifactsRevision", () => {
     pages.ses_c = page(write("sub.md", 5))
     expect(localArtifactsRevision(DIR, "ses", (id) => pages[id] ?? [])).toBe("sub.md@5\na.md@1")
   })
+
+  test("#1922 R1 回执作废与回执内容都改变修订串:检查过的文件之后被 patch 改了,或结局 / 摘要不同,面板都要重读", () => {
+    const checked = documentPart(`${DIR}/memo.xlsx`, 13, "completed", `${DIR}/memo.xlsx`, "rendered")
+    const pages: Record<string, SessionMessageWithParts[]> = { ses: page(checked) }
+    const before = localArtifactsRevision(DIR, "ses", (id) => pages[id] ?? [])
+    pages.ses = page(checked, patchAdd([{ relativePath: "memo.xlsx", type: "update" }], 14))
+    expect(localArtifactsRevision(DIR, "ses", (id) => pages[id] ?? [])).not.toBe(before)
+    const pending = localArtifactsRevision(DIR, "ses", () => page(documentPart(`${DIR}/memo.xlsx`, 13, "completed", `${DIR}/memo.xlsx`, "pending")))
+    expect(pending).not.toBe(before)
+    // 与回执无关的条目照旧(写成的纯文本没有回执)。
+    expect(localArtifactsRevision(DIR, "ses", () => page(write("a.md", 1)))).toBe("a.md@1")
+  })
 })

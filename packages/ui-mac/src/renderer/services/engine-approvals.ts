@@ -250,3 +250,14 @@ export async function replyQuestion(api: EngineApi, question: QuestionRequest, a
 export async function rejectQuestion(api: EngineApi, question: Pick<QuestionRequest, "id" | "sessionID">) {
   await api.session.form.cancel({ sessionID: question.sessionID, formID: question.id })
 }
+
+// ── 通用表单的回复(§4.1) ────────────────────────────────────────────────────────────────────────
+/** 不归会话("global")的表单按目录找:带 `x-opencode-directory` 头,与连接器提问的回复同一写法。 */
+const formLocation = (sessionID: string, directory?: string) =>
+  sessionID === "global" && directory ? { headers: { "x-opencode-directory": encodeURIComponent(directory) } } : undefined
+export async function replyForm(api: EngineApi, request: { id: string; sessionID: string }, answer: Record<string, string | number | boolean | string[]>, directory?: string) {
+  await api.session.form.reply({ sessionID: request.sessionID, formID: request.id, answer }, formLocation(request.sessionID, directory))
+}
+export async function cancelForm(api: EngineApi, request: { id: string; sessionID: string }, directory?: string) {
+  await api.session.form.cancel({ sessionID: request.sessionID, formID: request.id }, formLocation(request.sessionID, directory))
+}

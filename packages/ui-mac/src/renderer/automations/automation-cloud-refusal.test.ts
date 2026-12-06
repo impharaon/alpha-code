@@ -906,7 +906,7 @@ describe("#1592 AC7:其余文字与批准稿文案对照表(自动化部分)一�
 
 test("R5 automation-history open records the task directory before closing the panel or navigating; loading history records nothing", async () => {
   // Existing task fixture; history uses the persisted AutomationRunRecord shape (shared/automation-types.ts).
-  const task = { ...cloudTask("history-open", "schedule-history"), history: [{ at: "2026-11-19T10:00:00.000Z", status: "ok" as const, sessionID: "ses_history" }] }
+  const task = { ...cloudTask("history-open", "schedule-history"), history: [{ at: "2026-11-19T10:00:00.000Z", status: "ok" as const, target: { kind: "local-session" as const, engine: "automation" as const, sessionID: "ses_history" } }] }
   const recorded: Array<{ server: string; directory: string }> = []
   let release!: () => void
   window.api.recordWorkspaceOpen = (input) => {
@@ -930,4 +930,142 @@ test("R5 automation-history open records the task directory before closing the p
   await flush()
   expect(document.body.contains(button)).toBe(false)
   expect(runtime.openedRuns).toEqual([{ serverKey: "http://127.0.0.1:65534", url: "http://127.0.0.1:65534", sessionID: "ses_history" }])
+})
+
+// ── DESIGN-v033-plugins-preview-office §4.9 ────────────────────────────────────────────────────────────
+
+const PLATFORM_COST = "本机任务消耗平台额度。"
+const costLines = () => [...document.querySelectorAll("[data-codepuppy-auto-cost]")].map((el) => [el.getAttribute("data-codepuppy-auto-cost"), (el.textContent ?? "").trim()])
+
+describe("#1965 额度说明按执行位置", () => {
+  test("列表顶部:只有本机任务 ⇒ 只有本机那句;只有云端任务 ⇒ 只有云端那句;两种都有 ⇒ 两句都在", async () => {
+    for (const [tasks, expected] of [
+      [[localTask("c-local")], [["local", PLATFORM_COST]]],
+      [[cloudTask("c-cloud", "sched_c")], [["cloud", "云端运行 单次运行有时长上限"]]],
+      [[localTask("c-both-l"), cloudTask("c-both-c", "sched_b")], [["local", PLATFORM_COST], ["cloud", "云端运行 单次运行有时长上限"]]],
+    ] as const) {
+      disposers.splice(0).reverse().forEach((dispose) => dispose())
+      document.body.replaceChildren()
+      runtime.installRootHost()
+      runtime.queueListedTasks([...tasks])
+      disposers.push(runtime.render(() => runtime.AutomationRefusalHarness(), query<HTMLElement>("#root")))
+      runtime.openPanel()
+      await flush()
+      expect(costLines()).toEqual(expected.map(([kind, line]) => [kind, line]))
+    }
+  })
+
+  test("任务表单:选本机 ⇒ 本机那句;选云端 ⇒ 没有本机那句(云端的说明在四行运行条件里);切回本机又出现", async () => {
+    await openCreateForm()
+    const formCost = () => [...document.querySelectorAll(".codepuppy-auto-form [data-codepuppy-auto-cost]")].map((el) => (el.textContent ?? "").trim())
+    expect(formCost()).toEqual([PLATFORM_COST])
+    click(buttonByText(zh["codepuppy.auto.execCloud"]))
+    await flush()
+    expect(formCost()).toEqual([])
+    expect(query(".codepuppy-auto-form").textContent).not.toContain(PLATFORM_COST)
+    click(buttonByText(zh["codepuppy.auto.execLocal"]))
+    await flush()
+    expect(formCost()).toEqual([PLATFORM_COST])
+  })
+})
+
+const LOCAL_RUN = { at: "2026-12-01T09:00:00.000Z", status: "ok" as const, target: { kind: "local-session" as const, engine: "automation" as const, sessionID: "ses_local_run" } }
+const CLOUD_RUN = { at: "2026-12-02T09:00:00.000Z", status: "ok" as const, target: { kind: "cloud-job" as const, jobId: "job_7" }, runDir: "/Users/tester/proj-a/.codepuppy/runs/job_7" }
+/** 旧记录:只有 sessionID,没有 target(不迁移、不推断 ⇒ 不可打开)。 */
+const LEGACY_RUN = { at: "2026-11-30T09:00:00.000Z", status: "ok" as const, sessionID: "job_old" } as never
+
+/** 打开一条带运行历史的任务的详情;返回各历史行。 */
+async function openHistory(history: unknown[]): Promise<HTMLElement[]> {
+  const task = { ...cloudTask("hist-1951", "sched_1951"), name: "每日调研", history: history as never }
+  runtime.queueListedTasks([task])
+  disposers.push(runtime.render(() => runtime.AutomationRefusalHarness(), query<HTMLElement>("#root")))
+  runtime.openPanel()
+  await flush()
+  click(query(".codepuppy-auto-row"))
+  await flush()
+  const rows = [...document.querySelectorAll<HTMLElement>(".codepuppy-auto-hist-row")]
+  expect(rows.length, "历史行没渲染出来").toBe(history.length)
+  return rows
+}
+
+const buttonsIn = (el: Element) => [...el.querySelectorAll("button")].map((b) => (b.textContent ?? "").trim())
+
+describe("#1951 运行记录按 target 给入口", () => {
+  test("本机会话 ⇒「打开会话」;云作业 ⇒「查看结果」(打开文件夹照旧);只有 sessionID 的旧记录两样都不给", async () => {
+    const [local, cloud, legacy] = await openHistory([LOCAL_RUN, CLOUD_RUN, LEGACY_RUN])
+    expect(buttonsIn(local!)).toContain("打开会话")
+    expect(buttonsIn(local!)).not.toContain("查看结果")
+    expect(buttonsIn(cloud!)).toContain("查看结果")
+    expect(buttonsIn(cloud!)).not.toContain("打开会话")
+    expect(buttonsIn(cloud!)).toContain(zh["codepuppy.auto.openRun"])
+    expect(buttonsIn(legacy!)).not.toContain("打开会话")
+    expect(buttonsIn(legacy!)).not.toContain("查看结果")
+  })
+
+  test("「查看结果」⇒ 侧栏:状态一行 + 交付清单;点「打开」交给窗口登记的产物打开方式(目录 = 任务项目,runId = 作业 id)", async () => {
+    runtime.queueCloudStatus({ schema_version: 1, job_id: "job_7", status: "completed", autonomy: "pipeline", progress: { phase: "done" }, artifact_ids: ["art_1"], error: null })
+    const report = { id: "art_1", name: "report.pdf", mime: "application/pdf", size: 12 }
+    runtime.queueCloudArtifacts({ schema_version: 1, job_id: "job_7", status: "completed", artifacts: [report], artifact_ids: ["art_1"], result: null })
+    const [, cloud] = await openHistory([LOCAL_RUN, CLOUD_RUN])
+    click([...cloud!.querySelectorAll("button")].find((b) => b.textContent?.trim() === "查看结果")!)
+    await flush()
+    await flush()
+    const sheet = query("[data-cloud-job-result='job_7']")
+    expect(sheet.textContent).toContain("每日调研")
+    expect(query("[data-cloud-job-result='job_7'] [data-cloud-job-status] .ui-status").getAttribute("data-status")).toBe("success")
+    expect(runtime.runListCalls()).toEqual([[runtime.DEFAULT_DIR, "job_7"]])
+    const item = query("[data-cloud-job-result='job_7'] [data-run-deliverable='art_1']")
+    expect(item.textContent).toContain("report.pdf")
+    click([...item.querySelectorAll("button")].find((b) => b.textContent?.trim() === "打开")!)
+    await flush()
+    expect(runtime.openedArtifacts).toEqual([{ directory: runtime.DEFAULT_DIR, target: { kind: "RunArtifact", runId: "job_7", artifactId: "art_1", cloudMeta: report } }])
+  })
+
+  test("云清单读不到 ⇒ 说读不到并给「重试」;重试再读一次,读到就列出来", async () => {
+    runtime.queueCloudStatus({ schema_version: 1, job_id: "job_7", status: "completed", autonomy: "pipeline", progress: { phase: "done" }, artifact_ids: ["art_1"], error: null })
+    const report = { id: "art_1", name: "report.pdf", mime: "application/pdf", size: 12 }
+    runtime.queueCloudArtifacts({ error: "network" }, { schema_version: 1, job_id: "job_7", status: "completed", artifacts: [report], artifact_ids: ["art_1"], result: null })
+    const [cloud] = await openHistory([CLOUD_RUN])
+    click([...cloud!.querySelectorAll("button")].find((b) => b.textContent?.trim() === "查看结果")!)
+    await flush()
+    await flush()
+    const sheet = () => query("[data-cloud-job-result='job_7']")
+    expect(sheet().querySelector("[data-run-deliverable]")).toBeNull()
+    const retry = [...sheet().querySelectorAll("button")].find((b) => b.textContent?.trim() === "重试")
+    expect(retry, "云清单失败时应给重试").toBeDefined()
+    click(retry!)
+    await flush()
+    await flush()
+    expect(runtime.cloudArtifactCalls()).toEqual(["job_7", "job_7"])
+    expect(sheet().querySelector("[data-run-deliverable='art_1']")?.textContent).toContain("report.pdf")
+  })
+
+  test("一件已下到本机、另一件还在云端 ⇒ 本机那件照列、云清单照拉:读不到时给重试,重试读到就把还在云端的那件也列出来", async () => {
+    runtime.queueCloudStatus({ schema_version: 1, job_id: "job_7", status: "completed", autonomy: "pipeline", progress: { phase: "done" }, artifact_ids: ["art_a", "art_b"], error: null })
+    const local = {
+      descriptor: { schemaVersion: 1, id: "art_a", source: "cloud", name: "a.pdf", size: 12, trust: "sandboxed", role: "primary", contentRef: { kind: "http-stream", url: "/v1/cloud/artifacts/art_a/content", auth: "bearer" }, verification: { status: "unverified" }, provenance: { producer: "pipeline", jobId: "job_7" } },
+      local: { savedPath: "artifacts/a.pdf", downloadedAt: "2026-12-02T09:01:00.000Z", bytesOnDisk: 12, state: "verified", warnings: [] },
+    }
+    runtime.queueRunList({ ok: true, entries: [local], legacyFiles: [] })
+    const a = { id: "art_a", name: "a.pdf", mime: "application/pdf", size: 12 }
+    const b = { id: "art_b", name: "b.pdf", mime: "application/pdf", size: 20 }
+    runtime.queueCloudArtifacts({ error: "network" }, { schema_version: 1, job_id: "job_7", status: "completed", artifacts: [a, b], artifact_ids: ["art_a", "art_b"], result: null })
+    const [cloud] = await openHistory([CLOUD_RUN])
+    click([...cloud!.querySelectorAll("button")].find((b) => b.textContent?.trim() === "查看结果")!)
+    await flush()
+    await flush()
+    const sheet = () => query("[data-cloud-job-result='job_7']")
+    expect(sheet().querySelector("[data-run-deliverable='art_a']")?.textContent).toContain("a.pdf")
+    expect(sheet().querySelector("[data-run-deliverable='art_b']")).toBeNull()
+    const retry = [...sheet().querySelectorAll("button")].find((b) => b.textContent?.trim() === "重试")
+    expect(retry, "本机已有一件时,云清单读不到也要给重试").toBeDefined()
+    click(retry!)
+    await flush()
+    await flush()
+    expect(runtime.cloudArtifactCalls()).toEqual(["job_7", "job_7"])
+    expect(sheet().querySelector("[data-run-deliverable='art_a']")?.textContent).toContain("已校验")
+    const remaining = sheet().querySelector("[data-run-deliverable='art_b']")
+    expect(remaining?.textContent).toContain("b.pdf")
+    expect(remaining?.textContent).toContain("在云端")
+  })
 })

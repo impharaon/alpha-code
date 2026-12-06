@@ -151,6 +151,13 @@ Object.defineProperty(window, "api", {
       nativeSources: async (projectDir?: string) => (nativeMain ? { ok: true as const, rows: await nativeMain.rows(projectDir) } : { ok: true as const, rows: [] }),
       setNativeSourceState: async (intent: unknown) => (nativeMain ? nativeMain.setState(intent) : { ok: false as const, reason: "no native main" }),
       packageAuthorization: async (packageId: string) => ({ ok: true, packageId, items: packageAuthorizationItems }),
+      // §4.5 / R8:管理页的能力视图读包账本;本夹具的「账本」就是 installedPackages(组件名 = 账本 hostName)。
+      installedCapabilities: async (packageId: string) => {
+        const pack = installedPackages.find((entry) => entry.packageId === packageId)
+        return pack ? { packageId, scope: "global" as const, presentation: { displayName: pack.displayName ?? pack.rootComponentName, version: pack.version ?? "" },
+          components: pack.components.flatMap((component) => component.kind === "bundle" ? [] : [{ componentId: component.componentId, kind: component.kind, name: component.name }]), cloudEntries: [], secretNeeds: [] } : null
+      },
+      packageDetail: async (catalogId: string) => (remoteCatalog as { catalog?: { packages?: CatalogPackageViewV1[] } } | undefined)?.catalog?.packages?.find((view) => view.catalogId === catalogId) ?? null,
       installPackage: async (id: string) => { calls.installPackage.push(id); return { ok: true } },
       setPackageState: async (intent: { packageId: string; state: "enabled" | "disabled" }) => {
         calls.packageState.push(intent)
@@ -591,7 +598,8 @@ test("AC6 需要令牌的扩展包仍可直接添加,安装与令牌填写分开
   const row = q("[data-package-card='package:github-official']")!
   expect(q(".codepuppy-ext-kit-desc", row)?.textContent).toBe(sample.description ?? "")
   expect(qa("button", row).map((button) => [button.hasAttribute("data-iact"), button.getAttribute("aria-label")?.startsWith("安装")])).toEqual([[true, true]])
-  expect(row.textContent).not.toContain("GITHUB_PERSONAL_ACCESS_TOKEN")
+  // §4.5(`#1949`):卡片在说明下方列出前提,每项一个徽标。
+  expect(qa("[data-prerequisite-badge]", row).map((badge) => badge.textContent)).toEqual(["GITHUB_PERSONAL_ACCESS_TOKEN · 必需"])
   expect(document.body.textContent).not.toContain("需要先处理")
   expect(document.body.textContent).not.toContain("处理前置条件")
   // 「设置」= 原来的「处理前置条件」那一趟:同一条安装意图出站(随后由 main 的 authorize 臂打开填令牌的确认屏)。
@@ -809,6 +817,7 @@ async function realInstalledPackage(index: number, state: "enabled" | "disabled"
   receipts = installedPackages[0]!.components.map((component) => receipt(component.componentId, component.name, component.kind))
   return entry
 }
+const componentNames = (kind: string) => qa(`[data-package-detail] [data-package-component-group="${kind}"] [data-package-component-name]`).map((node) => node.textContent)
 async function managePackage(packageId: string) {
   await waitFor(() => expect(q(`[data-installed-package="${packageId}"]`)).toBeInstanceOf(HTMLElement))
   click(q(`[data-installed-package="${packageId}"] [data-more]`))
@@ -988,7 +997,9 @@ test("package management uses the existing permission editor and removes once wi
   const entry = await realInstalledPackage(1)
   mount()
   await managePackage(entry.id)
-  expect(q('[data-package-detail]')?.textContent).toContain("2 个技能 · 1 个连接器")
+  // `#1724`:按类型列出名字,不是计数。
+  await waitFor(() => expect(componentNames("skill")).toEqual(entry.entries.filter((component) => component.kind === "skill").map((component) => component.sourceName)))
+  expect(componentNames("mcp")).toEqual(entry.entries.filter((component) => component.kind === "mcp").map((component) => component.sourceName))
   const permissionButton = qa('.codepuppy-ext-kv-sec button').find((button) => button.textContent === "更改")!
   click(permissionButton)
   expect(q('[data-tools-live]')).toBeInstanceOf(HTMLElement)
@@ -1086,7 +1097,8 @@ test("openPackageManagement opens the requested installed identity from another 
   expect(q('[data-package-detail="package:supabase"]')).toBeNull()
   openPackageManagement(supabase.packageId)
   await waitFor(() => expect(q('[data-package-detail]')?.getAttribute("data-package-detail")).toBe(supabase.packageId))
-  expect(q('[data-package-detail]')?.textContent).toContain("2 个技能 · 1 个连接器")
+  await waitFor(() => expect(componentNames("skill")).toEqual(supabase.components.filter((component) => component.kind === "skill").map((component) => component.name)))
+  expect(componentNames("mcp")).toEqual(supabase.components.filter((component) => component.kind === "mcp").map((component) => component.name))
   expect(calls.installPackage).toEqual([])
   expect(calls.packageState).toEqual([])
   openPackageManagement("package:removed")
@@ -1383,6 +1395,44 @@ test("I-07 a catalog package that is behind updates through the catalog install,
     click(q('[data-package-upgrade="package:behind"]')!)
     await waitFor(() => expect(calls.installPackage).toEqual(["package:behind"]))
   } finally { Object.assign(window.api.ext, { checkPackageUpdates: previous }) }
+})
+
+// DESIGN-v033-plugins-preview-office §4.7:目录里已经没有这个包,检查结果说「目录里已下架」,不说「已是最新」。
+test("I-07 a package the catalog no longer lists is reported as delisted, not as up to date", async () => {
+  reset()
+  await realInstalledPackage(0)
+  const original = installedPackages[0]!
+  installedPackages = [{ ...original, packageId: "package:delisted", source: { kind: "catalog" } }]
+  const previous = window.api.ext.checkPackageUpdates
+  Object.assign(window.api.ext, { checkPackageUpdates: async () => [{ packageId: "package:delisted", status: "unknown", reason: "not-listed" }] })
+  try {
+    mount()
+    mountToasts()
+    await waitFor(() => expect(q('[data-installed-package="package:delisted"]')).toBeTruthy())
+    click(q("[data-check-updates]")!)
+    await waitFor(() => expect(document.body.textContent).toContain("目录里已下架"))
+    expect(document.body.textContent).not.toContain("已是最新")
+    expect(q('[data-package-upgrade="package:delisted"]')).toBeNull()
+  } finally { Object.assign(window.api.ext, { checkPackageUpdates: previous }) }
+})
+
+// §4.7:目录渠道装的包,来源一栏仍是目录;它在目录之外的上游来源另起一行,只用于展示。
+test("an installed catalog package shows its upstream origin on its own row; a package without one shows no such row", async () => {
+  reset()
+  await realInstalledPackage(0)
+  const original = installedPackages[0]!
+  installedPackages = [
+    { ...original, packageId: "package:upstream", source: { kind: "catalog" }, upstreamOrigin: { kind: "marketplace", ecosystem: "claude", repository: "anthropics/claude-plugins-official", commit: "b5b01ac4", path: "external_plugins/github", entryName: "github" } },
+    { ...original, packageId: "package:plain", source: { kind: "catalog" } },
+  ]
+  mount()
+  await waitFor(() => expect(qa("[data-installed-package]")).toHaveLength(2))
+  openPackageManagement("package:upstream")
+  await waitFor(() => expect(q('[data-package-detail]')?.getAttribute("data-package-detail")).toBe("package:upstream"))
+  await waitFor(() => expect(q("[data-package-upstream]")?.textContent).toContain("anthropics/claude-plugins-official · b5b01ac4 · external_plugins/github"))
+  openPackageManagement("package:plain")
+  await waitFor(() => expect(q('[data-package-detail]')?.getAttribute("data-package-detail")).toBe("package:plain"))
+  expect(q("[data-package-upstream]")).toBeNull()
 })
 
 // ── D6 片 6b(活稿 #hub-native):本机文件条目行 ───────────────────────────────────────────────────────────────────────

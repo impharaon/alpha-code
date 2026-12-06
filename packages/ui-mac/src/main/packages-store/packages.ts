@@ -8,7 +8,7 @@ import { isExtensionName } from "../../shared/extension-name"
 import { officialConnectorName } from "../official-connector-names"
 import { prepareOfficialConnector, readOfficialConnectorSecret } from "../official-connector-resources"
 import {
-  readInstallMetadata,
+  mergeInstallMetadata, readInstallMetadata,
   validPackageInstallMetadata,
   type PackageInstallMetadata,
 } from "../../shared/package-install-metadata"
@@ -183,7 +183,8 @@ export function installPackage(store: PackagesStore, userDataPath: string, input
         secrets,
         names,
         hostCode,
-        metadata: input.installMetadata ?? readInstallMetadata(current?.install_metadata_json),
+        // DESIGN-v033-plugins-preview-office §4.7 / R10: merged key by key (upgrades come through here too).
+        metadata: mergeInstallMetadata(readInstallMetadata(current?.install_metadata_json), input.installMetadata),
       }
     },
     (db, prepared) => {
@@ -346,7 +347,7 @@ export function isPackageReadyToEnable(
   )
 }
 
-export type PackageUpgrade = Pick<PackageInstall, "manifest" | "scope" | "readFile" | "secrets" | "grants" | "preinstalled"> & {
+export type PackageUpgrade = Pick<PackageInstall, "manifest" | "scope" | "readFile" | "secrets" | "grants" | "preinstalled" | "installMetadata"> & {
   /** Commit only over an installed version this one is strictly newer than; otherwise a clean no-op (`skipped: "not-newer"`). */
   requireNewerVersion?: boolean
 }

@@ -12,7 +12,8 @@ test("先订阅再拉取；读取期间的失效重拉，销毁后的旧结果�
     setTier: async () => ({ ok: true, value: { revision: 1 } }), decide: async () => ({ ok: false, code: "not-found" }),
     settings: async () => ({ ok: true, value: { available: false } }), revoke: async () => ({ ok: false, code: "unavailable" }),
   }
-  const feed = createNetworkEgressFeed(api, { generation: 1, sessionID: "ses_a", directory: "/project" })
+  const session = { generation: 1, sessionID: "ses_a", directory: "/project" }
+  const feed = createNetworkEgressFeed(api, { kind: "session", session, tree: [session] })
   listener!({ revision: 1, kind: "approvals" })
   pending.shift()!({ ok: true, value: [] })
   await Promise.resolve()

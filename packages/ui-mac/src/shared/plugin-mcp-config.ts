@@ -80,8 +80,9 @@ type PluginProcessSource = {
   /** The rendered entry's source name selects its first-party cache root. */
   sourceName?: string
   /**
-   * The package provider that selects app-owned path slots, when the description is a runtime-snapshot projection without one.
-   * Main's activation path passes it here so the Claude plugin environment of user-created connectors (also `bundled`) stays.
+   * The package provider that selects app-owned path slots and the Claude plugin environment, when the description is a
+   * runtime-snapshot projection without one (main's activation path passes it here). A `bundled` package gets no plugin
+   * environment, so a first-party connector's environment equals its declaration (#1775).
    */
   provider?: import("@codepuppy/kernel").PluginPackageV2["provider"]
   /** This generation's document for the caller's engine purpose (main); the sidecar's published one when absent. */
@@ -132,7 +133,8 @@ export function pluginProcessConfig(input: PluginProcessSource) {
       const name = pluginOptionEnvironmentName(key)
       names.set(name, [...(names.get(name) ?? []), key])
     }
-    const environment: Record<string, string> = "provider" in input.description && input.description.provider === "bundled" ? {} : { CLAUDE_PLUGIN_ROOT: input.pluginRoot, CLAUDE_PLUGIN_DATA: pluginDataDirectory(input.settings.dataHome, input.settings.packageId) }
+    // #1775 / DESIGN-v033-plugins-preview-office §4.8:「是否随包」与 app 路径槽(上面 bindings)用同一个表达式。
+    const environment: Record<string, string> = (input.provider ?? input.description.provider) === "bundled" ? {} : { CLAUDE_PLUGIN_ROOT: input.pluginRoot, CLAUDE_PLUGIN_DATA: pluginDataDirectory(input.settings.dataHome, input.settings.packageId) }
     if (input.skillDir) environment.CLAUDE_SKILL_DIR = input.skillDir
     for (const [name, keys] of names) {
       if (keys.length !== 1) continue

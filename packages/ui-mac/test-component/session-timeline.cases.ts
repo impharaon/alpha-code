@@ -2299,6 +2299,12 @@ describe("REQ-125 C6 折叠组/错误/重试/媒体/产物行", () => {
     await flush()
     expect(turnText()).toContain(zhDict["codepuppy.net.dns"].replace("{{host}}", zhDict["codepuppy.net.hostFallback"]))
     expect(turnText()).toContain("解析不了")
+    // DESIGN-v033-plugins-preview-office §4.3:引擎带回了主机名 ⇒ 回合卡与工具卡一样说出它。
+    runtime.setTimelineRows(errorRowFor(raw, undefined, { codepuppyNetLayer: "dns", codepuppyNetHost: "api.deepseek.com" }))
+    await flush()
+    expect(turnText()).toContain(zhDict["codepuppy.net.dns"].replace("{{host}}", "api.deepseek.com"))
+    runtime.setTimelineRows(errorRowFor(raw, undefined, { codepuppyNetLayer: "dns", codepuppyNetCode: "503" }))
+    await flush()
     // 0.2.4 owner「总是有这些报错」:说出了层的卡,错误名与引擎原文只进「开发者详情」(#1588 同一折叠),卡面不露 `APIError`。
     const card = () => host.querySelector("[data-codepuppy-timeline-row='turn-error']")!
     const faceText = () => {
@@ -4774,10 +4780,14 @@ describe("#1588 AC3 回合错误卡:五类按错误名与状态码认,标题与�
       expect(visibleText(host)).not.toContain("会员额度已用完")
       expect(visibleText(host)).not.toContain("将于")
       expect(visibleText(host)).not.toContain("充值")
-      // 线路停收充值没用,出路只有换模型(额度用完那张卡没有这个按钮,见下面 allowance 用例)。
-      expect(buttons(host).map((button) => button.textContent)).toEqual(["换模型"])
+      // 线路停收充值没用:换模型,或等停收恢复后重试(重试走回合卡既有的继续入口;DESIGN-v033 §4.3 / R6)。
+      expect(buttons(host).map((button) => button.textContent)).toEqual(["换模型", "重试"])
       buttons(host)[0]!.click()
       expect(runtime.getIntentLog().turnErrorExits).toEqual(["chooseModel"])
+      const continued = runtime.getIntentLog().continueTurn
+      buttons(host)[1]!.click()
+      await flush()
+      expect(runtime.getIntentLog().continueTurn).toBe(continued + 1)
       const details = card(host).querySelector<HTMLDetailsElement>("details[data-codepuppy-dev-details]")!
       expect(details.querySelector("summary")!.textContent).toBe("开发者详情")
       expect(visibleText(host)).not.toContain("APIError")

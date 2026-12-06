@@ -4,6 +4,7 @@ import type { InstallOutcomeV1 } from "../../shared/plugin-install"
 import { t } from "../i18n"
 import { iconForRow, PackageLogo } from "./ext-presentation"
 import { pluginSourceLabelKey, pluginInstallFailureDetail, pluginInstallFailureKey, pluginSourceFailureKey } from "./ext-package-presentation"
+import { Button } from "../design-system"
 
 export type SourceInstallResult = { ok: true; packageId: string; displayName: string } | (Extract<InstallOutcomeV1, { ok: false }> & { message?: string }) | undefined
 
@@ -27,13 +28,15 @@ export function PluginSourceResults(props: {
   const [progress, setProgress] = createSignal<SourceSearchResultV1>()
   let revision = 0
   onCleanup(() => { revision++ })
-  const [result] = createResource(query, async value => {
+  const [result, { refetch }] = createResource(query, async value => {
     const current = ++revision
     setProgress(undefined)
     return props.search(value, partial => {
       if (current === revision && partial.query === props.query) setProgress(partial)
     })
   })
+  // §4.6(`#1950`):整体失败与单个来源失败都可以重试 —— 重跑同一个查询。
+  const retry = () => void refetch()
   const current = () => !result.error && result()?.query === props.query && !result.loading ? result() : progress()?.query === props.query ? progress() : undefined
   const candidates = createMemo(() => {
     const all = current()?.candidates ?? []
@@ -48,12 +51,16 @@ export function PluginSourceResults(props: {
         <p class="codepuppy-ext-dnote">{t("codepuppy.timeline.hub.searching", { name: props.query })}</p>
       </Show>
       <Show when={result.error}>
-        <p class="codepuppy-ext-import-err">{t("codepuppy.ext.sourceSearchFailed")}</p>
+        <p class="codepuppy-ext-import-err">
+          {t("codepuppy.ext.sourceSearchFailed")}
+          <Button size="xs" variant="ghost" data-source-retry="" onClick={retry}>{t("codepuppy.ext.retry")}</Button>
+        </p>
       </Show>
       <For each={current()?.sources.filter((source) => source.status === "failed")}>
         {(source) => (
           <p class="codepuppy-ext-import-err">
             {t(pluginSourceLabelKey(source.source))}：{source.status === "failed" ? t(pluginSourceFailureKey(source.reason)) : ""}
+            <Button size="xs" variant="ghost" data-source-retry="" disabled={result.loading} onClick={retry}>{t("codepuppy.ext.retry")}</Button>
           </p>
         )}
       </For>

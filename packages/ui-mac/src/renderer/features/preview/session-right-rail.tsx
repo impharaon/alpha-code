@@ -11,7 +11,8 @@ import "./preview.css"
 
 export type SessionRightRailProps = {
   store: PreviewStore
-  review: () => JSX.Element
+  /** 审查页签正文;缺席 = 没有审查页签(首页右栏,DESIGN-v033-plugins-preview-office §4.11)。 */
+  review?: () => JSX.Element
   terminal: () => JSX.Element
   files: Omit<FilesPanelProps, "onOpen">
   /** 审查页签角标:本会话改动的文件数(0 / 缺省不显示)。 */
@@ -28,16 +29,21 @@ export function SessionRightRail(props: SessionRightRailProps) {
   // 页签对象只建一次,角标 / 运行点 / 预览标题用 getter 反应式读取:<For> 按对象身份复用页签正文,
   // 若每次角标或运行状态变化都重建对象,终端正文会被卸载重挂(终端面板一挂载就登记运行发布者,
   // 发布者变化又改运行点 —— 同步死循环)。
+  const review = props.review
   const resident: TabItem<RailTab>[] = [
-    {
-      value: "review",
-      label: "审查",
-      icon: "git-compare",
-      get count() {
-        return props.reviewCount?.() || undefined
-      },
-      content: () => props.review(),
-    },
+    ...(review
+      ? [
+          {
+            value: "review" as const,
+            label: "审查",
+            icon: "git-compare" as const,
+            get count() {
+              return props.reviewCount?.() || undefined
+            },
+            content: () => review(),
+          },
+        ]
+      : []),
     { value: "files", label: "文件", icon: "folder", content: () => <FilesPanel {...props.files} onOpen={props.store.open} /> },
     {
       value: "terminal",

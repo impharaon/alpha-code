@@ -200,8 +200,9 @@ export type ArtifactsScope = "session" | "project"
 /** run 归谁:本次对话(含其后代会话)/ 另一个对话 / 来源未记录(或查不到 —— 不猜)。 */
 export type RunOwner = "this" | "other" | "none"
 
-/** 沿 parentID 上溯的深度上限(方案 §2.5)。 */
-export const SCOPE_ANCESTRY_MAX_DEPTH = 16
+/** 沿 parentID 上溯的深度上限(方案 §2.5);唯一定义在 stores/session-tree.ts。 */
+export { SCOPE_ANCESTRY_MAX_DEPTH } from "../../../stores/session-tree"
+import { SCOPE_ANCESTRY_MAX_DEPTH } from "../../../stores/session-tree"
 
 /**
  * 归属判定(AC4):run 记录的归属会话就是当前会话 ⇒ 属于;否则经 `parentOf`(生产 = v1 `session.get` 的

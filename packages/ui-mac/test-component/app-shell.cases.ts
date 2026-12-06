@@ -619,11 +619,15 @@ describe("单一顶栏与顶栏右侧", () => {
             get children() {
               return shell.AppShell({
                 projects,
-                server: () => undefined,
+                // #1951:来源会话不在左栏清单里时,先问用户在浏览的那台引擎有没有它 —— 有才按它打开。
+                server: (() => ({ client: { session: { get: async (id: string) => ({ id, directory: "/archived/app" }) } } })) as never,
                 directory: () => "/tmp/workspace",
                 activeSessionId: () => "ses_idle",
                 chat: () => workspace.SessionWorkspaceHarness(),
                 onOpenSession: (session) => opened.push({ id: session.id, directory: session.directory }),
+                onOpenAutomationSession: async () => {
+                  throw new Error("主引擎有这个会话时不该去问自动化引擎")
+                },
                 onNewChat: () => {
                   throw new Error("有来源会话时不该开新对话")
                 },
@@ -673,6 +677,92 @@ describe("单一顶栏与顶栏右侧", () => {
     expect(opened).toEqual([{ id: "s_archived", directory: "/archived/app" }])
     expect(shell.shellMode()).toBe("chat")
     problems.forgetProblem("p1")
+  })
+})
+
+// DESIGN-v033-plugins-preview-office §4.9(`#1951`):活动条目的来源只有目录与会话 id,没有服务器。不在左栏清单里的会话:
+// 用户在浏览的引擎有它 ⇒ 按它打开(上一组);没有、而后台自动化引擎有 ⇒ 经自动化会话的打开方式;两边都没有 ⇒ 在来源目录开新对话。
+describe("活动胶囊「回到对话」按会话所在的引擎打开(#1951)", () => {
+  async function mountOrigin(input: { primaryHas: boolean; automationHas: boolean }) {
+    const item = { id: "a2", kind: "cloud-job", title: "整理周报", status: "running", origin: { directory: "/repo/app", sessionID: "ses_auto" }, cancellable: false, startedAt: Date.now(), updatedAt: Date.now() }
+    const permissive = (name: string): unknown =>
+      new Proxy(function () {}, {
+        get: (_target, prop) => (prop === "then" ? undefined : permissive(String(prop))),
+        apply: () => (/^(subscribe|on[A-Z])/.test(name) ? () => {} : Promise.resolve(undefined)),
+      })
+    const stub = (explicit: Record<string, unknown>): unknown =>
+      new Proxy(explicit, {
+        get: (target, prop) => {
+          const value = target[String(prop)]
+          if (value === undefined) return prop === "then" ? undefined : permissive(String(prop))
+          return value && typeof value === "object" && !Array.isArray(value) ? stub(value as Record<string, unknown>) : value
+        },
+      })
+    ;(window as unknown as { api: unknown }).api = stub({
+      auth: { subscribe: () => () => {}, getState: async () => ({ status: "logged-out", mode: "byok" }) },
+      settings: { read: async () => ({ ok: true, value: CODEPUPPY_SETTINGS_DEFAULTS, revision: "0" }) },
+      ext: { listInstalls: async () => ({ global: [], project: [] }) },
+      activity: { snapshot: async () => ({ revision: 1, items: [item] }), onUpdate: () => () => {}, cancel: async () => ({ ok: true }) },
+    })
+    const { MemoryRouter, Route } = await import("@solidjs/router")
+    const { CommandProvider } = await import("../src/renderer/stores/commands")
+    const { ThemeProvider } = await import("../src/renderer/stores/theme")
+    const shell = await import("../src/renderer/shell/index")
+    const calls = { opened: [] as string[], automation: [] as string[], newChat: [] as Array<string | undefined>, primaryAsked: [] as string[] }
+    shell.setShellMode("settings")
+    const projects = { store: { projects: [], ready: true, error: false }, reload: async () => {} } as never
+    const server = () => ({
+      client: {
+        session: {
+          get: async (id: string) => {
+            calls.primaryAsked.push(id)
+            if (!input.primaryHas) throw new Error("not found")
+            return { id, directory: "/repo/app" }
+          },
+        },
+      },
+    })
+    const view = () =>
+      CommandProvider({
+        mac: true,
+        get children() {
+          return ThemeProvider({
+            defaultThemeId: "codepuppy",
+            get children() {
+              return shell.AppShell({
+                projects,
+                server: server as never,
+                directory: () => "/tmp/workspace",
+                activeSessionId: () => undefined,
+                chat: () => null as never,
+                onOpenSession: (session) => void calls.opened.push(session.id),
+                onOpenAutomationSession: async (sessionID: string) => (calls.automation.push(sessionID), input.automationHas),
+                onNewChat: (directory) => void calls.newChat.push(directory),
+                onOpenProject: () => {},
+                railApi: { login() {}, logout() {}, openLink() {}, checkUpdates() {}, installUpdate() {}, subscribeUpdater: () => () => {} },
+              })
+            },
+          })
+        },
+      })
+    mount(() => MemoryRouter({ get children() { return Route({ path: "*", component: view }) } }))
+    await flush(10)
+    click(host.querySelector(".tb-right .cp-activity__trigger"))
+    await flush(10)
+    click(document.querySelector('[aria-label="回到对话"]'))
+    await flush(10)
+    return { calls, mode: () => shell.shellMode() }
+  }
+
+  test("主引擎没有、后台自动化引擎有 ⇒ 经自动化会话的打开方式打开,不拼到主引擎地址上,也不开新对话", async () => {
+    const { calls, mode } = await mountOrigin({ primaryHas: false, automationHas: true })
+    expect(calls).toEqual({ opened: [], automation: ["ses_auto"], newChat: [], primaryAsked: ["ses_auto"] })
+    expect(mode()).toBe("chat")
+  })
+
+  test("两边都没有 ⇒ 在来源目录开新对话", async () => {
+    const { calls } = await mountOrigin({ primaryHas: false, automationHas: false })
+    expect(calls).toEqual({ opened: [], automation: ["ses_auto"], newChat: ["/repo/app"], primaryAsked: ["ses_auto"] })
   })
 })
 
@@ -802,7 +892,7 @@ describe("引擎连接门", () => {
   type Phase = "cold-booting" | "unreachable" | "ready" | "reconnecting"
   function gateEngine() {
     const [connection, setConnection] = createSignal({ phase: "cold-booting" as Phase, since: 0, quietProbeFailures: 0, everReady: false })
-    const calls = { checks: 0, switched: [] as string[] }
+    const calls = { checks: 0, switched: [] as string[], chosen: [] as string[] }
     const engine = {
       connection: () => connection(),
       healthy: () => connection().phase === "ready",
@@ -815,6 +905,7 @@ describe("引擎连接门", () => {
       key: "sidecar",
       current: { type: "sidecar", variant: "base", http: { url: "http://127.0.0.1:4096" }, displayName: "本机" },
       setActive: (key: string) => void calls.switched.push(key),
+      choose: (key: string) => void calls.chosen.push(key),
     }
     const set = (phase: Phase, everReady: boolean) => setConnection({ phase, since: 0, quietProbeFailures: phase === "ready" ? 0 : 2, everReady })
     return { engine: engine as never, set, calls }
@@ -844,6 +935,11 @@ describe("引擎连接门", () => {
     expect([...host.querySelectorAll("button")].map((button) => text(button))).toEqual(["重试", "重启本地引擎", "换到 工作站"])
     expect(host.querySelector("[data-test-workbench]")).toBeNull()
     expect(built).toBe(0)
+    // #1951:「换到 …」是用户明确选服务器 ⇒ 同时改用户在浏览的服务器(choose),不只是活动服务器。
+    click([...host.querySelectorAll("button")].find((button) => text(button) === "换到 工作站"))
+    await flush()
+    expect(gate.calls.chosen).toHaveLength(1)
+    expect(gate.calls.switched).toEqual([])
   })
 
   test("首次就绪之后重连期间工作台不卸载:同一个节点留着,上方横幅给重试;回到就绪横幅消失", async () => {

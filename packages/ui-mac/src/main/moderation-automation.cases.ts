@@ -165,6 +165,20 @@ test("反向:未命中的定时任务照常建会话、照常发 prompt", async 
   expect(getAutomation("clean-1")?.lastRun?.status).toBe("ok")
 })
 
+// DESIGN-v033-plugins-preview-office §4.9(`#1951`):本机运行记录用 `target` 指向可打开的那段会话,不再写会话字段。
+// 运行行据 `target.kind` 决定给「打开会话」还是「查看结果」;旧记录没有 `target` 就不可打开(不迁移、不推断)。
+test("#1951 本机运行的记录写 target(local-session、自动化引擎、刚建的会话),不再写 sessionID / enginePurpose", async () => {
+  await armKeywords("赌博")
+  engine.created.length = 0
+  expect(saveAutomation(makeTask("target-1", "每天把测试跑一遍并写个小结")).ok).toBe(true)
+  expect(await runAutomationNow("target-1")).toEqual({ ok: true })
+  const record = getAutomation("target-1")?.lastRun
+  expect(record?.target).toEqual({ kind: "local-session", engine: "automation", sessionID: `sess-${engine.created.length}` })
+  expect(record && "sessionID" in record).toBe(false)
+  expect(record && "enginePurpose" in record).toBe(false)
+  expect(getAutomation("target-1")?.history?.[0]).toEqual(record)
+})
+
 test("词表读不到时不拦 —— 定时任务照跑(没做过的检查不摆出一个做过的样子)", async () => {
   resetModerationKeywordsForTests()
   engine.created.length = 0

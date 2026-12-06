@@ -47,6 +47,8 @@ export function PermissionDialog(props: {
   saveToolPolicy: ToolPolicyApi["setRecord"]
   /** 当前是否已登录:身份轴的「启用」存进登录账户的分区,未登录时存进匿名分区,范围行据此写。 */
   signedIn: () => boolean
+  /** 请求来自子会话时的来源(「子会话 · 标题」);本会话发起的为缺省。 */
+  source?: string
 }) {
   const facts = permissionRequestFacts(props.request)
   const approval = permissionApprovalOf(props.request)
@@ -184,6 +186,7 @@ export function PermissionDialog(props: {
   return (
     <PermissionPanel
       title={t("codepuppy.permission.title")}
+      source={props.source}
       risk={risk.level}
       description={risk.reason ? t(risk.reason) : undefined}
       busy={!!state.busy}
@@ -344,6 +347,8 @@ type PanelAnchor = { bottom: number; left: number; width: number }
  */
 function PermissionPanel(props: {
   title: string
+  /** 来源(子会话),跟在标题后面,读屏随标题一起念出。 */
+  source?: string
   /** 风险档位标签,放在标题行里标题之后(不随正文滚动);读屏随标题一起念出。 */
   risk?: RiskTagLevel
   description?: JSX.Element
@@ -442,6 +447,7 @@ function PermissionPanel(props: {
             </span>
             <div id={titleId} class="a-permission-panel-title">
               {props.title}
+              <Show when={props.source}>{(source) => <span class="faint"> · {source()}</span>}</Show>
             </div>
             <Show when={props.risk}>{(level) => <RiskTag id={riskId} level={level()} />}</Show>
           </header>

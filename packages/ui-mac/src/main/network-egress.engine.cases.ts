@@ -34,7 +34,17 @@ import { egressGrantTruthPath } from "./egress-grant-truth"
 import { environmentFromMutableRoot } from "./codepuppy-environment"
 import { engineClient } from "./engine-client"
 import type { NetworkOutbound, EgressApproval, SessionRef } from "../shared/network-egress-wire"
-import { NETWORK_EGRESS_NOTE } from "../../../ext/src/context-injection"
+import { networkEgressNote } from "../../../ext/src/context-injection"
+
+// `#1757`:给模型的保护说明按态与原因分五句;「没有保护说明」= 五句一句都不在。
+const EGRESS_NOTES = [
+  networkEgressNote("waiting"),
+  networkEgressNote("denied", "user-denied"),
+  networkEgressNote("denied", "non-public"),
+  networkEgressNote("timed-out"),
+  networkEgressNote("unavailable"),
+]
+const hasEgressNote = (text: string) => EGRESS_NOTES.some((note) => text.includes(note))
 
 if (process.platform !== "darwin") {
   test.skip("requires the macOS network fence", () => {})
@@ -127,14 +137,14 @@ async function begin(sessionID: string, name: string, args: Record<string, unkno
 }
 async function card(sessionID: string, host: string) {
   return until(async () => {
-    const result = await service.api.listApprovals({ session: ref(sessionID) })
+    const result = await service.api.listApprovals({ viewer: { kind: "session", session: ref(sessionID), tree: [ref(sessionID)] } })
     return result.ok ? result.value.find((item) => item.destination.host === host && item.state === "pending") : undefined
   }, `missing CONNECT approval for ${host}`)
 }
 function mount(sessionID: string) {
   const host = document.createElement("div")
   document.body.append(host)
-  disposers.push(runtime.render(() => runtime.createComponent(runtime.NetworkEgressCards, { session: ref(sessionID), api: service.api }), host))
+  disposers.push(runtime.render(() => runtime.createComponent(runtime.NetworkEgressCards, { viewer: { kind: "session", session: ref(sessionID), tree: [ref(sessionID)] }, api: service.api }), host))
   return host
 }
 /** A card area that can leave again, as when the user switches to another conversation. */
@@ -289,7 +299,7 @@ test("AC-09 记住站点不改项目；重建 main 服务与真实引擎后兄�
   const retried = await begin(b, "shell", { command: `${command("b.example.com")}; ${command("example.com", 81)}` })
   await retried.done
   expect(modelText(from)).toContain("egress-target-okegress-target-ok")
-  expect(modelText(from)).not.toContain(NETWORK_EGRESS_NOTE)
+  expect(hasEgressNote(modelText(from))).toBe(false)
   expect(messages.filter((message) => message.type === "codepuppy.network.notice" && message.destination.host === "b.example.com")).toEqual([])
   console.log("EGRESS-RESTART", JSON.stringify({ generation, remembered: true }))
 }, 30_000)
@@ -334,12 +344,12 @@ test("AC-12 模型请求确实收到拒绝说明；普通成功及获准后没�
   const pending = await card(a, "notice.approval.test")
   await service.api.decide({ requestID: pending.requestID, decision: "deny" })
   await running.done
-  expect(modelText(from), "actual model tool result must contain network notice").toContain(NETWORK_EGRESS_NOTE)
+  expect(modelText(from), "actual model tool result must contain network notice").toContain(networkEgressNote("denied", "user-denied"))
   const b = await session()
   const ordinaryFrom = model.requests.length
   await (await begin(b, "shell", { command: "printf ordinary-ok" })).done
   expect(modelText(ordinaryFrom)).toContain("ordinary-ok")
-  expect(modelText(ordinaryFrom)).not.toContain(NETWORK_EGRESS_NOTE)
+  expect(hasEgressNote(modelText(ordinaryFrom))).toBe(false)
 }, 20_000)
 
 test("N2 用户 !command 与后台 shell 的真实事件仍投递对话批准，退出后清理", async () => {
@@ -355,7 +365,7 @@ test("N2 用户 !command 与后台 shell 的真实事件仍投递对话批准，
   expect(activity.snapshot().activities.some((item) => item.kind === "shell" && item.session.sessionID === a)).toBe(true)
   const from = model.requests.length
   await (await begin(a, "shell", { command: "printf waiting-context" })).done
-  expect(model.requests.slice(from).some((request) => request.messages.some((message) => message.role === "system" && textOf(message.content).includes(NETWORK_EGRESS_NOTE))), "background waiting context reaches the model").toBe(true)
+  expect(model.requests.slice(from).some((request) => request.messages.some((message) => message.role === "system" && textOf(message.content).includes(networkEgressNote("waiting")))), "background waiting context reaches the model").toBe(true)
   await service.api.decide({ requestID: next.requestID, decision: "deny" })
   await until(() => !activity.snapshot().activities.some((item) => item.kind === "shell" && item.session.sessionID === a), "shell exit cleanup")
 }, 25_000)
@@ -369,7 +379,7 @@ test("通放与混合档：真引擎真围栏独占 allow 无卡逐次记账，�
     const before = logs.length
     const running = await begin(a, "shell", { command: command("198.18.0.1") })
     const observed = await until(async () => {
-      const cards = await service.api.listApprovals({ session: ref(a) })
+      const cards = await service.api.listApprovals({ viewer: { kind: "session", session: ref(a), tree: [ref(a)] } })
       const pending = cards.ok ? cards.value.filter((card) => card.state === "pending") : []
       return logs.slice(before).some((record) => record.event === "egress.policy-pass") || pending.length ? { pending } : undefined
     }, "allow-all policy pass or unexpected card")
@@ -415,7 +425,7 @@ test("系统路由注入：真实引擎围栏连接仅由本地上游代理承�
   await (await begin(a, "shell", { command: command("via-proxy.egress.invalid") })).done
   expect(modelText(from)).toContain("egress-target-ok")
   expect(upstreamConnects.slice(before)).toContain("via-proxy.egress.invalid:80")
-  expect((await service.api.listApprovals({ session: ref(a) }))).toEqual({ ok: true, value: [] })
+  expect((await service.api.listApprovals({ viewer: { kind: "session", session: ref(a), tree: [ref(a)] } }))).toEqual({ ok: true, value: [] })
 }, 20_000)
 
 
@@ -478,7 +488,7 @@ test("AC-14 没有在看任何对话：不出卡片，等待期满后这次连�
   expect(logs.slice(before).filter((record) => record.event === "egress.connect" && record.host === "198.18.0.16").map((record) => ("detail" in record ? record.detail : undefined))).toEqual(["approval-unavailable"])
   const a = await session()
   const opened = view(a)
-  expect(await service.api.listApprovals({ session: ref(a) })).toEqual({ ok: true, value: [] })
+  expect(await service.api.listApprovals({ viewer: { kind: "session", session: ref(a), tree: [ref(a)] } })).toEqual({ ok: true, value: [] })
   expect(opened.host.querySelector("[data-network-egress-request]")).toBeNull()
   expect(messages.filter((message) => message.type === "codepuppy.network.notice" && message.destination.host === "198.18.0.16")).toEqual([])
   console.log("EGRESS-AC14-UNVIEWED", JSON.stringify({ mainPID: process.pid, enginePID, waitedMs: Date.now() - started, ended }))

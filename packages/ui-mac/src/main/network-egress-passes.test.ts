@@ -76,7 +76,7 @@ test("逐次落盘与设置聚合来自真实 CONNECT，唯一 ID 去重、重�
   expect(await f.service.api.settings()).toMatchObject({ ok: true, value: { passes: summary.passes } })
   expect(egressPassPath(f.root + "-other-channel")).not.toBe(f.file)
   expect(f.service.authorized("198.18.0.1", 443)).toBe(false)
-  expect((await f.service.api.listApprovals({ session: f.session("ses_a") }))).toEqual({ ok: true, value: [] })
+  expect((await f.service.api.listApprovals({ viewer: { kind: "session", session: f.session("ses_a"), tree: [f.session("ses_a")] } }))).toEqual({ ok: true, value: [] })
   expect(f.logs.filter((record) => record.event === "egress.grant")).toEqual([])
 })
 
@@ -101,7 +101,7 @@ test("每次重新读取完整活动档位，混入 ask 时真实 CONNECT 出卡
   await f.snapshot(["ses_a", "ses_b"])
   await f.service.api.setTier({ session: f.session("ses_b"), tier: "ask" })
   const card = new Promise<string>((resolve) => {
-    const unsubscribe = f.service.api.subscribe(() => { void f.service.api.listApprovals({ session: f.session("ses_b") }).then((result) => { const item = result.ok && result.value.find((value) => value.state === "pending"); if (item) { unsubscribe(); resolve(item.requestID) } }) })
+    const unsubscribe = f.service.api.subscribe(() => { void f.service.api.listApprovals({ viewer: { kind: "session", session: f.session("ses_b"), tree: [f.session("ses_b")] } }).then((result) => { const item = result.ok && result.value.find((value) => value.state === "pending"); if (item) { unsubscribe(); resolve(item.requestID) } }) })
   })
   const pending = f.request()
   await f.service.api.decide({ requestID: await card, decision: "deny" })

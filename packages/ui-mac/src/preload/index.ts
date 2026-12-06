@@ -330,6 +330,7 @@ const api: ElectronAPI = {
     uninstallV2: (intent) => ipcRenderer.invoke("ext-uninstall-v2", intent),
     uninstallPackage: (packageId) => ipcRenderer.invoke("ext-uninstall-package", packageId),
     packageInstalled: (catalogId) => ipcRenderer.invoke("ext-package-installed", catalogId),
+    installedCapabilities: (packageId, scope) => ipcRenderer.invoke("ext-installed-capabilities", packageId, scope),
     setInstallState: (intent) => ipcRenderer.invoke("ext-set-install-state", intent),
     advisoryActive: () => ipcRenderer.invoke("ext-advisory-active"),
     listGenerations: (intent) => ipcRenderer.invoke("ext-list-generations", intent),

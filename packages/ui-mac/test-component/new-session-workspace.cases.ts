@@ -127,6 +127,10 @@ mock.module("../src/renderer/stores/engine-sync", () => ({
     // 首页右栏的文件页签经同步 store 的客户端列目录 / 找文件;本文件不验它,给空结果。
     client: { api: {}, file: { list: async () => [], find: async () => [], status: async () => [] } },
     on: () => () => {},
+    // #1954(DESIGN-v033 §4.1):停靠区绑定会话时登记子树,待答请求按会话树取(先问同步 store 这段会话在哪个目录)。
+    // 本 harness 不铺请求 ⇒ 登记即空操作、不定位。
+    trackTree: () => () => {},
+    session: { directoryOf: () => undefined },
   }),
 }))
 /** #894:叶真正跳去了哪里。路由本体不参与 —— 记的是叶交给 `useNavigate()` 的那个 href,
@@ -511,7 +515,7 @@ describe("desktop-ui-refresh AC-02 新对话页右栏", () => {
     rightPanel.setRightPanelOpen(true)
     await flush()
     await flush()
-    const tabs = [...host.querySelectorAll("[data-codepuppy-session-rail-tab]")].map((tab) => tab.textContent)
+    const tabs = [...host.querySelectorAll(".pv-rail-root .ui-tab")].map((tab) => tab.textContent)
     expect(tabs).toEqual(["文件", "终端"])
     rightPanel.setRightPanelOpen(false)
     await flush()

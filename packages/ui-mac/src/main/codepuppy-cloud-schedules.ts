@@ -164,7 +164,7 @@ async function doPull(): Promise<{ pulled: number } | { error: string }> {
       getLogger().log("cloud-schedules: run for unknown/deleted local task, skipped", job.schedule_id)
       continue // 本地无主(任务已删)= 终局跳过,游标可越过
     }
-    if ((task.history ?? []).some((h) => h.sessionID === job.job_id)) continue // 已对账
+    if ((task.history ?? []).some((h) => h.target?.kind === "cloud-job" && h.target.jobId === job.job_id)) continue // 已对账
     const status = await getCloudJobStatus(job.job_id)
     const st = isErr(status) ? null : (status as { status?: string }).status
     if (!st || !["completed", "failed", "cancelled"].includes(st)) {
@@ -200,10 +200,11 @@ async function doPull(): Promise<{ pulled: number } | { error: string }> {
     const record = {
       at: new Date(job.fired_at).toISOString(),
       status: st === "completed" && delivered ? ("ok" as const) : ("failed" as const),
-      sessionID: job.job_id,
+      // #1951:结果是目标项目里 runId = 作业 id 的运行产物 run,不是一段会话。
+      target: { kind: "cloud-job" as const, jobId: job.job_id },
       runDir: (saved as { ok?: boolean; dir?: string }).ok ? (saved as { dir?: string }).dir : undefined,
       summary:
-        st !== "completed" ? `云端执行 ${st}` : delivered ? "云端定时执行完成(结果已拉回)" : "云端定时执行完成,但结果没有全部存到本机",
+        st !== "completed" ? `云端执行 ${st}` : delivered ? "云端定时执行完成（结果已拉回）" : "云端定时执行完成，但结果没有全部存到本机",
     }
     target.lastRun = record
     target.history = [record, ...(target.history ?? [])].slice(0, 30)

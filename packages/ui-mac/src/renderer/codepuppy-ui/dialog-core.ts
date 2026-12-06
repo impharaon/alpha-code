@@ -30,6 +30,39 @@ type DialogStack = {
 
 const stacks = new WeakMap<Document, DialogStack>()
 
+/**
+ * 模态豁免(DESIGN-v033-plugins-preview-office §4.2,#1956):窗口级出网批准宿主是 body 下的非模态顶层,带这个标记。
+ * 对话框开着时它不被 inert、焦点进入不被拉回、Tab 能在「面板 → 批准卡 → 面板」之间走;判据只有 `modalExempt` 一个。
+ */
+export const MODAL_EXEMPT_ATTR = "data-codepuppy-modal-exempt"
+
+function modalExempt(node: EventTarget | null): boolean {
+  return node instanceof Element && node.closest(`[${MODAL_EXEMPT_ATTR}]`) !== null
+}
+
+/** 文档顺序的全部豁免宿主(带标记、已挂载)。 */
+function exemptHosts(document: Document): HTMLElement[] {
+  return Array.from(document.querySelectorAll<HTMLElement>(`[${MODAL_EXEMPT_ATTR}]`)).filter((host) => host.isConnected)
+}
+
+function exemptTargets(document: Document) {
+  return exemptHosts(document).flatMap((host) => tabbableElements(host).filter((element) => !element.hasAttribute("data-dialog-focus-guard")))
+}
+
+/** 豁免宿主自己的焦点守卫调用:把焦点交回栈顶对话框。1 = 面板第一个可聚焦项,-1 = 最后一个;栈空时什么也不做。 */
+export function returnFocusToDialog(document: Document, direction: 1 | -1): void {
+  const top = stacks.get(document)?.entries.at(-1)
+  if (!top) return
+  const targets = tabbableElements(top.panel).filter((element) => !element.hasAttribute("data-dialog-focus-guard"))
+  if ((direction === 1 ? targets : targets.toReversed()).some(focusElement)) return
+  focusElement(top.panel)
+}
+
+/** 豁免宿主里焦点守卫当下应有的 tabindex:有对话框开着才是 0,否则不多出 Tab 停靠点。 */
+export function exemptGuardTabIndex(document: Document): 0 | -1 {
+  return stacks.get(document)?.entries.length ? 0 : -1
+}
+
 export function createDialogFocusManager(panel: HTMLElement) {
   let tabDirection: 1 | -1 = 1
 
@@ -55,6 +88,12 @@ export function createDialogFocusManager(panel: HTMLElement) {
       tabDirection = direction
     },
     focusGuard(guard: HTMLElement) {
+      // 跨出面板边界的那一步先去豁免宿主:向前取第一个可聚焦项,向后取最后一个;没有再照旧在面板内回绕。
+      const edge = guard.getAttribute("data-dialog-focus-guard")
+      if ((edge === "end" && tabDirection === 1) || (edge === "start" && tabDirection === -1)) {
+        const exempt = exemptTargets(panel.ownerDocument)
+        if ((tabDirection === 1 ? exempt : exempt.toReversed()).some(focusElement)) return
+      }
       const tabbable = tabbableElements(panel)
       const guardIndex = tabbable.indexOf(guard)
       if (guardIndex < 0) {
@@ -70,6 +109,8 @@ export function createDialogFocusManager(panel: HTMLElement) {
     },
     containFocus() {
       const active = panel.ownerDocument.activeElement
+      // 面板更新(例如安装进度)不把焦点从豁免的批准卡上拉走。
+      if (modalExempt(active)) return
       if ((active instanceof HTMLElement || active instanceof SVGElement) && isFocusableInPanel(active, panel)) return
       const targets = tabbableElements(panel).filter((element) => !element.hasAttribute("data-dialog-focus-guard"))
       if (targets.some(focusElement)) return
@@ -161,7 +202,7 @@ function dialogStack(document: Document) {
     },
     onFocusIn(event) {
       const top = stack.entries.at(-1)
-      if (!top || (event.target instanceof Node && top.panel.contains(event.target))) return
+      if (!top || modalExempt(event.target) || (event.target instanceof Node && top.panel.contains(event.target))) return
       top.manager.focusInitial()
     },
     onCompositionStart(event) {
@@ -188,6 +229,10 @@ function updateLayers(stack: DialogStack, document: Document) {
 
   stack.observer.disconnect()
 
+  exemptHosts(document).forEach((host) =>
+    host.querySelectorAll<HTMLElement>("[data-dialog-focus-guard]").forEach((guard) => (guard.tabIndex = top ? 0 : -1)),
+  )
+
   Array.from(document.body.children)
     .filter((element): element is HTMLElement => element instanceof HTMLElement)
     .forEach((element) => {
@@ -198,7 +243,9 @@ function updateLayers(stack: DialogStack, document: Document) {
         })
       }
       const saved = stack.layers.get(element)!
-      if (!top || element === topHost) {
+      // 豁免宿主(它自己或 Portal 容器下第一层带标记)按「没有对话框」处理。
+      const exempt = element.hasAttribute(MODAL_EXEMPT_ATTR) || Array.from(element.children).some((child) => child.hasAttribute(MODAL_EXEMPT_ATTR))
+      if (!top || element === topHost || exempt) {
         setAttribute(element, "inert", saved.inert)
         setAttribute(element, "aria-hidden", saved.ariaHidden)
         return

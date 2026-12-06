@@ -177,6 +177,8 @@ test("A2 marketplace context7 commits one real enabled package and durable decla
   expect(state.ok && state.packageGraphs[0]?.declarations?.[0]?.mcp).toMatchObject({ type: "remote", url: "https://mcp.context7.com/mcp?client=claude-code-plugin" })
   expect(readMcpLeafStrict("context7-de6dee1ccd")).toMatchObject({ ok: true, value: { url: "https://mcp.context7.com/mcp?client=claude-code-plugin" } })
   expect(h.activation).toEqual(["claude:context7"])
+  // DESIGN-v033-plugins-preview-office §4.7:来源安装记下自己的安装渠道。
+  expect(installedPackages().find((pkg) => pkg.manifest.id === "claude:context7")!.metadata.installChannel).toEqual({ kind: "source", source: outcome.ok ? outcome.source : { kind: "created" } })
   // Ruling on AC-14 ("沿既有 reload 发布"): a source tree reloads only when it carries skills, commands or agents; this MCP-only package activates without one.
   expect(h.reloads).toEqual([])
   expect(await h.install(input)).toEqual(outcome)

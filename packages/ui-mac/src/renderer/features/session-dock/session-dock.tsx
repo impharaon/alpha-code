@@ -1,6 +1,6 @@
 // 输入框上方的停靠区(spec 体验约定 9、BR-09、AC-14;design §6「统一阻塞审批卡」被否决)。
 //
-// 自上而下:子助手进度卡 → 连接器提问卡(SchemaForm,含多选)→ 普通待批准操作卡 → 排队的后续输入。
+// 自上而下:子助手进度卡 → 连接器提问卡(SchemaForm,含多选)→ 通用表单卡(FormFieldsForm,§4.1)→ 普通待批准操作卡 → 排队的后续输入。
 // 普通审批停靠在这里,不拦住阅读;只有确实需要明确同意的事项(由调用方给出 `consent`)才用阻断式对话框。
 // 判断与提交都交给既有权威(审批账本、引擎收件箱、MCP 回复通道),这里只呈现与转发用户的选择。
 import { createSignal, For, Show, type JSX } from "solid-js"
@@ -21,8 +21,9 @@ import {
   type RiskLevel,
   type Status,
 } from "../../design-system"
-import type { ApprovalRequest, McpElicitationReply, McpElicitationRequest } from "../../../shared/engine-types"
+import type { ApprovalRequest, FormRequest, McpElicitationReply, McpElicitationRequest } from "../../../shared/engine-types"
 import { acceptReply, elicitationSchema, externalFields } from "./elicitation"
+import { FormFieldsForm } from "./form-fields-form"
 import type { QueuedItem } from "./inbox-queue"
 import "./session-dock.css"
 
@@ -47,6 +48,12 @@ export type SessionDockProps = {
   subagents?: ReadonlyArray<SubagentCard>
   elicitations?: ReadonlyArray<McpElicitationRequest>
   onElicitationReply?: (request: McpElicitationRequest, reply: McpElicitationReply) => Promise<void>
+  /** 两个转换器都不认的引擎表单(§4.1):按 Form.Field 原样渲染。 */
+  forms?: ReadonlyArray<FormRequest>
+  onFormReply?: (request: FormRequest, answer: Record<string, string | number | boolean | string[]>) => Promise<void>
+  onFormCancel?: (request: FormRequest) => Promise<void> | void
+  /** 请求来自子会话时的来源标注(子助手 + 子会话标题);本会话或 "global" 交回 undefined。 */
+  sourceOf?: (sessionID: string) => string | undefined
   approvals?: ReadonlyArray<ApprovalRequest>
   onApprovalDecide?: (request: ApprovalRequest, decision: ApprovalDecision) => Promise<void> | void
   /** 审批卡的风险档(由调用方按既有风险规则给出)。 */
@@ -77,9 +84,12 @@ export function SessionDock(props: SessionDockProps) {
   return (
     <div class="sd-dock" aria-label="待处理事项">
       <For each={props.subagents ?? []}>{(card) => <SubagentProgress card={card} />}</For>
-      <For each={props.elicitations ?? []}>{(request) => <ElicitationCard request={request} onReply={props.onElicitationReply} />}</For>
+      <For each={props.elicitations ?? []}>{(request) => <ElicitationCard request={request} source={props.sourceOf?.(request.sessionID)} onReply={props.onElicitationReply} />}</For>
+      <For each={props.forms ?? []}>
+        {(request) => <GenericFormCard request={request} source={props.sourceOf?.(request.sessionID)} onReply={props.onFormReply} onCancel={props.onFormCancel} />}
+      </For>
       <For each={props.approvals ?? []}>
-        {(request, index) => <ApprovalCard request={request} index={index()} total={props.approvals!.length} risk={props.riskOf?.(request)} onDecide={props.onApprovalDecide} />}
+        {(request, index) => <ApprovalCard request={request} index={index()} total={props.approvals!.length} risk={props.riskOf?.(request)} source={props.sourceOf?.(request.sessionID)} onDecide={props.onApprovalDecide} />}
       </For>
       <QueuedInputsBar
         items={props.queued ?? []}
@@ -125,7 +135,7 @@ function SubagentProgress(props: { card: SubagentCard }) {
   )
 }
 
-function ApprovalCard(props: { request: ApprovalRequest; index: number; total: number; risk?: RiskLevel; onDecide?: SessionDockProps["onApprovalDecide"] }) {
+function ApprovalCard(props: { request: ApprovalRequest; index: number; total: number; risk?: RiskLevel; source?: string; onDecide?: SessionDockProps["onApprovalDecide"] }) {
   const [pending, setPending] = createSignal(false)
   const [error, setError] = createSignal<string>()
   const head = approvalTitle(props.request.action)
@@ -148,6 +158,7 @@ function ApprovalCard(props: { request: ApprovalRequest; index: number; total: n
       risk={props.risk}
       pending={pending()}
       allowSession={(props.request.save?.length ?? 0) > 0}
+      provenance={props.source ? <span class="faint">{props.source}</span> : undefined}
       status={
         <Show when={props.total > 1}>
           <span class="faint num">
@@ -171,12 +182,12 @@ function ApprovalCard(props: { request: ApprovalRequest; index: number; total: n
   )
 }
 
-function ElicitationCard(props: { request: McpElicitationRequest; onReply?: SessionDockProps["onElicitationReply"] }) {
+function ElicitationCard(props: { request: McpElicitationRequest; source?: string; onReply?: SessionDockProps["onElicitationReply"] }) {
   const reply = (value: McpElicitationReply) => props.onReply?.(props.request, value) ?? Promise.resolve()
   const external = externalFields(props.request.fields)
   const formFields = props.request.fields.filter((field) => field.type !== "external")
   return (
-    <ApvCard title={props.request.title} server={props.request.server}>
+    <ApvCard title={props.request.title} server={props.source ? `${props.request.server} · ${props.source}` : props.request.server}>
       <Show when={props.request.message}>
         <p class="sd-lead">{props.request.message}</p>
       </Show>
@@ -218,6 +229,24 @@ function ElicitationCard(props: { request: McpElicitationRequest; onReply?: Sess
         />
       </Show>
     </ApvCard>
+  )
+}
+
+/** 通用表单卡:不经 SchemaForm(它不认 `when`),由 FormFieldsForm 按引擎语义重算可见字段;回复失败表单留着并说出原因。 */
+function GenericFormCard(props: {
+  request: FormRequest
+  source?: string
+  onReply?: SessionDockProps["onFormReply"]
+  onCancel?: SessionDockProps["onFormCancel"]
+}) {
+  return (
+    <ApprovalDockCard title={props.request.form.title} icon="list-tree" provenance={props.source ? <span class="faint">{props.source}</span> : undefined} footer={<></>}>
+      <FormFieldsForm
+        fields={props.request.form.fields}
+        onSubmit={(answer) => props.onReply?.(props.request, answer) ?? Promise.resolve()}
+        onCancel={() => void props.onCancel?.(props.request)}
+      />
+    </ApprovalDockCard>
   )
 }
 

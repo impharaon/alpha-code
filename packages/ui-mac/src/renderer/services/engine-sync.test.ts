@@ -8,6 +8,8 @@ import { ELICITATION_DECLINED, mcpStatus } from "./engine-mcp-signin"
 import { errorData, toMessages } from "./engine-shapes"
 import { createEngineSync, emptyDirectory, reduceDirectory } from "../stores/engine-sync"
 import { createApprovalFeed } from "../stores/engine-permissions"
+import { createPendingRequests, resolveRequestAgent } from "../stores/pending-requests"
+import { cancelForm, replyForm } from "./engine-approvals"
 import { createEngineServer, HEALTH_TIMEOUT_MS, SERVER_HEARTBEAT_MS, STREAM_STALL_MS } from "../stores/engine-server"
 import { subscribeSseReconnected } from "../runtime-recovery"
 import { requestFingerprint } from "../../shared/permission-fingerprint"
@@ -17,7 +19,7 @@ import { SESSION_DEFAULT_AGENT_KEY } from "../../shared/permission-tier"
 
 const D = "/work/app"
 const S = "ses_1"
-const sessionInfo = (id = S, directory = D) => ({ id, projectID: "prj_1", location: { directory }, title: "t", time: { created: 1, updated: 1 } })
+const sessionInfo = (id = S, directory = D, parentID?: string, agent?: string) => ({ id, projectID: "prj_1", location: { directory }, title: "t", time: { created: 1, updated: 1 }, ...(parentID ? { parentID } : {}), ...(agent ? { agent } : {}) })
 const user = (id: string, text: string) => ({ id, type: "user", text, time: { created: 1 } })
 const assistant = (id: string, content: unknown[]) => ({ id, type: "assistant", agent: "build", model: { id: "m", providerID: "p" }, content, time: { created: 2 } })
 const permission = (id: string, sessionID = S) => ({ id, sessionID, action: "shell", resources: ["ls"], save: ["ls *"], source: { type: "tool", messageID: "msg_a", id: "call_1" } })
@@ -77,7 +79,11 @@ function fakeEngine() {
     }],
     ["GET", /^\/api\/info$/, () => (state.infoDown ? json({ message: "busy" }, 503) : json({ version: "2.2.6" }))],
     ["GET", /^\/api\/location$/, () => json({ directory: D, project: { id: "prj_1", canonical: D } })],
-    ["GET", /^\/api\/session$/, (call) => json({ data: state.sessions.filter((item) => !call.query.get("project") || item.projectID === call.query.get("project")), cursor: {} })],
+    ["GET", /^\/api\/session$/, (call) => {
+      const parent = call.query.get("parentID")
+      const underParent = (item: { parentID?: string }) => parent === null || (parent === "null" ? !item.parentID : item.parentID === parent)
+      return json({ data: state.sessions.filter((item) => (!call.query.get("project") || item.projectID === call.query.get("project")) && underParent(item)), cursor: {} })
+    }],
     ["GET", /^\/api\/session\/active$/, () => json({ data: state.active })],
     ["GET", /^\/api\/session\/([^/]+)\/message$/, () => json({ data: [...state.messages].reverse(), cursor: {} })],
     ["GET", /^\/api\/session\/([^/]+)\/inbox$/, async () => {
@@ -513,6 +519,157 @@ describe("approvals, questions and MCP input", () => {
   })
 })
 
+// DESIGN-v033-plugins-preview-office §4.1(#1954):子助手在等回答时,父会话的停靠区要看见、能代答。后代只按 parentID 认,
+// 子树读取并进目录的引导代次(重连随引导恢复);两个转换器都不认的表单走 form.asked / form.settled,不再静默丢弃。
+describe("subagent tree, pending requests and generic forms (#1954)", () => {
+  const C = "ses_child"
+  const G = "ses_grand"
+  const ids = (list: ReadonlyArray<{ id: string }>) => list.map((item) => item.id).sort()
+
+  test("a tracked session's subtree is read with parentID inside the bootstrap and survives the reconnect re-bootstrap", async () => {
+    // 重连时同步 store 会广播「传输已恢复」(runtime-recovery 用 window 事件)。
+    ;(globalThis as { window?: unknown }).window ??= new EventTarget()
+    const engine = fakeEngine()
+    engine.state.sessions = [sessionInfo(S), sessionInfo(C, D, S, "explore"), sessionInfo(G, D, C)]
+    const { sync, state } = await connected(engine, async () => {})
+    expect(ids(state.session)).toEqual([S])
+    const release = sync.trackTree(D, S)
+    await sync.directory(D).refresh()
+    expect(ids(state.session)).toEqual(ids([{ id: S }, { id: C }, { id: G }]))
+    expect(engine.calls.filter((call) => call.path === "/api/session" && call.query.get("parentID") === S)).toHaveLength(1)
+    expect(sync.session.directoryOf(G)).toBe(D)
+    const before = engine.calls.length
+    engine.drop()
+    await waitFor(() => engine.calls.slice(before).some((call) => call.path === "/api/session" && call.query.get("parentID") === C), "re-bootstrap reads the subtree again")
+    await sync.directory(D).ready()
+    expect(ids(state.session)).toEqual(ids([{ id: S }, { id: C }, { id: G }]))
+    release()
+    await sync.directory(D).refresh()
+    expect(ids(state.session)).toEqual([S])
+    sync.dispose()
+  })
+
+  test("a session tracked after an in-flight bootstrap took its subtree snapshot still gets its descendants, with no manual refresh", async () => {
+    ;(globalThis as { window?: unknown }).window ??= new EventTarget()
+    const B = "ses_b"
+    const BC = "ses_bc"
+    const engine = fakeEngine()
+    engine.state.sessions = [sessionInfo(S), sessionInfo(B), sessionInfo(BC, D, B)]
+    const { sync, state } = await connected(engine, async () => {})
+    const pending = createPendingRequests(sync)
+    // 打开过 S:重新引导在快照落下之后还要重读它 —— 这一步被拦住,引导就停在「快照已取、还没结束」。
+    await sync.session.sync(D, S)
+    const release = Promise.withResolvers<void>()
+    engine.state.hold = { path: `/api/session/${S}`, release: release.promise, data: sessionInfo(S) }
+    const before = engine.calls.length
+    engine.drop()
+    await waitFor(() => engine.calls.slice(before).some((call) => call.path === `/api/session/${S}`), "re-bootstrap reloading the opened session")
+    expect(ids(state.session)).toEqual([S, B])
+    // 停靠区这时才绑定 B:那次引导的快照里没有它。
+    sync.trackTree(D, B)
+    release.resolve()
+    await sync.directory(D).ready()
+    await waitFor(() => state.session.some((session) => session.id === BC), "B's child read after the bootstrap settles")
+    expect(pending.descendants(B)).toEqual([BC])
+    expect(engine.calls.filter((call) => call.path === "/api/session" && call.query.get("parentID") === B)).toHaveLength(1)
+    sync.dispose()
+  })
+
+  test("a session tracked before the bootstrap's snapshot is read once, by the bootstrap", async () => {
+    const B = "ses_b"
+    const BC = "ses_bc"
+    const engine = fakeEngine()
+    engine.state.sessions = [sessionInfo(S), sessionInfo(B), sessionInfo(BC, D, B)]
+    const { sync, state } = await connected(engine)
+    const refreshed = sync.directory(D).refresh()
+    sync.trackTree(D, B)
+    await refreshed
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(ids(state.session)).toEqual(ids([{ id: S }, { id: B }, { id: BC }]))
+    expect(engine.calls.filter((call) => call.path === "/api/session" && call.query.get("parentID") === B)).toHaveLength(1)
+    sync.dispose()
+  })
+
+  test("forTree gathers the session's and its descendants' requests plus the directory's global bucket; within() bounds the tree", async () => {
+    const engine = fakeEngine()
+    engine.state.sessions = [sessionInfo(S), sessionInfo(C, D, S), sessionInfo(G, D, C), sessionInfo("ses_other")]
+    engine.state.permissions = [permission("per_c", C), permission("per_o", "ses_other")]
+    engine.state.forms = [
+      { id: "frm_q", sessionID: G, title: "Q", metadata: { kind: "question" }, fields: [{ key: "q0", title: "Pick", type: "string", options: [{ value: "A", label: "A" }] }] },
+      { id: "frm_e", sessionID: "global", title: "Token", metadata: { kind: "mcp-elicitation", server: "gh" }, fields: [{ key: "token", type: "string" }] },
+      { id: "frm_g", sessionID: C, title: "Plugin", metadata: { kind: "plugin-form" }, fields: [{ key: "a", type: "string" }] },
+      { id: "frm_x", sessionID: "ses_other", title: "Other", metadata: { kind: "plugin-form" }, fields: [{ key: "a", type: "string" }] },
+    ]
+    const { sync } = await connected(engine)
+    const pending = createPendingRequests(sync)
+    sync.trackTree(D, S)
+    await sync.directory(D).refresh()
+    expect(pending.descendants(S)).toEqual([C, G])
+    expect(pending.descendants(C)).toEqual([G])
+    expect([pending.within(S, S), pending.within(S, G), pending.within(S, "ses_other"), pending.within(C, S)]).toEqual([true, true, false, false])
+    const refs = pending.forTree(S)
+    expect(refs.map((ref) => `${ref.kind}:${ref.requestID}:${ref.sessionID}`).sort()).toEqual(
+      ["elicitation:frm_e:global", "form:frm_g:" + C, "permission:per_c:" + C, "question:frm_q:" + G].sort(),
+    )
+    expect(new Set(refs.map((ref) => ref.directory))).toEqual(new Set([D]))
+    expect(refs.map((ref) => ref.createdAt)).toEqual([...refs.map((ref) => ref.createdAt)].sort((a, b) => a - b))
+    expect(pending.forTree(C).map((ref) => ref.requestID).sort()).toEqual(["frm_e", "frm_g", "frm_q", "per_c"])
+    sync.dispose()
+  })
+
+  test("a form neither converter knows becomes form.asked, is rebuilt by the bootstrap, and settles on reply or cancel", async () => {
+    const engine = fakeEngine()
+    engine.state.sessions = [sessionInfo(S), sessionInfo(C, D, S)]
+    engine.state.forms = [{ id: "frm_listed", sessionID: S, title: "Pick", metadata: { kind: "plugin-form" }, fields: [{ key: "a", type: "string" }] }]
+    const { sync, state, seen } = await connected(engine)
+    expect(state.form[S]?.map((form) => form.id)).toEqual(["frm_listed"])
+    engine.push({ type: "form.created", location: { directory: D }, data: { form: { id: "frm_live", sessionID: C, title: "Live", metadata: { kind: "plugin-form" }, fields: [{ key: "b", type: "boolean" }] } } })
+    await waitFor(() => !!state.form[C]?.length, "live generic form")
+    expect(seen.some(({ event }) => event.type === "form.asked" && event.properties.id === "frm_live" && event.properties.sessionID === C && event.properties.form.title === "Live")).toBe(true)
+    // 会话 id 在 data.form.sessionID:投影记下它的目录,之后按会话找目录不必再问引擎。
+    expect(await sync.client.directories.of(C)).toBe(D)
+    expect(engine.calls.some((call) => call.path === `/api/session/${C}`)).toBe(false)
+    engine.push({ type: "form.replied", location: { directory: D }, data: { id: "frm_live", sessionID: C, answer: { b: true } } })
+    engine.push({ type: "form.cancelled", location: { directory: D }, data: { id: "frm_listed", sessionID: S } })
+    await waitFor(() => !state.form[C]?.length && !state.form[S]?.length, "settled generic forms")
+    expect(seen.filter(({ event }) => event.type === "form.settled").map(({ event }) => (event.properties as { requestID: string }).requestID).sort()).toEqual(["frm_listed", "frm_live"])
+    sync.dispose()
+  })
+
+  test("generic form replies go to the session route; a global form carries the directory header", async () => {
+    const { engine, sync } = await connected()
+    await replyForm(sync.client.api, { id: "frm_g", sessionID: C }, { a: "x" })
+    expect(engine.calls.at(-1)).toMatchObject({ method: "POST", path: `/api/session/${C}/form/frm_g/reply`, body: { answer: { a: "x" } } })
+    expect(engine.calls.at(-1)!.headers.get("x-opencode-directory")).toBeNull()
+    await cancelForm(sync.client.api, { id: "frm_w", sessionID: "global" }, D)
+    expect(engine.calls.at(-1)).toMatchObject({ method: "DELETE", path: "/api/session/global/form/frm_w" })
+    expect(engine.calls.at(-1)!.headers.get("x-opencode-directory")).toBe(encodeURIComponent(D))
+    sync.dispose()
+  })
+
+  test("the approval's agent comes from the loaded messages, then the session record, then one session.get", async () => {
+    const engine = fakeEngine()
+    // ses_far 不是根会话、也不在登记过的子树里:目录 store 里没有它的记录。
+    engine.state.sessions = [sessionInfo(S), sessionInfo(C, D, S, "explore"), sessionInfo("ses_far", D, "ses_elsewhere", "review")]
+    const { sync } = await connected(engine)
+    sync.trackTree(D, S)
+    await sync.directory(D).refresh()
+    const request = (sessionID: string) => toPermissionRequest(permission("per_x", sessionID) as never)
+    // 子会话的消息没载入:记录上的 agent 就够,不再按未知助手判。
+    expect(await resolveRequestAgent(sync, D, request(C))).toBe("explore")
+    expect(engine.calls.some((call) => call.path === `/api/session/${C}`)).toBe(false)
+    // 不在本目录 store 里的会话:问一次引擎。
+    expect(await resolveRequestAgent(sync, D, request("ses_far"))).toBe("review")
+    expect(engine.calls.filter((call) => call.path === "/api/session/ses_far")).toHaveLength(1)
+    // 已载入消息里有就用消息的(现状)。
+    sync.apply(D, { type: "message.updated", properties: { info: { id: "msg_a", sessionID: C, role: "assistant", agent: "build" } } } as never)
+    expect(await resolveRequestAgent(sync, D, request(C))).toBe("build")
+    engine.state.sessions = [sessionInfo(S)]
+    expect(await resolveRequestAgent(sync, D, request("ses_gone"))).toBeUndefined()
+    sync.dispose()
+  })
+})
+
 // DESIGN-v033-core-reliability §4.1(#1918 #1919 #1920):连接状态 = 探活 + 事件流活动。假引擎的 `/api/info` 可以回 503(引擎忙或死),
 // 事件流可以只发心跳注释帧或整条断开;时钟可控。断言只看 EngineServer.connection() 的投影与事件流真实被重订了几次。
 describe("engine connection liveness: probe plus stream activity (#1918 #1920)", () => {
@@ -742,6 +899,12 @@ describe("MCP failure codes, project filtering, server switching", () => {
     expect(mcpStatus({ status: "failed", error: withFailureCode("dependency_missing", "uv not found") } as never)).toEqual({ status: "failed", error: "uv not found", code: "dependency_missing" } as never)
     expect(mcpStatus({ status: "failed", error: "plain" } as never)).toEqual({ status: "failed", error: "plain" } as never)
     expect(errorData(withFailureCode("tcp", "refused"))).toEqual({ message: "refused", metadata: { codepuppyNetLayer: "tcp" } })
+    // DESIGN-v033-plugins-preview-office §4.3:主机名进 codepuppyNetHost;非网络登记码不再丢弃。
+    expect(errorData(withFailureCode("dns", "not found", "api.deepseek.com"))).toEqual({
+      message: "not found",
+      metadata: { codepuppyNetLayer: "dns", codepuppyNetHost: "api.deepseek.com" },
+    })
+    expect(errorData(withFailureCode("auth", "denied"))).toEqual({ message: "denied", metadata: { codepuppyFailureCode: "auth" } })
     const engine = fakeEngine()
     engine.state.mcp = [{ name: "fs", status: { status: "failed", error: withFailureCode("spawn_failed", "boom") } }]
     const sync = createEngineSync({ client: createEngineClient(SIDECAR, { fetch: engine.fetch }) })
@@ -781,6 +944,25 @@ describe("MCP failure codes, project filtering, server switching", () => {
     expect(server.client()).not.toBe(first)
     expect(await server.checkHealth()).toBe(true)
     expect(server.healthy()).toBe(true)
+  })
+
+  // DESIGN-v033-plugins-preview-office §4.9(`#1951`):「用户在浏览的服务器」与「活动服务器」分开。打开一段自动化会话要把活动服务器
+  // 换到后台自动化引擎,但左栏、⌘K「对话」、首页仍列用户自己那台;只有用户明确选服务器(choose)才改它。
+  test("#1951 primaryKey starts at the default server; add and setActive leave it, choose moves it with the active server", () => {
+    const wsl: Conn.Any = { type: "sidecar", variant: "wsl", distro: "Ubuntu", http: { url: "http://127.0.0.1:5000" } }
+    const engine = fakeEngine()
+    const server = createEngineServer({ defaultServer: "sidecar" as Conn.Key, servers: () => [SIDECAR, wsl], client: { fetch: engine.fetch } })
+    expect(server.primaryKey).toBe("sidecar" as Conn.Key)
+    const automation = server.add({ type: "http", http: { url: "http://127.0.0.1:65534" }, displayName: "后台自动化" })
+    expect(server.key).toBe(automation)
+    expect(server.primaryKey).toBe("sidecar" as Conn.Key)
+    server.setActive("wsl:Ubuntu" as Conn.Key)
+    expect(server.key).toBe("wsl:Ubuntu" as Conn.Key)
+    expect(server.primaryKey).toBe("sidecar" as Conn.Key)
+    server.choose("wsl:Ubuntu" as Conn.Key)
+    expect([server.key, server.primaryKey]).toEqual(["wsl:Ubuntu" as Conn.Key, "wsl:Ubuntu" as Conn.Key])
+    server.choose("sidecar" as Conn.Key)
+    expect([server.key, server.primaryKey]).toEqual(["sidecar" as Conn.Key, "sidecar" as Conn.Key])
   })
 
   test("listing a nested folder keeps each entry's own path: no folder name is joined twice (#1942)", async () => {

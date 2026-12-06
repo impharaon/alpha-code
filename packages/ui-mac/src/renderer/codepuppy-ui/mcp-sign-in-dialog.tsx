@@ -5,9 +5,23 @@
 import { createSignal, onCleanup, Show } from "solid-js"
 import type { McpSignIn, McpSignIns } from "../../shared/engine-types"
 import { t } from "../i18n"
+import { useServer } from "../stores/engine-server"
 import { Button } from "./Button"
 import { Dialog } from "./Dialog"
 import { Input } from "./Input"
+
+/**
+ * 窗口里的登录对话框挂在用户在浏览的服务器(primaryKey)的登录登记上:连接器授权都从那台发起(定制中心、后台问题守望),
+ * 看着后台自动化会话(活动服务器是自动化引擎)时照样弹得出来(DESIGN-v033-plugins-preview-office §4.9)。
+ */
+export function McpSignInHost(props: { openLink: (url: string) => void }) {
+  const server = useServer()
+  return (
+    <Show when={server.sync(server.primaryKey)} keyed>
+      {(primary) => <McpSignInDialog signIns={primary.mcp.signIns} openLink={props.openLink} />}
+    </Show>
+  )
+}
 
 export function McpSignInDialog(props: { signIns: McpSignIns; openLink: (url: string) => void }) {
   const [current, setCurrent] = createSignal<McpSignIn | undefined>(props.signIns.list()[0])

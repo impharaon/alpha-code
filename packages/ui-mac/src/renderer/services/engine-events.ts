@@ -44,12 +44,18 @@ const shellPreview = (text: string) => (text.length <= 30_000 ? text : "...\n\n"
  * `signal`(DESIGN-v033-core-reliability §4.1,#1919 R1):这条事件流的中止信号。投影里的每次 HTTP 读都带着它,中止即断;
  * 中止之后这个投影器一帧也不再发 —— 迟到的应答写不回已经换了新流的 store。
  */
-export function createProjector(api: EngineApi, write: EngineEmit, internalDirectories: () => Promise<EngineInternalDirectories> = async () => NO_INTERNAL_DIRECTORIES, signal?: AbortSignal) {
+export function createProjector(
+  api: EngineApi,
+  write: EngineEmit,
+  internalDirectories: () => Promise<EngineInternalDirectories> = async () => NO_INTERNAL_DIRECTORIES,
+  signal?: AbortSignal,
+  /** 会话 → 目录的那一份记账;缺省自建。同步 store 传客户端那一份,事件里见过的会话目录只记一处(§4.1)。 */
+  directories: ReturnType<typeof createSessionDirectories> = createSessionDirectories(api),
+) {
   const emit: EngineEmit = (directory, event) => {
     if (!signal?.aborted) write(directory, event)
   }
   const read = signal ? { signal } : undefined
-  const directories = createSessionDirectories(api)
   const blocks = new Map<string, string[]>()
   const emitted = new Map<string, string>()
   const sessions = new Map<string, Session>()
@@ -246,6 +252,9 @@ export function createProjector(api: EngineApi, write: EngineEmit, internalDirec
     if (type === "server.connected") return emit("global", { type, properties: {} })
     const sessionID: string | undefined = typeof data.sessionID === "string" ? data.sessionID : undefined
     if (sessionID && frame.location?.directory) directories.remember(sessionID, frame.location.directory)
+    // form.created 的会话 id 在 data.form.sessionID(不在顶层):照样记下它的目录;"global" 不是会话。
+    const formSession: unknown = type === "form.created" ? data.form?.sessionID : undefined
+    if (typeof formSession === "string" && formSession !== "global" && frame.location?.directory) directories.remember(formSession, frame.location.directory)
     const directory = frame.location?.directory ?? (sessionID ? await directories.of(sessionID, signal).catch(() => "global") : "global")
 
     if (PASS_THROUGH.has(type)) return emit(directory, { type, properties: data } as EngineEvent)
@@ -261,11 +270,15 @@ export function createProjector(api: EngineApi, write: EngineEmit, internalDirec
       const question = toQuestion(data.form)
       if (question) return emit(directory, { type: "question.asked", properties: question })
       const elicitation = toMcpElicitation(data.form)
-      return elicitation ? emit(directory, { type: "elicitation.asked", properties: elicitation }) : undefined
+      if (elicitation) return emit(directory, { type: "elicitation.asked", properties: elicitation })
+      // §2.3 停止条件的诊断:只记身份与落点,不记正文。
+      console.debug("[engine] generic form", { id: data.form.id, sessionID: data.form.sessionID, kind: data.form.metadata?.kind, directory })
+      return emit(directory, { type: "form.asked", properties: { id: data.form.id, sessionID: data.form.sessionID, form: data.form } })
     }
     if (type === "form.replied" || type === "form.cancelled") {
       const ids = { sessionID: data.sessionID as string, requestID: data.id as string }
       emit(directory, { type: "elicitation.settled", properties: ids })
+      emit(directory, { type: "form.settled", properties: ids })
       return emit(directory, type === "form.replied" ? { type: "question.replied", properties: { ...ids, answers: answersOf(data.answer) } } : { type: "question.rejected", properties: ids })
     }
     if (type === "filesystem.changed") return emit(directory, { type: "file.watcher.updated", properties: { file: data.file, event: data.event } })
@@ -349,10 +362,17 @@ export function createProjector(api: EngineApi, write: EngineEmit, internalDirec
 export async function streamEngineEvents(
   api: EngineApi,
   emit: EngineEmit,
-  options: { signal: AbortSignal; internalDirectories?: () => Promise<EngineInternalDirectories>; /** 事件流上收到任何一帧(含心跳注释帧)。 */ onActivity?: () => void },
+  options: {
+    signal: AbortSignal
+    internalDirectories?: () => Promise<EngineInternalDirectories>
+    /** 事件流上收到任何一帧(含心跳注释帧)。 */
+    onActivity?: () => void
+    /** 会话 → 目录的记账(客户端那一份)。 */
+    directories?: ReturnType<typeof createSessionDirectories>
+  },
 ) {
   const { signal } = options
-  const project = createProjector(api, emit, options.internalDirectories, signal)
+  const project = createProjector(api, emit, options.internalDirectories, signal, options.directories)
   const aborted = new Promise<void>((resolve) => (signal.aborted ? resolve() : signal.addEventListener("abort", () => resolve(), { once: true })))
   try {
     for await (const event of api.event.subscribe({ signal, onActivity: options.onActivity })) {

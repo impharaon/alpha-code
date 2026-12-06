@@ -405,7 +405,8 @@ function mountCloudEntry(id: string, kind: CloudPipelineSpec["pipelineKind"], re
     ...bundledCatalog.entries.find((entry) => entry.id === (kind === "office-report" ? "cloud:docs" : id))!,
     id,
     displayName: id,
-    installSpec: { ...spec, pipelineKind: kind },
+    // §4.6 / R9:文本字段只由 inputContract 生成 —— 每种任务带上它自己的契约。
+    installSpec: { ...spec, pipelineKind: kind, inputContract: [{ field: kind === "research" ? "input.question" : kind === "docs" ? "input.code" : "input.topic", description: "", required: true }] },
   } as CatalogEntry
   const envelopes: CloudJobEnvelope[] = []
   const reads: unknown[][] = []
@@ -469,10 +470,11 @@ describe("#1509 customization center cloud entries", () => {
     const input = document.querySelector<HTMLTextAreaElement>("textarea")
     expect(input).not.toBeNull()
     const button = document.querySelector<HTMLButtonElement>("[data-cloud-input]")!
-    expect(button.disabled).toBe(true)
+    expect(button.getAttribute("aria-disabled")).toBe("true")
     input!.value = "  Input for the cloud task  "
     input!.dispatchEvent(new Event("input", { bubbles: true }))
-    button.click()
+    // 带禁用原因的按钮与不带原因的按钮外层不同(ADR-057 的原因提示包着它),填好之后重新取一次。
+    document.querySelector<HTMLButtonElement>("[data-cloud-input]")!.click()
     await flush()
     expect(harness.envelopes).toHaveLength(1)
     expect(harness.envelopes[0]).toMatchObject({ autonomy: requestFixture.autonomy, kind, input: { [field]: "Input for the cloud task" } })
@@ -540,7 +542,13 @@ test("package authorization and the installed card display skills without a bund
     confirm.openPackage(state)
     expect(confirm.packagePlanIncluded().map(item => item.componentId)).toEqual(["skill:source-skill"])
   })
-  Object.defineProperty(window, "api", { configurable: true, value: { ext: { packageAuthorization: async () => ({ ok: true, items: [] }) } } })
+  // §4.5 / R8:已安装的能力来自包账本(`installedCapabilities`);目录里已经没有这个包(`packageDetail` 为 null)。
+  Object.defineProperty(window, "api", { configurable: true, value: { ext: {
+    packageAuthorization: async () => ({ ok: true, items: [] }),
+    packageDetail: async () => null,
+    installedCapabilities: async () => ({ packageId: "claude:package", scope: "global", presentation: { displayName: "Package", version: "1.0.0" },
+      components: [{ componentId: "skill:source-skill", kind: "skill", name: "source-skill" }], cloudEntries: [], secretNeeds: [] }),
+  } } })
   const host = document.createElement("div")
   document.body.append(host)
   disposers.push(runtime.render(() => runtime.createComponent(runtime.InstalledPackageDetail, {
@@ -548,8 +556,12 @@ test("package authorization and the installed card display skills without a bund
     label: "Package", ext: { store: { mcp: {}, receipts: [] } } as unknown as Parameters<typeof InstalledPackageDetail>[0]["ext"], menu: undefined, onBack: () => {},
   }), host))
   await flush()
-  const row = Array.from(host.querySelectorAll(".codepuppy-ext-kv-row")).find(row => row.querySelector(".k")?.textContent === zh["codepuppy.ext.packageIncludes"])!
-  expect(row.querySelector(".v")?.textContent).toBe(zh["codepuppy.ext.packageComponentCount"].replace("{{count}}", "1").replace("{{kind}}", zh["codepuppy.ext.tabSkills"]))
+  // `#1724`:按类型列出名字,不再是「1 个技能」这样的计数。
+  const group = host.querySelector('[data-package-component-group="skill"]')!
+  expect(group.querySelector(".k")?.textContent).toBe(zh["codepuppy.ext.tabSkills"])
+  expect(Array.from(group.querySelectorAll("[data-package-component-name]"), node => node.textContent)).toEqual(["source-skill"])
+  expect(host.textContent).not.toContain(zh["codepuppy.ext.packageComponentCount"].replace("{{count}}", "1").replace("{{kind}}", zh["codepuppy.ext.tabSkills"]))
+  expect(host.querySelector("[data-package-catalog-gone]")?.textContent).toBe(zh["codepuppy.ext.packageCatalogGone"])
 })
 
 // ── #1595 定制中心详情页说人话(批准稿 docs/design/2026-10-30-req236-ux-config-pages #cloud-task / #cloud-connector)──

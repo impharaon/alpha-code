@@ -26,6 +26,9 @@ export type PackageDeclarationV1 = {
 }
 export type PackageGraphAnnotationsV1 = {
   source?: PackageSourceV1; effect?: PackageEffectV1; notRunning?: PackageNotRunningV1[]; declarations?: PackageDeclarationV1[]
+  /** DESIGN-v033-plugins-preview-office §4.7: a catalog-channel package's own upstream (the manifest's source), display only.
+   *  Never an input to any decision; fields the upstream did not record may be absent. */
+  upstreamOrigin?: PackageSourceV1
 }
 export type InstallOutcomeV1 =
   | { ok: true; packageId: string; displayName: string; source: PackageSourceV1; installed: { kind: "skill" | "mcp" | "command" | "agent"; hostName: string; sourceName: string }[]; notRunning: PackageNotRunningV1[]; alreadyInstalled?: true; resolvedToCatalog?: string }
@@ -39,7 +42,10 @@ export type InstallOutcomeV1 =
 export type PackageUpdateCheckV1 =
   | { packageId: string; status: "current"; installed: string }
   | { packageId: string; status: "available"; installed: string; latest: string; upgrade: { kind: "catalog"; catalogId: string } | { kind: "candidate"; candidateId: string } }
-  | { packageId: string; status: "unknown"; reason: "unreachable" | "no-source" }
+  | { packageId: string; status: "unknown"; reason: PackageUpdateUnknownReason }
+
+/** DESIGN-v033-plugins-preview-office §4.7: `not-listed` = the catalog no longer has it; `unreachable` = the catalog could not be read. */
+export type PackageUpdateUnknownReason = "unreachable" | "no-source" | "not-listed"
 
 const REASONS = new Set<string>(["kind-not-supported-yet", "needs-plugin-files", "unresolved-app-id", "native-js-plugin", "invalid-definition", "missing-entry", "unavailable-trigger", "unsupported-host-capability", "unsupported-setting"])
 
@@ -80,7 +86,7 @@ function validDeclaration(input: unknown): boolean {
   return !input.mcp.oauth || input.mcp.oauth.clientSecret === undefined || input.mcp.oauth.clientSecret.includes("{secret:")
 }
 
-function validSource(input: unknown): boolean {
+export function validSource(input: unknown): input is PackageSourceV1 {
   if (!record(input)) return false
   if (input.kind === "catalog" || input.kind === "created") return exact(input, ["kind"])
   if (input.kind === "local-folder") return exact(input, ["kind", "path"]) && (input.path === undefined || nonempty(input.path))

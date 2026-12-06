@@ -43,7 +43,7 @@ async function fixture(failWrite = false, running = ["ses_a", "ses_b"]) {
   const mount = (sessionID: string) => {
     const host = document.createElement("div")
     document.body.append(host)
-    disposers.push(runtime.render(() => runtime.createComponent(runtime.NetworkEgressCards, { session: session(sessionID), api: service.api }), host))
+    disposers.push(runtime.render(() => runtime.createComponent(runtime.NetworkEgressCards, { viewer: { kind: "session", session: session(sessionID), tree: [session(sessionID)] }, api: service.api }), host))
     return host
   }
   return { activity, service, mount, session, setActivities }
@@ -147,7 +147,7 @@ test("提交档位绑定真实 main，远端和没有围栏的界面不发送联
   expect(await f.activity.tier({ generation: 1, directory: "/project", sessionID: "ses_a" })).toBe("ask")
   const host = document.createElement("div")
   document.body.append(host)
-  disposers.push(runtime.render(() => runtime.createComponent(runtime.SessionNetworkEgressCards, { identity: () => ({ serverKey: "http://127.0.0.1:1234", directory: "/project", sessionID: "ses_a" }) }), host))
+  disposers.push(runtime.render(() => runtime.createComponent(runtime.SessionNetworkEgressCards, { identity: () => ({ serverKey: "http://127.0.0.1:1234", directory: "/project", sessionID: "ses_a" }), visible: () => true, descendants: () => [] }), host))
   await flush()
   expect(host.querySelector("[data-network-egress-cards]")).toBeNull()
 })
@@ -167,4 +167,71 @@ test("档位上报失败只记录日志，提交可以继续且 main 保持 unkn
     expect(await f.activity.tier({ generation: 1, directory: "/project", sessionID: "ses_a" })).toBe("unknown")
     expect(warning).toHaveBeenCalledTimes(2)
   } finally { report.mockRestore(); warning.mockRestore() }
+})
+
+test("#1956 隐藏的对话停靠区不登记为观看者；窗口级宿主在 body 下的豁免层里给出卡片并能决定", async () => {
+  const f = await fixture(false, ["ses_a"])
+  Object.defineProperty(window, "api", { configurable: true, value: { awaitInitialization: async () => ({ url: "http://127.0.0.1:1234" }), networkEgress: f.service.api } })
+  runtime.setSandboxStateForTests({ status: "ready", generation: 1, reason: "boot", fence: "applied" })
+  const list = spyOn(f.service.api, "listApprovals")
+  try {
+    const request = f.service.request("oauth.example.com", 443)
+    const dock = document.createElement("div")
+    document.body.append(dock)
+    const [visible, setVisible] = runtime.createSignal(false)
+    disposers.push(runtime.render(() => runtime.createComponent(runtime.SessionNetworkEgressCards, { identity: () => ({ serverKey: "sidecar", directory: "/project", sessionID: "ses_a" }), visible, descendants: () => ["ses_child"] }), dock))
+    await flush()
+    expect(list).not.toHaveBeenCalled()
+    const shell = document.createElement("div")
+    document.body.append(shell)
+    disposers.push(runtime.render(() => runtime.createComponent(runtime.WindowNetworkEgressHost, { api: f.service.api, active: () => true }), shell))
+    await flush()
+    const host = document.querySelector<HTMLElement>(`[${runtime.MODAL_EXEMPT_ATTR}]`)!
+    expect(host.textContent).toContain("oauth.example.com:443")
+    expect(host.parentElement?.parentElement).toBe(document.body)
+    expect(list.mock.calls.map(([input]) => (input as { viewer: { kind: string } }).viewer.kind)).toContain("window")
+    setVisible(true)
+    await flush()
+    const sessionCall = list.mock.calls.map(([input]) => (input as { viewer: { kind: string; tree?: Array<{ sessionID: string }> } }).viewer).find((viewer) => viewer.kind === "session")
+    expect(sessionCall?.tree?.map((ref) => ref.sessionID)).toEqual(["ses_a", "ses_child"])
+    host.querySelector<HTMLElement>('[data-network-egress-decision="deny"]')!.click()
+    expect(await request).toBe("user-denied")
+  } finally { list.mockRestore() }
+})
+
+// DESIGN-v033-plugins-preview-office §4.2:窗口级宿主看的是停靠区有没有真的绑上本机会话的观看者,不是「是不是在看一个会话」。
+// 自动化引擎上的会话、SSH 会话、已经不在的会话都绑不上本机会话 —— 这时请求由窗口级宿主列,不能两边都没人列。
+test("the window host lists while the dock has no bound local session viewer, and steps aside once one is bound", async () => {
+  const f = await fixture(false, ["ses_a"])
+  Object.defineProperty(window, "api", { configurable: true, value: { awaitInitialization: async () => ({ url: "http://127.0.0.1:1234" }), networkEgress: f.service.api } })
+  runtime.setSandboxStateForTests({ status: "ready", generation: 1, reason: "boot", fence: "applied" })
+  void f.service.request("oauth.example.com", 443)
+  const [identity, setIdentity] = runtime.createSignal<{ serverKey: string; directory: string; sessionID: string } | undefined>({ serverKey: "automation", directory: "/project", sessionID: "ses_a" })
+  const [visible, setVisible] = runtime.createSignal(true)
+  const dock = document.createElement("div")
+  document.body.append(dock)
+  disposers.push(runtime.render(() => runtime.createComponent(runtime.SessionNetworkEgressCards, { identity, visible, descendants: () => [] }), dock))
+  const shell = document.createElement("div")
+  document.body.append(shell)
+  disposers.push(runtime.render(() => runtime.createComponent(runtime.WindowNetworkEgressHost, { api: f.service.api }), shell))
+  const windowHost = () => document.querySelector<HTMLElement>(".a-network-egress-host")
+  await flush()
+  // 自动化引擎上的会话:停靠区绑不上本机会话,窗口级宿主列出这张卡。
+  expect(dock.querySelector("[data-network-egress-cards]")).toBeNull()
+  expect(windowHost()?.textContent).toContain("oauth.example.com:443")
+  // 换到本机会话:停靠区绑上观看者并列出卡,窗口级宿主让开。
+  setIdentity({ serverKey: "sidecar", directory: "/project", sessionID: "ses_a" })
+  await flush()
+  expect(dock.textContent).toContain("oauth.example.com:443")
+  expect(windowHost()).toBeNull()
+  // 停靠区藏起来(离开对话模式)或会话已经不在:窗口级宿主重新列。
+  setVisible(false)
+  await flush()
+  expect(windowHost()?.textContent).toContain("oauth.example.com:443")
+  setVisible(true)
+  await flush()
+  expect(windowHost()).toBeNull()
+  setIdentity(undefined)
+  await flush()
+  expect(windowHost()?.textContent).toContain("oauth.example.com:443")
 })

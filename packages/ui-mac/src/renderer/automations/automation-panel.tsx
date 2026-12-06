@@ -19,6 +19,8 @@ import { automationFilter, automationMatchesFilter, automationOpen, automationRe
 import { automationActionCopy, scheduleRefusalCopy } from "./schedule-refusal-copy"
 import { cloudDisabledReasonCopy } from "./cloud-disabled-reason-copy"
 import { fmtWhen } from "./automation-when"
+import { CloudJobResultSheet } from "./cloud-job-result"
+import { Button } from "../design-system"
 import "./automation-panel.css"
 
 type ListedTask = AutomationTask & { nextFireAt: number | null; running: boolean }
@@ -104,6 +106,8 @@ export function AutomationPanel(props: { mount?: HTMLElement } = {}) {
   // 视图:list(默认)/ edit(新建或编辑,editing=null 为新建)
   const [view, setView] = createSignal<"list" | "edit">("list")
   const [editing, setEditing] = createSignal<ListedTask | null>(null)
+  /** 打开着的云作业结果(DESIGN-v033-plugins-preview-office §4.9):目录 = 任务项目,jobId 同时是结果 run 的 runId。 */
+  const [jobResult, setJobResult] = createSignal<{ directory: string; jobId: string; title: string } | undefined>()
 
   // 新建一句话输入
   const [nlInput, setNlInput] = createSignal("")
@@ -346,7 +350,8 @@ export function AutomationPanel(props: { mount?: HTMLElement } = {}) {
   }
 
   const openSession = async (task: ListedTask, rec: AutomationRunRecord) => {
-    const sessionID = rec.sessionID
+    // `#1951`:只有本机运行留下的会话可打开;旧记录(只有会话字段、没有 target)不迁移、不推断。
+    const sessionID = rec.target?.kind === "local-session" ? rec.target.sessionID : undefined
     if (!sessionID) return
     // #925:key 在点击那一刻取。缺席 ⇒ 引擎侧身份不成立(sidecar 未就绪/重启中)——run 列表走
     // IPC 照样能显示,所以这里**到得了**;如实提示,不挑一个 server 瞎跳(fail-closed)。
@@ -412,8 +417,16 @@ export function AutomationPanel(props: { mount?: HTMLElement } = {}) {
                     {t("codepuppy.auto.pauseAll")}
                   </label>
                 </div>
-                <Show when={authState().status === "logged-in" && authState().mode === "platform"}>
-                  <p class="codepuppy-auto-hint">{t("codepuppy.auto.platformCost")}</p>
+                {/* `#1965`:额度说明按任务的执行位置:有本机任务(或还没有任务)说本机那句,有云端任务说云端那句,两种都有两句都在。 */}
+                <Show when={authState().status === "logged-in" && authState().mode === "platform" && (tasks().length === 0 || tasks().some((task) => task.execution !== "cloud"))}>
+                  <p class="codepuppy-auto-hint" data-codepuppy-auto-cost="local">
+                    {t("codepuppy.auto.platformCost")}
+                  </p>
+                </Show>
+                <Show when={tasks().some((task) => task.execution === "cloud")}>
+                  <p class="codepuppy-auto-hint" data-codepuppy-auto-cost="cloud">
+                    <b>{t("codepuppy.auto.cloudRunTitle")}</b> {t("codepuppy.auto.cloudRunLimit")}
+                  </p>
                 </Show>
 
                 {/* 一句话新建 */}
@@ -788,8 +801,11 @@ export function AutomationPanel(props: { mount?: HTMLElement } = {}) {
                     </div>
                   </Show>
 
-                  <Show when={authState().status === "logged-in" && authState().mode === "platform"}>
-                    <p class="codepuppy-auto-hint">{t("codepuppy.auto.platformCost")}</p>
+                  {/* `#1965`:选云端时额度与时长的说明在上面四行运行条件里,这里不再说本机那句。 */}
+                  <Show when={authState().status === "logged-in" && authState().mode === "platform" && fExec() === "local"}>
+                    <p class="codepuppy-auto-hint" data-codepuppy-auto-cost="local">
+                      {t("codepuppy.auto.platformCost")}
+                    </p>
                   </Show>
                   <Show when={fErr()}>
                     <p class="codepuppy-auto-err">{fErr()}</p>
@@ -827,10 +843,27 @@ export function AutomationPanel(props: { mount?: HTMLElement } = {}) {
                             <span class="codepuppy-auto-hist-sum" title={rec.summary}>
                               {rec.summary ?? ""}
                             </span>
-                            <Show when={rec.sessionID}>
+                            <Show when={rec.target?.kind === "local-session"}>
                               <button class="codepuppy-ext-link" onClick={() => openSession(editing()!, rec)}>
                                 {t("codepuppy.auto.openSession")}
                               </button>
+                            </Show>
+                            <Show when={rec.target?.kind === "cloud-job" ? rec.target : undefined}>
+                              {(job) => (
+                                <Button
+                                  size="xs"
+                                  variant="ghost"
+                                  onClick={() =>
+                                    setJobResult({
+                                      directory: editing()!.target.projectDir,
+                                      jobId: job().jobId,
+                                      title: `${editing()!.name} · ${d.getMonth() + 1}/${d.getDate()} ${pad(d.getHours())}:${pad(d.getMinutes())}`,
+                                    })
+                                  }
+                                >
+                                  {t("codepuppy.auto.viewResult")}
+                                </Button>
+                              )}
                             </Show>
                             <Show when={rec.runDir}>
                               <button class="codepuppy-ext-link" onClick={() => void window.api.openPath(rec.runDir!)}>
@@ -847,6 +880,19 @@ export function AutomationPanel(props: { mount?: HTMLElement } = {}) {
             </div>
           </div>
         </div>
+        <Show when={jobResult()} keyed>
+          {(result) => (
+            <CloudJobResultSheet
+              open={true}
+              onOpenChange={(next) => {
+                if (!next) setJobResult(undefined)
+              }}
+              directory={result.directory}
+              jobId={result.jobId}
+              title={result.title}
+            />
+          )}
+        </Show>
       </Portal>
     </Show>
   )

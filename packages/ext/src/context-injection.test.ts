@@ -1135,11 +1135,16 @@ describe("AC3 库存:一处列全,快照逐字节比对(codepuppy-check 第 [12/
   })
 })
 
- test("联网 notice 的 system 与 result 登记共用固定说明", () => {
+ test("联网 notice 按五种情形各一句,每句的 system 与 result 登记共用同一说明(#1757)", () => {
+  const situations = ["waiting", "user-denied", "non-public", "timed-out", "unavailable"]
   const rows = CONTEXT_INJECTIONS.filter((entry) => entry.id.startsWith("network.egress.notice."))
-  expect(rows.map((row) => [row.id, row.sink])).toEqual([["network.egress.notice.system", "system"], ["network.egress.notice.result", "tool-failure"]])
-  expect(contextText("network.egress.notice.system")).toBe(contextText("network.egress.notice.result"))
-  expect(contextText("network.egress.notice.result")).toContain("请等待决定或获准后重试，不要排查网络或绕开代理。")
+  expect(rows.map((row) => [row.id, row.sink])).toEqual(
+    situations.flatMap((situation) => [[`network.egress.notice.${situation}.system`, "system"], [`network.egress.notice.${situation}.result`, "tool-failure"]]),
+  )
+  for (const situation of situations) {
+    expect(contextText(`network.egress.notice.${situation}.system`)).toBe(contextText(`network.egress.notice.${situation}.result`))
+    expect(contextText(`network.egress.notice.${situation}.result`)).toContain("不要排查网络或绕开代理。")
+  }
 })
 
 it.live("package idle cleanup preserves the context-bearing event unchanged", () => Effect.gen(function* () {

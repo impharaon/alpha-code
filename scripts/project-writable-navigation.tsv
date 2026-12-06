@@ -50,6 +50,8 @@ packages/ui-mac/src/renderer/index.tsx	navigateToDeepLink	navigate	1	consume:dee
 packages/ui-mac/src/renderer/index.tsx	Window	reference openProject	2	reference:R1
 packages/ui-mac/src/renderer/index.tsx	openFile	startChat	1	consume:user-consume
 packages/ui-mac/src/renderer/index.tsx	openFile	reference startChat	1	reference:R1
+packages/ui-mac/src/renderer/index.tsx	Window	startChat	1	consume:user-consume
+packages/ui-mac/src/renderer/index.tsx	Window	reference startChat	2	reference:R1
 packages/ui-mac/src/renderer/index.tsx	onNewChat	startChat	1	consume:user-consume
 packages/ui-mac/src/renderer/index.tsx	onNewChat	reference startChat	1	reference:R1
 packages/ui-mac/src/renderer/index.tsx	onOpenSession	reference openSession	1	reference:R2

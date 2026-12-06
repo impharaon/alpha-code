@@ -270,3 +270,17 @@
 .a-network-egress-card .a-permission-resources code {
   overflow-wrap: anywhere;
 }
+
+/* 窗口级出网批准宿主(DESIGN-v033-plugins-preview-office §4.2):body 下的非模态顶层,高于模态层,窗口上沿居中。 */
+.a-network-egress-host {
+  position: fixed;
+  top: var(--a-space-4);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: var(--a-z-toast);
+  width: min(440px, calc(100vw - var(--a-space-8)));
+}
+
+.a-network-egress-host:not(:has([data-network-egress-request], [role="alert"])) {
+  display: none;
+}

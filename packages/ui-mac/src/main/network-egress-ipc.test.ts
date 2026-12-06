@@ -24,6 +24,13 @@ test("批准 IPC 只接受产品窗口 main frame 和严格输入，档位不接
     expect(await invoke("set-tier", { session, tier: "ask" })).toMatchObject({ ok: true })
     expect(await activity.tier(session)).toBe("ask")
     expect(events.length).toBeGreaterThan(0)
+    // #1956:列出带显式观看者;窗口观看者没有会话,会话观看者带本会话及其后代。
+    expect(await invoke("list-approvals", { viewer: { kind: "window" } })).toEqual({ ok: true, value: [] })
+    expect(await invoke("list-approvals", { viewer: { kind: "session", session, tree: [session] } })).toEqual({ ok: true, value: [] })
+    expect(await invoke("list-approvals", { session })).toEqual({ ok: false, code: "invalid-input" })
+    expect(await invoke("list-approvals", { viewer: { kind: "window", session } })).toEqual({ ok: false, code: "invalid-input" })
+    expect(await invoke("list-approvals", { viewer: { kind: "session", session, tree: [{ ...session, directory: "relative" }] } })).toEqual({ ok: false, code: "invalid-input" })
+    expect(await invoke("list-approvals", { viewer: { kind: "session", session, tree: "all" } })).toEqual({ ok: false, code: "invalid-input" })
     expect(await invoke("decide", { requestID: "made-up", decision: "allow-persist" })).toEqual({ ok: false, code: "not-found" })
     expect(await invoke("decide", { requestID: "made-up", decision: "allow-persist", host: "anything.com" })).toEqual({ ok: false, code: "invalid-input" })
     expect(await invoke("revoke", { site: { kind: "domain", value: "*.com" } })).toEqual({ ok: false, code: "invalid-input" })

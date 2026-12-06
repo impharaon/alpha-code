@@ -15,7 +15,9 @@ import type { AuthState } from "../../preload/types"
 import { subscribeAuthState } from "../auth-recovery"
 import type { ApprovalReceipt, ApprovalRequest, PermissionRequest } from "../../shared/engine-types"
 import { useServerSync } from "../stores/engine-sync"
-import { resolveApprovalAgent, toApprovalRequest } from "../services/engine-approvals"
+import { toApprovalRequest } from "../services/engine-approvals"
+import { resolveRequestAgent } from "../stores/pending-requests"
+import { t } from "../i18n"
 
 /**
  * 审批面的数据源 = 服务器同步 store 里当前工作区目录的待审请求;交出前经收据账本记下快照指纹(sha256),
@@ -31,8 +33,9 @@ export function PermissionWatcher(props: {
   const sync = useServerSync()
   const approval = async (request: PermissionRequest): Promise<ApprovalRequest> => {
     const directory = props.directory()
-    const messages = directory ? sync.directory(directory).state.message[request.sessionID] : undefined
-    return toApprovalRequest(request, await sync.ledger.show(request), resolveApprovalAgent(messages, request.tool?.messageID))
+    // §4.1:「谁在请求」依次取已载入消息 → 本目录 store 的会话记录 → 一次 session.get;子助手的请求不再因消息没载入被判未核实。
+    const shown = await sync.ledger.show(request)
+    return toApprovalRequest(request, shown, directory ? await resolveRequestAgent(sync, directory, request) : undefined)
   }
   const feed = createPermissionV2Feed({
     list: async () => {
@@ -60,6 +63,13 @@ export function PermissionWatcher(props: {
   )
   // 工作区目录换了就整份重读(那个目录自己的待审请求)。
   createEffect(on(props.directory, () => feed.load()))
+  // §4.1:子会话发起的请求在卡头标出来源(子会话 + 标题);本目录 store 里这条会话记录有 parentID 才算子会话。
+  const sourceOf = (request: ApprovalRequest) => {
+    const directory = props.directory()
+    const session = directory ? sync.directory(directory).state.session.find((item) => item.id === request.sessionID) : undefined
+    if (!session?.parentID) return undefined
+    return session.title ? `${t("codepuppy.session.childTitle")} · ${session.title}` : t("codepuppy.session.childTitle")
+  }
   // REQ-236 `#1575`:「在此项目中始终允许」存进登录账户的分区、未登录存进匿名分区 —— 卡上的范围行据此写。
   const [auth, setAuth] = createSignal<AuthState>()
   onCleanup(subscribeAuthState(setAuth))
@@ -94,6 +104,7 @@ export function PermissionWatcher(props: {
         return (
           <PermissionDialog
             request={raw}
+            source={sourceOf(raw)}
             directoryContext={props.directoryContext}
             onConflict={() => void feed.load()}
             projectID={props.projectID}

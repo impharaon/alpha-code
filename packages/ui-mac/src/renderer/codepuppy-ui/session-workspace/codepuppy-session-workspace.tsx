@@ -8,7 +8,7 @@ import { t } from "../../i18n"
 import type { CodePuppyProjectsApi } from "../../sidebar/use-projects"
 import { abortUserTurn } from "./user-stopped-turns"
 import { pushToast } from "../Toast"
-import { createPreviewStore, pendingWorkspaceFile, takeWorkspaceFile, type PreviewSource } from "../../features/preview"
+import { createPreviewStore, pendingPreview, takePreview, type PreviewSource } from "../../features/preview"
 import { setRightPanelOpen } from "./right-panel-state"
 import { TimelineRichProvider } from "../session-timeline/timeline-markdown"
 import { reviewChangeCount } from "../session-rail/review/review-core"
@@ -133,12 +133,12 @@ export function CodePuppySessionWorkspace(props: { projects: CodePuppyProjectsAp
     preview.open(source)
     setRightPanelOpen(true)
   }
-  // ⌘K 文件结果:外壳投递到本目录的文件,在预览页签打开(取走即清)。
+  // ⌘K 文件结果与云作业交付项:外壳投递到本目录的来源,补上本页的工作区身份后在预览页签打开(取走即清)。
   createEffect(() => {
-    pendingWorkspaceFile()
+    pendingPreview()
     const identity = current()?.identity
-    const relPath = takeWorkspaceFile(identity?.directory)
-    if (identity && relPath) showPreview({ kind: "WorkspaceFile", workspace: { serverKey: identity.serverKey, directory: identity.directory }, relPath })
+    const target = takePreview(identity?.directory)
+    if (identity && target) showPreview({ ...target, workspace: { serverKey: identity.serverKey, directory: identity.directory } } as PreviewSource)
   })
   // #554:真引擎 channel(I8 三元身份铸造)。TerminalProvider 随上游 SessionProviders 包住
   // 本叶,适配器可直接消费;引擎或会话身份缺席时为 undefined,面板 fail-closed 空态。

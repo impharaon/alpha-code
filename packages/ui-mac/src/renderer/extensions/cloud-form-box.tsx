@@ -20,6 +20,18 @@ import { failureCopy } from "./cloud-failure-copy"
 import { createCloudJobLifecycle, dispatchError, type CloudJobState } from "./cloud-job-lifecycle"
 import { CloudPreflightArea, createCloudPreflight } from "./cloud-preflight"
 import { markAccountSummaryStale } from "../account-summary"
+import { Button, Textarea } from "../design-system"
+
+/** §4.6 / R9:契约字段的载荷键 —— 去掉 `input.` 前缀(官方样例 `input.code` → `code`),没有前缀的照原样用。 */
+const payloadKey = (field: string) => (field.startsWith("input.") ? field.slice("input.".length) : field)
+/** 载荷键的中文说法;字典里没有的键,标签就是键名本身(客户端不按字段名猜控件)。 */
+const FIELD_LABEL_KEYS = {
+  question: "codepuppy.ext.cloudQuestion",
+  code: "codepuppy.ext.cloudCode",
+  topic: "codepuppy.ext.cloudTopic",
+  type: "codepuppy.ext.cloudDocType",
+} as const
+const fieldLabel = (key: string) => (key in FIELD_LABEL_KEYS ? t(FIELD_LABEL_KEYS[key as keyof typeof FIELD_LABEL_KEYS]) : key)
 
 
 /** 定制中心云条目的唯一表单入口:有 `cloud`(cloud@1 描述)画描述表单,有 `spec` 画旧式管线条目。 */
@@ -277,7 +289,8 @@ function uploadError(code: Extract<CloudUploadResult, { status: "failed" }>["err
   return dispatchError(code, "codepuppy.ext.cloudUnknownUpload")
 }
 
-/** 旧式管线条目(签名目录里没有 `fields` 的云条目):code-review 走 diff / 显式文件上传,其余是一个文本框。
+/** 旧式管线条目(签名目录里没有 `fields` 的云条目):code-review 走 diff / 显式文件上传;其余的文本字段
+ *  全部由 `inputContract` 生成(§4.6 / R9),office-report 的格式由目录身份决定、不渲染成输入框。
  *  `#624`:`ready` 是**放行**判据(恢复中为 false);`recovering` 只改那句「为什么不能点」——
  *  恢复中说「需登录」是假话,用户已经登录了。 */
 function PipelineEntryForm(props: { entryId?: string; spec: CloudPipelineSpec; ready: boolean; recovering?: boolean }) {
@@ -285,7 +298,7 @@ function PipelineEntryForm(props: { entryId?: string; spec: CloudPipelineSpec; r
     diffSource: "worktree" | "last-commit" | null
     consent: ConsentState | null
     consentBusy: boolean
-    input: string
+    values: Record<string, string>
   }>({
     phase: "idle",
     err: "",
@@ -298,7 +311,7 @@ function PipelineEntryForm(props: { entryId?: string; spec: CloudPipelineSpec; r
     transparent: false,
     consent: null,
     consentBusy: false,
-    input: "",
+    values: {},
     result: "",
     files: [],
   })
@@ -398,15 +411,18 @@ function PipelineEntryForm(props: { entryId?: string; spec: CloudPipelineSpec; r
   const format = () => props.entryId === "cloud:word" ? "docx"
     : props.entryId === "cloud:excel" ? "xlsx"
     : props.entryId === "cloud:powerpoint" ? "pptx" : undefined
-  const inputLabel = () => t(props.spec.pipelineKind === "research"
-    ? "codepuppy.ext.cloudQuestion"
-    : props.spec.pipelineKind === "docs" ? "codepuppy.ext.cloudCode" : "codepuppy.ext.cloudTopic")
+  const textFields = () =>
+    props.spec.pipelineKind === "code-review"
+      ? []
+      : props.spec.inputContract
+          .map((item) => ({ key: payloadKey(item.field), description: item.description, required: item.required === true }))
+          .filter((item) => !(props.spec.pipelineKind === "office-report" && item.key === "format"))
+  const valueOf = (key: string) => (state.values[key] ?? "").trim()
+  const missing = () => textFields().find((field) => field.required && !valueOf(field.key))
   const runInput = async () => {
-    const input = props.spec.pipelineKind === "research"
-      ? { question: state.input.trim() }
-      : props.spec.pipelineKind === "docs"
-        ? { code: state.input.trim() }
-        : { topic: state.input.trim(), format: format() }
+    // 可选字段留空就不出现在载荷里,平台用自己的默认值。
+    const filled = Object.fromEntries(textFields().flatMap((field) => (valueOf(field.key) ? [[field.key, valueOf(field.key)]] : [])))
+    const input = props.spec.pipelineKind === "office-report" ? { ...filled, format: format() } : filled
     setState({ phase: "dispatching", err: "", errAction: null, savedDir: "", result: "", files: [] })
     preflight.releaseVerdict()
     const picked = await window.api.openDirectoryPicker({ title: t("codepuppy.ext.cloudPickResults") })
@@ -464,20 +480,29 @@ function PipelineEntryForm(props: { entryId?: string; spec: CloudPipelineSpec; r
           </button>
         </Show>
         <Show when={props.spec.pipelineKind !== "code-review"}>
-          <label style={{ width: "100%" }}>
-            {inputLabel()}
-            <textarea class="codepuppy-ext-ddoc" style={{ width: "100%" }} rows={6} aria-label={inputLabel()} value={state.input}
-              disabled={!props.ready || busy()} onInput={(event) => {
-                setState("input", event.currentTarget.value)
-                preflight.releaseVerdict()
-              }} />
-          </label>
+          <For each={textFields()}>
+            {(field) => (
+              // 每次输入都解除预检结论(与原来的原生输入框同一时机;值没变的输入事件也算)。
+              <div data-cloud-text-field={field.key} style={{ width: "100%" }} onInput={() => preflight.releaseVerdict()}>
+                <Textarea
+                  label={fieldLabel(field.key)}
+                  description={field.description}
+                  required={field.required}
+                  rows={field.required ? 6 : 2}
+                  value={state.values[field.key] ?? ""}
+                  disabled={!props.ready || busy()}
+                  onChange={(value) => setState("values", field.key, value)}
+                />
+              </div>
+            )}
+          </For>
           <CloudPreflightArea preflight={preflight} busy={busy()} />
-          <button class="codepuppy-ext-add" data-variant="primary" data-cloud-input=""
-            disabled={!props.ready || busy() || !state.input.trim() || (props.spec.pipelineKind === "office-report" && !format())}
+          <Button variant="primary" data-variant="primary" data-cloud-input=""
+            disabled={!props.ready || busy() || (props.spec.pipelineKind === "office-report" && !format())}
+            disabledReason={props.ready && !busy() && missing() ? { message: t("codepuppy.ext.cloudFieldRequired", { name: fieldLabel(missing()!.key) }) } : undefined}
             onClick={() => void runInput()}>
             {t(state.phase === "dispatching" ? "codepuppy.ext.cloudDispatching" : state.phase === "running" ? "codepuppy.ext.cloudRunning" : "codepuppy.ext.cloudStart")}
-          </button>
+          </Button>
         </Show>
         <Show when={!props.ready}>
           <span class="codepuppy-ext-meta">

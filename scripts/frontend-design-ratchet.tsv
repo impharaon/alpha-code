@@ -83,8 +83,7 @@ packages/ui-mac/src/renderer/codepuppy-ui/session-timeline/session-timeline-view
 packages/ui-mac/src/renderer/codepuppy-ui/session-workspace/session-composer-dock.tsx	intrinsic-control	4
 packages/ui-mac/src/renderer/codepuppy-ui/session-workspace/session-question-card.tsx	html-title	1
 packages/ui-mac/src/renderer/codepuppy-ui/session-workspace/session-question-card.tsx	intrinsic-control	4
-packages/ui-mac/src/renderer/codepuppy-ui/session-workspace/session-workspace-shell.tsx	intrinsic-control	6
-packages/ui-mac/src/renderer/codepuppy-ui/session-workspace/session-workspace-shell.tsx	role-spoof	2
+packages/ui-mac/src/renderer/codepuppy-ui/session-workspace/session-workspace-shell.tsx	intrinsic-control	5
 packages/ui-mac/src/renderer/codepuppy-ui/session-workspace/session-workspace-test-runtime.tsx	test-runtime-file	1
 packages/ui-mac/src/renderer/codepuppy-ui/settings-tools.tsx	html-title	2
 packages/ui-mac/src/renderer/codepuppy-ui/settings-tools.tsx	intrinsic-control	4
@@ -96,7 +95,7 @@ packages/ui-mac/src/renderer/dev/surface-map-inspector.tsx	intrinsic-control	8
 packages/ui-mac/src/renderer/dev/surface-map-inspector.tsx	role-spoof	1
 packages/ui-mac/src/renderer/extensions/builtin-controls-panel.tsx	html-title	2
 packages/ui-mac/src/renderer/extensions/builtin-controls-panel.tsx	intrinsic-control	9
-packages/ui-mac/src/renderer/extensions/cloud-form-box.tsx	intrinsic-control	14
+packages/ui-mac/src/renderer/extensions/cloud-form-box.tsx	intrinsic-control	12
 packages/ui-mac/src/renderer/extensions/ext-authz.tsx	intrinsic-control	1
 packages/ui-mac/src/renderer/extensions/ext-presentation.tsx	html-title	1
 packages/ui-mac/src/renderer/extensions/ext-presentation.tsx	intrinsic-control	7

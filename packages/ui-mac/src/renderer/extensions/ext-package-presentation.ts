@@ -1,4 +1,4 @@
-import { isSourceCommandFailure } from "../../shared/plugin-install"
+import { isSourceCommandFailure, type PackageSourceV1 } from "../../shared/plugin-install"
 import { UNAVAILABLE_PLUGIN_HOOKS } from "@codepuppy/kernel/plugin-hook-events"
 import type { PluginSourceIdV1 } from "../../main/plugin-sources"
 import type {
@@ -63,29 +63,35 @@ export function installSourceLabelKey(source: unknown) {
   return typeof known === "string" ? known : undefined
 }
 
-/** Display-only graph projection; package names and prefixes never establish provenance. */
-export function installedPackagePresentation(pack: Pick<InstalledPackageV1, "source" | "origin" | "notRunning" | "languageServers">) {
-  const source = pack.source
-  const sourceKey = source?.kind === "created" ? "codepuppy.ext.packageSourceMine"
-    : !source ? pack.origin === "catalog" ? pluginSourceLabelKey("catalog") : "codepuppy.ext.packageSourceLocal"
-    : source.kind === "local-folder" ? "codepuppy.ext.packageSourceLocal"
-    : source.kind === "git" ? "codepuppy.ext.packageSourceGit"
+function sourceLabelKey(source: PackageSourceV1) {
+  return source.kind === "created" ? "codepuppy.ext.packageSourceMine" as const
+    : source.kind === "local-folder" ? "codepuppy.ext.packageSourceLocal" as const
+    : source.kind === "git" ? "codepuppy.ext.packageSourceGit" as const
     : pluginSourceLabelKey(source.kind === "marketplace" ? source.ecosystem === "claude" ? "claude-marketplace" : "codex-marketplace" : source.kind === "npm" ? "opencode-npm" : source.kind)
+}
+
+/** Where a source points, field by field; a field the source did not record (a catalog's upstream may lack a commit) is left out. */
+function sourceDetailOf(source: PackageSourceV1 | undefined) {
+  const parts = source?.kind === "local-folder" ? [source.path]
+    : source?.kind === "git" ? [source.repository, source.ref, source.commit?.slice(0, 12), source.path]
+    : source?.kind === "marketplace" ? [source.repository, source.commit, source.path]
+    : source?.kind === "npm" ? [source.name, source.version]
+    : source?.kind === "mcp-registry" ? [source.serverName, source.version]
+    : []
+  return parts.filter(Boolean).join(" · ") || undefined
+}
+
+/** Display-only graph projection; package names and prefixes never establish provenance. */
+export function installedPackagePresentation(pack: Pick<InstalledPackageV1, "source" | "upstreamOrigin" | "origin" | "notRunning" | "languageServers">) {
+  const source = pack.source
+  const sourceKey = source ? sourceLabelKey(source) : pack.origin === "catalog" ? pluginSourceLabelKey("catalog") : "codepuppy.ext.packageSourceLocal"
+  const upstream = pack.upstreamOrigin
 
   return {
     sourceKey,
-    sourceDetail:
-      source?.kind === "local-folder"
-        ? source.path
-        : source?.kind === "git"
-          ? [source.repository, source.ref, source.commit.slice(0, 12), source.path].filter(Boolean).join(" · ")
-          : source?.kind === "marketplace"
-        ? `${source.repository} · ${source.commit} · ${source.path}`
-        : source?.kind === "npm"
-          ? `${source.name} · ${source.version}`
-          : source?.kind === "mcp-registry"
-            ? `${source.serverName} · ${source.version}`
-            : undefined,
+    sourceDetail: sourceDetailOf(source),
+    // §4.7: a catalog package's own upstream, on its own row; display only.
+    upstream: upstream ? { key: sourceLabelKey(upstream), detail: sourceDetailOf(upstream) } : undefined,
     notRunning: (pack.notRunning ?? []).map((item) => ({
       sourceName: item.sourceName,
       reasonKey: item.reason === "unavailable-trigger" && Object.hasOwn(UNAVAILABLE_HOOK_KEYS, item.sourceName) ? UNAVAILABLE_HOOK_KEYS[item.sourceName as keyof typeof UNAVAILABLE_HOOK_KEYS] : NOT_RUNNING_KEYS[item.reason],

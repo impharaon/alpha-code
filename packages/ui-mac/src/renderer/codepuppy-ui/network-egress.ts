@@ -1,5 +1,5 @@
 import { createStore, reconcile } from "solid-js/store"
-import type { EgressApproval, NetworkEgressApi, RuntimeTier, SessionRef } from "../../shared/network-egress-wire"
+import type { EgressApproval, EgressViewer, NetworkEgressApi, RuntimeTier, SessionRef } from "../../shared/network-egress-wire"
 import { sandboxApplied, sandboxGeneration } from "./sandbox-state"
 
 /** The built-in sidecar, or the server whose key is the canonical local engine URL. */
@@ -29,7 +29,8 @@ export async function setSessionNetworkTier(identity: { serverKey?: string; dire
   }
 }
 
-export function createNetworkEgressFeed(api: NetworkEgressApi, session: SessionRef) {
+/** 一位观看者(窗口级宿主或路由会话的停靠区,DESIGN-v033-plugins-preview-office §4.2)看到的批准卡。 */
+export function createNetworkEgressFeed(api: NetworkEgressApi, viewer: EgressViewer) {
   const [state, setState] = createStore<{ cards: EgressApproval[]; ready: boolean; failed: boolean }>({ cards: [], ready: false, failed: false })
   let disposed = false
   let requested = 0
@@ -44,11 +45,12 @@ export function createNetworkEgressFeed(api: NetworkEgressApi, session: SessionR
     try {
       while (!disposed && completed < requested) {
         const current = requested
-        const result = await api.listApprovals({ session })
+        const result = await api.listApprovals({ viewer })
         if (disposed) return
         if (current !== requested) continue
         completed = current
-        if (!result.ok) { setState({ ready: false, failed: true }); return }
+        // 列不出来(例如引擎还不认得这段会话):这一处什么也不画,等下一次变化通知再列。
+        if (!result.ok) { setState({ cards: [], ready: false, failed: false }); return }
         setState("cards", reconcile(result.value, { key: "requestID" }))
         setState({ ready: true, failed: false })
       }

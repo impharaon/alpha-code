@@ -11,7 +11,7 @@ import { PROJECT_HIDDEN_DIR } from "../shared/project-hidden-dir"
 import { readProjectPrefs, writeProjectPrefs } from "./codepuppy-workdir"
 import { ecosystemInheritEnabled, detectExternal, hasExternalImportDecision, importExternalSkills, importProjectClaudeMd, withExternalImportDecision } from "./ecosystem-import"
 import { installCustomMcp, installCustomAgent } from "./packages-store/custom"
-import { installedPackages } from "./packages-store/queries"
+import { installedPackages, installedPackageCapabilities } from "./packages-store/queries"
 import { readLedgerV2, readPackageLedgerStateV1 } from "./packages-store/queries"
 import { setPackagesReload, packagesStoreDegradedReason, packagesStore, packagesStoreForRead } from "./packages-store/service"
 import { verifyVideoCall } from "./codepuppy-video-call"
@@ -403,6 +403,7 @@ ipcMain.handle(LOCAL_PACKAGE_READ_CHANNELS.listInstalledPackages, async (): Prom
         version: packageVersionFromRecordsV1(graph, state.records),
         origin: packageNodeRecord(graph, graph.root, state.records)?.origin ?? null,
         ...(graph.source ? { source: graph.source } : {}),
+        ...(graph.upstreamOrigin ? { upstreamOrigin: graph.upstreamOrigin } : {}),
         ...(graph.effect ? { effect: graph.effect } : {}),
         ...(graph.notRunning ? { notRunning: graph.notRunning } : {}),
         ...languageServersOf(graph),
@@ -450,6 +451,16 @@ ipcMain.handle("ext-package-installed", (_event: IpcMainInvokeEvent, catalogId: 
         required: node.required,
       })),
     }
+  })
+
+// DESIGN-v033-plugins-preview-office §4.5 / R8:已安装包的能力视图,只读包账本;读不出时为 null(组件按目录视图显示)。
+ipcMain.handle("ext-installed-capabilities", async (_event: IpcMainInvokeEvent, packageId: unknown, scope: unknown) => {
+    if (typeof packageId !== "string" || packageId.length === 0) return null
+    // 与其它账本读方一样,等恢复与迁移收敛后再读。
+    await ledgerReady
+    const target = scope === "global" ? "global" as const
+      : typeof scope === "object" && scope !== null && "project" in scope && typeof scope.project === "string" ? { project: scope.project } : undefined
+    return target ? installedPackageCapabilities(packageId, target) : null
   })
 
 ipcMain.handle("ext-read-builtin-skill", (_event: IpcMainInvokeEvent, builtinAssetKey: string) =>
@@ -725,7 +736,7 @@ const packageUpdates = createPackageUpdateChecker({
       const loaded = await packageAdmissionDeps.loadVerifiedCatalog()
       if (loaded.source === "none") return
       const item = loaded.catalog.usable.find(item => item.manifest.id === id)
-      return item ? item.manifest.version ?? loaded.catalog.version : undefined
+      return item ? { listed: true as const, version: item.manifest.version ?? loaded.catalog.version } : { listed: false as const }
     },
   })
 

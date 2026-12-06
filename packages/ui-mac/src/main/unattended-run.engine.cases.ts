@@ -178,6 +178,12 @@ afterAll(async () => {
 
 const echo = `CP-CALL ${JSON.stringify({ name: "execute", args: { code: 'return await tools.probe.echo({text: "unattended-proof"})' } })}`
 
+/** #1951:本机运行记录用 target 指向自动化引擎里的那段会话。 */
+function runSession(record: { target?: { kind: string; sessionID?: string } }): string {
+  if (record.target?.kind !== "local-session" || !record.target.sessionID) throw new Error(`本机运行记录应指向自动化引擎的会话,实为 ${JSON.stringify(record.target)}`)
+  return record.target.sessionID
+}
+
 function task(id: string): AutomationTask {
   return {
     id,
@@ -302,7 +308,7 @@ test("AC-04 敏感文件、子任务、项目外目录维持拒绝并写入原�
     expect(saveAutomation(job).ok).toBe(true)
     await withoutApproval(() => runAutomationNow(job.id))
     const record = getAutomation(job.id)!.lastRun!
-    const page = await client.message.list({ sessionID: record.sessionID!, order: "asc" })
+    const page = await client.message.list({ sessionID: runSession(record), order: "asc" })
     const tools = page.data.flatMap((message) =>
       message.type === "assistant" ? message.content.filter((part) => part.type === "tool") : [],
     )
@@ -347,7 +353,9 @@ test("AC-06 未登记的询问档对同一工具出卡,人工答复后才执行"
 }, 60_000)
 
 test("AC-06 注销后的续聊、真实分叉和子会话不继承无人值守权限", async () => {
-  const source = getAutomation("unattended-ask")!.lastRun!.sessionID!
+  const target = getAutomation("unattended-ask")!.lastRun!.target
+  if (target?.kind !== "local-session") throw new Error(`#1951 本机运行记录应指向自动化引擎的会话,实为 ${JSON.stringify(target)}`)
+  const source = target.sessionID
   await client.session.update({ sessionID: source, metadata: { unattended: true } })
   const fork = await client.session.fork({ sessionID: source })
   const child = await client.session.create({ parentID: source })
@@ -487,7 +495,7 @@ test("U-3 直接工具的 Tool.Error metadata 落到消息并投影", async () =
   expect(record.status).toBe("failed")
   expect(record.summary).toBe("这个任务是只读档,不能使用「cp_probe」。")
   expect(probe().runs.cp_probe).toBe(before)
-  const page = await client.message.list({ sessionID: record.sessionID!, order: "asc" })
+  const page = await client.message.list({ sessionID: runSession(record), order: "asc" })
   const tools = page.data.flatMap((message) =>
     message.type === "assistant" ? message.content.filter((part) => part.type === "tool") : [],
   )
@@ -560,8 +568,8 @@ test("投影夹具从上述真实运行消息导出,标注生产源码摘要", a
   for (const scenario of ["default", "ask", "readonly", "binding", "env", "subagent", "outside", "direct"]) {
     const record = getAutomation(`unattended-${scenario}`)?.lastRun
     if (!record) continue
-    const messages = await client.message.list({ sessionID: record.sessionID!, order: "asc", limit: 200 })
-    const emptyPage = await client.message.list({ sessionID: record.sessionID!, cursor: messages.cursor.next! })
+    const messages = await client.message.list({ sessionID: runSession(record), order: "asc", limit: 200 })
+    const emptyPage = await client.message.list({ sessionID: runSession(record), cursor: messages.cursor.next! })
     examples.push({
       scenario,
       messages: messages.data.filter((message) => message.type === "assistant" || message.type === "idle"),

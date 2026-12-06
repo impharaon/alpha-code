@@ -339,17 +339,24 @@ function withFailedTurns(source: readonly SessionMessageInfo[]): SessionMessageI
   })
 }
 
-/** 登记码前缀读回:网络层进 `metadata.codepuppyNetLayer`(回合错误卡按层选句子)。 */
-export function errorData(message: string): { message: string; metadata?: { codepuppyNetLayer: string } } {
+/**
+ * 登记码前缀读回:网络层进 `metadata.codepuppyNetLayer`(回合错误卡按层选句子)、主机名进 `codepuppyNetHost`;
+ * 其余登记码进 `codepuppyFailureCode`,不丢弃(DESIGN-v033-plugins-preview-office §4.3)。
+ */
+export function errorData(message: string): {
+  message: string
+  metadata?: { codepuppyNetLayer: string; codepuppyNetHost?: string } | { codepuppyFailureCode: string }
+} {
   const parsed = parseFailureCode(message)
   if (!parsed) return { message }
-  return { message: parsed.text, ...(isNetFailureLayer(parsed.code) ? { metadata: { codepuppyNetLayer: parsed.code } } : {}) }
+  if (!isNetFailureLayer(parsed.code)) return { message: parsed.text, metadata: { codepuppyFailureCode: parsed.code } }
+  return { message: parsed.text, metadata: { codepuppyNetLayer: parsed.code, ...(parsed.host ? { codepuppyNetHost: parsed.host } : {}) } }
 }
 
 /** ② 按 0.1.26 给同类失败的名字还原(带状态 → APIError;provider.auth → ProviderAuthError;provider.transport → APIError)。 */
 function turnError(frozen: MessageError, error: SessionStructuredError): MessageError {
   const parsed = errorData(error.message)
-  const data = error.type === "provider.transport" && !parsed.metadata ? { ...parsed, metadata: { codepuppyNetCode: "unattributed" } } : parsed
+  const data = error.type === "provider.transport" && !(parsed.metadata && "codepuppyNetLayer" in parsed.metadata) ? { ...parsed, metadata: { ...parsed.metadata, codepuppyNetCode: "unattributed" } } : parsed
   const aborted = frozen.name === "MessageAbortedError"
   if (!aborted && error.status !== undefined) return { name: "APIError", data: { ...data, statusCode: error.status, ...(error.response ? { responseBody: error.response.body } : {}) } }
   if (!aborted && error.type === "provider.auth") return { name: "ProviderAuthError", data }

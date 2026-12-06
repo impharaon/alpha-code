@@ -48,15 +48,28 @@ mock.module("../src/renderer/stores/terminal-channel", () => ({
 const { fakeEngine, fakeEngineServer, EngineProviders } = await import("./fake-engine.fixture")
 const { HomeRightPanel } = await import("../src/renderer/codepuppy-ui/home-right-panel")
 const rightPanel = await import("../src/renderer/codepuppy-ui/session-workspace/right-panel-state")
+const { requestPreview, pendingPreview, takePreview } = await import("../src/renderer/features/preview/file-request")
 const disposers: Array<() => void> = []
 
 let engine = fakeEngine()
 const listedDirectories = () => engine.calls.filter((call) => call.path === "/api/fs/list").map((call) => call.query.get("location[directory]"))
 
+// 预览里打开运行产物只会碰到这一个 IPC:清单里查不到这件(没有云端描述)⇒ 预览位如实说找不到。
+const inspected: string[] = []
+;(window as unknown as { api: unknown }).api = {
+  runArtifacts: {
+    inspect: async (directory: string, runId: string, artifactId: string) => {
+      inspected.push(`${directory}|${runId}|${artifactId}`)
+      return { ok: false, reason: "清单里没有这件" }
+    },
+  },
+}
+
 beforeEach(() => {
   engine = fakeEngine()
   Object.assign(engine.state.files, filesByDirectory)
   terminalScopes.splice(0)
+  inspected.splice(0)
   rightPanel.setRightPanelOpen(false)
   localStorage.clear()
 })
@@ -67,6 +80,7 @@ afterEach(() => {
     .reverse()
     .forEach((dispose) => dispose())
   document.body.replaceChildren()
+  void takePreview(pendingPreview()?.directory)
 })
 
 afterAll(() => GlobalRegistrator.unregister())
@@ -89,10 +103,16 @@ function mountHome(directory: () => string | undefined, serverKey: () => string 
   return host
 }
 
+// 首页右栏与会话页是同一个 SessionRightRail(DESIGN-v033-plugins-preview-office §4.11):设计系统页签 + 唯一动态「预览」;没有「审查」。
 const tabs = (host: HTMLElement) =>
-  [...host.querySelectorAll<HTMLElement>("[data-codepuppy-session-rail-tab]")].map((tab) => tab.textContent)
+  [...host.querySelectorAll<HTMLElement>(".pv-rail-root .ui-tab")].map((tab) => {
+    const name = tab.cloneNode(true) as HTMLElement
+    name.querySelectorAll(".ui-status, .ui-badge").forEach((node) => node.remove())
+    return name.textContent
+  })
+const railTab = (host: HTMLElement) => host.querySelector(".pv-rail-root")?.getAttribute("data-rail-tab")
 const files = (host: HTMLElement) =>
-  [...host.querySelectorAll<HTMLElement>("[data-codepuppy-srf-file]")].map((row) => row.getAttribute("data-codepuppy-srf-file"))
+  [...host.querySelectorAll<HTMLElement>('.pv-files [aria-label="工作区文件"] .ui-dir .nm')].map((row) => row.textContent)
 
 describe("desktop-ui-refresh BR-05 home right panel", () => {
   test("closed: nothing mounts and no directory is touched; open: only 文件 / 终端 for the selected project", async () => {
@@ -106,7 +126,7 @@ describe("desktop-ui-refresh BR-05 home right panel", () => {
     rightPanel.setRightPanelOpen(true)
     await settle()
     expect(tabs(host)).toEqual(["文件", "终端"])
-    expect(host.querySelector("[data-codepuppy-session-rail-tab='files']")!.classList.contains("a-swk-rail-tab--on")).toBe(true)
+    expect(railTab(host)).toBe("files")
     // 文件树读的是当前项目目录,没有会话也能列出来。
     expect(listedDirectories()).toEqual(["/work/alpha"])
     expect(files(host)).toEqual(["alpha-only.ts"])
@@ -140,5 +160,39 @@ describe("desktop-ui-refresh BR-05 home right panel", () => {
     setDirectory("/work/alpha")
     await settle()
     expect(tabs(host)).toEqual(["文件", "终端"])
+  })
+
+  // 云作业结果「打开」(DESIGN-v033-plugins-preview-office §4.9):窗口投递一次性预览请求后开一段这个项目的新对话,
+  // 首页 / 新对话页的右栏(都是 HomeRightPanel)见到本项目的请求先展开,取走后在唯一预览位打开这件运行产物。
+  test("a run-artifact request for this project opens the rail and shows the artifact in the one preview tab; another project's request is left alone", async () => {
+    const [directory] = solid.createSignal<string | undefined>("/work/alpha")
+    const host = mountHome(directory)
+    await settle()
+    requestPreview({ directory: "/work/beta", target: { kind: "RunArtifact", runId: "job_9", artifactId: "art_9" } })
+    await settle()
+    expect(host.querySelector("[data-codepuppy-session-rail-host]")).toBeNull()
+    expect(pendingPreview()?.directory).toBe("/work/beta")
+
+    requestPreview({ directory: "/work/alpha", target: { kind: "RunArtifact", runId: "job_42", artifactId: "art_1" } })
+    await settle()
+    await settle()
+    expect(host.querySelector("[data-codepuppy-session-rail-host]")).not.toBeNull()
+    expect(pendingPreview()).toBeUndefined()
+    expect(railTab(host)).toBe("preview")
+    expect(host.querySelector("[data-preview-source='RunArtifact']")).not.toBeNull()
+    expect(inspected).toEqual(["/work/alpha|job_42|art_1"])
+    expect(tabs(host)).toEqual(["文件", "终端", "art_1"])
+  })
+
+  test("a request posted before the project's page mounts (opening a deliverable from another project) is taken when the rail mounts on that directory", async () => {
+    requestPreview({ directory: "/work/beta", target: { kind: "RunArtifact", runId: "job_7", artifactId: "art_7" } })
+    const [directory] = solid.createSignal<string | undefined>("/work/beta")
+    const host = mountHome(directory)
+    await settle()
+    await settle()
+    expect(pendingPreview()).toBeUndefined()
+    expect(railTab(host)).toBe("preview")
+    expect(host.querySelector("[data-preview-source='RunArtifact']")).not.toBeNull()
+    expect(inspected).toEqual(["/work/beta|job_7|art_7"])
   })
 })

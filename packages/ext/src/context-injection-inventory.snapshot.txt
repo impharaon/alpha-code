@@ -23,8 +23,16 @@ instruction.codepuppy-identity                            text      instruction 
 instruction.codepuppy-identity+cloudReady                 text      instruction              787    1024   77%
 instruction.codepuppy-identity+websearch                  text      instruction              724    1024   71%
 instruction.codepuppy-identity+websearch+cloudReady       text      instruction              963    1024   94%
-network.egress.notice.result                              text      tool-failure             183    1024   18%
-network.egress.notice.system                              text      system                   183    1024   18%
+network.egress.notice.non-public.result                   text      tool-failure             137    1024   13%
+network.egress.notice.non-public.system                   text      system                   137    1024   13%
+network.egress.notice.timed-out.result                    text      tool-failure             144    1024   14%
+network.egress.notice.timed-out.system                    text      system                   144    1024   14%
+network.egress.notice.unavailable.result                  text      tool-failure             129    1024   13%
+network.egress.notice.unavailable.system                  text      system                   129    1024   13%
+network.egress.notice.user-denied.result                  text      tool-failure             159    1024   16%
+network.egress.notice.user-denied.system                  text      system                   159    1024   16%
+network.egress.notice.waiting.result                      text      tool-failure             159    1024   16%
+network.egress.notice.waiting.system                      text      system                   159    1024   16%
 sandbox.write-approved-retry                              text      tool-failure             178    1024   17%
 sandbox.write-refused                                     text      tool-failure             171    1024   17%
 tool-failure.nothing-produced                             text      tool-failure             201    1024   20%
@@ -144,7 +152,7 @@ rebrand.identity-kimi                                     rebrand   system      
 rebrand.identity-meta                                     rebrand   system                    84     512   16%
 rebrand.identity-trinity                                  rebrand   system                    97     512   19%
 rebrand.tool-use-meta                                     rebrand   system                    33     512    6%
-fragments: 144; injected bytes: 36200; declared limits total: 208384
+fragments: 152; injected bytes: 37290; declared limits total: 216576
 references (paths / verbs / definitions supplied by others — carry no Code Puppy text, not counted):
   ref.mcp                /mcp               MCP server 定义(type / url / oauth / headers):项目 MCP 经 ext 的 mcp.transform 补缺;ui-mac 主进程直写配置(codepuppy-config-injection.ts / mcp-default-deny.ts / ext-disabled-injection.ts);工具表是远端 server 的字。#1897:桌面不再注入云 MCP
   ref.schema             /$schema           ui-mac 无继承 config 时种下的 JSON Schema URL(codepuppy-config-injection.ts:91)

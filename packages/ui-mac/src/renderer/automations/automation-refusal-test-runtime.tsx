@@ -16,7 +16,7 @@ import { createSignal, onCleanup, type JSX } from "solid-js"
 import { render } from "solid-js/web"
 import { AutomationPanel } from "./automation-panel"
 import { ToastViewport } from "../codepuppy-ui/Toast"
-import { registerAutomationRunOpener, setAutomationOpen } from "./automation-state"
+import { registerAutomationRunOpener, registerRunArtifactOpener, setAutomationOpen, type RunArtifactOpener } from "./automation-state"
 import { scheduleRefusalCopy } from "./schedule-refusal-copy"
 import { automationActionCopy } from "./schedule-refusal-copy"
 import { setLocale, t } from "../i18n"
@@ -56,7 +56,30 @@ const [runNowCalls, setRunNowCalls] = createSignal<string[]>([])
 type NlLlmResult = { ok: true; name: string; schedule: AutomationTask["schedule"]; prompt: string } | { ok: false; code: string; reason: string }
 const [nlLlmResult, setNlLlmResult] = createSignal<NlLlmResult>({ ok: false, code: "automation-parse-unavailable", reason: "unused" })
 
-export { authStartCalls, cloudSyncCalls, removeCalls, runNowCalls, saveCalls, toggleCalls }
+// [#1951] 云作业结果:状态与云清单按次排(取到最后一个就一直回它);本地清单固定为空(结果只在云端)。
+const [cloudStatusResult, setCloudStatusResult] = createSignal<unknown>({ error: "unused" })
+const [cloudArtifactQueue, setCloudArtifactQueue] = createSignal<unknown[]>([{ error: "unused" }])
+const [cloudArtifactCalls, setCloudArtifactCalls] = createSignal<string[]>([])
+const [runListCalls, setRunListCalls] = createSignal<Array<[string, string]>>([])
+const EMPTY_RUN_LIST = { ok: true, entries: [], legacyFiles: [] }
+const [runListResult, setRunListResult] = createSignal<unknown>(EMPTY_RUN_LIST)
+
+export { authStartCalls, cloudArtifactCalls, cloudSyncCalls, removeCalls, runListCalls, runNowCalls, saveCalls, toggleCalls }
+
+/** [#1951] 排 `cloud.status(jobId)` 的返回值。 */
+export function queueCloudStatus(result: unknown): void {
+  setCloudStatusResult(() => result)
+}
+
+/** [#1951] 排 `runArtifacts.list(directory, runId)` 的返回值(本机清单;缺省 = 空)。 */
+export function queueRunList(result: unknown): void {
+  setRunListResult(() => result)
+}
+
+/** [#1951] 排 `cloud.artifacts(jobId)` 的依次返回值。 */
+export function queueCloudArtifacts(...results: unknown[]): void {
+  setCloudArtifactQueue(results)
+}
 
 /** [#1592] `auth.getState` 回给面板的账户状态(在挂载面板之前设)。 */
 export function setAuth(state: AuthState): void {
@@ -145,6 +168,22 @@ export function installPreloadStub(): void {
       },
       nlLlm: async () => nlLlmResult(),
     },
+    cloud: {
+      status: async () => cloudStatusResult(),
+      artifacts: async (jobId: string) => {
+        setCloudArtifactCalls((seen) => [...seen, jobId])
+        const queue = cloudArtifactQueue()
+        if (queue.length > 1) setCloudArtifactQueue(queue.slice(1))
+        return queue[0]
+      },
+    },
+    runArtifacts: {
+      list: async (directory: string, runId: string) => {
+        setRunListCalls((seen) => [...seen, [directory, runId]])
+        return runListResult()
+      },
+    },
+    openPath: async () => "",
     workspaceDefaultDir: async () => DEFAULT_DIR,
     openDirectoryPicker: async () => DEFAULT_DIR,
   }
@@ -169,6 +208,11 @@ export function resetHarness(): void {
   setRunNowResult(() => ({ ok: true }))
   setRunNowCalls([])
   setNlLlmResult(() => ({ ok: false, code: "automation-parse-unavailable", reason: "unused" }))
+  setCloudStatusResult(() => ({ error: "unused" }))
+  setCloudArtifactQueue([{ error: "unused" }])
+  setCloudArtifactCalls([])
+  setRunListCalls([])
+  setRunListResult(() => EMPTY_RUN_LIST)
   setLocale("zh")
 }
 
@@ -180,9 +224,14 @@ export function openPanel(): void {
 /** 宿主外壳登记的「打开运行会话」收到了什么(生产里由外壳登记;这里只记下来)。 */
 export const openedRuns: Array<{ serverKey: string; url: string; sessionID: string }> = []
 
+/** [#1951] 窗口登记的「打开运行产物」收到了什么(生产里由始终挂着的 Window 登记)。 */
+export const openedArtifacts: Array<Parameters<RunArtifactOpener>[0]> = []
+
 export function AutomationRefusalHarness(): JSX.Element {
   openedRuns.length = 0
+  openedArtifacts.length = 0
   onCleanup(registerAutomationRunOpener((connection, sessionID) => openedRuns.push({ ...connection, sessionID })))
+  onCleanup(registerRunArtifactOpener((input) => openedArtifacts.push(input)))
   const Shell = (p: { children?: JSX.Element }) => (
     <>
       <AutomationPanel />

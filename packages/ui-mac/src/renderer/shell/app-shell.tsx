@@ -3,7 +3,7 @@
 // 48px 窄栏只放四个模式与头像菜单;每个模式一条 248px 上下文左栏,顶部都是可见的「搜索… ⌘K」。对话工作区访问过
 // 就一直挂着,离开时 display:none(草稿、阅读位置、终端不断);模式由 shell/mode 写进既有开合信号,原生视图放置读
 // 同一个事实让位。时间线、输入框、右栏与活动胶囊是 3B / 3C / 3D 的内容,经 props 挂进来,外壳不读它们的状态。
-import { createMemo, createSignal, onCleanup, onMount, type Accessor, type JSX } from "solid-js"
+import { createMemo, createSignal, onCleanup, onMount, Show, type Accessor, type JSX } from "solid-js"
 import type { DesktopMode } from "../../shared/native-view"
 import type { WslServersPlatform } from "../../shared/wsl-types"
 import { AppShell as Frame, type ShellModule } from "../design-system"
@@ -31,6 +31,7 @@ import { takeProblemAction, unresolvedProblems } from "../codepuppy-ui/problems"
 import { RailAccountMenu, UpdaterPill, windowRailMenuApi, type RailMenuApi } from "./rail-menu"
 import { TopbarRight } from "./topbar"
 import { setTopbarTitleHost } from "../codepuppy-ui/shell-chrome-state"
+import { WindowNetworkEgressHost } from "../codepuppy-ui/network-egress-card"
 import { visibleProjectGroups } from "./chat-sidebar"
 import { hiddenProjects } from "../sidebar/sidebar-state"
 import "../design-system/components.css"
@@ -64,6 +65,11 @@ export type AppShellProps = {
   onOpenSession: (session: CodePuppySession) => void
   /** ⌘K 里的对话结果;缺省同 `onOpenSession`。 */
   onOpenSearchResult?: (session: CodePuppySession) => void
+  /**
+   * 活动胶囊「回到对话」的第二步:后台自动化引擎在跑、且它那里有这个会话 ⇒ 经自动化会话的打开方式打开,返回 true;
+   * 否则 false(DESIGN-v033-plugins-preview-office §4.9)。缺省视为没有。
+   */
+  onOpenAutomationSession?: (sessionID: string) => Promise<boolean>
   /** 删对话之前(本机插件会话先结束);抛错就不删。 */
   onBeforeDeleteSession?: (session: CodePuppySession) => Promise<void>
   onNewChat: (directory?: string) => void
@@ -135,14 +141,24 @@ export function AppShell(props: AppShellProps) {
     setShellMode("chat")
     ;(props.onOpenSearchResult ?? props.onOpenSession)(session)
   }
-  /** 活动胶囊「回到对话」:有来源会话就打开它(归档项目里的会话不在侧栏清单里,也照样打开);没有会话才在来源目录开新对话。 */
-  const openOrigin = (origin: ActivityOrigin) => {
+  /**
+   * 活动胶囊「回到对话」(DESIGN-v033-plugins-preview-office §4.9):活动条目的来源只有目录与会话 id,没有服务器。
+   * 会话在左栏清单里(清单列的就是用户在浏览的那台)就按它打开;不在(例如归档项目)时先问那台引擎有没有它,有才按它打开;
+   * 没有、而后台自动化引擎有 ⇒ 经自动化会话的打开方式打开;两边都没有,才在来源目录开新对话。
+   */
+  const openOrigin = async (origin: ActivityOrigin) => {
     setShellMode("chat")
-    if (!origin.sessionID) return props.onNewChat(origin.directory)
-    const listed = props.projects.store.projects.flatMap((project) => project.sessions).find((entry) => entry.id === origin.sessionID)
-    props.onOpenSession(listed ?? { id: origin.sessionID, directory: origin.directory, title: "", projectID: "", updated: 0 })
+    const sessionID = origin.sessionID
+    if (!sessionID) return props.onNewChat(origin.directory)
+    const listed = props.projects.store.projects.flatMap((project) => project.sessions).find((entry) => entry.id === sessionID)
+    if (listed) return props.onOpenSession(listed)
+    const client = props.server()?.client
+    const found = client ? await client.session.get(sessionID).then(() => true, () => false) : false
+    if (found) return props.onOpenSession({ id: sessionID, directory: origin.directory, title: "", projectID: "", updated: 0 })
+    if (await (props.onOpenAutomationSession?.(sessionID) ?? Promise.resolve(false)).catch(() => false)) return
+    props.onNewChat(origin.directory)
   }
-  const activity = () => (props.activity ? props.activity() : <ActivityPill onOpenOrigin={openOrigin} />)
+  const activity = () => (props.activity ? props.activity() : <ActivityPill onOpenOrigin={(origin) => void openOrigin(origin)} />)
 
   const openFile = (directory: string, relPath: string) => {
     setShellMode("chat")
@@ -235,6 +251,10 @@ export function AppShell(props: AppShellProps) {
         }}
       />
       <CommandPalette open={paletteOpen()} onOpenChange={setPaletteOpen} sources={sources()} />
+      {/* 出网批准(DESIGN-v033-plugins-preview-office §4.2):停靠区绑上本机会话观看者时由它列,其它时候(含首页、自动化引擎上的会话)由窗口级宿主列;同一时刻只有一处。 */}
+      <Show when={window.api?.networkEgress}>
+        {(api) => <WindowNetworkEgressHost api={api()} />}
+      </Show>
     </>
   )
 }

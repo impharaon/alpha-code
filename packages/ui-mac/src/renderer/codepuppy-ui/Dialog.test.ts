@@ -9,6 +9,7 @@ import { build } from "vite"
 import type { createComponent, createSignal } from "solid-js"
 import type { render } from "solid-js/web"
 import type { DIALOG_TITLE_ERROR, Dialog } from "./Dialog"
+import type { MODAL_EXEMPT_ATTR, returnFocusToDialog } from "./dialog-core"
 import type { ExtAuthzDialogState, ExtStandaloneAuthzDialog } from "../extensions/ext-authz"
 import type { McpSignIn, McpSignIns } from "../../shared/engine-types"
 import type { McpSignInDialog } from "./mcp-sign-in-dialog"
@@ -21,6 +22,8 @@ type TestRuntime = {
   Dialog: typeof Dialog
   ExtStandaloneAuthzDialog: typeof ExtStandaloneAuthzDialog
   McpSignInDialog: typeof McpSignInDialog
+  MODAL_EXEMPT_ATTR: typeof MODAL_EXEMPT_ATTR
+  returnFocusToDialog: typeof returnFocusToDialog
 }
 
 // Compile the production component with the same Solid Vite plugin as the Electron renderer.
@@ -208,6 +211,62 @@ describe("Alpha Dialog real Solid render contract", () => {
 
     mounted.trigger.focus()
     expect(document.activeElement).toBe(cancel)
+  })
+})
+
+// `#1956`(DESIGN-v033-plugins-preview-office §4.2):窗口级出网批准卡挂在 body 下的非模态顶层,带豁免标记。
+// 安装确认框开着时它仍看得见、点得动、Tab 得进,对话框的进度更新也不把焦点从卡上拉走;其它节点的模态行为不变。
+describe("#1956 modal-exempt window host", () => {
+  function exemptHost() {
+    const host = element("div", { [runtime.MODAL_EXEMPT_ATTR]: true })
+    const start = element("span", { "data-dialog-focus-guard": "start", tabindex: -1 })
+    const allow = element("button", { id: "egress-allow" }, "允许")
+    const deny = element("button", { id: "egress-deny" }, "拒绝")
+    const end = element("span", { "data-dialog-focus-guard": "end", tabindex: -1 })
+    start.addEventListener("focus", () => runtime.returnFocusToDialog(document, -1))
+    end.addEventListener("focus", () => runtime.returnFocusToDialog(document, 1))
+    host.append(start, allow, deny, end)
+    // Solid 的 Portal 容器:body 的直接子节点,宿主根是它下面第一层。
+    const portal = document.createElement("div")
+    portal.append(host)
+    document.body.append(portal)
+    return { portal, start, allow, deny, end }
+  }
+
+  test("the exempt host is not inerted, keeps focus through dialog updates, and adds Tab stops only while a dialog is open", async () => {
+    const exempt = exemptHost()
+    const mounted = mountDialog()
+    await flush()
+    expect(exempt.portal.hasAttribute("inert")).toBe(false)
+    expect(exempt.portal.getAttribute("aria-hidden")).toBeNull()
+    expect(mounted.trigger.parentElement!.hasAttribute("inert")).toBe(true)
+    expect([exempt.start.tabIndex, exempt.end.tabIndex]).toEqual([0, 0])
+    exempt.allow.focus()
+    expect(document.activeElement).toBe(exempt.allow)
+    dialog().append(element("p", {}, "进度 50%"))
+    await flush()
+    await flush()
+    expect(document.activeElement).toBe(exempt.allow)
+    mounted.setOpen(false)
+    await flush()
+    expect([exempt.start.tabIndex, exempt.end.tabIndex]).toEqual([-1, -1])
+  })
+
+  test("Tab crosses from the panel into the exempt host and back around; the rest of the page stays unreachable", async () => {
+    const exempt = exemptHost()
+    mountDialog({ dismissible: false, children: [element("button", { id: "first" }, "First"), element("button", { id: "last" }, "Last")] })
+    await flush()
+    const panel = dialog()
+    keydown(panel, "Tab")
+    guard(panel, "end").focus()
+    expect(document.activeElement).toBe(exempt.allow)
+    exempt.end.focus()
+    expect(document.activeElement?.id).toBe("first")
+    keydown(panel, "Tab", { shiftKey: true })
+    guard(panel, "start").focus()
+    expect(document.activeElement).toBe(exempt.deny)
+    exempt.start.focus()
+    expect(document.activeElement?.id).toBe("last")
   })
 })
 

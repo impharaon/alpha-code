@@ -634,6 +634,8 @@ export type InstalledPackageV1 = {
   origin: string | null
   /** Safe graph presentation fields supplied by the source installation lane. */
   source?: PackageSourceV1
+  /** DESIGN-v033-plugins-preview-office §4.7: a catalog package's own upstream, display only. */
+  upstreamOrigin?: PackageSourceV1
   effect?: PackageEffectV1
   notRunning?: PackageNotRunningV1[]
   /** Design v3.4 R-l: latest runtime state of each package language server, state and safe reason only. */
@@ -1091,6 +1093,9 @@ export type ElectronAPI = {
         }
       | { ok: false; reason: string; stage?: "plan" | "artifacts" | "ledger" }
     >
+    /** DESIGN-v033-plugins-preview-office §4.5:已安装包的能力视图(main 从包账本投影,只读);
+     *  账本里没有这一行或读不出时为 null —— 界面退回目录视图,不另报一种错。 */
+    installedCapabilities: (packageId: string, scope: "global" | { project: string }) => Promise<import("../shared/catalog-package-view").InstalledPackageCapabilitiesV1 | null>
     /** REQ-128 `#698`:某个 packageId 在本机的安装事实(只读)。详情页据此决定要不要显示
      *  「移除此扩展包」。`installed:false` 与「装了但图读不出来」是两件事,后者响亮报错。 */
     packageInstalled: (

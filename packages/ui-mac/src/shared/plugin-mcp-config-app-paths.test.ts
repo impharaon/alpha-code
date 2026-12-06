@@ -1,15 +1,19 @@
 // `#1889` §4.4 item 4: the four app-owned path slots (bundledNode, bundledOfficePython, appResources, firstPartyCacheRoot)
 // come only from this generation's bootstrap, and a referenced slot without a value fails closed before anything renders.
 import { afterEach, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { createHash } from "node:crypto"
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import type { EntryV2, Text } from "@codepuppy/kernel"
 import { testBootstrap, testLaunchers } from "../../test-component/codepuppy-bootstrap-fixture"
 import { __resetForkBootstrapsForTests, generationBootstrap, recordForkBootstrap } from "../main/fork-bootstrap"
 import { officeRuntimePythonPath } from "../main/ext-mcp-policy"
 import type { ExtensionRuntimeSnapshotV1 } from "./extension-runtime-snapshot"
-import { PluginMcpBindingError, appPathBindings, packageMcpDefinition, packageServerExtras, pluginMcpConfig } from "./plugin-mcp-config"
+import { PluginMcpBindingError, appPathBindings, bindPluginMcp, packageMcpDefinition, packageServerExtras, pluginMcpConfig } from "./plugin-mcp-config"
+import { declaredFirstPartyBinding } from "../../../core/src/mcp/codepuppy-first-party-mcp"
+import { CODEPUPPY_OFFICE_CONNECTORS, codepuppyOfficeInstallCommand } from "./office-advisories"
+import { VIDEO_DECLARATION_ID, VIDEO_SERVICE_COMMAND } from "./video-service"
 
 type RuntimePackage = ExtensionRuntimeSnapshotV1["packages"][number]
 type StdioEntry = Extract<EntryV2, { kind: "mcp"; transport: "stdio" }>
@@ -89,4 +93,46 @@ test("a global bundled connector renders the generation's app paths, follows the
   expect(() => packageMcpDefinition("/userData", runtimePackage({ provider: "claude-code" }), entry, "codepuppy-video", "/userData", bootstrap)).toThrow("dependency-missing: appResources")
   // No generation bootstrap: no Node either.
   expect(() => packageMcpDefinition("/userData", pkg, entry, "codepuppy-video", "/userData", undefined)).toThrow("dependency-missing: bundledNode")
+})
+
+// DESIGN-v033-plugins-preview-office §4.8 / R11(#1775):每个随包第一方 MCP 经真实激活路径(bindPluginMcp,与
+// main/package-mcp-activation.ts 同样把 provider 放在 description 之外)得到的条目,都与它的随包声明对得上 —— 环境里
+// 没有插件变量,core 的 declaredFirstPartyBinding 因此成立。条目取自随包的预装种子,新增的随包 MCP 自动纳入。
+test("every bundled first-party MCP in the preinstall seed binds to its declaration through the activation path", () => {
+  const { root, resources, launchers, bootstrap } = generation()
+  const stub = (member: string) => {
+    mkdirSync(dirname(join(resources, member)), { recursive: true })
+    writeFileSync(join(resources, member), member)
+    return createHash("sha256").update(member).digest("hex")
+  }
+  const officeCode = { "office-mcp/server.py": stub("office-mcp/server.py") }
+  const formats = {
+    ...Object.fromEntries(CODEPUPPY_OFFICE_CONNECTORS.map((connector) => [connector.format, { command: codepuppyOfficeInstallCommand(connector.format), environment: {}, cwd: null, codeSha256: officeCode, tools: [] }])),
+    [VIDEO_DECLARATION_ID]: { command: [...VIDEO_SERVICE_COMMAND], environment: {}, cwd: null, codeSha256: { "video-mcp/server.js": stub("video-mcp/server.js") }, tools: [] },
+  }
+  const manifestPath = join(resources, "office-mcp", "tools.json")
+  writeFileSync(manifestPath, JSON.stringify({ formats }))
+  const seed = JSON.parse(readFileSync(new URL("../../resources/catalog-v2/preinstall-seed.json", import.meta.url), "utf8")) as {
+    packages: Array<{ manifest: { id: string; provider: string; entries: EntryV2[]; options?: Record<string, never> } }>
+  }
+  const bundled = seed.packages
+    .filter((pkg) => pkg.manifest.provider === "bundled")
+    .flatMap((pkg) => pkg.manifest.entries.filter((entry): entry is Extract<EntryV2, { kind: "mcp" }> => entry.kind === "mcp").map((entry) => ({ pkg, entry })))
+  expect(bundled.map(({ entry }) => entry.sourceName).sort()).toEqual(["codepuppy-excel", "codepuppy-pdf", "codepuppy-powerpoint", "codepuppy-video", "codepuppy-word"])
+  for (const { pkg, entry } of bundled) {
+    const bound = bindPluginMcp({
+      description: { entries: pkg.manifest.entries, options: pkg.manifest.options },
+      provider: "bundled",
+      entry,
+      settings: { packageId: pkg.manifest.id, dataHome: join(root, "data"), values: {}, secretRefs: {}, versions: {}, mcpVersions: {} },
+      pluginRoot: join(root, "pkg"),
+      projectDir: join(root, "project"),
+      bootstrap,
+      resolveEnvironment: () => undefined,
+      resolveOptionSecret: () => undefined,
+      resolveSecret: () => undefined,
+    } as Parameters<typeof bindPluginMcp>[0])
+    expect({ server: entry.sourceName, environment: bound.type === "local" ? bound.environment : undefined }).toEqual({ server: entry.sourceName, environment: {} })
+    expect({ server: entry.sourceName, bound: declaredFirstPartyBinding(entry.sourceName, bound, manifestPath, readFileSync, undefined, launchers) !== undefined }).toEqual({ server: entry.sourceName, bound: true })
+  }
 })

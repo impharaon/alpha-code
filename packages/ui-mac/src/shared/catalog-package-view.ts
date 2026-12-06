@@ -61,3 +61,18 @@ export type CatalogPackageViewV1 = {
   cloud?: CloudBehaviorV1 | CloudPipelineBehavior
   cloudEntries?: Array<{ id: string; behavior: CloudBehaviorV1 | CloudPipelineBehavior }>
 }
+
+/**
+ * DESIGN-v033-plugins-preview-office §4.5 / R8:一个已安装包的能力,从 ADR-052 包账本(`manifest_json` 与组件行)
+ * 得到,main 产出、只读。已安装事实的唯一权威是账本,不是目录 —— 目录里没有这个包时它照样完整。
+ */
+export type InstalledPackageCapabilitiesV1 = {
+  packageId: string
+  scope: "global" | { project: string }
+  presentation: { displayName: string; description?: string; version: string }
+  /** `name` = 账本里的 hostName(引擎看到的名字)。 */
+  components: Array<{ componentId: string; kind: "skill" | "agent" | "command" | "mcp" | "cloud"; name: string }>
+  cloudEntries: Array<{ id: string; behavior: CloudBehaviorV1 | CloudPipelineBehavior }>
+  /** 账本的密钥需求全是必需项(`SecretNeed` 没有可选之分)。 */
+  secretNeeds: Array<{ needId: string; label: string; componentId: string }>
+}

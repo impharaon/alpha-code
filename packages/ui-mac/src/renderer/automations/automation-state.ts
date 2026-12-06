@@ -2,6 +2,7 @@
 // 不落盘 —— 启动恒关闭。侧栏按钮与 renderer/index.tsx 共用。
 
 import { createSignal } from "solid-js"
+import type { PreviewRequest } from "../features/preview"
 
 const [open, setOpen] = createSignal(false)
 
@@ -73,4 +74,24 @@ export function registerAutomationRunOpener(opener: AutomationRunOpener): () => 
 
 export function automationRunOpener(): AutomationRunOpener | undefined {
   return runOpener()
+}
+
+/**
+ * 打开云作业结果里的一个交付项(DESIGN-v033-plugins-preview-office §4.9,`#1951`):进对应项目右栏的唯一预览位。
+ * 登记点是始终挂着的 `Window`(renderer/index.tsx),不是首页右栏 —— 从一段会话进入自动化时首页右栏根本没挂。
+ */
+export type RunArtifactOpener = (input: { directory: string; target: Extract<PreviewRequest["target"], { kind: "RunArtifact" }> }) => void
+
+const [artifactOpener, setArtifactOpener] = createSignal<RunArtifactOpener | undefined>()
+
+/** 登记打开方式;返回撤销函数(只撤销自己登记的那一个)。 */
+export function registerRunArtifactOpener(opener: RunArtifactOpener): () => void {
+  setArtifactOpener(() => opener)
+  return () => {
+    if (artifactOpener() === opener) setArtifactOpener(undefined)
+  }
+}
+
+export function runArtifactOpener(): RunArtifactOpener | undefined {
+  return artifactOpener()
 }

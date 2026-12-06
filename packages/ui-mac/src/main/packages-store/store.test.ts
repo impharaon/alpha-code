@@ -1,3 +1,4 @@
+import { packageInstallChannel } from "../../shared/package-install-metadata"
 import { readPackageAllowSet } from "../../../../ext/src/gen-skill-paths"
 import { allInstalledPluginPackages } from "../../../../ext/src/plugin-package-skills"
 import { packageComponentId, packageKey } from "./names"
@@ -394,6 +395,28 @@ test("host-code snapshots require digest and source-bound consent and updates pr
 })
 
 // Integration: recorded agentforce plugin defaults, used by BR-25's lead-agent invocation.
+// DESIGN-v033-plugins-preview-office §4.7 / R10:安装元数据在 installPackage 一处按键合并;切到目录渠道时去掉来源检出的两个键。
+test("installation metadata merges key by key; a catalog channel drops the source checkout facts", async () => {
+  const f = fixture()
+  const { manifest, readFile } = skillPackage("created:channel", "1.0.0", ["one"])
+  const input = { manifest, scope: "global" as const, readFile }
+  const read = () => f.store.read(db => JSON.parse(String(db.prepare("SELECT install_metadata_json FROM packages").get()!.install_metadata_json)))
+  const commandSource = { command: "fixture-command", resolvedRoot: "/source", mode: "copy" as const, identity: manifest.materialization === "copy" ? manifest.treeDigest : "" }
+  await installPackage(f.store, f.root, { ...input, installMetadata: { commandSource, mcpVersions: { "mcp:x": "1.2.3" } } })
+  const source = { kind: "created" as const }
+  await installPackage(f.store, f.root, { ...input, installMetadata: { installChannel: { kind: "source", source } } })
+  expect(read()).toEqual({ commandSource, mcpVersions: { "mcp:x": "1.2.3" }, installChannel: { kind: "source", source } })
+  await installPackage(f.store, f.root, { ...input, installMetadata: { installChannel: { kind: "catalog", catalogId: "created:channel" } } })
+  expect(read()).toEqual({ mcpVersions: { "mcp:x": "1.2.3" }, installChannel: { kind: "catalog", catalogId: "created:channel" } })
+  await expect(installPackage(f.store, f.root, { ...input, installMetadata: { installChannel: { kind: "mirror" } } as never })).rejects.toThrow("metadata")
+  await expect(installPackage(f.store, f.root, { ...input, installMetadata: { installChannel: { kind: "source", source: { kind: "folder" } } } as never })).rejects.toThrow("metadata")
+  // 读侧分类:有渠道看渠道;缺渠道的旧行,目录清单来的(listing)仍算目录,其余不归类(沿用旧推导)。
+  expect(packageInstallChannel({ installChannel: { kind: "catalog", catalogId: "x" } }, { kind: "git" })).toBe("catalog")
+  expect(packageInstallChannel({ installChannel: { kind: "source", source } }, { kind: "listing" })).toBe("source")
+  expect(packageInstallChannel({}, { kind: "listing" })).toBe("catalog")
+  expect(packageInstallChannel({}, { kind: "git" })).toBeUndefined()
+})
+
 test("runtime snapshot keeps manifest defaults and publishes read-only discovery references", async () => {
   const f = fixture()
   const capture = await captureStandardFixture("claude:agentforce-adlc")

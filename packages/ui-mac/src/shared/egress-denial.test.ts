@@ -155,3 +155,15 @@ describe("#1382 AC1/AC2 真实现:同一份判据全绿", () => {
     expect(NOT_ATTRIBUTED.filter((s) => s.text.includes(EGRESS_DENIED_BODY_PREFIX))).toHaveLength(4)
   })
 })
+
+// `#1757`:拒绝行里本来就写着原因类别(egressDenialDescription 的那句话);读回时一并取出,卡片按它分态。
+describe("#1757 拒绝原因类别随同一行读回", () => {
+  test("四类原因逐一取回;不带已登记原因的那一行 detail 为空", () => {
+    const line = (why: string) => `Forbidden: alpha egress policy: a.example.com:443 denied (reason=unregistered) — ${why}`
+    expect(egressPolicyDenialOf(line("the user denied this connection"))).toEqual({ authority: "a.example.com:443", detail: "user-denied" })
+    expect(egressPolicyDenialOf(line("the destination is not a public address"))?.detail).toBe("non-public")
+    expect(egressPolicyDenialOf(line("the connection failed because nobody decided before the approval deadline; approve and retry"))?.detail).toBe("approval-timeout")
+    expect(egressPolicyDenialOf(line("the connection failed because conversation approval is unavailable; retry when a conversation can receive it"))?.detail).toBe("approval-unavailable")
+    expect(egressPolicyDenialOf(line("blocked by this app's local egress policy"))).toEqual({ authority: "a.example.com:443", detail: undefined })
+  })
+})

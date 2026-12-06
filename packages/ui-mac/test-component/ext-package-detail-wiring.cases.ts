@@ -28,6 +28,7 @@ import { createPluginSources, type SourceSearchResultV1 } from "../src/main/plug
 import { fixtureFetch } from "../test-fixtures/plugin-helper/source-fetch"
 import { packageStoreFixture } from "./package-store-fixture"
 import { readPackageLedgerStateV1, installedPackages } from "../src/main/packages-store/queries"
+import * as ledgerQueries from "../src/main/packages-store/queries"
 const readPackageGraphs = (root: string) => { const state = readPackageLedgerStateV1(root); return state.ok ? { ok: true, packageGraphs: state.packageGraphs } : state }
 let currentLedger: ReturnType<typeof packageStoreFixture> | undefined
 const fixtureDirectories: string[] = []
@@ -298,6 +299,8 @@ async function mountHarness(options?: {
           }) }
         },
         packageAuthorization: (packageId: string) => readPackageAuthorizationV1(packageId, admissionDeps),
+        // §4.5 / R8:已安装的能力视图只读包账本(生产 `ext-installed-capabilities` 调的同一个函数)。
+        installedCapabilities: async (packageId: string, scope: "global" | { project: string }) => ledgerQueries.installedPackageCapabilities(packageId, scope),
         savePackageSecrets: (intent: unknown) => savePackageSecretsV1(intent, admissionDeps),
         setPackageState: (intent: unknown) => setPackageStateV1(intent, { ...admissionDeps }),
         installPackage: async (packageId: string) => {
@@ -1101,6 +1104,68 @@ describe("package detail production renderer path", () => {
     const entry = cloudManifest().entries[0]!
     expect(entry.kind === "cloud" && detail.cloud).toEqual(entry.kind === "cloud" && entry.behavior)
     expect(harness.installIntents).toEqual([])
+  })
+
+  // DESIGN-v033-plugins-preview-office §4.5 / R8(`#1955`):已安装云包的管理页由包账本画云表单;
+  // 目录不再列出这个包时(`packageDetail` 为 null)表单与组件名照常,说明区如实说「目录里已没有」。
+  test("#1955 an installed cloud package's management page renders its cloud form from the ledger, also once the catalog stops listing it", async () => {
+    const harness = await mountHarness({ withCloud: true })
+    await installDirect(harness, CLOUD_PACKAGE_ID)
+    await openManagement(CLOUD_PACKAGE_ID)
+    await waitFor(() => expect(document.querySelector(`[data-package-detail="${CLOUD_PACKAGE_ID}"] [data-cloud-form]`)).toBeInstanceOf(HTMLElement))
+    const hostName = installedPackages().find(pkg => pkg.manifest.id === CLOUD_PACKAGE_ID)!.entries[0]!.hostName
+    expect(Array.from(document.querySelectorAll('[data-package-detail] [data-package-component-group="cloud"] [data-package-component-name]'), node => node.textContent)).toEqual([hostName])
+    expect(document.querySelector("[data-package-catalog-gone]")).toBeNull()
+    click(document.querySelector(".codepuppy-ext-crumb-link"))
+    await waitFor(() => expect(document.querySelector("[data-package-detail]")).toBeNull())
+    ;(window.api.ext as unknown as { packageDetail: (catalogId: string) => Promise<null> }).packageDetail = async () => null
+    await openManagement(CLOUD_PACKAGE_ID)
+    await waitFor(() => expect(document.querySelector("[data-package-catalog-gone]")?.textContent).toBe(zh["codepuppy.ext.packageCatalogGone"]))
+    expect(document.querySelector(`[data-package-detail="${CLOUD_PACKAGE_ID}"] [data-cloud-form]`)).toBeInstanceOf(HTMLElement)
+    expect(Array.from(document.querySelectorAll('[data-package-detail] [data-package-component-group="cloud"] [data-package-component-name]'), node => node.textContent)).toEqual([hostName])
+  })
+
+  // `#1724`:管理页按类型列出每个组件的名字(账本的 hostName),不是计数;连接器没连上时说出服务名与状态;
+  // 账本里的密钥需求全部列出、每项一个「必需」徽标。
+  test("#1724 the management page names every component under its kind, says an unconnected MCP service is not connected, and lists each secret need", async () => {
+    const harness = await mountHarness()
+    await installDirect(harness, MIXED_BUNDLE_PACKAGE_ID)
+    await openManagement(MIXED_BUNDLE_PACKAGE_ID)
+    const ledger = installedPackages().find(pkg => pkg.manifest.id === MIXED_BUNDLE_PACKAGE_ID)!
+    const expected = (kind: string) => ledger.entries.filter(item => item.entry.kind === kind).map(item => item.hostName)
+    await waitFor(() => expect(document.querySelector('[data-package-detail] [data-package-component-group="skill"]')).toBeInstanceOf(HTMLElement))
+    for (const kind of ["agent", "skill", "command", "mcp"]) {
+      expect(expected(kind).length).toBeGreaterThan(0)
+      expect(Array.from(document.querySelectorAll(`[data-package-detail] [data-package-component-group="${kind}"] [data-package-component-name]`), node => node.textContent)).toEqual(expected(kind))
+    }
+    expect(document.querySelector("[data-package-detail]")?.textContent).not.toContain(zh["codepuppy.ext.packageComponentCount"].replace("{{count}}", String(expected("skill").length)).replace("{{kind}}", zh["codepuppy.ext.tabSkills"]))
+    const mcp = document.querySelector(`[data-package-detail] [data-package-mcp-tools="${expected("mcp")[0]}"]`)!
+    expect(mcp.textContent).toContain(expected("mcp")[0]!)
+    expect(mcp.textContent).toContain(zh["codepuppy.ext.packageToolsNotConnected"])
+    const needs = Array.from(document.querySelectorAll("[data-package-detail] [data-prerequisite-badge]"))
+    expect(needs.map(node => node.getAttribute("data-prerequisite-badge"))).toEqual(ledger.manifest.secrets.map(need => need.id))
+    for (const [index, need] of ledger.manifest.secrets.entries()) {
+      expect(needs[index]!.textContent).toContain(need.label)
+      expect(needs[index]!.textContent).toContain(zh["codepuppy.ext.packageRequired"])
+    }
+  })
+
+  // `#1949`:市场卡片在说明下方列出全部前提,每项一个徽标,不截断;安装前详情用同一个徽标并分出必需与可选。
+  test("#1949 a market card and the pre-install detail list every prerequisite as a badge", async () => {
+    const harness = await mountHarness()
+    const view = (harness.browseResults.at(-1) as { catalog: { packages: CatalogPackageViewV1[] } }).catalog.packages.find(item => item.catalogId === "package:renderer-prerequisite")!
+    expect(view.prerequisites.items.length).toBeGreaterThan(0)
+    const badges = (scope: Element) => Array.from(scope.querySelectorAll("[data-prerequisite-badge]"))
+    const card = packageCard("package:renderer-prerequisite")
+    expect(badges(card).map(node => node.getAttribute("data-prerequisite-badge"))).toEqual(view.prerequisites.items.map(item => item.prerequisiteId))
+    for (const [index, item] of view.prerequisites.items.entries()) expect(badges(card)[index]!.textContent).toContain(item.label)
+    expect(badges(packageCard("package:renderer-ready"))).toEqual([])
+    click(card)
+    await waitFor(() => expect(document.querySelector('[data-package-detail="package:renderer-prerequisite"] [data-prerequisite-badge]')).toBeInstanceOf(HTMLElement))
+    const detail = document.querySelector('[data-package-detail="package:renderer-prerequisite"]')!
+    expect(badges(detail).map(node => node.getAttribute("data-prerequisite-badge"))).toEqual(view.prerequisites.items.map(item => item.prerequisiteId))
+    for (const [index, item] of view.prerequisites.items.entries())
+      expect(badges(detail)[index]!.textContent).toContain(item.required ? zh["codepuppy.ext.packageRequired"] : zh["codepuppy.ext.packageOptional"])
   })
 
   test("V2 ownership and presentation are visible in Hub and Detail", async () => {

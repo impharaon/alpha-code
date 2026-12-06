@@ -4,7 +4,6 @@ import {
   createEffect,
   createMemo,
   createSignal,
-  For,
   mergeProps,
   onCleanup,
   onMount,
@@ -20,12 +19,11 @@ import "../session-rail/rail-empty.css"
 import type { WorkspaceWriteProbeResult } from "../../../preload/types"
 import { workspaceReadonlyMessage } from "../workspace-writable"
 import { t } from "../../i18n"
-import { rovingKey, rovingTabIndex } from "../roving-focus"
 import { topbarTitleHost } from "../shell-chrome-state"
 import { acceptedEngineChannel, type CodePuppyTerminalEngineChannel } from "../session-rail/terminal/terminal-rail-core"
 import { onMcpViewRequest } from "../mcp/mcp-app-view"
 import { TerminalRailPanel } from "../session-rail/terminal/terminal-rail-panel"
-import { createPreviewStore, pendingWorkspaceFile, SessionRightRail, takeWorkspaceFile, type PreviewStore, type RailTab } from "../../features/preview"
+import { createPreviewStore, SessionRightRail, type PreviewStore, type RailTab } from "../../features/preview"
 import type { FileNode, TurnPhase } from "../../../shared/engine-types"
 import { terminalRailAnyRunning } from "../session-rail/terminal/terminal-rail-state"
 import {
@@ -111,22 +109,6 @@ export interface SessionRailMeta {
 const RAIL_PANELS: readonly SessionRailPanel[] = ["review", "files", "terminal", "artifacts"]
 // 首页右栏(冻结稿 #home-right-panel,owner U-02):只有当前项目的文件与终端。
 const WORKSPACE_RAIL_PANELS: readonly SessionRailPanel[] = ["files", "terminal"]
-
-function railPanelLabel(panel: SessionRailPanel) {
-  if (panel === "review") return t("codepuppy.session.review")
-  if (panel === "files") return t("codepuppy.session.files")
-  if (panel === "terminal") return t("codepuppy.session.terminal")
-  return t("codepuppy.session.artifacts")
-}
-
-// #905:各区域独立的 CodePuppyBoundary 名字(区分崩溃提示/激活复验探针)。与时间线共用同一命名
-// 前缀,与 index.tsx 顶层注入件的 CodePuppyBoundary 名字空间不重叠。
-function railPanelBoundaryName(panel: SessionRailPanel) {
-  if (panel === "review") return "SessionPanelReview"
-  if (panel === "files") return "SessionPanelFiles"
-  if (panel === "terminal") return "SessionPanelTerminal"
-  return "SessionPanelArtifacts"
-}
 
 const READONLY_PILL_ID = "codepuppy-workspace-readonly-pill"
 const READONLY_POP_ID = "codepuppy-workspace-readonly-pop"
@@ -377,9 +359,6 @@ function createRightRail(props: RightRailInput) {
   // 开合是全应用一份(right-panel-state.ts,顶栏右侧开关读写它);这里只管「停在哪一页」。
   const [activeKind, setActiveKind] = createSignal<SessionRailPanel | undefined>(firstAvailable)
   const panel = createMemo<SessionRailPanel | undefined>(() => (rightPanelOpen() ? activeKind() : undefined))
-  // Panels visited while the rail is open stay mounted (hidden) so switching tabs does not throw
-  // away panel state (tree expansion, scroll…). Closing the rail unmounts everything.
-  const [visited, setVisited] = createSignal<readonly SessionRailPanel[]>([])
   const [reviewTarget, setReviewTarget] = createSignal<SessionRailReviewTarget>()
   const [artifactTarget, setArtifactTarget] = createSignal<ArtifactFocusRequest>()
   const [fileViewerTarget, setFileViewerTarget] = createSignal<SessionRailFileViewerTarget>()
@@ -436,10 +415,6 @@ function createRightRail(props: RightRailInput) {
     untrack(() => terminalFocusHandoff(previous, next))
     return next
   }, untrack(panel))
-  createComputed(() => {
-    const next = panel()
-    setVisited((seen) => (next === undefined ? (seen.length === 0 ? seen : []) : seen.includes(next) ? seen : [...seen, next]))
-  })
   const openPanel = (next: SessionRailPanel) => {
     if (!available(next)) return
     batch(() => {
@@ -506,13 +481,6 @@ function createRightRail(props: RightRailInput) {
     activePanel: panel,
   }
 
-  const enabledPanels = () => props.kinds.filter(available)
-  const onTabKey = (event: KeyboardEvent) =>
-    rovingKey(event, "horizontal-tabs", enabledPanels(), panel(), (kind) => {
-      openPanel(kind)
-      document.getElementById(`codepuppy-session-rail-tab-${kind}`)?.focus()
-    })
-
   const applyWidth = (kind: SessionRailPanel, value: number) => {
     setWidths((current) => ({ ...current, [kind]: clampRailWidth(value, workspaceWidth()) }))
   }
@@ -548,7 +516,6 @@ function createRightRail(props: RightRailInput) {
     kinds: props.kinds,
     rail,
     panel,
-    visited,
     available,
     rendererFor,
     openPanel,
@@ -561,101 +528,10 @@ function createRightRail(props: RightRailInput) {
     resizing,
     startResize,
     onGripKey,
-    onTabKey,
   }
 }
 
 type RightRailState = ReturnType<typeof createRightRail>
-
-function RightRail(props: {
-  state: RightRailState
-  reviewCount?: Accessor<number | undefined>
-  terminalRunning: Accessor<boolean>
-}) {
-  const state = props.state
-  const rail = state.rail
-  return (
-    <Show when={state.panel()}>
-      {(activePanel) => (
-        <aside
-          id="codepuppy-session-rail-host"
-          class="a-swk-rail-host"
-          data-codepuppy-session-rail-host
-          data-codepuppy-session-rail-panel={activePanel()}
-          aria-label={t("codepuppy.session.railHost")}
-          style={{ width: `${state.railWidth()}px` }}
-          ref={(element) => onMount(() => state.measureWorkspace(element.parentElement))}
-        >
-          <div
-            class="a-swk-rail-grip"
-            classList={{ "a-swk-rail-grip--active": state.resizing() }}
-            role="separator"
-            aria-orientation="vertical"
-            aria-label={t("codepuppy.session.railResize")}
-            aria-valuemin={RAIL_MIN_WIDTH}
-            aria-valuemax={state.railMax()}
-            aria-valuenow={state.railWidth()}
-            tabIndex={0}
-            onPointerDown={state.startResize}
-            onKeyDown={state.onGripKey}
-          />
-          <div class="a-swk-rail-tabs" role="tablist" aria-label={t("codepuppy.session.railTabs")}>
-            <For each={state.kinds}>
-              {(kind) => (
-                <button
-                  type="button"
-                  role="tab"
-                  id={`codepuppy-session-rail-tab-${kind}`}
-                  class="a-swk-rail-tab"
-                  classList={{ "a-swk-rail-tab--on": activePanel() === kind }}
-                  aria-selected={activePanel() === kind}
-                  aria-controls={`codepuppy-session-rail-panel-${kind}`}
-                  data-codepuppy-session-rail-tab={kind}
-                  disabled={!state.available(kind)}
-                  tabIndex={rovingTabIndex(activePanel() === kind)}
-                  onClick={() => state.openPanel(kind)}
-                  onKeyDown={state.onTabKey}
-                >
-                  <Show when={kind === "terminal" && props.terminalRunning()}>
-                    {/* State arrives via railMeta.terminalRunning — the accessor twin of the
-                        C550 panel's data-codepuppy-terminal-any-running root attribute. */}
-                    <span class="a-swk-rail-tab-dot" data-codepuppy-session-terminal-dot aria-hidden="true" />
-                  </Show>
-                  {railPanelLabel(kind)}
-                  <Show when={kind === "review" && (props.reviewCount?.() ?? 0) > 0}>
-                    <span class="a-swk-rail-tab-badge" data-codepuppy-session-review-count>
-                      {props.reviewCount?.()}
-                    </span>
-                  </Show>
-                </button>
-              )}
-            </For>
-          </div>
-          <For each={state.visited()}>
-            {(kind) => {
-              const renderPanel = state.rendererFor(kind)
-              if (!renderPanel) return undefined
-              return (
-                <div
-                  id={`codepuppy-session-rail-panel-${kind}`}
-                  class="a-swk-rail-panel"
-                  role="tabpanel"
-                  aria-labelledby={`codepuppy-session-rail-tab-${kind}`}
-                  data-codepuppy-session-rail-panel-host={kind}
-                  classList={{ "a-swk-rail-panel--hidden": state.panel() !== kind }}
-                >
-                  {/* #905:每个已访问面板各自的区域边界 —— 一个面板渲染期抛错,只降级该
-                      面板(可「重载此区域」),其余面板/时间线/composer 照常挂载。 */}
-                  <CodePuppyBoundary name={railPanelBoundaryName(kind)}>{renderPanel(rail)}</CodePuppyBoundary>
-                </div>
-              )
-            }}
-          </For>
-        </aside>
-      )}
-    </Show>
-  )
-}
 
 /** 会话右栏的文件页签取数(工作区目录树、产物归属的父会话)。 */
 export type SessionRailFilesSource = {
@@ -729,7 +605,7 @@ function SessionPreviewRail(props: {
             store={props.preview}
             reviewCount={props.reviewCount}
             terminalActive={props.terminalActive}
-            review={() => <CodePuppyBoundary name="SessionPanelReview">{state.rendererFor("review")?.(rail)}</CodePuppyBoundary>}
+            review={state.available("review") ? () => <CodePuppyBoundary name="SessionPanelReview">{state.rendererFor("review")?.(rail)}</CodePuppyBoundary> : undefined}
             terminal={() => <CodePuppyBoundary name="SessionPanelTerminal">{state.rendererFor("terminal")?.(rail)}</CodePuppyBoundary>}
             files={{
               workspace: { serverKey: identity.serverKey, directory: identity.directory },
@@ -745,19 +621,22 @@ function SessionPreviewRail(props: {
 }
 
 /**
- * 首页右栏:只有「文件」「终端」两页,复用会话页同一套页签条、文件视图与终端视图
- * (审查与产物只在对话里出现)。开合读全应用唯一的 right-panel-state。
+ * 首页右栏(DESIGN-v033-plugins-preview-office §4.11):与会话页同一个 SessionRightRail,只有「文件」「终端」与唯一动态「预览」
+ * (审查只在对话里出现)。预览 store 由首页按项目身份持有;一次性预览请求由首页取走后在这里打开。开合读全应用唯一的 right-panel-state。
  * `live` 在首页是「当前项目」的身份(sessionID 为空),终端引擎照常据它盖章与验收。
  */
-export function WorkspaceRightPanel(props: Omit<RightRailInput, "kinds">) {
+export function WorkspaceRightPanel(props: Omit<RightRailInput, "kinds"> & { preview?: PreviewStore; files?: SessionRailFilesSource }) {
   const state = createRightRail(mergeProps(props, { kinds: WORKSPACE_RAIL_PANELS }))
-  // ⌘K 文件结果投递到本项目:在文件页签的查看器里打开(取走即清)。
-  createEffect(() => {
-    pendingWorkspaceFile()
-    const relPath = takeWorkspaceFile(props.live.current()?.identity.directory)
-    if (relPath) untrack(() => state.rail.openFileViewer(relPath))
-  })
-  return <RightRail state={state} terminalRunning={() => terminalRailAnyRunning() === true} />
+  const preview = props.preview ?? createPreviewStore()
+  return (
+    <SessionPreviewRail
+      state={state}
+      preview={preview}
+      live={props.live}
+      files={props.files}
+      terminalActive={() => terminalRailAnyRunning() === true || (props.terminalChannel?.()?.instances().length ?? 0) > 0}
+    />
+  )
 }
 
 export function SessionWorkspaceShell(props: {

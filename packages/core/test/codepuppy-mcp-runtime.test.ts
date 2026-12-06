@@ -165,6 +165,70 @@ describe("AC1: one server never answering does not hold back another", () => {
   )
 })
 
+// ── #1963(DESIGN-v033-core-reliability §4.9.2)─────────────────────────────────────────────────────────────────────
+// Red if reconcile still handshook a changed or added server inline: `add` (a state reload, the same notification the
+// plugin activation batch awaits) would return only after the 3 s handshake. The server still connects in the background.
+describe("#1963: reconcile starts a changed or added server in the background", () => {
+  // DESIGN-v033 §4.9.3: the reconcile diagnostic carries names, kinds and booleans only — never a definition value.
+  const logs: string[] = []
+  const capture = Logger.layer([Logger.make((entry: any) => void logs.push(JSON.stringify(entry.message)))], { mergeWithExisting: true })
+  const reconciled = () =>
+    logs.map((line) => JSON.parse(line)).filter((message) => Array.isArray(message) && message[0] === "mcp.reconcile")
+  testEffect(mcpLayer({ ok: local() }).pipe(Layer.provide(capture))).live(
+    "adding, then redefining, a slow server returns before its handshake and it connects afterwards",
+    () =>
+      Effect.gen(function* () {
+        yield* connected("ok")
+        const mcp = yield* Mcp.Service
+        const timed = <A, E, R>(effect: import("effect").Effect.Effect<A, E, R>) =>
+          Effect.gen(function* () {
+            const started = Date.now()
+            yield* effect
+            return Date.now() - started
+          })
+        const added = yield* timed(mcp.add("slow", local({ CODEPUPPY_MCP_INIT_DELAY_MS: "3000" })))
+        expect(added).toBeLessThan(1_500)
+        expect((yield* statusOf("slow"))?.status).toBe("pending")
+        yield* connected("slow")
+        const changed = yield* timed(mcp.add("slow", local({ CODEPUPPY_MCP_INIT_DELAY_MS: "3000", CODEPUPPY_MCP_RENAMED: "1" })))
+        expect(changed).toBeLessThan(1_500)
+        expect((yield* statusOf("slow"))?.status).toBe("pending")
+        yield* connected("slow")
+        expect((yield* toolNames).toSorted()).toEqual(["ok/echo", "slow/echo"])
+        const records = reconciled().map(([, fields]) => fields)
+        expect(records).toContainEqual({ server: "ok", change: "boot", inActivation: false, startForked: true })
+        expect(records).toContainEqual({ server: "slow", change: "added", inActivation: false, startForked: true })
+        expect(records).toContainEqual({ server: "slow", change: "changed", inActivation: false, startForked: true })
+        for (const fields of records) expect(Object.keys(fields).toSorted()).toEqual(["change", "inActivation", "server", "startForked"])
+        expect(reconciled().filter((message) => JSON.stringify(message).includes("CODEPUPPY_MCP"))).toEqual([])
+      }).pipe(Effect.provide(capture)),
+    20_000,
+  )
+})
+
+// Red if MCP.connect waited for the lock an in-flight start holds through its handshake (here up to its 600 s timeout)
+// instead of interrupting that start first.
+describe("#1963: connect interrupts a start still in its handshake", () => {
+  const hangFile = file("hang-once")
+  const pidFile = file("hang-once.pid")
+  fs.writeFileSync(hangFile, "")
+  testEffect(
+    mcpLayer({ late: local({ CODEPUPPY_MCP_HANG_FILE: hangFile, CODEPUPPY_MCP_PID_FILE: pidFile }, { timeout: new ConfigMCP.Timeout({ startup: 600_000 }) }) }),
+  ).live(
+    "connect takes over from the hung start and connects once",
+    () =>
+      Effect.gen(function* () {
+        const pid = yield* until(Effect.sync(() => (fs.existsSync(pidFile) ? Number(fs.readFileSync(pidFile, "utf8")) || undefined : undefined)), "hung start spawned")
+        expect((yield* statusOf("late"))?.status).toBe("pending")
+        fs.rmSync(hangFile)
+        yield* (yield* Mcp.Service).connect("late")
+        expect((yield* statusOf("late"))?.status).toBe("connected")
+        expect(() => process.kill(pid, 0)).toThrow()
+      }),
+    15_000,
+  )
+})
+
 // ── AC2 ──────────────────────────────────────────────────────────────────────────────────────────────────────────
 // Red if the client stopped naming the cause (the message alone is upstream wording a consumer would have to parse).
 describe("AC2: a start that fails names its cause", () => {
@@ -1245,6 +1309,44 @@ testEffect(Layer.empty).live("stdio cross-session elicitation only diagnoses amb
 
 const { PluginTestLayer } = await import("./plugin/fixture")
 const { Session: NativeSession } = await import("@opencode/core/session")
+const { Plugin } = await import("@opencode/core/plugin")
+
+// DESIGN-v033 §4.9.3 points 2 and 4: how long activation holds the readiness latch, and how long a prompt waited on
+// it. Red if either record is missing, carries anything beyond phase / caller and milliseconds, or names the wrong caller.
+describe("#1963: activation diagnostics record only phases and milliseconds", () => {
+  const logs: string[] = []
+  const capture = Logger.layer([Logger.make((entry: any) => void logs.push(JSON.stringify(entry.message)))], { mergeWithExisting: true })
+  const records = (name: string) =>
+    logs.map((line) => JSON.parse(line)).filter((message) => Array.isArray(message) && message[0] === name).map(([, fields]) => fields)
+  testEffect(PluginTestLayer).live("a held latch makes a prompt wait; activation logs held and released", () =>
+    Effect.gen(function* () {
+      const plugins = yield* Plugin.Service
+      yield* plugins.awaitActivation
+      logs.length = 0
+      const release = yield* plugins.hold()
+      const waiter = yield* plugins.awaitActivation.pipe(Effect.withSpan("SessionPrompt.prepare"), Effect.forkChild)
+      yield* Effect.sleep("80 millis")
+      yield* release
+      yield* Fiber.join(waiter)
+      const waited = records("plugin.awaitActivation")
+      expect(waited).toHaveLength(1)
+      expect(Object.keys(waited[0]).toSorted()).toEqual(["caller", "sinceActivationStartMs", "waitedMs"])
+      expect(waited[0].caller).toBe("prompt")
+      expect(waited[0].waitedMs).toBeGreaterThanOrEqual(60)
+      expect(typeof waited[0].sinceActivationStartMs).toBe("number")
+
+      // A wait that finds the latch open records nothing.
+      yield* plugins.awaitActivation
+      expect(records("plugin.awaitActivation")).toHaveLength(1)
+
+      yield* plugins.activate([])
+      const activation = records("plugin.activation")
+      expect(activation.map((fields) => fields.phase)).toEqual(["held", "released"])
+      for (const fields of activation) expect(Object.keys(fields).toSorted()).toEqual(["heldMs", "phase"])
+      expect(activation[1].heldMs).toBeGreaterThanOrEqual(0)
+    }).pipe(Effect.provide(capture)),
+  )
+})
 
 testEffect(PluginTestLayer).live("a real session owns matching remote MCP transports until SessionEnd and removal while stdio stays open", () => Effect.gen(function* () {
   const runtime = yield* Effect.promise(() => import("@opencode/plugin/codepuppy-package-runtime"))

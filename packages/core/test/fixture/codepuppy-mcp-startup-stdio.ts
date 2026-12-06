@@ -1,6 +1,7 @@
 // #1563 / #1565 fixture (#1662 L4): a real stdio MCP server whose startup can hang or run slow, logs its startup window,
 // and serves a tool list from a file, so codepuppy-mcp-runtime.test.ts measures processes instead of assuming them.
 //   CODEPUPPY_MCP_HANG=1          never read stdin, so `initialize` is never answered
+//   CODEPUPPY_MCP_HANG_FILE       like CODEPUPPY_MCP_HANG, but only while this file exists at launch
 //   CODEPUPPY_MCP_INIT_DELAY_MS   wait before reading stdin (the handshake takes at least this long)
 //   CODEPUPPY_MCP_STARTUP_LOG     append "+" at launch and "-" when answering tools/list (the end of startup)
 //   CODEPUPPY_MCP_TOOLS_FILE      serve this JSON array of tool definitions instead of `echo`
@@ -12,7 +13,7 @@
 //   a tools/call named `slow`     answers after `ms` milliseconds (list it through CODEPUPPY_MCP_TOOLS_FILE)
 //   a tools/call named `link`     answers with one `resource_link` content block carrying every optional field
 import { spawn } from "node:child_process"
-import { appendFileSync, readFileSync, writeFileSync } from "node:fs"
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs"
 import { Server } from "@modelcontextprotocol/server"
 import { ElicitResultSchema } from "@modelcontextprotocol/core"
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio"
@@ -43,7 +44,7 @@ if (env.CODEPUPPY_MCP_CHILD_PID_FILE) {
   const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1 << 30)"], { stdio: "ignore" })
   writeFileSync(env.CODEPUPPY_MCP_CHILD_PID_FILE, String(child.pid))
 }
-if (env.CODEPUPPY_MCP_HANG) {
+if (env.CODEPUPPY_MCP_HANG || (env.CODEPUPPY_MCP_HANG_FILE && existsSync(env.CODEPUPPY_MCP_HANG_FILE))) {
   setInterval(() => {}, 1 << 30)
   await new Promise(() => {})
 }

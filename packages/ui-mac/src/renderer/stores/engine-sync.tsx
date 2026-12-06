@@ -5,7 +5,7 @@
 // 不丢不重(审批与提问):事件流先订上再引导;引导期间经事件了结的 id 记作墓碑、新到的 id 记作「引导中新来的」,引导结果 =
 // 引擎列表去掉墓碑 ∪ 引导中新来的(按 id 去重)。断线重连(server.connected)对每个已开的目录重新引导。
 // 归约是对普通对象的就地修改(reduceDirectory),store 用 `produce` 包它;不依赖 effect,在 bun 的服务端 Solid 下也可测。
-import { createContext, onCleanup, useContext, type JSX } from "solid-js"
+import { createContext, useContext, type JSX } from "solid-js"
 import { createStore, produce, reconcile, type SetStoreFunction } from "solid-js/store"
 import type { EngineEvent, FileDiff, FormRequest, McpElicitationRequest, McpStatus, Message, Part, Path, PermissionRequest, Project, QuestionRequest, Session, SessionStatus, Todo, VcsInfo } from "../../shared/engine-types"
 import type { EngineClient } from "../services/engine-client"
@@ -517,10 +517,9 @@ export function createEngineSync(input: {
 
 const EngineSyncContext = createContext<EngineSync>()
 
-/** 服务器级同步的提供者:client 换了(切服务器)就整份换掉,旧的停流。 */
+/** 服务器级同步的提供者:client 换了(切服务器)就整份换掉。停流归 EngineServerProvider(用户在浏览的服务器那份不随活动服务器换走而停)。 */
 export function EngineSyncProvider(props: { sync: EngineSync; children: JSX.Element }) {
   props.sync.start()
-  onCleanup(() => props.sync.dispose())
   return <EngineSyncContext.Provider value={props.sync}>{props.children}</EngineSyncContext.Provider>
 }
 

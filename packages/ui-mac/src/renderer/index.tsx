@@ -47,7 +47,7 @@ import { ToastRouteFollower } from "./codepuppy-ui/toast-route-follower"
 import { ContractFailureBanner } from "./codepuppy-ui/Banner"
 import { CodePuppyBoundary } from "./codepuppy-ui/codepuppy-boundary"
 import { ContractHealthProvider } from "./codepuppy-ui/providers"
-import { McpSignInDialog } from "./codepuppy-ui/mcp-sign-in-dialog"
+import { McpSignInHost } from "./codepuppy-ui/mcp-sign-in-dialog"
 import { PermissionWatcher } from "./codepuppy-ui/permission-watcher"
 import { ExtTrustWatcher } from "./codepuppy-ui/ext-trust-watcher"
 import { CodePuppyHome } from "./codepuppy-ui/CodePuppyHome"
@@ -444,7 +444,7 @@ function Window(props: { route: Accessor<Route>; engine: EngineServer }) {
       </CodePuppyBoundary>
       <VideoUploadDialog />
       <CodePuppyBoundary name="McpSignInDialog">
-        <McpSignInDialog signIns={sync.mcp.signIns} openLink={(url) => window.api.openLink(url)} />
+        <McpSignInHost openLink={(url) => window.api.openLink(url)} />
       </CodePuppyBoundary>
       <CodePuppyBoundary name="PermissionWatcher">
         <PermissionWatcher

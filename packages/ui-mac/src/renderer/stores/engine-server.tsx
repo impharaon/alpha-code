@@ -1,7 +1,7 @@
 // `#1910` 2b(ADR-056 决定 2、4 的 server 级状态):当前连着哪个引擎服务器 —— 连接清单(本机 sidecar、WSL、手加的 HTTP)、
 // 活动服务器切换、健康探测,以及每个服务器一个原生客户端(services/engine-client.ts)与一份同步 store(engine-sync.tsx)。
 // 取代冻结 app 的 `useServer()` / `useServerSDK()` 的连接部分;项目展开、最近关闭这类布局记忆归 2c 的 layout store。
-import { createContext, Show, useContext, type Accessor, type JSX } from "solid-js"
+import { createContext, createEffect, onCleanup, Show, useContext, type Accessor, type JSX } from "solid-js"
 import { createStore } from "solid-js/store"
 import type { ServerConnection as Conn } from "../../shared/engine-types"
 import { createEngineClient, ServerConnection, type EngineClient, type EngineClientOptions } from "../services/engine-client"
@@ -187,8 +187,23 @@ export function createEngineServer(input: {
 
 const EngineServerContext = createContext<EngineServer>()
 
-/** 提供活动服务器与它的同步 store;切服务器时同步 store 整份换掉。 */
+/**
+ * 提供活动服务器与它的同步 store;切服务器时同步 store 整份换掉。
+ * 同步 store 的启停归这里:活动服务器与用户在浏览的服务器(primaryKey)的两份一直连着 —— 打开后台自动化会话只换活动服务器,
+ * 左栏、⌘K、定制中心与连接器授权读的那份不停流(DESIGN-v033-plugins-preview-office §4.9);两者都不是的那份停流,卸下时全停。
+ */
 export function EngineServerProvider(props: { server: EngineServer; children: JSX.Element }) {
+  let live: EngineSync[] = []
+  createEffect(() => {
+    const next = [props.server.sync(), props.server.sync(props.server.primaryKey)].filter((sync): sync is EngineSync => sync !== undefined)
+    for (const sync of next) sync.start()
+    for (const sync of live) if (!next.includes(sync)) sync.dispose()
+    live = next
+  })
+  onCleanup(() => {
+    for (const sync of live) sync.dispose()
+    live = []
+  })
   return (
     <EngineServerContext.Provider value={props.server}>
       <Show when={props.server.sync()} keyed>

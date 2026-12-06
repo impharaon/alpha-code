@@ -7,7 +7,7 @@ import { catalogFixture, catalogWithPackages, agentZip, producerArchive } from "
 import { packageStoreFixture } from "../../test-component/package-store-fixture"
 import { prepareCatalogPackage, fetchPackageAsset } from "./packages-store/catalog"
 import { installDesktopPackageV1, createPackageAdmissionCoordinator, type PackageAdmissionDeps } from "./package-admission"
-import { installedPackages } from "./packages-store/queries"
+import { installedPackages, packageView } from "./packages-store/queries"
 import { hasPreinstalledTombstone, setComponentState, uninstallPackage } from "./packages-store/packages"
 import { packagesStore } from "./packages-store/service"
 
@@ -32,6 +32,8 @@ test("real producer ZIP installs its exact manifest and file tree, on at once", 
   expect(installed.enabled).toBe(true)
   expect(installed.entries.map(item => [item.hostName, item.enabled])).toEqual(prepared.manifest.entries.map(entry => [entry.sourceName, true]))
   expect(installed.manifest).toEqual(catalog().usable[0]!.manifest)
+  // DESIGN-v033-plugins-preview-office §4.7:目录安装在同一事务里记下目录渠道。
+  expect(installed.metadata.installChannel).toEqual({ kind: "catalog", catalogId: packageId() })
 })
 
 test("a package still waiting for a secret installs off and says so", async () => {
@@ -55,6 +57,18 @@ test("installing a newer catalog version over an installed package keeps the use
   expect([installed.manifest.version, installed.enabled, installed.generation]).toEqual(["9.0.0", true, 2])
   expect(installed.entries.map(item => [item.entry.id, item.enabled])).toEqual(manifest.entries.map(entry => [entry.id, entry.id !== off]))
   expect(installed.entries.map(item => item.hostName)).toEqual(manifest.entries.map(entry => entry.sourceName))
+  expect(installed.metadata.installChannel).toEqual({ kind: "catalog", catalogId: manifest.id })
+})
+
+// §4.7 / R10:目录渠道装的包,来源一律是目录,不看 ownership.curated(非策展的目录包不再被推导成 marketplace)。
+test("a package installed from the catalog reads back as catalog even when it is not curated", async () => {
+  const listed = catalog().usable.find(item => item.manifest.id === "package:supabase")!.manifest
+  const manifest = { ...listed, ownership: { ...listed.ownership, curated: false }, source: { kind: "git" as const, locator: "https://github.com/example/upstream" } }
+  const install = { ...deps(), loadVerifiedCatalog: async () => ({ source: "remote" as const, catalog: catalogWithPackages(manifest), snapshotDigest: "a".repeat(64) }), fetchAsset: producerArchive }
+  expect(await installDesktopPackageV1(manifest.id, install)).toMatchObject({ ok: true })
+  const view = packageView()
+  expect(view.packageGraphs.find(graph => graph.packageId === manifest.id)?.source).toEqual({ kind: "catalog" })
+  expect(view.records.filter(record => record.id.startsWith(manifest.id) || record.kind === "bundle").every(record => record.origin === "catalog")).toBe(true)
 })
 
 test("installing a removed preinstalled package from the catalog clears its tombstone", async () => {

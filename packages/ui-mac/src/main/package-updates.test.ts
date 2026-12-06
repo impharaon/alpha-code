@@ -75,10 +75,28 @@ test("a local folder is behind when its content changed on disk since it was ins
 
 test.each(["package:github", "mcp:playwright"])("catalog package %s compares its installed version with the catalog's current one", async packageId => {
   const source: PackageSourceV1 = { kind: "catalog" }
-  const run = (installed: string, latest: string | undefined) => checker([graphOf(packageId, source)], fixtureFetch, { [packageId]: installed }, async () => latest).check()
-  expect(await run("1.0.0", "1.1.0")).toEqual([{ packageId, status: "available", installed: "1.0.0", latest: "1.1.0", upgrade: { kind: "catalog", catalogId: packageId } }])
-  expect(await run("1.1.0", "1.1.0")).toEqual([{ packageId, status: "current", installed: "1.1.0" }])
+  const run = (installed: string, latest: { listed: true; version: string } | { listed: false } | undefined) => checker([graphOf(packageId, source)], fixtureFetch, { [packageId]: installed }, async () => latest).check()
+  expect(await run("1.0.0", { listed: true, version: "1.1.0" })).toEqual([{ packageId, status: "available", installed: "1.0.0", latest: "1.1.0", upgrade: { kind: "catalog", catalogId: packageId } }])
+  expect(await run("1.1.0", { listed: true, version: "1.1.0" })).toEqual([{ packageId, status: "current", installed: "1.1.0" }])
+  // DESIGN-v033-plugins-preview-office §4.7:目录取不到才是 unreachable;目录里已没有这个包是 not-listed。
   expect(await run("1.1.0", undefined)).toEqual([{ packageId, status: "unknown", reason: "unreachable" }])
+  expect(await run("1.1.0", { listed: false })).toEqual([{ packageId, status: "unknown", reason: "not-listed" }])
+})
+
+// §4.7:marketplace 条目按清单里插件自己的 name(pluginKey)找回,显示名改了也照样对上。
+test("a marketplace plugin is matched by the entry's plugin key, not its display name", async () => {
+  const source: PackageSourceV1 = { kind: "marketplace", ecosystem: "claude", repository: "https://github.com/example/market", commit: "a".repeat(40), path: "plugins/tool", entryName: "tool" }
+  const capture = { source: { kind: "marketplace", locator: "https://github.com/example/market", commit: "b".repeat(40) } }
+  const sources = {
+    captureGit: async () => capture,
+    prepareCapture: async () => ({ kind: "marketplace", entries: [{ id: "candidate:renamed", pluginKey: "tool", displayName: "A renamed tool", description: "", source: "claude-marketplace" }] }),
+    isCommandCandidate: () => false,
+    convertCandidate: async () => ({ ok: true, capture: { source: { kind: "marketplace", locator: "https://github.com/example/market", repository: "https://github.com/example/market", commit: "b".repeat(40), pluginPath: "plugins/tool", ecosystem: "claude", entryName: "tool" } } }),
+    latestRelease: async () => { throw Error("unused") },
+    captureFolder: async () => { throw Error("unused") },
+  } as unknown as Parameters<typeof createPackageUpdateChecker>[0]["sources"]
+  const updates = createPackageUpdateChecker({ installed: () => [{ graph: graphOf("claude:tool", source), version: null }], sources, catalogVersion: async () => undefined })
+  expect(await updates.check()).toEqual([{ packageId: "claude:tool", status: "available", installed: "a".repeat(12), latest: "b".repeat(12), upgrade: { kind: "candidate", candidateId: "candidate:renamed" } }])
 })
 
 test("an unreachable source or a package without a source is unknown, never reported as current", async () => {

@@ -38,6 +38,30 @@ function readPackagedFeed(): PackagedFeed | null {
   }
 }
 
+function readyRecord(value: unknown): UpdaterReadyRecord | undefined {
+  if (!value || typeof value !== "object" || !("version" in value) || typeof value.version !== "string") return
+  return { version: value.version }
+}
+
+/** [#1559] 旧版物理更新记录(键同为 `ready`);读不出或形状不对 ⇒ 当没有。 */
+function readLegacyRecord(file: string): UpdaterReadyRecord | undefined {
+  try {
+    const document: unknown = JSON.parse(fs.readFileSync(file, "utf8"))
+    return document && typeof document === "object" ? readyRecord((document as Record<string, unknown>)[key]) : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** 删不掉不影响启动,下次读取再删。 */
+function removeLegacyRecord(file: string) {
+  try {
+    fs.rmSync(file, { force: true })
+  } catch {
+    // 留给下一次启动。
+  }
+}
+
 export function setupAutoUpdater(stop: () => Promise<void>) {
   const logger = getLogger()
   const envInfo = getCodePuppyEnvironment()
@@ -129,9 +153,18 @@ export function setupAutoUpdater(stop: () => Promise<void>) {
       get() {
         // An old ready record must not expose an install path on uncertified Windows.
         if (manualWindows) return
-        const value = store.get(key)
-        if (!value || typeof value !== "object" || !("version" in value) || typeof value.version !== "string") return
-        return { version: value.version } satisfies UpdaterReadyRecord
+        // [#1559] 旧版物理存储(userData 根下的同名文件)只读不写:读出即移进当代位置并删掉,判定与决策日志只在恢复控制器。
+        // 当代记录已在时,旧文件是上次在两步之间中断的残留,同样删掉。
+        const legacy = path.join(app.getPath("userData"), UPDATER_STORE)
+        const current = readyRecord(store.get(key))
+        if (current) {
+          removeLegacyRecord(legacy)
+          return current
+        }
+        const migrated = readLegacyRecord(legacy)
+        if (migrated) store.set(key, migrated)
+        removeLegacyRecord(legacy)
+        return migrated
       },
       set: (value) => store.set(key, value),
       clear: () => store.delete(key),

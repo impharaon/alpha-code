@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto"
 import { execFileSync, spawn } from "node:child_process"
-import { access, mkdir, readFile, writeFile } from "node:fs/promises"
+import { access, mkdir, readFile, rm, writeFile } from "node:fs/promises"
 import { cpus, arch, platform, release, totalmem } from "node:os"
 import { fileURLToPath, URL } from "node:url"
 import { chromium, type CDPSession } from "playwright-core"
@@ -35,6 +35,25 @@ type BenchmarkRun = {
   }
 }
 
+/**
+ * 子进程每完成一个阶段就把已量到的写进 rawPath;失败时追加 failedPhase / error 并以非零退出(§4.18,`#1939`)。
+ * 全部阶段完成且没有失败的记录就是一轮完整的 BenchmarkRun。
+ */
+type RunRecord = {
+  run: number
+  completedPhases: string[]
+  coldOpen?: TimelineReadyResult
+  stream?: TimelineStreamResult
+  history?: TimelineHistoryResult
+  rendererMemory: Partial<BenchmarkRun["rendererMemory"]>
+  network?: BenchmarkRun["network"]
+  diagnostics?: BenchmarkRun["diagnostics"]
+  failedPhase?: string
+  error?: string
+}
+
+type RunFailure = { run: number; phase: string; error: string }
+
 const here = fileURLToPath(new URL(".", import.meta.url))
 const repo = fileURLToPath(new URL("../../../..", import.meta.url))
 const config = fileURLToPath(new URL("./vite.config.ts", import.meta.url))
@@ -54,16 +73,30 @@ await access(chrome).catch(() => {
 const fixture = materializeTimelineBenchmarkFixture()
 const fixtureSha256 = createHash("sha256").update(JSON.stringify(fixture)).digest("hex")
 const childRun = process.env.CODEPUPPY_TIMELINE_BENCH_CHILD_RUN
+/** 正在跑的阶段;失败时记进结果,指得到是哪一段坏的。 */
+let activePhase = "launch"
 
 if (childRun) {
   const run = Number(childRun)
   const baseURL = process.env.CODEPUPPY_TIMELINE_BENCH_CHILD_BASE_URL
   const rawPath = process.env.CODEPUPPY_TIMELINE_BENCH_CHILD_OUTPUT
   if (![1, 2, 3].includes(run) || !baseURL || !rawPath) throw new Error("Invalid timeline benchmark child input")
-  const result = await benchmarkRun(run, baseURL)
-  await writeFile(rawPath, `${JSON.stringify(result, null, 2)}\n`)
-  if (result.diagnostics.pageErrors.length > 0)
-    throw new Error(`Run ${run} captured ${result.diagnostics.pageErrors.length} page error(s)`)
+  const record: RunRecord = { run, completedPhases: [], rendererMemory: {} }
+  const save = () => writeFile(rawPath, `${JSON.stringify(record, null, 2)}\n`)
+  try {
+    await benchmarkRun(run, baseURL, record, save)
+    const pageErrors = record.diagnostics?.pageErrors.length ?? 0
+    if (pageErrors > 0) {
+      activePhase = "page-errors"
+      throw new Error(`Run ${run} captured ${pageErrors} page error(s)`)
+    }
+  } catch (error) {
+    record.failedPhase ??= activePhase
+    record.error = error instanceof Error ? error.message : String(error)
+    await save()
+    process.stderr.write(`run ${run}/3 failed in ${record.failedPhase}: ${record.error}\n`)
+    process.exit(1)
+  }
   process.stdout.write(`run ${run}/3 complete\n`)
   process.exit(0)
 }
@@ -73,16 +106,22 @@ await build({ configFile: config, logLevel: "warn", mode: "production" })
 const server = await preview({ configFile: config, logLevel: "warn" })
 const baseURL = server.resolvedUrls?.local[0] ?? "http://127.0.0.1:4175/"
 const runs: BenchmarkRun[] = []
+const failures: RunFailure[] = []
 const rawRuns: { file: string; sha256: string }[] = []
 
 try {
+  // 三轮都跑完:一轮失败不丢别的轮已量到的结果;失败轮记下轮次、阶段与错误,最后统一以非零退出。
   for (const run of [1, 2, 3]) {
     const file = `run-${run}.json`
     const rawPath = `${output}/${file}`
-    await runWorker(run, baseURL, rawPath)
-    const raw = await readFile(rawPath, "utf8")
-    runs.push(JSON.parse(raw) as BenchmarkRun)
-    rawRuns.push({ file, sha256: createHash("sha256").update(raw).digest("hex") })
+    await rm(rawPath, { force: true })
+    const exit = await runWorker(run, baseURL, rawPath)
+    const raw = await readFile(rawPath, "utf8").catch(() => undefined)
+    if (raw !== undefined) rawRuns.push({ file, sha256: createHash("sha256").update(raw).digest("hex") })
+    const record = parseRunRecord(raw)
+    if (exit === undefined && record && record.failedPhase === undefined) runs.push(record as BenchmarkRun)
+    // 子进程被杀或没留下可读的结果 ⇒ 阶段记 unknown。
+    else failures.push({ run, phase: record?.failedPhase ?? "unknown", error: record?.error ?? exit ?? "no complete result" })
   }
 
   const summary = {
@@ -118,7 +157,9 @@ try {
       realApiKeysUsed: false,
       network: "loopback-only; every non-loopback page request is aborted",
     },
-    medians: {
+    successfulRuns: runs.map((run) => run.run),
+    failures,
+    medians: runs.length === 0 ? null : {
       coldOpenMs: median(runs.map((run) => run.coldOpen.coldOpenMs)),
       streamP95RafGapMs: median(runs.map((run) => run.stream.p95RafGapMs)),
       streamMaxRafGapMs: median(runs.map((run) => run.stream.maxRafGapMs)),
@@ -148,8 +189,16 @@ try {
   await server.close()
 }
 
+if (failures.length > 0) {
+  process.stderr.write(
+    `timeline benchmark: ${failures.length}/3 run(s) failed: ${failures.map((failure) => `run ${failure.run} in ${failure.phase}`).join(", ")}\n`,
+  )
+  process.exit(1)
+}
+
+/** 子进程正常退出 ⇒ undefined;否则是退出原因。 */
 async function runWorker(run: number, baseURL: string, rawPath: string) {
-  await new Promise<void>((resolve, reject) => {
+  return new Promise<string | undefined>((resolve) => {
     const child = spawn(process.execPath, [script], {
       cwd: process.cwd(),
       env: {
@@ -160,15 +209,23 @@ async function runWorker(run: number, baseURL: string, rawPath: string) {
       },
       stdio: "inherit",
     })
-    child.once("error", reject)
-    child.once("exit", (code, signal) => {
-      if (code === 0) resolve()
-      else reject(new Error(`Timeline benchmark run ${run} exited with ${code ?? signal ?? "unknown"}`))
-    })
+    child.once("error", (error) => resolve(`Timeline benchmark run ${run} failed to start: ${error.message}`))
+    child.once("exit", (code, signal) =>
+      resolve(code === 0 ? undefined : `Timeline benchmark run ${run} exited with ${code ?? signal ?? "unknown"}`),
+    )
   })
 }
 
-async function benchmarkRun(run: number, baseURL: string): Promise<BenchmarkRun> {
+function parseRunRecord(raw: string | undefined): RunRecord | undefined {
+  if (raw === undefined) return undefined
+  try {
+    return JSON.parse(raw) as RunRecord
+  } catch {
+    return undefined
+  }
+}
+
+async function benchmarkRun(run: number, baseURL: string, record: RunRecord, save: () => Promise<void>) {
   const browser = await chromium.launch({
     executablePath: chrome,
     headless: true,
@@ -185,6 +242,12 @@ async function benchmarkRun(run: number, baseURL: string): Promise<BenchmarkRun>
   const pageErrors: string[] = []
   let loopbackRequests = 0
   let completed = false
+  const done = async (name: string) => {
+    record.completedPhases.push(name)
+    record.network = { loopbackRequests, blockedExternalRequests: [...blockedExternalRequests] }
+    record.diagnostics = { pageErrors: [...pageErrors] }
+    await save()
+  }
   try {
     const context = await browser.newContext({
       viewport: {
@@ -214,6 +277,7 @@ async function benchmarkRun(run: number, baseURL: string): Promise<BenchmarkRun>
     await cdp.send("Network.setCacheDisabled", { cacheDisabled: true })
     await cdp.send("Performance.enable")
     await phase(run, "navigation", page.goto(`${baseURL}?run=${run}`, { waitUntil: "load" }), 30_000)
+    await done("navigation")
     const coldOpen = await phase(
       run,
       "cold-open",
@@ -221,7 +285,9 @@ async function benchmarkRun(run: number, baseURL: string): Promise<BenchmarkRun>
       30_000,
     )
     assertColdOpen(coldOpen)
-    const afterColdOpen = await rendererMemory(cdp)
+    record.coldOpen = coldOpen
+    record.rendererMemory.afterColdOpen = await rendererMemory(cdp)
+    await done("cold-open")
     const stream = await phase(
       run,
       "streaming",
@@ -232,7 +298,9 @@ async function benchmarkRun(run: number, baseURL: string): Promise<BenchmarkRun>
       timelineBenchmarkFixture.streamDurationMs + 30_000,
     )
     assertStream(stream)
-    const afterStreaming = await rendererMemory(cdp)
+    record.stream = stream
+    record.rendererMemory.afterStreaming = await rendererMemory(cdp)
+    await done("streaming")
     const history = await phase(
       run,
       "history-load",
@@ -240,19 +308,16 @@ async function benchmarkRun(run: number, baseURL: string): Promise<BenchmarkRun>
       30_000,
     )
     assertHistory(history)
-    const afterHistoryLoad = await rendererMemory(cdp)
+    record.history = history
+    record.rendererMemory.afterHistoryLoad = await rendererMemory(cdp)
+    await done("history-load")
     await phase(run, "context-close", context.close(), 10_000)
-    const result = {
-      run,
-      coldOpen,
-      stream,
-      history,
-      rendererMemory: { afterColdOpen, afterStreaming, afterHistoryLoad },
-      network: { loopbackRequests, blockedExternalRequests },
-      diagnostics: { pageErrors },
-    }
+    await done("context-close")
     completed = true
-    return result
+  } catch (error) {
+    // 记下出错那一刻的阶段;下面的 browser-close 还会改写 activePhase。
+    record.failedPhase ??= activePhase
+    throw error
   } finally {
     try {
       await phase(run, "browser-close", browser.close(), 10_000)
@@ -264,6 +329,7 @@ async function benchmarkRun(run: number, baseURL: string): Promise<BenchmarkRun>
 }
 
 async function phase<T>(run: number, name: string, task: Promise<T>, timeoutMs: number): Promise<T> {
+  activePhase = name
   process.stdout.write(`run ${run}/3 ${name} start\n`)
   let timer: ReturnType<typeof setTimeout> | undefined
   const timeout = new Promise<never>((_, reject) => {

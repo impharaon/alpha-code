@@ -69,7 +69,8 @@ async function waitForTimelineReady(resolve: (value: TimelineReadyResult) => voi
     await nextFrame()
     const scroller = timelineScroller()
     const mountedRows = document.querySelectorAll("[data-codepuppy-timeline-row]").length
-    const markdown = document.querySelector('[data-component="markdown"] [data-markdown-block]')
+    // 认时间线自己的行属性,不认 Markdown 引擎的内部标记(§4.18,`#1939`)。
+    const markdown = document.querySelector('[data-codepuppy-timeline-row="markdown"][data-engine="live"] .rich-md > *')
     if (scroller && mountedRows === rows().length && markdown) {
       await nextFrame()
       resolve({

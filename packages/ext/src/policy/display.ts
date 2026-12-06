@@ -207,12 +207,37 @@ function isFirstPartyDocumentTool(facts: ToolFacts): boolean {
  * background) with the engine's own "did not finish normally" notice — timeout, signal, non-zero exit.
  */
 function producedNothing(event: GroundingEvent, facts: ToolFacts): boolean {
-  const builtin = facts.identity.source === "builtin" ? facts.identity.name : undefined
-  if (event.status === "error")
-    return builtin === "shell" || builtin === "subagent" || (builtin !== undefined && FILE_WRITE_TOOLS.has(builtin)) || isFirstPartyDocumentTool(facts)
-  if (builtin !== "shell") return false
+  if (event.status === "error") return failureProducesNothing(facts)
+  if (facts.identity.source !== "builtin" || facts.identity.name !== "shell") return false
   const output = event.result.output as { status?: unknown; exit?: number; signal?: string; timeout?: boolean } | undefined
   return output !== undefined && output.status !== "running" && ShellResult.notice(output) !== undefined
+}
+
+/** The failed calls that leave nothing behind: builtin shell / subagent / write / edit / patch, first-party document tools. */
+function failureProducesNothing(facts: ToolFacts): boolean {
+  const builtin = facts.identity.source === "builtin" ? facts.identity.name : undefined
+  return builtin === "shell" || builtin === "subagent" || (builtin !== undefined && FILE_WRITE_TOOLS.has(builtin)) || isFirstPartyDocumentTool(facts)
+}
+
+/**
+ * `execute.before` refusal (design §4.12, R1 audit): a call refused before it ran — denied by name, its ask declined —
+ * never reaches `execute.after`, so the refusal itself carries the nothing-produced sentence after its own reason. A Tool
+ * error keeps its class, cause and metadata; anything else (the engine's decline from an ask) becomes the cause of a Tool
+ * error, as the plugin host would wrap it, so the step still ends on the decline. Returns the error to throw.
+ */
+export function groundRefusal(error: unknown, facts: ToolFacts | undefined): unknown {
+  if (!facts || !failureProducesNothing(facts)) return error
+  const message = (reason: string) => (reason ? `${reason}\n\n${NOTHING_PRODUCED_NOTE}` : NOTHING_PRODUCED_NOTE)
+  if (error instanceof ToolError || (typeof error === "object" && error !== null && (error as { _tag?: unknown })._tag === "Tool.Error")) {
+    const failure = error as InstanceType<typeof ToolError>
+    const Constructor = failure.constructor as typeof ToolError
+    return new Constructor({
+      message: message(failure.message),
+      ...(failure.error === undefined ? {} : { error: failure.error }),
+      ...(failure.metadata === undefined ? {} : { metadata: failure.metadata }),
+    })
+  }
+  return new ToolError({ message: message(error instanceof Error ? error.message : String(error)), error })
 }
 
 /**

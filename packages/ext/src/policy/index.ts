@@ -1,5 +1,5 @@
 import { UNSANDBOXED_AGENT } from "../../../ui-mac/src/shared/permission-tier"
-import { PACKAGE_TOOL_DEPENDENCY_ID, renderWrapper } from "../context-injection"
+import { NOTHING_PRODUCED_NOTE, PACKAGE_TOOL_DEPENDENCY_ID, renderWrapper } from "../context-injection"
 import { canonicalJsonDigest } from "./store"
 import { subjectBindingDigest } from "./resolver"
 import { packageToolRule, packageToolCall } from "./identity"
@@ -29,7 +29,7 @@ import os from "node:os"
 import path from "node:path"
 import type { Plugin } from "@opencode/plugin"
 import { createCatalog } from "./catalog"
-import { attachDirectoryDisplay, attachFailureGrounding, attachUnattendedDenial, attachNetFailure, attachTerminal, displaySnapshot, refusedWriteNote, refusedWritePaths, wrapForDisplay } from "./display"
+import { attachDirectoryDisplay, attachFailureGrounding, attachUnattendedDenial, attachNetFailure, attachTerminal, displaySnapshot, groundRefusal, refusedWriteNote, refusedWritePaths, wrapForDisplay } from "./display"
 import { PACKAGE_INVOCATION_ALLOW, PACKAGE_HOOK_DECISION, packageCallAllows, confirm, decide, effectiveFor, gateWithoutToolCall, holdAsk, holdUnattendedDeny, isInstallAsk, deepFreeze, pin, type GateCall, type GateDecision, type GateDeps } from "./gate"
 import {
   codeModeFacts,
@@ -406,10 +406,22 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
     }
   })
 
+  // Design §4.12 (R1 audit): a call refused in execute.before never reaches execute.after, so its refusal carries the
+  // grounding sentence itself; a Code Mode inner call hands it to the outer call's masking fallback too.
+  const refused = async (event: { tool: string; sessionID: string; messageID: string; id: string }, error: unknown) => {
+    const grounded = groundRefusal(error, await factsFor(event.tool).catch(() => undefined))
+    if (grounded !== error) secrets.ground(event, event.tool, [NOTHING_PRODUCED_NOTE])
+    return grounded
+  }
+
   // Head of the execute.before chain: a denied call reaches no other hook and no side effect.
   await context.tool.hook("execute.before", async (event) => {
-    denyHubMutationForAutomation(event.agent, event.tool)
-    await decide(deps, event)
+    try {
+      denyHubMutationForAutomation(event.agent, event.tool)
+      await decide(deps, event)
+    } catch (error) {
+      throw await refused(event, error)
+    }
   })
 
   // Prompts wait for plugin activation (packages/core/src/session/prompt.ts), so the tail rules registered here land
@@ -610,7 +622,7 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
           packageHooks.delete(toolCallKey(event))
           calls.delete(toolCallKey(event))
           installAsks.delete(toolCallKey(event))
-          throw error
+          throw await refused(event, error)
         }
       })
 

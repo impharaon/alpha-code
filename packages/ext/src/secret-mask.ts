@@ -381,6 +381,8 @@ export function createSecretMask(
       }
     },
     isRoot: (call: MaskCall, tool: string) => stateOf(call, tool) !== undefined,
+    /** Design §4.12: a Code Mode inner call refused before it ran hands the policy's grounding notes to its outer call. */
+    ground: (call: MaskCall, tool: string, notes: readonly string[]) => carryNotes(call, tool, notes),
     begin: async (input: { call: MaskCall; kind: "tool" | "execute" }) => {
       if (closing || calls.get(toolCallKey(input.call))?.kind === "execute") return
       const state: CallState = { kind: input.kind, failed: false, display: trustedDisplay(input.call) }

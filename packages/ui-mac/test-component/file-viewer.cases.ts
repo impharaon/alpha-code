@@ -710,6 +710,79 @@ describe("native document: pushed load state, retry, missing content, PPTX swap"
     expect(host.querySelector("[data-codepuppy-native-document] .ui-notice")).toBeNull()
   })
 
+  test("PPTX 已有缓存的 PDF:先问计划,直接请求高保真视图,根本不开原生", async () => {
+    const harness = runtime.createViewerHarness({
+      files: { "deck.pptx": { content: officeFixtures.pptxContainer() } },
+      pptxPlan: { engine: "pdf", cached: true, slides: 3 },
+      highFidelityResult: { ok: true, previewId: "rp_pdf" },
+    })
+    mount(harness.View)
+    harness.viewer().open("deck.pptx")
+    for (let i = 0; i < 6; i++) await flushTimers()
+    expect(harness.calls.overlayPlans).toEqual(["deck.pptx"])
+    expect(harness.calls.overlayOpen).toEqual([])
+    expect(harness.calls.overlayHighFidelity).toEqual(["deck.pptx"])
+    expect(harness.calls.overlayClaims).toEqual(["rp_pdf"])
+  })
+
+  test("PPTX 已有缓存但高保真打开失败 ⇒ 退回原生", async () => {
+    const harness = runtime.createViewerHarness({
+      files: { "deck.pptx": { content: officeFixtures.pptxContainer() } },
+      pptxPlan: { engine: "pdf", cached: true, slides: 3 },
+      highFidelityResult: { ok: false, code: "conversion-failed", detail: "cached PDF could not be opened" },
+    })
+    mount(harness.View)
+    harness.viewer().open("deck.pptx")
+    for (let i = 0; i < 6; i++) await flushTimers()
+    expect(harness.calls.overlayHighFidelity).toEqual(["deck.pptx"])
+    expect(harness.calls.overlayOpen.map((call) => call.kind)).toEqual(["office-pptx"])
+    expect(harness.calls.overlayClaims).toEqual(["rp_1"])
+  })
+
+  test("原生版式报失败而转换仍在途:不降级、不卸载;转换成功后换到 PDF,始终不降级", async () => {
+    const harness = runtime.createViewerHarness({
+      files: { "deck.pptx": { content: officeFixtures.pptxContainer() } },
+      overlayOfficeOutcome: { status: "failed", code: "RENDER_FAILED", detail: "boom in the renderer" },
+      pptxPlan: { engine: "pdf", cached: false, slides: 3 },
+      highFidelityResult: { ok: true, previewId: "rp_pdf" },
+      gateHighFidelity: true,
+    })
+    const host = mount(harness.View)
+    harness.viewer().open("deck.pptx")
+    for (let i = 0; i < 6; i++) await flushTimers()
+    expect(harness.calls.overlayOpen.map((call) => call.kind)).toEqual(["office-pptx"])
+    expect(harness.calls.overlayHighFidelity).toEqual(["deck.pptx"])
+    const during = harness.viewer().filePhase()
+    expect(during?.phase === "office" ? during.carrier : during).toBe("layout")
+    expect(host.querySelector("[data-codepuppy-fv-office-degraded]")).toBeNull()
+    expect(harness.calls.overlayClose).toEqual([])
+
+    harness.releaseHighFidelity()
+    for (let i = 0; i < 6; i++) await flushTimers()
+    expect(harness.calls.overlayClaims.at(-1)).toBe("rp_pdf")
+    expect(host.querySelector("[data-codepuppy-fv-office-degraded]")).toBeNull()
+    const after = harness.viewer().filePhase()
+    expect(after?.phase === "office" ? after.carrier : after).toBe("layout")
+  })
+
+  test("原生版式报失败、转换随后也失败 ⇒ 这时才降级成文字并说明原因", async () => {
+    const harness = runtime.createViewerHarness({
+      files: { "deck.pptx": { content: officeFixtures.pptxContainer() } },
+      overlayOfficeOutcome: { status: "failed", code: "RENDER_FAILED", detail: "boom in the renderer" },
+      pptxPlan: { engine: "pdf", cached: false, slides: 3 },
+      highFidelityResult: { ok: false, code: "conversion-failed", detail: "soffice crashed" },
+      gateHighFidelity: true,
+    })
+    const host = mount(harness.View)
+    harness.viewer().open("deck.pptx")
+    for (let i = 0; i < 6; i++) await flushTimers()
+    expect(host.querySelector("[data-codepuppy-fv-office-degraded]")).toBeNull()
+    harness.releaseHighFidelity()
+    for (let i = 0; i < 6; i++) await flushTimers()
+    const degraded = host.querySelector("[data-codepuppy-fv-office-degraded]")
+    expect(degraded?.textContent).toContain("boom in the renderer")
+  })
+
   test("docx / xlsx / pdf 不请求计划(高保真只给 PPTX)", async () => {
     const harness = runtime.createViewerHarness({
       files: { "report.docx": { content: officeFixtures.docxContainer() } },

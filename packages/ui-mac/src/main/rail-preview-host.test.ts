@@ -825,6 +825,39 @@ describe("run artifact in the rail (design §4.3 rail-preview-open-artifact)", (
     expect(FakeWebContentsView.instances).toHaveLength(1)
   })
 
+  test("a high-fidelity open obsoletes an artifact open still being verified: no native view appears under the PDF", async () => {
+    const { sender } = attach()
+    const id = seed("report.html", "<html>slow</html>")
+    const deckBytes = Buffer.from(pptxContainer())
+    fs.writeFileSync(path.join(root, "deck.pptx"), deckBytes)
+    const work = fs.mkdtempSync(path.join(os.tmpdir(), "rp-hf-gen-"))
+    const pin = "d".repeat(64)
+    fs.writeFileSync(path.join(work, `${crypto.createHash("sha256").update(deckBytes).digest("hex")}.${pin}.pdf`), "%PDF-1.7\n")
+    configureRailPreviewHighFidelity({
+      libreoffice: () => ({ executable: path.join(work, "soffice"), pinSha256: pin }),
+      python: () => "/bundled/python3",
+      cacheDir: () => work,
+      jobsDir: () => work,
+      convert: async () => {
+        throw new Error("a cached PDF needs no conversion")
+      },
+    })
+    try {
+      const slow = openRailPreviewArtifact(sender as never, root, RUN, id, "html", BOUNDS)
+      const fast = openRailPreviewHighFidelity(sender as never, { kind: "workspace", directory: root, relPath: "deck.pptx" }, BOUNDS)
+      expect(await slow).toEqual({ ok: false, code: "artifact-error", reason: "superseded by a newer preview" })
+      for (let index = 0; index < 20; index++) {
+        for (const view of FakeWebContentsView.instances) view.webContents.emit("did-finish-load")
+        await new Promise((resolve) => setImmediate(resolve))
+      }
+      expect((await fast).ok).toBe(true)
+      expect(FakeWebContentsView.instances.map((view) => view.opts.webPreferences.plugins)).toEqual([true])
+    } finally {
+      configureRailPreviewHighFidelity(undefined)
+      fs.rmSync(work, { recursive: true, force: true })
+    }
+  })
+
   test("an unknown artifact id carries resolveArtifact's reason verbatim", async () => {
     const { sender } = attach()
     seed("report.html", "<html></html>")

@@ -192,6 +192,8 @@ export function createViewerHarness(options: {
   /** #1964:PPTX 计划与高保真结果(缺省原生、不转换)。 */
   pptxPlan?: PptxPreviewPlan
   highFidelityResult?: HighFidelityOpenResult
+  /** true = 高保真打开挂起,由 releaseHighFidelity() 放行(测转换在途时的版式失败)。 */
+  gateHighFidelity?: boolean
 }) {
   const calls: ViewerHarnessCalls = {
     openRead: [],
@@ -223,6 +225,7 @@ export function createViewerHarness(options: {
   const overlayStatusCbs = new Set<(e: RailPreviewStatusChangedEvent) => void>()
   const loads = new Map<string, RailPreviewLoad>()
   const staged = new Set<string>()
+  const highFidelityGate: Array<() => void> = []
 
   const bytesOf = (file: ViewerFakeFile): Uint8Array => {
     if (file.content === undefined) return new Uint8Array(0)
@@ -302,7 +305,8 @@ export function createViewerHarness(options: {
       calls.overlayHighFidelity.push(path)
       const result = options.highFidelityResult ?? { ok: false, code: "runtime-not-ready" }
       if (result.ok) staged.add(result.previewId)
-      return Promise.resolve(result)
+      if (!options.gateHighFidelity) return Promise.resolve(result)
+      return new Promise<HighFidelityOpenResult>((resolve) => highFidelityGate.push(() => resolve(result)))
     },
   }
 
@@ -357,6 +361,7 @@ export function createViewerHarness(options: {
     setOverlayLoad: (previewId: string, load: RailPreviewLoad) => loads.set(previewId, load),
     pushStatus: (previewId: string) => overlayStatusCbs.forEach((cb) => cb({ previewId })),
     statusListeners: () => overlayStatusCbs.size,
+    releaseHighFidelity: () => highFidelityGate.shift()?.(),
     exits,
   }
 }

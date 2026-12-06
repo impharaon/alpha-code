@@ -22,7 +22,7 @@ describe("REQ-125 C2 review panel behavior", () => {
     })
     const output = `${result.stdout.toString()}${result.stderr.toString()}`
     if (result.exitCode !== 0) throw new Error(output)
-    expect(output).toContain("17 pass")
+    expect(output).toContain("22 pass")
     expect(output).toContain("0 fail")
   })
 })
@@ -81,7 +81,12 @@ describe("REQ-125 C2 I1 whitelist and token static ratchets", () => {
     expect(workspace).toContain("SessionRailReviewPanel")
     // Production assembly must hand the rail api through, or the files→review
     // linkage silently dies at the last joint (integration audit Major-1).
-    expect(workspace).toContain("review: (rail) => <SessionRailReviewPanel live={live} rail={rail} />")
-    expect(container).toContain("focusTarget={props.rail?.reviewTarget()}")
+    expect(workspace).toMatch(/review: \(rail\) => \(\s*<SessionRailReviewPanel\s+live=\{live\}\s+rail=\{rail\}/)
+    expect(container).toContain("props.rail?.reviewTarget()")
+    expect(container).toContain("focusTarget={focus()}")
+    // #1958: the production mount hands the session-level comment store and the chip jump through.
+    expect(workspace).toContain("comments={sessionReviewComments}")
+    expect(workspace).toContain("focusRequest={reviewFocusRequest}")
+    expect(workspace).toContain("selectReviewComment={jumpToReviewComment}")
   })
 })

@@ -9,7 +9,7 @@
 //     撤回时删掉;
 //     回退提交删掉的逐条 message.removed;回合边界取逐回合 diff(session.diff + 挂回用户消息 + 文件变化)。
 import type { SessionMessageInfo } from "@opencode/client/promise"
-import type { EngineApi, EngineRawEvent, EngineEvent, EngineInternalDirectories, Part, Session } from "../../shared/engine-types"
+import type { EngineApi, EngineRawEvent, EngineEvent, EngineInternalDirectories, Part, Session, TurnPhase } from "../../shared/engine-types"
 import { answersOf, toPermissionRequest, toQuestion } from "./engine-approvals"
 import { createSessionDirectories, isListedProject, NO_INTERNAL_DIRECTORIES, recentMessages, toProject } from "./engine-client"
 import { toMcpElicitation } from "./engine-mcp-signin"
@@ -36,6 +36,8 @@ export const TURN_DIFF_EVENTS = set("session.step.ended", ...TURN_END_EVENTS)
 const PASS_THROUGH = set("pty.created", "pty.updated", "pty.exited", "pty.deleted", "vcs.branch.updated", "reference.updated", "mcp.status.changed", "mcp.resources.changed")
 const WATCH_EVENTS: Record<string, "add" | "unlink" | "change"> = { added: "add", deleted: "unlink", modified: "change" }
 const SHELL_POLL_MS = 250
+const STREAM_EVENTS = set("session.text.started", "session.text.delta", "session.reasoning.started", "session.reasoning.delta")
+const TOOL_START_EVENTS = set("session.tool.input.started", "session.tool.called")
 const shellPreview = (text: string) => (text.length <= 30_000 ? text : "...\n\n" + text.slice(-30_000))
 
 export function createProjector(api: EngineApi, emit: EngineEmit, internalDirectories: () => Promise<EngineInternalDirectories> = async () => NO_INTERNAL_DIRECTORIES) {
@@ -50,6 +52,8 @@ export function createProjector(api: EngineApi, emit: EngineEmit, internalDirect
   const staged = new Map<string, { boundary: string; doomed: Set<string>; ids: Set<string> }>()
   const queued = new Map<string, Map<string, SessionMessageInfo>>()
   const delivered = new Map<string, Set<string>>()
+  /** `#1946`:会话 → 当前回合阶段(只在回合进行中存在);阶段换了才合成一次 session.status。 */
+  const phases = new Map<string, TurnPhase>()
 
   const withProgress = (source: readonly SessionMessageInfo[]) =>
     progress.size === 0
@@ -161,6 +165,27 @@ export function createProjector(api: EngineApi, emit: EngineEmit, internalDirect
     }
   }
 
+  /** 由事件推下一个阶段;不改阶段 ⇒ undefined。 */
+  function nextPhase(type: string, data: { id?: unknown }, previous: TurnPhase | undefined, since: number): TurnPhase | undefined {
+    if (type === "session.inbox.enqueued") return previous ? undefined : { kind: "admitted", since }
+    if (type === "session.execution.started" || type === "session.step.started") return { kind: "awaiting-first-token", since }
+    if (STREAM_EVENTS.has(type)) return previous?.kind === "streaming" ? undefined : { kind: "streaming", since }
+    if (TOOL_START_EVENTS.has(type) && typeof data.id === "string")
+      return previous?.kind === "running-tool" && previous.toolCallID === data.id ? undefined : { kind: "running-tool", since, toolCallID: data.id }
+    if ((type === "session.tool.success" || type === "session.tool.failed") && previous?.kind === "running-tool" && previous.toolCallID === data.id)
+      return { kind: "awaiting-first-token", since }
+    return undefined
+  }
+  function phase(directory: string, sessionID: string, type: string, data: { id?: unknown }, since: number) {
+    // 回合结束与重试都由既有合成状态表达;重试之后的下一个事件重新进入阶段。
+    if (TURN_END_EVENTS.has(type) || type === "session.retry.scheduled") return void phases.delete(sessionID)
+    const previous = phases.get(sessionID)
+    const next = nextPhase(type, data, previous, since)
+    if (!next || (next.kind === previous?.kind && next.kind !== "running-tool")) return
+    phases.set(sessionID, next)
+    emit(directory, { type: "session.status", properties: { sessionID, status: { type: "busy", phase: next } } })
+  }
+
   async function sessionInfo(directory: string, sessionID: string, type: "session.created" | "session.updated") {
     const info = toSession(await api.session.get({ sessionID }))
     sessions.set(sessionID, info)
@@ -198,6 +223,7 @@ export function createProjector(api: EngineApi, emit: EngineEmit, internalDirect
     }
     if (type === "filesystem.changed") return emit(directory, { type: "file.watcher.updated", properties: { file: data.file, event: data.event } })
     if (!sessionID) return
+    phase(directory, sessionID, type, data, frame.created ?? Date.now())
 
     if (type === "session.created") return sessionInfo(directory, sessionID, "session.created")
     if (type === "session.deleted") return emit(directory, { type, properties: { sessionID, ...(sessions.has(sessionID) ? { info: sessions.get(sessionID) } : {}) } })
@@ -253,7 +279,6 @@ export function createProjector(api: EngineApi, emit: EngineEmit, internalDirect
     if (SNAPSHOT_EVENTS.has(type) || TURN_DIFF_EVENTS.has(type)) await snapshot(directory, sessionID, TURN_DIFF_EVENTS.has(type))
     if (SESSION_INFO_EVENTS.has(type)) await sessionInfo(directory, sessionID, "session.updated")
 
-    if (type === "session.execution.started") return emit(directory, { type: "session.status", properties: { sessionID, status: { type: "busy" } } })
     if (type === "session.retry.scheduled")
       return emit(directory, { type: "session.status", properties: { sessionID, status: { type: "retry", attempt: data.attempt, ...errorData(data.error?.message ?? ""), next: data.at } } })
     if (type === "session.execution.failed") emit(directory, { type: "session.error", properties: { sessionID, error: { name: "UnknownError", data: errorData(data.error?.message ?? "") } } })

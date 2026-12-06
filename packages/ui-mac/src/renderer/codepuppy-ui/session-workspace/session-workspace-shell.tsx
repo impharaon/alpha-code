@@ -226,6 +226,21 @@ function WorkspaceTopbar(props: {
     if (current.retrying) return { kind: "retry", label: t("codepuppy.session.statusRetrying") }
     return { kind: "running", label: t("codepuppy.session.statusRunning") }
   }
+  // `#1946`(DESIGN-v033 §4.8):当前回合阶段的真实已等待时长(now − since);不估进度、不设上限。
+  const [now, setNow] = createSignal(Date.now())
+  createEffect(() => {
+    if (!snapshot()?.phase) return
+    setNow(Date.now())
+    const timer = setInterval(() => setNow(Date.now()), 1_000)
+    onCleanup(() => clearInterval(timer))
+  })
+  const phaseWaited = () => {
+    const phase = snapshot()?.phase
+    if (!phase || status()?.kind !== "running") return undefined
+    const seconds = Math.max(0, Math.floor((now() - phase.since) / 1_000))
+    const label = seconds < 60 ? t("codepuppy.timeline.reasoningDuration", { seconds }) : t("codepuppy.timeline.durationMinutes", { minutes: Math.floor(seconds / 60), seconds: seconds % 60 })
+    return { kind: phase.kind, label }
+  }
   const railOpen = () => props.panel() !== undefined
   // The breadcrumb and status pills (frame #session: "project / title").
   const crumb = () => (
@@ -249,6 +264,13 @@ function WorkspaceTopbar(props: {
           >
             <span class="a-swk-status-dot" aria-hidden="true" />
             {current().label}
+            <Show when={phaseWaited()}>
+              {(waited) => (
+                <span class="a-swk-status-elapsed" data-codepuppy-turn-phase={waited().kind}>
+                  {waited().label}
+                </span>
+              )}
+            </Show>
           </span>
         )}
       </Show>

@@ -54,6 +54,7 @@ import { Tooltip } from "./Tooltip"
 import { pushToast } from "./Toast"
 import { stageImageSend } from "./pending-image-sends"
 import type { CodePuppyProjectsApi } from "../sidebar/use-projects"
+import { promptSubmission, type PromptSubmission } from "../services/engine-client"
 import type { AuthState } from "../../preload/types"
 import {
   adoptComposerAgentScope,
@@ -913,6 +914,9 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
   // 视为放弃那个孤儿——不同目录/generation 下这个 id 不一定还能用,盲目复用会把"投递失败"
   // 换成"session not found"这种更难恢复的错误,不如老实重新建一个。
   let homePendingSession: { directory: string; sessionID: string } | undefined
+  // `#1918`(DESIGN-v033 §4.7):上一次未确认受理的提交快照。内容与落点不变再按发送 = 同一 messageID(引擎幂等);
+  // 一改即作废重铸。只在引擎确认受理之后清掉。
+  let pendingSubmission: PromptSubmission | undefined
   // REQ-125 C558:卸载时把当前草稿交回宿主(seam dock 按身份暂存),避免门翻转卸载丢草稿。
   // 仅当发送在途**且文本仍等于已提交快照**(未编辑,正在交付)才跳过——否则切走再翻回会「复活」
   // 已发送文本、用户再发 = 重复发送。textarea 在途仍可编辑:改成不同内容即新草稿,照常捕获(不丢)。
@@ -1924,7 +1928,13 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
         // REQ-085(#259):目录不变才复用上一次的孤儿 session——换目录等于放弃它,老实重建。
         const reuseSessionID =
           homePendingSession && homePendingSession.directory === dir ? homePendingSession.sessionID : undefined
-        const id = await props.projects.startChat(dir, body, req.parts.slice(1), {
+        const submission = (pendingSubmission = promptSubmission(pendingSubmission, {
+          directory: dir,
+          sessionID: reuseSessionID,
+          snapshot: { text: body, parts: req.parts, agent: req.agent, ...v1PromptModelFields(submittedExplicitModel) },
+        }))
+        const started = await props.projects.startChat(dir, body, req.parts.slice(1), {
+          messageID: submission.messageID,
           model: req.model,
           explicitModel: submittedExplicitModel,
           agent: req.agent,
@@ -1932,6 +1942,8 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
           existingSessionID: reuseSessionID,
           onSessionCreated: (createdId) => {
             homePendingSession = { directory: dir, sessionID: createdId }
+            // 建好会话后回填:下次在同一会话上重发仍是同一份提交、同一 messageID。
+            if (pendingSubmission === submission) pendingSubmission = { ...submission, sessionID: createdId }
           },
         })
         if (interrupted()) {
@@ -1940,12 +1952,15 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
           homePendingSession = undefined
           return
         }
-        if (!id) {
+        if (!("sessionID" in started)) {
+          // 未确认受理:草稿与 messageID 都留着,用户再按发送即同 id 幂等重发(不自动重发)。
           pushToast({ kind: "error", title: t("codepuppy.composer.sendFailed") })
           return
         }
+        const id = started.sessionID
         // 整条链(含消息投递)成功落定:不再是待重试的孤儿,清掉记账。
         homePendingSession = undefined
+        pendingSubmission = undefined
         // #570:这条消息用的档位就是新会话的开局档位 —— 不交给它,跳进会话页的瞬间 chip 熄灭、
         // 第二条消息掉回默认档,而用户明明在首页把计划模式开着发出了第一条。
         // #884:只读档同理 —— 第一条**已经**是以只读发出去的(req.agent = codepuppy-readonly),
@@ -2029,15 +2044,28 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
       // 因此 v2 的档位协议(switchAgent 落会话档 + 权威实时读 + CAS 回滚 + 本地推送账本)
       // 随 v2 发送一起退役 —— 留着它只会在每次发送前多两次网络往返,并把「读不到会话档」
       // 变成一个新的发送拦截点。
+      //
+      // `#1932`(§4.7):普通发送恒为 queue —— 忙时排在上一回合的终稿之后,空闲时引擎在空闲边界立即取走;
+      // steer 只来自停靠区的「立即插入」。`#1918`:草稿只在引擎确认受理(含歧义失败后的只读对账确认)之后清除。
+      const submission = (pendingSubmission = promptSubmission(pendingSubmission, {
+        directory: dir,
+        sessionID: sid,
+        snapshot: { text: body, parts: req.parts, agent: req.agent, ...v1PromptModelFields(submittedExplicitModel) },
+      }))
       const undo = stageImageSend(sid, req.parts, { agent: req.agent, model: req.model })
-      const failed = await c.session
-        .promptAsync(sid, { parts: req.parts as never, ...(req.agent ? { agent: req.agent } : {}), ...v1PromptModelFields(submittedExplicitModel) })
-        .then(() => false, () => true)
-      if (failed) {
+      const sent = await c.session.promptAsync(sid, {
+        messageID: submission.messageID,
+        delivery: "queue",
+        parts: req.parts as never,
+        ...(req.agent ? { agent: req.agent } : {}),
+        ...v1PromptModelFields(submittedExplicitModel),
+      })
+      if (!sent.admitted) {
         undo?.()
         if (!interrupted()) pushToast({ kind: "error", title: t("codepuppy.composer.sendFailed") })
         return
       }
+      pendingSubmission = undefined
       if (interrupted()) return
       setText("")
       setMentions([])

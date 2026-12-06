@@ -617,3 +617,21 @@ test.each(["result", "error"] as const)("#1961 a Code Mode %s that falls back ke
   const separate = await mask.result({ facts: undefined, call: other, tool: "execute", result: { content: "ran" } })
   expect(separate.content).toEqual([{ type: "text", text: ProtectedFiles.MASKING_FAILED_TEXT }])
 })
+
+// DESIGN-v033 §4.12 (#1961, R1 audit): an inner call refused before it ran never reaches result/error here; the policy
+// hands its grounding sentence over so the Code Mode call's fallback keeps it. A call that is no Code Mode child, and a
+// note that is not a registered static text, hand nothing over.
+test("#1961 an inner call refused before it ran hands its grounding note to the Code Mode call's fallback", async () => {
+  const { roots, values: [value] } = await setup()
+  const mask = createSecretMask(roots, [], () => {})
+  await mask.begin({ call, kind: "execute" })
+  const direct = { ...call, id: "direct" }
+  await mask.begin({ call: direct, kind: "tool" })
+  mask.ground(call, "subagent", [NOTHING_PRODUCED_NOTE, `${NOTHING_PRODUCED_NOTE} ${value}`])
+  mask.ground(direct, "write", [WRITE_REFUSED_NOTE])
+  await writeFile(path.join(roots.project, "credentials.json"), "{")
+  const outer = await mask.result({ facts: undefined, call, tool: "execute", result: { content: `ran ${value}` } })
+  expect(outer.content).toEqual([ProtectedFiles.MASKING_FAILED_TEXT, NOTHING_PRODUCED_NOTE].map((text) => ({ type: "text", text })))
+  const plain = await mask.result({ facts: undefined, call: direct, tool: "write", result: { content: value } })
+  expect(plain.content).toEqual([{ type: "text", text: ProtectedFiles.MASKING_FAILED_TEXT }])
+})

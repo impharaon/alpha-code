@@ -279,6 +279,8 @@ export const CodePuppyExt: Plugin.Plugin = {
         mcpStatus: async () =>
           Object.fromEntries((await context.mcp.list()).data.map((server) => [server.name, { status: server.status.status }])),
         error,
+        // DESIGN-v033 §4.11.2 (#1960): the attachments it recognises become this session's staged set, which masking trusts.
+        stage: policy.stagedAttachments.stage,
       })
 
       // `#1669` R17:从 @ 菜单点名的助手 ⇒ 用户消息后面追加派发指令(0.1.26 的 synthetic 那一句);点名从会话存下的消息现读。

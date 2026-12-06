@@ -19,7 +19,7 @@ import {
   attachmentReaderServer,
   type StagedAttachmentMeta,
 } from "../../ui-mac/src/shared/attachment-path"
-import { ATTACHMENT_METADATA_KEY, stagedAttachmentOf } from "../../ui-mac/src/shared/attachment-path"
+import { ATTACHMENT_METADATA_KEY, normalizePosixPath, stagedAttachmentOf } from "../../ui-mac/src/shared/attachment-path"
 import { mcpEffectiveName } from "./policy/identity"
 import { MEDIA_METADATA_KEY, VIDEO_MCP_NAME, mediaAttachmentOf, type MediaAttachment } from "../../ui-mac/src/shared/media-attachment"
 import { MEDIA_ATTACHMENT_PART_NAME, STAGED_ATTACHMENT_PART_NAME } from "./staged-attachment-part"
@@ -75,18 +75,41 @@ export function mediaAttachmentOfText(text: string): MediaAttachment | undefined
 
 type MessageLike = { role?: unknown; content?: unknown; constructor: new (fields: Record<string, unknown>) => unknown }
 
+/**
+ * DESIGN-v033 §4.11.2 (#1960), §10 R25 / S3: the attachments each session really staged, as the context hook recognised
+ * them. Masking keeps an inner read's `attachment` fact only for a path in here — fitting the `attachments/<uuid>/`
+ * grammar is no exemption. Keyed by the absolute path the read instruction gives the model (`attachmentAbsolutePath`,
+ * the same function the renderer uses); the value is the staged relative path. Lives as long as the Location.
+ */
+export function createSessionStagedAttachments(directory: string) {
+  const sessions = new Map<string, Map<string, string>>()
+  return {
+    stage(sessionID: string, relPath: string) {
+      const staged = sessions.get(sessionID) ?? new Map<string, string>()
+      staged.set(attachmentAbsolutePath(directory, relPath), relPath)
+      sessions.set(sessionID, staged)
+    },
+    /** The staged relative path when `path` is an attachment this session staged; anything else ⇒ undefined. */
+    attachmentOf(sessionID: string, path: unknown): string | undefined {
+      return typeof path === "string" ? sessions.get(sessionID)?.get(normalizePosixPath(path)) : undefined
+    },
+  }
+}
+
 export type AttachmentReaderHookDeps = {
   /** 本 Location 的目录 = 本机读取工具的授权工作区。 */
   readonly directory: string
   /** 逐服务状态(`server 名 → { status }`);读不到 ⇒ undefined(不替读取工具下「不可用」的结论)。 */
   readonly mcpStatus: () => Promise<Readonly<Record<string, unknown>> | undefined>
   readonly error?: (message: string) => void
+  /** Registers each staged attachment the hook recognises for its session (`createSessionStagedAttachments`). */
+  readonly stage?: (sessionID: string, relPath: string) => void
 }
 
 export function createAttachmentReaderHooks(deps: AttachmentReaderHookDeps) {
   return {
     /** I11':只在这次请求的副本里把暂存附件部件换成读取指令。绝不抛(抛出会打死这次请求)。 */
-    async context(event: { messages: unknown[] }): Promise<void> {
+    async context(event: { sessionID?: string; messages: unknown[] }): Promise<void> {
       try {
         const hits: Array<{ message: number; part: number; meta: StagedAttachmentMeta | MediaAttachment }> = []
         event.messages.forEach((raw, m) => {
@@ -99,6 +122,7 @@ export function createAttachmentReaderHooks(deps: AttachmentReaderHookDeps) {
           })
         })
         if (hits.length === 0) return
+        for (const hit of hits) if (event.sessionID !== undefined && "reader" in hit.meta) deps.stage?.(event.sessionID, hit.meta.path)
         let services: Readonly<Record<string, unknown>> | undefined
         try {
           services = await deps.mcpStatus()

@@ -347,7 +347,9 @@ test("AC-06 未登记的询问档对同一工具出卡,人工答复后才执行"
 }, 60_000)
 
 test("AC-06 注销后的续聊、真实分叉和子会话不继承无人值守权限", async () => {
-  const source = getAutomation("unattended-ask")!.lastRun!.sessionID!
+  const target = getAutomation("unattended-ask")!.lastRun!.target
+  if (target?.kind !== "local-session") throw new Error(`#1951 本机运行记录应指向自动化引擎的会话,实为 ${JSON.stringify(target)}`)
+  const source = target.sessionID
   await client.session.update({ sessionID: source, metadata: { unattended: true } })
   const fork = await client.session.fork({ sessionID: source })
   const child = await client.session.create({ parentID: source })

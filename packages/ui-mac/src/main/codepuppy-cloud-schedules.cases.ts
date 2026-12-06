@@ -198,12 +198,30 @@ test("#1551 定时任务拉回:产物没全部存到本机 ⇒ 历史记 failed,
   try {
     expect(await schedules.pullCloudScheduleRuns()).toEqual({ pulled: 1 })
     const record = savedTasks.at(-1)?.lastRun
-    expect(record).toMatchObject({ status: "failed", sessionID: "job_1551" })
+    expect(record).toMatchObject({ status: "failed", target: { kind: "cloud-job", jobId: "job_1551" } })
+    // #1951:作业 id 不是会话 id,不写进会话字段(过去写在 sessionID 里,运行行据此拼了一个打不开的会话地址)。
+    expect(record && "sessionID" in record).toBe(false)
     expect(record?.summary).not.toContain("结果已拉回")
   } finally {
     automations = []
     jobStatus = { error: "unused" }
     saveResult = { ok: false, reason: "unused" }
+  }
+})
+
+// #1951:对账按 `target` 认作业 —— 历史里已有这个作业(cloud-job)就不再拉、不再落账、不再查状态。
+test("#1951 已对账的云作业(历史里有同一个 cloud-job target)不重复拉回", async () => {
+  const done = { at: "2026-10-01T00:00:00.000Z", status: "ok" as const, target: { kind: "cloud-job" as const, jobId: "job_seen" } }
+  automations = [{ ...TASK, cloudScheduleId: "sched_seen", history: [done], lastRun: done }]
+  const before = savedTasks.length
+  jobStatus = { job_id: "job_seen", status: "completed" }
+  responses.push({ status: 200, body: JSON.stringify({ jobs: [{ schedule_id: "sched_seen", job_id: "job_seen", fired_at: 1_761_900_000_000 }] }) })
+  try {
+    expect(await schedules.pullCloudScheduleRuns()).toEqual({ pulled: 0 })
+    expect(savedTasks.length).toBe(before)
+  } finally {
+    automations = []
+    jobStatus = { error: "unused" }
   }
 })
 

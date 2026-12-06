@@ -77,3 +77,20 @@ describe("诚实降级", () => {
     expect(parseAutomationText("每 0 分钟刷一次").schedule).toBeNull()
   })
 })
+
+// DESIGN-v033-plugins-preview-office §4.9(`#1592`):中文输入法打出来的是全角「，」「；」「：」。周期后面跟着它们时,
+// 指令不能以标点开头(过去只认半角的 , ; :)。字符用转义写,不依赖编辑器的输入法。
+describe("#1592 全角分隔符", () => {
+  const FULL = { comma: "，", semicolon: "；", colon: "：" }
+  test("周期与指令之间是全角逗号 / 分号 / 冒号 ⇒ 指令不带开头的标点", () => {
+    expect(parseAutomationText(`每天早上 9 点${FULL.comma}检查本项目未处理的 TODO 并生成清单`)).toMatchObject({
+      schedule: { kind: "cron", expr: "0 9 * * *" },
+      prompt: "检查本项目未处理的 TODO 并生成清单",
+    })
+    expect(parseAutomationText(`每天 18:30${FULL.semicolon}总结今日提交`).prompt).toBe("总结今日提交")
+    expect(parseAutomationText(`每周一 9 点${FULL.colon}整理周报`).prompt).toBe("整理周报")
+  })
+  test("指令末尾的全角标点同样去掉;句中的全角逗号保留", () => {
+    expect(parseAutomationText(`每天 9 点${FULL.comma}拉取更新${FULL.comma}再跑测试${FULL.semicolon}`).prompt).toBe(`拉取更新${FULL.comma}再跑测试`)
+  })
+})

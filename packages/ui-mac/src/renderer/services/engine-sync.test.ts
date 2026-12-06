@@ -905,6 +905,25 @@ describe("MCP failure codes, project filtering, server switching", () => {
     expect(server.healthy()).toBe(true)
   })
 
+  // DESIGN-v033-plugins-preview-office §4.9(`#1951`):「用户在浏览的服务器」与「活动服务器」分开。打开一段自动化会话要把活动服务器
+  // 换到后台自动化引擎,但左栏、⌘K「对话」、首页仍列用户自己那台;只有用户明确选服务器(choose)才改它。
+  test("#1951 primaryKey starts at the default server; add and setActive leave it, choose moves it with the active server", () => {
+    const wsl: Conn.Any = { type: "sidecar", variant: "wsl", distro: "Ubuntu", http: { url: "http://127.0.0.1:5000" } }
+    const engine = fakeEngine()
+    const server = createEngineServer({ defaultServer: "sidecar" as Conn.Key, servers: () => [SIDECAR, wsl], client: { fetch: engine.fetch } })
+    expect(server.primaryKey).toBe("sidecar" as Conn.Key)
+    const automation = server.add({ type: "http", http: { url: "http://127.0.0.1:65534" }, displayName: "后台自动化" })
+    expect(server.key).toBe(automation)
+    expect(server.primaryKey).toBe("sidecar" as Conn.Key)
+    server.setActive("wsl:Ubuntu" as Conn.Key)
+    expect(server.key).toBe("wsl:Ubuntu" as Conn.Key)
+    expect(server.primaryKey).toBe("sidecar" as Conn.Key)
+    server.choose("wsl:Ubuntu" as Conn.Key)
+    expect([server.key, server.primaryKey]).toEqual(["wsl:Ubuntu" as Conn.Key, "wsl:Ubuntu" as Conn.Key])
+    server.choose("sidecar" as Conn.Key)
+    expect([server.key, server.primaryKey]).toEqual(["sidecar" as Conn.Key, "sidecar" as Conn.Key])
+  })
+
   test("listing a nested folder keeps each entry's own path: no folder name is joined twice (#1942)", async () => {
     const engine = fakeEngine()
     engine.state.files = {

@@ -1039,4 +1039,33 @@ describe("#1951 运行记录按 target 给入口", () => {
     expect(runtime.cloudArtifactCalls()).toEqual(["job_7", "job_7"])
     expect(sheet().querySelector("[data-run-deliverable='art_1']")?.textContent).toContain("report.pdf")
   })
+
+  test("一件已下到本机、另一件还在云端 ⇒ 本机那件照列、云清单照拉:读不到时给重试,重试读到就把还在云端的那件也列出来", async () => {
+    runtime.queueCloudStatus({ schema_version: 1, job_id: "job_7", status: "completed", autonomy: "pipeline", progress: { phase: "done" }, artifact_ids: ["art_a", "art_b"], error: null })
+    const local = {
+      descriptor: { schemaVersion: 1, id: "art_a", source: "cloud", name: "a.pdf", size: 12, trust: "sandboxed", role: "primary", contentRef: { kind: "http-stream", url: "/v1/cloud/artifacts/art_a/content", auth: "bearer" }, verification: { status: "unverified" }, provenance: { producer: "pipeline", jobId: "job_7" } },
+      local: { savedPath: "artifacts/a.pdf", downloadedAt: "2026-12-02T09:01:00.000Z", bytesOnDisk: 12, state: "verified", warnings: [] },
+    }
+    runtime.queueRunList({ ok: true, entries: [local], legacyFiles: [] })
+    const a = { id: "art_a", name: "a.pdf", mime: "application/pdf", size: 12 }
+    const b = { id: "art_b", name: "b.pdf", mime: "application/pdf", size: 20 }
+    runtime.queueCloudArtifacts({ error: "network" }, { schema_version: 1, job_id: "job_7", status: "completed", artifacts: [a, b], artifact_ids: ["art_a", "art_b"], result: null })
+    const [cloud] = await openHistory([CLOUD_RUN])
+    click([...cloud!.querySelectorAll("button")].find((b) => b.textContent?.trim() === "查看结果")!)
+    await flush()
+    await flush()
+    const sheet = () => query("[data-cloud-job-result='job_7']")
+    expect(sheet().querySelector("[data-run-deliverable='art_a']")?.textContent).toContain("a.pdf")
+    expect(sheet().querySelector("[data-run-deliverable='art_b']")).toBeNull()
+    const retry = [...sheet().querySelectorAll("button")].find((b) => b.textContent?.trim() === "重试")
+    expect(retry, "本机已有一件时,云清单读不到也要给重试").toBeDefined()
+    click(retry!)
+    await flush()
+    await flush()
+    expect(runtime.cloudArtifactCalls()).toEqual(["job_7", "job_7"])
+    expect(sheet().querySelector("[data-run-deliverable='art_a']")?.textContent).toContain("已校验")
+    const remaining = sheet().querySelector("[data-run-deliverable='art_b']")
+    expect(remaining?.textContent).toContain("b.pdf")
+    expect(remaining?.textContent).toContain("在云端")
+  })
 })

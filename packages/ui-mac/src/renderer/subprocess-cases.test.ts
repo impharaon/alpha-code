@@ -18,7 +18,7 @@ const HOSTS: Host[] = [
   { title: "#1911 Slice 3C 真组件:活动胶囊空闲不占位/先快照后增量/真实取消与回到对话、账户与用量、模型矩阵与密钥测连通、记忆与可回收缓存、上下文圆环、运行环境与 WSL 设置对话框", cases: "test-component/domain-surfaces.cases.ts", pass: 12, timeout: 120_000 },
   { title: "package safe view and admission traverse the production ExtensionHub card and ExtensionDetail paths", cases: "test-component/ext-package-detail-wiring.cases.ts", pass: 18, timeout: 60_000 },
   { title: "项目信任组件:不完整下次再查、已有决定不再查、允许后重载(ext-trust-watcher.cases.ts,3 条)", cases: "test-component/ext-trust-watcher.cases.ts", pass: 3, timeout: 60_000 },
-  { title: "desktop-ui-refresh BR-05 首页右栏(文件/终端)按项目挂载的真组件用例", cases: "test-component/home-right-panel.cases.ts", pass: 3, timeout: 60_000 },
+  { title: "desktop-ui-refresh BR-05 首页右栏(文件/终端)按项目挂载、本项目的运行产物请求在唯一预览位打开的真组件用例", cases: "test-component/home-right-panel.cases.ts", pass: 5, timeout: 60_000 },
   { title: "A4 production install card: main progress, engine truth, remount, provenance and management", cases: "test-component/hub-install-card.cases.ts", pass: 16, args: ["--max-concurrency", "2"], timeout: 60_000 },
   { title: "定制中心三页结构:页签、页头、列表行、「添加 ▾」、已安装与系统分段、缺什么直接说、默认关闭与待生效、本机文件条目(真 useExtensions + 真 ExtensionHub)", cases: "test-component/hub-three-pages.cases.ts", pass: 51, args: ["--max-concurrency", "2"], timeout: 120_000 },
   { title: "needs_auth 从引擎状态一路走到用户能点的按钮(真 useExtensions + 真 ExtensionHub)", cases: "test-component/mcp-needs-auth-wiring.cases.ts", pass: 15, timeout: 120_000 },

@@ -68,14 +68,8 @@ function mountWorkspaceRail() {
   return host
 }
 
-const railTabs = (host: HTMLElement) =>
-  [...host.querySelectorAll<HTMLElement>("[data-codepuppy-session-rail-tab]")].map((tab) => ({
-    kind: tab.getAttribute("data-codepuppy-session-rail-tab"),
-    label: tab.textContent,
-  }))
-
 // ADR-058 决定 1:会话右栏是 features/preview 的 SessionRightRail —— 三个常驻页签「审查 | 文件 | 终端」(设计系统 Tabs,
-// Kobalte 页签条)+ 唯一动态「预览」;没有「产物」页签。首页右栏仍是只有文件与终端的旧页签条(railTabs)。
+// Kobalte 页签条)+ 唯一动态「预览」;没有「产物」页签。首页右栏是同一个组件,只是没有「审查」(DESIGN-v033-plugins-preview-office §4.11)。
 const sessionTab = (host: HTMLElement, kind: string) => host.querySelector<HTMLButtonElement>(`.pv-rail-root .ui-tab[data-key='${kind}']`)!
 const sessionTabs = (host: HTMLElement) =>
   [...host.querySelectorAll<HTMLElement>(".pv-rail-root .ui-tab")].map((tab) => {
@@ -196,18 +190,18 @@ describe("REQ-125 session workspace real Solid mount", () => {
   test("home rail (workspace panel) has exactly 文件 / 终端, even when review and artifacts renderers exist", async () => {
     const host = mountWorkspaceRail()
     await flush()
-    expect(railTabs(host)).toEqual([
+    expect(sessionTabs(host)).toEqual([
       { kind: "files", label: "文件" },
       { kind: "terminal", label: "终端" },
     ])
-    expect(host.querySelector("[data-codepuppy-session-rail-tab='review']")).toBeNull()
-    expect(host.querySelector("[data-codepuppy-session-rail-tab='artifacts']")).toBeNull()
-    expect(host.querySelector("[data-codepuppy-session-rail-panel='files']")).not.toBeNull()
+    expect(host.querySelector(".pv-rail-root .ui-tab[data-key='review']")).toBeNull()
+    expect(host.querySelector(".pv-rail-root .ui-tab[data-key='artifacts']")).toBeNull()
+    expect(host.querySelector(".pv-rail-root .pv-files")).not.toBeNull()
     // 点「终端」页签:终端内置面板接上(文件之外的另一页)。
-    host.querySelector<HTMLButtonElement>("[data-codepuppy-session-rail-tab='terminal']")!.click()
+    press(sessionTab(host, "terminal"))
     await flush()
-    expect(host.querySelector("[data-codepuppy-session-rail-panel='terminal']")).not.toBeNull()
-    expect(host.querySelector("[data-codepuppy-terminal-panel]")).not.toBeNull()
+    expect(host.querySelector(".pv-rail-root")!.getAttribute("data-rail-tab")).toBe("terminal")
+    expect(host.querySelector(".pv-rail-root [data-codepuppy-terminal-panel]")).not.toBeNull()
     expect(host.querySelector("[data-harness-panel='review']")).toBeNull()
   })
 

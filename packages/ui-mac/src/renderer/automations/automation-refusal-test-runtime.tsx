@@ -61,12 +61,19 @@ const [cloudStatusResult, setCloudStatusResult] = createSignal<unknown>({ error:
 const [cloudArtifactQueue, setCloudArtifactQueue] = createSignal<unknown[]>([{ error: "unused" }])
 const [cloudArtifactCalls, setCloudArtifactCalls] = createSignal<string[]>([])
 const [runListCalls, setRunListCalls] = createSignal<Array<[string, string]>>([])
+const EMPTY_RUN_LIST = { ok: true, entries: [], legacyFiles: [] }
+const [runListResult, setRunListResult] = createSignal<unknown>(EMPTY_RUN_LIST)
 
 export { authStartCalls, cloudArtifactCalls, cloudSyncCalls, removeCalls, runListCalls, runNowCalls, saveCalls, toggleCalls }
 
 /** [#1951] 排 `cloud.status(jobId)` 的返回值。 */
 export function queueCloudStatus(result: unknown): void {
   setCloudStatusResult(() => result)
+}
+
+/** [#1951] 排 `runArtifacts.list(directory, runId)` 的返回值(本机清单;缺省 = 空)。 */
+export function queueRunList(result: unknown): void {
+  setRunListResult(() => result)
 }
 
 /** [#1951] 排 `cloud.artifacts(jobId)` 的依次返回值。 */
@@ -173,7 +180,7 @@ export function installPreloadStub(): void {
     runArtifacts: {
       list: async (directory: string, runId: string) => {
         setRunListCalls((seen) => [...seen, [directory, runId]])
-        return { ok: true, entries: [], legacyFiles: [] }
+        return runListResult()
       },
     },
     openPath: async () => "",
@@ -205,6 +212,7 @@ export function resetHarness(): void {
   setCloudArtifactQueue([{ error: "unused" }])
   setCloudArtifactCalls([])
   setRunListCalls([])
+  setRunListResult(() => EMPTY_RUN_LIST)
   setLocale("zh")
 }
 

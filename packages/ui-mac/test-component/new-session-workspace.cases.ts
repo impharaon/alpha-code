@@ -515,7 +515,7 @@ describe("desktop-ui-refresh AC-02 新对话页右栏", () => {
     rightPanel.setRightPanelOpen(true)
     await flush()
     await flush()
-    const tabs = [...host.querySelectorAll("[data-codepuppy-session-rail-tab]")].map((tab) => tab.textContent)
+    const tabs = [...host.querySelectorAll(".pv-rail-root .ui-tab")].map((tab) => tab.textContent)
     expect(tabs).toEqual(["文件", "终端"])
     rightPanel.setRightPanelOpen(false)
     await flush()

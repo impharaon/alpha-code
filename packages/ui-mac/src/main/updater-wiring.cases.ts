@@ -145,6 +145,7 @@ initCodePuppyEnvironment({ userDataPath: appData + "/userData", isPackaged: true
 const { setupAutoUpdater, showUpdaterDialog } = await import("./updater")
 const legacyFile = () => join(userData, "opencode.updater")
 const restoreDecisions = () => logs.filter((entry) => entry.message === "updater restore decision").map((entry) => entry.data)
+const discards = () => logs.filter((entry) => entry.message === "updater legacy record discarded").map((entry) => entry.data)
 
 afterAll(() => {
   rmSync(appData, { recursive: true, force: true })
@@ -345,13 +346,50 @@ test("§4.19 更新停用时旧记录比当前新 ⇒ 保留当代记录、删�
   expect(restoreDecisions()).toEqual([{ version: "0.3.1", currentVersion: "0.2.7", decision: "keep-disabled" }])
 })
 
-test.each(["{not json", JSON.stringify({ ready: { version: 7 } })])("§4.19 旧文件读不出或形状不对(%s)⇒ 当作没有、照样删掉,不出决策", async (bad) => {
+// 版本号不是 SemVer 也算坏记录(R1 Major):不能先迁进当代位置、再让 isNewer 在 start() 里抛错中断启动检查。
+test.each([
+  ["{not json", "unreadable"],
+  [JSON.stringify({ ready: { version: 7 } }), "invalid-shape"],
+  [JSON.stringify({ ready: { version: "invalid" } }), "invalid-version"],
+])("§4.19 旧文件读不出、形状不对或版本号不是 SemVer(%s)⇒ 当作没有、照样删掉、照常检查,不出决策,留一条丢弃日志", async (bad, reason) => {
   writeFileSync(legacyFile(), bad)
   const controller = setupAutoUpdater(async () => {})
   expect(await controller.start()).toEqual({ status: "up-to-date" })
   expect(record).toBeUndefined()
   expect(existsSync(legacyFile())).toBe(false)
   expect(restoreDecisions()).toEqual([])
+  expect(discards()).toEqual([{ reason }])
+})
+
+test("§4.19 旧文件在但没有 ready 记录(旧版清过记录后的空存储)⇒ 删掉,不算坏记录,不出任何日志", async () => {
+  writeFileSync(legacyFile(), JSON.stringify({}))
+  const controller = setupAutoUpdater(async () => {})
+  expect(await controller.start()).toEqual({ status: "up-to-date" })
+  expect(existsSync(legacyFile())).toBe(false)
+  expect(restoreDecisions()).toEqual([])
+  expect(discards()).toEqual([])
+})
+
+// 未获正式签名的生产 Windows 同样清理旧文件并留同形的决策日志(R1 Minor);记录不恢复成就绪,安装路径照旧不出现。
+test.each([
+  ["0.3.0", { version: "0.3.0" }, "keep-disabled"],
+  ["0.2.5", undefined, "clear-not-newer"],
+] as const)("§4.19 生产 Windows 手动更新:旧记录 %s ⇒ 删旧文件、留决策日志,启动照旧给手动下载指引,不下载不安装", async (legacy, kept, decision) => {
+  Object.defineProperty(process, "platform", { value: "win32", configurable: true })
+  updateAvailable = true
+  writeFileSync(legacyFile(), JSON.stringify({ ready: { version: legacy } }))
+  const controller = setupAutoUpdater(async () => {})
+  const state = await controller.start()
+  expect(state.status).toBe("error")
+  if (state.status !== "error") throw new Error("manual guidance missing")
+  expect(state.message).toContain("手动")
+  expect(record).toEqual(kept)
+  expect(existsSync(legacyFile())).toBe(false)
+  expect(restoreDecisions()).toEqual([{ version: legacy, currentVersion: "0.2.7", decision }])
+  await expect(controller.install()).rejects.toThrow()
+  expect(feeds).toEqual([])
+  expect(downloads).toBe(0)
+  expect(installs).toBe(0)
 })
 
 test("§4.19 当代记录在、旧文件也在(上次在两步之间中断)⇒ 以当代记录为准,顺手删旧文件", async () => {

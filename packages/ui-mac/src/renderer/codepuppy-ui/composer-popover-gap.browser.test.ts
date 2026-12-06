@@ -113,3 +113,100 @@ test("unsandboxed confirmation and persistent warning pill render with contrast 
     await page.screenshot({ path: "/tmp/codepuppy-safety-4tier-narrow.png" })
   } finally { await page.close() }
 })
+
+// DESIGN-v033-shell-layout-a11y §4.9(#1928):工具条永远单行、发送永远在最右;模型标签先截断但不窄于 84px;输入框窄于
+// 断点时权限、计划、推理档三颗芯片收进一个「更多」,「更多」里选无沙盒同样先确认。工具条里看得见的控件一样高。
+// 会话页输入框宽 = min(680, 视口 − 64):1280 宽是宽态,480(会话区最小宽度)与 420 是窄态。
+async function toolbar(page: Page) {
+  return page.evaluate(() => {
+    const shown = (el: Element | null) => {
+      const r = el?.getBoundingClientRect()
+      return !!r && r.width > 0 && r.height > 0
+    }
+    const comp = document.querySelector(".a-comp")!.getBoundingClientRect()
+    const controls = [...document.querySelectorAll<HTMLElement>(".a-comp-bar button")].filter(shown).map((el) => {
+      const r = el.getBoundingClientRect()
+      return { name: el.getAttribute("aria-label") ?? el.className, center: (r.top + r.bottom) / 2, height: r.height, right: r.right }
+    })
+    const send = document.querySelector(".a-comp-send")!.getBoundingClientRect()
+    return {
+      composer: comp.width,
+      composerRight: comp.right,
+      controls,
+      sendRight: send.right,
+      labelWidth: document.querySelector(".a-chip-model .a-chip-label")!.getBoundingClientRect().width,
+      perm: shown(document.querySelector("[data-kind='perm']")),
+      effort: shown(document.querySelector("[data-kind='effort']")),
+      more: shown(document.querySelector("[data-kind='more']")),
+    }
+  })
+}
+
+function expectSingleRow(bar: Awaited<ReturnType<typeof toolbar>>) {
+  expect(bar.controls.length, "工具条一个控件都没量到 —— 本次测量作废").toBeGreaterThan(3)
+  expect(bar.controls.some((control) => control.name.includes("上下文")), "上下文圆环没渲染 —— 同高断言测不到它").toBe(true)
+  const centers = bar.controls.map((control) => control.center)
+  expect(Math.max(...centers) - Math.min(...centers), `工具条换行了:${JSON.stringify(bar.controls)}`).toBeLessThanOrEqual(1)
+  const heights = bar.controls.map((control) => control.height)
+  expect(Math.max(...heights) - Math.min(...heights), `工具条控件不一样高:${JSON.stringify(bar.controls)}`).toBeLessThanOrEqual(0.5)
+  expect(bar.sendRight, "发送不在最右").toBe(Math.max(...bar.controls.map((control) => control.right)))
+  expect(bar.sendRight, "发送超出输入框").toBeLessThanOrEqual(bar.composerRight)
+}
+
+test("#1928 宽输入框:三颗芯片原样在工具条上,「更多」不出现,工具条单行", async () => {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, locale: "zh-CN" })
+  try {
+    await page.goto(`${base}?scene=composer-session`, { waitUntil: "networkidle" })
+    await page.waitForFunction(() => (window as unknown as { __harnessReady?: boolean }).__harnessReady === true)
+    await page.locator(".cp-context__trigger").waitFor()
+    const bar = await toolbar(page)
+    expect(bar.composer).toBeGreaterThan(560)
+    expect({ perm: bar.perm, effort: bar.effort, more: bar.more }).toEqual({ perm: true, effort: true, more: false })
+    expectSingleRow(bar)
+  } finally {
+    await page.close()
+  }
+})
+
+for (const width of [480, 420]) {
+  test(`#1928 窄输入框(视口 ${width}):低频三项收进「更多」、工具条单行、发送在最右、模型标签不窄于 84px;「更多」里选无沙盒先确认`, async () => {
+    const page = await browser.newPage({ viewport: { width, height: 800 }, locale: "zh-CN" })
+    try {
+      await page.goto(`${base}?scene=composer-session`, { waitUntil: "networkidle" })
+      await page.waitForFunction(() => (window as unknown as { __harnessReady?: boolean }).__harnessReady === true)
+      await page.locator(".cp-context__trigger").waitFor()
+      const bar = await toolbar(page)
+      expect(bar.composer, "输入框不够窄 —— 本次测量作废").toBeLessThan(560)
+      expect({ perm: bar.perm, effort: bar.effort, more: bar.more }).toEqual({ perm: false, effort: false, more: true })
+      expectSingleRow(bar)
+      expect(bar.labelWidth, "模型标签被压得比 84px 还窄").toBeGreaterThanOrEqual(84)
+
+      const more = page.locator("[data-kind='more'] button")
+      expect(await more.getAttribute("aria-label")).toMatch(/^更多：自动 · 计划关 · 推理 /)
+      await more.click()
+      const menu = page.getByRole("menu")
+      await menu.waitFor()
+      const box = (await menu.boundingBox())!
+      expect(box.width, "「更多」菜单比窗口宽").toBeLessThanOrEqual(width - 24)
+      expect(box.x).toBeGreaterThanOrEqual(0)
+      expect(box.x + box.width).toBeLessThanOrEqual(width)
+
+      await page.getByRole("menuitem", { name: /全部批准 · 无沙盒/ }).click()
+      await page.getByRole("dialog").waitFor()
+      expect(await page.locator(".a-chip-perm").getAttribute("data-mode"), "没确认就切到了无沙盒").toBe("allow")
+      await page.getByRole("button", { name: "取消", exact: true }).click()
+      await page.getByRole("dialog").waitFor({ state: "detached" })
+      expect(await page.evaluate(() => document.activeElement === document.querySelector("[data-kind='more'] button")), "确认关闭后焦点没回到看得见的「更多」").toBe(true)
+
+      await more.click()
+      await page.getByRole("menuitem", { name: /全部批准 · 无沙盒/ }).click()
+      await page.getByRole("button", { name: "开启无沙盒", exact: true }).click()
+      await page.getByRole("dialog").waitFor({ state: "detached" })
+      expect(await page.locator(".a-chip-perm").getAttribute("data-mode")).toBe("unsandboxed")
+      expect(await more.getAttribute("aria-label")).toContain("全部批准 · 无沙盒")
+      expectSingleRow(await toolbar(page))
+    } finally {
+      await page.close()
+    }
+  })
+}

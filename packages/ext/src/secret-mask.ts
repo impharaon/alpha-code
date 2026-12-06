@@ -24,6 +24,15 @@ import { stripAnsi } from "../../session-ui/src/tools/ansi"
 import { toolCallKey } from "./policy/identity"
 import { DISPLAY_KEY } from "./policy/display"
 import { createSecretFiles, resolveProtectedFile, type CredentialStorePaths } from "./secret-files"
+import {
+  reportSecretMaskDiagnostic,
+  secretMaskDiagnostic,
+  secretMaskFailure,
+  type SecretMaskDiagnose,
+  type SecretMaskOutcome,
+  type SecretMaskPhase,
+  type SecretMaskSourceKind,
+} from "./secret-diagnostics"
 
 type MaskCall = { sessionID: string; messageID: string; id: string }
 type CallState = {
@@ -38,8 +47,15 @@ type CallState = {
 }
 const WRAPPED = Symbol("secret-progress")
 
-export function createSecretMask(roots: ProtectedFiles.ProtectedRoots, credentialStores: CredentialStorePaths = []) {
-  const files = createSecretFiles(roots, credentialStores)
+export function createSecretMask(
+  roots: ProtectedFiles.ProtectedRoots,
+  credentialStores: CredentialStorePaths = [],
+  diagnose: SecretMaskDiagnose = reportSecretMaskDiagnostic,
+) {
+  const files = createSecretFiles(roots, credentialStores, diagnose)
+  // DESIGN-v033 §4.10: each catch that hides a call or withholds a capture leaves one closed-set record (no message text).
+  const failed = (phase: SecretMaskPhase, outcome: SecretMaskOutcome, cause: unknown, sourceKind: SecretMaskSourceKind, tool?: string) =>
+    diagnose(secretMaskDiagnostic({ phase, outcome, cause, sourceKind, tool }))
   const calls = new Map<string, CallState>()
   // Design §10 SPEC5-03: Location release takes no new calls; the calls already running finish masking, then values clear.
   let closing = false
@@ -71,9 +87,9 @@ export function createSecretMask(roots: ProtectedFiles.ProtectedRoots, credentia
     if (typeof value === "number" || typeof value === "boolean")
       return text(String(value)) === String(value) ? value : ProtectedFiles.REDACTED
     if (typeof value === "function" || typeof value === "symbol" || typeof value === "bigint")
-      throw new Error("Invalid dynamic tool payload")
+      throw secretMaskFailure("PAYLOAD_SHAPE", "Invalid dynamic tool payload", "tool-payload")
     if (typeof value !== "object" || value === null) return value
-    if (seen.has(value)) throw new Error("Cyclic tool payload")
+    if (seen.has(value)) throw secretMaskFailure("PAYLOAD_SHAPE", "Cyclic tool payload", "tool-payload")
     seen.add(value)
     try {
       if (Array.isArray(value)) return value.map((item) => project(item, seen))
@@ -133,7 +149,7 @@ export function createSecretMask(roots: ProtectedFiles.ProtectedRoots, credentia
     if (item.type === "text") return { type: "text", text: text(item.text) }
     if (item.uri.startsWith("data:")) {
       const match = item.uri.match(/^data:([^,]*),([\s\S]*)$/)
-      if (!match) throw new Error("Invalid inline tool content")
+      if (!match) throw secretMaskFailure("PAYLOAD_SHAPE", "Invalid inline tool content", "tool-payload")
       const bytes = /;base64(?:;|$)/i.test(match[1])
         ? Buffer.from(match[2], "base64")
         : Buffer.from(decodeURIComponent(match[2]))
@@ -182,7 +198,7 @@ export function createSecretMask(roots: ProtectedFiles.ProtectedRoots, credentia
       const data = item as { diff?: unknown; files?: unknown }
       if (typeof data.diff === "string" && Array.isArray(data.files)) {
         const original = data.files.map((file: { patch?: unknown }) => typeof file.patch === "string" ? `${file.patch}\n` : "").join("")
-        if (data.diff !== original) throw new Error("Unattributed mutation diff")
+        if (data.diff !== original) throw secretMaskFailure("PAYLOAD_SHAPE", "Unattributed mutation diff", "tool-payload")
         result.diff = (result.files as { patch: string }[]).map((file) => `${file.patch}\n`).join("")
       }
       return result
@@ -206,7 +222,7 @@ export function createSecretMask(roots: ProtectedFiles.ProtectedRoots, credentia
         await state?.raw.dispose()
       }
       try {
-        if (input.withheld) throw new Error("Hidden shell capture")
+        if (input.withheld) throw secretMaskFailure("HIDDEN_PRIOR", "Hidden shell capture")
         await files.refresh()
         if (input.phase === "start") {
           const raw = await createSecretSpool(input.file, input.id)
@@ -214,14 +230,14 @@ export function createSecretMask(roots: ProtectedFiles.ProtectedRoots, credentia
           // (design §10 SPEC5-03); later phases find no capture and are withheld.
           if (closing) {
             await raw.dispose()
-            throw new Error("Location released")
+            throw secretMaskFailure("LOCATION_RELEASED", "Location released")
           }
           const state: Capture = { raw, publish: input.publish, stream: createSecretStream(input.file, input.id, files.values, (bytes) => state.publish(bytes)) }
           captures.set(input.id, state)
           return
         }
         const state = captures.get(input.id)
-        if (!state) throw new Error("Shell capture released")
+        if (!state) throw secretMaskFailure("CAPTURE_RELEASED", "Shell capture released")
         state.publish = input.publish
         if (input.phase === "chunk") {
           await state.raw.append(input.bytes)
@@ -237,7 +253,7 @@ export function createSecretMask(roots: ProtectedFiles.ProtectedRoots, credentia
           let offset = 0
           while (offset < bytes.length) {
             const written = await handle.write(bytes, offset, bytes.length - offset)
-            if (!written.bytesWritten) throw new Error("Safe capture write failed")
+            if (!written.bytesWritten) throw secretMaskFailure("IO_OTHER", "Safe capture write failed")
             offset += written.bytesWritten
           }
           size += bytes.length
@@ -251,7 +267,8 @@ export function createSecretMask(roots: ProtectedFiles.ProtectedRoots, credentia
         input.disposition = "replace"
         staging = undefined
         await release()
-      } catch {
+      } catch (cause) {
+        failed("capture", "capture-withheld", cause, "shell-capture")
         input.disposition = "withhold"
         await release()
       } finally { if (staging) await unlink(staging).catch(() => {}) }
@@ -273,14 +290,15 @@ export function createSecretMask(roots: ProtectedFiles.ProtectedRoots, credentia
       // A protected file outside every scanned source joins later collection once read (spec v5 BR-05).
       if (running) files.track(input.file)
       try {
-        if (!running) throw new Error("Location released")
+        if (!running) throw secretMaskFailure("LOCATION_RELEASED", "Location released")
         const after = input.file.view === "variables" ? new TextDecoder("utf-8", { fatal: true }).decode(await readExecutionFile(state?.read?.target ?? input.file.path)) : undefined
         if (after !== undefined) files.remember(credentialValues(input.file, Buffer.from(after)))
         const render = () => projectSecretRead({ file: input.file, result: input.result, sources: [state?.read?.before, after].filter((source): source is string => source !== undefined), requested: state?.read?.requested ?? input.file.path, target: state?.read?.target ?? input.file.path, mask: text })
         const safe = render()
         views.set(safe, render)
         return safe
-      } catch {
+      } catch (cause) {
+        failed("read", "call-hidden", cause, input.file.profile, "read")
         if (state) state.failed = true
         return { content: [{ type: "text", text: ProtectedFiles.MASKING_FAILED_TEXT }] }
       }
@@ -292,16 +310,17 @@ export function createSecretMask(roots: ProtectedFiles.ProtectedRoots, credentia
       calls.set(toolCallKey(input.call), state)
       try {
         await files.refresh()
-      } catch {
+      } catch (cause) {
+        failed("begin", "call-hidden", cause, "unknown")
         state.failed = true
       }
     },
     result: async (input: { call: MaskCall; tool: string; facts: ToolFacts | undefined; result: Tool.Result }): Promise<Tool.Result> => {
       const state = stateOf(input.call, input.tool)
       try {
-        if (!admitted(input.call)) throw new Error("Location released")
+        if (!admitted(input.call)) throw secretMaskFailure("LOCATION_RELEASED", "Location released")
         await files.refresh()
-        if (state?.failed) throw new Error("Hidden tool output")
+        if (state?.failed) throw secretMaskFailure("HIDDEN_PRIOR", "Hidden tool output")
         const view = views.get(input.result)?.()
         const payload = view ?? await mutationProjection(input.result, state) as Tool.Result
         const output = view ? view.output : payload.output === undefined ? undefined : project(payload.output)
@@ -318,14 +337,16 @@ export function createSecretMask(roots: ProtectedFiles.ProtectedRoots, credentia
         }
         await finishProgress(state, false)
         return result
-      } catch {
+      } catch (cause) {
+        failed("result", "call-hidden", cause, "tool-payload", input.tool)
         if (state) state.failed = true
         // Design §5: the dynamic payload is replaced, the verified execution state stays (AC-08: the exit code remains visible).
         const safe = { ...hiddenMetadata(state, input.result.metadata), ...shellRuntime(input.result.metadata, input.facts).fields }
         try {
           await finishProgress(state, true)
-        } catch {
+        } catch (cause) {
           /* The terminal payload still replaces all dynamic fields. */
+          failed("progress", "call-hidden", cause, "tool-payload", input.tool)
         }
         return { content: [{ type: "text", text: ProtectedFiles.MASKING_FAILED_TEXT }], metadata: safe }
       } finally {
@@ -338,13 +359,13 @@ export function createSecretMask(roots: ProtectedFiles.ProtectedRoots, credentia
       // Masking keeps the incoming class: Core recognises its errors by class (as in policy/display.ts).
       const Constructor = input.error.constructor as typeof ToolError
       try {
-        if (!admitted(input.call)) throw new Error("Location released")
+        if (!admitted(input.call)) throw secretMaskFailure("LOCATION_RELEASED", "Location released")
         await files.refresh()
-        if (state?.failed) throw new Error("Hidden tool output")
+        if (state?.failed) throw secretMaskFailure("HIDDEN_PRIOR", "Hidden tool output")
         if (state?.mutations?.some((snapshot) => [snapshot.before, snapshot.after].some((source) => source !== undefined && envAssignments(source).some((record) => envSecret(record) && record.rhs.split(/\r?\n/).some((part) => {
           const fragment = part.replace(/^["'`]|["'`]$/g, "")
           return fragment.length > 0 && input.error.message.includes(fragment)
-        }))))) throw new Error("Restored env excerpt in error")
+        }))))) throw secretMaskFailure("PAYLOAD_SHAPE", "Restored env excerpt in error", "tool-payload")
         const error = new Constructor({
           message: text(input.error.message),
           error: permissionCause(input.error, "mask"),
@@ -352,12 +373,14 @@ export function createSecretMask(roots: ProtectedFiles.ProtectedRoots, credentia
         })
         await finishProgress(state, false)
         return error
-      } catch {
+      } catch (cause) {
+        failed("error", "call-hidden", cause, "tool-payload", input.tool)
         if (state) state.failed = true
         try {
           await finishProgress(state, true)
-        } catch {
+        } catch (cause) {
           /* Never recover the previous dynamic progress. */
+          failed("progress", "call-hidden", cause, "tool-payload", input.tool)
         }
         return new Constructor({ message: ProtectedFiles.MASKING_FAILED_TEXT, error: permissionCause(input.error, "hide"), metadata: hiddenMetadata(state, input.error.metadata) })
       } finally {
@@ -368,15 +391,16 @@ export function createSecretMask(roots: ProtectedFiles.ProtectedRoots, credentia
     progress: async (input: { call: MaskCall; facts: ToolFacts | undefined; update: Tool.Metadata }): Promise<Tool.Metadata> => {
       const state = calls.get(toolCallKey(input.call))
       try {
-        if (!admitted(input.call)) throw new Error("Location released")
+        if (!admitted(input.call)) throw secretMaskFailure("LOCATION_RELEASED", "Location released")
         await files.refresh()
-        if (state?.failed) throw new Error("Hidden tool output")
+        if (state?.failed) throw secretMaskFailure("HIDDEN_PRIOR", "Hidden tool output")
         const runtime = shellRuntime(input.update, input.facts).fields
         if (state) { state.last = input.update; state.runtime = runtime }
         const safe = { ...metadata(input.update), ...runtime }
         if (state) state.published = safe
         return safe
-      } catch {
+      } catch (cause) {
+        failed("progress", "call-hidden", cause, "tool-payload")
         if (state) state.failed = true
         return {
           ...hiddenMetadata(state),
@@ -391,7 +415,8 @@ export function createSecretMask(roots: ProtectedFiles.ProtectedRoots, credentia
         return typeof safe === "object" && safe !== null
           ? (safe as Record<string, unknown>)
           : { output: ProtectedFiles.REDACTED }
-      } catch {
+      } catch (cause) {
+        failed("preview", "call-hidden", cause, "tool-payload")
         return { output: ProtectedFiles.MASKING_FAILED_TEXT }
       }
     },

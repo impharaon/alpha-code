@@ -67,8 +67,68 @@ with OfficeExcel.edit(str(path)) as w:w['Summary']._pivots[0].cache.refreshedBy=
 result=OfficeExcel.apply_edit(json.dumps({'path':str(path),'action':'replace','query':'East','replacement':'North'}))
 assert result['diagnostics'][0]['kind']=='pivot-not-rebuilt'
 assert result['diagnostics'][0]['sheet']=='Summary' and result['diagnostics'][0]['pivot']=='PivotTable1'
+assert 'Excel' in result['diagnostics'][0]['detail'] and 'open' in result['diagnostics'][0]['detail']
 actual=load_workbook(path)
 assert actual['Data']['A2'].value=='North' and len(actual['Summary']._pivots)==1
+# Excel recalculates it when the file is opened, as the slicer path already asks.
+assert actual['Summary']._pivots[0].cache.refreshOnLoad
+`))
+
+  // #1952: rebuilding a sorted source reorders the shared items; slicers keep their values, not positions.
+  const quarters = `
+from excel_mcp.operations.slicer_manage import list_slicers
+book=Workbook();data=book.active;data.title='Data'
+for row in [['Quarter','Region','Amount'],['Q1','East',1000],['Q2','East',5000],['Q3','West',2000],['Q4','East',10000],['Q2','West',700]]:data.append(row)
+book.create_sheet('Summary');book.save(path)
+OfficeExcel.objects(str(path),'create_pivot_table',json.dumps({'sheet':'Summary','at':'A1','source':'Data!A1:C6','row_fields':['Quarter'],'value_fields':[{'field':'Amount'}]}))
+for field,chosen,at in [('Quarter',['Q2','Q4'],'E2'),('Region',['East'],'H2')]:
+ OfficeExcel.objects(str(path),'add_slicer',json.dumps({'sheet':'Summary','target':{'sheet':'Summary','name':'PivotTable1'},'field':field,'at':at,'selected_items':chosen}))
+def selected():
+ with OfficeExcel.edit(str(path)) as w:return {s.field:s.selected_items for s in list_slicers(w,w['Summary'])}
+def total():
+ summary=load_workbook(path)['Summary']
+ return next(summary.cell(row,2).value for row in range(1,20) if summary.cell(row,1).value=='Grand Total')
+assert selected()=={'Quarter':['Q2','Q4'],'Region':['East']} and total()==15000
+`
+  test("sorting a pivot source keeps every slicer of the shared cache on the same values (#1952)", () => run(`${quarters}
+result=OfficeExcel.apply_edit(json.dumps({'path':str(path),'action':'sort','sheet':'Data','range':'A1:C6','sortBy':[{'column':'Amount','order':'descending'}]}))
+assert result['diagnostics']==[],result['diagnostics']
+assert load_workbook(path)['Data']['A2'].value=='Q4'
+assert selected()=={'Quarter':['Q2','Q4'],'Region':['East']},selected()
+assert total()==15000
+`))
+  test("a selected slicer value that leaves the source is dropped with a diagnostic, not moved to another value", () => run(`${quarters}
+result=OfficeExcel.apply_edit(json.dumps({'path':str(path),'action':'replace','query':'Q4','replacement':'Q5','exact':True}))
+assert {'kind':'slicer-item-removed','field':'Quarter','value':'Q4'} in result['diagnostics'],result['diagnostics']
+assert not [d for d in result['diagnostics'] if d['kind']=='pivot-not-rebuilt'],result['diagnostics']
+assert selected()=={'Quarter':['Q2'],'Region':['East']},selected()
+assert total()==5000
+`))
+
+  test("sorting a filtered range hides the rows that fail the stored criteria, wherever they moved (#1952)", () => run(`
+from excel_mcp.operations.filters import AutoFilter,apply_auto_filter
+book=Workbook();data=book.active;data.title='Data'
+for row in [['Region','Amount'],['East',3],['West',1],['East',4],['West',2]]:data.append(row)
+book.save(path)
+with OfficeExcel.edit(str(path)) as w:apply_auto_filter(w['Data'],AutoFilter(range='A1:B5',filters=[{'column':'Region','type':'values','values':['East']}]),lambda area:{},None)
+assert [load_workbook(path)['Data'].row_dimensions[row].hidden for row in range(2,6)]==[False,True,False,True]
+OfficeExcel.apply_edit(json.dumps({'path':str(path),'action':'sort','sheet':'Data','range':'A1:B5','sortBy':[{'column':'Amount'}]}))
+sheet=load_workbook(path)['Data']
+assert [sheet.cell(row,1).value for row in range(2,6)]==['West','West','East','East']
+assert [sheet.row_dimensions[row].hidden for row in range(2,6)]==[True,True,False,False]
+assert [sheet.cell(row,2).value for row in range(2,6) if not sheet.row_dimensions[row].hidden]==[3,4]
+`))
+  test("sorting under a filter this server cannot read moves each row's hidden mark with the row", () => run(`
+from openpyxl.worksheet.filters import DynamicFilter,FilterColumn
+book=Workbook();data=book.active;data.title='Data'
+for row in [['Region','Amount'],['East',4],['West',1],['East',3],['West',2]]:data.append(row)
+data.auto_filter.ref='A1:B5';data.auto_filter.filterColumn=[FilterColumn(colId=1,dynamicFilter=DynamicFilter(type='today'))]
+for row in (2,4):data.row_dimensions[row].hidden=True
+book.save(path)
+OfficeExcel.apply_edit(json.dumps({'path':str(path),'action':'sort','sheet':'Data','range':'A1:B5','sortBy':[{'column':'Amount'}]}))
+sheet=load_workbook(path)['Data']
+assert [sheet.cell(row,2).value for row in range(2,6)]==[1,2,3,4]
+assert [sheet.cell(row,2).value for row in range(2,6) if sheet.row_dimensions[row].hidden]==[3,4]
 `))
 
   test("source changes are not overwritten and read cursors bind their workbook version", () => run(`

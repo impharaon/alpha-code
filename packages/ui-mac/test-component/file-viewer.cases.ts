@@ -512,7 +512,7 @@ describe("#1229 office layout rendering in the rail file viewer", () => {
     })
   }
 
-  test("版式画布打开时不预先计算文字提取;只有退回文字视图时才算一次(#1964 R25)", async () => {
+  test("版式画布打开时不预先计算文字提取;只有退回文字视图时才算一次", async () => {
     const harness = runtime.createViewerHarness({
       files: { "deck.pptx": { content: officeFixtures.pptxContainer() } },
     })
@@ -581,7 +581,7 @@ describe("#1229 office layout rendering in the rail file viewer", () => {
 
 // #1936 / #1964 design §4.11、§4.12 —— 原生载体由 NativeDocument 呈现:状态靠 main 推送(不轮询),
 // 装载就绪才认领位置;装载失败给重试;Office 缺项给说明;PPTX 按计划渐进换到暂存的 PDF 视图。
-describe("#1936 / #1964 native document: pushed load state, retry, missing content, PPTX swap", () => {
+describe("native document: pushed load state, retry, missing content, PPTX swap", () => {
   const claimed = (harness: { calls: { placements: Array<Record<string, unknown>> } }) =>
     harness.calls.placements.filter((placement) => placement.targetId !== null).map((placement) => placement.targetId)
 

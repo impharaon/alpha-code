@@ -836,7 +836,7 @@ describe("run artifact in the rail (design §4.3 rail-preview-open-artifact)", (
   })
 })
 
-describe("#1936 加载态与状态推送(取代轮询)", () => {
+describe("加载态与状态推送(取代轮询)", () => {
   const outDir = path.join(import.meta.dir, "..", "..", "out", OFFICE_PREVIEW_OUT_DIR)
   let madeAssets = false
   beforeAll(() => {
@@ -967,7 +967,7 @@ const { pptxContainer } = await import("../../test-component/office-container.fi
 const { TextReader, Uint8ArrayWriter, ZipWriter } = await import("@zip.js/zip.js")
 const { HUGE_DECK_SLIDES } = await import("../shared/office-preview")
 
-describe("#1964 PPTX 高保真:计划、转换校验与缓存、暂存与认领", () => {
+describe("PPTX 高保真:计划、转换校验与缓存、暂存与认领", () => {
   const PIN = "b".repeat(64)
   const PDF = Buffer.from("%PDF-1.7\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n")
   const sha = (bytes: Uint8Array) => crypto.createHash("sha256").update(bytes).digest("hex")

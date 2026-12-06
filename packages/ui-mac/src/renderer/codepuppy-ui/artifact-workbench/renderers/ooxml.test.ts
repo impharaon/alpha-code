@@ -160,7 +160,7 @@ describe("canonical EOCD and central-directory interpretation", () => {
     await expectCode(makeOverlappingStoredZip(), "ZIP_ENTRY_OVERLAP")
   })
 
-  test("a large deck is not refused for its entry count or its content types table (231-slide QA deck, #1964)", async () => {
+  test("a large deck is not refused for its entry count or its content types table (231-slide QA deck)", async () => {
     // 那份 QA 样本被拒的真实原因是条目数上限 512(513 个条目)。条目数已受中央目录字节约束,
     // 不再单独设限;几百页演示文稿的 [Content_Types].xml 每页一条覆盖项,也超过了旧的 256 KiB。
     expect("maxEntries" in OOXML_LIMITS).toBe(false)
@@ -189,7 +189,7 @@ describe("canonical EOCD and central-directory interpretation", () => {
     if (result.status === "detected") expect(result.entryCount).toBe(slides + 3)
   })
 
-  test("pptx detection counts the slide parts in the central directory; other subtypes carry no count (#1964)", async () => {
+  test("pptx detection counts the slide parts in the central directory; other subtypes carry no count", async () => {
     const facts = OOXML_SUBTYPES.pptx
     const deck = await detectOoxmlContainer(
       await makeZip([

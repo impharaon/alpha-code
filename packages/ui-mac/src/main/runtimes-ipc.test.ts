@@ -79,7 +79,7 @@ test("status: missing until installed; LibreOffice is ready only when the verifi
   expect(byId(setup("win32").runtimes.status(), "wsl")).toMatchObject({ actions: ["open-settings"] })
 })
 
-test("#1964 libreofficeReady: the same verdict as status, plus soffice and the pin; never a download or extraction", () => {
+test("libreofficeReady: the same verdict as status, plus soffice and the pin; never a download or extraction", () => {
   const { runtimes, userData, calls } = setup()
   expect(runtimes.libreofficeReady()).toBeUndefined()
   const archive = path.join(userData, "pinned", "libreoffice/darwin-arm64/lo-1")

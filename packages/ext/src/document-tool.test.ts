@@ -106,7 +106,7 @@ test.each(["conversion", "timeout"] as const)("document workflow titles end afte
   } finally { await cleanup(); fs.rmSync(root, { recursive: true, force: true }) }
 })
 
-describe("#1964 document preview RPC", () => {
+describe("document preview RPC", () => {
   test("registers codepuppy.document-preview/convertPdf and hands the call's signal to the converter", async () => {
     const { registerDocumentPreview, DOCUMENT_PREVIEW_RPC_DEFINITION } = await import("./document-register")
     const registered: Array<{ definition: { id: string; methods: Record<string, unknown> }; handlers: Record<string, (input: unknown, call: { signal: AbortSignal }) => Promise<unknown>> }> = []

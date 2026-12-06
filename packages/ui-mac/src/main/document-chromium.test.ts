@@ -152,7 +152,7 @@ describe("document Chromium", () => {
     expect(prevented).toBe(true)
     expect(f.destroyed()).toBe(true)
   })
-  test("hides scrollbars once, before the first paginated capture, so no self-check page shows one (#1972)", async () => {
+  test("hides scrollbars once, before the first paginated capture, so no self-check page shows one", async () => {
     const f = fixture()
     const result = await renderDocumentChromium(
       {

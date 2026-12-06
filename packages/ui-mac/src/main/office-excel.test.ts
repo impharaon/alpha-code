@@ -90,7 +90,7 @@ def total():
  return next(summary.cell(row,2).value for row in range(1,20) if summary.cell(row,1).value=='Grand Total')
 assert selected()=={'Quarter':['Q2','Q4'],'Region':['East']} and total()==15000
 `
-  test("sorting a pivot source keeps every slicer of the shared cache on the same values (#1952)", () => run(`${quarters}
+  test("sorting a pivot source keeps every slicer of the shared cache on the same values", () => run(`${quarters}
 result=OfficeExcel.apply_edit(json.dumps({'path':str(path),'action':'sort','sheet':'Data','range':'A1:C6','sortBy':[{'column':'Amount','order':'descending'}]}))
 assert result['diagnostics']==[],result['diagnostics']
 assert load_workbook(path)['Data']['A2'].value=='Q4'
@@ -105,7 +105,7 @@ assert selected()=={'Quarter':['Q2'],'Region':['East']},selected()
 assert total()==5000
 `))
 
-  test("sorting a filtered range hides the rows that fail the stored criteria, wherever they moved (#1952)", () => run(`
+  test("sorting a filtered range hides the rows that fail the stored criteria, wherever they moved", () => run(`
 from excel_mcp.operations.filters import AutoFilter,apply_auto_filter
 book=Workbook();data=book.active;data.title='Data'
 for row in [['Region','Amount'],['East',3],['West',1],['East',4],['West',2]]:data.append(row)

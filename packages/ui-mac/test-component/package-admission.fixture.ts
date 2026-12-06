@@ -85,7 +85,10 @@ mock.module("../src/main/ext-mcp-activation", () => ({
 }))
 
 const originalFetch = globalThis.fetch
-globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+  // DESIGN-v033-core-reliability §4.4–§4.5(#1919 R1):装完托管收敛会读一次引擎;本夹具的引擎不可达,该轮如实落「unavailable」,不算载荷下载。
+  const url = typeof input === "object" && "url" in input ? input.url : String(input)
+  if (url.startsWith("http://127.0.0.1:39117/")) return new Response(null, { status: 503 })
   payloadFetches++
   expect(init?.redirect).toBe("error")
   return new Response(payloadBytes, { status: 200 })

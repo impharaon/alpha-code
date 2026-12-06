@@ -72,6 +72,11 @@ export interface TimelineIntents {
   openSession?: (sessionID: string) => void
   openFile?: (intent: TimelineOpenFileIntent) => void
   /**
+   * 在右栏唯一预览里打开一个工作区文件(DESIGN-v033-plugins-preview-office §4.11;`openFile` 仍只表示跳到审查页签)。
+   * 宿主先把路径证明为工作区内的相对路径;证明不了零动作。缺席即入口不可点。
+   */
+  openWorkspaceFile?: (intent: TimelineOpenFileIntent) => void
+  /**
    * 用户消息「编辑重发」:宿主接现有 session.revert + composer 预填；缺席即不出按钮。
    * 宿主负责明确失败反馈；时间线本身不猜写入结果。
    */

@@ -537,3 +537,8 @@ export function useServerSync(): EngineSync {
   if (!value) throw new Error("useServerSync() must be used inside <EngineSyncProvider>")
   return value
 }
+
+/** 可选读取:不在提供者里(组件挂载件、外壳单测)= undefined。只给「有就接、没有就不接」的可选能力用。 */
+export function useServerSyncIfMounted(): EngineSync | undefined {
+  return useContext(EngineSyncContext)
+}

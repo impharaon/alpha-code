@@ -3,7 +3,21 @@ export * from "./preview-history"
 export { createPreviewStore, type PreviewStore, type RailTab } from "./preview-store"
 export { SessionRightRail, type SessionRightRailProps } from "./session-right-rail"
 export { PreviewPane, DeliveryCard, railKindOf } from "./preview-pane"
-export { CARD_STATUS, FilesPanel, artifactSource, artifactTarget, loadRun, openable, relativeOf, sortNodes, type ArtifactScope, type FilesFilter, type FilesPanelProps, type RunGroup } from "./files-panel"
+export { CARD_STATUS, FilesPanel, relativeOf, sortNodes, type ArtifactScope, type FilesFilter, type FilesPanelProps, type LocalWritesSource } from "./files-panel"
+export {
+  artifactSource,
+  artifactTarget,
+  checkedOf,
+  deliveriesEmpty,
+  loadRun,
+  openable,
+  readLocalDeliveries,
+  runDeliveries,
+  type CloudListState,
+  type DeliveryEntry,
+  type RunGroup,
+  type TurnDeliveries,
+} from "./turn-deliveries"
 export { createArtifactDelivery, deliveryBusy, phaseOfVerify, windowDeliveryApi, type ArtifactDelivery, type DeliveryApi, type DeliveryPhase, type DeliveryTarget } from "./artifact-delivery"
 export { createMediaSeekBridge, mediaKindOf, type MediaKind, type MediaSeekBridge } from "./media"
 export { readWorkspaceBytes, refusalText, sanitizeSvg, type BytesResult, type WorkspaceReadApi } from "./preview-io"

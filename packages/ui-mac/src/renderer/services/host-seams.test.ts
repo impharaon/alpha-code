@@ -14,6 +14,7 @@ import { foldPtyEvent, nextActive, nextTerminalNumber, recoveryKey, terminalTitl
 import { applyThemeToRoot, readColorScheme } from "../stores/theme"
 import { createTabsState, parseTabs, promoteDraft, type Tab } from "../stores/tabs"
 import { patchMarkdown, splitMarkdownBlocks } from "./markdown-stream"
+import * as markdownStream from "./markdown-stream"
 import { normalizeLocale } from "./platform"
 import { openPtyStream, ptyConnectURL, ptyRetryDelay, type PtyInfo } from "./pty-client"
 import { terminalWriter } from "./terminal-renderer"
@@ -125,6 +126,22 @@ describe("theme contract (shared) and theme store", () => {
 describe("markdown stream (marked + DOMPurify + morphdom islands)", () => {
   // 净化本身不在这里测:happy-dom 下 DOMPurify 的节点遍历读到的 tagName 为空,什么都删不掉(假阴性);
   // 净化在真 Chromium 里核过一次(#1910 2c 回执的一次性命令),组件真渲染的判据随 2d 消费方切换。
+  // #1921 R1:净化器本身在 happy-dom 里跑不准(见上),这里钉它用的两条判定;接进 DOMPurify 钩子的那一下在真 Chrome 里核。
+  test("#1921 R1 file:// survives only on <a href> (the answer-body click handler resolves it); external means http(s)://", () => {
+    const keeps = (markdownStream as Record<string, unknown>).keepsWorkspaceFileHref as (tag: string, attr: string, value: string) => boolean
+    const external = (markdownStream as Record<string, unknown>).isExternalHref as (href: string) => boolean
+    expect(keeps("A", "href", "file:///p/docs/a.md")).toBe(true)
+    expect(keeps("a", "href", "FILE:///p/docs/a.md")).toBe(true)
+    expect(keeps("IMG", "src", "file:///etc/x.png")).toBe(false)
+    expect(keeps("A", "xlink:href", "file:///p/a.md")).toBe(false)
+    expect(keeps("A", "href", "javascript:alert(1)")).toBe(false)
+    expect(external("https://example.com/a")).toBe(true)
+    expect(external("HTTP://example.com")).toBe(true)
+    expect(external("http:report.md")).toBe(false)
+    expect(external("https:/x")).toBe(false)
+    expect(external("docs/a.md")).toBe(false)
+  })
+
   test("an open rich fence while streaming is plain code; closed it becomes an island", () => {
     const open = "intro\n\n```mermaid\ngraph TD\nA-->B"
     expect(splitMarkdownBlocks(open, true).map((block) => block.kind)).toEqual(["prose", "code"])

@@ -307,8 +307,9 @@
 }
 
 
-/* Inline comment entry: appears on row hover and on keyboard focus. */
-.a-rvw-cmt {
+/* Inline comment entry: appears on row hover and on keyboard focus. Scoped above the shared
+   icon-button rules (`.ui-iconbtn.sm` 24px, `.ui-iconbtn:hover` transparent are 0,2,0). */
+.a-rvw-root .ui-iconbtn.a-rvw-cmt {
   display: grid;
   place-items: center;
   position: absolute;
@@ -326,13 +327,82 @@
   pointer-events: none;
 }
 
-.a-rvw-dl:hover .a-rvw-cmt,
-.a-rvw-cmt:focus-visible {
+.a-rvw-root .ui-iconbtn.a-rvw-cmt:hover {
+  background: var(--a-accent-solid);
+  color: var(--a-text-on-accent);
+}
+
+.a-rvw-root .a-rvw-dl:hover .a-rvw-cmt,
+.a-rvw-root .a-rvw-sl:hover .a-rvw-cmt,
+.a-rvw-root .ui-iconbtn.a-rvw-cmt:focus-visible {
   opacity: 1;
   pointer-events: auto;
 }
 
-.a-rvw-cmt svg {
+/* A line a comment chip jumped to (issue 1958): focusable, ringed while focused. */
+.a-rvw-dl:focus-visible,
+.a-rvw-sl:focus-visible,
+.a-rvw-dl:focus,
+.a-rvw-sl:focus {
+  outline: none;
+  box-shadow: inset var(--a-ring-focus);
+}
+
+/* ── inline line comments (issue 1958): pinned under their line, sans text that wraps ── */
+.a-rvw-cmtrow {
+  padding: var(--a-space-1) 10px var(--a-space-1) 58px;
+  font-family: var(--a-font-sans);
+  font-size: var(--a-text-sm);
+  line-height: 1.5;
+  white-space: normal;
+}
+
+.a-rvw-scmt .a-rvw-cmtrow {
+  padding-left: 34px;
+}
+
+.a-rvw-cmtbox {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--a-space-2);
+  padding: var(--a-space-2) var(--a-space-2) var(--a-space-2) var(--a-space-3);
+  border: 1px solid var(--a-border);
+  border-radius: var(--a-radius-sm);
+  background: var(--a-bg-canvas);
+}
+
+.a-rvw-cmtnote {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  color: var(--a-text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.a-rvw-cmtacts {
+  display: inline-flex;
+  flex: none;
+  gap: 2px;
+}
+
+.a-rvw-cmtedit {
+  display: flex;
+  flex-direction: column;
+  gap: var(--a-space-2);
+  padding: var(--a-space-2);
+  border: 1px solid var(--a-border);
+  border-radius: var(--a-radius-sm);
+  background: var(--a-bg-canvas);
+}
+
+.a-rvw-cmtedit-acts {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--a-space-2);
+}
+
+.a-rvw-root .a-rvw-cmt svg {
   width: 10px;
   height: 10px;
   fill: none;
@@ -385,20 +455,30 @@
   line-height: 1.6;
 }
 
-.a-rvw-col {
-  overflow: hidden;
-  min-width: 0;
-}
-
-.a-rvw-col + .a-rvw-col {
-  border-left: 1px solid var(--a-border-faint);
-}
-
+/* Row-major grid: each cell names its column, so a comment row under one side
+   (issue 1958) takes its own grid row without shifting the other column. */
 .a-rvw-sl {
   display: flex;
+  position: relative;
   overflow: hidden;
+  min-width: 0;
   padding: 0 8px;
   white-space: pre;
+}
+
+.a-rvw-sl--old,
+.a-rvw-scmt--old {
+  grid-column: 1;
+  border-right: 1px solid var(--a-border-faint);
+}
+
+.a-rvw-sl--new,
+.a-rvw-scmt--new {
+  grid-column: 2;
+}
+
+.a-rvw-scmt {
+  min-width: 0;
 }
 
 .a-rvw-sl .a-rvw-gut {

@@ -48,6 +48,15 @@ import {
   type PendingAttachmentRead,
 } from "./composer-attachments-core"
 import { ComposerAttachmentStrip } from "./attachment-cards"
+import { AttachmentChip } from "../design-system"
+import {
+  reviewCommentChipLabel,
+  reviewCommentOutdated,
+  serializeReviewComments,
+  sessionReviewComments,
+  type ReviewLineComment,
+} from "../stores/session-review-comments"
+import { latestReviewTurnOf } from "./session-rail/review/review-turn-diffs"
 import { pathHitsPopover } from "./popover-hit"
 import { claimOverlay, releaseOverlay } from "./overlay-stack"
 import { Tooltip } from "./Tooltip"
@@ -767,6 +776,8 @@ export type ComposerSessionDockApi = {
   registerFocus?: (focus: () => void) => () => void
   /** `#1588` AC3:登记「打开模型选择器」,返回注销函数;缺席 = 不登记(回合错误卡不出「换模型」)。 */
   registerModelPicker?: (open: () => void) => () => void
+  /** `#1958`:点评论标签 —— 选中审查页签并跳到那一行(过期评论只到文件卡);缺席 = 标签只可移除。 */
+  selectReviewComment?: (comment: ReviewLineComment, outdated: boolean) => void
 }
 
 /** #894:home 首发建成会话那一刻的落点快照 —— 会话就是 `startChat` 在 `serverKey` 这个 server
@@ -893,16 +904,22 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
   // 已批稿 `docs/design/2026-09-19-req160-send-blocked-notice/design.md` §3:
   // 一改即消失、发送成功即消失、不计时、不自动淡出、不堆叠、发送键保持可用。
   //
-  // **存的是正文而不是一个布尔位**,因为消失条件要靠推导而不是靠记得去清:
+  // **存的是被拦下的那段载荷(正文 + 随它审核的评论块)而不是一个布尔位**,因为消失条件要靠推导而不是靠记得去清:
   // ① 输入框一改 → onInput 就地清掉(否则把 A 改成 B 再改回 A,提示会自己冒出来);
-  // ② 发送成功 → 正文被清空,`blockedText() === text().trim()` 自然不成立(少写一处清理
+  // ② 发送成功 → 也就地清掉;正文被清空、评论被认领清除,载荷本就对不上了(少写一处清理
   //    就会留下一条对着空输入框说「这条消息没有发出去」的提示,那是在骗用户);
-  // ③ 原样再发 → 写进去的是同一个字符串,signal 相等不触发重渲染 ⇒ 提示不堆叠、不变化、
+  // ③ `#1958`:评论改了、删了 → 要发的评论块变了,载荷对不上 ⇒ 提示消失(只有评论时正文是空串,
+  //    只比正文的话提示会一直挂着);斜杠命令不带评论,`comments` 缺席,评论怎么变都不影响它;
+  // ④ 原样再发 → 写进去的是同一段载荷,signal 判等不触发重渲染 ⇒ 提示不堆叠、不变化、
   //    `role="alert"` 不重播。
-  const [blockedText, setBlockedText] = createSignal<string | undefined>(undefined)
+  type BlockedSend = { body: string; comments: string | undefined }
+  const [blockedSend, setBlockedSend] = createSignal<BlockedSend | undefined>(undefined, {
+    equals: (a, b) => a?.body === b?.body && a?.comments === b?.comments,
+  })
   const sendBlocked = () => {
-    const blocked = blockedText()
-    return blocked !== undefined && blocked === text().trim()
+    const blocked = blockedSend()
+    if (!blocked || blocked.body !== text().trim()) return false
+    return blocked.comments === undefined || blocked.comments === reviewCommentBlock()
   }
   // 提交发起时记录的已提交文本快照:区分「在途未编辑(=正在交付)」与「在途被改成新草稿」。
   let submittedText: string | undefined
@@ -1287,13 +1304,37 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
   const byokNotRegistered = createMemo(
     () => preflightBlockReason(composerModel(), preflightCtx()) === "byok-not-registered",
   )
+  /* `#1958`:本会话的审查行内评论(只在会话页 —— 首页没有会话身份)。键与草稿暂存同一把会话身份三元组;
+     过期按审查面当前展示的回合判(回合换了或该文件的改动变了):标签加「旧版本」,发送时照常带上并标 outdated。 */
+  const reviewCommentsKey = (): string | undefined => {
+    if (props.mode !== "session") return undefined
+    const sessionID = props.sessionID?.()
+    const directory = props.directory()
+    const serverKey = props.serverKey?.()
+    return sessionID && directory && serverKey ? identityKey({ serverKey, directory, sessionID }) : undefined
+  }
+  const reviewTurn = createMemo(() => latestReviewTurnOf(props.sessionDock?.messages?.()))
+  const reviewCommentList = createMemo((): readonly ReviewLineComment[] => {
+    const key = reviewCommentsKey()
+    return key ? sessionReviewComments.list(key) : []
+  })
+  const reviewOutdated = (comment: ReviewLineComment) => reviewCommentOutdated(comment, reviewTurn())
+  /** 随下一条普通消息发出的评论块(过期的标 outdated);没有评论 = undefined。 */
+  const reviewCommentBlock = createMemo(() =>
+    serializeReviewComments(reviewCommentList().map((comment) => ({ comment, outdated: reviewOutdated(comment) }))),
+  )
+  const removeReviewComment = (id: string) => {
+    const key = reviewCommentsKey()
+    if (key) sessionReviewComments.remove(key, id)
+  }
   const canSend = createMemo(() => {
     const selected = composerModel()
     const needsPlatform =
       (!!selected && selected.providerID === platformId()) ||
       (!selected && lastAuth()?.status === "logged-in" && !hasConfiguredByok())
     return (
-      text().trim().length > 0 &&
+      // `#1958`:「本会话有评论」与「正文非空」并列为可发送的内容 —— 只有评论也能发。
+      (text().trim().length > 0 || reviewCommentList().length > 0) &&
       !!props.directory() &&
       !runtimeUnavailable() &&
       permissionHistoryReady() &&
@@ -1807,7 +1848,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
   }
 
   const submit = async () => {
-    if (!text().trim() || sending() || !permissionHistoryReady()) return
+    if ((!text().trim() && reviewCommentList().length === 0) || sending() || !permissionHistoryReady()) return
     const dir = props.directory()
     if (!dir) {
       props.onNeedWorkspace?.()
@@ -1889,9 +1930,19 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
     // #891:新会话的身份 server 段也在这里定格 —— 与档位同理,`await startChat(...)` 之后用户可能
     // 已经切了 server,那时读到的 key 属于别人。
     const submittedServerKey = props.serverKey?.()
+    // `#1958`:评论在这里一次拍下 —— 认领快照 `(id, revision)` 与它对应的评论;序列化、审核与发送成功后的
+    // 清除都只用这一份。发送等待期间新写或改过的评论不在快照里,清除时保留。
+    const commentsKey = reviewCommentsKey()
+    const claim = commentsKey ? sessionReviewComments.claim(commentsKey) : []
+    const commentBlock = reviewCommentBlock()
     const req = buildPromptRequest({
       text: body,
-      extraParts: [...buildMentionParts(body, dir, mentions()), ...buildAttachmentParts(attachments())],
+      extraParts: [
+        ...buildMentionParts(body, dir, mentions()),
+        ...buildAttachmentParts(attachments()),
+        // 一个非 synthetic 文本 part,经 toPrompt 拼在用户正文之后,不移动提及的位置。
+        ...(commentBlock ? [{ type: "text", text: commentBlock }] : []),
+      ],
       model: composerModel(),
       effort: composerEffortSel(),
       perm: submittedPerm,
@@ -1918,8 +1969,17 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
       //
       // 这不是安全边界:它跑在用户自己的机器上、可以被绕过,留证的权威在服务端。词表没同步
       // 下来或读不到时 `check` 回 false —— 不拦也不提示(已批稿 §3「不出现」一行)。
-      if (await window.api.moderation.check(body)) {
-        setBlockedText(body)
+      // `#1958`:审核的是**真正发出去**的那段。所以先定这条走哪条路(只读:查命令目录):会话页里
+      // 目录有这条斜杠命令 ⇒ 走 session.command,不带评论,只审命令本身,评论原样留着;否则评论块
+      // 随正文发出,审正文加评论块(toPrompt 以换行拼接文本 part)。
+      const slash = props.mode === "session" ? routeSlash(body) : null
+      const slashSdk = slash ? props.projects.sdk() : undefined
+      const matchedCommand =
+        slash && slashSdk ? (await slashSdk.catalog.commands(dir).catch(() => undefined))?.find((x) => x.name === slash.name) : undefined
+      if (interrupted()) return
+      const sentComments = matchedCommand ? undefined : commentBlock
+      if (await window.api.moderation.check(sentComments ? `${body}\n${sentComments}` : body)) {
+        setBlockedSend({ body, comments: sentComments })
         return
       }
       await whenSettled(submittedServerKey, dir)
@@ -1995,11 +2055,9 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
       }
       await setSessionNetworkTier({ serverKey: submittedServerKey, directory: dir, sessionID: sid }, submittedPerm)
       if (interrupted()) return
-      const slash = routeSlash(body)
       if (slash) {
-        const cmds = await c.catalog.commands(dir).catch(() => undefined)
-        if (interrupted()) return
-        const matched = cmds?.find((x) => x.name === slash.name)
+        // 命令目录在审核之前已经查过(见上):这里只用那次的结果,不再查第二遍。
+        const matched = matchedCommand
         if (matched) {
           // REQ-236 E5:命令带档位 agent(与普通发送同一张表);缺席时引擎以默认助手运行,档位被绕过。
           const tier = tierAgent(submittedPerm)
@@ -2067,6 +2125,9 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
       }
       // 引擎已确认受理:换血打断也照常清草稿(受理是事实;留着草稿,再按一次就是重复发送)。
       pendingSubmission = undefined
+      // `#1958`:只清发送那一刻拍下、且此后没被改过的评论;失败或中断走不到这里,评论保留可再发。
+      if (commentsKey) sessionReviewComments.consume(commentsKey, claim)
+      setBlockedSend(undefined)
       setText("")
       setMentions([])
       setAttachments([])
@@ -2138,6 +2199,33 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
         onRemove={removeAttachment}
         onRetry={retryAttachment}
       />
+      {/* `#1958`:审查行内评论的上下文条 —— 点标签回到审查面的那一行,点叉删掉这条评论。 */}
+      <Show when={reviewCommentList().length > 0}>
+        <div class="a-comp-cmts" role="list" aria-label={t("codepuppy.review.commentList", { count: reviewCommentList().length })}>
+          <For each={reviewCommentList()}>
+            {(comment) => (
+              <span
+                class="a-comp-cmt"
+                role="listitem"
+                data-review-comment-chip={comment.id}
+                data-outdated={reviewOutdated(comment) ? "" : undefined}
+              >
+                <AttachmentChip
+                  name={reviewCommentChipLabel(comment)}
+                  icon="message"
+                  size={reviewOutdated(comment) ? t("codepuppy.review.commentOutdated") : undefined}
+                  onSelect={
+                    props.sessionDock?.selectReviewComment
+                      ? () => props.sessionDock!.selectReviewComment!(comment, reviewOutdated(comment))
+                      : undefined
+                  }
+                  onRemove={() => removeReviewComment(comment.id)}
+                />
+              </span>
+            )}
+          </For>
+        </div>
+      </Show>
       <textarea
         ref={taRef}
         class="a-comp-input"
@@ -2153,7 +2241,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
         onInput={(e) => {
           setText(e.currentTarget.value)
           // `#1353`:输入框一改,「这条消息没有发出去」就该消失 —— 用户已经在动手改了。
-          setBlockedText(undefined)
+          setBlockedSend(undefined)
           auto.onInput()
         }}
         onKeyDown={onKey}

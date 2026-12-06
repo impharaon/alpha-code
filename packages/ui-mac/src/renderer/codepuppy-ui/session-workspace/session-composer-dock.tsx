@@ -56,6 +56,8 @@ export function SessionComposerDock(props: {
   registerComposerModelPicker?: (open: () => void) => () => void
   /** 排队消息「编辑」:撤回这一条,原文放回输入框;缺席 = 不提供编辑。 */
   requestEdit?: (text: string) => void
+  /** `#1958`:输入框评论标签的跳回(选中审查页签、到那一行),原样交给 composer;缺席 = 标签不可点。 */
+  selectReviewComment?: ComposerSessionDockApi["selectReviewComment"]
 }) {
   const sync = useServerSync()
   const navigate = useNavigate()
@@ -269,6 +271,7 @@ export function SessionComposerDock(props: {
     approvalPending,
     registerFocus: (focus) => props.registerComposerFocus?.(focus) ?? (() => {}),
     registerModelPicker: (open) => props.registerComposerModelPicker?.(open) ?? (() => {}),
+    selectReviewComment: props.selectReviewComment,
     onSlashCommand: (capture: ComposerSlashCapture) => {
       const bound = identity()
       if (!bound || bound.sessionID !== capture.sessionID || bound.directory !== capture.directory) return

@@ -18,7 +18,7 @@
 import { useLayout } from "../../../stores/layout"
 import { useServer } from "../../../stores/engine-server"
 import { useServerSync } from "../../../stores/engine-sync"
-import { createEffect, createMemo, onCleanup, Show, untrack } from "solid-js"
+import { createEffect, createMemo, onCleanup, Show } from "solid-js"
 import type { CodePuppySessionLiveContext, SessionRailApi } from "../../session-workspace/session-workspace-shell"
 import { turnDiffsOf } from "../review/review-turn-diffs"
 import { sessionStateKey, statusByFile } from "./files-core"
@@ -146,17 +146,6 @@ function WorkspaceFilesPanel(props: {
   // 查看器打开期间对树加 inert(覆盖层下的内容不进 Tab 序列、不进 AT)。
   createEffect(() => {
     if (treeLayer) treeLayer.inert = viewer.current() !== undefined
-  })
-
-  // rail linkage:审查文件卡「查看整份文件」→ 查看器(seq 让同文件重复请求也触发)。
-  createEffect(() => {
-    const target = props.rail.fileViewerTarget?.()
-    if (target) {
-      untrack(() => {
-        openViewer(target.file)
-        origin = target.origin
-      })
-    }
   })
 
   // AC5:面板被切走 → 读取立即终止(叠放销毁由查看器自身 effect 的 active 依赖兑现)。

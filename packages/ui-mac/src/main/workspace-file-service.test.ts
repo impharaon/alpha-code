@@ -3,6 +3,7 @@
 // (chunk 夹取、eof、fd 绑定的替换竞态防线、并发上限、累计总量闸、sender 回收)。
 
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
+import * as crypto from "node:crypto"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
@@ -45,6 +46,7 @@ const {
   revealWorkspaceFile,
   saveWorkspaceFileCopy,
   statWorkspaceFiles,
+  digestWorkspaceFiles,
   __setWorkspaceFileElectron,
   __workspaceReadCount,
 } = await import("./workspace-file-service")
@@ -343,5 +345,39 @@ describe("DESIGN-local-session-artifacts §4.5 stat:产物页本机产物行的�
     ])
     expect(await stat(event, root, "a.md")).toEqual([])
     expect(await stat(event, root, ["a.md", "b.md"])).toEqual([{ ok: true, size: 3 }, { ok: false, code: "not-found" }])
+  })
+})
+
+describe("#1922 摘要:「已检查」只认当前内容(DESIGN-v033-plugins-preview-office §4.10)", () => {
+  const sha256 = (data: string | Buffer) => crypto.createHash("sha256").update(data).digest("hex")
+  test("同序同长,流式算出 sha256;符号链接、越根、缺失、非字符串照查看器的拒绝码;不留 fd", async () => {
+    write("out/report.docx", "hello")
+    write("big.bin", Buffer.alloc(3 * 1024 * 1024, 7))
+    fs.writeFileSync(path.join(outside, "x.md"), "x")
+    fs.symlinkSync(path.join(root, "out/report.docx"), path.join(root, "link.docx"))
+    expect(await digestWorkspaceFiles(root, ["out/report.docx", "link.docx", "../x.md", 7, "gone.md", "big.bin"])).toEqual([
+      { ok: true, sha256: sha256("hello") },
+      { ok: false, code: "symlink" },
+      { ok: false, code: "invalid-path" },
+      { ok: false, code: "invalid-path" },
+      { ok: false, code: "not-found" },
+      { ok: true, sha256: sha256(Buffer.alloc(3 * 1024 * 1024, 7)) },
+    ])
+    write("out/report.docx", "changed")
+    expect(await digestWorkspaceFiles(root, ["out/report.docx"])).toEqual([{ ok: true, sha256: sha256("changed") }])
+    expect(__workspaceReadCount()).toBe(0)
+  })
+
+  test("IPC:dir 非字符串 → 每项 invalid-path;rels 非数组 → [];正常入参逐项给摘要", async () => {
+    registerWorkspaceFileIpcHandlers(() => {})
+    const digest = ipcHandlers.get("workspace-file-digest")!
+    const event = { sender: { id: 80, once: () => {} } }
+    write("a.md", "abc")
+    expect(await digest(event, 5, ["a.md", "b.md"])).toEqual([
+      { ok: false, code: "invalid-path" },
+      { ok: false, code: "invalid-path" },
+    ])
+    expect(await digest(event, root, "a.md")).toEqual([])
+    expect(await digest(event, root, ["a.md", "b.md"])).toEqual([{ ok: true, sha256: sha256("abc") }, { ok: false, code: "not-found" }])
   })
 })

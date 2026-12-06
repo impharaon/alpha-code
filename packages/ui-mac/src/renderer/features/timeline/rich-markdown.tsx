@@ -6,7 +6,8 @@
 import { createEffect, onCleanup, onMount } from "solid-js"
 import "./timeline.css"
 import { findTimestamps, formatTime } from "../../design-system"
-import { patchMarkdown, splitMarkdownBlocks, type MarkdownBlock } from "../../services/markdown-stream"
+import { isExternalHref, patchMarkdown, splitMarkdownBlocks, type MarkdownBlock } from "../../services/markdown-stream"
+import { workspaceLinkPath } from "../../services/workspace-path"
 import { renderProseWithMath, findMath } from "./math"
 import { currentMermaidTheme } from "./mermaid"
 import { createRichBlockRegistry, type RichBlockRegistryOptions } from "./rich-block-registry"
@@ -19,9 +20,27 @@ export type RichMarkdownProps = {
   scroller?: () => HTMLElement | undefined
   /** 给出则正文里的 [mm:ss] / [h:mm:ss] 成为跳转点,点了交给它(跳到当前预览中的音视频)。 */
   onSeekMedia?: (seconds: number) => void
+  /**
+   * 正文里的文件链接在哪个工作区解析、交给谁在预览里打开(DESIGN-v033-plugins-preview-office §4.11)。
+   * 缺席时链接照样不让窗口导航,只在旁边说一句。
+   */
+  links?: { directory: string; onOpenWorkspaceFile(relPath: string): void }
 } & Partial<RichBlockRegistryOptions>
 
 const BOTTOM_SLACK = 4
+const OUTSIDE_LINK_HINT = "这个链接指向的文件不在当前项目里"
+const HINT_MS = 4000
+
+/** 一次性提示:放在被点的链接后面;同一份正文里只留最新的一条,过一会儿自己消失。 */
+function showLinkHint(container: HTMLElement, link: HTMLElement) {
+  container.querySelectorAll(".md-link-hint").forEach((hint) => hint.remove())
+  const hint = document.createElement("span")
+  hint.className = "md-link-hint"
+  hint.setAttribute("role", "status")
+  hint.textContent = OUTSIDE_LINK_HINT
+  link.after(hint)
+  setTimeout(() => hint.remove(), HINT_MS)
+}
 
 /** 补丁前后保持阅读位置:在底部就跟随到底部;否则锁住视口顶端那一块。 */
 export function keepReadingPosition(scroller: HTMLElement | undefined, run: () => void) {
@@ -120,11 +139,32 @@ export function RichMarkdown(props: RichMarkdownProps) {
     if (container) patchMarkdown(container, [], hooks)
     registry.disposeAll()
   })
+  // 点击顺序固定(§4.11):时间点 → 网址交给全局外开 → 邮件交给系统 → 纯锚点 → 其余一律当工作区文件,解析不了只提示。
+  // 任何链接都不在窗口里导航。
   const onClick = (event: MouseEvent) => {
-    const link = (event.target as Element | null)?.closest?.<HTMLElement>("[data-seek]")
-    if (!link || !container?.contains(link) || !props.onSeekMedia) return
+    const target = event.target as Element | null
+    const root = container
+    if (!root) return
+    const seek = target?.closest?.<HTMLElement>("[data-seek]")
+    if (seek && root.contains(seek)) {
+      event.preventDefault()
+      props.onSeekMedia?.(Number(seek.dataset.seek))
+      return
+    }
+    const link = target?.closest?.<HTMLAnchorElement>("a[href]")
+    if (!link || !root.contains(link)) return
+    const href = link.getAttribute("href") ?? ""
+    // 只有带 // 的网址走全局外开(它认 a.external-link;没标的这里补上)。现成的外开标记不算数:本处处理的链接先摘掉它,
+    // 全局外开就不会再碰。
+    if (isExternalHref(href)) return void link.classList.add("external-link")
+    link.classList.remove("external-link")
     event.preventDefault()
-    props.onSeekMedia(Number(link.dataset.seek))
+    root.querySelectorAll(".md-link-hint").forEach((hint) => hint.remove())
+    if (/^mailto:/i.test(href)) return window.api.openLink(href)
+    if (href.startsWith("#")) return
+    const relPath = props.links ? workspaceLinkPath(href, props.links.directory) : undefined
+    if (relPath !== undefined) props.links!.onOpenWorkspaceFile(relPath)
+    else showLinkHint(root, link)
   }
   return <div ref={container} class={["md-root", "rich-md", props.class].filter(Boolean).join(" ")} data-streaming={props.streaming ? "" : undefined} onClick={onClick} />
 }

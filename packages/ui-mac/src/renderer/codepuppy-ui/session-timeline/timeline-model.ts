@@ -31,6 +31,8 @@ import { isNetFailureLayer, type NetFailureLayer } from "@opencode/schema/codepu
 import { cloudOperationOfPart, isCloudFacadeToolPart } from "../cloud-facade-identity"
 import type { CodePuppySessionIdentity } from "../session-workspace/session-workspace-core"
 import { hubToolActionOf, toolCardDispatchOf, toolTitleKeyOf } from "./cards/tool-card-model"
+import { DOCUMENT_WORK_DIR } from "../../../../../util/src/codepuppy-document"
+import { localWritesOf } from "../session-rail/artifacts/local-artifacts"
 import { redactText } from "./cards/tool-redactor"
 import { attachmentRev, timelineAttachmentsOf, type TimelineAttachment, type TimelineAttachmentContext } from "./timeline-attachments"
 
@@ -273,6 +275,8 @@ export type TimelineRow =
     }
   | { kind: "media"; key: string; rev: string; media: TimelineMediaSource }
   | { kind: "artifacts"; key: string; rev: string; partID: string; links: TimelineArtifactLink[] }
+  /** `#1922`:本回合在会话目录内本机写成的文档(与「本次产出」同一套准入),点开在右栏预览;挂在回答之后。 */
+  | { kind: "localDeliveries"; key: string; rev: string; files: Array<{ path: string; name: string }> }
   /** REQ-236 `#1552`:第一方云端生图派发 → 生图卡(挂在回答之后,同回合取代同一任务的产物链接行)。 */
   | { kind: "cloudImage"; key: string; rev: string; image: TimelineCloudImage }
   | { kind: "hubInstall"; key: string; rev: string; install: TimelineHubInstall }
@@ -669,6 +673,23 @@ export function toolMediaOf(part: ToolPart): TimelineMediaSource[] {
     })
   }
   return result
+}
+
+/** 工具读的文件或它的附件落在文档工作目录(`.document-output`)下:自检中间件。 */
+function documentWorkFile(part: ToolPart): boolean {
+  const inWorkDir = (value: unknown) => {
+    if (typeof value !== "string" || value.startsWith("data:")) return false
+    let path = value.replace(/^file:\/\//, "")
+    try {
+      path = decodeURIComponent(path)
+    } catch {
+      // 解码失败按原文判
+    }
+    return path.replaceAll("\\", "/").split("/").includes(DOCUMENT_WORK_DIR)
+  }
+  const input = part.state.input as { filePath?: unknown; path?: unknown } | undefined
+  if (inWorkDir(input?.filePath) || inWorkDir(input?.path)) return true
+  return toolMediaOf(part).some((media) => inWorkDir(media.url))
 }
 
 export function mediaSourceOfFilePart(part: FilePart): TimelineMediaSource {
@@ -1071,26 +1092,8 @@ export function turnDiffsOf(message: UserMessage): {
 }
 
 // ── 面板联动的路径纪律(I1,审计 Major-2) ───────────────────────────────────
-const DRIVE_LETTER_RE = /^[A-Za-z]:/
-
-/**
- * 把「在面板打开」目标证明为安全的 workspace-relative 路径(review 面板货币):
- * 只接受 ①位于 identity.directory 之下的绝对路径(剥前缀)②本就相对的路径;
- * 归一(\→/)后不得残留 ".."/"."/空段/盘符/绝对残留。无法证明 → undefined,
- * 消费侧零动作(pill/diffsum 同门;不把工作区外的路径递进 jumpToReview)。
- */
-export function reviewPathOf(path: string, directory: string): string | undefined {
-  const normalized = path.replaceAll("\\", "/")
-  const root = directory.replaceAll("\\", "/").replace(/\/+$/, "")
-  let relative: string | undefined
-  if (root && normalized.startsWith(`${root}/`)) relative = normalized.slice(root.length + 1)
-  else if (!normalized.startsWith("/") && !DRIVE_LETTER_RE.test(normalized)) relative = normalized
-  if (!relative) return undefined
-  if (DRIVE_LETTER_RE.test(relative)) return undefined
-  const segments = relative.split("/")
-  if (segments.some((segment) => segment.length === 0 || segment === "." || segment === "..")) return undefined
-  return relative
-}
+// 证明本体在 services/workspace-path(正文链接与时间线共用这一处);这里保留原导出名。
+export { reviewPathOf } from "../../services/workspace-path"
 
 // ── 斜杠命令 chip:登记按 assistant messageID 对齐所属回合 ───────────────────
 /** fail-closed:登记缺席/字段非法/对不上回合 → undefined(不出 chip)。 */
@@ -1318,7 +1321,11 @@ export function projectTimelineRows(input: TimelineProjectionInput): TimelineRow
 
     // REQ-236 `#1552`:本回合生图卡跟住的任务 —— 它们的产物链接行由卡片取代(图已经在卡里)。
     const imageRuns = new Set<string>()
+    // `#1922`:本回合本机写成的文档(同一路径只留一次,保持首见顺序);不知道会话目录就证明不了路径,不收。
+    const localWrites = new Map<string, { path: string; name: string }>()
+    const directory = input.attachments?.directory
     const pushToolTrailing = (part: ToolPart) => {
+      if (directory) for (const file of localWritesOf(directory, part)) if (!localWrites.has(file.path)) localWrites.set(file.path, file)
       const install = hubInstallOf(part)
       if (install) trailing.push({ kind: "hubInstall", key: `hubInstall:${part.id}`, rev: JSON.stringify(install), install })
       const image = cloudImageOf(part)
@@ -1352,7 +1359,10 @@ export function projectTimelineRows(input: TimelineProjectionInput): TimelineRow
       // #587 审计 R-final:媒体行与卡同一条 identity 分派闸 —— metadata-only 降级
       // (第三方 MCP/plugin/快照缺失或非法)的 part,其附件(远端可控的 data: URL 与
       // 文件名)不得绕过降级卡在主时间线渲染。fail-closed:降级即零媒体行。
-      if (toolCardDispatchOf(part).metadataOnly) return
+      const dispatch = toolCardDispatchOf(part)
+      if (dispatch.metadataOnly) return
+      // `#1922`:文档工具检查阶段的截图(或落在 `.document-output` 工作目录下的附件)是自检中间件,不当交付展示。
+      if (dispatch.documentStage === "inspect" || documentWorkFile(part)) return
       toolMediaOf(part).forEach((media, index) => {
         trailing.push({
           kind: "media",
@@ -1515,6 +1525,13 @@ export function projectTimelineRows(input: TimelineProjectionInput): TimelineRow
         (row) => !(row.kind === "artifacts" && row.links.every((link) => imageRuns.has(link.runId))),
       ),
     )
+    if (localWrites.size > 0)
+      rows.push({
+        kind: "localDeliveries",
+        key: `localDeliveries:${userMessage.id}`,
+        rev: [...localWrites.keys()].join("|"),
+        files: [...localWrites.values()],
+      })
 
     // 回合末富脚注(A6):只在回合尾态成功完成且有可见内容时出行;当前活跃回合
     // (busy/retry 等非 idle)尾态未定,一律不出(审计 Major-1)。

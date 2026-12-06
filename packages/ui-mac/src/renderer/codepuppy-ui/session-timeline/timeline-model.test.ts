@@ -600,6 +600,52 @@ describe("REQ-125 C5 行模型投影:消息 → 行", () => {
     expect(failClosed.some((row) => row.kind === "media")).toBe(false)
   })
 
+  test("#1922 文档自检截图不当交付:检查阶段或 .document-output 下的附件不出媒体行;本回合本机写成的文档挂一张本地交付卡", () => {
+    const DIR = "/Users/me/proj"
+    const png = [{ type: "file", mime: "image/png", url: "data:image/png;base64,eA==", filename: "page-1.png" }]
+    const read = (id: string, filePath: string, metadata: Record<string, unknown> = {}) =>
+      toolPart(id, "msg_a1", "read", {
+        display: builtinDisplay("read"),
+        state: { status: "completed", input: { filePath }, output: "Image read successfully", title: "read", metadata, time: { start: 0, end: 1 }, attachments: png } as ToolPart["state"],
+      })
+    const write = (id: string, filePath: string, end: number) =>
+      toolPart(id, "msg_a1", "write", {
+        display: builtinDisplay("write"),
+        state: { status: "completed", input: { filePath, content: "x" }, output: "", title: "write", metadata: {}, time: { start: end - 1, end } } as ToolPart["state"],
+      })
+    const rows = projectTimelineRows({
+      messages: [userMsg("msg_u1", 1000), assistantMsg("msg_a1", "msg_u1")],
+      partsOf: (id) =>
+        ({
+          msg_u1: [textPart("prt_u1", "msg_u1", "做一份周报")],
+          msg_a1: [
+            write("prt_w1", `${DIR}/out/周报.md`, 5),
+            read("prt_i1", `${DIR}/.document-output/check/1/page-1.png`, { codepuppyDocumentStage: "inspect" }),
+            read("prt_i2", `${DIR}/.document-output/check/1/page-2.png`),
+            read("prt_s1", "/a/shot.png"),
+            write("prt_w2", `${DIR}/src/app.ts`, 6),
+            write("prt_w3", `${DIR}/out/周报.md`, 7),
+          ],
+        })[id] ?? [],
+      status: "idle",
+      attachments: { directory: DIR },
+    })
+    expect(rows.filter((row) => row.kind === "media").map((row) => row.key)).toEqual(["media:prt_s1:0"])
+    const local = rows.filter((row) => row.kind === "localDeliveries")
+    expect(local).toHaveLength(1)
+    const card = local[0]!
+    if (card.kind !== "localDeliveries") throw new Error("expected local delivery card")
+    expect(card.files).toEqual([{ path: "out/周报.md", name: "周报.md" }])
+    expect(rows.map((row) => row.kind)).toEqual(["user", "process", "media", "localDeliveries", "footnote"])
+    // 不知道会话目录:证明不了路径,不出卡(fail-closed)。
+    const blind = projectTimelineRows({
+      messages: [userMsg("msg_u1", 1000), assistantMsg("msg_a1", "msg_u1")],
+      partsOf: (id) => ({ msg_u1: [textPart("prt_u1", "msg_u1", "x")], msg_a1: [write("prt_w1", `${DIR}/out/a.md`, 5)] })[id] ?? [],
+      status: "idle",
+    })
+    expect(blind.some((row) => row.kind === "localDeliveries")).toBe(false)
+  })
+
   test("媒体行同 identity 分派闸(#587 R-final):metadata-only 降级的 part 附件零媒体行", () => {
     const attachments = [{ type: "file", mime: "image/png", url: "data:image/png;base64,eA==" }]
     const state = {

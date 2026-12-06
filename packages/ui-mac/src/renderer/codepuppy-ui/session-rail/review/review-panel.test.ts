@@ -22,7 +22,7 @@ describe("REQ-125 C2 review panel behavior", () => {
     })
     const output = `${result.stdout.toString()}${result.stderr.toString()}`
     if (result.exitCode !== 0) throw new Error(output)
-    expect(output).toContain("17 pass")
+    expect(output).toContain("25 pass")
     expect(output).toContain("0 fail")
   })
 })
@@ -75,13 +75,31 @@ describe("REQ-125 C2 I1 whitelist and token static ratchets", () => {
     expect(css).toContain("@media (prefers-reduced-motion: reduce)")
   })
 
+  test("#1958 R1 the line \"+\" keeps its own size and colour over the shared icon-button rules", () => {
+    // `.ui-iconbtn.sm` (24px) and `.ui-iconbtn:hover` (transparent) are 0,2,0: an unscoped `.a-rvw-cmt` loses to both.
+    const rule = (selector: string) => css.match(new RegExp(`(?:^|\\n)${selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*\\{([^}]*)\\}`))?.[1] ?? ""
+    expect(css).not.toMatch(/(?:^|\n)\.a-rvw-cmt\s*\{/)
+    const base = rule(".a-rvw-root .ui-iconbtn.a-rvw-cmt")
+    expect(base).toContain("width: 17px")
+    expect(base).toContain("height: 17px")
+    expect(base).toContain("background: var(--a-accent-solid)")
+    const hover = rule(".a-rvw-root .ui-iconbtn.a-rvw-cmt:hover")
+    expect(hover).toContain("background: var(--a-accent-solid)")
+    expect(hover).toContain("color: var(--a-text-on-accent)")
+  })
+
   test("the shell exposes the rail slot and the workspace wires the review panel into it", () => {
     expect(shell).toContain("SessionRailPanelRenderers")
     expect(shell).toContain('state.rendererFor("review")?.(rail)')
     expect(workspace).toContain("SessionRailReviewPanel")
     // Production assembly must hand the rail api through, or the files→review
     // linkage silently dies at the last joint (integration audit Major-1).
-    expect(workspace).toContain("review: (rail) => <SessionRailReviewPanel live={live} rail={rail} />")
-    expect(container).toContain("focusTarget={props.rail?.reviewTarget()}")
+    expect(workspace).toMatch(/review: \(rail\) => \(\s*<SessionRailReviewPanel\s+live=\{live\}\s+rail=\{rail\}/)
+    expect(container).toContain("props.rail?.reviewTarget()")
+    expect(container).toContain("focusTarget={focus()}")
+    // #1958: the production mount hands the session-level comment store and the chip jump through.
+    expect(workspace).toContain("comments={sessionReviewComments}")
+    expect(workspace).toContain("focusRequest={reviewFocusRequest}")
+    expect(workspace).toContain("selectReviewComment={jumpToReviewComment}")
   })
 })

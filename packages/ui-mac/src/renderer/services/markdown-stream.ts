@@ -78,14 +78,29 @@ function escape(text: string) {
   return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;")
 }
 
+/** 网址 = 带 `//` 的 http(s);只有它交给全局外开(`http:report.md` 这种半截的不算)。 */
+export function isExternalHref(href: string) {
+  return /^https?:\/\//i.test(href)
+}
+
+/**
+ * `file://` 只在 `<a href>` 上保留(DOMPurify 默认会删掉它):正文点击处理据此证明是不是项目里的文件,窗口照样不导航。
+ * 图片等其他属性仍按默认规则处理,不放行本地文件。
+ */
+export function keepsWorkspaceFileHref(tagName: string, attrName: string, value: string) {
+  return tagName.toUpperCase() === "A" && attrName === "href" && /^file:\/\//i.test(value)
+}
+
 let purifier: ReturnType<typeof createDOMPurify> | undefined
 function purify() {
   if (purifier) return purifier
   purifier = createDOMPurify(window)
+  purifier.addHook("uponSanitizeAttribute", (node, data) => {
+    if (keepsWorkspaceFileHref(node.nodeName, data.attrName, data.attrValue)) data.forceKeepAttr = true
+  })
   purifier.addHook("afterSanitizeAttributes", (node) => {
     if (node.tagName !== "A") return
-    const href = node.getAttribute("href") ?? ""
-    if (!/^https?:/i.test(href)) return
+    if (!isExternalHref(node.getAttribute("href") ?? "")) return node.classList.remove("external-link")
     node.classList.add("external-link")
     node.setAttribute("rel", "noopener noreferrer")
   })

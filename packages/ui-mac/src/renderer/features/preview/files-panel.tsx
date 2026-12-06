@@ -3,9 +3,10 @@
 // 全部 = 工作区文件,逐层浏览;本次产出 = 运行产物,范围可在「本次对话 / 项目全部」之间切换(跨任务浏览),
 // 顶部是项目级产物用量。点任一项都在唯一预览位置打开。产物的归属按记录的发起会话向上解析(不依赖已加载的会话列表),
 // 平台上还没落盘的产物也列出来,点开后在预览里下载并复核。
-import { createMemo, createResource, createSignal, For, Show } from "solid-js"
+import { createMemo, createResource, createSignal, For, onCleanup, Show, untrack } from "solid-js"
 import {
   Breadcrumb,
+  Button,
   DirectoryRow,
   EmptyState,
   Icon,
@@ -18,11 +19,14 @@ import {
   type Crumb,
   type Status,
 } from "../../design-system"
-import type { CloudArtifactMeta } from "../../../preload/types"
 import type { FileNode } from "../../../shared/engine-types"
-import { deriveCards, formatBytes, sortRunUsages, type ArtifactCard, type ArtifactCardState } from "../../codepuppy-ui/artifact-workbench/workbench-core"
+import { onWorkspaceFileSaved } from "../../services/session-inspector"
+import { reviewPathOf } from "../../services/workspace-path"
+import { formatBytes, sortRunUsages, type ArtifactCardState } from "../../codepuppy-ui/artifact-workbench/workbench-core"
 import { createRunOwnership } from "../../codepuppy-ui/session-rail/artifacts/artifacts-core"
+import { readLocalArtifacts, type SessionMessageWithParts } from "../../codepuppy-ui/session-rail/artifacts/local-artifacts"
 import type { PreviewSource, WorkspaceIdentity } from "./preview-history"
+import { artifactSource, deliveriesEmpty, loadRun, openable, readLocalDeliveries, runDeliveries, type CloudListState, type RunGroup, type TurnDeliveries } from "./turn-deliveries"
 
 export type FilesFilter = "all" | "produced"
 export type ArtifactScope = "session" | "project"
@@ -36,6 +40,19 @@ export type FilesPanelProps = {
   parentOf?: (sessionID: string) => Promise<string | null | undefined>
   onOpen: (source: PreviewSource) => void
   initialFilter?: FilesFilter
+  /** 「本次对话」里本机写成的交付件(§4.10);缺席 = 只列运行产物。 */
+  local?: LocalWritesSource
+  /**
+   * 工作区文件变动(引擎给的原样路径,绝对或相对;返回退订)。生产 = 同步通道的 `file.watcher.updated`(`#1938`);
+   * 缺席 = 只随会话导出回执刷新。
+   */
+  changes?: (listener: (path: string) => void) => () => void
+}
+
+/** 本机写成的读取来源:整条会话从引擎读(全量);同步 store 的写成修订串只做重读触发,不当数据源。 */
+export type LocalWritesSource = {
+  messagesOf: (sessionID: string) => Promise<readonly SessionMessageWithParts[]>
+  revision: () => string
 }
 
 /** 交付卡状态 → 显示状态(「本次产出」与云作业结果同一张表)。 */
@@ -73,16 +90,38 @@ export function FilesPanel(props: FilesPanelProps) {
 
 function WorkspaceFiles(props: FilesPanelProps) {
   const [path, setPath] = createSignal("")
-  const [nodes] = createResource(
+  // 同一路径、同一名字与类型的条目沿用上一次的对象:刷新后已有的行不重建(焦点与选中跟着行走)。
+  let known = new Map<string, FileNode>()
+  const [nodes, { refetch }] = createResource(
     path,
     async (sub) => {
       try {
-        return { ok: true as const, nodes: sortNodes(await props.listDir(sub)) }
+        const next = new Map<string, FileNode>()
+        const listed = sortNodes(await props.listDir(sub)).map((node) => {
+          const key = `${node.type}\u0000${relativeOf(props.workspace.directory, node)}\u0000${node.name}`
+          const kept = known.get(key) ?? node
+          next.set(key, kept)
+          return kept
+        })
+        known = next
+        return { path: sub, ok: true as const, nodes: listed }
       } catch (error) {
-        return { ok: false as const, reason: error instanceof Error ? error.message : String(error) }
+        return { path: sub, ok: false as const, reason: error instanceof Error ? error.message : String(error) }
       }
     },
   )
+  // `#1938` 刷新:文件变动或导出回执落在当前目录之下时,只重读当前目录;同一帧里的多次合成一次。
+  // 已经列出过当前目录(结果里记着列的是哪一层)就在重读期间原样留着,不出骨架;首次列与换目录才出骨架。
+  const showsCurrent = () => !nodes.loading || nodes.latest?.path === path()
+  const refresh = perFrame(() => void refetch())
+  const touch = (changed: string | undefined) => {
+    if (changed === undefined) return
+    const current = untrack(path)
+    if (current && changed !== current && !changed.startsWith(`${current}/`)) return
+    refresh()
+  }
+  if (props.changes) onCleanup(props.changes((raw) => touch(reviewPathOf(raw, props.workspace.directory))))
+  onCleanup(onWorkspaceFileSaved((saved) => saved.directory === props.workspace.directory && touch(saved.relPath)))
   const crumbs = createMemo((): Crumb[] => {
     const parts = path() ? path().split("/") : []
     const root: Crumb = { label: props.workspace.directory.split("/").pop() || props.workspace.directory, onSelect: parts.length ? () => setPath("") : undefined }
@@ -91,12 +130,12 @@ function WorkspaceFiles(props: FilesPanelProps) {
   return (
     <>
       <Breadcrumb items={crumbs()} />
-      <Show when={!nodes.loading} fallback={<Skeleton lines={5} />}>
+      <Show when={showsCurrent()} fallback={<Skeleton lines={5} />}>
         <Show
-          when={nodes()?.ok && (nodes() as { ok: true; nodes: FileNode[] })}
+          when={nodes.latest?.ok && (nodes.latest as { ok: true; nodes: FileNode[] })}
           fallback={
             <InlineNotice tone="error" title="列不出这个目录">
-              <span>{(nodes() as { reason?: string } | undefined)?.reason}</span>
+              <span>{(nodes.latest as { reason?: string } | undefined)?.reason}</span>
             </InlineNotice>
           }
         >
@@ -125,6 +164,19 @@ function WorkspaceFiles(props: FilesPanelProps) {
   )
 }
 
+/** 同一帧里的多次请求合成一次(随组件释放取消)。 */
+function perFrame(run: () => void) {
+  let frame: number | undefined
+  onCleanup(() => frame !== undefined && cancelAnimationFrame(frame))
+  return () => {
+    if (frame !== undefined) return
+    frame = requestAnimationFrame(() => {
+      frame = undefined
+      run()
+    })
+  }
+}
+
 /** 目录在前、各自按名字排序;忽略的条目(引擎标记的 ignored)不列。 */
 export function sortNodes(nodes: readonly FileNode[]): FileNode[] {
   return nodes
@@ -139,9 +191,6 @@ export function relativeOf(directory: string, node: FileNode): string {
   const candidate = node.absolute || node.path
   return candidate.startsWith(base) ? candidate.slice(base.length) : node.path.replace(/^\/+/, "")
 }
-
-/** 一个 run 的交付清单:本地清单读不到记 `failure`;平台那份读不到记 `cloudFailure`(可重试)。 */
-export type RunGroup = { runId: string; cards: ArtifactCard[]; failure?: string; cloudFailure?: string }
 
 function ProducedFiles(props: FilesPanelProps) {
   const [scope, setScope] = createSignal<ArtifactScope>("session")
@@ -158,7 +207,7 @@ function ProducedFiles(props: FilesPanelProps) {
     const current = usage()
     return current?.ok ? current.usage : undefined
   })
-  const [groups] = createResource(
+  const [groups, { mutate }] = createResource(
     () => {
       const current = usage()
       return current?.ok ? ([current.usage, scope()] as const) : undefined
@@ -169,6 +218,47 @@ function ProducedFiles(props: FilesPanelProps) {
       return Promise.all(owned.filter((run) => run !== undefined).map((run) => loadRun(props.workspace.directory, run.runId)))
     },
   )
+  // 本次对话里本机写成的交付件(§4.10):只在「本次对话」范围读;同步 store 的写成修订串变了才重读全量 ——
+  // 键是按值比较的字符串,store 的其他抖动不重读、不闪。「项目全部」不扫会话(成本不可控),只列运行产物。
+  const sessionScope = () => scope() === "session"
+  const localKey = createMemo(() => (props.local && props.sessionID && sessionScope() ? props.local.revision() : undefined))
+  const [local, { refetch: recheckLocal }] = createResource(localKey, () => {
+    const source = untrack(() => props.local)!
+    return readLocalDeliveries(
+      () => readLocalArtifacts(props.workspace.directory, props.sessionID, source.messagesOf),
+      // async:通道没装上时当场抛的错也落进摘要读不出那一支(条目照列、算未检查)。
+      async (paths) => window.api.workspaceFile.digest(props.workspace.directory, paths),
+    )
+  })
+  // 列着的文件在外面被改了、删了:同一帧合成一次重新核对,「已检查」随之作废。
+  const recheck = perFrame(() => void recheckLocal())
+  const listedLocal = () => {
+    const current = local.latest
+    return current?.status === "ok" ? current.entries.flatMap((entry) => (entry.origin === "local-write" ? [entry.path] : [])) : []
+  }
+  if (props.changes)
+    onCleanup(
+      props.changes((raw) => {
+        const changed = reviewPathOf(raw, props.workspace.directory)
+        if (changed !== undefined && untrack(sessionScope) && untrack(listedLocal).includes(changed)) recheck()
+      }),
+    )
+  // 云清单取不到时的重试:只重读这一个任务,其余组不动。
+  const retryRun = (runId: string) =>
+    void loadRun(props.workspace.directory, runId).then((next) => mutate((previous) => previous?.map((group) => (group.runId === runId ? next : group))))
+  // 「项目全部」不带本次对话的本机写成(不读换范围之前留下的那一份);重读期间沿用上一份,清单不闪。
+  const deliveries = createMemo((): TurnDeliveries | undefined => {
+    const session = sessionScope()
+    if (!usage()?.ok || groups.loading || (session && local.loading && local.latest === undefined)) return undefined
+    return {
+      local: (session ? local.latest : undefined) ?? { status: "ok", entries: [] },
+      runs: (groups() ?? []).map((group) => runDeliveries(group, () => retryRun(group.runId))),
+    }
+  })
+  const localEntries = () => {
+    const current = deliveries()?.local
+    return current?.status === "ok" ? current.entries.filter((entry) => entry.origin === "local-write") : []
+  }
   return (
     <>
       <div class="pv-files-head">
@@ -194,31 +284,69 @@ function ProducedFiles(props: FilesPanelProps) {
           <span>{(usage() as { reason?: string }).reason}</span>
         </InlineNotice>
       </Show>
-      <Show when={!groups.loading} fallback={<Skeleton lines={4} />}>
+      <Show when={usage()?.ok === false || deliveries()} fallback={<Skeleton lines={4} />}>
         <Show
-          when={(groups() ?? []).some((group) => group.cards.length > 0 || group.failure)}
+          when={!deliveries() || !deliveriesEmpty(deliveries()!)}
           fallback={<EmptyState icon="package" title={scope() === "session" ? "这次对话还没有产出文件" : "这个项目还没有产出文件"} />}
         >
-          <For each={groups() ?? []}>
-            {(group) => (
-              <Show when={group.cards.length > 0 || group.failure}>
-                <div class="pv-run-h num">{group.runId}</div>
-                <Show when={group.failure}>
+          <Show when={deliveries()?.local.status === "failed" && (deliveries()!.local as { message: string })}>
+            {(failed) => (
+              <InlineNotice tone="warning" title="读不到本次对话写成的文件">
+                <span>{failed().message}</span>
+              </InlineNotice>
+            )}
+          </Show>
+          <Show when={localEntries().length > 0}>
+            <div class="pv-run-h">本机写成</div>
+            <div role="list" aria-label="本机写成的文件">
+              <For each={localEntries()}>
+                {(entry) => (
+                  <DirectoryRow
+                    name={entry.name}
+                    description={entry.path !== entry.name ? entry.path : undefined}
+                    lead={<Icon name="file" size={16} />}
+                    badge={<StatusIndicator status={entry.checked ? "success" : "idle"} label={entry.checked ? "已检查" : "未经结构检查"} variant="pill" />}
+                    onOpen={() => props.onOpen({ kind: "WorkspaceFile", workspace: props.workspace, relPath: entry.path })}
+                  />
+                )}
+              </For>
+            </div>
+          </Show>
+          <For each={deliveries()?.runs ?? []}>
+            {(run) => (
+              <Show when={run.entries.length > 0 || run.localFailure || run.cloud.status === "failed"}>
+                <div class="pv-run-h num">{run.runId}</div>
+                <Show when={run.localFailure}>
                   {(reason) => (
                     <InlineNotice tone="warning">
                       <span>{reason()}</span>
                     </InlineNotice>
                   )}
                 </Show>
-                <div role="list" aria-label={`产出 ${group.runId}`}>
-                  <For each={group.cards}>
+                <Show when={run.cloud.status === "failed" && (run.cloud as Extract<CloudListState, { status: "failed" }>)}>
+                  {(cloud) => (
+                    <InlineNotice
+                      tone="warning"
+                      title="云端产出暂时取不到"
+                      actions={
+                        <Button size="sm" variant="secondary" icon="refresh" onClick={() => cloud().retry()}>
+                          重试
+                        </Button>
+                      }
+                    >
+                      <span>{cloud().message}</span>
+                    </InlineNotice>
+                  )}
+                </Show>
+                <div role="list" aria-label={`产出 ${run.runId}`}>
+                  <For each={run.entries.flatMap((entry) => (entry.origin === "run" ? [entry.card] : []))}>
                     {(card) => (
                       <DirectoryRow
                         name={card.name}
                         description={card.bytes !== null ? formatBytes(card.bytes) : undefined}
                         lead={<Icon name="file" size={16} />}
                         badge={<StatusIndicator status={CARD_STATUS[card.state].status} label={CARD_STATUS[card.state].label} variant="pill" />}
-                        onOpen={openable(card) ? () => props.onOpen(artifactSource(props.workspace, group.runId, card)) : undefined}
+                        onOpen={openable(card) ? () => props.onOpen(artifactSource(props.workspace, run.runId, card)) : undefined}
                       />
                     )}
                   </For>
@@ -230,32 +358,4 @@ function ProducedFiles(props: FilesPanelProps) {
       </Show>
     </>
   )
-}
-
-/** 一个 run 的交付清单(「本次产出」与云作业结果共用这一份读取,DESIGN-v033-plugins-preview-office §4.9)。 */
-export async function loadRun(directory: string, runId: string): Promise<RunGroup> {
-  const listed = await window.api.runArtifacts
-    .list(directory, runId)
-    .catch((error: unknown) => ({ ok: false as const, reason: error instanceof Error ? error.message : String(error) }))
-  // 每个 run 都问平台有哪些产物(§4.10):本机已经下好一件时,同一任务还在云端的兄弟件也要列出来;按 id 去重、本机优先(deriveCards)。
-  const cloud = await window.api.cloud.artifacts(runId).catch((error: unknown) => ({ error: error instanceof Error ? error.message : String(error) }))
-  const cloudArtifacts: CloudArtifactMeta[] | undefined = "error" in cloud ? undefined : cloud.artifacts
-  const cloudFailure = "error" in cloud ? { cloudFailure: cloud.error } : {}
-  if (!listed.ok) return { runId, cards: deriveCards({ entries: [], legacyFiles: [], cloudArtifacts }), failure: listed.reason, ...cloudFailure }
-  return { runId, cards: deriveCards({ entries: listed.entries, legacyFiles: listed.legacyFiles, cloudArtifacts }), ...cloudFailure }
-}
-
-/** 有清单身份(或平台身份)的才能按三元身份打开;盘上未登记的文件没有身份,不冒充。 */
-export function openable(card: ArtifactCard) {
-  return card.state !== "legacy"
-}
-
-export function artifactSource(workspace: WorkspaceIdentity, runId: string, card: ArtifactCard): PreviewSource {
-  return { ...artifactTarget(runId, card), workspace }
-}
-
-/** 交付卡的产物来源(还没绑定工作区):云端独有的项带清单描述;一次性预览请求与 artifactSource 共用。 */
-export function artifactTarget(runId: string, card: ArtifactCard): Omit<Extract<PreviewSource, { kind: "RunArtifact" }>, "workspace"> {
-  const cloudMeta = card.state === "cloud-only" && card.downloadPayload ? (card.downloadPayload as CloudArtifactMeta) : undefined
-  return { kind: "RunArtifact", runId, artifactId: card.descriptor?.id ?? card.key, ...(cloudMeta ? { cloudMeta } : {}) }
 }

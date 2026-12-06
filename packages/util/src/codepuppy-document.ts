@@ -80,7 +80,9 @@ export type RenderResult =
   | { status: "rendered"; receipt: RenderReceipt }
   | { status: "pending"; checkId: string; artifact: DocumentArtifactRecord; runtime: DocumentRuntimeState }
   | { status: "failed"; code: "invalid-input" | "source-missing" | "runtime" | "conversion" | "raster" | "disk" | "source-changed" | "timeout" | "structure"; detail: string; artifact?: DocumentArtifactRecord }
-export type DocumentToolMetadata = { codepuppyDocument: { schemaVersion: 1; artifact: DocumentArtifactRecord } }
+/** #1922 (DESIGN-v033 §4.10): the render's result status, recorded beside the artifact; absent in older records = not checked. */
+export type DocumentOutcome = RenderResult["status"]
+export type DocumentToolMetadata = { codepuppyDocument: { schemaVersion: 1; artifact: DocumentArtifactRecord; outcome: DocumentOutcome } }
 export type FormulaError = { sheet: string; cell: string; formula: string; error: string }
 export type DocumentIssue = { page: number; detail: string }
 export type DocumentCheckReport = { checkId: string; renderId: string; revision: 0 | 1; final: boolean; inspectedPages: number[]; uninspected: { page: number; reason: string }[]; observations: DocumentIssue[]; fixes: string[]; remaining: DocumentIssue[]; formulaCheck?: { recalculationId: string; errors: FormulaError[] } }
@@ -164,9 +166,14 @@ export function documentArtifactFromMetadata(value: unknown): DocumentArtifactRe
   if (!documentRecord(value) || !documentRecord(value.codepuppyDocument) || value.codepuppyDocument.schemaVersion !== 1) return
   return isDocumentArtifactRecord(value.codepuppyDocument.artifact) ? value.codepuppyDocument.artifact : undefined
 }
+export function documentOutcomeFromMetadata(value: unknown): DocumentOutcome | undefined {
+  if (!documentRecord(value) || !documentRecord(value.codepuppyDocument) || value.codepuppyDocument.schemaVersion !== 1) return
+  const outcome = value.codepuppyDocument.outcome
+  return outcome === "rendered" || outcome === "pending" || outcome === "failed" ? outcome : undefined
+}
 export function documentMetadata(result: RenderResult): DocumentToolMetadata | undefined {
   const artifact = result.status === "rendered" ? result.receipt : result.artifact
-  return artifact ? { codepuppyDocument: { schemaVersion: 1, artifact } } : undefined
+  return artifact ? { codepuppyDocument: { schemaVersion: 1, artifact, outcome: result.status } } : undefined
 }
 
 export function isDocumentEnvironment(value: unknown): value is DocumentEnvironment {

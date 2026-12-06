@@ -5,7 +5,12 @@
 import { createSignal } from "solid-js"
 import { render } from "solid-js/web"
 import { REVIEW_PATCH_MAX_LENGTH, reviewFileChangeOf, type ReviewFileChange, type ReviewPhase } from "./review-core"
-import { SessionRailReviewPanelView, type ReviewLineCommentIntent } from "./review-panel-view"
+import {
+  SessionRailReviewPanelView,
+  type ReviewFocusTarget,
+  type ReviewLineCommentIntent,
+  type ReviewPinnedComment,
+} from "./review-panel-view"
 
 const MODIFIED_PATCH = [
   "--- codepuppy-ui/button.css",
@@ -77,8 +82,11 @@ export function prototypeNamedReviewChanges(): ReviewFileChange[] {
 const [phase, setPhase] = createSignal<ReviewPhase>("changes")
 const [changes, setChanges] = createSignal<ReviewFileChange[]>(defaultReviewChanges())
 const [resetKey, setResetKey] = createSignal("identity-a")
-const [focusTarget, setFocusTarget] = createSignal<{ file: string } | undefined>(undefined)
+const [focusTarget, setFocusTarget] = createSignal<ReviewFocusTarget | undefined>(undefined)
+const [pinned, setPinned] = createSignal<ReviewPinnedComment[]>([])
 const commentLog: ReviewLineCommentIntent[] = []
+const editLog: { id: string; note: string }[] = []
+const removeLog: string[] = []
 
 export { render }
 
@@ -89,14 +97,30 @@ export function ReviewPanelHarness() {
       changes={changes()}
       resetKey={resetKey()}
       onLineComment={(intent) => commentLog.push(intent)}
+      comments={pinned()}
+      onEditComment={(id, note) => editLog.push({ id, note })}
+      onRemoveComment={(id) => removeLog.push(id)}
       focusTarget={focusTarget()}
     />
   )
 }
 
-/** Files→review linkage: mint a fresh target object (same-file re-jumps retrigger). */
-export function setReviewFocusTarget(file: string | undefined) {
-  setFocusTarget(file === undefined ? undefined : { file })
+/** Files→review linkage: mint a fresh target object (same-file re-jumps retrigger). With a line = a comment chip's jump. */
+export function setReviewFocusTarget(file: string | undefined, at?: { side: "old" | "new"; line: number }) {
+  setFocusTarget(file === undefined ? undefined : { file, ...at })
+}
+
+/** #1958: the comments the container would pin under their lines. */
+export function setReviewPinnedComments(next: ReviewPinnedComment[]) {
+  setPinned(next)
+}
+
+export function reviewEditLog(): readonly { id: string; note: string }[] {
+  return editLog
+}
+
+export function reviewRemoveLog(): readonly string[] {
+  return removeLog
 }
 
 export function setReviewPhase(next: ReviewPhase) {
@@ -120,5 +144,8 @@ export function resetReviewHarness() {
   setChanges(defaultReviewChanges())
   setResetKey("identity-a")
   setFocusTarget(undefined)
+  setPinned([])
   commentLog.length = 0
+  editLog.length = 0
+  removeLog.length = 0
 }

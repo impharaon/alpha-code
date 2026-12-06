@@ -9,6 +9,7 @@ import { createContext, createMemo, Show, useContext } from "solid-js"
 import { RichMarkdown, type RichBlockOwner, type RichBlockSnapshotSource } from "../../features/timeline"
 import { t } from "../../i18n"
 import { boundedText, MARKDOWN_MAX_CHARS } from "./timeline-model"
+import { useTimelineIntents } from "./cards/timeline-intents"
 
 /** 会话页给时间线正文的预览接线:岛展开到唯一预览、时间戳跳转当前音视频。缺席(首页、测试)= 不出这两个入口。 */
 export type TimelineRichLinks = {
@@ -22,6 +23,13 @@ export const TimelineRichProvider = TimelineRichContext.Provider
 
 export function TimelineMarkdown(props: { text: string; cacheKey: string; streaming: boolean; messageID?: string }) {
   const links = useContext(TimelineRichContext)
+  const intents = useTimelineIntents()
+  // #1921:正文里的文件链接在右栏唯一预览里打开(与本地交付卡同一个意图);没有打开入口时链接只提示、不导航。
+  const fileLinks = () => {
+    const open = intents.openWorkspaceFile
+    const directory = intents.cloudDirectory
+    return open && directory ? { directory, onOpenWorkspaceFile: (relPath: string) => open({ path: relPath }) } : undefined
+  }
   // 等值稳定:text/truncated 均未变(字符串值比较)时不通知下游 —— 超限后任意多 delta
   // 产生的截断前缀恒等,引擎零重处理。
   const bounded = createMemo(() => boundedText(props.text, MARKDOWN_MAX_CHARS), undefined, {
@@ -38,6 +46,7 @@ export function TimelineMarkdown(props: { text: string; cacheKey: string; stream
         owner={() => (props.messageID ? links?.owner(props.messageID) : undefined)}
         onExpand={links && props.messageID ? links.onExpand : undefined}
         onSeekMedia={links?.onSeekMedia}
+        links={fileLinks()}
         scroller={links?.scroller}
       />
       <Show when={streaming()}>

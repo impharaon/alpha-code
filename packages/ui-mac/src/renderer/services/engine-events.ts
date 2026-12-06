@@ -9,7 +9,7 @@
 //     撤回时删掉;
 //     回退提交删掉的逐条 message.removed;回合边界取逐回合 diff(session.diff + 挂回用户消息 + 文件变化)。
 import type { SessionMessageInfo } from "@opencode/client/promise"
-import type { EngineApi, EngineRawEvent, EngineEvent, EngineInternalDirectories, Part, Session } from "../../shared/engine-types"
+import type { EngineApi, EngineRawEvent, EngineEvent, EngineInternalDirectories, Part, Session, TurnPhase } from "../../shared/engine-types"
 import { answersOf, toPermissionRequest, toQuestion } from "./engine-approvals"
 import { createSessionDirectories, isListedProject, NO_INTERNAL_DIRECTORIES, recentMessages, toProject } from "./engine-client"
 import { toMcpElicitation } from "./engine-mcp-signin"
@@ -36,6 +36,8 @@ export const TURN_DIFF_EVENTS = set("session.step.ended", ...TURN_END_EVENTS)
 const PASS_THROUGH = set("pty.created", "pty.updated", "pty.exited", "pty.deleted", "vcs.branch.updated", "reference.updated", "mcp.status.changed", "mcp.resources.changed")
 const WATCH_EVENTS: Record<string, "add" | "unlink" | "change"> = { added: "add", deleted: "unlink", modified: "change" }
 const SHELL_POLL_MS = 250
+const STREAM_EVENTS = set("session.text.started", "session.text.delta", "session.reasoning.started", "session.reasoning.delta")
+const TOOL_START_EVENTS = set("session.tool.input.started", "session.tool.called")
 const shellPreview = (text: string) => (text.length <= 30_000 ? text : "...\n\n" + text.slice(-30_000))
 
 export function createProjector(api: EngineApi, emit: EngineEmit, internalDirectories: () => Promise<EngineInternalDirectories> = async () => NO_INTERNAL_DIRECTORIES) {
@@ -50,6 +52,12 @@ export function createProjector(api: EngineApi, emit: EngineEmit, internalDirect
   const staged = new Map<string, { boundary: string; doomed: Set<string>; ids: Set<string> }>()
   const queued = new Map<string, Map<string, SessionMessageInfo>>()
   const delivered = new Map<string, Set<string>>()
+  /** `#1946`:会话 → 当前回合阶段(只在回合进行中存在);阶段换了才合成一次 session.status。 */
+  const phases = new Map<string, TurnPhase>()
+  /** `#1946`:本投影器自己确认过的会话状态(进入阶段 ⇒ busy、重试 ⇒ retry、回合结束 ⇒ idle);没确认过的准入前问一次引擎。 */
+  const statuses = new Map<string, "idle" | "busy" | "retry">()
+  /** `#1946`:会话 → 正在跑的工具调用;还有一个在跑,阶段就停在 running-tool。 */
+  const tools = new Map<string, Set<string>>()
 
   const withProgress = (source: readonly SessionMessageInfo[]) =>
     progress.size === 0
@@ -161,6 +169,62 @@ export function createProjector(api: EngineApi, emit: EngineEmit, internalDirect
     }
   }
 
+  /** 由事件推下一个阶段;不改阶段 ⇒ undefined。 */
+  function nextPhase(sessionID: string, type: string, data: { id?: unknown }, previous: TurnPhase | undefined, since: number): TurnPhase | undefined {
+    if (type === "session.execution.started" || type === "session.step.started") {
+      tools.delete(sessionID)
+      return { kind: "awaiting-first-token", since }
+    }
+    if (STREAM_EVENTS.has(type)) return previous?.kind === "streaming" ? undefined : { kind: "streaming", since }
+    if (TOOL_START_EVENTS.has(type) && typeof data.id === "string") {
+      tools.set(sessionID, (tools.get(sessionID) ?? new Set()).add(data.id))
+      return previous?.kind === "running-tool" && previous.toolCallID === data.id ? undefined : { kind: "running-tool", since, toolCallID: data.id }
+    }
+    if ((type === "session.tool.success" || type === "session.tool.failed") && typeof data.id === "string") {
+      const running = tools.get(sessionID)
+      running?.delete(data.id)
+      if (previous?.kind !== "running-tool") return undefined
+      // 并发工具:还有在跑的,停在 running-tool(换成最近开始的那个,阶段起点不变);全跑完才回到等首个 token。
+      const remaining = running ? [...running].at(-1) : undefined
+      if (remaining === undefined) return { kind: "awaiting-first-token", since }
+      return previous.toolCallID === data.id ? { kind: "running-tool", since: previous.since, toolCallID: remaining } : undefined
+    }
+    return undefined
+  }
+  /** 准入只给确认空闲的会话:重试中、或引导时就在跑(这个投影器还没见过)的会话,排队不改它的状态。 */
+  async function confirmedIdle(sessionID: string) {
+    const known = statuses.get(sessionID)
+    if (known) return known === "idle"
+    const active = await api.session.active().catch((error) => void console.error("[engine] active sessions read failed", error))
+    if (!active) return false
+    const idle = !(sessionID in active)
+    statuses.set(sessionID, idle ? "idle" : "busy")
+    return idle
+  }
+  function enter(directory: string, sessionID: string, next: TurnPhase) {
+    phases.set(sessionID, next)
+    statuses.set(sessionID, "busy")
+    emit(directory, { type: "session.status", properties: { sessionID, status: { type: "busy", phase: next } } })
+  }
+  async function phase(directory: string, sessionID: string, type: string, data: { id?: unknown; item?: { type?: unknown } }, since: number) {
+    // 回合结束与重试都由既有合成状态表达;重试之后的下一个事件重新进入阶段。
+    if (TURN_END_EVENTS.has(type) || type === "session.retry.scheduled") {
+      phases.delete(sessionID)
+      tools.delete(sessionID)
+      statuses.set(sessionID, type === "session.retry.scheduled" ? "retry" : "idle")
+      return
+    }
+    // 只有用户的发送准入空闲会话:合成条目(不续跑的切计划、空闲时子任务完成)不一定开回合;忙碌会话的排队条目由停靠区呈现。
+    if (type === "session.inbox.enqueued") {
+      if (data.item?.type !== "user" || phases.has(sessionID) || !(await confirmedIdle(sessionID))) return
+      return enter(directory, sessionID, { kind: "admitted", since })
+    }
+    const previous = phases.get(sessionID)
+    const next = nextPhase(sessionID, type, data, previous, since)
+    if (!next || (next.kind === previous?.kind && next.kind !== "running-tool")) return
+    enter(directory, sessionID, next)
+  }
+
   async function sessionInfo(directory: string, sessionID: string, type: "session.created" | "session.updated") {
     const info = toSession(await api.session.get({ sessionID }))
     sessions.set(sessionID, info)
@@ -198,6 +262,7 @@ export function createProjector(api: EngineApi, emit: EngineEmit, internalDirect
     }
     if (type === "filesystem.changed") return emit(directory, { type: "file.watcher.updated", properties: { file: data.file, event: data.event } })
     if (!sessionID) return
+    await phase(directory, sessionID, type, data, frame.created ?? Date.now())
 
     if (type === "session.created") return sessionInfo(directory, sessionID, "session.created")
     if (type === "session.deleted") return emit(directory, { type, properties: { sessionID, ...(sessions.has(sessionID) ? { info: sessions.get(sessionID) } : {}) } })
@@ -243,6 +308,12 @@ export function createProjector(api: EngineApi, emit: EngineEmit, internalDirect
       if (queued.get(sessionID)?.size === 0) queued.delete(sessionID)
       emitted.delete(`message:${data.inboxID}`)
       emit(directory, { type: "message.removed", properties: { sessionID, messageID: data.inboxID } })
+      // `#1946`:准入后、开跑前撤回了最后一条排着的发送 ⇒ 不会有回合,回到空闲(不是回合结束,不发 session.idle)。
+      if (phases.get(sessionID)?.kind === "admitted" && !queued.has(sessionID)) {
+        phases.delete(sessionID)
+        statuses.set(sessionID, "idle")
+        emit(directory, { type: "session.status", properties: { sessionID, status: { type: "idle" } } })
+      }
     }
     if (type === "session.revert.cleared") staged.delete(sessionID)
     if (type === "session.revert.committed") {
@@ -253,7 +324,6 @@ export function createProjector(api: EngineApi, emit: EngineEmit, internalDirect
     if (SNAPSHOT_EVENTS.has(type) || TURN_DIFF_EVENTS.has(type)) await snapshot(directory, sessionID, TURN_DIFF_EVENTS.has(type))
     if (SESSION_INFO_EVENTS.has(type)) await sessionInfo(directory, sessionID, "session.updated")
 
-    if (type === "session.execution.started") return emit(directory, { type: "session.status", properties: { sessionID, status: { type: "busy" } } })
     if (type === "session.retry.scheduled")
       return emit(directory, { type: "session.status", properties: { sessionID, status: { type: "retry", attempt: data.attempt, ...errorData(data.error?.message ?? ""), next: data.at } } })
     if (type === "session.execution.failed") emit(directory, { type: "session.error", properties: { sessionID, error: { name: "UnknownError", data: errorData(data.error?.message ?? "") } } })

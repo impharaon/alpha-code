@@ -90,7 +90,7 @@ function loopbackServer(options: LoopbackServerOptions = {}) {
         unsubscribeCalls: [] as string[],
         modernCapabilities: [] as Array<Record<string, unknown>>,
         legacyInitCapabilities: [] as Array<Record<string, unknown>>,
-        readGate: undefined as { readonly wait: Promise<void>; readonly release: () => void } | undefined,
+        readGate: undefined as { readonly uri: string; readonly wait: Promise<void>; readonly release: () => void } | undefined,
         readStarted: undefined as { readonly wait: Promise<void>; readonly notify: () => void } | undefined,
       }
 
@@ -188,11 +188,16 @@ function loopbackServer(options: LoopbackServerOptions = {}) {
         protocol.setRequestHandler("resources/read", async (request) => {
           const uri = request.params.uri
           state.readCalls.push(uri)
-          state.readStarted?.notify()
-          if (state.readGate) await state.readGate.wait
+          // A gated read answers with the content it found when it started: only a later read can return a later value.
+          const gate = state.readGate?.uri === uri ? state.readGate : undefined
+          const startedWith = state.contents.get(uri)
+          if (gate) {
+            state.readStarted?.notify()
+            await gate.wait
+          }
           if (options.readDelayMs) await Bun.sleep(options.readDelayMs)
           if (state.failingReads.has(uri)) throw new Error(`read failed for ${uri}`)
-          const text = state.contents.get(uri) ?? ""
+          const text = (gate ? startedWith : state.contents.get(uri)) ?? ""
           return {
             contents: [{ uri, text, mimeType: "text/plain" }],
             // Include a long cache TTL to prove reopen/update refreshes bypass stale SDK caches.
@@ -630,11 +635,19 @@ describe("MCP single-resource subscriptions (AC-06 / BR-06 / R1 Optional 2)", ()
           )
           yield* settled(mcp)
 
+          // One listen stream carries every watched resource. Watching docs://b first gives the burst below an ordering
+          // fence; adding docs://a reopens the stream with both and refreshes docs://b once — let that refresh land.
+          const watchB = yield* watchOn(mcp, { server: "resources", uri: "docs://b" })
           const watchA = yield* watchOn(mcp, { server: "resources", uri: "docs://a" })
+          yield* waitUntil(() => watchB.snapshot().revision >= 1)
+          const readsOf = (uri: string) => server.state.readCalls.filter((item) => item === uri).length
+          const fenceReads = readsOf("docs://b")
+          expect(readsOf("docs://a")).toBe(0)
 
-          // Gate the first read so 4 rapid notifications arrive while it is in flight.
+          // Gate docs://a's first read so the burst arrives while it is in flight.
           let releaseGate = () => {}
           server.state.readGate = {
+            uri: "docs://a",
             wait: new Promise<void>((resolve) => {
               releaseGate = resolve
             }),
@@ -658,16 +671,19 @@ describe("MCP single-resource subscriptions (AC-06 / BR-06 / R1 Optional 2)", ()
           yield* Effect.promise(() => server.notifyResourceUpdated("docs://a"))
           server.state.contents.set("docs://a", "v-final")
           yield* Effect.promise(() => server.notifyResourceUpdated("docs://a"))
-          yield* Effect.promise(() => Bun.sleep(30))
+          // The fence: docs://b's update follows the burst on the same stream, so once its read reaches the server the
+          // client has taken all three docs://a updates while the first read is still held open.
+          yield* Effect.promise(() => server.notifyResourceUpdated("docs://b"))
+          yield* waitUntil(() => readsOf("docs://b") > fenceReads)
 
-          // Release the gate; only 1 in-flight + 1 trailing read should run.
+          // Release the gate: the held read answers v-first, so v-final can only come from the one trailing read.
           server.state.readGate = undefined
           releaseGate()
           yield* waitUntil(() => {
             const part = watchA.snapshot().content?.contents[0]
             return part?.type === "text" && part.text === "v-final"
           })
-          expect(server.state.readCalls.filter((uri) => uri === "docs://a").length).toBe(2)
+          expect(readsOf("docs://a")).toBe(2)
 
           // Refresh failure preserves previous content and does not fabricate updated events (§5.3).
           const revBeforeFail = watchA.snapshot().revision
@@ -680,6 +696,7 @@ describe("MCP single-resource subscriptions (AC-06 / BR-06 / R1 Optional 2)", ()
           expect(events.filter((e) => e.type === Mcp.ResourceChanged.type).length).toBe(eventCountBeforeFail)
 
           yield* Effect.promise(() => watchA.close())
+          yield* Effect.promise(() => watchB.close())
         }),
       ),
     )

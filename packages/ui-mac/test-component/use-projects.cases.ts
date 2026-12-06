@@ -610,13 +610,14 @@ test("REQ-236 AC3:首页斜杠命令之前落到会话的档位 —— 全部批
   for (const perm of ["allow", "ask", "readonly"] as const) {
     engine.calls.splice(0)
     // existingSessionID:跳过建会话,直接走命令分支(与「重试复用孤儿会话」同一条路径)。
-    const id = await api.startChat("/repos/alpha-code", "/review HEAD~1", [], { perm, existingSessionID: "ses_1573" })
-    expect(id).toBe("ses_1573")
+    const started = await api.startChat("/repos/alpha-code", "/review HEAD~1", [], { messageID: `msg_1573_${perm}`, perm, existingSessionID: "ses_1573" })
+    expect(started).toEqual({ sessionID: "ses_1573" })
+    const id = "ses_1573"
     expect(tierInputs.at(-1)).toMatchObject({ tier: perm, session: { generation: 1, sessionID: id } })
     // 2.x:档位先落到会话(`POST /agent`),再发命令;两条都在同一次 startChat 里、命令在后。
     const writes = engineWrites()
     const commands = writes.filter((write) => write.path === `/api/session/${id}/command`)
-    expect(commands).toEqual([{ path: `/api/session/${id}/command`, body: { name: "review", text: "HEAD~1" } }])
+    expect(commands).toEqual([{ path: `/api/session/${id}/command`, body: { name: "review", text: "HEAD~1", delivery: "queue" } }])
     const agent = writes.findIndex((write) => write.path === `/api/session/${id}/agent`)
     if (agent >= 0) expect(agent).toBeLessThan(writes.indexOf(commands[0]!))
     seen[perm] = agent >= 0 ? writes[agent]!.body.agent : "<absent>"
@@ -856,24 +857,24 @@ test("#1560 首发:显式选择的模型随首条消息与斜杠命令落到会�
   // existingSessionID:只验投递那一段(建会话不在本票范围),不触发 session.create / 侧栏刷新。
   const opts = { existingSessionID: "ses_home", model: chosen }
   engine.calls.splice(0)
+  const home = { sessionID: "ses_home" }
 
-  expect(await api.startChat("/repos/alpha-code", "你好", undefined, opts)).toBe("ses_home")
-  expect(await api.startChat("/repos/alpha-code", "/review 默认", undefined, opts)).toBe("ses_home")
-  expect(await api.startChat("/repos/alpha-code", "你好", undefined, { ...opts, explicitModel: chosen })).toBe("ses_home")
-  expect(await api.startChat("/repos/alpha-code", "/review 显式", undefined, { ...opts, explicitModel: chosen })).toBe(
-    "ses_home",
-  )
+  expect(await api.startChat("/repos/alpha-code", "你好", undefined, { ...opts, messageID: "msg_1560_a" })).toEqual(home)
+  expect(await api.startChat("/repos/alpha-code", "/review 默认", undefined, { ...opts, messageID: "msg_1560_b" })).toEqual(home)
+  expect(await api.startChat("/repos/alpha-code", "你好", undefined, { ...opts, messageID: "msg_1560_c", explicitModel: chosen })).toEqual(home)
+  expect(await api.startChat("/repos/alpha-code", "/review 显式", undefined, { ...opts, messageID: "msg_1560_d", explicitModel: chosen })).toEqual(home)
 
   // 2.x:模型先落到会话(`POST /model`),再投递。未显式时建会话用的默认模型不外溢到投递 —— 一次 `/model` 都没有;
   // 显式时首条消息与斜杠命令之前各落一次,带档位。
   const pinned = { path: "/api/session/ses_home/model", body: { model: { providerID: "deepseek-byok", id: "deepseek-v4-flash", variant: "高" } } }
+  // `#1918` / `#1932`:首发带调用方的 messageID、普通发送与命令都排队。
   expect(engineWrites()).toEqual([
-    { path: "/api/session/ses_home/prompt", body: { text: "你好" } },
-    { path: "/api/session/ses_home/command", body: { name: "review", text: "默认" } },
+    { path: "/api/session/ses_home/prompt", body: { id: "msg_1560_a", text: "你好", delivery: "queue" } },
+    { path: "/api/session/ses_home/command", body: { name: "review", text: "默认", delivery: "queue" } },
     pinned,
-    { path: "/api/session/ses_home/prompt", body: { text: "你好" } },
+    { path: "/api/session/ses_home/prompt", body: { id: "msg_1560_c", text: "你好", delivery: "queue" } },
     pinned,
-    { path: "/api/session/ses_home/command", body: { name: "review", text: "显式" } },
+    { path: "/api/session/ses_home/command", body: { name: "review", text: "显式", delivery: "queue" } },
   ])
 })
 
@@ -888,14 +889,14 @@ test("#1642 AC1 首页 startChat 返回并跳转前已有临时文字图片,纯�
   pendingSessionID = "ses_pending_home"
   const { api } = mountHook(60_000)
   await waitFor(() => expect(api.sdk()).toBeDefined())
-  expect(await api.startChat("/repos/alpha-code", "只发文字", [], { existingSessionID: pendingSessionID })).toBe(
-    pendingSessionID,
-  )
+  expect(await api.startChat("/repos/alpha-code", "只发文字", [], { messageID: "msg_1642_text", existingSessionID: pendingSessionID })).toEqual({
+    sessionID: pendingSessionID,
+  })
   const host = mountTimeline()
   await waitFor(() => expect(host.querySelector("[data-codepuppy-timeline-empty]")).not.toBeNull())
   expect(
-    await api.startChat("/repos/alpha-code", "首页图片", [pendingImage], { existingSessionID: pendingSessionID }),
-  ).toBe(pendingSessionID)
+    await api.startChat("/repos/alpha-code", "首页图片", [pendingImage], { messageID: "msg_1642_image", existingSessionID: pendingSessionID }),
+  ).toEqual({ sessionID: pendingSessionID })
   expect(host.querySelectorAll(".a-tl-user")).toHaveLength(1)
   expect(host.textContent).toContain("首页图片")
   expect(host.querySelector(".a-tl-attachments img")?.getAttribute("src")).toBe(pendingImage.url)
@@ -912,7 +913,7 @@ test("#1642 AC3 session.error 按会话撤销且只提示一次,sidecar 换代�
   const host = mountTimeline()
   mountView(() => solid.createComponent(ToastViewport, {}) as HTMLElement)
   document.querySelectorAll<HTMLButtonElement>(".a-toast-x").forEach((button) => button.click())
-  await api.startChat("/repos/alpha-code", "会失败的图片", [pendingImage], { existingSessionID: pendingSessionID })
+  await api.startChat("/repos/alpha-code", "会失败的图片", [pendingImage], { messageID: "msg_1642_fail", existingSessionID: pendingSessionID })
   // 2.x 回合失败是 execution.failed,投影器据此合成 session.error。
   const emit = (sessionID: string) => pushEvent("session.execution.failed", { sessionID, error: { message: "hook failed" } }, "/repos/alpha-code")
   emit("ses_elsewhere")
@@ -934,7 +935,7 @@ test("#1642 AC3 session.error 按会话撤销且只提示一次,sidecar 换代�
   emit(pendingSessionID)
   await tick()
   expect(document.querySelectorAll(".a-toast")).toHaveLength(0)
-  await api.startChat("/repos/alpha-code", "重启前图片", [pendingImage], { existingSessionID: pendingSessionID })
+  await api.startChat("/repos/alpha-code", "重启前图片", [pendingImage], { messageID: "msg_1642_restart", existingSessionID: pendingSessionID })
   expect(host.querySelectorAll(".a-tl-user")).toHaveLength(1)
   currentState = { status: "recovering", generation: currentState.generation + 1, reason: "boot" }
   bridgeCb!(currentState)

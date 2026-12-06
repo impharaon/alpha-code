@@ -7,7 +7,7 @@ import { setSessionNetworkTier } from "../codepuppy-ui/network-egress"
 import { createStore, produce } from "solid-js/store"
 import { createEffect, onCleanup, type Accessor } from "solid-js"
 import type { EngineEvent, ModelSelection as ModelRef, Session } from "../../shared/engine-types"
-import { createEngineClient, type EngineClient } from "../services/engine-client"
+import { createEngineClient, classifySendFailure, type EngineClient, type SendFailure } from "../services/engine-client"
 import { streamEngineEvents } from "../services/engine-events"
 import type { McpAuthenticator } from "../extensions/package-account-auth"
 import type { SidecarGenerationState } from "../../preload/types"
@@ -82,13 +82,16 @@ export interface CodePuppyProjectsApi {
    *  REQ-085(#259):`existingSessionID` 存在时跳过 `session.create`,直接对该会话重投递首条
    *  消息 —— 供调用方在"session 已建成但消息没发出去"后原地重试,不再每次重试都新建一个孤儿
    *  session。`onSessionCreated` 在**真正新建**的那一刻同步回报新 id(即使随后投递失败也会被
-   *  调用),调用方据此记下这个 id 供下一次重试传回。返回值语义不变:只有整条链——含消息投递
-   *  ——都成功时才返回 id。 */
+   *  调用),调用方据此记下这个 id 供下一次重试传回。
+   *  `#1918`(DESIGN-v033 §4.7):`messageID` 是调用方提交快照铸的 id,重试原样传回即同 id 幂等重发;整条链(含引擎确认
+   *  受理)成功才回 `{ sessionID }`,否则回 SendFailure —— 会话、工作区、档位落点没备好也算 `selection-failed`,
+   *  因为消息根本没发出去。 */
   startChat(
     worktree: string,
     text: string,
-    extraParts?: unknown[],
-    opts?: {
+    extraParts: unknown[] | undefined,
+    opts: {
+      messageID: string
       model?: ModelRef
       /** #1560:用户显式选的模型 —— 只有它随首条消息/命令发出;`model` 只用于建会话。 */
       explicitModel?: ModelRef
@@ -98,7 +101,7 @@ export interface CodePuppyProjectsApi {
       existingSessionID?: string
       onSessionCreated?: (id: string) => void
     },
-  ): Promise<string | undefined>
+  ): Promise<{ sessionID: string } | SendFailure>
   /** The live SDK v2 client (undefined until the server is ready). Exposed so alpha composer
    *  surfaces (home slash/@ menus, REQ-038) query command/agent/find with the SAME client + auth
    *  the store uses instead of instantiating a second one. */
@@ -437,8 +440,9 @@ export function useCodePuppyProjects(
   async function startChat(
     worktree: string,
     text: string,
-    extraParts?: unknown[],
-    opts?: {
+    extraParts: unknown[] | undefined,
+    opts: {
+      messageID: string
       model?: ModelRef
       /** #1560:用户显式选的模型 —— 只有它随首条消息/命令发出;`model` 只用于建会话。 */
       explicitModel?: ModelRef
@@ -448,17 +452,18 @@ export function useCodePuppyProjects(
       existingSessionID?: string
       onSessionCreated?: (id: string) => void
     },
-  ): Promise<string | undefined> {
+  ): Promise<{ sessionID: string } | SendFailure> {
     const c = client
     const submittedServer = serverInfo?.baseUrl
-    if (!c) return undefined
+    const notReady: SendFailure = { kind: "definite", error: "selection-failed" }
+    if (!c) return notReady
     try {
       let id: string
       if (opts?.existingSessionID) {
         id = opts.existingSessionID
       } else {
         // 同上:供给失败不建会话,由 CodePuppyComposer 的 `codepuppy.composer.sendFailed` toast 呈现。
-        if (!(await ensureDefaultWorkspace(worktree))) return undefined
+        if (!(await ensureDefaultWorkspace(worktree))) return notReady
         const data = await c.session.create({ directory: worktree })
         id = data.id
         // 建会话时的模型(未显式选也要让新会话落在当前选中的模型上,#1560)。
@@ -482,28 +487,32 @@ export function useCodePuppyProjects(
             const tier = opts?.perm ? tierAgent(opts.perm) : undefined
             const command = await c.session
               .command(id, { command: name, arguments: tail.join(" "), ...(tier ? { agent: tier } : {}), ...v1CommandModelFields(opts?.explicitModel) })
-              .then(() => true, () => false)
-            if (!command) return undefined
+              .then(() => undefined, classifySendFailure)
+            if (command) return command
           }
         }
         if (!ranCommand) {
           const parts = [{ type: "text", text: body }, ...(extraParts ?? [])]
           const undo = stageImageSend(id, parts, opts)
-          const prompted = await c.session
-            .promptAsync(id, { ...(opts?.agent ? { agent: opts.agent } : {}), ...v1PromptModelFields(opts?.explicitModel), parts: parts as never })
-            .then(() => true, () => false)
-          // A sidecar generation boundary can sever admission before the request resolves. Returning
-          // undefined keeps the user's draft in the home composer and surfaces its existing send
-          // failure state instead of silently navigating as though the prompt were accepted.
-          if (!prompted) {
+          const prompted = await c.session.promptAsync(id, {
+            messageID: opts.messageID,
+            delivery: "queue",
+            ...(opts?.agent ? { agent: opts.agent } : {}),
+            ...v1PromptModelFields(opts?.explicitModel),
+            parts: parts as never,
+          })
+          // A sidecar generation boundary can sever admission before the request resolves. An unconfirmed
+          // failure keeps the user's draft (and its messageID) in the home composer and surfaces its
+          // existing send failure state instead of silently navigating as though the prompt were accepted.
+          if (!prompted.admitted) {
             undo?.()
-            return undefined
+            return prompted.failure
           }
         }
       }
-      return id
+      return { sessionID: id }
     } catch {
-      return undefined
+      return notReady
     }
   }
 

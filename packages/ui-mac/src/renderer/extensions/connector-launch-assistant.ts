@@ -4,6 +4,7 @@ import type {
   LaunchIdentity,
 } from "../../../../util/src/codepuppy-connector-launch"
 import type { CodePuppyProjectsApi } from "../sidebar/use-projects"
+import { mintMessageID } from "../services/engine-client"
 
 export function connectorDiagnosticPrompt(diagnostic: ConnectorLaunchDiagnostic) {
   const { transcriptFile, ...facts } = diagnostic
@@ -24,6 +25,8 @@ export function createConnectorAssistantHandoff(input: {
   navigate: (sessionID: string) => void
 }) {
   const sessions = new Map<string, string>()
+  /** 同一次尝试的重发沿用同一 messageID(引擎幂等,#1918)。 */
+  const messages = new Map<string, string>()
   const pending = new Map<string, Promise<void>>()
   return (identity: LaunchIdentity) => {
     const key = JSON.stringify(identity)
@@ -39,13 +42,18 @@ export function createConnectorAssistantHandoff(input: {
       )
         throw Error("connector diagnostic identity mismatch")
       const prompt = connectorDiagnosticPrompt(reply.value)
-      const id = await input.startChat(await input.directory(identity), prompt.text, prompt.parts, {
+      const messageID = messages.get(key) ?? mintMessageID()
+      messages.set(key, messageID)
+      const started = await input.startChat(await input.directory(identity), prompt.text, prompt.parts, {
+        messageID,
         existingSessionID: sessions.get(key),
         onSessionCreated: (sessionID) => {
           sessions.set(key, sessionID)
         },
       })
-      if (!id) throw Error("connector diagnostic message was not sent")
+      if (!("sessionID" in started)) throw Error("connector diagnostic message was not sent")
+      const id = started.sessionID
+      messages.delete(key)
       sessions.set(key, id)
       input.navigate(id)
     })().finally(() => {

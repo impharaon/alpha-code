@@ -7,7 +7,7 @@ import {
   type StagedAttachmentMeta,
 } from "../../ui-mac/src/shared/attachment-path"
 import { attachmentReadOf } from "../../ui-mac/src/renderer/codepuppy-ui/session-timeline/timeline-attachments"
-import { createAttachmentReaderHooks, mediaAttachmentOfText, mediaInstruction, attachmentInstruction } from "./attachment-reader-hooks"
+import { createAttachmentReaderHooks, createSessionStagedAttachments, mediaAttachmentOfText, mediaInstruction, attachmentInstruction } from "./attachment-reader-hooks"
 import { mcpEffectiveName } from "./policy/identity"
 import { explainAttachmentBlock } from "./context-injection"
 
@@ -147,4 +147,25 @@ test("media metadata becomes a registered local instruction with the original pa
   await createAttachmentReaderHooks({ directory: "/different/project", mcpStatus: async () => ({ "codepuppy-video": { status: "connected" } }) }).context(event)
   expect(event.messages[0]!.content).toEqual([{ type: "text", text: instruction }])
   expect(original.content).toEqual([{ type: "text", text }])
+})
+
+// DESIGN-v033 §4.11.2 (#1960): the hook that recognises a staged attachment registers it for that session, so masking can
+// keep the read's `attachment` fact. Red if nothing is registered, if another session sees it, or if a path that only fits
+// the attachments/<uuid>/ grammar counts without having been staged (grammar is no exemption, S3).
+test("#1960 a staged attachment the context hook recognises is registered for its own session, by its real path", async () => {
+  class UserMessage {
+    role = "user"
+    content: unknown[]
+    constructor(fields: Record<string, unknown>) { this.content = fields.content as unknown[] }
+  }
+  const staged = createSessionStagedAttachments(DIR)
+  const text = `\n\nAttached file: ${STAGED_ATTACHMENT_PART_NAME}\n\n${JSON.stringify(meta())}`
+  const event = { sessionID: "ses_1", messages: [new UserMessage({ content: [{ type: "text", text }] })] }
+  await createAttachmentReaderHooks({ directory: DIR, mcpStatus: async () => connected, stage: staged.stage }).context(event)
+  const absolute = attachmentAbsolutePath(DIR, meta().path)
+  expect(staged.attachmentOf("ses_1", absolute)).toBe(meta().path)
+  expect(staged.attachmentOf("ses_1", absolute.replace("/attachments/", "//attachments/./"))).toBe(meta().path)
+  expect(staged.attachmentOf("ses_2", absolute)).toBeUndefined()
+  expect(staged.attachmentOf("ses_1", attachmentAbsolutePath(DIR, `attachments/${UUID}/别的.docx`))).toBeUndefined()
+  expect(staged.attachmentOf("ses_1", 42)).toBeUndefined()
 })

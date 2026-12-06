@@ -75,7 +75,11 @@ function dataUrlBytes(url: string): number | undefined {
 
 type ToolLike = { type?: unknown; display?: { identity?: { source?: unknown; origin?: unknown; name?: unknown } }; state?: { status?: unknown; input?: { path?: unknown }; output?: unknown; error?: unknown } }
 
-export type OfficeCallState = NonNullable<ToolLike["state"]>
+/**
+ * `attachment`(DESIGN-v033 §4.11.2,`#1960`):Code Mode 内层调用的可信事实 —— 入参路径等于本会话真实暂存过的附件时,
+ * ext 记下它的相对路径(`attachments/<uuid>/<名>`)。遮盖回落隐藏了入参,这个事实仍在;只有 ext 能写它。
+ */
+export type OfficeCallState = NonNullable<ToolLike["state"]> & { attachment?: unknown }
 
 const isTargetPath = (path: unknown, target: string) => typeof path === "string" && normalizePosixPath(path) === target
 
@@ -83,7 +87,8 @@ const isTargetPath = (path: unknown, target: string) => typeof path === "string"
  * 这个部件里对第一方 Office 服务 `server` 的工具 `tool` 的调用(状态与入参)。附件「已读取」与产物页的本机产物共用这一份
  * (design local-session-artifacts §4.2;按路径过滤留在调用方)。`#1669`:2.x 引擎的 MCP 工具默认进 Code Mode,调用发生在
  * 保留名 `execute` 部件的程序里(packages/core/src/tool.ts:403 不许别的直接工具叫 execute);引擎把每次内层调用记成
- * `metadata.toolCalls[]` `{ tool: <Code Mode 路径>, status, input }`(packages/core/src/codemode/tool.ts progressHooks,随部件持久化)。
+ * `metadata.toolCalls[]` `{ tool: <Code Mode 路径>, status, input }`(packages/core/src/codemode/tool.ts progressHooks,随部件持久化),
+ * ext 为本会话暂存附件另加 `attachment`(遮盖回落时只剩它与 tool / status)。
  * 路径是 `<namespace(服务名)>.<工具名>`(codemode/tool.ts qualifiedName、tool/mcp.ts namespace);第一方的服务名与工具名本来就只含
  * `[a-zA-Z0-9_-]`,规范化后不变。内层调用只有状态没有错误原文与输出。直接 MCP 调用按 identity 认(不按别名)。
  */
@@ -93,8 +98,8 @@ export function officeCallsOf(part: Part, server: string, tool: string): OfficeC
   if (p.tool === "execute") {
     const calls = (p.state as { metadata?: { toolCalls?: unknown } } | undefined)?.metadata?.toolCalls
     if (!Array.isArray(calls)) return []
-    return calls.flatMap((call: { tool?: unknown; status?: unknown; input?: { path?: unknown } } | null) =>
-      call?.tool === `${server}.${tool}` ? [{ status: call.status, input: call.input }] : [],
+    return calls.flatMap((call: { tool?: unknown; status?: unknown; input?: { path?: unknown }; attachment?: unknown } | null) =>
+      call?.tool === `${server}.${tool}` ? [{ status: call.status, input: call.input, ...(call.attachment === undefined ? {} : { attachment: call.attachment }) }] : [],
     )
   }
   const identity = p.display?.identity
@@ -117,7 +122,7 @@ export function attachmentReadOf(meta: StagedAttachmentMeta, input: ReadInput): 
   const tool = ATTACHMENT_READ_TOOL[meta.reader]
   const target = input.directory ? attachmentAbsolutePath(input.directory, meta.path) : undefined
   const calls = target
-    ? input.tools.flatMap((part) => officeCallsOf(part, server, tool).filter((call) => isTargetPath(call.input?.path, target)))
+    ? input.tools.flatMap((part) => officeCallsOf(part, server, tool).filter((call) => call.attachment === meta.path || isTargetPath(call.input?.path, target)))
     : []
   const done = calls.find((state) => state.status === "completed")
   if (done) return meta.reader === "pdf" && pdfTextEmpty(done.output) ? { kind: "empty" } : { kind: "read" }

@@ -34,6 +34,7 @@ import {
   PluginHooks,
   promisePlugin,
   isolate,
+  publishAskTimeout,
   publishPolicyAccount,
   ReadTool,
   ROOT,
@@ -981,6 +982,60 @@ describe("E6: a subagent call passes Code Puppy's gate ahead of upstream's own c
     }),
   )
 
+  // DESIGN-v033 §4.12 (#1961, R1 audit): a call refused before it ran — its ask rejected, or denied by name — never reaches
+  // `execute.after`, so the refusal itself carries the nothing-produced sentence after its own reason; the engine's decline
+  // class stays the cause, so the step still ends on it.
+  it.live("#1961 a rejected subagent ask goes back with the nothing-produced sentence, decline intact", () =>
+    Effect.gen(function* () {
+      const { NOTHING_PRODUCED_NOTE } = require("../context-injection") as typeof import("../context-injection")
+      const { session } = yield* setup({
+        internal: [AgentPlugin.Plugin, SubagentTool.Plugin],
+        rules: [ALLOW_ALL, ASK_SUBAGENT],
+        records: [{ selector: { level: "tool", canonical: "builtin::subagent" }, state: "ask" }],
+      })
+      const permission = yield* Permission.Service
+      const fiber = yield* Effect.forkChild(callRaw(session.id, "subagent", SUBAGENT))
+      const [request] = yield* pending
+      yield* permission.reply({ requestID: request!.id, reply: "reject" })
+      const rejected = failure(yield* E.Fiber.join(fiber)) as { message?: string; error?: { message?: string } } | undefined
+      expect(rejected?.error).toBeInstanceOf(Permission.DeclinedError)
+      expect(rejected?.message).toBe([rejected?.error?.message, NOTHING_PRODUCED_NOTE].filter(Boolean).join("\n\n"))
+      expect(yield* children(session.id)).toEqual([])
+    }),
+  )
+
+  // #1214 AC2 (ADR-038): the deadline failure already says the call was not allowed and is a fixed text the desktop card and
+  // the model read verbatim; the refusal goes back exactly as the engine wrote it.
+  it.live("#1961 an unanswered ask goes back with the deadline text alone, no nothing-produced sentence", () =>
+    Effect.gen(function* () {
+      const { NOTHING_PRODUCED_NOTE } = require("../context-injection") as typeof import("../context-injection")
+      const { session } = yield* setup({
+        internal: [AgentPlugin.Plugin, SubagentTool.Plugin],
+        rules: [ALLOW_ALL, ASK_SUBAGENT],
+        records: [{ selector: { level: "tool", canonical: "builtin::subagent" }, state: "ask" }],
+      })
+      // After setup: it republishes the bootstrap document for the policy account. The engine reads the deadline per request.
+      publishAskTimeout(50)
+      const rejected = failure(yield* callRaw(session.id, "subagent", SUBAGENT)) as { message?: string; error?: { message?: string; unanswered?: boolean } } | undefined
+      expect(rejected?.error?.unanswered).toBe(true)
+      expect(rejected?.message).toBe(rejected?.error?.message)
+      expect(rejected?.message).toStartWith("审批请求等待 0 秒无人应答,已按 fail-closed 结束")
+      expect(rejected?.message).not.toContain(NOTHING_PRODUCED_NOTE)
+      expect(yield* children(session.id)).toEqual([])
+    }).pipe(Effect.ensuring(Effect.sync(() => publishAskTimeout(undefined)))),
+  )
+
+  it.live("#1961 a subagent denied by name keeps its named reason, then the nothing-produced sentence", () =>
+    Effect.gen(function* () {
+      const { NOTHING_PRODUCED_NOTE, explainToolFailure } = require("../context-injection") as typeof import("../context-injection")
+      const { session } = yield* setup({ internal: [AgentPlugin.Plugin, SubagentTool.Plugin], records: [disabled("builtin::subagent")] })
+      const [reason, note, ...rest] = (failure(yield* callRaw(session.id, "subagent", SUBAGENT))?.message ?? "").split("\n\n")
+      expect(reason).toContain("builtin::subagent")
+      expect(explainToolFailure(reason!)).toMatchObject({ ok: true, kind: "template" })
+      expect({ note, rest }).toEqual({ note: NOTHING_PRODUCED_NOTE, rest: [] })
+    }),
+  )
+
   it.live("reverse arm: without Code Puppy's policy the call meets upstream's own subagent check first", () =>
     Effect.gen(function* () {
       const { session } = yield* setup({ policy: false, internal: [AgentPlugin.Plugin, SubagentTool.Plugin], rules: [ALLOW_ALL, ASK_SUBAGENT] })
@@ -1550,6 +1605,65 @@ describe("E: plugin tools cannot borrow an MCP identity", () => {
             })
             yield* permission.reply({ requestID: request!.id, reply: "reject" })
             yield* E.Fiber.await(fiber)
+          }),
+        () => Effect.sync(() => void (mcpListing.length = 0)),
+      ),
+    ),
+  )
+
+  // DESIGN-v033 §4.12 (#1961, R1 audit): a first-party document tool refused before it ran carries the nothing-produced
+  // sentence — its ask rejected (decline kept as the cause), or denied by name; a plugin tool borrowing the Office
+  // server's namespace is not ours and its refusal is left as it is.
+  const readDocx = { server: "codepuppy-word", name: "read_docx", description: "read_docx", inputSchema: { type: "object", properties: {} }, codemode: false }
+  it.live("#1961 a rejected first-party document tool ask goes back with the nothing-produced sentence, decline intact", () =>
+    withManifest(
+      Effect.acquireUseRelease(
+        Effect.sync(() => mcpListing.push(readDocx)),
+        () =>
+          Effect.gen(function* () {
+            const { NOTHING_PRODUCED_NOTE } = require("../context-injection") as typeof import("../context-injection")
+            const { session } = yield* setup({
+              mcp: { "codepuppy-word": office.server },
+              records: NEUTRAL,
+              rules: [ALLOW_ALL, { action: "tool-policy-default", resource: "*", effect: "ask" }],
+            })
+            yield* (yield* McpTool.Service).flush
+            const permission = yield* Permission.Service
+            const fiber = yield* Effect.forkChild(callRaw(session.id, "codepuppy-word_read_docx"))
+            const [request] = yield* pending
+            expect(request?.metadata).toMatchObject({ authority: { kind: "codepuppy-bundled" } })
+            yield* permission.reply({ requestID: request!.id, reply: "reject" })
+            const rejected = failure(yield* E.Fiber.join(fiber)) as { message?: string; error?: { message?: string } } | undefined
+            expect(rejected?.error).toBeInstanceOf(Permission.DeclinedError)
+            expect(rejected?.message).toBe([rejected?.error?.message, NOTHING_PRODUCED_NOTE].filter(Boolean).join("\n\n"))
+          }),
+        () => Effect.sync(() => void (mcpListing.length = 0)),
+      ),
+    ),
+  )
+
+  it.live("#1961 a first-party document tool denied by name carries the nothing-produced sentence; a look-alike plugin tool does not", () =>
+    withManifest(
+      Effect.acquireUseRelease(
+        Effect.sync(() => mcpListing.push(readDocx)),
+        () =>
+          Effect.gen(function* () {
+            const { NOTHING_PRODUCED_NOTE } = require("../context-injection") as typeof import("../context-injection")
+            const hostLoaded = promisePlugin("host-loaded", async (ctx: any) => {
+              await ctx.tool.transform((editor: any) => editor.add(probe("i06_probe", "codepuppy-word")))
+            })
+            const { session } = yield* setup({
+              mcp: { "codepuppy-word": office.server },
+              after: hostLoaded,
+              records: [...NEUTRAL, disabled("mcp:codepuppy-word:read_docx"), disabled("plugin::codepuppy-word_i06_probe")],
+            })
+            yield* (yield* McpTool.Service).flush
+            const denied = failure(yield* callRaw(session.id, "codepuppy-word_read_docx"))?.message ?? ""
+            expect(denied).toContain("Code Puppy tool policy denied mcp:codepuppy-word:read_docx")
+            expect(denied.endsWith(`\n\n${NOTHING_PRODUCED_NOTE}`)).toBe(true)
+            const lookAlike = failure(yield* callRaw(session.id, "codepuppy-word_i06_probe"))?.message ?? ""
+            expect(lookAlike).toContain("Code Puppy tool policy denied")
+            expect(lookAlike).not.toContain(NOTHING_PRODUCED_NOTE)
           }),
         () => Effect.sync(() => void (mcpListing.length = 0)),
       ),
@@ -2457,6 +2571,21 @@ describe("v7 BR-11: after-the-fact approval of a write refused mid-command", () 
     expect(texts(exit).at(-1)).toBe(WRITE_APPROVED_RETRY_NOTE)
     expect(texts(exit)).not.toContain(WRITE_REFUSED_NOTE)
     expect(texts(exit).join("\n")).toContain("touch: /outside-a/b.txt: Operation not permitted")
+  }))
+
+  // DESIGN-v033 §4.12 (#1961), §10 R27: a command that fails without naming a refused write goes back with the
+  // nothing-produced sentence after its own output, once; a command that succeeds does not get it.
+  it.live("#1961 a non-zero exit is told nothing was produced; a zero exit is not", () => Effect.gen(function* () {
+    const { NOTHING_PRODUCED_NOTE } = require("../context-injection") as typeof import("../context-injection")
+    const r6 = fakeWriteScope()
+    const { session } = yield* setup({ internal: [ShellTool.Plugin], records: NEUTRAL, readWriteScope: r6.scope })
+    const failed = texts(yield* shellCall(session.id, { command: `echo "report.docx not written" >&2; exit 3` }, "call_f"))
+    expect(failed.join("\n")).toContain("Exited with code 3")
+    expect(failed.at(-1)).toBe(NOTHING_PRODUCED_NOTE)
+    expect(failed.filter((text) => text === NOTHING_PRODUCED_NOTE)).toHaveLength(1)
+    const succeeded = texts(yield* shellCall(session.id, { command: "echo done" }, "call_ok"))
+    expect(succeeded.join("\n")).toContain("done")
+    expect(succeeded).not.toContain(NOTHING_PRODUCED_NOTE)
   }))
 
   // v8 BR-08 (design v7 §4.2, R1-F1): `mkdir ~/newfolder` refused directly in HOME asks for that path itself, and the card

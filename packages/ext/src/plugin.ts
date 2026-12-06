@@ -279,6 +279,8 @@ export const CodePuppyExt: Plugin.Plugin = {
         mcpStatus: async () =>
           Object.fromEntries((await context.mcp.list()).data.map((server) => [server.name, { status: server.status.status }])),
         error,
+        // DESIGN-v033 §4.11.2 (#1960): the attachments it recognises become this session's staged set, which masking trusts.
+        stage: policy.stagedAttachments.stage,
       })
 
       // `#1669` R17:从 @ 菜单点名的助手 ⇒ 用户消息后面追加派发指令(0.1.26 的 synthetic 那一句);点名从会话存下的消息现读。
@@ -468,6 +470,18 @@ export const CodePuppyExt: Plugin.Plugin = {
       }
 
       await context.mcp.transform(async (editor) => {
+        // DESIGN-v033 §4.9.3 (#1963): which servers this transform redefined, how long it took and which IPC it awaited.
+        // Names and milliseconds only — definitions are compared in memory and never logged.
+        const started = performance.now()
+        const awaitedIpc = new Set<"python-environment" | "native-sources">()
+        const definitions = () => {
+          try {
+            return new Map(Array.from(editor.list(), ([name, config]) => [name, JSON.stringify(config)] as const))
+          } catch {
+            return undefined
+          }
+        }
+        const before = definitions()
         try {
           const projectMcp = new Set(applyProjectMcp(editor, extConfig().mcp, error))
           // I-11(design v9 §4.4「收口」):受管全局 MCP 开不开只看允许集,排在所有配置文档之后。读不到 ⇒ 非云、非项目 MCP 全停。
@@ -497,7 +511,9 @@ export const CodePuppyExt: Plugin.Plugin = {
             const resources = dirname(dirname(bootstrap.paths.officeMcpManifest))
             if (!checkCodePuppyOfficeMcpSafety(name, config as unknown as Record<string, unknown>, context.location.directory, resources, previous).ok) continue
             try {
-              const environment = await documentHost().pythonEnvironment(context.location)
+              const host = documentHost()
+              awaitedIpc.add("python-environment")
+              const environment = await host.pythonEnvironment(context.location)
               editor.update(name, (entry) => { if (entry.type === "local") entry.environment = { ...entry.environment, ...environment } })
             } catch (cause) {
               error(`[@codepuppy/ext] document Python environment unavailable: ${describe(cause)}`)
@@ -505,6 +521,10 @@ export const CodePuppyExt: Plugin.Plugin = {
           }
         } catch (cause) {
           error(`[@codepuppy/ext] project MCP merge failed: ${describe(cause)}`)
+        } finally {
+          const after = definitions()
+          const servers = before && after ? [...new Set([...before.keys(), ...after.keys()])].filter((name) => before.get(name) !== after.get(name)).toSorted() : []
+          log(`[@codepuppy/ext] mcp.transform ${JSON.stringify({ servers, durationMs: Math.round(performance.now() - started), awaitedIpc: [...awaitedIpc] })}`)
         }
       })
       await context.agent.transform((editor) => {

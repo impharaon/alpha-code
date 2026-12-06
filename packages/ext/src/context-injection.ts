@@ -613,6 +613,7 @@ function toolFailureFragments(): (TemplateFragment | TextFragment | WrapperFragm
     ...Object.entries(WEB_SEARCH_OFF_TEMPLATES).map(([id, template]) => defineTemplate({ id, sink: "tool-failure", template, maxBytes: CAP_DESCRIPTION })),
     defineText({ id: WRITE_REFUSED_ID, sink: "tool-failure", text: WRITE_REFUSED_NOTE, maxBytes: CAP_DESCRIPTION }),
     defineText({ id: WRITE_APPROVED_RETRY_ID, sink: "tool-failure", text: WRITE_APPROVED_RETRY_NOTE, maxBytes: CAP_DESCRIPTION }),
+    defineText({ id: NOTHING_PRODUCED_ID, sink: "tool-failure", text: NOTHING_PRODUCED_NOTE, maxBytes: CAP_DESCRIPTION }),
     ...(Object.entries(POLICY_DENY_DETAIL) as [PolicyDenyReason, string | undefined][]).map(([reason, detail]) =>
       defineTemplate({
         id: policyDenyId(reason),
@@ -646,6 +647,15 @@ export const WRITE_REFUSED_NOTE =
 export const WRITE_APPROVED_RETRY_ID = "sandbox.write-approved-retry"
 export const WRITE_APPROVED_RETRY_NOTE =
   "The user approved writing to the location this command was refused at; it is writable now. Re-run only the part of the command that failed - the parts before it already ran once."
+
+/**
+ * DESIGN-v033-core-reliability §4.12 (#1961): a write, document, shell or subagent call that did not finish. The file it
+ * was meant to create or change does not exist, so it must not reach the reply as a result. The EPERM sentence above takes
+ * priority; the two never stack (policy/display.ts `attachFailureGrounding`).
+ */
+export const NOTHING_PRODUCED_ID = "tool-failure.nothing-produced"
+export const NOTHING_PRODUCED_NOTE =
+  "This call did not complete. Any file it was meant to create or change cannot be treated as produced: do not present it as a result and do not name or link it as one; tell the user it was not generated."
 
 export const AGENT_MENTION_ID = "agent-mention.delegate"
 export const AGENT_MENTION_TEMPLATE = "Use the above message and context to generate a prompt and call the subagent tool with agent: {name}"
@@ -769,6 +779,15 @@ export function explainAttachmentBlock(value: string): Explanation {
 /** 工具失败咽喉的判官(`#1704`):交回模型的失败消息 / 拒绝句,同 explainVisionBlock 的三种解释,只认 sink=tool-failure。 */
 export function explainToolFailure(value: string): Explanation {
   return explainBlock(value, "tool-failure")
+}
+
+/**
+ * A sentence the policy may keep when masking hides a call (DESIGN-v033 §4.12, S6): only a registered static
+ * tool-failure text, word for word — a template or wrapper instance carries dynamic content and is not one.
+ */
+export function isStaticToolFailureText(value: string): boolean {
+  const explained = explainToolFailure(value)
+  return explained.ok && explained.kind === "text"
 }
 
 function explainBlock(value: string, sink: "vision-block" | "attachment-block" | "tool-failure"): Explanation {

@@ -1,5 +1,5 @@
 import { UNSANDBOXED_AGENT } from "../../../ui-mac/src/shared/permission-tier"
-import { PACKAGE_TOOL_DEPENDENCY_ID, renderWrapper } from "../context-injection"
+import { NOTHING_PRODUCED_NOTE, PACKAGE_TOOL_DEPENDENCY_ID, renderWrapper } from "../context-injection"
 import { canonicalJsonDigest } from "./store"
 import { subjectBindingDigest } from "./resolver"
 import { packageToolRule, packageToolCall } from "./identity"
@@ -29,7 +29,7 @@ import os from "node:os"
 import path from "node:path"
 import type { Plugin } from "@opencode/plugin"
 import { createCatalog } from "./catalog"
-import { attachDirectoryDisplay, attachUnattendedDenial, attachNetFailure, attachTerminal, attachWriteDenied, displaySnapshot, refusedWriteNote, refusedWritePaths, wrapForDisplay } from "./display"
+import { attachDirectoryDisplay, attachFailureGrounding, attachUnattendedDenial, attachNetFailure, attachTerminal, displaySnapshot, groundRefusal, refusedWriteNote, refusedWritePaths, wrapForDisplay } from "./display"
 import { PACKAGE_INVOCATION_ALLOW, PACKAGE_HOOK_DECISION, packageCallAllows, confirm, decide, effectiveFor, gateWithoutToolCall, holdAsk, holdUnattendedDeny, isInstallAsk, deepFreeze, pin, type GateCall, type GateDecision, type GateDeps } from "./gate"
 import {
   codeModeFacts,
@@ -50,6 +50,7 @@ import type { HubBridge, HubInstallSubject } from "../hub-bridge"
 import { denyHubMutationForAutomation, hubInstallAsk } from "../hub-tools"
 import { createExternalDirectoryRead } from "../external-directory-rule"
 import { createSecretMask } from "../secret-mask"
+import { createSessionStagedAttachments } from "../attachment-reader-hooks"
 import { credentialLayout } from "../../../ui-mac/src/main/codepuppy-secret-files"
 import type { ProtectedFiles } from "../../../schema/src/codepuppy-protected-files"
 
@@ -64,6 +65,11 @@ export interface PolicyRegistration {
   readonly dispose: () => void
   readonly videoToolFacts: () => Promise<(tool: RegisteredTool) => ToolFacts>
   readonly factsFor: (name: string) => Promise<ToolFacts | undefined>
+  /**
+   * DESIGN-v033 §4.11.2 (#1960): the attachments each session staged, registered by the attachment reader's context hook;
+   * masking keeps an inner read's `attachment` fact only for one of these.
+   */
+  readonly stagedAttachments: ReturnType<typeof createSessionStagedAttachments>
   /** Last statement of the extension's `setup`: registers the parts that must see every earlier registration. */
   readonly seal: () => Promise<void>
   /**
@@ -106,6 +112,8 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
   const home = os.homedir()
   // `#1698`:随包清单与 Office 清单的路径、云 MCP 定义、账户分区来自 sidecar 发布的启动文档(冻结,一代不变)
   const bootstrap = codepuppyBootstrap()
+  const stagedAttachments = createSessionStagedAttachments(context.location.directory)
+  // Design §4.11.2: a hidden call keeps the policy's snapshot (`displays`, below) and this Location's staged attachments.
   const secrets = createSecretMask({
     platform: process.platform === "win32" ? "win32" : "darwin",
     project: String(context.location.project.id) === "global" ? context.location.directory : context.location.project.directory,
@@ -115,7 +123,10 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
     localAppData: process.platform === "win32" ? env.LOCALAPPDATA ?? path.join(home, "AppData", "Local") : path.join(home, "Library"),
     // Node supplies strings; Schema reads only its published path-variable keys.
     pathVariables: env as ProtectedFiles.ProtectedRoots["pathVariables"],
-  }, credentialLayout({ userDataPath: bootstrap.paths.userData }).fence)
+  }, credentialLayout({ userDataPath: bootstrap.paths.userData }).fence, undefined, {
+    displayOf: (call) => displays.get(call.id),
+    attachmentOf: stagedAttachments.attachmentOf,
+  })
   const store = createToolPolicyStore({
     baseDir: defaultPolicyBaseDir(dataRoot(env)),
     // `#1698` G2:账户分区来自启动文档(main 按当刻登录态算的哈希),缺席 = anonymous
@@ -395,10 +406,22 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
     }
   })
 
+  // Design §4.12 (R1 audit): a call refused in execute.before never reaches execute.after, so its refusal carries the
+  // grounding sentence itself; a Code Mode inner call hands it to the outer call's masking fallback too.
+  const refused = async (event: { tool: string; sessionID: string; messageID: string; id: string }, error: unknown) => {
+    const grounded = groundRefusal(error, await factsFor(event.tool).catch(() => undefined))
+    if (grounded !== error) secrets.ground(event, event.tool, [NOTHING_PRODUCED_NOTE])
+    return grounded
+  }
+
   // Head of the execute.before chain: a denied call reaches no other hook and no side effect.
   await context.tool.hook("execute.before", async (event) => {
-    denyHubMutationForAutomation(event.agent, event.tool)
-    await decide(deps, event)
+    try {
+      denyHubMutationForAutomation(event.agent, event.tool)
+      await decide(deps, event)
+    } catch (error) {
+      throw await refused(event, error)
+    }
   })
 
   // Prompts wait for plugin activation (packages/core/src/session/prompt.ts), so the tail rules registered here land
@@ -549,6 +572,7 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
     },
 
     factsFor,
+    stagedAttachments,
     askInstall: async (call) => {
       const key = toolCallKey(call)
       const prepared = installAsks.get(key)
@@ -598,7 +622,7 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
           packageHooks.delete(toolCallKey(event))
           calls.delete(toolCallKey(event))
           installAsks.delete(toolCallKey(event))
-          throw error
+          throw await refused(event, error)
         }
       })
 
@@ -635,12 +659,15 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
             codeModeDenials.delete(event.id)
           }
           if (!networkNotice) attachNetFailure(event as never)
-          attachWriteDenied(event as never, approvedRefusedWrites.delete(toolCallKey(event)))
+          const facts = await factsFor(event.tool)
+          // Design §4.12: one grounding sentence for a call that did not finish; the masking fallback keeps it (S6).
+          const grounding = attachFailureGrounding(event as never, approvedRefusedWrites.delete(toolCallKey(event)), facts)
+          const notes = grounding === undefined ? [] : [grounding]
           attachDirectoryDisplay(event as never)
           attachTerminal(event as never, displays.get(event.id))
           if (event.status === "completed" && event.tool === "read" && externalRead.file(event)) event.result = await secrets.read({ call: event, file: externalRead.file(event)!, result: event.result })
-          if (event.status === "completed") event.result = await secrets.result({ call: event, tool: event.tool, facts: await factsFor(event.tool), result: event.result })
-          else event.error = await secrets.error({ call: event, tool: event.tool, error: event.error })
+          if (event.status === "completed") event.result = await secrets.result({ call: event, tool: event.tool, facts, result: event.result, notes })
+          else event.error = await secrets.error({ call: event, tool: event.tool, error: event.error, notes })
           displays.delete(event.id)
           installAsks.delete(toolCallKey(event))
         } finally { externalRead.end(event) }

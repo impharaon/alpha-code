@@ -30,7 +30,7 @@ import type { ModelInfo as ModelV2Info } from "../shared/engine-types"
 import { assertEngineSandboxed, engineSandbox } from "../../test-component/engine-sandbox"
 import { codepuppyEngine, type Running } from "../../test-component/codepuppy-engine"
 import { v4Snapshot } from "../../test-component/effective-catalog.fixture"
-import { createEngineClient } from "../renderer/services/engine-client"
+import { createEngineClient, mintMessageID } from "../renderer/services/engine-client"
 import { buildModelPickerRows, type ModelPickerRow } from "../renderer/codepuppy-ui/model-picker-core"
 import { buildPromptRequest, DEFAULT_PERM, v1PromptModelFields } from "../renderer/codepuppy-ui/composer-state"
 import { createModelContract } from "../renderer/codepuppy-ui/model-contract"
@@ -185,8 +185,8 @@ async function machine(name: string, mutate?: (models: (providerID: string, id: 
     const marker = `[cp-badge:${++sends}]`
     const sessionID = (await client.session.create({ directory: host.projectDirectory })).id
     const request = buildPromptRequest({ text: `hi ${marker}`, model: row.model, effort: variant ?? null, perm: DEFAULT_PERM, agent: null })
-    const accepted = await client.session.promptAsync(sessionID, { parts: request.parts as PromptPartInput[], ...(request.agent ? { agent: request.agent } : {}), ...v1PromptModelFields(request.model) }).then(
-      () => 204,
+    const accepted = await client.session.promptAsync(sessionID, { messageID: mintMessageID(), delivery: "queue", parts: request.parts as PromptPartInput[], ...(request.agent ? { agent: request.agent } : {}), ...v1PromptModelFields(request.model) }).then(
+      (sent) => (sent.admitted ? 204 : 500),
       () => 500,
     )
     await engine.send("POST", `/api/experimental/session/${sessionID}/wait`)

@@ -19,15 +19,15 @@ export function ConnectorAssistantHost(props: {
       if (!serverKey) throw Error("connector assistant server unavailable")
       if (options?.existingSessionID && servers.get(options.existingSessionID) !== serverKey)
         throw Error("connector assistant server changed")
-      const id = await props.projects.startChat(directory, text, parts, {
+      const started = await props.projects.startChat(directory, text, parts, {
         ...options,
         onSessionCreated: (sessionID) => {
           servers.set(sessionID, serverKey)
           options?.onSessionCreated?.(sessionID)
         },
       })
-      if (id) servers.set(id, serverKey)
-      return id
+      if ("sessionID" in started) servers.set(started.sessionID, serverKey)
+      return started
     },
     directory: async (identity) => {
       if (props.projects.store.projects.some((project) => project.directories.includes(identity.directory)))

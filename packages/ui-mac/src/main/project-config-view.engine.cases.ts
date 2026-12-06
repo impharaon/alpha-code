@@ -16,7 +16,7 @@ import { buildProjectConfigViewRequest, createProjectConfigViewRequester } from 
 import { projectExecutableRows } from "./codepuppy-ext-trust"
 import { engineProjectTrust } from "./engine-project-trust"
 const trustReads = new Map<string, number>()
-import { createEngineClient } from "../renderer/services/engine-client"
+import { createEngineClient, mintMessageID } from "../renderer/services/engine-client"
 import { WITHHELD_KINDS, type NativeFileState } from "@opencode/schema/codepuppy-project-config"
 import { codepuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import { testNativeMain } from "../../test-component/codepuppy-engine"
@@ -256,7 +256,7 @@ test("审查10:桌面适配器未选 agent 创建会话时,不选项目名字最
   const created = await client.session.create({ directory })
   expect(created.id).toBeDefined()
   // 新建时 agent 尚未固定;界面首轮同样不传 agent,在执行后观察选择。
-  await client.session.promptAsync(created.id, { parts: [{ type: "text", text: "hello" }], model: { providerID: "codepuppy", modelID: "m" } })
+  await client.session.promptAsync(created.id, { messageID: mintMessageID(), delivery: "queue", parts: [{ type: "text", text: "hello" }], model: { providerID: "codepuppy", modelID: "m" } })
   const idle = await engine.fetch(new Request(`http://codepuppy-sidecar.invalid/api/experimental/session/${created.id}/wait`, { method: "POST", headers: { "x-opencode-directory": encodeURIComponent(directory) } }))
   expect(idle.ok).toBe(true)
   const response = await engine.fetch(new Request(`http://codepuppy-sidecar.invalid/api/session/${created.id}/message?order=asc&limit=200`, { headers: { "x-opencode-directory": encodeURIComponent(directory) } }))

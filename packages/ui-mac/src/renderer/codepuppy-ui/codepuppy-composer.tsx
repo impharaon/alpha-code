@@ -54,6 +54,7 @@ import { Tooltip } from "./Tooltip"
 import { pushToast } from "./Toast"
 import { stageImageSend } from "./pending-image-sends"
 import type { CodePuppyProjectsApi } from "../sidebar/use-projects"
+import { promptSubmission, type PromptSubmission } from "../services/engine-client"
 import type { AuthState } from "../../preload/types"
 import {
   adoptComposerAgentScope,
@@ -908,11 +909,14 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
   // REQ-085(#259):home 模式下,`startChat` 可能"session 建成但首条消息没投递成功"——原地
   // 重试如果无脑重跑 `startChat`,会在同一份失败草稿上再建一个新 session,留下一具打不开的
   // 空壳(AC3 明令禁止"重试产生重复 Session")。这里记下上一次已建成但未投递成功的
-  // {directory, sessionID};下次提交若目录未变就把它传回 `startChat` 复用,只重投递消息、
-  // 不重建 session。目录变了(用户显式换了工作区,或换代/登出把整条链拉到不同 generation)
-  // 视为放弃那个孤儿——不同目录/generation 下这个 id 不一定还能用,盲目复用会把"投递失败"
-  // 换成"session not found"这种更难恢复的错误,不如老实重新建一个。
-  let homePendingSession: { directory: string; sessionID: string } | undefined
+  // {serverKey, directory, sessionID};下次提交若服务器与目录都没变就把它传回 `startChat` 复用,
+  // 只重投递消息(同一 messageID,引擎幂等 + 只读对账)、不重建 session。同一服务器换血(sidecar 重启)
+  // 不放弃它:会话还在库里,忘掉它重试就会多建一个空壳、换一个 messageID。换了服务器或目录视为放弃;
+  // 引擎回 session-not-found(会话真的没了)也放弃,下一次老实重建。
+  let homePendingSession: { serverKey: string | undefined; directory: string; sessionID: string } | undefined
+  // `#1918`(DESIGN-v033 §4.7):上一次未确认受理的提交快照。内容与落点不变再按发送 = 同一 messageID(引擎幂等);
+  // 一改即作废重铸。只在引擎确认受理之后清掉。
+  let pendingSubmission: PromptSubmission | undefined
   // REQ-125 C558:卸载时把当前草稿交回宿主(seam dock 按身份暂存),避免门翻转卸载丢草稿。
   // 仅当发送在途**且文本仍等于已提交快照**(未编辑,正在交付)才跳过——否则切走再翻回会「复活」
   // 已发送文本、用户再发 = 重复发送。textarea 在途仍可编辑:改成不同内容即新草稿,照常捕获(不丢)。
@@ -1921,31 +1925,42 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
       await whenSettled(submittedServerKey, dir)
       if (interrupted()) return
       if (props.mode === "home") {
-        // REQ-085(#259):目录不变才复用上一次的孤儿 session——换目录等于放弃它,老实重建。
+        // REQ-085(#259):服务器与目录都不变才复用上一次的孤儿 session——换了任一个等于放弃它,老实重建。
         const reuseSessionID =
-          homePendingSession && homePendingSession.directory === dir ? homePendingSession.sessionID : undefined
-        const id = await props.projects.startChat(dir, body, req.parts.slice(1), {
+          homePendingSession && homePendingSession.serverKey === submittedServerKey && homePendingSession.directory === dir
+            ? homePendingSession.sessionID
+            : undefined
+        const submission = (pendingSubmission = promptSubmission(pendingSubmission, {
+          directory: dir,
+          sessionID: reuseSessionID,
+          snapshot: { text: body, parts: req.parts, agent: req.agent, ...v1PromptModelFields(submittedExplicitModel) },
+        }))
+        const started = await props.projects.startChat(dir, body, req.parts.slice(1), {
+          messageID: submission.messageID,
           model: req.model,
           explicitModel: submittedExplicitModel,
           agent: req.agent,
           perm: submittedPerm,
           existingSessionID: reuseSessionID,
           onSessionCreated: (createdId) => {
-            homePendingSession = { directory: dir, sessionID: createdId }
+            homePendingSession = { serverKey: submittedServerKey, directory: dir, sessionID: createdId }
+            // 建好会话后回填:下次在同一会话上重发仍是同一份提交、同一 messageID。
+            if (pendingSubmission === submission) pendingSubmission = { ...submission, sessionID: createdId }
           },
         })
-        if (interrupted()) {
-          // 换代/登出打断了在途请求:后续重试极可能落在不同的 generation 上,这个 id 未必
-          // 还能用——盲目复用会把"投递失败"换成"session not found",不如老实重建。
-          homePendingSession = undefined
+        if (!("sessionID" in started)) {
+          // 未确认受理:草稿与 messageID 都留着,用户再按发送即同 id 幂等重发(不自动重发)。换血打断时同样保留
+          // 原会话与提交身份 —— 重试回到原会话只读对账。只有会话真的没了才放弃它。
+          if (started.kind === "definite" && started.error === "session-not-found") homePendingSession = undefined
+          // 换血打断的那一次已由恢复提示说明,不再叠一条发送失败。
+          if (!interrupted()) pushToast({ kind: "error", title: t("codepuppy.composer.sendFailed") })
           return
         }
-        if (!id) {
-          pushToast({ kind: "error", title: t("codepuppy.composer.sendFailed") })
-          return
-        }
+        // 引擎已确认受理:这是事实,换血不撤回它 —— 照常清草稿、进入会话,否则用户再按一次就是重复发送。
+        const id = started.sessionID
         // 整条链(含消息投递)成功落定:不再是待重试的孤儿,清掉记账。
         homePendingSession = undefined
+        pendingSubmission = undefined
         // #570:这条消息用的档位就是新会话的开局档位 —— 不交给它,跳进会话页的瞬间 chip 熄灭、
         // 第二条消息掉回默认档,而用户明明在首页把计划模式开着发出了第一条。
         // #884:只读档同理 —— 第一条**已经**是以只读发出去的(req.agent = codepuppy-readonly),
@@ -2029,16 +2044,29 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
       // 因此 v2 的档位协议(switchAgent 落会话档 + 权威实时读 + CAS 回滚 + 本地推送账本)
       // 随 v2 发送一起退役 —— 留着它只会在每次发送前多两次网络往返,并把「读不到会话档」
       // 变成一个新的发送拦截点。
+      //
+      // `#1932`(§4.7):普通发送恒为 queue —— 忙时排在上一回合的终稿之后,空闲时引擎在空闲边界立即取走;
+      // steer 只来自停靠区的「立即插入」。`#1918`:草稿只在引擎确认受理(含歧义失败后的只读对账确认)之后清除。
+      const submission = (pendingSubmission = promptSubmission(pendingSubmission, {
+        directory: dir,
+        sessionID: sid,
+        snapshot: { text: body, parts: req.parts, agent: req.agent, ...v1PromptModelFields(submittedExplicitModel) },
+      }))
       const undo = stageImageSend(sid, req.parts, { agent: req.agent, model: req.model })
-      const failed = await c.session
-        .promptAsync(sid, { parts: req.parts as never, ...(req.agent ? { agent: req.agent } : {}), ...v1PromptModelFields(submittedExplicitModel) })
-        .then(() => false, () => true)
-      if (failed) {
+      const sent = await c.session.promptAsync(sid, {
+        messageID: submission.messageID,
+        delivery: "queue",
+        parts: req.parts as never,
+        ...(req.agent ? { agent: req.agent } : {}),
+        ...v1PromptModelFields(submittedExplicitModel),
+      })
+      if (!sent.admitted) {
         undo?.()
         if (!interrupted()) pushToast({ kind: "error", title: t("codepuppy.composer.sendFailed") })
         return
       }
-      if (interrupted()) return
+      // 引擎已确认受理:换血打断也照常清草稿(受理是事实;留着草稿,再按一次就是重复发送)。
+      pendingSubmission = undefined
       setText("")
       setMentions([])
       setAttachments([])

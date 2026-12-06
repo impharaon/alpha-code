@@ -5,6 +5,15 @@ import path from "node:path"
 import { ProtectedFiles } from "../../schema/src/codepuppy-protected-files"
 import { codepuppyCredentialValues } from "../../util/src/codepuppy-credentials"
 import { credentialValues, documentValues, registeredCredentialUnits, secretScalar } from "./secret-values"
+import {
+  reportSecretMaskDiagnostic,
+  secretMaskDiagnostic,
+  secretMaskFailure,
+  tagSecretFailure,
+  unreadableCode,
+  type SecretMaskDiagnose,
+  type UnreadableCode,
+} from "./secret-diagnostics"
 
 export function sourceVersion(value: Pick<BigIntStats, "dev" | "ino" | "size" | "mtimeNs" | "ctimeNs">) {
   return [value.dev, value.ino, value.size, value.mtimeNs, value.ctimeNs].join(":")
@@ -34,7 +43,11 @@ type EntryPlan = { readonly candidate: string; readonly descend: boolean; readon
 /** The app's own credential stores, the list the fence plans into C1 (ui-mac codepuppy-secret-files.ts credentialLayout().fence). */
 export type CredentialStorePaths = readonly { readonly path: string; readonly kind: "dir" | "file" }[]
 
-export function createSecretFiles(roots: ProtectedFiles.ProtectedRoots, credentialStores: CredentialStorePaths = []) {
+export function createSecretFiles(
+  roots: ProtectedFiles.ProtectedRoots,
+  credentialStores: CredentialStorePaths = [],
+  diagnose: SecretMaskDiagnose = reportSecretMaskDiagnostic,
+) {
   // Literal comparison on case-insensitive volumes (darwin and win32 defaults): fold so a case variant still matches.
   const fold = (file: string) => path.resolve(file).toLowerCase()
   const stores = credentialStores.map((store) => ({ kind: store.kind, path: fold(store.path) }))
@@ -87,11 +100,39 @@ export function createSecretFiles(roots: ProtectedFiles.ProtectedRoots, credenti
     } else remember(values)
     files.set(key, version)
   }
+  // DESIGN-v033 §4.10: a protected file that no process can read is recorded once per path, phase and error class, and
+  // again only after it was readable in between — a refresh runs on every tool event, a log line per refresh would not.
+  const unavailable = new Map<string, UnreadableCode>()
+  const unreadable = (file: ProtectedFiles.ProtectedFile, phase: "scan" | "refresh") => (code: UnreadableCode) => {
+    const key = `${phase}\0${file.path}`
+    if (unavailable.get(key) === code) return
+    unavailable.set(key, code)
+    diagnose(secretMaskDiagnostic({ phase, outcome: "file-unavailable", cause: { code }, sourceKind: file.profile }))
+  }
+  const readable = (file: ProtectedFiles.ProtectedFile, phase: "scan" | "refresh") => void unavailable.delete(`${phase}\0${file.path}`)
+  // Missing or unreadable sources are retried; other failures propagate, named for this file's classification, to the
+  // call's hidden result.
+  const collect = async (file: ProtectedFiles.ProtectedFile, info: BigIntStats) => {
+    try {
+      await capture(file, info)
+      readable(file, "refresh")
+    } catch (cause) {
+      const code = unreadableCode(cause)
+      if (!code) throw tagSecretFailure(cause, undefined, file.profile)
+      unreadable(file, "refresh")(code)
+    }
+  }
   let registered: readonly string[] | undefined
   const scan = async () => {
     // Spec v7 BR-03: the values the app registered, from the engine process's credential table (design v3.6 §4.3.2). A table
     // this bundle cannot parse rejects the refresh, so that output is hidden (BR-07).
-    const table = codepuppyCredentialValues()
+    const table = (() => {
+      try {
+        return codepuppyCredentialValues()
+      } catch (cause) {
+        throw tagSecretFailure(cause, "PARSE", "unknown")
+      }
+    })()
     if (table !== registered) {
       remember(table.flatMap(registeredCredentialUnits))
       registered = table
@@ -152,13 +193,11 @@ export function createSecretFiles(roots: ProtectedFiles.ProtectedRoots, credenti
             if (!item.link) item.resolved = matches
           }
           if (!matches.some((file) => file !== undefined)) continue
-          const info = await available(() => stat(candidate, { bigint: true }))
+          const matched = matches.find((file) => file !== undefined)!
+          const info = await available(() => stat(candidate, { bigint: true }), unreadable(matched, "scan"))
           if (!info?.isFile()) continue
-          for (const file of matches)
-            if (file) {
-              // Missing/unreadable sources are retried; other failures propagate to this call's hidden result.
-              await available(() => capture(file, info))
-            }
+          readable(matched, "scan")
+          for (const file of matches) if (file) await collect(file, info)
         }
       }
       await walk(source.root)
@@ -167,9 +206,11 @@ export function createSecretFiles(roots: ProtectedFiles.ProtectedRoots, credenti
     for (const file of tracked.values()) {
       if (disposed) return
       // SPEC5-04 holds for registered files too: a link is read only while its literal target stays inside a source.
-      if ((await literalTarget(file.path, inside)) === undefined) continue
-      const info = await available(() => stat(file.path, { bigint: true }))
-      if (info?.isFile()) await available(() => capture(file, info))
+      if ((await literalTarget(file.path, inside, unreadable(file, "scan"))) === undefined) continue
+      const info = await available(() => stat(file.path, { bigint: true }), unreadable(file, "scan"))
+      if (!info) continue
+      readable(file, "scan")
+      if (info.isFile()) await collect(file, info)
     }
   }
   const directoryEntries = async (directory: string, identity: BigIntStats) => {
@@ -205,13 +246,16 @@ export function createSecretFiles(roots: ProtectedFiles.ProtectedRoots, credenti
       const readable = (file: string) => !reachesStore(file) && (withinSources(sources, file) || ProtectedFiles.match({ path: file, roots }) !== undefined)
       if (disposed || !readable(candidate)) return
       // A word that cannot be read as a link (ENOTDIR, ENAMETOOLONG) names no link; the command itself must still run.
-      const target = await literalTarget(candidate, readable).catch(() => undefined)
+      const target = await literalTarget(candidate, readable).catch((cause) => {
+        diagnose(secretMaskDiagnostic({ phase: "scan", outcome: "file-unavailable", cause, sourceKind: "unknown" }))
+        return undefined
+      })
       const file = target === undefined || target === candidate ? undefined : ProtectedFiles.match({ path: target, roots })
       if (file && !disposed) tracked.set(file.path, file)
     },
     values: () => snapshot,
     refresh: async () => {
-      if (disposed) throw new Error("Secret files released")
+      if (disposed) throw secretMaskFailure("LOCATION_RELEASED", "Secret files released")
       const generation = ++requested
       while (completed < generation) {
         if (!pending) {
@@ -220,7 +264,7 @@ export function createSecretFiles(roots: ProtectedFiles.ProtectedRoots, credenti
         }
         await pending
       }
-      if (disposed) throw new Error("Secret files released")
+      if (disposed) throw secretMaskFailure("LOCATION_RELEASED", "Secret files released")
     },
     dispose: () => {
       disposed = true
@@ -240,7 +284,11 @@ export function createSecretFiles(roots: ProtectedFiles.ProtectedRoots, credenti
  * A link's target worked out literally, hop by hop with readlink: each hop reads only the link itself, never what it points
  * to. Undefined once a hop leaves every source, dangles or loops; otherwise the first path that is not a link.
  */
-async function literalTarget(link: string, inside: (file: string) => boolean): Promise<string | undefined> {
+async function literalTarget(
+  link: string,
+  inside: (file: string) => boolean,
+  onUnavailable?: (code: UnreadableCode) => void,
+): Promise<string | undefined> {
   const seen = new Set<string>()
   let current = link
   while (!seen.has(current)) {
@@ -249,10 +297,12 @@ async function literalTarget(link: string, inside: (file: string) => boolean): P
     try {
       next = await readlink(current)
     } catch (cause) {
-      const code = String((cause as NodeJS.ErrnoException | undefined)?.code)
-      if (code === "EINVAL") return current
-      if (["ENOENT", "EACCES", "EPERM"].includes(code)) return
-      throw cause
+      if ((cause as NodeJS.ErrnoException | undefined)?.code === "EINVAL") return current
+      // DESIGN-v033 §4.11.1: the same unreadable-by-all set as `available`.
+      const code = unreadableCode(cause)
+      if (!code) throw cause
+      onUnavailable?.(code)
+      return
     }
     current = path.resolve(path.dirname(current), next)
     if (!inside(current)) return
@@ -266,18 +316,18 @@ function withinSources(sources: ReturnType<typeof ProtectedFiles.sources>, file:
   })
 }
 
-async function available<T>(run: () => Promise<T>): Promise<T | undefined> {
+/**
+ * DESIGN-v033 §4.11.1: a path no process can read (ENOENT, ENOTDIR, EACCES, EPERM, ELOOP, EISDIR, ENAMETOOLONG) is
+ * unavailable and has no value; any other failure — one this read could have overcome — propagates (BR-03, BR-07).
+ */
+async function available<T>(run: () => Promise<T>, onUnavailable?: (code: UnreadableCode) => void): Promise<T | undefined> {
   try {
     return await run()
   } catch (cause) {
-    if (
-      cause &&
-      typeof cause === "object" &&
-      "code" in cause &&
-      ["ENOENT", "EACCES", "EPERM"].includes(String(cause.code))
-    )
-      return
-    throw cause
+    const code = unreadableCode(cause)
+    if (!code) throw cause
+    onUnavailable?.(code)
+    return
   }
 }
 
@@ -294,7 +344,8 @@ async function sqliteValues(file: ProtectedFiles.ProtectedFile) {
   const selection = ProtectedFiles.CredentialFields[file.profile]
   if (!("sqlite" in selection)) throw new Error("Invalid credential database profile")
   const { DatabaseSync } = await import("node:sqlite")
-  const database = new DatabaseSync(file.path.replace(/-(?:wal|shm)$/, ""), { readOnly: true, allowExtension: false })
+  // DESIGN-v033 §4.11.1: wait out a writer's millisecond lock; a lock held longer still fails this refresh (BR-07).
+  const database = new DatabaseSync(file.path.replace(/-(?:wal|shm)$/, ""), { readOnly: true, allowExtension: false, timeout: 250 })
   try {
     const values: Uint8Array[] = []
     for (const table of selection.sqlite) {

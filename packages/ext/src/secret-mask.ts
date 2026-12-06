@@ -23,12 +23,43 @@ import { ProtectedFiles } from "../../schema/src/codepuppy-protected-files"
 import { stripAnsi } from "../../session-ui/src/tools/ansi"
 import { toolCallKey } from "./policy/identity"
 import { DISPLAY_KEY } from "./policy/display"
+import { parseToolDisplaySnapshot, type ToolDisplaySnapshotV1 } from "../../schema/src/tool-identity"
+import { isStaticToolFailureText } from "./context-injection"
 import { createSecretFiles, resolveProtectedFile, type CredentialStorePaths } from "./secret-files"
+import {
+  reportSecretMaskDiagnostic,
+  secretMaskDiagnostic,
+  secretMaskFailure,
+  type SecretMaskDiagnose,
+  type SecretMaskOutcome,
+  type SecretMaskPhase,
+  type SecretMaskSourceKind,
+} from "./secret-diagnostics"
 
-type MaskCall = { sessionID: string; messageID: string; id: string }
+export type MaskCall = { sessionID: string; messageID: string; id: string }
+/**
+ * DESIGN-v033 §4.11.2 (#1943, #1960), §10 R25: where a hidden call's trusted execution facts come from — the policy and
+ * the attachments this session staged, never the tool's own payload (S1-S3).
+ */
+export type SecretMaskTrust = {
+  /** The policy's display snapshot for this call (policy/display.ts); revalidated, a tool's own `codepuppyDisplay` never counts. */
+  readonly displayOf?: (call: MaskCall) => unknown
+  /** The staged relative path when `path` is an attachment this session staged (attachment-reader-hooks.ts); else undefined. */
+  readonly attachmentOf?: (sessionID: string, path: unknown) => string | undefined
+}
+/** One Code Mode inner call as a trusted fact: its qualified tool path, its status, and a staged attachment it read. */
+type TrustedToolCall = { tool: string; status: "running" | "completed" | "error"; attachment?: string }
+const QUALIFIED_TOOL = /^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+$/
+const INNER_STATUSES: ReadonlySet<string> = new Set(["running", "completed", "error"])
 type CallState = {
   kind: "tool" | "execute"
   failed: boolean
+  /** The policy's snapshot, taken before this call's first refresh (design §4.11.2). */
+  display?: ToolDisplaySnapshotV1
+  /** Code Mode only: the inner calls as trusted facts, taken before each refresh. */
+  toolCalls?: TrustedToolCall[]
+  /** Code Mode only: the grounding sentences the policy gave its inner calls (design §4.12), for this call's fallback. */
+  innerNotes?: Set<string>
   last?: Tool.Metadata
   published?: Tool.Metadata
   publish?: ToolContext["progress"]
@@ -38,8 +69,16 @@ type CallState = {
 }
 const WRAPPED = Symbol("secret-progress")
 
-export function createSecretMask(roots: ProtectedFiles.ProtectedRoots, credentialStores: CredentialStorePaths = []) {
-  const files = createSecretFiles(roots, credentialStores)
+export function createSecretMask(
+  roots: ProtectedFiles.ProtectedRoots,
+  credentialStores: CredentialStorePaths = [],
+  diagnose: SecretMaskDiagnose = reportSecretMaskDiagnostic,
+  trust: SecretMaskTrust = {},
+) {
+  const files = createSecretFiles(roots, credentialStores, diagnose)
+  // DESIGN-v033 §4.10: each catch that hides a call or withholds a capture leaves one closed-set record (no message text).
+  const failed = (phase: SecretMaskPhase, outcome: SecretMaskOutcome, cause: unknown, sourceKind: SecretMaskSourceKind, tool?: string) =>
+    diagnose(secretMaskDiagnostic({ phase, outcome, cause, sourceKind, tool }))
   const calls = new Map<string, CallState>()
   // Design §10 SPEC5-03: Location release takes no new calls; the calls already running finish masking, then values clear.
   let closing = false
@@ -71,9 +110,9 @@ export function createSecretMask(roots: ProtectedFiles.ProtectedRoots, credentia
     if (typeof value === "number" || typeof value === "boolean")
       return text(String(value)) === String(value) ? value : ProtectedFiles.REDACTED
     if (typeof value === "function" || typeof value === "symbol" || typeof value === "bigint")
-      throw new Error("Invalid dynamic tool payload")
+      throw secretMaskFailure("PAYLOAD_SHAPE", "Invalid dynamic tool payload", "tool-payload")
     if (typeof value !== "object" || value === null) return value
-    if (seen.has(value)) throw new Error("Cyclic tool payload")
+    if (seen.has(value)) throw secretMaskFailure("PAYLOAD_SHAPE", "Cyclic tool payload", "tool-payload")
     seen.add(value)
     try {
       if (Array.isArray(value)) return value.map((item) => project(item, seen))
@@ -107,12 +146,14 @@ export function createSecretMask(roots: ProtectedFiles.ProtectedRoots, credentia
     // Preserve the engine's actual class prototype across the separately bundled extension boundary.
     return Object.create(Object.getPrototypeOf(cause), Object.fromEntries(Object.entries({ ...fields, _tag: source._tag }).map(([key, value]) => [key, { value, enumerable: true, configurable: true, writable: true }])))
   }
-  const metadata = (value?: Tool.Metadata): Tool.Metadata => {
-    const { [DISPLAY_KEY]: display, ...dynamic } = value ?? {}
+  // Design §4.11.2, S2: whatever `codepuppyDisplay` the payload carries is dropped; only the policy's snapshot for this
+  // call (taken at begin) is attached. A plugin tool outside the display wrapper can report its own through progress.
+  const metadata = (value: Tool.Metadata | undefined, state: CallState | undefined): Tool.Metadata => {
+    const { [DISPLAY_KEY]: _, ...dynamic } = value ?? {}
     const masked = project(dynamic)
     return {
       ...(typeof masked === "object" && masked !== null ? masked : { output: ProtectedFiles.REDACTED }),
-      ...(display === undefined ? {} : { [DISPLAY_KEY]: display }),
+      ...(state?.display === undefined ? {} : { [DISPLAY_KEY]: state.display }),
     }
   }
   // The policy's own unattended denial survives hiding so the automation still records the run failed; its sentence is
@@ -123,17 +164,69 @@ export function createSecretMask(roots: ProtectedFiles.ProtectedRoots, credentia
     const { reason, tool } = denial.value
     return { [UNATTENDED_DENIAL_KEY]: { version: 1, reason, tool, message: unattendedDenialCopy(reason, tool) } }
   }
+  const trustedDisplay = (call: MaskCall): ToolDisplaySnapshotV1 | undefined => {
+    try {
+      const snapshot = trust.displayOf?.(call)
+      return snapshot === undefined ? undefined : parseToolDisplaySnapshot(snapshot)
+    } catch {
+      return undefined
+    }
+  }
+  const attachmentFor = (sessionID: string, row: unknown) => {
+    const input = row && typeof row === "object" ? (row as { input?: unknown }).input : undefined
+    return trust.attachmentOf?.(sessionID, input && typeof input === "object" ? (input as { path?: unknown }).path : undefined)
+  }
+  /** Records an execute call's inner calls as trusted facts; runs before the refresh, so a failing one still has them. */
+  const noteToolCalls = (state: CallState | undefined, call: MaskCall, metadata: Tool.Metadata | undefined) => {
+    const rows = metadata?.toolCalls
+    if (state?.kind !== "execute" || !Array.isArray(rows)) return
+    state.toolCalls = rows.flatMap((row: unknown) => {
+      const { tool, status } = (row && typeof row === "object" ? row : {}) as { tool?: unknown; status?: unknown }
+      if (typeof tool !== "string" || !QUALIFIED_TOOL.test(tool) || typeof status !== "string" || !INNER_STATUSES.has(status)) return []
+      const attachment = attachmentFor(call.sessionID, row)
+      return [{ tool, status: status as TrustedToolCall["status"], ...(attachment === undefined ? {} : { attachment }) }]
+    })
+  }
+  /** The unmasked Code Mode path: each inner call keeps its masked input and gains `attachment` for a staged path only. */
+  const withAttachments = (state: CallState | undefined, call: MaskCall, masked: Tool.Metadata, raw: unknown): Tool.Metadata => {
+    const rows = masked.toolCalls
+    if (state?.kind !== "execute" || !Array.isArray(rows) || !Array.isArray(raw) || rows.length !== raw.length) return masked
+    return {
+      ...masked,
+      toolCalls: rows.map((row: unknown, index) => {
+        if (!row || typeof row !== "object" || Array.isArray(row)) return row
+        const { attachment: _, ...rest } = row as Record<string, unknown>
+        const attachment = attachmentFor(call.sessionID, raw[index])
+        return attachment === undefined ? rest : { ...rest, attachment }
+      }),
+    }
+  }
+  // Only the trusted facts: the policy's snapshot and the qualified inner calls, never the tool's own fields (S1-S3).
   const hiddenMetadata = (state?: CallState, terminal?: Tool.Metadata): Tool.Metadata => ({
     output: ProtectedFiles.MASKING_FAILED_TEXT,
-    ...(state?.kind === "execute" ? { toolCalls: [] } : {}),
-    ...(state?.published?.[DISPLAY_KEY] === undefined ? {} : { [DISPLAY_KEY]: state.published[DISPLAY_KEY] }),
+    ...(state?.kind === "execute" ? { toolCalls: state.toolCalls ?? [] } : {}),
+    ...(state?.display === undefined ? {} : { [DISPLAY_KEY]: state.display }),
     ...hiddenDenial(terminal),
   })
+  /** Design §4.12, S6: the policy's grounding sentences a fallback keeps; only registered static tool-failure texts. */
+  const groundingNotes = (notes: readonly string[] | undefined) => (notes ?? []).filter(isStaticToolFailureText)
+  /**
+   * A Code Mode inner call's grounding sentence reaches the model inside the outer call's output, so the outer call keeps
+   * it for its own fallback — only what the policy passed for the inner call, never read back from dynamic text.
+   */
+  const carryNotes = (call: MaskCall, tool: string, notes: readonly string[] | undefined) => {
+    const root = calls.get(toolCallKey(call))
+    if (root?.kind !== "execute" || tool === "execute") return
+    for (const note of groundingNotes(notes)) (root.innerNotes ??= new Set()).add(note)
+  }
+  /** What a fallback appends after the placeholder: this call's own notes, then its inner calls', each once. */
+  const fallbackNotes = (state: CallState | undefined, notes: readonly string[] | undefined) =>
+    [...new Set([...groundingNotes(notes), ...(state?.innerNotes ?? [])])]
   const content = async (item: Tool.Content): Promise<Tool.Content> => {
     if (item.type === "text") return { type: "text", text: text(item.text) }
     if (item.uri.startsWith("data:")) {
       const match = item.uri.match(/^data:([^,]*),([\s\S]*)$/)
-      if (!match) throw new Error("Invalid inline tool content")
+      if (!match) throw secretMaskFailure("PAYLOAD_SHAPE", "Invalid inline tool content", "tool-payload")
       const bytes = /;base64(?:;|$)/i.test(match[1])
         ? Buffer.from(match[2], "base64")
         : Buffer.from(decodeURIComponent(match[2]))
@@ -182,16 +275,16 @@ export function createSecretMask(roots: ProtectedFiles.ProtectedRoots, credentia
       const data = item as { diff?: unknown; files?: unknown }
       if (typeof data.diff === "string" && Array.isArray(data.files)) {
         const original = data.files.map((file: { patch?: unknown }) => typeof file.patch === "string" ? `${file.patch}\n` : "").join("")
-        if (data.diff !== original) throw new Error("Unattributed mutation diff")
+        if (data.diff !== original) throw secretMaskFailure("PAYLOAD_SHAPE", "Unattributed mutation diff", "tool-payload")
         result.diff = (result.files as { patch: string }[]).map((file) => `${file.patch}\n`).join("")
       }
       return result
     }
     return visit(value)
   }
-  const finishProgress = async (state: CallState | undefined, failed: boolean) => {
+  const finishProgress = async (state: CallState | undefined, failed: boolean, call: MaskCall) => {
     if (!state?.publish) return
-    const safe = failed ? hiddenMetadata(state) : { ...metadata(state.last), ...state.runtime }
+    const safe = failed ? hiddenMetadata(state) : { ...withAttachments(state, call, metadata(state.last, state), state.last?.toolCalls), ...state.runtime }
     await state.publish(safe)
     state.published = safe
   }
@@ -206,7 +299,7 @@ export function createSecretMask(roots: ProtectedFiles.ProtectedRoots, credentia
         await state?.raw.dispose()
       }
       try {
-        if (input.withheld) throw new Error("Hidden shell capture")
+        if (input.withheld) throw secretMaskFailure("HIDDEN_PRIOR", "Hidden shell capture")
         await files.refresh()
         if (input.phase === "start") {
           const raw = await createSecretSpool(input.file, input.id)
@@ -214,14 +307,14 @@ export function createSecretMask(roots: ProtectedFiles.ProtectedRoots, credentia
           // (design §10 SPEC5-03); later phases find no capture and are withheld.
           if (closing) {
             await raw.dispose()
-            throw new Error("Location released")
+            throw secretMaskFailure("LOCATION_RELEASED", "Location released")
           }
           const state: Capture = { raw, publish: input.publish, stream: createSecretStream(input.file, input.id, files.values, (bytes) => state.publish(bytes)) }
           captures.set(input.id, state)
           return
         }
         const state = captures.get(input.id)
-        if (!state) throw new Error("Shell capture released")
+        if (!state) throw secretMaskFailure("CAPTURE_RELEASED", "Shell capture released")
         state.publish = input.publish
         if (input.phase === "chunk") {
           await state.raw.append(input.bytes)
@@ -237,7 +330,7 @@ export function createSecretMask(roots: ProtectedFiles.ProtectedRoots, credentia
           let offset = 0
           while (offset < bytes.length) {
             const written = await handle.write(bytes, offset, bytes.length - offset)
-            if (!written.bytesWritten) throw new Error("Safe capture write failed")
+            if (!written.bytesWritten) throw secretMaskFailure("IO_OTHER", "Safe capture write failed")
             offset += written.bytesWritten
           }
           size += bytes.length
@@ -251,7 +344,8 @@ export function createSecretMask(roots: ProtectedFiles.ProtectedRoots, credentia
         input.disposition = "replace"
         staging = undefined
         await release()
-      } catch {
+      } catch (cause) {
+        failed("capture", "capture-withheld", cause, "shell-capture")
         input.disposition = "withhold"
         await release()
       } finally { if (staging) await unlink(staging).catch(() => {}) }
@@ -273,39 +367,53 @@ export function createSecretMask(roots: ProtectedFiles.ProtectedRoots, credentia
       // A protected file outside every scanned source joins later collection once read (spec v5 BR-05).
       if (running) files.track(input.file)
       try {
-        if (!running) throw new Error("Location released")
+        if (!running) throw secretMaskFailure("LOCATION_RELEASED", "Location released")
         const after = input.file.view === "variables" ? new TextDecoder("utf-8", { fatal: true }).decode(await readExecutionFile(state?.read?.target ?? input.file.path)) : undefined
         if (after !== undefined) files.remember(credentialValues(input.file, Buffer.from(after)))
         const render = () => projectSecretRead({ file: input.file, result: input.result, sources: [state?.read?.before, after].filter((source): source is string => source !== undefined), requested: state?.read?.requested ?? input.file.path, target: state?.read?.target ?? input.file.path, mask: text })
         const safe = render()
         views.set(safe, render)
         return safe
-      } catch {
+      } catch (cause) {
+        failed("read", "call-hidden", cause, input.file.profile, "read")
         if (state) state.failed = true
         return { content: [{ type: "text", text: ProtectedFiles.MASKING_FAILED_TEXT }] }
       }
     },
     isRoot: (call: MaskCall, tool: string) => stateOf(call, tool) !== undefined,
+    /** Design §4.12: a Code Mode inner call refused before it ran hands the policy's grounding notes to its outer call. */
+    ground: (call: MaskCall, tool: string, notes: readonly string[]) => carryNotes(call, tool, notes),
     begin: async (input: { call: MaskCall; kind: "tool" | "execute" }) => {
       if (closing || calls.get(toolCallKey(input.call))?.kind === "execute") return
-      const state: CallState = { kind: input.kind, failed: false }
+      const state: CallState = { kind: input.kind, failed: false, display: trustedDisplay(input.call) }
       calls.set(toolCallKey(input.call), state)
       try {
         await files.refresh()
-      } catch {
+      } catch (cause) {
+        failed("begin", "call-hidden", cause, "unknown")
         state.failed = true
       }
     },
-    result: async (input: { call: MaskCall; tool: string; facts: ToolFacts | undefined; result: Tool.Result }): Promise<Tool.Result> => {
+    result: async (input: { call: MaskCall; tool: string; facts: ToolFacts | undefined; result: Tool.Result; notes?: readonly string[] }): Promise<Tool.Result> => {
       const state = stateOf(input.call, input.tool)
+      noteToolCalls(state, input.call, input.result.metadata)
+      carryNotes(input.call, input.tool, input.notes)
       try {
-        if (!admitted(input.call)) throw new Error("Location released")
+        if (!admitted(input.call)) throw secretMaskFailure("LOCATION_RELEASED", "Location released")
         await files.refresh()
-        if (state?.failed) throw new Error("Hidden tool output")
+        if (state?.failed) throw secretMaskFailure("HIDDEN_PRIOR", "Hidden tool output")
         const view = views.get(input.result)?.()
         const payload = view ?? await mutationProjection(input.result, state) as Tool.Result
         const output = view ? view.output : payload.output === undefined ? undefined : project(payload.output)
         const runtime = shellRuntime(payload.output, input.facts)
+        // The policy's static grounding sentences at the end (design §4.12) and the engine's runtime notice just before
+        // them are fixed text; they stay as they are, everything else is masked item by item.
+        const items = Array.isArray(input.result.content) ? input.result.content : []
+        let fixed = items.length
+        for (const note of groundingNotes(input.notes).reverse()) {
+          const last = items[fixed - 1]
+          if (last?.type === "text" && last.text === note) fixed--
+        }
         const result: Tool.Result = {
           ...(output === undefined ? {} : { output: Object.keys(runtime.fields).length ? { ...(typeof output === "object" && output !== null ? output : {}), ...runtime.fields } : output }),
           content: view ? view.content :
@@ -313,53 +421,65 @@ export function createSecretMask(roots: ProtectedFiles.ProtectedRoots, credentia
               ? text(input.result.content)
               : input.result.content === undefined
                 ? undefined
-                : await Promise.all(input.result.content.map((item, index) => item.type === "text" && index === input.result.content!.length - 1 && item.text === runtime.notice ? Promise.resolve(item) : content(item))),
-          metadata: { ...metadata(payload.metadata), ...shellRuntime(payload.metadata, input.facts).fields, ...(view ? { truncated: payload.metadata?.truncated } : {}) },
+                : await Promise.all(input.result.content.map((item, index) => index >= fixed || (item.type === "text" && index === fixed - 1 && item.text === runtime.notice) ? Promise.resolve(item) : content(item))),
+          metadata: { ...withAttachments(state, input.call, metadata(payload.metadata, state), input.result.metadata?.toolCalls), ...shellRuntime(payload.metadata, input.facts).fields, ...(view ? { truncated: payload.metadata?.truncated } : {}) },
         }
-        await finishProgress(state, false)
+        await finishProgress(state, false, input.call)
         return result
-      } catch {
+      } catch (cause) {
+        failed("result", "call-hidden", cause, "tool-payload", input.tool)
         if (state) state.failed = true
         // Design §5: the dynamic payload is replaced, the verified execution state stays (AC-08: the exit code remains visible).
         const safe = { ...hiddenMetadata(state, input.result.metadata), ...shellRuntime(input.result.metadata, input.facts).fields }
         try {
-          await finishProgress(state, true)
-        } catch {
+          await finishProgress(state, true, input.call)
+        } catch (cause) {
           /* The terminal payload still replaces all dynamic fields. */
+          failed("progress", "call-hidden", cause, "tool-payload", input.tool)
         }
-        return { content: [{ type: "text", text: ProtectedFiles.MASKING_FAILED_TEXT }], metadata: safe }
+        const line = (value: string) => ({ type: "text" as const, text: value })
+        return { content: [line(ProtectedFiles.MASKING_FAILED_TEXT), ...fallbackNotes(state, input.notes).map(line)], metadata: safe }
       } finally {
         if (state) calls.delete(toolCallKey(input.call))
         settle()
       }
     },
-    error: async (input: { call: MaskCall; tool: string; error: Tool.Error }): Promise<Tool.Error> => {
+    error: async (input: { call: MaskCall; tool: string; error: Tool.Error; notes?: readonly string[] }): Promise<Tool.Error> => {
       const state = stateOf(input.call, input.tool)
+      noteToolCalls(state, input.call, input.error.metadata)
+      carryNotes(input.call, input.tool, input.notes)
       // Masking keeps the incoming class: Core recognises its errors by class (as in policy/display.ts).
       const Constructor = input.error.constructor as typeof ToolError
       try {
-        if (!admitted(input.call)) throw new Error("Location released")
+        if (!admitted(input.call)) throw secretMaskFailure("LOCATION_RELEASED", "Location released")
         await files.refresh()
-        if (state?.failed) throw new Error("Hidden tool output")
+        if (state?.failed) throw secretMaskFailure("HIDDEN_PRIOR", "Hidden tool output")
         if (state?.mutations?.some((snapshot) => [snapshot.before, snapshot.after].some((source) => source !== undefined && envAssignments(source).some((record) => envSecret(record) && record.rhs.split(/\r?\n/).some((part) => {
           const fragment = part.replace(/^["'`]|["'`]$/g, "")
           return fragment.length > 0 && input.error.message.includes(fragment)
-        }))))) throw new Error("Restored env excerpt in error")
+        }))))) throw secretMaskFailure("PAYLOAD_SHAPE", "Restored env excerpt in error", "tool-payload")
+        const raw = { ...state?.last, ...input.error.metadata }
         const error = new Constructor({
           message: text(input.error.message),
           error: permissionCause(input.error, "mask"),
-          metadata: metadata(await mutationProjection({ ...state?.last, ...input.error.metadata }, state) as Tool.Metadata),
+          metadata: withAttachments(state, input.call, metadata(await mutationProjection(raw, state) as Tool.Metadata, state), raw.toolCalls),
         })
-        await finishProgress(state, false)
+        await finishProgress(state, false, input.call)
         return error
-      } catch {
+      } catch (cause) {
+        failed("error", "call-hidden", cause, "tool-payload", input.tool)
         if (state) state.failed = true
         try {
-          await finishProgress(state, true)
-        } catch {
+          await finishProgress(state, true, input.call)
+        } catch (cause) {
           /* Never recover the previous dynamic progress. */
+          failed("progress", "call-hidden", cause, "tool-payload", input.tool)
         }
-        return new Constructor({ message: ProtectedFiles.MASKING_FAILED_TEXT, error: permissionCause(input.error, "hide"), metadata: hiddenMetadata(state, input.error.metadata) })
+        return new Constructor({
+          message: [ProtectedFiles.MASKING_FAILED_TEXT, ...fallbackNotes(state, input.notes)].join("\n\n"),
+          error: permissionCause(input.error, "hide"),
+          metadata: hiddenMetadata(state, input.error.metadata),
+        })
       } finally {
         if (state) calls.delete(toolCallKey(input.call))
         settle()
@@ -367,16 +487,18 @@ export function createSecretMask(roots: ProtectedFiles.ProtectedRoots, credentia
     },
     progress: async (input: { call: MaskCall; facts: ToolFacts | undefined; update: Tool.Metadata }): Promise<Tool.Metadata> => {
       const state = calls.get(toolCallKey(input.call))
+      noteToolCalls(state, input.call, input.update)
       try {
-        if (!admitted(input.call)) throw new Error("Location released")
+        if (!admitted(input.call)) throw secretMaskFailure("LOCATION_RELEASED", "Location released")
         await files.refresh()
-        if (state?.failed) throw new Error("Hidden tool output")
+        if (state?.failed) throw secretMaskFailure("HIDDEN_PRIOR", "Hidden tool output")
         const runtime = shellRuntime(input.update, input.facts).fields
         if (state) { state.last = input.update; state.runtime = runtime }
-        const safe = { ...metadata(input.update), ...runtime }
+        const safe = { ...withAttachments(state, input.call, metadata(input.update, state), input.update.toolCalls), ...runtime }
         if (state) state.published = safe
         return safe
-      } catch {
+      } catch (cause) {
+        failed("progress", "call-hidden", cause, "tool-payload")
         if (state) state.failed = true
         return {
           ...hiddenMetadata(state),
@@ -391,7 +513,8 @@ export function createSecretMask(roots: ProtectedFiles.ProtectedRoots, credentia
         return typeof safe === "object" && safe !== null
           ? (safe as Record<string, unknown>)
           : { output: ProtectedFiles.REDACTED }
-      } catch {
+      } catch (cause) {
+        failed("preview", "call-hidden", cause, "tool-payload")
         return { output: ProtectedFiles.MASKING_FAILED_TEXT }
       }
     },

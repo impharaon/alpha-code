@@ -3,7 +3,7 @@
 import { describe, expect, test } from "bun:test"
 import { withFailureCode } from "@opencode/schema/codepuppy-net-failure"
 import type { EngineEvent, ServerConnection as Conn } from "../../shared/engine-types"
-import { createEngineClient } from "./engine-client"
+import { createEngineClient, mintMessageID, promptSubmission } from "./engine-client"
 import { ELICITATION_DECLINED, mcpStatus } from "./engine-mcp-signin"
 import { errorData, toMessages } from "./engine-shapes"
 import { createEngineSync, emptyDirectory, reduceDirectory } from "../stores/engine-sync"
@@ -40,6 +40,10 @@ function fakeEngine() {
     active: {} as Record<string, unknown>,
     gate: undefined as Promise<void> | undefined,
     onReply: (_requestID: string) => {},
+    skills: [] as Array<{ id: string }>,
+    inboxGate: undefined as Promise<void> | undefined,
+    /** 发送的处理:默认受理(回执带请求里的 id)。 */
+    onPrompt: (call: Call): Response | Promise<Response> => Response.json({ data: { id: call.body.id ?? "msg_engine", sessionID: S, type: "user", delivery: call.body.delivery ?? "steer" } }),
   }
   const push = (event: Record<string, unknown>) => {
     for (const controller of streams) controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`))
@@ -64,7 +68,13 @@ function fakeEngine() {
     ["GET", /^\/api\/session$/, (call) => json({ data: state.sessions.filter((item) => !call.query.get("project") || item.projectID === call.query.get("project")), cursor: {} })],
     ["GET", /^\/api\/session\/active$/, () => json({ data: state.active })],
     ["GET", /^\/api\/session\/([^/]+)\/message$/, () => json({ data: [...state.messages].reverse(), cursor: {} })],
-    ["GET", /^\/api\/session\/([^/]+)\/inbox$/, () => json({ data: state.inbox })],
+    ["GET", /^\/api\/session\/([^/]+)\/inbox$/, async () => {
+      await state.inboxGate
+      return json({ data: state.inbox })
+    }],
+    ["POST", /^\/api\/session\/([^/]+)\/prompt$/, (call) => state.onPrompt(call)],
+    ["POST", /^\/api\/session\/([^/]+)\/command$/, () => empty()],
+    ["GET", /^\/api\/skill$/, () => json({ data: state.skills })],
     ["GET", /^\/api\/session\/([^/]+)\/diff$/, () => json({ data: state.diff })],
     ["GET", /^\/api\/session\/([^/]+)\/permission\/([^/]+)$/, (_, m) => {
       const found = state.permissions.find((item: any) => item.id === m[2])
@@ -159,6 +169,104 @@ describe("engine sync: live projection into the directory store", () => {
     expect(seen.some(({ event }) => event.type === "file.watcher.updated" && event.properties.file === "a.txt")).toBe(true)
     expect(seen.filter(({ event }) => event.type === "session.idle")).toHaveLength(1)
     sync.dispose()
+  })
+
+  // `#1946`(DESIGN-v033 §4.8):阶段是 session.status busy 变体的一个字段,只在阶段换了时发一次。
+  test("turn phases project from the stream: admitted, awaiting the first token, streaming, running a tool, then idle", async () => {
+    const { engine, state, seen, event } = await connected()
+    engine.state.messages = [user("msg_u", "hi"), assistant("msg_a", [])]
+    const phases = () =>
+      seen.flatMap(({ event: frame }) =>
+        frame.type === "session.status" && frame.properties.sessionID === S
+          ? [frame.properties.status.type === "busy" ? (frame.properties.status.phase ? `${frame.properties.status.phase.kind}${"toolCallID" in frame.properties.status.phase ? `:${frame.properties.status.phase.toolCallID}` : ""}` : "busy") : frame.properties.status.type]
+          : [],
+      )
+    engine.push({ type: "session.inbox.enqueued", created: 1_000, location: { directory: D }, data: { sessionID: S, inboxID: "msg_q", item: { type: "user", data: { text: "hi" } } } })
+    await waitFor(() => phases().length === 1, "admitted")
+    expect(state.session_status[S]).toEqual({ type: "busy", phase: { kind: "admitted", since: 1_000 } })
+    event("session.execution.started", {})
+    event("session.text.started", { assistantMessageID: "msg_a", ordinal: 0 })
+    event("session.text.delta", { assistantMessageID: "msg_a", ordinal: 0, delta: "a" })
+    event("session.text.delta", { assistantMessageID: "msg_a", ordinal: 0, delta: "b" })
+    event("session.tool.input.started", { assistantMessageID: "msg_a", id: "call_1" })
+    event("session.tool.success", { assistantMessageID: "msg_a", id: "call_1" })
+    event("session.step.started", {})
+    event("session.execution.succeeded", {})
+    await waitFor(() => state.session_status[S]?.type === "idle", "idle")
+    expect(phases()).toEqual(["admitted", "awaiting-first-token", "streaming", "running-tool:call_1", "awaiting-first-token", "idle"])
+    // 忙碌会话的排队条目由停靠区呈现,不改阶段。
+    event("session.execution.started", {})
+    await waitFor(() => phases().at(-1) === "awaiting-first-token", "busy again")
+    engine.push({ type: "session.inbox.enqueued", location: { directory: D }, data: { sessionID: S, inboxID: "msg_q2", item: { type: "user", data: { text: "more" } } } })
+    event("session.execution.succeeded", {})
+    await waitFor(() => phases().at(-1) === "idle", "idle again")
+    expect(phases().slice(-2)).toEqual(["awaiting-first-token", "idle"])
+  })
+
+  // DESIGN-v033 §4.8 (R1 audit): the phases of one session as the store saw them (`busy:<kind>`, plain `busy`, `retry`, `idle`).
+  const statusesOf = (seen: Array<{ event: EngineEvent }>, sessionID = S) =>
+    seen.flatMap(({ event: frame }) => {
+      if (frame.type !== "session.status" || frame.properties.sessionID !== sessionID) return []
+      const status = frame.properties.status
+      if (status.type !== "busy") return [status.type]
+      return [status.phase ? `${status.phase.kind}${"toolCallID" in status.phase ? `:${status.phase.toolCallID}` : ""}` : "busy"]
+    })
+  const enqueue = (engine: ReturnType<typeof fakeEngine>, inboxID: string, type = "user", sessionID = S) =>
+    engine.push({ type: "session.inbox.enqueued", created: 2_000, location: { directory: D }, data: { sessionID, inboxID, item: { type, data: { text: "queued" } } } })
+
+  test("#1946 a queued send keeps a retrying session's retry, and a session the bootstrap found running stays busy", async () => {
+    const { engine, state, seen, event } = await connected()
+    engine.state.messages = [user("msg_u", "hi"), assistant("msg_a", [])]
+    event("session.execution.started", {})
+    event("session.retry.scheduled", { attempt: 1, at: 9_000, error: { message: "overloaded" } })
+    await waitFor(() => state.session_status[S]?.type === "retry", "retry")
+    enqueue(engine, "msg_q")
+    await waitFor(() => !!state.message[S]?.some((message) => message.id === "msg_q"), "queued bubble")
+    expect(state.session_status[S]?.type).toBe("retry")
+    expect(statusesOf(seen)).toEqual(["awaiting-first-token", "retry"])
+
+    const running = fakeEngine()
+    running.state.active = { [S]: {} }
+    const bootstrapped = await connected(running)
+    expect(bootstrapped.state.session_status[S]).toEqual({ type: "busy" })
+    enqueue(running, "msg_r")
+    await waitFor(() => !!bootstrapped.state.message[S]?.some((message) => message.id === "msg_r"), "queued bubble on a running session")
+    expect(bootstrapped.state.session_status[S]).toEqual({ type: "busy" })
+    expect(statusesOf(bootstrapped.seen)).toEqual([])
+  })
+
+  test("#1946 only a user send admits an idle session; cancelling the only queued send before it starts returns it to idle", async () => {
+    const { engine, state, seen } = await connected()
+    const other = "ses_2"
+    // A synthetic item (a plan switch that does not resume, an idle subagent's completion) starts no turn.
+    enqueue(engine, "msg_syn", "synthetic")
+    enqueue(engine, "msg_o", "user", other)
+    await waitFor(() => statusesOf(seen, other).length === 1, "the other session admitted")
+    expect(statusesOf(seen)).toEqual([])
+    expect(state.session_status[S]?.type ?? "idle").toBe("idle")
+
+    enqueue(engine, "msg_a1")
+    enqueue(engine, "msg_a2")
+    await waitFor(() => statusesOf(seen).length === 1, "admitted")
+    engine.push({ type: "session.inbox.cancelled", location: { directory: D }, data: { sessionID: S, inboxID: "msg_a1" } })
+    await waitFor(() => !state.message[S]?.some((message) => message.id === "msg_a1"), "first cancel applied")
+    expect(state.session_status[S]?.type).toBe("busy")
+    engine.push({ type: "session.inbox.cancelled", location: { directory: D }, data: { sessionID: S, inboxID: "msg_a2" } })
+    await waitFor(() => state.session_status[S]?.type === "idle", "idle after the last cancel")
+    expect(statusesOf(seen)).toEqual(["admitted", "idle"])
+  })
+
+  test("#1946 with concurrent tool calls the phase stays on running a tool until the last one finishes", async () => {
+    const { engine, state, seen, event } = await connected()
+    engine.state.messages = [user("msg_u", "hi"), assistant("msg_a", [])]
+    event("session.execution.started", {})
+    event("session.tool.input.started", { assistantMessageID: "msg_a", id: "call_slow" })
+    event("session.tool.input.started", { assistantMessageID: "msg_a", id: "call_fast" })
+    event("session.tool.success", { assistantMessageID: "msg_a", id: "call_fast" })
+    event("session.tool.success", { assistantMessageID: "msg_a", id: "call_slow" })
+    event("session.execution.succeeded", {})
+    await waitFor(() => state.session_status[S]?.type === "idle", "idle")
+    expect(statusesOf(seen)).toEqual(["awaiting-first-token", "running-tool:call_slow", "running-tool:call_fast", "running-tool:call_slow", "awaiting-first-token", "idle"])
   })
 
   test("review turn supply: at the turn boundary the 2.x diff from the turn's user message reaches the review panel's reader", async () => {
@@ -463,6 +571,123 @@ describe("MCP failure codes, project filtering, server switching", () => {
   })
 })
 
+// `#1918` / `#1932`(DESIGN-v033-core-reliability §4.7):客户端铸 messageID、普通发送一律排队;传输类失败只读对账,绝不自动重发。
+describe("send admission: client messageID, queue delivery, read-only reconciliation", () => {
+  const prompts = (engine: ReturnType<typeof fakeEngine>) => engine.calls.filter((call) => call.method === "POST" && call.path.endsWith("/prompt"))
+  const text = (value: string) => [{ type: "text" as const, text: value }]
+
+  test("an ordinary send carries the caller's messageID and queues; the skill and command entries queue too", async () => {
+    const engine = fakeEngine()
+    const client = createEngineClient(SIDECAR, { fetch: engine.fetch })
+    const messageID = mintMessageID()
+    expect(messageID.startsWith("msg_")).toBe(true)
+    expect(await client.session.promptAsync(S, { messageID, delivery: "queue", parts: text("hi") })).toEqual({ admitted: true })
+    expect(prompts(engine).map((call) => [call.body.id, call.body.delivery])).toEqual([[messageID, "queue"]])
+    engine.state.skills = [{ id: "review" }]
+    await client.session.command(S, { command: "review" })
+    expect(prompts(engine).at(-1)!.body.delivery).toBe("queue")
+    await client.session.command(S, { command: "deploy", arguments: "now" })
+    expect(engine.calls.find((call) => call.method === "POST" && call.path.endsWith("/command"))!.body.delivery).toBe("queue")
+  })
+
+  test("the engine admitted it but the reply never arrived: the inbox confirms the same id, and nothing is sent twice", async () => {
+    const engine = fakeEngine()
+    engine.state.onPrompt = (call) => {
+      engine.state.inbox.push({ id: call.body.id, sessionID: S, type: "user", delivery: "queue", time: { created: 1 }, data: { text: "hi" } })
+      throw new TypeError("socket hang up")
+    }
+    const client = createEngineClient(SIDECAR, { fetch: engine.fetch })
+    expect(await client.session.promptAsync(S, { messageID: mintMessageID(), delivery: "queue", parts: text("hi") })).toEqual({ admitted: true })
+    expect(prompts(engine)).toHaveLength(1)
+  })
+
+  test("already delivered when reconciliation looks: the newest message page confirms it", async () => {
+    const engine = fakeEngine()
+    engine.state.onPrompt = (call) => {
+      engine.state.messages.push(user(call.body.id, "hi"))
+      return Response.json({ message: "upstream reset" }, { status: 502 })
+    }
+    const client = createEngineClient(SIDECAR, { fetch: engine.fetch })
+    expect(await client.session.promptAsync(S, { messageID: mintMessageID(), delivery: "queue", parts: text("hi") })).toEqual({ admitted: true })
+    expect(prompts(engine)).toHaveLength(1)
+  })
+
+  test("an enqueue event seen while reconciling confirms admission even when both reads miss it", async () => {
+    const engine = fakeEngine()
+    let open!: () => void
+    engine.state.inboxGate = new Promise<void>((resolve) => (open = resolve))
+    engine.state.onPrompt = () => {
+      throw new TypeError("connection reset")
+    }
+    const client = createEngineClient(SIDECAR, { fetch: engine.fetch })
+    const messageID = mintMessageID()
+    const result = client.session.promptAsync(S, { messageID, delivery: "queue", parts: text("hi") })
+    await waitFor(() => engine.connections() === 1 && engine.calls.some((call) => call.path.endsWith("/inbox")), "reconciliation watching")
+    engine.push({ type: "session.inbox.enqueued", location: { directory: D }, data: { sessionID: S, inboxID: messageID, item: { type: "user", data: { text: "hi" } } } })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    open()
+    expect(await result).toEqual({ admitted: true })
+    expect(prompts(engine)).toHaveLength(1)
+  })
+
+  test("a typed engine refusal is definite and not reconciled; a selection failure never reaches the prompt", async () => {
+    const engine = fakeEngine()
+    engine.state.onPrompt = () => Response.json({ _tag: "SessionNotFoundError", message: "gone" }, { status: 404 })
+    const client = createEngineClient(SIDECAR, { fetch: engine.fetch })
+    expect(await client.session.promptAsync(S, { messageID: mintMessageID(), delivery: "queue", parts: text("hi") })).toEqual({ admitted: false, failure: { kind: "definite", error: "session-not-found" } })
+    expect(engine.calls.some((call) => call.path.endsWith("/inbox"))).toBe(false)
+    engine.state.onPrompt = () => Response.json({ _tag: "ConflictError", message: "other type" }, { status: 409 })
+    expect(await client.session.promptAsync(S, { messageID: mintMessageID(), delivery: "queue", parts: text("hi") })).toEqual({ admitted: false, failure: { kind: "definite", error: "conflict" } })
+    const before = prompts(engine).length
+    expect(await client.session.promptAsync(S, { messageID: mintMessageID(), delivery: "queue", agent: "plan", parts: text("hi") })).toEqual({ admitted: false, failure: { kind: "definite", error: "selection-failed" } })
+    expect(prompts(engine)).toHaveLength(before)
+  })
+
+  test("a session gone while its agent or model is being selected stays session-not-found, and nothing is sent", async () => {
+    const engine = fakeEngine()
+    const gone = new Set<string>()
+    const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input))
+      const method = init?.method ?? "GET"
+      if (gone.has(`${method} ${url.pathname}`)) return Response.json({ _tag: "SessionNotFoundError", message: "gone" }, { status: 404 })
+      return engine.fetch(input, init)
+    }) as typeof globalThis.fetch
+    const client = createEngineClient(SIDECAR, { fetch })
+    const notFound = { admitted: false, failure: { kind: "definite", error: "session-not-found" } }
+    gone.add(`POST /api/session/${S}/agent`)
+    expect(await client.session.promptAsync(S, { messageID: mintMessageID(), delivery: "queue", agent: "plan", parts: text("hi") })).toEqual(notFound)
+    gone.add(`GET /api/session/${S}`)
+    expect(await client.session.promptAsync(S, { messageID: mintMessageID(), delivery: "queue", parts: text("hi") })).toEqual(notFound)
+    gone.clear()
+    gone.add(`POST /api/session/${S}/model`)
+    expect(await client.session.promptAsync(S, { messageID: mintMessageID(), delivery: "queue", model: { providerID: "p", modelID: "m" }, parts: text("hi") })).toEqual(notFound)
+    expect(prompts(engine)).toHaveLength(0)
+  })
+
+  test("never seen by the engine: ambiguous failure, and the user's own resend with the same id is the only retry", async () => {
+    const engine = fakeEngine()
+    engine.state.onPrompt = () => {
+      throw new TypeError("offline")
+    }
+    const client = createEngineClient(SIDECAR, { fetch: engine.fetch })
+    const messageID = mintMessageID()
+    expect(await client.session.promptAsync(S, { messageID, delivery: "queue", parts: text("hi") })).toEqual({ admitted: false, failure: { kind: "ambiguous", cause: "transport" } })
+    expect(prompts(engine)).toHaveLength(1)
+    engine.state.onPrompt = () => Response.json({ message: "boom" }, { status: 500 })
+    expect(await client.session.promptAsync(S, { messageID, delivery: "queue", parts: text("hi") })).toEqual({ admitted: false, failure: { kind: "ambiguous", cause: "server-error" } })
+    expect(prompts(engine).map((call) => call.body.id)).toEqual([messageID, messageID])
+  })
+
+  test("a submission keeps its messageID while the content is unchanged and mints a new one once it changes", () => {
+    const base = { directory: D, sessionID: S, snapshot: { text: "hi", parts: text("hi") } }
+    const first = promptSubmission(undefined, base)
+    expect(promptSubmission(first, { ...base, snapshot: { text: "hi", parts: text("hi") } }).messageID).toBe(first.messageID)
+    expect(promptSubmission(first, { ...base, snapshot: { text: "hi!", parts: text("hi!") } }).messageID).not.toBe(first.messageID)
+    expect(promptSubmission(first, { ...base, snapshot: { ...base.snapshot, agent: "plan" } }).messageID).not.toBe(first.messageID)
+    expect(promptSubmission(first, { ...base, sessionID: "ses_2" }).messageID).not.toBe(first.messageID)
+  })
+})
+
 describe("reducer and message shapes", () => {
   test("a deleted session takes its messages, parts and pending requests with it; archived ones leave the list", () => {
     const state = emptyDirectory()
@@ -513,7 +738,7 @@ test("a session keeps the default it started with when a later default appears",
   }) as typeof globalThis.fetch
   const client = createEngineClient(SIDECAR, { fetch })
   const send = async (sessionID: string, agent?: string) => {
-    await client.session.promptAsync(sessionID, { parts: [{ type: "text", text: "work" }], ...(agent ? { agent } : {}) })
+    await client.session.promptAsync(sessionID, { messageID: mintMessageID(), delivery: "queue", parts: [{ type: "text", text: "work" }], ...(agent ? { agent } : {}) })
     return state.turns.at(-1)
   }
   expect(await send("ses_running")).toBe("build")

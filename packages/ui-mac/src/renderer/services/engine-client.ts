@@ -3,6 +3,7 @@
 // session-cache.ts 的 2.x 做法(`#1668`、`#1669`、`#1692`、REQ-125 C7、REQ-142),去掉 v1 URL 拦截那一层。
 // 本模块不读 stores;同一服务器一个原生客户端(shared/engine-types.ts makeEngineApi)(事件流在客户端内共享一条连接,`#1669` G2)。
 import type { AgentInfo, CommandInfo, FileSystemEntry, ModelDefaultOutput, ModelListOutput, ProviderListOutput, SessionMessageInfo } from "@opencode/client/promise"
+import { SessionMessage } from "@opencode/schema/session-message"
 import { makeEngineApi, type EngineApi } from "../../shared/engine-types"
 import type { Agent, Command, EngineInternalDirectories, FileContent, FileNode, MessageWithParts, Part, Path, Project, Provider, ProviderList, ServerConnection as Conn, Session, Todo } from "../../shared/engine-types"
 import { SESSION_DEFAULT_AGENT_KEY } from "../../shared/permission-tier"
@@ -173,6 +174,46 @@ export const toFileNodes = (directory: string, entries: readonly FileSystemEntry
     return { name: path.split("/").at(-1) ?? path, path, absolute: `${directory.replace(/\/$/, "")}/${path}`, type: entry.type, ignored: false }
   })
 
+// ── 发送准入(DESIGN-v033-core-reliability §4.7,`#1918`、`#1932`)─────────────────────────────────────
+/** 普通发送恒为 queue;steer 只来自停靠区的「立即插入」(features/session-dock/inbox-queue.ts)。 */
+export type PromptDelivery = "queue" | "steer"
+export type SendFailure =
+  | { kind: "definite"; error: "conflict" | "invalid-request" | "session-not-found" | "selection-failed" }
+  | { kind: "ambiguous"; cause: "transport" | "timeout" | "server-error" }
+export type PromptAdmission = { admitted: true } | { admitted: false; failure: SendFailure }
+
+/** 引擎按 messageID 幂等、先到者赢(core session.ts):同一份提交重发不会重复入队。 */
+export const mintMessageID = (): string => SessionMessage.ID.create()
+
+/** 提交快照(composer 与首页 startChat 共用):内容(含落点)不变复用同一 messageID,一改即重铸。 */
+export type PromptSubmission = {
+  messageID: string
+  sessionID?: string
+  directory: string
+  snapshot: { text: string; parts: unknown[]; agent?: string; model?: { providerID: string; modelID: string }; variant?: string }
+}
+export function promptSubmission(previous: PromptSubmission | undefined, next: Omit<PromptSubmission, "messageID">): PromptSubmission {
+  const key = (item: Omit<PromptSubmission, "messageID">) => JSON.stringify([item.directory, item.sessionID ?? null, item.snapshot])
+  if (previous && key(previous) === key(next)) return previous
+  return { ...next, messageID: mintMessageID() }
+}
+
+const DEFINITE_ERRORS: Record<string, Extract<SendFailure, { kind: "definite" }>["error"]> = {
+  ConflictError: "conflict",
+  InvalidRequestError: "invalid-request",
+  SessionNotFoundError: "session-not-found",
+}
+const isTimeout = (value: unknown) => value instanceof Error && (value.name === "TimeoutError" || value.name === "AbortError")
+/** 带类型的引擎错误 ⇒ definite;传输断开、超时、无类型状态码 ⇒ ambiguous(请求可能已被受理)。 */
+export function classifySendFailure(error: unknown): SendFailure {
+  const definite = error instanceof Error ? DEFINITE_ERRORS[error.name] : undefined
+  if (definite) return { kind: "definite", error: definite }
+  if (isTimeout(error)) return { kind: "ambiguous", cause: "timeout" }
+  const reason = (error as { reason?: unknown } | undefined)?.reason
+  if (reason === "Transport") return { kind: "ambiguous", cause: isTimeout((error as { cause?: unknown }).cause) ? "timeout" : "transport" }
+  return { kind: "ambiguous", cause: "server-error" }
+}
+
 // ── 客户端 ─────────────────────────────────────────────────────────────────────────────────────
 const COMMAND_POLL_MS = 200
 const at = (directory?: string) => (directory ? { location: { directory } } : {})
@@ -214,6 +255,26 @@ export function createEngineClient(conn: Conn.Any, options: EngineClientOptions 
     if (model) await api.session.switchModel({ sessionID, model: { providerID: model.providerID, id: model.modelID, ...(variant ? { variant } : {}) } })
   }
 
+  /** 歧义失败后的只读对账:收件箱含该 id、最新一页消息含该 id、或对账期间事件流上出现它的入队/投递 ⇒ 已受理。绝不重发。 */
+  async function admittedAfterAll(sessionID: string, messageID: string) {
+    const watch = new AbortController()
+    let seen = false
+    void (async () => {
+      for await (const event of api.event.subscribe({ types: ["session.inbox.enqueued", "session.inbox.delivered"], signal: watch.signal })) {
+        const data = (event as { data?: { sessionID?: unknown; inboxID?: unknown } }).data
+        if (data?.sessionID === sessionID && data.inboxID === messageID) return void (seen = true)
+      }
+    })().catch(() => undefined)
+    try {
+      const inbox = await api.session.inbox.list({ sessionID }).catch(() => [])
+      if (inbox.some((item) => item.id === messageID)) return true
+      const page = await api.message.list({ sessionID, order: "desc" }).catch(() => undefined)
+      return !!page?.data.some((message) => message.id === messageID) || seen
+    } finally {
+      watch.abort()
+    }
+  }
+
   /** 命令那个回合的助手消息;命令没开回合或回合没产出助手消息 ⇒ undefined。 */
   async function commandReply(sessionID: string, after: string | undefined, signal?: AbortSignal): Promise<MessageWithParts | undefined> {
     for (;;) {
@@ -251,15 +312,35 @@ export function createEngineClient(conn: Conn.Any, options: EngineClientOptions 
     abort: (sessionID: string) => api.session.interrupt({ sessionID }),
     /** 忙闲:2.x 只给在跑的会话。 */
     active: async () => Object.keys(await api.session.active()),
-    /** 发送(不等回复):档位与模型先落到会话,「继续」落成带 CONTINUE 标记的真用户消息。 */
-    async promptAsync(sessionID: string, body: { messageID?: string; agent?: string; model?: { providerID: string; modelID: string }; variant?: string; parts: PromptPartInput[] }) {
-      await selectAgent(sessionID, body.agent)
-      await selectModel(sessionID, body.model, body.variant)
-      const id = body.messageID ? { id: body.messageID } : {}
-      const synthetic = syntheticText(body.parts)
-      if (synthetic !== undefined) return void (await api.session.prompt({ sessionID, ...id, text: synthetic, metadata: { [CONTINUE_METADATA_KEY]: true } }))
-      const { text, files, agents } = toPrompt(body.parts)
-      await api.session.prompt({ sessionID, ...id, text, ...(files.length ? { files } : {}), ...(agents.length ? { agents } : {}) })
+    /** 发送(不等回复):档位与模型先落到会话,「继续」落成带 CONTINUE 标记的真用户消息。不抛错:失败按 SendFailure 分类,
+     *  歧义失败先只读对账(§4.7)。调用方只在 `admitted: true` 之后清草稿。 */
+    async promptAsync(
+      sessionID: string,
+      body: { messageID: string; delivery: PromptDelivery; agent?: string; model?: { providerID: string; modelID: string }; variant?: string; parts: PromptPartInput[] },
+    ): Promise<PromptAdmission> {
+      try {
+        await selectAgent(sessionID, body.agent)
+        await selectModel(sessionID, body.model, body.variant)
+      } catch (error) {
+        // 会话已不存在要照实报出来:调用方据此放弃这个会话(首页重建),而不是一直对着它重试。
+        const failure = classifySendFailure(error)
+        if (failure.kind === "definite" && failure.error === "session-not-found") return { admitted: false, failure }
+        return { admitted: false, failure: { kind: "definite", error: "selection-failed" } }
+      }
+      const target = { sessionID, id: body.messageID, delivery: body.delivery }
+      try {
+        const synthetic = syntheticText(body.parts)
+        if (synthetic !== undefined) await api.session.prompt({ ...target, text: synthetic, metadata: { [CONTINUE_METADATA_KEY]: true } })
+        else {
+          const { text, files, agents } = toPrompt(body.parts)
+          await api.session.prompt({ ...target, text, ...(files.length ? { files } : {}), ...(agents.length ? { agents } : {}) })
+        }
+        return { admitted: true }
+      } catch (error) {
+        const failure = classifySendFailure(error)
+        if (failure.kind === "ambiguous" && (await admittedAfterAll(sessionID, body.messageID))) return { admitted: true }
+        return { admitted: false, failure }
+      }
     },
     /** 斜杠命令(技能经 prompt 的 `skills`);回这条命令那个回合的助手消息,composer 据它对上来源 chip。 */
     async command(sessionID: string, body: { command: string; arguments?: string; agent?: string; model?: string; variant?: string }, signal?: AbortSignal) {
@@ -268,11 +349,11 @@ export function createEngineClient(conn: Conn.Any, options: EngineClientOptions 
       if (providerID && rest.length) await selectModel(sessionID, { providerID, modelID: rest.join("/") }, body.variant)
       const skills = await api.skill.list({ location: { directory: await directories.of(sessionID) } })
       if (skills.data.some((skill) => skill.id === body.command)) {
-        const admitted = await api.session.prompt({ sessionID, text: body.arguments ?? "", skills: [{ id: body.command }] })
+        const admitted = await api.session.prompt({ sessionID, text: body.arguments ?? "", skills: [{ id: body.command }], delivery: "queue" })
         return commandReply(sessionID, admitted.id, signal)
       }
       const newest = (await api.message.list({ sessionID, limit: 1, order: "desc" })).data[0]?.id
-      await api.session.command({ sessionID, name: body.command, text: body.arguments ?? "" })
+      await api.session.command({ sessionID, name: body.command, text: body.arguments ?? "", delivery: "queue" })
       return commandReply(sessionID, newest, signal)
     },
     async shell(sessionID: string, command: string, agent?: string) {

@@ -323,7 +323,8 @@ test("real Supabase package exposes both enabled generation skills", async () =>
     const names = (await send("GET", "/api/skill")).json.data.map((skill: { name: string }) => skill.name)
     return ["supabase", "supabase-postgres-best-practices"].every(name => names.includes(name))
   }, "installed Supabase skill read-back")
-  expect(locationReloads).toBeGreaterThan(beforeReloads)
+  // DESIGN-v033-core-reliability §4.4 (#1919 R1): newly installed skills reach the real engine through the hot skill paths; no Location is rebuilt.
+  expect(locationReloads).toBe(beforeReloads)
   expect(refreshes).toBe(beforeRefreshes)
   const { readPackageLedgerStateV1 } = await import("./packages-store/queries")
   const installed = readPackageLedgerStateV1(root)
@@ -666,6 +667,8 @@ test("plugin MCP connects in a Location created after engine ready", async () =>
   }
 }, 120_000)
 
+// DESIGN-v033-core-reliability §4.4 (#1919 R1): a fresh skills-only install posts no reload; the content reload a linked reinstall posts
+// (origin skill-content, the package's own items) is posted through the production IPC, and the unrelated plugin MCP must survive it.
 test("plugin MCP remains connected after a skills-only package reload", async () => {
   const plugin = await installLocationPluginFixture("skills_reload_plugin")
   let skills: string | undefined
@@ -683,6 +686,9 @@ test("plugin MCP remains connected after a skills-only package reload", async ()
     expect(installed).toMatchObject({ ok: true })
     if (!installed.ok || !("packageId" in installed)) throw Error("Skills fixture not installed")
     skills = installed.packageId
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(reloadRequests.length).toBe(before)
+    expect(await invoke("ext-reload-request", { origin: "skill-content", scope: "global", items: [{ id: skills, scope: "global" }], reason: "skills package content changed" })).toMatchObject({ ok: true })
     await until(() => reloadRequests.length > before, "skills package reload requested")
     const pending = reloadRequests.slice(before)
     await until(() => pending.every(request => reloadReports.some(report => report.generation === request.generation && report.outcome === "reloaded")), "skills package reload finished")

@@ -25,10 +25,13 @@ import type {
   FileViewerRefusal,
   RailPreviewBounds,
   RailPreviewClosedEvent,
+  RailPreviewLoad,
   RailPreviewOfficeOutcome,
   RailPreviewOpenResult,
+  RailPreviewStatusChangedEvent,
   WorkspaceFileChunkResult,
 } from "../../../../shared/file-viewer"
+import type { HighFidelityOpenResult, PptxPreviewPlan } from "../../../../shared/office-preview"
 import { FILE_VIEWER_CHUNK_BYTES } from "../../../../shared/file-viewer"
 import type { FileViewerOverlayIO } from "./file-viewer-io"
 import { createFileViewerState, type FileViewerState } from "./file-viewer-state"
@@ -170,6 +173,9 @@ export interface ViewerHarnessCalls {
   overlayOpen: Array<{ path: string; kind: string; bounds: RailPreviewBounds }>
   overlayClose: string[]
   overlayClaims: string[]
+  /** #1964:PPTX 计划与高保真打开(按路径)。 */
+  overlayPlans: string[]
+  overlayHighFidelity: string[]
   /** 经生产放置源(stores/native-view)真正发往 main 协调器的每一份放置。 */
   placements: NativePlacement[]
 }
@@ -181,6 +187,11 @@ export function createViewerHarness(options: {
   overlayOpenResult?: RailPreviewOpenResult
   /** #1229:让用例驱动「版式宿主页报了什么」——降级路只能从这里进。 */
   overlayOfficeOutcome?: RailPreviewOfficeOutcome
+  /** #1936:原生视图的初始装载态(缺省 ready);setOverlayLoad + pushStatus 驱动推送。 */
+  overlayLoad?: RailPreviewLoad
+  /** #1964:PPTX 计划与高保真结果(缺省原生、不转换)。 */
+  pptxPlan?: PptxPreviewPlan
+  highFidelityResult?: HighFidelityOpenResult
 }) {
   const calls: ViewerHarnessCalls = {
     openRead: [],
@@ -192,6 +203,8 @@ export function createViewerHarness(options: {
     overlayOpen: [],
     overlayClose: [],
     overlayClaims: [],
+    overlayPlans: [],
+    overlayHighFidelity: [],
     placements: [],
   }
   // 放置源走生产 store → services → window.api.nativeView.place;这里只截住朝 main 去的那条边。
@@ -207,6 +220,9 @@ export function createViewerHarness(options: {
   const totals = new Map<string, number>()
   const pending: Array<() => void> = []
   const overlayClosedCbs = new Set<(e: RailPreviewClosedEvent) => void>()
+  const overlayStatusCbs = new Set<(e: RailPreviewStatusChangedEvent) => void>()
+  const loads = new Map<string, RailPreviewLoad>()
+  const staged = new Set<string>()
 
   const bytesOf = (file: ViewerFakeFile): Uint8Array => {
     if (file.content === undefined) return new Uint8Array(0)
@@ -258,18 +274,35 @@ export function createViewerHarness(options: {
       return claimNativeView("railPreview", previewId, bounds)
     },
     close: (previewId) => void calls.overlayClose.push(previewId),
-    status: (previewId) =>
-      Promise.resolve({
+    status: (previewId) => {
+      const load = loads.get(previewId) ?? (staged.has(previewId) ? "ready" : (options.overlayLoad ?? "ready"))
+      return Promise.resolve({
         ok: true,
         previewId,
         open: true,
         blockedPaths: [],
-        load: "ready" as const,
-        ...(options.overlayOfficeOutcome ? { office: options.overlayOfficeOutcome } : {}),
-      }),
+        load,
+        ...(load === "failed" ? { loadFailure: { code: -105, description: "name not resolved" } } : {}),
+        ...(options.overlayOfficeOutcome && !staged.has(previewId) ? { office: options.overlayOfficeOutcome } : {}),
+      })
+    },
     onClosed: (cb) => {
       overlayClosedCbs.add(cb)
       return () => overlayClosedCbs.delete(cb)
+    },
+    onStatusChanged: (cb) => {
+      overlayStatusCbs.add(cb)
+      return () => overlayStatusCbs.delete(cb)
+    },
+    plan: (path) => {
+      calls.overlayPlans.push(path)
+      return Promise.resolve(options.pptxPlan ?? { engine: "native", reason: "runtime-not-ready" })
+    },
+    openHighFidelity: (path) => {
+      calls.overlayHighFidelity.push(path)
+      const result = options.highFidelityResult ?? { ok: false, code: "runtime-not-ready" }
+      if (result.ok) staged.add(result.previewId)
+      return Promise.resolve(result)
     },
   }
 
@@ -320,6 +353,10 @@ export function createViewerHarness(options: {
     releaseChunk: () => pending.shift()?.(),
     pendingChunks: () => pending.length,
     emitOverlayClosed: (e: RailPreviewClosedEvent) => overlayClosedCbs.forEach((cb) => cb(e)),
+    /** #1936:改某个视图的装载态,再像 main 那样推一次。 */
+    setOverlayLoad: (previewId: string, load: RailPreviewLoad) => loads.set(previewId, load),
+    pushStatus: (previewId: string) => overlayStatusCbs.forEach((cb) => cb({ previewId })),
+    statusListeners: () => overlayStatusCbs.size,
     exits,
   }
 }

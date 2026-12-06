@@ -204,6 +204,9 @@ mock.module("./logging", () => ({
 const {
   closeAllRailPreviews,
   closeRailPreview,
+  configureRailPreviewHighFidelity,
+  openRailPreviewHighFidelity,
+  railPreviewPlan,
   openRailPreview,
   openRailPreviewArtifact,
   railPreviewStatus,
@@ -956,5 +959,244 @@ describe("#1936 加载态与状态推送(取代轮询)", () => {
     closeRailPreview(previewId)
     view.webContents.emit("did-finish-load")
     expect(pushes(sender, previewId)).toBe(0)
+  })
+})
+
+// #1964 design §4.12 —— PPTX 高保真通道:零成本计划、ext 转换回执的校验与原子缓存、暂存视图与认领换手、作废。
+const { pptxContainer } = await import("../../test-component/office-container.fixture")
+const { TextReader, Uint8ArrayWriter, ZipWriter } = await import("@zip.js/zip.js")
+const { HUGE_DECK_SLIDES } = await import("../shared/office-preview")
+
+describe("#1964 PPTX 高保真:计划、转换校验与缓存、暂存与认领", () => {
+  const PIN = "b".repeat(64)
+  const PDF = Buffer.from("%PDF-1.7\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n")
+  const sha = (bytes: Uint8Array) => crypto.createHash("sha256").update(bytes).digest("hex")
+
+  let work: string
+  let cacheDir: string
+  let jobsDir: string
+  let soffice: string
+  let converts: Array<{ input: Record<string, unknown>; directory: string; signal: AbortSignal }>
+  let convert: (input: Record<string, unknown>, directory: string, signal: AbortSignal) => Promise<unknown>
+
+  /** ext 的回执形状:在 jobs/preview-<id> 里写一份 PDF。 */
+  const converted = (bytes: Buffer = PDF, digest = sha(bytes)) => {
+    const job = path.join(jobsDir, `preview-${crypto.randomUUID()}`)
+    fs.mkdirSync(path.join(job, "out"), { recursive: true })
+    fs.writeFileSync(path.join(job, "out", "deck.pdf"), bytes)
+    return { status: "converted", jobRoot: job, pdfPath: path.join(job, "out", "deck.pdf"), pdfSha256: digest }
+  }
+
+  async function hugeDeck(slides: number) {
+    const output = new Uint8ArrayWriter()
+    const writer = new ZipWriter(output, { useWebWorkers: false })
+    const main = "ppt/presentation.xml"
+    const add = (name: string, text: string) => writer.add(name, new TextReader(text), { dataDescriptor: false, extendedTimestamp: false })
+    await add(
+      "[Content_Types].xml",
+      `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/${main}" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/></Types>`,
+    )
+    await add(
+      "_rels/.rels",
+      `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="${main}"/></Relationships>`,
+    )
+    await add(main, `<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:sldIdLst/></p:presentation>`)
+    for (let index = 1; index <= slides; index++) await add(`ppt/slides/slide${index}.xml`, "<p:sld/>")
+    await writer.close()
+    return output.getData()
+  }
+
+  beforeEach(() => {
+    work = fs.mkdtempSync(path.join(os.tmpdir(), "rp-hf-"))
+    cacheDir = path.join(work, "cache", "office-preview")
+    jobsDir = path.join(work, "document-runtime", "jobs")
+    fs.mkdirSync(jobsDir, { recursive: true })
+    soffice = path.join(work, "document-runtime", "libreoffice", "soffice")
+    converts = []
+    convert = async () => converted()
+    configureRailPreviewHighFidelity({
+      libreoffice: () => ({ executable: soffice, pinSha256: PIN }),
+      python: () => "/bundled/python3",
+      cacheDir: () => cacheDir,
+      jobsDir: () => jobsDir,
+      convert: (input, directory, signal) => {
+        converts.push({ input: input as Record<string, unknown>, directory, signal })
+        return convert(input as Record<string, unknown>, directory, signal)
+      },
+    })
+  })
+  afterEach(() => {
+    configureRailPreviewHighFidelity(undefined)
+    fs.rmSync(work, { recursive: true, force: true })
+  })
+
+  const deck = () => write("deck.pptx", Buffer.from(pptxContainer()))
+  const target = () => ({ kind: "workspace" as const, directory: root, relPath: "deck.pptx" })
+  /** 暂存视图装载落定:fake 的 did-finish-load 由用例触发。 */
+  const finishLoads = async () => {
+    for (let index = 0; index < 20; index++) {
+      for (const view of FakeWebContentsView.instances) view.webContents.emit("did-finish-load")
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+  }
+
+  test("计划:运行时未就绪 ⇒ 原生;坏输入 ⇒ invalid;不是 PPTX ⇒ invalid", async () => {
+    deck()
+    write("notes.txt", "plain")
+    expect(await railPreviewPlan({ kind: "workspace", directory: root })).toEqual({ engine: "native", reason: "invalid" })
+    expect(await railPreviewPlan({ kind: "workspace", directory: root, relPath: "notes.txt" })).toEqual({ engine: "native", reason: "invalid" })
+    configureRailPreviewHighFidelity(undefined)
+    expect(await railPreviewPlan(target())).toEqual({ engine: "native", reason: "runtime-not-ready" })
+  })
+
+  test("计划:幻灯片数达到界线 ⇒ 原生(huge-deck);少一张走 PDF 且报告页数;零转换、零写盘", async () => {
+    write("big.pptx", Buffer.from(await hugeDeck(HUGE_DECK_SLIDES)))
+    write("almost.pptx", Buffer.from(await hugeDeck(HUGE_DECK_SLIDES - 1)))
+    expect(await railPreviewPlan({ kind: "workspace", directory: root, relPath: "big.pptx" })).toEqual({ engine: "native", reason: "huge-deck" })
+    expect(await railPreviewPlan({ kind: "workspace", directory: root, relPath: "almost.pptx" })).toEqual({
+      engine: "pdf",
+      cached: false,
+      slides: HUGE_DECK_SLIDES - 1,
+    })
+    expect(converts).toEqual([])
+    expect(fs.existsSync(cacheDir)).toBe(false)
+  })
+
+  test("打开:转换 → 校验 → 原子写进缓存(名字含源摘要与钉版)→ 删作业目录 → 暂存隐藏视图 → 就绪才返回;计划随后报 cached", async () => {
+    const source = deck()
+    const { sender, win } = attach()
+    const native = openRailPreview(sender as never, root, "deck.pptx", "office-pptx", BOUNDS)
+    expect(native.ok).toBe(true)
+    const opening = openRailPreviewHighFidelity(sender as never, target(), BOUNDS)
+    await finishLoads()
+    const result = await opening
+    expect(result.ok).toBe(true)
+    const digest = sha(fs.readFileSync(source))
+    expect(converts.map((call) => ({ ...call.input, directory: call.directory }))).toEqual([
+      { sourcePath: fs.realpathSync(source), sourceSha256: digest, python: "/bundled/python3", soffice, directory: root },
+    ])
+    const cached = path.join(cacheDir, `${digest}.${PIN}.pdf`)
+    expect(fs.readFileSync(cached).equals(PDF)).toBe(true)
+    expect(fs.readdirSync(cacheDir)).toEqual([path.basename(cached)])
+    expect(fs.readdirSync(jobsDir)).toEqual([])
+    // 暂存视图是第二个 view:pdf 载体、隐藏、原生预览仍在。
+    const staged = FakeWebContentsView.instances[1]!
+    expect(staged.opts.webPreferences.plugins).toBe(true)
+    expect(staged.visible).toBe(false)
+    expect(win.children).toHaveLength(2)
+    if (native.ok) expect(railPreviewStatus(native.previewId).ok).toBe(true)
+    expect(await railPreviewPlan(target())).toEqual({ engine: "pdf", cached: true, slides: 3 })
+  })
+
+  test("认领:占位换到暂存视图 ⇒ main 一步换下原生预览(reason=replaced),暂存视图成为当前预览", async () => {
+    deck()
+    const { sender, win } = attach()
+    const native = openRailPreview(sender as never, root, "deck.pptx", "office-pptx", BOUNDS)
+    const opening = openRailPreviewHighFidelity(sender as never, target(), BOUNDS)
+    await finishLoads()
+    const result = await opening
+    if (!native.ok || !result.ok) throw new Error("open failed")
+    expect(nativeViewCoordinator.place(win as never, { mode: "chat", host: "railPreview", targetId: result.previewId, cssBounds: BOUNDS, modalOccluded: false })).toEqual({ ok: true })
+    expect(railPreviewStatus(native.previewId).ok).toBe(false)
+    expect(sender.sent).toContainEqual(["rail-preview-closed", { previewId: native.previewId, reason: "replaced" }])
+    expect(FakeWebContentsView.instances[1]!.visible).toBe(true)
+    // 认领之后再开一个普通预览,换下的是这个已认领的视图。
+    openRailPreview(sender as never, root, "deck.pptx", "office-pptx", BOUNDS)
+    expect(railPreviewStatus(result.previewId).ok).toBe(false)
+  })
+
+  test("缓存命中:不调 ext,直接暂存", async () => {
+    const source = deck()
+    fs.mkdirSync(cacheDir, { recursive: true })
+    fs.writeFileSync(path.join(cacheDir, `${sha(fs.readFileSync(source))}.${PIN}.pdf`), PDF)
+    const { sender } = attach()
+    openRailPreview(sender as never, root, "deck.pptx", "office-pptx", BOUNDS)
+    const opening = openRailPreviewHighFidelity(sender as never, target(), BOUNDS)
+    await finishLoads()
+    expect((await opening).ok).toBe(true)
+    expect(converts).toEqual([])
+  })
+
+  test("回执不可信:摘要不符 / 不是 PDF / 逃出作业目录 / 作业目录不在 jobs 下 ⇒ 失败、不缓存、作业目录删掉", async () => {
+    deck()
+    const { sender } = attach()
+    const outsideJob = path.join(work, "elsewhere", "preview-x")
+    const cases: Array<[string, () => unknown]> = [
+      ["identity mismatch", () => converted(PDF, "0".repeat(64))],
+      ["identity mismatch", () => converted(Buffer.from("not a pdf"), sha(Buffer.from("not a pdf")))],
+      ["escaped", () => {
+        const receipt = converted()
+        fs.writeFileSync(path.join(outside, "evil.pdf"), PDF)
+        return { ...receipt, pdfPath: path.join(outside, "evil.pdf") }
+      }],
+      ["outside the preview job root", () => {
+        fs.mkdirSync(outsideJob, { recursive: true })
+        fs.writeFileSync(path.join(outsideJob, "deck.pdf"), PDF)
+        return { status: "converted", jobRoot: outsideJob, pdfPath: path.join(outsideJob, "deck.pdf"), pdfSha256: sha(PDF) }
+      }],
+      ["invalid conversion receipt", () => ({ status: "converted" })],
+    ]
+    for (const [detail, receipt] of cases) {
+      convert = async () => receipt()
+      const result = await openRailPreviewHighFidelity(sender as never, target(), BOUNDS)
+      expect(result.ok).toBe(false)
+      if (!result.ok) expect({ code: result.code, detail: result.detail?.includes(detail) }).toEqual({ code: "conversion-failed", detail: true })
+      expect(fs.existsSync(cacheDir) ? fs.readdirSync(cacheDir) : []).toEqual([])
+      expect(fs.readdirSync(jobsDir)).toEqual([])
+    }
+    expect(FakeWebContentsView.instances).toHaveLength(0)
+  })
+
+  test("ext 报源文件变了 ⇒ source-changed;ext 抛错 ⇒ conversion-failed;都不暂存", async () => {
+    deck()
+    const { sender } = attach()
+    convert = async () => ({ status: "failed", code: "source-changed", detail: "source changed before conversion" })
+    expect(await openRailPreviewHighFidelity(sender as never, target(), BOUNDS)).toMatchObject({ ok: false, code: "source-changed" })
+    convert = async () => {
+      throw new Error("preview conversion request failed (HTTP 503)")
+    }
+    expect(await openRailPreviewHighFidelity(sender as never, target(), BOUNDS)).toMatchObject({ ok: false, code: "conversion-failed", detail: "preview conversion request failed (HTTP 503)" })
+    expect(FakeWebContentsView.instances).toHaveLength(0)
+  })
+
+  test("作废:转换途中同一 renderer 打开了别的预览 ⇒ 在途转换收到取消、不暂存", async () => {
+    deck()
+    write("a.pdf", "%PDF-1.4")
+    const { sender } = attach()
+    let release: (value: unknown) => void = () => {}
+    convert = (_input, _directory, signal) =>
+      new Promise((resolve) => {
+        release = resolve
+        signal.addEventListener("abort", () => resolve(converted()))
+      })
+    openRailPreview(sender as never, root, "deck.pptx", "office-pptx", BOUNDS)
+    const opening = openRailPreviewHighFidelity(sender as never, target(), BOUNDS)
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(converts).toHaveLength(1)
+    openRailPreview(sender as never, root, "a.pdf", "pdf", BOUNDS)
+    expect(converts[0]!.signal.aborted).toBe(true)
+    release(undefined)
+    expect(await opening).toMatchObject({ ok: false, detail: "superseded by a newer preview" })
+    // 只剩那两个普通预览建过的视图,没有暂存视图。
+    expect(FakeWebContentsView.instances.map((view) => view.opts.webPreferences.plugins)).toEqual([false, true])
+  })
+
+  test("暂存视图装载失败 ⇒ 关掉暂存,原生预览不动", async () => {
+    deck()
+    const { sender } = attach()
+    const native = openRailPreview(sender as never, root, "deck.pptx", "office-pptx", BOUNDS)
+    const opening = openRailPreviewHighFidelity(sender as never, target(), BOUNDS)
+    for (let index = 0; index < 20 && FakeWebContentsView.instances.length < 2; index++) await new Promise((resolve) => setImmediate(resolve))
+    FakeWebContentsView.instances[1]!.webContents.emit("did-fail-load", {}, -6, "file not found", "x", true)
+    expect(await opening).toMatchObject({ ok: false, code: "conversion-failed", detail: "file not found" })
+    if (native.ok) expect(railPreviewStatus(native.previewId).ok).toBe(true)
+    expect(FakeWebContentsView.instances[1]!.webContents.closed).toBe(true)
+  })
+
+  test("IPC:计划与高保真打开都登记;坏参数 fail-closed", async () => {
+    registerRailPreviewIpcHandlers()
+    const { sender } = attach()
+    expect(await ipcHandlers.get("rail-preview-plan")!({ sender }, { kind: "nope" })).toEqual({ engine: "native", reason: "invalid" })
+    expect(await ipcHandlers.get("rail-preview-open-high-fidelity")!({ sender }, target(), { x: "bad" })).toEqual({ ok: false, code: "invalid" })
   })
 })

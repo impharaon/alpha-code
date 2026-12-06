@@ -6,6 +6,7 @@ import {
   cpSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -18,7 +19,7 @@ import { buildOfficeRuntime } from "../../ui-mac/scripts/build-office-runtime"
 import { installDocumentPackages } from "../../ui-mac/scripts/build-document-assets"
 import { officePythonPath } from "../../ui-mac/src/shared/document-resources"
 import { unpackOfficePackage } from "../../ui-mac/test-component/office-package-fixture"
-import { createDocumentRenderer } from "./document-render"
+import { createDocumentPreviewConverter, createDocumentRenderer } from "./document-render"
 import { createDocumentInspection } from "./document-check"
 import { createDocumentTool } from "./document-tool"
 import type { DocumentHost, DocumentCaller, DeferredDocumentCheck } from "../../util/src/codepuppy-document"
@@ -354,6 +355,72 @@ exit 0
     }
     return path
   }
+
+  // #1964 design §4.12:高保真预览的转换走同一份 render_document.py(`purpose: "preview"`),在作业目录里产出 PDF 就返回。
+  function previewConverter(o: ReturnType<typeof office>, exit = 0) {
+    const libreoffice = join(o.input.documentRuntimeRoot, "libreoffice")
+    mkdirSync(libreoffice, { recursive: true })
+    const soffice = join(libreoffice, "soffice")
+    writeFileSync(soffice, readFileSync(join(o.root, "soffice"), "utf8").replace(/exit 0\n$/, `exit ${exit}\n`))
+    chmodSync(soffice, 0o755)
+    const convert = createDocumentPreviewConverter({
+      python,
+      assets: o.input.assets,
+      documentRuntimeRoot: o.input.documentRuntimeRoot,
+      renderScript: join(import.meta.dir, "../../ui-mac/resources/document-runtime/render_document.py"),
+    })
+    const jobs = join(o.input.documentRuntimeRoot, "jobs")
+    const listJobs = () => {
+      try {
+        return readdirSync(jobs)
+      } catch {
+        return []
+      }
+    }
+    return { convert, soffice, jobs, listJobs }
+  }
+  const sha256 = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex")
+
+  test("preview conversion: a deck becomes one PDF inside its own jobs/preview-* directory, no page rasters", async () => {
+    const o = office()
+    const source = await deck(o, "applyTemplate")
+    const p = previewConverter(o)
+    const result = await p.convert({ sourcePath: source, sourceSha256: sha256(source), python, soffice: p.soffice }, new AbortController().signal)
+    if (result.status !== "converted") throw Error(JSON.stringify(result))
+    expect(dirname(result.jobRoot)).toBe(realpathSync(p.jobs))
+    expect(result.jobRoot.split("/").at(-1)!.startsWith("preview-")).toBe(true)
+    expect(result.pdfPath.startsWith(result.jobRoot + "/")).toBe(true)
+    expect(readFileSync(result.pdfPath).subarray(0, 5).toString()).toBe("%PDF-")
+    expect(result.pdfSha256).toBe(sha256(result.pdfPath))
+    expect(readdirSync(result.jobRoot)).not.toContain("pages")
+    expect(JSON.parse(readFileSync(join(result.jobRoot, "render.json"), "utf8"))).toMatchObject({ kind: "pptx", purpose: "preview", source })
+    // 源文件只读:转换前后字节不变。
+    expect(sha256(source)).toBe(createHash("sha256").update(readFileSync(source)).digest("hex"))
+  })
+
+  test("preview conversion refuses what main must not choose: another python, a soffice outside the runtime, a changed source, a non-PPTX", async () => {
+    const o = office()
+    const source = await deck(o, "applyTemplate")
+    const p = previewConverter(o)
+    const signal = new AbortController().signal
+    const ok = { sourcePath: source, sourceSha256: sha256(source), python, soffice: p.soffice }
+    expect(await p.convert({ ...ok, python: process.execPath }, signal)).toMatchObject({ status: "failed", code: "invalid-input" })
+    expect(await p.convert({ ...ok, soffice: join(o.root, "soffice") }, signal)).toMatchObject({ status: "failed", code: "invalid-input" })
+    expect(await p.convert({ ...ok, sourceSha256: "0".repeat(64) }, signal)).toMatchObject({ status: "failed", code: "source-changed" })
+    expect(await p.convert({ sourcePath: "relative.pptx" }, signal)).toMatchObject({ status: "failed", code: "invalid-input" })
+    const report = await word(o, "basis")
+    expect(await p.convert({ ...ok, sourcePath: report, sourceSha256: sha256(report) }, signal)).toMatchObject({ status: "failed", code: "invalid-input" })
+    expect(p.listJobs()).toEqual([])
+  })
+
+  test("preview conversion failure in LibreOffice is reported and its job directory removed", async () => {
+    const o = office()
+    const source = await deck(o, "applyTemplate")
+    const p = previewConverter(o, 3)
+    const result = await p.convert({ sourcePath: source, sourceSha256: sha256(source), python, soffice: p.soffice }, new AbortController().signal)
+    expect(result).toMatchObject({ status: "failed", code: "conversion" })
+    expect(p.listJobs()).toEqual([])
+  })
 
   test("a deck from the pptx basis and applyTemplate gets the bundled template", async () => {
     const o = office()

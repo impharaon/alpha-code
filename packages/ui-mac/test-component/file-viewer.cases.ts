@@ -558,9 +558,8 @@ describe("#1229 office layout rendering in the rail file viewer", () => {
     const host = mount(harness.View)
     harness.viewer().open("report.docx")
     for (let i = 0; i < 6; i++) await flushTimers()
-    // 载体先被打开过(默认走版式),随后 status 轮询把失败带回来。
+    // 载体先被打开过(默认走版式);#1936:不轮询 —— 打开后读的那一次 status 就把失败带回来。
     expect(harness.calls.overlayOpen.length).toBe(1)
-    await new Promise((r) => setTimeout(r, 1700))
     await flushTimers()
     const content = host.querySelector("[data-office-content]")
     expect(content).not.toBeNull()
@@ -577,5 +576,148 @@ describe("#1229 office layout rendering in the rail file viewer", () => {
     expect(harness.calls.overlayOpen).toEqual([])
     expect(host.querySelector("[data-codepuppy-fv-office]")).toBeNull()
     expect(host.querySelector("[data-codepuppy-fv-card]")).not.toBeNull()
+  })
+})
+
+// #1936 / #1964 design §4.11、§4.12 —— 原生载体由 NativeDocument 呈现:状态靠 main 推送(不轮询),
+// 装载就绪才认领位置;装载失败给重试;Office 缺项给说明;PPTX 按计划渐进换到暂存的 PDF 视图。
+describe("#1936 / #1964 native document: pushed load state, retry, missing content, PPTX swap", () => {
+  const claimed = (harness: { calls: { placements: Array<Record<string, unknown>> } }) =>
+    harness.calls.placements.filter((placement) => placement.targetId !== null).map((placement) => placement.targetId)
+
+  test("装载中:骨架、不认领位置;main 推送就绪后才认领", async () => {
+    const harness = runtime.createViewerHarness({ files: {}, overlayLoad: "loading" })
+    const host = mount(harness.View)
+    await flush()
+    harness.viewer().open("report.pdf")
+    await flushTimers()
+    expect(harness.calls.overlayOpen).toHaveLength(1)
+    expect(host.querySelector("[data-codepuppy-native-loading]")).not.toBeNull()
+    expect(harness.calls.overlayClaims).toEqual([])
+    expect(harness.statusListeners()).toBe(1)
+
+    harness.setOverlayLoad("rp_1", "ready")
+    harness.pushStatus("rp_1")
+    await flushTimers()
+    expect(harness.calls.overlayClaims).toEqual(["rp_1"])
+    expect(host.querySelector("[data-codepuppy-native-loading]")).toBeNull()
+
+    host.querySelector<HTMLButtonElement>("[data-codepuppy-fv-back]")!.click()
+    await flushTimers()
+    expect(harness.statusListeners()).toBe(0)
+  })
+
+  test("不属于当前视图的推送不触发重读,不认领", async () => {
+    const harness = runtime.createViewerHarness({ files: {}, overlayLoad: "loading" })
+    mount(harness.View)
+    await flush()
+    harness.viewer().open("report.pdf")
+    await flushTimers()
+    harness.setOverlayLoad("rp_9", "ready")
+    harness.pushStatus("rp_9")
+    await flushTimers()
+    expect(harness.calls.overlayClaims).toEqual([])
+  })
+
+  test("装载失败:说明与重试;重试关掉旧视图、重新打开", async () => {
+    const harness = runtime.createViewerHarness({ files: {}, overlayLoad: "failed" })
+    const host = mount(harness.View)
+    await flush()
+    harness.viewer().open("report.pdf")
+    await flushTimers()
+    const notice = host.querySelector("[data-codepuppy-native-document] .ui-notice")
+    expect(notice?.textContent).toContain("预览没有加载出来")
+    expect(notice?.textContent).toContain("name not resolved")
+    expect(harness.calls.overlayClaims).toEqual([])
+
+    harness.setOverlayLoad("rp_2", "ready")
+    const retry = [...notice!.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === "重试")!
+    retry.click()
+    await flushTimers()
+    expect(harness.calls.overlayClose).toEqual(["rp_1"])
+    expect(harness.calls.overlayOpen).toHaveLength(2)
+    expect(harness.calls.overlayClaims).toEqual(["rp_2"])
+    expect(host.querySelector("[data-codepuppy-native-document] .ui-notice")).toBeNull()
+  })
+
+  test("Office 画出来但有缺项:说明 + 用其他应用打开", async () => {
+    const harness = runtime.createViewerHarness({
+      files: { "deck.pptx": { content: officeFixtures.pptxContainer() } },
+      overlayOfficeOutcome: { status: "rendered", detail: "3 slide(s)", missing: ["pptx-charts"] },
+    })
+    const host = mount(harness.View)
+    harness.viewer().open("deck.pptx")
+    for (let i = 0; i < 6; i++) await flushTimers()
+    const notice = host.querySelector("[data-codepuppy-native-document] .ui-notice")
+    expect(notice?.textContent).toContain("这份演示的部分内容无法在预览中显示")
+    const open = [...notice!.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === "用其他应用打开")!
+    open.click()
+    expect(harness.calls.openExternal).toEqual(["deck.pptx"])
+    // 画出来了就是画出来了:仍然认领位置,不降级成文字。
+    expect(harness.calls.overlayClaims).toEqual(["rp_1"])
+    expect(host.querySelector("[data-office-content]")).toBeNull()
+  })
+
+  test("PPTX:计划走 PDF ⇒ 原生先显示,暂存视图就绪后换过去;卸载关掉两者", async () => {
+    const harness = runtime.createViewerHarness({
+      files: { "deck.pptx": { content: officeFixtures.pptxContainer() } },
+      pptxPlan: { engine: "pdf", cached: false, slides: 3 },
+      highFidelityResult: { ok: true, previewId: "rp_pdf" },
+    })
+    const host = mount(harness.View)
+    harness.viewer().open("deck.pptx")
+    for (let i = 0; i < 6; i++) await flushTimers()
+    expect(harness.calls.overlayOpen.map((call) => call.kind)).toEqual(["office-pptx"])
+    expect(harness.calls.overlayPlans).toEqual(["deck.pptx"])
+    expect(harness.calls.overlayHighFidelity).toEqual(["deck.pptx"])
+    expect(harness.calls.overlayClaims).toEqual(["rp_1", "rp_pdf"])
+    expect(claimed(harness).at(-1)).toBe("rp_pdf")
+
+    // main 在认领那一步换下原生预览(reason=replaced);那不是当前视图的事件,不报错。
+    harness.emitOverlayClosed({ previewId: "rp_1", reason: "replaced" })
+    await flushTimers()
+    expect(host.querySelector("[data-codepuppy-fv-card]")).toBeNull()
+
+    host.querySelector<HTMLButtonElement>("[data-codepuppy-fv-back]")!.click()
+    await flushTimers()
+    expect(harness.calls.overlayClose).toEqual(["rp_pdf"])
+  })
+
+  test("PPTX:计划走原生(运行时未就绪 / 超大)⇒ 不请求转换", async () => {
+    const harness = runtime.createViewerHarness({
+      files: { "deck.pptx": { content: officeFixtures.pptxContainer() } },
+      pptxPlan: { engine: "native", reason: "huge-deck" },
+    })
+    mount(harness.View)
+    harness.viewer().open("deck.pptx")
+    for (let i = 0; i < 6; i++) await flushTimers()
+    expect(harness.calls.overlayPlans).toEqual(["deck.pptx"])
+    expect(harness.calls.overlayHighFidelity).toEqual([])
+    expect(harness.calls.overlayClaims).toEqual(["rp_1"])
+  })
+
+  test("PPTX:转换失败 ⇒ 留在原生,不打扰读者", async () => {
+    const harness = runtime.createViewerHarness({
+      files: { "deck.pptx": { content: officeFixtures.pptxContainer() } },
+      pptxPlan: { engine: "pdf", cached: false, slides: 3 },
+      highFidelityResult: { ok: false, code: "conversion-failed", detail: "soffice crashed" },
+    })
+    const host = mount(harness.View)
+    harness.viewer().open("deck.pptx")
+    for (let i = 0; i < 6; i++) await flushTimers()
+    expect(harness.calls.overlayHighFidelity).toEqual(["deck.pptx"])
+    expect(harness.calls.overlayClaims).toEqual(["rp_1"])
+    expect(host.querySelector("[data-codepuppy-native-document] .ui-notice")).toBeNull()
+  })
+
+  test("docx / xlsx / pdf 不请求计划(高保真只给 PPTX)", async () => {
+    const harness = runtime.createViewerHarness({
+      files: { "report.docx": { content: officeFixtures.docxContainer() } },
+      pptxPlan: { engine: "pdf", cached: true, slides: 1 },
+    })
+    mount(harness.View)
+    harness.viewer().open("report.docx")
+    for (let i = 0; i < 6; i++) await flushTimers()
+    expect(harness.calls.overlayPlans).toEqual([])
   })
 })

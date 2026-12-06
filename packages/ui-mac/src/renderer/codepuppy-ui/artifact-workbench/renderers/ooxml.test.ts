@@ -189,6 +189,24 @@ describe("canonical EOCD and central-directory interpretation", () => {
     if (result.status === "detected") expect(result.entryCount).toBe(slides + 3)
   })
 
+  test("pptx detection counts the slide parts in the central directory; other subtypes carry no count (#1964)", async () => {
+    const facts = OOXML_SUBTYPES.pptx
+    const deck = await detectOoxmlContainer(
+      await makeZip([
+        ["[Content_Types].xml", contentTypesXml("pptx")],
+        ["_rels/.rels", relationshipsXml(facts.mainPart)],
+        [facts.mainPart, mainPartXml("pptx")],
+        ["ppt/slides/slide1.xml", "<p:sld/>"],
+        ["ppt/slides/slide12.xml", "<p:sld/>"],
+        ["ppt/slides/_rels/slide1.xml.rels", "<Relationships/>"],
+        ["ppt/slideLayouts/slideLayout1.xml", "<p:sldLayout/>"],
+      ]),
+    )
+    expect(deck.status === "detected" ? deck.slides : deck).toBe(2)
+    const book = await detectOoxmlContainer(await makeZip(fixtureEntries("xlsx")))
+    expect(book.status === "detected" ? "slides" in book : book).toBe(false)
+  })
+
   test("content types overrides that differ only by case are still one part", async () => {
     const facts = OOXML_SUBTYPES.pptx
     const types = contentTypesXml("pptx").replace(

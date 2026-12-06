@@ -79,6 +79,24 @@ test("status: missing until installed; LibreOffice is ready only when the verifi
   expect(byId(setup("win32").runtimes.status(), "wsl")).toMatchObject({ actions: ["open-settings"] })
 })
 
+test("#1964 libreofficeReady: the same verdict as status, plus soffice and the pin; never a download or extraction", () => {
+  const { runtimes, userData, calls } = setup()
+  expect(runtimes.libreofficeReady()).toBeUndefined()
+  const archive = path.join(userData, "pinned", "libreoffice/darwin-arm64/lo-1")
+  fs.mkdirSync(path.dirname(archive), { recursive: true })
+  fs.writeFileSync(archive, "0123456789")
+  // 「已下载、未解压」仍不就绪:高保真预览不在打开文件时触发解压。
+  expect(runtimes.libreofficeReady()).toBeUndefined()
+  const current = path.join(documentRuntimeLocations(userData).programs, "darwin-arm64", "1.0")
+  fs.mkdirSync(path.join(current, "LibreOffice/Contents/MacOS"), { recursive: true })
+  fs.writeFileSync(path.join(current, "document-runtime.json"), JSON.stringify({ pinId: "libreoffice/darwin-arm64/lo-1", pinSha256: "a".repeat(64) }))
+  expect(runtimes.libreofficeReady()).toBeUndefined()
+  fs.writeFileSync(path.join(current, "LibreOffice/Contents/MacOS/soffice"), "")
+  expect(runtimes.libreofficeReady()).toEqual({ executable: path.join(current, "LibreOffice/Contents/MacOS/soffice"), pinSha256: "a".repeat(64) })
+  expect(byId(runtimes.status(), "libreoffice")).toMatchObject({ state: "ready" })
+  expect(calls).toEqual([])
+})
+
 test("cli: install writes an executable ~/.local/bin/codepuppy that opens this app; app moved ⇒ repair; a foreign file is never overwritten", async () => {
   const { runtimes, home } = setup("darwin", { pathEnv: "/usr/bin" })
   expect(await runtimes.installOrUpdate("cli")).toEqual({ ok: true })

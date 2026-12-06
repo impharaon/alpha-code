@@ -220,13 +220,24 @@ function failureProducesNothing(facts: ToolFacts): boolean {
 }
 
 /**
+ * ADR-038 (#1214 AC2): the engine's approval-deadline failure (`Permission.unansweredError`, marked `unanswered`), on its
+ * own or as the cause of a Tool error. Its fixed text already says the call was not allowed, and the desktop card and the
+ * model read it verbatim. Checked by its mark, not its class: the shipped extension has its own copy of the engine modules.
+ */
+function isUnansweredAsk(error: unknown): boolean {
+  const marked = (value: unknown) => typeof value === "object" && value !== null && (value as { unanswered?: unknown }).unanswered === true
+  return marked(error) || (typeof error === "object" && error !== null && marked((error as { error?: unknown }).error))
+}
+
+/**
  * `execute.before` refusal (design §4.12, R1 audit): a call refused before it ran — denied by name, its ask declined —
  * never reaches `execute.after`, so the refusal itself carries the nothing-produced sentence after its own reason. A Tool
  * error keeps its class, cause and metadata; anything else (the engine's decline from an ask) becomes the cause of a Tool
  * error, as the plugin host would wrap it, so the step still ends on the decline. Returns the error to throw.
+ * An approval that ran out its deadline goes back untouched: see `isUnansweredAsk`.
  */
 export function groundRefusal(error: unknown, facts: ToolFacts | undefined): unknown {
-  if (!facts || !failureProducesNothing(facts)) return error
+  if (!facts || !failureProducesNothing(facts) || isUnansweredAsk(error)) return error
   const message = (reason: string) => (reason ? `${reason}\n\n${NOTHING_PRODUCED_NOTE}` : NOTHING_PRODUCED_NOTE)
   if (error instanceof ToolError || (typeof error === "object" && error !== null && (error as { _tag?: unknown })._tag === "Tool.Error")) {
     const failure = error as InstanceType<typeof ToolError>
@@ -248,6 +259,7 @@ export function groundRefusal(error: unknown, facts: ToolFacts | undefined): unk
 export function attachFailureGrounding(event: GroundingEvent, approved: boolean, facts: ToolFacts | undefined): string | undefined {
   const written = attachWriteDenied(event, approved)
   if (written || !facts || !producedNothing(event, facts)) return written
+  if (event.status === "error" && isUnansweredAsk(event.error)) return undefined
   if (event.status === "error") appendErrorNote(event, NOTHING_PRODUCED_NOTE)
   else appendResultNote(event, NOTHING_PRODUCED_NOTE, String((event.result.output as { output?: unknown } | undefined)?.output ?? ""))
   return NOTHING_PRODUCED_NOTE

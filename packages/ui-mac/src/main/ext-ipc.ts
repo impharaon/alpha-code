@@ -74,7 +74,7 @@ import type { Catalog } from "../renderer/extensions/catalog-types"
 import { assertCodePuppyEnvironmentIdentity, getCodePuppyEnvironment } from "./codepuppy-environment"
 import { createInventoryQuery } from "./ext-inventory"
 import { uninstallPackageV1 } from "./ext-package-uninstall"
-import { decodeSetStateIntent, decodeUninstallIntent, installCatalog, setInstallStateByKey, setPackageStateV1, uninstallByKey } from "./ext-install-planner"
+import { decodeCatalogInstallIntent, decodeSetStateIntent, decodeUninstallIntent, installCatalog, setInstallStateByKey, setPackageStateV1, uninstallByKey } from "./ext-install-planner"
 
 
 // #408:session-grant 会话级启用(main 内存登记 + 栅栏;生命周期接线在 index.ts)。
@@ -897,6 +897,9 @@ const barrier = <A extends unknown[], R>(fn: (...a: A) => Promise<R>) =>
 ipcMain.handle(GATED_WRITE_CHANNELS.installCatalog, barrier(async (intent: unknown) => {
   const result = await gatedWrite.installCatalog(intent)
   if (!result.ok || !("kind" in result)) return result
+  // DESIGN-v033-core-reliability §4.4–§4.5(#1919):目录包(全局 / 项目,首装 / 重装)的 MCP 与其他安装入口一样经托管收敛就地生效;收敛先热刷新出网放行。
+  const decoded = decodeCatalogInstallIntent(intent)
+  if (decoded.ok) await activatePackageMcp(decoded.intent.catalogId)
   return { ok: true as const, kind: result.kind, name: result.name, manifestDigest: result.manifestDigest, ...("installedDisabled" in result ? { installedDisabled: result.installedDisabled } : {}) }
 }))
 
@@ -1015,7 +1018,7 @@ ipcMain.handle(GATED_WRITE_CHANNELS.savePackageSecrets, barrier(async (intent: u
 ipcMain.handle(GATED_WRITE_CHANNELS.setInstallState, barrier(async (intent: unknown) => {
     const result = await gatedWrite.setInstallState(intent)
     const decoded = decodeSetStateIntent(intent)
-    if (decoded.ok && decoded.intent.scope === "global" && decoded.intent.type === "mcp") await convergeManagedMcp([decoded.intent.name])
+    if (decoded.ok && decoded.intent.type === "mcp") await convergeManagedMcp([decoded.intent.name])
     return result
   }))
 

@@ -3,6 +3,7 @@
 import type { Message, QuestionInfo, QuestionRequest, Session, Todo } from "../../../shared/engine-types"
 import type { ElicitationField, ElicitationValue, McpElicitationRequest } from "../../../shared/engine-types"
 import type { TimelineTurnWait } from "../session-timeline/timeline-model"
+import type { ComposerDraftSnapshot } from "../new-session-draft-stash"
 
 /**
  * SDK 结果按失败处理的统一判据:Promise rejection 之外,throwOnError:false 档位的
@@ -194,7 +195,8 @@ export function childParentHref<Identity extends { serverKey: string }>(input: {
 }
 
 /**
- * per-identity composer 草稿暂存(REQ-125 #558,I8;有界 I7)。
+ * per-identity composer 草稿暂存(REQ-125 #558,I8;有界 I7)。存整份草稿:文字、提及、附件与还没读完的附件
+ * (#1957 —— 只存文字,切走再回来提及和附件就没了)。窗口级的那一份在 `stores/session-drafts.ts`。
  *
  * child-session 门翻转会**卸载** composer(保持子会话零可发送路径);若 `info` 迟到——先挂
  * composer、`parentID` 到达后门翻转——正在输入的草稿会随卸载丢失。此暂存按会话身份三元组 key
@@ -208,15 +210,16 @@ export function childParentHref<Identity extends { serverKey: string }>(input: {
 export function createComposerDraftStash(options?: { capacity?: number; maxTextLength?: number }) {
   const capacity = Math.max(1, options?.capacity ?? 8)
   const maxTextLength = Math.max(0, options?.maxTextLength ?? 20_000)
-  const drafts = new Map<string, string>()
+  const drafts = new Map<string, ComposerDraftSnapshot>()
   return {
-    /** 卸载时按定格身份键捕获草稿;无 key 不写,空串清除;超帽截断;超容量淘汰最旧(LRU)。 */
-    capture(key: string | undefined, draft: string) {
+    /** 卸载时按定格身份键捕获草稿;无 key 不写,空草稿清除;文字超帽截断;超容量淘汰最旧(LRU)。 */
+    capture(key: string | undefined, draft: ComposerDraftSnapshot) {
       if (!key) return
       drafts.delete(key) // 重插到队尾(Map 保持插入序 → 队首=最旧,用作 LRU)
-      const bounded = draft.length > maxTextLength ? draft.slice(0, maxTextLength) : draft
-      if (bounded.length === 0) return // 空串 = 清除该身份暂存
-      drafts.set(key, bounded)
+      const text = draft.text.length > maxTextLength ? draft.text.slice(0, maxTextLength) : draft.text
+      // 空草稿 = 清除该身份暂存;还在读的附件也算内容(只是还看不见)。
+      if (!text && draft.mentions.length === 0 && draft.attachments.length === 0 && draft.pendingReads.length === 0) return
+      drafts.set(key, { text, mentions: [...draft.mentions], attachments: [...draft.attachments], pendingReads: [...draft.pendingReads] })
       while (drafts.size > capacity) {
         const oldest = drafts.keys().next().value
         if (oldest === undefined) break
@@ -224,7 +227,7 @@ export function createComposerDraftStash(options?: { capacity?: number; maxTextL
       }
     },
     /** 门翻回时按身份取回暂存草稿并消费(取后即删);无则 undefined,composer 起始为空。 */
-    restore(key: string | undefined): string | undefined {
+    restore(key: string | undefined): ComposerDraftSnapshot | undefined {
       if (!key) return undefined
       const draft = drafts.get(key)
       if (draft !== undefined) drafts.delete(key)

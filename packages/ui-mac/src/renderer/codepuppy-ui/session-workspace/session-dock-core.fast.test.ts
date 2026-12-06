@@ -27,6 +27,7 @@ import {
   sessionSlashOriginsFor,
 } from "./session-slash-origin"
 import { type CodePuppySessionIdentity, sameSessionIdentity } from "./session-workspace-core"
+import type { ComposerDraftSnapshot } from "../new-session-draft-stash"
 
 const assistant = (input: {
   id: string
@@ -215,51 +216,62 @@ describe("createComposerDraftStash:per-identity 草稿暂存,门翻转不丢草�
     sessionID: "ses_x",
     ...over,
   })
+  const draft = (text: string, extra: Partial<ComposerDraftSnapshot> = {}): ComposerDraftSnapshot => ({ text, mentions: [], attachments: [], pendingReads: [], ...extra })
 
   test("门翻转:卸载捕获 → 翻回同一身份 restore 拿回草稿", () => {
     const stash = createComposerDraftStash()
     const x = key(identity())
     expect(stash.restore(x)).toBeUndefined() // 首挂:无暂存 → composer 起始为空
-    stash.capture(x, "hello world") // 门翻转卸载时捕获
-    expect(stash.restore(x)).toBe("hello world") // 门翻回同一身份 → 草稿仍在
+    stash.capture(x, draft("hello world")) // 门翻转卸载时捕获
+    expect(stash.restore(x)).toEqual(draft("hello world")) // 门翻回同一身份 → 草稿仍在
+  })
+
+  test("整份草稿往返:提及与附件跟文字一起回来;只有附件、没有文字也不算空(#1957)", () => {
+    const stash = createComposerDraftStash()
+    const mention: ComposerDraftSnapshot["mentions"][number] = { type: "file", path: "src/a.ts", content: "@src/a.ts" }
+    const attachment: ComposerDraftSnapshot["attachments"][number] = { id: "att-1", name: "图.png", size: 2, kind: "image", mime: "image/png", url: "data:image/png;base64,AA==" }
+    stash.capture("k", draft("看下 @src/a.ts", { mentions: [mention], attachments: [attachment] }))
+    expect(stash.restore("k")).toEqual(draft("看下 @src/a.ts", { mentions: [mention], attachments: [attachment] }))
+    stash.capture("only-image", draft("", { attachments: [attachment] }))
+    expect(stash.restore("only-image")).toEqual(draft("", { attachments: [attachment] }))
   })
 
   test("restore 取后即删(消费):还原一次后暂存清空,不留陈旧", () => {
     const stash = createComposerDraftStash()
     const x = key(identity())
-    stash.capture(x, "draft")
-    expect(stash.restore(x)).toBe("draft") // 门翻回还原(消费)
+    stash.capture(x, draft("draft"))
+    expect(stash.restore(x)).toEqual(draft("draft")) // 门翻回还原(消费)
     expect(stash.restore(x)).toBeUndefined() // 已删,不重复还原
   })
 
-  test("空串清除;无 key 不写;forget 显式清理单键(身份离开)", () => {
+  test("空草稿清除;无 key 不写;forget 显式清理单键(身份离开)", () => {
     const stash = createComposerDraftStash()
     const x = key(identity())
-    stash.capture(x, "draft")
-    stash.capture(x, "") // 清空后卸载 → 清除
+    stash.capture(x, draft("draft"))
+    stash.capture(x, draft("")) // 清空后卸载 → 清除
     expect(stash.restore(x)).toBeUndefined()
-    stash.capture(undefined, "orphan") // 无身份 → 不写
+    stash.capture(undefined, draft("orphan")) // 无身份 → 不写
     expect(stash.restore(undefined)).toBeUndefined()
-    stash.capture(x, "again")
+    stash.capture(x, draft("again"))
     stash.forget(x) // 身份离开 / live 换代 → 丢弃对应键
     expect(stash.restore(x)).toBeUndefined()
   })
 
   test("有界(I7):容量帽 LRU 淘汰最旧 + 单条文本帽截断", () => {
     const stash = createComposerDraftStash({ capacity: 3, maxTextLength: 5 })
-    stash.capture("k0", "a")
-    stash.capture("k1", "b")
-    stash.capture("k2", "c")
-    stash.capture("k3", "d") // 超容量 3 → 淘汰最旧 k0
+    stash.capture("k0", draft("a"))
+    stash.capture("k1", draft("b"))
+    stash.capture("k2", draft("c"))
+    stash.capture("k3", draft("d")) // 超容量 3 → 淘汰最旧 k0
     expect(stash.restore("k0")).toBeUndefined()
-    expect(stash.restore("k3")).toBe("d")
-    stash.capture("kt", "0123456789") // 超文本帽 5 → 截断
-    expect(stash.restore("kt")).toBe("01234")
+    expect(stash.restore("k3")).toEqual(draft("d"))
+    stash.capture("kt", draft("0123456789")) // 超文本帽 5 → 截断
+    expect(stash.restore("kt")).toEqual(draft("01234"))
   })
 
   test("I8:草稿按身份三元组隔离,不跨会话/服务器/目录泄漏", () => {
     const stash = createComposerDraftStash()
-    stash.capture(key(identity()), "draft-x")
+    stash.capture(key(identity()), draft("draft-x"))
     // 仅 sessionID 不同 → 隔离。
     expect(stash.restore(key(identity({ sessionID: "ses_y" })))).toBeUndefined()
     // 仅 serverKey 不同 → 隔离(证明非仅比 sessionID)。
@@ -267,7 +279,7 @@ describe("createComposerDraftStash:per-identity 草稿暂存,门翻转不丢草�
     // 仅 directory 不同 → 隔离。
     expect(stash.restore(key(identity({ directory: "/tmp/other" })))).toBeUndefined()
     // 同一三元组 → 拿回。
-    expect(stash.restore(key(identity()))).toBe("draft-x")
+    expect(stash.restore(key(identity()))).toEqual(draft("draft-x"))
   })
 })
 

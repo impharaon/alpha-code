@@ -501,7 +501,8 @@ describe("外壳", () => {
     expect(extensionOptions().map((option) => text(option)).join(" ")).not.toContain(HASH)
     expect(text(extensionOptions()[0])).toContain("Chrome DevTools")
 
-    typeInto(input, "Chrome")
+    // 用完整的包名:面板也按子序列打分,短词可能顺带命中别的分组。
+    typeInto(input, "Chrome DevTools")
     await flush(20)
     expect([...document.querySelectorAll("[role=option]")].map((option) => option.getAttribute("data-palette-item"))).toEqual(["extension:package:global:package:chrome-devtools"])
     key(input, "Enter")

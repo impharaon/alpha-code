@@ -1834,9 +1834,8 @@ test("adds, disconnects, and reconnects MCP servers at runtime", async () => {
           expect(yield* service.connect("missing").pipe(Effect.flip)).toBeInstanceOf(Mcp.NotFoundError)
           expect(yield* service.disconnect("missing").pipe(Effect.flip)).toBeInstanceOf(Mcp.NotFoundError)
           yield* service.add("dynamic", new ConfigMCP.Remote(config))
-          expect((yield* service.servers()).find((server) => server.name === "dynamic")?.status).toEqual({
-            status: "connected",
-          })
+          // codepuppy(#1963): an added server handshakes in the background; settle it before asserting.
+          expect(yield* settled(service, "dynamic")).toEqual({ status: "connected" })
 
           yield* service.add("dynamic", new ConfigMCP.Remote({ ...config, disabled: true }))
           expect((yield* service.servers()).find((server) => server.name === "dynamic")?.status).toEqual({
@@ -1891,11 +1890,12 @@ test("marks a remote MCP server with an invalid URL as failed", async () => {
           expect(yield* settled(service)).toEqual({ status: "connected" })
 
           yield* service.add("broken", new ConfigMCP.Remote({ type: "remote", url: "not a url" }))
-          expect(yield* status("broken")).toEqual({ status: "failed", error: "Invalid MCP server URL: not a url" })
+          // codepuppy(#1963): an added server handshakes in the background; settle it before asserting.
+          expect(yield* settled(service, "broken")).toEqual({ status: "failed", error: "Invalid MCP server URL: not a url" })
           expect(yield* status("resources")).toEqual({ status: "connected" })
 
           yield* service.add("broken", new ConfigMCP.Remote(config))
-          expect(yield* status("broken")).toEqual({ status: "connected" })
+          expect(yield* settled(service, "broken")).toEqual({ status: "connected" })
         }).pipe(Effect.provide(resourceMcpLayer(new ConfigMCP.Remote(config))))
       }),
     ),
@@ -1984,12 +1984,12 @@ testEffect(resourceMcpLayer(new ConfigMCP.Local({ type: "local", command: ["unus
           yield* service.transform((editor) => {
             editor.set("dynamic", { type: "remote", url: server.url, oauth: false, protocol: "2026-07-28" })
           })
-          expect((yield* service.servers()).find((server) => server.name === "dynamic")?.status.status).toBe(
-            "connected",
-          )
+          // codepuppy(#1963): a changed or added server handshakes in the background; settle it before asserting.
+          expect((yield* settled(service, "dynamic"))?.status).toBe("connected")
           expect(yield* service.tools()).toHaveLength(1)
 
           yield* service.transform((editor) => editor.update("dynamic", (server) => (server.codemode = false)))
+          expect((yield* settled(service, "dynamic"))?.status).toBe("connected")
           expect((yield* service.tools()).map((tool) => tool.codemode)).toEqual([false])
 
           const settings = { disabled: true }
@@ -2003,9 +2003,7 @@ testEffect(resourceMcpLayer(new ConfigMCP.Local({ type: "local", command: ["unus
 
           settings.disabled = false
           yield* service.reload()
-          expect((yield* service.servers()).find((server) => server.name === "dynamic")?.status.status).toBe(
-            "connected",
-          )
+          expect((yield* settled(service, "dynamic"))?.status).toBe("connected")
           expect(yield* service.tools()).toHaveLength(1)
 
           const removed = yield* service.transform((editor) => editor.remove("dynamic"))
@@ -2013,9 +2011,7 @@ testEffect(resourceMcpLayer(new ConfigMCP.Local({ type: "local", command: ["unus
           expect(yield* service.tools()).toEqual([])
 
           yield* removed.dispose
-          expect((yield* service.servers()).find((server) => server.name === "dynamic")?.status.status).toBe(
-            "connected",
-          )
+          expect((yield* settled(service, "dynamic"))?.status).toBe("connected")
           expect(yield* service.tools()).toHaveLength(1)
         }),
       )

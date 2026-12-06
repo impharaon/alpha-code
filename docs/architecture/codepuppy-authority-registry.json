@@ -1614,22 +1614,31 @@
     },
     {
       "id": "mcp-independent-startup",
-      "decision": "One MCP server failing or hanging never blocks the others; a starting server is visible as starting (#1563 AC1).",
+      "decision": "One MCP server failing or hanging never blocks the others; a starting server is visible as starting (#1563 AC1). A server a reconcile adds or redefines also handshakes in the background, so plugin activation and a prompt's admission never wait for it, and a reconnect interrupts a start still in its handshake instead of waiting behind it (#1963, DESIGN-v033-core-reliability §4.9).",
       "adr": [
         "ADR-047"
       ],
       "lane": "L4 (#1666)",
       "takeovers": [
-        "packages/opencode/src/mcp/index.ts"
+        "packages/opencode/src/mcp/index.ts",
+        "packages/core/src/mcp/index.ts"
       ],
       "mechanism": {
         "file": "packages/core/src/mcp/index.ts",
-        "ladder": "upstream-native on OpenCode 2 (asynchronous initial connections), pinned"
+        "ladder": "upstream-native on OpenCode 2 (asynchronous initial connections), pinned; L3 (re-taken packages/core/src/mcp/index.ts forks the start in replaceServer and interrupts the in-flight start in MCP.connect, codepuppy(#1963))"
       },
       "tests": [
         {
           "file": "packages/core/test/codepuppy-mcp-runtime.test.ts",
           "name": "ok is connected and listed while hang is still pending"
+        },
+        {
+          "file": "packages/core/test/codepuppy-mcp-runtime.test.ts",
+          "name": "adding, then redefining, a slow server returns before its handshake and it connects afterwards"
+        },
+        {
+          "file": "packages/core/test/codepuppy-mcp-runtime.test.ts",
+          "name": "connect takes over from the hung start and connects once"
         }
       ]
     },

@@ -37,6 +37,7 @@ import { Form } from "../form.js"
 import { Integration } from "../integration.js"
 import { KeyedMutex } from "../effect/keyed-mutex.js"
 import { Location } from "../location.js"
+import { InActivation } from "../plugin/codepuppy-activation.js"
 import { waitForAbort } from "@opencode/util/process"
 import { State } from "../state.js"
 import type { McpClient } from "./client.js"
@@ -976,11 +977,15 @@ export const layer = (options?: Options) =>
         yield* serverClosed(entry)
       })
 
+      // codepuppy(#1963): DESIGN-v033 §4.9.2 —— release and register synchronously, handshake in the background in the same
+      // shape as the initial start, so reconcile (and the plugin activation batch that awaits its notification) never
+      // waits for one server's handshake. Returns whether a start was forked.
       const replaceServer = Effect.fnUntraced(function* (name: ServerName, serverConfig: Mcp.ServerConfig) {
         const previous = entries.get(name)
         if (previous) yield* disposeServer(previous)
         const entry = makeEntry(name, serverConfig, yield* Clock.currentTimeMillis)
         entries.set(name, entry)
+        let forked = false
         yield* Effect.gen(function* () {
           yield* register(name, entry)
           if (serverConfig.disabled) {
@@ -988,11 +993,19 @@ export const layer = (options?: Options) =>
             yield* bus.publish(McpEvent.StatusChanged, { server: name })
             return
           }
-          yield* entry.connection.start
+          entry.starting = fork(
+            Effect.gen(function* () {
+              // connect() or disconnect() may have settled the server while this start waited for the lock.
+              if (entry.status.status !== "pending") return
+              yield* entry.connection.start
+            }).pipe(locks.withLock(name), Effect.ensuring(entry.startup.open)),
+          )
+          forked = true
         }).pipe(
           // Settle startup even when registration fails or replacement is interrupted, so readers cannot hang.
-          Effect.ensuring(entry.startup.open),
+          Effect.ensuring(Effect.suspend(() => (forked ? Effect.void : entry.startup.open))),
         )
+        return forked
       })
 
       const removeServer = Effect.fnUntraced(function* (name: ServerName, entry: ServerEntry) {
@@ -1101,7 +1114,10 @@ export const layer = (options?: Options) =>
       let booted = false
       const overrides = new Map<ServerName, Mcp.ServerConfig | false>()
       const reconcileLock = Semaphore.makeUnsafe(1)
-      const reconcile = Effect.fnUntraced(function* () {
+      // codepuppy(#1963): DESIGN-v033 §4.9.3 —— which server changed and whether its start was forked; names only.
+      const noteReconcile = (server: ServerName, change: "boot" | "changed" | "added" | "removed", inActivation: boolean, startForked: boolean) =>
+        Effect.logInfo("mcp.reconcile", { server, change, inActivation, startForked })
+      const reconcile = Effect.fnUntraced(function* (inActivation: boolean) {
         const servers = state.get().servers
         // S-07: package toggles may withdraw a handler while the server definition stays identical.
         for (const connections of sessionConnections.values()) {
@@ -1120,6 +1136,7 @@ export const layer = (options?: Options) =>
 
           // Initial connections stay asynchronous so one slow server does not block Location startup.
           for (const [name, entry] of entries) {
+            yield* noteReconcile(name, "boot", inActivation, !entry.config.disabled)
             if (entry.config.disabled) {
               entry.status = { status: "disabled" }
               entry.startup.openUnsafe()
@@ -1146,10 +1163,15 @@ export const layer = (options?: Options) =>
           // on the way out (stdin, grace, SIGTERM, SIGKILL) and the removal below closes the attempt's scope.
           yield* interruptReconnect(entry)
           if (entry.starting) yield* Fiber.interrupt(entry.starting)
-          yield* (updated ? replaceServer(name, updated) : removeServer(name, entry)).pipe(locks.withLock(name))
+          if (!updated) {
+            yield* removeServer(name, entry).pipe(locks.withLock(name))
+            yield* noteReconcile(name, "removed", inActivation, false)
+            continue
+          }
+          yield* noteReconcile(name, "changed", inActivation, yield* replaceServer(name, updated).pipe(locks.withLock(name)))
         }
         for (const [name, updated] of servers) {
-          if (!entries.has(name)) yield* replaceServer(name, updated).pipe(locks.withLock(name))
+          if (!entries.has(name)) yield* noteReconcile(name, "added", inActivation, yield* replaceServer(name, updated).pipe(locks.withLock(name)))
         }
       })
 
@@ -1202,7 +1224,11 @@ export const layer = (options?: Options) =>
           },
           remove: (server) => editor.servers.delete(ServerName.make(server)),
         }),
-        notify: () => State.reconcile(root, fork, () => reconcileLock.withPermit(reconcile())),
+        // codepuppy(#1963): the notification runs in the batching fiber, so the plugin activation marker is readable here.
+        notify: () =>
+          Effect.flatMap(InActivation, (inActivation) =>
+            State.reconcile(root, fork, () => reconcileLock.withPermit(reconcile(inActivation))),
+          ),
       })
 
       // codepuppy(#1885): Skills over MCP. Directories hold metadata only and honour the server's ttlMs.
@@ -1295,7 +1321,12 @@ export const layer = (options?: Options) =>
         }),
         connect: Effect.fn("MCP.connect")(function* (server) {
           const name = ServerName.make(server)
-          yield* interruptReconnect(yield* requireServer(name))
+          const current = yield* requireServer(name)
+          yield* interruptReconnect(current)
+          // codepuppy(#1963): a start still in its handshake holds the server lock; interrupt it first (same order as the
+          // reconcile removal) so connect neither waits out its timeout nor races a second handshake. A finished start is
+          // a no-op to interrupt.
+          if (current.starting) yield* Fiber.interrupt(current.starting)
           yield* transition(
             Effect.gen(function* () {
               const entry = yield* requireServer(name)

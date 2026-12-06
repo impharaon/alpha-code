@@ -157,7 +157,7 @@ function mount(
             })
           : runtime.createComponent(runtime.CloudFormBox, {
               get spec() {
-                return { pipelineKind: options.task?.() ?? TASK[box], budgetDefaults: { max_iter: 3 } } as never
+                return { pipelineKind: options.task?.() ?? TASK[box], budgetDefaults: { max_iter: 3 }, inputContract: [{ field: "input.question", description: "", required: true }] } as never
               },
               ready,
             }),
@@ -205,6 +205,8 @@ const banner = () => {
   }
 }
 const primary = () => document.querySelector<HTMLButtonElement>(".codepuppy-ext-cloudrun [data-variant=primary]")!
+/** ADR-057:带原因的禁用用 aria-disabled(原生 disabled 读不到原因);两种都算「点不了」。 */
+const off = (button: HTMLButtonElement) => button.disabled || button.getAttribute("aria-disabled") === "true"
 const row = () => document.querySelector(".codepuppy-ext-cloudrun")!
 const holdLine = () => document.querySelector("[data-cloud-hold]")
 function fillInput(box: Box) {
@@ -240,7 +242,7 @@ describe.each(BOXES)("alpha-code#1686 preflight in the %s send box", (box) => {
     if (box === "form") expect(holdLine()).toBeNull()
     fillInput(box)
     await flush()
-    expect(primary().disabled).toBe(false)
+    expect(off(primary())).toBe(false)
     submitFor(box)
     await flush()
     // 派发已经发生,预检仍挂着没回 —— 提交从不等预检。
@@ -412,7 +414,7 @@ describe.each(BOXES)("alpha-code#1686 preflight in the %s send box", (box) => {
     fillInput(box)
     await flush()
     expect(banner()!.title).toBe("现在发不了")
-    expect(primary().disabled).toBe(false)
+    expect(off(primary())).toBe(false)
     submitFor(box)
     await flush()
     expect(view.calls.length).toBe(2)
@@ -586,7 +588,7 @@ describe.each(["form", "legacy"] as const)("alpha-code#1686 R1 M3 preflight requ
     expect(banner()).toBeUndefined()
     fillInput(box)
     await micro()
-    expect(primary().disabled).toBe(false)
+    expect(off(primary())).toBe(false)
 
     // 第一笔请求滑出 60 秒窗口后恢复。
     jest.advanceTimersByTime(60_000)

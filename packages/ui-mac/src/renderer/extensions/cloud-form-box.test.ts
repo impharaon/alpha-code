@@ -387,7 +387,7 @@ async function mountEntry(error?: string, failureCode?: string, netLayer?: strin
     runtime.render(
       () =>
         runtime.createComponent(runtime.CloudFormBox, {
-          spec: { type: "cloud-pipeline", pipelineKind: "research" },
+          spec: { type: "cloud-pipeline", pipelineKind: "research", inputContract: [{ field: "input.question", description: "", required: true }] },
           ready: true,
         }),
       host,
@@ -586,6 +586,17 @@ function mountLegacy(options: {
   }
 }
 const inputButton = () => document.querySelector<HTMLButtonElement>("[data-cloud-input]")
+/** ADR-057:带原因的禁用不用原生 disabled(读不到原因),而是 aria-disabled;两种都算「点不了」。 */
+const off = (button: HTMLButtonElement) => button.disabled || button.getAttribute("aria-disabled") === "true"
+/** office-report 无随包条目:以 docs 条目为底、换成它自己的契约(正文 + 由目录身份决定的格式)。 */
+const officeSpec = () => ({
+  ...legacySpecOf("cloud:docs"),
+  pipelineKind: "office-report",
+  inputContract: [
+    { field: "input.topic", description: "文件要写什么、给谁看。", required: true },
+    { field: "input.format", description: "docx、xlsx 或 pptx。", required: true },
+  ],
+}) as CloudPipelineSpec
 const typeInto = (value: string) => {
   const input = document.querySelector<HTMLTextAreaElement>("textarea")!
   input.value = value
@@ -602,13 +613,13 @@ describe("REQ-235 AC2 legacy pipeline entries keep their behaviour inside CloudF
     ["excel", "cloud:excel", "office-report", { topic: "Synthetic input", format: "xlsx" }, {}, ""],
     ["powerpoint", "cloud:powerpoint", "office-report", { topic: "Synthetic input", format: "pptx" }, {}, ""],
   ] as const)("%s: exact envelope, input gating, dispatched with the results folder, result and artifacts", async (_name, entryId, kind, input, result, text) => {
-    const spec = { ...legacySpecOf(kind === "office-report" ? "cloud:docs" : entryId), pipelineKind: kind } as CloudPipelineSpec
+    const spec = kind === "office-report" ? officeSpec() : legacySpecOf(entryId)
     const harness = mountLegacy({ spec, entryId, result, savedFiles: ["artifacts/output.bin", "contract.json"] })
-    expect(inputButton()!.disabled).toBe(true)
+    expect(off(inputButton()!)).toBe(true)
     typeInto("   ")
-    expect(inputButton()!.disabled).toBe(true)
+    expect(off(inputButton()!)).toBe(true)
     typeInto("  Synthetic input  ")
-    expect(inputButton()!.disabled).toBe(false)
+    expect(off(inputButton()!)).toBe(false)
     inputButton()!.click()
     await flush()
     await flush()
@@ -616,7 +627,7 @@ describe("REQ-235 AC2 legacy pipeline entries keep their behaviour inside CloudF
     expect(harness.envelopes).toEqual([
       { autonomy: "pipeline", kind, input, budget: spec.budgetDefaults, constraints: { network: "restricted" } },
     ])
-    expect(inputButton()!.disabled).toBe(true)
+    expect(off(inputButton()!)).toBe(true)
     harness.send("job.completed")
     await flush()
     await flush()
@@ -629,10 +640,9 @@ describe("REQ-235 AC2 legacy pipeline entries keep their behaviour inside CloudF
   })
 
   test("office-report without one of the three Office identities stays disabled", async () => {
-    const spec = { ...legacySpecOf("cloud:docs"), pipelineKind: "office-report" } as CloudPipelineSpec
-    const harness = mountLegacy({ spec, entryId: "cloud:office-unknown" })
+    const harness = mountLegacy({ spec: officeSpec(), entryId: "cloud:office-unknown" })
     typeInto("Quarterly report")
-    expect(inputButton()!.disabled).toBe(true)
+    expect(off(inputButton()!)).toBe(true)
     inputButton()!.click()
     await flush()
     expect(harness.envelopes).toEqual([])
@@ -644,7 +654,7 @@ describe("REQ-235 AC2 legacy pipeline entries keep their behaviour inside CloudF
     inputButton()!.click()
     await flush()
     expect(harness.envelopes).toEqual([])
-    expect(inputButton()!.disabled).toBe(false)
+    expect(off(inputButton()!)).toBe(false)
     expect(inputButton()!.textContent).toBe(zh["codepuppy.ext.cloudStart"])
   })
 
@@ -786,6 +796,91 @@ describe("REQ-235 AC2 legacy pipeline entries keep their behaviour inside CloudF
     document.body.replaceChildren()
     mountLegacy({ spec: legacySpecOf("cloud:research"), entryId: "cloud:research", ready: false, recovering })
     typeInto("Synthetic input")
-    expect(inputButton()!.disabled).toBe(true)
+    expect(off(inputButton()!)).toBe(true)
+  })
+})
+
+// DESIGN-v033-plugins-preview-office §4.6 / R9(`#1945`):旧式管线条目的文本字段只由 inputContract 生成。
+describe("#1945 legacy pipeline text fields follow the input contract", () => {
+  const fieldKeys = () => Array.from(document.querySelectorAll("[data-cloud-text-field]"), (node) => node.getAttribute("data-cloud-text-field"))
+  const fieldText = (key: string, selector: string) => document.querySelector(`[data-cloud-text-field="${key}"] ${selector}`)?.textContent?.replace("*", "").trim()
+  const typeIn = (key: string, value: string) => {
+    const element = document.querySelector<HTMLTextAreaElement>(`[data-cloud-text-field="${key}"] textarea`)!
+    element.value = value
+    element.dispatchEvent(new Event("input", { bubbles: true }))
+  }
+  const reason = () => {
+    const id = inputButton()!.getAttribute("aria-describedby")
+    return id ? document.getElementById(id)?.textContent : undefined
+  }
+
+  test("docs: one field per contract entry with a natural label and its description; keys drop input.; an empty optional field is left out", async () => {
+    const spec = legacySpecOf("cloud:docs")
+    expect(spec.inputContract.map((item) => item.field)).toEqual(["input.code", "input.type"])
+    const harness = mountLegacy({ spec, entryId: "cloud:docs" })
+    expect(fieldKeys()).toEqual(["code", "type"])
+    expect(fieldText("code", ".ui-label")).toBe(zh["codepuppy.ext.cloudCode"])
+    expect(fieldText("type", ".ui-label")).toBe(zh["codepuppy.ext.cloudDocType"])
+    expect(fieldText("code", ".ui-hint")).toBe(spec.inputContract[0]!.description)
+    expect(fieldText("type", ".ui-hint")).toBe(spec.inputContract[1]!.description)
+    // 必填为空:按钮禁用并给出 ADR-057 的禁用原因(键盘与指针都读得到)。
+    expect(off(inputButton()!)).toBe(true)
+    expect(reason()).toBe(zh["codepuppy.ext.cloudFieldRequired"].replace("{{name}}", zh["codepuppy.ext.cloudCode"]))
+    typeIn("code", "  const answer = 42  ")
+    expect(off(inputButton()!)).toBe(false)
+    inputButton()!.click()
+    await flush()
+    await flush()
+    expect(harness.envelopes.map((envelope) => envelope.input)).toEqual([{ code: "const answer = 42" }])
+  })
+
+  test("docs: a filled optional field is sent under its own key", async () => {
+    const harness = mountLegacy({ spec: legacySpecOf("cloud:docs"), entryId: "cloud:docs" })
+    typeIn("code", "const answer = 42")
+    typeIn("type", " api ")
+    inputButton()!.click()
+    await flush()
+    await flush()
+    expect(harness.envelopes.map((envelope) => envelope.input)).toEqual([{ code: "const answer = 42", type: "api" }])
+  })
+
+  test("a field without the input. prefix keeps its key; a key with no label in the dictionary shows the key itself", async () => {
+    const spec = {
+      ...legacySpecOf("cloud:research"),
+      inputContract: [
+        { field: "question", description: "要调研什么。", required: true },
+        { field: "input.audience", description: "写给谁看。" },
+      ],
+    } as CloudPipelineSpec
+    const harness = mountLegacy({ spec, entryId: "cloud:research" })
+    expect(fieldKeys()).toEqual(["question", "audience"])
+    expect(fieldText("question", ".ui-label")).toBe(zh["codepuppy.ext.cloudQuestion"])
+    expect(fieldText("audience", ".ui-label")).toBe("audience")
+    typeIn("question", "Which runtime?")
+    typeIn("audience", "maintainers")
+    inputButton()!.click()
+    await flush()
+    await flush()
+    expect(harness.envelopes.map((envelope) => envelope.input)).toEqual([{ question: "Which runtime?", audience: "maintainers" }])
+  })
+
+  test("office-report renders the contract's text fields but no format box; the format comes from the catalog identity", async () => {
+    const harness = mountLegacy({ spec: officeSpec(), entryId: "cloud:excel" })
+    expect(fieldKeys()).toEqual(["topic"])
+    expect(fieldText("topic", ".ui-label")).toBe(zh["codepuppy.ext.cloudTopic"])
+    typeIn("topic", "Quarterly numbers")
+    inputButton()!.click()
+    await flush()
+    await flush()
+    expect(harness.envelopes.map((envelope) => envelope.input)).toEqual([{ topic: "Quarterly numbers", format: "xlsx" }])
+  })
+
+  test("code-review keeps its change / file pickers and renders no text field for input.diff", () => {
+    const spec = legacySpecOf("cloud:code-review")
+    expect(spec.inputContract.map((item) => item.field)).toContain("input.diff")
+    mountLegacy({ spec, entryId: "cloud:code-review" })
+    expect(fieldKeys()).toEqual([])
+    expect(buttonByText(zh["codepuppy.cloud.consent.uploadPick"])).toBeInstanceOf(HTMLButtonElement)
+    expect(buttonByText(zh["codepuppy.cloud.consent.legacyDiff"])).toBeInstanceOf(HTMLButtonElement)
   })
 })

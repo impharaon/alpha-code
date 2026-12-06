@@ -213,6 +213,51 @@ test("BC1 an IPC rejection stays an inline failure and never renders an old resu
 })
 
 
+// DESIGN-v033-plugins-preview-office §4.6(`#1950`):整体失败与单个来源失败都带「重试」,重试同一查询。
+test("#1950 a whole-search failure offers retry, which reruns the same query and shows its results", async () => {
+  const queries: string[] = []
+  const node = mount({
+    search: async (query) => {
+      queries.push(query)
+      if (queries.length === 1) throw Error("transport unavailable")
+      return structuredClone(recorded)
+    },
+  })
+  await flush()
+  expect(node.textContent).toContain("未能查询来源")
+  const retry = node.querySelectorAll<HTMLButtonElement>("[data-source-retry]")
+  expect(retry).toHaveLength(1)
+  expect(retry[0]!.textContent).toContain("重试")
+  retry[0]!.click()
+  await flush()
+  expect(queries).toEqual(["playwright", "playwright"])
+  expect(node.textContent).not.toContain("未能查询来源")
+  expect(node.querySelector("[data-source-retry]")).toBeNull()
+  expect(node.querySelectorAll("[data-source-candidate]")).toHaveLength(recorded.candidates.length)
+})
+
+test("#1950 a single failed source offers retry of the same query beside the good results", async () => {
+  const queries: string[] = []
+  const node = mount({
+    search: async (query) => {
+      queries.push(query)
+      const answer = structuredClone(recorded)
+      if (queries.length === 1) answer.sources[1] = { source: "claude-marketplace", status: "failed", reason: "network", detail: "source connection failed" }
+      return answer
+    },
+  })
+  await flush()
+  expect(node.textContent).toContain("网络连接失败，请重试。")
+  expect(node.querySelectorAll("[data-source-candidate]")).toHaveLength(recorded.candidates.length)
+  const retry = node.querySelectorAll<HTMLButtonElement>("[data-source-retry]")
+  expect(retry).toHaveLength(1)
+  retry[0]!.click()
+  await flush()
+  expect(queries).toEqual(["playwright", "playwright"])
+  expect(node.textContent).not.toContain("网络连接失败，请重试。")
+  expect(node.querySelector("[data-source-retry]")).toBeNull()
+})
+
 test("R12 B5 typing coalesces source queries without delaying the initial search",async()=>{
  const {jest}=await import("bun:test")
  const queries:string[]=[]

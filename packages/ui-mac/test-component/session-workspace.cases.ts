@@ -294,12 +294,13 @@ describe("REQ-125 session workspace real Solid mount", () => {
     expect(status()!.getAttribute("role")).toBe("status")
   })
 
-  // `#1946`(DESIGN-v033 §4.8):运行中按阶段显示真实已等待时长(取阶段的 since),不编百分比、不设上限;沿用已批的时长文案。
-  test("running status shows how long the current turn phase has been waiting, from the phase's real start", async () => {
+  // `#1946`(DESIGN-v033 §4.8,R1 audit):运行中按阶段说它在做什么(没有阶段 ⇒ 沿用「正在生成」),并显示该阶段真实已等待时长
+  // (取阶段的 since),不编百分比、不设上限;时长每秒在变,对读屏隐藏,只让阶段变化被播报。
+  test("running status names the current turn phase and shows how long it has been waiting, from the phase's real start", async () => {
     const host = mount()
     await flush()
     const status = () => host.querySelector<HTMLElement>("[data-codepuppy-session-status]")
-    const runningIn = (phase: { kind: "awaiting-first-token" | "running-tool"; since: number; toolCallID?: string } | undefined) =>
+    const runningIn = (phase: { kind: "admitted" | "awaiting-first-token" | "streaming" | "running-tool"; since: number; toolCallID?: string } | undefined) =>
       runtime.setSessionWorkspaceSnapshot({
         identity: { serverKey: "sidecar", directory: "/tmp/workspace", sessionID: "ses_running" },
         project: "workspace",
@@ -307,16 +308,26 @@ describe("REQ-125 session workspace real Solid mount", () => {
         activity: "running",
         ...(phase ? { phase: phase as never } : {}),
       })
+    const elapsed = () => status()!.querySelector<HTMLElement>("[data-codepuppy-turn-phase]")!
     runningIn(undefined)
     await flush()
     expect(status()!.textContent).toBe("正在生成")
+    runningIn({ kind: "admitted", since: Date.now() - 2_400 })
+    await flush()
+    expect(status()!.textContent).toBe("正在准备2 秒")
     runningIn({ kind: "awaiting-first-token", since: Date.now() - 12_400 })
     await flush()
-    expect(status()!.textContent).toBe("正在生成12 秒")
-    expect(status()!.querySelector<HTMLElement>("[data-codepuppy-turn-phase]")!.dataset.codepuppyTurnPhase).toBe("awaiting-first-token")
+    expect(status()!.textContent).toBe("等待回复12 秒")
+    expect(elapsed().dataset.codepuppyTurnPhase).toBe("awaiting-first-token")
+    expect(elapsed().getAttribute("aria-hidden")).toBe("true")
+    runningIn({ kind: "streaming", since: Date.now() - 3_400 })
+    await flush()
+    expect(status()!.textContent).toBe("正在回复3 秒")
     runningIn({ kind: "running-tool", since: Date.now() - 125_000, toolCallID: "call_1" })
     await flush()
-    expect(status()!.textContent).toBe("正在生成2 分 5 秒")
+    expect(status()!.textContent).toBe("正在使用工具2 分 5 秒")
+    expect(status()!.dataset.codepuppySessionStatus).toBe("running")
+    expect(elapsed().getAttribute("aria-hidden")).toBe("true")
   })
 
   test("breadcrumb shows the project name, and no legacy α glyph when the project name is missing", async () => {

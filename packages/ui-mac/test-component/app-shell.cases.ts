@@ -942,6 +942,40 @@ describe("对话左栏", () => {
     }
   })
 
+  // R1 审计(Codex + Gemini):离开会话(新对话 / 首页)后再打开同一个会话,它所在的收起项目也要展开。
+  test("#1927 离开会话再回到它:用户收起的项目在重新打开那个会话时照样展开并滚到那一行", async () => {
+    const sidebarState = await import("../src/renderer/sidebar/sidebar-state")
+    const shell = await import("../src/renderer/shell/index")
+    const fake = fakeProjects([project("/work/app", [session("s1", "修复登录", "/work/app")])])
+    const [active, setActive] = createSignal<string | undefined>("s1")
+    const scrolled: string[] = []
+    const original = HTMLElement.prototype.scrollIntoView
+    HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
+      scrolled.push(text(this))
+    }
+    try {
+      mount(() =>
+        shell.ChatSidebar({ projects: fake.api, activeSessionId: active, onOpenSession: () => {}, onNewChat: () => {}, onOpenProject: () => {}, onSearch: () => {} }),
+      )
+      await flush(5)
+      const title = () => [...host.querySelectorAll<HTMLButtonElement>("button[aria-expanded]:not([aria-haspopup])")].find((button) => text(button) === "app")!
+      click(title())
+      await flush(5)
+      expect(title().getAttribute("aria-expanded")).toBe("false")
+      setActive(undefined)
+      await flush(5)
+      expect(title().getAttribute("aria-expanded")).toBe("false")
+      scrolled.length = 0
+      setActive("s1")
+      await flush(5)
+      expect(title().getAttribute("aria-expanded")).toBe("true")
+      expect(scrolled).toContain("修复登录")
+    } finally {
+      HTMLElement.prototype.scrollIntoView = original
+      sidebarState.setProjectCollapsed("/work/app", false)
+    }
+  })
+
   test("#1927 同名项目消歧:重名显示「名称 · 父目录名」,父目录也重名退到完整路径;已归档用同一规则", async () => {
     const shell = await import("../src/renderer/shell/index")
     const fake = fakeProjects([

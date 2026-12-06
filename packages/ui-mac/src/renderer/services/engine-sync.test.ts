@@ -549,6 +549,47 @@ describe("subagent tree, pending requests and generic forms (#1954)", () => {
     sync.dispose()
   })
 
+  test("a session tracked after an in-flight bootstrap took its subtree snapshot still gets its descendants, with no manual refresh", async () => {
+    ;(globalThis as { window?: unknown }).window ??= new EventTarget()
+    const B = "ses_b"
+    const BC = "ses_bc"
+    const engine = fakeEngine()
+    engine.state.sessions = [sessionInfo(S), sessionInfo(B), sessionInfo(BC, D, B)]
+    const { sync, state } = await connected(engine, async () => {})
+    const pending = createPendingRequests(sync)
+    // 打开过 S:重新引导在快照落下之后还要重读它 —— 这一步被拦住,引导就停在「快照已取、还没结束」。
+    await sync.session.sync(D, S)
+    const release = Promise.withResolvers<void>()
+    engine.state.hold = { path: `/api/session/${S}`, release: release.promise, data: sessionInfo(S) }
+    const before = engine.calls.length
+    engine.drop()
+    await waitFor(() => engine.calls.slice(before).some((call) => call.path === `/api/session/${S}`), "re-bootstrap reloading the opened session")
+    expect(ids(state.session)).toEqual([S, B])
+    // 停靠区这时才绑定 B:那次引导的快照里没有它。
+    sync.trackTree(D, B)
+    release.resolve()
+    await sync.directory(D).ready()
+    await waitFor(() => state.session.some((session) => session.id === BC), "B's child read after the bootstrap settles")
+    expect(pending.descendants(B)).toEqual([BC])
+    expect(engine.calls.filter((call) => call.path === "/api/session" && call.query.get("parentID") === B)).toHaveLength(1)
+    sync.dispose()
+  })
+
+  test("a session tracked before the bootstrap's snapshot is read once, by the bootstrap", async () => {
+    const B = "ses_b"
+    const BC = "ses_bc"
+    const engine = fakeEngine()
+    engine.state.sessions = [sessionInfo(S), sessionInfo(B), sessionInfo(BC, D, B)]
+    const { sync, state } = await connected(engine)
+    const refreshed = sync.directory(D).refresh()
+    sync.trackTree(D, B)
+    await refreshed
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(ids(state.session)).toEqual(ids([{ id: S }, { id: B }, { id: BC }]))
+    expect(engine.calls.filter((call) => call.path === "/api/session" && call.query.get("parentID") === B)).toHaveLength(1)
+    sync.dispose()
+  })
+
   test("forTree gathers the session's and its descendants' requests plus the directory's global bucket; within() bounds the tree", async () => {
     const engine = fakeEngine()
     engine.state.sessions = [sessionInfo(S), sessionInfo(C, D, S), sessionInfo(G, D, C), sessionInfo("ses_other")]

@@ -23,6 +23,8 @@ import { setAutomationOpen } from "../src/renderer/automations/automation-state"
 import { createSettingsStore, SettingsPage } from "../src/renderer/features/settings"
 import { CODEPUPPY_SETTINGS_DEFAULTS } from "../src/shared/settings-adapters"
 import { setLocale, t } from "../src/renderer/i18n"
+// 与外壳同口径:app-shell.tsx 在根部导入一次设计系统样式(含唯一令牌源),页面里的设计系统组件才有版式。
+import "../src/renderer/design-system/components.css"
 import "../src/renderer/codepuppy-ui/base.css"
 import "../src/renderer/codepuppy-ui/home.css"
 import "../src/renderer/codepuppy-ui/composer-reskin.css"
@@ -228,7 +230,8 @@ const modelContract = {
 /** 静态外壳占位:顶栏 + 窄轨 + 工作面(+ 可选侧栏),只用来核对页面的位置、留白与圆角。 */
 function Chrome(props: { title: string; sidebar?: boolean; children?: JSX.Element }) {
   return (
-    <div class="pv-root" data-sidebar={props.sidebar ? "open" : undefined}>
+    // `ui-root`:生产外壳根(design-system/spatial/app-shell.tsx)同款作用域 —— 设计系统的按钮重置与令牌在它下面生效。
+    <div class="ui-root pv-root" data-sidebar={props.sidebar ? "open" : undefined}>
       <div class="pv-topbar">
         <span class="pv-lights">
           <i />

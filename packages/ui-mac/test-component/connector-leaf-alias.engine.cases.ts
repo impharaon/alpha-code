@@ -1,5 +1,3 @@
-import { installedPackages } from "../src/main/packages-store/queries"
-import { pluginDataDirectory } from "../src/shared/installed-plugin-settings"
 import { layoutPaths } from "../src/main/user-data-layout"
 // SPEC-stored-credentials-fence AC-04 / BR-04(DESIGN-stored-credentials-fence §1 (d)、§4.1 resolveConnectorLeaf、§6 E10 后半)的真入口证明。
 // 宿主:嵌进 sidecar 的那台 OpenCode 2,配置是生产 `injectCodePuppyConfig` 的产物,装着真 ext(test-component/codepuppy-engine.ts)。
@@ -61,11 +59,6 @@ const FAKE = {
 }
 
 type Body = { config: { environment?: Record<string, string>; headers?: Record<string, string>; oauth?: Record<string, unknown> } }
-
-function pluginEnvironment(userData: string, name: string) {
-  const pkg = installedPackages(userData).find(pkg => pkg.entries.some(item => item.hostName === name))!
-  return { CLAUDE_PLUGIN_ROOT: pkg.root, CLAUDE_PLUGIN_DATA: pluginDataDirectory(path.join(userData, "data"), pkg.manifest.id) }
-}
 
 test("AC-04: enabling connectors in settings substitutes only each connector's own credential in its exact spelling; symlink / relative / case-variant / firmlink spellings, another connector's token, the platform credential and a BYOK key all reach the engine as empty strings, and the log names them without values", async () => {
   const name = "leaf-alias"
@@ -163,8 +156,8 @@ test("AC-04: enabling connectors in settings substitutes only each connector's o
   }
 
   const alpha = added.get("alpha")?.config.environment
+  // #1775 / DESIGN-v033-plugins-preview-office §4.8: bundled packages omit CLAUDE_PLUGIN_ROOT / CLAUDE_PLUGIN_DATA.
   expect(alpha).toEqual({
-    ...pluginEnvironment(userData, "alpha"),
     OWN: FAKE.alpha,
     VIA_LINK: "",
     VIA_RELATIVE: "",
@@ -252,7 +245,7 @@ test("① 审查 R1 第 3 / 7 条、实现期修订 1:连接器自己的令牌�
     fs.chmodSync(lockedFile, 0o600)
   }
   expect([...added.keys()].sort()).toEqual(["plainc", "secretc"])
-  expect(added.get("secretc")?.config.environment).toEqual({ ...pluginEnvironment(userData, "secretc"), TOKEN: "" })
+  expect(added.get("secretc")?.config.environment).toEqual({ TOKEN: "" })
   expect(results.plainc!.every((result) => result.status !== "unavailable")).toBe(true)
   expect(results.secretc!.every((result) => result.status !== "unavailable")).toBe(true)
 }, 120_000)

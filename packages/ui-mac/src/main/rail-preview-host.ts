@@ -909,10 +909,10 @@ export async function openRailPreviewHighFidelity(
   const ready = deps?.libreoffice()
   const python = deps?.python()
   if (!deps || !ready || !python) return { ok: false, code: "runtime-not-ready" }
-  highFidelityInFlight.get(sender)?.abort()
+  // 这也是一次打开:还在核验的产物打开等更早的打开就此作废(不在 PDF 底下再冒出一个原生视图);上一个高保真转换一并取消。
+  const generation = nextOpenGeneration(sender)
   const controller = new AbortController()
   highFidelityInFlight.set(sender, controller)
-  const generation = openGeneration.get(sender) ?? 0
   const current = () => !controller.signal.aborted && (openGeneration.get(sender) ?? 0) === generation
   const superseded: HighFidelityOpenResult = { ok: false, code: "invalid", detail: "superseded by a newer preview" }
   try {

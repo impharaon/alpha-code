@@ -47,8 +47,10 @@ export function NativeDocument(props: {
   onRefused?: (result: Extract<NativeDocumentOpenResult, { ok: false }>) => void
   /** 当前视图的进程意外退出。 */
   onCrashed?: () => void
-  /** Office 版式宿主页报渲染失败。 */
+  /** Office 版式宿主页报渲染失败(PPTX 转换在途时推迟到转换失败才报)。 */
   onOfficeFailed?: (detail: string) => void
+  /** PPTX 已换到转换出的 PDF:之前的版式失败提示不再相关。 */
+  onOfficeRecovered?: () => void
   /** html 载体的拦截条目数(隔离条用)。 */
   onBlocked?: (count: number) => void
   quickLook?: () => void
@@ -66,7 +68,15 @@ export function NativeDocument(props: {
     let live = true
     const owned = new Set<string>()
     let officeReported = false
+    // 转换在途时,原生版式的失败先记下:转换成功就换到 PDF、这条失败不再相关;转换失败才报出去。
+    let converting = false
+    let deferredOfficeFailure: string | undefined
 
+    const reportOfficeFailure = (detail: string) => {
+      if (officeReported) return
+      officeReported = true
+      props.onOfficeFailed?.(detail)
+    }
     const accept = (id: string, next: RailPreviewStatus) => {
       if (!live || !next.ok) return
       batch(() => {
@@ -74,9 +84,10 @@ export function NativeDocument(props: {
         setStatus(next)
       })
       props.onBlocked?.(next.blockedPaths.length)
-      if (next.office?.status === "failed" && !officeReported) {
-        officeReported = true
-        props.onOfficeFailed?.(next.office.detail || next.office.code)
+      if (next.office?.status === "failed") {
+        const detail = next.office.detail || next.office.code
+        if (converting) deferredOfficeFailure ??= detail
+        else reportOfficeFailure(detail)
       }
     }
     const refresh = (id: string) =>
@@ -93,31 +104,56 @@ export function NativeDocument(props: {
       if (event.reason === "crashed") props.onCrashed?.()
     })
 
-    const upgrade = async () => {
-      const hf = props.io.highFidelity
-      if (!hf) return
-      const plan = await hf.plan()
-      if (!live || plan.engine !== "pdf") return
+    /** 请 main 转换并暂存一个已就绪的 PDF 视图,拿到就换过去;拿不到返回 false。 */
+    const adoptHighFidelity = async (hf: NonNullable<NativeDocumentIO["highFidelity"]>) => {
       const result = await hf.open(boundsOf(element))
-      if (!result.ok) return
-      if (!live) return props.io.close(result.previewId)
+      if (!result.ok) return false
+      if (!live) {
+        props.io.close(result.previewId)
+        return true
+      }
       owned.add(result.previewId)
       const next = await props.io.status(result.previewId)
       // 暂存视图回来时已就绪:状态与目标一起换,占位不经过「没有目标」那一刻。
-      if (live && next.ok && next.load === "ready") accept(result.previewId, next)
+      if (!live || !next.ok || next.load !== "ready") return false
+      accept(result.previewId, next)
+      props.onOfficeRecovered?.()
+      return true
     }
 
-    void props.io.open(boundsOf(element)).then((result) => {
+    const openNative = async () => {
+      const result = await props.io.open(boundsOf(element))
       if (!live) {
         if (result.ok) props.io.close(result.previewId)
-        return
+        return false
       }
-      if (!result.ok) return props.onRefused?.(result)
+      if (!result.ok) {
+        props.onRefused?.(result)
+        return false
+      }
       owned.add(result.previewId)
       setCurrent(result.previewId)
       refresh(result.previewId)
-      if (props.kind === "office-pptx") void upgrade()
-    })
+      return true
+    }
+
+    const start = async () => {
+      const hf = props.kind === "office-pptx" ? props.io.highFidelity : undefined
+      // PPTX 先问计划(零成本):已有缓存的 PDF 直接用它,不先开一个马上要被换掉的原生视图。
+      const plan = hf ? await hf.plan().catch(() => undefined) : undefined
+      if (!live) return
+      if (hf && plan?.engine === "pdf" && plan.cached) {
+        if ((await adoptHighFidelity(hf)) || !live) return
+      }
+      const pdf = hf && plan?.engine === "pdf" && !plan.cached ? hf : undefined
+      if (pdf) converting = true
+      if (!(await openNative())) return
+      if (!pdf) return
+      const adopted = await adoptHighFidelity(pdf)
+      converting = false
+      if (!adopted && live && deferredOfficeFailure !== undefined) reportOfficeFailure(deferredOfficeFailure)
+    }
+    void start()
 
     onCleanup(() => {
       live = false

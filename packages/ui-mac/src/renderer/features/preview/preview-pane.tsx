@@ -331,6 +331,7 @@ function ArtifactRailPreview(props: { source: Source<"RunArtifact">; kind: RailP
           onRefused={(result) => setFailure(result.reason ?? `无法在预览中打开(${result.code})`)}
           onCrashed={() => setFailure("预览进程意外退出")}
           onOfficeFailed={setOfficeFailure}
+          onOfficeRecovered={() => setOfficeFailure(undefined)}
           quickLook={() => void window.api.runArtifacts.quickLook(identity)}
           openWith={() => void window.api.runArtifacts.openExternal(identity.directory, identity.runId, identity.artifactId)}
         />

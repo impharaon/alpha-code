@@ -99,6 +99,23 @@ it.live("spreadsheet references and amounts in instruction prose stay literal an
   expect(yield* render("Fill =SUM($B$5:$B$9) for $1", "opencode", "a b c d e f g h i j")).toBe("Fill =SUM($B$5:$B$9) for a b c d e f g h i j")
 }))
 
+// #1944:整数金额 `$100` 与位置参数同形,但没有哪个用户参数填得到它 —— 它不算「用掉了参数」,原样留在正文里,
+// 用户的文件名与任务照常接到末尾。真正声明了的位置($1、$2…)照旧替换,缺了的照旧留空。
+it.live("an integer amount that no argument fills stays literal and does not swallow the user's request", () => Effect.gen(function* () {
+  const request = "季度.xlsx 算毛利率"
+  expect((yield* runCommand({ template: "Budget $100." }, {})).prompts).toEqual(["Budget $100.\n\ngo"])
+  const location = yield* Location.Service
+  const render = (source: string, syntax: "claude" | "codex" | "opencode", rawArguments = request) =>
+    Effect.promise(() => renderPackageInstruction(location, { parts: [source], rawArguments, arguments: [], syntax, cwd: location.directory }))
+  expect(yield* render("Budget $100.", "claude")).toBe("Budget $100.\n\nARGUMENTS: " + request)
+  expect(yield* render("Budget $100.", "codex")).toBe("Budget $100.\n\nARGUMENTS: " + request)
+  expect(yield* render("Budget $100.", "opencode")).toBe("Budget $100.\n\n" + request)
+  // 同段里有真位置参数:$1 拿到全部参数(它是最后一个声明的位置),$100 仍是金额。
+  expect(yield* render("Analyze $1. Budget $100.", "opencode")).toBe("Analyze " + request + ". Budget $100.")
+  // 声明了却没给的位置仍按原语义留空。
+  expect(yield* render("Compare $1 with $2", "opencode", "a")).toBe("Compare a with")
+}))
+
 it.live("native and package inline shells inherit process PATH and HOME", () => Effect.gen(function* () {
   const source = "!`printf '%s\\n%s' \"$PATH\" \"$HOME\"`"
   const expected = process.env.PATH + "\n" + process.env.HOME

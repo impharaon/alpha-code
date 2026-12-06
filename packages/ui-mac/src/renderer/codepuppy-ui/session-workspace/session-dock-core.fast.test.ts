@@ -257,16 +257,17 @@ describe("createComposerDraftStash:per-identity 草稿暂存,门翻转不丢草�
     expect(stash.restore(x)).toBeUndefined()
   })
 
-  test("有界(I7):容量帽 LRU 淘汰最旧 + 单条文本帽截断", () => {
-    const stash = createComposerDraftStash({ capacity: 3, maxTextLength: 5 })
+  test("有界(I7):容量帽 LRU 淘汰最旧;单条文字原样存、不截断(#1957)", () => {
+    const stash = createComposerDraftStash({ capacity: 3 })
     stash.capture("k0", draft("a"))
     stash.capture("k1", draft("b"))
     stash.capture("k2", draft("c"))
     stash.capture("k3", draft("d")) // 超容量 3 → 淘汰最旧 k0
     expect(stash.restore("k0")).toBeUndefined()
     expect(stash.restore("k3")).toEqual(draft("d"))
-    stash.capture("kt", draft("0123456789")) // 超文本帽 5 → 截断
-    expect(stash.restore("kt")).toEqual(draft("01234"))
+    const long = "0123456789".repeat(2_001) // 输入框不限长,暂存也不截
+    stash.capture("kt", draft(long))
+    expect(stash.restore("kt")?.text === long).toBe(true)
   })
 
   test("I8:草稿按身份三元组隔离,不跨会话/服务器/目录泄漏", () => {

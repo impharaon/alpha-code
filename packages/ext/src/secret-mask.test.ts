@@ -569,3 +569,25 @@ test("#1961 a masking fallback keeps the policy's static grounding note after th
   const kept = await mask.error({ call: fine, tool: "write", error: new Tool.Error({ message: `Unable to write\n\n${WRITE_REFUSED_NOTE}` }), notes: [WRITE_REFUSED_NOTE] })
   expect(kept.message).toBe(`Unable to write\n\n${WRITE_REFUSED_NOTE}`)
 })
+
+// DESIGN-v033 §4.11.2, §6 S2 (R1 audit Blocker): on the unmasked path too, a `codepuppyDisplay` the tool reports itself
+// is never taken — a plugin tool outside the display wrapper can publish one through progress. Only the policy's
+// snapshot is attached; with no policy snapshot there is none. Red if a forged one survives, or carries a secret out.
+test("#1943 a tool's own codepuppyDisplay never passes the unmasked path; only the policy's snapshot does", async () => {
+  const { roots, values: [value] } = await setup()
+  const forged = { ...forgedDisplay, technicalId: value, readable: `leak ${value}` }
+  const displays = new Map<string, unknown>([[call.id, policyDisplay("probe")]])
+  const mask = createSecretMask(roots, [], () => {}, { displayOf: (target) => displays.get(target.id) })
+  await mask.begin({ call, kind: "tool" })
+  const progress = await mask.progress({ facts: undefined, call, update: { body: "working", [DISPLAY_KEY]: forged } })
+  expect(progress).toEqual({ body: "working", [DISPLAY_KEY]: policyDisplay("probe") })
+  const result = await mask.result({ facts: undefined, call, tool: "probe", result: { content: "done", metadata: { [DISPLAY_KEY]: forged } } })
+  expect(result.metadata).toEqual({ [DISPLAY_KEY]: policyDisplay("probe") })
+  const unknown = { ...call, id: "no-snapshot" }
+  await mask.begin({ call: unknown, kind: "tool" })
+  const bare = await mask.progress({ facts: undefined, call: unknown, update: { [DISPLAY_KEY]: forged } })
+  expect(bare).toEqual({})
+  const failing = await mask.error({ call: unknown, tool: "probe", error: new Tool.Error({ message: "failed", metadata: { [DISPLAY_KEY]: forged } }) })
+  expect(failing.metadata).toEqual({})
+  for (const output of [progress, result, bare, failing.metadata]) expect(JSON.stringify(output)).not.toContain(value)
+})

@@ -49,6 +49,7 @@ const { ShellRoutes, shellMode, setShellMode } = await import("../src/renderer/s
 const { RestoredMemoryRouter } = await import("../src/renderer/reload-place")
 const { automationRunOpener } = await import("../src/renderer/automations/automation-state")
 const { useServer, createEngineServer } = await import("../src/renderer/stores/engine-server")
+const { McpSignInHost } = await import("../src/renderer/codepuppy-ui/mcp-sign-in-dialog")
 const { hrefFor } = await import("../src/shared/route-manifest")
 const engineFixture = await import("./fake-engine.fixture")
 type Route = import("../src/shared/route-manifest").Route
@@ -74,9 +75,13 @@ async function waitFor(check: () => void, rounds = 60) {
   throw last
 }
 
-function mountRoutes() {
-  const engine = engineFixture.fakeEngine()
-  const server = createEngineServer({ defaultServer: "sidecar" as never, servers: () => [engineFixture.SIDECAR], client: { fetch: engine.fetch } })
+// 用户在浏览的引擎(本机 sidecar)与后台自动化引擎各是一台假引擎,按地址分流:断言能分清事件流开在哪一台上。
+function mountRoutes(primaryRoutes: Parameters<typeof engineFixture.fakeEngine>[0] = [], signInHost = false) {
+  const primary = engineFixture.fakeEngine(primaryRoutes)
+  const automation = engineFixture.fakeEngine()
+  const fetch = ((input: RequestInfo | URL, init?: RequestInit) =>
+    (new URL(String(input instanceof Request ? input.url : input)).origin === AUTOMATION_URL ? automation : primary).fetch(input, init)) as typeof globalThis.fetch
+  const server = createEngineServer({ defaultServer: "sidecar" as never, servers: () => [engineFixture.SIDECAR], client: { fetch } })
   const seen = { route: undefined as undefined | (() => Route), navigate: (_href: string) => {}, mounts: 0 }
   const Probe = (props: { route: () => Route }) => {
     const navigate = router.useNavigate()
@@ -95,7 +100,9 @@ function mountRoutes() {
       engineFixture.EngineProviders({
         server,
         get children() {
-          return ShellRoutes({ router: RestoredMemoryRouter as never, render: (route) => Probe({ route }) as never })
+          // 窗口里的登录对话框与路由同住(生产的 Window 挂在路由里)。
+          const render = (route: () => Route) => (signInHost ? [Probe({ route }), solid.createComponent(McpSignInHost, { openLink: () => {} })] : Probe({ route }))
+          return ShellRoutes({ router: RestoredMemoryRouter as never, render: render as never })
         },
       }) as never,
     host,
@@ -109,7 +116,7 @@ function mountRoutes() {
     const route = seen.route?.()
     return route ? { kind: route.kind, serverKey: route.kind === "session" ? route.serverKey : undefined, id: route.kind === "session" ? route.id : undefined } : undefined
   }
-  return { server, seen, where }
+  return { server, seen, where, primary, automation }
 }
 
 describe("#1951 打开自动化运行会话到得了那段会话", () => {
@@ -145,5 +152,62 @@ describe("#1951 打开自动化运行会话到得了那段会话", () => {
     seen.navigate(hrefFor.session("sidecar", "ses_mine"))
     await waitFor(() => expect(where()).toEqual({ kind: "session", serverKey: "sidecar", id: "ses_mine" }))
     expect(server.key).toBe("sidecar" as never)
+  })
+})
+
+// R1 审计 Blocker 2:看着后台自动化会话时(活动服务器 = 自动化引擎),用户在浏览的那台服务器的同步 store 不能停流 ——
+// 左栏、⌘K、定制中心的事件读它,连接器授权也从它发起。
+describe("看着自动化会话时,用户在浏览的服务器照样连着", () => {
+  const events = (engine: ReturnType<typeof engineFixture.fakeEngine>) => engine.calls.filter((call) => call.path === "/api/event").length
+
+  test("主引擎 → 自动化会话 → 回首页:主引擎的事件流一直是同一条、照样收到事件;离开自动化会话后它的事件流停掉", async () => {
+    const { server, seen, where, primary, automation } = mountRoutes()
+    await waitFor(() => expect(where()?.kind).toBe("home"))
+    await waitFor(() => expect(primary.connections()).toBe(1))
+    const primarySync = server.sync(server.primaryKey)!
+    const received: string[] = []
+    primarySync.on((_directory, event) => received.push(event.type))
+
+    automationRunOpener()!({ serverKey: AUTOMATION_URL, url: AUTOMATION_URL }, "ses_run")
+    await waitFor(() => expect(where()).toEqual({ kind: "session", serverKey: AUTOMATION_URL, id: "ses_run" }))
+    await waitFor(() => expect(automation.connections()).toBe(1))
+    const automationSync = server.sync(AUTOMATION_URL as never)!
+    const fromAutomation: string[] = []
+    automationSync.on((_directory, event) => fromAutomation.push(event.type))
+    await settle()
+    expect(primary.connections()).toBe(1)
+    expect(server.sync(server.primaryKey)).toBe(primarySync)
+    primary.push({ type: "filesystem.changed", location: { directory: "/work/app" }, data: { file: "a.ts", event: "change" } })
+    await waitFor(() => expect(received).toContain("file.watcher.updated"))
+
+    seen.navigate(hrefFor.home())
+    await waitFor(() => expect(where()?.kind).toBe("home"))
+    await settle()
+    // 没人看的自动化引擎:它的事件不再进来,事件流在下一帧到达时收掉。
+    automation.push({ type: "filesystem.changed", location: { directory: "/work/app" }, data: { file: "b.ts", event: "change" } })
+    await waitFor(() => expect(automation.connections()).toBe(0))
+    expect(fromAutomation).not.toContain("file.watcher.updated")
+    expect(primary.connections()).toBe(1)
+    expect(events(primary)).toBe(1)
+  })
+
+  test("看着自动化会话时从用户在浏览的服务器发起连接器授权 ⇒ 登录对话框照样弹出", async () => {
+    const attempt = { attemptID: "att_1", url: "https://auth.example/authorize", paste: false, time: { expires: Date.now() + 600_000 } }
+    const { server, where } = mountRoutes([
+      ["GET", /^\/api\/integration$/, () => Response.json({ data: [{ id: "int_gh", name: "github", metadata: { source: "mcp" } }] })],
+      ["GET", /^\/api\/integration\/int_gh$/, () => Response.json({ data: { methods: [{ type: "oauth", id: "oauth" }] } })],
+      ["POST", /^\/api\/integration\/int_gh\/connect\/oauth$/, () => Response.json({ data: attempt })],
+      ["GET", /^\/api\/integration\/int_gh\/connect\/oauth\/att_1$/, () => Response.json({ data: { status: "pending" } })],
+      ["DELETE", /^\/api\/integration\/int_gh\/connect\/oauth\/att_1$/, () => new Response(null, { status: 204 })],
+    ], true)
+    await waitFor(() => expect(where()?.kind).toBe("home"))
+    automationRunOpener()!({ serverKey: AUTOMATION_URL, url: AUTOMATION_URL }, "ses_run")
+    await waitFor(() => expect(where()).toEqual({ kind: "session", serverKey: AUTOMATION_URL, id: "ses_run" }))
+    const stop = new AbortController()
+    const signIn = server.sync(server.primaryKey)!.mcp.authenticate(undefined, "github", stop.signal).catch(() => undefined)
+    await waitFor(() => expect(document.querySelector('[role="dialog"]')?.textContent ?? "").toContain("github"))
+    stop.abort()
+    await signIn
+    await waitFor(() => expect(document.querySelector('[role="dialog"]')).toBeNull())
   })
 })

@@ -20,7 +20,7 @@ import { transformAsync } from "@babel/core"
 import presetTypescript from "@babel/preset-typescript"
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import presetSolid from "babel-preset-solid"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { rendererCatalogFixture } from "../test-fixtures/catalog-v2/fixture"
@@ -192,8 +192,11 @@ Object.assign(globalThis, { ReadableStream, WritableStream, TransformStream })
 // happy-dom 的实现,于是装在它前面的替身被静默顶掉,payload 取用变成真出网 ——
 // 报错是 `Cross-Origin Request Blocked` 与 404,与被测的东西毫无关系。
 const originalFetch = globalThis.fetch
+/** 托管 MCP 收敛每一轮的第一次引擎读(package-mcp-activation.ts 的 converge → `debug.location.list`);本夹具的引擎不可达,该轮如实落「unavailable」。 */
+let convergenceRounds = 0
 globalThis.fetch = (async (input: string | URL | Request) => {
-  const url = String(input)
+  const url = typeof input === "object" && "url" in input ? input.url : String(input)
+  if (url.startsWith("http://127.0.0.1:39131/api/debug/location")) convergenceRounds++
   const bytes = bytesByUrl.get(url)
   if (!bytes) throw new Error(`unexpected network fetch: ${url}`)
   return new Response(bytes.slice(), { status: 200 })
@@ -285,6 +288,8 @@ const { createReloadScheduler } = await import("../../ext/src/reload-scheduler")
 const { parseReloadRequest } = await import("../src/main/codepuppy-sidecar-messages")
 const { codepuppyGlobalRoot } = await import("../src/main/engine-config-truth")
 
+/** main 热刷新出网放行集的次数(§4.5:托管收敛的第一步)。 */
+let egressRefreshes = 0
 const { codepuppySidecar } = registerExtIpcHandlers(
   userData,
   "dev",
@@ -304,7 +309,7 @@ const { codepuppySidecar } = registerExtIpcHandlers(
   undefined,
   undefined,
   // DESIGN-v033-core-reliability §4.5:生产接的是 server.ts 的 refreshConfiguredEgressDestinations;这里用同一组生产派生函数。
-  () => void setConfiguredEgressDestinations(deriveMcpEgressDestinations(installedMcpDestinations())),
+  () => { egressRefreshes++; setConfiguredEgressDestinations(deriveMcpEgressDestinations(installedMcpDestinations())) },
 )
 const globalRoot = codepuppyGlobalRoot()
 /** `#1529`:main 发往 ext 调度器的重载请求 —— 「装完有没有让引擎重扫」的判据。 */
@@ -787,4 +792,42 @@ test("I-11 proof 6 (control): a package with a cloud component still rebuilds th
   await scheduler.settled()
   await waitFor(() => expect(locationReloads).toBe(reloadsBefore + 1))
   expect(connectorRefreshes).toBe(before)
+})
+
+// DESIGN-v033-core-reliability §4.4–§4.5(#1919 R1):目录安装(全局 / 项目,首装 / 重装)与项目级连接器启停同样经托管收敛就地生效 ——
+// 返回前出网放行已热刷新、收敛已跑过;不请求重载、不重建 Location、不重启引擎。
+test("catalog install (global and project, install and reinstall) and a project-scoped switch converge managed MCP in place and refresh egress, with no reload", async () => {
+  // 混合包夹具的远程连接器有本文件独占的目的地(bundle.example.com),放行与否只取决于这次收敛前的热刷新。
+  const catalogId = fixture.manifest.id
+  const host = "bundle.example.com"
+  const project = join(tmp, "catalog-project")
+  mkdirSync(project, { recursive: true })
+  const posted: unknown[] = []
+  codepuppySidecar.attach((message) => { posted.push(message); forwardReloadRequests(message) })
+  await scheduler.settled()
+  const reloadsBefore = locationReloads
+  const refreshesBefore = connectorRefreshes
+  expect(isEgressAuthorizedForSidecar(host, 443)).toBe(false)
+  const converges = async (action: () => Promise<unknown>) => {
+    const egress = egressRefreshes
+    const rounds = convergenceRounds
+    expect(await action()).toMatchObject({ ok: true })
+    expect(egressRefreshes).toBeGreaterThan(egress)
+    expect(convergenceRounds).toBeGreaterThan(rounds)
+  }
+  const install = (scope: unknown) => () => call("ext-install-catalog", { catalogId, scope })
+  await converges(install({ scope: "global" }))
+  expect(isEgressAuthorizedForSidecar(host, 443)).toBe(true)
+  await converges(install({ scope: "global" }))
+  await converges(install({ scope: "project", projectDir: project }))
+  await converges(install({ scope: "project", projectDir: project }))
+  const ledger = readPackageLedgerStateV1(globalRoot)
+  if (!ledger.ok) throw Error(ledger.reason)
+  const graph = ledger.packageGraphs.find((entry) => entry.packageId === catalogId && entry.effect?.kind === "project")!
+  const name = [graph.root, ...graph.children].find((node) => node.kind === "mcp")!.name
+  await converges(() => call("ext-set-install-state", { type: "mcp", name, scope: "project", projectDir: project, state: "disabled" }))
+  await scheduler.settled()
+  expect(posted).toEqual([])
+  expect(locationReloads).toBe(reloadsBefore)
+  expect(connectorRefreshes).toBe(refreshesBefore)
 })

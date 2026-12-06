@@ -202,13 +202,16 @@ export function attachCredentialPublication(publication: Publication): { receive
 
 /**
  * 表内存放点写入非空值之后同步调用:当前这一代在场 ⇒ 现建整表、带新 revision 发出并记入在途;不在场 ⇒ 不做事(下一代的 T1 含它);
- * 发送抛 ⇒ 按该代已退出处理。从不抛,不让写入失败。
+ * 读表抛 ⇒ 这一代这次不发、不记在途,仍留在登记里(同 push();#1919 R1);发送抛 ⇒ 按该代已退出处理。从不抛,不让写入失败。
  */
 export function credentialStoreWritten(): void {
   for (const generation of publications) {
+    let credentials: CodePuppyCredentials
+    try { credentials = generation.table() }
+    catch { continue }
     const revision = ++revisions
     inFlight.set(revision, { generation, done: Promise.withResolvers<void>() })
-    try { generation.post({ type: "credentials", revision, credentials: generation.table() }) }
+    try { generation.post({ type: "credentials", revision, credentials }) }
     catch { publications.delete(generation); settle(generation) }
   }
   for (const wake of storeWrites) wake()

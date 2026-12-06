@@ -176,7 +176,7 @@ const firstGlobalPage = [
 ]
 const { fakeEngine, fakeEngineServer, EngineProviders, SIDECAR } = await import("./fake-engine.fixture")
 type FakeEngine = ReturnType<typeof fakeEngine>
-const engineRoutes = (): Parameters<typeof fakeEngine>[0] => [
+const engineRoutes = (): NonNullable<Parameters<typeof fakeEngine>[0]> => [
   ["GET", /^\/api\/info$/, () => {
     healthProbes++
     return healthReachable ? Response.json({ version: "2.2.6" }) : Response.json({ message: "starting" }, { status: 503 })

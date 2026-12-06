@@ -96,7 +96,7 @@ packages/ui-mac/src/renderer/dev/surface-map-inspector.tsx	intrinsic-control	8
 packages/ui-mac/src/renderer/dev/surface-map-inspector.tsx	role-spoof	1
 packages/ui-mac/src/renderer/extensions/builtin-controls-panel.tsx	html-title	2
 packages/ui-mac/src/renderer/extensions/builtin-controls-panel.tsx	intrinsic-control	9
-packages/ui-mac/src/renderer/extensions/cloud-form-box.tsx	intrinsic-control	14
+packages/ui-mac/src/renderer/extensions/cloud-form-box.tsx	intrinsic-control	12
 packages/ui-mac/src/renderer/extensions/ext-authz.tsx	intrinsic-control	1
 packages/ui-mac/src/renderer/extensions/ext-presentation.tsx	html-title	1
 packages/ui-mac/src/renderer/extensions/ext-presentation.tsx	intrinsic-control	7

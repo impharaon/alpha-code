@@ -33,6 +33,7 @@ import { initialDesiredState } from "../../shared/ext-install-policy"
 import { projectLabel } from "../sidebar/route"
 import { subscribeAuthState } from "../auth-recovery"
 import { PluginSourceResults, PluginSourceChoices } from "./plugin-source-results"
+import { PrerequisiteBadges } from "./package-capabilities"
 import type { PreparedPluginSourceV1, PreparePluginSourceInputV1 } from "../../main/plugin-sources"
 import type { PackageUpdateCheckV1 } from "../../shared/plugin-install"
 import { BuiltinControlsPanel } from "./builtin-controls-panel"
@@ -1519,6 +1520,8 @@ export function ExtensionHub(props: {
           <div class="codepuppy-ext-kit-desc" data-package-need={needsSetup() ? "" : undefined}>
             {packageCopy(view().presentation).description}
           </div>
+          {/* §4.5(`#1949`):说明下方列出全部前提,每项一个徽标,放不下就换行。 */}
+          <PrerequisiteBadges items={view().prerequisites.items.map((item) => ({ id: item.prerequisiteId, label: item.label, required: item.required }))} />
           <Show when={view().ownership}>{(ownership) => <small>{ownership().authored} · {t(packageSupportTierKey(ownership().supportTier))}</small>}</Show>
           <Show when={view().presentation.category || view().presentation.license || view().presentation.runtimeDep || view().presentation.tools?.length}>
             <small>{[view().presentation.category, view().presentation.license, view().presentation.runtimeDep, view().presentation.tools?.join(", ")].filter(Boolean).join(" · ")}</small>
@@ -2501,7 +2504,7 @@ export function ExtensionHub(props: {
                     sessionBusyFor={(id) => sessionBusy() === id}
                     onSessionToggle={runSessionToggle}
                   />}</Show>}>
-                    {(pack) => <><Show when={runtimePlugins.rows().find(item => item.packageId === pack().packageId && item.scopeKey === (pack().effect?.projectPathHash ?? ""))}>{item => <RuntimePluginRow item={item()} changed={refreshRuntimePlugins} />}</Show><InstalledPackageDetail pack={pack()} label={packLabel(pack())} crumb={sectionLabel()} view={catalog().packages?.find((view) => view.catalogId === pack().packageId)} description={managedDescription(pack())} ext={ext} directory={projectDir()} menu={<MoreMenu id={`manage:${pack().packageId}`} label={t("codepuppy.ext.packageManageName", { name: packLabel(pack()) })} items={packageMenu(pack())} />} error={packErr()[pack().packageId]} onBack={() => setManagedPackageId(null)} /></>}
+                    {(pack) => <><Show when={runtimePlugins.rows().find(item => item.packageId === pack().packageId && item.scopeKey === (pack().effect?.projectPathHash ?? ""))}>{item => <RuntimePluginRow item={item()} changed={refreshRuntimePlugins} />}</Show><InstalledPackageDetail pack={pack()} label={packLabel(pack())} crumb={sectionLabel()} cloudReady={cloudReady()} cloudRecovering={cloudRecovering()} description={managedDescription(pack())} ext={ext} directory={projectDir()} menu={<MoreMenu id={`manage:${pack().packageId}`} label={t("codepuppy.ext.packageManageName", { name: packLabel(pack()) })} items={packageMenu(pack())} />} error={packErr()[pack().packageId]} onBack={() => setManagedPackageId(null)} /></>}
                   </Show>
                   </Show>
                 }

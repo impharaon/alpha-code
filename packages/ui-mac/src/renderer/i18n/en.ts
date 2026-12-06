@@ -820,6 +820,8 @@ export const dict = {
   "codepuppy.ext.cloudQuestion": "Research question",
   "codepuppy.ext.cloudCode": "Code to document",
   "codepuppy.ext.cloudTopic": "File content and requirements",
+  "codepuppy.ext.cloudDocType": "Document type",
+  "codepuppy.ext.cloudFieldRequired": "Fill in “{{name}}” first",
   "codepuppy.ext.cloudInputHint": "Leaving this page stops automatic saving",
   "codepuppy.ext.cloudPickResults": "Choose a results folder",
   "codepuppy.ext.cloudStart": "Start task",
@@ -942,6 +944,8 @@ export const dict = {
   "codepuppy.ext.packagePrerequisiteRequired": "Needs setup",
   "codepuppy.ext.packageRequired": "Required",
   "codepuppy.ext.packageOptional": "Optional",
+  "codepuppy.ext.packageCatalogGone": "The catalog no longer describes this package",
+  "codepuppy.ext.packageToolsNotConnected": "Not connected — its tools show once it connects",
   "codepuppy.ext.packageReasonTitle": "Why",
   "codepuppy.ext.packageReasonCompatible": "This extension package is compatible with your current Code Puppy version.",
   "codepuppy.ext.packageReasonPrerequisiteRequired":

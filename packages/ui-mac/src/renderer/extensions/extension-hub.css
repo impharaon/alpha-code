@@ -464,6 +464,24 @@ body[data-codepuppy-sidebar="open"] :where(.codepuppy-ext-page) {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* §4.5(`#1949`):前提徽标一行列全,放不下换行,不截断。 */
+.codepuppy-ext-prereqs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+.codepuppy-ext-prereqs .ui-badge {
+  height: auto;
+  min-height: 20px;
+  white-space: normal;
+}
+/* 能力视图里的组件名与工具名:一行放不下就换行。 */
+.codepuppy-ext-package-names {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
 /* 未能启用:说明写原因,用次级字(冻结稿审计 #18:只有红点与「未能启用」是红的) */
 .codepuppy-ext-kit-desc[data-err] {
   color: var(--a-text-secondary);

@@ -29,10 +29,11 @@ import { CAPABILITY_LABEL_KEYS, SHELF_CHIP_KEYS, curatedOf, foldDomains, isArchi
 import type { SessionToggleView } from "./ext-session-toggle"
 import type { CurationStatus } from "../../shared/catalog-curation"
 import type { CatalogPackageViewV1 } from "../../shared/catalog-package-view"
-import { packageComponentEntries, installedPackagePresentation, packageComponentPresentation, packagePresentation, packageRetainedReasonKey } from "./ext-package-presentation"
+import { installedPackagePresentation, packagePresentation, packageRetainedReasonKey } from "./ext-package-presentation"
 import { PackageAccountDialog } from "./package-account-dialog"
 import { extIpc } from "./ext-ipc"
 import type { NativeSourceRowV1 } from "../../shared/native-source-view"
+import { PackageCapabilitiesSection } from "./package-capabilities"
 
 /** What the detail page shows: a legacy catalog entry, a host-projected package, an engine agent
  *  (no catalog identity), or the injected platform cloud connector. */
@@ -150,7 +151,6 @@ export function NativeSourceDetail(props: {
 export function InstalledPackageDetail(props: {
   pack: InstalledPackageV1
   label: string
-  view?: CatalogPackageViewV1
   /** 名称下那一行说明:与列表行同一来源(目录视图 → 目录条目 → 组成类型)。 */
   description?: string
   ext: ExtensionsApi
@@ -159,9 +159,22 @@ export function InstalledPackageDetail(props: {
   error?: string
   /** 返回的去处(来源页签名),冻结稿 `#hub-manage` 的「‹ 连接器」。 */
   crumb?: string
+  /** 云表单的放行与「为什么不能点」(与目录云条目同一条门控)。 */
+  cloudReady?: boolean
+  cloudRecovering?: boolean
   onBack: () => void
 }) {
   const presentation = () => installedPackagePresentation(props.pack)
+  // §4.5 / R8:目录视图只管说明(没有 = null);已安装的能力只读包账本(读不出 = null,退回目录视图)。
+  const [catalogView] = createResource(
+    () => props.pack.packageId,
+    (packageId) => extIpc.packageDetail(packageId),
+  )
+  const [capabilities] = createResource(
+    () => ({ packageId: props.pack.packageId, digest: props.pack.installedGraphDigest, scope: props.pack.effect ? { project: props.pack.effect.projectPath } : ("global" as const) }),
+    (input) => extIpc.installedCapabilities(input.packageId, input.scope),
+  )
+  const view = () => (catalogView.error ? null : (catalogView() ?? null))
   const [authorization, { refetch }] = createResource(
     () => `${props.pack.packageId}:${JSON.stringify(props.ext.store.mcp)}`,
     () => extIpc.packageAuthorization(props.pack.packageId),
@@ -247,7 +260,7 @@ export function InstalledPackageDetail(props: {
           <div class="codepuppy-ext-dhead-t">
             <h2>{props.label}</h2>
           </div>
-          <p class="codepuppy-ext-dabout">{props.description ?? packageCopy(props.view?.presentation)?.description}</p>
+          <p class="codepuppy-ext-dabout">{props.description ?? packageCopy(view()?.presentation ?? undefined)?.description}</p>
         </div>
         <Show when={pending()} fallback={<Show when={props.pack.desiredState === "disabled"}><RowStatus tone="off" text={t("codepuppy.ext.packageOff")} /></Show>}>
           {(text) => <RowStatus tone="warn" text={text()} />}
@@ -324,21 +337,19 @@ export function InstalledPackageDetail(props: {
           <CodePuppySettingsTools open active directory={props.directory} api={window.api.toolPolicy} />
         </Show>
       </section>
+      <Show when={!catalogView.loading && !capabilities.loading}>
+        <PackageCapabilitiesSection
+          packageId={props.pack.packageId}
+          view={view()}
+          installed={capabilities.error ? undefined : (capabilities() ?? undefined)}
+          inventory={(() => { const result = policy.error ? undefined : policy(); return result?.ok ? result.inventory : undefined })()}
+          directory={props.directory}
+          cloudReady={props.cloudReady ?? false}
+          cloudRecovering={props.cloudRecovering ?? false}
+        />
+      </Show>
       <section class="codepuppy-ext-kv-sec">
         <h3>{t("codepuppy.ext.packageAbout")}</h3>
-        <div class="codepuppy-ext-kv-row">
-          <span class="k">{t("codepuppy.ext.packageIncludes")}</span>
-          <span class="v">
-            {[...new Set(packageComponentEntries(props.pack.components).map((component) => component.kind))]
-              .map((kind) =>
-                t("codepuppy.ext.packageComponentCount", {
-                  count: packageComponentEntries(props.pack.components).filter((component) => component.kind === kind).length,
-                  kind: typeLabel(kind as InstallReceipt["type"]),
-                }),
-              )
-              .join(" · ")}
-          </span>
-        </div>
         <div class="codepuppy-ext-kv-row">
           <span class="k">{t("codepuppy.ext.packageSource")}</span>
           <span class="v">
@@ -597,73 +608,13 @@ export function ExtensionDetail(props: {
           </FactRow>
         </Section>
 
-        {/* REQ-235:root 档案为 cloud@1 ⇒ 按 main 解码过的描述画表单。与 legacy 云条目同一条门控:
-            派发不要求已安装,只看 cloudReady(恢复中同样禁用,只是理由不同)。 */}
-        <Show when={(view().cloudEntries?.length ?? 0) > 0 || view().cloud}>
-          <Section title={t("codepuppy.ext.cloudPipelines")}>
-            <For each={view().cloudEntries ?? (view().cloud ? [{ id: view().catalogId, behavior: view().cloud! }] : [])}>
-              {(item) => (
-                <Show when={"fields" in item.behavior ? item.behavior as import("@codepuppy/kernel").CloudBehaviorV1 : undefined} fallback={
-                  <CloudFormBox entryId={item.id} spec={{ kind: "cloud", ...item.behavior as import("@codepuppy/kernel").CloudPipelineBehavior }} ready={props.cloudReady?.() ?? false} recovering={props.cloudRecovering?.() ?? false} />
-                }>{form => <CloudFormBox cloud={form()} ready={props.cloudReady?.() ?? false} recovering={props.cloudRecovering?.() ?? false} />}</Show>
-              )}
-            </For>
-          </Section>
-        </Show>
-
-        <Section title={t("codepuppy.ext.packageComponentsTitle")}>
-          {/* `#697` 第 5 跳:逐组件一行(root + 各 leaf),被跳过的组件带**具名原因**。
-              以前这里写死一行「包名 · 版本」—— 安全视图早就带着 components[] 与 skipReasonCode,
-              而用户在任何一步都看不到「这个包里有一件东西不会被装」。 */}
-          <For each={view().components}>
-            {(component) => {
-              const shown = packageComponentPresentation(component)
-              return (
-                <div
-                  class="codepuppy-ext-package-component"
-                  data-package-component={component.componentId}
-                  data-included={component.included ? "true" : "false"}
-                >
-                  <FactRow label={t(shown.roleKey as never)}>
-                    <code class="codepuppy-ext-package-component-id">{component.componentId}</code>
-                    <span class="codepuppy-ext-package-component-req" data-required={component.required ? "true" : "false"}>
-                      {t(shown.requirementKey as never)}
-                    </span>
-                    <span class="codepuppy-ext-package-component-state" data-included={component.included ? "true" : "false"}>
-                      {t(shown.stateKey as never)}
-                    </span>
-                  </FactRow>
-                  <Show when={shown.skipReasonKey}>
-                    {(reasonKey) => (
-                      <p class="codepuppy-ext-package-component-why" data-skip-reason={component.skipReasonCode}>
-                        {t(reasonKey() as never)}
-                      </p>
-                    )}
-                  </Show>
-                </div>
-              )
-            }}
-          </For>
-          <FactRow label={t("codepuppy.ext.packagePrerequisiteStatus")}>
-            <span class="codepuppy-ext-package-state" data-prerequisite={view().prerequisites.status}>
-              {t(presentation().prerequisiteKey)}
-            </span>
-          </FactRow>
-          <Show when={view().prerequisites.items.length > 0}>
-            <div class="codepuppy-ext-dtools">
-              <For each={view().prerequisites.items}>
-                {(item) => (
-                  <div class="codepuppy-ext-dtool">
-                    <code>{item.label}</code>
-                    <Show when={item.required}>
-                      <span>{t("codepuppy.ext.packageRequired")}</span>
-                    </Show>
-                  </div>
-                )}
-              </For>
-            </div>
-          </Show>
-        </Section>
+        {/* §4.5:安装前与已安装是同一个能力视图组件;这里的数据只来自目录视图。 */}
+        <PackageCapabilitiesSection
+          packageId={view().catalogId}
+          view={view()}
+          cloudReady={props.cloudReady?.() ?? false}
+          cloudRecovering={props.cloudRecovering?.() ?? false}
+        />
 
         <Section title={t("codepuppy.ext.packageReasonTitle")}>
           <p class="codepuppy-ext-dboundary">{t(presentation().reasonKey)}</p>

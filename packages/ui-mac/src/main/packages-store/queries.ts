@@ -30,6 +30,24 @@ export function installedPackages(userDataPath = desktopUserDataPath()) {
 }
 
 type InstalledRow = ReturnType<typeof installedPackages>[number]
+
+/** §4.5 / R8:一个已安装包的能力视图,只读账本;没有这一行、或账本读不出(`PackagesStoreError`)时为 null。 */
+export function installedPackageCapabilities(packageId: string, scope: "global" | { project: string }): InstalledPackageCapabilitiesV1 | null {
+  let rows: InstalledRow[]
+  try { rows = installedPackages() }
+  catch (cause) { if (cause instanceof PackagesStoreError) return null; throw cause }
+  const row = rows.find(item => item.manifest.id === packageId && (scope === "global" ? item.scope === "global" : item.scope !== "global" && item.scope.project === scope.project))
+  if (!row) return null
+  const manifest = row.manifest
+  return {
+    packageId,
+    scope: row.scope,
+    presentation: { displayName: manifest.presentation?.displayName ?? manifest.name, ...(manifest.description ? { description: manifest.description } : {}), version: manifest.version ?? "" },
+    components: row.entries.flatMap(({ entry, hostName }) => entry.kind === "skill" || entry.kind === "agent" || entry.kind === "command" || entry.kind === "mcp" || entry.kind === "cloud" ? [{ componentId: entry.id, kind: entry.kind, name: hostName }] : []),
+    cloudEntries: manifest.entries.flatMap(entry => entry.kind === "cloud" ? [{ id: entry.id, behavior: entry.behavior }] : []),
+    secretNeeds: manifest.secrets.map(need => ({ needId: need.id, label: need.label, componentId: need.componentId })),
+  }
+}
 // DESIGN-v033-plugins-preview-office §4.7 / R10: origin and source follow the install channel; a catalog channel is
 // catalog whatever ownership.curated says. Rows without a channel keep the earlier derivation (read side only).
 const channelOf = (item: InstalledRow) => packageInstallChannel(item.metadata, item.manifest.source)
@@ -86,6 +104,7 @@ export function findRecordV2(root: string, kind: string, name: string) { return 
 import { environmentFromMutableRoot } from "../codepuppy-environment"
 import { packageKey, packageComponentId } from "./names"
 import type { PackageGraphV1 } from "../../shared/installed-package-view"
+import type { InstalledPackageCapabilitiesV1 } from "../../shared/catalog-package-view"
 import { sourceOf } from "../package-source"
 import { diagnosticNotRunning, type PackageDeclarationV1 } from "../../shared/plugin-install"
 import { pluginMcpConfig } from "../../shared/plugin-mcp-config"

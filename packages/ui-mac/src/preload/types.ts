@@ -669,6 +669,7 @@ import type {
   RailPreviewOpenResult,
   RailPreviewStatus,
   RailPreviewStatusChangedEvent,
+  RailPreviewZoom,
   WorkspaceFileActionResult,
   WorkspaceFileChunkResult,
   WorkspaceFileDigestResult,
@@ -685,6 +686,7 @@ export type {
   RailPreviewOpenResult,
   RailPreviewStatus,
   RailPreviewStatusChangedEvent,
+  RailPreviewZoom,
   WorkspaceFileActionResult,
   WorkspaceFileChunkResult,
   WorkspaceFileDigestResult,
@@ -1400,6 +1402,8 @@ export type ElectronAPI = {
     ) => Promise<RailPreviewOpenResult | { ok: false; code: "artifact-error"; reason: string }>
     close: (previewId: string) => Promise<{ ok: boolean }>
     status: (previewId: string) => Promise<RailPreviewStatus>
+    /** #1926:缩放这个已装载的原生视图;视图不在、还在装载、宿主页还没就绪 ⇒ { ok:false }。 */
+    setZoom: (previewId: string, zoom: RailPreviewZoom) => Promise<{ ok: boolean }>
     onClosed: (cb: (e: RailPreviewClosedEvent) => void) => () => void
     /** #1936:状态变化由 main 推送(装载落定、Office 结局、拦截条目),renderer 收到再读一次 status。 */
     onStatusChanged: (cb: (e: RailPreviewStatusChangedEvent) => void) => () => void

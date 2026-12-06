@@ -37,9 +37,14 @@ function TabList(props: JSX.HTMLAttributes<HTMLDivElement> & { "aria-orientation
   )
 }
 
-export function Tabs<V extends string>(props: { value: V; onChange: (value: V) => void; items: ReadonlyArray<TabItem<V>>; label: string; class?: string }) {
+/** `fill`(#1929):页签根撑满父级的剩余高度,面板再撑满页签根 —— 面板里的内容(终端)有确定的高度可参照。 */
+export function Tabs<V extends string>(props: { value: V; onChange: (value: V) => void; items: ReadonlyArray<TabItem<V>>; label: string; class?: string; fill?: boolean }) {
   return (
-    <KTabs value={props.value} onChange={(value) => props.onChange(value as V)} class={props.class}>
+    <KTabs
+      value={props.value}
+      onChange={(value) => props.onChange(value as V)}
+      class={["ui-tabs-root", props.fill ? "fill" : "", props.class ?? ""].filter(Boolean).join(" ")}
+    >
       <KTabs.List as={TabList} class="ui-tabs" aria-label={props.label}>
         <For each={props.items}>
           {(item) => (

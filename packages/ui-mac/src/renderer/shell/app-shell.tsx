@@ -7,7 +7,15 @@ import { createMemo, createSignal, onCleanup, onMount, Show, type Accessor, type
 import type { DesktopMode } from "../../shared/native-view"
 import type { WslServersPlatform } from "../../shared/wsl-types"
 import { AppShell as Frame, type ShellModule } from "../design-system"
-import { sidebarCollapsed, toggleSidebar } from "../sidebar/sidebar-state"
+import {
+  commitSidebarWidth,
+  setSidebarWidth,
+  SIDEBAR_MIN_WIDTH,
+  sidebarCollapsed,
+  sidebarMaxWidth,
+  sidebarWidth,
+  toggleSidebar,
+} from "../sidebar/sidebar-state"
 import type { CodePuppyProjectsApi, CodePuppySession, ServerInfo } from "../sidebar/use-projects"
 import { openExtHubAt, openPackageManagement } from "../extensions/ext-hub-state"
 import { extIpc } from "../extensions/ext-ipc"
@@ -243,6 +251,8 @@ export function AppShell(props: AppShellProps) {
           </>
         }
         sidebar={sidebar()}
+        sidebarWidth={sidebarCollapsed() ? 0 : sidebarWidth()}
+        sidebarResize={{ min: SIDEBAR_MIN_WIDTH, max: () => sidebarMaxWidth(), onMove: setSidebarWidth, onCommit: commitSidebarWidth }}
         rightRail={shellMode() === "chat" ? props.rightRail?.() : undefined}
         railFooter={
           <RailAccountMenu

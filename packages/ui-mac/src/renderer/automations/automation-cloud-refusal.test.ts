@@ -350,7 +350,7 @@ async function rowStatusFor(disabledReason: string): Promise<string> {
   runtime.openPanel()
   await flush()
 
-  expect(document.querySelectorAll(".codepuppy-auto-row").length, "列表行没渲染出来").toBe(1)
+  expect(document.querySelectorAll(".codepuppy-auto-list [role='listitem']").length, "列表行没渲染出来").toBe(1)
   expect(runtime.cloudSyncCalls(), "云端回读一次都没被调用 —— 后面的断言会空绿").toBeGreaterThan(0)
   return query(".codepuppy-auto-row-st").textContent ?? ""
 }
@@ -415,7 +415,7 @@ async function renderListWith(task: Runtime.ListedTask): Promise<void> {
   for (const x of document.querySelectorAll(".a-toast-x")) click(x)
   await flush()
   expect(document.querySelectorAll(".a-toast").length, "动作之前就已经有 toast 了").toBe(0)
-  expect(document.querySelectorAll(".codepuppy-auto-row").length, "列表行没渲染出来").toBe(1)
+  expect(document.querySelectorAll(".codepuppy-auto-list [role='listitem']").length, "列表行没渲染出来").toBe(1)
 }
 
 const errorToasts = () =>
@@ -429,7 +429,7 @@ describe("[#994] 删除 / 开关在云端失败时给出说明", () => {
     runtime.queueRemoveResult({ ok: false, reason: "云端删除失败:network", code: "network" })
     await renderListWith(cloudTask("auto-994-del", "sched_994_del"))
 
-    click(query(".codepuppy-auto-row"))
+    click(query(".codepuppy-auto-list .ui-dir-hit"))
     await flush()
     click(query(".codepuppy-auto-actions .codepuppy-ext-add[data-variant='danger']"))
     await flush()
@@ -439,29 +439,29 @@ describe("[#994] 删除 / 开关在云端失败时给出说明", () => {
     expect(errorToasts()).toEqual([{ title: zh["codepuppy.auto.removeFailed"], detail: zh["codepuppy.ext.cloudErrNetwork"] }])
     expect(document.body.textContent).not.toContain("云端删除失败")
     // 回到列表,那一条还在。
-    expect(document.querySelectorAll(".codepuppy-auto-row").length).toBe(1)
-    expect(query(".codepuppy-auto-row").textContent).toContain("云端任务 auto-994-del")
+    expect(document.querySelectorAll(".codepuppy-auto-list [role='listitem']").length).toBe(1)
+    expect(query(".codepuppy-auto-list [role='listitem']").textContent).toContain("云端任务 auto-994-del")
   })
 
   test("开关被云端拒绝 ⇒ 弹出说明原因的错误提示,开关保持原状态", async () => {
     runtime.queueToggleResult({ ok: false, reason: "云端状态更新失败:not-authenticated", code: "not-authenticated" })
     await renderListWith(cloudTask("auto-994-sw", "sched_994_sw"))
-    expect(query(".codepuppy-auto-row .codepuppy-ext-sw").getAttribute("data-on"), "开关起始不是开").toBe("")
+    expect(query(".codepuppy-auto-list .codepuppy-ext-sw").getAttribute("data-on"), "开关起始不是开").toBe("")
 
-    click(query(".codepuppy-auto-row .codepuppy-ext-sw"))
+    click(query(".codepuppy-auto-list .codepuppy-ext-sw"))
     await flush()
 
     expect(runtime.toggleCalls()).toEqual([["auto-994-sw", false]])
     expect(errorToasts()).toEqual([{ title: zh["codepuppy.auto.toggleFailed"], detail: zh["codepuppy.ext.cloudErrAuth"] }])
     expect(document.body.textContent).not.toContain("not-authenticated")
-    expect(query(".codepuppy-auto-row .codepuppy-ext-sw").getAttribute("data-on")).toBe("")
+    expect(query(".codepuppy-auto-list .codepuppy-ext-sw").getAttribute("data-on")).toBe("")
   })
 
   test("对照:删除与开关都成功时不弹错误提示(证明上面两格的 toast 不是恒在)", async () => {
     await renderListWith(cloudTask("auto-994-ok", "sched_994_ok"))
-    click(query(".codepuppy-auto-row .codepuppy-ext-sw"))
+    click(query(".codepuppy-auto-list .codepuppy-ext-sw"))
     await flush()
-    click(query(".codepuppy-auto-row"))
+    click(query(".codepuppy-auto-list .ui-dir-hit"))
     await flush()
     click(query(".codepuppy-auto-actions .codepuppy-ext-add[data-variant='danger']"))
     await flush()
@@ -516,7 +516,7 @@ describe("`#1572` 日程保存 / 删除 / 开关的联网失败说出卡在哪�
   test("删除:network + netLayer:tcp ⇒ 提示说「连不上」", async () => {
     runtime.queueRemoveResult({ ok: false, reason: "云端删除失败:network", code: "network", netLayer: "tcp" })
     await renderListWith(cloudTask("auto-1572-del", "sched_1572_del"))
-    click(query(".codepuppy-auto-row"))
+    click(query(".codepuppy-auto-list .ui-dir-hit"))
     await flush()
     click(query(".codepuppy-auto-actions .codepuppy-ext-add[data-variant='danger']"))
     await flush()
@@ -527,7 +527,7 @@ describe("`#1572` 日程保存 / 删除 / 开关的联网失败说出卡在哪�
   test("开关:network + netLayer:tls-silent ⇒ 提示说加密握手没有回应", async () => {
     runtime.queueToggleResult({ ok: false, reason: "云端状态更新失败:network", code: "network", netLayer: "tls-silent" })
     await renderListWith(cloudTask("auto-1572-sw", "sched_1572_sw"))
-    click(query(".codepuppy-auto-row .codepuppy-ext-sw"))
+    click(query(".codepuppy-auto-list .codepuppy-ext-sw"))
     await flush()
     expect(runtime.toggleCalls()).toEqual([["auto-1572-sw", false]])
     expect(errorToasts()).toEqual([{ title: zh["codepuppy.auto.toggleFailed"], detail: layered("codepuppy.net.tlsSilent") }])
@@ -813,14 +813,22 @@ describe("#1592 AC6:立即运行与 AI 解析的失败按结构码出文案,原�
     runtime.openPanel()
     await flush()
 
-    const rows = [...document.querySelectorAll(".codepuppy-auto-row")]
+    // #1948(§4.10):列表 / 列表项;每行是设计系统的目录行,任务名是行的主按钮,排在「立即运行」与开关前面。
+    const list = query(".codepuppy-auto-list")
+    expect(list.getAttribute("role")).toBe("list")
+    const rows = [...list.querySelectorAll(":scope > [role='listitem']")]
     expect(rows).toHaveLength(2)
-    const ds = rows.map((row) => row.querySelector(".codepuppy-auto-row-ds")!.textContent!)
+    expect([...rows[0]!.querySelectorAll("button")].map((button) => button.getAttribute("aria-label") ?? button.textContent)).toEqual([
+      "检查未处理的 TODO",
+      zh["codepuppy.auto.runNow"],
+      zh["codepuppy.ext.enabled"],
+    ])
+    const ds = rows.map((row) => row.querySelector(".ds")!.textContent!)
     // 周期 · 项目 · 权限(权限是人话「只读」「自动」,不是 readonly / standard)
     expect(ds[0]).toMatch(/ · .+ · 只读$/)
     expect(ds[1]).toMatch(/ · .+ · 自动$/)
     expect(ds.join("")).not.toMatch(/readonly|standard/)
-    expect(rows[0]!.querySelector(".codepuppy-auto-row-nm")!.textContent).toBe("检查未处理的 TODO")
+    expect(rows[0]!.querySelector(".nm")!.textContent).toBe("检查未处理的 TODO")
     expect(rows[0]!.querySelector(".codepuppy-auto-row-st")!.textContent).toContain("下次")
     expect(document.querySelector(".codepuppy-auto-grp")!.textContent).toBe("任务2")
     // 页头只有一枚页签,不再是「自动化」大标题;两个全局开关是设置页同款开关(不是原生复选框外观)
@@ -917,7 +925,7 @@ test("R5 automation-history open records the task directory before closing the p
   disposers.push(runtime.render(() => runtime.AutomationRefusalHarness(), query<HTMLElement>("#root")))
   runtime.openPanel()
   await flush()
-  click(query(".codepuppy-auto-row"))
+  click(query(".codepuppy-auto-list .ui-dir-hit"))
   await flush()
   expect(recorded).toEqual([])
   const button = query<HTMLButtonElement>(".codepuppy-auto-hist-row .codepuppy-ext-link")
@@ -981,7 +989,7 @@ async function openHistory(history: unknown[]): Promise<HTMLElement[]> {
   disposers.push(runtime.render(() => runtime.AutomationRefusalHarness(), query<HTMLElement>("#root")))
   runtime.openPanel()
   await flush()
-  click(query(".codepuppy-auto-row"))
+  click(query(".codepuppy-auto-list .ui-dir-hit"))
   await flush()
   const rows = [...document.querySelectorAll<HTMLElement>(".codepuppy-auto-hist-row")]
   expect(rows.length, "历史行没渲染出来").toBe(history.length)

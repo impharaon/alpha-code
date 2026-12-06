@@ -6,7 +6,8 @@
  * 和一份文档字节。没有 `window.api`、没有 Node、没有出网面 —— 渲染库即使被恶意文档带偏,
  * 能碰到的也只有这个空房间。
  *
- * 它与 renderer 主世界**没有任何共享代码**(除了 `shared/office-preview.ts` 里的纯常量),
+ * 它与 renderer 主世界**没有任何共享代码**(除了 `shared/office-preview.ts` 里的纯常量与
+ * `shared/file-viewer.ts` 的缩放形状校验,两者都零依赖),
  * 所以这里不 import i18n、不 import Solid:多引一样东西,就是往这个房间里多搬一件家具。
  * 界面文案由 main 在装载时经 query 传入(渲染失败时右栏会盖上自己的兜底卡,见 file-viewer)。
  */
@@ -17,6 +18,7 @@ import {
   type OfficePreviewSubtype,
 } from "../shared/office-preview"
 import { chartsOutcome } from "./charts"
+import { installOfficeZoom, type OfficeZoomOptions } from "./zoom"
 
 /**
  * 宿主页的结局。`charts` / `missing`(#1964):图表占位全部落定才定稿;`missing` 是画不出来的
@@ -56,7 +58,8 @@ function settle(outcome: OfficeHostOutcome) {
   announce(outcome)
 }
 
-type Rendered = { detail: string; missing: string[] }
+/** `zoom`:落定后交给缩放控制器(#1926)的载体。 */
+type Rendered = { detail: string; missing: string[]; zoom: OfficeZoomOptions }
 
 async function documentBytes(): Promise<Uint8Array> {
   // 文档只作为**数据**取回:同源 fetch,`connect-src 'self'`,永不作为脚本来源。
@@ -81,7 +84,11 @@ async function renderDocx(bytes: Uint8Array): Promise<Rendered> {
   })
   const pages = root.querySelectorAll("section").length
   if (root.textContent!.trim().length === 0 && pages === 0) throw new Error("empty document")
-  return { detail: `${pages} page(s)`, missing: [] }
+  return {
+    detail: `${pages} page(s)`,
+    missing: [],
+    zoom: { subtype: "docx", root, viewportWidth: () => document.documentElement.clientWidth },
+  }
 }
 
 async function renderPptx(bytes: Uint8Array): Promise<Rendered> {
@@ -115,7 +122,11 @@ async function renderPptx(bytes: Uint8Array): Promise<Rendered> {
   })
   await finished
   if (viewer.slideCount === 0) throw new Error("no slides rendered")
-  return { detail: `${viewer.slideCount} slide(s)`, missing: chartsOutcome(root, true).missing }
+  return {
+    detail: `${viewer.slideCount} slide(s)`,
+    missing: chartsOutcome(root, true).missing,
+    zoom: { subtype: "pptx", root, viewer },
+  }
 }
 
 async function renderXlsx(bytes: Uint8Array): Promise<Rendered> {
@@ -124,7 +135,7 @@ async function renderXlsx(bytes: Uint8Array): Promise<Rendered> {
   for (let i = 0; i < 100 && root.querySelectorAll("canvas").length === 0; i++)
     await new Promise((r) => setTimeout(r, 100))
   if (root.querySelectorAll("canvas").length === 0) throw new Error("no sheet surface rendered")
-  return { detail: "workbook", missing: [] }
+  return { detail: "workbook", missing: [], zoom: { subtype: "xlsx", root } }
 }
 
 const RENDERERS: Record<OfficePreviewSubtype, (bytes: Uint8Array) => Promise<Rendered>> = {
@@ -143,7 +154,9 @@ async function main() {
   document.documentElement.setAttribute("data-codepuppy-office-kind", subtype)
   try {
     const bytes = await documentBytes()
-    const { detail, missing } = await RENDERERS[subtype](bytes)
+    const { detail, missing, zoom } = await RENDERERS[subtype](bytes)
+    // 缩放入口在落定之前挂上:docx 的适合宽度要在第一眼就生效。
+    installOfficeZoom(zoom)
     settle({ status: "rendered", subtype, detail, charts: "settled", missing })
   } catch (error) {
     // 诚实失败:宿主页不画半成品,右栏据此换回文字提取兜底(见 file-viewer)。

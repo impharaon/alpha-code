@@ -194,21 +194,6 @@
 .codepuppy-auto-list[data-paused] {
   opacity: 0.55;
 }
-.codepuppy-auto-row {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  min-height: 64px;
-  margin: 0 -8px;
-  padding: 8px;
-  border-radius: var(--a-radius-lg);
-}
-.codepuppy-auto-row[data-clickable] {
-  cursor: pointer;
-}
-.codepuppy-auto-row[data-clickable]:hover {
-  background: var(--a-overlay-hover);
-}
 .codepuppy-auto-mono {
   display: inline-flex;
   flex: none;
@@ -229,8 +214,15 @@
   stroke-linecap: round;
   stroke-linejoin: round;
 }
-.codepuppy-auto-row[data-off] .codepuppy-auto-row-nm,
-.codepuppy-auto-row[data-off] .codepuppy-auto-row-st {
+/* 任务行是设计系统的目录行(§4.10,#1948):行尾「立即运行」与开关同一行、居中,中间 14px。 */
+.codepuppy-auto-list .ui-dir > .act {
+  display: inline-flex;
+  align-items: center;
+  gap: 14px;
+}
+/* 停用的任务名称与状态转淡。 */
+.codepuppy-auto-list .ui-dir:has(> .codepuppy-auto-row-st[data-off]) .nm,
+.codepuppy-auto-row-st[data-off] {
   color: var(--a-text-tertiary);
 }
 .codepuppy-auto-dot {
@@ -262,28 +254,6 @@
   .codepuppy-auto-dot[data-st="run"] {
     animation: none;
   }
-}
-.codepuppy-auto-row-body {
-  flex: 1;
-  min-width: 0;
-}
-.codepuppy-auto-row-nm {
-  overflow: hidden;
-  font-size: var(--a-text-base);
-  font-weight: var(--a-weight-medium);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.codepuppy-auto-row-nm b {
-  font-weight: inherit;
-}
-.codepuppy-auto-row-ds {
-  margin-top: 2px;
-  overflow: hidden;
-  font-size: var(--a-text-sm);
-  color: var(--a-text-tertiary);
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 /* 右侧:下次 + 上次结果(云端停用理由等长句在小字里换行) */
 .codepuppy-auto-row-st {
@@ -397,6 +367,11 @@
 }
 .codepuppy-auto-mini .codepuppy-auto-input {
   width: 90px;
+}
+/* §4.10(#1966):时间输入按自身内容定宽 —— 90px 在 zh-CN 下切掉分钟末位与选择入口。数字输入仍是 90px。 */
+.codepuppy-auto-mini .codepuppy-auto-input[type="time"] {
+  width: auto;
+  min-width: max-content;
 }
 .codepuppy-auto-preview {
   font-size: var(--a-text-sm);

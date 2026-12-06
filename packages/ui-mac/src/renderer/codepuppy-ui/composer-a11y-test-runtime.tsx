@@ -1,6 +1,6 @@
 import { createSignal, Show } from "solid-js"
 import { render } from "solid-js/web"
-import { ChipPopover, closeChips, PermChip } from "./codepuppy-composer"
+import { ChipPopover, closeChips, createPermPicker, PermChip, PermConfirmDialog } from "./codepuppy-composer"
 import { AddProvider } from "./model-picker-add"
 import { claimOverlay, overlayOwner, releaseOverlay } from "./overlay-stack"
 import { CopyButton } from "./CopyButton"
@@ -12,20 +12,29 @@ export { render }
 export { claimOverlay, overlayOwner, releaseOverlay }
 export { dismissToast, pushToast, TOAST_DEFAULT_MS, TOOLTIP_DELAY_MS, COPIED_FEEDBACK_MS }
 
+// 运行权限只有一个选择入口(DESIGN-v033-shell-layout-a11y §4.9):芯片与「更多」共用生产的 createPermPicker 与它的确认框。
 export function PermChipHarness() {
-  return <PermChip platform="macos" />
+  const picker = createPermPicker("macos")
+  return (
+    <>
+      <PermChip picker={picker} />
+      <PermConfirmDialog picker={picker} />
+    </>
+  )
 }
 
 /** 两个芯片并排:验证「同时只开一个」。 */
 export function TwoChipsHarness() {
+  const picker = createPermPicker()
   return (
     <>
       <span data-chip="a">
-        <PermChip />
+        <PermChip picker={picker} />
       </span>
       <span data-chip="b">
-        <PermChip />
+        <PermChip picker={picker} />
       </span>
+      <PermConfirmDialog picker={picker} />
     </>
   )
 }

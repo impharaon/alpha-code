@@ -1,9 +1,9 @@
 // 对话模式的上下文左栏:项目与会话树(#1911 3A,AC-02,已批样张 #shell-chat;spec 能力保留表「项目与会话管理」)。
 // 会话改名 / 复制内容 / 删除,项目新建对话 / 归档,以及「已归档 N 个项目」逐个或全部恢复 —— 都走既有项目 store
 // (`use-projects`)与既有归档记录(`sidebar-state`),这里只换成设计系统的左栏与菜单。
-import { createEffect, createMemo, createSignal, For, on, Show } from "solid-js"
-import { clearHiddenProjects, hiddenProjects, hideProject, unhideProject } from "../sidebar/sidebar-state"
-import { projectSidebarGroups } from "../sidebar/project-display"
+import { createEffect, createMemo, createSignal, For, on, Show, untrack } from "solid-js"
+import { clearHiddenProjects, hiddenProjects, hideProject, isProjectCollapsed, setProjectCollapsed, unhideProject } from "../sidebar/sidebar-state"
+import { disambiguateProjectNames, projectSidebarGroups } from "../sidebar/project-display"
 import { projectLabel } from "../sidebar/route"
 import type { CodePuppyProject, CodePuppyProjectsApi, CodePuppySession } from "../sidebar/use-projects"
 import { sessionDisplayTitle } from "../codepuppy-ui/session-title"
@@ -35,11 +35,10 @@ export function visibleProjectGroups(projects: CodePuppyProject[], hidden: Reado
 
 /**
  * 已归档的项目,按归档先后。归档记录本身就是唯一权威:数据层为了不对归档项目发任何请求,已经把它们从项目清单里拿掉,
- * 不能再拿清单去交叉(#1925)。重名目录显示完整路径,恢复的就是点的那一个。
+ * 不能再拿清单去交叉(#1925)。重名按左栏同一条规则消歧(#1927),恢复的就是点的那一个。
  */
 export function archivedProjects(hidden: ReadonlySet<string>): Array<{ worktree: string; name: string }> {
-  const entries = [...hidden].map((worktree) => ({ worktree, name: projectLabel(worktree) }))
-  return entries.map((entry) => (entries.some((other) => other !== entry && other.name === entry.name) ? { ...entry, name: entry.worktree } : entry))
+  return disambiguateProjectNames([...hidden].map((worktree) => ({ worktree, name: projectLabel(worktree) })))
 }
 
 export type ChatSidebarProps = {
@@ -58,7 +57,25 @@ export type ChatSidebarProps = {
 export function ChatSidebar(props: ChatSidebarProps) {
   const store = () => props.projects.store
   const groups = createMemo(() => visibleProjectGroups(store().projects, hiddenProjects()))
+  const names = createMemo(() => new Map(disambiguateProjectNames(groups()).map((entry) => [entry.worktree, entry.name])))
   const archived = createMemo(() => archivedProjects(hiddenProjects()))
+  // #1927:打开一个会话(左栏、⌘K、活动回跳、通知)时,它所在的项目若收起就展开,并把那一行滚进视野。
+  // 每个会话只处理一次:之后用户再收起这个项目不会被弹开;项目清单晚到时等它出现再处理。
+  let tree: HTMLDivElement | undefined
+  let revealed: string | undefined
+  createEffect(() => {
+    const id = props.activeSessionId?.()
+    // 离开会话(新对话、首页)即清掉:之后再打开同一个会话算一次新的打开。
+    if (!id) revealed = undefined
+    if (!id || id === revealed) return
+    const owner = groups().find((project) => project.sessions.some((session) => session.id === id))
+    if (!owner) return
+    revealed = id
+    untrack(() => {
+      if (isProjectCollapsed(owner.worktree)) setProjectCollapsed(owner.worktree, false)
+    })
+    queueMicrotask(() => tree?.querySelector<HTMLElement>('.cs-item .cs-hit[aria-current="page"]')?.closest<HTMLElement>(".cs-item")?.scrollIntoView({ block: "nearest" }))
+  })
   const [renaming, setRenaming] = createSignal<{ id: string; title: string }>()
   const [deleting, setDeleting] = createSignal<CodePuppySession>()
   const copy = (text: string) => (props.copyText ?? ((value: string) => navigator.clipboard.writeText(value)))(text)
@@ -130,49 +147,54 @@ export function ChatSidebar(props: ChatSidebarProps) {
                 />
               }
             >
-              <For each={groups()}>
-                {(project) => (
-                  <SidebarSection
-                    title={project.name}
-                    actions={
-                      <DropdownMenu
-                        label={`${project.name} 的操作`}
-                        triggerClass="ui-iconbtn sm"
-                        placement="bottom-end"
-                        trigger={<Icon name="more" size={14} />}
-                        entries={[
-                          { label: "在此项目新建对话", icon: "plus", onSelect: () => props.onNewChat(project.worktree) },
-                          { label: "归档项目", icon: "archive", onSelect: () => archive(project) },
-                        ]}
-                      />
-                    }
-                  >
-                    <For each={project.sessions}>
-                      {(session) => (
-                        <SidebarItem
-                          label={sessionDisplayTitle(session.title)}
-                          active={props.activeSessionId?.() === session.id}
-                          onSelect={() => props.onOpenSession(session)}
-                          actions={
-                            <DropdownMenu
-                              label="对话操作"
-                              triggerClass="ui-iconbtn sm"
-                              placement="bottom-end"
-                              trigger={<Icon name="more" size={14} />}
-                              entries={[
-                                { label: "重命名", icon: "pencil", onSelect: () => setRenaming({ id: session.id, title: session.title }) },
-                                { label: "复制对话内容", icon: "copy", onSelect: () => void copySession(session) },
-                                { kind: "separator" },
-                                { label: "删除", icon: "trash", danger: true, onSelect: () => setDeleting(session) },
-                              ]}
-                            />
-                          }
+              <div ref={tree}>
+                <For each={groups()}>
+                  {(project) => (
+                    <SidebarSection
+                      title={names().get(project.worktree) ?? project.name}
+                      hint={project.worktree}
+                      collapsible={{ collapsed: isProjectCollapsed(project.worktree), onToggle: () => setProjectCollapsed(project.worktree, !isProjectCollapsed(project.worktree)) }}
+                      actions={
+                        <DropdownMenu
+                          label={`${names().get(project.worktree) ?? project.name} 的操作`}
+                          triggerClass="ui-iconbtn sm"
+                          placement="bottom-end"
+                          trigger={<Icon name="more" size={14} />}
+                          entries={[
+                            { label: "在此项目新建对话", icon: "plus", onSelect: () => props.onNewChat(project.worktree) },
+                            { label: "归档项目", icon: "archive", onSelect: () => archive(project) },
+                          ]}
                         />
-                      )}
-                    </For>
-                  </SidebarSection>
-                )}
-              </For>
+                      }
+                    >
+                      <For each={project.sessions}>
+                        {(session) => (
+                          <SidebarItem
+                            label={sessionDisplayTitle(session.title)}
+                            sub
+                            active={props.activeSessionId?.() === session.id}
+                            onSelect={() => props.onOpenSession(session)}
+                            actions={
+                              <DropdownMenu
+                                label="对话操作"
+                                triggerClass="ui-iconbtn sm"
+                                placement="bottom-end"
+                                trigger={<Icon name="more" size={14} />}
+                                entries={[
+                                  { label: "重命名", icon: "pencil", onSelect: () => setRenaming({ id: session.id, title: session.title }) },
+                                  { label: "复制对话内容", icon: "copy", onSelect: () => void copySession(session) },
+                                  { kind: "separator" },
+                                  { label: "删除", icon: "trash", danger: true, onSelect: () => setDeleting(session) },
+                                ]}
+                              />
+                            }
+                          />
+                        )}
+                      </For>
+                    </SidebarSection>
+                  )}
+                </For>
+              </div>
             </Show>
           </Show>
         </Show>

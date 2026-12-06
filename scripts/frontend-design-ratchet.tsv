@@ -9,7 +9,7 @@
 #
 # 基线:2026-12-04 Slice 1(#1909)按实测生成,`bun scripts/assert-frontend-design-system.ts --report` 可复现。
 packages/ui-mac/src/renderer/automations/automation-panel.css	color-literal	8
-packages/ui-mac/src/renderer/automations/automation-panel.tsx	html-title	4
+packages/ui-mac/src/renderer/automations/automation-panel.tsx	html-title	3
 packages/ui-mac/src/renderer/automations/automation-panel.tsx	intrinsic-control	33
 packages/ui-mac/src/renderer/automations/automation-refusal-test-runtime.tsx	test-runtime-file	1
 packages/ui-mac/src/renderer/codepuppy-ui/Banner.tsx	intrinsic-control	1

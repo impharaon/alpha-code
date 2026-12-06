@@ -439,3 +439,43 @@ test.each(["codepuppy-readonly", "codepuppy-ask", "build", "codepuppy-unsandboxe
     }
   } finally { mask.dispose(); __resetCodePuppyCredentialsForTests() }
 })
+
+// DESIGN-v033 §4.10 (#1943, #1960): every hidden call or withheld capture leaves exactly one closed-set record that
+// carries no value, path, file content or error text. Red if a catch stays silent, or a record carries anything else.
+test("#1943 each hidden call and withheld capture leaves one zero-secret diagnostic", async () => {
+  const { root, roots, values: [value] } = await setup()
+  const records: Record<string, unknown>[] = []
+  const mask = createSecretMask(roots, [], (diagnostic) => void records.push(diagnostic))
+  const broken = path.join(roots.project, "credentials.json")
+  await writeFile(broken, (await Bun.file(new URL("./fixtures/secret-files/gcp.json", import.meta.url)).text()).slice(0, -3))
+  await mask.begin({ call, kind: "tool" })
+  await mask.result({ facts: undefined, call, tool: "probe", result: { content: value, output: { body: value } } })
+  await mask.preview({ diff: value })
+  const progressed = { ...call, id: "progressed" }
+  await mask.progress({ facts: undefined, call: progressed, update: { body: value } })
+  const failing = { ...call, id: "failing" }
+  await mask.error({ call: failing, tool: "probe", error: new Tool.Error({ message: `failed ${value}` }) })
+  await rm(broken)
+  const cyclic: Record<string, unknown> = { body: value }
+  cyclic.self = cyclic
+  const shaped = { ...call, id: "shaped" }
+  await mask.begin({ call: shaped, kind: "tool" })
+  await mask.result({ facts: undefined, call: shaped, tool: "probe", result: { output: cyclic } })
+  const env = ProtectedFiles.match({ path: path.join(roots.project, ".env"), roots })!
+  mask.dispose()
+  await mask.read({ call: { ...call, id: "late" }, file: env, result: { content: value } })
+  await mask.capture({ id: Shell.ID.make("sh_late"), file: path.join(root, "sh_late.out"), phase: "start", bytes: Buffer.from(""), withheld: false, disposition: "hold", publish: async () => {} })
+  const event = "secret-mask.failed"
+  expect(records).toEqual([
+    { event, phase: "begin", errorCode: "PARSE", sourceKind: "credential-document", outcome: "call-hidden" },
+    { event, phase: "result", errorCode: "PARSE", sourceKind: "credential-document", outcome: "call-hidden", tool: "probe" },
+    { event, phase: "preview", errorCode: "PARSE", sourceKind: "credential-document", outcome: "call-hidden" },
+    { event, phase: "progress", errorCode: "PARSE", sourceKind: "credential-document", outcome: "call-hidden" },
+    { event, phase: "error", errorCode: "PARSE", sourceKind: "credential-document", outcome: "call-hidden", tool: "probe" },
+    { event, phase: "result", errorCode: "PAYLOAD_SHAPE", sourceKind: "tool-payload", outcome: "call-hidden", tool: "probe" },
+    { event, phase: "read", errorCode: "LOCATION_RELEASED", sourceKind: "env", outcome: "call-hidden", tool: "read" },
+    { event, phase: "capture", errorCode: "LOCATION_RELEASED", sourceKind: "shell-capture", outcome: "capture-withheld" },
+  ])
+  const text = JSON.stringify(records)
+  for (const forbidden of [value, root, "credentials.json", "JSON"]) expect(text).not.toContain(forbidden)
+})

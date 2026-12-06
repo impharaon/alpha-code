@@ -34,6 +34,7 @@ import {
   PluginHooks,
   promisePlugin,
   isolate,
+  publishAskTimeout,
   publishPolicyAccount,
   ReadTool,
   ROOT,
@@ -1001,6 +1002,27 @@ describe("E6: a subagent call passes Code Puppy's gate ahead of upstream's own c
       expect(rejected?.message).toBe([rejected?.error?.message, NOTHING_PRODUCED_NOTE].filter(Boolean).join("\n\n"))
       expect(yield* children(session.id)).toEqual([])
     }),
+  )
+
+  // #1214 AC2 (ADR-038): the deadline failure already says the call was not allowed and is a fixed text the desktop card and
+  // the model read verbatim; the refusal goes back exactly as the engine wrote it.
+  it.live("#1961 an unanswered ask goes back with the deadline text alone, no nothing-produced sentence", () =>
+    Effect.gen(function* () {
+      const { NOTHING_PRODUCED_NOTE } = require("../context-injection") as typeof import("../context-injection")
+      const { session } = yield* setup({
+        internal: [AgentPlugin.Plugin, SubagentTool.Plugin],
+        rules: [ALLOW_ALL, ASK_SUBAGENT],
+        records: [{ selector: { level: "tool", canonical: "builtin::subagent" }, state: "ask" }],
+      })
+      // After setup: it republishes the bootstrap document for the policy account. The engine reads the deadline per request.
+      publishAskTimeout(50)
+      const rejected = failure(yield* callRaw(session.id, "subagent", SUBAGENT)) as { message?: string; error?: { message?: string; unanswered?: boolean } } | undefined
+      expect(rejected?.error?.unanswered).toBe(true)
+      expect(rejected?.message).toBe(rejected?.error?.message)
+      expect(rejected?.message).toStartWith("审批请求等待 0 秒无人应答,已按 fail-closed 结束")
+      expect(rejected?.message).not.toContain(NOTHING_PRODUCED_NOTE)
+      expect(yield* children(session.id)).toEqual([])
+    }).pipe(Effect.ensuring(Effect.sync(() => publishAskTimeout(undefined)))),
   )
 
   it.live("#1961 a subagent denied by name keeps its named reason, then the nothing-produced sentence", () =>

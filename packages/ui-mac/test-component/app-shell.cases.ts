@@ -1036,6 +1036,37 @@ describe("头像菜单的账户段(#1934)", () => {
     expect(main.seen.summary).toBe(beforeFocus + 1)
   })
 
+  // R1 审计:菜单开着时账户现值才回来,整份条目重建 ⇒ 键盘焦点所在的「退出登录」节点被拆掉,焦点掉到 body,回车不起作用。
+  test("用键盘打开菜单、焦点移到「退出登录」之后账户现值才回来:焦点仍在同一个节点上,回车照样退出", async () => {
+    const main = accountMain(signedIn)
+    const replies: Array<(summary: AccountSummary) => void> = []
+    ;(window as unknown as { api: { account: { summary: () => Promise<AccountSummary> } } }).api.account.summary = () => {
+      main.seen.summary++
+      return new Promise<AccountSummary>((resolve) => replies.push(resolve))
+    }
+    await mountMenu(main.seen)
+    const trigger = host.querySelector('[aria-label="账户与偏好"]') as HTMLElement
+    trigger.focus()
+    key(trigger, "Enter")
+    await flush(30)
+    expect(replies.length, "打开菜单应发出一次取值").toBe(1)
+    expect(text(document.activeElement)).toBe("账户与用量")
+    key(document.activeElement, "ArrowDown")
+    await flush(30)
+    const logout = document.activeElement as HTMLElement
+    expect(text(logout)).toBe("退出登录")
+
+    replies[0]!(activeSummary)
+    await flush(30)
+    expect(menuLines()).toContain("余额 ¥1,284.50")
+    expect(logout.isConnected, "「退出登录」的节点被拆掉重建了").toBe(true)
+    expect(document.activeElement, "焦点掉出了菜单").toBe(logout)
+
+    key(document.activeElement, "Enter")
+    await flush(30)
+    expect(main.seen.logout).toBe(1)
+  })
+
   test("换号、登出之后菜单不再显示上一个账号的数", async () => {
     const accountA: AuthState = { ...signedIn, account: { email: "a@example.com" } }
     const main = accountMain(accountA)

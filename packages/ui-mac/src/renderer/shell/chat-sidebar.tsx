@@ -241,7 +241,7 @@ function RenameDialog(props: { target: { id: string; title: string } | undefined
         </>
       }
     >
-      <Input label="名称" value={value()} onChange={setValue} onCommit={() => void commit()} error={error()} />
+      <Input label="名称" value={value()} onChange={setValue} onSubmit={() => void commit()} error={error()} />
     </Dialog>
   )
 }

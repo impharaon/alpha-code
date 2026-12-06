@@ -1,0 +1,19 @@
+/* 渲染器文档根的 reset(#1930,DESIGN-v033-shell-layout-a11y §4.1):外壳铺满窗口、整页不滚动,
+   滚动只发生在外壳里的各个区域。颜色与字体由 design-system 的令牌与外壳负责,这里只管尺寸与溢出。 */
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+#root {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}

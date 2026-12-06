@@ -14,6 +14,7 @@ import {
   unwrapVars,
   importViolation,
   judge,
+  parseCssDeclarations,
   parseRatchet,
   scanRepo,
   zoneOf,
@@ -143,6 +144,73 @@ describe("CSS:颜色字面量与令牌唯一声明源", () => {
   test("令牌源:同一规则块重复与空值即红;不同块(主题层)同名合法;字面量本来就该在这里", () => {
     const found = checkCss(TOKEN_SOURCE, `:root { --a-x: #fff; --a-y: ; --a-x: #000; }\n.ui-root { --a-x: #111; }\n@media (prefers-color-scheme: dark) { :root { --a-x: #222; } }`)
     expect(found.map((v) => v.detail)).toEqual(["--a-y 的值为空", "--a-x 在同一规则块第 1 行已声明"])
+  })
+})
+
+describe("页面根留在外壳主区的文档流里", () => {
+  const LEGACY_CSS = `${RENDERER}/extensions/hub.css`
+  const positioned = (css: string, path = LEGACY_CSS) => checkCss(path, css).filter((v) => v.rule === "page-root-position")
+  const portaled = (source: string) => tsx(source, LEGACY).filter((v) => v.rule === "page-root-portal")
+
+  test("每条声明带上所在规则的选择器(去注释;@media 里取内层规则)", () => {
+    const decls = parseCssDeclarations(`/* .x { */ .a, .b > .c { color: var(--a-text); }\n@media (min-width: 1px) {\n  .d { top: 0 }\n}`)
+    expect(decls.map((decl) => `${decl.selector} | ${decl.property}`)).toEqual([".a, .b > .c | color", ".d | top"])
+  })
+
+  test("已知的坏:页面根(data-top-level-page、codepuppy-page、以 -page 结尾的类)被定位成 fixed / absolute", () => {
+    for (const css of [
+      ".codepuppy-ext-page { position: fixed }",
+      ":where(.codepuppy-auto-page) { position: absolute }",
+      ".x, .codepuppy-ext-page { position: fixed }",
+      "html body[data-codepuppy-sidebar] .codepuppy-page { position: fixed; inset: 0 }",
+      '[data-top-level-page="hub"] { position: fixed }',
+      ".codepuppy-settings-page { position: fixed !important }",
+      "@media (min-width: 1px) { .codepuppy-auto-page { position: absolute } }",
+      // 伪元素在 :is() 里面:这条规则仍然落在页面根上(主体不是伪元素)。
+      ":is(.codepuppy-page, ::before) { position: fixed }",
+      ".x, .codepuppy-page::before, .codepuppy-ext-page { position: fixed }",
+    ]) {
+      expect(positioned(css).length, css).toBe(1)
+    }
+  })
+
+  test("合法:共享类、页面里的子元素、非脱离文档流的定位、主区宿主的复位、:not() 与字符串里的页面类", () => {
+    for (const css of [
+      ".a-ui .ui-popover { position: absolute }",
+      ".codepuppy-ext-page .codepuppy-ext-menu { position: absolute }",
+      ".codepuppy-ext-page > .x { position: fixed }",
+      ".codepuppy-ext-page { position: relative }",
+      '.ui-feature-host[data-feature="extensions"] > .codepuppy-page { position: static }',
+      ".x:not(.codepuppy-page) { position: absolute }",
+      '.a[title="a, .codepuppy-page"] { position: fixed }',
+      // 主体是伪元素:定位的是页面里画出来的那一层,不是页面根。
+      ".codepuppy-ext-page::before { position: absolute }",
+      "[data-top-level-page]:after { position: absolute }",
+    ]) {
+      expect(positioned(css), css).toEqual([])
+    }
+  })
+
+  test("三个区一律禁止,不进登记簿", () => {
+    for (const path of [LEGACY_CSS, `${RENDERER}/features/hub/page.css`, `${RENDERER}/design-system/page.css`]) {
+      const errors = judge(positioned(".codepuppy-page { position: fixed }", path), [])
+      expect(errors, path).toHaveLength(1)
+      expect(errors[0]).toContain(`${path}:1 [page-root-position]`)
+    }
+    expect(parseRatchet(`${LEGACY_CSS}\tpage-root-position\t1`).errors).toHaveLength(1)
+    expect(parseRatchet(`${LEGACY}\tpage-root-portal\t1`).errors).toHaveLength(1)
+  })
+
+  test("已知的坏:带 data-top-level-page 的元素有 <Portal> 祖先(隔着 Show、渲染函数、深层元素也算)", () => {
+    expect(portaled(`export const A = () => <Show when={x()}><Portal mount={host}><div class="a-ui codepuppy-page" data-top-level-page="hub" /></Portal></Show>`)).toHaveLength(1)
+    expect(portaled(`export const A = () => <Portal><Show when={x()}>{(v) => <section><div data-top-level-page="automation">x</div></section>}</Show></Portal>`)).toHaveLength(1)
+    expect(portaled(`export const A = () => <Web.Portal><main data-top-level-page="x" /></Web.Portal>`)).toHaveLength(1)
+    expect(judge(portaled(`export const A = () => <Portal><div data-top-level-page="hub" /></Portal>`), [])).toHaveLength(1)
+  })
+
+  test("合法:页面根直接渲染;Portal 里只有弹层", () => {
+    expect(portaled(`export const A = () => <><div data-top-level-page="hub" /><Portal><div class="menu" /></Portal></>`)).toEqual([])
+    expect(portaled(`export const A = () => <Portal />`)).toEqual([])
   })
 })
 

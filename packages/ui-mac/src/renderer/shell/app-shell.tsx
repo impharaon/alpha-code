@@ -9,13 +9,13 @@ import type { WslServersPlatform } from "../../shared/wsl-types"
 import { AppShell as Frame, type ShellModule } from "../design-system"
 import { sidebarCollapsed, toggleSidebar } from "../sidebar/sidebar-state"
 import type { CodePuppyProjectsApi, CodePuppySession, ServerInfo } from "../sidebar/use-projects"
-import { openExtHubAt } from "../extensions/ext-hub-state"
+import { openExtHubAt, openPackageManagement } from "../extensions/ext-hub-state"
 import { extIpc } from "../extensions/ext-ipc"
 import { installedRowKey } from "../extensions/ext-hub-state"
 import { useCommand } from "../stores/commands"
 import { useTheme } from "../stores/theme"
 import { CommandPalette } from "../features/command-palette"
-import { ExtensionsPage, ExtensionsSidebar, installedFromLedger, type InstalledExtension } from "../features/extensions"
+import { ExtensionsPage, ExtensionsSidebar, installedEntries, type InstalledEntry } from "../features/extensions"
 import { AutomationsPage, AutomationsSidebar } from "../features/automations"
 import { effectiveKeybind, keybindToCombo, registerSettingsSlot, SettingsPage, SettingsSidebar, settingsSection, settingsStore } from "../features/settings"
 import { ActivityPill, type ActivityOrigin } from "../features/activity"
@@ -91,7 +91,7 @@ export function AppShell(props: AppShellProps) {
   const theme = useTheme()
   const settings = settingsStore()
   const [paletteOpen, setPaletteOpen] = createSignal(false)
-  const [installed, setInstalled] = createSignal<readonly InstalledExtension[]>([])
+  const [installed, setInstalled] = createSignal<readonly InstalledEntry[]>([])
   const [solicited, setSolicited] = createSignal(false)
   const rail = () => props.railApi ?? windowRailMenuApi()
   const mac = () => props.mac ?? /mac/i.test(navigator.platform)
@@ -114,10 +114,15 @@ export function AppShell(props: AppShellProps) {
 
   const openPalette = () => {
     setPaletteOpen(true)
-    void extIpc
-      .listInstalls(props.directory())
-      .then((view) => setInstalled(installedFromLedger(view)))
-      .catch(() => setInstalled([]))
+    const directory = props.directory()
+    void (async () => {
+      try {
+        const [packages, ledger] = await Promise.all([extIpc.installedPackages(), extIpc.listInstalls(directory)])
+        setInstalled(installedEntries(packages, ledger, directory) ?? [])
+      } catch {
+        setInstalled([])
+      }
+    })()
   }
 
   command.register("codepuppy.shell", () => [
@@ -169,7 +174,13 @@ export function AppShell(props: AppShellProps) {
     { group: "设置" as const, items: () => settingsItems(openSettingsSection) },
     { group: "对话" as const, items: () => sessionItems(visibleProjectGroups(props.projects.store.projects, hiddenProjects()), openSearchResult) },
     ...(props.findFiles && props.onOpenFile ? [fileSource(props.directory, props.findFiles, openFile)] : []),
-    { group: "扩展" as const, items: () => extensionItems(installed(), (item) => openExtHubAt(item.section, installedRowKey(item.type, item.name))) },
+    {
+      group: "扩展" as const,
+      items: () =>
+        extensionItems(installed(), (item) =>
+          item.kind === "package" ? openPackageManagement(item.packageId, item.sections[0], item.packageScope) : openExtHubAt(item.sections[0], installedRowKey(item.type, item.name)),
+        ),
+    },
     { group: "快捷操作" as const, items: () => [...problemItems(unresolvedProblems(), takeProblemAction, () => setShellMode("chat")), ...commandItems(command.options(), mac())] },
   ])
 

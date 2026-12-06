@@ -1,11 +1,12 @@
 // 定制中心的上下文左栏:连接器 / 技能 / 助手三类 + 当前类的已安装列表(#1911 3A,AC-02,已批样张 #shell-hub)。
-// 分类与主区页签是同一个状态(`ext-hub-state` 的 hubSection);点已安装项由主区定位到那一行。
-import { createMemo, createSignal, For, onMount, Show } from "solid-js"
-import type { InstallLedgerView } from "../../../preload/types"
-import { hubSection, installedRowKey, openExtHubAt, setHubSection, type HubSection } from "../../extensions/ext-hub-state"
+// 分类与主区页签是同一个状态(`ext-hub-state` 的 hubSection);已安装列表与 ⌘K 读同一份投影(installed.ts):
+// 包以显示名成一条、点开它的管理页;独立安装的条目点开由主区定位到那一行。当前项目一变、别处装卸了东西
+// (main 的 hub-view-changed),列表自己重读(#1908 F06,#1973)。
+import { createMemo, createSignal, For, on, onCleanup, Show, createEffect } from "solid-js"
+import { hubSection, installedRowKey, openExtHubAt, openPackageManagement, setHubSection, type HubSection } from "../../extensions/ext-hub-state"
 import { ContextualSidebar, EmptyState, SidebarBody, SidebarHeader, SidebarItem, SidebarSearchTrigger, SidebarSection, type IconName } from "../../design-system"
 import { extIpc } from "../../extensions/ext-ipc"
-import { installedFromLedger, type InstalledExtension } from "./installed"
+import { installedEntries, type InstalledEntry } from "./installed"
 
 const CATEGORIES: ReadonlyArray<{ value: HubSection; label: string; icon: IconName }> = [
   { value: "connectors", label: "连接器", icon: "plug" },
@@ -13,26 +14,32 @@ const CATEGORIES: ReadonlyArray<{ value: HubSection; label: string; icon: IconNa
   { value: "agents", label: "助手", icon: "bot" },
 ]
 
-export function ExtensionsSidebar(props: {
-  listInstalls?: (projectDir?: string) => Promise<InstallLedgerView>
-  projectDir?: string
-  onSearch: () => void
-  searchShortcut?: string
-}) {
-  const listInstalls = () => props.listInstalls ?? ((dir?: string) => extIpc.listInstalls(dir))
-  const [installed, setInstalled] = createSignal<readonly InstalledExtension[]>([])
+export function ExtensionsSidebar(props: { projectDir?: string; onSearch: () => void; searchShortcut?: string }) {
+  const [installed, setInstalled] = createSignal<readonly InstalledEntry[]>([])
   const [failed, setFailed] = createSignal(false)
+  // 晚到的旧读数不覆盖新读数(换项目时两次读并发)。
+  let generation = 0
   const refresh = async () => {
+    const mine = ++generation
     try {
-      setInstalled(installedFromLedger(await listInstalls()(props.projectDir)))
-      setFailed(false)
+      const [packages, ledger] = await Promise.all([extIpc.installedPackages(), extIpc.listInstalls(props.projectDir)])
+      if (mine !== generation) return
+      const entries = installedEntries(packages, ledger, props.projectDir)
+      setInstalled(entries ?? [])
+      setFailed(entries === undefined)
     } catch {
-      setFailed(true)
+      if (mine === generation) setFailed(true)
     }
   }
-  onMount(() => void refresh())
-  const inSection = createMemo(() => installed().filter((item) => item.section === hubSection()))
-  const countOf = (section: HubSection) => installed().filter((item) => item.section === section).length
+  createEffect(on(() => props.projectDir, () => void refresh()))
+  onCleanup(extIpc.onHubViewChanged(() => void refresh()))
+
+  const inSection = createMemo(() => installed().filter((entry) => entry.sections.includes(hubSection())))
+  const countOf = (section: HubSection) => installed().filter((entry) => entry.sections.includes(section)).length
+  const open = (entry: InstalledEntry) => {
+    if (entry.kind === "package") openPackageManagement(entry.packageId, hubSection(), entry.packageScope)
+    else openExtHubAt(entry.sections[0], installedRowKey(entry.type, entry.name))
+  }
   return (
     <ContextualSidebar label="定制中心">
       <SidebarHeader title="定制中心" />
@@ -46,10 +53,7 @@ export function ExtensionsSidebar(props: {
                 icon={category.icon}
                 active={hubSection() === category.value}
                 meta={<span class="num">{countOf(category.value)}</span>}
-                onSelect={() => {
-                  setHubSection(category.value)
-                  void refresh()
-                }}
+                onSelect={() => setHubSection(category.value)}
               />
             )}
           </For>
@@ -58,14 +62,7 @@ export function ExtensionsSidebar(props: {
           <Show when={!failed()} fallback={<EmptyState icon="circle-alert" title="读不到已安装列表" />}>
             <Show when={inSection().length > 0} fallback={<EmptyState icon="package" title="这一类还没有安装" />}>
               <For each={inSection()}>
-                {(item) => (
-                  <SidebarItem
-                    label={item.name}
-                    sub
-                    meta={item.scope === "project" ? "本项目" : undefined}
-                    onSelect={() => openExtHubAt(item.section, installedRowKey(item.type, item.name))}
-                  />
-                )}
+                {(entry) => <SidebarItem label={entry.name} sub meta={entry.scope === "project" ? "本项目" : undefined} onSelect={() => open(entry)} />}
               </For>
             </Show>
           </Show>

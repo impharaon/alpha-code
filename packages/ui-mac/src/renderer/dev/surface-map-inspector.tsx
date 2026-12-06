@@ -34,6 +34,7 @@ const mountLabel = (kind: FrontendSurfaceMount["kind"]) => {
   if (kind === "route") return t("codepuppy.surfaceMap.route")
   if (kind === "overlay") return t("codepuppy.surfaceMap.overlay")
   if (kind === "inline") return t("codepuppy.surfaceMap.inline")
+  if (kind === "shell-mode") return t("codepuppy.surfaceMap.shellMode")
   return t("codepuppy.surfaceMap.boot")
 }
 
@@ -232,6 +233,7 @@ export default function SurfaceMapInspector() {
                         <option value="overlay">{t("codepuppy.surfaceMap.overlay")}</option>
                         <option value="inline">{t("codepuppy.surfaceMap.inline")}</option>
                         <option value="boot">{t("codepuppy.surfaceMap.boot")}</option>
+                        <option value="shell-mode">{t("codepuppy.surfaceMap.shellMode")}</option>
                       </select>
                     </label>
                     <Show when={lineage() !== "all" || mount() !== "all" || query()}>
@@ -286,5 +288,6 @@ function mountDescription(mount: FrontendSurfaceMount) {
   if (mount.kind === "route") return `${mount.path} · ${mount.role}`
   if (mount.kind === "inline") return `${mount.route} · ${mount.slot}`
   if (mount.kind === "boot") return `${mount.host} · ${mount.phase}`
+  if (mount.kind === "shell-mode") return `${mount.mode} · ${mount.slot}`
   return mount.host
 }

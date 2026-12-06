@@ -258,7 +258,8 @@ export function InstalledPackageDetail(props: {
         </span>
         <div class="codepuppy-ext-dhead-body">
           <div class="codepuppy-ext-dhead-t">
-            <h2>{props.label}</h2>
+            {/* #1908:从左栏 / ⌘K 指向一个包时焦点落在这里(管理页的起点),读屏先读到包名。 */}
+            <h2 tabindex="-1" data-manage-heading>{props.label}</h2>
           </div>
           <p class="codepuppy-ext-dabout">{props.description ?? packageCopy(view()?.presentation ?? undefined)?.description}</p>
         </div>

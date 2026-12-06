@@ -1,11 +1,11 @@
 import { recordWorkspaceOpen } from "../codepuppy-ui/workspace-writable"
 // 自动化(定时任务)面板 —— REQ-021 A1 的全部用户面:任务列表 / 一句话新建(确定性解析 →
-// 预览卡逐字段可改)/ 详情(编辑 + 运行历史 + 回跳会话)。全页覆盖内容区(镜像 extension-hub
-// 的 Portal 形制);数据全走 window.api.automations(调度与执行在 main),本组件零引擎耦合。
+// 预览卡逐字段可改)/ 详情(编辑 + 运行历史 + 回跳会话)。外壳的自动化模式页:页面根在主区宿主里随文档流
+// 铺满(features/automations/automations-page.tsx,#1908);数据全走 window.api.automations(调度与执行在 main),
+// 本组件零引擎耦合。
 // 诚实边界(A1.3):应用未运行不执行 —— 页头常驻明示 +「登录时启动」开关。
 
 import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js"
-import { Portal } from "solid-js/web"
 import { t } from "../i18n"
 import { pushToast } from "../codepuppy-ui/Toast"
 import type { AuthState } from "../../preload/types"
@@ -95,8 +95,7 @@ function statusDot(r: AutomationRunRecord | undefined): { cls: string; label: st
   return { cls: "err", label: r.status === "timeout" ? t("codepuppy.auto.lastTimeout") : t("codepuppy.auto.lastFailed") }
 }
 
-/** `mount`(#1911 3A):新外壳把面板挂进自己的主区;缺省时沿用 #root 下的独立宿主。 */
-export function AutomationPanel(props: { mount?: HTMLElement } = {}) {
+export function AutomationPanel() {
   const [tasks, setTasks] = createSignal<ListedTask[]>([])
   const [pausedAll, setPausedAll] = createSignal(false)
   const [loginItem, setLoginItem] = createSignal(false)
@@ -169,15 +168,15 @@ export function AutomationPanel(props: { mount?: HTMLElement } = {}) {
     return o
   })
 
-  const host = props.mount ?? document.createElement("div")
-  if (!props.mount) {
-    host.setAttribute("data-codepuppy-automations", "")
-    document.getElementById("root")?.appendChild(host)
-    onCleanup(() => host.remove())
-  }
-
+  let pageRoot: HTMLElement | undefined
   const onKey = (e: KeyboardEvent) => {
     if (e.key !== "Escape" || !automationOpen()) return
+    // #1908:页面在外壳主区里,与 ⌘K、结果抽屉这类叠层并存。别处已经处理掉的 Esc,或页外还开着对话框时,
+    // 这一下 Esc 归那一层。页面自己的内嵌确认(页内的 role="alertdialog")在场时,Esc 只收起这个确认,
+    // 没保存的编辑原样留着;再按一次才从编辑退回列表。
+    if (e.defaultPrevented) return
+    if ([...document.querySelectorAll('[role="dialog"], [role="alertdialog"]')].some((overlay) => !pageRoot?.contains(overlay))) return
+    if (standardConfirmOpen()) return void setStandardConfirmOpen(false)
     if (view() === "edit") return backToList()
     setAutomationOpen(false)
   }
@@ -371,8 +370,8 @@ export function AutomationPanel(props: { mount?: HTMLElement } = {}) {
 
   return (
     <Show when={openNow()}>
-      <Portal mount={host}>
-        <div class="a-ui codepuppy-page codepuppy-auto-page" role="region" data-top-level-page="automation" aria-label={t("codepuppy.sidebar.automation")}>
+      <>
+        <div class="a-ui codepuppy-page codepuppy-auto-page" role="region" data-top-level-page="automation" aria-label={t("codepuppy.sidebar.automation")} ref={(element) => (pageRoot = element)}>
           {/* 页头与定制中心 / 设置同一套(#automation `.phd`):一枚当前页签 + 底部发丝线;编辑页前面多一个返回面包屑。 */}
           <header class="codepuppy-auto-head">
             <div class="codepuppy-auto-head-t">
@@ -893,7 +892,7 @@ export function AutomationPanel(props: { mount?: HTMLElement } = {}) {
             />
           )}
         </Show>
-      </Portal>
+      </>
     </Show>
   )
 }

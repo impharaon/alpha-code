@@ -30,6 +30,7 @@ export function filterSurfaceMap(
       ...(surface.mount.kind === "overlay" ? [surface.mount.host] : []),
       ...(surface.mount.kind === "inline" ? [surface.mount.route, surface.mount.slot] : []),
       ...(surface.mount.kind === "boot" ? [surface.mount.host, surface.mount.phase] : []),
+      ...(surface.mount.kind === "shell-mode" ? [surface.mount.mode, surface.mount.slot] : []),
     ].some((value) => value.toLocaleLowerCase().includes(needle))
   })
 }

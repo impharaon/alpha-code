@@ -1,36 +1,14 @@
-/* 自动化面板(REQ-021 A1)—— 形制对齐 extension-hub.css(固定覆盖内容区、--a-* token、
-   紧凑行列表)。类名前缀 codepuppy-auto-*;复用 hub 的 .codepuppy-ext-add / .codepuppy-ext-sw 按钮形。 */
-
-/* Portal 宿主(镜像 [data-codepuppy-ext-hub]):无 z-index 的裸 div 会被首页 fixed 层盖住 —— 空宿主
-   永不拦截点击,页面自身再打开 pointer-events。 */
-[data-codepuppy-automations] {
-  position: fixed;
-  inset: 0;
-  z-index: 25;
-  pointer-events: none;
-}
+/* 自动化面板(REQ-021 A1)—— 形制对齐 extension-hub.css(--a-* token、紧凑行列表)。
+   类名前缀 codepuppy-auto-*;复用 hub 的 .codepuppy-ext-add / .codepuppy-ext-sw 按钮形。 */
 
 .codepuppy-auto-page {
-  /* 新外壳:顶栏与窄轨常驻在外,页面铺在它们右 / 下的工作面里;侧栏开着时让出侧栏。 */
-  position: fixed;
-  top: var(--a-topbar-h);
-  left: var(--a-rail-w);
-  right: var(--a-frame-gap);
-  bottom: var(--a-frame-gap);
+  /* 外壳的自动化模式页:页面根在主区宿主里随文档流铺满,尺寸由宿主给(features/automations/automations-page.css,#1908)。 */
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  border-radius: var(--a-radius-md);
   background: var(--a-bg-canvas);
-  box-shadow: var(--a-shadow-xs), var(--a-edge-light);
   color: var(--a-text);
-  pointer-events: auto;
   animation: a-ext-in var(--a-dur-base) var(--a-ease-out);
-}
-body[data-codepuppy-sidebar="open"] .codepuppy-auto-page {
-  left: var(--codepuppy-surface-left);
-  border-top-left-radius: 0;
-  border-bottom-left-radius: 0;
 }
 
 /* 页头(与定制中心 / 设置同一套):页签 + 底部发丝线,内容宽度同 .codepuppy-auto-center */

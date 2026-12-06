@@ -76,26 +76,6 @@ body[data-codepuppy-sidebar="open"] .relative.bg-v2-background-bg-deep.flex-1 > 
   padding-left: var(--codepuppy-sidebar-w);
 }
 
-/* Top-level page container (Customization Center, automation, settings): a full page fills the working
- * surface to the right of the sidebar, below the persistent top bar, which carries the page title
- * (shell-chrome.tsx). Give a page root the class `codepuppy-page` (or keep its own page class listed
- * here); it needs no top bar of its own. */
-html body[data-codepuppy-sidebar] .codepuppy-page,
-html body[data-codepuppy-sidebar] .codepuppy-ext-page,
-html body[data-codepuppy-sidebar] .codepuppy-auto-page,
-html body[data-codepuppy-sidebar] .codepuppy-settings-page {
-  position: fixed;
-  inset: var(--a-topbar-h) var(--a-frame-gap) var(--a-frame-gap) var(--codepuppy-surface-left);
-  border-radius: var(--a-surface-radius);
-  box-shadow: var(--a-shadow-xs), var(--a-edge-light);
-}
-html body[data-codepuppy-sidebar="open"] .codepuppy-page,
-html body[data-codepuppy-sidebar="open"] .codepuppy-ext-page,
-html body[data-codepuppy-sidebar="open"] .codepuppy-auto-page,
-html body[data-codepuppy-sidebar="open"] .codepuppy-settings-page {
-  border-radius: 0 var(--a-surface-radius) var(--a-surface-radius) 0;
-}
-
 
 /* Hide opencode's floating bottom-right "?" help button (dev-channel, components/help-button.tsx).
    Code Puppy's account menu owns the Help & Feedback entry. */

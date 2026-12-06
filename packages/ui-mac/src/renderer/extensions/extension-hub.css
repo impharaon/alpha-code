@@ -1,29 +1,11 @@
 /* Extension Hub (定制中心) — full PAGE on the codepuppy-ui design system.
  * Approved redesign 2026-06-26 (docs/design/2026-06-26-hub-settings-redesign): sticky centered tab
- * bar → centered max-width column (880) → responsive card grid (container-query 2↔1 col). Covers the
- * content area (right of the sidebar); only mounted while open so it can't eat clicks. */
+ * bar → centered max-width column (880) → responsive card grid (container-query 2↔1 col). It is the
+ * shell's extensions mode page: the page root sits in the main-area host in the document flow and the
+ * host (features/extensions/extensions-page.css) sizes it — no window-anchored positioning (#1908). */
 @import "../codepuppy-ui/tokens.css";
 @import "../codepuppy-ui/base.css";
 
-[data-codepuppy-ext-hub] {
-  position: fixed;
-  inset: 0;
-  z-index: 25;
-  pointer-events: none; /* empty host never intercepts; the page below re-enables it */
-}
-
-/* 顶级页面(冻结稿 `#hub-connectors`):替换会话视图;容器类 `.codepuppy-page`(壳,sidebar.css)负责定位,
- * 下面的 :where 只是壳合入之前的兜底(零优先级,`.codepuppy-page` 一律压过它)。 */
-:where(.codepuppy-ext-page) {
-  position: fixed;
-  top: var(--a-topbar-h);
-  left: 0;
-  right: 0;
-  bottom: 0;
-}
-body[data-codepuppy-sidebar="open"] :where(.codepuppy-ext-page) {
-  left: var(--codepuppy-sidebar-w, 248px);
-}
 .codepuppy-ext-page {
   display: flex;
   flex-direction: column;

@@ -222,16 +222,18 @@ describe("⌘K 搜索与命令", () => {
   const options = () => [...document.querySelectorAll("[role=option]")]
   const ids = () => options().map((option) => option.getAttribute("data-palette-item"))
 
-  test("输入即分组过滤,命中片段高亮;项目文件在输入停稳后出现", async () => {
+  test("输入即分组过滤,命中片段高亮;项目文件在输入停稳后出现;组按最佳匹配排(#1959)", async () => {
     const [open, setOpen] = createSignal(true)
     mount(() => palette.CommandPalette({ get open() { return open() }, onOpenChange: setOpen, sources: sources([]), debounceMs: 5 }))
     await flush()
     expect(ids()).toEqual(["set:appearance", "ses:1", "ses:2"])
     typeInto(input(), "主题")
     await flush(20)
-    expect(ids()).toEqual(["set:appearance", "ses:2", "file:主题"])
+    // 标题以「主题」开头的会话与文件排在只靠关键词命中的设置之前;同分按固定组序。
+    expect(ids()).toEqual(["ses:2", "file:主题", "set:appearance"])
     expect(text(document.querySelector("[data-palette-item='ses:2'] mark"))).toBe("主题")
-    expect([...document.querySelectorAll("[role=listbox] [role=group]")].map((group) => group.getAttribute("aria-label"))).toEqual(["设置", "对话", "项目文件"])
+    expect([...document.querySelectorAll("[role=listbox] [role=group]")].map((group) => group.getAttribute("aria-label"))).toEqual(["对话", "项目文件", "设置"])
+    expect(options()[0]!.getAttribute("aria-selected")).toBe("true")
   })
 
   test("上下键移动选中(回绕),回车先关面板再执行选中项", async () => {
@@ -262,6 +264,154 @@ describe("⌘K 搜索与命令", () => {
     key(input(), "Escape")
     await flush()
     expect(open()).toBe(false)
+  })
+
+  /**
+   * happy-dom 没有 CSS 动画:关闭后 Kobalte 的面板停在「正在退场」。补一次退场结束让它真的卸载
+   * (真窗口里由面板的退场动画结束触发);卸载后 Kobalte 在下一个宏任务里处理关闭时的焦点。
+   */
+  const settleClose = async () => {
+    document.querySelector("[data-command-palette]")?.dispatchEvent(Object.assign(new Event("animationend"), { animationName: "" }))
+    await flush(5)
+    expect(document.querySelector("[data-command-palette]")).toBeNull()
+  }
+  /** 面板外、打开面板前用户所在的位置(例如输入框)。 */
+  const outside = (tag: "button" | "textarea") => document.body.appendChild(document.createElement(tag))
+
+  test("Esc 关闭:焦点回到打开面板前的位置,不落到页面根上(#1959)", async () => {
+    const opener = outside("textarea")
+    opener.focus()
+    const [open, setOpen] = createSignal(false)
+    mount(() => palette.CommandPalette({ get open() { return open() }, onOpenChange: setOpen, sources: sources([]), debounceMs: 5 }))
+    setOpen(true)
+    await flush(5)
+    input()!.focus()
+    expect(document.activeElement).toBe(input())
+    key(input(), "Escape")
+    await flush()
+    expect(open()).toBe(false)
+    await settleClose()
+    expect(document.activeElement).toBe(opener)
+  })
+
+  test("回车执行原地动作后焦点回到原处;自己接管焦点的结果(打开会话)关闭后不被抢回(#1959)", async () => {
+    const opener = outside("button")
+    const composer = outside("textarea")
+    const ran: string[] = []
+    const items: Parameters<typeof palette.CommandPalette>[0]["sources"] = [
+      { group: "快捷操作", items: () => [{ id: "cmd:act", group: "快捷操作", label: "原地动作", run: () => ran.push("act") }] },
+      {
+        group: "对话",
+        items: () => [
+          {
+            id: "ses:open",
+            group: "对话",
+            label: "打开会话",
+            claimsFocus: true,
+            run: () => {
+              ran.push("open")
+              composer.focus()
+            },
+          },
+        ],
+      },
+    ]
+    const [open, setOpen] = createSignal(false)
+    mount(() => palette.CommandPalette({ get open() { return open() }, onOpenChange: setOpen, sources: items, debounceMs: 5 }))
+
+    opener.focus()
+    setOpen(true)
+    await flush(5)
+    input()!.focus()
+    typeInto(input(), "原地")
+    await flush(5)
+    key(input(), "Enter")
+    await flush()
+    await settleClose()
+    expect(ran).toEqual(["act"])
+    expect(document.activeElement).toBe(opener)
+
+    setOpen(true)
+    await flush(5)
+    input()!.focus()
+    typeInto(input(), "打开会话")
+    await flush(5)
+    key(input(), "Enter")
+    await flush()
+    await settleClose()
+    expect(ran).toEqual(["act", "open"])
+    expect(document.activeElement).toBe(composer)
+  })
+
+  test("关了马上又打开:上一次关闭推迟的还焦点不抢新一轮的焦点,也不丢打开面板前的位置(#1959 R1)", async () => {
+    const opener = outside("textarea")
+    opener.focus()
+    let refocused = 0
+    opener.addEventListener("focus", () => void (refocused += 1))
+    const [open, setOpen] = createSignal(false)
+    mount(() => palette.CommandPalette({ get open() { return open() }, onOpenChange: setOpen, sources: sources([]), debounceMs: 5 }))
+    setOpen(true)
+    await flush(5)
+    input()!.focus()
+    // Esc 关闭、面板卸载;Kobalte 的还焦点排在下一个宏任务里 —— 不等它,立刻再打开。
+    key(input(), "Escape")
+    document.querySelector("[data-command-palette]")?.dispatchEvent(Object.assign(new Event("animationend"), { animationName: "" }))
+    expect(document.querySelector("[data-command-palette]")).toBeNull()
+    setOpen(true)
+    await flush(5)
+    expect(refocused).toBe(0)
+    input()!.focus()
+    key(input(), "Escape")
+    await flush()
+    await settleClose()
+    expect(document.activeElement).toBe(opener)
+    expect(refocused).toBe(1)
+  })
+})
+
+describe("窗口级输入框通道(#1959)", () => {
+  test("请求只交给目标会话的输入框;离开对话模式即丢弃挂起的请求,回到对话也不抢焦点", async () => {
+    const shell = await import("../src/renderer/shell/index")
+    const channel = await import("../src/renderer/stores/composer-channel")
+    shell.setShellMode("chat")
+    const calls: string[] = []
+    const composer = (sessionID: string) => ({
+      target: { kind: "session" as const, sessionID },
+      focus: () => void calls.push(`focus:${sessionID}`),
+      openModelPicker: () => void calls.push(`model:${sessionID}`),
+    })
+    const offOld = channel.registerComposer(composer("old"))
+    // ⌘K 打开新会话:登记工作区的那段等待里旧会话的输入框还挂着,请求不归它。
+    channel.requestComposer("focus", { kind: "session", sessionID: "new" })
+    expect(calls).toEqual([])
+    const offNew = channel.registerComposer(composer("new"))
+    expect(calls).toEqual(["focus:new"])
+    offNew()
+
+    channel.requestComposer("focus", { kind: "session", sessionID: "later" })
+    shell.setShellMode("settings")
+    shell.setShellMode("chat")
+    const offLater = channel.registerComposer(composer("later"))
+    expect(calls).toEqual(["focus:new"])
+    offLater()
+    offOld()
+  })
+
+  test("离开对话之后才到的请求(⌘K 打开会话的等待在切到设置之后才结束)直接丢弃,回到对话也不执行(R1)", async () => {
+    const shell = await import("../src/renderer/shell/index")
+    const channel = await import("../src/renderer/stores/composer-channel")
+    shell.setShellMode("chat")
+    const calls: string[] = []
+    shell.setShellMode("settings")
+    channel.requestComposer("focus", { kind: "session", sessionID: "late" })
+    shell.setShellMode("chat")
+    const off = channel.registerComposer({
+      target: { kind: "session", sessionID: "late" },
+      focus: () => void calls.push("focus"),
+      openModelPicker: () => void calls.push("model"),
+    })
+    expect(calls).toEqual([])
+    off()
   })
 })
 
@@ -407,13 +557,189 @@ describe("外壳", () => {
     click(railButton("自动化"))
     await flush(20)
     const automations = host.querySelector('.ui-shell-slot[data-mode="automations"]')
-    expect(automations?.querySelector('[data-top-level-page="automation"]')).not.toBeNull()
+    // [#1908] 页面根是外壳主区宿主的直接子节点(不经 Portal 包一层、不 fixed 盖在外壳上)。
+    expect(automations?.querySelector('.ui-feature-host[data-feature="automations"] > [data-top-level-page="automation"]')).not.toBeNull()
 
     click(railButton("定制中心"))
     await flush(20)
     const extensions = host.querySelector('.ui-shell-slot[data-mode="extensions"]')
-    expect(extensions?.querySelector('[role="region"], [data-top-level-page]')).not.toBeNull()
-    expect(text(extensions)).toContain("连接器")
+    expect(extensions?.querySelector('.ui-feature-host[data-feature="extensions"] > [data-top-level-page="hub"]')).not.toBeNull()
+    // 停在连接器页:主区是这一页的副标题。侧栏展开时分类只在左栏(主区不再给第二套页签,#1908),
+    // 「连接器」这个词因此从左栏读,不从主区读。
+    expect(text(extensions?.querySelector(".codepuppy-ext-ph-desc"))).toBe("让助手使用外部工具和服务。")
+    expect(extensions?.querySelector(".codepuppy-ext-tabs")).toBeNull()
+    expect(text(host.querySelector('aside.cs[aria-label="定制中心"]'))).toContain("连接器")
+  })
+
+  test("⌘K「扩展」列包的显示名(不列包键与包内组件);回车切到定制中心并打开那个包的管理页", async () => {
+    const HASH = "0123456789abcdef0123456789abcdef"
+    const permissive = (name: string): unknown =>
+      new Proxy(function () {}, {
+        get: (_target, prop) => (prop === "then" ? undefined : permissive(String(prop))),
+        apply: () => (/^(subscribe|on[A-Z])/.test(name) ? () => {} : Promise.resolve(undefined)),
+      })
+    const stub = (explicit: Record<string, unknown>): unknown =>
+      new Proxy(explicit, {
+        get: (target, prop) => {
+          const value = target[String(prop)]
+          if (value === undefined) return prop === "then" ? undefined : permissive(String(prop))
+          return value && typeof value === "object" && !Array.isArray(value) ? stub(value as Record<string, unknown>) : value
+        },
+      })
+    const receipt = (type: string, name: string) => ({ id: `${type}:${name}`, name, type, scope: "global", installedAt: "2026-12-06T00:00:00.000Z", origin: "catalog" })
+    const devtools = {
+      packageId: "package:chrome-devtools", installedGraphDigest: "sha256:" + "a".repeat(64), displayName: "Chrome DevTools", rootComponentName: "chrome-devtools",
+      version: null, origin: "catalog", desiredState: "enabled",
+      components: [{ componentId: "mcp:chrome-devtools", kind: "mcp", name: "chrome-devtools", required: true, desiredState: "enabled" }],
+    }
+    ;(window as unknown as { api: unknown }).api = stub({
+      auth: { subscribe: () => () => {}, getState: async () => ({ status: "logged-out", mode: "byok" }) },
+      settings: { read: async () => ({ ok: true, value: CODEPUPPY_SETTINGS_DEFAULTS, revision: "0" }) },
+      activity: { snapshot: async () => ({ revision: 0, items: [] }), onUpdate: () => () => {}, cancel: async () => ({ ok: true }) },
+      toolPolicy: { inventory: async () => ({ ok: false, reason: "fixture" }) },
+      ext: {
+        listInstalls: async () => ({ global: [receipt("bundle", HASH), receipt("mcp", "chrome-devtools"), receipt("mcp", "git")], project: [], warnings: [] }),
+        installedPackages: async () => ({ ok: true, packages: [devtools] }),
+        packageDetail: async () => null,
+        installedCapabilities: async (packageId: string) => ({
+          packageId, scope: "global", presentation: { displayName: "Chrome DevTools", version: "" },
+          components: [{ componentId: "mcp:chrome-devtools", kind: "mcp", name: "chrome-devtools" }], cloudEntries: [], secretNeeds: [],
+        }),
+        packageAuthorization: async (packageId: string) => ({ ok: true, packageId, items: [] }),
+        hubView: async () => ({ directory: "/work/app", rows: [], warnings: [] }),
+        inventoryView: async () => ({ catalogVersion: null, catalogChannel: null, rows: [], warnings: [] }),
+        remoteCatalog: async () => ({ source: "none" }),
+        nativeSources: async () => ({ ok: true, rows: [] }),
+        factorySkillIds: async () => [],
+        sessionGrants: async () => ({ grants: [] }),
+        advisoryActive: async () => ({ ids: [], fresh: true }),
+        hostCode: { view: async () => ({ ok: true, value: [] }) },
+        onHubViewChanged: () => () => {},
+      },
+    })
+    const { MemoryRouter, Route } = await import("@solidjs/router")
+    const { CommandProvider } = await import("../src/renderer/stores/commands")
+    const { ThemeProvider } = await import("../src/renderer/stores/theme")
+    const shell = await import("../src/renderer/shell/index")
+    shell.setShellMode("settings")
+    const projects = { store: { projects: [], ready: true, error: false }, reload: async () => {} } as never
+    const view = () =>
+      CommandProvider({
+        mac: true,
+        get children() {
+          return ThemeProvider({
+            defaultThemeId: "codepuppy",
+            get children() {
+              return shell.AppShell({
+                projects,
+                server: () => undefined,
+                directory: () => "/work/app",
+                chat: () => document.createElement("div"),
+                onOpenSession: () => {},
+                onNewChat: () => {},
+                onOpenProject: () => {},
+                railApi: { login() {}, logout() {}, openLink() {}, checkUpdates() {}, installUpdate() {}, subscribeUpdater: () => () => {} },
+              })
+            },
+          })
+        },
+      })
+    mount(() => MemoryRouter({ get children() { return Route({ path: "*", component: view }) } }))
+    await flush(5)
+    const railButton = (label: string) => host.querySelector(`.rail [aria-label="${label}"]`)
+    expect(railButton("设置")!.getAttribute("aria-current")).toBe("page")
+
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true, cancelable: true }))
+    await flush(20)
+    const input = document.querySelector(".ui-cmdk-q")
+    expect(input).not.toBeNull()
+    const extensionOptions = () => [...document.querySelectorAll('[role=option][data-palette-item^="extension:"]')]
+    expect(extensionOptions().map((option) => option.getAttribute("data-palette-item"))).toEqual(["extension:package:global:package:chrome-devtools", "extension:mcp:git"])
+    expect(extensionOptions().map((option) => text(option)).join(" ")).not.toContain(HASH)
+    expect(text(extensionOptions()[0])).toContain("Chrome DevTools")
+
+    // 用完整的包名:面板也按子序列打分,短词可能顺带命中别的分组。
+    typeInto(input, "Chrome DevTools")
+    await flush(20)
+    expect([...document.querySelectorAll("[role=option]")].map((option) => option.getAttribute("data-palette-item"))).toEqual(["extension:package:global:package:chrome-devtools"])
+    key(input, "Enter")
+    await flush(30)
+    expect(railButton("定制中心")!.getAttribute("aria-current")).toBe("page")
+    const extensions = host.querySelector('.ui-shell-slot[data-mode="extensions"]')
+    expect(extensions?.querySelector('[data-package-detail="package:chrome-devtools"]')).not.toBeNull()
+    expect(text(extensions?.querySelector("[data-manage-heading]"))).toBe("Chrome DevTools")
+  })
+
+  test("从设置页经「查看」或项目信任打开定制中心(setExtHubOpen / toggleExtHub):外壳切到定制中心模式,设置页让位", async () => {
+    const permissive = (name: string): unknown =>
+      new Proxy(function () {}, {
+        get: (_target, prop) => (prop === "then" ? undefined : permissive(String(prop))),
+        apply: () => (/^(subscribe|on[A-Z])/.test(name) ? () => {} : Promise.resolve(undefined)),
+      })
+    const stub = (explicit: Record<string, unknown>): unknown =>
+      new Proxy(explicit, {
+        get: (target, prop) => {
+          const value = target[String(prop)]
+          if (value === undefined) return prop === "then" ? undefined : permissive(String(prop))
+          return value && typeof value === "object" && !Array.isArray(value) ? stub(value as Record<string, unknown>) : value
+        },
+      })
+    ;(window as unknown as { api: unknown }).api = stub({
+      auth: { subscribe: () => () => {}, getState: async () => ({ status: "logged-out", mode: "byok" }) },
+      settings: { read: async () => ({ ok: true, value: CODEPUPPY_SETTINGS_DEFAULTS, revision: "0" }) },
+      ext: { listInstalls: async () => ({ global: [], project: [], warnings: [] }), installedPackages: async () => ({ ok: true, packages: [] }) },
+      activity: { snapshot: async () => ({ revision: 0, items: [] }), onUpdate: () => () => {}, cancel: async () => ({ ok: true }) },
+    })
+    const { MemoryRouter, Route } = await import("@solidjs/router")
+    const { CommandProvider } = await import("../src/renderer/stores/commands")
+    const { ThemeProvider } = await import("../src/renderer/stores/theme")
+    const shell = await import("../src/renderer/shell/index")
+    const hub = await import("../src/renderer/extensions/ext-hub-state")
+    shell.setShellMode("settings")
+    const projects = { store: { projects: [], ready: true, error: false }, reload: async () => {} } as never
+    const view = () =>
+      CommandProvider({
+        mac: true,
+        get children() {
+          return ThemeProvider({
+            defaultThemeId: "codepuppy",
+            get children() {
+              return shell.AppShell({
+                projects,
+                server: () => undefined,
+                directory: () => "/work/app",
+                chat: () => document.createElement("div"),
+                onOpenSession: () => {},
+                onNewChat: () => {},
+                onOpenProject: () => {},
+                railApi: { login() {}, logout() {}, openLink() {}, checkUpdates() {}, installUpdate() {}, subscribeUpdater: () => () => {} },
+              })
+            },
+          })
+        },
+      })
+    mount(() => MemoryRouter({ get children() { return Route({ path: "*", component: view }) } }))
+    await flush(5)
+    const railButton = (label: string) => host.querySelector(`.rail [aria-label="${label}"]`)
+    const inExtensions = () => {
+      expect(shell.shellMode()).toBe("extensions")
+      expect(railButton("定制中心")!.getAttribute("aria-current")).toBe("page")
+      expect(railButton("设置")!.getAttribute("aria-current")).toBeNull()
+      expect(host.querySelector('.ui-shell-slot[data-mode="extensions"] [data-top-level-page="hub"]')).not.toBeNull()
+    }
+    expect(shell.shellMode()).toBe("settings")
+
+    // 「未恢复问题 → 查看」(ext-ipc 的常驻提示)与项目信任提示都走 setExtHubOpen(true)。
+    hub.setExtHubOpen(true)
+    await flush(20)
+    inExtensions()
+
+    shell.setShellMode("settings")
+    await flush(5)
+    expect(shell.shellMode()).toBe("settings")
+    hub.toggleExtHub()
+    await flush(20)
+    inExtensions()
   })
 
   test("设置页的账户、模型、记忆、运行环境四节挂的是 3C 的页面(不是占位),页头只有一个", async () => {

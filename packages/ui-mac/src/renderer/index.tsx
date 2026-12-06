@@ -23,6 +23,7 @@ import { useServerSync } from "./stores/engine-sync"
 import { tabKey, useTabs } from "./stores/tabs"
 import { useTheme } from "./stores/theme"
 import { useWindowWorkspace } from "./stores/window-workspace"
+import { requestComposer } from "./stores/composer-channel"
 import type { Platform, PlatformStorage } from "./services/platform"
 import { RootShell, ShellRoutes, AppShell, WorkspaceTerminal, leaveBeforeDelete, setShellMode } from "./shell"
 import { recordWorkspaceOpen } from "./codepuppy-ui/workspace-writable"
@@ -323,12 +324,13 @@ function Window(props: { route: Accessor<Route>; engine: EngineServer }) {
     void openSession({ id: sessionID, directory, title: "", projectID: "", updated: 0 }, key)
   }
   onCleanup(() => (openFromNotification = undefined))
-  /** R4:⌘K 搜索结果打开一段对话。 */
+  /** R4:⌘K 搜索结果打开一段对话;打开后把焦点交给这段会话的输入框(请求绑定目标会话,旧会话的输入框拿不走,#1959)。 */
   const openSearchResult = async (session: CodePuppySession) => {
     const key = server.primaryKey
     await recordWorkspaceOpen(key, session.directory)
     tabs.addSessionTab({ server: key, sessionId: session.id, directory: session.directory })
     navigate(hrefFor.session(key, session.id))
+    requestComposer("focus", { kind: "session", sessionID: session.id })
   }
   const openProject = async () => {
     const picked = await window.api.openDirectoryPicker({ title: t("codepuppy.sidebar.openProject") })

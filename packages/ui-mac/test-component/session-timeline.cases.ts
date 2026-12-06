@@ -25,7 +25,10 @@ mock.module("solid-js/store", () => storeRuntime)
 class IntersectionObserverStub {
   static autoVisible = true
   static instances: IntersectionObserverStub[] = []
-  callback: (entries: { target: Element; isIntersecting: boolean }[], observer: IntersectionObserverStub) => void
+  callback: (
+    entries: { target: Element; isIntersecting: boolean; boundingClientRect?: DOMRect }[],
+    observer: IntersectionObserverStub,
+  ) => void
   constructor(callback: IntersectionObserverStub["callback"]) {
     this.callback = callback
     IntersectionObserverStub.instances.push(this)
@@ -35,8 +38,9 @@ class IntersectionObserverStub {
   }
   unobserve() {}
   disconnect() {}
-  trigger(el: Element, isIntersecting: boolean) {
-    this.callback([{ target: el, isIntersecting }], this)
+  /** `boundingClientRect` 缺席 = 只报相交与否(既有用例);`#1970` 的用例给出行的矩形。 */
+  trigger(el: Element, isIntersecting: boolean, boundingClientRect?: DOMRect) {
+    this.callback([{ target: el, isIntersecting, boundingClientRect }], this)
   }
 }
 ;(globalThis as { IntersectionObserver?: unknown }).IntersectionObserver = IntersectionObserverStub
@@ -71,6 +75,14 @@ function rectOf(top: number, height: number) {
     y: top,
     toJSON: () => ({}),
   } as DOMRect
+}
+
+/**
+ * `#1970`:happy-dom 不做布局,元素尺寸恒为 0 —— 与「对话槽隐藏(祖先 display: none)」同一形状。
+ * 用例用它声明滚动容器此刻的布局尺寸(只写给出的几项);宽高都是 0 = 隐藏。
+ */
+function layout(el: HTMLElement, geometry: Partial<Record<"clientWidth" | "clientHeight" | "scrollHeight", number>>) {
+  for (const [key, value] of Object.entries(geometry)) Object.defineProperty(el, key, { value, configurable: true })
 }
 
 
@@ -623,6 +635,7 @@ describe("REQ-125 C5 Major-3:连续锚定(settling)", () => {
     const scrollEl = host.querySelector(".a-tl-scroll") as HTMLElement
     const anchorRow = host.querySelector("[data-codepuppy-timeline-row]") as HTMLElement
     const geometry = { rowBase: 10 }
+    layout(scrollEl, { clientWidth: 400 })
     scrollEl.getBoundingClientRect = () => rectOf(0, 600)
     anchorRow.getBoundingClientRect = () => rectOf(geometry.rowBase - scrollEl.scrollTop, 20)
 
@@ -718,6 +731,7 @@ describe("REQ-125 C5 Major-3:连续锚定(settling)", () => {
     await flush()
 
     // B 内容增长 → 贴底跟随必须工作(busy 按当前 epoch 判定,A 不阻塞 B)。
+    layout(scrollEl, { clientWidth: 400 })
     Object.defineProperty(scrollEl, "scrollHeight", { value: 500, configurable: true })
     const ro = ResizeObserverStub.instances.at(-1)!
     ro.trigger()
@@ -727,6 +741,68 @@ describe("REQ-125 C5 Major-3:连续锚定(settling)", () => {
     runtime.resolvePendingLoads()
     await flush()
     expect(scrollEl.scrollTop).toBe(500)
+  })
+
+  test("⑤ #1970 加载更早消息时离开对话(容器与行的尺寸全 0):高度变化与滚动都不复位、不重捕获锚;回来后相对原锚继续复位", async () => {
+    const { scrollEl, anchorRow, geometry, ro } = await mountAnchored()
+    geometry.rowBase = 110
+    ro.trigger()
+    expect(scrollEl.scrollTop).toBe(100)
+
+    // 离开对话:对话槽 display: none —— 容器尺寸与每个矩形都是 0。
+    layout(scrollEl, { clientWidth: 0, clientHeight: 0 })
+    scrollEl.getBoundingClientRect = () => rectOf(0, 0)
+    anchorRow.getBoundingClientRect = () => rectOf(0, 0)
+    ro.trigger()
+    scrollEl.dispatchEvent(new Event("scroll"))
+    await flush()
+    expect(scrollEl.scrollTop).toBe(100)
+
+    // 回来:几何恢复;锚上方又长高 20 → 仍按离开前的锚复位,视口内容不位移。
+    layout(scrollEl, { clientWidth: 400 })
+    scrollEl.getBoundingClientRect = () => rectOf(0, 600)
+    anchorRow.getBoundingClientRect = () => rectOf(geometry.rowBase - scrollEl.scrollTop, 20)
+    geometry.rowBase = 130
+    ro.trigger()
+    expect(scrollEl.scrollTop).toBe(120)
+    expect(anchorRow.getBoundingClientRect().top).toBe(10)
+  })
+
+  /** 对话槽隐藏 / 回来:容器尺寸与矩形一起变(隐藏时全 0)。 */
+  function setHidden(scrollEl: HTMLElement, anchorRow: HTMLElement, geometry: { rowBase: number }, hidden: boolean) {
+    layout(scrollEl, { clientWidth: hidden ? 0 : 400, clientHeight: 0 })
+    scrollEl.getBoundingClientRect = () => (hidden ? rectOf(0, 0) : rectOf(0, 600))
+    anchorRow.getBoundingClientRect = () => (hidden ? rectOf(0, 0) : rectOf(geometry.rowBase - scrollEl.scrollTop, 20))
+  }
+
+  test("⑥ #1970 R1 离开对话期间更早的消息加载完成、时限也到了:隐藏时不复位、不丢锚;回来后第一次高度变化按原锚补偿", async () => {
+    const { scrollEl, anchorRow, geometry, ro } = await mountAnchored({ pendingLoad: true, settleTimeoutMs: 50 })
+    setHidden(scrollEl, anchorRow, geometry, true)
+    runtime.resolvePendingLoads()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(scrollEl.scrollTop).toBe(0)
+    await new Promise((resolve) => setTimeout(resolve, 80))
+
+    // 回来:更早的消息把锚推下 100。
+    geometry.rowBase = 110
+    setHidden(scrollEl, anchorRow, geometry, false)
+    ro.trigger()
+    expect(scrollEl.scrollTop).toBe(100)
+    expect(anchorRow.getBoundingClientRect().top).toBe(10)
+  })
+
+  test("⑦ #1970 R1 回来后第一次回调是滚动事件(浏览器恢复滚动位置):先按原锚补偿,不拿此刻的位置重捕获锚", async () => {
+    const { scrollEl, anchorRow, geometry } = await mountAnchored({ pendingLoad: true })
+    setHidden(scrollEl, anchorRow, geometry, true)
+    runtime.resolvePendingLoads()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    geometry.rowBase = 110
+    setHidden(scrollEl, anchorRow, geometry, false)
+    scrollEl.dispatchEvent(new Event("scroll"))
+    await flush()
+    expect(scrollEl.scrollTop).toBe(100)
+    expect(anchorRow.getBoundingClientRect().top).toBe(10)
   })
 })
 
@@ -793,6 +869,86 @@ describe("REQ-125 C5 Major-1:Markdown 引擎窗口化", () => {
     expect(host.querySelectorAll(".a-tl-md-engine")).toHaveLength(0)
     expect(mdRows[0]!.getAttribute("data-engine")).toBe("deferred")
     expect(host.querySelectorAll(".a-tl-md-deferred")).toHaveLength(2)
+  })
+
+  test("#1970 对话槽隐藏(不相交且矩形全 0)不卸载引擎、不改占位高;有布局的行真出窗照常卸载", async () => {
+    const host = mount()
+    runtime.setTimelineRows(twoMarkdownRows())
+    await flush()
+    const mdRows = [...host.querySelectorAll<HTMLElement>("[data-codepuppy-timeline-row='markdown']")]
+    expect(mdRows.map((el) => el.getAttribute("data-engine"))).toEqual(["live", "live"])
+
+    // 离开对话:祖先 display: none,观察器对每一行都报「不相交」、矩形全 0。
+    const observer = IntersectionObserverStub.instances.at(-1)!
+    for (const row of mdRows) observer.trigger(row, false, rectOf(0, 0))
+    await flush()
+    expect(mdRows.map((el) => el.getAttribute("data-engine"))).toEqual(["live", "live"])
+    expect(host.querySelectorAll(".a-tl-md-engine")).toHaveLength(2)
+    expect(mdRows.map((el) => el.style.minHeight)).toEqual(["", ""])
+
+    // 对照:有布局的行滚出窗口(矩形不为 0)照常卸载。
+    observer.trigger(mdRows[1]!, false, rectOf(1800, 40))
+    await flush()
+    expect(mdRows.map((el) => el.getAttribute("data-engine"))).toEqual(["live", "deferred"])
+  })
+})
+
+describe("#1970 离开对话时冻结时间线(对话槽 display: none,滚动容器宽高都为 0)", () => {
+  const frame = () => new Promise((resolve) => setTimeout(resolve, 30))
+
+  /** 挂一段对话并吃掉挂载时排的「回到最新」帧;返回滚动容器与本视图的高度观察器。 */
+  async function mountConversation(history = { more: false, loading: false }) {
+    const host = mount()
+    const ro = ResizeObserverStub.instances.at(-1)!
+    runtime.setTimelineRows(conversationRows())
+    runtime.setTimelineHistory(history)
+    await flush()
+    await frame()
+    return { host, ro, scrollEl: host.querySelector(".a-tl-scroll") as HTMLElement }
+  }
+
+  test("读到中段离开:隐藏期间的滚动与高度变化不改「不在底部」、不加载更早的消息;回来后回答长高也不拉到底", async () => {
+    const { host, ro, scrollEl } = await mountConversation({ more: true, loading: false })
+    layout(scrollEl, { clientWidth: 400, clientHeight: 200, scrollHeight: 900 })
+    scrollEl.scrollTop = 300
+    scrollEl.dispatchEvent(new Event("scroll"))
+    await flush()
+    expect(host.querySelector(".a-tl-jump")).not.toBeNull()
+
+    // 离开:尺寸全 0,滚动位置读出 0。
+    layout(scrollEl, { clientWidth: 0, clientHeight: 0, scrollHeight: 0 })
+    scrollEl.scrollTop = 0
+    scrollEl.dispatchEvent(new Event("scroll"))
+    ro.trigger()
+    await flush()
+    expect(runtime.getLoadOlderCalls()).toBe(0)
+    expect(host.querySelector(".a-tl-jump")).not.toBeNull()
+
+    // 回来:浏览器恢复原来的滚动位置;生成中的回答又长高 —— 不在底部就不动。
+    layout(scrollEl, { clientWidth: 400, clientHeight: 200, scrollHeight: 1200 })
+    scrollEl.scrollTop = 300
+    ro.trigger()
+    await frame()
+    expect(scrollEl.scrollTop).toBe(300)
+    expect(host.querySelector(".a-tl-jump")).not.toBeNull()
+  })
+
+  test("贴底时离开:隐藏期间内容长高不写滚动位置;回来后第一次高度变化继续贴底", async () => {
+    const { host, ro, scrollEl } = await mountConversation()
+    layout(scrollEl, { clientWidth: 400, clientHeight: 200, scrollHeight: 900 })
+    scrollEl.scrollTop = 700
+    scrollEl.dispatchEvent(new Event("scroll"))
+    await flush()
+    expect(host.querySelector(".a-tl-jump")).toBeNull()
+
+    layout(scrollEl, { clientWidth: 0, clientHeight: 0, scrollHeight: 0 })
+    ro.trigger()
+    expect(scrollEl.scrollTop).toBe(700)
+
+    layout(scrollEl, { clientWidth: 400, clientHeight: 200, scrollHeight: 1200 })
+    ro.trigger()
+    expect(scrollEl.scrollTop).toBe(1200)
+    expect(host.querySelector(".a-tl-jump")).toBeNull()
   })
 })
 

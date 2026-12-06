@@ -207,6 +207,21 @@ function sanitizedName(value: string): string {
   return clean.length > 0 ? clean : "?"
 }
 
+/**
+ * 历史工具卡的旧前缀 → 现名(§4.20,`#1669` 子观察)。表是封闭的,只给**无快照**的历史卡作显示别名:
+ * 不推断来源、不查实时目录;快照里的 technical-id 是持久事实,开发者详情原样显示(ADR-041 决策 4)。
+ */
+const LEGACY_TOOL_PREFIXES: ReadonlyArray<readonly [legacy: string, current: string]> = [
+  ["alpha_", "codepuppy_"],
+  ["cloud_cloud_", "cloud_"],
+]
+
+export function legacyToolDisplayName(technical: string): string {
+  for (const [legacy, current] of LEGACY_TOOL_PREFIXES)
+    if (technical.startsWith(legacy)) return current + technical.slice(legacy.length)
+  return technical
+}
+
 function nonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.length > 0
 }
@@ -385,7 +400,7 @@ export function toolCardDispatchOf(part: ToolPart): ToolCardDispatch {
       kind: "unknown",
       category: "unknown",
       metadataOnly: true,
-      name: sanitizedName(part.tool),
+      name: sanitizedName(legacyToolDisplayName(part.tool)),
       hiddenReason: "no-snapshot",
     }
   }

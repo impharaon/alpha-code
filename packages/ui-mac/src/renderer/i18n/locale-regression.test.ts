@@ -8,7 +8,7 @@ import { dict as de } from "./de"
 import { dict as en } from "./en"
 import { dict as es } from "./es"
 import { dict as fr } from "./fr"
-import { setLocale, t } from "."
+import { htmlLangOf, setLocale, t, type Locale } from "."
 import { dict as ja } from "./ja"
 import { dict as ko } from "./ko"
 import { dict as no } from "./no"
@@ -221,6 +221,53 @@ describe("locale regression gate", () => {
 // a hardcoded literal). This smoke test builds the smallest real render runtime and asserts a zh
 // value lands in real DOM. The vite bundle inlines its own i18n instance, pinned to zh by the
 // CODEPUPPY_UI_LOCALE preload, so the assertion is independent of the setLocale() calls above.
+// #1953(DESIGN-v033-shell-layout-a11y §4.15):<html lang> 随界面语言,用 BCP 47 标签。本文件顶部在**没有 DOM** 时导入 i18n ——
+// 模块初始化写 lang 之前不判 `document` 的话,整份文件在导入时就挂掉。
+describe("文档语言随界面(#1953)", () => {
+  test("htmlLangOf:简体 zh-Hans、繁体 zh-Hant、巴西葡语 pt-BR,其余原样", () => {
+    const locales: Locale[] = ["en", "zh", "zht", "ko", "de", "es", "fr", "da", "ja", "pl", "ru", "uk", "ar", "no", "br", "bs"]
+    expect(Object.fromEntries(locales.map((locale) => [locale, htmlLangOf(locale)]))).toEqual({
+      en: "en",
+      zh: "zh-Hans",
+      zht: "zh-Hant",
+      ko: "ko",
+      de: "de",
+      es: "es",
+      fr: "fr",
+      da: "da",
+      ja: "ja",
+      pl: "pl",
+      ru: "ru",
+      uk: "uk",
+      ar: "ar",
+      no: "no",
+      br: "pt-BR",
+      bs: "bs",
+    })
+  })
+
+  test("setLocale 与模块初始化都把 <html lang> 写成当前界面语言", async () => {
+    GlobalRegistrator.register()
+    try {
+      setLocale("br")
+      expect(document.documentElement.lang).toBe("pt-BR")
+      setLocale("zh")
+      expect(document.documentElement.lang).toBe("zh-Hans")
+
+      // 模块初始化(定下语言之后、initI18n 读到用户设置之前)就写:另起一份模块实例,在有 DOM 时求值。
+      document.documentElement.lang = "en"
+      const specifier = "./index.ts?html-lang-init"
+      const fresh = (await import(specifier)) as typeof import(".")
+      // 测试进程的界面语言由 scripts/test-preload.ts 钉成 zh。
+      expect(fresh.currentLocale()).toBe("zh")
+      expect(document.documentElement.lang).toBe("zh-Hans")
+    } finally {
+      setLocale("en")
+      await GlobalRegistrator.unregister()
+    }
+  })
+})
+
 describe("locale render smoke — dictionary self-consistency is not proof the render used it", () => {
   test(
     "a real alpha component renders a zh dictionary value into the DOM under the zh locale",

@@ -58,6 +58,9 @@ export type WorkspaceFileActionResult = { ok: true } | { ok: false; code: FileVi
 /** 只查状态(不读内容、不开 fd):产物页本机产物行的「文件缺失」与查看器打开时用同一个守卫判定。 */
 export type WorkspaceFileStatResult = { ok: true; size: number } | { ok: false; code: FileViewerRefusal }
 
+/** #1922:当前内容的 sha256(与 stat 同一个守卫,只读、流式);「已检查」据此核对文档工具回执。 */
+export type WorkspaceFileDigestResult = { ok: true; sha256: string } | { ok: false; code: FileViewerRefusal }
+
 // ---- 右栏叠放预览(html/pdf;WebContentsView)----
 
 /**

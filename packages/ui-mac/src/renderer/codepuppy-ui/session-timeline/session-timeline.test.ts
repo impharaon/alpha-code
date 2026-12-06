@@ -57,9 +57,11 @@ describe("REQ-125 C5/C6 时间线真实 Solid 挂载(happy-dom 子进程)", () =
     // #1886 r6: an open reply mounts the view, a session switch closes it, a validated tool icon shows (132 → 134).
     // `#1897` AC-10 T3:同步 cloud_image_generate 完成出图(右栏打开、同一守卫保存)/ 失败出拒绝说明(134 → 136)。
     // ADR-058 决定 1:连接器应用改在右栏唯一预览页签打开,视图生命周期用例移到 session-workspace.cases.ts(136 → 135)。
-    // `#1970`:离开对话时冻结时间线 —— 隐藏不卸载引擎、隐藏时不做 settling、读到中段与贴底两种离开(135 → 139)。
-    // `#1970` R1:隐藏期间加载完成 / 时限到了,回来后第一次回调(高度变化或滚动)按原锚补偿(139 → 141)。
-    expect(output).toContain("141 pass")
+    // `#1922`:本回合本机写成的文档挂一张本地交付卡,点开进右栏预览(135 → 136)。
+    // `#1921`:正文相对链接进右栏预览、越界只提示不导航(136 → 137)。
+    // `#1970`:离开对话时冻结时间线 —— 隐藏不卸载引擎、隐藏时不做 settling、读到中段与贴底两种离开(137 → 141)。
+    // `#1970` R1:隐藏期间加载完成 / 时限到了,回来后第一次回调(高度变化或滚动)按原锚补偿(141 → 143)。
+    expect(output).toContain("143 pass")
     expect(output).toContain("0 fail")
   }, 120_000)
 })

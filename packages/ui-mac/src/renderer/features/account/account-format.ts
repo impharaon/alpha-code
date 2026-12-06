@@ -1,5 +1,5 @@
-// 账户页的人话格式:金额(分 → 元)、额度重置时间、账本事实的类别。纯函数。
-import type { AccountTransaction } from "../../services/account"
+// 账户页与头像菜单的人话格式:金额(分 → 元)、剩余额度与重置时间、账本事实的类别。纯函数。
+import type { AccountTransaction, AccountWindow } from "../../services/account"
 
 export function yuan(fen: number, signed = false) {
   const sign = signed ? (fen > 0 ? "+" : fen < 0 ? "−" : "") : fen < 0 ? "−" : ""
@@ -10,6 +10,11 @@ export function compactTokens(tokens: number) {
   if (tokens >= 100_000_000) return `${(tokens / 100_000_000).toFixed(1)} 亿`
   if (tokens >= 10_000) return `${(tokens / 10_000).toFixed(1)} 万`
   return tokens.toLocaleString("zh-CN")
+}
+
+/** 额度窗口还剩多少(#1934:头像菜单与「账户与用量」同一句);用超了写 0,不写负数。 */
+export function remainingCredits(quota: AccountWindow) {
+  return `剩余 ${Math.max(0, quota.limitCredits - quota.usedCredits).toLocaleString("zh-CN")} 额度`
 }
 
 export function resetText(resetsInMin: number, now: number) {

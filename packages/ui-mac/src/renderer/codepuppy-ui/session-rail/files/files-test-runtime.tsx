@@ -140,17 +140,22 @@ export function createShellHarness(panels: SessionRailPanelRenderers, timeline?:
  *  会话右栏的文件页签由 SessionRightRail 自己画(ADR-058),rail api 经时间线 renderer 拿到(与生产同一条)。 */
 export function createShellCaseHarness() {
   let railApi: SessionRailApi | undefined
+  // #1933:右栏面板(审查卡「查看整份文件」)拿到的右栏对象 —— 与时间线同一个外层对象才进唯一预览。
+  let panelRailApi: SessionRailApi | undefined
   const harness = createShellHarness(
     {
       files: () => null,
-      review: (rail) => <div data-fake-review-panel>{rail.reviewTarget()?.file ?? ""}</div>,
+      review: (rail) => {
+        panelRailApi = rail
+        return <div data-fake-review-panel>{rail.reviewTarget()?.file ?? ""}</div>
+      },
     },
     (rail) => {
       railApi = rail
       return <div data-fake-timeline />
     },
   )
-  return { Shell: harness.Shell, rail: () => railApi, setSnapshot: harness.setSnapshot, identity: harness.identity }
+  return { Shell: harness.Shell, rail: () => railApi, panelRail: () => panelRailApi, setSnapshot: harness.setSnapshot, identity: harness.identity }
 }
 
 

@@ -39,6 +39,8 @@ const intentLog: {
   focusArtifact: TimelineFocusArtifactIntent[]
   openSession: string[]
   openFile: TimelineOpenFileIntent[]
+  /** `#1922` / `#1921`:在右栏预览里打开工作区文件。 */
+  openWorkspaceFile: TimelineOpenFileIntent[]
   continueTurn: number
   editUserMessage: TimelineEditUserMessageIntent[]
   /** `#1588` AC3:回合错误卡的出路被点了几次(按入口名)。 */
@@ -51,6 +53,7 @@ const intentLog: {
   focusArtifact: [],
   openSession: [],
   openFile: [],
+  openWorkspaceFile: [],
   continueTurn: 0,
   editUserMessage: [],
   turnErrorExits: [],
@@ -88,6 +91,9 @@ const harnessIntents = {
   },
   get openFile() {
     return intentsEnabled() ? (intent: TimelineOpenFileIntent) => intentLog.openFile.push(intent) : undefined
+  },
+  get openWorkspaceFile() {
+    return intentsEnabled() ? (intent: TimelineOpenFileIntent) => void intentLog.openWorkspaceFile.push(intent) : undefined
   },
   get continueTurn() {
     return intentsEnabled()
@@ -242,6 +248,7 @@ export function resetTimelineHarness() {
   intentLog.focusArtifact.length = 0
   intentLog.openSession.length = 0
   intentLog.openFile.length = 0
+  intentLog.openWorkspaceFile.length = 0
   intentLog.continueTurn = 0
   intentLog.editUserMessage.length = 0
   resolvePendingLoads()

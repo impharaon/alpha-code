@@ -5,7 +5,7 @@ import { For, Show, createSignal } from "solid-js"
 import { Badge, Icon, IconButton, Popover, QuotaMeter, StatusIndicator, toast } from "../../design-system"
 import { activityService, type ActivityItem } from "../../services/activity"
 import { createActivityState } from "./activity-state"
-import { KIND_LABEL, elapsedText, progressRatio, progressText } from "./format"
+import { KIND_LABEL, elapsedText, originText, progressRatio, progressText } from "./format"
 
 export type ActivityOrigin = NonNullable<ActivityItem["origin"]>
 
@@ -37,6 +37,7 @@ export function ActivityPill(props: { onOpenOrigin?: (origin: ActivityOrigin) =>
         <div class="cp-activity__title">{row.item.title}</div>
         <div class="cp-activity__meta">
           <span>{KIND_LABEL[row.item.kind]}</span>
+          <Show when={originText(row.item)}>{(text) => <span>{text()}</span>}</Show>
           <Show when={progressText(row.item)}>{(text) => <span class="cp-activity__num">{text()}</span>}</Show>
           <Show when={!row.finished}>
             <span class="cp-activity__num">已用 {elapsedText(row.item.startedAt, now())}</span>

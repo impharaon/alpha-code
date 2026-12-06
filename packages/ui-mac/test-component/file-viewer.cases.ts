@@ -472,6 +472,29 @@ describe("REQ-108 shell linkage (openFileViewer → the rail's single preview ta
     expect(tabs().some((label) => label.includes("a.md"))).toBe(false)
     expect(tabs().filter((label) => label.includes("b.md"))).toHaveLength(1)
   })
+
+  // #1933:审查卡「查看整份文件」走面板拿到的右栏对象;它必须与时间线是同一个、会开预览的外层对象,
+  // 否则只切到文件页签、什么也没打开。
+  test("#1933 the review panel's view-whole-file opens the file in the single preview tab", async () => {
+    const api = ((window as unknown as { api?: Record<string, unknown> }).api ??= {})
+    api.workspaceFile = {
+      openRead: async () => ({ ok: false, code: "not-found" }),
+      readChunk: async () => ({ ok: false, code: "not-found" }),
+      closeRead: async () => {},
+    }
+    const shell = runtime.createShellCaseHarness()
+    const host = mount(shell.Shell)
+    await flush()
+    const root = () => host.querySelector(".pv-rail-root")
+    const tabs = () => [...host.querySelectorAll("[role='tab']")].map((tab) => tab.textContent?.trim() ?? "")
+    expect(root()?.getAttribute("data-rail-tab")).toBe("review")
+
+    shell.panelRail()!.openFileViewer("src/app.ts")
+    await flush()
+    expect(root()?.getAttribute("data-rail-tab")).toBe("preview")
+    expect(tabs().filter((label) => label.includes("app.ts"))).toHaveLength(1)
+    expect(host.querySelector("[data-preview-source='WorkspaceFile']")).not.toBeNull()
+  })
 })
 
 // ── #1227:Office(docx/pptx/xlsx)在右栏文件面的提取呈现 ──────────────────────────

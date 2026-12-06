@@ -5,13 +5,17 @@
 // collapsed, unchanged runs fold, reveals are chunked). It is deliberately free
 // of any data-channel import so the component harness can mount it directly;
 // the typed data container lives in `review-panel.tsx`.
-import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js"
+import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show, untrack } from "solid-js"
+import { Button, IconButton, Textarea } from "../../../design-system"
 import { t } from "../../../i18n"
+import type { ReviewCommentAnchor } from "../../../stores/session-review-comments"
 import {
   effectiveDiffView,
   foldRevealCount,
   parseReviewPatch,
+  REVIEW_FOLD_CHUNK,
   REVIEW_SPLIT_MIN_WIDTH,
+  reviewLineAt,
   reviewPatchOversized,
   reviewTotals,
   splitRowsOf,
@@ -23,9 +27,59 @@ import {
 } from "./review-core"
 import "./review-panel.css"
 
+export type ReviewSide = "old" | "new"
+
+/** A confirmed new line comment (#1958): the inline editor's "+" was confirmed with a non-empty note. */
 export interface ReviewLineCommentIntent {
   file: string
+  /** add/context lines = new, del lines = old; the split view uses the column (left old, right new). */
+  side: ReviewSide
   line: ReviewLine
+  note: string
+  /** The anchor `anchorComment` captured when the editor opened; absent when it could not be captured. */
+  anchor?: ReviewCommentAnchor
+}
+
+/** A comment pinned under its line: only comments whose turn and patch still match (the container decides). */
+export interface ReviewPinnedComment {
+  id: string
+  file: string
+  side: ReviewSide
+  line: number
+  note: string
+}
+
+/** Where the panel should take the user: a file card, and optionally one line in it. */
+export interface ReviewFocusTarget {
+  file: string
+  side?: ReviewSide
+  line?: number
+}
+
+/** The line-comment surface a card body needs (absent = no "+" entry, no comment rows). */
+interface CommentApi {
+  file: string
+  pinned: (side: ReviewSide, line: number) => readonly ReviewPinnedComment[]
+  editing: () => CommentEditing | undefined
+  /** Opens the editor for a new comment on a line, freezing its anchor now. */
+  begin: (side: ReviewSide, line: ReviewLine) => void
+  open: (editing: CommentEditing) => void
+  close: () => void
+  confirm: (note: string) => void
+  remove?: (id: string) => void
+  canEdit: boolean
+}
+
+/** The one inline editor open in the panel: a new comment on a line, or an existing comment's note. */
+interface CommentEditing {
+  file: string
+  side: ReviewSide
+  line: ReviewLine
+  /** Editing an existing comment; absent = a new one. */
+  id?: string
+  note: string
+  /** A new comment's anchor, frozen when the editor opened. */
+  anchor?: ReviewCommentAnchor
 }
 
 export interface ReviewPanelViewProps {
@@ -33,13 +87,25 @@ export interface ReviewPanelViewProps {
   changes: readonly ReviewFileChange[]
   /** I8: any identity change resets panel-local view state. */
   resetKey: string
+  /** #1958: confirming the inline editor on a line. Absent = no "+" entry on lines. */
   onLineComment?: (intent: ReviewLineCommentIntent) => void
+  /**
+   * Called when the editor opens on a line: what the comment is anchored to (turn, patch, line text, hunk),
+   * frozen then and handed back on confirm, so a diff refresh while typing cannot mix versions.
+   */
+  anchorComment?: (file: string, side: ReviewSide, line: ReviewLine) => ReviewCommentAnchor | undefined
+  /** Comments pinned under their lines (current turn, unchanged patch). */
+  comments?: readonly ReviewPinnedComment[]
+  onEditComment?: (id: string, note: string) => void
+  onRemoveComment?: (id: string) => void
   /**
    * Approved files→review linkage: a badged file row targets this file's card —
    * the card opens and receives focus. A fresh request object retriggers even
    * for the same file (the container hands through the identity-gated target).
+   * With `line` (a comment chip's jump), the fold holding that line expands and
+   * the line itself takes focus.
    */
-  focusTarget?: { file: string }
+  focusTarget?: ReviewFocusTarget
   /** REQ-108(#244):文件卡头部「查看整份文件」→ 文件面板查看器(改动看 diff,整份看查看器)。 */
   onOpenFile?: (file: string) => void
 }
@@ -86,70 +152,293 @@ function StatPair(props: { additions: number; deletions: number }) {
   )
 }
 
-function UnifiedLine(props: { file: string; line: ReviewLine; onLineComment?: ReviewPanelViewProps["onLineComment"] }) {
+/** Which side a unified-view line belongs to: del lines are old, add/context lines new. */
+function sideOf(line: ReviewLine): ReviewSide {
+  return line.kind === "del" ? "old" : "new"
+}
+
+function numberOn(line: ReviewLine, side: ReviewSide): number | undefined {
+  return side === "old" ? line.oldLine : line.newLine
+}
+
+/** The (side, number) pairs a rendered line answers to: a unified context line stands on both sides. */
+function anchorsOf(line: ReviewLine, only?: ReviewSide): { side: ReviewSide; at: number }[] {
+  const sides: ReviewSide[] = only ? [only] : line.kind === "context" ? ["old", "new"] : [sideOf(line)]
+  return sides.flatMap((side) => {
+    const at = numberOn(line, side)
+    return at === undefined || !reviewLineAt(line, side, at) ? [] : [{ side, at }]
+  })
+}
+
+const lineKey = (side: ReviewSide, at: number) => `${side}:${at}`
+
+/** Card-local registry of focusable line elements (no DOM queries: lines register themselves). */
+type LineRegistry = Map<string, HTMLElement>
+
+function registerLine(registry: LineRegistry, el: HTMLElement, anchors: { side: ReviewSide; at: number }[]) {
+  const keys = anchors.map(({ side, at }) => lineKey(side, at))
+  keys.forEach((key) => registry.set(key, el))
+  onCleanup(() => keys.forEach((key) => registry.get(key) === el && registry.delete(key)))
+}
+
+function CommentEntryButton(props: { onClick: () => void }) {
+  return <IconButton class="a-rvw-cmt" icon="plus" size="xs" label={t("codepuppy.review.addComment")} onClick={() => props.onClick()} />
+}
+
+/** ADR-057 Textarea in place: ⌘/Ctrl+Enter confirms, Esc cancels, an empty note cannot be confirmed. */
+function CommentEditor(props: {
+  label: string
+  value: string
+  confirmLabel: string
+  onInput: (value: string) => void
+  onConfirm: (note: string) => void
+  onCancel: () => void
+  /** Where focus goes back when the editor closes and the control that opened it is gone: its line. */
+  returnFocus: () => HTMLElement | undefined
+}) {
+  let wrap: HTMLDivElement | undefined
+  let opener: HTMLElement | undefined
+  const empty = () => props.value.trim().length === 0
+  const confirm = () => {
+    if (!empty()) props.onConfirm(props.value.trim())
+  }
+  onMount(() => {
+    const active = document.activeElement
+    if (active instanceof HTMLElement && active !== document.body && !wrap?.contains(active)) opener = active
+    wrap?.getElementsByTagName("textarea")[0]?.focus()
+  })
+  // Esc, ⌘/Ctrl+Enter, Cancel and Save all remove the textarea: hand focus back to the control that
+  // opened the editor, else to its line. Focus already moved elsewhere (a click outside) stays there.
+  onCleanup(() => {
+    const active = document.activeElement
+    if (active && active !== document.body && !(wrap?.contains(active) ?? false)) return
+    ;(opener?.isConnected ? opener : props.returnFocus())?.focus()
+  })
+  return (
+    <div
+      class="a-rvw-cmtedit"
+      data-review-comment-editor
+      ref={(el) => (wrap = el)}
+      onKeyDown={(event) => {
+        if (event.isComposing) return
+        if (event.key === "Escape") {
+          event.preventDefault()
+          event.stopPropagation()
+          props.onCancel()
+          return
+        }
+        if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+          event.preventDefault()
+          confirm()
+        }
+      }}
+    >
+      <Textarea
+        label={props.label}
+        value={props.value}
+        onChange={props.onInput}
+        rows={2}
+        placeholder={t("codepuppy.review.commentPlaceholder")}
+      />
+      <div class="a-rvw-cmtedit-acts">
+        <Button size="sm" variant="ghost" onClick={() => props.onCancel()}>
+          {t("codepuppy.review.commentCancel")}
+        </Button>
+        <Button
+          size="sm"
+          variant="primary"
+          aria-keyshortcuts="Meta+Enter Control+Enter"
+          disabledReason={empty() ? { message: t("codepuppy.review.commentEmpty") } : undefined}
+          onClick={confirm}
+        >
+          {props.confirmLabel}
+        </Button>
+      </div>
+    </div>
+  )
+}
+
+/** Comments pinned under one line, plus the inline editor when it is open on that line. */
+function LineComments(props: { api: CommentApi; line: ReviewLine; only?: ReviewSide; registry: LineRegistry }) {
+  const anchors = () => anchorsOf(props.line, props.only)
+  const pinned = () => anchors().flatMap(({ side, at }) => props.api.pinned(side, at))
+  const editingHere = createMemo(() => {
+    const editing = props.api.editing()
+    if (!editing || editing.file !== props.api.file) return undefined
+    const at = numberOn(editing.line, editing.side)
+    return at !== undefined && anchors().some((anchor) => anchor.side === editing.side && anchor.at === at) ? editing : undefined
+  })
+  const label = () => t("codepuppy.review.commentLabel", { line: String(numberOn(props.line, props.only ?? sideOf(props.line)) ?? "") })
+  const editor = (confirmLabel: string) => {
+    const here = untrack(editingHere)
+    const at = here ? numberOn(here.line, here.side) : undefined
+    const line = () => (here && at !== undefined ? props.registry.get(lineKey(here.side, at)) : undefined)
+    return (
+      <CommentEditor
+        label={label()}
+        returnFocus={line}
+        value={props.api.editing()?.note ?? ""}
+        confirmLabel={confirmLabel}
+        onInput={(note) => {
+          const editing = props.api.editing()
+          if (editing) props.api.open({ ...editing, note })
+        }}
+        onConfirm={props.api.confirm}
+        onCancel={props.api.close}
+      />
+    )
+  }
+  return (
+    <>
+      <For each={pinned()}>
+        {(comment) => (
+          <Show
+            when={editingHere()?.id !== comment.id}
+            fallback={<div class="a-rvw-cmtrow">{editor(t("codepuppy.review.commentSave"))}</div>}
+          >
+            <div class="a-rvw-cmtrow" data-review-comment={comment.id}>
+              <div class="a-rvw-cmtbox">
+                <p class="a-rvw-cmtnote">{comment.note}</p>
+                <span class="a-rvw-cmtacts">
+                  <Show when={props.api.canEdit}>
+                    <IconButton
+                      icon="pencil"
+                      size="xs"
+                      label={t("codepuppy.review.editComment")}
+                      onClick={() =>
+                        props.api.open({ file: comment.file, side: comment.side, line: props.line, id: comment.id, note: comment.note })
+                      }
+                    />
+                  </Show>
+                  <Show when={props.api.remove}>
+                    {(remove) => (
+                      <IconButton icon="trash" size="xs" label={t("codepuppy.review.removeComment")} onClick={() => remove()(comment.id)} />
+                    )}
+                  </Show>
+                </span>
+              </div>
+            </div>
+          </Show>
+        )}
+      </For>
+      <Show when={editingHere() && editingHere()!.id === undefined}>
+        <div class="a-rvw-cmtrow">{editor(t("codepuppy.review.commentConfirm"))}</div>
+      </Show>
+    </>
+  )
+}
+
+function UnifiedLine(props: { file: string; line: ReviewLine; api?: CommentApi; registry: LineRegistry }) {
   const gutter = () => {
     const value = props.line.kind === "del" ? props.line.oldLine : props.line.newLine
     return value === undefined ? "" : String(value)
   }
   return (
-    <div
-      class="a-rvw-dl"
-      classList={{ "a-rvw-dl--add": props.line.kind === "add", "a-rvw-dl--del": props.line.kind === "del" }}
-    >
-      <span class="a-rvw-gut" aria-hidden="true">
-        {gutter()}
-      </span>
-      <span class="a-rvw-sign" aria-hidden="true">
-        {props.line.kind === "add" ? "+" : props.line.kind === "del" ? "−" : ""}
-      </span>
-      <span class="a-rvw-text">{props.line.text}</span>
-      <button
-        type="button"
-        class="a-rvw-cmt"
-        aria-label={t("codepuppy.review.addComment")}
-        onClick={() => props.onLineComment?.({ file: props.file, line: props.line })}
+    <>
+      <div
+        class="a-rvw-dl"
+        classList={{ "a-rvw-dl--add": props.line.kind === "add", "a-rvw-dl--del": props.line.kind === "del" }}
+        tabIndex={-1}
+        ref={(el) => registerLine(props.registry, el, anchorsOf(props.line))}
       >
-        <svg viewBox="0 0 24 24" aria-hidden="true">
-          <path d="M12 5v14M5 12h14" />
-        </svg>
-      </button>
-    </div>
+        <span class="a-rvw-gut" aria-hidden="true">
+          {gutter()}
+        </span>
+        <span class="a-rvw-sign" aria-hidden="true">
+          {props.line.kind === "add" ? "+" : props.line.kind === "del" ? "−" : ""}
+        </span>
+        <span class="a-rvw-text">{props.line.text}</span>
+        <Show when={props.api}>
+          {(api) => (
+            <CommentEntryButton
+              onClick={() => api().begin(sideOf(props.line), props.line)}
+            />
+          )}
+        </Show>
+      </div>
+      <Show when={props.api}>{(api) => <LineComments api={api()} line={props.line} registry={props.registry} />}</Show>
+    </>
   )
 }
 
-function SplitCell(props: { line: ReviewLine | undefined; side: "old" | "new" }) {
+function SplitCell(props: { file: string; line: ReviewLine | undefined; side: ReviewSide; api?: CommentApi; registry: LineRegistry }) {
   const gutter = () => {
     const value = props.side === "old" ? props.line?.oldLine : props.line?.newLine
     return value === undefined ? "" : String(value)
   }
   return (
     <div
-      class="a-rvw-sl"
+      class={`a-rvw-sl a-rvw-sl--${props.side}`}
       classList={{
         "a-rvw-sl--add": props.line?.kind === "add",
         "a-rvw-sl--del": props.line?.kind === "del",
         "a-rvw-sl--blank": props.line === undefined,
       }}
+      data-review-side={props.side}
+      tabIndex={props.line ? -1 : undefined}
+      ref={(el) => props.line && registerLine(props.registry, el, anchorsOf(props.line, props.side))}
     >
       <span class="a-rvw-gut" aria-hidden="true">
         {gutter()}
       </span>
       <span class="a-rvw-text">{props.line?.text ?? ""}</span>
+      {/* 空白格没有入口:那一侧不存在这一行。 */}
+      <Show when={props.api && props.line ? { api: props.api, line: props.line } : undefined}>
+        {(entry) => (
+          <CommentEntryButton
+            onClick={() => entry().api.begin(props.side, entry().line)}
+          />
+        )}
+      </Show>
     </div>
   )
 }
 
-function SplitRun(props: { rows: { left?: ReviewLine; right?: ReviewLine }[] }) {
+/** The comment slot under one split cell, in that cell's column (grid row of its own). */
+function SplitComments(props: { line: ReviewLine | undefined; side: ReviewSide; api?: CommentApi; registry: LineRegistry }) {
+  const target = () => (props.api && props.line ? { api: props.api, line: props.line } : undefined)
+  const present = () => {
+    const entry = target()
+    if (!entry) return false
+    const anchors = anchorsOf(entry.line, props.side)
+    if (anchors.some(({ side, at }) => entry.api.pinned(side, at).length > 0)) return true
+    const editing = entry.api.editing()
+    if (!editing || editing.file !== entry.api.file || editing.side !== props.side) return false
+    return anchors.some(({ at }) => numberOn(editing.line, editing.side) === at)
+  }
+  return (
+    <Show when={present() && target()}>
+      {(entry) => (
+        <div class={`a-rvw-scmt a-rvw-scmt--${props.side}`} data-review-side-comments={props.side}>
+          <LineComments api={entry().api} line={entry().line} only={props.side} registry={props.registry} />
+        </div>
+      )}
+    </Show>
+  )
+}
+
+function SplitRun(props: { file: string; rows: { left?: ReviewLine; right?: ReviewLine }[]; api?: CommentApi; registry: LineRegistry }) {
   return (
     <div class="a-rvw-split">
-      <div class="a-rvw-col">
-        <For each={props.rows}>{(row) => <SplitCell line={row.left} side="old" />}</For>
-      </div>
-      <div class="a-rvw-col">
-        <For each={props.rows}>{(row) => <SplitCell line={row.right} side="new" />}</For>
-      </div>
+      <For each={props.rows}>
+        {(row) => (
+          <>
+            <SplitCell file={props.file} line={row.left} side="old" api={props.api} registry={props.registry} />
+            <SplitCell file={props.file} line={row.right} side="new" api={props.api} registry={props.registry} />
+            <SplitComments line={row.left} side="old" api={props.api} registry={props.registry} />
+            <SplitComments line={row.right} side="new" api={props.api} registry={props.registry} />
+          </>
+        )}
+      </For>
     </div>
   )
+}
+
+/** A line the panel was asked to take the user to (a comment chip's jump). */
+interface LineRequest {
+  file: string
+  side: ReviewSide
+  line: number
 }
 
 function ReviewFileCard(props: {
@@ -157,7 +446,9 @@ function ReviewFileCard(props: {
   open: boolean
   view: ReviewDiffView
   onToggle: () => void
-  onLineComment?: ReviewPanelViewProps["onLineComment"]
+  api?: CommentApi
+  focusLine?: LineRequest
+  onFocusLineDone?: (request: LineRequest) => void
   onOpenFile?: (file: string) => void
   registerHeader?: (el: HTMLButtonElement) => void
 }) {
@@ -206,7 +497,9 @@ function ReviewFileCard(props: {
         <ReviewFileBody
           change={props.change}
           view={props.view}
-          onLineComment={props.onLineComment}
+          api={props.api}
+          focusLine={props.focusLine}
+          onFocusLineDone={props.onFocusLineDone}
         />
       </Show>
     </article>
@@ -216,7 +509,9 @@ function ReviewFileCard(props: {
 function ReviewFileBody(props: {
   change: ReviewFileChange
   view: ReviewDiffView
-  onLineComment?: ReviewPanelViewProps["onLineComment"]
+  api?: CommentApi
+  focusLine?: LineRequest
+  onFocusLineDone?: (request: LineRequest) => void
 }) {
   // Oversized patches never reach the parser (I6/I7): bounded placeholder instead.
   const oversized = () => !!props.change.patch && reviewPatchOversized(props.change.patch)
@@ -229,9 +524,34 @@ function ReviewFileBody(props: {
   const [revealClicks, setRevealClicks] = createSignal<Record<number, number>>({})
   const [blockPos, setBlockPos] = createSignal(0)
   const blockEls = new Map<number, HTMLElement>()
+  const lineEls: LineRegistry = new Map()
 
   const revealFold = (segmentIndex: number) =>
     setRevealClicks((current) => ({ ...current, [segmentIndex]: (current[segmentIndex] ?? 0) + 1 }))
+
+  // #1958 a comment chip's jump: reveal the fold holding the line (same chunked
+  // reveal as a click), then scroll to the line and focus it. One request is
+  // applied once — a card re-created by a later diff update does not re-jump.
+  createEffect(() => {
+    const request = props.focusLine
+    const diff = parsed()
+    if (!request || !diff) return
+    untrack(() =>
+      diff.segments.forEach((segment, index) => {
+        if (segment.type !== "fold") return
+        const position = segment.lines.findIndex((line) => reviewLineAt(line, request.side, request.line))
+        if (position < 0) return
+        const clicks = Math.ceil((position + 1) / REVIEW_FOLD_CHUNK)
+        if ((revealClicks()[index] ?? 0) < clicks) setRevealClicks((current) => ({ ...current, [index]: clicks }))
+      }),
+    )
+    queueMicrotask(() => {
+      const el = lineEls.get(lineKey(request.side, request.line))
+      el?.scrollIntoView?.({ block: "center", behavior: reducedMotion() ? "auto" : "smooth" })
+      el?.focus()
+      props.onFocusLineDone?.(request)
+    })
+  })
 
   const goBlock = (delta: number) => {
     const total = parsed()?.blockCount ?? 0
@@ -240,6 +560,10 @@ function ReviewFileBody(props: {
     setBlockPos(next)
     blockEls.get(next)?.scrollIntoView?.({ block: "nearest", behavior: reducedMotion() ? "auto" : "smooth" })
   }
+
+  const unifiedLines = (lines: readonly ReviewLine[]) => (
+    <For each={lines}>{(line) => <UnifiedLine file={props.change.file} line={line} api={props.api} registry={lineEls} />}</For>
+  )
 
   const segmentView = (segment: ReviewSegment, index: number) => {
     if (segment.type === "block") {
@@ -250,11 +574,8 @@ function ReviewFileBody(props: {
           data-review-block={segment.index}
           ref={(el) => blockEls.set(segment.index, el)}
         >
-          <Show
-            when={props.view === "split"}
-            fallback={<For each={lines}>{(line) => <UnifiedLine file={props.change.file} line={line} onLineComment={props.onLineComment} />}</For>}
-          >
-            <SplitRun rows={splitRowsOf(lines)} />
+          <Show when={props.view === "split"} fallback={unifiedLines(lines)}>
+            <SplitRun file={props.change.file} rows={splitRowsOf(lines)} api={props.api} registry={lineEls} />
           </Show>
         </div>
       )
@@ -266,11 +587,13 @@ function ReviewFileBody(props: {
     return (
       <>
         <Show when={shown() > 0}>
-          <Show
-            when={props.view === "split"}
-            fallback={<For each={visible()}>{(line) => <UnifiedLine file={props.change.file} line={line} onLineComment={props.onLineComment} />}</For>}
-          >
-            <SplitRun rows={visible().map((line) => ({ left: line, right: line }))} />
+          <Show when={props.view === "split"} fallback={unifiedLines(visible())}>
+            <SplitRun
+              file={props.change.file}
+              rows={visible().map((line) => ({ left: line, right: line }))}
+              api={props.api}
+              registry={lineEls}
+            />
           </Show>
         </Show>
         <Show when={remaining() > 0}>
@@ -367,20 +690,34 @@ export function SessionRailReviewPanelView(props: ReviewPanelViewProps) {
   const [openFiles, setOpenFiles] = createSignal<ReadonlyMap<string, boolean>>(new Map())
   const [width, setWidth] = createSignal<number | undefined>(undefined)
 
+  // #1958: the one inline comment editor open in the panel. Held here, not in a
+  // card, so a card re-created by a diff update keeps the note being typed.
+  const [editing, setEditing] = createSignal<CommentEditing | undefined>(undefined)
+  const [lineRequest, setLineRequest] = createSignal<LineRequest | undefined>(undefined)
+
   // I8: identity switches drop every piece of panel-local view state.
   createEffect(() => {
     props.resetKey
     setOpenFiles(new Map())
     setSelectedView("unified")
+    setEditing(undefined)
+    setLineRequest(undefined)
   })
 
   // Files→review linkage consumption: an incoming target opens its card and moves
-  // focus onto it. Tracks `changes` too, so a target minted before the diff set
-  // loaded applies as soon as its card exists; unknown files are a silent no-op.
+  // focus onto it. Tracks `phase`/`changes` too, so a target minted while the diff
+  // set is loading applies once it has loaded; unknown files are a silent no-op.
+  // Each target object applies once: a later diff update does not pull focus back
+  // (it would steal it from the comment being typed).
   const headerEls = new Map<string, HTMLButtonElement>()
+  let applied: ReviewFocusTarget | undefined
   createEffect(() => {
     const target = props.focusTarget
-    if (!target) return
+    if (!target || target === applied) return
+    // Only a list still loading waits (its cards are not rendered yet); a settled list without the file
+    // (an outdated comment's file) drops the jump, so a later turn touching that file does not steal focus.
+    if (props.phase === "loading") return
+    applied = target
     if (!props.changes.some((change) => change.file === target.file)) return
     setOpenFiles((current) => {
       if (current.get(target.file) === true) return current
@@ -391,7 +728,41 @@ export function SessionRailReviewPanelView(props: ReviewPanelViewProps) {
     const header = headerEls.get(target.file)
     header?.scrollIntoView?.({ block: "nearest", behavior: reducedMotion() ? "auto" : "smooth" })
     header?.focus()
+    // With a line, the card body expands the fold holding it and focuses the line itself.
+    setLineRequest(
+      target.side && target.line !== undefined ? { file: target.file, side: target.side, line: target.line } : undefined,
+    )
   })
+
+  const commentApi = (file: string): CommentApi | undefined => {
+    if (!props.onLineComment) return undefined
+    return {
+      file,
+      pinned: (side, at) =>
+        (props.comments ?? []).filter((comment) => comment.file === file && comment.side === side && comment.line === at),
+      editing,
+      begin: (side, line) =>
+        setEditing({ file, side, line, note: "", anchor: untrack(() => props.anchorComment?.(file, side, line)) }),
+      open: (next) => setEditing(next),
+      close: () => setEditing(undefined),
+      confirm: (note) => {
+        const current = editing()
+        if (!current) return
+        setEditing(undefined)
+        if (current.id !== undefined) props.onEditComment?.(current.id, note)
+        else
+          props.onLineComment?.({
+            file: current.file,
+            side: current.side,
+            line: current.line,
+            note,
+            ...(current.anchor ? { anchor: current.anchor } : {}),
+          })
+      },
+      remove: props.onRemoveComment,
+      canEdit: !!props.onEditComment,
+    }
+  }
 
   onMount(() => {
     if (typeof ResizeObserver === "undefined" || !rootEl) return
@@ -482,7 +853,9 @@ export function SessionRailReviewPanelView(props: ReviewPanelViewProps) {
                 open={isOpen(change.file)}
                 view={view()}
                 onToggle={() => toggleFile(change.file)}
-                onLineComment={props.onLineComment}
+                api={commentApi(change.file)}
+                focusLine={lineRequest()?.file === change.file ? lineRequest() : undefined}
+                onFocusLineDone={(request) => lineRequest() === request && setLineRequest(undefined)}
                 onOpenFile={props.onOpenFile}
                 registerHeader={(el) => headerEls.set(change.file, el)}
               />

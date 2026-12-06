@@ -64,7 +64,7 @@ packages/ui-mac/src/renderer/codepuppy-ui/session-rail/files/files-view.tsx	html
 packages/ui-mac/src/renderer/codepuppy-ui/session-rail/files/files-view.tsx	intrinsic-control	13
 packages/ui-mac/src/renderer/codepuppy-ui/session-rail/review/review-container-test-runtime.tsx	test-runtime-file	1
 packages/ui-mac/src/renderer/codepuppy-ui/session-rail/review/review-panel-view.tsx	html-title	2
-packages/ui-mac/src/renderer/codepuppy-ui/session-rail/review/review-panel-view.tsx	intrinsic-control	17
+packages/ui-mac/src/renderer/codepuppy-ui/session-rail/review/review-panel-view.tsx	intrinsic-control	15
 packages/ui-mac/src/renderer/codepuppy-ui/session-rail/review/review-panel.css	color-literal	2
 packages/ui-mac/src/renderer/codepuppy-ui/session-rail/review/review-test-runtime.tsx	test-runtime-file	1
 packages/ui-mac/src/renderer/codepuppy-ui/session-rail/terminal/terminal-rail-panel.tsx	html-title	1

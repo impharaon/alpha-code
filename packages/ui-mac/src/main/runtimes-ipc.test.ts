@@ -21,11 +21,11 @@ const MANIFEST: PinnedFiles = {
 
 const APP_EXE = "/Applications/Code Puppy.app/Contents/MacOS/Code Puppy"
 
-function setup(osPlatform: NodeJS.Platform = "darwin", cliEnv: { executable?: string; pathEnv?: string } = {}) {
+function setup(osPlatform: NodeJS.Platform = "darwin", cliEnv: { executable?: string; pathEnv?: string } = {}, now?: () => number) {
   const userData = fs.mkdtempSync(path.join(os.tmpdir(), "cp-runtimes-"))
   const home = path.join(userData, "home")
   const cli = createCliInstaller({ platform: osPlatform, executable: () => cliEnv.executable ?? APP_EXE, home: () => home, pathEnv: () => cliEnv.pathEnv })
-  const hub = createActivityHub({ schedule: () => () => {} })
+  const hub = createActivityHub({ schedule: () => () => {}, ...(now ? { now } : {}) })
   let release: (ok: boolean) => void = () => {}
   const calls: string[] = []
   const files = {
@@ -150,7 +150,7 @@ test("install reuses the pinned-file authority, reports progress to the activity
   expect(hub.snapshot().items[0]).toMatchObject({ status: "success", cancellable: false })
 })
 
-test("a failed download shows repair; cancelling from the activity pill aborts the real download", async () => {
+test("a failed download shows repair; cancelling from the activity pill aborts the real download and reports cancelled, not failed", async () => {
   const failed = setup()
   const attempt = failed.runtimes.installOrUpdate("libreoffice")
   failed.finish(false)
@@ -159,8 +159,30 @@ test("a failed download shows repair; cancelling from the activity pill aborts t
 
   const cancelled = setup()
   const pending = cancelled.runtimes.installOrUpdate("libreoffice")
-  expect(await cancelled.hub.cancel("runtime-download:libreoffice")).toEqual({ ok: true })
-  expect(await pending).toMatchObject({ ok: false, code: "failed" })
+  expect(await cancelled.hub.cancel("runtime-download:libreoffice:1")).toEqual({ ok: true })
+  // DESIGN-v033-shell-layout-a11y §4.16(`#1974`):用户主动取消不是失败 —— 结果单独一种,不记失败、不出「重试」。
+  expect(await pending).toEqual({ ok: false, code: "cancelled" })
   expect(cancelled.hub.snapshot().items[0]).toMatchObject({ status: "cancelled" })
-  expect(byId(cancelled.runtimes.status(), "libreoffice")).toMatchObject({ state: "missing" })
+  expect(byId(cancelled.runtimes.status(), "libreoffice")).toMatchObject({ state: "missing", actions: ["install"] })
+})
+
+// DESIGN-v033-shell-layout-a11y §4.16(`#1976`):每次尝试是独立的活动条目 —— 取消后重下,新任务的用时从这一次算起,
+// 不沿用上一轮的开始时间;取消的那一次以 cancelled 终态留在「最近完成」。
+test("a retry after cancelling is its own activity with its own start time; the cancelled attempt stays as cancelled", async () => {
+  let clock = 1_000
+  const { runtimes, hub, finish } = setup("darwin", {}, () => clock)
+  const first = runtimes.installOrUpdate("libreoffice")
+  clock = 61_000
+  expect(await hub.cancel("runtime-download:libreoffice:1")).toEqual({ ok: true })
+  expect(await first).toEqual({ ok: false, code: "cancelled" })
+
+  clock = 90_000
+  const second = runtimes.installOrUpdate("libreoffice")
+  expect(hub.get("runtime-download:libreoffice:1")).toMatchObject({ status: "cancelled", startedAt: 1_000, cancellable: false })
+  expect(hub.get("runtime-download:libreoffice:2")).toMatchObject({ status: "running", startedAt: 90_000, cancellable: true })
+  clock = 95_000
+  finish(true)
+  expect(await second).toEqual({ ok: true })
+  expect(hub.get("runtime-download:libreoffice:2")).toMatchObject({ status: "success", startedAt: 90_000 })
+  expect(hub.snapshot().items.map((item) => item.id).sort()).toEqual(["runtime-download:libreoffice:1", "runtime-download:libreoffice:2"])
 })

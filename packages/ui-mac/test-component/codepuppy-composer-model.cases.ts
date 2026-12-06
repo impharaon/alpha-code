@@ -117,6 +117,7 @@ const { brandIconId } = await import("../src/renderer/codepuppy-ui/model-picker-
 const { resetAuthRecoveryForTests } = await import("../src/renderer/auth-recovery")
 const { resetAccountSummaryForTests } = await import("../src/renderer/account-summary")
 const { setLocale } = await import("../src/renderer/i18n")
+const { reviewDiffFingerprint, serializeReviewComments, sessionReviewComments } = await import("../src/renderer/stores/session-review-comments")
 
 // `#1556`:已应用目录(上游 V4 producer 快照 + 随包 BYOK 首启引导)经生产投影装配,见 effective-catalog.fixture.ts。
 const catalog = effectiveCatalogFixture()
@@ -2268,6 +2269,259 @@ describe("#652 会话发送走 v1 promptAsync(与首页同一条)+ 停止键诚�
     expect(sdk.promptAsyncCalls[0]).toMatchObject({ agent: "plan" })
     expect(sdk.agentSwitches).toEqual([])
     setComposerAgent(null)
+    mounted.dispose()
+  })
+})
+
+// `#1958`(DESIGN-v033-plugins-preview-office §4.15):审查行内评论随会话页的普通发送出去。判据只看引擎收到的真实载荷、
+// 审核拿到的文字与发送成功后会话级评论 store 里还剩什么 —— 生产 composer + 真 store,不复刻任何一段拼装。
+describe("#1958 审查行内评论接进输入框:只有评论也能发、审核正文加评论块、发送成功才清认领快照", () => {
+  const readyContract = (): ModelContract => ({
+    list: async () => platformModels,
+    current: async () => ({ providerID: catalog.platformProvider.id, id: catalog.platformModels[0]!.id }),
+    switch: async () => {},
+  })
+  const PATCH = ["--- src/a.ts", "+++ src/a.ts", "@@ -1,1 +1,1 @@", "-const timeout = 10", "+const timeout = 30", ""].join("\n")
+  const key = identityKey({ serverKey: "srv", directory: "/A", sessionID: "A" })!
+  const messages = [{ id: "msg_u1", role: "user", summary: { diffs: [{ file: "src/a.ts", patch: PATCH, additions: 1, deletions: 1, status: "modified" }] } }]
+  const addComment = (note: string, turnMessageID = "msg_u1") =>
+    sessionReviewComments.add(key, {
+      file: "src/a.ts",
+      side: "new",
+      line: 1,
+      kind: "add",
+      snippet: "const timeout = 30",
+      hunk: ["@@ -1,1 +1,1 @@", "-const timeout = 10", "+const timeout = 30"].join("\n"),
+      source: { turnMessageID, diffFingerprint: reviewDiffFingerprint(PATCH) },
+      note,
+    })
+
+  afterEach(() => sessionReviewComments.list(key).forEach((comment) => sessionReviewComments.remove(key, comment.id)))
+
+  function fakeSdk(options: { promptGate?: Promise<void>; promptError?: () => boolean } = {}) {
+    const promptAsyncCalls: Array<Record<string, unknown>> = []
+    const commandCalls: Array<Record<string, unknown>> = []
+    const client = {
+      command: { list: async () => ({ data: [{ name: "review", source: "command" }] }) },
+      session: {
+        promptAsync: async (args: Record<string, unknown>) => {
+          promptAsyncCalls.push(args)
+          await options.promptGate
+          return options.promptError?.() ? { error: { status: 500 } } : {}
+        },
+        command: async (args: Record<string, unknown>) => {
+          commandCalls.push(args)
+          return { data: { info: { id: "msg_cmd" } } }
+        },
+        abort: async () => ({}),
+      },
+    }
+    return { client, promptAsyncCalls, commandCalls }
+  }
+
+  function sessionMount(sdk: ReturnType<typeof fakeSdk>, selected: Array<{ id: string; outdated: boolean }> = []) {
+    const sessionProjects = { ...projects, sdk: () => engineClientOf(sdk.client) as never } satisfies CodePuppyProjectsApi
+    return mount(() =>
+      createComponent(CodePuppyComposerRuntime, {
+        mode: "session",
+        projects: sessionProjects,
+        directory: () => "/A",
+        sessionID: () => "A",
+        serverKey: () => "srv",
+        command,
+        modelContract: readyContract(),
+        sessionDock: {
+          messages: () => messages,
+          running: () => false,
+          approvalPending: () => false,
+          selectReviewComment: (comment, outdated) => selected.push({ id: comment.id, outdated }),
+        },
+      }),
+    )
+  }
+
+  const sendButton = (host: HTMLElement) => host.querySelector<HTMLButtonElement>(".a-comp-send")!
+  const chips = (host: HTMLElement) => [...host.querySelectorAll<HTMLElement>("[data-review-comment-chip]")]
+
+  test("只有评论、正文为空也能发:评论块是正文之后唯一追加的文本 part,审核的就是发出去的文字;等待期间改过或新写的评论保留", async () => {
+    const checked: string[] = []
+    installApi({ moderation: async (text) => (checked.push(text), false) })
+    let release!: () => void
+    const sdk = fakeSdk({ promptGate: new Promise<void>((resolve) => (release = resolve)) })
+    const current = addComment("把超时改成可配置")
+    const outdated = addComment("上一回合说过的", "msg_old")
+    const mounted = sessionMount(sdk)
+    await waitFor(() => expect(composerModel()?.id).toBe(catalog.platformModels[0]!.id))
+
+    await waitFor(() => expect(sendButton(mounted.host).disabled).toBe(false))
+    expect((mounted.host.querySelector("textarea") as HTMLTextAreaElement).value).toBe("")
+    sendButton(mounted.host).click()
+    await waitFor(() => expect(sdk.promptAsyncCalls).toHaveLength(1))
+
+    const block = serializeReviewComments([
+      { comment: current, outdated: false },
+      { comment: outdated, outdated: true },
+    ])!
+    expect(block).toContain("(new, add, outdated)")
+    const parts = sdk.promptAsyncCalls[0]!.parts as Array<{ type: string; text?: string; synthetic?: boolean }>
+    expect(parts).toEqual([
+      { type: "text", text: "" },
+      { type: "text", text: block },
+    ])
+    expect(checked).toEqual([`\n${block}`])
+
+    // 发送等待期间:改一条、新写一条 —— 都不在发送那一刻的认领快照里。
+    sessionReviewComments.update(key, current.id, "把超时改成可配置,默认 30")
+    const written = addComment("等待时新写的")
+    release()
+    await waitFor(() => expect(sessionReviewComments.list(key).map((comment) => comment.id)).toEqual([current.id, written.id]))
+    expect(sessionReviewComments.list(key)[0]!.note).toBe("把超时改成可配置,默认 30")
+    mounted.dispose()
+  })
+
+  test("正文与评论同发:评论块拼在正文之后;发送失败评论原样保留,再发成功才清", async () => {
+    const checked: string[] = []
+    installApi({ moderation: async (text) => (checked.push(text), false) })
+    let failing = true
+    const sdk = fakeSdk({ promptError: () => failing })
+    const comment = addComment("这里要判空")
+    const mounted = sessionMount(sdk)
+    await waitFor(() => expect(composerModel()?.id).toBe(catalog.platformModels[0]!.id))
+
+    const textarea = mounted.host.querySelector("textarea") as HTMLTextAreaElement
+    input(textarea as unknown as HTMLInputElement, "顺便看看这个")
+    await waitFor(() => expect(sendButton(mounted.host).disabled).toBe(false))
+    sendButton(mounted.host).click()
+    await waitFor(() => expect(sdk.promptAsyncCalls).toHaveLength(1))
+    const block = serializeReviewComments([{ comment, outdated: false }])!
+    expect((sdk.promptAsyncCalls[0]!.parts as unknown[]).at(-1)).toEqual({ type: "text", text: block })
+    expect(checked).toEqual([`顺便看看这个\n${block}`])
+    await waitFor(() => expect(sendButton(mounted.host).disabled).toBe(false))
+    expect(sessionReviewComments.list(key)).toHaveLength(1)
+
+    failing = false
+    sendButton(mounted.host).click()
+    await waitFor(() => expect(sdk.promptAsyncCalls).toHaveLength(2))
+    await waitFor(() => expect(sessionReviewComments.list(key)).toHaveLength(0))
+    mounted.dispose()
+  })
+
+  test("审核拦下时评论保留;斜杠命令不带评论也不清", async () => {
+    let block = true
+    installApi({ moderation: async () => block })
+    const sdk = fakeSdk()
+    addComment("先别发")
+    const mounted = sessionMount(sdk)
+    await waitFor(() => expect(composerModel()?.id).toBe(catalog.platformModels[0]!.id))
+
+    await waitFor(() => expect(sendButton(mounted.host).disabled).toBe(false))
+    sendButton(mounted.host).click()
+    await waitFor(() => expect(mounted.host.querySelector("[data-codepuppy-composer-blocked]")).not.toBeNull())
+    expect(sdk.promptAsyncCalls).toHaveLength(0)
+    expect(sessionReviewComments.list(key)).toHaveLength(1)
+
+    block = false
+    const textarea = mounted.host.querySelector("textarea") as HTMLTextAreaElement
+    input(textarea as unknown as HTMLInputElement, "/review src")
+    await waitFor(() => expect(sendButton(mounted.host).disabled).toBe(false))
+    sendButton(mounted.host).click()
+    await waitFor(() => expect(sdk.commandCalls).toHaveLength(1))
+    expect(sdk.commandCalls[0]).toMatchObject({ command: "review", arguments: "src" })
+    expect(JSON.stringify(sdk.commandCalls[0])).not.toContain("review-comments")
+    expect(sdk.promptAsyncCalls).toHaveLength(0)
+    expect(sessionReviewComments.list(key)).toHaveLength(1)
+    mounted.dispose()
+  })
+
+  test("上下文条:每条评论一个标签,过期的标「旧版本」;点标签交给停靠区跳回,点叉删掉这条", async () => {
+    installApi()
+    const sdk = fakeSdk()
+    const current = addComment("这一行的超时太短了,建议从配置里读,默认值保持 30 秒不变")
+    const outdated = addComment("旧的", "msg_old")
+    const selected: Array<{ id: string; outdated: boolean }> = []
+    const mounted = sessionMount(sdk, selected)
+    await waitFor(() => expect(chips(mounted.host)).toHaveLength(2))
+
+    const [first, second] = chips(mounted.host)
+    expect(first!.textContent).toContain('a.ts:1 · "这一行的超时太短了,建议从配置里读,默认值保持…"')
+    expect(first!.hasAttribute("data-outdated")).toBe(false)
+    expect(second!.hasAttribute("data-outdated")).toBe(true)
+    expect(second!.textContent).toContain("旧版本")
+
+    first!.querySelector<HTMLButtonElement>("button.chip-main")!.click()
+    second!.querySelector<HTMLButtonElement>("button.chip-main")!.click()
+    expect(selected).toEqual([
+      { id: current.id, outdated: false },
+      { id: outdated.id, outdated: true },
+    ])
+
+    second!.querySelector<HTMLButtonElement>("button.x")!.click()
+    await waitFor(() => expect(chips(mounted.host)).toHaveLength(1))
+    expect(sessionReviewComments.list(key).map((comment) => comment.id)).toEqual([current.id])
+    mounted.dispose()
+  })
+
+  const blockedNotice = (host: HTMLElement) => host.querySelector("[data-codepuppy-composer-blocked]")
+
+  test("R1 斜杠命令只审核命令本身:待发评论里的词拦不住命令,评论原样留着;不是命令的斜杠照常带评论审核", async () => {
+    const checked: string[] = []
+    installApi({ moderation: async (text) => (checked.push(text), text.includes("赌博")) })
+    const sdk = fakeSdk()
+    const comment = addComment("这里提到了赌博两个字")
+    const mounted = sessionMount(sdk)
+    await waitFor(() => expect(composerModel()?.id).toBe(catalog.platformModels[0]!.id))
+
+    const textarea = mounted.host.querySelector("textarea") as HTMLTextAreaElement
+    input(textarea as unknown as HTMLInputElement, "/review src")
+    await waitFor(() => expect(sendButton(mounted.host).disabled).toBe(false))
+    sendButton(mounted.host).click()
+    await waitFor(() => expect(sdk.commandCalls).toHaveLength(1))
+    expect(checked).toEqual(["/review src"])
+    expect(blockedNotice(mounted.host)).toBeNull()
+    expect(sessionReviewComments.list(key).map((entry) => entry.id)).toEqual([comment.id])
+
+    // 目录里没有的斜杠按普通消息发,评论随它一起发 —— 审核的就是那一整段。
+    input(textarea as unknown as HTMLInputElement, "/nope x")
+    await waitFor(() => expect(sendButton(mounted.host).disabled).toBe(false))
+    sendButton(mounted.host).click()
+    await waitFor(() => expect(blockedNotice(mounted.host)).not.toBeNull())
+    const block = serializeReviewComments([{ comment, outdated: false }])!
+    expect(checked.at(-1)).toBe(`/nope x\n${block}`)
+    expect(sdk.promptAsyncCalls).toHaveLength(0)
+    mounted.dispose()
+  })
+
+  test("R1 只有评论被拦下:删掉评论或改了评论,提示消失;原样再发被放行、发送成功后提示不留", async () => {
+    let lexicon = true
+    installApi({ moderation: async (text) => lexicon && text.includes("赌博") })
+    const sdk = fakeSdk()
+    const bad = addComment("赌博")
+    const mounted = sessionMount(sdk)
+    await waitFor(() => expect(composerModel()?.id).toBe(catalog.platformModels[0]!.id))
+    await waitFor(() => expect(sendButton(mounted.host).disabled).toBe(false))
+
+    // ① 删掉唯一一条评论:要发的东西变成空的,提示不能还对着空输入框说没发出去。
+    sendButton(mounted.host).click()
+    await waitFor(() => expect(blockedNotice(mounted.host)).not.toBeNull())
+    sessionReviewComments.remove(key, bad.id)
+    await waitFor(() => expect(blockedNotice(mounted.host)).toBeNull())
+
+    // ② 改了评论:要发的东西变了,提示消失。
+    const again = addComment("还是赌博")
+    await waitFor(() => expect(sendButton(mounted.host).disabled).toBe(false))
+    sendButton(mounted.host).click()
+    await waitFor(() => expect(blockedNotice(mounted.host)).not.toBeNull())
+    sessionReviewComments.update(key, again.id, "还是赌博,换个说法")
+    await waitFor(() => expect(blockedNotice(mounted.host)).toBeNull())
+
+    // ③ 原样再发、这次放行:发送成功,评论清掉,提示不留。
+    sendButton(mounted.host).click()
+    await waitFor(() => expect(blockedNotice(mounted.host)).not.toBeNull())
+    lexicon = false
+    sendButton(mounted.host).click()
+    await waitFor(() => expect(sdk.promptAsyncCalls).toHaveLength(1))
+    await waitFor(() => expect(sessionReviewComments.list(key)).toHaveLength(0))
+    await waitFor(() => expect(blockedNotice(mounted.host)).toBeNull())
     mounted.dispose()
   })
 })

@@ -21,6 +21,7 @@ import {
   type FileViewerRefusal,
   type WorkspaceFileActionResult,
   type WorkspaceFileChunkResult,
+  type WorkspaceFileDigestResult,
   type WorkspaceFileOpenResult,
   type WorkspaceFileStatResult,
 } from "../shared/file-viewer"
@@ -43,6 +44,33 @@ export function statWorkspaceFiles(workspaceDir: string, relPaths: readonly unkn
     const resolved = resolveWorkspaceFile(workspaceDir, rel)
     return resolved.ok ? { ok: true, size: resolved.file.size } : { ok: false, code: resolved.code }
   })
+}
+
+/**
+ * #1922(DESIGN-v033-plugins-preview-office §4.10):逐项当前内容的 sha256。守卫与 stat 相同(resolveWorkspaceFile),
+ * 打开用 O_NOFOLLOW 并复核 dev+ino(与有界读取同一道替换竞态防线),流式读完即关 fd。读不出按拒绝码回报,不抛。
+ */
+export async function digestWorkspaceFiles(workspaceDir: string, relPaths: readonly unknown[]): Promise<WorkspaceFileDigestResult[]> {
+  return Promise.all(
+    relPaths.map(async (rel): Promise<WorkspaceFileDigestResult> => {
+      if (typeof rel !== "string") return { ok: false, code: "invalid-path" }
+      const resolved = resolveWorkspaceFile(workspaceDir, rel)
+      if (!resolved.ok) return { ok: false, code: resolved.code }
+      let handle: fs.promises.FileHandle | undefined
+      try {
+        handle = await fs.promises.open(resolved.file.abs, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW)
+        const st = await handle.stat()
+        if (st.dev !== resolved.file.dev || st.ino !== resolved.file.ino) return { ok: false, code: "symlink" }
+        const hash = crypto.createHash("sha256")
+        for await (const chunk of handle.createReadStream({ autoClose: false })) hash.update(chunk as Buffer)
+        return { ok: true, sha256: hash.digest("hex") }
+      } catch {
+        return { ok: false, code: "read-failed" }
+      } finally {
+        await handle?.close().catch(() => {})
+      }
+    }),
+  )
 }
 
 // ---- 读取会话(fd 绑定;renderer 关闭/销毁即回收)----
@@ -231,6 +259,12 @@ export function registerWorkspaceFileIpcHandlers(opened: (workspaceDir: string, 
     if (!Array.isArray(rels)) return [] satisfies WorkspaceFileStatResult[]
     if (!str(dir)) return rels.map(() => ({ ok: false, code: "invalid-path" }) satisfies WorkspaceFileStatResult)
     return statWorkspaceFiles(dir, rels)
+  })
+  // #1922:本次产出「已检查」的当前摘要。入参校验与 stat 相同。
+  electronRef.ipcMain.handle("workspace-file-digest", (_e: IpcMainInvokeEvent, dir: unknown, rels: unknown) => {
+    if (!Array.isArray(rels)) return [] satisfies WorkspaceFileDigestResult[]
+    if (!str(dir)) return rels.map(() => ({ ok: false, code: "invalid-path" }) satisfies WorkspaceFileDigestResult)
+    return digestWorkspaceFiles(dir, rels)
   })
   electronRef.ipcMain.handle("workspace-file-open-external", (_e: IpcMainInvokeEvent, dir: unknown, rel: unknown) =>
     str(dir) && str(rel)

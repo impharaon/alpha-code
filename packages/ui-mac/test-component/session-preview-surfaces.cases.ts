@@ -70,6 +70,7 @@ const { fakeEngine, fakeEngineServer, EngineProviders } = await import("./fake-e
 const { PermissionWatcher } = await import("../src/renderer/codepuppy-ui/permission-watcher")
 const preview = await import("../src/renderer/features/preview/index")
 const dock = await import("../src/renderer/features/session-dock/index")
+const inspector = await import("../src/renderer/services/session-inspector")
 type PreviewSource = import("../src/renderer/features/preview/preview-history").PreviewSource
 
 let host: HTMLDivElement
@@ -82,6 +83,21 @@ const text = (node: Element | null | undefined) => node?.textContent?.replace(/\
 const click = (node: Element | null | undefined) => (node as HTMLElement).dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }))
 const byText = (selector: string, label: string) => [...host.querySelectorAll(selector)].find((node) => text(node) === label)
 const byLabel = (label: string) => host.querySelector(`[aria-label='${label}']`)
+/** 点一下链接,返回事件到达文档时是否已被阻止(= 窗口不会导航);测试自己随后阻止,happy-dom 不真的跳走。 */
+const prevented = (anchor: Element | null | undefined) => {
+  let seen = false
+  const watch = (event: Event) => {
+    seen = event.defaultPrevented
+    event.preventDefault()
+  }
+  document.addEventListener("click", watch)
+  ;(anchor as HTMLElement).dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }))
+  document.removeEventListener("click", watch)
+  return seen
+}
+const anchorOf = (label: string) => [...host.querySelectorAll("a")].find((node) => text(node) === label)
+const linkHints = () => [...host.querySelectorAll("[role='status']")].map((node) => text(node))
+const OUTSIDE_HINT = "这个链接指向的文件不在当前项目里"
 
 beforeEach(() => {
   host = document.createElement("div")
@@ -265,6 +281,60 @@ describe("时间线富块", () => {
     expect(seeks).toEqual([192])
     expect(host.querySelector("code a[data-seek]")).toBeNull()
   })
+
+  test("#1921 正文链接:工作区里的文件交给预览打开;锚点、越界、项目外都不导航,越界的说一句;邮件交给系统,网址交给全局外开", () => {
+    const opened: string[] = []
+    const sent: string[] = []
+    const api = (window as unknown as { api: Record<string, unknown> }).api
+    const openLink = api.openLink
+    api.openLink = (url: string) => void sent.push(url)
+    try {
+      mount(() =>
+        timeline.RichMarkdown({
+          text: "[相对](./docs/a.md) [绝对](/p/out/b%20c.md?x=1#top) [越界](../etc/passwd) [项目外](/etc/hosts) [锚点](#top) [邮件](mailto:hi@example.com) [网址](https://example.com/a)",
+          links: { directory: "/p", onOpenWorkspaceFile: (relPath: string) => void opened.push(relPath) },
+        }),
+      )
+      expect(prevented(anchorOf("相对"))).toBe(true)
+      expect(prevented(anchorOf("绝对"))).toBe(true)
+      expect(opened).toEqual(["docs/a.md", "out/b c.md"])
+      expect(linkHints()).toEqual([])
+      expect(prevented(anchorOf("越界"))).toBe(true)
+      expect(linkHints()).toEqual([OUTSIDE_HINT])
+      expect(prevented(anchorOf("项目外"))).toBe(true)
+      expect(linkHints()).toEqual([OUTSIDE_HINT])
+      expect(prevented(anchorOf("锚点"))).toBe(true)
+      expect(prevented(anchorOf("邮件"))).toBe(true)
+      expect(sent).toEqual(["mailto:hi@example.com"])
+      expect(prevented(anchorOf("网址"))).toBe(false)
+      expect(opened).toEqual(["docs/a.md", "out/b c.md"])
+    } finally {
+      api.openLink = openLink
+    }
+    // 没给打开去处(没有工作区的地方):照样不让窗口导航,只说一句。
+    dispose?.()
+    mount(() => timeline.RichMarkdown({ text: "[相对](docs/a.md)" }))
+    expect(prevented(anchorOf("相对"))).toBe(true)
+    expect(linkHints()).toEqual([OUTSIDE_HINT])
+  })
+
+  test("#1921 R1 正文链接:伪造的外开标记不算数、缺 // 的 http: 不当网址;file:// 指向项目里的文件同样在预览打开", () => {
+    const opened: string[] = []
+    mount(() =>
+      timeline.RichMarkdown({
+        text: '前言 <a class="external-link" href="docs/a.md">伪装</a> [半截](http:report.md) [文件](file:///p/docs/b.md)',
+        links: { directory: "/p", onOpenWorkspaceFile: (relPath: string) => void opened.push(relPath) },
+      }),
+    )
+    const forged = anchorOf("伪装")!
+    expect(prevented(forged)).toBe(true)
+    // 本处处理了的链接不再留外开标记,全局外开不会再碰它。
+    expect(forged.classList.contains("external-link")).toBe(false)
+    expect(prevented(anchorOf("半截"))).toBe(true)
+    expect(linkHints()).toEqual([OUTSIDE_HINT])
+    expect(prevented(anchorOf("文件"))).toBe(true)
+    expect(opened).toEqual(["docs/a.md", "docs/b.md"])
+  })
 })
 
 const ws = { serverKey: "local", directory: "/p" }
@@ -386,6 +456,356 @@ describe("右栏唯一预览", () => {
     click(byLabel("a.md"))
     expect(store.history().entries).toEqual([{ kind: "WorkspaceFile", workspace: ws, relPath: "docs/a.md" }])
     expect([...host.querySelectorAll("[role='radio'], .ui-seg-item")].map((node) => text(node))).toEqual(["全部", "本次产出"])
+  })
+
+  test("#1921 展开的富块快照里的链接,在同一个预览位置打开这个工作区的文件", async () => {
+    const store = preview.createPreviewStore()
+    mount(() => preview.SessionRightRail({ store, terminal: () => "终端正文", files: { workspace: ws, sessionID: "s1", listDir: async () => [] } }))
+    store.open({ kind: "RichBlockSnapshot", workspace: ws, sessionID: "s1", messageID: "m1", blockKey: "prose", contentHash: "h", markdown: "明细在 [季度表](data/q3.xlsx)。\n" })
+    await flush()
+    expect(prevented(anchorOf("季度表"))).toBe(true)
+    await flush()
+    expect(preview.currentSource(store.history())).toEqual({ kind: "WorkspaceFile", workspace: ws, relPath: "data/q3.xlsx" })
+  })
+
+  test("#1938 文件页签随文件变动与导出回执刷新:同一帧的多次变动只重读一次当前目录,列表不闪、已有的行不重建;别处的变动与存到项目外的导出不刷新", async () => {
+    const store = preview.createPreviewStore()
+    const node = (path: string, type: "file" | "directory" = "file") => ({ name: path.split("/").pop()!, path, absolute: `/p/${path}`, type, ignored: false })
+    const tree = new Map<string, ReturnType<typeof node>[]>([["", [node("README.md"), node("docs", "directory")]], ["docs", [node("docs/a.md")]]])
+    const listed: string[] = []
+    let hold: Promise<void> | undefined
+    const listDir = async (sub: string) => {
+      listed.push(sub)
+      if (hold) await hold
+      return tree.get(sub) ?? []
+    }
+    const listeners = new Set<(path: string) => void>()
+    const changes = (listener: (path: string) => void) => {
+      listeners.add(listener)
+      return () => void listeners.delete(listener)
+    }
+    const emit = (path: string) => listeners.forEach((listener) => listener(path))
+    mount(() => preview.FilesPanel({ workspace: ws, sessionID: "s1", listDir, onOpen: store.open, changes }))
+    await flush()
+    const rows = () => [...host.querySelectorAll("[role='list'] .ui-dir .nm")].map((row) => text(row))
+    const rowOf = (name: string) => byLabel(name)?.closest(".ui-dir")
+    const readme = rowOf("README.md")
+    expect(rows()).toEqual(["docs", "README.md"])
+
+    tree.set("", [node("README.md"), node("docs", "directory"), node("report.md")])
+    let release!: () => void
+    hold = new Promise<void>((resolve) => (release = resolve))
+    listed.length = 0
+    emit("/p/report.md")
+    emit("report.md")
+    emit("/p/docs/x.md")
+    await flush(40)
+    expect(listed).toEqual([""])
+    expect(host.querySelector("[aria-label='工作区文件']")).not.toBeNull()
+    expect(host.querySelector(".ui-skel")).toBeNull()
+    hold = undefined
+    release()
+    await flush(10)
+    expect(rows()).toEqual(["docs", "README.md", "report.md"])
+    expect(rowOf("README.md")).toBe(readme)
+
+    click(byLabel("docs"))
+    await flush()
+    listed.length = 0
+    emit("/p/other.md")
+    emit("/elsewhere/docs/a.md")
+    await flush(40)
+    expect(listed).toEqual([])
+    emit("/p/docs/b.md")
+    await flush(40)
+    expect(listed).toEqual(["docs"])
+
+    const api = (window as unknown as { api: Record<string, unknown> }).api
+    const saved = { ok: true, savedTo: "/p/docs/会话.md", savedInWorkspace: { relPath: "docs/会话.md" } }
+    let receipt: unknown = saved
+    api.sessionInspector = { exportSession: async () => receipt }
+    try {
+      listed.length = 0
+      await inspector.sessionInspectorService.exportSession({ directory: "/p", sessionID: "s1", format: "markdown" })
+      await flush(40)
+      expect(listed).toEqual(["docs"])
+      listed.length = 0
+      receipt = { ok: true, savedTo: "/tmp/会话.md" }
+      await inspector.sessionInspectorService.exportSession({ directory: "/p", sessionID: "s1", format: "markdown" })
+      receipt = saved
+      await inspector.sessionInspectorService.exportSession({ directory: "/q", sessionID: "s1", format: "markdown" })
+      await flush(40)
+      expect(listed).toEqual([])
+    } finally {
+      delete api.sessionInspector
+    }
+  })
+
+  test("#1938 R1 文件页签:首次列目录还没回来时来了变动,照样是骨架、不报列不出;重叠的两次刷新先回来一个也不闪骨架", async () => {
+    const store = preview.createPreviewStore()
+    const node = (path: string) => ({ name: path, path, absolute: `/p/${path}`, type: "file" as const, ignored: false })
+    const gates: Array<() => void> = []
+    let gated = true
+    const listDir = async () => {
+      if (gated) await new Promise<void>((resolve) => gates.push(resolve))
+      return [node("README.md")]
+    }
+    const listeners = new Set<(path: string) => void>()
+    const changes = (listener: (path: string) => void) => {
+      listeners.add(listener)
+      return () => void listeners.delete(listener)
+    }
+    const emit = (path: string) => listeners.forEach((listener) => listener(path))
+    mount(() => preview.FilesPanel({ workspace: ws, sessionID: "s1", listDir, onOpen: store.open, changes }))
+    await flush()
+    const rows = () => [...host.querySelectorAll("[role='list'] .ui-dir .nm")].map((row) => text(row))
+    emit("/p/new.md")
+    await flush(40)
+    expect(text(host)).not.toContain("列不出这个目录")
+    expect(host.querySelector(".ui-skel")).not.toBeNull()
+    gated = false
+    gates.splice(0).forEach((release) => release())
+    await flush(10)
+    expect(rows()).toEqual(["README.md"])
+
+    gated = true
+    emit("/p/a.md")
+    await flush(40)
+    emit("/p/b.md")
+    await flush(40)
+    expect(gates.length).toBe(2)
+    gates.shift()!()
+    await flush(10)
+    expect(host.querySelector(".ui-skel")).toBeNull()
+    expect(rows()).toEqual(["README.md"])
+    gated = false
+    gates.splice(0).forEach((release) => release())
+    await flush(10)
+    expect(rows()).toEqual(["README.md"])
+  })
+
+  test("#1922 #1968 #1971 本次产出:本机写成的文档带检查状态;每个任务都问云清单,云端取不到时本地照列、可重试,不说没有产出", async () => {
+    const api = (window as unknown as { api: Record<string, any> }).api
+    const B = "b".repeat(64)
+    const usage = { totalRecordedBytes: 1, totalDiskBytes: 1, totalArtifacts: 1, limits: { artifactMaxBytes: 1, runMaxBytes: 1, runMaxCount: 1, projectMaxBytes: 100 }, runs: [{ runId: "run-1", artifactCount: 1, recordedBytes: 1, diskBytes: 1, legacyBytes: 0, missingCount: 0, readOnly: false, updatedAt: null, sessionID: "s1" }] }
+    const descriptor = { schemaVersion: 1, id: "art_1", name: "报告.md", size: 1, sha256: B }
+    api.runArtifacts = {
+      projectUsage: async () => ({ ok: true, usage }),
+      list: async () => ({ ok: true, entries: [{ descriptor, local: { state: "verified", bytesOnDisk: 1, savedPath: "报告.md", warnings: [] } }], legacyFiles: [] }),
+    }
+    let cloudCalls = 0
+    api.cloud = { artifacts: async () => (++cloudCalls === 1 ? { error: "offline" } : { artifacts: [descriptor, { id: "art_2", name: "兄弟.xlsx", size: 3 }] }) }
+    const digests: string[][] = []
+    api.workspaceFile.digest = async (_dir: string, paths: string[]) => {
+      digests.push(paths)
+      return paths.map((path) => (path === "out/deck.pptx" ? { ok: true, sha256: B } : { ok: true, sha256: "c".repeat(64) }))
+    }
+    const display = { identity: { source: "plugin", origin: "/bundle/ext/server.js", name: "codepuppy_document" }, technicalId: "codepuppy_document", authority: { kind: "codepuppy-bundled", bindingId: "document-tool", evidenceDigest: B }, readable: "codepuppy:document", location: { kind: "local" } }
+    const render = { id: "prt_d", sessionID: "s1", messageID: "m", type: "tool", tool: "codepuppy_document", callID: "c1", display, state: { status: "completed", input: { action: "render" }, metadata: { codepuppyDocument: { schemaVersion: 1, outcome: "rendered", artifact: { checkId: "c", kind: "pptx", sourcePath: "/p/out/deck.pptx", sourceSha256: B, artifactPath: "/p/out/deck.pptx", artifactSha256: B } } }, time: { start: 1, end: 2 } } }
+    const writeMd = { id: "prt_w", sessionID: "s1", messageID: "m", type: "tool", tool: "write", callID: "c2", display: { identity: { source: "builtin", origin: "", name: "write" }, technicalId: "write", authority: { kind: "not-asserted" }, location: { kind: "local" } }, state: { status: "completed", input: { filePath: "/p/notes.md", content: "x" }, metadata: {}, time: { start: 3, end: 4 } } }
+    try {
+      const store = preview.createPreviewStore()
+      mount(() =>
+        preview.FilesPanel({
+          workspace: ws,
+          sessionID: "s1",
+          listDir: async () => [],
+          onOpen: store.open,
+          initialFilter: "produced",
+          local: { messagesOf: async () => [{ info: { id: "m", sessionID: "s1", role: "assistant" } as never, parts: [render, writeMd] as never }], revision: () => "" },
+        }),
+      )
+      for (let i = 0; i < 10; i++) await flush()
+      const row = (name: string) => byLabel(name)?.closest(".ui-dir")
+      expect(text(row("deck.pptx"))).toContain("已检查")
+      expect(text(row("notes.md"))).toContain("未经结构检查")
+      expect(digests).toEqual([["notes.md", "out/deck.pptx"]])
+      expect(text(row("报告.md"))).toContain("已校验")
+      expect(text(host)).toContain("云端产出暂时取不到")
+      expect(text(host)).not.toContain("还没有产出文件")
+      click(byText("button", "重试"))
+      for (let i = 0; i < 10; i++) await flush()
+      expect(cloudCalls).toBe(2)
+      expect(text(row("兄弟.xlsx"))).toContain("在云端")
+      expect(text(row("报告.md"))).toContain("已校验")
+      expect(text(host)).not.toContain("云端产出暂时取不到")
+      click(byLabel("deck.pptx"))
+      expect(store.history().entries.at(-1)).toEqual({ kind: "WorkspaceFile", workspace: ws, relPath: "out/deck.pptx" })
+    } finally {
+      delete api.runArtifacts
+      delete api.cloud
+      delete api.workspaceFile.digest
+    }
+  })
+
+  // #1922 R1:「本次产出」的本机写成 —— 文件变动、同步抖动、摘要通道缺席、换范围。
+  const NO_RUNS = { totalRecordedBytes: 0, totalDiskBytes: 0, totalArtifacts: 0, limits: { artifactMaxBytes: 1, runMaxBytes: 1, runMaxCount: 1, projectMaxBytes: 100 }, runs: [] }
+  const SHA_B = "b".repeat(64)
+  const renderedDeck = () => ({
+    id: "prt_d", sessionID: "s1", messageID: "m", type: "tool", tool: "codepuppy_document", callID: "c1",
+    display: { identity: { source: "plugin", origin: "/bundle/ext/server.js", name: "codepuppy_document" }, technicalId: "codepuppy_document", authority: { kind: "codepuppy-bundled", bindingId: "document-tool", evidenceDigest: SHA_B }, readable: "codepuppy:document", location: { kind: "local" } },
+    state: { status: "completed", input: { action: "render" }, metadata: { codepuppyDocument: { schemaVersion: 1, outcome: "rendered", artifact: { checkId: "c", kind: "pptx", sourcePath: "/p/out/deck.pptx", sourceSha256: SHA_B, artifactPath: "/p/out/deck.pptx", artifactSha256: SHA_B } } }, time: { start: 1, end: 2 } },
+  })
+  const deckPage = () => [{ info: { id: "m", sessionID: "s1", role: "assistant" } as never, parts: [renderedDeck()] as never }]
+
+  test("#1922 R1 本次产出:文件在外面被改了「已检查」随之作废;同步只是抖动不重读、不闪;修订真变了照常重读,期间清单留着", async () => {
+    const api = (window as unknown as { api: Record<string, any> }).api
+    api.runArtifacts = { projectUsage: async () => ({ ok: true, usage: NO_RUNS }) }
+    let current = SHA_B
+    let digestCalls = 0
+    api.workspaceFile.digest = async (_dir: string, paths: string[]) => {
+      digestCalls++
+      return paths.map(() => ({ ok: true, sha256: current }))
+    }
+    let reads = 0
+    let hold: Promise<void> | undefined
+    const messagesOf = async () => {
+      reads++
+      if (hold) await hold
+      return deckPage()
+    }
+    const [tick, setTick] = createSignal(0)
+    const [revision, setRevision] = createSignal("r1")
+    const listeners = new Set<(path: string) => void>()
+    const changes = (listener: (path: string) => void) => {
+      listeners.add(listener)
+      return () => void listeners.delete(listener)
+    }
+    const emit = (path: string) => listeners.forEach((listener) => listener(path))
+    try {
+      const store = preview.createPreviewStore()
+      mount(() =>
+        preview.FilesPanel({
+          workspace: ws,
+          sessionID: "s1",
+          listDir: async () => [],
+          onOpen: store.open,
+          initialFilter: "produced",
+          local: { messagesOf, revision: () => (tick(), revision()) },
+          changes,
+        }),
+      )
+      for (let i = 0; i < 10; i++) await flush()
+      const row = () => byLabel("deck.pptx")?.closest(".ui-dir")
+      expect(text(row())).toContain("已检查")
+      const settled = reads
+      setTick(1)
+      setTick(2)
+      await flush(5)
+      expect(reads).toBe(settled)
+      expect(host.querySelector(".ui-skel")).toBeNull()
+
+      const digested = digestCalls
+      emit("/p/other.md")
+      await flush(40)
+      expect(digestCalls).toBe(digested)
+      current = "c".repeat(64)
+      emit("/p/out/deck.pptx")
+      for (let i = 0; i < 6; i++) await flush(10)
+      expect(digestCalls).toBeGreaterThan(digested)
+      expect(text(row())).toContain("未经结构检查")
+
+      let release!: () => void
+      hold = new Promise<void>((resolve) => (release = resolve))
+      const before = reads
+      setRevision("r2")
+      await flush(5)
+      expect(reads).toBeGreaterThan(before)
+      expect(host.querySelector(".ui-skel")).toBeNull()
+      expect(row()).not.toBeNull()
+      hold = undefined
+      release()
+      for (let i = 0; i < 6; i++) await flush()
+      expect(row()).not.toBeNull()
+    } finally {
+      delete api.runArtifacts
+      delete api.workspaceFile.digest
+    }
+  })
+
+  test("#1922 R1 本次产出:摘要通道没装上时本机写成的文件照列、算未检查,不报读不到", async () => {
+    const api = (window as unknown as { api: Record<string, any> }).api
+    api.runArtifacts = { projectUsage: async () => ({ ok: true, usage: NO_RUNS }) }
+    delete api.workspaceFile.digest
+    try {
+      const store = preview.createPreviewStore()
+      mount(() =>
+        preview.FilesPanel({ workspace: ws, sessionID: "s1", listDir: async () => [], onOpen: store.open, initialFilter: "produced", local: { messagesOf: async () => deckPage(), revision: () => "" } }),
+      )
+      for (let i = 0; i < 10; i++) await flush()
+      expect(text(byLabel("deck.pptx")?.closest(".ui-dir"))).toContain("未经结构检查")
+      expect(text(host)).not.toContain("读不到本次对话写成的文件")
+    } finally {
+      delete api.runArtifacts
+    }
+  })
+
+  test("#1922 R1 本次产出:换到「项目全部」不再列本次对话本机写成的文件", async () => {
+    const api = (window as unknown as { api: Record<string, any> }).api
+    api.runArtifacts = { projectUsage: async () => ({ ok: true, usage: NO_RUNS }) }
+    api.workspaceFile.digest = async (_dir: string, paths: string[]) => paths.map(() => ({ ok: true, sha256: SHA_B }))
+    try {
+      const store = preview.createPreviewStore()
+      mount(() =>
+        preview.FilesPanel({ workspace: ws, sessionID: "s1", listDir: async () => [], onOpen: store.open, initialFilter: "produced", local: { messagesOf: async () => deckPage(), revision: () => "" } }),
+      )
+      for (let i = 0; i < 10; i++) await flush()
+      expect(byLabel("本机写成的文件")).not.toBeNull()
+      host.querySelector(".ui-select")!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }))
+      await flush()
+      click([...document.querySelectorAll("[role='option']")].find((option) => text(option).includes("项目全部")))
+      for (let i = 0; i < 10; i++) await flush()
+      expect(text(host.querySelector(".ui-select"))).toContain("项目全部")
+      expect(byLabel("本机写成的文件")).toBeNull()
+      expect(text(host)).toContain("这个项目还没有产出文件")
+    } finally {
+      delete api.runArtifacts
+      delete api.workspaceFile.digest
+    }
+  })
+
+  test("#1967 未落盘的产物点开重下:下载请求带上完整的清单描述符,不退化成只有编号", async () => {
+    const api = (window as unknown as { api: Record<string, any> }).api
+    const descriptor = { schemaVersion: 1, id: "art_9", name: "季报.xlsx", size: 2048, sha256: "d".repeat(64), contentRef: { kind: "http-stream", url: "/v1/cloud/artifacts/art_9/content", auth: "bearer" } }
+    const usage = { totalRecordedBytes: 0, totalDiskBytes: 0, totalArtifacts: 1, limits: { artifactMaxBytes: 1, runMaxBytes: 1, runMaxCount: 1, projectMaxBytes: 100 }, runs: [{ runId: "run-9", artifactCount: 1, recordedBytes: 0, diskBytes: 0, legacyBytes: 0, missingCount: 1, readOnly: false, updatedAt: null, sessionID: "s1" }] }
+    const requested: unknown[] = []
+    api.runArtifacts = {
+      projectUsage: async () => ({ ok: true, usage }),
+      list: async () => ({ ok: true, entries: [{ descriptor, local: { state: "missing", warnings: [] } }], legacyFiles: [] }),
+      inspect: async () => ({ ok: true, entry: { descriptor, local: { state: "missing", warnings: [] } } }),
+    }
+    api.cloud = {
+      artifacts: async () => ({ artifacts: [] }),
+      downloadArtifact: (_directory: string, _runId: string, artifact: unknown) => {
+        requested.push(artifact)
+        return new Promise(() => {})
+      },
+      cancelArtifactDownload: async () => ({ ok: true }),
+      onArtifactProgress: () => () => {},
+    }
+    try {
+      const store = preview.createPreviewStore()
+      mount(() => preview.SessionRightRail({ store, terminal: () => "终端正文", files: { workspace: ws, sessionID: "s1", listDir: async () => [], initialFilter: "produced" } }))
+      for (let i = 0; i < 10; i++) await flush()
+      click(byLabel("季报.xlsx"))
+      for (let i = 0; i < 5; i++) await flush()
+      expect(store.history().entries.at(-1)).toEqual({ kind: "RunArtifact", workspace: ws, runId: "run-9", artifactId: "art_9", cloudMeta: descriptor as never })
+      click(byText("button", "下载并打开"))
+      await flush()
+      expect(requested).toEqual([descriptor])
+      // 从时间线产物行打开(来源不带云元数据):本地清单里的描述符照样随重下送出。
+      dispose?.()
+      const fromTimeline = preview.createPreviewStore()
+      mount(() => preview.SessionRightRail({ store: fromTimeline, terminal: () => "终端正文", files: { workspace: ws, sessionID: "s1", listDir: async () => [] } }))
+      fromTimeline.open({ kind: "RunArtifact", workspace: ws, runId: "run-9", artifactId: "art_9" })
+      for (let i = 0; i < 5; i++) await flush()
+      click(byText("button", "下载并打开"))
+      await flush()
+      expect(requested).toEqual([descriptor, descriptor])
+    } finally {
+      delete api.runArtifacts
+      delete api.cloud
+    }
   })
 
   test("云产物下载卡:进度可取消,校验未通过可重试,未校验不会显示成已校验", () => {

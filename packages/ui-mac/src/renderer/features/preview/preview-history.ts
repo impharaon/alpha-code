@@ -5,12 +5,14 @@
 // 不设条数或期限上限。
 import type { McpViewOwner, McpViewToolData } from "../../../shared/mcp-app"
 import type { CloudArtifactMeta } from "../../../preload/types"
+import type { ArtifactDescriptor } from "../../../shared/cloud-artifact-descriptor"
 
 export type WorkspaceIdentity = { serverKey: string; directory: string }
 
 export type PreviewSource =
   | { kind: "WorkspaceFile"; workspace: WorkspaceIdentity; relPath: string }
-  | { kind: "RunArtifact"; workspace: WorkspaceIdentity; runId: string; artifactId: string; cloudMeta?: CloudArtifactMeta }
+  /** `cloudMeta`:还没落盘时重下要的清单条目 —— 云端独有的项是平台条目,本地清单里「未落盘」的项是它的描述符(`#1967`)。 */
+  | { kind: "RunArtifact"; workspace: WorkspaceIdentity; runId: string; artifactId: string; cloudMeta?: CloudArtifactMeta | ArtifactDescriptor }
   | { kind: "McpAppDescriptor"; owner: McpViewOwner; resourceUri: `ui://${string}`; tool?: McpViewToolData }
   | {
       kind: "RichBlockSnapshot"

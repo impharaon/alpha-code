@@ -80,15 +80,12 @@ export function cleanupLegacyLayout(input: {
   }
   const retained = new Set<string>([USER_DATA_LAYOUT.engineState, USER_DATA_LAYOUT.migrations, ...preserved.map(key => USER_DATA_LAYOUT[key])])
   const legacy = Object.values(USER_DATA_LAYOUT).filter((name) => !retained.has(name))
+  // 旧版物理更新记录(UPDATER_STORE)不在这里删:更新器读出后移进当代位置、删旧文件,并由恢复控制器判定、留日志(§4.19,`#1559`)。
   const stores: string[] = []
   attempt("old stores", () =>
     stores.push(
       ...readdirSync(input.userDataPath).filter(
-        (name) =>
-          name === "default.dat" ||
-          name === "opencode.settings" ||
-          name === "opencode.updater" ||
-          /^opencode\.[A-Za-z0-9._-]+\.dat$/.test(name),
+        (name) => name === "default.dat" || name === "opencode.settings" || /^opencode\.[A-Za-z0-9._-]+\.dat$/.test(name),
       ),
     ),
   )

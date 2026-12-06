@@ -14,6 +14,7 @@ import { CopyButton } from "../CopyButton"
 import { Tooltip } from "../Tooltip"
 import {
   TimelineArtifactRows,
+  TimelineLocalDeliveries,
   TimelineMediaRow,
   TurnDiffSummaryRow,
   TurnErrorCard,
@@ -428,6 +429,7 @@ function TimelineRowView(props: { row: TimelineRow; displayNames?: TimelineDispl
   if (row.kind === "markdown") return <MarkdownRow row={row} />
   if (row.kind === "media") return <TimelineMediaRow media={row.media} />
   if (row.kind === "artifacts") return <TimelineArtifactRows row={row} />
+  if (row.kind === "localDeliveries") return <TimelineLocalDeliveries row={row} />
   if (row.kind === "cloudImage") return <CloudImageCard row={row} />
   if (row.kind === "hubInstall") return <HubInstallCard row={row} />
   if (row.kind === "turnError") return <TurnErrorCard row={row} />

@@ -1048,6 +1048,8 @@ describe("auth 订阅单点接线", () => {
       .map((file) => file.path)
       .sort()
     expect(wired).toEqual([
+      // #1934:共享账户现值自己跟登录身份(登出 / 换号清空),不挂在某个组件上。
+      "account-summary.ts",
       "automations/automation-panel.tsx",
       "codepuppy-ui/CodePuppyOnboarding.tsx",
       "codepuppy-ui/codepuppy-composer-model.tsx",

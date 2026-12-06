@@ -61,7 +61,10 @@ export type SessionStatsResult =
     }
   | { ok: false; code: "not-found"; message: string }
 export type SessionExportFormat = "markdown" | "json"
-export type SessionExportResult = { ok: true; savedTo: string } | { ok: false; code: "cancelled" | "not-found" | "io"; message?: string }
+/** `savedInWorkspace`:存进了会话工作区时它的工作区相对路径(main 判定;文件页签据此刷新)。 */
+export type SessionExportResult =
+  | { ok: true; savedTo: string; savedInWorkspace?: { relPath: string } }
+  | { ok: false; code: "cancelled" | "not-found" | "io"; message?: string }
 
 // ── runtimes ──────────────────────────────────────────────────────────────
 export type RuntimeId = "libreoffice" | "sensevoice" | "cli" | "wsl"
@@ -74,7 +77,11 @@ export type RuntimeStatus = {
   progress?: { done: number; total?: number }
   actions: RuntimeAction[]
 }
-export type RuntimeInstallResult = { ok: true } | { ok: false; code: "unsupported" | "busy" | "failed"; message?: string }
+/** `cancelled` = 用户主动取消了这一次下载,不是失败(§4.16,`#1974`)。 */
+export type RuntimeInstallResult =
+  | { ok: true }
+  | { ok: false; code: "unsupported" | "busy" | "failed"; message?: string }
+  | { ok: false; code: "cancelled" }
 export const RUNTIME_IDS: readonly RuntimeId[] = ["libreoffice", "sensevoice", "cli", "wsl"]
 
 /** 记忆的项目归属键(规则唯一住在 memory-context.ts,ext 读渲染文件用同一个函数)。 */

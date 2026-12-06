@@ -66,3 +66,14 @@ test.each(["auth", "byokKeys", "envFile", "dbBackups"] as const)("a failed %s re
   expect(existsSync(source)).toBe(false)
   expect(existsSync(paths.layoutCleanup)).toBe(true)
 })
+
+// DESIGN-v033-shell-layout-a11y §4.19(`#1559`):旧版物理更新记录交给更新器判定并留日志 —— 清理不再删它
+// (清理拿不到当前版本、也不是每次启动都跑)。同一批里别的旧存储照删,证明清理确实跑过。
+test("the legacy updater record is left for the updater while the other old stores are removed", () => {
+  writeFileSync(join(root, "opencode.updater"), JSON.stringify({ ready: { version: "0.2.9" } }))
+  writeFileSync(join(root, "opencode.settings"), "{}")
+  cleanup()
+  expect(readFileSync(join(root, "opencode.updater"), "utf8")).toBe(JSON.stringify({ ready: { version: "0.2.9" } }))
+  expect(existsSync(join(root, "opencode.settings"))).toBe(false)
+  expect(existsSync(layoutPaths(root).layoutCleanup)).toBe(true)
+})

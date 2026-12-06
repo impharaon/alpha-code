@@ -6,6 +6,7 @@ import { fileURLToPath, URL } from "node:url"
 import { chromium, type CDPSession } from "playwright-core"
 import { build, preview } from "vite"
 import { materializeTimelineBenchmarkFixture, timelineBenchmarkFixture } from "./fixture"
+import { median } from "./stats"
 import type { TimelineHistoryResult, TimelineReadyResult, TimelineStreamResult } from "./types"
 
 type RendererMemory = {
@@ -382,9 +383,4 @@ function assertHistory(result: TimelineHistoryResult) {
   if (result.rowsAfter - result.rowsBefore !== result.insertedRows)
     throw new Error(`History row mismatch: ${result.rowsBefore} -> ${result.rowsAfter}`)
   if (result.anchorOffsetDeltaPx === null) throw new Error("History anchor diagnostic is unavailable")
-}
-
-function median(values: number[]) {
-  const sorted = [...values].sort((a, b) => a - b)
-  return sorted[Math.floor(sorted.length / 2)]!
 }

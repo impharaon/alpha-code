@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
-import { mkdtempSync, mkdirSync, rmSync } from "node:fs"
-import { resolve, join } from "node:path"
+import { mkdtempSync, mkdirSync, readFileSync, rmSync } from "node:fs"
+import { createRequire } from "node:module"
+import { dirname, resolve, join } from "node:path"
 import { spawnSync } from "node:child_process"
 import { buildFenceAddon } from "../../scripts/build-fence-addon"
 import { buildPackageManagerHelper } from "../../scripts/build-package-manager-helper"
@@ -74,7 +75,11 @@ native.closePackageManagerService(service)
 await new Promise(resolve=>server.close(resolve))
 console.log(JSON.stringify({rows,frames}))
 `)
-    const result = spawnSync(Bun.which("node")!, [driver], { encoding: "utf8", timeout: 20_000 })
+    // Match process-fence-apply.test.ts: run under Electron's embedded node (production main runtime, ad-hoc signature)
+    // instead of ambient PATH node, which may carry Node.js Foundation's TeamIdentifier and reject the ad-hoc helper.
+    const electronPkg = dirname(createRequire(import.meta.url).resolve("electron/package.json"))
+    const electron = join(electronPkg, "dist", readFileSync(join(electronPkg, "path.txt"), "utf8").trim())
+    const result = spawnSync(electron, [driver], { encoding: "utf8", timeout: 20_000, env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } })
     expect(result.status, result.stderr).toBe(0)
     const record = JSON.parse(result.stdout)
     expect(record.rows.map((row: { code: number }) => row.code)).toEqual([126, 17, 0, 126, 126])

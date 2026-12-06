@@ -54,7 +54,13 @@ import { AbsolutePath } from "../../schema/src/schema"
 import { readPackageAllowSet } from "./gen-skill-paths"
 import { enabledPluginBinDirectories, managedMcpAllowedHere, managedSkillAllowedHere, managedSkillIdentity } from "./package-scope"
 import { modelFacts } from "./model-facts"
-import { documentSessionActive, publishedDocumentHost, recordDocumentPageView, registerDocumentTools } from "./document-register"
+import {
+  documentSessionActive,
+  publishedDocumentHost,
+  recordDocumentPageView,
+  registerDocumentPreview,
+  registerDocumentTools,
+} from "./document-register"
 import { CLOUD_VISION_TOOL } from "./cloud-vision"
 import { createCloudTools, subscribeCloudRuns } from "./cloud-tools"
 import { createCloudVisionHooks } from "./cloud-vision-hooks"
@@ -628,6 +634,7 @@ export const CodePuppyExt: Plugin.Plugin = {
               resources: { python: documents.python, assets: documents.assets, templates: documents.templates, documentRuntimeRoot: documents.documentRuntimeRoot, verify: documents.verify, render: documents.render, recalculate: documents.recalculate },
             }),
           )
+          await registerDocumentPreview(context, documents)
         }
       } catch (cause) {
         error(`[@codepuppy/ext] document tools not registered: ${describe(cause)}`)

@@ -67,7 +67,8 @@ def _lines(fields: list[AxisField], children: dict[Path, list[int]], layout: Lay
     nested = layout != 'tabular'
 
     def emit(prefix: Path) -> None:
-        for item in children[prefix]:
+        # No record reaches a table made again with nothing shown: only its grand total is left.
+        for item in children.get(prefix, ()):
             path = (*prefix, item)
             innermost = len(path) == len(fields)
             if innermost:

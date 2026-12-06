@@ -160,12 +160,67 @@ describe("canonical EOCD and central-directory interpretation", () => {
     await expectCode(makeOverlappingStoredZip(), "ZIP_ENTRY_OVERLAP")
   })
 
-  test("the 513th central entry stops parsing immediately", async () => {
-    const extras = Array.from(
-      { length: OOXML_LIMITS.maxEntries - 2 },
-      (_, index) => [`xl/worksheets/sheet-${index}.xml`, ""] as FixtureEntry,
+  test("a large deck is not refused for its entry count or its content types table (231-slide QA deck)", async () => {
+    // 那份 QA 样本被拒的真实原因是条目数上限 512(513 个条目)。条目数已受中央目录字节约束,
+    // 不再单独设限;几百页演示文稿的 [Content_Types].xml 每页一条覆盖项,也超过了旧的 256 KiB。
+    expect("maxEntries" in OOXML_LIMITS).toBe(false)
+    const slides = 2_100
+    const slideType = "application/vnd.openxmlformats-officedocument.presentationml.slide+xml"
+    const facts = OOXML_SUBTYPES.pptx
+    const types = [
+      `<?xml version="1.0" encoding="UTF-8"?>`,
+      `<Types xmlns="${CONTENT_TYPES_NAMESPACE}">`,
+      `<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>`,
+      `<Default Extension="xml" ContentType="application/xml"/>`,
+      `<Override PartName="/${facts.mainPart}" ContentType="${facts.mainContentType}"/>`,
+      ...Array.from({ length: slides }, (_, index) => `<Override PartName="/ppt/slides/slide${index + 1}.xml" ContentType="${slideType}"/>`),
+      `</Types>`,
+    ].join("")
+    expect(new TextEncoder().encode(types).byteLength).toBeGreaterThan(256 * 1024)
+    const result = await detectOoxmlContainer(
+      await makeZip([
+        ["[Content_Types].xml", types],
+        ["_rels/.rels", relationshipsXml(facts.mainPart)],
+        [facts.mainPart, mainPartXml("pptx")],
+        ...Array.from({ length: slides }, (_, index) => [`ppt/slides/slide${index + 1}.xml`, "<p:sld/>"] as FixtureEntry),
+      ]),
     )
-    await expectCode(await makeZip([...fixtureEntries("xlsx"), ...extras]), "ZIP_ENTRY_LIMIT")
+    expect(result.status).toBe("detected")
+    if (result.status === "detected") expect(result.entryCount).toBe(slides + 3)
+  })
+
+  test("pptx detection counts the slide parts in the central directory; other subtypes carry no count", async () => {
+    const facts = OOXML_SUBTYPES.pptx
+    const deck = await detectOoxmlContainer(
+      await makeZip([
+        ["[Content_Types].xml", contentTypesXml("pptx")],
+        ["_rels/.rels", relationshipsXml(facts.mainPart)],
+        [facts.mainPart, mainPartXml("pptx")],
+        ["ppt/slides/slide1.xml", "<p:sld/>"],
+        ["ppt/slides/slide12.xml", "<p:sld/>"],
+        ["ppt/slides/_rels/slide1.xml.rels", "<Relationships/>"],
+        ["ppt/slideLayouts/slideLayout1.xml", "<p:sldLayout/>"],
+      ]),
+    )
+    expect(deck.status === "detected" ? deck.slides : deck).toBe(2)
+    const book = await detectOoxmlContainer(await makeZip(fixtureEntries("xlsx")))
+    expect(book.status === "detected" ? "slides" in book : book).toBe(false)
+  })
+
+  test("content types overrides that differ only by case are still one part", async () => {
+    const facts = OOXML_SUBTYPES.pptx
+    const types = contentTypesXml("pptx").replace(
+      "</Types>",
+      `<Override PartName="/ppt/slides/slide1.xml" ContentType="a/b"/><Override PartName="/PPT/Slides/Slide1.XML" ContentType="a/b"/></Types>`,
+    )
+    await expectCode(
+      await makeZip([
+        ["[Content_Types].xml", types],
+        ["_rels/.rels", relationshipsXml(facts.mainPart)],
+        [facts.mainPart, mainPartXml("pptx")],
+      ]),
+      "CONTENT_TYPES_DUPLICATE_OVERRIDE",
+    )
   })
 })
 

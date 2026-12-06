@@ -9,3 +9,4 @@ export { createMediaSeekBridge, mediaKindOf, type MediaKind, type MediaSeekBridg
 export { readWorkspaceBytes, refusalText, sanitizeSvg, type BytesResult, type WorkspaceReadApi } from "./preview-io"
 export { NativeSlot, boundsOf, type NativeBounds, type NativeClaimer } from "./native-slot"
 export { requestWorkspaceFile, pendingWorkspaceFile, takeWorkspaceFile, type WorkspaceFileRequest } from "./file-request"
+export { NativeDocument, type NativeDocumentIO, type NativeDocumentOpenResult } from "./native-document"

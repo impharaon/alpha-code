@@ -17,6 +17,8 @@ from excel_mcp.errors import InvalidArgumentError
 from excel_mcp.formulas import storable_formula
 from excel_mcp.inputs import InputModel
 from excel_mcp.operations.columns import find_column
+from excel_mcp.operations.filter_criteria import stored_filter
+from excel_mcp.operations.filters import FormulaValues, hide_failing_rows, table_area
 from excel_mcp.refs import CellRange, parse_range
 from excel_mcp.text_budget import TextBudget
 from excel_mcp.workspace import sheet_names
@@ -37,15 +39,18 @@ class Saved:
     note: Comment | None
     link: Hyperlink | None
     origin: str
+    hidden: bool
+    "Whether the cell's row was hidden."
 
 @dataclass
 class _Row:
     cells: list[Saved]
     keys: list[SortValue]
 
-def sort_range(sheet: Worksheet, ref: str, keys: list[SortKey], has_header: bool, max_cells: int) -> int:
+def sort_range(sheet: Worksheet, ref: str, keys: list[SortKey], has_header: bool, max_cells: int, formula_values: FormulaValues) -> int:
     """Sort a range's rows, moving values, styles, notes and links together.
 
+    Rows a filter hides are those failing its criteria wherever the rows now are; see `_refilter`.
     Returns the number of rows sorted.
     """
     area = parse_range(ref).within(max_cells)
@@ -60,14 +65,41 @@ def sort_range(sheet: Worksheet, ref: str, keys: list[SortKey], has_header: bool
     for index in reversed(range(len(keys))):
         _sort_by_key(rows, index, descending=keys[index].order == 'descending')
     write_rows(sheet, area.min_col, first_row, [row.cells for row in rows])
+    _refilter(sheet, area, first_row, [row.cells for row in rows], formula_values)
     return len(rows)
+
+def _refilter(sheet: Worksheet, area: CellRange, first_row: int, rows: list[list[Saved]], formula_values: FormulaValues) -> None:
+    """Hide again the rows of the filters over the sorted range that fail their stored criteria.
+
+    Where a criterion cannot be read, or not applied, the rows keep the hidden mark they had."""
+    filtered = [(parse_range(sheet.auto_filter.ref), sheet.auto_filter.filterColumn)] if sheet.auto_filter.ref and sheet.auto_filter.filterColumn else []
+    filtered += [(table_area(t), t.autoFilter.filterColumn) for t in sheet.tables.values() if t.autoFilter is not None and t.autoFilter.filterColumn]
+    for range_, columns in filtered:
+        if not range_.overlaps(area):
+            continue
+        before = {row: sheet.row_dimensions[row].hidden for row in range(range_.min_row + 1, range_.max_row + 1) if row in sheet.row_dimensions}
+        try:
+            values = formula_values(range_)
+            tests = [(column.colId, stored_filter(sheet, range_, column, values)) for column in columns]
+            if any((test is None for _, test in tests)):
+                raise InvalidArgumentError('The filter has criteria this server cannot read.')
+            for row in before:
+                sheet.row_dimensions[row].hidden = False
+            hide_failing_rows(sheet, range_, tests, values)
+        except Exception:
+            for row in range(range_.min_row + 1, range_.max_row + 1):
+                if row in sheet.row_dimensions:
+                    sheet.row_dimensions[row].hidden = before.get(row, False)
+            for offset, row in enumerate(rows):
+                if range_.min_row < first_row + offset <= range_.max_row:
+                    sheet.row_dimensions[first_row + offset].hidden = row[0].hidden
 
 def _sort_by_key(rows: list[_Row], index: int, *, descending: bool) -> None:
     rows.sort(key=lambda row: row.keys[index], reverse=descending)
     rows.sort(key=lambda row: row.keys[index][0] == _BLANK)
 
 def save_cells(row: tuple[Cell | MergedCell, ...]) -> list[Saved]:
-    return [Saved(cell.value, cell.data_type, copy(cell._style), copy(cell.comment) if cell.comment else None, copy(cell.hyperlink) if cell.hyperlink else None, cell.coordinate) for cell in row]
+    return [Saved(cell.value, cell.data_type, copy(cell._style), copy(cell.comment) if cell.comment else None, copy(cell.hyperlink) if cell.hyperlink else None, cell.coordinate, bool(cell.row in cell.parent.row_dimensions and cell.parent.row_dimensions[cell.row].hidden)) for cell in row]
 
 def _snapshot(row: tuple[Cell | MergedCell, ...], key_offsets: list[int], budget: TextBudget) -> _Row:
     return _Row(save_cells(row), [_sort_value(row[offset], budget) for offset in key_offsets])

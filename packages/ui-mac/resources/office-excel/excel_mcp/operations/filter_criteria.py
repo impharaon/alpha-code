@@ -41,7 +41,7 @@ def column_filter(sheet: Worksheet, area: CellRange, item: FilterColumn, values:
     item.reject_unused(_USED[item.type] | {'column', 'type'}, f'A {item.type} filter')
     index = find_column(sheet, area, item.column, has_header=True) - area.min_col
     xml = xl.FilterColumn(colId=index)
-    numbers = [n for row in range(area.min_row + 1, area.max_row + 1) if (n := as_number(cell_value(sheet.cell(row, area.min_col + index), values))) is not None]
+    numbers = _numbers(sheet, area, index, values)
     match item.type:
         case 'values':
             xml.filters, test = values_filter(item.values)
@@ -54,6 +54,87 @@ def column_filter(sheet: Worksheet, area: CellRange, item: FilterColumn, values:
         case _:
             xml.dynamicFilter, test = average_filter(item.type, numbers)
     return (xml, index, test)
+
+def stored_filter(sheet: Worksheet, area: CellRange, column: xl.FilterColumn, values: FormulaResults) -> Test | None:
+    """The test of a criterion as the file stores it, made as `column_filter` makes it from a
+    request; None for a criterion this server cannot read, such as Excel's date periods or an
+    icon filter. A column with no criterion at all shows every row."""
+    if column.filters is not None:
+        stored = column.filters
+        if any((g.dateTimeGrouping != 'day' or g.month is None or g.day is None for g in stored.dateGroupItem)):
+            return None
+        wanted = [*stored.filter, *([''] if stored.blank else []), *(f'{g.year:04d}-{g.month:02d}-{g.day:02d}' for g in stored.dateGroupItem)]
+        return values_filter(wanted)[1] if wanted else None
+    if column.customFilters is not None:
+        conditions = [_stored_condition(f) for f in column.customFilters.customFilter]
+        if not conditions or len(conditions) > 2 or None in conditions:
+            return None
+        return compare_filter(conditions, 'and' if column.customFilters._and else 'or')[1]
+    if column.colorFilter is not None:
+        return _stored_color(sheet, column.colorFilter)
+    if column.iconFilter is None and column.dynamicFilter is None and column.top10 is None:
+        # A filter column with no criterion (Excel writes one for a hidden button) shows every row.
+        return lambda cell, value: True
+    numbers = _numbers(sheet, area, column.colId, values)
+    if column.top10 is not None:
+        top = column.top10
+        if top.val is None or top.val != int(top.val) or not 1 <= top.val <= (100 if top.percent else 1000):
+            return None
+        return top_filter(FilterColumn(column='A', type='bottom' if top.top is False else 'top', count=int(top.val), percent=bool(top.percent)), numbers)[1]
+    if column.dynamicFilter is not None and column.dynamicFilter.type in ('aboveAverage', 'belowAverage'):
+        return average_filter('above_average' if column.dynamicFilter.type == 'aboveAverage' else 'below_average', numbers)[1]
+    return None
+
+def _stored_color(sheet: Worksheet, stored: xl.ColorFilter) -> Test | None:
+    """The test of a stored cell-color filter: the fill of its differential style, as `_color_filter`
+    writes it (or as Excel does, with the color in the pattern's background). None for a font-color
+    filter or a style this server cannot read."""
+    if stored.cellColor is False or stored.dxfId is None:
+        return None
+    styles = sheet.parent._differential_styles
+    if not 0 <= stored.dxfId < len(styles.dxf):
+        return None
+    fill = styles.dxf[stored.dxfId].fill
+    if not isinstance(fill, PatternFill):
+        return None
+    color = fill.fgColor if fill.fill_type == 'solid' else fill.bgColor
+    rgb = getattr(color, 'rgb', None)
+    if not isinstance(rgb, str) or getattr(color, 'type', 'rgb') != 'rgb':
+        return None
+
+    def test(cell: Cell | MergedCell, value: object) -> bool:
+        return cell.fill.fill_type == 'solid' and cell.fill.fgColor.rgb == rgb
+    return test
+
+def _stored_condition(stored: xl.CustomFilter) -> FilterCondition | None:
+    """The request condition a stored custom filter was written from."""
+    operator, val = (stored.operator or 'equal', stored.val or '')
+    if operator == 'notEqual' and val == ' ':
+        return FilterCondition(operator='not_equals', value='')
+    if operator not in ('equal', 'notEqual'):
+        name = next((n for n, (s, _) in _COMPARISONS.items() if s == operator), None)
+        return FilterCondition(operator=name, value=val) if name else None
+    text, wild = ([], [])
+    escaped = False
+    for character in val:
+        if escaped or character not in '~*?':
+            text.append(character)
+            escaped = False
+        elif character == '~':
+            escaped = True
+        else:
+            wild.append((len(text), character))
+    stars = [p for p, _ in wild]
+    if wild and (not text or '?' in (c for _, c in wild) or len(set(stars)) < len(stars) or any((p not in (0, len(text)) for p in stars))):
+        return None
+    pattern = {(False, False): None, (False, True): '{}*', (True, False): '*{}', (True, True): '*{}*'}[0 in stars, len(text) in stars]
+    if pattern is None:
+        return FilterCondition(operator='equals' if operator == 'equal' else 'not_equals', value=''.join(text))
+    name = next((n for n, (s, p, _) in _TEXT_OPERATORS.items() if s == operator and p == pattern))
+    return FilterCondition(operator=name, value=''.join(text))
+
+def _numbers(sheet: Worksheet, area: CellRange, index: int, values: FormulaResults) -> list[float]:
+    return [n for row in range(area.min_row + 1, area.max_row + 1) if (n := as_number(cell_value(sheet.cell(row, area.min_col + index), values))) is not None]
 
 def _text(value: object) -> str:
     """The text Excel shows for a cell in the General format."""

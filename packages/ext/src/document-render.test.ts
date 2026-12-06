@@ -6,6 +6,7 @@ import {
   cpSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -18,7 +19,7 @@ import { buildOfficeRuntime } from "../../ui-mac/scripts/build-office-runtime"
 import { installDocumentPackages } from "../../ui-mac/scripts/build-document-assets"
 import { officePythonPath } from "../../ui-mac/src/shared/document-resources"
 import { unpackOfficePackage } from "../../ui-mac/test-component/office-package-fixture"
-import { createDocumentRenderer } from "./document-render"
+import { createDocumentPreviewConverter, createDocumentRenderer } from "./document-render"
 import { createDocumentInspection } from "./document-check"
 import { createDocumentTool } from "./document-tool"
 import type { DocumentHost, DocumentCaller, DeferredDocumentCheck } from "../../util/src/codepuppy-document"
@@ -96,6 +97,48 @@ function fixture() {
   }
   return { root, source, caller, input, deferred, queried: () => queried }
 }
+describe("document preview conversion", () => {
+  test("a cancellation that lands while the converted PDF is being resolved removes the job and reports cancelled", async () => {
+    const f = fixture()
+    const { pptxContainer } = await import("../../ui-mac/test-component/office-container.fixture")
+    const source = join(f.root, "deck.pptx")
+    writeFileSync(source, pptxContainer())
+    const libreoffice = join(f.input.documentRuntimeRoot, "libreoffice")
+    mkdirSync(libreoffice, { recursive: true })
+    writeFileSync(join(libreoffice, "soffice"), "")
+    const controller = new AbortController()
+    let pdf = ""
+    const convert = createDocumentPreviewConverter({
+      python: "/bundled/python3",
+      assets: f.input.assets,
+      documentRuntimeRoot: f.input.documentRuntimeRoot,
+      renderScript: join(f.root, "render_document.py"),
+      execute: async (job) => {
+        mkdirSync(join(job.jobRoot, "pdf"))
+        pdf = join(job.jobRoot, "pdf", "source.pdf")
+        writeFileSync(pdf, "%PDF-1.7\n")
+        return { stdout: JSON.stringify({ status: "converted", pdfPath: pdf, pdfSha256: "c".repeat(64) }), stderr: "", exitCode: 0 }
+      },
+    })
+    const fs = await import("node:fs/promises")
+    const resolve = fs.realpath
+    const cancelling = spyOn(fs, "realpath").mockImplementation((async (file: unknown, ...rest: unknown[]) => {
+      if (file === pdf) controller.abort()
+      return (resolve as (...args: unknown[]) => Promise<unknown>)(file, ...rest)
+    }) as never)
+    try {
+      const result = await convert(
+        { sourcePath: source, sourceSha256: createHash("sha256").update(readFileSync(source)).digest("hex"), python: "/bundled/python3", soffice: join(libreoffice, "soffice") },
+        controller.signal,
+      )
+      expect(result).toEqual({ status: "failed", code: "timeout", detail: "preview conversion cancelled" })
+      expect(readdirSync(join(f.input.documentRuntimeRoot, "jobs"))).toEqual([])
+    } finally {
+      cancelling.mockRestore()
+    }
+  })
+})
+
 describe("document render", () => {
   test("invalid business parameters do no filesystem/environment work", async () => {
     const f = fixture()
@@ -355,6 +398,72 @@ exit 0
     return path
   }
 
+  // #1964 design §4.12:高保真预览的转换走同一份 render_document.py(`purpose: "preview"`),在作业目录里产出 PDF 就返回。
+  function previewConverter(o: ReturnType<typeof office>, exit = 0) {
+    const libreoffice = join(o.input.documentRuntimeRoot, "libreoffice")
+    mkdirSync(libreoffice, { recursive: true })
+    const soffice = join(libreoffice, "soffice")
+    writeFileSync(soffice, readFileSync(join(o.root, "soffice"), "utf8").replace(/exit 0\n$/, `exit ${exit}\n`))
+    chmodSync(soffice, 0o755)
+    const convert = createDocumentPreviewConverter({
+      python,
+      assets: o.input.assets,
+      documentRuntimeRoot: o.input.documentRuntimeRoot,
+      renderScript: join(import.meta.dir, "../../ui-mac/resources/document-runtime/render_document.py"),
+    })
+    const jobs = join(o.input.documentRuntimeRoot, "jobs")
+    const listJobs = () => {
+      try {
+        return readdirSync(jobs)
+      } catch {
+        return []
+      }
+    }
+    return { convert, soffice, jobs, listJobs }
+  }
+  const sha256 = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex")
+
+  test("preview conversion: a deck becomes one PDF inside its own jobs/preview-* directory, no page rasters", async () => {
+    const o = office()
+    const source = await deck(o, "applyTemplate")
+    const p = previewConverter(o)
+    const result = await p.convert({ sourcePath: source, sourceSha256: sha256(source), python, soffice: p.soffice }, new AbortController().signal)
+    if (result.status !== "converted") throw Error(JSON.stringify(result))
+    expect(dirname(result.jobRoot)).toBe(realpathSync(p.jobs))
+    expect(result.jobRoot.split("/").at(-1)!.startsWith("preview-")).toBe(true)
+    expect(result.pdfPath.startsWith(result.jobRoot + "/")).toBe(true)
+    expect(readFileSync(result.pdfPath).subarray(0, 5).toString()).toBe("%PDF-")
+    expect(result.pdfSha256).toBe(sha256(result.pdfPath))
+    expect(readdirSync(result.jobRoot)).not.toContain("pages")
+    expect(JSON.parse(readFileSync(join(result.jobRoot, "render.json"), "utf8"))).toMatchObject({ kind: "pptx", purpose: "preview", source })
+    // 源文件只读:转换前后字节不变。
+    expect(sha256(source)).toBe(createHash("sha256").update(readFileSync(source)).digest("hex"))
+  })
+
+  test("preview conversion refuses what main must not choose: another python, a soffice outside the runtime, a changed source, a non-PPTX", async () => {
+    const o = office()
+    const source = await deck(o, "applyTemplate")
+    const p = previewConverter(o)
+    const signal = new AbortController().signal
+    const ok = { sourcePath: source, sourceSha256: sha256(source), python, soffice: p.soffice }
+    expect(await p.convert({ ...ok, python: process.execPath }, signal)).toMatchObject({ status: "failed", code: "invalid-input" })
+    expect(await p.convert({ ...ok, soffice: join(o.root, "soffice") }, signal)).toMatchObject({ status: "failed", code: "invalid-input" })
+    expect(await p.convert({ ...ok, sourceSha256: "0".repeat(64) }, signal)).toMatchObject({ status: "failed", code: "source-changed" })
+    expect(await p.convert({ sourcePath: "relative.pptx" }, signal)).toMatchObject({ status: "failed", code: "invalid-input" })
+    const report = await word(o, "basis")
+    expect(await p.convert({ ...ok, sourcePath: report, sourceSha256: sha256(report) }, signal)).toMatchObject({ status: "failed", code: "invalid-input" })
+    expect(p.listJobs()).toEqual([])
+  })
+
+  test("preview conversion failure in LibreOffice is reported and its job directory removed", async () => {
+    const o = office()
+    const source = await deck(o, "applyTemplate")
+    const p = previewConverter(o, 3)
+    const result = await p.convert({ sourcePath: source, sourceSha256: sha256(source), python, soffice: p.soffice }, new AbortController().signal)
+    expect(result).toMatchObject({ status: "failed", code: "conversion" })
+    expect(p.listJobs()).toEqual([])
+  })
+
   test("a deck from the pptx basis and applyTemplate gets the bundled template", async () => {
     const o = office()
     const result = await receipt(o, { kind: "pptx", path: await deck(o, "applyTemplate") })
@@ -403,6 +512,69 @@ exit 0
     writeFileSync(at, await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" }))
     return at
   }
+  // #1962: PowerPoint and Keynote cannot open a deck whose slides, masters, layouts or themes are not in its package; the
+  // check says what is missing before the deck is delivered. Targets resolve as OPC relationships; external ones are not parts.
+  test.each([
+    ["the slide masters", (name: string) => name.startsWith("ppt/slideMasters/"), "slide master ppt/slideMasters/"],
+    ["the slide layouts", (name: string) => name.startsWith("ppt/slideLayouts/"), "slide layout ppt/slideLayouts/"],
+    ["the themes", (name: string) => name.startsWith("ppt/theme/"), "theme ppt/theme/"],
+    ["its second slide", (name: string) => name === "ppt/slides/slide2.xml", "ppt/slides/slide2.xml"],
+  ] as const)("a deck without %s fails the structure check, naming what is missing", async (_, drop, missing) => {
+    const o = office()
+    const path = await deck(o, "applyTemplate")
+    const zip = await jszip().loadAsync(readFileSync(path))
+    for (const name of Object.keys(zip.files)) if (drop(name)) zip.remove(name)
+    writeFileSync(path, await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" }))
+    const result = await o.render(o.caller, { kind: "pptx", path })
+    expect(result).toMatchObject({ status: "failed", code: "structure" })
+    expect(result.status === "failed" ? result.detail : "").toContain(missing)
+  })
+  test("a deck written by hand without any master fails the structure check", async () => {
+    const o = office()
+    const zip = new (jszip())()
+    zip.file("[Content_Types].xml", `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/><Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/></Types>`)
+    zip.file("_rels/.rels", `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/></Relationships>`)
+    zip.file("ppt/presentation.xml", `<?xml version="1.0" encoding="UTF-8"?><p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId2"/></p:sldIdLst><p:sldSz cx="12192000" cy="6858000"/></p:presentation>`)
+    zip.file("ppt/_rels/presentation.xml.rels", `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/><Relationship Id="rId9" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com/deck" TargetMode="External"/></Relationships>`)
+    zip.file("ppt/slides/slide1.xml", `<?xml version="1.0" encoding="UTF-8"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree/></p:cSld></p:sld>`)
+    const path = join(o.root, "手写.pptx")
+    writeFileSync(path, await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" }))
+    const result = await o.render(o.caller, { kind: "pptx", path })
+    expect(result).toMatchObject({ status: "failed", code: "structure" })
+    expect(result.status === "failed" ? result.detail : "").toContain("no slide master")
+  })
+  test("a slide id whose relationship is not a slide relationship fails the structure check, even when the part exists", async () => {
+    const o = office()
+    const path = await deck(o, "applyTemplate")
+    const zip = await jszip().loadAsync(readFileSync(path))
+    const rels = await zip.file("ppt/_rels/presentation.xml.rels").async("string")
+    const master = rels.match(/<Relationship\b[^>]*Id="([^"]+)"[^>]*Type="[^"]*\/slideMaster"/) ?? rels.match(/<Relationship\b[^>]*Type="[^"]*\/slideMaster"[^>]*Id="([^"]+)"/)
+    if (!master) throw Error("fixture deck has no slide master relationship")
+    const presentation = await zip.file("ppt/presentation.xml").async("string")
+    zip.file("ppt/presentation.xml", presentation.replace(/(<p:sldId\b[^>]*r:id=")[^"]+"/, `$1${master[1]}"`))
+    writeFileSync(path, await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" }))
+    const result = await o.render(o.caller, { kind: "pptx", path })
+    expect(result).toMatchObject({ status: "failed", code: "structure" })
+    expect(result.status === "failed" ? result.detail : "").toContain("is not a slide")
+  })
+  test("malformed relationship XML is a structure failure, not a conversion failure", async () => {
+    const o = office()
+    const path = await deck(o, "applyTemplate")
+    const zip = await jszip().loadAsync(readFileSync(path))
+    zip.file("ppt/_rels/presentation.xml.rels", `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1"`)
+    writeFileSync(path, await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" }))
+    const result = await o.render(o.caller, { kind: "pptx", path })
+    expect(result).toMatchObject({ status: "failed", code: "structure" })
+  })
+  test("a deck whose slide links to a web page passes the structure check: an external target is not a part", async () => {
+    const o = office()
+    const path = await deck(o, "applyTemplate")
+    const zip = await jszip().loadAsync(readFileSync(path))
+    const rels = "ppt/slides/_rels/slide1.xml.rels"
+    zip.file(rels, (await zip.file(rels).async("string")).replace("</Relationships>", `<Relationship Id="rId99" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="https://example.com/layout.xml" TargetMode="External"/></Relationships>`))
+    writeFileSync(path, await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" }))
+    expect((await o.render(o.caller, { kind: "pptx", path })).status).toBe("rendered")
+  })
   const ATTACHMENT = ".codepuppy/attachments/0a6d2b8e-6f0e-4a52-9a0c-5c7d8c1f2e3a/公司模板.pptx"
   const digest = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex")
 

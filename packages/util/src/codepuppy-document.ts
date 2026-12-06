@@ -79,7 +79,7 @@ export type RenderReceipt = DocumentArtifactRecord & { id: string; revision: 0 |
 export type RenderResult =
   | { status: "rendered"; receipt: RenderReceipt }
   | { status: "pending"; checkId: string; artifact: DocumentArtifactRecord; runtime: DocumentRuntimeState }
-  | { status: "failed"; code: "invalid-input" | "source-missing" | "runtime" | "conversion" | "raster" | "disk" | "source-changed" | "timeout"; detail: string; artifact?: DocumentArtifactRecord }
+  | { status: "failed"; code: "invalid-input" | "source-missing" | "runtime" | "conversion" | "raster" | "disk" | "source-changed" | "timeout" | "structure"; detail: string; artifact?: DocumentArtifactRecord }
 export type DocumentToolMetadata = { codepuppyDocument: { schemaVersion: 1; artifact: DocumentArtifactRecord } }
 export type FormulaError = { sheet: string; cell: string; formula: string; error: string }
 export type DocumentIssue = { page: number; detail: string }
@@ -175,10 +175,28 @@ export function isDocumentEnvironment(value: unknown): value is DocumentEnvironm
 export function isRenderResult(value: unknown): value is RenderResult {
   if (!documentRecord(value)) return false
   if (value.status === "pending") return text(value.checkId) && isDocumentArtifactRecord(value.artifact) && isDocumentRuntimeState(value.runtime)
-  if (value.status === "failed") return ["invalid-input", "source-missing", "runtime", "conversion", "raster", "disk", "source-changed", "timeout"].includes(String(value.code)) && typeof value.detail === "string" && (value.artifact === undefined || isDocumentArtifactRecord(value.artifact))
+  if (value.status === "failed") return ["invalid-input", "source-missing", "runtime", "conversion", "raster", "disk", "source-changed", "timeout", "structure"].includes(String(value.code)) && typeof value.detail === "string" && (value.artifact === undefined || isDocumentArtifactRecord(value.artifact))
   if (value.status !== "rendered" || !isDocumentArtifactRecord(value.receipt)) return false
   const receipt = value.receipt as DocumentArtifactRecord & Record<string, unknown>
   return text(receipt.id) && (receipt.revision === 0 || receipt.revision === 1) && ["libreoffice-pdfium", "pdfium", "chromium"].includes(String(receipt.renderer)) && typeof receipt.rendererVersion === "string" && Array.isArray(receipt.pages) && receipt.pages.length > 0 && receipt.pageCount === receipt.pages.length && receipt.pages.every((page, index) => documentRecord(page) && page.number === index + 1 && absolute(page.path) && documentDigest(page.sha256) && count(page.width) && page.width > 0 && count(page.height) && page.height > 0) && Array.isArray(receipt.diagnostics) && receipt.diagnostics.every((item) => typeof item === "string") && (receipt.template === null || isRenderTemplateSource(receipt.template))
+}
+/**
+ * #1964 design §4.12 —— 高保真预览转换:main 经插件 RPC 请 ext 在围栏内把一份 PPTX 转成 PDF。
+ * 不走会话 Location 的执行环境;作业目录建在 `documentRuntimeRoot/jobs/preview-<uuid>`,用完由 main 删除。
+ */
+export const DOCUMENT_PREVIEW_RPC = { id: "codepuppy.document-preview", methods: { convertPdf: "convertPdf" } } as const
+export const DOCUMENT_PREVIEW_JOB_PREFIX = "preview-"
+export type ConvertPdfInput = { sourcePath: string; sourceSha256: string; python: string; soffice: string }
+export type ConvertPdfResult =
+  | { status: "converted"; jobRoot: string; pdfPath: string; pdfSha256: string }
+  | { status: "failed"; code: "invalid-input" | "source-changed" | "conversion" | "disk" | "structure" | "timeout"; detail: string }
+export function isConvertPdfInput(value: unknown): value is ConvertPdfInput {
+  return documentRecord(value) && absolute(value.sourcePath) && documentDigest(value.sourceSha256) && absolute(value.python) && absolute(value.soffice)
+}
+export function isConvertPdfResult(value: unknown): value is ConvertPdfResult {
+  if (!documentRecord(value)) return false
+  if (value.status === "converted") return absolute(value.jobRoot) && absolute(value.pdfPath) && documentDigest(value.pdfSha256)
+  return value.status === "failed" && ["invalid-input", "source-changed", "conversion", "disk", "structure", "timeout"].includes(String(value.code)) && typeof value.detail === "string"
 }
 export function isDocumentCaller(value: unknown): value is DocumentCaller & Record<string, unknown> {
   return documentRecord(value) && text(value.sessionID) && documentRecord(value.location) && absolute(value.location.directory) && (value.location.workspaceID === undefined || text(value.location.workspaceID))

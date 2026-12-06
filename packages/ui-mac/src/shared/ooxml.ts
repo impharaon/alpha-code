@@ -7,10 +7,10 @@ import type { Entry } from "@zip.js/zip.js"
 
 export const OOXML_LIMITS = {
   maxCompressedBytes: 20 * 1024 * 1024,
-  maxEntries: 512,
   maxEntryUncompressedBytes: 64 * 1024 * 1024,
   maxUncompressedBytes: 256 * 1024 * 1024,
-  maxContentTypesBytes: 256 * 1024,
+  // #1964:几百页的演示文稿每页一条覆盖项;总量仍受压缩/解压/比率/时间上限约束。
+  maxContentTypesBytes: 2 * 1024 * 1024,
   maxRelationshipsBytes: 256 * 1024,
   maxEntryNameBytes: 1024,
   maxCompressionRatio: 200,
@@ -73,7 +73,6 @@ export type OoxmlErrorCode =
   | "ZIP_CENTRAL_COUNT"
   | "ZIP_CENTRAL_NOT_CONSUMED"
   | "ZIP_EMPTY"
-  | "ZIP_ENTRY_LIMIT"
   | "ZIP_ENTRY_NAME_LENGTH"
   | "ZIP_ENTRY_NAME_ENCODING"
   | "ZIP_ENTRY_PATH"
@@ -138,6 +137,8 @@ export type OoxmlDetection =
       mime: (typeof OOXML_SUBTYPES)[OoxmlSubtype]["mime"]
       entryCount: number
       uncompressedBytes: number
+      /** 仅 pptx:中央目录里 `ppt/slides/slideN.xml` 的个数。 */
+      slides?: number
       /**
        * REQ-123 (#1174):bytes of allowlisted content parts, present iff the caller passed
        * `retainContentParts: true`. Only this "detected" variant carries the field — the
@@ -473,6 +474,8 @@ export async function detectOoxmlContainer(
       mime: facts.mime,
       entryCount: preflight.entries.length,
       uncompressedBytes: total,
+      // #1964:演示文稿的幻灯片数取自中央目录(高保真预览的「超大」界线用它),不解析内容。
+      ...(subtype === "pptx" ? { slides: preflight.entries.filter((entry) => PPTX_SLIDE_PART.test(entry.filename)).length } : {}),
     } as const
     if (options.retainContentParts !== true) return detected
     const parts = new Map<string, Uint8Array>()
@@ -534,8 +537,6 @@ function preflightZip(bytes: Uint8Array, deadline: number): PreflightResult {
   let offset = centralOffset
   const centralEnd = centralOffset + centralSize
   while (offset < centralEnd) {
-    if (entries.length === OOXML_LIMITS.maxEntries)
-      return { ok: false, detection: rejected("ZIP_ENTRY_LIMIT", String(OOXML_LIMITS.maxEntries)) }
     if (offset + 46 > centralEnd || view.getUint32(offset, true) !== CENTRAL_FILE_HEADER_SIGNATURE)
       return { ok: false, detection: rejected("ZIP_CENTRAL_SIGNATURE") }
     const nameLength = view.getUint16(offset + 28, true)
@@ -731,6 +732,7 @@ function parseContentTypeOverrides(bytes: Uint8Array):
     return { ok: false, detection: rejected("CONTENT_TYPES_INVALID_XML") }
   const tag = /<\s*(Default|Override)\b([^<>]*)\/\s*>/g
   const values: Array<{ partName: string; contentType: string }> = []
+  const seen = new Set<string>()
   let offset = 0
   for (const match of root.body.matchAll(tag)) {
     if (root.body.slice(offset, match.index).trim().length > 0)
@@ -743,8 +745,9 @@ function parseContentTypeOverrides(bytes: Uint8Array):
       return { ok: false, detection: rejected("CONTENT_TYPES_INVALID_XML") }
     const partName = attributes.get("PartName")!
     if (!safePartName(partName)) return { ok: false, detection: rejected("CONTENT_TYPES_UNSAFE_PART") }
-    if (values.some((value) => value.partName.toLowerCase() === partName.toLowerCase()))
-      return { ok: false, detection: rejected("CONTENT_TYPES_DUPLICATE_OVERRIDE") }
+    const key = partName.toLowerCase()
+    if (seen.has(key)) return { ok: false, detection: rejected("CONTENT_TYPES_DUPLICATE_OVERRIDE") }
+    seen.add(key)
     values.push({ partName, contentType: attributes.get("ContentType")! })
   }
   if (root.body.slice(offset).trim().length > 0)
@@ -890,6 +893,9 @@ function notOoxml(code: OoxmlErrorCode, detail?: string): Exclude<OoxmlDetection
 function now(): number {
   return performance.now()
 }
+
+/** 中央目录里的一张幻灯片(#1964:超大演示文稿的界线只数它,不解析内容)。 */
+const PPTX_SLIDE_PART = /^ppt\/slides\/slide[0-9]+\.xml$/
 
 /** Container identity for the fixed renderer, independent of preview byte/page budgets. */
 export async function documentContainerKind(bytes: Uint8Array) {

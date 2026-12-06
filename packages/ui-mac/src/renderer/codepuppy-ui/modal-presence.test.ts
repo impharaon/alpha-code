@@ -93,7 +93,7 @@ describe("#1173 producers and the single consumer are wired", () => {
     expect(placementStore).toContain("subscribeModalPresence(setModal)")
     expect(placementStore).toContain("placeNativeView(composePlacement(desktopMode(), modal(), claim()))")
     // 右栏叠放只认领位置,不再自己按模态显隐(单一写者)。
-    expect(overlayView).toContain("props.overlayIO.claim(previewId, boundsOf())")
+    expect(overlayView).toContain("props.overlayIO.claim(previewId, bounds)")
     expect(overlayView).not.toContain("subscribeModalPresence")
     expect(overlayIo).toContain('claimNativeView("railPreview", previewId, bounds)')
   })

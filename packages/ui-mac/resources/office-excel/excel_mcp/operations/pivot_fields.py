@@ -170,7 +170,11 @@ def _date_fields(setup: FieldSetup, index: int, column: Column, option: PivotFie
     setup.axis[index] = list(reversed(levels))
 
 def _with_options(axis: AxisField, option: PivotField) -> AxisField:
-    visible = _visible(axis, option.show_items) if option.show_items else None
+    keys = option._show_keys
+    if keys is not None:
+        visible = frozenset((position for position, label in enumerate(axis.labels) if sort_key(label) in keys))
+    else:
+        visible = _visible(axis, option.show_items) if option.show_items else None
     field = replace(axis, descending=option.sort == 'descending', sort_by=option.sort_by, visible=visible)
     return _reversed(field) if field.descending and field.sort_by is None else field
 

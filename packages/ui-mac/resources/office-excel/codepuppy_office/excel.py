@@ -17,7 +17,7 @@ from excel_mcp.calc.engine import Engine
 from excel_mcp.calc.values import ExcelError, UncalculableError
 from excel_mcp.config import Limits
 from excel_mcp.inputs import InputModel
-from excel_mcp.operations import pivot_rebuild, pivot_source, sorting, replace, slicer_manage, sparklines, pivot_index
+from excel_mcp.operations import pivot_rebuild, pivot_source, sorting, replace, slicer_manage, slicer_pivot, sparklines, pivot_index
 from excel_mcp.paths import PathPolicy
 from excel_mcp.refs import parse_range
 from excel_mcp.values import to_json
@@ -78,26 +78,39 @@ def begin_edit(workbook, path, original):
 
 def prepare_save(workbook):
     state = workbook._codepuppy_edit
+    results = lambda owner,area:formula_values(None,None,owner,area)
+    # One cache object per cache id, so the PivotTables and slicers of a cache change together.
+    slicer_pivot.share_caches(workbook)
+    groups = {}
+    def failed(sheet,pivot,error):
+        state['diagnostics'].append({'kind':'pivot-not-rebuilt','sheet':sheet.title,'pivot':pivot.name,'source':str(getattr(pivot.cache.cacheSource, 'worksheetSource', '')),'detail':str(error)})
     for sheet in workbook.worksheets:
         for pivot in list(sheet._pivots):
             old = state['pivots'].get((sheet.title,pivot.name))
             if old is None: continue  # A newly created pivot already consumed this edit's values.
-            source = str(getattr(pivot.cache.cacheSource, 'worksheetSource', ''))
-            try:
-                current = source_snapshot(workbook,pivot)
-                if not isinstance(old,Exception) and current == old: continue
-                if not pivot_rebuild.can_rebuild(pivot): raise ValueError('pivot was created or refreshed by Excel; retained without rebuilding')
-                owner, reference = pivot_source_range(workbook,pivot)
-                pivot_source.read_source(owner,reference,None,lambda owner,area:formula_values(None,None,owner,area))
-                # Rebuild mutates the sheet in place. Preserve its prior object/cells on any failure.
-                pivots = list(sheet._pivots)
-                cells = {key:copy(value) for key,value in sheet._cells.items()}
-                try: pivot_rebuild.rebuild(workbook,sheet,pivot,lambda request:request,Limits(),lambda owner,area:formula_values(None,None,owner,area))
-                except Exception:
-                    sheet._pivots[:] = pivots;sheet._cells.clear();sheet._cells.update(cells)
-                    raise
-            except Exception as error:
-                state['diagnostics'].append({'kind':'pivot-not-rebuilt','sheet':sheet.title,'pivot':pivot.name,'source':source,'detail':str(error)})
+            try: current = source_snapshot(workbook,pivot)
+            except Exception as error: failed(sheet,pivot,error);continue
+            if not isinstance(old,Exception) and current == old: continue
+            groups.setdefault(pivot.cacheId,[]).append(slicer_pivot.Connected(sheet,pivot))
+    for cache_id,changed in groups.items():
+        # Every PivotTable on the cache is made again, not only those whose source changed: they share one cache.
+        group = slicer_pivot.cache_members(workbook,cache_id) or changed
+        connected = list(group)
+        if not all(pivot_rebuild.can_rebuild(c.pivot) for c in group):
+            group[0].pivot.cache.refreshOnLoad = True
+            for c in connected: failed(c.sheet,c.pivot,'pivot was created or refreshed by Excel; Excel refreshes it when the file is opened')
+            continue
+        # Rebuild mutates the sheets in place. Preserve every prior object/cell of the group on any failure.
+        kept = {c.sheet:(list(c.sheet._pivots),{key:copy(value) for key,value in c.sheet._cells.items()}) for c in group}
+        try:
+            owner, reference = pivot_source_range(workbook,group[0].pivot)
+            pivot_source.read_source(owner,reference,None,results)
+            gone = slicer_pivot.rebuild_cache_group(workbook,group,lambda request:request,Limits(),results)
+        except Exception as error:
+            for sheet,(pivots,cells) in kept.items(): sheet._pivots[:] = pivots;sheet._cells.clear();sheet._cells.update(cells)
+            for c in connected: failed(c.sheet,c.pivot,error)
+            continue
+        state['diagnostics'] += [{'kind':'slicer-item-removed','field':field,'value':value} for field,value in gone]
 
 
 def finish_edit(workbook, path, content):
@@ -231,7 +244,8 @@ def apply_edit(input_json):
     except ValidationError as error: raise ValueError('invalid-input: '+str(error)) from error
     with workspace().edit(request.path) as workbook:
         if request.action=='sort':
-            changed=sorting.sort_range(get_sheet(workbook,request.sheet),request.range,request.sortBy,request.hasHeader,None)
+            sheet=get_sheet(workbook,request.sheet)
+            changed=sorting.sort_range(sheet,request.range,request.sortBy,request.hasHeader,None,lambda area:formula_values(None,None,sheet,area))
         else:
             changed=replace.replace_cells([get_sheet(workbook,request.sheet)] if request.sheet else workbook.worksheets,request.query,request.replacement,exact=request.exact,case_sensitive=request.caseSensitive,in_formulas=request.inFormulas,limits=Limits()).replaced
     return {**workbook._codepuppy_edit['result'],'changed':changed}

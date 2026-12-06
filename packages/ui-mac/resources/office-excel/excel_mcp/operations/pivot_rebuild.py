@@ -19,7 +19,7 @@ from excel_mcp.operations.cells import clear_range
 from excel_mcp.operations.pivot import PivotRequest, create_pivot
 from excel_mcp.operations.pivot_cache import REFRESHED_BY, cache_value
 from excel_mcp.operations.pivot_definition import PREVIOUS_ITEM, SHOW_AS_EXTENSION, SHOW_VALUES_AS, VALUES_FIELD
-from excel_mcp.operations.pivot_fields import item_text
+from excel_mcp.operations.pivot_fields import item_text, sort_key
 from excel_mcp.operations.pivot_index import pivot_area, sheet_pivots
 from excel_mcp.operations.pivot_options import CalculatedField, DatePeriod, NumberGroup, PivotField, PivotValue, ShowAs
 from excel_mcp.operations.pivot_source import Results, Value
@@ -108,7 +108,10 @@ def _field_option(names: _Names, cache: CacheDefinition, pivot: TableDefinition,
     scope = field.autoSortScope
     grouped = group is not None
     shown = [position] if group is None or not derived else _derived_positions(cache, position)
-    return PivotField(field=names.name(position), show_items=[item_text(labels[item.x]) for item in items if not item.h] if hidden and (not derived) else [], sort='descending' if any((_descending(pivot.pivotFields[p], grouped) for p in shown)) else 'ascending', sort_by=_sort_by(pivot, scope) if scope else None, group_dates=list(reversed(derived)), group_numbers=_number_group(ranges) if ranges and ranges.groupBy == 'range' else None)
+    option = PivotField(field=names.name(position), show_items=[item_text(labels[item.x]) for item in items if not item.h] if hidden and (not derived) else [], sort='descending' if any((_descending(pivot.pivotFields[p], grouped) for p in shown)) else 'ascending', sort_by=_sort_by(pivot, scope) if scope else None, group_dates=list(reversed(derived)), group_numbers=_number_group(ranges) if ranges and ranges.groupBy == 'range' else None)
+    if hidden and (not derived):
+        option._show_keys = frozenset((sort_key(labels[item.x]) for item in items if not item.h))
+    return option
 
 def _shown_groups(cache: CacheDefinition, pivot: TableDefinition) -> dict[str, list[str]]:
     """The items still shown of date groups, and of the dates they group, where some are hidden."""

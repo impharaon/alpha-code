@@ -19,6 +19,7 @@ function fixture() {
   const caller = { location: { directory: root }, sessionID: "ses_document" } as DocumentCaller
   const captures: { x: number; y: number; width: number; height: number }[] = []
   const scripts: string[] = []
+  const order: string[] = []
   const events = new Map<string, (event: { preventDefault(): void }) => void>()
   let handler!: (request: Request) => Promise<Response>
   let network!: (details: { url: string }, callback: (value: { cancel: boolean }) => void) => void
@@ -70,14 +71,20 @@ function fixture() {
           },
           executeJavaScript: async (script: string) => {
             scripts.push(script)
+            if (script.includes("document.fonts.ready")) order.push("measure")
             if (script.includes("document.fonts.ready"))
               return { width: 2, height: 8, canvasWidth: 8, canvasHeight: 4, imageErrors: 1 }
             const match = script.match(/scrollTo\(0, (\d+)\)/)
             return match ? Math.min(Number(match[1]), 5) : undefined
           },
+          insertCSS: async (css: string) => {
+            order.push(`css ${css}`)
+            return "key"
+          },
           capturePage: async (rect: (typeof captures)[number]) => {
             if (fail) throw Error("actual capture failure")
             captures.push(rect)
+            order.push("capture")
             const fixtures = join(import.meta.dir, "fixtures/document-runtime")
             const png = readFileSync(join(fixtures, `canvas-${rect.width}-${rect.height}.png`))
             return { toPNG: () => png, getSize: () => ({ width: rect.width, height: rect.height }) }
@@ -93,6 +100,7 @@ function fixture() {
     digest,
     captures,
     scripts,
+    order,
     facade,
     events,
     network: () => network,
@@ -145,6 +153,27 @@ describe("document Chromium", () => {
     expect(prevented).toBe(true)
     expect(f.destroyed()).toBe(true)
   })
+  test("hides scrollbars once, before the page is measured, so pagination uses the scrollbar-free height and no self-check page shows one", async () => {
+    const f = fixture()
+    const result = await renderDocumentChromium(
+      {
+        caller: f.caller,
+        checkId: "check",
+        revision: 0,
+        request: { kind: "html", path: f.path, viewport: { width: 2, height: 3 } },
+        sourceSha256: f.digest,
+      },
+      f.facade,
+    )
+    expect(result.status).toBe("rendered")
+    expect(f.order).toEqual([
+      "css html{scrollbar-width:none}::-webkit-scrollbar{display:none}",
+      "measure",
+      "capture",
+      "capture",
+      "capture",
+    ])
+  })
   test("exports the complete source canvas as a real PNG and records both actual files", async () => {
     const f = fixture()
     const outputPath = join(f.root, "poster.png")
@@ -161,6 +190,8 @@ describe("document Chromium", () => {
     expect(result.status).toBe("rendered")
     if (result.status !== "rendered") throw Error(JSON.stringify(result))
     expect(f.captures).toEqual([{ x: 0, y: 0, width: 8, height: 4 }])
+    // 设计稿按声明的画布截一张,滚动条样式不碰。
+    expect(f.order).toEqual(["measure", "capture"])
     expect(result.receipt.sourcePath).toBe(f.path)
     expect(result.receipt.artifactPath).toBe(outputPath)
     expect(createHash("sha256").update(readFileSync(outputPath)).digest("hex")).toBe(result.receipt.artifactSha256)

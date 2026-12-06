@@ -80,3 +80,34 @@ export function officeSubtypeFromSearch(search: string): OfficePreviewSubtype | 
   const raw = new URLSearchParams(search).get("kind")
   return isOfficePreviewSubtype(raw) ? raw : null
 }
+
+// ---- #1964 design §4.12:PPTX 双引擎 —— 原生先显示,LibreOffice 就绪时转 PDF 并按内容哈希缓存 ----
+
+/** 预览的源:工作区文件,或按三元身份复核过的运行产物。 */
+export type OfficePreviewTarget =
+  | { kind: "workspace"; directory: string; relPath: string }
+  | { kind: "artifact"; directory: string; runId: string; artifactId: string }
+
+/**
+ * main 的零成本计划:LibreOffice 未就绪(含「已下载未解压」)或超大演示文稿走原生;其余走 PDF,`cached` 取自缓存查询。
+ * `invalid`:目标读不到或不是 PPTX —— 计划只对过了结构闸的 PPTX 调用,这一支只防坏输入。
+ */
+export type PptxPreviewPlan =
+  | { engine: "native"; reason: "runtime-not-ready" | "huge-deck" | "invalid" }
+  | { engine: "pdf"; cached: boolean; slides: number }
+
+export type HighFidelityOpenResult =
+  /** kind "pdf" 的暂存视图:已就绪、隐藏,等 renderer 认领(认领即在 main 一步换下原来的原生预览)。 */
+  | { ok: true; previewId: string }
+  | { ok: false; code: "conversion-failed" | "source-changed" | "runtime-not-ready" | "invalid"; detail?: string }
+
+/** owner 2026-12-06 原话所给的界线:「huge decks (e.g. 200+ pages)」。 */
+export const HUGE_DECK_SLIDES = 200
+
+export function isOfficePreviewTarget(value: unknown): value is OfficePreviewTarget {
+  if (!value || typeof value !== "object") return false
+  const target = value as Record<string, unknown>
+  const text = (field: unknown) => typeof field === "string" && field.length > 0
+  if (target.kind === "workspace") return text(target.directory) && text(target.relPath)
+  return target.kind === "artifact" && text(target.directory) && text(target.runId) && text(target.artifactId)
+}

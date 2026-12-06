@@ -43,7 +43,7 @@ const LAYER_LAYOUT = {
   customProviders: "state/custom-providers.json", egress: "state/egress", egressSites: "state/egress/sites.json",
   egressPasses: "state/egress/passes.jsonl", ecosystemImport: "state/ecosystem-import.json", ui: "state/ui",
   app: "state/app.json", backups: "state/backups", migrations: "state/migrations",
-  cache: "cache", catalog: "cache/catalog", remoteCatalog: "cache/catalog/remote-catalog.json", catalogChannels: "cache/catalog/catalog-channel-state.json", models: "cache/models",
+  cache: "cache", officePreview: "cache/office-preview", catalog: "cache/catalog", remoteCatalog: "cache/catalog/remote-catalog.json", catalogChannels: "cache/catalog/catalog-channel-state.json", models: "cache/models",
   liveModels: "cache/models/codepuppy-live-models.json", byokCatalog: "cache/models/codepuppy-byok-catalog.json", appliedCatalog: "cache/models/codepuppy-applied-catalog.json",
   engineConfig: "state/engine/user-last-good.jsonc", engineModels: "state/engine/models.json", engineGlobal: "state/engine/engine-global", governanceMaterialized: "state/engine/governance-materialized.json", layoutCleanup: "state/layout-cleanup-v1.json",
   discoveredEndpoints: "cache/endpoints-discovered.json", shellEnv: "cache/shell-env.json",

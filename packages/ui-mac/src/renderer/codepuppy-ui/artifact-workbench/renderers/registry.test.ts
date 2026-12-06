@@ -128,7 +128,7 @@ describe("OOXML 结构闸(REQ-093 #281)", () => {
     const input = { name: "book.xlsx", claimedMime: OOXML_SUBTYPES.xlsx.mime }
     expect(routeArtifact(input).externalOpen).toBe("blocked")
     expect(routeArtifact({ ...input, ooxml: { status: "not-ooxml", code: "CONTENT_TYPES_MISSING", reason: "CONTENT_TYPES_MISSING" } }).externalOpen).toBe("blocked")
-    expect(routeArtifact({ ...input, ooxml: { status: "rejected", code: "ZIP_ENTRY_LIMIT", reason: "ZIP_ENTRY_LIMIT" } }).externalOpen).toBe("blocked")
+    expect(routeArtifact({ ...input, ooxml: { status: "rejected", code: "ZIP_DECLARED_RATIO_LIMIT", reason: "ZIP_DECLARED_RATIO_LIMIT" } }).externalOpen).toBe("blocked")
     expect(routeArtifact({ name: "archive.zip", detectedMime: "application/zip" }).externalOpen).toBe("allowed")
     expect(routeArtifact({ name: "archive.bin" }).externalOpen).toBe("allowed")
   })

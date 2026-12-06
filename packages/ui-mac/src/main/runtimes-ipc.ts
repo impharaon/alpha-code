@@ -56,11 +56,12 @@ export function createRuntimes(deps: {
     }
   }
 
-  function libreoffice(): RuntimeStatus {
+  /** 就绪判据的唯一实现;就绪时同时交出 soffice 与钉版(#1964 高保真预览用它定缓存名,钉版 id 含 `/`)。 */
+  function inspectLibreoffice(): { status: RuntimeStatus; ready?: { executable: string; pinSha256: string } } {
     const pin = pinOf("libreoffice")
-    if (!pin || !deps.launcherPlatform) return { id: "libreoffice", state: "unsupported", detail: "这个平台没有发布文档转换组件", actions: [] }
+    if (!pin || !deps.launcherPlatform) return { status: { id: "libreoffice", state: "unsupported", detail: "这个平台没有发布文档转换组件", actions: [] } }
     const destination = join(documentRuntimeLocations(deps.userData).programs, deps.launcherPlatform)
-    let installed: { pinId?: string; pinSha256?: string; version?: string; verified: boolean } | undefined
+    let installed: { pinId?: string; pinSha256?: string; version?: string; verified: boolean; executable?: string } | undefined
     let versions: string[] = []
     try {
       versions = fs.readdirSync(destination)
@@ -75,17 +76,23 @@ export function createRuntimes(deps: {
         continue
       }
       const current = marker.pinId === pin.id && marker.pinSha256 === pin.sha256
-      const verified = current && fs.existsSync(documentRuntimeExecutable(join(destination, version), deps.launcherPlatform))
-      if (verified) installed = { ...marker, version, verified }
+      const executable = documentRuntimeExecutable(join(destination, version), deps.launcherPlatform)
+      const verified = current && fs.existsSync(executable)
+      if (verified) installed = { ...marker, version, verified, executable }
       else installed ??= { ...marker, version, verified: false }
     }
     const base = progressOrFailure("libreoffice")
-    if (base) return { ...base, version: pin.version }
-    if (installed?.verified) return { id: "libreoffice", state: "ready", version: pin.version, actions: [] }
-    if (cached(pin)) return { id: "libreoffice", state: "missing", version: pin.version, detail: "已下载,首次生成文档时解压并核验", actions: [] }
-    if (installed) return { id: "libreoffice", state: "missing", version: installed.version, detail: `可更新到 ${pin.version}`, actions: ["update"] }
-    return { id: "libreoffice", state: "missing", version: pin.version, actions: ["install"] }
+    if (base) return { status: { ...base, version: pin.version } }
+    if (installed?.verified && installed.executable)
+      return {
+        status: { id: "libreoffice", state: "ready", version: pin.version, actions: [] },
+        ready: { executable: installed.executable, pinSha256: pin.sha256 },
+      }
+    if (cached(pin)) return { status: { id: "libreoffice", state: "missing", version: pin.version, detail: "已下载,首次生成文档时解压并核验", actions: [] } }
+    if (installed) return { status: { id: "libreoffice", state: "missing", version: installed.version, detail: `可更新到 ${pin.version}`, actions: ["update"] } }
+    return { status: { id: "libreoffice", state: "missing", version: pin.version, actions: ["install"] } }
   }
+  const libreoffice = (): RuntimeStatus => inspectLibreoffice().status
 
   function sensevoice(): RuntimeStatus {
     const pin = pinOf("sensevoice")
@@ -114,6 +121,10 @@ export function createRuntimes(deps: {
   }
 
   return {
+    /** #1964 design §4.12:与 `status()` 里 libreoffice 的 `ready` 同一判据;不就绪返回 undefined,不触发下载或解压。 */
+    libreofficeReady(): { executable: string; pinSha256: string } | undefined {
+      return inspectLibreoffice().ready
+    },
     status(): RuntimeStatus[] {
       return [
         libreoffice(),
@@ -199,4 +210,5 @@ export function registerRuntimesIpc(input: { isAppRenderer: (id: number) => bool
       ? runtimes.installOrUpdate(id)
       : ({ ok: false, code: "unsupported" } as const),
   )
+  return runtimes
 }

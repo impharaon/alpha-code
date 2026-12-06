@@ -1,6 +1,6 @@
 import { readExecutionFile } from "./execution"
 import { createHash, randomUUID } from "node:crypto"
-import { mkdir, realpath, writeFile } from "node:fs/promises"
+import { mkdir, realpath, rm, writeFile } from "node:fs/promises"
 import { isAbsolute, join, relative, sep } from "node:path"
 import { homedir } from "node:os"
 import {
@@ -11,8 +11,11 @@ import {
 } from "../../ui-mac/src/shared/document-check-records"
 import { SessionMessage } from "@opencode/schema/session-message"
 import {
+  DOCUMENT_PREVIEW_JOB_PREFIX,
   DOCUMENT_WORK_DIR,
   documentRecord,
+  isConvertPdfInput,
+  type ConvertPdfResult,
   isExcelRecalculateResult,
   isRenderRequest,
   type DocumentCaller,
@@ -381,7 +384,7 @@ export function createDocumentRenderer(input: {
         if (!documentRecord(result)) throw Error("invalid fixed renderer output")
         if (result.status === "failed")
           return failed(
-            ["invalid-input", "source-changed", "conversion", "raster", "disk"].includes(String(result.code))
+            ["invalid-input", "source-changed", "conversion", "raster", "disk", "structure"].includes(String(result.code))
               ? (result.code as "conversion")
               : "raster",
             String(result.detail),
@@ -477,6 +480,113 @@ export function createDocumentRenderer(input: {
     } finally {
       clearTimeout(timer)
       clearTimeout(deadline)
+    }
+  }
+}
+
+const insideOf = (root: string, path: string) => {
+  const inside = relative(root, path)
+  return !(isAbsolute(inside) || inside === "" || inside === ".." || inside.startsWith(`..${sep}`))
+}
+
+/**
+ * #1964 design §4.12 —— 高保真预览的转换(插件 RPC `codepuppy.document-preview/convertPdf`)。
+ *
+ * 预览没有调用方会话,所以不走 `host.environment(caller)`:作业目录建在 `documentRuntimeRoot/jobs/preview-<uuid>`,
+ * 与渲染的 LibreOffice profile 根同一个父目录;执行仍是围栏内的 `runDocumentPython` 的 `render` 操作,
+ * `render.json.purpose = "preview"` 让 render_document.py 在 PDF 出来后就返回。源文件只读(脚本先核对摘要再复制快照)。
+ * 入参来自 main,但这里不当真:python 必须是随包的那一个,soffice 必须落在文档运行时的 LibreOffice 目录里。
+ * 失败时自己删掉作业目录;成功时作业目录交给 main 校验、复制进缓存后删除。超时沿用渲染的现值。
+ */
+export function createDocumentPreviewConverter(input: {
+  python: string
+  assets: string
+  documentRuntimeRoot: string
+  renderScript: string
+  execute?: typeof runDocumentPython
+}) {
+  const run = input.execute ?? runDocumentPython
+  return async (request: unknown, signal: AbortSignal): Promise<ConvertPdfResult> => {
+    const failed = (code: Extract<ConvertPdfResult, { status: "failed" }>["code"], detail: string): ConvertPdfResult => ({
+      status: "failed",
+      code,
+      detail,
+    })
+    if (!isConvertPdfInput(request)) return failed("invalid-input", "invalid preview conversion parameters")
+    if (request.python !== input.python) return failed("invalid-input", "python is not the bundled interpreter")
+    let soffice: string
+    try {
+      soffice = await realpath(request.soffice)
+      if (!insideOf(await realpath(join(input.documentRuntimeRoot, "libreoffice")), soffice))
+        return failed("invalid-input", "soffice is not the document runtime's LibreOffice")
+    } catch {
+      return failed("invalid-input", "soffice is not the document runtime's LibreOffice")
+    }
+    let bytes: Uint8Array
+    try {
+      bytes = await readExecutionFile(request.sourcePath)
+    } catch (error) {
+      return failed("invalid-input", error instanceof Error ? error.message : String(error))
+    }
+    if (createHash("sha256").update(bytes).digest("hex") !== request.sourceSha256)
+      return failed("source-changed", "source changed before conversion")
+    try {
+      if ((await documentContainerKind(bytes)) !== "pptx") return failed("invalid-input", "preview conversion only accepts PPTX")
+    } catch (error) {
+      return failed("invalid-input", error instanceof Error ? error.message : String(error))
+    }
+    const combined = AbortSignal.any([signal, AbortSignal.timeout(178_000)])
+    const jobs = join(input.documentRuntimeRoot, "jobs")
+    const jobRoot = join(jobs, `${DOCUMENT_PREVIEW_JOB_PREFIX}${randomUUID()}`)
+    let keep = false
+    try {
+      await mkdir(jobRoot, { recursive: true })
+      prepareDocumentProfile({
+        assets: input.assets,
+        jobRoot,
+        platform: process.platform === "darwin" ? "darwin" : "win32",
+        home: homedir(),
+      })
+      await writeFile(
+        join(jobRoot, "render.json"),
+        JSON.stringify({
+          kind: "pptx",
+          purpose: "preview",
+          source: request.sourcePath,
+          sourceSha256: request.sourceSha256,
+          profileRoot: jobRoot,
+          executable: soffice,
+        }),
+      )
+      const output = await run(
+        { operation: "render", python: input.python, script: input.renderScript, directory: jobRoot, jobRoot },
+        combined,
+      )
+      if (combined.aborted) return failed("timeout", signal.aborted ? "preview conversion cancelled" : "preview conversion timed out")
+      if (output.exitCode !== 0) return failed("conversion", `exit ${output.exitCode}: ${output.stderr}`)
+      const result: unknown = JSON.parse(output.stdout)
+      if (!documentRecord(result)) return failed("conversion", "invalid fixed renderer output")
+      if (result.status === "failed") {
+        const code = String(result.code)
+        return failed(
+          code === "source-changed" || code === "structure" || code === "disk" || code === "invalid-input" ? code : "conversion",
+          String(result.detail),
+        )
+      }
+      if (result.status !== "converted" || typeof result.pdfPath !== "string" || typeof result.pdfSha256 !== "string")
+        return failed("conversion", "renderer omitted the converted PDF")
+      const pdfPath = await realpath(result.pdfPath)
+      const job = await realpath(jobRoot)
+      if (!insideOf(job, pdfPath)) return failed("conversion", "converted PDF escaped its job")
+      // 取消可能落在上面几次 await 之间:main 已不再等这份回执,作业目录交不出去就由这里删。
+      if (combined.aborted) return failed("timeout", signal.aborted ? "preview conversion cancelled" : "preview conversion timed out")
+      keep = true
+      return { status: "converted", jobRoot: job, pdfPath, pdfSha256: result.pdfSha256 }
+    } catch (error) {
+      if (combined.aborted) return failed("timeout", signal.aborted ? "preview conversion cancelled" : "preview conversion timed out")
+      return failed("disk", error instanceof Error ? error.message : String(error))
+    } finally {
+      if (!keep) await rm(jobRoot, { recursive: true, force: true }).catch(() => {})
     }
   }
 }

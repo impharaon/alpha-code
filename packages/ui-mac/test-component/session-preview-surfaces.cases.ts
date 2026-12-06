@@ -51,7 +51,16 @@ Bun.plugin({
     saveCopy: async () => ({ ok: true }),
     stat: async () => [],
   },
-  railPreview: { open: async () => ({ ok: false, code: "not-found" }), close: async () => ({ ok: true }), status: async () => ({ ok: false, reason: "x" }), onClosed: () => () => {} },
+  railPreview: {
+    open: async () => ({ ok: false, code: "not-found" }),
+    close: async () => ({ ok: true }),
+    status: async () => ({ ok: false, reason: "x" }),
+    onClosed: () => () => {},
+    // #1936 / #1964:状态推送与 PPTX 高保真入口(原生载体组件订阅它们)。
+    onStatusChanged: () => () => {},
+    plan: async () => ({ engine: "native", reason: "runtime-not-ready" }),
+    openHighFidelity: async () => ({ ok: false, code: "runtime-not-ready" }),
+  },
   nativeView: { place: async () => ({ ok: true }) },
   openLink: () => {},
 }

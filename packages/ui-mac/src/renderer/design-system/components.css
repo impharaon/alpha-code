@@ -274,7 +274,7 @@
 .ui-root .tl { display: flex; gap: 8px; }
 .ui-root .tl i { width: 12px; height: 12px; border-radius: 50%; background: var(--a-traffic-close); box-shadow: inset 0 0 0 0.5px var(--a-traffic-edge); }
 .ui-root .tl i:nth-child(2) { background: var(--a-traffic-min); } .tl i:nth-child(3) { background: var(--a-traffic-max); }
-.ui-root .tb-title { position: absolute; left: calc(var(--a-rail-w) + var(--a-sidebar-w) + 16px); right: 320px; display: flex; align-items: center; gap: 6px; font-size: var(--a-text-base); font-weight: var(--a-weight-medium); white-space: nowrap; overflow: hidden; }
+.ui-root .tb-title { position: absolute; left: calc(var(--a-rail-w) + var(--ui-sidebar-w, var(--a-sidebar-w)) + 16px); right: 320px; display: flex; align-items: center; gap: 6px; font-size: var(--a-text-base); font-weight: var(--a-weight-medium); white-space: nowrap; overflow: hidden; }
 .ui-root .tb-title .crumb { color: var(--a-text-tertiary); font-weight: var(--a-weight-normal); }
 .ui-root .tb-right { position: absolute; right: 6px; display: flex; align-items: center; gap: 2px; }
 .ui-root .rail { flex: none; width: var(--a-rail-w); display: flex; flex-direction: column; align-items: center; gap: 4px; padding: calc(var(--a-topbar-h) + 4px) 0 10px; }
@@ -289,7 +289,7 @@
 .ui-root .main.on-subtle { background: var(--a-bg-subtle); }
 
 /* ContextualSidebar(Header / Search / Section / Item / Filter / Footer) */
-.ui-root .cs { flex: none; width: var(--a-sidebar-w); display: flex; flex-direction: column; border-right: 1px solid var(--a-divider); background: var(--a-bg-canvas); user-select: none; }
+.ui-root .cs { flex: none; width: var(--ui-sidebar-w, var(--a-sidebar-w)); display: flex; flex-direction: column; border-right: 1px solid var(--a-divider); background: var(--a-bg-canvas); user-select: none; }
 .ui-root .cs-h { display: flex; align-items: center; gap: 8px; height: 48px; padding: 0 10px 0 16px; flex: none; }
 .ui-root .cs-h b { font-size: var(--a-text-lg); font-weight: var(--a-weight-semibold); letter-spacing: -0.01em; }
 .ui-root .cs-h .mark { width: 20px; height: 20px; border-radius: 5px; display: block; }
@@ -304,6 +304,17 @@
 .ui-root .cs-sec { display: flex; align-items: center; gap: 4px; height: 28px; padding: 0 2px 0 8px; margin-top: 8px; font-size: var(--a-text-xs); font-weight: var(--a-weight-medium); color: var(--a-text-tertiary); }
 .ui-root .cs-sec:first-child { margin-top: 0; }
 .ui-root .cs-sec .grow + .ui-iconbtn { margin-right: -2px; }
+/* #1927:可收起的项目标题 —— 图标 + 更重的字重,与缩进的会话行(.cs-item.sub)区分开。 */
+.ui-root .cs-sec.toggle { padding-left: 2px; font-size: var(--a-text-sm); font-weight: var(--a-weight-semibold); color: var(--a-text-secondary); }
+.ui-root .cs-sec-title { display: flex; min-width: 0; }
+.ui-root .cs-sec-title .ui-tip-anchor { min-width: 0; max-width: 100%; }
+.ui-root .cs-sec-btn { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; height: 24px; padding: 0 6px; border-radius: var(--a-radius-sm); color: inherit; font: inherit; cursor: pointer; }
+.ui-root .cs-sec-btn:hover { background: var(--a-overlay-hover); color: var(--a-text); }
+.ui-root .cs-sec-btn .ellipsis { min-width: 0; }
+/* 左栏右缘的分隔条(#1927):位置读同一个有效宽度。 */
+.ui-root .cs-resize { position: absolute; left: calc(var(--ui-sidebar-w, var(--a-sidebar-w)) - 3px); top: 0; bottom: 0; width: 6px; cursor: col-resize; z-index: 3; }
+.ui-root .cs-resize::after { content: ""; position: absolute; left: 2px; top: 50%; width: 2px; height: 32px; margin-top: -16px; border-radius: 1px; background: var(--a-border-strong); opacity: 0; }
+.ui-root .cs-resize:hover::after, .ui-root .cs-resize:focus-visible::after { opacity: 1; }
 .ui-root .cs-item { position: relative; display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 8px; border-radius: var(--a-radius-md); color: var(--a-text); font-size: var(--a-text-base); white-space: nowrap; cursor: pointer; }
 .ui-root .cs-item:hover, .ui-root .cs-item.is-hover { background: var(--a-overlay-hover); }
 .ui-root .cs-item.is-on { background: var(--a-overlay-selected); font-weight: var(--a-weight-medium); }
@@ -754,7 +765,7 @@
 .ui-sheet-scrim { background: var(--a-scrim); }
 
 /* 外壳:作为真实窗口根时铺满(样张里 .fr 是固定尺寸的展示画框) */
-.ui-root.ui-app-shell.fr { width: 100%; height: 100vh; border-radius: 0; box-shadow: none; }
+.ui-root.ui-app-shell.fr { width: 100%; height: 100%; border-radius: 0; box-shadow: none; }
 .ui-shell-slot { display: contents; }
 .ui-shell-slot[hidden] { display: none; }
 .ui-root .cs-hit { flex: 1; min-width: 0; height: 100%; display: flex; align-items: center; gap: 8px; text-align: left; border-radius: inherit; }

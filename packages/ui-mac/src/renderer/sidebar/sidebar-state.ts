@@ -1,12 +1,17 @@
-// Persisted UI state for the alpha sidebar: whether the whole sidebar is shown, and which
-// projects are expanded to reveal their conversations. Stored in localStorage (synchronous,
-// available before first paint) under the `codepuppy.sidebar.*` namespace. These are plain Solid
-// atoms — there is a single sidebar, so module-level singletons are the simplest correct model.
+// Persisted UI state for the alpha sidebar: whether the whole sidebar is shown, how wide it is, and
+// which projects are collapsed. Stored in localStorage (synchronous, available before first paint)
+// under the `codepuppy.sidebar.*` namespace. These are plain Solid atoms — one sidebar per window, so
+// module-level singletons are the simplest correct model (each renderer process is one window).
 
 import { createSignal } from "solid-js"
+import { SESSION_MIN_WIDTH } from "../codepuppy-ui/session-workspace/rail-width"
 
 const COLLAPSED_KEY = "codepuppy.sidebar.collapsed"
+// Only the #1569 legacy migration below names this key; nothing reads it (#1927 replaced the
+// unused "expanded" set with the collapsed set, old key not read or migrated).
 const EXPANDED_KEY = "codepuppy.sidebar.expanded"
+const COLLAPSED_PROJECTS_KEY = "codepuppy.sidebar.collapsedProjects"
+const WIDTH_KEY = "codepuppy.sidebar.width"
 const HIDDEN_KEY = "codepuppy.sidebar.hidden"
 const VIEWED_KEY = "codepuppy.sidebar.viewed"
 
@@ -82,7 +87,7 @@ function write(key: string, value: string) {
 // Default: sidebar shown (the whole point of the redesign is a fixed left sidebar).
 const [userCollapsed, setUserCollapsedSignal] = createSignal(readBool(COLLAPSED_KEY, false))
 const [autoCollapsed, setAutoCollapsedSignal] = createSignal(false)
-const [expanded, setExpandedSignal] = createSignal(readSet(EXPANDED_KEY))
+const [collapsedProjects, setCollapsedProjectsSignal] = createSignal(readSet(COLLAPSED_PROJECTS_KEY))
 // Projects the user has archived/removed from the sidebar. opencode has no server-side concept
 // of deleting a project (only project.update for name/icon; a project row persists forever once
 // its first session exists), so "归档/移除" is necessarily a sidebar-local hide: a persisted set
@@ -116,27 +121,63 @@ export function setSidebarAutoCollapsed(value: boolean) {
   setAutoCollapsedSignal(value)
 }
 
-export function isProjectExpanded(worktree: string) {
-  return expanded().has(worktree)
+// ── Width (#1927, DESIGN-v033-shell-layout-a11y §4.8) ───────────────────────────────────────────
+// Per window: this signal belongs to the renderer process, never synced through `storage` events, so
+// dragging in one window does not move another. Storage keeps only the last committed value, as the
+// seed for new windows and relaunches. Two clamps: storage clamps the floor only (a narrow window
+// never rewrites the user's choice); the displayed width converges onto the window's ceiling.
+export const SIDEBAR_MIN_WIDTH = 200
+export const SIDEBAR_DEFAULT_WIDTH = 248
+/** `--a-rail-w`: the narrow module rail left of the sidebar. */
+const NARROW_RAIL_WIDTH = 48
+
+function readWidth(): number {
+  try {
+    const raw = localStorage.getItem(WIDTH_KEY)
+    const value = raw ? Number(raw) : Number.NaN
+    return Number.isFinite(value) ? Math.max(SIDEBAR_MIN_WIDTH, Math.round(value)) : SIDEBAR_DEFAULT_WIDTH
+  } catch {
+    return SIDEBAR_DEFAULT_WIDTH
+  }
 }
 
-export function toggleProjectExpanded(worktree: string) {
-  setExpandedSignal((prev) => {
-    const next = new Set(prev)
-    if (next.has(worktree)) next.delete(worktree)
-    else next.add(worktree)
-    write(EXPANDED_KEY, JSON.stringify([...next]))
-    return next
-  })
+const [storedWidth, setStoredWidth] = createSignal(readWidth())
+const [windowWidth, setWindowWidth] = createSignal(typeof window === "undefined" ? Number.POSITIVE_INFINITY : window.innerWidth)
+if (typeof window !== "undefined") window.addEventListener("resize", () => setWindowWidth(window.innerWidth))
+
+/** The widest the sidebar may display in a window this wide: the session column keeps its minimum. */
+export function sidebarMaxWidth(viewport: number = windowWidth()): number {
+  return Math.max(SIDEBAR_MIN_WIDTH, viewport - NARROW_RAIL_WIDTH - SESSION_MIN_WIDTH)
 }
 
-export function setProjectExpanded(worktree: string, value: boolean) {
-  setExpandedSignal((prev) => {
+/** The displayed width: the user's width, converged onto this window's ceiling. */
+export function sidebarWidth(): number {
+  return Math.min(storedWidth(), sidebarMaxWidth())
+}
+
+/** Live (while dragging): this window only, not written to storage. */
+export function setSidebarWidth(width: number) {
+  setStoredWidth(Math.max(SIDEBAR_MIN_WIDTH, Math.round(width)))
+}
+
+/** On release / per key: also the seed for new windows and relaunches. */
+export function commitSidebarWidth(width: number) {
+  setSidebarWidth(width)
+  write(WIDTH_KEY, String(storedWidth()))
+}
+
+// ── Collapsed projects (#1927): default all expanded ────────────────────────────────────────────
+export function isProjectCollapsed(worktree: string) {
+  return collapsedProjects().has(worktree)
+}
+
+export function setProjectCollapsed(worktree: string, value: boolean) {
+  setCollapsedProjectsSignal((prev) => {
     if (prev.has(worktree) === value) return prev
     const next = new Set(prev)
     if (value) next.add(worktree)
     else next.delete(worktree)
-    write(EXPANDED_KEY, JSON.stringify([...next]))
+    write(COLLAPSED_PROJECTS_KEY, JSON.stringify([...next]))
     return next
   })
 }

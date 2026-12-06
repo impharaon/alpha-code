@@ -33,3 +33,18 @@ export function projectSidebarGroups(projects: CodePuppyProject[]): CodePuppyPro
   }
   return result
 }
+
+/**
+ * #1927(DESIGN-v033-shell-layout-a11y §4.8):同名项目怎么在左栏里分得开。重名显示「名称 · 父目录名」,
+ * 父目录也重名(或没有父目录)退到完整路径;可见项目与已归档共用这一条。
+ */
+export function disambiguateProjectNames(entries: ReadonlyArray<{ worktree: string; name: string }>): Array<{ worktree: string; name: string }> {
+  const parentOf = (worktree: string) => worktree.replace(/[\/\\]+$/, "").split(/[\/\\]/).filter(Boolean).at(-2)
+  return entries.map((entry) => {
+    const twins = entries.filter((other) => other !== entry && other.name === entry.name)
+    if (twins.length === 0) return { ...entry }
+    const parent = parentOf(entry.worktree)
+    const clash = !parent || twins.some((other) => parentOf(other.worktree) === parent)
+    return { ...entry, name: clash ? entry.worktree : `${entry.name} · ${parent}` }
+  })
+}

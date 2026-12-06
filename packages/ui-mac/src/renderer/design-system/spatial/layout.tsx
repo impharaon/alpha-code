@@ -49,49 +49,65 @@ export function Breadcrumb(props: { items: ReadonlyArray<Crumb> }) {
   )
 }
 
-/** 键盘与指针共用的拖拽宽度逻辑:钳在 [min, max],方向键每次 16px。 */
-function useDragWidth(initial: () => number, min: number, max: number, onCommit?: (width: number) => void, invert = false) {
-  const [width, setWidth] = createSignal(initial())
-  const clamp = (value: number) => Math.min(max, Math.max(min, Math.round(value)))
+/**
+ * 键盘与指针共用的拖拽宽度逻辑(受控):宽度由调用方持有。拖动中每一步 onMove(实时),松手 onCommit;
+ * 方向键每次 16px(Shift 64px),每按一次既 onMove 又 onCommit。结果钳在 [min, max()]。
+ */
+export function useDragWidth(options: {
+  width: () => number
+  min: number
+  max: () => number
+  onMove: (width: number) => void
+  onCommit: (width: number) => void
+  /** 分隔条在面板左缘(右栏):往左拖变宽。 */
+  invert?: boolean
+}) {
+  const clamp = (value: number) => Math.min(options.max(), Math.max(options.min, Math.round(value)))
   const start = (event: PointerEvent) => {
     event.preventDefault()
     const origin = event.clientX
-    const base = width()
-    const move = (e: PointerEvent) => setWidth(clamp(base + (invert ? origin - e.clientX : e.clientX - origin)))
+    const base = options.width()
+    let last = base
+    const move = (e: PointerEvent) => {
+      last = clamp(base + (options.invert ? origin - e.clientX : e.clientX - origin))
+      options.onMove(last)
+    }
     const up = () => {
       window.removeEventListener("pointermove", move)
       window.removeEventListener("pointerup", up)
-      onCommit?.(width())
+      options.onCommit(last)
     }
     window.addEventListener("pointermove", move)
     window.addEventListener("pointerup", up)
   }
   const key = (event: KeyboardEvent) => {
     const step = event.shiftKey ? 64 : 16
-    const sign = event.key === "ArrowLeft" ? (invert ? 1 : -1) : event.key === "ArrowRight" ? (invert ? -1 : 1) : 0
+    const sign = event.key === "ArrowLeft" ? (options.invert ? 1 : -1) : event.key === "ArrowRight" ? (options.invert ? -1 : 1) : 0
     if (!sign) return
     event.preventDefault()
-    setWidth(clamp(width() + sign * step))
-    onCommit?.(width())
+    const next = clamp(options.width() + sign * step)
+    options.onMove(next)
+    options.onCommit(next)
   }
-  return { width, start, key }
+  return { start, key }
 }
 
 /** 右栏:左缘拖拽改宽(默认 360–720),宽度由调用方持有(onWidthChange 在松手 / 键盘时回调)。 */
 export function ResizableRail(props: { width: number; onWidthChange?: (width: number) => void; min?: number; max?: number; label: string; children: JSX.Element }) {
-  const min = props.min ?? 360
-  const max = props.max ?? 720
-  const drag = useDragWidth(() => props.width, min, max, props.onWidthChange, true)
+  const min = () => props.min ?? 360
+  const max = () => props.max ?? 720
+  const [width, setWidth] = createSignal(props.width)
+  const drag = useDragWidth({ width, min: min(), max, onMove: setWidth, onCommit: (next) => props.onWidthChange?.(next), invert: true })
   return (
-    <aside class="rr" style={{ width: `${drag.width()}px` }} aria-label={props.label}>
+    <aside class="rr" style={{ width: `${width()}px` }} aria-label={props.label}>
       <div
         class="rr-handle"
         role="separator"
         aria-orientation="vertical"
         aria-label={`调整${props.label}宽度`}
-        aria-valuemin={min}
-        aria-valuemax={max}
-        aria-valuenow={drag.width()}
+        aria-valuemin={min()}
+        aria-valuemax={max()}
+        aria-valuenow={width()}
         tabIndex={0}
         onPointerDown={drag.start}
         onKeyDown={drag.key}
@@ -103,10 +119,11 @@ export function ResizableRail(props: { width: number; onWidthChange?: (width: nu
 
 /** 左右两栏,中间可拖分隔。 */
 export function SplitPane(props: { start: JSX.Element; end: JSX.Element; startWidth: number; min?: number; max?: number; label: string; onWidthChange?: (width: number) => void }) {
-  const drag = useDragWidth(() => props.startWidth, props.min ?? 200, props.max ?? 640, props.onWidthChange)
+  const [width, setWidth] = createSignal(props.startWidth)
+  const drag = useDragWidth({ width, min: props.min ?? 200, max: () => props.max ?? 640, onMove: setWidth, onCommit: (next) => props.onWidthChange?.(next) })
   return (
     <div class="ui-split">
-      <div class="ui-split-start" style={{ width: `${drag.width()}px` }}>
+      <div class="ui-split-start" style={{ width: `${width()}px` }}>
         {props.start}
       </div>
       <div
@@ -114,7 +131,9 @@ export function SplitPane(props: { start: JSX.Element; end: JSX.Element; startWi
         role="separator"
         aria-orientation="vertical"
         aria-label={props.label}
-        aria-valuenow={drag.width()}
+        aria-valuemin={props.min ?? 200}
+        aria-valuemax={props.max ?? 640}
+        aria-valuenow={width()}
         tabIndex={0}
         onPointerDown={drag.start}
         onKeyDown={drag.key}

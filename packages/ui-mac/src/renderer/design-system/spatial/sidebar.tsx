@@ -4,6 +4,7 @@ import { Show, type JSX } from "solid-js"
 import { BrandIcon, Icon, type BrandName, type IconName } from "../icons"
 import { IconButton } from "../primitives/button"
 import { KbdCombo } from "../primitives/kbd"
+import { Tooltip } from "../primitives/tooltip"
 
 export function ContextualSidebar(props: { label: string; children: JSX.Element }) {
   return (
@@ -41,14 +42,35 @@ export function SidebarBody(props: { children: JSX.Element }) {
   return <div class="cs-body ui-scroll-y">{props.children}</div>
 }
 
-export function SidebarSection(props: { title: string; actions?: JSX.Element; children: JSX.Element }) {
+/**
+ * 左栏分组。`collapsible`(#1927):只有标题区变成带 aria-expanded 的按钮(操作仍是它的兄弟,不嵌套),
+ * 收起时不渲染子项;`hint` 是标题按钮的悬停提示(例如项目的完整路径)。
+ */
+export function SidebarSection(props: {
+  title: string
+  actions?: JSX.Element
+  collapsible?: { collapsed: boolean; onToggle: () => void }
+  hint?: string
+  children: JSX.Element
+}) {
   return (
     <section aria-label={props.title}>
-      <div class="cs-sec">
-        <span class="grow">{props.title}</span>
+      <div class={["cs-sec", props.collapsible ? "toggle" : ""].filter(Boolean).join(" ")}>
+        <Show when={props.collapsible} fallback={<span class="grow">{props.title}</span>}>
+          {(collapsible) => (
+            <span class="grow cs-sec-title">
+              <Tooltip content={props.hint ?? props.title} placement="right">
+                <button type="button" class="cs-sec-btn" aria-expanded={collapsible().collapsed ? "false" : "true"} onClick={() => collapsible().onToggle()}>
+                  <Icon name={collapsible().collapsed ? "folder" : "folder-open"} size={14} />
+                  <span class="ellipsis">{props.title}</span>
+                </button>
+              </Tooltip>
+            </span>
+          )}
+        </Show>
         {props.actions}
       </div>
-      {props.children}
+      <Show when={!props.collapsible?.collapsed}>{props.children}</Show>
     </section>
   )
 }

@@ -40,6 +40,8 @@ export function sessionItems(projects: readonly CodePuppyProject[], open: Palett
       sub: project.name,
       end: relativeDay(session.updated, now),
       icon: "message" as const,
+      // 打开后焦点交给这段会话的输入框(stores/composer-channel),面板关闭时不把焦点还回去(#1959)。
+      claimsFocus: true as const,
       run: () => open(session),
     }))
 }

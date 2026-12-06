@@ -44,13 +44,25 @@ const ENGINE_WINDOW_OVERSCAN = "800px 0px"
 const engineWindowCallbacks = new WeakMap<Element, (visible: boolean) => void>()
 let engineWindowObserver: IntersectionObserver | undefined
 
+/**
+ * `#1970`:对话槽隐藏(祖先 `display: none`)时,观察器对每一行都报「不相交」且矩形全 0。那不是出窗:
+ * 不卸载引擎、不改占位高(高度是 0,记了也没用);重新显示时观察器按真实矩形再报一次。
+ */
+function hiddenEntry(entry: IntersectionObserverEntry) {
+  const rect = entry.boundingClientRect
+  return !entry.isIntersecting && !!rect && rect.width === 0 && rect.height === 0
+}
+
 function observeEngineWindow(el: Element, callback: (visible: boolean) => void) {
   if (typeof IntersectionObserver === "undefined") {
     callback(true)
     return () => {}
   }
   engineWindowObserver ??= new IntersectionObserver(
-    (entries) => entries.forEach((entry) => engineWindowCallbacks.get(entry.target)?.(entry.isIntersecting)),
+    (entries) =>
+      entries.forEach((entry) => {
+        if (!hiddenEntry(entry)) engineWindowCallbacks.get(entry.target)?.(entry.isIntersecting)
+      }),
     { rootMargin: ENGINE_WINDOW_OVERSCAN },
   )
   engineWindowCallbacks.set(el, callback)
@@ -121,6 +133,11 @@ export function SessionTimelineView(props: SessionTimelineViewProps) {
     scrollRef.scrollTop = scrollRef.scrollHeight
     setAtBottom(true)
   }
+
+  // `#1970`:离开对话时对话槽 `display: none`,滚动容器没有布局盒 —— 宽高与每个矩形都是 0,算出来的锚、位移、
+  // 是否贴底都没有意义。隐藏期间高度变化与滚动一律不处理;回来后的第一次按当时的贴底状态照常处理。
+  // 行在 `content-visibility: auto` 下仍有布局尺寸,不会被误判。
+  const hidden = () => !!scrollRef && scrollRef.clientWidth === 0 && scrollRef.clientHeight === 0
 
   const schedule = (task: () => void) => {
     if (typeof requestAnimationFrame === "function") requestAnimationFrame(task)
@@ -221,7 +238,7 @@ export function SessionTimelineView(props: SessionTimelineViewProps) {
 
   const handleScroll = () => {
     const el = scrollRef
-    if (!el) return
+    if (!el || hidden()) return
     if (settling) {
       if (settling.epoch === props.epoch) {
         // 审计口径:加载期间滚动 → 以滚动后的首个可见行为新锚,继续 settling。
@@ -273,6 +290,7 @@ export function SessionTimelineView(props: SessionTimelineViewProps) {
   onMount(() => {
     if (typeof ResizeObserver === "undefined" || !columnRef) return
     const observer = new ResizeObserver(() => {
+      if (hidden()) return
       if (applySettling()) return
       if (!prepend.busy(props.epoch) && atBottom()) scrollToEnd()
     })

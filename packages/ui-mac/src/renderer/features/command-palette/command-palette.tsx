@@ -1,7 +1,9 @@
 // ⌘K 统一搜索与命令(#1911 3A,AC-13,已批样张 #command-palette)。
 //
 // 一个入口搜对话、项目文件、已装扩展、设置与快捷操作;结果分组,行尾说明回车后会发生什么。上下键选择、回车打开、
-// Esc 关闭 —— 关闭后焦点回到打开前的位置(Kobalte 的焦点圈定负责)。打开期间声明强模态,右栏原生预览让位。
+// Esc 关闭 —— 关闭后焦点回到打开前的位置:面板是受控对话框、没有触发器,Kobalte 默认只会把焦点还给触发器(落到页面根上),
+// 所以打开时记下当时的焦点、关闭时自己还;选中的结果会自己接管焦点(`claimsFocus`,如打开会话)时不还(#1959)。
+// 打开期间声明强模态,右栏原生预览让位。
 import { Dialog as KDialog } from "@kobalte/core/dialog"
 import { TextField } from "@kobalte/core/text-field"
 import { createEffect, createMemo, createSignal, createUniqueId, For, onCleanup, Show } from "solid-js"
@@ -25,9 +27,16 @@ export function CommandPalette(props: {
   const [remote, setRemote] = createSignal<readonly PaletteItem[]>([])
   const [active, setActive] = createSignal(0)
   const listId = createUniqueId()
+  /** 打开面板前焦点所在的元素;关闭时还给它。 */
+  let opener: HTMLElement | undefined
+  /** 本次关闭由一个自己接管焦点的结果触发。 */
+  let claimed = false
 
   createEffect(() => {
     if (!props.open) return
+    const focused = document.activeElement
+    opener = focused instanceof HTMLElement && focused !== document.body ? focused : undefined
+    claimed = false
     setQuery("")
     setRemote([])
     setActive(0)
@@ -64,9 +73,16 @@ export function CommandPalette(props: {
 
   const choose = (item: PaletteItem | undefined) => {
     if (!item) return
+    claimed = item.claimsFocus === true
     props.onOpenChange(false)
     // 先关面板(焦点回到原处),再执行 —— 执行里的导航/打开预览拿到的是正常的焦点与模态状态。
     queueMicrotask(() => item.run())
+  }
+
+  const restoreFocus = (event: Event) => {
+    event.preventDefault()
+    if (claimed) return
+    if (opener?.isConnected) opener.focus({ preventScroll: true })
   }
 
   const onKeyDown = (event: KeyboardEvent) => {
@@ -87,7 +103,7 @@ export function CommandPalette(props: {
     <KDialog open={props.open} onOpenChange={props.onOpenChange} modal>
       <KDialog.Portal>
         <div class="ui-root ui-scrim is-fixed ui-cmdk-scrim">
-          <KDialog.Content class="ui-cmdk" data-command-palette>
+          <KDialog.Content class="ui-cmdk" data-command-palette onCloseAutoFocus={restoreFocus}>
             <KDialog.Title class="ui-sr">搜索与命令</KDialog.Title>
             <TextField class="ui-cmdk-in" value={query()} onChange={setQuery}>
               <TextField.Label class="ui-sr">搜索对话、文件、扩展、设置与操作</TextField.Label>

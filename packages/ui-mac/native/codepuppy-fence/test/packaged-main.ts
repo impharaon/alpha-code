@@ -100,7 +100,7 @@ async function boot(name: string) {
   // than the sidecar's 15 s ext-ready deadline): answered as production main answers them. Credentials come from the table
   // the start command carries; native sources as a host without native-source bindings answers (hub-view.ts).
   const credentialTable = () => readCredentialTable(credentialLayout({ userDataPath: userData }).tables)
-  const credentialReplies = { table: credentialTable, post: (message: unknown) => child.postMessage(message), respawn: () => { failure ||= "the engine asked main for a credential-change restart" }, log: (line: string) => log.push(`${line}\n`) }
+  const credentialReplies = { table: credentialTable, post: (message: unknown) => child.postMessage(message), recover: () => { failure ||= "the engine asked main for credential recovery" }, log: (line: string) => log.push(`${line}\n`) }
   const unanswered = new Set<string>()
   child.on("message", (message) => {
     if (revisions.receive(message)) return

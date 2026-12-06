@@ -370,6 +370,7 @@ async function run() {
       languageServers: () => [],
       cloudAccessChanged: () => {},
       cloudRunReady: () => {},
+      credentialRecovery: () => {},
     },
     egressProxy: async () => ({ port: modelPort }),
     fenceRun: tracker,

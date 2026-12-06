@@ -513,6 +513,8 @@ export type CodePuppySidecarHost = {
   cloudAccessChanged(): void
   /** #1897:带会话来源的云任务产物已核验落盘;推给已连接的 sidecar,直到某个会话受理。 */
   cloudRunReady(run: CloudRunReady["run"]): void
+  /** DESIGN-v033-core-reliability §4.6:当前整表已推到这一代并收到回执 ⇒ 请求一次非强制的 credential-recovery 重载(不重启引擎)。 */
+  credentialRecovery(reason: "pull-timeout" | "table-unreadable"): void
   /** Design v3.4 R-l: latest state per package language server, only for the package's current installed tree. */
   languageServers(packageId: string, treeDigest: string | undefined): { sourceName: string; state: PackageLanguageStatusMessage["state"]; detail?: string }[]
 }
@@ -679,6 +681,9 @@ export function createCodePuppySidecarHost(deps: {
     cloudRunReady(run) {
       cloudRuns.set(`${run.directory}\0${run.runId}`, run)
       for (const post of posts) reply(post, { type: "codepuppy.cloud.run-ready", run })
+    },
+    credentialRecovery(reason) {
+      deps.reloads.request({ origin: "credential-recovery", scope: "global", items: [], reason: `credential recovery (${reason})` })
     },
     attach(post, generation, inspect) {
       const connection={}

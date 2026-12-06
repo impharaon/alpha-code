@@ -88,7 +88,7 @@ export function processState(): ProcessState {
     error: (line) => console.error(line),
   })
   hubBridge.onReloadRequest((message) =>
-    reloads.request({ generation: message.generation, scope: message.scope, reason: message.reason, force: message.force === true }),
+    reloads.request({ generation: message.generation, origin: message.origin, scope: message.scope, reason: message.reason, force: message.force === true }),
   )
   const state: ProcessState = { hubBridge, reloads, executionBindings: new Map(), managedMcpNames: new Map() }
   holder[PROCESS_STATE_KEY] = state
@@ -721,6 +721,8 @@ export const CodePuppyExt: Plugin.Plugin = {
     }
 
     await policy.seal()
+    // DESIGN-v033-core-reliability §4.6:同一时刻告诉调度器这个 Location 就绪了(冷启动挂起的凭据恢复在这里放行)。
+    reloads.ready(directory, registration)
     hubBridge.locationReady(directory)
     return cleanup
   },

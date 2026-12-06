@@ -112,28 +112,31 @@ export function createCredentialRequester(post: (message: CredentialsRequest | C
   }
 }
 
+export type CredentialRecoveryReason = "pull-timeout" | "table-unreadable"
+
 /**
  * main 侧应答(server.ts 在 `child.on("message")` 上与写探针并列调用):`credentials.request` ⇒ 同步建表并回复(收到与回复之间没有 await),
- * 建表失败 ⇒ 回 `error` 并请求 `credential-change` 重启;`credentials.unavailable` ⇒ 请求同一个重启。不是这两条 ⇒ false(交还接收链)。
+ * 建表失败 ⇒ 回 `error` 并恢复(table-unreadable);`credentials.unavailable` ⇒ 恢复(pull-timeout)。不是这两条 ⇒ false(交还接收链)。
+ * DESIGN-v033-core-reliability §4.6(修订 DESIGN-stored-credentials-fence §4.2):恢复 = 推当前整表(T2a,等回执)+ 一次非强制重载,不重启引擎。
  */
 export function answerCredentialsMessage(
   message: unknown,
-  deps: { table: () => CodePuppyCredentials; post: (message: CredentialsMessage) => void; respawn: () => void; log: (line: string) => void },
+  deps: { table: () => CodePuppyCredentials; post: (message: CredentialsMessage) => void; recover: (reason: CredentialRecoveryReason) => void; log: (line: string) => void },
 ): boolean {
   const parsed = parseCredentialsSidecarMessage(message)
   if (!parsed) return false
   if (parsed.type === "credentials.unavailable") {
-    deps.log(`Code Puppy credentials: the engine's pull ${parsed.id} timed out — restarting the engine (credential-change)`)
-    deps.respawn()
+    deps.log(`Code Puppy credentials: the engine's pull ${parsed.id} timed out — pushing the current table and reloading (credential-recovery)`)
+    deps.recover("pull-timeout")
     return true
   }
   let table: CodePuppyCredentials
   try {
     table = deps.table()
   } catch (error) {
-    deps.log(`Code Puppy credentials: the credential table could not be read for pull ${parsed.id} — restarting the engine (credential-change): ${error instanceof Error ? error.message : String(error)}`)
+    deps.log(`Code Puppy credentials: the credential table could not be read for pull ${parsed.id} — retrying, then reloading (credential-recovery): ${error instanceof Error ? error.message : String(error)}`)
     deps.post({ type: "credentials", id: parsed.id, error: "credential table unavailable" })
-    deps.respawn()
+    deps.recover("table-unreadable")
     return true
   }
   deps.post({ type: "credentials", id: parsed.id, credentials: table })
@@ -163,8 +166,9 @@ const settle = (generation: Publication, upTo = Number.POSITIVE_INFINITY) => {
 /**
  * main 侧,server.ts 每代 start 发出之后登记这一代的发送口(发送时现建整表);`receive` 接 `credentials.published`(别的消息 ⇒ false,交还接收链),
  * 回执 r 结清这一代 r 及之前的推送(端口先进先出,r 的整表含之前写下的一切);子进程退出时 `detach`,在途的随之收尾。
+ * `push`(凭据恢复用):只给这一代推一次整表,回执到了 resolve;读表或发送失败 ⇒ reject(不记在途)。
  */
-export function attachCredentialPublication(publication: Publication): { receive(message: unknown): boolean; detach(): void } {
+export function attachCredentialPublication(publication: Publication): { receive(message: unknown): boolean; detach(): void; push(): Promise<void> } {
   const generation = { ...publication }
   publications.add(generation)
   const detach = () => {
@@ -172,6 +176,21 @@ export function attachCredentialPublication(publication: Publication): { receive
     settle(generation)
   }
   return {
+    push() {
+      let credentials: CodePuppyCredentials
+      try { credentials = generation.table() }
+      catch { return Promise.reject(new Error("credential table unavailable")) }
+      const revision = ++revisions
+      const done = Promise.withResolvers<void>()
+      inFlight.set(revision, { generation, done })
+      try { generation.post({ type: "credentials", revision, credentials }) }
+      catch {
+        inFlight.delete(revision)
+        detach()
+        return Promise.reject(new Error("credential channel closed"))
+      }
+      return done.promise
+    },
     receive(message) {
       if (!record(message) || message.type !== "credentials.published" || !validId(message.revision) || Object.keys(message).length !== 2) return false
       settle(generation, message.revision)
@@ -191,6 +210,64 @@ export function credentialStoreWritten(): void {
     inFlight.set(revision, { generation, done: Promise.withResolvers<void>() })
     try { generation.post({ type: "credentials", revision, credentials: generation.table() }) }
     catch { publications.delete(generation); settle(generation) }
+  }
+  for (const wake of storeWrites) wake()
+}
+
+/** 在等待重试的凭据恢复:有新的写入就立即再试(DESIGN-v033-core-reliability §4.6)。 */
+const storeWrites = new Set<() => void>()
+
+const RECOVERY_FIRST_RETRY_MS = 1_000
+
+/**
+ * DESIGN-v033-core-reliability §4.6:每一代 sidecar 一个。`recover` ⇒ 推当前整表(`push`,等回执);读不出就按 1 秒起倍增、封顶
+ * {@link CREDENTIALS_PULL_TIMEOUT_MS} 的退避重试(其间有凭据写入立即再试),直到成功或 `close`(这一代结束);成功之后才 `requestReload`。
+ * 在途时再来的 recover 合并进这一次。不重启引擎;日志不含值。
+ */
+export function createCredentialRecovery(deps: {
+  push: () => Promise<void>
+  requestReload: (reason: CredentialRecoveryReason) => void
+  log: (line: string) => void
+  /** 等 ms 毫秒,或 wake 被触发时提前结束。 */
+  wait?: (ms: number, wake: AbortSignal) => Promise<void>
+}): { recover(reason: CredentialRecoveryReason): void; close(): void; settled(): Promise<void> } {
+  const wait = deps.wait ?? ((ms, wake) => new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, ms)
+    wake.addEventListener("abort", () => { clearTimeout(timer); resolve() }, { once: true })
+  }))
+  let closed = false
+  let running: Promise<void> | undefined
+  let stop: AbortController | undefined
+  return {
+    recover(reason) {
+      if (closed || running) return
+      running = (async () => {
+        for (let delay = RECOVERY_FIRST_RETRY_MS; !closed; delay = Math.min(delay * 2, CREDENTIALS_PULL_TIMEOUT_MS)) {
+          try {
+            await deps.push()
+            if (closed) return
+            deps.log(`Code Puppy credentials: current table published after ${reason} — requesting a credential-recovery reload`)
+            deps.requestReload(reason)
+            return
+          } catch (error) {
+            if (closed) return
+            deps.log(`Code Puppy credentials: recovery after ${reason} could not publish the table (${error instanceof Error ? error.message : String(error)}) — retrying in ${Math.min(delay, CREDENTIALS_PULL_TIMEOUT_MS)} ms`)
+          }
+          stop = new AbortController()
+          const wake = () => stop?.abort()
+          storeWrites.add(wake)
+          try { await wait(Math.min(delay, CREDENTIALS_PULL_TIMEOUT_MS), stop.signal) }
+          finally { storeWrites.delete(wake) }
+        }
+      })().finally(() => { running = undefined })
+    },
+    close() {
+      closed = true
+      stop?.abort()
+    },
+    async settled() {
+      while (running) await running
+    },
   }
 }
 

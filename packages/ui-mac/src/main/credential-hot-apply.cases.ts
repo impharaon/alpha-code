@@ -70,6 +70,7 @@ const { applyPlatformCredentialsHot, secretFilePath, syncSecretFiles, writeSecre
   "./codepuppy-secret-files"
 )
 const { armRespawnGenerationTerminal, createSidecarRespawnQueue, planUnhealthyForkRetry } = await import("./sidecar-lifecycle")
+type SidecarRespawnTrigger = import("./sidecar-lifecycle").SidecarRespawnTrigger
 const { initialSelfHealState, noteSpawn } = await import("./sidecar-self-heal")
 
 const PURPOSES = ["model.invoke", "cloud.dispatch", "cloud.read", "artifact.read", "account.read"] as const
@@ -222,10 +223,13 @@ describe("AC4 凭据在场性改变或热写失败 ⇒ structural,只认捕获�
     let generation = 0
     let selfHeal = initialSelfHealState()
     let selfHealTimer: ReturnType<typeof setTimeout> | null = null
-    const request = createSidecarRespawnQueue(async (trigger) => {
+    // index.ts:请求带观察到的 fork 代(DESIGN-v033-core-reliability §4.6),fork 开始时前移。
+    let forkStarted = 0
+    const queue = createSidecarRespawnQueue(async (trigger) => {
       respawns.push(trigger)
       const captured = getTokenGeneration()
       selfHeal = noteSpawn(selfHeal, Date.now())
+      forkStarted = generation + 1
       const healthy = await armRespawnGenerationTerminal({
         generation: ++generation,
         spawning: (forks.shift() ?? fallback)(),
@@ -244,7 +248,8 @@ describe("AC4 凭据在场性改变或热写失败 ⇒ structural,只认捕获�
           }, plan.delayMs)
       }
       return healthy
-    })
+    }, () => forkStarted)
+    const request = (trigger: SidecarRespawnTrigger) => queue({ trigger, observedGeneration: forkStarted })
     setAuthDeps({
       getWindow: fakeWindow,
       respawn: (trigger) => void request(trigger),

@@ -14,10 +14,11 @@ const input = JSON.parse(process.argv[2] ?? "{}") as { userData: string[] }
 const table = () => Object.assign({}, ...input.userData.map((userDataPath) => buildCredentialTable(userDataPath, (line) => process.stderr.write(`[main] ${line}\n`))))
 const send = (message: unknown) => process.send!(message)
 let forked: Set<string> | undefined
-const respawns: string[] = []
+/** DESIGN-v033-core-reliability §4.6: a timed-out pull or an unreadable table asks main to recover (push the table, then reload); recorded by reason. */
+const recoveries: string[] = []
 
 process.on("message", async (message: any) => {
-  if (answerCredentialsMessage(message, { table, post: (reply: CredentialsMessage) => send(reply), respawn: () => void respawns.push("credential-change"), log: (line) => process.stderr.write(`[main] ${line}\n`) })) return
+  if (answerCredentialsMessage(message, { table, post: (reply: CredentialsMessage) => send(reply), recover: (reason) => void recoveries.push(reason), log: (line) => process.stderr.write(`[main] ${line}\n`) })) return
   if (!message || typeof message.op !== "string") return
   try {
     let result: unknown = true
@@ -42,7 +43,7 @@ process.on("message", async (message: any) => {
       const written = await setInstallStateByKey({ type: "mcp", name: message.server, scope: "global", state: message.state }, { globalRoot: () => message.root, advisoryGate: () => ({ allowed: true }), resolveEntry: async () => null, resolvePackage: async () => { throw new Error("a user connector has no catalog package") } })
       if (!written.ok) throw new Error(written.reason)
       result = await createManagedMcpConvergence({ credentialsPublished,  root: () => message.root, awaitServer: async () => message.connection, directory: () => message.directory, userDataPath: () => message.userData })([message.server])
-    } else if (message.op === "respawns") result = respawns
+    } else if (message.op === "recoveries") result = recoveries
     send({ op: "reply", id: message.id, result })
   } catch (error) {
     send({ op: "reply", id: message.id, error: error instanceof Error ? error.message : String(error) })

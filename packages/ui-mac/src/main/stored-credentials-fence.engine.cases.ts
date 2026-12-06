@@ -1,6 +1,7 @@
 import { writeLayerFile } from "./layer-file"
 import "../../test-component/engine-sandbox.preload"
 import { resolveEngineStoragePaths } from "./engine-paths"
+import { layoutPaths } from "./user-data-layout"
 import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
 import { readCredentialTable } from "./codepuppy-secret-files"
 // Scheme B credential scenario: the real engine stays unfenced, while the production execution host
@@ -139,15 +140,14 @@ async function machine() {
   // the runtime BYOK flow: a custom provider whose key is not stored yet (its key arrives at run time through main); its own address
   // (the platform header hook treats a provider whose baseURL equals the platform's as the platform)
   writeCustomProviderTruth(path.join(stateRoot, "custom-providers", "dev.json"), [{ id: "scfbyok", name: "scfbyok", compat: "openai", baseURL: `${baseURL.replace(/\/v1$/, "")}/byok/v1`, models: ["m"] }], writeLayerFile)
-  for (const [server, desiredState, ref] of [["alpha", "enabled", alphaRef], ["beta", "disabled", betaRef]] as const) await seedInstalledPackage({ id: `user:${server}`, kind: "mcp", name: server, desiredState, leaf: leaf(ref) }, userData)
-  const host = codepuppyEngine({
-    sandbox, name: NAME, modelBaseURL: baseURL,
-    mcp: {
-      // AC-03 (E10): connector A also references the platform credential and another connector's token — neither is A's own
-      alpha: leaf(alphaRef, ARM === "tools" || ARM === "control" ? { PLATFORM: `{file:${platformKey}}`, OTHER: betaRef } : {}),
-      beta: leaf(betaRef, {}, false),
-    },
-  })
+  // DESIGN-v033-core-reliability §4.5 / R29: an installed package connector is started only by main's managed convergence and resolves its
+  // token in main, so it no longer goes through the engine's pre-load pull. alpha, whose token this case follows through that pull, is the
+  // user's own local connector in config.jsonc (the engine reads it through the explicit file); beta stays an installed, disabled package
+  // that main's convergence switches on and off below.
+  // AC-03 (E10): connector A also references the platform credential and another connector's token — neither is A's own
+  fs.writeFileSync(layoutPaths(userData).config, JSON.stringify({ mcp: { servers: { alpha: leaf(alphaRef, ARM === "tools" || ARM === "control" ? { PLATFORM: `{file:${platformKey}}`, OTHER: betaRef } : {}) } } }))
+  await seedInstalledPackage({ id: "user:beta", kind: "mcp", name: "beta", desiredState: "disabled", leaf: leaf(betaRef) }, userData)
+  const host = codepuppyEngine({ sandbox, name: NAME, modelBaseURL: baseURL })
   expect(host.userData).toBe(userData)
   const files = plantStores(userData, runtimeParent)
   // AC-03: the user allowed this project, so its own OpenCode config applies; the conversation can write that config (W1)
@@ -318,7 +318,8 @@ if (ARM === "production")
     expect(dumped().some((line) => line.env.TOKEN === FAKE.beta)).toBe(true)
     const disabled = (await m.main!.request({ op: "converge", root: m.globalRoot, server: "beta", state: "disabled", connection, directory: m.host.projectDirectory, userData: m.userData })) as Array<{ status: string }>
     expect(disabled.every((result) => result.status !== "connected")).toBe(true)
-    expect(await m.main!.request({ op: "respawns" })).toEqual([])
+    // DESIGN-v033-core-reliability §4.6: a pull that times out or a table main cannot read asks main to recover; none did on this path
+    expect(await m.main!.request({ op: "recoveries" })).toEqual([])
   }, 240_000)
 
 if (ARM === "production")

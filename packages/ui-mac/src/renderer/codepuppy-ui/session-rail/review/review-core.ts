@@ -224,6 +224,67 @@ export function parseReviewPatch(patch: string, expectedFile?: string): ReviewFi
   return { segments, blockCount }
 }
 
+/** Context lines kept on each side of a comment's hunk snapshot (the usual `diff -U3`). */
+export const REVIEW_HUNK_CONTEXT = 3
+
+/** Does a rendered line sit at `line` on `side`? add/context lines carry new numbers, del/context lines old ones. */
+export function reviewLineAt(line: ReviewLine, side: "old" | "new", at: number): boolean {
+  return side === "new" ? line.kind !== "del" && line.newLine === at : line.kind !== "add" && line.oldLine === at
+}
+
+/**
+ * The unified-diff excerpt a line comment carries as its snapshot (#1958): the
+ * change block (contiguous add/del run) containing the line — or the line
+ * itself when it is unchanged context — plus up to `REVIEW_HUNK_CONTEXT`
+ * context lines each side, with a recomputed `@@` header. Full-context patches
+ * make a jsdiff hunk the whole file, so the hunk is never sent whole.
+ * `undefined` when the patch does not parse or the line is not in it.
+ */
+export function reviewHunkOf(patch: string, side: "old" | "new", at: number): string | undefined {
+  if (reviewPatchOversized(patch)) return undefined
+  let files
+  try {
+    files = parsePatch(patch)
+  } catch {
+    return undefined
+  }
+  if (files.length !== 1) return undefined
+  for (const hunk of files[0]!.hunks) {
+    let oldLine = hunk.oldStart
+    let newLine = hunk.newStart
+    const rows: { raw: string; kind: ReviewLine["kind"]; oldLine: number; newLine: number }[] = []
+    for (const raw of hunk.lines) {
+      const sign = raw.charAt(0)
+      if (sign === "\\") continue
+      const kind = sign === "+" ? "add" : sign === "-" ? "del" : "context"
+      rows.push({ raw, kind, oldLine, newLine })
+      if (kind !== "add") oldLine += 1
+      if (kind !== "del") newLine += 1
+    }
+    const index = rows.findIndex((row) =>
+      reviewLineAt({ kind: row.kind, oldLine: row.oldLine, newLine: row.newLine, text: "" }, side, at),
+    )
+    if (index < 0) continue
+    let from = index
+    let to = index
+    if (rows[index]!.kind !== "context") {
+      while (from > 0 && rows[from - 1]!.kind !== "context") from -= 1
+      while (to < rows.length - 1 && rows[to + 1]!.kind !== "context") to += 1
+    }
+    for (let i = 0; i < REVIEW_HUNK_CONTEXT && from > 0 && rows[from - 1]!.kind === "context"; i += 1) from -= 1
+    for (let i = 0; i < REVIEW_HUNK_CONTEXT && to < rows.length - 1 && rows[to + 1]!.kind === "context"; i += 1) to += 1
+    const excerpt = rows.slice(from, to + 1)
+    const first = excerpt[0]!
+    const oldCount = excerpt.filter((row) => row.kind !== "add").length
+    const newCount = excerpt.filter((row) => row.kind !== "del").length
+    // Unified-format quirk: an empty side names the line before the excerpt.
+    const oldStart = oldCount === 0 ? first.oldLine - 1 : first.oldLine
+    const newStart = newCount === 0 ? first.newLine - 1 : first.newLine
+    return [`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`, ...excerpt.map((row) => row.raw)].join("\n")
+  }
+  return undefined
+}
+
 /** Chunked fold reveal: how many lines are visible after `clicks` reveals. */
 export function foldRevealCount(total: number, clicks: number): number {
   if (clicks <= 0) return 0

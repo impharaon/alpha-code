@@ -596,6 +596,9 @@
 .ui-chip .x { display: inline-flex; color: var(--a-text-tertiary); border-radius: var(--a-radius-xs); padding: 2px; }
 .ui-chip.is-up { background: var(--a-bg-subtle); box-shadow: inset 0 0 0 1px var(--a-border-faint); }
 .ui-chip .ring { width: 14px; height: 14px; }
+.ui-chip .main { display: inline-flex; align-items: center; gap: 6px; min-width: 0; height: 100%; margin: 0; padding: 0; border: 0; border-radius: var(--a-radius-xs); background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.ui-chip .main:hover .ui-ellipsis { text-decoration: underline; }
+.ui-chip .main:focus-visible { outline: none; box-shadow: var(--a-focus); }
 .ui-queue { position: relative; z-index: 3; margin: 0 12px -1px; border-radius: 12px 12px 0 0; background: var(--a-bg-subtle); box-shadow: inset 0 0 0 1px var(--a-border); padding: 4px; }
 .ui-queue-h { display: flex; align-items: center; gap: 6px; height: 26px; padding: 0 6px; font-size: var(--a-text-xs); color: var(--a-text-tertiary); }
 .ui-queue-h .acts { margin-left: auto; display: flex; gap: 2px; }

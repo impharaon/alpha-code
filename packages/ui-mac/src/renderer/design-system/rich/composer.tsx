@@ -55,11 +55,23 @@ export function ComposerSurface(props: {
   )
 }
 
-/** 附件:上传中显示进度环(progress 0..1),完成后显示大小。不限制大小。 */
-export function AttachmentChip(props: { name: string; size?: string; progress?: number; icon?: IconName; brand?: BrandName; thumb?: string; onRemove?: () => void }) {
+/**
+ * 附件:上传中显示进度环(progress 0..1),完成后显示大小。不限制大小。
+ * 有 `onSelect` 时标签主体是一个按钮(键盘可达),点它即选中这一项;叉号仍是独立的移除按钮。
+ */
+export function AttachmentChip(props: {
+  name: string
+  size?: string
+  progress?: number
+  icon?: IconName
+  brand?: BrandName
+  thumb?: string
+  onRemove?: () => void
+  onSelect?: () => void
+}) {
   const uploading = () => props.progress !== undefined && props.progress < 1
-  return (
-    <span class={["ui-chip", uploading() ? "is-up" : ""].filter(Boolean).join(" ")}>
+  const body = () => (
+    <>
       <Show
         when={props.thumb}
         fallback={<Show when={props.brand} fallback={<Icon name={props.icon ?? "file"} size={14} />}>{(brand) => <BrandIcon name={brand()} size={16} />}</Show>}
@@ -69,6 +81,17 @@ export function AttachmentChip(props: { name: string; size?: string; progress?: 
       <span class="ui-ellipsis">{props.name}</span>
       <Show when={uploading()} fallback={<Show when={props.size}><span class="sz">{props.size}</span></Show>}>
         <UploadRing progress={props.progress ?? 0} />
+      </Show>
+    </>
+  )
+  return (
+    <span class={["ui-chip", uploading() ? "is-up" : "", props.onSelect ? "is-selectable" : ""].filter(Boolean).join(" ")}>
+      <Show when={props.onSelect} fallback={body()}>
+        {(select) => (
+          <button type="button" class="main" onClick={() => select()()}>
+            {body()}
+          </button>
+        )}
       </Show>
       <Show when={props.onRemove}>
         {(remove) => (

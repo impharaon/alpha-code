@@ -18,19 +18,34 @@
 // Every field access is fail-closed narrowing: malformed store content
 // degrades to the clean empty state, it never throws into the view.
 
-/** Project the latest turn's diff records out of a session's synced messages. */
-export function turnDiffsOf(messages: readonly unknown[] | undefined): readonly unknown[] | undefined {
+/**
+ * The turn the review panel shows: the latest user message's id and its
+ * `summary.diffs`. `undefined` = messages not loaded or no user message yet.
+ * This is the one turn-selection rule; `turnDiffsOf` delegates to it.
+ * A user message without a string id still selects the turn (its diffs keep
+ * showing); its `messageID` is then `""`.
+ */
+export function latestReviewTurnOf(
+  messages: readonly unknown[] | undefined,
+): { messageID: string; diffs: readonly unknown[] } | undefined {
   if (messages === undefined) return undefined
-  let last: { summary?: unknown } | undefined
+  let last: { id?: unknown; summary?: unknown } | undefined
   for (const message of messages) {
     if (typeof message !== "object" || message === null) continue
-    const record = message as { role?: unknown; summary?: unknown }
+    const record = message as { role?: unknown; id?: unknown; summary?: unknown }
     if (record.role !== "user") continue
     last = record
   }
-  if (!last) return []
+  if (!last) return undefined
+  const messageID = typeof last.id === "string" ? last.id : ""
   const summary = last.summary
-  if (typeof summary !== "object" || summary === null) return []
+  if (typeof summary !== "object" || summary === null) return { messageID, diffs: [] }
   const diffs = (summary as { diffs?: unknown }).diffs
-  return Array.isArray(diffs) ? diffs : []
+  return { messageID, diffs: Array.isArray(diffs) ? diffs : [] }
+}
+
+/** Project the latest turn's diff records out of a session's synced messages. */
+export function turnDiffsOf(messages: readonly unknown[] | undefined): readonly unknown[] | undefined {
+  if (messages === undefined) return undefined
+  return latestReviewTurnOf(messages)?.diffs ?? []
 }

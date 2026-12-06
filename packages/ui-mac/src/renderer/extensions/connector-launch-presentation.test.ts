@@ -39,7 +39,6 @@ test("connector rows and problems receive one reason and one action for each aut
   const cases: Array<[ConnectorLaunchFailure, string, string]> = [
     [{ kind: "download", detail: "connection interrupted" }, "下载没有完成", "retry"],
     [{ kind: "secret", fields: ["API_KEY"] }, "需要填写密钥", "secret"],
-    [{ kind: "workspace", reason: "not-git" }, "这个文件夹不是 Git 仓库", "workspace"],
     [{ kind: "workspace", reason: "missing" }, "这个文件夹不存在", "workspace"],
     [{ kind: "dependency", program: "git" }, "需要先安装 git", "assistant"],
     [{ kind: "egress", host: "example.org", port: 443 }, "需要你批准联网", "network"],
@@ -53,6 +52,13 @@ test("connector rows and problems receive one reason and one action for each aut
     expect(row.action?.kind).toBe(action)
     expect(row.problem).toBe(true)
   }
+})
+
+// DESIGN-v033-plugins-preview-office §4.4(#1931):非 Git 文件夹是「不适用」,不是问题;理由与动作照旧留在连接器详情。
+test("a connector that needs a Git repository is not applicable in a plain folder, not a problem", () => {
+  const row = connectorLaunchPresentation({ phase: "failed", failure: { kind: "workspace", reason: "not-git" }, diagnostic: "attempt" })
+  expect(row).toEqual({ reason: "这个文件夹不是 Git 仓库", action: { kind: "workspace", label: "换文件夹" }, problem: false })
+  expect(connectorLaunchPresentation({ phase: "failed", failure: { kind: "workspace", reason: "missing" }, diagnostic: "attempt" }).problem).toBe(true)
 })
 
 function diagnostic(): ConnectorLaunchDiagnostic {

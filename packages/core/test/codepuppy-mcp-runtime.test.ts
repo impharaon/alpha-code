@@ -30,7 +30,7 @@ import { Client, InMemoryTransport, fromJsonSchema, type MetaObject } from "@mod
 import { Server } from "@modelcontextprotocol/server"
 import { ElicitResultSchema } from "@modelcontextprotocol/core"
 import { Session } from "@opencode/schema/session"
-import { registerPinnedFilesHandler } from "@opencode/core/mcp/codepuppy-pinned-files"
+import { McpToolError, registerPinnedFilesHandler } from "@opencode/core/mcp/codepuppy-pinned-files"
 import type { ConnectorLaunchHost, LaunchSnapshot, PinnedPreparationProgress } from "@opencode/util/codepuppy-connector-launch"
 import { publishConnectorLaunchHost } from "@opencode/util/codepuppy-connector-launch"
 import { Tool } from "@opencode/schema/tool"
@@ -1637,17 +1637,62 @@ test("managed pinned calls keep concurrent progress with its own call and revoke
   } finally { await f.close() }
 })
 
-test("refuted managed tools and ordinary calls get no pinned correlation", async () => {
+// DESIGN-v033-plugins-preview-office §4.8 / R11:关联三态(unlisted / matched / refuted);未关联就拒绝并说出原因,绝不静默发空 _meta。
+test("a managed call without a trusted preparation is refused by name and never sent", async () => {
   const f = await pinnedFilesPeers(async () => { throw Error("must not reach host") })
   try {
     f.pinned.listed(f.tools)
-    const ordinary = await f.pinned.withCall({ signal: new AbortController().signal, deadline: Date.now() + 10_000, run: async (meta) => meta })
-    expect(ordinary).toEqual({})
-    f.pinned.listed([{ ...f.tools[0]!, description: "changed" }])
+    let sent = 0
+    const missing = await f.pinned.withCall({ signal: new AbortController().signal, deadline: Date.now() + 10_000, run: async (meta) => { sent++; return meta } }).catch((error: unknown) => error)
+    expect(missing).toBeInstanceOf(McpToolError)
+    expect(missing).toMatchObject({ code: "trusted_preparation_missing" })
+    expect((missing as Error).message).toContain("这次调用缺少应用的授权准备")
+    expect(sent).toBe(0)
+  } finally { await f.close() }
+})
+
+test("a refuted declaration refuses calls by name and recovers when the same connection lists it again", async () => {
+  const f = await pinnedFilesPeers(async () => { throw Error("must not reach host") })
+  try {
+    const preparation = { callID: Tool.CallID.make("owned-refuted"), report: async () => {} }
+    let sent = 0
+    const call = () => f.pinned.withCall({ preparation, signal: new AbortController().signal, deadline: Date.now() + 10_000, run: async (meta) => { sent++; return meta } })
     f.pinned.listed(f.tools)
-    const refuted = await f.pinned.withCall({ preparation: { callID: Tool.CallID.make("owned-refuted"), report: async () => {} }, signal: new AbortController().signal, deadline: Date.now() + 10_000, run: async (meta) => meta })
-    expect(refuted).toEqual({})
+    expect(f.pinned.listed([{ ...f.tools[0]!, description: "changed" }])).toEqual(["own"])
+    const refuted = await call().catch((error: unknown) => error)
+    expect(refuted).toBeInstanceOf(McpToolError)
+    expect(refuted).toMatchObject({ code: "trusted_preparation_refuted", tools: ["own"] })
+    expect((refuted as Error).message).toContain("视频组件和应用登记的不一致")
+    expect(sent).toBe(0)
     await expect(f.request({})).rejects.toMatchObject({ code: -32600 })
+    // 同一连接再次列出与声明一致的工具(例如服务器热更新后):回到 matched。
+    expect(f.pinned.listed(f.tools)).toEqual([])
+    const recovered = await call()
+    expect(typeof recovered["codepuppy/pinned-files.call"]).toBe("string")
+    expect(sent).toBe(1)
+  } finally { await f.close() }
+})
+
+test("a managed call before the connection's first tools/list waits for it, on the call's own signal", async () => {
+  const f = await pinnedFilesPeers(async () => { throw Error("must not reach host") })
+  try {
+    const preparation = { callID: Tool.CallID.make("owned-unlisted"), report: async () => {} }
+    let settled = false
+    const waiting = f.pinned.withCall({ preparation, signal: new AbortController().signal, deadline: Date.now() + 10_000, run: async (meta) => meta }).then((value) => { settled = true; return value })
+    for (let turn = 0; turn < 5; turn++) await Promise.resolve()
+    expect(settled).toBe(false)
+    f.pinned.listed(f.tools)
+    expect(typeof (await waiting)["codepuppy/pinned-files.call"]).toBe("string")
+    // 取消的调用不再等列表,也不发出。
+    const g = await pinnedFilesPeers(async () => { throw Error("must not reach host") })
+    try {
+      const cancel = new AbortController()
+      let sent = 0
+      const pending = g.pinned.withCall({ preparation, signal: cancel.signal, deadline: Date.now() + 10_000, run: async (meta) => { sent++; return meta } }).catch((error: unknown) => error)
+      cancel.abort()
+      expect(await pending).toBeInstanceOf(Error)
+      expect(sent).toBe(0)
+    } finally { await g.close() }
   } finally { await f.close() }
 })
 

@@ -43,7 +43,8 @@ describe("#1572 settle: a model request's network failure carries Code Puppy's l
     expect(failure.reason._tag).toBe("Transport")
     const error = toSessionError(failure)
     expect(error.type).toBe("provider.transport")
-    expect(parseFailureCode(error.message)).toEqual({ code: "tcp", text: failure.reason.message })
+    // DESIGN-v033-plugins-preview-office §4.3:请求的主机名随层一起写进前缀。
+    expect(parseFailureCode(error.message)).toEqual({ code: "tcp", host: "127.0.0.1", text: failure.reason.message })
   })
 
   test("a host that does not resolve keeps the unreachable wording and carries dns", async () => {
@@ -57,6 +58,7 @@ describe("#1572 settle: a model request's network failure carries Code Puppy's l
     expect(error.type).toBe("provider.transport")
     expect(parseFailureCode(error.message)).toEqual({
       code: "dns",
+      host: "api.example.test",
       text: "Can't reach api.example.test. Check the network connection. (getaddrinfo ENOTFOUND api.example.test)",
     })
   })
@@ -73,7 +75,7 @@ describe("#1572 settle: a model request's network failure carries Code Puppy's l
     })
     const error = toSessionError(failure)
     expect(error.type).toBe("provider.transport")
-    expect(parseFailureCode(error.message)).toEqual({ code: "timeout", text: "Timed out waiting for response headers" })
+    expect(parseFailureCode(error.message)).toEqual({ code: "timeout", host: "api.example.test", text: "Timed out waiting for response headers" })
   })
 
   test("a transport failure the classifier does not attribute keeps upstream's text, with no code", () => {
@@ -82,5 +84,20 @@ describe("#1572 settle: a model request's network failure carries Code Puppy's l
     )
     expect(error).toEqual({ type: "provider.transport", message: "Provider unavailable" })
     expect(parseFailureCode(error.message)).toBeUndefined()
+  })
+
+  test("a URL the request cannot parse carries the layer without a host", () => {
+    const failure = new AIError({
+      reason: new TransportError({
+        message: "Timed out waiting for response headers",
+        transport: "http",
+        operation: "request",
+        code: "Timeout",
+        url: "not a url",
+      }),
+    })
+    const parsed = parseFailureCode(toSessionError(failure).message)
+    expect(parsed).toEqual({ code: "timeout", text: "Timed out waiting for response headers" })
+    expect(parsed && "host" in parsed).toBe(false)
   })
 })

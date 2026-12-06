@@ -25,6 +25,7 @@ import { Form } from "@opencode/core/form"
 import { Integration } from "@opencode/core/integration"
 import { Location } from "@opencode/core/location"
 import { Mcp } from "@opencode/core/mcp/index"
+import { Permission } from "@opencode/core/permission"
 import { McpPool } from "@opencode/core/mcp/pool"
 import { McpTasks } from "@opencode/core/mcp/tasks"
 import { mcpRuntimes, onMcpRuntimeEvent, type McpRuntimeEvent } from "@opencode/util/codepuppy-mcp-runtime"
@@ -45,11 +46,12 @@ type ServerState = {
   headers: Array<{ method: string; mcpMethod: string | null; mcpName: string | null }>
   capabilities: Array<Record<string, unknown>>
   calls: number
+  callMeta: Array<Record<string, unknown> | undefined>
 }
 function taskServer(script: Script) {
   return Effect.acquireRelease(
     Effect.promise(async () => {
-      const state: ServerState = { gets: 0, cancelled: false, updates: [], headers: [], capabilities: [], calls: 0 }
+      const state: ServerState = { gets: 0, cancelled: false, updates: [], headers: [], capabilities: [], calls: 0, callMeta: [] }
       const build = () => {
         const protocol = new Server(
           { name: "worker", version: "1.0.0" },
@@ -89,6 +91,7 @@ function taskServer(script: Script) {
             // The server SDK only emits `resultType:"complete"` for tools/call, so the task handle is written by hand.
             if (raw.method === "tools/call") {
               state.calls += 1
+              state.callMeta.push(meta)
               return Response.json({ jsonrpc: "2.0", id: raw.id, result: { resultType: "task", ...head("task-1", "working") } })
             }
           }
@@ -124,7 +127,7 @@ const hostEnvironmentLayer = Layer.effect(
 ).pipe(Layer.provide(LayerNode.compile(CrossSpawnSpawner.node)))
 
 type Published = { type: string; data: unknown }
-function mcpLayer(url: string, published: Published[]) {
+function mcpLayer(url: string, published: Published[], permission?: Layer.Layer<Permission.Service>) {
   const unused = () => Effect.die("unused integration service")
   const config = new ConfigMCP.Remote({ type: "remote", url, oauth: false, protocol: "2026-07-28" })
   return Layer.effectDiscard(
@@ -175,6 +178,7 @@ function mcpLayer(url: string, published: Published[]) {
         }),
         Layer.mock(Credential.Service, { list: () => Effect.succeed([]) }),
         hostEnvironmentLayer,
+        ...(permission ? [permission] : []),
       ),
     ),
   )
@@ -189,13 +193,13 @@ const until = <A>(read: () => A | undefined, label: string) =>
 const finishedEvents = (published: Published[]) =>
   published.filter((item) => item.type === "session.synthetic" && isRecord(item.data) && isRecord(item.data.metadata) && "codepuppyMcpTaskFinished" in item.data.metadata)
 
-const run = (script: Script, body: (input: { server: Effect.Success<ReturnType<typeof taskServer>>; mcp: Mcp.Interface; forms: Form.Interface; published: Published[] }) => Effect.Effect<void, unknown>) =>
+const run = (script: Script, body: (input: { server: Effect.Success<ReturnType<typeof taskServer>>; mcp: Mcp.Interface; forms: Form.Interface; published: Published[] }) => Effect.Effect<void, unknown>, permission?: Layer.Layer<Permission.Service>) =>
   Effect.runPromise(
     Effect.scoped(
       Effect.gen(function* () {
         const server = yield* taskServer(script)
         const published: Published[] = []
-        const { mcp, forms } = yield* Effect.all({ mcp: Mcp.Service, forms: Form.Service }).pipe(inScope(mcpLayer(server.url, published)))
+        const { mcp, forms } = yield* Effect.all({ mcp: Mcp.Service, forms: Form.Service }).pipe(inScope(mcpLayer(server.url, published, permission)))
         yield* mcp.servers().pipe(
           Effect.map((list) => list.find((item) => item.name === "worker")),
           Effect.filterOrFail((item): item is Mcp.ServerInfo => item !== undefined && item.status.status !== "pending"),
@@ -367,6 +371,32 @@ describe("MCP App runtime bridge", () => {
     }
     expect(events.some((event) => event.type === "mcp.location.closed" && event.directory === import.meta.dir)).toBe(true)
     expect(mcpRuntimes().some((item) => item.directory === import.meta.dir)).toBe(false)
+  })
+
+  // DESIGN-v033-plugins-preview-office §4.8 / R11:App 的 tools/call 带上视图的会话(与模型那一路同一个 _meta 键);
+  // 没有会话时,背景任务的回执根本发不出来。
+  test("an App tools/call the permission path clears carries the view's session to the server", async () => {
+    const asserted: unknown[] = []
+    await run(
+      () => head("task-1", "working"),
+      ({ server, mcp }) =>
+        Effect.gen(function* () {
+          yield* mcp.callTool({ server: "worker", name: "long", args: {}, sessionID, owner })
+          const runtime = mcpRuntimes().find((item) => item.directory === import.meta.dir)
+          const [task] = yield* Effect.promise(() => runtime!.tasks.list(sessionID))
+          const before = server.state.calls
+          const outcome = yield* Effect.promise(() =>
+            runtime!.apps
+              .callTool({ serverKey: task!.owner.serverKey, sessionID, toolCallID: "call_view" }, "long", {}, new AbortController().signal)
+              .then(() => "ran", (error: unknown) => String(error)),
+          )
+          expect(outcome).toBe("ran")
+          expect(server.state.calls).toBe(before + 1)
+          expect(server.state.callMeta.at(-1)?.["ai.opencode/sessionID"]).toBe(sessionID)
+        }),
+      Layer.mock(Permission.Service, { assert: (input) => Effect.sync(() => { asserted.push(input) }) }),
+    )
+    expect(asserted).toHaveLength(1)
   })
 
   test("view context text is labelled as untrusted data and carries only content and structuredContent", () => {

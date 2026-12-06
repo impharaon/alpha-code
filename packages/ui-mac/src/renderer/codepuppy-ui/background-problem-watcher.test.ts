@@ -287,7 +287,7 @@ test("launcher snapshots suppress preparing problems and use the row projection 
   await settle()
   expect(retries).toBe(1)
   expect(entryLabel()).toBe(countLabel(1))
-  for (const [failure, reason, label] of [[{ kind: "secret", fields: ["API_KEY"], packageId: "owned-package" }, "需要填写密钥", "去填写"], [{ kind: "workspace", reason: "not-git" }, "这个文件夹不是 Git 仓库", "换文件夹"]] as const) {
+  for (const [failure, reason, label] of [[{ kind: "secret", fields: ["API_KEY"], packageId: "owned-package" }, "需要填写密钥", "去填写"], [{ kind: "workspace", reason: "missing" }, "这个文件夹不存在", "换文件夹"]] as const) {
     snapshot = { ...snapshot, sequence: snapshot.sequence + 1, state: { phase: "failed", failure: failure.kind === "secret" ? { ...failure, fields: [...failure.fields] } : failure, diagnostic: "one" } }
     changed?.(snapshot)
     await settle()
@@ -301,6 +301,12 @@ test("launcher snapshots suppress preparing problems and use the row projection 
       runtime.setExtHubOpen(false)
     }
   }
+  // DESIGN-v033-plugins-preview-office §4.4(#1931):非 Git 文件夹只是这个连接器不适用,不进全局问题条。
+  snapshot = { ...snapshot, sequence: snapshot.sequence + 1, state: { phase: "failed", failure: { kind: "workspace", reason: "not-git" }, diagnostic: "one" } }
+  changed?.(snapshot)
+  await settle()
+  expect(entry()).toBeNull()
+  expect(toasts()).toHaveLength(0)
   snapshot = { ...snapshot, sequence: snapshot.sequence + 1, state: { phase: "connected" } }
   changed?.(snapshot)
   await settle()

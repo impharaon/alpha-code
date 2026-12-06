@@ -379,6 +379,27 @@ describe("具名失败码前缀:引擎写、适配层读", () => {
       expect(parseFailureCode(text)).toBeUndefined()
     for (const value of ["toString", "unattributed", "invalid_url", "", 1, null]) expect(isCodepuppyFailureCode(value)).toBe(false)
   })
+
+  // DESIGN-v033-plugins-preview-office §4.3 / R7:主机名进前缀的 `|host` 段。
+  test("主机名或 IP 字面量随前缀往返", () => {
+    for (const host of ["api.example.test", "localhost", "127.0.0.1", "[::1]", "[2001:db8::1]", "xn--fiqs8s.example"]) {
+      const text = "connect ECONNREFUSED"
+      const written = withFailureCode("tcp", text, host)
+      expect(written).toBe(`[codepuppy:tcp|${host}] ${text}`)
+      expect(parseFailureCode(written)).toEqual({ code: "tcp", host, text })
+    }
+  })
+
+  test("主机段不合文法:整个前缀按无 host 写入与读回", () => {
+    for (const host of ["bad host", "a]b", "-leading.example", "x".repeat(254), "a..b", "http://a.example", "a|b", ""]) {
+      const written = withFailureCode("dns", "x", host)
+      expect(written).toBe("[codepuppy:dns] x")
+      expect(parseFailureCode(written)).toEqual({ code: "dns", text: "x" })
+    }
+    for (const prefix of ["[codepuppy:tcp|bad host] x", "[codepuppy:tcp|-x] x", "[codepuppy:tcp|] x"])
+      expect(parseFailureCode(prefix)).toEqual({ code: "tcp", text: "x" })
+    expect("host" in parseFailureCode("[codepuppy:tcp|bad host] x")!).toBe(false)
+  })
 })
 
 // #1654 N11(a) 落库原文与 webfetch.ts 的 timeoutOrElse:普通 Error,不是 TimeoutError。

@@ -873,6 +873,48 @@ describe("REQ-125 C5 行模型投影:消息 → 行", () => {
     })
     expect({ netLayer: layered?.netLayer, cause: layered?.cause }).toEqual({ netLayer: "dns", cause: undefined })
 
+    // DESIGN-v033-plugins-preview-office §4.3:引擎写进前缀的主机名一路带到回合行。
+    const hosted = turnOf({
+      name: "APIError",
+      data: { message: "x", isRetryable: true, metadata: { codepuppyNetLayer: "tcp", codepuppyNetHost: "api.deepseek.com" } },
+    })
+    expect({ netLayer: hosted?.netLayer, netHost: hosted?.netHost }).toEqual({ netLayer: "tcp", netHost: "api.deepseek.com" })
+    const hostedRow = project(
+      [
+        userMsg("msg_u1", 1000),
+        assistantMsg("msg_a1", "msg_u1", {
+          error: { name: "APIError", data: { message: "x", metadata: { codepuppyNetLayer: "tcp", codepuppyNetHost: "api.deepseek.com" } } } as AssistantMessage["error"],
+        }),
+      ],
+      { msg_u1: [textPart("prt_u1", "msg_u1", "开始")] },
+    ).at(-1)!
+    if (hostedRow.kind !== "turnError") throw new Error("expected turnError row")
+    expect(hostedRow.netHost).toBe("api.deepseek.com")
+    expect(hostedRow.rev).toContain("api.deepseek.com")
+    // 主机名只随认得出的网络层出现。
+    expect(turnOf({ name: "APIError", data: { message: "x", metadata: { codepuppyNetHost: "api.deepseek.com" } } })?.netHost).toBeUndefined()
+
+    // 平台登记码是稳定码:出现即按登记原因呈现,不看状态码(R6 去掉 402 门)。
+    for (const statusCode of [500, 503, 403, 429]) {
+      const stopped = turnOf({
+        name: "APIError",
+        data: { message: "预授权拒绝 [failure_code=route_usage_stopped]", statusCode, isRetryable: false },
+      })
+      expect({ statusCode, cause: stopped?.cause }).toEqual({ statusCode, cause: "routeStopped" })
+      const exhausted = turnOf({
+        name: "APIError",
+        data: { message: "预授权拒绝 [failure_code=account_allowance_exhausted]", statusCode, isRetryable: false },
+      })
+      expect({ statusCode, cause: exhausted?.cause }).toEqual({ statusCode, cause: "allowance" })
+    }
+    // 围栏拒绝与分层联网失败仍然优先。
+    expect(
+      turnOf({
+        name: "APIError",
+        data: { message: "[failure_code=route_usage_stopped] x", statusCode: 500, metadata: { codepuppyNetLayer: "tcp" } },
+      })?.cause,
+    ).toBeUndefined()
+
     // 投影到行:原因进 rev,同一回合从「认不出」变成「认得出」时行会重建。
     const rows = project(
       [

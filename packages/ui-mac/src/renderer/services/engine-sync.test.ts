@@ -858,6 +858,12 @@ describe("MCP failure codes, project filtering, server switching", () => {
     expect(mcpStatus({ status: "failed", error: withFailureCode("dependency_missing", "uv not found") } as never)).toEqual({ status: "failed", error: "uv not found", code: "dependency_missing" } as never)
     expect(mcpStatus({ status: "failed", error: "plain" } as never)).toEqual({ status: "failed", error: "plain" } as never)
     expect(errorData(withFailureCode("tcp", "refused"))).toEqual({ message: "refused", metadata: { codepuppyNetLayer: "tcp" } })
+    // DESIGN-v033-plugins-preview-office §4.3:主机名进 codepuppyNetHost;非网络登记码不再丢弃。
+    expect(errorData(withFailureCode("dns", "not found", "api.deepseek.com"))).toEqual({
+      message: "not found",
+      metadata: { codepuppyNetLayer: "dns", codepuppyNetHost: "api.deepseek.com" },
+    })
+    expect(errorData(withFailureCode("auth", "denied"))).toEqual({ message: "denied", metadata: { codepuppyFailureCode: "auth" } })
     const engine = fakeEngine()
     engine.state.mcp = [{ name: "fs", status: { status: "failed", error: withFailureCode("spawn_failed", "boom") } }]
     const sync = createEngineSync({ client: createEngineClient(SIDECAR, { fetch: engine.fetch }) })

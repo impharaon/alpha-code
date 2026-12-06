@@ -473,7 +473,8 @@ describe("#1509 customization center cloud entries", () => {
     expect(button.getAttribute("aria-disabled")).toBe("true")
     input!.value = "  Input for the cloud task  "
     input!.dispatchEvent(new Event("input", { bubbles: true }))
-    button.click()
+    // 带禁用原因的按钮与不带原因的按钮外层不同(ADR-057 的原因提示包着它),填好之后重新取一次。
+    document.querySelector<HTMLButtonElement>("[data-cloud-input]")!.click()
     await flush()
     expect(harness.envelopes).toHaveLength(1)
     expect(harness.envelopes[0]).toMatchObject({ autonomy: requestFixture.autonomy, kind, input: { [field]: "Input for the cloud task" } })

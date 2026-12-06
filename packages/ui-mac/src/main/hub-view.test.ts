@@ -574,6 +574,11 @@ describe("I6:main 侧 alpha.* 分发只做只读查询与重载记录", () => {
     expect(sent.map((m) => m.type)).toEqual(["codepuppy.reload.request"])
     host.receive({ type: "codepuppy.reload.report", generation, scope: "global", outcome: "waiting", directories: [], error: "1 session(s) busy" }, post)
     expect(w.coordinator.pendingFor("/any")).toEqual({ code: "reload-waiting", detail: "1 session(s) busy" })
+
+    // DESIGN-v033-core-reliability §4.6:凭据恢复 = 一次非强制的 credential-recovery 重载(不重启引擎)。
+    host.credentialRecovery("pull-timeout")
+    expect(sent.at(-1)).toMatchObject({ type: "codepuppy.reload.request", origin: "credential-recovery", scope: "global", items: [] })
+    expect(sent.at(-1)).not.toHaveProperty("force", true)
   })
 
   test("language server states reach main's latest-value store and preview opens reach only the attached sidecar", async () => {

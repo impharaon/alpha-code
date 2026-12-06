@@ -5,6 +5,7 @@ import {
   CREDENTIALS_PULL_TIMEOUT_MS,
   answerCredentialsMessage,
   attachCredentialPublication,
+  createCredentialRecovery,
   createCredentialRequester,
   credentialStoreWritten,
   credentialsPublished,
@@ -127,28 +128,117 @@ test("超时的计时器先跑、已排在端口上的回复紧随其后 ⇒ 回
   }
 })
 
+// DESIGN-v033-core-reliability §4.6(修订 DESIGN-stored-credentials-fence §4.2 的恢复路径):拉取超时 / 读表失败不再重启引擎,改走恢复。
 describe("main 侧应答", () => {
   const deps = (table: () => typeof TABLE) => {
     const posted: CredentialsMessage[] = []
-    const respawns: number[] = []
+    const recoveries: string[] = []
     const logged: string[] = []
-    return { posted, respawns, logged, deps: { table, post: (message: CredentialsMessage) => void posted.push(message), respawn: () => void respawns.push(1), log: (line: string) => void logged.push(line) } }
+    return { posted, recoveries, logged, deps: { table, post: (message: CredentialsMessage) => void posted.push(message), recover: (reason: "pull-timeout" | "table-unreadable") => void recoveries.push(reason), log: (line: string) => void logged.push(line) } }
   }
-  test("request ⇒ 同步回复整表;unavailable ⇒ 请求重启;别的消息不处理", () => {
+  test("request ⇒ 同步回复整表;unavailable ⇒ 恢复(pull-timeout),不重启;别的消息不处理", () => {
     const d = deps(() => TABLE)
     expect(answerCredentialsMessage({ type: "credentials.request", id: 4 }, d.deps)).toBe(true)
     expect(d.posted).toEqual([{ type: "credentials", id: 4, credentials: TABLE }])
     expect(answerCredentialsMessage({ type: "credentials.unavailable", id: 5 }, d.deps)).toBe(true)
-    expect(d.respawns).toHaveLength(1)
+    expect(d.recoveries).toEqual(["pull-timeout"])
+    expect(d.logged.join("\n")).not.toContain("restart")
     expect(answerCredentialsMessage({ type: "write-probe-result", id: 1 }, d.deps)).toBe(false)
   })
-  test("建表抛 ⇒ 回 error(不含值、不含路径)并请求重启", () => {
+  test("建表抛 ⇒ 回 error(不含值、不含路径)并恢复(table-unreadable),不重启", () => {
     const d = deps(() => {
       throw new Error("ENOTDIR: /u/codepuppy-mcp-secrets")
     })
     expect(answerCredentialsMessage({ type: "credentials.request", id: 6 }, d.deps)).toBe(true)
     expect(d.posted).toEqual([{ type: "credentials", id: 6, error: "credential table unavailable" }])
-    expect(d.respawns).toHaveLength(1)
+    expect(d.recoveries).toEqual(["table-unreadable"])
+  })
+})
+
+describe("凭据恢复(推表等回执,再请求非强制重载)", () => {
+  const recovery = (push: () => Promise<void>) => {
+    const reloads: string[] = []
+    const waits: number[] = []
+    const wakes: Array<() => void> = []
+    const r = createCredentialRecovery({
+      push,
+      requestReload: (reason) => void reloads.push(reason),
+      log: () => {},
+      wait: (ms, wake) => { waits.push(ms); return new Promise<void>((resolve) => { wakes.push(resolve); wake.addEventListener("abort", () => resolve(), { once: true }) }) },
+    })
+    return { r, reloads, waits, next: () => wakes.shift()?.() }
+  }
+  const turns = async () => { for (let turn = 0; turn < 5; turn++) await new Promise<void>((resolve) => setImmediate(resolve)) }
+
+  test("pull-timeout:推一次整表,回执到了才请求重载;在途时再来的合并成同一次", async () => {
+    let ack!: () => void
+    let pushes = 0
+    const d = recovery(() => { pushes++; return new Promise<void>((resolve) => { ack = resolve }) })
+    d.r.recover("pull-timeout")
+    d.r.recover("pull-timeout")
+    d.r.recover("table-unreadable")
+    await turns()
+    expect(pushes).toBe(1)
+    expect(d.reloads).toEqual([])
+    ack()
+    await d.r.settled()
+    expect(d.reloads).toEqual(["pull-timeout"])
+    d.r.recover("pull-timeout")
+    await turns()
+    expect(pushes).toBe(2)
+  })
+
+  test("table-unreadable:读不出就按 1 秒起倍增、封顶拉取上限的退避重试,成功后才请求重载", async () => {
+    let failures = 6
+    const d = recovery(async () => { if (failures-- > 0) throw new Error("credential table unavailable") })
+    d.r.recover("table-unreadable")
+    for (let i = 0; i < 6; i++) { await turns(); d.next() }
+    await d.r.settled()
+    expect(d.waits).toEqual([1_000, 2_000, 4_000, 8_000, CREDENTIALS_PULL_TIMEOUT_MS, CREDENTIALS_PULL_TIMEOUT_MS])
+    expect(d.reloads).toEqual(["table-unreadable"])
+  })
+
+  test("等待重试时有凭据写入 ⇒ 立即再试一次", async () => {
+    let failures = 1
+    const d = recovery(async () => { if (failures-- > 0) throw new Error("credential table unavailable") })
+    d.r.recover("table-unreadable")
+    await turns()
+    expect(d.waits).toEqual([1_000])
+    credentialStoreWritten()
+    await d.r.settled()
+    expect(d.reloads).toEqual(["table-unreadable"])
+  })
+
+  test("这一代结束(close)⇒ 不再重试、不请求重载", async () => {
+    const d = recovery(async () => { throw new Error("credential table unavailable") })
+    d.r.recover("table-unreadable")
+    await turns()
+    d.r.close()
+    await d.r.settled()
+    expect(d.reloads).toEqual([])
+    d.r.recover("pull-timeout")
+    await d.r.settled()
+    expect(d.waits).toEqual([1_000])
+  })
+
+  test("只推这一代:push 带新 revision 发整表,回执结清;读表抛 ⇒ 以错误结束、不发、不记在途", async () => {
+    const posted: CredentialsMessage[] = []
+    const port = attachCredentialPublication({ table: () => TABLE, post: (message) => void posted.push(message) })
+    let readable = true
+    const flaky = attachCredentialPublication({ table: () => { if (!readable) throw new Error("ENOTDIR: /u/secret"); return TABLE }, post: (message) => void posted.push(message) })
+    try {
+      const pushed = port.push()
+      expect(posted).toHaveLength(1)
+      expect(port.receive({ type: "credentials.published", revision: (posted[0] as { revision: number }).revision })).toBe(true)
+      await pushed
+      readable = false
+      await expect(flaky.push()).rejects.toThrow("credential table unavailable")
+      expect(posted).toHaveLength(1)
+      expect(await Promise.race([credentialsPublished().then(() => "done"), turns().then(() => "pending")])).toBe("done")
+    } finally {
+      port.detach()
+      flaky.detach()
+    }
   })
 })
 

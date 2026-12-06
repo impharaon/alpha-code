@@ -97,3 +97,22 @@ it.live("package state request with force reloads while an answer is still runni
     expect(reports().at(-1)).toEqual({ type: "codepuppy.reload.report", generation: 19, scope: "global", outcome: "reloaded", directories: [directory] })
   }),
 )
+
+// DESIGN-v033-core-reliability §4.6 F2a:冷启动时凭据恢复的请求早于任何 Location 就绪 ⇒ 不报完成;这个 Location 的 setup 走完(ready)
+// ⇒ 恰好一次非强制重载并报 reloaded。反向臂:不把 origin 交给调度器或不在 setup 末尾报 ready ⇒ 立即报 reloaded(directories 空)或永不重载。
+it.live("credential recovery requested before any Location is ready waits for the first ready Location, then reloads once", () =>
+  Effect.gen(function* () {
+    engine.busy = false
+    const before = engine.reloads
+    const directory = (yield* Location.Service).directory
+    deliver(buildReloadRequest({ origin: "credential-recovery", generation: 30, scope: "global", items: [], reason: "credential recovery (pull-timeout)" }))
+    yield* settled()
+    expect(reports().some((report) => report?.type === "codepuppy.reload.report" && report.generation === 30)).toBe(false)
+    expect(engine.reloads).toBe(before)
+    yield* activate(CodePuppyExt)
+    yield* until(() => engine.reloads > before)
+    yield* settled()
+    expect(engine.reloads).toBe(before + 1)
+    expect(reports().at(-1)).toEqual({ type: "codepuppy.reload.report", generation: 30, scope: "global", outcome: "reloaded", directories: [directory] })
+  }),
+)

@@ -2,7 +2,6 @@ import { describe, expect, test } from "bun:test"
 import { initialSelfHealState, noteSpawn, SELF_HEAL_MAX_ATTEMPTS } from "./sidecar-self-heal"
 import type { SidecarGenerationState } from "../preload/types"
 import {
-  createDeferredRespawn,
   armRespawnGenerationTerminal,
   createSidecarRespawnQueue,
   planUnhealthyForkRetry,
@@ -37,15 +36,54 @@ describe("sidecar respawn triggers", () => {
       runs.push(trigger)
       if (runs.length === 1) await first
       return true
-    })
+    }, () => 0)
 
-    const active = request("byok-change")
-    request("credential-change")
-    request("provider-change")
+    const active = request({ trigger: "byok-change", observedGeneration: 0 })
+    request({ trigger: "credential-change", observedGeneration: 0 })
+    request({ trigger: "provider-change", observedGeneration: 0 })
     release()
     await active
     await new Promise((resolve) => setTimeout(resolve, 0))
     expect(runs).toEqual(["byok-change", "credential-change"])
+  })
+
+  // DESIGN-v033-core-reliability §4.6:一次 fork 重读全部环境与凭据 ⇒ 在它开始之前观察到的请求已被它覆盖,丢弃;之后观察到的才再起一次。
+  test("requests observed before the latest started fork are dropped; one observed after it runs a single follow-up", async () => {
+    let forkStarted = 0
+    const gates: Array<() => void> = []
+    const gate = () => new Promise<void>((resolve) => gates.push(resolve))
+    const turns = async () => { for (let turn = 0; turn < 5; turn++) await new Promise<void>((resolve) => setImmediate(resolve)) }
+    const runs: SidecarRespawnTrigger[] = []
+    const request = createSidecarRespawnQueue(async (trigger) => {
+      runs.push(trigger)
+      await gate() // the old engine is stopping
+      forkStarted++ // this fork reads the environment and credentials now
+      await gate() // health
+      return true
+    }, () => forkStarted)
+
+    // a burst all observed while generation 0 served: the first fork covers the rest
+    const first = request({ trigger: "byok-change", observedGeneration: 0 })
+    request({ trigger: "credential-change", observedGeneration: 0 })
+    request({ trigger: "provider-change", observedGeneration: 0 })
+    gates.shift()!(); await turns()
+    gates.shift()!(); await first; await turns()
+    expect(runs).toEqual(["byok-change"])
+
+    // one observed before fork 2 began (covered) and one observed after it (must run): exactly one follow-up
+    const second = request({ trigger: "host-code", observedGeneration: 1 })
+    request({ trigger: "identity-change", observedGeneration: 1 })
+    gates.shift()!(); await turns()
+    request({ trigger: "provider-change", observedGeneration: 2 })
+    gates.shift()!(); await turns()
+    expect(runs).toEqual(["byok-change", "host-code", "provider-change"])
+    gates.shift()!(); await turns()
+    gates.shift()!(); await second
+    expect(runs).toEqual(["byok-change", "host-code", "provider-change"])
+
+    // nothing running and the request is older than the latest started fork ⇒ no fork
+    expect(await request({ trigger: "byok-change", observedGeneration: 1 })).toBe(true)
+    expect(runs).toHaveLength(3)
   })
 })
 
@@ -227,27 +265,6 @@ describe("respawn generation terminal", () => {
   })
 })
 
-
-// SPEC-stored-credentials-fence §4.2(② 审查第 1 条):引擎拉取凭据表超时 / 主进程读不出表时请求的 credential-change 重启,在 boot 那一代
-// main 的重启队列还没建好时不能丢 —— 记下,队列建好后补发一次(同 pendingAuthRespawn)。
-describe("createDeferredRespawn", () => {
-  test("队列建好之前的请求记下、建好时补发恰好一次;之后的请求直接转给队列", () => {
-    const deferred = createDeferredRespawn()
-    deferred.request("credential-change")
-    deferred.request("credential-change")
-    const sent: string[] = []
-    deferred.attach((trigger) => void sent.push(trigger))
-    expect(sent).toEqual(["credential-change"])
-    deferred.request("credential-change")
-    expect(sent).toEqual(["credential-change", "credential-change"])
-  })
-  test("没有请求过 ⇒ 建好时什么都不补", () => {
-    const deferred = createDeferredRespawn()
-    const sent: string[] = []
-    deferred.attach((trigger) => void sent.push(trigger))
-    expect(sent).toEqual([])
-  })
-})
 
 // Unit: Effect waiters from both generations must settle even when the respawn cannot retry.
 test.each(["unhealthy", "recovery-required", "retry-exhausted", "spawn-throw", "enforcement-gap"])("respawn readiness rejects abandoned and current waiters on %s", async outcome => {

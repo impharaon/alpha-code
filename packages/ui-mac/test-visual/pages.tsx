@@ -4,7 +4,7 @@
 // 顶栏 / 窄轨 / 侧栏由 `.pv-*` 画的静态占位代替(那是壳车道的东西,这里只用来核对页面的位置与留白)。
 import type { ApprovalRequest as PermissionV2Request } from "../src/shared/engine-types"
 import { render } from "solid-js/web"
-import { createSignal, type JSX } from "solid-js"
+import { createSignal, For, type JSX } from "solid-js"
 import { MemoryRouter, Route } from "@solidjs/router"
 import catalogJson from "../src/main/codepuppy-models.json"
 import producer from "../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v4/fixtures/producer/model-catalog.json"
@@ -18,6 +18,7 @@ import { PermissionDialog } from "../src/renderer/codepuppy-ui/PermissionDialog"
 import { CodePuppyComposerRuntime } from "../src/renderer/codepuppy-ui/codepuppy-composer"
 import { CodePuppyOnboarding } from "../src/renderer/codepuppy-ui/CodePuppyOnboarding"
 import { AutomationPanel } from "../src/renderer/automations/automation-panel"
+import { Tooltip } from "../src/renderer/codepuppy-ui/Tooltip"
 import { setAutomationOpen } from "../src/renderer/automations/automation-state"
 import { createSettingsStore, SettingsPage } from "../src/renderer/features/settings"
 import { CODEPUPPY_SETTINGS_DEFAULTS } from "../src/shared/settings-adapters"
@@ -101,6 +102,12 @@ Object.defineProperty(window, "api", {
     cloudSync: async () => ({ schedules: null, pulled: { pulled: 0 } }),
     loginItem: async () => ({ openAtLogin: false }),
     pauseAll: async () => ({ ok: true }),
+    // automation-panel.browser.test.ts 断言「立即运行」只跑一次:调用记在页面上供它读。
+    runNow: async (id: string) => {
+      const calls = ((window as unknown as { __runNowCalls?: string[] }).__runNowCalls ??= [])
+      calls.push(id)
+      return { ok: true }
+    },
   },
   workspaceDefaultDir: async () => "/Users/me/default-ws",
   },
@@ -282,6 +289,45 @@ function Page(): JSX.Element {
         <MemoryRouter root={(p) => <><AutomationPanel serverKey={() => "sidecar"} />{p.children}</>}>
           <Route path="*" component={() => <div />} />
         </MemoryRouter>
+      </Chrome>
+    )
+  }
+  if (scene === "hub-native") {
+    // 定制中心「本机文件」行(#1940):行内结构与 extension-hub.tsx 的 NativeRow 相同 —— 名称 + Tooltip 包着的目录小字,
+    // 那份结构由 hub-three-pages.cases.ts 在真 ExtensionHub 里钉住;这里只把它放进生产页面外框与生产 CSS,在真浏览器里量版式。
+    const deep = "~/work/clients/acme-corp/monorepo/packages/web-frontend/.claude/skills"
+    const rows = [
+      { name: "review-pr", directory: deep, desc: "审查拉取请求，按严重程度列出问题和修改建议" },
+      { name: "notify-on-finish", directory: ".opencode", desc: "任务结束时发系统通知" },
+      { name: "generate-release-notes-from-merged-pull-requests", directory: deep, desc: "把合并的拉取请求整理成发布说明" },
+      { name: "release-notes", directory: "~/.config/opencode", desc: "生成发布说明" },
+    ]
+    return (
+      <Chrome title="定制中心" sidebar>
+        <div class="a-ui codepuppy-page codepuppy-ext-page">
+          <div class="codepuppy-ext-scroll">
+            <div class="codepuppy-ext-center">
+              <div class="codepuppy-ext-grid" data-group="installed">
+                <For each={rows}>
+                  {(row) => (
+                    <div class="codepuppy-ext-kit" data-native-entry={row.name} data-clickable="">
+                      <span class="codepuppy-ext-kit-ic">{row.name[0]!.toUpperCase()}</span>
+                      <div class="codepuppy-ext-kit-body">
+                        <div class="codepuppy-ext-kit-ttl">
+                          <b data-native-name="">{row.name}</b>
+                          <Tooltip label={`${row.directory}/${row.name}/SKILL.md`}>
+                            <span class="codepuppy-ext-st" data-native-directory="">{row.directory}</span>
+                          </Tooltip>
+                        </div>
+                        <div class="codepuppy-ext-kit-desc">{row.desc}</div>
+                      </div>
+                    </div>
+                  )}
+                </For>
+              </div>
+            </div>
+          </div>
+        </div>
       </Chrome>
     )
   }

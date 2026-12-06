@@ -444,6 +444,16 @@ describe("MCP failure codes, project filtering, server switching", () => {
     ])
   })
 
+  test("sessions listed when a folder loads are located before anyone opens them (#1957)", async () => {
+    const engine = fakeEngine()
+    engine.state.sessions = [sessionInfo(), sessionInfo("ses_unopened")]
+    const sync = createEngineSync({ client: createEngineClient(SIDECAR, { fetch: engine.fetch }) })
+    await sync.directory(D).ready()
+    // 第一次点开同一工作区里没开过的会话:它所在的目录已经知道,工作区键不会短暂变成未知。
+    expect(sync.session.directoryOf("ses_unopened")).toBe(D)
+    expect(sync.session.state("ses_unopened")).toBe(sync.directory(D).state)
+  })
+
   test("opening a session that no longer exists raises sessionNotFound instead of throwing", async () => {
     const engine = fakeEngine()
     const sync = createEngineSync({ client: createEngineClient(SIDECAR, { fetch: engine.fetch }) })

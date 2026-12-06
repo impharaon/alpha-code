@@ -177,10 +177,12 @@ const engineFixture = await import("./fake-engine.fixture")
 type EngineRoute = import("./fake-engine.fixture").EngineRoute
 
 /* ── 假引擎上的这一段对话 ───────────────────────────────────────────────────── */
+/** 不在 DIRECTORY 里的那段会话(切过去 = 换工作区)。 */
+const ELSEWHERE = { session: "ses_elsewhere", directory: "/tmp/elsewhere" }
 const session = (id: string, parentID?: string) => ({
   id,
   projectID: "prj_1",
-  location: { directory: DIRECTORY },
+  location: { directory: id === ELSEWHERE.session ? ELSEWHERE.directory : DIRECTORY },
   title: parentID ? "检查依赖" : "整理架构说明",
   ...(parentID ? { parentID } : {}),
   time: { created: 1, updated: 1 },
@@ -193,7 +195,7 @@ const diffs = [
   { file: "src/a.ts", status: "modified", patch: "+a", additions: 1, deletions: 0 },
   { file: "src/b.ts", status: "added", patch: "+b", additions: 1, deletions: 0 },
 ]
-type Scene = { inbox: unknown[]; forms: unknown[]; active: Record<string, unknown>; ptys: unknown[]; diffs: unknown[] }
+type Scene = { inbox: unknown[]; forms: unknown[]; active: Record<string, unknown>; ptys: unknown[]; diffs: unknown[]; roots?: string[] }
 const defaultScene = (): Scene => ({
   inbox: [{ id: "inb_1", type: "user", payload: { text: "之后再跑一遍测试" }, delivery: "queue", time: { created: 5 } }],
   forms: [
@@ -214,7 +216,7 @@ function sceneRoutes(scene: Scene): EngineRoute[] {
   const json = (value: unknown) => Response.json(value)
   return [
     ["GET", /^\/api\/session\/active$/, () => json({ data: scene.active })],
-    ["GET", /^\/api\/session$/, () => json({ data: [session(SESSION), session(CHILD, SESSION)], cursor: {} })],
+    ["GET", /^\/api\/session$/, () => json({ data: [...(scene.roots ?? [SESSION]).map((id) => session(id)), session(CHILD, SESSION)], cursor: {} })],
     ["GET", /^\/api\/session\/([^/]+)\/message$/, (_, m) => json({ data: m[1] === SESSION ? [...turn].reverse() : [], cursor: {} })],
     ["GET", /^\/api\/session\/([^/]+)\/inbox$/, (_, m) => json({ data: m[1] === SESSION ? scene.inbox : [] })],
     // 撤回一条排队输入:只改收件箱,不推任何引擎事件 —— 排队栏要靠动作做完后的重读更新。
@@ -395,6 +397,58 @@ describe("停靠区挂在会话页的输入框上方(真外壳 + 假引擎)", ()
     await waitFor(() => expect(workspace(host)?.querySelector('section[aria-label="排队的输入"]')).toBeTruthy())
     click(workspace(host)!.querySelector('section[aria-label="排队的输入"] [aria-label="移除"]'))
     await waitFor(() => expect(workspace(host)!.querySelector('section[aria-label="排队的输入"]')).toBeNull())
+  })
+})
+
+describe("切换会话各自保留未发送的草稿", () => {
+  const OTHER = "ses_other"
+  const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+  const input = (host: HTMLElement) => workspace(host)?.querySelector<HTMLTextAreaElement>("textarea") ?? null
+  const typeDraft = (el: HTMLTextAreaElement, value: string) => {
+    el.value = value
+    el.dispatchEvent(new Event("input", { bubbles: true }))
+  }
+  const pasteImage = (el: HTMLTextAreaElement) => {
+    const data = new DataTransfer()
+    data.items.add(new File([Uint8Array.from(atob(PNG), (c) => c.charCodeAt(0))], "草稿截图.png", { type: "image/png" }))
+    el.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, clipboardData: data }))
+  }
+  const thumbs = (host: HTMLElement) => workspace(host)?.querySelectorAll(".a-att-thumb").length ?? 0
+  /** 换会话:离开守卫先等 main 的回执(同上一组),放行后路由才落到目标会话。 */
+  const switchTo = async (shell: Awaited<ReturnType<typeof mountShell>>, sessionID: string) => {
+    const left = main.leaves.length
+    shell.navigate(hrefFor.session("sidecar", sessionID))
+    await waitFor(() => expect(main.leaves.length).toBe(left + 1))
+    main.releaseLeave()
+    await waitFor(() => expect(shell.path()).toBe(hrefFor.session("sidecar", sessionID)))
+  }
+
+  test("新窗口第一次切到没打开过的会话 B、再切到别的项目里的会话,每次回来 A 的文字与附件都在,B 的也在,一条都没发出", async () => {
+    const shell = await mountShell({ ...defaultScene(), inbox: [], forms: [], roots: [SESSION, OTHER, ELSEWHERE.session] })
+    await waitFor(() => expect(input(shell.host) !== null).toBe(true))
+    typeDraft(input(shell.host)!, "QA 第一会话草稿")
+    pasteImage(input(shell.host)!)
+    await waitFor(() => expect(thumbs(shell.host)).toBe(1))
+
+    await switchTo(shell, OTHER)
+    await waitFor(() => expect(input(shell.host)?.value).toBe(""))
+    typeDraft(input(shell.host)!, "QA 第二会话草稿")
+
+    await switchTo(shell, SESSION)
+    await waitFor(() => expect(input(shell.host)?.value).toBe("QA 第一会话草稿"))
+    await waitFor(() => expect(thumbs(shell.host)).toBe(1))
+
+    // 换到别的项目:整个对话工作区随工作区重建,草稿不跟着丢。
+    await switchTo(shell, ELSEWHERE.session)
+    await waitFor(() => expect(input(shell.host)?.value).toBe(""))
+    await switchTo(shell, SESSION)
+    await waitFor(() => expect(input(shell.host)?.value).toBe("QA 第一会话草稿"))
+    await waitFor(() => expect(thumbs(shell.host)).toBe(1))
+
+    await switchTo(shell, OTHER)
+    await waitFor(() => expect(input(shell.host)?.value).toBe("QA 第二会话草稿"))
+    expect(thumbs(shell.host)).toBe(0)
+    expect(shell.engine.calls.filter((call) => /\/prompt$/.test(call.path))).toEqual([])
   })
 })
 

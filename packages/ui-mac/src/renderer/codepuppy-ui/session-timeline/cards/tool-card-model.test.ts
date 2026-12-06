@@ -205,6 +205,41 @@ describe("REQ-125 C6/#879 identity 分派与四态", () => {
   })
 })
 
+// DESIGN-v033-shell-layout-a11y §4.20(`#1669` 子观察):没有快照的历史工具卡用原始技术名作卡名,旧前缀照样可见。
+// 只给无快照分支一张封闭的两条显示别名表;其余原样,来源仍是未知、仍是 metadata-only;快照里的 technical-id 是
+// 持久事实,开发者详情不改写(ADR-041 决策 4,§10 R28)。
+describe("§4.20 历史工具卡的旧名只在显示上换成现名", () => {
+  test("无快照:两个旧前缀换成现名,其余原样;分类与隐藏理由不变", () => {
+    const cases: Array<[string, string]> = [
+      ["alpha_cloud_access", "codepuppy_cloud_access"],
+      ["cloud_cloud_dispatch", "cloud_dispatch"],
+      ["cloud_cloud_web_search", "cloud_web_search"],
+      ["calendar_lookup", "calendar_lookup"],
+      ["my_alpha_tool", "my_alpha_tool"],
+      ["cloud_dispatch", "cloud_dispatch"],
+    ]
+    for (const [technical, shown] of cases) {
+      const dispatch = toolCardDispatchOf(part(technical, undefined, null))
+      expect({ technical, name: dispatch.name }).toEqual({ technical, name: shown })
+      expect([dispatch.kind, dispatch.category, dispatch.metadataOnly, dispatch.hiddenReason]).toEqual(["unknown", "unknown", true, "no-snapshot"])
+    }
+  })
+
+  test("别名之后仍经同一道名称清洗:控制字符与双向覆盖字符被剥离", () => {
+    expect(toolCardDispatchOf(part("alpha_\u202ereload\u0007", undefined, null)).name).toBe("codepuppy_reload")
+  })
+
+  test("有快照的卡不走别名;开发者详情里的 technical-id 是持久事实,原样显示", () => {
+    const display: ToolDisplaySnapshotV1 = {
+      identity: { source: "plugin", origin: "pkg", name: "alpha_reload" },
+      technicalId: "alpha_reload",
+      authority: { kind: "not-asserted" },
+    }
+    expect(toolCardDispatchOf(part("alpha_reload", undefined, display)).name).toBe("alpha_reload")
+    expect(toolDevDetailsOf(part("alpha_reload", undefined, display))!.technicalId).toBe("alpha_reload")
+  })
+})
+
 describe("REQ-125 C6 头部投影(逐分支的数据差异)", () => {
   test("read/edit/write 取文件名与目录;bash 取命令与退出码;grep/glob 取计数", () => {
     const read = toolCardHeadOf(part("read", { status: "completed", input: { filePath: "/a/b/c.py" } }))

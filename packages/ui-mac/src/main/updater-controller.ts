@@ -82,6 +82,11 @@ type UpdaterPersistence = {
 
 export function createUpdaterController(input: {
   enabled: boolean
+  /**
+   * 持久化的就绪记录能不能恢复成可安装的 ready(缺省可以)。未获正式签名的生产 Windows 传 false:记录照常判定、
+   * 留决策日志,比当前新的保留(keep-disabled),但不出现安装入口。
+   */
+  restorable?: boolean
   currentVersion: string
   backend: UpdaterBackend
   persistence: UpdaterPersistence
@@ -155,7 +160,7 @@ export function createUpdaterController(input: {
         // [ac#1559] 只有比当前版本新的记录才投影成 ready(REQ-147 AC2 跨重启恢复);旧于或等于当前的
         // 记录(已装完 / 陈旧)清掉,照常检查。恢复出来的 ready 不让 check() 早退,后台检查照常重判。
         const newer = input.backend.isNewer(ready.version)
-        const restore = newer && input.enabled
+        const restore = newer && input.enabled && input.restorable !== false
         input.log?.("updater restore decision", {
           version: ready.version,
           currentVersion: input.currentVersion,

@@ -38,6 +38,16 @@ Bun.plugin({
   },
 })
 
+// 设计系统的 toast 落在 solid-sonner;本文件不挂 Toaster,把发出去的通知按种类与标题记下来 —— 那就是用户读到的那句话。
+const toasts: Array<{ kind: string; title: string }> = []
+const sonnerToast = Object.assign((title: string) => void toasts.push({ kind: "default", title }), {
+  success: (title: string) => void toasts.push({ kind: "success", title }),
+  error: (title: string) => void toasts.push({ kind: "error", title }),
+  info: (title: string) => void toasts.push({ kind: "info", title }),
+  dismiss: () => {},
+})
+mock.module("solid-sonner", () => ({ toast: sonnerToast, Toaster: () => null }))
+
 const { ActivityPill } = await import("../src/renderer/features/activity/index")
 const { AccountUsagePage } = await import("../src/renderer/features/account/index")
 // 与页面导入的是同一个模块实例:共享的账户现值与登录态订阅是模块级的,账户用例之间要清掉。
@@ -129,6 +139,42 @@ describe("ActivityPill", () => {
     feed.push({ revision: 2, upserts: [], removed: ["a", "done"] })
     await flush(10)
     expect(host.querySelector(".cp-activity__trigger")).toBeNull()
+  })
+
+  // DESIGN-v033-shell-layout-a11y §4.17(`#1908` 补-活动来源):两个同名任务只能靠来源分开 —— 有项目目录的条目在说明里写项目名。
+  test("同名任务分得出来源:有项目目录的条目在说明里写项目名,没有的不写", async () => {
+    const feed = activityApi({
+      revision: 1,
+      items: [
+        item("m1", "running", { kind: "mcp-task", title: "同步议题", origin: { directory: "/work/billing-api" } }),
+        item("m2", "running", { kind: "mcp-task", title: "同步议题", origin: { directory: "/work/mobile-app/", sessionID: "ses_9" } }),
+        item("m3", "running", { kind: "mcp-task", title: "同步议题" }),
+      ],
+    })
+    mount(() => ActivityPill({ now: () => 1 }))
+    feed.release()
+    await flush(10)
+    click(host.querySelector(".cp-activity__trigger"))
+    await flush(20)
+    const meta = (id: string) => text(document.body.querySelector(`[data-activity-id="${id}"] .cp-activity__meta`))
+    expect(meta("m1")).toContain("billing-api")
+    expect(meta("m1")).not.toContain("mobile-app")
+    expect(meta("m2")).toContain("mobile-app")
+    expect(meta("m2")).not.toContain("billing-api")
+    expect(meta("m3")).not.toContain("billing-api")
+    expect(meta("m3")).not.toContain("mobile-app")
+    expect(meta("m1")).not.toBe(meta("m2"))
+  })
+
+  // DESIGN-v033-shell-layout-a11y §4.17(`#1975`):弹层固定 300px,内容自定的 320px 最小宽度把取消、回跳按钮画到了面板与窗口
+  // 之外。happy-dom 不做布局,这里钉住承载几何的那几条声明:内容不自定最小宽度、窄窗口也不比视口宽、动作列不被挤压。
+  test("弹层内容跟随设计系统弹层的宽度:不自定最小宽度,窄窗口不越出视口,动作列不收缩", async () => {
+    const css = await Bun.file(new URL("../src/renderer/features/activity/activity.css", import.meta.url)).text()
+    const rule = (selector: string) => css.match(new RegExp(`^${selector.replaceAll(".", "\\.")}\\s*\\{([^}]*)\\}`, "m"))?.[1]
+    expect(rule(".cp-activity")).toBeDefined()
+    expect(rule(".cp-activity")).not.toContain("min-width")
+    expect(rule(".cp-activity")).toContain("max-width: calc(100vw - 24px)")
+    expect(rule(".cp-activity__actions")).toMatch(/(^|;)\s*flex:\s*none\s*(;|$)/)
   })
 
   test("有来源对话的条目可以回到那段对话", async () => {
@@ -476,6 +522,30 @@ describe("RuntimesPage", () => {
     await flush(10)
     expect(installs).toEqual(["sensevoice"])
     expect(opened).toEqual(["wsl"])
+  })
+
+  // DESIGN-v033-shell-layout-a11y §4.16(`#1974`):主动取消下载不是失败 —— 给一句「已取消」,不报「没能安装」;真正的失败照旧报错。
+  test("主动取消下载给「已取消」提示,不报「没能安装」;真正的失败照旧报错", async () => {
+    toasts.length = 0
+    const results = [{ ok: false, code: "cancelled" }, { ok: false, code: "failed", message: "relay refused" }]
+    api({
+      runtimes: {
+        status: async () => [{ id: "sensevoice", state: "missing", version: "2024-07-17", actions: ["install"] }],
+        installOrUpdate: async () => results.shift(),
+        onChange: () => () => {},
+      },
+    })
+    mount(() => RuntimesPage({}))
+    await flush(30)
+    click(byText(host, "button", "安装"))
+    await flush(30)
+    expect(toasts).toEqual([{ kind: "info", title: "已取消下载本地语音识别模型" }])
+    click(byText(host, "button", "安装"))
+    await flush(30)
+    expect(toasts).toEqual([
+      { kind: "info", title: "已取消下载本地语音识别模型" },
+      { kind: "error", title: "没能安装本地语音识别模型" },
+    ])
   })
 })
 

@@ -11,7 +11,7 @@
 
 import { afterAll, beforeEach, expect, mock, test } from "bun:test"
 import { createHash, generateKeyPairSync, sign } from "node:crypto"
-import { mkdtempSync, rmSync } from "node:fs"
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -32,6 +32,9 @@ let installs = 0
 let failDownload = false
 let alterDirectFeed = false
 const requests: string[] = []
+const logs: { message: string; data?: unknown }[] = []
+// app.getPath("userData"):旧版物理更新记录(§4.19)住在它的根下,每个用例自己清。
+const userData = mkdtempSync(join(tmpdir(), "updater-wiring-userdata-"))
 const dialogs: { message: string }[] = []
 const errorBoxes: { title: string; content: string }[] = []
 const { SemVer } = createRequire(createRequire(import.meta.url).resolve("electron-updater"))("semver") as {
@@ -103,7 +106,7 @@ const autoUpdater = {
 
 mock.module("electron", () => {
   const electron = {
-    app: { get isPackaged() { return packaged }, getVersion: () => currentVersion, getPath: () => tmpdir() },
+    app: { get isPackaged() { return packaged }, getVersion: () => currentVersion, getPath: () => userData },
     dialog: { showErrorBox(title: string, content: string) { errorBoxes.push({ title, content }) }, showMessageBox: async (options: { message: string }) => { dialogs.push(options); return { response: 1 } } },
     net: { async fetch(url: string) {
       requests.push(url)
@@ -124,7 +127,15 @@ function setPackaged(value: boolean) {
   mock.module("./constants", () => ({ CHANNEL: "prod", UPDATER_ENABLED: value }))
 }
 setPackaged(true)
-mock.module("./logging", () => ({ getLogger: () => ({ log() {}, warn() {}, error() {} }) }))
+mock.module("./logging", () => ({
+  getLogger: () => ({
+    log(message: string, data?: unknown) {
+      logs.push({ message, data })
+    },
+    warn() {},
+    error() {},
+  }),
+}))
 mock.module("./store", () => ({ getStore: () => ({ get: () => record, set(_key: string, value: { version: string }) { record = value }, delete() { record = undefined } }) }))
 mock.module("../../../../docs/contracts/desktop-release-manifest.trust.json", () => ({ default: trust }))
 
@@ -132,9 +143,17 @@ const appData = mkdtempSync(join(tmpdir(), "updater-wiring-"))
 const { initCodePuppyEnvironment, __resetCodePuppyEnvironmentForTests } = await import("./codepuppy-environment")
 initCodePuppyEnvironment({ userDataPath: appData + "/userData", isPackaged: true, channel: "prod", appDataDir: appData, env: {} })
 const { setupAutoUpdater, showUpdaterDialog } = await import("./updater")
+const legacyFile = () => join(userData, "opencode.updater")
+const restoreDecisions = () => logs.filter((entry) => entry.message === "updater restore decision").map((entry) => entry.data)
+const discards = () => logs.filter((entry) => entry.message === "updater legacy record discarded").map((entry) => entry.data)
 
-afterAll(() => rmSync(appData, { recursive: true, force: true }))
+afterAll(() => {
+  rmSync(appData, { recursive: true, force: true })
+  rmSync(userData, { recursive: true, force: true })
+})
 beforeEach(() => {
+  logs.length = 0
+  rmSync(legacyFile(), { force: true })
   feeds.length = 0
   host = undefined
   failingHosts = new Set()
@@ -290,4 +309,95 @@ test("未打包 Windows 开发 harness 保持 disabled,不误套生产手动下�
   expect(await controller.check()).toEqual({ status: "disabled" })
   expect(feeds).toHaveLength(0)
   expect(errorBoxes).toEqual([])
+})
+
+// ── DESIGN-v033-shell-layout-a11y §4.19(`#1559`):旧版更新记录交给更新器判定并留日志 ────────────────────────
+// 旧版物理存储是 userData 根下的 `opencode.updater`(键 `ready`)。生产 setupAutoUpdater 的 persistence 读到它就先写进当代位置、
+// 随即删旧文件,判定与决策日志仍只在恢复控制器(isNewer + 「updater restore decision」)。三个分支都不留旧文件;
+// 读不出或形状不对就当没有,同样删掉。改回「persistence 只读当代记录」⇒ 下面每一条都红。
+
+test("§4.19 旧记录比当前新 ⇒ 移进当代位置并删旧文件,恢复成就绪,留一条同形的决策日志", async () => {
+  writeFileSync(legacyFile(), JSON.stringify({ ready: { version: "0.3.0" } }))
+  const controller = setupAutoUpdater(async () => {})
+  expect(await controller.start()).toEqual({ status: "ready", version: "0.3.0" })
+  expect(record).toEqual({ version: "0.3.0" })
+  expect(existsSync(legacyFile())).toBe(false)
+  expect(restoreDecisions()).toEqual([{ version: "0.3.0", currentVersion: "0.2.7", decision: "restore-ready" }])
+})
+
+test("§4.19 旧记录不新于当前 ⇒ 清掉当代记录、删旧文件、照常检查,留 clear-not-newer 日志", async () => {
+  writeFileSync(legacyFile(), JSON.stringify({ ready: { version: "0.2.5" } }))
+  const controller = setupAutoUpdater(async () => {})
+  expect(await controller.start()).toEqual({ status: "up-to-date" })
+  expect(record).toBeUndefined()
+  expect(existsSync(legacyFile())).toBe(false)
+  expect(restoreDecisions()).toEqual([{ version: "0.2.5", currentVersion: "0.2.7", decision: "clear-not-newer" }])
+})
+
+test("§4.19 更新停用时旧记录比当前新 ⇒ 保留当代记录、删旧文件,留 keep-disabled 日志", async () => {
+  setPackaged(false)
+  __resetCodePuppyEnvironmentForTests()
+  initCodePuppyEnvironment({ userDataPath: appData + "/userData", isPackaged: false, channel: "prod", appDataDir: appData, env: {} })
+  writeFileSync(legacyFile(), JSON.stringify({ ready: { version: "0.3.1" } }))
+  const controller = setupAutoUpdater(async () => {})
+  expect(await controller.start()).toEqual({ status: "disabled" })
+  expect(record).toEqual({ version: "0.3.1" })
+  expect(existsSync(legacyFile())).toBe(false)
+  expect(restoreDecisions()).toEqual([{ version: "0.3.1", currentVersion: "0.2.7", decision: "keep-disabled" }])
+})
+
+// 版本号不是 SemVer 也算坏记录(R1 Major):不能先迁进当代位置、再让 isNewer 在 start() 里抛错中断启动检查。
+test.each([
+  ["{not json", "unreadable"],
+  [JSON.stringify({ ready: { version: 7 } }), "invalid-shape"],
+  [JSON.stringify({ ready: { version: "invalid" } }), "invalid-version"],
+])("§4.19 旧文件读不出、形状不对或版本号不是 SemVer(%s)⇒ 当作没有、照样删掉、照常检查,不出决策,留一条丢弃日志", async (bad, reason) => {
+  writeFileSync(legacyFile(), bad)
+  const controller = setupAutoUpdater(async () => {})
+  expect(await controller.start()).toEqual({ status: "up-to-date" })
+  expect(record).toBeUndefined()
+  expect(existsSync(legacyFile())).toBe(false)
+  expect(restoreDecisions()).toEqual([])
+  expect(discards()).toEqual([{ reason }])
+})
+
+test("§4.19 旧文件在但没有 ready 记录(旧版清过记录后的空存储)⇒ 删掉,不算坏记录,不出任何日志", async () => {
+  writeFileSync(legacyFile(), JSON.stringify({}))
+  const controller = setupAutoUpdater(async () => {})
+  expect(await controller.start()).toEqual({ status: "up-to-date" })
+  expect(existsSync(legacyFile())).toBe(false)
+  expect(restoreDecisions()).toEqual([])
+  expect(discards()).toEqual([])
+})
+
+// 未获正式签名的生产 Windows 同样清理旧文件并留同形的决策日志(R1 Minor);记录不恢复成就绪,安装路径照旧不出现。
+test.each([
+  ["0.3.0", { version: "0.3.0" }, "keep-disabled"],
+  ["0.2.5", undefined, "clear-not-newer"],
+] as const)("§4.19 生产 Windows 手动更新:旧记录 %s ⇒ 删旧文件、留决策日志,启动照旧给手动下载指引,不下载不安装", async (legacy, kept, decision) => {
+  Object.defineProperty(process, "platform", { value: "win32", configurable: true })
+  updateAvailable = true
+  writeFileSync(legacyFile(), JSON.stringify({ ready: { version: legacy } }))
+  const controller = setupAutoUpdater(async () => {})
+  const state = await controller.start()
+  expect(state.status).toBe("error")
+  if (state.status !== "error") throw new Error("manual guidance missing")
+  expect(state.message).toContain("手动")
+  expect(record).toEqual(kept)
+  expect(existsSync(legacyFile())).toBe(false)
+  expect(restoreDecisions()).toEqual([{ version: legacy, currentVersion: "0.2.7", decision }])
+  await expect(controller.install()).rejects.toThrow()
+  expect(feeds).toEqual([])
+  expect(downloads).toBe(0)
+  expect(installs).toBe(0)
+})
+
+test("§4.19 当代记录在、旧文件也在(上次在两步之间中断)⇒ 以当代记录为准,顺手删旧文件", async () => {
+  record = { version: "0.3.0" }
+  writeFileSync(legacyFile(), JSON.stringify({ ready: { version: "0.1.0" } }))
+  const controller = setupAutoUpdater(async () => {})
+  expect(await controller.start()).toEqual({ status: "ready", version: "0.3.0" })
+  expect(record).toEqual({ version: "0.3.0" })
+  expect(existsSync(legacyFile())).toBe(false)
+  expect(restoreDecisions()).toEqual([{ version: "0.3.0", currentVersion: "0.2.7", decision: "restore-ready" }])
 })

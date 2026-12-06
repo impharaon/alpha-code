@@ -33,6 +33,7 @@ export function RuntimesPage(props: { onOpenSettings?: (id: RuntimeId) => void }
     const result = await runtimesService.installOrUpdate(runtime.id)
     setStarting(undefined)
     if (result.ok) toast.success(`${NAME[runtime.id].title}已就绪`)
+    else if (result.code === "cancelled") toast.info(`已取消下载${NAME[runtime.id].title}`)
     else if (result.code === "busy") toast.info("已经在下载了")
     else toast.error(`没能安装${NAME[runtime.id].title}`, result.message)
     void refetch()

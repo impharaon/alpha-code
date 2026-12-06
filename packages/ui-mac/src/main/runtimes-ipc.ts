@@ -39,6 +39,8 @@ export function createRuntimes(deps: {
   const listeners = new Set<() => void>()
   const inflight = new Map<RuntimeId, { controller: AbortController; done: number; total?: number; error?: string }>()
   const failures = new Map<RuntimeId, string>()
+  /** 每个组件的下载尝试次数,只在本进程内递增(§4.16,`#1976`):每次尝试是独立的活动条目,用时从这一次算起。 */
+  const attempts = new Map<RuntimeId, number>()
   const changed = () => {
     for (const listener of listeners) listener()
   }
@@ -156,7 +158,9 @@ export function createRuntimes(deps: {
       const running: { controller: AbortController; done: number; total?: number } = { controller, done: 0, total: pin.bytes }
       inflight.set(id, running)
       failures.delete(id)
-      const activityId = `runtime-download:${id}`
+      const attempt = (attempts.get(id) ?? 0) + 1
+      attempts.set(id, attempt)
+      const activityId = `runtime-download:${id}:${attempt}`
       const report = (status: "running" | "success" | "error" | "cancelled", error?: string) =>
         hub.upsert(
           { id: activityId, kind: "runtime-download", title: LABEL[id], status, progress: { done: running.done, total: running.total, unit: "bytes" }, ...(error ? { error } : {}) },
@@ -179,12 +183,14 @@ export function createRuntimes(deps: {
           report("success")
           return { ok: true }
         }
-        const reason = delivery.failure?.detail ?? delivery.result.error
-        if (delivery.result.error === "cancelled") report("cancelled")
-        else {
-          failures.set(id, reason)
-          report("error", reason)
+        // 用户主动取消不是失败:不记失败、不出「重试」(§4.16,`#1974`)。
+        if (delivery.result.error === "cancelled") {
+          report("cancelled")
+          return { ok: false, code: "cancelled" }
         }
+        const reason = delivery.failure?.detail ?? delivery.result.error
+        failures.set(id, reason)
+        report("error", reason)
         return { ok: false, code: "failed", message: reason }
       } finally {
         inflight.delete(id)

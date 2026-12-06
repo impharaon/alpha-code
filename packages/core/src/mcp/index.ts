@@ -9,7 +9,7 @@ import { ephemeral } from "@opencode/schema/event"
 import type { Session } from "@opencode/schema/session"
 import type { Transport } from "@modelcontextprotocol/client"
 import { computeScopeUnion } from "@modelcontextprotocol/client"
-import { createHash } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
 import {
   Clock,
@@ -59,6 +59,7 @@ import { readFileSync } from "node:fs"
 import { withFailureCode } from "@opencode/schema/codepuppy-net-failure"
 import { tryCodePuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import { declaredFirstPartyTools, listedFirstPartyTools, listsDeclaration, sameTool, type DeclaredTool } from "./codepuppy-first-party-mcp.js"
+import { Tool as ToolSchema } from "@opencode/schema/tool" // codepuppy(#1775): the App call's preparation id
 import { connectorLocalLaunch } from "./codepuppy-local-launch.js" // codepuppy(#1760)
 import { publishedConnectorLaunchHost } from "@opencode/util/codepuppy-connector-launch"
 import type { PinnedFilesCallPreparation } from "@opencode/util/codepuppy-connector-launch"
@@ -1667,8 +1668,11 @@ export const layer = (options?: Options) =>
             ),
           // §4.5: an App call is bound to its view's server and goes through the same permission path as the model's call
           // of that tool, in the view's session; a denial never reaches the server.
-          callTool: (owner, name, args, signal) =>
-            runPromise(
+          callTool: (owner, name, args, signal) => {
+            // codepuppy(#1775) ── DESIGN-v033-plugins-preview-office §4.8: the App call carries its view's session and a trusted
+            // preparation of its own; there is no Tool.Context to report progress to, and cancellation is the bridge's signal.
+            const appCallID = ToolSchema.CallID.make("mcp-app:" + owner.toolCallID + ":" + randomUUID())
+            return runPromise(
               keyed(owner.serverKey, (server) =>
                 authorizeApp({
                   sessionID: owner.sessionID as Session.ID,
@@ -1676,10 +1680,15 @@ export const layer = (options?: Options) =>
                   resources: ["*"],
                   save: ["*"],
                   metadata: { input: args, codepuppyMcpApp: { toolCallID: owner.toolCallID } },
-                }).pipe(Effect.andThen(service.callTool({ server, name, args }))),
+                }).pipe(
+                  Effect.andThen(
+                    service.callTool({ server, name, args, sessionID: owner.sessionID as Session.ID }, undefined, { callID: appCallID, report: async () => {} }),
+                  ),
+                ),
               ),
               { signal },
-            ),
+            )
+          },
           readResource: (serverKey, uri, signal) =>
             runPromise(
               keyed(serverKey, (server) =>

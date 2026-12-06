@@ -287,6 +287,8 @@ export type TimelineRow =
       egressDenied?: { authority: string; detail?: EgressDenialDetail }
       /** `#1572`:引擎结算时认出的网络层(`http` 不在此列 —— 那一层沿用原文案)。缺席 = 认不出,文案不变。 */
       netLayer?: NetFailureLayer
+      /** DESIGN-v033-plugins-preview-office §4.3:引擎随网络层写进前缀的请求主机名;只随 `netLayer` 出现。 */
+      netHost?: string
       /** `#1572`:模型请求一个 HTTP 应答都没拿到、层又认不出(引擎记 `codepuppyNetCode: "unattributed"`)。 */
       netUnattributed?: true
       /** 按错误名、状态码与注册拒绝码认出的原因;缺席 = 认不出,呈现不变。 */
@@ -1135,6 +1137,7 @@ export function turnErrorOf(
   message: string
   egressDenied?: { authority: string; detail?: EgressDenialDetail }
   netLayer?: NetFailureLayer
+  netHost?: string
   netUnattributed?: true
   cause?: TurnErrorCause
   statusCode?: number
@@ -1155,26 +1158,24 @@ export function turnErrorOf(
   // `#1572`:引擎在 processor.ts 结算 APIError 时写进 metadata 的层(只认九个层名;`http` 沿用原文案)。
   const layer = data?.metadata?.codepuppyNetLayer
   const netLayer = isNetFailureLayer(layer) && layer !== "http" ? layer : undefined
+  const host = data?.metadata?.codepuppyNetHost
+  const netHost = netLayer && typeof host === "string" && host ? host : undefined
   const netUnattributed = layer === undefined && data?.metadata?.codepuppyNetCode === "unattributed"
   const statusCode = typeof data?.statusCode === "number" ? data.statusCode : undefined
   // 业务码从 error.code、error.allowance 或 message 尾标读取。OpenAI 有 code 槽；Anthropic 没有，
   // 而且引擎有时把整段 JSON 放在 message、有时放在 responseBody。两条都认，结论不看模型协议。
-  // 状态码缺失仍认已登记的码（有的线路不把 HTTP 402 带到 statusCode）；其它 HTTP 状态不让正文里的码改写原因。
+  // 平台登记码是稳定码：出现即按登记原因呈现，不看状态码（DESIGN-v033-plugins-preview-office §4.3 / R6）。
   const failure = platformFailureOf(raw, body)
   const registered =
     failure.code === "route_usage_stopped" ? "routeStopped" : failure.code === "account_allowance_exhausted" ? "allowance" : undefined
   // `#1588`:围栏拒绝(`#1382`)与分层联网失败(`#1572`)先认,保持它们的呈现 —— 围栏拒绝本身就是 403。
-  const cause =
-    egressDenied || netLayer || netUnattributed
-      ? undefined
-      : registered && (statusCode === 402 || statusCode === undefined)
-        ? registered
-        : turnErrorCauseOf(failed.error.name, statusCode)
+  const cause = egressDenied || netLayer || netUnattributed ? undefined : (registered ?? turnErrorCauseOf(failed.error.name, statusCode))
   return {
     name: failed.error.name,
     message: boundedText(raw, TURN_ERROR_MAX_CHARS).text,
     ...(egressDenied ? { egressDenied } : {}),
     ...(netLayer ? { netLayer } : {}),
+    ...(netHost ? { netHost } : {}),
     ...(netUnattributed ? { netUnattributed: true as const } : {}),
     ...(cause ? { cause } : {}),
     ...(statusCode !== undefined ? { statusCode } : {}),
@@ -1556,12 +1557,13 @@ export function projectTimelineRows(input: TimelineProjectionInput): TimelineRow
       rows.push({
         kind: "turnError",
         key: `turn-error:${userMessage.id}`,
-        rev: `${turnError.name}§${turnError.message}§${turnError.egressDenied?.authority ?? ""}|${turnError.egressDenied?.detail ?? ""}§${turnError.netLayer ?? (turnError.netUnattributed ? "unattributed" : "")}§${turnError.cause ?? ""}§${turnError.statusCode ?? ""}§${turnError.allowance ? `${turnError.allowance.windows.join("+")}|${turnError.allowance.resetAt ?? ""}|${turnError.allowance.resetsInMin ?? ""}` : ""}`,
+        rev: `${turnError.name}§${turnError.message}§${turnError.egressDenied?.authority ?? ""}|${turnError.egressDenied?.detail ?? ""}§${turnError.netLayer ?? (turnError.netUnattributed ? "unattributed" : "")}|${turnError.netHost ?? ""}§${turnError.cause ?? ""}§${turnError.statusCode ?? ""}§${turnError.allowance ? `${turnError.allowance.windows.join("+")}|${turnError.allowance.resetAt ?? ""}|${turnError.allowance.resetsInMin ?? ""}` : ""}`,
         userMessageID: userMessage.id,
         name: turnError.name,
         message: turnError.message,
         ...(turnError.egressDenied ? { egressDenied: turnError.egressDenied } : {}),
         ...(turnError.netLayer ? { netLayer: turnError.netLayer } : {}),
+        ...(turnError.netHost ? { netHost: turnError.netHost } : {}),
         ...(turnError.netUnattributed ? { netUnattributed: true as const } : {}),
         ...(turnError.cause ? { cause: turnError.cause } : {}),
         ...(turnError.statusCode !== undefined ? { statusCode: turnError.statusCode } : {}),

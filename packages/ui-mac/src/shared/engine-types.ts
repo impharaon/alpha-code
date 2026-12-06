@@ -52,7 +52,7 @@ export type SessionStatus =
   | { type: "idle" }
   /** `#1946`(DESIGN-v033 §4.8):bootstrap 由 session.active() 得知忙碌时尚无阶段事实,留空直到下一个事件。 */
   | { type: "busy"; phase?: TurnPhase }
-  | { type: "retry"; attempt: number; message: string; metadata?: { codepuppyNetLayer: string }; next: number }
+  | { type: "retry"; attempt: number; message: string; metadata?: { codepuppyNetLayer: string; codepuppyNetHost?: string } | { codepuppyFailureCode: string }; next: number }
 
 /** 回合阶段:由流上既有事件投影,`since` 取进入该阶段的事件时间;界面只显示已等待时长,不设上限或超时动作。 */
 export type TurnPhase =

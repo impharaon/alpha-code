@@ -205,16 +205,26 @@ export function isCodepuppyFailureCode(value: unknown): value is CodepuppyFailur
   return isNetFailureLayer(value) || (typeof value === "string" && Object.hasOwn(MCP_START_CODES, value))
 }
 
-const FAILURE_PREFIX = /^\[codepuppy:([a-z_-]+)\] /
+const FAILURE_PREFIX = /^\[codepuppy:([a-z_-]+)(?:\|([^\n]*?))?\] /
+// DESIGN-v033-plugins-preview-office §4.3 / R7:可选的 `|host` 段只收 RFC 1123 主机名或 IP 字面量(含 [v6]),总长 ≤ 253。
+const HOST_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i
+const IPV6_LITERAL = /^\[[0-9a-f:.]+\]$/i
 
-/** 生产方:把登记码加在原文前面。 */
-export function withFailureCode(code: CodepuppyFailureCode, text: string): string {
-  return `[codepuppy:${code}] ${text}`
+function isFailureHost(host: string): boolean {
+  if (host.length === 0 || host.length > 253) return false
+  if (IPV6_LITERAL.test(host)) return host.includes(":")
+  return host.split(".").every((label) => HOST_LABEL.test(label))
 }
 
-/** 消费方:读出登记码与去掉前缀后的原文;没有前缀、码没登记都返回 undefined(认不出就不归因)。 */
-export function parseFailureCode(text: string): { code: CodepuppyFailureCode; text: string } | undefined {
+/** 生产方:把登记码(与可选的主机名)加在原文前面;主机名不合文法时整个前缀按无 host 写入。 */
+export function withFailureCode(code: CodepuppyFailureCode, text: string, host?: string): string {
+  return host !== undefined && isFailureHost(host) ? `[codepuppy:${code}|${host}] ${text}` : `[codepuppy:${code}] ${text}`
+}
+
+/** 消费方:读出登记码、主机名与去掉前缀后的原文;没有前缀、码没登记都返回 undefined(认不出就不归因);主机段不合文法按无 host 读回。 */
+export function parseFailureCode(text: string): { code: CodepuppyFailureCode; host?: string; text: string } | undefined {
   const match = FAILURE_PREFIX.exec(text)
   if (!match || !isCodepuppyFailureCode(match[1])) return undefined
-  return { code: match[1], text: text.slice(match[0].length) }
+  const host = match[2]
+  return { code: match[1], ...(host !== undefined && isFailureHost(host) ? { host } : {}), text: text.slice(match[0].length) }
 }

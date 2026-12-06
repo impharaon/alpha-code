@@ -728,7 +728,9 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
                     },
                   ]
                 })
-                pinnedClients.get(client)?.listed(tools)
+                // codepuppy(#1775): a listing that refutes the bundled declaration is logged by tool name only.
+                const refuted = pinnedClients.get(client)?.listed(tools) ?? []
+                if (refuted.length > 0) runFork(Effect.logWarning("managed MCP tools differ from the bundled declaration", { server, tools: refuted }))
                 listed.clear()
                 for (const tool of tools) listed.set(tool.name, tool)
                 return Effect.forEach(

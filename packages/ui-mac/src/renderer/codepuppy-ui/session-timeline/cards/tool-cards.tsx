@@ -914,7 +914,7 @@ export function TurnDiffSummaryRow(props: { row: Extract<TimelineRow, { kind: "d
 
 // ── 回合级错误卡(全宽,纯文本,无动作) ────────────────────────────────────
 function turnNetCopy(row: Extract<TimelineRow, { kind: "turnError" }>): string | undefined {
-  if (row.netLayer) return netFailureCopy(row.netLayer)
+  if (row.netLayer) return netFailureCopy(row.netLayer, row.netHost)
   if (row.netUnattributed) return t("codepuppy.net.unattributed")
   return undefined
 }
@@ -953,8 +953,9 @@ function TurnErrorActions(props: { cause: TurnErrorCause }) {
   }
   const buttons = createMemo(() => {
     if (props.cause === "allowance") return []
-    // 线路停收不是额度问题,充值没用;能做的只有换一个模型。
-    if (props.cause === "routeStopped") return [action("codepuppy.timeline.turnErrorChooseModel", intents.chooseModel)]
+    // 线路停收不是额度问题,充值没用:换一个模型,或等停收恢复后重试(重试走回合卡已有的继续入口)。
+    if (props.cause === "routeStopped")
+      return [action("codepuppy.timeline.turnErrorChooseModel", intents.chooseModel), action("codepuppy.common.retry", resume())]
     if (props.cause === "billing")
       return [
         action("codepuppy.timeline.turnErrorRecharge", intents.recharge),

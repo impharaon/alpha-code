@@ -59,6 +59,7 @@ export function connectorLaunchPresentation(state: ConnectorLaunchState): {
       action: { kind: "auth", label: t("codepuppy.connectorLaunch.authAction") },
       problem: true,
     }
+  // DESIGN-v033-plugins-preview-office §4.4(#1931):非 Git 文件夹只是这个连接器在这里不适用,只在它的详情里说明,不算问题。
   if (failure.kind === "workspace")
     return {
       reason: t(
@@ -67,7 +68,7 @@ export function connectorLaunchPresentation(state: ConnectorLaunchState): {
           : "codepuppy.connectorLaunch.missingWorkspace",
       ),
       action: { kind: "workspace", label: t("codepuppy.connectorLaunch.workspaceAction") },
-      problem: true,
+      problem: failure.reason !== "not-git",
     }
   if (failure.kind === "dependency")
     return {

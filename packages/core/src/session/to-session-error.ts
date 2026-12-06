@@ -57,7 +57,9 @@ export function toSessionError(cause: unknown): SessionError.Error {
         // codepuppy(#1572) ── the network layer Code Puppy's classifier attributes leads the message, for the desktop
         // to read back (parseFailureCode); an unattributed failure keeps upstream's text.
         const net = classifyNetFailure(cause.reason, engineNetFailurePath(cause.reason.url, process.env, tryCodePuppyBootstrap()?.network.egressProxy))
-        return net ? { ...error, message: withFailureCode(net.layer, error.message) } : error
+        // DESIGN-v033-plugins-preview-office §4.3:请求的主机名进前缀的 `|host` 段;URL 解析不了就不带。
+        const host = cause.reason.url && URL.canParse(cause.reason.url) ? new URL(cause.reason.url).hostname : undefined
+        return net ? { ...error, message: withFailureCode(net.layer, error.message, host) } : error
         // codepuppy ── end
       }
       case "ProviderInternal":

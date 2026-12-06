@@ -357,6 +357,17 @@ export function InstalledPackageDetail(props: {
             <Show when={presentation().sourceDetail}>{(detail) => <small>{detail()}</small>}</Show>
           </span>
         </div>
+        <Show when={presentation().upstream}>
+          {(upstream) => (
+            <div class="codepuppy-ext-kv-row" data-package-upstream>
+              <span class="k">{t("codepuppy.ext.packageUpstream")}</span>
+              <span class="v">
+                {t(upstream().key)}
+                <Show when={upstream().detail}>{(detail) => <small>{detail()}</small>}</Show>
+              </span>
+            </div>
+          )}
+        </Show>
         <div class="codepuppy-ext-kv-row">
           <span class="k">{t("codepuppy.ext.detailVersion")}</span>
           <span class="v">{props.pack.version}</span>

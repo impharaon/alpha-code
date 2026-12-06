@@ -638,13 +638,17 @@ export function ExtensionHub(props: {
       setUpdateChecks((current) => ({ ...current, ...Object.fromEntries(rows.map((row) => [row.packageId, row])) }))
       const available = rows.filter((row) => row.status === "available").length
       const unreachable = rows.filter((row) => row.status === "unknown" && row.reason === "unreachable").length
+      // §4.7:目录里已经没有的包没有可比的新版本 —— 说它下架了,不说「已是最新」。
+      const delisted = rows.filter((row) => row.status === "unknown" && row.reason === "not-listed").length
       flash(
         available > 0
           ? t("codepuppy.ext.updatesAvailable", { count: String(available) })
           : unreachable > 0
             ? t("codepuppy.ext.updatesUnreachable", { count: String(unreachable) })
-            : t("codepuppy.ext.updatesNone"),
-        available > 0 ? "info" : unreachable > 0 ? "error" : "success",
+            : delisted > 0
+              ? t("codepuppy.ext.updatesNotListed", { count: String(delisted) })
+              : t("codepuppy.ext.updatesNone"),
+        available > 0 ? "info" : unreachable > 0 ? "error" : delisted > 0 ? "info" : "success",
       )
     } catch {
       flash(t("codepuppy.ext.updatesCheckFailed"), "error")

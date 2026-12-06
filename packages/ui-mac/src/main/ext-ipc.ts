@@ -403,6 +403,7 @@ ipcMain.handle(LOCAL_PACKAGE_READ_CHANNELS.listInstalledPackages, async (): Prom
         version: packageVersionFromRecordsV1(graph, state.records),
         origin: packageNodeRecord(graph, graph.root, state.records)?.origin ?? null,
         ...(graph.source ? { source: graph.source } : {}),
+        ...(graph.upstreamOrigin ? { upstreamOrigin: graph.upstreamOrigin } : {}),
         ...(graph.effect ? { effect: graph.effect } : {}),
         ...(graph.notRunning ? { notRunning: graph.notRunning } : {}),
         ...languageServersOf(graph),

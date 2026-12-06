@@ -26,6 +26,9 @@ export type PackageDeclarationV1 = {
 }
 export type PackageGraphAnnotationsV1 = {
   source?: PackageSourceV1; effect?: PackageEffectV1; notRunning?: PackageNotRunningV1[]; declarations?: PackageDeclarationV1[]
+  /** DESIGN-v033-plugins-preview-office §4.7: a catalog-channel package's own upstream (the manifest's source), display only.
+   *  Never an input to any decision; fields the upstream did not record may be absent. */
+  upstreamOrigin?: PackageSourceV1
 }
 export type InstallOutcomeV1 =
   | { ok: true; packageId: string; displayName: string; source: PackageSourceV1; installed: { kind: "skill" | "mcp" | "command" | "agent"; hostName: string; sourceName: string }[]; notRunning: PackageNotRunningV1[]; alreadyInstalled?: true; resolvedToCatalog?: string }

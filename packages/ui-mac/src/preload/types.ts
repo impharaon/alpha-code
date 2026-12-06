@@ -634,6 +634,8 @@ export type InstalledPackageV1 = {
   origin: string | null
   /** Safe graph presentation fields supplied by the source installation lane. */
   source?: PackageSourceV1
+  /** DESIGN-v033-plugins-preview-office §4.7: a catalog package's own upstream, display only. */
+  upstreamOrigin?: PackageSourceV1
   effect?: PackageEffectV1
   notRunning?: PackageNotRunningV1[]
   /** Design v3.4 R-l: latest runtime state of each package language server, state and safe reason only. */

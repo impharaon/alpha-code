@@ -58,6 +58,14 @@ function originOf(item: InstalledRow) {
   return item.manifest.source.kind === "created" ? "created" as const : item.manifest.provider === "claude-code" ? "imported-claude" as const : "imported" as const
 }
 
+const catalogSourced = (item: InstalledRow) => channelOf(item) === "catalog" || channelOf(item) === undefined && item.manifest.ownership.curated
+/** §4.7: the upstream a catalog package came from before the catalog (the manifest's source), for display only. A listing,
+ *  bundled or created source is the catalog's own packaging and has no upstream. */
+function upstreamOriginOf(item: InstalledRow, publisher: Parameters<typeof sourceOf>[1]) {
+  const source = item.manifest.source
+  return source.kind === "listing" || source.kind === "bundled" || source.kind === "created" ? {} : { upstreamOrigin: sourceOf({ source }, publisher) }
+}
+
 /** Existing IPC presentation is derived; graphs and receipts are never persisted. */
 export function packageView() {
   const rows = installedPackages()
@@ -80,7 +88,7 @@ export function packageView() {
     const notRunning = [...diagnosticNotRunning(item.manifest.diagnostics), ...item.manifest.entries.flatMap(entry => entry.kind === "opencode-plugin" && !item.grants.includes("host-code") ? [{ kind: "plugin" as const, sourceName: entry.sourceName, reason: "native-js-plugin" as const }] : [])]
     return { packageId: item.manifest.id, envelopeDigest: item.digest, installedGraphDigest: item.digest, displayName: native(item) && !item.entries.some(item => item.entry.kind === "cloud") ? undefined : item.manifest.presentation?.displayName ?? item.manifest.name, root, children,
       ...(item.manifest.materialization === "copy" ? { pluginTree: { treeDigest: item.manifest.treeDigest, storeKey: "bundle--" + key } } : { pluginLink: { bindingId: item.manifest.link.bindingId, storeKey: "bundle--" + key } }),
-      ...(native(item) ? {} : { source: channelOf(item) === "catalog" || channelOf(item) === undefined && item.manifest.ownership.curated ? { kind: "catalog" as const } : sourceOf({ source: item.manifest.source }, publisher) }), ...(item.scope === "global" ? {} : { effect: { kind: "project" as const, projectPath: item.scope.project, projectPathHash: item.scopeKey } }),
+      ...(native(item) ? {} : catalogSourced(item) ? { source: { kind: "catalog" as const }, ...upstreamOriginOf(item, publisher) } : { source: sourceOf({ source: item.manifest.source }, publisher) }), ...(item.scope === "global" ? {} : { effect: { kind: "project" as const, projectPath: item.scope.project, projectPathHash: item.scopeKey } }),
       ...(notRunning.length ? { notRunning } : {}),
       declarations: item.entries.flatMap(({ entry, hostName }): PackageDeclarationV1[] => entry.kind === "mcp" || entry.kind === "skill" || entry.kind === "agent" || entry.kind === "command" ? [{ componentId: componentId(item, entry.id), kind: entry.kind, hostName, sourceName: entry.sourceName,
         ...(entry.kind === "mcp" ? { mcp: pluginMcpConfig(entry) } : {}), secretNeeds: item.manifest.secrets.filter(need => need.componentId === entry.id).map(need => ({ needId: need.id, label: need.label })),

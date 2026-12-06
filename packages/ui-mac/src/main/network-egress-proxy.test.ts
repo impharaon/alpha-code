@@ -647,7 +647,7 @@ test("真实 CONNECT 经 main 对话决定后收到靶站字节，拨号前授�
   let dialed = 0
   const { proxy } = await startProxy({ authorize: service.authorized, requestGrant: service.request, dial: testEgressDial((_host, port) => { dialed++; return net.connect(port, "127.0.0.1") }) })
   const card = new Promise<EgressApproval>((resolve) => service.api.subscribe(() => {
-    void service.api.listApprovals({ session: { generation: 1, sessionID: "ses_a", directory: "/project" } }).then((result) => { if (result.ok && result.value[0]) resolve(result.value[0]) })
+    void service.api.listApprovals({ viewer: { kind: "session", session: { generation: 1, sessionID: "ses_a", directory: "/project" }, tree: [{ generation: 1, sessionID: "ses_a", directory: "/project" }] } }).then((result) => { if (result.ok && result.value[0]) resolve(result.value[0]) })
   }))
   try {
     const connecting = connectThrough(proxy.port, `a.example.com:${target.port}`)
@@ -788,7 +788,7 @@ test("路由查询中全 allow 变为混合档时回到真实对话卡片，决�
   configureEgressGrantApproval(service)
   await service.api.setTier({ session, tier: "allow" })
   const card = new Promise<EgressApproval>((resolve) => service.api.subscribe(() => {
-    void service.api.listApprovals({ session }).then((result) => { if (result.ok && result.value[0]?.state === "pending") resolve(result.value[0]) })
+    void service.api.listApprovals({ viewer: { kind: "session", session, tree: [session] } }).then((result) => { if (result.ok && result.value[0]?.state === "pending") resolve(result.value[0]) })
   }))
   const f = await startProxy({ authorize: service.authorized, requestGrant: service.request, resolveEgressRoutes: async () => {
     await service.api.setTier({ session, tier: "ask" })

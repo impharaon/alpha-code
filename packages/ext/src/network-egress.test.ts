@@ -1,5 +1,8 @@
 import { Tool } from "../../schema/src/tool"
-import { NETWORK_EGRESS_NOTE } from "./context-injection"
+import { CONTEXT_INJECTIONS, networkEgressNote } from "./context-injection"
+
+const DENIED_NOTE = networkEgressNote("denied", "user-denied")
+const WAITING_NOTE = networkEgressNote("waiting")
 import { activitySession } from "../../ui-mac/src/shared/network-egress-wire"
 import { expect, test } from "bun:test"
 import { createHubBridge, type HubPort } from "./hub-bridge"
@@ -60,16 +63,16 @@ test("notice 跨 leave 屏障进入失败结果，保留 metadata；终态只消
   try {
     await c.bridge.network.run("/project", "webfetch", { sessionID: "ses_a", messageID: "msg_a", id: "call" }, async () => {
       const activities = c.activity.snapshot().activities
-      c.activity.publish({ type: "codepuppy.network.notice", requestID: "r1", destination: { host: "outside.test", port: 443 }, state: "denied", sessions: [activitySession(activities[0]!)], activities, attribution: "unknown" })
+      c.activity.publish({ type: "codepuppy.network.notice", requestID: "r1", destination: { host: "outside.test", port: 443 }, state: "denied", detail: "user-denied", sessions: [activitySession(activities[0]!)], activities, attribution: "unknown" })
       throw failure
     })
   } catch (error) { caught = error }
   expect(c.activity.snapshot().activities).toEqual([])
   const event = { status: "error" as const, error: caught as Tool.Error }
   expect(c.bridge.network.attachResult(event)).toBe(true)
-  expect(event.error.message).toBe(`fetch failed\n\n${NETWORK_EGRESS_NOTE}`)
+  expect(event.error.message).toBe(`fetch failed\n\n${DENIED_NOTE}`)
   expect(event.error.error).toBeInstanceOf(Error)
-  expect({ message: (event.error.error as Error).message, cause: (event.error.error as Error).cause }).toEqual({ message: `ENOTFOUND\n\n${NETWORK_EGRESS_NOTE}`, cause: failure.error })
+  expect({ message: (event.error.error as Error).message, cause: (event.error.error as Error).cause }).toEqual({ message: `ENOTFOUND\n\n${DENIED_NOTE}`, cause: failure.error })
   expect(event.error.metadata).toEqual({ original: 7 })
   const next = { sessionID: "ses_a", system: [] }
   c.bridge.network.context("/project", next)
@@ -90,7 +93,7 @@ test("共享 callID 的调用按 invocation 关联；waiting 成功结果与后�
     // Core copies these three fields before execute.after; the association survives it.
     const after = { status: "completed" as const, result: { ...(inner as Record<string, unknown>) } }
     expect(c.bridge.network.attachResult(after)).toBe(true)
-    expect(after.result).toEqual({ content: [{ type: "text", text: "running" }, { type: "text", text: NETWORK_EGRESS_NOTE }], output: "original", metadata: { status: "running", shellID: "sh_2" } })
+    expect(after.result).toEqual({ content: [{ type: "text", text: "running" }, { type: "text", text: WAITING_NOTE }], output: "original", metadata: { status: "running", shellID: "sh_2" } })
     return { content: "outer" }
   })
   const after = { status: "completed" as const, result: result as Record<string, unknown> }
@@ -101,7 +104,7 @@ test("共享 callID 的调用按 invocation 关联；waiting 成功结果与后�
   expect(other.system).toEqual([])
   const wake = { sessionID: "ses_a", system: [] }
   c.bridge.network.context("/project", wake)
-  expect(wake.system).toEqual([{ type: "text", text: NETWORK_EGRESS_NOTE }])
+  expect(wake.system).toEqual([{ type: "text", text: WAITING_NOTE }])
   c.activity.publish({ type: "codepuppy.network.notice", requestID: "r2", destination: { host: "outside.test", port: 443 }, state: "allowed", sessions: [], activities: [], attribution: "unknown" })
   const allowed = { sessionID: "ses_a", system: [] }
   c.bridge.network.context("/project", allowed)
@@ -159,7 +162,7 @@ for (const layout of ["source", "separately bundled"] as const)
           name: "egress_fetch", description: "fetch", input: { type: "object", properties: {} }, options: { codemode: false },
           execute: (_input, call) => egress.run("/project", "egress_fetch", { sessionID: call.sessionID, messageID: call.messageID, id: call.id }, async () => {
             await Promise.resolve()
-            egress.receive({ type: "codepuppy.network.notice", requestID: "r1", destination: { host: "outside.test", port: 443 }, state: "denied", sessions: [{ generation: 1, directory: "/project", sessionID: call.sessionID }], activities: [entered], attribution: "unknown" } as never)
+            egress.receive({ type: "codepuppy.network.notice", requestID: "r1", destination: { host: "outside.test", port: 443 }, state: "denied", detail: "user-denied", sessions: [{ generation: 1, directory: "/project", sessionID: call.sessionID }], activities: [entered], attribution: "unknown" } as never)
             throw new Error("fetch failed")
           }) as never,
         }))
@@ -168,10 +171,10 @@ for (const layout of ["source", "separately bundled"] as const)
     yield* (yield* Plugins.Service).awaitActivation
     const snapshot = yield* (yield* Tools.Service).snapshot()
     const exit = yield* snapshot.execute({ sessionID: "ses_egress", agent: "build" as never, messageID: "msg_egress" as never, call: { type: "tool-call", id: "call_egress", name: "egress_fetch", input: {} } } as never).pipe(Effect.exit)
-    expect(after).toEqual([{ attached: true, message: `fetch failed\n\n${NETWORK_EGRESS_NOTE}`, metadata: undefined }])
+    expect(after).toEqual([{ attached: true, message: `fetch failed\n\n${DENIED_NOTE}`, metadata: undefined }])
     // The call fails with the engine's own Tool.Error, carrying the notice and no marker left in its metadata.
     const failure = exit._tag === "Failure" ? Cause.squash(exit.cause) : undefined
-    expect({ engineClass: failure instanceof Tool.Error, message: (failure as Tool.Error | undefined)?.message, metadata: (failure as Tool.Error | undefined)?.metadata }).toEqual({ engineClass: true, message: `fetch failed\n\n${NETWORK_EGRESS_NOTE}`, metadata: undefined })
+    expect({ engineClass: failure instanceof Tool.Error, message: (failure as Tool.Error | undefined)?.message, metadata: (failure as Tool.Error | undefined)?.metadata }).toEqual({ engineClass: true, message: `fetch failed\n\n${DENIED_NOTE}`, metadata: undefined })
   }))
 
 // AC-12 through a real session turn: the model reads a failed call as the session error core derives from it, and a
@@ -202,7 +205,7 @@ for (const layout of ["source", "separately bundled"] as const)
             name: "egress_fetch", description: "fetch", input: { type: "object", properties: {} }, options: { codemode: false },
             execute: (_input, call) => egress.run("/project", "egress_fetch", { sessionID: call.sessionID, messageID: call.messageID, id: call.id }, async () => {
               await Promise.resolve()
-              egress.receive({ type: "codepuppy.network.notice", requestID: "r1", destination: { host: "outside.test", port: 443 }, state: "denied", sessions: [{ generation: 1, directory: "/project", sessionID: call.sessionID }], activities: [entered], attribution: "unknown" } as never)
+              egress.receive({ type: "codepuppy.network.notice", requestID: "r1", destination: { host: "outside.test", port: 443 }, state: "denied", detail: "user-denied", sessions: [{ generation: 1, directory: "/project", sessionID: call.sessionID }], activities: [entered], attribution: "unknown" } as never)
               throw new TypeError("fetch failed", { cause: new globalThis.Error("connect ECONNREFUSED") })
             }) as never,
           }))
@@ -219,5 +222,46 @@ for (const layout of ["source", "separately bundled"] as const)
       yield* sessions.wait(session.id)
       const followUp = JSON.stringify((yield* llm.requests())[1]?.messages)
       expect(followUp).toContain("fetch failed")
-      expect(followUp.includes(JSON.stringify(NETWORK_EGRESS_NOTE).slice(1, -1))).toBe(injected)
+      expect(followUp.includes(JSON.stringify(DENIED_NOTE).slice(1, -1))).toBe(injected)
     }))
+
+// `#1757`:给模型的说明按这次通知的态与原因各一句,五句都在注入清单里登记(两个 sink 各一条),不拼字符串。
+test("#1757 五种情形各一句、彼此不同，且每句都已登记在系统与工具失败两处", () => {
+  const situations = [
+    networkEgressNote("waiting"),
+    networkEgressNote("denied", "user-denied"),
+    networkEgressNote("denied", "non-public"),
+    networkEgressNote("timed-out"),
+    networkEgressNote("unavailable"),
+  ]
+  expect(new Set(situations).size).toBe(5)
+  const registered = (sink: string) => new Set(CONTEXT_INJECTIONS.filter((fragment) => fragment.sink === sink && fragment.kind === "text").map((fragment) => (fragment as { text: string }).text))
+  for (const sentence of situations) {
+    expect(registered("system").has(sentence)).toBe(true)
+    expect(registered("tool-failure").has(sentence)).toBe(true)
+  }
+  expect(networkEgressNote("denied", "user-denied")).toContain("拒绝")
+  expect(networkEgressNote("denied", "non-public")).toContain("公网")
+})
+
+test("#1757 被拒的结果按最后一次通知的原因取句：用户拒绝与非公网分得开", async () => {
+  const c = connected()
+  await c.bridge.network.settled()
+  const failure = () => new Tool.Error({ message: "fetch failed" })
+  const deniedWith = async (requestID: string, detail: "user-denied" | "non-public") => {
+    let caught: unknown
+    try {
+      await c.bridge.network.run("/project", "webfetch", { sessionID: "ses_a", messageID: "msg_a", id: requestID }, async () => {
+        const activities = c.activity.snapshot().activities
+        c.activity.publish({ type: "codepuppy.network.notice", requestID, destination: { host: "outside.test", port: 443 }, state: "waiting", sessions: [activitySession(activities[0]!)], activities, attribution: "unknown" })
+        c.activity.publish({ type: "codepuppy.network.notice", requestID, destination: { host: "outside.test", port: 443 }, state: "denied", detail, sessions: [activitySession(activities[0]!)], activities, attribution: "unknown" })
+        throw failure()
+      })
+    } catch (error) { caught = error }
+    const event = { status: "error" as const, error: caught as Tool.Error }
+    c.bridge.network.attachResult(event)
+    return event.error.message
+  }
+  expect(await deniedWith("r_user", "user-denied")).toBe(`fetch failed\n\n${networkEgressNote("denied", "user-denied")}`)
+  expect(await deniedWith("r_private", "non-public")).toBe(`fetch failed\n\n${networkEgressNote("denied", "non-public")}`)
+})

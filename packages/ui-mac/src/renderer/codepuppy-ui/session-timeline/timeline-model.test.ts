@@ -1,4 +1,6 @@
 import { timelineAttachmentsOf } from "./timeline-attachments"
+import { egressDenialCopy } from "../net-failure-copy"
+import { t } from "../../i18n"
 import { describe, expect, test } from "bun:test"
 import type { AssistantMessage, FilePart, Message, Part, ReasoningPart, TextPart, ToolPart, UserMessage } from "../../../shared/engine-types"
 import {
@@ -783,6 +785,31 @@ describe("REQ-125 C5 行模型投影:消息 → 行", () => {
     if (last.kind !== "turnError") throw new Error("expected turnError row")
     expect(last.egressDenied).toEqual({ authority: "api.deepseek.com:443" })
     expect(last.rev).toContain("api.deepseek.com:443")
+  })
+
+  // `#1757`:拒绝行里写着原因类别;一路带到行模型,卡片按它说「你拒绝了」「不是公网地址」「等待超时」「批准不可用」。
+  test("回合级错误:围栏拒绝带上原因类别,文案按原因分态;原因认不出时仍是原来那一句", () => {
+    const denied = (why: string) =>
+      turnErrorOf([
+        assistantMsg("msg_a1", "msg_u1", {
+          error: { name: "APIError", data: { message: `Forbidden: alpha egress policy: a.example.com:443 denied (reason=unregistered) — ${why}` } } as AssistantMessage["error"],
+        }),
+      ])?.egressDenied
+    const user = denied("the user denied this connection")
+    expect(user).toEqual({ authority: "a.example.com:443", detail: "user-denied" })
+    expect(egressDenialCopy(user!)).toBe("你拒绝了连接 a.example.com:443。")
+    expect(egressDenialCopy(denied("the destination is not a public address")!)).toBe("a.example.com:443 不是公网地址，按规则不连接。")
+    expect(egressDenialCopy(denied("the connection failed because nobody decided before the approval deadline; approve and retry")!)).toBe("这次连接等待批准超时，可重新发起。")
+    expect(egressDenialCopy(denied("the connection failed because conversation approval is unavailable; retry when a conversation can receive it")!)).toBe("批准服务暂时不可用。")
+    const plain = denied("blocked by this app's local egress policy")!
+    expect(plain.detail).toBeUndefined()
+    expect(egressDenialCopy(plain)).toBe(t("codepuppy.timeline.turnErrorEgressBlocked", { authority: "a.example.com:443" }))
+    // 同一回合原因变了,行要重建。
+    const rows = (why: string) =>
+      project([userMsg("msg_u1", 1000), assistantMsg("msg_a1", "msg_u1", { error: { name: "APIError", data: { message: `alpha egress policy: a.example.com:443 denied (reason=unregistered) — ${why}` } } as AssistantMessage["error"] })], {
+        msg_u1: [textPart("prt_u1", "msg_u1", "开始")],
+      }).at(-1)!.rev
+    expect(rows("the user denied this connection")).not.toBe(rows("the destination is not a public address"))
   })
 
   test("回合级错误:不是围栏拒绝的失败一律不归因(含带同一前缀的 dial-failed)", () => {

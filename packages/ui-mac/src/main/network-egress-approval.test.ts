@@ -49,13 +49,18 @@ async function approvalFixture(options: { timeoutMs?: number; unreadable?: boole
     const activities: NetworkActivity[] = sessions.map((sessionID) => ({ kind: "tool", invocationID: sessionID, ref: { ...session(sessionID), messageID: "msg_a", callID: sessionID }, tool: "shell" }))
     activity.receive({ type: "codepuppy.network.snapshot", id, seq: id, generation: 1, activities }, post)
   })
-  const cards = async (sessionID = "ses_a"): Promise<EgressApproval[]> => {
-    const result = await service.api.listApprovals({ session: session(sessionID) })
+  const cards = async (sessionID = "ses_a", tree: string[] = []): Promise<EgressApproval[]> => {
+    const result = await service.api.listApprovals({ viewer: { kind: "session", session: session(sessionID), tree: [sessionID, ...tree].map((id) => session(id)) } })
+    if (!result.ok) throw new Error(result.code)
+    return result.value
+  }
+  const windowCards = async (): Promise<EgressApproval[]> => {
+    const result = await service.api.listApprovals({ viewer: { kind: "window" } })
     if (!result.ok) throw new Error(result.code)
     return result.value
   }
   await setActivities(["ses_a"])
-  return { activity, service, store, cards, session, setActivities, messages, failWrite: (value: boolean) => { failWrite = value } }
+  return { activity, service, store, cards, windowCards, session, setActivities, messages, failWrite: (value: boolean) => { failWrite = value } }
 }
 
 test("档位查询期间活动换版时重读到稳定快照；新增非 allow 仍回审批", async () => {
@@ -264,21 +269,52 @@ test("到期：没人看过的请求为 approval-unavailable 且不留下；看�
   } finally { f.service.close() }
 })
 
-test("有收件人时不投给观看者；观看后出现收件人仍是同一张卡，此后不再接纳新观看者", async () => {
+test("#1956 等待中的卡交给当前可见的观看者，不看收件人；收件人只是碰巧在跑的会话", async () => {
   const f = await approvalFixture()
   try {
+    // 收件人是 ses_a(碰巧在跑),看着定制中心的窗口与另一段对话照样看得到这张等待中的卡。
     const running = f.service.request("running.example.com", 443)
-    expect(await f.cards("ses_b")).toEqual([])
-    expect((await f.cards("ses_a")).map((card) => card.destination.host)).toEqual(["running.example.com"])
+    expect((await f.windowCards()).map((card) => card.destination.host)).toEqual(["running.example.com"])
+    expect((await f.cards("ses_b")).map((card) => card.destination.host)).toEqual(["running.example.com"])
+    expect((await f.cards("ses_a")).map((card) => card.recipients.map((ref) => ref.sessionID))).toEqual([["ses_a"]])
     await f.setActivities([])
     const idle = f.service.request("idle.example.com", 443)
-    const [viewed] = await f.cards("ses_b")
-    expect(viewed).toMatchObject({ destination: { host: "idle.example.com" }, recipients: [] })
-    await f.setActivities(["ses_c"])
-    expect(await f.cards("ses_b")).toMatchObject([{ requestID: viewed!.requestID, recipients: [f.session("ses_c")] }])
-    expect(await f.cards("ses_d")).toEqual([])
+    expect((await f.windowCards()).map((card) => card.destination.host).sort()).toEqual(["idle.example.com", "running.example.com"])
     f.service.close()
     await Promise.all([running, idle])
+  } finally { f.service.close() }
+})
+
+test("#1954 会话观看者另外看得到收件人落在自己子树里的卡；窗口观看者不做会话核对", async () => {
+  const f = await approvalFixture({ timeoutMs: 20 })
+  try {
+    // 子助手 ses_child 在跑时发起、没人看着就到期:卡不再等待,只按收件人投递给子树包含它的会话。
+    await f.setActivities(["ses_child"])
+    expect(await f.service.request("child.example.com", 443)).toBe("approval-timeout")
+    expect((await f.cards("ses_parent", ["ses_child"])).map((card) => card.destination.host)).toEqual(["child.example.com"])
+    expect(await f.cards("ses_other")).toEqual([])
+    // 窗口观看者没有会话:引擎认不认得哪个会话都不影响它列出。
+    const unknown = await approvalFixture()
+    try {
+      unknown.activity.attach(1, () => {}, { session: async () => undefined, shell: async () => true })
+      expect(await unknown.service.api.listApprovals({ viewer: { kind: "session", session: unknown.session("ses_a"), tree: [unknown.session("ses_a")] } })).toEqual({ ok: false, code: "unavailable" })
+      expect(await unknown.service.api.listApprovals({ viewer: { kind: "window" } })).toEqual({ ok: true, value: [] })
+    } finally { unknown.service.close() }
+  } finally { f.service.close() }
+})
+
+test("#1757 拒绝的通知带原因：用户拒绝是 user-denied，通行证因非公网撤回是 non-public", async () => {
+  const f = await approvalFixture()
+  try {
+    const request = f.service.request("deny.example.com", 443)
+    const [card] = await f.cards()
+    await f.service.api.decide({ requestID: card!.requestID, decision: "deny" })
+    expect(await request).toBe("user-denied")
+    const notices = () => f.messages.filter((message) => message.type === "codepuppy.network.notice")
+    expect(notices().filter((notice) => notice.state === "denied").map((notice) => notice.detail)).toEqual(["user-denied"])
+    expect(notices().filter((notice) => notice.state === "waiting").every((notice) => notice.detail === undefined)).toBe(true)
+    f.service.denyPass("pass_1", { host: "10.0.0.1", port: 443 }, { sessions: [{ session: f.session(), tier: "allow" }], tierRevision: 1 })
+    expect(notices().at(-1)).toMatchObject({ requestID: "pass_1", state: "denied", detail: "non-public" })
   } finally { f.service.close() }
 })
 

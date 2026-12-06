@@ -43,7 +43,7 @@ async function fixture(failWrite = false, running = ["ses_a", "ses_b"]) {
   const mount = (sessionID: string) => {
     const host = document.createElement("div")
     document.body.append(host)
-    disposers.push(runtime.render(() => runtime.createComponent(runtime.NetworkEgressCards, { session: session(sessionID), api: service.api }), host))
+    disposers.push(runtime.render(() => runtime.createComponent(runtime.NetworkEgressCards, { viewer: { kind: "session", session: session(sessionID), tree: [session(sessionID)] }, api: service.api }), host))
     return host
   }
   return { activity, service, mount, session, setActivities }
@@ -147,7 +147,7 @@ test("提交档位绑定真实 main，远端和没有围栏的界面不发送联
   expect(await f.activity.tier({ generation: 1, directory: "/project", sessionID: "ses_a" })).toBe("ask")
   const host = document.createElement("div")
   document.body.append(host)
-  disposers.push(runtime.render(() => runtime.createComponent(runtime.SessionNetworkEgressCards, { identity: () => ({ serverKey: "http://127.0.0.1:1234", directory: "/project", sessionID: "ses_a" }) }), host))
+  disposers.push(runtime.render(() => runtime.createComponent(runtime.SessionNetworkEgressCards, { identity: () => ({ serverKey: "http://127.0.0.1:1234", directory: "/project", sessionID: "ses_a" }), visible: () => true, descendants: () => [] }), host))
   await flush()
   expect(host.querySelector("[data-network-egress-cards]")).toBeNull()
 })
@@ -167,4 +167,34 @@ test("档位上报失败只记录日志，提交可以继续且 main 保持 unkn
     expect(await f.activity.tier({ generation: 1, directory: "/project", sessionID: "ses_a" })).toBe("unknown")
     expect(warning).toHaveBeenCalledTimes(2)
   } finally { report.mockRestore(); warning.mockRestore() }
+})
+
+test("#1956 隐藏的对话停靠区不登记为观看者；窗口级宿主在 body 下的豁免层里给出卡片并能决定", async () => {
+  const f = await fixture(false, ["ses_a"])
+  Object.defineProperty(window, "api", { configurable: true, value: { awaitInitialization: async () => ({ url: "http://127.0.0.1:1234" }), networkEgress: f.service.api } })
+  runtime.setSandboxStateForTests({ status: "ready", generation: 1, reason: "boot", fence: "applied" })
+  const list = spyOn(f.service.api, "listApprovals")
+  try {
+    const request = f.service.request("oauth.example.com", 443)
+    const dock = document.createElement("div")
+    document.body.append(dock)
+    const [visible, setVisible] = runtime.createSignal(false)
+    disposers.push(runtime.render(() => runtime.createComponent(runtime.SessionNetworkEgressCards, { identity: () => ({ serverKey: "sidecar", directory: "/project", sessionID: "ses_a" }), visible, descendants: () => ["ses_child"] }), dock))
+    await flush()
+    expect(list).not.toHaveBeenCalled()
+    const shell = document.createElement("div")
+    document.body.append(shell)
+    disposers.push(runtime.render(() => runtime.createComponent(runtime.WindowNetworkEgressHost, { api: f.service.api, active: () => true }), shell))
+    await flush()
+    const host = document.querySelector<HTMLElement>(`[${runtime.MODAL_EXEMPT_ATTR}]`)!
+    expect(host.textContent).toContain("oauth.example.com:443")
+    expect(host.parentElement?.parentElement).toBe(document.body)
+    expect(list.mock.calls.map(([input]) => (input as { viewer: { kind: string } }).viewer.kind)).toContain("window")
+    setVisible(true)
+    await flush()
+    const sessionCall = list.mock.calls.map(([input]) => (input as { viewer: { kind: string; tree?: Array<{ sessionID: string }> } }).viewer).find((viewer) => viewer.kind === "session")
+    expect(sessionCall?.tree?.map((ref) => ref.sessionID)).toEqual(["ses_a", "ses_child"])
+    host.querySelector<HTMLElement>('[data-network-egress-decision="deny"]')!.click()
+    expect(await request).toBe("user-denied")
+  } finally { list.mockRestore() }
 })

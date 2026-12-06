@@ -20,3 +20,13 @@ test("network wire 严格解码身份、代次与消息方向，不接受自报�
   expect(parseSiteKey({ kind: "domain", value: "*.com" })).toBeUndefined()
   expect(parseSiteKey({ kind: "domain", value: "example.com", port: 443 })).toBeUndefined()
 })
+
+test("#1757 拒绝通知可带原因:只在 denied 上、只认两种原因;旧形状(无 detail)照收", () => {
+  const session = { generation: 1, sessionID: "ses_test", directory: "/tmp/project" }
+  const notice = { type: "codepuppy.network.notice", requestID: "r1", destination: { host: "a.example.com", port: 443 }, state: "denied", sessions: [session], activities: [], attribution: "unknown" }
+  expect(parseNetworkOutbound(notice)).toEqual(notice)
+  expect(parseNetworkOutbound({ ...notice, detail: "user-denied" })).toEqual({ ...notice, detail: "user-denied" })
+  expect(parseNetworkOutbound({ ...notice, detail: "non-public" })).toEqual({ ...notice, detail: "non-public" })
+  expect(parseNetworkOutbound({ ...notice, detail: "approval-timeout" })).toBeUndefined()
+  expect(parseNetworkOutbound({ ...notice, state: "waiting", detail: "user-denied" })).toBeUndefined()
+})

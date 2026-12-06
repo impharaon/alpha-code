@@ -38,6 +38,9 @@ export type ReviewLineComment = {
   createdAt: number
 }
 
+/** 评论锚在哪一版的哪一行:编辑器打开那一刻拍下,确认时原样存(期间改动刷新了也不混入新版本)。 */
+export type ReviewCommentAnchor = Omit<ReviewLineComment, "id" | "revision" | "createdAt" | "note">
+
 export type CommentClaim = ReadonlyArray<{ id: string; revision: number }>
 
 export interface SessionReviewComments {

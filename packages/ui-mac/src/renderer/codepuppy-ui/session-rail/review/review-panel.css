@@ -307,8 +307,9 @@
 }
 
 
-/* Inline comment entry: appears on row hover and on keyboard focus. */
-.a-rvw-cmt {
+/* Inline comment entry: appears on row hover and on keyboard focus. Scoped above the shared
+   icon-button rules (`.ui-iconbtn.sm` 24px, `.ui-iconbtn:hover` transparent are 0,2,0). */
+.a-rvw-root .ui-iconbtn.a-rvw-cmt {
   display: grid;
   place-items: center;
   position: absolute;
@@ -326,9 +327,14 @@
   pointer-events: none;
 }
 
-.a-rvw-dl:hover .a-rvw-cmt,
-.a-rvw-sl:hover .a-rvw-cmt,
-.a-rvw-cmt:focus-visible {
+.a-rvw-root .ui-iconbtn.a-rvw-cmt:hover {
+  background: var(--a-accent-solid);
+  color: var(--a-text-on-accent);
+}
+
+.a-rvw-root .a-rvw-dl:hover .a-rvw-cmt,
+.a-rvw-root .a-rvw-sl:hover .a-rvw-cmt,
+.a-rvw-root .ui-iconbtn.a-rvw-cmt:focus-visible {
   opacity: 1;
   pointer-events: auto;
 }
@@ -396,7 +402,7 @@
   gap: var(--a-space-2);
 }
 
-.a-rvw-cmt svg {
+.a-rvw-root .a-rvw-cmt svg {
   width: 10px;
   height: 10px;
   fill: none;

@@ -88,7 +88,7 @@ export function AttachmentChip(props: {
     <span class={["ui-chip", uploading() ? "is-up" : "", props.onSelect ? "is-selectable" : ""].filter(Boolean).join(" ")}>
       <Show when={props.onSelect} fallback={body()}>
         {(select) => (
-          <button type="button" class="main" onClick={() => select()()}>
+          <button type="button" class="chip-main" onClick={() => select()()}>
             {body()}
           </button>
         )}

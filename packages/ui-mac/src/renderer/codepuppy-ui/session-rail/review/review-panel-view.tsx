@@ -8,6 +8,7 @@
 import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show, untrack } from "solid-js"
 import { Button, IconButton, Textarea } from "../../../design-system"
 import { t } from "../../../i18n"
+import type { ReviewCommentAnchor } from "../../../stores/session-review-comments"
 import {
   effectiveDiffView,
   foldRevealCount,
@@ -35,6 +36,8 @@ export interface ReviewLineCommentIntent {
   side: ReviewSide
   line: ReviewLine
   note: string
+  /** The anchor `anchorComment` captured when the editor opened; absent when it could not be captured. */
+  anchor?: ReviewCommentAnchor
 }
 
 /** A comment pinned under its line: only comments whose turn and patch still match (the container decides). */
@@ -58,6 +61,8 @@ interface CommentApi {
   file: string
   pinned: (side: ReviewSide, line: number) => readonly ReviewPinnedComment[]
   editing: () => CommentEditing | undefined
+  /** Opens the editor for a new comment on a line, freezing its anchor now. */
+  begin: (side: ReviewSide, line: ReviewLine) => void
   open: (editing: CommentEditing) => void
   close: () => void
   confirm: (note: string) => void
@@ -73,6 +78,8 @@ interface CommentEditing {
   /** Editing an existing comment; absent = a new one. */
   id?: string
   note: string
+  /** A new comment's anchor, frozen when the editor opened. */
+  anchor?: ReviewCommentAnchor
 }
 
 export interface ReviewPanelViewProps {
@@ -82,6 +89,11 @@ export interface ReviewPanelViewProps {
   resetKey: string
   /** #1958: confirming the inline editor on a line. Absent = no "+" entry on lines. */
   onLineComment?: (intent: ReviewLineCommentIntent) => void
+  /**
+   * Called when the editor opens on a line: what the comment is anchored to (turn, patch, line text, hunk),
+   * frozen then and handed back on confirm, so a diff refresh while typing cannot mix versions.
+   */
+  anchorComment?: (file: string, side: ReviewSide, line: ReviewLine) => ReviewCommentAnchor | undefined
   /** Comments pinned under their lines (current turn, unchanged patch). */
   comments?: readonly ReviewPinnedComment[]
   onEditComment?: (id: string, note: string) => void
@@ -181,13 +193,27 @@ function CommentEditor(props: {
   onInput: (value: string) => void
   onConfirm: (note: string) => void
   onCancel: () => void
+  /** Where focus goes back when the editor closes and the control that opened it is gone: its line. */
+  returnFocus: () => HTMLElement | undefined
 }) {
   let wrap: HTMLDivElement | undefined
+  let opener: HTMLElement | undefined
   const empty = () => props.value.trim().length === 0
   const confirm = () => {
     if (!empty()) props.onConfirm(props.value.trim())
   }
-  onMount(() => wrap?.getElementsByTagName("textarea")[0]?.focus())
+  onMount(() => {
+    const active = document.activeElement
+    if (active instanceof HTMLElement && active !== document.body && !wrap?.contains(active)) opener = active
+    wrap?.getElementsByTagName("textarea")[0]?.focus()
+  })
+  // Esc, ⌘/Ctrl+Enter, Cancel and Save all remove the textarea: hand focus back to the control that
+  // opened the editor, else to its line. Focus already moved elsewhere (a click outside) stays there.
+  onCleanup(() => {
+    const active = document.activeElement
+    if (active && active !== document.body && !(wrap?.contains(active) ?? false)) return
+    ;(opener?.isConnected ? opener : props.returnFocus())?.focus()
+  })
   return (
     <div
       class="a-rvw-cmtedit"
@@ -233,7 +259,7 @@ function CommentEditor(props: {
 }
 
 /** Comments pinned under one line, plus the inline editor when it is open on that line. */
-function LineComments(props: { api: CommentApi; line: ReviewLine; only?: ReviewSide }) {
+function LineComments(props: { api: CommentApi; line: ReviewLine; only?: ReviewSide; registry: LineRegistry }) {
   const anchors = () => anchorsOf(props.line, props.only)
   const pinned = () => anchors().flatMap(({ side, at }) => props.api.pinned(side, at))
   const editingHere = createMemo(() => {
@@ -243,19 +269,25 @@ function LineComments(props: { api: CommentApi; line: ReviewLine; only?: ReviewS
     return at !== undefined && anchors().some((anchor) => anchor.side === editing.side && anchor.at === at) ? editing : undefined
   })
   const label = () => t("codepuppy.review.commentLabel", { line: String(numberOn(props.line, props.only ?? sideOf(props.line)) ?? "") })
-  const editor = (confirmLabel: string) => (
-    <CommentEditor
-      label={label()}
-      value={props.api.editing()?.note ?? ""}
-      confirmLabel={confirmLabel}
-      onInput={(note) => {
-        const editing = props.api.editing()
-        if (editing) props.api.open({ ...editing, note })
-      }}
-      onConfirm={props.api.confirm}
-      onCancel={props.api.close}
-    />
-  )
+  const editor = (confirmLabel: string) => {
+    const here = untrack(editingHere)
+    const at = here ? numberOn(here.line, here.side) : undefined
+    const line = () => (here && at !== undefined ? props.registry.get(lineKey(here.side, at)) : undefined)
+    return (
+      <CommentEditor
+        label={label()}
+        returnFocus={line}
+        value={props.api.editing()?.note ?? ""}
+        confirmLabel={confirmLabel}
+        onInput={(note) => {
+          const editing = props.api.editing()
+          if (editing) props.api.open({ ...editing, note })
+        }}
+        onConfirm={props.api.confirm}
+        onCancel={props.api.close}
+      />
+    )
+  }
   return (
     <>
       <For each={pinned()}>
@@ -319,12 +351,12 @@ function UnifiedLine(props: { file: string; line: ReviewLine; api?: CommentApi; 
         <Show when={props.api}>
           {(api) => (
             <CommentEntryButton
-              onClick={() => api().open({ file: props.file, side: sideOf(props.line), line: props.line, note: "" })}
+              onClick={() => api().begin(sideOf(props.line), props.line)}
             />
           )}
         </Show>
       </div>
-      <Show when={props.api}>{(api) => <LineComments api={api()} line={props.line} />}</Show>
+      <Show when={props.api}>{(api) => <LineComments api={api()} line={props.line} registry={props.registry} />}</Show>
     </>
   )
 }
@@ -354,7 +386,7 @@ function SplitCell(props: { file: string; line: ReviewLine | undefined; side: Re
       <Show when={props.api && props.line ? { api: props.api, line: props.line } : undefined}>
         {(entry) => (
           <CommentEntryButton
-            onClick={() => entry().api.open({ file: props.file, side: props.side, line: entry().line, note: "" })}
+            onClick={() => entry().api.begin(props.side, entry().line)}
           />
         )}
       </Show>
@@ -363,7 +395,7 @@ function SplitCell(props: { file: string; line: ReviewLine | undefined; side: Re
 }
 
 /** The comment slot under one split cell, in that cell's column (grid row of its own). */
-function SplitComments(props: { line: ReviewLine | undefined; side: ReviewSide; api?: CommentApi }) {
+function SplitComments(props: { line: ReviewLine | undefined; side: ReviewSide; api?: CommentApi; registry: LineRegistry }) {
   const target = () => (props.api && props.line ? { api: props.api, line: props.line } : undefined)
   const present = () => {
     const entry = target()
@@ -378,7 +410,7 @@ function SplitComments(props: { line: ReviewLine | undefined; side: ReviewSide; 
     <Show when={present() && target()}>
       {(entry) => (
         <div class={`a-rvw-scmt a-rvw-scmt--${props.side}`} data-review-side-comments={props.side}>
-          <LineComments api={entry().api} line={entry().line} only={props.side} />
+          <LineComments api={entry().api} line={entry().line} only={props.side} registry={props.registry} />
         </div>
       )}
     </Show>
@@ -393,8 +425,8 @@ function SplitRun(props: { file: string; rows: { left?: ReviewLine; right?: Revi
           <>
             <SplitCell file={props.file} line={row.left} side="old" api={props.api} registry={props.registry} />
             <SplitCell file={props.file} line={row.right} side="new" api={props.api} registry={props.registry} />
-            <SplitComments line={row.left} side="old" api={props.api} />
-            <SplitComments line={row.right} side="new" api={props.api} />
+            <SplitComments line={row.left} side="old" api={props.api} registry={props.registry} />
+            <SplitComments line={row.right} side="new" api={props.api} registry={props.registry} />
           </>
         )}
       </For>
@@ -673,8 +705,8 @@ export function SessionRailReviewPanelView(props: ReviewPanelViewProps) {
   })
 
   // Files→review linkage consumption: an incoming target opens its card and moves
-  // focus onto it. Tracks `changes` too, so a target minted before the diff set
-  // loaded applies as soon as its card exists; unknown files are a silent no-op.
+  // focus onto it. Tracks `phase`/`changes` too, so a target minted while the diff
+  // set is loading applies once it has loaded; unknown files are a silent no-op.
   // Each target object applies once: a later diff update does not pull focus back
   // (it would steal it from the comment being typed).
   const headerEls = new Map<string, HTMLButtonElement>()
@@ -682,8 +714,11 @@ export function SessionRailReviewPanelView(props: ReviewPanelViewProps) {
   createEffect(() => {
     const target = props.focusTarget
     if (!target || target === applied) return
-    if (!props.changes.some((change) => change.file === target.file)) return
+    // Only a list still loading waits (its cards are not rendered yet); a settled list without the file
+    // (an outdated comment's file) drops the jump, so a later turn touching that file does not steal focus.
+    if (props.phase === "loading") return
     applied = target
+    if (!props.changes.some((change) => change.file === target.file)) return
     setOpenFiles((current) => {
       if (current.get(target.file) === true) return current
       const next = new Map(current)
@@ -706,6 +741,8 @@ export function SessionRailReviewPanelView(props: ReviewPanelViewProps) {
       pinned: (side, at) =>
         (props.comments ?? []).filter((comment) => comment.file === file && comment.side === side && comment.line === at),
       editing,
+      begin: (side, line) =>
+        setEditing({ file, side, line, note: "", anchor: untrack(() => props.anchorComment?.(file, side, line)) }),
       open: (next) => setEditing(next),
       close: () => setEditing(undefined),
       confirm: (note) => {
@@ -713,7 +750,14 @@ export function SessionRailReviewPanelView(props: ReviewPanelViewProps) {
         if (!current) return
         setEditing(undefined)
         if (current.id !== undefined) props.onEditComment?.(current.id, note)
-        else props.onLineComment?.({ file: current.file, side: current.side, line: current.line, note })
+        else
+          props.onLineComment?.({
+            file: current.file,
+            side: current.side,
+            line: current.line,
+            note,
+            ...(current.anchor ? { anchor: current.anchor } : {}),
+          })
       },
       remove: props.onRemoveComment,
       canEdit: !!props.onEditComment,

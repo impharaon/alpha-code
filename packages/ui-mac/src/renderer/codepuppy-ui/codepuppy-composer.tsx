@@ -904,16 +904,22 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
   // 已批稿 `docs/design/2026-09-19-req160-send-blocked-notice/design.md` §3:
   // 一改即消失、发送成功即消失、不计时、不自动淡出、不堆叠、发送键保持可用。
   //
-  // **存的是正文而不是一个布尔位**,因为消失条件要靠推导而不是靠记得去清:
+  // **存的是被拦下的那段载荷(正文 + 随它审核的评论块)而不是一个布尔位**,因为消失条件要靠推导而不是靠记得去清:
   // ① 输入框一改 → onInput 就地清掉(否则把 A 改成 B 再改回 A,提示会自己冒出来);
-  // ② 发送成功 → 正文被清空,`blockedText() === text().trim()` 自然不成立(少写一处清理
+  // ② 发送成功 → 也就地清掉;正文被清空、评论被认领清除,载荷本就对不上了(少写一处清理
   //    就会留下一条对着空输入框说「这条消息没有发出去」的提示,那是在骗用户);
-  // ③ 原样再发 → 写进去的是同一个字符串,signal 相等不触发重渲染 ⇒ 提示不堆叠、不变化、
+  // ③ `#1958`:评论改了、删了 → 要发的评论块变了,载荷对不上 ⇒ 提示消失(只有评论时正文是空串,
+  //    只比正文的话提示会一直挂着);斜杠命令不带评论,`comments` 缺席,评论怎么变都不影响它;
+  // ④ 原样再发 → 写进去的是同一段载荷,signal 判等不触发重渲染 ⇒ 提示不堆叠、不变化、
   //    `role="alert"` 不重播。
-  const [blockedText, setBlockedText] = createSignal<string | undefined>(undefined)
+  type BlockedSend = { body: string; comments: string | undefined }
+  const [blockedSend, setBlockedSend] = createSignal<BlockedSend | undefined>(undefined, {
+    equals: (a, b) => a?.body === b?.body && a?.comments === b?.comments,
+  })
   const sendBlocked = () => {
-    const blocked = blockedText()
-    return blocked !== undefined && blocked === text().trim()
+    const blocked = blockedSend()
+    if (!blocked || blocked.body !== text().trim()) return false
+    return blocked.comments === undefined || blocked.comments === reviewCommentBlock()
   }
   // 提交发起时记录的已提交文本快照:区分「在途未编辑(=正在交付)」与「在途被改成新草稿」。
   let submittedText: string | undefined
@@ -1313,6 +1319,10 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
     return key ? sessionReviewComments.list(key) : []
   })
   const reviewOutdated = (comment: ReviewLineComment) => reviewCommentOutdated(comment, reviewTurn())
+  /** 随下一条普通消息发出的评论块(过期的标 outdated);没有评论 = undefined。 */
+  const reviewCommentBlock = createMemo(() =>
+    serializeReviewComments(reviewCommentList().map((comment) => ({ comment, outdated: reviewOutdated(comment) }))),
+  )
   const removeReviewComment = (id: string) => {
     const key = reviewCommentsKey()
     if (key) sessionReviewComments.remove(key, id)
@@ -1924,7 +1934,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
     // 清除都只用这一份。发送等待期间新写或改过的评论不在快照里,清除时保留。
     const commentsKey = reviewCommentsKey()
     const claim = commentsKey ? sessionReviewComments.claim(commentsKey) : []
-    const commentBlock = serializeReviewComments(reviewCommentList().map((comment) => ({ comment, outdated: reviewOutdated(comment) })))
+    const commentBlock = reviewCommentBlock()
     const req = buildPromptRequest({
       text: body,
       extraParts: [
@@ -1959,9 +1969,17 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
       //
       // 这不是安全边界:它跑在用户自己的机器上、可以被绕过,留证的权威在服务端。词表没同步
       // 下来或读不到时 `check` 回 false —— 不拦也不提示(已批稿 §3「不出现」一行)。
-      // `#1958`:有评论时审核的是正文加评论块 —— 与真正发出去的文字一致(toPrompt 以换行拼接文本 part)。
-      if (await window.api.moderation.check(commentBlock ? `${body}\n${commentBlock}` : body)) {
-        setBlockedText(body)
+      // `#1958`:审核的是**真正发出去**的那段。所以先定这条走哪条路(只读:查命令目录):会话页里
+      // 目录有这条斜杠命令 ⇒ 走 session.command,不带评论,只审命令本身,评论原样留着;否则评论块
+      // 随正文发出,审正文加评论块(toPrompt 以换行拼接文本 part)。
+      const slash = props.mode === "session" ? routeSlash(body) : null
+      const slashSdk = slash ? props.projects.sdk() : undefined
+      const matchedCommand =
+        slash && slashSdk ? (await slashSdk.catalog.commands(dir).catch(() => undefined))?.find((x) => x.name === slash.name) : undefined
+      if (interrupted()) return
+      const sentComments = matchedCommand ? undefined : commentBlock
+      if (await window.api.moderation.check(sentComments ? `${body}\n${sentComments}` : body)) {
+        setBlockedSend({ body, comments: sentComments })
         return
       }
       await whenSettled(submittedServerKey, dir)
@@ -2037,11 +2055,9 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
       }
       await setSessionNetworkTier({ serverKey: submittedServerKey, directory: dir, sessionID: sid }, submittedPerm)
       if (interrupted()) return
-      const slash = routeSlash(body)
       if (slash) {
-        const cmds = await c.catalog.commands(dir).catch(() => undefined)
-        if (interrupted()) return
-        const matched = cmds?.find((x) => x.name === slash.name)
+        // 命令目录在审核之前已经查过(见上):这里只用那次的结果,不再查第二遍。
+        const matched = matchedCommand
         if (matched) {
           // REQ-236 E5:命令带档位 agent(与普通发送同一张表);缺席时引擎以默认助手运行,档位被绕过。
           const tier = tierAgent(submittedPerm)
@@ -2111,6 +2127,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
       pendingSubmission = undefined
       // `#1958`:只清发送那一刻拍下、且此后没被改过的评论;失败或中断走不到这里,评论保留可再发。
       if (commentsKey) sessionReviewComments.consume(commentsKey, claim)
+      setBlockedSend(undefined)
       setText("")
       setMentions([])
       setAttachments([])
@@ -2224,7 +2241,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
         onInput={(e) => {
           setText(e.currentTarget.value)
           // `#1353`:输入框一改,「这条消息没有发出去」就该消失 —— 用户已经在动手改了。
-          setBlockedText(undefined)
+          setBlockedSend(undefined)
           auto.onInput()
         }}
         onKeyDown={onKey}

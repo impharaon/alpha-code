@@ -18,18 +18,20 @@ import { useServerSync } from "../../../stores/engine-sync"
 import {
   reviewCommentOutdated,
   reviewDiffFingerprint,
+  type ReviewCommentAnchor,
   type SessionReviewComments,
 } from "../../../stores/session-review-comments"
 import { createEffect, createMemo, createSignal, on, untrack } from "solid-js"
 import type { CodePuppySessionLiveContext, SessionRailApi } from "../../session-workspace/session-workspace-shell"
 import { identityKey } from "../../session-workspace/session-workspace-core"
-import { projectVcsFor, reviewFileChangeOf, reviewHunkOf, reviewIdentityKeyOf, reviewPhaseOf } from "./review-core"
+import { projectVcsFor, reviewFileChangeOf, reviewHunkOf, reviewIdentityKeyOf, reviewPhaseOf, type ReviewLine } from "./review-core"
 import { latestReviewTurnOf, turnDiffsOf } from "./review-turn-diffs"
 import {
   SessionRailReviewPanelView,
   type ReviewFocusTarget,
   type ReviewLineCommentIntent,
   type ReviewPinnedComment,
+  type ReviewSide,
 } from "./review-panel-view"
 
 /** A comment chip's jump into this panel, minted for one session identity (`identityKey`). */
@@ -110,23 +112,28 @@ export function SessionRailReviewPanel(props: {
       .filter((comment) => !reviewCommentOutdated(comment, current))
       .map(({ id, file, side, line, note }) => ({ id, file, side, line, note }))
   })
-  const addComment = (intent: ReviewLineCommentIntent) => {
-    const key = sessionKey()
+  // The anchor is frozen when the editor opens (turn, patch fingerprint, line text, hunk): a diff refresh
+  // while the note is being typed cannot mix the old line with the new patch. Confirm stores it as is.
+  const anchorComment = (file: string, side: ReviewSide, line: ReviewLine): ReviewCommentAnchor | undefined => {
     const current = turn()
-    const patch = rows().find((row) => row.file === intent.file)?.patch
-    const at = intent.side === "old" ? intent.line.oldLine : intent.line.newLine
-    if (!key || !current || patch === undefined || at === undefined) return
-    const hunk = reviewHunkOf(patch, intent.side, at)
-    props.comments?.add(key, {
-      file: intent.file,
-      side: intent.side,
+    const patch = rows().find((row) => row.file === file)?.patch
+    const at = side === "old" ? line.oldLine : line.newLine
+    if (!current || patch === undefined || at === undefined) return undefined
+    const hunk = reviewHunkOf(patch, side, at)
+    return {
+      file,
+      side,
       line: at,
-      kind: intent.line.kind,
-      snippet: intent.line.text,
+      kind: line.kind,
+      snippet: line.text,
       ...(hunk === undefined ? {} : { hunk }),
       source: { turnMessageID: current.messageID, diffFingerprint: reviewDiffFingerprint(patch) },
-      note: intent.note,
-    })
+    }
+  }
+  const addComment = (intent: ReviewLineCommentIntent) => {
+    const key = sessionKey()
+    if (!key || !intent.anchor) return
+    props.comments?.add(key, { ...intent.anchor, note: intent.note })
   }
 
   // Focus target = the shell's file linkage or a comment chip's line jump, whichever came last.
@@ -151,6 +158,7 @@ export function SessionRailReviewPanel(props: {
       changes={rows()}
       resetKey={reviewIdentityKeyOf(identity())}
       onLineComment={props.comments ? addComment : undefined}
+      anchorComment={props.comments ? anchorComment : undefined}
       comments={pinned()}
       onEditComment={props.comments ? (id, note) => {
         const key = sessionKey()

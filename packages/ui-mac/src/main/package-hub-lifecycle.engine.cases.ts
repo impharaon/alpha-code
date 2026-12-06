@@ -417,10 +417,8 @@ test("real desktop package lifecycle asks twice, applies a busy switch, and remo
   await action("ext-set-package-state", { packageId: "package:github", state: "enabled" })
   await until(async () => (await mcpStatus("github")) === "connected", "final connector reenable")
   const refreshBeforeRemove = refreshes
+  // DESIGN-v033-core-reliability §4.4:移除由 main 托管收敛就地生效,渲染进程不再补发重载。
   expect(await invoke("ext-uninstall-package", "package:github")).toMatchObject({ ok: true })
-  expect(
-    await invoke("ext-reload-request", { scope: "global", items: [], reason: "uninstalled package package:github" }),
-  ).toMatchObject({ ok: true })
   await until(async () => !(await mcpStatus("github")), "removed runtime connector")
   await until(async () => (await githubTools()).length === 0, "disabled GitHub tool inventory")
   expect(await githubTools()).toEqual([])
@@ -457,7 +455,6 @@ test("all package skills leave and return to the callable inventory and disappea
   expect((await packageSkills()).map((skill) => skill.name).sort()).toEqual(names)
   expect((await packageSkills()).every((skill) => skill.content.length > 20)).toBe(true)
   expect(await invoke("ext-uninstall-package", "package:supabase")).toMatchObject({ ok: true })
-  expect(await invoke("ext-reload-request", { scope: "global", items: [], reason: "uninstalled package package:supabase" })).toMatchObject({ ok: true })
   await until(async () => (await packageSkills()).length === 0 && !(await mcpStatus("supabase")), "all package runtime entries removed")
   expect(await packageSkills()).toEqual([])
   const after = readPackageLedgerStateV1(root)
@@ -472,16 +469,8 @@ test("removing a package whose remote connector is in the engine launch config l
   await action("ext-install-package", "package:supabase")
   expect(await refreshEngine()).toBe(true)
   await until(async () => !!(await mcpStatus("supabase")), "remote connector carried by the launch config")
-  const requested = reloadRequests.length
+  // DESIGN-v033-core-reliability §4.4:移除经托管收敛与热层就地生效,不重建 Location;热层的配置重读也不能把它带回来。
   expect(await invoke("ext-uninstall-package", "package:supabase")).toMatchObject({ ok: true })
-  expect(await invoke("ext-reload-request", { scope: "global", items: [], reason: "uninstalled package package:supabase" })).toMatchObject({ ok: true })
-  await until(() => reloadRequests.length > requested, "removal reload requested")
-  const pending = reloadRequests.slice(requested)
-  await until(() => pending.every((request) => reloadReports.some((report) => report.generation === request.generation && report.outcome === "reloaded")), "removal reload reported")
-  await until(async () => {
-    const plugins = (await send("GET", "/api/plugin")).json.data as Array<{ id: string; state: { status: string } }>
-    return plugins.some((plugin) => plugin.id === "codepuppy.ext" && plugin.state.status === "active")
-  }, "engine ready after removal")
   await until(async () => !(await mcpStatus("supabase")), "removed remote connector stays gone")
   await Bun.sleep(500)
   expect(await mcpStatus("supabase")).toBeUndefined()

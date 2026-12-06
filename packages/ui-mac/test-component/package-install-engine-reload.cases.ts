@@ -301,6 +301,10 @@ const { codepuppySidecar } = registerExtIpcHandlers(
     },
   },
   async () => undefined,
+  undefined,
+  undefined,
+  // DESIGN-v033-core-reliability §4.5:生产接的是 server.ts 的 refreshConfiguredEgressDestinations;这里用同一组生产派生函数。
+  () => void setConfiguredEgressDestinations(deriveMcpEgressDestinations(installedMcpDestinations())),
 )
 const globalRoot = codepuppyGlobalRoot()
 /** `#1529`:main 发往 ext 调度器的重载请求 —— 「装完有没有让引擎重扫」的判据。 */
@@ -667,34 +671,36 @@ test("I-11 Office PDF switch from the Hub: durable write and allow-set flip both
   expect(pdfRow().querySelector('[data-hub-reload-now]')).toBeNull()
 })
 
-test("#1646 AC4 custom connector waits for idle or reload-now and the new generation authorizes its destination", async () => {
+// DESIGN-v033-core-reliability §4.4–§4.5(#1919):自建连接器就地收敛 —— 会话忙时也立即放行它的目的地,不请求重载、不重建 Location、不重启引擎。
+test("#1646 AC4 custom connector: its destination is authorized at once while a session is busy, with no reload request, Location reload or engine restart", async () => {
   setHubSection("connectors")
-  for (const force of [false, true]) {
-    busy = true
-    const name = force ? "custom-forced" : "custom-idle"
-    const host = `${name}.example.com`
-    const before = connectorRefreshes
-    expect(isEgressAuthorizedForSidecar(host, 443)).toBe(false)
-    click(q('[data-more="add"]'))
-    click(q('[data-menu-item="custom-connector"]'))
-    await waitFor(() => expect(q('input[placeholder="my-connector"]')).toBeInstanceOf(HTMLInputElement))
-    const input = q<HTMLInputElement>('input[placeholder="my-connector"]')!
-    input.value = name; input.dispatchEvent(new Event("input", { bubbles: true }))
-    click(qa('[role="dialog"] button').find((b) => b.textContent === zh["codepuppy.ext.customMcpTypeRemote"]))
-    const url = q<HTMLInputElement>('input[placeholder="https://mcp.example.com/sse"]')!
-    url.value = `https://${host}/mcp`; url.dispatchEvent(new Event("input", { bubbles: true }))
-    click(qa('[role="dialog"] button').find((b) => b.textContent === zh["codepuppy.ext.customMcpAdd"]))
-    const row = () => q(`[data-installed-row="mcp:${name}"]`)
-    await waitFor(() => expect(row()?.querySelector('[data-hub-reload-now]')).toBeInstanceOf(HTMLElement))
-    await scheduler.settled()
-    expect(connectorRefreshes).toBe(before)
-    expect(liveMcpCalls).toBe(0)
-    expect(isEgressAuthorizedForSidecar(host, 443)).toBe(false)
-    if (force) click(row()?.querySelector('[data-hub-reload-now]'))
-    else { busy = false; scheduler.poke() }
-    await waitFor(() => expect(connectorRefreshes).toBe(before + 1))
-    expect(isEgressAuthorizedForSidecar(host, 443)).toBe(true)
-  }
+  busy = true
+  const name = "custom-live"
+  const host = `${name}.example.com`
+  const before = connectorRefreshes
+  const reloadsBefore = locationReloads
+  const posted: unknown[] = []
+  codepuppySidecar.attach((message) => { posted.push(message); forwardReloadRequests(message) })
+  await scheduler.settled()
+  const postedBefore = posted.length
+  expect(isEgressAuthorizedForSidecar(host, 443)).toBe(false)
+  click(q('[data-more="add"]'))
+  click(q('[data-menu-item="custom-connector"]'))
+  await waitFor(() => expect(q('input[placeholder="my-connector"]')).toBeInstanceOf(HTMLInputElement))
+  const input = q<HTMLInputElement>('input[placeholder="my-connector"]')!
+  input.value = name; input.dispatchEvent(new Event("input", { bubbles: true }))
+  click(qa('[role="dialog"] button').find((b) => b.textContent === zh["codepuppy.ext.customMcpTypeRemote"]))
+  const url = q<HTMLInputElement>('input[placeholder="https://mcp.example.com/sse"]')!
+  url.value = `https://${host}/mcp`; url.dispatchEvent(new Event("input", { bubbles: true }))
+  click(qa('[role="dialog"] button').find((b) => b.textContent === zh["codepuppy.ext.customMcpAdd"]))
+  await waitFor(() => expect(q(`[data-installed-row="mcp:${name}"]`)).toBeInstanceOf(HTMLElement))
+  await waitFor(() => expect(isEgressAuthorizedForSidecar(host, 443)).toBe(true))
+  await scheduler.settled()
+  expect(posted.slice(postedBefore)).toEqual([])
+  expect(locationReloads).toBe(reloadsBefore)
+  expect(connectorRefreshes).toBe(before)
+  expect(liveMcpCalls).toBe(0)
+  expect(busy).toBe(true)
 })
 
 
@@ -729,20 +735,26 @@ test("I-11 disabling dbhub-readonly while approvals wait: the Hub sends no appro
   permissions = {}
 })
 
-test("busy package switch forces the existing scheduler without a second reload action", async () => {
+// DESIGN-v033-core-reliability §4.4(#1919):技能与连接器的启停经热层与托管收敛就地生效 —— 会话忙时不请求重载、不打断它、不重启引擎。
+test("busy package switch converges in place: no reload request, no Location reload, no engine restart", async () => {
   const installed = await call("ext-install-package", "package:supabase")
   expect(installed).toMatchObject({ ok: true })
   expect(await call("ext-set-package-state", { packageId: "package:supabase", state: "enabled" })).toMatchObject({ ok: true })
+  busy = false
   await scheduler.settled()
   const before = connectorRefreshes
-  const reloadsBefore = locationReloads
   busy = true
   scheduler.register(join(tmp, "project"), {})
-  codepuppySidecar.attach(forwardReloadRequests)
+  const posted: unknown[] = []
+  codepuppySidecar.attach((message) => { posted.push(message); forwardReloadRequests(message) })
+  await scheduler.settled()
+  const postedBefore = posted.length
+  const reloadsBefore = locationReloads
   for (const state of ["disabled", "enabled"] as const) {
     expect(await call("ext-set-package-state", { packageId: "package:supabase", state })).toMatchObject({ ok: true })
     await scheduler.settled()
-    await waitFor(() => expect(locationReloads).toBe(reloadsBefore + (state === "disabled" ? 1 : 2)))
+    expect(posted.slice(postedBefore)).toEqual([])
+    expect(locationReloads).toBe(reloadsBefore)
     expect(connectorRefreshes).toBe(before)
     expect(busy).toBe(true)
     const ledger = readPackageLedgerStateV1(globalRoot)
@@ -762,14 +774,17 @@ test("busy package switch forces the existing scheduler without a second reload 
   } finally { detach("test end") }
 })
 
-// I-11 证明 6(对照):含 cloud 组件的包开关仍换代(云组件的启停决定每代冻结的注入与身份事实,design v9 §5)。
-test("I-11 proof 6 (control): a package with a cloud component still requests a new generation when toggled", async () => {
+// I-11 证明 6(对照):含 cloud 组件的包开关仍要重建 Location(DESIGN-v033-core-reliability §4.4:非强制,空闲后),但不重启引擎。
+test("I-11 proof 6 (control): a package with a cloud component still rebuilds the Location when toggled, without restarting the engine", async () => {
   busy = false
   scheduler.register(join(tmp, "project"), {})
   codepuppySidecar.attach(forwardReloadRequests)
   await seedInstalledPackage({ id: "package:cloud-image", kind: "cloud", name: "image" }, userData)
+  await scheduler.settled()
   const before = connectorRefreshes
+  const reloadsBefore = locationReloads
   expect(await call("ext-set-package-state", { packageId: "package:cloud-image", state: "disabled" })).toMatchObject({ ok: true })
   await scheduler.settled()
-  await waitFor(() => expect(connectorRefreshes).toBe(before + 1))
+  await waitFor(() => expect(locationReloads).toBe(reloadsBefore + 1))
+  expect(connectorRefreshes).toBe(before)
 })

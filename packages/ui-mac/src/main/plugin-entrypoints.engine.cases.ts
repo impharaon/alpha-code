@@ -282,8 +282,8 @@ async function verifyOpenCodeLifecycle(packageId: string, unsupported: PackageNo
   await expect((await skillTool()).execute({ id: selected.id }, skillContext)).rejects.toThrow()
   expect(await invoke("ext-set-package-state", { packageId, state: "enabled" })).toMatchObject({ ok: true })
   await until(async () => await loaded() && (await inventory()).length === names.length, "OpenCode skills back on")
+  // DESIGN-v033-core-reliability §4.4:移除后的技能收敛由 main 在账本提交时发起,渲染进程不再补发重载。
   expect(await invoke("ext-uninstall-package", packageId)).toMatchObject({ ok: true })
-  expect(await invoke("ext-reload-request", { scope: "global", items: [], reason: "BC5 package removed" })).toMatchObject({ ok: true })
   await until(async () => await loaded() && (await inventory()).length === 0, "OpenCode skills removed")
   expect(await inventory()).toEqual([])
   expect((await ledger()).packageGraphs).toEqual([])

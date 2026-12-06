@@ -1285,7 +1285,7 @@ button.a-diffsum-row:focus-visible {
   width: 100%;
   height: 100%;
 }
-/* #1926 R19:生图卡直出的图与渲染器里的图同一条尺寸规则 —— 大图整张缩进方形画框,不撑开网格。 */
+/* ac 1926 R19:生图卡直出的图与渲染器里的图同一条尺寸规则 —— 大图整张缩进方形画框,不撑开网格。 */
 .a-ig-pic > img,
 .a-ig-pic .a-wb-image img {
   width: 100%;

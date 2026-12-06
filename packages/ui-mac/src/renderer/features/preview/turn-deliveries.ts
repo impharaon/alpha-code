@@ -36,8 +36,10 @@ export async function readLocalDeliveries(read: () => Promise<LocalArtifact[]>, 
   } catch (error) {
     return { status: "failed", message: reasonOf(error) }
   }
+  // 通道当场抛错(没装上、不是 Promise)与异步失败一样:条目照列、算未检查。
+  const paths = items.map((item) => item.path)
   const digests: readonly (WorkspaceFileDigestResult | undefined)[] =
-    items.length === 0 ? [] : await digest(items.map((item) => item.path)).catch(() => [])
+    items.length === 0 ? [] : await Promise.resolve().then(() => digest(paths)).catch(() => [])
   return {
     status: "ok",
     entries: items.map(({ path, name, writtenAt, sessionID, partID, receipt }, index) => ({

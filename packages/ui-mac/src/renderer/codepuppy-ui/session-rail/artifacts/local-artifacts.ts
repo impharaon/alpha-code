@@ -215,8 +215,9 @@ export function localWritesOf(directory: string, part: ToolPart): Array<{ path: 
 }
 
 /**
- * 同步 store 里已有的写成事实串(`path@writtenAt`);变了面板就重读全量。子代理在子会话里写成的也算(store 里已有的子会话消息),
- * 回合进行中写出的文档因此即时出现。store 只做触发,不当数据源(它只有分页窗口)。
+ * 同步 store 里已有的写成事实串(`path@writtenAt`,带回执的再加 `#结局:摘要`);变了面板就重读全量。子代理在子会话里写成的也算
+ * (store 里已有的子会话消息),回合进行中写出的文档因此即时出现。之后被 write / patch 改过的文件回执作废,串也随之变
+ * (与 readLocalArtifacts 同一份合并)。store 只做触发,不当数据源(它只有分页窗口)。
  */
 export function localArtifactsRevision(
   directory: string,
@@ -225,12 +226,14 @@ export function localArtifactsRevision(
 ): string {
   const visited = new Set([sessionID])
   const scans: LocalArtifact[][] = []
+  const touched: LocalArtifactScan["touched"] = []
   let level = [sessionID]
   for (let depth = 0; level.length > 0 && depth <= SCOPE_ANCESTRY_MAX_DEPTH; depth += 1) {
     const next: string[] = []
     for (const id of level) {
       const scan = scanLocalArtifacts(directory, id, messagesOf(id))
       scans.push(scan.items)
+      touched.push(...scan.touched)
       for (const child of scan.childSessionIDs)
         if (!visited.has(child)) {
           visited.add(child)
@@ -239,7 +242,7 @@ export function localArtifactsRevision(
     }
     level = next
   }
-  return mergeLocalArtifacts(scans)
-    .map((item) => `${item.path}@${item.writtenAt}`)
+  return mergeLocalArtifacts(scans, touched)
+    .map((item) => `${item.path}@${item.writtenAt}${item.receipt ? `#${item.receipt.outcome ?? "-"}:${item.receipt.sha256}` : ""}`)
     .join("\n")
 }

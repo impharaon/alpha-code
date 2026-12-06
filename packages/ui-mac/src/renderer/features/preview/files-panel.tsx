@@ -89,7 +89,7 @@ export function FilesPanel(props: FilesPanelProps) {
 }
 
 function WorkspaceFiles(props: FilesPanelProps) {
-  const [path, setPathSignal] = createSignal("")
+  const [path, setPath] = createSignal("")
   // 同一路径、同一名字与类型的条目沿用上一次的对象:刷新后已有的行不重建(焦点与选中跟着行走)。
   let known = new Map<string, FileNode>()
   const [nodes, { refetch }] = createResource(
@@ -104,31 +104,22 @@ function WorkspaceFiles(props: FilesPanelProps) {
           return kept
         })
         known = next
-        return { ok: true as const, nodes: listed }
+        return { path: sub, ok: true as const, nodes: listed }
       } catch (error) {
-        return { ok: false as const, reason: error instanceof Error ? error.message : String(error) }
+        return { path: sub, ok: false as const, reason: error instanceof Error ? error.message : String(error) }
       }
     },
   )
   // `#1938` 刷新:文件变动或导出回执落在当前目录之下时,只重读当前目录;同一帧里的多次合成一次。
-  // 刷新期间列表原样留着(不换成骨架),换目录时才出骨架。
-  const [refreshing, setRefreshing] = createSignal(false)
-  const setPath = (sub: string) => {
-    setRefreshing(false)
-    setPathSignal(sub)
-  }
-  let frame: number | undefined
+  // 已经列出过当前目录(结果里记着列的是哪一层)就在重读期间原样留着,不出骨架;首次列与换目录才出骨架。
+  const showsCurrent = () => !nodes.loading || nodes.latest?.path === path()
+  const refresh = perFrame(() => void refetch())
   const touch = (changed: string | undefined) => {
-    if (changed === undefined || frame !== undefined) return
+    if (changed === undefined) return
     const current = untrack(path)
     if (current && changed !== current && !changed.startsWith(`${current}/`)) return
-    frame = requestAnimationFrame(() => {
-      frame = undefined
-      setRefreshing(true)
-      void Promise.resolve(refetch()).finally(() => setRefreshing(false))
-    })
+    refresh()
   }
-  onCleanup(() => frame !== undefined && cancelAnimationFrame(frame))
   if (props.changes) onCleanup(props.changes((raw) => touch(reviewPathOf(raw, props.workspace.directory))))
   onCleanup(onWorkspaceFileSaved((saved) => saved.directory === props.workspace.directory && touch(saved.relPath)))
   const crumbs = createMemo((): Crumb[] => {
@@ -139,7 +130,7 @@ function WorkspaceFiles(props: FilesPanelProps) {
   return (
     <>
       <Breadcrumb items={crumbs()} />
-      <Show when={!nodes.loading || refreshing()} fallback={<Skeleton lines={5} />}>
+      <Show when={showsCurrent()} fallback={<Skeleton lines={5} />}>
         <Show
           when={nodes.latest?.ok && (nodes.latest as { ok: true; nodes: FileNode[] })}
           fallback={
@@ -171,6 +162,19 @@ function WorkspaceFiles(props: FilesPanelProps) {
       </Show>
     </>
   )
+}
+
+/** 同一帧里的多次请求合成一次(随组件释放取消)。 */
+function perFrame(run: () => void) {
+  let frame: number | undefined
+  onCleanup(() => frame !== undefined && cancelAnimationFrame(frame))
+  return () => {
+    if (frame !== undefined) return
+    frame = requestAnimationFrame(() => {
+      frame = undefined
+      run()
+    })
+  }
 }
 
 /** 目录在前、各自按名字排序;忽略的条目(引擎标记的 ignored)不列。 */
@@ -214,27 +218,40 @@ function ProducedFiles(props: FilesPanelProps) {
       return Promise.all(owned.filter((run) => run !== undefined).map((run) => loadRun(props.workspace.directory, run.runId)))
     },
   )
-  // 本次对话里本机写成的交付件(§4.10):只在「本次对话」范围读;同步 store 的写成修订串变了就重读全量。
-  // 「项目全部」不扫会话(成本不可控),只列运行产物。
-  const [local] = createResource(
-    () => {
-      const source = props.local
-      if (!source || !props.sessionID || scope() !== "session") return undefined
-      return { source, revision: source.revision() }
-    },
-    ({ source }) =>
-      readLocalDeliveries(
-        () => readLocalArtifacts(props.workspace.directory, props.sessionID, source.messagesOf),
-        (paths) => window.api.workspaceFile.digest(props.workspace.directory, paths),
-      ),
-  )
+  // 本次对话里本机写成的交付件(§4.10):只在「本次对话」范围读;同步 store 的写成修订串变了才重读全量 ——
+  // 键是按值比较的字符串,store 的其他抖动不重读、不闪。「项目全部」不扫会话(成本不可控),只列运行产物。
+  const sessionScope = () => scope() === "session"
+  const localKey = createMemo(() => (props.local && props.sessionID && sessionScope() ? props.local.revision() : undefined))
+  const [local, { refetch: recheckLocal }] = createResource(localKey, () => {
+    const source = untrack(() => props.local)!
+    return readLocalDeliveries(
+      () => readLocalArtifacts(props.workspace.directory, props.sessionID, source.messagesOf),
+      // async:通道没装上时当场抛的错也落进摘要读不出那一支(条目照列、算未检查)。
+      async (paths) => window.api.workspaceFile.digest(props.workspace.directory, paths),
+    )
+  })
+  // 列着的文件在外面被改了、删了:同一帧合成一次重新核对,「已检查」随之作废。
+  const recheck = perFrame(() => void recheckLocal())
+  const listedLocal = () => {
+    const current = local.latest
+    return current?.status === "ok" ? current.entries.flatMap((entry) => (entry.origin === "local-write" ? [entry.path] : [])) : []
+  }
+  if (props.changes)
+    onCleanup(
+      props.changes((raw) => {
+        const changed = reviewPathOf(raw, props.workspace.directory)
+        if (changed !== undefined && untrack(sessionScope) && untrack(listedLocal).includes(changed)) recheck()
+      }),
+    )
   // 云清单取不到时的重试:只重读这一个任务,其余组不动。
   const retryRun = (runId: string) =>
     void loadRun(props.workspace.directory, runId).then((next) => mutate((previous) => previous?.map((group) => (group.runId === runId ? next : group))))
+  // 「项目全部」不带本次对话的本机写成(不读换范围之前留下的那一份);重读期间沿用上一份,清单不闪。
   const deliveries = createMemo((): TurnDeliveries | undefined => {
-    if (!usage()?.ok || groups.loading || local.loading) return undefined
+    const session = sessionScope()
+    if (!usage()?.ok || groups.loading || (session && local.loading && local.latest === undefined)) return undefined
     return {
-      local: local() ?? { status: "ok", entries: [] },
+      local: (session ? local.latest : undefined) ?? { status: "ok", entries: [] },
       runs: (groups() ?? []).map((group) => runDeliveries(group, () => retryRun(group.runId))),
     }
   })

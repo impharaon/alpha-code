@@ -6,7 +6,7 @@
 import { createEffect, onCleanup, onMount } from "solid-js"
 import "./timeline.css"
 import { findTimestamps, formatTime } from "../../design-system"
-import { patchMarkdown, splitMarkdownBlocks, type MarkdownBlock } from "../../services/markdown-stream"
+import { isExternalHref, patchMarkdown, splitMarkdownBlocks, type MarkdownBlock } from "../../services/markdown-stream"
 import { workspaceLinkPath } from "../../services/workspace-path"
 import { renderProseWithMath, findMath } from "./math"
 import { currentMermaidTheme } from "./mermaid"
@@ -154,8 +154,10 @@ export function RichMarkdown(props: RichMarkdownProps) {
     const link = target?.closest?.<HTMLAnchorElement>("a[href]")
     if (!link || !root.contains(link)) return
     const href = link.getAttribute("href") ?? ""
-    // 网址一律走全局外开(它认 a.external-link;净化器通常已标好,没标的这里补上),本处不拦。
-    if (link.classList.contains("external-link") || /^https?:/i.test(href)) return void link.classList.add("external-link")
+    // 只有带 // 的网址走全局外开(它认 a.external-link;没标的这里补上)。现成的外开标记不算数:本处处理的链接先摘掉它,
+    // 全局外开就不会再碰。
+    if (isExternalHref(href)) return void link.classList.add("external-link")
+    link.classList.remove("external-link")
     event.preventDefault()
     root.querySelectorAll(".md-link-hint").forEach((hint) => hint.remove())
     if (/^mailto:/i.test(href)) return window.api.openLink(href)

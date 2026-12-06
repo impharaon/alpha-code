@@ -17,6 +17,8 @@ export type FrontendSurfaceMount =
   | { kind: "overlay"; host: string }
   | { kind: "inline"; route: "*" | "session"; slot: string }
   | { kind: "boot"; host: string; phase: "pre-window" | "renderer" }
+  /** #1908:外壳的模式页(定制中心、自动化、设置)—— 挂在外壳主区的模式槽里,随文档流排版,不是全页浮层。 */
+  | { kind: "shell-mode"; mode: "extensions" | "automations" | "settings"; slot: "main" }
 
 export interface FrontendSurfaceEntry {
   id: string
@@ -155,11 +157,11 @@ export const FRONTEND_SURFACE_MANIFEST = [
   {
     id: "overlay.extensions",
     label: "定制中心",
-    description: "Code Puppy 自有全页 overlay；由模块级瞬态状态开合，URL 保持不变。",
+    description: "Code Puppy 外壳的定制中心模式页，挂在主区模式槽里；由模块级瞬态状态开合，URL 保持不变。",
     owner: "codepuppy.extension-hub",
     lineage: "codepuppy",
     target: "codepuppy",
-    mount: { kind: "overlay", host: "app-root" },
+    mount: { kind: "shell-mode", mode: "extensions", slot: "main" },
     availability: "default",
     source: "packages/ui-mac/src/renderer/extensions/extension-hub.tsx",
     entrypoints: ["侧栏定制中心", "Composer 扩展入口"],
@@ -168,11 +170,11 @@ export const FRONTEND_SURFACE_MANIFEST = [
   {
     id: "overlay.automations",
     label: "自动化",
-    description: "Code Puppy 自有全页 Portal；关闭回到原路由，打开运行记录可跳入会话。",
+    description: "Code Puppy 外壳的自动化模式页，挂在主区模式槽里；关闭回到原路由，打开运行记录可跳入会话。",
     owner: "codepuppy.automations",
     lineage: "codepuppy",
     target: "codepuppy",
-    mount: { kind: "overlay", host: "codepuppy-automations-root" },
+    mount: { kind: "shell-mode", mode: "automations", slot: "main" },
     availability: "default",
     source: "packages/ui-mac/src/renderer/automations/automation-panel.tsx",
     entrypoints: ["侧栏自动化"],
@@ -227,11 +229,11 @@ export const FRONTEND_SURFACE_MANIFEST = [
   {
     id: "overlay.settings",
     label: "设置",
-    description: "Code Puppy 自有全页 Settings overlay；通用、快捷键与扩展存储只消费 typed adapters。",
+    description: "Code Puppy 外壳的设置模式页，挂在主区模式槽里；通用、快捷键与扩展存储只消费 typed adapters。",
     owner: "codepuppy.settings",
     lineage: "codepuppy",
     target: "codepuppy",
-    mount: { kind: "overlay", host: "app-root" },
+    mount: { kind: "shell-mode", mode: "settings", slot: "main" },
     availability: "default",
     source: "packages/ui-mac/src/renderer/features/settings/settings-page.tsx",
     entrypoints: ["侧栏账户菜单", "命令面板"],

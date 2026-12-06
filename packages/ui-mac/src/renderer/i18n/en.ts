@@ -2421,6 +2421,7 @@ export const dict = {
   "codepuppy.surfaceMap.overlay": "Overlay",
   "codepuppy.surfaceMap.inline": "Inline",
   "codepuppy.surfaceMap.boot": "Boot",
+  "codepuppy.surfaceMap.shellMode": "Shell mode",
   "codepuppy.surfaceMap.owner": "Owner",
   "codepuppy.surfaceMap.mount": "Mount",
   "codepuppy.surfaceMap.source": "Source",

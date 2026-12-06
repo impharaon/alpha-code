@@ -2392,6 +2392,7 @@ export const dict = {
   "codepuppy.surfaceMap.overlay": "浮层",
   "codepuppy.surfaceMap.inline": "内嵌",
   "codepuppy.surfaceMap.boot": "启动",
+  "codepuppy.surfaceMap.shellMode": "外壳模式",
   "codepuppy.surfaceMap.owner": "所有者",
   "codepuppy.surfaceMap.mount": "挂载",
   "codepuppy.surfaceMap.source": "来源",

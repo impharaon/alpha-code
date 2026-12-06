@@ -1,3 +1,4 @@
-/* 既有定制中心在外壳主区内按文档流排版(不再贴窗口定位)。 */
-.ui-feature-host[data-feature="extensions"] { flex: 1; min-height: 0; height: 100%; display: flex; flex-direction: column; overflow: auto; }
-.ui-feature-host[data-feature="extensions"] > .codepuppy-page { position: static; inset: auto; flex: 1; min-height: 0; border-radius: 0; box-shadow: none; }
+/* 定制中心在外壳主区的模式槽里随文档流铺满(#1908):页面根是宿主的直接子节点,尺寸由外壳的网格给,
+   不贴窗口定位;页面自己的滚动区在 .codepuppy-ext-scroll 里。 */
+.ui-feature-host[data-feature="extensions"] { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.ui-feature-host[data-feature="extensions"] > .codepuppy-page { flex: 1; min-height: 0; display: flex; flex-direction: column; border-radius: 0; box-shadow: none; }

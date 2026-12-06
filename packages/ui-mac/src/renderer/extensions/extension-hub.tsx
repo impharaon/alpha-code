@@ -5,11 +5,11 @@ import { McpSkillConsents } from "../codepuppy-ui/mcp/mcp-skill-consents"
 import { connectorLaunchPresentation } from "./connector-launch-presentation"
 import { runConnectorLaunchAction } from "./connector-launch-actions"
 import { loadDefaultWorkspaceDir } from "../codepuppy-ui/default-workspace"
-// The Extension Hub (定制中心) — a full PAGE (not a modal) covering the content area, rendered as a
-// sibling of <CodePuppySidebar> inside AppInterface (renderer/index.tsx) via a dedicated Portal host on
-// #root. Only mounted while open, so it can never intercept background clicks. Browsable items come
-// from the bundled catalog; install status + actions go through useExtensions (receipts ⨝ SDK truth
-// + thin persist IPC).
+// The Extension Hub (定制中心) — a full PAGE (not a modal) in the shell's main area: the extensions
+// mode page (features/extensions/extensions-page.tsx) renders it in place, in the document flow
+// (#1908: no Portal, no fixed positioning — the shell grid owns the page box). Only mounted while open,
+// so it can never intercept background clicks. Browsable items come from the bundled catalog; install
+// status + actions go through useExtensions (receipts ⨝ SDK truth + thin persist IPC).
 //
 // IA(`#1594`,REQ-236 批准稿 `docs/design/2026-10-30-req236-ux-config-pages/frame.html#hub`):横向三页
 // 连接器 / 技能 / 助手。每页 = 标题 + 一行副标题 + 本页搜索 +「添加 ▾」;每页顶部「已安装」一组,
@@ -22,8 +22,7 @@ import { loadDefaultWorkspaceDir } from "../codepuppy-ui/default-workspace"
 // dialog (key capture / fan-out list); plugin = detail-page-first (install from the page, with a
 // risk line in its confirm dialog).
 
-import { createEffect, createMemo, createResource, createSignal, For, Show, onCleanup, type Accessor, type JSX } from "solid-js"
-import { Portal } from "solid-js/web"
+import { createEffect, createMemo, createResource, createSignal, For, Show, on, onCleanup, type Accessor, type JSX } from "solid-js"
 import { useLocation } from "@solidjs/router"
 import { t } from "../i18n"
 import { activeSessionIdentity } from "../codepuppy-ui/active-session-directory"
@@ -75,7 +74,9 @@ const MCP_ADDRESS_REJECTION_KEY = {
 import type { AuthorizationConfirmationWire, CapabilityDiffWire } from "../../shared/ext-capability-authorization"
 import type { Catalog, CatalogEntry, InstalledState } from "./catalog-types"
 import type { AuthState, InstallReceipt, InstallReceiptType, InstalledPackageV1 } from "../../preload/types"
-import { hubSection, installedRowKey, setHubSection, takeHubLocateTarget, takePackageManagementTarget, type HubSection } from "./ext-hub-state"
+import { hubNavigation, hubSection, installedRowKey, setHubSection, takeHubLocateTarget, takePackageManagementTarget, type HubSection } from "./ext-hub-state"
+import { packageLabel, packageOwnerKey, packageOwners, packageSections, sectionOfType } from "../features/extensions"
+import { sidebarCollapsed } from "../sidebar/sidebar-state"
 import { parseFailureCode } from "@opencode/schema/codepuppy-net-failure"
 import { extensionError, mcpFailureReason, catalogDescription, iconFor, iconForRow, MoreMenu, PackageLogo, typeLabel, Svg, HubIc, KitIc, lineIconFor, RowStatus, type MoreMenuItem } from "./ext-presentation"
 import { packageCopy } from "./package-copy"
@@ -116,13 +117,6 @@ const TABS: { key: HubSection; labelKey: string; subKey: string; searchKey: stri
   { key: "skills", labelKey: "codepuppy.ext.tabSkills", subKey: "codepuppy.ext.skillsSub", searchKey: "codepuppy.ext.searchSkills" },
   { key: "agents", labelKey: "codepuppy.ext.tabAgents", subKey: "codepuppy.ext.agentsSub", searchKey: "codepuppy.ext.searchAgents" },
 ]
-/** 一条安装物在哪一页的「已安装」组里:技能与命令进技能页,助手进助手页,其余(连接器、插件、套件、云)进连接器页。 */
-function pageOfType(type: InstallReceiptType): HubSection {
-  if (type === "skill" || type === "command") return "skills"
-  if (type === "agent") return "agents"
-  return "connectors"
-}
-
 // Connector grouping order (catalog `category`). "other" catches anything unmapped.
 const CAT_ORDER = ["dev", "office", "research", "china-office", "design", "other"] as const
 function catLabel(cat: string): string {
@@ -159,8 +153,6 @@ export function ExtensionHub(props: {
   open: Accessor<boolean>
   onClose: () => void
   directories?: Accessor<readonly string[]>
-  /** #1911 3A:新外壳把定制中心挂进自己的主区;缺省时沿用 #root 下的独立宿主。 */
-  mount?: HTMLElement
 }) {
   let hubAnchor: HTMLElement | undefined
   // REQ-099(#307)项目上下文 = 当前路由的项目目录(route-manifest parseRoute 先例;
@@ -209,7 +201,7 @@ export function ExtensionHub(props: {
   )
   /** 存量图缺少显示名时,先取同 id 的目录名称,再回退到根组件名。 */
   const packLabel = (pack: { packageId: string; displayName: string | null; rootComponentName: string }): string =>
-    (pack.displayName ?? "").trim() || packageCopy(catalog().packages?.find((view) => view.catalogId === pack.packageId)?.presentation)?.displayName.trim() || pack.rootComponentName
+    packageLabel(pack, packageCopy(catalog().packages?.find((view) => view.catalogId === pack.packageId)?.presentation)?.displayName)
   // ── D6 片 6b:本机文件条目(活稿 #hub-native)。行由 main 的安全视图给出;启停 / 移除 / 重新加入只经写闸通道,
   //    生效与否看引擎下一代(main 请一次 force 重载,视图变化事件到了就重读)。
   const [nativeRows, { refetch: refetchNative }] = createResource(
@@ -282,15 +274,17 @@ export function ExtensionHub(props: {
     const state = installedPackages()
     return !!state && !state.ok
   }
-  /** 一个 `kind:name` 属不属于某个已装扩展包 —— 属于就不能被单独移除(第 8 跳)。
-   *  真源是 main 的包图投影,**不是**从名字或 id 前缀猜的。 */
+  /** 一条安装物(作用域 + `kind:name`,键见 `packageOwnerKey`)属不属于某个可见的已装扩展包 —— 属于就不能被单独移除
+   *  (第 8 跳)。真源是 main 的包图投影,**不是**从名字或 id 前缀猜的;归属与左栏、⌘K 同一份(#1973)。 */
   const packageOwnerOf = createMemo(() => {
     const state = installedPackages()
     const owners = new Map<string, { packageId: string; label: string }>()
     if (!state || !state.ok) return owners
-    for (const pack of state.packages)
-      for (const component of pack.components)
-        owners.set(`${component.kind}:${component.name}`, { packageId: pack.packageId, label: packLabel(pack) })
+    const byId = new Map(state.packages.map((pack) => [pack.packageId, pack]))
+    for (const [key, owner] of packageOwners(state.packages, projectDir())) {
+      const pack = byId.get(owner.packageId)
+      owners.set(key, { packageId: owner.packageId, label: pack ? packLabel(pack) : owner.packageId })
+    }
     return owners
   })
   // REQ-020 T2:云门控。subscribe 会立即回放当前态(preload 内置 getState),再跟增量推送。
@@ -478,12 +472,25 @@ export function ExtensionHub(props: {
     )
   }
   const managedPackage = () => { const state = installedPackages(); return state?.ok ? state.packages.find((pack) => pack.packageId === managedPackageId()) : undefined }
+  // #1908 F03:每一次从外面进入定制中心或切换分类(侧栏、⌘K、页签、「查看」……都经 ext-hub-state 计一次导航)都离开
+  // 旧的详情 / 管理页;导航带着包就停在那个包的管理页,并在它出现时把焦点交给标题。
+  const [focusManaged, setFocusManaged] = createSignal(false)
+  createEffect(
+    on([hubNavigation, () => props.open()], ([, open]) => {
+      if (!open) return
+      setDetail(null)
+      setManagedPackageId(null)
+      setManagedNativeKey(null)
+      const target = takePackageManagementTarget()
+      if (!target) return
+      setManagedPackageId(target)
+      setFocusManaged(true)
+    }),
+  )
   createEffect(() => {
-    if (!props.open()) return
-    const target = takePackageManagementTarget()
-    if (!target) return
-    setDetail(null)
-    setManagedPackageId(target)
+    if (!focusManaged() || !managedPackage()) return
+    setFocusManaged(false)
+    queueMicrotask(() => hubAnchor?.querySelector<HTMLElement>("[data-manage-heading]")?.focus())
   })
   createEffect(() => {
     const state = installedPackages()
@@ -771,7 +778,7 @@ export function ExtensionHub(props: {
     return tab ? t(tab.labelKey as never) : t("codepuppy.ext.hub")
   }
 
-  // The component stays mounted across open/close (only the Portal content is gated), so
+  // The component stays mounted across open/close (only the page content is gated), so
   // component-local signals survive a close. 分区记忆是故意的(session 内);详情页与搜索词不是 ——
   // 关闭时重置,重开回到当前分区的列表(review 发现:详情页上点 ✕ 关闭再开会残留 stale 详情)。
   createEffect(() => {
@@ -856,15 +863,6 @@ export function ExtensionHub(props: {
     } finally {
       setAgentBusy(false)
     }
-  }
-
-  // Dedicated Portal host inside #root (mirrors codepuppy-sidebar.tsx), kept out of <body> so it stays
-  // inside opencode's drag-region system and keeps position:fixed working.
-  const host = props.mount ?? document.createElement("div")
-  if (!props.mount) {
-    host.setAttribute("data-codepuppy-ext-hub", "")
-    document.getElementById("root")?.appendChild(host)
-    onCleanup(() => host.remove())
   }
 
   // Esc pops ONE level per press (REQ-019 T2): confirm dialog (owned by alpha Dialog) → detail →
@@ -1025,8 +1023,8 @@ export function ExtensionHub(props: {
     const q = query().trim().toLowerCase()
     const rows = installedAll().filter(
       (row) =>
-        pageOfType(row.type) === page &&
-        (row.receipt.scope === "project" || !packageOwnerOf().has(`${row.type}:${row.name}`)) &&
+        sectionOfType(row.type) === page &&
+        !packageOwnerOf().has(packageOwnerKey(row.receipt.scope, row.type, row.name)) &&
         (!q || `${row.displayName} ${row.name} ${row.entry?.description ?? ""}`.toLowerCase().includes(q)),
     )
     return {
@@ -1156,7 +1154,7 @@ export function ExtensionHub(props: {
     if (updateBlocked()) return
     setUpdFlight(true)
     try {
-      for (const r of updatable().filter((r) => pageOfType(r.type) === section()))
+      for (const r of updatable().filter((r) => sectionOfType(r.type) === section()))
         if ((await runUpdateOne(r)) !== undefined) break
     } finally {
       setUpdFlight(false)
@@ -1376,7 +1374,7 @@ export function ExtensionHub(props: {
     // package instead`),用户读不了也做不出动作,所以行上说人话并给出**正确的下一步**。
     // 判据是「main 拒了 **且** 这一条在某个包图里」——**不解析 reason 的文字**,
     // 那样一改措辞这条分支就静默失效了。
-    const owner = packageOwnerOf().get(rowKey)
+    const owner = packageOwnerOf().get(packageOwnerKey(receipt.scope, receipt.type, receipt.name))
     if (!res.ok && owner) {
       setRowRefusal((prev) => ({ ...prev, [rowKey]: owner.packageId }))
       flash(t("codepuppy.ext.componentOwnedByPackage", { pack: owner.label }), "error")
@@ -1630,7 +1628,7 @@ export function ExtensionHub(props: {
     const top = highlightPackage()
     // 刚装完的排最前(裁决 B 之下,不这么做用户按完确认「什么都看不到」)。
     return s.packages
-      .filter((pack) => (section() === "connectors" || pack.components.some((component) => pageOfType(component.kind as InstallReceiptType) === section())) && (!q || packLabel(pack).toLowerCase().includes(q)))
+      .filter((pack) => packageSections(pack).includes(section()) && (!q || packLabel(pack).toLowerCase().includes(q)))
       .sort((a, b) => (a.packageId === top ? -1 : b.packageId === top ? 1 : packLabel(a) < packLabel(b) ? -1 : 1))
   })
   const localSearchPackages = createMemo(() => {
@@ -2220,7 +2218,7 @@ export function ExtensionHub(props: {
             {(packageId) => (
               <div class="codepuppy-ext-man-refusal" data-row-refusal={rowKey} role="alert">
                 <div class="codepuppy-ext-man-st" data-err="">
-                  {t("codepuppy.ext.componentOwnedByPackage", { pack: packageOwnerOf().get(rowKey)?.label ?? packageId() })}
+                  {t("codepuppy.ext.componentOwnedByPackage", { pack: packageOwnerOf().get(packageOwnerKey(row.receipt.scope, row.type, row.name))?.label ?? packageId() })}
                 </div>
                 <button
                   class="codepuppy-ext-updbtn"
@@ -2324,7 +2322,7 @@ export function ExtensionHub(props: {
   // ── 页 ───────────────────────────────────────────────────────────────────────────────────
   const currentTab = () => TABS.find((x) => x.key === section()) ?? TABS[0]!
   const installedPage = createMemo(() => installedFor(section()))
-  const pageHasUpdates = () => updatable().some((r) => pageOfType(r.type) === section())
+  const pageHasUpdates = () => updatable().some((r) => sectionOfType(r.type) === section())
   const ownAgentsUnreceipted = createMemo(() => {
     const q = query().trim().toLowerCase()
     return ownAgents().filter(
@@ -2414,29 +2412,32 @@ export function ExtensionHub(props: {
 
   return (
     <Show when={props.open()}>
-      <Portal mount={host}>
-        {/* 顶级页面容器:`.codepuppy-page`(壳,sidebar.css)定位在常驻顶栏之下;顶栏上的「定制中心」由壳在 `extHubOpen()` 时写。 */}
+      <>
+        {/* 顶级页面容器:外壳主区宿主(`.ui-feature-host[data-feature="extensions"]`)的直接子节点,随文档流铺满主区(#1908)。 */}
         <div class="a-ui codepuppy-page codepuppy-ext-page" role="region" aria-label={t("codepuppy.ext.hub")} data-top-level-page="hub" tabindex="-1" ref={(element) => (hubAnchor = element)}>
           <div class="codepuppy-ext-scroll">
             <div class="codepuppy-ext-center">
               {/* 共用页头(冻结稿 `.phd`):页签 + 本页搜索 +「添加 ▾」,列表页与管理页同一条。 */}
               <header class="codepuppy-ext-pagehd">
-                <nav class="codepuppy-ext-tabs" role="tablist">
-                  <For each={TABS}>
-                    {(item) => (
-                      <button
-                        class="codepuppy-ext-tab"
-                        role="tab"
-                        data-tab={item.key}
-                        data-active={section() === item.key ? "" : undefined}
-                        aria-selected={section() === item.key}
-                        onClick={() => gotoSection(item.key)}
-                      >
-                        {t(item.labelKey as never)}
-                      </button>
-                    )}
-                  </For>
-                </nav>
+                {/* #1908:侧栏展开时分类由左栏切换,主区不再给第二套入口;收起侧栏时页签回来。 */}
+                <Show when={sidebarCollapsed()}>
+                  <nav class="codepuppy-ext-tabs" role="tablist">
+                    <For each={TABS}>
+                      {(item) => (
+                        <button
+                          class="codepuppy-ext-tab"
+                          role="tab"
+                          data-tab={item.key}
+                          data-active={section() === item.key ? "" : undefined}
+                          aria-selected={section() === item.key}
+                          onClick={() => gotoSection(item.key)}
+                        >
+                          {t(item.labelKey as never)}
+                        </button>
+                      )}
+                    </For>
+                  </nav>
+                </Show>
                 <label class="codepuppy-ext-search">
                   <HubIc name="search" size={14} />
                   <input
@@ -2928,7 +2929,7 @@ export function ExtensionHub(props: {
           </Show>
         </Dialog>
         <HostCodeConsentDialog />
-      </Portal>
+      </>
     </Show>
   )
 }

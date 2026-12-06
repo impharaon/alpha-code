@@ -1,3 +1,4 @@
-/* 既有自动化面板在外壳主区内按文档流排版(不再贴窗口定位)。 */
-.ui-feature-host[data-feature="automations"] { flex: 1; min-height: 0; height: 100%; display: flex; flex-direction: column; overflow: auto; }
-.ui-feature-host[data-feature="automations"] > .codepuppy-page { position: static; inset: auto; flex: 1; min-height: 0; border-radius: 0; box-shadow: none; }
+/* 自动化在外壳主区的模式槽里随文档流铺满(#1908):页面根是宿主的直接子节点,尺寸由外壳的网格给,
+   不贴窗口定位;页面自己的列表与表单在页内滚动。 */
+.ui-feature-host[data-feature="automations"] { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.ui-feature-host[data-feature="automations"] > .codepuppy-page { flex: 1; min-height: 0; display: flex; flex-direction: column; border-radius: 0; box-shadow: none; }

@@ -10,11 +10,16 @@
 //     token-redeclare    内联 style 里声明 --a-*
 //     import-direction   四层单向依赖:design-system → stores+services → features → shell
 //     dynamic-import     新五层里不可静态解析的 import(expr)
+//     page-root-portal   带 data-top-level-page 的页面根有 <Portal> 祖先(隔着 Show、渲染函数也算):页面根渲染在
+//                        外壳主区宿主里,不经 Portal 挪到别处(#1908)
 //   CSS(声明级解析):
 //     color-literal      hex / rgb / hsl / oklch 等颜色函数 / 命名色(令牌名、transparent、currentColor 等语义值除外;
 //                        var(--x, 回退) 的回退值照常检查)
 //     token-redeclare    design-system/tokens.css 之外声明 --a-*
 //     token-duplicate    tokens.css 同一个规则块里重复声明同一令牌,或值为空
+//     page-root-position 页面根被定位成 fixed / absolute(#1908):规则的选择器列表(按最外层逗号切开)里任一个
+//                        选择器的主体复合选择器(最后一个组合符之后那段)含 [data-top-level-page 或以 -page 结尾的类;
+//                        :not(…) 与引号里的内容不算。页面根留在外壳主区的文档流里,尺寸由外壳的网格给
 //   文件:
 //     test-runtime-file  生产 renderer 里的 *-test-runtime.*
 //   引擎连接(ADR-056 决定 2,DESIGN-v033-core-reliability §4.3):
@@ -48,6 +53,8 @@ export const RULES = [
   "dynamic-import",
   "test-runtime-file",
   "engine-client-owner",
+  "page-root-position",
+  "page-root-portal",
 ] as const
 export type Rule = (typeof RULES)[number]
 export type Violation = { path: string; rule: Rule; line: number; detail: string }
@@ -71,6 +78,8 @@ const POLICY: Record<Rule, Record<Zone, "forbid" | "ratchet" | "allow">> = {
   "dynamic-import": { "design-system": "forbid", strict: "forbid", legacy: "allow" },
   "test-runtime-file": { "design-system": "forbid", strict: "forbid", legacy: "ratchet" },
   "engine-client-owner": { "design-system": "forbid", strict: "forbid", legacy: "forbid" },
+  "page-root-position": { "design-system": "forbid", strict: "forbid", legacy: "forbid" },
+  "page-root-portal": { "design-system": "forbid", strict: "forbid", legacy: "forbid" },
 }
 
 /** 每服务器一个原生客户端、一条事件流:这两个函数在渲染端生产代码里各只有一个调用点(只减不增)。 */
@@ -154,13 +163,14 @@ export function unwrapVars(value: string): string {
 
 // ───────────────────────────── CSS ─────────────────────────────
 
-export type CssDeclaration = { property: string; value: string; line: number; block: number }
+export type CssDeclaration = { property: string; value: string; line: number; block: number; selector: string }
 
-/** 最小 CSS 声明解析:去注释,按 { } ; 切出声明(含 @media 等嵌套块),记录所在规则块编号与行号。 */
+/** 最小 CSS 声明解析:去注释,按 { } ; 切出声明(含 @media 等嵌套块),记录所在规则块编号、选择器(空白合并)与行号。 */
 export function parseCssDeclarations(css: string): CssDeclaration[] {
   const text = css.replace(/\/\*[\s\S]*?\*\//g, (comment) => comment.replace(/[^\n]/g, " "))
   const out: CssDeclaration[] = []
   const stack: number[] = []
+  const selectors: string[] = []
   let blockCount = 0
   let start = 0
   let quote: string | undefined
@@ -173,7 +183,7 @@ export function parseCssDeclarations(css: string): CssDeclaration[] {
       const property = raw.slice(0, colon).trim()
       if (/^-{0,2}[a-zA-Z][\w-]*$/.test(property)) {
         const lead = raw.length - raw.trimStart().length
-        out.push({ property, value: raw.slice(colon + 1).trim(), line: lineAt(start + lead), block: stack[stack.length - 1]! })
+        out.push({ property, value: raw.slice(colon + 1).trim(), line: lineAt(start + lead), block: stack[stack.length - 1]!, selector: selectors[selectors.length - 1]! })
       }
     }
   }
@@ -190,6 +200,7 @@ export function parseCssDeclarations(css: string): CssDeclaration[] {
     else if (paren > 0) continue
     else if (ch === "{") {
       stack.push(++blockCount)
+      selectors.push(text.slice(start, i).replace(/\s+/g, " ").trim())
       start = i + 1
     } else if (ch === ";") {
       flush(i)
@@ -197,10 +208,83 @@ export function parseCssDeclarations(css: string): CssDeclaration[] {
     } else if (ch === "}") {
       flush(i)
       stack.pop()
+      selectors.pop()
       start = i + 1
     }
   }
   return out
+}
+
+// ───────────────────────────── 页面根 ─────────────────────────────
+
+/** 按最外层逗号切开选择器列表(括号、方括号与引号里的逗号不算)。 */
+export function splitSelectorList(selector: string): string[] {
+  const parts: string[] = []
+  let depth = 0
+  let quote: string | undefined
+  let start = 0
+  for (let i = 0; i < selector.length; i++) {
+    const ch = selector[i]!
+    if (quote) {
+      if (ch === "\\") i++
+      else if (ch === quote) quote = undefined
+    } else if (ch === '"' || ch === "'") quote = ch
+    else if (ch === "(" || ch === "[") depth++
+    else if (ch === ")" || ch === "]") depth = Math.max(0, depth - 1)
+    else if (ch === "," && depth === 0) {
+      parts.push(selector.slice(start, i).trim())
+      start = i + 1
+    }
+  }
+  parts.push(selector.slice(start).trim())
+  return parts.filter(Boolean)
+}
+
+/** 一个选择器的主体复合选择器:最外层最后一个组合符(空白、>、+、~)之后那段 —— 规则真正落到的元素。 */
+export function subjectCompound(selector: string): string {
+  let depth = 0
+  let quote: string | undefined
+  let from = 0
+  for (let i = 0; i < selector.length; i++) {
+    const ch = selector[i]!
+    if (quote) {
+      if (ch === "\\") i++
+      else if (ch === quote) quote = undefined
+    } else if (ch === '"' || ch === "'") quote = ch
+    else if (ch === "(" || ch === "[") depth++
+    else if (ch === ")" || ch === "]") depth = Math.max(0, depth - 1)
+    else if (depth === 0 && (ch === " " || ch === ">" || ch === "+" || ch === "~")) from = i + 1
+  }
+  return selector.slice(from).trim()
+}
+
+/** 去掉引号里的内容与 :not(…)(按括号配对):它们不说明这条规则落在哪个元素上。 */
+function withoutNegationsAndStrings(compound: string): string {
+  let text = compound.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, '""')
+  for (let at = text.search(/:not\(/i); at >= 0; at = text.search(/:not\(/i)) {
+    let depth = 0
+    let end = at + 4
+    for (; end < text.length; end++) {
+      if (text[end] === "(") depth++
+      else if (text[end] === ")" && --depth === 0) break
+    }
+    text = text.slice(0, at) + text.slice(end + 1)
+  }
+  return text
+}
+
+const PAGE_ROOT_MARKER = /\[\s*data-top-level-page(?![\w-])|\.[\w-]*-page(?![\w-])/
+const OUT_OF_FLOW = /^(fixed|absolute)(\s*!important)?$/i
+
+// 主体是伪元素(::before 之类)时,定位的是页面里画出来的那一层,不是页面根本身。
+const PSEUDO_ELEMENT = /::|:(before|after|first-line|first-letter)(?![\w-])/i
+
+/** 规则落到的元素里有没有页面根(data-top-level-page,或以 -page 结尾的类)。 */
+export function targetsPageRoot(selector: string): boolean {
+  return splitSelectorList(selector).some((one) => {
+    const subject = withoutNegationsAndStrings(subjectCompound(one))
+    return PAGE_ROOT_MARKER.test(subject) && !PSEUDO_ELEMENT.test(subject)
+  })
 }
 
 export function checkCss(path: string, css: string): Violation[] {
@@ -219,6 +303,8 @@ export function checkCss(path: string, css: string): Violation[] {
       }
     }
     if (isTokenSource) continue
+    if (decl.property.toLowerCase() === "position" && OUT_OF_FLOW.test(decl.value) && targetsPageRoot(decl.selector))
+      violations.push({ path, rule: "page-root-position", line: decl.line, detail: `${decl.selector} { position: ${decl.value} }` })
     const literal = colorLiteralIn(decl.property, decl.value)
     if (literal) violations.push({ path, rule: "color-literal", line: decl.line, detail: `${decl.property}: ${literal}` })
   }
@@ -291,8 +377,14 @@ export function checkTsx(path: string, source: string): { violations: Violation[
       }
     }
   }
-  const visit = (node: ts.Node) => {
-    if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) visitElement(node.tagName, node.attributes)
+  const isPortal = (tag: ts.JsxTagNameExpression) =>
+    (ts.isIdentifier(tag) && tag.text === "Portal") || (ts.isPropertyAccessExpression(tag) && tag.name.text === "Portal")
+  const visit = (node: ts.Node, inPortal = false) => {
+    if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+      visitElement(node.tagName, node.attributes)
+      const pageRoot = node.attributes.properties.some((attr) => ts.isJsxAttribute(attr) && attr.name.getText(sf) === "data-top-level-page")
+      if (inPortal && pageRoot) violations.push({ path, rule: "page-root-portal", line: line(node), detail: `<${node.tagName.getText(sf)} data-top-level-page> 在 <Portal> 里` })
+    }
     if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
       imports.push({ specifier: node.moduleSpecifier.text, line: line(node) })
     }
@@ -304,7 +396,8 @@ export function checkTsx(path: string, source: string): { violations: Violation[
       const owner = callee !== undefined && Object.hasOwn(ENGINE_CONNECTION_OWNERS, callee) ? ENGINE_CONNECTION_OWNERS[callee] : undefined
       if (owner !== undefined && owner !== path) violations.push({ path, rule: "engine-client-owner", line: line(node), detail: `${callee}() 只由 ${owner.slice(RENDERER.length + 1)} 调用` })
     }
-    ts.forEachChild(node, visit)
+    const childInPortal = inPortal || (ts.isJsxElement(node) && isPortal(node.openingElement.tagName))
+    ts.forEachChild(node, (child) => visit(child, childInPortal))
   }
   visit(sf)
   return { violations, imports }

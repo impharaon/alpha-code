@@ -6,7 +6,7 @@ import { createSignal } from "solid-js"
 import type { DesktopMode } from "../../shared/native-view"
 import { desktopMode } from "../stores/native-view"
 import { setSettingsOpen } from "../codepuppy-ui/settings-state"
-import { setExtHubOpen } from "../extensions/ext-hub-state"
+import { bindHubEntry, setExtHubOpen } from "../extensions/ext-hub-state"
 import { setAutomationOpen } from "../automations/automation-state"
 import type { SettingsSectionId } from "../features/settings"
 
@@ -17,6 +17,10 @@ export function setShellMode(mode: DesktopMode): void {
   setExtHubOpen(mode === "extensions")
   setAutomationOpen(mode === "automations")
 }
+
+// #1908:任何入口(左栏、⌘K、时间线卡片、「查看」)打开定制中心都经这里切到定制中心模式 —— 设置与自动化同时关掉,
+// 外壳显示的就是定制中心。ext-hub-state 不能 import 外壳(环),由外壳在装载时登记。
+bindHubEntry(() => setShellMode("extensions"))
 
 /** 设置页停在哪一节(切走再回来还在这里)。 */
 const [section, setSection] = createSignal<SettingsSectionId>("general")

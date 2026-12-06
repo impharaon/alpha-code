@@ -5,11 +5,11 @@ import { PALETTE_COMMAND_ID } from "../stores/commands"
 import type { CodePuppyProject, CodePuppySession } from "../sidebar/use-projects"
 import { sessionDisplayTitle } from "../codepuppy-ui/session-title"
 import type { PaletteItem, PaletteSource } from "../features/command-palette"
-import type { InstalledExtension } from "../features/extensions"
+import type { InstalledEntry } from "../features/extensions"
 import { SETTINGS_SECTIONS, keybindToCombo, type SettingsSectionId } from "../features/settings"
 import { shortcutKeys } from "../design-system"
 
-const HUB_LABEL: Record<InstalledExtension["section"], string> = { connectors: "连接器", skills: "技能", agents: "助手" }
+const HUB_LABEL: Record<InstalledEntry["sections"][number], string> = { connectors: "连接器", skills: "技能", agents: "助手" }
 
 /** 行尾的时间:今天显示时分,昨天显示「昨天」,更早显示月-日。 */
 export function relativeDay(timestamp: number, now = Date.now()): string {
@@ -26,7 +26,7 @@ export type PaletteActions = {
   openSession: (session: CodePuppySession) => void
   openFile: (directory: string, relPath: string) => void
   openSettings: (section: SettingsSectionId) => void
-  openExtension: (item: InstalledExtension) => void
+  openExtension: (item: InstalledEntry) => void
 }
 
 export function sessionItems(projects: readonly CodePuppyProject[], open: PaletteActions["openSession"], now = Date.now()): PaletteItem[] {
@@ -51,16 +51,20 @@ export function settingsItems(open: PaletteActions["openSettings"]): PaletteItem
   ])
 }
 
-export function extensionItems(installed: readonly InstalledExtension[], open: PaletteActions["openExtension"]): PaletteItem[] {
-  return installed.map((item) => ({
-    id: `extension:${item.key}`,
-    group: "扩展" as const,
-    label: item.name,
-    sub: item.scope === "project" ? "本项目" : "已安装",
-    end: HUB_LABEL[item.section],
-    icon: item.section === "connectors" ? ("plug" as const) : item.section === "skills" ? ("zap" as const) : ("bot" as const),
-    run: () => open(item),
-  }))
+/** 已安装扩展(与定制中心左栏同一份投影):包以显示名成一条,行尾是它的第一页。 */
+export function extensionItems(installed: readonly InstalledEntry[], open: PaletteActions["openExtension"]): PaletteItem[] {
+  return installed.map((item) => {
+    const section = item.sections[0] ?? "connectors"
+    return {
+      id: `extension:${item.key}`,
+      group: "扩展" as const,
+      label: item.name,
+      sub: item.scope === "project" ? "本项目" : "已安装",
+      end: HUB_LABEL[section],
+      icon: section === "connectors" ? ("plug" as const) : section === "skills" ? ("zap" as const) : ("bot" as const),
+      run: () => open(item),
+    }
+  })
 }
 
 /** 命令服务里可见的命令(面板自己除外),行尾给出快捷键。 */

@@ -16,24 +16,47 @@ import {
   officeSubtypeFromSearch,
   type OfficePreviewSubtype,
 } from "../shared/office-preview"
+import { chartsOutcome } from "./charts"
 
-/** 宿主页把结局写进这个属性;main 侧轮询它来判「画出来了没有」(叠放层没有 DOM 探针)。 */
+/**
+ * 宿主页的结局。`charts` / `missing`(#1964):图表占位全部落定才定稿;`missing` 是画不出来的
+ * 能力名(渲染库的缺能力标记,或库已完成而占位仍空)。没有图表概念的子类型恒 `settled` + `[]`。
+ */
 export type OfficeHostOutcome =
-  | { status: "rendered"; subtype: OfficePreviewSubtype; detail: string }
+  | {
+      status: "rendered"
+      subtype: OfficePreviewSubtype
+      detail: string
+      charts: "pending" | "settled"
+      missing: string[]
+    }
   | { status: "failed"; subtype: OfficePreviewSubtype | null; code: string; detail: string }
 
 declare global {
   interface Window {
     __codepuppyOfficeOutcome?: OfficeHostOutcome
+    /**
+     * 结局落定时兑现(design §4.11)。宿主页没有 preload,main 在 did-finish-load 之后经现有的
+     * executeJavaScript 读通道 await 它一次 —— 取代轮询。
+     */
+    __codepuppyOfficeSettled?: Promise<OfficeHostOutcome>
   }
 }
 
 const root = document.getElementById("root") as HTMLDivElement
 
+let announce: (outcome: OfficeHostOutcome) => void = () => {}
+window.__codepuppyOfficeSettled = new Promise<OfficeHostOutcome>((resolve) => {
+  announce = resolve
+})
+
 function settle(outcome: OfficeHostOutcome) {
   window.__codepuppyOfficeOutcome = outcome
   document.documentElement.setAttribute("data-codepuppy-office-status", outcome.status)
+  announce(outcome)
 }
+
+type Rendered = { detail: string; missing: string[] }
 
 async function documentBytes(): Promise<Uint8Array> {
   // 文档只作为**数据**取回:同源 fetch,`connect-src 'self'`,永不作为脚本来源。
@@ -42,7 +65,7 @@ async function documentBytes(): Promise<Uint8Array> {
   return new Uint8Array(await response.arrayBuffer())
 }
 
-async function renderDocx(bytes: Uint8Array): Promise<string> {
+async function renderDocx(bytes: Uint8Array): Promise<Rendered> {
   const { renderAsync } = await import("docx-preview")
   await renderAsync(new Blob([bytes as BlobPart]), root, undefined, {
     className: "codepuppy-docx",
@@ -58,15 +81,28 @@ async function renderDocx(bytes: Uint8Array): Promise<string> {
   })
   const pages = root.querySelectorAll("section").length
   if (root.textContent!.trim().length === 0 && pages === 0) throw new Error("empty document")
-  return `${pages} page(s)`
+  return { detail: `${pages} page(s)`, missing: [] }
 }
 
-async function renderPptx(bytes: Uint8Array): Promise<string> {
+async function renderPptx(bytes: Uint8Array): Promise<Rendered> {
   const { PptxViewer } = await import("@file-viewer/pptx")
+  // #1964:在 open 之前登记图表加载器(能力包经 `registerPptxChartLibraryLoader` 登记在它依赖的
+  // `@file-viewer/pptx` 上;两者精确同版,打包后是同一份模块状态,构建脚本自检版本相等)。
+  // billboard.js 与 d3-format 随能力包进 app.js 的离线 chunk,CSP 不放宽。
+  const { enableFileViewerPptxCharts } = await import("@file-viewer/capability-pptx-charts")
+  enableFileViewerPptxCharts()
   const css = (await import("@file-viewer/pptx/styles.css", { with: { type: "text" } })).default as unknown as string
   const style = document.createElement("style")
   style.textContent = css
   document.head.append(style)
+  // 渲染库在全部图表后处理(Promise.allSettled)之后回调 onRenderComplete;失败走 onError。
+  // 以它为落定信号 —— 不设计时器。
+  let done!: () => void
+  let failed!: (error: unknown) => void
+  const finished = new Promise<void>((resolve, reject) => {
+    done = resolve
+    failed = reject
+  })
   const viewer = await PptxViewer.open(bytes.buffer as ArrayBuffer, root, {
     fitMode: "contain",
     zoomPercent: 100,
@@ -74,22 +110,24 @@ async function renderPptx(bytes: Uint8Array): Promise<string> {
     lazyMedia: false,
     // worker 必须显式给地址:默认解析会落到打包器写死的路径,在自定义协议下取不到。
     workerUrl: new URL("./pptx.worker.js", location.href).href,
+    onRenderComplete: () => done(),
+    onError: (error) => failed(error),
   })
-  for (let i = 0; i < 100 && viewer.slideCount === 0; i++) await new Promise((r) => setTimeout(r, 100))
+  await finished
   if (viewer.slideCount === 0) throw new Error("no slides rendered")
-  return `${viewer.slideCount} slide(s)`
+  return { detail: `${viewer.slideCount} slide(s)`, missing: chartsOutcome(root, true).missing }
 }
 
-async function renderXlsx(bytes: Uint8Array): Promise<string> {
+async function renderXlsx(bytes: Uint8Array): Promise<Rendered> {
   const { renderFileViewerSpreadsheet } = await import("@file-viewer/renderer-spreadsheet")
   await renderFileViewerSpreadsheet(bytes.buffer as ArrayBuffer, root, "xlsx")
   for (let i = 0; i < 100 && root.querySelectorAll("canvas").length === 0; i++)
     await new Promise((r) => setTimeout(r, 100))
   if (root.querySelectorAll("canvas").length === 0) throw new Error("no sheet surface rendered")
-  return "workbook"
+  return { detail: "workbook", missing: [] }
 }
 
-const RENDERERS: Record<OfficePreviewSubtype, (bytes: Uint8Array) => Promise<string>> = {
+const RENDERERS: Record<OfficePreviewSubtype, (bytes: Uint8Array) => Promise<Rendered>> = {
   docx: renderDocx,
   pptx: renderPptx,
   xlsx: renderXlsx,
@@ -105,8 +143,8 @@ async function main() {
   document.documentElement.setAttribute("data-codepuppy-office-kind", subtype)
   try {
     const bytes = await documentBytes()
-    const detail = await RENDERERS[subtype](bytes)
-    settle({ status: "rendered", subtype, detail })
+    const { detail, missing } = await RENDERERS[subtype](bytes)
+    settle({ status: "rendered", subtype, detail, charts: "settled", missing })
   } catch (error) {
     // 诚实失败:宿主页不画半成品,右栏据此换回文字提取兜底(见 file-viewer)。
     root.replaceChildren()

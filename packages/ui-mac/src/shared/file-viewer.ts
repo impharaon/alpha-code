@@ -104,8 +104,12 @@ export type RailPreviewClosedEvent = { previewId: string; reason: RailPreviewClo
  */
 export type RailPreviewOfficeOutcome =
   | { status: "pending" }
-  | { status: "rendered"; detail: string }
+  /** `missing`(#1964):宿主页上报的缺失能力名,每项截到 64 字符;没有缺失时不带。 */
+  | { status: "rendered"; detail: string; missing?: string[] }
   | { status: "failed"; code: string; detail: string }
+
+/** 装载态(#1936):main 由 did-finish-load / did-fail-load 维护,只从 loading 走到其余二者之一。 */
+export type RailPreviewLoad = "loading" | "ready" | "failed"
 
 export type RailPreviewStatus =
   | {
@@ -113,7 +117,16 @@ export type RailPreviewStatus =
       previewId: string
       open: boolean
       blockedPaths: string[]
+      load: RailPreviewLoad
+      /** 仅 load === "failed" 时存在:Chromium 的错误码与描述。 */
+      loadFailure?: { code: number; description: string }
       /** 仅 office 载体存在。 */
       office?: RailPreviewOfficeOutcome
     }
   | { ok: false; reason: string }
+
+/**
+ * 状态变了(#1936,取代轮询):main 在装载完成、装载失败、Office 结局落定、被拦路径新增一条时
+ * 推送;renderer 收到后读一次状态。
+ */
+export type RailPreviewStatusChangedEvent = { previewId: string }

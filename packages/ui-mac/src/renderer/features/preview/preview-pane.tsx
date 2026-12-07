@@ -8,6 +8,8 @@
 //   · MCP 应用:按描述符重新打开(main 重新验证连接与归属),失败如实回报原因;
 //   · 富块快照:用同一个富块注册表重渲染保存下来的原文,不依赖原消息仍在;
 //   · 内联图片:时间线里 `data:` 地址的图片(没有文件路径),只交给被动解码的 <img>,解不出来如实说。
+// #1994 design §4.7:页签栏下方直接是正文 —— 没有历史行、重复文件名行与缩放条;各来源把能做的事登记到 store,
+// 由页签栏的「⋯」呈现(前后切换读 store 自己的历史栈)。
 import { createEffect, createMemo, createResource, createSignal, Match, onCleanup, Show, Switch } from "solid-js"
 import { Dynamic } from "solid-js/web"
 import {
@@ -20,8 +22,6 @@ import {
   MediaPlayer,
   Skeleton,
   StatusIndicator,
-  type IconName,
-  type PreviewHistory as FrameHistory,
 } from "../../design-system"
 import type { McpViewReply, McpViewState } from "../../../shared/mcp-app"
 import { mcpAppRailView } from "../../../shared/mcp-extension-views"
@@ -64,12 +64,6 @@ export function PreviewPane(props: { store: PreviewStore }) {
     const source = current()
     return source ? sourceKey(source) : undefined
   })
-  const history = (): FrameHistory => ({
-    canBack: props.store.canBack(),
-    canForward: props.store.canForward(),
-    onBack: props.store.back,
-    onForward: props.store.forward,
-  })
   return (
     <div class="pv-pane" data-preview-source={current()?.kind}>
       <Show when={key()} keyed fallback={<EmptyState icon="eye" title="选择一个文件或产出来预览" />}>
@@ -77,15 +71,15 @@ export function PreviewPane(props: { store: PreviewStore }) {
           const source = current()!
           switch (source.kind) {
             case "WorkspaceFile":
-              return <WorkspaceFilePreview source={source} store={props.store} history={history()} />
+              return <WorkspaceFilePreview source={source} store={props.store} />
             case "RunArtifact":
-              return <RunArtifactPreview source={source} store={props.store} history={history()} />
+              return <RunArtifactPreview source={source} store={props.store} />
             case "McpAppDescriptor":
-              return <McpAppPreview source={source} history={history()} />
+              return <McpAppPreview source={source} />
             case "RichBlockSnapshot":
-              return <RichSnapshotPreview source={source} store={props.store} history={history()} />
+              return <RichSnapshotPreview source={source} store={props.store} />
             case "InlineMedia":
-              return <InlineMediaPreview source={source} history={history()} />
+              return <InlineMediaPreview source={source} />
           }
         }}
       </Show>
@@ -95,18 +89,21 @@ export function PreviewPane(props: { store: PreviewStore }) {
 
 // ───────────────────────────── 工作区文件 ─────────────────────────────
 
-function WorkspaceFilePreview(props: { source: Source<"WorkspaceFile">; store: PreviewStore; history: FrameHistory }) {
+function WorkspaceFilePreview(props: { source: Source<"WorkspaceFile">; store: PreviewStore }) {
   const name = sourceTitle(props.source)
   const media = mediaKindOf(name)
   if (media || isSvg(name)) {
     const directory = props.source.workspace.directory
-    const actions = {
-      onSaveCopy: () => void window.api.workspaceFile.saveCopy(directory, props.source.relPath),
-      onOpenExternal: () => void window.api.workspaceFile.openExternal(directory, props.source.relPath),
-    }
+    onCleanup(
+      props.store.registerViewerActions({
+        saveCopy: () => void window.api.workspaceFile.saveCopy(directory, props.source.relPath),
+        reveal: () => void window.api.workspaceFile.reveal(directory, props.source.relPath),
+        openExternal: () => void window.api.workspaceFile.openExternal(directory, props.source.relPath),
+      }),
+    )
     const load = () => readWorkspaceBytes(workspaceReadApi(), directory, props.source.relPath)
     return (
-      <DocumentPreviewFrame title={name} icon={media ? (media.kind === "audio" ? "volume" : "video") : "image"} history={props.history} {...actions}>
+      <DocumentPreviewFrame title={name}>
         <BytesView load={load} name={name} store={props.store} />
       </DocumentPreviewFrame>
     )
@@ -116,17 +113,13 @@ function WorkspaceFilePreview(props: { source: Source<"WorkspaceFile">; store: P
   onCleanup(() => viewer.dispose())
   return (
     <div class="pv-file">
-      <HistoryNav history={props.history} />
-      <FileViewerView state={viewer} overlayIO={createFileViewerOverlayIO(props.source.workspace.directory)} active={() => true} onExit={() => props.store.closePreview()} />
-    </div>
-  )
-}
-
-function HistoryNav(props: { history: FrameHistory }) {
-  return (
-    <div class="pv-history" role="toolbar" aria-label="预览历史">
-      <IconButton icon="chevron-left" label="上一个预览" size="sm" disabled={!props.history.canBack} onClick={() => props.history.onBack()} />
-      <IconButton icon="chevron-right" label="下一个预览" size="sm" disabled={!props.history.canForward} onClick={() => props.history.onForward()} />
+      <FileViewerView
+        state={viewer}
+        overlayIO={createFileViewerOverlayIO(props.source.workspace.directory)}
+        active={() => true}
+        onExit={() => props.store.closePreview()}
+        registerActions={props.store.registerViewerActions}
+      />
     </div>
   )
 }
@@ -206,31 +199,34 @@ async function resolveArtifact(source: Source<"RunArtifact">): Promise<ArtifactI
   }
 }
 
-function RunArtifactPreview(props: { source: Source<"RunArtifact">; store: PreviewStore; history: FrameHistory }) {
+function RunArtifactPreview(props: { source: Source<"RunArtifact">; store: PreviewStore }) {
   const identity = { directory: props.source.workspace.directory, runId: props.source.runId, artifactId: props.source.artifactId }
   const [tick, setTick] = createSignal(0)
   const [info] = createResource(tick, () => resolveArtifact(props.source))
   const [notice, setNotice] = createSignal<string>()
   const name = () => info()?.name ?? sourceTitle(props.source)
   const onDisk = () => info()?.where === "disk"
-  const actions = () =>
-    onDisk()
-      ? {
-          onQuickLook: () =>
-            void window.api.runArtifacts.quickLook(identity).then((result) => {
-              if (!result.ok) setNotice(`快速查看不可用:${result.reason}`)
-            }),
-          onSaveCopy: () =>
-            void window.api.runArtifacts.saveCopy(identity.directory, identity.runId, identity.artifactId).then((result) => {
-              if (!result.ok) setNotice(result.code === "verify-failed" ? "保存前复核未通过,没有保存" : "保存失败")
-              else if (!result.canceled) setNotice(`已保存到「${result.folder}」:${result.name}`)
-            }),
-          onOpenExternal: () =>
-            void window.api.runArtifacts.openExternal(identity.directory, identity.runId, identity.artifactId).then((result) => {
-              if (!result.ok) setNotice("无法用其他应用打开")
-            }),
-        }
-      : {}
+  // 落了盘的产物才有快速查看 / 保存 / 外开(都先在 main 复核);页签栏「⋯」读这些登记。
+  createEffect(() => {
+    if (!onDisk()) return
+    onCleanup(
+      props.store.registerViewerActions({
+        quickLook: () =>
+          void window.api.runArtifacts.quickLook(identity).then((result) => {
+            if (!result.ok) setNotice(`快速查看不可用:${result.reason}`)
+          }),
+        saveCopy: () =>
+          void window.api.runArtifacts.saveCopy(identity.directory, identity.runId, identity.artifactId).then((result) => {
+            if (!result.ok) setNotice(result.code === "verify-failed" ? "保存前复核未通过,没有保存" : "保存失败")
+            else if (!result.canceled) setNotice(`已保存到「${result.folder}」:${result.name}`)
+          }),
+        openExternal: () =>
+          void window.api.runArtifacts.openExternal(identity.directory, identity.runId, identity.artifactId).then((result) => {
+            if (!result.ok) setNotice("无法用其他应用打开")
+          }),
+      }),
+    )
+  })
   const status = () => {
     const current = info()
     if (current?.where === "disk")
@@ -240,7 +236,7 @@ function RunArtifactPreview(props: { source: Source<"RunArtifact">; store: Previ
     return undefined
   }
   return (
-    <DocumentPreviewFrame title={name()} icon={iconOf(name())} history={props.history} status={status()} isolated={info()?.where === "disk" && railKindOf(name()) === "html"} {...actions()}>
+    <DocumentPreviewFrame title={name()} status={status()} isolated={info()?.where === "disk" && railKindOf(name()) === "html"}>
       <Show when={notice()}>
         {(text) => (
           <InlineNotice tone="info" actions={<IconButton icon="x" label="关闭提示" size="xs" onClick={() => setNotice(undefined)} />}>
@@ -276,7 +272,7 @@ function DiskArtifactBody(props: { source: Source<"RunArtifact">; info: Extract<
   const rail = railKindOf(name)
   if (mediaKindOf(name) || isSvg(name))
     return <BytesView load={() => readArtifactBytes(directory, props.source.runId, props.source.artifactId)} name={name} store={props.store} />
-  if (rail) return <ArtifactRailPreview source={props.source} kind={rail} />
+  if (rail) return <ArtifactRailPreview source={props.source} kind={rail} store={props.store} />
   const View = RENDERER_COMPONENTS[props.info.context.decision.rendererId]
   return (
     <div class="pv-artifact-body">
@@ -286,12 +282,14 @@ function DiskArtifactBody(props: { source: Source<"RunArtifact">; info: Extract<
 }
 
 /** 网页 / PDF / Office:main 复核为 verified 才建原生视图;网页另可在独立隔离窗口打开。 */
-function ArtifactRailPreview(props: { source: Source<"RunArtifact">; kind: RailPreviewKind }) {
+function ArtifactRailPreview(props: { source: Source<"RunArtifact">; kind: RailPreviewKind; store: PreviewStore }) {
   const { directory } = props.source.workspace
   const identity = { directory, runId: props.source.runId, artifactId: props.source.artifactId }
   const target = { kind: "artifact" as const, ...identity }
   const [failure, setFailure] = createSignal<string>()
   const [officeFailure, setOfficeFailure] = createSignal<string>()
+  // 网页产物另可在独立隔离窗口打开(页签栏「⋯」)。
+  if (props.kind === "html") onCleanup(props.store.registerViewerActions({ openWindow: () => void window.api.htmlPreview.open(directory, props.source.runId, props.source.artifactId) }))
   const io: NativeDocumentIO = {
     open: (bounds) => window.api.railPreview.openArtifact(directory, identity.runId, identity.artifactId, props.kind, bounds),
     close: (id) => void window.api.railPreview.close(id),
@@ -320,13 +318,6 @@ function ArtifactRailPreview(props: { source: Source<"RunArtifact">; kind: RailP
           </InlineNotice>
         )}
       </Show>
-      <Show when={props.kind === "html"}>
-        <div class="pv-rail-bar">
-          <Button size="sm" variant="ghost" icon="external" onClick={() => void window.api.htmlPreview.open(directory, props.source.runId, props.source.artifactId)}>
-            在独立窗口打开
-          </Button>
-        </div>
-      </Show>
       <Show when={!failure()}>
         <NativeDocument
           io={io}
@@ -338,6 +329,7 @@ function ArtifactRailPreview(props: { source: Source<"RunArtifact">; kind: RailP
           onOfficeRecovered={() => setOfficeFailure(undefined)}
           quickLook={() => void window.api.runArtifacts.quickLook(identity)}
           openWith={() => void window.api.runArtifacts.openExternal(identity.directory, identity.runId, identity.artifactId)}
+          registerActions={props.store.registerViewerActions}
         />
       </Show>
     </div>
@@ -429,7 +421,7 @@ const MCP_FAILURE: Record<Extract<McpViewReply, { ok: false }>["reason"], string
   denied: "没有权限打开这个应用",
 }
 
-function McpAppPreview(props: { source: Source<"McpAppDescriptor">; history: FrameHistory }) {
+function McpAppPreview(props: { source: Source<"McpAppDescriptor"> }) {
   const [reply] = createResource(() =>
     window.api.mcpView.act({ action: "open", owner: props.source.owner, resourceUri: props.source.resourceUri, tool: props.source.tool }),
   )
@@ -453,7 +445,7 @@ function McpAppPreview(props: { source: Source<"McpAppDescriptor">; history: Fra
     void window.api.mcpView.act({ action: "close", viewId: id })
   })
   return (
-    <DocumentPreviewFrame title={reply()?.ok ? (reply() as Extract<McpViewReply, { ok: true }>).view.title : sourceTitle(props.source)} icon="plug" history={props.history} isolated>
+    <DocumentPreviewFrame title={reply()?.ok ? (reply() as Extract<McpViewReply, { ok: true }>).view.title : sourceTitle(props.source)} isolated>
       <Switch>
         <Match when={reply.loading}>
           <Skeleton lines={4} />
@@ -489,9 +481,9 @@ function McpAppPreview(props: { source: Source<"McpAppDescriptor">; history: Fra
 
 // ───────────────────────────── 富块快照 ─────────────────────────────
 
-function RichSnapshotPreview(props: { source: Source<"RichBlockSnapshot">; store: PreviewStore; history: FrameHistory }) {
+function RichSnapshotPreview(props: { source: Source<"RichBlockSnapshot">; store: PreviewStore }) {
   return (
-    <DocumentPreviewFrame title={sourceTitle(props.source)} icon="chart" history={props.history}>
+    <DocumentPreviewFrame title={sourceTitle(props.source)}>
       <div class="pv-rich">
         <RichMarkdown
           text={props.source.markdown}
@@ -504,11 +496,11 @@ function RichSnapshotPreview(props: { source: Source<"RichBlockSnapshot">; store
 
 // ───────────────────────────── 内联图片 ─────────────────────────────
 
-function InlineMediaPreview(props: { source: Source<"InlineMedia">; history: FrameHistory }) {
+function InlineMediaPreview(props: { source: Source<"InlineMedia"> }) {
   const [broken, setBroken] = createSignal(false)
   const image = props.source.mime.startsWith("image/") && props.source.url.startsWith("data:image/")
   return (
-    <DocumentPreviewFrame title={sourceTitle(props.source)} icon="image" history={props.history}>
+    <DocumentPreviewFrame title={sourceTitle(props.source)}>
       <Show
         when={image && !broken()}
         fallback={
@@ -522,16 +514,3 @@ function InlineMediaPreview(props: { source: Source<"InlineMedia">; history: Fra
     </DocumentPreviewFrame>
   )
 }
-
-function iconOf(name: string): IconName {
-  const media = mediaKindOf(name)
-  if (media) return media.kind === "audio" ? "volume" : "video"
-  if (/\.(png|jpe?g|gif|webp|svg)$/i.test(name)) return "image"
-  if (/\.(pdf|docx?)$/i.test(name)) return "file-text"
-  if (/\.xlsx?$/i.test(name)) return "file-sheet"
-  if (/\.pptx?$/i.test(name)) return "presentation"
-  if (/\.(csv|tsv|json)$/i.test(name)) return "table"
-  if (/\.(md|txt)$/i.test(name)) return "file-text"
-  return "file-code"
-}
-

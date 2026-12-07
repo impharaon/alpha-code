@@ -173,4 +173,12 @@ last_reviewed: 2026-12-07
 
 ### 偏离记录
 
-暂无。
+- **真机验证延后（编排器裁定 r1）**：本车道不开 Electron 窗口、不截屏。AC-07 由组件用例、单元测试与 CSS/棘轮断言证明；「证明」表最后一行（打包 / 无头真机滚动与右栏样本截图）在合并后的集成分支上跑一次。
+- **字节列没有画**：工作区目录列表（`FileSystemEntry`）不带文件大小，`files-panel.tsx` 的 32px 行只有名字与图标，`Tree` 的 `meta` 留空；`.ui-filelist .ui-tree-row .meta` 的等宽列规则已备好，列表能拿到大小时直接生效。不为它新增 IPC。
+- **滚动模式不需要修饰类**：`PageScaffold` 只有设置页在用，定制中心 / 自动化不用它，所以 `.page` 直接改为纵向滚动，`spatial/layout.tsx` 没改。高度链上补 `min-height:0` 的只有 `.main` 与 `.cs`，都在 `components.css`，`shell/**` 没动。
+- **`Tree` 的两处增量**（`design-system/spatial/surfaces.tsx`）：加 `class` 属性（承载 `ui-filelist` 密度）；可见行改为 `createMemo` 并复用未变的行对象，目录刷新时 `<For>` 不重建行（#1938「行不重建」断言依赖它）。
+- **`FileViewerView` 的头部按宿主保留**：生产预览经 `preview-pane.tsx` 传 `registerActions`，头部不画、动作进「⋯」；没传的宿主（旧 `SessionRailFiles` 与测试运行时）仍画原头部。`.a-fv-root` 进文档流后，`session-rail-files.css` 加 `.a-srf-stack:has(> .a-fv-root) > .a-srf-tree-layer { display:none }`，查看器打开时把下面的目录层藏起来（以前靠绝对定位盖住）。
+- **「在访达中显示」只在 macOS 用访达字样**：其它平台沿用既有 `codepuppy.fileViewer.revealDir` 文案。
+- **其它接口变化**：`DocumentPreviewFrame` 只剩 `title`（读屏区域名）、`isolated`、`status`、`children`，`PreviewHistory` 类型从 `frames.tsx` 移除；`native-document.tsx` 导出 `stepZoom` 给菜单算缩小 / 放大是否到头；`native-slot.tsx` 导出 `createBoundsTracker`，一开始就是零尺寸不认领。新增 i18n 键 `codepuppy.preview.menu.*`（11 个，中英）与 `scan` 图标（「原始大小」）。
+- **表外测试改动**：`codepuppy-ui/session-rail/files/files-test-runtime.tsx`（`previewActions` 选项挂真 preview store）、`test-component/file-viewer.cases.ts`（happy-dom 无布局，给 `.pv-native-slot` 打桩矩形；缩放改经「⋯」菜单 4 条）、`test-component/home-right-panel.cases.ts`（文件行选择器改为树行）、`test-component/session-preview-surfaces.cases.ts`（三行头不在、「⋯」翻历史、树行 ↑ / ↓ / 回车）。
+- **反向实测**：`native-slot` 的 `sameBounds` 不比 x / y ⇒ 平移用例转红；右栏「上一个文件」接成 `store.forward` ⇒ 「#1911 会话三块界面真组件」转红。两处都已改回。

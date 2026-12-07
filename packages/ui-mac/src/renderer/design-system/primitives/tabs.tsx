@@ -37,46 +37,69 @@ function TabList(props: JSX.HTMLAttributes<HTMLDivElement> & { "aria-orientation
   )
 }
 
-/** `fill`(#1929):页签根撑满父级的剩余高度,面板再撑满页签根 —— 面板里的内容(终端)有确定的高度可参照。 */
-export function Tabs<V extends string>(props: { value: V; onChange: (value: V) => void; items: ReadonlyArray<TabItem<V>>; label: string; class?: string; fill?: boolean }) {
+/**
+ * `fill`(#1929):页签根撑满父级的剩余高度,面板再撑满页签根 —— 面板里的内容(终端)有确定的高度可参照。
+ * `trailing`(#1994 design §4.7):页签列表右侧的动作位(不在页签的方向键序里);传了这个键,头部结构就固定带它,
+ * 值变成 undefined 只是那个位置空着,页签列表不重挂。
+ */
+export function Tabs<V extends string>(props: {
+  value: V
+  onChange: (value: V) => void
+  items: ReadonlyArray<TabItem<V>>
+  label: string
+  class?: string
+  fill?: boolean
+  trailing?: JSX.Element
+}) {
+  const withTrailing = "trailing" in props
+  const list = () => (
+    <KTabs.List as={TabList} class="ui-tabs" aria-label={props.label}>
+      <For each={props.items}>
+        {(item) => (
+          <KTabs.Trigger value={item.value} class="ui-tab">
+            <Show when={item.icon}>{(icon) => <Icon name={icon()} size={14} />}</Show>
+            {item.label}
+            <Show when={item.active}>
+              <StatusIndicator status="running" variant="only" label="运行中" />
+            </Show>
+            <Show when={item.count !== undefined}>
+              <span class="ui-badge count">{item.count}</span>
+            </Show>
+            <Show when={item.onClose}>
+              {(close) => (
+                <span
+                  class="x"
+                  role="button"
+                  tabIndex={-1}
+                  aria-label={`关闭 ${item.label}`}
+                  onClick={(event) => {
+                    event.stopPropagation()
+                    close()()
+                  }}
+                >
+                  <Icon name="x" size={12} />
+                </span>
+              )}
+            </Show>
+          </KTabs.Trigger>
+        )}
+      </For>
+    </KTabs.List>
+  )
   return (
     <KTabs
       value={props.value}
       onChange={(value) => props.onChange(value as V)}
       class={["ui-tabs-root", props.fill ? "fill" : "", props.class ?? ""].filter(Boolean).join(" ")}
     >
-      <KTabs.List as={TabList} class="ui-tabs" aria-label={props.label}>
-        <For each={props.items}>
-          {(item) => (
-            <KTabs.Trigger value={item.value} class="ui-tab">
-              <Show when={item.icon}>{(icon) => <Icon name={icon()} size={14} />}</Show>
-              {item.label}
-              <Show when={item.active}>
-                <StatusIndicator status="running" variant="only" label="运行中" />
-              </Show>
-              <Show when={item.count !== undefined}>
-                <span class="ui-badge count">{item.count}</span>
-              </Show>
-              <Show when={item.onClose}>
-                {(close) => (
-                  <span
-                    class="x"
-                    role="button"
-                    tabIndex={-1}
-                    aria-label={`关闭 ${item.label}`}
-                    onClick={(event) => {
-                      event.stopPropagation()
-                      close()()
-                    }}
-                  >
-                    <Icon name="x" size={12} />
-                  </span>
-                )}
-              </Show>
-            </KTabs.Trigger>
-          )}
-        </For>
-      </KTabs.List>
+      {withTrailing ? (
+        <div class="ui-tabs-h">
+          {list()}
+          <span class="ui-tabs-acts">{props.trailing}</span>
+        </div>
+      ) : (
+        list()
+      )}
       <For each={props.items}>{(item) => <KTabs.Content value={item.value}>{item.content()}</KTabs.Content>}</For>
     </KTabs>
   )

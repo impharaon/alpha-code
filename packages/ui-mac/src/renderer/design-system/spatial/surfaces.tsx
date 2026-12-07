@@ -1,7 +1,7 @@
 // Sheet(Drawer)/ Tree / VirtualList / ScrollArea。
 import Drawer from "@corvu/drawer"
 import { createVirtualizer } from "@tanstack/solid-virtual"
-import { createSignal, For, Show, type JSX } from "solid-js"
+import { createMemo, createSignal, For, Show, type JSX } from "solid-js"
 import { Icon, type IconName } from "../icons"
 import { IconButton } from "../primitives/button"
 
@@ -33,20 +33,41 @@ export type TreeNode = { id: string; label: string; icon?: IconName; meta?: stri
 /**
  * 可折叠树:上下移动焦点,右展开/进入子项,左折叠/回到父项,回车选择。展开状态由组件持有(初值 defaultExpanded)。
  */
-export function Tree(props: { nodes: ReadonlyArray<TreeNode>; label: string; selected?: string; onSelect: (id: string) => void; defaultExpanded?: ReadonlyArray<string> }) {
+export function Tree(props: {
+  nodes: ReadonlyArray<TreeNode>
+  label: string
+  selected?: string
+  onSelect: (id: string) => void
+  defaultExpanded?: ReadonlyArray<string>
+  /** 密度修饰类(如右栏文件页签的 32px `ui-filelist`,#1994 design §4.7)。 */
+  class?: string
+}) {
   const [expanded, setExpanded] = createSignal<ReadonlySet<string>>(new Set(props.defaultExpanded ?? []))
   const [focused, setFocused] = createSignal<string>()
-  const visible = () => {
-    const rows: { node: TreeNode; depth: number; parent?: string }[] = []
+  type Row = { node: TreeNode; depth: number; parent?: string }
+  // 调用方刷新列表时节点对象会换新:显示上没变的行沿用上一次的行对象,<For> 不拆掉重建(列表不闪、焦点不丢)。
+  let previous = new Map<string, Row>()
+  const sameRow = (a: Row, b: Row) =>
+    a.depth === b.depth &&
+    a.parent === b.parent &&
+    a.node.label === b.node.label &&
+    a.node.icon === b.node.icon &&
+    a.node.meta === b.node.meta &&
+    (a.node.children?.length ?? 0) === (b.node.children?.length ?? 0)
+  const visible = createMemo(() => {
+    const rows: Row[] = []
     const walk = (nodes: ReadonlyArray<TreeNode>, depth: number, parent?: string) => {
       for (const node of nodes) {
-        rows.push({ node, depth, parent })
+        const next: Row = { node, depth, parent }
+        const before = previous.get(node.id)
+        rows.push(before && sameRow(before, next) ? before : next)
         if (node.children?.length && expanded().has(node.id)) walk(node.children, depth + 1, node.id)
       }
     }
     walk(props.nodes, 0)
+    previous = new Map(rows.map((row) => [row.node.id, row]))
     return rows
-  }
+  })
   const toggle = (id: string, open?: boolean) => {
     const next = new Set(expanded())
     if (open ?? !next.has(id)) next.add(id)
@@ -79,7 +100,7 @@ export function Tree(props: { nodes: ReadonlyArray<TreeNode>; label: string; sel
     action()
   }
   return (
-    <div class="ui-tree" role="tree" aria-label={props.label} ref={root}>
+    <div class={["ui-tree", props.class ?? ""].filter(Boolean).join(" ")} role="tree" aria-label={props.label} ref={root}>
       <For each={visible()}>
         {(row, index) => (
           <div

@@ -39,6 +39,7 @@ import { createFileViewerState, type FileViewerState } from "./file-viewer-state
 import { FileViewerView } from "./file-viewer-view"
 import type { NativePlacement } from "../../../../shared/native-view"
 import { claimNativeView } from "../../../stores/native-view"
+import { createPreviewStore, type PreviewStore } from "../../../features/preview/preview-store"
 import { setExtHubOpen } from "../../../extensions/ext-hub-state"
 
 export interface FilesHarnessCalls {
@@ -204,6 +205,8 @@ export function createViewerHarness(options: {
   gateHighFidelity?: boolean
   /** #1926:main 对缩放请求的回答(缺省 ok)。 */
   zoomResult?: { ok: boolean }
+  /** #1994:像右栏唯一预览那样把查看器动作登记进一个预览 store(无头部,缩放等走页签栏「⋯」)。 */
+  previewActions?: boolean
 }) {
   const calls: ViewerHarnessCalls = {
     openRead: [],
@@ -331,11 +334,13 @@ export function createViewerHarness(options: {
   // 不是一个替身信号。
   const [modalOpen, setModalOpen] = createSignal(false)
   let viewer: FileViewerState | undefined
+  let store: PreviewStore | undefined
   const exits: number[] = []
 
   // 组合形态与生产 wiring 同构:树层常驻 + 查看器覆盖层(inert 效果由 wiring 持有,这里不复制)。
   const View = () => {
     viewer = createFileViewerState(io)
+    if (options.previewActions) store = createPreviewStore()
     return (
       <div data-viewer-harness>
         <button type="button" data-fake-tree-row>
@@ -350,6 +355,7 @@ export function createViewerHarness(options: {
               exits.push(Date.now())
               viewer!.close()
             }}
+            registerActions={store?.registerViewerActions}
           />
         </Show>
         <Dialog open={modalOpen()} onClose={() => setModalOpen(false)} title="Approve tool run">
@@ -363,6 +369,8 @@ export function createViewerHarness(options: {
 
   return {
     View,
+    /** previewActions 时:登记了查看器动作的预览 store(页签栏「⋯」读它)。 */
+    previewStore: () => store,
     calls,
     viewer: () => viewer!,
     setActive,

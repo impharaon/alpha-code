@@ -2,12 +2,69 @@
 // 没有单独的「产物」页签:产物在文件页签的「本次产出」里。审查与终端的正文由外壳传入(各自已有权威);
 // 文件与预览在这里。
 import { createMemo, type JSX } from "solid-js"
-import { Tabs, type TabItem } from "../../design-system"
+import { DropdownMenu, Icon, isMacPlatform, Tabs, type MenuEntry, type TabItem } from "../../design-system"
+import { t } from "../../i18n"
 import { FilesPanel, type FilesPanelProps } from "./files-panel"
+import { stepZoom } from "./native-document"
 import { PreviewPane } from "./preview-pane"
 import { currentSource, sourceTitle } from "./preview-history"
 import type { PreviewStore, RailTab } from "./preview-store"
 import "./preview.css"
+
+/**
+ * 预览页签栏的「⋯」(#1994 design §4.7):前后切换 · 缩放 · 文件动作 · 按格式的专属项。
+ * 只列当前查看器登记了的动作;没有的不出现,不伪造。没有快捷键(不占 ⌘[ / ⌘])。
+ */
+export function previewMenuEntries(store: PreviewStore): MenuEntry[] {
+  const actions = store.viewerActions()
+  const entries: MenuEntry[] = [
+    { label: t("codepuppy.preview.menu.back"), icon: "arrow-left", disabledReason: store.canBack() ? undefined : { message: t("codepuppy.preview.menu.noBack") }, onSelect: store.back },
+    { label: t("codepuppy.preview.menu.forward"), icon: "arrow-right", disabledReason: store.canForward() ? undefined : { message: t("codepuppy.preview.menu.noForward") }, onSelect: store.forward },
+  ]
+  const zoom = actions.zoom
+  if (zoom) {
+    const current = zoom.current()
+    const larger = stepZoom(current, 1)
+    const smaller = stepZoom(current, -1)
+    entries.push(
+      { kind: "separator" },
+      { label: t("codepuppy.preview.zoom.fitWidth"), icon: "maximize", onSelect: () => zoom.set({ kind: "fit-width" }) },
+      { label: t("codepuppy.preview.zoom.actualSize"), icon: "scan", onSelect: () => zoom.set({ kind: "percent", value: 100 }) },
+      {
+        label: t("codepuppy.preview.zoom.out"),
+        icon: "zoom-out",
+        disabledReason: smaller === undefined ? { message: t("codepuppy.preview.zoom.atMin") } : undefined,
+        onSelect: () => smaller !== undefined && zoom.set({ kind: "percent", value: smaller }),
+      },
+      {
+        label: t("codepuppy.preview.zoom.in"),
+        icon: "zoom-in",
+        disabledReason: larger === undefined ? { message: t("codepuppy.preview.zoom.atMax") } : undefined,
+        onSelect: () => larger !== undefined && zoom.set({ kind: "percent", value: larger }),
+      },
+    )
+  }
+  const file: MenuEntry[] = []
+  if (actions.quickLook) file.push({ label: t("codepuppy.preview.document.quickLook"), icon: "eye", onSelect: actions.quickLook })
+  if (actions.saveCopy) file.push({ label: t("codepuppy.preview.menu.saveTo"), icon: "download", onSelect: actions.saveCopy })
+  if (actions.reveal) {
+    const mac = typeof navigator !== "undefined" && isMacPlatform(navigator.platform)
+    file.push({ label: mac ? t("codepuppy.preview.menu.revealFinder") : t("codepuppy.fileViewer.revealDir"), icon: "folder-open", onSelect: actions.reveal })
+  }
+  if (actions.openExternal) file.push({ label: t("codepuppy.preview.menu.openDefault"), icon: "external", onSelect: actions.openExternal })
+  if (actions.openWindow) file.push({ label: t("codepuppy.preview.menu.openWindow"), icon: "maximize", onSelect: actions.openWindow })
+  const markdown = actions.markdownMode
+  if (markdown) {
+    const source = markdown.current() === "source"
+    file.push({
+      label: source ? t("codepuppy.preview.menu.showPreview") : t("codepuppy.preview.menu.showSource"),
+      icon: source ? "eye" : "code",
+      onSelect: () => markdown.set(source ? "preview" : "source"),
+    })
+  }
+  if (file.length > 0) entries.push({ kind: "separator" }, ...file)
+  return entries
+}
 
 export type SessionRightRailProps = {
   store: PreviewStore
@@ -67,7 +124,18 @@ export function SessionRightRail(props: SessionRightRailProps) {
   const items = createMemo((): TabItem<RailTab>[] => (props.store.previewOpen() ? [...resident, preview] : resident))
   return (
     <div class="pv-rail-root" data-rail-tab={props.store.tab()}>
-      <Tabs label="右栏" value={props.store.tab()} onChange={props.store.selectTab} items={items()} fill />
+      <Tabs
+        label="右栏"
+        value={props.store.tab()}
+        onChange={props.store.selectTab}
+        items={items()}
+        fill
+        trailing={
+          props.store.tab() === "preview" && props.store.previewOpen() ? (
+            <DropdownMenu label={t("codepuppy.preview.menu.label")} trigger={<Icon name="more" size={16} />} entries={previewMenuEntries(props.store)} />
+          ) : undefined
+        }
+      />
     </div>
   )
 }

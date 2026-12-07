@@ -83,6 +83,9 @@ const text = (node: Element | null | undefined) => node?.textContent?.replace(/\
 const click = (node: Element | null | undefined) => (node as HTMLElement).dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }))
 const byText = (selector: string, label: string) => [...host.querySelectorAll(selector)].find((node) => text(node) === label)
 const byLabel = (label: string) => host.querySelector(`[aria-label='${label}']`)
+/** #1994:文件页签的工作区文件是 32px 树行(按显示的名字找)。 */
+const treeRow = (name: string) => [...host.querySelectorAll<HTMLElement>("[role='tree'] [role='treeitem']")].find((row) => text(row.querySelector(".grow")) === name)
+const treeRows = () => [...host.querySelectorAll("[role='tree'] [role='treeitem'] .grow")].map((node) => text(node))
 /** 点一下链接,返回事件到达文档时是否已被阻止(= 窗口不会导航);测试自己随后阻止,happy-dom 不真的跳走。 */
 const prevented = (anchor: Element | null | undefined) => {
   let seen = false
@@ -341,7 +344,8 @@ const ws = { serverKey: "local", directory: "/p" }
 const snapshot = (kind: string, body: string): PreviewSource => ({ kind: "RichBlockSnapshot", workspace: ws, sessionID: "s1", messageID: "m1", blockKey: kind, contentHash: kind, markdown: `\`\`\`${kind}\n${body}\n\`\`\`\n` })
 
 describe("右栏唯一预览", () => {
-  test("三个常驻页签;打开内容才出现一个预览页签,继续打开就地替换,前后可翻,关闭后回到文件", async () => {
+  // #1994 design §4.7:页签下方直接是正文 —— 没有历史行、文件名行与缩放条;前后切换在页签栏的「⋯」里,只在预览页签激活时出现。
+  test("三个常驻页签;打开内容才出现一个预览页签,继续打开就地替换,前后在页签栏「⋯」里翻,关闭后回到文件", async () => {
     const store = preview.createPreviewStore()
     mount(() =>
       preview.SessionRightRail({
@@ -360,17 +364,36 @@ describe("右栏唯一预览", () => {
     store.open(snapshot("callout", "注意"))
     await flush()
     expect(tabs()).toEqual(["审查", "文件", "终端", "提示"])
-    click(byLabel("上一个预览"))
-    await flush()
+    // 正文上方没有历史行、标题行与工具条。
+    expect(host.querySelector(".pv-history, .ui-preview .ui-frame-bar, [aria-label='上一个预览']")).toBeNull()
+    const press = (node: Element | null | undefined) => {
+      node!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }))
+      node!.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }))
+      click(node)
+    }
+    const menuItems = async () => {
+      press(host.querySelector(".ui-tabs-acts [aria-label='文件操作']"))
+      await flush(10)
+      return [...document.querySelectorAll("[role='menu']:not([data-closed]) [role='menuitem']")]
+    }
+    let items = await menuItems()
+    expect(items.map((item) => text(item))).toEqual(["上一个文件", "下一个文件没有下一个文件"])
+    press(items[0])
+    await flush(10)
     expect(tabs().at(-1)).toBe("图表")
     store.open(snapshot("math", "x^2"))
     await flush()
     expect(store.history().entries.length).toBe(2)
-    expect(byLabel("下一个预览")?.getAttribute("aria-disabled")).toBe("true")
+    items = await menuItems()
+    expect(items[1]?.getAttribute("aria-disabled")).toBe("true")
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))
+    await flush(10)
     click(byLabel("关闭 公式"))
     await flush()
     expect(tabs()).toEqual(["审查", "文件", "终端"])
     expect(store.tab()).toBe("files")
+    // 不在预览页签时页签栏没有「⋯」。
+    expect(host.querySelector(".ui-tabs-acts [aria-label='文件操作']")).toBeNull()
   })
 
   // d906d5e2ab:页签对象若随角标 / 运行点 / 预览标题重建,<For> 会把页签正文卸载重挂;终端正文一挂载就登记运行
@@ -447,13 +470,23 @@ describe("右栏唯一预览", () => {
     }
     mount(() => preview.FilesPanel({ workspace: ws, sessionID: "s1", listDir, onOpen: store.open }))
     await flush()
-    const rows = () => [...host.querySelectorAll("[role='list'] .ui-dir .nm")].map((node) => text(node))
+    const rows = treeRows
     expect(rows()).toEqual(["docs", "README.md"])
-    click(byLabel("docs"))
+    // #1994 design §4.7:32px 树行,↑ / ↓ 在行间移动焦点(只有焦点所在的行在 Tab 序里),回车打开。
+    expect(host.querySelector("[role='tree']")?.classList.contains("ui-filelist")).toBe(true)
+    treeRow("docs")!.focus()
+    treeRow("docs")!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }))
+    await flush()
+    expect(document.activeElement).toBe(treeRow("README.md")!)
+    expect([treeRow("docs")!.tabIndex, treeRow("README.md")!.tabIndex]).toEqual([-1, 0])
+    treeRow("README.md")!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }))
+    await flush()
+    expect(document.activeElement).toBe(treeRow("docs")!)
+    click(treeRow("docs"))
     await flush()
     expect(listed).toEqual(["", "docs"])
     expect(rows()).toEqual(["a.md"])
-    click(byLabel("a.md"))
+    treeRow("a.md")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }))
     expect(store.history().entries).toEqual([{ kind: "WorkspaceFile", workspace: ws, relPath: "docs/a.md" }])
     expect([...host.querySelectorAll("[role='radio'], .ui-seg-item")].map((node) => text(node))).toEqual(["全部", "本次产出"])
   })
@@ -496,8 +529,8 @@ describe("右栏唯一预览", () => {
     const emit = (path: string) => listeners.forEach((listener) => listener(path))
     mount(() => preview.FilesPanel({ workspace: ws, sessionID: "s1", listDir, onOpen: store.open, changes }))
     await flush()
-    const rows = () => [...host.querySelectorAll("[role='list'] .ui-dir .nm")].map((row) => text(row))
-    const rowOf = (name: string) => byLabel(name)?.closest(".ui-dir")
+    const rows = treeRows
+    const rowOf = treeRow
     const readme = rowOf("README.md")
     expect(rows()).toEqual(["docs", "README.md"])
 
@@ -518,7 +551,7 @@ describe("右栏唯一预览", () => {
     expect(rows()).toEqual(["docs", "README.md", "report.md"])
     expect(rowOf("README.md")).toBe(readme)
 
-    click(byLabel("docs"))
+    click(treeRow("docs"))
     await flush()
     listed.length = 0
     emit("/p/other.md")
@@ -567,7 +600,7 @@ describe("右栏唯一预览", () => {
     const emit = (path: string) => listeners.forEach((listener) => listener(path))
     mount(() => preview.FilesPanel({ workspace: ws, sessionID: "s1", listDir, onOpen: store.open, changes }))
     await flush()
-    const rows = () => [...host.querySelectorAll("[role='list'] .ui-dir .nm")].map((row) => text(row))
+    const rows = treeRows
     emit("/p/new.md")
     await flush(40)
     expect(text(host)).not.toContain("列不出这个目录")

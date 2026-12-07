@@ -112,7 +112,7 @@ const tabs = (host: HTMLElement) =>
   })
 const railTab = (host: HTMLElement) => host.querySelector(".pv-rail-root")?.getAttribute("data-rail-tab")
 const files = (host: HTMLElement) =>
-  [...host.querySelectorAll<HTMLElement>('.pv-files [aria-label="工作区文件"] .ui-dir .nm')].map((row) => row.textContent)
+  [...host.querySelectorAll<HTMLElement>('.pv-files [aria-label="工作区文件"] [role="treeitem"] .grow')].map((row) => row.textContent)
 
 describe("desktop-ui-refresh BR-05 home right panel", () => {
   test("closed: nothing mounts and no directory is touched; open: only 文件 / 终端 for the selected project", async () => {

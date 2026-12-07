@@ -17,7 +17,7 @@ last_reviewed: 2026-12-07
 ## Slice 3 · 统一三键权限审批、网络操作租约与排队单下拉交互
 
 - 依据：[SPEC v1](spec.md)（approved 2026-12-07）AC-04、AC-05，及 AC-03 的「确认前拒绝保留显示快照」半场、AC-01 的界面文案半场；[design.md](design.md) §4.3.4、§4.5.1、§4.5.2、§4.6、§4.1.4（`i18n/zh.ts:133,238`）@ `559559ab53`；样张 [`#unified-permissions-and-settings`](../../design/2026-12-07-1994-ux-convergence/frames.html#unified-permissions-and-settings)、[`#queue-single-dropdown`](../../design/2026-12-07-1994-ux-convergence/frames.html#queue-single-dropdown)；Issue [`impharaon/alpha-code#1994`](https://github.com/impharaon/alpha-code/issues/1994) 项 13、15、16、17b（显示快照）、18（文案）。
-- 核对：待编排器核对后由首个实现提交填写。
+- 核对：3ee1271c3b · Orchestrator/gemini-4-carbon · 通过
 
 ### 改动
 
@@ -100,12 +100,25 @@ last_reviewed: 2026-12-07
 
 ### 偏离记录
 
-暂无。
+- **可视冒烟延后（orchestrator ruling r1 第 3 条）**：本车道不开 Electron 窗口、不截屏。AC-04（440px 几何）、AC-05、AC-07 用单测、happy-dom 组件用例与 CSS/棘轮断言证明；打包 / 无头可视冒烟在整合分支上跑一次。`risk-tag.browser.scenario.test.ts` 与 `test-visual/{main,pages}.tsx` 已改到新卡的 DOM（`.ui-approval-h .ui-risk`、三键几何），本车道未运行。
+- **工具身份记录也走双作用域（ruling r1 第 1 条）**：`toolPolicy.{inventory,setRecord,removeRecord,reset}` 加可选 `scope`；ext RPC 认 `{scope:"user"}` 包装形；git 项目里没有项目记录的工具读用户全局（`resolveToolPolicy` 的 `fallback`）。为此改了表外的 `ext/src/policy/{resolver.ts,rpc.ts,gate.ts}`。重置后要清的分区由 RPC 用 `store.partitionOf(scope)` 报给 main，`store.reset()` 的返回形状不变（`resolver.test.ts` 只动 `#1644` 一段）。
+- **确认前拒绝保留显示快照（ruling r1 第 2 条）**：`displays.set` 提到 `confirm` / `hubInstallAsk` 之前，catch 里先 `withDisplay` 再删；改了表外的 `ext/src/policy/display.ts`。
+- **命名**：表里的 `connectorOperationOf` 实为 `connectorAttemptOf` + `isConnectorAttemptLive`（只读、只认存活标记）；`network-egress-grants.ts` 的「隧道登记」落成 `userEgressLease` / `onUserEgressLeaseRevoked`（监听登记在模块上，代理可先于 main 配好批准）。
+- **能力规则文件坏了**：表里写「读为空」；实现是 store 读回 `undefined`，设置页在表上方明说读不出来（`unreadable`），ext 侧仍按「无规则」处理（结果仍询问，不放宽）。
+- **`inventory` 的规则条目是数组**：本分区一组，git 项目再加用户全局一组；设置表的「范围」列因此能混列两种范围。
+- **`autofocus` 由宿主选择**：`ApprovalDockCard` 加 `autofocus` 开关，批准面板（PermissionDialog）传它；停靠区与联网卡不抢焦点。
+- **every-time 不在 wire 上拦**：`allow_always` 对 every-time 请求不在协议层拒绝；界面对这类请求只画两键（ruling：不画置灰第三键）。
+- **删掉的说明**：记住框、每次确认、找不到当前项目、委派说明、联网卡的发起方 / 范围说明句。**保留**：极高风险且外发的一句原因（#1314 已批的安全提示，正文第一行，对话框 `aria-describedby` 指向它）；对话框可读名称仍是「标题 + 风险档位」。联网放行记录保留首次 / 最近时间（新增两列表头键），「撤销」改用「移除」（`codepuppy.network.revoke` 退役）。
+- **设置表不露原始动作名**：「已允许的文件夹与命令」里非文件夹 / 命令的规则写审批卡同一套人话动词（`PermissionDialog.tsx` 导出 `actionVerbKey`）。
+- **`codepuppy.ext.packageSourceOpenCode`**：值改为「npm 插件包 / npm plugin package」；键名仍含 OpenCode 且被 `renderer/extensions/**`（本车道冻结）引用，所以 `locale-regression.test.ts` 保留键名豁免，并新增一条断言各语言的值不含上游品牌。
+- **测试隔离**：非 git 位置改读用户全局分区后，`ext/src/plugin-host.test.ts` 的「I-10 a tool the user enabled in Settings」写下的类级启用会漏进同一数据根里后面的用例（实测使「待批请求的回复」超时）；该用例改为结束时移除这条记录。
+- **表外改动的其它文件**：`codepuppy-ui/{PermissionDialog.test.ts,permission-test-runtime.ts,network-egress-card.test.ts,settings-tools.test.ts,risk-tag.browser.scenario.test.ts}`、`main/{network-egress-grants.test.ts,network-egress.engine.cases.ts,tool-policy-client.ts,tool-policy-client.test.ts}`、`test-component/{design-system,session-preview-surfaces}.cases.ts`、`renderer/subprocess-cases.test.ts`（设计系统用例数 25→26）、`ext/src/policy/{inventory,unattended-policy,tool-policy-rpc}.test.ts`、`scripts/frontend-design-ratchet.tsv`（PermissionDialog 不再有原生控件，删 `intrinsic-control` 一行，棘轮只减不增）、`docs/design/current/{conversation-timeline,settings}/components.md`。
+- **真引擎场景**：`network-egress.engine.scenario.test.ts` 的用例已改（AC-07/AC-09/AC-14 的决策值与来源标签）；本机运行在场景自身的准备阶段失败（`network-egress.engine.cases.ts:220` `environmentFromMutableRoot(prepared.globalRoot)` 返回空），早于任何用例，涉及的代码本改动未触碰；留待整合分支。
 
 ## Slice 4 · 外壳有界滚动与无顶栏全幅文档预览
 
 - 依据：[SPEC v1](spec.md)（approved 2026-12-07）AC-07；[design.md](design.md) §4.7（含 §4.8 预览/几何行）@ `559559ab53`；样张 [`#shell-scroll-and-clean-preview`](../../design/2026-12-07-1994-ux-convergence/frames.html#shell-scroll-and-clean-preview)；Issue [`impharaon/alpha-code#1994`](https://github.com/impharaon/alpha-code/issues/1994) 项 1–8。
-- 核对：待编排器核对后由首个实现提交填写。
+- 核对：3ee1271c3b · Orchestrator/gemini-4-carbon · 通过
 
 ### 改动
 

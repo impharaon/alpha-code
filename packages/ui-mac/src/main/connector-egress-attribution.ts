@@ -33,12 +33,30 @@ export function isConnectorAttributionHeader(authorization: string | string[] | 
   return !!basic && /^[0-9a-f]{32}:attempt$/.test(Buffer.from(basic[1]!, "base64").toString("utf8"))
 }
 
-/** Called by the policy proxy for each decided CONNECT; never logs or forwards the header. */
-export function attributeConnectorEgress(authorization: string | string[] | undefined, fact: Omit<ConnectorEgressEvidence, "identity">) {
+function liveAttempt(authorization: string | string[] | undefined) {
   if (typeof authorization !== "string") return
   const basic = /^Basic\s+([A-Za-z0-9+/=]+)$/i.exec(authorization.trim())
   if (!basic) return
   const user = Buffer.from(basic[1]!, "base64").toString("utf8").split(":")[0] ?? ""
-  const attempt = attempts.get(user)
+  return attempts.get(user)
+}
+
+/** Called by the policy proxy for each decided CONNECT; never logs or forwards the header. */
+export function attributeConnectorEgress(authorization: string | string[] | undefined, fact: Omit<ConnectorEgressEvidence, "identity">) {
+  const attempt = liveAttempt(authorization)
   attempt?.report({ identity: attempt.identity, ...fact })
+}
+
+/**
+ * #1994 (design §4.5.2): which live connector attempt a CONNECT belongs to, so an approval groups and leases per operation. Like the
+ * report above, the mark only selects the grouping context; it grants nothing. Ended or unknown marks name no attempt.
+ */
+export function connectorAttemptOf(authorization: string | string[] | undefined): LaunchIdentity | undefined {
+  const attempt = liveAttempt(authorization)
+  return attempt ? { ...attempt.identity } : undefined
+}
+
+/** Whether a connector attempt is still running (its lease is listed and honoured only while it is). */
+export function isConnectorAttemptLive(identity: LaunchIdentity): boolean {
+  return marks.has(identityKey(identity))
 }

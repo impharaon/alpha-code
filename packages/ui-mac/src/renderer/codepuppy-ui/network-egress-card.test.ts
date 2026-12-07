@@ -38,7 +38,7 @@ async function fixture(failWrite = false, running = ["ses_a", "ses_b"]) {
   await setActivities(running)
   const records: EgressPass[] = []
   const passes = createEgressPassLog({ read: () => ({ passes: records, persistence: "ok" }), append: (record) => { records.push(record) } }, () => {})
-  const service = createNetworkEgressApproval({ available: true, activity, passes, store: { read: () => ({ ok: true, absent: true, sites: [] }), write: () => { if (failWrite) throw new Error("io") } }, log: () => {} })
+  const service = createNetworkEgressApproval({ available: true, activity, passes, store: { read: () => ({ ok: true, absent: true, sites: [] }), write: () => { if (failWrite) throw new Error("io") } }, log: () => {}, attemptLive: () => true })
   disposers.push(service.close)
   const mount = (sessionID: string) => {
     const host = document.createElement("div")
@@ -55,16 +55,46 @@ test("通放记录展示随 main 设置通知聚合首次、最近时间与次�
   document.body.append(host)
   disposers.push(runtime.render(() => runtime.createComponent(runtime.SettingsNetworkEgress, { api: f.service.api }), host))
   await flush()
-  expect(host.textContent).toContain("暂无放行记录")
+  expect(host.querySelector("[data-network-egress-pass]")).toBeNull()
   const id = randomUUID()
   for (const [index, at] of ["2026-11-26T01:00:00.000Z", "2026-11-26T02:00:00.000Z"].entries()) {
     f.service.recordPass({ event: "egress.policy-pass", id: `${id}:${index + 1}`, at, destination: { host: "example.com", port: 443 }, basis: "allow-all", attribution: { kind: "unknown" }, sessions: [{ session: f.session("ses_a"), tier: "allow" }], tierRevision: 1 })
   }
   await flush()
-  const row = host.querySelector('[data-network-egress-pass="example.com:443"]')!
-  expect(row.textContent).toContain("放行 2 次")
+  const row = host.querySelector('[data-network-egress-pass="example.com:443"]')!.closest("tr")!
+  expect([...row.querySelectorAll("td")].map((cell) => cell.querySelector(".num")?.textContent ?? cell.textContent)[1]).toBe("2")
   expect([...row.querySelectorAll("time")].map((time) => time.dateTime)).toEqual(["2026-11-26T01:00:00.000Z", "2026-11-26T02:00:00.000Z"])
   expect(row.querySelector("button")).toBeNull()
+})
+
+// #1994 AC-05(DESIGN §4.5.2):「允许一次」是本次运行的一条租约,在设置里与始终允许的站点同表可见、可移除;移除即失效。
+test("#1994 设置 · 联网站点:始终允许的站点与本次运行的租约同表,移除后立即不再放行", async () => {
+  const f = await fixture()
+  const once = f.service.request("api.example.com", 443)
+  const always = f.service.request("docs.other.org", 443)
+  const card = f.mount("ses_a")
+  await flush()
+  const decide = (destination: string, decision: string) =>
+    [...card.querySelectorAll<HTMLElement>("[data-network-egress-request]")].find((node) => node.textContent?.includes(destination))!.querySelector<HTMLElement>(`[data-network-egress-decision="${decision}"]`)!.click()
+  decide("api.example.com", "allow_once")
+  expect(await once).toBe("granted")
+  await flush()
+  decide("docs.other.org", "allow_always")
+  expect(await always).toBe("granted")
+  const host = document.createElement("div")
+  document.body.append(host)
+  disposers.push(runtime.render(() => runtime.createComponent(runtime.SettingsNetworkEgress, { api: f.service.api }), host))
+  await flush()
+  const rows = () => [...host.querySelectorAll<HTMLElement>("[data-network-egress-settings] tbody tr")].map((tr) => [...tr.querySelectorAll("td")].slice(0, 2).map((td) => td.textContent?.trim()))
+  expect(rows()).toEqual(expect.arrayContaining([["other.org 含子域", "始终允许"], ["api.example.com:443", "本次运行"]]))
+  expect(f.service.authorized("api.example.com", 443)).toBe(true)
+  host.querySelector<HTMLElement>('[data-network-egress-lease="api.example.com:443"] button')!.click()
+  await flush()
+  expect(f.service.authorized("api.example.com", 443)).toBe(false)
+  host.querySelector<HTMLElement>('[data-network-egress-site="other.org"] button')!.click()
+  await flush()
+  expect(f.service.authorized("docs.other.org", 443)).toBe(false)
+  expect(rows()).toEqual([])
 })
 
 test("真实 main 批准在两个对话渲染同一未知来源卡片，拒绝同步到两个副本", async () => {
@@ -75,10 +105,12 @@ test("真实 main 批准在两个对话渲染同一未知来源卡片，拒绝�
   await flush()
   for (const host of [a, b]) {
     expect(host.textContent).toContain("a.example.com:443")
-    expect(host.textContent).toContain("无法确定发起方")
-    expect(host.querySelectorAll("[data-network-egress-decision]")).toHaveLength(3)
+    // #1994 (DESIGN §4.5.2):发起方写在标题行右侧的来源标签里,三键顺序冻结。
+    expect(host.querySelector(".ui-approval-h .ui-prov")?.textContent).toBe("无法确定发起方")
+    expect([...host.querySelectorAll<HTMLElement>("[data-network-egress-decision]")].map((button) => button.dataset.networkEgressDecision)).toEqual(["deny", "allow_once", "allow_always"])
+    expect([...host.querySelectorAll<HTMLElement>("[data-network-egress-decision]")].map((button) => button.textContent)).toEqual(["拒绝", "允许一次", "始终允许"])
   }
-  expect(a.querySelector("section")?.getAttribute("data-network-egress-request")).toBe(b.querySelector("section")?.getAttribute("data-network-egress-request"))
+  expect(a.querySelector("[data-network-egress-request]")?.getAttribute("data-network-egress-request")).toBe(b.querySelector("[data-network-egress-request]")?.getAttribute("data-network-egress-request"))
   a.querySelector<HTMLElement>('[data-network-egress-decision="deny"]')!.click()
   expect(await request).toBe("user-denied")
   await flush()
@@ -86,23 +118,19 @@ test("真实 main 批准在两个对话渲染同一未知来源卡片，拒绝�
   expect(b.querySelectorAll("[data-network-egress-request]")).toHaveLength(0)
 })
 
-test("收件人为空时卡片说明此时没有对话在运行工具；收件人出现后同一张卡改回无法确定发起方", async () => {
+test("收件人出现前后是同一张卡;连接过期后的一句话按有没有对话在运行工具分开写", async () => {
   const f = await fixture(false, [])
   const card = (destination: string) => [...host.querySelectorAll<HTMLElement>("[data-network-egress-request]")].find((node) => node.textContent?.includes(destination))
-  const viewed = "此时没有对话在运行工具，可能是连接器或语言服务在后台联网。"
   const viewedExpired = "这次连接已失败；允许后，下一次连接直接通过。"
   const first = new AbortController()
   const background = f.service.request("background.example.com", 443, first.signal)
   const host = f.mount("ses_a")
   await flush()
   const id = card("background.example.com")?.dataset.networkEgressRequest
-  expect(card("background.example.com")?.textContent).toContain(viewed)
-  expect(card("background.example.com")?.textContent).not.toContain("无法确定发起方")
+  expect(card("background.example.com")?.querySelector(".ui-prov")?.textContent).toBe("无法确定发起方")
   await f.setActivities(["ses_b"])
   await flush()
   expect(card("background.example.com")?.dataset.networkEgressRequest).toBe(id)
-  expect(card("background.example.com")?.textContent).toContain("无法确定发起方")
-  expect(card("background.example.com")?.textContent).not.toContain(viewed)
   first.abort()
   expect(await background).toBe("approval-unavailable")
   await flush()
@@ -112,7 +140,6 @@ test("收件人为空时卡片说明此时没有对话在运行工具；收件�
   const second = new AbortController()
   const idle = f.service.request("idle.example.com", 443, second.signal)
   await flush()
-  expect(card("idle.example.com")?.textContent).toContain(viewed)
   second.abort()
   expect(await idle).toBe("approval-unavailable")
   await flush()
@@ -121,17 +148,36 @@ test("收件人为空时卡片说明此时没有对话在运行工具；收件�
   expect(card("idle.example.com")?.querySelectorAll("[data-network-egress-decision]")).toHaveLength(3)
 })
 
-test("记住范围直接显示主域与端口语义，保存失败仍在已允许卡片明确显示", async () => {
+test("站点范围是目标旁的徽标;「始终允许」写不进站点表时只放行这次操作,并在卡片区明确说没记住", async () => {
   const f = await fixture(true)
   const request = f.service.request("a.example.com", 443)
   const host = f.mount("ses_a")
   await flush()
-  expect(host.textContent).toContain("example.com 及其所有子域，端口不限")
-  host.querySelector<HTMLElement>('[data-network-egress-decision="allow-persist"]')!.click()
+  expect(host.querySelector(".ui-target .ui-cmd")?.textContent).toBe("a.example.com:443")
+  expect(host.querySelector(".ui-target .ui-badge")?.textContent).toBe("example.com 含子域")
+  // 卡上不再写「记住范围」之类的说明小字(DESIGN §4.5.2)。
+  expect(host.textContent).not.toContain("端口不限")
+  host.querySelector<HTMLElement>('[data-network-egress-decision="allow_always"]')!.click()
   expect(await request).toBe("granted")
   await flush()
   expect(host.textContent).toContain("已允许，但未能记住")
   expect(f.service.authorized("b.example.com", 443)).toBe(false)
+  expect(f.service.authorized("a.example.com", 443)).toBe(true)
+  expect(f.service.authorized("a.example.com", 8443)).toBe(false)
+})
+
+test("#1994 连接器发起的联网:来源标签写连接器名,允许一次只给这一次连接尝试", async () => {
+  const f = await fixture()
+  const attempt = { directory: "/project", server: "pitchbook", attempt: "att_1" }
+  const request = f.service.request("mcp.pitchbook.com", 443, undefined, attempt)
+  const host = f.mount("ses_a")
+  await flush()
+  expect(host.querySelector(".ui-approval-h .ui-prov")?.textContent).toBe("pitchbook")
+  host.querySelector<HTMLElement>('[data-network-egress-decision="allow_once"]')!.click()
+  expect(await request).toBe("granted")
+  expect(f.service.authorized("mcp.pitchbook.com", 443, attempt)).toBe(true)
+  expect(f.service.authorized("mcp.pitchbook.com", 443, { ...attempt, attempt: "att_2" })).toBe(false)
+  expect(f.service.authorized("mcp.pitchbook.com", 443)).toBe(false)
 })
 
 test("提交档位绑定真实 main，远端和没有围栏的界面不发送联网档位", async () => {

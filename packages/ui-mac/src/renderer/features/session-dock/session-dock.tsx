@@ -157,7 +157,7 @@ function ApprovalCard(props: { request: ApprovalRequest; index: number; total: n
       icon={head.icon}
       risk={props.risk}
       pending={pending()}
-      allowSession={(props.request.save?.length ?? 0) > 0}
+      allowAlways={(props.request.save?.length ?? 0) > 0}
       provenance={props.source ? <span class="faint">{props.source}</span> : undefined}
       status={
         <Show when={props.total > 1}>

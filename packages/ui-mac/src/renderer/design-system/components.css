@@ -220,6 +220,7 @@
 .ui-risk.mid .bars i:nth-child(-n+2) { opacity: 1; }
 .ui-risk.high { background: var(--a-error-subtle); color: var(--a-error-on-subtle); }
 .ui-risk.high .bars i { opacity: 1; }
+.ui-risk.unknown { background: var(--a-bg-muted); color: var(--a-text-secondary); }
 
 /* Kbd / ShortcutRecorder */
 .ui-kbd { display: inline-flex; align-items: center; justify-content: center; min-width: 20px; height: 20px; padding: 0 5px; border-radius: var(--a-radius-xs); background: var(--a-surface); box-shadow: inset 0 0 0 1px var(--a-border), 0 1px 0 var(--a-border); font-family: var(--a-font-sans); font-size: var(--a-text-2xs); font-weight: var(--a-weight-medium); color: var(--a-text-secondary); line-height: 1; }
@@ -478,12 +479,19 @@
 .ui-step-i .t { margin-left: auto; font-size: var(--a-text-xs); color: var(--a-text-tertiary); font-variant-numeric: tabular-nums; }
 
 /* ApprovalDockCard(非阻塞,停靠在输入框上方) vs ConsentDialog(阻塞) */
-.ui-approval { border-radius: var(--a-radius-lg); background: var(--a-surface); border: 1px solid var(--a-border); box-shadow: var(--a-shadow-md); overflow: hidden; }
+.ui-approval { box-sizing: border-box; min-width: 0; border-radius: var(--a-radius-lg); background: var(--a-surface); border: 1px solid var(--a-border); box-shadow: var(--a-shadow-md); overflow: hidden; }
 .ui-approval-h { display: flex; align-items: center; gap: 8px; padding: 12px 14px 8px; }
 .ui-approval-h b { font-size: var(--a-text-base); font-weight: var(--a-weight-semibold); }
 .ui-approval-b { padding: 0 14px 12px; }
 .ui-approval-f { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--a-border-faint); background: var(--a-bg-subtle); }
 .ui-approval-f .left { margin-right: auto; display: flex; gap: 6px; align-items: center; }
+/* #1994 (DESIGN §4.5.2): 三键靠右、标准 440 宽单行;只在 <360px 的极窄视口里换行兜底,不横向越界。 */
+.ui-approval-f.end { justify-content: flex-end; flex-wrap: nowrap; }
+@media (max-width: 359px) { .ui-approval-f.end { flex-wrap: wrap; } }
+.ui-target { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.ui-target .ui-cmd { flex: 0 1 auto; min-width: 0; max-width: 100%; min-height: 30px; padding: 5px 10px; white-space: normal; overflow-wrap: anywhere; line-height: var(--a-leading-normal); }
+.ui-target .what { flex: none; font-size: var(--a-text-base); color: var(--a-text); }
+.ui-prov { display: inline-flex; align-items: center; gap: 4px; min-width: 0; font-size: var(--a-text-xs); color: var(--a-text-tertiary); white-space: nowrap; }
 .ui-cmd { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: var(--a-radius-md); background: var(--a-code-bg); box-shadow: inset 0 0 0 1px var(--a-border-faint); font-family: var(--a-font-mono); font-size: 12px; color: var(--a-text); white-space: nowrap; overflow: hidden; }
 .ui-cmd .p { color: var(--a-text-tertiary); }
 

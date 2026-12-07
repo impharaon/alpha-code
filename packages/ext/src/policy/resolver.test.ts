@@ -562,8 +562,11 @@ test("literal anchors match the production encoding", () => {
   expect(rebound).not.toBe(base)
 })
 
-// #1644: grants are partitioned per folder outside git and per project inside git; Settings and the executor share it.
+// #1644, #1994 (DESIGN-desktop-sole-authority-and-ux §4.5.1, orchestrator ruling r1): grants are partitioned per project inside git; every
+// location outside git shares the user-global partition, and inside a git project a tool with no project record reads the user-global one.
+// Settings and the executor share it.
 const folderGrant = { selector: { level: "tool", canonical: "mcp:dbhub-readonly:execute_sql" }, state: "enabled", bindingDigest: DIGEST_A } as const
+const folderDeny = { selector: { level: "tool", canonical: "mcp:dbhub-readonly:execute_sql" }, state: "disabled" } as const
 const folderSubject: ToolPolicySubject = {
   identity: { source: "mcp", origin: "dbhub-readonly", name: "execute_sql" },
   authority: { kind: "not-asserted" },
@@ -575,22 +578,23 @@ const location = (directory: string, project: string) =>
 describe("#1644 grant partitions", () => {
   const storeFor = (baseDir: string, at: ReturnType<typeof location>) =>
     createToolPolicyStore({ baseDir, account: () => "acct-service", workspace: () => policyWorkspace(at), managed: async () => ({ status: "ok", ruleset: [], sources: [] }) })
-  const state = async (policy: ReturnType<typeof storeFor>) => {
-    const snapshot = await policy.snapshot()
-    return resolveToolPolicy({ subject: folderSubject, caps: { managed: snapshot.managed }, user: snapshot.user }).state
+  const state = async (policy: ReturnType<typeof storeFor>, scope?: "user") => {
+    const snapshot = await policy.snapshot(scope)
+    return resolveToolPolicy({ subject: folderSubject, caps: { managed: snapshot.managed }, user: snapshot.user, fallback: snapshot.fallback }).state
   }
 
-  test("AC1 folders outside git isolate grants; the old global partition stays unread", async () => {
+  test("AC1 every folder outside git shares the user-global partition; the old per-folder partitions stay unread", async () => {
     const baseDir = tmpdir("codepuppy-policy-1644-")
-    savePolicyDocument(baseDir, { account: "acct-service", workspace: "global" }, [folderGrant])
+    savePolicyDocument(baseDir, { account: "acct-service", workspace: "/work/b" }, [folderDeny])
     const a = storeFor(baseDir, location("/work/a", "global"))
     const b = storeFor(baseDir, location("/work/b", "global"))
-    expect(await state(a)).toBe("ask")
-    await a.setRecord(folderGrant)
-    expect((await a.snapshot()).partition.workspace).toBe("/work/a")
-    expect(await state(a)).toBe("enabled")
     expect(await state(b)).toBe("ask")
-    expect(loadPolicyDocument(baseDir, { account: "acct-service", workspace: "global" })).toMatchObject({ status: "ok", doc: { records: [folderGrant] } })
+    await a.setRecord(folderGrant)
+    expect((await a.snapshot()).partition.workspace).toBe("user-global")
+    expect((await b.snapshot()).partition).toEqual((await a.snapshot()).partition)
+    expect(await state(a)).toBe("enabled")
+    expect(await state(b)).toBe("enabled")
+    expect((await a.snapshot()).fallback).toBeUndefined()
   })
 
   test("AC2 subdirectories of one git project share its grant; different git projects stay isolated", async () => {
@@ -605,15 +609,46 @@ describe("#1644 grant partitions", () => {
     expect((await parent.snapshot()).partition.workspace).toBe("prj_a")
   })
 
-  test("AC3 revoking in one folder's partition leaves another folder's grant", async () => {
+  test("AC3 inside a git project a tool with no project record reads the user-global record; a project record wins over it", async () => {
     const baseDir = tmpdir("codepuppy-policy-1644-")
-    const a = storeFor(baseDir, location("/work/a", "global"))
-    const b = storeFor(baseDir, location("/work/b", "global"))
-    await a.setRecord(folderGrant)
-    await b.setRecord(folderGrant)
-    await a.removeRecord(folderGrant.selector)
-    expect(await state(a)).toBe("ask")
-    expect(await state(b)).toBe("enabled")
+    const outside = storeFor(baseDir, location("/work/a", "global"))
+    const project = storeFor(baseDir, location("/repo/a", "prj_a"))
+    expect(await state(project)).toBe("ask")
+    await outside.setRecord(folderGrant)
+    expect(await state(project)).toBe("enabled")
+    await project.setRecord(folderDeny)
+    expect(await state(project)).toBe("disabled")
+    expect(await state(outside)).toBe("enabled")
+    await project.removeRecord(folderDeny.selector)
+    expect(await state(project)).toBe("enabled")
+    // Removing the fallback lets the control tell the two apart: without it the project is back at its default.
+    await outside.removeRecord(folderGrant.selector)
+    expect(await state(project)).toBe("ask")
+  })
+
+  test("AC4 Settings' 全局 scope reads and writes the user-global partition from inside a git project", async () => {
+    const baseDir = tmpdir("codepuppy-policy-1644-")
+    const project = storeFor(baseDir, location("/repo/a", "prj_a"))
+    const outside = storeFor(baseDir, location("/work/a", "global"))
+    await project.setRecord(folderGrant, "user")
+    expect((await project.snapshot("user")).partition.workspace).toBe("user-global")
+    expect(loadPolicyDocument(baseDir, { account: "acct-service", workspace: "prj_a" }).status).toBe("absent")
+    expect(await state(outside)).toBe("enabled")
+    await project.removeRecord(folderGrant.selector, "user")
+    expect(await state(outside)).toBe("ask")
+    expect(project.partitionOf("user").workspace).toBe("user-global")
+    await project.setRecord(folderGrant, "user")
+    await project.reset("user")
+    expect((await project.snapshot("user")).user.status).toBe("absent")
+    expect(await state(outside)).toBe("ask")
+  })
+
+  test("AC5 a write to the user-global document changes a git project's revision, so its saved identity approvals ask again", async () => {
+    const baseDir = tmpdir("codepuppy-policy-1644-")
+    const project = storeFor(baseDir, location("/repo/a", "prj_a"))
+    const before = (await project.snapshot()).revision
+    await project.setRecord(folderGrant, "user")
+    expect((await project.snapshot()).revision).not.toBe(before)
   })
 })
 

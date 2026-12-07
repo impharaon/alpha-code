@@ -555,14 +555,29 @@ describe("QueuedInputsBar 与 ApprovalDockCard", () => {
     setItems([])
     expect(host.querySelector(".ui-queue")).toBeNull()
   })
-  test("审批停靠卡不阻断:没有遮罩、不抢焦点,三种决定各自回传", () => {
+  test("审批停靠卡不阻断:没有遮罩、不抢焦点,右下三键 拒绝 / 允许一次 / 始终允许 各自回传", () => {
     const decisions: string[] = []
     mount(() => ds.ApprovalDockCard({ title: "运行命令", risk: "mid", onDecide: (decision: string) => decisions.push(decision), children: "pnpm add -D x" }))
     expect(document.querySelector(".ui-scrim")).toBeNull()
     expect(document.activeElement === document.body || document.activeElement === null).toBe(true)
     expect(text(host.querySelector(".ui-risk"))).toBe("中风险")
-    for (const label of ["拒绝", "本次会话都允许", "允许"]) click([...host.querySelectorAll("button")].find((b) => text(b) === label))
-    expect(decisions).toEqual(["reject", "session", "once"])
+    // #1994 DESIGN §4.5.2(owner 2026-12-07 定序):从左到右 拒绝 ghost / 允许一次 primary / 始终允许 secondary,同在靠右的底栏里。
+    const buttons = [...host.querySelectorAll<HTMLButtonElement>(".ui-approval-f.end button")]
+    expect(buttons.map((b) => text(b))).toEqual(["拒绝", "允许一次", "始终允许"])
+    expect(buttons.map((b) => ["ghost", "primary", "secondary"].find((variant) => b.className.includes(`ui-btn--${variant}`)))).toEqual(["ghost", "primary", "secondary"])
+    for (const button of buttons) click(button)
+    expect(decisions).toEqual(["deny", "allow_once", "allow_always"])
+  })
+  test("#1994 每次都要问的操作只有两键,不画禁用的第三键;三键底栏标准宽度不换行,只在 <360px 换行兜底", async () => {
+    const decisions: string[] = []
+    mount(() => ds.ApprovalDockCard({ title: "使用工具", allowAlways: false, onDecide: (decision: string) => decisions.push(decision), children: "search_pages" }))
+    expect([...host.querySelectorAll(".ui-approval-f button")].map((b) => text(b))).toEqual(["拒绝", "允许一次"])
+    expect(host.querySelector("[aria-disabled='true']")).toBeNull()
+    const css = await Bun.file(new URL("../src/renderer/design-system/components.css", import.meta.url)).text()
+    expect(css).toMatch(/\.ui-approval-f\.end \{[^}]*justify-content: flex-end;[^}]*flex-wrap: nowrap;/)
+    expect(css).toMatch(/@media \(max-width: 359px\) \{ \.ui-approval-f\.end \{ flex-wrap: wrap; \} \}/)
+    expect(css).toMatch(/\.ui-approval \{ box-sizing: border-box; min-width: 0;/)
+    expect(css).toMatch(/\.ui-target \.ui-cmd \{[^}]*min-width: 0;[^}]*overflow-wrap: anywhere;/)
   })
 })
 

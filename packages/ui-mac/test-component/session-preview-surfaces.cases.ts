@@ -913,10 +913,12 @@ describe("输入框上方的停靠区", () => {
     expect(text(cards[0])).toContain("1 / 2")
     expect(text(cards[0])).toContain("pip install python-docx==1.1.2")
     expect(document.querySelector("[role='alertdialog'], [role='dialog']")).toBeNull()
-    click([...cards[0]!.querySelectorAll("button")].find((b) => text(b) === "允许"))
-    click([...cards[1]!.querySelectorAll("button")].find((b) => text(b) === "本次会话都允许"))
+    // #1994:三键 拒绝 / 允许一次 / 始终允许(联网与工具同名同义)。
+    expect([...cards[0]!.querySelectorAll(".ui-approval-f button")].map((b) => text(b))).toEqual(["拒绝", "允许一次", "始终允许"])
+    click([...cards[0]!.querySelectorAll("button")].find((b) => text(b) === "允许一次"))
+    click([...cards[1]!.querySelectorAll("button")].find((b) => text(b) === "始终允许"))
     await flush()
-    expect(decided).toEqual(["p1:once", "p2:session"])
+    expect(decided).toEqual(["p1:allow_once", "p2:allow_always"])
     setConsent({ title: "允许上传这些文件?", items: [{ label: "季度经营数据.xlsx", risk: "mid" }], onAllow: () => {}, onDeny: () => {} })
     await flush()
     expect(document.querySelector("[role='alertdialog']")).not.toBeNull()
@@ -1035,10 +1037,10 @@ describe("设置「自动批准权限」(#668)", () => {
       { id: "ses_child", projectID: "prj_1", parentID: "s1", location: { directory: "/p" }, title: "整理测试", time: { created: 2, updated: 2 } },
     ]
     await mountWatcher(false, [raw("per_child", { sessionID: "ses_child" })], sessions)
-    await waitFor(() => document.querySelector(".a-permission-panel-title")?.textContent?.includes("子会话 · 整理测试") === true)
+    await waitFor(() => document.querySelector("[data-codepuppy-permission-panel] .ui-approval-h")?.textContent?.includes("子会话 · 整理测试") === true)
     document.body.replaceChildren()
     await mountWatcher(false, [raw("per_root")], sessions)
     await waitFor(() => dialogDecisions() > 0)
-    expect(document.querySelector(".a-permission-panel-title")?.textContent).not.toContain("子会话")
+    expect(document.querySelector("[data-codepuppy-permission-panel] .ui-approval-h")?.textContent).not.toContain("子会话")
   })
 })

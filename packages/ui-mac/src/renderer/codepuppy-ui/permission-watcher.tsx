@@ -11,8 +11,6 @@ import { unwrap } from "solid-js/store"
 import { createPermissionDecisionCommand, PermissionDialog } from "./PermissionDialog"
 import { autoApprovable } from "./permission-auto-approve"
 import { createPermissionV2Feed } from "./session-workspace/session-permission-feed"
-import type { AuthState } from "../../preload/types"
-import { subscribeAuthState } from "../auth-recovery"
 import type { ApprovalReceipt, ApprovalRequest, PermissionRequest } from "../../shared/engine-types"
 import { useServerSync } from "../stores/engine-sync"
 import { toApprovalRequest } from "../services/engine-approvals"
@@ -25,7 +23,6 @@ import { t } from "../i18n"
  */
 export function PermissionWatcher(props: {
   directory: Accessor<string | undefined>
-  projectID?: string
   directoryContext?: { server: string; origin: string }
   /** 设置「自动批准权限」(#668);缺省 = 关。 */
   autoApprove?: Accessor<boolean>
@@ -70,9 +67,6 @@ export function PermissionWatcher(props: {
     if (!session?.parentID) return undefined
     return session.title ? `${t("codepuppy.session.childTitle")} · ${session.title}` : t("codepuppy.session.childTitle")
   }
-  // REQ-236 `#1575`:「在此项目中始终允许」存进登录账户的分区、未登录存进匿名分区 —— 卡上的范围行据此写。
-  const [auth, setAuth] = createSignal<AuthState>()
-  onCleanup(subscribeAuthState(setAuth))
   onCleanup(() => feed.dispose())
 
   // #668:开关打开时,可自动放行的请求(permission-auto-approve.ts)直接回「允许一次」,不呈现;回复失败的那条回到卡上。
@@ -107,11 +101,9 @@ export function PermissionWatcher(props: {
             source={sourceOf(raw)}
             directoryContext={props.directoryContext}
             onConflict={() => void feed.load()}
-            projectID={props.projectID}
             onSubmit={(command) => feed.reply(raw.id, command)}
             onResolved={(receipt) => feed.apply({ type: "replied", receipt })}
             saveToolPolicy={(input) => window.api.toolPolicy.setRecord(input)}
-            signedIn={() => auth()?.status === "logged-in"}
           />
         )
       }}

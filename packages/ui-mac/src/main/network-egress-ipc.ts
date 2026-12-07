@@ -1,5 +1,5 @@
 import type { BrowserWindow, IpcMain, IpcMainInvokeEvent } from "electron"
-import { hasEgressKeys, isEgressDecision, parseEgressViewer, parseSessionRef, parseSiteKey } from "../shared/network-egress-wire"
+import { hasEgressKeys, isEgressDecision, parseEgressRevocation, parseEgressViewer, parseSessionRef } from "../shared/network-egress-wire"
 import type { NetworkEgressApprovalService } from "./network-egress-approval"
 
 export function registerNetworkEgressIpcHandlers(deps: {
@@ -31,10 +31,9 @@ export function registerNetworkEgressIpcHandlers(deps: {
     return deps.service?.api.settings() ?? { ok: true, value: { available: false } }
   })
   deps.ipc.handle("network-egress-revoke", (event, input: unknown) => {
-    if (!trusted(event) || !hasEgressKeys(input, ["site"])) return invalid
-    const site = parseSiteKey(input.site)
-    if (!site) return invalid
-    return deps.service?.api.revoke({ site }) ?? unavailable
+    const revocation = trusted(event) ? parseEgressRevocation(input) : undefined
+    if (!revocation) return invalid
+    return deps.service?.api.revoke(revocation) ?? unavailable
   })
   return deps.service?.api.subscribe((event) => {
     deps.windows().forEach((window) => window.webContents.send("network-egress-change", event))

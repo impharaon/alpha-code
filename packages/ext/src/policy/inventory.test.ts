@@ -9,7 +9,7 @@ import { buildInventory } from "./rpc"
 import { toolFacts, type IdentityInput } from "./identity"
 import type { ToolPolicySnapshot } from "./resolver"
 import { E, isolate, it, Location, mcpToolMark, Plugin, promisePlugin, publishPolicyAccount, ROOT, Rpc, Tool } from "./policy-host.cases"
-import { registerPolicy } from "./index"
+import { policyWorkspace, registerPolicy } from "./index"
 import { createToolPolicyStore, defaultPolicyBaseDir } from "./resolver"
 
 isolate()
@@ -77,7 +77,7 @@ describe("Settings inventory", () => {
       ])
       yield* plugins.awaitActivation
       const location = yield* Location.Service
-      const store = createToolPolicyStore({ baseDir: defaultPolicyBaseDir(path.join(ROOT, "data", "opencode")), account: () => account, workspace: () => location.directory })
+      const store = createToolPolicyStore({ baseDir: defaultPolicyBaseDir(path.join(ROOT, "data", "opencode")), account: () => account, workspace: () => policyWorkspace(location as never) })
       yield* Effect.promise(() => store.setRecord({ selector: { level: "tool", canonical: "builtin::probe_write" }, state: "disabled" } as never))
       const listed: any = yield* (yield* Rpc.Service).call("codepuppy.tool-policy", "inventory", {})
       const row = listed.services.flatMap((service: any) => service.tools).find((tool: any) => tool.canonical === "builtin::probe_write")

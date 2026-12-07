@@ -13,8 +13,7 @@ export type SettingsSectionId =
   | "account"
   | "models"
   | "run-permissions"
-  | "tool-permissions"
-  | "network"
+  | "tools-network"
   | "memory"
   | "runtimes"
   | "diagnostics"
@@ -50,8 +49,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
     label: "权限与安全",
     sections: [
       { id: "run-permissions", label: "运行权限", icon: "shield", items: ["自动批准权限"] },
-      { id: "tool-permissions", label: "工具权限", icon: "wrench", items: ["工具启用与询问", "云端工具按次计费"] },
-      { id: "network", label: "联网批准", icon: "globe", items: ["已记住的网站", "联网记录"] },
+      { id: "tools-network", label: "工具与网络", icon: "wrench", items: ["工具启用与询问", "云端工具按次计费", "已允许的文件夹与命令", "联网站点", "联网记录"] },
     ],
   },
   {

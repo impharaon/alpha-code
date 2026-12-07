@@ -271,7 +271,7 @@ function Session(): JSX.Element {
       <div class="pv-dock">
         <CodePuppyComposerRuntime mode="session" projects={projects as never} directory={dir} sessionID={sid} command={{ options: [], trigger: () => {} } as never} modelContract={modelContract as never} />
       </div>
-      {scene === "session" && params.get("panel") !== "0" && <PermissionDialog request={approvalRequest} projectID="prj_visual" onSubmit={() => new Promise(() => {})} />}
+      {scene === "session" && params.get("panel") !== "0" && <PermissionDialog request={approvalRequest} onSubmit={() => new Promise(() => {})} saveToolPolicy={async () => ({ ok: true })} />}
     </Chrome>
   )
 }

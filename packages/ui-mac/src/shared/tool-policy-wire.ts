@@ -40,8 +40,110 @@ export type {
  */
 export type ToolPolicyReadFailureCode = "engine-unavailable" | "not-wired" | "invalid-shape" | "request-failed"
 
+/**
+ * #1994 / DESIGN-desktop-sole-authority-and-ux §4.5.1:非 git 位置(含默认用户工作区)的工具记录与能力规则都落在这一个分区键下;
+ * git 项目的分区键是项目 id。ext 的 `policyWorkspace` 与 main 的能力规则文件共用它。
+ */
+export const USER_GLOBAL_WORKSPACE = "user-global"
+
+/** 三键审批的唯一词汇(联网卡与工具/目录/命令卡同名同义)。 */
+export type ApprovalDecision = "deny" | "allow_once" | "allow_always"
+export const isApprovalDecision = (value: unknown): value is ApprovalDecision =>
+  value === "deny" || value === "allow_once" || value === "allow_always"
+
+/** 能力规则(目录 / 命令 / 能力类)的持久作用域;由 ext 依请求真实 Location 决定,写进请求 metadata 的 `APPROVAL_SCOPE_KEY`。 */
+export type ApprovalScope =
+  | { kind: "project"; projectID: string; workspaceKey: string }
+  | { kind: "user"; workspaceKey: typeof USER_GLOBAL_WORKSPACE }
+export const APPROVAL_SCOPE_KEY = "codepuppyApprovalScope"
+
+export function parseApprovalScope(value: unknown): ApprovalScope | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined
+  const record = value as Record<string, unknown>
+  const keys = Object.keys(record).sort().join(",")
+  if (record.kind === "user" && keys === "kind,workspaceKey" && record.workspaceKey === USER_GLOBAL_WORKSPACE)
+    return { kind: "user", workspaceKey: USER_GLOBAL_WORKSPACE }
+  if (record.kind === "project" && keys === "kind,projectID,workspaceKey" && typeof record.projectID === "string" && record.projectID.trim() && record.workspaceKey === record.projectID && record.projectID !== USER_GLOBAL_WORKSPACE)
+    return { kind: "project", projectID: record.projectID, workspaceKey: record.projectID }
+  return undefined
+}
+
+/** Permission V2 形状的持久放行规则;`resource` 是请求 `save` 里的一项(可带 `*`)。 */
+export type CapabilityRule = { action: string; resource: string; effect: "allow" }
+export type CapabilityRuleEntry = CapabilityRule & { at: string }
+
+export function parseCapabilityRule(value: unknown): CapabilityRule | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined
+  const record = value as Record<string, unknown>
+  if (Object.keys(record).sort().join(",") !== "action,effect,resource") return undefined
+  if (typeof record.action !== "string" || !record.action || typeof record.resource !== "string" || !record.resource || record.effect !== "allow") return undefined
+  return { action: record.action, resource: record.resource, effect: "allow" }
+}
+
+export function parseCapabilityRuleEntry(value: unknown): CapabilityRuleEntry | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined
+  const { at, ...rest } = value as Record<string, unknown>
+  const rule = parseCapabilityRule(rest)
+  return rule && typeof at === "string" && !Number.isNaN(Date.parse(at)) ? { ...rule, at } : undefined
+}
+
+/**
+ * `<userData>/state/policy/capability-rules.json`:main 独写,ext 只读。按 `account → workspaceKey` 分区;
+ * 任一处不合形状 = 整份不可读(读方不放行任何规则,写方拒写),不在坏文件上猜。
+ */
+export type CapabilityRulesDocument = {
+  version: 1
+  partitions: Record<string, Record<string, CapabilityRuleEntry[]>>
+}
+
+export function parseCapabilityRulesDocument(value: unknown): CapabilityRulesDocument | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined
+  const record = value as Record<string, unknown>
+  if (Object.keys(record).sort().join(",") !== "partitions,version" || record.version !== 1) return undefined
+  const partitions = record.partitions
+  if (typeof partitions !== "object" || partitions === null || Array.isArray(partitions)) return undefined
+  const out: CapabilityRulesDocument["partitions"] = {}
+  for (const [account, workspaces] of Object.entries(partitions)) {
+    if (!account || typeof workspaces !== "object" || workspaces === null || Array.isArray(workspaces)) return undefined
+    out[account] = {}
+    for (const [workspace, rules] of Object.entries(workspaces)) {
+      if (!workspace || !Array.isArray(rules)) return undefined
+      const parsed = rules.map(parseCapabilityRuleEntry)
+      if (parsed.some((rule) => rule === undefined)) return undefined
+      out[account]![workspace] = parsed as CapabilityRuleEntry[]
+    }
+  }
+  return { version: 1, partitions: out }
+}
+
+export const capabilityRuleKey = (rule: CapabilityRule) => JSON.stringify([rule.action, rule.resource])
+
+/** 清单分区 → 能力规则作用域:非 git 位置的分区键就是用户全局,其余是项目。 */
+export function approvalScopeOfWorkspace(workspace: string): ApprovalScope {
+  return workspace === USER_GLOBAL_WORKSPACE
+    ? { kind: "user", workspaceKey: USER_GLOBAL_WORKSPACE }
+    : { kind: "project", projectID: workspace, workspaceKey: workspace }
+}
+
+/**
+ * 工具记录读写的分区选择(编排器裁决 r1):缺省 = 按 `directory` 所在位置(git 项目按项目、其余按用户全局);
+ * `{ kind: "user" }` = 无论在哪都读写用户全局分区。`directory` 始终用于把请求路由到那个位置的引擎实例。
+ */
+export type ToolPolicyScope = { kind: "user" } | { kind: "project"; directory: string }
+export type ToolPolicyTarget = { directory: string; scope?: ToolPolicyScope }
+
+export type CapabilityScopeRules = { scope: ApprovalScope; rules: readonly CapabilityRuleEntry[]; unreadable?: true }
+
 export type ToolPolicyInventoryResult =
-  | { ok: true; inventory: ToolPolicyInventoryV1 }
+  | {
+      ok: true
+      inventory: ToolPolicyInventoryV1
+      /**
+       * 已允许的文件夹与命令:先是清单分区自己的作用域,项目分区再跟一份用户全局的(两者都对这个项目生效)。
+       * `unreadable` = 规则文件坏了,一条都不生效。
+       */
+      capabilities: readonly CapabilityScopeRules[]
+    }
   | { ok: false; code: ToolPolicyReadFailureCode }
 
 /**
@@ -59,8 +161,12 @@ export type ToolPolicyResetResult =
   | { ok: false; code: ToolPolicyReadFailureCode | "write-failed" }
 
 export type ToolPolicyApi = {
-  inventory: (input: { directory: string }) => Promise<ToolPolicyInventoryResult>
-  setRecord: (input: { directory: string; record: ToolPolicyRecord }) => Promise<ToolPolicyWriteResult>
-  removeRecord: (input: { directory: string; selector: ToolPolicySelector }) => Promise<ToolPolicyWriteResult>
-  reset: (input: { directory: string }) => Promise<ToolPolicyResetResult>
+  inventory: (input: ToolPolicyTarget) => Promise<ToolPolicyInventoryResult>
+  setRecord: (
+    input: (ToolPolicyTarget & { record: ToolPolicyRecord }) | { capabilityScope: ApprovalScope; rules: readonly CapabilityRule[] },
+  ) => Promise<ToolPolicyWriteResult>
+  removeRecord: (
+    input: (ToolPolicyTarget & { selector: ToolPolicySelector }) | { capabilityScope: ApprovalScope; rule: CapabilityRule },
+  ) => Promise<ToolPolicyWriteResult>
+  reset: (input: ToolPolicyTarget) => Promise<ToolPolicyResetResult>
 }

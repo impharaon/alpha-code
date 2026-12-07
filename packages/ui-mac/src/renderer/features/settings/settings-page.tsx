@@ -12,7 +12,7 @@ import {
   ShortcutsSection,
   type ThemeControl,
 } from "./sections-personal"
-import { DiagnosticsSection, MemorySection, NetworkSection, SlotSection, ToolPermissionsSection, windowSystemApis, type SystemApis } from "./sections-system"
+import { DiagnosticsSection, MemorySection, SlotSection, ToolsNetworkSection, windowSystemApis, type SystemApis } from "./sections-system"
 import { settingsStore, type SettingsStore } from "./settings-store"
 
 /** 依赖 `CodePuppySettings` 读值的分节(读不到 / 损坏时才需要提示)。 */
@@ -87,11 +87,8 @@ export function SettingsPage(props: { section: SettingsSectionId; directory?: st
           <Match when={props.section === "run-permissions"}>
             <RunPermissionsSection {...sectionProps()} />
           </Match>
-          <Match when={props.section === "tool-permissions"}>
-            <ToolPermissionsSection apis={apis()} directory={props.directory} />
-          </Match>
-          <Match when={props.section === "network"}>
-            <NetworkSection apis={apis()} />
+          <Match when={props.section === "tools-network"}>
+            <ToolsNetworkSection apis={apis()} directory={props.directory} />
           </Match>
           <Match when={props.section === "memory"}>
             <MemorySection apis={apis()} directory={props.directory} />

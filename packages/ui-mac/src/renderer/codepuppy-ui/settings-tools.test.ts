@@ -233,7 +233,7 @@ function inventory(overrides: Partial<ToolPolicyInventoryV1> = {}): ToolPolicyIn
 
 function api(overrides: Partial<SettingsSurfaceApi["toolPolicy"]> = {}, inv: ToolPolicyInventoryV1 = inventory()) {
   const toolPolicy = {
-    inventory: overrides.inventory ?? mock(async () => ({ ok: true, inventory: structuredClone(inv) }) as const),
+    inventory: overrides.inventory ?? mock(async () => ({ ok: true, inventory: structuredClone(inv), capabilities: [] }) as const),
     setRecord: overrides.setRecord ?? mock(async (): Promise<ToolPolicyWriteResult> => ({ ok: true })),
     removeRecord: overrides.removeRecord ?? mock(async (): Promise<ToolPolicyWriteResult> => ({ ok: true })),
     reset: overrides.reset ?? mock(async () => ({ ok: true, backup: "/x/policy.json.quarantined-1" }) as const),
@@ -253,7 +253,7 @@ function api(overrides: Partial<SettingsSurfaceApi["toolPolicy"]> = {}, inv: Too
   } satisfies SettingsSurfaceApi
 }
 
-function mount(surfaceApi: SettingsSurfaceApi, directory: string | null = DIRECTORY) {
+function mount(surfaceApi: SettingsSurfaceApi, directory: string | null = DIRECTORY, scoped = false) {
   const host = document.createElement("div")
   document.getElementById("root")!.append(host)
   disposers.push(
@@ -264,14 +264,15 @@ function mount(surfaceApi: SettingsSurfaceApi, directory: string | null = DIRECT
           active: true,
           api: surfaceApi.toolPolicy,
           directory: directory ?? undefined,
+          scoped,
         }),
       host,
     ),
   )
 }
 
-async function openTools(surfaceApi: SettingsSurfaceApi, directory: string | null = DIRECTORY) {
-  mount(surfaceApi, directory)
+async function openTools(surfaceApi: SettingsSurfaceApi, directory: string | null = DIRECTORY, scoped = false) {
+  mount(surfaceApi, directory, scoped)
   await flush()
   await flush()
 }
@@ -409,7 +410,7 @@ describe("Alpha Settings 「工具」节", () => {
     const calls: ToolPolicyRecord[] = []
     let current = inventory()
     const surfaceApi = api({
-      inventory: mock(async () => ({ ok: true, inventory: structuredClone(current) }) as const),
+      inventory: mock(async () => ({ ok: true, inventory: structuredClone(current), capabilities: [] }) as const),
       setRecord: mock(async (input: { directory: string; record: ToolPolicyRecord }) => {
         calls.push(input.record)
         current = inventory()
@@ -518,7 +519,7 @@ describe("Alpha Settings 「工具」节", () => {
       for (const item of service.tools)
         item.effective = { state: "disabled", action: "deny", reason: { kind: "quarantine", detail: "bad json" } }
     const surfaceApi = api({
-      inventory: mock(async () => ({ ok: true, inventory: structuredClone(current) }) as const),
+      inventory: mock(async () => ({ ok: true, inventory: structuredClone(current), capabilities: [] }) as const),
       reset: mock(async () => {
         current = inventory()
         return { ok: true, backup: "/x/policy.json.quarantined-1" } as const
@@ -552,7 +553,7 @@ describe("Alpha Settings 「工具」节", () => {
   test("T7 read failure is fail-closed copy with retry; no project directory never calls the engine", async () => {
     const inventoryMock = mock()
     inventoryMock.mockImplementationOnce(async () => ({ ok: false, code: "request-failed" }) as const)
-    inventoryMock.mockImplementation(async () => ({ ok: true, inventory: inventory() }) as const)
+    inventoryMock.mockImplementation(async () => ({ ok: true, inventory: inventory(), capabilities: [] }) as const)
     const surfaceApi = api({ inventory: inventoryMock as SettingsSurfaceApi["toolPolicy"]["inventory"] })
     await openTools(surfaceApi)
 
@@ -647,7 +648,7 @@ describe("Alpha Settings 「工具」节", () => {
       return { ok: false, code: "quarantined" }
     })
     const surfaceApi = api({
-      inventory: mock(async () => ({ ok: true, inventory: structuredClone(current) }) as const),
+      inventory: mock(async () => ({ ok: true, inventory: structuredClone(current), capabilities: [] }) as const),
       setRecord,
     })
     await openTools(surfaceApi)
@@ -665,6 +666,84 @@ describe("Alpha Settings 「工具」节", () => {
 })
 
 
+// ═══ #1994(DESIGN §4.5.1,orchestrator ruling r1):设置「工具与网络」—— 全局 / 当前项目,与「已允许的文件夹与命令」 ═══
+describe("#1994 工具与网络:作用域切换与已允许的文件夹与命令", () => {
+  const PROJECT_SCOPE = { kind: "project", projectID: "prj_1", workspaceKey: "prj_1" } as const
+  const USER_SCOPE = { kind: "user", workspaceKey: "user-global" } as const
+  const scopedApi = (capabilities: unknown[], inv = inventory()) => {
+    const inventoryMock = mock(async (input: { directory: string; scope?: { kind: "user" } }) =>
+      ({ ok: true, inventory: { ...structuredClone(inv), partition: { account: "anonymous", workspace: input.scope?.kind === "user" ? "user-global" : "prj_1" } }, capabilities }) as const)
+    return { surfaceApi: api({ inventory: inventoryMock as unknown as SettingsSurfaceApi["toolPolicy"]["inventory"] }), inventoryMock }
+  }
+  const capabilityRows = () =>
+    [...document.querySelectorAll<HTMLElement>("[data-tools-capabilities] tbody tr")].map((tr) => [...tr.querySelectorAll("td")].slice(0, 3).map((td) => td.textContent?.trim()))
+
+  test("git 项目里有「全局 / 当前项目」切换;切到全局后读写都带 scope user", async () => {
+    const { surfaceApi, inventoryMock } = scopedApi([])
+    await openTools(surfaceApi, DIRECTORY, true)
+    const segment = q("[aria-label='" + zh["codepuppy.settings.scopeLabel"] + "']")!
+    expect([...segment.querySelectorAll("button")].map((button) => button.textContent)).toEqual(["全局", "kama-bot-local"])
+    expect(inventoryMock.mock.calls.map(([input]) => input.scope)).toEqual([undefined])
+
+    ;[...segment.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === "全局")!.click()
+    await flush()
+    await flush()
+    expect(inventoryMock.mock.calls.map(([input]) => input.scope)).toEqual([undefined, { kind: "user" }])
+    radio(row("builtin::read"), "disabled").click()
+    await flush()
+    expect((surfaceApi.toolPolicy.setRecord as ReturnType<typeof mock>).mock.calls.map(([input]) => (input as { scope?: unknown }).scope)).toEqual([{ kind: "user" }])
+  })
+
+  test("不在 git 项目里(分区就是全局):没有切换,只有一档", async () => {
+    const inventoryMock = mock(async () => ({ ok: true, inventory: { ...inventory(), partition: { account: "anonymous", workspace: "user-global" } }, capabilities: [] }) as const)
+    await openTools(api({ inventory: inventoryMock as unknown as SettingsSurfaceApi["toolPolicy"]["inventory"] }), DIRECTORY, true)
+    expect(q("[aria-label='" + zh["codepuppy.settings.scopeLabel"] + "']")).toBeNull()
+    expect(q("[data-tools-capabilities]")).not.toBeNull()
+  })
+
+  test("扩展详情里的嵌入(不带 scoped)没有切换,也没有能力规则表", async () => {
+    await openTools(scopedApi([]).surfaceApi)
+    expect(q("[aria-label='" + zh["codepuppy.settings.scopeLabel"] + "']")).toBeNull()
+    expect(q("[data-tools-capabilities]")).toBeNull()
+  })
+
+  test("已允许的文件夹与命令:类型、内容(不露通配与原始动作名)、范围;移除写回同一作用域的同一条规则", async () => {
+    const { surfaceApi } = scopedApi([
+      { scope: PROJECT_SCOPE, rules: [{ action: "bash", resource: "pnpm test *", effect: "allow", at: "2026-12-05T08:00:00.000Z" }] },
+      {
+        scope: USER_SCOPE,
+        rules: [
+          { action: "external_directory", resource: "/Users/kai/Desktop/market-data/*", effect: "allow", at: "2026-12-07T10:42:00.000Z" },
+          { action: "edit", resource: "*", effect: "allow", at: "2026-12-01T09:00:00.000Z" },
+        ],
+      },
+    ])
+    await openTools(surfaceApi, DIRECTORY, true)
+    expect(capabilityRows()).toEqual(
+      expect.arrayContaining([
+        ["命令", "pnpm test", "kama-bot-local"],
+        ["文件夹", "/Users/kai/Desktop/market-data", "全局"],
+        ["能力", "改文件", "全局"],
+      ]),
+    )
+    expect(text(q("[data-tools-capabilities]"))).not.toContain("*")
+    expect(text(q("[data-tools-capabilities]"))).not.toContain("external_directory")
+
+    q<HTMLButtonElement>('[data-capability-rule="/Users/kai/Desktop/market-data"]')!.click()
+    await flush()
+    expect((surfaceApi.toolPolicy.removeRecord as ReturnType<typeof mock>).mock.calls).toEqual([
+      [{ capabilityScope: USER_SCOPE, rule: { action: "external_directory", resource: "/Users/kai/Desktop/market-data/*", effect: "allow" } }],
+    ])
+  })
+
+  test("能力规则文件读不出来:表上方明说读不出来,不当成空", async () => {
+    const { surfaceApi } = scopedApi([{ scope: PROJECT_SCOPE, rules: [], unreadable: true }])
+    await openTools(surfaceApi, DIRECTORY, true)
+    expect(text(q("[data-tools-state='capabilities-unreadable']"))).toContain(zh["codepuppy.settings.capabilitiesUnreadable"])
+    expect(typeof (en as Record<string, string>)["codepuppy.settings.capabilitiesUnreadable"]).toBe("string")
+  })
+})
+
 test("撤销站点后下一条连接重新询问，当前 main 无需重启；不可用能力隐藏清单", async () => {
   const activity = createNetworkEgressActivity()
   activity.attach(1, () => {}, { session: async () => ({}), shell: async () => true })
@@ -680,7 +759,7 @@ test("撤销站点后下一条连接重新询问，当前 main 无需重启；�
     await flush(12)
     expect(service.authorized("a.example.com", 443)).toBe(true)
     const row = document.querySelector<HTMLElement>('[data-network-egress-site="example.com"]')!
-    expect(row.textContent).toContain("所有子域")
+    expect(row.closest("tr")!.textContent).toContain("含子域")
     row.querySelector<HTMLButtonElement>("button")!.click()
     await flush(16)
     expect(service.authorized("a.example.com", 443)).toBe(false)

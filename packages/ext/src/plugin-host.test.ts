@@ -811,6 +811,8 @@ itWithPermission.live("I-10 a tool the user enabled in Settings does not skip th
     workspace: () => policyWorkspace(location as never),
   })
   yield* Effect.promise(() => store.setRecord({ selector: { level: "class", class: "plugin" }, state: "enabled" } as never))
+  // #1994:不在 git 里的文件夹读写用户全局分区 —— 这条记录跟着本用例结束拿掉,不漏进同一数据根里后面的用例。
+  yield* Effect.addFinalizer(() => Effect.promise(() => store.removeRecord({ level: "class", class: "plugin" } as never)).pipe(Effect.ignore))
   yield* activate(CodePuppyExt)
   const searched = yield* hubInstall("codepuppy-ask", "once", "codepuppy_hub_search", { query: "github" })
   expect(searched.asks).toEqual([])

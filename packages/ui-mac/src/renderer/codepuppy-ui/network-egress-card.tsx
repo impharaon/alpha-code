@@ -5,7 +5,7 @@ import { exemptGuardTabIndex, MODAL_EXEMPT_ATTR, returnFocusToDialog } from "./d
 import { createNetworkEgressFeed, networkSessionRef } from "./network-egress"
 import { sandboxApplied, sandboxGeneration } from "./sandbox-state"
 import { Button } from "./Button"
-import { RiskTag } from "./RiskTag"
+import { ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Badge } from "../design-system"
 import { t } from "../i18n"
 import "./permission-dialog.css"
 
@@ -115,22 +115,28 @@ export function NetworkEgressCard(props: { request: EgressApproval; api: Network
     } catch { if (!disposed) setFailed(true) }
     finally { if (!disposed) setBusy(undefined) }
   }
-  return <section class="a-permission-panel a-network-egress-card" data-network-egress-request={props.request.requestID} aria-label={t("codepuppy.network.title")} aria-busy={busy() ? "true" : undefined}>
-    <header class="a-permission-panel-header"><strong class="a-permission-panel-title">{t("codepuppy.network.title")}</strong><RiskTag level="unknown" /></header>
-    <div class="a-permission-panel-body">
-      <div class="a-permission-resources"><code>{props.request.destination.host}:{props.request.destination.port}</code></div>
-      {/* No recipients: no conversation was running tools, so main showed it to the viewed conversation (design §4.9). */}
-      <p>{t(props.request.recipients.length ? "codepuppy.network.unknown" : "codepuppy.network.viewed")}</p>
-      <p>{t(props.request.site.kind === "domain" ? "codepuppy.network.scope" : "codepuppy.network.hostScope", { site: props.request.site.value })}</p>
+  const operation = () => props.request.operation
+  const site = () => props.request.site
+  // DESIGN §4.5.2: 标题与风险、来源靠右;正文一行目标 + 站点范围徽标;右下三键。不写「记住范围」之类的说明。
+  return <div data-network-egress-request={props.request.requestID} aria-busy={busy() ? "true" : undefined}>
+    <ApprovalDockCard
+      class="a-network-egress-card"
+      title={t("codepuppy.network.title")}
+      icon="globe"
+      risk="unknown"
+      provenance={<ApprovalProvenance icon={operation().kind === "connector" ? "plug" : "circle-help"}>{(() => { const current = operation(); return current.kind === "connector" ? current.server : t("codepuppy.network.unknownSource") })()}</ApprovalProvenance>}
+      onDecide={props.request.state === "resolved" ? undefined : (decision) => void decide(decision)}
+      pending={busy()}
+      disabled={{ deny: !props.ready, allow_once: !props.ready, allow_always: !props.ready }}
+      labels={{ deny: t("codepuppy.approval.deny"), allow_once: t("codepuppy.approval.allowOnce"), allow_always: t("codepuppy.approval.allowAlways") }}
+      decisionAttrs={(decision) => ({ "data-network-egress-decision": decision })}
+      footer={<></>}
+    >
+      <ApprovalTarget badge={<Badge tone="outline">{t(site().kind === "domain" ? "codepuppy.network.siteDomain" : "codepuppy.network.siteHost", { site: site().value })}</Badge>}>
+        {props.request.destination.host}:{props.request.destination.port}
+      </ApprovalTarget>
       <Show when={props.request.state === "connection-expired"}><p role="status">{t(props.request.recipients.length ? "codepuppy.network.expired" : "codepuppy.network.viewedExpired")}</p></Show>
       <Show when={failed()}><p role="alert">{t("codepuppy.network.decideFailed")}</p></Show>
-    </div>
-    <Show when={props.request.state !== "resolved"}>
-      <footer class="a-permission-panel-footer a-permission-actions">
-        <Button variant="danger" disabled={!!busy() || !props.ready} onClick={() => void decide("deny")} data-network-egress-decision="deny">{t("codepuppy.network.deny")}</Button>
-        <Button disabled={!!busy() || !props.ready} onClick={() => void decide("allow-persist")} data-network-egress-decision="allow-persist">{t("codepuppy.network.remember")}</Button>
-        <Button variant="primary" loading={busy() === "allow-session"} disabled={!!busy() || !props.ready} onClick={() => void decide("allow-session")} data-network-egress-decision="allow-session">{t("codepuppy.network.allow")}</Button>
-      </footer>
-    </Show>
-  </section>
+    </ApprovalDockCard>
+  </div>
 }

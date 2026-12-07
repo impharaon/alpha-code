@@ -19,7 +19,6 @@ packages/ui-mac/src/renderer/codepuppy-ui/CopyButton.tsx	intrinsic-control	3
 packages/ui-mac/src/renderer/codepuppy-ui/Dialog.tsx	intrinsic-control	1
 packages/ui-mac/src/renderer/codepuppy-ui/Dialog.tsx	role-spoof	1
 packages/ui-mac/src/renderer/codepuppy-ui/Input.tsx	intrinsic-control	1
-packages/ui-mac/src/renderer/codepuppy-ui/PermissionDialog.tsx	intrinsic-control	1
 packages/ui-mac/src/renderer/codepuppy-ui/PermissionDialog.tsx	role-spoof	1
 packages/ui-mac/src/renderer/codepuppy-ui/RecoverySurface.tsx	intrinsic-control	1
 packages/ui-mac/src/renderer/codepuppy-ui/Toast.tsx	intrinsic-control	1

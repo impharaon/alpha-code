@@ -3,6 +3,7 @@ import { BlockList, isIP } from "node:net"
 import { isEgressHostShape, isLoopbackHost } from "./network-egress-registry"
 import type { Destination, EgressPass } from "../shared/network-egress-wire"
 import type { EgressDenialDetail } from "../shared/egress-denial"
+import type { LaunchIdentity } from "../../../util/src/codepuppy-connector-launch"
 
 export type UserEgressGrant = Destination
 export type EgressGrantOutcome = "granted" | "not-asked" | EgressDenialDetail
@@ -71,8 +72,10 @@ export function admitUserEgressGrant(host: unknown, port: unknown): UserEgressGr
 
 
 let authority: {
-  authorized(host: string, port: number): boolean
-  request(host: string, port: number, signal?: AbortSignal): Promise<EgressGrantOutcome>
+  authorized(host: string, port: number, attempt?: LaunchIdentity): boolean
+  request(host: string, port: number, signal?: AbortSignal, attempt?: LaunchIdentity): Promise<EgressGrantOutcome>
+  leaseFor(host: string, port: number, attempt?: LaunchIdentity): string | undefined
+  onLeaseRevoked(listener: (leaseId: string) => void): () => void
   pass(signal?: AbortSignal): Promise<EgressPassBasis | undefined>
   recordPass(pass: EgressPass): void
   denyPass(id: string, destination: Destination, basis: EgressPassBasis): void
@@ -83,19 +86,40 @@ export const currentEgressPass = (signal?: AbortSignal) => authority?.pass(signa
 export const recordEgressPass = (pass: EgressPass) => authority?.recordPass(pass)
 export const denyEgressPass = (id: string, destination: Destination, basis: EgressPassBasis) => authority?.denyPass(id, destination, basis)
 
+const leaseRevoked = new Set<(leaseId: string) => void>()
+let stopForwarding: (() => void) | undefined
+
 export function configureEgressGrantApproval(deps: NonNullable<typeof authority>): void {
+  stopForwarding?.()
   authority = deps
+  stopForwarding = deps.onLeaseRevoked((leaseId) => leaseRevoked.forEach((listener) => listener(leaseId)))
 }
 
-export function isUserGrantedEgressDestination(host: string, port: number): boolean {
-  return authority?.authorized(host, port) ?? false
+/** Sites and this generation's destination leases; with `attempt`, that connector attempt's own leases too (#1994 §4.5.2). */
+export function isUserGrantedEgressDestination(host: string, port: number, attempt?: LaunchIdentity): boolean {
+  return authority?.authorized(host, port, attempt) ?? false
 }
 
-export function requestUserEgressGrant(host: string, port: number, signal?: AbortSignal): Promise<EgressGrantOutcome> {
-  return authority?.request(host, port, signal) ?? Promise.resolve("not-asked")
+export function requestUserEgressGrant(host: string, port: number, signal?: AbortSignal, attempt?: LaunchIdentity): Promise<EgressGrantOutcome> {
+  return authority?.request(host, port, signal, attempt) ?? Promise.resolve("not-asked")
+}
+
+/** The lease that admits this connection now, if a lease (not a site or the static table) is what admits it. */
+export function userEgressLease(host: string, port: number, attempt?: LaunchIdentity): string | undefined {
+  return authority?.leaseFor(host, port, attempt)
+}
+
+/** Revoking a lease closes the tunnels filed under it; nothing else (sites, the static table) is touched. */
+export function onUserEgressLeaseRevoked(listener: (leaseId: string) => void): () => void {
+  // Registered with the module, not the current authority: the proxy may start before main configures approval.
+  leaseRevoked.add(listener)
+  return () => { leaseRevoked.delete(listener) }
 }
 
 export function __resetEgressGrantsForTests(): void {
+  stopForwarding?.()
+  stopForwarding = undefined
+  leaseRevoked.clear()
   authority = undefined
 }
 

@@ -26,6 +26,12 @@ import {
   type ToolPolicyRecord,
 } from "../../../schema/src/codepuppy-tool-policy"
 import {
+  parseCapabilityRulesDocument,
+  type CapabilityRule,
+  type CapabilityRuleEntry,
+} from "../../../ui-mac/src/shared/tool-policy-wire"
+import { match as matchWildcard } from "../../../core/src/util/wildcard"
+import {
   buildToolPolicyWriteReply,
   parseToolPolicyWriteRequest,
   type ToolPolicyWriteReply,
@@ -139,4 +145,30 @@ export function receiveToolPolicyWrite(
   }
   deps.post(reply)
   return true
+}
+
+// ── capability rules (#1994, DESIGN-desktop-sole-authority-and-ux §4.5.1) ──────────────────────────────────────────────────
+// Folder / command / capability "always allow" rules live in `<userData>/state/policy/capability-rules.json`, written by main only.
+// The extension reads it on each ask, never writes it, and never puts a grant in the engine database (I-13). A missing file is no
+// rules; an unreadable or malformed one is also no rules — the request is asked, never silently allowed.
+export function loadCapabilityRules(file: string, account: string, workspaceKey: string): readonly CapabilityRuleEntry[] {
+  let text: string
+  try {
+    text = readFileSync(file, "utf8")
+  } catch {
+    return []
+  }
+  try {
+    return parseCapabilityRulesDocument(JSON.parse(text))?.partitions[account]?.[workspaceKey] ?? []
+  } catch {
+    return []
+  }
+}
+
+/** Every resource of the request is covered by an allow rule for its action (wildcards as the engine's own `save` patterns). */
+export function capabilityRulesAllow(rules: readonly CapabilityRule[], action: string, resources: readonly string[]): boolean {
+  const relevant = rules.filter((rule) => rule.action === action)
+  if (!relevant.length) return false
+  if (!resources.length) return relevant.some((rule) => rule.resource === "*")
+  return resources.every((resource) => relevant.some((rule) => matchWildcard(resource, rule.resource)))
 }

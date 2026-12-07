@@ -78,6 +78,7 @@ export function effectiveFor(
     subject: { identity: facts.identity, authority: facts.authority, bindingDigest: facts.bindingDigest },
     caps: { managed: snapshot.managed, hardDeny },
     user: snapshot.user,
+    fallback: snapshot.fallback,
   })
 }
 

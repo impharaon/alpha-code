@@ -67,10 +67,9 @@ const EXTERNALIZED_SURFACES = [
 const localeDictionaries = { ar, br, bs, da, de, en, es, fr, ja, ko, no, pl, ru, uk, zh, zht }
 
 const visibleOpencodeAllowlist = {
-  // The external plugin ecosystem is a source identity, not this application's brand.
+  // #1994 (design §4.1.x): the visible value is now a neutral source name ("npm 插件包"); only the key name still says
+  // OpenCode — it is the `opencode-npm` source identity referenced from extensions/, not text a user reads.
   "codepuppy.ext.packageSourceOpenCode": "external-ecosystem",
-  // `opencode` is the real installed CLI executable; renaming this instruction would break the command.
-  "desktop.cli.installed.message": "cli-command",
   // This is the real upstream-compatible configuration path written by the shipped app.
   "codepuppy.ext.confirmNote": "config-path",
 } as const
@@ -189,6 +188,13 @@ describe("locale regression gate", () => {
       .filter((entry) => /opencode/i.test(entry.description))
 
     expect(occurrences).toEqual([])
+  })
+
+  test("#1994 the npm source label is exempt by key name only; its visible value carries no upstream brand in any locale", () => {
+    for (const [locale, dictionary] of Object.entries(localeDictionaries)) {
+      const value = (dictionary as Record<string, string | undefined>)["codepuppy.ext.packageSourceOpenCode"]
+      if (value !== undefined) expect([locale, /opencode/i.test(value)]).toEqual([locale, false])
+    }
   })
 
   test("renderer source contains no uppercase self-reference outside the real bundle name", async () => {

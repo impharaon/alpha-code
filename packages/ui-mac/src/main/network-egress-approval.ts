@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto"
-import { activitySession, sessionRefKey, networkActivityKey, type Destination, type EgressPass, type EgressApproval, type EgressChange, type EgressDecisionReceipt, type EgressNoticeDetail, type EgressViewer, type NetworkActivity, type NetworkEgressApi, type RememberedSite, type SessionRef } from "../shared/network-egress-wire"
+import { activitySession, sessionRefKey, networkActivityKey, networkOperationKey, type Destination, type EgressPass, type EgressApproval, type EgressChange, type EgressDecisionReceipt, type EgressNoticeDetail, type EgressViewer, type NetworkActivity, type NetworkEgressApi, type NetworkLease, type NetworkOperationRef, type RememberedSite, type SessionRef } from "../shared/network-egress-wire"
+import type { LaunchIdentity } from "../../../util/src/codepuppy-connector-launch"
+import { isConnectorAttemptLive } from "./connector-egress-attribution"
 import { admitUserEgressGrant, EGRESS_GRANT_PROMPT_TIMEOUT_MS, type EgressGrantOutcome, type EgressPassBasis } from "./network-egress-grants"
 import type { createEgressPassLog } from "./network-egress-passes"
 import { siteContains, siteForHost } from "./network-egress-sites"
@@ -25,22 +27,54 @@ export function createNetworkEgressApproval(deps: {
   passes?: ReturnType<typeof createEgressPassLog>
   now?: () => number
   timeoutMs?: number
+  /** Whether a connector attempt still runs; its lease ends with it (default: the attribution registry). */
+  attemptLive?: (identity: LaunchIdentity) => boolean
 }) {
   const now = deps.now ?? Date.now
   const loaded = deps.available ? deps.store.read() : { ok: true as const, absent: true, sites: [] }
   let sites = loaded.ok ? loaded.sites : []
   let persistence: "ok" | "unreadable" | "write-failed" = loaded.ok ? "ok" : "unreadable"
-  const temporary = new Map<string, { host: string; port: number }>()
+  const attemptLive = deps.attemptLive ?? isConnectorAttemptLive
+  // #1994 (design §4.5.2): "allow once" is a lease on one operation — a connector attempt, or this generation's exact destination.
+  const leases = new Map<string, NetworkLease>()
+  const leaseListeners = new Set<(leaseId: string) => void>()
   const cards = new Map<string, ApprovalGroup>()
   const pending = new Map<string, ApprovalGroup>()
   const listeners = new Set<(event: EgressChange) => void>()
   let revision = 0
   let serial = Promise.resolve()
-  const key = (host: string, port: number) => JSON.stringify([host, port])
+  const groupKey = (operation: NetworkOperationRef, destination: Destination) => JSON.stringify([networkOperationKey(operation), destination.host, destination.port])
   const changed = (kind: EgressChange["kind"]) => { revision++; listeners.forEach((listener) => listener({ revision, kind })) }
-  const authorized = (host: string, port: number) => {
+  const generation = () => deps.activity.snapshot().generation ?? 0
+  const operationFor = (target: Destination, attempt?: LaunchIdentity): NetworkOperationRef =>
+    attempt
+      ? { kind: "connector", generation: generation(), directory: attempt.directory, server: attempt.server, attemptOrInstance: attempt.attempt }
+      : { kind: "unattributed-destination", generation: generation(), host: target.host, port: target.port }
+  const attemptOf = (operation: NetworkOperationRef): LaunchIdentity | undefined =>
+    operation.kind === "connector" ? { directory: operation.directory, server: operation.server, attempt: operation.attemptOrInstance } : undefined
+  /** A lease that is still in force: this generation, and for a connector, an attempt that still runs. */
+  const current = (lease: NetworkLease) => {
+    if (lease.operation.generation !== generation()) return false
+    const attempt = attemptOf(lease.operation)
+    return !attempt || attemptLive(attempt)
+  }
+  const leaseMatching = (target: Destination, attempt?: LaunchIdentity) => {
+    for (const lease of leases.values()) {
+      if (!current(lease) || lease.destination.host !== target.host || lease.destination.port !== target.port) continue
+      // A destination lease admits this generation's traffic to it, attributed or not; a connector lease admits only its own attempt.
+      if (lease.operation.kind === "unattributed-destination") return lease
+      if (attempt && networkOperationKey(lease.operation) === networkOperationKey(operationFor(target, attempt))) return lease
+    }
+    return undefined
+  }
+  const authorized = (host: string, port: number, attempt?: LaunchIdentity) => {
     const target = admitUserEgressGrant(host, port)
-    return !!target && (temporary.has(key(target.host, port)) || sites.some((entry) => siteContains(entry.site, target.host)))
+    return !!target && (sites.some((entry) => siteContains(entry.site, target.host)) || !!leaseMatching(target, attempt))
+  }
+  const dropLease = (leaseId: string) => {
+    if (!leases.delete(leaseId)) return false
+    leaseListeners.forEach((listener) => listener(leaseId))
+    return true
   }
   const notice = (group: ApprovalGroup, state: "waiting" | "denied" | "timed-out" | "unavailable" | "allowed", detail?: EgressNoticeDetail) => {
     if (!group.approval.recipients.length) return
@@ -74,11 +108,15 @@ export function createNetworkEgressApproval(deps: {
     notice(group, "unavailable")
     for (const waiter of [...group.waiters.values()]) waiter.finish("approval-unavailable")
     cards.delete(group.approval.requestID)
-    if (pending.get(key(group.approval.destination.host, group.approval.destination.port)) === group) pending.delete(key(group.approval.destination.host, group.approval.destination.port))
+    const pendingKey = groupKey(group.approval.operation, group.approval.destination)
+    if (pending.get(pendingKey) === group) pending.delete(pendingKey)
     changed("approvals")
   }
   const unsubscribe = deps.activity.subscribe(() => {
     const snapshot = deps.activity.snapshot()
+    let expired = false
+    for (const lease of [...leases.values()]) if (lease.operation.generation !== snapshot.generation) expired = dropLease(lease.leaseId) || expired
+    if (expired) changed("settings")
     for (const group of [...cards.values()]) {
       if (group.generation !== undefined && group.generation !== snapshot.generation) { invalidate(group); continue }
       if (!group.waiters.size || group.receipt) continue
@@ -150,31 +188,35 @@ export function createNetworkEgressApproval(deps: {
         const group = cards.get(input.requestID)
         if (!group) return { ok: false as const, code: "not-found" as const }
         if (group.receipt) return { ok: true as const, value: group.receipt }
-        const receipt: EgressDecisionReceipt = { requestID: input.requestID, decision: input.decision, remembered: false }
+        const receipt: EgressDecisionReceipt = { requestID: input.requestID, decision: input.decision, persisted: false }
         if (input.decision !== "deny") {
-          if (input.decision === "allow-persist") {
+          if (input.decision === "allow_always") {
             const next = [...sites.filter((entry) => JSON.stringify(entry.site) !== JSON.stringify(group.approval.site)), { site: group.approval.site, at: new Date(now()).toISOString() }]
             try {
               if (!loaded.ok) throw new Error("egress sites are unreadable")
               deps.store.write(next)
               sites = next
               persistence = "ok"
-              receipt.remembered = true
+              receipt.persisted = true
               changed("settings")
             } catch {
               persistence = "write-failed"
               receipt.persistenceError = "io"
-              deps.log("egress sites: failed to remember site; only the exact destination is allowed for this run")
+              deps.log("egress sites: failed to remember site; only this operation is allowed")
               changed("settings")
             }
           }
-          if (!receipt.remembered) temporary.set(key(group.approval.destination.host, group.approval.destination.port), group.approval.destination)
+          if (!receipt.persisted) {
+            const lease: NetworkLease = { leaseId: randomUUID(), operation: structuredClone(group.approval.operation), destination: { ...group.approval.destination }, grantedAt: now() }
+            leases.set(lease.leaseId, lease)
+            changed("settings")
+          }
         }
         settle(group, receipt)
         if (input.decision !== "deny") {
           for (const other of cards.values()) {
-            if (other.receipt || !authorized(other.approval.destination.host, other.approval.destination.port)) continue
-            settle(other, { requestID: other.approval.requestID, decision: input.decision, remembered: receipt.remembered })
+            if (other.receipt || !authorized(other.approval.destination.host, other.approval.destination.port, attemptOf(other.approval.operation))) continue
+            settle(other, { requestID: other.approval.requestID, decision: input.decision, persisted: receipt.persisted })
           }
         }
         return { ok: true as const, value: receipt }
@@ -182,13 +224,19 @@ export function createNetworkEgressApproval(deps: {
     },
     async settings() {
       const recorded = deps.passes?.snapshot()
-      return { ok: true, value: deps.available ? { available: true, revision, sites: sites.map(canonicalEgressGrantRecord), passes: recorded?.passes ?? [], persistence: persistence !== "ok" ? persistence : recorded?.persistence ?? "ok" } : { available: false } }
+      return { ok: true, value: deps.available ? { available: true, revision, sites: sites.map(canonicalEgressGrantRecord), leases: [...leases.values()].filter(current).map((lease) => structuredClone(lease)), passes: recorded?.passes ?? [], persistence: persistence !== "ok" ? persistence : recorded?.persistence ?? "ok" } : { available: false } }
     },
     revoke(input) {
       return linearize(() => {
         if (!deps.available) return { ok: false as const, code: "unavailable" as const }
+        if ("leaseId" in input) {
+          // Grant first, then the live tunnels it holds (the proxy listens), so the next connection is asked again.
+          if (!dropLease(input.leaseId)) return { ok: false as const, code: "not-found" as const }
+          changed("settings")
+          return { ok: true as const, value: { revision } }
+        }
         sites = sites.filter((entry) => JSON.stringify(entry.site) !== JSON.stringify(input.site))
-        for (const [id, target] of temporary) if (siteContains(input.site, target.host)) temporary.delete(id)
+        for (const lease of [...leases.values()]) if (siteContains(input.site, lease.destination.host)) dropLease(lease.leaseId)
         for (const group of [...cards.values()]) if (!group.receipt && siteContains(input.site, group.approval.destination.host)) invalidate(group)
         try {
           if (!loaded.ok) throw new Error("egress sites are unreadable")
@@ -214,15 +262,22 @@ export function createNetworkEgressApproval(deps: {
     denyPass(id: string, destination: Destination, basis: EgressPassBasis) {
       deps.activity.publish({ type: "codepuppy.network.notice", requestID: id, destination, state: "denied", sessions: basis.sessions.map((entry) => entry.session), activities: deps.activity.snapshot().activities, attribution: "unknown", detail: "non-public" })
     },
-    request(host: string, port: number, signal?: AbortSignal): Promise<EgressGrantOutcome> {
+    /** The lease (if any) that admits this destination for this attempt; the proxy files the tunnel under it. */
+    leaseFor(host: string, port: number, attempt?: LaunchIdentity): string | undefined {
+      const target = admitUserEgressGrant(host, port)
+      return target ? leaseMatching(target, attempt)?.leaseId : undefined
+    },
+    onLeaseRevoked(listener: (leaseId: string) => void) { leaseListeners.add(listener); return () => { leaseListeners.delete(listener) } },
+    request(host: string, port: number, signal?: AbortSignal, attempt?: LaunchIdentity): Promise<EgressGrantOutcome> {
       if (!deps.available || signal?.aborted) return Promise.resolve("approval-unavailable")
       const target = admitUserEgressGrant(host, port)
       if (!target) return Promise.resolve("not-asked")
-      if (authorized(target.host, port)) return Promise.resolve("granted")
-      const destinationKey = key(target.host, port)
+      if (authorized(target.host, port, attempt)) return Promise.resolve("granted")
+      const operation = operationFor(target, attempt)
+      const destinationKey = groupKey(operation, target)
       const deadline = now() + (deps.timeoutMs ?? EGRESS_GRANT_PROMPT_TIMEOUT_MS)
       const group: ApprovalGroup = pending.get(destinationKey) ?? {
-        approval: { requestID: randomUUID(), destination: target, site: siteForHost(target.host), attribution: { kind: "unknown" }, recipients: [], createdAt: new Date(now()).toISOString(), connectionDeadlineAt: new Date(deadline).toISOString(), state: "pending" },
+        approval: { requestID: randomUUID(), destination: target, site: siteForHost(target.host), attribution: { kind: "unknown" }, operation, recipients: [], createdAt: new Date(now()).toISOString(), connectionDeadlineAt: new Date(deadline).toISOString(), state: "pending" },
         generation: deps.activity.snapshot().generation, activities: new Map(), waiters: new Map(), viewers: new Set(),
       }
       pending.set(destinationKey, group)
@@ -257,7 +312,7 @@ export function createNetworkEgressApproval(deps: {
         changed("approvals")
       })
     },
-    close() { unsubscribe(); [...cards.values()].forEach(invalidate); listeners.clear() },
+    close() { unsubscribe(); [...cards.values()].forEach(invalidate); [...leases.keys()].forEach(dropLease); listeners.clear(); leaseListeners.clear() },
   }
 }
 

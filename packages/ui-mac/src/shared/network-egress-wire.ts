@@ -3,6 +3,7 @@ import { SessionID } from "@opencode/schema/session-id"
 import { SessionMessage } from "@opencode/schema/session-message"
 import type { UnfenceReply } from "./execution-wire"
 import type { PermMode } from "./permission-tier"
+import { isApprovalDecision, type ApprovalDecision } from "./tool-policy-wire"
 
 export type RuntimeTier = PermMode
 export type SessionRef = { generation: number; sessionID: string; directory: string }
@@ -11,13 +12,24 @@ export type Destination = { host: string; port: number }
 export type SiteKey = { kind: "domain" | "host"; value: string }
 export type RememberedSite = { site: SiteKey; at: string }
 export type EgressSitesDocument = { v: 1; sites: RememberedSite[] }
-export type EgressDecision = "allow-session" | "allow-persist" | "deny"
+/** DESIGN-desktop-sole-authority-and-ux §4.5:与工具/目录/命令审批同一份三键词汇。 */
+export type EgressDecision = ApprovalDecision
+/**
+ * 「允许一次」放行的是一次操作,不是一条 TCP 连接(§4.5.2):带连接器归因标记的流量归到那次连接器尝试,
+ * 其余 sidecar 流量归到本代次的精确目的地。
+ */
+export type NetworkOperationRef =
+  | { kind: "connector"; generation: number; directory: string; server: string; attemptOrInstance: string }
+  | { kind: "unattributed-destination"; generation: number; host: string; port: number }
+export type NetworkLease = { leaseId: string; operation: NetworkOperationRef; destination: Destination; grantedAt: number }
 export type ApprovalState = "pending" | "connection-expired" | "resolved"
 export type EgressApproval = {
   requestID: string
   destination: Destination
   site: SiteKey
   attribution: { kind: "unknown" }
+  /** 这张卡放行的是哪一次操作;连接器操作的 `server` 是卡上的来源名。 */
+  operation: NetworkOperationRef
   recipients: SessionRef[]
   createdAt: string
   connectionDeadlineAt: string
@@ -27,7 +39,8 @@ export type EgressApproval = {
 export type EgressDecisionReceipt = {
   requestID: string
   decision: EgressDecision
-  remembered: boolean
+  /** 「始终允许」已写进站点表;写失败时仍按「允许一次」放行这次操作并带 `persistenceError`。 */
+  persisted: boolean
   persistenceError?: "io"
 }
 export type EgressPassSummary = { destination: Destination; firstAt: string; lastAt: string; count: number }
@@ -43,10 +56,11 @@ export type EgressPass = {
 }
 export type EgressSettings =
   | { available: false }
-  | { available: true; revision: number; sites: RememberedSite[]; passes: EgressPassSummary[]; persistence: "ok" | "unreadable" | "write-failed" }
+  | { available: true; revision: number; sites: RememberedSite[]; leases: NetworkLease[]; passes: EgressPassSummary[]; persistence: "ok" | "unreadable" | "write-failed" }
 export type EgressError = "unavailable" | "invalid-input" | "not-found" | "io"
 export type Result<T> = { ok: true; value: T } | { ok: false; code: EgressError }
 export type EgressChange = { revision: number; kind: "approvals" | "settings" }
+export type EgressRevocation = { site: SiteKey } | { leaseId: string }
 /**
  * 「谁在看」(DESIGN-v033-plugins-preview-office §4.2):窗口级宿主(非对话模式,或对话模式下没有路由会话)
  * 或正在看某段会话的停靠区;tree = 本会话及其后代(§4.1 descendants)。等待中的卡交给当前可见的观看者。
@@ -59,7 +73,7 @@ export interface NetworkEgressApi {
   listApprovals(input: { viewer: EgressViewer }): Promise<Result<EgressApproval[]>>
   decide(input: { requestID: string; decision: EgressDecision }): Promise<Result<EgressDecisionReceipt>>
   settings(): Promise<Result<EgressSettings>>
-  revoke(input: { site: SiteKey }): Promise<Result<{ revision: number }>>
+  revoke(input: EgressRevocation): Promise<Result<{ revision: number }>>
   subscribe(listener: (event: EgressChange) => void): () => void
 }
 export type NetworkActivity =
@@ -165,7 +179,22 @@ export function parseNetworkOutbound(value: unknown): NetworkOutbound | undefine
 }
 
 export function isEgressDecision(value: unknown): value is EgressDecision {
-  return value === "allow-session" || value === "allow-persist" || value === "deny"
+  return isApprovalDecision(value)
+}
+
+export function parseEgressRevocation(value: unknown): EgressRevocation | undefined {
+  if (hasEgressKeys(value, ["site"])) {
+    const site = parseSiteKey(value.site)
+    return site ? { site } : undefined
+  }
+  if (hasEgressKeys(value, ["leaseId"]) && typeof value.leaseId === "string" && value.leaseId) return { leaseId: value.leaseId }
+  return undefined
+}
+
+export function networkOperationKey(operation: NetworkOperationRef): string {
+  return operation.kind === "connector"
+    ? JSON.stringify([operation.kind, operation.generation, operation.directory, operation.server, operation.attemptOrInstance])
+    : JSON.stringify([operation.kind, operation.generation, operation.host, operation.port])
 }
 
 export function activitySession(activity: NetworkActivity): SessionRef {

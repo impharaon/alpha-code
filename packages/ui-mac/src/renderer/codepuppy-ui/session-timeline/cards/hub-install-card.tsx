@@ -4,6 +4,8 @@ import type { InstalledPackageV1 } from "../../../../preload/types"
 import { t } from "../../../i18n"
 import { extIpc } from "../../../extensions/ext-ipc"
 import { openPackageManagement } from "../../../extensions/ext-hub-state"
+// 纯函数模块直取(只有类型依赖):经 features/extensions 的入口会把整个定制中心组件树带进时间线卡片。
+import { packageSections } from "../../../features/extensions/installed"
 import { PackageAccountDialog } from "../../../extensions/package-account-dialog"
 import { installedPackagePresentation, installSourceLabelKey, pluginInstallFailureDetail, pluginInstallFailureKey } from "../../../extensions/ext-package-presentation"
 import type { TimelineRow } from "../timeline-model"
@@ -238,7 +240,7 @@ export function HubInstallCard(props: { row: HubInstallRow }) {
           <Show when={presentation().manage}>
             {(packageId) => (
               <div class="a-tc-actions">
-                <button type="button" class="a-tc-open" onClick={() => openPackageManagement(packageId())}>
+                <button type="button" class="a-tc-open" onClick={() => { const pack = facts().pack; openPackageManagement(packageId(), pack ? packageSections(pack)[0] : undefined) }}>
                   {t("codepuppy.timeline.hub.manage")}
                 </button>
               </div>

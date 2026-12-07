@@ -53,7 +53,7 @@ export async function evaluatePackageForHost(manifest: PluginPackageV2, deps: Pa
   const cloud = cloudEntries[0]?.behavior
   return {
     catalogId: manifest.id, verdict: "compatible", action: packageActionForReason(secrets.length ? "package-prerequisite-required" : "package-compatible"),
-    components: manifest.entries.map((entry, index) => ({ componentId: entry.id, role: index === 0 ? "root" : "leaf", required: true, included: true, skipReasonCode: null })),
+    components: manifest.entries.map((entry, index) => ({ componentId: entry.id, kind: entry.kind, role: index === 0 ? "root" : "leaf", required: true, included: true, skipReasonCode: null })),
     prerequisites: { status: secrets.length ? "required-action" : "ready", items: secrets },
     presentation: { ...manifest.presentation, displayName: manifest.presentation?.displayName ?? manifest.name, description: manifest.description ?? "", version: manifest.version ?? "" },
     ownership: manifest.ownership,

@@ -22,6 +22,7 @@ import {
   CLOUD_DISPATCH_TOOL,
   createCodePuppySidecarHost,
   createHubRequestStages,
+  createActivePackageOperations,
   createHubViewService,
   skillActionFor,
   wildcardMatch,
@@ -163,6 +164,7 @@ async function world(
   }
   const seen: string[] = []
   const coordinator = createReloadCoordinator({ log: () => {}, onChange: () => {} })
+  const operations = createActivePackageOperations()
   const deps: HubViewDeps = {
     resolveCatalog: async () => ({ entries: CATALOG, channel: "cache", version: "1.0.0", ...(extra.packages ? { packages: extra.packages } : {}) }),
     advisoryBlocked: () => new Set(),
@@ -174,12 +176,12 @@ async function world(
     projectMcpState: extra.projectMcpState ?? (async () => "unverifiable"),
     mcpDependencyError: () => undefined,
     awaitServer: async () => ({ url: "http://127.0.0.1:39117", username: "opencode", password: "pw" }),
-    pendingFor: (directory, itemID) => coordinator.pendingFor(directory, itemID),
+    operations,
     fetch: engineFetch(engine, seen),
     cloudAccess: () => engine.cloudAccess,
     timeoutMs: 2_000,
   }
-  return { globalRoot, projectDir, workspace, engine, seen, coordinator, service: createHubViewService(deps) }
+  return { globalRoot, projectDir, workspace, engine, seen, coordinator, operations, service: createHubViewService(deps) }
 }
 
 const row = (rows: HubViewRow[], id: string) => {
@@ -196,7 +198,7 @@ describe("hub-view 三档状态(§2.5)", () => {
     expect(row(view.rows, "skill:writer")).toMatchObject({ scope: "global", installed: true, enabled: true, state: "available" })
     // 同名但 location 不在 main 为它装的目录里 = 引擎加载的是另一个技能
     expect(row(view.rows, "skill:twin")).toMatchObject({
-      state: "reload-pending",
+      state: "installed",
       stateReason: { code: "not-loaded", detail: "a different skill with this name is loaded" },
     })
     expect(row(view.rows, "mcp:files")).toMatchObject({ state: "available", authorization: "secret:FILES_TOKEN" })
@@ -217,31 +219,65 @@ describe("hub-view 三档状态(§2.5)", () => {
     expect(w.seen.every((line) => line.endsWith(`@${w.projectDir}`))).toBe(true)
   })
 
-  test("未装上:无在途重载 ⇒ not-loaded;在途 ⇒ reload-waiting;报告失败 ⇒ reload-failed;报告成功后回到核验细节", async () => {
+  // #1994 §2.2-A/C:核验没过 = 没拿到新证据,不是「本包正在执行操作」;在途重载(哪怕失败)也不让任何行转圈。
+  test("#1994 未装上:核验细节原样;在途 / 失败的重载都不让任何行进入 reload-pending", async () => {
     const w = await world("reasons")
     w.engine.skills = []
     w.engine.mcp.files = { status: "failed" }
     let view = await w.service.view(w.projectDir)
-    expect(row(view.rows, "skill:writer").stateReason).toEqual({ code: "not-loaded", detail: "skill not loaded" })
-    expect(row(view.rows, "mcp:files").stateReason).toEqual({ code: "not-loaded", detail: "MCP failed" })
+    expect(row(view.rows, "skill:writer")).toMatchObject({ state: "installed", stateReason: { code: "not-loaded", detail: "skill not loaded" } })
+    expect(row(view.rows, "mcp:files")).toMatchObject({ state: "installed", stateReason: { code: "not-loaded", detail: "MCP failed" } })
 
     const sent: CodePuppySidecarOutbound[] = []
     w.coordinator.attach((m) => void sent.push(m))
-    const { generation } = w.coordinator.request({ scope: "global", items: [{ id: "skill:writer", scope: "global" }], reason: "installed skill writer" })
+    const { generation } = w.coordinator.request({ origin: "ledger-commit", scope: "global", items: [{ id: "skill:writer", scope: "global" }], reason: "installed skill writer" })
     view = await w.service.view(w.projectDir)
-    expect(row(view.rows, "skill:writer")).toMatchObject({ state: "reload-pending", stateReason: { code: "reload-waiting", detail: "queued" } })
+    expect(row(view.rows, "skill:writer")).toMatchObject({ state: "installed", stateReason: { code: "not-loaded", detail: "skill not loaded" } })
+    expect(row(view.rows, "mcp:files").state).toBe("installed")
     w.coordinator.receiveReport({ type: "codepuppy.reload.report", generation, scope: "global", outcome: "failed", directories: [], error: "dispose refused" })
     view = await w.service.view(w.projectDir)
-    expect(row(view.rows, "skill:writer").stateReason).toEqual({ code: "reload-failed", detail: "dispose refused" })
-    expect(row(view.rows, "mcp:files").stateReason).toEqual({ code: "reload-failed", detail: "dispose refused" })
-    w.coordinator.receiveReport({ type: "codepuppy.reload.report", generation, scope: "global", outcome: "reloaded", directories: [] })
-    view = await w.service.view(w.projectDir)
-    expect(row(view.rows, "skill:writer").stateReason).toEqual({ code: "not-loaded", detail: "skill not loaded" })
-    // 核验通过就是可用,与在途重载无关
+    expect(view.rows.some((r) => r.state === "reload-pending")).toBe(false)
+    // 核验通过就是可用
     w.engine.skills = [{ name: "writer", path: skillFile("writer") }]
-    w.coordinator.request({ scope: "global", items: [], reason: "again" })
     view = await w.service.view(w.projectDir)
     expect(row(view.rows, "skill:writer").state).toBe("available")
+  })
+
+  // #1994 §2.2-A–E:只有本包自己受理中的操作才转圈;旁观包在别的包操作、在途重载、核验超时时都保持静态。
+  test("#1994 只有本包自己的操作让它进入 reload-pending;投影里旁观包 operation 恒为 idle", async () => {
+    const w = await world("bystander")
+    w.engine.mcp.files = { status: "failed" }
+    w.coordinator.request({ origin: "ledger-commit", scope: "global", items: [{ id: "agent:planner", scope: "global" }], reason: "another package" })
+    const files = installedPackages().find((pkg) => pkg.entries.some((item) => item.hostName === "files"))!.manifest.id
+    let release!: () => void
+    const running = w.operations.run({ targetKey: files, scopeKey: "" }, "reconnecting", () => new Promise<void>((resolve) => { release = resolve }))
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    let view = await w.service.view(w.projectDir)
+    expect(row(view.rows, "mcp:files")).toMatchObject({ state: "reload-pending", stateReason: { code: "reload-waiting", detail: "reconnecting" } })
+    expect(view.rows.filter((r) => r.id !== "mcp:files" && r.state === "reload-pending")).toEqual([])
+    const projection = await w.service.status({ directory: w.projectDir })
+    expect(projection.find((p) => p.packageId === files)?.operation.kind).toBe("reconnecting")
+    expect(projection.filter((p) => p.packageId !== files).map((p) => p.operation.kind)).toEqual(projection.filter((p) => p.packageId !== files).map(() => "idle"))
+    release()
+    await running
+    view = await w.service.view(w.projectDir)
+    expect(row(view.rows, "mcp:files")).toMatchObject({ state: "installed", stateReason: { code: "not-loaded", detail: "MCP failed" } })
+    expect((await w.service.status({ directory: w.projectDir })).every((p) => p.operation.kind === "idle")).toBe(true)
+  })
+
+  test("#1994 status:连接器连上 = 已启用;断连 = 工具未连接 + 重连;读不到引擎 = 沿用上次观测并标 unavailable", async () => {
+    const w = await world("projection")
+    const files = installedPackages().find((pkg) => pkg.entries.some((item) => item.hostName === "files"))!.manifest.id
+    const of = async () => (await w.service.status({ directory: w.projectDir })).find((p) => p.packageId === files)!
+    expect(await of()).toMatchObject({ installed: true, enabled: true, observation: "current", display: { state: "enabled" }, readiness: { connection: { kind: "connected" } } })
+    w.engine.mcp.files = { status: "failed", error: "boom" }
+    expect(await of()).toMatchObject({ display: { state: "error", actions: ["reconnect", "details"] }, readiness: { connection: { kind: "disconnected", error: "boom" } } })
+    w.engine.mcp.files = { status: "connected" }
+    await of()
+    const down = createHubViewService({ ...({} as HubViewDeps), resolveCatalog: async () => null, advisoryBlocked: () => new Set(), seedDir: null, globalRoot: () => w.globalRoot, projectEntry: () => ({ ok: false, reason: "no" }), defaultDirectory: () => w.workspace, projectMcpState: async () => "unverifiable", mcpDependencyError: () => undefined, awaitServer: async () => ({ url: "http://127.0.0.1:39117", username: "opencode", password: "pw" }), fetch: (async () => new Response("boom", { status: 500 })) as unknown as typeof fetch, timeoutMs: 500 })
+    const cold = (await down.status()).find((p) => p.packageId === files)!
+    expect(cold).toMatchObject({ observation: "unavailable", operation: { kind: "idle" }, display: { state: "connecting" } })
+    expect((await w.service.status({ kind: "agent", directory: w.projectDir })).every((p) => p.components.some((c) => c.kind === "agent"))).toBe(true)
   })
 
   test("#1658 AC3: 云连接、工具清单、权限策略分别给出原因码;状态最高 installed,不取在途重载的原因", async () => {
@@ -286,9 +322,9 @@ describe("hub-view 三档状态(§2.5)", () => {
         stateReason: { code: "not-loaded", detail: `MCP ${status}` },
       })
     }
-    // 对照:普通失败仍是待重载、取在途重载的原因
+    // #1994:普通失败同样只是核验细节,不取在途重载的原因、不转圈
     w.engine.mcp.files = { status: "failed" }
-    expect(row((await w.service.view(w.projectDir)).rows, "mcp:files")).toMatchObject({ state: "reload-pending", stateReason: { code: "reload-waiting" } })
+    expect(row((await w.service.view(w.projectDir)).rows, "mcp:files")).toMatchObject({ state: "installed", stateReason: { code: "not-loaded", detail: "MCP failed" } })
 
   })
 
@@ -315,10 +351,7 @@ describe("hub-view 三档状态(§2.5)", () => {
       stateReason: { code: "cloud-connection", detail: "cloud access is recovering" },
     })
     w.engine.mcp.files = { status: "failed" }
-    expect(row((await w.service.view(w.projectDir)).rows, "mcp:files")).toMatchObject({
-      state: "reload-pending",
-      stateReason: { code: "reload-waiting" },
-    })
+    expect(row((await w.service.view(w.projectDir)).rows, "mcp:files")).toMatchObject({ state: "installed", stateReason: { code: "not-loaded", detail: "MCP failed" } })
   })
 
   // 审计 F2:项目范围的 MCP 走既有 D-scoped 判据(projectMcpState)。引擎报 pending 时判据给的是独立的 pending,
@@ -336,7 +369,7 @@ describe("hub-view 三档状态(§2.5)", () => {
       stateReason: { code: "not-loaded", detail: "project MCP pending" },
     })
     state = "shadowed"
-    expect(row((await w.service.view(w.projectDir)).rows, "mcp:proj")).toMatchObject({ state: "reload-pending" })
+    expect(row((await w.service.view(w.projectDir)).rows, "mcp:proj")).toMatchObject({ state: "installed", stateReason: { code: "not-loaded", detail: "project MCP shadowed" } })
   })
 
   test("#1533:真实 cloud@1 载荷的预留说明进包行与云组件行;旧云条目缺席 priceNote", async () => {
@@ -393,7 +426,7 @@ describe("hub-view 三档状态(§2.5)", () => {
       kind: "package",
       installed: true,
       enabled: true,
-      state: "reload-pending",
+      state: "installed",
       stateReason: { code: "not-loaded", detail: "skill kit-skill: skill not loaded" },
     })
     w.engine.skills.push({ name: "kit-skill", path: join(kitDir, "SKILL.md") })
@@ -428,7 +461,7 @@ describe("hub-view 三档状态(§2.5)", () => {
     })
   })
 
-  test("引擎读不出 ⇒ 不标可用(核不了 = 待重载 + 原因),停用条目照旧只看账本", async () => {
+  test("引擎读不出 ⇒ 不标可用(核不了 = 已安装 + 原因,不转圈),停用条目照旧只看账本", async () => {
     const w = await world("engine-down")
     const service = createHubViewService({
       resolveCatalog: async () => ({ entries: CATALOG, channel: "cache", version: "1.0.0" }),
@@ -440,14 +473,13 @@ describe("hub-view 三档状态(§2.5)", () => {
       projectMcpState: async () => "unverifiable",
       mcpDependencyError: () => undefined,
       awaitServer: async () => ({ url: "http://127.0.0.1:39117", username: "opencode", password: "pw" }),
-      pendingFor: () => undefined,
       fetch: (async () => new Response("boom", { status: 500 })) as unknown as typeof fetch,
       timeoutMs: 500,
     })
     const view = await service.view()
     expect(view.directory).toBe(w.workspace)
     for (const id of ["skill:writer", "mcp:files", "agent:planner"])
-      expect(row(view.rows, id)).toMatchObject({ state: "reload-pending", stateReason: { code: "not-loaded" } })
+      expect(row(view.rows, id)).toMatchObject({ state: "installed", stateReason: { code: "not-loaded" } })
     expect(row(view.rows, "cloud:docs")).toMatchObject({ state: "installed", stateReason: { code: "cloud-connection" } })
     expect(row(view.rows, "mcp:off").state).toBe("installed")
   })

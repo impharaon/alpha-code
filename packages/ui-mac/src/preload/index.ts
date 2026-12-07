@@ -378,6 +378,14 @@ const api: ElectronAPI = {
       return () => ipcRenderer.removeListener("ext-hub-view-changed", handler)
     },
   },
+  extensions: {
+    status: (query) => ipcRenderer.invoke("extensions-status", query),
+    onStatusChanged: (cb) => {
+      const handler = () => cb()
+      ipcRenderer.on("ext-hub-view-changed", handler)
+      return () => ipcRenderer.removeListener("ext-hub-view-changed", handler)
+    },
+  },
   account: {
     summary: () => ipcRenderer.invoke("account-summary"),
     transactions: (limit) => ipcRenderer.invoke("account-transactions", limit),

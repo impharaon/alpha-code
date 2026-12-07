@@ -228,7 +228,7 @@ test("runtime package reapplication follows only a successful non-restart reload
   coordinator.receiveReport({ generation, scope: "global", outcome: "waiting", directories: ["/project"] })
   expect(applied).toEqual([])
   coordinator.receiveReport({ generation, scope: "global", outcome: "reloaded", directories: ["/project"] })
-  expect(applied).toEqual([items])
+  expect(applied).toEqual([{ phase: "reload", items }])
   coordinator.receiveReport({ generation, scope: "global", outcome: "reloaded", directories: ["/project"] })
   expect(applied).toHaveLength(1)
 })
@@ -238,10 +238,19 @@ test("each ready engine rebinds installed package MCP even without a pending rel
   const applied: unknown[] = []
   const coordinator = createReloadCoordinator({ log: () => {}, onChange: () => {}, applyPackageMcp: async items => { applied.push(items) } })
   const first = coordinator.attach(() => {})
-  expect(applied).toEqual([[]])
+  expect(applied).toEqual([{ phase: "engine-ready" }])
   first("engine stopped")
   coordinator.attach(() => {})
-  expect(applied).toEqual([[], []])
+  expect(applied).toEqual([{ phase: "engine-ready" }, { phase: "engine-ready" }])
+})
+
+// #1994 §2.2-C:没有条目的重载(模型目录、原生来源、凭据恢复)不是「所有包都变了」,不重连任何包的连接器。
+test("a reload without items reapplies no package connectors", () => {
+  const applied: unknown[] = []
+  const coordinator = createReloadCoordinator({ log: () => {}, onChange: () => {}, applyPackageMcp: async convergence => { applied.push(convergence) } })
+  const { generation } = coordinator.request({ origin: "model-catalog", scope: "global", items: [], reason: "model catalog updated" })
+  coordinator.receiveReport({ generation, scope: "global", outcome: "reloaded", directories: ["/project"] })
+  expect(applied).toEqual([])
 })
 
 // DESIGN-v033-core-reliability §4.4(#1919):每个请求带来源;强制只属于用户「立即重载」;只发差集;只有宿主代码重启引擎。

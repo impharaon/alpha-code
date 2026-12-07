@@ -113,6 +113,9 @@ type GenerationRecord = {
   error?: string
 }
 
+/** 交给 main 的连接器收敛输入;条目 → 包 / 组件目标的映射在 main 侧按账本做(package-mcp-activation.ts)。 */
+export type PackageMcpConvergence = { phase: "engine-ready" } | { phase: "reload"; items: readonly ReloadItem[] }
+
 export type ReloadCoordinator = {
   /** 记一笔并(sidecar 在时)立即发出。返回分配的 generation。 */
   request(input: ReloadRequestInput): { generation: number }
@@ -144,7 +147,8 @@ export function createReloadCoordinator(deps: {
   onChange: () => void
   /** 宿主代码变更:ext 报 reloaded(各 Location 已空闲)之后重启引擎。 */
   restartEngine?: () => Promise<boolean>
-  applyPackageMcp?: (items: readonly ReloadItem[], phase: "engine-ready" | "reload") => Promise<void>
+  /** #1994 §4.3.2:engine-ready = 本代引擎绑定全部适用连接器;reload 只带该代的条目(没有条目的重载不调用)。 */
+  applyPackageMcp?: (convergence: PackageMcpConvergence) => Promise<void>
   now?: () => number
 }): ReloadCoordinator {
   const now = deps.now ?? Date.now
@@ -247,7 +251,7 @@ export function createReloadCoordinator(deps: {
           ` after ${record.reportedAt - record.requestedAt}ms`,
       )
       if (report.outcome === "reloaded") {
-        void deps.applyPackageMcp?.(record.items, "reload").catch(() => deps.log("reload: package connectors could not be reapplied"))
+        if (record.items.length) void deps.applyPackageMcp?.({ phase: "reload", items: record.items }).catch(() => deps.log("reload: package connectors could not be reapplied"))
         for (const other of [...inFlight.values()])
           if (other.generation <= record.generation && coversScope(record.scope, other.scope)) inFlight.delete(other.generation)
       }
@@ -255,14 +259,14 @@ export function createReloadCoordinator(deps: {
     },
 
     locationReady(directory: string) {
-      void deps.applyPackageMcp?.([], "engine-ready").catch(() => deps.log(`reload: package connectors could not be bound for Location ${directory}`))
+      void deps.applyPackageMcp?.({ phase: "engine-ready" }).catch(() => deps.log(`reload: package connectors could not be bound for Location ${directory}`))
     },
 
     attach(next) {
       post = next
       detachedBecause = undefined
       // Runtime bindings belong to this engine generation, even when main has no pending install/reload.
-      void deps.applyPackageMcp?.([], "engine-ready").catch(() => deps.log("reload: package connectors could not be bound after engine ready"))
+      void deps.applyPackageMcp?.({ phase: "engine-ready" }).catch(() => deps.log("reload: package connectors could not be bound after engine ready"))
       for (const record of [...inFlight.values()].sort((a, b) => a.generation - b.generation)) send(record)
       if (inFlight.size > 0) deps.log(`reload: engine ready — re-sent ${inFlight.size} pending generation(s)`)
       deps.onChange()

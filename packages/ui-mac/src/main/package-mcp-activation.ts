@@ -28,6 +28,7 @@ import { mcpPluginTargetPath, readMcpLeafStrict, validateServer } from "./ext-co
 import { projectScopeIdentity } from "./packages-store/queries"
 import { readPackageLedgerStateV1 } from "./packages-store/queries"
 import { pluginPackageStoreKey, type PackageGraphV1 } from "../shared/installed-package-view"
+import type { ExtensionConvergence, ExtensionTarget } from "../shared/extension-status-projection"
 import { credentialLayout, credentialFileIdentities, readCredentialTable, readRegularFileNoFollow } from "./codepuppy-secret-files"
 
 import { officialRuntimeParent } from "./official-connector-recipes"
@@ -60,6 +61,30 @@ export function managedMcpNamesOf(root: string, id: string): string[] {
   const graphs = state.packageGraphs.filter((entry) => entry.packageId === id)
   const nodes = graphs.length ? graphs.flatMap(graph => [graph.root, ...graph.children]) : state.records.filter((record) => record.id === id)
   return nodes.filter((node) => node.kind === "mcp").map((node) => node.name)
+}
+
+type GraphNodes = Pick<PackageGraphV1, "packageId" | "root" | "children" | "effect">
+
+/** #1994 §4.3.2:账本里的包 ID / 组件 ID ⇒ 有类型的包目标;认不出的 ID 不产生目标(不是「所有包」)。 */
+export function extensionTargetsOf(graphs: readonly GraphNodes[], ids: readonly string[]): ExtensionTarget[] {
+  return graphs.flatMap((graph) => {
+    const nodes = [graph.root, ...graph.children]
+    if (ids.includes(graph.packageId)) return [{ packageId: graph.packageId, scopeKey: graph.effect?.projectPathHash ?? "", componentIds: [] }]
+    const componentIds = nodes.filter((node) => ids.includes(node.componentId)).map((node) => node.componentId)
+    return componentIds.length ? [{ packageId: graph.packageId, scopeKey: graph.effect?.projectPathHash ?? "", componentIds }] : []
+  })
+}
+
+/** #1994 §4.3.2:engine-ready 取全部适用连接器;reload / mutation 只取目标包(或其点名组件)的连接器;空目标 = 不收敛任何连接器。 */
+export function packageMcpNamesFor(graphs: readonly GraphNodes[], convergence: ExtensionConvergence): string[] {
+  const names = graphs.flatMap((graph) => {
+    const mcp = [graph.root, ...graph.children].filter((node) => node.kind === "mcp")
+    if (convergence.phase === "engine-ready") return mcp.map((node) => node.name)
+    return convergence.targets
+      .filter((target) => target.packageId === graph.packageId && target.scopeKey === (graph.effect?.projectPathHash ?? ""))
+      .flatMap((target) => mcp.filter((node) => !target.componentIds.length || target.componentIds.includes(node.componentId)).map((node) => node.name))
+  })
+  return [...new Set(names)]
 }
 
 /**

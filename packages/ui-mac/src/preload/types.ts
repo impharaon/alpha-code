@@ -1,3 +1,4 @@
+import type { ExtensionStatusProjectionV1, ExtensionStatusQuery } from "../shared/extension-status-projection"
 import type { FeedbackSubmission, FeedbackSubmissionResult } from "../main/feedback-ipc"
 import type { HostCodePreviewRequest, HostCodePreview, HostCodeResult, HostCodeRecoveryRequest, HostCodeRuntimeView } from "../shared/host-code"
 import type { ConnectorLaunchApi } from "../../../util/src/codepuppy-connector-launch"
@@ -1237,6 +1238,12 @@ export type ElectronAPI = {
     preflightPackageSource: (candidateId: string) => Promise<string[]>
     /** REQ-234 `#1529`:「待重载」的原因变了(重载请求 / ext 报告 / 引擎连上或断开)—— 重读 `hubView`。返回退订函数。 */
     onHubViewChanged: (cb: () => void) => () => void
+  }
+  /** #1994 DESIGN §4.3.3:扩展的唯一状态投影与标准安装 / 授权动作(main 是唯一实现者)。 */
+  extensions: {
+    status: (query?: ExtensionStatusQuery) => Promise<readonly ExtensionStatusProjectionV1[]>
+    /** 投影可能变了(操作开始 / 结束、引擎状态、host-code 熔断)—— 重读 status。返回退订函数。 */
+    onStatusChanged: (cb: () => void) => () => void
   }
   // alpha account (balance / membership / usage) read from the alpha-platform (B) account-server
   // using the main-held JWT. The renderer gets only the resolved summary, never the token.

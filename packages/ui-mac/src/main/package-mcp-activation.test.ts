@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { projectScopeIdentity } from "./packages-store/queries"
 import { packageStoreFixture, seedInstalledPackage } from "../../test-component/package-store-fixture"
 import { setPackageState } from "./packages-store/packages"
-import { createManagedMcpConvergence, packageAppliesAt } from "./package-mcp-activation"
+import { createManagedMcpConvergence, extensionTargetsOf, packageAppliesAt, packageMcpNamesFor } from "./package-mcp-activation"
 
 const scratch: string[] = []
 afterEach(() => scratch.splice(0).forEach((directory) => rmSync(directory, { recursive: true, force: true })))
@@ -113,4 +113,18 @@ test("a round applies the definition it read with its acknowledgement; one writt
     else process.env.CODEPUPPY_GLOBAL_DIR = previous
     await rig.stop()
   }
+})
+
+// #1994 §2.2-B/C:改 P 只重连 P 的连接器;engine-ready 才全量;空目标不是广播。
+test("package MCP convergence selects only the target package's connectors; engine-ready selects all; no targets selects none", () => {
+  const node = (componentId: string, kind: "mcp" | "skill", name: string) => ({ componentId, kind, name, required: true, manifestDigest: "d" })
+  const graph = (packageId: string, children: ReturnType<typeof node>[], storeKey = "store") => ({
+    packageId, envelopeDigest: "e", installedGraphDigest: "g", root: node(packageId, "skill", packageId), children, pluginTree: { treeDigest: "t", storeKey },
+  })
+  const graphs = [graph("package:p", [node("mcp:p1", "mcp", "p-one")]), graph("package:q", [node("mcp:q1", "mcp", "q-one"), node("skill:q", "skill", "q")])]
+  expect(packageMcpNamesFor(graphs, { phase: "engine-ready" })).toEqual(["p-one", "q-one"])
+  expect(packageMcpNamesFor(graphs, { phase: "reload", targets: extensionTargetsOf(graphs, ["package:p"]) })).toEqual(["p-one"])
+  expect(packageMcpNamesFor(graphs, { phase: "mutation", targets: extensionTargetsOf(graphs, ["mcp:q1"]) })).toEqual(["q-one"])
+  expect(packageMcpNamesFor(graphs, { phase: "reload", targets: extensionTargetsOf(graphs, []) })).toEqual([])
+  expect(packageMcpNamesFor(graphs, { phase: "reload", targets: extensionTargetsOf(graphs, ["skill:unrelated"]) })).toEqual([])
 })

@@ -19,7 +19,7 @@ import { videoCacheRoot } from "./codepuppy-video-environment"
 import { checkConnectorRuntimeDependencies, hostProgramEnvironment } from "./connector-runtime-dependencies"
 import { connectorPackageRunner } from "@opencode/util/codepuppy-command-head"
 import { engineClient } from "./engine-client"
-import { pluginPackageStoreKey, type PackageGraphV1 } from "../shared/installed-package-view"
+import type { PackageGraphV1 } from "../shared/installed-package-view"
 import type { ProjectConfigView } from "@opencode/schema/codepuppy-project-config"
 import { projectExecutableRows } from "./codepuppy-ext-trust"
 
@@ -82,7 +82,9 @@ import { decodeCatalogInstallIntent, decodeSetStateIntent, decodeUninstallIntent
 
 import { GATED_WRITE_CHANNELS, HUB_READ_CHANNELS, LOCAL_PACKAGE_READ_CHANNELS } from "./ext-write-channels"
 // REQ-234 `#1529`:三档状态的唯一权威 + 重载请求方/记录方 + parentPort `codepuppy.*` 分发(基线 §2.2 / §2.5 / §2.6)。
-import { createCodePuppySidecarHost, createHubRequestStages, createHubViewService, type CodePuppySidecarHost } from "./hub-view"
+import { createActivePackageOperations, createCodePuppySidecarHost, createHubRequestStages, createHubViewService, type CodePuppySidecarHost } from "./hub-view"
+import { packageScope } from "./packages-store/packages"
+import { decodeStatusQuery } from "../shared/extension-status-projection"
 import { createReloadCoordinator, ledgerDelta, reloadRequestFromIpc, skillContentReload, type LedgerPackage } from "./reload-coordinator"
 import { bindConnectorWorkspace } from "./connector-workspace-binding"
 import type { CatalogPackageViewV1 } from "../shared/catalog-package-view"
@@ -107,7 +109,7 @@ import { locateCommandSource } from "./plugin-command-source"
 import { locatedFiles } from "./plugin-command-fence"
 import { createSourceInstaller, installCatalogFromSource } from "./install-from-source"
 import { createPackageDeclarationResolver } from "./package-declarations"
-import { createManagedMcpConvergence, managedMcpNamesOf } from "./package-mcp-activation"
+import { createManagedMcpConvergence, extensionTargetsOf, managedMcpNamesOf, packageMcpNamesFor } from "./package-mcp-activation"
 import { credentialsPublished } from "./sidecar-credentials"
 
 
@@ -227,6 +229,24 @@ const notifyHubViewChanged = () => {
     }
   }
 
+// #1994 §4.3.1:逐包操作的唯一账本;只有用户 / 助手发起、已受理的变更进入它。
+const packageOperations = createActivePackageOperations()
+packageOperations.onChange(notifyHubViewChanged)
+const scopeKeyOf = (directory: unknown) => {
+  if (typeof directory !== "string") return ""
+  try { return packageScope({ project: directory }).scopeKey } catch { return "" }
+}
+const installTargetOf = (request: InstallRequestV1) => ({
+  targetKey: request.source?.kind === "catalog" ? request.source.catalogId : "ref:" + JSON.stringify(request.source ?? null),
+  scopeKey: request.effect?.kind === "project" ? scopeKeyOf(request.effect.directory) : "",
+})
+const trackedInstall = (request: InstallRequestV1) =>
+  packageOperations.run(installTargetOf(request), "installing", async (bind) => {
+    const result = await installFromSource(request)
+    if (isInstallOutcomeV1(result) && result.ok) bind(result.packageId)
+    return result
+  }, request.requestId)
+
 const runManagedMcp = createManagedMcpConvergence({ root: codepuppyGlobalRoot, awaitServer, directory: codepuppyUserWorkspaceDir, userDataPath: () => userDataPath, log: (line) => getLogger()?.warn(line), credentialsPublished })
 
 const mcpDependencyErrors = new Map<string, string>()
@@ -248,13 +268,12 @@ const convergeManagedMcp = async (names: readonly string[]) => {
 
 const reloads = createReloadCoordinator({
     restartEngine: () => officialRuntime?.refresh() ?? Promise.resolve(false),
-    applyPackageMcp: async (items, phase) => {
+    // #1994 §2.2-B/C:engine-ready 才全量;重载只收敛该代条目所属的包,认不出的条目不产生目标。
+    applyPackageMcp: async (convergence) => {
       const state = readPackageLedgerStateV1(codepuppyGlobalRoot(), { sideEffectFree: true })
       if (!state.ok) return
-      await convergeManagedMcp(state.packageGraphs.filter(graph => {
-        const nodes = [graph.root, ...graph.children]
-        return nodes.some(node => node.kind === "mcp") && (pluginPackageStoreKey(graph) || (phase === "reload" && (!items.length || items.some(item => item.id === graph.packageId || nodes.some(node => node.componentId === item.id)))))
-      }).flatMap(graph => [graph.root, ...graph.children].filter(node => node.kind === "mcp").map(node => node.name)))
+      const names = packageMcpNamesFor(state.packageGraphs, convergence.phase === "engine-ready" ? convergence : { phase: "reload", targets: extensionTargetsOf(state.packageGraphs, convergence.items.map(item => item.id)) })
+      if (names.length) await convergeManagedMcp(names)
     },
     log: (line) => getLogger()?.log(line),
     onChange: notifyHubViewChanged,
@@ -902,12 +921,17 @@ const barrier = <A extends unknown[], R>(fn: (...a: A) => Promise<R>) =>
     }
 
 ipcMain.handle(GATED_WRITE_CHANNELS.installCatalog, barrier(async (intent: unknown) => {
+  const decodedTarget = decodeCatalogInstallIntent(intent)
+  if (!decodedTarget.ok) return gatedWrite.installCatalog(intent)
+  const scope = decodedTarget.intent.scope
+  return packageOperations.run({ targetKey: decodedTarget.intent.catalogId, scopeKey: scope.scope === "project" ? scopeKeyOf(scope.projectDir) : "" }, "installing", async () => {
   const result = await gatedWrite.installCatalog(intent)
   if (!result.ok || !("kind" in result)) return result
   // DESIGN-v033-core-reliability §4.4–§4.5(#1919):目录包(全局 / 项目,首装 / 重装)的 MCP 与其他安装入口一样经托管收敛就地生效;收敛先热刷新出网放行。
   const decoded = decodeCatalogInstallIntent(intent)
   if (decoded.ok) await activatePackageMcp(decoded.intent.catalogId)
   return { ok: true as const, kind: result.kind, name: result.name, manifestDigest: result.manifestDigest, ...("installedDisabled" in result ? { installedDisabled: result.installedDisabled } : {}) }
+  })
 }))
 
 ipcMain.handle(GATED_WRITE_CHANNELS.uninstallV2, barrier(async (intent: unknown) => {
@@ -917,7 +941,10 @@ ipcMain.handle(GATED_WRITE_CHANNELS.uninstallV2, barrier(async (intent: unknown)
     return result
   }))
 
-ipcMain.handle(GATED_WRITE_CHANNELS.uninstallPackage, barrier(gatedWrite.uninstallPackage))
+ipcMain.handle(GATED_WRITE_CHANNELS.uninstallPackage, barrier((packageId: unknown, projectDir?: unknown) =>
+  typeof packageId === "string"
+    ? packageOperations.run({ targetKey: packageId, scopeKey: scopeKeyOf(projectDir) }, "removing", () => gatedWrite.uninstallPackage(packageId, projectDir))
+    : gatedWrite.uninstallPackage(packageId, projectDir)))
 
 const hostCodeActions = createHostCodeActions({ userDataPath, sources: pluginSources, catalog: async () => { const result = await packageAdmissionDeps.loadVerifiedCatalog(); if (result.source === "none") throw Error("runtime-unavailable"); return result.catalog } })
 const hostCodeWindows = new Set<number>()
@@ -987,12 +1014,12 @@ const installFromSource = async (request: InstallRequestV1) => {
 ipcMain.handle(GATED_WRITE_CHANNELS.installFromSource, (_event: IpcMainInvokeEvent, request: InstallRequestV1) => {
     if (request?.source?.kind === "created" || request?.effect?.kind !== "all-projects")
       return { ok: false, code: "unknown-id", detail: "This renderer entry installs existing packages for all projects" }
-    return installFromSource({ ...request, via: "hub" })
+    return trackedInstall({ ...request, via: "hub" })
   })
 
 ipcMain.handle(GATED_WRITE_CHANNELS.installPackage, async (_event: IpcMainInvokeEvent, packageId: unknown) => {
     if (typeof packageId !== "string") return { ok: false, reason: "invalid package identity" }
-    const result = await installFromSource({ requestId: "hub_" + randomUUID(), source: { kind: "catalog", catalogId: packageId }, effect: { kind: "all-projects" }, via: "hub" })
+    const result = await trackedInstall({ requestId: "hub_" + randomUUID(), source: { kind: "catalog", catalogId: packageId }, effect: { kind: "all-projects" }, via: "hub" })
     return isInstallOutcomeV1(result) && !result.ok ? { ok: false, code: result.code, reason: result.detail } : result
   })
 
@@ -1002,20 +1029,24 @@ const packageIdOf = (intent: unknown) =>
 ipcMain.handle(GATED_WRITE_CHANNELS.setNativeSourceState, barrier((intent: unknown) => gatedWrite.setNativeSourceState(intent)))
 
 ipcMain.handle(GATED_WRITE_CHANNELS.setPackageState, barrier(async (intent: unknown) => {
-    const result = await gatedWrite.setPackageState(intent)
     const packageId = packageIdOf(intent)
-    if (packageId) await activatePackageMcp(packageId)
-    return result
+    if (!packageId) return gatedWrite.setPackageState(intent)
+    return packageOperations.run({ targetKey: packageId, scopeKey: scopeKeyOf((intent as { projectDir?: unknown }).projectDir) }, "activating", async () => {
+      const result = await gatedWrite.setPackageState(intent)
+      await activatePackageMcp(packageId)
+      return result
+    })
   }))
 
 ipcMain.handle(GATED_WRITE_CHANNELS.savePackageSecrets, barrier(async (intent: unknown) => {
     try {
-      const result = await gatedWrite.savePackageSecrets(intent)
       const packageId = packageIdOf(intent)
-      if (!packageId) return result
-      const names = managedMcpNamesOf(codepuppyGlobalRoot(), packageId)
-      await convergeManagedMcp(names)
-      return result
+      if (!packageId) return await gatedWrite.savePackageSecrets(intent)
+      return await packageOperations.run({ targetKey: packageId, scopeKey: scopeKeyOf((intent as { projectDir?: unknown }).projectDir) }, "activating", async () => {
+        const result = await gatedWrite.savePackageSecrets(intent)
+        await convergeManagedMcp(managedMcpNamesOf(codepuppyGlobalRoot(), packageId))
+        return result
+      })
     } finally {
       // secrets 设计 v3.6 §4.3.2 (c):保存返回时新令牌已登记(这一代 sidecar 回执了含它的整表),不论连接器启用、停用
       await credentialsPublished()
@@ -1053,7 +1084,10 @@ const hubViewDeps: Parameters<typeof createHubViewService>[0] = {
     projectMcpState: (name, projectDir) => projectMcpState(name, projectDir, false),
     mcpDependencyError: (directory, name) => mcpDependencyErrors.get(mcpDependencyKey(directory, name)),
     awaitServer,
-    pendingFor: (directory, itemID) => reloads.pendingFor(directory, itemID),
+    // #1994 §4.3.1:操作只来自逐包变更;前置条件、host-code 运行态与 OAuth 终态并进同一份投影。
+    operations: packageOperations,
+    packageAuthorization: (packageId) => readPackageAuthorizationV1(packageId, packageAdmissionDeps),
+    hostCodeView: (directory) => hostCodeSupervisor()?.view(directory) ?? [],
     // #1897:云表单卡片的就绪 = 云能力就绪 ∧ 原生 cloud_dispatch 在已实例化工具表里。
     cloudAccess: () => cloud?.access().state ?? "logged-out",
   }
@@ -1062,6 +1096,12 @@ const hubView = createHubViewService(hubViewDeps)
 ipcMain.handle(HUB_READ_CHANNELS.hubView, (_event: IpcMainInvokeEvent, directory?: unknown) =>
     hubView.view(typeof directory === "string" ? directory : undefined),
   )
+
+// #1994 §4.3.1:列表、详情、问题提醒读同一份投影(推送沿用 ext-hub-view-changed)。
+ipcMain.handle("extensions-status", (_event: IpcMainInvokeEvent, query?: unknown) => {
+  const decoded = decodeStatusQuery(query)
+  return decoded ? hubView.status(decoded) : []
+})
 
 ipcMain.handle(HUB_READ_CHANNELS.sourcesSearch, (event: IpcMainInvokeEvent, query: unknown, requestId?: unknown) => {
     if (typeof query !== "string") throw Error("Invalid source query")
@@ -1099,7 +1139,7 @@ const sidecarHostDeps: Parameters<typeof createCodePuppySidecarHost>[0] = {
         : await pluginSources.resolveInstallSource(request.ref.id)
       if (!source) return { ok: false, code: "unknown-id", detail: "The ID was not issued by the application" }
       await ledgerReady
-      const result = await installFromSource({ requestId: request.requestId, source, effect: request.scope === "all-projects" ? { kind: "all-projects" } : { kind: "project", directory: request.directory }, via: "chat" })
+      const result = await trackedInstall({ requestId: request.requestId, source, effect: request.scope === "all-projects" ? { kind: "all-projects" } : { kind: "project", directory: request.directory }, via: "chat" })
       return isInstallOutcomeV1(result) ? result : { ok: false, code: "transaction-failed", detail: "Installation recovery is incomplete" }
     },
     reloads,
@@ -1114,7 +1154,7 @@ const sidecarHostDeps: Parameters<typeof createCodePuppySidecarHost>[0] = {
   }
 const codepuppySidecarHost = createCodePuppySidecarHost(sidecarHostDeps)
 const automationSidecar = createCodePuppySidecarHost({ ...sidecarHostDeps,
-  view: createHubViewService({ ...hubViewDeps, awaitServer: awaitAutomation, pendingFor: (directory, id) => automationReloads.pendingFor(directory, id), projectMcpState: (name, directory) => probeProjectMcpActivation(name, directory, awaitAutomation) }),
+  view: createHubViewService({ ...hubViewDeps, awaitServer: awaitAutomation, projectMcpState: (name, directory) => probeProjectMcpActivation(name, directory, awaitAutomation) }),
   requests: createHubRequestStages({ log: line => getLogger()?.warn(line), onChange: () => {} }),
   reloads: automationReloads,
   video: async request => {
@@ -1152,7 +1192,7 @@ const ecosystemPackageInstaller: EcosystemPackageInstaller = async (source) => {
     try {
       const prepared = await pluginSources.prepareCapture("dir" in source ? await pluginSources.captureFolder(source.dir) : source.capture)
       if (prepared.kind !== "package") return { ok: false, reason: "The folder is a marketplace, not a single plugin" }
-      const result = await installFromSource({ requestId: "hub_" + randomUUID(), source: { kind: "candidate", candidateId: prepared.candidateId }, effect: { kind: "all-projects" }, via: "hub" })
+      const result = await trackedInstall({ requestId: "hub_" + randomUUID(), source: { kind: "candidate", candidateId: prepared.candidateId }, effect: { kind: "all-projects" }, via: "hub" })
       if (!isInstallOutcomeV1(result)) return { ok: false, reason: "Installation was refused" }
       return result.ok ? { ok: true, name: result.displayName } : { ok: false, reason: result.detail }
     } catch (error) {

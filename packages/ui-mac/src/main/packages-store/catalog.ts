@@ -29,7 +29,7 @@ export async function acceptedCatalogPackage(input: { catalog: DecodedCatalog; p
  * payload is its platform payload index, and only this host's ZIP from it is fetched (§4.9 item 3).
  */
 export async function prepareCatalogPackage(input: { catalog: DecodedCatalog; packageId: string; installability?: PackageInstallabilityDeps; platform?: TargetPlatform; fetchAsset?: (ref: PackageAssetRef) => Promise<Uint8Array>; resourcesRoot?: string }) {
-  const platform = input.platform ?? packageHostPlatform(input.installability)
+  const platform = "platform" in input ? input.platform : packageHostPlatform(input.installability)
   const accepted = await acceptedCatalogPackage({ ...input, installability: { ...input.installability, platform } })
   const manifest = accepted.manifest
   if (manifest.materialization !== "copy") throw Error("Catalog packages must carry a copied tree")

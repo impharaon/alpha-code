@@ -736,6 +736,7 @@ test("a platform package installs this host's merged tree, digests its binary pe
   // No build for a host: nothing installs there, and an installed copy is damaged on another platform, never repaired.
   const noBuild = { code: "integrity", detail: "Package has no build for this computer" }
   await expect(installPackage(f.store, f.root, { manifest: { ...v1.manifest, id: "package:dbtool-other" }, scope: "global", readFile: readFrom(v1), platform: "win32-arm64" })).rejects.toMatchObject(noBuild)
+  await expect(installPackage(f.store, f.root, { manifest: { ...v1.manifest, id: "package:dbtool-none" }, scope: "global", readFile: readFrom(v1), platform: undefined })).rejects.toMatchObject(noBuild)
   await setPackageState(f.store, f.root, v1.manifest.id, "global", false)
   await expect(setPackageState(f.store, f.root, v1.manifest.id, "global", true, "win32-arm64")).rejects.toMatchObject(noBuild)
   await expect(setPackageState(f.store, f.root, v1.manifest.id, "global", true, "win32-x64")).rejects.toMatchObject({ code: "integrity" })

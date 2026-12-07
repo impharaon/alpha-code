@@ -104,7 +104,7 @@ export function installPackage(store: PackagesStore, userDataPath: string, input
   const manifest = decoded.value
   if (input.installMetadata !== undefined && !validPackageInstallMetadata(input.installMetadata))
     return Promise.reject(new PackagesStoreError("integrity", "Invalid package installation metadata"))
-  const platform = input.platform ?? hostTargetPlatform()
+  const platform = "platform" in input ? input.platform : hostTargetPlatform()
   const installedTree = manifest.materialization === "copy" ? installedPackageTree(manifest, platform) : undefined
   if (manifest.materialization === "copy" && !installedTree)
     return Promise.reject(new PackagesStoreError("integrity", "Package has no build for this computer"))

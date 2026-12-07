@@ -1,3 +1,4 @@
+import type { TargetPlatform } from "@codepuppy/kernel"
 import { layoutPaths } from "../user-data-layout"
 import { existsSync, realpathSync } from "node:fs"
 import { openPackagesStore, PackagesStoreError, type PackagesStore } from "./index"
@@ -13,14 +14,15 @@ let degraded: PackagesStoreError | undefined
 let initializationClose: Promise<void> | undefined
 let reload: ((scope: "global" | { project: string }) => void) | undefined
 
-export function initializePackagesStore(userDataPath: string, pluginDataHome: string, log: (line: string) => void) {
+/** `platform` is the host whose build the runtime snapshot names; this computer's when absent. */
+export function initializePackagesStore(userDataPath: string, pluginDataHome: string, log: (line: string) => void, platform?: TargetPlatform) {
   if (current) return current
   degraded = undefined
   let store: PackagesStore | undefined
   try {
     store = openPackagesStore({ userDataPath, pluginDataHome,
       credentialPush: async () => { credentialStoreWritten(); await credentialsPublished() },
-      runtimeSnapshot: db => { projectBuiltinPolicy(db, userDataPath); writeRuntimeSnapshot(db, userDataPath, pluginDataHome) },
+      runtimeSnapshot: db => { projectBuiltinPolicy(db, userDataPath); writeRuntimeSnapshot(db, userDataPath, pluginDataHome, platform) },
       engineProjection: () => { syncExplicitConfig() },
       projectProjection: (db, scopeKey, savedPath) => {
         const projectPath = savedPath ?? db.prepare("SELECT project_path FROM packages WHERE scope_key = ? UNION SELECT project_path FROM project_trust WHERE scope_key = ? LIMIT 1").get(scopeKey, scopeKey)?.project_path

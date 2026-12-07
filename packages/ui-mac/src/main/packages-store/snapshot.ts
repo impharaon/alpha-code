@@ -60,8 +60,8 @@ export function extensionRuntimeSnapshot(db: Reader, userDataPath: string, plugi
   }
 }
 
-export function writeRuntimeSnapshot(db: Reader, userDataPath: string, pluginData: string) {
-  const snapshot = extensionRuntimeSnapshot(db, userDataPath, pluginData)
+export function writeRuntimeSnapshot(db: Reader, userDataPath: string, pluginData: string, platform: TargetPlatform | undefined = hostTargetPlatform()) {
+  const snapshot = extensionRuntimeSnapshot(db, userDataPath, pluginData, platform)
   for (const pkg of snapshot.packages) preparePluginData(pluginData, pkg.packageId)
   const live = new Set<string>()
   for (const pkg of snapshot.packages) for (const item of pkg.entries) if (item.entry.kind === "skill" && item.enabled && !item.tripped) {

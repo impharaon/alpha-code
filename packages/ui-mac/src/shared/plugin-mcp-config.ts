@@ -197,7 +197,7 @@ const WORKSPACE_SLOT = "{workspace}"
 /** KR 5: this host's native executable inside the installed package root, or undefined when the host has no build. */
 function packageExecutable(packageRoot: string, executables: Readonly<Record<string, string>> | undefined) {
   return (name: string) => {
-    const rel = executables?.[name]
+    const rel = executables && Object.hasOwn(executables, name) ? executables[name] : undefined
     return rel === undefined ? undefined : join(packageRoot, ...rel.split("/"))
   }
 }

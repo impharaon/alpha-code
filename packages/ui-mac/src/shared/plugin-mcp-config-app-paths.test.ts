@@ -157,6 +157,8 @@ test("an executable command item renders this host's binary under the package ro
     expect(caught).toBeInstanceOf(PluginMcpBindingError)
     expect(caught).toMatchObject({ code: "dependency-missing", field: "executable:dbtool" })
   }
+  // An executable name is looked up as an own key only: "constructor" against an empty table is missing, not Object.
+  expect(() => packageMcpDefinition("/userData", runtimePackage({ executables: {} }), stdio([[{ executable: "constructor" }]], "constructor"), "constructor", "/project", undefined)).toThrow(PluginMcpBindingError)
   // Without bindings the declaration only shows the placeholder.
   expect(pluginMcpConfig(entry)).toMatchObject({ command: ["${executable:dbtool}", "--transport", "stdio"] })
 })

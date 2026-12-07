@@ -205,6 +205,8 @@ test("a platform package stops before any download on a host without its build, 
   const native = await nativePackageFixture()
   for (const platform of ["win32-arm64", undefined] as const)
     await expect(prepareCatalogPackage({ catalog: native.catalog, packageId: native.manifest.id, installability: { platform }, fetchAsset: native.fetchAsset })).rejects.toThrow("package-platform-unsupported")
+  // An explicit "no platform" is honoured, never replaced by this computer's.
+  await expect(prepareCatalogPackage({ catalog: native.catalog, packageId: native.manifest.id, platform: undefined, fetchAsset: native.fetchAsset })).rejects.toThrow("package-platform-unsupported")
   expect(native.requests).toEqual([])
   const tampered = await nativePackageFixture({ tamperIndex: index => ({ ...index, manifestSha256Hex: "0".repeat(64) }) })
   await expect(prepareCatalogPackage({ catalog: tampered.catalog, packageId: tampered.manifest.id, platform: "darwin-arm64", fetchAsset: tampered.fetchAsset })).rejects.toThrow("Platform payload index is invalid")

@@ -56,7 +56,7 @@ export async function rendererCatalogFixture() {
 
 /**
  * KR 5: a first-party package whose stdio connector is a per-platform native executable (darwin-arm64 and win32-x64 builds),
- * published as alpha-web does (§4.8): one ZIP per platform, a content-addressed platform payload index, and a catalog item
+ * published as the catalog publisher does (§4.8): one ZIP per platform, a content-addressed platform payload index, and a catalog item
  * whose single payload triple points at that index. `tamperIndex` edits the index after the manifest digest is taken.
  */
 export async function nativePackageFixture(options: { binary?: string; tamperIndex?: (index: Record<string, unknown>) => Record<string, unknown> } = {}) {

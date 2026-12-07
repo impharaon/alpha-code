@@ -6,7 +6,6 @@ import { projectScopeIdentity } from "./packages-store/queries"
 import { packageStoreFixture, seedInstalledPackage } from "../../test-component/package-store-fixture"
 import { exactComponentNames, installPackage, setPackageState } from "./packages-store/packages"
 import { nativePackageFixture } from "../../test-fixtures/catalog-v2/fixture"
-import { hostTargetPlatform } from "./platform"
 import { installedExecutables, installedPackageTree, pluginTreeDigest, type CopiedPluginPackage } from "@codepuppy/kernel"
 import { createManagedMcpConvergence, packageAppliesAt } from "./package-mcp-activation"
 
@@ -119,18 +118,15 @@ test("a round applies the definition it read with its acknowledgement; one writt
 })
 
 // §4.9 item 6 (D-19): main's activation round binds a native connector through bindPluginMcp with the snapshot's executable
-// table, so the engine receives the binary's absolute path and no Node parent. The ledger writes the snapshot for this host.
-test.skipIf(hostTargetPlatform() === undefined)("main's activation sends a native connector's binary path to the engine", async () => {
+// table, so the engine receives the binary's absolute path and no Node parent. The ledger and its snapshot are pinned to the
+// darwin-arm64 build, so the round runs on every CI host.
+test("main's activation sends a native connector's binary path to the engine", async () => {
   const base = realpathSync(mkdtempSync(join(tmpdir(), "converge-native-")))
   scratch.push(base)
-  const fixture = packageStoreFixture(base)
-  const platform = hostTargetPlatform()!
-  const native = await nativePackageFixture()
-  const builds = native.manifest.materialization === "copy" ? native.manifest.platformTrees! : {}
-  // Give this host a build whatever it is, so the snapshot the ledger writes for it carries the table.
-  const overlay = builds["darwin-arm64"]!
-  const manifest = { ...native.manifest, platformTrees: { ...builds, [platform]: platform.startsWith("win32-") ? builds["win32-x64"]! : overlay } } as typeof native.manifest
-  const readFile = async (path: string) => path === "README.md" ? native.readme : Object.values(native.binaries).find(binary => binary.path === path)!.content
+  const platform = "darwin-arm64" as const
+  const fixture = packageStoreFixture(base, platform)
+  const { manifest, readme, binaries } = await nativePackageFixture()
+  const readFile = async (path: string) => path === "README.md" ? readme : Object.values(binaries).find(binary => binary.path === path)!.content
   const definitions: unknown[] = []
   const engine = Bun.serve({ port: 0, hostname: "127.0.0.1", async fetch(request) {
     const path = new URL(request.url).pathname

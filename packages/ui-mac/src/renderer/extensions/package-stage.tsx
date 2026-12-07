@@ -1,0 +1,114 @@
+// #1994 §4.3.3(样张 #hub-stage-status):已安装包详情顶部的两行状态 —— 「账户 / 密钥」与「工具连接」。
+// 状态与可点的动作都只读 main 的唯一投影(display.actions);这里不按错误文字自己推导。
+import { For, Show } from "solid-js"
+import { Button, StatusIndicator, type Status } from "../design-system"
+import type { ExtensionDisplayAction, ExtensionStatusProjectionV1 } from "../../shared/extension-status-projection"
+import { EXTENSION_STAGE_COPY, EXTENSION_STATE_COPY } from "./package-copy"
+
+export type StageAction = Exclude<ExtensionDisplayAction, "install" | "details" | "get_api_key">
+export type StageRow = {
+  key: "account" | "key" | "tools"
+  label: string
+  value: string
+  status: Status
+  actions: readonly { action: StageAction; label: string }[]
+}
+/** 包需要哪一种凭据(由包账本的授权条目决定):api_key = 填密钥,oauth = 浏览器授权。 */
+export type StageCredential = "api_key" | "oauth" | undefined
+
+const ROW1_ACTIONS: readonly StageAction[] = ["authorize", "reauthorize", "configure", "reset_auth", "copy_diagnostic"]
+const ROW2_ACTIONS: readonly StageAction[] = ["reconnect", "retry"]
+
+function actionLabel(action: StageAction, status: ExtensionStatusProjectionV1): string {
+  switch (action) {
+    case "authorize":
+      return EXTENSION_STAGE_COPY.authorize
+    case "reauthorize":
+      return EXTENSION_STAGE_COPY.switchAccount
+    case "configure":
+      return EXTENSION_STAGE_COPY.fillKey
+    case "reset_auth":
+      return EXTENSION_STAGE_COPY.resetAuth
+    case "copy_diagnostic":
+      return EXTENSION_STAGE_COPY.copyDiagnostic
+    case "retry":
+      return EXTENSION_STAGE_COPY.retry
+    case "reconnect":
+      return status.display.state === "enabled" ? EXTENSION_STAGE_COPY.testConnection : EXTENSION_STAGE_COPY.reconnect
+  }
+}
+
+/** 投影 ⇒ 两行状态。没有账户、也没有要连的工具(纯技能 / 指令包)时返回空数组 —— 不画这一段。 */
+export function stageStatusRows(status: ExtensionStatusProjectionV1, credential: StageCredential): StageRow[] {
+  const { auth, connection } = status.readiness
+  const actions = (allowed: readonly StageAction[]) =>
+    status.display.actions.filter((action): action is StageAction => (allowed as readonly string[]).includes(action)).map((action) => ({ action, label: actionLabel(action, status) }))
+  const rows: StageRow[] = []
+  if (auth.kind === "needs_api_key") rows.push({ key: "key", label: EXTENSION_STAGE_COPY.key, value: EXTENSION_STAGE_COPY.keyMissing, status: "warning", actions: actions(ROW1_ACTIONS) })
+  else if (auth.kind === "authenticated")
+    rows.push({ key: "account", label: EXTENSION_STAGE_COPY.account, value: auth.accountLabel ? `${EXTENSION_STAGE_COPY.authorized} · ${auth.accountLabel}` : EXTENSION_STAGE_COPY.authorized, status: "success", actions: actions(ROW1_ACTIONS) })
+  else if (auth.kind === "needs_auth") rows.push({ key: "account", label: EXTENSION_STAGE_COPY.account, value: EXTENSION_STAGE_COPY.unauthorized, status: "warning", actions: actions(ROW1_ACTIONS) })
+  else if (auth.kind === "auth_expired") rows.push({ key: "account", label: EXTENSION_STAGE_COPY.account, value: EXTENSION_STAGE_COPY.expired, status: "warning", actions: actions(ROW1_ACTIONS) })
+  else if (auth.kind === "client_config_error") rows.push({ key: "account", label: EXTENSION_STAGE_COPY.account, value: EXTENSION_STATE_COPY.error, status: "error", actions: actions(ROW1_ACTIONS) })
+  else if (credential === "api_key") rows.push({ key: "key", label: EXTENSION_STAGE_COPY.key, value: EXTENSION_STAGE_COPY.keySaved, status: "success", actions: actions(ROW1_ACTIONS) })
+
+  const tools = (value: string, tone: Status): StageRow => ({ key: "tools", label: EXTENSION_STAGE_COPY.tools, value, status: tone, actions: actions(ROW2_ACTIONS) })
+  if (connection.kind === "connected") rows.push(tools(EXTENSION_STAGE_COPY.connected(connection.toolCount), "success"))
+  else if (connection.kind === "connecting") rows.push(tools(EXTENSION_STAGE_COPY.connecting, "idle"))
+  else if (connection.kind === "disconnected") rows.push(tools(EXTENSION_STAGE_COPY.notConnected, auth.kind === "authenticated" ? "warning" : "error"))
+  else if (connection.kind === "tripped") rows.push(tools(EXTENSION_STAGE_COPY.isolated, "error"))
+  else if (auth.kind === "needs_api_key") rows.push(tools(EXTENSION_STAGE_COPY.afterKey, "idle"))
+  else if (auth.kind === "needs_auth" || auth.kind === "auth_expired") rows.push(tools(EXTENSION_STAGE_COPY.afterAuth, "idle"))
+  return rows
+}
+
+/** 安装刚结束时该接着打开哪个对话框(与 main 的 `InstallResult.nextAction` 同一组事实:先缺密钥,后缺授权)。 */
+export function stageNextAction(status: ExtensionStatusProjectionV1 | undefined): "none" | "prompt_api_key" | "prompt_oauth" {
+  if (!status) return "none"
+  if (status.components.some((component) => component.auth.kind === "needs_api_key")) return "prompt_api_key"
+  if (status.components.some((component) => component.auth.kind === "needs_auth" || component.auth.kind === "auth_expired")) return "prompt_oauth"
+  return "none"
+}
+
+export function PackageStageStatus(props: {
+  status: ExtensionStatusProjectionV1
+  credential: StageCredential
+  busy?: StageAction
+  onAction: (action: StageAction) => void
+}) {
+  const rows = () => stageStatusRows(props.status, props.credential)
+  return (
+    <Show when={rows().length > 0}>
+      <section class="codepuppy-ext-kv-sec" data-stage-status={props.status.packageId} data-stage-state={props.status.display.state}>
+        <For each={rows()}>
+          {(row) => (
+            <div class="codepuppy-ext-kv-row" data-stage-row={row.key}>
+              <span class="k">{row.label}</span>
+              <span class="v">
+                <StatusIndicator status={row.status} label={row.value} />
+              </span>
+              <Show when={row.actions.length > 0}>
+                <span class="act">
+                  <For each={row.actions}>
+                    {(item) => (
+                      <Button
+                        size="sm"
+                        variant={item.action === "authorize" || item.action === "configure" ? "primary" : "secondary"}
+                        loading={props.busy === item.action}
+                        disabled={props.busy !== undefined && props.busy !== item.action}
+                        data-stage-action={item.action}
+                        onClick={() => props.onAction(item.action)}
+                      >
+                        {item.label}
+                      </Button>
+                    )}
+                  </For>
+                </span>
+              </Show>
+            </div>
+          )}
+        </For>
+      </section>
+    </Show>
+  )
+}

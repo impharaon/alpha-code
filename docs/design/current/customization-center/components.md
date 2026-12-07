@@ -6,7 +6,7 @@ kind: design
 status: active
 owners:
   - alpha-code product and design maintainers
-last_reviewed: 2026-12-01
+last_reviewed: 2026-12-07
 review_after: 2027-01-16
 ---
 
@@ -57,6 +57,9 @@ review_after: 2027-01-16
 | JS/TS 插件安装风险确认、列表标记与异常停用恢复通知 | [#runtime-install-risk](design.html#runtime-install-risk) · [#runtime-list-states](design.html#runtime-list-states) · [#quarantine-banner](design.html#quarantine-banner) | [2026-11-30 增量稿](../../2026-11-30-js-runtime-plugin-ux/frame.html) | 2026-11-30 | ac#W2-S17 | 2026-12-01 | [风险框、列表与通知](../../../../packages/ui-mac/src/renderer/extensions/runtime-plugins.tsx) · [定制中心](../../../../packages/ui-mac/src/renderer/extensions/extension-hub.tsx) · [会话工作区](../../../../packages/ui-mac/src/renderer/codepuppy-ui/session-workspace/codepuppy-session-workspace.tsx) | 已落地 |
 | 远端技能同意条 | `#mcp-skill-consent` | `conversation-timeline/frames/mcp-2026-extensions.html#mcp-skill-consent`(alpha-work `docs/specs/mcp-2026-extensions/assets/ux-frame.html`) | 2026-12-02 | ac#1886 | — | `codepuppy-ui/mcp/mcp-skill-consent-bar.tsx` · 连接器行挂载 `codepuppy-ui/mcp/mcp-skill-consents.tsx` · 主进程 `main/mcp-skill-consent-host.ts` · 模型 `shared/mcp-extension-views.ts` (`skillConsentBarView`) | **已实现** |
 | 远端技能更新条 | `#mcp-skill-consent-updated` | `conversation-timeline/frames/mcp-2026-extensions.html#mcp-skill-consent-updated`(alpha-work `docs/specs/mcp-2026-extensions/assets/ux-frame.html`) | 2026-12-02 | ac#1886 | — | `codepuppy-ui/mcp/mcp-skill-consent-bar.tsx`(`update` 分支) · 连接器行挂载 `codepuppy-ui/mcp/mcp-skill-consents.tsx` | **已实现** |
+| 安装与授权四步(安装 → 填密钥 / 去授权 → 等浏览器 → 结果;装完缺什么就直接打开对应的框;取消立即停转并落到「待配置」/「待授权」;密钥被拒留在框里保留输入;授权失败说原因并给「复制诊断码」「重置授权配置并重试」);子锚 `#hub-stage-install` `#hub-stage-api-key` `#hub-stage-oauth` | `#hub-install-and-auth-flow` | [`2026-12-07-1994-ux-convergence/`](../../2026-12-07-1994-ux-convergence/frames.html#hub-install-and-auth-flow) | 2026-12-07 | ac#1994 | 2026-12-07 实现(#1994 Slice 2 分支提交,待合并) | `packages/ui-mac/src/renderer/extensions/package-account-dialog.tsx`(`PackageApiKeyDialog` / `PackageOAuthDialog`)、`extension-detail.tsx`(`InstalledPackageDetail` 的 `stagePrompt`)、`extension-hub.tsx`(装完读投影 `stageNextAction`)、`use-extensions.ts`(`authorizeMcp`);文案 `package-copy.ts`(`EXTENSION_STAGE_COPY`) | 已实现 · 待合并 |
+| 管理页两行状态(账户 / 密钥 × 工具连接;按钮只取投影的 `display.actions`:去授权 / 切换账户 / 填写密钥 / 重连 / 测试连接 / 重置授权 / 重试);后台问题入口同一份投影,已启用即消失 | `#hub-stage-status` | [`2026-12-07-1994-ux-convergence/`](../../2026-12-07-1994-ux-convergence/frames.html#hub-stage-status) | 2026-12-07 | ac#1994 | 2026-12-07 实现(#1994 Slice 2 分支提交,待合并) | `packages/ui-mac/src/renderer/extensions/package-stage.tsx`(`stageStatusRows` / `PackageStageStatus`)、`extension-detail.tsx`;问题入口 `codepuppy-ui/background-problem-watcher.tsx`(`extensionProblemOf`);运行代码插件行与隔离横幅 `runtime-plugins.tsx`(`runtimePluginState`) | 已实现 · 待合并 |
+| 从本机其他工具导入(「添加 ▾」里的显式入口;抽屉:全部 / Claude Code / Codex 分段、三态全选、已安装行不可选、组件数等宽数字、底部「已选 N 项 · M 个组件」、0 项时主按钮不可点;打开时一项都不勾,启动不弹) | `#hub-import` | [`2026-12-07-1994-ux-convergence/`](../../2026-12-07-1994-ux-convergence/frames.html#hub-import) | 2026-12-07 | ac#1994 | 2026-12-07 实现(#1994 Slice 2 分支提交,待合并) | `packages/ui-mac/src/renderer/extensions/external-import-sheet.tsx`(`ExternalImportSheet`,沿 `Sheet` / `SegmentedControl` / `DataTable` / `Checkbox`)、`extension-hub.tsx`(`addItems` 的 `external`);数据 `main/ecosystem-import.ts` | 已实现 · 待合并 |
 
 ## 登记时记下的两处现状 —— 已随本次实现闭合
 

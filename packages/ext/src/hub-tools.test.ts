@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import type { HubRequestRecord, HubView, HubViewRow } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
 import type { HubBridge } from "./hub-bridge"
-import { createHubTools, HUB_UNAVAILABLE } from "./hub-tools"
+import { createHubTools, HUB_NOT_INSTALLED, HUB_UNAVAILABLE, hubInstallAsk, resolveHubInstallAsk } from "./hub-tools"
 import { createUnattendedState } from "./policy/unattended"
 const row = (patch: Partial<HubViewRow>): HubViewRow => ({
   id: "mcp:github",
@@ -26,6 +26,13 @@ function bridgeWith(script: { views: HubView[]; record?: HubRequestRecord | null
     search: async () => ({ ok: true, result: { searchId: "search_main", query: "", sources: [], candidates: [] } }),
     install: async () => ({ ok: true, accepted: true }),
     installSubject: () => undefined,
+    resolveInstallSubject: async () => undefined,
+    // main 的投影替身:当前视图里已安装的行,各一条「已启用」。
+    status: async () => ({
+      ok: true,
+      items: script.views[0]!.rows.filter((r) => r.installed).map((r) => ({ packageId: r.id, scopeKey: "", name: r.displayName, state: "enabled", actions: ["details"], operation: "idle", observation: "current" })),
+    }),
+    diagnostics: async () => ({ ok: true, report: { version: "0.3.3", channel: "prod", os: "darwin 25.3.0 arm64", extensions: [], diagnostics: [] } }),
     view: async (input) => {
       calls.view.push(input)
       const next = script.views.length > 1 ? script.views.shift()! : script.views[0]!
@@ -72,6 +79,7 @@ const view = (rows: HubViewRow[]): HubView => ({ directory: "/work/a", rows, war
 test("A3 tool contract is IDs only with source search, no secrets or routes", () => {
   const list = createHubTools(bridgeWith({ views: [view([])] }).bridge, contextWith(async () => {}).context, async () => {})
   expect(list.map((tool) => tool.name).sort()).toEqual([
+    "codepuppy_diagnostics",
     "codepuppy_hub_create",
     "codepuppy_hub_install",
     "codepuppy_hub_search",
@@ -83,7 +91,8 @@ test("A3 tool contract is IDs only with source search, no secrets or routes", ()
   expect(fields("codepuppy_hub_search")).toEqual(["query"])
   expect(fields("codepuppy_hub_install")).toEqual(["id", "scope"])
   expect(fields("codepuppy_hub_create")).toEqual(["searchId", "name", "description", "files", "scope"])
-  expect(fields("codepuppy_hub_status")).toEqual(["id"])
+  expect(fields("codepuppy_hub_status")).toEqual(["id", "kind"])
+  expect(fields("codepuppy_diagnostics")).toEqual([])
   for (const tool of list)
     for (const key of fields(tool.name)) expect(key).not.toMatch(/secret|token|password|url|path|route|grant/i)
 })
@@ -159,10 +168,11 @@ test("A3 status keeps cloud price, skill agent restrictions and unknown state ho
   }).bridge
   const output = await tools(bridge, context.context).codepuppy_hub_status!.execute({ id: "cloud:test" }, context.ctx)
   expect(contentOf(output)).toContain("本目录尚未提供价格说明")
-  expect(contentOf(output)).toContain("per-session deny")
+  // agentNote 只认技能行上 main 的两句固定文案;别的文本不转述。
+  expect(contentOf(output)).not.toContain("per-session deny")
   expect(
     contentOf(await tools(bridge, context.context).codepuppy_hub_status!.execute({ id: "absent" }, context.ctx)),
-  ).toBe("unknown entry")
+  ).toBe(HUB_NOT_INSTALLED)
 })
 test("A3 CLI host has no imaginary install route", async () => {
   const context = contextWith(async () => {})
@@ -263,7 +273,7 @@ test("I-10 the install records the package name before its one approval ask; a d
   const h = bridgeWith({ views: [view([])] })
   const installs: unknown[] = []
   h.bridge.install = async (input) => { installs.push(input); return { ok: true, accepted: true } }
-  h.bridge.installSubject = (id) => (id === "cand_ctx7" ? { name: "Context7", source: "claude-marketplace" } : undefined)
+  h.bridge.resolveInstallSubject = async (id) => (id === "cand_ctx7" ? { subject: { name: "Context7", source: "claude-marketplace" }, referenceDigest: "sha256:" + "0".repeat(64) } : undefined)
   const context = contextWith(async () => {})
   const events: unknown[] = []
   const ctx = { ...(context.ctx as object), id: "call_ctx7", progress: async (update: unknown) => void events.push(["progress", update]) } as never
@@ -323,21 +333,24 @@ test.each([
   if (c.items) expect(reads).toEqual([outcome.packageId])
 })
 
+// #1994 R1 #11:状态只读投影的白名单字段;旧视图行的原因细节(可能是路径 / 原始错误)不进回答。
 test.each([
-  ["cloud-connection", "cloud MCP needs_auth", "cloud connection"],
-  ["cloud-tools", "dispatch missing", "cloud tool list"],
-  ["cloud-policy", "dispatch is ask by tool policy", "cloud tool policy"],
-] as const)("R13 C1 status retains %s stage and detail", async (code, detail, stage) => {
+  ["not-loaded", "/Users/me/.codepuppy/state/packages/abc/server.js missing"],
+  ["cloud-connection", "token=sk_live_SECRET at https://api.example/v1"],
+  ["reload-failed", "EACCES: /Users/me/private"],
+] as const)("status for %s carries the projection, never the legacy reason detail", async (code, detail) => {
   const context = contextWith(async () => {})
-  const bridge = bridgeWith({ views: [view([row({ stateReason: { code, detail } })])] }).bridge
-  const output = await tools(bridge, context.context).codepuppy_hub_status!.execute({ id: "mcp:github" }, context.ctx)
-  expect(JSON.parse(contentOf(output)).reason).toBe(stage + ": " + detail)
+  const h = bridgeWith({ views: [view([row({ installed: true, enabled: true, state: "installed", stateReason: { code, detail } })])] })
+  h.bridge.status = async () => ({ ok: true, items: [{ packageId: "mcp:github", scopeKey: "", name: "GitHub", state: "error", actions: ["reconnect", "details"], operation: "idle", observation: "current" }] })
+  const output = contentOf(await tools(h.bridge, context.context).codepuppy_hub_status!.execute({ id: "mcp:github" }, context.ctx))
+  expect(JSON.parse(output)).toEqual({ id: "mcp:github", scope: "global", name: "GitHub", type: "mcp", status: "error", next: ["reconnect", "details"] })
+  expect(output).not.toContain(detail)
 })
 
 test("R13 C1 status price notes are verbatim and main warnings stay private", async () => {
   const context = contextWith(async () => {})
   for (const priceNote of [undefined, "预留 US$1.00,按实际用量结算;失败时已产生的费用仍会结算"]) {
-    const bridge = bridgeWith({ views: [{ ...view([row({ kind: "cloud", ...(priceNote ? { priceNote } : {}) })]), warnings: ["PRIVATE_PATH_LEDGER_WARNING"] }] }).bridge
+    const bridge = bridgeWith({ views: [{ ...view([row({ kind: "cloud", installed: true, enabled: true, state: "available", ...(priceNote ? { priceNote } : {}) })]), warnings: ["PRIVATE_PATH_LEDGER_WARNING"] }] }).bridge
     const output = contentOf(await tools(bridge, context.context).codepuppy_hub_status!.execute({ id: "mcp:github" }, context.ctx))
     const parsed = JSON.parse(output.split("\n")[0]!)
     expect(parsed.priceNote).toBe(priceNote)
@@ -362,4 +375,37 @@ test("R14 B11 chat search bounds each source while retaining full main results a
   expect(shown.candidates.filter(candidate=>candidate.source===status.source)).toEqual(answer.candidates.filter(candidate=>candidate.source===status.source).slice(0,25))
  expect(answer.candidates.filter(candidate=>candidate.source==="claude-marketplace").length).toBeGreaterThan(25)
  expect(output.metadata).toEqual({searchId:answer.searchId})
+})
+
+// #1994 AC-01 / R-4:没搜过的 package:* 不再报「unknown entry」;主题由 main 核实,核实不了只是不写名(卡片显示「来源待核实」)。
+test("#1994 an unsearched catalog id asks once without throwing; main names it when it can", async () => {
+  const call = { tool: "codepuppy_hub_install", input: { id: "package:github" } }
+  expect(hubInstallAsk(call, true, () => undefined)).toEqual({})
+  expect(await resolveHubInstallAsk(call, true, async (id) => (id === "package:github" ? { subject: { name: "GitHub", source: "catalog" }, referenceDigest: "sha256:" + "1".repeat(64) } : undefined))).toEqual({ subject: { name: "GitHub", source: "catalog" } })
+  expect(await resolveHubInstallAsk(call, true, async () => undefined)).toEqual({})
+  expect(await resolveHubInstallAsk({ tool: "other", input: {} }, true, async () => undefined)).toBeUndefined()
+  const h = bridgeWith({ views: [view([])] })
+  const events: unknown[] = []
+  const context = contextWith(async () => {})
+  const ctx = { ...(context.ctx as object), progress: async (update: unknown) => void events.push(update) } as never
+  await tools(h.bridge, context.context, async () => { throw Error("declined") }).codepuppy_hub_install!.execute({ id: "package:github" }, ctx).catch(() => undefined)
+  expect(events[0]).toEqual({ stage: "awaiting-approval" })
+})
+
+test("#1994 hub_status without an id lists installed packages with the projection's state; diagnostics returns only closed fields", async () => {
+  const h = bridgeWith({ views: [view([row({ id: "package:github", installed: true, enabled: true, state: "available" }), row({ id: "package:other" })])] })
+  h.bridge.status = async () => ({ ok: true, items: [{ packageId: "package:github", scopeKey: "", state: "needs_auth", actions: ["authorize"], operation: "idle", observation: "current" }] })
+  const extension = { v: 1 as const, packageId: "package:github", scopeKey: "", revision: 1, observedAt: 0, installed: true, enabled: true, operation: { kind: "idle" as const }, readiness: { auth: { kind: "needs_auth" as const }, connection: { kind: "not_applicable" as const }, loaded: "unknown" as const }, components: [], observation: "current" as const, display: { state: "needs_auth" as const, actions: ["authorize" as const] } }
+  h.bridge.diagnostics = async () => ({ ok: true, report: { version: "0.3.3", channel: "prod", os: "darwin 25.3.0 arm64", shell: "zsh", extensions: [extension], diagnostics: [{ at: 0, event: "secret-mask.failed", phase: "spool", errorCode: "EIO", sourceKind: "shell", outcome: "hidden" }] } })
+  const context = contextWith(async () => {})
+  const list = tools(h.bridge, context.context)
+  const status = contentOf(await list.codepuppy_hub_status!.execute({}, context.ctx))
+  expect(status.split("\n")).toHaveLength(1)
+  expect(JSON.parse(status)).toMatchObject({ id: "package:github", status: "needs_auth", next: ["authorize"] })
+  // §4.1.3:与 IPC 同一份报告,整份交回。
+  const diagnostics = contentOf(await list.codepuppy_diagnostics!.execute({}, context.ctx))
+  expect(JSON.parse(diagnostics)).toEqual({ version: "0.3.3", channel: "prod", os: "darwin 25.3.0 arm64", shell: "zsh", extensions: [extension], diagnostics: [{ at: "1970-01-01T00:00:00.000Z", event: "secret-mask.failed", phase: "spool", errorCode: "EIO", sourceKind: "shell", outcome: "hidden" }] })
+  // 没有遮盖失败记录也照样给版本 / 渠道 / 系统 / 扩展状态。
+  h.bridge.diagnostics = async () => ({ ok: true, report: { version: "0.3.3", channel: "prod", os: "darwin", extensions: [], diagnostics: [] } })
+  expect(JSON.parse(contentOf(await list.codepuppy_diagnostics!.execute({}, context.ctx)))).toEqual({ version: "0.3.3", channel: "prod", os: "darwin", extensions: [], diagnostics: [] })
 })

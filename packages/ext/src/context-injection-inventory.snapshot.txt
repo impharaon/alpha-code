@@ -67,6 +67,7 @@ tool.cloud_web_search.args.max_results                    text      tool-arg-des
 tool.cloud_web_search.args.query                          text      tool-arg-description      12    1024    1%
 tool.cloud_web_search.description                         text      tool-description         226    1024   22%
 tool.codepuppy_access.description                         text      tool-description         272    1024   27%
+tool.codepuppy_diagnostics.description                    text      tool-description         171    1024   17%
 tool.codepuppy_document.description                       text      tool-description         900    1024   88%
 tool.codepuppy_echo.args.shout                            text      tool-arg-description      25    1024    2%
 tool.codepuppy_echo.args.text                             text      tool-arg-description      21    1024    2%
@@ -82,8 +83,9 @@ tool.codepuppy_hub_install.args.scope                     text      tool-arg-des
 tool.codepuppy_hub_install.description                    text      tool-description         390    1024   38%
 tool.codepuppy_hub_search.args.query                      text      tool-arg-description      34    1024    3%
 tool.codepuppy_hub_search.description                     text      tool-description         277    1024   27%
-tool.codepuppy_hub_status.args.id                         text      tool-arg-description      24    1024    2%
-tool.codepuppy_hub_status.description                     text      tool-description         120    1024   12%
+tool.codepuppy_hub_status.args.id                         text      tool-arg-description      62    1024    6%
+tool.codepuppy_hub_status.args.kind                       text      tool-arg-description      65    1024    6%
+tool.codepuppy_hub_status.description                     text      tool-description         295    1024   29%
 tool.codepuppy_ping.args.note                             text      tool-arg-description      39    1024    4%
 tool.codepuppy_ping.description                           text      tool-description         108    1024   11%
 tool.codepuppy_reload.args.reason                         text      tool-arg-description      43    1024    4%
@@ -152,7 +154,7 @@ rebrand.identity-meta                                     rebrand   system      
 rebrand.identity-trinity                                  rebrand   system                    97     512   19%
 rebrand.tool-use-meta                                     rebrand   system                    33     512    6%
 rebrand.worktree-hint                                     rebrand   system                   245     512   48%
-fragments: 152; injected bytes: 37523; declared limits total: 216064
+fragments: 154; injected bytes: 37972; declared limits total: 218112
 references (paths / verbs / definitions supplied by others — carry no Code Puppy text, not counted):
   ref.mcp                /mcp               MCP server 定义(type / url / oauth / headers):项目 MCP 经 ext 的 mcp.transform 补缺;ui-mac 主进程直写配置(codepuppy-config-injection.ts / mcp-default-deny.ts / ext-disabled-injection.ts);工具表是远端 server 的字。#1897:桌面不再注入云 MCP
   ref.schema             /$schema           ui-mac 无继承 config 时种下的 JSON Schema URL(codepuppy-config-injection.ts:91)

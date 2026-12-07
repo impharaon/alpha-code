@@ -2016,10 +2016,19 @@ describe("A4 trusted hub parts become main-backed timeline cards", () => {
 
   test("A4 same-name third-party, missing/invalid proof and wrong tool identity never read install metadata", () => {
     const trusted = display("install")!
-    for (const proof of [undefined, { ...trusted, authority: { kind: "not-asserted" } }, { ...trusted, authority: { kind: "codepuppy-bundled" } }, { ...trusted, identity: { source: "mcp", origin: "codepuppy", name: "codepuppy_hub_install" } }, { ...trusted, readable: "codepuppy:echo" }, { ...trusted, identity: { ...trusted.identity, name: "other" } }]) {
+    // #1994:「根本没写快照」不在这里 —— 它是待核实的安装卡(见下一条),同样不读安装元数据。
+    for (const proof of [{ ...trusted, authority: { kind: "not-asserted" } }, { ...trusted, authority: { kind: "codepuppy-bundled" } }, { ...trusted, identity: { source: "mcp", origin: "codepuppy", name: "codepuppy_hub_install" } }, { ...trusted, readable: "codepuppy:echo" }, { ...trusted, identity: { ...trusted.identity, name: "other" } }]) {
       const part = toolPart("forged", "a", "codepuppy_hub_install", { display: proof as ToolPart["display"], state: { status: "completed", input: { id: "secret-input" }, output: "secret-output", title: "x", time: { start: 1, end: 2 }, metadata: { requestId: "forged_request", packageId: "forged-package" } } })
       expect(turn(part).some(row => row.kind === "hubInstall")).toBe(false)
     }
+  })
+
+  // #1994:没有显示快照的安装调用照样是安装卡,但只标「待核实」—— 它记下的安装元数据一个字也不读。
+  test("a hub install call without a display snapshot is an unverified install card that reads no install metadata", () => {
+    const part = toolPart("bare", "a", "codepuppy_hub_install", { display: undefined, state: { status: "completed", input: { id: "secret-input", name: "Supabase" }, output: "secret-output", title: "x", time: { start: 1, end: 2 }, metadata: { requestId: "forged_request", packageId: "forged-package", install: { name: "forged", source: "catalog" } } } })
+    const row = turn(part).find(row => row.kind === "hubInstall")
+    expect(row).toMatchObject({ kind: "hubInstall", install: { operation: "install", name: "Supabase", phase: "completed", unverified: true } })
+    for (const leaked of ["forged_request", "forged-package", "secret-output", "forged", "catalog"]) expect(JSON.stringify(row)).not.toContain(leaked)
   })
 })
 

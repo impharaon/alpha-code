@@ -38,6 +38,12 @@ const MARKETPLACES = [
 ] as const
 /** The official marketplace of each ecosystem, where an entry that points at its own repository is listed. */
 export const MARKETPLACE_REPOSITORIES = { claude: MARKETPLACES[0].repository, codex: MARKETPLACES[1].repository } as const
+/** #1994:确定性市场坐标 `marketplace:<claude|codex>:<owner>/<repository>#<plugin>`(GitHub 仓库名与插件名的字符集)。 */
+const MARKETPLACE_COORDINATE = /^marketplace:(claude|codex):([A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100})#([A-Za-z0-9_.@-][A-Za-z0-9_.@ -]{0,199})$/
+export function parseMarketplaceCoordinate(id: string): { ecosystem: "claude" | "codex"; repository: string; plugin: string } | undefined {
+  const match = MARKETPLACE_COORDINATE.exec(id)
+  return match ? { ecosystem: match[1] as "claude" | "codex", repository: match[2]!, plugin: match[3]! } : undefined
+}
 const MCP_REGISTRY = "https://registry.modelcontextprotocol.io/v0.1/servers"
 // DESIGN-domestic-cloud-connectivity §4.7:市场清单经香港转发入口的那一次最多等这么久,之后改取原地址。
 const MARKETPLACE_RELAY_TIMEOUT_MS = 10_000
@@ -151,6 +157,29 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
       signal?.throwIfAborted()
     } finally { clearTimeout(timer) }
     return request(url, signal)
+  }
+  /** 一个市场条目发一个候选(同一条目复用同一个 id);搜索与 #1994 确定性市场坐标共用。 */
+  const marketplaceCandidate = (market: typeof MARKETPLACES[number], entry: MarketplaceEntry): CandidateV1 | undefined => {
+    if (entry.source.kind === "unsupported" || (entry.source.kind === "git" && !githubRepository(entry.source.url))) return
+    const identity = market.source + JSON.stringify(entry)
+    const known = candidates.get(identity)
+    if (known && known.kind !== "captured") return known.candidate
+    const repository = entry.source.kind === "git" ? githubRepository(entry.source.url)! : market.repository
+    const candidate: CandidateV1 = {
+      id: "cand_" + randomUUID(), source: market.source, name: entry.name, displayName: entry.name, description: entry.description, kind: "plugin",
+      upstream: { repository, ...(entry.source.kind === "path" ? { path: entry.source.path } : entry.source.kind === "git" ? { ...(entry.source.path === undefined ? {} : { path: entry.source.path }), ...(entry.source.commit ? { commit: entry.source.commit } : {}) } : entry.source.kind === "npm" ? { npm: entry.source.package, ...(entry.source.version ? { version: entry.source.version } : {}) } : {}) },
+    }
+    candidates.set(identity, { kind: "marketplace", entry, candidate, market })
+    return candidate
+  }
+  /** #1994:`marketplace:<claude|codex>:<owner>/<repository>#<plugin>` ⇒ 官方市场里的那个条目;只认两个官方市场,其他一律不认。 */
+  const resolveMarketplaceCoordinate = async (id: string): Promise<CandidateV1 | undefined> => {
+    const coordinate = parseMarketplaceCoordinate(id)
+    if (!coordinate) return
+    const market = MARKETPLACES.find(item => item.ecosystem === coordinate.ecosystem && item.repository === "https://github.com/" + coordinate.repository)
+    if (!market) return
+    const entry = (await loadIndex(market)).entries.find(item => item.name === coordinate.plugin)
+    return entry ? marketplaceCandidate(market, entry) : undefined
   }
   const loadIndex = (market: typeof MARKETPLACES[number], signal?: AbortSignal) => {
     const known = indexes.get(market.source)
@@ -469,6 +498,28 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
     async resolveInstallSource(id: string): Promise<{ kind: "catalog"; catalogId: string } | { kind: "candidate"; candidateId: string } | undefined> {
       if ([...candidates.values()].some((entry) => entry.candidate.id === id)) return { kind: "candidate", candidateId: id }
       if (catalogRows.has(id) || (await deps.catalog()).some((row) => row.id === id)) return { kind: "catalog", catalogId: id }
+      const market = await resolveMarketplaceCoordinate(id).catch(() => undefined)
+      if (market) return { kind: "candidate", candidateId: market.id }
+    },
+    /**
+     * #1994 AC-01:main 核实的安装主题 —— 名字与来源来自已验 catalog、本 sidecar 发过的候选或官方市场坐标,
+     * 不依赖搜索缓存。referenceDigest 绑定「这个 ID 解析到的那份主题」,审批卡与安装请求据此对得上。
+     */
+    async installSubjectFor(id: string): Promise<{ ok: true; subject: { name: string; source: PluginSourceIdV1 }; referenceDigest: string } | { ok: false; code: "unknown_entry" | "unavailable" }> {
+      const digest = (subject: { name: string; source: PluginSourceIdV1 }) => "sha256:" + createHash("sha256").update(JSON.stringify([id, subject.source, subject.name])).digest("hex")
+      const issued = [...candidates.values()].find(entry => entry.candidate.id === id)
+      if (issued && issued.kind !== "captured") { const subject = { name: issued.candidate.displayName, source: issued.candidate.source }; return { ok: true, subject, referenceDigest: digest(subject) } }
+      let catalog: readonly { id: string; displayName: string }[]
+      try { catalog = catalogRows.has(id) ? [catalogRows.get(id)!] : await deps.catalog() } catch { return { ok: false, code: "unavailable" } }
+      const row = catalog.find(item => item.id === id)
+      if (row) { const subject = { name: row.displayName, source: "catalog" as const }; return { ok: true, subject, referenceDigest: digest(subject) } }
+      if (!parseMarketplaceCoordinate(id)) return { ok: false, code: "unknown_entry" }
+      try {
+        const market = await resolveMarketplaceCoordinate(id)
+        if (!market) return { ok: false, code: "unknown_entry" }
+        const subject = { name: market.displayName, source: market.source }
+        return { ok: true, subject, referenceDigest: digest(subject) }
+      } catch { return { ok: false, code: "unavailable" } }
     },
     captureFolder,
     /**
@@ -588,17 +639,8 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
               }
               const matches = result.value.entries.filter((entry) => relevance(entry.name, entry.name, entry.description, query) > 0)
               const available = matches.flatMap((entry): CandidateV1[] => {
-                if (entry.source.kind === "unsupported" || (entry.source.kind === "git" && !githubRepository(entry.source.url))) return []
-                const identity = market.source + JSON.stringify(entry)
-                const known = candidates.get(identity)
-                if (known && known.kind !== "captured") return [known.candidate]
-                const repository = entry.source.kind === "git" ? githubRepository(entry.source.url)! : market.repository
-                const candidate: CandidateV1 = {
-                  id: "cand_" + randomUUID(), source: market.source, name: entry.name, displayName: entry.name, description: entry.description, kind: "plugin",
-                  upstream: { repository, ...(entry.source.kind === "path" ? { path: entry.source.path } : entry.source.kind === "git" ? { ...(entry.source.path === undefined ? {} : { path: entry.source.path }), ...(entry.source.commit ? { commit: entry.source.commit } : {}) } : entry.source.kind === "npm" ? { npm: entry.source.package, ...(entry.source.version ? { version: entry.source.version } : {}) } : {}) },
-                }
-                candidates.set(identity, { kind: "marketplace", entry, candidate, market })
-                return [candidate]
+                const candidate = marketplaceCandidate(market, entry)
+                return candidate ? [candidate] : []
               })
               return { status: { source: market.source, status: "ok", matched: available.length, skipped: matches.length - available.length }, candidates: rank(available, query) }
 

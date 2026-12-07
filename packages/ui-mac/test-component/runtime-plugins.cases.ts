@@ -4,6 +4,7 @@ import presetTypescript from "@babel/preset-typescript"
 import presetSolid from "babel-preset-solid"
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import { HOST_CODE_DISCLOSURE, type HostCodePreviewRequest, type HostCodeRuntimeView } from "../src/shared/host-code"
+import { hostCodeReadiness, projectExtensionDisplay, type ExtensionStatusProjectionV1, type PackageOperation } from "../src/shared/extension-status-projection"
 
 GlobalRegistrator.register()
 const solid = await import("solid-js/dist/solid.js")
@@ -25,7 +26,7 @@ Bun.plugin({
     })
   },
 })
-const { HostCodeConsentDialog, RuntimePluginRow, RuntimeQuarantineBanner, requestHostCodeConsent, useRuntimePlugins } =
+const { HostCodeConsentDialog, RuntimePluginRow, RuntimeQuarantineBanner, requestHostCodeConsent, runtimePluginState, useRuntimePlugins } =
   await import("../src/renderer/extensions/runtime-plugins")
 const { extHubOpen, setExtHubOpen, hubSection } = await import("../src/renderer/extensions/ext-hub-state")
 const cleanup: (() => void)[] = []
@@ -65,6 +66,30 @@ const item: HostCodeRuntimeView = {
   revisionLabel: "recorded-commit",
   state: "normal",
 }
+/** main 的投影(同一份纯函数):运行视图行 ⇒ 组件就绪 ⇒ display。pending 行沿用上次稳态(调用方给 steady)。 */
+function projection(
+  row: HostCodeRuntimeView,
+  options: { enabled?: boolean; operation?: PackageOperation; steady?: HostCodeRuntimeView["state"] } = {},
+): ExtensionStatusProjectionV1 {
+  const generation = row.state === "pending" && (!row.reason || row.reason === "runtime-unavailable")
+  const observed = hostCodeReadiness(generation ? { state: options.steady ?? "normal" } : row, { kind: "not_required" })
+  const enabled = options.enabled ?? row.state !== "disabled"
+  return {
+    v: 1,
+    packageId: row.packageId,
+    scopeKey: row.scopeKey,
+    revision: 1,
+    observedAt: 0,
+    installed: true,
+    enabled,
+    operation: options.operation ?? { kind: "idle" },
+    readiness: observed.readiness,
+    components: [{ ...observed.readiness, componentId: `${row.packageId}#plugin`, kind: "opencode-plugin" }],
+    observation: "current",
+    display: projectExtensionDisplay({ installed: true, enabled, readiness: observed.readiness }),
+    displayName: row.name,
+  }
+}
 function api(
   options: { consentRequired?: boolean; rows?: HostCodeRuntimeView[]; recover?: (action: string) => void } = {},
 ) {
@@ -103,6 +128,15 @@ function api(
           view: async () => ({ ok: true, value: options.rows ?? [] }),
         },
         onHubViewChanged: (listener: () => void) => {
+          listeners.push(listener)
+          return () => {
+            listeners.splice(listeners.indexOf(listener), 1)
+          }
+        },
+      },
+      extensions: {
+        status: async () => (options.rows ?? []).map((row) => projection(row)),
+        onStatusChanged: (listener: () => void) => {
           listeners.push(listener)
           return () => {
             listeners.splice(listeners.indexOf(listener), 1)
@@ -160,7 +194,7 @@ test("same-source authorization enables without another risk dialog", async () =
 
 test("runtime management shows code badge and normal disable and uninstall actions", async () => {
   const transport = api()
-  const node = mount(() => solid.createComponent(RuntimePluginRow, { item, changed() {} }))
+  const node = mount(() => solid.createComponent(RuntimePluginRow, { item, status: projection(item), changed() {} }))
   expect(node.textContent).toContain("运行代码 · 无沙盒")
   expect(node.textContent).toContain("正常")
   node.querySelector<HTMLButtonElement>(".runtime-plugin-more")!.click()
@@ -186,21 +220,50 @@ test("quarantine retry stays explicit and a second failure returns to recovery c
       get item() {
         return current()
       },
+      get status() {
+        return projection(current(), { steady: "quarantined" })
+      },
       changed() {
         setCurrent({ ...item, state: "pending" })
       },
     }),
   )
-  expect(node.textContent).toContain("已因异常停用")
-  button("重新启用", node).click()
+  expect(node.textContent).toContain("启动异常（已隔离）")
+  button("重试", node).click()
   await flush()
   expect(transport.actions).toEqual(["retry"])
   expect(transport.previews).toEqual([])
   setCurrent({ ...item, state: "quarantined", reason: "quarantined", tripReason: "load-failed" })
   await flush()
-  expect(node.textContent).toContain("已因异常停用")
+  expect(node.textContent).toContain("启动异常（已隔离）")
   expect(transport.actions).toEqual(["retry"])
-  expect(button("重新启用", node)).toBeTruthy()
+  expect(button("重试", node)).toBeTruthy()
+})
+
+// #1994 §2.2-E:换代 / 等待中的 pending 不是这个包的操作 —— 状态停在上次稳态,不出现「正在…」;只有本包自己的操作才说「正在生效」。
+test("a pending generation without this package's own operation keeps the steady state and shows no progress", async () => {
+  api()
+  const pending: HostCodeRuntimeView = { ...item, state: "pending" }
+  const idle = mount(() => solid.createComponent(RuntimePluginRow, { item: pending, status: projection(pending), changed() {} }))
+  expect(idle.querySelector(".runtime-plugin-status")?.textContent).toBe("正常")
+  expect(idle.textContent).not.toContain("正在")
+  const own = mount(() =>
+    solid.createComponent(RuntimePluginRow, {
+      item: pending,
+      status: projection(pending, { operation: { kind: "activating", operationId: "op-1", startedAt: 1 } }),
+      changed() {},
+    }),
+  )
+  expect(own.querySelector(".runtime-plugin-status")?.textContent).toBe("正在生效")
+  // 投影缺席 = 状态未知:不写「正常」,也不写「正在启用」。
+  expect(runtimePluginState(undefined)).toBe("unknown")
+  // #1994 R1 #3:运行视图在换代中报「runtime-unavailable」原因,行仍只听投影 —— 不因本地原因串改成「未能启用」。
+  const generating: HostCodeRuntimeView = { ...item, state: "pending", reason: "runtime-unavailable" }
+  const quiet = mount(() => solid.createComponent(RuntimePluginRow, { item: generating, status: projection(generating), changed() {} }))
+  expect(quiet.querySelector(".runtime-plugin-status")?.textContent).toBe("正常")
+  expect(quiet.textContent).not.toContain("未能启用")
+  const unknown = mount(() => solid.createComponent(RuntimePluginRow, { item: pending, changed() {} }))
+  expect(unknown.querySelector(".runtime-plugin-status")).toBeNull()
 })
 
 test.each([
@@ -209,9 +272,9 @@ test.each([
   ["abi-incompatible", "不支持当前应用"],
 ] as const)("admission %s remains visible without claiming normal", async (reason, copy) => {
   api()
-  const node = mount(() =>
-    solid.createComponent(RuntimePluginRow, { item: { ...item, state: "pending", reason }, changed() {} }),
-  )
+  const blocked: HostCodeRuntimeView = { ...item, state: "pending", reason }
+  const node = mount(() => solid.createComponent(RuntimePluginRow, { item: blocked, status: projection(blocked), changed() {} }))
+  expect(node.querySelector(".runtime-plugin-status")?.textContent).toBe("未能启用")
   expect(node.textContent).toContain(copy)
   expect(node.querySelector(".runtime-plugin-status")?.textContent).not.toBe("正常")
 })
@@ -225,7 +288,7 @@ test("exact recovery banner names its plugin and opens focused management withou
   }
   const transport = api({ rows: [row] })
   const node = mount(() => solid.createComponent(RuntimeQuarantineBanner, {}))
-  const management = mount(() => solid.createComponent(RuntimePluginRow, { item: row, changed() {} }))
+  const management = mount(() => solid.createComponent(RuntimePluginRow, { item: row, status: projection(row), changed() {} }))
   await flush()
   expect(node.textContent).toContain("插件「superpowers」启动异常，已停用，你可以继续对话。")
   button("查看", node).click()

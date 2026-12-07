@@ -16,14 +16,17 @@ import { pushToast } from "./Toast"
 // 只用入口那一半的公开入口:失败 = `putProblem({ attention: false })`,恢复 = `resolveProblem`。
 // 需要重新登录(`needs_auth`)是要用户动手的项:条目上的操作就是去授权,做了即离开入口(R2),
 // 授权后若仍要登录,下一次读状态会把它放回来。
-import { createEffect, createResource, createSignal, onCleanup, type Accessor } from "solid-js"
+import { createEffect, createMemo, createResource, createSignal, on, onCleanup, type Accessor } from "solid-js"
 // CLIENT subpath only — the v2 barrel pulls Node-only deps that break the renderer (see ADR-008).
 import { type EngineClient } from "../services/engine-client"
 import { authenticateMcp, createMcpControl, createMcpSignIns } from "../services/engine-mcp-signin"
 import type { ServerInfo } from "../sidebar/use-projects"
 import { isConnected, isDisabled, isPending, needsAuth } from "../extensions/use-extensions"
 import { catalog } from "../extensions/catalog-source"
-import { installedRowKey, openExtHubAt } from "../extensions/ext-hub-state"
+import { installedRowKey, openExtHubAt, openPackageManagement } from "../extensions/ext-hub-state"
+import { extIpc, extensionsIpc } from "../extensions/ext-ipc"
+import { EXTENSION_PROBLEM_COPY } from "../extensions/package-copy"
+import type { ExtensionStatusProjectionV1 } from "../../shared/extension-status-projection"
 import { subscribeRuntimeRecovery } from "../runtime-recovery"
 import { t } from "../i18n"
 import { putProblem } from "./problems"
@@ -45,6 +48,29 @@ function viewConnector(name: string) {
   openExtHubAt("connectors", installedRowKey("mcp", name))
 }
 
+/** #1994 §4.3.3:扩展包在入口里的那一条 —— 只读 main 的状态投影;已启用 / 正在连 / 停用都不是问题。 */
+export function extensionProblemOf(item: ExtensionStatusProjectionV1): { title: string; attention: boolean; action: { label: string; kind: "authorize" | "configure" | "reconnect" | "retry" | "view" } } | undefined {
+  const name = item.displayName ?? item.packageId
+  switch (item.display.state) {
+    case "needs_auth":
+      return { title: EXTENSION_PROBLEM_COPY.needs_auth(name), attention: true, action: { label: EXTENSION_PROBLEM_COPY.authorize, kind: "authorize" } }
+    case "needs_config":
+      return { title: EXTENSION_PROBLEM_COPY.needs_config(name), attention: true, action: { label: EXTENSION_PROBLEM_COPY.fillKey, kind: "configure" } }
+    case "authorized_disconnected":
+      return { title: EXTENSION_PROBLEM_COPY.authorized_disconnected(name), attention: false, action: { label: EXTENSION_PROBLEM_COPY.reconnect, kind: "reconnect" } }
+    case "startup_isolated":
+      return { title: EXTENSION_PROBLEM_COPY.startup_isolated(name), attention: false, action: { label: EXTENSION_PROBLEM_COPY.retry, kind: "retry" } }
+    case "error":
+      return item.components.some((component) => component.auth.kind === "client_config_error")
+        ? { title: EXTENSION_PROBLEM_COPY.auth_failed(name), attention: true, action: { label: EXTENSION_PROBLEM_COPY.authorize, kind: "authorize" } }
+        : { title: EXTENSION_PROBLEM_COPY.failed(name), attention: false, action: { label: EXTENSION_PROBLEM_COPY.view, kind: "view" } }
+    default:
+      return undefined
+  }
+}
+
+const packageKeyOf = (item: ExtensionStatusProjectionV1) => `package\0${item.packageId}\0${item.scopeKey}`
+
 export function BackgroundProblemWatcher(props: { server: Accessor<ServerInfo | undefined> }) {
   const [status, setStatus] = createSignal<{ data: Record<string, unknown> }>({ data: {} })
   const [watching, setWatching] = createSignal(false)
@@ -55,6 +81,56 @@ export function BackgroundProblemWatcher(props: { server: Accessor<ServerInfo | 
   let client: Client | undefined
   /** 上一次读到时在入口里的服务名(下一次读不到或已恢复的,从入口移除)。 */
   let listed = new Set<string>()
+  // #1994 §4.3.3:扩展包的问题只读 main 的状态投影;投影里归某个已装包(含原生单条连接器)的连接器,
+  // 不再按 `mcp.list` 另推一遍 —— 归属也只读投影,不读另一份已装列表。
+  const [projections, setProjections] = createSignal<readonly ExtensionStatusProjectionV1[]>([])
+  const managedNames = createMemo(
+    () => new Set(projections().flatMap((item) => item.components.flatMap((component) => (component.kind === "mcp" && component.name ? [component.name] : [])))),
+  )
+  const watchedDirectory = () => activeSessionIdentity()?.directory ?? defaultDirectory()
+
+  async function readPackages() {
+    const api = extensionsIpc()
+    const gen = generation
+    if (!api) return
+    const directory = watchedDirectory()
+    try {
+      const items = await api.status(directory ? { directory } : undefined)
+      if (disposed || gen !== generation || directory !== watchedDirectory()) return
+      setProjections(Array.isArray(items) ? items : [])
+    } catch {
+      /* transient — keep the previous projection */
+    }
+  }
+
+  function runPackageAction(item: ExtensionStatusProjectionV1, kind: "authorize" | "configure" | "reconnect" | "retry" | "view") {
+    const key = { packageId: item.packageId, scopeKey: item.scopeKey }
+    // 原生单条连接器没有包管理页:授权走窗口的同一份登录登记,其余定位到连接器页的那一行。
+    const connector = item.surface === "native" ? item.components.find((component) => component.kind === "mcp" && component.name)?.name : undefined
+    if (connector && kind === "authorize" && client) {
+      const c = client
+      return void authenticate(c, connector, watchedDirectory()).catch(() => undefined).then(() => Promise.all([readStatus(), readPackages()]))
+    }
+    if (connector && (kind === "authorize" || kind === "configure" || kind === "view")) return viewConnector(connector)
+    if (item.surface === "native" && kind === "view") return openExtHubAt("connectors")
+    if (kind === "authorize") return openPackageManagement(item.packageId, "connectors", undefined, "prompt_oauth")
+    if (kind === "configure") return openPackageManagement(item.packageId, "connectors", undefined, "prompt_api_key")
+    if (kind === "view") return openPackageManagement(item.packageId)
+    const recover =
+      kind === "retry" && item.components.some((component) => component.loaded === "tripped")
+        ? extIpc.hostCode.recover({ ...key, action: "retry" }).then((result) => result.ok)
+        : (extensionsIpc()?.reconnect(key).then((result) => result.ok) ?? Promise.resolve(false))
+    // 要重新授权 / 允许时(重试被拒),带到管理页由用户确认,不在后台替他放行。
+    void recover
+      .catch(() => false)
+      .then((ok) => {
+        if (ok) return
+        if (connector) viewConnector(connector)
+        else if (item.surface === "native") openExtHubAt("connectors")
+        else openPackageManagement(item.packageId)
+      })
+      .then(() => readPackages())
+  }
 
   async function readStatus() {
     const c = client
@@ -98,6 +174,8 @@ export function BackgroundProblemWatcher(props: { server: Accessor<ServerInfo | 
         })
         continue
       }
+      // 已装包里的连接器:它的状态由下面的包投影说,这里不再按 `mcp.list` 推导第二遍。
+      if (managedNames().has(name)) continue
       if (isConnected(info) || isDisabled(info) || isPending(info)) continue
       next.add(keyOf(name))
       const title = displayName(name)
@@ -120,6 +198,13 @@ export function BackgroundProblemWatcher(props: { server: Accessor<ServerInfo | 
         attention: false,
       })
     }
+    for (const item of projections()) {
+      const problem = extensionProblemOf(item)
+      if (!problem) continue
+      const key = packageKeyOf(item)
+      next.add(key)
+      putProblem({ key, title: problem.title, attention: problem.attention, action: { label: problem.action.label, run: () => runPackageAction(item, problem.action.kind) } })
+    }
     for (const name of listed) if (!next.has(name)) resolveProblem(name)
     listed = next
   })
@@ -128,7 +213,11 @@ export function BackgroundProblemWatcher(props: { server: Accessor<ServerInfo | 
   function follow(signal: AbortSignal, gen: number) {
     const onEvent = (_directory: string, event: { type: string }) => {
       if (gen !== generation) return
-      if (event.type.startsWith("mcp") || event.type === "server.instance.disposed") void readStatus()
+      if (event.type.startsWith("mcp") || event.type === "server.instance.disposed") {
+        void readStatus()
+        // 连接器状态变了,投影也跟着变:同一个事件重读一次包状态(R1 #8)。
+        void readPackages()
+      }
     }
     const shared = props.server()?.events
     if (!shared) return
@@ -138,8 +227,17 @@ export function BackgroundProblemWatcher(props: { server: Accessor<ServerInfo | 
 
   onCleanup(
     subscribeRuntimeRecovery((state) => {
-      if (state.status === "ready") void readStatus()
+      if (state.status === "ready") {
+        void readStatus()
+        void readPackages()
+      }
     }),
+  )
+  // 换了当前会话的工作目录:按新目录重读包状态(项目作用域的包随之出现 / 消失)。
+  createEffect(
+    on(watchedDirectory, () => {
+      if (watching()) void readPackages()
+    }, { defer: true }),
   )
   onCleanup(() => {
     disposed = true
@@ -157,6 +255,7 @@ export function BackgroundProblemWatcher(props: { server: Accessor<ServerInfo | 
         client = undefined
         setWatching(false)
         setStatus({ data: {}, skipCloud: false })
+        setProjections([])
         for (const key of listed) resolveProblem(key)
         listed = new Set()
       }
@@ -166,6 +265,11 @@ export function BackgroundProblemWatcher(props: { server: Accessor<ServerInfo | 
       client = info.client
       setWatching(true)
       void readStatus()
+      void readPackages()
+      const stopStatus = extensionsIpc()?.onStatusChanged(() => {
+        if (gen === generation) void readPackages()
+      })
+      if (stopStatus) abort.signal.addEventListener("abort", stopStatus, { once: true })
       follow(abort.signal, gen)
     })
   })

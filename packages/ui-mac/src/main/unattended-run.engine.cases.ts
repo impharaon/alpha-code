@@ -104,6 +104,7 @@ beforeAll(async () => {
     view: {
       view: async () => ({ directory, rows: [], warnings: [] }),
       viewForAgent: async () => ({ directory, rows: [], warnings: [] }),
+      status: async () => [],
     },
     requests: createHubRequestStages({ log: () => {} }),
     reloads: createReloadCoordinator({ log: () => {}, onChange: () => {} }),

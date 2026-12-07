@@ -6,10 +6,13 @@ import {
   type HostCodePreviewRequest,
   type HostCodeRuntimeView,
 } from "../../shared/host-code"
+import type { ExtensionStatusProjectionV1, PackageScopeKey } from "../../shared/extension-status-projection"
 import { Button } from "../codepuppy-ui/Button"
 import { Dialog } from "../codepuppy-ui/Dialog"
 import { extIpc } from "./ext-ipc"
 import { setExtHubOpen, setHubSection } from "./ext-hub-state"
+import { useExtensionStatus } from "./extension-status-client"
+import { EXTENSION_STATE_COPY } from "./package-copy"
 import "../codepuppy-ui/banner.css"
 import "./runtime-plugins.css"
 
@@ -160,18 +163,75 @@ export function useRuntimePlugins(directory: () => string | undefined, enabled: 
   }
 }
 
-export function openRuntimePluginManagement(item: HostCodeRuntimeView) {
+export function openRuntimePluginManagement(item: PackageScopeKey) {
   setLocate(JSON.stringify([item.packageId, item.scopeKey]))
   setHubSection("connectors")
   setExtHubOpen(true)
 }
 
-export function RuntimePluginRow(props: { item: HostCodeRuntimeView; changed(): unknown; manage?: () => void }) {
+/** #1994 §2.2-E:运行代码插件行的状态只读 main 的唯一投影。运行视图只说「有哪些插件」与准入被拒的原因;
+ *  换代中的 pending 不是这个包的操作 —— 没有本包操作在跑就不出现「正在…」。没有投影 = 不写状态,不猜。 */
+export type RuntimeRowState = "normal" | "disabled" | "isolated" | "blocked" | "applying" | "unknown"
+export function runtimePluginState(status: ExtensionStatusProjectionV1 | undefined): RuntimeRowState {
+  if (!status) return "unknown"
+  if (status.operation.kind !== "idle") return "applying"
+  switch (status.display.state) {
+    case "startup_isolated":
+      return "isolated"
+    case "disabled":
+      return "disabled"
+    case "enabled":
+      return "normal"
+    case "unknown":
+    case "connecting":
+      return "unknown"
+    default:
+      return "blocked"
+  }
+}
+const RUNTIME_STATE_LABEL: Record<RuntimeRowState, string | undefined> = {
+  normal: "正常",
+  disabled: "已停用",
+  isolated: EXTENSION_STATE_COPY.startup_isolated,
+  blocked: "未能启用",
+  applying: EXTENSION_STATE_COPY.applying,
+  unknown: undefined,
+}
+
+/** 「重新启用 / 停用 / 卸载」的唯一实现:需要授权时走同一个风险确认框。返回给用户看的错误(没有 = 成功或取消)。 */
+export async function recoverHostCode(item: Pick<HostCodeRuntimeView, "packageId" | "scopeKey" | "projectPath">, action: "retry" | "disable" | "uninstall"): Promise<string | undefined> {
+  try {
+    const result = await extIpc.hostCode.recover({ packageId: item.packageId, scopeKey: item.scopeKey, action })
+    if (result.ok) return undefined
+    if (result.code !== "consent-required" || action !== "retry") return hostCodeErrorText(result.code)
+    const allowed = await requestHostCodeConsent({
+      action: "enable",
+      ref: { kind: "installed", packageId: item.packageId, scopeKey: item.scopeKey },
+      scope: item.projectPath ? { kind: "project", directory: item.projectPath } : { kind: "global" },
+    })
+    if (allowed.kind === "cancelled") return undefined
+    if (allowed.kind === "failed") return hostCodeErrorText(allowed.code)
+    const retried = await extIpc.hostCode.recover({ packageId: item.packageId, scopeKey: item.scopeKey, action: "retry" })
+    return retried.ok ? undefined : hostCodeErrorText(retried.code)
+  } catch {
+    return hostCodeErrorText("runtime-unavailable")
+  }
+}
+
+export function RuntimePluginRow(props: {
+  item: HostCodeRuntimeView
+  /** main 的状态投影(同包同作用域);缺席 = 状态未知,不显示状态词。 */
+  status?: ExtensionStatusProjectionV1
+  changed(): unknown
+  manage?: () => void
+}) {
   const [busy, setBusy] = createSignal(false),
     [error, setError] = createSignal(""),
     [details, setDetails] = createSignal(false),
     [menu, setMenu] = createSignal(false)
   let row!: HTMLDivElement
+  const state = () => runtimePluginState(props.status)
+  const steady = () => state() === "normal" || state() === "unknown" || state() === "applying"
   createEffect(() => {
     if (locate() !== JSON.stringify([props.item.packageId, props.item.scopeKey])) return
     setDetails(true)
@@ -187,29 +247,8 @@ export function RuntimePluginRow(props: { item: HostCodeRuntimeView; changed(): 
     setError("")
     setMenu(false)
     try {
-      const result = await extIpc.hostCode.recover({
-        packageId: props.item.packageId,
-        scopeKey: props.item.scopeKey,
-        action,
-      })
-      if (!result.ok && result.code === "consent-required" && action === "retry") {
-        const allowed = await requestHostCodeConsent({
-          action: "enable",
-          ref: { kind: "installed", packageId: props.item.packageId, scopeKey: props.item.scopeKey },
-          scope: props.item.projectPath ? { kind: "project", directory: props.item.projectPath } : { kind: "global" },
-        })
-        if (allowed.kind === "cancelled") return
-        if (allowed.kind === "failed") {
-          setError(hostCodeErrorText(allowed.code))
-          return
-        }
-        const retried = await extIpc.hostCode.recover({
-          packageId: props.item.packageId,
-          scopeKey: props.item.scopeKey,
-          action: "retry",
-        })
-        if (!retried.ok) setError(hostCodeErrorText(retried.code))
-      } else if (!result.ok) setError(hostCodeErrorText(result.code))
+      const failure = await recoverHostCode(props.item, action)
+      if (failure) setError(failure)
       await props.changed()
     } catch {
       setError(hostCodeErrorText("runtime-unavailable"))
@@ -219,21 +258,11 @@ export function RuntimePluginRow(props: { item: HostCodeRuntimeView; changed(): 
   }
   const actions = () => (
     <>
-      <Button
-        variant={props.item.state === "quarantined" ? "danger" : "ghost"}
-        size="sm"
-        disabled={busy()}
-        onClick={() => void act("uninstall")}
-      >
+      <Button variant={state() === "isolated" ? "danger" : "ghost"} size="sm" disabled={busy()} onClick={() => void act("uninstall")}>
         卸载
       </Button>
-      <Button
-        variant="ghost"
-        size="sm"
-        disabled={busy()}
-        onClick={() => void act(props.item.state === "normal" ? "disable" : "retry")}
-      >
-        {props.item.state === "normal" ? "停用" : "重新启用"}
+      <Button variant="ghost" size="sm" disabled={busy()} onClick={() => void act(steady() ? "disable" : "retry")}>
+        {steady() ? "停用" : state() === "isolated" ? "重试" : "重新启用"}
       </Button>
     </>
   )
@@ -243,7 +272,7 @@ export function RuntimePluginRow(props: { item: HostCodeRuntimeView; changed(): 
       tabIndex={-1}
       class="runtime-plugin-row"
       data-runtime-plugin={props.item.packageId}
-      data-runtime-state={props.item.state}
+      data-runtime-state={state()}
     >
       <div class="runtime-plugin-main">
         <span class="runtime-plugin-icon" aria-hidden="true">
@@ -254,22 +283,19 @@ export function RuntimePluginRow(props: { item: HostCodeRuntimeView; changed(): 
             {props.item.name}
           </button>
           <span class="runtime-plugin-tag">运行代码 · 无沙盒</span>
-          <span class="runtime-plugin-status" data-state={props.item.state}>
-            {props.item.state === "normal"
-              ? "正常"
-              : props.item.state === "disabled"
-                ? "已停用"
-                : props.item.state === "quarantined"
-                  ? "已因异常停用"
-                  : props.item.reason
-                    ? "未能启用"
-                    : "正在启用"}
-          </span>
-          <Show when={props.item.reason && props.item.state !== "normal"}>
-            <p class="runtime-plugin-reason">{hostCodeErrorText(props.item.reason)}</p>
+          <Show when={RUNTIME_STATE_LABEL[state()]}>
+            {(label) => (
+              <span class="runtime-plugin-status" data-state={state()}>
+                {label()}
+              </span>
+            )}
+          </Show>
+          {/* 原因只作细节:状态词已由投影定为「未能启用」时才说为什么。 */}
+          <Show when={state() === "blocked" && props.item.reason}>
+            {(reason) => <p class="runtime-plugin-reason">{hostCodeErrorText(reason())}</p>}
           </Show>
         </div>
-        <Show when={props.item.state === "normal"}>
+        <Show when={steady()}>
           <button
             class="runtime-plugin-more"
             aria-label={`管理 ${props.item.name}`}
@@ -280,7 +306,7 @@ export function RuntimePluginRow(props: { item: HostCodeRuntimeView; changed(): 
           </button>
         </Show>
       </div>
-      <Show when={props.item.state !== "normal" || menu()}>
+      <Show when={!steady() || menu()}>
         <div class="runtime-plugin-actions">{actions()}</div>
       </Show>
       <Show when={details()}>
@@ -307,27 +333,31 @@ export function RuntimePluginRow(props: { item: HostCodeRuntimeView; changed(): 
   )
 }
 
+/** 会话里的隔离横幅:只读状态投影里的「启动异常(已隔离)」,不再单独推导运行视图。 */
 export function RuntimeQuarantineBanner(props: { directory?: string }) {
-  const runtime = useRuntimePlugins(() => props.directory)
+  const status = useExtensionStatus(() => props.directory)
   const [dismissed, setDismissed] = createSignal("")
-  const quarantined = () => runtime.rows().filter((item) => item.state === "quarantined")
-  const episode = () => JSON.stringify(quarantined().map((item) => [item.packageId, item.scopeKey, item.quarantinedAt]))
-  const exact = () =>
-    quarantined().length === 1 && ["load-failed", "reserved-id"].includes(quarantined()[0]!.tripReason ?? "")
+  const isolated = () => status.projections().filter((item) => item.display.state === "startup_isolated")
+  const episode = () => JSON.stringify(isolated().map((item) => [item.packageId, item.scopeKey]))
+  // 一批隔离结束(全部恢复)后,下一次再隔离是新的一批,关掉过的也要重新提醒。
+  createEffect(() => {
+    if (isolated().length === 0) setDismissed("")
+  })
+  const tripReason = (item: ExtensionStatusProjectionV1) => (item.readiness.connection.kind === "tripped" ? item.readiness.connection.error : undefined)
+  const nameOf = (item: ExtensionStatusProjectionV1) => item.displayName ?? item.packageId
+  const exact = () => isolated().length === 1 && ["load-failed", "reserved-id"].includes(tripReason(isolated()[0]!) ?? "")
   return (
-    <Show when={quarantined().length > 0 && dismissed() !== episode()}>
+    <Show when={isolated().length > 0 && dismissed() !== episode()}>
       <div class="a-banner warning runtime-quarantine-banner" role="status" data-quarantine-banner="">
         <span class="a-banner-dot" aria-hidden="true" />
         <div class="a-banner-body">
           <span class="a-banner-title">
             {exact()
-              ? `插件「${quarantined()[0]!.name}」启动异常，已停用，你可以继续对话。`
-              : `启动失败后已暂时停用：${quarantined()
-                  .map((item) => item.name)
-                  .join("、")}`}
+              ? `插件「${nameOf(isolated()[0]!)}」启动异常，已停用，你可以继续对话。`
+              : `启动失败后已暂时停用：${isolated().map(nameOf).join("、")}`}
           </span>
         </div>
-        <button class="a-banner-action" onClick={() => openRuntimePluginManagement(quarantined()[0]!)}>
+        <button class="a-banner-action" onClick={() => openRuntimePluginManagement(isolated()[0]!)}>
           查看
         </button>
         <button class="runtime-plugin-more" aria-label="关闭插件恢复通知" onClick={() => setDismissed(episode())}>

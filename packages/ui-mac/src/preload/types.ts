@@ -1,3 +1,4 @@
+import type { DiscoverExternalCandidatesInput, ExtensionDiagnosticsReport, ExtensionScope, ExtensionStatusProjectionV1, ExtensionStatusQuery, ExternalCandidate, ImportSelectedCandidatesInput, ImportSelectedCandidatesResult, InstallReference, InstallResult, PackageActionResult, PackageScopeKey } from "../shared/extension-status-projection"
 import type { FeedbackSubmission, FeedbackSubmissionResult } from "../main/feedback-ipc"
 import type { HostCodePreviewRequest, HostCodePreview, HostCodeResult, HostCodeRecoveryRequest, HostCodeRuntimeView } from "../shared/host-code"
 import type { ConnectorLaunchApi } from "../../../util/src/codepuppy-connector-launch"
@@ -1237,6 +1238,24 @@ export type ElectronAPI = {
     preflightPackageSource: (candidateId: string) => Promise<string[]>
     /** REQ-234 `#1529`:「待重载」的原因变了(重载请求 / ext 报告 / 引擎连上或断开)—— 重读 `hubView`。返回退订函数。 */
     onHubViewChanged: (cb: () => void) => () => void
+  }
+  /** #1994 DESIGN §4.3.3:扩展的唯一状态投影与标准安装 / 授权动作(main 是唯一实现者)。 */
+  extensions: {
+    status: (query?: ExtensionStatusQuery) => Promise<readonly ExtensionStatusProjectionV1[]>
+    /** 投影可能变了(操作开始 / 结束、引擎状态、host-code 熔断)—— 重读 status。返回退订函数。 */
+    onStatusChanged: (cb: () => void) => () => void
+    install: (reference: InstallReference, scope: ExtensionScope) => Promise<InstallResult>
+    saveCredentials: (input: PackageScopeKey & { componentId?: string; values: Record<string, string> }) => Promise<PackageActionResult>
+    cancelPrerequisite: (input: PackageScopeKey & { componentId?: string }) => Promise<PackageActionResult>
+    reconnect: (input: PackageScopeKey & { componentId?: string }) => Promise<PackageActionResult>
+    resetOAuthClient: (input: PackageScopeKey & { componentId?: string }) => Promise<PackageActionResult>
+    /** D-1:renderer 只交尝试身份;main 自己读终态。 */
+    trackOAuthAttempt: (input: PackageScopeKey & { componentId?: string; integrationID: string; attemptID: string }) => Promise<boolean>
+    /** 授权尝试建出来之前就被拒(客户端配置类的码);main 据此投影成授权配置错误。 */
+    reportOAuthFailure: (input: PackageScopeKey & { componentId?: string; code: "invalid_client" | "unrecognized_client_id" }) => Promise<boolean>
+    discoverExternalCandidates: (input: DiscoverExternalCandidatesInput) => Promise<readonly ExternalCandidate[]>
+    importSelectedCandidates: (input: ImportSelectedCandidatesInput) => Promise<ImportSelectedCandidatesResult>
+    diagnostics: (query?: { directory?: string }) => Promise<ExtensionDiagnosticsReport>
   }
   // alpha account (balance / membership / usage) read from the alpha-platform (B) account-server
   // using the main-held JWT. The renderer gets only the resolved summary, never the token.

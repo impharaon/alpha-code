@@ -5,7 +5,7 @@ import { linkedPluginSourceGap } from "./plugin-package-config"
 import { networkEgressActivity, type NetworkInspection } from "./network-egress-activity"
 import type { PackageAuthorizationResultV1 } from "../shared/package-admission"
 import type { InstallOutcomeV1 } from "../shared/plugin-install"
-import type { SourceSearchResultV1 } from "./plugin-sources"
+import type { PluginSourceIdV1, SourceSearchResultV1 } from "./plugin-sources"
 import { unattendedRuns } from "./codepuppy-unattended"
 // REQ-234 `#1529`(基线 §2.2 / §2.5,不变量 I4)—— 「已安装 / 待重载 / 可用」的**唯一权威**。
 //
@@ -46,8 +46,8 @@ import { readPackageLedgerStateV1 } from "./packages-store/queries"
 import type { NativeFileState } from "../../../schema/src/codepuppy-project-config"
 import { packageAppliesAt } from "./package-mcp-activation"
 import type { PackageGraphV1 } from "../shared/installed-package-view"
-import { installedPackages } from "./packages-store/queries"
-import { buildPackageAuthorizationReply, buildPackageLanguageOpen, type PackageLanguageStatusMessage, AGENT_NOTE_DENIED, AGENT_NOTE_UNVERIFIED, buildHubRequestReply, buildSourcesSearchReply, buildHubInstallReply, type HubInstallRequest, buildHubViewReply, buildNativeFileSyncReply, type NativeFileSync, isCodePuppySidecarMessage, isHubRequestId, parseCodePuppySidecarInbound, type CodePuppySidecarOutbound, type HubRequestRecord, type HubStateReason, type HubView, type HubViewRow } from "./codepuppy-sidecar-messages"
+import { installedPackages, packageNodeRecord } from "./packages-store/queries"
+import { buildPackageAuthorizationReply, buildPackageLanguageOpen, type PackageLanguageStatusMessage, AGENT_NOTE_DENIED, AGENT_NOTE_UNVERIFIED, buildHubRequestReply, buildSourcesSearchReply, buildHubInstallReply, type HubInstallRequest, buildHubViewReply, buildNativeFileSyncReply, type NativeFileSync, isCodePuppySidecarMessage, isHubRequestId, parseCodePuppySidecarInbound, type CodePuppySidecarOutbound, type HubRequestRecord, type HubStateReason, type HubView, type HubViewRow, buildHubStatusReply, buildHubDiagnosticsReply, buildHubInstallSubjectReply, type HubStatusItem, type HubDiagnosticEntry } from "./codepuppy-sidecar-messages"
 import { CLOUD_SERVICE_ORIGIN } from "../../../schema/src/codepuppy-cloud-tools"
 import { collectInventory, type InventoryCatalogInput, type InventoryRow } from "./ext-inventory"
 import { type McpVerification, verifyInstalledMcp } from "./ext-mcp-activation"
@@ -55,6 +55,23 @@ import { type McpVerification, verifyInstalledMcp } from "./ext-mcp-activation"
 
 import type { ReloadCoordinator } from "./reload-coordinator"
 import { createToolPolicyClient } from "./tool-policy-client"
+import type { HostCodeRuntimeView } from "../shared/host-code"
+import {
+  aggregateReadiness,
+  decodeDiagnosticsReport,
+  hostCodeReadiness,
+  projectExtensionDisplay,
+  type ConnectorAuthFailure,
+  type ExtensionComponentKind,
+  type ExtensionComponentStatus,
+  type ExtensionDiagnosticsReport,
+  type ExtensionReadiness,
+  type ExtensionStatusProjectionV1,
+  type ExtensionStatusQuery,
+  type PackageOperation,
+  type PackageOperationKind,
+  type PackageScopeKey,
+} from "../shared/extension-status-projection"
 
 /** 云表单派发的原生工具名(#1897;`CLOUD_NATIVE_TOOLS` 的一员,hub-view.test.ts 钉住)。 */
 export const CLOUD_DISPATCH_TOOL = "cloud_dispatch"
@@ -74,8 +91,13 @@ export type HubViewDeps = {
   projectMcpState(name: string, projectDir: string): Promise<string>
   awaitServer(): Promise<EngineConnection>
   mcpDependencyError(directory: string, name: string): string | undefined
-  /** reload-coordinator.pendingFor。 */
-  pendingFor(directory: string, itemID?: string): HubStateReason | undefined
+  /** #1994 §4.3.1:逐包用户 / 助手操作的唯一账本;缺席(测试宿主)= 全部 idle。重载在途**不是**卡片状态输入。 */
+  operations?: ActivePackageOperations
+  /** #1994 §4.3.1:包的前置条件(密钥 / 选项 / 连接器账户)与 host-code 运行态;缺席 = 无此事实。 */
+  packageAuthorization?(packageId: string): Promise<PackageAuthorizationResultV1>
+  hostCodeView?(directory?: string): readonly HostCodeRuntimeView[]
+  /** #1994 D-1:main 跟踪到的 OAuth 尝试终态(componentKey → 失败);缺席 = 无。 */
+  authFailure?(key: PackageScopeKey, componentId: string): ConnectorAuthFailure | undefined
   /** #1897:主进程的云能力就绪态;缺席(测试宿主)⇒ logged-out。 */
   cloudAccess?(): CloudAccessStateV1
   fetch?: typeof fetch
@@ -89,10 +111,11 @@ export type HubViewService = {
   view(directory?: string): Promise<HubView>
   /** agent 工具:同一份计算 + 技能行的 agentNote + query 过滤。 */
   viewForAgent(request: HubAgentViewRequest): Promise<HubView>
+  /** #1994 §4.3.1:已装包的唯一状态投影(列表、详情、问题提醒、codepuppy_hub_status 同读)。 */
+  status(query?: ExtensionStatusQuery): Promise<ExtensionStatusProjectionV1[]>
 }
 
-/** `reloadable: false` = 核验没过,但重载修不好它(要授权 / 没有核验判据):落 installed + 原因,不出重载入口(`#1531`)。 */
-type Verdict = { ok: true } | { ok: false; detail: string; code?: HubStateReason["code"]; reloadable?: false }
+type Verdict = { ok: true } | { ok: false; detail: string; code?: HubStateReason["code"] }
 
 /** 原因细节:状态词原样;后台重连中的 pending 附上一次失败(`#1563`)。 */
 const mcpDetail = (label: string, status: McpVerification) =>
@@ -221,6 +244,80 @@ function priceNoteFor(view: CatalogPackageViewV1 | undefined) {
     : undefined
 }
 
+
+// ── #1994 §4.3.1 ActivePackageOperations ────────────────────────────────────────────────────────
+//
+// main 唯一的短期操作账本:key = (目标, scopeKey);已装包用 packageId,落库前的目录 / 市场 / 候选安装用 installRefKey,
+// 提交瞬间经 bind 原子改绑到 packageId。只有真正开始执行的变更置非 idle;每包串行;同一 requestId 加入同一结果。
+// 后台核验、重载、host-code 换代都不经过这里,所以它们**不可能**让任何包转圈。
+
+const IDLE: PackageOperation = { kind: "idle" }
+const NOT_APPLICABLE: ExtensionReadiness = { auth: { kind: "not_required" }, connection: { kind: "not_applicable" }, loaded: "not_applicable" }
+
+export type ActivePackageOperations = {
+  get(key: PackageScopeKey): PackageOperation
+  /** 目录浏览:落库前 installRefKey 上的安装(只让被点的那张目录卡片显示「正在安装」)。 */
+  pendingInstalls(): readonly { installRefKey: string; scopeKey: string; operation: PackageOperation }[]
+  run<T>(
+    target: { targetKey: string; scopeKey: string },
+    kind: PackageOperationKind,
+    fn: (bind: (packageId: string) => void, operationId: string) => Promise<T>,
+    requestId?: string,
+  ): Promise<T>
+  onChange(listener: () => void): () => void
+}
+
+export function createActivePackageOperations(now: () => number = Date.now): ActivePackageOperations {
+  const active = new Map<string, Exclude<PackageOperation, { kind: "idle" }> & { installRefKey?: string; scopeKey: string }>()
+  const tails = new Map<string, Promise<unknown>>()
+  const requests = new Map<string, Promise<unknown>>()
+  const listeners = new Set<() => void>()
+  const keyOf = (targetKey: string, scopeKey: string) => JSON.stringify([targetKey, scopeKey])
+  const changed = () => { for (const listener of listeners) try { listener() } catch { /* a listener failure never blocks an operation */ } }
+  return {
+    get: (key) => {
+      const found = active.get(keyOf(key.packageId, key.scopeKey))
+      return found ? { kind: found.kind, operationId: found.operationId, startedAt: found.startedAt } : IDLE
+    },
+    pendingInstalls: () => [...active.values()].flatMap((entry) => entry.installRefKey ? [{ installRefKey: entry.installRefKey, scopeKey: entry.scopeKey, operation: { kind: entry.kind, operationId: entry.operationId, startedAt: entry.startedAt } }] : []),
+    run(target, kind, fn, requestId) {
+      if (requestId && requests.has(requestId)) return requests.get(requestId) as Promise<never>
+      let key = keyOf(target.targetKey, target.scopeKey)
+      const tailKey = key
+      const previous = tails.get(tailKey) ?? Promise.resolve()
+      const operationId = crypto.randomUUID()
+      const result = previous.catch(() => {}).then(async () => {
+        active.set(key, { kind, operationId, startedAt: now(), scopeKey: target.scopeKey, ...(target.targetKey.startsWith("ref:") ? { installRefKey: target.targetKey } : {}) })
+        changed()
+        const bind = (packageId: string) => {
+          const entry = active.get(key)
+          active.delete(key)
+          key = keyOf(packageId, target.scopeKey)
+          if (entry) active.set(key, { kind: entry.kind, operationId: entry.operationId, startedAt: entry.startedAt, scopeKey: target.scopeKey })
+          changed()
+        }
+        try {
+          return await fn(bind, operationId)
+        } finally {
+          if (active.get(key)?.operationId === operationId) active.delete(key)
+          changed()
+        }
+      })
+      tails.set(tailKey, result)
+      void result.catch(() => {}).finally(() => { if (tails.get(tailKey) === result) tails.delete(tailKey) })
+      if (requestId) {
+        requests.set(requestId, result)
+        while (requests.size > 256) requests.delete(requests.keys().next().value!)
+      }
+      return result
+    },
+    onChange(listener) {
+      listeners.add(listener)
+      return () => listeners.delete(listener)
+    },
+  }
+}
+
 export function createHubViewService(deps: HubViewDeps): HubViewService {
   const timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS
   const fetchImpl = deps.fetch ?? fetch
@@ -250,6 +347,7 @@ export function createHubViewService(deps: HubViewDeps): HubViewService {
     }
     let inventory: ReturnType<typeof toolPolicy.inventory> | undefined
     return {
+      mcp: list("mcp", (c) => c.mcp.list({ location })),
       skills: list("skills", (c) => c.skill.list({ location })),
       agents: list("agents", (c) => c.agent.list({ location })),
       commands: list("commands", (c) => c.command.list({ location })),
@@ -280,7 +378,7 @@ export function createHubViewService(deps: HubViewDeps): HubViewService {
       const installed = installedPackages().find(pkg => pkg.manifest.id === row.id && (row.scope === "global" ? pkg.scope === "global" : pkg.scope !== "global" && pkg.scope.project === directory))
       if (!installed) return { ok: false, detail: "Package is not installed" }
       const entries = installed.entries.filter(item => ["skill", "agent", "command", "mcp", "cloud"].includes(item.entry.kind))
-      if (!entries.length) return { ok: false, detail: "No runtime status is available for this package", reloadable: false }
+      if (!entries.length) return { ok: false, detail: "No runtime status is available for this package" }
       for (const item of entries) {
         const verdict = await verify({ ...row, id: item.entry.id, kind: item.entry.kind, name: item.hostName }, directory, project, reads)
         if (!verdict.ok) return verdict
@@ -293,16 +391,16 @@ export function createHubViewService(deps: HubViewDeps): HubViewService {
         const state = await deps.projectMcpState(row.name, project.projectDir)
         if (state === "active") return { ok: true }
         // `#1563`:pending = 引擎还在后台启动它(准备中);重载修不好「还没连上」,不出重载入口。
-        if (state === "pending") return { ok: false, detail: "project MCP pending", reloadable: false }
+        if (state === "pending") return { ok: false, detail: "project MCP pending" }
         return { ok: false, detail: `project MCP ${state}` }
       }
       const status = await verifyInstalledMcp(row.name, directory, deps.awaitServer, fetchImpl, { awaitServer: timeoutMs, status: timeoutMs })
       if (status.status === "connected") return { ok: true }
       const dependency = deps.mcpDependencyError(directory, row.name)
-      if (dependency) return { ok: false, detail: dependency, reloadable: false }
+      if (dependency) return { ok: false, detail: dependency }
       // `#1563`:pending = 引擎还在后台启动它(准备中),不是失败;与要授权一样,重载修不好,不出重载入口。
       if (status.status === "needs_auth" || status.status === "needs_client_registration" || status.status === "pending")
-        return { ok: false, detail: mcpDetail("MCP", status), reloadable: false }
+        return { ok: false, detail: mcpDetail("MCP", status) }
       return { ok: false, detail: mcpDetail("MCP", status) }
     }
     if (row.kind === "cloud") {
@@ -347,7 +445,7 @@ export function createHubViewService(deps: HubViewDeps): HubViewService {
         ? { ok: true }
         : { ok: false, detail: "command not loaded" }
     }
-    return { ok: false, detail: `no verification for kind "${row.kind}"`, reloadable: false }
+    return { ok: false, detail: `no verification for kind "${row.kind}"` }
   }
 
   async function compute(directory: string): Promise<{ view: HubView; reads: ReturnType<typeof engineReads> }> {
@@ -374,7 +472,15 @@ export function createHubViewService(deps: HubViewDeps): HubViewService {
     if (!state.ok) warnings.push(`package ledger unreadable: ${state.reason}`)
     const graphs = state.ok ? state.packageGraphs : []
     const reads = engineReads(directory)
-    const pending = deps.pendingFor(directory)
+    // #1994 §2.2-A/C:「待重载」只来自**本包自己**在途的用户 / 助手操作;在途重载与核验未过都不再让旁观包转圈。
+    const ownOperation = (row: InventoryRow): PackageOperation => {
+      const owners = graphs.filter((graph) => [graph.root, ...graph.children].some((node) => node.kind === row.kind && node.name === row.name))
+      for (const graph of owners) {
+        const operation = deps.operations?.get({ packageId: graph.packageId, scopeKey: graph.effect?.projectPathHash ?? "" }) ?? IDLE
+        if (operation.kind !== "idle") return operation
+      }
+      return IDLE
+    }
 
     const rows = await Promise.all(
       inventory.rows
@@ -395,9 +501,9 @@ export function createHubViewService(deps: HubViewDeps): HubViewService {
             ...(priceNote !== undefined ? { priceNote } : {}),
           }
           if (row.scope === null) return { ...base, installed: false, enabled: false, state: "not-installed" }
-          const connectorPending = row.kind === "mcp" ? deps.pendingFor(directory, row.id) : undefined
-          if (connectorPending)
-            return { ...base, installed: true, enabled: row.activation !== "disabled", state: "reload-pending", stateReason: connectorPending }
+          const operation = ownOperation(row)
+          if (operation.kind !== "idle")
+            return { ...base, installed: true, enabled: row.activation !== "disabled", state: "reload-pending", stateReason: { code: "reload-waiting", detail: operation.kind } }
           if (row.activation === "disabled")
             return { ...base, installed: true, enabled: false, state: "installed", stateReason: { code: "disabled" } }
           const owners = graphs.filter((graph) => [graph.root, ...graph.children].some((node) => node.kind === row.kind && node.name === row.name))
@@ -405,12 +511,8 @@ export function createHubViewService(deps: HubViewDeps): HubViewService {
             return { ...base, installed: true, enabled: true, state: "installed", stateReason: { code: "not-loaded", detail: "This package applies to another project" } }
           const verdict = await verify(row, directory, project, reads)
           if (verdict.ok) return { ...base, installed: true, enabled: true, state: "available" }
-          // 云条目没有重载环节(基线 §2.5 云行):最高 installed,原因说清缺的是连接还是工具。重载修不好的(要授权 / 没有
-          // 核验判据,`#1531`)同样落 installed + 原因 —— 给它一个「现在重载」只会打断会话而改不了状态。
-          if (row.kind === "cloud" || verdict.reloadable === false)
-            return { ...base, installed: true, enabled: true, state: "installed", stateReason: { code: verdict.code ?? "not-loaded", detail: verdict.detail } }
-          const reason: HubStateReason = pending ?? { code: "not-loaded", detail: verdict.detail }
-          return { ...base, installed: true, enabled: true, state: "reload-pending", stateReason: reason }
+          // #1994 §2.2-A:核验没过 = 没有拿到新证据,不是「本包正在执行操作」—— 落 installed + 原因,不转圈。
+          return { ...base, installed: true, enabled: true, state: "installed", stateReason: { code: verdict.code ?? "not-loaded", detail: verdict.detail } }
         }),
     )
     // 审计 R1 Major 2:签名包也是客户端可安装的条目(与定制中心同一个可安装视图 installableCatalogPackages)。
@@ -426,7 +528,136 @@ export function createHubViewService(deps: HubViewDeps): HubViewService {
     return { view: { directory, rows: [...rows, ...packageRows], warnings }, reads }
   }
 
+  // ── #1994 §4.3.1 状态投影 ──────────────────────────────────────────────────────────────────────
+  // 缓存只是展示事实:没拿到新证据时沿用上次观测并标 observation=unavailable;真实失败 / 授权 / 熔断事件照常覆盖。
+  const lastObserved = new Map<string, ExtensionComponentStatus>()
+  let revision = 0
+
+  async function status(query: ExtensionStatusQuery = {}): Promise<ExtensionStatusProjectionV1[]> {
+    const directory = query.directory || deps.defaultDirectory()
+    const state = readPackageLedgerStateV1(deps.globalRoot(), { sideEffectFree: true })
+    if (!state.ok) return []
+    const projectResolved = deps.projectEntry(directory)
+    const project = projectResolved.ok ? { projectDir: projectResolved.projectDir, root: projectResolved.root } : undefined
+    const reads = engineReads(directory)
+    const current = ++revision
+    const observedAt = Date.now()
+    const hostCode = deps.hostCodeView?.(directory) ?? []
+    const out: ExtensionStatusProjectionV1[] = []
+    for (const graph of state.packageGraphs) {
+      if (!packageAppliesAt(graph, directory)) continue
+      const nodes = [graph.root, ...graph.children].filter((node) => (node.kind as string) !== "bundle")
+      if (query.id && query.id !== graph.packageId && !nodes.some((node) => node.componentId === query.id)) continue
+      const key: PackageScopeKey = { packageId: graph.packageId, scopeKey: graph.effect?.projectPathHash ?? "" }
+      // 包账本的图不含 opencode-plugin 节点:运行代码组件按 packageId + scopeKey 从 host-code 运行视图接回同一个包。
+      const runtime = nodes.some((node) => node.kind === "plugin") ? undefined : hostCode.find((item) => item.packageId === key.packageId && item.scopeKey === key.scopeKey)
+      if (query.kind && !nodes.some((node) => (node.kind === "plugin" ? "opencode-plugin" : node.kind) === query.kind) && !(runtime && query.kind === "opencode-plugin")) continue
+      const enabled = packageNodeRecord(graph, graph.root, state.records)?.desiredState !== "disabled"
+      const authorization = enabled ? await deps.packageAuthorization?.(graph.packageId).catch(() => undefined) : undefined
+      let observed = true
+      const components: ExtensionComponentStatus[] = []
+      for (const node of nodes) {
+        const cacheKey = JSON.stringify([key.packageId, key.scopeKey, node.componentId, node.manifestDigest])
+        const read = enabled ? await componentReadiness(graph, node, key, authorization, reads, hostCode, directory, project) : { readiness: NOT_APPLICABLE, observed: true }
+        const item: ExtensionComponentStatus = { ...read.readiness, componentId: node.componentId, kind: (node.kind === "plugin" ? "opencode-plugin" : node.kind) as ExtensionComponentStatus["kind"], ...(node.kind === "mcp" ? { name: node.name } : {}) }
+        if (read.observed) {
+          lastObserved.set(cacheKey, item)
+          components.push(item)
+        } else {
+          observed = false
+          components.push(lastObserved.get(cacheKey) ?? item)
+        }
+      }
+      if (runtime) {
+        const componentId = `${graph.packageId}#host-code`
+        const cacheKey = JSON.stringify([key.packageId, key.scopeKey, componentId, graph.envelopeDigest])
+        const read = enabled ? hostCodeReadiness(runtime, { kind: "not_required" }) : { readiness: NOT_APPLICABLE, observed: true }
+        const item: ExtensionComponentStatus = { ...read.readiness, componentId, kind: "opencode-plugin" }
+        if (read.observed) {
+          lastObserved.set(cacheKey, item)
+          components.push(item)
+        } else {
+          observed = false
+          components.push(lastObserved.get(cacheKey) ?? item)
+        }
+      }
+      const readiness = aggregateReadiness(components)
+      out.push({
+        v: 1,
+        ...key,
+        revision: current,
+        observedAt,
+        installed: true,
+        enabled,
+        operation: deps.operations?.get(key) ?? IDLE,
+        readiness,
+        components,
+        observation: observed ? "current" : "unavailable",
+        display: projectExtensionDisplay({ installed: true, enabled, readiness }),
+        displayName: graph.displayName ?? graph.root.name,
+        surface: (graph.root.kind as string) === "bundle" ? "package" : "native",
+      })
+    }
+    return out
+  }
+
+  async function componentReadiness(
+    graph: PackageGraphV1,
+    node: PackageGraphV1["root"],
+    key: PackageScopeKey,
+    authorization: PackageAuthorizationResultV1 | undefined,
+    reads: ReturnType<typeof engineReads>,
+    hostCode: readonly HostCodeRuntimeView[],
+    directory: string,
+    project: { projectDir: string; root: string } | undefined,
+  ): Promise<{ readiness: ExtensionReadiness; observed: boolean }> {
+    const items = authorization?.ok ? authorization.items.filter((item) => item.componentId === node.componentId) : []
+    const missingKeys = items.flatMap((item) =>
+      (item.kind === "secret" && !item.saved) || (item.kind === "option" && item.required && !item.configured) ? [{ id: item.prerequisiteId, label: item.label }] : [],
+    )
+    const oauth = items.find((item) => item.kind === "mcp-oauth")
+    const failure = deps.authFailure?.(key, node.componentId)
+    const auth: ExtensionReadiness["auth"] = missingKeys.length
+      ? { kind: "needs_api_key", missingKeys }
+      : failure && (failure.code === "invalid_client" || failure.code === "unrecognized_client_id")
+        ? { kind: "client_config_error", code: failure.code, message: failure.message }
+        : oauth?.kind === "mcp-oauth"
+          ? oauth.status === "needs_auth" || !oauth.authenticated
+            ? failure?.code === "expired" ? { kind: "auth_expired" } : { kind: "needs_auth" }
+            : { kind: "authenticated" }
+          : { kind: "not_required" }
+    if (node.kind === "mcp") {
+      const listed = await reads.mcp()
+      if (!listed.ok) return { readiness: { auth, connection: { kind: "connecting" }, loaded: "unknown" }, observed: false }
+      const server = listed.items.find((item) => item.name === node.name)
+      const live = isRecord(server?.status) && typeof server.status.status === "string" ? server.status : undefined
+      if (!live) return { readiness: { auth, connection: { kind: "connecting" }, loaded: "unknown" }, observed: true }
+      const liveAuth: ExtensionReadiness["auth"] = live.status === "needs_auth" && auth.kind !== "needs_api_key" && auth.kind !== "client_config_error" ? { kind: "needs_auth" } : auth
+      if (live.status === "connected") {
+        const inventory = await reads.toolInventory()
+        const toolCount = inventory.ok
+          ? inventory.inventory.services.filter((service) => service.source === "mcp" && service.origin === node.name).reduce((sum, service) => sum + service.tools.length, 0)
+          : 0
+        return { readiness: { auth: liveAuth, connection: { kind: "connected", toolCount }, loaded: "loaded" }, observed: true }
+      }
+      if (live.status === "pending") return { readiness: { auth: liveAuth, connection: { kind: "connecting" }, loaded: "unknown" }, observed: true }
+      const dependency = deps.mcpDependencyError(directory, node.name)
+      const error = dependency ?? (typeof live.error === "string" ? live.error : undefined)
+      return { readiness: { auth: liveAuth, connection: { kind: "disconnected", ...(error ? { error } : {}), canReconnect: true }, loaded: "loaded" }, observed: true }
+    }
+    // §2.2-E:host-code 的换代 pending 不是本包的操作 —— 不转圈,沿用上次已知稳态。
+    if (node.kind === "plugin") return hostCodeReadiness(hostCode.find((item) => item.packageId === graph.packageId && item.scopeKey === key.scopeKey), auth)
+    if (node.kind === "skill" || node.kind === "agent" || node.kind === "command" || node.kind === "cloud") {
+      const verdict = await verify({ id: node.componentId, name: node.name, kind: node.kind, scope: graph.effect ? "project" : "global" } as InventoryRow, directory, project, reads)
+      return verdict.ok
+        ? { readiness: { auth, connection: { kind: "not_applicable" }, loaded: "loaded" }, observed: true }
+        : { readiness: { auth, connection: { kind: "not_applicable" }, loaded: "unknown" }, observed: false }
+    }
+    return { readiness: { auth, connection: { kind: "not_applicable" }, loaded: "not_applicable" }, observed: true }
+  }
+
   return {
+    status,
     async view(directory) {
       const target = typeof directory === "string" && directory.length > 0 ? directory : deps.defaultDirectory()
       return (await compute(target)).view
@@ -519,6 +750,44 @@ export type CodePuppySidecarHost = {
   languageServers(packageId: string, treeDigest: string | undefined): { sourceName: string; state: PackageLanguageStatusMessage["state"]; detail?: string }[]
 }
 
+/** agent 读的状态摘要:照抄投影,不重新判定(四处同源)。 */
+/**
+ * §4.1.3:诊断报告的唯一构造。投影按白名单重建(丢掉错误正文、账户名等自由文本),shell 只留程序名,
+ * 不留路径;任何一项不合白名单就整份失败,不交半份。
+ */
+export function buildDiagnosticsReport(input: {
+  version: string
+  channel: string
+  os: string
+  shell?: string
+  extensions: readonly ExtensionStatusProjectionV1[]
+  diagnostics: readonly HubDiagnosticEntry[]
+}): ExtensionDiagnosticsReport {
+  const shell = input.shell?.split("/").pop()
+  const report = decodeDiagnosticsReport({
+    version: input.version,
+    channel: input.channel,
+    os: input.os,
+    ...(shell ? { shell } : {}),
+    extensions: input.extensions,
+    diagnostics: input.diagnostics,
+  })
+  if (!report) throw new Error("diagnostics report could not be built")
+  return report
+}
+
+function statusItemOf(projection: ExtensionStatusProjectionV1): HubStatusItem {
+  return {
+    packageId: projection.packageId,
+    scopeKey: projection.scopeKey,
+    ...(projection.displayName ? { name: projection.displayName } : {}),
+    state: projection.display.state,
+    actions: [...projection.display.actions],
+    operation: projection.operation.kind,
+    observation: projection.observation,
+  }
+}
+
 export function createCodePuppySidecarHost(deps: {
   video?: (request: VideoBridgeRequest) => Promise<VideoBridgeReply>
   /** #1897:原生云工具的执行面(cloud-native-tools.ts)与云能力就绪态;缺席(测试宿主)⇒ 答 not-authenticated / logged-out。 */
@@ -534,6 +803,11 @@ export function createCodePuppySidecarHost(deps: {
   view: HubViewService
   requests: HubRequestStages
   installName(ref: HubInstallRequest["ref"]): string | undefined
+  /** #1994 AC-01:main 核实的安装主题(名字 + 来源),不依赖本 sidecar 先搜过;缺席(测试宿主)⇒ unavailable。 */
+  installSubject?(ref: string): Promise<{ ok: true; subject: { name: string; source: PluginSourceIdV1 }; referenceDigest: string } | { ok: false; code: "unknown_entry" | "unavailable" }>
+  /** #1994 AC-01:密钥遮盖失败的有界诊断环(只含闭集字段);缺席 ⇒ 空。 */
+  /** §4.1.3:与 IPC `extensions-diagnostics` 同一份报告(main 的同一个构造)。 */
+  diagnostics?(directory?: string): Promise<ExtensionDiagnosticsReport>
   packageAuthorization(packageId: string): Promise<PackageAuthorizationResultV1>
   searchSources(query: string): Promise<SourceSearchResultV1>
   install(request: HubInstallRequest): Promise<InstallOutcomeV1>
@@ -630,6 +904,35 @@ export function createCodePuppySidecarHost(deps: {
       }
       if (inbound.type === "codepuppy.hub.request.request") {
         reply(post, buildHubRequestReply(inbound.id, { record: deps.requests.get(inbound.requestId) }))
+        return true
+      }
+      if (inbound.type === "codepuppy.hub.status.request") {
+        // 认不出的 kind 不会命中任何组件 ⇒ 空列表(不是错误)。
+        deps.view.status({ directory: inbound.directory, ...(inbound.packageId ? { id: inbound.packageId } : {}), ...(inbound.kind ? { kind: inbound.kind as ExtensionComponentKind } : {}) }).then(
+          (items) => reply(post, buildHubStatusReply(inbound.id, { items: items.map(statusItemOf) })),
+          (error) => reply(post, buildHubStatusReply(inbound.id, { error: error instanceof Error ? error.message : String(error) })),
+        )
+        return true
+      }
+      if (inbound.type === "codepuppy.hub.diagnostics.request") {
+        const build = deps.diagnostics
+        if (!build) {
+          reply(post, buildHubDiagnosticsReply(inbound.id, { error: "unavailable" }))
+          return true
+        }
+        build(inbound.directory).then(
+          (report) => reply(post, buildHubDiagnosticsReply(inbound.id, { report })),
+          (error) => reply(post, buildHubDiagnosticsReply(inbound.id, { error: error instanceof Error ? error.message : String(error) })),
+        )
+        return true
+      }
+      if (inbound.type === "codepuppy.hub.install-subject.request") {
+        const resolve = deps.installSubject
+        if (!resolve) { reply(post, buildHubInstallSubjectReply(inbound.id, { ok: false, code: "unavailable" })); return true }
+        resolve(inbound.ref).then(
+          (result) => reply(post, buildHubInstallSubjectReply(inbound.id, result)),
+          () => reply(post, buildHubInstallSubjectReply(inbound.id, { ok: false, code: "unavailable" })),
+        )
         return true
       }
       if (inbound.type === "codepuppy.unattended.ack") {

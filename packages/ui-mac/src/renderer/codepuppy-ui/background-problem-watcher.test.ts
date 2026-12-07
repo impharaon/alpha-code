@@ -333,3 +333,103 @@ test("the document runtime's failed preparation row appears under its own label 
   expect(items()[0]?.textContent).not.toContain(DOCUMENT_RUNTIME_LAUNCH_SERVER)
   expect(items()[0]?.querySelector(".codepuppy-problems-act")?.textContent).toBe("重试")
 })
+
+// #1994 §4.3.3(样张 #hub-in-chat):已装扩展包的问题只读 main 的状态投影;包里的连接器不再按 `mcp.list` 再列一遍,
+// 恢复(已启用)即离开入口。投影由 `extensions.status()` 给出,变化经 `onStatusChanged` 推来。
+describe("#1994 package problems come from the extension status projection", () => {
+  type Projection = import("../../shared/extension-status-projection").ExtensionStatusProjectionV1
+  const projection = (packageId: string, displayName: string, display: Projection["display"], readiness: Projection["readiness"]): Projection => ({
+    v: 1, packageId, scopeKey: "", revision: 1, observedAt: 0, installed: true, enabled: true, operation: { kind: "idle" },
+    readiness, components: [{ ...readiness, componentId: `${packageId}#mcp`, kind: "mcp", name: packageId.replace(/^package:/, "") }], observation: "current", display, displayName,
+  })
+  const needsAuth = projection("package:supabase", "Supabase", { state: "needs_auth", actions: ["authorize"] }, { auth: { kind: "needs_auth" }, connection: { kind: "disconnected", canReconnect: true }, loaded: "loaded" })
+  const enabled = projection("package:supabase", "Supabase", { state: "enabled", actions: ["details"] }, { auth: { kind: "authenticated" }, connection: { kind: "connected", toolCount: 12 }, loaded: "loaded" })
+  const isolated = projection("package:superpowers", "superpowers", { state: "startup_isolated", actions: ["details", "retry"] }, { auth: { kind: "not_required" }, connection: { kind: "tripped", error: "load-failed" }, loaded: "tripped" })
+
+  // 归属只读投影:不给另一份已装列表(`ext.installedPackages`),有它也不该被读。
+  function extensionsApi(initial: readonly Projection[]) {
+    let current = initial
+    const listeners = new Set<() => void>()
+    const reads: string[] = []
+    ;(window as unknown as { api: unknown }).api = {
+      workspaceDefaultDir: async () => "/w",
+      extensions: {
+        status: async (query?: { directory?: string }) => (reads.push(query?.directory ?? ""), current),
+        onStatusChanged: (listener: () => void) => (listeners.add(listener), () => void listeners.delete(listener)),
+      },
+    }
+    return {
+      reads,
+      set(next: readonly Projection[], notify = true) {
+        current = next
+        if (notify) listeners.forEach((listener) => listener())
+      },
+    }
+  }
+
+  test("a package that needs sign-in is one attention item from the projection, not a second 连不上 from mcp.list", async () => {
+    const api = extensionsApi([needsAuth])
+    const source = engine({ supabase: { status: "failed", error: "401" } })
+    mount(source)
+    await settle()
+    expect(entryLabel()).toBe(countLabel(1))
+    await openList()
+    expect(items()).toHaveLength(1)
+    expect(items()[0]!.querySelector("b")?.textContent).toBe("Supabase 需要授权")
+    expect(items()[0]!.textContent).not.toContain(failed("supabase"))
+    const action = items()[0]!.querySelector<HTMLButtonElement>(".codepuppy-problems-act")!
+    expect(action.textContent).toBe("去授权")
+    action.click()
+    await settle()
+    expect(runtime.takePackageManagementRequest()).toEqual({ packageId: "package:supabase", stage: "prompt_oauth" })
+    runtime.setExtHubOpen(false)
+    // main 的投影一变成已启用,条目立即离开入口(不等 mcp.list)。
+    api.set([enabled])
+    await settle()
+    expect(entry()).toBeNull()
+    expect(toasts()).toHaveLength(0)
+  })
+
+  // R1 #9:原生单条连接器也归投影管 —— 不在 mcp.list 那边再列一次;没有包管理页,「查看」定位到连接器那一行。
+  test("a native single-connector entry is deduped by the projection's ownership and its action reaches the connector row", async () => {
+    const native = { ...projection("files", "Files", { state: "error", actions: ["reconnect", "details"] }, { auth: { kind: "not_required" }, connection: { kind: "disconnected", error: "boom", canReconnect: true }, loaded: "loaded" }), surface: "native" as const }
+    extensionsApi([{ ...native, components: [{ ...native.components[0]!, name: "files" }] }])
+    mount(engine({ files: { status: "failed", error: "boom" } }))
+    await settle()
+    await openList()
+    expect(items()).toHaveLength(1)
+    expect(items()[0]!.textContent).not.toContain(failed("files"))
+    const action = items()[0]!.querySelector<HTMLButtonElement>(".codepuppy-problems-act")!
+    expect(action.textContent).toBe("查看")
+    action.click()
+    await settle()
+    expect(runtime.takePackageManagementRequest()).toBeUndefined()
+    expect(runtime.takeHubLocateTarget("mcp:files")).toBe(true)
+    runtime.setExtHubOpen(false)
+  })
+
+  // R1 #8:连接器状态事件到来 ⇒ 包状态同一刻重读(不只等 main 的推送)。
+  test("an MCP status event re-reads the package projection", async () => {
+    const api = extensionsApi([needsAuth])
+    const source = engine({ supabase: { status: "failed", error: "401" } })
+    mount(source)
+    await settle()
+    expect(entryLabel()).toBe(countLabel(1))
+    const before = api.reads.length
+    api.set([enabled], false)
+    source.emit("mcp.status.changed")
+    await settle()
+    expect(api.reads.length).toBeGreaterThan(before)
+    expect(entry()).toBeNull()
+  })
+
+  test("a host-code package isolated at startup is listed as 启动异常,已暂停 with 重试", async () => {
+    extensionsApi([isolated])
+    mount(engine({}))
+    await settle()
+    await openList()
+    expect(items()[0]!.querySelector("b")?.textContent).toBe("superpowers 启动异常，已暂停")
+    expect(items()[0]!.querySelector(".codepuppy-problems-act")?.textContent).toBe("重试")
+    expect(toasts()).toHaveLength(0)
+  })
+})

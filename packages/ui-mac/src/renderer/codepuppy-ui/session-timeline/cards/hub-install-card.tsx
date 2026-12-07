@@ -8,6 +8,7 @@ import { openPackageManagement } from "../../../extensions/ext-hub-state"
 import { packageSections } from "../../../features/extensions/installed"
 import { PackageAccountDialog } from "../../../extensions/package-account-dialog"
 import { installedPackagePresentation, installSourceLabelKey, pluginInstallFailureDetail, pluginInstallFailureKey } from "../../../extensions/ext-package-presentation"
+import { HUB_SUBJECT_UNVERIFIED } from "../../../extensions/package-copy"
 import type { TimelineRow } from "../timeline-model"
 import { useTimelineIntents } from "./timeline-intents"
 import { redactText } from "./tool-redactor"
@@ -100,14 +101,22 @@ export function HubInstallCard(props: { row: HubInstallRow }) {
     const pack = current.pack
     const name = safeText(pack?.displayName ?? current.record?.displayName ?? pack?.rootComponentName ?? call.name)
     const record = current.record
-    const source = pack ? installedPackagePresentation(pack) : undefined
+    // #1994:来源没核验过的调用不借包账本的来源说话 —— 卡上只写「来源待核实」。
+    const source = pack && !call.unverified ? installedPackagePresentation(pack) : undefined
     const base = { name, source, detail: undefined as string | undefined, manage: undefined as string | undefined,
       packageId: pack?.packageId, login: undefined as Extract<AccountItem, { kind: "mcp-oauth" }> | undefined,
       token: undefined as Extract<AccountItem, { kind: "secret" }> | undefined }
     if (call.operation === "search")
       return { ...base, state: "search", title: t("codepuppy.timeline.hub.searching", { name }) }
+    // #1994:来源没核验过 —— 只说调用本身走到哪了,不读包账本、不说「已添加」。
+    if (call.unverified)
+      return call.phase === "running"
+        ? { ...base, source: undefined, state: "installing", title: t("codepuppy.timeline.hub.installing", { name }) }
+        : call.phase === "error"
+          ? { ...base, source: undefined, state: "failed", title: t("codepuppy.timeline.hub.installFailed") }
+          : { ...base, source: undefined, state: "result", title: t("codepuppy.timeline.hub.unverified") }
     // 等你允许 / 已拒绝:卡上写名称与真实来源(执行闸记在调用上的那一个);来源不认识就不写。
-    const recorded = installSourceLabelKey(call.source)
+    const recorded = call.unverified ? undefined : installSourceLabelKey(call.source)
     const approvalBase = { ...base, source: recorded ? { sourceKey: recorded, notRunning: [] } : undefined }
     if (call.approval === "waiting") return { ...approvalBase, state: "awaiting", title: t("codepuppy.timeline.hub.awaitingApproval", { name }) }
     if (call.approval === "declined") return { ...approvalBase, state: "declined", title: t("codepuppy.timeline.hub.declined", { name }) }
@@ -209,6 +218,9 @@ export function HubInstallCard(props: { row: HubInstallRow }) {
             <span>{t("codepuppy.timeline.hub.applying")}</span>
           </Show>
           <Show when={presentation().detail}>{(detail) => <span>{detail()}</span>}</Show>
+          <Show when={props.row.install.unverified}>
+            <span data-hub-subject="unverified">{HUB_SUBJECT_UNVERIFIED}</span>
+          </Show>
           <Show when={presentation().source}>
             {(source) => (
               <>

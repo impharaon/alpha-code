@@ -69,6 +69,15 @@ let mcpStates: Record<string, { status: string; error?: string }> = {}
 let authOutcome = "connected"
 let authPending: Promise<void> | undefined
 const hubListeners = new Set<() => void>()
+/** #1994:main 的唯一投影;undefined = 本宿主没有 extensions 面(旧推导)。 */
+let projections: unknown[] | undefined
+/** #1994 §4.3.4:本机其他工具里的候选(undefined = 本宿主没有导入面)。 */
+let externalCandidates: { candidateId: string; source: "claude" | "codex"; name: string; componentCount: number; alreadyInstalled: boolean }[] | undefined
+const externalImports: unknown[] = []
+const externalDiscovers: unknown[] = []
+/** #1994 R1 #12:存密钥的调用与存完之后 main 的投影(undefined = 不变)。 */
+const credentialSaves: unknown[] = []
+let projectionsAfterSave: unknown[] | undefined
 let secretFailure: string | undefined
 let stateFailure: string | undefined
 let leaveApplying = false
@@ -131,6 +140,28 @@ mock.module("../src/renderer/codepuppy-ui/providers", () => ({ useContractHealth
 Object.defineProperty(window, "api", {
   configurable: true,
   value: {
+    get extensions() {
+      if (projections === undefined && externalCandidates === undefined) return undefined
+      return {
+        status: async () => projections ?? [],
+        onStatusChanged: () => () => {},
+        saveCredentials: async (input: { packageId: string; scopeKey: string }) => {
+          credentialSaves.push(input)
+          if (projectionsAfterSave) projections = projectionsAfterSave
+          const status = (projections ?? []).find((item) => (item as { packageId: string }).packageId === input.packageId)
+          return { ok: true as const, status }
+        },
+        cancelPrerequisite: async () => ({ ok: false as const, code: "not_found" as const }),
+        discoverExternalCandidates: async (input: { source: "claude" | "codex" }) => {
+          externalDiscovers.push(input)
+          return (externalCandidates ?? []).filter((item) => item.source === input.source)
+        },
+        importSelectedCandidates: async (input: { candidateIds: string[] }) => {
+          externalImports.push(input)
+          return { ok: true as const, packageIds: input.candidateIds.map((id) => `package:${id}`), revision: 1 }
+        },
+      }
+    },
     openFilePicker: async (options: { title?: string }) => {
       calls.filePicker.push(options)
       return null
@@ -351,6 +382,12 @@ function mount(section: "connectors" | "skills" | "agents" = "connectors") {
   )
 }
 function reset() {
+  projections = undefined
+  externalCandidates = undefined
+  externalImports.splice(0)
+  externalDiscovers.splice(0)
+  credentialSaves.splice(0)
+  projectionsAfterSave = undefined
   setSidebarCollapsed(true)
   authStateForCase = LOGGED_OUT
   secretFailure = undefined
@@ -496,12 +533,13 @@ test("AC4 「添加 ▾」里是从文件夹导入 / 从 Git 地址导入 / 自�
   reset()
   mount("skills")
   const items = await openMenu(q("[data-more='add']"))
-  expect(items).toEqual(["folder", "git", "custom-connector", "agent"])
+  expect(items).toEqual(["folder", "git", "custom-connector", "agent", "external"])
   expect(qa("[data-menu] [data-menu-item]").map((item) => item.textContent)).toEqual([
     zh["codepuppy.ext.importFolder"],
     zh["codepuppy.ext.importGit"],
     zh["codepuppy.ext.customMcp"],
     zh["codepuppy.ext.importAgent"],
+    "从本机其他工具导入",
   ])
   // 文件夹 → main 的目录选择 + 导入(与原「导入」页的文件夹卡同一个入口)。
   click(q("[data-menu-item='folder']"))
@@ -523,6 +561,42 @@ test("AC4 「添加 ▾」里是从文件夹导入 / 从 Git 地址导入 / 自�
   await openMenu(q("[data-more='add']"))
   click(q("[data-menu-item='agent']"))
   await waitFor(() => expect(calls.filePicker).toEqual([{ title: zh["codepuppy.ext.importAgentPick"], extensions: ["md"] } as never]))
+})
+
+
+// #1994 §4.3.4(样张 #hub-import):外部导入只在用户点「添加 ▾ → 从本机其他工具导入」时出现;打开时一项都不勾,
+// 已安装的那行不能选,计数是项数与组件数,0 项时主按钮不可点;导入只交 main 给的候选编号。
+test("#1994 从本机其他工具导入:抽屉打开时一项都不勾,已安装不可选,计数与导入所选只交候选编号", async () => {
+  reset()
+  externalCandidates = [
+    { candidateId: "claude:github", source: "claude", name: "github", componentCount: 3, alreadyInstalled: true },
+    { candidateId: "claude:linear", source: "claude", name: "linear", componentCount: 2, alreadyInstalled: false },
+    { candidateId: "codex:figma", source: "codex", name: "figma", componentCount: 3, alreadyInstalled: false },
+  ]
+  mount("connectors")
+  await flush()
+  // 启动不读本机其他工具。
+  expect(externalDiscovers).toEqual([])
+  expect(q("[data-external-import]")).toBeNull()
+  await openMenu(q("[data-more='add']"))
+  click(q("[data-menu-item='external']"))
+  await waitFor(() => expect(qa("[data-import-row]")).toHaveLength(3))
+  expect(externalDiscovers.map((item) => (item as { source: string }).source).sort()).toEqual(["claude", "codex"])
+  const count = () => q("[data-import-count]")?.textContent
+  const submit = () => qa("[data-external-import-footer] button").find((node) => node.textContent?.includes("导入所选"))!
+  expect(count()).toBe("已选 0 项 · 0 个组件")
+  expect(submit().getAttribute("aria-disabled") === "true" || (submit() as HTMLButtonElement).disabled).toBe(true)
+  expect(qa("[data-import-pick] input").filter((input) => (input as HTMLInputElement).checked)).toHaveLength(0)
+  // 已安装那一行的勾选框不能点。
+  const installedPick = q("[data-import-pick='claude:github'] input") as HTMLInputElement
+  expect(installedPick.disabled || installedPick.closest("[aria-disabled='true']") !== null || installedPick.getAttribute("aria-disabled") === "true").toBe(true)
+  // 全选只勾可选的两行:2 项 · 5 个组件。
+  click(q("[data-import-select-all] input"))
+  await waitFor(() => expect(count()).toBe("已选 2 项 · 5 个组件"))
+  click(submit())
+  await waitFor(() => expect(externalImports).toHaveLength(1))
+  expect(externalImports[0]).toEqual({ candidateIds: ["claude:linear", "codex:figma"], scope: { kind: "global" } })
+  await waitFor(() => expect(q("[data-external-import]")).toBeNull())
 })
 
 test("AC5 每页顶部「已安装」一组,已装行的「…」含停用 / 移除 / 设置;应用自带的技能与助手在「系统」分段,隐藏 / 停用 / 自定义仍可用", async () => {
@@ -1147,6 +1221,57 @@ test("openPackageManagement opens the requested installed identity from another 
   expect(calls.packageState).toEqual([])
   openPackageManagement("package:removed")
   await waitFor(() => expect(q('[data-package-detail]')).toBeNull())
+})
+
+// #1994 §4.3.3(样张 #hub-stage-status / #hub-stage-oauth):管理页顶部两行状态只读 main 的投影;从问题入口点「去授权」
+// 带着 prompt_oauth 进来 ⇒ 授权对话框直接打开;账户段不再重复那一行登录。
+test("#1994 package management shows the two stage rows from the projection and opens the OAuth step on request", async () => {
+  reset()
+  const entry = await realInstalledPackage(1)
+  packageAuthorizationItems = [{ kind: "mcp-oauth", componentId: "mcp:supabase", prerequisiteId: "mcp:supabase#oauth", serviceName: "supabase", label: "Supabase", authenticated: false, status: "needs_auth" }]
+  const readiness = { auth: { kind: "needs_auth" }, connection: { kind: "not_applicable" }, loaded: "loaded" }
+  projections = [{ v: 1, packageId: entry.id, scopeKey: "", revision: 1, observedAt: 0, installed: true, enabled: true, operation: { kind: "idle" }, readiness, components: [{ ...readiness, componentId: "mcp:supabase", kind: "mcp" }], observation: "current", display: { state: "needs_auth", actions: ["authorize"] }, displayName: "Supabase" }]
+  mount("skills")
+  await waitFor(() => expect(q(`[data-installed-package="${entry.id}"]`)).toBeInstanceOf(HTMLElement))
+  openPackageManagement(entry.id, "connectors", undefined, "prompt_oauth")
+  await waitFor(() => expect(q("[data-stage-status]")).toBeInstanceOf(HTMLElement))
+  expect(q('[data-stage-row="account"]')?.textContent).toContain("未授权")
+  expect(q('[data-stage-row="account"] [data-stage-action="authorize"]')?.textContent).toBe("去授权")
+  expect(q('[data-stage-row="tools"]')?.textContent).toContain("授权后自动连接")
+  expect(q("[data-package-login]")).toBeNull()
+  await waitFor(() => expect(q("[data-stage-oauth]")).toBeInstanceOf(HTMLElement))
+  expect(q("[data-stage-oauth]")?.getAttribute("data-stage-phase")).toBe("intro")
+  expect(calls.installPackage).toEqual([])
+})
+
+// #1994 R1 #12:安装后带出来的那一串 —— 存完密钥再看投影,另一个组件还缺授权就接着打开授权框。
+test("#1994 after saving the install-time key the next missing OAuth step opens from the updated projection", async () => {
+  reset()
+  const entry = await realInstalledPackage(1)
+  packageAuthorizationItems = [
+    { kind: "secret", componentId: "mcp:keyed", prerequisiteId: "KEYED_TOKEN", serviceName: "keyed", label: "Keyed token", saved: false },
+    { kind: "mcp-oauth", componentId: "mcp:supabase", prerequisiteId: "mcp:supabase#oauth", serviceName: "supabase", label: "Supabase", authenticated: false, status: "needs_auth" },
+  ]
+  const needsKey = { auth: { kind: "needs_api_key", missingKeys: [{ id: "KEYED_TOKEN", label: "Keyed token" }] }, connection: { kind: "not_applicable" }, loaded: "loaded" }
+  const needsAuth = { auth: { kind: "needs_auth" }, connection: { kind: "not_applicable" }, loaded: "loaded" }
+  const ready = { auth: { kind: "not_required" }, connection: { kind: "connected", toolCount: 2 }, loaded: "loaded" }
+  const projection = (components: unknown[], readiness: unknown, display: unknown) => ({ v: 1, packageId: entry.id, scopeKey: "", revision: 1, observedAt: 0, installed: true, enabled: true, operation: { kind: "idle" }, readiness, components, observation: "current", display, displayName: "Supabase" })
+  projections = [projection([{ ...needsKey, componentId: "mcp:keyed", kind: "mcp" }, { ...needsAuth, componentId: "mcp:supabase", kind: "mcp" }], needsKey, { state: "needs_config", actions: ["configure", "get_api_key"] })]
+  projectionsAfterSave = [projection([{ ...ready, componentId: "mcp:keyed", kind: "mcp" }, { ...needsAuth, componentId: "mcp:supabase", kind: "mcp" }], needsAuth, { state: "needs_auth", actions: ["authorize"] })]
+  mount("skills")
+  await waitFor(() => expect(q(`[data-installed-package="${entry.id}"]`)).toBeInstanceOf(HTMLElement))
+  openPackageManagement(entry.id, "connectors", undefined, "prompt_api_key")
+  await waitFor(() => expect(q("[data-stage-api-key]")).toBeInstanceOf(HTMLElement))
+  expect(q("[data-stage-oauth]")).toBeNull()
+  const input = q<HTMLInputElement>("[data-stage-api-key] input")!
+  input.value = "tok-123"
+  input.dispatchEvent(new Event("input", { bubbles: true }))
+  await waitFor(() => expect(q<HTMLButtonElement>("[data-stage-save]")?.disabled).toBe(false))
+  q<HTMLButtonElement>("[data-stage-save]")!.click()
+  await waitFor(() => expect(credentialSaves).toHaveLength(1))
+  await waitFor(() => expect(q("[data-stage-oauth]")).toBeInstanceOf(HTMLElement))
+  expect(q("[data-stage-api-key]")).toBeNull()
+  expect(q("[data-stage-oauth]")?.getAttribute("data-stage-phase")).toBe("intro")
 })
 
 test("package management navigation survives a closed hub and a later reopen", async () => {
@@ -1875,4 +2000,33 @@ test("healthy extension records do not show a degraded-store warning", async () 
   await waitFor(() => expect(qa(".codepuppy-ext-tab")).toHaveLength(3))
   await flush()
   expect(q(".a-banner.warning")).toBeNull()
+})
+
+// #1994 §2.2-D:行只读 main 的投影;只有本包自己的操作在跑才转圈。别的包在装、连接器在连,都不让它转。
+test("#1994 a bystander package never spins; connecting is static and authorized-but-disconnected is named", async () => {
+  reset()
+  const entry = await realInstalledPackage(0)
+  mcpStates.github = { status: "pending" }
+  const projection = (state: string, operation: string = "idle") => ({
+    packageId: entry.id, scopeKey: "", installed: true, enabled: true, revision: 1,
+    operation: operation === "idle" ? { kind: "idle" } : { kind: operation, operationId: "op_1", startedAt: 0 },
+    components: [], observation: "current", display: { state, actions: [] },
+  })
+  projections = [projection("enabled")]
+  mount()
+  await waitFor(() => expect(q(`[data-installed-package="${entry.id}"]`)).toBeInstanceOf(HTMLElement))
+  // 连接器在引擎里 pending(别人的重载 / 探测)不是这个包的操作 ⇒ 不出现「正在生效」。
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  expect(q(`[data-installed-package="${entry.id}"]`)?.textContent).not.toContain("正在生效")
+  expect(q(`[data-installed-package="${entry.id}"] [data-tone="progress"]`)).toBeNull()
+  projections = [projection("connecting")]
+  for (const listener of hubListeners) listener()
+  await waitFor(() => expect(q(`[data-installed-package="${entry.id}"]`)?.textContent).toContain("正在连接工具"))
+  expect(q(`[data-installed-package="${entry.id}"] [data-tone="progress"]`)).toBeNull()
+  projections = [projection("authorized_disconnected")]
+  for (const listener of hubListeners) listener()
+  await waitFor(() => expect(q(`[data-installed-package="${entry.id}"]`)?.textContent).toContain("已授权 · 工具未连接"))
+  projections = [projection("enabled", "installing")]
+  for (const listener of hubListeners) listener()
+  await waitFor(() => expect(q(`[data-installed-package="${entry.id}"]`)?.textContent).toContain("正在安装"))
 })

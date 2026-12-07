@@ -411,8 +411,13 @@ export const TOOL_TEXT = {
   },
   codepuppy_hub_status: {
     readable: "codepuppy:hub_status",
-    description: "Read the installed package or catalog entry's actual state in this directory. Available is based on engine verification.",
-    args: { id: "Package ID or catalog ID" },
+    description: "Read installed extensions' actual state in this directory: the same status the Customization Center shows (enabled, needs configuration, needs login, authorized but tools not connected, isolated at startup). Without an id, list every installed package. Available is based on engine verification.",
+    args: { id: "Package ID or catalog ID; omit to list every installed package", kind: "Only components of this kind (mcp, skill, agent, command, plugin)" },
+  },
+  codepuppy_diagnostics: {
+    readable: "codepuppy:diagnostics",
+    description: "Read recent extension diagnostics recorded by the app (secret-masking failures with their phase and error code). Read-only; it never returns secrets, paths or tool output.",
+    args: {},
   },
 } as const
 

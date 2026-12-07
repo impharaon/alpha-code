@@ -1962,3 +1962,27 @@
   gap: 8px;
   align-items: center;
 }
+
+/* ── #1994 §4.3.4:「从本机其他工具导入」抽屉 ───────────────────────────────── */
+.codepuppy-ext-external-import {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.codepuppy-ext-external-import-f {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+.codepuppy-ext-external-import-f .grow {
+  flex: 1;
+  color: var(--a-text-secondary);
+  font-size: var(--a-text-sm);
+  font-variant-numeric: tabular-nums;
+}
+.codepuppy-ext-external-import-empty {
+  margin: 0;
+  color: var(--a-text-secondary);
+  font-size: var(--a-text-sm);
+}

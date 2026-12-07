@@ -7,6 +7,7 @@ import { packageStoreFixture } from "../../test-component/package-store-fixture"
 import { installDesktopPackageV1, readPackageAuthorizationV1, type PackageAdmissionDeps } from "./package-admission"
 import { installedPackages } from "./packages-store/queries"
 import { PACKAGE_MCP_OAUTH_REASON_CODES_V1, PACKAGE_MCP_OAUTH_RETRYABLE_REASONS_V1 } from "../shared/package-mcp-oauth"
+import { cancelOAuthPrerequisite, createOAuthAttemptTracker, createPackageMcpOauthEngineV1 } from "./package-mcp-oauth"
 
 test("OAuth status vocabulary keeps retryable and terminal states distinct", () => {
   expect(PACKAGE_MCP_OAUTH_REASON_CODES_V1.filter(code => !PACKAGE_MCP_OAUTH_RETRYABLE_REASONS_V1.includes(code) && code !== "mcp-oauth-ready")).toEqual(["mcp-oauth-profile-invalid"])
@@ -32,4 +33,75 @@ test("V2 content with an optional login installs on without authorizing, and its
     expect(reads).toEqual(["supabase"])
     expect(await readPackageAuthorizationV1(manifest.id, { ...deps, mcpOauthEngine: undefined })).toMatchObject({ ok: true, items: [{ kind: "mcp-oauth", authenticated: false, status: "unavailable" }] })
   } finally { await ledger.close(); rmSync(directory, { recursive: true, force: true }) }
+})
+
+// ── #1994 D-1 / D-2:重置授权配置与 main 侧的尝试跟踪 ─────────────────────────────────────────────
+function fakeEngine(connections: { type: string; id: string; method?: string }[], attempts: Record<string, { status: string; message?: string }> = {}) {
+  const calls: string[] = []
+  const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = new Request(input, init)
+    const path = new URL(request.url).pathname
+    calls.push(`${request.method} ${path}`)
+    const json = (body: unknown) => Response.json({ location: { directory: "x" }, data: body })
+    if (request.method === "GET" && path === "/api/mcp")
+      return json([{ name: "github", integrationID: "int_github", status: { status: "needs_auth" } }, { name: "other", integrationID: "int_other", status: { status: "connected" } }])
+    if (request.method === "GET" && path === "/api/integration/int_github")
+      return json({ id: "int_github", name: "github", methods: [], connections: connections.map((c) => ({ label: c.id, ...c })) })
+    const attempt = /^\/api\/integration\/int_github\/connect\/oauth\/([^/]+)$/.exec(path)
+    if (attempt && request.method === "GET") return json({ ...attempts[attempt[1]!], time: { created: 0, expires: 1 } })
+    if (attempt && request.method === "DELETE") return new Response(null, { status: 204 })
+    if (request.method === "DELETE" && path.startsWith("/api/credential/")) return new Response(null, { status: 204 })
+    return new Response("not found", { status: 404 })
+  }) as typeof fetch
+  return { calls, engine: createPackageMcpOauthEngineV1(async () => ({ url: "http://127.0.0.1:1", password: "" }), fetchImpl) }
+}
+
+test("#1994 reset cancels the attempt first, then removes only this connector's OAuth credential rows", async () => {
+  const { calls, engine } = fakeEngine([
+    { type: "credential", id: "cred_oauth", method: "oauth" },
+    { type: "credential", id: "cred_key", method: "key" },
+    { type: "env", id: "GITHUB_TOKEN" },
+  ])
+  expect(await engine.resetClient!("github", "att_1")).toEqual({ ok: true })
+  const mutations = calls.filter((call) => !call.startsWith("GET"))
+  expect(mutations).toEqual(["DELETE /api/integration/int_github/connect/oauth/att_1", "DELETE /api/credential/cred_oauth"])
+  expect(await engine.resetClient!("missing")).toMatchObject({ ok: false })
+})
+
+test("#1994 main follows a tracked attempt to its terminal state; client rejection is kept per connector, success clears it", async () => {
+  const { engine } = fakeEngine([], {
+    att_bad: { status: "failed", message: "[codepuppy:unrecognized_client_id] Unrecognized client_id" },
+    att_ok: { status: "complete" },
+    att_wait: { status: "pending" },
+  })
+  let changes = 0
+  const tracker = createOAuthAttemptTracker(engine, () => changes++, async () => {})
+  const key = { packageId: "package:github", scopeKey: "" }
+  tracker.track({ ...key, componentId: "mcp", serviceName: "github", integrationID: "int_github", attemptID: "att_bad" })
+  await Bun.sleep(5)
+  expect(tracker.failure(key, "mcp")).toEqual({ code: "unrecognized_client_id", message: "Unrecognized client_id" })
+  expect(tracker.failure({ packageId: "package:other", scopeKey: "" }, "mcp")).toBeUndefined()
+  tracker.track({ ...key, componentId: "mcp", serviceName: "github", integrationID: "int_github", attemptID: "att_ok" })
+  await Bun.sleep(5)
+  expect(tracker.failure(key, "mcp")).toBeUndefined()
+  expect(changes).toBeGreaterThanOrEqual(2)
+  tracker.clear(key, "mcp")
+  expect(tracker.lastAttempt(key, "mcp")).toBeUndefined()
+})
+
+// #1994 R1 #1:取消「切换账户」(或安装后的授权框)只结束进行中的尝试 —— 已登录的账户凭据必须还在。
+test("#1994 cancelling a prerequisite ends only the in-flight attempt and keeps the stored OAuth credential", async () => {
+  const { calls, engine } = fakeEngine([{ type: "credential", id: "cred_oauth", method: "oauth" }], { att_switch: { status: "pending" } })
+  const tracker = createOAuthAttemptTracker(engine, () => {}, () => new Promise(() => {}))
+  const key = { packageId: "package:github", scopeKey: "" }
+  tracker.track({ ...key, componentId: "mcp", serviceName: "github", integrationID: "int_github", attemptID: "att_switch" })
+  await cancelOAuthPrerequisite(engine, tracker, key, "mcp")
+  const mutations = calls.filter((call) => !call.startsWith("GET"))
+  expect(mutations).toEqual(["DELETE /api/integration/int_github/connect/oauth/att_switch"])
+  expect(mutations.some((call) => call.startsWith("DELETE /api/credential/"))).toBe(false)
+  expect(tracker.lastAttempt(key, "mcp")).toBeUndefined()
+  // 没有进行中的尝试:什么都不发。
+  calls.length = 0
+  await cancelOAuthPrerequisite(engine, tracker, key, "mcp")
+  expect(calls.filter((call) => !call.startsWith("GET"))).toEqual([])
 })

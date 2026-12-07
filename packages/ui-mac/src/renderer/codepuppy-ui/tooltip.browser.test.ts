@@ -77,9 +77,11 @@ for (const theme of ["dark", "light"] as const) {
         await page.addStyleTag({ content: css })
         if (input === "hover") await chip.hover()
         if (input === "keyboard") {
-          // Tab from the preceding native button into the actual model chip.
+          // Tab from the preceding visible native button into the actual model chip.
           await chip.evaluate((node) => {
-            const buttons = [...document.querySelectorAll("button")]
+            const buttons = [...document.querySelectorAll("button")].filter(
+              (button) => !button.disabled && button.getClientRects().length > 0,
+            )
             buttons[buttons.indexOf(node as HTMLButtonElement) - 1]!.focus()
           })
           await page.keyboard.press("Tab")

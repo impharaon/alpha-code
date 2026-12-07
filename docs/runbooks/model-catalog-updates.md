@@ -76,7 +76,7 @@ review_after: 2027-02-23
 9. **探针**(每个都要;测试租户见 alpha-platform `docs/runbooks/production-test-account.md`,要另行授权):
    1. 不带凭据 `GET /v1/models`:列表是新当代,旧 id 不在列。
    2. 每个新 / 改动的模型各发一条最小消息:上游与台账那行一致,预留快照里的单价与配置一致。
-   3. 流式调用与 `usage` 回传核验:新 / 改动模型覆盖全部已声明思考档位(开 / 关 / 默认)各跑一次流式调用,并在 `aliyun-advisor` 只读核对 `route_usage_suspended` 表 `WHERE reviewed_at IS NULL` 保持零新增(尤其只有单条 OpenRouter 路由的模型);若触发停收,按 alpha-platform `docs/runbooks/route-suspension-recovery.md` 排查,禁止盲目解停。
+   3. 流式调用与 `usage` 回传核验:新 / 改动模型覆盖全部已声明思考档位(开 / 关 / 默认)各跑一次流式调用,并在 `aliyun-advisor` 只读核对 `route_usage_suspended` 表 `WHERE reviewed_at IS NULL` 保持零新增(尤其只有单条 OpenRouter 路由的模型);若触发停收,按平台仓 `docs/runbooks/route-suspension-recovery.md` 排查,禁止盲目解停。
    4. 旧 id 经 `aliases` 由新 id 接住。
    5. 至少一个**只走 OpenRouter 的模型**:所有 OpenRouter 腿都经网关的告警中继发出(内联调用被上游拒收),无需配置,但探针必须覆盖;
       国际版专属 id 要用**国际版租户**验证(新建的生产测试租户落在大陆版,看不到它们),并核对大陆版租户请求它被拒。

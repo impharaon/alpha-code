@@ -89,7 +89,7 @@ test("a truth entry missing at start (unmounted volume) stays opened and in the 
 
 test("the firmlink spelling of HOME is refused by runtime and the production planner", async () => {
   const dependencies = JSON.parse(readFileSync(join(import.meta.dir, "../../package.json"), "utf8")).dependencies
-  const built = await Bun.build({ entrypoints: [join(import.meta.dir, "workspace-identity-firmlink.fixture.ts")], target: "node", format: "esm", external: Object.keys(dependencies).filter((name) => name !== "@codepuppy/contracts-consumer") })
+  const built = await Bun.build({ entrypoints: [join(import.meta.dir, "workspace-identity-firmlink.fixture.ts")], target: "node", format: "esm", external: Object.keys(dependencies).filter((name) => name !== "@codepuppy/contracts-consumer" && name !== "@codepuppy/kernel") })
   expect(built.success, built.logs.map(String).join("\n")).toBe(true)
   const script = join(root, "firmlink.mjs")
   writeFileSync(script, new Uint8Array(await built.outputs[0]!.arrayBuffer()))

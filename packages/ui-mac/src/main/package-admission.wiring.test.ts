@@ -41,7 +41,7 @@ test("ledger admission decoder, prerequisites, tamper, stale, replay, secrets, g
   })
   const output = `${result.stdout.toString()}${result.stderr.toString()}`
   if (result.exitCode !== 0) throw new Error(output)
-  // The v2 admission suite: 12 ledger-backed checks (`#1889` catalog install-state/upgrade/tombstone; `#1935` non-curated catalog origin & listing upstreamOrigin).
-  expect(output).toMatch(/\b12 pass\b/)
+  // The v2 admission suite: 15 ledger-backed checks (`#1889` catalog install-state/upgrade/tombstone; `#1935` non-curated catalog origin & listing upstreamOrigin; `#1995` platform package install, pre-download stop, idle/deadline download).
+  expect(output).toMatch(/\b15 pass\b/)
   expect(output).toMatch(/\b0 fail\b/)
 }, 120_000)

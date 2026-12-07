@@ -482,6 +482,25 @@ describe("managed cap (OpenCode 2 managed documents)", () => {
     expect(systemManagedPolicyDir("darwin")).toBe("/Library/Application Support/opencode")
     expect(systemManagedPolicyDir("linux")).toBe("/etc/opencode")
   })
+
+  // #1994 (DESIGN-desktop-sole-authority-and-ux §4.1.1): M1–M5 read a non-hosted engine. Under a Code Puppy bootstrap the
+  // upstream system directory and MDM preferences are not Code Puppy's sources: the same managed deny that M1 caps on is
+  // not read, and the cap is the empty set.
+  test("M7 hosted: the upstream system directory and MDM preferences are not read; the cap is empty", async () => {
+    const { publishTestBootstrap, unpublishTestBootstrap } = await import("../../../ui-mac/test-component/codepuppy-bootstrap-fixture")
+    const systemDir = tmpdir("codepuppy-managed-system-")
+    writeManaged(systemDir, { permissions: [{ action: ID_MCP_PAID, resource: "*", effect: "deny" }] })
+    const preferences = { source: "mobileconfig:test", text: JSON.stringify({ permissions: [{ action: ID_MCP_PAID, resource: "*", effect: "deny" }] }) }
+    const before = await readManagedPolicy({ systemDir, preferences })
+    expect(before.status === "ok" && managedCapDenies(ID_MCP_PAID, before.ruleset)).toBe(true)
+    publishTestBootstrap({ globalRoot: tmpdir("codepuppy-managed-hosted-") })
+    try {
+      expect(await readManagedPolicy({ systemDir, preferences })).toEqual({ status: "ok", ruleset: [], sources: [] })
+      expect(await readManagedPolicy()).toEqual({ status: "ok", ruleset: [], sources: [] })
+    } finally {
+      unpublishTestBootstrap()
+    }
+  })
 })
 
 describe("store service (what registerPolicy and the RPC share)", () => {

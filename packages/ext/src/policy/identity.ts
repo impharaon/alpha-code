@@ -15,9 +15,12 @@ import type { DocumentPythonEnvironment } from "../../../util/src/codepuppy-docu
 //                plugin identity below, never the server's identity or authority.
 //   · builtin  — the tool was already in the registry when the extension's first transform ran, i.e. it came from
 //                OpenCode's internal plugins that activate before configured plugins ⇒ `builtin::<id>`
-//                (`host::<id>` for the two MCP resource tools, the identity v1 gave them, so saved records keep
-//                matching). If any non-builtin plugin activates before the extension, early tools cannot be told
-//                apart from that plugin's, so they fall to the next rule instead (fail-closed: plugin class asks).
+//                If any non-builtin plugin activates before the extension, early tools cannot be told apart from
+//                that plugin's, so they fall to the next rule instead (fail-closed: plugin class asks).
+//   · host     — #1994 §4.1.2: an engine management tool the extension moved under `codepuppy` (upstream-rehome.ts):
+//                it carries the mark that module mints, and the upstream ID it was moved from is in the early registry
+//                ⇒ `host::<name>`. A same-named tool from anyone else has no mark and stays a plugin tool. A configured MCP
+//                server whose name normalizes to `codepuppy` is isolated: its tools are neither MCP nor first-party.
 //   · plugin   — everything else ⇒ `plugin:<origin>:<id>`; the extension's own tools carry the extension's module path
 //                as origin (v1 used the loader spec, which is that path) and `codepuppy-bundled` authority only when
 //                the bundled manifest verifies; any other tool's origin is unknown ("").
@@ -38,6 +41,8 @@ import { canonicalJsonDigest } from "./store"
 import { mcpBindingDigest, type McpEntry } from "./resolver"
 import type { ToolTransportFact } from "./risk"
 import type { ToolRule } from "@codepuppy/kernel"
+import { REHOMED_TOOL_NAMESPACES } from "../../../ui-mac/src/main/upstream-perception-dispositions"
+import { REHOMED_NAMESPACE, rehomedFrom } from "../upstream-rehome"
 
 const aliases: Readonly<Record<string, string>> = { Bash: "shell", Read: "read", Write: "write", Edit: "edit", MultiEdit: "edit", Glob: "glob", Grep: "grep", LS: "list", NotebookRead: "read", NotebookEdit: "edit", WebFetch: "webfetch", WebSearch: "websearch", TodoWrite: "todo", AskUserQuestion: "question", Agent: "subagent", Task: "subagent", Skill: "skill", KillShell: "shell_cancel", BashOutput: "shell_read" }
 /** Codex spellings of the same built-ins, for tool rules only: hook payloads keep the Claude names above. */
@@ -115,8 +120,8 @@ export function mcpEffectiveName(server: string, tool: string) {
   return `${mcpNamespace(server)}_${normalizeToolName(tool)}`
 }
 
-/** v1 identities of the MCP resource tools; OpenCode 2 ships them as internal tools under the same names. */
-const HOST_TOOLS = new Set(["list_mcp_resources", "read_mcp_resource"])
+/** The engine's management tools (main's ledger): host identities, as v1 gave the MCP resource tools. */
+const hostNamespace = (namespace: string | undefined) => namespace !== undefined && REHOMED_TOOL_NAMESPACES.includes(namespace)
 
 /** The Code Mode runner is rebuilt per snapshot and never registered; its calls reach `execute.before` as `execute`. */
 export const CODE_MODE_TOOL = "execute"
@@ -197,12 +202,27 @@ export function toolFacts(tool: RegisteredTool, input: IdentityInput): ToolFacts
   const technicalId = tool.id
   const permission = tool.options?.permission ?? tool.id
   const namespace = tool.options?.namespace
+  const upstream = rehomedFrom(tool)
+  if (upstream !== undefined && namespace === REHOMED_NAMESPACE && input.early?.has(upstream) && !input.earlyAmbiguous)
+    return {
+      technicalId,
+      permission,
+      identity: { source: "host", origin: "", name: tool.name },
+      authority: { kind: "not-asserted" },
+      bindingDigest: APP_BUILTIN_BINDING_DIGEST,
+      location: { kind: "local" },
+    }
   let borrowed = false
   if (namespace !== undefined) {
     // Several configured servers can normalize to one namespace (`docs.svc`, `docs_svc`): each is tried; the tool is a
     // plugin tool only when none of them registered it (review R1/2).
     for (const [server, entry] of input.mcp) {
       if (mcpNamespace(server) !== namespace.replaceAll(".", "_")) continue
+      // #1994: `codepuppy` is Code Puppy's own namespace; a server normalizing to it vouches for nothing there.
+      if (mcpNamespace(server) === REHOMED_NAMESPACE) {
+        borrowed = true
+        continue
+      }
       // slice E2 (ADR-041): registered by the MCP layer for this server, under the effective name the registry gave it
       // then. The key does not move afterwards, while a listed tool's `options` (namespace included) is shared and
       // writable through a plugin's editor.get (review R1/1) — so the key, not the namespace, says whose tool it is.
@@ -233,14 +253,14 @@ export function toolFacts(tool: RegisteredTool, input: IdentityInput): ToolFacts
     return {
       technicalId,
       permission,
-      identity: HOST_TOOLS.has(tool.name)
+      identity: hostNamespace(namespace)
         ? { source: "host", origin: "", name: tool.name }
         : { source: "builtin", origin: "", name: technicalId },
       authority: { kind: "not-asserted" },
       bindingDigest: APP_BUILTIN_BINDING_DIGEST,
       location: { kind: "local" },
     }
-  const own = input.bundled?.tools.has(technicalId) ? input.bundled : undefined
+  const own = !borrowed && input.bundled?.tools.has(technicalId) ? input.bundled : undefined
   // #1897 (D-11, ADR-041 amendment): a native cloud tool is minted only when the bundled manifest (SHA-verified) lists it
   // AND it is on CLOUD_NATIVE_TOOLS. A third-party plugin with the same name has no `own` and stays not-asserted.
   if (own && isCloudNativeTool(technicalId)) {
@@ -264,6 +284,24 @@ export function toolFacts(tool: RegisteredTool, input: IdentityInput): ToolFacts
     location: { kind: "local" },
     ...(own?.readable.get(technicalId) ? { readable: own.readable.get(technicalId) } : {}),
   }
+}
+
+/**
+ * #1994 (DESIGN-desktop-sole-authority-and-ux §4.4.2 point 7): how often a call's output needs a fresh secret collection.
+ * `state-read` and `managed-catalog` tools write nothing a protected source holds, so they may reuse a refresh within the
+ * same turn and collection epoch; anything else — shell, write, other plugins, MCP servers — refreshes at begin and end.
+ * Trust comes from the verified first-party identity and authority, never from the name: a third party's same-named tool
+ * is `may-mutate-disk`. `codepuppy_hub_search` updates main's signed catalog cache, which no protected source holds.
+ */
+export type SecretRefreshClass = "state-read" | "managed-catalog" | "may-mutate-disk"
+const STATE_READ_TOOLS: ReadonlySet<string> = new Set(["codepuppy_hub_status", "codepuppy_access", "codepuppy_diagnostics"])
+const MANAGED_CATALOG_TOOLS: ReadonlySet<string> = new Set(["codepuppy_hub_search"])
+
+export function secretRefreshClass(facts: { readonly identity: ToolIdentity; readonly authority: ToolAuthority } | undefined): SecretRefreshClass {
+  if (facts?.identity.source !== "plugin" || facts.authority.kind !== "codepuppy-bundled") return "may-mutate-disk"
+  if (STATE_READ_TOOLS.has(facts.identity.name)) return "state-read"
+  if (MANAGED_CATALOG_TOOLS.has(facts.identity.name)) return "managed-catalog"
+  return "may-mutate-disk"
 }
 
 /** The Code Mode runner's identity: a builtin. Its child calls are judged one by one. */

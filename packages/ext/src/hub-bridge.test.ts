@@ -4,7 +4,7 @@ import { delegatePackageManagerShell } from "./hub-bridge"
 import type { PreparedShellDelegate, PreparedShellExecution } from "@opencode/plugin/codepuppy-package-manager"
 // REQ-234 `#1531`:ext 侧 parentPort 请求簿记(hub-bridge.ts)。假 port 只替换 Electron 的 parentPort 那两样(postMessage / on),
 // 应答由 main 侧**生产**构造器(buildHubViewReply / buildHubRequestReply / buildReloadRequest)造 —— 合同只有一份。
-import { describe, expect, test } from "bun:test"
+import { describe, expect, spyOn, test } from "bun:test"
 import {
   buildHubRequestReply,
   buildHubViewReply,
@@ -442,4 +442,28 @@ test("native source sync settles by id and reports unavailable without a port", 
   expect(await failed).toBeUndefined()
   expect(bridge.nativeStates()).toEqual([state])
   expect(await createHubBridge(undefined, { log: () => {} }).syncNativeSources({ directory: "/w", sources: [] })).toBeUndefined()
+})
+
+// Fast layer, #1994 (DESIGN-desktop-sole-authority-and-ux §4.2.2): main's revision notice only marks this process's own
+// snapshot root dirty; a notice carrying anything else (a path, a bad revision) never reaches the cache.
+test("a runtime snapshot notice reaches this process's snapshot cache; malformed notices are dropped", async () => {
+  const { publishTestBootstrap, unpublishTestBootstrap } = await import("../../ui-mac/test-component/codepuppy-bootstrap-fixture")
+  const { runtimeSnapshotCache } = await import("../../ui-mac/src/shared/extension-runtime-snapshot-read")
+  const globalRoot = "/tmp/codepuppy-snapshot-notice"
+  publishTestBootstrap({ globalRoot })
+  const notify = spyOn(runtimeSnapshotCache(), "notify").mockImplementation(() => {})
+  try {
+    const wire = fakePort()
+    const lines: string[] = []
+    createHubBridge(wire.port, { log: (line) => void lines.push(line) })
+    wire.deliver({ type: "codepuppy.runtime-snapshot.changed", revision: 7 })
+    expect(notify.mock.calls).toEqual([[globalRoot, 7]])
+    for (const bad of [{ revision: 8, path: "/elsewhere" }, { revision: -1 }, { revision: "9" }, {}]) wire.deliver({ type: "codepuppy.runtime-snapshot.changed", ...bad })
+    expect(notify).toHaveBeenCalledTimes(1)
+    expect(lines).toEqual(Array(4).fill("[@codepuppy/ext] dropped a malformed runtime snapshot notice"))
+    expect(wire.sent).toEqual([])
+  } finally {
+    notify.mockRestore()
+    unpublishTestBootstrap()
+  }
 })

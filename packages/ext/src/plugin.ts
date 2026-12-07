@@ -1,5 +1,5 @@
 import { NEUTRALIZED_MCP_SERVER } from "../../ui-mac/src/main/mcp-default-deny"
-import { readRuntimeSnapshot } from "../../ui-mac/src/shared/extension-runtime-snapshot-read"
+import { readRuntimeSnapshot, runtimeSnapshotCache } from "../../ui-mac/src/shared/extension-runtime-snapshot-read"
 import { registerExecutionPolicy, type ExecutionBinding } from "./policy/execution"
 import { registerPackageHooks } from "./plugin-package-hooks"
 import { registerPackageInvocations } from "./plugin-package-invocation"
@@ -10,12 +10,13 @@ import { DOCUMENT_PYTHON_HOST, documentHost, documentPythonEnvironmentFor } from
 import { declaredFirstPartyTools } from "../../core/src/mcp/codepuppy-first-party-mcp"
 import { checkCodePuppyOfficeMcpSafety } from "../../ui-mac/src/shared/office-advisories"
 import { createCloudVideoTool } from "./video-understanding"
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs"
-import { delimiter, dirname, join } from "node:path"
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs"
+import { delimiter, dirname, join, resolve, sep } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import type { Plugin } from "@opencode/plugin"
 import { codepuppyBootstrap, routePlatformUrl } from "../../util/src/codepuppy-bootstrap"
 import { registerPolicy } from "./policy/index"
+import { registerUpstreamRehome } from "./upstream-rehome"
 import {
   projectDirectoryIdentity,
   readProjectExtensionsConsent,
@@ -47,11 +48,10 @@ import { postActivationTail } from "./post-activation-tail"
 import type { AgentEditor } from "@opencode/plugin/promise/agent"
 import type { ProviderEditor } from "@opencode/plugin/promise/provider"
 import type { SkillEditor } from "@opencode/plugin/promise/skill"
-import { allInstalledPluginSkills, allInstalledPluginPackages, installedPluginSkill } from "./plugin-package-skills"
+import { allInstalledPluginSkills, allInstalledPluginPackages } from "./plugin-package-skills"
 import { renderPluginText } from "@codepuppy/kernel"
 import { Skill } from "../../schema/src/skill"
 import { AbsolutePath } from "../../schema/src/schema"
-import { readPackageAllowSet } from "./gen-skill-paths"
 import { enabledPluginBinDirectories, managedMcpAllowedHere, managedSkillAllowedHere, managedSkillIdentity } from "./package-scope"
 import { modelFacts } from "./model-facts"
 import {
@@ -70,7 +70,6 @@ import { providerAllowList, providerAllowTail, refuseOutsideProviderAllowList } 
 import { inProcessEngine } from "../../ui-mac/src/main/in-process-engine"
 import { PROJECT_HIDDEN_DIR } from "../../ui-mac/src/shared/project-hidden-dir"
 import { memoryContextSegment } from "./memory-context"
-import { nativeFileBlocked, nativeFileKey, type NativeFileSource } from "../../schema/src/codepuppy-project-config"
 
 // ── `#1665` I2:进程级对象(定制中心桥 + 重载调度器)──────────────────────────────────────────────
 // OpenCode 2 给**每个 Location** 各求值一次本模块(开工实测:两个目录 ⇒ 求值 2 次、setup 2 次;重载后再各 1 次;Node 下
@@ -112,8 +111,23 @@ const DEFAULT_WEBSEARCH_PROVIDER = "exa"
  */
 const RELOAD_POKE_EVENTS = ["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"] as const
 
-/** 引擎继承的 Claude / Agents 技能目录(core config/plugin/compatibility.ts 读 `<根>/.claude/skills`、`<根>/.agents/skills`)。 */
-const INHERITED_SKILL = /[\\/]\.(claude|agents)[\\/]skills[\\/]/
+/** §4.1.1 source ②: this Location's `.codepuppy/skills`, as written and as its canonical realpath (aliases such as /var → /private/var). */
+function projectSkillRoots(directory: string): string[] {
+  const root = resolve(directory, PROJECT_HIDDEN_DIR, "skills")
+  try {
+    return [...new Set([root, realpathSync(root)])]
+  } catch {
+    return [root]
+  }
+}
+function withinAny(path: string, roots: readonly string[]): boolean {
+  if (path.startsWith("skill://")) return false
+  const candidates = [resolve(path)]
+  try {
+    candidates.push(realpathSync(path))
+  } catch {}
+  return candidates.some((candidate) => roots.some((root) => candidate.startsWith(root + sep)))
+}
 
 const log = (line: string) => console.log(line)
 const error = (line: string) => console.error(line)
@@ -154,6 +168,8 @@ export const CodePuppyExt: Plugin.Plugin = {
     }
     try {
       cleanups.push(await registerExecutionPolicy(context, processState().executionBindings))
+      // #1994 §4.1.2:引擎自带的管理 / 资源工具移到 `codepuppy` namespace —— 排在 registerPolicy 的早期登记之后、seal 的包装之前(I3)。
+      await registerUpstreamRehome(context)
       // REQ-157 `#1284`:装载回执 —— 登记簿在 import 时已按上限校验过;这里只在 VERBOSE 下把库存打出来。
       if (bootstrap.switches.extVerbose) log(`[@codepuppy/ext] context injections:\n${renderInventory()}`)
       // sidecar 初始化批次先复验 main 派生 root 的 canonical 身份;缺失、相对、退休根或 alias 都拒绝(环境错 = 结构性失败,让本插件 failed)。
@@ -167,7 +183,8 @@ export const CodePuppyExt: Plugin.Plugin = {
         // I-05: each enabled plugin's bin/ is on PATH for this project's shell commands, after the inherited PATH so system commands retain precedence.
         const root = codepuppyBootstrap().paths.globalRoot
         const project = projectDirectoryIdentity(directory)
-        const bins = enabledPluginBinDirectories(allInstalledPluginPackages(root), readPackageAllowSet(root), project.status === "project" ? project.directory : undefined,
+        const index = runtimeSnapshotCache().get(root)
+        const bins = enabledPluginBinDirectories(allInstalledPluginPackages(root, index), index?.allowSet, project.status === "project" ? project.directory : undefined,
           (path) => { try { return statSync(path).isDirectory() } catch { return false } })
         const pathKey = Object.keys(event.env).find((key) => key.toUpperCase() === "PATH") ?? "PATH"
         if (bins.length) event.env[pathKey] = [...(event.env[pathKey] ? [event.env[pathKey]] : []), ...bins].join(delimiter)
@@ -181,9 +198,9 @@ export const CodePuppyExt: Plugin.Plugin = {
         return identity.status === "project" ? identity : null
       }
       const project = projectRootFor(directory)
-      const skillAllowed = (skill: { path: string }) => {
-        const managed = managedSkillIdentity(skill.path, bootstrap.paths.globalRoot)
-        return !managed || managedSkillAllowedHere(managed, readPackageAllowSet(bootstrap.paths.globalRoot), projectRootFor(directory)?.directory)
+      const skillAllowed = (skill: { path: string }, index = runtimeSnapshotCache().get(bootstrap.paths.globalRoot)) => {
+        const managed = managedSkillIdentity(skill.path, bootstrap.paths.globalRoot, index)
+        return !managed || managedSkillAllowedHere(managed, index?.allowSet, projectRootFor(directory)?.directory)
       }
 
       // #1700:本 Location 的项目文档里停用(`disable: true`)的助手;由下面的 agent.transform 写,排在 post 段之后的 agent 尾巴移除它们。
@@ -491,11 +508,16 @@ export const CodePuppyExt: Plugin.Plugin = {
         try {
           const projectMcp = new Set(applyProjectMcp(editor, extConfig().mcp, error))
           // I-11(design v9 §4.4「收口」):受管全局 MCP 开不开只看允许集,排在所有配置文档之后。读不到 ⇒ 非云、非项目 MCP 全停。
-          const snapshot = readRuntimeSnapshot(bootstrap.paths.globalRoot)
-          const owned = new Set(snapshot?.packages.flatMap(pkg => pkg.entries.flatMap(item => item.entry.kind === "mcp" && item.hostName ? [item.hostName] : [])))
+          // One snapshot index for the whole pass, so ownership and membership come from the same revision.
+          const snapshot = runtimeSnapshotCache().get(bootstrap.paths.globalRoot)
+          const owned = new Set(snapshot?.packagesList.flatMap(pkg => pkg.entries.flatMap(item => item.entry.kind === "mcp" && item.hostName ? [item.hostName] : [])))
           for (const name of owned) seenMcp.add(name)
-          const allowSet = readPackageAllowSet(bootstrap.paths.globalRoot)
+          const allowSet = snapshot?.allowSet
           const managed = new Set([...(allowSet?.mcp.map((entry) => entry.name) ?? []), ...(allowSet?.scoped.filter(entry => entry.kind === "mcp").map(entry => entry.name) ?? [])])
+          // #1994 R1: a package the snapshot still lists but whose entry the reader isolated keeps its servers stopped (main
+          // still projects them); with an isolated package whose entries cannot be read, so does any server a package owned
+          // earlier in this process. A project's own server, and one an accepted package owns, keep their owner.
+          const withheld = (name: string) => !owned.has(name) && (snapshot?.withheldMcp.has(name) === true || (snapshot?.withheldUnnamed === true && seenMcp.has(name)))
           for (const [name, config] of editor.list()) {
             // A Location rebuild replays the process's launch image. Only retire our old
             // neutral placeholder; a later user-authored definition keeps its own owner.
@@ -503,7 +525,12 @@ export const CodePuppyExt: Plugin.Plugin = {
               editor.remove(name)
               continue
             }
-            if (projectMcp.has(name) || (allowSet && !managed.has(name))) continue
+            if (projectMcp.has(name)) continue
+            if (withheld(name)) {
+              editor.update(name, (config) => void (config.disabled = true))
+              continue
+            }
+            if (allowSet && !managed.has(name)) continue
             const disabled = !managedMcpAllowedHere(name, allowSet, projectRootFor(directory)?.directory)
             editor.update(name, (config) => {
               // Main publishes real definitions only after the credential acknowledgement.
@@ -682,24 +709,18 @@ export const CodePuppyExt: Plugin.Plugin = {
       const skillTail = postActivationTail<SkillEditor>({
         transform: (callback) => context.skill.transform(callback),
         apply: (editor) => {
-          // D6 / R-n:继承的 `.claude` / `.agents` 技能不经项目配置闸 —— 按技能文件路径对照 main 的绑定状态拿掉关闭 / 已移除的,
-          // 并把本次见到的交给 main 落账(首次出现按原生开启)。
-          const states = new Map(hubBridge.nativeStates().map((state) => [nativeFileKey(state), state]))
-          const inherited: NativeFileSource[] = []
-          for (const skill of editor.list()) {
-            if (INHERITED_SKILL.test(skill.path)) {
-              const source: NativeFileSource = { file: skill.path, kind: "skill", entry: skill.id, active: true }
-              inherited.push(source)
-              if (nativeFileBlocked(states.get(nativeFileKey(source)))) {
-                editor.remove(skill.id)
-                continue
-              }
-            }
-            if (!skillAllowed(skill) || installedPluginSkill(skill.path, bootstrap.paths.globalRoot)) editor.remove(skill.id)
-          }
-          if (inherited.length) void hubBridge.syncNativeSources({ directory, sources: inherited })
-          for (const skill of allInstalledPluginSkills(bootstrap.paths.globalRoot)) {
-            if (!skillAllowed(skill)) continue
+          // DESIGN-desktop-sole-authority-and-ux §4.1.1 (#1994): a skill reaches the model only from one of three sources —
+          // ① an enabled, untripped package skill in scope here (added below from the snapshot index), ② this Location's
+          // project `.codepuppy/skills`, ③ a remote MCP skill (ADR-054). ③ never sits in this local registry: the engine
+          // serves it through its bound remote (core skill.ts `Remote`), and a local entry of the same ID would shadow it —
+          // so a local skill that calls itself `skill://mcp-*` is no exception. Anything else the engine registered —
+          // upstream built-in `skill://*`, inherited `.claude` / `.agents` skills, package files the engine found on its
+          // own — is removed; nothing is reported back as a native source.
+          const index = runtimeSnapshotCache().get(bootstrap.paths.globalRoot)
+          const projectSkills = projectSkillRoots(directory)
+          for (const skill of editor.list()) if (!withinAny(skill.path, projectSkills)) editor.remove(skill.id)
+          for (const skill of allInstalledPluginSkills(bootstrap.paths.globalRoot, index)) {
+            if (!skillAllowed(skill, index)) continue
             // Native directory ids may also occupy the managed key; keep their registrations intact.
             const id = editor.get(skill.key) ? skill.key + "/" + skill.entry.id : skill.key
             editor.add({ id: Skill.ID.make(id), name: Skill.Name.make(skill.name), path: AbsolutePath.make(skill.path),

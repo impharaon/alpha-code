@@ -1783,3 +1783,36 @@ test("ordinary MCP client exposes no managed pinned-file request handler", async
     })).pipe(Effect.provide(hostEnvironmentLayer)))
   } finally { await server.close() }
 })
+
+// ── #1994 ────────────────────────────────────────────────────────────────────────────────────────────────────────
+// DESIGN-desktop-sole-authority-and-ux §4.1.4: a hosted engine introduces itself to an MCP server as Code Puppy; an engine
+// with no bootstrap keeps the upstream name. Red if the default clientInfo stays "opencode" when hosted.
+describe("#1994: the client name an MCP server sees", () => {
+  const hosted = file("client-hosted.json")
+  testEffect(mcpLayer({ named: local({ CODEPUPPY_MCP_CLIENT_INFO_FILE: hosted }) })).live("hosted: Code Puppy", () =>
+    Effect.gen(function* () {
+      expect(tryCodePuppyBootstrap()).toBeDefined()
+      yield* connected("named")
+      expect(JSON.parse(fs.readFileSync(hosted, "utf8")).name).toBe("Code Puppy")
+    }),
+  )
+})
+
+describe("#1994: an engine with no bootstrap keeps the upstream client name", () => {
+  const plain = file("client-plain.json")
+  let saved: ReturnType<typeof tryCodePuppyBootstrap>
+  beforeAll(() => {
+    saved = tryCodePuppyBootstrap()
+    __resetCodePuppyBootstrapForTests()
+  })
+  afterAll(() => {
+    __resetCodePuppyBootstrapForTests()
+    if (saved) publishCodePuppyBootstrap(saved)
+  })
+  testEffect(mcpLayer({ named: local({ CODEPUPPY_MCP_CLIENT_INFO_FILE: plain }) })).live("not hosted: opencode", () =>
+    Effect.gen(function* () {
+      yield* connected("named")
+      expect(JSON.parse(fs.readFileSync(plain, "utf8")).name).toBe("opencode")
+    }),
+  )
+})

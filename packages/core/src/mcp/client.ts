@@ -397,7 +397,8 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
         ? options.directory
         : undefined
     const client = new McpEraClient(
-      options.clientInfo ?? { name: "opencode", version: "unknown" },
+      // codepuppy(#1994): a hosted engine introduces itself to MCP servers as Code Puppy.
+      options.clientInfo ?? { name: tryCodePuppyBootstrap() ? "Code Puppy" : "opencode", version: "unknown" },
       {
         capabilities: {
           ...(options.managedFirstParty?.declaration.recipe?.length ? { experimental: { "codepuppy/pinned-files": {} } } : {}),

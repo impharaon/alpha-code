@@ -40,6 +40,7 @@ import { ConfigNormalize } from "@opencode/core/config/normalize"
 import { CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID } from "../shared/codepuppy-config"
 import {
   ECOSYSTEM_COMPATIBILITY_PLUGIN,
+  AUTOMATION_SELF_MODIFYING_TOOLS,
   ENGINE_EXPERIMENTAL_FLAGS,
   UPSTREAM_ONLY_PLUGINS,
   injectCodePuppyConfig,
@@ -48,9 +49,11 @@ import { ProviderPlugins } from "@opencode/core/plugin/provider"
 import { ModelsDevPlugin } from "@opencode/core/plugin/models-dev"
 import { WellKnownPlugin } from "@opencode/core/wellknown/plugin"
 import BrowserPlugin from "../../../plugin-browser/src/index"
+import { SkillPlugin } from "@opencode/core/plugin/skill"
+import { Permission } from "@opencode/core/permission"
 import { engineModelsPath, explicitConfigPath, writeEngineConfigForFork } from "./engine-explicit-config"
 import { codepuppyGlobalRoot } from "./engine-config-truth"
-import { readRuntimeSnapshot, runtimeSnapshotPath } from "../shared/extension-runtime-snapshot-read"
+import { readRuntimeSnapshot, runtimeSnapshotPath, skillProjectionLeaf } from "../shared/extension-runtime-snapshot-read"
 import { pluginText } from "@codepuppy/kernel"
 import { customProviderSecretName, secretFilePath } from "./codepuppy-secret-files"
 import { packageStoreFixture } from "../../test-component/package-store-fixture"
@@ -369,9 +372,24 @@ describe("injectCodePuppyConfig —— 注入组合体的执行级闸门(#607)",
   })
 
   test("I-46:不装的上游插件 = 上游 ProviderPlugins 除 guarded 的 opencode.provider.opencode 外的全部 29 个 + models.dev / wellknown / browser,逐条与上游自己的 id 相同", () => {
+    // #1994 §4.1.1:opencode.skill(上游 `skill://opencode`、`skill://report`)同样不装。
     const providers = ProviderPlugins.map((plugin) => plugin.id).filter((id) => id !== "opencode.provider.opencode")
     expect(providers).toHaveLength(29)
-    expect([...UPSTREAM_ONLY_PLUGINS]).toEqual([...providers, ModelsDevPlugin.id, WellKnownPlugin.Plugin.id, BrowserPlugin.id])
+    expect([...UPSTREAM_ONLY_PLUGINS]).toEqual([...providers, ModelsDevPlugin.id, WellKnownPlugin.Plugin.id, BrowserPlugin.id, SkillPlugin.Plugin.id])
+  })
+
+  // #1994 §4.1.2: the two unattended agents refuse the rehomed self-modifying tools (core schedule/check.ts FORBIDDEN_CODE_TOOLS);
+  // the read-only listings stay. Judged by core's own evaluate (wildcards, last match wins).
+  test("#1994: unattended agents refuse the rehomed self-modifying tools; the interactive ones do not", () => {
+    const agents = inject(EXT_DIR).config.agents ?? {}
+    const effect = (agent: string, action: string) => Permission.evaluate(action, "*", (agents[agent]?.permissions ?? []) as never).effect
+    for (const agent of ["codepuppy-automation", "codepuppy-automation-standard"]) {
+      for (const tool of AUTOMATION_SELF_MODIFYING_TOOLS.filter((tool) => tool !== "codepuppy_worktree_remove")) expect([agent, tool, effect(agent, tool)]).toEqual([agent, tool, "deny"])
+      for (const tool of ["codepuppy_schedule_list", "codepuppy_worktree_list", "codepuppy_models"]) expect(effect(agent, tool)).not.toBe("deny")
+    }
+    // worktree_remove asks for `edit` (upstream options.permission): the read-only tier denies it, the writable tier allows editing.
+    expect(effect("codepuppy-automation", "edit")).toBe("deny")
+    expect(effect("codepuppy-ask", "codepuppy_session_move")).not.toBe("deny")
   })
 
   test("OOR-1 / U1:五个实验开关显式写值 —— todo 开,其余四个关", () => {
@@ -385,15 +403,19 @@ describe("injectCodePuppyConfig —— 注入组合体的执行级闸门(#607)",
     expect(ENGINE_EXPERIMENTAL_FLAGS.todo).toBe(true)
   })
 
-  /** Main's snapshot publishes enabled skill discovery directories, with no legacy pointers. */
+  /** Main's snapshot publishes enabled skill discovery directories, with no legacy pointers; each is a validated package skill's projection (#1994 §4.2.2). */
   const plantGeneration = (key: string, enabled: string[]) => {
     const root = process.env.CODEPUPPY_GLOBAL_DIR!
-    const dir = path.join(root, "snapshot-skills", key)
+    const projection = (name: string) => path.join(root, "snapshot-skills", skillProjectionLeaf({ scope: "global", packageId: "created:planted" }, "skill:" + name))
+    const dir = projection(key)
     fs.mkdirSync(dir, { recursive: true })
     const file = layoutPaths(userData).runtimeSnapshot
     fs.mkdirSync(path.dirname(file), { recursive: true })
     const revision = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")).revision + 1 : 1
-    fs.writeFileSync(file, JSON.stringify({ v: 1, revision, packages: [], projectTrust: [], enabledSkillDirs: enabled.map(name => ({ scope: "global", dir: path.join(root, "snapshot-skills", name) })) }))
+    const invocation = { fork: false, userInvocable: true, implicitInvocation: true, allowedTools: [], deniedTools: [], arguments: [], argumentSyntax: "literal", paths: [], preloadSkills: [] }
+    const entries = enabled.map(name => ({ entry: { id: "skill:" + name, kind: "skill", sourceName: name, sourcePath: "skills/" + name + "/SKILL.md", directory: "skills/" + name, instruction: pluginText(`Skill ${name}.`, "instruction"), invocation, display: {}, dependencies: [], mcpDependencies: [] }, hostName: name, enabled: true, tripped: false }))
+    const packages = enabled.length ? [{ packageId: "created:planted", provider: "created", name: "planted", scope: "global", manifestDigest: `sha256:${"a".repeat(64)}`, packageRoot: path.join(root, "planted"), pluginData: path.join(root, "planted-data"), hostCode: false, entries, secrets: [], options: {}, secretRefs: {}, grants: [] }] : []
+    fs.writeFileSync(file, JSON.stringify({ v: 1, revision, packages, projectTrust: [], enabledSkillDirs: enabled.map(name => ({ scope: "global", dir: projection(name) })) }))
     return dir
   }
 

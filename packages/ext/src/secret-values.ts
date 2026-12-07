@@ -1,4 +1,5 @@
 import { parseEnv } from "node:util"
+import { isUtf8 } from "node:buffer"
 import { ProtectedFiles } from "../../schema/src/codepuppy-protected-files"
 
 export function envAssignments(text: string) {
@@ -124,11 +125,42 @@ export function envSecret(record: { name: string; value: string; rhs: string }) 
   return envView(record).kind === "secret"
 }
 
+/**
+ * What one protected file contributes (DESIGN-desktop-sole-authority-and-ux §4.4.1): read exactly, or — for a YAML/TOML
+ * document the static reader cannot follow — by the token-superset scan, which still covers the whole text.
+ */
+export type CredentialExtraction =
+  | { kind: "complete"; values: Uint8Array[] }
+  | { kind: "fallback"; values: Uint8Array[]; coverage: "complete"; errorCode: "PARSE" }
+
 /** Collect only published credential fields; callers own IO and failure handling. */
 export function credentialValues(file: ProtectedFiles.ProtectedFile, bytes: Uint8Array): Uint8Array[] {
+  return credentialExtraction(file, bytes).values
+}
+
+export function credentialExtraction(file: ProtectedFiles.ProtectedFile, bytes: Uint8Array): CredentialExtraction {
+  if (file.profile === "kube" || file.profile === "credential-document") {
+    const selection = ProtectedFiles.CredentialFields[file.profile]
+    if (file.format !== "json" && !("raw" in selection)) {
+      const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes)
+      let document: unknown
+      try {
+        document = staticDocument(text)
+      } catch {
+        return { kind: "fallback", values: supersetValues(text), coverage: "complete", errorCode: "PARSE" }
+      }
+      return { kind: "complete", values: documentValues(file.profile, document) }
+    }
+  }
+  return { kind: "complete", values: exactValues(file, bytes) }
+}
+
+function exactValues(file: ProtectedFiles.ProtectedFile, bytes: Uint8Array): Uint8Array[] {
   const selection = ProtectedFiles.CredentialFields[file.profile]
   if ("raw" in selection) {
     if (selection.raw === "bytes") return bytes.length ? [bytes] : []
+    // A DER or other binary key has no text lines; its bytes are the value (§4.4.2 point 2).
+    if (!isUtf8(bytes)) return bytes.length ? [bytes] : []
     const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes)
     return [
       bytes,
@@ -145,9 +177,11 @@ export function credentialValues(file: ProtectedFiles.ProtectedFile, bytes: Uint
   if (file.format === "credential-url")
     return text
       .split(/\r?\n/)
-      .filter(Boolean)
+      .filter((line) => line.trim() && !/^\s*#/.test(line))
       .flatMap((line) => {
-        const value = new URL(line).password
+        // A line that is no URL still has its credential fields read (§4.4.2 point 4).
+        if (!URL.canParse(line.trim())) return embedded(line)
+        const value = new URL(line.trim()).password
         return [...secretScalar("password", value), ...secretScalar("password", decodeURIComponent(value))]
       })
   if (file.format === "netrc") {
@@ -157,9 +191,15 @@ export function credentialValues(file: ProtectedFiles.ProtectedFile, bytes: Uint
     )
     const values: Uint8Array[] = []
     for (let index = 0; index < tokens.length; index++) {
-      if (tokens[index] === "default") continue
-      if (!["machine", "login", "account", "password"].includes(tokens[index]) || index + 1 === tokens.length)
-        throw new Error("Invalid credential netrc")
+      const token = tokens[index]
+      if (token === "default") continue
+      // Keywords some clients add (`port 443`, `protocol https`, `force yes`) carry no secret; skip them with their value.
+      if (NETRC_NON_SECRET.has(token)) {
+        index++
+        continue
+      }
+      // A word outside the grammar is skipped alone, so the rest of the file is still read.
+      if (!["machine", "login", "account", "password"].includes(token) || index + 1 === tokens.length) continue
       const name = tokens[index++]
       if (name === "password") values.push(...secretScalar(name, scalar(tokens[index])))
     }
@@ -173,8 +213,9 @@ export function credentialValues(file: ProtectedFiles.ProtectedFile, bytes: Uint
   for (let index = 0; index < lines.length; index++) {
     const line = lines[index]
     if (/^\s*(?:[;#]|\[|$)/.test(line)) continue
+    // An assignment first (`//registry/:_authToken=…` is one); a line with no `=` is a bare flag or a `//` comment.
     const match = line.match(/^\s*([^=]+?)\s*=\s*(.*)$/)
-    if (!match) throw new Error("Invalid protected assignment")
+    if (!match) continue
     const parts = [match[2].trim()]
     const indent = line.match(/^\s*/)![0].length
     while (index + 1 < lines.length && lines[index + 1].trim() && lines[index + 1].match(/^\s*/)![0].length > indent)
@@ -184,6 +225,217 @@ export function credentialValues(file: ProtectedFiles.ProtectedFile, bytes: Uint
     values.push(...secretScalar(match[1], file.profile === "npm" ? scalar(parts.join("\n")) : parts.join("\n")))
   }
   return values
+}
+
+const NETRC_NON_SECRET = new Set(["port", "protocol", "force"])
+/** The shortest value the superset scan keeps when its key is no credential name: shorter words would garble output. */
+const SUPERSET_MIN_LENGTH = 8
+
+type SupersetCandidate = { name: string; value: string; anchored?: boolean }
+type SupersetAlias = { name: string; anchor: string }
+
+/**
+ * §4.4.2 point 4 token-superset scan for a YAML/TOML document the static reader cannot follow (anchors with tags, dialects):
+ * every quoted string, every scalar after `:` or `=`, every indented block, every scalar of a flow collection under its own
+ * key, every aliased scalar under the key that uses it, and every embedded credential field. It masks more than the exact
+ * reader — never less: a credential-named key or an anchored scalar keeps any non-public value, any other key a long one.
+ */
+function supersetValues(text: string): Uint8Array[] {
+  const candidates: SupersetCandidate[] = []
+  const anchors = new Map<string, string>()
+  const aliases: SupersetAlias[] = []
+  for (const quoted of text.matchAll(/"((?:\\.|[^"\\\n])*)"|'((?:''|[^'\n])*)'/g)) {
+    if (quoted[2] !== undefined) candidates.push({ name: "", value: quoted[2].replaceAll("''", "'") })
+    else {
+      candidates.push({ name: "", value: quoted[1] })
+      try { candidates.push({ name: "", value: JSON.parse(`"${quoted[1]}"`) }) } catch { /* the written form is kept */ }
+    }
+  }
+  const lines = text.split(/\r?\n/)
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index]
+    if (/^\s*(?:#|$)/.test(line)) continue
+    const entry = line.match(/^(\s*)(?:-\s+)?(?:([^:=#\s{[][^:=]*?)\s*(?::(?:\s+|$)|=)\s*)?(.*)$/)!
+    const name = (entry[2] ?? "").replace(/^["']|["']$/g, "")
+    // Anchors, tags and aliases are structure, not values; an anchor names the value, an alias uses one.
+    let rest = entry[3]
+    let anchor: string | undefined
+    let alias: string | undefined
+    for (let property = rest.match(PROPERTY); property; property = rest.match(PROPERTY)) {
+      if (property[1] === "&") anchor = property[2]
+      else if (property[1] === "*") alias = property[2]
+      rest = rest.slice(property[0].length)
+    }
+    if (alias !== undefined) {
+      aliases.push({ name, anchor: alias })
+      continue
+    }
+    if (/^[{[]/.test(rest)) {
+      const from = index
+      let flow = rest
+      while (!flowClosed(flow) && index + 1 < lines.length) flow += "\n" + lines[++index]
+      const inner = flowScalars(flow, name, anchors, aliases)
+      if (inner) {
+        candidates.push(...inner)
+        continue
+      }
+      // Not one well-formed collection: its lines are read one by one, as any other.
+      index = from
+    }
+    const value = rest.replace(/\s+#.*$/, "").trim().replace(/^(["'])([\s\S]*)\1$/, "$2")
+    if (/^[|>][-+]?\d*$/.test(value)) {
+      const indent = entry[1].length
+      const block: string[] = []
+      while (index + 1 < lines.length && (!lines[index + 1].trim() || lines[index + 1].match(/^\s*/)![0].length > indent))
+        block.push(lines[++index].trim())
+      const joined = block.filter(Boolean).join("\n")
+      candidates.push({ name, value: joined, anchored: anchor !== undefined })
+      if (anchor !== undefined) anchors.set(anchor, joined)
+      continue
+    }
+    if (!value) continue
+    candidates.push({ name, value, anchored: anchor !== undefined })
+    if (anchor !== undefined) anchors.set(anchor, value)
+  }
+  // An alias is the anchored scalar under the key that uses it (a mapping's own keys were read where it is written).
+  for (const { name, anchor } of aliases) {
+    const value = anchors.get(anchor)
+    if (value !== undefined) candidates.push({ name, value, anchored: true })
+  }
+  const units = candidates.flatMap(({ name, value, anchored }) => {
+    if (ProtectedFiles.isPublicValue({ name, value })) return []
+    const credential = ProtectedFiles.isCredentialName(name)
+    return credentialUnits(credential ? name : "token", value).filter((unit) => credential || anchored || unit.length >= SUPERSET_MIN_LENGTH)
+  })
+  const embeddedUnits = embeddedStrings(text).flatMap((field) => secretScalar("password", field))
+  const seen = new Set<string>()
+  return [...units, ...embeddedUnits].filter((unit) => {
+    const key = Buffer.from(unit).toString("base64")
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+}
+
+/** A YAML node property at the start of a value: `&anchor`, `*alias` or a `!tag`. */
+const PROPERTY = /^([&!*])([^\s,[\]{}]*)\s*/
+
+/** Whether a flow collection's brackets close within `text` (quoted and commented brackets do not count). */
+function flowClosed(text: string) {
+  let depth = 0
+  for (let at = 0; at < text.length; at++) {
+    const char = text[at]
+    if (char === '"' || char === "'") {
+      for (at++; at < text.length && text[at] !== char; at++) if (char === '"' && text[at] === "\\") at++
+    } else if (char === "#" && /\s/.test(text[at - 1] ?? "")) while (at + 1 < text.length && text[at + 1] !== "\n") at++
+    else if (char === "{" || char === "[") depth++
+    else if (char === "}" || char === "]") depth--
+  }
+  return depth <= 0
+}
+
+/** A sequence item takes its key's singular when that is a credential name (`tokens: [...]` holds tokens). */
+const itemName = (name: string) => (ProtectedFiles.isCredentialName(name.replace(/s$/i, "")) ? name.replace(/s$/i, "") : name)
+
+/**
+ * The scalars of one YAML/TOML flow collection (`{k: v}`, `[a, b]`, `{ k = "v" }`), each under its own key — a sequence
+ * item under the key that holds the sequence — recording the anchors it defines and the aliases it uses. Undefined when it
+ * is not one well-formed collection; the caller then keeps the written text.
+ */
+function flowScalars(text: string, outer: string, anchors: Map<string, string>, aliases: SupersetAlias[]): SupersetCandidate[] | undefined {
+  const found: SupersetCandidate[] = []
+  let at = 0
+  const space = () => {
+    for (;;) {
+      while (at < text.length && /\s/.test(text[at])) at++
+      if (text[at] !== "#") return
+      while (at < text.length && text[at] !== "\n") at++
+    }
+  }
+  const separator = () =>
+    (text[at] === ":" && (at + 1 >= text.length || /[\s,[\]{}]/.test(text[at + 1]))) || (text[at] === "=" && /\s/.test(text[at + 1] ?? ""))
+  const properties = () => {
+    let anchor: string | undefined
+    for (space(); /^[&!]/.test(text[at] ?? ""); space()) {
+      const property = text.slice(at).match(PROPERTY)!
+      if (property[1] === "&") anchor = property[2]
+      at += property[0].length
+    }
+    return anchor
+  }
+  // A scalar or an alias; in a key position a plain scalar ends at its separator.
+  const scalar = (key: boolean): { value: string } | { alias: string } | undefined => {
+    if (text[at] === "*") {
+      const alias = text.slice(at).match(PROPERTY)!
+      at += alias[0].length
+      return { alias: alias[2] }
+    }
+    const quote = text[at]
+    if (quote === '"' || quote === "'") {
+      let end = at + 1
+      for (; end < text.length; end++) {
+        if (quote === '"' && text[end] === "\\") end++
+        else if (text[end] === quote) {
+          if (quote === "'" && text[end + 1] === "'") end++
+          else break
+        }
+      }
+      if (end >= text.length) return
+      const raw = text.slice(at + 1, end).replace(/\s*\n\s*/g, " ")
+      at = end + 1
+      if (quote === "'") return { value: raw.replaceAll("''", "'") }
+      try { return { value: JSON.parse(`"${raw}"`) } } catch { return { value: raw } }
+    }
+    const start = at
+    while (at < text.length && !/[,[\]{}]/.test(text[at]) && !(key && separator()) && !(text[at] === "#" && /\s/.test(text[at - 1] ?? ""))) at++
+    return { value: text.slice(start, at).trim() }
+  }
+  const record = (name: string, read: { value: string } | { alias: string }, anchor: string | undefined) => {
+    if ("alias" in read) return void aliases.push({ name, anchor: read.alias })
+    if (!read.value) return
+    found.push({ name, value: read.value, anchored: anchor !== undefined })
+    if (anchor !== undefined) anchors.set(anchor, read.value)
+  }
+  const collection = (name: string): boolean => {
+    const close = text[at] === "{" ? "}" : "]"
+    const item = close === "]" ? itemName(name) : name
+    at++
+    for (;;) {
+      const anchor = properties()
+      if (text[at] === close) {
+        at++
+        return true
+      }
+      if (at >= text.length) return false
+      if (text[at] === "{" || text[at] === "[") {
+        if (!collection(item)) return false
+      } else {
+        const read = scalar(true)
+        if (!read) return false
+        space()
+        if (!separator()) record(item, read, anchor)
+        else {
+          at++
+          const key = "value" in read ? read.value.replace(/^["']|["']$/g, "") : ""
+          const valueAnchor = properties()
+          if (text[at] === "{" || text[at] === "[") {
+            if (!collection(key)) return false
+          } else if (text[at] !== "," && text[at] !== close) {
+            const value = scalar(false)
+            if (!value) return false
+            record(key, value, valueAnchor)
+          }
+        }
+      }
+      space()
+      if (text[at] === ",") at++
+      else if (text[at] !== close) return false
+    }
+  }
+  space()
+  if (!/^[{[]/.test(text[at] ?? "") || !collection(outer)) return
+  space()
+  return at === text.length ? found : undefined
 }
 
 /**

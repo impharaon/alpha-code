@@ -1,16 +1,10 @@
 import { installedPluginSkill } from "./plugin-package-skills"
+import { runtimeSnapshotCache, type PackageAllowSetV3, type SnapshotIndex } from "../../ui-mac/src/shared/extension-runtime-snapshot-read"
 import { join, resolve } from "node:path"
 import { tryCodePuppyBootstrap } from "../../util/src/codepuppy-bootstrap"
 import { layoutPaths } from "../../ui-mac/src/main/user-data-layout"
 
-/** Runtime membership derived from the main-owned package snapshot. */
-export type PackageAllowSetV3 = {
-  v: 3
-  keys: string[]
-  scoped: { kind: "skill" | "mcp" | "command" | "agent" | "bundle"; name: string; projectPath: string }[]
-  /** 每条 global 范围 MCP 账本记录恰一项;按 name 升序,不重名(重名 = 读不到)。 */
-  mcp: { name: string; enabled: boolean }[]
-}
+export type { PackageAllowSetV3 } from "../../ui-mac/src/shared/extension-runtime-snapshot-read"
 
 export function decodePackageAllowSet(input: unknown): PackageAllowSetV3 | undefined {
   if (!object(input) || input.v !== 3 || !Array.isArray(input.keys) || !Array.isArray(input.scoped) || !Array.isArray(input.mcp)) return
@@ -69,8 +63,8 @@ export function managedMcpAllowedHere(name: string, allowSet: PackageAllowSetV3 
   return allowSet.mcp.some((entry) => entry.name === name && entry.enabled) || scopedPackageAllowedHere("mcp", name, allowSet, projectRoot)
 }
 
-export function managedSkillIdentity(path: string, globalRoot: string) {
-  const skill = installedPluginSkill(path, globalRoot)
+export function managedSkillIdentity(path: string, globalRoot: string, index?: SnapshotIndex) {
+  const skill = installedPluginSkill(path, globalRoot, index ?? runtimeSnapshotCache().get(globalRoot))
   if (skill) return { key: skill.key, name: skill.name }
   const root = layoutPaths(tryCodePuppyBootstrap()?.paths.userData ?? resolve(globalRoot, "../..")).packages
   if (path.startsWith(root + "/")) return { key: "", name: "" }

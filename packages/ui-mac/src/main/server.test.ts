@@ -2,6 +2,8 @@ import { __resetCodePuppyEnvironmentForTests } from "./codepuppy-environment"
 import { explicitConfigPath } from "./engine-config-inputs"
 import { syncExplicitConfig } from "./engine-explicit-config"
 import { layoutPaths } from "./user-data-layout"
+import { skillProjectionLeaf } from "../shared/extension-runtime-snapshot-read"
+import { pluginText } from "@codepuppy/kernel"
 import { writeLayerFile } from "./layer-file"
 import { configureMainEngineStorage } from "../../test-component/codepuppy-bootstrap-fixture"
 import { writeMigrationRecord } from "./sovereignty-migration"
@@ -1086,9 +1088,14 @@ describe("spawnLocalServer", () => {
     edit("while-alive")
     expect(await waitFor(() => commands().includes("while-alive"))).toBe(true)
     // A package commit publishes its snapshot then synchronizes the explicit files before reload.
-    const generation = join(layoutPaths(userDataPath).engineSkills, "installed", "entry")
+    // The live directory is the projection of a validated package skill (#1994 §4.2.2), as main writes it.
+    const generation = join(layoutPaths(userDataPath).engineSkills, skillProjectionLeaf({ scope: "global", packageId: "created:installed" }, "skill:entry"))
     mkdirSync(generation, { recursive: true })
-    writeLayerFile(layoutPaths(userDataPath).runtimeSnapshot, JSON.stringify({ v: 1, revision: 1, packages: [], projectTrust: [], enabledSkillDirs: [{ scope: "global", dir: generation }] }))
+    const invocation = { fork: false, userInvocable: true, implicitInvocation: true, allowedTools: [], deniedTools: [], arguments: [], argumentSyntax: "literal", paths: [], preloadSkills: [] }
+    const entry = { id: "skill:entry", kind: "skill", sourceName: "entry", sourcePath: "skills/entry/SKILL.md", directory: "skills/entry", instruction: pluginText("Skill entry.", "instruction"), invocation, display: {}, dependencies: [], mcpDependencies: [] }
+    const installed = { packageId: "created:installed", provider: "created", name: "installed", scope: "global", manifestDigest: `sha256:${"a".repeat(64)}`, packageRoot: join(userDataPath, "installed"), pluginData: join(userDataPath, "installed-data"), hostCode: false,
+      entries: [{ entry, hostName: "entry", enabled: true, tripped: false }], secrets: [], options: {}, secretRefs: {}, grants: [] }
+    writeLayerFile(layoutPaths(userDataPath).runtimeSnapshot, JSON.stringify({ v: 1, revision: 1, packages: [installed], projectTrust: [], enabledSkillDirs: [{ scope: "global", dir: generation }] }))
     syncExplicitConfig()
     const skills = () => (JSON.parse(readFileSync(join(userDataPath,"state/engine/engine-global/opencode.jsonc"), "utf8")) as { skills?: string[] }).skills ?? []
     expect(await waitFor(() => skills().some((entry) => entry === generation))).toBe(true)

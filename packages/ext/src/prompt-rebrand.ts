@@ -74,6 +74,14 @@ export const REBRAND_RULES: readonly RebrandRule[] = [
     to: "# Tool Use - Code Puppy Specifics",
     file: "plugin/system-prompt/meta.txt",
   },
+  // ── #1994 §4.1.2:引擎的 worktree 提示(opencode.tools 在 context / compaction / generate 推的一段)指向的工具已由
+  //    upstream-rehome.ts 移到 `codepuppy` namespace,这一段整句换成新路径 ─────────────────────────────────────
+  {
+    id: "worktree-hint",
+    from: "When you create a worktree outside the current working directory and intend to use it as your primary working directory, consider using `execute` to call `tools.opencode.session_move` and make the worktree the session's working directory.",
+    to: "When you create a worktree outside the current working directory and intend to use it, call tools.codepuppy.session_move through `execute`; once the move has taken effect at the next safe boundary, run the work that depends on the new directory.",
+    file: "tool/plugin/opencode.ts",
+  },
 ] as const
 
 /** 转写后残留审计:仍像「上游自指/指引」的形态 → warning(上游改版清单失配,或用户文本合法提及)。 */

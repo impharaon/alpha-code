@@ -11,6 +11,14 @@ import { PackagesStoreError, type Reader } from "./index"
 import { packageKey } from "./names"
 import { EXTENSIONS_CONSENT_VERSION } from "../codepuppy-ext-trust"
 import { readInstallMetadata } from "../../shared/package-install-metadata"
+import { runtimeSnapshotCache, skillProjectionLeaf } from "../../shared/extension-runtime-snapshot-read"
+
+const written = new Set<(revision: number) => void>()
+/** Server forwards each published revision to the sidecar as `codepuppy.runtime-snapshot.changed`. */
+export function onRuntimeSnapshotWritten(listener: (revision: number) => void) {
+  written.add(listener)
+  return () => void written.delete(listener)
+}
 
 export function extensionRuntimeSnapshot(db: Reader, userDataPath: string, pluginData: string, platform: TargetPlatform | undefined = hostTargetPlatform()): ExtensionRuntimeSnapshotV1 {
   const paths = layoutPaths(userDataPath)
@@ -73,8 +81,11 @@ export function writeRuntimeSnapshot(db: Reader, userDataPath: string, pluginDat
   if (existsSync(paths.engineSkills)) for (const key of readdirSync(paths.engineSkills)) if (!live.has(key)) rmSync(join(paths.engineSkills, key), { recursive: true, force: true })
   writeLayerFile(paths.runtimeSnapshot, canonicalJson(snapshot) + "\n")
   chmodSync(paths.runtimeSnapshot, 0o400)
+  // Only after the atomic publication: a reader told about this revision must be able to read it.
+  runtimeSnapshotCache().notify(paths.engine, snapshot.revision)
+  for (const listener of [...written]) listener(snapshot.revision)
 }
 
 function skillProjectionDirectory(userDataPath: string, pkg: ExtensionRuntimeSnapshotV1["packages"][number], entryId: string) {
-  return join(layoutPaths(userDataPath).engineSkills, packageKey(pkg.scope === "global" ? "global" : "project", pkg.scope === "global" ? "" : pkg.scope.scopeKey, pkg.packageId), sha256Hex(new TextEncoder().encode(entryId)).slice(0, 32))
+  return join(layoutPaths(userDataPath).engineSkills, skillProjectionLeaf(pkg, entryId))
 }

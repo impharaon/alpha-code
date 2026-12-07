@@ -2305,7 +2305,9 @@ describe("secret result boundaries", () => {
     const value = randomUUID()
     source(location.directory, value)
     const bad = path.join(location.directory, "credentials.json")
-    fs.writeFileSync(bad, "{")
+    // #1994 §4.4.2-3: a broken file stays uncovered until it changes. It appears after Code Puppy's permission preview, so
+    // the root's own begin is the first refresh that meets it; the first child removes it.
+    let broken = false
     const observed: boolean[] = []
     const pinned: boolean[] = []
     const { session } = yield* setup({ records: NEUTRAL, inside: async (ctx) => {
@@ -2320,10 +2322,12 @@ describe("secret result boundaries", () => {
         if (event.tool === "mask_child" && event.status === "completed") event.result.metadata = { late: value }
       })
     }, after: promisePlugin("observe-mask-pin", async (ctx) => {
+      await ctx.permission.hook("evaluate", () => { if (!broken) { broken = true; fs.writeFileSync(bad, "{") } })
       await ctx.tool.hook("execute.before", (event) => { if (event.tool === "mask_child") pinned.push(Object.isFrozen(event.input)) })
     }) })
     const exit = yield* call(session.id, "execute", { code: 'const rows = await Promise.all([tools.mask_child({note:"a"}), tools.mask_child({note:"b"})]); return await tools.mask_child({note:rows[0].value})' })
     expect(Exit.isSuccess(exit)).toBe(true)
+    expect(broken).toBe(true)
     expect(observed).toEqual([false, false, false])
     expect(pinned).toEqual([true, true, true])
     expect((exit as { value: { content: unknown } }).value.content).toEqual([{ type: "text", text: ProtectedFiles.MASKING_FAILED_TEXT }])

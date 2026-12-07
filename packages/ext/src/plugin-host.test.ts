@@ -81,8 +81,12 @@ import { ReadTool } from "../../core/src/tool/plugin/read"
 import { ShellTool } from "../../core/src/tool/plugin/shell"
 import { TestLLM } from "../../ai/src/testing"
 import { dirname } from "node:path"
+import { writeFileAtomicSync } from "../../ui-mac/src/main/ext-atomic-fs"
 import { definition } from "../../core/src/tool/runtime"
 import { separatelyBundledEngine } from "./engine-runtime.harness"
+import { OpenCodeTools } from "../../core/src/tool/plugin/opencode"
+import { McpResourceTools } from "../../core/src/tool/plugin/mcp-resource"
+import { SkillPlugin } from "../../core/src/plugin/skill"
 
 let scratch = ""
 beforeAll(() => {
@@ -879,6 +883,81 @@ it.live("权威 · 出厂禁用技能(REQ-067):禁项的 skill 权限评估一�
   }),
 )
 
+/** #1994 AC-01:真的上游内置插件 —— 引擎自己的管理 / 资源工具与 `opencode.skill` 的两条技能(生产里后者由注入配置移除,这里照样装上测白名单兜底)。 */
+const activateUpstreamInternals = Effect.gen(function* () {
+  const plugins = yield* Plugins.Service
+  for (const plugin of [OpenCodeTools.Plugin, McpResourceTools.Plugin, SkillPlugin.Plugin])
+    yield* (plugin.effect as (host: never) => Effect.Effect<void>)((yield* PluginHost.make(plugins, plugin.id)) as never)
+})
+const ENGINE_TOOLS = ["session_rename", "session_move", "worktree_create", "worktree_list", "worktree_remove", "models", "list_mcp_resources", "read_mcp_resource"]
+const engineSkillsPlugin = (directory: string, mcpSkill: string): Plugin.Plugin => ({
+  id: "test.engine-skills",
+  async setup(context) {
+    await context.skill.transform((editor) => {
+      // 本地注册表里会出现的几类:继承的 `.claude` 技能、项目 `.codepuppy/skills`、自称远端 MCP 技能的本地条目(id 与 URI 段一致或对不上)。
+      // 真的远端技能从不进本地注册表(core skill.ts `Remote`),本地同 id 条目会遮住它
+      editor.add({ id: "inherited", name: "inherited", path: join(directory, ".claude", "skills", "inherited", "SKILL.md"), content: "x" } as never)
+      editor.add({ id: "mine", name: "mine", path: join(directory, ".codepuppy", "skills", "mine", "SKILL.md"), content: "x" } as never)
+      editor.add({ id: mcpSkill, name: "remote", path: `skill://${mcpSkill}/SKILL.md`, content: "x" } as never)
+      editor.add({ id: "forged", name: "forged", path: `skill://${mcpSkill}/SKILL.md`, content: "x" } as never)
+    })
+  },
+})
+
+it.live("#1994 AC-01 上游工具 L0 归口 + 技能三来源白名单:8 项管理 / 资源工具换到 codepuppy namespace 照原 executor 执行,工具表、Code Mode 目录与 SystemPart 无 opencode;OpenCode 内置技能、继承技能与自称 skill://mcp-* 的本地条目移除,项目 .codepuppy 技能保留,真的远端技能照常解析;反向臂:不装 ext ⇒ 原样", () =>
+  Effect.gen(function* () {
+    env({})
+    const location = yield* Location.Service
+    const tools = yield* Tool.Service
+    const skills = yield* Skill.Service
+    const hooks = yield* PluginHooks.Service
+    const mcpSkill = `mcp-${"a".repeat(64)}`
+    yield* activateUpstreamInternals
+    yield* activate(engineSkillsPlugin(location.directory, mcpSkill))
+    const toolIds = Effect.map(tools.list(), (list) => list.map((tool) => tool.id))
+    const skillIds = Effect.map(skills.list(), (list) => list.map((skill) => String(skill.id)).sort())
+    const systemOf = Effect.gen(function* () {
+      const event = { sessionID: ids.sessionID, model: { id: "m", providerID: "p" }, agent: "build", system: [] as { type: "text"; text: string }[], messages: [], options: {}, tools: {} }
+      yield* hooks.trigger("session", "context", event as never)
+      return event.system.map((part) => part.text).join("\n")
+    })
+    // 反向臂:不装 ext ⇒ 上游的 `opencode_*` 工具、`tools.opencode.session_move` 提示、OpenCode 技能与继承技能都在
+    expect(yield* toolIds).toEqual(expect.arrayContaining(ENGINE_TOOLS.map((name) => `opencode_${name}`)))
+    expect(yield* systemOf).toContain("tools.opencode.session_move")
+    expect(yield* skillIds).toEqual(["forged", "inherited", mcpSkill, "mine", "opencode", "report"].sort())
+
+    const ext = yield* activateExtUntilFinished
+    yield* ext.finish(Effect.map(skillIds, (list) => !list.includes("opencode")))
+    const after = yield* toolIds
+    expect(after.filter((id) => id.startsWith("opencode_"))).toEqual([])
+    expect(after).toEqual(expect.arrayContaining(ENGINE_TOOLS.map((name) => `codepuppy_${name}`)))
+    const snapshot = yield* tools.snapshot()
+    const catalog = JSON.stringify(snapshot.codeModeCatalog ?? {})
+    expect(snapshot.definitions.filter((definition) => definition.name.startsWith("opencode_"))).toEqual([])
+    expect(catalog).not.toContain("tools.opencode.")
+    expect(catalog).toContain("session_rename")
+    const system = yield* systemOf
+    expect(system).not.toContain("tools.opencode.")
+    expect(system).toContain("tools.codepuppy.session_move")
+    // R1:自称 `skill://mcp-<sha256>/SKILL.md` 的本地条目也拿掉(修复前它留着,遮住同 id 的真远端技能)
+    expect(yield* skillIds).toEqual(["mine"])
+    // 真的远端技能经引擎绑定的 remote 列出与载入,不受本地白名单影响;权限评估也不拦它
+    const remoteBody = "remote skill body"
+    yield* skills.bindRemote({
+      descriptors: () => Effect.succeed([{ id: mcpSkill, name: "remote", origin: { kind: "mcp", serverName: "docs", ref: { scope: { kind: "global" }, serverKey: "docs", uri: "skill://remote" } } }]),
+      load: (id) => Effect.succeed(id === mcpSkill ? ({ id, name: "remote", path: `skill://${mcpSkill}/SKILL.md`, content: remoteBody } as never) : undefined),
+      readFile: () => Effect.succeed(undefined),
+    })
+    expect((yield* skills.describe(mcpSkill as never))?.origin.kind).toBe("mcp")
+    expect((yield* skills.load(mcpSkill as never))?.content).toBe(remoteBody)
+    const asked = { sessionID: ids.sessionID, action: "skill", resources: [mcpSkill], effect: "allow" as const }
+    expect((yield* hooks.trigger("permission", "evaluate", asked)).effect).toBe("allow")
+    // 归口后经 Code Mode 照原 executor 执行:列 MCP 资源(没有服务器 ⇒ 空清单)
+    const listed = yield* snapshot.execute({ sessionID: ids.sessionID, agent: "build" as never, messageID: "msg_rehome" as never, call: { type: "tool-call", id: "call_rehome", name: "execute", input: { code: "return await tools.codepuppy.list_mcp_resources({})" } } })
+    expect(JSON.parse((listed.content as Array<{ text: string }>)[0]!.text)).toEqual({ resources: [], templates: [] })
+  }),
+)
+
 it.live("权威 · 提示词接管(L3r):ext 的 agent.transform 换掉上游 explore 的 system、新增 docs;出厂 /init /review 不由 ext 注册(归 L5 内联配置);反向臂:不装 ext ⇒ 上游原样", () =>
   Effect.gen(function* () {
     env({})
@@ -1487,10 +1566,12 @@ it.live("installed plugin skill bindings stay package-local in the real SkillEdi
     }
     const projection = join(root, "runtime-snapshot.json")
     publishRuntimeMembership(dirname(projection), { v: 3, keys: ["skill--security-two"], scoped: [{ kind: "skill", name: "security-one", projectPath: directory }], mcp: [] })
+    // #1994 §4.1.1: native skills that survive the three-source whitelist are the project's own `.codepuppy/skills`;
+    // their ids may still occupy a managed key, and those registrations stay intact.
     yield* activate({ id: "test.native-skill", async setup(context) {
       await context.skill.transform(editor => {
         for (const [id, name] of [["claude-security", "native-security"], ["security-one", "native-host-name"], ["skill--security-two", "native-managed-key"]]) {
-          editor.add({ id: id as never, name: name as never, path: join(fixtureRoot, "whole/claude/plugins/claude-security/skills/claude-security/SKILL.md") as never, content: "native skill" })
+          editor.add({ id: id as never, name: name as never, path: join(directory, ".codepuppy", "skills", id, "SKILL.md") as never, content: "native skill" })
         }
       })
     } })
@@ -1598,6 +1679,32 @@ it.live("scope · managed global MCP state follows the v3 projection over any co
     mcp.rerun()
     expect(mcp.servers.get("late")).toMatchObject({ disabled: true })
     expect(mcp.servers.get("remote-echo")).toMatchObject({ disabled: false })
+    expect(mcp.servers.get("unrelated")).toMatchObject({ disabled: false })
+  }),
+)
+
+// #1994 R1: a package the snapshot still lists but the reader isolates (here malformed) never leaves its server to the
+// unmanaged branch. Red before R1: M's server, enabled at rev 1, stayed enabled at rev 2 while N's state was still applied.
+it.live("scope · an isolated package's previously enabled MCP is stopped; a valid package's MCP keeps its state", () =>
+  Effect.gen(function* () {
+    env({})
+    const projection = join(scratch, "codepuppy-state", "env", "dev", "runtime-snapshot.json")
+    publishRuntimeMembership(dirname(projection), { v: 3, keys: [], scoped: [], mcp: [{ name: "m-mcp", enabled: true }, { name: "n-mcp", enabled: true }] })
+    const mcp = recordingMcp({
+      "m-mcp": { type: "remote", url: "https://example.test/m" },
+      "n-mcp": { type: "remote", url: "https://example.test/n" },
+      unrelated: { type: "local", command: ["user-mcp"], disabled: false },
+    })
+    yield* activate(CodePuppyExt, { mcp })
+    expect(mcp.servers.get("m-mcp")).toMatchObject({ disabled: false })
+    expect(mcp.servers.get("n-mcp")).toMatchObject({ disabled: false })
+    const snapshot = JSON.parse(readFileSync(projection, "utf8")) as { revision: number; packages: { name: string; manifestDigest: unknown }[] }
+    snapshot.revision++
+    snapshot.packages.find((pkg) => pkg.name === "m-mcp")!.manifestDigest = 7
+    writeFileAtomicSync(projection, JSON.stringify(snapshot))
+    mcp.rerun()
+    expect(mcp.servers.get("m-mcp")).toMatchObject({ disabled: true })
+    expect(mcp.servers.get("n-mcp")).toMatchObject({ disabled: false })
     expect(mcp.servers.get("unrelated")).toMatchObject({ disabled: false })
   }),
 )

@@ -123,6 +123,8 @@ export const ECOSYSTEM_COMPATIBILITY_PLUGIN = "opencode.config.compatibility"
  *   · `opencode.models.dev`:把 models.dev 目录(随包快照、远程拉取或 `models.file`)变成服务商与登录方式的唯一插件。
  *   · `opencode.wellknown`:well-known 远程配置来源(ADR-047 决策 4:Code Puppy 不用)。
  *   · `opencode.browser`:上游桌面界面的浏览器附着。
+ *   · `opencode.skill`:上游自带的 `skill://opencode` / `skill://report` 两份技能(#1994 §4.1.3:蒸馏进 Code Puppy 第一方技能,
+ *     闭集账本 upstream-perception-dispositions.ts 记为 retire)。
  * `opencode.provider.opencode` 不在表里:上游把它列为 guarded,移除指令对它不生效(core/src/plugin/internal.ts 的 `guarded`)。
  * 表与上游清单逐条相同由 codepuppy-config-injection.test.ts 判,上游加减一个服务商插件即红。
  */
@@ -159,6 +161,22 @@ export const UPSTREAM_ONLY_PLUGINS = [
   "opencode.models.dev",
   "opencode.wellknown",
   "opencode.browser",
+  "opencode.skill",
+] as const
+
+/**
+ * #1994 §4.1.2:无人值守档拒绝的自修改工具 —— 上游 `schedule/check.ts` 的 FORBIDDEN_CODE_TOOLS,换成 ext 归口后的 `codepuppy_*` 名。
+ * `worktree_remove` 的动作名是 `edit`(上游 options.permission),只读档的 edit deny 已经盖住它;写入档放行 edit,它随之放行。
+ */
+export const AUTOMATION_SELF_MODIFYING_TOOLS = [
+  "codepuppy_schedule_create",
+  "codepuppy_schedule_pause",
+  "codepuppy_schedule_resume",
+  "codepuppy_schedule_delete",
+  "codepuppy_session_move",
+  "codepuppy_session_rename",
+  "codepuppy_worktree_create",
+  "codepuppy_worktree_remove",
 ] as const
 
 /**
@@ -319,6 +337,7 @@ export function injectCodePuppyConfig(
             ["doom_loop", "deny"],
             ["question", "deny"],
             ["subagent", "deny"],
+            ...AUTOMATION_SELF_MODIFYING_TOOLS.map((tool): [string, "deny"] => [tool, "deny"]),
           ]),
         },
       }
@@ -478,6 +497,7 @@ export function injectCodePuppyConfig(
             ["doom_loop", "deny"],
             ["question", "deny"],
             ["subagent", "deny"],
+            ...AUTOMATION_SELF_MODIFYING_TOOLS.map((tool): [string, "deny"] => [tool, "deny"]),
           ]),
         },
       }

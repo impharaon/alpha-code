@@ -10,6 +10,7 @@
 //   CODEPUPPY_MCP_PID_FILE        write this process's pid at launch, so a test can kill a hung server instead of awaiting it
 //   CODEPUPPY_MCP_CHILD_PID_FILE  start a long-lived child process and write its pid (a descendant the engine must reap)
 //   CODEPUPPY_MCP_LIST_DELAY_MS   wait this long before answering tools/list
+//   CODEPUPPY_MCP_CLIENT_INFO_FILE  write the client's `initialize` clientInfo when answering tools/list
 //   CODEPUPPY_MCP_EXIT_STDERR     write this to stderr and exit with code 3 before the handshake
 //   a tools/call named `slow`     answers after `ms` milliseconds (list it through CODEPUPPY_MCP_TOOLS_FILE)
 //   a tools/call named `link`     answers with one `resource_link` content block carrying every optional field
@@ -55,6 +56,7 @@ if (env.CODEPUPPY_MCP_INIT_DELAY_MS) await Bun.sleep(Number(env.CODEPUPPY_MCP_IN
 const server = new Server({ name: "codepuppy-mcp-startup", version: "1.0.0" }, { capabilities: { tools: {} } })
 server.setRequestHandler("tools/list", async () => {
   if (env.CODEPUPPY_MCP_LIST_DELAY_MS) await Bun.sleep(Number(env.CODEPUPPY_MCP_LIST_DELAY_MS))
+  if (env.CODEPUPPY_MCP_CLIENT_INFO_FILE) writeFileSync(env.CODEPUPPY_MCP_CLIENT_INFO_FILE, JSON.stringify(server.getClientVersion()))
   mark("-")
   if (env.CODEPUPPY_MCP_TOOLS_FILE) return { tools: JSON.parse(readFileSync(env.CODEPUPPY_MCP_TOOLS_FILE, "utf8")) }
   return { tools: [{ name: "echo", description: "echo", inputSchema: { type: "object" as const, properties: { text: { type: "string" } } } }] }

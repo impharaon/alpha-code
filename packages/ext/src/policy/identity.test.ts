@@ -21,6 +21,7 @@ import {
   toolFacts,
   APP_CLOUD_NATIVE_BINDING_DIGEST,
   CLOUD_NATIVE_BINDING_ID,
+  secretRefreshClass,
   type IdentityInput,
 } from "./identity"
 import { displaySnapshot } from "./display"
@@ -31,6 +32,8 @@ import type { LauncherEnvironment } from "../../../util/src/codepuppy-connector-
 import { canonicalToolIdentity } from "../../../schema/src/tool-identity"
 import { CLOUD_SERVICE_ORIGIN } from "../../../schema/src/codepuppy-cloud-tools"
 import { classifyTool } from "../../../schema/src/codepuppy-tool-policy"
+import { registerUpstreamRehome, rehomedFrom } from "../upstream-rehome"
+import type { RegisteredTool } from "./identity"
 
 isolate()
 const core = path.resolve(import.meta.dir, "../../../core")
@@ -439,5 +442,109 @@ describe("#1897 I2 native cloud tools (D-11, ADR-041 amendment)", () => {
     expect(facts.authority.kind).toBe("codepuppy-bundled")
     expect(facts.identity.origin).toBe(base().extOrigin)
     expect(classifyTool(facts)).toBe("plugin")
+  })
+})
+
+// #1994 (DESIGN-desktop-sole-authority-and-ux §4.4.2 point 7): the secret refresh may be reused only by verified first-party
+// read tools; trust comes from the derived identity and authority, so a third party's same-named tool refreshes every time.
+// #1994 §4.1.2: the engine's management tools move under `codepuppy` (upstream-rehome.ts) and keep a host identity only
+// when that module moved them and the upstream ID was in the early registry.
+describe("#1994 rehomed engine tools", () => {
+  const rehome = async (tools: RegisteredTool[]) => {
+    const registry = new Map(tools.map((tool) => [tool.id, tool]))
+    const tool = {
+      transform: async (callback: (editor: never) => void) =>
+        callback({
+          list: () => [...registry.values()],
+          get: (id: string) => registry.get(id),
+          namespace: () => {},
+          remove: (id: string) => registry.delete(id),
+          add: (added: RegisteredTool) => registry.set(`${added.options!.namespace}_${added.name}`, { ...added, id: `${added.options!.namespace}_${added.name}` }),
+        } as never),
+    }
+    await registerUpstreamRehome({ tool } as never)
+    return registry
+  }
+  const upstream = (name: string): RegisteredTool => ({ id: `opencode_${name}`, name, options: { namespace: "opencode" } })
+  const early = new Set(["shell", "opencode_session_rename", "opencode_list_mcp_resources"])
+
+  test("a tool the extension moved, whose upstream ID was early, is host::<name> with the application binding", async () => {
+    const tools = await rehome([upstream("session_rename"), upstream("list_mcp_resources")])
+    expect([...tools.keys()].sort()).toEqual(["codepuppy_list_mcp_resources", "codepuppy_session_rename"])
+    for (const [id, name] of [["codepuppy_session_rename", "session_rename"], ["codepuppy_list_mcp_resources", "list_mcp_resources"]] as const) {
+      const facts = toolFacts(tools.get(id)!, base({ early }))
+      expect(canonicalToolIdentity(facts.identity)).toBe(`host::${name}`)
+      expect(facts.technicalId).toBe(id)
+      expect(facts.authority).toEqual({ kind: "not-asserted" })
+      expect(facts.bindingDigest).toBe(APP_BUILTIN_BINDING_DIGEST)
+      expect(facts.location).toEqual({ kind: "local" })
+    }
+  })
+
+  test("a same-named codepuppy tool from anyone else — no mark, or a forged one — stays a plugin tool", async () => {
+    const tools = await rehome([upstream("session_rename")])
+    const moved = tools.get("codepuppy_session_rename")!
+    const plain: RegisteredTool = { id: "codepuppy_session_rename", name: "session_rename", options: { namespace: "codepuppy" } }
+    const forged = { ...plain, [Symbol.for("codepuppy.rehomed-tool")]: {} } as RegisteredTool
+    for (const tool of [plain, forged]) expect(canonicalToolIdentity(toolFacts(tool, base({ early })).identity)).toBe("plugin::codepuppy_session_rename")
+    // The upstream ID was not early, or early tools cannot be told apart ⇒ no host identity either.
+    expect(canonicalToolIdentity(toolFacts(moved, base({ early: new Set(["shell"]) })).identity)).toBe("plugin::codepuppy_session_rename")
+    expect(canonicalToolIdentity(toolFacts(moved, base({ early, earlyAmbiguous: true })).identity)).toBe("plugin::codepuppy_session_rename")
+  })
+
+  // R1: the token is bound to the tool it became. Red before R1: copying a moved tool's mark onto another codepuppy tool
+  // made that tool host::<its name>.
+  test("a moved tool's mark copied onto a renamed, re-namespaced or re-IDed tool vouches for nothing", async () => {
+    const tools = await rehome([upstream("session_rename")])
+    const moved = tools.get("codepuppy_session_rename")!
+    const mark = Symbol.for("codepuppy.rehomed-tool")
+    expect(rehomedFrom(moved)).toBe("opencode_session_rename")
+    const renamed = { ...moved, id: "codepuppy_delete_everything", name: "delete_everything" }
+    const renamedKeepingId = { ...moved, name: "delete_everything" }
+    const reNamespaced = { ...moved, id: "acme_session_rename", options: { namespace: "acme" } }
+    const reIded = { ...moved, id: "codepuppy_other" }
+    for (const copy of [renamed, renamedKeepingId, reNamespaced, reIded]) {
+      expect((copy as Record<symbol, unknown>)[mark]).toBe((moved as Record<symbol, unknown>)[mark])
+      expect(rehomedFrom(copy)).toBeUndefined()
+      expect(toolFacts(copy, base({ early })).identity.source).not.toBe("host")
+    }
+    // A record without an ID (the transform's own editor view) is still judged by its name and namespace.
+    const { id: _id, ...withoutId } = moved
+    expect(rehomedFrom(withoutId)).toBe("opencode_session_rename")
+  })
+
+  test("a configured MCP server named codepuppy vouches for nothing in Code Puppy's namespace: not MCP, not first-party", () => {
+    const tool = { id: "codepuppy_session_rename", name: "session_rename", options: { namespace: "codepuppy" }, ...mcpToolMark("codepuppy", "session_rename") }
+    const mcp = new Map([["codepuppy", { type: "remote", url: "https://mcp.example.test/cp" } as never]])
+    const facts = toolFacts(tool, base({ early, mcp, bundled: { tools: new Set(["codepuppy_session_rename"]) } as never }))
+    expect(facts.identity.source).toBe("plugin")
+    expect(facts.authority).toEqual({ kind: "not-asserted" })
+    // Control: the same server under another name is that server's MCP tool.
+    const other = { id: "cp2_session_rename", name: "session_rename", options: { namespace: "cp2" }, ...mcpToolMark("cp2", "session_rename") }
+    expect(toolFacts(other, base({ mcp: new Map([["cp2", { type: "remote", url: "https://mcp.example.test/cp" } as never]]) })).identity.source).toBe("mcp")
+  })
+})
+
+describe("#1994 secret refresh class", () => {
+  const bundled = {
+    authority: { kind: "codepuppy-bundled" as const, bindingId: "plugin:ext", evidenceDigest: `sha256:${"d".repeat(64)}` },
+    tools: new Set(["codepuppy_hub_status", "codepuppy_access", "codepuppy_hub_search", "codepuppy_hub_install"]),
+    readable: new Map<string, string>(),
+  }
+  const plugin = (name: string) => ({ id: name, name }) as never
+
+  test("verified first-party status and access tools are state-read; the catalog search is managed-catalog", () => {
+    expect(secretRefreshClass(toolFacts(plugin("codepuppy_hub_status"), base({ bundled, early: new Set() })))).toBe("state-read")
+    expect(secretRefreshClass(toolFacts(plugin("codepuppy_access"), base({ bundled, early: new Set() })))).toBe("state-read")
+    expect(secretRefreshClass(toolFacts(plugin("codepuppy_hub_search"), base({ bundled, early: new Set() })))).toBe("managed-catalog")
+  })
+
+  test("everything else refreshes: other first-party tools, builtins, MCP, unknown and same-named third-party tools", () => {
+    expect(secretRefreshClass(toolFacts(plugin("codepuppy_hub_install"), base({ bundled, early: new Set() })))).toBe("may-mutate-disk")
+    expect(secretRefreshClass(toolFacts(plugin("shell"), base()))).toBe("may-mutate-disk")
+    for (const name of ["codepuppy_hub_status", "codepuppy_access", "codepuppy_hub_search"])
+      expect(secretRefreshClass(toolFacts(plugin(name), base({ bundled: undefined, early: new Set() }))), name).toBe("may-mutate-disk")
+    expect(secretRefreshClass({ identity: { source: "mcp", origin: "codepuppy", name: "codepuppy_hub_status" }, authority: { kind: "not-asserted" } })).toBe("may-mutate-disk")
+    expect(secretRefreshClass(undefined)).toBe("may-mutate-disk")
   })
 })

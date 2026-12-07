@@ -430,3 +430,25 @@ test("protected root directories are not credential files", () => {
   }
   expect(ProtectedFiles.match({ path: path.join(roots.home, "Library", "Keychains"), roots })).toBeUndefined()
 })
+
+// #1994 (DESIGN-desktop-sole-authority-and-ux §4.4.2 points 2-3): file-manager metadata in a wildcard credential directory
+// is no credential; browser stores keep their read protection but are marked never to be collected.
+test("#1994 metadata is no credential, and browser stores are protected but never collected", () => {
+  for (const [platform, items] of [
+    [roots, ["/fixture/home/.ssh/.DS_Store", "/fixture/home/.gnupg/private-keys-v1.d/.DS_Store", "/fixture/home/Library/Keychains/.DS_Store", "/fixture/home/.aws/sso/cache/.DS_Store"]],
+    [windows, ["C:\\Users\\fixture\\.ssh\\Thumbs.db", "C:\\Users\\fixture\\.ssh\\desktop.ini", "C:\\Users\\fixture\\AppData\\Roaming\\Microsoft\\Credentials\\desktop.ini"]],
+  ] as const)
+    for (const file of items) expect(ProtectedFiles.match({ path: file, roots: platform }), file).toBeUndefined()
+  expect(ProtectedFiles.match({ path: "/fixture/home/.ssh/id_ed25519", roots })).toMatchObject({ rule: "ssh-private-key", profile: "private-key" })
+  expect(ProtectedFiles.match({ path: "/fixture/home/.ssh/id_ed25519", roots })).not.toHaveProperty("collect")
+  const appData = "/fixture/home/Library/Application Support"
+  for (const [file, rule] of [
+    [`${appData}/Google/Chrome/Default/Cookies`, "chromium-cookies"],
+    [`${appData}/Google/Chrome/Default/Network/Cookies-wal`, "chromium-cookies"],
+    [`${appData}/Google/Chrome/Default/Login Data`, "chromium-logins"],
+    [`${appData}/Firefox/Profiles/fixture.default/key4.db`, "firefox-keys"],
+  ] as const)
+    expect(ProtectedFiles.match({ path: file, roots }), file).toMatchObject({ rule, collect: false })
+  for (const file of [`${appData}/Firefox/Profiles/fixture.default/cookies.sqlite`, `${appData}/Google/Chrome/Local State`, "/fixture/home/.config/gcloud/access_tokens.db"])
+    expect(ProtectedFiles.match({ path: file, roots }), file).not.toHaveProperty("collect")
+})

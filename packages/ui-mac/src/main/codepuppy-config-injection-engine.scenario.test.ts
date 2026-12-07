@@ -2,8 +2,9 @@
 // 是否仍由 Code Puppy 决定 —— 每一条都带反向臂:去掉我们的注入或设置,OpenCode 的默认接管,断言随之变红。
 //
 //   ① 外部技能不继承(S6):临时 HOME 的 `~/.claude/skills/probe`、`~/.agents/skills/probe-global`,临时项目的
-//      `.agents/skills/probe-project`,三条都不在 `GET /api/skill` 里;反向臂(N3):CODEPUPPY_ECOSYSTEM_INHERIT=1
-//      不写移除指令 ⇒ 它们都出现。
+//      `.agents/skills/probe-project`,三条都不在 `GET /api/skill` 里;#1994 BR-01 起桌面宿主根本不发现这些目录,
+//      CODEPUPPY_ECOSYSTEM_INHERIT=1(不写移除指令)也一样 —— 正常宿主照常发现它们的对照臂在 core 的
+//      codepuppy-discovery-sovereignty.test.ts。
 //   ② 模型与提供方清单(C7):真引擎的 `GET /api/provider` 里有注入的平台节点与 BYOK 节点;反向臂:去掉注入的
 //      `provider.use` 语句 ⇒ OpenCode 自己目录里的 provider 也出现。
 //   ③ 五个实验开关(§2.7 判据三臂;U1 起 todo 开、其余四个关),用引擎自己的 `Flag.resolve` 判:发布渠道 ⇒ 默认全关
@@ -13,10 +14,10 @@
 //      反向臂:注入里没有这个目录 ⇒ 不出现。
 //   ⑤ 出厂 /init、/review(接缝裁决 C):真引擎跑命令,用户回合正文是 ext 登记的模板(参数由引擎代入),/review 在子会话里跑;
 //      反向臂:CODEPUPPY_PROMPT_REBRAND_DISABLE=1 不写 commands ⇒ 引擎自带的那两条。
-//   ⑥ `#1667` 裁决 r1 / C7 重裁:出厂命令、skills 与第一层 policies 在 main 合成的显式文件里 —— 项目里的同名 /init 胜过出厂的、
-//      不传显式文件回到上游内置;技能翻代 / 新装 / 停用经稳定软链不重启生效(反向臂:直接列生成目录 ⇒ 翻代不可见);
+//   ⑥ `#1667` 裁决 r1 / C7 重裁:出厂命令、skills 与第一层 policies 在 main 合成的显式文件里 —— 项目 opencode.json 的同名 /init
+//      进不了桌面宿主(#1994 BR-01,出厂的照常)、不传显式文件回到上游内置;技能翻代 / 新装 / 停用经稳定软链不重启生效(反向臂:直接列生成目录 ⇒ 翻代不可见);
 //      运行中改 codepuppy.jsonc ⇒ 监听重写显式文件、引擎不重启看得见(反向臂:不监听 ⇒ 看不见);项目 opencode.json 里声明并
-//      allow 一个白名单外的 provider ⇒ 仍不可用(反向臂:显式文件里没有 policies ⇒ 可用)。
+//      allow 一个白名单外的 provider ⇒ 桌面宿主不读、不可用(#1994 BR-01;对照臂:同一声明写进引擎全局层 ⇒ 可用)。
 //   ⑦ `#1667` 裁决 r3 第 2 条:key 缺失或为空的自定义节点不在清单里、选它发一句端点收不到请求(反向臂:照旧写 `apiKey: ""` ⇒
 //      请求不带 Authorization 到达);平台节点照常可用(请求带着占位 Authorization 到达,真凭据由 ext 的请求头补)。
 //   ⑧ 编排器裁决 2026-11-12:项目导入的技能经显式文件 `skills` 里那一条相对路径 `./.codepuppy/skills` 进引擎(2.x 按会话所在的

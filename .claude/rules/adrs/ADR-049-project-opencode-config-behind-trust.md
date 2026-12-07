@@ -6,7 +6,7 @@ kind: adr
 status: accepted
 date: 2026-11-14
 owners: [owner]
-last_reviewed: 2026-11-14
+last_reviewed: 2026-12-07
 related: [ADR-029, ADR-040, ADR-047, ADR-048]
 ---
 
@@ -50,3 +50,12 @@ related: [ADR-029, ADR-040, ADR-047, ADR-048]
 ## 增量:原生文件来源按引用管理(#1776 片 6a,DESIGN-local-plugin-install v3.5 R-m / R-n)
 
 契约 C 的 `startEngine` hooks 增可选 `nativeSources`(签名 `NativeSourceSync`,`@opencode/schema/codepuppy-project-config`);同一闸门在每次装载的 `finish` 里 await 它取得原生绑定状态,并在本代视图里就地过滤关闭 / 已移除项(MCP 改 disabled、内联 agent / command 拿掉、插件经 `plugin.use` 在装载前拒绝)。接管文件只多两处调用:`config.ts` 把 Code Puppy 自己的显式层与内联注入交给 `finish`(它们不是原生来源),`skill.ts` 在 `SkillFile.parse` 之后调 `nativeSkill`;agent / command 沿原调用点。没有新接管文件,也没有新增目录消费者或 Markdown 解码调用(升级清点不变)。继承的 `.claude` / `.agents` 技能由 ext 的 `skill.transform` 按路径过滤(L0),不接管 `compatibility.ts`。登记见权威登记册 `project-opencode-config-trust`。
+
+## 修订：桌面宿主退役隐式项目 OpenCode / Claude 配置发现（#1994，2026-12-07）
+
+依据：owner 2026-12-07「整套方案批准。」（[SPEC-desktop-sole-authority-and-ux](../../../docs/specs/desktop-sole-authority-and-ux/spec.md) BR-01 / AC-01，[`impharaon/alpha-code#1994`](https://github.com/impharaon/alpha-code/issues/1994)）。
+
+- **Code Puppy 桌面宿主**（`codepuppyIsolation()` 在场）：`ConfigDiscovery`（`packages/core/src/config/discovery.ts` 的 `codepuppy(#1994)` 块，L3 授权见 [ADR-053](ADR-053-data-sovereignty-independent-roots.md)）不再向上遍历项目，也不读 `opencode.json(c)`、`.opencode/`、`~/.opencode/`、`.claude`、`.agents`、`~/.claude`、`~/.agents`、系统托管目录与 MDM 偏好；无论项目是否已允许，这些来源都到不了引擎。项目 `.codepuppy/` 由 `@codepuppy/ext` 装载。
+- **技能只剩三个来源**：`@codepuppy/ext` 的 `skillTail`（`packages/ext/src/plugin.ts`）只留本作用域已启用且未熔断的包技能、本 Location 的项目 `.codepuppy/skills`、已同意的远端 MCP 技能（ADR-054 的 `Skill.Remote`）；引擎自己登记的其他技能（上游内置 `skill://*`、继承的 `.claude` / `.agents` 技能）一律拿掉。
+- **闸门不退役**：本 ADR 的 `codepuppy-project-gate.ts` 与四个读取点接管保留，仍管显式层与非桌面宿主（CLI、上游宿主）的项目文档；`#1713` 的判据对非隔离宿主不变。
+- 权威登记册 `project-opencode-config-trust` 同步登记本修订；迁移说明见规格「用户会碰到的限制」（旧项目的 `.opencode/` / `.claude/` 技能迁入 `.codepuppy/` 或经定制中心导入）。

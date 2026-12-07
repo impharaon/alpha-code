@@ -6,6 +6,9 @@ import { normalizeEngineConfigDocument, checkEngineConfigDocument } from "../../
 // 产品改动另记出处:注入的 `plugins` 多出 UPSTREAM_ONLY_PLUGINS 的 32 条移除指令(I-46,owner U-21:29 个上游服务商插件与 models.dev / wellknown / browser 不装)。
 // 产品改动另记出处:`#1897`(ADR-055,owner U-04 / U-05)桌面云 MCP 退役 —— 注入里没有 `mcp.servers.codepuppy`、密钥文件里没有
 // CODEPUPPY_MCP_TOKEN、引擎里没有名为 codepuppy 的 MCP(记 null),云能力改为 ext 的原生工具经主进程 HTTP;云桩与它收到的凭据头随之拿掉。
+// 产品改动另记出处:`#1994`(SPEC-desktop-sole-authority-and-ux BR-01,owner 2026-12-07「整套方案批准。」)—— 注入的 `plugins` 多出
+// `-opencode.skill`(上游 OpenCode / Report 技能退役,蒸馏进 Code Puppy 技能);两个自动化档的权限多出改名归口的会改东西的
+// `codepuppy_schedule_*` / `codepuppy_session_*` / `codepuppy_worktree_*` 的 deny。
 //
 // 供数方全是生产的:main 的 `preferAppEnv` + `spawnLocalServer`(假 fork 记下交给 sidecar 的 env 与 start 消息;围栏计划与出网代理端口
 // 由测试给定,同 server.test.ts)→「sidecar 这一步」(sidecar.ts 顶层取 parentPort,结构上不能 import;这里照它 `start()` 的顺序做:

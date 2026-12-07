@@ -127,7 +127,7 @@ review_after: 2027-11-09
 ## 上游内置技能、插件、工具命名空间收纳与能力蒸馏 SOP
 
 适用每日 `sync-upstream.yml`、手动 upstream bump、引擎升级与种子钉版前移。
-这是 ADR-048 的能力保持程序，四层感知遵循 [alpha-work:ADR-005](https://github.com/impharaon/alpha-work/blob/11c8b74/governance/ADR-005-harness-capability-agent-perception.md)。
+这是 ADR-048 的能力保持程序，四层感知遵循 [协调仓 ADR-005](https://github.com/impharaon/alpha-work/blob/11c8b74/governance/ADR-005-harness-capability-agent-perception.md)。
 共享契约与逐节蒸馏矩阵在 [DESIGN-desktop-sole-authority-and-ux §4.1](../specs/desktop-sole-authority-and-ux/design.md#41-唯一配置工具归口与上游能力蒸馏br-01)。
 该设计当前为 draft；以下约定说明机器门的目标契约，不声称 `a8e52b1b6e` 已部署此门。
 
@@ -139,7 +139,7 @@ V2 升级时遗漏不是“少加一个黑名单字符串”：
 本 runbook 原「中」第 4 步也只问新工具，没有内置技能、非 provider 插件、namespace 与 SystemPart 列。
 于是 `plugin/internal.ts:253,267-268` 的 `opencode.skill`、`opencode.tools`、资源插件仍进了 hosted 注册。
 
-权威登记对象为 **`UPSTREAM_PERCEPTION_DISPOSITIONS`**，位于 alpha-code 的上游能力登记属主；
+权威登记对象为 **`UPSTREAM_PERCEPTION_DISPOSITIONS`**，位于本仓的上游能力登记属主；
 实现不得把本表当 runtime 数据加载，不另建 Markdown 活动追踪台账。闭集必须覆盖：
 
 - `packages/core/src/plugin/internal.ts` 的 pre/post **展开后全部插件**，含 providers、websearch、optimize、外部 browser 的实际 ID，以及 hosted 过滤前 Console；
@@ -200,7 +200,7 @@ type UpstreamDisposition =
    每个 retire-upstream-only 必须有理由、既有裁决及能力替代出处；不能用退役隐藏一个仍有用户价值的新能力。
    归口无合法接缝时按原「中」第 6 步停在该能力，交出最小开口与后果，不先合一个功能丢失版本。
 
-3. **更新种子钉版与闭集记录，再过四层门。** Tier 2 正文/agent 权限先在 codepuppy-plugins 合入，alpha-code 再钉相同能力版本；
+3. **更新种子钉版与闭集记录，再过四层门。** Tier 2 正文/agent 权限先在 codepuppy-plugins 合入，本仓再钉相同能力版本；
    更新 UPSTREAM_PERCEPTION_DISPOSITIONS 的每项 disposition/digest，从真实实例化工具集合校验 Tier 0 身份、Tier 1 工具说明/schema、
    Tier 2 实际种子技能/agent 权限、Tier 3 拒绝与诊断。扩展既有
    `packages/ui-mac/src/main/websearch-prompt-tool-parity.test.ts` 家族（将 `registeredTools()` 扩为合并 hosted core 重归口工具 `tools.codepuppy.*` 与 `CodePuppyExt` 工具，并移除遗留 `/customize-opencode` 退役占位）完成零 opencode 品牌感知泄漏与引用可解析检查，

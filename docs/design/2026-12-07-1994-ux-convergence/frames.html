@@ -94,7 +94,7 @@
     <h1>Code Puppy 桌面端 · 交互收敛样张</h1>
     <div class="fx-rel">
       <div><b>继承 2026-12-04 V2 已批方向</b>48 / 248 外壳、墨色主按钮、唯一预览页签、七个状态词与标准组件库全部沿用，只改下面四处。</div>
-      <div><b>本稿改变</b>排队消息只留一个「⋯」；安装时只有被点的那一项转圈；审批统一为拒绝、始终允许、允许一次；右栏预览去掉三行头部。</div>
+      <div><b>本稿改变</b>排队消息只留一个「⋯」；安装时只有被点的那一项转圈；审批统一为拒绝、允许一次、始终允许；右栏预览去掉三行头部。</div>
       <div><b>本稿新增</b>当场填写密钥与浏览器授权的弹窗、「账户」与「工具连接」两行状态、从本机其他工具导入、设置 · 工具与网络合并页。</div>
     </div>
   </div>
@@ -553,7 +553,7 @@
 
   <!-- ═══════════════════ 3 · 统一三键审批与设置 ═══════════════════ -->
   <section class="fx-sec" id="unified-permissions-and-settings">
-    <h2>审批 · 拒绝 / 始终允许 / 允许一次，与设置闭环 <code>#unified-permissions-and-settings</code></h2>
+    <h2>审批 · 拒绝 / 允许一次 / 始终允许，与设置闭环 <code>#unified-permissions-and-settings</code></h2>
     <p class="fx-note">联网与工具、文件夹、命令用同一张卡：标题与风险、一行目标、右下三键。点「始终允许」后在设置 · 工具与网络里可见、可移除。</p>
 
     <div class="fx-stage" id="perm-window-network">
@@ -589,7 +589,7 @@
             <section class="ui-approval" aria-labelledby="net-h-1">
               <div class="ui-approval-h"><i data-i="globe" class="s16 muted"></i><b id="net-h-1">批准联网</b><span class="ui-risk unknown"><span class="bars"><i></i><i></i><i></i></span>风险未知</span><span class="grow"></span><span class="ui-prov"><i data-i="building" class="s12"></i>PitchBook</span></div>
               <div class="ui-approval-b"><div class="ui-target"><span class="ui-cmd">mcp.pitchbook.com:443</span><span class="ui-badge outline">pitchbook.com 含子域</span></div></div>
-              <div class="ui-approval-f end"><button class="ui-btn ui-btn--ghost ui-btn--sm">拒绝</button><button class="ui-btn ui-btn--secondary ui-btn--sm">始终允许</button><button class="ui-btn ui-btn--primary ui-btn--sm">允许一次</button></div>
+              <div class="ui-approval-f end"><button class="ui-btn ui-btn--ghost ui-btn--sm">拒绝</button><button class="ui-btn ui-btn--primary ui-btn--sm">允许一次</button><button class="ui-btn ui-btn--secondary ui-btn--sm">始终允许</button></div>
             </section>
           </div>
         </div>
@@ -599,7 +599,7 @@
     <div class="fx-stage" id="perm-folder-in-chat">
       <h3 class="fx-h3">对话里的工具、文件夹审批（默认工作区也能「始终允许」）</h3>
       <div class="fx-frame" data-shot="perm-folder-in-chat">
-        <div class="fr" data-mode="chat" data-active="整理市场数据" data-title="Alpha|整理市场数据">
+        <div class="fr" data-mode="chat" data-active="整理市场数据" data-title="Code Puppy|整理市场数据">
           <div class="box">
             <div class="main">
               <div class="tlv">
@@ -617,10 +617,10 @@
                 <section class="ui-approval" aria-labelledby="fold-h">
                   <div class="ui-approval-h"><i data-i="folder-open" class="s16 muted"></i><b id="fold-h">允许这次操作吗？</b><span class="ui-risk mid"><span class="bars"><i></i><i></i><i></i></span>中</span><span class="grow"></span><span class="ui-prov"><i data-i="monitor" class="s12"></i>本机</span></div>
                   <div class="ui-approval-b"><div class="ui-target"><span class="what">读取工作区外文件夹</span><span class="ui-cmd">/Users/zian/Desktop/market-data</span></div></div>
-                  <div class="ui-approval-f end"><button class="ui-btn ui-btn--ghost ui-btn--sm">拒绝</button><button class="ui-btn ui-btn--secondary ui-btn--sm">始终允许</button><button class="ui-btn ui-btn--primary ui-btn--sm">允许一次</button></div>
+                  <div class="ui-approval-f end"><button class="ui-btn ui-btn--ghost ui-btn--sm">拒绝</button><button class="ui-btn ui-btn--primary ui-btn--sm">允许一次</button><button class="ui-btn ui-btn--secondary ui-btn--sm">始终允许</button></div>
                 </section>
                 <div class="ui-composer"><div class="in">继续输入…</div><div class="row"><button class="cbtn icon" aria-label="添加"><i data-i="plus"></i></button><button class="cbtn"><i data-b="anthropic" class="s14"></i>Claude Opus 5.5<i data-i="chevron-down" class="s12 chev"></i></button><button class="cbtn perm-ask"><i data-i="shield" class="s14"></i>请求审批<i data-i="chevron-down" class="s12 chev"></i></button><span class="grow"></span><button class="cbtn icon" aria-label="语音"><i data-i="mic"></i></button><button class="send is-stop" aria-label="停止"><i data-i="square" class="s14"></i></button></div></div>
-                <div class="ui-tray"><button class="cbtn"><i data-i="folder" class="s12"></i>Alpha</button><span class="grow"></span></div>
+                <div class="ui-tray"><button class="cbtn"><i data-i="folder" class="s12"></i>Code Puppy</button><span class="grow"></span></div>
               </div></div>
             </div>
           </div>
@@ -638,7 +638,7 @@
             <section class="ui-approval" aria-labelledby="net-h-2">
               <div class="ui-approval-h"><i data-i="globe" class="s16 muted"></i><b id="net-h-2">批准联网</b><span class="ui-risk unknown"><span class="bars"><i></i><i></i><i></i></span>风险未知</span><span class="grow"></span><span class="ui-prov"><i data-b="supabase" class="s12"></i>Supabase</span></div>
               <div class="ui-approval-b"><div class="ui-target"><span class="ui-cmd">db.xkqmrvtl.supabase.co:5432</span><span class="ui-badge outline">supabase.co 含子域</span></div></div>
-              <div class="ui-approval-f end"><button class="ui-btn ui-btn--ghost ui-btn--sm">拒绝</button><button class="ui-btn ui-btn--secondary ui-btn--sm">始终允许</button><button class="ui-btn ui-btn--primary ui-btn--sm">允许一次</button></div>
+              <div class="ui-approval-f end"><button class="ui-btn ui-btn--ghost ui-btn--sm">拒绝</button><button class="ui-btn ui-btn--primary ui-btn--sm">允许一次</button><button class="ui-btn ui-btn--secondary ui-btn--sm">始终允许</button></div>
             </section>
           </div>
         </figure>
@@ -649,7 +649,7 @@
             <section class="ui-approval" aria-labelledby="fold-h-2">
               <div class="ui-approval-h"><i data-i="folder-open" class="s16 muted"></i><b id="fold-h-2">允许这次操作吗？</b><span class="ui-risk mid"><span class="bars"><i></i><i></i><i></i></span>中</span><span class="grow"></span><span class="ui-prov"><i data-i="monitor" class="s12"></i>本机</span></div>
               <div class="ui-approval-b"><div class="ui-target"><span class="what">读取工作区外文件夹</span><span class="ui-cmd">/Users/zian/Desktop/market-data</span></div></div>
-              <div class="ui-approval-f end"><button class="ui-btn ui-btn--ghost ui-btn--sm">拒绝</button><button class="ui-btn ui-btn--secondary ui-btn--sm">始终允许</button><button class="ui-btn ui-btn--primary ui-btn--sm">允许一次</button></div>
+              <div class="ui-approval-f end"><button class="ui-btn ui-btn--ghost ui-btn--sm">拒绝</button><button class="ui-btn ui-btn--primary ui-btn--sm">允许一次</button><button class="ui-btn ui-btn--secondary ui-btn--sm">始终允许</button></div>
             </section>
           </div>
         </figure>
@@ -660,7 +660,7 @@
             <section class="ui-approval" aria-labelledby="net-h-3">
               <div class="ui-approval-h"><i data-i="globe" class="s16 muted"></i><b id="net-h-3">批准联网</b><span class="ui-risk unknown"><span class="bars"><i></i><i></i><i></i></span>风险未知</span><span class="grow"></span><span class="ui-prov"><i data-i="building" class="s12"></i>PitchBook</span></div>
               <div class="ui-approval-b"><div class="ui-target"><span class="ui-cmd">api.eu-west-1.data-gateway.pitchbook-enterprise.com:443</span><span class="ui-badge outline">pitchbook-enterprise.com 含子域</span></div></div>
-              <div class="ui-approval-f end"><button class="ui-btn ui-btn--ghost ui-btn--sm">拒绝</button><button class="ui-btn ui-btn--secondary ui-btn--sm">始终允许</button><button class="ui-btn ui-btn--primary ui-btn--sm">允许一次</button></div>
+              <div class="ui-approval-f end"><button class="ui-btn ui-btn--ghost ui-btn--sm">拒绝</button><button class="ui-btn ui-btn--primary ui-btn--sm">允许一次</button><button class="ui-btn ui-btn--secondary ui-btn--sm">始终允许</button></div>
             </section>
           </div>
         </figure>

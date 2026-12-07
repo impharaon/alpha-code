@@ -3,13 +3,13 @@ id: DESIGN-desktop-sole-authority-and-ux
 title: Code Puppy 唯一配置权威、标准扩展安装授权流与桌面交互收敛技术设计
 summary: 将扩展操作与就绪投影分离，冻结唯一配置与能力蒸馏、快照索引、脱敏隔离、权限租约、收件箱及无标题预览的跨层契约。
 kind: tech-design
-status: draft
+status: approved
 spec: SPEC-desktop-sole-authority-and-ux
 spec_version: 1
 review:
   rounds: 1
-  reviewed_sha: "d09fd78f041a511ccf044f0139d24ae2afe88d82"
-  verdict: "pass-with-notes — R1 三路跨模型家族对抗审计（Claude Opus + Codex GPT-6 Astra + Gemini 4 Neon）合并为 G1–G9 一次吸收；待 owner 联合批准 spec 与样张后转 approved"
+  reviewed_sha: 6f6aaeec91
+  verdict: approved
 owners: [owner]
 last_reviewed: 2026-12-07
 ---
@@ -21,9 +21,8 @@ last_reviewed: 2026-12-07
 ## 1. 基线
 
 - 代码证据固定于 [`a8e52b1b6e6e9ff7df88b36aca80b3a12100706e`](https://github.com/impharaon/alpha-code/tree/a8e52b1b6e6e9ff7df88b36aca80b3a12100706e)；本文 `file:line` 均按该版本读取，不沿用 brief 的行号而不核实。
-- 输入为同目录 [SPEC-desktop-sole-authority-and-ux v1](spec.md)，接收时 Git blob 为 `b5287c3d6d3e2ae974d1d67a7f0ffa7b8a98bdd5`。它在本次设计提交中原文纳入版本控制，故可按本提交固定读取；不是 `a8e52b1b6e` 已有文件。覆盖 BR-01..07 / AC-01..07、#1994 项 1–18。
-- **输入收据差异**：brief 授权起草并说明“draft under joint review”；spec frontmatter 与批准记录尚无 owner 批准，故不伪造“已批准 spec”或冻结资格。本文先交可评审草案；正式冻结仍消费 spec 的真实批准收据。
-- 体验采用 spec「体验约定」1–4 及已合流进本分支的本地渲染评审样张 [`docs/design/2026-12-07-1994-ux-convergence/frames.html`](../../design/2026-12-07-1994-ux-convergence/frames.html)（自检收据 [`self-check.md`](../../design/2026-12-07-1994-ux-convergence/self-check.md)，四个锚点 `#queue-single-dropdown`、`#hub-install-and-auth-flow`、`#unified-permissions-and-settings`、`#shell-scroll-and-clean-preview` 已过浅/深色 × 1440/1280 无头 Chromium 渲染与反向变红校验）。样张与规格草案同处待 owner 联合批准状态。
+- 输入为同目录已批准的 [SPEC-desktop-sole-authority-and-ux v1](spec.md)（2026-12-07 owner「整套方案批准」，覆盖 BR-01..07 / AC-01..07、`impharaon/alpha-code#1994` 项 1–18）。
+- 体验采用 spec「体验约定」1–4 及同批获批的本地渲染样张 [`docs/design/2026-12-07-1994-ux-convergence/frames.html`](../../design/2026-12-07-1994-ux-convergence/frames.html)（自检收据 [`self-check.md`](../../design/2026-12-07-1994-ux-convergence/self-check.md)，四个锚点 `#queue-single-dropdown`、`#hub-install-and-auth-flow`、`#unified-permissions-and-settings`、`#shell-scroll-and-clean-preview` 已过浅/深色 × 1440/1280 无头 Chromium 渲染与反向变红校验，并按 owner 裁定固定审批三键顺序为 `拒绝 | 允许一次 | 始终允许`）。
 - 继承 [DESIGN-v033-core-reliability](../v033-core-reliability/design.md) Wave 0 的单客户端/事件流、非强制重载、托管 MCP 热收敛、准入不等握手与可信事实层；继承 [DESIGN-v033-plugins-preview-office](../v033-plugins-preview-office/design.md) Wave 1 的待答请求/出网卡宿主与 Wave 2 的唯一预览、PPTX 双引擎；继承 [DESIGN-v033-shell-layout-a11y](../v033-shell-layout-a11y/design.md) Wave 3 的页面流、右栏宽度和 `Tabs.fill`。本文只替换其明确指出的缺口。
 - 权威：[alpha-work:ADR-004](https://github.com/impharaon/alpha-work/blob/11c8b74/governance/ADR-004-cloud-capability-integration-surfaces.md)、[alpha-work:ADR-005](https://github.com/impharaon/alpha-work/blob/11c8b74/governance/ADR-005-harness-capability-agent-perception.md)、本仓 ADR-041/048/053/056/057/058；[secrets v8](../secrets-usable-not-visible/spec.md)、[stored-credentials v2](../stored-credentials-fence/spec.md) 的真实凭据不进入模型不变量不变。本次不切换引擎代际。
 
@@ -464,7 +463,7 @@ lease 匹配 `(operation, destination)`，不是单 TCP 次数，也不是跨重
 
 allow_always 将 canonical SiteKey 写到 `<userData>/state/egress/sites.json`，继续采用现有站点规则的用户全局范围（工具/目录/命令规则按项目/用户全局区分，联网站点跨项目共享），不虚构项目级 network store。域授权与精确 `host:port` 临时 lease 不混用。settings 列出 persistent sites、active leases 及既有 passes；临时项可见可撤，任何写操作都发布 settings revision。目标非公网/硬性 deny 仍按原代理裁决，不因 lease 绕过。
 
-卡片几何：宽 `min(440px, viewport - 2*现有边距)`、`box-sizing: border-box`；目标芯片 `min-width: 0`、`overflow-wrap: anywhere`；footer `display: flex`、`justify-content: flex-end`——在标准 `440px` 卡片宽度下，`拒绝 / 始终允许 / 允许一次` 三个紧凑按钮稳定单行排布不换行（与 `verify-render.mjs` 实测断言一致），仅在 `<360px` 极端窄视口下由 `flex-wrap: wrap` 安全兜底防横向越界。只画三键（every-time 两键）与风险/来源标签；删“记住范围/找不到当前项目”等说明小字，不增加二次确认。
+卡片几何：宽 `min(440px, viewport - 2*现有边距)`、`box-sizing: border-box`；目标芯片 `min-width: 0`、`overflow-wrap: anywhere`；footer `display: flex`、`justify-content: flex-end`——在标准 `440px` 卡片宽度下，按 owner 2026-12-07 裁定从左到右排列为 `拒绝 / 允许一次 / 始终允许`（`拒绝` 为 `ghost`，中间 `允许一次` 为 `primary` + `autofocus` 安全默认，右侧 `始终允许` 为 `secondary` 显式持久授权），三个紧凑按钮稳定单行排布不换行（与 `verify-render.mjs` 实测断言一致），仅在 `<360px` 极端窄视口下由 `flex-wrap: wrap` 安全兜底防横向越界。只画三键（every-time 两键）与风险/来源标签；删“记住范围/找不到当前项目”等说明小字，不增加二次确认。
 
 ### 4.6 收件箱单下拉与安全插队（BR-05）
 
@@ -599,7 +598,7 @@ alpha-work ADR-004/005 已有权威，此次不变更平台/官网契约或另�
 
 | 项 | 状态、证据、所需输入或边界 |
 | --- | --- |
-| Spec / frames 联合批准与两项权威登记确认 | **待 owner 审阅批准**。`spec.md`、`design.md`、`upstream-update.md` 与 `frames.html` / `self-check.md` 已完成 R1 三路跨家族对抗审计吸收并通过无头渲染与链接检查；提请 owner 联合批准方案与样张，并显式确认：① 退役受信任项目对 `.opencode/` 与 `.claude/skills` 的隐式挂载（更新 `ADR-049` / `project-opencode-config-trust`）；② 浏览器三类 SQLite 库移出每工具事件明文采集（同时批准 `permission-session-grant` 升级为 main 外置双作用域持久授权）。 |
+| Spec / frames 联合批准与权威登记确认 | **已于 2026-12-07 获 owner「整套方案批准」正式确认**。owner 同步裁定审批三键顺序为 `拒绝 \| 允许一次 \| 始终允许`、确认预览页签栏 `⋯` 菜单交互满意，并批准退役项目对 `.opencode/` 与 `.claude/skills` 的隐式挂载（更新 `ADR-049` / `project-opencode-config-trust`）、将浏览器三类 SQLite 库移出每工具事件明文采集、以及将 `permission-session-grant` 升级为 main 外置双作用域持久授权。 |
 | SQLite 活跃写锁安全边界 | **已与 spec BR-06 / AC-06 完全闭环**。YAML/TOML 词元超集扫描已实现 `coverage: "complete"`（`echo A` 恒可见）；仅 `gcloud` SQLite 处于 >250ms 活跃写锁窗口时对通用命令按单次调用保守隐藏动态正文，锁释放即恢复。 |
 | RuntimeSnapshotCache 真机压测 | O(P+E+S) 与 once-per-identity 是算法契约；≥150 组件真机 CPU 曲线与冷启动耗时证据由实施阶段集成验收补交。 |
 | OAuth 外部纯网页错误 | 应用收到协议/DCR/token/callback 错误即时终结；仅在外部浏览器页面展示而未回传协议的错误保留取消、重开、重置配置与折叠粘贴恢复入口（与 `AC-03` 一致）。 |
@@ -611,4 +610,4 @@ alpha-work ADR-004/005 已有权威，此次不变更平台/官网契约或另�
 | --- | --- | --- | --- |
 | R1 / `d09fd78f04` | **Claude Opus** (`opus / xhigh`)：审计 `spec.md` + `design.md` + `upstream-update.md`<br>**Codex GPT-6 Astra** (`gpt-6-astra / xhigh`)：审计 `spec.md` + `frames.html` / `design.css` / `self-check.md`<br>**Gemini 4 Neon** (`gemini-4-neon / xhigh`)：审计 `design.md` + `upstream-update.md` + `frames.html` / `design.css` / `self-check.md` | 三路均给 `FIX-THEN-MERGE`（核心四支柱架构方向成立，指出 L3 接管越界、第二 spinner 源、双作用域与样张细节偏差） | **G1（已吸收）**：改用 `@codepuppy/ext` L0 `tool.transform` / `session.hook` / `command.transform` 重归口工具并登记 `HOST_TOOLS` + 保留 `"codepuppy"` MCP key，`.codepuppy` 保持 `ext` 唯一属主，`skillTail` 纳入 `ADR-054` `skill://mcp-*`，实现**零新增 L3 上游接管**；项目 `.opencode` 隐式发现退役列入 `spec.md` 待 owner 确认。<br>**G2（已吸收）**：`HostCodeSupervisor` 收归 `ExtensionStatusProjectionV1`，退役 `RuntimePluginRow` 平行状态机，新增落库前 `installRefKey` 操作键；样张 Stage 2A/2B 卡片与左栏改为静态 `待配置` / `待授权`。<br>**G3（已吸收）**：冻结双作用域 `ToolPolicyApi` 与外置 `<userData>/state/policy/capability-rules.json`（保 `I-13`），明确联网站点 `始终允许` 为用户全局（样张同步改为 `联网站点 · 全局` 并删虚构持久 `已拒绝` 行），记录 `permission-session-grant` 登记册更新。<br>**G4（已吸收）**：移除不可落地的逐工具代理 `invocationID` 头假设，改为连接器归因租约 + `(generation, host, port)` 同代次目标租约。<br>**G5（已吸收）**：OAuth 终态错误与客户端重置改走已接管 `mcp/oauth.ts` + main IPC（零 `protocol` L3 接管）；`ExternalCandidate` 扩为 `"claude" \| "codex"` + `alreadyInstalled`；`AC-03` 精确限定协议可达错误。<br>**G6（已吸收）**：浏览器排除补齐 `firefox-keys`（`key4.db`）；YAML/TOML 改为全文词元超集 `coverage: "complete"` 提取，消除复杂 `~/.kube/config` 隐藏 `echo A` 的隐患。<br>**G7（已吸收）**：`surfaceDigest` 纳入内置 `Command` 模板、`Agent` 提示与 OAuth `clientInfo`；`opencode.config.compatibility` 修正为 `retire-upstream-only`；扩展 `websearch-prompt-tool-parity.test.ts` 工具全集。<br>**G8（已吸收）**：补齐 `engine-events.ts` `session.inbox.*` 转发与 `delivery === "steer"` 幂等重试；样张输入框补 `contenteditable="plaintext-only"`。<br>**G9（已吸收）**：移除 `⌘[` / `⌘]` 冲突快捷键并把缩放四项收入预览 `⋯` 菜单；`FilesPanel` 改 32px `Tree`（样张补 ↑/↓ 游走 `tabindex` 与 Excel 横向滚动、去内联 `#3ECF8E`）；`.a-fv-root` 回 flex 流，`NativeSlot` 跟踪左栏折叠平移；`AC-02` / §4.2.3 对齐真实 `HostCodeSupervisor` 机制。 |
 
-全部 R1 阻塞项与重要发现均已在本轮一次合并吸收，不触发二次发散复审（`delivery-review` §6）；当前包可直接呈交 owner 审阅批准。
+全部 R1 阻塞项与重要发现均已在本轮一次合并吸收，不触发二次发散复审（`delivery-review` §6）；owner 已于 2026-12-07 裁定三键顺序为 `拒绝 | 允许一次 | 始终允许` 并下达「整套方案批准」，本技术设计正式冻结为 `status: approved`。

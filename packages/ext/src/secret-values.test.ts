@@ -215,6 +215,48 @@ test("#1994 R1 the superset scan resolves aliases under the key that uses them a
   expect(extract("broken: !!str x\nuser: {token: never-closed-secret-value\n")).toEqual(expect.arrayContaining(["{token: never-closed-secret-value"]))
 })
 
+// #1994 integration audit: YAML 1.2 is a JSON superset and TOML inline tables need no space around `=`, and a quoted
+// scalar is decoded before it is used. Red before the fix: a quoted key with no space after `:` and a TOML `=` with no
+// space dropped the value; an anchored quoted scalar was stored undecoded (or cut at a `#` inside its quotes), so the
+// alias masked only the written form.
+const superset = (document: string) => {
+  const extraction = credentialExtraction(file("kube", "assignments"), Buffer.from(document))
+  expect(extraction.kind).toBe("fallback")
+  expect(extraction.kind === "fallback" && extraction.coverage).toBe("complete")
+  return strings(extraction.values)
+}
+
+test("#1994 the superset scan reads a quoted key with no space after `:` and a TOML key with no space around `=`", () => {
+  const values = superset(
+    ["broken: !!str x", `user: !!map {"token":"abc123","api_key":'xy#z'}`, `toml: {token="abc124"}`, `"token":"abc125"`, `inline: {"password":*shortpw}`, "pw: &shortpw p4w"].join("\n"),
+  )
+  expect(values).toEqual(expect.arrayContaining(["abc123", "xy#z", "abc124", "abc125", "p4w"]))
+  // A plain flow item that only looks like `key=value` is still kept whole.
+  expect(superset("broken: !!str x\ncerts: [Zm9vYmFyYmF6==]\n")).toContain("Zm9vYmFyYmF6==")
+})
+
+test("#1994 the superset scan decodes an anchored quoted scalar (YAML escapes, `#` inside quotes) before its alias masks it", () => {
+  const values = superset(
+    [
+      `shared: &cred !!str "s3cr\\u0033t"`,
+      `other: &hex !!str "k\\x33y"`,
+      `hash: &h !!str "p@ss #1" # a comment`,
+      `wide: &wide !!str "w\\U00000033d"`,
+      `single: &single !!str 'it''s'`,
+      `flow: !!map {token: "f\\x34g"}`,
+      "users:",
+      "- name: fixture",
+      "  user:",
+      "    token: *cred",
+      "    password: *hex",
+      "    secret: *h",
+      "    api_key: *wide",
+    ].join("\n"),
+  )
+  expect(values).toEqual(expect.arrayContaining(["s3cr3t", "k3y", "p@ss #1", "w3d", "it's", "f4g"]))
+  expect(values).not.toContain('"p@ss')
+})
+
 test("#1994 a private key that is not UTF-8 is kept as its raw bytes", () => {
   const raw = Buffer.from([0x30, 0x82, 0x04, 0xa4, 0xff, 0xfe, 0x00, 0x01, 0x80])
   expect(credentialValues(file("private-key", "opaque"), raw)).toEqual([raw])

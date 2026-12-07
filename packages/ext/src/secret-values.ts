@@ -242,23 +242,22 @@ type SupersetAlias = { name: string; anchor: string }
  */
 function supersetValues(text: string): Uint8Array[] {
   const candidates: SupersetCandidate[] = []
-  const anchors = new Map<string, string>()
+  // An anchor names every form of its value: the decoded scalar and, for a quoted one, the text as written.
+  const anchors = new Map<string, string[]>()
   const aliases: SupersetAlias[] = []
   for (const quoted of text.matchAll(/"((?:\\.|[^"\\\n])*)"|'((?:''|[^'\n])*)'/g)) {
     if (quoted[2] !== undefined) candidates.push({ name: "", value: quoted[2].replaceAll("''", "'") })
-    else {
-      candidates.push({ name: "", value: quoted[1] })
-      try { candidates.push({ name: "", value: JSON.parse(`"${quoted[1]}"`) }) } catch { /* the written form is kept */ }
-    }
+    else candidates.push({ name: "", value: quoted[1] }, { name: "", value: decodeDoubleQuoted(quoted[1]) })
   }
   const lines = text.split(/\r?\n/)
   for (let index = 0; index < lines.length; index++) {
     const line = lines[index]
     if (/^\s*(?:#|$)/.test(line)) continue
-    const entry = line.match(/^(\s*)(?:-\s+)?(?:([^:=#\s{[][^:=]*?)\s*(?::(?:\s+|$)|=)\s*)?(.*)$/)!
-    const name = (entry[2] ?? "").replace(/^["']|["']$/g, "")
+    // A quoted key takes `:` or `=` with no space after it (`"token":"v"`, JSON is YAML 1.2); a plain key needs one after `:`.
+    const entry = line.match(/^(\s*)(?:-\s+)?(?:("(?:\\.|[^"\\])*"|'(?:''|[^'])*')\s*[:=]\s*|([^:=#\s{[][^:=]*?)\s*(?::(?:\s+|$)|=)\s*)?(.*)$/)!
+    const name = entry[2] !== undefined ? quotedScalar(entry[2], 0)!.value : (entry[3] ?? "").replace(/^["']|["']$/g, "")
     // Anchors, tags and aliases are structure, not values; an anchor names the value, an alias uses one.
-    let rest = entry[3]
+    let rest = entry[4]
     let anchor: string | undefined
     let alias: string | undefined
     for (let property = rest.match(PROPERTY); property; property = rest.match(PROPERTY)) {
@@ -282,26 +281,29 @@ function supersetValues(text: string): Uint8Array[] {
       // Not one well-formed collection: its lines are read one by one, as any other.
       index = from
     }
-    const value = rest.replace(/\s+#.*$/, "").trim().replace(/^(["'])([\s\S]*)\1$/, "$2")
-    if (/^[|>][-+]?\d*$/.test(value)) {
+    const value = rest.trim()
+    // A quoted scalar is decoded, and a `#` inside its quotes is part of it; only a plain scalar ends at ` #`. An unclosed
+    // quote (its scalar goes on to the next lines) keeps the written line.
+    const quote = /^["']/.test(value)
+    const quoted = quote ? quotedScalar(value, 0) : undefined
+    const forms = quoted ? [...new Set([quoted.value, quoted.raw])] : quote ? [value.slice(1)] : [value.replace(/\s+#.*$/, "").trim()]
+    if (!quote && /^[|>][-+]?\d*$/.test(forms[0])) {
       const indent = entry[1].length
       const block: string[] = []
       while (index + 1 < lines.length && (!lines[index + 1].trim() || lines[index + 1].match(/^\s*/)![0].length > indent))
         block.push(lines[++index].trim())
       const joined = block.filter(Boolean).join("\n")
       candidates.push({ name, value: joined, anchored: anchor !== undefined })
-      if (anchor !== undefined) anchors.set(anchor, joined)
+      if (anchor !== undefined) anchors.set(anchor, [joined])
       continue
     }
-    if (!value) continue
-    candidates.push({ name, value, anchored: anchor !== undefined })
-    if (anchor !== undefined) anchors.set(anchor, value)
+    const written = forms.filter(Boolean)
+    if (!written.length) continue
+    for (const form of written) candidates.push({ name, value: form, anchored: anchor !== undefined })
+    if (anchor !== undefined) anchors.set(anchor, written)
   }
   // An alias is the anchored scalar under the key that uses it (a mapping's own keys were read where it is written).
-  for (const { name, anchor } of aliases) {
-    const value = anchors.get(anchor)
-    if (value !== undefined) candidates.push({ name, value, anchored: true })
-  }
+  for (const { name, anchor } of aliases) for (const value of anchors.get(anchor) ?? []) candidates.push({ name, value, anchored: true })
   const units = candidates.flatMap(({ name, value, anchored }) => {
     if (ProtectedFiles.isPublicValue({ name, value })) return []
     const credential = ProtectedFiles.isCredentialName(name)
@@ -319,6 +321,38 @@ function supersetValues(text: string): Uint8Array[] {
 
 /** A YAML node property at the start of a value: `&anchor`, `*alias` or a `!tag`. */
 const PROPERTY = /^([&!*])([^\s,[\]{}]*)\s*/
+
+/**
+ * The quoted YAML scalar that starts at `text[at]` (a `"` or `'`): its decoded value, its inner text as written (line
+ * breaks folded to one space) and the index after its closing quote. Undefined when the quote does not close in `text`.
+ */
+function quotedScalar(text: string, at: number): { value: string; raw: string; end: number } | undefined {
+  const quote = text[at]
+  let end = at + 1
+  for (; end < text.length; end++) {
+    if (quote === '"' && text[end] === "\\") end++
+    else if (text[end] === quote) {
+      if (quote === "'" && text[end + 1] === "'") end++
+      else break
+    }
+  }
+  if (end >= text.length) return
+  const raw = text.slice(at + 1, end).replace(/\s*\n\s*/g, " ")
+  return { value: quote === "'" ? raw.replaceAll("''", "'") : decodeDoubleQuoted(raw), raw, end: end + 1 }
+}
+
+/** YAML 1.2 double-quoted escapes (a superset of JSON's); an escape YAML does not define is kept as written. */
+const YAML_ESCAPES: Record<string, string> = {
+  "0": "\0", a: "\x07", b: "\b", t: "\t", "\t": "\t", n: "\n", v: "\v", f: "\f", r: "\r", e: "\x1b", " ": " ",
+  '"': '"', "/": "/", "\\": "\\", N: "\x85", _: "\xa0", L: "\u2028", P: "\u2029",
+}
+function decodeDoubleQuoted(raw: string) {
+  return raw.replace(/\\(x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|[\s\S])/g, (written, escape: string) => {
+    if (escape.length === 1) return YAML_ESCAPES[escape] ?? written
+    const point = Number.parseInt(escape.slice(1), 16)
+    return point <= 0x10ffff ? String.fromCodePoint(point) : written
+  })
+}
 
 /** Whether a flow collection's brackets close within `text` (quoted and commented brackets do not count). */
 function flowClosed(text: string) {
@@ -342,7 +376,7 @@ const itemName = (name: string) => (ProtectedFiles.isCredentialName(name.replace
  * item under the key that holds the sequence — recording the anchors it defines and the aliases it uses. Undefined when it
  * is not one well-formed collection; the caller then keeps the written text.
  */
-function flowScalars(text: string, outer: string, anchors: Map<string, string>, aliases: SupersetAlias[]): SupersetCandidate[] | undefined {
+function flowScalars(text: string, outer: string, anchors: Map<string, string[]>, aliases: SupersetAlias[]): SupersetCandidate[] | undefined {
   const found: SupersetCandidate[] = []
   let at = 0
   const space = () => {
@@ -352,8 +386,11 @@ function flowScalars(text: string, outer: string, anchors: Map<string, string>, 
       while (at < text.length && text[at] !== "\n") at++
     }
   }
-  const separator = () =>
-    (text[at] === ":" && (at + 1 >= text.length || /[\s,[\]{}]/.test(text[at + 1]))) || (text[at] === "=" && /\s/.test(text[at + 1] ?? ""))
+  // After a quoted key `:` and `=` separate with no space (`{"token":"v"}`, `{"token"="v"}`); after a plain key `:` needs a
+  // space or flow indicator (YAML), and `=` a space — unless the item is being read as a TOML `key=value`.
+  const separator = (quotedKey: boolean, equals = false) =>
+    (text[at] === ":" && (quotedKey || at + 1 >= text.length || /[\s,[\]{}]/.test(text[at + 1]))) ||
+    (text[at] === "=" && (quotedKey || equals || /\s/.test(text[at + 1] ?? "")))
   const properties = () => {
     let anchor: string | undefined
     for (space(); /^[&!]/.test(text[at] ?? ""); space()) {
@@ -363,38 +400,30 @@ function flowScalars(text: string, outer: string, anchors: Map<string, string>, 
     }
     return anchor
   }
+  type Read = { value: string; raw?: string; quoted?: boolean } | { alias: string }
   // A scalar or an alias; in a key position a plain scalar ends at its separator.
-  const scalar = (key: boolean): { value: string } | { alias: string } | undefined => {
+  const scalar = (key: boolean, equals = false): Read | undefined => {
     if (text[at] === "*") {
       const alias = text.slice(at).match(PROPERTY)!
       at += alias[0].length
       return { alias: alias[2] }
     }
-    const quote = text[at]
-    if (quote === '"' || quote === "'") {
-      let end = at + 1
-      for (; end < text.length; end++) {
-        if (quote === '"' && text[end] === "\\") end++
-        else if (text[end] === quote) {
-          if (quote === "'" && text[end + 1] === "'") end++
-          else break
-        }
-      }
-      if (end >= text.length) return
-      const raw = text.slice(at + 1, end).replace(/\s*\n\s*/g, " ")
-      at = end + 1
-      if (quote === "'") return { value: raw.replaceAll("''", "'") }
-      try { return { value: JSON.parse(`"${raw}"`) } } catch { return { value: raw } }
+    if (text[at] === '"' || text[at] === "'") {
+      const quoted = quotedScalar(text, at)
+      if (!quoted) return
+      at = quoted.end
+      return { value: quoted.value, raw: quoted.raw, quoted: true }
     }
     const start = at
-    while (at < text.length && !/[,[\]{}]/.test(text[at]) && !(key && separator()) && !(text[at] === "#" && /\s/.test(text[at - 1] ?? ""))) at++
+    while (at < text.length && !/[,[\]{}]/.test(text[at]) && !(key && separator(false, equals)) && !(text[at] === "#" && /\s/.test(text[at - 1] ?? ""))) at++
     return { value: text.slice(start, at).trim() }
   }
-  const record = (name: string, read: { value: string } | { alias: string }, anchor: string | undefined) => {
+  const record = (name: string, read: Read, anchor: string | undefined) => {
     if ("alias" in read) return void aliases.push({ name, anchor: read.alias })
-    if (!read.value) return
-    found.push({ name, value: read.value, anchored: anchor !== undefined })
-    if (anchor !== undefined) anchors.set(anchor, read.value)
+    const forms = [...new Set([read.value, read.raw ?? ""])].filter(Boolean)
+    if (!forms.length) return
+    for (const value of forms) found.push({ name, value, anchored: anchor !== undefined })
+    if (anchor !== undefined) anchors.set(anchor, forms)
   }
   const collection = (name: string): boolean => {
     const close = text[at] === "{" ? "}" : "]"
@@ -410,11 +439,22 @@ function flowScalars(text: string, outer: string, anchors: Map<string, string>, 
       if (text[at] === "{" || text[at] === "[") {
         if (!collection(item)) return false
       } else {
-        const read = scalar(true)
+        const start = at
+        let read = scalar(true)
         if (!read) return false
         space()
-        if (!separator()) record(item, read, anchor)
-        else {
+        // A plain item with `=` and no YAML separator is also read as a TOML `key=value` (`{token="v"}`); the item as
+        // written stays a candidate too, so a value that only looks like one (`Zm9v==`) is never lost.
+        const equals = !("alias" in read) && !read.quoted && !separator(false) && read.value.includes("=")
+        if (equals) {
+          record(item, read, anchor)
+          at = start
+          read = scalar(true, true)!
+          space()
+        }
+        if (!separator("value" in read && read.quoted === true, equals)) {
+          if (!equals) record(item, read, anchor)
+        } else {
           at++
           const key = "value" in read ? read.value.replace(/^["']|["']$/g, "") : ""
           const valueAnchor = properties()

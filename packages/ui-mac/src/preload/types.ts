@@ -1,4 +1,4 @@
-import type { ExtensionStatusProjectionV1, ExtensionStatusQuery } from "../shared/extension-status-projection"
+import type { DiscoverExternalCandidatesInput, ExtensionDiagnosticEntry, ExtensionScope, ExtensionStatusProjectionV1, ExtensionStatusQuery, ExternalCandidate, ImportSelectedCandidatesInput, ImportSelectedCandidatesResult, InstallReference, InstallResult, PackageActionResult, PackageScopeKey } from "../shared/extension-status-projection"
 import type { FeedbackSubmission, FeedbackSubmissionResult } from "../main/feedback-ipc"
 import type { HostCodePreviewRequest, HostCodePreview, HostCodeResult, HostCodeRecoveryRequest, HostCodeRuntimeView } from "../shared/host-code"
 import type { ConnectorLaunchApi } from "../../../util/src/codepuppy-connector-launch"
@@ -1244,6 +1244,16 @@ export type ElectronAPI = {
     status: (query?: ExtensionStatusQuery) => Promise<readonly ExtensionStatusProjectionV1[]>
     /** 投影可能变了(操作开始 / 结束、引擎状态、host-code 熔断)—— 重读 status。返回退订函数。 */
     onStatusChanged: (cb: () => void) => () => void
+    install: (reference: InstallReference, scope: ExtensionScope) => Promise<InstallResult>
+    saveCredentials: (input: PackageScopeKey & { componentId?: string; values: Record<string, string> }) => Promise<PackageActionResult>
+    cancelPrerequisite: (input: PackageScopeKey & { componentId?: string }) => Promise<PackageActionResult>
+    reconnect: (input: PackageScopeKey & { componentId?: string }) => Promise<PackageActionResult>
+    resetOAuthClient: (input: PackageScopeKey & { componentId?: string }) => Promise<PackageActionResult>
+    /** D-1:renderer 只交尝试身份;main 自己读终态。 */
+    trackOAuthAttempt: (input: PackageScopeKey & { componentId?: string; integrationID: string; attemptID: string }) => Promise<boolean>
+    discoverExternalCandidates: (input: DiscoverExternalCandidatesInput) => Promise<readonly ExternalCandidate[]>
+    importSelectedCandidates: (input: ImportSelectedCandidatesInput) => Promise<ImportSelectedCandidatesResult>
+    diagnostics: () => Promise<readonly ExtensionDiagnosticEntry[]>
   }
   // alpha account (balance / membership / usage) read from the alpha-platform (B) account-server
   // using the main-held JWT. The renderer gets only the resolved summary, never the token.

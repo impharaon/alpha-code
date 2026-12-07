@@ -2,7 +2,6 @@ import { packageScope } from "./packages-store/packages"
 import { packageStoreFixture } from "../../test-component/package-store-fixture"
 import { readRuntimeSnapshot } from "../shared/extension-runtime-snapshot-read"
 import { configureUserDataPath } from "./user-data-path"
-import { layoutPaths } from "./user-data-layout"
 // REQ-063 — 外部生态继承 default-deny + consent 导入(检测/转换/记账纯逻辑,temp 目录)。
 import { codepuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
@@ -20,9 +19,11 @@ import {
   importGlobalClaudeMd,
   importProjectClaudeMd,
   listCodePuppyInstructionFiles,
-  readGlobalGateMarker,
   withExternalImportDecision,
-  writeGlobalGateMarker,
+  detectExternalSources,
+  discoverExternalCandidates,
+  importSelectedCandidates,
+  type ImportSelectedDeps,
 } from "./ecosystem-import"
 import { PROJECT_HIDDEN_DIR } from "../shared/project-hidden-dir"
 import { ECOSYSTEM_COMPATIBILITY_PLUGIN, injectCodePuppyConfig } from "./codepuppy-config-injection"
@@ -173,13 +174,6 @@ describe("记账 — 项目 prefs 版本化 + 全局 marker 一次性", () => {
     expect(hasExternalImportDecision({ externalImport: { version: EXTERNAL_IMPORT_VERSION - 1, decision: "imported", at: "x" } })).toBe(false)
     expect(hasExternalImportDecision({})).toBe(false)
   })
-  test("marker:写入后可读回;损坏/缺失 = null(会重新弹,fail-open 到询问而非静默)", () => {
-    expect(readGlobalGateMarker()).toBeNull()
-    writeGlobalGateMarker({ version: EXTERNAL_IMPORT_VERSION, decision: "imported", at: "2026-07-08T00:00:00Z", imported: ["graphify"] })
-    expect(readGlobalGateMarker()?.decision).toBe("imported")
-    fs.writeFileSync(layoutPaths(tmp).ecosystemImport, "{corrupt")
-    expect(readGlobalGateMarker()).toBeNull()
-  })
 })
 
 describe("project skill discovery uses the runtime snapshot", () => {
@@ -284,5 +278,61 @@ describe("I-05/I-06 —— 已装 Claude 插件与 MCP 配置的全局迁移导�
     const opencode = await convertPluginTree(externalMcpCapture(found[1]!))
     expect(opencode.package.provider).toBe("opencode")
     expect(opencode.package.entries).toMatchObject([{ kind: "mcp", sourceName: "docs", transport: "http" }])
+  })
+})
+
+// #1994 §4.2.1:显式导入抽屉 —— 来源只有 Claude Code / Codex;准备失败整批零提交;整批至多一次收敛。
+describe("#1994 external import drawer", () => {
+  const home = () => path.join(tmp, "home")
+  const write = (file: string, value: unknown) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, typeof value === "string" ? value : JSON.stringify(value))
+  }
+  test("Claude Code offers plugins, ~/.claude.json MCP and ~/.claude skills; OpenCode's own config is not an import source; Codex offers ~/.agents skills", async () => {
+    write(path.join(home(), ".claude.json"), { mcpServers: { playwright: { type: "stdio", command: "npx", args: ["@playwright/mcp@0.0.40"] } } })
+    write(path.join(home(), ".config", "opencode", "opencode.json"), { mcp: { docs: { type: "remote", url: "https://docs.example.com/mcp" } } })
+    write(path.join(home(), ".claude", "skills", "graphify", "SKILL.md"), "---\nname: graphify\ndescription: g\n---\n")
+    write(path.join(home(), ".agents", "skills", "lint", "SKILL.md"), "---\nname: lint\ndescription: l\n---\n")
+    const claude = detectExternalSources(home(), "claude")
+    expect(claude.map((draft) => draft.name).sort()).toEqual(["graphify", "playwright"])
+    expect(detectExternalSources(home(), "codex").map((draft) => draft.name)).toEqual(["lint"])
+    let issued = 0
+    const candidates = await discoverExternalCandidates(claude, {
+      prepare: async (origin) => ("dir" in origin && origin.dir.includes("graphify") ? undefined : { candidateId: "cand_" + ++issued, name: "playwright", componentCount: 1 }),
+      installedNames: () => new Set(["playwright"]),
+    })
+    expect(candidates).toEqual([{ candidateId: "cand_1", source: "claude", name: "playwright", componentCount: 1, alreadyInstalled: true }])
+  })
+
+  const deps = (overrides: Partial<ImportSelectedDeps> = {}) => {
+    const calls = { installs: [] as string[], converges: [] as string[][] }
+    const base: ImportSelectedDeps = {
+      known: (id) => id.startsWith("cand_"),
+      validate: async () => "ok",
+      install: async (id) => { calls.installs.push(id); return { ok: true, packageId: "pkg_" + id } },
+      converge: async (ids) => void calls.converges.push([...ids]),
+      revision: () => calls.installs.length,
+      ...overrides,
+    }
+    return { base, calls }
+  }
+  test("an empty selection succeeds without installing or reloading", async () => {
+    const { base, calls } = deps()
+    expect(await importSelectedCandidates({ candidateIds: [], scope: { kind: "global" } }, base)).toEqual({ ok: true, packageIds: [], revision: 0 })
+    expect(calls).toEqual({ installs: [], converges: [] })
+  })
+  test("an unknown or unpreparable candidate commits nothing", async () => {
+    const unknown = deps()
+    expect(await importSelectedCandidates({ candidateIds: ["cand_a", "forged"], scope: { kind: "global" } }, unknown.base)).toEqual({ ok: false, code: "invalid_candidate" })
+    expect(unknown.calls.installs).toEqual([])
+    const changed = deps({ validate: async (id) => (id === "cand_b" ? "source_changed" : "ok") })
+    expect(await importSelectedCandidates({ candidateIds: ["cand_a", "cand_b"], scope: { kind: "global" } }, changed.base)).toEqual({ ok: false, code: "source_changed" })
+    expect(changed.calls.installs).toEqual([])
+  })
+  test("selected candidates commit once each and converge once for the whole batch; duplicates are dropped", async () => {
+    const { base, calls } = deps()
+    expect(await importSelectedCandidates({ candidateIds: ["cand_a", "cand_b", "cand_a"], scope: { kind: "global" } }, base)).toEqual({ ok: true, packageIds: ["pkg_cand_a", "pkg_cand_b"], revision: 2 })
+    expect(calls.installs).toEqual(["cand_a", "cand_b"])
+    expect(calls.converges).toEqual([["pkg_cand_a", "pkg_cand_b"]])
   })
 })

@@ -53,7 +53,7 @@ import { deepLinks } from "./deep-links"
 import { checkAppExists, resolveAppPath } from "./apps"
 import { CHANNEL } from "./constants"
 import { registerIpcHandlers, sendMenuCommand } from "./ipc"
-import { registerExtIpcHandlers } from "./ext-ipc"
+import { registerExtIpcHandlers, secretMaskDiagnosticsIn } from "./ext-ipc"
 import { refreshRemoteCatalog } from "./remote-catalog"
 import { registerAccountIpcHandlers } from "./account-ipc"
 import { cloudNativeAccess, cloudNativeTools, cloudRunAdmissionSettled, onCloudAuthChanged, onCloudRunReady, registerCloudIpcHandlers, resumeCloudRunDelivery } from "./cloud-ipc"
@@ -137,7 +137,6 @@ import { cleanupLegacyFactorySkillLinks } from "./factory-skills"
 import { reconcilePreinstalledPackages } from "./first-party-reconcile"
 import { readPreinstallSeed, seedPackageFiles } from "./first-party-seed"
 import { resourcesRoot } from "./runtime-resources"
-import { runGlobalEcosystemGate } from "./ecosystem-gate"
 import { enableProxy, applyAuthEnv, onCloudAccessChanged, ensureFreshToken, getAuthRenewalTiming, getAuthState, getTokenGeneration, initAuthEnv, isStoredTokenExpired, logout as authLogout, getArchiveAccessToken, getAuthIdentityEpoch, getAuthIdentityTag, markTokenGenerationApplied, setAuthDeps, setAuthMode, startAuth } from "./codepuppy-auth"
 import { resetWalletSession } from "./wallet-window"
 import { openChatArchiveCursor } from "./chat-archive-cursor"
@@ -997,13 +996,13 @@ const main = Effect.gen(function* () {
     },
   })
   registerWslIpcHandlers(wslServers)
-  // #309:extLedgerReady = recovery→v1→v2 迁移 barrier;启动期账本写方(ecosystem gate)在其后。
+  // #309:extLedgerReady = recovery→v1→v2 迁移 barrier;启动期账本写方在其后。
   // REQ-098 #302:catalog 读取通道经唯一权威取值点(catalogRegistryChannel = 冻结快照
   // registryChannel,prod→stable/beta→preview/dev→dev,已单测钉死映射),composition root
   // 一次注入,IPC/planner/预热同一份。
   const registryChannel = catalogRegistryChannel()
   // #390:解构出恢复-gate 包装的 global 技能安装器,传给首启 ecosystem gate(不绕恢复准入)。
-  const { ledgerReady: extLedgerReady, ecosystemGlobalSkillInstaller, ecosystemPackageInstaller, codepuppySidecar, automationSidecar, connectorWorkspace, reloadModelCatalog } = registerExtIpcHandlers(
+  const { ledgerReady: extLedgerReady, recordDiagnostic, codepuppySidecar, automationSidecar, connectorWorkspace, reloadModelCatalog } = registerExtIpcHandlers(
     app.getPath("userData"),
     registryChannel,
     () => Effect.runPromise(Deferred.await(serverReady)),
@@ -1433,7 +1432,7 @@ const main = Effect.gen(function* () {
       const spawning = spawnLocalServer(hostname, port, password, {
         userDataPath: app.getPath("userData"),
         onStdout: (message) => writeLog("server", "stdout", { message }),
-        onStderr: (message) => writeLog("server", "stderr", { message }, "warn"),
+        onStderr: (message) => { writeLog("server", "stderr", { message }, "warn"); for (const entry of secretMaskDiagnosticsIn(message, Date.now())) recordDiagnostic(entry) },
         onExit: (code) => { void handleSidecarExit(spawnGen, code).catch(error => logger.error("Engine failure reconciliation failed", error)) },
         timelineContext: "boot",
         generation: spawnGen,
@@ -1508,13 +1507,7 @@ const main = Effect.gen(function* () {
   // one the `window.new` menu action creates — so no window can exist unwired. See deep-links.ts.
   mainWindow = createMainWindow()
 
-  // REQ-063 T4:全局存量一次性迁移门(发布闸)——default-deny 后 ~/.claude/~/.agents 存量不可见,
-  // 首启必弹防「技能丢了」重演;fire-and-forget,不阻塞窗口;marker 记账不再弹。
-  if (!TEST_ONBOARDING) {
-    void extLedgerReady
-      .then(() => runGlobalEcosystemGate(mainWindow ?? undefined, logger, ecosystemGlobalSkillInstaller, ecosystemPackageInstaller))
-      .catch((error) => logger.warn("[req063] global ecosystem gate failed (non-fatal)", error))
-  }
+  // #1994 §4.2.1:启动时的一次性外部导入弹窗已退役;导入改为定制中心「添加 ▾ → 从本机其他工具导入」的显式入口。
 
   // In-place sidecar respawn — NOT a full app relaunch. Re-forks on the same host/port/password,
   // refreshes fork-time {file:} materialization and reloads the renderer once healthy. Only the named
@@ -1582,7 +1575,7 @@ const main = Effect.gen(function* () {
         const spawning = spawnLocalServer(hostname, port, password, {
           userDataPath: app.getPath("userData"),
           onStdout: (message) => writeLog("server", "stdout", { message }),
-          onStderr: (message) => writeLog("server", "stderr", { message }, "warn"),
+          onStderr: (message) => { writeLog("server", "stderr", { message }, "warn"); for (const entry of secretMaskDiagnosticsIn(message, Date.now())) recordDiagnostic(entry) },
           onExit: (code) => { void handleSidecarExit(spawnGen, code).catch(error => logger.error("Engine failure reconciliation failed", error)) },
           timelineContext: "respawn",
           generation: spawnGen,

@@ -3,6 +3,7 @@
 // main 是唯一生产者(hub-view.ts 的 status);定制中心列表、详情、问题提醒与助手的 codepuppy_hub_status 只消费它。
 // 本文件只放共享契约与纯函数,不依赖 main / ext 私有模块。
 import type { EntryV2 } from "@codepuppy/kernel"
+import { parseFailureCode } from "@opencode/schema/codepuppy-net-failure"
 
 export type ExtensionComponentKind = EntryV2["kind"]
 export type PackageScopeKey = { packageId: string; scopeKey: string }
@@ -71,7 +72,25 @@ export type PackageActionResult =
   | { ok: false; code: "not_found" | "conflict" | "invalid_input" | "credential_rejected" | "io"; message?: string }
 export type ConnectorAuthFailureCode = "invalid_client" | "unrecognized_client_id" | "access_denied" | "expired" | "cancelled" | "transport"
 export type ConnectorAuthFailure = { code: ConnectorAuthFailureCode; message: string }
+
+const CONNECTOR_AUTH_FAILURE_CODES: ReadonlySet<string> = new Set<ConnectorAuthFailureCode>(["invalid_client", "unrecognized_client_id", "access_denied", "expired", "cancelled", "transport"])
+
+/**
+ * 引擎一次授权尝试的终态 ⇒ `ConnectorAuthFailure`(main 投影与 renderer 授权框共用这一份映射)。
+ * 码来自已接管 `core/src/mcp/oauth.ts` 写的登记前缀;没有可识别的码按 `transport`(可重试)处理,原文照给。
+ */
+export function connectorAuthFailureOf(status: { status: string; message?: string }): ConnectorAuthFailure | undefined {
+  if (status.status === "expired") return { code: "expired", message: "授权已过期" }
+  if (status.status !== "failed") return undefined
+  const raw = status.message ?? ""
+  const parsed = parseFailureCode(raw)
+  if (parsed && CONNECTOR_AUTH_FAILURE_CODES.has(parsed.code)) return { code: parsed.code as ConnectorAuthFailureCode, message: parsed.text }
+  return { code: "transport", message: parsed?.text ?? raw }
+}
 export type ExtensionStatusQuery = { id?: string; kind?: ExtensionComponentKind; directory?: string }
+
+/** #1994 AC-01:密钥遮盖失败诊断(只含闭集字段;与 sidecar 消息的 HubDiagnosticEntry 同形)。 */
+export type ExtensionDiagnosticEntry = { at: number; event: "secret-mask.failed"; phase: string; errorCode: string; sourceKind: string; outcome: string; tool?: string }
 
 // ── §4.2.1 外部候选 ────────────────────────────────────────────────────────────────────────────
 export type ExternalCandidateSource = "claude" | "codex"

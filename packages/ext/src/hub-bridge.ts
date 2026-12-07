@@ -59,6 +59,13 @@ import {
   isCodePuppySidecarMessage,
   parseHubRequestReply,
   parseHubViewReply,
+  buildHubStatusRequest,
+  buildHubInstallSubjectRequest,
+  parseHubStatusReply,
+  parseHubDiagnosticsReply,
+  parseHubInstallSubjectReply,
+  type HubStatusItem,
+  type HubDiagnosticEntry,
   parseReloadRequest,
   type HubRequestRecord,
   type HubView,
@@ -115,6 +122,15 @@ export type HubBridge = {
   packageAuthorization(packageId: string): Promise<PackageAuthorizationResultV1 | BridgeFailure>
   /** 本进程里 main 搜索答过的候选(目录条目与 main 铸的编号)的名称与来源;没答过 ⇒ undefined。 */
   installSubject(id: string): HubInstallSubject | undefined
+  /**
+   * #1994 AC-01:向 main 要这个 ID 的核实主题(目录、已发候选或官方市场坐标),不依赖本进程先搜过。
+   * 取不到(无 parentPort / 超时 / main 答不认识)⇒ undefined,调用方显示「来源待核实」。
+   */
+  resolveInstallSubject(id: string): Promise<{ subject: HubInstallSubject; referenceDigest: string } | undefined>
+  /** #1994 §4.3.1:main 唯一投影的摘要(四处同源之一)。 */
+  status(input: { directory: string; packageId?: string; kind?: string }): Promise<{ ok: true; items: HubStatusItem[] } | BridgeFailure>
+  /** #1994:最近的密钥遮盖失败诊断(只含闭集字段)。 */
+  diagnostics(): Promise<{ ok: true; entries: HubDiagnosticEntry[] } | BridgeFailure>
   locationReady(directory: string): void
   /**
    * D6(§4.6,R-m):把本代发现的原生文件来源交给 main,拿回绑定状态。取不到(无 parentPort / 超时 / main 答失败 / 应答畸形)⇒
@@ -457,6 +473,30 @@ export function createHubBridge(
       ),
     packageAuthorization: (packageId) => ask((id) => buildPackageAuthorizationQuery(id, packageId), (message) => parsePackageAuthorizationReply(message)?.result),
     installSubject: (id) => subjects.get(id),
+    resolveInstallSubject: async (id) => {
+      if (!port) return
+      const reply = await ask((requestId) => buildHubInstallSubjectRequest(requestId, id), (message) => parseHubInstallSubjectReply(message))
+      if ("reason" in reply || !reply.ok) return
+      return { subject: reply.subject, referenceDigest: reply.referenceDigest }
+    },
+    status: (input) =>
+      ask(
+        (id) => buildHubStatusRequest({ id, ...input }),
+        (message) => {
+          const reply = parseHubStatusReply(message)
+          if (!reply) return
+          return "items" in reply ? { ok: true as const, items: reply.items } : { ok: false as const, reason: "error" as const, detail: "the app could not read extension status" }
+        },
+      ),
+    diagnostics: () =>
+      ask(
+        (id) => ({ type: "codepuppy.hub.diagnostics.request" as const, id }),
+        (message) => {
+          const reply = parseHubDiagnosticsReply(message)
+          if (!reply) return
+          return "entries" in reply ? { ok: true as const, entries: reply.entries } : { ok: false as const, reason: "error" as const, detail: "the app could not read diagnostics" }
+        },
+      ),
     async syncNativeSources(input) {
       const reply = await ask(
         (id) => {

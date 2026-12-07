@@ -159,6 +159,8 @@ export function listCodePuppyInstructionFiles(root: string = layoutPaths(desktop
 // 插件与 MCP 走与定制中心同一条转换 + 安装管线(shared converter → installFromSource),本模块只负责找到它们
 // 并把 MCP 那一段配置切成一棵最小的捕获树 —— 其它配置(~/.claude.json 里的会话、项目记录等)不读也不复制。
 
+import type { ExtensionScope, ExternalCandidate, ExternalCandidateSource, ImportSelectedCandidatesInput, ImportSelectedCandidatesResult } from "../shared/extension-status-projection"
+
 export type ExternalPlugin = { name: string; dir: string }
 export type ExternalMcpConfig = { ecosystem: "claude" | "opencode"; file: string; servers: string[]; mcp: Record<string, unknown> }
 
@@ -222,9 +224,6 @@ export function externalMcpCapture(config: ExternalMcpConfig): Extract<Capture, 
   }
 }
 
-/** 由 main 注入:把一个插件目录或一棵捕获树经定制中心同一条安装管线装上(全局、所有项目)。 */
-export type EcosystemPackageInstaller = (source: { dir: string } | { capture: Extract<Capture, { materialization: "copy" }> }) =>
-  Promise<{ ok: true; name: string } | { ok: false; reason: string }>
 
 // ── 项目决策记账(T2;REQ-060 extensionsConsent 同款版本化)────────────────────────
 import type { ProjectPrefs } from "./codepuppy-cloud-consent"
@@ -241,30 +240,77 @@ export function withExternalImportDecision(prefs: ProjectPrefs, decision: "impor
   return { ...prefs, externalImport: { version: EXTERNAL_IMPORT_VERSION, decision, at: iso } }
 }
 
-// ── 全局一次性迁移门 marker(T4)────────────────────────────────────────────────
-/** 2 = 迁移门也覆盖已装插件与 MCP;只做过 1 版决策的用户再被问一次,且只问这两类新内容。 */
-export const GLOBAL_GATE_VERSION = 2
+// ── #1994 §4.2.1:「添加 ▾ → 从本机其他工具导入」(显式入口,取代启动时的一次性导入弹窗)──────────────────
+// 候选只在用户打开导入抽屉时现扫;默认一个也不选;准备与提交分两步 —— 任一准备失败整批零提交,提交后整批至多一次定向收敛。
+// 来源只有 Claude Code(已装插件、~/.claude.json 的 MCP、~/.claude/skills)与 Codex(~/.agents/skills);
+// OpenCode 自己的全局配置(~/.config/opencode)不再作为导入来源(同机独立 OpenCode 是另一个产品,ADR-053)。
 
-export type GlobalGateMarker = {
-  version: number
-  decision: "imported" | "declined"
-  at: string
-  imported?: string[]
-  skipped?: Array<{ name: string; reason: string }>
+export type ExternalSourceDraft = {
+  source: ExternalCandidateSource
+  name: string
+  origin: { dir: string } | { capture: Extract<Capture, { materialization: "copy" }> }
 }
 
-const markerPath = () => layoutPaths(desktopUserDataPath()).ecosystemImport
+export function detectExternalSources(home: string, source: ExternalCandidateSource): ExternalSourceDraft[] {
+  const skills = detectExternal(home, "global").skills
+  if (source === "codex")
+    return skills.filter((skill) => skill.source === "agents").map((skill) => ({ source, name: skill.name, origin: { dir: skill.dir } }))
+  return [
+    ...detectClaudePlugins(home).map((plugin) => ({ source, name: plugin.name, origin: { dir: plugin.dir } })),
+    ...detectExternalMcp(home)
+      .filter((config) => config.ecosystem === "claude")
+      .map((config) => ({ source, name: config.servers.join("、"), origin: { capture: externalMcpCapture(config) } })),
+    ...skills.filter((skill) => skill.source === "claude").map((skill) => ({ source, name: skill.name, origin: { dir: skill.dir } })),
+  ]
+}
 
-export function readGlobalGateMarker(): GlobalGateMarker | null {
-  try {
-    const m = JSON.parse(fs.readFileSync(markerPath(), "utf8")) as GlobalGateMarker
-    return m && typeof m === "object" && (m.version === EXTERNAL_IMPORT_VERSION || m.version === GLOBAL_GATE_VERSION) ? m : null
-  } catch {
-    return null
+export type DiscoverExternalDeps = {
+  /** 捕获并转换成包;成功时发一个不透明的候选编号(main 的 plugin-sources 发),失败 ⇒ undefined(不列出)。 */
+  prepare(origin: ExternalSourceDraft["origin"]): Promise<{ candidateId: string; name: string; componentCount: number } | undefined>
+  /** 已装包的名字(按当前作用域);同名的候选置灰。 */
+  installedNames(): ReadonlySet<string>
+}
+
+export async function discoverExternalCandidates(drafts: readonly ExternalSourceDraft[], deps: DiscoverExternalDeps): Promise<ExternalCandidate[]> {
+  const installed = deps.installedNames()
+  const out: ExternalCandidate[] = []
+  for (const draft of drafts) {
+    const prepared = await deps.prepare(draft.origin).catch(() => undefined)
+    if (!prepared) continue
+    out.push({ candidateId: prepared.candidateId, source: draft.source, name: prepared.name || draft.name, componentCount: prepared.componentCount, alreadyInstalled: installed.has(prepared.name) })
   }
+  return out
 }
 
-export function writeGlobalGateMarker(m: GlobalGateMarker): void {
-  fs.mkdirSync(codepuppyGlobalRoot(), { recursive: true, mode: 0o700 })
-  writeLayerFile(markerPath(), JSON.stringify(m, null, 2))
+export type ImportSelectedDeps = {
+  /** 这个编号是不是本进程的导入抽屉发出去的(不是就不认,不猜)。 */
+  known(candidateId: string): boolean
+  /** 提交前再核一次:来源没变、仍能转换成合法的包。 */
+  validate(candidateId: string): Promise<"ok" | "source_changed" | "invalid_package">
+  install(candidateId: string, scope: ExtensionScope): Promise<{ ok: true; packageId: string } | { ok: false; code: "source_changed" | "invalid_package" | "io" }>
+  /** 整批一次的定向收敛(只含本批提交的包)。 */
+  converge(packageIds: readonly string[]): Promise<void>
+  revision(): number
+}
+
+export async function importSelectedCandidates(input: ImportSelectedCandidatesInput, deps: ImportSelectedDeps): Promise<ImportSelectedCandidatesResult> {
+  const ids = [...new Set(input.candidateIds)]
+  if (ids.length === 0) return { ok: true, packageIds: [], revision: deps.revision() }
+  if (ids.some((id) => !deps.known(id))) return { ok: false, code: "invalid_candidate" }
+  for (const id of ids) {
+    const verdict = await deps.validate(id).catch(() => "invalid_package" as const)
+    if (verdict !== "ok") return { ok: false, code: verdict }
+  }
+  const packageIds: string[] = []
+  for (const id of ids) {
+    const result = await deps.install(id, input.scope).catch(() => ({ ok: false as const, code: "io" as const }))
+    if (!result.ok) {
+      // 已提交的前几个包如实保留(各自状态可见),同样只收敛一次。
+      if (packageIds.length) await deps.converge(packageIds).catch(() => undefined)
+      return { ok: false, code: result.code }
+    }
+    packageIds.push(result.packageId)
+  }
+  await deps.converge(packageIds).catch(() => undefined)
+  return { ok: true, packageIds, revision: deps.revision() }
 }

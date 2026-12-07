@@ -575,6 +575,34 @@ describe("A3 main alone owns install stages", () => {
  })
 })
 
+describe("#1994 AC-01:agent 的状态 / 诊断 / 安装主题经同一投影", () => {
+  test("status replies with the projection summary; diagnostics and install-subject answer from main's deps; a host without them says unavailable", async () => {
+    const w = await world("status-host")
+    const deps = { installName: () => undefined, packageAuthorization: async () => ({ ok: false as const, reason: "not installed" }), view: w.service, requests: createHubRequestStages({ log: () => {} }), searchSources: async () => ({ searchId: "search", query: "", sources: [], candidates: [] }), install: async () => ({ ok: false as const, code: "unknown-id" as const, detail: "unknown" }), reloads: w.coordinator, log: () => {} }
+    const posted: CodePuppySidecarOutbound[] = []
+    const post = (m: CodePuppySidecarOutbound) => void posted.push(m)
+    const bare = createCodePuppySidecarHost(deps)
+    bare.receive({ type: "codepuppy.hub.install-subject.request", id: 1, ref: "package:x" }, post)
+    expect(posted.pop()).toEqual({ type: "codepuppy.hub.install-subject.reply", id: 1, ok: false, code: "unavailable" })
+    bare.receive({ type: "codepuppy.hub.diagnostics.request", id: 2 }, post)
+    expect(posted.pop()).toEqual({ type: "codepuppy.hub.diagnostics.reply", id: 2, entries: [] })
+    const host = createCodePuppySidecarHost({ ...deps,
+      installSubject: async (ref) => (ref === "package:x" ? { ok: true as const, subject: { name: "X", source: "catalog" as const }, referenceDigest: "sha256:" + "b".repeat(64) } : { ok: false as const, code: "unknown_entry" as const }),
+      diagnostics: () => [{ at: 1, event: "secret-mask.failed" as const, phase: "read", errorCode: "EIO", sourceKind: "shell-capture", outcome: "call-hidden" }],
+    })
+    host.receive({ type: "codepuppy.hub.install-subject.request", id: 3, ref: "package:x" }, post)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(posted.pop()).toMatchObject({ id: 3, ok: true, subject: { name: "X", source: "catalog" } })
+    host.receive({ type: "codepuppy.hub.diagnostics.request", id: 4 }, post)
+    expect(posted.pop()).toMatchObject({ id: 4, entries: [{ errorCode: "EIO" }] })
+    host.receive({ type: "codepuppy.hub.status.request", id: 5, directory: w.projectDir }, post)
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    const reply = posted.pop()
+    if (!reply || reply.type !== "codepuppy.hub.status.reply" || !("items" in reply)) throw new Error(`expected status reply, got ${JSON.stringify(reply)}`)
+    expect(reply.items.every((item) => typeof item.state === "string" && item.operation === "idle")).toBe(true)
+  })
+})
+
 describe("I6:main 侧 alpha.* 分发只做只读查询与重载记录", () => {
   test("视图请求 → 应答;阶段查询 → 应答(没有记录 = null);重载报告进 coordinator;形状不对丢弃并记一行;不是本族 = false", async () => {
     const w = await world("host")

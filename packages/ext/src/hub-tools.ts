@@ -5,7 +5,7 @@ import type { Info as ToolInfo, ToolContext } from "@opencode/plugin/promise/too
 import { AUTOMATION_PROFILES } from "../../schema/src/codepuppy-unattended"
 import { CLOUD_READ_ONLY_TOOLS, CLOUD_SERVICE_ORIGIN } from "../../schema/src/codepuppy-cloud-tools"
 import type { ToolIdentity } from "../../schema/src/tool-identity"
-import type { HubInstallRequest, HubRequestRecord, HubView, HubViewRow } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
+import type { HubInstallRequest, HubRequestRecord, HubStatusItem, HubView, HubViewRow } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
 import { TOOL_TEXT } from "./context-injection"
 import type { BridgeFailure, HubBridge, HubInstallSubject } from "./hub-bridge"
 
@@ -13,13 +13,15 @@ export const HUB_INSTALL_ACTION = "codepuppy_hub_install"
 export const HUB_CREATE_ACTION = "codepuppy_hub_create"
 export const HUB_SEARCH_ACTION = "codepuppy_hub_search"
 export const HUB_STATUS_ACTION = "codepuppy_hub_status"
+/** #1994 AC-01:只读诊断(密钥遮盖失败的闭集字段)。 */
+export const HUB_DIAGNOSTICS_ACTION = "codepuppy_diagnostics"
 /**
  * BR-01 / BR-10(SPEC-plugin-helper-and-hub v5):助手的只读工具 —— 查找发目录 / 市场 / 注册表查询,状态读 main 的定制中心视图。
  * 两者都不做受模型控制的写入(查询词与参数只在内存里排序、筛选,结果编号由 main 随机铸)、不安装、不返回任何凭据;唯一的落盘
  * 是 main 刷新它自己验过签名的目录缓存(refreshRemoteCatalog,与定制中心页面同一次刷新,不吃模型输入)。交互档位里它们不问
  * (档位规则见 codepuppy-config-injection.ts 的请求审批档与只读档);唯一的一张卡是安装(hubInstallAsk)。
  */
-export const HUB_READ_ACTIONS = [HUB_SEARCH_ACTION, HUB_STATUS_ACTION] as const
+export const HUB_READ_ACTIONS = [HUB_SEARCH_ACTION, HUB_STATUS_ACTION, HUB_DIAGNOSTICS_ACTION] as const
 /** #1897(AC-09):登录态查询工具,同样只读、免费、不返回凭据。 */
 export const ACCESS_READ_ACTION = "codepuppy_access"
 /**
@@ -50,13 +52,28 @@ export function hubInstallAsk(call: { tool: string; input: unknown }, verified: 
   if (call.tool !== HUB_INSTALL_ACTION && call.tool !== HUB_CREATE_ACTION) return
   if (!verified) return {}
   const input = call.input as { id?: unknown; name?: unknown } | undefined
-  const subject = call.tool === HUB_CREATE_ACTION
-    ? typeof input?.name === "string" && input.name.trim() ? { name: input.name, source: "created" as const } : undefined
-    : typeof input?.id === "string" ? known(input.id) : undefined
-  if (subject) return { subject }
-  throw Error(call.tool === HUB_CREATE_ACTION
-    ? "not installed: invalid-draft; the plugin needs a name"
-    : `not installed: ${HUB_INSTALL_OUTCOME.unknownEntry}; install an id returned by codepuppy_hub_search, searching again first`)
+  if (call.tool === HUB_CREATE_ACTION) {
+    if (typeof input?.name === "string" && input.name.trim()) return { subject: { name: input.name, source: "created" } }
+    throw Error("not installed: invalid-draft; the plugin needs a name")
+  }
+  // #1994 R-4:本进程没搜过的 ID 不再拒绝 —— 卡片显示「来源待核实」;要名字就用 resolveHubInstallAsk 问 main。
+  const subject = typeof input?.id === "string" ? known(input.id) : undefined
+  return subject ? { subject } : {}
+}
+
+/**
+ * #1994 R-4:{@link hubInstallAsk} 的异步版,主题由 main 核实(目录、已发候选或官方市场坐标),不依赖搜索缓存。
+ * 交给 Lane C 在 `policy/index.ts` 的 execute.before 里替换同步调用;两段合并后同步版与 `installSubject` 一并删除。
+ */
+export async function resolveHubInstallAsk(
+  call: { tool: string; input: unknown },
+  verified: boolean,
+  resolve: HubBridge["resolveInstallSubject"],
+): Promise<{ subject?: HubInstallSubject } | undefined> {
+  if (call.tool !== HUB_INSTALL_ACTION || !verified) return hubInstallAsk(call, verified, () => undefined)
+  const input = call.input as { id?: unknown } | undefined
+  const resolved = typeof input?.id === "string" ? await resolve(input.id).catch(() => undefined) : undefined
+  return resolved ? { subject: resolved.subject } : {}
 }
 export const HUB_INSTALL_OUTCOME = {
   available: "installed; available",
@@ -83,7 +100,8 @@ export function createHubTools(bridge: HubBridge, context: HubToolContext, askIn
     denyHubMutationForAutomation(ctx.agent, action)
     if (!bridge.available) return result(HUB_UNAVAILABLE, { ok: false })
     // BR-10:先把要装的名称与真实来源记在本次调用上(时间线卡在等待审批与拒绝之后都读它),再问一次;拒绝原样抛出、不交给 main。
-    const subject = ref.kind === "created" ? (ref.draft.name.trim() ? { name: ref.draft.name, source: "created" as const } : undefined) : bridge.installSubject(ref.id)
+    // #1994:主题由 main 核实,不依赖本进程的搜索缓存;核实不了就不写(时间线卡显示「来源待核实」)。
+    const subject = ref.kind === "created" ? (ref.draft.name.trim() ? { name: ref.draft.name, source: "created" as const } : undefined) : (await bridge.resolveInstallSubject(ref.id).catch(() => undefined))?.subject
     const named = subject ? { install: subject } : {}
     // 进度更新原样成为工具状态的 metadata(core session/runner/publish-llm-event.ts progress),所以是扁平的键,时间线直接读。
     await ctx.progress({ ...named, stage: "awaiting-approval" })
@@ -140,6 +158,10 @@ export function createHubTools(bridge: HubBridge, context: HubToolContext, askIn
       const items = authorization.ok ? authorization.items : []
       const login = items.find(item => item.kind === "mcp-oauth" && !item.authenticated && item.status === "needs_auth")
       const token = items.find(item => (item.kind === "secret" && !item.saved || item.kind === "option" && item.required && !item.configured))
+      // #1994:先读 main 的唯一投影;读不到再用下面的旧推导。
+      const projected = await bridge.status({ directory, packageId: outcome.packageId }).catch(() => undefined)
+      const projection = projected?.ok ? projected.items.find((item) => item.packageId === outcome.packageId) : undefined
+      if (projection && !outcome.alreadyInstalled) return result(statusSentence(projection), { ...identity, state: projection.state })
       const state = login ? "installed; needs login: " + login.serviceName
         : token ? (token.kind === "option" ? "installed; needs configuration: " : "installed; needs token: ") + token.serviceName
         : outcome.alreadyInstalled
@@ -223,17 +245,43 @@ export function createHubTools(bridge: HubBridge, context: HubToolContext, askIn
     {
       name: HUB_STATUS_ACTION,
       description: TOOL_TEXT.codepuppy_hub_status.description,
-      input: idInput(TOOL_TEXT.codepuppy_hub_status.args.id),
+      input: {
+        type: "object",
+        properties: {
+          id: { type: "string", description: TOOL_TEXT.codepuppy_hub_status.args.id },
+          kind: { type: "string", enum: ["mcp", "skill", "agent", "command", "plugin"], description: TOOL_TEXT.codepuppy_hub_status.args.kind },
+        },
+        additionalProperties: false,
+      },
       options: { codemode: false },
-      async execute(input: { id: string }, ctx) {
+      async execute(input: { id?: string; kind?: string }, ctx) {
         if (!bridge.available) return result(HUB_UNAVAILABLE, { ok: false })
-        const answer = await viewOf(ctx)
-        if (!answer.ok) return result(unreachable(answer), { ok: false, id: input.id })
-        const rows = answer.view.rows.filter((row) => row.id === input.id)
-        return result(rows.length ? renderRows(answer.view, rows) : HUB_INSTALL_OUTCOME.unknownEntry, {
+        const [answer, projected] = await Promise.all([
+          viewOf(ctx),
+          bridge.status({ directory, ...(input.id ? { packageId: input.id } : {}), ...(input.kind ? { kind: input.kind === "plugin" ? "opencode-plugin" : input.kind } : {}) }).catch(() => undefined),
+        ])
+        if (!answer.ok) return result(unreachable(answer), { ok: false, ...(input.id ? { id: input.id } : {}) })
+        const states = new Map((projected?.ok ? projected.items : []).map((item) => [item.packageId, item]))
+        const rows = input.id
+          ? answer.view.rows.filter((row) => row.id === input.id)
+          : answer.view.rows.filter((row) => row.installed && (!input.kind || states.has(row.id)))
+        return result(rows.length ? renderRows(answer.view, rows, states) : input.id ? HUB_INSTALL_OUTCOME.unknownEntry : "No installed extensions.", {
           ok: true,
-          id: input.id,
+          ...(input.id ? { id: input.id } : {}),
         })
+      },
+    },
+    {
+      name: HUB_DIAGNOSTICS_ACTION,
+      description: TOOL_TEXT.codepuppy_diagnostics.description,
+      input: { type: "object", properties: {}, additionalProperties: false },
+      options: { codemode: false },
+      async execute(_input: Record<string, never>) {
+        if (!bridge.available) return result(HUB_UNAVAILABLE, { ok: false })
+        const answer = await bridge.diagnostics()
+        if (!answer.ok) return result(unreachable(answer), { ok: false })
+        if (!answer.entries.length) return result("No recent diagnostics.", { ok: true, count: 0 })
+        return result(answer.entries.map((entry) => JSON.stringify({ at: new Date(entry.at).toISOString(), event: entry.event, phase: entry.phase, errorCode: entry.errorCode, sourceKind: entry.sourceKind, outcome: entry.outcome, ...(entry.tool ? { tool: entry.tool } : {}) })).join("\n"), { ok: true, count: answer.entries.length })
       },
     },
   ]
@@ -273,8 +321,26 @@ function reasonText(row: HubViewRow): string {
   return exhaustive
 }
 
+/** #1994:投影的状态词 ⇒ 给 agent 的一句话(下一步动作照抄投影的 actions)。 */
+const STATUS_SENTENCE: Record<string, string> = {
+  enabled: HUB_INSTALL_OUTCOME.available,
+  needs_config: "installed; needs configuration",
+  needs_auth: "installed; needs login",
+  authorized_disconnected: "installed; authorized but its tools are not connected",
+  startup_isolated: "installed; isolated after a startup failure",
+  connecting: "installed; connecting",
+  error: "installed; error",
+  disabled: "installed; disabled",
+  unknown: "installed; state not observed yet",
+  not_installed: "not installed",
+}
+function statusSentence(item: HubStatusItem): string {
+  const sentence = STATUS_SENTENCE[item.state] ?? "installed; " + item.state
+  return item.actions.length && item.state !== "enabled" ? `${sentence} (next: ${item.actions.join(", ")})` : sentence
+}
+
 /** 一行一条 JSON(只含视图字段);云条目缺价格说明时末尾固定缺项句;main 的 warnings 不原样外发(可能带内部细节),只说视图可能不全。 */
-function renderRows(view: HubView, rows: HubViewRow[]): string {
+function renderRows(view: HubView, rows: HubViewRow[], states: ReadonlyMap<string, HubStatusItem> = new Map()): string {
   if (rows.length === 0) return "No matching entries."
   const lines = rows.map((row) =>
     JSON.stringify({
@@ -290,6 +356,7 @@ function renderRows(view: HubView, rows: HubViewRow[]): string {
       authorization: row.authorization,
       ...(row.priceNote !== undefined ? { priceNote: row.priceNote } : {}),
       ...(row.agentNote ? { agentNote: row.agentNote } : {}),
+      ...(states.get(row.id) ? { status: states.get(row.id)!.state, next: states.get(row.id)!.actions } : {}),
     }),
   )
   if (view.warnings.length > 0) lines.push("Note: some installed items could not be read; this list may be incomplete.")

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import type { HubRequestRecord, HubView, HubViewRow } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
 import type { HubBridge } from "./hub-bridge"
-import { createHubTools, HUB_UNAVAILABLE } from "./hub-tools"
+import { createHubTools, HUB_UNAVAILABLE, hubInstallAsk, resolveHubInstallAsk } from "./hub-tools"
 import { createUnattendedState } from "./policy/unattended"
 const row = (patch: Partial<HubViewRow>): HubViewRow => ({
   id: "mcp:github",
@@ -26,6 +26,9 @@ function bridgeWith(script: { views: HubView[]; record?: HubRequestRecord | null
     search: async () => ({ ok: true, result: { searchId: "search_main", query: "", sources: [], candidates: [] } }),
     install: async () => ({ ok: true, accepted: true }),
     installSubject: () => undefined,
+    resolveInstallSubject: async () => undefined,
+    status: async () => ({ ok: true, items: [] }),
+    diagnostics: async () => ({ ok: true, entries: [] }),
     view: async (input) => {
       calls.view.push(input)
       const next = script.views.length > 1 ? script.views.shift()! : script.views[0]!
@@ -72,6 +75,7 @@ const view = (rows: HubViewRow[]): HubView => ({ directory: "/work/a", rows, war
 test("A3 tool contract is IDs only with source search, no secrets or routes", () => {
   const list = createHubTools(bridgeWith({ views: [view([])] }).bridge, contextWith(async () => {}).context, async () => {})
   expect(list.map((tool) => tool.name).sort()).toEqual([
+    "codepuppy_diagnostics",
     "codepuppy_hub_create",
     "codepuppy_hub_install",
     "codepuppy_hub_search",
@@ -83,7 +87,8 @@ test("A3 tool contract is IDs only with source search, no secrets or routes", ()
   expect(fields("codepuppy_hub_search")).toEqual(["query"])
   expect(fields("codepuppy_hub_install")).toEqual(["id", "scope"])
   expect(fields("codepuppy_hub_create")).toEqual(["searchId", "name", "description", "files", "scope"])
-  expect(fields("codepuppy_hub_status")).toEqual(["id"])
+  expect(fields("codepuppy_hub_status")).toEqual(["id", "kind"])
+  expect(fields("codepuppy_diagnostics")).toEqual([])
   for (const tool of list)
     for (const key of fields(tool.name)) expect(key).not.toMatch(/secret|token|password|url|path|route|grant/i)
 })
@@ -263,7 +268,7 @@ test("I-10 the install records the package name before its one approval ask; a d
   const h = bridgeWith({ views: [view([])] })
   const installs: unknown[] = []
   h.bridge.install = async (input) => { installs.push(input); return { ok: true, accepted: true } }
-  h.bridge.installSubject = (id) => (id === "cand_ctx7" ? { name: "Context7", source: "claude-marketplace" } : undefined)
+  h.bridge.resolveInstallSubject = async (id) => (id === "cand_ctx7" ? { subject: { name: "Context7", source: "claude-marketplace" }, referenceDigest: "sha256:" + "0".repeat(64) } : undefined)
   const context = contextWith(async () => {})
   const events: unknown[] = []
   const ctx = { ...(context.ctx as object), id: "call_ctx7", progress: async (update: unknown) => void events.push(["progress", update]) } as never
@@ -362,4 +367,32 @@ test("R14 B11 chat search bounds each source while retaining full main results a
   expect(shown.candidates.filter(candidate=>candidate.source===status.source)).toEqual(answer.candidates.filter(candidate=>candidate.source===status.source).slice(0,25))
  expect(answer.candidates.filter(candidate=>candidate.source==="claude-marketplace").length).toBeGreaterThan(25)
  expect(output.metadata).toEqual({searchId:answer.searchId})
+})
+
+// #1994 AC-01 / R-4:没搜过的 package:* 不再报「unknown entry」;主题由 main 核实,核实不了只是不写名(卡片显示「来源待核实」)。
+test("#1994 an unsearched catalog id asks once without throwing; main names it when it can", async () => {
+  const call = { tool: "codepuppy_hub_install", input: { id: "package:github" } }
+  expect(hubInstallAsk(call, true, () => undefined)).toEqual({})
+  expect(await resolveHubInstallAsk(call, true, async (id) => (id === "package:github" ? { subject: { name: "GitHub", source: "catalog" }, referenceDigest: "sha256:" + "1".repeat(64) } : undefined))).toEqual({ subject: { name: "GitHub", source: "catalog" } })
+  expect(await resolveHubInstallAsk(call, true, async () => undefined)).toEqual({})
+  expect(await resolveHubInstallAsk({ tool: "other", input: {} }, true, async () => undefined)).toBeUndefined()
+  const h = bridgeWith({ views: [view([])] })
+  const events: unknown[] = []
+  const context = contextWith(async () => {})
+  const ctx = { ...(context.ctx as object), progress: async (update: unknown) => void events.push(update) } as never
+  await tools(h.bridge, context.context, async () => { throw Error("declined") }).codepuppy_hub_install!.execute({ id: "package:github" }, ctx).catch(() => undefined)
+  expect(events[0]).toEqual({ stage: "awaiting-approval" })
+})
+
+test("#1994 hub_status without an id lists installed packages with the projection's state; diagnostics returns only closed fields", async () => {
+  const h = bridgeWith({ views: [view([row({ id: "package:github", installed: true, enabled: true, state: "available" }), row({ id: "package:other" })])] })
+  h.bridge.status = async () => ({ ok: true, items: [{ packageId: "package:github", scopeKey: "", state: "needs_auth", actions: ["authorize"], operation: "idle", observation: "current" }] })
+  h.bridge.diagnostics = async () => ({ ok: true, entries: [{ at: 0, event: "secret-mask.failed", phase: "spool", errorCode: "EIO", sourceKind: "shell", outcome: "hidden" }] })
+  const context = contextWith(async () => {})
+  const list = tools(h.bridge, context.context)
+  const status = contentOf(await list.codepuppy_hub_status!.execute({}, context.ctx))
+  expect(status.split("\n")).toHaveLength(1)
+  expect(JSON.parse(status)).toMatchObject({ id: "package:github", status: "needs_auth", next: ["authorize"] })
+  const diagnostics = contentOf(await list.codepuppy_diagnostics!.execute({}, context.ctx))
+  expect(JSON.parse(diagnostics)).toEqual({ at: "1970-01-01T00:00:00.000Z", event: "secret-mask.failed", phase: "spool", errorCode: "EIO", sourceKind: "shell", outcome: "hidden" })
 })

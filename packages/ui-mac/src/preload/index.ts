@@ -380,6 +380,15 @@ const api: ElectronAPI = {
   },
   extensions: {
     status: (query) => ipcRenderer.invoke("extensions-status", query),
+    install: (reference, scope) => ipcRenderer.invoke("extensions-install", reference, scope),
+    saveCredentials: (input) => ipcRenderer.invoke("extensions-save-credentials", input),
+    cancelPrerequisite: (input) => ipcRenderer.invoke("extensions-cancel-prerequisite", input),
+    reconnect: (input) => ipcRenderer.invoke("extensions-reconnect", input),
+    resetOAuthClient: (input) => ipcRenderer.invoke("extensions-reset-oauth-client", input),
+    trackOAuthAttempt: (input) => ipcRenderer.invoke("extensions-track-oauth-attempt", input),
+    discoverExternalCandidates: (input) => ipcRenderer.invoke("extensions-discover-external-candidates", input),
+    importSelectedCandidates: (input) => ipcRenderer.invoke("extensions-import-selected-candidates", input),
+    diagnostics: () => ipcRenderer.invoke("extensions-diagnostics"),
     onStatusChanged: (cb) => {
       const handler = () => cb()
       ipcRenderer.on("ext-hub-view-changed", handler)

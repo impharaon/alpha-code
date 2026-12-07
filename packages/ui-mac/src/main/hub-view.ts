@@ -5,7 +5,7 @@ import { linkedPluginSourceGap } from "./plugin-package-config"
 import { networkEgressActivity, type NetworkInspection } from "./network-egress-activity"
 import type { PackageAuthorizationResultV1 } from "../shared/package-admission"
 import type { InstallOutcomeV1 } from "../shared/plugin-install"
-import type { SourceSearchResultV1 } from "./plugin-sources"
+import type { PluginSourceIdV1, SourceSearchResultV1 } from "./plugin-sources"
 import { unattendedRuns } from "./codepuppy-unattended"
 // REQ-234 `#1529`(基线 §2.2 / §2.5,不变量 I4)—— 「已安装 / 待重载 / 可用」的**唯一权威**。
 //
@@ -47,7 +47,7 @@ import type { NativeFileState } from "../../../schema/src/codepuppy-project-conf
 import { packageAppliesAt } from "./package-mcp-activation"
 import type { PackageGraphV1 } from "../shared/installed-package-view"
 import { installedPackages, packageNodeRecord } from "./packages-store/queries"
-import { buildPackageAuthorizationReply, buildPackageLanguageOpen, type PackageLanguageStatusMessage, AGENT_NOTE_DENIED, AGENT_NOTE_UNVERIFIED, buildHubRequestReply, buildSourcesSearchReply, buildHubInstallReply, type HubInstallRequest, buildHubViewReply, buildNativeFileSyncReply, type NativeFileSync, isCodePuppySidecarMessage, isHubRequestId, parseCodePuppySidecarInbound, type CodePuppySidecarOutbound, type HubRequestRecord, type HubStateReason, type HubView, type HubViewRow } from "./codepuppy-sidecar-messages"
+import { buildPackageAuthorizationReply, buildPackageLanguageOpen, type PackageLanguageStatusMessage, AGENT_NOTE_DENIED, AGENT_NOTE_UNVERIFIED, buildHubRequestReply, buildSourcesSearchReply, buildHubInstallReply, type HubInstallRequest, buildHubViewReply, buildNativeFileSyncReply, type NativeFileSync, isCodePuppySidecarMessage, isHubRequestId, parseCodePuppySidecarInbound, type CodePuppySidecarOutbound, type HubRequestRecord, type HubStateReason, type HubView, type HubViewRow, buildHubStatusReply, buildHubDiagnosticsReply, buildHubInstallSubjectReply, type HubStatusItem, type HubDiagnosticEntry } from "./codepuppy-sidecar-messages"
 import { CLOUD_SERVICE_ORIGIN } from "../../../schema/src/codepuppy-cloud-tools"
 import { collectInventory, type InventoryCatalogInput, type InventoryRow } from "./ext-inventory"
 import { type McpVerification, verifyInstalledMcp } from "./ext-mcp-activation"
@@ -61,6 +61,7 @@ import {
   hostCodeReadiness,
   projectExtensionDisplay,
   type ConnectorAuthFailure,
+  type ExtensionComponentKind,
   type ExtensionComponentStatus,
   type ExtensionReadiness,
   type ExtensionStatusProjectionV1,
@@ -731,6 +732,19 @@ export type CodePuppySidecarHost = {
   languageServers(packageId: string, treeDigest: string | undefined): { sourceName: string; state: PackageLanguageStatusMessage["state"]; detail?: string }[]
 }
 
+/** agent 读的状态摘要:照抄投影,不重新判定(四处同源)。 */
+function statusItemOf(projection: ExtensionStatusProjectionV1): HubStatusItem {
+  return {
+    packageId: projection.packageId,
+    scopeKey: projection.scopeKey,
+    ...(projection.displayName ? { name: projection.displayName } : {}),
+    state: projection.display.state,
+    actions: [...projection.display.actions],
+    operation: projection.operation.kind,
+    observation: projection.observation,
+  }
+}
+
 export function createCodePuppySidecarHost(deps: {
   video?: (request: VideoBridgeRequest) => Promise<VideoBridgeReply>
   /** #1897:原生云工具的执行面(cloud-native-tools.ts)与云能力就绪态;缺席(测试宿主)⇒ 答 not-authenticated / logged-out。 */
@@ -746,6 +760,10 @@ export function createCodePuppySidecarHost(deps: {
   view: HubViewService
   requests: HubRequestStages
   installName(ref: HubInstallRequest["ref"]): string | undefined
+  /** #1994 AC-01:main 核实的安装主题(名字 + 来源),不依赖本 sidecar 先搜过;缺席(测试宿主)⇒ unavailable。 */
+  installSubject?(ref: string): Promise<{ ok: true; subject: { name: string; source: PluginSourceIdV1 }; referenceDigest: string } | { ok: false; code: "unknown_entry" | "unavailable" }>
+  /** #1994 AC-01:密钥遮盖失败的有界诊断环(只含闭集字段);缺席 ⇒ 空。 */
+  diagnostics?(): readonly HubDiagnosticEntry[]
   packageAuthorization(packageId: string): Promise<PackageAuthorizationResultV1>
   searchSources(query: string): Promise<SourceSearchResultV1>
   install(request: HubInstallRequest): Promise<InstallOutcomeV1>
@@ -842,6 +860,27 @@ export function createCodePuppySidecarHost(deps: {
       }
       if (inbound.type === "codepuppy.hub.request.request") {
         reply(post, buildHubRequestReply(inbound.id, { record: deps.requests.get(inbound.requestId) }))
+        return true
+      }
+      if (inbound.type === "codepuppy.hub.status.request") {
+        // 认不出的 kind 不会命中任何组件 ⇒ 空列表(不是错误)。
+        deps.view.status({ directory: inbound.directory, ...(inbound.packageId ? { id: inbound.packageId } : {}), ...(inbound.kind ? { kind: inbound.kind as ExtensionComponentKind } : {}) }).then(
+          (items) => reply(post, buildHubStatusReply(inbound.id, { items: items.map(statusItemOf) })),
+          (error) => reply(post, buildHubStatusReply(inbound.id, { error: error instanceof Error ? error.message : String(error) })),
+        )
+        return true
+      }
+      if (inbound.type === "codepuppy.hub.diagnostics.request") {
+        reply(post, buildHubDiagnosticsReply(inbound.id, { entries: [...(deps.diagnostics?.() ?? [])] }))
+        return true
+      }
+      if (inbound.type === "codepuppy.hub.install-subject.request") {
+        const resolve = deps.installSubject
+        if (!resolve) { reply(post, buildHubInstallSubjectReply(inbound.id, { ok: false, code: "unavailable" })); return true }
+        resolve(inbound.ref).then(
+          (result) => reply(post, buildHubInstallSubjectReply(inbound.id, result)),
+          () => reply(post, buildHubInstallSubjectReply(inbound.id, { ok: false, code: "unavailable" })),
+        )
         return true
       }
       if (inbound.type === "codepuppy.unattended.ack") {

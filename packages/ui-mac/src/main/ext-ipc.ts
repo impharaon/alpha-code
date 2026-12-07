@@ -4,7 +4,7 @@ import { packageNodeRecord } from "./packages-store/queries"
 import { evaluateCatalogPackagesForHost, resolveVerifiedPackageV1 } from "./package-installability"
 import { acceptedCatalogPackage, prepareCatalogPackage } from "./packages-store/catalog"
 import type { PlannerDeps } from "./ext-install-planner"
-import { createPackageMcpOauthEngineV1 } from "./package-mcp-oauth"
+import { createOAuthAttemptTracker, createPackageMcpOauthEngineV1 } from "./package-mcp-oauth"
 import { grantSessionGrant, revokeSessionGrant, sessionGrantRegistry } from "./ext-session-grants"
 import { fetchCurationBlob } from "./curation-blobs"
 import { PROJECT_HIDDEN_DIR } from "../shared/project-hidden-dir"
@@ -65,7 +65,7 @@ import { pickedFiles } from "./ipc"
 import { readCachedCatalog, refreshRemoteCatalog, registerPackageCatalogReadIpcHandlers } from "./remote-catalog"
 import { applyBuiltinPolicy, normalizeBuiltinPolicy, protectionInfo, readBuiltinPolicy, resetBuiltinPolicy } from "./codepuppy-builtin-policy"
 import { factoryDeniedSkills } from "../../../ext/src/factory-deny"
-import { type EcosystemPackageInstaller } from "./ecosystem-import"
+import { detectExternalSources, discoverExternalCandidates, importSelectedCandidates } from "./ecosystem-import"
 // REQ-099(ADR-028):main-only 安装计划 + v2 账本。随包 catalog 快照 = 验签远端/缓存不可用时的
 // 兜底真源(ADR-023 两级真源;与 renderer 的 B20 兜底同一字节)。
 import { verifyCatalogSnapshot, type DecodedCatalog, type SignedCatalogSnapshot } from "./catalog-channels"
@@ -84,11 +84,22 @@ import { GATED_WRITE_CHANNELS, HUB_READ_CHANNELS, LOCAL_PACKAGE_READ_CHANNELS } 
 // REQ-234 `#1529`:三档状态的唯一权威 + 重载请求方/记录方 + parentPort `codepuppy.*` 分发(基线 §2.2 / §2.5 / §2.6)。
 import { createActivePackageOperations, createCodePuppySidecarHost, createHubRequestStages, createHubViewService, type CodePuppySidecarHost } from "./hub-view"
 import { packageScope } from "./packages-store/packages"
-import { decodeStatusQuery } from "../shared/extension-status-projection"
+import {
+  decodeCredentialValues,
+  decodeExtensionScope,
+  decodeInstallReference,
+  decodePackageScopeKey,
+  decodeStatusQuery,
+  type ExternalCandidate,
+  type ImportSelectedCandidatesResult,
+  type InstallResult,
+  type PackageActionResult,
+  type PackageScopeKey,
+} from "../shared/extension-status-projection"
 import { createReloadCoordinator, ledgerDelta, reloadRequestFromIpc, skillContentReload, type LedgerPackage } from "./reload-coordinator"
 import { bindConnectorWorkspace } from "./connector-workspace-binding"
 import type { CatalogPackageViewV1 } from "../shared/catalog-package-view"
-import { isHubRequestId } from "./codepuppy-sidecar-messages"
+import { isHubRequestId, type HubDiagnosticEntry } from "./codepuppy-sidecar-messages"
 import { packageVersionFromRecordsV1 } from "./packages-store/queries"
 
 import { projectScopeIdentity } from "./packages-store/queries"
@@ -127,6 +138,8 @@ function checkRuntime(tool: unknown, command: unknown): Promise<{ ok: boolean }>
 
 /** registryChannel:冻结环境快照的 registry 通道(REQ-098 #302),由 composition root(index.ts)
  *  注入 —— IPC handler 与 planner 的 catalog 拉取共用同一份,类型必填(无缺省可静默回落 stable)。 */
+export { secretMaskDiagnosticsIn } from "./codepuppy-sidecar-messages"
+
 export function registerExtIpcHandlers(
   userDataPath: string,
   registryChannel: "stable" | "preview" | "dev",
@@ -232,6 +245,9 @@ const notifyHubViewChanged = () => {
 // #1994 §4.3.1:逐包操作的唯一账本;只有用户 / 助手发起、已受理的变更进入它。
 const packageOperations = createActivePackageOperations()
 packageOperations.onChange(notifyHubViewChanged)
+// #1994 D-1:renderer 交来的 OAuth 尝试由 main 自己读到终态;失败原因按连接器进投影。
+const oauthEngine = packageAdmissionDeps.mcpOauthEngine!
+const oauthAttempts = createOAuthAttemptTracker(oauthEngine, notifyHubViewChanged)
 const scopeKeyOf = (directory: unknown) => {
   if (typeof directory !== "string") return ""
   try { return packageScope({ project: directory }).scopeKey } catch { return "" }
@@ -845,6 +861,7 @@ const reloadPackageSkills = (packageId: string, scope: "global" | { project: str
 
 
   const sourceInstaller = createSourceInstaller({ userDataPath, sources: pluginSources, activateMcp: activatePackageMcp, reloadSkills: reloadPackageSkills,
+    deferConvergence: (request) => deferredConvergence.has(request.requestId),
     catalogInstall: (id, request) => installCatalogFromSource(id, request, { admission: packageAdmissionDeps, catalogInstall: intent => installCatalog(intent, plannerDeps()) }) })
   // DESIGN-v033-core-reliability §4.4(#1919):自建连接器的增删由托管收敛逐 Location 生效,不重建 Location、不重启引擎。
   const persistMcpBody = async (name: string, server: Record<string, unknown>, vars?: string[]) => {
@@ -1088,6 +1105,7 @@ const hubViewDeps: Parameters<typeof createHubViewService>[0] = {
     operations: packageOperations,
     packageAuthorization: (packageId) => readPackageAuthorizationV1(packageId, packageAdmissionDeps),
     hostCodeView: (directory) => hostCodeSupervisor()?.view(directory) ?? [],
+    authFailure: (key, componentId) => oauthAttempts.failure(key, componentId),
     // #1897:云表单卡片的就绪 = 云能力就绪 ∧ 原生 cloud_dispatch 在已实例化工具表里。
     cloudAccess: () => cloud?.access().state ?? "logged-out",
   }
@@ -1126,6 +1144,8 @@ const sidecarHostDeps: Parameters<typeof createCodePuppySidecarHost>[0] = {
     view: hubView,
     requests: hubRequests,
     installName: ref => ref.kind === "created" ? ref.draft.name : pluginSources.displayNameForId(ref.id),
+    installSubject: (ref) => pluginSources.installSubjectFor(ref),
+    diagnostics: () => diagnosticsRing,
     packageAuthorization: async (packageId) => {
       await ledgerReady
       const state = readPackageLedgerStateV1(codepuppyGlobalRoot(), { sideEffectFree: true })
@@ -1188,23 +1208,186 @@ const connectorWorkspace = (identity: { directory: string; server: string }, fol
 
 
 
-const ecosystemPackageInstaller: EcosystemPackageInstaller = async (source) => {
-    try {
-      const prepared = await pluginSources.prepareCapture("dir" in source ? await pluginSources.captureFolder(source.dir) : source.capture)
-      if (prepared.kind !== "package") return { ok: false, reason: "The folder is a marketplace, not a single plugin" }
-      const result = await trackedInstall({ requestId: "hub_" + randomUUID(), source: { kind: "candidate", candidateId: prepared.candidateId }, effect: { kind: "all-projects" }, via: "hub" })
-      if (!isInstallOutcomeV1(result)) return { ok: false, reason: "Installation was refused" }
-      return result.ok ? { ok: true, name: result.displayName } : { ok: false, reason: result.detail }
-    } catch (error) {
-      return { ok: false, reason: error instanceof Error ? error.message : String(error) }
-    }
-  }
+const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value)
+// ── #1994 §4.3.3:标准安装 / 授权动作;main 是唯一实现者,renderer 只交身份与输入 ─────────────────────
+const ledgerGraphOf = (key: PackageScopeKey) => {
+  const state = readPackageLedgerStateV1(codepuppyGlobalRoot(), { sideEffectFree: true })
+  return state.ok ? state.packageGraphs.find((graph) => graph.packageId === key.packageId && (graph.effect?.projectPathHash ?? "") === key.scopeKey) : undefined
+}
+const projectionOf = async (key: PackageScopeKey) => {
+  const graph = ledgerGraphOf(key)
+  const items = await hubView.status({ id: key.packageId, ...(graph?.effect?.kind === "project" ? { directory: graph.effect.projectPath } : {}) })
+  return items.find((item) => item.scopeKey === key.scopeKey)
+}
+const actionResult = async (key: PackageScopeKey): Promise<PackageActionResult> => {
+  const status = await projectionOf(key)
+  return status ? { ok: true, status } : { ok: false, code: "not_found" }
+}
+const mcpServiceOf = (key: PackageScopeKey, componentId?: string) => {
+  const graph = ledgerGraphOf(key)
+  const nodes = graph ? [graph.root, ...graph.children].filter((node) => node.kind === "mcp" && (!componentId || node.componentId === componentId)) : []
+  return nodes[0] ? { componentId: nodes[0].componentId, name: nodes[0].name } : undefined
+}
+const installResultOf = async (outcome: unknown, operationId: string): Promise<InstallResult> => {
+  if (!isInstallOutcomeV1(outcome)) return { status: "failed", code: "io" }
+  if (!outcome.ok)
+    return { status: "failed", code: outcome.code === "unknown-id" || outcome.code === "not-searched" ? "unknown_entry" : outcome.code === "source-changed" ? "source_changed" : outcome.code === "consent-required" ? "denied" : outcome.code === "invalid-draft" || outcome.code === "nothing-runnable" ? "invalid_package" : "io" }
+  const graph = readPackageLedgerStateV1(codepuppyGlobalRoot(), { sideEffectFree: true })
+  const installed = graph.ok ? graph.packageGraphs.find((item) => item.packageId === outcome.packageId) : undefined
+  const authorization = await readPackageAuthorizationV1(outcome.packageId, packageAdmissionDeps).catch(() => undefined)
+  const items = authorization?.ok ? authorization.items : []
+  const needsKey = items.some((item) => (item.kind === "secret" && !item.saved) || (item.kind === "option" && item.required && !item.configured))
+  const needsLogin = items.some((item) => item.kind === "mcp-oauth" && !item.authenticated)
+  return { status: "installed", packageId: outcome.packageId, scopeKey: installed?.effect?.projectPathHash ?? "", operationId, nextAction: needsKey ? "prompt_api_key" : needsLogin ? "prompt_oauth" : "none" }
+}
 
-const ecosystemGlobalSkillInstaller = (dir: string) => ecosystemPackageInstaller({ dir })
+ipcMain.handle("extensions-install", async (_event: IpcMainInvokeEvent, reference: unknown, scope: unknown): Promise<InstallResult> => {
+  const ref = decodeInstallReference(reference)
+  const target = decodeExtensionScope(scope)
+  if (!ref || !target) return { status: "failed", code: "unknown_entry" }
+  await ledgerReady
+  const source = ref.kind === "catalog" ? await pluginSources.resolveInstallSource(ref.id)
+    : ref.kind === "candidate" ? await pluginSources.resolveInstallSource(ref.id)
+    : await pluginSources.resolveInstallSource(`marketplace:${ref.marketplace}#${ref.plugin}`)
+  if (!source) return { status: "failed", code: "unknown_entry" }
+  const request: InstallRequestV1 = { requestId: "hub_" + randomUUID(), source, effect: target.kind === "project" ? { kind: "project", directory: target.directory } : { kind: "all-projects" }, via: "hub" }
+  // 安装结束(含拿到 nextAction)即结束 installing;缺凭据不让卡片继续转圈。
+  return packageOperations.run(installTargetOf(request), "installing", async (bind, operationId) => {
+    const outcome = await installFromSource(request)
+    if (isInstallOutcomeV1(outcome) && outcome.ok) bind(outcome.packageId)
+    return installResultOf(outcome, operationId)
+  }, request.requestId)
+})
+
+ipcMain.handle("extensions-save-credentials", barrier(async (input: unknown): Promise<PackageActionResult> => {
+  const key = decodePackageScopeKey(input, ["componentId", "values"])
+  const values = key ? decodeCredentialValues(key.values) : undefined
+  if (!key || !values || Object.values(values).some((value) => !value.trim())) return { ok: false, code: "invalid_input" }
+  const graph = ledgerGraphOf(key)
+  if (!graph) return { ok: false, code: "not_found" }
+  const projectDir = graph.effect?.kind === "project" ? graph.effect.projectPath : undefined
+  try {
+    const saved = await packageOperations.run({ targetKey: key.packageId, scopeKey: key.scopeKey }, "activating", async () => {
+      const result = await gatedWrite.savePackageSecrets({ packageId: key.packageId, ...(projectDir ? { projectDir } : {}), secrets: values })
+      if (result.ok) await convergeManagedMcp(managedMcpNamesOf(codepuppyGlobalRoot(), key.packageId))
+      return result
+    })
+    // 「已保存」与「连接失败」分开报:保存失败才是失败;连没连上由投影的 connection 说。
+    if (!saved.ok) return { ok: false, code: "io", message: saved.reason }
+  } finally {
+    await credentialsPublished()
+  }
+  return actionResult(key)
+}))
+
+ipcMain.handle("extensions-cancel-prerequisite", async (_event: IpcMainInvokeEvent, input: unknown): Promise<PackageActionResult> => {
+  // 不卸载:包留在「待配置 / 待授权」,随时可补。
+  const key = decodePackageScopeKey(input, ["componentId"])
+  if (!key) return { ok: false, code: "invalid_input" }
+  const service = mcpServiceOf(key, typeof key.componentId === "string" ? key.componentId : undefined)
+  const attempt = service ? oauthAttempts.lastAttempt(key, service.componentId) : undefined
+  if (attempt) {
+    await oauthEngine.resetClient?.(attempt.serviceName, attempt.attemptID).catch(() => undefined)
+    oauthAttempts.clear(key, attempt.componentId)
+  }
+  return actionResult(key)
+})
+
+ipcMain.handle("extensions-reconnect", async (_event: IpcMainInvokeEvent, input: unknown): Promise<PackageActionResult> => {
+  const key = decodePackageScopeKey(input, ["componentId"])
+  if (!key) return { ok: false, code: "invalid_input" }
+  if (!ledgerGraphOf(key)) return { ok: false, code: "not_found" }
+  await packageOperations.run({ targetKey: key.packageId, scopeKey: key.scopeKey }, "reconnecting", () => convergeManagedMcp(managedMcpNamesOf(codepuppyGlobalRoot(), key.packageId)))
+  return actionResult(key)
+})
+
+ipcMain.handle("extensions-reset-oauth-client", async (_event: IpcMainInvokeEvent, input: unknown): Promise<PackageActionResult> => {
+  const key = decodePackageScopeKey(input, ["componentId"])
+  if (!key) return { ok: false, code: "invalid_input" }
+  const service = mcpServiceOf(key, typeof key.componentId === "string" ? key.componentId : undefined)
+  if (!service) return { ok: false, code: "not_found" }
+  const reset = await oauthEngine.resetClient?.(service.name, oauthAttempts.lastAttempt(key, service.componentId)?.attemptID)
+  oauthAttempts.clear(key, service.componentId)
+  if (!reset?.ok) return { ok: false, code: "io", ...(reset ? { message: reset.reason } : {}) }
+  return actionResult(key)
+})
+
+ipcMain.handle("extensions-track-oauth-attempt", async (_event: IpcMainInvokeEvent, input: unknown): Promise<boolean> => {
+  const key = decodePackageScopeKey(input, ["componentId", "integrationID", "attemptID"])
+  if (!key || typeof key.integrationID !== "string" || typeof key.attemptID !== "string" || !key.integrationID || !key.attemptID || key.attemptID.length > 256) return false
+  const service = mcpServiceOf(key, typeof key.componentId === "string" ? key.componentId : undefined)
+  if (!service) return false
+  oauthAttempts.track({ packageId: key.packageId, scopeKey: key.scopeKey, componentId: service.componentId, serviceName: service.name, integrationID: key.integrationID, attemptID: key.attemptID })
+  return true
+})
+
+// §4.2.1 导入抽屉:候选编号只认本进程的抽屉发出去的。
+const externalCandidates = new Set<string>()
+const deferredConvergence = new Set<string>()
+ipcMain.handle("extensions-discover-external-candidates", async (_event: IpcMainInvokeEvent, input: unknown): Promise<ExternalCandidate[]> => {
+  const source = isRecord(input) && (input.source === "claude" || input.source === "codex") ? input.source : undefined
+  const scope = isRecord(input) ? decodeExtensionScope(input.scope) : undefined
+  if (!source || !scope) return []
+  const scopeKey = scope.kind === "project" ? scopeKeyOf(scope.directory) : ""
+  const candidates = await discoverExternalCandidates(detectExternalSources(homedir(), source), {
+    prepare: async (origin) => {
+      const prepared = await pluginSources.prepareCapture("dir" in origin ? await pluginSources.captureFolder(origin.dir) : origin.capture)
+      if (prepared.kind !== "package") return
+      const converted = await pluginSources.convertCandidate(prepared.candidateId)
+      return { candidateId: prepared.candidateId, name: prepared.displayName, componentCount: converted.ok ? converted.package.entries.length : 0 }
+    },
+    installedNames: () => new Set(installedPackages().filter((pkg) => pkg.scopeKey === scopeKey).map((pkg) => pkg.manifest.name)),
+  })
+  for (const candidate of candidates) externalCandidates.add(candidate.candidateId)
+  return candidates
+})
+
+ipcMain.handle("extensions-import-selected-candidates", barrier(async (input: unknown): Promise<ImportSelectedCandidatesResult> => {
+  const scope = isRecord(input) ? decodeExtensionScope(input.scope) : undefined
+  const ids = isRecord(input) && Array.isArray(input.candidateIds) && input.candidateIds.length <= 256 && input.candidateIds.every((id) => typeof id === "string") ? (input.candidateIds as string[]) : undefined
+  if (!scope || !ids) return { ok: false, code: "invalid_candidate" }
+  await ledgerReady
+  let revision = 0
+  return importSelectedCandidates({ candidateIds: ids, scope }, {
+    known: (id) => externalCandidates.has(id),
+    validate: async (id) => {
+      const converted = await pluginSources.convertCandidate(id)
+      return converted.ok ? "ok" : converted.code === "source-changed" ? "source_changed" : "invalid_package"
+    },
+    install: async (id, target) => {
+      const request: InstallRequestV1 = { requestId: "hub_" + randomUUID(), source: { kind: "candidate", candidateId: id }, effect: target.kind === "project" ? { kind: "project", directory: target.directory } : { kind: "all-projects" }, via: "hub" }
+      deferredConvergence.add(request.requestId)
+      try {
+        const outcome = await trackedInstall(request)
+        if (!isInstallOutcomeV1(outcome) || !outcome.ok) return { ok: false, code: isInstallOutcomeV1(outcome) && outcome.code === "source-changed" ? "source_changed" : isInstallOutcomeV1(outcome) && (outcome.code === "nothing-runnable" || outcome.code === "invalid-draft") ? "invalid_package" : "io" }
+        externalCandidates.delete(id)
+        revision++
+        return { ok: true, packageId: outcome.packageId }
+      } finally {
+        deferredConvergence.delete(request.requestId)
+      }
+    },
+    converge: async (packageIds) => {
+      const names = [...new Set(packageIds.flatMap((packageId) => managedMcpNamesOf(codepuppyGlobalRoot(), packageId)))]
+      if (names.length) await convergeManagedMcp(names)
+    },
+    revision: () => revision,
+  })
+}))
+
+// #1994 AC-01:密钥遮盖失败的有界诊断环(index.ts 从 sidecar stderr 登记)。
+const DIAGNOSTICS_RING_SIZE = 50
+const diagnosticsRing: HubDiagnosticEntry[] = []
+const recordDiagnostic = (entry: HubDiagnosticEntry) => {
+  diagnosticsRing.push(entry)
+  if (diagnosticsRing.length > DIAGNOSTICS_RING_SIZE) diagnosticsRing.splice(0, diagnosticsRing.length - DIAGNOSTICS_RING_SIZE)
+  notifyHubViewChanged()
+}
+ipcMain.handle("extensions-diagnostics", () => [...diagnosticsRing])
   const reloadModelCatalog = () => {
     const request = { origin: "model-catalog" as const, scope: "global" as const, items: [], reason: "model catalog updated" }
     reloads.request(request)
     automationReloads.request(request)
   }
-  return { ledgerReady, ecosystemGlobalSkillInstaller, ecosystemPackageInstaller, codepuppySidecar, automationSidecar, pluginSources, installFromSource, resolvePackageDeclarationsV1, resolveEffectiveCatalog, connectorWorkspace, reloadModelCatalog }
+  return { ledgerReady, recordDiagnostic, codepuppySidecar, automationSidecar, pluginSources, installFromSource, resolvePackageDeclarationsV1, resolveEffectiveCatalog, connectorWorkspace, reloadModelCatalog }
 }

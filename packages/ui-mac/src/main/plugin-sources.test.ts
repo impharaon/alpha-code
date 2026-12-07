@@ -140,6 +140,20 @@ test("selected entry changed between index and codeload is source-changed", asyn
   expect(await sources.captureCandidate(searched.candidates[0]!.id)).toMatchObject({ ok: false, code: "source-changed" })
 })
 
+test("#1994 a marketplace coordinate resolves without a prior search, and main verifies the install subject", async () => {
+  const sources = (await sourcesModule()).createPluginSources({ catalog: async () => catalogCandidates(), fetch: fixtureFetch })
+  const id = "marketplace:claude:anthropics/claude-plugins-official#context7"
+  expect(await sources.resolveInstallSource(id)).toMatchObject({ kind: "candidate" })
+  const subject = await sources.installSubjectFor(id)
+  expect(subject).toMatchObject({ ok: true, subject: { name: "context7", source: "claude-marketplace" } })
+  expect(subject.ok && subject.referenceDigest).toMatch(/^sha256:[a-f0-9]{64}$/)
+  // 只认官方市场;别的仓库、未发出的 ID 一律 unknown_entry,不猜。
+  expect(await sources.installSubjectFor("marketplace:claude:someone/elsewhere#context7")).toEqual({ ok: false, code: "unknown_entry" })
+  expect(await sources.installSubjectFor("package:never-issued")).toEqual({ ok: false, code: "unknown_entry" })
+  const catalogId = catalogCandidates()[0]!.id
+  expect(await sources.installSubjectFor(catalogId)).toMatchObject({ ok: true, subject: { source: "catalog", name: catalogCandidates()[0]!.displayName } })
+})
+
 test("corrupt tar header is rejected before exposing a capture", async () => {
   const bytes = new Uint8Array(gunzipSync(await archive()))
   bytes[0] = bytes[0]! ^ 1 // corrupt a real tar header without recomputing its checksum

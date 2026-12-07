@@ -1,23 +1,23 @@
 {
   "schema": "codepuppy.first-party-plugins-lock.v1",
-  "releaseVersion": "2026.12.03.1",
-  "gitCommit": "a72457f538fe556aa8890ab54a4705b99e1b89e7",
-  "releaseManifestSha256": "983b95ba4b78916917ccd22159e341286acd17c3149dc92f89d4d7ab312a1b80",
-  "preinstallSeedSha256": "44c4de3da45a89755666e56dae46287b7e880b3de309d09bd7630ae63c7c0c82",
+  "releaseVersion": "2026.12.07.1",
+  "gitCommit": "903a79591acf50dd7a5600230b772d9be3eb18c2",
+  "releaseManifestSha256": "665b8123ecbdeb8fb586066db788904fea0a3c3fbc05b13ceefa258183a9173d",
+  "preinstallSeedSha256": "4f8293facc945a18bb4dbbe0ba683ccc853db21f557f285301c2128607791e0b",
   "packages": [
     {
       "id": "package:core-skills",
-      "version": "1.1.0",
-      "zipRelPath": "packages/package.core-skills-1be87330f65e369289e8c431463d0bc18da91bb8ce98a6fd4e38e991f35c9784.zip",
-      "zipSha256": "sha256:1be87330f65e369289e8c431463d0bc18da91bb8ce98a6fd4e38e991f35c9784",
-      "zipBytes": 207793
+      "version": "1.2.0",
+      "zipRelPath": "packages/package.core-skills-8edfb873cb83f5eb5e159ab8f20524af2f249e4f752770d29348ed8ab7ad99df.zip",
+      "zipSha256": "sha256:8edfb873cb83f5eb5e159ab8f20524af2f249e4f752770d29348ed8ab7ad99df",
+      "zipBytes": 218574
     },
     {
       "id": "package:dev-kit",
-      "version": "1.0.0",
-      "zipRelPath": "packages/package.dev-kit-aec54dfd3de52a47e4ea04c45e05169dcd5851c9b92e85111111c7bb1ade9162.zip",
-      "zipSha256": "sha256:aec54dfd3de52a47e4ea04c45e05169dcd5851c9b92e85111111c7bb1ade9162",
-      "zipBytes": 4349
+      "version": "1.0.1",
+      "zipRelPath": "packages/package.dev-kit-9b759d547146dd8674930603d622241969f9690a08ad7ac4d2985eda3d05a36c.zip",
+      "zipSha256": "sha256:9b759d547146dd8674930603d622241969f9690a08ad7ac4d2985eda3d05a36c",
+      "zipBytes": 4318
     },
     {
       "id": "package:office",

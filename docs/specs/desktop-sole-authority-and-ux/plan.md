@@ -1,7 +1,7 @@
 ---
 id: PLAN-desktop-sole-authority-and-ux
 title: Code Puppy 唯一配置权威、标准扩展安装授权流与桌面交互收敛实施计划
-summary: 覆盖 impharaon/alpha-code#1994 的分段实施：Slice 1 唯一权威与上游感知闭集、运行快照单次索引与脱敏七点隔离；Slice 2 定制中心单一状态投影、零旁观转圈与四阶段安装授权流；Slice 3 统一三键权限、网络操作租约与排队单下拉；Slice 4 外壳有界滚动与无顶栏全幅预览。
+summary: 覆盖 #1994 的分段实施：Slice 1 唯一权威与上游感知闭集、运行快照单次索引与脱敏七点隔离；Slice 2 定制中心单一状态投影、零旁观转圈与四阶段安装授权流；Slice 3 统一三键权限、网络操作租约与排队单下拉；Slice 4 外壳有界滚动与无顶栏全幅预览。
 kind: plan
 status: active
 spec: SPEC-desktop-sole-authority-and-ux
@@ -395,3 +395,16 @@ last_reviewed: 2026-12-07
 - **#8**：`PermissionDialog` 与窗口级出网宿主的 Portal 包层加 `ui-root`。**#9**：`Tree` 的 Tab 入口只从还在的行里取（焦点行 → 选中行 → 第一行）。
 - **表外文件**：`codepuppy-ui/{permission-watcher.tsx,modal-presence.ts}`、`main/network-egress-proxy.ts`、`test-component/{session-mounted-slots,design-system}.cases.ts`（假引擎加「消息查不到」与可挂住的撤回；设计系统加 Tree 用例）、`renderer/subprocess-cases.test.ts`（设计系统 26→27、会话槽位 10→11）。
 - **反向实测（逐项改回缺陷态再跑，均转红后复原）**：#1 去掉 `fallbackScope` 回退；#2 只读项目分区；#3 拨号不挂租约、不复核（回 200）；#4 不订阅；#5 不看送达；#6 不分辨发起会话（B 的输入框被写入）；#7 不上报；#9 旧的 Tab 入口算法。
+
+## 集成 · 跨段接线、预装种子同步、登记册与组装冒烟
+
+### 偏离记录
+
+- 2026-12-07 · **I-1（R-4 收尾）** · `policy/index.ts` 的 `execute.before` 先存显示快照、再 `await resolveHubInstallAsk(…, resolveInstallSubject)`；按 R-4「后落地者删」，同步 `hubInstallAsk`、`HubBridge.installSubject` 与搜索主题缓存一并删除（创建草稿的命名检查并入 `resolveHubInstallAsk`）。`plugin-host.test.ts` 的假 main 补 `hub.install-subject` 应答；main 核实不了的编号照样出卡、不写主题（原「请模型先搜索」断言随行为改写）。
+- 2026-12-07 · **I-2（种子）** · `sync-preinstall-seed.ts --from-dir` 取 codepuppy-plugins 2026.12.07.1（`903a79591acf`）：core-skills 1.2.0、dev-kit 1.0.1；`first-party-seed.ts` 未动。
+- 2026-12-07 · **I-3（引擎用例按宿主新约定改写）** · `codepuppy-config-injection-engine`：继承开关臂改为「桌面宿主照样不列出」（正常宿主对照臂在 core `codepuppy-discovery-sovereignty.test.ts`）、项目 `/init` 不再顶替出厂、C7 反向臂改为对照臂（同一声明写进引擎全局层即可用）。`bootstrap-launch-parity.record.json` 记入 `-opencode.skill` 与两个自动化档对改名归口工具的 deny（用例文件头记出处）。`composer-tier-matrix`：R6 命令移到用户 `codepuppy.jsonc`；R2 项目两处放行改判 ask；查找 + 状态 + 安装一组多数一次 `hub.status`；共用假 main（`test-component/codepuppy-engine.ts`）补 `hub.status` 与 `hub.install-subject` 应答。
+- 2026-12-07 · **I-4（既有缺陷，顺手修一处）** · tier matrix R2 的 `codepuppy.jsonc` 臂把配置写到宿主从不读的 `<name>-state/codepuppy-state/env/dev`（`origin/alpha` 上同样如此），改写到宿主的用户配置后转绿；同组「技能翻代」臂用退役的 `ext-store` / `skills-enabled.json` 布局，未改，仍红。
+- 2026-12-07 · **I-5（回报编排器：超过 5 个引擎用例文件）** · `project-config-view`（11 条中 9 红）、`project-config-commands`（28 条中 19 红）、`engine-plugin-policy`（6 条中 3 红）整套前提是桌面宿主读项目 OpenCode 配置 / `~/.opencode`，按本计划「超过 5 个先回报」未改写。登记册 `project-opencode-config-trust` 改记现行决定，证明换成 core 闸门 / 发现主权测试与宿主注入用例，这三套不再列为证明。
+- 2026-12-07 · **I-6（既有缺陷，未改）** · `network-egress.engine.cases.ts:220` 在发布启动文档之前调 `environmentFromMutableRoot`，`origin/alpha` 上同样在 setup 抛 TypeError；先发布后能过这一步，但带围栏的引擎子进程 90 秒内不报就绪（`enginePID` 0、stderr 空）。AC-04 的真引擎出网证明在本车道跑不起来。
+- 2026-12-07 · **I-7（观察）** · 引擎全局层（main 写的 G）里对 `provider.use` 的 allow 胜过显式文件的白名单（C7 对照臂实测）；G 只由 main 写，没有用户路径。
+

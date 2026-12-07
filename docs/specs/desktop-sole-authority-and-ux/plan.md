@@ -114,6 +114,12 @@ last_reviewed: 2026-12-07
 - **测试隔离**：非 git 位置改读用户全局分区后，`ext/src/plugin-host.test.ts` 的「I-10 a tool the user enabled in Settings」写下的类级启用会漏进同一数据根里后面的用例（实测使「待批请求的回复」超时）；该用例改为结束时移除这条记录。
 - **表外改动的其它文件**：`codepuppy-ui/{PermissionDialog.test.ts,permission-test-runtime.ts,network-egress-card.test.ts,settings-tools.test.ts,risk-tag.browser.scenario.test.ts}`、`main/{network-egress-grants.test.ts,network-egress.engine.cases.ts,tool-policy-client.ts,tool-policy-client.test.ts}`、`test-component/{design-system,session-preview-surfaces}.cases.ts`、`renderer/subprocess-cases.test.ts`（设计系统用例数 25→26）、`ext/src/policy/{inventory,unattended-policy,tool-policy-rpc}.test.ts`、`scripts/frontend-design-ratchet.tsv`（PermissionDialog 不再有原生控件，删 `intrinsic-control` 一行，棘轮只减不增）、`docs/design/current/{conversation-timeline,settings}/components.md`。
 - **真引擎场景**：`network-egress.engine.scenario.test.ts` 的用例已改（AC-07/AC-09/AC-14 的决策值与来源标签）；本机运行在场景自身的准备阶段失败（`network-egress.engine.cases.ts:220` `environmentFromMutableRoot(prepared.globalRoot)` 返回空），早于任何用例，涉及的代码本改动未触碰；留待整合分支。
+- **Unit 2 · 收件箱事件类型**:转发要求 `EngineEventMap` 认得四类 `session.inbox.*`,所以改了表外的 `shared/engine-types.ts`(只加四个事件类型,`enqueued` 带引擎帧的 `created`);`features/session-dock/index.ts` 多导出 `inboxEventOf`(事件帧 → 排队栏事件)。
+- **Unit 2 · 菜单文字不走 i18n**:「立即发送 / 退回编辑 / 移除」「正在插入」「清空」与同一停靠区的审批卡三键一样写在设计系统组件里(设计系统没有 i18n 依赖);i18n 只改占位:`codepuppy.composer.placeholderQueue` 换成新键 `placeholderContinue`(「继续输入… / Keep typing…」,原键只有 zh/en 两份,一并删除)。触发器的读屏名按样张写「排队消息操作」(design 写的是「操作」)。
+- **Unit 2 · 图标**:「退回编辑」用样张新增的 `corner-up-left`,按样张 `<symbol>` 原样加进 `design-system/icon-paths.ts`。
+- **Unit 2 · 在途行**:只把这一行菜单的三项置为禁用(原因「正在处理」),触发器仍可打开;`createInboxQueue` 同时忽略同一行的重复请求。
+- **Unit 2 · 对账照旧**:除收件箱事件直接作用到排队栏外,动作做完与本会话状态 / 消息变化时仍各重读一次收件箱(在途只读一份),行只随引擎事件或重读结果移出。输入框没登记草稿口时「退回编辑」退回原 `requestEdit`(重挂输入框,只带原文)。
+- **Unit 2 · 表外测试与登记**:`test-component/{design-system,session-preview-surfaces,session-mounted-slots}.cases.ts`(菜单交互;会话槽位新增「退回编辑与草稿合并」一条,`subprocess-cases.test.ts` 9→10,已实测:dock 不接草稿口时该条转红)、`docs/design/current/session-workspace/components.md`(排队消息一行)。
 
 ## Slice 4 · 外壳有界滚动与无顶栏全幅文档预览
 

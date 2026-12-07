@@ -1,4 +1,4 @@
-// 排队的后续输入(AC-14):收件箱 list ∪ 实时事件;插入 = steer、移除 = 取消、编辑 = 取消后交回原文。
+// 排队的后续输入(AC-14、#1994 AC-05):收件箱 list ∪ 实时事件;立即发送 = steer + 打断续跑、移除 = 取消、退回编辑 = 取消后与最新草稿合并。
 import { describe, expect, test } from "bun:test"
 import { applyInboxEvent, createInboxQueue, type InboxApi, type InboxEvent, type QueuedItem } from "./inbox-queue"
 
@@ -29,16 +29,26 @@ describe("applyInboxEvent", () => {
   })
 })
 
-function fakeApi(listed: Array<{ id: string; text: string }>) {
+function fakeApi(listed: Array<{ id: string; text: string; delivery?: "steer" | "queue" }>) {
   const calls: string[] = []
   let release!: () => void
   const gate = new Promise<void>((resolve) => (release = resolve))
+  const server = { listed }
   const api: InboxApi = {
-    list: async () => (await gate, listed.map((item) => ({ id: item.id, type: "user", payload: { text: item.text }, delivery: "queue" as const, time: { created: 1 } }))),
+    list: async () => (await gate, server.listed.map((item) => ({ id: item.id, type: "user", payload: { text: item.text }, delivery: item.delivery ?? ("queue" as const), time: { created: 1 } }))),
     cancel: async (_s, id) => void calls.push(`cancel:${id}`),
     setDelivery: async (_s, id, delivery) => void calls.push(`${delivery}:${id}`),
+    interrupt: async (sessionID) => void calls.push(`interrupt:${sessionID}`),
   }
-  return { api, calls, release }
+  return { api, calls, release, server }
+}
+
+async function loaded(listed: Parameters<typeof fakeApi>[0]) {
+  const fake = fakeApi(listed)
+  const queue = createInboxQueue({ api: fake.api, sessionID: "s1", onChange: () => {} })
+  fake.release()
+  await queue.refresh()
+  return { ...fake, queue }
 }
 
 describe("createInboxQueue", () => {
@@ -54,31 +64,133 @@ describe("createInboxQueue", () => {
     expect(queue.items().map((item) => item.id)).toEqual(["q2"])
   })
 
-  test("插入 = steer、移除 = 取消、清空 = 逐条取消;编辑取消后交回原文", async () => {
-    const { api, calls, release } = fakeApi([
+  // design §4.6「立即发送(含幂等重试)」四个分支。
+  test("立即发送:排队项先改 steer 再打断续跑,行立即显示正在插入,送达事件才移行", async () => {
+    const { calls, queue } = await loaded([{ id: "q1", text: "一" }])
+    await queue.sendNow("q1")
+    expect(calls).toEqual(["steer:q1", "interrupt:s1"])
+    expect(queue.items()).toEqual([{ id: "q1", text: "一", delivery: "steer", created: 1 }])
+    queue.apply({ type: "session.inbox.delivered", data: { sessionID: "s1", inboxID: "q1" } })
+    expect(queue.items()).toEqual([])
+  })
+
+  test("立即发送:已是 steer(上次改档成功但打断丢了)⇒ 跳过改档,直接打断", async () => {
+    const { calls, queue } = await loaded([{ id: "q1", text: "一", delivery: "steer" }])
+    await queue.sendNow("q1")
+    expect(calls).toEqual(["interrupt:s1"])
+  })
+
+  test("立即发送:改档冲突而服务端那一条已是 steer ⇒ 对账后继续打断", async () => {
+    const { api, calls, queue, server } = await loaded([{ id: "q1", text: "一" }])
+    api.setDelivery = async () => {
+      server.listed = [{ id: "q1", text: "一", delivery: "steer" }]
+      throw Object.assign(new Error("conflict"), { status: 409 })
+    }
+    await queue.sendNow("q1")
+    expect(calls).toEqual(["interrupt:s1"])
+    expect(queue.items()[0]!.delivery).toBe("steer")
+  })
+
+  test("立即发送:改档冲突而那一条已送达或已撤回 ⇒ 刷新列表,不打断", async () => {
+    const { api, calls, queue, server } = await loaded([
       { id: "q1", text: "一" },
       { id: "q2", text: "二" },
     ])
-    const queue = createInboxQueue({ api, sessionID: "s1", onChange: () => {} })
-    release()
-    await queue.refresh()
-    await queue.insertNow("q1")
-    await queue.remove("q2")
-    expect(await queue.takeBack("q1")).toBe("一")
+    api.setDelivery = async () => {
+      server.listed = [{ id: "q2", text: "二" }]
+      throw Object.assign(new Error("conflict"), { status: 409 })
+    }
+    await queue.sendNow("q1")
+    expect(calls).toEqual([])
     expect(queue.items().map((item) => item.id)).toEqual(["q2"])
-    await queue.clear()
-    expect(calls).toEqual(["steer:q1", "cancel:q2", "cancel:q1", "cancel:q2"])
   })
 
-  test("取消失败(已经送达)时编辑不交回原文,免得同一句发两次", async () => {
-    const { api, release } = fakeApi([{ id: "q1", text: "一" }])
+  test("退回编辑:取消完成之后才读草稿,等待期间新输入的字不丢,原文接在草稿后", async () => {
+    const { api, queue } = await loaded([{ id: "q1", text: "原文" }])
+    let finish!: () => void
+    api.cancel = () => new Promise<void>((resolve) => (finish = resolve))
+    let draft = "已有"
+    const reads: string[] = []
+    const merged = queue.takeBack("q1", () => (reads.push(draft), draft))
+    draft = "已有,等待时又打的字"
+    expect(reads).toEqual([])
+    finish()
+    expect(await merged).toBe("已有,等待时又打的字\n原文")
+    expect(queue.items()).toEqual([])
+  })
+
+  test("退回编辑:草稿为空时只交回原文", async () => {
+    const { queue } = await loaded([{ id: "q1", text: "原文" }])
+    expect(await queue.takeBack("q1", () => "")).toBe("原文")
+  })
+
+  test("移除 = 取消、清空 = 逐条取消;移除只靠撤回事件移行", async () => {
+    const { calls, queue } = await loaded([
+      { id: "q1", text: "一" },
+      { id: "q2", text: "二" },
+    ])
+    await queue.remove("q2")
+    expect(queue.items().map((item) => item.id)).toEqual(["q1", "q2"])
+    await queue.clear()
+    expect(calls).toEqual(["cancel:q2", "cancel:q1", "cancel:q2"])
+  })
+
+  test("移除失败:不乐观删行,刷新列表并报错", async () => {
+    const { api, queue, server } = await loaded([{ id: "q1", text: "一" }])
+    let lists = 0
+    const list = api.list
+    api.list = (sessionID) => (lists++, list(sessionID))
+    api.cancel = async () => {
+      throw new Error("busy")
+    }
+    server.listed = [{ id: "q1", text: "一(服务端最新)" }]
+    await expect(queue.remove("q1")).rejects.toThrow("busy")
+    expect(lists).toBe(1)
+    expect(queue.items().map((item) => item.text)).toEqual(["一(服务端最新)"])
+  })
+
+  test("清空部分失败:失败的那条留着,其余照常取消", async () => {
+    const { api, calls, queue } = await loaded([
+      { id: "q1", text: "一" },
+      { id: "q2", text: "二" },
+    ])
+    api.cancel = async (_s, id) => {
+      if (id === "q1") throw new Error("delivered")
+      calls.push(`cancel:${id}`)
+    }
+    await expect(queue.clear()).rejects.toThrow("delivered")
+    expect(calls).toEqual(["cancel:q2"])
+    expect(queue.items().map((item) => item.id)).toEqual(["q1", "q2"])
+  })
+
+  test("同一行在途时重复点击不再发请求,别的行照常", async () => {
+    const { api, calls, queue } = await loaded([
+      { id: "q1", text: "一" },
+      { id: "q2", text: "二" },
+    ])
+    let finish!: () => void
+    api.cancel = (_s, id) => (calls.push(`cancel:${id}`), id === "q1" ? new Promise<void>((resolve) => (finish = resolve)) : Promise.resolve())
+    const pending: string[][] = []
+    queue.onPending((ids) => pending.push([...ids]))
+    const first = queue.remove("q1")
+    await queue.remove("q1")
+    await queue.remove("q2")
+    expect(calls).toEqual(["cancel:q1", "cancel:q2"])
+    expect(queue.pending().has("q1")).toBe(true)
+    finish()
+    await first
+    expect(queue.pending().size).toBe(0)
+    expect(pending.at(-1)).toEqual([])
+  })
+
+  test("取消失败(已经送达)时退回编辑不交回原文,免得同一句发两次", async () => {
+    const { api, queue } = await loaded([{ id: "q1", text: "一" }])
     api.cancel = async () => {
       throw new Error("not found")
     }
-    const queue = createInboxQueue({ api, sessionID: "s1", onChange: () => {} })
-    release()
-    await queue.refresh()
-    await expect(queue.takeBack("q1")).rejects.toThrow("not found")
+    const reads: string[] = []
+    await expect(queue.takeBack("q1", () => (reads.push("read"), ""))).rejects.toThrow("not found")
+    expect(reads).toEqual([])
     expect(queue.items().length).toBe(1)
   })
 })

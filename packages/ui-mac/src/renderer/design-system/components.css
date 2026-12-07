@@ -626,8 +626,13 @@
 .ui-queue-i { display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 4px 0 8px; border-radius: var(--a-radius-sm); font-size: var(--a-text-sm); color: var(--a-text); }
 .ui-queue-i:hover, .ui-queue-i.is-hover { background: var(--a-overlay-hover); }
 .ui-queue-i .no { width: 16px; height: 16px; flex: none; border-radius: 50%; background: var(--a-bg-inset); color: var(--a-text-secondary); font-size: 10px; display: inline-flex; align-items: center; justify-content: center; font-weight: var(--a-weight-semibold); font-variant-numeric: tabular-nums; }
-.ui-queue-i .hov { display: none; gap: 2px; margin-left: auto; }
-.ui-queue-i.is-hover .hov { display: inline-flex; }
+/* #1994 design §4.6 / 样张 #queue-single-dropdown:无说明头,≥2 条只有计数与「清空」;每行一个常显「⋯」。 */
+.ui-queue-h.min { height: 24px; padding: 0 2px 0 6px; }
+.ui-queue-i { padding-right: 2px; }
+.ui-queue-i .menu-t { flex: none; color: var(--a-text-tertiary); }
+.ui-queue-i .menu-t:hover, .ui-queue-i .menu-t[aria-expanded="true"] { background: var(--a-overlay-active); color: var(--a-text); }
+.ui-queue-i.is-steer .no { background: var(--a-info-subtle); color: var(--a-info-on-subtle); }
+.ui-queue-i .ui-status { flex: none; }
 .ui-queue + .ui-composer { border-top-left-radius: 18px; }
 
 /* 时间线消息与富块 */
@@ -853,8 +858,6 @@
 /* 输入区:排队栏的行内动作对键盘可达(样张用 display:none 只能演示悬停) */
 .ui-composer-stack { display: flex; flex-direction: column; }
 .ui-queue-list { list-style: none; margin: 0; padding: 0; }
-.ui-queue-i .hov { display: inline-flex; opacity: 0; }
-.ui-queue-i:hover .hov, .ui-queue-i:focus-within .hov, .ui-queue-i.is-hover .hov { opacity: 1; }
 .ui-chip .x:hover { background: var(--a-overlay-hover); color: var(--a-text); }
 
 /* 加载态 */

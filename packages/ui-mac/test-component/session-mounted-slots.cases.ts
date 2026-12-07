@@ -397,8 +397,28 @@ describe("停靠区挂在会话页的输入框上方(真外壳 + 假引擎)", ()
   test("排队栏「移除」做完立刻重读收件箱,不等下一条引擎事件", async () => {
     const { host } = await mountShell()
     await waitFor(() => expect(workspace(host)?.querySelector('section[aria-label="排队的输入"]')).toBeTruthy())
-    click(workspace(host)!.querySelector('section[aria-label="排队的输入"] [aria-label="移除"]'))
+    // #1994:每行只有一个「⋯」(`click` 已按指针按下 / 抬起的顺序打开菜单、选中);关掉的菜单带 data-closed 留在 DOM 里。
+    click(workspace(host)!.querySelector('section[aria-label="排队的输入"] [aria-label="排队消息操作"]'))
+    await waitFor(() => expect(document.querySelector("[role='menu']:not([data-closed])")).not.toBeNull())
+    click([...document.querySelectorAll("[role='menu']:not([data-closed]) [role='menuitem']")].find((item) => text(item) === "移除"))
     await waitFor(() => expect(workspace(host)!.querySelector('section[aria-label="排队的输入"]')).toBeNull())
+  })
+
+  // #1994 design §4.6:取消成功之后才读输入框的草稿,原文接在草稿后面写回并聚焦;不靠重挂输入框(那会盖掉草稿)。
+  // 反向验证:dock 不接 composer 登记的草稿口(退回走 requestEdit 重挂)⇒ 草稿被原文盖掉,本条转红。
+  test("#1994 排队消息「退回编辑」:与输入框此刻的草稿合并、写回并聚焦", async () => {
+    const { host } = await mountShell()
+    await waitFor(() => expect(workspace(host)?.querySelector('section[aria-label="排队的输入"]')).toBeTruthy())
+    const input = () => workspace(host)!.querySelector<HTMLTextAreaElement>("textarea")!
+    await waitFor(() => expect(workspace(host)?.querySelector("textarea")).not.toBeNull())
+    input().value = "另外按城市再拆一层"
+    input().dispatchEvent(new Event("input", { bubbles: true }))
+    click(workspace(host)!.querySelector('section[aria-label="排队的输入"] [aria-label="排队消息操作"]'))
+    await waitFor(() => expect(document.querySelector("[role='menu']:not([data-closed])")).not.toBeNull())
+    click([...document.querySelectorAll("[role='menu']:not([data-closed]) [role='menuitem']")].find((item) => text(item) === "退回编辑"))
+    await waitFor(() => expect(input().value).toBe("另外按城市再拆一层\n之后再跑一遍测试"))
+    await waitFor(() => expect(workspace(host)!.querySelector('section[aria-label="排队的输入"]')).toBeNull())
+    expect(document.activeElement).toBe(input())
   })
 })
 

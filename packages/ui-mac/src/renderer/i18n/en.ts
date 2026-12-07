@@ -1644,7 +1644,7 @@ export const dict = {
   "codepuppy.composer.send": "Send",
   "codepuppy.composer.abort": "Stop",
   "codepuppy.composer.stopGenerating": "Stop generating",
-  "codepuppy.composer.placeholderQueue": "Generating — keep typing, sends are queued…",
+  "codepuppy.composer.placeholderContinue": "Keep typing…",
   "codepuppy.composer.agentQueueBlocked": "Can't queue a mode change while running",
   "codepuppy.composer.agentQueueBlockedDetail": "Plan/read-only modes switch the session agent, which would affect the task in progress. Send again after it finishes.",
   "codepuppy.composer.placeholderDecision": "Waiting for your decision…",

@@ -528,30 +528,70 @@ describe("Chart", () => {
 })
 
 describe("QueuedInputsBar 与 ApprovalDockCard", () => {
-  test("排队栏:每条可立即插入 / 编辑 / 移除,可全部清空;空队列不渲染", () => {
+  // #1994 design §4.6 / 样张 #queue-single-dropdown:没有说明头;每行只有一个常显的「⋯」(立即发送 / 退回编辑 / 移除);≥2 条才有计数与「清空」。
+  test("#1994 排队栏:1 条无顶栏、每行一个「⋯」三项;2 条有计数与清空;steer 行显示正在插入;在途行只禁本行", async () => {
     const calls: string[] = []
-    const [items, setItems] = createSignal([
-      { id: "a", text: "再补一张图" },
-      { id: "b", text: "换成英文" },
-    ])
+    const [items, setItems] = createSignal<Array<{ id: string; text: string; delivery?: "queue" | "steer" }>>([{ id: "a", text: "再补一张图" }])
+    const [pending, setPending] = createSignal<ReadonlySet<string>>(new Set())
     mount(() =>
       ds.QueuedInputsBar({
         get items() {
           return items()
         },
-        onInsertNow: (id: string) => calls.push(`insert:${id}`),
-        onEdit: (id: string) => calls.push(`edit:${id}`),
-        onRemove: (id: string) => calls.push(`remove:${id}`),
+        get pending() {
+          return pending()
+        },
+        onAction: (id: string, action: string) => calls.push(`${action}:${id}`),
         onClear: () => calls.push("clear"),
       }),
     )
-    const rows = [...host.querySelectorAll(".ui-queue-i")]
-    expect(rows.map((row) => text(row.querySelector(".grow")))).toEqual(["再补一张图", "换成英文"])
-    click(rows[1]!.querySelector("button[aria-label='立即插入']"))
-    click(rows[0]!.querySelector("button[aria-label='编辑']"))
-    click(rows[0]!.querySelector("button[aria-label='移除']"))
-    click(host.querySelector("button[aria-label='全部清空']"))
-    expect(calls).toEqual(["insert:b", "edit:a", "remove:a", "clear"])
+    const press = (node: Element | null | undefined) => {
+      node!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }))
+      node!.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }))
+      click(node)
+    }
+    const openMenu = async (row: Element) => {
+      press(row.querySelector("[aria-label='排队消息操作']"))
+      await flush(10)
+      // happy-dom 没有动画事件,关掉的 Kobalte 菜单带 data-closed 留在 DOM 里;只看打开着的那一个。
+      return [...document.querySelectorAll("[role='menu']:not([data-closed]) [role='menuitem']")]
+    }
+    const rows = () => [...host.querySelectorAll(".ui-queue-i")]
+
+    expect(host.querySelector(".ui-queue-h")).toBeNull()
+    expect(text(host.querySelector(".ui-queue"))).not.toContain("依次发送")
+    expect(rows()[0]!.querySelectorAll("button").length).toBe(1)
+    let menu = await openMenu(rows()[0]!)
+    expect(menu.map((item) => text(item))).toEqual(["立即发送", "退回编辑", "移除"])
+    press(menu[1])
+    await flush(10)
+    expect(calls).toEqual(["take-back:a"])
+
+    setItems([
+      { id: "a", text: "再补一张图", delivery: "steer" },
+      { id: "b", text: "换成英文", delivery: "queue" },
+    ])
+    expect(host.querySelector(".ui-queue-h [aria-label='排队 2 条']")).not.toBeNull()
+    expect(rows()[0]!.classList.contains("is-steer")).toBe(true)
+    expect(text(rows()[0]!.querySelector(".ui-status"))).toBe("正在插入")
+    expect(rows()[1]!.querySelector(".ui-status")).toBeNull()
+    click([...host.querySelectorAll(".ui-queue-h button")].find((button) => text(button) === "清空"))
+    menu = await openMenu(rows()[1]!)
+    press(menu[0])
+    await flush(10)
+    expect(calls).toEqual(["take-back:a", "clear", "send-now:b"])
+
+    setPending(new Set(["a"]))
+    menu = await openMenu(rows()[0]!)
+    expect(menu.every((item) => item.getAttribute("aria-disabled") === "true" || item.hasAttribute("data-disabled"))).toBe(true)
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))
+    await flush(10)
+    menu = await openMenu(rows()[1]!)
+    expect(menu.some((item) => item.getAttribute("aria-disabled") === "true" || item.hasAttribute("data-disabled"))).toBe(false)
+    press(menu[2])
+    await flush(10)
+    expect(calls.at(-1)).toBe("remove:b")
+
     setItems([])
     expect(host.querySelector(".ui-queue")).toBeNull()
   })

@@ -936,7 +936,7 @@ describe("输入框上方的停靠区", () => {
     expect(text(cards[1])).not.toContain("子会话")
   })
 
-  test("连接器提问用表单作答(含多选);排队的后续输入可插入、移除", async () => {
+  test("连接器提问用表单作答(含多选);排队的后续输入经行尾「⋯」立即发送、移除", async () => {
     const replies: unknown[] = []
     const queued: string[] = []
     mount(() =>
@@ -952,8 +952,7 @@ describe("输入框上方的停靠区", () => {
         ],
         onElicitationReply: async (_r: unknown, reply: unknown) => void replies.push(reply),
         queued: [{ id: "q1", text: "再查一下华南", delivery: "queue", created: 1 }],
-        onQueuedInsertNow: (id: string) => void queued.push(`now:${id}`),
-        onQueuedRemove: (id: string) => void queued.push(`rm:${id}`),
+        onQueuedAction: (id: string, action: string) => void queued.push(`${action}:${id}`),
       }),
     )
     expect(text(host)).toContain("由「GitHub」发起")
@@ -964,9 +963,21 @@ describe("输入框上方的停靠区", () => {
     await flush()
     expect(replies).toEqual([{ action: "accept", content: { labels: ["ui"] } }])
     expect(text(host.querySelector(".ui-queue"))).toContain("再查一下华南")
-    click(byLabel("立即插入"))
-    click(byLabel("移除"))
-    expect(queued).toEqual(["now:q1", "rm:q1"])
+    // Kobalte 菜单在指针按下时打开、指针抬起时选中;happy-dom 里关掉的菜单带 data-closed 留在 DOM 里。
+    const press = (node: Element | null | undefined) => {
+      node!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }))
+      node!.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }))
+      click(node)
+    }
+    const choose = async (label: string) => {
+      press(byLabel("排队消息操作"))
+      await flush(10)
+      press([...document.querySelectorAll("[role='menu']:not([data-closed]) [role='menuitem']")].find((item) => text(item) === label))
+      await flush(10)
+    }
+    await choose("立即发送")
+    await choose("移除")
+    expect(queued).toEqual(["send-now:q1", "remove:q1"])
   })
 })
 

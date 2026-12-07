@@ -1,9 +1,10 @@
 // 回答生成中继续发的消息(spec 体验约定 9、AC-14):引擎的会话收件箱就是唯一权威,这里只投影它。
 //
-// 列表 = 收件箱 `list` ∪ 实时事件(enqueued 加入、delivered / cancelled 移出、delivery.changed 改档);
-// 「立即插入」= 把这一条改成 steer(在下一个步骤边界送达),「移除」= 取消这一条,「编辑」= 取消后把原文交回输入框。
+// 列表 = 收件箱 `list` ∪ 实时事件(enqueued 加入、delivered / cancelled 移出、delivery.changed 改档)。
+// 「立即发送」= 这一条改成 steer 再打断当前回合续跑(#1994 design §4.6,含幂等重试);「移除」= 取消这一条;
+// 「退回编辑」= 取消成功后把原文接到输入框此刻的草稿后面。行只随引擎事件移出,不乐观删行。
 // 只投影用户自己发的排队消息;引擎内部的合成/压缩/搬迁项不在这里出现。
-import type { EngineApi } from "../../../shared/engine-types"
+import type { EngineApi, EngineEvent } from "../../../shared/engine-types"
 
 export type InboxDelivery = "steer" | "queue"
 export type QueuedItem = { id: string; text: string; delivery: InboxDelivery; created: number }
@@ -15,10 +16,28 @@ export type InboxEvent =
   | { type: "session.inbox.cancelled"; data: { sessionID: string; inboxID: string } }
   | { type: "session.inbox.delivery.changed"; data: { sessionID: string; inboxID: string; delivery: InboxDelivery } }
 
+/** sync.on 转发来的引擎事件 → 收件箱事件;别的事件给 undefined。 */
+export function inboxEventOf(event: EngineEvent): InboxEvent | undefined {
+  switch (event.type) {
+    case "session.inbox.enqueued": {
+      const { created, ...data } = event.properties
+      return { type: event.type, data, created }
+    }
+    case "session.inbox.delivered":
+    case "session.inbox.cancelled":
+    case "session.inbox.delivery.changed":
+      return { type: event.type, data: event.properties } as InboxEvent
+    default:
+      return undefined
+  }
+}
+
 export type InboxApi = {
   list(sessionID: string): Promise<ReadonlyArray<{ id: string; type: string; payload?: unknown; delivery: InboxDelivery; time: { created: number } }>>
   cancel(sessionID: string, inboxID: string): Promise<void>
   setDelivery(sessionID: string, inboxID: string, delivery: InboxDelivery): Promise<void>
+  /** 打断当前回合并续跑,让 steer 的那一条在安全边界送达。 */
+  interrupt(sessionID: string): Promise<void>
 }
 
 export function inboxApiOf(api: EngineApi): InboxApi {
@@ -26,6 +45,7 @@ export function inboxApiOf(api: EngineApi): InboxApi {
     list: (sessionID) => api.session.inbox.list({ sessionID }),
     cancel: async (sessionID, inboxID) => void (await api.session.inbox.cancel({ sessionID, inboxID })),
     setDelivery: async (sessionID, inboxID, delivery) => void (await api.session.inbox.update({ sessionID, inboxID, delivery })),
+    interrupt: async (sessionID) => void (await api.session.interrupt({ sessionID, resume: true })),
   }
 }
 
@@ -56,43 +76,101 @@ export function createInboxQueue(input: { api: InboxApi; sessionID: string; onCh
   let items: readonly QueuedItem[] = []
   /** list 在途时到达的事件先记下,list 落下后按到达顺序重放,避免旧快照盖掉新事件。 */
   let buffered: InboxEvent[] | undefined
+  /** 正在处理的行:只挡这一行的重复点击,别的行与草稿不受影响。 */
+  const pending = new Set<string>()
+  const pendingListeners = new Set<(ids: ReadonlySet<string>) => void>()
   const set = (next: readonly QueuedItem[]) => {
     if (next === items) return
     items = next
     input.onChange(items)
   }
+  async function refresh() {
+    buffered = []
+    try {
+      const listed = await input.api.list(input.sessionID)
+      let next: readonly QueuedItem[] = listed.flatMap((item) => {
+        const text = textOf(item.type, item.payload)
+        return text === undefined ? [] : [{ id: item.id, text, delivery: item.delivery, created: item.time.created }]
+      })
+      for (const event of buffered) next = applyInboxEvent(next, input.sessionID, event)
+      set(next)
+    } finally {
+      buffered = undefined
+    }
+  }
+  /** 失败不改本地列表:按引擎此刻的收件箱刷新后把原错误交回调用方。 */
+  async function failed(error: unknown): Promise<never> {
+    await refresh().catch(() => {})
+    throw error
+  }
+  async function track<T>(id: string, run: () => Promise<T>): Promise<T | undefined> {
+    if (pending.has(id)) return undefined
+    const notify = () => pendingListeners.forEach((listener) => listener(new Set(pending)))
+    pending.add(id)
+    notify()
+    try {
+      return await run()
+    } finally {
+      pending.delete(id)
+      notify()
+    }
+  }
+  const steer = (id: string) => set(items.map((item) => (item.id === id ? { ...item, delivery: "steer" as const } : item)))
+
   return {
     items: () => items,
-    async refresh() {
-      buffered = []
-      try {
-        const listed = await input.api.list(input.sessionID)
-        let next: readonly QueuedItem[] = listed.flatMap((item) => {
-          const text = textOf(item.type, item.payload)
-          return text === undefined ? [] : [{ id: item.id, text, delivery: item.delivery, created: item.time.created }]
-        })
-        for (const event of buffered) next = applyInboxEvent(next, input.sessionID, event)
-        set(next)
-      } finally {
-        buffered = undefined
-      }
+    pending: (): ReadonlySet<string> => pending,
+    onPending(listener: (ids: ReadonlySet<string>) => void) {
+      pendingListeners.add(listener)
+      return () => void pendingListeners.delete(listener)
     },
+    refresh,
     apply(event: InboxEvent) {
       if (buffered) buffered.push(event)
       else set(applyInboxEvent(items, input.sessionID, event))
     },
-    insertNow: (id: string) => input.api.setDelivery(input.sessionID, id, "steer"),
-    remove: (id: string) => input.api.cancel(input.sessionID, id),
-    /** 取消这一条并交回原文;取消失败(已经送达)时不交回,免得同一句发两次。 */
-    async takeBack(id: string): Promise<string | undefined> {
-      const item = items.find((entry) => entry.id === id)
-      if (!item) return undefined
-      await input.api.cancel(input.sessionID, id)
-      set(items.filter((entry) => entry.id !== id))
-      return item.text
-    },
+    /**
+     * 立即发送(design §4.6):已是 steer(上次改档成功、打断丢了)⇒ 直接打断;否则先改档。
+     * 改档失败时对账:引擎那一条已是 steer ⇒ 继续打断;已送达或已撤回 ⇒ 列表已刷新,不打断;仍在排队 ⇒ 报错。
+     */
+    sendNow: (id: string) =>
+      track(id, async () => {
+        const current = items.find((item) => item.id === id)
+        if (!current) return
+        if (current.delivery !== "steer") {
+          const changed = await input.api.setDelivery(input.sessionID, id, "steer").then(
+            () => true,
+            async (error) => {
+              await refresh()
+              const now = items.find((item) => item.id === id)
+              if (!now) return false
+              if (now.delivery !== "steer") throw error
+              return true
+            },
+          )
+          if (!changed) return
+          steer(id)
+        }
+        await input.api.interrupt(input.sessionID)
+      }),
+    remove: (id: string) => track(id, () => input.api.cancel(input.sessionID, id).catch(failed)),
+    /**
+     * 退回编辑:取消成功之后才读草稿(等待期间新打的字不丢),原文接在草稿后面;取消失败(已经送达)时不交回,免得同一句发两次。
+     */
+    takeBack: (id: string, readDraft: () => string) =>
+      track(id, async () => {
+        const item = items.find((entry) => entry.id === id)
+        if (!item) return undefined
+        await input.api.cancel(input.sessionID, id).catch(failed)
+        set(items.filter((entry) => entry.id !== id))
+        const draft = readDraft()
+        return draft ? `${draft}\n${item.text}` : item.text
+      }),
+    /** 逐条取消;部分失败时失败的留着,刷新后报第一条原因。 */
     async clear() {
-      await Promise.all(items.map((item) => input.api.cancel(input.sessionID, item.id)))
+      const results = await Promise.allSettled(items.map((item) => input.api.cancel(input.sessionID, item.id)))
+      const rejected = results.find((result): result is PromiseRejectedResult => result.status === "rejected")
+      if (rejected) await failed(rejected.reason)
     },
   }
 }

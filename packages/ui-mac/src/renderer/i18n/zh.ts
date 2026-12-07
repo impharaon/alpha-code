@@ -1621,7 +1621,7 @@ export const dict = {
   "codepuppy.composer.send": "发送",
   "codepuppy.composer.abort": "中止",
   "codepuppy.composer.stopGenerating": "停止生成",
-  "codepuppy.composer.placeholderQueue": "生成中，可继续输入，发送后排队…",
+  "codepuppy.composer.placeholderContinue": "继续输入…",
   "codepuppy.composer.agentQueueBlocked": "运行中暂不能切换档位排队",
   "codepuppy.composer.agentQueueBlockedDetail": "计划/只读档需要切换会话档位，会影响正在执行的任务；等当前任务结束后再发送。",
   "codepuppy.composer.placeholderDecision": "等待你的决定…",

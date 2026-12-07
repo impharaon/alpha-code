@@ -18,6 +18,7 @@ import {
   type ApprovalDecision,
   type ConsentItem,
   type ProcessStep,
+  type QueuedAction,
   type RiskLevel,
   type Status,
 } from "../../design-system"
@@ -59,9 +60,10 @@ export type SessionDockProps = {
   /** 审批卡的风险档(由调用方按既有风险规则给出)。 */
   riskOf?: (request: ApprovalRequest) => RiskLevel | undefined
   queued?: ReadonlyArray<QueuedItem>
-  onQueuedInsertNow?: (id: string) => void
-  onQueuedEdit?: (id: string) => void
-  onQueuedRemove?: (id: string) => void
+  /** 正在处理的排队行:只禁这一行的菜单(#1994 design §4.6)。 */
+  queuedPending?: ReadonlySet<string>
+  /** 排队行「⋯」里的一项:立即发送 / 退回编辑 / 移除。 */
+  onQueuedAction?: (id: string, action: QueuedAction) => void
   onQueuedClear?: () => void
   consent?: ConsentRequest
 }
@@ -93,9 +95,8 @@ export function SessionDock(props: SessionDockProps) {
       </For>
       <QueuedInputsBar
         items={props.queued ?? []}
-        onInsertNow={(id) => props.onQueuedInsertNow?.(id)}
-        onEdit={(id) => props.onQueuedEdit?.(id)}
-        onRemove={(id) => props.onQueuedRemove?.(id)}
+        pending={props.queuedPending}
+        onAction={(id, action) => props.onQueuedAction?.(id, action)}
         onClear={() => props.onQueuedClear?.()}
       />
       <Show when={props.consent}>

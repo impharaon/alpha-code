@@ -197,8 +197,12 @@ test("a platform package fetches its payload index, then only this host's ZIP, a
     return readRuntimeSnapshot(root)
   }
   expect(written(snapshot)?.packages.find(pkg => pkg.packageId === native.manifest.id)?.executables).toEqual({ dbtool: "bin/win32-x64/dbtool.exe" })
-  for (const executables of [{ dbtool: "../escape" }, { dbtool: "/bin/sh" }, { DBTOOL: "bin/win32-x64/dbtool.exe" }, ["bin"]])
-    expect(written({ ...snapshot, packages: snapshot.packages.map(pkg => pkg.packageId === native.manifest.id ? { ...pkg, executables } : pkg) })).toBeUndefined()
+  // #1994 §4.2.2: a malformed executable table isolates that package only; the rest of the snapshot is still read.
+  for (const executables of [{ dbtool: "../escape" }, { dbtool: "/bin/sh" }, { DBTOOL: "bin/win32-x64/dbtool.exe" }, ["bin"]]) {
+    const read = written({ ...snapshot, packages: snapshot.packages.map(pkg => pkg.packageId === native.manifest.id ? { ...pkg, executables } : pkg) })
+    expect(read).toBeDefined()
+    expect(read!.packages.find(pkg => pkg.packageId === native.manifest.id)).toBeUndefined()
+  }
 })
 
 test("a platform package stops before any download on a host without its build, and on an index that is not for its manifest", async () => {

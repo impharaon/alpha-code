@@ -312,16 +312,23 @@ export function PackageOAuthDialog(props: {
     attempt = controller
     setSignIn(undefined)
     setPhase({ kind: "waiting" })
+    let attempted = false
     try {
       const status = await props.authorize(props.serviceName, {
         signal: controller.signal,
-        onAttempt: (identity) => void extensionsIpc()?.trackOAuthAttempt({ ...key(), ...identity }).catch(() => false),
+        onAttempt: (identity) => {
+          attempted = true
+          void extensionsIpc()?.trackOAuthAttempt({ ...key(), ...identity }).catch(() => false)
+        },
         onSignIn: (entry) => { if (attempt === controller) setSignIn(entry) },
       })
       if (attempt !== controller) return
       attempt = undefined
       const failure = oauthFailureOf(status)
       if (failure?.code === "cancelled") return
+      // R1 #13:还没建出尝试就被拒(main 读不到尝试状态)—— 把码报给 main,投影同样显示「授权配置错误」。
+      if (failure && !attempted && (failure.code === "invalid_client" || failure.code === "unrecognized_client_id"))
+        void extensionsIpc()?.reportOAuthFailure({ ...key(), code: failure.code }).catch(() => false)
       if (failure) return void setPhase({ kind: "failed", failure })
       props.onAuthorized?.()
       props.onClose()
@@ -372,6 +379,14 @@ export function PackageOAuthDialog(props: {
       open={props.open}
       onOpenChange={(open) => { if (!open) void cancel() }}
       title={EXTENSION_STAGE_COPY.oauthTitle(props.label)}
+      footerStart={
+        // R1 #14:浏览器一直没回来(客户端配置坏了常见)—— 等待中也能直接重置授权配置再来一次。
+        <Show when={phase().kind === "waiting"}>
+          <UiButton variant="ghost" size="sm" loading={resetting()} data-stage-reset-auth="" onClick={() => void resetAndRetry()}>
+            {EXTENSION_STAGE_COPY.resetAuth}
+          </UiButton>
+        </Show>
+      }
       footer={
         <Switch>
           <Match when={phase().kind === "intro"}>

@@ -125,7 +125,17 @@ export async function authenticateMcp(
   const detail = await api.integration.get({ ...at(directory), integrationID: integration.id })
   const method = detail.data.methods.find((item) => item.type === "oauth") as { type: "oauth"; id: string } | undefined
   if (!method) throw new Error(`MCP ${name} has no OAuth method`)
-  const attempt = await api.integration.oauth.connect({ ...at(directory), integrationID: integration.id, methodID: method.id })
+  let attempt: Awaited<ReturnType<typeof api.integration.oauth.connect>>
+  try {
+    attempt = await api.integration.oauth.connect({ ...at(directory), integrationID: integration.id, methodID: method.id })
+  } catch (error) {
+    // #1994 R1 #13:尝试还没建出来就被服务方拒绝(例如动态注册客户端时 invalid_client):带登记码的失败照原样结束,
+    // 不压成一个笼统的连接失败。没有登记码的照旧抛出。
+    const message = error instanceof Error ? error.message : String(error)
+    const failure = parseFailureCode(message) ? connectorAuthFailureOf({ status: "failed", message }) : undefined
+    if (failure) return { status: "failed", error: failure.message, code: failure.code } as McpStatus
+    throw error
+  }
   const target = { ...at(directory), integrationID: integration.id, attemptID: attempt.data.attemptID }
   input.onAttempt?.({ integrationID: integration.id, attemptID: attempt.data.attemptID })
   const cancelled = new AbortController()

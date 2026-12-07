@@ -48,6 +48,7 @@ export const EXTERNAL_IMPORT_COPY = {
   empty: "没有在本机其他工具里找到可导入的扩展",
   loadFailed: "暂时读不到本机其他工具的扩展，请稍后再试。",
   importFailed: "导入没有完成，请重试。",
+  consentRequired: "所选项里有需要运行代码的插件，请在定制中心单独安装并确认。这次一项都没有导入。",
   cancel: "取消",
   submit: "导入所选",
   selected: (items: number, components: number) => `已选 ${items} 项 · ${components} 个组件`,

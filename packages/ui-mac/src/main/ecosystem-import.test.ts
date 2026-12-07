@@ -328,6 +328,10 @@ describe("#1994 external import drawer", () => {
     const changed = deps({ validate: async (id) => (id === "cand_b" ? "source_changed" : "ok") })
     expect(await importSelectedCandidates({ candidateIds: ["cand_a", "cand_b"], scope: { kind: "global" } }, changed.base)).toEqual({ ok: false, code: "source_changed" })
     expect(changed.calls.installs).toEqual([])
+    // R1 #7:任何一个要运行代码授权 ⇒ 整批在提交前拒掉,不先装前几个再报 io。
+    const consent = deps({ validate: async (id) => (id === "cand_c" ? "consent_required" : "ok") })
+    expect(await importSelectedCandidates({ candidateIds: ["cand_a", "cand_b", "cand_c"], scope: { kind: "global" } }, consent.base)).toEqual({ ok: false, code: "consent_required" })
+    expect(consent.calls).toEqual({ installs: [], converges: [] })
   })
   test("selected candidates commit once each and converge once for the whole batch; duplicates are dropped", async () => {
     const { base, calls } = deps()

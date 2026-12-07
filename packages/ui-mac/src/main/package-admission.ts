@@ -174,6 +174,34 @@ export async function readPackageAuthorizationV1(packageId: unknown, deps: Packa
   ] }
 }
 
+/**
+ * #1994 R1 #6:对话框按前置条件 id 交回的值 ⇒ 分成「密钥」与「插件选项」两路。选项(含必填的敏感选项,id 形如
+ * `<packageId>#option:<key>`)按包声明的类型写进 `options[key]`;不分开就会被当成未声明的密钥拒掉。
+ * 值与声明的类型对不上 ⇒ undefined(调用方报 invalid_input)。
+ */
+export function splitPackageCredentialValues(
+  values: Readonly<Record<string, string>>,
+  items: readonly import("../shared/package-admission").PackageAuthorizationItemV1[],
+): { secrets: Record<string, string>; options: Record<string, string | number | boolean> } | undefined {
+  const secrets: Record<string, string> = {}
+  const options: Record<string, string | number | boolean> = {}
+  for (const [id, value] of Object.entries(values)) {
+    const option = items.find(item => item.kind === "option" && item.prerequisiteId === id)
+    if (option?.kind !== "option") {
+      secrets[id] = value
+      continue
+    }
+    if (option.type === "string") options[option.key] = value
+    else if (option.type === "number") {
+      const number = Number(value.trim())
+      if (!value.trim() || !Number.isFinite(number)) return
+      options[option.key] = number
+    } else if (value === "true" || value === "false") options[option.key] = value === "true"
+    else return
+  }
+  return { secrets, options }
+}
+
 export async function savePackageSecretsV1(input: unknown, deps: PackageAdmissionDeps): Promise<PackageActionResultV1> {
   if (!record(input) || Object.keys(input).some(key => !["packageId", "projectDir", "secrets", "options", "mcpVersions"].includes(key)) || typeof input.packageId !== "string" || input.projectDir !== undefined && typeof input.projectDir !== "string") return { ok: false, reason: "Invalid package settings" }
   try {

@@ -27,6 +27,8 @@ export type PackageMcpOauthEngineV1 = {
    * (旧 DCR 客户端随之丢弃,下一次授权重新注册)。其他服务的凭据不动。
    */
   resetClient?(name: string, attemptID?: string): Promise<{ ok: true } | { ok: false; reason: string }>
+  /** #1994:「取消」只结束进行中的那一次授权尝试(`integration.oauth.cancel`);已存的凭据一行不动。 */
+  cancelAttempt?(name: string, attemptID: string): Promise<{ ok: true } | { ok: false; reason: string }>
   /**
    * `PUT /api/experimental/mcp/:server { config }`, then `GET /api/mcp` until this server is no
    * longer `pending`. Runtime state only, nothing durable (same meaning as v1's `POST /mcp`).
@@ -102,6 +104,17 @@ export function createPackageMcpOauthEngineV1(
         return { ok: false, reason: cause instanceof Error ? cause.message : String(cause) }
       }
     },
+    cancelAttempt: async (name, attemptID) => {
+      try {
+        const client = engineClient(await awaitServer(), fetchImpl)
+        const integrationID = (await client.mcp.list()).data.find((entry) => entry.name === name)?.integrationID
+        if (!integrationID) return { ok: false, reason: "engine lists no integration for the service" }
+        await client.integration.oauth.cancel({ integrationID, attemptID })
+        return { ok: true }
+      } catch (cause) {
+        return { ok: false, reason: cause instanceof Error ? cause.message : String(cause) }
+      }
+    },
     add: async (name, config) => {
       try {
         const client = engineClient(await awaitServer(), fetchImpl)
@@ -136,6 +149,8 @@ export type OAuthAttemptTracker = {
   failure(key: PackageScopeKey, componentId: string): ConnectorAuthFailure | undefined
   lastAttempt(key: PackageScopeKey, componentId: string): OAuthAttemptIdentity | undefined
   clear(key: PackageScopeKey, componentId: string): void
+  /** #1994 R1 #13:尝试建出来之前就被拒(只认客户端配置类的码);没有尝试身份可读,由授权框报上来。 */
+  record(key: PackageScopeKey, componentId: string, failure: ConnectorAuthFailure): void
 }
 
 const OAUTH_ATTEMPT_POLL_MS = 1_000
@@ -179,5 +194,27 @@ export function createOAuthAttemptTracker(
       attempts.delete(id)
       if (failures.delete(id)) onChange()
     },
+    record: (key, componentId, failure) => {
+      const id = slot(key, componentId)
+      attempts.delete(id)
+      failures.set(id, failure)
+      onChange()
+    },
   }
+}
+
+/**
+ * #1994「取消」(安装后的密钥 / 授权框、「切换账户」中途取消):只结束这个连接器进行中的授权尝试并清掉跟踪。
+ * 不删任何凭据 —— 删凭据只有显式的「重置授权配置」(`resetClient`)会做,取消「切换账户」不能把已登录的账户登出。
+ */
+export async function cancelOAuthPrerequisite(
+  engine: Pick<PackageMcpOauthEngineV1, "cancelAttempt">,
+  tracker: Pick<OAuthAttemptTracker, "lastAttempt" | "clear">,
+  key: PackageScopeKey,
+  componentId: string,
+): Promise<void> {
+  const attempt = tracker.lastAttempt(key, componentId)
+  if (!attempt) return
+  await engine.cancelAttempt?.(attempt.serviceName, attempt.attemptID).catch(() => undefined)
+  tracker.clear(key, componentId)
 }

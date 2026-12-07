@@ -170,16 +170,8 @@ export async function installCapturedPlugin(
   },
 ): Promise<InstallOutcomeV1> {
   const source = sourceOf(converted.capture, converted.publisher)
-  const { manifest, sameScope } = capturedPluginIdentity(userDataPath, converted, scope)
+  const { manifest, sameScope, hostCode, sourceKey, authorized } = capturedPluginAdmission(userDataPath, converted, scope)
   const packageId = manifest.id
-  const hostCode = manifest.risk.hostCode
-  const sourceKey = hostCode ? hostCodeSourceKey(manifest) : undefined
-  const authorized =
-    hostCode &&
-    !!sameScope?.grants.includes("host-code") &&
-    packagesStore().read(
-      (db) => db.prepare("SELECT source_key FROM packages WHERE pkg = ?").get(sameScope!.pkg)?.source_key,
-    ) === sourceKey
   if (hostCode && !authorized && consent?.sourceKey !== sourceKey)
     return { ok: false, code: "consent-required", detail: "请前往定制中心允许此插件运行代码" }
   if (!manifest.entries.length)
@@ -282,6 +274,33 @@ export async function installCapturedPlugin(
     installed,
     notRunning: diagnosticNotRunning(manifest.diagnostics),
     ...(sameScope && canonicalJson(sameScope.manifest) === canonicalJson(manifest) ? { alreadyInstalled: true } : {}),
+  }
+}
+
+/**
+ * 不经交互授权能不能装这个来源:含运行代码而本作用域没有对同一来源的现存授权 ⇒ 需要授权框。
+ * installCapturedPlugin 与 #1994 的批量导入预检共用这一份判定(R1 #7:预检不过就一个都不提交)。
+ */
+export function capturedPluginAdmission(
+  userDataPath: string,
+  converted: Parameters<typeof capturedPluginIdentity>[1],
+  scope: PackageScope,
+) {
+  const identity = capturedPluginIdentity(userDataPath, converted, scope)
+  const hostCode = identity.manifest.risk.hostCode
+  const sourceKey = hostCode ? hostCodeSourceKey(identity.manifest) : undefined
+  const authorized =
+    hostCode &&
+    !!identity.sameScope?.grants.includes("host-code") &&
+    packagesStore().read(
+      (db) => db.prepare("SELECT source_key FROM packages WHERE pkg = ?").get(identity.sameScope!.pkg)?.source_key,
+    ) === sourceKey
+  return {
+    ...identity,
+    hostCode,
+    sourceKey,
+    authorized,
+    verdict: hostCode && !authorized ? ("consent-required" as const) : !identity.manifest.entries.length ? ("nothing-runnable" as const) : ("ok" as const),
   }
 }
 

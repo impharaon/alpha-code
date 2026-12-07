@@ -58,11 +58,13 @@ import { createToolPolicyClient } from "./tool-policy-client"
 import type { HostCodeRuntimeView } from "../shared/host-code"
 import {
   aggregateReadiness,
+  decodeDiagnosticsReport,
   hostCodeReadiness,
   projectExtensionDisplay,
   type ConnectorAuthFailure,
   type ExtensionComponentKind,
   type ExtensionComponentStatus,
+  type ExtensionDiagnosticsReport,
   type ExtensionReadiness,
   type ExtensionStatusProjectionV1,
   type ExtensionStatusQuery,
@@ -546,8 +548,10 @@ export function createHubViewService(deps: HubViewDeps): HubViewService {
       if (!packageAppliesAt(graph, directory)) continue
       const nodes = [graph.root, ...graph.children].filter((node) => (node.kind as string) !== "bundle")
       if (query.id && query.id !== graph.packageId && !nodes.some((node) => node.componentId === query.id)) continue
-      if (query.kind && !nodes.some((node) => (node.kind === "plugin" ? "opencode-plugin" : node.kind) === query.kind)) continue
       const key: PackageScopeKey = { packageId: graph.packageId, scopeKey: graph.effect?.projectPathHash ?? "" }
+      // 包账本的图不含 opencode-plugin 节点:运行代码组件按 packageId + scopeKey 从 host-code 运行视图接回同一个包。
+      const runtime = nodes.some((node) => node.kind === "plugin") ? undefined : hostCode.find((item) => item.packageId === key.packageId && item.scopeKey === key.scopeKey)
+      if (query.kind && !nodes.some((node) => (node.kind === "plugin" ? "opencode-plugin" : node.kind) === query.kind) && !(runtime && query.kind === "opencode-plugin")) continue
       const enabled = packageNodeRecord(graph, graph.root, state.records)?.desiredState !== "disabled"
       const authorization = enabled ? await deps.packageAuthorization?.(graph.packageId).catch(() => undefined) : undefined
       let observed = true
@@ -555,7 +559,20 @@ export function createHubViewService(deps: HubViewDeps): HubViewService {
       for (const node of nodes) {
         const cacheKey = JSON.stringify([key.packageId, key.scopeKey, node.componentId, node.manifestDigest])
         const read = enabled ? await componentReadiness(graph, node, key, authorization, reads, hostCode, directory, project) : { readiness: NOT_APPLICABLE, observed: true }
-        const item = { ...read.readiness, componentId: node.componentId, kind: (node.kind === "plugin" ? "opencode-plugin" : node.kind) as ExtensionComponentStatus["kind"] }
+        const item: ExtensionComponentStatus = { ...read.readiness, componentId: node.componentId, kind: (node.kind === "plugin" ? "opencode-plugin" : node.kind) as ExtensionComponentStatus["kind"], ...(node.kind === "mcp" ? { name: node.name } : {}) }
+        if (read.observed) {
+          lastObserved.set(cacheKey, item)
+          components.push(item)
+        } else {
+          observed = false
+          components.push(lastObserved.get(cacheKey) ?? item)
+        }
+      }
+      if (runtime) {
+        const componentId = `${graph.packageId}#host-code`
+        const cacheKey = JSON.stringify([key.packageId, key.scopeKey, componentId, graph.envelopeDigest])
+        const read = enabled ? hostCodeReadiness(runtime, { kind: "not_required" }) : { readiness: NOT_APPLICABLE, observed: true }
+        const item: ExtensionComponentStatus = { ...read.readiness, componentId, kind: "opencode-plugin" }
         if (read.observed) {
           lastObserved.set(cacheKey, item)
           components.push(item)
@@ -578,6 +595,7 @@ export function createHubViewService(deps: HubViewDeps): HubViewService {
         observation: observed ? "current" : "unavailable",
         display: projectExtensionDisplay({ installed: true, enabled, readiness }),
         displayName: graph.displayName ?? graph.root.name,
+        surface: (graph.root.kind as string) === "bundle" ? "package" : "native",
       })
     }
     return out
@@ -733,6 +751,31 @@ export type CodePuppySidecarHost = {
 }
 
 /** agent 读的状态摘要:照抄投影,不重新判定(四处同源)。 */
+/**
+ * §4.1.3:诊断报告的唯一构造。投影按白名单重建(丢掉错误正文、账户名等自由文本),shell 只留程序名,
+ * 不留路径;任何一项不合白名单就整份失败,不交半份。
+ */
+export function buildDiagnosticsReport(input: {
+  version: string
+  channel: string
+  os: string
+  shell?: string
+  extensions: readonly ExtensionStatusProjectionV1[]
+  diagnostics: readonly HubDiagnosticEntry[]
+}): ExtensionDiagnosticsReport {
+  const shell = input.shell?.split("/").pop()
+  const report = decodeDiagnosticsReport({
+    version: input.version,
+    channel: input.channel,
+    os: input.os,
+    ...(shell ? { shell } : {}),
+    extensions: input.extensions,
+    diagnostics: input.diagnostics,
+  })
+  if (!report) throw new Error("diagnostics report could not be built")
+  return report
+}
+
 function statusItemOf(projection: ExtensionStatusProjectionV1): HubStatusItem {
   return {
     packageId: projection.packageId,
@@ -763,7 +806,8 @@ export function createCodePuppySidecarHost(deps: {
   /** #1994 AC-01:main 核实的安装主题(名字 + 来源),不依赖本 sidecar 先搜过;缺席(测试宿主)⇒ unavailable。 */
   installSubject?(ref: string): Promise<{ ok: true; subject: { name: string; source: PluginSourceIdV1 }; referenceDigest: string } | { ok: false; code: "unknown_entry" | "unavailable" }>
   /** #1994 AC-01:密钥遮盖失败的有界诊断环(只含闭集字段);缺席 ⇒ 空。 */
-  diagnostics?(): readonly HubDiagnosticEntry[]
+  /** §4.1.3:与 IPC `extensions-diagnostics` 同一份报告(main 的同一个构造)。 */
+  diagnostics?(directory?: string): Promise<ExtensionDiagnosticsReport>
   packageAuthorization(packageId: string): Promise<PackageAuthorizationResultV1>
   searchSources(query: string): Promise<SourceSearchResultV1>
   install(request: HubInstallRequest): Promise<InstallOutcomeV1>
@@ -871,7 +915,15 @@ export function createCodePuppySidecarHost(deps: {
         return true
       }
       if (inbound.type === "codepuppy.hub.diagnostics.request") {
-        reply(post, buildHubDiagnosticsReply(inbound.id, { entries: [...(deps.diagnostics?.() ?? [])] }))
+        const build = deps.diagnostics
+        if (!build) {
+          reply(post, buildHubDiagnosticsReply(inbound.id, { error: "unavailable" }))
+          return true
+        }
+        build(inbound.directory).then(
+          (report) => reply(post, buildHubDiagnosticsReply(inbound.id, { report })),
+          (error) => reply(post, buildHubDiagnosticsReply(inbound.id, { error: error instanceof Error ? error.message : String(error) })),
+        )
         return true
       }
       if (inbound.type === "codepuppy.hub.install-subject.request") {

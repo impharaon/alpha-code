@@ -1,4 +1,4 @@
-import type { DiscoverExternalCandidatesInput, ExtensionDiagnosticEntry, ExtensionScope, ExtensionStatusProjectionV1, ExtensionStatusQuery, ExternalCandidate, ImportSelectedCandidatesInput, ImportSelectedCandidatesResult, InstallReference, InstallResult, PackageActionResult, PackageScopeKey } from "../shared/extension-status-projection"
+import type { DiscoverExternalCandidatesInput, ExtensionDiagnosticsReport, ExtensionScope, ExtensionStatusProjectionV1, ExtensionStatusQuery, ExternalCandidate, ImportSelectedCandidatesInput, ImportSelectedCandidatesResult, InstallReference, InstallResult, PackageActionResult, PackageScopeKey } from "../shared/extension-status-projection"
 import type { FeedbackSubmission, FeedbackSubmissionResult } from "../main/feedback-ipc"
 import type { HostCodePreviewRequest, HostCodePreview, HostCodeResult, HostCodeRecoveryRequest, HostCodeRuntimeView } from "../shared/host-code"
 import type { ConnectorLaunchApi } from "../../../util/src/codepuppy-connector-launch"
@@ -1251,9 +1251,11 @@ export type ElectronAPI = {
     resetOAuthClient: (input: PackageScopeKey & { componentId?: string }) => Promise<PackageActionResult>
     /** D-1:renderer 只交尝试身份;main 自己读终态。 */
     trackOAuthAttempt: (input: PackageScopeKey & { componentId?: string; integrationID: string; attemptID: string }) => Promise<boolean>
+    /** 授权尝试建出来之前就被拒(客户端配置类的码);main 据此投影成授权配置错误。 */
+    reportOAuthFailure: (input: PackageScopeKey & { componentId?: string; code: "invalid_client" | "unrecognized_client_id" }) => Promise<boolean>
     discoverExternalCandidates: (input: DiscoverExternalCandidatesInput) => Promise<readonly ExternalCandidate[]>
     importSelectedCandidates: (input: ImportSelectedCandidatesInput) => Promise<ImportSelectedCandidatesResult>
-    diagnostics: () => Promise<readonly ExtensionDiagnosticEntry[]>
+    diagnostics: (query?: { directory?: string }) => Promise<ExtensionDiagnosticsReport>
   }
   // alpha account (balance / membership / usage) read from the alpha-platform (B) account-server
   // using the main-held JWT. The renderer gets only the resolved summary, never the token.

@@ -75,6 +75,9 @@ let projections: unknown[] | undefined
 let externalCandidates: { candidateId: string; source: "claude" | "codex"; name: string; componentCount: number; alreadyInstalled: boolean }[] | undefined
 const externalImports: unknown[] = []
 const externalDiscovers: unknown[] = []
+/** #1994 R1 #12:存密钥的调用与存完之后 main 的投影(undefined = 不变)。 */
+const credentialSaves: unknown[] = []
+let projectionsAfterSave: unknown[] | undefined
 let secretFailure: string | undefined
 let stateFailure: string | undefined
 let leaveApplying = false
@@ -142,6 +145,13 @@ Object.defineProperty(window, "api", {
       return {
         status: async () => projections ?? [],
         onStatusChanged: () => () => {},
+        saveCredentials: async (input: { packageId: string; scopeKey: string }) => {
+          credentialSaves.push(input)
+          if (projectionsAfterSave) projections = projectionsAfterSave
+          const status = (projections ?? []).find((item) => (item as { packageId: string }).packageId === input.packageId)
+          return { ok: true as const, status }
+        },
+        cancelPrerequisite: async () => ({ ok: false as const, code: "not_found" as const }),
         discoverExternalCandidates: async (input: { source: "claude" | "codex" }) => {
           externalDiscovers.push(input)
           return (externalCandidates ?? []).filter((item) => item.source === input.source)
@@ -376,6 +386,8 @@ function reset() {
   externalCandidates = undefined
   externalImports.splice(0)
   externalDiscovers.splice(0)
+  credentialSaves.splice(0)
+  projectionsAfterSave = undefined
   setSidebarCollapsed(true)
   authStateForCase = LOGGED_OUT
   secretFailure = undefined
@@ -1230,6 +1242,36 @@ test("#1994 package management shows the two stage rows from the projection and 
   await waitFor(() => expect(q("[data-stage-oauth]")).toBeInstanceOf(HTMLElement))
   expect(q("[data-stage-oauth]")?.getAttribute("data-stage-phase")).toBe("intro")
   expect(calls.installPackage).toEqual([])
+})
+
+// #1994 R1 #12:安装后带出来的那一串 —— 存完密钥再看投影,另一个组件还缺授权就接着打开授权框。
+test("#1994 after saving the install-time key the next missing OAuth step opens from the updated projection", async () => {
+  reset()
+  const entry = await realInstalledPackage(1)
+  packageAuthorizationItems = [
+    { kind: "secret", componentId: "mcp:keyed", prerequisiteId: "KEYED_TOKEN", serviceName: "keyed", label: "Keyed token", saved: false },
+    { kind: "mcp-oauth", componentId: "mcp:supabase", prerequisiteId: "mcp:supabase#oauth", serviceName: "supabase", label: "Supabase", authenticated: false, status: "needs_auth" },
+  ]
+  const needsKey = { auth: { kind: "needs_api_key", missingKeys: [{ id: "KEYED_TOKEN", label: "Keyed token" }] }, connection: { kind: "not_applicable" }, loaded: "loaded" }
+  const needsAuth = { auth: { kind: "needs_auth" }, connection: { kind: "not_applicable" }, loaded: "loaded" }
+  const ready = { auth: { kind: "not_required" }, connection: { kind: "connected", toolCount: 2 }, loaded: "loaded" }
+  const projection = (components: unknown[], readiness: unknown, display: unknown) => ({ v: 1, packageId: entry.id, scopeKey: "", revision: 1, observedAt: 0, installed: true, enabled: true, operation: { kind: "idle" }, readiness, components, observation: "current", display, displayName: "Supabase" })
+  projections = [projection([{ ...needsKey, componentId: "mcp:keyed", kind: "mcp" }, { ...needsAuth, componentId: "mcp:supabase", kind: "mcp" }], needsKey, { state: "needs_config", actions: ["configure", "get_api_key"] })]
+  projectionsAfterSave = [projection([{ ...ready, componentId: "mcp:keyed", kind: "mcp" }, { ...needsAuth, componentId: "mcp:supabase", kind: "mcp" }], needsAuth, { state: "needs_auth", actions: ["authorize"] })]
+  mount("skills")
+  await waitFor(() => expect(q(`[data-installed-package="${entry.id}"]`)).toBeInstanceOf(HTMLElement))
+  openPackageManagement(entry.id, "connectors", undefined, "prompt_api_key")
+  await waitFor(() => expect(q("[data-stage-api-key]")).toBeInstanceOf(HTMLElement))
+  expect(q("[data-stage-oauth]")).toBeNull()
+  const input = q<HTMLInputElement>("[data-stage-api-key] input")!
+  input.value = "tok-123"
+  input.dispatchEvent(new Event("input", { bubbles: true }))
+  await waitFor(() => expect(q<HTMLButtonElement>("[data-stage-save]")?.disabled).toBe(false))
+  q<HTMLButtonElement>("[data-stage-save]")!.click()
+  await waitFor(() => expect(credentialSaves).toHaveLength(1))
+  await waitFor(() => expect(q("[data-stage-oauth]")).toBeInstanceOf(HTMLElement))
+  expect(q("[data-stage-api-key]")).toBeNull()
+  expect(q("[data-stage-oauth]")?.getAttribute("data-stage-phase")).toBe("intro")
 })
 
 test("package management navigation survives a closed hub and a later reopen", async () => {

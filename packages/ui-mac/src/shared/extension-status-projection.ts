@@ -37,7 +37,8 @@ export type ExtensionDisplayState =
   | "not_installed" | "disabled" | "needs_config" | "needs_auth" | "authorized_disconnected"
   | "enabled" | "connecting" | "startup_isolated" | "error" | "unknown"
 
-export type ExtensionComponentStatus = ExtensionReadiness & { componentId: string; kind: ExtensionComponentKind }
+/** `name`:连接器组件在引擎里的服务名(展示附加字段;问题提醒据此认出「这个连接器归某个已装包管」)。 */
+export type ExtensionComponentStatus = ExtensionReadiness & { componentId: string; kind: ExtensionComponentKind; name?: string }
 
 export type ExtensionStatusProjectionV1 = PackageScopeKey & {
   v: 1
@@ -52,6 +53,8 @@ export type ExtensionStatusProjectionV1 = PackageScopeKey & {
   display: { state: ExtensionDisplayState; actions: readonly ExtensionDisplayAction[] }
   /** 展示附加字段(出参容错):用户认得的名字。 */
   displayName?: string
+  /** 展示附加字段:这个包在定制中心以什么出现 —— `package` = 包管理页;`native` = 单条原生行(连接器 / 技能…)。 */
+  surface?: "package" | "native"
 }
 
 // ── §4.3.2 定向收敛 ─────────────────────────────────────────────────────────────────────────────
@@ -92,6 +95,17 @@ export type ExtensionStatusQuery = { id?: string; kind?: ExtensionComponentKind;
 /** #1994 AC-01:密钥遮盖失败诊断(只含闭集字段;与 sidecar 消息的 HubDiagnosticEntry 同形)。 */
 export type ExtensionDiagnosticEntry = { at: number; event: "secret-mask.failed"; phase: string; errorCode: string; sourceKind: string; outcome: string; tool?: string }
 
+/** §4.1.3:`extensions.diagnostics()`(IPC)与 `codepuppy_diagnostics`(经 hubBridge)共用的同一份脱敏诊断。
+ *  只有白名单字段:没有路径、secretRefs、token、日志行、错误正文。 */
+export type ExtensionDiagnosticsReport = {
+  version: string
+  channel: string
+  os: string
+  shell?: string
+  extensions: ExtensionStatusProjectionV1[]
+  diagnostics: ExtensionDiagnosticEntry[]
+}
+
 // ── §4.2.1 外部候选 ────────────────────────────────────────────────────────────────────────────
 export type ExternalCandidateSource = "claude" | "codex"
 export type ExternalCandidate = { candidateId: string; source: ExternalCandidateSource; name: string; componentCount: number; alreadyInstalled: boolean }
@@ -99,7 +113,7 @@ export type DiscoverExternalCandidatesInput = { source: ExternalCandidateSource;
 export type ImportSelectedCandidatesInput = { candidateIds: readonly string[]; scope: ExtensionScope }
 export type ImportSelectedCandidatesResult =
   | { ok: true; packageIds: readonly string[]; revision: number }
-  | { ok: false; code: "invalid_candidate" | "source_changed" | "invalid_package" | "io" }
+  | { ok: false; code: "invalid_candidate" | "source_changed" | "invalid_package" | "consent_required" | "io" }
 
 // ── 纯函数:§4.3.1 的聚合顺序与 display ─────────────────────────────────────────────────────────
 
@@ -152,15 +166,118 @@ export function projectExtensionDisplay(input: { installed: boolean; enabled: bo
   return { state: "enabled", actions: readiness.auth.kind === "authenticated" ? ["reconnect", "reauthorize", "details"] : ["details"] }
 }
 
-/** §2.2-E:host-code 运行态 ⇒ 组件就绪。换代 / 等待中的 pending 不是本包的操作:loaded=unknown 且「没有新观测」,
- *  由调用方沿用上次已知稳态;只有熔断立即投影为 tripped(⇒ 启动异常(已隔离))。 */
+/** §2.2-E:host-code 运行态 ⇒ 组件就绪。熔断立即投影为 tripped(⇒ 启动异常(已隔离));准入被确定性拒绝
+ *  (管理规则 / 项目未允许 / 不兼容 / 未授权…)投影为 failed(⇒ error)。只有换代中的 pending(运行时还没起来)
+ *  不是本包的操作:loaded=unknown 且「没有新观测」,由调用方沿用上次已知稳态。 */
 export function hostCodeReadiness(
-  row: { state: "normal" | "disabled" | "quarantined" | "pending"; tripReason?: string } | undefined,
+  row: { state: "normal" | "disabled" | "quarantined" | "pending"; reason?: string; tripReason?: string } | undefined,
   auth: ExtensionAuth,
 ): { readiness: ExtensionReadiness; observed: boolean } {
   if (row?.state === "quarantined") return { readiness: { auth, connection: { kind: "tripped", error: row.tripReason ?? "quarantined" }, loaded: "tripped" }, observed: true }
   if (row?.state === "normal") return { readiness: { auth, connection: { kind: "not_applicable" }, loaded: "loaded" }, observed: true }
+  if (row?.state === "disabled") return { readiness: { auth, connection: { kind: "not_applicable" }, loaded: "not_applicable" }, observed: true }
+  if (row?.state === "pending" && row.reason && row.reason !== "runtime-unavailable")
+    return { readiness: { auth, connection: { kind: "not_applicable" }, loaded: "failed" }, observed: true }
   return { readiness: { auth, connection: { kind: "not_applicable" }, loaded: "unknown" }, observed: false }
+}
+
+// ── §4.1.3 诊断用的投影:按白名单重建,丢掉一切自由文本 ─────────────────────────────────────────
+
+const AUTH_KINDS = new Set(["not_required", "authenticated", "needs_auth", "auth_expired", "needs_api_key", "client_config_error"])
+const CONNECTION_KINDS = new Set(["not_applicable", "connecting", "connected", "disconnected", "tripped"])
+const LOADED = new Set<string>(["not_applicable", "unknown", "loaded", "failed", "tripped"])
+const OPERATION_KINDS = new Set<string>(["installing", "activating", "updating", "removing", "reconnecting"])
+const DISPLAY_STATES = new Set<string>(["not_installed", "disabled", "needs_config", "needs_auth", "authorized_disconnected", "enabled", "connecting", "startup_isolated", "error", "unknown"])
+const DISPLAY_ACTIONS = new Set<string>(["install", "configure", "get_api_key", "authorize", "reauthorize", "reconnect", "reset_auth", "copy_diagnostic", "retry", "details"])
+const COMPONENT_KINDS = new Set<string>(["skill", "agent", "command", "mcp", "cloud", "opencode-plugin"])
+const TOKEN = /^[a-z0-9_.:-]{1,64}$/i
+
+function diagnosticReadiness(raw: unknown): ExtensionReadiness | undefined {
+  if (!isRecord(raw) || !isRecord(raw.auth) || !isRecord(raw.connection) || typeof raw.loaded !== "string" || !LOADED.has(raw.loaded)) return
+  const authKind = raw.auth.kind
+  if (typeof authKind !== "string" || !AUTH_KINDS.has(authKind)) return
+  let auth: ExtensionAuth
+  if (authKind === "needs_api_key") {
+    const keys = raw.auth.missingKeys
+    if (!Array.isArray(keys) || !keys.every((key) => isRecord(key) && text(key.id, 256) && text(key.label, 256))) return
+    auth = { kind: "needs_api_key", missingKeys: keys.map((key) => ({ id: String(key.id), label: String(key.label) })) }
+  } else if (authKind === "client_config_error") {
+    // 码是闭集;原文不进诊断(core 写的固定短句之外的任何文本都可能带地址 / 令牌)。
+    if (typeof raw.auth.code !== "string" || !TOKEN.test(raw.auth.code)) return
+    auth = { kind: "client_config_error", code: raw.auth.code, message: "" }
+  } else auth = { kind: authKind } as ExtensionAuth
+  const connectionKind = raw.connection.kind
+  if (typeof connectionKind !== "string" || !CONNECTION_KINDS.has(connectionKind)) return
+  const connection: ExtensionConnection =
+    connectionKind === "connected"
+      ? { kind: "connected", toolCount: typeof raw.connection.toolCount === "number" && Number.isFinite(raw.connection.toolCount) ? raw.connection.toolCount : 0 }
+      : connectionKind === "disconnected"
+        ? { kind: "disconnected", canReconnect: true }
+        : connectionKind === "tripped"
+          ? { kind: "tripped", error: typeof raw.connection.error === "string" && TOKEN.test(raw.connection.error) ? raw.connection.error : "quarantined" }
+          : ({ kind: connectionKind } as ExtensionConnection)
+  return { auth, connection, loaded: raw.loaded as ExtensionLoaded }
+}
+
+/** 一条投影 ⇒ 诊断里那一条(main 产出与 ext 解析用同一个函数);形状不对 ⇒ undefined。 */
+export function diagnosticProjection(raw: unknown): ExtensionStatusProjectionV1 | undefined {
+  if (!isRecord(raw) || raw.v !== 1 || !text(raw.packageId, 256) || typeof raw.scopeKey !== "string" || raw.scopeKey.length > 256) return
+  if (typeof raw.revision !== "number" || typeof raw.observedAt !== "number" || typeof raw.installed !== "boolean" || typeof raw.enabled !== "boolean") return
+  if (raw.observation !== "current" && raw.observation !== "unavailable") return
+  const readiness = diagnosticReadiness(raw.readiness)
+  if (!readiness || !isRecord(raw.operation) || !isRecord(raw.display) || !Array.isArray(raw.components)) return
+  const operationKind = raw.operation.kind
+  const operation: PackageOperation =
+    operationKind === "idle"
+      ? { kind: "idle" }
+      : typeof operationKind === "string" && OPERATION_KINDS.has(operationKind) && text(raw.operation.operationId, 128) && typeof raw.operation.startedAt === "number"
+        ? { kind: operationKind as PackageOperationKind, operationId: raw.operation.operationId, startedAt: raw.operation.startedAt }
+        : { kind: "idle" }
+  const components: ExtensionComponentStatus[] = []
+  for (const component of raw.components) {
+    const value = diagnosticReadiness(component)
+    if (!value || !isRecord(component) || !text(component.componentId, 256) || typeof component.kind !== "string" || !COMPONENT_KINDS.has(component.kind)) return
+    components.push({ ...value, componentId: component.componentId, kind: component.kind as ExtensionComponentKind, ...(text(component.name, 256) ? { name: component.name } : {}) })
+  }
+  if (typeof raw.display.state !== "string" || !DISPLAY_STATES.has(raw.display.state) || !Array.isArray(raw.display.actions)) return
+  return {
+    v: 1,
+    packageId: raw.packageId,
+    scopeKey: raw.scopeKey,
+    revision: raw.revision,
+    observedAt: raw.observedAt,
+    installed: raw.installed,
+    enabled: raw.enabled,
+    operation,
+    readiness,
+    components,
+    observation: raw.observation,
+    display: { state: raw.display.state as ExtensionDisplayState, actions: raw.display.actions.filter((action): action is ExtensionDisplayAction => typeof action === "string" && DISPLAY_ACTIONS.has(action)) },
+    ...(text(raw.displayName, 256) ? { displayName: raw.displayName } : {}),
+    ...(raw.surface === "package" || raw.surface === "native" ? { surface: raw.surface } : {}),
+  }
+}
+
+const DIAGNOSTIC_FIELD = /^[a-z0-9_.-]{1,64}$/i
+/** 诊断报告的白名单解码(ext 侧读 sidecar 应答、main 侧产出都过它);任何一项形状不对 ⇒ 整份作废。 */
+export function decodeDiagnosticsReport(raw: unknown): ExtensionDiagnosticsReport | undefined {
+  if (!isRecord(raw) || !text(raw.version, 64) || !text(raw.channel, 32) || !text(raw.os, 128)) return
+  if (raw.shell !== undefined && (!text(raw.shell, 64) || raw.shell.includes("/"))) return
+  if (!Array.isArray(raw.extensions) || !Array.isArray(raw.diagnostics)) return
+  const extensions: ExtensionStatusProjectionV1[] = []
+  for (const item of raw.extensions) {
+    const projection = diagnosticProjection(item)
+    if (!projection) return
+    extensions.push(projection)
+  }
+  const diagnostics: ExtensionDiagnosticEntry[] = []
+  for (const entry of raw.diagnostics) {
+    if (!isRecord(entry) || typeof entry.at !== "number" || entry.event !== "secret-mask.failed") return
+    if (![entry.phase, entry.errorCode, entry.sourceKind, entry.outcome].every((value) => typeof value === "string" && DIAGNOSTIC_FIELD.test(value))) return
+    if (entry.tool !== undefined && !text(entry.tool, 256)) return
+    diagnostics.push({ at: entry.at, event: "secret-mask.failed", phase: String(entry.phase), errorCode: String(entry.errorCode), sourceKind: String(entry.sourceKind), outcome: String(entry.outcome), ...(typeof entry.tool === "string" ? { tool: entry.tool } : {}) })
+  }
+  return { version: raw.version, channel: raw.channel, os: raw.os, ...(typeof raw.shell === "string" ? { shell: raw.shell } : {}), extensions, diagnostics }
 }
 
 // ── renderer → main 入参严格解码 ────────────────────────────────────────────────────────────────

@@ -172,17 +172,22 @@ export function openRuntimePluginManagement(item: PackageScopeKey) {
 /** #1994 §2.2-E:运行代码插件行的状态只读 main 的唯一投影。运行视图只说「有哪些插件」与准入被拒的原因;
  *  换代中的 pending 不是这个包的操作 —— 没有本包操作在跑就不出现「正在…」。没有投影 = 不写状态,不猜。 */
 export type RuntimeRowState = "normal" | "disabled" | "isolated" | "blocked" | "applying" | "unknown"
-export function runtimePluginState(
-  item: Pick<HostCodeRuntimeView, "state" | "reason">,
-  status: ExtensionStatusProjectionV1 | undefined,
-): RuntimeRowState {
-  if (status && status.operation.kind !== "idle") return "applying"
-  if (status?.display.state === "startup_isolated") return "isolated"
-  if (status?.display.state === "disabled") return "disabled"
-  // 准入被拒(管理规则 / 项目未允许 / 不兼容)只有运行视图知道原因;投影沿用上次稳态,这里不能说「正常」。
-  if (item.reason && item.state === "pending") return "blocked"
+export function runtimePluginState(status: ExtensionStatusProjectionV1 | undefined): RuntimeRowState {
   if (!status) return "unknown"
-  return status.display.state === "enabled" || status.display.state === "unknown" ? "normal" : "blocked"
+  if (status.operation.kind !== "idle") return "applying"
+  switch (status.display.state) {
+    case "startup_isolated":
+      return "isolated"
+    case "disabled":
+      return "disabled"
+    case "enabled":
+      return "normal"
+    case "unknown":
+    case "connecting":
+      return "unknown"
+    default:
+      return "blocked"
+  }
 }
 const RUNTIME_STATE_LABEL: Record<RuntimeRowState, string | undefined> = {
   normal: "正常",
@@ -225,7 +230,7 @@ export function RuntimePluginRow(props: {
     [details, setDetails] = createSignal(false),
     [menu, setMenu] = createSignal(false)
   let row!: HTMLDivElement
-  const state = () => runtimePluginState(props.item, props.status)
+  const state = () => runtimePluginState(props.status)
   const steady = () => state() === "normal" || state() === "unknown" || state() === "applying"
   createEffect(() => {
     if (locate() !== JSON.stringify([props.item.packageId, props.item.scopeKey])) return
@@ -285,6 +290,7 @@ export function RuntimePluginRow(props: {
               </span>
             )}
           </Show>
+          {/* 原因只作细节:状态词已由投影定为「未能启用」时才说为什么。 */}
           <Show when={state() === "blocked" && props.item.reason}>
             {(reason) => <p class="runtime-plugin-reason">{hostCodeErrorText(reason())}</p>}
           </Show>

@@ -321,6 +321,34 @@ describe("MCP OAuth", () => {
     const message = error instanceof Error ? error.message : ""
     expect(parseFailureCode(message)?.code).toBe("invalid_client")
     expect(message).not.toContain("the-code")
+    expect(message).not.toContain("bad_client_secret")
+  })
+
+  // #1994 R1 #5:provider 把 token / 回调地址写进 error_description 时,尝试的失败原文一个字也不带;回调页照样给用户看原文。
+  test("a provider echoing a token or callback URL in error_description never leaks it into the attempt failure", async () => {
+    const leak = "token=sk_live_SECRET123 see https://cb.example/callback?code=the-code&state=s"
+    for (const error of ["invalid_request", "server_error"]) {
+      const server = Bun.serve({ port: 0, fetch: () => new Response(null, { status: 404 }) })
+      const result = await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const { authorization, url: authorizationUrl } = yield* start(server, { client_id: "client" })
+            const redirect = new URL(authorizationUrl.searchParams.get("redirect_uri") ?? "")
+            redirect.searchParams.set("error", error)
+            redirect.searchParams.set("error_description", leak)
+            redirect.searchParams.set("state", authorizationUrl.searchParams.get("state") ?? "")
+            const response = yield* Effect.promise(() => fetch(redirect))
+            const page = yield* Effect.promise(() => response.text())
+            return { page, exit: yield* Effect.exit(authorization.callback) }
+          }),
+        ),
+      ).finally(() => server.stop(true))
+      const failure = Exit.isFailure(result.exit) ? Cause.squash(result.exit.cause) : undefined
+      const message = failure instanceof Error ? failure.message : ""
+      expect(message).not.toBe("")
+      for (const secret of ["sk_live_SECRET123", "the-code", "https://", "cb.example"]) expect(message).not.toContain(secret)
+      expect(result.page).toContain("Authorization failed")
+    }
   })
 
   test("refreshes tokens loaded from a persisted credential", async () => {

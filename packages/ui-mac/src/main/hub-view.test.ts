@@ -17,9 +17,11 @@ import { installedPackages, projectScopeIdentity } from "./packages-store/querie
 import { installPackage, packageAfterCommit, packageScope } from "./packages-store/packages"
 
 import type { CatalogPackageViewV1 } from "../shared/catalog-package-view"
+import type { HostCodeRuntimeView } from "../shared/host-code"
 import type { CloudBehaviorV1 } from "@codepuppy/kernel"
 import {
   CLOUD_DISPATCH_TOOL,
+  buildDiagnosticsReport,
   createCodePuppySidecarHost,
   createHubRequestStages,
   createActivePackageOperations,
@@ -128,7 +130,7 @@ function engineFetch(engine: Engine, seen: string[]): typeof fetch {
 
 async function world(
   name: string,
-  extra: { packages?: CatalogPackageViewV1[]; projectMcpState?: HubViewDeps["projectMcpState"] } = {},
+  extra: { packages?: CatalogPackageViewV1[]; projectMcpState?: HubViewDeps["projectMcpState"]; hostCodeView?: HubViewDeps["hostCodeView"] } = {},
 ) {
   userData = join(tmp, name, "user-data")
   ledger = packageStoreFixture(userData)
@@ -180,6 +182,7 @@ async function world(
     fetch: engineFetch(engine, seen),
     cloudAccess: () => engine.cloudAccess,
     timeoutMs: 2_000,
+    ...(extra.hostCodeView ? { hostCodeView: extra.hostCodeView } : {}),
   }
   return { globalRoot, projectDir, workspace, engine, seen, coordinator, operations, service: createHubViewService(deps) }
 }
@@ -278,6 +281,31 @@ describe("hub-view 三档状态(§2.5)", () => {
     const cold = (await down.status()).find((p) => p.packageId === files)!
     expect(cold).toMatchObject({ observation: "unavailable", operation: { kind: "idle" }, display: { state: "connecting" } })
     expect((await w.service.status({ kind: "agent", directory: w.projectDir })).every((p) => p.components.some((c) => c.kind === "agent"))).toBe(true)
+  })
+
+  // #1994 R1 #2:包账本的图不含 opencode-plugin 节点;运行代码组件按 packageId + scopeKey 从 host-code 运行视图接回同一个包。
+  test("#1994 host-code:熔断 ⇒ startup_isolated;确定性拒绝 ⇒ error;换代 pending ⇒ 沿用上次稳态并标 unavailable", async () => {
+    let runtime: HostCodeRuntimeView | undefined
+    const w = await world("host-code", { hostCodeView: () => (runtime ? [runtime] : []) })
+    const files = installedPackages().find((pkg) => pkg.entries.some((item) => item.hostName === "files"))!.manifest.id
+    const of = async () => (await w.service.status({ directory: w.projectDir })).find((p) => p.packageId === files)!
+    expect((await of()).components.some((c) => c.kind === "opencode-plugin")).toBe(false)
+    // R1 #9:连接器组件带上它的服务名,问题提醒据此认出归属(不另读已装列表)。
+    expect((await of()).components.find((c) => c.kind === "mcp")?.name).toBe("files")
+    expect(["package", "native"]).toContain((await of()).surface!)
+    const base = { packageId: files, scopeKey: "", name: "files", sourceLabel: "x", revisionLabel: "1" }
+    runtime = { ...base, state: "normal" }
+    expect(await of()).toMatchObject({ observation: "current", display: { state: "enabled" } })
+    expect((await of()).components.find((c) => c.kind === "opencode-plugin")).toMatchObject({ componentId: `${files}#host-code`, loaded: "loaded" })
+    runtime = { ...base, state: "pending", reason: "runtime-unavailable" }
+    expect(await of()).toMatchObject({ observation: "unavailable", operation: { kind: "idle" }, display: { state: "enabled" } })
+    runtime = { ...base, state: "quarantined", reason: "quarantined", tripReason: "load-failed" }
+    expect(await of()).toMatchObject({ observation: "current", display: { state: "startup_isolated", actions: ["details", "retry"] } })
+    runtime = { ...base, state: "pending", reason: "policy-denied" }
+    expect(await of()).toMatchObject({ observation: "current", display: { state: "error" } })
+    expect((await w.service.status({ kind: "opencode-plugin", directory: w.projectDir })).map((p) => p.packageId)).toEqual([files])
+    runtime = { ...base, scopeKey: "other-project", state: "quarantined", tripReason: "load-failed" }
+    expect((await of()).components.some((c) => c.kind === "opencode-plugin")).toBe(false)
   })
 
   test("#1658 AC3: 云连接、工具清单、权限策略分别给出原因码;状态最高 installed,不取在途重载的原因", async () => {
@@ -585,22 +613,43 @@ describe("#1994 AC-01:agent 的状态 / 诊断 / 安装主题经同一投影", (
     bare.receive({ type: "codepuppy.hub.install-subject.request", id: 1, ref: "package:x" }, post)
     expect(posted.pop()).toEqual({ type: "codepuppy.hub.install-subject.reply", id: 1, ok: false, code: "unavailable" })
     bare.receive({ type: "codepuppy.hub.diagnostics.request", id: 2 }, post)
-    expect(posted.pop()).toEqual({ type: "codepuppy.hub.diagnostics.reply", id: 2, entries: [] })
+    expect(posted.pop()).toEqual({ type: "codepuppy.hub.diagnostics.reply", id: 2, error: "unavailable" })
     const host = createCodePuppySidecarHost({ ...deps,
       installSubject: async (ref) => (ref === "package:x" ? { ok: true as const, subject: { name: "X", source: "catalog" as const }, referenceDigest: "sha256:" + "b".repeat(64) } : { ok: false as const, code: "unknown_entry" as const }),
-      diagnostics: () => [{ at: 1, event: "secret-mask.failed" as const, phase: "read", errorCode: "EIO", sourceKind: "shell-capture", outcome: "call-hidden" }],
+      diagnostics: async (directory?: string) =>
+        buildDiagnosticsReport({ version: "0.3.3", channel: "prod", os: "darwin", extensions: await w.service.status({ directory }), diagnostics: [{ at: 1, event: "secret-mask.failed" as const, phase: "read", errorCode: "EIO", sourceKind: "shell-capture", outcome: "call-hidden" }] }),
     })
     host.receive({ type: "codepuppy.hub.install-subject.request", id: 3, ref: "package:x" }, post)
     await new Promise((resolve) => setTimeout(resolve, 20))
     expect(posted.pop()).toMatchObject({ id: 3, ok: true, subject: { name: "X", source: "catalog" } })
-    host.receive({ type: "codepuppy.hub.diagnostics.request", id: 4 }, post)
-    expect(posted.pop()).toMatchObject({ id: 4, entries: [{ errorCode: "EIO" }] })
+    host.receive({ type: "codepuppy.hub.diagnostics.request", id: 4, directory: w.projectDir }, post)
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    const diagnostics = posted.pop()
+    if (!diagnostics || diagnostics.type !== "codepuppy.hub.diagnostics.reply" || !("report" in diagnostics)) throw new Error(`expected diagnostics report, got ${JSON.stringify(diagnostics)}`)
+    expect(diagnostics.report).toMatchObject({ version: "0.3.3", channel: "prod", os: "darwin", diagnostics: [{ errorCode: "EIO" }] })
+    expect(diagnostics.report.extensions.length).toBeGreaterThan(0)
     host.receive({ type: "codepuppy.hub.status.request", id: 5, directory: w.projectDir }, post)
     await new Promise((resolve) => setTimeout(resolve, 200))
     const reply = posted.pop()
     if (!reply || reply.type !== "codepuppy.hub.status.reply" || !("items" in reply)) throw new Error(`expected status reply, got ${JSON.stringify(reply)}`)
     expect(reply.items.every((item) => typeof item.state === "string" && item.operation === "idle")).toBe(true)
   })
+})
+
+// #1994 R1 #10:诊断报告按白名单重建 —— 错误正文、账户名、shell 路径都不进报告;不合白名单整份失败。
+test("#1994 diagnostics report keeps only allowlisted fields", () => {
+  const projection = {
+    v: 1 as const, packageId: "package:files", scopeKey: "", revision: 1, observedAt: 0, installed: true, enabled: true, operation: { kind: "idle" as const },
+    readiness: { auth: { kind: "authenticated" as const, accountLabel: "me@example.com" }, connection: { kind: "disconnected" as const, error: "spawn /Users/me/bin/server ENOENT token=sk_live_SECRET", canReconnect: true as const }, loaded: "loaded" as const },
+    components: [{ auth: { kind: "client_config_error" as const, code: "invalid_client", message: "https://idp.example/cb?code=leak" }, connection: { kind: "disconnected" as const, error: "/Users/me/x", canReconnect: true as const }, loaded: "loaded" as const, componentId: "c1", kind: "mcp" as const, name: "files" }],
+    observation: "current" as const, display: { state: "authorized_disconnected" as const, actions: ["reconnect" as const, "reauthorize" as const] }, displayName: "Files",
+  }
+  const report = buildDiagnosticsReport({ version: "0.3.3", channel: "prod", os: "darwin 25.3.0 arm64", shell: "/bin/zsh", extensions: [projection], diagnostics: [] })
+  const text = JSON.stringify(report)
+  for (const leak of ["/Users/me", "sk_live_SECRET", "me@example.com", "code=leak", "/bin/zsh"]) expect(text).not.toContain(leak)
+  expect(report).toMatchObject({ version: "0.3.3", channel: "prod", os: "darwin 25.3.0 arm64", shell: "zsh", diagnostics: [] })
+  expect(report.extensions[0]).toMatchObject({ packageId: "package:files", readiness: { auth: { kind: "authenticated" }, connection: { kind: "disconnected", canReconnect: true } }, components: [{ name: "files", auth: { kind: "client_config_error", code: "invalid_client" } }] })
+  expect(() => buildDiagnosticsReport({ version: "0.3.3", channel: "prod", os: "darwin", extensions: [], diagnostics: [{ at: 1, event: "secret-mask.failed", phase: "read /Users/me", errorCode: "EIO", sourceKind: "x", outcome: "y" }] })).toThrow()
 })
 
 describe("I6:main 侧 alpha.* 分发只做只读查询与重载记录", () => {

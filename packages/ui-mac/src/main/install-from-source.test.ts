@@ -294,10 +294,18 @@ test("runtime-only installation requires consent without writing the ledger", ()
   const selected = (await h.sources.searchSources("skills")).candidates.find((row) => row.source === "opencode-npm" && row.name === "opencode-skills-hub")
   expect(selected).toBeDefined()
   const id = selected!.id
+  // #1994 R1 #7:批量导入的预检与安装同一份准入判定 —— 不用装就知道要授权框。
+  const { capturedPluginAdmission } = await import("./install-from-source")
+  const converted = await h.sources.convertCandidate(id)
+  if (!converted.ok) throw Error(converted.code)
+  expect(capturedPluginAdmission(h.temporary, converted, "global").verdict).toBe("consent-required")
   const outcome = await h.install(h.request(id))
   expect(outcome).toMatchObject({ ok: false, code: "consent-required" })
   expect(existsSync(join(h.root, "installs.json"))).toBe(false)
   expect(h.activation).toEqual([])
+  const skills = await h.sources.convertCandidate(await h.candidate("context7"))
+  if (!skills.ok) throw Error(skills.code)
+  expect(capturedPluginAdmission(h.temporary, skills, "global").verdict).toBe("ok")
 }))
 
 // I-15(alpha-code#1726 审查):取得的来源字节不陪应用跑到退出 —— 一次安装结束(成功或失败)就放掉;

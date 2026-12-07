@@ -1013,6 +1013,8 @@ const main = Effect.gen(function* () {
     // #1897(ADR-055):原生云工具交给 main 执行;就绪态只看凭据与续期态。
     { call: (request, connection) => cloudNativeTools.call(request, connection), cancel: (id, connection) => cloudNativeTools.cancel(id, connection), access: cloudNativeAccess, admissionSettled: cloudRunAdmissionSettled },
     () => void refreshConfiguredEgressDestinations(app.getPath("userData")),
+    isAppRenderer,
+    { version: app.getVersion(), channel: CHANNEL },
   )
   // #1897:云能力就绪态变化推给两台引擎;云任务回流推给两台,发起会话所在的那台受理(另一台答 elsewhere)。
   onCloudAccessChanged(() => {

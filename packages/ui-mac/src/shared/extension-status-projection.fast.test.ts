@@ -46,6 +46,15 @@ describe("#1994 §2.2-E host-code readiness", () => {
     expect(display(pending.readiness).state).toBe("unknown")
     expect(display(hostCodeReadiness({ state: "quarantined", tripReason: "startup-stall" }, { kind: "not_required" }).readiness).state).toBe("startup_isolated")
     expect(display(hostCodeReadiness({ state: "normal" }, { kind: "not_required" }).readiness).state).toBe("enabled")
+    expect(hostCodeReadiness({ state: "pending", reason: "runtime-unavailable" }, { kind: "not_required" }).observed).toBe(false)
+  })
+
+  test("a deterministic admission refusal is an error, not a steady state", () => {
+    for (const reason of ["policy-denied", "project-untrusted", "abi-incompatible", "consent-required"]) {
+      const refused = hostCodeReadiness({ state: "pending", reason }, { kind: "not_required" })
+      expect(refused.observed).toBe(true)
+      expect(display(refused.readiness).state).toBe("error")
+    }
   })
 })
 

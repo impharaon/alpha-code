@@ -285,8 +285,8 @@ export async function discoverExternalCandidates(drafts: readonly ExternalSource
 export type ImportSelectedDeps = {
   /** 这个编号是不是本进程的导入抽屉发出去的(不是就不认,不猜)。 */
   known(candidateId: string): boolean
-  /** 提交前再核一次:来源没变、仍能转换成合法的包。 */
-  validate(candidateId: string): Promise<"ok" | "source_changed" | "invalid_package">
+  /** 提交前再核一次:来源没变、仍能转换成合法的包,且不需要交互授权(含运行代码的插件要单独确认,不进批量)。 */
+  validate(candidateId: string, scope: ExtensionScope): Promise<"ok" | "source_changed" | "invalid_package" | "consent_required">
   install(candidateId: string, scope: ExtensionScope): Promise<{ ok: true; packageId: string } | { ok: false; code: "source_changed" | "invalid_package" | "io" }>
   /** 整批一次的定向收敛(只含本批提交的包)。 */
   converge(packageIds: readonly string[]): Promise<void>
@@ -298,7 +298,7 @@ export async function importSelectedCandidates(input: ImportSelectedCandidatesIn
   if (ids.length === 0) return { ok: true, packageIds: [], revision: deps.revision() }
   if (ids.some((id) => !deps.known(id))) return { ok: false, code: "invalid_candidate" }
   for (const id of ids) {
-    const verdict = await deps.validate(id).catch(() => "invalid_package" as const)
+    const verdict = await deps.validate(id, input.scope).catch(() => "invalid_package" as const)
     if (verdict !== "ok") return { ok: false, code: verdict }
   }
   const packageIds: string[] = []

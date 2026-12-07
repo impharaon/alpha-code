@@ -10,6 +10,7 @@ import {
   type CloudRunReady,
 } from "../../ui-mac/src/shared/cloud-native-bridge"
 import { createNetworkEgress } from "./network-egress"
+import type { ExtensionDiagnosticsReport } from "../../ui-mac/src/shared/extension-status-projection"
 import { parseNetworkOutbound } from "../../ui-mac/src/shared/network-egress-wire"
 import type { PackageAuthorizationResultV1 } from "../../ui-mac/src/shared/package-admission"
 import type { PluginSourceIdV1, SourceSearchResultV1 } from "../../ui-mac/src/main/plugin-sources"
@@ -65,7 +66,6 @@ import {
   parseHubDiagnosticsReply,
   parseHubInstallSubjectReply,
   type HubStatusItem,
-  type HubDiagnosticEntry,
   parseReloadRequest,
   type HubRequestRecord,
   type HubView,
@@ -129,8 +129,8 @@ export type HubBridge = {
   resolveInstallSubject(id: string): Promise<{ subject: HubInstallSubject; referenceDigest: string } | undefined>
   /** #1994 §4.3.1:main 唯一投影的摘要(四处同源之一)。 */
   status(input: { directory: string; packageId?: string; kind?: string }): Promise<{ ok: true; items: HubStatusItem[] } | BridgeFailure>
-  /** #1994:最近的密钥遮盖失败诊断(只含闭集字段)。 */
-  diagnostics(): Promise<{ ok: true; entries: HubDiagnosticEntry[] } | BridgeFailure>
+  /** #1994 §4.1.3:与 IPC `extensions.diagnostics()` 同一份脱敏诊断报告(版本 / 渠道 / 系统 / 扩展投影 / 遮盖失败记录)。 */
+  diagnostics(directory?: string): Promise<{ ok: true; report: ExtensionDiagnosticsReport } | BridgeFailure>
   locationReady(directory: string): void
   /**
    * D6(§4.6,R-m):把本代发现的原生文件来源交给 main,拿回绑定状态。取不到(无 parentPort / 超时 / main 答失败 / 应答畸形)⇒
@@ -488,13 +488,13 @@ export function createHubBridge(
           return "items" in reply ? { ok: true as const, items: reply.items } : { ok: false as const, reason: "error" as const, detail: "the app could not read extension status" }
         },
       ),
-    diagnostics: () =>
+    diagnostics: (directory) =>
       ask(
-        (id) => ({ type: "codepuppy.hub.diagnostics.request" as const, id }),
+        (id) => ({ type: "codepuppy.hub.diagnostics.request" as const, id, ...(directory ? { directory } : {}) }),
         (message) => {
           const reply = parseHubDiagnosticsReply(message)
           if (!reply) return
-          return "entries" in reply ? { ok: true as const, entries: reply.entries } : { ok: false as const, reason: "error" as const, detail: "the app could not read diagnostics" }
+          return "report" in reply ? { ok: true as const, report: reply.report } : { ok: false as const, reason: "error" as const, detail: "the app could not read diagnostics" }
         },
       ),
     async syncNativeSources(input) {

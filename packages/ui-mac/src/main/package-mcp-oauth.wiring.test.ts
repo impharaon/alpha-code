@@ -7,7 +7,7 @@ import { packageStoreFixture } from "../../test-component/package-store-fixture"
 import { installDesktopPackageV1, readPackageAuthorizationV1, type PackageAdmissionDeps } from "./package-admission"
 import { installedPackages } from "./packages-store/queries"
 import { PACKAGE_MCP_OAUTH_REASON_CODES_V1, PACKAGE_MCP_OAUTH_RETRYABLE_REASONS_V1 } from "../shared/package-mcp-oauth"
-import { createOAuthAttemptTracker, createPackageMcpOauthEngineV1 } from "./package-mcp-oauth"
+import { cancelOAuthPrerequisite, createOAuthAttemptTracker, createPackageMcpOauthEngineV1 } from "./package-mcp-oauth"
 
 test("OAuth status vocabulary keeps retryable and terminal states distinct", () => {
   expect(PACKAGE_MCP_OAUTH_REASON_CODES_V1.filter(code => !PACKAGE_MCP_OAUTH_RETRYABLE_REASONS_V1.includes(code) && code !== "mcp-oauth-ready")).toEqual(["mcp-oauth-profile-invalid"])
@@ -87,4 +87,21 @@ test("#1994 main follows a tracked attempt to its terminal state; client rejecti
   expect(changes).toBeGreaterThanOrEqual(2)
   tracker.clear(key, "mcp")
   expect(tracker.lastAttempt(key, "mcp")).toBeUndefined()
+})
+
+// #1994 R1 #1:取消「切换账户」(或安装后的授权框)只结束进行中的尝试 —— 已登录的账户凭据必须还在。
+test("#1994 cancelling a prerequisite ends only the in-flight attempt and keeps the stored OAuth credential", async () => {
+  const { calls, engine } = fakeEngine([{ type: "credential", id: "cred_oauth", method: "oauth" }], { att_switch: { status: "pending" } })
+  const tracker = createOAuthAttemptTracker(engine, () => {}, () => new Promise(() => {}))
+  const key = { packageId: "package:github", scopeKey: "" }
+  tracker.track({ ...key, componentId: "mcp", serviceName: "github", integrationID: "int_github", attemptID: "att_switch" })
+  await cancelOAuthPrerequisite(engine, tracker, key, "mcp")
+  const mutations = calls.filter((call) => !call.startsWith("GET"))
+  expect(mutations).toEqual(["DELETE /api/integration/int_github/connect/oauth/att_switch"])
+  expect(mutations.some((call) => call.startsWith("DELETE /api/credential/"))).toBe(false)
+  expect(tracker.lastAttempt(key, "mcp")).toBeUndefined()
+  // 没有进行中的尝试:什么都不发。
+  calls.length = 0
+  await cancelOAuthPrerequisite(engine, tracker, key, "mcp")
+  expect(calls.filter((call) => !call.startsWith("GET"))).toEqual([])
 })

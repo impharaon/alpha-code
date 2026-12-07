@@ -34,3 +34,23 @@ test.each([
   // 终态即结束:只读了一次尝试状态,不再去读连接器,也不发取消。
   expect(calls).toEqual(["status"])
 })
+
+// #1994 R1 #13:动态注册客户端被拒发生在尝试建出来之前(connect 直接失败);登记码照样带到结果里,不变成 transport。
+test.each([
+  ["[codepuppy:invalid_client] The provider rejected this connector's OAuth client", "invalid_client"],
+  ["[codepuppy:unrecognized_client_id] The provider does not recognize this connector's client ID", "unrecognized_client_id"],
+] as const)("a coded connect failure %s ends with its exact code and no attempt", async (message, code) => {
+  const { api, calls } = engine({ status: "pending" })
+  ;(api.integration.oauth as { connect: () => Promise<never> }).connect = async () => { throw Object.assign(new Error(message), { _tag: "InvalidRequestError" }) }
+  const attempts: unknown[] = []
+  const result = await authenticateMcp(api, { name: "github", openLink: () => {}, track: () => () => {}, onAttempt: (attempt) => attempts.push(attempt) })
+  expect(result).toMatchObject({ status: "failed", code })
+  expect(attempts).toEqual([])
+  expect(calls).toEqual([])
+})
+
+test("an uncoded connect failure still throws", async () => {
+  const { api } = engine({ status: "pending" })
+  ;(api.integration.oauth as { connect: () => Promise<never> }).connect = async () => { throw new Error("Transport: ECONNREFUSED") }
+  await expect(authenticateMcp(api, { name: "github", openLink: () => {}, track: () => () => {} })).rejects.toThrow("ECONNREFUSED")
+})

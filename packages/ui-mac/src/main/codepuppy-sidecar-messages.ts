@@ -11,6 +11,7 @@ import {
   type CloudRunReady,
 } from "../shared/cloud-native-bridge"
 import type { NetworkOutbound } from "../shared/network-egress-wire"
+import { decodeDiagnosticsReport, type ExtensionDiagnosticsReport } from "../shared/extension-status-projection"
 import type { PackageAuthorizationResultV1 } from "../shared/package-admission"
 import { isInstallOutcomeV1, type InstallOutcomeV1, type CreatedPluginDraftV1 } from "../shared/plugin-install"
 import type { SourceSearchResultV1, CandidateV1, SourceStatusV1, PluginSourceIdV1 } from "./plugin-sources"
@@ -154,9 +155,9 @@ export type HubStatusReplyMessage =
   | { type: "codepuppy.hub.status.reply"; id: number; error: string }
 /** 只登记闭集字段;原文、路径、令牌一概不进(secret-diagnostics.ts 的 SecretMaskDiagnostic 同形)。 */
 export type HubDiagnosticEntry = { at: number; event: "secret-mask.failed"; phase: string; errorCode: string; sourceKind: string; outcome: string; tool?: string }
-export type HubDiagnosticsRequestMessage = { type: "codepuppy.hub.diagnostics.request"; id: number }
+export type HubDiagnosticsRequestMessage = { type: "codepuppy.hub.diagnostics.request"; id: number; directory?: string }
 export type HubDiagnosticsReplyMessage =
-  | { type: "codepuppy.hub.diagnostics.reply"; id: number; entries: HubDiagnosticEntry[] }
+  | { type: "codepuppy.hub.diagnostics.reply"; id: number; report: ExtensionDiagnosticsReport }
   | { type: "codepuppy.hub.diagnostics.reply"; id: number; error: string }
 export type HubInstallSubjectRequestMessage = { type: "codepuppy.hub.install-subject.request"; id: number; ref: string }
 export type HubInstallSubjectReplyMessage =
@@ -497,8 +498,8 @@ export function parseCodePuppySidecarInbound(value: unknown): CodePuppySidecarIn
     return buildHubStatusRequest({ id: value.id, directory: value.directory, ...(typeof value.packageId === "string" ? { packageId: value.packageId } : {}), ...(typeof value.kind === "string" ? { kind: value.kind } : {}) })
   }
   if (value.type === "codepuppy.hub.diagnostics.request") {
-    if (!isId(value.id) || !onlyKeys(value, ["type", "id"])) return
-    return { type: "codepuppy.hub.diagnostics.request", id: value.id }
+    if (!isId(value.id) || !onlyKeys(value, ["type", "id", "directory"]) || (value.directory !== undefined && !isText(value.directory))) return
+    return { type: "codepuppy.hub.diagnostics.request", id: value.id, ...(typeof value.directory === "string" ? { directory: value.directory } : {}) }
   }
   if (value.type === "codepuppy.hub.install-subject.request") {
     if (!isId(value.id) || !isText(value.ref, 512) || !onlyKeys(value, ["type", "id", "ref"])) return
@@ -616,8 +617,8 @@ export function buildHubStatusRequest(input: { id: number; directory: string; pa
 export function buildHubStatusReply(id: number, result: { items: HubStatusItem[] } | { error: string }): HubStatusReplyMessage {
   return "items" in result ? { type: "codepuppy.hub.status.reply", id, items: result.items } : { type: "codepuppy.hub.status.reply", id, error: result.error }
 }
-export function buildHubDiagnosticsReply(id: number, result: { entries: HubDiagnosticEntry[] } | { error: string }): HubDiagnosticsReplyMessage {
-  return "entries" in result ? { type: "codepuppy.hub.diagnostics.reply", id, entries: result.entries } : { type: "codepuppy.hub.diagnostics.reply", id, error: result.error }
+export function buildHubDiagnosticsReply(id: number, result: { report: ExtensionDiagnosticsReport } | { error: string }): HubDiagnosticsReplyMessage {
+  return "report" in result ? { type: "codepuppy.hub.diagnostics.reply", id, report: result.report } : { type: "codepuppy.hub.diagnostics.reply", id, error: result.error }
 }
 export function buildHubInstallSubjectReply(
   id: number,
@@ -644,15 +645,9 @@ export function parseHubStatusReply(value: unknown): HubStatusReplyMessage | und
 export function parseHubDiagnosticsReply(value: unknown): HubDiagnosticsReplyMessage | undefined {
   if (!isRecord(value) || value.type !== "codepuppy.hub.diagnostics.reply" || !isId(value.id)) return
   if (typeof value.error === "string") return { type: "codepuppy.hub.diagnostics.reply", id: value.id, error: value.error }
-  if (!Array.isArray(value.entries)) return
-  const entries: HubDiagnosticEntry[] = []
-  for (const entry of value.entries) {
-    if (!isRecord(entry) || typeof entry.at !== "number" || entry.event !== "secret-mask.failed") return
-    if (!isText(entry.phase, 64) || !isText(entry.errorCode, 64) || !isText(entry.sourceKind, 64) || !isText(entry.outcome, 64)) return
-    if (entry.tool !== undefined && !isText(entry.tool, 256)) return
-    entries.push({ at: entry.at, event: "secret-mask.failed", phase: entry.phase, errorCode: entry.errorCode, sourceKind: entry.sourceKind, outcome: entry.outcome, ...(typeof entry.tool === "string" ? { tool: entry.tool } : {}) })
-  }
-  return { type: "codepuppy.hub.diagnostics.reply", id: value.id, entries }
+  const report = decodeDiagnosticsReport(value.report)
+  if (!report) return
+  return { type: "codepuppy.hub.diagnostics.reply", id: value.id, report }
 }
 export function parseHubInstallSubjectReply(value: unknown): HubInstallSubjectReplyMessage | undefined {
   if (!isRecord(value) || value.type !== "codepuppy.hub.install-subject.reply" || !isId(value.id)) return

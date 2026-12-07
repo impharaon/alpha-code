@@ -5,7 +5,7 @@ import type { Info as ToolInfo, ToolContext } from "@opencode/plugin/promise/too
 import { AUTOMATION_PROFILES } from "../../schema/src/codepuppy-unattended"
 import { CLOUD_READ_ONLY_TOOLS, CLOUD_SERVICE_ORIGIN } from "../../schema/src/codepuppy-cloud-tools"
 import type { ToolIdentity } from "../../schema/src/tool-identity"
-import type { HubInstallRequest, HubRequestRecord, HubStatusItem, HubView, HubViewRow } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
+import { AGENT_NOTE_DENIED, AGENT_NOTE_UNVERIFIED, type HubInstallRequest, type HubRequestRecord, type HubStatusItem, type HubView } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
 import { TOOL_TEXT } from "./context-injection"
 import type { BridgeFailure, HubBridge, HubInstallSubject } from "./hub-bridge"
 
@@ -82,6 +82,8 @@ export const HUB_INSTALL_OUTCOME = {
 } as const
 export const HUB_PRICE_NOTE_MISSING = "本目录尚未提供价格说明;费用以服务端为准"
 export const HUB_UNAVAILABLE = "The Customization Center is not available in this engine host."
+/** 按 id 查的不是已安装包(状态只答已安装;没装的东西由目录浏览回答,不混进来)。 */
+export const HUB_NOT_INSTALLED = "Not installed. Use codepuppy_hub_search to browse the catalog."
 
 const HUB_SEARCH_CANDIDATES_PER_SOURCE = 25
 
@@ -256,19 +258,17 @@ export function createHubTools(bridge: HubBridge, context: HubToolContext, askIn
       options: { codemode: false },
       async execute(input: { id?: string; kind?: string }, ctx) {
         if (!bridge.available) return result(HUB_UNAVAILABLE, { ok: false })
-        const [answer, projected] = await Promise.all([
-          viewOf(ctx),
-          bridge.status({ directory, ...(input.id ? { packageId: input.id } : {}), ...(input.kind ? { kind: input.kind === "plugin" ? "opencode-plugin" : input.kind } : {}) }).catch(() => undefined),
+        const id = input.id ? { id: input.id } : {}
+        // #1994 R1 #11:已安装状态只读 main 的投影(白名单字段);旧视图行只补技能的 agentNote 与云价格说明,
+        // 它的 stateReason.detail(可能含路径 / 原始错误)不进回答。
+        const [projected, answer] = await Promise.all([
+          bridge.status({ directory, ...(input.id ? { packageId: input.id } : {}), ...(input.kind ? { kind: input.kind === "plugin" ? "opencode-plugin" : input.kind } : {}) }),
+          viewOf(ctx).catch(() => undefined),
         ])
-        if (!answer.ok) return result(unreachable(answer), { ok: false, ...(input.id ? { id: input.id } : {}) })
-        const states = new Map((projected?.ok ? projected.items : []).map((item) => [item.packageId, item]))
-        const rows = input.id
-          ? answer.view.rows.filter((row) => row.id === input.id)
-          : answer.view.rows.filter((row) => row.installed && (!input.kind || states.has(row.id)))
-        return result(rows.length ? renderRows(answer.view, rows, states) : input.id ? HUB_INSTALL_OUTCOME.unknownEntry : "No installed extensions.", {
-          ok: true,
-          ...(input.id ? { id: input.id } : {}),
-        })
+        if (!projected.ok) return result(unreachable(projected), { ok: false, ...id })
+        const items = input.id ? projected.items.filter((item) => item.packageId === input.id) : projected.items
+        if (!items.length) return result(input.id ? HUB_NOT_INSTALLED : "No installed extensions.", { ok: true, ...id })
+        return result(renderStatus(items, answer?.ok ? answer.view : undefined), { ok: true, ...id })
       },
     },
     {
@@ -278,10 +278,11 @@ export function createHubTools(bridge: HubBridge, context: HubToolContext, askIn
       options: { codemode: false },
       async execute(_input: Record<string, never>) {
         if (!bridge.available) return result(HUB_UNAVAILABLE, { ok: false })
-        const answer = await bridge.diagnostics()
+        // §4.1.3:与 IPC `extensions.diagnostics()` 同一份脱敏报告,整份原样交回(没有诊断记录也照样给版本 / 系统 / 扩展状态)。
+        const answer = await bridge.diagnostics(directory)
         if (!answer.ok) return result(unreachable(answer), { ok: false })
-        if (!answer.entries.length) return result("No recent diagnostics.", { ok: true, count: 0 })
-        return result(answer.entries.map((entry) => JSON.stringify({ at: new Date(entry.at).toISOString(), event: entry.event, phase: entry.phase, errorCode: entry.errorCode, sourceKind: entry.sourceKind, outcome: entry.outcome, ...(entry.tool ? { tool: entry.tool } : {}) })).join("\n"), { ok: true, count: answer.entries.length })
+        const report = { ...answer.report, diagnostics: answer.report.diagnostics.map((entry) => ({ ...entry, at: new Date(entry.at).toISOString() })) }
+        return result(JSON.stringify(report, null, 2), { ok: true, count: answer.report.diagnostics.length })
       },
     },
   ]
@@ -295,31 +296,6 @@ function unreachable(failure: BridgeFailure): string {
   return `the Customization Center could not answer (${failure.detail})`
 }
 
-/** 给人 / agent 读的原因短句(§2.1 codepuppy_hub_status 行)。 */
-function reasonText(row: HubViewRow): string {
-  const detail = row.stateReason?.detail
-  const code = row.stateReason?.code
-  switch (code) {
-    case undefined:
-      return ""
-    case "disabled":
-      return "disabled by policy"
-    case "reload-waiting":
-      return `waiting: ${detail ?? "queued"}`
-    case "reload-failed":
-      return `last reload failed: ${detail ?? "unknown reason"}`
-    case "not-loaded":
-      return `not loaded in this directory: ${detail ?? "unknown reason"}`
-    case "cloud-connection":
-      return `cloud connection: ${detail ?? "unknown reason"}`
-    case "cloud-tools":
-      return `cloud tool list: ${detail ?? "unknown reason"}`
-    case "cloud-policy":
-      return `cloud tool policy: ${detail ?? "unknown reason"}`
-  }
-  const exhaustive: never = code
-  return exhaustive
-}
 
 /** #1994:投影的状态词 ⇒ 给 agent 的一句话(下一步动作照抄投影的 actions)。 */
 const STATUS_SENTENCE: Record<string, string> = {
@@ -340,26 +316,26 @@ function statusSentence(item: HubStatusItem): string {
 }
 
 /** 一行一条 JSON(只含视图字段);云条目缺价格说明时末尾固定缺项句;main 的 warnings 不原样外发(可能带内部细节),只说视图可能不全。 */
-function renderRows(view: HubView, rows: HubViewRow[], states: ReadonlyMap<string, HubStatusItem> = new Map()): string {
-  if (rows.length === 0) return "No matching entries."
-  const lines = rows.map((row) =>
-    JSON.stringify({
-      id: row.id,
-      scope: row.scope ?? "not installed",
-      name: row.displayName,
-      type: row.kind,
-      description: row.description,
-      installed: row.installed,
-      enabled: row.enabled,
-      state: row.state,
-      ...(row.stateReason ? { reason: reasonText(row) } : {}),
-      authorization: row.authorization,
-      ...(row.priceNote !== undefined ? { priceNote: row.priceNote } : {}),
-      ...(row.agentNote ? { agentNote: row.agentNote } : {}),
-      ...(states.get(row.id) ? { status: states.get(row.id)!.state, next: states.get(row.id)!.actions } : {}),
-    }),
-  )
-  if (view.warnings.length > 0) lines.push("Note: some installed items could not be read; this list may be incomplete.")
-  if (rows.some((row) => row.kind === "cloud" && row.priceNote === undefined)) lines.push(HUB_PRICE_NOTE_MISSING)
+/** 已安装状态的一行:只有投影的白名单字段;技能的 agentNote 只认 main 的两句固定文案,云的价格说明原样。 */
+function renderStatus(items: readonly HubStatusItem[], view: HubView | undefined): string {
+  const rows = view?.rows ?? []
+  const lines = items.map((item) => {
+    const row = rows.find((candidate) => candidate.id === item.packageId && candidate.installed)
+    const agentNote = row?.kind === "skill" && (row.agentNote === AGENT_NOTE_DENIED || row.agentNote === AGENT_NOTE_UNVERIFIED) ? row.agentNote : undefined
+    return JSON.stringify({
+      id: item.packageId,
+      scope: item.scopeKey ? "project" : "global",
+      ...(item.name ? { name: item.name } : {}),
+      ...(row ? { type: row.kind } : {}),
+      status: item.state,
+      next: item.actions,
+      ...(item.operation !== "idle" ? { operation: item.operation } : {}),
+      ...(item.observation === "unavailable" ? { observation: "unavailable" } : {}),
+      ...(row?.kind === "cloud" && row.priceNote !== undefined ? { priceNote: row.priceNote } : {}),
+      ...(agentNote ? { agentNote } : {}),
+    })
+  })
+  if (view && view.warnings.length > 0) lines.push("Note: some installed items could not be read; this list may be incomplete.")
+  if (items.some((item) => { const row = rows.find((candidate) => candidate.id === item.packageId && candidate.installed); return row?.kind === "cloud" && row.priceNote === undefined })) lines.push(HUB_PRICE_NOTE_MISSING)
   return lines.join("\n")
 }

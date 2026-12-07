@@ -31,7 +31,7 @@ export function ExternalImportSheet(props: {
   const [filter, setFilter] = createSignal<Filter>("all")
   const [selected, setSelected] = createSignal<ReadonlySet<string>>(new Set())
   const [busy, setBusy] = createSignal(false)
-  const [failed, setFailed] = createSignal(false)
+  const [failed, setFailed] = createSignal<false | "consent" | "other">(false)
   let generation = 0
 
   // 每次打开都重读、清空勾选:「打开时全部不勾选」。
@@ -99,13 +99,13 @@ export function ExternalImportSheet(props: {
     try {
       const result = await api.importSelectedCandidates({ candidateIds: ids, scope: props.scope })
       if (!result.ok) {
-        setFailed(true)
+        setFailed(result.code === "consent_required" ? "consent" : "other")
         return
       }
       props.imported?.(result.packageIds)
       props.onOpenChange(false)
     } catch {
-      setFailed(true)
+      setFailed("other")
     } finally {
       setBusy(false)
     }
@@ -188,7 +188,7 @@ export function ExternalImportSheet(props: {
             <InlineNotice tone="error">{EXTERNAL_IMPORT_COPY.loadFailed}</InlineNotice>
           </Show>
           <Show when={failed()}>
-            <InlineNotice tone="error">{EXTERNAL_IMPORT_COPY.importFailed}</InlineNotice>
+            <InlineNotice tone="error">{failed() === "consent" ? EXTERNAL_IMPORT_COPY.consentRequired : EXTERNAL_IMPORT_COPY.importFailed}</InlineNotice>
           </Show>
           <Show when={!loading() && !loadFailed() && candidates().length === 0}>
             <p class="codepuppy-ext-external-import-empty">{EXTERNAL_IMPORT_COPY.empty}</p>

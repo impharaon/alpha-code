@@ -83,6 +83,27 @@ describe("plugin folder picker — CODEPUPPY_OPEN_DIR (#1850)", () => {
     expect(dialogCalls).toHaveLength(1)
   })
 
+  // #1994 R1 #4:每个 `extensions-*` 通道只认产品窗口的主框架;子框架、别的窗口、没接产品窗口判据时一律拒。
+  test("#1994 extensions-* handlers reject a subframe, a non-product window and an unwired product check", async () => {
+    initCodePuppyEnvironment({ userDataPath, isPackaged: false, channel: "dev", appDataDir: userDataPath })
+    ledger = packageStoreFixture(userDataPath)
+    registerExtIpcHandlers(userDataPath, "dev", async () => { throw new Error("no engine in this unit") }, join(userDataPath, "home"), undefined, async () => undefined, undefined, undefined, undefined, (id) => id === 1)
+    const channels = [...handlers.keys()].filter((channel) => channel.startsWith("extensions-"))
+    expect(channels.length).toBeGreaterThanOrEqual(10)
+    const main = {}
+    const product = { sender: { id: 1, mainFrame: main }, senderFrame: main }
+    const subframe = { sender: { id: 1, mainFrame: main }, senderFrame: {} }
+    const otherWindow = { sender: { id: 2, mainFrame: main }, senderFrame: main }
+    for (const channel of channels) {
+      await expect(Promise.resolve(handlers.get(channel)!(subframe, {}))).rejects.toThrow("untrusted sender")
+      await expect(Promise.resolve(handlers.get(channel)!(otherWindow, {}))).rejects.toThrow("untrusted sender")
+    }
+    expect(await handlers.get("extensions-status")!(product)).toEqual([])
+    handlers.clear()
+    registerExtIpcHandlers(userDataPath, "dev", async () => { throw new Error("no engine in this unit") }, join(userDataPath, "home"), undefined, async () => undefined)
+    await expect(Promise.resolve(handlers.get("extensions-status")!(product))).rejects.toThrow("untrusted sender")
+  })
+
   test("development: the variable short-circuits the dialog (control)", async () => {
     const result = await pickFolder(false)
     expect(result.canceled).toBeUndefined()

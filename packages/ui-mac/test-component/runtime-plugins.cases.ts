@@ -71,7 +71,8 @@ function projection(
   row: HostCodeRuntimeView,
   options: { enabled?: boolean; operation?: PackageOperation; steady?: HostCodeRuntimeView["state"] } = {},
 ): ExtensionStatusProjectionV1 {
-  const observed = hostCodeReadiness(row.state === "pending" ? { state: options.steady ?? "normal" } : row, { kind: "not_required" })
+  const generation = row.state === "pending" && (!row.reason || row.reason === "runtime-unavailable")
+  const observed = hostCodeReadiness(generation ? { state: options.steady ?? "normal" } : row, { kind: "not_required" })
   const enabled = options.enabled ?? row.state !== "disabled"
   return {
     v: 1,
@@ -255,7 +256,12 @@ test("a pending generation without this package's own operation keeps the steady
   )
   expect(own.querySelector(".runtime-plugin-status")?.textContent).toBe("正在生效")
   // 投影缺席 = 状态未知:不写「正常」,也不写「正在启用」。
-  expect(runtimePluginState(pending, undefined)).toBe("unknown")
+  expect(runtimePluginState(undefined)).toBe("unknown")
+  // #1994 R1 #3:运行视图在换代中报「runtime-unavailable」原因,行仍只听投影 —— 不因本地原因串改成「未能启用」。
+  const generating: HostCodeRuntimeView = { ...item, state: "pending", reason: "runtime-unavailable" }
+  const quiet = mount(() => solid.createComponent(RuntimePluginRow, { item: generating, status: projection(generating), changed() {} }))
+  expect(quiet.querySelector(".runtime-plugin-status")?.textContent).toBe("正常")
+  expect(quiet.textContent).not.toContain("未能启用")
   const unknown = mount(() => solid.createComponent(RuntimePluginRow, { item: pending, changed() {} }))
   expect(unknown.querySelector(".runtime-plugin-status")).toBeNull()
 })
@@ -266,9 +272,9 @@ test.each([
   ["abi-incompatible", "不支持当前应用"],
 ] as const)("admission %s remains visible without claiming normal", async (reason, copy) => {
   api()
-  const node = mount(() =>
-    solid.createComponent(RuntimePluginRow, { item: { ...item, state: "pending", reason }, changed() {} }),
-  )
+  const blocked: HostCodeRuntimeView = { ...item, state: "pending", reason }
+  const node = mount(() => solid.createComponent(RuntimePluginRow, { item: blocked, status: projection(blocked), changed() {} }))
+  expect(node.querySelector(".runtime-plugin-status")?.textContent).toBe("未能启用")
   expect(node.textContent).toContain(copy)
   expect(node.querySelector(".runtime-plugin-status")?.textContent).not.toBe("正常")
 })

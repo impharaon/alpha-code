@@ -249,21 +249,36 @@ export function InstalledPackageDetail(props: {
   const credential = (): StageCredential =>
     items().some((item) => item.kind === "secret") ? "api_key" : items().some((item) => item.kind === "mcp-oauth") ? "oauth" : undefined
   const stageShown = () => { const status = stageStatus(); return !!status && stageStatusRows(status, credential()).length > 0 }
+  // chain:安装后带出来的那一串 —— 存完 / 授权完再看投影,还缺就接着问下一个(用户取消即停)。
   type StageDialog =
-    | { kind: "api_key"; prerequisite: boolean; componentId?: string; keys: readonly { id: string; label: string }[] }
-    | { kind: "oauth"; componentId?: string; serviceName: string; failure?: ConnectorAuthFailure }
+    | { kind: "api_key"; prerequisite: boolean; componentId?: string; keys: readonly { id: string; label: string }[]; chain?: boolean }
+    | { kind: "oauth"; componentId?: string; serviceName: string; failure?: ConnectorAuthFailure; chain?: boolean }
   const [stageDialog, setStageDialog] = createSignal<StageDialog | null>(null)
   const [stageBusy, setStageBusy] = createSignal<StageAction>()
   const stageKey = (componentId?: string) => ({ packageId: props.pack.packageId, scopeKey: scopeKey(), ...(componentId ? { componentId } : {}) })
-  const openKeyDialog = (prerequisite: boolean) => {
+  const openKeyDialog = (prerequisite: boolean, chain = false) => {
     const missing = stageStatus()?.components.find((component) => component.auth.kind === "needs_api_key")
     const keys = missing?.auth.kind === "needs_api_key" ? missing.auth.missingKeys : items().flatMap((item) => (item.kind === "secret" ? [{ id: item.prerequisiteId, label: item.label }] : []))
-    if (keys.length) setStageDialog({ kind: "api_key", prerequisite, componentId: missing?.componentId, keys })
+    if (keys.length) setStageDialog({ kind: "api_key", prerequisite, componentId: missing?.componentId, keys, ...(chain ? { chain } : {}) })
   }
-  const openOAuthDialog = (options: { failure?: ConnectorAuthFailure } = {}) => {
+  const openOAuthDialog = (options: { failure?: ConnectorAuthFailure; chain?: boolean } = {}) => {
     const oauth = items().filter((item) => item.kind === "mcp-oauth")
     const target = oauth.find((item) => item.kind === "mcp-oauth" && !item.authenticated) ?? oauth[0]
     if (target) setStageDialog({ kind: "oauth", componentId: target.componentId, serviceName: target.serviceName, ...options })
+  }
+  // R1 #12:这一串里已经处理过的组件(同一组件不在一串里问两遍,哪怕投影还没跟上)。
+  const chainDone = new Set<string>()
+  const continueChain = async (done: string) => {
+    chainDone.add(done)
+    const [fresh] = await Promise.all([extensionsIpc()?.status({ id: props.pack.packageId }).catch(() => undefined), refetch()])
+    const status = fresh?.find((item) => item.packageId === props.pack.packageId && item.scopeKey === scopeKey())
+    if (!status || stageDialog()) return
+    const key = status.components.find((component) => component.auth.kind === "needs_api_key" && !chainDone.has(`api_key:${component.componentId}`))
+    if (key?.auth.kind === "needs_api_key" && key.auth.missingKeys.length)
+      return void setStageDialog({ kind: "api_key", prerequisite: true, componentId: key.componentId, keys: key.auth.missingKeys, chain: true })
+    const oauth = status.components.find((component) => (component.auth.kind === "needs_auth" || component.auth.kind === "auth_expired") && !chainDone.has(`oauth:${component.componentId}`))
+    const item = oauth ? items().find((entry) => entry.kind === "mcp-oauth" && entry.componentId === oauth.componentId) : undefined
+    if (item?.kind === "mcp-oauth") setStageDialog({ kind: "oauth", componentId: item.componentId, serviceName: item.serviceName, chain: true })
   }
   const clientFailure = (): ConnectorAuthFailure | undefined => {
     const failed = stageStatus()?.components.find((component) => component.auth.kind === "client_config_error")
@@ -301,8 +316,9 @@ export function InstalledPackageDetail(props: {
       () => [props.stagePrompt, stageStatus()?.revision, items().length] as const,
       ([prompt]) => {
         if (!prompt || stageDialog() || authorization.loading) return
-        if (prompt === "prompt_api_key") openKeyDialog(true)
-        else openOAuthDialog()
+        chainDone.clear()
+        if (prompt === "prompt_api_key") openKeyDialog(true, true)
+        else openOAuthDialog({ chain: true })
         if (stageDialog()) props.onStagePromptConsumed?.()
       },
     ),
@@ -480,7 +496,7 @@ export function InstalledPackageDetail(props: {
             getKeyUrl={packageKeyUrl(props.pack.packageId, props.pack.source, items())}
             prerequisite={dialog().prerequisite}
             onClose={() => setStageDialog(null)}
-            onSaved={() => void refetch()}
+            onSaved={() => void (dialog().chain ? continueChain(`api_key:${dialog().componentId ?? ""}`) : refetch())}
           />
         )}
       </Show>
@@ -496,7 +512,7 @@ export function InstalledPackageDetail(props: {
             failure={dialog().failure}
             authorize={props.ext.authorizeMcp}
             onClose={() => setStageDialog(null)}
-            onAuthorized={() => void refetch()}
+            onAuthorized={() => void (dialog().chain ? continueChain(`oauth:${dialog().componentId ?? ""}`) : refetch())}
           />
         )}
       </Show>

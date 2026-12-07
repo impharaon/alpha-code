@@ -1,0 +1,156 @@
+/*
+ * Code Puppy 桌面端 · 交互收敛评审稿(2026-12-07)· 组件增量
+ *
+ * 只消费 ../2026-12-04-ux-v2-samples/tokens.css 的 --a-* 令牌,不在这里重新声明任何 --a-*。
+ * 每段注释写明它是哪个标准组件的增量;画框外的评审外壳样式在 frames.html 内,不属于产品。
+ */
+
+/* ── ScrollArea:有界纵向滚动(上下文左栏、设置内容页、右栏查看器、文件列表),滚动条常显 ── */
+.ui-scrollable { overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
+.ui-scrollable::-webkit-scrollbar { width: 10px; height: 10px; }
+.ui-scrollable::-webkit-scrollbar-track { background: transparent; }
+.ui-scrollable::-webkit-scrollbar-thumb { border: 3px solid transparent; border-radius: 5px; background: var(--a-border-strong); background-clip: padding-box; }
+.ui-scrollable::-webkit-scrollbar-thumb:hover { background-color: var(--a-text-disabled); }
+.cs-body.ui-scrollable { overflow-x: hidden; overflow-y: auto; padding-right: 0; }
+.page.ui-scrollable { overflow-x: hidden; overflow-y: auto; }
+
+/* ── ContextualSidebar Item:只有被操作的包显示进行中;其余行保持已核状态 ── */
+.cs-item .op { display: inline-flex; align-items: center; gap: 4px; flex: none; font-size: var(--a-text-xs); color: var(--a-info-on-subtle); }
+.cs-item .need { flex: none; font-size: var(--a-text-xs); color: var(--a-warning-on-subtle); }
+.cs-item .need.err { color: var(--a-error-on-subtle); }
+.cs-item.is-new { background: var(--a-info-subtle); }
+
+/* ── StatusIndicator:紧凑胶囊(行内、目录卡、排队行) ── */
+.ui-status.pill.xs { height: 20px; padding: 0 7px 0 6px; gap: 5px; font-size: var(--a-text-xs); }
+.ui-status.pill.success { background: var(--a-success-subtle); color: var(--a-success-on-subtle); }
+.ui-status.pill.warning { background: var(--a-warning-subtle); color: var(--a-warning-on-subtle); }
+.ui-status.pill.error { background: var(--a-error-subtle); color: var(--a-error-on-subtle); }
+.ui-status.pill.running { background: var(--a-info-subtle); color: var(--a-info-on-subtle); }
+.ui-status .spin { color: var(--a-info); }
+
+/* ── RiskTag:风险未知(中性,三格都淡) ── */
+.ui-risk.unknown { background: var(--a-bg-muted); color: var(--a-text-secondary); }
+
+/* ── DropdownMenu 锚点:菜单贴着触发按钮,靠右对齐,向上或向下展开 ── */
+.ui-anchor { position: relative; display: inline-flex; flex: none; }
+.ui-pop.at-up-end { bottom: calc(100% + 6px); right: 0; }
+.ui-pop.at-down-end { top: calc(100% + 6px); right: 0; }
+.ui-menu .ui-option:focus-visible { background: var(--a-overlay-hover); box-shadow: inset 0 0 0 1.5px var(--a-ring) !important; }
+.ui-menu .ui-option .ic { color: var(--a-text-secondary); }
+.ui-menu .ui-option.danger .ic { color: inherit; }
+
+/* ── QueuedInputsBar:无说明头;1 条时没有顶栏,≥2 条只有计数与「清空」;每行右侧只有一个操作菜单 ── */
+.ui-queue-h.min { height: 24px; padding: 0 2px 0 6px; }
+.ui-queue-i { padding-right: 2px; gap: 8px; }
+.ui-queue-i .menu-t { color: var(--a-text-tertiary); }
+.ui-queue-i .menu-t:hover, .ui-queue-i .menu-t[aria-expanded="true"] { background: var(--a-overlay-active); color: var(--a-text); }
+.ui-queue-i.is-steer .no { background: var(--a-info-subtle); color: var(--a-info-on-subtle); }
+.ui-composer .in.has { white-space: pre-wrap; }
+.ui-composer .in .back { border-radius: 2px; background: var(--a-mark); box-decoration-break: clone; -webkit-box-decoration-break: clone; }
+
+/* ── CatalogCard:目录卡的进行中只在被点的那一张 ── */
+.ui-dir.is-busy { background: var(--a-overlay-hover); }
+.ui-dir .act.status { display: inline-flex; align-items: center; gap: 6px; }
+
+/* ── Dialog 增量:凭据输入、等待浏览器、出错 ── */
+.ui-dialog-h .ui-logo { margin-top: -2px; }
+.ui-dialog-h .x { margin: -4px -8px 0 auto; }
+.ui-dialog-b .ui-field + .ui-field { margin-top: 12px; }
+.ui-secret { letter-spacing: 0.12em; color: var(--a-text); }
+.ui-input .tail { margin-right: -6px; }
+.ui-wait { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 10px 12px; border-radius: var(--a-radius-md); background: var(--a-bg-subtle); box-shadow: inset 0 0 0 1px var(--a-border-faint); color: var(--a-text); font-size: var(--a-text-base); }
+.ui-wait > .ic.spin { color: var(--a-info); }
+.ui-wait .acts { margin-left: auto; display: flex; gap: 6px; }
+
+/* ── Disclosure:收起的单行入口(只在需要时展开) ── */
+.ui-disclosure { margin-top: 12px; }
+.ui-disclosure > summary { list-style: none; display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 6px 0 4px; margin-left: -4px; border-radius: var(--a-radius-xs); font-size: var(--a-text-sm); color: var(--a-text-secondary); cursor: pointer; }
+.ui-disclosure > summary::-webkit-details-marker { display: none; }
+.ui-disclosure > summary:hover { background: var(--a-overlay-hover); color: var(--a-text); }
+.ui-disclosure > summary .ic { transition: transform var(--a-dur-fast) var(--a-ease); }
+.ui-disclosure[open] > summary .ic { transform: rotate(90deg); }
+.ui-disclosure .body { display: flex; gap: 8px; margin-top: 8px; }
+
+/* ── KeyValueCard 行式变体:「账户」与「工具连接」两条事实各占一行,动作靠右 ── */
+.ui-kv.rows { grid-template-columns: minmax(0, 1fr); }
+.ui-kv.rows > div { display: flex; align-items: center; gap: 12px; min-height: 48px; padding: 8px 12px 8px 16px; }
+.ui-kv.rows > div + div { box-shadow: inset 0 1px 0 var(--a-border-faint); }
+.ui-kv.rows dt { flex: none; width: 64px; margin: 0; font-size: var(--a-text-sm); color: var(--a-text-tertiary); }
+.ui-kv.rows dd { flex: 1; min-width: 0; font-weight: var(--a-weight-normal); }
+.ui-kv.rows dd b { font-weight: var(--a-weight-medium); }
+.ui-kv.rows .acts { flex: none; margin-left: auto; display: flex; align-items: center; gap: 6px; }
+
+/* ── 审批卡(ApprovalDockCard / 窗口级联网批准):目标一行 + 右对齐三键,任何宽度都不越界 ── */
+.a-network-egress-host { position: absolute; top: 12px; left: 50%; z-index: var(--a-z-toast); width: min(440px, calc(100% - 32px)); transform: translateX(-50%); }
+.a-network-egress-host.static { position: relative; top: auto; left: auto; transform: none; }
+.ui-target { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.ui-target .ui-cmd { flex: 0 1 auto; min-width: 0; max-width: 100%; min-height: 30px; padding: 5px 10px; white-space: normal; overflow-wrap: anywhere; line-height: 1.5; } /* 目标完整显示:长地址换行,不截断 */
+.ui-target .what { flex: none; font-size: var(--a-text-base); color: var(--a-text); }
+.ui-approval-f.end { justify-content: flex-end; flex-wrap: wrap; }
+
+/* ── ToolCallCard 增量:定制中心安装卡的结果行(正文字体) ── */
+.ui-tool-b.plain { display: flex; align-items: center; gap: 10px; padding: 10px; background: var(--a-surface); font-family: var(--a-font-sans); font-size: var(--a-text-sm); color: var(--a-text); }
+.ui-tool-b.plain .acts { margin-left: auto; display: flex; gap: 4px; }
+
+/* ── SettingRow 紧凑变体 + 吸顶页头(长列表设置页) ── */
+.sr-row.compact { min-height: 40px; padding: 6px 12px 6px 16px; }
+.page-h.sticky { position: sticky; top: 0; z-index: 2; margin: 0 0 8px; padding: 24px 0 12px; background: var(--a-bg-subtle); }
+.page-in.sticky-top { padding-top: 0; }
+
+/* ── ResizableRail:右栏 480 宽;分隔线从顶到底连续,拖动时整条高亮 ── */
+.rr.w480 { width: 480px; }
+.rr-handle.is-drag::after { top: 0; bottom: 0; left: 2px; width: 2px; height: auto; margin: 0; border-radius: 0; background: var(--a-info); opacity: 1; }
+.rr-tabs .ui-tab .ttl { display: inline-flex; align-items: center; gap: 6px; max-width: 200px; overflow: hidden; text-overflow: ellipsis; }
+
+/* ── DocumentPreviewFrame 增量:页签下方直接是正文;没有导航行、文件名行与缩放条;随右栏宽高铺满并在内部滚动 ── */
+.pv.bleed { background: var(--a-paper-bg); }
+.pv-fill { flex: 1; min-height: 0; }
+.pv-doc { min-height: 100%; padding: 28px 28px 48px; background: var(--a-paper-bg); color: var(--a-paper-ink); font-size: 12.5px; line-height: 1.75; }
+.pv-doc h1 { margin: 0 0 4px; font-size: 20px; font-weight: 600; line-height: 1.35; }
+.pv-doc h2 { margin: 18px 0 6px; font-size: 13.5px; font-weight: 600; }
+.pv-doc p { margin: 0 0 10px; }
+.pv-doc .meta { margin-bottom: 16px; font-size: 11px; color: var(--a-paper-ink-3); }
+.pv-doc table { width: 100%; margin: 6px 0 12px; border-collapse: collapse; font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.pv-doc th, .pv-doc td { padding: 5px 6px; border-top: 1px solid var(--a-paper-line); text-align: left; }
+.pv-doc th { background: var(--a-paper-fill); font-weight: 600; }
+.pv-doc .r { text-align: right; }
+.pv-pages { display: flex; flex-direction: column; gap: 8px; min-height: 100%; padding: 8px 0; background: var(--a-bg-inset); }
+.pv-pages .pv-doc { min-height: 0; }
+.pv-slides { display: flex; flex-direction: column; gap: 12px; min-height: 100%; padding: 12px; background: var(--a-bg-inset); }
+.pv-fit { display: flex; align-items: center; justify-content: center; min-height: 100%; }
+
+/* ── 文件列表:紧凑行 32px,一屏容纳更多文件 ── */
+.ui-filelist { padding: 4px 4px 8px 8px; }
+.ui-filelist .fl-row { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 8px; border-radius: var(--a-radius-sm); font-size: var(--a-text-base); color: var(--a-text); white-space: nowrap; cursor: pointer; }
+.ui-filelist .fl-row:hover, .ui-filelist .fl-row.is-on { background: var(--a-overlay-hover); }
+.ui-filelist .fl-row.is-on { background: var(--a-overlay-selected); }
+.ui-filelist .fl-row .nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.ui-filelist .fl-row .m { flex: none; width: 64px; text-align: right; font-size: var(--a-text-xs); color: var(--a-text-tertiary); font-variant-numeric: tabular-nums; }
+.ui-filelist .fl-row .ic { color: var(--a-text-tertiary); }
+.ui-filelist .fl-row.dir .ic { color: var(--a-text-secondary); }
+.ui-filelist .fl-row.l2 { padding-left: 28px; }
+
+/* ── Sheet 宽版(导入表格需要更宽) ── */
+.ui-sheet.w560 { width: 560px; }
+.ui-sheet-b.flush { padding: 0; }
+.ui-table td.ck, .ui-table th.ck { width: 40px; padding-right: 0; }
+
+/* ── 补充:状态文字的紧凑字号、向上弹出的上下文弹层、菜单按钮占满整行、导入表格的禁用说明 ── */
+.ui-status.xs { gap: 5px; font-size: var(--a-text-xs); }
+.ui-popover.at-up-end { bottom: calc(100% + 8px); right: 0; }
+.ui-menu button.ui-option { width: 100%; text-align: left; }
+.ui-pages-gap { height: 8px; }
+.pv-pages .pv-doc.page { aspect-ratio: 1 / 1.414; overflow: hidden; }
+.ui-btn[aria-disabled="true"] { opacity: 0.45; cursor: not-allowed; }
+
+/* ── Sheet 下方的遮罩:比侧边面板低一层,只压暗背景 ── */
+.ui-scrim.under-sheet { z-index: 19; background: color-mix(in srgb, var(--a-scrim) 50%, transparent); }
+
+/* ── Checkbox 三态:勾与横线叠放在同一格,按 aria-checked 显示其一 ── */
+.ui-check .ic + .ic { margin-left: -12px; }
+
+/* ── 上下文弹层:贴在托盘右上方,浮在输入框之上 ── */
+.ui-popover.at-tray { right: 6px; bottom: 44px; }
+
+/* ── 审批卡的实际宽度演示:固定 440 ── */
+.a-network-egress-host.static { width: 440px; }

@@ -1,0 +1,1200 @@
+<!doctype html>
+<html lang="zh-Hans" data-theme="light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Code Puppy · 交互收敛样张（评审稿 2026-12-07）</title>
+<link rel="stylesheet" href="../2026-12-04-ux-v2-samples/tokens.css" />
+<link rel="stylesheet" href="design.css" />
+<script src="../2026-12-04-ux-v2-samples/ui.js"></script>
+<style>
+  /* 画框外的评审外壳(工具条、标题、阶段导航、对照与矩阵的容器),不属于产品界面 */
+  html { scroll-behavior: smooth; }
+  body { margin: 0; background: var(--a-bg-subtle); }
+  .fx-bar { position: sticky; top: 0; z-index: 2000; display: flex; align-items: center; gap: 16px; height: 52px; padding: 0 24px; background: color-mix(in srgb, var(--a-bg-canvas) 90%, transparent); backdrop-filter: blur(14px); box-shadow: inset 0 -1px 0 var(--a-border); }
+  .fx-bar b { font-size: var(--a-text-md); font-weight: 600; white-space: nowrap; }
+  .fx-bar nav { display: flex; gap: 2px; overflow: hidden; min-width: 0; }
+  .fx-bar nav a { padding: 6px 8px; border-radius: var(--a-radius-sm); color: var(--a-text-secondary); text-decoration: none; font-size: var(--a-text-xs); white-space: nowrap; }
+  .fx-bar nav a:hover { background: var(--a-overlay-hover); color: var(--a-text); }
+  .fx-bar .end { margin-left: auto; display: flex; align-items: center; gap: 8px; flex: none; }
+  .fx-bar .end a { color: var(--a-text-secondary); font-size: var(--a-text-sm); text-decoration: none; display: inline-flex; gap: 4px; align-items: center; white-space: nowrap; }
+  .fx { padding: 24px 48px 96px; }
+  .fx-intro { max-width: 1440px; margin-bottom: 8px; }
+  .fx-intro h1 { margin: 0 0 12px; font-size: var(--a-text-2xl); font-weight: 600; letter-spacing: -0.015em; }
+  .fx-rel { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; max-width: 1440px; }
+  .fx-rel > div { padding: 12px 14px; border-radius: var(--a-radius-lg); background: var(--a-bg-canvas); box-shadow: inset 0 0 0 1px var(--a-border); font-size: var(--a-text-sm); color: var(--a-text-secondary); line-height: 1.6; }
+  .fx-rel b { display: block; margin-bottom: 4px; color: var(--a-text); font-size: var(--a-text-base); }
+  .fx-sec { scroll-margin-top: 64px; margin-top: 56px; }
+  .fx-sec > h2 { display: flex; align-items: baseline; gap: 12px; margin: 0 0 6px; font-size: var(--a-text-xl); font-weight: 600; }
+  .fx-sec > h2 code, .fx-h3 code { font-family: var(--a-font-mono); font-size: var(--a-text-xs); font-weight: 400; color: var(--a-text-tertiary); }
+  .fx-note { margin: 0 0 14px; max-width: 1440px; font-size: var(--a-text-sm); color: var(--a-text-secondary); }
+  .fx-frame { display: block; width: fit-content; }
+  .fx-frame + .fx-frame, .fx-demo + .fx-frame { margin-top: 28px; }
+  .fx-cap { margin: 10px 0 0; font-size: var(--a-text-xs); color: var(--a-text-tertiary); }
+  .fx-demo { display: flex; align-items: center; gap: 12px; margin: 0 0 10px; font-size: var(--a-text-xs); color: var(--a-text-tertiary); }
+  .fx-stage { scroll-margin-top: 64px; }
+  .fx-h3 { display: flex; align-items: center; gap: 10px; margin: 40px 0 12px; font-size: var(--a-text-lg); font-weight: 600; }
+  .fx-no { display: inline-flex; align-items: center; justify-content: center; min-width: 26px; height: 22px; padding: 0 7px; border-radius: var(--a-radius-full); background: var(--a-primary); color: var(--a-primary-fg); font-size: var(--a-text-xs); font-weight: 600; font-variant-numeric: tabular-nums; }
+  .fx-steps { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; max-width: 1440px; margin: 0 0 4px; padding: 0; list-style: none; }
+  .fx-steps li { display: flex; align-items: center; gap: 8px; }
+  .fx-steps li + li::before { content: ""; width: 16px; height: 1px; background: var(--a-border-strong); }
+  .fx-steps a { display: inline-flex; align-items: center; gap: 8px; height: 32px; padding: 0 12px 0 5px; border-radius: var(--a-radius-full); background: var(--a-bg-canvas); box-shadow: inset 0 0 0 1px var(--a-border); color: var(--a-text); text-decoration: none; font-size: var(--a-text-sm); white-space: nowrap; }
+  .fx-steps a:hover { box-shadow: inset 0 0 0 1px var(--a-border-strong); }
+  .fx-row { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 24px; max-width: 1440px; margin-top: 24px; }
+  .cmp { margin: 0; padding: 14px 20px 20px; border-radius: var(--a-radius-xl); background: var(--a-bg-canvas); box-shadow: 0 0 0 1px var(--a-border), var(--a-shadow-sm); }
+  .cmp > figcaption { display: flex; align-items: center; gap: 8px; min-height: 20px; margin: 0 0 12px; font-size: var(--a-text-xs); color: var(--a-text-tertiary); }
+  .cmp.w700 { width: 700px; }
+  .cmp.w300 { width: 300px; }
+  .cmp.sub { background: var(--a-bg-subtle); }
+  .cmp .dock-in { width: 100%; }
+  .fx-tag { display: inline-flex; align-items: center; height: 20px; padding: 0 7px; border-radius: var(--a-radius-xs); font-size: var(--a-text-xs); font-weight: 600; white-space: nowrap; }
+  .fx-tag.bad { background: var(--a-error-subtle); color: var(--a-error-on-subtle); }
+  .fx-tag.good { background: var(--a-success-subtle); color: var(--a-success-on-subtle); }
+  .fx-ruler { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; font-size: var(--a-text-2xs); color: var(--a-text-tertiary); font-variant-numeric: tabular-nums; }
+  .fx-ruler::before, .fx-ruler::after { content: ""; flex: 1; height: 1px; background: var(--a-border-strong); }
+  .cs.slice { width: 248px; height: 420px; border: 1px solid var(--a-border-faint); border-radius: var(--a-radius-md); }
+  .cs.slice .cs-body { padding-top: 4px; }
+  .fx-matrix { display: grid; grid-template-columns: 132px 248px minmax(0, 1fr) 340px; gap: 14px 16px; align-items: center; max-width: 1440px; margin-top: 24px; padding: 16px 20px 20px; border-radius: var(--a-radius-xl); background: var(--a-bg-canvas); box-shadow: 0 0 0 1px var(--a-border), var(--a-shadow-sm); }
+  .fx-matrix .mx-h { font-size: var(--a-text-xs); font-weight: 500; color: var(--a-text-tertiary); }
+  .fx-matrix .mx-l { font-size: var(--a-text-sm); font-weight: 600; color: var(--a-text); }
+  .fx-matrix .sep { grid-column: 1 / -1; height: 1px; background: var(--a-border-faint); }
+  .fx-matrix .none { font-size: var(--a-text-xs); color: var(--a-text-tertiary); }
+  .mx-side { padding: 4px; border-radius: var(--a-radius-md); background: var(--a-bg-canvas); box-shadow: inset 0 0 0 1px var(--a-border-faint); }
+  .mx-det { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+  .mx-det .hd { display: flex; align-items: center; gap: 8px; font-size: var(--a-text-base); font-weight: 600; }
+  .mx-det .ui-kv.rows > div { min-height: 42px; }
+  body.is-1280 .fr { width: 1280px; height: 800px; }
+</style>
+</head>
+<body class="ui-root">
+<!-- 本稿新增的图标(lucide 同网格同描边)与 Supabase 品牌图形;其余图标来自 V2 的 ui.js -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-corner-up-left" viewBox="0 0 24 24"><path d="M20 20v-7a4 4 0 0 0-4-4H4"/><path d="m9 14-5-5 5-5"/></symbol>
+  <symbol id="i-eye-off" viewBox="0 0 24 24"><path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/></symbol>
+  <symbol id="i-building" viewBox="0 0 24 24"><path d="M6 22V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v18Z"/><path d="M6 12H4a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h2"/><path d="M18 9h2a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2"/><path d="M10 6h4"/><path d="M10 10h4"/><path d="M10 14h4"/><path d="M10 18h4"/></symbol>
+  <symbol id="i-unplug" viewBox="0 0 24 24"><path d="m19 5 3-3"/><path d="m2 22 3-3"/><path d="M6.3 20.3a2.4 2.4 0 0 0 3.4 0L12 18l-6-6-2.3 2.3a2.4 2.4 0 0 0 0 3.4Z"/><path d="M7.5 13.5 10 11"/><path d="M10.5 16.5 13 14"/><path d="m12 6 6 6 2.3-2.3a2.4 2.4 0 0 0 0-3.4l-2.6-2.6a2.4 2.4 0 0 0-3.4 0Z"/></symbol>
+  <symbol id="b-supabase" viewBox="0 0 24 24"><path fill="#3ECF8E" d="M11.9 1.036c-.015-.986-1.26-1.41-1.874-.637L.764 12.05C-.33 13.427.65 15.455 2.409 15.455h9.579l.113 7.51c.014.985 1.259 1.408 1.873.636l9.262-11.653c1.093-1.375.113-3.403-1.645-3.403h-9.642z"/></symbol>
+</svg>
+
+<header class="fx-bar">
+  <b>交互收敛样张</b>
+  <nav>
+    <a href="#queue-single-dropdown">排队消息</a><a href="#hub-install-and-auth-flow">安装与授权</a><a href="#hub-stage-status">状态一致</a><a href="#unified-permissions-and-settings">权限审批</a><a href="#shell-scroll-and-clean-preview">滚动与预览</a>
+  </nav>
+  <div class="end">
+    <div class="ui-seg sm" role="radiogroup" aria-label="画框尺寸"><button class="ui-seg-item" role="radio" data-set-size="1440" aria-checked="true"><span class="num">1440×900</span></button><button class="ui-seg-item" role="radio" data-set-size="1280" aria-checked="false"><span class="num">1280×800</span></button></div>
+    <div class="ui-seg sm" role="radiogroup" aria-label="主题"><button class="ui-seg-item" role="radio" data-set-theme="light" aria-checked="true">浅色</button><button class="ui-seg-item" role="radio" data-set-theme="dark" aria-checked="false">深色</button></div>
+    <a href="../2026-12-04-ux-v2-samples/frames.html">V2 核心样张<i data-i="arrow-right" class="s14"></i></a>
+  </div>
+</header>
+
+<main class="fx">
+  <div class="fx-intro">
+    <h1>Code Puppy 桌面端 · 交互收敛样张</h1>
+    <div class="fx-rel">
+      <div><b>继承 2026-12-04 V2 已批方向</b>48 / 248 外壳、墨色主按钮、唯一预览页签、七个状态词与标准组件库全部沿用，只改下面四处。</div>
+      <div><b>本稿改变</b>排队消息只留一个「⋯」；安装时只有被点的那一项转圈；审批统一为拒绝、始终允许、允许一次；右栏预览去掉三行头部。</div>
+      <div><b>本稿新增</b>当场填写密钥与浏览器授权的弹窗、「账户」与「工具连接」两行状态、从本机其他工具导入、设置 · 工具与网络合并页。</div>
+    </div>
+  </div>
+
+  <!-- ═══════════════════ 1 · 生成中的排队消息 ═══════════════════ -->
+  <section class="fx-sec" id="queue-single-dropdown">
+    <h2>生成中继续发送 · 排队消息 <code>#queue-single-dropdown</code></h2>
+    <p class="fx-note">排队条没有说明头；每条右侧只有一个「⋯」：立即发送、退回编辑、移除。</p>
+    <div class="fx-demo"><span>评审演示：画框里的「⋯」可以直接点</span><button class="ui-btn ui-btn--ghost ui-btn--xs" data-queue-reset>重置演示</button></div>
+
+    <div class="fx-frame" data-shot="queue-dropdown-open">
+      <div class="fr" data-mode="chat" data-active="季度市场调研报告" data-busy="1" data-title="codepuppy|季度市场调研报告">
+        <div class="box">
+          <div class="main">
+            <div class="tlv">
+              <div class="tlv-in">
+                <div style="display:flex;flex-direction:column;align-items:flex-end;gap:8px">
+                  <span class="ui-chip"><i data-b="excel" class="s16"></i>市场调研原始数据.xlsx<span class="sz num">2.4 MB</span></span>
+                  <div class="msg-user">根据附件写一份季度市场调研报告：各地区份额、价格带变化和下季度机会，最后导出 Word。</div>
+                </div>
+                <div class="msg-ai">
+                  <span class="ui-step-h"><i data-i="chevron-right" class="s14"></i>已处理 <span class="num">4</span> 步 · <span class="num">52 秒</span></span>
+                  <p style="margin-top:8px">数据覆盖 7–9 月 6 个地区、2,318 家门店。初步结论：</p>
+                  <ul>
+                    <li>华东份额 <b class="num">34.2%</b>，仍居第一，但比上季度下降 1.8 个百分点。</li>
+                    <li>300–500 元价格带增长最快，占销量 <b class="num">41%</b>。</li>
+                    <li>西南门店数量增加 22%，是下季度最值得投入的地区。</li>
+                  </ul>
+                  <p>正在把图表写入报告<span class="ui-inline-edit" style="margin:0;padding:0;height:auto"><span class="caret"></span></span></p>
+                </div>
+                <div class="ui-tool" style="width:fit-content;min-width:360px"><div class="ui-tool-h"><i data-i="file-text" class="s14 muted"></i><span class="nm">写入文件</span><span class="arg">reports/季度市场调研报告.docx</span><div class="acts"><span class="ui-prov"><i data-i="monitor" class="s12"></i>本机</span><span class="ui-status running only" role="img" aria-label="进行中"><i class="d"></i></span></div></div></div>
+              </div>
+              <div class="tlv-fade"></div>
+            </div>
+            <div class="dock"><div class="dock-in" id="queue-demo">
+              <div class="ui-queue" data-queue>
+                <div class="ui-queue-i" data-q-row>
+                  <span class="no num">1</span><span class="grow ellipsis" data-q-text>再补一张按地区拆分的价格带分布图</span>
+                  <span class="ui-anchor"><button class="ui-iconbtn sm menu-t" aria-label="排队消息操作" aria-haspopup="menu" aria-expanded="true" data-q-menu><i data-i="more" class="s14"></i></button>
+                    <div class="ui-pop ui-menu at-up-end" role="menu" aria-label="排队消息操作">
+                      <button class="ui-option" role="menuitem" tabindex="-1" data-q-act="send"><i data-i="send" class="s14"></i>立即发送</button>
+                      <button class="ui-option" role="menuitem" tabindex="-1" data-q-act="edit"><i data-i="corner-up-left" class="s14"></i>退回编辑</button>
+                      <div class="ui-pop-sep" role="separator"></div>
+                      <button class="ui-option danger" role="menuitem" tabindex="-1" data-q-act="remove"><i data-i="trash" class="s14"></i>移除</button>
+                    </div>
+                  </span>
+                </div>
+              </div>
+              <div class="ui-composer">
+                <div class="in" role="textbox" tabindex="0" aria-label="输入消息" data-q-input>继续输入…</div>
+                <div class="row"><button class="cbtn icon" aria-label="添加"><i data-i="plus"></i></button><button class="cbtn"><i data-b="anthropic" class="s14"></i>Claude Opus 5.5<i data-i="chevron-down" class="s12 chev"></i></button><button class="cbtn perm-ask"><i data-i="shield" class="s14"></i>请求审批<i data-i="chevron-down" class="s12 chev"></i></button><span class="grow"></span><button class="cbtn icon" aria-label="语音"><i data-i="mic"></i></button><button class="send is-stop" aria-label="停止"><i data-i="square" class="s14"></i></button></div>
+              </div>
+              <div class="ui-tray"><button class="cbtn"><i data-i="folder" class="s12"></i>codepuppy</button><button class="cbtn"><i data-i="git-branch" class="s12"></i>main</button><span class="grow"></span><button class="cbtn" aria-label="上下文用量 38%"><svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6" fill="none" stroke="var(--a-bg-inset)" stroke-width="2.2"/><circle cx="8" cy="8" r="6" fill="none" stroke="var(--a-text-secondary)" stroke-width="2.2" stroke-dasharray="14.3 38" transform="rotate(-90 8 8)"/></svg><span class="num">38%</span></button></div>
+            </div></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="fx-row">
+      <figure class="cmp w700" data-shot="queue-one">
+        <figcaption>1 条：没有顶栏，右侧只有「⋯」</figcaption>
+        <div class="dock-in">
+          <div class="ui-queue"><div class="ui-queue-i"><span class="no num">1</span><span class="grow ellipsis">再补一张按地区拆分的价格带分布图</span><button class="ui-iconbtn sm menu-t" aria-label="排队消息操作" aria-haspopup="menu" aria-expanded="false"><i data-i="more" class="s14"></i></button></div></div>
+          <div class="ui-composer"><div class="in">继续输入…</div><div class="row"><button class="cbtn icon" aria-label="添加"><i data-i="plus"></i></button><span class="grow"></span><button class="send is-stop" aria-label="停止"><i data-i="square" class="s14"></i></button></div></div>
+        </div>
+      </figure>
+      <figure class="cmp w700" data-shot="queue-withdrawn">
+        <figcaption>点「退回编辑」后：该条离开队列，原文接在已有草稿后面</figcaption>
+        <div class="dock-in">
+          <div class="ui-composer"><div class="in has">另外按城市再拆一层
+<span class="back">再补一张按地区拆分的价格带分布图</span><span class="ui-inline-edit" style="margin:0;padding:0;height:auto"><span class="caret"></span></span></div><div class="row"><button class="cbtn icon" aria-label="添加"><i data-i="plus"></i></button><span class="grow"></span><button class="send is-ready" aria-label="发送"><i data-i="arrow-up" class="s14"></i></button></div></div>
+        </div>
+      </figure>
+      <figure class="cmp w700" data-shot="queue-two">
+        <figcaption>2 条：只有计数与「清空」；第 1 条已点「立即发送」</figcaption>
+        <div class="dock-in">
+          <div class="ui-queue">
+            <div class="ui-queue-h min"><span class="ui-badge count num" aria-label="排队 2 条">2</span><div class="acts"><button class="ui-btn ui-btn--ghost ui-btn--xs">清空</button></div></div>
+            <div class="ui-queue-i is-steer"><span class="no num">1</span><span class="grow ellipsis">再补一张按地区拆分的价格带分布图</span><span class="ui-status pill xs running"><i class="d"></i>正在插入</span><button class="ui-iconbtn sm menu-t" aria-label="排队消息操作" aria-haspopup="menu" aria-expanded="false"><i data-i="more" class="s14"></i></button></div>
+            <div class="ui-queue-i"><span class="no num">2</span><span class="grow ellipsis">导出 Word 时用公司模板的版式</span><button class="ui-iconbtn sm menu-t" aria-label="排队消息操作" aria-haspopup="menu" aria-expanded="false"><i data-i="more" class="s14"></i></button></div>
+          </div>
+          <div class="ui-composer"><div class="in">继续输入…</div><div class="row"><button class="cbtn icon" aria-label="添加"><i data-i="plus"></i></button><span class="grow"></span><button class="send is-stop" aria-label="停止"><i data-i="square" class="s14"></i></button></div></div>
+        </div>
+      </figure>
+    </div>
+  </section>
+
+  <!-- ═══════════════════ 2 · 连接器 / 插件安装与授权 ═══════════════════ -->
+  <section class="fx-sec" id="hub-install-and-auth-flow">
+    <h2>定制中心 · 安装、授权与状态 <code>#hub-install-and-auth-flow</code></h2>
+    <p class="fx-note">同一条路径四步：点安装 → 需要时当场填密钥或去浏览器授权 → 只连这一个 → 左栏、详情、对话看到同一个状态。</p>
+    <ol class="fx-steps">
+      <li><a href="#hub-stage-install"><span class="fx-no">1</span>点「安装」：只有它在转</a></li>
+      <li><a href="#hub-stage-api-key"><span class="fx-no">2A</span>需要密钥：当场填写</a></li>
+      <li><a href="#hub-stage-oauth"><span class="fx-no">2B</span>需要账户：浏览器授权</a></li>
+      <li><a href="#hub-stage-status"><span class="fx-no">3·4</span>连接工具，处处同一状态</a></li>
+      <li><a href="#hub-import"><span class="fx-no">+</span>从本机其他工具导入</a></li>
+      <li><a href="#hub-in-chat"><span class="fx-no">+</span>在对话里安装</a></li>
+    </ol>
+
+    <!-- 阶段 1 -->
+    <div class="fx-stage" id="hub-stage-install">
+      <h3 class="fx-h3"><span class="fx-no">1</span>点「安装」：只有被点的那一项进入安装</h3>
+      <div class="fx-frame" data-shot="hub-stage-install">
+        <div class="fr" data-mode="extensions" data-hub="stage1" data-active="连接器">
+          <div class="box">
+            <div class="main">
+              <div class="page ui-scrollable"><div class="page-in fluid">
+                <div class="page-h"><h1>连接器</h1><div class="acts"><div class="ui-input ui-input--search ui-input--pill" style="width:240px"><i data-i="search" class="s14"></i><span>搜索连接器</span></div><button class="ui-btn ui-btn--primary ui-btn--pill" aria-haspopup="menu" aria-expanded="false">添加<i data-i="chevron-down" class="s14"></i></button></div></div>
+                <div class="ui-filterbar" style="margin-bottom:8px"><span class="ui-filter-chip is-on">全部</span><span class="ui-filter-chip">数据</span><span class="ui-filter-chip">办公文档</span><span class="ui-filter-chip">开发</span><span class="ui-filter-chip">沟通协作</span></div>
+                <div class="sec-h">数据<i data-i="chevron-right" class="s14 chev"></i></div>
+                <div class="ui-catalog">
+                  <div class="ui-dir is-busy"><span class="ui-logo"><i data-b="supabase"></i></span><div class="tx"><div class="nm">Supabase</div><div class="ds">查询数据库、管理表与迁移</div></div><span class="act status"><span class="ui-status pill xs running"><i data-i="loader" class="s12 spin"></i>正在安装</span></span></div>
+                  <div class="ui-dir"><span class="ui-logo"><i data-i="building" class="s20"></i></span><div class="tx"><div class="nm">PitchBook</div><div class="ds">公司、交易与投资人数据</div></div><button class="ui-iconbtn act" aria-label="安装 PitchBook"><i data-i="plus"></i></button></div>
+                  <div class="ui-dir"><span class="ui-logo"><i data-i="database" class="s20"></i></span><div class="tx"><div class="nm">DBHub</div><div class="ds">连接 MySQL、PostgreSQL 等数据库</div></div><button class="ui-iconbtn act" aria-label="DBHub 更多操作"><i data-i="more"></i></button></div>
+                  <div class="ui-dir"><span class="ui-logo"><i data-b="sqlite"></i></span><div class="tx"><div class="nm">SQLite</div><div class="ds">查询本地数据库</div></div><button class="ui-iconbtn act" aria-label="SQLite 更多操作"><i data-i="more"></i></button></div>
+                </div>
+                <div class="sec-h">办公文档<i data-i="chevron-right" class="s14 chev"></i></div>
+                <div class="ui-catalog">
+                  <div class="ui-dir"><span class="ui-logo"><i data-b="word"></i></span><div class="tx"><div class="nm">Word</div><div class="ds">生成与修订文档，保留版式</div></div><button class="ui-iconbtn act" aria-label="Word 更多操作"><i data-i="more"></i></button></div>
+                  <div class="ui-dir"><span class="ui-logo"><i data-b="excel"></i></span><div class="tx"><div class="nm">Excel</div><div class="ds">读写表格、公式与图表</div></div><button class="ui-iconbtn act" aria-label="Excel 更多操作"><i data-i="more"></i></button></div>
+                  <div class="ui-dir"><span class="ui-logo"><i data-b="ppt"></i></span><div class="tx"><div class="nm">PowerPoint</div><div class="ds">按大纲生成演示文稿</div></div><button class="ui-iconbtn act" aria-label="PowerPoint 更多操作"><i data-i="more"></i></button></div>
+                  <div class="ui-dir"><span class="ui-logo"><i data-b="pdf"></i></span><div class="tx"><div class="nm">PDF</div><div class="ds">提取文字、表格与批注</div></div><button class="ui-iconbtn act" aria-label="PDF 更多操作"><i data-i="more"></i></button></div>
+                </div>
+                <div class="sec-h">沟通协作<i data-i="chevron-right" class="s14 chev"></i></div>
+                <div class="ui-catalog">
+                  <div class="ui-dir"><span class="ui-logo"><i data-b="slack"></i></span><div class="tx"><div class="nm">Slack</div><div class="ds">读频道、发消息</div></div><button class="ui-iconbtn act" aria-label="Slack 更多操作"><i data-i="more"></i></button></div>
+                  <div class="ui-dir"><span class="ui-logo"><i data-b="notion"></i></span><div class="tx"><div class="nm">Notion</div><div class="ds">搜索与编辑页面、数据库</div></div><button class="ui-iconbtn act" aria-label="Notion 更多操作"><i data-i="more"></i></button></div>
+                  <div class="ui-dir"><span class="ui-logo"><i data-b="gmail"></i></span><div class="tx"><div class="nm">Gmail</div><div class="ds">整理收件箱、起草回复</div></div><button class="ui-iconbtn act" aria-label="Gmail 更多操作"><i data-i="more"></i></button></div>
+                  <div class="ui-dir"><span class="ui-logo"><i data-b="drive"></i></span><div class="tx"><div class="nm">Google Drive</div><div class="ds">文档、表格与幻灯片</div></div><button class="ui-iconbtn act" aria-label="Google Drive 更多操作"><i data-i="more"></i></button></div>
+                </div>
+              </div></div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="fx-row">
+        <figure class="cmp" data-shot="hub-bystanders-before"><figcaption><span class="fx-tag bad">现状</span>装 1 个，已装的 7 个一起转「正在生效」</figcaption><aside class="cs slice" data-hub-list="bug" aria-label="现状的已安装列表"></aside></figure>
+        <figure class="cmp" data-shot="hub-bystanders-after"><figcaption><span class="fx-tag good">本稿</span>只有 Supabase 在转，其余保持原状态</figcaption><aside class="cs slice" data-hub-list="stage1" aria-label="本稿的已安装列表"></aside></figure>
+      </div>
+    </div>
+
+    <!-- 阶段 2A:需要密钥 -->
+    <div class="fx-stage" id="hub-stage-api-key">
+      <h3 class="fx-h3"><span class="fx-no">2A</span>缺少必填密钥：安装后当场弹出密钥框</h3>
+      <div class="fx-frame" data-shot="hub-stage-api-key">
+        <div class="fr" data-mode="extensions" data-hub="apikey" data-active="连接器">
+          <div class="box">
+            <div class="main">
+              <div class="page"><div class="page-in fluid">
+                <div class="page-h"><h1>连接器</h1><div class="acts"><div class="ui-input ui-input--search ui-input--pill" style="width:240px"><i data-i="search" class="s14"></i><span>搜索连接器</span></div><button class="ui-btn ui-btn--primary ui-btn--pill" aria-haspopup="menu" aria-expanded="false">添加<i data-i="chevron-down" class="s14"></i></button></div></div>
+                <div class="ui-filterbar" style="margin-bottom:8px"><span class="ui-filter-chip is-on">全部</span><span class="ui-filter-chip">数据</span><span class="ui-filter-chip">办公文档</span><span class="ui-filter-chip">开发</span><span class="ui-filter-chip">沟通协作</span></div>
+                <div class="sec-h">数据<i data-i="chevron-right" class="s14 chev"></i></div>
+                <div class="ui-catalog">
+                  <div class="ui-dir"><span class="ui-logo"><i data-b="supabase"></i></span><div class="tx"><div class="nm">Supabase</div><div class="ds">查询数据库、管理表与迁移</div></div><button class="ui-iconbtn act" aria-label="Supabase 更多操作"><i data-i="more"></i></button></div>
+                  <div class="ui-dir is-busy"><span class="ui-logo"><i data-i="building" class="s20"></i></span><div class="tx"><div class="nm">PitchBook</div><div class="ds">公司、交易与投资人数据</div></div><span class="act status"><span class="ui-status pill xs running"><i data-i="loader" class="s12 spin"></i>正在安装</span></span></div>
+                  <div class="ui-dir"><span class="ui-logo"><i data-i="database" class="s20"></i></span><div class="tx"><div class="nm">DBHub</div><div class="ds">连接 MySQL、PostgreSQL 等数据库</div></div><button class="ui-iconbtn act" aria-label="DBHub 更多操作"><i data-i="more"></i></button></div>
+                  <div class="ui-dir"><span class="ui-logo"><i data-b="sqlite"></i></span><div class="tx"><div class="nm">SQLite</div><div class="ds">查询本地数据库</div></div><button class="ui-iconbtn act" aria-label="SQLite 更多操作"><i data-i="more"></i></button></div>
+                </div>
+                <div class="sec-h">办公文档<i data-i="chevron-right" class="s14 chev"></i></div>
+                <div class="ui-catalog">
+                  <div class="ui-dir"><span class="ui-logo"><i data-b="word"></i></span><div class="tx"><div class="nm">Word</div><div class="ds">生成与修订文档，保留版式</div></div><button class="ui-iconbtn act" aria-label="Word 更多操作"><i data-i="more"></i></button></div>
+                  <div class="ui-dir"><span class="ui-logo"><i data-b="excel"></i></span><div class="tx"><div class="nm">Excel</div><div class="ds">读写表格、公式与图表</div></div><button class="ui-iconbtn act" aria-label="Excel 更多操作"><i data-i="more"></i></button></div>
+                </div>
+              </div></div>
+            </div>
+          </div>
+          <div class="ui-scrim">
+            <div class="ui-dialog" role="dialog" aria-modal="true" aria-labelledby="dlg-pb-key">
+              <div class="ui-dialog-h"><span class="ui-logo sm"><i data-i="building" class="s14"></i></span><h3 id="dlg-pb-key">配置 PitchBook 密钥</h3><button class="ui-iconbtn x" aria-label="关闭"><i data-i="x"></i></button></div>
+              <div class="ui-dialog-b">
+                <div class="ui-field">
+                  <label class="ui-label" for="pb-key">API 密钥<span class="req">*</span></label>
+                  <div class="ui-input is-invalid"><input id="pb-key" type="password" value="pb_live_4f9c2a7e1d6b8a3c" aria-invalid="true" aria-describedby="pb-key-err" /><button class="ui-iconbtn sm tail" aria-label="显示密钥" aria-pressed="false" data-eye><i data-i="eye" class="s14"></i></button></div>
+                  <div class="ui-error" id="pb-key-err"><i data-i="circle-alert" class="s12"></i>密钥无效：服务方拒绝了此密钥（401）</div>
+                </div>
+              </div>
+              <div class="ui-dialog-f"><a class="ui-btn ui-btn--ghost ui-btn--sm left" href="#hub-stage-api-key">去 PitchBook 获取密钥<i data-i="external" class="s12"></i></a><button class="ui-btn ui-btn--secondary ui-btn--sm">取消</button><button class="ui-btn ui-btn--primary ui-btn--sm">保存并启用</button></div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="fx-row">
+        <figure class="cmp w700" data-shot="hub-api-key-cancelled">
+          <figcaption>点「取消」：转圈立即停下，落到「待配置」，入口留在原处</figcaption>
+          <div class="ui-dir" style="margin:0"><span class="ui-logo"><i data-i="building" class="s20"></i></span><div class="tx"><div class="nm">PitchBook<span class="ui-status pill xs warning"><i class="d"></i>待配置</span></div><div class="ds">公司、交易与投资人数据</div></div><button class="ui-btn ui-btn--secondary ui-btn--sm act">填写密钥</button></div>
+        </figure>
+        <figure class="cmp w300" data-shot="hub-api-key-cancelled-side">
+          <figcaption>左栏同一行</figcaption>
+          <div class="mx-side"><div class="cs-item"><i data-i="building" class="s14"></i><span class="lbl">PitchBook</span><span class="ui-status warning xs"><i class="d"></i>待配置</span></div></div>
+        </figure>
+      </div>
+    </div>
+
+    <!-- 阶段 2B:需要账户授权 -->
+    <div class="fx-stage" id="hub-stage-oauth">
+      <h3 class="fx-h3"><span class="fx-no">2B</span>需要账户授权：打开浏览器后等待，出错立即说清</h3>
+      <div class="fx-frame" data-shot="hub-stage-oauth">
+        <div class="fr" data-mode="extensions" data-hub="oauth" data-active="Supabase">
+          <div class="box">
+            <div class="main">
+              <div class="page"><div class="page-in fluid">
+                <div class="ui-entity" style="margin-bottom:20px">
+                  <span class="ui-logo lg"><i data-b="supabase" class="s24"></i></span>
+                  <div class="tx"><h2>Supabase<span class="ui-status pill xs running" style="font-weight:400"><i data-i="loader" class="s12 spin"></i>等待授权</span></h2><div class="sub"><span><i data-i="globe" class="s12"></i> mcp.supabase.com</span><span>来自 Supabase 官方</span></div></div>
+                  <div class="acts"><button class="ui-iconbtn bordered" aria-label="Supabase 更多操作"><i data-i="more"></i></button></div>
+                </div>
+                <dl class="ui-kv rows">
+                  <div><dt>账户</dt><dd><span class="ui-status pending only" role="img" aria-label="等待中"><i class="d"></i></span><b>等待浏览器授权</b></dd></div>
+                  <div><dt>工具连接</dt><dd><span class="ui-status idle only" role="img" aria-label="未开始"><i class="d"></i></span><span class="faint">授权后自动连接</span></dd></div>
+                </dl>
+              </div></div>
+            </div>
+          </div>
+          <div class="ui-scrim">
+            <div class="ui-dialog" role="dialog" aria-modal="true" aria-labelledby="dlg-supa-wait">
+              <div class="ui-dialog-h"><span class="ui-logo sm"><i data-b="supabase" class="s16"></i></span><h3 id="dlg-supa-wait">连接 Supabase 账户</h3><button class="ui-iconbtn x" aria-label="关闭"><i data-i="x"></i></button></div>
+              <div class="ui-dialog-b">
+                <div class="ui-wait" role="status"><i data-i="loader" class="s16 spin"></i>等待浏览器完成授权</div>
+                <details class="ui-disclosure">
+                  <summary><i data-i="chevron-right" class="s12"></i>浏览器已完成授权但没跳回？</summary>
+                  <div class="body"><div class="ui-input grow"><input placeholder="粘贴浏览器地址栏里的地址" aria-label="浏览器地址栏里的地址" /></div><button class="ui-btn ui-btn--secondary ui-btn--sm">提交</button></div>
+                </details>
+              </div>
+              <div class="ui-dialog-f"><button class="ui-btn ui-btn--ghost ui-btn--sm">取消</button><button class="ui-btn ui-btn--secondary ui-btn--sm"><i data-i="external" class="s14"></i>重新打开浏览器</button></div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="fx-row">
+        <figure class="cmp sub" data-shot="hub-oauth-start">
+          <figcaption>弹出时：一个主按钮</figcaption>
+          <div class="ui-dialog static" role="dialog" aria-labelledby="dlg-supa-start">
+            <div class="ui-dialog-h"><span class="ui-logo sm"><i data-b="supabase" class="s16"></i></span><h3 id="dlg-supa-start">连接 Supabase 账户</h3><button class="ui-iconbtn x" aria-label="关闭"><i data-i="x"></i></button></div>
+            <div class="ui-dialog-b"><div class="ui-target"><span class="what">将在浏览器打开</span><span class="ui-cmd">supabase.com</span></div></div>
+            <div class="ui-dialog-f"><button class="ui-btn ui-btn--ghost ui-btn--sm">取消</button><button class="ui-btn ui-btn--primary ui-btn--sm"><i data-i="external" class="s14"></i>去授权</button></div>
+          </div>
+        </figure>
+        <figure class="cmp sub" data-shot="hub-oauth-client-error">
+          <figcaption>服务方报错：立即停止等待，给出原因与下一步</figcaption>
+          <div class="ui-dialog static" role="alertdialog" aria-labelledby="dlg-supa-err">
+            <div class="ui-dialog-h"><span class="ui-logo sm"><i data-b="supabase" class="s16"></i></span><h3 id="dlg-supa-err">连接 Supabase 账户</h3><button class="ui-iconbtn x" aria-label="关闭"><i data-i="x"></i></button></div>
+            <div class="ui-dialog-b"><div class="ui-notice error" role="alert"><i data-i="circle-x" class="s16"></i><div class="tx">Supabase 未识别此连接器的授权客户端<div class="mono faint" style="margin-top:2px">Unrecognized client_id</div></div></div></div>
+            <div class="ui-dialog-f"><button class="ui-btn ui-btn--secondary ui-btn--sm"><i data-i="copy" class="s14"></i>复制诊断码</button><button class="ui-btn ui-btn--primary ui-btn--sm"><i data-i="refresh" class="s14"></i>重置授权配置并重试</button></div>
+          </div>
+        </figure>
+        <figure class="cmp w300" data-shot="hub-oauth-cancelled">
+          <figcaption>点「取消」：落到「待授权」，入口留在原处</figcaption>
+          <div class="mx-side" style="margin-bottom:12px"><div class="cs-item"><i data-b="supabase" class="s16"></i><span class="lbl">Supabase</span><span class="ui-status warning xs"><i class="d"></i>待授权</span></div></div>
+          <div class="ui-dir" style="margin:0"><span class="ui-logo"><i data-b="supabase"></i></span><div class="tx"><div class="nm">Supabase</div></div><button class="ui-btn ui-btn--secondary ui-btn--sm act">去授权</button></div>
+        </figure>
+      </div>
+    </div>
+
+    <!-- 阶段 3 · 4:连接工具与单一状态 -->
+    <div class="fx-stage" id="hub-stage-status">
+      <h3 class="fx-h3"><span class="fx-no">3·4</span>只连接这一项；「账户」与「工具连接」分两行，处处同一个结论</h3>
+      <div class="fx-frame" data-shot="hub-stage-enabled">
+        <div class="fr" data-mode="extensions" data-hub="enabled" data-active="Supabase">
+          <div class="box">
+            <div class="main">
+              <div class="page ui-scrollable"><div class="page-in fluid">
+                <div class="ui-entity" style="margin-bottom:20px">
+                  <span class="ui-logo lg"><i data-b="supabase" class="s24"></i></span>
+                  <div class="tx"><h2>Supabase<span class="ui-status pill xs success" style="font-weight:400"><i class="d"></i>已启用</span></h2><div class="sub"><span><i data-i="globe" class="s12"></i> mcp.supabase.com</span><span>来自 Supabase 官方</span></div></div>
+                  <div class="acts"><button class="ui-btn ui-btn--secondary ui-btn--sm"><i data-i="refresh" class="s14"></i>测试连接</button><button class="ui-iconbtn bordered" aria-label="Supabase 更多操作"><i data-i="more"></i></button></div>
+                </div>
+                <dl class="ui-kv rows">
+                  <div><dt>账户</dt><dd><span class="ui-status success only" role="img" aria-label="正常"><i class="d"></i></span><b>已授权</b><span class="faint">zian@alpha.dev</span></dd><div class="acts"><button class="ui-btn ui-btn--ghost ui-btn--sm">切换账户</button></div></div>
+                  <div><dt>工具连接</dt><dd><span class="ui-status success only" role="img" aria-label="正常"><i class="d"></i></span><b>已连接</b><span class="faint"><span class="num">12</span> 个工具可用</span></dd></div>
+                </dl>
+                <div class="ui-tabs" role="tablist" style="margin:20px 0 16px"><span class="ui-tab" role="tab" tabindex="0" aria-selected="true">工具</span><span class="ui-tab" role="tab" tabindex="-1" aria-selected="false">设置</span><span class="ui-tab" role="tab" tabindex="-1" aria-selected="false">调用记录</span></div>
+                <div class="ui-table-wrap">
+                  <div class="ui-table-bar"><div class="ui-input ui-input--search" style="width:200px;height:28px"><i data-i="search" class="s14"></i><span>搜索工具</span></div><div class="acts"><span class="faint" style="font-size:12px">全部工具</span><button class="ui-select sm">询问<i data-i="chevrons-up-down" class="s14 chev"></i></button></div></div>
+                  <table class="ui-table dense">
+                    <thead><tr><th>工具</th><th style="width:120px">风险</th><th style="width:140px">权限</th></tr></thead>
+                    <tbody>
+                      <tr><td>列出项目</td><td><span class="ui-risk low"><span class="bars"><i></i><i></i><i></i></span>低</span></td><td><button class="ui-select sm">启用<i data-i="chevrons-up-down" class="s14 chev"></i></button></td></tr>
+                      <tr><td>列出数据表</td><td><span class="ui-risk low"><span class="bars"><i></i><i></i><i></i></span>低</span></td><td><button class="ui-select sm">启用<i data-i="chevrons-up-down" class="s14 chev"></i></button></td></tr>
+                      <tr><td>查看表结构</td><td><span class="ui-risk low"><span class="bars"><i></i><i></i><i></i></span>低</span></td><td><button class="ui-select sm">启用<i data-i="chevrons-up-down" class="s14 chev"></i></button></td></tr>
+                      <tr><td>执行只读查询</td><td><span class="ui-risk low"><span class="bars"><i></i><i></i><i></i></span>低</span></td><td><button class="ui-select sm">启用<i data-i="chevrons-up-down" class="s14 chev"></i></button></td></tr>
+                      <tr><td>执行 SQL</td><td><span class="ui-risk high"><span class="bars"><i></i><i></i><i></i></span>高</span></td><td><button class="ui-select sm">询问<i data-i="chevrons-up-down" class="s14 chev"></i></button></td></tr>
+                      <tr><td>应用迁移</td><td><span class="ui-risk high"><span class="bars"><i></i><i></i><i></i></span>高</span></td><td><button class="ui-select sm">询问<i data-i="chevrons-up-down" class="s14 chev"></i></button></td></tr>
+                      <tr><td>列出迁移</td><td><span class="ui-risk low"><span class="bars"><i></i><i></i><i></i></span>低</span></td><td><button class="ui-select sm">启用<i data-i="chevrons-up-down" class="s14 chev"></i></button></td></tr>
+                      <tr><td>生成类型定义</td><td><span class="ui-risk low"><span class="bars"><i></i><i></i><i></i></span>低</span></td><td><button class="ui-select sm">启用<i data-i="chevrons-up-down" class="s14 chev"></i></button></td></tr>
+                      <tr><td>查看日志</td><td><span class="ui-risk low"><span class="bars"><i></i><i></i><i></i></span>低</span></td><td><button class="ui-select sm">启用<i data-i="chevrons-up-down" class="s14 chev"></i></button></td></tr>
+                      <tr><td>部署函数</td><td><span class="ui-risk mid"><span class="bars"><i></i><i></i><i></i></span>中</span></td><td><button class="ui-select sm">询问<i data-i="chevrons-up-down" class="s14 chev"></i></button></td></tr>
+                      <tr><td>创建开发分支</td><td><span class="ui-risk mid"><span class="bars"><i></i><i></i><i></i></span>中</span></td><td><button class="ui-select sm">询问<i data-i="chevrons-up-down" class="s14 chev"></i></button></td></tr>
+                      <tr><td>删除开发分支</td><td><span class="ui-risk high"><span class="bars"><i></i><i></i><i></i></span>高</span></td><td><button class="ui-select sm">停用<i data-i="chevrons-up-down" class="s14 chev"></i></button></td></tr>
+                    </tbody>
+                  </table>
+                  <div class="ui-table-foot"><span class="num">12 / 12 项</span></div>
+                </div>
+              </div></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="fx-matrix" role="group" aria-label="同一连接器在三处的状态" data-shot="hub-status-matrix">
+        <div class="mx-h">状态</div><div class="mx-h">左栏 · 已安装</div><div class="mx-h">详情 · 账户与工具连接</div><div class="mx-h">对话 · 问题提醒</div>
+        <div class="sep"></div>
+
+        <div class="mx-l">正在连接工具</div>
+        <div class="mx-side"><div class="cs-item"><i data-b="supabase" class="s16"></i><span class="lbl">Supabase</span><span class="op"><i data-i="loader" class="s12 spin"></i>正在连接工具</span></div></div>
+        <div class="mx-det"><dl class="ui-kv rows"><div><dt>账户</dt><dd><span class="ui-status success only" role="img" aria-label="正常"><i class="d"></i></span><b>已授权</b><span class="faint">zian@alpha.dev</span></dd></div><div><dt>工具连接</dt><dd><i data-i="loader" class="s14 spin" style="color:var(--a-info)"></i><b>正在连接</b></dd></div></dl></div>
+        <div class="none">没有提醒</div>
+        <div class="sep"></div>
+
+        <div class="mx-l">待授权</div>
+        <div class="mx-side"><div class="cs-item"><i data-b="supabase" class="s16"></i><span class="lbl">Supabase</span><span class="ui-status warning xs"><i class="d"></i>待授权</span></div></div>
+        <div class="mx-det"><dl class="ui-kv rows"><div><dt>账户</dt><dd><span class="ui-status warning only" role="img" aria-label="需要处理"><i class="d"></i></span><b>未授权</b></dd><div class="acts"><button class="ui-btn ui-btn--primary ui-btn--sm">去授权</button></div></div><div><dt>工具连接</dt><dd><span class="ui-status idle only" role="img" aria-label="未开始"><i class="d"></i></span><span class="faint">授权后自动连接</span></dd></div></dl></div>
+        <div class="ui-notice warning"><i data-i="circle-alert" class="s16"></i><div class="tx">Supabase 需要授权</div><div class="acts"><button class="ui-btn ui-btn--secondary ui-btn--xs">去授权</button></div></div>
+        <div class="sep"></div>
+
+        <div class="mx-l">待配置</div>
+        <div class="mx-side"><div class="cs-item"><i data-i="building" class="s14"></i><span class="lbl">PitchBook</span><span class="ui-status warning xs"><i class="d"></i>待配置</span></div></div>
+        <div class="mx-det"><dl class="ui-kv rows"><div><dt>密钥</dt><dd><span class="ui-status warning only" role="img" aria-label="需要处理"><i class="d"></i></span><b>未填写</b></dd><div class="acts"><button class="ui-btn ui-btn--primary ui-btn--sm">填写密钥</button></div></div><div><dt>工具连接</dt><dd><span class="ui-status idle only" role="img" aria-label="未开始"><i class="d"></i></span><span class="faint">填写后自动连接</span></dd></div></dl></div>
+        <div class="ui-notice warning"><i data-i="circle-alert" class="s16"></i><div class="tx">PitchBook 缺少密钥</div><div class="acts"><button class="ui-btn ui-btn--secondary ui-btn--xs">填写密钥</button></div></div>
+        <div class="sep"></div>
+
+        <div class="mx-l">已授权 · 工具未连接</div>
+        <div class="mx-side"><div class="cs-item"><i data-b="supabase" class="s16"></i><span class="lbl">Supabase</span><span class="ui-status warning xs"><i class="d"></i>工具未连接</span></div></div>
+        <div class="mx-det"><dl class="ui-kv rows"><div><dt>账户</dt><dd><span class="ui-status success only" role="img" aria-label="正常"><i class="d"></i></span><b>已授权</b><span class="faint">zian@alpha.dev</span></dd></div><div><dt>工具连接</dt><dd><i data-i="unplug" class="s14" style="color:var(--a-warning)"></i><b>未连接</b></dd><div class="acts"><button class="ui-btn ui-btn--primary ui-btn--sm"><i data-i="refresh" class="s14"></i>重连</button></div></div></dl></div>
+        <div class="ui-notice warning"><i data-i="unplug" class="s16"></i><div class="tx">Supabase 工具未连接</div><div class="acts"><button class="ui-btn ui-btn--secondary ui-btn--xs">重连</button></div></div>
+        <div class="sep"></div>
+
+        <div class="mx-l">已启用</div>
+        <div class="mx-side"><div class="cs-item"><i data-b="supabase" class="s16"></i><span class="lbl">Supabase</span><span class="ui-status success only" role="img" aria-label="已启用"><i class="d"></i></span></div></div>
+        <div class="mx-det"><dl class="ui-kv rows"><div><dt>账户</dt><dd><span class="ui-status success only" role="img" aria-label="正常"><i class="d"></i></span><b>已授权</b><span class="faint">zian@alpha.dev</span></dd></div><div><dt>工具连接</dt><dd><span class="ui-status success only" role="img" aria-label="正常"><i class="d"></i></span><b>已连接</b><span class="faint"><span class="num">12</span> 个工具可用</span></dd></div></dl></div>
+        <div class="none">提醒自动消失</div>
+        <div class="sep"></div>
+
+        <div class="mx-l">启动异常（已隔离）</div>
+        <div class="mx-side"><div class="cs-item"><i data-b="supabase" class="s16"></i><span class="lbl">Supabase</span><span class="ui-status error xs"><i class="d"></i>启动异常</span></div></div>
+        <div class="mx-det"><dl class="ui-kv rows"><div><dt>账户</dt><dd><span class="ui-status success only" role="img" aria-label="正常"><i class="d"></i></span><b>已授权</b><span class="faint">zian@alpha.dev</span></dd></div><div><dt>工具连接</dt><dd><span class="ui-status error only" role="img" aria-label="异常"><i class="d"></i></span><b>已隔离</b><span class="faint">连续 <span class="num">3</span> 次启动失败</span></dd><div class="acts"><button class="ui-btn ui-btn--danger-ghost ui-btn--sm">移除</button><button class="ui-btn ui-btn--secondary ui-btn--sm">重试</button></div></div></dl></div>
+        <div class="ui-notice error"><i data-i="circle-x" class="s16"></i><div class="tx">Supabase 启动异常，已暂停</div><div class="acts"><button class="ui-btn ui-btn--secondary ui-btn--xs">重试</button></div></div>
+      </div>
+    </div>
+
+    <!-- 从本机其他工具导入 -->
+    <div class="fx-stage" id="hub-import">
+      <h3 class="fx-h3"><span class="fx-no">+</span>从本机其他工具导入：在「添加 ▾」里主动发起，启动时不再弹窗</h3>
+      <div class="fx-row" style="margin-top:0;margin-bottom:24px">
+        <figure class="cmp sub" data-shot="hub-add-menu">
+          <figcaption>入口：「添加 ▾」</figcaption>
+          <div class="ui-pop ui-menu static" role="menu" aria-label="添加">
+            <button class="ui-option" role="menuitem" tabindex="-1"><i data-i="folder-open" class="s14"></i>从文件夹添加</button>
+            <button class="ui-option" role="menuitem" tabindex="-1"><i data-i="link" class="s14"></i>从网址添加</button>
+            <div class="ui-pop-sep" role="separator"></div>
+            <button class="ui-option is-active" role="menuitem" tabindex="-1"><i data-i="download" class="s14"></i>从本机其他工具导入</button>
+          </div>
+        </figure>
+      </div>
+      <div class="fx-frame" data-shot="hub-import">
+        <div class="fr" data-mode="extensions" data-hub="import" data-active="连接器">
+          <div class="box">
+            <div class="main">
+              <div class="page"><div class="page-in fluid">
+                <div class="page-h"><h1>连接器</h1><div class="acts"><div class="ui-input ui-input--search ui-input--pill" style="width:240px"><i data-i="search" class="s14"></i><span>搜索连接器</span></div><button class="ui-btn ui-btn--primary ui-btn--pill" aria-haspopup="menu" aria-expanded="false">添加<i data-i="chevron-down" class="s14"></i></button></div></div>
+                <div class="sec-h">数据<i data-i="chevron-right" class="s14 chev"></i></div>
+                <div class="ui-catalog">
+                  <div class="ui-dir"><span class="ui-logo"><i data-b="supabase"></i></span><div class="tx"><div class="nm">Supabase</div><div class="ds">查询数据库、管理表与迁移</div></div><button class="ui-iconbtn act" aria-label="Supabase 更多操作"><i data-i="more"></i></button></div>
+                  <div class="ui-dir"><span class="ui-logo"><i data-i="building" class="s20"></i></span><div class="tx"><div class="nm">PitchBook<span class="ui-status pill xs warning"><i class="d"></i>待配置</span></div><div class="ds">公司、交易与投资人数据</div></div><button class="ui-btn ui-btn--secondary ui-btn--sm act">填写密钥</button></div>
+                </div>
+              </div></div>
+            </div>
+            <div class="ui-scrim under-sheet"></div>
+            <aside class="ui-sheet w560" role="dialog" aria-modal="true" aria-labelledby="imp-h" data-import>
+              <div class="ui-sheet-h"><h3 id="imp-h">从本机其他工具导入</h3><span class="grow"></span><button class="ui-iconbtn" aria-label="关闭"><i data-i="x"></i></button></div>
+              <div class="ui-sheet-b flush">
+                <div style="padding:12px 20px 8px"><div class="ui-seg sm" role="radiogroup" aria-label="来源"><button class="ui-seg-item" role="radio" aria-checked="true">全部 <span class="cnt num">9</span></button><button class="ui-seg-item" role="radio" aria-checked="false">Claude Code <span class="cnt num">6</span></button><button class="ui-seg-item" role="radio" aria-checked="false">Codex <span class="cnt num">3</span></button></div></div>
+                <table class="ui-table">
+                  <thead><tr><th class="ck"><span class="ui-check" role="checkbox" tabindex="0" aria-checked="mixed" aria-label="全选" data-check-all><i data-i="check" class="c"></i><i data-i="minus" class="m"></i></span></th><th>名称</th><th style="width:120px">来自</th><th class="n" style="width:72px">组件</th></tr></thead>
+                  <tbody>
+                    <tr><td class="ck"><span class="ui-check" role="checkbox" tabindex="0" aria-checked="true" aria-label="选择 code-review" data-n="4"><i data-i="check" class="c"></i><i data-i="minus" class="m"></i></span></td><td>code-review</td><td class="dim">Claude Code</td><td class="n">4</td></tr>
+                    <tr><td class="ck"><span class="ui-check" role="checkbox" tabindex="0" aria-checked="false" aria-label="选择 feature-dev" data-n="7"><i data-i="check" class="c"></i><i data-i="minus" class="m"></i></span></td><td>feature-dev</td><td class="dim">Claude Code</td><td class="n">7</td></tr>
+                    <tr><td class="ck"><span class="ui-check" role="checkbox" tabindex="0" aria-checked="true" aria-label="选择 frontend-design" data-n="1"><i data-i="check" class="c"></i><i data-i="minus" class="m"></i></span></td><td>frontend-design</td><td class="dim">Claude Code</td><td class="n">1</td></tr>
+                    <tr><td class="ck"><span class="ui-check" role="checkbox" tabindex="0" aria-checked="false" aria-label="选择 hookify" data-n="3"><i data-i="check" class="c"></i><i data-i="minus" class="m"></i></span></td><td>hookify</td><td class="dim">Claude Code</td><td class="n">3</td></tr>
+                    <tr><td class="ck"><span class="ui-check" role="checkbox" tabindex="0" aria-checked="false" aria-label="选择 pr-review-toolkit" data-n="6"><i data-i="check" class="c"></i><i data-i="minus" class="m"></i></span></td><td>pr-review-toolkit</td><td class="dim">Claude Code</td><td class="n">6</td></tr>
+                    <tr><td class="ck"><span class="ui-check" role="checkbox" tabindex="0" aria-checked="false" aria-label="选择 security-guidance" data-n="2"><i data-i="check" class="c"></i><i data-i="minus" class="m"></i></span></td><td>security-guidance</td><td class="dim">Claude Code</td><td class="n">2</td></tr>
+                    <tr><td class="ck"><span class="ui-check" role="checkbox" tabindex="0" aria-checked="false" aria-label="选择 context7" data-n="1"><i data-i="check" class="c"></i><i data-i="minus" class="m"></i></span></td><td>context7</td><td class="dim">Codex</td><td class="n">1</td></tr>
+                    <tr><td class="ck"><span class="ui-check" role="checkbox" tabindex="0" aria-checked="false" aria-label="选择 playwright" data-n="1"><i data-i="check" class="c"></i><i data-i="minus" class="m"></i></span></td><td>playwright</td><td class="dim">Codex</td><td class="n">1</td></tr>
+                    <tr><td class="ck"></td><td><span style="display:inline-flex;align-items:center;gap:8px">github<span class="ui-badge outline">已安装</span></span></td><td class="dim">Codex</td><td class="n dim">1</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <div class="ui-sheet-f"><span class="faint num" style="margin-right:auto;font-size:12px" data-import-count>已选 2 项 · 5 个组件</span><button class="ui-btn ui-btn--secondary ui-btn--sm">取消</button><button class="ui-btn ui-btn--primary ui-btn--sm" data-import-go>导入所选</button></div>
+            </aside>
+          </div>
+        </div>
+      </div>
+      <p class="fx-cap">打开时全部不勾选；这里是勾选两项之后。已在 Code Puppy 里的项不能再选。</p>
+    </div>
+
+    <!-- 在对话里安装 -->
+    <div class="fx-stage" id="hub-in-chat">
+      <h3 class="fx-h3"><span class="fx-no">+</span>在对话里安装：专用安装卡带来源，上下文只列 Code Puppy 自己的规则与技能</h3>
+      <div class="fx-frame" data-shot="hub-in-chat">
+        <div class="fr" data-mode="chat" data-active="接入 Supabase 数据" data-title="Alpha|接入 Supabase 数据">
+          <div class="box">
+            <div class="main">
+              <div class="tlv">
+                <div class="tlv-in">
+                  <div class="msg-user">帮我把 Supabase 连接器装上，然后看看 orders 表的结构。</div>
+                  <div class="msg-ai">
+                    <span class="ui-step-h"><i data-i="chevron-right" class="s14"></i>已处理 <span class="num">3</span> 步 · <span class="num">41 秒</span></span>
+                    <p style="margin-top:8px">已从定制中心安装 Supabase，账户授权完成后连上了 12 个工具。</p>
+                  </div>
+                  <div class="ui-tool">
+                    <div class="ui-tool-h"><i data-i="package" class="s14 muted"></i><span class="nm">安装扩展</span><span class="arg">Supabase</span><div class="acts"><span class="ui-prov"><i data-i="monitor" class="s12"></i>本地 · 定制中心</span><span class="ui-status success only" role="img" aria-label="完成"><i class="d"></i></span></div></div>
+                    <div class="ui-tool-b plain"><span class="ui-logo sm"><i data-b="supabase" class="s16"></i></span><span><b>Supabase</b> <span class="faint">连接器 · <span class="num">12</span> 个工具</span></span><span class="ui-status pill xs success"><i class="d"></i>已启用</span><div class="acts"><button class="ui-btn ui-btn--ghost ui-btn--xs">在定制中心查看<i data-i="arrow-up-right" class="s12"></i></button></div></div>
+                  </div>
+                  <div class="ui-tool" style="width:fit-content;min-width:360px"><div class="ui-tool-h"><i data-i="table" class="s14 muted"></i><span class="nm">查看表结构</span><span class="arg">public.orders</span><div class="acts"><span class="ui-prov"><i data-b="supabase" class="s12"></i>远程 · mcp.supabase.com</span><span class="ui-status running only" role="img" aria-label="进行中"><i class="d"></i></span></div></div></div>
+                </div>
+                <div class="tlv-fade"></div>
+              </div>
+              <div class="dock"><div class="dock-in" style="position:relative">
+                <div class="ui-composer"><div class="in">继续输入…</div><div class="row"><button class="cbtn icon" aria-label="添加"><i data-i="plus"></i></button><button class="cbtn"><i data-b="anthropic" class="s14"></i>Claude Opus 5.5<i data-i="chevron-down" class="s12 chev"></i></button><button class="cbtn perm-ask"><i data-i="shield" class="s14"></i>请求审批<i data-i="chevron-down" class="s12 chev"></i></button><span class="grow"></span><button class="cbtn icon" aria-label="语音"><i data-i="mic"></i></button><button class="send is-stop" aria-label="停止"><i data-i="square" class="s14"></i></button></div></div>
+                <div class="ui-tray"><button class="cbtn"><i data-i="folder" class="s12"></i>Alpha</button><span class="grow"></span>
+                  <button class="cbtn is-open" aria-haspopup="dialog" aria-expanded="true" aria-label="上下文用量 43%"><svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6" fill="none" stroke="var(--a-bg-inset)" stroke-width="2.2"/><circle cx="8" cy="8" r="6" fill="none" stroke="var(--a-text-secondary)" stroke-width="2.2" stroke-dasharray="16.2 38" transform="rotate(-90 8 8)"/></svg><span class="num">43%</span></button>
+                </div>
+                    <div class="ui-popover at-tray" role="dialog" aria-labelledby="ctx-h" style="width:320px;padding:6px">
+                      <div style="padding:8px 8px 4px"><h4 id="ctx-h" style="margin:0 0 10px">上下文 · 本次带入</h4>
+                        <div class="ui-meter"><div class="ui-meter-bar stack"><i class="c5" style="width:6%"></i><i class="c1" style="width:9%"></i><i class="c2" style="width:28%"></i></div><div class="ui-meter-f"><span>已用 <span class="num">8.6 万</span></span><span class="num">共 20 万</span></div></div>
+                      </div>
+                      <div class="ui-pop-sep"></div>
+                      <div class="ui-pop-label"><i style="display:inline-block;width:8px;height:8px;border-radius:2px;background:var(--a-chart-5);margin-right:6px"></i>规则</div>
+                      <div class="ui-option"><i data-i="user" class="s14 lead"></i>Code Puppy 身份<span class="meta num">0.3 万</span></div>
+                      <div class="ui-option"><i data-i="notebook" class="s14 lead"></i>Code Puppy 行为规则<span class="meta num">0.9 万</span></div>
+                      <div class="ui-pop-label"><i style="display:inline-block;width:8px;height:8px;border-radius:2px;background:var(--a-chart-1);margin-right:6px"></i>技能</div>
+                      <div class="ui-option"><i data-i="book" class="s14 lead"></i>customize-codepuppy<span class="meta num">0.8 万</span></div>
+                      <div class="ui-option"><i data-i="book" class="s14 lead"></i>codepuppy-workspace<span class="meta num">0.6 万</span></div>
+                      <div class="ui-option"><i data-i="book" class="s14 lead"></i>codepuppy-diagnostics<span class="meta num">0.4 万</span></div>
+                      <div class="ui-pop-label"><i style="display:inline-block;width:8px;height:8px;border-radius:2px;background:var(--a-chart-2);margin-right:6px"></i>对话</div>
+                      <div class="ui-option"><i data-i="message" class="s14 lead"></i>本次对话<span class="meta num">5.6 万</span></div>
+                    </div>
+              </div></div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="fx-row">
+        <figure class="cmp sub" data-shot="hub-install-approval">
+          <figcaption>安装前的确认：每次都问，所以只有两个按钮</figcaption>
+          <div class="ui-approval" style="width:560px">
+            <div class="ui-approval-h"><span class="ui-logo sm"><i data-b="supabase" class="s16"></i></span><b>安装 Supabase 连接器？</b><span class="ui-risk mid"><span class="bars"><i></i><i></i><i></i></span>中</span><span class="grow"></span><span class="ui-prov"><i data-i="monitor" class="s12"></i>本地 · 定制中心</span></div>
+            <div class="ui-approval-b"><dl class="ui-kvlist"><dt>来源</dt><dd>目录 · Supabase 官方</dd><dt>内容</dt><dd>1 个连接器 · <span class="num">12</span> 个工具</dd><dt>需要</dt><dd>登录 Supabase 账户</dd></dl></div>
+            <div class="ui-approval-f end"><button class="ui-btn ui-btn--ghost ui-btn--sm">拒绝</button><button class="ui-btn ui-btn--primary ui-btn--sm">允许一次</button></div>
+          </div>
+        </figure>
+      </div>
+    </div>
+  </section>
+
+  <!-- ═══════════════════ 3 · 统一三键审批与设置 ═══════════════════ -->
+  <section class="fx-sec" id="unified-permissions-and-settings">
+    <h2>审批 · 拒绝 / 始终允许 / 允许一次，与设置闭环 <code>#unified-permissions-and-settings</code></h2>
+    <p class="fx-note">联网与工具、文件夹、命令用同一张卡：标题与风险、一行目标、右下三键。点「始终允许」后在设置 · 工具与网络里可见、可移除。</p>
+
+    <div class="fx-stage" id="perm-window-network">
+      <h3 class="fx-h3">窗口顶部的联网批准（最宽 440）</h3>
+      <div class="fx-frame" data-shot="perm-window-network">
+        <div class="fr" data-mode="extensions" data-hub="pbconnect" data-active="PitchBook">
+          <div class="box">
+            <div class="main">
+              <div class="page"><div class="page-in fluid">
+                <div class="ui-entity" style="margin-bottom:20px">
+                  <span class="ui-logo lg"><i data-i="building" class="s24"></i></span>
+                  <div class="tx"><h2>PitchBook<span class="ui-status pill xs running" style="font-weight:400"><i data-i="loader" class="s12 spin"></i>正在连接工具</span></h2><div class="sub"><span><i data-i="globe" class="s12"></i> mcp.pitchbook.com</span><span>来自 PitchBook 官方</span></div></div>
+                  <div class="acts"><button class="ui-iconbtn bordered" aria-label="PitchBook 更多操作"><i data-i="more"></i></button></div>
+                </div>
+                <dl class="ui-kv rows">
+                  <div><dt>密钥</dt><dd><span class="ui-status success only" role="img" aria-label="正常"><i class="d"></i></span><b>已填写</b><span class="faint mono">pb_live_····8a3c</span></dd><div class="acts"><button class="ui-btn ui-btn--ghost ui-btn--sm">更换</button></div></div>
+                  <div><dt>工具连接</dt><dd><i data-i="loader" class="s14 spin" style="color:var(--a-info)"></i><b>正在连接</b></dd></div>
+                </dl>
+                <div class="ui-tabs" role="tablist" style="margin:20px 0 16px"><span class="ui-tab" role="tab" tabindex="0" aria-selected="true">工具</span><span class="ui-tab" role="tab" tabindex="-1" aria-selected="false">设置</span><span class="ui-tab" role="tab" tabindex="-1" aria-selected="false">调用记录</span></div>
+                <div class="ui-table-wrap" aria-busy="true">
+                  <table class="ui-table dense"><thead><tr><th>工具</th><th style="width:120px">风险</th><th style="width:140px">权限</th></tr></thead>
+                    <tbody>
+                      <tr><td><span class="ui-skel" style="width:140px;height:10px"></span></td><td><span class="ui-skel" style="width:40px;height:10px"></span></td><td><span class="ui-skel" style="width:72px;height:10px"></span></td></tr>
+                      <tr><td><span class="ui-skel" style="width:110px;height:10px"></span></td><td><span class="ui-skel" style="width:40px;height:10px"></span></td><td><span class="ui-skel" style="width:72px;height:10px"></span></td></tr>
+                      <tr><td><span class="ui-skel" style="width:160px;height:10px"></span></td><td><span class="ui-skel" style="width:40px;height:10px"></span></td><td><span class="ui-skel" style="width:72px;height:10px"></span></td></tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div></div>
+            </div>
+          </div>
+          <div class="a-network-egress-host" data-egress-host>
+            <section class="ui-approval" aria-labelledby="net-h-1">
+              <div class="ui-approval-h"><i data-i="globe" class="s16 muted"></i><b id="net-h-1">批准联网</b><span class="ui-risk unknown"><span class="bars"><i></i><i></i><i></i></span>风险未知</span><span class="grow"></span><span class="ui-prov"><i data-i="building" class="s12"></i>PitchBook</span></div>
+              <div class="ui-approval-b"><div class="ui-target"><span class="ui-cmd">mcp.pitchbook.com:443</span><span class="ui-badge outline">pitchbook.com 含子域</span></div></div>
+              <div class="ui-approval-f end"><button class="ui-btn ui-btn--ghost ui-btn--sm">拒绝</button><button class="ui-btn ui-btn--secondary ui-btn--sm">始终允许</button><button class="ui-btn ui-btn--primary ui-btn--sm">允许一次</button></div>
+            </section>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="fx-stage" id="perm-folder-in-chat">
+      <h3 class="fx-h3">对话里的工具、文件夹审批（默认工作区也能「始终允许」）</h3>
+      <div class="fx-frame" data-shot="perm-folder-in-chat">
+        <div class="fr" data-mode="chat" data-active="整理市场数据" data-title="Alpha|整理市场数据">
+          <div class="box">
+            <div class="main">
+              <div class="tlv">
+                <div class="tlv-in">
+                  <div class="msg-user">把桌面 market-data 文件夹里的 CSV 合并成一张表，按月份汇总销量。</div>
+                  <div class="msg-ai">
+                    <span class="ui-step-h"><i data-i="chevron-right" class="s14"></i>已处理 <span class="num">1</span> 步 · <span class="num">6 秒</span></span>
+                    <p style="margin-top:8px">文件夹在当前工作区之外，读取前需要你确认。</p>
+                  </div>
+                  <div class="ui-tool" style="width:fit-content;min-width:360px"><div class="ui-tool-h"><i data-i="folder-open" class="s14 muted"></i><span class="nm">列出目录</span><span class="arg">~/Desktop/market-data</span><div class="acts"><span class="ui-prov"><i data-i="monitor" class="s12"></i>本机</span><span class="ui-status pending only" role="img" aria-label="等你确认"><i class="d"></i></span></div></div></div>
+                </div>
+                <div class="tlv-fade"></div>
+              </div>
+              <div class="dock"><div class="dock-in">
+                <section class="ui-approval" aria-labelledby="fold-h">
+                  <div class="ui-approval-h"><i data-i="folder-open" class="s16 muted"></i><b id="fold-h">允许这次操作吗？</b><span class="ui-risk mid"><span class="bars"><i></i><i></i><i></i></span>中</span><span class="grow"></span><span class="ui-prov"><i data-i="monitor" class="s12"></i>本机</span></div>
+                  <div class="ui-approval-b"><div class="ui-target"><span class="what">读取工作区外文件夹</span><span class="ui-cmd">/Users/zian/Desktop/market-data</span></div></div>
+                  <div class="ui-approval-f end"><button class="ui-btn ui-btn--ghost ui-btn--sm">拒绝</button><button class="ui-btn ui-btn--secondary ui-btn--sm">始终允许</button><button class="ui-btn ui-btn--primary ui-btn--sm">允许一次</button></div>
+                </section>
+                <div class="ui-composer"><div class="in">继续输入…</div><div class="row"><button class="cbtn icon" aria-label="添加"><i data-i="plus"></i></button><button class="cbtn"><i data-b="anthropic" class="s14"></i>Claude Opus 5.5<i data-i="chevron-down" class="s12 chev"></i></button><button class="cbtn perm-ask"><i data-i="shield" class="s14"></i>请求审批<i data-i="chevron-down" class="s12 chev"></i></button><span class="grow"></span><button class="cbtn icon" aria-label="语音"><i data-i="mic"></i></button><button class="send is-stop" aria-label="停止"><i data-i="square" class="s14"></i></button></div></div>
+                <div class="ui-tray"><button class="cbtn"><i data-i="folder" class="s12"></i>Alpha</button><span class="grow"></span></div>
+              </div></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="fx-stage" id="perm-card-variants">
+      <h3 class="fx-h3">同一张卡的几种情形（实际宽度 440）</h3>
+      <div class="fx-row" style="margin-top:0">
+        <figure class="cmp sub" data-shot="perm-network-440">
+          <figcaption>联网 · 三键</figcaption>
+          <div class="fx-ruler"><span class="num">440</span></div>
+          <div class="a-network-egress-host static" data-egress-host>
+            <section class="ui-approval" aria-labelledby="net-h-2">
+              <div class="ui-approval-h"><i data-i="globe" class="s16 muted"></i><b id="net-h-2">批准联网</b><span class="ui-risk unknown"><span class="bars"><i></i><i></i><i></i></span>风险未知</span><span class="grow"></span><span class="ui-prov"><i data-b="supabase" class="s12"></i>Supabase</span></div>
+              <div class="ui-approval-b"><div class="ui-target"><span class="ui-cmd">db.xkqmrvtl.supabase.co:5432</span><span class="ui-badge outline">supabase.co 含子域</span></div></div>
+              <div class="ui-approval-f end"><button class="ui-btn ui-btn--ghost ui-btn--sm">拒绝</button><button class="ui-btn ui-btn--secondary ui-btn--sm">始终允许</button><button class="ui-btn ui-btn--primary ui-btn--sm">允许一次</button></div>
+            </section>
+          </div>
+        </figure>
+        <figure class="cmp sub" data-shot="perm-folder-440">
+          <figcaption>文件夹 · 三键</figcaption>
+          <div class="fx-ruler"><span class="num">440</span></div>
+          <div class="a-network-egress-host static" data-egress-host>
+            <section class="ui-approval" aria-labelledby="fold-h-2">
+              <div class="ui-approval-h"><i data-i="folder-open" class="s16 muted"></i><b id="fold-h-2">允许这次操作吗？</b><span class="ui-risk mid"><span class="bars"><i></i><i></i><i></i></span>中</span><span class="grow"></span><span class="ui-prov"><i data-i="monitor" class="s12"></i>本机</span></div>
+              <div class="ui-approval-b"><div class="ui-target"><span class="what">读取工作区外文件夹</span><span class="ui-cmd">/Users/zian/Desktop/market-data</span></div></div>
+              <div class="ui-approval-f end"><button class="ui-btn ui-btn--ghost ui-btn--sm">拒绝</button><button class="ui-btn ui-btn--secondary ui-btn--sm">始终允许</button><button class="ui-btn ui-btn--primary ui-btn--sm">允许一次</button></div>
+            </section>
+          </div>
+        </figure>
+        <figure class="cmp sub" data-shot="perm-long-host">
+          <figcaption>长地址：在卡内换行，不截断</figcaption>
+          <div class="fx-ruler"><span class="num">440</span></div>
+          <div class="a-network-egress-host static" data-egress-host>
+            <section class="ui-approval" aria-labelledby="net-h-3">
+              <div class="ui-approval-h"><i data-i="globe" class="s16 muted"></i><b id="net-h-3">批准联网</b><span class="ui-risk unknown"><span class="bars"><i></i><i></i><i></i></span>风险未知</span><span class="grow"></span><span class="ui-prov"><i data-i="building" class="s12"></i>PitchBook</span></div>
+              <div class="ui-approval-b"><div class="ui-target"><span class="ui-cmd">api.eu-west-1.data-gateway.pitchbook-enterprise.com:443</span><span class="ui-badge outline">pitchbook-enterprise.com 含子域</span></div></div>
+              <div class="ui-approval-f end"><button class="ui-btn ui-btn--ghost ui-btn--sm">拒绝</button><button class="ui-btn ui-btn--secondary ui-btn--sm">始终允许</button><button class="ui-btn ui-btn--primary ui-btn--sm">允许一次</button></div>
+            </section>
+          </div>
+        </figure>
+        <figure class="cmp sub" data-shot="perm-every-time">
+          <figcaption>每次都要问的操作 · 两键</figcaption>
+          <div class="fx-ruler"><span class="num">440</span></div>
+          <div class="a-network-egress-host static" data-egress-host>
+            <section class="ui-approval" aria-labelledby="cmd-h">
+              <div class="ui-approval-h"><i data-i="terminal" class="s16 muted"></i><b id="cmd-h">运行这条命令？</b><span class="ui-risk high"><span class="bars"><i></i><i></i><i></i></span>高</span><span class="grow"></span><span class="ui-prov"><i data-i="monitor" class="s12"></i>本机</span></div>
+              <div class="ui-approval-b"><div class="ui-target"><span class="ui-cmd"><span class="p">$</span>rm -rf ./build ./dist</span></div></div>
+              <div class="ui-approval-f end"><button class="ui-btn ui-btn--ghost ui-btn--sm">拒绝</button><button class="ui-btn ui-btn--primary ui-btn--sm">允许一次</button></div>
+            </section>
+          </div>
+        </figure>
+      </div>
+    </div>
+
+    <div class="fx-stage" id="perm-settings">
+      <h3 class="fx-h3">设置 · 工具与网络：一页看全，滚到底能操作最后一项</h3>
+      <div class="fx-frame" data-shot="perm-settings">
+        <div class="fr" data-mode="settings" data-active="工具与网络">
+          <div class="box"><div class="main on-subtle">
+            <div class="page ui-scrollable" data-scroll-check data-scroll-end><div class="page-in centered sticky-top">
+              <div class="page-h sticky"><h1>工具与网络</h1><div class="acts"><div class="ui-seg" role="radiogroup" aria-label="范围"><button class="ui-seg-item" role="radio" aria-checked="true">全局</button><button class="ui-seg-item" role="radio" aria-checked="false">codepuppy</button></div><div class="ui-input ui-input--search" style="width:180px"><i data-i="search" class="s14"></i><span>搜索</span></div></div></div>
+              <div class="sg-title">本地工具<span class="acts faint num" style="font-size:12px">21</span></div>
+              <div class="sg">
+                <div class="sr-row compact"><i data-i="file-text" class="s14 muted"></i><div class="l"><div class="t">读取文件</div></div><div class="r"><button class="ui-select sm">启用<i data-i="chevrons-up-down" class="s14 chev"></i></button></div></div>
+                <div class="sr-row compact"><i data-i="pencil" class="s14 muted"></i><div class="l"><div class="t">写入文件</div></div><div class="r"><button class="ui-select sm">询问<i data-i="chevrons-up-down" class="s14 chev"></i></button></div></div>
+                <div class="sr-row compact"><i data-i="file-code" class="s14 muted"></i><div class="l"><div class="t">编辑文件</div></div><div class="r"><button class="ui-select sm">询问<i data-i="chevrons-up-down" class="s14 chev"></i></button></div></div>
+                <div class="sr-row compact"><i data-i="git-compare" class="s14 muted"></i><div class="l"><div class="t">应用补丁</div></div><div class="r"><button class="ui-select sm">询问<i data-i="chevrons-up-down" class="s14 chev"></i></button></div></div>
+                <div class="sr-row compact"><i data-i="search" class="s14 muted"></i><div class="l"><div class="t">查找文件</div></div><div class="r"><button class="ui-select sm">启用<i data-i="chevrons-up-down" class="s14 chev"></i></button></div></div>
+                <div class="sr-row compact"><i data-i="search" class="s14 muted"></i><div class="l"><div class="t">搜索文件内容</div></div><div class="r"><button class="ui-select sm">启用<i data-i="chevrons-up-down" class="s14 chev"></i></button></div></div>
+                <div class="sr-row compact"><i data-i="folder" class="s14 muted"></i><div class="l"><div class="t">列出目录</div></div><div class="r"><button class="ui-select sm">启用<i data-i="chevrons-up-down" class="s14 chev"></i></button></div></div>
+                <div class="sr-row compact"><i data-i="terminal" class="s14 muted"></i><div class="l"><div class="t">运行命令</div></div><div class="r"><button class="ui-select sm">询问<i data-i="chevrons-up-down" class="s14 chev"></i></button></div></div>
+                <div class="sr-row compact"><i data-i="activity" class="s14 muted"></i><div class="l"><div class="t">后台任务</div></div><div class="r"><button class="ui-select sm">询问<i data-i="chevrons-up-down" class="s14 chev"></i></button></div></div>
+                <div class="sr-row compact"><i data-i="square-terminal" class="s14 muted"></i><div class="l"><div class="t">终端会话</div></div><div class="r"><button class="ui-select sm">询问<i data-i="chevrons-up-down" class="s14 chev"></i></button></div></div>
+                <div class="sr-row compact"><i data-i="globe" class="s14 muted"></i><div class="l"><div class="t">读取网页</div></div><div class="r"><button class="ui-select sm">询问<i data-i="chevrons-up-down" class="s14 chev"></i></button></div></div>
+                <div class="sr-row compact"><i data-i="compass" class="s14 muted"></i><div class="l"><div class="t">联网搜索</div></div><div class="r"><button class="ui-select sm">启用<i data-i="chevrons-up-down" class="s14 chev"></i></button></div></div>
+                <div class="sr-row compact"><i data-i="image" class="s14 muted"></i><div class="l"><div class="t">读取图片</div></div><div class="r"><button class="ui-select sm">启用<i data-i="chevrons-up-down" class="s14 chev"></i></button></div></div>
+                <div class="sr-row compact"><i data-i="monitor" class="s14 muted"></i><div class="l"><div class="t">截取屏幕</div></div><div class="r"><button class="ui-select sm">询问<i data-i="chevrons-up-down" class="s14 chev"></i></button></div></div>
+                <div class="sr-row compact"><i data-i="list-tree" class="s14 muted"></i><div class="l"><div class="t">管理待办</div></div><div class="r"><button class="ui-select sm">启用<i data-i="chevrons-up-down" class="s14 chev"></i></button></div></div>
+                <div class="sr-row compact"><i data-i="circle-help" class="s14 muted"></i><div class="l"><div class="t">向你提问</div></div><div class="r"><button class="ui-select sm">启用<i data-i="chevrons-up-down" class="s14 chev"></i></button></div></div>
+                <div class="sr-row compact"><i data-i="bot" class="s14 muted"></i><div class="l"><div class="t">调用子助手</div></div><div class="r"><button class="ui-select sm">启用<i data-i="chevrons-up-down" class="s14 chev"></i></button></div></div>
+                <div class="sr-row compact"><i data-i="notebook" class="s14 muted"></i><div class="l"><div class="t">读取笔记本</div></div><div class="r"><button class="ui-select sm">启用<i data-i="chevrons-up-down" class="s14 chev"></i></button></div></div>
+                <div class="sr-row compact"><i data-i="cpu" class="s14 muted"></i><div class="l"><div class="t">检索可用模型</div></div><div class="r"><button class="ui-select sm">启用<i data-i="chevrons-up-down" class="s14 chev"></i></button></div></div>
+                <div class="sr-row compact"><i data-i="layers" class="s14 muted"></i><div class="l"><div class="t">读取连接器资源</div></div><div class="r"><button class="ui-select sm">启用<i data-i="chevrons-up-down" class="s14 chev"></i></button></div></div>
+                <div class="sr-row compact"><i data-i="git-branch" class="s14 muted"></i><div class="l"><div class="t">会话与工作树</div></div><div class="r"><button class="ui-select sm">询问<i data-i="chevrons-up-down" class="s14 chev"></i></button></div></div>
+              </div>
+              <div class="sg-title">已允许的文件夹与命令<span class="acts faint num" style="font-size:12px">3</span></div>
+              <div class="ui-table-wrap">
+                <table class="ui-table dense">
+                  <thead><tr><th style="width:64px">类型</th><th>内容</th><th style="width:96px">范围</th><th style="width:88px">加入</th><th class="row-act" style="width:64px"></th></tr></thead>
+                  <tbody>
+                    <tr><td class="dim">文件夹</td><td class="mono">~/Desktop/market-data</td><td>全局</td><td class="num dim">今天 10:42</td><td class="row-act"><button class="ui-btn ui-btn--ghost ui-btn--xs">移除</button></td></tr>
+                    <tr><td class="dim">命令</td><td class="mono">pnpm test</td><td>codepuppy</td><td class="num dim">12-05</td><td class="row-act"><button class="ui-btn ui-btn--ghost ui-btn--xs">移除</button></td></tr>
+                    <tr><td class="dim">命令</td><td class="mono">git status</td><td>全局</td><td class="num dim">12-02</td><td class="row-act"><button class="ui-btn ui-btn--ghost ui-btn--xs">移除</button></td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <div class="sg-title">联网站点<span class="acts faint num" style="font-size:12px">4</span></div>
+              <div class="ui-table-wrap">
+                <table class="ui-table dense">
+                  <thead><tr><th>网站</th><th style="width:96px">决定</th><th style="width:96px">来自</th><th style="width:88px">时间</th><th class="row-act" style="width:64px"></th></tr></thead>
+                  <tbody>
+                    <tr><td>pitchbook.com <span class="faint" style="font-size:12px">含子域</span></td><td><span class="ui-badge success">始终允许</span></td><td class="dim">PitchBook</td><td class="num dim">今天 10:40</td><td class="row-act"><button class="ui-btn ui-btn--ghost ui-btn--xs">移除</button></td></tr>
+                    <tr><td>db.xkqmrvtl.supabase.co</td><td><span class="ui-badge outline">本次运行</span></td><td class="dim">Supabase</td><td class="num dim">今天 10:31</td><td class="row-act"><button class="ui-btn ui-btn--ghost ui-btn--xs">移除</button></td></tr>
+                    <tr><td>github.com</td><td><span class="ui-badge success">始终允许</span></td><td class="dim">GitHub</td><td class="num dim">11-28</td><td class="row-act"><button class="ui-btn ui-btn--ghost ui-btn--xs">移除</button></td></tr>
+                    <tr><td>tracker.example.net</td><td><span class="ui-badge error">已拒绝</span></td><td class="dim">浏览器</td><td class="num dim">11-05</td><td class="row-act"><button class="ui-btn ui-btn--ghost ui-btn--xs">移除</button></td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div></div>
+          </div></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ═══════════════════ 4 · 外壳滚动与纯净预览 ═══════════════════ -->
+  <section class="fx-sec" id="shell-scroll-and-clean-preview" data-pv-host>
+    <h2>外壳 · 左栏滚到底，右栏页签下方直接是正文 <code>#shell-scroll-and-clean-preview</code></h2>
+    <p class="fx-note">左栏条目多时出现滚动条；右栏去掉导航行、重复文件名行和缩放条，文档随右栏宽高铺满并在内部滚动。</p>
+    <div class="fx-demo"><span>评审演示</span>
+      <div class="ui-seg sm" role="radiogroup" aria-label="演示文件类型">
+        <button class="ui-seg-item" role="radio" data-pv="docx" aria-checked="true" data-title="&lt;svg class=&quot;brand s16&quot;&gt;&lt;use href=&quot;#b-word&quot;/&gt;&lt;/svg&gt;季度市场调研报告.docx">Word</button>
+        <button class="ui-seg-item" role="radio" data-pv="pdf" aria-checked="false" data-title="&lt;svg class=&quot;brand s16&quot;&gt;&lt;use href=&quot;#b-pdf&quot;/&gt;&lt;/svg&gt;竞品周报-W49.pdf">PDF</button>
+        <button class="ui-seg-item" role="radio" data-pv="xlsx" aria-checked="false" data-title="&lt;svg class=&quot;brand s16&quot;&gt;&lt;use href=&quot;#b-excel&quot;/&gt;&lt;/svg&gt;市场调研原始数据.xlsx">Excel</button>
+        <button class="ui-seg-item" role="radio" data-pv="pptx" aria-checked="false" data-title="&lt;svg class=&quot;brand s16&quot;&gt;&lt;use href=&quot;#b-ppt&quot;/&gt;&lt;/svg&gt;季度市场回顾.pptx">PPT</button>
+        <button class="ui-seg-item" role="radio" data-pv="img" aria-checked="false" data-title="&lt;svg class=&quot;ic s14&quot;&gt;&lt;use href=&quot;#i-image&quot;/&gt;&lt;/svg&gt;价格带分布.png">图片</button>
+        <button class="ui-seg-item" role="radio" data-pv="html" aria-checked="false" data-title="&lt;svg class=&quot;ic s14&quot;&gt;&lt;use href=&quot;#i-globe&quot;/&gt;&lt;/svg&gt;dashboard.html">网页</button>
+        <button class="ui-seg-item" role="radio" data-pv="files" data-tab="files" aria-checked="false">「文件」页签</button>
+      </div>
+    </div>
+
+    <div class="fx-frame" data-shot="shell-preview">
+      <div class="fr" data-mode="chat" data-side-long="1" data-rail="open" data-active="季度市场调研报告" data-title="codepuppy|季度市场调研报告">
+        <div class="box">
+          <div class="main">
+            <div class="tlv">
+              <div class="tlv-in">
+                <div class="msg-user">根据附件写一份季度市场调研报告，导出 Word。</div>
+                <div class="msg-ai">
+                  <span class="ui-step-h"><i data-i="chevron-right" class="s14"></i>已处理 <span class="num">11</span> 步 · <span class="num">2 分 38 秒</span></span>
+                  <p style="margin-top:8px">报告已生成，共 7 页：摘要、各地区份额、价格带变化、下季度机会和方法说明。</p>
+                </div>
+                <div><div class="turn-files-h">本轮产出</div><div class="turn-files"><span class="ui-filepill is-on"><i data-b="word" class="s16"></i>季度市场调研报告.docx<span class="sz num">312 KB</span></span><span class="ui-filepill"><i data-i="image" class="s16 muted"></i>价格带分布.png<span class="sz num">88 KB</span></span></div></div>
+              </div>
+              <div class="tlv-fade"></div>
+            </div>
+            <div class="dock"><div class="dock-in">
+              <div class="ui-composer"><div class="in">继续输入…</div><div class="row"><button class="cbtn icon" aria-label="添加"><i data-i="plus"></i></button><button class="cbtn"><i data-b="anthropic" class="s14"></i>Claude Opus 5.5<i data-i="chevron-down" class="s12 chev"></i></button><span class="grow"></span><button class="cbtn icon" aria-label="语音"><i data-i="mic"></i></button><button class="send" aria-label="发送"><i data-i="arrow-up" class="s14"></i></button></div></div>
+              <div class="ui-tray"><button class="cbtn"><i data-i="folder" class="s12"></i>codepuppy</button><span class="grow"></span><button class="cbtn"><i data-i="shield" class="s12"></i>请求审批</button></div>
+            </div></div>
+          </div>
+
+          <aside class="rr w480" aria-label="右栏">
+            <div class="rr-handle" role="separator" aria-orientation="vertical" aria-label="拖动调整右栏宽度" tabindex="0"></div>
+            <div class="rr-tabs">
+              <div class="ui-tabs" role="tablist">
+                <span class="ui-tab" role="tab" tabindex="-1" data-rtab="review" aria-selected="false"><i data-i="git-compare" class="s14"></i>审查<span class="ui-badge count num">3</span></span>
+                <span class="ui-tab" role="tab" tabindex="-1" data-rtab="files" aria-selected="false"><i data-i="folder" class="s14"></i>文件</span>
+                <span class="ui-tab" role="tab" tabindex="-1" data-rtab="terminal" aria-selected="false"><i data-i="terminal" class="s14"></i>终端</span>
+                <span class="ui-tab" role="tab" tabindex="0" data-rtab="preview" aria-selected="true"><span class="ttl" data-pv-title><svg class="brand s16"><use href="#b-word"/></svg>季度市场调研报告.docx</span><span class="x" role="button" tabindex="0" aria-label="关闭预览"><i data-i="x" class="s12"></i></span></span>
+              </div>
+              <div class="acts"><button class="ui-iconbtn" aria-label="文件操作" aria-haspopup="menu" aria-expanded="false"><i data-i="more"></i></button><button class="ui-iconbtn" aria-label="放大右栏"><i data-i="maximize"></i></button></div>
+            </div>
+
+            <!-- Word:页签下方直接是正文 -->
+            <div class="pv bleed" data-pv-pane="docx">
+              <div class="pv-fill ui-scrollable" data-scroll-check tabindex="0" aria-label="季度市场调研报告.docx">
+                <article class="pv-doc">
+                  <h1>2026 年第三季度市场调研报告</h1>
+                  <div class="meta">市场研究部 · 2026 年 12 月 7 日</div>
+                  <h2>一、摘要</h2>
+                  <p>本季度共调研 6 个地区、2,318 家门店。华东份额 34.2%，仍居第一，但比上季度下降 1.8 个百分点；西南门店数量增加 22%，份额提升最快。300–500 元价格带占销量 41%，是增长主力。</p>
+                  <svg width="100%" height="120" viewBox="0 0 400 120" preserveAspectRatio="xMidYMid meet" style="display:block;margin:4px 0 12px" role="img" aria-label="各地区份额柱状图"><line x1="10" x2="400" y1="100" y2="100" style="stroke:var(--a-paper-line)"/><g style="fill:var(--a-paper-accent)"><rect x="26" y="22" width="40" height="78" rx="3"/><rect x="90" y="46" width="40" height="54" rx="3"/><rect x="154" y="52" width="40" height="48" rx="3"/><rect x="218" y="62" width="40" height="38" rx="3"/><rect x="282" y="70" width="40" height="30" rx="3"/><rect x="346" y="78" width="40" height="22" rx="3"/></g><g style="fill:var(--a-paper-ink-3)" font-size="9" text-anchor="middle"><text x="46" y="113">华东</text><text x="110" y="113">华南</text><text x="174" y="113">华北</text><text x="238" y="113">西南</text><text x="302" y="113">华中</text><text x="366" y="113">西北</text></g><g style="fill:var(--a-paper-ink)" font-size="9" font-weight="600" text-anchor="middle"><text x="46" y="17">34.2%</text><text x="110" y="41">23.5%</text><text x="174" y="47">20.8%</text><text x="238" y="57">16.4%</text><text x="302" y="65">13.1%</text><text x="366" y="73">9.6%</text></g></svg>
+                  <h2>二、各地区份额</h2>
+                  <table><tr><th>地区</th><th class="r">门店</th><th class="r">份额</th><th class="r">环比</th></tr><tr><td>华东</td><td class="r">712</td><td class="r">34.2%</td><td class="r">−1.8</td></tr><tr><td>华南</td><td class="r">486</td><td class="r">23.5%</td><td class="r">+0.4</td></tr><tr><td>华北</td><td class="r">421</td><td class="r">20.8%</td><td class="r">−0.6</td></tr><tr><td>西南</td><td class="r">338</td><td class="r">16.4%</td><td class="r">+2.3</td></tr><tr><td>华中</td><td class="r">231</td><td class="r">13.1%</td><td class="r">+0.2</td></tr><tr><td>西北</td><td class="r">130</td><td class="r">9.6%</td><td class="r">−0.5</td></tr></table>
+                  <h2>三、价格带变化</h2>
+                  <p>300–500 元价格带销量占比从 36% 升至 41%，主要来自入门款升级需求；800 元以上的高端款占比稳定在 12%，但客单价提升了 6.4%。</p>
+                  <p>200 元以下的低价带继续收缩，占比降到 9%，主要原因是两家竞品停产了同档产品，渠道库存在 9 月基本清空。</p>
+                  <h2>四、下季度机会</h2>
+                  <p>建议优先在西南追加门店投入，并在 300–500 元价格带推出两款新品；华东需要关注两家竞品的降价动作，预计会在 12 月继续加码。</p>
+                  <p>渠道上，直播占比已达 34%，建议在 1 月中旬前完成两场品牌专场，并同步更新门店陈列。</p>
+                  <h2>五、方法与数据</h2>
+                  <p>数据来自门店 POS 系统与渠道周报，覆盖 7 月 1 日至 9 月 30 日。份额按销量计算，环比单位为百分点。异常门店（停业超过 14 天）已从样本中剔除。</p>
+                  <p>附录列出了全部 2,318 家门店的明细与口径说明。</p>
+                </article>
+              </div>
+            </div>
+
+            <!-- PDF:页面占满宽度,逐页向下 -->
+            <div class="pv bleed" data-pv-pane="pdf" hidden>
+              <div class="pv-fill ui-scrollable" data-scroll-check tabindex="0" aria-label="竞品周报-W49.pdf">
+                <div class="pv-pages">
+                  <article class="pv-doc page"><div class="meta" style="display:flex;justify-content:space-between"><span>竞品周报 · 2026 年第 49 周</span><span class="num">1</span></div><h1>竞品周报</h1><p>本周三家主要对手均有降价动作，平均降幅 6.4%，集中在入门款。其中两家把以旧换新补贴从 200 元提高到 300 元。</p><table><tr><th>品牌</th><th class="r">入门款</th><th class="r">变化</th></tr><tr><td>品牌甲</td><td class="r">1,699 元</td><td class="r">−8.1%</td></tr><tr><td>品牌乙</td><td class="r">1,899 元</td><td class="r">−5.0%</td></tr><tr><td>品牌丙</td><td class="r">1,599 元</td><td class="r">−6.2%</td></tr></table></article>
+                  <article class="pv-doc page"><div class="meta" style="display:flex;justify-content:space-between"><span>竞品周报 · 2026 年第 49 周</span><span class="num">2</span></div><h2>渠道动态</h2><p>直播渠道占比继续上升，本周达到 34%。建议我们在 1 月中旬前完成两场品牌专场。</p><h2>新品</h2><p>品牌乙发布了两款 300–500 元价格带的新品，主打续航与轻薄。</p></article>
+                  <article class="pv-doc page"><div class="meta" style="display:flex;justify-content:space-between"><span>竞品周报 · 2026 年第 49 周</span><span class="num">3</span></div><h2>下周关注</h2><p>品牌甲可能在 12 月 12 日前后启动年终促销。</p></article>
+                </div>
+              </div>
+            </div>
+
+            <!-- Excel:网格铺满,工作表页签在底部 -->
+            <div class="pv" data-pv-pane="xlsx" hidden>
+              <div class="xl" style="flex:1;min-height:0;display:flex;flex-direction:column">
+                <div class="ui-scrollable" data-scroll-check style="flex:1;min-height:0;background:var(--a-surface)" tabindex="0" aria-label="市场调研原始数据.xlsx">
+                  <table>
+                    <thead><tr><th></th><th>A</th><th>B</th><th>C</th><th>D</th><th>E</th></tr></thead>
+                    <tbody>
+                      <tr><td class="rn">1</td><td class="h">地区</td><td class="h n">门店</td><td class="h n">销量（万件）</td><td class="h n">份额</td><td class="h n">环比</td></tr>
+                      <tr><td class="rn">2</td><td>华东</td><td class="n">712</td><td class="n">84.6</td><td class="n">34.2%</td><td class="n">−1.8</td></tr>
+                      <tr><td class="rn">3</td><td>华南</td><td class="n">486</td><td class="n">58.1</td><td class="n">23.5%</td><td class="n">+0.4</td></tr>
+                      <tr><td class="rn">4</td><td>华北</td><td class="n">421</td><td class="n">51.4</td><td class="n">20.8%</td><td class="n">−0.6</td></tr>
+                      <tr><td class="rn">5</td><td>西南</td><td class="n">338</td><td class="n">40.6</td><td class="n sel">16.4%</td><td class="n">+2.3</td></tr>
+                      <tr><td class="rn">6</td><td>华中</td><td class="n">231</td><td class="n">32.4</td><td class="n">13.1%</td><td class="n">+0.2</td></tr>
+                      <tr><td class="rn">7</td><td>西北</td><td class="n">130</td><td class="n">23.7</td><td class="n">9.6%</td><td class="n">−0.5</td></tr>
+                      <tr><td class="rn">8</td><td class="h">合计</td><td class="h n">2,318</td><td class="h n">247.4</td><td class="h n">100%</td><td class="h n"></td></tr>
+                      <tr><td class="rn">9</td><td></td><td></td><td></td><td></td><td></td></tr><tr><td class="rn">10</td><td></td><td></td><td></td><td></td><td></td></tr><tr><td class="rn">11</td><td></td><td></td><td></td><td></td><td></td></tr><tr><td class="rn">12</td><td></td><td></td><td></td><td></td><td></td></tr><tr><td class="rn">13</td><td></td><td></td><td></td><td></td><td></td></tr><tr><td class="rn">14</td><td></td><td></td><td></td><td></td><td></td></tr><tr><td class="rn">15</td><td></td><td></td><td></td><td></td><td></td></tr><tr><td class="rn">16</td><td></td><td></td><td></td><td></td><td></td></tr><tr><td class="rn">17</td><td></td><td></td><td></td><td></td><td></td></tr><tr><td class="rn">18</td><td></td><td></td><td></td><td></td><td></td></tr><tr><td class="rn">19</td><td></td><td></td><td></td><td></td><td></td></tr><tr><td class="rn">20</td><td></td><td></td><td></td><td></td><td></td></tr><tr><td class="rn">21</td><td></td><td></td><td></td><td></td><td></td></tr><tr><td class="rn">22</td><td></td><td></td><td></td><td></td><td></td></tr><tr><td class="rn">23</td><td></td><td></td><td></td><td></td><td></td></tr><tr><td class="rn">24</td><td></td><td></td><td></td><td></td><td></td></tr><tr><td class="rn">25</td><td></td><td></td><td></td><td></td><td></td></tr><tr><td class="rn">26</td><td></td><td></td><td></td><td></td><td></td></tr><tr><td class="rn">27</td><td></td><td></td><td></td><td></td><td></td></tr><tr><td class="rn">28</td><td></td><td></td><td></td><td></td><td></td></tr><tr><td class="rn">29</td><td></td><td></td><td></td><td></td><td></td></tr><tr><td class="rn">30</td><td></td><td></td><td></td><td></td><td></td></tr><tr><td class="rn">31</td><td></td><td></td><td></td><td></td><td></td></tr><tr><td class="rn">32</td><td></td><td></td><td></td><td></td><td></td></tr>
+                    </tbody>
+                  </table>
+                </div>
+                <div class="xl-tabs"><span class="on">按地区</span><span>按价格带</span><span>门店明细</span></div>
+              </div>
+            </div>
+
+            <!-- PPT:幻灯片占满宽度,逐张向下 -->
+            <div class="pv bleed" data-pv-pane="pptx" hidden>
+              <div class="pv-fill ui-scrollable" data-scroll-check tabindex="0" aria-label="季度市场回顾.pptx">
+                <div class="pv-slides">
+                  <div class="paper" style="aspect-ratio:16/9;border-radius:4px;padding:26px 30px;display:flex;flex-direction:column">
+                    <div style="font-size:20px;font-weight:600;margin-bottom:4px">份额：西南增长最快</div>
+                    <div style="font-size:11px;color:var(--a-paper-ink-3);margin-bottom:12px">第三季度 · 各地区环比（百分点）</div>
+                    <svg viewBox="0 0 400 120" style="flex:1;width:100%" role="img" aria-label="环比柱状图"><g style="fill:var(--a-paper-fill-2)"><rect x="20" y="60" width="52" height="50" rx="3"/><rect x="96" y="52" width="52" height="58" rx="3"/><rect x="172" y="66" width="52" height="44" rx="3"/><rect x="324" y="64" width="52" height="46" rx="3"/></g><rect x="248" y="14" width="52" height="96" rx="3" style="fill:var(--a-paper-accent)"/><g style="fill:var(--a-paper-ink)" font-size="10" font-weight="600" text-anchor="middle"><text x="46" y="54">−1.8</text><text x="122" y="46">+0.4</text><text x="198" y="60">−0.6</text><text x="274" y="9" style="fill:var(--a-paper-accent)">+2.3</text><text x="350" y="58">+0.2</text></g></svg>
+                    <div style="display:flex;justify-content:space-around;font-size:10px;color:var(--a-paper-ink-2);margin-top:4px;padding:0 3%"><span>华东</span><span>华南</span><span>华北</span><span>西南</span><span>华中</span></div>
+                  </div>
+                  <div class="paper" style="aspect-ratio:16/9;border-radius:4px;padding:26px 30px"><div style="font-size:20px;font-weight:600;margin-bottom:10px">价格带：300–500 元占 41%</div><div class="ui-meter-bar stack" style="height:14px;border-radius:4px"><i class="c5" style="width:9%"></i><i class="c6" style="width:38%"></i><i class="c1" style="width:41%"></i><i class="c3" style="width:12%"></i></div></div>
+                  <div class="paper" style="aspect-ratio:16/9;border-radius:4px;padding:26px 30px"><div style="font-size:20px;font-weight:600">下季度机会</div></div>
+                  <div class="paper" style="aspect-ratio:16/9;border-radius:4px;padding:26px 30px"><div style="font-size:20px;font-weight:600">渠道：直播占 34%</div></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 图片:按右栏宽度适配 -->
+            <div class="pv" data-pv-pane="img" hidden>
+              <div class="checker pv-fill pv-fit" style="padding:16px">
+                <svg viewBox="0 0 320 180" style="width:100%;background:var(--a-paper-bg);border-radius:4px;box-shadow:var(--a-paper-shadow)" role="img" aria-label="价格带分布图"><text x="16" y="24" font-size="11" font-weight="600" style="fill:var(--a-paper-ink)">价格带销量占比 · 第三季度</text><line x1="16" x2="304" y1="150" y2="150" style="stroke:var(--a-paper-line)"/><g><rect x="36" y="134" width="44" height="16" rx="3" style="fill:var(--a-chart-5)"/><rect x="104" y="84" width="44" height="66" rx="3" style="fill:var(--a-chart-6)"/><rect x="172" y="78" width="44" height="72" rx="3" style="fill:var(--a-paper-accent)"/><rect x="240" y="128" width="44" height="22" rx="3" style="fill:var(--a-chart-3)"/></g><g style="fill:var(--a-paper-ink-2)" font-size="9" text-anchor="middle"><text x="58" y="164">200 以下</text><text x="126" y="164">200–300</text><text x="194" y="164">300–500</text><text x="262" y="164">800 以上</text></g><g style="fill:var(--a-paper-ink)" font-size="9" font-weight="600" text-anchor="middle"><text x="58" y="128">9%</text><text x="126" y="78">38%</text><text x="194" y="72">41%</text><text x="262" y="122">12%</text></g></svg>
+              </div>
+            </div>
+
+            <!-- 网页:隔离渲染,铺满 -->
+            <div class="pv bleed" data-pv-pane="html" hidden>
+              <div class="pv-fill ui-scrollable" tabindex="0" aria-label="dashboard.html">
+                <div style="display:flex;align-items:center;gap:16px;height:40px;padding:0 18px;border-bottom:1px solid var(--a-paper-line);font-size:11px;color:var(--a-paper-ink-2);background:var(--a-paper-bg)"><b style="color:var(--a-paper-ink);font-size:12px">市场看板</b><span>概览</span><span>地区</span><span>价格带</span></div>
+                <div class="pv-doc" style="min-height:0">
+                  <div style="font-size:18px;font-weight:600;margin-bottom:12px">第三季度概览</div>
+                  <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:14px">
+                    <div style="padding:10px 12px;border-radius:6px;border:1px solid var(--a-paper-line)"><div style="font-size:10px;color:var(--a-paper-ink-3)">门店</div><div style="font-size:16px;font-weight:600">2,318</div></div>
+                    <div style="padding:10px 12px;border-radius:6px;border:1px solid var(--a-paper-line)"><div style="font-size:10px;color:var(--a-paper-ink-3)">销量</div><div style="font-size:16px;font-weight:600">247.4 万</div></div>
+                    <div style="padding:10px 12px;border-radius:6px;border:1px solid var(--a-paper-line)"><div style="font-size:10px;color:var(--a-paper-ink-3)">华东份额</div><div style="font-size:16px;font-weight:600;color:var(--a-paper-alert)">−1.8</div></div>
+                  </div>
+                  <svg viewBox="0 0 400 90" style="width:100%;display:block" role="img" aria-label="趋势线"><polyline points="10,70 70,62 130,58 190,50 250,44 310,30 390,22" fill="none" style="stroke:var(--a-chart-2)" stroke-width="2"/><line x1="10" x2="390" y1="82" y2="82" style="stroke:var(--a-paper-line)"/></svg>
+                </div>
+              </div>
+            </div>
+
+            <!-- 「文件」页签:紧凑行 -->
+            <div class="pv" data-pv-pane="files" hidden>
+              <div style="display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid var(--a-border-faint);background:var(--a-surface)"><button class="ui-select sm">当前对话<i data-i="chevrons-up-down" class="s14 chev"></i></button><div class="ui-seg sm" role="radiogroup" aria-label="文件范围"><button class="ui-seg-item" role="radio" aria-checked="true">全部</button><button class="ui-seg-item" role="radio" aria-checked="false">本次产出 <span class="cnt num">2</span></button></div><span class="grow"></span><span class="faint num" style="font-size:12px">项目产出 21.8 MB</span></div>
+              <div class="ui-filelist ui-scrollable" data-scroll-check style="flex:1;min-height:0;background:var(--a-surface)" role="tree" aria-label="项目文件">
+                <div class="fl-row dir" role="treeitem" aria-expanded="true"><i data-i="folder-open" class="s14"></i><span class="nm">reports</span></div>
+                <div class="fl-row l2 is-on" role="treeitem"><i data-b="word" class="s14"></i><span class="nm">季度市场调研报告.docx</span><span class="m">312 KB</span></div>
+                <div class="fl-row l2" role="treeitem"><i data-i="image" class="s14"></i><span class="nm">价格带分布.png</span><span class="m">88 KB</span></div>
+                <div class="fl-row l2" role="treeitem"><i data-b="pdf" class="s14"></i><span class="nm">竞品周报-W49.pdf</span><span class="m">1.6 MB</span></div>
+                <div class="fl-row l2" role="treeitem"><i data-b="pdf" class="s14"></i><span class="nm">竞品周报-W48.pdf</span><span class="m">1.4 MB</span></div>
+                <div class="fl-row l2" role="treeitem"><i data-b="ppt" class="s14"></i><span class="nm">季度市场回顾.pptx</span><span class="m">2.2 MB</span></div>
+                <div class="fl-row dir" role="treeitem" aria-expanded="true"><i data-i="folder-open" class="s14"></i><span class="nm">data</span></div>
+                <div class="fl-row l2" role="treeitem"><i data-b="excel" class="s14"></i><span class="nm">市场调研原始数据.xlsx</span><span class="m">2.4 MB</span></div>
+                <div class="fl-row l2" role="treeitem"><i data-i="file-sheet" class="s14"></i><span class="nm">门店明细.csv</span><span class="m">640 KB</span></div>
+                <div class="fl-row l2" role="treeitem"><i data-i="file-sheet" class="s14"></i><span class="nm">价格带.csv</span><span class="m">36 KB</span></div>
+                <div class="fl-row l2" role="treeitem"><i data-i="file-sheet" class="s14"></i><span class="nm">渠道周报.csv</span><span class="m">118 KB</span></div>
+                <div class="fl-row dir" role="treeitem" aria-expanded="true"><i data-i="folder-open" class="s14"></i><span class="nm">scripts</span></div>
+                <div class="fl-row l2" role="treeitem"><i data-i="file-code" class="s14"></i><span class="nm">merge_sales.py</span><span class="m">4 KB</span></div>
+                <div class="fl-row l2" role="treeitem"><i data-i="file-code" class="s14"></i><span class="nm">charts.py</span><span class="m">6 KB</span></div>
+                <div class="fl-row l2" role="treeitem"><i data-i="file-code" class="s14"></i><span class="nm">export_docx.py</span><span class="m">3 KB</span></div>
+                <div class="fl-row" role="treeitem"><i data-i="globe" class="s14"></i><span class="nm">dashboard.html</span><span class="m">22 KB</span></div>
+                <div class="fl-row" role="treeitem"><i data-i="file-text" class="s14"></i><span class="nm">README.md</span><span class="m">3 KB</span></div>
+                <div class="fl-row" role="treeitem"><i data-i="file-text" class="s14"></i><span class="nm">访谈纪要.md</span><span class="m">22 KB</span></div>
+                <div class="fl-row" role="treeitem"><i data-i="file-code" class="s14"></i><span class="nm">requirements.txt</span><span class="m">1 KB</span></div>
+                <div class="fl-row" role="treeitem"><i data-i="archive" class="s14"></i><span class="nm">原始数据备份.zip</span><span class="m">18 MB</span></div>
+                <div class="fl-row" role="treeitem"><i data-i="file-text" class="s14"></i><span class="nm">口径说明.md</span><span class="m">5 KB</span></div>
+                <div class="fl-row" role="treeitem"><i data-i="file-sheet" class="s14"></i><span class="nm">目标门店清单.csv</span><span class="m">12 KB</span></div>
+                <div class="fl-row dir" role="treeitem" aria-expanded="true"><i data-i="folder-open" class="s14"></i><span class="nm">interviews</span></div>
+                <div class="fl-row l2" role="treeitem"><i data-i="file-text" class="s14"></i><span class="nm">成都门店店长.md</span><span class="m">9 KB</span></div>
+                <div class="fl-row l2" role="treeitem"><i data-i="file-text" class="s14"></i><span class="nm">重庆渠道经理.md</span><span class="m">7 KB</span></div>
+                <div class="fl-row l2" role="treeitem"><i data-i="file-text" class="s14"></i><span class="nm">杭州经销商.md</span><span class="m">11 KB</span></div>
+                <div class="fl-row l2" role="treeitem"><i data-i="file-text" class="s14"></i><span class="nm">上海直营店.md</span><span class="m">8 KB</span></div>
+                <div class="fl-row" role="treeitem"><i data-i="file-text" class="s14"></i><span class="nm">CHANGELOG.md</span><span class="m">2 KB</span></div>
+              </div>
+            </div>
+          </aside>
+        </div>
+      </div>
+    </div>
+
+    <div class="fx-stage" id="shell-preview-details">
+      <div class="fx-row">
+        <figure class="cmp sub" data-shot="preview-header-before">
+          <figcaption><span class="fx-tag bad">现状</span>页签下面还有三行</figcaption>
+          <div style="width:440px;border-radius:8px;overflow:hidden;box-shadow:inset 0 0 0 1px var(--a-border);background:var(--a-surface)">
+            <div style="display:flex;align-items:center;gap:2px;height:36px;padding:0 6px;border-bottom:1px solid var(--a-border-faint)"><button class="ui-iconbtn sm" aria-label="后退"><i data-i="chevron-left" class="s14"></i></button><button class="ui-iconbtn sm" aria-label="前进"><i data-i="chevron-right" class="s14"></i></button></div>
+            <div style="display:flex;align-items:center;gap:6px;height:32px;padding:0 12px;border-bottom:1px solid var(--a-border-faint);font-size:12.5px"><i data-b="word" class="s14"></i>季度市场调研报告.docx</div>
+            <div style="display:flex;align-items:center;gap:4px;height:36px;padding:0 8px;border-bottom:1px solid var(--a-border-faint);font-size:12px;color:var(--a-text-secondary)"><button class="ui-btn ui-btn--ghost ui-btn--xs">适合宽度</button><button class="ui-btn ui-btn--ghost ui-btn--xs">原始大小</button><span class="grow"></span><button class="ui-iconbtn sm" aria-label="缩小"><i data-i="zoom-out" class="s14"></i></button><span class="num">100%</span><button class="ui-iconbtn sm" aria-label="放大"><i data-i="zoom-in" class="s14"></i></button></div>
+            <div style="height:72px;background:var(--a-bg-subtle);display:flex;align-items:center;justify-content:center"><div class="paper" style="width:60%;height:56px;border-radius:2px"></div></div>
+          </div>
+        </figure>
+        <figure class="cmp sub" data-shot="preview-file-menu">
+          <figcaption><span class="fx-tag good">本稿</span>前后切换与文件操作收进页签栏的「⋯」</figcaption>
+          <div style="display:flex;justify-content:flex-end;width:300px"><span class="ui-anchor"><button class="ui-iconbtn is-on" aria-label="文件操作" aria-haspopup="menu" aria-expanded="true"><i data-i="more"></i></button>
+            <div class="ui-pop ui-menu at-down-end" role="menu" aria-label="文件操作" style="width:220px">
+              <button class="ui-option" role="menuitem" tabindex="-1"><i data-i="arrow-left" class="s14"></i>上一个文件<span class="kbd"><span class="ui-kbd">⌘</span><span class="ui-kbd">[</span></span></button>
+              <button class="ui-option" role="menuitem" tabindex="-1"><i data-i="arrow-right" class="s14"></i>下一个文件<span class="kbd"><span class="ui-kbd">⌘</span><span class="ui-kbd">]</span></span></button>
+              <div class="ui-pop-sep" role="separator"></div>
+              <button class="ui-option" role="menuitem" tabindex="-1"><i data-i="eye" class="s14"></i>快速查看<span class="kbd"><span class="ui-kbd">空格</span></span></button>
+              <button class="ui-option" role="menuitem" tabindex="-1"><i data-i="download" class="s14"></i>保存到…</button>
+              <button class="ui-option" role="menuitem" tabindex="-1"><i data-i="folder-open" class="s14"></i>在访达中显示</button>
+              <button class="ui-option" role="menuitem" tabindex="-1"><i data-i="external" class="s14"></i>用默认应用打开</button>
+            </div></span></div>
+          <div style="height:250px"></div>
+        </figure>
+        <figure class="cmp sub" data-shot="preview-divider-drag">
+          <figcaption>拖动分隔线：整条从顶到底高亮</figcaption>
+          <div style="display:flex;width:300px;height:240px;border-radius:8px;overflow:hidden;box-shadow:inset 0 0 0 1px var(--a-border);background:var(--a-bg-canvas)">
+            <div style="flex:1;padding:12px"><div class="ui-skel" style="width:80%;height:8px;margin-bottom:8px;animation:none"></div><div class="ui-skel" style="width:60%;height:8px;animation:none"></div></div>
+            <div class="rr" style="width:160px"><div class="rr-handle is-drag" role="separator" aria-orientation="vertical" aria-label="拖动调整右栏宽度"></div><div class="rr-tabs" style="height:36px;padding:0 8px"><span style="font-size:12px;font-weight:500;display:inline-flex;align-items:center;gap:4px"><i data-b="word" class="s14"></i>报告.docx</span></div><div style="flex:1;background:var(--a-paper-bg)"></div></div>
+          </div>
+        </figure>
+        <figure class="cmp sub" data-shot="automations-sidebar-scroll">
+          <figcaption>自动化左栏：滚到最后一个任务</figcaption>
+          <aside class="cs slice" data-auto-list aria-label="自动化任务"></aside>
+        </figure>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script>
+/*
+ * 样张外壳:为每个画框生成顶栏、窄轨与上下文左栏(与 V2 frames.js 同一结构),并接上演示交互。
+ * 放在 body 末尾同步执行,早于 ui.js 的图标与图表渲染。
+ */
+(function () {
+  "use strict";
+  const ic = (n, c) => `<i data-i="${n}"${c ? ` class="${c}"` : ""}></i>`;
+  const br = (n, c) => `<i data-b="${n}"${c ? ` class="${c}"` : ""}></i>`;
+  const kbd = (...k) => `<span class="ui-kbds">${k.map((x) => `<span class="ui-kbd">${x}</span>`).join("")}</span>`;
+  const on = (cur, name) => (cur === name ? " is-on" : "");
+  const SEARCH = `<div class="cs-search">${ic("search", "s14")}搜索…${kbd("⌘", "K")}</div>`;
+  const okDot = (label) => `<span class="ui-status success only" role="img" aria-label="${label}"><i class="d"></i></span>`;
+
+  // ── 对话左栏 ──
+  function chatSide(a, busy, long) {
+    const s = (name, meta) => `<div class="cs-item sub${on(a, name)}"><span class="lbl">${name}</span>${busy && a === name ? ic("loader", "s14 spin faint") : `<span class="meta">${meta}</span>`}</div>`;
+    const g = (name, meta) => `<div class="cs-item${on(a, name)}">${ic("message", "s14")}<span class="lbl">${name}</span><span class="meta">${meta}</span></div>`;
+    const proj = (name, open) => `<div class="cs-item">${ic(open ? "folder-open" : "folder", "s14")}<span class="lbl">${name}</span></div>`;
+    let body = `<div class="cs-sec"><span class="grow">项目</span><button class="ui-iconbtn sm" aria-label="添加项目">${ic("plus", "s14")}</button></div>`;
+    body += proj("codepuppy", true) + s("季度市场调研报告", "刚刚") + s("分析 Q3 留存下降", "12 分钟") + s("修复登录回调超时", "2 小时") + s("整理发布说明", "昨天");
+    if (long) body += s("梳理渠道周报字段", "昨天") + s("排查导出乱码", "12-04") + s("重写价格带脚本", "12-03") + s("门店口径对齐", "12-02") + s("周报模板改版", "12-01");
+    body += proj("alpha-platform", long);
+    if (long) body += s("网关限流复盘", "11-30") + s("账单对账脚本", "11-29") + s("云端任务重试", "11-27") + s("日志采样率", "11-26");
+    body += proj("品牌设计稿", long);
+    if (long) body += s("官网首屏文案", "11-24") + s("新品海报尺寸", "11-22");
+    body += `<div class="cs-sec"><span class="grow">对话</span></div>`;
+    body += g("整理市场数据", "刚刚") + g("接入 Supabase 数据", "5 分钟") + g("周末旅行计划", "3 天") + g("解释 Rust 生命周期", "11-28");
+    if (long) body += g("翻译产品说明", "11-25") + g("面试题整理", "11-21") + g("读书笔记：增长黑客", "11-18") + g("年度预算草稿", "11-15") + g("家里网络排障", "11-12") + g("西班牙语练习", "11-09");
+    return `<aside class="cs" aria-label="对话左栏">
+      <div class="cs-h"><img class="mark" src="../../../packages/ui-mac/src/renderer/brand/brand-mark.png" alt="" /><b>Code Puppy</b><span class="grow"></span><button class="ui-iconbtn" aria-label="新对话">${ic("pencil")}</button></div>
+      ${SEARCH}
+      <div class="cs-body ui-scrollable"${long ? " data-scroll-check data-scroll-end" : ""}>${body}</div>
+    </aside>`;
+  }
+
+  // ── 定制左栏:已安装列表。只有被操作的包显示进行中 ──
+  const BASE = [["b", "github", "GitHub"], ["b", "linear", "Linear"], ["b", "notion", "Notion"], ["b", "slack", "Slack"], ["b", "word", "Word"], ["b", "excel", "Excel"], ["b", "ppt", "PowerPoint"], ["b", "pdf", "PDF"], ["i", "database", "DBHub"], ["b", "sqlite", "SQLite"], ["b", "figma", "Figma", "warn", "待授权"], ["b", "gmail", "Gmail"], ["b", "drive", "Google Drive"], ["b", "chrome", "浏览器"], ["b", "vscode", "VS Code"], ["i", "git-pr", "代码审查"], ["i", "book", "每日总结"], ["i", "notebook", "会议纪要"], ["i", "bot", "数据分析师"], ["i", "workflow", "发布流程"], ["i", "package", "前端设计套件"]];
+  const SUPA = (st, l) => ["b", "supabase", "Supabase", st, l];
+  const PB = (st, l) => ["i", "building", "PitchBook", st, l];
+  const HUB = {
+    stage1: [SUPA("op", "正在安装")],
+    apikey: [PB("op", "正在安装"), SUPA()],
+    oauth: [SUPA("op", "等待授权")],
+    enabled: [SUPA(), PB("warn", "待配置")],
+    import: [SUPA(), PB("warn", "待配置")],
+    pbconnect: [PB("op", "正在连接工具"), SUPA()],
+  };
+  function hubList(key) {
+    if (key === "bug") return [SUPA("op", "正在安装"), ...BASE.map((r, i) => (i < 7 ? [r[0], r[1], r[2], "op", "正在生效"] : r))];
+    return [...(HUB[key] || []), ...BASE];
+  }
+  function instRow(r, a) {
+    const [k, icon, name, st = "ok", label = ""] = r;
+    const logo = k === "b" ? br(icon, "s16") : ic(icon, "s14");
+    const tail = st === "ok" ? okDot("已启用")
+      : st === "op" ? `<span class="op">${ic("loader", "s12 spin")}${label}</span>`
+      : st === "warn" ? `<span class="ui-status warning xs"><i class="d"></i>${label}</span>`
+      : `<span class="ui-status error xs"><i class="d"></i>${label}</span>`;
+    return `<div class="cs-item${on(a, name)}">${logo}<span class="lbl">${name}</span>${tail}</div>`;
+  }
+  const instSec = (list) => `<div class="cs-sec"><span class="grow">已安装</span><span class="num" style="padding-right:8px">${list.length}</span></div>${list.map((r) => instRow(r, "")).join("")}`;
+  function hubSide(key, a) {
+    const list = hubList(key);
+    const cat = (i, n) => `<div class="cs-item${on(a, n)}">${ic(i, "s14")}<span class="lbl">${n}</span></div>`;
+    return `<aside class="cs" aria-label="定制左栏">
+      <div class="cs-h"><b>定制</b></div>
+      ${SEARCH}
+      <div class="cs-body ui-scrollable" data-scroll-check>
+        ${cat("plug", "连接器")}${cat("book", "技能")}${cat("bot", "助手")}${cat("package", "扩展包")}
+        <div class="cs-sec"><span class="grow">已安装</span><span class="num" style="padding-right:8px">${list.length}</span></div>
+        ${list.map((r) => instRow(r, a)).join("")}
+      </div>
+    </aside>`;
+  }
+
+  // ── 设置左栏:「工具权限」与「联网批准」合并为「工具与网络」 ──
+  function setSide(a) {
+    const it = (i, n, extra = "") => `<div class="cs-item${on(a, n)}">${ic(i, "s14")}<span class="lbl">${n}</span>${extra}</div>`;
+    return `<aside class="cs" aria-label="设置左栏">
+      <div class="cs-h"><button class="ui-iconbtn back" aria-label="返回">${ic("arrow-left")}</button><b>设置</b></div>
+      ${SEARCH}
+      <div class="cs-body ui-scrollable">
+        <div class="cs-sec">通用</div>${it("settings", "常规")}${it("sun", "外观")}${it("bell", "通知")}${it("keyboard", "快捷键")}
+        <div class="cs-sec">账户</div>${it("gauge", "账户与用量")}${it("cpu", "模型与服务商")}
+        <div class="cs-sec">安全</div>${it("shield", "运行权限")}${it("wrench", "工具与网络")}
+        <div class="cs-sec">数据</div>${it("notebook", "存储与记忆")}${it("cpu", "运行环境")}${it("activity", "诊断与恢复")}
+      </div>
+    </aside>`;
+  }
+
+  // ── 自动化左栏(切片):任务多时滚到最后一个 ──
+  function autoList() {
+    const t = (name, st, when) => `<div class="cs-item two"><span class="ui-status ${st} only" role="img" aria-label="${{ success: "正常", running: "运行中", idle: "已暂停", error: "失败" }[st]}"><i class="d"></i></span><span class="stack"><span class="ellipsis">${name}</span><small>${when}</small></span></div>`;
+    return `<div class="cs-body ui-scrollable" data-scroll-check data-scroll-end>
+      ${t("每日站会摘要", "success", "明天 09:00")}${t("依赖安全巡检", "running", "运行中 · 02:14")}${t("竞品周报", "success", "周五 18:00")}${t("清理临时分支", "idle", "已暂停")}${t("月度账单对账", "error", "上次失败 · 12-01")}
+      ${t("门店销量日报", "success", "明天 08:30")}${t("渠道周报汇总", "success", "周一 10:00")}${t("价格带监测", "success", "每 6 小时")}${t("客服工单分类", "success", "每小时")}${t("周报模板检查", "idle", "已暂停")}${t("官网链接巡检", "success", "周三 07:00")}${t("合同到期提醒", "success", "每月 1 日")}${t("库存预警", "success", "每天 21:00")}${t("年度预算对账", "success", "每月 28 日")}
+    </div>`;
+  }
+
+  function ring(p) {
+    const c = 2 * Math.PI * 5.5, len = (p / 100) * c;
+    return `<svg class="ring" viewBox="0 0 14 14" aria-hidden="true"><circle cx="7" cy="7" r="5.5" fill="none" stroke="var(--a-bg-inset)" stroke-width="2"/><circle cx="7" cy="7" r="5.5" fill="none" stroke="var(--a-info)" stroke-width="2" stroke-linecap="round" stroke-dasharray="${len.toFixed(1)} ${c.toFixed(1)}" transform="rotate(-90 7 7)"/></svg>`;
+  }
+
+  document.querySelectorAll(".fr[data-mode]").forEach((fr) => {
+    const mode = fr.dataset.mode;
+    const [crumb, cur] = (fr.dataset.title || "").split("|");
+    const title = cur ? `<div class="tb-title"><span class="crumb">${crumb}</span>${ic("chevron-right", "s12 faint")}<span class="ellipsis">${cur}</span></div>` : crumb ? `<div class="tb-title">${crumb}</div>` : "";
+    const menu = mode === "chat" && cur ? `<button class="ui-iconbtn" aria-label="会话菜单">${ic("more")}</button>` : "";
+    const right = mode === "chat" ? `${menu}<button class="ui-iconbtn${fr.dataset.rail === "open" ? " is-on" : ""}" aria-label="右栏">${ic("panel-right")}</button>` : "";
+    const tb = `<div class="tb"><div class="tl"><i></i><i></i><i></i></div>${title}<div class="tb-right">${right}</div></div>`;
+    const rb = (m, i, label, badge = "") => `<button class="rail-btn${mode === m ? " is-on" : ""}" aria-label="${label}">${ic(i, "s18")}${badge}</button>`;
+    const rail = `<nav class="rail" aria-label="模式">${rb("chat", "message", "对话")}${rb("extensions", "blocks", "定制")}${rb("automations", "clock", "自动化", `<span class="ui-badge count num">1</span>`)}<div class="rail-grow"></div>${rb("settings", "settings", "设置")}<span class="avatar" role="img" aria-label="账户">Z</span></nav>`;
+    fr.insertAdjacentHTML("afterbegin", tb + rail);
+    const box = fr.querySelector(".box");
+    const a = fr.dataset.active || "";
+    const side = mode === "chat" ? chatSide(a, !!fr.dataset.busy, !!fr.dataset.sideLong) : mode === "extensions" ? hubSide(fr.dataset.hub, a) : mode === "settings" ? setSide(a) : "";
+    if (box && side) box.insertAdjacentHTML("afterbegin", side);
+  });
+  document.querySelectorAll("[data-hub-list]").forEach((el) => { el.innerHTML = `<div class="cs-body ui-scrollable" data-scroll-check>${instSec(hubList(el.dataset.hubList))}</div>`; });
+  document.querySelectorAll("[data-auto-list]").forEach((el) => { el.innerHTML = autoList(); });
+
+  // ── 演示交互(在 ui.js 之后挂载) ──
+  const esc = (s) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+  function scrollEnds() { document.querySelectorAll("[data-scroll-end]").forEach((el) => (el.scrollTop = el.scrollHeight)); }
+
+  function queueDemo() {
+    const host = document.getElementById("queue-demo");
+    if (!host) return;
+    const initial = host.innerHTML;
+    document.querySelectorAll("[data-queue-reset]").forEach((b) => b.addEventListener("click", (e) => { e.stopPropagation(); host.innerHTML = initial; }));
+    const setOpen = (t, open) => { t.setAttribute("aria-expanded", String(open)); t.nextElementSibling.hidden = !open; };
+    const closeAll = () => host.querySelectorAll("[data-q-menu]").forEach((t) => setOpen(t, false));
+    document.addEventListener("click", (e) => { if (!e.target.closest("#queue-demo .ui-anchor")) closeAll(); });
+    host.addEventListener("click", (e) => {
+      const t = e.target.closest("[data-q-menu]");
+      if (t) { const open = t.getAttribute("aria-expanded") !== "true"; closeAll(); setOpen(t, open); return; }
+      const act = e.target.closest("[data-q-act]");
+      if (act) run(act.closest("[data-q-row]"), act.dataset.qAct);
+    });
+    host.addEventListener("keydown", (e) => {
+      const t = e.target.closest("[data-q-menu]");
+      if (t && e.key === "ArrowDown") { e.preventDefault(); setOpen(t, true); t.nextElementSibling.querySelector("[role=menuitem]").focus(); return; }
+      const menu = e.target.closest("[role=menu]");
+      if (!menu) return;
+      const items = [...menu.querySelectorAll("[role=menuitem]")];
+      const i = items.indexOf(document.activeElement);
+      if (e.key === "ArrowDown") { e.preventDefault(); items[(i + 1) % items.length].focus(); }
+      if (e.key === "ArrowUp") { e.preventDefault(); items[(i - 1 + items.length) % items.length].focus(); }
+      if (e.key === "Escape") { const tr = menu.previousElementSibling; setOpen(tr, false); tr.focus(); }
+    });
+    function run(row, a) {
+      const q = row.closest("[data-queue]");
+      const trig = row.querySelector("[data-q-menu]");
+      setOpen(trig, false);
+      if (a === "send") {
+        if (!row.classList.contains("is-steer")) { row.classList.add("is-steer"); row.querySelector(".ui-anchor").insertAdjacentHTML("beforebegin", '<span class="ui-status pill xs running"><i class="d"></i>正在插入</span>'); }
+        trig.focus();
+        return;
+      }
+      const text = row.querySelector("[data-q-text]").textContent;
+      row.remove();
+      const rows = q.querySelectorAll("[data-q-row]");
+      if (!rows.length) q.remove(); else rows.forEach((r, i) => (r.querySelector(".no").textContent = i + 1));
+      const inp = host.querySelector("[data-q-input]");
+      if (a === "edit") {
+        const had = inp.classList.contains("has") ? inp.textContent : "";
+        inp.classList.add("has");
+        inp.innerHTML = (had ? esc(had) + "\n" : "") + `<span class="back">${esc(text)}</span>`;
+        const send = host.querySelector(".send");
+        send.className = "send is-ready"; send.setAttribute("aria-label", "发送");
+        send.innerHTML = '<svg class="ic s14" aria-hidden="true"><use href="#i-arrow-up"/></svg>';
+        inp.focus();
+      } else inp.focus();
+    }
+  }
+
+  function eyes() {
+    document.addEventListener("click", (e) => {
+      const b = e.target.closest("[data-eye]");
+      if (!b) return;
+      const input = b.parentElement.querySelector("input");
+      const show = input.type === "password";
+      input.type = show ? "text" : "password";
+      b.setAttribute("aria-pressed", String(show));
+      b.setAttribute("aria-label", show ? "隐藏密钥" : "显示密钥");
+      b.innerHTML = `<svg class="ic s14" aria-hidden="true"><use href="#i-${show ? "eye-off" : "eye"}"/></svg>`;
+    });
+  }
+
+  function importSheet() {
+    const sheet = document.querySelector("[data-import]");
+    if (!sheet) return;
+    const boxes = () => [...sheet.querySelectorAll("tbody .ui-check")];
+    const all = sheet.querySelector("[data-check-all]");
+    const sync = () => {
+      const picked = boxes().filter((b) => b.getAttribute("aria-checked") === "true");
+      const n = picked.reduce((s, b) => s + +b.dataset.n, 0);
+      all.setAttribute("aria-checked", picked.length === 0 ? "false" : picked.length === boxes().length ? "true" : "mixed");
+      const go = sheet.querySelector("[data-import-go]");
+      const label = sheet.querySelector("[data-import-count]");
+      if (picked.length) { go.removeAttribute("aria-disabled"); label.textContent = `已选 ${picked.length} 项 · ${n} 个组件`; }
+      else { go.setAttribute("aria-disabled", "true"); label.textContent = "先勾选要导入的项"; }
+    };
+    // ui.js 已在 document 上切换 aria-checked;这里在它之后同步全选与计数
+    document.addEventListener("click", (e) => {
+      if (!e.target.closest("[data-import] .ui-check")) return;
+      if (e.target.closest("[data-check-all]")) { const v = all.getAttribute("aria-checked") === "true" ? "true" : "false"; boxes().forEach((b) => b.setAttribute("aria-checked", v)); }
+      sync();
+    });
+  }
+
+  // 键盘:空格或回车操作复选框、开关与可聚焦的伪按钮
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== " " && e.key !== "Enter") return;
+    const el = e.target.closest('[role=checkbox], [role=switch], .ui-tab .x[role=button]');
+    if (el) { e.preventDefault(); el.click(); }
+  });
+
+  document.addEventListener("DOMContentLoaded", () => {
+    queueDemo();
+    eyes();
+    importSheet();
+    scrollEnds();
+    document.querySelectorAll("[data-set-size]").forEach((b) => b.addEventListener("click", () => requestAnimationFrame(scrollEnds)));
+  });
+  // 首次绘制之后再定位一次,滚动条的滑块才会画在底部
+  window.addEventListener("load", () => requestAnimationFrame(scrollEnds));
+})();
+</script>
+</body>
+</html>

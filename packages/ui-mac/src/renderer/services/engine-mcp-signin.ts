@@ -3,6 +3,7 @@
 // 登录进行中经登记处让界面交回回调地址或取消;失败状态的 Code Puppy 登记码只用 schema 包的 `parseFailureCode` 读回。
 import type { FormInfo, McpServer } from "@opencode/client/promise"
 import { parseFailureCode } from "@opencode/schema/codepuppy-net-failure"
+import { connectorAuthFailureOf } from "../../shared/extension-status-projection"
 import type { ElicitationField, EngineApi, McpElicitationReply, McpElicitationRequest, McpSignIn, McpSignIns, McpStatus } from "../../shared/engine-types"
 
 const at = (directory?: string) => (directory ? { location: { directory } } : {})
@@ -105,7 +106,15 @@ export const MCP_AUTH_POLL_MS = 1_000
  */
 export async function authenticateMcp(
   api: EngineApi,
-  input: { name: string; directory?: string; signal?: AbortSignal; openLink: (url: string) => void; track: ReturnType<typeof createMcpSignIns>["track"] },
+  input: {
+    name: string
+    directory?: string
+    signal?: AbortSignal
+    openLink: (url: string) => void
+    track: ReturnType<typeof createMcpSignIns>["track"]
+    /** #1994 D-1:尝试身份交给 main(main 自己读终态并投影);不传 = 不上报。 */
+    onAttempt?: (attempt: { integrationID: string; attemptID: string }) => void
+  },
 ): Promise<McpStatus> {
   const { name, directory } = input
   const signal = input.signal ?? new AbortController().signal
@@ -118,6 +127,7 @@ export async function authenticateMcp(
   if (!method) throw new Error(`MCP ${name} has no OAuth method`)
   const attempt = await api.integration.oauth.connect({ ...at(directory), integrationID: integration.id, methodID: method.id })
   const target = { ...at(directory), integrationID: integration.id, attemptID: attempt.data.attemptID }
+  input.onAttempt?.({ integrationID: integration.id, attemptID: attempt.data.attemptID })
   const cancelled = new AbortController()
   const untrack = input.track({
     id: attempt.data.attemptID,
@@ -144,21 +154,26 @@ export async function authenticateMcp(
       signal.addEventListener("abort", stop, { once: true })
     })
   let outcome = "pending"
+  let terminal: { status: string; message?: string } = { status: "pending" }
   let settled = false
   try {
     while (outcome === "pending") {
       await poll()
       if (stopped()) {
         signal.throwIfAborted()
-        return { status: "failed", error: "cancelled" } as McpStatus
+        return { status: "failed", error: "cancelled", code: "cancelled" } as McpStatus
       }
-      outcome = (await api.integration.oauth.status(target)).data.status
+      terminal = (await api.integration.oauth.status(target)).data as { status: string; message?: string }
+      outcome = terminal.status
     }
     settled = true
   } finally {
     if (!settled) await api.integration.oauth.cancel(target).catch(() => undefined)
     untrack()
   }
+  // #1994 AC-03:协议终态(客户端被拒、用户拒绝、过期)到达即结束,带上登记码;不再去读连接器状态。
+  const failure = connectorAuthFailureOf(terminal)
+  if (failure) return { status: "failed", error: failure.message, code: failure.code } as McpStatus
   for (;;) {
     if (outcome === "complete") await poll()
     const server = (await api.mcp.list(at(directory))).data.find((item) => item.name === name)

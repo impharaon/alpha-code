@@ -55,3 +55,10 @@ export const extIpc: ElectronAPI["ext"] = warningPresentingExt<ElectronAPI["ext"
       action: { label: t("codepuppy.problems.view"), run: () => setExtHubOpen(true) },
     }),
 )
+
+/**
+ * #1994 §4.3.3:扩展状态投影与标准安装 / 授权动作的 renderer 入口(与 `extIpc` 同一咽喉文件)。
+ * main 是投影的唯一生产者;renderer 只读它、只交身份与输入。缺席(组件测试宿主)⇒ undefined。
+ */
+export const extensionsIpc = (): ElectronAPI["extensions"] | undefined => (window.api as Partial<ElectronAPI> | undefined)?.extensions
+

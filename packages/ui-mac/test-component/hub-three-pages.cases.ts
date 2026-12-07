@@ -69,6 +69,8 @@ let mcpStates: Record<string, { status: string; error?: string }> = {}
 let authOutcome = "connected"
 let authPending: Promise<void> | undefined
 const hubListeners = new Set<() => void>()
+/** #1994:main 的唯一投影;undefined = 本宿主没有 extensions 面(旧推导)。 */
+let projections: unknown[] | undefined
 let secretFailure: string | undefined
 let stateFailure: string | undefined
 let leaveApplying = false
@@ -131,6 +133,9 @@ mock.module("../src/renderer/codepuppy-ui/providers", () => ({ useContractHealth
 Object.defineProperty(window, "api", {
   configurable: true,
   value: {
+    get extensions() {
+      return projections === undefined ? undefined : { status: async () => projections, onStatusChanged: () => () => {} }
+    },
     openFilePicker: async (options: { title?: string }) => {
       calls.filePicker.push(options)
       return null
@@ -351,6 +356,7 @@ function mount(section: "connectors" | "skills" | "agents" = "connectors") {
   )
 }
 function reset() {
+  projections = undefined
   setSidebarCollapsed(true)
   authStateForCase = LOGGED_OUT
   secretFailure = undefined
@@ -1875,4 +1881,33 @@ test("healthy extension records do not show a degraded-store warning", async () 
   await waitFor(() => expect(qa(".codepuppy-ext-tab")).toHaveLength(3))
   await flush()
   expect(q(".a-banner.warning")).toBeNull()
+})
+
+// #1994 §2.2-D:行只读 main 的投影;只有本包自己的操作在跑才转圈。别的包在装、连接器在连,都不让它转。
+test("#1994 a bystander package never spins; connecting is static and authorized-but-disconnected is named", async () => {
+  reset()
+  const entry = await realInstalledPackage(0)
+  mcpStates.github = { status: "pending" }
+  const projection = (state: string, operation: string = "idle") => ({
+    packageId: entry.id, scopeKey: "", installed: true, enabled: true, revision: 1,
+    operation: operation === "idle" ? { kind: "idle" } : { kind: operation, operationId: "op_1", startedAt: 0 },
+    components: [], observation: "current", display: { state, actions: [] },
+  })
+  projections = [projection("enabled")]
+  mount()
+  await waitFor(() => expect(q(`[data-installed-package="${entry.id}"]`)).toBeInstanceOf(HTMLElement))
+  // 连接器在引擎里 pending(别人的重载 / 探测)不是这个包的操作 ⇒ 不出现「正在生效」。
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  expect(q(`[data-installed-package="${entry.id}"]`)?.textContent).not.toContain("正在生效")
+  expect(q(`[data-installed-package="${entry.id}"] [data-tone="progress"]`)).toBeNull()
+  projections = [projection("connecting")]
+  for (const listener of hubListeners) listener()
+  await waitFor(() => expect(q(`[data-installed-package="${entry.id}"]`)?.textContent).toContain("正在连接工具"))
+  expect(q(`[data-installed-package="${entry.id}"] [data-tone="progress"]`)).toBeNull()
+  projections = [projection("authorized_disconnected")]
+  for (const listener of hubListeners) listener()
+  await waitFor(() => expect(q(`[data-installed-package="${entry.id}"]`)?.textContent).toContain("已授权 · 工具未连接"))
+  projections = [projection("enabled", "installing")]
+  for (const listener of hubListeners) listener()
+  await waitFor(() => expect(q(`[data-installed-package="${entry.id}"]`)?.textContent).toContain("正在安装"))
 })

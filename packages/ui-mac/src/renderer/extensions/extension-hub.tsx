@@ -79,7 +79,8 @@ import { catalogPackageSections, findManagedPackage, packageLabel, packageOwnerK
 import { sidebarCollapsed } from "../sidebar/sidebar-state"
 import { parseFailureCode } from "@opencode/schema/codepuppy-net-failure"
 import { extensionError, mcpFailureReason, catalogDescription, iconFor, iconForRow, MoreMenu, PackageLogo, typeLabel, Svg, HubIc, KitIc, lineIconFor, RowStatus, type MoreMenuItem } from "./ext-presentation"
-import { packageCopy } from "./package-copy"
+import { EXTENSION_STATE_COPY, packageCopy } from "./package-copy"
+import type { ExtensionStatusProjectionV1 } from "../../shared/extension-status-projection"
 import { inventoryInstallRow, healthPresentation } from "./ext-inventory-present"
 import { ExtensionDetail, InstalledPackageDetail, type DetailTarget } from "./extension-detail"
 import { officeAdvisoryFor, retiredCommunityOfficeFor } from "../../shared/office-advisories"
@@ -1787,8 +1788,40 @@ export function ExtensionHub(props: {
           .join(" · ")
       )
     }
+    // #1994 §2.2-D:行状态只读 main 的唯一投影;只有本包自己的操作在跑才转圈。
+    const projection = () =>
+      // 组件测试宿主可能只给部分 store;没有投影 = 回到既有推导。
+      ext.store.projections?.find((item) => item.packageId === pack().packageId && item.scopeKey === (pack().effect?.projectPathHash ?? ""))
+    const projectedStatus = (item: ExtensionStatusProjectionV1) => {
+      if (item.operation.kind !== "idle")
+        return { kind: "progress" as const, text: item.operation.kind === "installing" ? EXTENSION_STATE_COPY.installing : EXTENSION_STATE_COPY.applying }
+      switch (item.display.state) {
+        case "disabled":
+          return { kind: "off" as const, text: t("codepuppy.ext.packageOff") }
+        case "needs_config":
+          return { kind: "prerequisite" as const, text: EXTENSION_STATE_COPY.needs_config }
+        case "needs_auth":
+          return { kind: "prerequisite" as const, text: EXTENSION_STATE_COPY.needs_auth }
+        case "authorized_disconnected":
+          return { kind: "prerequisite" as const, text: EXTENSION_STATE_COPY.authorized_disconnected }
+        case "connecting":
+          // 静态状态,不转圈(§4.3.1)。
+          return { kind: "off" as const, text: EXTENSION_STATE_COPY.connecting }
+        case "startup_isolated":
+          return { kind: "error" as const, reason: EXTENSION_STATE_COPY.startup_isolated, raw: undefined }
+        case "error": {
+          const failure = item.components.find((component) => component.auth.kind === "client_config_error" || component.loaded === "failed" || component.connection.kind === "disconnected")
+          const raw = failure?.auth.kind === "client_config_error" ? failure.auth.message : failure?.connection.kind === "disconnected" ? failure.connection.error : undefined
+          return { kind: "error" as const, reason: failure?.auth.kind === "client_config_error" ? EXTENSION_STATE_COPY.error : mcpFailureReason(raw ? parseFailureCode(raw)?.code : undefined, raw), raw }
+        }
+        default:
+          return undefined
+      }
+    }
     const status = () => {
       if (packBusy(pack().packageId)) return { kind: "progress" as const, text: t("codepuppy.ext.packageApplying") }
+      const projected = projection()
+      if (projected) return projectedStatus(projected)
       const failedReload = ext.store.hubRows.find(
         (row) =>
           row.scope === "global" &&
@@ -1838,8 +1871,7 @@ export function ExtensionHub(props: {
       if (pack().desiredState === "disabled") return { kind: "off" as const, text: t("codepuppy.ext.packageOff") }
       if (live.some((item) => item.needsAuth))
         return { kind: "prerequisite" as const, text: t("codepuppy.ext.packagePendingLogin") }
-      if (live.some((item) => item.pending))
-        return { kind: "progress" as const, text: t("codepuppy.ext.packageApplying") }
+      // #1994 §2.2-D:连接器自己在连(引擎级 pending)不是这个包的操作,不转圈。
       return undefined
     }
     const failureDetail = () => {

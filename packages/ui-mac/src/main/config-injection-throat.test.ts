@@ -1,5 +1,6 @@
 import { writeLayerFile } from "./layer-file"
-import { readRuntimeSnapshot } from "../shared/extension-runtime-snapshot-read"
+import { readRuntimeSnapshot, skillProjectionLeaf } from "../shared/extension-runtime-snapshot-read"
+import { pluginText } from "@codepuppy/kernel"
 import { layoutPaths } from "./user-data-layout"
 import { normalizeEngineConfigDocument } from "@opencode/core/config/codepuppy-document-check"
 import { readCredentialTable, credentialLayout } from "./codepuppy-secret-files"
@@ -360,11 +361,15 @@ const BYOK_KEY = "sk-deepseek-config-throat"
 const DEFAULT_MODEL = "deepseek-byok/deepseek-v4-flash"
 const FACTORY_SKILL_DIR = "/Applications/Code Puppy.app/Contents/Resources/factory-skills/docx"
 
-/** Main publishes this rebuildable discovery location in the runtime snapshot. */
+/** Main publishes this rebuildable discovery location in the runtime snapshot: the projection of a validated package skill (#1994 §4.2.2). */
 function givenEnabledGeneration() {
-  const dir = path.join(codepuppyRoot, "snapshot-skills", "throat")
+  const dir = path.join(codepuppyRoot, "snapshot-skills", skillProjectionLeaf({ scope: "global", packageId: "created:throat" }, "skill:throat"))
   fs.mkdirSync(dir, { recursive: true })
-  writeLayerFile(layoutPaths(userData).runtimeSnapshot, JSON.stringify({ v: 1, revision: 1, packages: [], projectTrust: [], enabledSkillDirs: [{ scope: "global", dir }] }))
+  const invocation = { fork: false, userInvocable: true, implicitInvocation: true, allowedTools: [], deniedTools: [], arguments: [], argumentSyntax: "literal", paths: [], preloadSkills: [] }
+  const entry = { id: "skill:throat", kind: "skill", sourceName: "throat", sourcePath: "skills/throat/SKILL.md", directory: "skills/throat", instruction: pluginText("Skill throat.", "instruction"), invocation, display: {}, dependencies: [], mcpDependencies: [] }
+  const pkg = { packageId: "created:throat", provider: "created", name: "throat", scope: "global", manifestDigest: `sha256:${"a".repeat(64)}`, packageRoot: path.join(codepuppyRoot, "throat"), pluginData: path.join(codepuppyRoot, "throat-data"), hostCode: false,
+    entries: [{ entry, hostName: "throat", enabled: true, tripped: false }], secrets: [], options: {}, secretRefs: {}, grants: [] }
+  writeLayerFile(layoutPaths(userData).runtimeSnapshot, JSON.stringify({ v: 1, revision: 1, packages: [pkg], projectTrust: [], enabledSkillDirs: [{ scope: "global", dir }] }))
   return dir
 }
 

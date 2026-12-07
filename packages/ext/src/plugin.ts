@@ -1,5 +1,5 @@
 import { NEUTRALIZED_MCP_SERVER } from "../../ui-mac/src/main/mcp-default-deny"
-import { readRuntimeSnapshot } from "../../ui-mac/src/shared/extension-runtime-snapshot-read"
+import { readRuntimeSnapshot, runtimeSnapshotCache } from "../../ui-mac/src/shared/extension-runtime-snapshot-read"
 import { registerExecutionPolicy, type ExecutionBinding } from "./policy/execution"
 import { registerPackageHooks } from "./plugin-package-hooks"
 import { registerPackageInvocations } from "./plugin-package-invocation"
@@ -51,7 +51,6 @@ import { allInstalledPluginSkills, allInstalledPluginPackages, installedPluginSk
 import { renderPluginText } from "@codepuppy/kernel"
 import { Skill } from "../../schema/src/skill"
 import { AbsolutePath } from "../../schema/src/schema"
-import { readPackageAllowSet } from "./gen-skill-paths"
 import { enabledPluginBinDirectories, managedMcpAllowedHere, managedSkillAllowedHere, managedSkillIdentity } from "./package-scope"
 import { modelFacts } from "./model-facts"
 import {
@@ -167,7 +166,8 @@ export const CodePuppyExt: Plugin.Plugin = {
         // I-05: each enabled plugin's bin/ is on PATH for this project's shell commands, after the inherited PATH so system commands retain precedence.
         const root = codepuppyBootstrap().paths.globalRoot
         const project = projectDirectoryIdentity(directory)
-        const bins = enabledPluginBinDirectories(allInstalledPluginPackages(root), readPackageAllowSet(root), project.status === "project" ? project.directory : undefined,
+        const index = runtimeSnapshotCache().get(root)
+        const bins = enabledPluginBinDirectories(allInstalledPluginPackages(root, index), index?.allowSet, project.status === "project" ? project.directory : undefined,
           (path) => { try { return statSync(path).isDirectory() } catch { return false } })
         const pathKey = Object.keys(event.env).find((key) => key.toUpperCase() === "PATH") ?? "PATH"
         if (bins.length) event.env[pathKey] = [...(event.env[pathKey] ? [event.env[pathKey]] : []), ...bins].join(delimiter)
@@ -181,9 +181,9 @@ export const CodePuppyExt: Plugin.Plugin = {
         return identity.status === "project" ? identity : null
       }
       const project = projectRootFor(directory)
-      const skillAllowed = (skill: { path: string }) => {
-        const managed = managedSkillIdentity(skill.path, bootstrap.paths.globalRoot)
-        return !managed || managedSkillAllowedHere(managed, readPackageAllowSet(bootstrap.paths.globalRoot), projectRootFor(directory)?.directory)
+      const skillAllowed = (skill: { path: string }, index = runtimeSnapshotCache().get(bootstrap.paths.globalRoot)) => {
+        const managed = managedSkillIdentity(skill.path, bootstrap.paths.globalRoot, index)
+        return !managed || managedSkillAllowedHere(managed, index?.allowSet, projectRootFor(directory)?.directory)
       }
 
       // #1700:本 Location 的项目文档里停用(`disable: true`)的助手;由下面的 agent.transform 写,排在 post 段之后的 agent 尾巴移除它们。
@@ -491,10 +491,11 @@ export const CodePuppyExt: Plugin.Plugin = {
         try {
           const projectMcp = new Set(applyProjectMcp(editor, extConfig().mcp, error))
           // I-11(design v9 §4.4「收口」):受管全局 MCP 开不开只看允许集,排在所有配置文档之后。读不到 ⇒ 非云、非项目 MCP 全停。
-          const snapshot = readRuntimeSnapshot(bootstrap.paths.globalRoot)
-          const owned = new Set(snapshot?.packages.flatMap(pkg => pkg.entries.flatMap(item => item.entry.kind === "mcp" && item.hostName ? [item.hostName] : [])))
+          // One snapshot index for the whole pass, so ownership and membership come from the same revision.
+          const snapshot = runtimeSnapshotCache().get(bootstrap.paths.globalRoot)
+          const owned = new Set(snapshot?.packagesList.flatMap(pkg => pkg.entries.flatMap(item => item.entry.kind === "mcp" && item.hostName ? [item.hostName] : [])))
           for (const name of owned) seenMcp.add(name)
-          const allowSet = readPackageAllowSet(bootstrap.paths.globalRoot)
+          const allowSet = snapshot?.allowSet
           const managed = new Set([...(allowSet?.mcp.map((entry) => entry.name) ?? []), ...(allowSet?.scoped.filter(entry => entry.kind === "mcp").map(entry => entry.name) ?? [])])
           for (const [name, config] of editor.list()) {
             // A Location rebuild replays the process's launch image. Only retire our old
@@ -684,6 +685,7 @@ export const CodePuppyExt: Plugin.Plugin = {
         apply: (editor) => {
           // D6 / R-n:继承的 `.claude` / `.agents` 技能不经项目配置闸 —— 按技能文件路径对照 main 的绑定状态拿掉关闭 / 已移除的,
           // 并把本次见到的交给 main 落账(首次出现按原生开启)。
+          const index = runtimeSnapshotCache().get(bootstrap.paths.globalRoot)
           const states = new Map(hubBridge.nativeStates().map((state) => [nativeFileKey(state), state]))
           const inherited: NativeFileSource[] = []
           for (const skill of editor.list()) {
@@ -695,11 +697,11 @@ export const CodePuppyExt: Plugin.Plugin = {
                 continue
               }
             }
-            if (!skillAllowed(skill) || installedPluginSkill(skill.path, bootstrap.paths.globalRoot)) editor.remove(skill.id)
+            if (!skillAllowed(skill, index) || installedPluginSkill(skill.path, bootstrap.paths.globalRoot, index)) editor.remove(skill.id)
           }
           if (inherited.length) void hubBridge.syncNativeSources({ directory, sources: inherited })
-          for (const skill of allInstalledPluginSkills(bootstrap.paths.globalRoot)) {
-            if (!skillAllowed(skill)) continue
+          for (const skill of allInstalledPluginSkills(bootstrap.paths.globalRoot, index)) {
+            if (!skillAllowed(skill, index)) continue
             // Native directory ids may also occupy the managed key; keep their registrations intact.
             const id = editor.get(skill.key) ? skill.key + "/" + skill.entry.id : skill.key
             editor.add({ id: Skill.ID.make(id), name: Skill.Name.make(skill.name), path: AbsolutePath.make(skill.path),

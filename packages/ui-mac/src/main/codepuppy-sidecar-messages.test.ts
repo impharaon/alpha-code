@@ -374,3 +374,13 @@ test("native source sync round-trips and drops malformed shapes", async () => {
   expect(parseNativeFileSyncReply({ id: 3, ok: true, states: [{ ...state, removed: "no" }] })).toBeUndefined()
   expect(parseNativeFileSyncReply({ id: 3, ok: false, code: "boom", message: "x" })).toBeUndefined()
 })
+
+// Fast layer, #1994: the snapshot notice carries a revision and nothing else; the sidecar derives the file from its own root.
+test("runtime snapshot notice accepts only a type and a non-negative integer revision", async () => {
+  const { parseRuntimeSnapshotChanged } = await import("./codepuppy-sidecar-messages")
+  expect(parseRuntimeSnapshotChanged({ type: "codepuppy.runtime-snapshot.changed", revision: 0 })).toEqual({ type: "codepuppy.runtime-snapshot.changed", revision: 0 })
+  expect(parseRuntimeSnapshotChanged({ type: "codepuppy.runtime-snapshot.changed", revision: 42 })).toEqual({ type: "codepuppy.runtime-snapshot.changed", revision: 42 })
+  for (const bad of [null, "x", { type: "codepuppy.runtime-snapshot.changed" }, { type: "codepuppy.runtime-snapshot.changed", revision: -1 }, { type: "codepuppy.runtime-snapshot.changed", revision: 1.5 }, { type: "codepuppy.runtime-snapshot.changed", revision: "1" },
+    { type: "codepuppy.runtime-snapshot.changed", revision: 1, path: "/elsewhere/runtime-snapshot.json" }, { type: "codepuppy.runtime-snapshot.change", revision: 1 }])
+    expect(parseRuntimeSnapshotChanged(bad)).toBeUndefined()
+})

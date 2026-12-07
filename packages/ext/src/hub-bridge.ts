@@ -1,4 +1,4 @@
-import { buildPackageLanguageStatus, parsePackageLanguageOpen, parsePackageSessionMessage, type PackageLanguageOpenMessage, type PackageLanguageStatusMessage, type PackageSessionMessage } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
+import { buildPackageLanguageStatus, parsePackageLanguageOpen, parsePackageSessionMessage, parseRuntimeSnapshotChanged, type PackageLanguageOpenMessage, type PackageLanguageStatusMessage, type PackageSessionMessage } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
 import { parseVideoBridgeReply, type VideoBridgeRequest, type VideoBridgeReply } from "../../ui-mac/src/shared/video-understanding"
 import {
   parseCloudOutbound,
@@ -10,6 +10,7 @@ import {
   type CloudRunReady,
 } from "../../ui-mac/src/shared/cloud-native-bridge"
 import { createNetworkEgress } from "./network-egress"
+import { notifyRuntimeSnapshot } from "../../ui-mac/src/shared/extension-runtime-snapshot-read"
 import { parseNetworkOutbound } from "../../ui-mac/src/shared/network-egress-wire"
 import type { PackageAuthorizationResultV1 } from "../../ui-mac/src/shared/package-admission"
 import type { PluginSourceIdV1, SourceSearchResultV1 } from "../../ui-mac/src/main/plugin-sources"
@@ -225,6 +226,11 @@ export function createHubBridge(
       if (!parsed) return log("[@codepuppy/ext] dropped malformed document runtime message")
       if (![...documentHandlers].some((handler) => handler(parsed))) earlyDocument.push(parsed)
       return
+    }
+    if (type === "codepuppy.runtime-snapshot.changed") {
+      const parsed = parseRuntimeSnapshotChanged(message)
+      if (!parsed) return log("[@codepuppy/ext] dropped a malformed runtime snapshot notice")
+      return notifyRuntimeSnapshot(parsed.revision)
     }
     if (type.startsWith("codepuppy.cloud.")) {
       const parsed = parseCloudOutbound(message)

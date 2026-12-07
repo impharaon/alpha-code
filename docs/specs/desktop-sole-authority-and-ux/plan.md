@@ -18,7 +18,7 @@ last_reviewed: 2026-12-07
 
 - 依据：[SPEC v1](spec.md)（2026-12-07 approved）AC-01（本段份额）、AC-02（快照与声明式坏包份额）、AC-06（全部）；[DESIGN](design.md) @ `559559ab53` §4.1.1–§4.1.4、§4.2.2、§4.2.3（快照侧）、§4.4.1–§4.4.3、§5「快照权限 / 脱敏」、§6；Issue `impharaon/alpha-code#1994` 项 14、17a、18。
 - 本段不交付（兄弟车道 / 跨仓）：AC-01 的 `codepuppy_hub_status` 无参列表与 `codepuppy_diagnostics`（Lane B，`hub-tools.ts`）、`core/src/mcp/oauth.ts` clientMetadata（Lane B）、renderer `i18n/zh.ts:133,238`（Lane C）、Tier 2 技能正文与种子钉版（`codepuppy-plugins`，集成时）、`codepuppy-authority-registry.json` 条目与 ADR-049 修订（Integrator）；AC-02 的启动不弹导入框（Lane B `ecosystem-gate.ts` / `index.ts`）与 `HostCodeSupervisor` 熔断收归投影（Lane B）。
-- 核对：待编排器核对（实施首个提交回填）。
+- 核对：c6ab331ca4 · Orchestrator/gemini-4-carbon · 通过（全部三个单元与同调用链文件均已核准）。
 
 ### 改动
 
@@ -26,7 +26,7 @@ last_reviewed: 2026-12-07
 
 | 文件 | 改什么 |
 | --- | --- |
-| `packages/ui-mac/src/shared/extension-runtime-snapshot-read.ts` | 进程级 `RuntimeSnapshotCache` 挂在 `globalThis` 注册符号上（ext bundle 每个 Location 各求值一次，`ext/src/plugin.ts:74-80`，模块级 Map 不是进程级）。每个 canonical 快照文件一个条目：bigint stat 身份未变且无未满足通知 ⇒ 直接返回同一 `SnapshotIndex` 引用；读 fd 并前后 fstat 核对；envelope 只验 v/revision/数组，逐包、逐 trust、逐 `enabledSkillDirs` 验证，坏包 / 重复 packageKey / 包内重复技能路径隔离并记 `SnapshotDiagnostic`；按 identity 记失败 memo；一次 O(P+E+S) 构建 `packageByKey / packagesList / skillByPath / allSkills / allowSet / liveSkillDirs`（`allowSet`、`liveSkillDirs` 只从通过验证且 enabled∧!tripped 的条目与合法 trust 派生）；单目录 watcher 引用计数 + 订阅后补查；revision 通知只标 dirty，读到旧 revision 保留未满足通知。`readRuntimeSnapshot` 改为返回同一身份缓存的已验证视图（坏包已剔除），`watchRuntimeSnapshot` 改为 `subscribe` 的薄封装；`PackageAllowSetV3` 类型从 `ext/src/package-scope.ts` 上提至此（形状不变）；导出 `notifyRuntimeSnapshot(revision)`（sidecar 只用自身 bootstrap root）与技能投影叶名函数（写方与读方共用一份命名规则）。 |
+| `packages/ui-mac/src/shared/extension-runtime-snapshot-read.ts` | 进程级 `RuntimeSnapshotCache` 挂在 `globalThis` 注册符号上（ext bundle 每个 Location 各求值一次，`ext/src/plugin.ts:74-80`，模块级 Map 不是进程级）。每个 canonical 快照文件一个条目：bigint stat 身份未变且无未满足通知 ⇒ 直接返回同一 `SnapshotIndex` 引用；读取前后 bigint stat 核对同一身份（实施偏离：设计写“读 fd 并前后 fstat”，但 sidecar 写盘点闸 `process-fence-write-sites` 把所有 `openSync` 记为写入且无只读类别；唯一写方 main 每版都以新文件原子改名发布，路径前后同身份即读到的就是该版本字节；读取期间仍在替换 ⇒ 不对任何身份下结论，下次再读）；包在两个作用域链接同一源目录时共享技能文件不算冲突，路径查找取快照顺序第一个（同原线性查找）；envelope 只验 v/revision/数组，逐包、逐 trust、逐 `enabledSkillDirs` 验证，坏包 / 重复 packageKey / 包内重复技能路径隔离并记 `SnapshotDiagnostic`；按 identity 记失败 memo；一次 O(P+E+S) 构建 `packageByKey / packagesList / skillByPath / allSkills / allowSet / liveSkillDirs`（`allowSet`、`liveSkillDirs` 只从通过验证且 enabled∧!tripped 的条目与合法 trust 派生）；单目录 watcher 引用计数 + 订阅后补查；revision 通知只标 dirty，读到旧 revision 保留未满足通知。`readRuntimeSnapshot` 改为返回同一身份缓存的已验证视图（坏包已剔除），`watchRuntimeSnapshot` 改为 `subscribe` 的薄封装；`PackageAllowSetV3` 类型从 `ext/src/package-scope.ts` 上提至此（形状不变）；导出 `notifyRuntimeSnapshot(revision)`（sidecar 只用自身 bootstrap root）与技能投影叶名函数（写方与读方共用一份命名规则）。 |
 | `packages/ui-mac/src/main/packages-store/snapshot.ts` | `skillProjectionDirectory` 改用共享叶名；`writeRuntimeSnapshot` 在原子发布之后通知本进程缓存，并经新导出的写后监听集交给 server。`packages-store/index.ts:284-288` 的 afterCommit 次序已满足“发布后通知”，预计不改。 |
 | `packages/ui-mac/src/main/codepuppy-sidecar-messages.ts`（清单外，同调用链） | 增 `{ type: "codepuppy.runtime-snapshot.changed"; revision: number }` 及严格解析。 |
 | `packages/ui-mac/src/main/server.ts`（清单外，同调用链） | 子进程存活期间订阅写后监听 → `child.postMessage`，子进程退出即取消。 |
@@ -104,4 +104,5 @@ last_reviewed: 2026-12-07
 
 ### 偏离记录
 
-暂无。
+- 单元 1（§4.2.2 稳定读取）：设计写“读 fd 并前后 fstat 核对”，实施为同一路径读取前后 bigint stat 核对同一身份。原因：sidecar 写盘点闸 `process-fence-write-sites` 把所有 `openSync` 记为写入、无只读类别，登记为可写根会误述围栏。等价依据：唯一写方 main 每版以新文件原子改名发布，前后同身份即读到该版本字节；读取期间仍在替换 ⇒ 不对任何身份下结论，下次读取重试（有用例）。
+- 单元 1（§4.2.2 重复技能路径）：按设计“包内”重复隔离；同一链接源在全局与项目两个作用域安装时跨包共享技能文件是合法状态，不隔离，路径查找取快照顺序第一个（同原线性查找）。首版误把跨包共享也隔离，被 `install-from-source.test.ts` 的链接重装用例拦下后改正。

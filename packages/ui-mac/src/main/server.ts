@@ -64,6 +64,7 @@ import { ignoredConfigProviderBlocks, ignoredConfigRemoteMcpEntries } from "./ex
 import { readCustomProviderRecords } from "./custom-provider-records"
 import { installedMcpDestinations } from "./packages-store/queries"
 import { packagesStore } from "./packages-store/service"
+import { onRuntimeSnapshotWritten } from "./packages-store/snapshot"
 import { createMcpSkillConsentHost } from "./mcp-skill-consent-host"
 import { createMcpRuntimeClient } from "./mcp-runtime-message"
 import type { McpRuntimeEvent } from "@opencode/util/codepuppy-mcp-runtime"
@@ -1137,6 +1138,7 @@ export async function spawnLocalServer(
   let pluginNotifications: ReturnType<typeof watchPluginSessionNotifications> | undefined
   const packageSessions = createPluginSessionRequester(message => child.postMessage(message))
   const postCodePuppy = (message: CodePuppySidecarOutbound) => child.postMessage(message)
+  const stopSnapshotNotices = onRuntimeSnapshotWritten((revision) => { if (!exited) postCodePuppy({ type: "codepuppy.runtime-snapshot.changed", revision }) })
   // #1760: this generation's connector-launch projection (design §4.7). Every action restarts through the engine's own connect,
   // so the new attempt goes through the same prepare path; none of them reports recovery by itself.
   const reconnect = async (server: string, directory: string): Promise<LaunchActionResult> => {
@@ -1322,6 +1324,7 @@ export async function spawnLocalServer(
     stopExplicitConfigWatch()
     if (state.explicitConfigWatch === stopExplicitConfigWatch) state.explicitConfigWatch = undefined
     exited = true
+    stopSnapshotNotices()
     fence?.cancelGoQuery?.()
     void packageManagers?.close().catch((error) => getLogger()?.error("package-manager generation cleanup failed", error))
     electronNs.app.off("child-process-gone", onProcessGone)

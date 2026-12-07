@@ -278,6 +278,12 @@ export function parseNativeFileSyncReply(value: unknown): NativeFileSyncReply | 
   return { id: value.id, ok: true, states }
 }
 
+/** DESIGN-desktop-sole-authority-and-ux §4.2.2: sent after main published `revision`; the sidecar reads only its own root. */
+export type RuntimeSnapshotChanged = { type: "codepuppy.runtime-snapshot.changed"; revision: number }
+export function parseRuntimeSnapshotChanged(value: unknown): RuntimeSnapshotChanged | undefined {
+  if (!isRecord(value) || value.type !== "codepuppy.runtime-snapshot.changed" || Object.keys(value).length !== 2 || !isId(value.revision)) return
+  return { type: value.type, revision: value.revision }
+}
 export type CodePuppySidecarInbound =
   | PackageLanguageStatusMessage
   | NativeFileSync
@@ -313,6 +319,7 @@ export type CodePuppySidecarOutbound =
   | UnattendedLive
   | SourcesSearchReply
   | HubInstallReply
+  | RuntimeSnapshotChanged
 
 const MAX_TEXT = 4_096
 

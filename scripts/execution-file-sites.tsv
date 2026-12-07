@@ -143,7 +143,8 @@ packages/core/src/mcp/index.ts	readFileSync:callback	name	engine-fixed	第一方
 packages/ext/src/plugin.ts	readFileSync:callback	name	engine-fixed	第一方连接器的声明清单读取回调；路径来自 main 启动文档，不消费模型路径
 packages/ext/src/policy/identity.ts	readFileSync:callback	name	engine-fixed	第一方连接器的声明清单读取回调；路径来自 main 启动文档，不消费模型路径
 packages/ext/src/policy/identity.ts	readFileSync:callback	{ source: "file", entry: moduleUrl }	engine-fixed	第一方连接器的声明清单读取回调；路径来自 main 启动文档，不消费模型路径
-packages/ui-mac/src/shared/extension-runtime-snapshot-read.ts	readFileSync	file	engine-fixed	启动文档给出的只读包运行期快照，主进程独占写入
+packages/ui-mac/src/shared/extension-runtime-snapshot-read.ts	readFileSync	file	engine-fixed	启动文档给出的只读包运行期快照，主进程独占写入；读取前后 stat 校验同一版本
+packages/ui-mac/src/shared/extension-runtime-snapshot-read.ts	statSync	file	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
 packages/ui-mac/src/shared/extension-runtime-snapshot-read.ts	watch	dirname(file)	metadata	监听主进程快照目录的原子替换，不读取数据库
 packages/ext/src/plugin-fanout.ts	lstatSync	abs	metadata	S17 宿主代码准入前只读链接身份与 realpath 包含校验；内容求值仍由 RuntimePluginHost 授权
 packages/ext/src/plugin-fanout.ts	realpathSync	abs	metadata	S17 宿主代码准入前只读链接身份与 realpath 包含校验；内容求值仍由 RuntimePluginHost 授权

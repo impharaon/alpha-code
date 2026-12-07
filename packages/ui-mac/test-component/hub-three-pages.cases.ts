@@ -611,6 +611,46 @@ test("AC6 需要令牌的扩展包仍可直接添加,安装与令牌填写分开
   await waitFor(() => expect(calls.installPackage).toEqual(["package:github-official"]))
 })
 
+// 目录在线时只发扩展包(条目为空):每个包按组件种类放到对应页 —— 纯技能包在技能页(按目录分类成组),纯助手包在助手页,
+// 带连接器的包在连接器页,混合包出现在它组件落到的每一页;已装的纯技能包也只在技能页。
+test("catalog and installed packages show on the page of their component kinds, not all under connectors", async () => {
+  reset()
+  const manifests = catalogFixture().usable.map((item) => item.manifest)
+  const views = await Promise.all(["mcp:git", "skill:conventional-commits", "agent:bug-triage", "package:supabase"].map((id) => evaluatePackageForHost(manifests.find((manifest) => manifest.id === id)!)))
+  const previousCatalog = remoteCatalog
+  remoteCatalog = { source: "remote", catalog: { version: "hub-real", entries: [], packages: views } }
+  // 已装包按生产形状:账本给非原生包合成的包根(kind bundle)排第一,其后是组件(main/packages-store/queries.ts、ext-ipc.ts)。
+  const canvas = manifests.find((manifest) => manifest.id === "skill:canvas-design")!
+  const canvasRoot = { componentId: canvas.id, kind: "bundle", name: `bundle--global--${canvas.id}`, required: true, desiredState: "enabled" as const }
+  const canvasComponents = canvas.entries.map((component) => ({ componentId: component.id, kind: component.kind, name: component.sourceName, required: true, desiredState: "enabled" as const }))
+  installedPackages = [{
+    packageId: canvas.id, installedGraphDigest: "sha256:" + "c".repeat(64), displayName: canvas.presentation!.displayName!, rootComponentName: canvasRoot.name,
+    version: canvas.version ?? null, origin: "catalog", desiredState: "enabled",
+    components: [canvasRoot, ...canvasComponents],
+  }]
+  receipts = canvasComponents.map((component) => receipt(component.componentId, component.name, component.kind))
+  const cards = () => qa("[data-package-card]").map((card) => card.getAttribute("data-package-card"))
+  try {
+    mount("connectors")
+    await waitFor(() => expect(cards()).toEqual(["mcp:git", "package:supabase"]))
+    expect(qa('[data-group="packages"] [data-package-card]').map((card) => card.getAttribute("data-package-card"))).toEqual(["mcp:git", "package:supabase"])
+    expect(q('[data-installed-package="skill:canvas-design"]')).toBeNull()
+
+    click(q('[data-tab="skills"]'))
+    await waitFor(() => expect(cards()).toEqual(["skill:conventional-commits", "package:supabase"]))
+    expect(q('[data-group-id="dev"] [data-package-card="skill:conventional-commits"]')).toBeInstanceOf(HTMLElement)
+    expect(q('[data-group-id="other"] [data-package-card="package:supabase"]')).toBeInstanceOf(HTMLElement)
+    expect(q('[data-group="installed"] [data-installed-package="skill:canvas-design"]')).toBeInstanceOf(HTMLElement)
+
+    click(q('[data-tab="agents"]'))
+    await waitFor(() => expect(cards()).toEqual(["agent:bug-triage"]))
+    expect(q('[data-group="recommended"] [data-package-card="agent:bug-triage"]')).toBeInstanceOf(HTMLElement)
+    expect(q('[data-installed-package="skill:canvas-design"]')).toBeNull()
+  } finally {
+    remoteCatalog = previousCatalog
+  }
+})
+
 test("AC7 未完成审核的扩展装上默认关闭:行上「未开启」+「开启」;待生效的行「待生效 · …」+「立即生效」", async () => {
   reset()
   receipts = [receipt("mcp:fetch", "fetch", "mcp"), receipt("skill:mcp-builder", "mcp-builder", "skill"), receipt("skill:brand-guidelines", "brand-guidelines", "skill")]
@@ -1284,13 +1324,13 @@ test("#1908 同一个包装在全局与本项目:openPackageManagement 与左栏
   installedPackages = [dual(), dual({ kind: "project", projectPath: "/work/app", projectPathHash: "a".repeat(64) })]
   receipts = [receipt("user:dual", "dual", "skill")]
   projectReceipts = [{ ...receipt("user:dual", "dual", "skill"), scope: "project" }]
-  mount("connectors")
+  mount("skills")
   const detailText = () => q(".codepuppy-ext-detail")?.textContent ?? ""
 
-  openPackageManagement("mine:dual", "connectors", { kind: "project", projectPath: "/work/app" })
+  openPackageManagement("mine:dual", "skills", { kind: "project", projectPath: "/work/app" })
   await waitFor(() => expect(detailText()).toContain("生效范围"))
   expect(detailText()).toContain("仅当前项目")
-  openPackageManagement("mine:dual", "connectors", { kind: "global" })
+  openPackageManagement("mine:dual", "skills", { kind: "global" })
   await waitFor(() => expect(detailText()).toContain("我的所有项目"))
   expect(detailText()).not.toContain("仅当前项目")
 
@@ -1385,7 +1425,7 @@ test.each([undefined, { kind: "project" as const, projectPath: "/project/alpha",
     components: [{ componentId: "user:scope-display", kind: "skill", name: "scope-display", required: true, desiredState: "enabled" }],
   }]
   receipts = [receipt("user:scope-display", "scope-display", "skill")]
-  mount()
+  mount("skills")
   await waitFor(() => expect(q('[data-installed-package="mine:scope-display"]')).toBeInstanceOf(HTMLElement))
   click(q('[data-installed-package="mine:scope-display"] [data-more]'))
   await waitFor(() => expect(q('[data-menu-item="manage"]')).toBeInstanceOf(HTMLElement))
@@ -1421,7 +1461,7 @@ test("D4 created source stays My plugin through its package row, management and 
     components: [{ componentId: "user:photoshop-report", kind: "skill", name: "photoshop-report", required: true, desiredState: "enabled" }],
   }]
   receipts = [receipt("user:photoshop-report", "photoshop-report", "skill")]
-  mount()
+  mount("skills")
   await waitFor(() => expect(q('[data-installed-package]')?.textContent).toContain("我的插件"))
   expect(q('[data-installed-package]')?.textContent).not.toContain("官方")
   await managePackage(packageId)

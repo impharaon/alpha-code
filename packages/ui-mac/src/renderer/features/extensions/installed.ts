@@ -2,6 +2,7 @@
 // 读同一份。包以包为一条(显示名,永不取包键),包内组件不单列;只看全局与当前项目的包,归属与条目键都带作用域 ——
 // 同名的全局包与项目包、全局安装与项目安装各自成一条,互不顶替。
 import type { InstallLedgerView, InstallReceiptType, InstalledPackageV1, InstalledPackagesResultV1 } from "../../../preload/types"
+import type { CatalogPackageViewV1 } from "../../../shared/catalog-package-view"
 import type { HubSection, PackageManagementTarget, PackageScopeRef } from "../../extensions/ext-hub-state"
 
 type Scope = "global" | "project"
@@ -59,6 +60,11 @@ export function packageSections(pack: InstalledPackageV1): HubSection[] {
   const found = new Set<HubSection>(["connectors"])
   for (const component of pack.components) found.add(sectionOfType(component.kind as InstallReceiptType))
   return HUB_ORDER.filter((section) => found.has(section))
+}
+
+/** 目录里的包出现在哪几页:今天全部收在连接器页(「扩展包」组)。 */
+export function catalogPackageSections(_view: Pick<CatalogPackageViewV1, "components">): HubSection[] {
+  return ["connectors"]
 }
 
 /** 包的名字:显示名 → 目录里的名字 → 根组件名;只有空白的不算。 */

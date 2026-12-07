@@ -2,7 +2,8 @@
 // 只列全局与当前项目的包;归属与条目键都带作用域。
 import { describe, expect, test } from "bun:test"
 import type { InstallLedgerView, InstallReceipt, InstalledPackageV1, InstalledPackagesResultV1 } from "../../../preload/types"
-import { findManagedPackage, installedEntries, packageLabel, packageOwnerKey, packageOwners, packageSections, sectionOfType } from "./installed"
+import type { CatalogPackageViewV1 } from "../../../shared/catalog-package-view"
+import { catalogPackageSections, findManagedPackage, installedEntries, packageLabel, packageOwnerKey, packageOwners, packageSections, sectionOfType } from "./installed"
 
 const HASH = "0123456789abcdef0123456789abcdef"
 const pack = (packageId: string, components: Array<[string, string]>, extra: Partial<InstalledPackageV1> = {}): InstalledPackageV1 => ({
@@ -90,10 +91,47 @@ describe("归属、分区与名字", () => {
     expect(owners.has(packageOwnerKey("project", "mcp", "elsewhere-mcp"))).toBe(false)
   })
 
-  test("packageSections:连接器恒在,另加组件落到的分区,按页签顺序不重复", () => {
+  // 包出现在它组件落到的每一页,按页签顺序不重复;纯技能包 / 纯助手包不再挤进连接器页。已装的包看账本组件,
+  // 目录里的包看会装上的组件;一个组件种类都说不出来的(要先更新 Code Puppy 的那一行)放连接器页,不让它无处可去。
+  const SECTION_CASES: Array<[string, Array<[kind: string, included?: boolean]>, string[]]> = [
+    ["纯连接器(package:github)", [["mcp"]], ["connectors"]],
+    ["纯技能(package:research / package:core-skills)", [["skill"], ["skill"]], ["skills"]],
+    ["纯助手(agent:bug-triage)", [["agent"]], ["agents"]],
+    ["技能 + 命令(package:design)", [["skill"], ["command"]], ["skills"]],
+    ["助手 + 技能(package:dev-kit)", [["agent"], ["skill"]], ["skills", "agents"]],
+    ["连接器 + 技能(package:office)", [["mcp"], ["skill"]], ["connectors", "skills"]],
+    ["四类都有(package:supabase)", [["mcp"], ["skill"], ["agent"], ["command"]], ["connectors", "skills", "agents"]],
+    ["没有组件(需要更新 Code Puppy)", [], ["connectors"]],
+  ]
+  const catalogView = (components: Array<[kind: string | undefined, included?: boolean]>): Pick<CatalogPackageViewV1, "components"> => ({
+    components: components.map(([kind, included = true], index) => ({
+      componentId: `${kind ?? "x"}:${index}`, ...(kind ? { kind: kind as never } : {}), role: index === 0 ? "root" : "leaf", required: true, included,
+      skipReasonCode: included ? null : "component-profile-unsupported",
+    })),
+  })
+  test.each(SECTION_CASES)("packageSections / catalogPackageSections:%s", (_name, components, sections) => {
+    expect(packageSections(pack("p", components.map(([kind], index) => [kind, `c${index}`])))).toEqual(sections as never)
+    expect(catalogPackageSections(catalogView(components))).toEqual(sections as never)
+  })
+  // 账本给非原生包合成一个包根(`kind: "bundle"`,排在组件第一位,见 main/packages-store/queries.ts 与 ext-ipc.ts):它不是组件,不决定页。
+  test("packageSections:包根(kind bundle)不算组件 —— 真实已装的纯技能 / 纯助手包不落连接器页;只有包根的包放连接器页", () => {
+    const real = (components: Array<[string, string]>) => pack("package:x", [["bundle", "bundle--global--package:x"], ...components])
+    expect(real([["skill", "s"]]).components[0]?.kind).toBe("bundle")
+    expect(packageSections(real([["skill", "s"], ["skill", "t"]]))).toEqual(["skills"])
+    expect(packageSections(real([["agent", "a"]]))).toEqual(["agents"])
+    expect(packageSections(real([["agent", "a"], ["skill", "s"]]))).toEqual(["skills", "agents"])
+    expect(packageSections(real([["skill", "s"], ["command", "c"]]))).toEqual(["skills"])
+    expect(packageSections(real([["mcp", "m"], ["skill", "s"]]))).toEqual(["connectors", "skills"])
+    expect(packageSections(real([]))).toEqual(["connectors"])
+    expect(installedEntries(ok([real([["skill", "s"]])]), ledger([]))!.find((entry) => entry.kind === "package")?.sections).toEqual(["skills"])
+  })
+  test("catalogPackageSections 只看会装上的组件;没写种类的组件按连接器算", () => {
+    expect(catalogPackageSections(catalogView([["mcp", false], ["skill"]]))).toEqual(["skills"])
+    expect(catalogPackageSections(catalogView([[undefined]]))).toEqual(["connectors"])
+  })
+  test("sectionOfType:连接器收 MCP / 插件 / 套件 / 云,技能收技能与命令,助手收助手", () => {
     expect(packageSections(devtools)).toEqual(["connectors"])
     expect(packageSections(office)).toEqual(["connectors", "skills"])
-    expect(packageSections(pack("p", [["agent", "a"], ["command", "c"], ["skill", "s"]]))).toEqual(["connectors", "skills", "agents"])
     expect(["mcp", "plugin", "bundle", "cloud", "skill", "command", "agent"].map((type) => sectionOfType(type as InstallReceipt["type"]))).toEqual(["connectors", "connectors", "connectors", "connectors", "skills", "skills", "agents"])
   })
 

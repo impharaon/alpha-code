@@ -674,6 +674,7 @@ function expectSafeView(value: unknown) {
     expect(Object.keys(component).sort()).toEqual([
       "componentId",
       "included",
+      "kind",
       "required",
       "role",
       "skipReasonCode",

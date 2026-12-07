@@ -1,7 +1,7 @@
 import { readFileSync, watch } from "node:fs"
 import { dirname, join } from "node:path"
 import { tryCodePuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
-import { validatePluginStructure } from "@codepuppy/kernel"
+import { pluginExecutableName, pluginRelativePath, validatePluginStructure } from "@codepuppy/kernel"
 import type { ExtensionRuntimeSnapshotV1 } from "./extension-runtime-snapshot"
 import { validMcpVersions } from "./package-install-metadata"
 
@@ -56,6 +56,7 @@ function validSnapshot(value: unknown): value is ExtensionRuntimeSnapshotV1 {
   if (!value.projectTrust.every((entry) => record(entry) && typeof entry.scopeKey === "string" && typeof entry.projectPath === "string" && ["trusted", "denied"].includes(String(entry.decision)))) return false
   if (!value.enabledSkillDirs.every((entry) => record(entry) && typeof entry.dir === "string" && (entry.scope === "global" || record(entry.scope) && typeof entry.scope.scopeKey === "string"))) return false
   return value.packages.every((pkg) => record(pkg) && typeof pkg.packageId === "string" && typeof pkg.name === "string" && typeof pkg.provider === "string" && typeof pkg.packageRoot === "string" && typeof pkg.pluginData === "string" && typeof pkg.manifestDigest === "string" && typeof pkg.hostCode === "boolean" &&
+    (pkg.executables === undefined || record(pkg.executables) && Object.entries(pkg.executables).every(([name, path]) => pluginExecutableName(name) && pluginRelativePath(path))) &&
     (pkg.scope === "global" || record(pkg.scope) && typeof pkg.scope.scopeKey === "string" && typeof pkg.scope.projectPath === "string") &&
     Array.isArray(pkg.entries) && pkg.entries.every((item) => record(item) && validatePluginStructure(item.entry, "entry").valid && typeof item.enabled === "boolean" && typeof item.tripped === "boolean" && (item.hostName === undefined || typeof item.hostName === "string")) &&
     Array.isArray(pkg.secrets) && record(pkg.options) && record(pkg.secretRefs) && Object.values(pkg.secretRefs).every((ref) => typeof ref === "string" && /^\{file:[^}]+\}$/.test(ref)) && Array.isArray(pkg.grants) && pkg.grants.every((grant) => typeof grant === "string") &&

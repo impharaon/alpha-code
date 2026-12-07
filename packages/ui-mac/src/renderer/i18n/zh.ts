@@ -953,6 +953,7 @@ export const dict = {
   "codepuppy.ext.packageReasonPayloadIntegrity": "下载的内容与已验证的文件记录不一致。请重新下载后重试。",
   "codepuppy.ext.packageReasonPayloadInvalid": "扩展包内容不受支持或未通过验证。",
   "codepuppy.ext.packageReasonPrerequisiteInvalid": "扩展包的前置条件定义未通过验证。",
+  "codepuppy.ext.packageReasonPlatformUnsupported": "这台电脑的系统用不了这个插件",
   "codepuppy.ext.packageActions": "动作",
   "codepuppy.ext.packageActionInstall": "安装",
   "codepuppy.ext.packageActionUpdateCodePuppy": "检查更新",

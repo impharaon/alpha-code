@@ -229,7 +229,7 @@ async function applyAt(
       const settings = inputs.settings()
       const entry = installed && installed.description.entries.find(entry => entry.kind === "mcp" && installed.hostNames[entry.id] === name)
       const refs = collectMcpFileRefPaths(leaf.value)
-      const bound = installed && settings && entry?.kind === "mcp" && !officialConnectorName(entry) ? bindPluginMcp({ description: installed.description, provider: installed.provider, entry, settings, pluginRoot: installed.pluginRoot, projectDir: target, bootstrap: inputs.bootstrap,
+      const bound = installed && settings && entry?.kind === "mcp" && !officialConnectorName(entry) ? bindPluginMcp({ description: installed.description, provider: installed.provider, entry, settings, pluginRoot: installed.pluginRoot, executables: installed.pkg.executables, projectDir: target, bootstrap: inputs.bootstrap,
         resolveEnvironment: pluginEnvironment,
         resolveOptionSecret: reference => (resolveConnectorLeaf({ server: name, leaf: { environment: { value: reference } }, ...credentials() }) as { environment: { value: string } }).environment.value,
         resolveSecret: id => refs.find(file => basename(file) === encodeURIComponent(id).replaceAll(".", "%2E")) ? "{file:" + refs.find(file => basename(file) === encodeURIComponent(id).replaceAll(".", "%2E"))! + "}" : undefined,

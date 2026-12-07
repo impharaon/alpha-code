@@ -40,6 +40,7 @@ export function appPathBindings(provider: PluginPackageV2["provider"] | undefine
 export function requirePathBindings(text: Text, bindings: Partial<PackageTextBindings>) {
   for (const part of text) {
     if (typeof part !== "string" && "binding" in part && bindings[part.binding] === undefined) throw new PluginMcpBindingError("dependency-missing", part.binding)
+    if (typeof part !== "string" && "executable" in part && bindings.resolveExecutable?.(part.executable) === undefined) throw new PluginMcpBindingError("dependency-missing", "executable:" + part.executable)
     if (typeof part !== "string" && "environment" in part && part.environment.default) requirePathBindings(part.environment.default, bindings)
   }
 }
@@ -89,6 +90,8 @@ type PluginProcessSource = {
   bootstrap?: CodePuppyBootstrap
   settings: import("./installed-plugin-settings").InstalledPluginSettingsV1
   pluginRoot: string
+  /** KR 5: the installed package's executable table for this host (snapshot `executables`). */
+  executables?: Readonly<Record<string, string>>
   projectDir: string
   skillDir?: string
   resolveEnvironment(name: string): string | undefined
@@ -119,7 +122,7 @@ export function pluginProcessConfig(input: PluginProcessSource) {
     return value as string | number | boolean
   }
   const bindings: PackageTextBindings = { ...appPathBindings(input.provider ?? input.description.provider, input.sourceName ?? "", input.bootstrap ?? generationBootstrap()), pluginRoot: input.pluginRoot, projectDir: input.projectDir, skillDir: input.skillDir,
-    pluginData: pluginDataDirectory(input.settings.dataHome, input.settings.packageId), resolveOption: option,
+    pluginData: pluginDataDirectory(input.settings.dataHome, input.settings.packageId), resolveOption: option, resolveExecutable: packageExecutable(input.pluginRoot, input.executables),
     resolveEnvironment: input.resolveEnvironment, resolveSecret: id => {
       const value = input.resolveSecret(id)
       if (value) secretValues.add(value)
@@ -178,6 +181,7 @@ export function packageMcpDefinition(userDataPath: string, pkg: ExtensionRuntime
   // A global bundled connector follows the session's workspace, as core's verified first-party template does.
   const workspace = pkg.provider === "bundled" && pkg.scope === "global" ? WORKSPACE_SLOT : projectDir
   const config = pluginMcpConfig(entry, { ...appPathBindings(pkg.provider, entry.sourceName, bootstrap), pluginRoot: pkg.packageRoot, projectDir: workspace, pluginData: pluginDataDirectory(pkg.pluginData, pkg.packageId),
+    resolveExecutable: packageExecutable(pkg.packageRoot, pkg.executables),
     resolveEnvironment: () => undefined, resolveSecret: id => consumerSecretReference(userDataPath, pkg, server, id),
     resolveOption: key => {
       const value = pkg.options[key] ?? pkg.optionDefs?.[key]?.default
@@ -189,6 +193,14 @@ export function packageMcpDefinition(userDataPath: string, pkg: ExtensionRuntime
 }
 
 const WORKSPACE_SLOT = "{workspace}"
+
+/** KR 5: this host's native executable inside the installed package root, or undefined when the host has no build. */
+function packageExecutable(packageRoot: string, executables: Readonly<Record<string, string>> | undefined) {
+  return (name: string) => {
+    const rel = executables && Object.hasOwn(executables, name) ? executables[name] : undefined
+    return rel === undefined ? undefined : join(packageRoot, ...rel.split("/"))
+  }
+}
 
 /** The bundled video service keeps frame results on the direct MCP path, as the first-party definition does. */
 export function packageServerExtras(pkg: Pick<ExtensionRuntimeSnapshotV1["packages"][number], "provider">, entry: { sourceName: string }) {

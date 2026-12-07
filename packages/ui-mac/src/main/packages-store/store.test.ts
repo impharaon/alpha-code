@@ -16,6 +16,7 @@ import { captureFixture, captureStandardFixture, captureWholeFixture } from "../
 import githubRegistry from "../../../test-fixtures/plugin-helper/registry/github-registry-version.json"
 import { convertMcpServerDefinition, convertPluginTree, KERNEL_REVISION, pluginText, pluginTreeDigest, sha256Hex, type EntryV2, type PluginPackageV2 } from "@codepuppy/kernel"
 import { materializePackageTree, recordPackageFiles } from "./trees"
+import { nativePackageFixture } from "../../../test-fixtures/catalog-v2/fixture"
 import { credentialLayout, readCredentialTable } from "../codepuppy-secret-files"
 import { resolveConnectorLeaf } from "@opencode/util/codepuppy-credentials"
 
@@ -716,4 +717,31 @@ test("a package is ready to turn on only without host code, missing secrets or a
   expect(isPackageReadyToEnable({ ...manifest, entries: [...manifest.entries, remote(login)] })).toBe(false)
   for (const oauth of [false, undefined, { ...login, required: false }] as const)
     expect(isPackageReadyToEnable({ ...manifest, entries: [...manifest.entries, remote(oauth)] })).toBe(true)
+})
+
+// §4.9 item 4 / D-19: the ledger installs and verifies the merged tree of one platform, and a connector's digest covers its binary.
+test("a platform package installs this host's merged tree, digests its binary per component and verifies per platform when enabled", async () => {
+  const f = fixture()
+  const readFrom = (native: Awaited<ReturnType<typeof nativePackageFixture>>) => async (path: string) =>
+    path === "README.md" ? native.readme : Object.values(native.binaries).find(binary => binary.path === path)!.content
+  const v1 = await nativePackageFixture()
+  await installPackage(f.store, f.root, { manifest: v1.manifest, scope: "global", readFile: readFrom(v1), platform: "darwin-arm64" })
+  const digest = () => f.store.read(db => String(db.prepare("SELECT component_digest FROM components WHERE entry_id = 'dbtool'").get()!.component_digest))
+  const first = digest()
+  // Same entry and common tree, another binary: the connector's digest changes.
+  const v2 = await nativePackageFixture({ binary: "patched" })
+  expect([v2.manifest.entries, v2.manifest.materialization === "copy" && v2.manifest.treeDigest]).toEqual([v1.manifest.entries, v1.manifest.materialization === "copy" && v1.manifest.treeDigest])
+  await upgradePreservingPreferences(f.store, f.root, { manifest: { ...v2.manifest, version: "1.0.1" }, scope: "global", readFile: readFrom(v2), platform: "darwin-arm64" })
+  expect(digest()).not.toBe(first)
+  // No build for a host: nothing installs there, and an installed copy is damaged on another platform, never repaired.
+  const noBuild = { code: "integrity", detail: "Package has no build for this computer" }
+  await expect(installPackage(f.store, f.root, { manifest: { ...v1.manifest, id: "package:dbtool-other" }, scope: "global", readFile: readFrom(v1), platform: "win32-arm64" })).rejects.toMatchObject(noBuild)
+  await expect(installPackage(f.store, f.root, { manifest: { ...v1.manifest, id: "package:dbtool-none" }, scope: "global", readFile: readFrom(v1), platform: undefined })).rejects.toMatchObject(noBuild)
+  await setPackageState(f.store, f.root, v1.manifest.id, "global", false)
+  await expect(setPackageState(f.store, f.root, v1.manifest.id, "global", true, "win32-arm64")).rejects.toMatchObject(noBuild)
+  await expect(setPackageState(f.store, f.root, v1.manifest.id, "global", true, "win32-x64")).rejects.toMatchObject({ code: "integrity" })
+  await expect(setComponentState(f.store, f.root, v1.manifest.id, "global", "dbtool", true, "win32-arm64")).rejects.toMatchObject(noBuild)
+  await setPackageState(f.store, f.root, v1.manifest.id, "global", true, "darwin-arm64")
+  await setComponentState(f.store, f.root, v1.manifest.id, "global", "dbtool", true, "darwin-arm64")
+  expect(f.store.read(db => db.prepare("SELECT desired_state FROM packages WHERE package_id = ?").get(v1.manifest.id)!.desired_state)).toBe("enabled")
 })

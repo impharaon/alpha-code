@@ -1,15 +1,18 @@
-import { afterEach, beforeEach, expect, test } from "bun:test"
+import { afterEach, beforeEach, expect, jest, test } from "bun:test"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { sha256Hex } from "@codepuppy/kernel"
-import { catalogFixture, catalogWithPackages, agentZip, producerArchive } from "../../test-fixtures/catalog-v2/fixture"
+import { installedPackageTree, pluginTreeDigest, sha256Hex, type CopiedPluginPackage } from "@codepuppy/kernel"
+import { catalogFixture, catalogWithPackages, agentZip, nativePackageFixture, producerArchive } from "../../test-fixtures/catalog-v2/fixture"
 import { packageStoreFixture } from "../../test-component/package-store-fixture"
-import { prepareCatalogPackage, fetchPackageAsset } from "./packages-store/catalog"
+import { commitCatalogPackage, prepareCatalogPackage, fetchPackageAsset } from "./packages-store/catalog"
 import { installDesktopPackageV1, createPackageAdmissionCoordinator, type PackageAdmissionDeps } from "./package-admission"
 import { installedPackages, packageView } from "./packages-store/queries"
 import { hasPreinstalledTombstone, setComponentState, uninstallPackage } from "./packages-store/packages"
 import { packagesStore } from "./packages-store/service"
+import { extensionRuntimeSnapshot } from "./packages-store/snapshot"
+import { readRuntimeSnapshot } from "../shared/extension-runtime-snapshot-read"
+import { statSync, writeFileSync, mkdirSync } from "node:fs"
 
 let directory: string
 let ledger: ReturnType<typeof packageStoreFixture>
@@ -167,6 +170,94 @@ test("ZIP fetching rejects insecure URLs, redirects and oversized streams", asyn
   const body = new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(new Uint8Array(9)) }, cancel() { cancelled = true } })
   await expect(fetchPackageAsset({ url: "https://assets.test/package.zip", bytes: 8, sha256: "a".repeat(64) }, (async () => new Response(body)) as typeof fetch)).rejects.toThrow("declared size")
   expect(cancelled).toBe(true)
+})
+
+// §4.9 item 3: a platform package's payload is its index; only this host's ZIP is fetched and checked against the merged tree.
+test("a platform package fetches its payload index, then only this host's ZIP, and installs the merged tree", async () => {
+  const native = await nativePackageFixture()
+  const prepared = await prepareCatalogPackage({ catalog: native.catalog, packageId: native.manifest.id, platform: "win32-x64", fetchAsset: native.fetchAsset })
+  expect(native.requests).toEqual([native.indexUrl, native.platforms["win32-x64"]!.payloadUrl])
+  expect([...prepared.files.keys()].sort()).toEqual(["README.md", "bin/win32-x64/dbtool.exe"])
+  expect(prepared.files.get("bin/win32-x64/dbtool.exe")).toEqual(native.binaries["win32-x64"]!.content)
+  await commitCatalogPackage(join(directory, "user-data"), prepared, "global", "automatic")
+  const merged = installedPackageTree(native.manifest as CopiedPluginPackage, "win32-x64")!
+  const installed = installedPackages().find(pkg => pkg.manifest.id === native.manifest.id)!
+  expect(installed.root).toBe(join(ledger.paths.packages, pluginTreeDigest(merged).slice(7)))
+  if (process.platform !== "win32") expect(statSync(join(installed.root, "bin/win32-x64/dbtool.exe")).mode & 0o777).toBe(0o555)
+  // The installed identity covers the binary; the common treeDigest does not.
+  expect(packageView().packageGraphs.find(graph => graph.packageId === native.manifest.id)?.pluginTree?.treeDigest).toBe(pluginTreeDigest(merged))
+  // §4.9 item 5: the snapshot carries this host's executable table, which its reader accepts.
+  const snapshot = ledger.store.read(db => extensionRuntimeSnapshot(db, join(directory, "user-data"), join(directory, "plugin-data"), "win32-x64"))
+  expect(snapshot.packages.find(pkg => pkg.packageId === native.manifest.id)?.executables).toEqual({ dbtool: "bin/win32-x64/dbtool.exe" })
+  expect(ledger.store.read(db => extensionRuntimeSnapshot(db, join(directory, "user-data"), join(directory, "plugin-data"), "win32-arm64")).packages.find(pkg => pkg.packageId === native.manifest.id)?.executables).toEqual({})
+  const written = (value: unknown) => {
+    const root = join(directory, "snapshot-" + Math.random().toString(36).slice(2))
+    mkdirSync(root)
+    writeFileSync(join(root, "runtime-snapshot.json"), JSON.stringify(value))
+    return readRuntimeSnapshot(root)
+  }
+  expect(written(snapshot)?.packages.find(pkg => pkg.packageId === native.manifest.id)?.executables).toEqual({ dbtool: "bin/win32-x64/dbtool.exe" })
+  for (const executables of [{ dbtool: "../escape" }, { dbtool: "/bin/sh" }, { DBTOOL: "bin/win32-x64/dbtool.exe" }, ["bin"]])
+    expect(written({ ...snapshot, packages: snapshot.packages.map(pkg => pkg.packageId === native.manifest.id ? { ...pkg, executables } : pkg) })).toBeUndefined()
+})
+
+test("a platform package stops before any download on a host without its build, and on an index that is not for its manifest", async () => {
+  const native = await nativePackageFixture()
+  for (const platform of ["win32-arm64", undefined] as const)
+    await expect(prepareCatalogPackage({ catalog: native.catalog, packageId: native.manifest.id, installability: { platform }, fetchAsset: native.fetchAsset })).rejects.toThrow("package-platform-unsupported")
+  // An explicit "no platform" is honoured, never replaced by this computer's.
+  await expect(prepareCatalogPackage({ catalog: native.catalog, packageId: native.manifest.id, platform: undefined, fetchAsset: native.fetchAsset })).rejects.toThrow("package-platform-unsupported")
+  expect(native.requests).toEqual([])
+  const tampered = await nativePackageFixture({ tamperIndex: index => ({ ...index, manifestSha256Hex: "0".repeat(64) }) })
+  await expect(prepareCatalogPackage({ catalog: tampered.catalog, packageId: tampered.manifest.id, platform: "darwin-arm64", fetchAsset: tampered.fetchAsset })).rejects.toThrow("Platform payload index is invalid")
+  expect(tampered.requests).toEqual([tampered.indexUrl])
+  // Another platform's ZIP served under this platform's address fails the pinned digest.
+  const swapped = await nativePackageFixture()
+  const wrong = (await swapped.fetchAsset({ url: swapped.platforms["win32-x64"]!.payloadUrl }))
+  await expect(prepareCatalogPackage({ catalog: swapped.catalog, packageId: swapped.manifest.id, platform: "darwin-arm64",
+    fetchAsset: async ref => ref.url === swapped.platforms["darwin-arm64"]!.payloadUrl ? wrong : swapped.fetchAsset(ref) })).rejects.toThrow("integrity")
+})
+
+// D-19: the 8 s timer is an idle timer reset by headers and every chunk; the overall deadline scales with the declared size.
+test("ZIP fetching resets its idle timer per chunk, aborts a stalled stream and caps the whole download by size", async () => {
+  jest.useFakeTimers()
+  try {
+    const flush = async () => { for (let i = 0; i < 50; i++) await Promise.resolve() }
+    const download = (bytes: number) => {
+      let body!: ReadableStreamDefaultController<Uint8Array>
+      const fetchImpl = (async (_input, init) => {
+        const stream = new ReadableStream<Uint8Array>({ start(controller) { body = controller } })
+        init!.signal!.addEventListener("abort", () => body.error(init!.signal!.reason))
+        return new Response(stream)
+      }) as typeof fetch
+      const settled = fetchPackageAsset({ url: "https://assets.test/package.zip", bytes, sha256: "a".repeat(64) }, fetchImpl)
+        .then(value => ({ ok: true as const, length: value.length }), () => ({ ok: false as const }))
+      return { settled, chunk: () => { try { body.enqueue(new Uint8Array(1)) } catch { /* already aborted */ } }, close: () => { try { body.close() } catch { /* already aborted */ } } }
+    }
+    const every7s = async (stream: ReturnType<typeof download>, chunks: number) => {
+      await flush()
+      for (let i = 0; i < chunks; i++) { jest.advanceTimersByTime(7_000); stream.chunk(); await flush() }
+      stream.close()
+      await flush()
+    }
+    // 21 s of chunks 7 s apart: a whole-download 8 s timer would have aborted it.
+    const steady = download(9)
+    await every7s(steady, 3)
+    expect(await steady.settled).toEqual({ ok: true, length: 3 })
+    // A stream that stops sending for 8 s is aborted.
+    const stalled = download(9)
+    await flush()
+    jest.advanceTimersByTime(7_000); stalled.chunk(); await flush()
+    jest.advanceTimersByTime(8_000); await flush()
+    expect(await stalled.settled).toEqual({ ok: false })
+    // 35 s of steady chunks passes the 30 s floor for a small asset, but fits 40 s for a 40 × 64 KiB asset.
+    const small = download(9)
+    await every7s(small, 5)
+    expect(await small.settled).toEqual({ ok: false })
+    const large = download(40 * 65_536)
+    await every7s(large, 5)
+    expect(await large.settled).toEqual({ ok: true, length: 5 })
+  } finally { jest.useRealTimers() }
 })
 
 // `#1889`: seed-backed catalog installs are covered in first-party-seed.test.ts (the bundled-packages adapter is retired).

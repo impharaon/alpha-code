@@ -40,7 +40,7 @@ export function catalogEntryViews(manifests: PluginPackageV2[]): CatalogEntry[] 
       })
     }
     const entry = manifest.entries[0]!
-    const text = (value: Text) => value.map(part => typeof part === "string" ? part : "secret" in part ? `{env:${part.secret}}` : "{workspace}").join("")
+    const text = (value: Text) => value.map(part => typeof part === "string" ? part : "secret" in part ? `{env:${part.secret}}` : "executable" in part ? "${executable:" + part.executable + "}" : "{workspace}").join("")
     const installSpec: CatalogEntry["installSpec"] = entry.kind === "mcp" ? entry.transport === "stdio"
       ? { kind: "mcp", mcpType: "local", command: entry.command.map(text), requiredEnvVars: manifest.secrets.filter(need => need.componentId === entry.id).map(need => need.id), runtimeDep: manifest.presentation?.runtimeDep?.split(/[,\s]+/).filter(Boolean) }
       : { kind: "mcp", mcpType: "remote", url: text(entry.url), headersTemplate: Object.fromEntries(Object.entries(entry.headers).map(([key,value]) => [key,text(value)])) }

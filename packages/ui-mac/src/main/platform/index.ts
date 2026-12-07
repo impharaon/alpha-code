@@ -11,6 +11,7 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { POSIX_PROBE_DIRS, POSIX_PROBE_HOME_DIRS, POSIX_SQLITE } from "./darwin"
 import { WIN_EDITOR_CLI } from "./win32"
+import { targetPlatformOf, type TargetPlatform } from "@codepuppy/kernel"
 export { commandHeadBase } from "@opencode/util/codepuppy-command-head"
 
 export type ToolProbe = { cmd: string; probePath: string }
@@ -77,4 +78,12 @@ export function safeStorageBackend(platform: NodeJS.Platform = process.platform)
   if (platform === "darwin") return "keychain"
   if (platform === "win32") return "dpapi"
   return "other"
+}
+
+/**
+ * The native-code target this host runs (KR 5 platformTrees); undefined for hosts Code Puppy ships no native build for.
+ * An x64 app on Windows on ARM reports `x64`, so it takes the win32-x64 binary under emulation (D-17).
+ */
+export function hostTargetPlatform(opts: { platform?: string; arch?: string } = {}): TargetPlatform | undefined {
+  return targetPlatformOf(opts.platform ?? process.platform, opts.arch ?? process.arch)
 }

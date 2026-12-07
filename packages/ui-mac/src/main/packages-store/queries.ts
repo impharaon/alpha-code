@@ -22,6 +22,8 @@ export function installedPackages(userDataPath = desktopUserDataPath()) {
     return { pkg: Number(row.pkg), metadata: readInstallMetadata(row.install_metadata_json), manifest, digest: String(row.manifest_digest), generation: Number(row.generation),
       scope: row.scope === "global" ? "global" as const : { project: String(row.project_path) }, scopeKey: String(row.scope_key), grants,
       root: manifest.materialization === "copy" ? join(layoutPaths(userDataPath).packages, String(row.content_digest).slice(7)) : String(row.link_root),
+      // A platform package's identity is its installed (merged) tree, recorded at install; the common treeDigest skips its binaries.
+      contentDigest: String(row.content_digest),
       enabled: row.desired_state === "enabled", installedAt: String(row.installed_at), updatedAt: String(row.updated_at),
       entries: manifest.entries.map(entry => ({ entry, hostName: String(components.find(component => component.entry_id === entry.id)?.name),
         enabled: components.find(component => component.entry_id === entry.id)?.enabled === 1 })),
@@ -87,7 +89,7 @@ export function packageView() {
     const publisher = item.manifest.ownership.authored.startsWith("github:") ? { kind: "github" as const, account: item.manifest.ownership.authored.slice(7) } : { kind: "domain" as const, domain: item.manifest.ownership.authored.replace(/^domain:/, "") }
     const notRunning = [...diagnosticNotRunning(item.manifest.diagnostics), ...item.manifest.entries.flatMap(entry => entry.kind === "opencode-plugin" && !item.grants.includes("host-code") ? [{ kind: "plugin" as const, sourceName: entry.sourceName, reason: "native-js-plugin" as const }] : [])]
     return { packageId: item.manifest.id, envelopeDigest: item.digest, installedGraphDigest: item.digest, displayName: native(item) && !item.entries.some(item => item.entry.kind === "cloud") ? undefined : item.manifest.presentation?.displayName ?? item.manifest.name, root, children,
-      ...(item.manifest.materialization === "copy" ? { pluginTree: { treeDigest: item.manifest.treeDigest, storeKey: "bundle--" + key } } : { pluginLink: { bindingId: item.manifest.link.bindingId, storeKey: "bundle--" + key } }),
+      ...(item.manifest.materialization === "copy" ? { pluginTree: { treeDigest: item.manifest.platformTrees === undefined ? item.manifest.treeDigest : item.contentDigest, storeKey: "bundle--" + key } } : { pluginLink: { bindingId: item.manifest.link.bindingId, storeKey: "bundle--" + key } }),
       ...(native(item) ? {} : catalogSourced(item) ? { source: { kind: "catalog" as const }, ...upstreamOriginOf(item, publisher) } : { source: sourceOf({ source: item.manifest.source }, publisher) }), ...(item.scope === "global" ? {} : { effect: { kind: "project" as const, projectPath: item.scope.project, projectPathHash: item.scopeKey } }),
       ...(notRunning.length ? { notRunning } : {}),
       declarations: item.entries.flatMap(({ entry, hostName }): PackageDeclarationV1[] => entry.kind === "mcp" || entry.kind === "skill" || entry.kind === "agent" || entry.kind === "command" ? [{ componentId: componentId(item, entry.id), kind: entry.kind, hostName, sourceName: entry.sourceName,

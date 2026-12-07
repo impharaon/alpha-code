@@ -136,3 +136,29 @@ test("every bundled first-party MCP in the preinstall seed binds to its declarat
     expect({ server: entry.sourceName, bound: declaredFirstPartyBinding(entry.sourceName, bound, manifestPath, readFileSync, undefined, launchers) !== undefined }).toEqual({ server: entry.sourceName, bound: true })
   }
 })
+
+// §4.9 item 6: a native connector renders its binary's absolute path on both the snapshot and the main activation path,
+// and a host without that executable fails by name before anything is spawned.
+test("an executable command item renders this host's binary under the package root, or fails as dependency-missing", () => {
+  const entry = stdio([[{ executable: "dbtool" }], ["--transport"], ["stdio"]], "dbtool")
+  const executables = { dbtool: "bin/darwin-arm64/dbtool" }
+  const binary = join("/pkg", "bin", "darwin-arm64", "dbtool")
+  expect(packageMcpDefinition("/userData", runtimePackage({ executables }), entry, "dbtool", "/project", undefined)).toMatchObject({ type: "local", command: [binary, "--transport", "stdio"] })
+  const bind = (table?: Record<string, string>) => bindPluginMcp({
+    description: { entries: [entry] }, provider: "bundled", entry,
+    settings: { packageId: "package:dbtool", dataHome: "/data", values: {}, secretRefs: {}, versions: {}, mcpVersions: {} },
+    pluginRoot: "/pkg", executables: table, projectDir: "/project", bootstrap: undefined,
+    resolveEnvironment: () => undefined, resolveOptionSecret: () => undefined, resolveSecret: () => undefined,
+  } as Parameters<typeof bindPluginMcp>[0])
+  expect(bind(executables)).toMatchObject({ type: "local", command: [binary, "--transport", "stdio"] })
+  for (const render of [() => packageMcpDefinition("/userData", runtimePackage({}), entry, "dbtool", "/project", undefined), () => bind(undefined), () => bind({ other: "bin/other" })]) {
+    let caught: unknown
+    try { render() } catch (error) { caught = error }
+    expect(caught).toBeInstanceOf(PluginMcpBindingError)
+    expect(caught).toMatchObject({ code: "dependency-missing", field: "executable:dbtool" })
+  }
+  // An executable name is looked up as an own key only: "constructor" against an empty table is missing, not Object.
+  expect(() => packageMcpDefinition("/userData", runtimePackage({ executables: {} }), stdio([[{ executable: "constructor" }]], "constructor"), "constructor", "/project", undefined)).toThrow(PluginMcpBindingError)
+  // Without bindings the declaration only shows the placeholder.
+  expect(pluginMcpConfig(entry)).toMatchObject({ command: ["${executable:dbtool}", "--transport", "stdio"] })
+})

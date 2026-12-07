@@ -16,6 +16,8 @@ export type ExtensionRuntimeSnapshotV1 = {
     scope: "global" | { scopeKey: string; projectPath: string }
     manifestDigest: Sha256
     packageRoot: string
+    /** KR 5 platform packages only: this host's executable name → path under packageRoot. */
+    executables?: Record<string, string>
     pluginData: string
     hostCode: boolean
     entries: Array<{

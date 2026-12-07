@@ -1,7 +1,7 @@
 import cloudSamples from "../../codepuppy-kernel/test/official-cloud-samples.json"
 import { initCodePuppyEnvironment, __resetCodePuppyEnvironmentForTests, tryGetCodePuppyEnvironment } from "../src/main/codepuppy-environment"
 import { tryCodePuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
-import { canonicalJsonBytes, KERNEL_REVISION, pluginText, pluginTreeDigest, sha256Hex, type EntryV2, type PluginPackageV2 } from "@codepuppy/kernel"
+import { canonicalJsonBytes, KERNEL_REVISION, pluginText, pluginTreeDigest, sha256Hex, type EntryV2, type PluginPackageV2, type TargetPlatform } from "@codepuppy/kernel"
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs"
 import { basename, dirname, join } from "node:path"
 import { initializePackagesStore, packagesStore, closePackagesStore } from "../src/main/packages-store/service"
@@ -11,7 +11,7 @@ import { configureMainEngineStorage, publishTestBootstrap, unpublishTestBootstra
 import type { McpConfigLeafV1 } from "../src/shared/plugin-install"
 
 /** Own canonical ledger fixtures. Foreign source conversion tests use the pinned plugin-helper corpus instead. */
-export function packageStoreFixture(userData: string) {
+export function packageStoreFixture(userData: string, platform?: TargetPlatform) {
   const paths = layoutPaths(userData)
   if (tryGetCodePuppyEnvironment()?.userDataPath !== userData) {
     __resetCodePuppyEnvironmentForTests()
@@ -22,7 +22,7 @@ export function packageStoreFixture(userData: string) {
     configureMainEngineStorage(userData, join(paths.engine, "engine-global"))
     publishTestBootstrap({ userData, userConfig: paths.config, globalRoot: paths.engine, runtimeSnapshot: paths.runtimeSnapshot, registryChannel: "dev" })
   }
-  const store = initializePackagesStore(userData, join(userData, "data"), () => {})
+  const store = initializePackagesStore(userData, join(userData, "data"), () => {}, platform)
   return { store, paths, async close() {
     await store.mutate("uninstall", async () => {}, db => { db.prepare("DELETE FROM packages").run(); return { value: undefined, afterCommit: [{ kind: "gc" }] } })
     await closePackagesStore()

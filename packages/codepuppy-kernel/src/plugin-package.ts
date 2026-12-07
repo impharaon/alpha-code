@@ -35,11 +35,12 @@ export type Capture = { source: Source; marketplaceEntry?: MarketplaceInline; re
   | { materialization: "link"; bindingId: Sha256; topLevel: readonly LinkedNode[]; readDirectory(path: RelPath): Promise<readonly LinkedNode[]> }
 )
 export type PackagePathBinding = "pluginRoot" | "skillDir" | "projectDir" | "pluginData" | "bundledNode" | "bundledOfficePython" | "appResources" | "firstPartyCacheRoot"
-export type Text = readonly (string | { binding: PackagePathBinding } | { secret: string } | { option: string } | { environment: { name: string; default?: Text } })[]
+/** `{ executable }` (KR 5) names this package's native executable on the current platform; only an stdio MCP command item may hold it. */
+export type Text = readonly (string | { binding: PackagePathBinding } | { secret: string } | { option: string } | { environment: { name: string; default?: Text } } | { executable: string })[]
 export type PluginOption = { type: "string" | "number" | "boolean"; title: string; description: string; required: boolean; sensitive: boolean; default?: string | number | boolean | { secret: string } }
 export type EnvironmentForward = { name: string; source: "local" | "remote" }
 export type McpTimeouts = { startupMs?: number; catalogMs?: number; executionMs?: number }
-export type PackageTextBindings = { pluginRoot: string; skillDir?: string; projectDir: string; pluginData: string; bundledNode?: string; bundledOfficePython?: string; appResources?: string; firstPartyCacheRoot?: string; resolveOption(key: string): string | number | boolean | undefined; resolveEnvironment(name: string): string | undefined; resolveSecret(id: string): string | undefined }
+export type PackageTextBindings = { pluginRoot: string; skillDir?: string; projectDir: string; pluginData: string; bundledNode?: string; bundledOfficePython?: string; appResources?: string; firstPartyCacheRoot?: string; resolveOption(key: string): string | number | boolean | undefined; resolveEnvironment(name: string): string | undefined; resolveSecret(id: string): string | undefined; resolveExecutable?(name: string): string | undefined }
 export type ToolRule = { tool: string; pattern?: string }
 export type ModelHint = { alias: string } | { providerID: string; modelID: string }
 export type ArgumentSyntax = "claude" | "codex" | "opencode" | "literal"
@@ -166,7 +167,17 @@ export type Diagnostic = {
   sourceName?: string
   message: string
 }
-export const KERNEL_REVISION = 4
+export const KERNEL_REVISION = 5
+/** Desktop targets for native code (I-37: no darwin-x64). */
+export const TARGET_PLATFORMS = ["darwin-arm64", "win32-x64", "win32-arm64"] as const
+export type TargetPlatform = (typeof TARGET_PLATFORMS)[number]
+/** (process.platform, process.arch) → target platform; any other host is undefined. Pure: the caller supplies both values. */
+export function targetPlatformOf(platform: string, arch: string): TargetPlatform | undefined {
+  return TARGET_PLATFORMS.find(target => target === platform + "-" + arch)
+}
+/** KR 5: the files one target platform adds over the common tree, and where its executables are. */
+export type PlatformTree = { tree: TreeNode[]; treeDigest: Sha256; executables: Record<string, RelPath> }
+export function pluginExecutableName(value: unknown): value is string { return typeof value === "string" && /^[a-z][a-z0-9-]{0,62}$/.test(value) }
 export type PackageId = string
 export type Sri = `sha512-${string}`
 export type SourceV2 = Source | { kind: "bundled"; locator: string }
@@ -232,11 +243,13 @@ export type PluginPackageV2 = {
   requires: { kernelRevision: number; platforms?: ("darwin" | "win32")[] }
   risk: { hostCode: boolean }
 } & (
-  | { materialization: "copy"; tree: TreeNode[]; treeDigest: Sha256 }
+  | { materialization: "copy"; tree: TreeNode[]; treeDigest: Sha256; platformTrees?: Partial<Record<TargetPlatform, PlatformTree>> }
   | { materialization: "link"; link: { bindingId: Sha256; topLevel: LinkedNode[] } }
 )
 /** Minimum grammar revision used by this package, independent of its declared requirement. */
 export function requiredKernelRevision(pkg: PluginPackageV2): number {
+  // `{ executable }` is valid only beside platformTrees, so platformTrees is the sole trigger.
+  if (pkg.materialization === "copy" && pkg.platformTrees !== undefined) return 5
   if (pkg.presentation?.locales !== undefined || pkg.entries.some(entry =>
     entry.kind === "mcp" && entry.officialRecipe === "dbhub-readonly-v2" || privilegedEntryBindings(entry).length > 0)) return 4
   if (pkg.presentation !== undefined) return 3
@@ -245,6 +258,19 @@ export function requiredKernelRevision(pkg: PluginPackageV2): number {
 }
 
 export type CopiedPluginPackage = Extract<PluginPackageV2, { materialization: "copy" }>
+/**
+ * The only platform merge: the tree installed on `platform`. Without platformTrees it is always `tree`; with them it is
+ * `tree` plus that platform's overlay, and undefined when the package has no build for it.
+ */
+export function installedPackageTree(pkg: CopiedPluginPackage, platform: TargetPlatform | undefined): TreeNode[] | undefined {
+  if (pkg.platformTrees === undefined) return pkg.tree
+  const overlay = platform === undefined ? undefined : pkg.platformTrees[platform]
+  return overlay && [...pkg.tree, ...overlay.tree]
+}
+/** That platform's executable table; empty without platformTrees or without a build for it. */
+export function installedExecutables(pkg: CopiedPluginPackage, platform: TargetPlatform | undefined): Readonly<Record<string, RelPath>> {
+  return (platform !== undefined && pkg.platformTrees?.[platform]?.executables) || {}
+}
 /** A marketplace `source: command` entry: the command locates the plugin directory on this machine. */
 export type CommandPluginSource = { kind: "command"; command: string; timeoutSeconds: number; mode: "copy" | "link" }
 export type MarketplaceEntry = {
@@ -343,6 +369,8 @@ export function renderPluginText(text: Text, paths: Pick<PackageTextBindings, "p
     if ("secret" in part) return paths.resolveSecret?.(part.secret) ?? "{secret:" + part.secret + "}"
     if ("option" in part) return String(paths.resolveOption?.(part.option) ?? "${user_config." + part.option + "}")
     if ("environment" in part) return paths.resolveEnvironment?.(part.environment.name) ?? (part.environment.default ? renderPluginText(part.environment.default, paths) : "${" + part.environment.name + "}")
+    // Display only: a caller that spawns the command checks for a missing executable first.
+    if ("executable" in part) return paths.resolveExecutable?.(part.executable) ?? "${executable:" + part.executable + "}"
     return paths[part.binding] ?? "${" + (part.binding === "pluginData" ? "CLAUDE_PLUGIN_DATA" :
       ["pluginRoot", "skillDir", "projectDir"].includes(part.binding) ? "CLAUDE_SKILL_DIR" : part.binding) + "}"
   }).join("")
@@ -580,6 +608,7 @@ function text(value: unknown): value is Text {
     if ("binding" in part) return keys(part, ["binding"]) && ["pluginRoot", "skillDir", "projectDir", "pluginData", "bundledNode", "bundledOfficePython", "appResources", "firstPartyCacheRoot"].includes(String(part.binding))
     if ("secret" in part) return keys(part, ["secret"]) && typeof part.secret === "string"
     if ("option" in part) return keys(part, ["option"]) && typeof part.option === "string"
+    if ("executable" in part) return keys(part, ["executable"]) && typeof part.executable === "string"
     return keys(part, ["environment"]) && object(part.environment) && keys(part.environment, ["name", "default"]) &&
       typeof part.environment.name === "string" && (part.environment.default === undefined || text(part.environment.default))
   })

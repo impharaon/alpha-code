@@ -11,6 +11,7 @@ export const CATALOG_PACKAGE_REASON_CODES = [
   "package-payload-integrity",
   "package-payload-invalid",
   "package-prerequisite-invalid",
+  "package-platform-unsupported",
 ] as const
 
 export type CatalogPackageReasonCodeV1 = (typeof CATALOG_PACKAGE_REASON_CODES)[number]

@@ -2,37 +2,49 @@ import type { EntryV2, PackagePathBinding, Text } from "./plugin-package"
 
 /** Visit only Text slots, never arbitrary JSON options or language-server settings. */
 export function privilegedEntryBindings(entry: EntryV2): { binding: PackagePathBinding; path: string }[] {
-  const texts: [string, Text | undefined][] = []
-  if ("instruction" in entry) texts.push(["/instruction", entry.instruction])
-  if (entry.kind === "skill") entry.dependencies.forEach((item, index) => texts.push(["/dependencies/" + index + "/url", item.url]))
-  if (entry.kind === "monitor") texts.push(["/command", entry.command])
+  return entryTexts(entry).flatMap(([path, value]) => textPathBindings(value, path))
+}
+
+/**
+ * Every `{ executable }` fragment of an entry, nested environment defaults included. `placed` is true only for the one
+ * legal position: a whole stdio MCP command item that is exactly `[{ executable: name }]`.
+ */
+export function executableTextParts(entry: EntryV2): { name: string; path: string; placed: boolean }[] {
+  return entryTexts(entry).flatMap(([path, value, commandItem]) => textExecutables(value, path, commandItem))
+}
+
+function entryTexts(entry: EntryV2): [string, Text | undefined, boolean][] {
+  const texts: [string, Text | undefined, boolean][] = []
+  if ("instruction" in entry) texts.push(["/instruction", entry.instruction, false])
+  if (entry.kind === "skill") entry.dependencies.forEach((item, index) => texts.push(["/dependencies/" + index + "/url", item.url, false]))
+  if (entry.kind === "monitor") texts.push(["/command", entry.command, false])
   if (entry.kind === "hook") {
-    if (entry.hook.type === "prompt") texts.push(["/hook/prompt", entry.hook.prompt])
+    if (entry.hook.type === "prompt") texts.push(["/hook/prompt", entry.hook.prompt, false])
     if (entry.hook.type === "command") {
-      texts.push(["/hook/command", entry.hook.command])
-      entry.hook.args?.forEach((item, index) => texts.push(["/hook/args/" + index, item]))
+      texts.push(["/hook/command", entry.hook.command, false])
+      entry.hook.args?.forEach((item, index) => texts.push(["/hook/args/" + index, item, false]))
     }
   }
   if (entry.kind === "mcp") {
     if (entry.transport === "stdio") {
-      entry.command.forEach((item, index) => texts.push(["/command/" + index, item]))
-      texts.push(["/cwd", entry.cwd])
-      Object.entries(entry.environment).forEach(([key, value]) => texts.push(["/environment/" + pointer(key), value]))
+      entry.command.forEach((item, index) => texts.push(["/command/" + index, item, true]))
+      texts.push(["/cwd", entry.cwd, false])
+      Object.entries(entry.environment).forEach(([key, value]) => texts.push(["/environment/" + pointer(key), value, false]))
     }
     if (entry.transport !== "stdio") {
-      texts.push(["/url", entry.url])
-      Object.entries(entry.headers).forEach(([key, value]) => texts.push(["/headers/" + pointer(key), value]))
-      if (entry.oauth) texts.push(["/oauth/oauth/clientSecret", entry.oauth.oauth?.clientSecret])
+      texts.push(["/url", entry.url, false])
+      Object.entries(entry.headers).forEach(([key, value]) => texts.push(["/headers/" + pointer(key), value, false]))
+      if (entry.oauth) texts.push(["/oauth/oauth/clientSecret", entry.oauth.oauth?.clientSecret, false])
     }
   }
   if (entry.kind === "lsp") {
-    texts.push(["/server/command", entry.server.command], ["/server/workspaceFolder", entry.server.workspaceFolder])
-    entry.server.args.forEach((item, index) => texts.push(["/server/args/" + index, item]))
-    Object.entries(entry.server.env).forEach(([key, value]) => texts.push(["/server/env/" + pointer(key), value]))
+    texts.push(["/server/command", entry.server.command, false], ["/server/workspaceFolder", entry.server.workspaceFolder, false])
+    entry.server.args.forEach((item, index) => texts.push(["/server/args/" + index, item, false]))
+    Object.entries(entry.server.env).forEach(([key, value]) => texts.push(["/server/env/" + pointer(key), value, false]))
     for (const field of ["initializationOptions", "settings"] as const)
-      Object.entries(entry.server[field]?.bindings ?? {}).forEach(([key, value]) => texts.push(["/server/" + field + "/bindings/" + pointer(key), value]))
+      Object.entries(entry.server[field]?.bindings ?? {}).forEach(([key, value]) => texts.push(["/server/" + field + "/bindings/" + pointer(key), value, false]))
   }
-  return texts.flatMap(([path, value]) => textPathBindings(value, path))
+  return texts
 }
 
 function textPathBindings(value: Text | undefined, path: string): { binding: PackagePathBinding; path: string }[] {
@@ -41,6 +53,15 @@ function textPathBindings(value: Text | undefined, path: string): { binding: Pac
     if ("binding" in part && ["bundledNode", "bundledOfficePython", "appResources", "firstPartyCacheRoot"].includes(part.binding))
       return [{ binding: part.binding, path: path + "/" + index + "/binding" }]
     if ("environment" in part) return textPathBindings(part.environment.default, path + "/" + index + "/environment/default")
+    return []
+  }) ?? []
+}
+
+function textExecutables(value: Text | undefined, path: string, commandItem: boolean): { name: string; path: string; placed: boolean }[] {
+  return value?.flatMap((part, index) => {
+    if (typeof part === "string") return []
+    if ("executable" in part) return [{ name: part.executable, path: path + "/" + index + "/executable", placed: commandItem && value.length === 1 }]
+    if ("environment" in part) return textExecutables(part.environment.default, path + "/" + index + "/environment/default", false)
     return []
   }) ?? []
 }

@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test"
 import lsp from "../test/plugin-package-lsp-description.v1.json"
-import { KERNEL_REVISION, canonicalJson, decodePluginPackageV2, pluginTreeDigest, requiredKernelRevision, renderPluginText, validPluginTree } from "./index"
-import { manifest } from "../test/fixture"
+import { KERNEL_REVISION, TARGET_PLATFORMS, canonicalJson, canonicalJsonBytes, decodePluginPackageV2, installedExecutables, installedPackageTree, pluginTreeDigest, requiredKernelRevision, renderPluginText, sha256Hex, targetPlatformOf, validPluginTree } from "./index"
+import type { CopiedPluginPackage, TreeNode } from "./index"
+import { manifest, nativeFile, nativeManifest } from "../test/fixture"
 import samples from "../test/official-cloud-samples.json"
 
 function codes(value: unknown) {
@@ -310,7 +311,7 @@ test("revision and ownership inspect Text slots across entry kinds without inter
 
 test("requiredKernelRevision computes the feature minimum independently of declared revision", () => {
   const value = manifest()
-  expect(KERNEL_REVISION).toBe(4)
+  expect(KERNEL_REVISION).toBe(5)
   expect(requiredKernelRevision(value)).toBe(1)
   expect(requiredKernelRevision({ ...value, requires: { kernelRevision: 99 } })).toBe(1)
   const dbhub = dbhubV2
@@ -337,7 +338,7 @@ test("requiredKernelRevision computes the feature minimum independently of decla
 })
 
 test("requires kernelRevision accepts positive safe integers and rejects invalid numbers", () => {
-  for (const kernelRevision of [1, 2, 3, 4])
+  for (const kernelRevision of [1, 2, 3, 4, 5])
     expect(decodePluginPackageV2({ ...manifest(), requires: { kernelRevision } }).ok).toBe(true)
   for (const kernelRevision of [0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, "1"])
     expect(codes({ ...manifest(), requires: { kernelRevision } })).toContain("schema")
@@ -354,4 +355,122 @@ test("MCP OAuth callback URLs retain HTTP callbacks and reject invalid or creden
   for (const redirectUri of ["file:///tmp/callback", "javascript:alert(1)", "/callback", "https://user:password@client.example.com/callback", "https://client.example.com/\ncallback", "https://client.example.com/\u007fcallback", 12, null])
     expect(codes(samplePackage({ ...entry, oauth: { ...oauth, oauth: { redirectUri } } }))).toContain("schema")
   expect(codes(samplePackage({ ...entry, oauth: { ...oauth, oauth: { redirectURI: "https://client.example.com/callback" } } }))).toContain("unknown-field")
+})
+
+test("targetPlatformOf maps exactly the three shipped desktop targets", () => {
+  expect(TARGET_PLATFORMS).toEqual(["darwin-arm64", "win32-x64", "win32-arm64"])
+  expect([["darwin", "arm64"], ["win32", "x64"], ["win32", "arm64"]].map(([platform, arch]) => targetPlatformOf(platform!, arch!))).toEqual([...TARGET_PLATFORMS])
+  for (const [platform, arch] of [["darwin", "x64"], ["linux", "x64"], ["linux", "arm64"], ["win32", "ia32"], ["darwin-arm64", ""], ["", "darwin-arm64"]])
+    expect(targetPlatformOf(platform!, arch!)).toBeUndefined()
+})
+
+test("KR 5 native package decodes, needs revision 5 and merges only its own platform overlay", () => {
+  const value = nativeManifest()
+  const decoded = decodePluginPackageV2(value)
+  expect(decoded).toEqual({ ok: true, value })
+  expect(requiredKernelRevision(value)).toBe(5)
+  const darwin = installedPackageTree(value, "darwin-arm64")!
+  expect(darwin).toEqual([...value.tree, ...value.platformTrees!["darwin-arm64"]!.tree])
+  // The common treeDigest never covers the binaries; the installed identity is the merged tree's digest.
+  expect(pluginTreeDigest(darwin)).not.toBe(value.treeDigest)
+  expect(pluginTreeDigest(darwin)).not.toBe(pluginTreeDigest(installedPackageTree(value, "win32-x64")!))
+  expect(installedPackageTree(value, "win32-arm64")).toBeUndefined()
+  expect(installedPackageTree(value, undefined)).toBeUndefined()
+  expect(installedExecutables(value, "win32-x64")).toEqual({ dbtool: "bin/win32-x64/dbtool.exe" })
+  expect(installedExecutables(value, "win32-arm64")).toEqual({})
+  // Packages without platformTrees keep their tree, revision and bytes on every host.
+  const plain = manifest() as CopiedPluginPackage
+  for (const platform of [...TARGET_PLATFORMS, undefined]) {
+    expect(installedPackageTree(plain, platform)).toBe(plain.tree)
+    expect(installedExecutables(plain, platform)).toEqual({})
+  }
+  expect(requiredKernelRevision(plain)).toBe(1)
+  expect(sha256Hex(canonicalJsonBytes(plain))).toBe(sha256Hex(canonicalJsonBytes(manifest())))
+})
+
+test("renderPluginText resolves an executable or shows its placeholder", () => {
+  const text = [{ executable: "dbtool" }] as const
+  expect(renderPluginText(text, { pluginRoot: "/p", projectDir: "/w", resolveExecutable: name => "/p/bin/" + name })).toBe("/p/bin/dbtool")
+  expect(renderPluginText(text, { pluginRoot: "/p", projectDir: "/w", resolveExecutable: () => undefined })).toBe("${executable:dbtool}")
+  expect(renderPluginText(text, { pluginRoot: "/p", projectDir: "/w" })).toBe("${executable:dbtool}")
+})
+
+test("KR 5 decoder rejects each malformed platform tree with its code and path", () => {
+  const value = nativeManifest()
+  const darwin = value.platformTrees!["darwin-arm64"]!
+  const windows = value.platformTrees!["win32-x64"]!
+  const at = "/platformTrees/darwin-arm64"
+  const withDarwin = (tree: TreeNode[], executables: Record<string, string> = darwin.executables) =>
+    ({ ...value, platformTrees: { ...value.platformTrees, "darwin-arm64": { tree, treeDigest: pluginTreeDigest(tree), executables } } })
+  const cases: [unknown, string, string][] = [
+    [{ ...value, materialization: "link", tree: undefined, treeDigest: undefined, link: { bindingId: "sha256:" + "a".repeat(64),
+      topLevel: [{ kind: "directory", path: "skills", mode: 0o755 }] } }, "schema", "/platformTrees"],
+    [{ ...value, platformTrees: {} }, "schema", "/platformTrees"],
+    [{ ...value, platformTrees: [] }, "schema", "/platformTrees"],
+    [{ ...value, platformTrees: { ...value.platformTrees, "darwin-x64": darwin } }, "unknown-field", "/platformTrees/darwin-x64"],
+    [{ ...value, platformTrees: { ...value.platformTrees, "darwin-arm64": { ...darwin, extra: true } } }, "unknown-field", at + "/extra"],
+    [{ ...value, platformTrees: { ...value.platformTrees, "darwin-arm64": "bin" } }, "schema", at],
+    [{ ...value, platformTrees: { ...value.platformTrees, "darwin-arm64": { ...darwin, tree: [{ path: "x" }] } } }, "schema", at + "/tree"],
+    [withDarwin([...darwin.tree, { kind: "symlink", path: "bin/darwin-arm64/link", target: "dbtool" }]), "schema", at + "/tree"],
+    [{ ...value, platformTrees: { ...value.platformTrees, "darwin-arm64": { ...darwin, treeDigest: windows.treeDigest } } }, "schema", at + "/treeDigest"],
+    [withDarwin([...darwin.tree, nativeFile(value.tree[0]!.path)]), "schema", at + "/tree"],
+    [withDarwin([...darwin.tree, nativeFile(value.tree[0]!.path + "/inside")]), "schema", at + "/tree"],
+    [{ ...value, platformTrees: { ...value.platformTrees, "darwin-arm64": { ...darwin, executables: [] } } }, "schema", at + "/executables"],
+    [withDarwin(darwin.tree, {}), "missing-file", at + "/executables"],
+    [withDarwin(darwin.tree, { DBTOOL: "bin/darwin-arm64/dbtool" }), "missing-file", at + "/executables/DBTOOL"],
+    [withDarwin(darwin.tree, { dbtool: "bin/darwin-arm64/missing" }), "missing-file", at + "/executables/dbtool"],
+    [withDarwin([...darwin.tree, { kind: "directory", path: "bin/darwin-arm64/dir", mode: 0o755 }], { dbtool: "bin/darwin-arm64/dir" }), "missing-file", at + "/executables/dbtool"],
+    [withDarwin([nativeFile("bin/darwin-arm64/dbtool", 0o644)]), "schema", at + "/executables/dbtool"],
+    [withDarwin([nativeFile("bin/darwin-arm64/dbtool.exe")], { dbtool: "bin/darwin-arm64/dbtool.exe" }), "schema", at + "/executables/dbtool"],
+    [{ ...value, platformTrees: { ...value.platformTrees, "win32-x64": { tree: [nativeFile("bin/w/dbtool")], treeDigest: pluginTreeDigest([nativeFile("bin/w/dbtool")]), executables: { dbtool: "bin/w/dbtool" } } } },
+      "schema", "/platformTrees/win32-x64/executables/dbtool"],
+    [withDarwin([...darwin.tree, nativeFile("bin/darwin-arm64/other")], { ...darwin.executables, other: "bin/darwin-arm64/other" }), "schema", "/platformTrees"],
+    [{ ...value, requires: { kernelRevision: 5, platforms: ["darwin"] } }, "schema", "/requires/platforms"],
+    [{ ...value, requires: { kernelRevision: 4 } }, "schema", "/requires/kernelRevision"],
+    [{ ...value, ownership: { ...value.ownership, distributed: "third-party" } }, "schema", "/platformTrees"],
+    [{ ...value, ownership: { ...value.ownership, supportTier: "curated" } }, "schema", "/platformTrees"],
+  ]
+  for (const [variant, code, path] of cases) {
+    const result = decodePluginPackageV2(variant)
+    expect(result.ok, path).toBe(false)
+    if (!result.ok) expect(result.errors.map(error => error.code + " " + error.path), path).toContain(code + " " + path)
+  }
+  // Windows executable suffixes are case-insensitive.
+  const upper = [nativeFile("bin/win32-x64/DBTOOL.EXE")]
+  expect(decodePluginPackageV2({ ...value, platformTrees: { ...value.platformTrees, "win32-x64": { tree: upper, treeDigest: pluginTreeDigest(upper), executables: { dbtool: "bin/win32-x64/DBTOOL.EXE" } } } }).ok).toBe(true)
+})
+
+test("an executable fragment is legal only as a whole stdio command item of a first-party platform package", () => {
+  const value = nativeManifest()
+  const skill = value.entries[0]!
+  const connector = value.entries[1]!
+  if (connector.kind !== "mcp" || connector.transport !== "stdio" || skill.kind !== "skill") throw Error("native fixture")
+  const exe = { executable: "dbtool" }
+  const hook = { event: "SessionStart", timeoutSeconds: 1, onFailure: "continue", order: 0, scope: { kind: "package" }, type: "command", async: false, asyncRewake: false }
+  const withConnector = (entry: object) => ({ ...value, entries: [skill, { ...connector, ...entry }] })
+  const cases: [unknown, string, string][] = [
+    [withConnector({ command: [[{ executable: "dbtool" }, ".sh"]] }), "schema", "/entries/1/command/0/0/executable"],
+    [withConnector({ command: [["run"], ["--bin=", exe]] }), "schema", "/entries/1/command/1/1/executable"],
+    [withConnector({ command: [[{ environment: { name: "BIN", default: [exe] } }]] }), "schema", "/entries/1/command/0/0/environment/default/0/executable"],
+    [withConnector({ environment: { BIN: [exe] } }), "schema", "/entries/1/environment/BIN/0/executable"],
+    [withConnector({ cwd: [exe] }), "schema", "/entries/1/cwd/0/executable"],
+    [withConnector({ command: [[{ executable: "other" }]] }), "schema", "/entries/1/command/0/0/executable"],
+    [{ ...value, entries: [{ ...skill, instruction: [exe] }, connector] }, "schema", "/entries/0/instruction/0/executable"],
+    [{ ...value, entries: [skill, connector, { id: "hook", sourceName: "hook", sourcePath: skill.sourcePath, kind: "hook", hook: { ...hook, command: [exe] } }] }, "schema", "/entries/2/hook/command/0/executable"],
+    [{ ...value, entries: [skill, { id: "remote", sourceName: "remote", sourcePath: skill.sourcePath, kind: "mcp", transport: "http", url: [exe], headers: {} }] }, "schema", "/entries/1/url/0/executable"],
+    [withConnector({ command: [[{ executable: "dbtool", extra: true }]] }), "unknown-field", "/entries/1/command/0/0/extra"],
+    [withConnector({ command: [[{ executable: 7 }]] }), "schema", "/entries/1"],
+  ]
+  for (const [variant, code, path] of cases) {
+    const result = decodePluginPackageV2(variant)
+    expect(result.ok, path).toBe(false)
+    if (!result.ok) expect(result.errors.map(error => error.code + " " + error.path), path).toContain(code + " " + path)
+  }
+  // Without platformTrees the fragment names nothing, still needs KR 5, and still needs first-party ownership.
+  const { platformTrees: _, ...plain } = value
+  const unbound = { ...plain, requires: { kernelRevision: 4 }, ownership: manifest().ownership }
+  const result = decodePluginPackageV2(unbound)
+  expect(result.ok ? [] : result.errors.map(error => error.code + " " + error.path)).toEqual([
+    "schema /requires/kernelRevision", "schema /entries/1/command/0/0/executable", "schema /entries/1/command/0/0/executable"])
+  expect(requiredKernelRevision(plain as CopiedPluginPackage)).toBeLessThan(5)
 })

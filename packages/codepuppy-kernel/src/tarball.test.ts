@@ -22,7 +22,7 @@ test("tarball is deterministic and imports standalone with no node_modules", asy
     expect(await Bun.file(join(directory, "second/kernel-pin.json")).text()).toBe(firstPin)
     const pin: KernelDistributionPin = JSON.parse(firstPin)
     expect(pin).toEqual({
-      schema: "codepuppy.kernel-pin.v1", packageVersion, kernelRevision: 4,
+      schema: "codepuppy.kernel-pin.v1", packageVersion, kernelRevision: 5,
       alphaCodeCommit: Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: import.meta.dir }).stdout.toString().trim(),
       tarballFile, tarballSha256: "sha256:" + sha256Hex(await Bun.file(first).bytes()),
     })
@@ -48,8 +48,11 @@ test("tarball is deterministic and imports standalone with no node_modules", asy
       import { strict as assert } from "node:assert";
       import { createHash } from "node:crypto";
       import { readFileSync } from "node:fs";
-      import { KERNEL_REVISION, requiredKernelRevision, decodePluginPackageV2, sha256Hex, canonicalJsonBytes, decodePluginCatalogV2, convertBundledPlugin, convertPluginTree } from "./package/dist/index.js";
-      assert.equal(KERNEL_REVISION, 4);
+      import { KERNEL_REVISION, requiredKernelRevision, decodePluginPackageV2, sha256Hex, canonicalJsonBytes, decodePluginCatalogV2, convertBundledPlugin, convertPluginTree, targetPlatformOf, installedPackageTree, decodePlatformPayloadIndexV1 } from "./package/dist/index.js";
+      assert.equal(KERNEL_REVISION, 5);
+      assert.equal(targetPlatformOf("win32", "arm64"), "win32-arm64");
+      assert.equal(typeof installedPackageTree, "function");
+      assert.equal(typeof decodePlatformPayloadIndexV1, "function");
       const bytes = canonicalJsonBytes({ z: "中文", a: [true, null] });
       assert.equal(sha256Hex(bytes), createHash("sha256").update(bytes).digest("hex"));
       const source = new Uint8Array(readFileSync("SKILL.md"));

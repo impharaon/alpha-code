@@ -67,7 +67,14 @@ import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import CodePuppyExt from "../../../ext/src/plugin"
-import { CLOUD_RUN_RETURN_TEMPLATE, TOOL_TEXT } from "../../../ext/src/context-injection"
+import { CLOUD_RUN_RETURN_TEMPLATE, CONTEXT_INJECTIONS, TOOL_TEXT } from "../../../ext/src/context-injection"
+import { Effect } from "effect"
+import { OpenCodeTools } from "@opencode/core/tool/plugin/opencode"
+import { McpResourceTools } from "@opencode/core/tool/plugin/mcp-resource"
+import { FileAccess } from "@opencode/core/file-access"
+import { Permission } from "@opencode/core/permission"
+import { Mcp } from "@opencode/core/mcp/index"
+import { definition } from "@opencode/core/tool/runtime"
 import { buildCodePuppyIdentity } from "./codepuppy-identity"
 import { injectCodePuppyConfig } from "./codepuppy-config-injection"
 import { secretFilePath } from "./codepuppy-secret-files"
@@ -174,7 +181,36 @@ const inject = (access: CloudAccess): Injected =>
  * (plugin.ts 的 P8:`createCodePuppyTools` + `createHubTools` + `createCloudTools` + 识图 + 视频理解)。返回名字 → 交给模型的说明。
  * 记账的 Context 与 ext 的 `plugin-host.harness.ts` 的 `recordingContext` 同形(那份带上游测试目录,不进 ui-mac)。
  */
-async function registeredTools(directory: string): Promise<Map<string, string>> {
+type SeedTool = { readonly name: string; readonly description: string; readonly options?: { readonly namespace?: string } }
+
+/**
+ * #1994 §4.1.4:hosted 引擎里 ext 的工具表之外,还有引擎自己的管理 / 资源工具 —— 由上游插件的生产注册代码交来(`opencode.tools`、
+ * `opencode.tools.mcp-resources`;它们的服务只在执行时用,注册时给空桩)。返回加进来的工具与它们登记的 namespace 说明。
+ */
+async function upstreamManagementTools(): Promise<{ tools: SeedTool[]; namespaces: Map<string, string> }> {
+  const tools: SeedTool[] = []
+  const namespaces = new Map<string, string>()
+  const draft = { namespace: (ns: { name: string; description: string }) => void namespaces.set(ns.name, ns.description), add: (tool: SeedTool) => void tools.push(tool) }
+  const ctx = { tool: { transform: (fn: (editor: never) => void) => Effect.sync(() => (fn(draft as never), { dispose: Effect.void })) }, session: { hook: () => Effect.void } }
+  for (const plugin of [OpenCodeTools.Plugin, McpResourceTools.Plugin])
+    await Effect.runPromise(
+      (plugin.effect(ctx as never) as Effect.Effect<void, never, never>).pipe(
+        Effect.provideService(FileAccess.Service, {} as never),
+        Effect.provideService(Permission.Service, {} as never),
+        Effect.provideService(Mcp.Service, {} as never),
+      ) as Effect.Effect<void>,
+    )
+  return { tools, namespaces }
+}
+
+const effectiveId = (tool: SeedTool) => (tool.options?.namespace ? `${tool.options.namespace.replaceAll(".", "_")}_${tool.name}` : tool.name)
+
+async function registeredTools(directory: string, seed?: { tools: SeedTool[]; namespaces: Map<string, string> }): Promise<Map<string, string>> {
+  return (await registeredToolTable(directory, seed)).descriptions
+}
+
+/** 工具表全貌:名字 → 交给模型的说明;名字 → 交给模型的定义(说明 + 入参 schema);namespace → 说明。 */
+async function registeredToolTable(directory: string, seed?: { tools: SeedTool[]; namespaces: Map<string, string> }) {
   const transforms: Record<string, Array<(editor: never) => void>> = {}
   const domain = (name: string) =>
     new Proxy(
@@ -198,19 +234,28 @@ async function registeredTools(directory: string): Promise<Map<string, string>> 
     { get: (target, key: string) => (key in target ? (target as Record<string, unknown>)[key] : domain(key)) },
   )
   await silentlyAsync(() => CodePuppyExt.setup(context as never))
-  const tools = new Map<string, { id: string; description: string }>()
+  const tools = new Map<string, SeedTool & { id: string }>()
+  for (const tool of seed?.tools ?? []) tools.set(effectiveId(tool), { ...tool, id: effectiveId(tool) })
+  const namespaces = new Map(seed?.namespaces ?? [])
   for (const transform of transforms.tool ?? [])
     transform({
-      add: (tool: { name: string; description: string }) => void tools.set(tool.name, { ...tool, id: tool.name }),
+      add: (tool: SeedTool) => void tools.set(effectiveId(tool), { ...tool, id: effectiveId(tool) }),
       list: () => [...tools.values()],
       get: (id: string) => tools.get(id),
-      update: (id: string, fn: (entry: { id: string; description: string }) => void) => {
+      update: (id: string, fn: (entry: SeedTool & { id: string }) => void) => {
         const entry = tools.get(id)
         if (entry) fn(entry)
       },
       remove: (id: string) => void tools.delete(id),
+      namespace: (ns: { name: string; description: string }) => void namespaces.set(ns.name, ns.description),
     } as never)
-  return new Map([...tools].map(([name, tool]) => [name, tool.description]))
+  // An upstream namespace no tool lives in any more is not in the table (the engine drops empty namespaces from Code Mode).
+  for (const name of namespaces.keys()) if (![...tools.values()].some((tool) => tool.options?.namespace === name)) namespaces.delete(name)
+  return {
+    descriptions: new Map([...tools].map(([name, tool]) => [name, tool.description])),
+    definitions: new Map([...tools].map(([name, tool]) => [name, JSON.stringify(definition(tool as never))])),
+    namespaces,
+  }
 }
 
 /** 一次真注入之后,生产写出来的几样东西。 */
@@ -546,7 +591,8 @@ describe("A2 · 文字与权限键:模型可见文字、2.x 规则与第一方�
     publishMainBootstrap({ userData })
     const directory = path.join(tmp, "project")
     fs.mkdirSync(directory, { recursive: true })
-    const registered = await registeredTools(directory)
+    // #1994:hosted 工具表 = ext 的工具 + 归到 `codepuppy` 的引擎管理 / 资源工具
+    const registered = await registeredTools(directory, await upstreamManagementTools())
     const tiers: Record<string, Array<[string, string]>> = { identity: [], tool_text: [], skills: [], return: [] }
     for (const [label, arrange, access] of [
       ["登出", givenLoggedOut, "logged-out"],
@@ -573,5 +619,92 @@ describe("A2 · 文字与权限键:模型可见文字、2.x 规则与第一方�
       for (const [where, text] of texts) for (const name of toolReferencesIn(text)) if (!registered.has(name)) unknown.push(`${where}: ${name}`)
     }
     expect(unknown).toEqual([])
+  })
+})
+
+// ── #1994 AC-01 · 四层零 `opencode`(DESIGN-desktop-sole-authority-and-ux §4.1.4)─────────────────────────────────────
+//
+// 模型看得到的 Code Puppy 产品面:Tier 0 身份文件(各账户态)与工具表里的名字 / namespace 说明;Tier 1 每个工具交给模型的定义
+// (说明 + 入参 schema,含归口的引擎工具)与 TOOL_TEXT;Tier 2 种子技能正文与注入的 2.x 规则;Tier 3 登记簿里每一句
+// 错误 / 拒绝 / 回流文字。上游包模块 specifier(`@opencode/…`)、`.opencode` 路径与 `opencode.json(c)` 文件名是实体引用,不算;
+// 定制中心搜索的第三方来源名(hub 说明里的「OpenCode npm」、种子技能 plugin-helper 里的来源次序「Claude → Codex → OpenCode」)
+// 是第三方插件生态的名字,不算(它们是 hub 的来源,不是 Code Puppy 自称)。
+
+const ALLOWED_OPENCODE: ReadonlyArray<[RegExp, string]> = [
+  [/@opencode\//g, ""],
+  [/(^|[\s"'`(~/])\.opencode(?=[/\s"'`)]|$)/g, "$1"],
+  [/\bopencode\.jsonc?\b/g, ""],
+  [/\bOpenCode npm\b/g, ""],
+  [/Claude → Codex → OpenCode/g, ""],
+]
+const opencodeLeaks = (text: string): string[] => {
+  let rest = text
+  for (const [pattern, keep] of ALLOWED_OPENCODE) rest = rest.replace(pattern, keep)
+  return [...rest.matchAll(/.{0,30}opencode.{0,30}/gi)].map((match) => match[0])
+}
+
+async function productSurfaces(seed: { tools: SeedTool[]; namespaces: Map<string, string> }): Promise<Array<[string, string]>> {
+  publishMainBootstrap({ userData })
+  const directory = path.join(tmp, "project")
+  fs.mkdirSync(directory, { recursive: true })
+  const table = await registeredToolTable(directory, seed)
+  const out: Array<[string, string]> = []
+  for (const [label, arrange, access] of [
+    ["登出", givenLoggedOut, "logged-out"],
+    ["登录", givenLoggedIn, "ready"],
+    ["续期", givenLoggedIn, "recovering"],
+    ["kill-switch", () => (givenLoggedIn(), void (process.env.CODEPUPPY_WEBSEARCH_DISABLE = "1")), "ready"],
+  ] as const) {
+    userData = fs.mkdtempSync(path.join(tmp, "ud-"))
+    delete process.env.CODEPUPPY_WEBSEARCH_DISABLE
+    arrange()
+    const o = observe(inject(access), access)
+    out.push([`tier0 identity/${label}`, o.identity], [`tier2 rules/${label}`, JSON.stringify(o.rules)])
+  }
+  for (const name of table.descriptions.keys()) out.push([`tier0 tool name`, name])
+  for (const [name, description] of table.namespaces) out.push([`tier0 namespace ${name}`, `${name}: ${description}`])
+  for (const [name, text] of table.definitions) out.push([`tier1 definition ${name}`, text])
+  for (const [tool, text] of Object.entries(TOOL_TEXT)) out.push([`tier1 TOOL_TEXT.${tool}`, JSON.stringify(text)])
+  for (const [file, text] of await seedSkillTexts()) out.push([`tier2 ${file}`, text])
+  for (const f of CONTEXT_INJECTIONS) {
+    const texts = f.kind === "text" ? [f.text] : f.kind === "template" ? [f.template] : f.kind === "rebrand" ? [f.to] : f.kind === "wrapper" ? [f.head, f.mid, f.tail] : []
+    for (const text of texts) out.push([`tier3 ${f.id}`, text])
+  }
+  return out
+}
+
+describe("#1994 AC-01 · 四层零 opencode:身份、工具定义、种子技能与规则、错误与拒绝文案", () => {
+  test("先证明判官不瞎:上游 namespace / 工具名 / 自称被点名;包 specifier、.opencode 路径、opencode.json 与「OpenCode npm」不误报", () => {
+    expect(opencodeLeaks("call tools.opencode.session_move")).toHaveLength(1)
+    expect(opencodeLeaks("opencode_session_rename")).toHaveLength(1)
+    expect(opencodeLeaks("Tools for managing OpenCode itself")).toHaveLength(1)
+    expect(opencodeLeaks("import { x } from \"@opencode/plugin\"; edit .opencode/agent or ~/.opencode or opencode.jsonc; search OpenCode npm")).toEqual([])
+  })
+
+  test("hosted 工具表(ext + 归到 codepuppy 的引擎工具)与四层文字里零 opencode;归口的 8 项都在", async () => {
+    const seed = await upstreamManagementTools()
+    expect(seed.tools.map(effectiveId).sort()).toEqual(
+      ["session_rename", "session_move", "worktree_create", "worktree_list", "worktree_remove", "models", "list_mcp_resources", "read_mcp_resource"].map((name) => `opencode_${name}`).sort(),
+    )
+    const surfaces = await productSurfaces(seed)
+    expect(surfaces.filter(([label]) => label.startsWith("tier0 tool name")).map(([, name]) => name)).toEqual(
+      expect.arrayContaining(seed.tools.map((tool) => `codepuppy_${tool.name}`)),
+    )
+    for (const tier of ["tier0", "tier1", "tier2", "tier3"]) expect(surfaces.some(([label]) => label.startsWith(tier)), `${tier} 一条文字都没收到`).toBe(true)
+    expect(surfaces.flatMap(([where, text]) => opencodeLeaks(text).map((leak) => `${where}: ${leak}`))).toEqual([])
+  })
+
+  test("有毒夹具反向变红:不经 ext 归口的上游工具表,或混进一句上游自称,判官当场点名", async () => {
+    const seed = await upstreamManagementTools()
+    // 上游原样的工具名与 namespace 说明(ext 的 transform 没跑在它们上面)
+    const raw: Array<[string, string]> = [
+      ...seed.tools.map((tool) => ["tier0 tool name", effectiveId(tool)] as [string, string]),
+      ...[...seed.namespaces].map(([name, description]) => [`tier0 namespace ${name}`, `${name}: ${description}`] as [string, string]),
+    ]
+    expect(raw.flatMap(([where, text]) => opencodeLeaks(text).map((leak) => `${where}: ${leak}`)).length).toBeGreaterThanOrEqual(seed.tools.length + 1)
+    const toxic: Array<[string, string]> = [...(await productSurfaces(seed)), ["tier3 toxic", "This tool is part of OpenCode; retry with tools.opencode.models."]]
+    const named = toxic.flatMap(([where, text]) => opencodeLeaks(text).map((leak) => `${where}: ${leak}`))
+    expect(named.length).toBeGreaterThan(0)
+    expect(named.every((line) => line.startsWith("tier3 toxic: "))).toBe(true)
   })
 })

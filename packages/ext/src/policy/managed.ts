@@ -12,6 +12,10 @@
 // `preferencePaths`). The paths are restated here on purpose; if upstream moves them, the cap reads a directory that
 // does not exist and gets stricter, never looser.
 //
+// Hosted (#1994, DESIGN-desktop-sole-authority-and-ux §4.1.1): when the engine runs under a Code Puppy bootstrap — the
+// same `codepuppyIsolation()` test core's config discovery applies — upstream's system directory and MDM preferences are
+// not Code Puppy's sources, so neither is read and the cap is the empty set. A non-hosted engine keeps reading them.
+//
 // Bad input direction (§5): a managed source that exists but cannot be read ⇒ the whole cap layer is `unreadable` and
 // the resolver disables every user-configurable tool. `opencode.jsonc` is reported unreadable with that reason: this
 // reader parses strict JSON only (no JSONC parser is a dependency of the extension), and guessing would be a stand-in
@@ -20,6 +24,7 @@ import { execFileSync } from "node:child_process"
 import { existsSync, readFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { codepuppyIsolation } from "../../../core/src/config/codepuppy-isolation"
 import { match } from "../../../core/src/util/wildcard"
 
 /** An OpenCode 2 permission rule (`@opencode/schema/permission` Rule). */
@@ -100,12 +105,13 @@ function readPreferences(user: string): { source: string; text: string } | undef
 
 /**
  * Reads the managed cap. `options` exist only for tests; production calls take no arguments, and nothing in the
- * environment can replace the system directory.
+ * environment can replace the system directory. Hosted, nothing is read (see the header).
  */
 export async function readManagedPolicy(options?: {
   readonly systemDir?: string
   readonly preferences?: { source: string; text: string } | null
 }): Promise<ManagedPolicyResult> {
+  if (codepuppyIsolation() !== undefined) return { status: "ok", ruleset: [], sources: [] }
   const ruleset: PermissionRule[] = []
   const sources: string[] = []
   const systemDir = options?.systemDir ?? systemManagedPolicyDir()

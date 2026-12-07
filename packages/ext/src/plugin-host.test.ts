@@ -83,6 +83,9 @@ import { TestLLM } from "../../ai/src/testing"
 import { dirname } from "node:path"
 import { definition } from "../../core/src/tool/runtime"
 import { separatelyBundledEngine } from "./engine-runtime.harness"
+import { OpenCodeTools } from "../../core/src/tool/plugin/opencode"
+import { McpResourceTools } from "../../core/src/tool/plugin/mcp-resource"
+import { SkillPlugin } from "../../core/src/plugin/skill"
 
 let scratch = ""
 beforeAll(() => {
@@ -879,6 +882,68 @@ it.live("权威 · 出厂禁用技能(REQ-067):禁项的 skill 权限评估一�
   }),
 )
 
+/** #1994 AC-01:真的上游内置插件 —— 引擎自己的管理 / 资源工具与 `opencode.skill` 的两条技能(生产里后者由注入配置移除,这里照样装上测白名单兜底)。 */
+const activateUpstreamInternals = Effect.gen(function* () {
+  const plugins = yield* Plugins.Service
+  for (const plugin of [OpenCodeTools.Plugin, McpResourceTools.Plugin, SkillPlugin.Plugin])
+    yield* (plugin.effect as (host: never) => Effect.Effect<void>)((yield* PluginHost.make(plugins, plugin.id)) as never)
+})
+const ENGINE_TOOLS = ["session_rename", "session_move", "worktree_create", "worktree_list", "worktree_remove", "models", "list_mcp_resources", "read_mcp_resource"]
+const engineSkillsPlugin = (directory: string, mcpSkill: string): Plugin.Plugin => ({
+  id: "test.engine-skills",
+  async setup(context) {
+    await context.skill.transform((editor) => {
+      // 引擎原生发现会交来的几类:继承的 `.claude` 技能、项目 `.codepuppy/skills`、远端 MCP 技能(id 与 URI 段一致)、URI 段对不上 id 的冒名者
+      editor.add({ id: "inherited", name: "inherited", path: join(directory, ".claude", "skills", "inherited", "SKILL.md"), content: "x" } as never)
+      editor.add({ id: "mine", name: "mine", path: join(directory, ".codepuppy", "skills", "mine", "SKILL.md"), content: "x" } as never)
+      editor.add({ id: mcpSkill, name: "remote", path: `skill://${mcpSkill}/SKILL.md`, content: "x" } as never)
+      editor.add({ id: "forged", name: "forged", path: `skill://${mcpSkill}/SKILL.md`, content: "x" } as never)
+    })
+  },
+})
+
+it.live("#1994 AC-01 上游工具 L0 归口 + 技能三来源白名单:8 项管理 / 资源工具换到 codepuppy namespace 照原 executor 执行,工具表、Code Mode 目录与 SystemPart 无 opencode;OpenCode 内置技能与继承技能移除,项目 .codepuppy 技能与 skill://mcp-* 保留;反向臂:不装 ext ⇒ 原样", () =>
+  Effect.gen(function* () {
+    env({})
+    const location = yield* Location.Service
+    const tools = yield* Tool.Service
+    const skills = yield* Skill.Service
+    const hooks = yield* PluginHooks.Service
+    const mcpSkill = `mcp-${"a".repeat(64)}`
+    yield* activateUpstreamInternals
+    yield* activate(engineSkillsPlugin(location.directory, mcpSkill))
+    const toolIds = Effect.map(tools.list(), (list) => list.map((tool) => tool.id))
+    const skillIds = Effect.map(skills.list(), (list) => list.map((skill) => String(skill.id)).sort())
+    const systemOf = Effect.gen(function* () {
+      const event = { sessionID: ids.sessionID, model: { id: "m", providerID: "p" }, agent: "build", system: [] as { type: "text"; text: string }[], messages: [], options: {}, tools: {} }
+      yield* hooks.trigger("session", "context", event as never)
+      return event.system.map((part) => part.text).join("\n")
+    })
+    // 反向臂:不装 ext ⇒ 上游的 `opencode_*` 工具、`tools.opencode.session_move` 提示、OpenCode 技能与继承技能都在
+    expect(yield* toolIds).toEqual(expect.arrayContaining(ENGINE_TOOLS.map((name) => `opencode_${name}`)))
+    expect(yield* systemOf).toContain("tools.opencode.session_move")
+    expect(yield* skillIds).toEqual(["forged", "inherited", mcpSkill, "mine", "opencode", "report"].sort())
+
+    const ext = yield* activateExtUntilFinished
+    yield* ext.finish(Effect.map(skillIds, (list) => !list.includes("opencode")))
+    const after = yield* toolIds
+    expect(after.filter((id) => id.startsWith("opencode_"))).toEqual([])
+    expect(after).toEqual(expect.arrayContaining(ENGINE_TOOLS.map((name) => `codepuppy_${name}`)))
+    const snapshot = yield* tools.snapshot()
+    const catalog = JSON.stringify(snapshot.codeModeCatalog ?? {})
+    expect(snapshot.definitions.filter((definition) => definition.name.startsWith("opencode_"))).toEqual([])
+    expect(catalog).not.toContain("tools.opencode.")
+    expect(catalog).toContain("session_rename")
+    const system = yield* systemOf
+    expect(system).not.toContain("tools.opencode.")
+    expect(system).toContain("tools.codepuppy.session_move")
+    expect(yield* skillIds).toEqual([mcpSkill, "mine"].sort())
+    // 归口后经 Code Mode 照原 executor 执行:列 MCP 资源(没有服务器 ⇒ 空清单)
+    const listed = yield* snapshot.execute({ sessionID: ids.sessionID, agent: "build" as never, messageID: "msg_rehome" as never, call: { type: "tool-call", id: "call_rehome", name: "execute", input: { code: "return await tools.codepuppy.list_mcp_resources({})" } } })
+    expect(JSON.parse((listed.content as Array<{ text: string }>)[0]!.text)).toEqual({ resources: [], templates: [] })
+  }),
+)
+
 it.live("权威 · 提示词接管(L3r):ext 的 agent.transform 换掉上游 explore 的 system、新增 docs;出厂 /init /review 不由 ext 注册(归 L5 内联配置);反向臂:不装 ext ⇒ 上游原样", () =>
   Effect.gen(function* () {
     env({})
@@ -1487,10 +1552,12 @@ it.live("installed plugin skill bindings stay package-local in the real SkillEdi
     }
     const projection = join(root, "runtime-snapshot.json")
     publishRuntimeMembership(dirname(projection), { v: 3, keys: ["skill--security-two"], scoped: [{ kind: "skill", name: "security-one", projectPath: directory }], mcp: [] })
+    // #1994 §4.1.1: native skills that survive the three-source whitelist are the project's own `.codepuppy/skills`;
+    // their ids may still occupy a managed key, and those registrations stay intact.
     yield* activate({ id: "test.native-skill", async setup(context) {
       await context.skill.transform(editor => {
         for (const [id, name] of [["claude-security", "native-security"], ["security-one", "native-host-name"], ["skill--security-two", "native-managed-key"]]) {
-          editor.add({ id: id as never, name: name as never, path: join(fixtureRoot, "whole/claude/plugins/claude-security/skills/claude-security/SKILL.md") as never, content: "native skill" })
+          editor.add({ id: id as never, name: name as never, path: join(directory, ".codepuppy", "skills", id, "SKILL.md") as never, content: "native skill" })
         }
       })
     } })

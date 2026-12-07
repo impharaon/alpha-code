@@ -19,6 +19,9 @@ import { AIError, TransportError } from "@opencode/ai/effect"
 import { RequestExecutor } from "@opencode/ai/route"
 import { parseFailureCode } from "@opencode/schema/codepuppy-net-failure"
 import { toSessionError } from "@opencode/core/session/to-session-error"
+import { __resetCodePuppyBootstrapForTests, publishCodePuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
+import { tmpdir } from "node:os"
+import { hostedConfigDocument } from "./fixture/codepuppy-bootstrap"
 
 const closedPort = () =>
   new Promise<number>((resolve) => {
@@ -99,5 +102,32 @@ describe("#1572 settle: a model request's network failure carries Code Puppy's l
     const parsed = parseFailureCode(toSessionError(failure).message)
     expect(parsed).toEqual({ code: "timeout", text: "Timed out waiting for response headers" })
     expect(parsed && "host" in parsed).toBe(false)
+  })
+})
+
+// #1994 DESIGN-desktop-sole-authority-and-ux §4.1.4 Tier 3: a hosted engine's usage-limit messages name no upstream
+// subscription or console; the type, status and the way on stay. Red if the upstream wording reaches a hosted session.
+describe("#1994: usage-limit wording when hosted", () => {
+  const fail = (url: string, body: unknown) =>
+    RequestExecutor.httpFailure({ message: "Rate limit exceeded.", url, status: 429, responseBody: JSON.stringify(body) })
+  const free = () => fail("https://opencode.ai/inference/openai/v1/chat/completions", { type: "error", error: { type: "FreeUsageLimitError", message: "Rate limit exceeded." } })
+  const go = () => fail("https://opencode.ai/inference/go/openai/v1/chat/completions", { type: "error", error: { type: "GoUsageLimitError", message: "Go usage limit exceeded" }, metadata: { limitName: "5 hour" } })
+
+  test("hosted: neutral wording, same types", () => {
+    __resetCodePuppyBootstrapForTests()
+    publishCodePuppyBootstrap(hostedConfigDocument(tmpdir()))
+    try {
+      const freeError = toSessionError(free())
+      const goError = toSessionError(go())
+      expect(freeError).toMatchObject({ type: "provider.free-limit", status: 429, message: "Free usage limit reached. Connect a provider or switch models to keep going." })
+      expect(goError).toMatchObject({ type: "provider.go-limit", status: 429, message: "5 hour usage limit reached. Switch to a free model to keep going." })
+      expect(`${freeError.message} ${goError.message}`).not.toMatch(/opencode/i)
+    } finally { __resetCodePuppyBootstrapForTests() }
+  })
+
+  test("not hosted: upstream wording unchanged", () => {
+    __resetCodePuppyBootstrapForTests()
+    expect(toSessionError(free()).message).toContain("OpenCode Go")
+    expect(toSessionError(go()).message).toContain("OpenCode Console")
   })
 })

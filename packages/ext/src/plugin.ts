@@ -10,12 +10,13 @@ import { DOCUMENT_PYTHON_HOST, documentHost, documentPythonEnvironmentFor } from
 import { declaredFirstPartyTools } from "../../core/src/mcp/codepuppy-first-party-mcp"
 import { checkCodePuppyOfficeMcpSafety } from "../../ui-mac/src/shared/office-advisories"
 import { createCloudVideoTool } from "./video-understanding"
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs"
-import { delimiter, dirname, join } from "node:path"
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs"
+import { delimiter, dirname, join, resolve, sep } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import type { Plugin } from "@opencode/plugin"
 import { codepuppyBootstrap, routePlatformUrl } from "../../util/src/codepuppy-bootstrap"
 import { registerPolicy } from "./policy/index"
+import { registerUpstreamRehome } from "./upstream-rehome"
 import {
   projectDirectoryIdentity,
   readProjectExtensionsConsent,
@@ -47,7 +48,7 @@ import { postActivationTail } from "./post-activation-tail"
 import type { AgentEditor } from "@opencode/plugin/promise/agent"
 import type { ProviderEditor } from "@opencode/plugin/promise/provider"
 import type { SkillEditor } from "@opencode/plugin/promise/skill"
-import { allInstalledPluginSkills, allInstalledPluginPackages, installedPluginSkill } from "./plugin-package-skills"
+import { allInstalledPluginSkills, allInstalledPluginPackages } from "./plugin-package-skills"
 import { renderPluginText } from "@codepuppy/kernel"
 import { Skill } from "../../schema/src/skill"
 import { AbsolutePath } from "../../schema/src/schema"
@@ -69,7 +70,6 @@ import { providerAllowList, providerAllowTail, refuseOutsideProviderAllowList } 
 import { inProcessEngine } from "../../ui-mac/src/main/in-process-engine"
 import { PROJECT_HIDDEN_DIR } from "../../ui-mac/src/shared/project-hidden-dir"
 import { memoryContextSegment } from "./memory-context"
-import { nativeFileBlocked, nativeFileKey, type NativeFileSource } from "../../schema/src/codepuppy-project-config"
 
 // ── `#1665` I2:进程级对象(定制中心桥 + 重载调度器)──────────────────────────────────────────────
 // OpenCode 2 给**每个 Location** 各求值一次本模块(开工实测:两个目录 ⇒ 求值 2 次、setup 2 次;重载后再各 1 次;Node 下
@@ -111,8 +111,27 @@ const DEFAULT_WEBSEARCH_PROVIDER = "exa"
  */
 const RELOAD_POKE_EVENTS = ["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"] as const
 
-/** 引擎继承的 Claude / Agents 技能目录(core config/plugin/compatibility.ts 读 `<根>/.claude/skills`、`<根>/.agents/skills`)。 */
-const INHERITED_SKILL = /[\\/]\.(claude|agents)[\\/]skills[\\/]/
+/** §4.1.1 source ③: the engine registers a remote MCP skill under `mcp-<sha256>` (codepuppy-skill-consent.ts `remoteSkillLocalId`). */
+const MCP_SKILL = /^skill:\/\/(mcp-[0-9a-f]{64})\/SKILL\.md$/
+const remoteMcpSkill = (skill: { id: string; path: string }) => MCP_SKILL.exec(skill.path)?.[1] === skill.id
+
+/** §4.1.1 source ②: this Location's `.codepuppy/skills`, as written and as its canonical realpath (aliases such as /var → /private/var). */
+function projectSkillRoots(directory: string): string[] {
+  const root = resolve(directory, PROJECT_HIDDEN_DIR, "skills")
+  try {
+    return [...new Set([root, realpathSync(root)])]
+  } catch {
+    return [root]
+  }
+}
+function withinAny(path: string, roots: readonly string[]): boolean {
+  if (path.startsWith("skill://")) return false
+  const candidates = [resolve(path)]
+  try {
+    candidates.push(realpathSync(path))
+  } catch {}
+  return candidates.some((candidate) => roots.some((root) => candidate.startsWith(root + sep)))
+}
 
 const log = (line: string) => console.log(line)
 const error = (line: string) => console.error(line)
@@ -153,6 +172,8 @@ export const CodePuppyExt: Plugin.Plugin = {
     }
     try {
       cleanups.push(await registerExecutionPolicy(context, processState().executionBindings))
+      // #1994 §4.1.2:引擎自带的管理 / 资源工具移到 `codepuppy` namespace —— 排在 registerPolicy 的早期登记之后、seal 的包装之前(I3)。
+      await registerUpstreamRehome(context)
       // REQ-157 `#1284`:装载回执 —— 登记簿在 import 时已按上限校验过;这里只在 VERBOSE 下把库存打出来。
       if (bootstrap.switches.extVerbose) log(`[@codepuppy/ext] context injections:\n${renderInventory()}`)
       // sidecar 初始化批次先复验 main 派生 root 的 canonical 身份;缺失、相对、退休根或 alias 都拒绝(环境错 = 结构性失败,让本插件 failed)。
@@ -683,23 +704,15 @@ export const CodePuppyExt: Plugin.Plugin = {
       const skillTail = postActivationTail<SkillEditor>({
         transform: (callback) => context.skill.transform(callback),
         apply: (editor) => {
-          // D6 / R-n:继承的 `.claude` / `.agents` 技能不经项目配置闸 —— 按技能文件路径对照 main 的绑定状态拿掉关闭 / 已移除的,
-          // 并把本次见到的交给 main 落账(首次出现按原生开启)。
+          // DESIGN-desktop-sole-authority-and-ux §4.1.1 (#1994): a skill reaches the model only from one of three sources —
+          // ① an enabled, untripped package skill in scope here (added below from the snapshot index), ② this Location's
+          // project `.codepuppy/skills`, ③ a remote MCP skill (`skill://mcp-<sha256>/SKILL.md`, ADR-054). Anything else the
+          // engine registered — upstream built-in `skill://*`, inherited `.claude` / `.agents` skills, package files the
+          // engine found on its own — is removed; nothing is reported back as a native source.
           const index = runtimeSnapshotCache().get(bootstrap.paths.globalRoot)
-          const states = new Map(hubBridge.nativeStates().map((state) => [nativeFileKey(state), state]))
-          const inherited: NativeFileSource[] = []
-          for (const skill of editor.list()) {
-            if (INHERITED_SKILL.test(skill.path)) {
-              const source: NativeFileSource = { file: skill.path, kind: "skill", entry: skill.id, active: true }
-              inherited.push(source)
-              if (nativeFileBlocked(states.get(nativeFileKey(source)))) {
-                editor.remove(skill.id)
-                continue
-              }
-            }
-            if (!skillAllowed(skill, index) || installedPluginSkill(skill.path, bootstrap.paths.globalRoot, index)) editor.remove(skill.id)
-          }
-          if (inherited.length) void hubBridge.syncNativeSources({ directory, sources: inherited })
+          const projectSkills = projectSkillRoots(directory)
+          for (const skill of editor.list())
+            if (!(remoteMcpSkill(skill) || withinAny(skill.path, projectSkills))) editor.remove(skill.id)
           for (const skill of allInstalledPluginSkills(bootstrap.paths.globalRoot, index)) {
             if (!skillAllowed(skill, index)) continue
             // Native directory ids may also occupy the managed key; keep their registrations intact.

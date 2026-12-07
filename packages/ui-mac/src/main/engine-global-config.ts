@@ -17,10 +17,11 @@ type OpenCodeImportRecord = {
   skipped: { path: string; reason: "not-allowed" | "code" | "factory-owned-name" | "link-outside-source" | "unresolvable" | "normalize-dropped" }[]
   rewritten: { from: string; to: string }[]
 }
-const IMPORT_KEYS = new Set(["agents", "commands", "instructions", "skills", "permissions", "formatter", "lsp", "watcher", "shell"])
-const IMPORT_ENTRIES = ["AGENTS.md", "agent", "agents", "mode", "modes", "command", "commands", "skill", "skills"]
-
-/** Main only. The import record and every copied entity become visible as one directory publication. */
+/**
+ * Main only. The import record and every copied entity become visible as one directory publication.
+ * #1994 (DESIGN-desktop-sole-authority-and-ux §4.1.1): a standalone OpenCode configuration is never imported; the first
+ * launch writes an empty imported layer. A prior Code Puppy import (its record in the adopted directory) is carried over.
+ */
 export function migrateEngineGlobalConfig(input: { userData: string; globalRoot: string; config: string; standalone: string; home: string; environment: AppEnvironment; factoryCommands: readonly string[] }, normalizeEngineConfigDocument: NormalizeEngineConfigDocument) {
   const completed = readMigrationRecord(input.userData, "engine-config", input.environment, input.config)
   if (completed) return completed
@@ -42,8 +43,8 @@ export function migrateEngineGlobalConfig(input: { userData: string; globalRoot:
   const adopted = join(input.globalRoot, "engine-global")
   const oldRecord = join(adopted, ENGINE_GLOBAL_IMPORT_RECORD)
   const validOldRecord = existsSync(oldRecord) && readValidImportRecord(oldRecord)
-  const source = validOldRecord ? adopted : input.standalone
-  const canonical = existsSync(source) ? realpathSync(source) : resolve(source)
+  const source = validOldRecord ? adopted : undefined
+  const canonical = source ? realpathSync(source) : resolve(input.config)
   const record: OpenCodeImportRecord = { version: 1, importedAt: new Date().toISOString(), source: canonical, imported: [], skipped: [], rewritten: [] }
   if (existsSync(staging)) rmSync(staging, { recursive: true })
   mkdirSync(staging, { recursive: true, mode: 0o700 })
@@ -104,28 +105,7 @@ export function migrateEngineGlobalConfig(input: { userData: string; globalRoot:
       if (normalized.check.status !== "loaded" || !normalized.encoded) throw new Error(`adopted engine config rejected: ${imported}`)
       writeMigrationJson(imported, rewrite(normalized.encoded))
     }
-  } else if (existsSync(source)) {
-    const document: Record<string, unknown> = {}
-    for (const name of [ENGINE_GLOBAL_IMPORTED_FILE, ENGINE_GLOBAL_FACTORY_FILE]) {
-      const file = join(source, name)
-      if (!existsSync(file)) continue
-      const normalized = normalizeEngineConfigDocument(readFileSync(file, "utf8"))
-      if (normalized.check.status !== "loaded" || !normalized.encoded) throw new Error(`engine config import rejected: ${file}`)
-      normalized.check.ignored.forEach(path => record.skipped.push({ path: `${name}#${path}`, reason: "normalize-dropped" }))
-      for (const [key, original] of Object.entries(normalized.encoded)) {
-        if (!IMPORT_KEYS.has(key)) { record.skipped.push({ path: `${name}#${key}`, reason: "not-allowed" }); continue }
-        const filtered = original && typeof original === "object" && !Array.isArray(original) && ["agents", "commands"].includes(key)
-          ? Object.fromEntries(Object.entries(original).filter(([id]) => key === "agents" ? !id.startsWith("codepuppy-") : !input.factoryCommands.includes(id)))
-          : original
-        const value = rewrite(filtered, key)
-        document[key] = ["agents", "commands"].includes(key) ? { ...(document[key] as object ?? {}), ...(value as object) } : Array.isArray(value) && ["instructions", "skills", "permissions"].includes(key) ? [...(Array.isArray(document[key]) ? document[key] : []), ...value] : value
-        record.imported.push(`${name}#${key}`)
-      }
-    }
-    IMPORT_ENTRIES.filter(name => existsSync(join(source, name))).forEach(name => copy(join(source, name), name))
-    writeMigrationJson(join(staging, ENGINE_GLOBAL_IMPORTED_FILE), document)
   } else writeMigrationJson(join(staging, ENGINE_GLOBAL_IMPORTED_FILE), {})
-  if (!validOldRecord) writeMigrationJson(join(staging, ENGINE_GLOBAL_IMPORT_RECORD), record)
   // Preserve target-side user/escape-hatch writes; the generated factory layer will be written by main afterwards.
   if (existsSync(input.config)) {
     const existing = realpathSync(input.config)
@@ -134,7 +114,7 @@ export function migrateEngineGlobalConfig(input: { userData: string; globalRoot:
     })
   }
   const all = migrationManifest(staging)
-  const receipt: SovereigntyMigrationRecord = { v: 1, slice: "engine-config", environment: input.environment, source: existsSync(source) ? canonical : null, target: input.config, outcome: existsSync(source) ? "copied" : "empty", files: all.map(entry => entry.path), notes: [] }
+  const receipt: SovereigntyMigrationRecord = { v: 1, slice: "engine-config", environment: input.environment, source: source ? canonical : null, target: input.config, outcome: source ? "copied" : "empty", files: all.map(entry => entry.path), notes: [] }
   writeMigrationJson(journal, { manifest: all, record: receipt })
   publishGlobalConfig(input.config, staging, previous)
   writeMigrationRecord(input.userData, receipt)

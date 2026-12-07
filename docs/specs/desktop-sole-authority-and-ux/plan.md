@@ -110,3 +110,13 @@ last_reviewed: 2026-12-07
 - 单元 2（点 4 词元超集）：超集扫描对凭据键名（password 等）下的值不限长度，其余标量只取长度 ≥ 8，避免把 `true`、端口号等短值当秘密遮盖；JSON 格式文件解析失败仍按原文法严格处理（设计只对 YAML/TOML 降级）。
 - 单元 2（点 5 版本 memo）：意外失败（`failed`）同样按版本记录，只隐藏首次遇到它的那次刷新所服务的输出。权限预览早于 begin 刷新，若预览先遇到，就只隐藏审批卡；`register-policy.test.ts` 的 pin/子调用用例改为在预览之后才写坏文件，使根调用的 begin 首先遇到，原断言不变。
 - 单元 2（点 6 在途 capture）：Location 释放后，capture 只在仍有调用待完成时继续；最后一个调用终态时，仍开着的 capture（输出超过其调用存活的 shell）关闭 spool 并扣留后续阶段。原因：插件 cleanup 先于其钩子注销执行，之后 Core 不再送来该 capture 的 end，继续保留会泄漏 spool 文件句柄（`register-policy.test.ts` 整文件跑出 3 个 GC 关闭的句柄）；有用例覆盖。
+- 单元 3（§4.1.2 worktree 提示）：不另挂 `session.hook`，改为 `ext/src/prompt-rebrand.ts` 的 `worktree-hint` 整句规则，由共用的请求组装回调改写。原因：该机制已有 ③b system 咽喉（输出 = 输入 + 登记替换）和上游原文漂移锁，另挂钩子要再开一条咽喉。代价：`CODEPUPPY_PROMPT_REBRAND_DISABLE=1` 时这一句保持上游原文。
+- 单元 3（§4.1.2 命令）：未加 `command.transform`。`/init` 已是 Code Puppy 出厂命令（L5 显式文件，`applyPromptTakeover`），覆盖上游同名；`/schedule` 只在定时实验开关打开时注册，Code Puppy 固定关闭。账本已登记 `opencode.command` 与定时插件的 surface digest，上游一变即红。
+- 单元 3（§4.1.2 websearch / webfetch）：两者交给模型的说明不含上游品牌，无需改写。上游 webfetch 发给网站的 User-Agent 与无默认供应商时的选择表单仍带 OpenCode：前者不进模型感知，后者在 ext 设默认供应商（exa）后不可达。
+- 单元 3（§4.1.4 账本）：账本只收 plugin / skill / tool-namespace 三类；MCP clientInfo 不入账本，由 `core/test/codepuppy-mcp-runtime.test.ts` 的 hosted / 非 hosted 两臂证明。
+- 单元 3（`customize-opencode`）：占位命令与登记簿里它的两段文字一起退役；`context-injection.test.ts` 的 ③′ / ④ / 模板用例改用仍在登记簿里的模板，`visible-brand-copy.test.ts` 两行计数改为 0。
+- 单元 3（skillTail 来源 ②）：路径按字面落在本 Location `.codepuppy/skills` 内，或 realpath 落在该目录的 realpath 内，即属来源 ②。用户放进项目技能目录的软链照收（引擎本就跟随软链）。来源 ③ 要求 URI 段与技能 id 都是 `mcp-<64 位 hex>`。
+- 单元 3（托管 cap 用例）：M1–M6 仍是非 hosted 读取器用例（显式传路径），标题不改；新增 M7 证明 hosted 不读上游 system / MDM 来源。
+- 单元 3（工具身份）：早期登记的 `opencode` namespace 工具一律给 host 身份（原 `HOST_TOOLS` 只有两项）；归口后的工具凭 rehome 模块铸的标记，加上游 id 在 early 中，得 host 身份。已存的按旧 id 写的工具策略记录不再匹配，不做兼容。
+- 单元 3（计划文件表之外）：`ext/src/prompt-rebrand.ts`（见上）、`ext/src/factory-deny.test.ts`、`ui-mac/src/main/visible-brand-copy.test.ts`；`ext/src/plugin-host.test.ts` 的 `installed plugin skill bindings stay package-local` 用例把原生技能改放项目 `.codepuppy/skills`，保留撞 key 时不覆盖的原意。
+- 单元 3（留给集成）：`docs/architecture/codepuppy-authority-registry.json` 的 `engine-data-config-sovereignty` 仍引用已退役的 G4 导入测试名，集成更新前 `authority-registry.test.ts` 为红。断言已退役行为的引擎用例超过 5 个文件，按 r1 裁决未改写，清单在交付回报里。

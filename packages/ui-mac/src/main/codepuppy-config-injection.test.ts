@@ -40,6 +40,7 @@ import { ConfigNormalize } from "@opencode/core/config/normalize"
 import { CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID } from "../shared/codepuppy-config"
 import {
   ECOSYSTEM_COMPATIBILITY_PLUGIN,
+  AUTOMATION_SELF_MODIFYING_TOOLS,
   ENGINE_EXPERIMENTAL_FLAGS,
   UPSTREAM_ONLY_PLUGINS,
   injectCodePuppyConfig,
@@ -48,6 +49,8 @@ import { ProviderPlugins } from "@opencode/core/plugin/provider"
 import { ModelsDevPlugin } from "@opencode/core/plugin/models-dev"
 import { WellKnownPlugin } from "@opencode/core/wellknown/plugin"
 import BrowserPlugin from "../../../plugin-browser/src/index"
+import { SkillPlugin } from "@opencode/core/plugin/skill"
+import { Permission } from "@opencode/core/permission"
 import { engineModelsPath, explicitConfigPath, writeEngineConfigForFork } from "./engine-explicit-config"
 import { codepuppyGlobalRoot } from "./engine-config-truth"
 import { readRuntimeSnapshot, runtimeSnapshotPath, skillProjectionLeaf } from "../shared/extension-runtime-snapshot-read"
@@ -369,9 +372,24 @@ describe("injectCodePuppyConfig —— 注入组合体的执行级闸门(#607)",
   })
 
   test("I-46:不装的上游插件 = 上游 ProviderPlugins 除 guarded 的 opencode.provider.opencode 外的全部 29 个 + models.dev / wellknown / browser,逐条与上游自己的 id 相同", () => {
+    // #1994 §4.1.1:opencode.skill(上游 `skill://opencode`、`skill://report`)同样不装。
     const providers = ProviderPlugins.map((plugin) => plugin.id).filter((id) => id !== "opencode.provider.opencode")
     expect(providers).toHaveLength(29)
-    expect([...UPSTREAM_ONLY_PLUGINS]).toEqual([...providers, ModelsDevPlugin.id, WellKnownPlugin.Plugin.id, BrowserPlugin.id])
+    expect([...UPSTREAM_ONLY_PLUGINS]).toEqual([...providers, ModelsDevPlugin.id, WellKnownPlugin.Plugin.id, BrowserPlugin.id, SkillPlugin.Plugin.id])
+  })
+
+  // #1994 §4.1.2: the two unattended agents refuse the rehomed self-modifying tools (core schedule/check.ts FORBIDDEN_CODE_TOOLS);
+  // the read-only listings stay. Judged by core's own evaluate (wildcards, last match wins).
+  test("#1994: unattended agents refuse the rehomed self-modifying tools; the interactive ones do not", () => {
+    const agents = inject(EXT_DIR).config.agents ?? {}
+    const effect = (agent: string, action: string) => Permission.evaluate(action, "*", (agents[agent]?.permissions ?? []) as never).effect
+    for (const agent of ["codepuppy-automation", "codepuppy-automation-standard"]) {
+      for (const tool of AUTOMATION_SELF_MODIFYING_TOOLS.filter((tool) => tool !== "codepuppy_worktree_remove")) expect([agent, tool, effect(agent, tool)]).toEqual([agent, tool, "deny"])
+      for (const tool of ["codepuppy_schedule_list", "codepuppy_worktree_list", "codepuppy_models"]) expect(effect(agent, tool)).not.toBe("deny")
+    }
+    // worktree_remove asks for `edit` (upstream options.permission): the read-only tier denies it, the writable tier allows editing.
+    expect(effect("codepuppy-automation", "edit")).toBe("deny")
+    expect(effect("codepuppy-ask", "codepuppy_session_move")).not.toBe("deny")
   })
 
   test("OOR-1 / U1:五个实验开关显式写值 —— todo 开,其余四个关", () => {

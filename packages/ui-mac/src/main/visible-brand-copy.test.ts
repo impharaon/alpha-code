@@ -13,8 +13,9 @@ const copy = [
   ["packages/ui-mac/src/main/codepuppy-builtin-policy.ts", "const successor = n === \"customize-opencode\" ? `定制 Code Puppy 请改用 /customize-codepuppy(Code Puppy 自带的定制指南技能)。` : \"\"", 1],
   ["packages/ui-mac/src/main/codepuppy-builtin-policy.ts", "edits.push({ path: [\"command\", n, \"description\"], value: `(已禁用)该技能已在 Code Puppy 治理中禁用` })", 1],
   ["packages/ui-mac/src/main/codepuppy-builtin-policy.ts", "edits.push({ path: [\"command\", n, \"template\"], value: `该技能(${n})已在 Code Puppy 的治理设置中被禁用。请告知用户:此技能不可用;如需恢复,到 定制中心 → 已安装 → 内置(上游) 解除禁用。${successor}不要尝试其它方式执行该技能。` })", 1],
-  ["packages/ext/src/context-injection.ts", "export const FACTORY_DENY_COMMAND_DESCRIPTION = \"(已弃用)请使用 /customize-codepuppy\"", 1],
-  ["packages/ext/src/context-injection.ts", "\"该技能({name})已弃用。定制 Code Puppy 请改用 /customize-codepuppy。\"", 1],
+  // #1994 退役了 /customize-opencode 占位命令,这两句随之消失(0 次)。
+  ["packages/ext/src/context-injection.ts", "export const FACTORY_DENY_COMMAND_DESCRIPTION = \"(已弃用)请使用 /customize-codepuppy\"", 0],
+  ["packages/ext/src/context-injection.ts", "\"该技能({name})已弃用。定制 Code Puppy 请改用 /customize-codepuppy。\"", 0],
   ["packages/ui-mac/src/main/ext-fs-installer.ts", "if (!dir) return { ok: false, reason: \"refused: path escapes Code Puppy root\" }", 0],
   ["packages/ui-mac/src/main/ext-fs-installer.ts", "if (!destDir) return { ok: false, reason: \"refused: path escapes Code Puppy root\" }", 0],
   ["packages/ui-mac/src/main/ext-fs-installer.ts", "if (!candidate) return { ok: false, reason: \"refused: path escapes Code Puppy root\" }", 0],

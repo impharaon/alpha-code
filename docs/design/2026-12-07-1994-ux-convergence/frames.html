@@ -73,7 +73,8 @@
   <symbol id="i-eye-off" viewBox="0 0 24 24"><path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/></symbol>
   <symbol id="i-building" viewBox="0 0 24 24"><path d="M6 22V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v18Z"/><path d="M6 12H4a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h2"/><path d="M18 9h2a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2"/><path d="M10 6h4"/><path d="M10 10h4"/><path d="M10 14h4"/><path d="M10 18h4"/></symbol>
   <symbol id="i-unplug" viewBox="0 0 24 24"><path d="m19 5 3-3"/><path d="m2 22 3-3"/><path d="M6.3 20.3a2.4 2.4 0 0 0 3.4 0L12 18l-6-6-2.3 2.3a2.4 2.4 0 0 0 0 3.4Z"/><path d="M7.5 13.5 10 11"/><path d="M10.5 16.5 13 14"/><path d="m12 6 6 6 2.3-2.3a2.4 2.4 0 0 0 0-3.4l-2.6-2.6a2.4 2.4 0 0 0-3.4 0Z"/></symbol>
-  <symbol id="b-supabase" viewBox="0 0 24 24"><path fill="#3ECF8E" d="M11.9 1.036c-.015-.986-1.26-1.41-1.874-.637L.764 12.05C-.33 13.427.65 15.455 2.409 15.455h9.579l.113 7.51c.014.985 1.259 1.408 1.873.636l9.262-11.653c1.093-1.375.113-3.403-1.645-3.403h-9.642z"/></symbol>
+  <symbol id="i-scan" viewBox="0 0 24 24"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/></symbol>
+  <symbol id="b-supabase" viewBox="0 0 24 24"><path style="fill:var(--a-success)" d="M11.9 1.036c-.015-.986-1.26-1.41-1.874-.637L.764 12.05C-.33 13.427.65 15.455 2.409 15.455h9.579l.113 7.51c.014.985 1.259 1.408 1.873.636l9.262-11.653c1.093-1.375.113-3.403-1.645-3.403h-9.642z"/></symbol>
 </svg>
 
 <header class="fx-bar">
@@ -143,7 +144,7 @@
                 </div>
               </div>
               <div class="ui-composer">
-                <div class="in" role="textbox" tabindex="0" aria-label="输入消息" data-q-input>继续输入…</div>
+                <div class="in" role="textbox" contenteditable="plaintext-only" tabindex="0" aria-label="输入消息" data-q-input>继续输入…</div>
                 <div class="row"><button class="cbtn icon" aria-label="添加"><i data-i="plus"></i></button><button class="cbtn"><i data-b="anthropic" class="s14"></i>Claude Opus 5.5<i data-i="chevron-down" class="s12 chev"></i></button><button class="cbtn perm-ask"><i data-i="shield" class="s14"></i>请求审批<i data-i="chevron-down" class="s12 chev"></i></button><span class="grow"></span><button class="cbtn icon" aria-label="语音"><i data-i="mic"></i></button><button class="send is-stop" aria-label="停止"><i data-i="square" class="s14"></i></button></div>
               </div>
               <div class="ui-tray"><button class="cbtn"><i data-i="folder" class="s12"></i>codepuppy</button><button class="cbtn"><i data-i="git-branch" class="s12"></i>main</button><span class="grow"></span><button class="cbtn" aria-label="上下文用量 38%"><svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6" fill="none" stroke="var(--a-bg-inset)" stroke-width="2.2"/><circle cx="8" cy="8" r="6" fill="none" stroke="var(--a-text-secondary)" stroke-width="2.2" stroke-dasharray="14.3 38" transform="rotate(-90 8 8)"/></svg><span class="num">38%</span></button></div>
@@ -250,7 +251,7 @@
                 <div class="sec-h">数据<i data-i="chevron-right" class="s14 chev"></i></div>
                 <div class="ui-catalog">
                   <div class="ui-dir"><span class="ui-logo"><i data-b="supabase"></i></span><div class="tx"><div class="nm">Supabase</div><div class="ds">查询数据库、管理表与迁移</div></div><button class="ui-iconbtn act" aria-label="Supabase 更多操作"><i data-i="more"></i></button></div>
-                  <div class="ui-dir is-busy"><span class="ui-logo"><i data-i="building" class="s20"></i></span><div class="tx"><div class="nm">PitchBook</div><div class="ds">公司、交易与投资人数据</div></div><span class="act status"><span class="ui-status pill xs running"><i data-i="loader" class="s12 spin"></i>正在安装</span></span></div>
+                  <div class="ui-dir"><span class="ui-logo"><i data-i="building" class="s20"></i></span><div class="tx"><div class="nm">PitchBook<span class="ui-status pill xs warning"><i class="d"></i>待配置</span></div><div class="ds">公司、交易与投资人数据</div></div><button class="ui-btn ui-btn--secondary ui-btn--sm act">填写密钥</button></div>
                   <div class="ui-dir"><span class="ui-logo"><i data-i="database" class="s20"></i></span><div class="tx"><div class="nm">DBHub</div><div class="ds">连接 MySQL、PostgreSQL 等数据库</div></div><button class="ui-iconbtn act" aria-label="DBHub 更多操作"><i data-i="more"></i></button></div>
                   <div class="ui-dir"><span class="ui-logo"><i data-b="sqlite"></i></span><div class="tx"><div class="nm">SQLite</div><div class="ds">查询本地数据库</div></div><button class="ui-iconbtn act" aria-label="SQLite 更多操作"><i data-i="more"></i></button></div>
                 </div>
@@ -299,7 +300,7 @@
               <div class="page"><div class="page-in fluid">
                 <div class="ui-entity" style="margin-bottom:20px">
                   <span class="ui-logo lg"><i data-b="supabase" class="s24"></i></span>
-                  <div class="tx"><h2>Supabase<span class="ui-status pill xs running" style="font-weight:400"><i data-i="loader" class="s12 spin"></i>等待授权</span></h2><div class="sub"><span><i data-i="globe" class="s12"></i> mcp.supabase.com</span><span>来自 Supabase 官方</span></div></div>
+                  <div class="tx"><h2>Supabase<span class="ui-status pill xs warning" style="font-weight:400"><i class="d"></i>待授权</span></h2><div class="sub"><span><i data-i="globe" class="s12"></i> mcp.supabase.com</span><span>来自 Supabase 官方</span></div></div>
                   <div class="acts"><button class="ui-iconbtn bordered" aria-label="Supabase 更多操作"><i data-i="more"></i></button></div>
                 </div>
                 <dl class="ui-kv rows">
@@ -719,15 +720,15 @@
                   </tbody>
                 </table>
               </div>
-              <div class="sg-title">联网站点<span class="acts faint num" style="font-size:12px">4</span></div>
+              <div class="sg-title">联网站点 · 全局<span class="acts faint num" style="font-size:12px">4</span></div>
               <div class="ui-table-wrap">
                 <table class="ui-table dense">
-                  <thead><tr><th>网站</th><th style="width:96px">决定</th><th style="width:96px">来自</th><th style="width:88px">时间</th><th class="row-act" style="width:64px"></th></tr></thead>
+                  <thead><tr><th>站点 / 地址</th><th style="width:112px">状态</th><th style="width:96px">时间</th><th class="row-act" style="width:64px"></th></tr></thead>
                   <tbody>
-                    <tr><td>pitchbook.com <span class="faint" style="font-size:12px">含子域</span></td><td><span class="ui-badge success">始终允许</span></td><td class="dim">PitchBook</td><td class="num dim">今天 10:40</td><td class="row-act"><button class="ui-btn ui-btn--ghost ui-btn--xs">移除</button></td></tr>
-                    <tr><td>db.xkqmrvtl.supabase.co</td><td><span class="ui-badge outline">本次运行</span></td><td class="dim">Supabase</td><td class="num dim">今天 10:31</td><td class="row-act"><button class="ui-btn ui-btn--ghost ui-btn--xs">移除</button></td></tr>
-                    <tr><td>github.com</td><td><span class="ui-badge success">始终允许</span></td><td class="dim">GitHub</td><td class="num dim">11-28</td><td class="row-act"><button class="ui-btn ui-btn--ghost ui-btn--xs">移除</button></td></tr>
-                    <tr><td>tracker.example.net</td><td><span class="ui-badge error">已拒绝</span></td><td class="dim">浏览器</td><td class="num dim">11-05</td><td class="row-act"><button class="ui-btn ui-btn--ghost ui-btn--xs">移除</button></td></tr>
+                    <tr><td>pitchbook.com <span class="faint" style="font-size:12px">含子域</span></td><td><span class="ui-badge success">始终允许</span></td><td class="num dim">今天 10:40</td><td class="row-act"><button class="ui-btn ui-btn--ghost ui-btn--xs">移除</button></td></tr>
+                    <tr><td class="mono">db.xkqmrvtl.supabase.co:443</td><td><span class="ui-badge outline">本次运行</span></td><td class="num dim">今天 10:31</td><td class="row-act"><button class="ui-btn ui-btn--ghost ui-btn--xs">移除</button></td></tr>
+                    <tr><td>github.com <span class="faint" style="font-size:12px">含子域</span></td><td><span class="ui-badge success">始终允许</span></td><td class="num dim">11-28</td><td class="row-act"><button class="ui-btn ui-btn--ghost ui-btn--xs">移除</button></td></tr>
+                    <tr><td>mcp.linear.app <span class="faint" style="font-size:12px">含子域</span></td><td><span class="ui-badge success">始终允许</span></td><td class="num dim">11-15</td><td class="row-act"><button class="ui-btn ui-btn--ghost ui-btn--xs">移除</button></td></tr>
                   </tbody>
                 </table>
               </div>
@@ -825,7 +826,7 @@
             <!-- Excel:网格铺满,工作表页签在底部 -->
             <div class="pv" data-pv-pane="xlsx" hidden>
               <div class="xl" style="flex:1;min-height:0;display:flex;flex-direction:column">
-                <div class="ui-scrollable" data-scroll-check style="flex:1;min-height:0;background:var(--a-surface)" tabindex="0" aria-label="市场调研原始数据.xlsx">
+                <div class="ui-scrollable xy" data-scroll-check style="flex:1;min-height:0;background:var(--a-surface)" tabindex="0" aria-label="市场调研原始数据.xlsx">
                   <table>
                     <thead><tr><th></th><th>A</th><th>B</th><th>C</th><th>D</th><th>E</th></tr></thead>
                     <tbody>
@@ -889,34 +890,34 @@
             <div class="pv" data-pv-pane="files" hidden>
               <div style="display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid var(--a-border-faint);background:var(--a-surface)"><button class="ui-select sm">当前对话<i data-i="chevrons-up-down" class="s14 chev"></i></button><div class="ui-seg sm" role="radiogroup" aria-label="文件范围"><button class="ui-seg-item" role="radio" aria-checked="true">全部</button><button class="ui-seg-item" role="radio" aria-checked="false">本次产出 <span class="cnt num">2</span></button></div><span class="grow"></span><span class="faint num" style="font-size:12px">项目产出 21.8 MB</span></div>
               <div class="ui-filelist ui-scrollable" data-scroll-check style="flex:1;min-height:0;background:var(--a-surface)" role="tree" aria-label="项目文件">
-                <div class="fl-row dir" role="treeitem" aria-expanded="true"><i data-i="folder-open" class="s14"></i><span class="nm">reports</span></div>
-                <div class="fl-row l2 is-on" role="treeitem"><i data-b="word" class="s14"></i><span class="nm">季度市场调研报告.docx</span><span class="m">312 KB</span></div>
-                <div class="fl-row l2" role="treeitem"><i data-i="image" class="s14"></i><span class="nm">价格带分布.png</span><span class="m">88 KB</span></div>
-                <div class="fl-row l2" role="treeitem"><i data-b="pdf" class="s14"></i><span class="nm">竞品周报-W49.pdf</span><span class="m">1.6 MB</span></div>
-                <div class="fl-row l2" role="treeitem"><i data-b="pdf" class="s14"></i><span class="nm">竞品周报-W48.pdf</span><span class="m">1.4 MB</span></div>
-                <div class="fl-row l2" role="treeitem"><i data-b="ppt" class="s14"></i><span class="nm">季度市场回顾.pptx</span><span class="m">2.2 MB</span></div>
-                <div class="fl-row dir" role="treeitem" aria-expanded="true"><i data-i="folder-open" class="s14"></i><span class="nm">data</span></div>
-                <div class="fl-row l2" role="treeitem"><i data-b="excel" class="s14"></i><span class="nm">市场调研原始数据.xlsx</span><span class="m">2.4 MB</span></div>
-                <div class="fl-row l2" role="treeitem"><i data-i="file-sheet" class="s14"></i><span class="nm">门店明细.csv</span><span class="m">640 KB</span></div>
-                <div class="fl-row l2" role="treeitem"><i data-i="file-sheet" class="s14"></i><span class="nm">价格带.csv</span><span class="m">36 KB</span></div>
-                <div class="fl-row l2" role="treeitem"><i data-i="file-sheet" class="s14"></i><span class="nm">渠道周报.csv</span><span class="m">118 KB</span></div>
-                <div class="fl-row dir" role="treeitem" aria-expanded="true"><i data-i="folder-open" class="s14"></i><span class="nm">scripts</span></div>
-                <div class="fl-row l2" role="treeitem"><i data-i="file-code" class="s14"></i><span class="nm">merge_sales.py</span><span class="m">4 KB</span></div>
-                <div class="fl-row l2" role="treeitem"><i data-i="file-code" class="s14"></i><span class="nm">charts.py</span><span class="m">6 KB</span></div>
-                <div class="fl-row l2" role="treeitem"><i data-i="file-code" class="s14"></i><span class="nm">export_docx.py</span><span class="m">3 KB</span></div>
-                <div class="fl-row" role="treeitem"><i data-i="globe" class="s14"></i><span class="nm">dashboard.html</span><span class="m">22 KB</span></div>
-                <div class="fl-row" role="treeitem"><i data-i="file-text" class="s14"></i><span class="nm">README.md</span><span class="m">3 KB</span></div>
-                <div class="fl-row" role="treeitem"><i data-i="file-text" class="s14"></i><span class="nm">访谈纪要.md</span><span class="m">22 KB</span></div>
-                <div class="fl-row" role="treeitem"><i data-i="file-code" class="s14"></i><span class="nm">requirements.txt</span><span class="m">1 KB</span></div>
-                <div class="fl-row" role="treeitem"><i data-i="archive" class="s14"></i><span class="nm">原始数据备份.zip</span><span class="m">18 MB</span></div>
-                <div class="fl-row" role="treeitem"><i data-i="file-text" class="s14"></i><span class="nm">口径说明.md</span><span class="m">5 KB</span></div>
-                <div class="fl-row" role="treeitem"><i data-i="file-sheet" class="s14"></i><span class="nm">目标门店清单.csv</span><span class="m">12 KB</span></div>
-                <div class="fl-row dir" role="treeitem" aria-expanded="true"><i data-i="folder-open" class="s14"></i><span class="nm">interviews</span></div>
-                <div class="fl-row l2" role="treeitem"><i data-i="file-text" class="s14"></i><span class="nm">成都门店店长.md</span><span class="m">9 KB</span></div>
-                <div class="fl-row l2" role="treeitem"><i data-i="file-text" class="s14"></i><span class="nm">重庆渠道经理.md</span><span class="m">7 KB</span></div>
-                <div class="fl-row l2" role="treeitem"><i data-i="file-text" class="s14"></i><span class="nm">杭州经销商.md</span><span class="m">11 KB</span></div>
-                <div class="fl-row l2" role="treeitem"><i data-i="file-text" class="s14"></i><span class="nm">上海直营店.md</span><span class="m">8 KB</span></div>
-                <div class="fl-row" role="treeitem"><i data-i="file-text" class="s14"></i><span class="nm">CHANGELOG.md</span><span class="m">2 KB</span></div>
+                <div class="fl-row dir" role="treeitem" tabindex="-1" aria-expanded="true"><i data-i="folder-open" class="s14"></i><span class="nm">reports</span></div>
+                <div class="fl-row l2 is-on" role="treeitem" tabindex="0" aria-selected="true"><i data-b="word" class="s14"></i><span class="nm">季度市场调研报告.docx</span><span class="m">312 KB</span></div>
+                <div class="fl-row l2" role="treeitem" tabindex="-1"><i data-i="image" class="s14"></i><span class="nm">价格带分布.png</span><span class="m">88 KB</span></div>
+                <div class="fl-row l2" role="treeitem" tabindex="-1"><i data-b="pdf" class="s14"></i><span class="nm">竞品周报-W49.pdf</span><span class="m">1.6 MB</span></div>
+                <div class="fl-row l2" role="treeitem" tabindex="-1"><i data-b="pdf" class="s14"></i><span class="nm">竞品周报-W48.pdf</span><span class="m">1.4 MB</span></div>
+                <div class="fl-row l2" role="treeitem" tabindex="-1"><i data-b="ppt" class="s14"></i><span class="nm">季度市场回顾.pptx</span><span class="m">2.2 MB</span></div>
+                <div class="fl-row dir" role="treeitem" tabindex="-1" aria-expanded="true"><i data-i="folder-open" class="s14"></i><span class="nm">data</span></div>
+                <div class="fl-row l2" role="treeitem" tabindex="-1"><i data-b="excel" class="s14"></i><span class="nm">市场调研原始数据.xlsx</span><span class="m">2.4 MB</span></div>
+                <div class="fl-row l2" role="treeitem" tabindex="-1"><i data-i="file-sheet" class="s14"></i><span class="nm">门店明细.csv</span><span class="m">640 KB</span></div>
+                <div class="fl-row l2" role="treeitem" tabindex="-1"><i data-i="file-sheet" class="s14"></i><span class="nm">价格带.csv</span><span class="m">36 KB</span></div>
+                <div class="fl-row l2" role="treeitem" tabindex="-1"><i data-i="file-sheet" class="s14"></i><span class="nm">渠道周报.csv</span><span class="m">118 KB</span></div>
+                <div class="fl-row dir" role="treeitem" tabindex="-1" aria-expanded="true"><i data-i="folder-open" class="s14"></i><span class="nm">scripts</span></div>
+                <div class="fl-row l2" role="treeitem" tabindex="-1"><i data-i="file-code" class="s14"></i><span class="nm">merge_sales.py</span><span class="m">4 KB</span></div>
+                <div class="fl-row l2" role="treeitem" tabindex="-1"><i data-i="file-code" class="s14"></i><span class="nm">charts.py</span><span class="m">6 KB</span></div>
+                <div class="fl-row l2" role="treeitem" tabindex="-1"><i data-i="file-code" class="s14"></i><span class="nm">export_docx.py</span><span class="m">3 KB</span></div>
+                <div class="fl-row" role="treeitem" tabindex="-1"><i data-i="globe" class="s14"></i><span class="nm">dashboard.html</span><span class="m">22 KB</span></div>
+                <div class="fl-row" role="treeitem" tabindex="-1"><i data-i="file-text" class="s14"></i><span class="nm">README.md</span><span class="m">3 KB</span></div>
+                <div class="fl-row" role="treeitem" tabindex="-1"><i data-i="file-text" class="s14"></i><span class="nm">访谈纪要.md</span><span class="m">22 KB</span></div>
+                <div class="fl-row" role="treeitem" tabindex="-1"><i data-i="file-code" class="s14"></i><span class="nm">requirements.txt</span><span class="m">1 KB</span></div>
+                <div class="fl-row" role="treeitem" tabindex="-1"><i data-i="archive" class="s14"></i><span class="nm">原始数据备份.zip</span><span class="m">18 MB</span></div>
+                <div class="fl-row" role="treeitem" tabindex="-1"><i data-i="file-text" class="s14"></i><span class="nm">口径说明.md</span><span class="m">5 KB</span></div>
+                <div class="fl-row" role="treeitem" tabindex="-1"><i data-i="file-sheet" class="s14"></i><span class="nm">目标门店清单.csv</span><span class="m">12 KB</span></div>
+                <div class="fl-row dir" role="treeitem" tabindex="-1" aria-expanded="true"><i data-i="folder-open" class="s14"></i><span class="nm">interviews</span></div>
+                <div class="fl-row l2" role="treeitem" tabindex="-1"><i data-i="file-text" class="s14"></i><span class="nm">成都门店店长.md</span><span class="m">9 KB</span></div>
+                <div class="fl-row l2" role="treeitem" tabindex="-1"><i data-i="file-text" class="s14"></i><span class="nm">重庆渠道经理.md</span><span class="m">7 KB</span></div>
+                <div class="fl-row l2" role="treeitem" tabindex="-1"><i data-i="file-text" class="s14"></i><span class="nm">杭州经销商.md</span><span class="m">11 KB</span></div>
+                <div class="fl-row l2" role="treeitem" tabindex="-1"><i data-i="file-text" class="s14"></i><span class="nm">上海直营店.md</span><span class="m">8 KB</span></div>
+                <div class="fl-row" role="treeitem" tabindex="-1"><i data-i="file-text" class="s14"></i><span class="nm">CHANGELOG.md</span><span class="m">2 KB</span></div>
               </div>
             </div>
           </aside>
@@ -939,15 +940,20 @@
           <figcaption><span class="fx-tag good">本稿</span>前后切换与文件操作收进页签栏的「⋯」</figcaption>
           <div style="display:flex;justify-content:flex-end;width:300px"><span class="ui-anchor"><button class="ui-iconbtn is-on" aria-label="文件操作" aria-haspopup="menu" aria-expanded="true"><i data-i="more"></i></button>
             <div class="ui-pop ui-menu at-down-end" role="menu" aria-label="文件操作" style="width:220px">
-              <button class="ui-option" role="menuitem" tabindex="-1"><i data-i="arrow-left" class="s14"></i>上一个文件<span class="kbd"><span class="ui-kbd">⌘</span><span class="ui-kbd">[</span></span></button>
-              <button class="ui-option" role="menuitem" tabindex="-1"><i data-i="arrow-right" class="s14"></i>下一个文件<span class="kbd"><span class="ui-kbd">⌘</span><span class="ui-kbd">]</span></span></button>
+              <button class="ui-option" role="menuitem" tabindex="-1"><i data-i="arrow-left" class="s14"></i>上一个文件</button>
+              <button class="ui-option" role="menuitem" tabindex="-1"><i data-i="arrow-right" class="s14"></i>下一个文件</button>
+              <div class="ui-pop-sep" role="separator"></div>
+              <button class="ui-option" role="menuitem" tabindex="-1"><i data-i="maximize" class="s14"></i>适合宽度</button>
+              <button class="ui-option" role="menuitem" tabindex="-1"><i data-i="scan" class="s14"></i>原始大小</button>
+              <button class="ui-option" role="menuitem" tabindex="-1"><i data-i="zoom-out" class="s14"></i>缩小</button>
+              <button class="ui-option" role="menuitem" tabindex="-1"><i data-i="zoom-in" class="s14"></i>放大</button>
               <div class="ui-pop-sep" role="separator"></div>
               <button class="ui-option" role="menuitem" tabindex="-1"><i data-i="eye" class="s14"></i>快速查看<span class="kbd"><span class="ui-kbd">空格</span></span></button>
               <button class="ui-option" role="menuitem" tabindex="-1"><i data-i="download" class="s14"></i>保存到…</button>
               <button class="ui-option" role="menuitem" tabindex="-1"><i data-i="folder-open" class="s14"></i>在访达中显示</button>
               <button class="ui-option" role="menuitem" tabindex="-1"><i data-i="external" class="s14"></i>用默认应用打开</button>
             </div></span></div>
-          <div style="height:250px"></div>
+          <div style="height:370px"></div>
         </figure>
         <figure class="cmp sub" data-shot="preview-divider-drag">
           <figcaption>拖动分隔线：整条从顶到底高亮</figcaption>
@@ -1007,8 +1013,8 @@
   const PB = (st, l) => ["i", "building", "PitchBook", st, l];
   const HUB = {
     stage1: [SUPA("op", "正在安装")],
-    apikey: [PB("op", "正在安装"), SUPA()],
-    oauth: [SUPA("op", "等待授权")],
+    apikey: [PB("warn", "待配置"), SUPA()],
+    oauth: [SUPA("warn", "待授权")],
     enabled: [SUPA(), PB("warn", "待配置")],
     import: [SUPA(), PB("warn", "待配置")],
     pbconnect: [PB("op", "正在连接工具"), SUPA()],
@@ -1178,8 +1184,17 @@
     });
   }
 
-  // 键盘:空格或回车操作复选框、开关与可聚焦的伪按钮
+  // 键盘:空格或回车操作复选框、开关与可聚焦的伪按钮;文件树支持 ↑/↓ 游走焦点
   document.addEventListener("keydown", (e) => {
+    const ti = e.target.closest('[role="treeitem"]');
+    if (ti && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+      e.preventDefault();
+      const items = [...ti.closest('[role="tree"]').querySelectorAll('[role="treeitem"]')];
+      const idx = items.indexOf(ti);
+      const next = items[Math.max(0, Math.min(items.length - 1, idx + (e.key === "ArrowDown" ? 1 : -1)))];
+      if (next) { items.forEach((x) => x.setAttribute("tabindex", "-1")); next.setAttribute("tabindex", "0"); next.focus(); }
+      return;
+    }
     if (e.key !== " " && e.key !== "Enter") return;
     const el = e.target.closest('[role=checkbox], [role=switch], .ui-tab .x[role=button]');
     if (el) { e.preventDefault(); el.click(); }

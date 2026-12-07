@@ -7,6 +7,7 @@
 
 /* ── ScrollArea:有界纵向滚动(上下文左栏、设置内容页、右栏查看器、文件列表),滚动条常显 ── */
 .ui-scrollable { overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
+.ui-scrollable.xy { overflow-x: auto; }
 .ui-scrollable::-webkit-scrollbar { width: 10px; height: 10px; }
 .ui-scrollable::-webkit-scrollbar-track { background: transparent; }
 .ui-scrollable::-webkit-scrollbar-thumb { border: 3px solid transparent; border-radius: 5px; background: var(--a-border-strong); background-clip: padding-box; }

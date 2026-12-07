@@ -67,7 +67,7 @@ review_after: 2027-11-09
    | --- | --- | --- | --- | --- |
 
    上游新界面不直接进;新工具未登记就让它对用户可用,按 ADR-041 是未知身份。
-   内置插件、`skill://*`、工具 namespace 与 SystemPart 必须同时按本文「上游内置技能、插件、工具命名空间收纳与能力蒸馏 SOP」盘点，不能只核 provider 黑名单。
+   内置插件、`skill://*`、工具 namespace、内置命令模板（`Command.list()`）、内置助手提示与 SystemPart 必须同时按本文「上游内置技能、插件、工具命名空间收纳与能力蒸馏 SOP」盘点，不能只核 provider 黑名单。
 
 5. **界面数据约定在新引擎上重新核一遍。** renderer 经原生 `@opencode/client` 直接读引擎(`packages/ui-mac/src/renderer/services/`
    的 engine-client / engine-events / engine-shapes / engine-approvals / engine-mcp-signin,ADR-056),没有翻译层。引擎每进一次:
@@ -143,8 +143,8 @@ V2 升级时遗漏不是“少加一个黑名单字符串”：
 实现不得把本表当 runtime 数据加载，不另建 Markdown 活动追踪台账。闭集必须覆盖：
 
 - `packages/core/src/plugin/internal.ts` 的 pre/post **展开后全部插件**，含 providers、websearch、optimize、外部 browser 的实际 ID，以及 hosted 过滤前 Console；
-- 内置注册的全部 `skill://*`（含内容正文与注册 description）；
-- 实际 core 工具集合的全部 namespace（无 namespace 以固定键 `<default>` 表示），以及插件注入的 SystemPart、说明与权限动作。
+- 内置注册的全部 `skill://*`（含内容正文与注册 description；注意区分用户已同意的远端 MCP `skill://mcp-*` 与本地内置 `skill://*`）；
+- 实际 core 工具集合的全部 namespace（无 namespace 以固定键 `<default>` 表示），以及插件注入的 SystemPart、说明、权限动作、内置 `Command.list()` 模板（如 `initialize.txt`、`schedule.txt`）、内置 `Agent` 提示文本与 MCP OAuth `clientInfo` 元数据。
 
 每项存 `capability:{kind,id,surfaceDigest}` 与如下恰一种 disposition；禁止 wildcard、前缀默认值或未分类 fallback：
 
@@ -156,7 +156,7 @@ type UpstreamDisposition =
   | { kind: "retire-upstream-only"; reason: string }
 ```
 
-`surfaceDigest` 是规范化模型可见静态材料的 SHA-256，包含 skill body、工具 schema/说明和对应 SystemPart/权限键；
+`surfaceDigest` 是规范化模型可见静态材料的 SHA-256，包含 skill body、工具 schema/说明、对应 SystemPart/权限键、内置命令模板、内置助手提示与 OAuth 客户端标识字符串；
 不含运行时用户值、模型名、时间或 token。新项、改名、同 ID 感知材料变化、重复 ID、消失而未登记替代去向，均应阻断。
 纯内部实现变动不强制改变 digest；运行态仍核对最终生产出的四层材料，不能只检查源码字面量。
 
@@ -170,12 +170,13 @@ type UpstreamDisposition =
 | --- | --- |
 | `opencode.skill`；`skill://opencode/SKILL.md` | absorb-to-codepuppy-skill → customize-codepuppy（各有独立记录）；子章节按设计矩阵分别收纳到 workspace/plugin-helper/agent-creator/diagnostics；raw plugin 停用 |
 | `skill://report/SKILL.md` | absorb-to-codepuppy-skill → codepuppy-diagnostics；版本、OS/shell、活跃包、闭枚举日志摘要、最小复现与用户确认后的反馈草稿，不读 secret store |
-| `opencode.tools`、`opencode.tools.mcp-resources`、`opencode.tool.artifact`、`opencode.tool.schedule`；namespace `opencode` | rehome-to-codepuppy-tool → codepuppy；会话改名/迁移、工作树创建/列举/移除、models、MCP 资源读列、本机 artifact/schedule 全保留原执行器/Schema/权限；SystemPart 同步改写 |
-| namespace `<default>` | core-engine-internal；既有 read/edit/shell 等能力保留，以 Code Puppy 说明和身份注册，不自动重命名未知工具 |
-| `opencode.tool.input.repair`、`opencode.mcp.codemode.defaults`、`opencode.vcs.git`、`opencode.vcs.hg`、`opencode.agent`、`opencode.plan`、`opencode.command`、`opencode.goal`、`opencode.warming` | core-engine-internal；保留会话/执行基础能力，产出不得回流 raw 配置指导 |
+| `opencode.tools`、`opencode.tools.mcp-resources`、`opencode.tool.artifact`、`opencode.tool.schedule`；namespace `opencode` | rehome-to-codepuppy-tool → codepuppy；在 `@codepuppy/ext` L0 `tool.transform` / `session.hook` / `command.transform` 中保留原执行器与 Schema 并重注册至 `codepuppy` 命名空间（零新增上游 L3 文件接管），SystemPart 与内置命令模板同步改写 |
+| namespace `<default>` | core-engine-internal；既有 read/edit/shell 等能力保留，以 Code Puppy 说明（如 `tool.transform` 改写 `websearch`/`webfetch` 描述）和身份注册，不自动重命名未知工具 |
+| `opencode.tool.input.repair`、`opencode.mcp.codemode.defaults`、`opencode.vcs.git`、`opencode.vcs.hg`、`opencode.agent`、`opencode.plan`、`opencode.command`、`opencode.goal`、`opencode.warming` | core-engine-internal；保留会话/执行基础能力，内置命令模板（`/initialize`、`/schedule`）与助手提示经 L0 `command.transform` / 钩子消除 raw `opencode` 配置指导 |
 | `opencode.tool.patch`、`opencode.tool.edit`、`opencode.tool.glob`、`opencode.tool.grep`、`opencode.tool.image-generate`、`opencode.tool.question`、`opencode.tool.read`、`opencode.tool.shell`、`opencode.tool.skill`、`opencode.tool.subagent`、`opencode.tool.todo`、`opencode.tool.webfetch`、`opencode.tool.websearch`、`opencode.tool.write` | core-engine-internal；既有工具集继续受产品治理、身份与感知检查；internal 不会开启原本禁用的实验能力 |
 | `opencode.prompt.openai`、`opencode.prompt.anthropic`、`opencode.prompt.kimi`、`opencode.prompt.arcee`、`opencode.prompt.meta`、`opencode.prompt.verbosity`、`opencode.prompt.identity` | core-engine-internal；逐一核对 prompt/SystemPart，不因 prompt 文件未列在工具清单中而漏查 |
-| `opencode.config.worktree`、`opencode.config.mcp`、`opencode.config.instruction`、`opencode.config.reference`、`opencode.config.agent`、`opencode.config.command`、`opencode.config.compaction`、`opencode.config.formatter`、`opencode.config.image`、`opencode.config.location-watcher`、`opencode.config.shell`、`opencode.config.snapshot`、`opencode.config.tool-output`、`opencode.config.compatibility`、`opencode.config.skill`、`opencode.config.provider`、`opencode.config.websearch`、`opencode.config.policy`、`opencode.provider.dynamic` | core-engine-internal；消费 Code Puppy 已隔离/显式投影配置，不能恢复上游自动来源/自动安装 |
+| `opencode.config.worktree`、`opencode.config.mcp`、`opencode.config.instruction`、`opencode.config.reference`、`opencode.config.agent`、`opencode.config.command`、`opencode.config.compaction`、`opencode.config.formatter`、`opencode.config.image`、`opencode.config.location-watcher`、`opencode.config.shell`、`opencode.config.snapshot`、`opencode.config.tool-output`、`opencode.config.skill`、`opencode.config.provider`、`opencode.config.websearch`、`opencode.config.policy`、`opencode.provider.dynamic` | core-engine-internal；消费 Code Puppy 已隔离/显式投影配置，不能恢复上游自动来源/自动安装 |
+| `opencode.config.compatibility` | retire-upstream-only；沿既有 `ADR-047` N3 与 `UPSTREAM_ONLY_PLUGINS` 停用上游 V1 兼容配置迁移器，Code Puppy 只运行 V2 四层配置模型 |
 | `opencode.websearch.exa`、`opencode.websearch.firecrawl`、`opencode.websearch.parallel`、`opencode.websearch.tavily`、`opencode.websearch.tinyfish` | core-engine-internal；保留已经裁定的本机搜索路径，与第一方云工具边界不变，注册不代表自动启用 |
 | `opencode.provider.amazon.bedrock`、`opencode.provider.azure`、`opencode.provider.cerebras`、`opencode.provider.chatgpt`、`opencode.provider.cloudflare.ai.gateway`、`opencode.provider.cloudflare.workers.ai`、`opencode.provider.databricks`、`opencode.provider.digitalocean`、`opencode.provider.github.copilot`、`opencode.provider.gitlab`、`opencode.provider.google.vertex`、`opencode.provider.kilo`、`opencode.provider.llmgateway`、`opencode.provider.lmstudio`、`opencode.provider.modal`、`opencode.provider.neon`、`opencode.provider.nvidia`、`opencode.provider.ollama`、`opencode.provider.snowflake.cortex`、`opencode.provider.openai`、`opencode.provider.openai-context-caps`、`opencode.provider.openrouter`、`opencode.provider.poe`、`opencode.provider.prompt-cache-key`、`opencode.provider.sap.ai.core`、`opencode.provider.vllm`、`opencode.provider.xai`、`opencode.provider.zenmux`、`opencode.provider.claude-agent` | retire-upstream-only；沿已有 UPSTREAM_ONLY_PLUGINS，模型/BYOK/凭据配置由 Code Puppy 已有权威提供；不是删除用户可用模型 |
 | `opencode.provider.opencode`、`opencode.models.dev`、`opencode.wellknown`、`opencode.browser` | retire-upstream-only；沿既有 Console/发现/浏览器裁决，不恢复上游品牌账户/自动发现；具体权威去向按 ADR-048 登记册复核 |
@@ -202,7 +203,7 @@ type UpstreamDisposition =
 3. **更新种子钉版与闭集记录，再过四层门。** Tier 2 正文/agent 权限先在 codepuppy-plugins 合入，alpha-code 再钉相同能力版本；
    更新 UPSTREAM_PERCEPTION_DISPOSITIONS 的每项 disposition/digest，从真实实例化工具集合校验 Tier 0 身份、Tier 1 工具说明/schema、
    Tier 2 实际种子技能/agent 权限、Tier 3 拒绝与诊断。扩展既有
-   `packages/ui-mac/src/main/websearch-prompt-tool-parity.test.ts` 家族完成零 opencode 品牌感知泄漏与引用可解析检查，
+   `packages/ui-mac/src/main/websearch-prompt-tool-parity.test.ts` 家族（将 `registeredTools()` 扩为合并 hosted core 重归口工具 `tools.codepuppy.*` 与 `CodePuppyExt` 工具，并移除遗留 `/customize-opencode` 退役占位）完成零 opencode 品牌感知泄漏与引用可解析检查，
    不另造平行感知账本。模型/界面输出与工具表中 raw OpenCode/Report、tools.opencode、隐式上游配置指导均不得存在；
    用户源码、用户输入、第三方原文及内部模块 ID 不做品牌全文替换。
 

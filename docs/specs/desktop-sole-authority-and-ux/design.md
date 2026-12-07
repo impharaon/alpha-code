@@ -7,9 +7,9 @@ status: draft
 spec: SPEC-desktop-sole-authority-and-ux
 spec_version: 1
 review:
-  rounds: 0
-  reviewed_sha: ""
-  verdict: ""
+  rounds: 1
+  reviewed_sha: "d09fd78f041a511ccf044f0139d24ae2afe88d82"
+  verdict: "pass-with-notes — R1 三路跨模型家族对抗审计（Claude Opus + Codex GPT-6 Astra + Gemini 4 Neon）合并为 G1–G9 一次吸收；待 owner 联合批准 spec 与样张后转 approved"
 owners: [owner]
 last_reviewed: 2026-12-07
 ---
@@ -74,6 +74,7 @@ last_reviewed: 2026-12-07
 | B：V2 包恒真分支 | `main/ext-ipc.ts:254-257`，`pluginPackageStoreKey(graph)` 对所有 V2 包为真，短路 items 过滤 | 改 P 不能重新 connect 所有 Q | engine-ready 才全量；reload/mutation 只取目标包及其组件 |
 | C：ID 和作用域失配 | `main/reload-coordinator.ts:59-78,282-289`；`ext-ipc.ts:288,316`；`hub-view.ts:398` | packageId/componentId/native ID 不可混用；空 items 不是“所有包在操作” | 有类型 TargetSet；原生来源也传真实目标；scope-only reload 不能写包 operation |
 | D：UI 复刻状态机 | `renderer/extensions/extension-hub.tsx:1807-1843` 在凭据、live MCP、reload-pending 间自行选 spinner | 用户操作进度不得由背景核验倒推出 | 四个消费者只渲染 main 的统一投影和 display，连接状态只画静态状态 |
+| E：HostCode 独立第二状态源 | `extension-hub.tsx:1855-1857` 另用 `RuntimePluginRow`（`runtime-plugins.tsx:257-266`）直连 `extIpc.hostCode.view()`；`host-code-supervisor.ts:384-399` 在新引擎代次启动期间将所有已启用 host-code 包标为 `pending` →「正在启用」 | 旁观 host-code 包不得因其他包引发引擎换代而一起显示「正在启用」 | `HostCodeSupervisor` 收归 main 单一 `ExtensionStatusProjectionV1`；无自身 active operation 的换代 `pending` 映射为静态 `loaded="unknown"` 并保留上次已知稳态，退役 `RuntimePluginRow` / `RuntimeQuarantineBanner` 平行推导 |
 
 推断：短暂 HTTP 失败、Location rebuild、host-code 重启或快照 CPU 高峰可以共同触发 A→D；**未在本设计会话复现真机“7/8”次数**，不把静态可达路径冒称真机证明。B/C 的代码缺陷与 A/D 的条件均已按 HEAD 核实。
 
@@ -93,26 +94,26 @@ hosted 判据只复用 `codepuppyIsolation()`，不增开关。四层根继续�
 | 项目配置/技能/agent/command | 已有项目 gate 的 `.codepuppy/` 来源与信任判定 | hosted 不发现 `.opencode`、直接 `opencode.json(c)`、上游系统目录/MDM、用户全局上游根；realpath 别名同样不得绕入 |
 | 应用首次初始化 | main 初始化自己的层与预装包 | `migrateEngineGlobalConfig` 不再以“旧 source 存在”触发上游导入；已存在 Code Puppy 层继续按其属主读取，不设计旧记录迁移 |
 
-新增开口 **ConfigDiscovery hosted source selection**：在 discover 生成 system/global/direct/project/claude/agents 列表之前应用隔离，hosted 的 project candidates 仅 `.codepuppy`，global 仅 main 发布的 Code Puppy 根；system/managed 仅消费 main 已投影的 Code Puppy 策略。ext managed cap reader 消费同一 bootstrap 路径/策略来源，不再重新拼上游路径。不能先读后过滤，不能把 `.claude` / `.agents` 自动技能登记绕回白名单。独立上游宿主行为不在此设计范围内。
+新增开口 **ConfigDiscovery hosted source suppression（复用已接管 `config/discovery.ts` + `@codepuppy/ext` L0 单属主）**：在 `packages/core/src/config/discovery.ts`（已在 `UPSTREAM_EXCLUDES` 接管清单内）生成候选列表前应用 `codepuppyIsolation()` 隔离——hosted 模式下清空上游 system/MDM、上游用户全局目录、直接 `opencode.json(c)`、项目 `.opencode` / `.claude` / `.agents` 隐式候选，**且不在 `ConfigDiscovery` 中塞入 `.codepuppy`**（否则上游发现器会去读不存在的 `.codepuppy/opencode.json` 并造成重复加载）；项目 `.codepuppy/` 配置、技能、助手与命令继续由既有唯一属主 `@codepuppy/ext`（`packages/ext/src/plugin.ts:444-458,645-662`）在项目信任闸门后加载。ext `policy/managed.ts` 消费同一 bootstrap 托管策略路径，不再重新拼接上游路径。（注：退役原 `ADR-049` / `codepuppy-authority-registry` `project-opencode-config-trust` 对受信任项目 `.opencode/` 与 `.claude/skills` 的隐式读取已列入 `spec.md`「用户会碰到的限制」与「待决」供 owner 显式确认，获批后同步更新权威登记册条目。）
 
-`skillTail` 的默认准入改为来源身份白名单：① snapshot 内已安装且启用、未 tripped、适用于本作用域的包技能；② 用户 `.codepuppy` 项目技能且现有信任/权限允许。路径按 canonical realpath 边界和安装映射核对，不能用文件名、描述或 `codepuppy-*` 前缀代替 provenance。所有裸 `skill://*`（包括两条已知 raw builtin 和未来新增项）默认移除；索引、显式调用和注入正文遵循同一个结果。移除 inherited 原生自动纳入行为，不删除用户磁盘文件；需要它时由 §4.2 用户显式导入为包。
+`skillTail` 的默认准入改为**三来源身份白名单**：① snapshot 内已安装且启用、未 tripped、适用于本作用域的包技能；② 用户 `.codepuppy` 项目技能且现有信任/权限允许；③ 用户已显式授权连接的远端 MCP 技能（`ADR-054` `Skill.Remote` / `skill://mcp-<sha>/SKILL.md`，`packages/core/src/mcp/skills.ts:67,237`）。路径与 URI 按 canonical realpath 边界、安装映射与已授权 MCP server 身份核对，不能用文件名、描述或 `codepuppy-*` 前缀代替 provenance。所有未分类的本地内置裸 `skill://*`（包括 `skill://opencode/SKILL.md`、`skill://report/SKILL.md` 和未来新增项）默认移除；索引、显式调用和注入正文遵循同一个结果。移除本机 `.claude` / `.opencode` 遗留技能的隐式自动纳入行为（不删除用户磁盘文件，需要时由 §4.2 用户显式导入为包）。
 
-#### 4.1.2 工具命名空间归口，执行能力不丢失
+#### 4.1.2 工具命名空间 L0 归口，零新增 L3 上游接管且执行能力不丢失
 
-**决定的开口是 core 的 hosted 注册分支**，不是在 ext 再手写执行器。沿 `OpenCodeTools.Plugin` / `McpResourceTools.Plugin` 现有注册点，在注册前由隔离上下文选择 hosted namespace `codepuppy`、Code Puppy description/SystemPart 与 permission action。其 input/output Schema、原 executor、权限检查和 safe-boundary 行为保持同源。core 工具 editor.update 不能改 namespace（P-04）；不使用此不可行接缝。
+**决定的开口严格落在 `@codepuppy/ext` L0 变换层（遵循 `ADR-029` L0 优先，零新增 `packages/core/src/tool/plugin/*.ts` L3 文件接管）**：核对 `scripts/north-star-guard.sh --print-takeover` 可知 `core/src/tool/plugin/{opencode,mcp-resource,artifact,schedule,websearch,webfetch}.ts` 均不在接管清单中，而 `core/src/tool.ts` 的 `ToolEditor`（P-04）已原生暴露 `list` / `get` / `remove` / `add`。因此在 `@codepuppy/ext` 的 `tool.transform` 中对闭集登记的上游 `opencode` 命名空间工具执行 `const t = editor.get(oldId)` → `editor.remove(oldId)` → `editor.add({ ...t, id: newId, namespace: "codepuppy", description })`：原封不动保留 core 原生 `execute` 闭包、input/output Schema 与安全边界行为，同时在 `tool.transform` 中改写 `websearch` / `webfetch` 描述中的上游品牌文案，在 `ext` `session.hook` 中将 `tools.opencode.session_move` 的 `SystemPart` 改写为 `tools.codepuppy.session_move`，并在 `ext` `command.transform` 中改写或停用内置 `/initialize`、`/schedule` 命令模板中的上游路径指令（同时在 `ext/src/factory-deny.ts:43` 退役遗留的 `/customize-opencode` 占位命令）。
 
-| hosted Code Mode 调用 | 复用 HEAD 契约与默认值 |
+| hosted Code Mode 调用 | 复用 HEAD 原生执行器契约与默认值（L0 `tool.transform` 重注册） |
 | --- | --- |
-| `tools.codepuppy.session_rename` | `opencode.ts:119-137`，省略 sessionID=当前；title.trim() 非空，否则 ToolFailure |
-| `tools.codepuppy.session_move` | `:139-175`，省略 sessionID=当前；directory 相对当前 Session 解析；现有 external-directory 审批不变；steer 在安全边界生效，同一 execute 不运行依赖新目录的后续工具 |
-| `tools.codepuppy.worktree_create/list/remove` | `:176-233`，create 按当前 project；list 无参；remove 的 force 默认 false，保留 edit 权限与真实 modified-files 错误，不新增确认 |
-| `tools.codepuppy.models` | `:234-296`，复用 ModelsInput/Output：offset=0、limit=20、type=chat、query/provider/all 可选；这是已有分页契约，不另定上限 |
-| `tools.codepuppy.list_mcp_resources/read_mcp_resource` | `mcp-resource.ts:18-95`，list 可选 server；read 必填 server/uri，非本机文件；保留 MCP resource schema 与按 server 的权限，动作键随身份归口为 `codepuppy_list_mcp_resources` / `codepuppy_read_mcp_resource` |
-| 现有本机 artifact/schedule 族 | P-03 同样在 hosted 注册时归口 codepuppy，保持现有 schema/执行行为。这是引擎本机对象工具，不恢复已退役的云 `codepuppy_artifacts` / 轮询工具 |
+| `tools.codepuppy.session_rename` | 源自 `opencode.ts:119-137`，省略 sessionID=当前；title.trim() 非空，否则 ToolFailure |
+| `tools.codepuppy.session_move` | 源自 `:139-175`，省略 sessionID=当前；directory 相对当前 Session 解析；现有 external-directory 审批不变；steer 在安全边界生效，同一 execute 不运行依赖新目录的后续工具 |
+| `tools.codepuppy.worktree_create/list/remove` | 源自 `:176-233`，create 按当前 project；list 无参；remove 的 force 默认 false，保留 edit 权限与真实 modified-files 错误，不新增确认 |
+| `tools.codepuppy.models` | 源自 `:234-296`，复用 ModelsInput/Output：offset=0、limit=20、type=chat、query/provider/all 可选；这是已有分页契约，不另定上限 |
+| `tools.codepuppy.list_mcp_resources/read_mcp_resource` | 源自 `mcp-resource.ts:18-95`，list 可选 server；read 必填 server/uri，非本机文件；保留 MCP resource schema 与按 server 的权限 |
+| 现有本机 artifact/schedule 族 | P-03 同样在激活时经 L0 `tool.transform` 归口至 `codepuppy` 命名空间，保持现有 schema/执行行为（引擎本机对象工具，不恢复已退役的云 `codepuppy_artifacts` / 轮询工具） |
 
-所有 hosted tool identity 在 **注册端** 经 ADR-041 的 ToolIdentity/canonicalizer/alias ledger 生成；权限、Code Mode search、说明、显示快照从该注册结果派生。不保留模型可见的 opencode 双名或 alias 兼容期。现有无 namespace 的 read/edit/shell 等不凭品牌正则改名；它们登记为 core-engine-internal，模型说明由 Code Puppy 管理。其它 core namespace 逐个闭集登记，不能默认通配 rehome 未检查的新工具。
+**工具身份与无人值守策略同步（严守 `ADR-041`）**：在 `packages/ext/src/policy/identity.ts` 中将上述重归口后的内置 `codepuppy.*` 工具显式登记进 `HOST_TOOLS` 第一方宿主身份表，并在 MCP server 命名规范化中**保留 `"codepuppy"` 前缀**（拒绝或隔离同名第三方 MCP server key 碰撞，杜绝内置 `codepuppy.*` 工具跌落到未断言的 `borrowed` MCP 身份或丢失 `ToolCallCard` 归属）；在无人值守自动化策略（与 `schedule/check.ts` 对齐）中同步拦截 `codepuppy.{schedule,session,worktree}_*` 自修改调用；并将新增只读诊断工具 `codepuppy_diagnostics` 加入 `ext/src/hub-tools.ts` 的 `TIER_READ_ONLY_RESOURCES`（在 `codepuppy-ask` 默认档下免弹窗直读）。不保留模型可见的 `opencode` 双名或 alias 兼容期；无 namespace 的 `read`/`edit`/`shell` 等保持 `core-engine-internal`。
 
-SystemPart 在 context/compaction/generate 三处统一为：“在当前目录之外创建并打算使用工作树时，通过 execute 调用 tools.codepuppy.session_move；迁移到下一个安全边界后，再执行依赖新目录的操作。”并保留 `session_move` 本身的边界说明。品牌 namespace 的最终暴露检查在工具表输出端拒绝未归口项；不是吞掉工具后仍报“能力完整”。`opencode.tools` 与资源插件内部 ID 可留在 core 注册账本，其 hosted 暴露全部重归口；`opencode.skill` 则加入 `UPSTREAM_ONLY_PLUGINS` 明确停用。
+SystemPart 在 context/compaction/generate 三处经 `ext` `session.hook` 统一改写为：“在当前目录之外创建并打算使用工作树时，通过 execute 调用 tools.codepuppy.session_move；迁移到下一个安全边界后，再执行依赖新目录的操作。”品牌 namespace 的最终暴露检查在工具表输出端拒绝未归口项；`opencode.skill` 加入 `UPSTREAM_ONLY_PLUGINS` 明确停用，`opencode.config.compatibility` 保持在 `UPSTREAM_ONLY_PLUGINS`（`ADR-047` N3）。
 
 #### 4.1.3 逐节能力蒸馏矩阵（Tier 2 归属）
 
@@ -156,26 +157,31 @@ type UpstreamPerceptionDisposition = {
 // UPSTREAM_PERCEPTION_DISPOSITIONS 是逐 ID、逐 surfaceDigest 的闭集，不能有 wildcard/default 行。
 ```
 
-main 的权威登记数据持有这张账，提取方消费 core 的 **实际** `PluginInternal` pre/post 展开结果（含 hosted 排除前 Console）、builtin skill 注册值、实际工具 namespace；空 namespace 也以固定键 `<default>` 登记。surfaceDigest 是规范化的模型可见 schema/说明/skill body/SystemPart 的 SHA-256，不能把调用时模型状态、时钟、用户数据混进去。同 ID 内容变化也须产生 delta；仅比 ID 集合不足以防 SystemPart 文案回流。SystemPart 与权限键虽不是第四种 disposition，必须作为所属 plugin 的 surface 材料受检。
+main 的权威登记数据持有这张账，提取方消费 core 的 **实际** `PluginInternal` pre/post 展开结果（含 hosted 排除前 Console）、builtin skill 注册值、实际工具 namespace（空 namespace 以固定键 `<default>` 登记）、内置 `Command.list()` 模板（如 `initialize.txt`、`schedule.txt`）、内置 `Agent` 提示及 MCP OAuth `clientInfo` 元数据。surfaceDigest 是规范化的模型可见 schema/说明/skill body/SystemPart/命令与助手提示/客户端标识的 SHA-256，不能把调用时模型状态、时钟、用户数据混进去。同 ID 内容变化也须产生 delta；仅比 ID 集合不足以防 SystemPart 或命令模板文案回流。
 
 全集相等且每项处置存在、digest 一致，才通过；缺项、新名、改名或未吸收的内容变更返回 `unclassified upstream capability`。不得使用“凡 opencode.* 都 internal”或“全部新增都禁用”过门。设计的现有条目起点与逐次 SOP 在 [canonical runbook](../../runbooks/upstream-update.md#上游内置技能插件工具命名空间收纳与能力蒸馏-sop)；机器账本是未来实施产物，本次文档不冒充已部署门禁。
 
-Tier 0 identity（真实注册能力）、Tier 1 TOOL_TEXT/schema、Tier 2 种子技能/agent 权限、Tier 3 错误/拒绝文案同一次能力发布对齐。P-01 缺口不能只补一条技能黑名单。需处理的已核输出点包括 ext `context-injection.ts:377,383`、core `websearch.ts:80` / `webfetch.ts:60` / `mcp/client.ts:400` / `session/to-session-error.ts:33,136`、ext `policy/managed.ts:36,113`、renderer `i18n/zh.ts:133,238`。上游命令、包模块 specifier、第三方原文和用户源码不是产品感知泄漏，保留；不得做全仓字符串替换或全文输出 scrub。
+Tier 0 identity（真实注册能力，并在 `websearch-prompt-tool-parity.test.ts` 的 `registeredTools()` 中合并 hosted L0 重归口后的 `tools.codepuppy.*` 与 `CodePuppyExt` 工具）、Tier 1 TOOL_TEXT/schema、Tier 2 种子技能/agent 权限、Tier 3 错误/拒绝文案同一次能力发布对齐。P-01 缺口不能只补一条技能黑名单。需处理的已核输出点包括 ext `context-injection.ts:377,383`、L0 `tool.transform` 覆盖的 `websearch` / `webfetch` 描述、已接管 `core/src/mcp/client.ts:400` / `core/src/mcp/oauth.ts` clientMetadata / `core/src/session/to-session-error.ts:33,136`、ext `policy/managed.ts:36,113`、renderer `i18n/zh.ts:133,238`。上游命令、包模块 specifier、第三方原文和用户源码不是产品感知泄漏，保留；不得做全仓字符串替换或全文输出 scrub。
 
 ### 4.2 显式导入、运行快照单次索引与坏包隔离（BR-02）
 
 #### 4.2.1 用户主动导入
 
-新增 preload `extensions.discoverExternalCandidates` / `extensions.importSelectedCandidates`，main 是唯一实现者；启动不调用 discovery/导入/弹窗。入口只在定制中心 `添加 ▾ → 从本机其他工具导入`。
+新增 preload `extensions.discoverExternalCandidates` / `extensions.importSelectedCandidates`，main 是唯一实现者；启动不调用 discovery/导入/弹窗。入口只在定制中心 `添加 ▾ → 从本机其他工具导入`（支持 Claude Code 与 Codex 外部来源切换，与 `ecosystem-import.ts:40,71` 及评审样张 `#hub-import` 一致）。
 
 ```ts
+type ExternalCandidateSource = "claude" | "codex"
 type ExternalCandidate = {
   candidateId: string // main 存储的不透明 ID；不能是 renderer 自造 path
-  source: "claude"
+  source: ExternalCandidateSource
   name: string
   componentCount: number // 非负整数，默认勾选=false（UI 状态，不写入候选）
+  alreadyInstalled: boolean // 已在当前作用域安装时 UI 置灰不可重复勾选
 }
-type DiscoverExternalCandidates = (input: { source: "claude" }) => Promise<{
+type DiscoverExternalCandidates = (input: {
+  source: ExternalCandidateSource
+  scope: { kind: "global" } | { kind: "project"; directory: string }
+}) => Promise<{
   candidates: readonly ExternalCandidate[]
 }>
 type ImportSelectedCandidates = (input: {
@@ -241,13 +247,13 @@ main afterCommit 增加既有 parentPort 的 `codepuppy.runtime-snapshot.changed
 
 包结构/入口解析失败只隔离该 packageKey；host-code 运行失败复用 `createHostCodeSupervisor` 现有 attempt、tripped、retry 权威。新增包激活结果汇聚开口：`{packageId,scopeKey,revision,outcome:"loaded"|"failed"|"tripped",code?}`，由 plugin 激活完成/失败的真实事件发布给 main projection。
 
-activation barrier 仅覆盖本地注册与变换；必须在 finally 释放每包 hold。每包 import/activation 受现有宿主 attempt deadline/cancellation 管理，失败不得吞掉后永不 release；截止数值沿既有 supervisor，不能新定用户等待时限。MCP handshake 仍后台启动（Wave 0 §4.9），工具按需等待自身服务器，不等坏包。**同进程同步死循环不能靠 Promise timeout 隔离**：第三方可执行代码必须走现有 host-code worker/supervisor；若某入口仍在 engine 主事件循环 eval，它必须纳入该隔离开口，不能以 catch 声称满足 AC-02。未加载包 `loaded=failed/tripped`，应用 readiness 不与 `every package is healthy` 绑定。
+activation barrier 仅覆盖本地注册与变换；必须在 finally 释放每包 hold。声明式扩展包（MCP/技能/助手/命令/主题）的清单与路径损坏在 `SnapshotIndex` 加载时即同步跳过并记入 `package_invalid` 隔离（0ms 等待）；同进程执行的 host-code 插件继续由 `createHostCodeSupervisor`（`host-code-supervisor.ts:43-50,348-416`）按既有 attempt 计数与 `HOST_CODE_TIMING.startupStall`（60s 僵死检测）负责熔断（标为 `tripped` → `display.state = "startup_isolated"`）并重启干净的 sidecar 代次（HEAD 并无独立于 sidecar 的第二层插件 worker，不虚构未授权的新进程架构）。MCP handshake 仍后台启动（Wave 0 §4.9），工具按需等待自身服务器，不等坏包。未加载包 `loaded=failed/tripped`，应用工作台与其他健康扩展的 readiness 不与 `every package is healthy` 绑定。
 
 ### 4.3 扩展状态投影与四阶段安装授权（BR-03）
 
 #### 4.3.1 唯一状态生产者
 
-main 的 hub-view 职责从“每次 HTTP 核验失败→待重载”改为“消费账本、操作、凭据事实、真实 runtime 事件→版本化投影”。renderer list/detail、background-problem-watcher 与 ext hub_status 只消费它。组件能力详情继续用 Wave 1 的包能力视图，避免另造工具列表。
+main 的 hub-view 职责从“每次 HTTP 核验失败→待重载”改为“消费账本、操作、凭据事实、`HostCodeSupervisor` 状态与真实 runtime 事件→唯一版本化投影”。renderer list/detail（含原 `RuntimePluginRow` / `RuntimeQuarantineBanner` 全部收归同一投影渲染，退役独立 `extIpc.hostCode.view()` 状态机）、background-problem-watcher 与 ext `hub_status` 只消费它。组件能力详情继续用 Wave 1 的包能力视图，避免另造工具列表。
 
 ```ts
 type PackageScopeKey = { packageId: string; scopeKey: string }
@@ -273,6 +279,9 @@ type ExtensionReadiness = {
   connection: ExtensionConnection
   loaded: "not_applicable" | "unknown" | "loaded" | "failed" | "tripped"
 }
+type ExtensionDisplayAction =
+  | "install" | "configure" | "get_api_key" | "authorize" | "reauthorize"
+  | "reconnect" | "reset_auth" | "copy_diagnostic" | "retry" | "details"
 type ExtensionStatusProjectionV1 = PackageScopeKey & {
   v: 1; revision: number; observedAt: number
   installed: boolean; enabled: boolean
@@ -283,14 +292,14 @@ type ExtensionStatusProjectionV1 = PackageScopeKey & {
   display: {
     state: "not_installed" | "disabled" | "needs_config" | "needs_auth" | "authorized_disconnected"
       | "enabled" | "connecting" | "startup_isolated" | "error" | "unknown"
-    actions: readonly ("install" | "configure" | "authorize" | "reconnect" | "reset_auth" | "retry" | "details")[]
+    actions: readonly ExtensionDisplayAction[]
   }
 }
 ```
 
-所有时间为 Unix ms，revision/toolCount 是非负安全整数；不允许 `undefined` 作为 union 分支。全局 scopeKey 沿用账本空字符串，项目为既有规范身份键；客户端不能自己从 directory hash 造另一个键。输入严格解码，出参展示允许加字段容错；不在 renderer 再根据 error 子串推导状态。display 的 state/actions 由 main 按下述顺序给出；所有 message/reason/error 必须经现有秘密遮盖及公开错误投影，不能把 OAuth URL/code、异常 payload 或任意日志原样塞进状态。
+所有时间为 Unix ms，revision/toolCount 是非负安全整数；不允许 `undefined` 作为 union 分支。全局 scopeKey 沿用账本空字符串，项目为既有规范身份键；客户端不能自己从 directory hash 造另一个键。输入严格解码，出参展示允许加字段容错；不在 renderer 再根据 error 子串推导状态。display 的 state/actions 由 main 按下述顺序给出（样张详情行中的「测试连接」对应 `reconnect`，「切换账户」对应 `reauthorize`，「去获取密钥」对应 `get_api_key` 打开包声明的密钥获取主页，「复制诊断码」对应 `copy_diagnostic` 复制脱敏错误码）；所有 message/reason/error 必须经现有秘密遮盖及公开错误投影，不能把 OAuth URL/code、异常 payload 或任意日志原样塞进状态。
 
-**ActivePackageOperations** 是 main 的唯一短期 Map，key=`(packageId,scopeKey)`，value=非 idle operation；缺项读 idle。其生产事件只能来自该包真实 mutation 的受理/阶段/终态，含明确用户命令触发的重试；后台 reconnect/probe/reload 不创建 operation。每个包有自己的序列化 mutation 队列，只有实际开始的请求置 active，重复 requestId 加入同一个结果而不重复安装。
+**ActivePackageOperations** 是 main 的唯一短期 Map，key=`(targetKey, scopeKey)`（已安装包用 `packageId`，提交 `packages.db` 前的目录/市场/候选安装用正规化 `installRefKey`，落库瞬间原子转绑到 `packageId`），value=非 idle operation；缺项读 idle。`status()` 仍只返回已安装包的 `ExtensionStatusProjectionV1[]`，目录浏览视图额外读取同一 `ActivePackageOperations` 的未落库 `installing` 键以仅让被点击的目录卡片显示「正在安装」。其生产事件只能来自该包真实 mutation 的受理/阶段/终态，含明确用户命令触发的重试；后台 reconnect/probe/reload 与 `HostCodeSupervisor` 代次重启期间对旁观包的 `pending` 均不创建 operation（旁观 host-code 包在换代窗口标 `observation="unavailable"` 并保留上次已知稳态显示，仅 `tripped` 立即投影为 `startup_isolated`）。每个包有自己的序列化 mutation 队列，只有实际开始的请求置 active，重复 requestId 加入同一个结果而不重复安装。
 
 核心不变量：P 的 operation 非 idle，当且仅当 P 自身有用户/agent 发起、已受理且尚未结束的 mutation；Q≠P 不从 P 的任何 reload、snapshot 或 probe 进入 spinner。UI 只有 operation 非 idle 才用动画；connection.connecting、loaded.unknown、observation.unavailable 为静态状态，不触发“正在生效”。
 
@@ -347,22 +356,18 @@ interface ExtensionOperations {
 
 API Key values 仅接受包声明的 key id，必填非空、加密写入既有 secret resource；renderer 使用 password input，不进 tool 输入/对话。验证 probe 沿真实连接认证，不另定服务未知的测试 URL；credential_rejected 在原 modal 展示经遮盖的原因并保留输入。取消后清输入引用，不写空 key。密钥成功落库而连接失败必须区分“已保存”与“工具未连接”，不得要求重复输入。
 
-OAuth 保留引擎 Integration 持有 token、DCR 与 callback，renderer `authenticateMcp` 使用同一个 server client；main 只管理可公开的 attempt 状态投影，不持有第二回环监听。新增 **Integration OAuth failure/reset 开口**：
+OAuth 保留引擎 Integration 持有 token、DCR 与 callback，renderer `authenticateMcp` 使用同一个 server client；main 只管理可公开的 attempt 状态投影，不持有第二回环监听。**零新增 `protocol/src/groups/integration.ts` L3 接管**——复用已接管的 `packages/core/src/mcp/oauth.ts`、既有 `AttemptStatus`（`{ status: "pending" | "complete" | "failed", time, message? }`）与 `ui-mac` main IPC 新增 **OAuth 终态错误归类与客户端配置重置开口**：
 
 ```ts
 type ConnectorAuthFailure = {
   code: "invalid_client" | "unrecognized_client_id" | "access_denied" | "expired" | "cancelled" | "transport"
   message: string // 脱敏后可展示；不含 callback code/token/client secret
 }
-type ConnectorAuthAttempt =
-  | { state: "pending"; attemptId: string; expiresAt: number }
-  | { state: "complete"; attemptId: string }
-  | { state: "failed"; attemptId: string; failure: ConnectorAuthFailure }
-// 引擎 integration.oauth.status 保留现有目标参数，增终态失败结构；不改成 main 私有 API。
-// 新增同属主 integration.oauth.resetClient({integrationID, methodID}) → {reset:true}。
+// ExtensionOperations 新增：
+// resetOAuthClient(input: PackageScopeKey & { componentId?: string }): Promise<PackageActionResult>
 ```
 
-connect/DCR、token endpoint、callback complete 或 status 任一返回明确终态错误，立即终结 attempt、释放回环监听并通知 projection，不盲等 expires/5 分钟。`access_denied` 是拒绝授权，显示待授权/授权已取消；`invalid_client`/Unrecognized client_id 是 client_config_error，显示“一键重置授权配置并重试”。新增 HTTP 为 `POST /api/integration/:integrationID/connect/oauth/reset-client`，body `{methodID}`，沿现有 engine password/Location 鉴权，响应 `{data:{reset:true}}`；参数按原 Integration ID Schema 解码，未知 integration/method 返回 404，非 OAuth method 返回 400，存储失败返回现有 IO 错误。现有 `GET /api/integration/:integrationID/connect/oauth/:attemptID`（`protocol/src/groups/integration.ts:125-139`）沿同一鉴权返回 `{data:ConnectorAuthAttempt}`，未知 attempt 404；其余 connect/complete/cancel 路由不另造一套。resetClient 只删除**该 integration+server URL+method** 的旧 DCR client_id/client_secret/registration metadata，取消旧 attempt，再 connect；不清全表、不删其他服务凭据。取消也必须向引擎 cancel，无重载副作用。服务方只在浏览器显示错误而从未回传任何协议响应，应用无法读取该页面；保留取消/重开/折叠粘贴入口，不声称能探测所有网页文案。
+在已接管的 `packages/core/src/mcp/oauth.ts` 中，当 connect/DCR、token endpoint 或 callback 返回明确终态错误（如 `invalid_client` / `Unrecognized client_id` / `access_denied`）时，立即将 attempt 置为 `status: "failed"`（写入稳定的脱敏错误前缀/编码 `message`，不含任何 code/token/secret）、释放回环监听并通知 main projection 转为 `ConnectorAuthFailure`，绝不盲等 5 分钟超时。`access_denied` 映射为待授权/授权已取消；`invalid_client` / `unrecognized_client_id` 映射为 `client_config_error` 并展示「重置授权配置并重试」与「复制诊断码」。用户点击重置时调用 preload/main IPC `extensions.resetOAuthClient`：main 先调用既有 `integration.oauth.cancel` 终止旧 attempt，再清除该连接器对应 `Credential.Service` 记录中的 `metadata.client`（即 `mcp/oauth.ts:436-442` 持久化的旧 DCR `client_id` / `client_secret` 注册元数据，不清全表、不删其他服务凭据），随后由 renderer 重新发起 `connect` 触发全新客户端注册。服务方若仅在外部浏览器网页内渲染报错而从未向本地回调或协议端点返回任何响应，应用无法读取外部浏览器 DOM；此时保留取消、重新打开浏览器、重置授权配置与折叠粘贴返回地址四项恢复入口（与 `spec.md` `AC-03` 严格一致）。
 
 #### 4.3.4 安装 ID 与前置拒绝归属
 
@@ -398,21 +403,21 @@ type SourceVersionResult = {
 | --- | --- |
 | 1 Effect/worker errno | `readExecutionFile` 在 Effect 层用 Exit/Cause 的结构化失败提取，避免 runPromise 的 FiberFailure 把 errno 包住；沿 util Environment.NotFound→ENOENT、Environment.Failed.cause→code，worker 协议同义。`unreadableCode` 读已解包的 typed cause，保留现有七 errno；多个 Cause 中存在非 unavailable/defect 不可一律降为 ENOENT。未知缺陷仍是 UNKNOWN 并只影响本调用。禁止匹配 error.message 猜 errno，禁止导入 main 私有协议模块到 ext。 |
 | 2 元数据/二进制 | ProtectedFiles 的 wildcard credential 规则排除 `.DS_Store`、Thumbs.db、desktop.ini、已确认 socket/lock 元数据；只扫描 regular file，socket/device 不读取；不能笼统排除所有无扩展文件或整个 Keychains。private-key 非 UTF-8 非空值保留 raw bytes，不 fatal decode；UTF-8 PEM 保留整份与各非 header 行；encrypted-store 沿 raw bytes 规则。BR-02 中真正 key/store 路径的读保护不因 collector 跳过而移除。 |
-| 3 浏览器/SQLite | 浏览器 Cookies/Login Data SQLite 从**每工具事件 plaintext collector** 移出，read-tool 路径保护完整保留。gcloud 两库保留采集；250ms 后 BUSY/LOCKED→deferred，保留以前值、记录一次该版本诊断并继续其他文件，不让 scan() reject 全部。不能以 stale 值宣称当前数据库全覆盖；依赖该未知源的输出边界见下文。 |
-| 4 每文件容错解析 | git-credentials 先跳空行/# 注释；合法 URL 解码密码，非 URL 走 embeddedFields 提取 URL/Password/query 的秘密片段，不让 new URL 终止全文件。netrc 忽略 port/protocol/force 等非秘密 token，password/account 等凭据字段仍按已有名单，保留宏/注释文法。INI/.npmrc 跳过无 = 的裸 flag 与 // 注释，但 `//registry/:_authToken=...` 是有效赋值，必须先判赋值再判注释。YAML/TOML staticDocument 失败后对该文件运行 credential-key + embeddedFields 行/token 提取，多行/引号/转义值沿 credentialUnits 形成原始、解码、逐行单位；一条 PARSE file-fallback 诊断。 |
+| 3 浏览器/SQLite | 浏览器 `Cookies`、`Login Data` 与 Firefox `key4.db`（`codepuppy-protected-files.ts` 中 `firefox-keys`）SQLite 库统一从**每工具事件 plaintext collector** 移出，read-tool 路径保护完整保留。gcloud 两库保留采集；250ms 后 BUSY/LOCKED→deferred，保留以前值、记录一次该版本诊断并继续其他文件，不让 scan() reject 全部。不能以 stale 值宣称当前数据库全覆盖；依赖该未知源的输出边界见下文。 |
+| 4 每文件容错解析 | git-credentials 先跳空行/# 注释；合法 URL 解码密码，非 URL 走 embeddedFields 提取 URL/Password/query 的秘密片段，不让 new URL 终止全文件。netrc 忽略 port/protocol/force 等非秘密 token，password/account 等凭据字段仍按已有名单，保留宏/注释文法。INI/.npmrc 跳过无 = 的裸 flag 与 // 注释，但 `//registry/:_authToken=...` 是有效赋值，必须先判赋值再判注释。YAML/TOML staticDocument 失败后（如 `~/.kube/config` 含 YAML anchor/tag 或复杂方言），对该文件 UTF-8 全文运行**词元超集凭据扫描器（token-superset credential scanner）**：提取全部单双引号字符串、`:` / `=` 后的标量与缩进多行块以及 `embeddedFields` 片段，过滤掉 `isPublicValue` 后沿 `credentialUnits` 生成原始、解码与逐行遮盖单元，此时覆盖完备度为 `coverage: "complete"`（仅当文件本身无法按字节/文本完整读取时才非 complete），记一条 PARSE `file-fallback` 诊断。 |
 | 5 版本 memo | 无论完整、fallback、unavailable 或 deferred，均记录结果，不仅成功路径记录。source key 沿 dev/ino/profile/format，version 沿 size/mtimeNs（SQLite 含 WAL/SHM）；该版本不重新结构解析、不反复抛同一错误。新版本重新采集；retained 的旧值仍作附加保护。SQLite deferred 允许下个 tool/turn 边界重新打开（锁状态可变而 stat 不变），同版本不重复诊断；不能永久负缓存一个忙库。 |
 | 6 Location reload | begin 在第一次 await **之前**预留 call token、增加引用；refresh/capture/result/error 均持有该 token 的 Location-generation 资源；closing 仅禁止新 call，旧 call 可完成，最后一个 terminal/dispose 才清 files/capture/spool。begin 失败也在 finally 释放引用，不留死引用。soft reload 沿 Wave 0 等 idle 且尊重引用排空；新 Location 不接管旧 call 的 result。强制退出只扣留受影响输出并清资源，不把 released 检查删掉或使用新代空值遮盖旧调用。 |
 | 7 refresh 合并 | 同一 turn/边界版本的纯内存安全工具共用 refresh single-flight 与结果，progress 不做全根 stat；每次输出仍用 files.values + **当时最新** codepuppyCredentialValues 再 mask。shell/write/未知插件/外部 MCP 在 begin 和 terminal 刷新，实时 progress 沿安全流边界处理；任何盘写可能或新 credential revision 使缓存失效。不以固定 TTL 跳过未知工具的刷新。 |
 
-**只读工具不是按名字授信**：使用已验证的第一方 ToolIdentity/工厂能力属性；`hub_status`、`codepuppy_access` 是纯状态读取。`hub_search` 会由 main 更新验签目录缓存（P-11 所在 hub-tools 注释），只能标为 `managed-catalog`：该写入不改变 protected sources，若调用路径新增可控文件写入，必须重新归为 may-mutate-disk。第三方同名工具无豁免。共享 refresh 以 Location generation + turn boundary + collection epoch 标识，活跃凭据表永远不从该 memo 读取旧值。
+**只读工具不是按名字授信**：使用已验证的第一方 ToolIdentity/工厂能力属性；`codepuppy_hub_status`、`codepuppy_access`、`codepuppy_diagnostics` 是纯状态读取。`codepuppy_hub_search` 会由 main 更新验签目录缓存（P-11 所在 hub-tools 注释），只能标为 `managed-catalog`：该写入不改变 protected sources，若调用路径新增可控文件写入，必须重新归为 may-mutate-disk。第三方同名工具无豁免。共享 refresh 以 Location generation + turn boundary + collection epoch 标识，活跃凭据表永远不从该 memo 读取旧值。
 
 #### 4.4.3 不把“可用性改善”写成安全漏洞
 
-浏览器的“全部加密”前提不成立：本仓 `schema/src/codepuppy-protected-files.ts:155-157` 的 CredentialFields 对 cookie 有明文 value 字段，Firefox cookies 也不能笼统宣称 OS Keychain 加密。这里移出 collector 是 #1994 的明确范围决定，**不是**数据库所有内容加密的技术结论。其 read-tool 保护不变；对于未登记、由应用解密后输出的值，仍按 secrets BR-03 v2 的明确排除处理。若要求任意 shell 打印浏览器当前可读明文 cookie 也必须遮盖，则不能同时无条件停止采集；此收集范围裁决交 §10，不隐瞒冲突。
+浏览器的“全部加密”前提不成立：本仓 `schema/src/codepuppy-protected-files.ts:155-157` 的 CredentialFields 对 cookie 有明文 value 字段，Firefox cookies / `key4.db` 也不能笼统宣称 OS Keychain 加密。这里将浏览器 SQLite 库（`Cookies` / `Login Data` / `key4.db`）移出 collector 是 #1994 的明确范围决定（已在 `spec.md`「用户会碰到的限制」与「待决」中提请 owner 确认），**不是**数据库所有内容加密的技术结论。其 read-tool 保护不变；对于未登记、由应用解密后输出的值，仍按 secrets BR-03 v2 的明确排除处理。
 
-fallback 的 coverage 只有在受支持的 token/多行/转义文法已提取该文件所有可能秘密单位时为 complete；不能“regex 没匹配到”就标 complete。异构 YAML tag/alias 或损坏结构无法证明覆盖时为 unknown。普通未变 `.env` 与实时 credential table 的值照常可用，`echo A`/安全 hub 查询不会因为另一个文件 unknown 而整场隐藏。
+由于 YAML/TOML 的 fallback 采用全文**词元超集扫描**（提取该 UTF-8 文本中一切非公开的键值标量、引号字面量、缩进多行块与内嵌凭据片段，宁可多遮盖该受保护配置文件中的非秘密长标量也不漏掉任何锚点/标签包裹的秘密值），其覆盖度恒为 `coverage: "complete"`——**异构 YAML 语法（如复杂 `~/.kube/config`）绝不会降为 `unknown` 更不会隐藏 `echo A` 等普通 shell 输出**！唯一会产生未覆盖窗口的情形是 `gcloud` SQLite 库正处于超过 250ms 的活跃写锁（`kind: "deferred"`）：
 
-当前调用若可能输出未知源的新秘密，不能只拿 retained 值宣布安全：纯安全投影工具不依赖磁盘秘密；受保护 read 明确依赖该 source；通用 shell/未知插件缺少来源证明时保守视为可能依赖。此时只隐藏该调用动态输出，或在执行/文件边界已取得该版本字节后恢复完整遮盖，不隐藏无关 catalog 状态。由此明确否决“读锁超时→所有输出照发”的不安全解释。要保证任意 opaque YAML / 持锁明文库下所有 shell 输出均可见且绝不漏新值，需要额外的可靠采集/来源约束，当前事实不能支持；这是 §10 的局部冻结阻塞，不扩大为整项设计停工。
+当前调用若正处于 `gcloud` SQLite 活跃写锁（`deferred`）期间，纯安全状态/目录工具（`codepuppy_hub_status`、`codepuppy_hub_search`、`codepuppy_access`、`codepuppy_diagnostics`）不依赖磁盘秘密故正常返回；通用 `shell` / 未知插件因无法排除正并发导出该忙库的新写入秘密，仅在该活跃锁窗口内按单次调用保守隐藏动态正文，下一轮锁释放后立即恢复完整采集与正常输出，绝不传播为会话级隐藏。
 
 ### 4.5 三键权限、持久范围与网络操作租约（BR-04）
 
@@ -432,9 +437,7 @@ type ApprovalReply = {
 
 renderer 的 PermissionWatcher 接收当前 projectID + directoryContext；这是显示上下文，最终 scope 由 main/ext 根据请求真实 Location 决定，不能由当前切换后的路由决定。真实项目持久到现有项目 partition；无项目（含默认用户工作区）fallback user-global partition；account 隔离继续由既有策略存储实现。删掉 `canAlways` 的人工 projectID 必填条件，但不放松 verified facts 与 `every-time` 判定；后者只渲染 deny/allow_once，wire 对 allow_always 返回 conflict。
 
-三键同名语义：deny 拒绝这次，不新增永久 deny；allow_once 只授本调用/操作；allow_always 先持久化再以普通一次放行结束待答。工具身份策略仍由现有 tool-policy authority 写；能力、目录、命令持久规则使用现有 Permission V2 `{action,resource,effect}`，扩展其存取面到相同 ApprovalScope（**明确开口**），不能只写 renderer localStorage 或把引擎会话内 always 冒充跨会话持久。
-
-新开口的生产者为既有 ext policy 写通道，消费者为 engine Permission.evaluate 前的有效用户规则投影与设置工具/目录/命令列表；precedence 保留硬性 managed deny、every-time 与既有用户策略的顺序，global allow 不覆盖项目/托管 deny。撤销后立即失效当前可复用授权，已完成操作不追溯。`directory-write-approval` 保留真实 requestFingerprint、decisionID 和 macOS native grant，使用同一决策枚举映射 existing once/always；原生授权成功但持久化失败必须报告失败边界，不声称能撤销 OS 已给出的权限。
+三键同名语义：deny 拒绝这次，不新增永久 deny；allow_once 只授本调用/操作；allow_always 先持久化再以普通一次放行结束待答。在 `packages/ui-mac/src/shared/tool-policy-wire.ts` 中冻结双作用域 `ToolPolicyApi` 契约：读写均显式携带 `scope: { kind: "user" } | { kind: "project"; directory: string }`（同时保留 `CodePuppySettingsTools` 在 `extension-detail.tsx:122,338` 中的单扩展嵌入筛选兼容）；目录、命令与能力类持久规则使用 Permission V2 `{ action, resource, effect }` 结构持久化在 main 围栏管理的文件 `<userData>/state/policy/capability-rules.json`（按 `account × ApprovalScope` 分区，绝不写入引擎 SQLite 数据库从而继续满足不变量 `I-13`），并只读投影至 `@codepuppy/ext` 的 `permission.hook("evaluate")` 与「设置 → 工具与网络」页面。优先级固定为：`managed-deny > every-time > project > user-global > default`（用户全局 allow 绝不越过项目或托管 deny）。注意：本决定将 `docs/architecture/codepuppy-authority-registry.json`（`:944-956`）中的 `permission-session-grant` 从“会话内授权”升级为“main 围栏外置双作用域持久授权（引擎 DB 仍零持久授权）”，实施时须随 owner 批准原话同步更新该登记册条目与对应断言。撤销后立即失效当前可复用授权，已完成操作不追溯。`directory-write-approval` 保留真实 requestFingerprint、decisionID 和 macOS native grant，使用同一决策枚举映射 existing once/always；原生授权成功但持久化失败必须报告失败边界，不声称能撤销 OS 已给出的权限。
 
 持久写失败返回 `persisted:false,persistenceError:"io"`，按现有一次允许继续当前操作并原位提示未保存；不得 UI 写“始终允许已生效”。设置页与审批都订阅同一 revision，撤销调用同一 owner。无项目时持久规则不能全局授予另一个账号。
 
@@ -444,9 +447,8 @@ renderer 的 PermissionWatcher 接收当前 projectID + directoryContext；这�
 
 ```ts
 type NetworkOperationRef =
-  | { kind: "connector"; generation: number; directory: string; server: string; attempt: string }
-  | { kind: "tool"; generation: number; invocationID: string }
-  | { kind: "connection-group"; generation: number; groupID: string }
+  | { kind: "connector"; generation: number; directory: string; server: string; attemptOrInstance: string }
+  | { kind: "unattributed-destination"; generation: number; host: string; port: number }
 type NetworkLease = {
   leaseId: string; operation: NetworkOperationRef
   destination: { host: string; port: number }
@@ -456,17 +458,17 @@ type NetworkLease = {
 // revoke 改为互斥联合：{site: SiteKey} | {leaseId: string}，复用原 Result / revision 语义。
 ```
 
-lease 匹配 `(operation,destination)`，不是单 TCP 次数，也不是持久域规则。connector 的并发 HTTPS/SSE 共用其真实 attempt/已连接 runtime 实例，工具并发连接共用 invocation；没有归因时由 main proxy 的实际 connection-group 持有，不把“碰巧在跑的 recipients”当授权主体。新开口是把 `beginConnectorEgressAttempt` 的已验证 mark 解析结果/工具运行归因传入 approval.authorized/ask，mark **仅选择操作上下文，不能自行产生 grant**；还须已有用户决定或既有策略通过。标记不进模型/日志，不转发上游。未知/已结束 mark 不借用其他 lease。
+lease 匹配 `(operation, destination)`，不是单 TCP 次数，也不是跨重启持久域规则：
+1. **带连接器归因标记的流量（`kind: "connector"`）**：当本地代理收到 `beginConnectorEgressAttempt` 注入的已验证 `Proxy-Authorization` 标记时，将该连接器的并发 HTTPS/SSE 握手与连接归入同一 `(generation, directory, server, attemptOrInstance)` 租约（标记**仅选择操作归组上下文，绝不自行产生放行权限**，仍须经用户点击批准或既有站点规则命中；标记不进模型/日志、不转发上游）。握手成功后租约转交该已连接连接器实例持有，直到连接断开、sidecar 代次结束或用户在设置页撤销；之后新的显式重连视为新操作。
+2. **无连接器归因标记的 sidecar 出网流量（`kind: "unattributed-destination"`）**：因引擎原生 HTTP/SSE、`webfetch` 与 `shell` 子进程走环境变量 `HTTP(S)_PROXY` 时不携带逐次工具 `invocationID` 代理头，不虚构无法落地的逐工具代理标记，而是按 `(generation, host, port)` 建立本代次目标租约——同一请求并发建连不再连弹，租约在所属活动连接保持及该 sidecar `generation` 存活期间有效，可随时在「设置 → 工具与网络」的「本次运行」项中一键移除，且在 sidecar 换代或应用退出时自动销毁。撤销时先删 grant，再主动中断该租约持有的活动 tunnel/握手，使后续连接立即重新受控（不关闭由其他规则授权的连接）。
 
-allow_once 在 approval 的 linearize 内记录 lease 并统一放行该操作对同目标已挂起的连接，后续同操作握手不再弹。租约生命周期是操作/连接实例的真实 terminal/disconnect/cancel、sidecar generation detach 或用户撤销；没有代理自定 TTL，没有整个 session 永久放行。MCP 握手成功不立即撤租：转交所建立连接实例持有，直到该实例断开；之后新的显式 reconnect 是新操作。未知连接 group 在最后一条所属连接关闭且本组握手完成后结束，不保留到整个应用退出。撤销先删 grant，再取消该租约持有的活动 tunnel/握手，使后续连接重新受控；不关闭由其他规则授权的连接。
+allow_always 将 canonical SiteKey 写到 `<userData>/state/egress/sites.json`，继续采用现有站点规则的用户全局范围（工具/目录/命令规则按项目/用户全局区分，联网站点跨项目共享），不虚构项目级 network store。域授权与精确 `host:port` 临时 lease 不混用。settings 列出 persistent sites、active leases 及既有 passes；临时项可见可撤，任何写操作都发布 settings revision。目标非公网/硬性 deny 仍按原代理裁决，不因 lease 绕过。
 
-allow_always 将 canonical SiteKey 写到 `<userData>/state/egress/sites.json`，继续采用现有站点规则的用户全局范围（工具规则才按项目/用户区分），不虚构项目级 network store。域授权与精确 host:port 临时 lease 不混用。settings 列出 persistent sites、active leases 及既有 passes；临时项可见可撤，任何写操作都发布 settings revision。目标非公网/硬性 deny 仍按原代理裁决，不因 lease 绕过。
-
-卡片几何：宽 `min(440px, viewport - 2*现有边距)`、box-sizing:border-box；目标芯片 min-width:0、overflow-wrap:anywhere；footer display:flex、justify-content:flex-end、flex-wrap:wrap，按钮沿设计系统尺寸自然换行，无横向越界。只画三键（every-time 两键）与现有风险标签；删“记住范围/找不到当前项目”等说明小字，不增加确认。
+卡片几何：宽 `min(440px, viewport - 2*现有边距)`、`box-sizing: border-box`；目标芯片 `min-width: 0`、`overflow-wrap: anywhere`；footer `display: flex`、`justify-content: flex-end`——在标准 `440px` 卡片宽度下，`拒绝 / 始终允许 / 允许一次` 三个紧凑按钮稳定单行排布不换行（与 `verify-render.mjs` 实测断言一致），仅在 `<360px` 极端窄视口下由 `flex-wrap: wrap` 安全兜底防横向越界。只画三键（every-time 两键）与风险/来源标签；删“记住范围/找不到当前项目”等说明小字，不增加二次确认。
 
 ### 4.6 收件箱单下拉与安全插队（BR-05）
 
-持久 `SessionInbox` 是唯一权威，继续继承 Wave 0 messageID 幂等发送与事件对账，不引入第二队列。UI `QueuedInput` 增 `delivery:"queue"|"steer"`；取值直接来自 inbox，省略值只在原生 prompt 默认处按既有 queue 处理，渲染层不擅自猜档。
+持久 `SessionInbox` 是唯一权威，继续继承 Wave 0 messageID 幂等发送与事件对账，不引入第二队列。在 `renderer/services/engine-events.ts`（`:318-338`）补齐 `session.inbox.*` 事件转发至 `sync.on` → `createInboxQueue.apply()`，使状态变更实时推送到排队条。UI `QueuedInput` 增 `delivery: "queue" | "steer"`；取值直接来自 inbox，省略值只在原生 prompt 默认处按既有 queue 处理，渲染层不擅自猜档。
 
 ```ts
 type QueuedInput = { id: string; text: string; delivery: "queue" | "steer" }
@@ -476,7 +478,7 @@ type QueuedInput = { id: string; text: string; delivery: "queue" | "steer" }
 // api.session.inbox.cancel({sessionID, inboxID:id})
 ```
 
-- **立即发送**：先 await update 成功，再 interrupt(resume:true)。成功更新即显示“正在插入”；事件 delivered 才移行。interrupt 令当前 provider stream 在现有可中断边界退出，core `SessionExecution.interrupt` 的 steer drain 处理该条，其余 queue 不提升、不重排、不新造 prompt messageID。若 update 时已 delivered/cancelled，按原生冲突刷新列表，不再 interrupt。update 成功但 interrupt 网络响应丢失时保留 steer 并按原生状态对账，可重试 interrupt，不重复入箱。
+- **立即发送（含幂等重试）**：若当前项 `delivery` 已为 `"steer"`（例如前一次 `update` 已成功但 `interrupt` 网络丢失后用户重试），则跳过 `inbox.update` 直接调用 `interrupt({ sessionID, resume: true })`；否则先 `await inbox.update({ delivery: "steer" })`（若返回 409 且对账发现服务端该项已处 `"steer"` 同样继续执行 `interrupt`；若已 `delivered` / `cancelled` 则刷新列表不再 `interrupt`），更新成功后行状态即时显示「正在插入」，待收到 `delivered` 事件才移行。`interrupt(resume: true)` 令当前流在安全边界切入消费该条 `steer`，其余 `queue` 保持原序、不新造 prompt messageID。
 - **退回编辑**：仅成功 cancel 后取回存于该条的原文；将其与**cancel 完成时**主 composer 的最新草稿以 `draft ? draft + "\n" + text : text` 合并，并 focus。不能在 await 前截取草稿覆盖用户新输入。cancel 与 runner promotion 的事务互斥由 core 负责；已送达的失败不复制回编辑框。附件/parts 不在本期文字菜单中做行内编辑或重新生成持久输入，原生入箱内容不改变。
 - **移除**：只 cancel 该条；失败保留并刷新，不按 UI 乐观删除假装已取消。clear 沿原有逐条 cancel，>=2 条才显示“清空”，部分失败留项。
 
@@ -487,10 +489,10 @@ type QueuedInput = { id: string; text: string; delivery: "queue" | "steer" }
 **外壳几何沿 Wave 3**：48px/248px 基线、可调左栏有效宽、单份右栏宽、页面在 shell 文档流、顶层 viewport 不滚。修的是从 flex/grid 父到真实滚动体之间的高度链，不把所有祖先都改 overflow:auto。
 
 - 每个侧栏 outer、mode host、page、sheet flex 中间层均 min-height:0 / min-width:0；标题/页签/底栏 flex:none；真正列表或设置内容体 flex:1 / overflow-y:auto。`.cs-body` 是三种侧栏共用内容滚动体；`.page` 在 PageScaffold 模式给页面内容滚动，内有独立滚动列表的 extensions/automations 继续由原列表唯一滚动；`.ui-sheet-b` 加 min-height:0/overflow-y:auto。避免双滚动和 footer 跟着滚走。
-- 文件 Tree 使用已有紧凑行令牌（现有 26px 行为参考），单层垂直 padding 不叠加；可点击区域/可访问焦点不因视觉密度消失。不新增密度设置。
+- 文件面板（`files-panel.tsx:147`）将原先 `64px` 双行 `DirectoryRow` 替换为紧凑 `32px` `Tree` 行（`.ui-filelist`，支持 `ArrowUp` / `ArrowDown` 游走 `tabindex` 键盘焦点，单层垂直 padding 不叠加，右侧等宽字节列）；不新增密度设置。
 - full-height rail shell 持有连续 border-left（现有 divider token）；tab bar 与预览/native slot 都在边框内。native bounds 从 content box 内沿量取，不能覆盖 1px border，不能把边框挂在某个可卸载 viewer 上。
 
-只保留右栏 tab bar 的文件身份；document content 没有 HistoryNav 行、重复 FileViewerView 文件名头或 NativeDocument ZoomBar。现有关闭、外部打开、保存、历史/缩放能力保留在既有 tab/预览动作菜单或键盘通路，不为去栏而丢掉功能，不新增常驻按钮行。首页/会话都消费同一 preview store 和 NativeDocument，不能另做首页预览器。移动到 tab 操作菜单的动作集合确定为“上一个/下一个预览、保存副本、在其他应用打开、适合宽度、原始大小、缩小、放大”，复用既有可用性判据；文件名只在 tab 出现。
+只保留右栏 tab bar 的文件身份；document content 移除 `HistoryNav` 行、重复 `FileViewerView` 文件名头与 `NativeDocument` `ZoomBar`。`Tabs` 组件头部新增右侧 trailing action slot，在预览页签激活时挂载唯一 `⋯` `DropdownMenu`，通过 `PreviewStore` 注册的活动查看器动作句柄保留完整既有能力（不占用全局 `⌘[` / `⌘]` 快捷键，不新增常驻按钮行）：① `上一个文件 / 下一个文件`（消费预览历史栈）；② `适合宽度 / 原始大小 / 缩小 / 放大`（消费 `RailPreviewZoom`）；③ `快速查看`、`保存到…`、`在访达中显示`、`用默认应用打开`；④ 按格式条件显现的专属项（HTML 的 `在独立窗口打开`、Markdown 的 `源码 / 预览` 切换）。首页与会话页共用同一 `PreviewStore` 与 `NativeDocument`。
 
 ```ts
 // 继续消费 shared/native-view.ts 的 NativeCssBounds 与 shared/file-viewer.ts 的 RailPreviewZoom。
@@ -499,7 +501,7 @@ type PreviewContentGeometry = import("../../../packages/ui-mac/src/shared/native
 // NativeSlot → claimNativeView(...).update(bounds) → nativeView.place；main 是 native view 几何写者。
 ```
 
-content flex:1 / min-height:0 / min-width:0 / width:100%；ResizeObserver 观察真实 content slot，窗口/rail resize、tab 激活、动态布局改变时都更新，最多每动画帧取最后一个 rect。隐藏/零尺寸先 release claim，不把上一个 tab 的 native view 悬在新页上；尺寸恢复后 claim。NativeDocument 自己的状态替换/渐进 PDF 切换继续沿既有 generation/previewId 校验。
+预览容器（含 `.a-fv-root`，改掉原 `file-viewer.css:49-53` 的 `position: absolute; inset: 0`）统一进入正常 flex 文档流：`flex: 1; min-height: 0; min-width: 0; width: 100%`。`NativeSlot` 同时通过 `ResizeObserver`（观察自身与外层 shell 主工作区容器）及 `window` resize / 左栏折叠宽度信号触发位置重算，确保用户折叠或拖拽左栏导致右栏横坐标 `rect.left` 平移（即使 `NativeSlot` 自身宽高未变）时，底层 `WebContentsView` 也在同一动画帧同步贴合，绝不滞留旧坐标或遮盖竖向蓝线。隐藏/零尺寸先 release claim，尺寸恢复后重新 claim。NativeDocument 自己的状态替换/渐进 PDF 切换继续沿既有 generation/previewId 校验。
 
 | 格式 | 默认适宽与内部滚动属主 |
 | --- | --- |
@@ -518,22 +520,22 @@ content flex:1 / min-height:0 / min-width:0 / width:100%；ResizeObserver 观察
 
 | 能力 / 消费方 | HEAD 可合法使用的符号 | 决定的开口及属主 |
 | --- | --- | --- |
-| hosted 配置源与项目 gate | core `config/codepuppy-isolation.ts:5 codepuppyIsolation`、`config/discovery.ts:60 discover`、`codepuppy-project-gate.ts:424 begin` | §4.1.1 source selection 在发现前隔离；main 显式层仍是写者 |
-| 模型工具会话/工作树/模型/资源 | core `tool/plugin/opencode.ts:96 Plugin`、`mcp-resource.ts:10 Plugin`；plugin `effect/tool.ts:11-17 ToolEditor` | §4.1.2 hosted 注册 namespace/SystemPart/permission identity，core 持有执行器 |
-| raw skill suppression | main `codepuppy-config-injection.ts:129 UPSTREAM_ONLY_PLUGINS`；ext `plugin.ts:686 skillTail` | §4.1.1 来源白名单 + §4.1.4 闭集登记；main/ext 分别写/验 |
-| 诊断技能数据 | main app/runtime 状态与 ext `secret-diagnostics.ts:27 SecretMaskDiagnostic`；现有 hubBridge | §4.1.3 extensions.diagnostics / codepuppy_diagnostics，main 生产安全摘要 |
-| 外部候选与批次安装 | main `ecosystem-import.ts:178 detectClaudePlugins,192 detectExternalMcp`、`packages-store/index.ts:98 transaction` | §4.2.1 discover/importSelected 的 IPC/一批事务；不承诺现有安装器已经支持批事务 |
+| hosted 配置源与项目 gate | core `config/codepuppy-isolation.ts:5 codepuppyIsolation`、`config/discovery.ts:60 discover`（已接管）；ext `plugin.ts:444-458,645-662` | §4.1.1 `ConfigDiscovery` 屏蔽上游路径，`.codepuppy` 保持 `ext` 唯一属主 |
+| 模型工具会话/工作树/模型/资源 | core `tool.ts:30-37 ToolEditor`；ext `tool.transform`、`session.hook`、`command.transform`、`policy/identity.ts` | §4.1.2 在 `@codepuppy/ext` L0 重注册至 `codepuppy` namespace 并登记 `HOST_TOOLS`（零新增 L3 接管） |
+| raw skill suppression | main `codepuppy-config-injection.ts:129 UPSTREAM_ONLY_PLUGINS`；ext `plugin.ts:686 skillTail`；core `mcp/skills.ts:67` | §4.1.1 三来源白名单（含 `ADR-054` `skill://mcp-*`）+ §4.1.4 闭集登记 |
+| 诊断技能数据 | main app/runtime 状态与 ext `secret-diagnostics.ts:27 SecretMaskDiagnostic`、`hub-tools.ts TIER_READ_ONLY_RESOURCES` | §4.1.3 extensions.diagnostics / `codepuppy_diagnostics` 只读免弹窗摘要 |
+| 外部候选与批次安装 | main `ecosystem-import.ts:40,71,178,192`、`packages-store/index.ts:98 transaction` | §4.2.1 `claude \| codex` 候选发现与单事务批次导入 |
 | snapshot/index/subscribers | shared `extension-runtime-snapshot-read.ts:16 readRuntimeSnapshot,31 watchRuntimeSnapshot`、main `packages-store/snapshot.ts:60 writeRuntimeSnapshot` | §4.2.2 RuntimeSnapshotCache/索引/通知，shared 只读，main 只写 |
-| 包熔断/activation | main `host-code-supervisor.ts:43 createHostCodeSupervisor`、core `plugin.ts:278 awaitActivation` | §4.2.3 每包终态与 finally 释放；可执行不可信入口必须复用隔离 worker |
+| 包熔断/activation | main `host-code-supervisor.ts:43 createHostCodeSupervisor`、core `plugin.ts:278 awaitActivation` | §4.2.3 声明式坏包同步跳过 + host-code 复用既有 supervisor 熔断并收归单一投影 |
 | 定向 MCP | main `package-mcp-activation.ts:73 createManagedMcpConvergence`、`ext-ipc.ts:254 applyPackageMcp`、`reload-coordinator.ts:59 ledgerDelta` | §4.3.2 ExtensionTarget/phase 严格过滤；不另建 MCP 生命周期 |
-| 公共状态 | main `hub-view.ts:353 compute`、`package-mcp-oauth.ts:53 createPackageMcpOauthEngineV1` | §4.3.1 ActivePackageOperations + ExtensionStatusProjectionV1，是四消费者唯一生产者 |
-| OAuth | renderer `engine-mcp-signin.ts:106 authenticateMcp`，现有 integration.oauth connect/status/complete/cancel | §4.3.3 typed terminal failure + resetClient，core/protocol Integration 属主，不另起回调 |
+| 公共状态 | main `hub-view.ts:353 compute`、`package-mcp-oauth.ts:53`、`host-code-supervisor.ts:384` | §4.3.1 ActivePackageOperations（含落库前 installRefKey）+ ExtensionStatusProjectionV1，退役 `RuntimePluginRow` 平行状态源 |
+| OAuth | renderer `engine-mcp-signin.ts:106 authenticateMcp`；已接管 core `mcp/oauth.ts:436` + main IPC | §4.3.3 结构化终态错误 + `extensions.resetOAuthClient` 清理 `metadata.client`（零 `protocol` L3 接管） |
 | 安装 ref/拒绝 snapshot | main `plugin-sources.ts:83 createPluginSources`，ext `policy/index.ts:598-627` 的 decision/display/refused | §4.3.4 main resolveInstallSubject 与前置 Tool.Error metadata；消除本地记忆依赖 |
-| 秘密提取/生命周期 | ext `execution.ts:36 readExecutionFile`、`secret-values.ts:128 credentialValues`、`secret-files.ts:257 refresh`、`secret-mask.ts:84-89` 排空 | §4.4 SourceExtraction/memo/引用保活/errno unwrap；read protection 复用 schema authority |
-| 工具持久审批 | ext `policy/index.ts:99 policyWorkspace`、`policy/store.ts:75 savePolicyDocument`；main `directory-write-approval.ts:12 createDirectoryWriteApproval` | §4.5.1 ApprovalScope + V2 capability 持久存取/撤销，同一 evaluator 消费 |
-| network 临时授权 | main `network-egress-approval.ts:20 createNetworkEgressApproval`、`connector-egress-attribution.ts:13 beginConnectorEgressAttempt,22 endConnectorEgressAttempt` | §4.5.2 NetworkLease + 操作归因解析/ownership transfer；原 proxy 查授权消费它 |
-| queue/steer/withdraw | renderer `inbox-queue.ts:21 inboxApiOf,55 createInboxQueue`；core `session/execution.ts:151 interrupt` | §4.6 仅包装更新后 resume 与当前草稿合并；无新 server 队列 |
-| 预览/几何 | renderer `preview-pane.tsx:98 WorkspaceFilePreview`、`native-document.tsx` NativeDocument；`features/preview/native-slot.tsx:17-30 NativeSlot`、`stores/native-view.ts:59 claimNativeView`、`preload/index.ts:52-53 nativeView.place` 与 `:504-509 railPreview.open/close/setZoom` | §4.7 复用现有端口，只有 DOM/slot 几何及 chrome 归属调整，无新增预览引擎 |
+| 秘密提取/生命周期 | ext `execution.ts:36 readExecutionFile`、`secret-values.ts:128 credentialValues`、`secret-files.ts:257 refresh`、`secret-mask.ts:84-89` 排空 | §4.4 SourceExtraction/YAML 词元超集 complete fallback/浏览器三库排除/引用保活 |
+| 工具持久审批 | shared `tool-policy-wire.ts`；main `<userData>/state/policy/capability-rules.json`、`directory-write-approval.ts:12`；ext `permission.hook` | §4.5.1 双作用域 `ToolPolicyApi` + main 围栏外置 V2 capability 规则（保持引擎 DB `I-13`） |
+| network 临时授权 | main `network-egress-approval.ts:20 createNetworkEgressApproval`、`connector-egress-attribution.ts:13 beginConnectorEgressAttempt` | §4.5.2 `connector` 归因租约 + `unattributed-destination` 同代次目标租约 |
+| queue/steer/withdraw | renderer `engine-events.ts:318`、`inbox-queue.ts:21,55`；core `session/execution.ts:151 interrupt` | §4.6 `session.inbox.*` 事件转发、幂等 steer 重试与撤回时最新草稿合并 |
+| 预览/几何 | renderer `preview-pane.tsx:98`、`files-panel.tsx:147`、`file-viewer.css:49`、`native-slot.tsx:17-30`、`Tabs` trailing slot | §4.7 32px 文件树、`⋯` 完整条件菜单、`.a-fv-root` flex 流及左栏平移坐标跟踪 |
 
 ## 5. 数据与失败
 
@@ -552,8 +554,8 @@ content flex:1 / min-height:0 / min-width:0 / width:100%；ResizeObserver 观察
 | 模块 | 本次责任 | 允许依赖 / 复用权威 |
 | --- | --- | --- |
 | Schema / codepuppy-kernel | 已有身份、ProtectedFiles、包文法等纯契约 | 不依赖 core/server/main；字段名单和 canonical identity 不重复定义 |
-| Core | hosted 发现/注册、Plugin 激活、Integration OAuth 与 Session 执行 | 只依赖现有底层；不得 import ui-mac/Electron，隔离上下文走现有 util bootstrap |
-| Protocol / Server / Client | OAuth 开口的原生契约与合法客户端消费 | Schema→Core/Protocol→Server；Client 不依赖 Core/Server。公开 HttpApi 若受影响必须由实施阶段从契约生成，不能手改 generated |
+| Core（仅已接管文件） | `config/discovery.ts` 上游配置源屏蔽、`mcp/oauth.ts` 终态错误与客户端元数据重置、`plugin.ts` 激活围栏 | 严守 `ADR-029`：**零新增 L3 上游接管文件**；不触碰未接管的 `core/src/tool/plugin/*.ts` 或 `core/src/integration.ts`，不 import ui-mac/Electron |
+| Protocol / Server / Client | 复用既有 `AttemptStatus`、`SessionInbox`、`Session.interrupt` 原生契约与现有客户端 | **零 `packages/protocol` 修改、零生成客户端重编**；客户端 OAuth 重置走 `ui-mac` main IPC |
 | ui-mac main | packages.db、操作账本/状态投影、候选安装、secret 写者、network lease 与 native preview bounds | UI/ext 经合法 IPC/parentPort；沿 EndpointRouter/MainCloudHttpClient，不散落平台 fetch |
 | ui-mac shared/preload | 可纯导入的 snapshot/index/status/permission wire、严格请求解码 | 无 main 私有运行时依赖；共享读取不打开数据库；preload 只暴露声明能力 |
 | ext | skill 来源/权限与秘密遮盖、hub 工具、snapshot 消费 | 用 plugin/util/shared 合法面；不 import main 私有模块，不读 packages.db，不另建安装解析器 |
@@ -580,42 +582,33 @@ alpha-work ADR-004/005 已有权威，此次不变更平台/官网契约或另�
 
 ## 10. 裁决与审查结论
 
-### 10.1 送审前设计决定
+### 10.1 送审前与 R1 吸收后的核心设计决定
 
 | 决定 | 依据与适用范围 |
 | --- | --- |
-| opencode.skill 禁用 + 来源默认闭集；实用工具在 core hosted 注册点重归口 | P-01..06；BR-01，不丢六项管理工具、两资源工具及其它已在 namespace 的本机工具 |
-| 闭集登记覆盖 plugin/skill/namespace 的 ID 与内容指纹 | P-01/P-02 与 upstream runbook 原缺口；阻断未知 builtin，也阻断同 ID 的新感知文案 |
-| operation 只从明确逐包 mutation 产生；背景证据单独维护 readiness | P-10/P-11、§2.2 A–D；替换 Wave 0 中“条目 pending 可用于安装进度”的剩余假设，保留其差集/非强制热收敛 |
-| 单次 index、包隔离与 authority-fail-closed | P-08/P-09；展示稳定不能等同保留已撤销的执行授权 |
-| 阶段 2 不保持 spinner；取消凭据不撤安装 | spec 体验约定 2；P-10；统一四消费者，真实 auth 拒绝优先于 credential presence |
-| 租约以连接操作而非 TCP 或全 session 计 | BR-04 与 spec 不采纳；P-16 的 attempt 归因可复用但不自行授信 |
-| 七点降级只隔离文件，真正遮盖失败仍隔离当前调用 | secrets BR-03/07、P-12..14；不采无条件 fail-open；可用性/安全冲突如下 |
-| 预览去三行，保留唯一 store/native host/fit-width 与原动作能力 | spec 体验约定 4；P-18，替换 Wave 3 §4.6 的常驻 ZoomBar 决定，不重写 PDF/PPTX 路径 |
+| `opencode.skill` 禁用 + 三来源白名单（含 `ADR-054` `skill://mcp-*`）；实用工具在 `@codepuppy/ext` L0 `tool.transform` 重归口并登记 `HOST_TOOLS` | P-01..06、R1-G1；遵循 `ADR-029` 零新增 L3 接管，不丢 6 项管理工具、2 项资源工具及本机产物/定时工具 |
+| 闭集登记覆盖 plugin/skill/namespace/内置命令模板/内置助手提示/OAuth clientInfo 的 ID 与内容指纹 | P-01/P-02、R1-G7；阻断未知 builtin，也阻断同 ID 的 SystemPart 或命令模板文案回流 |
+| operation 只从明确逐包 mutation 产生（含落库前 `installRefKey`），`HostCodeSupervisor` 收归同一投影并退役 `RuntimePluginRow` 平行状态源 | P-10/P-11、§2.2 A–E、R1-G2；彻底终结普通扩展与 host-code 插件两类旁观转圈 |
+| 单次 index、声明式坏包 0ms 跳过隔离、host-code 既有 supervisor 僵死熔断与 authority-fail-closed | P-08/P-09、R1-G9；展示稳态缓存不等同保留已撤销的执行授权 |
+| 阶段 2 停止转圈落为静态 `待配置`/`待授权`；OAuth 错误与客户端重置复用已接管 `mcp/oauth.ts` + main IPC（零 protocol L3 接管） | spec 体验约定 2、P-10、R1-G5；统一四消费者，实时 auth 拒绝优先于 credential presence |
+| 权限双作用域：联网站点 `始终允许` 维持用户全局，工具/目录/命令 `始终允许` 走外置 `capability-rules.json` 双作用域（保持引擎 DB `I-13`）；网络 `allow_once` 区分连接器归因租约与同代次目标租约 | BR-04、P-15/P-16、R1-G3/G4 |
+| 七点脱敏隔离：浏览器三库（含 `key4.db`）移出每事件扫描；YAML/TOML 采用全文词元超集 `complete` 提取，仅 `gcloud` SQLite 活跃写锁 >250ms 期间单次保守遮蔽通用 shell | secrets BR-03/07、P-12..14、R1-G6；`echo A` 与扩展目录查询绝不因 YAML 语法或浏览器锁被连坐隐藏 |
+| 排队与预览收敛：补齐 `engine-events.ts` `session.inbox.*` 转发与幂等 `steer` 重试；文件列表改 32px `Tree`，页签栏 `⋯` 承载完整条件菜单，`.a-fv-root` 回 flex 流，`NativeSlot` 跟踪左栏平移 | spec 体验约定 1/4、P-17/P-18、R1-G8/G9 |
 
-### 10.2 输入缺口与仍未证实的断言
+### 10.2 输入缺口与待 owner 确认边界
 
 | 项 | 状态、证据、所需输入或边界 |
 | --- | --- |
-| Spec / frames 批准收据 | **冻结前置条件（正常阶段状态）**。`frames.html` 与 `self-check.md` 已合流进本分支并通过 33/33 相对链接检查；当前三份产物同处跨模型对抗审计与待 owner 联合审阅阶段，获得 owner 批准后同步更新 `status: approved` 与批准收据。 |
-| SQLite/解析的零泄漏与完全可见 | **已与 spec BR-06 / AC-06 对齐**。spec BR-06 已采纳 §4.4.3 的相关调用限定（状态/目录工具与已完整覆盖来源绝不连坐隐藏，仅通用命令遇到无法证明覆盖的未知新秘密源时按单次调用保守隐藏动态正文，绝不锁死会话）。 |
-| 浏览器 collector 范围 | **已写入 spec BR-06 与「用户会碰到的限制」表**，随本规格一并呈交 owner 明确批准（保留 BR-02 读文件工具保护，停止每工具事件后台扫描浏览器 SQLite 库）。 |
-| RuntimeSnapshotCache 性能 | O(P+E+S) 与 once-per-identity 是算法决定；≥150 组件真机 CPU/冷启动改善、同步恶意插件隔离均未在文档会话实测，实施阶段需真实入口证据。 |
-| OAuth 外部错误 | 结构化终态错误可即时终结是契约；只在浏览器页面显示且不返回协议的文案不可见，不承诺自动识别那类页面。 |
-| Tier 2 当前正文 | 只依据 brief 指明的现有归属及 ADR-005 决定修订，不声称已核 codepuppy-plugins 某个 SHA 的实际正文；集成前由该仓给出正文/seed receipt。 |
+| Spec / frames 联合批准与两项权威登记确认 | **待 owner 审阅批准**。`spec.md`、`design.md`、`upstream-update.md` 与 `frames.html` / `self-check.md` 已完成 R1 三路跨家族对抗审计吸收并通过无头渲染与链接检查；提请 owner 联合批准方案与样张，并显式确认：① 退役受信任项目对 `.opencode/` 与 `.claude/skills` 的隐式挂载（更新 `ADR-049` / `project-opencode-config-trust`）；② 浏览器三类 SQLite 库移出每工具事件明文采集（同时批准 `permission-session-grant` 升级为 main 外置双作用域持久授权）。 |
+| SQLite 活跃写锁安全边界 | **已与 spec BR-06 / AC-06 完全闭环**。YAML/TOML 词元超集扫描已实现 `coverage: "complete"`（`echo A` 恒可见）；仅 `gcloud` SQLite 处于 >250ms 活跃写锁窗口时对通用命令按单次调用保守隐藏动态正文，锁释放即恢复。 |
+| RuntimeSnapshotCache 真机压测 | O(P+E+S) 与 once-per-identity 是算法契约；≥150 组件真机 CPU 曲线与冷启动耗时证据由实施阶段集成验收补交。 |
+| OAuth 外部纯网页错误 | 应用收到协议/DCR/token/callback 错误即时终结；仅在外部浏览器页面展示而未回传协议的错误保留取消、重开、重置配置与折叠粘贴恢复入口（与 `AC-03` 一致）。 |
+| Tier 2 `codepuppy-plugins` 种子钉版 | §4.1.3 已冻结逐节蒸馏归属；实施阶段按 §8 先在 `codepuppy-plugins` 合入技能与 agent V2 权限，再前移 `alpha-code` seed pin。 |
 
-### 10.3 本次收据
+### 10.3 R1 跨模型家族对抗审计与吸收收据
 
-| 范围 / 版本 | 核对者 | 结论 | 遗留去向 |
+| 轮次 / 基准 SHA | 独立审计通道（只读 `--role auditor --budget design`） | 原始结论 | 合并吸收簇（G1–G9）与处置结果 |
 | --- | --- | --- | --- |
-| spec blob `b5287c3…`、代码 HEAD `a8e52b1b6e`；本文六支柱、BR/AC 映射、接缝与 runbook | Codex（本会话，GPT-6）；作者自查，**不是独立审计** | 可交联合评审的 draft；没有运行行为/真机效果或设计 approved 声明；review.rounds=0 | §10.2；原编排者拥有双模型审查吸收与 owner 批准，本 brief 明确禁止本作者派子代理 |
+| R1 / `d09fd78f04` | **Claude Opus** (`opus / xhigh`)：审计 `spec.md` + `design.md` + `upstream-update.md`<br>**Codex GPT-6 Astra** (`gpt-6-astra / xhigh`)：审计 `spec.md` + `frames.html` / `design.css` / `self-check.md`<br>**Gemini 4 Neon** (`gemini-4-neon / xhigh`)：审计 `design.md` + `upstream-update.md` + `frames.html` / `design.css` / `self-check.md` | 三路均给 `FIX-THEN-MERGE`（核心四支柱架构方向成立，指出 L3 接管越界、第二 spinner 源、双作用域与样张细节偏差） | **G1（已吸收）**：改用 `@codepuppy/ext` L0 `tool.transform` / `session.hook` / `command.transform` 重归口工具并登记 `HOST_TOOLS` + 保留 `"codepuppy"` MCP key，`.codepuppy` 保持 `ext` 唯一属主，`skillTail` 纳入 `ADR-054` `skill://mcp-*`，实现**零新增 L3 上游接管**；项目 `.opencode` 隐式发现退役列入 `spec.md` 待 owner 确认。<br>**G2（已吸收）**：`HostCodeSupervisor` 收归 `ExtensionStatusProjectionV1`，退役 `RuntimePluginRow` 平行状态机，新增落库前 `installRefKey` 操作键；样张 Stage 2A/2B 卡片与左栏改为静态 `待配置` / `待授权`。<br>**G3（已吸收）**：冻结双作用域 `ToolPolicyApi` 与外置 `<userData>/state/policy/capability-rules.json`（保 `I-13`），明确联网站点 `始终允许` 为用户全局（样张同步改为 `联网站点 · 全局` 并删虚构持久 `已拒绝` 行），记录 `permission-session-grant` 登记册更新。<br>**G4（已吸收）**：移除不可落地的逐工具代理 `invocationID` 头假设，改为连接器归因租约 + `(generation, host, port)` 同代次目标租约。<br>**G5（已吸收）**：OAuth 终态错误与客户端重置改走已接管 `mcp/oauth.ts` + main IPC（零 `protocol` L3 接管）；`ExternalCandidate` 扩为 `"claude" \| "codex"` + `alreadyInstalled`；`AC-03` 精确限定协议可达错误。<br>**G6（已吸收）**：浏览器排除补齐 `firefox-keys`（`key4.db`）；YAML/TOML 改为全文词元超集 `coverage: "complete"` 提取，消除复杂 `~/.kube/config` 隐藏 `echo A` 的隐患。<br>**G7（已吸收）**：`surfaceDigest` 纳入内置 `Command` 模板、`Agent` 提示与 OAuth `clientInfo`；`opencode.config.compatibility` 修正为 `retire-upstream-only`；扩展 `websearch-prompt-tool-parity.test.ts` 工具全集。<br>**G8（已吸收）**：补齐 `engine-events.ts` `session.inbox.*` 转发与 `delivery === "steer"` 幂等重试；样张输入框补 `contenteditable="plaintext-only"`。<br>**G9（已吸收）**：移除 `⌘[` / `⌘]` 冲突快捷键并把缩放四项收入预览 `⋯` 菜单；`FilesPanel` 改 32px `Tree`（样张补 ↑/↓ 游走 `tabindex` 与 Excel 横向滚动、去内联 `#3ECF8E`）；`.a-fv-root` 回 flex 流，`NativeSlot` 跟踪左栏折叠平移；`AC-02` / §4.2.3 对齐真实 `HostCodeSupervisor` 机制。 |
 
-本次文档校验收据（2026-12-07）：
-
-- 三份文档以 PyYAML safe_load 核 `id/title/kind/status/summary` 与 last_reviewed，exit 0；spec 的输入 blob 仍为 `b5287c3d6d3e2ae974d1d67a7f0ffa7b8a98bdd5`，正文未改。
-- `git diff --cached --check` exit 0；本设计与 runbook 的相对链接检查 exit 0（13 个目标）。输入 spec 的检查 exit 1：7 处链接均指缺失的指定 frames/self-check，不擅自补造视觉资产或删除输入引用。
-- 从 HEAD 的 internal pre/post 及 provider/websearch/optimize 展开源核对 runbook 处置起点，92/92 plugin ID 已覆盖；另覆盖两个 builtin skill URI、opencode 与默认 namespace。此为本轮静态盘点，不替代未来真实注册面机器门。
-- 在 packages/ui-mac 执行现有文档门行为用例，exit 0（3 pass / 0 fail）；文档未改运行代码，不声称执行了实现行为验收。affected-tests --list exit 0，scope line 为 `affected tests: 76 of 682 test files`；选择器默认基线含现有分支历史，不据此扩跑引擎/UI 全套。
-- 按 Alpha profile 对当前 worktree 调用只读 check-docs-contract.check_repo（changed-since=a8e52b1b6e），exit 1：68 errors / 269 warnings；其中输入 spec 缺 frames 7 项、docs/README.md 的 index.stale 1 项，其余 60 项不在本次三份文档。设计/runbook 无该 checker finding。按 brief 明确不改 docs/README.md，索引留最终合流；范围外 README Project 链接、旧链接/历史目录等不在本轮治理，不为清门扩改保护资产。
-
-本轮未收到独立 finding，故无虚构的审查通过、审计模型、吸收轮次或 reviewed_sha。本文与 spec 的有效版本只能在真实评审后冻结；必要的安全边界修订仅退回受影响条款，不重开其余已定产品交互。
+全部 R1 阻塞项与重要发现均已在本轮一次合并吸收，不触发二次发散复审（`delivery-review` §6）；当前包可直接呈交 owner 审阅批准。

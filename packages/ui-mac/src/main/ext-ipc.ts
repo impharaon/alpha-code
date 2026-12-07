@@ -1119,6 +1119,10 @@ const hubViewDeps: Parameters<typeof createHubViewService>[0] = {
     authFailure: (key, componentId) => oauthAttempts.failure(key, componentId),
     // #1897:云表单卡片的就绪 = 云能力就绪 ∧ 原生 cloud_dispatch 在已实例化工具表里。
     cloudAccess: () => cloud?.access().state ?? "logged-out",
+    reloadFailure: (directory, componentId) => {
+      const reason = reloads.pendingFor(directory, componentId)
+      return reason?.code === "reload-failed" ? reason : undefined
+    },
   }
 const hubView = createHubViewService(hubViewDeps)
 

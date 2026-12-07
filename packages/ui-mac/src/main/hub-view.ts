@@ -100,6 +100,9 @@ export type HubViewDeps = {
   authFailure?(key: PackageScopeKey, componentId: string): ConnectorAuthFailure | undefined
   /** #1897:主进程的云能力就绪态;缺席(测试宿主)⇒ logged-out。 */
   cloudAccess?(): CloudAccessStateV1
+  /** #1994 §4.3.1:引擎**明确报告失败**的那次重载(reload-coordinator 的 `reload-failed`,按组件 id 归属)。在途或等待中的重载
+   *  不是卡片输入,这里只给失败;缺席 = 无。 */
+  reloadFailure?(directory: string, componentId: string): HubStateReason | undefined
   fetch?: typeof fetch
   timeoutMs?: number
 }
@@ -649,9 +652,11 @@ export function createHubViewService(deps: HubViewDeps): HubViewService {
     if (node.kind === "plugin") return hostCodeReadiness(hostCode.find((item) => item.packageId === graph.packageId && item.scopeKey === key.scopeKey), auth)
     if (node.kind === "skill" || node.kind === "agent" || node.kind === "command" || node.kind === "cloud") {
       const verdict = await verify({ id: node.componentId, name: node.name, kind: node.kind, scope: graph.effect ? "project" : "global" } as InventoryRow, directory, project, reads)
-      return verdict.ok
-        ? { readiness: { auth, connection: { kind: "not_applicable" }, loaded: "loaded" }, observed: true }
-        : { readiness: { auth, connection: { kind: "not_applicable" }, loaded: "unknown" }, observed: false }
+      if (verdict.ok) return { readiness: { auth, connection: { kind: "not_applicable" }, loaded: "loaded" }, observed: true }
+      // 核验没过 + 引擎明确报告了这个组件的重载失败 = 真实失败,照常覆盖(⇒ 未能启用);没有这个报告 = 没拿到新证据,沿用上次稳态。
+      if (deps.reloadFailure?.(directory, node.componentId))
+        return { readiness: { auth, connection: { kind: "not_applicable" }, loaded: "failed" }, observed: true }
+      return { readiness: { auth, connection: { kind: "not_applicable" }, loaded: "unknown" }, observed: false }
     }
     return { readiness: { auth, connection: { kind: "not_applicable" }, loaded: "not_applicable" }, observed: true }
   }

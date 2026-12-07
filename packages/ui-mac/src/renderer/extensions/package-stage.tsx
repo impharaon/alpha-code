@@ -40,6 +40,9 @@ function actionLabel(action: StageAction, status: ExtensionStatusProjectionV1): 
 
 /** 投影 ⇒ 两行状态。没有账户、也没有要连的工具(纯技能 / 指令包)时返回空数组 —— 不画这一段。 */
 export function stageStatusRows(status: ExtensionStatusProjectionV1, credential: StageCredential): StageRow[] {
+  // A disabled package carries no observed readiness (main skips its checks): no stage rows, so the manage page keeps the
+  // account rows read from the real authorization instead of claiming a key is saved.
+  if (status.display.state === "disabled") return []
   const { auth, connection } = status.readiness
   const actions = (allowed: readonly StageAction[]) =>
     status.display.actions.filter((action): action is StageAction => (allowed as readonly string[]).includes(action)).map((action) => ({ action, label: actionLabel(action, status) }))

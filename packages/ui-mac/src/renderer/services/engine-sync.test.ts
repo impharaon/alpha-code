@@ -16,6 +16,7 @@ import { requestFingerprint } from "../../shared/permission-fingerprint"
 import { toPermissionRequest } from "../../shared/engine-types"
 import { turnDiffsOf } from "../codepuppy-ui/session-rail/review/review-turn-diffs"
 import { SESSION_DEFAULT_AGENT_KEY } from "../../shared/permission-tier"
+import { createInboxQueue, inboxEventOf } from "../features/session-dock/inbox-queue"
 
 const D = "/work/app"
 const S = "ses_1"
@@ -355,6 +356,34 @@ describe("engine sync: live projection into the directory store", () => {
     // 撤回的那条改回输入框后重新排队:同一 id 再出现,不被「已发过」挡掉。
     event("session.inbox.enqueued", { inboxID: "msg_z", item: { type: "user", payload: { text: "later, edited" } } })
     await waitFor(() => (state.part.msg_z?.[0] as { text?: string } | undefined)?.text === "later, edited", "re-queued bubble")
+    sync.dispose()
+  })
+
+  // #1994 design §4.6:排队栏只听 sync.on;四类收件箱事件原样到达订阅者,排队栏不再等别的事件才刷新。
+  test("#1994 the four inbox events reach sync.on subscribers, and the queue bar follows them", async () => {
+    const { sync, seen, event } = await connected()
+    const queue = createInboxQueue({ api: { list: async () => [], cancel: async () => {}, setDelivery: async () => {}, interrupt: async () => {} }, sessionID: S, onChange: () => {} })
+    const off = sync.on((_directory, engineEvent) => {
+      const inbox = inboxEventOf(engineEvent)
+      if (inbox) queue.apply(inbox)
+    })
+    const inbox = () => seen.filter((item) => item.event.type.startsWith("session.inbox.")).map((item) => [item.directory, item.event.type])
+    event("session.inbox.enqueued", { inboxID: "msg_z", item: { type: "user", payload: { text: "later" }, delivery: "queue" } })
+    event("session.inbox.enqueued", { inboxID: "msg_y", item: { type: "user", payload: { text: "second" }, delivery: "queue" } })
+    await waitFor(() => queue.items().length === 2, "two queued")
+    event("session.inbox.delivery.changed", { inboxID: "msg_z", delivery: "steer" })
+    await waitFor(() => queue.items()[0]?.delivery === "steer", "steer")
+    event("session.inbox.delivered", { inboxID: "msg_z" })
+    event("session.inbox.cancelled", { inboxID: "msg_y" })
+    await waitFor(() => queue.items().length === 0, "delivered and cancelled leave")
+    expect(inbox()).toEqual([
+      [D, "session.inbox.enqueued"],
+      [D, "session.inbox.enqueued"],
+      [D, "session.inbox.delivery.changed"],
+      [D, "session.inbox.delivered"],
+      [D, "session.inbox.cancelled"],
+    ])
+    off()
     sync.dispose()
   })
 

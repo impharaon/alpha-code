@@ -6,7 +6,7 @@ import { installedPackageTree, pluginTreeDigest, sha256Hex, type CopiedPluginPac
 import { catalogFixture, catalogWithPackages, agentZip, nativePackageFixture, producerArchive } from "../../test-fixtures/catalog-v2/fixture"
 import { packageStoreFixture } from "../../test-component/package-store-fixture"
 import { commitCatalogPackage, prepareCatalogPackage, fetchPackageAsset } from "./packages-store/catalog"
-import { installDesktopPackageV1, createPackageAdmissionCoordinator, type PackageAdmissionDeps } from "./package-admission"
+import { installDesktopPackageV1, createPackageAdmissionCoordinator, splitPackageCredentialValues, type PackageAdmissionDeps } from "./package-admission"
 import { installedPackages, packageView } from "./packages-store/queries"
 import { hasPreinstalledTombstone, setComponentState, uninstallPackage } from "./packages-store/packages"
 import { packagesStore } from "./packages-store/service"
@@ -197,8 +197,12 @@ test("a platform package fetches its payload index, then only this host's ZIP, a
     return readRuntimeSnapshot(root)
   }
   expect(written(snapshot)?.packages.find(pkg => pkg.packageId === native.manifest.id)?.executables).toEqual({ dbtool: "bin/win32-x64/dbtool.exe" })
-  for (const executables of [{ dbtool: "../escape" }, { dbtool: "/bin/sh" }, { DBTOOL: "bin/win32-x64/dbtool.exe" }, ["bin"]])
-    expect(written({ ...snapshot, packages: snapshot.packages.map(pkg => pkg.packageId === native.manifest.id ? { ...pkg, executables } : pkg) })).toBeUndefined()
+  // #1994 §4.2.2: a malformed executable table isolates that package only; the rest of the snapshot is still read.
+  for (const executables of [{ dbtool: "../escape" }, { dbtool: "/bin/sh" }, { DBTOOL: "bin/win32-x64/dbtool.exe" }, ["bin"]]) {
+    const read = written({ ...snapshot, packages: snapshot.packages.map(pkg => pkg.packageId === native.manifest.id ? { ...pkg, executables } : pkg) })
+    expect(read).toBeDefined()
+    expect(read!.packages.find(pkg => pkg.packageId === native.manifest.id)).toBeUndefined()
+  }
 })
 
 test("a platform package stops before any download on a host without its build, and on an index that is not for its manifest", async () => {
@@ -261,3 +265,15 @@ test("ZIP fetching resets its idle timer per chunk, aborts a stalled stream and 
 })
 
 // `#1889`: seed-backed catalog installs are covered in first-party-seed.test.ts (the bundled-packages adapter is retired).
+
+// #1994 R1 #6:必填的(敏感)插件选项走 options[key],不被当成未声明的密钥。
+test("credential values split into declared secrets and typed plugin options", () => {
+  const option = (key: string, type: "string" | "number" | "boolean", sensitive = false) => ({ kind: "option" as const, componentId: "c", prerequisiteId: `pkg#option:${key}`, serviceName: "s", label: key, key, type, description: "", required: true, sensitive, configured: false })
+  const items = [option("token", "string", true), option("port", "number"), option("verbose", "boolean"), { kind: "secret" as const, componentId: "c", prerequisiteId: "api-key", serviceName: "s", label: "API Key", saved: false }]
+  expect(splitPackageCredentialValues({ "pkg#option:token": "t0k", "pkg#option:port": "8080", "pkg#option:verbose": "true", "api-key": "k" }, items)).toEqual({
+    secrets: { "api-key": "k" },
+    options: { token: "t0k", port: 8080, verbose: true },
+  })
+  expect(splitPackageCredentialValues({ "pkg#option:port": "eighty" }, items)).toBeUndefined()
+  expect(splitPackageCredentialValues({ "pkg#option:verbose": "yes" }, items)).toBeUndefined()
+})

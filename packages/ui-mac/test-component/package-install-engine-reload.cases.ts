@@ -310,6 +310,8 @@ const { codepuppySidecar } = registerExtIpcHandlers(
   undefined,
   // DESIGN-v033-core-reliability §4.5:生产接的是 server.ts 的 refreshConfiguredEgressDestinations;这里用同一组生产派生函数。
   () => { egressRefreshes++; setConfiguredEgressDestinations(deriveMcpEgressDestinations(installedMcpDestinations())) },
+  // #1994:`extensions-*` 只认产品窗口;这里的产品窗口就是下面那个渲染端替身。
+  (senderId) => senderId === SENDER.id,
 )
 const globalRoot = codepuppyGlobalRoot()
 /** `#1529`:main 发往 ext 调度器的重载请求 —— 「装完有没有让引擎重扫」的判据。 */
@@ -384,6 +386,14 @@ Object.defineProperty(window, "api", {
         if (property in target) return target[property]
         // 缺一个方法就大声说出来 —— 静默 undefined 会把「renderer 根本没接上」伪装成 no-op。
         throw new Error(`ext IPC method not stubbed in this case file: ${String(property)}`)
+      },
+    }),
+    // #1994 §4.3.1:已装包的卡片读 main 的唯一状态投影。与 preload 同形:每个方法 = 同名 `extensions-*` 生产 handler,
+    // 变更推送接 main 的真 onViewChanged。缺了它,卡片会静默退回旧推导,测的就不是生产路径。
+    extensions: new Proxy({} as Record<string, unknown>, {
+      get(_target, property: string) {
+        if (property === "onStatusChanged") return (cb: () => void) => codepuppySidecar.onViewChanged(cb)
+        return (...args: unknown[]) => call(`extensions-${property.replace(/[A-Z]/g, (letter) => "-" + letter.toLowerCase())}`, ...args)
       },
     }),
   },

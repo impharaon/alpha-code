@@ -24,7 +24,7 @@ import { injectCodePuppyConfig } from "../src/main/codepuppy-config-injection"
 import { writeEngineConfigForFork } from "../src/main/engine-explicit-config"
 import { secretFilePath, secretFileRef } from "../src/main/codepuppy-secret-files"
 import { handOverCredentials, startCredentials } from "./credential-table"
-import { buildHubRequestReply, buildHubViewReply, buildNativeFileSyncReply, buildPackageManagerControlReply, buildSourcesSearchReply, buildWriteScopeReply, parseNativeFileSync, parseWriteScopeRequest } from "../src/main/codepuppy-sidecar-messages"
+import { buildHubInstallSubjectReply, buildHubRequestReply, buildHubStatusReply, buildHubViewReply, buildNativeFileSyncReply, buildPackageManagerControlReply, buildSourcesSearchReply, buildWriteScopeReply, parseNativeFileSync, parseWriteScopeRequest } from "../src/main/codepuppy-sidecar-messages"
 import { plannedWritableTarget } from "../src/main/process-fence-plan"
 import type { EngineFetch } from "../src/main/in-process-engine"
 import { engineProjectTrust } from "../src/main/engine-project-trust"
@@ -144,7 +144,7 @@ function fakeMainPort() {
   const listeners: Array<(event: { data: unknown }) => void> = []
   const row = { id: "mcp:github", scope: null, name: "github", kind: "mcp", displayName: "GitHub", description: "repos", installed: false, enabled: false, state: "not-installed", authorization: "none" }
   holder.parentPort = {
-    postMessage: (message: { type: string; id: number; directory?: string }) =>
+    postMessage: (message: { type: string; id: number; directory?: string; ref?: string }) =>
       queueMicrotask(async () => {
         fakeMainReceived.push(message)
         if (message.type === "codepuppy.package.location.ready") for (const listener of locationReadyListeners) listener()
@@ -153,6 +153,11 @@ function fakeMainPort() {
             ? buildHubViewReply(message.id, { view: { directory: message.directory ?? "", rows: [row as never], warnings: [] } })
             : message.type === "codepuppy.hub.request.request"
               ? buildHubRequestReply(message.id, { record: null })
+              // #1994:状态读 main 的唯一投影(这台沙箱里什么都没装);安装卡上的名称与来源由 main 核实(目录里只有 mcp:github)。
+              : message.type === "codepuppy.hub.status.request"
+                ? buildHubStatusReply(message.id, { items: [] })
+              : message.type === "codepuppy.hub.install-subject.request"
+                ? buildHubInstallSubjectReply(message.id, message.ref === row.id ? { ok: true, subject: { name: row.displayName, source: "catalog" }, referenceDigest: "sha256:" + "c".repeat(64) } : { ok: false, code: "unknown_entry" })
               : message.type === "codepuppy.sources.search.request"
                 ? buildSourcesSearchReply(message.id, { error: "no sources in this sandbox" })
                 // As main answers a generation without the package-manager fence: the Shell keeps its original spawn at once.

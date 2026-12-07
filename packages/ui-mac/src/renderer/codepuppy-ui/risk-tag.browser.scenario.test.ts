@@ -1,5 +1,7 @@
 // `#1314` 风险标签的真浏览器判据(AC-01 与已批稿对比、AC-02 在渲染结果上不是低危):
-//   ① 与已批组件稿 docs/design/2026-11-13-1314-risk-tag/frame.html 逐项比较**计算样式**(浅 / 深 × 五档);
+//   ① 能力授权框的标签与已批组件稿 docs/design/2026-11-13-1314-risk-tag/frame.html 逐项比较**计算样式**;
+//      批准卡自 #1994 起是设计系统的 ApprovalDockCard + RiskTag(样张 docs/design/2026-12-07-1994-ux-convergence),
+//      五档文字照旧,样式归设计系统令牌,不再与 #1314 的旧面板稿逐项比较;
 //   ② 几何:标题行高度不因标签变化、宽 440 时标签留在标题行内不换行、正文滚动时标签不动、授权框里标签与稿同大且留在行内、可读名称含档位;
 //   ③ 对比度:浅 / 深 × 五档文字对比度 ≥ 4.5(与稿里实时量的同一算法:背景沿祖先逐层合成)。
 // 形制同 tooltip.browser.test.ts:test-visual 的 vite + playwright-core + 本机 Chrome(CHROMIUM_PATH 或 macOS 默认路径)。
@@ -44,7 +46,11 @@ type Level = "low" | "medium" | "high" | "critical" | "unknown"
 type Theme = "light" | "dark"
 const LEVELS: Level[] = ["low", "medium", "high", "critical", "unknown"]
 const THEMES: Theme[] = ["light", "dark"]
-// 批准面板的分类参数(test-visual/main.tsx 的 ?risk=):unknown 取「请求不带分类」。
+// 批准卡的分类参数(test-visual/main.tsx 的 ?risk=):unknown 取「请求不带分类」。
+// 设计系统 RiskTag 的强度类:极高与高同一强度色,靠文字区分。
+const DS_LEVEL: Record<Level, string> = { low: "low", medium: "mid", high: "high", critical: "high", unknown: "unknown" }
+/** 批准卡标题行里的风险标签(#1994:ApprovalDockCard 的 .ui-approval-h)。 */
+const APPROVAL_TAG = "[data-codepuppy-permission-panel] .ui-approval-h .ui-risk"
 const RISK_PARAM: Record<Level, string> = { low: "low", medium: "medium", high: "high", critical: "critical", unknown: "none" }
 const TEXT: Record<Level, string> = { low: "低风险", medium: "中风险", high: "高风险", critical: "极高风险", unknown: "风险未知" }
 
@@ -72,10 +78,10 @@ const TAG_FACTS = `(tag) => {
   const style = {}
   for (const k of ["paddingTop", "paddingRight", "paddingBottom", "paddingLeft", "borderTopLeftRadius", "fontFamily", "fontSize", "fontWeight", "letterSpacing", "lineHeight", "color", "backgroundColor", "boxShadow", "whiteSpace", "flexShrink", "flexGrow"]) style[k] = cs[k]
   const rect = tag.getBoundingClientRect()
-  return { style, text: tag.textContent, level: tag.dataset.level, contrast: ratio(rgba(cs.color), fill), height: rect.height, width: rect.width }
+  return { style, text: tag.textContent, level: tag.dataset.level, classes: [...tag.classList], contrast: ratio(rgba(cs.color), fill), height: rect.height, width: rect.width }
 }`
 
-type Facts = { style: Record<string, string>; text: string; level: string; contrast: number; height: number; width: number }
+type Facts = { style: Record<string, string>; text: string; level: string; classes: string[]; contrast: number; height: number; width: number }
 const tagFacts = (page: Page, selector: string): Promise<Facts> => page.locator(selector).first().evaluate(new Function(`return (${TAG_FACTS})`)() as never)
 
 async function frameFacts(theme: Theme) {
@@ -83,55 +89,49 @@ async function frameFacts(theme: Theme) {
   await page.goto(frameURL, { waitUntil: "load" })
   if (theme === "dark") await page.click("#themeSeg button[data-theme='dark']")
   await page.waitForTimeout(200)
-  const tags = {} as Record<Level, Facts>
-  for (const level of LEVELS) tags[level] = await tagFacts(page, `#variant-table .a-risk-tag[data-level="${level}"]`)
-  const header = await page.locator("#placement .a-permission-panel-header").first().evaluate((node) => node.getBoundingClientRect().height)
-  // 稿里放在标题行 / 能力行(flex 子项)里的标签:行内排版的表格单元里量不到真实的盒高,取这两处。
-  const headerTag = await tagFacts(page, '#placement .a-permission-panel-header .a-risk-tag[data-level="high"]')
+  // 稿里放在能力行(flex 子项)里的标签:行内排版的表格单元里量不到真实的盒高,取这一处。
   const authzTag = await tagFacts(page, '#placement-authz .a-risk-tag[data-level="high"]')
   await page.close()
-  return { tags, header, headerTag, authzTag }
+  return { authzTag }
 }
 
 const report: Record<string, unknown> = {}
 
 describe("#1314 风险标签 · 真浏览器", () => {
   for (const theme of THEMES) {
-    test(`${theme}:五档与已批 frame.html 计算样式逐项相等,文字对比度 ≥ 4.5`, async () => {
-      const frame = await frameFacts(theme)
+    test(`${theme}:批准卡五档标签文字与强度类正确,文字对比度 ≥ 4.5;「风险未知」不是绿也不是红`, async () => {
       const rows: Record<string, unknown>[] = []
       for (const level of LEVELS) {
         const page = await open(1280, 860, `scene=approval&risk=${RISK_PARAM[level]}`, theme)
-        const real = await tagFacts(page, ".a-permission-panel-header .a-risk-tag")
+        const real = await tagFacts(page, APPROVAL_TAG)
         await page.screenshot({ path: resolve(evidence, `approval-${level}-${theme}.png`) })
         await page.close()
-        expect(real.level).toBe(level)
+        expect(real.classes, `${theme} ${level}`).toContain(DS_LEVEL[level])
         expect(real.text).toBe(TEXT[level])
-        expect(real.style, `${theme} ${level}`).toEqual(frame.tags[level].style)
         expect(real.contrast, `${theme} ${level} 对比度`).toBeGreaterThanOrEqual(4.5)
-        rows.push({ level, contrast: Number(real.contrast.toFixed(2)), frame: Number(frame.tags[level].contrast.toFixed(2)), height: real.height })
+        rows.push({ level, contrast: Number(real.contrast.toFixed(2)), height: real.height })
       }
-      // 分类器兜底(critical/unknown,真分类器输出)渲染出来也是「风险未知」:描边、不填色,不是绿也不是红。
+      // 分类器兜底(critical/unknown,真分类器输出)渲染出来也是「风险未知」:不是绿也不是红。
       const fallback = await open(1280, 860, "scene=approval&risk=unknown", theme)
-      const unknown = await tagFacts(fallback, ".a-permission-panel-header .a-risk-tag")
+      const unknown = await tagFacts(fallback, APPROVAL_TAG)
       await fallback.close()
-      expect(unknown.level).toBe("unknown")
-      expect(unknown.style.backgroundColor).toBe("rgba(0, 0, 0, 0)")
+      expect(unknown.classes).toContain("unknown")
+      expect(unknown.text).toBe("风险未知")
       expect(unknown.style.color).not.toBe((await frameTokenColors(theme)).success)
       expect(unknown.style.color).not.toBe((await frameTokenColors(theme)).error)
       report[`contrast-${theme}`] = rows
     }, 120_000)
   }
 
-  test("几何:宽 440 下标题行高度不因标签变化(= 稿),标签在标题行内、标题右侧、不换行、垂直居中", async () => {
-    const frame = await frameFacts("light")
-    const page = await open(488, 860, "scene=approval&risk=high", "light") // 视口 488 ⇒ 输入框 440 ⇒ 面板 440(稿的最窄情形)
+  test("几何:宽 440 下标题行高度不因标签变化,标签在标题行内、标题右侧、不换行、垂直居中;三键单行靠右", async () => {
+    const page = await open(488, 860, "scene=approval&risk=high", "light") // 视口 488 ⇒ 输入框 440 ⇒ 面板 440(样张的标准宽)
     const m = await page.evaluate(() => {
       const root = document.querySelector<HTMLElement>(".a-permission-panel-root")!
       const panel = root.querySelector<HTMLElement>(".a-permission-panel")!
-      const header = panel.querySelector<HTMLElement>(".a-permission-panel-header")!
-      const title = header.querySelector<HTMLElement>(".a-permission-panel-title")!
-      const tag = header.querySelector<HTMLElement>(".a-risk-tag")!
+      const header = panel.querySelector<HTMLElement>(".ui-approval-h")!
+      const title = header.querySelector<HTMLElement>("b")!
+      const tag = header.querySelector<HTMLElement>(".ui-risk")!
+      const buttons = [...panel.querySelectorAll<HTMLElement>(".ui-approval-f [data-approval-decision]")]
       const r = (e: Element) => e.getBoundingClientRect()
       const withTag = r(header).height
       tag.style.display = "none"
@@ -149,35 +149,39 @@ describe("#1314 风险标签 · 真浏览器", () => {
         titleMid: r(title).top + r(title).height / 2,
         tag: { top: r(tag).top, bottom: r(tag).bottom, left: r(tag).left, right: r(tag).right, height: r(tag).height },
         titleLines: Math.round(r(title).height / parseFloat(getComputedStyle(title).lineHeight)),
+        buttons: buttons.map((button) => ({ decision: button.dataset.approvalDecision, top: r(button).top, right: r(button).right })),
+        footerRight: r(panel.querySelector(".ui-approval-f")!).right - parseFloat(getComputedStyle(panel.querySelector(".ui-approval-f")!).paddingRight),
       }
     })
-    report.geometry440 = { ...m, frameHeader: frame.header, frameTagHeight: frame.headerTag.height }
+    report.geometry440 = m
     await page.screenshot({ path: resolve(evidence, "approval-440.png") })
     await page.close()
     expect(Math.abs(m.panelWidth - 440)).toBeLessThan(0.5) // 先证明量的是 440 宽
     expect(Math.abs(m.withTag - m.withoutTag)).toBeLessThan(0.01) // 加标签后标题行一样高
-    expect(Math.abs(m.withTag - frame.header)).toBeLessThan(0.05) // 与稿一样高(稿里 31.75)
     expect(m.titleLines).toBe(1)
+    // #1994 DESIGN §4.5.2:440 宽下 拒绝 / 允许一次 / 始终允许 单行、靠右。
+    expect(m.buttons.map((button) => button.decision)).toEqual(["deny", "allow_once", "allow_always"])
+    expect(new Set(m.buttons.map((button) => Math.round(button.top))).size).toBe(1)
+    expect(Math.abs(m.buttons[2]!.right - m.footerRight)).toBeLessThan(0.5)
     expect(m.tag.left).toBeGreaterThanOrEqual(m.titleRight)
     expect(m.tag.right).toBeLessThanOrEqual(m.headerRight + 0.01)
     expect(m.tag.top).toBeGreaterThanOrEqual(m.headerTop)
     expect(m.tag.bottom).toBeLessThanOrEqual(m.headerBottom)
-    expect(Math.abs(m.tag.height - frame.headerTag.height)).toBeLessThan(0.5) // 单行,与稿同高
     expect(Math.abs(m.tag.top + m.tag.height / 2 - m.titleMid)).toBeLessThanOrEqual(1)
   }, 120_000)
 
   test("长命令:正文在面板里滚动,标题行里的标签不动、一直在视野内;可读名称含档位", async () => {
     const page = await open(488, 860, "scene=approval&risk=exfil&long=1", "light")
     const before = await page.evaluate(() => {
-      const body = document.querySelector<HTMLElement>(".a-permission-panel-body")!
-      const tag = document.querySelector<HTMLElement>(".a-permission-panel-header .a-risk-tag")!
+      const body = document.querySelector<HTMLElement>("[data-codepuppy-permission-panel] .ui-approval-b")!
+      const tag = document.querySelector<HTMLElement>("[data-codepuppy-permission-panel] .ui-approval-h .ui-risk")!
       return { overflow: body.scrollHeight - body.clientHeight, top: tag.getBoundingClientRect().top }
     })
     expect(before.overflow).toBeGreaterThan(0) // 先证明正文真的在滚
     const after = await page.evaluate(() => {
-      const body = document.querySelector<HTMLElement>(".a-permission-panel-body")!
+      const body = document.querySelector<HTMLElement>("[data-codepuppy-permission-panel] .ui-approval-b")!
       body.scrollTop = body.scrollHeight
-      const tag = document.querySelector<HTMLElement>(".a-permission-panel-header .a-risk-tag")!
+      const tag = document.querySelector<HTMLElement>("[data-codepuppy-permission-panel] .ui-approval-h .ui-risk")!
       const rect = tag.getBoundingClientRect()
       return { scrolled: body.scrollTop, top: rect.top, visible: rect.top >= 0 && rect.bottom <= window.innerHeight }
     })

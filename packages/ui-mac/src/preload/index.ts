@@ -378,6 +378,24 @@ const api: ElectronAPI = {
       return () => ipcRenderer.removeListener("ext-hub-view-changed", handler)
     },
   },
+  extensions: {
+    status: (query) => ipcRenderer.invoke("extensions-status", query),
+    install: (reference, scope) => ipcRenderer.invoke("extensions-install", reference, scope),
+    saveCredentials: (input) => ipcRenderer.invoke("extensions-save-credentials", input),
+    cancelPrerequisite: (input) => ipcRenderer.invoke("extensions-cancel-prerequisite", input),
+    reconnect: (input) => ipcRenderer.invoke("extensions-reconnect", input),
+    resetOAuthClient: (input) => ipcRenderer.invoke("extensions-reset-oauth-client", input),
+    trackOAuthAttempt: (input) => ipcRenderer.invoke("extensions-track-oauth-attempt", input),
+    reportOAuthFailure: (input) => ipcRenderer.invoke("extensions-report-oauth-failure", input),
+    discoverExternalCandidates: (input) => ipcRenderer.invoke("extensions-discover-external-candidates", input),
+    importSelectedCandidates: (input) => ipcRenderer.invoke("extensions-import-selected-candidates", input),
+    diagnostics: (query?: { directory?: string }) => ipcRenderer.invoke("extensions-diagnostics", query),
+    onStatusChanged: (cb) => {
+      const handler = () => cb()
+      ipcRenderer.on("ext-hub-view-changed", handler)
+      return () => ipcRenderer.removeListener("ext-hub-view-changed", handler)
+    },
+  },
   account: {
     summary: () => ipcRenderer.invoke("account-summary"),
     transactions: (limit) => ipcRenderer.invoke("account-transactions", limit),

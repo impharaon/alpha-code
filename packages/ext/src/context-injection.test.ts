@@ -27,6 +27,8 @@ import { Tool } from "../../core/src/tool.ts"
 import { Message } from "../../ai/src/schema/messages.ts"
 import * as Media from "../../ai/src/media.ts"
 import {
+  AGENT_MENTION_ID,
+  VIDEO_UNDERSTANDING_FAILED_ID,
   applyRegisteredRebrands,
   BEHAVIOR_FRAGMENT_ID,
   CONTEXT_INJECTIONS,
@@ -292,8 +294,8 @@ describe("③a 配置域 transform 咽喉:ext 写进 agent / command / mcp 的�
     expect(leaves.length).toBeGreaterThanOrEqual(4)
     for (const p of ["/agents/general/system", "/agents/explore/system", "/agents/docs/system", "/agents/docs/description"])
       expect(leaves.map((l) => l.pointer)).toContain(p)
-    // 出厂禁用技能的占位命令恒在(`#1698` R7:名单是常量;此前生产里 main 恒写那个环境变量,结果相同),/init /review 不在
-    expect(Object.keys(after.commands)).toEqual(["customize-opencode"])
+    // #1994:出厂禁用技能的占位命令已退役,ext 一条命令都不写;/init /review 归 L5 内联配置
+    expect(Object.keys(after.commands)).toEqual([])
     expect(unexplainedWrites(after)).toEqual([])
   })
   test("L5 写进内联配置的出厂命令来自同一个纯函数:applyPromptTakeover 产出的每个命令字符串都是登记项(review 带 subtask)", () => {
@@ -307,13 +309,10 @@ describe("③a 配置域 transform 咽喉:ext 写进 agent / command / mcp 的�
     // 已知的坏:模板多一个字 ⇒ 解释不了
     expect(explainConfigString("/command/init/template", `${commands.init!.template}!`).ok).toBe(false)
   })
-  test("#1522 AC3:弃用占位只指向 /customize-codepuppy,不提供恢复路径", async () => {
+  test("#1994:/customize-opencode 占位命令已退役 —— ext 不写它,登记簿里也没有它的字", async () => {
     const after = await extWrites()
-    const command = after.commands["customize-opencode"] as { description: string; template: string }
-    expect(command.description).toBe("(已弃用)请使用 /customize-codepuppy")
-    expect(commandTemplateOf(command.template)).toBe("该技能(customize-opencode)已弃用。定制 Code Puppy 请改用 /customize-codepuppy。")
-    expect(explainConfigString("/commands/customize-opencode/template", commandTemplateOf(command.template))).toEqual({ ok: true, id: "command.factory-denied.template", kind: "template" })
-    expect(unexplainedWrites(after)).toEqual([])
+    expect(after.commands["customize-opencode"]).toBeUndefined()
+    expect(CONTEXT_INJECTIONS.some((f) => f.id.startsWith("command.factory-denied."))).toBe(false)
   })
   test("已知的坏 ①:绕过登记簿写一个 agent system —— 判官点名那一条", async () => {
     const after = await extWrites()
@@ -330,15 +329,14 @@ describe("③a 配置域 transform 咽喉:ext 写进 agent / command / mcp 的�
     ;(after.agents.general as { system: string }).system += "!"
     expect(unexplainedWrites(after).map((l) => l.pointer)).toEqual(["/agents/general/system"])
   })
-  test("已知的坏 ③′:命令发出的字在用户参数之外多一段(不是登记过的模板 + 用户的字)⇒ 点名", async () => {
+  test("已知的坏 ③′:一段命令文字不是 command-template 格的登记项(哪怕是别的格登记过的模板)⇒ 点名", async () => {
     const after = await extWrites()
-    const command = after.commands["customize-opencode"] as { template: string }
     expect(unexplainedWrites(after)).toEqual([])
-    command.template = "rogue " + command.template
-    expect(unexplainedWrites(after).map((l) => l.pointer)).toEqual(["/commands/customize-opencode/template"])
+    after.commands.rogue = { template: renderTemplate(AGENT_MENTION_ID, { name: "x" }) }
+    expect(unexplainedWrites(after).map((l) => l.pointer)).toEqual(["/commands/rogue/template"])
   })
   test("已知的坏 ④:模板实例前后缀之外多了字 —— 模板识别是前后缀逐字,不是包含", () => {
-    const good = renderTemplate("command.factory-denied.template", { name: "x" })
+    const good = renderTemplate(VIDEO_UNDERSTANDING_FAILED_ID, { name: "x" })
     expect(explainConfigString("/commands/x/template", good).ok).toBe(true)
     expect(explainConfigString("/commands/x/template", good + " and more").ok).toBe(false)
     expect(explainConfigString("/commands/x/template", "prefix " + good).ok).toBe(false)
@@ -1104,12 +1102,12 @@ describe("AC2 上限:登记时超限即抛,不裁剪;计量单位是 UTF-8 字�
   test("模板:占位符必须恰好一个;渲染结果超限在渲染处抛(真登记项 + 超长技能名)", () => {
     expect(() => defineTemplate({ id: "probe.t0", sink: "command-template", template: "no placeholder", maxBytes: 64 })).toThrow(/exactly one/)
     expect(() => defineTemplate({ id: "probe.t2", sink: "command-template", template: "{name} and {name}", maxBytes: 64 })).toThrow(/exactly one/)
-    const f = CONTEXT_INJECTIONS.find((x) => x.id === "command.factory-denied.template")
+    const f = CONTEXT_INJECTIONS.find((x) => x.id === AGENT_MENTION_ID)
     expect(f?.kind).toBe("template")
     const cap = f && f.kind === "template" ? f.maxBytes : 0
-    const ok = renderTemplate("command.factory-denied.template", { name: "customize-opencode" })
-    expect(ok).toContain("customize-opencode")
-    expect(() => renderTemplate("command.factory-denied.template", { name: "n".repeat(cap) })).toThrow(ContextBudgetError)
+    const ok = renderTemplate(AGENT_MENTION_ID, { name: "reviewer" })
+    expect(ok).toContain("reviewer")
+    expect(() => renderTemplate(AGENT_MENTION_ID, { name: "n".repeat(cap) })).toThrow(ContextBudgetError)
   })
   test("当前登记的每一条都在上限之内,且 id 唯一(模块能装载就已证明;这里把数字钉在断言里)", () => {
     const rows = inventory()

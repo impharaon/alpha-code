@@ -139,3 +139,79 @@ describe("tool policy client (main) —— 插件 RPC", () => {
     expect(seen).toHaveLength(0)
   })
 })
+
+// #1994 (DESIGN §4.5.1, orchestrator ruling r1): the same four channels carry Settings' 全局 scope and the capability rules main owns.
+describe("tool policy client (main) —— #1994 作用域与能力规则", () => {
+  const record = { selector: { level: "class", class: "plugin" }, state: "ask" } as const
+  const selector = { level: "tool", canonical: "builtin::write" } as const
+  const memoryStore = () => {
+    const calls: unknown[][] = []
+    const rules = new Map<string, { action: string; resource: string; effect: "allow"; at: string }[]>()
+    return {
+      calls,
+      rules,
+      read: (scope: { workspaceKey: string }) => (calls.push(["read", scope]), rules.get(scope.workspaceKey) ?? []),
+      add: async (scope: { workspaceKey: string }, added: readonly { action: string; resource: string }[]) => {
+        calls.push(["add", scope, added])
+        rules.set(scope.workspaceKey, added.map((rule) => ({ ...rule, effect: "allow" as const, at: "2026-12-07T00:00:00.000Z" })))
+        return { ok: true as const }
+      },
+      remove: async (scope: unknown, rule: unknown) => (calls.push(["remove", scope, rule]), { ok: true as const }),
+      clear: async (scope: unknown) => (calls.push(["clear", scope]), { ok: true as const }),
+    }
+  }
+
+  test("{ kind: \"user\" } 让 ext 读写用户全局分区;缺省按目录所在位置(请求体不带 scope)", async () => {
+    const { fetch, seen } = fetchFor(({ url }) => json(200, url.pathname.endsWith("/inventory") ? { output: inventoryBody } : url.pathname.endsWith("/reset") ? { output: { workspace: "user-global" } } : {}))
+    const client = createToolPolicyClient({ awaitServer: async () => server, fetch })
+    const user = { kind: "user" } as const
+    await client.inventory({ directory, scope: user })
+    await client.setRecord({ directory, scope: user, record })
+    await client.removeRecord({ directory, scope: user, selector })
+    await client.reset({ directory, scope: user })
+    await client.setRecord({ directory, scope: { kind: "project", directory }, record })
+    expect(seen.map((s) => JSON.parse(s.body!))).toEqual([
+      { input: { scope: "user" } },
+      { input: { record, scope: "user" } },
+      { input: { selector, scope: "user" } },
+      { input: { scope: "user" } },
+      { input: record },
+    ])
+  })
+
+  test("清单带上这一分区的能力规则;分区来自清单(项目 → 项目作用域,user-global → 用户作用域);规则文件坏了如实标出", async () => {
+    const store = memoryStore()
+    store.rules.set("prj_1", [{ action: "edit", resource: "src/*", effect: "allow", at: "2026-12-07T00:00:00.000Z" }])
+    store.rules.set("user-global", [{ action: "bash", resource: "git status *", effect: "allow", at: "2026-12-07T00:00:00.000Z" }])
+    const project = createToolPolicyClient({ awaitServer: async () => server, fetch: fetchFor(() => json(200, { output: inventoryBody })).fetch, capabilities: store })
+    const result = await project.inventory({ directory })
+    expect(result).toMatchObject({
+      ok: true,
+      capabilities: [
+        { scope: { kind: "project", projectID: "prj_1", workspaceKey: "prj_1" }, rules: [{ action: "edit", resource: "src/*" }] },
+        { scope: { kind: "user", workspaceKey: "user-global" }, rules: [{ action: "bash", resource: "git status *" }] },
+      ],
+    })
+    const global = createToolPolicyClient({ awaitServer: async () => server, fetch: fetchFor(() => json(200, { output: { ...inventoryBody, partition: { account: "anonymous", workspace: "user-global" } } })).fetch, capabilities: { ...store, read: () => undefined } })
+    expect(await global.inventory({ directory })).toEqual({ ok: true, inventory: expect.anything(), capabilities: [{ scope: { kind: "user", workspaceKey: "user-global" }, rules: [], unreadable: true }] })
+  })
+
+  test("能力规则的写与删不经引擎;形状不对(作用域 / 规则)是 invalid-record;没有存储是 not-wired;恢复默认清掉回报的那一分区", async () => {
+    const store = memoryStore()
+    const { fetch, seen } = fetchFor(({ url }) => json(200, url.pathname.endsWith("/reset") ? { output: { workspace: "prj_1" } } : {}))
+    const client = createToolPolicyClient({ awaitServer: async () => server, fetch, capabilities: store })
+    const scope = { kind: "project", projectID: "prj_1", workspaceKey: "prj_1" } as const
+    const rule = { action: "edit", resource: "src/*", effect: "allow" } as const
+    expect(await client.setRecord({ capabilityScope: scope, rules: [rule] })).toEqual({ ok: true })
+    expect(await client.removeRecord({ capabilityScope: scope, rule })).toEqual({ ok: true })
+    expect(seen).toHaveLength(0)
+    expect(await client.setRecord({ capabilityScope: { kind: "project", projectID: "prj_1", workspaceKey: "prj_2" }, rules: [rule] } as never)).toEqual({ ok: false, code: "invalid-record" })
+    expect(await client.setRecord({ capabilityScope: scope, rules: [] })).toEqual({ ok: false, code: "invalid-record" })
+    expect(await client.setRecord({ capabilityScope: scope, rules: [{ ...rule, effect: "deny" }] } as never)).toEqual({ ok: false, code: "invalid-record" })
+    expect(await client.removeRecord({ capabilityScope: scope, rule: { action: "edit" } } as never)).toEqual({ ok: false, code: "invalid-record" })
+    expect(await createToolPolicyClient({ awaitServer: async () => server, fetch }).setRecord({ capabilityScope: scope, rules: [rule] })).toEqual({ ok: false, code: "not-wired" })
+    expect(await client.reset({ directory })).toEqual({ ok: true })
+    expect(store.calls.map((call) => call[0])).toEqual(["add", "remove", "clear"])
+    expect(store.calls[2]).toEqual(["clear", scope])
+  })
+})

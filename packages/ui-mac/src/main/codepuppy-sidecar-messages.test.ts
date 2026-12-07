@@ -374,3 +374,39 @@ test("native source sync round-trips and drops malformed shapes", async () => {
   expect(parseNativeFileSyncReply({ id: 3, ok: true, states: [{ ...state, removed: "no" }] })).toBeUndefined()
   expect(parseNativeFileSyncReply({ id: 3, ok: false, code: "boom", message: "x" })).toBeUndefined()
 })
+
+// Fast layer, #1994: the snapshot notice carries a revision and nothing else; the sidecar derives the file from its own root.
+test("runtime snapshot notice accepts only a type and a non-negative integer revision", async () => {
+  const { parseRuntimeSnapshotChanged } = await import("./codepuppy-sidecar-messages")
+  expect(parseRuntimeSnapshotChanged({ type: "codepuppy.runtime-snapshot.changed", revision: 0 })).toEqual({ type: "codepuppy.runtime-snapshot.changed", revision: 0 })
+  expect(parseRuntimeSnapshotChanged({ type: "codepuppy.runtime-snapshot.changed", revision: 42 })).toEqual({ type: "codepuppy.runtime-snapshot.changed", revision: 42 })
+  for (const bad of [null, "x", { type: "codepuppy.runtime-snapshot.changed" }, { type: "codepuppy.runtime-snapshot.changed", revision: -1 }, { type: "codepuppy.runtime-snapshot.changed", revision: 1.5 }, { type: "codepuppy.runtime-snapshot.changed", revision: "1" },
+    { type: "codepuppy.runtime-snapshot.changed", revision: 1, path: "/elsewhere/runtime-snapshot.json" }, { type: "codepuppy.runtime-snapshot.change", revision: 1 }])
+    expect(parseRuntimeSnapshotChanged(bad)).toBeUndefined()
+})
+
+// #1994 AC-01:agent 读状态、诊断与安装主题的三条消息;坏形状整条作废。
+test("#1994 hub status / diagnostics / install-subject round-trip; malformed shapes are discarded", async () => {
+  const m = await import("./codepuppy-sidecar-messages")
+  expect(m.parseCodePuppySidecarInbound(m.buildHubStatusRequest({ id: 1, directory: "/w", packageId: "package:github", kind: "mcp" }))).toEqual({ type: "codepuppy.hub.status.request", id: 1, directory: "/w", packageId: "package:github", kind: "mcp" })
+  expect(m.parseCodePuppySidecarInbound({ type: "codepuppy.hub.status.request", id: 1, directory: "/w", extra: 1 })).toBeUndefined()
+  expect(m.parseCodePuppySidecarInbound(m.buildHubInstallSubjectRequest(2, "package:github"))).toEqual({ type: "codepuppy.hub.install-subject.request", id: 2, ref: "package:github" })
+  const item = { packageId: "package:github", scopeKey: "", state: "needs_auth", actions: ["authorize"], operation: "idle", observation: "current" as const }
+  expect(m.parseHubStatusReply(m.buildHubStatusReply(1, { items: [item] }))).toEqual({ type: "codepuppy.hub.status.reply", id: 1, items: [item] })
+  expect(m.parseHubStatusReply({ type: "codepuppy.hub.status.reply", id: 1, items: [{ ...item, observation: "maybe" }] })).toBeUndefined()
+  const subject = m.buildHubInstallSubjectReply(2, { ok: true, subject: { name: "GitHub", source: "catalog" }, referenceDigest: "sha256:" + "a".repeat(64) })
+  expect(m.parseHubInstallSubjectReply(subject)).toEqual(subject)
+  expect(m.parseHubInstallSubjectReply({ ...subject, subject: { name: "GitHub", source: "anywhere" } })).toBeUndefined()
+  expect(m.parseHubInstallSubjectReply(m.buildHubInstallSubjectReply(2, { ok: false, code: "unknown_entry" }))).toMatchObject({ ok: false, code: "unknown_entry" })
+})
+
+test("#1994 the diagnostics ring takes only the closed secret-mask fields from the ext's stderr line", async () => {
+  const { secretMaskDiagnosticsIn } = await import("./codepuppy-sidecar-messages")
+  const line = (record: Record<string, unknown>) => "[@codepuppy/ext] " + JSON.stringify(record)
+  const good = { event: "secret-mask.failed", phase: "read", errorCode: "EIO", sourceKind: "shell-capture", outcome: "call-hidden", tool: "shell" }
+  expect(secretMaskDiagnosticsIn("noise\n" + line(good), 5)).toEqual([{ at: 5, ...good } as never])
+  // 多出来的键、带空格的长文本、别的事件:一律丢弃,原文与路径进不了诊断环。
+  expect(secretMaskDiagnosticsIn(line({ ...good, message: "sk-live-123" }), 5)).toEqual([])
+  expect(secretMaskDiagnosticsIn(line({ ...good, errorCode: "/Users/me/.env not readable" }), 5)).toEqual([])
+  expect(secretMaskDiagnosticsIn(line({ ...good, event: "other" }), 5)).toEqual([])
+})

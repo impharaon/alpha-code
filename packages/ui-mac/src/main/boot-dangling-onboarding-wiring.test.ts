@@ -82,8 +82,9 @@ test("index.ts calls runBootDanglingSweep outside every TEST_ONBOARDING skip", (
 
   const mustStaySkipped = [
     "reconcilePreinstalledPackages",
-    "runGlobalEcosystemGate",
   ]
+  // #1994:启动导入弹窗退役,不得回到启动路径。
+  expect(source).not.toContain("runGlobalEcosystemGate")
   for (const symbol of mustStaySkipped) {
     expect(
       skipBodies.some((block) => block.body.includes(symbol)),

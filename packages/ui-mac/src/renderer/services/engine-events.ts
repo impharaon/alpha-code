@@ -33,6 +33,8 @@ const SESSION_INFO_EVENTS = sessionEvents(
 /** 2.x 不发 session.status / idle:回合以 execution.succeeded|failed|interrupted 收尾,在这里合成。 */
 export const TURN_END_EVENTS = set("session.execution.succeeded", "session.execution.failed", "session.execution.interrupted")
 export const TURN_DIFF_EVENTS = set("session.step.ended", ...TURN_END_EVENTS)
+/** #1994 design §4.6:四类收件箱事件除了投影时间线,也原样交给 sync.on 订阅者(排队栏)。 */
+const INBOX_EVENTS = set("session.inbox.enqueued", "session.inbox.delivered", "session.inbox.cancelled", "session.inbox.delivery.changed")
 const PASS_THROUGH = set("pty.created", "pty.updated", "pty.exited", "pty.deleted", "vcs.branch.updated", "reference.updated", "mcp.status.changed", "mcp.resources.changed")
 const WATCH_EVENTS: Record<string, "add" | "unlink" | "change"> = { added: "add", deleted: "unlink", modified: "change" }
 const SHELL_POLL_MS = 250
@@ -284,6 +286,7 @@ export function createProjector(
     if (type === "filesystem.changed") return emit(directory, { type: "file.watcher.updated", properties: { file: data.file, event: data.event } })
     if (!sessionID) return
     await phase(directory, sessionID, type, data, frame.created ?? Date.now())
+    if (INBOX_EVENTS.has(type)) emit(directory, { type, properties: type === "session.inbox.enqueued" ? { ...data, created: frame.created } : data } as EngineEvent)
 
     if (type === "session.created") return sessionInfo(directory, sessionID, "session.created")
     if (type === "session.deleted") return emit(directory, { type, properties: { sessionID, ...(sessions.has(sessionID) ? { info: sessions.get(sessionID) } : {}) } })

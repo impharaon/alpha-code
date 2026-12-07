@@ -56,6 +56,12 @@ Bun.plugin({
 
 const runtime = await import("../src/renderer/codepuppy-ui/session-rail/files/files-test-runtime")
 const { FILE_VIEWER_EXCERPT_BYTES, FILE_VIEWER_TEXT_MAX_BYTES } = await import("../src/shared/file-viewer")
+// happy-dom 不排版(矩形全是 0);原生视图占位量出零尺寸不认领(#1994 design §4.7),给它一个右栏大小的矩形。
+const layoutRect = HTMLElement.prototype.getBoundingClientRect
+HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
+  return this.classList.contains("pv-native-slot") ? new DOMRect(800, 80, 480, 640) : layoutRect.call(this)
+}
+
 const disposers: Array<() => void> = []
 
 afterEach(() => {
@@ -818,44 +824,58 @@ describe("native document: pushed load state, retry, missing content, PPTX swap"
   })
 })
 
-// #1926(DESIGN-v033-shell-layout-a11y §4.6):原生载体自带缩放条 —— 会话右栏与首页右栏经 NativeDocument 拥有同一条。
-// 默认适合宽度;「−」「+」按档位走(从适合宽度出发以 100% 为基准);「原始大小」= 100%;main 拒绝时留在原值。
-describe("#1926 native document zoom bar", () => {
-  const bar = (host: HTMLElement) => host.querySelector<HTMLElement>("[data-codepuppy-preview-zoom]")
-  const value = (host: HTMLElement) => bar(host)!.querySelector("[data-codepuppy-preview-zoom-value]")!.textContent
-  const byLabel = (host: HTMLElement, label: string) =>
-    [...bar(host)!.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.getAttribute("aria-label") === label || button.textContent === label)!
+// #1926(DESIGN-v033-shell-layout-a11y §4.6)/ #1994 design §4.7:原生载体的缩放不再是正文上方的一条,
+// 而是登记给右栏页签栏「⋯」的四项(适合宽度 / 原始大小 / 缩小 / 放大)。默认适合宽度;缩小 / 放大按档位走(从适合宽度
+// 出发以 100% 为基准);原始大小 = 100%;main 拒绝时留在原值。正文里没有缩放条、没有文件名头。
+describe("#1926 #1994 native document zoom through the preview menu", () => {
+  const preview = () => import("../src/renderer/features/preview/session-right-rail")
+  const menu = async (harness: { previewStore: () => unknown }) => {
+    const { previewMenuEntries } = await preview()
+    return previewMenuEntries(harness.previewStore() as never) as Array<{ kind?: string; label?: string; disabledReason?: { message: string }; onSelect?: () => void }>
+  }
+  const choose = async (harness: { previewStore: () => unknown }, label: string) => {
+    const item = (await menu(harness)).find((entry) => entry.label === label)
+    expect(item, `菜单里没有「${label}」`).toBeDefined()
+    item!.onSelect!()
+    await flushTimers()
+  }
+  const current = (harness: { previewStore: () => unknown }) =>
+    (harness.previewStore() as { viewerActions: () => { zoom?: { current: () => unknown } } }).viewerActions().zoom?.current()
 
-  test("就绪后才出现;默认适合宽度;+/− 按档位走并交给 main;原始大小 = 100%;适合宽度切回", async () => {
-    const harness = runtime.createViewerHarness({ files: {}, overlayLoad: "loading" })
+  test("就绪后才有缩放项;默认适合宽度;放大 / 缩小按档位走并交给 main;原始大小 = 100%;适合宽度切回;正文没有缩放条与文件名头", async () => {
+    const harness = runtime.createViewerHarness({ files: {}, overlayLoad: "loading", previewActions: true })
     const host = mount(harness.View)
     await flush()
     harness.viewer().open("report.pdf")
     await flushTimers()
-    expect(bar(host)).toBeNull()
+    expect((await menu(harness)).some((entry) => entry.label === "放大")).toBe(false)
     harness.setOverlayLoad("rp_1", "ready")
     harness.pushStatus("rp_1")
     await flushTimers()
 
-    expect(bar(host)!.getAttribute("role")).toBe("toolbar")
-    expect(value(host)).toBe("适合宽度")
-    expect(byLabel(host, "适合宽度").getAttribute("aria-pressed")).toBe("true")
+    expect(host.querySelector("[data-codepuppy-preview-zoom]")).toBeNull()
+    expect(host.querySelector(".a-fv-head")).toBeNull()
+    expect((await menu(harness)).filter((entry) => entry.label).map((entry) => entry.label)).toEqual([
+      "上一个文件",
+      "下一个文件",
+      "适合宽度",
+      "原始大小",
+      "缩小",
+      "放大",
+      "保存到…",
+      expect.any(String),
+      "用默认应用打开",
+    ])
+    expect(current(harness)).toEqual({ kind: "fit-width" })
 
-    byLabel(host, "放大").click()
-    await flushTimers()
-    byLabel(host, "放大").click()
-    await flushTimers()
-    byLabel(host, "缩小").click()
-    await flushTimers()
-    expect(value(host)).toBe("110%")
-    expect(byLabel(host, "适合宽度").getAttribute("aria-pressed")).toBe("false")
-    byLabel(host, "原始大小").click()
-    await flushTimers()
-    expect(value(host)).toBe("100%")
-    expect(byLabel(host, "原始大小").getAttribute("aria-pressed")).toBe("true")
-    byLabel(host, "适合宽度").click()
-    await flushTimers()
-    expect(value(host)).toBe("适合宽度")
+    await choose(harness, "放大")
+    await choose(harness, "放大")
+    await choose(harness, "缩小")
+    expect(current(harness)).toEqual({ kind: "percent", value: 110 })
+    await choose(harness, "原始大小")
+    expect(current(harness)).toEqual({ kind: "percent", value: 100 })
+    await choose(harness, "适合宽度")
+    expect(current(harness)).toEqual({ kind: "fit-width" })
     expect(harness.calls.overlayZoom).toEqual([
       { previewId: "rp_1", zoom: { kind: "percent", value: 110 } },
       { previewId: "rp_1", zoom: { kind: "percent", value: 125 } },
@@ -865,38 +885,51 @@ describe("#1926 native document zoom bar", () => {
     ])
   })
 
-  test("走到最大(300%)/ 最小(50%)再按不再请求", async () => {
-    const harness = runtime.createViewerHarness({ files: {} })
-    const host = mount(harness.View)
+  test("走到最大(300%)/ 最小(50%)那一项置灰并说明,不再请求", async () => {
+    const harness = runtime.createViewerHarness({ files: {}, previewActions: true })
+    mount(harness.View)
     await flush()
     harness.viewer().open("report.pdf")
     await flushTimers()
-    for (let i = 0; i < 9; i++) {
-      byLabel(host, "放大").click()
-      await flushTimers()
-    }
-    expect(value(host)).toBe("300%")
+    for (let i = 0; i < 7; i++) await choose(harness, "放大")
+    expect(current(harness)).toEqual({ kind: "percent", value: 300 })
+    expect((await menu(harness)).find((entry) => entry.label === "放大")?.disabledReason?.message).toBe("已经是最大")
     expect(harness.calls.overlayZoom.map((call) => (call.zoom.kind === "percent" ? call.zoom.value : 0))).toEqual([110, 125, 150, 175, 200, 250, 300])
-    byLabel(host, "原始大小").click()
-    await flushTimers()
-    for (let i = 0; i < 6; i++) {
-      byLabel(host, "缩小").click()
-      await flushTimers()
-    }
-    expect(value(host)).toBe("50%")
+    await choose(harness, "原始大小")
+    for (let i = 0; i < 4; i++) await choose(harness, "缩小")
+    expect(current(harness)).toEqual({ kind: "percent", value: 50 })
+    expect((await menu(harness)).find((entry) => entry.label === "缩小")?.disabledReason?.message).toBe("已经是最小")
     expect(harness.calls.overlayZoom.slice(8).map((call) => (call.zoom.kind === "percent" ? call.zoom.value : 0))).toEqual([90, 75, 67, 50])
   })
 
-  test("main 拒绝(视图已关、宿主页还在渲染、取不到阅读位置)⇒ 缩放条留在原值", async () => {
-    const harness = runtime.createViewerHarness({ files: {}, zoomResult: { ok: false } })
-    const host = mount(harness.View)
+  test("main 拒绝(视图已关、宿主页还在渲染、取不到阅读位置)⇒ 缩放留在原值", async () => {
+    const harness = runtime.createViewerHarness({ files: {}, zoomResult: { ok: false }, previewActions: true })
+    mount(harness.View)
     await flush()
     harness.viewer().open("report.pdf")
     await flushTimers()
-    byLabel(host, "放大").click()
-    await flushTimers()
+    await choose(harness, "放大")
     expect(harness.calls.overlayZoom).toEqual([{ previewId: "rp_1", zoom: { kind: "percent", value: 110 } }])
-    expect(value(host)).toBe("适合宽度")
-    expect(byLabel(host, "适合宽度").getAttribute("aria-pressed")).toBe("true")
+    expect(current(harness)).toEqual({ kind: "fit-width" })
+  })
+
+  test("Markdown:源码 / 预览在菜单里切换,不重新读取;文件动作走查看器自己的通道", async () => {
+    const harness = runtime.createViewerHarness({ files: { "docs/arch.md": { content: "# Hello\n\nWorld." } }, previewActions: true })
+    const host = mount(harness.View)
+    await flush()
+    harness.viewer().open("docs/arch.md")
+    await flushTimers()
+    expect(host.querySelector("[data-codepuppy-fv-markdown]")).not.toBeNull()
+    const reads = harness.calls.openRead.length
+    await choose(harness, "显示源码")
+    expect(host.querySelector("[data-codepuppy-fv-markdown]")).toBeNull()
+    expect((await menu(harness)).some((entry) => entry.label === "显示预览")).toBe(true)
+    await choose(harness, "显示预览")
+    expect(host.querySelector("[data-codepuppy-fv-markdown]")).not.toBeNull()
+    expect(harness.calls.openRead.length).toBe(reads)
+    await choose(harness, "保存到…")
+    await choose(harness, "用默认应用打开")
+    expect(harness.calls.saveCopy).toEqual(["docs/arch.md"])
+    expect(harness.calls.openExternal).toEqual(["docs/arch.md"])
   })
 })

@@ -4,10 +4,11 @@ import type { BigIntStats, Dirent } from "node:fs"
 import path from "node:path"
 import { ProtectedFiles } from "../../schema/src/codepuppy-protected-files"
 import { codepuppyCredentialValues } from "../../util/src/codepuppy-credentials"
-import { credentialValues, documentValues, registeredCredentialUnits, secretScalar } from "./secret-values"
+import { credentialExtraction, documentValues, registeredCredentialUnits, secretScalar } from "./secret-values"
 import {
   reportSecretMaskDiagnostic,
   secretMaskDiagnostic,
+  secretMaskErrorCode,
   secretMaskFailure,
   tagSecretFailure,
   unreadableCode,
@@ -38,6 +39,33 @@ export async function resolveProtectedFile(file: string, roots: ProtectedFiles.P
   }
 }
 
+/**
+ * #1994 (DESIGN-desktop-sole-authority-and-ux §4.4.1-3): what one protected file version came to. A version whose bytes were
+ * read is kept, so it is parsed and reported once; `deferred` is opened again at the next refresh (a lock ends without a new
+ * stat). `failed` is an extraction failure of those fixed bytes (a broken document, a corrupt database): not parsed again,
+ * but its coverage stays unknown at every refresh until the file changes. A read that failed for any other reason (EIO,
+ * EMFILE, a database that would not open) is not kept: the next refresh reads it again.
+ */
+type SourceVersionResult =
+  | { version: string; kind: "complete" | "fallback" | "unavailable" | "deferred" }
+  | { version: string; kind: "failed"; failure: unknown }
+/**
+ * What one refresh found: whether a store it depends on is still held by a writer (its earlier values only), and the failure
+ * of a protected source whose coverage is unknown — one that could not be read or parsed. Either way only the verified read
+ * tools keep their output; anything that may print a file is hidden (§4.4.3).
+ */
+export type SecretRefreshReport = { readonly deferred: boolean; readonly uncovered?: unknown }
+
+/** SQLite result codes that are the database's own bytes, the same at every read of this version: SQLITE_CORRUPT, SQLITE_NOTADB. */
+const CORRUPT_SQLITE = new Set([11, 26])
+/** A failure of the bytes this version holds, not of reading them: it repeats at every read, so it is not retried. */
+const extractionFailure = (cause: unknown) => {
+  const code = secretMaskErrorCode(cause)
+  if (code === "PARSE" || code === "UTF8") return true
+  const errcode = cause && typeof cause === "object" ? (cause as { errcode?: unknown }).errcode : undefined
+  return typeof errcode === "number" && CORRUPT_SQLITE.has(errcode & 0xff)
+}
+
 type EntryPlan = { readonly candidate: string; readonly descend: boolean; readonly link: boolean; resolved?: readonly (ProtectedFiles.ProtectedFile | undefined)[] }
 
 /** The app's own credential stores, the list the fence plans into C1 (ui-mac codepuppy-secret-files.ts credentialLayout().fence). */
@@ -60,13 +88,20 @@ export function createSecretFiles(
   const directories = new Map<string, { version: string; entries: Dirent[] }>()
   // Per source and directory version, whose entry names and kinds are then fixed: what each entry was found to be.
   const plans = new Map<string, { version: string; entries: EntryPlan[] }>()
-  const files = new Map<string, string>()
+  const files = new Map<string, SourceVersionResult>()
+  /** Stores found held by a writer in the scan now running; a store not visited again is no longer waited on. */
+  let deferredNow = new Set<string>()
+  const deferredReported = new Map<string, string>()
+  /** Sources whose coverage the scan now running could not establish, with their failure; one not visited again is clear. */
+  let uncoveredNow = new Map<string, unknown>()
+  /** The version and error class last reported per source: a retried read that fails the same way is not reported again. */
+  const uncoveredReported = new Map<string, string>()
   const retained = new Map<string, Uint8Array>()
   const encrypted = new Map<string, Uint8Array[]>()
   const tracked = new Map<string, ProtectedFiles.ProtectedFile>()
   let snapshot: readonly Uint8Array[] = []
   const publishValues = () => { snapshot = [...retained.values(), ...[...encrypted.values()].flat()] }
-  let pending: Promise<void> | undefined
+  let pending: Promise<SecretRefreshReport> | undefined
   let requested = 0
   let completed = 0
   let disposed = false
@@ -76,29 +111,80 @@ export function createSecretFiles(
     for (const value of values) if (value.length) retained.set(Buffer.from(value).toString("base64"), value)
     if (retained.size !== previous) publishValues()
   }
+  /** A source whose coverage is unknown now: reported once per version and error class, hides what may print it (§4.4.3). */
+  const uncover = (key: string, version: string, failure: unknown) => {
+    uncoveredNow.set(key, failure)
+    const reported = `${version}\0${secretMaskErrorCode(failure)}`
+    if (uncoveredReported.get(key) === reported) return
+    uncoveredReported.set(key, reported)
+    diagnose(secretMaskDiagnostic({ phase: "refresh", outcome: "file-uncovered", cause: failure, sourceKind: "unknown" }))
+  }
   const capture = async (file: ProtectedFiles.ProtectedFile, identity: BigIntStats) => {
-    const versions =
-      file.format === "sqlite"
-        ? await Promise.all(
+    const key = `${identity.dev}:${identity.ino}:${file.profile}:${file.format}`
+    // Several sources can reach one file; a read that failed is tried once per scan.
+    if (uncoveredNow.has(key)) return
+    let version = sourceVersion(identity)
+    // Read: the source's bytes (and a database's sidecar versions). Extract: the values those fixed bytes hold.
+    let stage: "read" | "extract" = "read"
+    let values: Uint8Array[]
+    let kind: "complete" | "fallback" = "complete"
+    try {
+      if (file.format === "sqlite")
+        version = (
+          await Promise.all(
             ["", "-wal", "-shm"].map(async (suffix) => {
-              const info = await available(() =>
-                stat(file.path.replace(/-(?:wal|shm)$/, "") + suffix, { bigint: true }),
-              )
+              const info = await available(() => stat(file.path.replace(/-(?:wal|shm)$/, "") + suffix, { bigint: true }))
               return info ? sourceVersion(info) : "missing"
             }),
           )
-        : [sourceVersion(identity)]
-    const key = `${identity.dev}:${identity.ino}:${file.profile}:${file.format}`
-    const version = versions.join("|")
-    if (files.get(key) === version) return
-    const values =
-      file.format === "sqlite" ? await sqliteValues(file) : credentialValues(file, await readExecutionFile(file.path))
+        ).join("|")
+      const known = files.get(key)
+      if (known?.version === version) {
+        if (known.kind === "failed") return uncover(key, version, known.failure)
+        if (known.kind !== "deferred") return
+      }
+      if (file.format === "sqlite") values = await sqliteValues(file)
+      else {
+        const bytes = await readExecutionFile(file.path)
+        stage = "extract"
+        const extraction = credentialExtraction(file, bytes)
+        values = extraction.values
+        if (extraction.kind === "fallback") {
+          kind = "fallback"
+          diagnose(secretMaskDiagnostic({ phase: "refresh", outcome: "file-fallback", cause: secretMaskFailure(extraction.errorCode, "Protected file read by the superset scan"), sourceKind: file.profile }))
+        }
+      }
+    } catch (cause) {
+      const code = secretMaskErrorCode(cause)
+      // §4.4.2 point 3: a store a writer holds past the busy timeout keeps its earlier values; it is opened again next time.
+      if (file.format === "sqlite" && (code === "SQLITE_BUSY" || code === "SQLITE_LOCKED")) {
+        files.set(key, { version, kind: "deferred" })
+        deferredNow.add(key)
+        if (deferredReported.get(key) !== version) {
+          deferredReported.set(key, version)
+          diagnose(secretMaskDiagnostic({ phase: "refresh", outcome: "file-deferred", cause, sourceKind: file.profile }))
+        }
+        return
+      }
+      // No process can read it: unavailable, no value (DESIGN-v033 §4.11.1); recorded by the caller.
+      if (unreadableCode(cause)) {
+        files.set(key, { version, kind: "unavailable" })
+        throw cause
+      }
+      const failure = tagSecretFailure(cause, undefined, file.profile)
+      // These bytes do not yield their values: kept for this version, so they are not parsed or reported again.
+      if (stage === "extract" || extractionFailure(cause)) files.set(key, { version, kind: "failed", failure })
+      // Otherwise reading failed (I/O, a database that would not open): nothing is kept, the next refresh reads it again.
+      return uncover(key, version, failure)
+    }
     if (file.profile === "encrypted-store") {
       for (const value of encrypted.get(file.path) ?? []) value.fill(0)
       encrypted.set(file.path, values)
       publishValues()
     } else remember(values)
-    files.set(key, version)
+    files.set(key, { version, kind })
+    // Covered again: a later failure of this source is reported anew.
+    uncoveredReported.delete(key)
   }
   // DESIGN-v033 §4.10: a protected file that no process can read is recorded once per path, phase and error class, and
   // again only after it was readable in between — a refresh runs on every tool event, a log line per refresh would not.
@@ -110,20 +196,29 @@ export function createSecretFiles(
     diagnose(secretMaskDiagnostic({ phase, outcome: "file-unavailable", cause: { code }, sourceKind: file.profile }))
   }
   const readable = (file: ProtectedFiles.ProtectedFile, phase: "scan" | "refresh") => void unavailable.delete(`${phase}\0${file.path}`)
-  // Missing or unreadable sources are retried; other failures propagate, named for this file's classification, to the
-  // call's hidden result.
+  // An unreadable source is recorded; any other failure is this file's alone (§4.4.2): the scan goes on, and while the file's
+  // coverage is unknown each refresh reports it uncovered, named for this file's classification.
   const collect = async (file: ProtectedFiles.ProtectedFile, info: BigIntStats) => {
+    // §4.4.2 point 3: protected from the read tool, never opened by the per-event collector.
+    if (file.collect === false) return
     try {
       await capture(file, info)
       readable(file, "refresh")
     } catch (cause) {
       const code = unreadableCode(cause)
-      if (!code) throw tagSecretFailure(cause, undefined, file.profile)
-      unreadable(file, "refresh")(code)
+      if (code) unreadable(file, "refresh")(code)
+      else uncover(`path\0${file.path}`, sourceVersion(info), tagSecretFailure(cause, undefined, file.profile))
     }
   }
   let registered: readonly string[] | undefined
-  const scan = async () => {
+  const scan = async (): Promise<SecretRefreshReport> => {
+    deferredNow = new Set()
+    uncoveredNow = new Map()
+    await walkSources()
+    const [uncovered] = uncoveredNow.values()
+    return { deferred: deferredNow.size > 0, ...(uncoveredNow.size ? { uncovered } : {}) }
+  }
+  const walkSources = async () => {
     // Spec v7 BR-03: the values the app registered, from the engine process's credential table (design v3.6 §4.3.2). A table
     // this bundle cannot parse rejects the refresh, so that output is hidden (BR-07).
     const table = (() => {
@@ -254,23 +349,37 @@ export function createSecretFiles(
       if (file && !disposed) tracked.set(file.path, file)
     },
     values: () => snapshot,
-    refresh: async () => {
+    /** Whether the credential table collected last is still the engine's current one (a reused refresh must not be older). */
+    current: () => {
+      try {
+        const table = codepuppyCredentialValues()
+        // The published table is memoised per revision; with none published every read is a fresh empty list.
+        return table === registered || (table.length === 0 && registered?.length === 0)
+      } catch {
+        return false
+      }
+    },
+    refresh: async (): Promise<SecretRefreshReport> => {
       if (disposed) throw secretMaskFailure("LOCATION_RELEASED", "Secret files released")
       const generation = ++requested
+      let report: SecretRefreshReport = { deferred: false }
       while (completed < generation) {
         if (!pending) {
           const capturing = requested
-          pending = scan().then(() => { completed = capturing }).finally(() => { pending = undefined })
+          pending = scan().then((result) => { completed = capturing; return result }).finally(() => { pending = undefined })
         }
-        await pending
+        report = await pending
       }
       if (disposed) throw secretMaskFailure("LOCATION_RELEASED", "Secret files released")
+      return report
     },
     dispose: () => {
       disposed = true
       directories.clear()
       plans.clear()
       files.clear()
+      deferredReported.clear()
+      uncoveredReported.clear()
       tracked.clear()
       retained.clear()
       for (const values of encrypted.values()) for (const value of values) value.fill(0)
@@ -344,7 +453,7 @@ async function sqliteValues(file: ProtectedFiles.ProtectedFile) {
   const selection = ProtectedFiles.CredentialFields[file.profile]
   if (!("sqlite" in selection)) throw new Error("Invalid credential database profile")
   const { DatabaseSync } = await import("node:sqlite")
-  // DESIGN-v033 §4.11.1: wait out a writer's millisecond lock; a lock held longer still fails this refresh (BR-07).
+  // DESIGN-v033 §4.11.1: wait out a writer's millisecond lock; a lock held longer defers the store (#1994 §4.4.2 point 3).
   const database = new DatabaseSync(file.path.replace(/-(?:wal|shm)$/, ""), { readOnly: true, allowExtension: false, timeout: 250 })
   try {
     const values: Uint8Array[] = []

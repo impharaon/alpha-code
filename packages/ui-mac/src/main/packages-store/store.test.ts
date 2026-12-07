@@ -11,7 +11,8 @@ import { layoutPaths } from "../user-data-layout"
 import { openPackagesStore, PackagesStoreError, type AfterCommit, type PackagesStore, type Writer } from "./index"
 import { installPackage, uninstallPackage, setPackageState, setComponentState, packageScope, exactComponentNames, isPackageReadyToEnable, upgradePreservingPreferences, hasPreinstalledTombstone } from "./packages"
 import { PACKAGES_DB_VERSION, PACKAGES_MIGRATIONS, PACKAGES_SCHEMA } from "./schema"
-import { extensionRuntimeSnapshot, writeRuntimeSnapshot } from "./snapshot"
+import { extensionRuntimeSnapshot, onRuntimeSnapshotWritten, writeRuntimeSnapshot } from "./snapshot"
+import { runtimeSnapshotCache, skillProjectionLeaf } from "../../shared/extension-runtime-snapshot-read"
 import { captureFixture, captureStandardFixture, captureWholeFixture } from "../../../test-fixtures/plugin-helper/fixture"
 import githubRegistry from "../../../test-fixtures/plugin-helper/registry/github-registry-version.json"
 import { convertMcpServerDefinition, convertPluginTree, KERNEL_REVISION, pluginText, pluginTreeDigest, sha256Hex, type EntryV2, type PluginPackageV2 } from "@codepuppy/kernel"
@@ -578,6 +579,30 @@ test("a bundle-only package projects enabled disabled and project-enabled root m
   publish()
   const scope = packageScope({ project: directory })
   expect(readPackageAllowSet(f.paths.engine)?.scoped).toEqual([{ kind: "bundle", name: packageKey("project", scope.scopeKey, manifest.id), projectPath: scope.projectPath }])
+})
+
+// Module layer, #1994 (DESIGN-desktop-sole-authority-and-ux §4.2.2): main announces a revision only after it is published,
+// and the projection directories it writes are exactly the live directories readers derive from the index.
+test("each written runtime snapshot is announced after it is readable, and its skill projections are the index's live directories", async () => {
+  const f = fixture()
+  const heard: Array<{ revision: number; readable?: number; live?: readonly string[] }> = []
+  const stop = onRuntimeSnapshotWritten(revision => {
+    const index = runtimeSnapshotCache().get(f.paths.engine)
+    heard.push({ revision, readable: index?.revision, live: index?.liveSkillDirs })
+  })
+  const publish = () => f.store.read(db => writeRuntimeSnapshot(db, f.root, join(f.root, "engine-data")))
+  try {
+    const { manifest, readFile } = skillPackage("created:announced", "1.0.0", ["one", "two"])
+    await installPackage(f.store, f.root, { manifest, readFile, scope: "global" })
+    publish()
+    const revision = JSON.parse(readFileSync(f.paths.runtimeSnapshot, "utf8")).revision as number
+    const expected = ["skill:one", "skill:two"].map(id => join(f.paths.engineSkills, skillProjectionLeaf({ scope: "global", packageId: manifest.id }, id))).sort()
+    expect(heard).toEqual([{ revision, readable: revision, live: expected }])
+    expect(expected.every(dir => existsSync(dir))).toBe(true)
+    stop()
+    publish()
+    expect(heard).toHaveLength(1)
+  } finally { stop() }
 })
 
 // Module layer: recovery failures are isolated at each durable projection boundary.

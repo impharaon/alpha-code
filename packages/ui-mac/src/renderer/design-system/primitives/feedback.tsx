@@ -45,8 +45,8 @@ export function Badge(props: { tone?: BadgeTone; count?: boolean; square?: boole
   )
 }
 
-export type RiskLevel = "low" | "mid" | "high"
-const RISK_LABEL: Record<RiskLevel, string> = { low: "低风险", mid: "中风险", high: "高风险" }
+export type RiskLevel = "low" | "mid" | "high" | "unknown"
+const RISK_LABEL: Record<RiskLevel, string> = { low: "低风险", mid: "中风险", high: "高风险", unknown: "风险未知" }
 
 /** 风险标签:三格强度条 + 文字,颜色从不单独承担信号。 */
 export function RiskTag(props: { level: RiskLevel; label?: string }) {

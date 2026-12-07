@@ -2,7 +2,9 @@
 // 输入框本身(富文本、@ 与 / 弹窗)由会话功能提供,放进 children。
 import { For, Show, type JSX } from "solid-js"
 import { BrandIcon, Icon, type BrandName, type IconName } from "../icons"
-import { IconButton } from "../primitives/button"
+import { StatusIndicator } from "../cross-cutting"
+import { Button } from "../primitives/button"
+import { DropdownMenu } from "../primitives/menu"
 
 export type SendState = "idle" | "ready" | "stop"
 
@@ -116,43 +118,62 @@ function UploadRing(props: { progress: number }) {
   )
 }
 
-export type QueuedInput = { id: string; text: string }
+export type QueuedInput = { id: string; text: string; delivery?: "queue" | "steer" }
+export type QueuedAction = "send-now" | "take-back" | "remove"
 
-/** 排队的后续输入:可立即插入、编辑、移除或全部清空。 */
+/**
+ * 排队的后续输入(#1994 design §4.6):没有说明头;每行只有一个常显的「⋯」(立即发送 / 退回编辑 / 移除),
+ * 已改成 steer 的行显示「正在插入」;≥2 条才有计数与「清空」。正在处理的行只禁这一行的菜单项。
+ */
 export function QueuedInputsBar(props: {
   items: ReadonlyArray<QueuedInput>
-  onInsertNow: (id: string) => void
-  onEdit: (id: string) => void
-  onRemove: (id: string) => void
+  pending?: ReadonlySet<string>
+  onAction: (id: string, action: QueuedAction) => void
   onClear: () => void
 }) {
+  const busy = { message: "正在处理" }
   return (
     <Show when={props.items.length > 0}>
       <section class="ui-queue" aria-label="排队的输入">
-        <div class="ui-queue-h">
-          <Icon name="list-tree" size={12} />
-          <span>
-            排队 <span class="num">{props.items.length}</span> 条,当前回复结束后依次发送
-          </span>
-          <span class="acts">
-            <IconButton icon="trash" label="全部清空" size="xs" onClick={() => props.onClear()} />
-          </span>
-        </div>
+        <Show when={props.items.length > 1}>
+          <div class="ui-queue-h min">
+            <span class="ui-badge count num" aria-label={`排队 ${props.items.length} 条`}>
+              {props.items.length}
+            </span>
+            <span class="acts">
+              <Button variant="ghost" size="xs" onClick={() => props.onClear()}>
+                清空
+              </Button>
+            </span>
+          </div>
+        </Show>
         <ol class="ui-queue-list">
           <For each={props.items}>
-            {(item, i) => (
-              <li class="ui-queue-i">
-                <span class="no" aria-hidden="true">
-                  {i() + 1}
-                </span>
-                <span class="grow ui-ellipsis">{item.text}</span>
-                <span class="hov">
-                  <IconButton icon="send" label="立即插入" size="xs" onClick={() => props.onInsertNow(item.id)} />
-                  <IconButton icon="pencil" label="编辑" size="xs" onClick={() => props.onEdit(item.id)} />
-                  <IconButton icon="x" label="移除" size="xs" onClick={() => props.onRemove(item.id)} />
-                </span>
-              </li>
-            )}
+            {(item, i) => {
+              const disabledReason = () => (props.pending?.has(item.id) ? busy : undefined)
+              return (
+                <li class="ui-queue-i" classList={{ "is-steer": item.delivery === "steer" }}>
+                  <span class="no num" aria-hidden="true">
+                    {i() + 1}
+                  </span>
+                  <span class="grow ui-ellipsis">{item.text}</span>
+                  <Show when={item.delivery === "steer"}>
+                    <StatusIndicator status="running" variant="pill" label="正在插入" />
+                  </Show>
+                  <DropdownMenu
+                    label="排队消息操作"
+                    triggerClass="ui-iconbtn sm menu-t"
+                    trigger={<Icon name="more" size={14} />}
+                    entries={[
+                      { label: "立即发送", icon: "send", disabledReason: disabledReason(), onSelect: () => props.onAction(item.id, "send-now") },
+                      { label: "退回编辑", icon: "corner-up-left", disabledReason: disabledReason(), onSelect: () => props.onAction(item.id, "take-back") },
+                      { kind: "separator" },
+                      { label: "移除", icon: "trash", danger: true, disabledReason: disabledReason(), onSelect: () => props.onAction(item.id, "remove") },
+                    ]}
+                  />
+                </li>
+              )
+            }}
           </For>
         </ol>
       </section>

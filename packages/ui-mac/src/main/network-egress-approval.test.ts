@@ -2,6 +2,7 @@ import { expect, spyOn, test } from "bun:test"
 import { createNetworkEgressActivity } from "./network-egress-activity"
 import { createNetworkEgressApproval } from "./network-egress-approval"
 import type { EgressApproval, EgressChange, NetworkActivity, NetworkOutbound, RememberedSite, SessionRef } from "../shared/network-egress-wire"
+import type { LaunchIdentity } from "../../../util/src/codepuppy-connector-launch"
 
 test.each(["allow", "unsandboxed"] as const)("%s 通放只取非空完整的全自动快照，等待窗口恢复后无用户点击也能继续", async (automatic) => {
   const f = await approvalFixture()
@@ -28,7 +29,7 @@ test.each(["allow", "unsandboxed"] as const)("%s 通放只取非空完整的全�
   } finally { f.service.close() }
 })
 
-async function approvalFixture(options: { timeoutMs?: number; unreadable?: boolean } = {}) {
+async function approvalFixture(options: { timeoutMs?: number; unreadable?: boolean; attemptLive?: (identity: LaunchIdentity) => boolean } = {}) {
   const activity = createNetworkEgressActivity()
   const messages: NetworkOutbound[] = []
   const replies = new Map<number, () => void>()
@@ -41,7 +42,7 @@ async function approvalFixture(options: { timeoutMs?: number; unreadable?: boole
     read: () => options.unreadable ? { ok: false as const, reason: "bad file" } : { ok: true as const, absent: false, sites: structuredClone(sites) },
     write: (value: readonly RememberedSite[]) => { if (failWrite) throw new Error("io"); sites = structuredClone([...value]) },
   }
-  const service = createNetworkEgressApproval({ available: true, activity, store, log: () => {}, timeoutMs: options.timeoutMs ?? 1000 })
+  const service = createNetworkEgressApproval({ available: true, activity, store, log: () => {}, timeoutMs: options.timeoutMs ?? 1000, attemptLive: options.attemptLive ?? (() => true) })
   const session = (sessionID = "ses_a"): SessionRef => ({ generation: 1, sessionID, directory: "/project" })
   const setActivities = (sessions: string[]) => new Promise<void>((resolve) => {
     const id = ++sequence
@@ -114,7 +115,7 @@ test("同地址合并、收件人取并集、相反点击只结算一次，无�
     expect((await f.cards("ses_b"))[0]?.requestID).toBe(a.requestID)
     expect(a.attribution).toEqual({ kind: "unknown" })
     expect(a.recipients.map((ref) => ref.sessionID).sort()).toEqual(["ses_a", "ses_b"])
-    const [allow, deny] = await Promise.all([f.service.api.decide({ requestID: a.requestID, decision: "allow-session" }), f.service.api.decide({ requestID: a.requestID, decision: "deny" })])
+    const [allow, deny] = await Promise.all([f.service.api.decide({ requestID: a.requestID, decision: "allow_once" }), f.service.api.decide({ requestID: a.requestID, decision: "deny" })])
     expect(allow).toEqual(deny)
     expect(await Promise.all([first, same])).toEqual(["granted", "granted"])
     expect(f.service.authorized("a.example.com", 443)).toBe(true)
@@ -137,7 +138,7 @@ test("记住结算站点全部 pending 并保留租户边界，撤销立即失�
     const a = f.service.request("a.example.com", 443)
     const b = f.service.request("b.example.com", 8443)
     const card = (await f.cards())[0]!
-    expect(await f.service.api.decide({ requestID: card.requestID, decision: "allow-persist" })).toMatchObject({ ok: true, value: { remembered: true } })
+    expect(await f.service.api.decide({ requestID: card.requestID, decision: "allow_always" })).toMatchObject({ ok: true, value: { persisted: true } })
     expect(await Promise.all([a, b])).toEqual(["granted", "granted"])
     expect((await f.cards()).every((item) => item.state === "resolved")).toBe(true)
     expect(f.messages.filter((message) => message.type === "codepuppy.network.notice" && message.state === "allowed")).toHaveLength(2)
@@ -152,7 +153,7 @@ test("记住结算站点全部 pending 并保留租户边界，撤销立即失�
     const fresh = (await f.cards()).find((item) => item.state === "pending")!
     await f.service.api.revoke({ site: card.site })
     expect(await again).toBe("approval-unavailable")
-    expect(await f.service.api.decide({ requestID: fresh.requestID, decision: "allow-persist" })).toEqual({ ok: false, code: "not-found" })
+    expect(await f.service.api.decide({ requestID: fresh.requestID, decision: "allow_always" })).toEqual({ ok: false, code: "not-found" })
   } finally { f.service.close() }
 })
 
@@ -166,7 +167,7 @@ test("连接过期保留晚到允许，但新连接使用新请求，不重用�
     const retry = f.service.request("a.example.com", 443)
     const fresh = (await f.cards()).find((card) => card.state === "pending")!
     expect(fresh.requestID).not.toBe(expired.requestID)
-    await f.service.api.decide({ requestID: expired.requestID, decision: "allow-session" })
+    await f.service.api.decide({ requestID: expired.requestID, decision: "allow_once" })
     expect(await retry).toBe("granted")
   } finally { f.service.close() }
 })
@@ -193,7 +194,7 @@ test("保存失败只给精确临时授权，撤销失败保持内存撤销且�
     f.failWrite(true)
     const request = f.service.request("a.example.com", 443)
     const card = (await f.cards())[0]!
-    expect(await f.service.api.decide({ requestID: card.requestID, decision: "allow-persist" })).toMatchObject({ ok: true, value: { remembered: false, persistenceError: "io" } })
+    expect(await f.service.api.decide({ requestID: card.requestID, decision: "allow_always" })).toMatchObject({ ok: true, value: { persisted: false, persistenceError: "io" } })
     expect(await request).toBe("granted")
     expect(f.service.authorized("b.example.com", 443)).toBe(false)
     expect(await f.service.api.revoke({ site: card.site })).toEqual({ ok: false, code: "io" })
@@ -204,7 +205,7 @@ test("保存失败只给精确临时授权，撤销失败保持内存撤销且�
   const bad = await approvalFixture({ unreadable: true })
   try {
     const request = bad.service.request("a.example.com", 443)
-    await bad.service.api.decide({ requestID: (await bad.cards())[0]!.requestID, decision: "allow-persist" })
+    await bad.service.api.decide({ requestID: (await bad.cards())[0]!.requestID, decision: "allow_always" })
     expect(await request).toBe("granted")
     expect(bad.store.read()).toEqual({ ok: false, reason: "bad file" })
   } finally { bad.service.close() }
@@ -218,10 +219,10 @@ test("已决结果读取一次后退休，重复点击仍取原回执，后续�
     const card = (await f.cards())[0]!
     const receipt = await f.service.api.decide({ requestID: card.requestID, decision: "deny" })
     expect(await first).toBe("user-denied")
-    expect(await f.service.api.decide({ requestID: card.requestID, decision: "allow-session" })).toEqual(receipt)
+    expect(await f.service.api.decide({ requestID: card.requestID, decision: "allow_once" })).toEqual(receipt)
     expect((await f.cards()).map((item) => item.state)).toEqual(["resolved"])
     expect(await f.cards()).toEqual([])
-    expect(await f.service.api.decide({ requestID: card.requestID, decision: "allow-session" })).toEqual({ ok: false, code: "not-found" })
+    expect(await f.service.api.decide({ requestID: card.requestID, decision: "allow_once" })).toEqual({ ok: false, code: "not-found" })
     const next = f.service.request("b.example.com", 443)
     expect((await f.cards()).map((item) => item.destination.host)).toEqual(["b.example.com"])
     f.service.close()
@@ -241,7 +242,7 @@ test("没有对话运行工具时投给正在拉取的会话：切到 B 是同�
     expect(await f.service.api.decide({ requestID: a!.requestID, decision: "deny" })).toMatchObject({ ok: true, value: { decision: "deny" } })
     expect(await waiting).toBe("user-denied")
     expect((await f.cards("ses_a")).filter((card) => card.state !== "resolved")).toEqual([])
-    expect(await f.service.api.decide({ requestID: a!.requestID, decision: "allow-session" })).toEqual({ ok: false, code: "not-found" })
+    expect(await f.service.api.decide({ requestID: a!.requestID, decision: "allow_once" })).toEqual({ ok: false, code: "not-found" })
     expect(f.service.authorized("connector.example.com", 443)).toBe(false)
     expect(f.messages.filter((message) => message.type === "codepuppy.network.notice")).toEqual([])
   } finally { f.service.close() }
@@ -263,7 +264,7 @@ test("到期：没人看过的请求为 approval-unavailable 且不留下；看�
     expect(await seen).toBe("approval-timeout")
     expect(await f.cards("ses_b")).toEqual([])
     expect((await f.cards("ses_a")).map((item) => [item.requestID, item.state])).toEqual([[card!.requestID, "connection-expired"]])
-    expect(await f.service.api.decide({ requestID: card!.requestID, decision: "allow-session" })).toMatchObject({ ok: true })
+    expect(await f.service.api.decide({ requestID: card!.requestID, decision: "allow_once" })).toMatchObject({ ok: true })
     expect(await f.service.request("seen.example.com", 443)).toBe("granted")
     expect(f.messages.filter((message) => message.type === "codepuppy.network.notice")).toEqual([])
   } finally { f.service.close() }
@@ -324,5 +325,89 @@ test("准入失败的回环与私网只保留原拒绝通路，不向活动会�
     for (const host of ["127.0.0.1", "10.0.0.1"]) expect(await f.service.request(host, 443)).toBe("not-asked")
     expect(await f.cards()).toEqual([])
     expect(f.messages.filter((message) => message.type === "codepuppy.network.notice")).toEqual([])
+  } finally { f.service.close() }
+})
+
+// #1994 (design §4.5.2): "allow once" is a lease on one operation, never a site; "allow always" persists the site.
+const ATTEMPT_A: LaunchIdentity = { directory: "/project", server: "github", attempt: "att_a" }
+const ATTEMPT_B: LaunchIdentity = { directory: "/project", server: "github", attempt: "att_b" }
+
+test("#1994 允许一次 = 当前连接器尝试的租约：只放行这一个尝试，不写站点；撤销租约立即失效并通知", async () => {
+  const f = await approvalFixture()
+  try {
+    const waiting = f.service.request("api.github.com", 443, undefined, ATTEMPT_A)
+    const [card] = await f.cards()
+    expect(card?.operation).toEqual({ kind: "connector", generation: 1, directory: "/project", server: "github", attemptOrInstance: "att_a" })
+    expect(await f.service.api.decide({ requestID: card!.requestID, decision: "allow_once" })).toMatchObject({ ok: true, value: { decision: "allow_once", persisted: false } })
+    expect(await waiting).toBe("granted")
+    expect(f.store.read()).toEqual({ ok: true, absent: false, sites: [] })
+    expect(f.service.authorized("api.github.com", 443, ATTEMPT_A)).toBe(true)
+    // Another attempt of the same connector, or unattributed traffic to the same host, is asked again.
+    expect(f.service.authorized("api.github.com", 443, ATTEMPT_B)).toBe(false)
+    expect(f.service.authorized("api.github.com", 443)).toBe(false)
+    const settings = await f.service.api.settings()
+    if (!settings.ok || !settings.value.available) throw new Error("unavailable")
+    expect(settings.value.leases).toHaveLength(1)
+    const leaseId = settings.value.leases[0]!.leaseId
+    expect(f.service.leaseFor("api.github.com", 443, ATTEMPT_A)).toBe(leaseId)
+    const revoked: string[] = []
+    const stop = f.service.onLeaseRevoked((id) => revoked.push(id))
+    expect(await f.service.api.revoke({ leaseId })).toMatchObject({ ok: true })
+    stop()
+    expect(revoked).toEqual([leaseId])
+    expect(f.service.authorized("api.github.com", 443, ATTEMPT_A)).toBe(false)
+    expect(await f.service.api.revoke({ leaseId })).toEqual({ ok: false, code: "not-found" })
+  } finally { f.service.close() }
+})
+
+test("#1994 未归因的允许一次只放行本代次的确切目标；换代即销毁租约", async () => {
+  const f = await approvalFixture()
+  try {
+    const waiting = f.service.request("files.example.com", 443)
+    const [card] = await f.cards()
+    expect(card?.operation).toEqual({ kind: "unattributed-destination", generation: 1, host: "files.example.com", port: 443 })
+    await f.service.api.decide({ requestID: card!.requestID, decision: "allow_once" })
+    expect(await waiting).toBe("granted")
+    expect(f.service.authorized("files.example.com", 443)).toBe(true)
+    expect(f.service.authorized("files.example.com", 8443)).toBe(false)
+    expect(f.service.authorized("other.example.com", 443)).toBe(false)
+    const revoked: string[] = []
+    const stop = f.service.onLeaseRevoked((id) => revoked.push(id))
+    f.activity.attach(2, () => {}, { session: async () => ({}), shell: async () => true })
+    stop()
+    expect(revoked).toHaveLength(1)
+    expect(f.service.authorized("files.example.com", 443)).toBe(false)
+  } finally { f.service.close() }
+})
+
+test("#1994 连接器尝试结束后它的租约不再生效，也不出现在设置里", async () => {
+  let live = true
+  const f = await approvalFixture({ attemptLive: () => live })
+  try {
+    const waiting = f.service.request("api.github.com", 443, undefined, ATTEMPT_A)
+    await f.service.api.decide({ requestID: (await f.cards())[0]!.requestID, decision: "allow_once" })
+    expect(await waiting).toBe("granted")
+    live = false
+    expect(f.service.authorized("api.github.com", 443, ATTEMPT_A)).toBe(false)
+    const settings = await f.service.api.settings()
+    if (!settings.ok || !settings.value.available) throw new Error("unavailable")
+    expect(settings.value.leases).toEqual([])
+  } finally { f.service.close() }
+})
+
+test("#1994 始终允许写站点；写失败时退为本次操作的租约并报告 io", async () => {
+  const f = await approvalFixture()
+  try {
+    f.failWrite(true)
+    const waiting = f.service.request("api.github.com", 443, undefined, ATTEMPT_A)
+    expect(await f.service.api.decide({ requestID: (await f.cards())[0]!.requestID, decision: "allow_always" })).toMatchObject({ ok: true, value: { persisted: false, persistenceError: "io" } })
+    expect(await waiting).toBe("granted")
+    expect(f.service.authorized("api.github.com", 443, ATTEMPT_A)).toBe(true)
+    expect(f.service.authorized("api.github.com", 443, ATTEMPT_B)).toBe(false)
+    f.failWrite(false)
+    const next = f.service.request("api.github.com", 443, undefined, ATTEMPT_B)
+    expect(await f.service.api.decide({ requestID: (await f.cards()).find((card) => card.state === "pending")!.requestID, decision: "allow_always" })).toMatchObject({ ok: true, value: { persisted: true } })
+    expect(await next).toBe("granted")
+    expect(f.service.authorized("other.github.com", 443)).toBe(true)
   } finally { f.service.close() }
 })

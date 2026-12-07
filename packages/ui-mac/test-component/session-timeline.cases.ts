@@ -4446,13 +4446,24 @@ test("AC1 #1503: closed rail shows each same-name PNG from its clicked media row
     expect(image()!.getAttribute("data-preview-inline")).toBe(`prt_image_${index}`)
     expect(host.querySelector("[data-codepuppy-boundary]")).toBeNull()
   }
-  // 两张是两个来源:后退回到第一张,前进回到第二张。
-  const nav = (label: string) => pane()!.querySelector<HTMLButtonElement>(`button[aria-label='${label}']`)!
-  nav("上一个预览").click()
-  await settlePreview()
+  // 两张是两个来源:后退回到第一张,前进回到第二张。#1994 起前后切换在右栏页签栏的「⋯」(文件操作)菜单里,正文上方不再有历史行。
+  const press = (node: Element | null | undefined) => {
+    node!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }))
+    node!.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }))
+    ;(node as HTMLElement).click()
+  }
+  const nav = async (label: string) => {
+    press(host.querySelector(".pv-rail-root .ui-tabs-acts [aria-label='文件操作']"))
+    await settlePreview()
+    const item = [...document.querySelectorAll("[role='menu']:not([data-closed]) [role='menuitem']")].find((node) => node.textContent?.startsWith(label))
+    expect(item?.getAttribute("aria-disabled")).not.toBe("true")
+    press(item)
+    await settlePreview()
+  }
+  expect(pane()!.querySelector("[aria-label='上一个预览'], [aria-label='下一个预览']")).toBeNull()
+  await nav("上一个文件")
   expect(image()!.src).toBe(previewFixture.previewPngs[0])
-  nav("下一个预览").click()
-  await settlePreview()
+  await nav("下一个文件")
   expect(image()!.src).toBe(previewFixture.previewPngs[1])
   // 解不出来的图片如实说,不留一张坏图;再点另一行照常显示。
   rows[0].click()

@@ -1,6 +1,6 @@
-// DiagramFrame(图示:缩放、复制源码、展开到预览)与 DocumentPreviewFrame(唯一预览页签的工具条外框)。
+// DiagramFrame(图示:缩放、复制源码、展开到预览)与 DocumentPreviewFrame(唯一预览页签里铺满的正文外框)。
 import { createSignal, Show, type JSX } from "solid-js"
-import { Icon, type IconName } from "../icons"
+import { Icon } from "../icons"
 import { IconButton } from "../primitives/button"
 import { CopyButton } from "./code"
 import { clampZoom, ZOOM_MAX, ZOOM_MIN, ZOOM_STEP, zoomText } from "./zoom"
@@ -33,22 +33,13 @@ export function DiagramFrame(props: { title: string; source: string; children: J
   )
 }
 
-export type PreviewHistory = { canBack: boolean; canForward: boolean; onBack: () => void; onForward: () => void }
-
 /**
- * 预览外框:前后历史、标题、缩放与页码(有就显示)、快速查看、另存副本、用外部应用打开、隔离标记。
- * 正文(原生视图占位、HTML、文档)由调用方放进 children。
+ * 预览正文外框(#1994 design §4.7):页签栏已经有文件身份,这里不再画历史、标题、缩放与动作行 —— 那些在页签栏的「⋯」里。
+ * 只有调用方给了 `status`(校验、下载、失败)或 `isolated` 时,正文顶部才有一条紧凑的状态条;正文铺满到底。
+ * `title` 只给读屏(区域名)。
  */
 export function DocumentPreviewFrame(props: {
   title: string
-  icon?: IconName
-  history?: PreviewHistory
-  zoom?: number
-  onZoom?: (zoom: number) => void
-  page?: { current: number; total: number }
-  onQuickLook?: () => void
-  onSaveCopy?: () => void
-  onOpenExternal?: () => void
   /** 内容在隔离环境中渲染(无网络、无脚本权限)。 */
   isolated?: boolean
   status?: JSX.Element
@@ -56,46 +47,17 @@ export function DocumentPreviewFrame(props: {
 }) {
   return (
     <section class="ui-frame ui-preview" aria-label={props.title}>
-      <div class="ui-frame-bar">
-        <Show when={props.history}>
-          {(history) => (
-            <>
-              <IconButton icon="chevron-left" label="上一个预览" size="sm" disabled={!history().canBack} onClick={() => history().onBack()} />
-              <IconButton icon="chevron-right" label="下一个预览" size="sm" disabled={!history().canForward} onClick={() => history().onForward()} />
-            </>
-          )}
-        </Show>
-        <span class="nm">
-          <Icon name={props.icon ?? "file"} size={14} />
-          <span class="ui-ellipsis">{props.title}</span>
-        </span>
-        <Show when={props.isolated}>
-          <span class="ui-iso">
-            <Icon name="shield" size={12} />
-            隔离
-          </span>
-        </Show>
-        {props.status}
-        <span class="acts">
-          <Show when={props.page}>
-            {(page) => (
-              <span class="zoom" aria-label={`第 ${page().current} 页,共 ${page().total} 页`}>
-                {page().current} / {page().total}
-              </span>
-            )}
+      <Show when={props.status || props.isolated}>
+        <div class="ui-preview-status">
+          <Show when={props.isolated}>
+            <span class="ui-iso">
+              <Icon name="shield" size={12} />
+              隔离
+            </span>
           </Show>
-          <Show when={props.onZoom && props.zoom !== undefined}>
-            <IconButton icon="zoom-out" label="缩小" size="sm" disabled={(props.zoom ?? 1) <= ZOOM_MIN} onClick={() => props.onZoom!(clampZoom((props.zoom ?? 1) - ZOOM_STEP))} />
-            <button type="button" class="zoom" aria-label="恢复原始大小" onClick={() => props.onZoom!(1)}>
-              {zoomText(props.zoom ?? 1)}
-            </button>
-            <IconButton icon="zoom-in" label="放大" size="sm" disabled={(props.zoom ?? 1) >= ZOOM_MAX} onClick={() => props.onZoom!(clampZoom((props.zoom ?? 1) + ZOOM_STEP))} />
-          </Show>
-          <Show when={props.onQuickLook}>{(open) => <IconButton icon="eye" label="快速查看" size="sm" onClick={() => open()()} />}</Show>
-          <Show when={props.onSaveCopy}>{(save) => <IconButton icon="download" label="另存副本" size="sm" onClick={() => save()()} />}</Show>
-          <Show when={props.onOpenExternal}>{(open) => <IconButton icon="external" label="用其他应用打开" size="sm" onClick={() => open()()} />}</Show>
-        </span>
-      </div>
+          {props.status}
+        </div>
+      </Show>
       <div class="ui-frame-body ui-preview-body">{props.children}</div>
     </section>
   )

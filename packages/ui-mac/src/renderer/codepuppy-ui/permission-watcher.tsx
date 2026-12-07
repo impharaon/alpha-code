@@ -11,13 +11,12 @@ import { unwrap } from "solid-js/store"
 import { createPermissionDecisionCommand, PermissionDialog } from "./PermissionDialog"
 import { autoApprovable } from "./permission-auto-approve"
 import { createPermissionV2Feed } from "./session-workspace/session-permission-feed"
-import type { AuthState } from "../../preload/types"
-import { subscribeAuthState } from "../auth-recovery"
 import type { ApprovalReceipt, ApprovalRequest, PermissionRequest } from "../../shared/engine-types"
 import { useServerSync } from "../stores/engine-sync"
 import { toApprovalRequest } from "../services/engine-approvals"
 import { resolveRequestAgent } from "../stores/pending-requests"
 import { t } from "../i18n"
+import { approvalScopeOfProject } from "../../shared/tool-policy-wire"
 
 /**
  * 审批面的数据源 = 服务器同步 store 里当前工作区目录的待审请求;交出前经收据账本记下快照指纹(sha256),
@@ -25,7 +24,6 @@ import { t } from "../i18n"
  */
 export function PermissionWatcher(props: {
   directory: Accessor<string | undefined>
-  projectID?: string
   directoryContext?: { server: string; origin: string }
   /** 设置「自动批准权限」(#668);缺省 = 关。 */
   autoApprove?: Accessor<boolean>
@@ -64,15 +62,20 @@ export function PermissionWatcher(props: {
   // 工作区目录换了就整份重读(那个目录自己的待审请求)。
   createEffect(on(props.directory, () => feed.load()))
   // §4.1:子会话发起的请求在卡头标出来源(子会话 + 标题);本目录 store 里这条会话记录有 parentID 才算子会话。
-  const sourceOf = (request: ApprovalRequest) => {
+  const sessionOf = (request: ApprovalRequest) => {
     const directory = props.directory()
-    const session = directory ? sync.directory(directory).state.session.find((item) => item.id === request.sessionID) : undefined
+    return directory ? sync.directory(directory).state.session.find((item) => item.id === request.sessionID) : undefined
+  }
+  // #1994:请求没带 ext 写的作用域(读工作区外的文件)时,「始终允许」按这条会话所在的项目记。
+  const fallbackScopeOf = (request: ApprovalRequest) => {
+    const projectID = sessionOf(request)?.projectID
+    return projectID ? approvalScopeOfProject(projectID) : undefined
+  }
+  const sourceOf = (request: ApprovalRequest) => {
+    const session = sessionOf(request)
     if (!session?.parentID) return undefined
     return session.title ? `${t("codepuppy.session.childTitle")} · ${session.title}` : t("codepuppy.session.childTitle")
   }
-  // REQ-236 `#1575`:「在此项目中始终允许」存进登录账户的分区、未登录存进匿名分区 —— 卡上的范围行据此写。
-  const [auth, setAuth] = createSignal<AuthState>()
-  onCleanup(subscribeAuthState(setAuth))
   onCleanup(() => feed.dispose())
 
   // #668:开关打开时,可自动放行的请求(permission-auto-approve.ts)直接回「允许一次」,不呈现;回复失败的那条回到卡上。
@@ -105,13 +108,12 @@ export function PermissionWatcher(props: {
           <PermissionDialog
             request={raw}
             source={sourceOf(raw)}
+            fallbackScope={fallbackScopeOf(raw)}
             directoryContext={props.directoryContext}
             onConflict={() => void feed.load()}
-            projectID={props.projectID}
             onSubmit={(command) => feed.reply(raw.id, command)}
             onResolved={(receipt) => feed.apply({ type: "replied", receipt })}
             saveToolPolicy={(input) => window.api.toolPolicy.setRecord(input)}
-            signedIn={() => auth()?.status === "logged-in"}
           />
         )
       }}

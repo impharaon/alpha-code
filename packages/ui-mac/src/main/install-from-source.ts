@@ -29,18 +29,21 @@ type Dependencies = {
   activateMcp(packageId: string): Promise<unknown>
   /** DESIGN-v033-core-reliability §4.4「已装包的技能内容变更」: a non-forced Location rebuild for the package's own scope. */
   reloadSkills(packageId: string, scope: PackageScope): void
+  /** #1994 D-3:批量导入里的单个安装不各自收敛连接器;整批提交后由调用方做至多一次定向收敛。 */
+  deferConvergence?(request: InstallRequestV1): boolean
 }
 
 /** Source capture and conversion stay private; a single ledger transaction publishes the entire package. */
 export function createSourceInstaller(deps: Dependencies) {
   // DESIGN-v033-core-reliability §4.4 (#1919): new skills, agents and commands hot-load, and a changed manifest reaches the engine
   // through the ledger commit's own delta. `contentReload` is set only for the one install neither covers (see below).
-  const publish = (outcome: InstallOutcomeV1, contentReload?: PackageScope) => {
+  const publish = (outcome: InstallOutcomeV1, contentReload?: PackageScope, deferred = false) => {
     if (outcome.ok)
       setImmediate(() => {
-        void deps
-          .activateMcp(outcome.packageId)
-          .catch(() => console.warn("[plugin-install] Installed connectors await runtime convergence"))
+        if (!deferred)
+          void deps
+            .activateMcp(outcome.packageId)
+            .catch(() => console.warn("[plugin-install] Installed connectors await runtime convergence"))
         if (contentReload) deps.reloadSkills(outcome.packageId, contentReload)
       })
     return outcome
@@ -57,7 +60,7 @@ export function createSourceInstaller(deps: Dependencies) {
         : { ok: false, code: "unknown-id", detail: "Installation request ID belongs to a different request" }
     const result = (async (): Promise<InstallOutcomeV1> => {
       if (request.source.kind === "catalog")
-        return publish(await deps.catalogInstall(request.source.catalogId, request))
+        return publish(await deps.catalogInstall(request.source.catalogId, request), undefined, deps.deferConvergence?.(request))
       if (request.source.kind !== "candidate" && request.source.kind !== "created")
         return { ok: false, code: "unknown-id", detail: "Source is not an issued candidate" }
       if (
@@ -89,7 +92,7 @@ export function createSourceInstaller(deps: Dependencies) {
         : undefined
       if (catalog) {
         const outcome = await deps.catalogInstall(catalog, request)
-        return publish(outcome.ok ? { ...outcome, resolvedToCatalog: catalog } : outcome)
+        return publish(outcome.ok ? { ...outcome, resolvedToCatalog: catalog } : outcome, undefined, deps.deferConvergence?.(request))
       }
       const outcome = await installCapturedPlugin(deps.userDataPath, converted, scope)
       // A linked package's skills are read in place: reinstalling it unchanged (same manifest, so no ledger delta) is how
@@ -99,7 +102,7 @@ export function createSourceInstaller(deps: Dependencies) {
         outcome.alreadyInstalled === true &&
         converted.capture.materialization === "link" &&
         outcome.installed.some((item) => item.kind === "skill")
-      return publish(outcome, relinked ? (capturedScope.projectPath ? { project: capturedScope.projectPath } : "global") : undefined)
+      return publish(outcome, relinked ? (capturedScope.projectPath ? { project: capturedScope.projectPath } : "global") : undefined, deps.deferConvergence?.(request))
     })().catch((cause: unknown): InstallOutcomeV1 => {
       console.warn(
         "[plugin-install] Package installation could not be committed",
@@ -167,16 +170,8 @@ export async function installCapturedPlugin(
   },
 ): Promise<InstallOutcomeV1> {
   const source = sourceOf(converted.capture, converted.publisher)
-  const { manifest, sameScope } = capturedPluginIdentity(userDataPath, converted, scope)
+  const { manifest, sameScope, hostCode, sourceKey, authorized } = capturedPluginAdmission(userDataPath, converted, scope)
   const packageId = manifest.id
-  const hostCode = manifest.risk.hostCode
-  const sourceKey = hostCode ? hostCodeSourceKey(manifest) : undefined
-  const authorized =
-    hostCode &&
-    !!sameScope?.grants.includes("host-code") &&
-    packagesStore().read(
-      (db) => db.prepare("SELECT source_key FROM packages WHERE pkg = ?").get(sameScope!.pkg)?.source_key,
-    ) === sourceKey
   if (hostCode && !authorized && consent?.sourceKey !== sourceKey)
     return { ok: false, code: "consent-required", detail: "请前往定制中心允许此插件运行代码" }
   if (!manifest.entries.length)
@@ -279,6 +274,33 @@ export async function installCapturedPlugin(
     installed,
     notRunning: diagnosticNotRunning(manifest.diagnostics),
     ...(sameScope && canonicalJson(sameScope.manifest) === canonicalJson(manifest) ? { alreadyInstalled: true } : {}),
+  }
+}
+
+/**
+ * 不经交互授权能不能装这个来源:含运行代码而本作用域没有对同一来源的现存授权 ⇒ 需要授权框。
+ * installCapturedPlugin 与 #1994 的批量导入预检共用这一份判定(R1 #7:预检不过就一个都不提交)。
+ */
+export function capturedPluginAdmission(
+  userDataPath: string,
+  converted: Parameters<typeof capturedPluginIdentity>[1],
+  scope: PackageScope,
+) {
+  const identity = capturedPluginIdentity(userDataPath, converted, scope)
+  const hostCode = identity.manifest.risk.hostCode
+  const sourceKey = hostCode ? hostCodeSourceKey(identity.manifest) : undefined
+  const authorized =
+    hostCode &&
+    !!identity.sameScope?.grants.includes("host-code") &&
+    packagesStore().read(
+      (db) => db.prepare("SELECT source_key FROM packages WHERE pkg = ?").get(identity.sameScope!.pkg)?.source_key,
+    ) === sourceKey
+  return {
+    ...identity,
+    hostCode,
+    sourceKey,
+    authorized,
+    verdict: hostCode && !authorized ? ("consent-required" as const) : !identity.manifest.entries.length ? ("nothing-runnable" as const) : ("ok" as const),
   }
 }
 

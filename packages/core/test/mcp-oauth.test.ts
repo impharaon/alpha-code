@@ -9,6 +9,7 @@ import { McpOAuth } from "@opencode/core/mcp/oauth"
 import { Cause, Effect, Exit } from "effect"
 import { FetchHttpClient } from "effect/http"
 import { hostEnvironmentLayer } from "./fixture/environment"
+import { parseFailureCode } from "@opencode/schema/codepuppy-net-failure"
 
 const authServer = Bun.serve({ port: 0, fetch: () => new Response(null, { status: 404 }) })
 afterAll(() => authServer.stop(true))
@@ -269,6 +270,85 @@ describe("MCP OAuth", () => {
     expect(result.page).toContain("Authorization failed")
     expect(result.page).toContain("bad_client_secret")
     expect(result.exit._tag).toBe("Failure")
+  })
+
+  // #1994 AC-03:协议可达的终态错误立即结束这次授权,并写登记码前缀(桌面按码给「重置授权配置并重试」)。
+  test.each([
+    ["invalid_client", undefined, "invalid_client"],
+    ["access_denied", "user said no", "access_denied"],
+    ["invalid_request", "Unrecognized client_id", "unrecognized_client_id"],
+  ] as const)("a callback error %s fails the attempt at once with a coded message", async (error, description, code) => {
+    const server = Bun.serve({ port: 0, fetch: () => new Response(null, { status: 404 }) })
+    const exit = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { authorization, url: authorizationUrl } = yield* start(server, { client_id: "client" })
+          const redirect = new URL(authorizationUrl.searchParams.get("redirect_uri") ?? "")
+          redirect.searchParams.set("error", error)
+          if (description) redirect.searchParams.set("error_description", description)
+          redirect.searchParams.set("state", authorizationUrl.searchParams.get("state") ?? "")
+          yield* Effect.promise(() => fetch(redirect))
+          return yield* Effect.exit(authorization.callback)
+        }),
+      ),
+    ).finally(() => server.stop(true))
+    expect(exit._tag).toBe("Failure")
+    const message = Exit.isFailure(exit) ? String(Cause.squash(exit.cause) instanceof Error ? (Cause.squash(exit.cause) as Error).message : "") : ""
+    expect(parseFailureCode(message)?.code).toBe(code)
+  })
+
+  test("a rejected token exchange carries the invalid_client code and no secret", async () => {
+    const server = Bun.serve({
+      port: 0,
+      fetch(request) {
+        if (request.method !== "POST" || new URL(request.url).pathname !== "/token") return new Response(null, { status: 404 })
+        return Response.json({ error: "invalid_client", error_description: "bad_client_secret" }, { status: 400 })
+      },
+    })
+    const exit = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { authorization, url: authorizationUrl } = yield* start(server, { client_id: "client" })
+          const redirect = new URL(authorizationUrl.searchParams.get("redirect_uri") ?? "")
+          redirect.searchParams.set("code", "the-code")
+          redirect.searchParams.set("state", authorizationUrl.searchParams.get("state") ?? "")
+          yield* Effect.promise(() => fetch(redirect))
+          return yield* Effect.exit(authorization.callback)
+        }),
+      ),
+    ).finally(() => server.stop(true))
+    const error = Exit.isFailure(exit) ? Cause.squash(exit.cause) : undefined
+    const message = error instanceof Error ? error.message : ""
+    expect(parseFailureCode(message)?.code).toBe("invalid_client")
+    expect(message).not.toContain("the-code")
+    expect(message).not.toContain("bad_client_secret")
+  })
+
+  // #1994 R1 #5:provider 把 token / 回调地址写进 error_description 时,尝试的失败原文一个字也不带;回调页照样给用户看原文。
+  test("a provider echoing a token or callback URL in error_description never leaks it into the attempt failure", async () => {
+    const leak = "token=sk_live_SECRET123 see https://cb.example/callback?code=the-code&state=s"
+    for (const error of ["invalid_request", "server_error"]) {
+      const server = Bun.serve({ port: 0, fetch: () => new Response(null, { status: 404 }) })
+      const result = await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const { authorization, url: authorizationUrl } = yield* start(server, { client_id: "client" })
+            const redirect = new URL(authorizationUrl.searchParams.get("redirect_uri") ?? "")
+            redirect.searchParams.set("error", error)
+            redirect.searchParams.set("error_description", leak)
+            redirect.searchParams.set("state", authorizationUrl.searchParams.get("state") ?? "")
+            const response = yield* Effect.promise(() => fetch(redirect))
+            const page = yield* Effect.promise(() => response.text())
+            return { page, exit: yield* Effect.exit(authorization.callback) }
+          }),
+        ),
+      ).finally(() => server.stop(true))
+      const failure = Exit.isFailure(result.exit) ? Cause.squash(result.exit.cause) : undefined
+      const message = failure instanceof Error ? failure.message : ""
+      expect(message).not.toBe("")
+      for (const secret of ["sk_live_SECRET123", "the-code", "https://", "cb.example"]) expect(message).not.toContain(secret)
+      expect(result.page).toContain("Authorization failed")
+    }
   })
 
   test("refreshes tokens loaded from a persisted credential", async () => {

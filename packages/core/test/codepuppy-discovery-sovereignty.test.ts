@@ -67,3 +67,49 @@ it.live("hosted discovery excludes legacy aliases and descendants; a normal host
       }
     }))),
   )
+
+// #1994 DESIGN-desktop-sole-authority-and-ux §4.1.1: hosted, the engine offers only Code Puppy's own root and an explicit
+// file. Known-bad: the upstream walk still lists a project's opencode.json, .opencode, .claude and .agents, and the global
+// ~/.claude and ~/.agents.
+it.live("hosted discovery offers no upstream system, MDM, project or global compatibility source; a normal host does", () =>
+  Effect.acquireDisposable(Effect.promise(() => tmpdir())).pipe(Effect.flatMap(tmp => Effect.gen(function* () {
+    const root = yield* Effect.promise(() => fs.realpath(tmp.path))
+    const project = path.join(root, "project")
+    const home = path.join(root, "global", "home")
+    yield* Effect.promise(async () => {
+      for (const directory of [".opencode", ".claude", ".agents"]) await fs.mkdir(path.join(project, directory), { recursive: true })
+      for (const directory of [".claude", ".agents"]) await fs.mkdir(path.join(home, directory), { recursive: true })
+      await fs.writeFile(path.join(project, "opencode.json"), "{}")
+    })
+    const explicit = path.join(root, "explicit.jsonc")
+    const discover = () => ConfigDiscovery.discover({ file: explicit }).pipe(
+      Effect.provide(Layer.mergeAll(
+        AppNodeBuilder.build(FSUtil.node),
+        Global.layerWith({ config: path.join(root, "global"), home }),
+        Layer.succeed(Location.Service, Location.Service.of(location({ directory: AbsolutePath.make(project) }, { projectDirectory: AbsolutePath.make(project) }))),
+      )),
+    )
+    try {
+      __resetCodePuppyBootstrapForTests()
+      const ordinary = yield* discover()
+      expect(ordinary.direct).toContain(AbsolutePath.make(path.join(project, "opencode.json")))
+      expect(ordinary.project.map(item => item.path)).toContain(AbsolutePath.make(path.join(project, ".opencode")))
+      expect(ordinary.claude).toEqual(expect.arrayContaining([path.join(home, ".claude"), path.join(project, ".claude")]))
+      expect(ordinary.agents).toEqual(expect.arrayContaining([path.join(home, ".agents"), path.join(project, ".agents")]))
+      expect(ordinary.system).toBeDefined()
+      publishCodePuppyBootstrap(hostedConfigDocument(root, path.join(root, "global"), path.join(root, "standalone")))
+      const hosted = yield* discover()
+      expect(hosted.system).toBeUndefined()
+      expect(hosted.preferences).toBeUndefined()
+      expect(hosted.direct).toEqual([])
+      expect(hosted.project).toEqual([])
+      expect(hosted.claude).toEqual([])
+      expect(hosted.agents).toEqual([])
+      // Code Puppy's own engine root and an explicit file stay.
+      expect(hosted.global).toBe(AbsolutePath.make(path.join(root, "global")))
+      expect(hosted.explicit).toBe(AbsolutePath.make(explicit))
+    } finally {
+      __resetCodePuppyBootstrapForTests()
+    }
+  }))),
+)

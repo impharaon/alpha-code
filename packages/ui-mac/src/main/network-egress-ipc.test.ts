@@ -31,9 +31,17 @@ test("批准 IPC 只接受产品窗口 main frame 和严格输入，档位不接
     expect(await invoke("list-approvals", { viewer: { kind: "window", session } })).toEqual({ ok: false, code: "invalid-input" })
     expect(await invoke("list-approvals", { viewer: { kind: "session", session, tree: [{ ...session, directory: "relative" }] } })).toEqual({ ok: false, code: "invalid-input" })
     expect(await invoke("list-approvals", { viewer: { kind: "session", session, tree: "all" } })).toEqual({ ok: false, code: "invalid-input" })
-    expect(await invoke("decide", { requestID: "made-up", decision: "allow-persist" })).toEqual({ ok: false, code: "not-found" })
-    expect(await invoke("decide", { requestID: "made-up", decision: "allow-persist", host: "anything.com" })).toEqual({ ok: false, code: "invalid-input" })
+    expect(await invoke("decide", { requestID: "made-up", decision: "allow_always" })).toEqual({ ok: false, code: "not-found" })
+    expect(await invoke("decide", { requestID: "made-up", decision: "allow_once" })).toEqual({ ok: false, code: "not-found" })
+    expect(await invoke("decide", { requestID: "made-up", decision: "allow_always", host: "anything.com" })).toEqual({ ok: false, code: "invalid-input" })
+    // #1994:旧决定词不再被接受。
+    expect(await invoke("decide", { requestID: "made-up", decision: "allow-persist" })).toEqual({ ok: false, code: "invalid-input" })
+    expect(await invoke("decide", { requestID: "made-up", decision: "allow-session" })).toEqual({ ok: false, code: "invalid-input" })
     expect(await invoke("revoke", { site: { kind: "domain", value: "*.com" } })).toEqual({ ok: false, code: "invalid-input" })
+    // #1994:撤销一次放行(租约)按 leaseId;不认识的租约 not-found,混合键 invalid。
+    expect(await invoke("revoke", { leaseId: "lease_missing" })).toEqual({ ok: false, code: "not-found" })
+    expect(await invoke("revoke", { leaseId: "" })).toEqual({ ok: false, code: "invalid-input" })
+    expect(await invoke("revoke", { leaseId: "x", site: { kind: "domain", value: "example.com" } })).toEqual({ ok: false, code: "invalid-input" })
   } finally { service.close() }
 })
 

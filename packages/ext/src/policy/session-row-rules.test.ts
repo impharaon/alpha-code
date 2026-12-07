@@ -42,7 +42,7 @@ const call = (profile: UnattendedProfile | undefined, agentRules: Rule[], row: R
         await ctx.mcp.transform((editor) => editor.set("unattended", { type: "remote", url: "http://127.0.0.1:1/mcp" }))
       }),
       promisePlugin("session-row-policy", async (ctx: Context) => {
-        const policy = await registerPolicy(ctx, state, () => undefined)
+        const policy = await registerPolicy(ctx, state, async () => undefined)
         await policy.seal()
       }),
       promisePlugin("session-row-tool", async (ctx: Context) => {
@@ -127,7 +127,7 @@ const select = (agentRules: Rule[], row: Rule[]) =>
         })
       }),
       promisePlugin("session-row-policy", async (ctx: Context) => {
-        const policy = await registerPolicy(ctx, state, () => undefined)
+        const policy = await registerPolicy(ctx, state, async () => undefined)
         await policy.seal()
       }),
       promisePlugin("session-row-probe", async (ctx: Context) => {

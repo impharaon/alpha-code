@@ -47,7 +47,7 @@ import type { DeferredDocumentCheck, DocumentHost } from "../../util/src/codepup
 import { codepuppyOfficeInstallCommand } from "../../ui-mac/src/shared/office-advisories"
 import CodePuppyExt, { PROCESS_STATE_KEY } from "./plugin"
 import { codePuppyWebSearchFailureOf } from "./exa-websearch"
-import { buildHubInstallReply, buildHubRequestReply, buildHubViewReply, buildSourcesSearchReply } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
+import { buildHubInstallReply, buildHubInstallSubjectReply, buildHubRequestReply, buildHubViewReply, buildSourcesSearchReply } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
 import { activate, it, packageIt, recordingMcp } from "./plugin-host.harness"
 import { testEffect } from "../../core/test/lib/effect.ts"
 import { tempGlobalLayer } from "../../core/test/fixture/global"
@@ -81,8 +81,12 @@ import { ReadTool } from "../../core/src/tool/plugin/read"
 import { ShellTool } from "../../core/src/tool/plugin/shell"
 import { TestLLM } from "../../ai/src/testing"
 import { dirname } from "node:path"
+import { writeFileAtomicSync } from "../../ui-mac/src/main/ext-atomic-fs"
 import { definition } from "../../core/src/tool/runtime"
 import { separatelyBundledEngine } from "./engine-runtime.harness"
+import { OpenCodeTools } from "../../core/src/tool/plugin/opencode"
+import { McpResourceTools } from "../../core/src/tool/plugin/mcp-resource"
+import { SkillPlugin } from "../../core/src/plugin/skill"
 
 let scratch = ""
 beforeAll(() => {
@@ -559,7 +563,8 @@ it.live("P6 / S5:平台凭据头只对平台节点、每次现读;别的节点�
 )
 
 /**
- * 定制中心安装的宿主:main 由一个假 parentPort 扮演(目录里有 mcp:github,搜索答出这一条;请求记录查不到 —— 结局不归这里判;
+ * 定制中心安装的宿主:main 由一个假 parentPort 扮演(目录里有 mcp:github,搜索答出这一条;main 核实安装主题 —— mcp:github 与
+ * 市场候选 cand_ctx7 认得,别的编号答 unknown_entry(#1994 R-4);请求记录查不到 —— 结局不归这里判;
  * 收到的安装请求记进返回的 `installs`),ext 的进程级对象在本用例里按这个 port 重建、用完复原;`manifest` 时像打包版一样经启动
  * 文档的 `paths.extBundledManifest` 核验 ext 自己的安装与制作工具;main 注入的两个 Code Puppy agent 带上决定本用例的那条规则
  * (codepuppy-config-injection.ts 的「tool-policy-default」ask)。之后再装 ext。
@@ -574,8 +579,9 @@ const hubHost = (options: { manifest: boolean }) =>
     const toolPolicyWrites: unknown[] = []
     const row = { id: "mcp:github", scope: null, name: "github", kind: "mcp", displayName: "GitHub", description: "repos", installed: false, enabled: false, state: "not-installed", authorization: "none" }
     const candidate = { id: "mcp:github", source: "catalog", name: "github", displayName: "GitHub", description: "repos", kind: "mcp", upstream: {} } as const
+    const subjects: Record<string, { name: string; source: "catalog" | "claude-marketplace" }> = { "mcp:github": { name: "GitHub", source: "catalog" }, cand_ctx7: { name: "Context7", source: "claude-marketplace" } }
     const port = {
-      postMessage: (message: { type: string; id: number; directory?: string; query?: string }) =>
+      postMessage: (message: { type: string; id: number; directory?: string; query?: string; ref?: string }) =>
         queueMicrotask(() => {
           if (message.type === "codepuppy.hub.install.request") installs.push(message)
           if (message.type === "codepuppy.tool-policy.write.request") toolPolicyWrites.push(message)
@@ -586,6 +592,8 @@ const hubHost = (options: { manifest: boolean }) =>
               ? buildSourcesSearchReply(message.id, { result: { searchId: "search_github", query: message.query ?? "", sources: [{ source: "catalog", status: "ok", matched: 1, skipped: 0 }], candidates: [candidate, { id: "cand_ctx7", source: "claude-marketplace", name: "context7", displayName: "Context7", description: "docs", kind: "plugin", upstream: {} }] } })
               : message.type === "codepuppy.hub.install.request"
               ? buildHubInstallReply(message.id, { accepted: true })
+              : message.type === "codepuppy.hub.install-subject.request"
+              ? buildHubInstallSubjectReply(message.id, subjects[message.ref ?? ""] ? { ok: true, subject: subjects[message.ref!]!, referenceDigest: "sha256:" + "a".repeat(64) } : { ok: false, code: "unknown_entry" })
               : message.type === "codepuppy.hub.view.request"
               ? buildHubViewReply(message.id, { view: { directory: message.directory ?? "", rows: [row as never], warnings: [] } })
               : message.type === "codepuppy.hub.request.request"
@@ -691,7 +699,7 @@ itWithPermission.live("I-10 an assistant install asks once in every interactive 
   env({})
   const { installs } = yield* hubHost({ manifest: true })
   yield* activate(CodePuppyExt)
-  // 模型只装搜索给出的编号:先经引擎执行一次搜索(全部批准档,搜索照档位普通判定 —— 不问)
+  // 搜索照档位普通判定 —— 不问;卡上的名称与来源不靠搜过(#1994 R-4:由 main 核实)
   const searched = yield* hubInstall("build", "once", "codepuppy_hub_search", { query: "github" })
   expect(searched.asks).toEqual([])
   expect(Exit.isSuccess(searched.exit)).toBe(true)
@@ -728,11 +736,11 @@ itWithPermission.live("I-10 an assistant install asks once in every interactive 
   expect(Exit.isFailure(automation.exit)).toBe(true)
   expect(JSON.stringify(automation.exit)).toContain("Permission denied: codepuppy_hub_install")
 
-  // 本进程从没由搜索答过的编号:卡上无从写名 ⇒ 不出卡、不提交,请模型先搜索
-  const unknown = yield* hubInstall("build", "once", "codepuppy_hub_install", { id: "cand_never_searched" })
-  expect(unknown.asks).toEqual([])
+  // #1994 R-4:main 核实不了的编号不拒绝 —— 照样出这一张卡,只是不写名称与来源(时间线显示「来源待核实」);拒绝 ⇒ 不提交
+  const unknown = yield* hubInstall("build", "reject", "codepuppy_hub_install", { id: "cand_never_searched" })
+  expect(unknown.asks.map(askFacts)).toEqual([{ action: installAsk({}).action, save: [], policy: expect.objectContaining({ askedBy: "install" }) }])
+  expect((unknown.asks[0]!.metadata.policy as { install?: unknown }).install).toBeUndefined()
   expect(Exit.isFailure(unknown.exit)).toBe(true)
-  expect(JSON.stringify(unknown.exit)).toContain("codepuppy_hub_search")
   expect(installs).toHaveLength(3)
   // 别的工具照常判定:同一引擎里普通读取照旧放行
   const hooks = yield* PluginHooks.Service
@@ -811,12 +819,17 @@ itWithPermission.live("I-10 a tool the user enabled in Settings does not skip th
     workspace: () => policyWorkspace(location as never),
   })
   yield* Effect.promise(() => store.setRecord({ selector: { level: "class", class: "plugin" }, state: "enabled" } as never))
-  yield* activate(CodePuppyExt)
-  const searched = yield* hubInstall("codepuppy-ask", "once", "codepuppy_hub_search", { query: "github" })
-  expect(searched.asks).toEqual([])
-  const asked = yield* hubInstall("codepuppy-ask", "reject")
-  expect(asked.asks.map(askFacts)).toEqual([installAsk({ name: "GitHub", source: "catalog" })])
-  expect(installs).toEqual([])
+  // #1994:不在 git 里的文件夹读写用户全局分区 —— 这条记录无论本用例成败都拿掉,不漏进同一数据根里后面的用例。
+  try {
+    yield* activate(CodePuppyExt)
+    const searched = yield* hubInstall("codepuppy-ask", "once", "codepuppy_hub_search", { query: "github" })
+    expect(searched.asks).toEqual([])
+    const asked = yield* hubInstall("codepuppy-ask", "reject")
+    expect(asked.asks.map(askFacts)).toEqual([installAsk({ name: "GitHub", source: "catalog" })])
+    expect(installs).toEqual([])
+  } finally {
+    yield* Effect.promise(() => store.removeRecord({ level: "class", class: "plugin" } as never)).pipe(Effect.ignore)
+  }
 }))
 itWithPermission.live("A3 a same-named unverified tool uses the same ordinary ask surface",()=>Effect.gen(function*(){
  env({})
@@ -876,6 +889,81 @@ it.live("权威 · 出厂禁用技能(REQ-067):禁项的 skill 权限评估一�
     yield* activate(CodePuppyExt)
     expect((yield* hooks.trigger("permission", "evaluate", evaluation)).effect).toBe("deny")
     expect((yield* skills.list()).map((skill) => skill.id)).not.toContain("customize-opencode" as never)
+  }),
+)
+
+/** #1994 AC-01:真的上游内置插件 —— 引擎自己的管理 / 资源工具与 `opencode.skill` 的两条技能(生产里后者由注入配置移除,这里照样装上测白名单兜底)。 */
+const activateUpstreamInternals = Effect.gen(function* () {
+  const plugins = yield* Plugins.Service
+  for (const plugin of [OpenCodeTools.Plugin, McpResourceTools.Plugin, SkillPlugin.Plugin])
+    yield* (plugin.effect as (host: never) => Effect.Effect<void>)((yield* PluginHost.make(plugins, plugin.id)) as never)
+})
+const ENGINE_TOOLS = ["session_rename", "session_move", "worktree_create", "worktree_list", "worktree_remove", "models", "list_mcp_resources", "read_mcp_resource"]
+const engineSkillsPlugin = (directory: string, mcpSkill: string): Plugin.Plugin => ({
+  id: "test.engine-skills",
+  async setup(context) {
+    await context.skill.transform((editor) => {
+      // 本地注册表里会出现的几类:继承的 `.claude` 技能、项目 `.codepuppy/skills`、自称远端 MCP 技能的本地条目(id 与 URI 段一致或对不上)。
+      // 真的远端技能从不进本地注册表(core skill.ts `Remote`),本地同 id 条目会遮住它
+      editor.add({ id: "inherited", name: "inherited", path: join(directory, ".claude", "skills", "inherited", "SKILL.md"), content: "x" } as never)
+      editor.add({ id: "mine", name: "mine", path: join(directory, ".codepuppy", "skills", "mine", "SKILL.md"), content: "x" } as never)
+      editor.add({ id: mcpSkill, name: "remote", path: `skill://${mcpSkill}/SKILL.md`, content: "x" } as never)
+      editor.add({ id: "forged", name: "forged", path: `skill://${mcpSkill}/SKILL.md`, content: "x" } as never)
+    })
+  },
+})
+
+it.live("#1994 AC-01 上游工具 L0 归口 + 技能三来源白名单:8 项管理 / 资源工具换到 codepuppy namespace 照原 executor 执行,工具表、Code Mode 目录与 SystemPart 无 opencode;OpenCode 内置技能、继承技能与自称 skill://mcp-* 的本地条目移除,项目 .codepuppy 技能保留,真的远端技能照常解析;反向臂:不装 ext ⇒ 原样", () =>
+  Effect.gen(function* () {
+    env({})
+    const location = yield* Location.Service
+    const tools = yield* Tool.Service
+    const skills = yield* Skill.Service
+    const hooks = yield* PluginHooks.Service
+    const mcpSkill = `mcp-${"a".repeat(64)}`
+    yield* activateUpstreamInternals
+    yield* activate(engineSkillsPlugin(location.directory, mcpSkill))
+    const toolIds = Effect.map(tools.list(), (list) => list.map((tool) => tool.id))
+    const skillIds = Effect.map(skills.list(), (list) => list.map((skill) => String(skill.id)).sort())
+    const systemOf = Effect.gen(function* () {
+      const event = { sessionID: ids.sessionID, model: { id: "m", providerID: "p" }, agent: "build", system: [] as { type: "text"; text: string }[], messages: [], options: {}, tools: {} }
+      yield* hooks.trigger("session", "context", event as never)
+      return event.system.map((part) => part.text).join("\n")
+    })
+    // 反向臂:不装 ext ⇒ 上游的 `opencode_*` 工具、`tools.opencode.session_move` 提示、OpenCode 技能与继承技能都在
+    expect(yield* toolIds).toEqual(expect.arrayContaining(ENGINE_TOOLS.map((name) => `opencode_${name}`)))
+    expect(yield* systemOf).toContain("tools.opencode.session_move")
+    expect(yield* skillIds).toEqual(["forged", "inherited", mcpSkill, "mine", "opencode", "report"].sort())
+
+    const ext = yield* activateExtUntilFinished
+    yield* ext.finish(Effect.map(skillIds, (list) => !list.includes("opencode")))
+    const after = yield* toolIds
+    expect(after.filter((id) => id.startsWith("opencode_"))).toEqual([])
+    expect(after).toEqual(expect.arrayContaining(ENGINE_TOOLS.map((name) => `codepuppy_${name}`)))
+    const snapshot = yield* tools.snapshot()
+    const catalog = JSON.stringify(snapshot.codeModeCatalog ?? {})
+    expect(snapshot.definitions.filter((definition) => definition.name.startsWith("opencode_"))).toEqual([])
+    expect(catalog).not.toContain("tools.opencode.")
+    expect(catalog).toContain("session_rename")
+    const system = yield* systemOf
+    expect(system).not.toContain("tools.opencode.")
+    expect(system).toContain("tools.codepuppy.session_move")
+    // R1:自称 `skill://mcp-<sha256>/SKILL.md` 的本地条目也拿掉(修复前它留着,遮住同 id 的真远端技能)
+    expect(yield* skillIds).toEqual(["mine"])
+    // 真的远端技能经引擎绑定的 remote 列出与载入,不受本地白名单影响;权限评估也不拦它
+    const remoteBody = "remote skill body"
+    yield* skills.bindRemote({
+      descriptors: () => Effect.succeed([{ id: mcpSkill, name: "remote", origin: { kind: "mcp", serverName: "docs", ref: { scope: { kind: "global" }, serverKey: "docs", uri: "skill://remote" } } }]),
+      load: (id) => Effect.succeed(id === mcpSkill ? ({ id, name: "remote", path: `skill://${mcpSkill}/SKILL.md`, content: remoteBody } as never) : undefined),
+      readFile: () => Effect.succeed(undefined),
+    })
+    expect((yield* skills.describe(mcpSkill as never))?.origin.kind).toBe("mcp")
+    expect((yield* skills.load(mcpSkill as never))?.content).toBe(remoteBody)
+    const asked = { sessionID: ids.sessionID, action: "skill", resources: [mcpSkill], effect: "allow" as const }
+    expect((yield* hooks.trigger("permission", "evaluate", asked)).effect).toBe("allow")
+    // 归口后经 Code Mode 照原 executor 执行:列 MCP 资源(没有服务器 ⇒ 空清单)
+    const listed = yield* snapshot.execute({ sessionID: ids.sessionID, agent: "build" as never, messageID: "msg_rehome" as never, call: { type: "tool-call", id: "call_rehome", name: "execute", input: { code: "return await tools.codepuppy.list_mcp_resources({})" } } })
+    expect(JSON.parse((listed.content as Array<{ text: string }>)[0]!.text)).toEqual({ resources: [], templates: [] })
   }),
 )
 
@@ -1487,10 +1575,12 @@ it.live("installed plugin skill bindings stay package-local in the real SkillEdi
     }
     const projection = join(root, "runtime-snapshot.json")
     publishRuntimeMembership(dirname(projection), { v: 3, keys: ["skill--security-two"], scoped: [{ kind: "skill", name: "security-one", projectPath: directory }], mcp: [] })
+    // #1994 §4.1.1: native skills that survive the three-source whitelist are the project's own `.codepuppy/skills`;
+    // their ids may still occupy a managed key, and those registrations stay intact.
     yield* activate({ id: "test.native-skill", async setup(context) {
       await context.skill.transform(editor => {
         for (const [id, name] of [["claude-security", "native-security"], ["security-one", "native-host-name"], ["skill--security-two", "native-managed-key"]]) {
-          editor.add({ id: id as never, name: name as never, path: join(fixtureRoot, "whole/claude/plugins/claude-security/skills/claude-security/SKILL.md") as never, content: "native skill" })
+          editor.add({ id: id as never, name: name as never, path: join(directory, ".codepuppy", "skills", id, "SKILL.md") as never, content: "native skill" })
         }
       })
     } })
@@ -1602,6 +1692,32 @@ it.live("scope · managed global MCP state follows the v3 projection over any co
   }),
 )
 
+// #1994 R1: a package the snapshot still lists but the reader isolates (here malformed) never leaves its server to the
+// unmanaged branch. Red before R1: M's server, enabled at rev 1, stayed enabled at rev 2 while N's state was still applied.
+it.live("scope · an isolated package's previously enabled MCP is stopped; a valid package's MCP keeps its state", () =>
+  Effect.gen(function* () {
+    env({})
+    const projection = join(scratch, "codepuppy-state", "env", "dev", "runtime-snapshot.json")
+    publishRuntimeMembership(dirname(projection), { v: 3, keys: [], scoped: [], mcp: [{ name: "m-mcp", enabled: true }, { name: "n-mcp", enabled: true }] })
+    const mcp = recordingMcp({
+      "m-mcp": { type: "remote", url: "https://example.test/m" },
+      "n-mcp": { type: "remote", url: "https://example.test/n" },
+      unrelated: { type: "local", command: ["user-mcp"], disabled: false },
+    })
+    yield* activate(CodePuppyExt, { mcp })
+    expect(mcp.servers.get("m-mcp")).toMatchObject({ disabled: false })
+    expect(mcp.servers.get("n-mcp")).toMatchObject({ disabled: false })
+    const snapshot = JSON.parse(readFileSync(projection, "utf8")) as { revision: number; packages: { name: string; manifestDigest: unknown }[] }
+    snapshot.revision++
+    snapshot.packages.find((pkg) => pkg.name === "m-mcp")!.manifestDigest = 7
+    writeFileAtomicSync(projection, JSON.stringify(snapshot))
+    mcp.rerun()
+    expect(mcp.servers.get("m-mcp")).toMatchObject({ disabled: true })
+    expect(mcp.servers.get("n-mcp")).toMatchObject({ disabled: false })
+    expect(mcp.servers.get("unrelated")).toMatchObject({ disabled: false })
+  }),
+)
+
 // S11 §4.5: an unavailable snapshot withholds package state and project consent.
 for (const [label, content] of [
   ["missing", undefined],
@@ -1652,6 +1768,14 @@ itWithPermission.live("D3/I-10 installing the user's own plugin asks once in eve
   expect(automation.asks).toEqual([])
   expect(Exit.isFailure(automation.exit)).toBe(true)
   expect(JSON.stringify(automation.exit)).toContain("Permission denied: codepuppy_hub_create")
+  // #1994 AC-03:没名字的草稿在出卡之前就被拒 —— 失败照样带上 Code Puppy 的来源快照(卡片写得出工具与来源)
+  const unnamed = yield* hubInstall("build", "once", "codepuppy_hub_create", { ...input, name: " " })
+  expect(unnamed.asks).toEqual([])
+  expect(Exit.isFailure(unnamed.exit)).toBe(true)
+  const refusal = Exit.isFailure(unnamed.exit) ? Cause.squash(unnamed.exit.cause) as { message?: string; metadata?: Record<string, unknown> } : undefined
+  expect(refusal?.message).toContain("invalid-draft")
+  expect(refusal?.metadata?.codepuppyDisplay).toMatchObject({ technicalId: "codepuppy_hub_create" })
+  expect(installs).toHaveLength(2)
 }))
 
 it.live("long plugin MCP names are aliased by the awaited context hook without copying definitions", () => Effect.gen(function* () {

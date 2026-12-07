@@ -66,7 +66,8 @@
         "-opencode.provider.claude-agent",
         "-opencode.models.dev",
         "-opencode.wellknown",
-        "-opencode.browser"
+        "-opencode.browser",
+        "-opencode.skill"
       ],
       "experimental": {
         "todo": true,
@@ -131,6 +132,11 @@
             {
               "action": "tool-policy-default",
               "resource": "plugin:*:codepuppy_hub_status",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "plugin:*:codepuppy_diagnostics",
               "effect": "allow"
             },
             {
@@ -210,6 +216,46 @@
             },
             {
               "action": "subagent",
+              "resource": "*",
+              "effect": "deny"
+            },
+            {
+              "action": "codepuppy_schedule_create",
+              "resource": "*",
+              "effect": "deny"
+            },
+            {
+              "action": "codepuppy_schedule_pause",
+              "resource": "*",
+              "effect": "deny"
+            },
+            {
+              "action": "codepuppy_schedule_resume",
+              "resource": "*",
+              "effect": "deny"
+            },
+            {
+              "action": "codepuppy_schedule_delete",
+              "resource": "*",
+              "effect": "deny"
+            },
+            {
+              "action": "codepuppy_session_move",
+              "resource": "*",
+              "effect": "deny"
+            },
+            {
+              "action": "codepuppy_session_rename",
+              "resource": "*",
+              "effect": "deny"
+            },
+            {
+              "action": "codepuppy_worktree_create",
+              "resource": "*",
+              "effect": "deny"
+            },
+            {
+              "action": "codepuppy_worktree_remove",
               "resource": "*",
               "effect": "deny"
             }
@@ -297,6 +343,11 @@
               "effect": "allow"
             },
             {
+              "action": "plugin:*:codepuppy_diagnostics",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
               "action": "plugin:*:codepuppy_access",
               "resource": "*",
               "effect": "allow"
@@ -319,6 +370,11 @@
             {
               "action": "tool-policy-default",
               "resource": "plugin:*:codepuppy_hub_status",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "plugin:*:codepuppy_diagnostics",
               "effect": "allow"
             },
             {
@@ -356,6 +412,11 @@
             {
               "action": "tool-policy-default",
               "resource": "plugin:*:codepuppy_hub_status",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "plugin:*:codepuppy_diagnostics",
               "effect": "allow"
             },
             {
@@ -414,6 +475,11 @@
               "effect": "allow"
             },
             {
+              "action": "plugin:*:codepuppy_diagnostics",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
               "action": "plugin:*:codepuppy_access",
               "resource": "*",
               "effect": "allow"
@@ -448,6 +514,11 @@
             {
               "action": "tool-policy-default",
               "resource": "plugin:*:codepuppy_hub_status",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "plugin:*:codepuppy_diagnostics",
               "effect": "allow"
             },
             {
@@ -526,6 +597,11 @@
             {
               "action": "tool-policy-default",
               "resource": "plugin:*:codepuppy_hub_status",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "plugin:*:codepuppy_diagnostics",
               "effect": "allow"
             },
             {
@@ -740,6 +816,46 @@
             },
             {
               "action": "subagent",
+              "resource": "*",
+              "effect": "deny"
+            },
+            {
+              "action": "codepuppy_schedule_create",
+              "resource": "*",
+              "effect": "deny"
+            },
+            {
+              "action": "codepuppy_schedule_pause",
+              "resource": "*",
+              "effect": "deny"
+            },
+            {
+              "action": "codepuppy_schedule_resume",
+              "resource": "*",
+              "effect": "deny"
+            },
+            {
+              "action": "codepuppy_schedule_delete",
+              "resource": "*",
+              "effect": "deny"
+            },
+            {
+              "action": "codepuppy_session_move",
+              "resource": "*",
+              "effect": "deny"
+            },
+            {
+              "action": "codepuppy_session_rename",
+              "resource": "*",
+              "effect": "deny"
+            },
+            {
+              "action": "codepuppy_worktree_create",
+              "resource": "*",
+              "effect": "deny"
+            },
+            {
+              "action": "codepuppy_worktree_remove",
               "resource": "*",
               "effect": "deny"
             }

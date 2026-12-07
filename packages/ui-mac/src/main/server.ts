@@ -30,7 +30,7 @@ import { configurePluginMcpProxy, attachPluginMcpProxyPublisher, pluginMcpProxyS
 import type { PluginMcpProxies } from "@opencode/util/codepuppy-plugin-mcp"
 import { publishPluginDataHome, publishPluginEnvironment } from "./plugin-package-data"
 import { clearOfficialConnectorRuntime, clearOfficialConnectorRuntimeOnExit, officialAvailabilityPublished, restoreCommittedOfficialConnectors } from "./official-connector-resources"
-import { createHash } from "node:crypto"
+import { policyAccountPartition } from "./capability-policy-store"
 import { existsSync } from "node:fs"
 import { delimiter, dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -64,6 +64,7 @@ import { ignoredConfigProviderBlocks, ignoredConfigRemoteMcpEntries } from "./ex
 import { readCustomProviderRecords } from "./custom-provider-records"
 import { installedMcpDestinations } from "./packages-store/queries"
 import { packagesStore } from "./packages-store/service"
+import { onRuntimeSnapshotWritten } from "./packages-store/snapshot"
 import { createMcpSkillConsentHost } from "./mcp-skill-consent-host"
 import { createMcpRuntimeClient } from "./mcp-runtime-message"
 import type { McpRuntimeEvent } from "@opencode/util/codepuppy-mcp-runtime"
@@ -822,7 +823,7 @@ export async function spawnLocalServer(
   // identity-change),fork 时算一次即可。`#1698`:不再写进 sidecar env(第三方 MCP / LSP / shell 子进程从此拿不到它)。
   const accountTag = getAuthIdentityTag()
   const installation = installationMachineId()
-  const policyAccount = accountTag && installation ? `acct:${createHash("sha256").update(`${installation}:${accountTag}`).digest("hex")}` : undefined
+  const policyAccount = policyAccountPartition(accountTag, installation)
   // REQ-137 `#1379`:这一代的 BYOK 放行集合。平台无关(代理只在 darwin 起,但「放行集合 = 这一代的配置」
   // 这条不该长两个样子),排在密钥文件落定之后、fork 之前。
   const endpointRoute = refreshConfiguredEgressDestinations(options.userDataPath)
@@ -1137,6 +1138,7 @@ export async function spawnLocalServer(
   let pluginNotifications: ReturnType<typeof watchPluginSessionNotifications> | undefined
   const packageSessions = createPluginSessionRequester(message => child.postMessage(message))
   const postCodePuppy = (message: CodePuppySidecarOutbound) => child.postMessage(message)
+  const stopSnapshotNotices = onRuntimeSnapshotWritten((revision) => { if (!exited) postCodePuppy({ type: "codepuppy.runtime-snapshot.changed", revision }) })
   // #1760: this generation's connector-launch projection (design §4.7). Every action restarts through the engine's own connect,
   // so the new attempt goes through the same prepare path; none of them reports recovery by itself.
   const reconnect = async (server: string, directory: string): Promise<LaunchActionResult> => {
@@ -1322,6 +1324,7 @@ export async function spawnLocalServer(
     stopExplicitConfigWatch()
     if (state.explicitConfigWatch === stopExplicitConfigWatch) state.explicitConfigWatch = undefined
     exited = true
+    stopSnapshotNotices()
     fence?.cancelGoQuery?.()
     void packageManagers?.close().catch((error) => getLogger()?.error("package-manager generation cleanup failed", error))
     electronNs.app.off("child-process-gone", onProcessGone)

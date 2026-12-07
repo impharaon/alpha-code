@@ -16,6 +16,7 @@ import {
   Select,
   Skeleton,
   StatusIndicator,
+  Tree,
   type Crumb,
   type Status,
 } from "../../design-system"
@@ -141,21 +142,19 @@ function WorkspaceFiles(props: FilesPanelProps) {
         >
           {(listed) => (
             <Show when={listed().nodes.length > 0} fallback={<EmptyState icon="folder" title="这个目录是空的" />}>
-              <div role="list" aria-label="工作区文件">
-                <For each={listed().nodes}>
-                  {(node) => (
-                    <DirectoryRow
-                      name={node.name}
-                      lead={<Icon name={node.type === "directory" ? "folder" : "file"} size={16} />}
-                      onOpen={() =>
-                        node.type === "directory"
-                          ? setPath(relativeOf(props.workspace.directory, node))
-                          : props.onOpen({ kind: "WorkspaceFile", workspace: props.workspace, relPath: relativeOf(props.workspace.directory, node) })
-                      }
-                    />
-                  )}
-                </For>
-              </div>
+              {/* #1994 design §4.7:当前目录平铺成 32px 树行,↑ / ↓ 在行间移动焦点;目录点进去,文件在预览位置打开。
+                  引擎的目录列表不带字节数(FileSystemEntry 只有路径与类型),所以没有字节列 —— 不伪造。 */}
+              <Tree
+                class="ui-filelist"
+                label="工作区文件"
+                nodes={listed().nodes.map((node) => ({ id: relativeOf(props.workspace.directory, node), label: node.name, icon: node.type === "directory" ? "folder" : "file" }))}
+                onSelect={(relPath) => {
+                  const node = listed().nodes.find((entry) => relativeOf(props.workspace.directory, entry) === relPath)
+                  if (!node) return
+                  if (node.type === "directory") setPath(relPath)
+                  else props.onOpen({ kind: "WorkspaceFile", workspace: props.workspace, relPath })
+                }}
+              />
             </Show>
           )}
         </Show>

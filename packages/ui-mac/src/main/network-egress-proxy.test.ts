@@ -653,7 +653,7 @@ test("真实 CONNECT 经 main 对话决定后收到靶站字节，拨号前授�
     const connecting = connectThrough(proxy.port, `a.example.com:${target.port}`)
     const pending = await card
     expect(dialed).toBe(0)
-    await service.api.decide({ requestID: pending.requestID, decision: "allow-session" })
+    await service.api.decide({ requestID: pending.requestID, decision: "allow_once" })
     const connected = await connecting
     expect(connected.status).toBe(200)
     const echoed = new Promise<string>((resolve) => connected.socket.once("data", (chunk: Buffer) => resolve(chunk.toString())))
@@ -663,6 +663,101 @@ test("真实 CONNECT 经 main 对话决定后收到靶站字节，拨号前授�
   } finally { service.close() }
   const revoked = await startProxy({ authorize: () => false, requestGrant: async () => "granted", dial: testEgressDial(() => { throw new Error("revoked destination must not dial") }) })
   expect((await rawRequest(revoked.proxy.port, "CONNECT a.example.com:443 HTTP/1.1\r\nHost: a.example.com:443\r\n\r\n")).body).toContain("conversation approval is unavailable")
+})
+
+test("#1994 连接器尝试的「允许一次」租约:隧道归在租约下,撤销租约即切断隧道;同一连接器的另一次尝试重新询问", async () => {
+  const target = await withTarget()
+  const activity = createNetworkEgressActivity()
+  let snapshotReady: (() => void) | undefined
+  const post = (message: NetworkOutbound) => { if (message.type === "codepuppy.network.activity.reply") snapshotReady?.() }
+  activity.attach(1, post, { session: async () => ({}), shell: async () => true })
+  await new Promise<void>((resolve) => {
+    snapshotReady = resolve
+    activity.receive({ type: "codepuppy.network.snapshot", id: 1, generation: 1, seq: 1, activities: [{ kind: "tool", invocationID: "tool", ref: { generation: 1, sessionID: "ses_a", directory: "/project", messageID: "msg_a", callID: "call" }, tool: "shell" }] }, post)
+  })
+  const service = createNetworkEgressApproval({ available: true, activity, store: { read: () => ({ ok: true, absent: true, sites: [] }), write: () => {} }, log: () => {}, attemptLive: () => true })
+  const attempts: Record<string, { directory: string; server: string; attempt: string }> = {
+    "Bearer a": { directory: "/project", server: "github", attempt: "att_a" },
+    "Bearer b": { directory: "/project", server: "github", attempt: "att_b" },
+  }
+  const { proxy } = await startProxy({
+    authorize: service.authorized,
+    requestGrant: service.request,
+    attributionHeader: (header) => typeof header === "string" && header in attempts,
+    attemptOf: (header) => (typeof header === "string" ? attempts[header] : undefined),
+    leaseFor: service.leaseFor,
+    onLeaseRevoked: service.onLeaseRevoked,
+    dial: testEgressDial((_host, port) => net.connect(port, "127.0.0.1")),
+  })
+  const viewer = { kind: "session" as const, session: { generation: 1, sessionID: "ses_a", directory: "/project" }, tree: [{ generation: 1, sessionID: "ses_a", directory: "/project" }] }
+  const nextCard = () => new Promise<EgressApproval>((resolve) => {
+    const stop = service.api.subscribe(() => {
+      void service.api.listApprovals({ viewer }).then((result) => {
+        const card = result.ok ? result.value.find((item) => item.state === "pending") : undefined
+        if (card) { stop(); resolve(card) }
+      })
+    })
+  })
+  const authority = `api.example.com:${target.port}`
+  const connect = (bearer: string) => new Promise<{ status: number; socket: net.Socket }>((resolve, reject) => {
+    const socket = net.connect(proxy.port, "127.0.0.1", () => socket.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\nProxy-Authorization: ${bearer}\r\n\r\n`))
+    socket.once("data", (chunk: Buffer) => resolve({ status: Number(chunk.toString().split(" ")[1] ?? 0), socket }))
+    socket.once("error", reject)
+  })
+  try {
+    const card = nextCard()
+    const connecting = connect("Bearer a")
+    const pending = await card
+    expect(pending.operation).toMatchObject({ kind: "connector", server: "github", attemptOrInstance: "att_a" })
+    await service.api.decide({ requestID: pending.requestID, decision: "allow_once" })
+    const opened = await connecting
+    expect(opened.status).toBe(200)
+    const closed = new Promise<void>((resolve) => opened.socket.once("close", () => resolve()))
+    // Another attempt of the same connector is not covered by attempt A's lease: it is asked again.
+    const second = nextCard()
+    const otherAttempt = connect("Bearer b")
+    expect((await second).operation).toMatchObject({ attemptOrInstance: "att_b" })
+    const settings = await service.api.settings()
+    if (!settings.ok || !settings.value.available) throw new Error("unavailable")
+    expect(await service.api.revoke({ leaseId: settings.value.leases[0]!.leaseId })).toMatchObject({ ok: true })
+    await closed
+    otherAttempt.catch(() => {})
+  } finally { service.close() }
+})
+
+test("#1994 拨号途中撤销租约:不回 200,已拨通的上游当场关掉", async () => {
+  const target = await withTarget()
+  let leaseActive = true
+  let revokeListener: ((leaseId: string) => void) | undefined
+  let releaseDial!: () => void
+  const dialGate = new Promise<void>((resolve) => { releaseDial = resolve })
+  let dialStarted!: () => void
+  const dialing = new Promise<void>((resolve) => { dialStarted = resolve })
+  let upstream: net.Socket | undefined
+  const { proxy, logs } = await startProxy({
+    authorize: () => false,
+    requestGrant: async () => { throw new Error("a leased destination is not asked again") },
+    leaseFor: () => (leaseActive ? "lease_a" : undefined),
+    onLeaseRevoked: (listener) => { revokeListener = listener; return () => { revokeListener = undefined } },
+    // Ignores the abort signal on purpose: the proxy must still refuse once the socket comes back.
+    dial: async (_parsed, routes) => {
+      dialStarted()
+      await dialGate
+      upstream = net.connect(target.port, "127.0.0.1")
+      await new Promise<void>((resolve) => upstream!.once("connect", () => resolve()))
+      return { socket: upstream, route: routes[0]! }
+    },
+  })
+  const response = rawRequest(proxy.port, `CONNECT api.example.com:${target.port} HTTP/1.1\r\nHost: api.example.com:${target.port}\r\n\r\n`)
+  await dialing
+  leaseActive = false
+  revokeListener?.("lease_a")
+  releaseDial()
+  const result = await response
+  expect(result.status).toBe(403)
+  expect(logs.some((record) => record.event === "egress.connect" && record.verdict === "allow")).toBe(false)
+  await new Promise<void>((resolve) => (upstream!.destroyed ? resolve() : upstream!.once("close", () => resolve())))
+  expect(upstream!.destroyed).toBe(true)
 })
 
 // Use real HTTP streams; protocol framing is covered by the MCP runtime's SDK transport case.
@@ -798,7 +893,7 @@ test("路由查询中全 allow 变为混合档时回到真实对话卡片，决�
   const first = await Promise.race([card, response])
   expect(first).toHaveProperty("requestID")
   if (!("requestID" in first)) return
-  await service.api.decide({ requestID: first.requestID, decision: "allow-session" })
+  await service.api.decide({ requestID: first.requestID, decision: "allow_once" })
   expect((await response).status).toBe(200)
   expect(f.logs.filter((record) => record.event === "egress.grant")).toMatchObject([{ decision: "granted" }])
   expect(f.logs.filter((record) => record.event === "egress.policy-pass")).toEqual([])

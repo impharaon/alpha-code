@@ -37,6 +37,9 @@ export const ICON_PATHS = {
   "arrow-down-right": "<path d=\"m7 7 10 10\"/><path d=\"M17 7v10H7\"/>",
   "arrow-up-down": "<path d=\"m21 16-4 4-4-4\"/><path d=\"M17 20V4\"/><path d=\"m3 8 4-4 4 4\"/><path d=\"M7 4v16\"/>",
   "corner-down-left": "<path d=\"m9 10-5 5 5 5\"/><path d=\"M20 4v7a4 4 0 0 1-4 4H4\"/>",
+  // #1994 样张 docs/design/2026-12-07-1994-ux-convergence/frames.html 新增图标(排队消息「退回编辑」、预览菜单「原始大小」)。
+  "corner-up-left": "<path d=\"M20 20v-7a4 4 0 0 0-4-4H4\"/><path d=\"m9 14-5-5 5-5\"/>",
+  "scan": "<path d=\"M3 7V5a2 2 0 0 1 2-2h2\"/><path d=\"M17 3h2a2 2 0 0 1 2 2v2\"/><path d=\"M21 17v2a2 2 0 0 1-2 2h-2\"/><path d=\"M7 21H5a2 2 0 0 1-2-2v-2\"/>",
   "square": "<rect width=\"12\" height=\"12\" x=\"6\" y=\"6\" rx=\"2\" fill=\"currentColor\" stroke=\"none\"/>",
   "paperclip": "<path d=\"m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48\"/>",
   "at": "<circle cx=\"12\" cy=\"12\" r=\"4\"/><path d=\"M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8\"/>",

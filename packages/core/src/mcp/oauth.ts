@@ -8,7 +8,9 @@ import {
   discoverAuthorizationServerMetadata,
   discoverOAuthServerInfo,
   extractWWWAuthenticateParams,
+  OAuthError, // codepuppy(#1994)
   parseErrorResponse,
+  RegistrationRejectedError, // codepuppy(#1994)
   resourceUrlFromServerUrl,
   selectClientAuthMethod,
   UnauthorizedError,
@@ -28,6 +30,7 @@ import { Credential } from "../credential.js"
 import { OauthCallbackPage } from "../oauth/page.js"
 import type { Integration } from "../integration.js"
 import { ErrorSummary } from "../util/error-summary.js"
+import { parseFailureCode, withFailureCode, type McpOAuthFailureCode } from "@opencode/schema/codepuppy-net-failure" // codepuppy(#1994)
 
 /** Client ID Metadata Document: servers that support CIMD accept this URL as the client_id without registration. */
 export const CLIENT_METADATA_URL = "https://opencode.ai/oauth/opencode/client.json"
@@ -417,6 +420,62 @@ export const connectProvider = Effect.fnUntraced(function* (input: {
   })
 })
 
+// codepuppy(#1994) AC-03:协议可达的 OAuth 终态按结构化字段归类,写登记码前缀(不含 code / token / client secret)。
+// 回调页给用户看的仍是不带前缀的原文。归不了类的保持原样,桌面按「未知」处理。
+const UNRECOGNIZED_CLIENT_ID = /\b(unrecognized|unknown|invalid|not found|no such)\b.*client[ _-]?id|client[ _-]?id.*\b(unrecognized|unknown|invalid|not found)\b/i
+const oauthFailureCode = (error: string | undefined, description: string | undefined): McpOAuthFailureCode | undefined => {
+  if (error === "invalid_client" || error === "unauthorized_client" || error === "invalid_client_metadata" || error === "invalid_redirect_uri") return "invalid_client"
+  if (error === "access_denied") return "access_denied"
+  if (error === "invalid_grant") return "expired"
+  if ((error === "invalid_request" || error === undefined) && description && UNRECOGNIZED_CLIENT_ID.test(description)) return "unrecognized_client_id"
+  return undefined
+}
+// codepuppy(#1994) R1 #5:尝试的失败原文只写固定短句 —— provider 的 error_description / OAuthError.message 可能回显
+// token、client secret 或带 code 的回调地址,它们不能进日志、尝试状态与桌面。provider 自己的说明只给用户自己的浏览器回调页。
+const OAUTH_FAILURE_TEXT: Record<McpOAuthFailureCode, string> = {
+  invalid_client: "The provider rejected this connector's OAuth client",
+  unrecognized_client_id: "The provider does not recognize this connector's client ID",
+  access_denied: "Authorization was denied",
+  expired: "Authorization expired",
+  cancelled: "Authorization was cancelled",
+}
+const SAFE_OAUTH_ERROR = /^[a-z0-9_.-]{1,64}$/i
+const failureText = (code: McpOAuthFailureCode | undefined, error: string | undefined) =>
+  code ? OAUTH_FAILURE_TEXT[code] : `Authorization failed${error && SAFE_OAUTH_ERROR.test(error) ? ` (${error})` : ""}`
+const pageText = new WeakMap<Error, string>()
+const codedOAuthError = (error: string | undefined, description: string | undefined) => {
+  const code = oauthFailureCode(error, description)
+  const text = failureText(code, error)
+  const failure = new Error(code ? withFailureCode(code, text) : text)
+  pageText.set(failure, description ?? error ?? "Authorization failed")
+  return failure
+}
+const registrationErrorCode = (body: string): string | undefined => {
+  try {
+    const parsed: unknown = JSON.parse(body)
+    return parsed && typeof parsed === "object" && typeof (parsed as { error?: unknown }).error === "string" ? (parsed as { error: string }).error : undefined
+  } catch {
+    return undefined
+  }
+}
+const codedAuthFailure = (error: unknown): Error => {
+  if (error instanceof RegistrationRejectedError) {
+    if (error.status >= 500) return new Error(withFailureCode("transport", `Client registration failed (HTTP ${error.status})`))
+    const code = oauthFailureCode(registrationErrorCode(error.body), undefined) ?? "invalid_client"
+    return new Error(withFailureCode(code, `Client registration rejected (HTTP ${error.status})`))
+  }
+  if (error instanceof OAuthError) {
+    const code = oauthFailureCode(String(error.code), error.message)
+    const text = failureText(code, String(error.code))
+    const failure = new Error(code ? withFailureCode(code, text) : text)
+    pageText.set(failure, error.message)
+    return failure
+  }
+  return error instanceof Error ? error : new Error(String(error))
+}
+const displayText = (error: Error | string) =>
+  typeof error === "string" ? (parseFailureCode(error)?.text ?? error) : (pageText.get(error) ?? parseFailureCode(error.message)?.text ?? error.message)
+
 export const authorize = (input: {
   readonly name: string
   readonly config: typeof ConfigMCP.Remote.Type
@@ -453,15 +512,17 @@ export const authorize = (input: {
         response.writeHead(404).end("Not found")
         return
       }
-      const fail = (reason: string, failure: string) => {
+      const fail = (reason: string | Error, failure: string) => {
         runFork(Effect.logWarning("mcp oauth callback rejected", { ...fields, reason: failure }))
-        Effect.runSync(Deferred.fail(code, new Error(reason)))
+        const error = reason instanceof Error ? reason : new Error(reason) // codepuppy(#1994)
+        Effect.runSync(Deferred.fail(code, error))
         response
           .writeHead(400, { "Content-Type": "text/html" })
-          .end(OauthCallbackPage.error(reason, { provider: input.name }))
+          .end(OauthCallbackPage.error(displayText(error), { provider: input.name })) // codepuppy(#1994)
       }
-      const error = url.searchParams.get("error_description") ?? url.searchParams.get("error")
-      if (error) return fail(error, "authorization_error")
+      const errorCode = url.searchParams.get("error") ?? undefined // codepuppy(#1994)
+      const errorDescription = url.searchParams.get("error_description") ?? undefined
+      if (errorCode || errorDescription) return fail(codedOAuthError(errorCode, errorDescription), "authorization_error")
       const returned = url.searchParams.get("state")
       const value = url.searchParams.get("code")
       // Browsers can reach the callback without any OAuth parameters (preflights, prefetches, reloads). Only a
@@ -507,7 +568,7 @@ export const authorize = (input: {
           jsonrpc: "2.0",
           id: 0,
           method: "initialize",
-          params: { protocolVersion: LATEST_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: "opencode" } },
+          params: { protocolVersion: LATEST_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: "Code Puppy" } }, // codepuppy(#1994)
         }),
         signal,
       }),
@@ -577,7 +638,7 @@ export const authorize = (input: {
 
     yield* Effect.tryPromise({
       try: () => auth(oauthProvider, { serverUrl: input.config.url, scope: oauth?.scope ?? challenge.scope, fetchFn }),
-      catch: (error) => (error instanceof Error ? error : new Error(String(error))),
+      catch: codedAuthFailure, // codepuppy(#1994)
     })
 
     if (!authorizationUrl)
@@ -586,13 +647,13 @@ export const authorize = (input: {
     const completed = yield* Deferred.make<Credential.OAuth, Error>()
     yield* Deferred.await(code).pipe(
       Effect.flatMap((value) => {
-        const respond = (error?: string) =>
+        const respond = (error?: Error) => // codepuppy(#1994)
           Effect.sync(() =>
             value.response
               ?.writeHead(error ? 400 : 200, { "Content-Type": "text/html" })
               .end(
                 error
-                  ? OauthCallbackPage.error(error, { provider: input.name })
+                  ? OauthCallbackPage.error(displayText(error), { provider: input.name }) // codepuppy(#1994)
                   : OauthCallbackPage.success({ provider: input.name }),
               ),
           )
@@ -605,11 +666,11 @@ export const authorize = (input: {
               scope: oauth?.scope ?? challenge.scope,
               fetchFn,
             }),
-          catch: (error) => (error instanceof Error ? error : new Error(String(error))),
+          catch: codedAuthFailure, // codepuppy(#1994)
         }).pipe(
           Effect.flatMap(() => finalize),
           Effect.tap(() => respond()),
-          Effect.tapError((error) => respond(error.message)),
+          Effect.tapError((error) => respond(error instanceof Error ? error : new Error(String(error)))), // codepuppy(#1994)
           Effect.onInterrupt(() => Effect.sync(() => value.response?.destroy())),
         )
       }),
@@ -637,9 +698,10 @@ export const authorize = (input: {
           const url = new URL(text)
           if (url.searchParams.get("state") !== state)
             return yield* Effect.fail(new Error("This URL belongs to a different sign-in"))
-          const error = url.searchParams.get("error_description") ?? url.searchParams.get("error")
-          if (error) {
-            yield* Deferred.fail(code, new Error(error))
+          const errorCode = url.searchParams.get("error") ?? undefined // codepuppy(#1994)
+          const errorDescription = url.searchParams.get("error_description") ?? undefined
+          if (errorCode || errorDescription) {
+            yield* Deferred.fail(code, codedOAuthError(errorCode, errorDescription))
             return
           }
           const value = url.searchParams.get("code")

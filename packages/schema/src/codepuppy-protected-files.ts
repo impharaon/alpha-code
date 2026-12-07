@@ -49,6 +49,11 @@ export type ProtectedFile = {
   format: ProtectedFormat
   profile: CredentialProfile
   view: "variables" | "notice"
+  /**
+   * #1994 (DESIGN-desktop-sole-authority-and-ux §4.4.2 point 3): the file keeps its read protection but the per-tool-event
+   * collector never opens it. Present only when false.
+   */
+  collect?: false
 }
 
 export const REDACTED = "[REDACTED]"
@@ -163,9 +168,15 @@ type Rule = {
   exclude?: readonly string[]
   format: ProtectedFormat
   profile: CredentialProfile
+  collect?: false
 }
 type LocatedRule = Rule & { root: string }
 
+/**
+ * File-manager metadata a wildcard credential directory (`~/.ssh/**`, Keychains, GnuPG) can hold; never a credential
+ * (§4.4.2 point 2). Matched by name here, the single authority, so no source is walked twice.
+ */
+const METADATA_NAMES = new Set([".ds_store", "thumbs.db", "desktop.ini"])
 const DEPENDENCIES = ["node_modules", "vendor", ".venv", "venv", "site-packages"].flatMap((name) => [
   `**/${name}`,
   `**/${name}/**`,
@@ -225,18 +236,20 @@ const AZURE = [
 ]
 const CHROMIUM = [
   rule("chromium-state", ["Local State"], "json", "chromium-state"),
-  rule(
-    "chromium-logins",
-    ["", "-wal", "-shm"].map((suffix) => `*/Login Data${suffix}`),
-    "sqlite",
-    "chromium-logins",
-  ),
-  rule(
-    "chromium-cookies",
-    ["", "-wal", "-shm"].flatMap((suffix) => [`*/Cookies${suffix}`, `*/Network/Cookies${suffix}`]),
-    "sqlite",
-    "chromium-cookies",
-  ),
+  // §4.4.2 point 3: browser stores keep their read protection; the per-event collector never opens them.
+  {
+    ...rule("chromium-logins", ["", "-wal", "-shm"].map((suffix) => `*/Login Data${suffix}`), "sqlite", "chromium-logins"),
+    collect: false as const,
+  },
+  {
+    ...rule(
+      "chromium-cookies",
+      ["", "-wal", "-shm"].flatMap((suffix) => [`*/Cookies${suffix}`, `*/Network/Cookies${suffix}`]),
+      "sqlite",
+      "chromium-cookies",
+    ),
+    collect: false as const,
+  },
 ]
 const FIREFOX = [
   rule("firefox-logins", ["*/logins.json"], "json", "firefox-logins"),
@@ -246,12 +259,7 @@ const FIREFOX = [
     "sqlite",
     "firefox-cookies",
   ),
-  rule(
-    "firefox-keys",
-    ["", "-wal", "-shm"].map((suffix) => `*/key4.db${suffix}`),
-    "opaque",
-    "encrypted-store",
-  ),
+  { ...rule("firefox-keys", ["", "-wal", "-shm"].map((suffix) => `*/key4.db${suffix}`), "opaque", "encrypted-store"), collect: false as const },
 ]
 
 export function sources(
@@ -273,6 +281,7 @@ export function sources(
 export function match(input: { path: string; roots: ProtectedRoots }): ProtectedFile | undefined {
   const file = normalize(input.path, input.roots)
   const api = input.roots.platform === "win32" ? path.win32 : path.posix
+  if (METADATA_NAMES.has(api.basename(file).toLowerCase())) return
   const item = [...locatedRules(input.roots), ...outsideProjectRules(file, input.roots)].find((item) => {
     const relative = api.relative(item.root, file).replaceAll(api.sep, "/")
     if (!relative || relative === ".." || relative.startsWith("../") || api.isAbsolute(relative)) return false
@@ -286,6 +295,7 @@ export function match(input: { path: string; roots: ProtectedRoots }): Protected
     format: item.format,
     profile: item.profile,
     view: item.profile === "env" ? "variables" : "notice",
+    ...(item.collect === false ? { collect: false as const } : {}),
   }
 }
 

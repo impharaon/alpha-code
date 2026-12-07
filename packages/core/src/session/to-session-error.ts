@@ -31,6 +31,8 @@ const tokenSharingMessages = {
 
 const FREE_USAGE_LIMIT_MESSAGE =
   "Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models."
+// codepuppy(#1994): a hosted engine names no upstream subscription or console; the limit and the way on stay.
+const HOSTED_FREE_USAGE_LIMIT_MESSAGE = "Free usage limit reached. Connect a provider or switch models to keep going."
 const BUDGET_LIMIT_MESSAGE = "Workspace usage limit reached. Model use is paused until the limit resets."
 const MODEL_BUDGET_LIMIT_MESSAGE = "You've reached the spend limit for this model. Switch models to keep going."
 
@@ -46,7 +48,7 @@ export function toSessionError(cause: unknown): SessionError.Error {
         return providerError("provider.auth", cause.reason)
       case "QuotaExceeded":
         if (cause.reason.body?.includes("FreeUsageLimitError"))
-          return { ...providerError("provider.free-limit", cause.reason), message: FREE_USAGE_LIMIT_MESSAGE }
+          return { ...providerError("provider.free-limit", cause.reason), message: tryCodePuppyBootstrap() ? HOSTED_FREE_USAGE_LIMIT_MESSAGE : FREE_USAGE_LIMIT_MESSAGE }
         if (cause.reason.body?.includes("BudgetLimitError")) return budgetLimit(cause.reason)
         if (cause.reason.body?.includes("GoUsageLimitError")) return goLimit(cause.reason)
         return providerError("provider.quota", cause.reason)
@@ -133,7 +135,9 @@ function goLimit(reason: AIError["reason"]): SessionError.Error {
   const name = /"limitName"\s*:\s*"([^"]+)"/.exec(reason.body ?? "")?.[1]
   return {
     ...providerError("provider.go-limit", reason),
-    message: `OpenCode Go ${name ? `${name} ` : ""}usage limit reached. Switch to a free model, or turn on Extra Usage on the Go page in OpenCode Console to keep going.`,
+    message: tryCodePuppyBootstrap() // codepuppy(#1994)
+      ? `${name ? `${name} usage` : "Usage"} limit reached. Switch to a free model to keep going.`
+      : `OpenCode Go ${name ? `${name} ` : ""}usage limit reached. Switch to a free model, or turn on Extra Usage on the Go page in OpenCode Console to keep going.`,
   }
 }
 

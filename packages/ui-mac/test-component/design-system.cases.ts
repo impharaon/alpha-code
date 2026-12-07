@@ -252,6 +252,25 @@ describe("Tabs.fill(#1929)", () => {
   })
 })
 
+describe("Tree 的 Tab 入口(#1994)", () => {
+  // 只有一行在 Tab 序里(roving tabindex)。刷新后焦点所在的那一行没了,第一行接过 Tab 入口,键盘照样进得了树。
+  test("焦点所在的行在刷新后消失:第一行变成唯一 tabIndex=0 的行", async () => {
+    const node = (id: string) => ({ id, label: id })
+    const [nodes, setNodes] = createSignal([node("a.md"), node("b.md"), node("c.md")])
+    mount(() => ds.Tree({ label: "文件", get nodes() { return nodes() }, onSelect: () => {} }))
+    await flush()
+    const row = (id: string) => host.querySelector<HTMLElement>(`[data-tree-id="${id}"]`)!
+    const stops = () => [...host.querySelectorAll<HTMLElement>("[role='treeitem']")].filter((item) => item.tabIndex === 0).map((item) => item.dataset.treeId)
+    row("a.md").focus()
+    row("a.md").dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }))
+    await flush()
+    expect(stops()).toEqual(["b.md"])
+    setNodes([node("a.md"), node("c.md")])
+    await flush()
+    expect(stops()).toEqual(["a.md"])
+  })
+})
+
 describe("左栏调宽与项目标题(#1927)", () => {
   const sep = () => host.querySelector<HTMLElement>(".ui-app-shell [role='separator']")
   const shellRoot = () => host.querySelector<HTMLElement>(".ui-app-shell")!
@@ -528,41 +547,96 @@ describe("Chart", () => {
 })
 
 describe("QueuedInputsBar 与 ApprovalDockCard", () => {
-  test("排队栏:每条可立即插入 / 编辑 / 移除,可全部清空;空队列不渲染", () => {
+  // #1994 design §4.6 / 样张 #queue-single-dropdown:没有说明头;每行只有一个常显的「⋯」(立即发送 / 退回编辑 / 移除);≥2 条才有计数与「清空」。
+  test("#1994 排队栏:1 条无顶栏、每行一个「⋯」三项;2 条有计数与清空;steer 行显示正在插入;在途行只禁本行", async () => {
     const calls: string[] = []
-    const [items, setItems] = createSignal([
-      { id: "a", text: "再补一张图" },
-      { id: "b", text: "换成英文" },
-    ])
+    const [items, setItems] = createSignal<Array<{ id: string; text: string; delivery?: "queue" | "steer" }>>([{ id: "a", text: "再补一张图" }])
+    const [pending, setPending] = createSignal<ReadonlySet<string>>(new Set())
     mount(() =>
       ds.QueuedInputsBar({
         get items() {
           return items()
         },
-        onInsertNow: (id: string) => calls.push(`insert:${id}`),
-        onEdit: (id: string) => calls.push(`edit:${id}`),
-        onRemove: (id: string) => calls.push(`remove:${id}`),
+        get pending() {
+          return pending()
+        },
+        onAction: (id: string, action: string) => calls.push(`${action}:${id}`),
         onClear: () => calls.push("clear"),
       }),
     )
-    const rows = [...host.querySelectorAll(".ui-queue-i")]
-    expect(rows.map((row) => text(row.querySelector(".grow")))).toEqual(["再补一张图", "换成英文"])
-    click(rows[1]!.querySelector("button[aria-label='立即插入']"))
-    click(rows[0]!.querySelector("button[aria-label='编辑']"))
-    click(rows[0]!.querySelector("button[aria-label='移除']"))
-    click(host.querySelector("button[aria-label='全部清空']"))
-    expect(calls).toEqual(["insert:b", "edit:a", "remove:a", "clear"])
+    const press = (node: Element | null | undefined) => {
+      node!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }))
+      node!.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }))
+      click(node)
+    }
+    const openMenu = async (row: Element) => {
+      press(row.querySelector("[aria-label='排队消息操作']"))
+      await flush(10)
+      // happy-dom 没有动画事件,关掉的 Kobalte 菜单带 data-closed 留在 DOM 里;只看打开着的那一个。
+      return [...document.querySelectorAll("[role='menu']:not([data-closed]) [role='menuitem']")]
+    }
+    const rows = () => [...host.querySelectorAll(".ui-queue-i")]
+
+    expect(host.querySelector(".ui-queue-h")).toBeNull()
+    expect(text(host.querySelector(".ui-queue"))).not.toContain("依次发送")
+    expect(rows()[0]!.querySelectorAll("button").length).toBe(1)
+    let menu = await openMenu(rows()[0]!)
+    expect(menu.map((item) => text(item))).toEqual(["立即发送", "退回编辑", "移除"])
+    press(menu[1])
+    await flush(10)
+    expect(calls).toEqual(["take-back:a"])
+
+    setItems([
+      { id: "a", text: "再补一张图", delivery: "steer" },
+      { id: "b", text: "换成英文", delivery: "queue" },
+    ])
+    expect(host.querySelector(".ui-queue-h [aria-label='排队 2 条']")).not.toBeNull()
+    expect(rows()[0]!.classList.contains("is-steer")).toBe(true)
+    expect(text(rows()[0]!.querySelector(".ui-status"))).toBe("正在插入")
+    expect(rows()[1]!.querySelector(".ui-status")).toBeNull()
+    click([...host.querySelectorAll(".ui-queue-h button")].find((button) => text(button) === "清空"))
+    menu = await openMenu(rows()[1]!)
+    press(menu[0])
+    await flush(10)
+    expect(calls).toEqual(["take-back:a", "clear", "send-now:b"])
+
+    setPending(new Set(["a"]))
+    menu = await openMenu(rows()[0]!)
+    expect(menu.every((item) => item.getAttribute("aria-disabled") === "true" || item.hasAttribute("data-disabled"))).toBe(true)
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))
+    await flush(10)
+    menu = await openMenu(rows()[1]!)
+    expect(menu.some((item) => item.getAttribute("aria-disabled") === "true" || item.hasAttribute("data-disabled"))).toBe(false)
+    press(menu[2])
+    await flush(10)
+    expect(calls.at(-1)).toBe("remove:b")
+
     setItems([])
     expect(host.querySelector(".ui-queue")).toBeNull()
   })
-  test("审批停靠卡不阻断:没有遮罩、不抢焦点,三种决定各自回传", () => {
+  test("审批停靠卡不阻断:没有遮罩、不抢焦点,右下三键 拒绝 / 允许一次 / 始终允许 各自回传", () => {
     const decisions: string[] = []
     mount(() => ds.ApprovalDockCard({ title: "运行命令", risk: "mid", onDecide: (decision: string) => decisions.push(decision), children: "pnpm add -D x" }))
     expect(document.querySelector(".ui-scrim")).toBeNull()
     expect(document.activeElement === document.body || document.activeElement === null).toBe(true)
     expect(text(host.querySelector(".ui-risk"))).toBe("中风险")
-    for (const label of ["拒绝", "本次会话都允许", "允许"]) click([...host.querySelectorAll("button")].find((b) => text(b) === label))
-    expect(decisions).toEqual(["reject", "session", "once"])
+    // #1994 DESIGN §4.5.2(owner 2026-12-07 定序):从左到右 拒绝 ghost / 允许一次 primary / 始终允许 secondary,同在靠右的底栏里。
+    const buttons = [...host.querySelectorAll<HTMLButtonElement>(".ui-approval-f.end button")]
+    expect(buttons.map((b) => text(b))).toEqual(["拒绝", "允许一次", "始终允许"])
+    expect(buttons.map((b) => ["ghost", "primary", "secondary"].find((variant) => b.className.includes(`ui-btn--${variant}`)))).toEqual(["ghost", "primary", "secondary"])
+    for (const button of buttons) click(button)
+    expect(decisions).toEqual(["deny", "allow_once", "allow_always"])
+  })
+  test("#1994 每次都要问的操作只有两键,不画禁用的第三键;三键底栏标准宽度不换行,只在 <360px 换行兜底", async () => {
+    const decisions: string[] = []
+    mount(() => ds.ApprovalDockCard({ title: "使用工具", allowAlways: false, onDecide: (decision: string) => decisions.push(decision), children: "search_pages" }))
+    expect([...host.querySelectorAll(".ui-approval-f button")].map((b) => text(b))).toEqual(["拒绝", "允许一次"])
+    expect(host.querySelector("[aria-disabled='true']")).toBeNull()
+    const css = await Bun.file(new URL("../src/renderer/design-system/components.css", import.meta.url)).text()
+    expect(css).toMatch(/\.ui-approval-f\.end \{[^}]*justify-content: flex-end;[^}]*flex-wrap: nowrap;/)
+    expect(css).toMatch(/@media \(max-width: 359px\) \{ \.ui-approval-f\.end \{ flex-wrap: wrap; \} \}/)
+    expect(css).toMatch(/\.ui-approval \{ box-sizing: border-box; min-width: 0;/)
+    expect(css).toMatch(/\.ui-target \.ui-cmd \{[^}]*min-width: 0;[^}]*overflow-wrap: anywhere;/)
   })
 })
 

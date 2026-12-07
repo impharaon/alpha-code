@@ -61,8 +61,12 @@ export const discover = Effect.fn("ConfigDiscovery.discover")(function* (options
   const fs = yield* FSUtil.Service
   const global = yield* Global.Service
   const location = yield* Location.Service
+  // codepuppy(#1994): Code Puppy is the hosted engine's only configuration authority. It offers its own engine root and an
+  // explicit file; no upstream system directory or MDM preferences, no project walk (`opencode.json(c)`, `.opencode`,
+  // `.claude`, `.agents`) and no global `~/.claude` or `~/.agents`. Project `.codepuppy/` is loaded by the extension.
+  const hosted = codepuppyIsolation() !== undefined
   const system = (() => {
-    if (options?.system === false) return
+    if (hosted || options?.system === false) return
     if (typeof options?.system === "string") return AbsolutePath.make(path.resolve(options.system))
     return systemDirectory()
   })()
@@ -76,13 +80,8 @@ export const discover = Effect.fn("ConfigDiscovery.discover")(function* (options
     { concurrency: "unbounded" },
   )
   const current = yield* fs.resolve(location.directory)
-  // codepuppy(ADR-053): hosted global roots, including aliases and descendants, cannot re-enter as a project.
-  const isolation = codepuppyIsolation()
-  const isolatedRoots = isolation
-    ? yield* Effect.forEach([isolation.engineConfigDirectory, isolation.standaloneConfigDirectory], root => fs.resolve(root))
-    : []
   const directories =
-    globalRoots.slice(0, configDirectories.length).includes(current) || isolatedRoots.some(root => FSUtil.contains(root, current)) || options?.project === false
+    hosted || globalRoots.slice(0, configDirectories.length).includes(current) || options?.project === false
       ? []
       : yield* fs.up({ targets: ["."], start: location.directory }).pipe(Effect.orDie)
   const candidates = [".claude", ".agents", ".opencode", ...names.toReversed()]
@@ -126,15 +125,15 @@ export const discover = Effect.fn("ConfigDiscovery.discover")(function* (options
   )
   // Global sources must not re-enter through the project walk.
   const visibleEntries = discovered.filter((entry) =>
-    !isolatedRoots.some(root => FSUtil.contains(root, entry.resolved)) && (globalEnabled
+    globalEnabled
       ? !globalRoots.includes(entry.resolved) && !globalFiles.includes(entry.resolved)
-      : !globalRoots.some((root) => entry.resolved === root || entry.resolved.startsWith(root + path.sep))),
+      : !globalRoots.some((root) => entry.resolved === root || entry.resolved.startsWith(root + path.sep)),
   )
   const visible = visibleEntries.map((entry) => entry.item)
 
   // A custom system directory replaces platform discovery, so it also skips host MDM preferences.
   const preferences =
-    globalEnabled && (options?.system ?? true) === true && process.platform === "darwin"
+    !hosted && globalEnabled && (options?.system ?? true) === true && process.platform === "darwin"
       ? (yield* Effect.filter(
           preferencePaths(yield* Effect.try(() => os.userInfo().username).pipe(Effect.orElseSucceed(() => "user"))),
           fs.isFile,
@@ -156,7 +155,7 @@ export const discover = Effect.fn("ConfigDiscovery.discover")(function* (options
       { concurrency: "unbounded" },
     ),
     claude:
-      options?.claude === false
+      hosted || options?.claude === false
         ? []
         : [
             ...new Set([
@@ -164,11 +163,13 @@ export const discover = Effect.fn("ConfigDiscovery.discover")(function* (options
               ...visible.filter((item) => path.basename(item) === ".claude").toReversed(),
             ]),
           ],
-    agents: [
-      ...new Set([
-        ...(globalEnabled ? [globalAgentsDirectory] : []),
-        ...visible.filter((item) => path.basename(item) === ".agents").toReversed(),
-      ]),
-    ],
+    agents: hosted
+      ? []
+      : [
+          ...new Set([
+            ...(globalEnabled ? [globalAgentsDirectory] : []),
+            ...visible.filter((item) => path.basename(item) === ".agents").toReversed(),
+          ]),
+        ],
   } satisfies Sources
 })

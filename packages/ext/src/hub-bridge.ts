@@ -1,4 +1,4 @@
-import { buildPackageLanguageStatus, parsePackageLanguageOpen, parsePackageSessionMessage, type PackageLanguageOpenMessage, type PackageLanguageStatusMessage, type PackageSessionMessage } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
+import { buildPackageLanguageStatus, parsePackageLanguageOpen, parsePackageSessionMessage, parseRuntimeSnapshotChanged, type PackageLanguageOpenMessage, type PackageLanguageStatusMessage, type PackageSessionMessage } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
 import { parseVideoBridgeReply, type VideoBridgeRequest, type VideoBridgeReply } from "../../ui-mac/src/shared/video-understanding"
 import {
   parseCloudOutbound,
@@ -10,6 +10,8 @@ import {
   type CloudRunReady,
 } from "../../ui-mac/src/shared/cloud-native-bridge"
 import { createNetworkEgress } from "./network-egress"
+import { notifyRuntimeSnapshot } from "../../ui-mac/src/shared/extension-runtime-snapshot-read"
+import type { ExtensionDiagnosticsReport } from "../../ui-mac/src/shared/extension-status-projection"
 import { parseNetworkOutbound } from "../../ui-mac/src/shared/network-egress-wire"
 import type { PackageAuthorizationResultV1 } from "../../ui-mac/src/shared/package-admission"
 import type { PluginSourceIdV1, SourceSearchResultV1 } from "../../ui-mac/src/main/plugin-sources"
@@ -59,6 +61,12 @@ import {
   isCodePuppySidecarMessage,
   parseHubRequestReply,
   parseHubViewReply,
+  buildHubStatusRequest,
+  buildHubInstallSubjectRequest,
+  parseHubStatusReply,
+  parseHubDiagnosticsReply,
+  parseHubInstallSubjectReply,
+  type HubStatusItem,
   parseReloadRequest,
   type HubRequestRecord,
   type HubView,
@@ -113,8 +121,15 @@ export type HubBridge = {
   install(input: Omit<HubInstallRequest, "type" | "id">): Promise<{ ok: true; accepted: true } | BridgeFailure>
   request(requestId: string): Promise<{ ok: true; record: HubRequestRecord | null } | BridgeFailure>
   packageAuthorization(packageId: string): Promise<PackageAuthorizationResultV1 | BridgeFailure>
-  /** 本进程里 main 搜索答过的候选(目录条目与 main 铸的编号)的名称与来源;没答过 ⇒ undefined。 */
-  installSubject(id: string): HubInstallSubject | undefined
+  /**
+   * #1994 AC-01:向 main 要这个 ID 的核实主题(目录、已发候选或官方市场坐标),不依赖本进程先搜过。
+   * 取不到(无 parentPort / 超时 / main 答不认识)⇒ undefined,调用方显示「来源待核实」。
+   */
+  resolveInstallSubject(id: string): Promise<{ subject: HubInstallSubject; referenceDigest: string } | undefined>
+  /** #1994 §4.3.1:main 唯一投影的摘要(四处同源之一)。 */
+  status(input: { directory: string; packageId?: string; kind?: string }): Promise<{ ok: true; items: HubStatusItem[] } | BridgeFailure>
+  /** #1994 §4.1.3:与 IPC `extensions.diagnostics()` 同一份脱敏诊断报告(版本 / 渠道 / 系统 / 扩展投影 / 遮盖失败记录)。 */
+  diagnostics(directory?: string): Promise<{ ok: true; report: ExtensionDiagnosticsReport } | BridgeFailure>
   locationReady(directory: string): void
   /**
    * D6(§4.6,R-m):把本代发现的原生文件来源交给 main,拿回绑定状态。取不到(无 parentPort / 超时 / main 答失败 / 应答畸形)⇒
@@ -139,8 +154,6 @@ export type HubBridge = {
 }
 
 const DEFAULT_TIMEOUT_MS = 20_000
-/** 记住的候选条数上界(内存健壮性,不是用户限制):超出时忘掉最早的;忘掉的编号再装时请模型重新搜索。 */
-const REMEMBERED_SUBJECTS = 2048
 
 export function createHubBridge(
   port: HubPort | undefined,
@@ -176,17 +189,6 @@ export function createHubBridge(
   /** §4.6 的 sync 应答不带 type,只按这些 id 结算。 */
   const untyped = new Set<number>()
   const unattended = createUnattendedState()
-  const subjects = new Map<string, HubInstallSubject>()
-  const remember = (result: SourceSearchResultV1) => {
-    for (const candidate of result.candidates) {
-      subjects.delete(candidate.id)
-      subjects.set(candidate.id, { name: candidate.displayName, source: candidate.source })
-    }
-    for (const id of subjects.keys()) {
-      if (subjects.size <= REMEMBERED_SUBJECTS) break
-      subjects.delete(id)
-    }
-  }
 
   port?.on("message", (event) => {
     const message = event?.data
@@ -225,6 +227,11 @@ export function createHubBridge(
       if (!parsed) return log("[@codepuppy/ext] dropped malformed document runtime message")
       if (![...documentHandlers].some((handler) => handler(parsed))) earlyDocument.push(parsed)
       return
+    }
+    if (type === "codepuppy.runtime-snapshot.changed") {
+      const parsed = parseRuntimeSnapshotChanged(message)
+      if (!parsed) return log("[@codepuppy/ext] dropped a malformed runtime snapshot notice")
+      return notifyRuntimeSnapshot(parsed.revision)
     }
     if (type.startsWith("codepuppy.cloud.")) {
       const parsed = parseCloudOutbound(message)
@@ -442,7 +449,7 @@ export function createHubBridge(
             : { ok: false as const, reason: "error" as const, detail: "the app could not compute the view" }
         },
       ),
-    search: (input) => ask((id) => buildSourcesSearchRequest({ id, ...input }), (message) => { const reply = parseSourcesSearchReply(message); if (!reply) return; if (!("result" in reply)) return { ok: false as const, reason: "error" as const, detail: reply.error }; remember(reply.result); return { ok: true as const, result: reply.result } }, options.timeoutMs ?? PLUGIN_SOURCE_SEARCH_REPLY_TIMEOUT_MS),
+    search: (input) => ask((id) => buildSourcesSearchRequest({ id, ...input }), (message) => { const reply = parseSourcesSearchReply(message); if (!reply) return; if (!("result" in reply)) return { ok: false as const, reason: "error" as const, detail: reply.error }; return { ok: true as const, result: reply.result } }, options.timeoutMs ?? PLUGIN_SOURCE_SEARCH_REPLY_TIMEOUT_MS),
     install: (input) => ask((id) => buildHubInstallRequest({ id, ...input }), (message) => { const reply = parseHubInstallReply(message); if (!reply) return; return "accepted" in reply ? { ok: true as const, accepted: true as const } : { ok: false as const, reason: "error" as const, detail: reply.error } }),
     request: (requestId) =>
       ask(
@@ -456,7 +463,30 @@ export function createHubBridge(
         },
       ),
     packageAuthorization: (packageId) => ask((id) => buildPackageAuthorizationQuery(id, packageId), (message) => parsePackageAuthorizationReply(message)?.result),
-    installSubject: (id) => subjects.get(id),
+    resolveInstallSubject: async (id) => {
+      if (!port) return
+      const reply = await ask((requestId) => buildHubInstallSubjectRequest(requestId, id), (message) => parseHubInstallSubjectReply(message))
+      if ("reason" in reply || !reply.ok) return
+      return { subject: reply.subject, referenceDigest: reply.referenceDigest }
+    },
+    status: (input) =>
+      ask(
+        (id) => buildHubStatusRequest({ id, ...input }),
+        (message) => {
+          const reply = parseHubStatusReply(message)
+          if (!reply) return
+          return "items" in reply ? { ok: true as const, items: reply.items } : { ok: false as const, reason: "error" as const, detail: "the app could not read extension status" }
+        },
+      ),
+    diagnostics: (directory) =>
+      ask(
+        (id) => ({ type: "codepuppy.hub.diagnostics.request" as const, id, ...(directory ? { directory } : {}) }),
+        (message) => {
+          const reply = parseHubDiagnosticsReply(message)
+          if (!reply) return
+          return "report" in reply ? { ok: true as const, report: reply.report } : { ok: false as const, reason: "error" as const, detail: "the app could not read diagnostics" }
+        },
+      ),
     async syncNativeSources(input) {
       const reply = await ask(
         (id) => {

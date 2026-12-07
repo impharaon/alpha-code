@@ -12,7 +12,6 @@ type Host = { title: string; cases: string; pass: number; args?: string[]; cwd?:
 
 const HOSTS: Host[] = [
   { title: "updater:签名发行清单与 Windows 手动更新保护", cases: "src/main/updater-wiring.cases.ts", pass: 36, timeout: 30_000 },
-  { title: "ecosystem gate cases run green in an isolated child process", cases: "src/main/ecosystem-gate.cases.ts", pass: 1, timeout: 30_000 },
   { title: "app-version / build-identity IPC wiring(取值来源 = app.getVersion 实时值与构建事实)", cases: "src/main/app-version-ipc.wiring.cases.ts", pass: 4, timeout: 120_000 },
   { title: "automation IPC cloud-leg cases run green in an isolated child process", cases: "src/main/automation-ipc-delete.cases.ts", pass: 9, timeout: 120_000 },
   { title: "BYOK catalog adoption: envelope, version, unknown provider, option keys, bundled bootstrap (#1556)", cases: "src/main/byok-catalog-adopt.cases.ts", pass: 7, timeout: 60_000 },
@@ -26,7 +25,7 @@ const HOSTS: Host[] = [
   { title: "effective catalog 失败域隔离 + BYOK 目录主权 + 目录硬切(#595 退出条件 4/5,#681,`#1896` V4 + 旧 V3 缓存失效 + 变体防线)+ ac#962 分类码接线 + `#1556` AC1 空态 / AC9 已下载≠已应用", cases: "src/main/codepuppy-platform-catalog.cases.ts", pass: 21, timeout: 120_000 },
   { title: "token renewal hot-applies credentials without restarting the engine; structural renewals confirm only on their own fork", cases: "src/main/credential-hot-apply.cases.ts", pass: 8, timeout: 120_000 },
   { title: "endpoint route authority cases", cases: "src/main/endpoint-route.cases.ts", pass: 8, args: ["--max-concurrency", "2"], timeout: 30_000 },
-  { title: "plugin folder picker ignores CODEPUPPY_OPEN_DIR when packaged (#1850)", cases: "src/main/ext-ipc.cases.ts", pass: 2, timeout: 60_000 },
+  { title: "plugin folder picker ignores CODEPUPPY_OPEN_DIR when packaged (#1850)", cases: "src/main/ext-ipc.cases.ts", pass: 3, timeout: 60_000 },
   { title: "directory picker ignores CODEPUPPY_OPEN_DIR when packaged; generic store IPC opens only renderer stores (#1850, #1857)", cases: "src/main/ipc.cases.ts", pass: 4, timeout: 60_000 },
   { title: "automation moderation cases run green in an isolated child process", cases: "src/main/moderation-automation.cases.ts", pass: 12, timeout: 120_000 },
   { title: "plugin catalog default transport goes through the main cloud client: x-request-id, no authorization (#1895 R1)", cases: "src/main/remote-catalog-transport.cases.ts", pass: 3, timeout: 120_000 },

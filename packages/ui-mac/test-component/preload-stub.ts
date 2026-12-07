@@ -119,6 +119,7 @@ export type AbsentOnPurposeKey =
   | "networkEgress" // Connection cards require an applied fence; tests inject their own main service.
   | "sidecarGeneration"
   | "ext"
+  | "extensions" // #1994: the extension status projection; Hub / watcher cases inject their own main service.
   | "workspaceWriteProbe"
   | "recordWorkspaceOpen"
   | "onWorkspaceWritableChanged"

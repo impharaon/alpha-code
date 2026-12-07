@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { parseEnv } from "node:util"
-import { credentialValues, documentValues, envAssignments } from "./secret-values"
+import { credentialExtraction, credentialValues, documentValues, envAssignments } from "./secret-values"
 import { ProtectedFiles } from "../../schema/src/codepuppy-protected-files"
 
 // Fixture source/version/hash: fixtures/secret-files/provenance.json. All CLI writers used isolated paths.
@@ -131,4 +131,135 @@ users:
   expect(values).toContain("fixture-aliased-token")
   expect(values).not.toContain("us-east-1")
   expect(values).not.toContain("--region")
+})
+
+// #1994 (DESIGN-desktop-sole-authority-and-ux §4.4.2 point 4): one odd line never ends collection of the whole file. Red
+// today: `new URL` throws on a comment line, netrc throws on `port`, INI throws on a bare flag, staticDocument throws on a
+// tagged anchor — and each throw used to hide every later output in the session.
+test("#1994 tolerant parsing: comments, non-secret tokens and bare flags keep the file's secrets", () => {
+  const gitCredentials = [
+    "# work account",
+    "",
+    "https://fixture-user:fixture-git-secret-1@github.com",
+    "not a url, but password=fixture-git-secret-2",
+  ].join("\n")
+  const git = strings(credentialValues(file("git-credentials", "credential-url"), Buffer.from(gitCredentials)))
+  expect(git).toEqual(expect.arrayContaining(["fixture-git-secret-1", "fixture-git-secret-2"]))
+
+  const netrc = "machine example.com port 443 protocol https login fixture-login password fixture-netrc-secret force yes\n"
+  expect(strings(credentialValues(file("netrc", "netrc"), Buffer.from(netrc)))).toEqual(["fixture-netrc-secret"])
+
+  const npmrc = ["//registry.npmjs.org/:_authToken=fixture-npm-secret", "always-auth", "// a comment with no assignment", "; ini comment", "save-exact=true"].join("\n")
+  expect(strings(credentialValues(file("npm", "assignments"), Buffer.from(npmrc)))).toEqual(["fixture-npm-secret"])
+})
+
+test("#1994 a YAML document the static reader cannot parse falls back to a complete token-superset scan", () => {
+  const kube = `apiVersion: v1
+users:
+- name: fixture
+  user: &creds !!map
+    token: fixture-kube-secret-token
+    client-key-data: "fixture-quoted-key-data-123"
+- name: other
+  user: *creds
+clusters:
+- cluster:
+    certificate-authority-data: |
+      Zml4dHVyZS1tdWx0aS1saW5lLWNlcnQtb25l
+      Zml4dHVyZS1tdWx0aS1saW5lLWNlcnQtdHdv
+`
+  const extraction = credentialExtraction(file("kube", "assignments"), Buffer.from(kube))
+  expect(extraction.kind).toBe("fallback")
+  expect(extraction.kind === "fallback" && extraction.coverage).toBe("complete")
+  const values = strings(extraction.values)
+  expect(values).toEqual(expect.arrayContaining(["fixture-kube-secret-token", "fixture-quoted-key-data-123", "Zml4dHVyZS1tdWx0aS1saW5lLWNlcnQtb25l", "Zml4dHVyZS1tdWx0aS1saW5lLWNlcnQtdHdv"]))
+  // Short, public and structural words are never masking units: they would garble every output.
+  for (const word of ["v1", "fixture", "other", "true", "|"]) expect(values).not.toContain(word)
+  // A document the static reader understands is still read exactly, with no superset.
+  const plain = credentialExtraction(file("kube", "assignments"), Buffer.from("users:\n- name: fixture\n  user:\n    token: fixture-plain-token\n"))
+  expect(plain).toEqual({ kind: "complete", values: [Buffer.from("fixture-plain-token")] })
+})
+
+// #1994 R1: the superset scan claims complete coverage, so it reads what YAML/TOML can say without a nested block. Red
+// before R1: an aliased short credential and every flow-collection value were missed.
+test("#1994 R1 the superset scan resolves aliases under the key that uses them and reads flow collections", () => {
+  const extract = (document: string) => {
+    const extraction = credentialExtraction(file("kube", "assignments"), Buffer.from(document))
+    expect(extraction.kind).toBe("fallback")
+    expect(extraction.kind === "fallback" && extraction.coverage).toBe("complete")
+    return strings(extraction.values)
+  }
+  // An anchored short scalar used under a credential key, and a short anchored scalar not used anywhere.
+  const aliased = extract("shared: &cred !!str s3cr3t\nunused: &spare !!str x7k2q\nusers:\n- name: fixture\n  user:\n    token: *cred\n")
+  expect(aliased).toEqual(expect.arrayContaining(["s3cr3t", "x7k2q"]))
+  // Flow mappings and sequences, nested and multi-line, each value under its own key; a credential key has no threshold.
+  const flow = extract(
+    [
+      "users: !!seq",
+      "- name: fixture",
+      "  user: {token: audit-long-secret-value, short_api_key: abc123, note: tiny}",
+      "  tokens: [s3cr3t-a, long-token-value]",
+      "  nested: {auth: {password: pw9x, mode: plain}, list: [{secret: q1w2}]}",
+      "  multi: {",
+      "    refresh_token: 'rt-7y',",
+      "    url: https://example.com:8443/path",
+      "  }",
+      "  aliased: {token: *inner}",
+      "  anchored: {value: &inner zz9}",
+    ].join("\n"),
+  )
+  expect(flow).toEqual(expect.arrayContaining(["audit-long-secret-value", "abc123", "s3cr3t-a", "long-token-value", "pw9x", "q1w2", "rt-7y", "zz9"]))
+  // The written collection is not a unit, and short public or structural words stay out.
+  for (const word of ["{token: audit-long-secret-value, short_api_key: abc123, note: tiny}", "tiny", "plain", "fixture", "token"]) expect(flow).not.toContain(word)
+  // A malformed flow collection keeps the line read as written.
+  expect(extract("broken: !!str x\nuser: {token: never-closed-secret-value\n")).toEqual(expect.arrayContaining(["{token: never-closed-secret-value"]))
+})
+
+// #1994 integration audit: YAML 1.2 is a JSON superset and TOML inline tables need no space around `=`, and a quoted
+// scalar is decoded before it is used. Red before the fix: a quoted key with no space after `:` and a TOML `=` with no
+// space dropped the value; an anchored quoted scalar was stored undecoded (or cut at a `#` inside its quotes), so the
+// alias masked only the written form.
+const superset = (document: string) => {
+  const extraction = credentialExtraction(file("kube", "assignments"), Buffer.from(document))
+  expect(extraction.kind).toBe("fallback")
+  expect(extraction.kind === "fallback" && extraction.coverage).toBe("complete")
+  return strings(extraction.values)
+}
+
+test("#1994 the superset scan reads a quoted key with no space after `:` and a TOML key with no space around `=`", () => {
+  const values = superset(
+    ["broken: !!str x", `user: !!map {"token":"abc123","api_key":'xy#z'}`, `toml: {token="abc124"}`, `"token":"abc125"`, `inline: {"password":*shortpw}`, "pw: &shortpw p4w"].join("\n"),
+  )
+  expect(values).toEqual(expect.arrayContaining(["abc123", "xy#z", "abc124", "abc125", "p4w"]))
+  // A plain flow item that only looks like `key=value` is still kept whole.
+  expect(superset("broken: !!str x\ncerts: [Zm9vYmFyYmF6==]\n")).toContain("Zm9vYmFyYmF6==")
+})
+
+test("#1994 the superset scan decodes an anchored quoted scalar (YAML escapes, `#` inside quotes) before its alias masks it", () => {
+  const values = superset(
+    [
+      `shared: &cred !!str "s3cr\\u0033t"`,
+      `other: &hex !!str "k\\x33y"`,
+      `hash: &h !!str "p@ss #1" # a comment`,
+      `wide: &wide !!str "w\\U00000033d"`,
+      `single: &single !!str 'it''s'`,
+      `flow: !!map {token: "f\\x34g"}`,
+      "users:",
+      "- name: fixture",
+      "  user:",
+      "    token: *cred",
+      "    password: *hex",
+      "    secret: *h",
+      "    api_key: *wide",
+    ].join("\n"),
+  )
+  expect(values).toEqual(expect.arrayContaining(["s3cr3t", "k3y", "p@ss #1", "w3d", "it's", "f4g"]))
+  expect(values).not.toContain('"p@ss')
+})
+
+test("#1994 a private key that is not UTF-8 is kept as its raw bytes", () => {
+  const raw = Buffer.from([0x30, 0x82, 0x04, 0xa4, 0xff, 0xfe, 0x00, 0x01, 0x80])
+  expect(credentialValues(file("private-key", "opaque"), raw)).toEqual([raw])
+  const pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nfixturePemLineOne\nfixturePemLineTwo\n-----END OPENSSH PRIVATE KEY-----\n"
+  expect(strings(credentialValues(file("private-key", "opaque"), Buffer.from(pem)))).toEqual([pem, "fixturePemLineOne", "fixturePemLineTwo"])
 })

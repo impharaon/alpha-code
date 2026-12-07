@@ -4,10 +4,8 @@
 .pv-pane > .ui-preview { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .pv-pane .ui-preview-body { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: var(--a-space-2); }
 .pv-file { display: flex; flex-direction: column; height: 100%; min-height: 0; }
-.pv-history { display: flex; gap: var(--a-space-1); padding: var(--a-space-1) var(--a-space-2); border-bottom: 1px solid var(--a-border); }
 .pv-native-slot { flex: 1; min-height: 240px; }
 .pv-rail { display: flex; flex-direction: column; flex: 1; min-height: 0; gap: var(--a-space-2); }
-.pv-rail-bar { display: flex; justify-content: flex-end; }
 .pv-image { max-width: 100%; height: auto; align-self: center; background: var(--a-surface); }
 .pv-artifact-body { flex: 1; min-height: 0; overflow: auto; }
 .pv-rich { padding: var(--a-space-3); }
@@ -26,7 +24,5 @@
 .pv-row-meta { font-size: var(--a-text-xs); color: var(--a-text-tertiary); font-variant-numeric: tabular-nums; }
 /* #1936 / #1964:原生载体 —— 骨架叠在占位上,装载就绪才认领原生视图位置。 */
 .pv-native-doc { display: flex; flex-direction: column; flex: 1; min-height: 0; gap: var(--a-space-2); }
-.pv-zoom { display: flex; align-items: center; justify-content: flex-end; gap: var(--a-space-1); padding: 0 var(--a-space-2); }
-.pv-zoom-value { min-width: 5em; text-align: center; font-size: var(--a-text-sm); color: var(--a-text-secondary); }
 .pv-native-doc-stage { position: relative; display: flex; flex-direction: column; flex: 1; min-height: 0; }
 .pv-native-doc-loading { position: absolute; inset: 0; padding: var(--a-space-3); pointer-events: none; }

@@ -295,11 +295,20 @@ export function mcpToolOf(part: ToolPart): { server: string; tool: string } | un
 }
 
 export function hubToolActionOf(part: ToolPart): "search" | "install" | undefined {
+  const subject = hubToolSubjectOf(part)
+  return subject?.verified ? subject.action : undefined
+}
+
+/** #1994 §4.3.3:定制中心的安装调用即使没有显示快照(快照写入失败 / 早于快照的历史行)也画成安装卡,
+ *  但来源只能说「待核实」—— 不按名字当它是内置的,也不编一个「本机」。有快照却不是已核验的内置插件 = 不是这张卡。 */
+export function hubToolSubjectOf(part: ToolPart): { action: "search" | "install"; verified: boolean } | undefined {
   const snapshot = displaySnapshotOf(part)
-  if (snapshot?.identity.source !== "plugin" || snapshot.authority.kind !== "codepuppy-bundled") return
-  if (snapshot.identity.name === "codepuppy_hub_search" && snapshot.readable === "codepuppy:hub_search") return "search"
-  if (snapshot.identity.name === "codepuppy_hub_install" && snapshot.readable === "codepuppy:hub_install") return "install"
-  if (snapshot.identity.name === "codepuppy_hub_create" && snapshot.readable === "codepuppy:hub_create") return "install"
+  // 只有「根本没写快照」才算待核实;写了却无效的快照(形状不对 / 证明缺字段)= 不是这张卡。
+  if (!snapshot) return part.display === undefined && (part.tool === "codepuppy_hub_install" || part.tool === "codepuppy_hub_create") ? { action: "install", verified: false } : undefined
+  if (snapshot.identity.source !== "plugin" || snapshot.authority.kind !== "codepuppy-bundled") return
+  if (snapshot.identity.name === "codepuppy_hub_search" && snapshot.readable === "codepuppy:hub_search") return { action: "search", verified: true }
+  if (snapshot.identity.name === "codepuppy_hub_install" && snapshot.readable === "codepuppy:hub_install") return { action: "install", verified: true }
+  if (snapshot.identity.name === "codepuppy_hub_create" && snapshot.readable === "codepuppy:hub_create") return { action: "install", verified: true }
 }
 
 // ── #1576 来源三类 × 执行位置(只从持久化快照派生) ─────────────────────────

@@ -90,6 +90,26 @@ export function attachTerminal(
   })
 }
 
+/**
+ * #1994 (AC-03 refusal half): an `execute.before` refusal — the user declined the ask, or a named deny — carries the snapshot taken before
+ * the ask, so the card shows the tool and its source. A Tool error keeps its class, message, cause and other metadata (a snapshot it
+ * already has wins); anything else becomes the cause of a Tool error, as the plugin host wraps it (see `groundRefusal`).
+ */
+export function withDisplay(error: unknown, display: ToolDisplaySnapshotV1 | undefined): unknown {
+  if (!display) return error
+  if (error instanceof ToolError || (typeof error === "object" && error !== null && (error as { _tag?: unknown })._tag === "Tool.Error")) {
+    const failure = error as InstanceType<typeof ToolError>
+    if (failure.metadata?.[DISPLAY_KEY] !== undefined) return error
+    const Constructor = failure.constructor as typeof ToolError
+    return new Constructor({
+      message: failure.message,
+      ...(failure.error === undefined ? {} : { error: failure.error }),
+      metadata: { ...failure.metadata, [DISPLAY_KEY]: display },
+    })
+  }
+  return new ToolError({ message: error instanceof Error ? error.message : String(error), error, metadata: { [DISPLAY_KEY]: display } })
+}
+
 /** OpenCode 2 的写文件工具(权限动作 `edit`);它们在引擎进程里写盘,被围栏拒时是一次带 EPERM 原因的工具错误。 */
 const FILE_WRITE_TOOLS = new Set(["write", "edit", "patch"])
 

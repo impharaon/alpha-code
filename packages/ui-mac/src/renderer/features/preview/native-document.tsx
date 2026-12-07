@@ -6,8 +6,9 @@
 // · PPTX 渐进:原生先显示;main 计划走 PDF 时请它转换并暂存一个隐藏、已就绪的 PDF 视图,拿到后把占位换给它
 //   (main 在认领那一步换下原生预览)。转换失败就留在原生,不打扰读者。
 // 这个组件拥有它打开过的每个视图:卸载、重试时全部关掉;不属于当前目标的关闭事件一律不理。
-// #1926(DESIGN-v033-shell-layout-a11y §4.6):就绪的视图上方是一条缩放条(会话右栏与首页右栏共用这一条)。默认适合宽度;
-// 缩放属于这一次打开的视图,换了视图回到适合宽度;main 拒绝(视图已关、宿主页未就绪)就留在原值。
+// #1926(DESIGN-v033-shell-layout-a11y §4.6)/ #1994 design §4.7:就绪的视图把缩放登记成查看器动作(页签栏「⋯」里的
+// 适合宽度 / 原始大小 / 缩小 / 放大),正文上方不再有缩放条。默认适合宽度;缩放属于这一次打开的视图,换了视图回到
+// 适合宽度;main 拒绝(视图已关、宿主页未就绪)就留在原值。
 import { batch, createEffect, createMemo, createSignal, onCleanup, Show, untrack } from "solid-js"
 import type {
   RailPreviewBounds,
@@ -20,9 +21,10 @@ import type {
 } from "../../../shared/file-viewer"
 import { ZOOM_STEPS } from "../../../shared/file-viewer"
 import type { HighFidelityOpenResult, PptxPreviewPlan } from "../../../shared/office-preview"
-import { Button, IconButton, InlineNotice, Skeleton } from "../../design-system"
+import { Button, InlineNotice, Skeleton } from "../../design-system"
 import { t } from "../../i18n"
 import { boundsOf, NativeSlot, type NativeClaimer } from "./native-slot"
+import type { RegisterViewerActions } from "./preview-store"
 
 export type NativeDocumentOpenResult =
   | { ok: true; previewId: string }
@@ -49,49 +51,10 @@ type Ready = Extract<RailPreviewStatus, { ok: true }>
 const FIT: RailPreviewZoom = { kind: "fit-width" }
 
 /** 从当前值按档位走一步;适合宽度以 100% 为基准。走不动 ⇒ undefined。 */
-function stepZoom(zoom: RailPreviewZoom, direction: 1 | -1): ZoomStep | undefined {
+export function stepZoom(zoom: RailPreviewZoom, direction: 1 | -1): ZoomStep | undefined {
   const base = zoom.kind === "percent" ? zoom.value : 100
   const steps = direction > 0 ? ZOOM_STEPS : [...ZOOM_STEPS].reverse()
   return steps.find((step) => (direction > 0 ? step > base : step < base))
-}
-
-/** 缩放条:适合宽度、−、当前值、+、原始大小(= 100%)。 */
-function ZoomBar(props: { zoom: RailPreviewZoom; onZoom: (zoom: RailPreviewZoom) => void }) {
-  const fit = () => props.zoom.kind === "fit-width"
-  const actual = () => props.zoom.kind === "percent" && props.zoom.value === 100
-  const zoomIn = () => stepZoom(props.zoom, 1)
-  const zoomOut = () => stepZoom(props.zoom, -1)
-  return (
-    <div class="pv-zoom" role="toolbar" aria-label={t("codepuppy.preview.zoom.toolbar")} data-codepuppy-preview-zoom>
-      <IconButton size="sm" icon="maximize" label={t("codepuppy.preview.zoom.fitWidth")} active={fit()} onClick={() => props.onZoom(FIT)} />
-      <IconButton
-        size="sm"
-        icon="zoom-out"
-        label={t("codepuppy.preview.zoom.out")}
-        disabledReason={zoomOut() === undefined ? { message: t("codepuppy.preview.zoom.atMin") } : undefined}
-        onClick={() => {
-          const value = zoomOut()
-          if (value !== undefined) props.onZoom({ kind: "percent", value })
-        }}
-      />
-      <span class="pv-zoom-value num" data-codepuppy-preview-zoom-value>
-        {props.zoom.kind === "percent" ? `${props.zoom.value}%` : t("codepuppy.preview.zoom.fitWidth")}
-      </span>
-      <IconButton
-        size="sm"
-        icon="zoom-in"
-        label={t("codepuppy.preview.zoom.in")}
-        disabledReason={zoomIn() === undefined ? { message: t("codepuppy.preview.zoom.atMax") } : undefined}
-        onClick={() => {
-          const value = zoomIn()
-          if (value !== undefined) props.onZoom({ kind: "percent", value })
-        }}
-      />
-      <Button size="sm" variant="ghost" aria-pressed={actual() ? "true" : "false"} onClick={() => props.onZoom({ kind: "percent", value: 100 })}>
-        {t("codepuppy.preview.zoom.actualSize")}
-      </Button>
-    </div>
-  )
 }
 
 export function NativeDocument(props: {
@@ -110,6 +73,8 @@ export function NativeDocument(props: {
   onBlocked?: (count: number) => void
   quickLook?: () => void
   openWith?: () => void
+  /** 视图就绪后把缩放登记为查看器动作(#1994 design §4.7);缺席 = 不提供缩放入口。 */
+  registerActions?: RegisterViewerActions
 }) {
   const [slot, setSlot] = createSignal<HTMLElement>()
   const [attempt, setAttempt] = createSignal(0)
@@ -238,7 +203,7 @@ export function NativeDocument(props: {
   })
   let request = 0
   const requestZoom = (next: RailPreviewZoom) => {
-    const id = target()
+    const id = untrack(target)
     if (!id) return
     const mine = ++request
     void props.io.setZoom(id, next).then(
@@ -248,6 +213,11 @@ export function NativeDocument(props: {
       () => {},
     )
   }
+  // 有就绪的视图才登记缩放;换了视图、关了视图即注销。
+  createEffect(() => {
+    if (!target() || !props.registerActions) return
+    onCleanup(props.registerActions({ zoom: { current: zoom, set: requestZoom } }))
+  })
 
   return (
     <div class="pv-native-doc" data-codepuppy-native-document={props.kind}>
@@ -285,9 +255,6 @@ export function NativeDocument(props: {
         >
           <span />
         </InlineNotice>
-      </Show>
-      <Show when={target()}>
-        <ZoomBar zoom={zoom()} onZoom={requestZoom} />
       </Show>
       <div class="pv-native-doc-stage">
         <Show when={loading()}>

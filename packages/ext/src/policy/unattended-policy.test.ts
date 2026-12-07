@@ -9,7 +9,7 @@ import {
   type UnattendedProfile,
 } from "../../../schema/src/codepuppy-unattended"
 import { buildUnattendedLive } from "../../../ui-mac/src/main/codepuppy-sidecar-messages"
-import { registerPolicy } from "./index"
+import { policyWorkspace, registerPolicy } from "./index"
 import { createUnattendedState } from "./unattended"
 import { createToolPolicyStore, defaultPolicyBaseDir, mcpBindingEvidence } from "./resolver"
 import * as sourceGate from "./gate"
@@ -75,7 +75,7 @@ const setup = (
         await ctx.mcp.transform((editor) => editor.set("unattended", { type: "remote", url: "http://127.0.0.1:1/mcp" }))
       }),
       promisePlugin("unattended-policy", async (ctx: Context) => {
-        const policy = await registerPolicy(ctx, state, () => undefined)
+        const policy = await registerPolicy(ctx, state, async () => undefined)
         await policy.seal()
       }),
       promisePlugin("unattended-mcp", async (ctx: Context) => {
@@ -118,7 +118,7 @@ const setup = (
     const store = createToolPolicyStore({
       baseDir: defaultPolicyBaseDir(path.join(ROOT, "data", "opencode")),
       account: () => account,
-      workspace: () => location.directory,
+      workspace: () => policyWorkspace(location as never),
     })
     if (selected !== undefined)
       state.install(

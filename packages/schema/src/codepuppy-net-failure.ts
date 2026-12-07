@@ -188,8 +188,11 @@ export type McpStartFailureCode =
   | "protocol"
   | "transport"
 
+/** #1994 AC-03:MCP OAuth 一次授权的协议终态(回调 `error`、令牌端点、客户端注册);网络层仍用 `transport`。 */
+export type McpOAuthFailureCode = "invalid_client" | "unrecognized_client_id" | "access_denied" | "expired" | "cancelled"
+
 /** 引擎可以写进前缀的全部码。 */
-export type CodepuppyFailureCode = NetFailureLayer | McpStartFailureCode
+export type CodepuppyFailureCode = NetFailureLayer | McpStartFailureCode | McpOAuthFailureCode
 
 const MCP_START_CODES: Record<McpStartFailureCode, true> = {
   workspace_missing: true,
@@ -201,8 +204,24 @@ const MCP_START_CODES: Record<McpStartFailureCode, true> = {
   transport: true,
 }
 
+const MCP_OAUTH_CODES: Record<McpOAuthFailureCode, true> = {
+  invalid_client: true,
+  unrecognized_client_id: true,
+  access_denied: true,
+  expired: true,
+  cancelled: true,
+}
+
+export function isMcpOAuthFailureCode(value: unknown): value is McpOAuthFailureCode {
+  return typeof value === "string" && Object.hasOwn(MCP_OAUTH_CODES, value)
+}
+
 export function isCodepuppyFailureCode(value: unknown): value is CodepuppyFailureCode {
-  return isNetFailureLayer(value) || (typeof value === "string" && Object.hasOwn(MCP_START_CODES, value))
+  return (
+    isNetFailureLayer(value) ||
+    (typeof value === "string" && Object.hasOwn(MCP_START_CODES, value)) ||
+    isMcpOAuthFailureCode(value)
+  )
 }
 
 const FAILURE_PREFIX = /^\[codepuppy:([a-z_-]+)(?:\|([^\n]*?))?\] /

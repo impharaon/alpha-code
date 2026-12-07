@@ -371,7 +371,7 @@
     },
     {
       "id": "tool-policy-partitions",
-      "decision": "Policy is partitioned per signed-in account and per folder (outside git) / per project (inside git) (#1575, #1644).",
+      "decision": "Policy is partitioned per signed-in account and per project inside git; every location outside git (the default user workspace included) shares one user-global partition, and a git project falls back to the user-global record for a tool it has none for (project > user-global > default). Settings reads and writes either scope (#1575, #1644, #1994 DESIGN-desktop-sole-authority-and-ux §4.5.1).",
       "adr": [
         "ADR-047"
       ],
@@ -384,7 +384,15 @@
       "tests": [
         {
           "file": "packages/ext/src/policy/resolver.test.ts",
+          "name": "AC1 every folder outside git shares the user-global partition; the old per-folder partitions stay unread"
+        },
+        {
+          "file": "packages/ext/src/policy/resolver.test.ts",
           "name": "AC2 subdirectories of one git project share its grant; different git projects stay isolated"
+        },
+        {
+          "file": "packages/ext/src/policy/resolver.test.ts",
+          "name": "AC3 inside a git project a tool with no project record reads the user-global record; a project record wins over it"
         },
         {
           "file": "packages/ext/src/policy/resolver.test.ts",
@@ -942,7 +950,7 @@
     },
     {
       "id": "permission-session-grant",
-      "decision": "\"Allow for this session\" behaves as in the current release 0.1.26: an always reply grants (action, each save item) to that session only, in memory; a configured deny still wins; another session and a child session created later still ask; nothing is written to the session row or the project's saved approvals, and the grant is gone when the engine stops; the reply's cascade releases only pending requests of the same session and never a Code Puppy policy ask (metadata.policy), which only its own card answers (I-05 contract A, design upgrade-fewer-takeovers §4).",
+      "decision": "\"Always allow\" for folders, commands and capabilities is a rule main persists outside the engine in <userData>/state/policy/capability-rules.json, partitioned per account × scope (the request's real Location: its git project, else user-global); the extension reads it only to answer an ask the engine made, never opens a configured or managed deny, never answers a folder write the fence still has to grant, and the engine database holds no persistent grant (I-13) — the card replies once after persisting (#1994 DESIGN-desktop-sole-authority-and-ux §4.5.1). The engine's own always reply still grants (action, each save item) to that session only, in memory; a configured deny still wins; another session and a child session created later still ask; nothing is written to the session row or the project's saved approvals, and the grant is gone when the engine stops; the reply's cascade releases only pending requests of the same session and never a Code Puppy policy ask (metadata.policy), which only its own card answers (I-05 contract A, design upgrade-fewer-takeovers §4).",
       "adr": [
         "ADR-047"
       ],
@@ -1006,6 +1014,18 @@
         {
           "file": "packages/ext/src/policy/tool-shell-zsh-approvals-upstream-reds.scenario.test.ts",
           "name": "the pinned zsh-approval cases in tool-shell.test.ts are present and red"
+        },
+        {
+          "file": "packages/ext/src/policy/register-policy.test.ts",
+          "name": "a rule in this Location's scope and account answers the ask; no rule, another account's or a resource outside it still asks with the scope on the card"
+        },
+        {
+          "file": "packages/ext/src/policy/register-policy.test.ts",
+          "name": "a configured deny is not opened by a saved allow; a malformed rules file answers nothing"
+        },
+        {
+          "file": "packages/ui-mac/src/main/capability-policy-store.test.ts",
+          "name": "partitions are isolated per account and per scope; the extension reads exactly the partition main wrote"
         }
       ],
       "note": "Known red by design (orchestrator ruling 2026-11-12, option 甲: not taken over). Upstream tests asserting that an always reply writes a project-level saved approval: packages/core/test/permission.test.ts \"stores and removes saved resources for a project\" and the seven \"<fixture>: always allow covers repeat execution and narrows prefix scope\" cases (numeric npm script prefix, numeric AWS option prefix, substitution prefix, redirect prefix, assignment redirect prefix, PowerShell method prefix, PowerShell tab prefix); packages/core/test/tool-shell.test.ts \"declarations reuse approvals while substitutions retain reject/once/always behavior\"; packages/server/test/permission-saved.test.ts \"edits saved permissions through PATCH\". Reproduce: cd packages/core && bun test test/permission.test.ts test/tool-shell.test.ts; cd packages/server && bun test test/permission-saved.test.ts. session-grant-upstream-reds.cases.ts requires exactly these to fail (tool-shell's two pre-existing \"conditional substitutions respect once|always\" reds tolerated). Rollback: never revert permission.ts alone while the adapter sends always as it is — \"allow for this session\" would become a permanent project-level approval; revert the I-05 slice as one commit. Since I-13 L1 (entry engine-db-records-not-honoured) the same pinned list also carries 64 upstream cases that seed a saved approval and expect it to allow; the two session-grant.test.ts cases that used a session-rule allow as their known-bad arm now assert that such an allow decides nothing (I-13 L2), and session-grant-restart.test.ts's control is a session-rule deny."
@@ -2158,7 +2178,7 @@
     },
     {
       "id": "project-opencode-config-trust",
-      "decision": "项目 OpenCode 配置的内容直接可用;会运行程序、加载代码、换程序或扩大 agent 权限的设置随同一项目允许决定放行,清单不完整不产生决定。",
+      "decision": "项目 OpenCode 配置的内容直接可用;会运行程序、加载代码、换程序或扩大 agent 权限的设置随同一项目允许决定放行,清单不完整不产生决定(显式层与非桌面宿主)。Code Puppy 桌面宿主不发现项目 opencode.json(c)、.opencode、.claude、.agents —— 项目已允许也一样;项目 .codepuppy/ 由扩展装载(#1994)。",
       "adr": [
         "ADR-049",
         "ADR-047",
@@ -2191,24 +2211,28 @@
           "name": "native file view filters disabled entries and keeps siblings"
         },
         {
-          "file": "packages/ui-mac/src/main/project-config-view.engine.cases.ts",
-          "name": "hub switch stops a native skill, command, agent, plugin and MCP in place"
-        },
-        {
           "file": "packages/core/test/codepuppy-project-gate-upgrade.test.ts",
           "name": "字段分类:上游 v1 / v2"
         },
         {
-          "file": "packages/ui-mac/src/main/project-config-commands.engine.scenario.test.ts",
-          "name": "I-12 / #1713 未允许与允许两臂"
+          "file": "packages/core/test/codepuppy-discovery-sovereignty.test.ts",
+          "name": "hosted discovery offers no upstream system, MDM, project or global compatibility source; a normal host does"
+        },
+        {
+          "file": "packages/ui-mac/src/main/codepuppy-config-injection-engine.scenario.test.ts",
+          "name": "注入产物交给真引擎:外部技能、provider 白名单、实验开关仍由 Code Puppy 决定;出厂技能、/init、/review、显式文件层、项目导入的技能(codepuppy-config-injection-engine.cases.ts,26 条)"
         },
         {
           "file": "packages/ui-mac/src/main/engine-cases.test.ts",
-          "name": "项目插件按生产信任放行"
+          "name": "宿主不装载项目与 HOME 插件,Code Puppy 全局插件与用户 deny 照常"
+        },
+        {
+          "file": "packages/ui-mac/src/main/project-config-commands.engine.scenario.test.ts",
+          "name": "#1994 BR-01 未允许与允许两臂:项目 opencode.json / .opencode/ 的 mcp / formatter / shell / commands / 模型级 package / 插件指令 / md 文件头在 open、turn、tool、user 都不执行"
         },
         {
           "file": "packages/ui-mac/src/main/project-config-view.engine.scenario.test.ts",
-          "name": "项目配置视图:九类"
+          "name": "#1994 BR-01 项目配置视图:未允许与允许两臂,项目 opencode.json / .opencode/ / .claude/skills 不进视图、不在引擎里生效,热重载带不回来"
         },
         {
           "file": "packages/ui-mac/src/main/project-config-view-message.test.ts",
@@ -2223,7 +2247,7 @@
           "name": "项目信任组件:不完整下次再查"
         }
       ],
-      "note": " #1776 S-01: package instructions share the source-before-values renderer; explicit session model priority and the existing project interpolation gate remain owned here. See plugin-invocation-semantics."
+      "note": " #1776 S-01: package instructions share the source-before-values renderer; explicit session model priority and the existing project interpolation gate remain owned here. See plugin-invocation-semantics. #1994 (SPEC-desktop-sole-authority-and-ux BR-01 / AC-01, owner 2026-12-07「整套方案批准。」, ADR-049 2026-12-07 amendment): with codepuppyIsolation() the hosted ConfigDiscovery (core config/discovery.ts, ADR-053 L3) offers no project walk and no .claude/.agents roots, and ext's skillTail keeps only package, project .codepuppy and remote MCP skills; this gate keeps holding explicit layers and non-hosted engines."
     },
     {
       "id": "package-disable-pending-mcp-requests",
@@ -3072,7 +3096,7 @@
         },
         {
           "file": "packages/ui-mac/src/main/engine-global-config.test.ts",
-          "name": "G4 import normalizes before allowlisting and materializes only in-source entities with rebased references"
+          "name": "#1994 a standalone OpenCode configuration is not imported: the imported layer is empty and nothing is copied"
         },
         {
           "file": "packages/core/test/codepuppy-discovery-sovereignty.test.ts",

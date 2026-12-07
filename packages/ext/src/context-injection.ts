@@ -374,13 +374,13 @@ export const TOOL_TEXT = {
   codepuppy_reload: {
     readable: "codepuppy:reload",
     description:
-      "Schedule a reload of the opencode engine's extension registry (skills / agents / commands / plugins) without restarting the app. Call this after creating or editing a skill or agent on disk. The reload runs once no reply is in progress in this workspace (an immediate reload would cut replies off), so the new skill/agent is available from the NEXT message in this session.",
+      "Schedule a reload of Code Puppy's extension registry (skills / agents / commands / plugins) without restarting the app. Call this after creating or editing a skill or agent on disk. The reload runs once no reply is in progress in this workspace (an immediate reload would cut replies off), so the new skill/agent is available from the NEXT message in this session.",
     args: { reason: "What was created/changed (for the tool log)" },
   },
   codepuppy_echo: {
     readable: "codepuppy:echo",
     description:
-      "Echo back the provided text. Proof that a Code Puppy plugin-registered tool is available with zero opencode source edits.",
+      "Echo back the provided text. Proof that a Code Puppy plugin-registered tool is available.",
     args: { text: "The text to echo back", shout: "Uppercase the echoed text" },
   },
   codepuppy_ping: {
@@ -411,8 +411,13 @@ export const TOOL_TEXT = {
   },
   codepuppy_hub_status: {
     readable: "codepuppy:hub_status",
-    description: "Read the installed package or catalog entry's actual state in this directory. Available is based on engine verification.",
-    args: { id: "Package ID or catalog ID" },
+    description: "Read installed extensions' actual state in this directory: the same status the Customization Center shows (enabled, needs configuration, needs login, authorized but tools not connected, isolated at startup). Without an id, list every installed package. Available is based on engine verification.",
+    args: { id: "Package ID or catalog ID; omit to list every installed package", kind: "Only components of this kind (mcp, skill, agent, command, plugin)" },
+  },
+  codepuppy_diagnostics: {
+    readable: "codepuppy:diagnostics",
+    description: "Read recent extension diagnostics recorded by the app (secret-masking failures with their phase and error code). Read-only; it never returns secrets, paths or tool output.",
+    args: {},
   },
 } as const
 
@@ -422,11 +427,6 @@ export const CLOUD_RUN_RETURN_TEMPLATE =
   "The Code Puppy cloud task {label} you started has finished. Its files were verified and saved on this computer:\n{body}\nRead these files to continue the work and tell the user what came back. Do not call cloud_status for this task."
 
 export const CLOUD_ACCESS_LOGIN_HINT = "在 CodePuppy 左侧栏账户区点「登录」,或打开定制中心的云端页点登录;登录完成后下一条消息起云端工具可用。"
-
-/** REQ-067 被禁技能的占位 command(`factory-deny.ts` 从这里取)。 */
-export const FACTORY_DENY_COMMAND_DESCRIPTION = "(已弃用)请使用 /customize-codepuppy"
-export const FACTORY_DENY_COMMAND_TEMPLATE =
-  "该技能({name})已弃用。定制 Code Puppy 请改用 /customize-codepuppy。"
 
 function toolFragments(): TextFragment[] {
   const out: TextFragment[] = []
@@ -671,6 +671,14 @@ export const NOTHING_PRODUCED_ID = "tool-failure.nothing-produced"
 export const NOTHING_PRODUCED_NOTE =
   "This call did not complete. Any file it was meant to create or change cannot be treated as produced: do not present it as a result and do not name or link it as one; tell the user it was not generated."
 
+/**
+ * #1994(DESIGN-desktop-sole-authority-and-ux §4.1.2):引擎自带的管理 / 资源工具移到 `codepuppy` namespace(upstream-rehome.ts)后,
+ * Code Mode 目录里那个 namespace 的说明。顶替上游 worktree 提示的那一句是 prompt-rebrand.ts 的 `worktree-hint` 规则。
+ */
+export const REHOME_NAMESPACE_DESCRIPTION_ID = "rehome.codepuppy.namespace-description"
+export const REHOME_NAMESPACE_DESCRIPTION =
+  "Tools for managing Code Puppy itself: renaming and moving sessions, working with worktrees, searching the available models, and reading MCP resources."
+
 export const AGENT_MENTION_ID = "agent-mention.delegate"
 export const AGENT_MENTION_TEMPLATE = "Use the above message and context to generate a prompt and call the subagent tool with agent: {name}"
 
@@ -700,8 +708,6 @@ export const CONTEXT_INJECTIONS: readonly ContextInjection[] = Object.freeze([
   defineText({ id: "agent.docs.prompt", sink: "system", text: CODEPUPPY_DOCS_PROMPT, maxBytes: CAP_BODY }),
   defineText({ id: "agent.docs.description", sink: "agent-description", text: CODEPUPPY_DOCS_DESCRIPTION, maxBytes: CAP_DESCRIPTION }),
   // ── factory-deny.ts:被禁技能的占位 command ───────────────────────────────────
-  defineText({ id: "command.factory-denied.description", sink: "command-description", text: FACTORY_DENY_COMMAND_DESCRIPTION, maxBytes: CAP_DESCRIPTION }),
-  defineTemplate({ id: "command.factory-denied.template", sink: "command-template", template: FACTORY_DENY_COMMAND_TEMPLATE, maxBytes: CAP_DESCRIPTION }),
   // ── plugin.ts:工具表 ───────────────────────────────────────────────────────────
   ...toolFragments(),
   defineText({ id: "cloud-access.login-hint", sink: "tool-output", text: CLOUD_ACCESS_LOGIN_HINT, maxBytes: CAP_DESCRIPTION }),
@@ -720,6 +726,8 @@ export const CONTEXT_INJECTIONS: readonly ContextInjection[] = Object.freeze([
   ]),
   // ── agent-mention-hooks.ts:点名助手的派发指令(`#1669`)────────────────────────────────────────
   defineTemplate({ id: AGENT_MENTION_ID, sink: "agent-mention", template: AGENT_MENTION_TEMPLATE, maxBytes: CAP_DESCRIPTION }),
+  // ── upstream-rehome.ts:`codepuppy` namespace 在 Code Mode 目录里的说明(`#1994`)──────────────────────────
+  defineText({ id: REHOME_NAMESPACE_DESCRIPTION_ID, sink: "tool-description", text: REHOME_NAMESPACE_DESCRIPTION, maxBytes: CAP_DESCRIPTION }),
   // ── ui-mac codepuppy-config-injection.ts:cfg.instructions 文件(`#1296`)────────────────
   defineText({ id: BEHAVIOR_FRAGMENT_ID, sink: "instruction", text: CODEPUPPY_BEHAVIOR_MD, maxBytes: CAP_BODY }),
   ...identityFragments(),

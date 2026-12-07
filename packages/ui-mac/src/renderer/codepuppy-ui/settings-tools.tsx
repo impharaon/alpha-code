@@ -12,7 +12,15 @@
 // 收紧畅通,放宽有闸:询问 / 停用一点即存;class / service 层「启用」先弹行内确认(broad intent 明示
 // 未来成员),service / tool 层的启用写入携带 inventory 给出的**当前** bindingDigest,class 层不带 ——
 // 这条由 wire schema 在引擎侧再执行一次(400),本文件不是最后一道。
-import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js"
+import { createEffect, createMemo, createSignal, createUniqueId, For, on, onCleanup, Show } from "solid-js"
+import {
+  TOOL_POLICY_CHANGED_EVENT,
+  USER_GLOBAL_WORKSPACE,
+  type CapabilityRuleEntry,
+  type CapabilityScopeRules,
+  type ToolPolicyChangedDetail,
+  type ToolPolicyScope,
+} from "../../shared/tool-policy-wire"
 import type {
   EffectiveToolPolicyV1,
   ToolClass,
@@ -28,6 +36,8 @@ import type {
   ToolPolicyWriteResult,
 } from "../../shared/tool-policy-wire"
 import { Button } from "./Button"
+import { Button as DSButton, DataTable, SegmentedControl } from "../design-system"
+import { actionVerbKey } from "./PermissionDialog"
 import { rovingKey, rovingTabIndex } from "./roving-focus"
 import { t } from "../i18n"
 
@@ -135,6 +145,11 @@ export function CodePuppySettingsTools(props: {
   active: boolean
   directory: string | undefined
   api: ToolPolicyApi
+  /**
+   * #1994 (DESIGN §4.5.1, orchestrator ruling r1):设置「工具与网络」—— 全局 / 当前项目切换,以及「已允许的文件夹与命令」。
+   * 扩展详情里的嵌入不带它(只看那一个扩展的工具)。
+   */
+  scoped?: boolean
 }) {
   const [load, setLoad] = createSignal<LoadState>({ state: "idle" })
   const [inventory, setInventory] = createSignal<ToolPolicyInventoryV1 | null>(null)
@@ -144,6 +159,12 @@ export function CodePuppySettingsTools(props: {
   const [collapsed, setCollapsed] = createSignal<ReadonlySet<string>>(new Set())
   const [live, setLive] = createSignal("")
   const [resetting, setResetting] = createSignal(false)
+  /** 「全局」= 用户全局分区;「当前项目」= 这个目录所在的分区(git 项目按项目,其余就是全局)。 */
+  const [scopeKind, setScopeKind] = createSignal<"location" | "user">("location")
+  /** 当前位置自己的分区键;是 user-global 时只有「全局」一档,不画切换。 */
+  const [locationWorkspace, setLocationWorkspace] = createSignal<string>()
+  const [capabilities, setCapabilities] = createSignal<readonly CapabilityScopeRules[]>([])
+  const scope = (): ToolPolicyScope | undefined => (scopeKind() === "user" ? { kind: "user" } : undefined)
   let run = 0
   let loadedFor: string | undefined
   let alertToFocus: HTMLElement | undefined
@@ -155,11 +176,14 @@ export function CodePuppySettingsTools(props: {
     if (!directory) return
     const current = ++run
     if (!silent) setLoad({ state: "loading" })
-    void props.api.inventory({ directory }).then(
+    const kind = scopeKind()
+    void props.api.inventory({ directory, scope: scope() }).then(
       (result) => {
         if (current !== run || !props.open) return
         if (result.ok) {
           setInventory(result.inventory)
+          setCapabilities(result.capabilities ?? [])
+          if (kind === "location") setLocationWorkspace(result.inventory.partition.workspace)
           setLoad({ state: "ready" })
           return
         }
@@ -177,8 +201,8 @@ export function CodePuppySettingsTools(props: {
   // 首次进入本节(或项目目录变了)才读;关闭整页时作废在途读取,下次打开重读。
   createEffect(
     on(
-      () => [props.open, props.active, props.directory] as const,
-      ([open, active, directory]) => {
+      () => [props.open, props.active, props.directory, scopeKind()] as const,
+      ([open, active, directory, kind]) => {
         if (!open) {
           run += 1
           loadedFor = undefined
@@ -197,8 +221,8 @@ export function CodePuppySettingsTools(props: {
           setLoad({ state: "idle" })
           return
         }
-        if (loadedFor === directory) return
-        loadedFor = directory
+        if (loadedFor === `${kind}\u0000${directory}`) return
+        loadedFor = `${kind}\u0000${directory}`
         setFailures(new Map())
         setConfirm(null)
         setCollapsed(new Set<string>())
@@ -207,6 +231,21 @@ export function CodePuppySettingsTools(props: {
       },
     ),
   )
+
+  // #1994:审批卡的「始终允许」(或另一个设置面)写成功后,打开着的这一面马上重读;自己发的不重复读。
+  // 没在看这一节时只作废缓存,下次进来再读。
+  const origin = `settings-tools:${createUniqueId()}`
+  const announce = () => window.dispatchEvent(new CustomEvent<ToolPolicyChangedDetail>(TOOL_POLICY_CHANGED_EVENT, { detail: { origin } }))
+  createEffect(() => {
+    if (!props.open) return
+    const changed = (event: Event) => {
+      if ((event as CustomEvent<ToolPolicyChangedDetail>).detail?.origin === origin) return
+      if (props.active && props.directory && loadedFor !== undefined) reload(true)
+      else loadedFor = undefined
+    }
+    window.addEventListener(TOOL_POLICY_CHANGED_EVENT, changed)
+    onCleanup(() => window.removeEventListener(TOOL_POLICY_CHANGED_EVENT, changed))
+  })
 
   const quarantined = () => inventory()?.user.status === "quarantined"
   const managedUnreadable = () => inventory()?.managed.status === "unreadable"
@@ -266,6 +305,7 @@ export function CodePuppySettingsTools(props: {
             next.delete(key)
             return next
           })
+          if (result.ok) announce()
           if (!props.open) return
           if (result.ok) {
             setLive(t("codepuppy.settings.toolsSaved"))
@@ -284,9 +324,36 @@ export function CodePuppySettingsTools(props: {
 
   const directoryOrEmpty = () => props.directory ?? ""
   const setRecord = (record: ToolPolicyRecord) =>
-    write(keyOf(record.selector), () => props.api.setRecord({ directory: directoryOrEmpty(), record }))
+    write(keyOf(record.selector), () => props.api.setRecord({ directory: directoryOrEmpty(), scope: scope(), record }))
   const removeRecord = (selector: ToolPolicySelector) =>
-    write(keyOf(selector), () => props.api.removeRecord({ directory: directoryOrEmpty(), selector }))
+    write(keyOf(selector), () => props.api.removeRecord({ directory: directoryOrEmpty(), scope: scope(), selector }))
+  // DataTable rows carry display cells only; the rule and its scope are looked up by the row key.
+  const capabilityTargets = new Map<string, { scope: CapabilityScopeRules["scope"]; action: string; resource: string }>()
+  const removeCapability = (key: string) => {
+    const target = capabilityTargets.get(key)
+    if (!target) return
+    write(key, () => props.api.removeRecord({ capabilityScope: target.scope, rule: { action: target.action, resource: target.resource, effect: "allow" } }))
+  }
+
+  type CapabilityRow = { key: string; kind: string; content: string; scopeLabel: string; at: string; added: string }
+  const projectName = () => (props.directory ?? "").split(/[\\/]/).filter(Boolean).pop() ?? ""
+  const capabilityRows = createMemo((): CapabilityRow[] => {
+    capabilityTargets.clear()
+    return capabilities().flatMap((group) =>
+      group.rules.map((rule: CapabilityRuleEntry) => {
+        const key = `capability:${group.scope.workspaceKey}:${rule.action}:${rule.resource}`
+        capabilityTargets.set(key, { scope: group.scope, action: rule.action, resource: rule.resource })
+        return {
+          key,
+          kind: capabilityKind(rule.action),
+          content: capabilityContent(rule.action, rule.resource),
+          scopeLabel: group.scope.kind === "user" ? t("codepuppy.settings.scopeGlobal") : projectName(),
+          at: rule.at,
+          added: new Date(rule.at).toLocaleDateString(),
+        }
+      }),
+    )
+  })
 
   /**
    * 三态点选(§4):收紧一点即存;class / service 层启用先确认;service / tool 层启用带当前 digest。
@@ -318,13 +385,14 @@ export function CodePuppySettingsTools(props: {
     setResetting(true)
     setLive("")
     void props.api
-      .reset({ directory })
+      .reset({ directory, scope: scope() })
       .then(
         (result) => result,
         () => ({ ok: false as const, code: "request-failed" as const }),
       )
       .then((result) => {
         setResetting(false)
+        if (result.ok) announce()
         if (!props.open) return
         if (result.ok) {
           setLive(t("codepuppy.settings.toolsSaved"))
@@ -720,6 +788,18 @@ export function CodePuppySettingsTools(props: {
           <h2>{t("codepuppy.settings.tools")}</h2>
           <p>{load().state === "loading" ? t("codepuppy.settings.toolsLoading") : t("codepuppy.settings.toolsDetail")}</p>
         </div>
+        <Show when={props.scoped && locationWorkspace() !== undefined && locationWorkspace() !== USER_GLOBAL_WORKSPACE}>
+          <SegmentedControl
+            label={t("codepuppy.settings.scopeLabel")}
+            size="sm"
+            value={scopeKind()}
+            onChange={(value) => setScopeKind(value)}
+            items={[
+              { value: "user", label: t("codepuppy.settings.scopeGlobal") },
+              { value: "location", label: projectName() },
+            ]}
+          />
+        </Show>
       </div>
       <div class="codepuppy-tools-live" data-tools-live role="status" aria-live="polite">
         {live()}
@@ -914,6 +994,56 @@ export function CodePuppySettingsTools(props: {
           </div>
         )}
       </Show>
+
+      <Show when={props.scoped && load().state === "ready"}>
+        <div class="codepuppy-tools-capabilities" data-tools-capabilities>
+          <Show when={capabilities().some((group) => group.unreadable)}>
+            <div class="codepuppy-tools-banner" role="alert" data-tools-state="capabilities-unreadable">
+              <span class="codepuppy-tools-dot" aria-hidden="true" />
+              <b>{t("codepuppy.settings.capabilitiesUnreadable")}</b>
+            </div>
+          </Show>
+          <For each={[...failures().keys()].filter((key) => key.startsWith("capability:"))}>{(key) => <RowAlert failureKey={key} />}</For>
+          <DataTable
+            label={t("codepuppy.settings.capabilitiesTitle")}
+            title={<>{t("codepuppy.settings.capabilitiesTitle")} <span class="faint num">{capabilityRows().length}</span></>}
+            dense
+            rows={capabilityRows()}
+            rowKey={(row) => row.key}
+            columns={[
+              { key: "kind", label: t("codepuppy.settings.capabilityKind"), dim: true },
+              { key: "content", label: t("codepuppy.settings.capabilityContent"), render: (row) => <span class="mono">{row.content}</span> },
+              { key: "scopeLabel", label: t("codepuppy.settings.capabilityScope") },
+              { key: "at", label: t("codepuppy.settings.capabilityAdded"), sortable: true, dim: true, render: (row) => <span class="num">{row.added}</span> },
+              {
+                key: "remove",
+                label: "",
+                align: "right",
+                render: (row) => (
+                  <DSButton size="xs" variant="ghost" loading={isPending(row.key)} disabled={readOnly()} data-capability-rule={row.content} onClick={() => removeCapability(row.key)}>
+                    {t("codepuppy.settings.capabilityRemove")}
+                  </DSButton>
+                ),
+              },
+            ]}
+          />
+        </div>
+      </Show>
     </>
   )
+}
+
+/** 能力规则的「类型」列:文件夹 / 命令 / 其它能力。 */
+function capabilityKind(action: string) {
+  if (action === "external_directory") return t("codepuppy.settings.capabilityFolder")
+  if (action === "bash" || action === "shell") return t("codepuppy.settings.capabilityCommand")
+  return t("codepuppy.settings.capabilityOther")
+}
+
+/** 「内容」列:文件夹去掉末尾的 `/*`,命令去掉末尾的 ` *`;其余写动作的人话(不露原始动作名),范围不是全部时跟在后面。 */
+function capabilityContent(action: string, resource: string) {
+  if (action === "external_directory") return resource.replace(/[\\/]\*$/, "")
+  if (action === "bash" || action === "shell") return resource.replace(/ \*$/, "")
+  const verb = t(actionVerbKey(action))
+  return resource === "*" ? verb : `${verb} · ${resource}`
 }

@@ -25,6 +25,7 @@ import {
   type ToolPolicyState,
   type ToolPolicySubject,
 } from "../../../schema/src/codepuppy-tool-policy"
+import { USER_GLOBAL_WORKSPACE } from "../../../ui-mac/src/shared/tool-policy-wire"
 import { managedCapDenies, readManagedPolicy, type ManagedPolicyResult } from "./managed"
 import {
   canonicalJsonDigest,
@@ -93,11 +94,39 @@ export type ToolPolicyUserLayer =
   | { status: "absent" }
   | { status: "quarantined"; reason: string }
 
+/** One user layer's verdict on the subject: its most specific matching record, or none. */
+function userVerdict(layer: ToolPolicyUserLayer, subject: ToolPolicySubject): EffectiveToolPolicy | undefined {
+  if (layer.status === "quarantined") return effective("disabled", { kind: "quarantine", detail: layer.reason })
+  if (layer.status !== "ok") return undefined
+  const matches = layer.records.filter((record) => selectorMatches(record.selector, subject))
+  if (matches.length === 0) return undefined
+  const best = Math.max(...matches.map((record) => selectorSpecificity(record.selector)))
+  const chosen = matches.filter((record) => selectorSpecificity(record.selector) === best)
+  if (chosen.length > 1)
+    return effective("disabled", {
+      kind: "quarantine",
+      detail: `conflicting policy records for ${selectorKey(chosen[0]!.selector)}`,
+    })
+  const record = chosen[0]!
+  const level = record.selector.level
+  if (record.state === "disabled") return effective("disabled", { kind: "user", level })
+  if (record.state === "ask") return effective("ask", { kind: "user", level })
+  if (level === "class") return effective("enabled", { kind: "user", level })
+  const current = subjectBindingDigest(subject)
+  if (current === undefined || current !== record.bindingDigest) return effective("ask", { kind: "binding-changed", level })
+  return effective("enabled", { kind: "user", level })
+}
+
 /** Pure composition core (§4): every fact is an input, no IO. */
 export function resolveToolPolicy(input: {
   readonly subject: ToolPolicySubject
   readonly caps: ToolPolicyCaps
   readonly user: ToolPolicyUserLayer
+  /**
+   * #1994 (DESIGN §4.5.1, orchestrator ruling r1): inside a git project the user-global partition is the fallback — a project record
+   * wins, and only a tool the project has no record for reads the user-global one (`project > user-global > default`).
+   */
+  readonly fallback?: ToolPolicyUserLayer
 }): EffectiveToolPolicy {
   // 0. Missing / invalid identity or a contradictory classification ⇒ disabled, never advertised.
   let canonical: string
@@ -118,28 +147,12 @@ export function resolveToolPolicy(input: {
   if (input.caps.hardDeny !== undefined && input.caps.hardDeny.length > 0)
     return effective("disabled", { kind: "cap-hard-deny", sources: input.caps.hardDeny })
 
-  // 2. User layer. Quarantine ⇒ every user-configurable tool is disabled (caps above still apply).
-  if (input.user.status === "quarantined") return effective("disabled", { kind: "quarantine", detail: input.user.reason })
-  if (input.user.status === "ok") {
-    const matches = input.user.records.filter((record) => selectorMatches(record.selector, input.subject))
-    if (matches.length > 0) {
-      const best = Math.max(...matches.map((record) => selectorSpecificity(record.selector)))
-      const chosen = matches.filter((record) => selectorSpecificity(record.selector) === best)
-      if (chosen.length > 1)
-        return effective("disabled", {
-          kind: "quarantine",
-          detail: `conflicting policy records for ${selectorKey(chosen[0]!.selector)}`,
-        })
-      const record = chosen[0]!
-      const level = record.selector.level
-      if (record.state === "disabled") return effective("disabled", { kind: "user", level })
-      if (record.state === "ask") return effective("ask", { kind: "user", level })
-      if (level === "class") return effective("enabled", { kind: "user", level })
-      const current = subjectBindingDigest(input.subject)
-      if (current === undefined || current !== record.bindingDigest) return effective("ask", { kind: "binding-changed", level })
-      return effective("enabled", { kind: "user", level })
-    }
-  }
+  // 2. User layers: the project's, then the user-global fallback. A quarantined layer that is consulted disables every
+  //    user-configurable tool (caps above still apply); the fallback is consulted only when the project has no verdict.
+  const own = userVerdict(input.user, input.subject)
+  if (own) return own
+  const inherited = input.fallback ? userVerdict(input.fallback, input.subject) : undefined
+  if (inherited) return inherited
 
   // 3. The four class defaults (§2): local tools enabled, everything else ask.
   return effective(classDefaultState(cls), { kind: "default", class: cls })
@@ -161,8 +174,10 @@ export interface ToolPolicySnapshot {
   readonly partition: ToolPolicyPartition
   readonly managed: ManagedPolicyResult
   readonly user: ToolPolicyUserLayer
+  /** #1994: the user-global partition's layer when this snapshot is a git project's; absent for the user-global partition itself. */
+  readonly fallback?: ToolPolicyUserLayer
   readonly load: PolicyLoadResult
-  /** Revision of the user document; identity-axis saved approvals bind to it (`<bindingDigest>@<revision>`). */
+  /** Revision of the user document(s); identity-axis saved approvals bind to it (`<bindingDigest>@<revision>`). */
   readonly revision: string
 }
 
@@ -212,7 +227,7 @@ export interface ToolPolicyStoreOptions {
   readonly baseDir: string
   /** Account subject; production reads the bootstrap document's `policy.account` (main writes `acct:<hash>` when signed in). */
   readonly account: () => string
-  /** Workspace identity of the plugin's Location (project id, or the directory for the global project). */
+  /** Workspace identity of the plugin's Location (project id, or `user-global` outside git — #1994). */
   readonly workspace: () => string
   /** Managed cap reader (production: `readManagedPolicy()`; the system directory cannot be replaced by env). */
   readonly managed?: () => Promise<ManagedPolicyResult>
@@ -230,11 +245,19 @@ export type ToolPolicyWriter = {
   reset(partition: ToolPolicyPartition): Promise<{ backup?: string }>
 }
 
+/**
+ * #1994 (orchestrator ruling r1): which partition a call reads or writes. Absent = this Location's (a git project's, or the user-global
+ * one outside git); `"user"` = the user-global partition wherever the Location is (Settings' 全局 view).
+ */
+export type ToolPolicyTargetScope = "user" | undefined
+
 export interface ToolPolicyStore {
-  readonly snapshot: () => Promise<ToolPolicySnapshot>
-  readonly setRecord: (record: ToolPolicyRecord) => Promise<void>
-  readonly removeRecord: (selector: ToolPolicySelector) => Promise<void>
-  readonly reset: () => Promise<{ backup?: string }>
+  readonly snapshot: (scope?: ToolPolicyTargetScope) => Promise<ToolPolicySnapshot>
+  readonly setRecord: (record: ToolPolicyRecord, scope?: ToolPolicyTargetScope) => Promise<void>
+  readonly removeRecord: (selector: ToolPolicySelector, scope?: ToolPolicyTargetScope) => Promise<void>
+  readonly reset: (scope?: ToolPolicyTargetScope) => Promise<{ backup?: string }>
+  /** The partition a scope reads and writes (#1994: the RPC names it on reset so main clears the same partition's capability rules). */
+  readonly partitionOf: (scope?: ToolPolicyTargetScope) => ToolPolicyPartition
 }
 
 /**
@@ -259,23 +282,40 @@ function documentChain<T>(file: string, run: () => Promise<T>): Promise<T> {
 
 export function createToolPolicyStore(options: ToolPolicyStoreOptions): ToolPolicyStore {
   const managedRead = options.managed ?? (() => readManagedPolicy())
-  const partition = (): ToolPolicyPartition => ({ account: options.account(), workspace: options.workspace() })
+  const partition = (scope?: ToolPolicyTargetScope): ToolPolicyPartition => ({
+    account: options.account(),
+    workspace: scope === "user" ? USER_GLOBAL_WORKSPACE : options.workspace(),
+  })
 
   const reported = new Set<string>()
-  const snapshot = async (): Promise<ToolPolicySnapshot> => {
-    const managed = await managedRead()
-    const part = partition()
-    const loaded = loadPolicyDocument(options.baseDir, part)
+  const report = (loaded: PolicyLoadResult) => {
     const revision = policyRevision(loaded)
-    if (loaded.status === "ok" && !reported.has(revision)) {
-      reported.add(revision)
-      const { renamed } = renamedRecords(loaded.doc.records)
-      for (const canonical of renamed)
-        console.warn(
-          `[codepuppy-policy] tool policy record for ${canonical} uses the OpenCode 1 tool name; it now applies to builtin::${RENAMED_BUILTINS[canonical.slice("builtin::".length)]}`,
-        )
+    if (loaded.status !== "ok" || reported.has(revision)) return
+    reported.add(revision)
+    const { renamed } = renamedRecords(loaded.doc.records)
+    for (const canonical of renamed)
+      console.warn(
+        `[codepuppy-policy] tool policy record for ${canonical} uses the OpenCode 1 tool name; it now applies to builtin::${RENAMED_BUILTINS[canonical.slice("builtin::".length)]}`,
+      )
+  }
+  const snapshot = async (scope?: ToolPolicyTargetScope): Promise<ToolPolicySnapshot> => {
+    const managed = await managedRead()
+    const part = partition(scope)
+    const loaded = loadPolicyDocument(options.baseDir, part)
+    report(loaded)
+    if (part.workspace === USER_GLOBAL_WORKSPACE)
+      return { partition: part, managed, user: userLayerFrom(loaded), load: loaded, revision: policyRevision(loaded) }
+    const inherited = loadPolicyDocument(options.baseDir, { account: part.account, workspace: USER_GLOBAL_WORKSPACE })
+    report(inherited)
+    return {
+      partition: part,
+      managed,
+      user: userLayerFrom(loaded),
+      fallback: userLayerFrom(inherited),
+      load: loaded,
+      // A write to either document re-asks the saved identity approvals of this project.
+      revision: `${policyRevision(loaded)}+${policyRevision(inherited)}`,
     }
-    return { partition: part, managed, user: userLayerFrom(loaded), load: loaded, revision }
   }
 
   const write: ToolPolicyWriter = options.write ?? {
@@ -284,8 +324,12 @@ export function createToolPolicyStore(options: ToolPolicyStoreOptions): ToolPoli
   }
   // One chain per document (documentChain): a whole «read → check → await the write» finishes before the next change to the same file
   // starts, whichever store asked; a failure fails its own caller only and the chain goes on.
-  const mutate = (description: string, change: (records: readonly ToolPolicyRecord[]) => readonly ToolPolicyRecord[]) => {
-    const part = partition()
+  const mutate = (
+    scope: ToolPolicyTargetScope,
+    description: string,
+    change: (records: readonly ToolPolicyRecord[]) => readonly ToolPolicyRecord[],
+  ) => {
+    const part = partition(scope)
     return documentChain(policyFilePath(options.baseDir, part), async () => {
       const loaded = loadPolicyDocument(options.baseDir, part)
       if (loaded.status === "quarantined")
@@ -306,23 +350,24 @@ export function createToolPolicyStore(options: ToolPolicyStoreOptions): ToolPoli
     snapshot,
     // Review R1 #9: writes and deletes compare selectors after the K5 rename, as reads do, so a record saved under the
     // v1 name is replaced or removed through the new name instead of surviving next to it (a conflict ⇒ disabled).
-    setRecord: (record) =>
-      mutate("write a record", (records) => {
+    setRecord: (record, scope) =>
+      mutate(scope, "write a record", (records) => {
         const key = selectorKey(renamedSelector(record.selector))
         return [
           ...renamedRecords(records).records.filter((item) => selectorKey(item.selector) !== key),
           { ...record, selector: renamedSelector(record.selector) },
         ]
       }),
-    removeRecord: (selector) =>
-      mutate("remove a record", (records) => {
+    removeRecord: (selector, scope) =>
+      mutate(scope, "remove a record", (records) => {
         const key = selectorKey(renamedSelector(selector))
         return renamedRecords(records).records.filter((item) => selectorKey(item.selector) !== key)
       }),
-    reset: () => {
-      const part = partition()
+    reset: (scope) => {
+      const part = partition(scope)
       return documentChain(policyFilePath(options.baseDir, part), () => write.reset(part))
     },
+    partitionOf: partition,
   }
 }
 

@@ -11,9 +11,10 @@ import {
   type CloudRunReady,
 } from "../shared/cloud-native-bridge"
 import type { NetworkOutbound } from "../shared/network-egress-wire"
+import { decodeDiagnosticsReport, type ExtensionDiagnosticsReport } from "../shared/extension-status-projection"
 import type { PackageAuthorizationResultV1 } from "../shared/package-admission"
 import { isInstallOutcomeV1, type InstallOutcomeV1, type CreatedPluginDraftV1 } from "../shared/plugin-install"
-import type { SourceSearchResultV1, CandidateV1, SourceStatusV1 } from "./plugin-sources"
+import type { SourceSearchResultV1, CandidateV1, SourceStatusV1, PluginSourceIdV1 } from "./plugin-sources"
 import type { ToolPolicyPartition, ToolPolicyRecord } from "../../../schema/src/codepuppy-tool-policy"
 import { NATIVE_FILE_KINDS, type NativeFileRef, type NativeFileSource, type NativeFileState } from "../../../schema/src/codepuppy-project-config"
 import type { PackageManagerExecutionLease, PreparedShellExecution } from "@opencode/plugin/codepuppy-package-manager"
@@ -136,6 +137,32 @@ export type HubViewRequestMessage = {
   query?: string
 }
 export type HubRequestQueryMessage = { type: "codepuppy.hub.request.request"; id: number; requestId: string }
+
+// ── #1994 §4.3.1 / AC-01:agent 读扩展状态、诊断与安装主题 ────────────────────────────────────────
+// 状态只是 main 投影的摘要(agent 要的是一句话的状态与下一步),不是第二份投影:字段由 main 从 ExtensionStatusProjectionV1 照抄。
+export type HubStatusItem = {
+  packageId: string
+  scopeKey: string
+  name?: string
+  state: string
+  actions: string[]
+  operation: string
+  observation: "current" | "unavailable"
+}
+export type HubStatusRequestMessage = { type: "codepuppy.hub.status.request"; id: number; directory: string; packageId?: string; kind?: string }
+export type HubStatusReplyMessage =
+  | { type: "codepuppy.hub.status.reply"; id: number; items: HubStatusItem[] }
+  | { type: "codepuppy.hub.status.reply"; id: number; error: string }
+/** 只登记闭集字段;原文、路径、令牌一概不进(secret-diagnostics.ts 的 SecretMaskDiagnostic 同形)。 */
+export type HubDiagnosticEntry = { at: number; event: "secret-mask.failed"; phase: string; errorCode: string; sourceKind: string; outcome: string; tool?: string }
+export type HubDiagnosticsRequestMessage = { type: "codepuppy.hub.diagnostics.request"; id: number; directory?: string }
+export type HubDiagnosticsReplyMessage =
+  | { type: "codepuppy.hub.diagnostics.reply"; id: number; report: ExtensionDiagnosticsReport }
+  | { type: "codepuppy.hub.diagnostics.reply"; id: number; error: string }
+export type HubInstallSubjectRequestMessage = { type: "codepuppy.hub.install-subject.request"; id: number; ref: string }
+export type HubInstallSubjectReplyMessage =
+  | { type: "codepuppy.hub.install-subject.reply"; id: number; ok: true; subject: { name: string; source: PluginSourceIdV1 }; referenceDigest: string }
+  | { type: "codepuppy.hub.install-subject.reply"; id: number; ok: false; code: "unknown_entry" | "unavailable" }
 export type ReloadReportMessage = {
   type: "codepuppy.reload.report"
   generation: number
@@ -278,6 +305,12 @@ export function parseNativeFileSyncReply(value: unknown): NativeFileSyncReply | 
   return { id: value.id, ok: true, states }
 }
 
+/** DESIGN-desktop-sole-authority-and-ux §4.2.2: sent after main published `revision`; the sidecar reads only its own root. */
+export type RuntimeSnapshotChanged = { type: "codepuppy.runtime-snapshot.changed"; revision: number }
+export function parseRuntimeSnapshotChanged(value: unknown): RuntimeSnapshotChanged | undefined {
+  if (!isRecord(value) || value.type !== "codepuppy.runtime-snapshot.changed" || Object.keys(value).length !== 2 || !isId(value.revision)) return
+  return { type: value.type, revision: value.revision }
+}
 export type CodePuppySidecarInbound =
   | PackageLanguageStatusMessage
   | NativeFileSync
@@ -290,6 +323,9 @@ export type CodePuppySidecarInbound =
   | CloudAccessQuery
   | CloudRunAdmission
   | HubViewRequestMessage
+  | HubStatusRequestMessage
+  | HubDiagnosticsRequestMessage
+  | HubInstallSubjectRequestMessage
   | PackageAuthorizationQuery
   | HubRequestQueryMessage
   | ReloadReportMessage
@@ -309,10 +345,14 @@ export type CodePuppySidecarOutbound =
   | ReloadRequestMessage
   | PackageAuthorizationReply
   | HubViewReplyMessage
+  | HubStatusReplyMessage
+  | HubDiagnosticsReplyMessage
+  | HubInstallSubjectReplyMessage
   | HubRequestReplyMessage
   | UnattendedLive
   | SourcesSearchReply
   | HubInstallReply
+  | RuntimeSnapshotChanged
 
 const MAX_TEXT = 4_096
 
@@ -324,6 +364,13 @@ function isId(value: unknown): value is number {
 }
 function isText(value: unknown, max = MAX_TEXT): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= max
+}
+const PLUGIN_SOURCE_IDS: readonly PluginSourceIdV1[] = ["catalog", "claude-marketplace", "codex-marketplace", "opencode-npm", "mcp-registry"]
+function isPluginSourceId(value: unknown): value is PluginSourceIdV1 {
+  return (PLUGIN_SOURCE_IDS as readonly unknown[]).includes(value)
+}
+function onlyKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
+  return Object.keys(value).every((key) => keys.includes(key))
 }
 function isOptionalText(value: unknown): boolean {
   return value === undefined || (typeof value === "string" && value.length <= MAX_TEXT)
@@ -452,6 +499,19 @@ export function parseCodePuppySidecarInbound(value: unknown): CodePuppySidecarIn
       ...(typeof value.query === "string" ? { query: value.query } : {}),
     }
   }
+  if (value.type === "codepuppy.hub.status.request") {
+    if (!isId(value.id) || !isText(value.directory) || !onlyKeys(value, ["type", "id", "directory", "packageId", "kind"])) return
+    if ((value.packageId !== undefined && !isText(value.packageId, 256)) || (value.kind !== undefined && !isText(value.kind, 64))) return
+    return buildHubStatusRequest({ id: value.id, directory: value.directory, ...(typeof value.packageId === "string" ? { packageId: value.packageId } : {}), ...(typeof value.kind === "string" ? { kind: value.kind } : {}) })
+  }
+  if (value.type === "codepuppy.hub.diagnostics.request") {
+    if (!isId(value.id) || !onlyKeys(value, ["type", "id", "directory"]) || (value.directory !== undefined && !isText(value.directory))) return
+    return { type: "codepuppy.hub.diagnostics.request", id: value.id, ...(typeof value.directory === "string" ? { directory: value.directory } : {}) }
+  }
+  if (value.type === "codepuppy.hub.install-subject.request") {
+    if (!isId(value.id) || !isText(value.ref, 512) || !onlyKeys(value, ["type", "id", "ref"])) return
+    return { type: "codepuppy.hub.install-subject.request", id: value.id, ref: value.ref }
+  }
   if (value.type === "codepuppy.hub.request.request") {
     if (!isId(value.id) || !isHubRequestId(value.requestId)) return
     return { type: "codepuppy.hub.request.request", id: value.id, requestId: value.requestId }
@@ -547,6 +607,61 @@ export function buildHubViewRequest(input: {
     ...(input.agent ? { agent: input.agent } : {}),
     ...(input.query !== undefined ? { query: input.query } : {}),
   }
+}
+
+export function buildHubInstallSubjectRequest(id: number, ref: string): HubInstallSubjectRequestMessage {
+  return { type: "codepuppy.hub.install-subject.request", id, ref }
+}
+export function buildHubStatusRequest(input: { id: number; directory: string; packageId?: string; kind?: string }): HubStatusRequestMessage {
+  return {
+    type: "codepuppy.hub.status.request",
+    id: input.id,
+    directory: input.directory,
+    ...(input.packageId ? { packageId: input.packageId } : {}),
+    ...(input.kind ? { kind: input.kind } : {}),
+  }
+}
+export function buildHubStatusReply(id: number, result: { items: HubStatusItem[] } | { error: string }): HubStatusReplyMessage {
+  return "items" in result ? { type: "codepuppy.hub.status.reply", id, items: result.items } : { type: "codepuppy.hub.status.reply", id, error: result.error }
+}
+export function buildHubDiagnosticsReply(id: number, result: { report: ExtensionDiagnosticsReport } | { error: string }): HubDiagnosticsReplyMessage {
+  return "report" in result ? { type: "codepuppy.hub.diagnostics.reply", id, report: result.report } : { type: "codepuppy.hub.diagnostics.reply", id, error: result.error }
+}
+export function buildHubInstallSubjectReply(
+  id: number,
+  result: { ok: true; subject: { name: string; source: PluginSourceIdV1 }; referenceDigest: string } | { ok: false; code: "unknown_entry" | "unavailable" },
+): HubInstallSubjectReplyMessage {
+  return { type: "codepuppy.hub.install-subject.reply", id, ...result }
+}
+
+/** ext 侧:状态应答。任何一条形状不对 ⇒ 整条作废(agent 不拿半份状态回答)。 */
+export function parseHubStatusReply(value: unknown): HubStatusReplyMessage | undefined {
+  if (!isRecord(value) || value.type !== "codepuppy.hub.status.reply" || !isId(value.id)) return
+  if (typeof value.error === "string") return { type: "codepuppy.hub.status.reply", id: value.id, error: value.error }
+  if (!Array.isArray(value.items)) return
+  const items: HubStatusItem[] = []
+  for (const item of value.items) {
+    if (!isRecord(item) || !isText(item.packageId, 256) || typeof item.scopeKey !== "string" || !isText(item.state, 64) || !isText(item.operation, 64)) return
+    if (item.observation !== "current" && item.observation !== "unavailable") return
+    if (!Array.isArray(item.actions) || !item.actions.every((action) => isText(action, 64))) return
+    if (item.name !== undefined && !isText(item.name, 512)) return
+    items.push({ packageId: item.packageId, scopeKey: item.scopeKey, ...(typeof item.name === "string" ? { name: item.name } : {}), state: item.state, actions: item.actions as string[], operation: item.operation, observation: item.observation })
+  }
+  return { type: "codepuppy.hub.status.reply", id: value.id, items }
+}
+export function parseHubDiagnosticsReply(value: unknown): HubDiagnosticsReplyMessage | undefined {
+  if (!isRecord(value) || value.type !== "codepuppy.hub.diagnostics.reply" || !isId(value.id)) return
+  if (typeof value.error === "string") return { type: "codepuppy.hub.diagnostics.reply", id: value.id, error: value.error }
+  const report = decodeDiagnosticsReport(value.report)
+  if (!report) return
+  return { type: "codepuppy.hub.diagnostics.reply", id: value.id, report }
+}
+export function parseHubInstallSubjectReply(value: unknown): HubInstallSubjectReplyMessage | undefined {
+  if (!isRecord(value) || value.type !== "codepuppy.hub.install-subject.reply" || !isId(value.id)) return
+  if (value.ok === false) return value.code === "unknown_entry" || value.code === "unavailable" ? { type: "codepuppy.hub.install-subject.reply", id: value.id, ok: false, code: value.code } : undefined
+  const subject = value.subject
+  if (value.ok !== true || !isRecord(subject) || !isText(subject.name, 512) || !isPluginSourceId(subject.source) || !isText(value.referenceDigest, 128)) return
+  return { type: "codepuppy.hub.install-subject.reply", id: value.id, ok: true, subject: { name: subject.name, source: subject.source }, referenceDigest: value.referenceDigest }
 }
 
 export function buildHubRequestQuery(id: number, requestId: string): HubRequestQueryMessage {
@@ -987,4 +1102,28 @@ export function parsePackageManagerControlReply(value: unknown): PackageManagerC
 }
 function closedKeys(value: Record<string, unknown>, keys: readonly string[]) {
   return Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key))
+}
+
+/**
+ * #1994 AC-01:ext 的密钥遮盖失败只有一种日志形状(`[@codepuppy/ext] {"event":"secret-mask.failed",…}`,secret-diagnostics.ts)。
+ * 只收闭集字段、每个值必须是短标识符;多出来的键、长文本一律丢弃 —— 诊断环里不会出现原文、路径或密钥。
+ */
+const DIAGNOSTIC_PREFIX = "[@codepuppy/ext] "
+const DIAGNOSTIC_TOKEN = /^[A-Za-z0-9_.:-]{1,64}$/
+export function secretMaskDiagnosticsIn(text: string, at: number): HubDiagnosticEntry[] {
+  const out: HubDiagnosticEntry[] = []
+  for (const line of text.split("\n")) {
+    const start = line.indexOf(DIAGNOSTIC_PREFIX)
+    if (start < 0) continue
+    let value: unknown
+    try { value = JSON.parse(line.slice(start + DIAGNOSTIC_PREFIX.length)) } catch { continue }
+    if (!value || typeof value !== "object" || Array.isArray(value)) continue
+    const record = value as Record<string, unknown>
+    if (record.event !== "secret-mask.failed" || !Object.keys(record).every((key) => ["event", "phase", "errorCode", "sourceKind", "outcome", "tool"].includes(key))) continue
+    const token = (field: unknown) => typeof field === "string" && DIAGNOSTIC_TOKEN.test(field)
+    if (!token(record.phase) || !token(record.errorCode) || !token(record.sourceKind) || !token(record.outcome)) continue
+    if (record.tool !== undefined && !(typeof record.tool === "string" && /^[A-Za-z0-9_.:-]{1,256}$/.test(record.tool))) continue
+    out.push({ at, event: "secret-mask.failed", phase: record.phase as string, errorCode: record.errorCode as string, sourceKind: record.sourceKind as string, outcome: record.outcome as string, ...(typeof record.tool === "string" ? { tool: record.tool } : {}) })
+  }
+  return out
 }

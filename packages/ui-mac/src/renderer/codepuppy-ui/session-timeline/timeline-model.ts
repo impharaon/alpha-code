@@ -30,7 +30,7 @@ import { egressPolicyDenialOf, type EgressDenialDetail } from "../../../shared/e
 import { isNetFailureLayer, type NetFailureLayer } from "@opencode/schema/codepuppy-net-failure"
 import { cloudOperationOfPart, isCloudFacadeToolPart } from "../cloud-facade-identity"
 import type { CodePuppySessionIdentity } from "../session-workspace/session-workspace-core"
-import { hubToolActionOf, toolCardDispatchOf, toolTitleKeyOf } from "./cards/tool-card-model"
+import { hubToolSubjectOf, toolCardDispatchOf, toolTitleKeyOf } from "./cards/tool-card-model"
 import { DOCUMENT_WORK_DIR } from "../../../../../util/src/codepuppy-document"
 import { localWritesOf } from "../session-rail/artifacts/local-artifacts"
 import { redactText } from "./cards/tool-redactor"
@@ -195,15 +195,25 @@ export type TimelineHubInstall = {
   approval?: "waiting" | "declined"
   /** 执行闸记在调用上的真实来源(`metadata.install.source`,卡上只经来源词表翻成人话;不认识的值卡上不写)。 */
   source?: string
+  /** #1994:这次调用没有已核验的显示快照 —— 卡照画,来源只说「待核实」。 */
+  unverified?: true
 }
 
 /** 引擎对用户拒绝的工具调用写下的固定原因(packages/core/src/session/runner/step.ts 的 declines)。 */
 const ENGINE_DECLINED_TOOL_CALL = "The user declined this tool call"
 
 function hubInstallOf(part: ToolPart): TimelineHubInstall | undefined {
-  const operation = hubToolActionOf(part)
+  const subject = hubToolSubjectOf(part)
+  const operation = subject?.action
   if (!operation || (operation === "search" && (part.state.status === "completed" || part.state.status === "error"))) return
   const input = part.state.input
+  const phase = part.state.status === "completed" ? "completed" as const : part.state.status === "error" ? "error" as const : "running" as const
+  // #1994:没有已核验快照的调用 —— 卡照画(名称取调用入参),但不读它记下的安装元数据(请求 / 包编号 / 来源 / 输出):
+  // 同名的别家工具可以写出任意的这些字段(A4)。
+  if (!subject.verified) {
+    const asked = typeof input?.name === "string" ? redactText(input.name, 400) : undefined
+    return { partID: part.id, operation, name: asked?.ok ? asked.value : "", phase, unverified: true }
+  }
   const metadata = "metadata" in part.state ? part.state.metadata : undefined
   // 安装卡的名字只取工具记下的名称(或自制插件的草稿名),从不拿候选 / 目录编号当名字(规格「不显示内部编号」)。
   const recorded = metadata?.install && typeof metadata.install === "object" ? (metadata.install as { name?: unknown }).name : undefined
@@ -219,7 +229,7 @@ function hubInstallOf(part: ToolPart): TimelineHubInstall | undefined {
   const result = typeof raw === "string" ? redactText(raw, 4000) : undefined
   return {
     partID: part.id, operation, name: clean?.ok ? clean.value : "",
-    phase: part.state.status === "completed" ? "completed" : part.state.status === "error" ? "error" : "running",
+    phase,
     ...(typeof metadata?.requestId === "string" ? { requestId: metadata.requestId } : {}),
     ...(typeof metadata?.packageId === "string" ? { packageId: metadata.packageId } : {}),
     ...(result?.ok ? { result: result.value } : {}),

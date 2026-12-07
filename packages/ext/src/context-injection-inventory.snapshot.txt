@@ -13,7 +13,6 @@ agent.docs.prompt                                         text      system      
 agent.explore.prompt                                      text      system                  1137    8192   14%
 agent.general.prompt                                      text      system                  1199    8192   15%
 cloud-access.login-hint                                   text      tool-output              145    1024   14%
-command.factory-denied.description                        text      command-description       41    1024    4%
 command.init.description                                  text      command-description       22    1024    2%
 command.init.template                                     text      command-template        3487    8192   43%
 command.review.description                                text      command-description       58    1024    6%
@@ -33,6 +32,7 @@ network.egress.notice.user-denied.result                  text      tool-failure
 network.egress.notice.user-denied.system                  text      system                   159    1024   16%
 network.egress.notice.waiting.result                      text      tool-failure             159    1024   16%
 network.egress.notice.waiting.system                      text      system                   159    1024   16%
+rehome.codepuppy.namespace-description                    text      tool-description         150    1024   15%
 sandbox.write-approved-retry                              text      tool-failure             178    1024   17%
 sandbox.write-refused                                     text      tool-failure             171    1024   17%
 tool-failure.nothing-produced                             text      tool-failure             201    1024   20%
@@ -67,10 +67,11 @@ tool.cloud_web_search.args.max_results                    text      tool-arg-des
 tool.cloud_web_search.args.query                          text      tool-arg-description      12    1024    1%
 tool.cloud_web_search.description                         text      tool-description         226    1024   22%
 tool.codepuppy_access.description                         text      tool-description         272    1024   27%
+tool.codepuppy_diagnostics.description                    text      tool-description         171    1024   17%
 tool.codepuppy_document.description                       text      tool-description         900    1024   88%
 tool.codepuppy_echo.args.shout                            text      tool-arg-description      25    1024    2%
 tool.codepuppy_echo.args.text                             text      tool-arg-description      21    1024    2%
-tool.codepuppy_echo.description                           text      tool-description         121    1024   12%
+tool.codepuppy_echo.description                           text      tool-description          89    1024    9%
 tool.codepuppy_hub_create.args.description                text      tool-arg-description      33    1024    3%
 tool.codepuppy_hub_create.args.files                      text      tool-arg-description      86    1024    8%
 tool.codepuppy_hub_create.args.name                       text      tool-arg-description      29    1024    3%
@@ -82,12 +83,13 @@ tool.codepuppy_hub_install.args.scope                     text      tool-arg-des
 tool.codepuppy_hub_install.description                    text      tool-description         390    1024   38%
 tool.codepuppy_hub_search.args.query                      text      tool-arg-description      34    1024    3%
 tool.codepuppy_hub_search.description                     text      tool-description         277    1024   27%
-tool.codepuppy_hub_status.args.id                         text      tool-arg-description      24    1024    2%
-tool.codepuppy_hub_status.description                     text      tool-description         120    1024   12%
+tool.codepuppy_hub_status.args.id                         text      tool-arg-description      62    1024    6%
+tool.codepuppy_hub_status.args.kind                       text      tool-arg-description      65    1024    6%
+tool.codepuppy_hub_status.description                     text      tool-description         295    1024   29%
 tool.codepuppy_ping.args.note                             text      tool-arg-description      39    1024    4%
 tool.codepuppy_ping.description                           text      tool-description         108    1024   11%
 tool.codepuppy_reload.args.reason                         text      tool-arg-description      43    1024    4%
-tool.codepuppy_reload.description                         text      tool-description         373    1024   36%
+tool.codepuppy_reload.description                         text      tool-description         364    1024   36%
 video.understanding.unavailable                           text      tool-failure              72    1024    7%
 vision.system-note-offline                                text      system                   251    1024   25%
 vision.tool.refused                                       text      vision-block              24    1024    2%
@@ -95,7 +97,6 @@ vision.video-frame-offline                                text      system      
 agent-mention.delegate                                    template  agent-mention            100    1024   10%
 attachment.unavailable.failed                             template  attachment-block         227    1024   22%
 attachment.unavailable.missing                            template  attachment-block         289    1024   28%
-command.factory-denied.template                           template  command-template          80    1024    8%
 package.partial-task                                      template  tool-output               68    1024    7%
 tool-failure.policy-deny.binding-changed                  template  tool-failure              54    1024    5%
 tool-failure.policy-deny.binding-changed-during-approval  template  tool-failure             136    1024   13%
@@ -152,7 +153,8 @@ rebrand.identity-kimi                                     rebrand   system      
 rebrand.identity-meta                                     rebrand   system                    84     512   16%
 rebrand.identity-trinity                                  rebrand   system                    97     512   19%
 rebrand.tool-use-meta                                     rebrand   system                    33     512    6%
-fragments: 152; injected bytes: 37290; declared limits total: 216576
+rebrand.worktree-hint                                     rebrand   system                   245     512   48%
+fragments: 154; injected bytes: 37972; declared limits total: 218112
 references (paths / verbs / definitions supplied by others — carry no Code Puppy text, not counted):
   ref.mcp                /mcp               MCP server 定义(type / url / oauth / headers):项目 MCP 经 ext 的 mcp.transform 补缺;ui-mac 主进程直写配置(codepuppy-config-injection.ts / mcp-default-deny.ts / ext-disabled-injection.ts);工具表是远端 server 的字。#1897:桌面不再注入云 MCP
   ref.schema             /$schema           ui-mac 无继承 config 时种下的 JSON Schema URL(codepuppy-config-injection.ts:91)

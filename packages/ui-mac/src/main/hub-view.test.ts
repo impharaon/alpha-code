@@ -17,11 +17,14 @@ import { installedPackages, projectScopeIdentity } from "./packages-store/querie
 import { installPackage, packageAfterCommit, packageScope } from "./packages-store/packages"
 
 import type { CatalogPackageViewV1 } from "../shared/catalog-package-view"
+import type { HostCodeRuntimeView } from "../shared/host-code"
 import type { CloudBehaviorV1 } from "@codepuppy/kernel"
 import {
   CLOUD_DISPATCH_TOOL,
+  buildDiagnosticsReport,
   createCodePuppySidecarHost,
   createHubRequestStages,
+  createActivePackageOperations,
   createHubViewService,
   skillActionFor,
   wildcardMatch,
@@ -127,7 +130,7 @@ function engineFetch(engine: Engine, seen: string[]): typeof fetch {
 
 async function world(
   name: string,
-  extra: { packages?: CatalogPackageViewV1[]; projectMcpState?: HubViewDeps["projectMcpState"] } = {},
+  extra: { packages?: CatalogPackageViewV1[]; projectMcpState?: HubViewDeps["projectMcpState"]; hostCodeView?: HubViewDeps["hostCodeView"] } = {},
 ) {
   userData = join(tmp, name, "user-data")
   ledger = packageStoreFixture(userData)
@@ -163,6 +166,7 @@ async function world(
   }
   const seen: string[] = []
   const coordinator = createReloadCoordinator({ log: () => {}, onChange: () => {} })
+  const operations = createActivePackageOperations()
   const deps: HubViewDeps = {
     resolveCatalog: async () => ({ entries: CATALOG, channel: "cache", version: "1.0.0", ...(extra.packages ? { packages: extra.packages } : {}) }),
     advisoryBlocked: () => new Set(),
@@ -174,12 +178,13 @@ async function world(
     projectMcpState: extra.projectMcpState ?? (async () => "unverifiable"),
     mcpDependencyError: () => undefined,
     awaitServer: async () => ({ url: "http://127.0.0.1:39117", username: "opencode", password: "pw" }),
-    pendingFor: (directory, itemID) => coordinator.pendingFor(directory, itemID),
+    operations,
     fetch: engineFetch(engine, seen),
     cloudAccess: () => engine.cloudAccess,
     timeoutMs: 2_000,
+    ...(extra.hostCodeView ? { hostCodeView: extra.hostCodeView } : {}),
   }
-  return { globalRoot, projectDir, workspace, engine, seen, coordinator, service: createHubViewService(deps) }
+  return { globalRoot, projectDir, workspace, engine, seen, coordinator, operations, service: createHubViewService(deps) }
 }
 
 const row = (rows: HubViewRow[], id: string) => {
@@ -196,7 +201,7 @@ describe("hub-view 三档状态(§2.5)", () => {
     expect(row(view.rows, "skill:writer")).toMatchObject({ scope: "global", installed: true, enabled: true, state: "available" })
     // 同名但 location 不在 main 为它装的目录里 = 引擎加载的是另一个技能
     expect(row(view.rows, "skill:twin")).toMatchObject({
-      state: "reload-pending",
+      state: "installed",
       stateReason: { code: "not-loaded", detail: "a different skill with this name is loaded" },
     })
     expect(row(view.rows, "mcp:files")).toMatchObject({ state: "available", authorization: "secret:FILES_TOKEN" })
@@ -217,31 +222,90 @@ describe("hub-view 三档状态(§2.5)", () => {
     expect(w.seen.every((line) => line.endsWith(`@${w.projectDir}`))).toBe(true)
   })
 
-  test("未装上:无在途重载 ⇒ not-loaded;在途 ⇒ reload-waiting;报告失败 ⇒ reload-failed;报告成功后回到核验细节", async () => {
+  // #1994 §2.2-A/C:核验没过 = 没拿到新证据,不是「本包正在执行操作」;在途重载(哪怕失败)也不让任何行转圈。
+  test("#1994 未装上:核验细节原样;在途 / 失败的重载都不让任何行进入 reload-pending", async () => {
     const w = await world("reasons")
     w.engine.skills = []
     w.engine.mcp.files = { status: "failed" }
     let view = await w.service.view(w.projectDir)
-    expect(row(view.rows, "skill:writer").stateReason).toEqual({ code: "not-loaded", detail: "skill not loaded" })
-    expect(row(view.rows, "mcp:files").stateReason).toEqual({ code: "not-loaded", detail: "MCP failed" })
+    expect(row(view.rows, "skill:writer")).toMatchObject({ state: "installed", stateReason: { code: "not-loaded", detail: "skill not loaded" } })
+    expect(row(view.rows, "mcp:files")).toMatchObject({ state: "installed", stateReason: { code: "not-loaded", detail: "MCP failed" } })
 
     const sent: CodePuppySidecarOutbound[] = []
     w.coordinator.attach((m) => void sent.push(m))
-    const { generation } = w.coordinator.request({ scope: "global", items: [{ id: "skill:writer", scope: "global" }], reason: "installed skill writer" })
+    const { generation } = w.coordinator.request({ origin: "ledger-commit", scope: "global", items: [{ id: "skill:writer", scope: "global" }], reason: "installed skill writer" })
     view = await w.service.view(w.projectDir)
-    expect(row(view.rows, "skill:writer")).toMatchObject({ state: "reload-pending", stateReason: { code: "reload-waiting", detail: "queued" } })
+    expect(row(view.rows, "skill:writer")).toMatchObject({ state: "installed", stateReason: { code: "not-loaded", detail: "skill not loaded" } })
+    expect(row(view.rows, "mcp:files").state).toBe("installed")
     w.coordinator.receiveReport({ type: "codepuppy.reload.report", generation, scope: "global", outcome: "failed", directories: [], error: "dispose refused" })
     view = await w.service.view(w.projectDir)
-    expect(row(view.rows, "skill:writer").stateReason).toEqual({ code: "reload-failed", detail: "dispose refused" })
-    expect(row(view.rows, "mcp:files").stateReason).toEqual({ code: "reload-failed", detail: "dispose refused" })
-    w.coordinator.receiveReport({ type: "codepuppy.reload.report", generation, scope: "global", outcome: "reloaded", directories: [] })
-    view = await w.service.view(w.projectDir)
-    expect(row(view.rows, "skill:writer").stateReason).toEqual({ code: "not-loaded", detail: "skill not loaded" })
-    // 核验通过就是可用,与在途重载无关
+    expect(view.rows.some((r) => r.state === "reload-pending")).toBe(false)
+    // 核验通过就是可用
     w.engine.skills = [{ name: "writer", path: skillFile("writer") }]
-    w.coordinator.request({ scope: "global", items: [], reason: "again" })
     view = await w.service.view(w.projectDir)
     expect(row(view.rows, "skill:writer").state).toBe("available")
+  })
+
+  // #1994 §2.2-A–E:只有本包自己受理中的操作才转圈;旁观包在别的包操作、在途重载、核验超时时都保持静态。
+  test("#1994 只有本包自己的操作让它进入 reload-pending;投影里旁观包 operation 恒为 idle", async () => {
+    const w = await world("bystander")
+    w.engine.mcp.files = { status: "failed" }
+    w.coordinator.request({ origin: "ledger-commit", scope: "global", items: [{ id: "agent:planner", scope: "global" }], reason: "another package" })
+    const files = installedPackages().find((pkg) => pkg.entries.some((item) => item.hostName === "files"))!.manifest.id
+    let release!: () => void
+    const running = w.operations.run({ targetKey: files, scopeKey: "" }, "reconnecting", () => new Promise<void>((resolve) => { release = resolve }))
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    let view = await w.service.view(w.projectDir)
+    expect(row(view.rows, "mcp:files")).toMatchObject({ state: "reload-pending", stateReason: { code: "reload-waiting", detail: "reconnecting" } })
+    expect(view.rows.filter((r) => r.id !== "mcp:files" && r.state === "reload-pending")).toEqual([])
+    const projection = await w.service.status({ directory: w.projectDir })
+    expect(projection.find((p) => p.packageId === files)?.operation.kind).toBe("reconnecting")
+    expect(projection.filter((p) => p.packageId !== files).map((p) => p.operation.kind)).toEqual(projection.filter((p) => p.packageId !== files).map(() => "idle"))
+    release()
+    await running
+    view = await w.service.view(w.projectDir)
+    expect(row(view.rows, "mcp:files")).toMatchObject({ state: "installed", stateReason: { code: "not-loaded", detail: "MCP failed" } })
+    expect((await w.service.status({ directory: w.projectDir })).every((p) => p.operation.kind === "idle")).toBe(true)
+  })
+
+  test("#1994 status:连接器连上 = 已启用;断连 = 工具未连接 + 重连;读不到引擎 = 沿用上次观测并标 unavailable", async () => {
+    const w = await world("projection")
+    const files = installedPackages().find((pkg) => pkg.entries.some((item) => item.hostName === "files"))!.manifest.id
+    const of = async () => (await w.service.status({ directory: w.projectDir })).find((p) => p.packageId === files)!
+    expect(await of()).toMatchObject({ installed: true, enabled: true, observation: "current", display: { state: "enabled" }, readiness: { connection: { kind: "connected" } } })
+    w.engine.mcp.files = { status: "failed", error: "boom" }
+    expect(await of()).toMatchObject({ display: { state: "error", actions: ["reconnect", "details"] }, readiness: { connection: { kind: "disconnected", error: "boom" } } })
+    w.engine.mcp.files = { status: "connected" }
+    await of()
+    const down = createHubViewService({ ...({} as HubViewDeps), resolveCatalog: async () => null, advisoryBlocked: () => new Set(), seedDir: null, globalRoot: () => w.globalRoot, projectEntry: () => ({ ok: false, reason: "no" }), defaultDirectory: () => w.workspace, projectMcpState: async () => "unverifiable", mcpDependencyError: () => undefined, awaitServer: async () => ({ url: "http://127.0.0.1:39117", username: "opencode", password: "pw" }), fetch: (async () => new Response("boom", { status: 500 })) as unknown as typeof fetch, timeoutMs: 500 })
+    const cold = (await down.status()).find((p) => p.packageId === files)!
+    expect(cold).toMatchObject({ observation: "unavailable", operation: { kind: "idle" }, display: { state: "connecting" } })
+    expect((await w.service.status({ kind: "agent", directory: w.projectDir })).every((p) => p.components.some((c) => c.kind === "agent"))).toBe(true)
+  })
+
+  // #1994 R1 #2:包账本的图不含 opencode-plugin 节点;运行代码组件按 packageId + scopeKey 从 host-code 运行视图接回同一个包。
+  test("#1994 host-code:熔断 ⇒ startup_isolated;确定性拒绝 ⇒ error;换代 pending ⇒ 沿用上次稳态并标 unavailable", async () => {
+    let runtime: HostCodeRuntimeView | undefined
+    const w = await world("host-code", { hostCodeView: () => (runtime ? [runtime] : []) })
+    const files = installedPackages().find((pkg) => pkg.entries.some((item) => item.hostName === "files"))!.manifest.id
+    const of = async () => (await w.service.status({ directory: w.projectDir })).find((p) => p.packageId === files)!
+    expect((await of()).components.some((c) => c.kind === "opencode-plugin")).toBe(false)
+    // R1 #9:连接器组件带上它的服务名,问题提醒据此认出归属(不另读已装列表)。
+    expect((await of()).components.find((c) => c.kind === "mcp")?.name).toBe("files")
+    expect(["package", "native"]).toContain((await of()).surface!)
+    const base = { packageId: files, scopeKey: "", name: "files", sourceLabel: "x", revisionLabel: "1" }
+    runtime = { ...base, state: "normal" }
+    expect(await of()).toMatchObject({ observation: "current", display: { state: "enabled" } })
+    expect((await of()).components.find((c) => c.kind === "opencode-plugin")).toMatchObject({ componentId: `${files}#host-code`, loaded: "loaded" })
+    runtime = { ...base, state: "pending", reason: "runtime-unavailable" }
+    expect(await of()).toMatchObject({ observation: "unavailable", operation: { kind: "idle" }, display: { state: "enabled" } })
+    runtime = { ...base, state: "quarantined", reason: "quarantined", tripReason: "load-failed" }
+    expect(await of()).toMatchObject({ observation: "current", display: { state: "startup_isolated", actions: ["details", "retry"] } })
+    runtime = { ...base, state: "pending", reason: "policy-denied" }
+    expect(await of()).toMatchObject({ observation: "current", display: { state: "error" } })
+    expect((await w.service.status({ kind: "opencode-plugin", directory: w.projectDir })).map((p) => p.packageId)).toEqual([files])
+    runtime = { ...base, scopeKey: "other-project", state: "quarantined", tripReason: "load-failed" }
+    expect((await of()).components.some((c) => c.kind === "opencode-plugin")).toBe(false)
   })
 
   test("#1658 AC3: 云连接、工具清单、权限策略分别给出原因码;状态最高 installed,不取在途重载的原因", async () => {
@@ -286,9 +350,9 @@ describe("hub-view 三档状态(§2.5)", () => {
         stateReason: { code: "not-loaded", detail: `MCP ${status}` },
       })
     }
-    // 对照:普通失败仍是待重载、取在途重载的原因
+    // #1994:普通失败同样只是核验细节,不取在途重载的原因、不转圈
     w.engine.mcp.files = { status: "failed" }
-    expect(row((await w.service.view(w.projectDir)).rows, "mcp:files")).toMatchObject({ state: "reload-pending", stateReason: { code: "reload-waiting" } })
+    expect(row((await w.service.view(w.projectDir)).rows, "mcp:files")).toMatchObject({ state: "installed", stateReason: { code: "not-loaded", detail: "MCP failed" } })
 
   })
 
@@ -315,10 +379,7 @@ describe("hub-view 三档状态(§2.5)", () => {
       stateReason: { code: "cloud-connection", detail: "cloud access is recovering" },
     })
     w.engine.mcp.files = { status: "failed" }
-    expect(row((await w.service.view(w.projectDir)).rows, "mcp:files")).toMatchObject({
-      state: "reload-pending",
-      stateReason: { code: "reload-waiting" },
-    })
+    expect(row((await w.service.view(w.projectDir)).rows, "mcp:files")).toMatchObject({ state: "installed", stateReason: { code: "not-loaded", detail: "MCP failed" } })
   })
 
   // 审计 F2:项目范围的 MCP 走既有 D-scoped 判据(projectMcpState)。引擎报 pending 时判据给的是独立的 pending,
@@ -336,7 +397,7 @@ describe("hub-view 三档状态(§2.5)", () => {
       stateReason: { code: "not-loaded", detail: "project MCP pending" },
     })
     state = "shadowed"
-    expect(row((await w.service.view(w.projectDir)).rows, "mcp:proj")).toMatchObject({ state: "reload-pending" })
+    expect(row((await w.service.view(w.projectDir)).rows, "mcp:proj")).toMatchObject({ state: "installed", stateReason: { code: "not-loaded", detail: "project MCP shadowed" } })
   })
 
   test("#1533:真实 cloud@1 载荷的预留说明进包行与云组件行;旧云条目缺席 priceNote", async () => {
@@ -393,7 +454,7 @@ describe("hub-view 三档状态(§2.5)", () => {
       kind: "package",
       installed: true,
       enabled: true,
-      state: "reload-pending",
+      state: "installed",
       stateReason: { code: "not-loaded", detail: "skill kit-skill: skill not loaded" },
     })
     w.engine.skills.push({ name: "kit-skill", path: join(kitDir, "SKILL.md") })
@@ -428,7 +489,7 @@ describe("hub-view 三档状态(§2.5)", () => {
     })
   })
 
-  test("引擎读不出 ⇒ 不标可用(核不了 = 待重载 + 原因),停用条目照旧只看账本", async () => {
+  test("引擎读不出 ⇒ 不标可用(核不了 = 已安装 + 原因,不转圈),停用条目照旧只看账本", async () => {
     const w = await world("engine-down")
     const service = createHubViewService({
       resolveCatalog: async () => ({ entries: CATALOG, channel: "cache", version: "1.0.0" }),
@@ -440,14 +501,13 @@ describe("hub-view 三档状态(§2.5)", () => {
       projectMcpState: async () => "unverifiable",
       mcpDependencyError: () => undefined,
       awaitServer: async () => ({ url: "http://127.0.0.1:39117", username: "opencode", password: "pw" }),
-      pendingFor: () => undefined,
       fetch: (async () => new Response("boom", { status: 500 })) as unknown as typeof fetch,
       timeoutMs: 500,
     })
     const view = await service.view()
     expect(view.directory).toBe(w.workspace)
     for (const id of ["skill:writer", "mcp:files", "agent:planner"])
-      expect(row(view.rows, id)).toMatchObject({ state: "reload-pending", stateReason: { code: "not-loaded" } })
+      expect(row(view.rows, id)).toMatchObject({ state: "installed", stateReason: { code: "not-loaded" } })
     expect(row(view.rows, "cloud:docs")).toMatchObject({ state: "installed", stateReason: { code: "cloud-connection" } })
     expect(row(view.rows, "mcp:off").state).toBe("installed")
   })
@@ -541,6 +601,55 @@ describe("A3 main alone owns install stages", () => {
   expect(stages.get("request_0")).toBeNull()
   expect(stages.get("request_256")).toMatchObject({stage:"submitted"})
  })
+})
+
+describe("#1994 AC-01:agent 的状态 / 诊断 / 安装主题经同一投影", () => {
+  test("status replies with the projection summary; diagnostics and install-subject answer from main's deps; a host without them says unavailable", async () => {
+    const w = await world("status-host")
+    const deps = { installName: () => undefined, packageAuthorization: async () => ({ ok: false as const, reason: "not installed" }), view: w.service, requests: createHubRequestStages({ log: () => {} }), searchSources: async () => ({ searchId: "search", query: "", sources: [], candidates: [] }), install: async () => ({ ok: false as const, code: "unknown-id" as const, detail: "unknown" }), reloads: w.coordinator, log: () => {} }
+    const posted: CodePuppySidecarOutbound[] = []
+    const post = (m: CodePuppySidecarOutbound) => void posted.push(m)
+    const bare = createCodePuppySidecarHost(deps)
+    bare.receive({ type: "codepuppy.hub.install-subject.request", id: 1, ref: "package:x" }, post)
+    expect(posted.pop()).toEqual({ type: "codepuppy.hub.install-subject.reply", id: 1, ok: false, code: "unavailable" })
+    bare.receive({ type: "codepuppy.hub.diagnostics.request", id: 2 }, post)
+    expect(posted.pop()).toEqual({ type: "codepuppy.hub.diagnostics.reply", id: 2, error: "unavailable" })
+    const host = createCodePuppySidecarHost({ ...deps,
+      installSubject: async (ref) => (ref === "package:x" ? { ok: true as const, subject: { name: "X", source: "catalog" as const }, referenceDigest: "sha256:" + "b".repeat(64) } : { ok: false as const, code: "unknown_entry" as const }),
+      diagnostics: async (directory?: string) =>
+        buildDiagnosticsReport({ version: "0.3.3", channel: "prod", os: "darwin", extensions: await w.service.status({ directory }), diagnostics: [{ at: 1, event: "secret-mask.failed" as const, phase: "read", errorCode: "EIO", sourceKind: "shell-capture", outcome: "call-hidden" }] }),
+    })
+    host.receive({ type: "codepuppy.hub.install-subject.request", id: 3, ref: "package:x" }, post)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(posted.pop()).toMatchObject({ id: 3, ok: true, subject: { name: "X", source: "catalog" } })
+    host.receive({ type: "codepuppy.hub.diagnostics.request", id: 4, directory: w.projectDir }, post)
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    const diagnostics = posted.pop()
+    if (!diagnostics || diagnostics.type !== "codepuppy.hub.diagnostics.reply" || !("report" in diagnostics)) throw new Error(`expected diagnostics report, got ${JSON.stringify(diagnostics)}`)
+    expect(diagnostics.report).toMatchObject({ version: "0.3.3", channel: "prod", os: "darwin", diagnostics: [{ errorCode: "EIO" }] })
+    expect(diagnostics.report.extensions.length).toBeGreaterThan(0)
+    host.receive({ type: "codepuppy.hub.status.request", id: 5, directory: w.projectDir }, post)
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    const reply = posted.pop()
+    if (!reply || reply.type !== "codepuppy.hub.status.reply" || !("items" in reply)) throw new Error(`expected status reply, got ${JSON.stringify(reply)}`)
+    expect(reply.items.every((item) => typeof item.state === "string" && item.operation === "idle")).toBe(true)
+  })
+})
+
+// #1994 R1 #10:诊断报告按白名单重建 —— 错误正文、账户名、shell 路径都不进报告;不合白名单整份失败。
+test("#1994 diagnostics report keeps only allowlisted fields", () => {
+  const projection = {
+    v: 1 as const, packageId: "package:files", scopeKey: "", revision: 1, observedAt: 0, installed: true, enabled: true, operation: { kind: "idle" as const },
+    readiness: { auth: { kind: "authenticated" as const, accountLabel: "me@example.com" }, connection: { kind: "disconnected" as const, error: "spawn /Users/me/bin/server ENOENT token=sk_live_SECRET", canReconnect: true as const }, loaded: "loaded" as const },
+    components: [{ auth: { kind: "client_config_error" as const, code: "invalid_client", message: "https://idp.example/cb?code=leak" }, connection: { kind: "disconnected" as const, error: "/Users/me/x", canReconnect: true as const }, loaded: "loaded" as const, componentId: "c1", kind: "mcp" as const, name: "files" }],
+    observation: "current" as const, display: { state: "authorized_disconnected" as const, actions: ["reconnect" as const, "reauthorize" as const] }, displayName: "Files",
+  }
+  const report = buildDiagnosticsReport({ version: "0.3.3", channel: "prod", os: "darwin 25.3.0 arm64", shell: "/bin/zsh", extensions: [projection], diagnostics: [] })
+  const text = JSON.stringify(report)
+  for (const leak of ["/Users/me", "sk_live_SECRET", "me@example.com", "code=leak", "/bin/zsh"]) expect(text).not.toContain(leak)
+  expect(report).toMatchObject({ version: "0.3.3", channel: "prod", os: "darwin 25.3.0 arm64", shell: "zsh", diagnostics: [] })
+  expect(report.extensions[0]).toMatchObject({ packageId: "package:files", readiness: { auth: { kind: "authenticated" }, connection: { kind: "disconnected", canReconnect: true } }, components: [{ name: "files", auth: { kind: "client_config_error", code: "invalid_client" } }] })
+  expect(() => buildDiagnosticsReport({ version: "0.3.3", channel: "prod", os: "darwin", extensions: [], diagnostics: [{ at: 1, event: "secret-mask.failed", phase: "read /Users/me", errorCode: "EIO", sourceKind: "x", outcome: "y" }] })).toThrow()
 })
 
 describe("I6:main 侧 alpha.* 分发只做只读查询与重载记录", () => {

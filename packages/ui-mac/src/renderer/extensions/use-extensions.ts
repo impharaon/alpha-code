@@ -13,7 +13,7 @@ import { CN_MIRROR_ENV } from "../../shared/cn-mirrors"
 // C14③ 契约锚(sync 时 `grep -n "as any"` 复核本文件):本文件全部 `as any` 都是同一类——
 // SDK v2 生成类型与 server 实际接受/返回形状的已知偏斜(directory/scope/roots 扩展参数、data
 // 数组元素形状、event 信封)。上游 codegen 修齐后应成批删除,不新增其它用途的 as any。
-import { createStore } from "solid-js/store"
+import { createStore, reconcile } from "solid-js/store"
 import { createEffect, createMemo, createSignal, on, onCleanup, untrack, type Accessor } from "solid-js"
 // CLIENT subpath only — the v2 barrel pulls Node-only deps that break the renderer (see ADR-008).
 import { type EngineClient } from "../services/engine-client"
@@ -38,7 +38,9 @@ import type { SessionGrantRefusalCode, SessionGrantWire } from "../../shared/ext
 import type { HubViewRow, ReloadItem, ReloadScope } from "../../main/codepuppy-sidecar-messages"
 import { grantsToReassert, sessionGrantKeyOf } from "./ext-session-toggle"
 import { authenticatePackageMcp } from "./package-account-auth"
-import { extIpc } from "./ext-ipc"
+import { extIpc, extensionsIpc } from "./ext-ipc"
+import type { ExtensionStatusProjectionV1 } from "../../shared/extension-status-projection"
+import type { McpStatus } from "../../shared/engine-types"
 import { t } from "../i18n"
 import { subscribeRuntimeRecovery } from "../runtime-recovery"
 
@@ -79,6 +81,8 @@ export interface ExtensionsStore {
    *  行身份 (id, scope);读不出时保留上一份(不清空成「全都没装」)。 */
   hubRows: HubViewRow[]
   hubWarnings: string[]
+  /** #1994 §4.3.1:main 的唯一扩展状态投影;卡片 / 详情只读它(读不出时保留上一份)。 */
+  projections: ExtensionStatusProjectionV1[]
   ready: boolean
   error: boolean
 }
@@ -356,6 +360,15 @@ export interface ExtensionsApi {
    * 在这里再加一个更短的 race 只会让界面说"超时了"而授权其实还在进行 —— 那是谎报。
    */
   authenticateMcp(name: string): Promise<ActionResult>
+  /** #1994 §4.3.3:定制中心授权对话框自己的那一次授权(尝试身份上报 main;浏览器地址与粘贴回填交给对话框)。 */
+  authorizeMcp(
+    name: string,
+    hooks: {
+      signal: AbortSignal
+      onAttempt: (attempt: { integrationID: string; attemptID: string }) => void
+      onSignIn: (entry: { url: string; paste: boolean; complete: (url: string) => Promise<void> }) => void
+    },
+  ): Promise<McpStatus>
   /** Remove an MCP server from the user config + disconnect. */
   removeMcp(name: string): Promise<ActionResult>
   /** #408:实验室条目的会话级授予(main 校验 + 内存登记 → 同 directory 引擎热连)。
@@ -514,7 +527,7 @@ export function useExtensions(
   projectDir?: Accessor<string | undefined>,
   directories?: Accessor<readonly string[]>,
 ): ExtensionsApi {
-  const [store, setStore] = createStore<ExtensionsStore>({ mcp: {}, receipts: [], projectReceipts: [], agents: [], sessionGrants: [], sessionLink: {}, hubRows: [], hubWarnings: [], ready: false, error: false })
+  const [store, setStore] = createStore<ExtensionsStore>({ mcp: {}, receipts: [], projectReceipts: [], agents: [], sessionGrants: [], sessionLink: {}, hubRows: [], hubWarnings: [], projections: [], ready: false, error: false })
 
   let client: Client | undefined
   const mcp = () => (client ? createMcpControl(client.api) : undefined)
@@ -560,7 +573,20 @@ export function useExtensions(
   }
 
   // REQ-234 `#1529`:三档状态(main 即时计算,零缓存)。迟到的响应不把 A 目录的档摆进 B 目录。
+  async function loadProjections(requestedProjectDir: string | undefined = projectDir?.()): Promise<void> {
+    const api = extensionsIpc()
+    if (!api) return
+    try {
+      const items = await api.status(requestedProjectDir ? { directory: requestedProjectDir } : undefined)
+      if ((requestedProjectDir ?? undefined) !== (projectDir?.() ?? undefined)) return
+      setStore("projections", Array.isArray(items) ? reconcile([...items]) : [])
+    } catch {
+      /* transient — keep previous projections */
+    }
+  }
+
   async function loadHubView(requestedProjectDir: string | undefined = projectDir?.()): Promise<void> {
+    void loadProjections(requestedProjectDir)
     try {
       const view = await extIpc.hubView(requestedProjectDir)
       if ((requestedProjectDir ?? undefined) !== (projectDir?.() ?? undefined)) return
@@ -734,6 +760,35 @@ export function useExtensions(
     const result = await authenticatePackageMcp(auth || undefined, projectDir?.(), name)
     await loadStatus()
     return result
+  }
+
+  /** #1994 §4.3.3(样张 #hub-stage-oauth):定制中心授权对话框自己的那一次授权。尝试身份交给 main(它自己读终态并投影);
+   *  浏览器地址与「粘贴返回地址」交给对话框本身 —— 不进窗口级登录登记,免得同一次授权出现两个框。 */
+  async function authorizeMcp(
+    name: string,
+    hooks: {
+      signal: AbortSignal
+      onAttempt: (attempt: { integrationID: string; attemptID: string }) => void
+      onSignIn: (entry: { url: string; paste: boolean; complete: (url: string) => Promise<void> }) => void
+    },
+  ): Promise<McpStatus> {
+    const c = client
+    if (!c) return { status: "failed", error: "no server", code: "transport" } as McpStatus
+    try {
+      return await authenticateEngineMcp(c.api, {
+        name,
+        directory: projectDir?.(),
+        signal: hooks.signal,
+        openLink: (url) => window.api.openLink(url),
+        onAttempt: hooks.onAttempt,
+        track: (entry) => {
+          hooks.onSignIn({ url: entry.url, paste: entry.paste, complete: entry.complete })
+          return () => {}
+        },
+      })
+    } finally {
+      void loadStatus()
+    }
   }
 
   // ── #408:session-grant(实验室扩展的会话级启用)────────────────────────────────────────────
@@ -1162,6 +1217,7 @@ export function useExtensions(
     addCustomMcp,
     setMcpConnected,
     authenticateMcp,
+    authorizeMcp,
     removeMcp,
     grantSession,
     revokeSession,

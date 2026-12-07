@@ -355,15 +355,20 @@
   min-height: 0;
 }
 
-/* 相对整栏(.a-swk-rail-host)定位并让出页签条 —— 文件面板的空状态要把整栏当作唯一的定位祖先。 */
+/* Issue 1994 design §4.7:查看器在正常 flex 文档流里铺满父级(右栏预览正文),不再绝对定位、不盖住右栏的左边框与页签条。 */
 .a-fv-root {
-  position: absolute;
-  inset: var(--a-topbar-h) 0 0;
-  z-index: 1;
   display: flex;
+  flex: 1;
   flex-direction: column;
   min-height: 0;
+  min-width: 0;
+  width: 100%;
   background: var(--a-bg-canvas);
+}
+
+/* 旧文件面板里树与下钻查看器同在一个栈:查看器打开时树让位。 */
+.a-srf-stack:has(> .a-fv-root) > .a-srf-tree-layer {
+  display: none;
 }
 
 .a-fv-root svg {

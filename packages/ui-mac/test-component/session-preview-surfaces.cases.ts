@@ -69,6 +69,7 @@ const timeline = await import("../src/renderer/features/timeline/index")
 const { fakeEngine, fakeEngineServer, EngineProviders } = await import("./fake-engine.fixture")
 const { PermissionWatcher } = await import("../src/renderer/codepuppy-ui/permission-watcher")
 const preview = await import("../src/renderer/features/preview/index")
+const { modalPresent } = await import("../src/renderer/codepuppy-ui/modal-presence")
 const dock = await import("../src/renderer/features/session-dock/index")
 const inspector = await import("../src/renderer/services/session-inspector")
 type PreviewSource = import("../src/renderer/features/preview/preview-history").PreviewSource
@@ -83,6 +84,9 @@ const text = (node: Element | null | undefined) => node?.textContent?.replace(/\
 const click = (node: Element | null | undefined) => (node as HTMLElement).dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }))
 const byText = (selector: string, label: string) => [...host.querySelectorAll(selector)].find((node) => text(node) === label)
 const byLabel = (label: string) => host.querySelector(`[aria-label='${label}']`)
+/** #1994:文件页签的工作区文件是 32px 树行(按显示的名字找)。 */
+const treeRow = (name: string) => [...host.querySelectorAll<HTMLElement>("[role='tree'] [role='treeitem']")].find((row) => text(row.querySelector(".grow")) === name)
+const treeRows = () => [...host.querySelectorAll("[role='tree'] [role='treeitem'] .grow")].map((node) => text(node))
 /** 点一下链接,返回事件到达文档时是否已被阻止(= 窗口不会导航);测试自己随后阻止,happy-dom 不真的跳走。 */
 const prevented = (anchor: Element | null | undefined) => {
   let seen = false
@@ -341,7 +345,8 @@ const ws = { serverKey: "local", directory: "/p" }
 const snapshot = (kind: string, body: string): PreviewSource => ({ kind: "RichBlockSnapshot", workspace: ws, sessionID: "s1", messageID: "m1", blockKey: kind, contentHash: kind, markdown: `\`\`\`${kind}\n${body}\n\`\`\`\n` })
 
 describe("右栏唯一预览", () => {
-  test("三个常驻页签;打开内容才出现一个预览页签,继续打开就地替换,前后可翻,关闭后回到文件", async () => {
+  // #1994 design §4.7:页签下方直接是正文 —— 没有历史行、文件名行与缩放条;前后切换在页签栏的「⋯」里,只在预览页签激活时出现。
+  test("三个常驻页签;打开内容才出现一个预览页签,继续打开就地替换,前后在页签栏「⋯」里翻,关闭后回到文件", async () => {
     const store = preview.createPreviewStore()
     mount(() =>
       preview.SessionRightRail({
@@ -360,17 +365,50 @@ describe("右栏唯一预览", () => {
     store.open(snapshot("callout", "注意"))
     await flush()
     expect(tabs()).toEqual(["审查", "文件", "终端", "提示"])
-    click(byLabel("上一个预览"))
-    await flush()
+    // 正文上方没有历史行、标题行与工具条。
+    expect(host.querySelector(".pv-history, .ui-preview .ui-frame-bar, [aria-label='上一个预览']")).toBeNull()
+    const press = (node: Element | null | undefined) => {
+      node!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }))
+      node!.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }))
+      click(node)
+    }
+    const menuItems = async () => {
+      press(host.querySelector(".ui-tabs-acts [aria-label='文件操作']"))
+      await flush(10)
+      return [...document.querySelectorAll("[role='menu']:not([data-closed]) [role='menuitem']")]
+    }
+    // 菜单向下压在预览正文上:开着时按强模态上报,原生视图(PDF / HTML / Office)让开;关上即撤回。
+    expect(modalPresent()).toBe(false)
+    let items = await menuItems()
+    expect(items.map((item) => text(item))).toEqual(["上一个文件", "下一个文件没有下一个文件"])
+    expect(modalPresent()).toBe(true)
+    press(items[0])
+    await flush(10)
     expect(tabs().at(-1)).toBe("图表")
+    expect(modalPresent()).toBe(false)
     store.open(snapshot("math", "x^2"))
     await flush()
     expect(store.history().entries.length).toBe(2)
-    expect(byLabel("下一个预览")?.getAttribute("aria-disabled")).toBe("true")
+    items = await menuItems()
+    expect(items[1]?.getAttribute("aria-disabled")).toBe("true")
+    expect(modalPresent()).toBe(true)
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))
+    await flush(10)
+    expect(modalPresent()).toBe(false)
+    // 开着时切走页签:菜单随页签栏卸掉,上报一并撤回。
+    await menuItems()
+    expect(modalPresent()).toBe(true)
+    store.selectTab("files")
+    await flush(10)
+    expect(modalPresent()).toBe(false)
+    store.selectTab("preview")
+    await flush()
     click(byLabel("关闭 公式"))
     await flush()
     expect(tabs()).toEqual(["审查", "文件", "终端"])
     expect(store.tab()).toBe("files")
+    // 不在预览页签时页签栏没有「⋯」。
+    expect(host.querySelector(".ui-tabs-acts [aria-label='文件操作']")).toBeNull()
   })
 
   // d906d5e2ab:页签对象若随角标 / 运行点 / 预览标题重建,<For> 会把页签正文卸载重挂;终端正文一挂载就登记运行
@@ -447,13 +485,23 @@ describe("右栏唯一预览", () => {
     }
     mount(() => preview.FilesPanel({ workspace: ws, sessionID: "s1", listDir, onOpen: store.open }))
     await flush()
-    const rows = () => [...host.querySelectorAll("[role='list'] .ui-dir .nm")].map((node) => text(node))
+    const rows = treeRows
     expect(rows()).toEqual(["docs", "README.md"])
-    click(byLabel("docs"))
+    // #1994 design §4.7:32px 树行,↑ / ↓ 在行间移动焦点(只有焦点所在的行在 Tab 序里),回车打开。
+    expect(host.querySelector("[role='tree']")?.classList.contains("ui-filelist")).toBe(true)
+    treeRow("docs")!.focus()
+    treeRow("docs")!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }))
+    await flush()
+    expect(document.activeElement).toBe(treeRow("README.md")!)
+    expect([treeRow("docs")!.tabIndex, treeRow("README.md")!.tabIndex]).toEqual([-1, 0])
+    treeRow("README.md")!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }))
+    await flush()
+    expect(document.activeElement).toBe(treeRow("docs")!)
+    click(treeRow("docs"))
     await flush()
     expect(listed).toEqual(["", "docs"])
     expect(rows()).toEqual(["a.md"])
-    click(byLabel("a.md"))
+    treeRow("a.md")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }))
     expect(store.history().entries).toEqual([{ kind: "WorkspaceFile", workspace: ws, relPath: "docs/a.md" }])
     expect([...host.querySelectorAll("[role='radio'], .ui-seg-item")].map((node) => text(node))).toEqual(["全部", "本次产出"])
   })
@@ -496,8 +544,8 @@ describe("右栏唯一预览", () => {
     const emit = (path: string) => listeners.forEach((listener) => listener(path))
     mount(() => preview.FilesPanel({ workspace: ws, sessionID: "s1", listDir, onOpen: store.open, changes }))
     await flush()
-    const rows = () => [...host.querySelectorAll("[role='list'] .ui-dir .nm")].map((row) => text(row))
-    const rowOf = (name: string) => byLabel(name)?.closest(".ui-dir")
+    const rows = treeRows
+    const rowOf = treeRow
     const readme = rowOf("README.md")
     expect(rows()).toEqual(["docs", "README.md"])
 
@@ -518,7 +566,7 @@ describe("右栏唯一预览", () => {
     expect(rows()).toEqual(["docs", "README.md", "report.md"])
     expect(rowOf("README.md")).toBe(readme)
 
-    click(byLabel("docs"))
+    click(treeRow("docs"))
     await flush()
     listed.length = 0
     emit("/p/other.md")
@@ -567,7 +615,7 @@ describe("右栏唯一预览", () => {
     const emit = (path: string) => listeners.forEach((listener) => listener(path))
     mount(() => preview.FilesPanel({ workspace: ws, sessionID: "s1", listDir, onOpen: store.open, changes }))
     await flush()
-    const rows = () => [...host.querySelectorAll("[role='list'] .ui-dir .nm")].map((row) => text(row))
+    const rows = treeRows
     emit("/p/new.md")
     await flush(40)
     expect(text(host)).not.toContain("列不出这个目录")
@@ -913,10 +961,12 @@ describe("输入框上方的停靠区", () => {
     expect(text(cards[0])).toContain("1 / 2")
     expect(text(cards[0])).toContain("pip install python-docx==1.1.2")
     expect(document.querySelector("[role='alertdialog'], [role='dialog']")).toBeNull()
-    click([...cards[0]!.querySelectorAll("button")].find((b) => text(b) === "允许"))
-    click([...cards[1]!.querySelectorAll("button")].find((b) => text(b) === "本次会话都允许"))
+    // #1994:三键 拒绝 / 允许一次 / 始终允许(联网与工具同名同义)。
+    expect([...cards[0]!.querySelectorAll(".ui-approval-f button")].map((b) => text(b))).toEqual(["拒绝", "允许一次", "始终允许"])
+    click([...cards[0]!.querySelectorAll("button")].find((b) => text(b) === "允许一次"))
+    click([...cards[1]!.querySelectorAll("button")].find((b) => text(b) === "始终允许"))
     await flush()
-    expect(decided).toEqual(["p1:once", "p2:session"])
+    expect(decided).toEqual(["p1:allow_once", "p2:allow_always"])
     setConsent({ title: "允许上传这些文件?", items: [{ label: "季度经营数据.xlsx", risk: "mid" }], onAllow: () => {}, onDeny: () => {} })
     await flush()
     expect(document.querySelector("[role='alertdialog']")).not.toBeNull()
@@ -934,7 +984,7 @@ describe("输入框上方的停靠区", () => {
     expect(text(cards[1])).not.toContain("子会话")
   })
 
-  test("连接器提问用表单作答(含多选);排队的后续输入可插入、移除", async () => {
+  test("连接器提问用表单作答(含多选);排队的后续输入经行尾「⋯」立即发送、移除", async () => {
     const replies: unknown[] = []
     const queued: string[] = []
     mount(() =>
@@ -950,8 +1000,7 @@ describe("输入框上方的停靠区", () => {
         ],
         onElicitationReply: async (_r: unknown, reply: unknown) => void replies.push(reply),
         queued: [{ id: "q1", text: "再查一下华南", delivery: "queue", created: 1 }],
-        onQueuedInsertNow: (id: string) => void queued.push(`now:${id}`),
-        onQueuedRemove: (id: string) => void queued.push(`rm:${id}`),
+        onQueuedAction: (id: string, action: string) => void queued.push(`${action}:${id}`),
       }),
     )
     expect(text(host)).toContain("由「GitHub」发起")
@@ -962,9 +1011,21 @@ describe("输入框上方的停靠区", () => {
     await flush()
     expect(replies).toEqual([{ action: "accept", content: { labels: ["ui"] } }])
     expect(text(host.querySelector(".ui-queue"))).toContain("再查一下华南")
-    click(byLabel("立即插入"))
-    click(byLabel("移除"))
-    expect(queued).toEqual(["now:q1", "rm:q1"])
+    // Kobalte 菜单在指针按下时打开、指针抬起时选中;happy-dom 里关掉的菜单带 data-closed 留在 DOM 里。
+    const press = (node: Element | null | undefined) => {
+      node!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }))
+      node!.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }))
+      click(node)
+    }
+    const choose = async (label: string) => {
+      press(byLabel("排队消息操作"))
+      await flush(10)
+      press([...document.querySelectorAll("[role='menu']:not([data-closed]) [role='menuitem']")].find((item) => text(item) === label))
+      await flush(10)
+    }
+    await choose("立即发送")
+    await choose("移除")
+    expect(queued).toEqual(["send-now:q1", "remove:q1"])
   })
 })
 
@@ -1035,10 +1096,10 @@ describe("设置「自动批准权限」(#668)", () => {
       { id: "ses_child", projectID: "prj_1", parentID: "s1", location: { directory: "/p" }, title: "整理测试", time: { created: 2, updated: 2 } },
     ]
     await mountWatcher(false, [raw("per_child", { sessionID: "ses_child" })], sessions)
-    await waitFor(() => document.querySelector(".a-permission-panel-title")?.textContent?.includes("子会话 · 整理测试") === true)
+    await waitFor(() => document.querySelector("[data-codepuppy-permission-panel] .ui-approval-h")?.textContent?.includes("子会话 · 整理测试") === true)
     document.body.replaceChildren()
     await mountWatcher(false, [raw("per_root")], sessions)
     await waitFor(() => dialogDecisions() > 0)
-    expect(document.querySelector(".a-permission-panel-title")?.textContent).not.toContain("子会话")
+    expect(document.querySelector("[data-codepuppy-permission-panel] .ui-approval-h")?.textContent).not.toContain("子会话")
   })
 })

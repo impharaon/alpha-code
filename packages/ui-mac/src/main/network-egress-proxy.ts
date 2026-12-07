@@ -48,7 +48,9 @@ import * as net from "node:net"
 import { classifyNetFailure, EGRESS_DIAL_FAILURE_STATUS, withFailureCode, PLUGIN_MCP_SERVICE_UNAVAILABLE } from "@opencode/schema/codepuppy-net-failure"
 import { egressDenialLine, egressDenialDescription, type EgressDenialDetail } from "../shared/egress-denial"
 import { isEgressAuthorizedForSidecar } from "./network-egress-derived"
-import { canonicalEgressHost, admitUserEgressGrant, currentEgressPass, recordEgressPass, denyEgressPass, type EgressPassBasis, requestUserEgressGrant, type EgressGrantOutcome } from "./network-egress-grants"
+import { canonicalEgressHost, admitUserEgressGrant, currentEgressPass, recordEgressPass, denyEgressPass, type EgressPassBasis, requestUserEgressGrant, userEgressLease, onUserEgressLeaseRevoked, type EgressGrantOutcome } from "./network-egress-grants"
+import { connectorAttemptOf } from "./connector-egress-attribution"
+import type { LaunchIdentity } from "../../../util/src/codepuppy-connector-launch"
 import { isLoopbackHost } from "./network-egress-registry"
 import type { EgressPass } from "../shared/network-egress-wire"
 import { dialEgressUpstream, resolveEgressRoutes } from "./network-egress-upstream"
@@ -132,7 +134,14 @@ export type EgressProxyDeps = {
    * 而它在**没有接上询问通道时恒答 `not-asked`** ⇒ 不接线的行为与本票之前逐字相同(403 unregistered,零额外记录)。
    * 本代理自己不判任何一格,也不持第二份清单:它只是在拒绝之前多问一句,然后照答复办。
    */
-  requestGrant?: (host: string, port: number, signal?: AbortSignal) => Promise<EgressGrantOutcome>
+  requestGrant?: (host: string, port: number, signal?: AbortSignal, attempt?: LaunchIdentity) => Promise<EgressGrantOutcome>
+  /**
+   * #1994 (design §4.5.2): the live connector attempt a CONNECT's attribution mark names (default: the attribution registry), the
+   * lease that admits a destination for it, and lease revocations. The attempt only selects which operation's lease applies.
+   */
+  attemptOf?: (authorization: string | string[] | undefined) => LaunchIdentity | undefined
+  leaseFor?: (host: string, port: number, attempt?: LaunchIdentity) => string | undefined
+  onLeaseRevoked?: (listener: (leaseId: string) => void) => () => void
   /** 拨号超时(默认 10 s):登记了但黑洞的目的地要快速、可读地失败,不能挂到客户端超时。 */
   dialTimeoutMs?: number
   /** `#1572` 静默兜底期限(默认 15 s):TLS 隧道上游零字节多久就关。0 = 不设期限。 */
@@ -217,6 +226,8 @@ function connectLoopback(port: number, signal: AbortSignal): Promise<net.Socket>
  */
 export const EGRESS_POLICY_NEXT_STEP =
   "do not retry this request unchanged; Code Puppy's own cloud services are reached through the cloud_* tools, not from inside the engine — for any other host, tell the user which host was blocked"
+/** Abort reason when the lease that admitted a destination is revoked while its dial is in flight (#1994). */
+const LEASE_REVOKED = "ELEASEREVOKED"
 const retryAfterApproval = (detail?: string) => detail === "approval-timeout" || detail === "approval-unavailable"
 
 function denialBody(reason: EgressDenyReason, authority: string, detail?: string): string {
@@ -272,6 +283,14 @@ function writeDenial(socket: net.Socket, status: number, body: string): void {
 export async function startEgressPolicyProxy(deps: EgressProxyDeps): Promise<EgressProxyHandle> {
   const authorize = deps.authorize ?? isEgressAuthorizedForSidecar
   const requestGrant = deps.requestGrant ?? requestUserEgressGrant
+  const attemptOf = deps.attemptOf ?? connectorAttemptOf
+  const leaseFor = deps.leaseFor ?? userEgressLease
+  // Tunnels a lease admitted. Revoking it closes those still not admitted by anything else (a site, the table, another lease).
+  const leased = new Map<string, Set<{ admitted: () => boolean; close: () => void }>>()
+  const stopLeases = (deps.onLeaseRevoked ?? onUserEgressLeaseRevoked)((leaseId) => {
+    for (const tunnel of [...(leased.get(leaseId) ?? [])]) if (!tunnel.admitted()) tunnel.close()
+    leased.delete(leaseId)
+  })
   const dial = deps.dial ?? dialEgressUpstream
   const resolveRoutes = deps.resolveEgressRoutes ?? resolveEgressRoutes
   const dialTimeoutMs = deps.dialTimeoutMs ?? 10_000
@@ -373,6 +392,8 @@ export async function startEgressPolicyProxy(deps: EgressProxyDeps): Promise<Egr
     const parsed = parseConnectAuthority(authority)
     if (!parsed) return deny(400, "bad-authority")
     const attribute = (outcome: "refused" | "granted" | "not-asked") => deps.attribute?.(req.headers["proxy-authorization"], { host: parsed.host, port: parsed.port, outcome })
+    const attempt = attemptOf(req.headers["proxy-authorization"])
+    const admitted = (host: string, port: number) => authorize(host, port) || leaseFor(host, port, attempt) !== undefined
     const capability = bound(req.headers["proxy-authorization"])
     const endpoint = capability && new URL(capability.binding.serverUrl)
     if (capability && endpoint?.protocol === "https:" && parsed.host === endpoint.hostname.replace(/^\[|\]$/g, "") && parsed.port === Number(endpoint.port || 443)) {
@@ -382,7 +403,7 @@ export async function startEgressPolicyProxy(deps: EgressProxyDeps): Promise<Egr
     // #1760 R5: a connector attempt's attribution mark is not a capability; its CONNECT takes the ordinary policy below.
     if (req.headers["proxy-authorization"] !== undefined && !deps.attributionHeader?.(req.headers["proxy-authorization"])) return deny(403, "unregistered", parsed)
     if (deps.mcpApp && !deps.mcpApp.admits(parsed.host, parsed.port)) return deny(403, "unregistered", parsed, "undeclared")
-    if (!authorize(parsed.host, parsed.port) && !admitUserEgressGrant(parsed.host, parsed.port)) {
+    if (!admitted(parsed.host, parsed.port) && !admitUserEgressGrant(parsed.host, parsed.port)) {
       attribute("refused")
       return deny(403, "unregistered", parsed)
     }
@@ -395,6 +416,7 @@ export async function startEgressPolicyProxy(deps: EgressProxyDeps): Promise<Egr
         if (settled || clientSocket.destroyed) return
         // Abort owns the timeout result; subsequent async completions cannot settle again.
         if (controller.signal.aborted && err !== controller.signal.reason) return
+        if (err.code === LEASE_REVOKED) return deny(403, "unregistered", parsed, "lease-revoked")
         if (err.code === "ENONPUBLIC" && basis) denyEgressPass(id, parsed, basis)
         deny(err.code === "ENONPUBLIC" ? 403 : dialFailureStatus(err), err.code === "ENONPUBLIC" ? "unregistered" : "dial-failed", parsed, err.code === "ENONPUBLIC" ? "non-public" : err.code ?? err.message)
       }
@@ -409,14 +431,14 @@ export async function startEgressPolicyProxy(deps: EgressProxyDeps): Promise<Egr
             // system proxy route or public-address pass applies, and localhost never goes through DNS.
             upstream = parsed.host === "localhost" ? await connectLoopback(parsed.port, controller.signal) : (await dial(parsed, [{ kind: "direct" }], { kind: "existing-authorization" }, controller.signal)).socket
           } else {
-            basis = authorize(parsed.host, parsed.port) ? undefined : await currentEgressPass(controller.signal)
+            basis = admitted(parsed.host, parsed.port) ? undefined : await currentEgressPass(controller.signal)
             if (stopped()) return
-            if (!basis && !authorize(parsed.host, parsed.port)) {
+            if (!basis && !admitted(parsed.host, parsed.port)) {
               // Human decision time is outside the existing dial budget. Reuse the same
               // card path both initially and when a route lookup invalidates allow-all.
               pause()
               let outcome: EgressGrantOutcome
-              try { outcome = await requestGrant(parsed.host, parsed.port, controller.signal) }
+              try { outcome = await requestGrant(parsed.host, parsed.port, controller.signal, attempt) }
               catch { if (!stopped()) { attribute("refused"); deny(403, "unregistered", parsed, "approval-unavailable") } return }
               if (stopped()) return
               if (outcome !== "granted") {
@@ -427,16 +449,16 @@ export async function startEgressPolicyProxy(deps: EgressProxyDeps): Promise<Egr
                 return
               }
               resume()
-              basis = authorize(parsed.host, parsed.port) ? undefined : await currentEgressPass(controller.signal)
+              basis = admitted(parsed.host, parsed.port) ? undefined : await currentEgressPass(controller.signal)
               if (stopped()) return
-              if (authorize(parsed.host, parsed.port)) { attribute("granted"); log({ event: "egress.grant", id, at: new Date().toISOString(), host: parsed.host, port: parsed.port, decision: "granted" }) }
+              if (admitted(parsed.host, parsed.port)) { attribute("granted"); log({ event: "egress.grant", id, at: new Date().toISOString(), host: parsed.host, port: parsed.port, decision: "granted" }) }
               else if (!basis) { deny(403, "unregistered", parsed, "approval-unavailable"); return }
             }
             const routes = await resolveRoutes(parsed, controller.signal)
             if (stopped()) return
-            basis = authorize(parsed.host, parsed.port) ? undefined : await currentEgressPass(controller.signal)
+            basis = admitted(parsed.host, parsed.port) ? undefined : await currentEgressPass(controller.signal)
             if (stopped()) return
-            if (!authorize(parsed.host, parsed.port) && !basis) continue
+            if (!admitted(parsed.host, parsed.port) && !basis) continue
             const address = server.address()
             const filtered = (await Promise.all(routes.map(async (route) => {
               if (route.kind === "direct" || !address || typeof address === "string" || route.port !== address.port) return route
@@ -448,15 +470,47 @@ export async function startEgressPolicyProxy(deps: EgressProxyDeps): Promise<Egr
             if (stopped()) return
             if (!filtered.length && routes.length) throw Object.assign(new Error("proxy loop"), { code: "EPROXYLOOP" })
             const passBasis = basis
-            upstream = (await dial(parsed, filtered, passBasis ? { kind: "allow-all", onPass: () => {
-              const record: EgressPass = { event: "egress.policy-pass", id, at: new Date().toISOString(), destination: parsed, basis: "allow-all", attribution: { kind: "unknown" }, ...passBasis }
-              log(record)
-              recordEgressPass(record)
-            } } : deps.mcpApp ? { kind: "public-only" } : { kind: "existing-authorization" }, controller.signal)).socket
+            // #1994: a lease can be revoked while the dial is in flight. The attempt sits under its lease before dialing, so
+            // revocation aborts it; admission is checked again once the socket exists, and a lost lease never reaches 200.
+            const dialLease = leaseFor(parsed.host, parsed.port, attempt)
+            let revoked = false
+            const dialing = { admitted: () => admitted(parsed.host, parsed.port), close: () => {
+              revoked = true
+              controller.abort(Object.assign(new Error("lease revoked"), { code: LEASE_REVOKED }))
+            } }
+            const dialingUnder = dialLease === undefined ? undefined : leased.get(dialLease) ?? new Set()
+            if (dialLease !== undefined && dialingUnder) { dialingUnder.add(dialing); leased.set(dialLease, dialingUnder) }
+            try {
+              upstream = (await dial(parsed, filtered, passBasis ? { kind: "allow-all", onPass: () => {
+                const record: EgressPass = { event: "egress.policy-pass", id, at: new Date().toISOString(), destination: parsed, basis: "allow-all", attribution: { kind: "unknown" }, ...passBasis }
+                log(record)
+                recordEgressPass(record)
+              } } : deps.mcpApp ? { kind: "public-only" } : { kind: "existing-authorization" }, controller.signal)).socket
+            } finally {
+              if (dialLease !== undefined && dialingUnder) {
+                dialingUnder.delete(dialing)
+                if (!dialingUnder.size && leased.get(dialLease) === dialingUnder) leased.delete(dialLease)
+              }
+            }
+            if (revoked || (dialLease !== undefined && !passBasis && !admitted(parsed.host, parsed.port))) {
+              upstream.destroy()
+              deny(403, "unregistered", parsed, "lease-revoked")
+              return
+            }
           }
           if (stopped()) { upstream.destroy(); return }
           track(upstream)
           if (capability) { bindStream(capability, upstream); bindStream(capability, clientSocket) }
+          else {
+            const leaseId = leaseFor(parsed.host, parsed.port, attempt)
+            if (leaseId !== undefined) {
+              const tunnels = leased.get(leaseId) ?? new Set()
+              const tunnel = { admitted: () => admitted(parsed.host, parsed.port), close: () => { clientSocket.destroy(); upstream.destroy() } }
+              tunnels.add(tunnel)
+              leased.set(leaseId, tunnels)
+              clientSocket.once("close", () => { tunnels.delete(tunnel); if (!tunnels.size && leased.get(leaseId) === tunnels) leased.delete(leaseId) })
+            }
+          }
           settled = true
           clearTimeout(timer)
           const remote = upstream.remoteAddress
@@ -561,6 +615,8 @@ export async function startEgressPolicyProxy(deps: EgressProxyDeps): Promise<Egr
       new Promise<void>((resolve) => {
         for (const capability of bindings.values()) for (const stream of capability.streams) stream.destroy()
         bindings.clear()
+        stopLeases()
+        leased.clear()
         for (const s of live) s.destroy()
         live.clear()
         server.close(() => resolve())

@@ -309,6 +309,7 @@ status.
 | `⚠️ 缺 id` | [design/2026-11-09-1668-l6-ui-stays-alpha.md](design/2026-11-09-1668-l6-ui-stays-alpha.md) | ⚠️ 缺 summary | proposed |
 | `⚠️ 缺 id` | [design/2026-11-18-ui-refresh/audit.md](design/2026-11-18-ui-refresh/audit.md) | ⚠️ 缺 summary | draft |
 | `UI-2026-12-04-ux-v2-samples-self-check` | [design/2026-12-04-ux-v2-samples/self-check.md](design/2026-12-04-ux-v2-samples/self-check.md) | 42 单元组件画廊与核心界面样张的渲染自检、能力保留矩阵、红线审计,以及跨模型审计后的增量修正。 | approved |
+| `UI-2026-12-07-1994-ux-convergence-self-check` | [design/2026-12-07-1994-ux-convergence/self-check.md](design/2026-12-07-1994-ux-convergence/self-check.md) | 排队消息单一菜单、扩展安装与授权流程、统一三键审批与「工具与网络」设置、外壳滚动与纯净预览四组样张的渲染自检、组件映射、能力保留与待 owner 判断项。 | approved |
 | `⚠️ 缺 id` | [design/PAGE-MAP.md](design/PAGE-MAP.md) | ⚠️ 缺 summary | active |
 | `⚠️ 缺 id` | [design/codepuppy-runtime-authority.md](design/codepuppy-runtime-authority.md) | ⚠️ 缺 summary | draft |
 | `⚠️ 缺 id` | [design/consume-alpha-contracts-v1.plan.md](design/consume-alpha-contracts-v1.plan.md) | ⚠️ 缺 summary | ? |
@@ -369,7 +370,7 @@ status.
 | `RUNBOOK-alpha-code-naming-migration` | [runbooks/naming-migration.md](runbooks/naming-migration.md) | 升级到新名字:首次启动的数据迁移与回退 | superseded |
 | `RUNBOOK-alpha-code-settings-storage-recovery` | [runbooks/settings-storage-recovery.md](runbooks/settings-storage-recovery.md) | Settings storage recovery | active |
 | `RUNBOOK-alpha-code-uninstall` | [runbooks/uninstall.md](runbooks/uninstall.md) | 卸载 Code Puppy 与数据残留清单(C16) | active |
-| `RUNBOOK-upstream-update` | [runbooks/upstream-update.md](runbooks/upstream-update.md) | 上游更新前后按登记册与升级判据保留 Code Puppy 权威,含项目配置闸门的逐文件复核清单 | active |
+| `RUNBOOK-upstream-update` | [runbooks/upstream-update.md](runbooks/upstream-update.md) | 上游更新按权威登记与闭集能力准入保持 Code Puppy 唯一权威，包含内置技能、插件、工具命名空间的收纳蒸馏与项目配置复核 SOP | active |
 
 ### specs
 
@@ -404,6 +405,8 @@ status.
 | `SPEC-data-sovereignty-migration-i45` | [specs/data-sovereignty-migration-i45/spec.md](specs/data-sovereignty-migration-i45/spec.md) | Code Puppy 使用独立桌面、会话与配置根，一次复制保留既有对话和来源；与独立 OpenCode 共存，降级不覆盖两边数据。 | approved |
 | `PLAN-desktop-cloud-standardization` | [specs/desktop-cloud-standardization/plan.md](specs/desktop-cloud-standardization/plan.md) | alpha-code 的桌面端云能力标准化实施切片。#1895 合入两份契约锁文件、分级解码与生成类型，建立主进程八域网关底座，并退役随包办公技能与 codepuppy_register 工具；#1896 把平台模型目录从 ModelCatalogV3 单路径硬切到 V4，真实窗口与输出上限进引擎，插件不再越过剩余窗口余量；#1897 把桌面云能力从云 MCP 切到 10 个原生 cloud_* 插件工具与主进程 HTTP，退役云连接器并加上四层感知对齐门；#1898 落三面代理、四市场中继、签名目录推进与模型目录热更新；跨仓规格与设计只给链接。 | active |
 | `SPEC-desktop-navigation` | [specs/desktop-navigation/spec.md](specs/desktop-navigation/spec.md) | 新对话、项目切换和搜索入口真正可用，保留历史条款、有效裁决和交付证据边界。 | approved |
+| `DESIGN-desktop-sole-authority-and-ux` | [specs/desktop-sole-authority-and-ux/design.md](specs/desktop-sole-authority-and-ux/design.md) | 将扩展操作与就绪投影分离，冻结唯一配置与能力蒸馏、快照索引、脱敏隔离、权限租约、收件箱及无标题预览的跨层契约。 | approved |
+| `SPEC-desktop-sole-authority-and-ux` | [specs/desktop-sole-authority-and-ux/spec.md](specs/desktop-sole-authority-and-ux/spec.md) | 用户与助手只通过 Code Puppy 管理连接器、技能、助手、规则与权限（对底层 opencode 完全无感），按统一标准流程完成扩展安装与授权、三键权限审批、单下拉排队操作及全栏滚动阅读，不再遭遇整场会话输出隐藏或快照重复解析卡顿。 | approved |
 | `DESIGN-desktop-ux-standardization` | [specs/desktop-ux-standardization/design.md](specs/desktop-ux-standardization/design.md) | 冻结分层、组件门禁、原生视图协调、富块格式与 U-06 前后端领域接口契约，供 Slice 1～4 按 plan.md 分层实施。 | frozen |
 | `PLAN-desktop-ux-standardization` | [specs/desktop-ux-standardization/plan.md](specs/desktop-ux-standardization/plan.md) | 四个交付切片:Slice 1 设计系统与机械门,Slice 2 运行时切换与旧包退役,Slice 3 三条并行界面车道,Slice 4 发版 v0.3.2 | active |
 | `SPEC-desktop-ux-standardization` | [specs/desktop-ux-standardization/spec.md](specs/desktop-ux-standardization/spec.md) | 用户通过联动导航、自动保存设置、单一预览与丰富回答完成桌面任务，并保留已有能力。 | approved |

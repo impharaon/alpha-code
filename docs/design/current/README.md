@@ -28,6 +28,8 @@ Notable entries:
   方向不一致处以 V2 为准,由实现该界面的车道把对应 `design.html` 更新到 V2。对照表见
   [`../PAGE-MAP.md`](../PAGE-MAP.md) 的「Current visual authority — UX V2」。
 
+- **2026-12-07 `#1994` 交互收敛增量(owner 2026-12-07 批准)**:排队消息单一 `⋯` 菜单、定制中心四阶段安装授权与显式外部导入、统一三键审批(`拒绝 | 允许一次 | 始终允许`)与「设置 · 工具与网络」合并页、以及外壳滚动与无顶栏全幅预览四处界面以 [`../2026-12-07-1994-ux-convergence/`](../2026-12-07-1994-ux-convergence/self-check.md) 为最新视觉权威(详见 [`../PAGE-MAP.md`](../PAGE-MAP.md) 的「2026-12-07 UX convergence increment」)。
+
 - **Which surface is which, and its codepuppy-vs-opencode status:** see
   [`../PAGE-MAP.md`](../PAGE-MAP.md).
 - **The two-layer model and workflow:** see [`../README.md`](../README.md).

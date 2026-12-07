@@ -4,7 +4,7 @@ kind: design
 status: active
 owners:
   - alpha-code product and design maintainers
-last_reviewed: 2026-12-04
+last_reviewed: 2026-12-07
 review_after: 2027-01-16
 ---
 
@@ -58,6 +58,23 @@ implemented in `ui-mac/src/renderer/design-system/` (see
 
 Slice sequencing is in [`../specs/desktop-ux-standardization/plan.md`](../specs/desktop-ux-standardization/plan.md);
 delivery state stays in GitHub Issues.
+
+### 2026-12-07 UX convergence increment — `#1994` (owner approved)
+
+The [2026-12-07 `#1994` UX convergence frames](2026-12-07-1994-ux-convergence/self-check.md)
+were approved on 2026-12-07 alongside
+[`SPEC-desktop-sole-authority-and-ux` v1](../specs/desktop-sole-authority-and-ux/spec.md)
+and [`DESIGN-desktop-sole-authority-and-ux`](../specs/desktop-sole-authority-and-ux/design.md).
+On the four surfaces below, these frames supersede V2's hover-only queue bar,
+bystander extension spinners, prose permission cards (`拒绝 | 允许一次 | 始终允许`),
+and three-row preview header:
+
+| Surface | Approved 2026-12-07 frame | Scope |
+| --- | --- | --- |
+| Composer · queued inputs / 生成中排队条 | [`frames.html#queue-single-dropdown`](2026-12-07-1994-ux-convergence/frames.html#queue-single-dropdown) | Single `⋯` menu (`立即发送 / 退回编辑 / 移除`), zero instructional header |
+| Extension Hub / 定制中心安装、授权与显式导入 | [`frames.html#hub-install-and-auth-flow`](2026-12-07-1994-ux-convergence/frames.html#hub-install-and-auth-flow) | Target-only install spinner, in-place API Key / OAuth modals & client reset, split account × tool connection rows, explicit external import sheet |
+| Permissions & Settings · 工具与网络 | [`frames.html#unified-permissions-and-settings`](2026-12-07-1994-ux-convergence/frames.html#unified-permissions-and-settings) | Unified 440px `ApprovalDockCard` (`拒绝 / 允许一次 / 始终允许`), dual-scope settings & egress revocation |
+| Shell scroll & Right rail · 纯净全幅文档预览 | [`frames.html#shell-scroll-and-clean-preview`](2026-12-07-1994-ux-convergence/frames.html#shell-scroll-and-clean-preview) | Bounded sidebar/settings scrollbars, 32px file tree, continuous rail divider, zero-header full-bleed 6-format preview (`⋯` tab menu) |
 
 ## Status legend
 

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import type { HubRequestRecord, HubView, HubViewRow } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
 import type { HubBridge } from "./hub-bridge"
-import { createHubTools, HUB_NOT_INSTALLED, HUB_UNAVAILABLE, hubInstallAsk, resolveHubInstallAsk } from "./hub-tools"
+import { createHubTools, HUB_NOT_INSTALLED, HUB_UNAVAILABLE, resolveHubInstallAsk } from "./hub-tools"
 import { createUnattendedState } from "./policy/unattended"
 const row = (patch: Partial<HubViewRow>): HubViewRow => ({
   id: "mcp:github",
@@ -25,7 +25,6 @@ function bridgeWith(script: { views: HubView[]; record?: HubRequestRecord | null
     unattended: createUnattendedState(),
     search: async () => ({ ok: true, result: { searchId: "search_main", query: "", sources: [], candidates: [] } }),
     install: async () => ({ ok: true, accepted: true }),
-    installSubject: () => undefined,
     resolveInstallSubject: async () => undefined,
     // main 的投影替身:当前视图里已安装的行,各一条「已启用」。
     status: async () => ({
@@ -380,7 +379,6 @@ test("R14 B11 chat search bounds each source while retaining full main results a
 // #1994 AC-01 / R-4:没搜过的 package:* 不再报「unknown entry」;主题由 main 核实,核实不了只是不写名(卡片显示「来源待核实」)。
 test("#1994 an unsearched catalog id asks once without throwing; main names it when it can", async () => {
   const call = { tool: "codepuppy_hub_install", input: { id: "package:github" } }
-  expect(hubInstallAsk(call, true, () => undefined)).toEqual({})
   expect(await resolveHubInstallAsk(call, true, async (id) => (id === "package:github" ? { subject: { name: "GitHub", source: "catalog" }, referenceDigest: "sha256:" + "1".repeat(64) } : undefined))).toEqual({ subject: { name: "GitHub", source: "catalog" } })
   expect(await resolveHubInstallAsk(call, true, async () => undefined)).toEqual({})
   expect(await resolveHubInstallAsk({ tool: "other", input: {} }, true, async () => undefined)).toBeUndefined()

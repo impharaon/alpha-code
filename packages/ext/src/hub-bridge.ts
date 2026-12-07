@@ -121,8 +121,6 @@ export type HubBridge = {
   install(input: Omit<HubInstallRequest, "type" | "id">): Promise<{ ok: true; accepted: true } | BridgeFailure>
   request(requestId: string): Promise<{ ok: true; record: HubRequestRecord | null } | BridgeFailure>
   packageAuthorization(packageId: string): Promise<PackageAuthorizationResultV1 | BridgeFailure>
-  /** 本进程里 main 搜索答过的候选(目录条目与 main 铸的编号)的名称与来源;没答过 ⇒ undefined。 */
-  installSubject(id: string): HubInstallSubject | undefined
   /**
    * #1994 AC-01:向 main 要这个 ID 的核实主题(目录、已发候选或官方市场坐标),不依赖本进程先搜过。
    * 取不到(无 parentPort / 超时 / main 答不认识)⇒ undefined,调用方显示「来源待核实」。
@@ -156,8 +154,6 @@ export type HubBridge = {
 }
 
 const DEFAULT_TIMEOUT_MS = 20_000
-/** 记住的候选条数上界(内存健壮性,不是用户限制):超出时忘掉最早的;忘掉的编号再装时请模型重新搜索。 */
-const REMEMBERED_SUBJECTS = 2048
 
 export function createHubBridge(
   port: HubPort | undefined,
@@ -193,17 +189,6 @@ export function createHubBridge(
   /** §4.6 的 sync 应答不带 type,只按这些 id 结算。 */
   const untyped = new Set<number>()
   const unattended = createUnattendedState()
-  const subjects = new Map<string, HubInstallSubject>()
-  const remember = (result: SourceSearchResultV1) => {
-    for (const candidate of result.candidates) {
-      subjects.delete(candidate.id)
-      subjects.set(candidate.id, { name: candidate.displayName, source: candidate.source })
-    }
-    for (const id of subjects.keys()) {
-      if (subjects.size <= REMEMBERED_SUBJECTS) break
-      subjects.delete(id)
-    }
-  }
 
   port?.on("message", (event) => {
     const message = event?.data
@@ -464,7 +449,7 @@ export function createHubBridge(
             : { ok: false as const, reason: "error" as const, detail: "the app could not compute the view" }
         },
       ),
-    search: (input) => ask((id) => buildSourcesSearchRequest({ id, ...input }), (message) => { const reply = parseSourcesSearchReply(message); if (!reply) return; if (!("result" in reply)) return { ok: false as const, reason: "error" as const, detail: reply.error }; remember(reply.result); return { ok: true as const, result: reply.result } }, options.timeoutMs ?? PLUGIN_SOURCE_SEARCH_REPLY_TIMEOUT_MS),
+    search: (input) => ask((id) => buildSourcesSearchRequest({ id, ...input }), (message) => { const reply = parseSourcesSearchReply(message); if (!reply) return; if (!("result" in reply)) return { ok: false as const, reason: "error" as const, detail: reply.error }; return { ok: true as const, result: reply.result } }, options.timeoutMs ?? PLUGIN_SOURCE_SEARCH_REPLY_TIMEOUT_MS),
     install: (input) => ask((id) => buildHubInstallRequest({ id, ...input }), (message) => { const reply = parseHubInstallReply(message); if (!reply) return; return "accepted" in reply ? { ok: true as const, accepted: true as const } : { ok: false as const, reason: "error" as const, detail: reply.error } }),
     request: (requestId) =>
       ask(
@@ -478,7 +463,6 @@ export function createHubBridge(
         },
       ),
     packageAuthorization: (packageId) => ask((id) => buildPackageAuthorizationQuery(id, packageId), (message) => parsePackageAuthorizationReply(message)?.result),
-    installSubject: (id) => subjects.get(id),
     resolveInstallSubject: async (id) => {
       if (!port) return
       const reply = await ask((requestId) => buildHubInstallSubjectRequest(requestId, id), (message) => parseHubInstallSubjectReply(message))

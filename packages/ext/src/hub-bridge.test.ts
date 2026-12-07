@@ -176,30 +176,20 @@ test("A3 bridge pairs source search and direct install replies; malformed candid
 })
 
 
-test("I-10 the bridge remembers the name and real source main gave each searched candidate, for the install approval card", async () => {
-  const { buildSourcesSearchReply } = await import("../../ui-mac/src/main/codepuppy-sidecar-messages")
+test("#1994 R-4 the install approval card's subject is the one main verifies over the port; anything else names nothing", async () => {
+  const { buildHubInstallSubjectReply } = await import("../../ui-mac/src/main/codepuppy-sidecar-messages")
   const wire = fakePort()
   const bridge = createHubBridge(wire.port, { log: () => {} })
-  expect(bridge.installSubject("cand_ctx7")).toBeUndefined()
-  const candidate = (id: string, source: "catalog" | "claude-marketplace", displayName: string) => ({ id, source, name: displayName.toLowerCase(), displayName, description: "", kind: "plugin" as const, upstream: {} })
-  const result = { searchId: "search_a", query: "docs", sources: [], candidates: [candidate("cand_ctx7", "claude-marketplace", "Context7"), candidate("package:github", "catalog", "GitHub")] }
-  const search = bridge.search({ directory: "/work/a", query: "docs" })
-  wire.deliver(buildSourcesSearchReply(1, { result }))
-  await search
-  expect(bridge.installSubject("cand_ctx7")).toEqual({ name: "Context7", source: "claude-marketplace" })
-  expect(bridge.installSubject("package:github")).toEqual({ name: "GitHub", source: "catalog" })
-  // 拒收的应答不留下任何候选
-  const bad = bridge.search({ directory: "/work/a", query: "browser" })
-  wire.deliver(buildSourcesSearchReply(2, { result: { ...result, candidates: [{ ...candidate("cand_bad", "claude-marketplace", "Bad"), upstream: { token: "x" } } as never] } }))
-  await bad
-  expect(bridge.installSubject("cand_bad")).toBeUndefined()
-  // 一次很长的会话:记住的条数有上界,最早的先忘;刚搜到的总在
-  const many = Array.from({ length: 2100 }, (_, index) => candidate(`cand_${index}`, "claude-marketplace", `P${index}`))
-  const big = bridge.search({ directory: "/work/a", query: "many" })
-  wire.deliver(buildSourcesSearchReply(3, { result: { ...result, candidates: many } }))
-  await big
-  expect(bridge.installSubject("cand_ctx7")).toBeUndefined()
-  expect(bridge.installSubject("cand_2099")).toEqual({ name: "P2099", source: "claude-marketplace" })
+  const digest = "sha256:" + "b".repeat(64)
+  const known = bridge.resolveInstallSubject("package:github")
+  expect(parseCodePuppySidecarInbound(wire.sent[0])).toEqual({ type: "codepuppy.hub.install-subject.request", id: 1, ref: "package:github" })
+  wire.deliver(buildHubInstallSubjectReply(1, { ok: true, subject: { name: "GitHub", source: "catalog" }, referenceDigest: digest }))
+  expect(await known).toEqual({ subject: { name: "GitHub", source: "catalog" }, referenceDigest: digest })
+  const unknown = bridge.resolveInstallSubject("cand_never_searched")
+  wire.deliver(buildHubInstallSubjectReply(2, { ok: false, code: "unknown_entry" }))
+  expect(await unknown).toBeUndefined()
+  // 没有 parentPort 的宿主不问,也不写名
+  expect(await createHubBridge(undefined).resolveInstallSubject("package:github")).toBeUndefined()
 })
 
 test("R12 B5 source search has its own reply budget while ordinary reads keep 20 seconds",async()=>{

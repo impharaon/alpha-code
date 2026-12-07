@@ -49,7 +49,7 @@ import { TOOL_POLICY_RPC_DEFINITION, toolPolicyHandlers } from "./rpc"
 import type { ToolDisplaySnapshotV1 } from "../../../schema/src/tool-identity"
 import { isCodePuppyPolicyRequest } from "../../../schema/src/codepuppy-tool-policy"
 import type { HubBridge, HubInstallSubject } from "../hub-bridge"
-import { denyHubMutationForAutomation, hubInstallAsk } from "../hub-tools"
+import { denyHubMutationForAutomation, resolveHubInstallAsk } from "../hub-tools"
 import { createExternalDirectoryRead } from "../external-directory-rule"
 import { createSecretMask } from "../secret-mask"
 import { createSessionStagedAttachments } from "../attachment-reader-hooks"
@@ -111,7 +111,7 @@ export function policyWorkspace(location: Plugin.Context["location"]): string {
  * `toolPolicy`: who writes the tool policy document (SPEC-engine-config-fence BR-03, DESIGN §4.5). The extension passes the hub bridge's
  * writer — main, over the parent port — whenever the process has one; absent (CLI, test hosts) the store writes directly.
  */
-export async function registerPolicy(context: Plugin.Context, unattended: UnattendedState, installSubject: HubBridge["installSubject"], toolPolicy?: ToolPolicyWriter, network?: HubBridge["network"], readWriteScope?: HubBridge["readWriteScope"], cloudHost?: () => string | undefined): Promise<PolicyRegistration> {
+export async function registerPolicy(context: Plugin.Context, unattended: UnattendedState, resolveInstallSubject: HubBridge["resolveInstallSubject"], toolPolicy?: ToolPolicyWriter, network?: HubBridge["network"], readWriteScope?: HubBridge["readWriteScope"], cloudHost?: () => string | undefined): Promise<PolicyRegistration> {
   const env = process.env
   const externalRead = createExternalDirectoryRead()
   const home = os.homedir()
@@ -616,11 +616,13 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
           await catalog.refresh()
           const decision = await decide(deps, event)
           const facts = decision.facts
-          const install = facts.identity.source === "plugin" ? hubInstallAsk(event, facts.authority.kind === "codepuppy-bundled", installSubject) : undefined
+          // #1994 (AC-03 refusal half): the snapshot exists before the install subject and the ask, so a declined call — or one
+          // refused before any ask (an unnamed draft) — still shows its tool and source.
+          displays.set(event.id, displaySnapshot(decision.facts))
+          // R-4: main verifies what an install names; an ID it cannot verify asks without a subject instead of refusing.
+          const install = facts.identity.source === "plugin" ? await resolveHubInstallAsk(event, facts.authority.kind === "codepuppy-bundled", resolveInstallSubject) : undefined
           const preparedHook = packageHook(event, facts)
           calls.set(toolCallKey(event), event)
-          // #1994 (AC-03 refusal half): the snapshot exists before the ask, so a declined call still shows its tool and source.
-          displays.set(event.id, displaySnapshot(decision.facts))
           // BR-10: the verified install tool asks from its own call (`askInstall`), once it has recorded what it installs.
           if (install?.subject) installAsks.set(toolCallKey(event), { decision, call: { tool: event.tool, sessionID: event.sessionID, agent: event.agent, messageID: event.messageID, id: event.id, input: event.input }, install })
           else await confirm(deps, decision, event, install)

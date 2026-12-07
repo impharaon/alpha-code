@@ -19,7 +19,7 @@ export const HUB_DIAGNOSTICS_ACTION = "codepuppy_diagnostics"
  * BR-01 / BR-10(SPEC-plugin-helper-and-hub v5):助手的只读工具 —— 查找发目录 / 市场 / 注册表查询,状态读 main 的定制中心视图。
  * 两者都不做受模型控制的写入(查询词与参数只在内存里排序、筛选,结果编号由 main 随机铸)、不安装、不返回任何凭据;唯一的落盘
  * 是 main 刷新它自己验过签名的目录缓存(refreshRemoteCatalog,与定制中心页面同一次刷新,不吃模型输入)。交互档位里它们不问
- * (档位规则见 codepuppy-config-injection.ts 的请求审批档与只读档);唯一的一张卡是安装(hubInstallAsk)。
+ * (档位规则见 codepuppy-config-injection.ts 的请求审批档与只读档);唯一的一张卡是安装(resolveHubInstallAsk)。
  */
 export const HUB_READ_ACTIONS = [HUB_SEARCH_ACTION, HUB_STATUS_ACTION, HUB_DIAGNOSTICS_ACTION] as const
 /** #1897(AC-09):登录态查询工具,同样只读、免费、不返回凭据。 */
@@ -45,10 +45,14 @@ export function denyHubMutationForAutomation(agent: string, action: string) {
 }
 /**
  * BR-10(DESIGN-plugin-helper-and-hub v7 §4.6「安装前确认一次」):助手发起的安装在每个交互档位都问一次,经执行闸的普通审批卡。
- * 别的工具 ⇒ undefined(照常判定)。安装工具 ⇒ 钉成每次询问;核验过的随包工具还带上卡上要写的名称与真实来源 —— 本进程没从
- * main 的搜索里拿到过的编号无从写名,拒绝并请模型先搜索(搜过之后就认得)。
+ * 别的工具 ⇒ undefined(照常判定)。安装工具 ⇒ 钉成每次询问;核验过的随包工具还带上卡上要写的名称与真实来源 —— #1994 R-4:
+ * 由 main 核实(目录、已发候选或官方市场坐标),不依赖本进程先搜过;核实不了 ⇒ 不写主题(卡片显示「来源待核实」),不拒绝。
  */
-export function hubInstallAsk(call: { tool: string; input: unknown }, verified: boolean, known: HubBridge["installSubject"]): { subject?: HubInstallSubject } | undefined {
+export async function resolveHubInstallAsk(
+  call: { tool: string; input: unknown },
+  verified: boolean,
+  resolve: HubBridge["resolveInstallSubject"],
+): Promise<{ subject?: HubInstallSubject } | undefined> {
   if (call.tool !== HUB_INSTALL_ACTION && call.tool !== HUB_CREATE_ACTION) return
   if (!verified) return {}
   const input = call.input as { id?: unknown; name?: unknown } | undefined
@@ -56,22 +60,6 @@ export function hubInstallAsk(call: { tool: string; input: unknown }, verified: 
     if (typeof input?.name === "string" && input.name.trim()) return { subject: { name: input.name, source: "created" } }
     throw Error("not installed: invalid-draft; the plugin needs a name")
   }
-  // #1994 R-4:本进程没搜过的 ID 不再拒绝 —— 卡片显示「来源待核实」;要名字就用 resolveHubInstallAsk 问 main。
-  const subject = typeof input?.id === "string" ? known(input.id) : undefined
-  return subject ? { subject } : {}
-}
-
-/**
- * #1994 R-4:{@link hubInstallAsk} 的异步版,主题由 main 核实(目录、已发候选或官方市场坐标),不依赖搜索缓存。
- * 交给 Lane C 在 `policy/index.ts` 的 execute.before 里替换同步调用;两段合并后同步版与 `installSubject` 一并删除。
- */
-export async function resolveHubInstallAsk(
-  call: { tool: string; input: unknown },
-  verified: boolean,
-  resolve: HubBridge["resolveInstallSubject"],
-): Promise<{ subject?: HubInstallSubject } | undefined> {
-  if (call.tool !== HUB_INSTALL_ACTION || !verified) return hubInstallAsk(call, verified, () => undefined)
-  const input = call.input as { id?: unknown } | undefined
   const resolved = typeof input?.id === "string" ? await resolve(input.id).catch(() => undefined) : undefined
   return resolved ? { subject: resolved.subject } : {}
 }

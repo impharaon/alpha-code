@@ -1,6 +1,6 @@
-import { KERNEL_REVISION, pluginRelativePath, pluginTreeDigest, validatePluginStructure } from "./plugin-package"
+import { KERNEL_REVISION, TARGET_PLATFORMS, pluginExecutableName, pluginRelativePath, pluginTreeDigest, validatePluginStructure } from "./plugin-package"
 import type { EntryV2, PluginPackageV2, TreeNode } from "./plugin-package"
-import { privilegedEntryBindings } from "./package-path-bindings"
+import { executableTextParts, privilegedEntryBindings } from "./package-path-bindings"
 
 export type KernelErrorCode =
   | "schema" | "unknown-field" | "bad-id" | "bad-name" | "duplicate-entry" | "path-escape"
@@ -18,7 +18,7 @@ function decode(input: unknown): PackageDecodeResult {
   if (record(input.requires) && revision(input.requires.kernelRevision) && input.requires.kernelRevision > KERNEL_REVISION)
     return failure("kernel-too-old", "/requires/kernelRevision", "Package requires a newer kernel")
   const errors: KernelError[] = []
-  checkKeys(input, ["schema", "id", "provider", "name", "version", "description", "presentation", "source", "entries", "secrets", "options", "defaults", "diagnostics", "ownership", "requires", "risk", "materialization", "tree", "treeDigest", "link"], "", errors)
+  checkKeys(input, ["schema", "id", "provider", "name", "version", "description", "presentation", "source", "entries", "secrets", "options", "defaults", "diagnostics", "ownership", "requires", "risk", "materialization", "tree", "treeDigest", "platformTrees", "link"], "", errors)
   if (input.schema !== "codepuppy.plugin-package.v2") errors.push(error("schema", "/schema", "Expected codepuppy.plugin-package.v2"))
   if (!packageId(input.id)) errors.push(error("bad-id", "/id", "Invalid package ID"))
   if (!["claude-code", "codex", "opencode", "mcp-registry", "skill", "bundled"].includes(String(input.provider))) errors.push(error("schema", "/provider", "Invalid provider"))
@@ -79,6 +79,7 @@ function decode(input: unknown): PackageDecodeResult {
       if (node.kind === "symlink" && typeof node.path === "string" && typeof node.target === "string" && symlinkEscapes(node.path, node.target, symlinks)) errors.push(error("path-escape", "/tree/" + index + "/target", "Symlink escapes the package"))
     })
     if (validatePluginStructure(input.tree, "tree").valid && input.treeDigest !== pluginTreeDigest(input.tree as TreeNode[])) errors.push(error("schema", "/treeDigest", "Tree digest does not match"))
+    if (input.platformTrees !== undefined) checkPlatformTrees(input, errors)
   } else if (input.materialization === "link") {
     if (input.tree !== undefined || input.treeDigest !== undefined) errors.push(error("schema", "/tree", "Link packages cannot carry a copy tree"))
     checkStructure(input.link, "link", "/link", errors)
@@ -86,6 +87,8 @@ function decode(input: unknown): PackageDecodeResult {
       if (record(node) && typeof node.path === "string") content.set(node.path, String(node.kind))
     })
   } else errors.push(error("schema", "/materialization", "Expected copy or link"))
+  if (input.materialization !== "copy" && input.platformTrees !== undefined) errors.push(error("schema", "/platformTrees", "Only copy packages carry platform trees"))
+  const executables: { name: string; path: string; placed: boolean }[] = []
   if (!Array.isArray(input.entries)) errors.push(error("schema", "/entries", "Expected entries"))
   if (Array.isArray(input.entries)) {
     if (input.entries.length > 256) errors.push(error("too-many-entries", "/entries", "At most 256 entries"))
@@ -103,6 +106,7 @@ function decode(input: unknown): PackageDecodeResult {
             input.provider === "bundled" && record(input.source) && input.source.kind === "bundled")) continue
           errors.push(error("schema", path + part.path, "Privileged host runtime binding requires a first-party package"))
         }
+        executables.push(...executableTextParts(entry as EntryV2).map(part => ({ ...part, path: path + part.path })))
       }
       if (entry.kind === "mcp" && entry.officialRecipe !== undefined && Array.isArray(input.secrets)) {
         const secrets = input.secrets.filter(need => record(need) && (need.componentId === entry.id || need.componentId === "$package"))
@@ -122,6 +126,7 @@ function decode(input: unknown): PackageDecodeResult {
       }
     })
   }
+  checkNativeEntry(input, executables, errors)
   if (input.options !== undefined) {
     if (!record(input.options)) errors.push(error("schema", "/options", "Expected options"))
     if (record(input.options)) Object.entries(input.options).forEach(([key, value]) => checkStructure(value, "option", "/options/" + pointer(key), errors))
@@ -164,6 +169,54 @@ function checkStructure(value: unknown, kind: Parameters<typeof validatePluginSt
   const result = validatePluginStructure(value, kind)
   if (!result.valid) errors.push(error(result.unknownField === undefined ? "schema" : "unknown-field", path + (result.unknownField ?? ""), "Invalid " + kind))
   return result.valid
+}
+/** KR 5: each platform overlay adds files to the common tree, and names its native executables. */
+function checkPlatformTrees(input: Record<string, unknown>, errors: KernelError[]) {
+  const value = input.platformTrees
+  if (!record(value) || !Object.keys(value).length) { errors.push(error("schema", "/platformTrees", "Expected platform trees")); return }
+  const common = validatePluginStructure(input.tree, "tree").valid ? input.tree as TreeNode[] : undefined
+  const nameSets: string[] = []
+  for (const [platform, item] of Object.entries(value)) {
+    const path = "/platformTrees/" + pointer(platform)
+    if (!(TARGET_PLATFORMS as readonly string[]).includes(platform)) { errors.push(error("unknown-field", path, "Unknown target platform")); continue }
+    if (!record(item)) { errors.push(error("schema", path, "Expected a platform tree")); continue }
+    checkKeys(item, ["tree", "treeDigest", "executables"], path, errors)
+    const tree = checkStructure(item.tree, "tree", path + "/tree", errors) ? item.tree as TreeNode[] : undefined
+    if (tree?.some(node => node.kind === "symlink")) errors.push(error("schema", path + "/tree", "Platform trees cannot contain symlinks"))
+    if (tree && item.treeDigest !== pluginTreeDigest(tree)) errors.push(error("schema", path + "/treeDigest", "Tree digest does not match"))
+    if (tree && common && !validatePluginStructure([...common, ...tree], "tree").valid) errors.push(error("schema", path + "/tree", "Platform tree conflicts with the common tree"))
+    if (!record(item.executables)) { errors.push(error("schema", path + "/executables", "Expected executables")); continue }
+    const declared = Object.entries(item.executables)
+    if (!declared.length) errors.push(error("missing-file", path + "/executables", "Expected at least one executable"))
+    nameSets.push(declared.map(([name]) => name).sort().join("\0"))
+    const windows = platform.startsWith("win32-")
+    for (const [name, file] of declared) {
+      const at = path + "/executables/" + pointer(name)
+      const node = tree?.find(node => node.path === file)
+      if (!pluginExecutableName(name) || node?.kind !== "file") { errors.push(error("missing-file", at, "Executable must name a file of this platform tree")); continue }
+      if (!(node.mode & 0o111)) errors.push(error("schema", at, "Executable file must carry an execute bit"))
+      if (/\.exe$/i.test(node.path) !== windows) errors.push(error("schema", at, windows ? "Windows executables end in .exe" : "macOS executables do not end in .exe"))
+    }
+  }
+  if (new Set(nameSets).size > 1) errors.push(error("schema", "/platformTrees", "Every platform declares the same executables"))
+}
+/** A native executable is first-party only, needs KR 5, and runs only as a whole stdio MCP command item. */
+function checkNativeEntry(input: Record<string, unknown>, executables: { name: string; path: string; placed: boolean }[], errors: KernelError[]) {
+  const platformTrees = input.platformTrees
+  if (platformTrees === undefined && !executables.length) return
+  if (platformTrees !== undefined && record(input.requires) && input.requires.platforms !== undefined)
+    errors.push(error("schema", "/requires/platforms", "Platform packages take their platforms from platformTrees"))
+  if (!record(input.requires) || !revision(input.requires.kernelRevision) || input.requires.kernelRevision < 5)
+    errors.push(error("schema", "/requires/kernelRevision", "Native executables require kernel revision 5"))
+  const firstParty = record(input.ownership) && input.ownership.distributed === "codepuppy" && input.ownership.supportTier === "first-party"
+  if (!firstParty) for (const path of platformTrees !== undefined ? ["/platformTrees"] : executables.map(part => part.path))
+    errors.push(error("schema", path, "Native executables require a first-party package"))
+  const declared = (name: string) => record(platformTrees) && Object.entries(platformTrees).some(([platform, item]) =>
+    (TARGET_PLATFORMS as readonly string[]).includes(platform) && record(item) && record(item.executables) && Object.hasOwn(item.executables, name))
+  for (const part of executables) {
+    if (!part.placed) errors.push(error("schema", part.path, "An executable is only a whole stdio MCP command item"))
+    if (!declared(part.name)) errors.push(error("schema", part.path, "Executable is not declared in platformTrees"))
+  }
 }
 function checkLocales(value: unknown, errors: KernelError[]) {
   const path = "/presentation/locales"

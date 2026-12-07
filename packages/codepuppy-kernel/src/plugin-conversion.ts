@@ -692,7 +692,7 @@ function credentialText(value: string, context: CredentialContext): Text {
     const placeholder = (parts: Text): string => parts.map(part => typeof part === "string" ? part
       : "environment" in part ? "${" + part.environment.name + (part.environment.default ? ":-" + placeholder(part.environment.default) : "") + "}"
       : "option" in part ? "${user_config." + part.option + "}"
-      : "binding" in part ? renderPluginText([part], { pluginRoot: "${CLAUDE_PLUGIN_ROOT}", projectDir: "${CLAUDE_PROJECT_DIR}" })
+      : "binding" in part || "executable" in part ? renderPluginText([part], { pluginRoot: "${CLAUDE_PLUGIN_ROOT}", projectDir: "${CLAUDE_PROJECT_DIR}" })
       : "{secret:" + part.secret + "}").join("")
     context.replace(placeholder(result))
     return result

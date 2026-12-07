@@ -10,7 +10,7 @@ import { createSecretSpool, type SecretSpool } from "./secret-spool"
 import { createSecretStream } from "./secret-stream"
 import path from "node:path"
 import { Option, Schema } from "effect"
-import type { ToolFacts } from "./policy/identity"
+import { secretRefreshClass, type SecretRefreshClass, type ToolFacts } from "./policy/identity"
 import { AUTOMATION_PROFILES, UNATTENDED_DENIAL_KEY, UnattendedDenial, unattendedDenialCopy, type UnattendedProfile } from "../../schema/src/codepuppy-unattended"
 import { credentialValues, envAssignments, envSecret } from "./secret-values"
 import { projectSecretRead } from "./secret-read"
@@ -25,7 +25,7 @@ import { toolCallKey } from "./policy/identity"
 import { DISPLAY_KEY } from "./policy/display"
 import { parseToolDisplaySnapshot, type ToolDisplaySnapshotV1 } from "../../schema/src/tool-identity"
 import { isStaticToolFailureText } from "./context-injection"
-import { createSecretFiles, resolveProtectedFile, type CredentialStorePaths } from "./secret-files"
+import { createSecretFiles, resolveProtectedFile, type CredentialStorePaths, type SecretRefreshReport } from "./secret-files"
 import {
   reportSecretMaskDiagnostic,
   secretMaskDiagnostic,
@@ -54,6 +54,16 @@ const INNER_STATUSES: ReadonlySet<string> = new Set(["running", "completed", "er
 type CallState = {
   kind: "tool" | "execute"
   failed: boolean
+  /** #1994 §4.4.2 point 7: how often this call's output needs a fresh collection; from the policy's verified snapshot. */
+  refreshClass: SecretRefreshClass
+  /** The turn this call belongs to: a refresh is shared only within one turn. */
+  turn: string
+  /** §4.4.2 point 6: masking steps of this call now running; a terminal event never drops the state under one of them. */
+  refs: number
+  /** The engine reported the call finished; its state stays until its own terminal masking runs, or it can no longer. */
+  released?: boolean
+  /** Between begin and its end, the call may write to disk: no read tool reuses a refresh meanwhile. */
+  mutating?: boolean
   /** The policy's snapshot, taken before this call's first refresh (design §4.11.2). */
   display?: ToolDisplaySnapshotV1
   /** Code Mode only: the inner calls as trusted facts, taken before each refresh. */
@@ -80,10 +90,53 @@ export function createSecretMask(
   const failed = (phase: SecretMaskPhase, outcome: SecretMaskOutcome, cause: unknown, sourceKind: SecretMaskSourceKind, tool?: string) =>
     diagnose(secretMaskDiagnostic({ phase, outcome, cause, sourceKind, tool }))
   const calls = new Map<string, CallState>()
-  // Design §10 SPEC5-03: Location release takes no new calls; the calls already running finish masking, then values clear.
+  // Design §10 SPEC5-03, #1994 §4.4.2 point 6: Location release takes no new calls; the calls already running, and the shell
+  // captures inside them, finish masking, and only the last call clears the values. A capture still open then (a shell
+  // that outlived its call) can no longer be told its end: its spool is closed and its later phases are withheld.
   let closing = false
   const settle = () => {
-    if (closing && calls.size === 0) files.dispose()
+    if (!closing || calls.size > 0) return
+    for (const [id, state] of captures) {
+      captures.delete(id)
+      void state.stream.dispose()
+      void state.raw.dispose()
+    }
+    files.dispose()
+  }
+  // §4.4.2 point 7: one completed refresh is shared by the verified read tools of the same turn while nothing that may write
+  // to disk is running and the credential table is unchanged; anything that may write advances the epoch.
+  let epoch = 0
+  let mutating = 0
+  let shared: { turn: string; epoch: number; report: SecretRefreshReport } | undefined
+  const reusable = (refreshClass: SecretRefreshClass) => refreshClass === "state-read" || refreshClass === "managed-catalog"
+  const refreshFor = async (call: MaskCall | undefined, refreshClass: SecretRefreshClass): Promise<SecretRefreshReport> => {
+    if (call && reusable(refreshClass) && mutating === 0 && shared?.turn === call.messageID && shared.epoch === epoch && files.current()) return shared.report
+    const started = epoch
+    const report = await files.refresh()
+    if (call && epoch === started) shared = { turn: call.messageID, epoch, report }
+    return report
+  }
+  /** During a store's writer lock only the verified read tools keep their output; anything else is hidden for this call. */
+  const deferredGuard = (report: SecretRefreshReport, refreshClass: SecretRefreshClass) => {
+    if (report.deferred && !reusable(refreshClass)) throw secretMaskFailure("SQLITE_BUSY", "A credential store is held by a writer")
+  }
+  const endMutating = (state: CallState) => {
+    if (!state.mutating) return
+    state.mutating = false
+    mutating--
+    epoch++
+  }
+  const drop = (call: MaskCall, state: CallState) => {
+    endMutating(state)
+    if (calls.get(toolCallKey(call)) === state) calls.delete(toolCallKey(call))
+  }
+  /** Released calls whose terminal masking can no longer come: an earlier turn's, or any once the Location is closing. */
+  const sweep = (turn?: string) => {
+    for (const [key, state] of calls)
+      if (state.released && state.refs === 0 && (closing || state.turn !== turn)) {
+        endMutating(state)
+        calls.delete(key)
+      }
   }
   // After release only the calls already running (and their Code Mode children) produce output; any other is withheld.
   const admitted = (call: MaskCall) => !closing || calls.has(toolCallKey(call))
@@ -297,10 +350,12 @@ export function createSecretMask(
         captures.delete(input.id)
         await state?.stream.dispose()
         await state?.raw.dispose()
+        settle()
       }
       try {
         if (input.withheld) throw secretMaskFailure("HIDDEN_PRIOR", "Hidden shell capture")
-        await files.refresh()
+        // A shell may print a store a writer still holds: withheld for this one command (§4.4.3).
+        deferredGuard(await files.refresh(), "may-mutate-disk")
         if (input.phase === "start") {
           const raw = await createSecretSpool(input.file, input.id)
           // Capture material is cleared at release and never re-established, also when release came during this start
@@ -385,22 +440,41 @@ export function createSecretMask(
     ground: (call: MaskCall, tool: string, notes: readonly string[]) => carryNotes(call, tool, notes),
     begin: async (input: { call: MaskCall; kind: "tool" | "execute" }) => {
       if (closing || calls.get(toolCallKey(input.call))?.kind === "execute") return
-      const state: CallState = { kind: input.kind, failed: false, display: trustedDisplay(input.call) }
+      sweep(input.call.messageID)
+      const display = trustedDisplay(input.call)
+      const refreshClass = input.kind === "execute" ? "may-mutate-disk" : secretRefreshClass(display)
+      // The token is taken before the first await, so a release arriving meanwhile cannot lose it (§4.4.2 point 6).
+      const state: CallState = { kind: input.kind, failed: false, display, refreshClass, turn: input.call.messageID, refs: 1 }
       calls.set(toolCallKey(input.call), state)
+      if (refreshClass === "may-mutate-disk") {
+        state.mutating = true
+        mutating++
+        epoch++
+      }
       try {
-        await files.refresh()
+        await refreshFor(input.call, refreshClass)
       } catch (cause) {
         failed("begin", "call-hidden", cause, "unknown")
         state.failed = true
+      } finally {
+        state.refs--
+        if (state.released && closing && state.refs === 0) drop(input.call, state)
+        settle()
       }
     },
     result: async (input: { call: MaskCall; tool: string; facts: ToolFacts | undefined; result: Tool.Result; notes?: readonly string[] }): Promise<Tool.Result> => {
       const state = stateOf(input.call, input.tool)
       noteToolCalls(state, input.call, input.result.metadata)
       carryNotes(input.call, input.tool, input.notes)
+      const refreshClass = state?.refreshClass ?? secretRefreshClass(input.facts)
+      if (state) {
+        state.refs++
+        // The tool has finished: whatever it wrote is on disk, so this terminal refresh is the fresh one.
+        endMutating(state)
+      }
       try {
         if (!admitted(input.call)) throw secretMaskFailure("LOCATION_RELEASED", "Location released")
-        await files.refresh()
+        deferredGuard(await refreshFor(input.call, refreshClass), refreshClass)
         if (state?.failed) throw secretMaskFailure("HIDDEN_PRIOR", "Hidden tool output")
         const view = views.get(input.result)?.()
         const payload = view ?? await mutationProjection(input.result, state) as Tool.Result
@@ -440,7 +514,10 @@ export function createSecretMask(
         const line = (value: string) => ({ type: "text" as const, text: value })
         return { content: [line(ProtectedFiles.MASKING_FAILED_TEXT), ...fallbackNotes(state, input.notes).map(line)], metadata: safe }
       } finally {
-        if (state) calls.delete(toolCallKey(input.call))
+        if (state) {
+          state.refs--
+          drop(input.call, state)
+        }
         settle()
       }
     },
@@ -450,9 +527,14 @@ export function createSecretMask(
       carryNotes(input.call, input.tool, input.notes)
       // Masking keeps the incoming class: Core recognises its errors by class (as in policy/display.ts).
       const Constructor = input.error.constructor as typeof ToolError
+      const refreshClass = state?.refreshClass ?? "may-mutate-disk"
+      if (state) {
+        state.refs++
+        endMutating(state)
+      }
       try {
         if (!admitted(input.call)) throw secretMaskFailure("LOCATION_RELEASED", "Location released")
-        await files.refresh()
+        deferredGuard(await refreshFor(input.call, refreshClass), refreshClass)
         if (state?.failed) throw secretMaskFailure("HIDDEN_PRIOR", "Hidden tool output")
         if (state?.mutations?.some((snapshot) => [snapshot.before, snapshot.after].some((source) => source !== undefined && envAssignments(source).some((record) => envSecret(record) && record.rhs.split(/\r?\n/).some((part) => {
           const fragment = part.replace(/^["'`]|["'`]$/g, "")
@@ -481,16 +563,22 @@ export function createSecretMask(
           metadata: hiddenMetadata(state, input.error.metadata),
         })
       } finally {
-        if (state) calls.delete(toolCallKey(input.call))
+        if (state) {
+          state.refs--
+          drop(input.call, state)
+        }
         settle()
       }
     },
     progress: async (input: { call: MaskCall; facts: ToolFacts | undefined; update: Tool.Metadata }): Promise<Tool.Metadata> => {
       const state = calls.get(toolCallKey(input.call))
       noteToolCalls(state, input.call, input.update)
+      const refreshClass = state?.refreshClass ?? secretRefreshClass(input.facts)
+      if (state) state.refs++
       try {
         if (!admitted(input.call)) throw secretMaskFailure("LOCATION_RELEASED", "Location released")
-        await files.refresh()
+        // A verified read tool's progress shares the turn's refresh instead of walking every root again.
+        deferredGuard(await refreshFor(input.call, refreshClass), refreshClass)
         if (state?.failed) throw secretMaskFailure("HIDDEN_PRIOR", "Hidden tool output")
         const runtime = shellRuntime(input.update, input.facts).fields
         if (state) { state.last = input.update; state.runtime = runtime }
@@ -504,6 +592,12 @@ export function createSecretMask(
           ...hiddenMetadata(state),
           output: ProtectedFiles.MASKING_FAILED_TEXT,
         }
+      } finally {
+        if (state) {
+          state.refs--
+          if (state.released && closing && state.refs === 0) drop(input.call, state)
+        }
+        settle()
       }
     },
     preview: async (value: Record<string, unknown>, call?: MaskCall) => {
@@ -577,14 +671,21 @@ export function createSecretMask(
     engineDecline: (error: unknown) => {
       if (error && typeof error === "object" && (error as { _tag?: unknown })._tag === "Permission.DeclinedError") declinePrototype ??= Object.getPrototypeOf(error)
     },
+    /**
+     * The engine's terminal event. It can arrive before `execute.after` masks the result (§4.4.2 point 6), so the state is
+     * only marked: its own terminal masking drops it, or, if that never comes, the next turn or the Location's close does.
+     */
     release: (call: MaskCall) => {
-      calls.delete(toolCallKey(call))
+      const state = calls.get(toolCallKey(call))
+      if (!state) return
+      state.released = true
+      if (closing && state.refs === 0) drop(call, state)
       settle()
     },
+    /** Takes no new call or capture; the running ones finish masking, and the last of them clears the values. */
     dispose: () => {
       closing = true
-      for (const state of captures.values()) { void state.stream.dispose(); void state.raw.dispose() }
-      captures.clear()
+      sweep()
       settle()
     },
   }

@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test"
+import { afterEach, expect, spyOn, test } from "bun:test"
 import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, symlink, truncate, writeFile } from "node:fs/promises"
 import type { ShellCapture } from "@opencode/plugin/promise/shell"
 import { Shell } from "../../schema/src/shell"
@@ -21,6 +21,12 @@ afterEach(async () => {
   for (const directory of owned.splice(0)) await rm(directory, { recursive: true, force: true })
 })
 const call = { sessionID: "session", messageID: "message", id: "call" }
+let breaks = 0
+/**
+ * #1994 (DESIGN-desktop-sole-authority-and-ux §4.4.2 point 5): a broken protected file hides only the call whose refresh
+ * first meets that version. A test that needs another hidden call writes a new broken version first.
+ */
+const breakAgain = (roots: ProtectedFiles.ProtectedRoots) => writeFile(path.join(roots.project, "credentials.json"), "{" + " ".repeat(++breaks))
 async function setup(values: string[] = [randomUUID()]) {
   const root = await mkdtemp(path.join(tmpdir(), "secret-mask-"))
   owned.push(root)
@@ -201,6 +207,7 @@ test("masking failure hides payload without stopping execution", async () => {
   expect(executed).toBe(1)
   expect(result.content).toEqual([{ type: "text", text: ProtectedFiles.MASKING_FAILED_TEXT }])
   expect(result.output).toBeUndefined()
+  await breakAgain(roots)
   const update = await mask.preview({ diff: value })
   expect(update).toEqual({ output: ProtectedFiles.MASKING_FAILED_TEXT })
 })
@@ -451,11 +458,15 @@ test("#1943 each hidden call and withheld capture leaves one zero-secret diagnos
   const broken = path.join(roots.project, "credentials.json")
   await writeFile(broken, (await Bun.file(new URL("./fixtures/secret-files/gcp.json", import.meta.url)).text()).slice(0, -3))
   await mask.begin({ call, kind: "tool" })
+  await breakAgain(roots)
   await mask.result({ facts: undefined, call, tool: "probe", result: { content: value, output: { body: value } } })
+  await breakAgain(roots)
   await mask.preview({ diff: value })
   const progressed = { ...call, id: "progressed" }
+  await breakAgain(roots)
   await mask.progress({ facts: undefined, call: progressed, update: { body: value } })
   const failing = { ...call, id: "failing" }
+  await breakAgain(roots)
   await mask.error({ call: failing, tool: "probe", error: new Tool.Error({ message: `failed ${value}` }) })
   await rm(broken)
   const cyclic: Record<string, unknown> = { body: value }
@@ -517,6 +528,7 @@ test("#1960 a hidden call keeps the policy's snapshot and qualified inner calls 
   expect(failed.metadata).toEqual({ output: ProtectedFiles.MASKING_FAILED_TEXT, toolCalls: expected, [DISPLAY_KEY]: policyDisplay("execute") })
   // No progress was ever published for this call; the snapshot still comes from the policy, not from the tool.
   const direct = { ...call, id: "direct" }
+  await breakAgain(roots)
   await mask.begin({ call: direct, kind: "tool" })
   const result = await mask.result({ facts: undefined, call: direct, tool: "write", result: { content: value, metadata: { [DISPLAY_KEY]: forgedDisplay, path: value } } })
   expect(result.metadata).toEqual({ output: ProtectedFiles.MASKING_FAILED_TEXT, [DISPLAY_KEY]: policyDisplay("write") })
@@ -558,6 +570,7 @@ test("#1961 a masking fallback keeps the policy's static grounding note after th
   const result = await mask.result({ facts: undefined, call, tool: "shell", result: { content: [{ type: "text", text: value }, { type: "text", text: WRITE_APPROVED_RETRY_NOTE }] }, notes: [WRITE_APPROVED_RETRY_NOTE, `${WRITE_REFUSED_NOTE} ${value}`] })
   expect(result.content).toEqual([{ type: "text", text: ProtectedFiles.MASKING_FAILED_TEXT }, { type: "text", text: WRITE_APPROVED_RETRY_NOTE }])
   const failing = { ...call, id: "failing" }
+  await breakAgain(roots)
   await mask.begin({ call: failing, kind: "tool" })
   const error = await mask.error({ call: failing, tool: "write", error: new Tool.Error({ message: `Unable to write ${value}\n\n${WRITE_REFUSED_NOTE}` }), notes: [WRITE_REFUSED_NOTE, value] })
   expect(error.message).toBe(`${ProtectedFiles.MASKING_FAILED_TEXT}\n\n${WRITE_REFUSED_NOTE}`)
@@ -607,6 +620,7 @@ test.each(["result", "error"] as const)("#1961 a Code Mode %s that falls back ke
   await inner("codepuppy-word_write_docx", [NOTHING_PRODUCED_NOTE])
   await inner("write", [WRITE_REFUSED_NOTE, `${WRITE_REFUSED_NOTE} ${value}`])
   await inner("codepuppy-excel_excel_edit", [NOTHING_PRODUCED_NOTE])
+  await breakAgain(roots)
   const outer = terminal === "result"
     ? (await mask.result({ facts: undefined, call, tool: "execute", result: { content: `ran ${value}`, metadata: { toolCalls: [] } } })).content
     : (await mask.error({ call, tool: "execute", error: new Tool.Error({ message: `failed ${value}` }) })).message
@@ -614,6 +628,7 @@ test.each(["result", "error"] as const)("#1961 a Code Mode %s that falls back ke
   expect(outer).toEqual(terminal === "result" ? expected.map((text) => ({ type: "text", text })) : expected.join("\n\n"))
   expect(JSON.stringify(outer)).not.toContain(value)
   // Another Code Mode call's inner notes stay with it.
+  await breakAgain(roots)
   const separate = await mask.result({ facts: undefined, call: other, tool: "execute", result: { content: "ran" } })
   expect(separate.content).toEqual([{ type: "text", text: ProtectedFiles.MASKING_FAILED_TEXT }])
 })
@@ -632,6 +647,190 @@ test("#1961 an inner call refused before it ran hands its grounding note to the 
   await writeFile(path.join(roots.project, "credentials.json"), "{")
   const outer = await mask.result({ facts: undefined, call, tool: "execute", result: { content: `ran ${value}` } })
   expect(outer.content).toEqual([ProtectedFiles.MASKING_FAILED_TEXT, NOTHING_PRODUCED_NOTE].map((text) => ({ type: "text", text })))
+  await breakAgain(roots)
   const plain = await mask.result({ facts: undefined, call: direct, tool: "write", result: { content: value } })
   expect(plain.content).toEqual([{ type: "text", text: ProtectedFiles.MASKING_FAILED_TEXT }])
 })
+
+// #1994 (DESIGN-desktop-sole-authority-and-ux §4.4): one odd file in HOME never hides the session.
+const bundledDisplay = (name: string) => ({ identity: { source: "plugin", origin: "/ext/plugin.js", name }, technicalId: name, authority: { kind: "codepuppy-bundled", bindingId: "plugin:ext", evidenceDigest: `sha256:${"e".repeat(64)}` } })
+
+test("#1994 every odd file at once: secrets are masked, plain output and the catalog search pass, no call is hidden", async () => {
+  const { roots, values: [envSecret] } = await setup()
+  const registered = randomUUID()
+  publishCodePuppyCredentials({ [path.join(roots.home, "credential-fixture")]: { value: registered, use: { kind: "connector", server: "fixture" } } })
+  const records: Record<string, unknown>[] = []
+  const displays = new Map<string, unknown>([["shell", policyDisplay("shell")], ["echo", policyDisplay("shell")], ["search", bundledDisplay("codepuppy_hub_search")], ["again", policyDisplay("shell")]])
+  const mask = createSecretMask(roots, [], (diagnostic) => void records.push(diagnostic), { displayOf: (target) => displays.get(target.id) })
+  try {
+    await mkdir(path.join(roots.home, ".ssh"))
+    await writeFile(path.join(roots.home, ".ssh", ".DS_Store"), Buffer.from([0x00, 0x00, 0x00, 0x01, 0x42, 0xff, 0xfe]))
+    await writeFile(path.join(roots.home, ".git-credentials"), "# personal\n\nhttps://me:fixture-git-secret-mask@github.com\n")
+    await writeFile(path.join(roots.home, ".netrc"), "machine example.com port 443 login me password fixture-netrc-secret-mask\n")
+    await writeFile(path.join(roots.home, ".npmrc"), "//registry.npmjs.org/:_authToken=fixture-npm-secret-mask\nalways-auth\n")
+    await mkdir(path.join(roots.home, ".kube"))
+    await writeFile(path.join(roots.home, ".kube", "config"), "users:\n- name: fixture\n  user: &creds !!map\n    token: fixture-kube-secret-mask\n")
+    const chrome = path.join(roots.appData, "Google", "Chrome", "Default")
+    await mkdir(chrome, { recursive: true })
+    await writeFile(path.join(chrome, "Cookies"), "fixture: not a database")
+    const secrets = [envSecret, registered, "fixture-git-secret-mask", "fixture-netrc-secret-mask", "fixture-npm-secret-mask", "fixture-kube-secret-mask"]
+    const at = (id: string) => ({ ...call, id })
+    await mask.begin({ call: at("shell"), kind: "tool" })
+    const printed = await mask.result({ facts: undefined, call: at("shell"), tool: "shell", result: { content: secrets.join(" ") } })
+    expect(printed.content).toBe(secrets.map(() => ProtectedFiles.REDACTED).join(" "))
+    for (const [id, tool, content] of [["echo", "shell", "A"], ["search", "codepuppy_hub_search", "Found 3 skills for pdf"], ["again", "shell", "still fine"]] as const) {
+      await mask.begin({ call: at(id), kind: "tool" })
+      expect((await mask.result({ facts: undefined, call: at(id), tool, result: { content } })).content, id).toBe(content)
+    }
+    expect(records).toEqual([{ event: "secret-mask.failed", phase: "refresh", errorCode: "PARSE", sourceKind: "kube", outcome: "file-fallback" }])
+    expect(JSON.stringify(records)).not.toContain(roots.home)
+  } finally {
+    __resetCodePuppyCredentialsForTests()
+    mask.dispose()
+  }
+})
+
+test("#1994 a reload mid-call lets the running call and its shell capture finish masking; only then are values cleared", async () => {
+  const { root, roots, values: [value] } = await setup()
+  const mask = createSecretMask(roots, [], () => {})
+  await mask.begin({ call, kind: "tool" })
+  const live: string[] = []
+  const event = (phase: ShellCapture["phase"], bytes = ""): ShellCapture => ({ id: Shell.ID.make("sh_reload"), file: path.join(root, "sh_reload.out"), phase, bytes: Buffer.from(bytes), withheld: false, disposition: "hold", publish: async (chunk) => { live.push(Buffer.from(chunk).toString()) } })
+  await mask.capture(event("start"))
+  mask.dispose()
+  const chunk = event("chunk", `token=${value}\nok\n`)
+  await mask.capture(chunk)
+  expect(chunk.disposition).toBe("hold")
+  const end = event("end")
+  await mask.capture(end)
+  expect(end.disposition).toBe("replace")
+  const safe = await readFile(end.replacement!.file, "utf8")
+  expect(safe).toBe(`token=${ProtectedFiles.REDACTED}\nok\n`)
+  expect(live.join("")).not.toContain(value)
+  expect((await mask.result({ facts: undefined, call, tool: "shell", result: { content: `ran ${value}` } })).content).toBe(`ran ${ProtectedFiles.REDACTED}`)
+  // The last terminal cleared the values: a call that begins now is not taken in.
+  const later = { ...call, id: "later" }
+  await mask.begin({ call: later, kind: "tool" })
+  expect((await mask.result({ facts: undefined, call: later, tool: "probe", result: { content: value } })).content).toEqual([{ type: "text", text: ProtectedFiles.MASKING_FAILED_TEXT }])
+})
+
+test("#1994 a shell that outlived its call is withheld once the Location is released, and its spool is closed", async () => {
+  const { root, roots, values: [value] } = await setup()
+  const mask = createSecretMask(roots, [], () => {})
+  const event = (phase: ShellCapture["phase"], bytes = ""): ShellCapture => ({ id: Shell.ID.make("sh_orphan"), file: path.join(root, "sh_orphan.out"), phase, bytes: Buffer.from(bytes), withheld: false, disposition: "hold", publish: async () => {} })
+  await mask.capture(event("start"))
+  const spools = (await readdir(root)).filter((name) => name.startsWith("sh_orphan.out.pending."))
+  expect(spools).toHaveLength(1)
+  // No call is left to finish: nothing will deliver this capture's end, so release closes it now.
+  mask.dispose()
+  const chunk = event("chunk", `token=${value}\n`)
+  await mask.capture(chunk)
+  expect(chunk.disposition).toBe("withhold")
+  const end = event("end")
+  await mask.capture(end)
+  expect(end.disposition).toBe("withhold")
+  expect(end.replacement).toBeUndefined()
+  // The close is not awaited by release: the spool file goes once it has run.
+  for (let n = 0; n < 100 && (await readdir(root)).some((name) => name.startsWith("sh_orphan.out.pending.")); n++) await new Promise((resolve) => setTimeout(resolve, 10))
+  expect((await readdir(root)).filter((name) => name.startsWith("sh_orphan.out.pending."))).toEqual([])
+})
+
+test("#1994 a terminal event that arrives before execute.after keeps the call's token", async () => {
+  const { roots, values: [value] } = await setup()
+  const displays = new Map<string, unknown>([[call.id, policyDisplay("write")], ["clean", policyDisplay("probe")]])
+  const mask = createSecretMask(roots, [], () => {}, { displayOf: (target) => displays.get(target.id) })
+  await breakAgain(roots)
+  await mask.begin({ call, kind: "tool" })
+  mask.release(call)
+  const hidden = await mask.result({ facts: undefined, call, tool: "write", result: { content: value } })
+  expect(hidden.content).toEqual([{ type: "text", text: ProtectedFiles.MASKING_FAILED_TEXT }])
+  expect(hidden.metadata).toEqual({ output: ProtectedFiles.MASKING_FAILED_TEXT, [DISPLAY_KEY]: policyDisplay("write") })
+  await rm(path.join(roots.project, "credentials.json"))
+  const clean = { ...call, id: "clean" }
+  await mask.begin({ call: clean, kind: "tool" })
+  mask.release(clean)
+  const masked = await mask.result({ facts: undefined, call: clean, tool: "probe", result: { content: `x ${value}` } })
+  expect(masked.content).toBe(`x ${ProtectedFiles.REDACTED}`)
+  expect(masked.metadata).toEqual({ [DISPLAY_KEY]: policyDisplay("probe") })
+  // A released call whose terminal masking never comes does not hold the Location's values past its close.
+  const orphan = { ...call, id: "orphan" }
+  await mask.begin({ call: orphan, kind: "tool" })
+  mask.release(orphan)
+  mask.dispose()
+  expect((await mask.result({ facts: undefined, call: orphan, tool: "probe", result: { content: value } })).content).toEqual([{ type: "text", text: ProtectedFiles.MASKING_FAILED_TEXT }])
+})
+
+test("#1994 verified read tools share a turn's refresh; a call that may write, a new turn or a new credential table walks again", async () => {
+  const { roots } = await setup()
+  const fsp = await import("node:fs/promises")
+  const displays = (id: string) => (id.startsWith("shell") ? policyDisplay("shell") : bundledDisplay("codepuppy_hub_status"))
+  const mask = createSecretMask(roots, [], () => {}, { displayOf: (target) => displays(target.id) })
+  const stats = spyOn(fsp, "stat")
+  const walked = () => stats.mock.calls.length
+  const at = (id: string, messageID = call.messageID) => ({ ...call, messageID, id })
+  try {
+    await mask.begin({ call: at("status"), kind: "tool" })
+    const first = walked()
+    expect(first).toBeGreaterThan(0)
+    for (let index = 0; index < 3; index++) await mask.progress({ facts: undefined, call: at("status"), update: { step: index } })
+    expect((await mask.result({ facts: undefined, call: at("status"), tool: "codepuppy_hub_status", result: { content: "ok" } })).content).toBe("ok")
+    await mask.begin({ call: at("status-2"), kind: "tool" })
+    expect(walked()).toBe(first)
+    await mask.begin({ call: at("shell"), kind: "tool" })
+    const shell = walked()
+    expect(shell).toBeGreaterThan(first)
+    // A command that may write is still running: a read tool may not reuse anything collected before its writes.
+    await mask.begin({ call: at("status-3"), kind: "tool" })
+    expect(walked()).toBeGreaterThan(shell)
+    await mask.result({ facts: undefined, call: at("shell"), tool: "shell", result: { content: "done" } })
+    const terminal = walked()
+    await mask.begin({ call: at("status-4"), kind: "tool" })
+    expect(walked()).toBe(terminal)
+    await mask.begin({ call: at("status-5", "next-turn"), kind: "tool" })
+    const nextTurn = walked()
+    expect(nextTurn).toBeGreaterThan(terminal)
+    publishCodePuppyCredentials({ [path.join(roots.home, "credential-fixture")]: { value: randomUUID(), use: { kind: "connector", server: "fixture" } } })
+    await mask.begin({ call: at("status-6", "next-turn"), kind: "tool" })
+    expect(walked()).toBeGreaterThan(nextTurn)
+  } finally {
+    stats.mockRestore()
+    __resetCodePuppyCredentialsForTests()
+    mask.dispose()
+  }
+})
+
+test("#1994 while a credential store is held past the busy timeout, only that window's shell output is hidden", async () => {
+  const { roots } = await setup()
+  const records: Record<string, unknown>[] = []
+  const displays = (id: string) => (id.startsWith("search") ? bundledDisplay("codepuppy_hub_search") : policyDisplay("shell"))
+  const mask = createSecretMask(roots, [], (diagnostic) => void records.push(diagnostic), { displayOf: (target) => displays(target.id) })
+  const directory = path.join(roots.home, ".config", "gcloud")
+  await mkdir(directory, { recursive: true })
+  const database = path.join(directory, "access_tokens.db")
+  const { DatabaseSync } = await import("node:sqlite")
+  const writer = new DatabaseSync(database)
+  writer.exec(await Bun.file(new URL("./fixtures/secret-files/gcloud.sql", import.meta.url)).text())
+  writer.prepare("INSERT INTO access_tokens(account_id,access_token,token_expiry) VALUES (?,?,?)").run("fixture-account", "fixture-held-store-token", "metadata-expiry")
+  writer.close()
+  const at = (id: string) => ({ ...call, id })
+  await mask.begin({ call: at("before"), kind: "tool" })
+  expect((await mask.result({ facts: undefined, call: at("before"), tool: "shell", result: { content: "fixture-held-store-token" } })).content).toBe(ProtectedFiles.REDACTED)
+  // A writer changes the store, then holds it longer than the 250 ms busy timeout of every open below.
+  const changed = new DatabaseSync(database)
+  changed.exec("UPDATE access_tokens SET access_token='fixture-renewed-store-token'")
+  changed.close()
+  const holder = Bun.spawn(["node", "--no-warnings", "-e", "const {DatabaseSync}=require('node:sqlite');const d=new DatabaseSync(process.argv[1]);d.exec('BEGIN EXCLUSIVE');console.log('locked');setTimeout(()=>{d.exec('ROLLBACK');d.close()},2500)", database], { stdout: "pipe", stderr: "inherit" })
+  const reader = holder.stdout.getReader()
+  await reader.read()
+  reader.releaseLock()
+  await mask.begin({ call: at("during"), kind: "tool" })
+  expect((await mask.result({ facts: undefined, call: at("during"), tool: "shell", result: { content: "A" } })).content).toEqual([{ type: "text", text: ProtectedFiles.MASKING_FAILED_TEXT }])
+  await mask.begin({ call: at("search"), kind: "tool" })
+  expect((await mask.result({ facts: undefined, call: at("search"), tool: "codepuppy_hub_search", result: { content: "Found 2 skills" } })).content).toBe("Found 2 skills")
+  expect(await holder.exited).toBe(0)
+  // Opened again at once although its stat never changed during the lock; the renewed value is collected.
+  await mask.begin({ call: at("after"), kind: "tool" })
+  expect((await mask.result({ facts: undefined, call: at("after"), tool: "shell", result: { content: "A fixture-renewed-store-token" } })).content).toBe(`A ${ProtectedFiles.REDACTED}`)
+  expect(records.filter((record) => record.outcome === "file-deferred")).toEqual([{ event: "secret-mask.failed", phase: "refresh", errorCode: "SQLITE_BUSY", sourceKind: "gcp-access-tokens", outcome: "file-deferred" }])
+  mask.dispose()
+}, 20_000)

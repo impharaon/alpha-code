@@ -266,6 +266,24 @@ export function toolFacts(tool: RegisteredTool, input: IdentityInput): ToolFacts
   }
 }
 
+/**
+ * #1994 (DESIGN-desktop-sole-authority-and-ux §4.4.2 point 7): how often a call's output needs a fresh secret collection.
+ * `state-read` and `managed-catalog` tools write nothing a protected source holds, so they may reuse a refresh within the
+ * same turn and collection epoch; anything else — shell, write, other plugins, MCP servers — refreshes at begin and end.
+ * Trust comes from the verified first-party identity and authority, never from the name: a third party's same-named tool
+ * is `may-mutate-disk`. `codepuppy_hub_search` updates main's signed catalog cache, which no protected source holds.
+ */
+export type SecretRefreshClass = "state-read" | "managed-catalog" | "may-mutate-disk"
+const STATE_READ_TOOLS: ReadonlySet<string> = new Set(["codepuppy_hub_status", "codepuppy_access", "codepuppy_diagnostics"])
+const MANAGED_CATALOG_TOOLS: ReadonlySet<string> = new Set(["codepuppy_hub_search"])
+
+export function secretRefreshClass(facts: { readonly identity: ToolIdentity; readonly authority: ToolAuthority } | undefined): SecretRefreshClass {
+  if (facts?.identity.source !== "plugin" || facts.authority.kind !== "codepuppy-bundled") return "may-mutate-disk"
+  if (STATE_READ_TOOLS.has(facts.identity.name)) return "state-read"
+  if (MANAGED_CATALOG_TOOLS.has(facts.identity.name)) return "managed-catalog"
+  return "may-mutate-disk"
+}
+
 /** The Code Mode runner's identity: a builtin. Its child calls are judged one by one. */
 export function codeModeFacts(): ToolFacts {
   return {

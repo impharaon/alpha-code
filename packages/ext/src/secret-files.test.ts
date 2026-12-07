@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test"
+import { Effect } from "effect"
 import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
@@ -439,9 +440,10 @@ test("#1943 a tracked protected path no process can read is unavailable, recorde
 })
 
 // DESIGN-v033 §4.11.1 (#1943): the read-only credential store connection waits out a brief write lock (250 ms busy
-// timeout); a lock held longer still fails the refresh (BR-07), named SQLITE_BUSY for the store's classification, while
-// the values read earlier stay in collection as added protection only. Runs on production Node SQLite.
-test("#1943 a read-only SQLite store waits out a brief lock; a long lock fails the refresh as SQLITE_BUSY", async () => {
+// timeout). #1994 (DESIGN-desktop-sole-authority-and-ux §4.4.2 point 3): a lock held longer defers the store — the refresh
+// completes, its earlier values stay, one `file-deferred` record per version — and the store is opened again at the next
+// refresh even though its stat never changed, so a busy store is never cached as failed. Runs on production Node SQLite.
+test("#1994 a read-only SQLite store waits out a brief lock; a long lock defers it and the next refresh reopens it", async () => {
   const { root, roots } = await setup()
   const bundle = await Bun.build({
     entrypoints: [path.join(import.meta.dir, "secret-files.ts"), path.join(import.meta.dir, "secret-diagnostics.ts")],
@@ -466,23 +468,27 @@ const writer = new DatabaseSync(database);
 writer.exec(readFileSync(process.argv[3], 'utf8'));
 writer.prepare('INSERT INTO access_tokens(account_id,access_token,token_expiry) VALUES (?,?,?)').run('fixture-account', 'fixture-early-sql-token', 'metadata-expiry');
 writer.close();
-const lock = async (ms) => {
-  const child = spawn(process.execPath, ['--no-warnings', '-e', "const {DatabaseSync}=require('node:sqlite');const d=new DatabaseSync(process.argv[1]);d.exec('BEGIN EXCLUSIVE');d.exec(\\"UPDATE access_tokens SET access_token='fixture-locked-sql-token'\\");console.log('locked');setTimeout(()=>{d.exec('COMMIT');d.close();process.exit(0)},Number(process.argv[2]))", database, String(ms)], { stdio: ['ignore', 'pipe', 'inherit'] });
+const lock = async (ms, write = true) => {
+  const child = spawn(process.execPath, ['--no-warnings', '-e', "const {DatabaseSync}=require('node:sqlite');const d=new DatabaseSync(process.argv[1]);const w=process.argv[3]==='1';d.exec('BEGIN EXCLUSIVE');if(w)d.exec(\\"UPDATE access_tokens SET access_token='fixture-locked-sql-token'\\");console.log('locked');setTimeout(()=>{d.exec(w?'COMMIT':'ROLLBACK');d.close();process.exit(0)},Number(process.argv[2]))", database, String(ms), write ? '1' : '0'], { stdio: ['ignore', 'pipe', 'inherit'] });
   const exited = new Promise((resolve) => child.on('exit', resolve));
   await new Promise((resolve) => child.stdout.once('data', resolve));
   return { exited };
 };
-const files = createSecretFiles(roots);
+const diagnostics = [];
+const files = createSecretFiles(roots, [], (diagnostic) => diagnostics.push(diagnostic));
 const values = () => files.values().map((value) => Buffer.from(value).toString());
 let held = await lock(120); await files.refresh(); await held.exited;
 // The value the brief lock committed: the read waited for it instead of failing at once.
 const brief = values().includes('fixture-locked-sql-token');
 // A committed change first, so the next refresh sees a new store version and really opens the database again.
 const changed = new DatabaseSync(database); changed.exec("UPDATE access_tokens SET access_token='fixture-second-sql-token'"); changed.close();
-held = await lock(1500); let long;
-try { await files.refresh(); long = 'refreshed' } catch (cause) { long = secretMaskDiagnostic({ phase: 'begin', outcome: 'call-hidden', cause, sourceKind: 'unknown' }) }
+// A writer that holds the store without changing it: the stat stays the same before, during and after.
+held = await lock(1500, false);
+const during = [await files.refresh(), await files.refresh()];
+const kept = values().includes('fixture-locked-sql-token') && !values().includes('fixture-second-sql-token');
 await held.exited;
-console.log(JSON.stringify({ brief, long, kept: values().includes('fixture-locked-sql-token') && !values().includes('fixture-second-sql-token') }));
+const after = await files.refresh();
+console.log(JSON.stringify({ brief, during, kept, diagnostics, after, second: values().includes('fixture-second-sql-token') }));
 files.dispose();
 `,
   )
@@ -494,7 +500,105 @@ files.dispose();
   expect(exit, errors).toBe(0)
   expect(JSON.parse(output)).toEqual({
     brief: true,
-    long: { event: "secret-mask.failed", phase: "begin", errorCode: "SQLITE_BUSY", sourceKind: "gcp-access-tokens", outcome: "call-hidden" },
+    during: [{ deferred: true }, { deferred: true }],
     kept: true,
+    diagnostics: [{ event: "secret-mask.failed", phase: "refresh", errorCode: "SQLITE_BUSY", sourceKind: "gcp-access-tokens", outcome: "file-deferred" }],
+    after: { deferred: false },
+    second: true,
   })
 }, 20_000)
+
+// #1994 (DESIGN-desktop-sole-authority-and-ux §4.4.2): one protected file's failure is that file's, never the whole scan's.
+// Red today: the execution host's typed failure reaches `unreadableCode` wrapped in a FiberFailure (UNKNOWN), a `.DS_Store`
+// under ~/.ssh fails the private-key decode, an unparseable browser store fails its SQLite open — each rejecting every refresh.
+const HOST = Symbol.for("codepuppy.execution.host")
+function installFailingHost(failures: ReadonlyMap<string, unknown>, reads: string[] = []) {
+  ;(globalThis as Record<symbol, unknown>)[HOST] = {
+    files: () => ({
+      read: (file: string) => {
+        reads.push(file)
+        return failures.has(file)
+          ? Effect.fail(failures.get(file))
+          : Effect.promise(async () => ({ info: { type: "file", size: 0, mtimeMs: 0 }, bytes: new Uint8Array(await readFile(file)) }))
+      },
+    }),
+  }
+  return () => void delete (globalThis as Record<symbol, unknown>)[HOST]
+}
+
+test("#1994 the execution host's EPERM and NotFound are unavailable files, and the scan completes", async () => {
+  const { roots } = await setup()
+  const diagnostics: Record<string, unknown>[] = []
+  const files = createSecretFiles(roots, [], (diagnostic) => void diagnostics.push(diagnostic))
+  const readable = randomUUID()
+  await writeFile(path.join(roots.project, ".env"), await env(readable))
+  for (const directory of ["denied", "vanished"]) {
+    await mkdir(path.join(roots.project, directory))
+    await writeFile(path.join(roots.project, directory, ".env"), await env(randomUUID()))
+  }
+  const restore = installFailingHost(new Map<string, unknown>([
+    [path.join(roots.project, "denied", ".env"), { _tag: "Environment.Failed", path: "denied", cause: { code: "EPERM" } }],
+    [path.join(roots.project, "vanished", ".env"), { _tag: "Environment.NotFound", path: "vanished" }],
+  ]))
+  try {
+    await files.refresh()
+  } finally { restore() }
+  expect(contains(files, readable)).toBe(true)
+  expect(diagnostics.map((diagnostic) => diagnostic.errorCode).toSorted()).toEqual(["ENOENT", "EPERM"])
+  for (const diagnostic of diagnostics) expect(diagnostic).toMatchObject({ phase: "refresh", sourceKind: "env", outcome: "file-unavailable" })
+  files.dispose()
+})
+
+test("#1994 metadata is not collected, a binary key is kept as bytes, and browser stores are never opened", async () => {
+  const { roots, files } = await setup()
+  const ssh = path.join(roots.home, ".ssh")
+  await mkdir(ssh)
+  const metadata = Buffer.from([0x00, 0x00, 0x00, 0x01, 0x42, 0x75, 0x64, 0x31, 0xff, 0xfe, 0x10])
+  const binary = Buffer.from([0x30, 0x82, 0x04, 0xa4, 0xff, 0xfe, 0x00, 0x01, 0x80, 0x7f])
+  await writeFile(path.join(ssh, ".DS_Store"), metadata)
+  await writeFile(path.join(ssh, "id_binary"), binary)
+  await writeFile(path.join(ssh, "id_ed25519"), "-----BEGIN OPENSSH PRIVATE KEY-----\nfixturePemBodyLine\n-----END OPENSSH PRIVATE KEY-----\n")
+  const chrome = path.join(roots.appData, "Google", "Chrome", "Default")
+  const firefox = path.join(roots.appData, "Firefox", "Profiles", "fixture.default")
+  await mkdir(chrome, { recursive: true })
+  await mkdir(firefox, { recursive: true })
+  // Not databases at all: opening either would fail the refresh.
+  await writeFile(path.join(chrome, "Cookies"), "fixture: not a database")
+  await writeFile(path.join(chrome, "Login Data"), "fixture: not a database")
+  await writeFile(path.join(firefox, "key4.db"), "fixture-key4-store-bytes")
+  await files.refresh()
+  const values = files.values().map((value) => Buffer.from(value))
+  expect(values.some((value) => value.equals(binary))).toBe(true)
+  expect(contains(files, "fixturePemBodyLine")).toBe(true)
+  expect(values.some((value) => value.equals(metadata))).toBe(false)
+  expect(contains(files, "fixture-key4-store-bytes")).toBe(false)
+  files.dispose()
+})
+
+test("#1994 a file that fails is read and reported once per version; its next version is read again", async () => {
+  const { roots } = await setup()
+  const reads: string[] = []
+  const restore = installFailingHost(new Map(), reads)
+  const files = createSecretFiles(roots, [], () => {})
+  try {
+    const good = randomUUID()
+    await writeFile(path.join(roots.project, ".env"), await env(good))
+    await mkdir(path.join(roots.project, "bad"))
+    const bad = path.join(roots.project, "bad", ".env")
+    await writeFile(bad, Buffer.from([0x41, 0x5f, 0x54, 0x4f, 0x4b, 0x45, 0x4e, 0x3d, 0xff, 0xfe, 0x0a]))
+    // The first sighting fails this one refresh (its call is hidden); every other file is still collected.
+    await expect(files.refresh()).rejects.toThrow()
+    expect(contains(files, good)).toBe(true)
+    await files.refresh()
+    await files.refresh()
+    expect(reads.filter((file) => file === bad)).toHaveLength(1)
+    const fixed = randomUUID()
+    await writeFile(bad, await env(fixed))
+    await files.refresh()
+    expect(contains(files, fixed)).toBe(true)
+    expect(reads.filter((file) => file === bad)).toHaveLength(2)
+  } finally {
+    restore()
+    files.dispose()
+  }
+})

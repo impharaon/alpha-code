@@ -1,4 +1,5 @@
 import { parseEnv } from "node:util"
+import { isUtf8 } from "node:buffer"
 import { ProtectedFiles } from "../../schema/src/codepuppy-protected-files"
 
 export function envAssignments(text: string) {
@@ -124,11 +125,42 @@ export function envSecret(record: { name: string; value: string; rhs: string }) 
   return envView(record).kind === "secret"
 }
 
+/**
+ * What one protected file contributes (DESIGN-desktop-sole-authority-and-ux §4.4.1): read exactly, or — for a YAML/TOML
+ * document the static reader cannot follow — by the token-superset scan, which still covers the whole text.
+ */
+export type CredentialExtraction =
+  | { kind: "complete"; values: Uint8Array[] }
+  | { kind: "fallback"; values: Uint8Array[]; coverage: "complete"; errorCode: "PARSE" }
+
 /** Collect only published credential fields; callers own IO and failure handling. */
 export function credentialValues(file: ProtectedFiles.ProtectedFile, bytes: Uint8Array): Uint8Array[] {
+  return credentialExtraction(file, bytes).values
+}
+
+export function credentialExtraction(file: ProtectedFiles.ProtectedFile, bytes: Uint8Array): CredentialExtraction {
+  if (file.profile === "kube" || file.profile === "credential-document") {
+    const selection = ProtectedFiles.CredentialFields[file.profile]
+    if (file.format !== "json" && !("raw" in selection)) {
+      const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes)
+      let document: unknown
+      try {
+        document = staticDocument(text)
+      } catch {
+        return { kind: "fallback", values: supersetValues(text), coverage: "complete", errorCode: "PARSE" }
+      }
+      return { kind: "complete", values: documentValues(file.profile, document) }
+    }
+  }
+  return { kind: "complete", values: exactValues(file, bytes) }
+}
+
+function exactValues(file: ProtectedFiles.ProtectedFile, bytes: Uint8Array): Uint8Array[] {
   const selection = ProtectedFiles.CredentialFields[file.profile]
   if ("raw" in selection) {
     if (selection.raw === "bytes") return bytes.length ? [bytes] : []
+    // A DER or other binary key has no text lines; its bytes are the value (§4.4.2 point 2).
+    if (!isUtf8(bytes)) return bytes.length ? [bytes] : []
     const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes)
     return [
       bytes,
@@ -145,9 +177,11 @@ export function credentialValues(file: ProtectedFiles.ProtectedFile, bytes: Uint
   if (file.format === "credential-url")
     return text
       .split(/\r?\n/)
-      .filter(Boolean)
+      .filter((line) => line.trim() && !/^\s*#/.test(line))
       .flatMap((line) => {
-        const value = new URL(line).password
+        // A line that is no URL still has its credential fields read (§4.4.2 point 4).
+        if (!URL.canParse(line.trim())) return embedded(line)
+        const value = new URL(line.trim()).password
         return [...secretScalar("password", value), ...secretScalar("password", decodeURIComponent(value))]
       })
   if (file.format === "netrc") {
@@ -157,9 +191,15 @@ export function credentialValues(file: ProtectedFiles.ProtectedFile, bytes: Uint
     )
     const values: Uint8Array[] = []
     for (let index = 0; index < tokens.length; index++) {
-      if (tokens[index] === "default") continue
-      if (!["machine", "login", "account", "password"].includes(tokens[index]) || index + 1 === tokens.length)
-        throw new Error("Invalid credential netrc")
+      const token = tokens[index]
+      if (token === "default") continue
+      // Keywords some clients add (`port 443`, `protocol https`, `force yes`) carry no secret; skip them with their value.
+      if (NETRC_NON_SECRET.has(token)) {
+        index++
+        continue
+      }
+      // A word outside the grammar is skipped alone, so the rest of the file is still read.
+      if (!["machine", "login", "account", "password"].includes(token) || index + 1 === tokens.length) continue
       const name = tokens[index++]
       if (name === "password") values.push(...secretScalar(name, scalar(tokens[index])))
     }
@@ -173,8 +213,9 @@ export function credentialValues(file: ProtectedFiles.ProtectedFile, bytes: Uint
   for (let index = 0; index < lines.length; index++) {
     const line = lines[index]
     if (/^\s*(?:[;#]|\[|$)/.test(line)) continue
+    // An assignment first (`//registry/:_authToken=…` is one); a line with no `=` is a bare flag or a `//` comment.
     const match = line.match(/^\s*([^=]+?)\s*=\s*(.*)$/)
-    if (!match) throw new Error("Invalid protected assignment")
+    if (!match) continue
     const parts = [match[2].trim()]
     const indent = line.match(/^\s*/)![0].length
     while (index + 1 < lines.length && lines[index + 1].trim() && lines[index + 1].match(/^\s*/)![0].length > indent)
@@ -184,6 +225,57 @@ export function credentialValues(file: ProtectedFiles.ProtectedFile, bytes: Uint
     values.push(...secretScalar(match[1], file.profile === "npm" ? scalar(parts.join("\n")) : parts.join("\n")))
   }
   return values
+}
+
+const NETRC_NON_SECRET = new Set(["port", "protocol", "force"])
+/** The shortest value the superset scan keeps when its key is no credential name: shorter words would garble output. */
+const SUPERSET_MIN_LENGTH = 8
+
+/**
+ * §4.4.2 point 4 token-superset scan for a YAML/TOML document the static reader cannot follow (anchors with tags, dialects):
+ * every quoted string, every scalar after `:` or `=`, every indented block, and every embedded credential field. It masks
+ * more than the exact reader — never less: a credential-named key keeps any non-public value, any other key a long one.
+ */
+function supersetValues(text: string): Uint8Array[] {
+  const candidates: { name: string; value: string }[] = []
+  for (const quoted of text.matchAll(/"((?:\\.|[^"\\\n])*)"|'((?:''|[^'\n])*)'/g)) {
+    if (quoted[2] !== undefined) candidates.push({ name: "", value: quoted[2].replaceAll("''", "'") })
+    else {
+      candidates.push({ name: "", value: quoted[1] })
+      try { candidates.push({ name: "", value: JSON.parse(`"${quoted[1]}"`) }) } catch { /* the written form is kept */ }
+    }
+  }
+  const lines = text.split(/\r?\n/)
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index]
+    if (/^\s*(?:#|$)/.test(line)) continue
+    const entry = line.match(/^(\s*)(?:-\s+)?(?:([^:=#\s][^:=]*?)\s*(?::(?:\s+|$)|=)\s*)?(.*)$/)!
+    const name = (entry[2] ?? "").replace(/^["']|["']$/g, "")
+    // Anchors, tags and aliases are structure, not values.
+    const value = entry[3].replace(/^(?:[&!*][^\s]*\s*)+/, "").replace(/\s+#.*$/, "").trim().replace(/^(["'])([\s\S]*)\1$/, "$2")
+    if (/^[|>][-+]?\d*$/.test(value)) {
+      const indent = entry[1].length
+      const block: string[] = []
+      while (index + 1 < lines.length && (!lines[index + 1].trim() || lines[index + 1].match(/^\s*/)![0].length > indent))
+        block.push(lines[++index].trim())
+      candidates.push({ name, value: block.filter(Boolean).join("\n") })
+      continue
+    }
+    if (value) candidates.push({ name, value })
+  }
+  const units = candidates.flatMap(({ name, value }) => {
+    if (ProtectedFiles.isPublicValue({ name, value })) return []
+    const credential = ProtectedFiles.isCredentialName(name)
+    return credentialUnits(credential ? name : "token", value).filter((unit) => credential || unit.length >= SUPERSET_MIN_LENGTH)
+  })
+  const embeddedUnits = embeddedStrings(text).flatMap((field) => secretScalar("password", field))
+  const seen = new Set<string>()
+  return [...units, ...embeddedUnits].filter((unit) => {
+    const key = Buffer.from(unit).toString("base64")
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
 }
 
 /**

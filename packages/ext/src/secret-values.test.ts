@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { parseEnv } from "node:util"
-import { credentialValues, documentValues, envAssignments } from "./secret-values"
+import { credentialExtraction, credentialValues, documentValues, envAssignments } from "./secret-values"
 import { ProtectedFiles } from "../../schema/src/codepuppy-protected-files"
 
 // Fixture source/version/hash: fixtures/secret-files/provenance.json. All CLI writers used isolated paths.
@@ -131,4 +131,58 @@ users:
   expect(values).toContain("fixture-aliased-token")
   expect(values).not.toContain("us-east-1")
   expect(values).not.toContain("--region")
+})
+
+// #1994 (DESIGN-desktop-sole-authority-and-ux §4.4.2 point 4): one odd line never ends collection of the whole file. Red
+// today: `new URL` throws on a comment line, netrc throws on `port`, INI throws on a bare flag, staticDocument throws on a
+// tagged anchor — and each throw used to hide every later output in the session.
+test("#1994 tolerant parsing: comments, non-secret tokens and bare flags keep the file's secrets", () => {
+  const gitCredentials = [
+    "# work account",
+    "",
+    "https://fixture-user:fixture-git-secret-1@github.com",
+    "not a url, but password=fixture-git-secret-2",
+  ].join("\n")
+  const git = strings(credentialValues(file("git-credentials", "credential-url"), Buffer.from(gitCredentials)))
+  expect(git).toEqual(expect.arrayContaining(["fixture-git-secret-1", "fixture-git-secret-2"]))
+
+  const netrc = "machine example.com port 443 protocol https login fixture-login password fixture-netrc-secret force yes\n"
+  expect(strings(credentialValues(file("netrc", "netrc"), Buffer.from(netrc)))).toEqual(["fixture-netrc-secret"])
+
+  const npmrc = ["//registry.npmjs.org/:_authToken=fixture-npm-secret", "always-auth", "// a comment with no assignment", "; ini comment", "save-exact=true"].join("\n")
+  expect(strings(credentialValues(file("npm", "assignments"), Buffer.from(npmrc)))).toEqual(["fixture-npm-secret"])
+})
+
+test("#1994 a YAML document the static reader cannot parse falls back to a complete token-superset scan", () => {
+  const kube = `apiVersion: v1
+users:
+- name: fixture
+  user: &creds !!map
+    token: fixture-kube-secret-token
+    client-key-data: "fixture-quoted-key-data-123"
+- name: other
+  user: *creds
+clusters:
+- cluster:
+    certificate-authority-data: |
+      Zml4dHVyZS1tdWx0aS1saW5lLWNlcnQtb25l
+      Zml4dHVyZS1tdWx0aS1saW5lLWNlcnQtdHdv
+`
+  const extraction = credentialExtraction(file("kube", "assignments"), Buffer.from(kube))
+  expect(extraction.kind).toBe("fallback")
+  expect(extraction.kind === "fallback" && extraction.coverage).toBe("complete")
+  const values = strings(extraction.values)
+  expect(values).toEqual(expect.arrayContaining(["fixture-kube-secret-token", "fixture-quoted-key-data-123", "Zml4dHVyZS1tdWx0aS1saW5lLWNlcnQtb25l", "Zml4dHVyZS1tdWx0aS1saW5lLWNlcnQtdHdv"]))
+  // Short, public and structural words are never masking units: they would garble every output.
+  for (const word of ["v1", "fixture", "other", "true", "|"]) expect(values).not.toContain(word)
+  // A document the static reader understands is still read exactly, with no superset.
+  const plain = credentialExtraction(file("kube", "assignments"), Buffer.from("users:\n- name: fixture\n  user:\n    token: fixture-plain-token\n"))
+  expect(plain).toEqual({ kind: "complete", values: [Buffer.from("fixture-plain-token")] })
+})
+
+test("#1994 a private key that is not UTF-8 is kept as its raw bytes", () => {
+  const raw = Buffer.from([0x30, 0x82, 0x04, 0xa4, 0xff, 0xfe, 0x00, 0x01, 0x80])
+  expect(credentialValues(file("private-key", "opaque"), raw)).toEqual([raw])
+  const pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nfixturePemLineOne\nfixturePemLineTwo\n-----END OPENSSH PRIVATE KEY-----\n"
+  expect(strings(credentialValues(file("private-key", "opaque"), Buffer.from(pem)))).toEqual([pem, "fixturePemLineOne", "fixturePemLineTwo"])
 })

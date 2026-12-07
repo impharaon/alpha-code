@@ -21,6 +21,7 @@ import {
   toolFacts,
   APP_CLOUD_NATIVE_BINDING_DIGEST,
   CLOUD_NATIVE_BINDING_ID,
+  secretRefreshClass,
   type IdentityInput,
 } from "./identity"
 import { displaySnapshot } from "./display"
@@ -439,5 +440,31 @@ describe("#1897 I2 native cloud tools (D-11, ADR-041 amendment)", () => {
     expect(facts.authority.kind).toBe("codepuppy-bundled")
     expect(facts.identity.origin).toBe(base().extOrigin)
     expect(classifyTool(facts)).toBe("plugin")
+  })
+})
+
+// #1994 (DESIGN-desktop-sole-authority-and-ux §4.4.2 point 7): the secret refresh may be reused only by verified first-party
+// read tools; trust comes from the derived identity and authority, so a third party's same-named tool refreshes every time.
+describe("#1994 secret refresh class", () => {
+  const bundled = {
+    authority: { kind: "codepuppy-bundled" as const, bindingId: "plugin:ext", evidenceDigest: `sha256:${"d".repeat(64)}` },
+    tools: new Set(["codepuppy_hub_status", "codepuppy_access", "codepuppy_hub_search", "codepuppy_hub_install"]),
+    readable: new Map<string, string>(),
+  }
+  const plugin = (name: string) => ({ id: name, name }) as never
+
+  test("verified first-party status and access tools are state-read; the catalog search is managed-catalog", () => {
+    expect(secretRefreshClass(toolFacts(plugin("codepuppy_hub_status"), base({ bundled, early: new Set() })))).toBe("state-read")
+    expect(secretRefreshClass(toolFacts(plugin("codepuppy_access"), base({ bundled, early: new Set() })))).toBe("state-read")
+    expect(secretRefreshClass(toolFacts(plugin("codepuppy_hub_search"), base({ bundled, early: new Set() })))).toBe("managed-catalog")
+  })
+
+  test("everything else refreshes: other first-party tools, builtins, MCP, unknown and same-named third-party tools", () => {
+    expect(secretRefreshClass(toolFacts(plugin("codepuppy_hub_install"), base({ bundled, early: new Set() })))).toBe("may-mutate-disk")
+    expect(secretRefreshClass(toolFacts(plugin("shell"), base()))).toBe("may-mutate-disk")
+    for (const name of ["codepuppy_hub_status", "codepuppy_access", "codepuppy_hub_search"])
+      expect(secretRefreshClass(toolFacts(plugin(name), base({ bundled: undefined, early: new Set() }))), name).toBe("may-mutate-disk")
+    expect(secretRefreshClass({ identity: { source: "mcp", origin: "codepuppy", name: "codepuppy_hub_status" }, authority: { kind: "not-asserted" } })).toBe("may-mutate-disk")
+    expect(secretRefreshClass(undefined)).toBe("may-mutate-disk")
   })
 })

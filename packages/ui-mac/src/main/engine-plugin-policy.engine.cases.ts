@@ -1,11 +1,13 @@
 import { registerRuntimePluginFixture } from "../../../plugin/test/runtime-plugin-fixture"
 import { admitRuntimePlugin } from "@opencode/plugin/codepuppy-runtime-plugins"
 import { layoutPaths } from "./user-data-layout"
+import { engineGlobalConfigDirectory } from "./engine-paths"
 import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
 import { readCredentialTable, credentialLayout } from "./codepuppy-secret-files"
-// #1713 / ADR-040 后果 4:项目来源的引擎插件跟随生产信任记录;用户全局来源照 OpenCode 原样加载。
-// 样本沿用 #1708 真引擎探针的目录、包缓存、同名别名与通配路径写法。每个插件求值第一行写标记,断言实际执行。
-// 允许臂先跑;两臂的包使用不同版本与缓存地址,避免模块缓存把第二次装载伪装成「没有执行」。
+// #1994 BR-01(ADR-049 2026-12-07 修订):桌面宿主不读项目 opencode.json(c) / .opencode/ 与 HOME 的 ~/.opencode/,
+// 项目允许与否都不装载它们的插件;Code Puppy 自己的引擎全局目录(userData 下的 engine-global)照常装载,用户 codepuppy.jsonc 的
+// plugin.use deny 照常生效。样本沿用 #1708 / #1713 真引擎探针的目录、包缓存、同名别名与通配路径写法,留作反面探针;
+// 每个插件求值第一行写标记,断言实际执行。允许臂先跑;两臂的包使用不同版本与缓存地址,避免模块缓存把第二次装载伪装成「没有执行」。
 // 本文件由同名 .test.ts 在独立子进程中运行,所有 HOME、配置、包缓存、模型请求都在沙箱里。
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import fs from "node:fs"
@@ -32,7 +34,8 @@ const root = path.join(sandbox.root, "cp-1713-plugins")
 const userData = path.join(root, "userdata")
 const ext = path.join(root, "app", "codepuppy-ext")
 const globalRoot = layoutPaths(userData).engine
-const global = path.join(sandbox.home, ".config", "opencode")
+// Code Puppy 的引擎全局目录;独立 OpenCode 的 ~/.config/opencode 在宿主里被排除(ADR-053),不能拿来放 Code Puppy 的全局插件。
+const global = engineGlobalConfigDirectory(userData)
 
 const llm = Bun.serve({
   hostname: "127.0.0.1",
@@ -64,7 +67,7 @@ const PROJECT_MARKERS = [
   "p1-plugins-js", "p1-plugin-ts", "p1-relative", "p1-absolute", "p1-file-url",
   "p1-lookalike-ext", "p1-lookalike-global", "p1-wildcard-lookalike", "ancestor", "p2-plugins-js", "p2-relative",
 ]
-const USER_GLOBAL_MARKERS = ["ext", "global-file", "global-relative", "global-absolute", "home-file", "global-wildcard-literal"]
+const USER_GLOBAL_MARKERS = ["ext", "global-file", "global-relative", "global-absolute", "global-wildcard-literal"]
 
 beforeAll(async () => {
   await assertEngineSandboxed(sandbox)
@@ -164,7 +167,7 @@ for (const arm of ["allowed", "unallowed"] as const) {
     let explicit: ReturnType<typeof writeEngineConfigForFork>["watch"]
     let engine: Awaited<ReturnType<typeof engineWith>>
 
-    test("项目插件:目录、配置条目、自带已同意、自写 allow、上级目录与同名 / 包名 / 通配路径按生产信任生效", async () => {
+    test("项目插件:目录、配置条目、自带已同意、自写 allow、上级目录与同名 / 包名 / 通配路径两臂都不执行;HOME 的 ~/.opencode 插件也不执行", async () => {
       projects = await fixture(arm)
       // 与生产同序(SPEC-engine-config-fence BR-03):main 在 fork 前写显式文件,sidecar 再注入
       explicit = writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialLayout({ userDataPath: (codepuppyBootstrap()).paths.userData }).tables), normalizeEngineConfigDocument).watch
@@ -175,10 +178,11 @@ for (const arm of ["allowed", "unallowed"] as const) {
       await engine.open(projects.p1)
       await engine.open(projects.p2)
       const ran = engine.ran().filter((marker) => PROJECT_MARKERS.includes(marker))
-      expect(ran).toEqual(arm === "allowed" ? [...PROJECT_MARKERS].sort() : [])
+      expect(ran).toEqual([])
+      expect(engine.ran()).not.toContain("home-file")
     }, 90_000)
 
-    test("用户全局:获授权目录与 HOME 插件执行,未托管 npm 说明符不执行;扩展、出厂命令 / 技能与对话照常", async () => {
+    test("Code Puppy 全局:引擎全局目录的插件与配置条目执行,未托管 npm 说明符不执行;扩展、出厂命令 / 技能与对话照常", async () => {
       const ran = engine.ran()
       expect(ran).toEqual(expect.arrayContaining(USER_GLOBAL_MARKERS))
       for (const marker of ["global-package", "user-package", "p1-package", "p1-same-name-package"]) expect(ran).not.toContain(marker)

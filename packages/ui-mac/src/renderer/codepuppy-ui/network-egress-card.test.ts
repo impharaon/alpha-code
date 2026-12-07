@@ -265,6 +265,8 @@ test("the window host lists while the dock has no bound local session viewer, an
   // 自动化引擎上的会话:停靠区绑不上本机会话,窗口级宿主列出这张卡。
   expect(dock.querySelector("[data-network-egress-cards]")).toBeNull()
   expect(windowHost()?.textContent).toContain("oauth.example.com:443")
+  // #1994:Portal 出了外壳,宿主自己带 `ui-root`,卡里的设计系统规则与停靠区一样生效。
+  expect(windowHost()?.classList.contains("ui-root")).toBe(true)
   // 换到本机会话:停靠区绑上观看者并列出卡,窗口级宿主让开。
   setIdentity({ serverKey: "sidecar", directory: "/project", sessionID: "ses_a" })
   await flush()

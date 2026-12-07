@@ -196,7 +196,17 @@ const diffs = [
   { file: "src/a.ts", status: "modified", patch: "+a", additions: 1, deletions: 0 },
   { file: "src/b.ts", status: "added", patch: "+b", additions: 1, deletions: 0 },
 ]
-type Scene = { inbox: unknown[]; forms: unknown[]; active: Record<string, unknown>; ptys: unknown[]; diffs: unknown[]; roots?: string[]; projects?: unknown[] }
+type Scene = {
+  inbox: unknown[]
+  forms: unknown[]
+  active: Record<string, unknown>
+  ptys: unknown[]
+  diffs: unknown[]
+  roots?: string[]
+  projects?: unknown[]
+  /** 撤回排队输入的请求在这里挂住,直到测试放行(#1994「退回编辑」途中换会话)。 */
+  cancelGate?: Promise<void>
+}
 const defaultScene = (): Scene => ({
   inbox: [{ id: "inb_1", type: "user", payload: { text: "之后再跑一遍测试" }, delivery: "queue", time: { created: 5 } }],
   forms: [
@@ -214,7 +224,7 @@ const defaultScene = (): Scene => ({
 })
 
 function sceneRoutes(scene: Scene): EngineRoute[] {
-  const json = (value: unknown) => Response.json(value)
+  const json = (value: unknown, status = 200) => Response.json(value, { status })
   return [
     ["GET", /^\/api\/session\/active$/, () => json({ data: scene.active })],
     ["GET", /^\/api\/project$/, () => json(scene.projects ?? [])],
@@ -222,10 +232,13 @@ function sceneRoutes(scene: Scene): EngineRoute[] {
     ["GET", /^\/api\/session\/([^/]+)\/message$/, (_, m) => json({ data: m[1] === SESSION ? [...turn].reverse() : [], cursor: {} })],
     ["GET", /^\/api\/session\/([^/]+)\/inbox$/, (_, m) => json({ data: m[1] === SESSION ? scene.inbox : [] })],
     // 撤回一条排队输入:只改收件箱,不推任何引擎事件 —— 排队栏要靠动作做完后的重读更新。
-    ["DELETE", /^\/api\/session\/([^/]+)\/inbox\/([^/]+)$/, (_, m) => {
+    ["DELETE", /^\/api\/session\/([^/]+)\/inbox\/([^/]+)$/, async (_, m) => {
+      await scene.cancelGate
       scene.inbox = (scene.inbox as Array<{ id: string }>).filter((item) => item.id !== m[2])
       return new Response(null, { status: 204 })
     }],
+    // 「退回编辑」撤回后确认这条没送达:没送达的排队项在会话里查不到同 id 的消息(#1994)。
+    ["GET", /^\/api\/session\/([^/]+)\/message\/([^/]+)$/, (_, m) => json({ _tag: "MessageNotFoundError", messageID: m[2], message: "not found" }, 404)],
     ["GET", /^\/api\/session\/([^/]+)\/diff$/, (_, m) => json({ data: m[1] === SESSION ? scene.diffs : [] })],
     ["GET", /^\/api\/session\/([^/]+)$/, (_, m) => json({ data: m[1] === CHILD ? session(CHILD, SESSION) : session(m[1]!) })],
     ["GET", /^\/api\/form$/, () => json({ data: scene.forms })],
@@ -471,6 +484,32 @@ describe("切换会话各自保留未发送的草稿", () => {
     await waitFor(() => expect(input(shell.host)?.value).toBe("QA 第二会话草稿"))
     expect(thumbs(shell.host)).toBe(0)
     expect(shell.engine.calls.filter((call) => /\/prompt$/.test(call.path))).toEqual([])
+  })
+
+  // #1994:撤回在途时换到会话 B —— 原文回到发起它的会话 A(接在 A 的暂存草稿后),不写进 B 的输入框。
+  // 反向验证:dock 不按发起会话分辨、照旧读写眼前的输入框 ⇒ B 的输入框被写成「B 的草稿 + 原文」,本条转红。
+  test("#1994 「退回编辑」撤回途中换会话:原文回到发起的会话,眼前会话的输入框不动", async () => {
+    let release!: () => void
+    const shell = await mountShell({ ...defaultScene(), forms: [], roots: [SESSION, OTHER], cancelGate: new Promise<void>((resolve) => (release = resolve)) })
+    await waitFor(() => expect(workspace(shell.host)?.querySelector('section[aria-label="排队的输入"]')).toBeTruthy())
+    await waitFor(() => expect(input(shell.host) !== null).toBe(true))
+    typeDraft(input(shell.host)!, "A 的草稿")
+    click(workspace(shell.host)!.querySelector('section[aria-label="排队的输入"] [aria-label="排队消息操作"]'))
+    await waitFor(() => expect(document.querySelector("[role='menu']:not([data-closed])")).not.toBeNull())
+    click([...document.querySelectorAll("[role='menu']:not([data-closed]) [role='menuitem']")].find((item) => text(item) === "退回编辑"))
+    await waitFor(() => expect(shell.engine.calls.some((call) => /\/inbox\/inb_1$/.test(call.path))).toBe(true))
+
+    await switchTo(shell, OTHER)
+    // B 的输入框(窗口级暂存里可能还留着上一条用例给 B 的草稿,所以不假设它是空的,直接改写)。
+    await waitFor(() => expect(input(shell.host) !== null && input(shell.host)!.value !== "A 的草稿").toBe(true))
+    typeDraft(input(shell.host)!, "B 的草稿")
+    release()
+    await waitFor(() => expect(shell.engine.calls.some((call) => /\/message\/inb_1$/.test(call.path))).toBe(true))
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(input(shell.host)?.value).toBe("B 的草稿")
+
+    await switchTo(shell, SESSION)
+    await waitFor(() => expect(input(shell.host)?.value).toBe("A 的草稿\n之后再跑一遍测试"))
   })
 
   test("超过两万字的未发送草稿,切到别的会话再回来一字不少(输入框本身不限长)", async () => {

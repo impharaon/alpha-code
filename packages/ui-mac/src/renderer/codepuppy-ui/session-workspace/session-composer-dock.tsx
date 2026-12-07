@@ -37,6 +37,7 @@ import {
 } from "./session-dock-core"
 import { SessionDock, createInboxQueue, inboxApiOf, inboxEventOf, type InboxQueue, type QueuedItem, type SubagentCard } from "../../features/session-dock"
 import { SessionQuestionCard } from "./session-question-card"
+import type { ComposerDraftSnapshot } from "../new-session-draft-stash"
 import { recordSessionSlashOrigin } from "./session-slash-origin"
 import { identityKey } from "./session-workspace-core"
 import type { CodePuppySessionLiveContext } from "./session-workspace-shell"
@@ -240,16 +241,37 @@ export function SessionComposerDock(props: {
         .then(() => (inbox() === queue ? refresh?.() : undefined))
   }
 
+  /**
+   * 退回编辑(#1994):结果只回到发起它的那个会话。撤回在途时用户换到别的会话 —— 原会话的输入框已卸载、草稿进了窗口级暂存
+   * (`sessionDraftStash`,键 = 会话身份三元组),原文就接在那份暂存草稿后面,回到原会话时随草稿出现;不写进眼前这个会话的输入框,
+   * 也不抢它的焦点。
+   */
   const takeBack = (id: string) =>
     queuedAction(async (queue) => {
-      const port = composerDraft
-      if (!port && !props.requestEdit) return
-      const merged = await queue.takeBack(id, () => (composerDraft ?? port)?.read() ?? "")
+      const origin = identity()
+      const originKey = origin ? identityKey(origin) : undefined
+      if (!originKey) return
+      const current = () => {
+        const bound = identity()
+        return bound !== undefined && identityKey(bound) === originKey
+      }
+      if (!composerDraft && !props.requestEdit) return
+      let stashed: ComposerDraftSnapshot | undefined
+      const merged = await queue.takeBack(id, () => {
+        if (current() && composerDraft) return composerDraft.read()
+        stashed = draftStash.restore(originKey)
+        return stashed?.text ?? ""
+      })
       if (merged === undefined) return
-      const target = composerDraft ?? port
-      if (!target) return props.requestEdit?.(merged)
-      target.write(merged)
-      composerFocus?.()
+      if (current()) {
+        if (composerDraft) {
+          composerDraft.write(merged)
+          composerFocus?.()
+          return
+        }
+        if (!stashed) return props.requestEdit?.(merged)
+      }
+      draftStash.capture(originKey, { mentions: [], attachments: [], pendingReads: [], ...stashed, text: merged })
     })
 
   // `#1399`:两个投影都已按当前身份收窄(feed 随身份重建、question 按 sessionID 读),发布值天然 I8;

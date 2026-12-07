@@ -182,3 +182,16 @@ last_reviewed: 2026-12-07
 - **其它接口变化**：`DocumentPreviewFrame` 只剩 `title`（读屏区域名）、`isolated`、`status`、`children`，`PreviewHistory` 类型从 `frames.tsx` 移除；`native-document.tsx` 导出 `stepZoom` 给菜单算缩小 / 放大是否到头；`native-slot.tsx` 导出 `createBoundsTracker`，一开始就是零尺寸不认领。新增 i18n 键 `codepuppy.preview.menu.*`（11 个，中英）与 `scan` 图标（「原始大小」）。
 - **表外测试改动**：`codepuppy-ui/session-rail/files/files-test-runtime.tsx`（`previewActions` 选项挂真 preview store）、`test-component/file-viewer.cases.ts`（happy-dom 无布局，给 `.pv-native-slot` 打桩矩形；缩放改经「⋯」菜单 4 条）、`test-component/home-right-panel.cases.ts`（文件行选择器改为树行）、`test-component/session-preview-surfaces.cases.ts`（三行头不在、「⋯」翻历史、树行 ↑ / ↓ / 回车）。
 - **反向实测**：`native-slot` 的 `sameBounds` 不比 x / y ⇒ 平移用例转红；右栏「上一个文件」接成 `store.forward` ⇒ 「#1911 会话三块界面真组件」转红。两处都已改回。
+
+**审计 R1 修复（Codex 独立审计 9 项，一次提交）**
+
+- **#1 没带 metadata 的询问拿不到作用域**：引擎建请求时用的是发起方传进来的 metadata 对象（`core/src/permission.ts` 的 `request()` 读 `input.metadata`），`FileAccess.authorizeRead` 对工作区外的读不传，ext 的 evaluate 钩子没有对象可写；`core/src/file-access.ts` 不在接管面，不改。所以作用域改由审批卡宿主补：`permission-watcher.tsx` 按请求所属会话的 `projectID` 经共享的 `approvalScopeOfProject` 算（与 ext 的 `policyWorkspace` 同一条映射，`global` ⇒ 用户全局），作为 `PermissionDialog` 的 `fallbackScope`；请求自带作用域时仍以它为准。派单要的「register-policy 证明作用域进了待审请求」在不改引擎的前提下做不到，证据改在 `PermissionDialog.test.ts`（无作用域只有两键、有宿主作用域三键并记到那里，去掉回退即红）。这类请求的风险分类仍是「风险未知」（审计前已如此，同一原因）。
+- **#2 git 项目里也看用户全局规则**：`loadCapabilityRules` 改为可读多个分区，顺序由共享的 `capabilityRuleWorkspaces` 给（项目分区、再用户全局）；deny 与每次确认在更前面判。测试 Location 是引擎的 `global` 项目，`register-policy.test.ts` 的 `setup` 加 `projectID` 选项，经原型包一层的插件上下文让 ext 看到 git 项目。
+- **#3 拨号途中撤销租约**：拨号前把这次尝试挂在租约下（撤销即中止拨号），拿到 socket 后再判一次准入；租约没了就关掉上游、回 403（`lease-revoked`），不回 200。
+- **#4 设置页实时刷新**：窗口内 `CustomEvent`（名字 `TOOL_POLICY_CHANGED_EVENT` 放在 `tool-policy-wire.ts`，不过 preload）；审批卡「始终允许」保存成功、设置页自己写入或重置成功都发，设置页打开时订阅，自己发的不重复读，没在看这一节时只作废缓存。
+- **#5 撤回回 204 不等于撤回成功**：`InboxApi` 加 `delivered`（会话里有同 id 的消息即已送达，经 `session.message.get`），队列也记下收到过的 delivered 事件；已送达则「退回编辑」不交回原文。确认这一步本身失败时照样交回 —— 原文只在这里，宁可让用户看见再决定，不悄悄丢掉。
+- **#6 退回编辑绑定发起会话**：撤回前定格发起会话的身份键；完成时仍在原会话就读写输入框并聚焦，已换走就接到窗口级草稿暂存（`sessionDraftStash`）里原会话的那份，回原会话时随草稿出现，不碰眼前会话、不抢焦点。
+- **#7 「⋯」菜单让开原生视图**：菜单开着时经 `codepuppy-ui/modal-presence` 的 `enterModal` 上报（原生视图协调器已订阅它），关上或随页签栏卸掉即撤回；`modal-presence.ts` 文件头的生产者清单补上这一项（表外文件，只改注释）。
+- **#8**：`PermissionDialog` 与窗口级出网宿主的 Portal 包层加 `ui-root`。**#9**：`Tree` 的 Tab 入口只从还在的行里取（焦点行 → 选中行 → 第一行）。
+- **表外文件**：`codepuppy-ui/{permission-watcher.tsx,modal-presence.ts}`、`main/network-egress-proxy.ts`、`test-component/{session-mounted-slots,design-system}.cases.ts`（假引擎加「消息查不到」与可挂住的撤回；设计系统加 Tree 用例）、`renderer/subprocess-cases.test.ts`（设计系统 26→27、会话槽位 10→11）。
+- **反向实测（逐项改回缺陷态再跑，均转红后复原）**：#1 去掉 `fallbackScope` 回退；#2 只读项目分区；#3 拨号不挂租约、不复核（回 200）；#4 不订阅；#5 不看送达；#6 不分辨发起会话（B 的输入框被写入）；#7 不上报；#9 旧的 Tab 入口算法。

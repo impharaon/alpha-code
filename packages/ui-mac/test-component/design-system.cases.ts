@@ -252,6 +252,25 @@ describe("Tabs.fill(#1929)", () => {
   })
 })
 
+describe("Tree 的 Tab 入口(#1994)", () => {
+  // 只有一行在 Tab 序里(roving tabindex)。刷新后焦点所在的那一行没了,第一行接过 Tab 入口,键盘照样进得了树。
+  test("焦点所在的行在刷新后消失:第一行变成唯一 tabIndex=0 的行", async () => {
+    const node = (id: string) => ({ id, label: id })
+    const [nodes, setNodes] = createSignal([node("a.md"), node("b.md"), node("c.md")])
+    mount(() => ds.Tree({ label: "文件", get nodes() { return nodes() }, onSelect: () => {} }))
+    await flush()
+    const row = (id: string) => host.querySelector<HTMLElement>(`[data-tree-id="${id}"]`)!
+    const stops = () => [...host.querySelectorAll<HTMLElement>("[role='treeitem']")].filter((item) => item.tabIndex === 0).map((item) => item.dataset.treeId)
+    row("a.md").focus()
+    row("a.md").dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }))
+    await flush()
+    expect(stops()).toEqual(["b.md"])
+    setNodes([node("a.md"), node("c.md")])
+    await flush()
+    expect(stops()).toEqual(["a.md"])
+  })
+})
+
 describe("左栏调宽与项目标题(#1927)", () => {
   const sep = () => host.querySelector<HTMLElement>(".ui-app-shell [role='separator']")
   const shellRoot = () => host.querySelector<HTMLElement>(".ui-app-shell")!

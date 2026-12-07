@@ -725,6 +725,41 @@ test("#1994 连接器尝试的「允许一次」租约:隧道归在租约下,撤
   } finally { service.close() }
 })
 
+test("#1994 拨号途中撤销租约:不回 200,已拨通的上游当场关掉", async () => {
+  const target = await withTarget()
+  let leaseActive = true
+  let revokeListener: ((leaseId: string) => void) | undefined
+  let releaseDial!: () => void
+  const dialGate = new Promise<void>((resolve) => { releaseDial = resolve })
+  let dialStarted!: () => void
+  const dialing = new Promise<void>((resolve) => { dialStarted = resolve })
+  let upstream: net.Socket | undefined
+  const { proxy, logs } = await startProxy({
+    authorize: () => false,
+    requestGrant: async () => { throw new Error("a leased destination is not asked again") },
+    leaseFor: () => (leaseActive ? "lease_a" : undefined),
+    onLeaseRevoked: (listener) => { revokeListener = listener; return () => { revokeListener = undefined } },
+    // Ignores the abort signal on purpose: the proxy must still refuse once the socket comes back.
+    dial: async (_parsed, routes) => {
+      dialStarted()
+      await dialGate
+      upstream = net.connect(target.port, "127.0.0.1")
+      await new Promise<void>((resolve) => upstream!.once("connect", () => resolve()))
+      return { socket: upstream, route: routes[0]! }
+    },
+  })
+  const response = rawRequest(proxy.port, `CONNECT api.example.com:${target.port} HTTP/1.1\r\nHost: api.example.com:${target.port}\r\n\r\n`)
+  await dialing
+  leaseActive = false
+  revokeListener?.("lease_a")
+  releaseDial()
+  const result = await response
+  expect(result.status).toBe(403)
+  expect(logs.some((record) => record.event === "egress.connect" && record.verdict === "allow")).toBe(false)
+  await new Promise<void>((resolve) => (upstream!.destroyed ? resolve() : upstream!.once("close", () => resolve())))
+  expect(upstream!.destroyed).toBe(true)
+})
+
 // Use real HTTP streams; protocol framing is covered by the MCP runtime's SDK transport case.
 test("plugin loopback HTTP requires its endpoint capability and revocation closes the stream", async () => {
   const { publishPluginMcpProxies, pluginMcpFetch } = await import("@opencode/util/codepuppy-plugin-mcp")

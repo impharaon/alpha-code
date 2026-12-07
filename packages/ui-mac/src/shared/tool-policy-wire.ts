@@ -57,6 +57,13 @@ export type ApprovalScope =
   | { kind: "user"; workspaceKey: typeof USER_GLOBAL_WORKSPACE }
 export const APPROVAL_SCOPE_KEY = "codepuppyApprovalScope"
 
+/**
+ * 窗口内的「工具与网络」变化通知(#1994):审批卡的「始终允许」或设置页的写入成功后,渲染进程发一个同名
+ * `CustomEvent`(`detail.origin` = 发出方),打开着的设置页据此静默重读。不过 preload,也不跨窗口。
+ */
+export const TOOL_POLICY_CHANGED_EVENT = "codepuppy:tool-policy-changed"
+export type ToolPolicyChangedDetail = { origin: string }
+
 export function parseApprovalScope(value: unknown): ApprovalScope | undefined {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined
   const record = value as Record<string, unknown>
@@ -123,6 +130,21 @@ export function approvalScopeOfWorkspace(workspace: string): ApprovalScope {
   return workspace === USER_GLOBAL_WORKSPACE
     ? { kind: "user", workspaceKey: USER_GLOBAL_WORKSPACE }
     : { kind: "project", projectID: workspace, workspaceKey: workspace }
+}
+
+/** 引擎项目 id → 策略分区键:非 git 位置是引擎的 `global` 项目,归用户全局。ext(请求的 Location)与审批卡宿主(会话的项目)共用这一条。 */
+export function workspaceOfProject(projectID: string): string {
+  return projectID === "global" ? USER_GLOBAL_WORKSPACE : projectID
+}
+
+export const approvalScopeOfProject = (projectID: string): ApprovalScope => approvalScopeOfWorkspace(workspaceOfProject(projectID))
+
+/**
+ * 一次询问要看哪些分区里的「始终允许」(DESIGN §4.5.1:`managed-deny > every-time > project > user-global > default`)。
+ * 规则只有 allow,deny 与每次确认在更前面判,所以 git 项目里依次看项目分区与用户全局分区即是这个顺序;非 git 位置只有用户全局。
+ */
+export function capabilityRuleWorkspaces(scope: ApprovalScope): readonly string[] {
+  return scope.kind === "project" ? [scope.workspaceKey, USER_GLOBAL_WORKSPACE] : [USER_GLOBAL_WORKSPACE]
 }
 
 /**

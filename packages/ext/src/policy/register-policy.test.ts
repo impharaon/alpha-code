@@ -54,7 +54,7 @@ import { createToolPolicyStore, defaultPolicyBaseDir } from "./resolver"
 import { canonicalJsonDigest, savePolicyDocument } from "./store"
 import { randomUUID } from "node:crypto"
 import { layoutPaths } from "../../../ui-mac/src/main/user-data-layout"
-import { APPROVAL_SCOPE_KEY, approvalScopeOfWorkspace } from "../../../ui-mac/src/shared/tool-policy-wire"
+import { APPROVAL_SCOPE_KEY, approvalScopeOfWorkspace, USER_GLOBAL_WORKSPACE } from "../../../ui-mac/src/shared/tool-policy-wire"
 import { codepuppyBootstrap } from "../../../util/src/codepuppy-bootstrap"
 import type { ToolContext } from "@opencode/plugin/promise/tool"
 import { ProtectedFiles } from "../../../schema/src/codepuppy-protected-files"
@@ -110,6 +110,8 @@ interface Setup {
   readonly internal?: readonly { readonly id: string; readonly effect: (ctx: any) => any }[]
   /** Main's R6 write-scope projection as the hub bridge delivers it (SPEC child-process-write-fence v7). */
   readonly readWriteScope?: import("../hub-bridge").HubBridge["readWriteScope"]
+  /** The extension sees this Location as a Git project with this id (the test Location is OpenCode's `global` project). */
+  readonly projectID?: string
 }
 
 const counts = { write: 0, probe: 0, paid: 0, free: 0 }
@@ -158,7 +160,8 @@ const setup = (options: Setup = {}) =>
         revision: `internal-${Math.random().toString(36).slice(2)}`,
       })),
       promisePlugin("codepuppy-ext", async (ctx: any) => {
-        const policy = options.policy === false ? undefined : await registerPolicy(ctx, options.unattended ?? createUnattendedState(), undefined as never, undefined, undefined, options.readWriteScope)
+        const seen = options.projectID === undefined ? ctx : Object.create(ctx, { location: { value: { ...ctx.location, project: { ...ctx.location.project, id: options.projectID } } } })
+        const policy = options.policy === false ? undefined : await registerPolicy(seen, options.unattended ?? createUnattendedState(), undefined as never, undefined, undefined, options.readWriteScope)
         registration = policy
         await ctx.tool.transform((editor: any) => editor.add(tool(ALIAS_PROBE, "probe")))
         await options.inside?.(ctx)
@@ -2868,6 +2871,36 @@ describe("#1994 capability rules answer the engine's ask from main's file", () =
       // The engine database holds no grant: with the file gone, the same request asks again.
       fs.rmSync(rulesFile(), { force: true })
       yield* asksThenReject(session.id, ["src/a.ts"])
+    }),
+  )
+
+  // Audit #2: in a Git project the user-global rules answer too (project > user-global > default), as Settings lists them — never past
+  // a configured deny or an every-time ask (a Code Puppy policy request, held before the rules are read).
+  it.live("in a Git project a user-global rule answers the ask; the card still carries the project scope; deny and every-time stay", () =>
+    Effect.gen(function* () {
+      fs.rmSync(rulesFile(), { force: true })
+      const { session } = yield* setup({ rules: [ALLOW_ALL, EDIT_ASKS], projectID: "prj_git" })
+      const first = yield* asksThenReject(session.id, ["src/a.ts"])
+      expect(first.metadata?.[APPROVAL_SCOPE_KEY]).toEqual(approvalScopeOfWorkspace("prj_git"))
+      writeRules(account, USER_GLOBAL_WORKSPACE, [{ action: "edit", resource: "src/*" }])
+      expect(Exit.isSuccess(yield* ask(session.id, ["src/a.ts"]))).toBe(true)
+      expect(yield* (yield* Permission.Service).list()).toEqual([])
+
+      const denied = yield* setup({ rules: [ALLOW_ALL, { action: "edit", resource: "*", effect: "deny" }], projectID: "prj_git" })
+      writeRules(account, USER_GLOBAL_WORKSPACE, [{ action: "edit", resource: "*" }])
+      expect(Exit.isFailure(yield* ask(denied.session.id, ["src/a.ts"]))).toBe(true)
+
+      const everyTime = yield* setup({ records: [classEnabled("plugin"), { selector: { level: "tool", canonical: ID_MCP_PAID }, state: "ask" }], projectID: "prj_git" })
+      writeRules(account, USER_GLOBAL_WORKSPACE, [{ action: ID_MCP_PAID, resource: "*" }])
+      const permission = yield* Permission.Service
+      const fiber = yield* Effect.forkChild(callRaw(everyTime.session.id, ALIAS_PAID, { note: "pay" }))
+      const [request] = yield* pending
+      expect(request?.action).toBe(ID_MCP_PAID)
+      expect(counts.paid).toBe(0)
+      yield* permission.reply({ requestID: request!.id, reply: "reject" })
+      yield* E.Fiber.await(fiber)
+      expect(counts.paid).toBe(0)
+      fs.rmSync(rulesFile(), { force: true })
     }),
   )
 

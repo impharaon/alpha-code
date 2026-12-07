@@ -38,6 +38,11 @@ export type InboxApi = {
   setDelivery(sessionID: string, inboxID: string, delivery: InboxDelivery): Promise<void>
   /** 打断当前回合并续跑,让 steer 的那一条在安全边界送达。 */
   interrupt(sessionID: string): Promise<void>
+  /**
+   * 这一条是否已经送达(送达后它是会话里同 id 的一条消息)。引擎对「已送达再取消」也回 204(服务端吞掉冲突),
+   * 「退回编辑」靠它分辨真撤回与已经发出。
+   */
+  delivered(sessionID: string, inboxID: string): Promise<boolean>
 }
 
 export function inboxApiOf(api: EngineApi): InboxApi {
@@ -46,6 +51,14 @@ export function inboxApiOf(api: EngineApi): InboxApi {
     cancel: async (sessionID, inboxID) => void (await api.session.inbox.cancel({ sessionID, inboxID })),
     setDelivery: async (sessionID, inboxID, delivery) => void (await api.session.inbox.update({ sessionID, inboxID, delivery })),
     interrupt: async (sessionID) => void (await api.session.interrupt({ sessionID, resume: true })),
+    delivered: (sessionID, inboxID) =>
+      api.session.message.get({ sessionID, messageID: inboxID }).then(
+        () => true,
+        (error: unknown) => {
+          if (typeof error === "object" && error !== null && "_tag" in error && error._tag === "MessageNotFoundError") return false
+          throw error
+        },
+      ),
   }
 }
 
@@ -78,6 +91,8 @@ export function createInboxQueue(input: { api: InboxApi; sessionID: string; onCh
   let buffered: InboxEvent[] | undefined
   /** 正在处理的行:只挡这一行的重复点击,别的行与草稿不受影响。 */
   const pending = new Set<string>()
+  /** 收到过 delivered 事件的条目:「退回编辑」不把它们交回输入框。 */
+  const delivered = new Set<string>()
   const pendingListeners = new Set<(ids: ReadonlySet<string>) => void>()
   const set = (next: readonly QueuedItem[]) => {
     if (next === items) return
@@ -126,6 +141,7 @@ export function createInboxQueue(input: { api: InboxApi; sessionID: string; onCh
     },
     refresh,
     apply(event: InboxEvent) {
+      if (event.type === "session.inbox.delivered" && event.data.sessionID === input.sessionID) delivered.add(event.data.inboxID)
       if (buffered) buffered.push(event)
       else set(applyInboxEvent(items, input.sessionID, event))
     },
@@ -155,7 +171,9 @@ export function createInboxQueue(input: { api: InboxApi; sessionID: string; onCh
       }),
     remove: (id: string) => track(id, () => input.api.cancel(input.sessionID, id).catch(failed)),
     /**
-     * 退回编辑:取消成功之后才读草稿(等待期间新打的字不丢),原文接在草稿后面;取消失败(已经送达)时不交回,免得同一句发两次。
+     * 退回编辑:取消成功之后才读草稿(等待期间新打的字不丢),原文接在草稿后面;取消失败时不交回,免得同一句发两次。
+     * 引擎对已经送达的那一条取消也回 204:取消之后再确认它没送达(收到过 delivered 事件,或会话里已有这条消息,就不交回)。
+     * 确认这一步本身失败时照样交回 —— 原文只在这里,宁可让用户看见再决定,也不悄悄丢掉。
      */
     takeBack: (id: string, readDraft: () => string) =>
       track(id, async () => {
@@ -163,6 +181,8 @@ export function createInboxQueue(input: { api: InboxApi; sessionID: string; onCh
         if (!item) return undefined
         await input.api.cancel(input.sessionID, id).catch(failed)
         set(items.filter((entry) => entry.id !== id))
+        const sent = delivered.has(id) || (await input.api.delivered(input.sessionID, id).catch(() => false))
+        if (sent || delivered.has(id)) return undefined
         const draft = readDraft()
         return draft ? `${draft}\n${item.text}` : item.text
       }),

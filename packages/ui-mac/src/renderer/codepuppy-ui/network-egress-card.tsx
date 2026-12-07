@@ -76,7 +76,8 @@ function WindowNetworkEgressLayer(props: { api: NetworkEgressApi }) {
   // 宿主里最后一张卡落定退场、而焦点正在宿主内:焦点先交回对话框,不掉回 body。
   const empty = () => { if (host?.contains(document.activeElement)) returnFocusToDialog(document, 1) }
   return (
-    <div ref={(element) => (host = element)} class="a-network-egress-host" {...{ [MODAL_EXEMPT_ATTR]: "" }}>
+    // `ui-root`:Portal 出了外壳,设计系统的作用域规则与令牌在这里重新生效,窗口级的卡与停靠区里的一样(#1994)。
+    <div ref={(element) => (host = element)} class="ui-root a-network-egress-host" {...{ [MODAL_EXEMPT_ATTR]: "" }}>
       <span ref={(element) => guards.push(element)} data-dialog-focus-guard="start" tabIndex={-1} onFocus={() => returnFocusToDialog(document, -1)} />
       <NetworkEgressCards viewer={{ kind: "window" }} api={props.api} onEmpty={empty} />
       <span ref={(element) => guards.push(element)} data-dialog-focus-guard="end" tabIndex={-1} onFocus={() => returnFocusToDialog(document, 1)} />

@@ -20,7 +20,7 @@ import { dict as en } from "../i18n/en"
 import { dict as zh } from "../i18n/zh"
 import { toApprovalRequest } from "../services/engine-approvals"
 import { classifyPermissionRequest } from "../../../../ext/src/policy/risk"
-import { APPROVAL_SCOPE_KEY, type ApprovalScope } from "../../shared/tool-policy-wire"
+import { APPROVAL_SCOPE_KEY, approvalScopeOfProject, TOOL_POLICY_CHANGED_EVENT, type ApprovalScope } from "../../shared/tool-policy-wire"
 
 type TestRuntime = {
   createComponent: typeof createComponent
@@ -121,7 +121,7 @@ type Decision = "deny" | "allow_once" | "allow_always"
 function mount(
   onSubmit: (command: PermissionV2DecisionCommand) => Promise<PermissionV2DecisionReceipt>,
   permissionRequest = request,
-  options: { composer?: boolean; saveToolPolicy?: SaveToolPolicy; directoryContext?: { server: string; origin: string } } = {},
+  options: { composer?: boolean; saveToolPolicy?: SaveToolPolicy; directoryContext?: { server: string; origin: string }; fallbackScope?: ApprovalScope } = {},
 ) {
   const textarea = document.createElement("textarea")
   if (options.composer !== false) {
@@ -140,6 +140,7 @@ function mount(
         directoryContext: options.directoryContext,
         onSubmit,
         saveToolPolicy: options.saveToolPolicy ?? (async () => ({ ok: true as const })),
+        fallbackScope: options.fallbackScope,
       }),
     host,
   )
@@ -439,6 +440,8 @@ describe("Alpha Permission real Solid render", () => {
     const panel = document.querySelector<HTMLElement>("[data-codepuppy-permission-panel]")!
     expect(panel).not.toBeNull()
     expect(panel.closest<HTMLElement>(".a-permission-panel-root")!.dataset.anchored).toBe("window")
+    // #1994:Portal 出了外壳,包层自己带 `ui-root`,设计系统的作用域规则与令牌和停靠区里的卡一样生效。
+    expect(panel.closest<HTMLElement>(".a-permission-panel-root")!.classList.contains("ui-root")).toBe(true)
     expect(decisions()).toEqual(["deny", "allow_once", "allow_always"])
     expect((document.activeElement as HTMLElement | null)?.dataset.permissionDecision).toBe("allow_once")
   })
@@ -1121,4 +1124,34 @@ test("external directory grant failure keeps the original request unanswered", a
   decision("allow_once").click();await flush()
   expect(replies).toBe(0)
   expect(document.querySelector('[role="alert"]')).not.toBeNull()
+})
+
+// #1994 审计 #1:读工作区外的文件时,引擎的文件夹询问没带 metadata(发起方没传),ext 写不进作用域。宿主按会话的项目给作用域:
+// 有它就是三键、「始终允许」记到那个项目;没有就只有两键(不猜)。保存成功后发窗口内的变化通知,打开着的设置页据此重读。
+test("#1994 请求没带作用域:宿主给的会话项目作用域让「始终允许」出现并记到那里;没有就只有两键", async () => {
+  const outside: PermissionV2Request = { ...request, id: "per_ext_read", action: "external_directory", resources: ["/outside/*"], save: ["/outside/*"] }
+  Reflect.deleteProperty(outside, "metadata")
+  mount(async (command) => receipt(command, outside), outside)
+  await flush()
+  expect(decisions()).toEqual(["deny", "allow_once"])
+  for (const dispose of disposers.splice(0)) dispose()
+  document.body.innerHTML = ""
+
+  const scope = approvalScopeOfProject("prj_beta")
+  expect(approvalScopeOfProject("global")).toEqual({ kind: "user", workspaceKey: "user-global" })
+  const writes: SaveInput[] = []
+  const changed: unknown[] = []
+  const listen = (event: Event) => void changed.push((event as CustomEvent).detail)
+  window.addEventListener(TOOL_POLICY_CHANGED_EVENT, listen)
+  try {
+    mount(async (command) => receipt(command, outside), outside, { fallbackScope: scope, saveToolPolicy: async (input) => (writes.push(input), { ok: true }) })
+    await flush()
+    expect(decisions()).toEqual(["deny", "allow_once", "allow_always"])
+    decision("allow_always").click()
+    await flush()
+    expect(writes).toEqual([{ capabilityScope: scope, rules: [{ action: "external_directory", resource: "/outside/*", effect: "allow" }] }])
+    expect(changed).toEqual([{ origin: "approval" }])
+  } finally {
+    window.removeEventListener(TOOL_POLICY_CHANGED_EVENT, listen)
+  }
 })

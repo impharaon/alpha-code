@@ -12,11 +12,13 @@
 // 收紧畅通,放宽有闸:询问 / 停用一点即存;class / service 层「启用」先弹行内确认(broad intent 明示
 // 未来成员),service / tool 层的启用写入携带 inventory 给出的**当前** bindingDigest,class 层不带 ——
 // 这条由 wire schema 在引擎侧再执行一次(400),本文件不是最后一道。
-import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js"
+import { createEffect, createMemo, createSignal, createUniqueId, For, on, onCleanup, Show } from "solid-js"
 import {
+  TOOL_POLICY_CHANGED_EVENT,
   USER_GLOBAL_WORKSPACE,
   type CapabilityRuleEntry,
   type CapabilityScopeRules,
+  type ToolPolicyChangedDetail,
   type ToolPolicyScope,
 } from "../../shared/tool-policy-wire"
 import type {
@@ -230,6 +232,21 @@ export function CodePuppySettingsTools(props: {
     ),
   )
 
+  // #1994:审批卡的「始终允许」(或另一个设置面)写成功后,打开着的这一面马上重读;自己发的不重复读。
+  // 没在看这一节时只作废缓存,下次进来再读。
+  const origin = `settings-tools:${createUniqueId()}`
+  const announce = () => window.dispatchEvent(new CustomEvent<ToolPolicyChangedDetail>(TOOL_POLICY_CHANGED_EVENT, { detail: { origin } }))
+  createEffect(() => {
+    if (!props.open) return
+    const changed = (event: Event) => {
+      if ((event as CustomEvent<ToolPolicyChangedDetail>).detail?.origin === origin) return
+      if (props.active && props.directory && loadedFor !== undefined) reload(true)
+      else loadedFor = undefined
+    }
+    window.addEventListener(TOOL_POLICY_CHANGED_EVENT, changed)
+    onCleanup(() => window.removeEventListener(TOOL_POLICY_CHANGED_EVENT, changed))
+  })
+
   const quarantined = () => inventory()?.user.status === "quarantined"
   const managedUnreadable = () => inventory()?.managed.status === "unreadable"
   const readOnly = () => quarantined() || managedUnreadable() || resetting()
@@ -288,6 +305,7 @@ export function CodePuppySettingsTools(props: {
             next.delete(key)
             return next
           })
+          if (result.ok) announce()
           if (!props.open) return
           if (result.ok) {
             setLive(t("codepuppy.settings.toolsSaved"))
@@ -374,6 +392,7 @@ export function CodePuppySettingsTools(props: {
       )
       .then((result) => {
         setResetting(false)
+        if (result.ok) announce()
         if (!props.open) return
         if (result.ok) {
           setLive(t("codepuppy.settings.toolsSaved"))

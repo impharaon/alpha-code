@@ -22,6 +22,7 @@ import type { CodePuppySettingsTools } from "./settings-tools"
 import type { SettingsNetworkEgress } from "./settings-network-egress"
 import type { SettingsSurfaceApi } from "./settings-authority-client"
 import { CODEPUPPY_SETTINGS_DEFAULTS } from "../../shared/settings-adapters"
+import { TOOL_POLICY_CHANGED_EVENT } from "../../shared/tool-policy-wire"
 import type {
   ToolPolicyInventoryV1,
   ToolPolicyRecord,
@@ -734,6 +735,29 @@ describe("#1994 工具与网络:作用域切换与已允许的文件夹与命令
     expect((surfaceApi.toolPolicy.removeRecord as ReturnType<typeof mock>).mock.calls).toEqual([
       [{ capabilityScope: USER_SCOPE, rule: { action: "external_directory", resource: "/Users/kai/Desktop/market-data/*", effect: "allow" } }],
     ])
+  })
+
+  // 审计 #4:设置页开着时在审批卡上点「始终允许」,表马上重读;设置页自己写入也发通知(给别的设置面),但自己不重复读。
+  test("审批卡保存后设置页马上重读;自己写入发出的通知不让自己再读一遍", async () => {
+    const { surfaceApi, inventoryMock } = scopedApi([])
+    const changed: unknown[] = []
+    const listen = (event: Event) => void changed.push((event as CustomEvent).detail)
+    window.addEventListener(TOOL_POLICY_CHANGED_EVENT, listen)
+    try {
+      await openTools(surfaceApi, DIRECTORY, true)
+      expect(inventoryMock.mock.calls.length).toBe(1)
+      window.dispatchEvent(new CustomEvent(TOOL_POLICY_CHANGED_EVENT, { detail: { origin: "approval" } }))
+      await flush()
+      expect(inventoryMock.mock.calls.length).toBe(2)
+      radio(row("builtin::read"), "disabled").click()
+      await flush()
+      await flush()
+      // 写入成功:自己重读一次(3),发出的通知不再触发第四次。
+      expect(inventoryMock.mock.calls.length).toBe(3)
+      expect(changed.filter((detail) => (detail as { origin: string }).origin !== "approval").length).toBe(1)
+    } finally {
+      window.removeEventListener(TOOL_POLICY_CHANGED_EVENT, listen)
+    }
   })
 
   test("能力规则文件读不出来:表上方明说读不出来,不当成空", async () => {

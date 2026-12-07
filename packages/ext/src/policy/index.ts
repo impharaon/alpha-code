@@ -1,7 +1,7 @@
 import { UNSANDBOXED_AGENT } from "../../../ui-mac/src/shared/permission-tier"
 import { NOTHING_PRODUCED_NOTE, PACKAGE_TOOL_DEPENDENCY_ID, renderWrapper } from "../context-injection"
 import { canonicalJsonDigest, capabilityRulesAllow, loadCapabilityRules } from "./store"
-import { APPROVAL_SCOPE_KEY, approvalScopeOfWorkspace, USER_GLOBAL_WORKSPACE } from "../../../ui-mac/src/shared/tool-policy-wire"
+import { APPROVAL_SCOPE_KEY, approvalScopeOfWorkspace, capabilityRuleWorkspaces, workspaceOfProject } from "../../../ui-mac/src/shared/tool-policy-wire"
 import { layoutPaths } from "../../../ui-mac/src/main/user-data-layout"
 import { subjectBindingDigest } from "./resolver"
 import { packageToolRule, packageToolCall } from "./identity"
@@ -102,7 +102,7 @@ function dataRoot(env: NodeJS.ProcessEnv) {
  * global project, the default user workspace included) shares the one user-global partition.
  */
 export function policyWorkspace(location: Plugin.Context["location"]): string {
-  return String(location.project.id) === "global" ? USER_GLOBAL_WORKSPACE : String(location.project.id)
+  return workspaceOfProject(String(location.project.id))
 }
 
 
@@ -508,11 +508,14 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
       else if (event.effect === "ask" && (packageCallAllows(canonicalToolIdentity(sourceFacts.identity), rules) || hook !== undefined)) event.effect = "allow"
     }
     await requestPackagePermission(event)
-    // #1994 (DESIGN §4.5.1): a folder / command / capability "always allow" the user saved for this Location's scope answers an ask the
-    // engine made. It never turns a deny into allow (managed and configured denies stay), never answers a folder write the fence still
-    // has to grant (`directoryAsked`), and the engine database never holds the grant (I-13).
-    if (event.effect === "ask" && directoryAsked !== "ask" && capabilityRulesAllow(loadCapabilityRules(capabilityRulesFile, policyAccount(), approvalScope.workspaceKey), event.action, event.resources))
+    // #1994 (DESIGN §4.5.1): a folder / command / capability "always allow" the user saved answers an ask the engine made — in a Git
+    // project the project's rules and the user-global ones, elsewhere the user-global ones. It never turns a deny into allow (managed and
+    // configured denies stay), never reaches an every-time ask (a Code Puppy policy request, held above), never answers a folder write
+    // the fence still has to grant (`directoryAsked`), and the engine database never holds the grant (I-13).
+    if (event.effect === "ask" && directoryAsked !== "ask" && capabilityRulesAllow(loadCapabilityRules(capabilityRulesFile, policyAccount(), ...capabilityRuleWorkspaces(approvalScope)), event.action, event.resources))
       event.effect = "allow"
+    // The engine puts the asserting code's own metadata object on the request. An assert without one (reading a file outside the
+    // workspace) has no object to write into, so its card takes the scope from the session's project instead (`approvalScopeOfProject`).
     if (event.effect !== "ask" || !event.metadata) return
     // The card persists "always allow" into the scope of the request's real Location, not the route the window shows.
     ;(event.metadata as Record<string, unknown>)[APPROVAL_SCOPE_KEY] = approvalScope

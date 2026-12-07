@@ -1,9 +1,10 @@
 // 会话右栏(ADR-058 决定 1,AC-05):三个常驻页签「审查 | 文件 | 终端」+ 至多一个动态「预览」页签。
 // 没有单独的「产物」页签:产物在文件页签的「本次产出」里。审查与终端的正文由外壳传入(各自已有权威);
 // 文件与预览在这里。
-import { createMemo, type JSX } from "solid-js"
+import { createMemo, onCleanup, type JSX } from "solid-js"
 import { DropdownMenu, Icon, isMacPlatform, Tabs, type MenuEntry, type TabItem } from "../../design-system"
 import { t } from "../../i18n"
+import { enterModal } from "../../codepuppy-ui/modal-presence"
 import { FilesPanel, type FilesPanelProps } from "./files-panel"
 import { stepZoom } from "./native-document"
 import { PreviewPane } from "./preview-pane"
@@ -132,10 +133,24 @@ export function SessionRightRail(props: SessionRightRailProps) {
         fill
         trailing={
           props.store.tab() === "preview" && props.store.previewOpen() ? (
-            <DropdownMenu label={t("codepuppy.preview.menu.label")} trigger={<Icon name="more" size={16} />} entries={previewMenuEntries(props.store)} />
+            <PreviewFileMenu store={props.store} />
           ) : undefined
         }
       />
     </div>
   )
+}
+
+/**
+ * 「⋯」菜单向下展开,正好落在预览正文上;PDF / HTML / Office 的正文是窗口原生视图,DOM 的层级盖不住它。菜单开着时按强模态
+ * 上报(`enterModal`),原生视图协调器把它让开;关上或这个菜单被卸掉(例如开着时切走页签)就撤回。
+ */
+function PreviewFileMenu(props: { store: PreviewStore }) {
+  let leave: (() => void) | undefined
+  const openChange = (open: boolean) => {
+    leave?.()
+    leave = open ? enterModal() : undefined
+  }
+  onCleanup(() => leave?.())
+  return <DropdownMenu label={t("codepuppy.preview.menu.label")} trigger={<Icon name="more" size={16} />} entries={previewMenuEntries(props.store)} onOpenChange={openChange} />
 }

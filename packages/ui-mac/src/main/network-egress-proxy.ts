@@ -226,6 +226,8 @@ function connectLoopback(port: number, signal: AbortSignal): Promise<net.Socket>
  */
 export const EGRESS_POLICY_NEXT_STEP =
   "do not retry this request unchanged; Code Puppy's own cloud services are reached through the cloud_* tools, not from inside the engine — for any other host, tell the user which host was blocked"
+/** Abort reason when the lease that admitted a destination is revoked while its dial is in flight (#1994). */
+const LEASE_REVOKED = "ELEASEREVOKED"
 const retryAfterApproval = (detail?: string) => detail === "approval-timeout" || detail === "approval-unavailable"
 
 function denialBody(reason: EgressDenyReason, authority: string, detail?: string): string {
@@ -414,6 +416,7 @@ export async function startEgressPolicyProxy(deps: EgressProxyDeps): Promise<Egr
         if (settled || clientSocket.destroyed) return
         // Abort owns the timeout result; subsequent async completions cannot settle again.
         if (controller.signal.aborted && err !== controller.signal.reason) return
+        if (err.code === LEASE_REVOKED) return deny(403, "unregistered", parsed, "lease-revoked")
         if (err.code === "ENONPUBLIC" && basis) denyEgressPass(id, parsed, basis)
         deny(err.code === "ENONPUBLIC" ? 403 : dialFailureStatus(err), err.code === "ENONPUBLIC" ? "unregistered" : "dial-failed", parsed, err.code === "ENONPUBLIC" ? "non-public" : err.code ?? err.message)
       }
@@ -467,11 +470,33 @@ export async function startEgressPolicyProxy(deps: EgressProxyDeps): Promise<Egr
             if (stopped()) return
             if (!filtered.length && routes.length) throw Object.assign(new Error("proxy loop"), { code: "EPROXYLOOP" })
             const passBasis = basis
-            upstream = (await dial(parsed, filtered, passBasis ? { kind: "allow-all", onPass: () => {
-              const record: EgressPass = { event: "egress.policy-pass", id, at: new Date().toISOString(), destination: parsed, basis: "allow-all", attribution: { kind: "unknown" }, ...passBasis }
-              log(record)
-              recordEgressPass(record)
-            } } : deps.mcpApp ? { kind: "public-only" } : { kind: "existing-authorization" }, controller.signal)).socket
+            // #1994: a lease can be revoked while the dial is in flight. The attempt sits under its lease before dialing, so
+            // revocation aborts it; admission is checked again once the socket exists, and a lost lease never reaches 200.
+            const dialLease = leaseFor(parsed.host, parsed.port, attempt)
+            let revoked = false
+            const dialing = { admitted: () => admitted(parsed.host, parsed.port), close: () => {
+              revoked = true
+              controller.abort(Object.assign(new Error("lease revoked"), { code: LEASE_REVOKED }))
+            } }
+            const dialingUnder = dialLease === undefined ? undefined : leased.get(dialLease) ?? new Set()
+            if (dialLease !== undefined && dialingUnder) { dialingUnder.add(dialing); leased.set(dialLease, dialingUnder) }
+            try {
+              upstream = (await dial(parsed, filtered, passBasis ? { kind: "allow-all", onPass: () => {
+                const record: EgressPass = { event: "egress.policy-pass", id, at: new Date().toISOString(), destination: parsed, basis: "allow-all", attribution: { kind: "unknown" }, ...passBasis }
+                log(record)
+                recordEgressPass(record)
+              } } : deps.mcpApp ? { kind: "public-only" } : { kind: "existing-authorization" }, controller.signal)).socket
+            } finally {
+              if (dialLease !== undefined && dialingUnder) {
+                dialingUnder.delete(dialing)
+                if (!dialingUnder.size && leased.get(dialLease) === dialingUnder) leased.delete(dialLease)
+              }
+            }
+            if (revoked || (dialLease !== undefined && !passBasis && !admitted(parsed.host, parsed.port))) {
+              upstream.destroy()
+              deny(403, "unregistered", parsed, "lease-revoked")
+              return
+            }
           }
           if (stopped()) { upstream.destroy(); return }
           track(upstream)

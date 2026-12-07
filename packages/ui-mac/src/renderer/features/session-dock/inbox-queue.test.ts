@@ -33,12 +33,13 @@ function fakeApi(listed: Array<{ id: string; text: string; delivery?: "steer" | 
   const calls: string[] = []
   let release!: () => void
   const gate = new Promise<void>((resolve) => (release = resolve))
-  const server = { listed }
+  const server = { listed, sent: new Set<string>() }
   const api: InboxApi = {
     list: async () => (await gate, server.listed.map((item) => ({ id: item.id, type: "user", payload: { text: item.text }, delivery: item.delivery ?? ("queue" as const), time: { created: 1 } }))),
     cancel: async (_s, id) => void calls.push(`cancel:${id}`),
     setDelivery: async (_s, id, delivery) => void calls.push(`${delivery}:${id}`),
     interrupt: async (sessionID) => void calls.push(`interrupt:${sessionID}`),
+    delivered: async (_s, id) => server.sent.has(id),
   }
   return { api, calls, release, server }
 }
@@ -192,5 +193,35 @@ describe("createInboxQueue", () => {
     await expect(queue.takeBack("q1", () => (reads.push("read"), ""))).rejects.toThrow("not found")
     expect(reads).toEqual([])
     expect(queue.items().length).toBe(1)
+  })
+
+  // 引擎对「已经送达再取消」也回 204(handlers/session.ts 吞掉冲突):204 不等于撤回成功。
+  test("取消回 204 但送达事件已到:退回编辑不交回原文,也不读草稿", async () => {
+    const { api, queue } = await loaded([{ id: "q1", text: "一" }])
+    let finish!: () => void
+    api.cancel = () => new Promise<void>((resolve) => (finish = resolve))
+    const reads: string[] = []
+    const back = queue.takeBack("q1", () => (reads.push("read"), "草稿"))
+    queue.apply({ type: "session.inbox.delivered", data: { sessionID: "s1", inboxID: "q1" } })
+    finish()
+    expect(await back).toBeUndefined()
+    expect(reads).toEqual([])
+    expect(queue.items()).toEqual([])
+  })
+
+  test("取消回 204、送达事件还没到,但会话里已有这条消息:同样不交回", async () => {
+    const { queue, server } = await loaded([{ id: "q1", text: "一" }])
+    server.sent.add("q1")
+    const reads: string[] = []
+    expect(await queue.takeBack("q1", () => (reads.push("read"), "草稿"))).toBeUndefined()
+    expect(reads).toEqual([])
+  })
+
+  test("确认是否送达这一步失败时照样交回原文(不悄悄丢掉用户的字)", async () => {
+    const { api, queue } = await loaded([{ id: "q1", text: "一" }])
+    api.delivered = async () => {
+      throw new Error("offline")
+    }
+    expect(await queue.takeBack("q1", () => "草稿")).toBe("草稿\n一")
   })
 })

@@ -151,7 +151,8 @@ export function receiveToolPolicyWrite(
 // Folder / command / capability "always allow" rules live in `<userData>/state/policy/capability-rules.json`, written by main only.
 // The extension reads it on each ask, never writes it, and never puts a grant in the engine database (I-13). A missing file is no
 // rules; an unreadable or malformed one is also no rules — the request is asked, never silently allowed.
-export function loadCapabilityRules(file: string, account: string, workspaceKey: string): readonly CapabilityRuleEntry[] {
+/** The rules of one account in the given partitions, in that order (a project's, then the user-global ones; #1994). */
+export function loadCapabilityRules(file: string, account: string, ...workspaceKeys: string[]): readonly CapabilityRuleEntry[] {
   let text: string
   try {
     text = readFileSync(file, "utf8")
@@ -159,7 +160,8 @@ export function loadCapabilityRules(file: string, account: string, workspaceKey:
     return []
   }
   try {
-    return parseCapabilityRulesDocument(JSON.parse(text))?.partitions[account]?.[workspaceKey] ?? []
+    const partitions = parseCapabilityRulesDocument(JSON.parse(text))?.partitions[account]
+    return workspaceKeys.flatMap((key) => partitions?.[key] ?? [])
   } catch {
     return []
   }

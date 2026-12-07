@@ -10,7 +10,7 @@ import type {
 import { createSignal, createUniqueId, For, type JSX, onCleanup, onMount, Show } from "solid-js"
 import { createStore } from "solid-js/store"
 import { Portal } from "solid-js/web"
-import { APPROVAL_SCOPE_KEY, parseApprovalScope, type ToolPolicyApi } from "../../shared/tool-policy-wire"
+import { APPROVAL_SCOPE_KEY, parseApprovalScope, TOOL_POLICY_CHANGED_EVENT, type ApprovalScope, type ToolPolicyApi, type ToolPolicyChangedDetail } from "../../shared/tool-policy-wire"
 import { approvalToolOf, PROVENANCE_SOURCE_KEYS } from "./session-timeline/cards/tool-card-model"
 import { installSourceLabelKey } from "../extensions/ext-package-presentation"
 import {
@@ -59,6 +59,11 @@ export function PermissionDialog(props: {
   saveToolPolicy: ToolPolicyApi["setRecord"]
   /** 请求来自子会话时的来源(「子会话 · 标题」);本会话发起的为缺省。 */
   source?: string
+  /**
+   * 请求没带 ext 写的作用域时用的作用域:宿主按请求所属会话的项目算(`approvalScopeOfProject`)。引擎把发起方传的 metadata
+   * 原样放进请求,发起方没传(读工作区外的文件)就没有对象可写,ext 的 evaluate 钩子写不进去(#1994)。
+   */
+  fallbackScope?: ApprovalScope
 }) {
   const facts = permissionRequestFacts(props.request)
   const approval = permissionApprovalOf(props.request)
@@ -95,7 +100,7 @@ export function PermissionDialog(props: {
         : undefined
     if (approval.kind !== "session" || !facts.action) return undefined
     const saved = savedResources(props.request)
-    const scope = parseApprovalScope(props.request.metadata?.[APPROVAL_SCOPE_KEY])
+    const scope = parseApprovalScope(props.request.metadata?.[APPROVAL_SCOPE_KEY]) ?? props.fallbackScope
     if (!saved?.length || !scope) return undefined
     return { capabilityScope: scope, rules: saved.map((resource) => ({ action: facts.action!, resource, effect: "allow" as const })) }
   }
@@ -131,6 +136,8 @@ export function PermissionDialog(props: {
     setState({ busy: "allow_always", failed: undefined })
     const saved = await props.saveToolPolicy(input).then((result) => result.ok, () => false)
     if (!saved) toast.error(t("codepuppy.permission.persistFailed"))
+    // An open Settings page reads the saved rule at once (#1994).
+    else window.dispatchEvent(new CustomEvent<ToolPolicyChangedDetail>(TOOL_POLICY_CHANGED_EVENT, { detail: { origin: "approval" } }))
     const retry = state.failed?.decision === "allow_always" ? state.failed.command : undefined
     await submit("allow_always", retry ?? createPermissionDecisionCommand(props.request, "once"))
   }
@@ -351,7 +358,8 @@ function PermissionPanel(props: {
 
   return (
     <Portal>
-      <div class="a-ui a-permission-panel-root" data-anchored={anchor() ? "composer" : "window"} style={style()}>
+      {/* `ui-root`:Portal 出了外壳,设计系统的作用域规则(`.ui-root .grow` 等)与令牌要在这里重新生效,和停靠区里的卡一模一样(#1994)。 */}
+      <div class="ui-root a-ui a-permission-panel-root" data-anchored={anchor() ? "composer" : "window"} style={style()}>
         <div
           ref={(element) => (panel = element)}
           class="a-permission-panel"

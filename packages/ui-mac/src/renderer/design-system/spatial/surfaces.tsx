@@ -68,6 +68,15 @@ export function Tree(props: {
     previous = new Map(rows.map((row) => [row.node.id, row]))
     return rows
   })
+  // 唯一在 Tab 序里的行:有焦点记录且那一行还在 ⇒ 它;否则选中的那一行;再否则第一行。刷新后原来那一行没了,
+  // Tab 照样进得了树(#1994)。
+  const tabStop = createMemo(() => {
+    const rows = visible()
+    const present = (id: string | undefined) => id !== undefined && rows.some((row) => row.node.id === id)
+    const focus = focused()
+    if (present(focus)) return focus
+    return present(props.selected) ? props.selected : rows[0]?.node.id
+  })
   const toggle = (id: string, open?: boolean) => {
     const next = new Set(expanded())
     if (open ?? !next.has(id)) next.add(id)
@@ -110,7 +119,7 @@ export function Tree(props: {
             aria-level={row.depth + 1}
             aria-selected={props.selected === row.node.id}
             aria-expanded={row.node.children?.length ? expanded().has(row.node.id) : undefined}
-            tabIndex={(focused() ?? props.selected ?? visible()[0]?.node.id) === row.node.id ? 0 : -1}
+            tabIndex={tabStop() === row.node.id ? 0 : -1}
             style={{ "padding-left": `${8 + row.depth * 16}px` }}
             onClick={() => {
               setFocused(row.node.id)

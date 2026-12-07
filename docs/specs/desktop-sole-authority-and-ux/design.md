@@ -23,7 +23,7 @@ last_reviewed: 2026-12-07
 - 代码证据固定于 [`a8e52b1b6e6e9ff7df88b36aca80b3a12100706e`](https://github.com/impharaon/alpha-code/tree/a8e52b1b6e6e9ff7df88b36aca80b3a12100706e)；本文 `file:line` 均按该版本读取，不沿用 brief 的行号而不核实。
 - 输入为同目录 [SPEC-desktop-sole-authority-and-ux v1](spec.md)，接收时 Git blob 为 `b5287c3d6d3e2ae974d1d67a7f0ffa7b8a98bdd5`。它在本次设计提交中原文纳入版本控制，故可按本提交固定读取；不是 `a8e52b1b6e` 已有文件。覆盖 BR-01..07 / AC-01..07、#1994 项 1–18。
 - **输入收据差异**：brief 授权起草并说明“draft under joint review”；spec frontmatter 与批准记录尚无 owner 批准，故不伪造“已批准 spec”或冻结资格。本文先交可评审草案；正式冻结仍消费 spec 的真实批准收据。
-- 体验采用 spec「体验约定」1–4。指定的 `docs/design/2026-12-07-1994-ux-convergence/frames.html` 及 `self-check.md` 在本工作树不存在，无法核对渲染结果；四个锚点 `#queue-single-dropdown`、`#hub-install-and-auth-flow`、`#unified-permissions-and-settings`、`#shell-scroll-and-clean-preview` 仅作为待接收的视觉输入，不宣称已见到或已批准。不在技术设计中重画视觉。
+- 体验采用 spec「体验约定」1–4 及已合流进本分支的本地渲染评审样张 [`docs/design/2026-12-07-1994-ux-convergence/frames.html`](../../design/2026-12-07-1994-ux-convergence/frames.html)（自检收据 [`self-check.md`](../../design/2026-12-07-1994-ux-convergence/self-check.md)，四个锚点 `#queue-single-dropdown`、`#hub-install-and-auth-flow`、`#unified-permissions-and-settings`、`#shell-scroll-and-clean-preview` 已过浅/深色 × 1440/1280 无头 Chromium 渲染与反向变红校验）。样张与规格草案同处待 owner 联合批准状态。
 - 继承 [DESIGN-v033-core-reliability](../v033-core-reliability/design.md) Wave 0 的单客户端/事件流、非强制重载、托管 MCP 热收敛、准入不等握手与可信事实层；继承 [DESIGN-v033-plugins-preview-office](../v033-plugins-preview-office/design.md) Wave 1 的待答请求/出网卡宿主与 Wave 2 的唯一预览、PPTX 双引擎；继承 [DESIGN-v033-shell-layout-a11y](../v033-shell-layout-a11y/design.md) Wave 3 的页面流、右栏宽度和 `Tabs.fill`。本文只替换其明确指出的缺口。
 - 权威：[alpha-work:ADR-004](https://github.com/impharaon/alpha-work/blob/11c8b74/governance/ADR-004-cloud-capability-integration-surfaces.md)、[alpha-work:ADR-005](https://github.com/impharaon/alpha-work/blob/11c8b74/governance/ADR-005-harness-capability-agent-perception.md)、本仓 ADR-041/048/053/056/057/058；[secrets v8](../secrets-usable-not-visible/spec.md)、[stored-credentials v2](../stored-credentials-fence/spec.md) 的真实凭据不进入模型不变量不变。本次不切换引擎代际。
 
@@ -597,9 +597,9 @@ alpha-work ADR-004/005 已有权威，此次不变更平台/官网契约或另�
 
 | 项 | 状态、证据、所需输入或边界 |
 | --- | --- |
-| Spec / frames 批准收据 | **冻结阻塞**，不阻塞本次草案交付。spec 原文 status=draft/approved_by 为空；frames 在本树缺失。交原编排者接收真实 frames/联合审查/owner 批准，不由作者自批。 |
-| SQLite/解析的零泄漏与完全可见 | **局部 BLOCKED: AC-06 安全边界**。Wave 0 §4.11.1 明确说明 S1 旧值遮不住锁期间 S2；#1994 要求不隐藏无关输出可以由 §4.4 满足，但若被解释为“所有 shell 在未知新秘密下也一律可见”，与 secrets BR-03/07 矛盾。采用 §4.4 的相关调用限定；需要 spec 明确其适用边界或提供能取当前字节的可信端口，不能默许漏密。 |
-| 浏览器 collector 范围 | **需上游 spec 收敛**。本次明确停止 per-event DB 采集，但 P-13 的 credential profile 含明文 cookie；不能靠“全都加密”解释豁免。由 secrets spec 属主确认本次浏览器范围修订，read-tool 保护始终不撤。作者无权伪造此批准。 |
+| Spec / frames 批准收据 | **冻结前置条件（正常阶段状态）**。`frames.html` 与 `self-check.md` 已合流进本分支并通过 33/33 相对链接检查；当前三份产物同处跨模型对抗审计与待 owner 联合审阅阶段，获得 owner 批准后同步更新 `status: approved` 与批准收据。 |
+| SQLite/解析的零泄漏与完全可见 | **已与 spec BR-06 / AC-06 对齐**。spec BR-06 已采纳 §4.4.3 的相关调用限定（状态/目录工具与已完整覆盖来源绝不连坐隐藏，仅通用命令遇到无法证明覆盖的未知新秘密源时按单次调用保守隐藏动态正文，绝不锁死会话）。 |
+| 浏览器 collector 范围 | **已写入 spec BR-06 与「用户会碰到的限制」表**，随本规格一并呈交 owner 明确批准（保留 BR-02 读文件工具保护，停止每工具事件后台扫描浏览器 SQLite 库）。 |
 | RuntimeSnapshotCache 性能 | O(P+E+S) 与 once-per-identity 是算法决定；≥150 组件真机 CPU/冷启动改善、同步恶意插件隔离均未在文档会话实测，实施阶段需真实入口证据。 |
 | OAuth 外部错误 | 结构化终态错误可即时终结是契约；只在浏览器页面显示且不返回协议的文案不可见，不承诺自动识别那类页面。 |
 | Tier 2 当前正文 | 只依据 brief 指明的现有归属及 ADR-005 决定修订，不声称已核 codepuppy-plugins 某个 SHA 的实际正文；集成前由该仓给出正文/seed receipt。 |

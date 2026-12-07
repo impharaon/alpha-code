@@ -32,6 +32,8 @@ export type CatalogPackageActionV1 = {
  */
 export type CatalogPackageComponentV1 = {
   componentId: string
+  /** The manifest entry's kind; the Customization Center files the package under the page of each kind (#1992). */
+  kind?: PluginPackageV2["entries"][number]["kind"]
   role: "root" | "leaf"
   required: boolean
   included: boolean

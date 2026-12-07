@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 import { decodePluginCatalogV2, KERNEL_REVISION } from "@codepuppy/kernel"
 import producer from "../../test-fixtures/catalog-v2/producer.json"
+import bundleProducer from "../../test-fixtures/catalog-v2/bundle.json"
 import { catalogFixture } from "../../test-fixtures/catalog-v2/fixture"
 import { evaluateCatalogPackagesForHost, evaluatePackageForHost, resolveVerifiedPackageV1 } from "./package-installability"
 
@@ -20,6 +21,21 @@ test("V2 views keep the package's presentation locales", async () => {
   const view = await evaluatePackageForHost({ ...manifest, requires: { ...manifest.requires, kernelRevision: KERNEL_REVISION }, presentation: { ...manifest.presentation, locales } })
   expect(view.presentation.locales).toEqual(locales)
   expect(view.presentation.displayName).toBe(manifest.presentation!.displayName!)
+})
+
+// The Customization Center files a package under the page of each component kind, so every row carries its manifest entry's kind.
+test("each component row carries its manifest entry's kind", async () => {
+  const bundle = decodePluginCatalogV2(structuredClone(bundleProducer))
+  if (!bundle.ok) throw Error("fixture must decode")
+  const manifests = [...catalogFixture().usable, ...bundle.usable].map(item => item.manifest)
+  const kindsOf = async (id: string) => (await evaluatePackageForHost(manifests.find(manifest => manifest.id === id)!)).components.map(component => component.kind)
+  for (const manifest of manifests)
+    expect((await evaluatePackageForHost(manifest)).components.map(component => [component.componentId, component.kind])).toEqual(manifest.entries.map(entry => [entry.id, entry.kind]))
+  expect(await kindsOf("mcp:git")).toEqual(["mcp"])
+  expect(await kindsOf("skill:conventional-commits")).toEqual(["skill"])
+  expect(await kindsOf("agent:bug-triage")).toEqual(["agent"])
+  expect(await kindsOf("package:supabase")).toEqual(["skill", "skill", "mcp"])
+  expect(await kindsOf("package:generic-bundle")).toEqual(["skill", "agent", "command", "mcp"])
 })
 
 test("future kernel packages become update-required views while supported siblings remain installable", async () => {

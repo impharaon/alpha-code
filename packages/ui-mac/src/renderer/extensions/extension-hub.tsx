@@ -75,7 +75,7 @@ import type { AuthorizationConfirmationWire, CapabilityDiffWire } from "../../sh
 import type { Catalog, CatalogEntry, InstalledState } from "./catalog-types"
 import type { AuthState, InstallReceipt, InstallReceiptType, InstalledPackageV1 } from "../../preload/types"
 import { hubNavigation, hubSection, installedRowKey, setHubSection, takeHubLocateTarget, takePackageManagementRequest, type HubSection, type PackageManagementTarget } from "./ext-hub-state"
-import { findManagedPackage, packageLabel, packageOwnerKey, packageOwners, packageScopeOf, packageSections, sectionOfType } from "../features/extensions"
+import { catalogPackageSections, findManagedPackage, packageLabel, packageOwnerKey, packageOwners, packageScopeOf, packageSections, sectionOfType } from "../features/extensions"
 import { sidebarCollapsed } from "../sidebar/sidebar-state"
 import { parseFailureCode } from "@opencode/schema/codepuppy-net-failure"
 import { extensionError, mcpFailureReason, catalogDescription, iconFor, iconForRow, MoreMenu, PackageLogo, typeLabel, Svg, HubIc, KitIc, lineIconFor, RowStatus, type MoreMenuItem } from "./ext-presentation"
@@ -963,18 +963,32 @@ export function ExtensionHub(props: {
     return [...split.graded, ...split.ungraded]
   }
   // 按目录 `category` 分组(固定序);插件目录今天 0 条,有了也和连接器同组。
+  const categoryOf = (category: string | undefined): string => (category && (CAT_ORDER as readonly string[]).includes(category) ? category : "other")
   const groupByCategory = (items: CatalogEntry[]) => {
     const map = new Map<string, CatalogEntry[]>()
     for (const e of items) {
-      const k = (CAT_ORDER as readonly string[]).includes(e.category) ? e.category : "other"
+      const k = categoryOf(e.category)
       map.set(k, [...(map.get(k) ?? []), e])
     }
     return CAT_ORDER.filter((c) => map.has(c)).map((c) => ({ cat: c as string, items: map.get(c)! }))
   }
   const connectorGroups = createMemo(() => groupByCategory([...browsable("mcp"), ...browsable("plugin")]))
-  const skillGroups = createMemo(() => groupByCategory(browsable("skill")))
   const packageIsInstalled = (view: CatalogPackageViewV1) => { const state = installedPackages(); return (state?.ok && state.packages.some((pack) => pack.packageId === view.catalogId)) || ext.isInstalled(view) }
-  const browsablePackages = createMemo(() => installablePackages().filter((view) => !view.cloud && !packageIsInstalled(view) && matchesPackage(view)))
+  // #1992:可添加的扩展包按组件种类分到各页 —— 纯技能包在技能页、纯助手包在助手页,混合包出现在它组件落到的每一页。
+  const browsableKitPackages = createMemo(() => installablePackages().filter((view) => !view.cloud && !packageIsInstalled(view) && matchesPackage(view)))
+  const browsablePackagesOn = (page: HubSection) => browsableKitPackages().filter((view) => catalogPackageSections(view).includes(page))
+  const browsablePackages = createMemo(() => browsablePackagesOn("connectors"))
+  const browsableAgentPackages = createMemo(() => browsablePackagesOn("agents"))
+  // 技能页「推荐」:目录条目与扩展包按同一份目录分类成组,一个分类只出一个组头。
+  const skillGroups = createMemo(() => {
+    const entries = new Map(groupByCategory(browsable("skill")).map((g) => [g.cat, g.items] as const))
+    const packages = new Map<string, CatalogPackageViewV1[]>()
+    for (const view of browsablePackagesOn("skills")) {
+      const k = categoryOf(view.presentation.category)
+      packages.set(k, [...(packages.get(k) ?? []), view])
+    }
+    return CAT_ORDER.filter((c) => entries.has(c) || packages.has(c)).map((c) => ({ cat: c as string, items: entries.get(c) ?? [], packages: packages.get(c) ?? [] }))
+  })
   const browsableCloud = createMemo(() => browsable("cloud"))
   const browsableCloudPackages = createMemo(() => cloudPackages().filter((view) => !packageIsInstalled(view) && matchesPackage(view)))
 
@@ -2663,8 +2677,11 @@ export function ExtensionHub(props: {
                   <Show when={segment() === "recommended"}>
                     <For each={skillGroups()}>
                       {(g) => (
-                        <Group id={g.cat} label={catLabel(g.cat)} count={g.items.length}>
-                          <Grid items={g.items} group={g.cat} />
+                        <Group id={g.cat} label={catLabel(g.cat)} count={g.items.length + g.packages.length}>
+                          <div class="codepuppy-ext-grid" data-group={g.cat}>
+                            <For each={g.items}>{(e) => <EntryRow e={e} />}</For>
+                            <For each={g.packages}>{(view) => <PackageRow view={view} />}</For>
+                          </div>
                         </Group>
                       )}
                     </For>
@@ -2712,9 +2729,20 @@ export function ExtensionHub(props: {
                   <ProjectGroup />
                   <Segments />
                   <Show when={segment() === "recommended"}>
-                    <Grid items={browsable("agent")} group="recommended" />
+                    <Show when={browsable("agent").length > 0 || browsableAgentPackages().length > 0}>
+                      <div class="codepuppy-ext-grid" data-group="recommended">
+                        <For each={browsable("agent")}>{(e) => <EntryRow e={e} />}</For>
+                        <For each={browsableAgentPackages()}>{(view) => <PackageRow view={view} />}</For>
+                      </div>
+                    </Show>
                     <NoMatches
-                      when={browsable("agent").length === 0 && installedPage().global.length === 0 && ownAgentsUnreceipted().length === 0}
+                      when={
+                        browsable("agent").length === 0 &&
+                        browsableAgentPackages().length === 0 &&
+                        installedPage().global.length === 0 &&
+                        orderedPackages().length === 0 &&
+                        ownAgentsUnreceipted().length === 0
+                      }
                     />
                   </Show>
                   {/* 「系统」= build、plan 等应用自带的助手(REQ-037 内置治理);隐藏 / 停用 / 自定义收进「…」。 */}

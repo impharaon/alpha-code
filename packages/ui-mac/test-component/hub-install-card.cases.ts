@@ -30,7 +30,7 @@ Bun.plugin({
 const { setLocale } = await import("../src/renderer/i18n")
 const { HubInstallCard } = await import("../src/renderer/codepuppy-ui/session-timeline/cards/hub-install-card")
 const { TimelineIntentsContext } = await import("../src/renderer/codepuppy-ui/session-timeline/cards/timeline-intents")
-const { takePackageManagementTarget, setExtHubOpen, extHubOpen } = await import(
+const { takePackageManagementTarget, setExtHubOpen, extHubOpen, hubSection, setHubSection } = await import(
   "../src/renderer/extensions/ext-hub-state"
 )
 setLocale("zh")
@@ -215,6 +215,25 @@ test("A4 evicted stage remount reads metadata packageId and catalog provenance w
   const again = mount(row({ phase: "completed", packageId: p.packageId }))
   await flush()
   expect(again.textContent).toContain("Playwright 已可用")
+})
+
+// 管理页停在包所在的那一页:纯技能包(生产形状 —— 包根 kind bundle 在前)是技能页,返回时落在列着它的那页。
+test("A4 management of an installed pure-skill package opens on the skills page", async () => {
+  const p = pack()
+  p.components = [
+    { componentId: p.packageId, kind: "bundle", name: `bundle--global--${p.packageId}`, required: true, desiredState: "enabled" },
+    { componentId: `${p.packageId}/skill:context7`, kind: "skill", name: "context7", required: true, desiredState: "enabled" },
+  ]
+  const h = harness(null, [p])
+  h.change({ state: "available" })
+  setHubSection("connectors")
+  const host = mount(row({ phase: "completed", packageId: p.packageId }))
+  await flush()
+  const manage = Array.from(host.querySelectorAll<HTMLButtonElement>("button")).find((button) => button.textContent === "管理")!
+  manage.click()
+  expect(extHubOpen()).toBe(true)
+  expect(hubSection()).toBe("skills")
+  expect(takePackageManagementTarget()).toBe(p.packageId)
 })
 
 test("A4 notRunning and real engine failure never become available and preserve management", async () => {

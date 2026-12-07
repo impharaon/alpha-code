@@ -91,7 +91,7 @@ export type PackageScopeRef = { kind: "global" } | { kind: "project"; projectPat
 export type PackageManagementTarget = { packageId: string; scope?: PackageScopeRef }
 const [management, setManagement] = createSignal<PackageManagementTarget | undefined>()
 
-/** 从任一入口打开某个已装扩展包的管理页,停在 `section` 那一页(包在哪一页都列,缺省连接器页)。 */
+/** 从任一入口打开某个已装扩展包的管理页,停在 `section` 那一页(调用方给包所在的页,见 `packageSections`;缺省连接器页)。 */
 export function openPackageManagement(packageId: string, section: HubSection = "connectors", scope?: PackageScopeRef): void {
   setSection(section)
   setLocate(undefined)

@@ -2,6 +2,7 @@
 // 读同一份。包以包为一条(显示名,永不取包键),包内组件不单列;只看全局与当前项目的包,归属与条目键都带作用域 ——
 // 同名的全局包与项目包、全局安装与项目安装各自成一条,互不顶替。
 import type { InstallLedgerView, InstallReceiptType, InstalledPackageV1, InstalledPackagesResultV1 } from "../../../preload/types"
+import type { CatalogPackageViewV1 } from "../../../shared/catalog-package-view"
 import type { HubSection, PackageManagementTarget, PackageScopeRef } from "../../extensions/ext-hub-state"
 
 type Scope = "global" | "project"
@@ -54,11 +55,24 @@ export function packageOwners(packages: readonly InstalledPackageV1[], projectDi
   return owners
 }
 
-/** 一个包出现在哪几页:连接器页恒在(扩展包都在那里管理),另加组件落到的页,按页签顺序、不重复。 */
-export function packageSections(pack: InstalledPackageV1): HubSection[] {
-  const found = new Set<HubSection>(["connectors"])
-  for (const component of pack.components) found.add(sectionOfType(component.kind as InstallReceiptType))
+/**
+ * 一个包出现在哪几页(#1992):组件落到的每一页,按页签顺序、不重复 —— 纯技能包只在技能页,纯助手包只在助手页。
+ * 一个组件种类都说不出来的包(例如要先更新 Code Puppy 的那一行)放在连接器页,不让它无处可去。
+ */
+function sectionsOfKinds(kinds: readonly string[]): HubSection[] {
+  if (kinds.length === 0) return ["connectors"]
+  const found = new Set(kinds.map((kind) => sectionOfType(kind as InstallReceiptType)))
   return HUB_ORDER.filter((section) => found.has(section))
+}
+
+/** 已装的包:按账本里的组件种类;包根(`kind: "bundle"`,账本给非原生包合成的那个节点)不算组件。 */
+export function packageSections(pack: Pick<InstalledPackageV1, "components">): HubSection[] {
+  return sectionsOfKinds(pack.components.filter((component) => component.kind !== "bundle").map((component) => component.kind))
+}
+
+/** 目录里的包:按会装上的组件(`included`)的种类;没写种类的组件按连接器算。 */
+export function catalogPackageSections(view: Pick<CatalogPackageViewV1, "components">): HubSection[] {
+  return sectionsOfKinds(view.components.filter((component) => component.included).map((component) => component.kind ?? ""))
 }
 
 /** 包的名字:显示名 → 目录里的名字 → 根组件名;只有空白的不算。 */

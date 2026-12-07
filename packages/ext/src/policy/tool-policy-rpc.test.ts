@@ -6,7 +6,7 @@ import { describe, expect } from "bun:test"
 import fs from "node:fs"
 import path from "node:path"
 import { E, it, Location, Plugin, promisePlugin, isolate, publishPolicyAccount, ROOT, Rpc } from "./policy-host.cases"
-import { registerPolicy } from "./index"
+import { policyWorkspace, registerPolicy } from "./index"
 import { createToolPolicyStore, defaultPolicyBaseDir, type ToolPolicyWriter } from "./resolver"
 import { createHubBridge, type HubPort } from "../hub-bridge"
 import { policyFilePath } from "./store"
@@ -43,7 +43,7 @@ const setupWith = (toolPolicy?: ToolPolicyWriter) => Effect.gen(function* () {
   const store = createToolPolicyStore({
     baseDir: defaultPolicyBaseDir(path.join(ROOT, "data", "opencode")),
     account: () => account,
-    workspace: () => location.directory,
+    workspace: () => policyWorkspace(location as never),
   })
   return { account, location, store }
 })
@@ -84,12 +84,29 @@ describe("tool policy RPC (I5)", () => {
     }),
   )
 
+  // #1994 (orchestrator ruling r1): Settings' 全局 view sends the wrapper forms; the frozen method table is unchanged.
+  it.live("#1994 the scope wrapper reads and writes the user-global partition; reset names the partition it reset", () =>
+    Effect.gen(function* () {
+      const { account } = yield* setup
+      const record = { selector: { level: "tool", canonical: "builtin::probe_write" }, state: "disabled" }
+      expect(Exit.isSuccess(yield* call("setRecord", { record, scope: "user" }))).toBe(true)
+      const global = createToolPolicyStore({ baseDir: defaultPolicyBaseDir(path.join(ROOT, "data", "opencode")), account: () => account, workspace: () => "user-global" })
+      expect((yield* Effect.promise(() => global.snapshot())).user).toEqual({ status: "ok", records: [record] })
+      const inventory: any = yield* call("inventory", { scope: "user" })
+      expect(parseToolPolicyInventory(inventory.value).partition).toEqual({ account, workspace: "user-global" })
+      expect(Exit.isSuccess(yield* call("removeRecord", { selector: record.selector, scope: "user" }))).toBe(true)
+      expect((yield* Effect.promise(() => global.snapshot())).user).toEqual({ status: "ok", records: [] })
+      const reset: any = yield* call("reset", { scope: "user" })
+      expect(reset.value?.workspace).toBe("user-global")
+    }),
+  )
+
   it.live("a quarantined document ⇒ setRecord fails with type quarantined", () =>
     Effect.gen(function* () {
       const { account, location } = yield* setup
       const file = policyFilePath(defaultPolicyBaseDir(path.join(ROOT, "data", "opencode")), {
         account,
-        workspace: location.directory,
+        workspace: policyWorkspace(location as never),
       })
       fs.mkdirSync(path.dirname(file), { recursive: true })
       fs.writeFileSync(file, "{ not json")
@@ -151,7 +168,7 @@ describe("tool policy RPC with main's writer (I-13 E6)", () => {
       expect(reset.value?.backup).toContain(".quarantined-")
       expect((yield* Effect.promise(() => store.snapshot())).user).toEqual({ status: "absent" })
       expect(main.requests.map((request) => request.op)).toEqual(["save", "save", "reset"])
-      for (const request of main.requests) expect(request.partition).toEqual({ account, workspace: location.directory })
+      for (const request of main.requests) expect(request.partition).toEqual({ account, workspace: policyWorkspace(location as never) })
       expect(main.lines).toEqual([])
     }),
   )
@@ -163,7 +180,7 @@ describe("tool policy RPC with main's writer (I-13 E6)", () => {
       const { account, location } = yield* setupWith(createHubBridge(main.port, { log: () => {} }).toolPolicy)
       const record = { selector: { level: "tool", canonical: "builtin::probe_write" }, state: "disabled" }
       expect(Exit.isSuccess(yield* call("setRecord", record))).toBe(true)
-      const file = policyFilePath(mainBaseDir(), { account, workspace: location.directory })
+      const file = policyFilePath(mainBaseDir(), { account, workspace: policyWorkspace(location as never) })
       const before = fs.readFileSync(file)
       fs.chmodSync(mainBaseDir(), 0o500)
       try {

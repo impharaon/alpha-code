@@ -47,12 +47,15 @@ import {
   Tool,
   WebFetchTool,
 } from "./policy-host.cases"
-import { registerPolicy, type PolicyRegistration } from "./index"
+import { policyWorkspace, registerPolicy, type PolicyRegistration } from "./index"
 import { attachDirectoryDisplay } from "./display"
 import { projectPluginContext, trackMcpNamespaces } from "../plugin-fanout"
 import { createToolPolicyStore, defaultPolicyBaseDir } from "./resolver"
 import { canonicalJsonDigest, savePolicyDocument } from "./store"
 import { randomUUID } from "node:crypto"
+import { layoutPaths } from "../../../ui-mac/src/main/user-data-layout"
+import { APPROVAL_SCOPE_KEY, approvalScopeOfWorkspace, USER_GLOBAL_WORKSPACE } from "../../../ui-mac/src/shared/tool-policy-wire"
+import { codepuppyBootstrap } from "../../../util/src/codepuppy-bootstrap"
 import type { ToolContext } from "@opencode/plugin/promise/tool"
 import { ProtectedFiles } from "../../../schema/src/codepuppy-protected-files"
 import { createLLMEventPublisher } from "../../../core/src/session/runner/publish-llm-event"
@@ -107,6 +110,8 @@ interface Setup {
   readonly internal?: readonly { readonly id: string; readonly effect: (ctx: any) => any }[]
   /** Main's R6 write-scope projection as the hub bridge delivers it (SPEC child-process-write-fence v7). */
   readonly readWriteScope?: import("../hub-bridge").HubBridge["readWriteScope"]
+  /** The extension sees this Location as a Git project with this id (the test Location is OpenCode's `global` project). */
+  readonly projectID?: string
 }
 
 const counts = { write: 0, probe: 0, paid: 0, free: 0 }
@@ -155,7 +160,8 @@ const setup = (options: Setup = {}) =>
         revision: `internal-${Math.random().toString(36).slice(2)}`,
       })),
       promisePlugin("codepuppy-ext", async (ctx: any) => {
-        const policy = options.policy === false ? undefined : await registerPolicy(ctx, options.unattended ?? createUnattendedState(), undefined as never, undefined, undefined, options.readWriteScope)
+        const seen = options.projectID === undefined ? ctx : Object.create(ctx, { location: { value: { ...ctx.location, project: { ...ctx.location.project, id: options.projectID } } } })
+        const policy = options.policy === false ? undefined : await registerPolicy(seen, options.unattended ?? createUnattendedState(), undefined as never, undefined, undefined, options.readWriteScope)
         registration = policy
         await ctx.tool.transform((editor: any) => editor.add(tool(ALIAS_PROBE, "probe")))
         await options.inside?.(ctx)
@@ -190,7 +196,7 @@ const setup = (options: Setup = {}) =>
       const store = createToolPolicyStore({
         baseDir: defaultPolicyBaseDir(path.join(ROOT, "data", "opencode")),
         account: () => account,
-        workspace: () => location.directory,
+        workspace: () => policyWorkspace(location as never),
       })
       for (const record of options.records) yield* Effect.promise(() => store.setRecord(record as never))
     }
@@ -609,7 +615,7 @@ describe("execution gate (#725 group B) — the snapshot's execute", () => {
       const store = createToolPolicyStore({
         baseDir: defaultPolicyBaseDir(path.join(ROOT, "data", "opencode")),
         account: () => account,
-        workspace: () => location.directory,
+        workspace: () => policyWorkspace(location as never),
       })
       yield* Effect.promise(() => store.setRecord(disabled(ID_MCP_PAID) as never))
       const result = yield* registry.check({
@@ -821,6 +827,24 @@ describe("display snapshot (I7b) — state.metadata.codepuppyDisplay", () => {
       }),
     )
 
+  // #1994 (AC-03 refusal half): the snapshot is taken before the ask, so a call the user declined still shows its tool and source.
+  it.live("#1994 a call whose ask the user declined carries the snapshot taken before the ask", () =>
+    Effect.gen(function* () {
+      const { session } = yield* setup({ records: [classEnabled("plugin"), { selector: { level: "tool", canonical: ID_MCP_PAID }, state: "ask" }] })
+      const permission = yield* Permission.Service
+      const fiber = yield* Effect.forkChild(callRaw(session.id, ALIAS_PAID))
+      const [request] = yield* pending
+      yield* permission.reply({ requestID: request!.id, reply: "reject" })
+      const error = failure(yield* E.Fiber.join(fiber))
+      expect(counts.paid).toBe(0)
+      expect(error?.metadata?.codepuppyDisplay).toMatchObject({
+        identity: { source: "mcp", origin: "policy", name: "paid_action" },
+        technicalId: ALIAS_PAID,
+        location: { kind: "remote", host: "mcp.example.test" },
+      })
+    }),
+  )
+
   it.live("a refused call's error carries the snapshot", () =>
     Effect.gen(function* () {
       const { session } = yield* setup({ records: [...NEUTRAL, disabled(ID_MCP_PAID)] })
@@ -868,7 +892,7 @@ describe("MCP argv and approval memory", () => {
       const store = createToolPolicyStore({
         baseDir: defaultPolicyBaseDir(path.join(ROOT, "data", "opencode")),
         account: () => account,
-        workspace: () => location.directory,
+        workspace: () => policyWorkspace(location as never),
       })
       yield* Effect.promise(() => store.setRecord(classEnabled("plugin") as never))
       const third = yield* Effect.forkChild(callCodeMode(session.id, "policy.paid_action"))
@@ -925,7 +949,7 @@ describe("tool renames (S4)", () => {
         const { session } = yield* setup({ builtins: ["shell"] })
         // A document v1 saved: written as it is on disk (the store's writes already use the new name, review R1 #9).
         const location = yield* Location.Service
-        savePolicyDocument(defaultPolicyBaseDir(path.join(ROOT, "data", "opencode")), { account, workspace: location.directory }, [disabled("builtin::bash")] as never)
+        savePolicyDocument(defaultPolicyBaseDir(path.join(ROOT, "data", "opencode")), { account, workspace: policyWorkspace(location as never) }, [disabled("builtin::bash")] as never)
         expect(failure(yield* callRaw(session.id, "shell"))?.message).toContain("builtin::shell")
         expect(counts.write).toBe(0)
       } finally {
@@ -1161,7 +1185,7 @@ const policyStore = Effect.gen(function* () {
   return createToolPolicyStore({
     baseDir: defaultPolicyBaseDir(path.join(ROOT, "data", "opencode")),
     account: () => account,
-    workspace: () => location.directory,
+    workspace: () => policyWorkspace(location as never),
   })
 })
 
@@ -2807,4 +2831,94 @@ describe("v7 BR-11: after-the-fact approval of a write refused mid-command", () 
     yield* permission.reply({ requestID: card!.id, reply: "reject" })
     expect(Exit.isFailure(yield* E.Fiber.join(outside))).toBe(true)
   }))
+})
+
+// #1994 (DESIGN-desktop-sole-authority-and-ux §4.5.1): folder / command / capability "always allow" is a rule main persists in
+// `<userData>/state/policy/capability-rules.json` per account × scope. The extension reads it on the engine's ask; the engine
+// database never holds the grant (I-13); a configured deny is never opened by it.
+describe("#1994 capability rules answer the engine's ask from main's file", () => {
+  const rulesFile = () => layoutPaths(codepuppyBootstrap().paths.userData).policyCapabilityRules
+  const writeRules = (owner: string, workspaceKey: string, rules: readonly { action: string; resource: string }[]) => {
+    fs.mkdirSync(path.dirname(rulesFile()), { recursive: true })
+    fs.writeFileSync(rulesFile(), JSON.stringify({ version: 1, partitions: { [owner]: { [workspaceKey]: rules.map((rule) => ({ ...rule, effect: "allow", at: "2026-12-07T00:00:00.000Z" })) } } }))
+  }
+  const EDIT_ASKS: Rule = { action: "edit", resource: "*", effect: "ask" }
+  const ask = (sessionID: string, resources: string[]) =>
+    Effect.gen(function* () {
+      const permission = yield* Permission.Service
+      return yield* permission.assert({ sessionID, agent: "build", action: "edit", resources, save: ["src/*"], metadata: {} } as never).pipe(Effect.exit)
+    })
+  const asksThenReject = (sessionID: string, resources: string[]) =>
+    Effect.gen(function* () {
+      const permission = yield* Permission.Service
+      const fiber = yield* Effect.forkChild(ask(sessionID, resources))
+      const [request] = yield* pending
+      expect(request?.action).toBe("edit")
+      yield* permission.reply({ requestID: request!.id, reply: "reject" })
+      expect(Exit.isFailure(yield* E.Fiber.join(fiber))).toBe(true)
+      return request!
+    })
+
+  it.live("a rule in this Location's scope and account answers the ask; no rule, another account's or a resource outside it still asks with the scope on the card", () =>
+    Effect.gen(function* () {
+      fs.rmSync(rulesFile(), { force: true })
+      const { session } = yield* setup({ rules: [ALLOW_ALL, EDIT_ASKS] })
+      const workspaceKey = policyWorkspace((yield* Location.Service) as never)
+      const first = yield* asksThenReject(session.id, ["src/a.ts"])
+      expect(first.metadata?.[APPROVAL_SCOPE_KEY]).toEqual(approvalScopeOfWorkspace(workspaceKey))
+      writeRules("acct:someone-else", workspaceKey, [{ action: "edit", resource: "src/*" }])
+      yield* asksThenReject(session.id, ["src/a.ts"])
+      writeRules(account, workspaceKey, [{ action: "edit", resource: "src/*" }])
+      expect(Exit.isSuccess(yield* ask(session.id, ["src/a.ts"]))).toBe(true)
+      expect(yield* (yield* Permission.Service).list()).toEqual([])
+      yield* asksThenReject(session.id, ["docs/a.md"])
+      // The engine database holds no grant: with the file gone, the same request asks again.
+      fs.rmSync(rulesFile(), { force: true })
+      yield* asksThenReject(session.id, ["src/a.ts"])
+    }),
+  )
+
+  // Audit #2: in a Git project the user-global rules answer too (project > user-global > default), as Settings lists them — never past
+  // a configured deny or an every-time ask (a Code Puppy policy request, held before the rules are read).
+  it.live("in a Git project a user-global rule answers the ask; the card still carries the project scope; deny and every-time stay", () =>
+    Effect.gen(function* () {
+      fs.rmSync(rulesFile(), { force: true })
+      const { session } = yield* setup({ rules: [ALLOW_ALL, EDIT_ASKS], projectID: "prj_git" })
+      const first = yield* asksThenReject(session.id, ["src/a.ts"])
+      expect(first.metadata?.[APPROVAL_SCOPE_KEY]).toEqual(approvalScopeOfWorkspace("prj_git"))
+      writeRules(account, USER_GLOBAL_WORKSPACE, [{ action: "edit", resource: "src/*" }])
+      expect(Exit.isSuccess(yield* ask(session.id, ["src/a.ts"]))).toBe(true)
+      expect(yield* (yield* Permission.Service).list()).toEqual([])
+
+      const denied = yield* setup({ rules: [ALLOW_ALL, { action: "edit", resource: "*", effect: "deny" }], projectID: "prj_git" })
+      writeRules(account, USER_GLOBAL_WORKSPACE, [{ action: "edit", resource: "*" }])
+      expect(Exit.isFailure(yield* ask(denied.session.id, ["src/a.ts"]))).toBe(true)
+
+      const everyTime = yield* setup({ records: [classEnabled("plugin"), { selector: { level: "tool", canonical: ID_MCP_PAID }, state: "ask" }], projectID: "prj_git" })
+      writeRules(account, USER_GLOBAL_WORKSPACE, [{ action: ID_MCP_PAID, resource: "*" }])
+      const permission = yield* Permission.Service
+      const fiber = yield* Effect.forkChild(callRaw(everyTime.session.id, ALIAS_PAID, { note: "pay" }))
+      const [request] = yield* pending
+      expect(request?.action).toBe(ID_MCP_PAID)
+      expect(counts.paid).toBe(0)
+      yield* permission.reply({ requestID: request!.id, reply: "reject" })
+      yield* E.Fiber.await(fiber)
+      expect(counts.paid).toBe(0)
+      fs.rmSync(rulesFile(), { force: true })
+    }),
+  )
+
+  it.live("a configured deny is not opened by a saved allow; a malformed rules file answers nothing", () =>
+    Effect.gen(function* () {
+      const { session } = yield* setup({ rules: [ALLOW_ALL, { action: "edit", resource: "*", effect: "deny" }] })
+      const workspaceKey = policyWorkspace((yield* Location.Service) as never)
+      writeRules(account, workspaceKey, [{ action: "edit", resource: "*" }])
+      expect(Exit.isFailure(yield* ask(session.id, ["src/a.ts"]))).toBe(true)
+      expect(yield* (yield* Permission.Service).list()).toEqual([])
+      const asking = yield* setup({ rules: [ALLOW_ALL, EDIT_ASKS] })
+      fs.writeFileSync(rulesFile(), "{ not json")
+      yield* asksThenReject(asking.session.id, ["src/a.ts"])
+      fs.rmSync(rulesFile(), { force: true })
+    }),
+  )
 })

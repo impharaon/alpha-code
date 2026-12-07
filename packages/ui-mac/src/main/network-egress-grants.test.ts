@@ -1,5 +1,5 @@
 import { afterEach, expect, describe, test } from "bun:test"
-import { admitEgressPass, isNonPublicEgressAddress, admitUserEgressGrant, configureEgressGrantApproval, isUserGrantedEgressDestination, requestUserEgressGrant, __resetEgressGrantsForTests } from "./network-egress-grants"
+import { admitEgressPass, isNonPublicEgressAddress, admitUserEgressGrant, configureEgressGrantApproval, isUserGrantedEgressDestination, onUserEgressLeaseRevoked, requestUserEgressGrant, userEgressLease, __resetEgressGrantsForTests } from "./network-egress-grants"
 
 afterEach(__resetEgressGrantsForTests)
 
@@ -42,12 +42,45 @@ test("授权并集消费 main 服务，没有通路时不可自行批准", async
   const seen: string[] = []
   configureEgressGrantApproval({ pass: async () => undefined, recordPass: () => {}, denyPass: () => {},
     authorized: (host, port) => host === "a.example.com" && port === 443,
-    request: async (host, port) => { seen.push(`${host}:${port}`); return "user-denied" },
+    request: async (host, port, _signal, attempt) => { seen.push(`${host}:${port}:${attempt?.attempt ?? "-"}`); return "user-denied" },
+    leaseFor: () => undefined,
+    onLeaseRevoked: () => () => {},
   })
   expect(isUserGrantedEgressDestination("a.example.com", 443)).toBe(true)
   expect(isUserGrantedEgressDestination("b.example.com", 443)).toBe(false)
   expect(await requestUserEgressGrant("other.example.com", 443)).toBe("user-denied")
-  expect(seen).toEqual(["other.example.com:443"])
+  expect(await requestUserEgressGrant("mcp.example.com", 443, undefined, { directory: "/p", server: "s", attempt: "att_1" })).toBe("user-denied")
+  expect(seen).toEqual(["other.example.com:443:-", "mcp.example.com:443:att_1"])
+})
+
+// #1994 DESIGN §4.5.2:代理在 main 配好批准之前就会起来 —— 撤销租约的监听登记在模块上,配置(或重配)之后照样收得到。
+test("#1994 租约:代理先登记撤销监听,main 后配批准也收得到;重配后只转发新的那一份", () => {
+  expect(userEgressLease("a.example.com", 443)).toBeUndefined()
+  const revoked: string[] = []
+  const stop = onUserEgressLeaseRevoked((leaseId) => revoked.push(leaseId))
+  const listeners = (name: string) => {
+    const set = new Set<(leaseId: string) => void>()
+    const authority = {
+      pass: async () => undefined, recordPass: () => {}, denyPass: () => {},
+      authorized: () => false, request: async () => "not-asked" as const,
+      leaseFor: (host: string) => (host === "a.example.com" ? `${name}:lease` : undefined),
+      onLeaseRevoked: (listener: (leaseId: string) => void) => { set.add(listener); return () => { set.delete(listener) } },
+    }
+    return { authority, fire: (leaseId: string) => set.forEach((listener) => listener(leaseId)), size: () => set.size }
+  }
+  const first = listeners("first")
+  configureEgressGrantApproval(first.authority)
+  expect(userEgressLease("a.example.com", 443)).toBe("first:lease")
+  first.fire("L1")
+  const second = listeners("second")
+  configureEgressGrantApproval(second.authority)
+  expect(first.size()).toBe(0)
+  first.fire("stale")
+  second.fire("L2")
+  expect(revoked).toEqual(["L1", "L2"])
+  stop()
+  second.fire("L3")
+  expect(revoked).toEqual(["L1", "L2"])
 })
 
 

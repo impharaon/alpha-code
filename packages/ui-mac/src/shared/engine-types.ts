@@ -380,6 +380,11 @@ export type EngineEventMap = {
   "message.part.updated": { part: Part }
   "message.part.delta": { sessionID: string; messageID: string; partID: string; field: "text"; delta: string }
   "todo.updated": { sessionID: string; todos: Todo[] }
+  /** #1994 design §4.6:收件箱事件原样转给 sync.on 订阅者(排队栏);`created` 取自引擎事件帧。 */
+  "session.inbox.enqueued": { sessionID: string; inboxID: string; item: { type: string; payload?: unknown; delivery: "steer" | "queue" }; created?: number }
+  "session.inbox.delivered": { sessionID: string; inboxID: string }
+  "session.inbox.cancelled": { sessionID: string; inboxID: string }
+  "session.inbox.delivery.changed": { sessionID: string; inboxID: string; delivery: "steer" | "queue" }
   "permission.asked": PermissionRequest
   "permission.replied": { sessionID: string; requestID: string; reply: string }
   "question.asked": QuestionRequest

@@ -911,6 +911,8 @@ export type ComposerSessionDockApi = {
   registerFocus?: (focus: () => void) => () => void
   /** `#1588` AC3:登记「打开模型选择器」,返回注销函数;缺席 = 不登记(回合错误卡不出「换模型」)。 */
   registerModelPicker?: (open: () => void) => () => void
+  /** `#1994` design §4.6:登记「读 / 写我的草稿」(排队消息退回编辑时与最新草稿合并),返回注销函数;缺席 = 不登记。 */
+  registerDraft?: (port: { read: () => string; write: (text: string) => void }) => () => void
   /** `#1958`:点评论标签 —— 选中审查页签并跳到那一行(过期评论只到文件卡);缺席 = 标签只可移除。 */
   selectReviewComment?: (comment: ReviewLineComment, outdated: boolean) => void
 }
@@ -1348,6 +1350,19 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
     if (props.mode !== "session") return
     const unregister = props.sessionDock?.registerFocus?.(() => taRef?.focus())
     if (unregister) onCleanup(unregister)
+    // `#1994`:排队消息「退回编辑」在取消成功后才读这里的草稿,合并结果写回(光标落在末尾)。
+    const unregisterDraft = props.sessionDock?.registerDraft?.({
+      read: () => text(),
+      write: (value) => {
+        setText(value)
+        setBlockedSend(undefined)
+        if (taRef) {
+          taRef.value = value
+          taRef.setSelectionRange(value.length, value.length)
+        }
+      },
+    })
+    if (unregisterDraft) onCleanup(unregisterDraft)
   })
   // 模型芯片交出的「打开模型选择」:会话页另外登记给会话工作区的通道(时间线「换模型」,`#1588` AC3)。
   let modelPicker: (() => void) | undefined
@@ -1370,7 +1385,8 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
   const permPicker = createPermPicker()
   const placeholder = () => {
     if (approvalPending()) return t("codepuppy.composer.placeholderDecision")
-    if (running()) return t("codepuppy.composer.placeholderQueue")
+    // #1994 样张 #queue-single-dropdown:生成中只说「继续输入…」,不再解释排队规则。
+    if (running()) return t("codepuppy.composer.placeholderContinue")
     return composerAgent() === "plan" ? t("codepuppy.composer.placeholderPlan") : t("codepuppy.composer.placeholder")
   }
 
@@ -2258,7 +2274,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
       // 变成一个新的发送拦截点。
       //
       // `#1932`(§4.7):普通发送恒为 queue —— 忙时排在上一回合的终稿之后,空闲时引擎在空闲边界立即取走;
-      // steer 只来自停靠区的「立即插入」。`#1918`:草稿只在引擎确认受理(含歧义失败后的只读对账确认)之后清除。
+      // steer 只来自停靠区的「立即发送」。`#1918`:草稿只在引擎确认受理(含歧义失败后的只读对账确认)之后清除。
       const submission = (pendingSubmission = promptSubmission(pendingSubmission, {
         directory: dir,
         sessionID: sid,

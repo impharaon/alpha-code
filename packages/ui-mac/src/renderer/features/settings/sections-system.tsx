@@ -1,4 +1,4 @@
-// 工具权限 / 联网批准 / 记忆与存储 / 运行环境 / 账户与用量 / 模型与服务商 / 诊断与恢复。
+// 工具与网络 / 记忆与存储 / 运行环境 / 账户与用量 / 模型与服务商 / 诊断与恢复。
 // 工具策略与出网围栏继续走各自即写的既有服务(design §4.5),这里只把它们放进新的设置页;清理存储、导出日志、
 // 重启引擎是显式动作,只在用户点击时执行。3C 的四节经 `registerSettingsSlot` 挂内容。
 import { createSignal, For, onCleanup, onMount, Show, type JSX } from "solid-js"
@@ -35,16 +35,19 @@ export function windowSystemApis(): SystemApis {
   }
 }
 
-export function ToolPermissionsSection(props: { apis: SystemApis; directory: string | undefined }) {
+/**
+ * 工具与网络(#1994,样张 #perm-settings):一页看全 —— 工具启用与询问(全局 / 当前项目)、已允许的文件夹与命令、
+ * 联网站点(用户全局)与本次运行的放行,都在这里移除。
+ */
+export function ToolsNetworkSection(props: { apis: SystemApis; directory: string | undefined }) {
   return (
-    <Show when={props.apis.toolPolicy} fallback={<EmptyState icon="wrench" title="工具权限暂不可用" />}>
-      {(api) => <CodePuppySettingsTools open active directory={props.directory} api={api()} />}
-    </Show>
+    <>
+      <Show when={props.apis.toolPolicy} fallback={<EmptyState icon="wrench" title="工具权限暂不可用" />}>
+        {(api) => <CodePuppySettingsTools open active scoped directory={props.directory} api={api()} />}
+      </Show>
+      <SettingsNetworkEgress api={props.apis.networkEgress} />
+    </>
   )
-}
-
-export function NetworkSection(props: { apis: SystemApis }) {
-  return <SettingsNetworkEgress api={props.apis.networkEgress} />
 }
 
 const STORAGE_FIELDS = [

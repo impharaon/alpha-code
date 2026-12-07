@@ -10,12 +10,22 @@ import type {
 import { createSignal, createUniqueId, For, type JSX, onCleanup, onMount, Show } from "solid-js"
 import { createStore } from "solid-js/store"
 import { Portal } from "solid-js/web"
-import type { ToolPolicyApi } from "../../shared/tool-policy-wire"
+import { APPROVAL_SCOPE_KEY, parseApprovalScope, TOOL_POLICY_CHANGED_EVENT, type ApprovalScope, type ToolPolicyApi, type ToolPolicyChangedDetail } from "../../shared/tool-policy-wire"
 import { approvalToolOf, PROVENANCE_SOURCE_KEYS } from "./session-timeline/cards/tool-card-model"
 import { installSourceLabelKey } from "../extensions/ext-package-presentation"
-import { Button } from "./Button"
+import {
+  ApprovalDockCard,
+  ApprovalProvenance,
+  ApprovalTarget,
+  Button,
+  InlineNotice,
+  toast,
+  type ApprovalDecision,
+  type IconName,
+  type RiskLevel,
+} from "../design-system"
 import { permissionRiskOf } from "./permission-risk"
-import { RiskTag, type RiskTagLevel } from "./RiskTag"
+import type { RiskTagLevel } from "./RiskTag"
 import { t } from "../i18n"
 import "./key-value-list.css"
 import "./permission-dialog.css"
@@ -40,19 +50,23 @@ export function PermissionDialog(props: {
   request: PermissionV2Request
   directoryContext?: { server: string; origin: string }
   onConflict?: () => void
-  projectID?: string
   onSubmit: (command: PermissionV2DecisionCommand) => Promise<PermissionV2DecisionReceipt>
   onResolved?: (receipt: PermissionV2DecisionReceipt) => void
-  /** 「在此项目中始终允许」把工具级「启用」写进设置的那一口(生产 = preload `toolPolicy.setRecord`)。 */
+  /**
+   * 「始终允许」写进设置的那一口(生产 = preload `toolPolicy.setRecord`):身份轴写工具级「启用」(分区由请求的真实位置决定),
+   * 文件夹 / 命令 / 能力类写进 main 的能力规则(作用域由 ext 写在请求上,DESIGN §4.5.1)。
+   */
   saveToolPolicy: ToolPolicyApi["setRecord"]
-  /** 当前是否已登录:身份轴的「启用」存进登录账户的分区,未登录时存进匿名分区,范围行据此写。 */
-  signedIn: () => boolean
   /** 请求来自子会话时的来源(「子会话 · 标题」);本会话发起的为缺省。 */
   source?: string
+  /**
+   * 请求没带 ext 写的作用域时用的作用域:宿主按请求所属会话的项目算(`approvalScopeOfProject`)。引擎把发起方传的 metadata
+   * 原样放进请求,发起方没传(读工作区外的文件)就没有对象可写,ext 的 evaluate 钩子写不进去(#1994)。
+   */
+  fallbackScope?: ApprovalScope
 }) {
   const facts = permissionRequestFacts(props.request)
   const approval = permissionApprovalOf(props.request)
-  const saved = savedResources(props.request)
   const what = requestWhat(props.request, approval, facts)
   // `#1314`:分类缺失或不认识时是「风险未知」,每张卡都有标签。
   const risk = permissionRiskOf(props.request)
@@ -71,29 +85,37 @@ export function PermissionDialog(props: {
     } catch { setDirectoryFailure(true) }
   }
   const [state, setState] = createStore<{
-    /** 正在提交的那个按钮(「在此项目中始终允许」从写设置起就算在途)。 */
-    busy?: PermissionV2Decision
-    failed?: { command: PermissionV2DecisionCommand; error: PermissionDecisionSubmitError }
-    saveFailed?: boolean
+    /** 正在提交的那个键(「始终允许」从写设置起就算在途)。 */
+    busy?: ApprovalDecision
+    failed?: { decision: ApprovalDecision; command: PermissionV2DecisionCommand; error: PermissionDecisionSubmitError }
   }>({})
   let errorSummary: HTMLDivElement | undefined
 
-  const canAlways = () => {
-    if (!facts.verified) return false
-    if (approval.kind === "project") return !!approval.directory
-    if (approval.kind === "every-time") return false
-    return typeof props.projectID === "string" && !!props.projectID.trim() && !!saved?.length
+  /** 「始终允许」要写的那一条(或几条);拿不到就只有两键(每次都要问的操作、没有可记住的范围)。 */
+  const persistence = (): Parameters<ToolPolicyApi["setRecord"]>[0] | undefined => {
+    if (!facts.verified) return undefined
+    if (approval.kind === "project")
+      return approval.directory
+        ? { directory: approval.directory, record: { selector: { level: "tool", canonical: approval.canonical }, state: "enabled", bindingDigest: approval.bindingDigest } }
+        : undefined
+    if (approval.kind !== "session" || !facts.action) return undefined
+    const saved = savedResources(props.request)
+    const scope = parseApprovalScope(props.request.metadata?.[APPROVAL_SCOPE_KEY]) ?? props.fallbackScope
+    if (!saved?.length || !scope) return undefined
+    return { capabilityScope: scope, rules: saved.map((resource) => ({ action: facts.action!, resource, effect: "allow" as const })) }
   }
 
-  const submit = async (busy: PermissionV2Decision, command: PermissionV2DecisionCommand) => {
-    setState({ busy, failed: undefined, saveFailed: false })
+  const submit = async (decision: ApprovalDecision, command: PermissionV2DecisionCommand) => {
+    setState({ busy: decision, failed: undefined })
     let forget: (() => void) | undefined
     try {
       if (command.decision !== "reject" && directoryWrite) {
         const shown = directoryDescription()
         if (!shown) throw new Error(t("codepuppy.permission.cannotVerify"))
+        // The folder grant the fence keeps follows the user's choice; the engine reply is a plain once (DESIGN §4.5.1).
+        const native = decision === "allow_always" ? "always" : "once"
         forget = prepareDirectoryWriteApproval(directoryWrite.origin, props.request.id, command.decision, async () => {
-          const result = await window.api.approveDirectoryWrite({ server: directoryWrite.server, sessionID: props.request.sessionID, requestID: props.request.id, requestFingerprint: props.request.fingerprint, decisionID: command.decisionID, decision: command.decision as "once" | "always", snapshotID: shown.snapshotID })
+          const result = await window.api.approveDirectoryWrite({ server: directoryWrite.server, sessionID: props.request.sessionID, requestID: props.request.id, requestFingerprint: props.request.fingerprint, decisionID: command.decisionID, decision: native, snapshotID: shown.snapshotID })
           if (result.outcome === "granted" || result.outcome === "no-fence") return
           if (result.outcome === "failed") throw new Error(workspaceReadonlyMessage(result.reason) ?? t("codepuppy.permission.failedFallback"))
           props.onConflict?.()
@@ -104,228 +126,149 @@ export function PermissionDialog(props: {
       setState("busy", undefined)
       props.onResolved?.(receipt)
     } catch (error) {
-      setState({ busy: undefined, failed: { command, error: permissionDecisionSubmitError(error) } })
+      setState({ busy: undefined, failed: { decision, command, error: permissionDecisionSubmitError(error) } })
       queueMicrotask(() => errorSummary?.focus())
     } finally { forget?.() }
   }
 
-  // 身份轴(方案 §2.4):先把工具级「启用」连同当前 binding 写进设置,写成了才放行这一次;
-  // 写不成就留在原地并说明,这一次不放行。
-  const allowInProject = (policy: ProjectApproval) => {
-    setState({ busy: "always", failed: undefined, saveFailed: false })
-    props
-      .saveToolPolicy({
-        directory: policy.directory!,
-        record: {
-          selector: { level: "tool", canonical: policy.canonical },
-          state: "enabled",
-          bindingDigest: policy.bindingDigest,
-        },
-      })
-      .then(
-        (result) => {
-          if (!result.ok) return setState({ busy: undefined, saveFailed: true })
-          submit("always", createPermissionDecisionCommand(props.request, "once"))
-        },
-        () => setState({ busy: undefined, saveFailed: true }),
-      )
+  // DESIGN §4.5.1:「始终允许」先持久化,再以普通一次放行结束待答。持久化失败仍放行这一次,并如实说没记住。
+  const allowAlways = async (input: Parameters<ToolPolicyApi["setRecord"]>[0]) => {
+    setState({ busy: "allow_always", failed: undefined })
+    const saved = await props.saveToolPolicy(input).then((result) => result.ok, () => false)
+    if (!saved) toast.error(t("codepuppy.permission.persistFailed"))
+    // An open Settings page reads the saved rule at once (#1994).
+    else window.dispatchEvent(new CustomEvent<ToolPolicyChangedDetail>(TOOL_POLICY_CHANGED_EVENT, { detail: { origin: "approval" } }))
+    const retry = state.failed?.decision === "allow_always" ? state.failed.command : undefined
+    await submit("allow_always", retry ?? createPermissionDecisionCommand(props.request, "once"))
   }
 
-  const decide = (decision: PermissionV2Decision) => {
+  const decide = (decision: ApprovalDecision) => {
     if (state.busy) return
-    const safeDecision = facts.verified ? decision : "reject"
-    if (safeDecision === "always" && !canAlways()) return
-    if (safeDecision === "always" && approval.kind === "project") return allowInProject(approval)
-    submit(
-      safeDecision,
-      state.failed?.command.decision === safeDecision
-        ? state.failed.command
-        : createPermissionDecisionCommand(props.request, safeDecision),
-    )
+    const safe: ApprovalDecision = facts.verified ? decision : "deny"
+    const reply: PermissionV2Decision = safe === "deny" ? "reject" : "once"
+    if (safe === "allow_always") {
+      const input = persistence()
+      if (!input) return
+      void allowAlways(input)
+      return
+    }
+    submit(safe, state.failed?.decision === safe ? state.failed.command : createPermissionDecisionCommand(props.request, reply))
   }
 
   onMount(() => {
     if (facts.verified) void describeDirectory()
-    if (!facts.verified) decide("reject")
+    if (!facts.verified) decide("deny")
   })
 
-  const alwaysLabel = () =>
-    approval.kind === "session"
-      ? t("codepuppy.permission.allowSession")
-      : approval.kind === "project"
-        ? t("codepuppy.permission.allowProject")
-        : t("codepuppy.permission.always")
-
-  const actionLabel = (decision: PermissionV2Decision) => {
-    const label = decision === "once" ? t("codepuppy.permission.once") : decision === "always" ? alwaysLabel() : t("codepuppy.permission.reject")
+  const label = (decision: ApprovalDecision) => {
+    const base = t(DECISION_LABEL_KEYS[decision])
     if (state.busy === decision) return t("codepuppy.permission.submitting")
-    if (decision === "always" && state.saveFailed) return t("codepuppy.permission.retryDecision", { label })
-    return state.failed?.command.decision === decision ? t("codepuppy.permission.retryDecision", { label }) : label
+    return state.failed?.decision === decision ? t("codepuppy.permission.retryDecision", { label: base }) : base
   }
-
-  // 中间按钮:新式请求照旧;能力轴只在有可记住的范围时出现;档位或规则要求每次确认时不出现。
-  const showsAlways = () =>
-    approval.kind === "project" || (approval.kind === "session" && !!saved?.length)
-
-  // 记住框只在中间按钮真的能用时画;按钮置灰(缺项目、事实核不实)时卡上只留原因。
-  const remember = () => {
-    if (!canAlways()) return undefined
-    if (approval.kind === "project")
-      return {
-        what: t("codepuppy.permission.rememberTool"),
-        scope: props.signedIn() ? t("codepuppy.permission.projectScope") : t("codepuppy.permission.projectScopeSignedOut"),
-      }
-    if (approval.kind === "session" && saved?.length)
-      return { what: rememberedText(props.request.action, saved), scope: t("codepuppy.permission.sessionScope") }
-    return undefined
-  }
-
-  // 新式请求的置灰原因仍走按钮悬停提示(不变);其余种类有中间按钮却用不了,只可能是找不到当前项目。
-  const projectMissing = () => showsAlways() && facts.verified && !canAlways()
+  const waitingForFolder = () => !!directoryWrite && !directoryDescription()
+  // `#1314`:极高风险且属于数据外发时,正文第一行一句原因(只看卡面看不出为什么是红的)。
+  const reasonId = createUniqueId()
 
   return (
-    <PermissionPanel
-      title={t("codepuppy.permission.title")}
-      source={props.source}
-      risk={risk.level}
-      description={risk.reason ? t(risk.reason) : undefined}
-      busy={!!state.busy}
-      footer={
-        <div class="a-permission-footer">
-          <div class="a-permission-actions">
-            <Button
-              type="button"
-              variant="danger"
-              disabled={!!state.busy}
-              onClick={() => decide("reject")}
-              data-permission-decision="reject"
+    <PermissionPanel busy={!!state.busy} label={`${t("codepuppy.permission.title")} ${t(RISK_LABEL_KEYS[risk.level])}`} describedBy={risk.reason ? reasonId : undefined}>
+      <ApprovalDockCard
+        title={t("codepuppy.permission.title")}
+        icon={ACTION_ICONS[facts.action ?? ""] ?? "shield"}
+        risk={DS_RISK[risk.level]}
+        riskLabel={t(RISK_LABEL_KEYS[risk.level])}
+        status={<Show when={props.source}>{(source) => <span class="faint">{source()}</span>}</Show>}
+        provenance={<ApprovalProvenance icon={what.remote ? "globe" : "monitor"}>{what.provenance}</ApprovalProvenance>}
+        onDecide={decide}
+        allowAlways={persistence() !== undefined}
+        pending={state.busy}
+        disabled={{ allow_once: !facts.verified || waitingForFolder(), allow_always: waitingForFolder() }}
+        labels={{ deny: label("deny"), allow_once: label("allow_once"), allow_always: label("allow_always") }}
+        decisionAttrs={(decision) => ({ "data-permission-decision": decision })}
+        autofocus
+      >
+        <Show when={risk.reason}>
+          {(reason) => (
+            <p id={reasonId} class="a-permission-panel-description">
+              {t(reason())}
+            </p>
+          )}
+        </Show>
+        <div class="a-permission-what" data-permission-fact="action">
+          <Show
+            when={facts.action}
+            fallback={<ApprovalTarget what={t("codepuppy.permission.cannotVerify")}>{t("codepuppy.permission.actionMissing")}</ApprovalTarget>}
+          >
+            <Show
+              when={approval.kind === "session" && !what.delegate}
+              fallback={<ApprovalTarget what={t(what.verb)}>{what.line?.title}</ApprovalTarget>}
             >
-              {actionLabel("reject")}
-            </Button>
-            <Show when={showsAlways()}>
-              <Button
-                type="button"
-                variant="secondary"
-                disabled={!!state.busy || !canAlways() || (!!directoryWrite && !directoryDescription())}
-                title={!facts.verified ? t("codepuppy.permission.unverified") : undefined}
-                onClick={() => decide("always")}
-                data-permission-decision="always"
-              >
-                {actionLabel("always")}
-              </Button>
-            </Show>
-            <Button
-              type="button"
-              variant="primary"
-              autofocus
-              disabled={!!state.busy || !facts.verified || (!!directoryWrite && !directoryDescription())}
-              title={!facts.verified ? t("codepuppy.permission.unverified") : undefined}
-              onClick={() => decide("once")}
-              data-permission-decision="once"
-            >
-              {actionLabel("once")}
-            </Button>
-          </div>
-        </div>
-      }
-    >
-      <For each={directoryDescription()?.targets}>{(target) => <p data-permission-real-directory>{target.realDirectory}</p>}</For>
-      <Show when={directoryFailure()}><p role="alert">{t("codepuppy.permission.failedDetail")}</p><Button onClick={() => void describeDirectory()}>{t("codepuppy.permission.retryDecision", { label: t("codepuppy.permission.once") })}</Button></Show>
-      {/* 「要做什么」一行人话 + 必要时一行工具 / 助手(批准稿帧 A–D);原始动作名、主体助手不上卡(#1617)。 */}
-      <div class="a-permission-what" data-permission-fact="action">
-        <Show
-          when={facts.action}
-          fallback={
-            <>
-              <p class="a-permission-verb">{t("codepuppy.permission.cannotVerify")}</p>
-              <small>{t("codepuppy.permission.actionMissing")}</small>
-            </>
-          }
-        >
-          <p class="a-permission-verb">{t(what.verb)}</p>
-          <Show when={what.line}>
-            {(line) => (
-              <div class="a-permission-tool">
-                <b>{line().title}</b>
-                <Show when={line().detail}>
-                  <small>{line().detail}</small>
+              <div data-permission-fact="resources">
+                <Show
+                  when={facts.resources}
+                  fallback={<ApprovalTarget what={t("codepuppy.permission.cannotVerify")}>{t("codepuppy.permission.resourcesMissing")}</ApprovalTarget>}
+                >
+                  {(resources) => (
+                    <ApprovalTarget what={t(what.verb)}>
+                      <Show when={resources().length > 0} fallback={t("codepuppy.permission.resourceCount", { count: 0 })}>
+                        <For each={describedResources() ?? resources()}>{(resource, index) => <>{index() > 0 ? " " : ""}<code>{resourceText(props.request.action, resource)}</code></>}</For>
+                      </Show>
+                    </ApprovalTarget>
+                  )}
                 </Show>
               </div>
-            )}
+            </Show>
           </Show>
-        </Show>
-      </div>
-      {/* 身份轴请求的 patterns 是引擎的放行键(`<binding>@<修订号>` / `call:<id>`),不是资源,不上卡;委派由上面的助手行代替。 */}
-      <Show when={approval.kind === "session" && !what.delegate}>
-        <div class="a-permission-what" data-permission-fact="resources">
-          <Show
-            when={facts.resources}
-            fallback={
-              <>
-                <p class="a-permission-verb">{t("codepuppy.permission.cannotVerify")}</p>
-                <small>{t("codepuppy.permission.resourcesMissing")}</small>
-              </>
-            }
-          >
-            {(resources) => (
-              <Show when={resources().length > 0} fallback={<small>{t("codepuppy.permission.resourceCount", { count: 0 })}</small>}>
-                <span class="a-permission-resources">
-                  <For each={describedResources() ?? resources()}>{(resource) => <code>{resourceText(props.request.action, resource)}</code>}</For>
-                </span>
-              </Show>
-            )}
-          </Show>
+          <Show when={what.delegate && what.line?.detail}>{(detail) => <small>{detail()}</small>}</Show>
         </div>
-      </Show>
-
-
-      <Show when={remember()}>
-        {(value) => (
-          <div class="a-permission-remember" data-permission-remember={approval.kind}>
-            <div class="a-permission-remember-label">{alwaysLabel()}</div>
-            <div class="a-permission-remember-what">
-              <b>{t("codepuppy.permission.remember", { what: value().what })}</b>
-              <small>{value().scope}</small>
+        <For each={directoryDescription()?.targets}>{(target) => <span hidden data-permission-real-directory>{target.realDirectory}</span>}</For>
+        <Show when={directoryFailure()}>
+          <InlineNotice tone="error">
+            <span>{t("codepuppy.permission.failedDetail")}</span>
+            <Button size="xs" variant="ghost" onClick={() => void describeDirectory()}>{t("codepuppy.permission.retryDecision", { label: t("codepuppy.approval.allowOnce") })}</Button>
+          </InlineNotice>
+        </Show>
+        <Show when={state.failed}>
+          {(failed) => (
+            <div ref={errorSummary} class="a-permission-error" data-kind={failed().error.kind} role="alert" tabIndex={-1}>
+              <strong>{failed().error.kind === "conflict" ? t("codepuppy.permission.conflictTitle") : t("codepuppy.permission.failedTitle")}</strong>
+              <span>
+                {failed().error.kind === "conflict"
+                  ? t("codepuppy.permission.conflictDetail")
+                  : t("codepuppy.permission.failedDetail")}
+              </span>
+              <small>{failed().error.message}</small>
             </div>
-          </div>
-        )}
-      </Show>
-      <Show when={approval.kind === "every-time"}>
-        <p class="a-permission-note" data-permission-note="every-time">
-          {t("codepuppy.permission.everyTime")}
-        </p>
-      </Show>
-      <Show when={projectMissing()}>
-        <p class="a-permission-note" data-permission-note="project-missing">
-          {t("codepuppy.permission.projectMissing")}
-        </p>
-      </Show>
-      <Show when={approval.kind === "session" && props.request.action === "task"}>
-        <p class="a-permission-risk" data-permission-note="delegation">
-          {t("codepuppy.permission.delegationNote")}
-        </p>
-      </Show>
-      <Show when={state.saveFailed}>
-        <p class="a-permission-save-failed" data-permission-note="save-failed" role="alert">
-          {t("codepuppy.permission.saveFailed")}
-        </p>
-      </Show>
-
-      <Show when={state.failed}>
-        {(failed) => (
-          <div ref={errorSummary} class="a-permission-error" data-kind={failed().error.kind} role="alert" tabIndex={-1}>
-            <strong>{failed().error.kind === "conflict" ? t("codepuppy.permission.conflictTitle") : t("codepuppy.permission.failedTitle")}</strong>
-            <span>
-              {failed().error.kind === "conflict"
-                ? t("codepuppy.permission.conflictDetail")
-                : t("codepuppy.permission.failedDetail")}
-            </span>
-            <small>{failed().error.message}</small>
-          </div>
-        )}
-      </Show>
+          )}
+        </Show>
+      </ApprovalDockCard>
     </PermissionPanel>
   )
+}
+
+const DECISION_LABEL_KEYS: Record<ApprovalDecision, I18nKey> = {
+  deny: "codepuppy.approval.deny",
+  allow_once: "codepuppy.approval.allowOnce",
+  allow_always: "codepuppy.approval.allowAlways",
+}
+
+const RISK_LABEL_KEYS: Record<RiskTagLevel, I18nKey> = {
+  low: "codepuppy.riskTag.low",
+  medium: "codepuppy.riskTag.medium",
+  high: "codepuppy.riskTag.high",
+  critical: "codepuppy.riskTag.critical",
+  unknown: "codepuppy.riskTag.unknown",
+}
+const DS_RISK: Record<RiskTagLevel, RiskLevel> = { low: "low", medium: "mid", high: "high", critical: "high", unknown: "unknown" }
+
+const ACTION_ICONS: Record<string, IconName> = {
+  bash: "terminal",
+  shell: "terminal",
+  edit: "pencil",
+  external_directory: "folder-open",
+  read: "file",
+  webfetch: "globe",
+  websearch: "globe",
+  task: "bot",
 }
 
 /** 会话输入框的锚点:面板贴在它上方这么多像素。 */
@@ -346,19 +289,13 @@ type PanelAnchor = { bottom: number; left: number; width: number }
  * 位置:窗口底部居中;页面上有会话输入框时贴在它正上方、与它同宽。
  */
 function PermissionPanel(props: {
-  title: string
-  /** 来源(子会话),跟在标题后面,读屏随标题一起念出。 */
-  source?: string
-  /** 风险档位标签,放在标题行里标题之后(不随正文滚动);读屏随标题一起念出。 */
-  risk?: RiskTagLevel
-  description?: JSX.Element
   busy?: boolean
-  footer: JSX.Element
+  /** 对话框的可读名称 = 标题 + 风险档位(`#1314`:读屏先听到档位)。 */
+  label: string
+  /** 原因句的 id(只有极高风险且外发时才有)。 */
+  describedBy?: string
   children: JSX.Element
 }) {
-  const titleId = createUniqueId()
-  const descriptionId = createUniqueId()
-  const riskId = createUniqueId()
   const [anchor, setAnchor] = createSignal<PanelAnchor>()
   let panel!: HTMLDivElement
   const trigger = document.activeElement
@@ -421,13 +358,14 @@ function PermissionPanel(props: {
 
   return (
     <Portal>
-      <div class="a-ui a-permission-panel-root" data-anchored={anchor() ? "composer" : "window"} style={style()}>
+      {/* `ui-root`:Portal 出了外壳,设计系统的作用域规则(`.ui-root .grow` 等)与令牌要在这里重新生效,和停靠区里的卡一模一样(#1994)。 */}
+      <div class="ui-root a-ui a-permission-panel-root" data-anchored={anchor() ? "composer" : "window"} style={style()}>
         <div
           ref={(element) => (panel = element)}
           class="a-permission-panel"
           role="dialog"
-          aria-labelledby={props.risk ? `${titleId} ${riskId}` : titleId}
-          aria-describedby={props.description ? descriptionId : undefined}
+          aria-label={props.label}
+          aria-describedby={props.describedBy}
           aria-busy={props.busy ? "true" : undefined}
           tabIndex={-1}
           data-codepuppy-permission-panel=""
@@ -439,27 +377,7 @@ function PermissionPanel(props: {
             event.stopPropagation()
           }}
         >
-          <header class="a-permission-panel-header">
-            <span class="a-permission-panel-icon" aria-hidden="true">
-              <svg class="a-ic" viewBox="0 0 24 24">
-                <path d="M12 3.5 18.5 6v5.5c0 4.2-2.7 7.3-6.5 8.9-3.8-1.6-6.5-4.7-6.5-8.9V6Z" />
-              </svg>
-            </span>
-            <div id={titleId} class="a-permission-panel-title">
-              {props.title}
-              <Show when={props.source}>{(source) => <span class="faint"> · {source()}</span>}</Show>
-            </div>
-            <Show when={props.risk}>{(level) => <RiskTag id={riskId} level={level()} />}</Show>
-          </header>
-          <div class="a-permission-panel-body">
-            <Show when={props.description}>
-              <div id={descriptionId} class="a-permission-panel-description">
-                {props.description}
-              </div>
-            </Show>
-            {props.children}
-          </div>
-          <footer class="a-permission-panel-footer">{props.footer}</footer>
+          {props.children}
         </div>
       </div>
     </Portal>
@@ -468,8 +386,8 @@ function PermissionPanel(props: {
 
 function focusInitial(panel: HTMLElement) {
   if (!panel.isConnected) return
-  const once = panel.querySelector<HTMLButtonElement>('[data-permission-decision="once"]')
-  if (once && !once.disabled) {
+  const once = panel.querySelector<HTMLButtonElement>('[data-approval-decision="allow_once"]')
+  if (once && once.getAttribute("aria-disabled") !== "true") {
     once.focus()
     if (document.activeElement === once) return
   }
@@ -594,28 +512,6 @@ function savedResources(request: PermissionV2Request) {
 }
 
 /**
- * 「将记住」:把 v1 `always`(适配器投影成 `save`)逐项写成人话,不把原始规则搬上卡。
- * `*` = 这一类请求在本会话内全部放行;shell 的 `<前缀> *` 与外部目录的 `<目录>/*` 各自去掉通配写出来。
- */
-function rememberedText(action: string, saved: readonly string[]) {
-  const list = (items: readonly string[]) => items.join(t("codepuppy.permission.listSeparator"))
-  if (saved.includes("*")) {
-    if (action === "task") return t("codepuppy.permission.rememberAllTasks")
-    if (action === "edit") return t("codepuppy.permission.rememberAllEdits")
-    if (action === "read") return t("codepuppy.permission.rememberAllReads")
-    return t("codepuppy.permission.rememberAllOfKind")
-  }
-  if (action === "bash") return t("codepuppy.permission.rememberCommands", { prefixes: list(saved.map((item) => item.replace(/ \*$/, ""))) })
-  if (action === "external_directory")
-    return t("codepuppy.permission.rememberFolders", { folders: list(saved.map((item) => item.replace(/[\\/]\*$/, ""))) })
-  return t("codepuppy.permission.rememberItems", { items: list(saved) })
-}
-
-function scopeLabel(scope: PermissionV2Request["scope"]) {
-  return scope.kind === "session" ? t("codepuppy.permission.scopeSession") : t("codepuppy.permission.scopeProject")
-}
-
-/**
  * 能力轴「要做什么」的人话(批准稿帧 A–D 的写法;稿里没有的动作用同一风格的短动词)。
  * 不在表里的动作一律「使用工具」—— 卡上不露原始动作名,原文只在开发者详情。
  */
@@ -636,6 +532,11 @@ const ACTION_VERB_KEYS: Record<string, I18nKey> = {
   workflow_tool_approval: "codepuppy.permission.verbWorkflowTools",
 }
 
+/** 动作的人话动词(审批卡与设置里「已允许的文件夹与命令」同一套);认不出的一律「使用工具」。 */
+export function actionVerbKey(action: string): I18nKey {
+  return Object.hasOwn(ACTION_VERB_KEYS, action) ? ACTION_VERB_KEYS[action]! : "codepuppy.permission.verbTool"
+}
+
 /**
  * 卡上「要做什么」:一句人话动词,外加至多一行对象 ——
  *  · 身份轴:「使用工具」+ 工具可读名与来源(与时间线同一套判定,#1576);第三方远端带主机(#1617 AC3,
@@ -647,7 +548,8 @@ function requestWhat(
   request: PermissionV2Request,
   approval: ReturnType<typeof permissionApprovalOf>,
   facts: ReturnType<typeof permissionRequestFacts>,
-): { verb: I18nKey; line?: { title: string; detail?: string }; delegate: boolean } {
+): { verb: I18nKey; line?: { title: string; detail?: string }; delegate: boolean; provenance: string; remote: boolean } {
+  const local = { provenance: t("codepuppy.permission.local"), remote: false }
   if (approval.kind === "project" || approval.kind === "every-time") {
     const tool = approvalToolOf({
       identity: request.metadata?.identity,
@@ -657,22 +559,21 @@ function requestWhat(
     })
     // BR-10:助手发起的安装 —— Code Puppy 随附的安装工具,卡上只写要装的名称与真实来源(不写工具、编号或组件清单)。
     const install = tool?.source === "builtin" ? installSubjectOf(request) : undefined
-    if (install) return { verb: "codepuppy.permission.verbInstall", line: { title: install.name, detail: t(install.sourceKey) }, delegate: false }
+    if (install) return { verb: "codepuppy.permission.verbInstall", line: { title: install.name, detail: t(install.sourceKey) }, delegate: false, provenance: t(install.sourceKey), remote: false }
     const source = tool ? t(PROVENANCE_SOURCE_KEYS[tool.source]) : ""
+    const remote = tool?.location.kind === "remote"
+    const detail = tool ? (tool.location.kind === "remote" ? `${source} · ${tool.location.host}` : source) : ""
     return {
       verb: "codepuppy.permission.verbTool",
-      line: tool
-        ? {
-            title: tool.titleKey ? t(tool.titleKey as I18nKey) : tool.name,
-            detail: tool.location.kind === "remote" ? `${source} · ${tool.location.host}` : source,
-          }
-        : undefined,
+      line: tool ? { title: tool.titleKey ? t(tool.titleKey as I18nKey) : tool.name, detail } : undefined,
       delegate: false,
+      provenance: detail || local.provenance,
+      remote,
     }
   }
-  const verb = (facts.action && ACTION_VERB_KEYS[facts.action]) || "codepuppy.permission.verbTool"
+  const verb = facts.action ? actionVerbKey(facts.action) : "codepuppy.permission.verbTool"
   const agent = facts.action === "task" ? facts.resources?.[0] : undefined
-  if (!agent) return { verb, delegate: false }
+  if (!agent) return { verb, delegate: false, ...local }
   const description = request.metadata?.description
   return {
     verb,
@@ -681,6 +582,7 @@ function requestWhat(
       detail: typeof description === "string" && description.trim() ? description : undefined,
     },
     delegate: true,
+    ...local,
   }
 }
 

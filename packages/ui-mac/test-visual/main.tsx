@@ -283,7 +283,11 @@ const approvalRequest: PermissionV2Request = {
   scope: { kind: "session", sessionID: "ses_1" },
   expiresAt: now + 5 * 60_000,
   save: ["rm *"],
-  ...(riskParam && riskParam !== "none" ? { metadata: { codepuppyRisk: RISKS[riskParam] } } : {}),
+  // #1994:ext 写在能力轴请求上的作用域(有它才有「始终允许」);分类只在 ?risk= 给出时附上。
+  metadata: {
+    codepuppyApprovalScope: { kind: "project", projectID: "prj_visual", workspaceKey: "prj_visual" },
+    ...(riskParam && riskParam !== "none" ? { codepuppyRisk: RISKS[riskParam] } : {}),
+  },
 } as PermissionV2Request
 
 function Workspace(): JSX.Element {
@@ -325,8 +329,8 @@ function Workspace(): JSX.Element {
       {scene === "approval" && (
         <PermissionDialog
           request={approvalRequest}
-          projectID="prj_visual"
           onSubmit={() => new Promise(() => {})}
+          saveToolPolicy={async () => ({ ok: true })}
         />
       )}
     </div>

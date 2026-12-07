@@ -35,8 +35,9 @@ import {
   todoDone,
   turnWaitOf,
 } from "./session-dock-core"
-import { SessionDock, createInboxQueue, inboxApiOf, type InboxQueue, type QueuedItem, type SubagentCard } from "../../features/session-dock"
+import { SessionDock, createInboxQueue, inboxApiOf, inboxEventOf, type InboxQueue, type QueuedItem, type SubagentCard } from "../../features/session-dock"
 import { SessionQuestionCard } from "./session-question-card"
+import type { ComposerDraftSnapshot } from "../new-session-draft-stash"
 import { recordSessionSlashOrigin } from "./session-slash-origin"
 import { identityKey } from "./session-workspace-core"
 import type { CodePuppySessionLiveContext } from "./session-workspace-shell"
@@ -54,7 +55,7 @@ export function SessionComposerDock(props: {
   registerComposerFocus?: (focus: () => void) => () => void
   /** `#1588` AC3:workspace「打开模型选择器」通道的登记口,原样交给 composer;缺席 = 不登记。 */
   registerComposerModelPicker?: (open: () => void) => () => void
-  /** 排队消息「编辑」:撤回这一条,原文放回输入框;缺席 = 不提供编辑。 */
+  /** 排队消息「退回编辑」在输入框没登记草稿口时的退路:撤回这一条,原文放回输入框;缺席 = 只走草稿口。 */
   requestEdit?: (text: string) => void
   /** `#1958`:输入框评论标签的跳回(选中审查页签、到那一行),原样交给 composer;缺席 = 标签不可点。 */
   selectReviewComment?: ComposerSessionDockApi["selectReviewComment"]
@@ -179,8 +180,10 @@ export function SessionComposerDock(props: {
       }))
   })
 
-  /* ── AC-14 排队的后续输入:引擎收件箱(session.inbox)是权威;本会话的状态/消息变化时重读一次(在途只读一份)。 */
+  /* ── AC-14 排队的后续输入:引擎收件箱(session.inbox)是权威;收件箱事件直接作用到排队栏(#1994 design §4.6),
+     本会话的状态/消息变化时再重读一次对账(在途只读一份)。 */
   const [queued, setQueued] = createSignal<readonly QueuedItem[]>([])
+  const [queuedPending, setQueuedPending] = createSignal<ReadonlySet<string>>(new Set())
   const [inbox, setInbox] = createSignal<InboxQueue>()
   /** 当前会话收件箱的重读(在途只读一份);换会话随之换掉。 */
   let refreshQueued: (() => Promise<void>) | undefined
@@ -189,9 +192,11 @@ export function SessionComposerDock(props: {
       () => identity()?.sessionID,
       (sessionID) => {
         setQueued([])
+        setQueuedPending(new Set<string>())
         setInbox(undefined)
         if (!sessionID) return
         const queue = createInboxQueue({ api: inboxApiOf(sync.client.api), sessionID, onChange: setQueued })
+        onCleanup(queue.onPending(setQueuedPending))
         let reading = false
         let again = false
         const refresh = async () => {
@@ -213,6 +218,8 @@ export function SessionComposerDock(props: {
         void refresh()
         onCleanup(
           sync.on((_directory, event) => {
+            const inboxEvent = inboxEventOf(event)
+            if (inboxEvent) return queue.apply(inboxEvent)
             if (event.type !== "session.status" && event.type !== "message.updated" && event.type !== "message.removed") return
             const properties = event.properties as { sessionID?: string; info?: { sessionID?: string } }
             if ((properties.sessionID ?? properties.info?.sessionID) === sessionID) void refresh()
@@ -221,7 +228,10 @@ export function SessionComposerDock(props: {
       },
     ),
   )
-  /** 排队栏的动作(立即插入 / 移除 / 清空 / 改回输入框):做完立刻重读收件箱,排队栏不等下一条引擎事件才更新。 */
+  /** 输入框登记的草稿口与聚焦口(#1994 design §4.6「退回编辑」):取消成功之后才读草稿,合并后写回并聚焦。 */
+  let composerDraft: { read: () => string; write: (text: string) => void } | undefined
+  let composerFocus: (() => void) | undefined
+  /** 排队栏的动作(立即发送 / 退回编辑 / 移除 / 清空):做完立刻重读收件箱,排队栏不等下一条引擎事件才更新。 */
   const queuedAction = (run: (queue: InboxQueue) => Promise<unknown>) => {
     const queue = inbox()
     const refresh = refreshQueued
@@ -230,6 +240,39 @@ export function SessionComposerDock(props: {
         .catch((error) => console.warn("[session] inbox action failed", error))
         .then(() => (inbox() === queue ? refresh?.() : undefined))
   }
+
+  /**
+   * 退回编辑(#1994):结果只回到发起它的那个会话。撤回在途时用户换到别的会话 —— 原会话的输入框已卸载、草稿进了窗口级暂存
+   * (`sessionDraftStash`,键 = 会话身份三元组),原文就接在那份暂存草稿后面,回到原会话时随草稿出现;不写进眼前这个会话的输入框,
+   * 也不抢它的焦点。
+   */
+  const takeBack = (id: string) =>
+    queuedAction(async (queue) => {
+      const origin = identity()
+      const originKey = origin ? identityKey(origin) : undefined
+      if (!originKey) return
+      const current = () => {
+        const bound = identity()
+        return bound !== undefined && identityKey(bound) === originKey
+      }
+      if (!composerDraft && !props.requestEdit) return
+      let stashed: ComposerDraftSnapshot | undefined
+      const merged = await queue.takeBack(id, () => {
+        if (current() && composerDraft) return composerDraft.read()
+        stashed = draftStash.restore(originKey)
+        return stashed?.text ?? ""
+      })
+      if (merged === undefined) return
+      if (current()) {
+        if (composerDraft) {
+          composerDraft.write(merged)
+          composerFocus?.()
+          return
+        }
+        if (!stashed) return props.requestEdit?.(merged)
+      }
+      draftStash.capture(originKey, { mentions: [], attachments: [], pendingReads: [], ...stashed, text: merged })
+    })
 
   // `#1399`:两个投影都已按当前身份收窄(feed 随身份重建、question 按 sessionID 读),发布值天然 I8;
   // 卸载时收回 —— 不让上一个 dock 的「在等你」挂在下一个时间线上。
@@ -269,7 +312,18 @@ export function SessionComposerDock(props: {
     },
     running,
     approvalPending,
-    registerFocus: (focus) => props.registerComposerFocus?.(focus) ?? (() => {}),
+    registerFocus: (focus) => {
+      composerFocus = focus
+      const unregister = props.registerComposerFocus?.(focus)
+      return () => {
+        if (composerFocus === focus) composerFocus = undefined
+        unregister?.()
+      }
+    },
+    registerDraft: (port) => {
+      composerDraft = port
+      return () => void (composerDraft === port && (composerDraft = undefined))
+    },
     registerModelPicker: (open) => props.registerComposerModelPicker?.(open) ?? (() => {}),
     selectReviewComment: props.selectReviewComment,
     onSlashCommand: (capture: ComposerSlashCapture) => {
@@ -314,12 +368,10 @@ export function SessionComposerDock(props: {
         onFormCancel={dismissForm}
         sourceOf={sourceOf}
         queued={queued()}
-        onQueuedInsertNow={(id) => queuedAction((queue) => queue.insertNow(id))}
-        onQueuedEdit={props.requestEdit ? (id) => queuedAction(async (queue) => {
-          const text = await queue.takeBack(id)
-          if (text !== undefined) props.requestEdit?.(text)
-        }) : undefined}
-        onQueuedRemove={(id) => queuedAction((queue) => queue.remove(id))}
+        queuedPending={queuedPending()}
+        onQueuedAction={(id, action) =>
+          action === "take-back" ? takeBack(id) : queuedAction((queue) => (action === "send-now" ? queue.sendNow(id) : queue.remove(id)))
+        }
         onQueuedClear={() => queuedAction((queue) => queue.clear())}
       />
       <Show when={todoDockVisible({ todos: todos(), running: running() })}>

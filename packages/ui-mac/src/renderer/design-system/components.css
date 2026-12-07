@@ -134,6 +134,11 @@
 /* Tabs(切换异构面板)与 SegmentedControl(同一视图的筛选) */
 .ui-tabs { display: flex; align-items: stretch; gap: 16px; height: 36px; box-shadow: inset 0 -1px 0 var(--a-border-faint); }
 .ui-tabs-root.fill { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+/* #1994 design §4.7:页签列表右侧的动作位(预览页签的「⋯」);底线挂在整条头部上。 */
+.ui-tabs-h { flex: none; display: flex; align-items: stretch; min-width: 0; box-shadow: inset 0 -1px 0 var(--a-border-faint); }
+.ui-tabs-h > .ui-tabs { flex: 1; min-width: 0; box-shadow: none; }
+.ui-tabs-acts { flex: none; display: flex; align-items: center; gap: 2px; padding-left: 4px; }
+.ui-tabs-acts:empty { display: none; }
 .ui-tabs-root.fill > [role="tabpanel"] { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; }
 .ui-tab { position: relative; display: inline-flex; align-items: center; gap: 6px; padding: 0 2px; font-size: var(--a-text-base); color: var(--a-text-secondary); white-space: nowrap; cursor: pointer; }
 .ui-tab:hover { color: var(--a-text); }
@@ -220,6 +225,7 @@
 .ui-risk.mid .bars i:nth-child(-n+2) { opacity: 1; }
 .ui-risk.high { background: var(--a-error-subtle); color: var(--a-error-on-subtle); }
 .ui-risk.high .bars i { opacity: 1; }
+.ui-risk.unknown { background: var(--a-bg-muted); color: var(--a-text-secondary); }
 
 /* Kbd / ShortcutRecorder */
 .ui-kbd { display: inline-flex; align-items: center; justify-content: center; min-width: 20px; height: 20px; padding: 0 5px; border-radius: var(--a-radius-xs); background: var(--a-surface); box-shadow: inset 0 0 0 1px var(--a-border), 0 1px 0 var(--a-border); font-family: var(--a-font-sans); font-size: var(--a-text-2xs); font-weight: var(--a-weight-medium); color: var(--a-text-secondary); line-height: 1; }
@@ -285,11 +291,11 @@
 .ui-root .rail-grow { flex: 1; }
 .ui-root .avatar { width: 28px; height: 28px; border-radius: 50%; flex: none; display: inline-flex; align-items: center; justify-content: center; font-size: var(--a-text-xs); font-weight: var(--a-weight-semibold); color: var(--a-on-solid); background: linear-gradient(135deg, var(--a-avatar-from), var(--a-avatar-to)); }
 .ui-root .box { position: relative; flex: 1; min-width: 0; display: flex; margin: var(--a-topbar-h) var(--a-frame-gap) var(--a-frame-gap) 0; border-radius: var(--a-surface-r); background: var(--a-bg-canvas); box-shadow: var(--a-shadow-xs), inset 0 0 0 1px var(--a-divider); overflow: hidden; }
-.ui-root .main { position: relative; flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.ui-root .main { position: relative; flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 .ui-root .main.on-subtle { background: var(--a-bg-subtle); }
 
 /* ContextualSidebar(Header / Search / Section / Item / Filter / Footer) */
-.ui-root .cs { flex: none; width: var(--ui-sidebar-w, var(--a-sidebar-w)); display: flex; flex-direction: column; border-right: 1px solid var(--a-divider); background: var(--a-bg-canvas); user-select: none; }
+.ui-root .cs { flex: none; width: var(--ui-sidebar-w, var(--a-sidebar-w)); min-height: 0; display: flex; flex-direction: column; border-right: 1px solid var(--a-divider); background: var(--a-bg-canvas); user-select: none; }
 .ui-root .cs-h { display: flex; align-items: center; gap: 8px; height: 48px; padding: 0 10px 0 16px; flex: none; }
 .ui-root .cs-h b { font-size: var(--a-text-lg); font-weight: var(--a-weight-semibold); letter-spacing: -0.01em; }
 .ui-root .cs-h .mark { width: 20px; height: 20px; border-radius: 5px; display: block; }
@@ -300,7 +306,8 @@
 .ui-root .cs-filter { padding: 0 10px 8px; flex: none; }
 .ui-root .cs-filter .ui-seg { width: 100%; }
 .ui-root .cs-filter .ui-seg-item { flex: 1; justify-content: center; }
-.ui-root .cs-body { flex: 1; min-height: 0; overflow: hidden; padding: 0 8px 8px; }
+/* #1994 design §4.7:三种侧栏共用的内容滚动体 —— 标题 / 筛选 / 底栏不动,条目多了在这里纵向滚到底。 */
+.ui-root .cs-body { flex: 1; min-height: 0; overflow-x: hidden; overflow-y: auto; padding: 0 8px 8px; }
 .ui-root .cs-sec { display: flex; align-items: center; gap: 4px; height: 28px; padding: 0 2px 0 8px; margin-top: 8px; font-size: var(--a-text-xs); font-weight: var(--a-weight-medium); color: var(--a-text-tertiary); }
 .ui-root .cs-sec:first-child { margin-top: 0; }
 .ui-root .cs-sec .grow + .ui-iconbtn { margin-right: -2px; }
@@ -333,7 +340,8 @@
 .ui-root .cs-foot { flex: none; padding: 8px; border-top: 1px solid var(--a-border-faint); }
 
 /* PageScaffold:fluid 工作台 / centered 720 设置版心 */
-.ui-root .page { flex: 1; min-height: 0; overflow: hidden; }
+/* #1994 design §4.7:PageScaffold(设置)由页面内容体纵向滚动;自带列表的工作台页不用 PageScaffold,仍由列表唯一滚动。 */
+.ui-root .page { flex: 1; min-height: 0; overflow-x: hidden; overflow-y: auto; }
 .ui-root .page-in { margin: 0 auto; padding: 32px 40px 48px; }
 .ui-root .page-in.fluid { max-width: 1040px; }
 .ui-root .page-in.centered { max-width: 720px; padding-left: 0; padding-right: 0; }
@@ -365,7 +373,7 @@
 .ui-sheet { position: absolute; top: 0; right: 0; bottom: 0; width: 400px; z-index: 20; background: var(--a-surface-raised); box-shadow: var(--a-shadow-overlay), inset 1px 0 0 var(--a-border); display: flex; flex-direction: column; }
 .ui-sheet-h { display: flex; align-items: center; gap: 8px; height: 52px; padding: 0 12px 0 20px; border-bottom: 1px solid var(--a-border-faint); }
 .ui-sheet-h h3 { margin: 0; font-size: var(--a-text-lg); font-weight: var(--a-weight-semibold); }
-.ui-sheet-b { flex: 1; padding: 16px 20px; overflow: hidden; }
+.ui-sheet-b { flex: 1; min-height: 0; padding: 16px 20px; overflow-x: hidden; overflow-y: auto; }
 .ui-sheet-f { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 20px; border-top: 1px solid var(--a-border-faint); }
 
 /* Tree:缩进引导线 + 键盘焦点 */
@@ -381,6 +389,10 @@
 .ui-tree-row .git { margin-left: auto; font-size: var(--a-text-2xs); font-weight: var(--a-weight-semibold); }
 .ui-tree-row .git.m { color: var(--a-warning-on-subtle); } .ui-tree-row .git.a { color: var(--a-success-on-subtle); }
 .ui-tree-guide { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--a-border-faint); }
+/* #1994 design §4.7 / 样张 #shell-scroll-and-clean-preview:右栏文件页签的紧凑行 —— 32px、单层上下内边距、右侧等宽字节列。 */
+.ui-tree.ui-filelist { padding: 4px 4px 8px 8px; }
+.ui-filelist .ui-tree-row { height: 32px; padding-top: 0; padding-bottom: 0; }
+.ui-filelist .ui-tree-row .meta { flex: none; width: 64px; text-align: right; font-variant-numeric: tabular-nums; }
 
 /* VirtualList / ScrollArea */
 .ui-scroll { position: relative; overflow: hidden; }
@@ -478,12 +490,19 @@
 .ui-step-i .t { margin-left: auto; font-size: var(--a-text-xs); color: var(--a-text-tertiary); font-variant-numeric: tabular-nums; }
 
 /* ApprovalDockCard(非阻塞,停靠在输入框上方) vs ConsentDialog(阻塞) */
-.ui-approval { border-radius: var(--a-radius-lg); background: var(--a-surface); border: 1px solid var(--a-border); box-shadow: var(--a-shadow-md); overflow: hidden; }
+.ui-approval { box-sizing: border-box; min-width: 0; border-radius: var(--a-radius-lg); background: var(--a-surface); border: 1px solid var(--a-border); box-shadow: var(--a-shadow-md); overflow: hidden; }
 .ui-approval-h { display: flex; align-items: center; gap: 8px; padding: 12px 14px 8px; }
 .ui-approval-h b { font-size: var(--a-text-base); font-weight: var(--a-weight-semibold); }
 .ui-approval-b { padding: 0 14px 12px; }
 .ui-approval-f { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--a-border-faint); background: var(--a-bg-subtle); }
 .ui-approval-f .left { margin-right: auto; display: flex; gap: 6px; align-items: center; }
+/* #1994 (DESIGN §4.5.2): 三键靠右、标准 440 宽单行;只在 <360px 的极窄视口里换行兜底,不横向越界。 */
+.ui-approval-f.end { justify-content: flex-end; flex-wrap: nowrap; }
+@media (max-width: 359px) { .ui-approval-f.end { flex-wrap: wrap; } }
+.ui-target { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.ui-target .ui-cmd { flex: 0 1 auto; min-width: 0; max-width: 100%; min-height: 30px; padding: 5px 10px; white-space: normal; overflow-wrap: anywhere; line-height: var(--a-leading-normal); }
+.ui-target .what { flex: none; font-size: var(--a-text-base); color: var(--a-text); }
+.ui-prov { display: inline-flex; align-items: center; gap: 4px; min-width: 0; font-size: var(--a-text-xs); color: var(--a-text-tertiary); white-space: nowrap; }
 .ui-cmd { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: var(--a-radius-md); background: var(--a-code-bg); box-shadow: inset 0 0 0 1px var(--a-border-faint); font-family: var(--a-font-mono); font-size: 12px; color: var(--a-text); white-space: nowrap; overflow: hidden; }
 .ui-cmd .p { color: var(--a-text-tertiary); }
 
@@ -618,8 +637,13 @@
 .ui-queue-i { display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 4px 0 8px; border-radius: var(--a-radius-sm); font-size: var(--a-text-sm); color: var(--a-text); }
 .ui-queue-i:hover, .ui-queue-i.is-hover { background: var(--a-overlay-hover); }
 .ui-queue-i .no { width: 16px; height: 16px; flex: none; border-radius: 50%; background: var(--a-bg-inset); color: var(--a-text-secondary); font-size: 10px; display: inline-flex; align-items: center; justify-content: center; font-weight: var(--a-weight-semibold); font-variant-numeric: tabular-nums; }
-.ui-queue-i .hov { display: none; gap: 2px; margin-left: auto; }
-.ui-queue-i.is-hover .hov { display: inline-flex; }
+/* #1994 design §4.6 / 样张 #queue-single-dropdown:无说明头,≥2 条只有计数与「清空」;每行一个常显「⋯」。 */
+.ui-queue-h.min { height: 24px; padding: 0 2px 0 6px; }
+.ui-queue-i { padding-right: 2px; }
+.ui-queue-i .menu-t { flex: none; color: var(--a-text-tertiary); }
+.ui-queue-i .menu-t:hover, .ui-queue-i .menu-t[aria-expanded="true"] { background: var(--a-overlay-active); color: var(--a-text); }
+.ui-queue-i.is-steer .no { background: var(--a-info-subtle); color: var(--a-info-on-subtle); }
+.ui-queue-i .ui-status { flex: none; }
 .ui-queue + .ui-composer { border-top-left-radius: 18px; }
 
 /* 时间线消息与富块 */
@@ -829,6 +853,9 @@
 .ui-frame-bar button.zoom:hover { color: var(--a-text); }
 .ui-preview { display: flex; flex-direction: column; min-height: 0; height: 100%; }
 .ui-preview-body { flex: 1; min-height: 0; overflow: auto; }
+/* #1994 design §4.7:预览正文在页签栏下方直接铺满(不画外框);状态条只在有校验 / 下载 / 隔离时出现。 */
+.ui-frame.ui-preview { border: 0; border-radius: 0; }
+.ui-preview-status { flex: none; display: flex; align-items: center; gap: 6px; min-height: 28px; padding: 2px 10px; border-bottom: 1px solid var(--a-border-faint); background: var(--a-surface); font-size: var(--a-text-xs); }
 
 /* 媒体、工具卡、提示块 */
 .ui-media { margin: 0; }
@@ -845,8 +872,6 @@
 /* 输入区:排队栏的行内动作对键盘可达(样张用 display:none 只能演示悬停) */
 .ui-composer-stack { display: flex; flex-direction: column; }
 .ui-queue-list { list-style: none; margin: 0; padding: 0; }
-.ui-queue-i .hov { display: inline-flex; opacity: 0; }
-.ui-queue-i:hover .hov, .ui-queue-i:focus-within .hov, .ui-queue-i.is-hover .hov { opacity: 1; }
 .ui-chip .x:hover { background: var(--a-overlay-hover); color: var(--a-text); }
 
 /* 加载态 */

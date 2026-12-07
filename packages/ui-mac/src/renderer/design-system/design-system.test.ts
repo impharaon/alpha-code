@@ -262,3 +262,34 @@ describe("V2 运行权限色(#1550 一档一色)", () => {
     }
   })
 })
+
+// #1994 design §4.7:从外壳到真实滚动体的高度链。规则回退(例如 .cs-body 回到 overflow: hidden,它会压过 .ui-scroll-y)
+// 时这里先红:侧栏 / 设置 / 抽屉里条目多了就再也滚不到底。
+describe("外壳有界滚动与无顶栏预览(#1994 AC-07)", () => {
+  const css = readFileSync(join(import.meta.dir, "components.css"), "utf8")
+  const rule = (selector: string) =>
+    [...css.matchAll(/(^|\n)([^{}\n]+)\{([^}]*)\}/g)].filter((m) => m[2]!.trim() === selector).map((m) => m[3]!).join(";")
+
+  test("侧栏内容体、设置页面体、抽屉正文各自纵向滚动;中间的 flex 宿主可收缩", () => {
+    for (const selector of [".ui-root .cs-body", ".ui-root .page", ".ui-sheet-b"]) {
+      expect(rule(selector), selector).toContain("min-height: 0")
+      expect(rule(selector), selector).toContain("overflow-y: auto")
+      expect(rule(selector), selector).not.toMatch(/(^|;)\s*overflow: hidden/)
+    }
+    expect(rule(".ui-root .main")).toContain("min-height: 0")
+    expect(rule(".ui-root .cs")).toContain("min-height: 0")
+  })
+
+  test("文件页签 32px 紧凑行与右侧等宽字节列;预览正文不画外框,状态条只在有状态时出现", () => {
+    expect(rule(".ui-filelist .ui-tree-row")).toContain("height: 32px")
+    expect(rule(".ui-filelist .ui-tree-row .meta")).toContain("font-variant-numeric: tabular-nums")
+    expect(rule(".ui-frame.ui-preview")).toContain("border: 0")
+    expect(rule(".ui-tabs-h > .ui-tabs")).toContain("flex: 1")
+    expect(rule(".ui-tabs-acts")).toContain("flex: none")
+  })
+
+  test("排队消息:每行一个「⋯」,没有悬停才出现的图标组", () => {
+    expect(css).not.toMatch(/\.ui-queue-i \.hov\b/)
+    expect(rule(".ui-queue-i .menu-t")).toContain("flex: none")
+  })
+})

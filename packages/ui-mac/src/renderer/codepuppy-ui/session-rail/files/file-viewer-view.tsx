@@ -8,6 +8,9 @@
  *
  * 叠放生命周期由一个 effect 独占:进入 html/pdf 态且面板可见 → open;cleanup(返回树、
  * 切文件、切面板、收起右栏、切会话、卸载)→ close(销毁,不是隐藏)。
+ *
+ * #1994 design §4.7:宿主传了 `registerActions`(右栏唯一预览)时不画头部 —— 文件身份在页签栏,
+ * 在系统中打开 / 所在目录 / 另存副本、Markdown 的源码 / 预览与原生载体的缩放都登记成查看器动作,由页签栏「⋯」呈现。
  */
 
 import { createEffect, createSignal, Match, onCleanup, onMount, Show, Switch } from "solid-js"
@@ -29,6 +32,7 @@ import { extensionOf } from "../../artifact-workbench/renderers/registry"
 import { HTML_PREVIEW_MAX_BLOCKED_ENTRIES } from "../../../../shared/html-preview"
 import { officeSubtypeOfKind, type FileViewerRefusal } from "../../../../shared/file-viewer"
 import { NativeDocument, type NativeDocumentIO } from "../../../features/preview/native-document"
+import type { RegisterViewerActions } from "../../../features/preview/preview-store"
 import type { FileViewerOverlayIO } from "./file-viewer-io"
 import type { FileViewerState, ViewerFilePhase } from "./file-viewer-state"
 
@@ -375,6 +379,7 @@ function OverlayRegion(props: {
   active: () => boolean
   /** 仅 office 载体使用:宿主页报渲染失败时的回调。 */
   onLayoutFailed?: (reason: string) => void
+  registerActions?: RegisterViewerActions
 }) {
   const [blocked, setBlocked] = createSignal<number>(0)
   const ioFor = (path: string): NativeDocumentIO => ({
@@ -421,6 +426,7 @@ function OverlayRegion(props: {
               onBlocked={setBlocked}
               // 工作区文件没有快速查看通道;缺项时给「用其他应用打开」。
               openWith={officeSubtypeOfKind(props.phase.overlay) ? () => props.state.openExternal() : undefined}
+              registerActions={props.registerActions}
             />
           )}
         </Show>
@@ -435,12 +441,33 @@ export function FileViewerView(props: {
   /** 面板可见性(切面板即 false;收起右栏/切会话直接卸载)。 */
   active: () => boolean
   onExit: () => void
+  /** 右栏唯一预览:不画头部,动作登记给页签栏「⋯」;缺席 = 恒定头部(返回 · 文件名 · 模式 · 更多)。 */
+  registerActions?: RegisterViewerActions
 }) {
   let backButton: HTMLButtonElement | undefined
   onMount(() => backButton?.focus())
 
   const phase = () => props.state.filePhase()
   const entry = () => props.state.current()
+  const textPhase = () => {
+    const current = phase()
+    return current?.phase === "text" ? current : undefined
+  }
+
+  // 与头部同一组条件:不安全态与音视频不给文件动作;有两种模式的文本才有源码 / 预览。
+  createEffect(() => {
+    const register = props.registerActions
+    if (!register) return
+    const fileActions = phase()?.phase !== "unsafe" && !entry()?.media
+    const modes = textPhase()?.hasModes === true
+    if (!fileActions && !modes) return
+    onCleanup(
+      register({
+        ...(fileActions ? { openExternal: () => props.state.openExternal(), reveal: () => props.state.reveal(), saveCopy: () => props.state.saveCopy() } : {}),
+        ...(modes ? { markdownMode: { current: () => textPhase()?.mode ?? "preview", set: (mode: "preview" | "source") => props.state.setMode(mode) } } : {}),
+      }),
+    )
+  })
 
   const onKeyDown = (event: KeyboardEvent) => {
     if (event.key !== "Escape") return
@@ -450,6 +477,7 @@ export function FileViewerView(props: {
 
   return (
     <div class="a-fv-root" data-codepuppy-file-viewer={entry()?.path} onKeyDown={onKeyDown}>
+      <Show when={!props.registerActions}>
       <header class="a-fv-head">
         <button
           type="button"
@@ -477,6 +505,7 @@ export function FileViewerView(props: {
           <KebabMenu state={props.state} />
         </Show>
       </header>
+      </Show>
       <div class="a-fv-body" aria-live="polite">
         <Switch>
           <Match when={phase()?.phase === "loading"}>
@@ -523,6 +552,7 @@ export function FileViewerView(props: {
                       phase={{ phase: "overlay", overlay: kind }}
                       active={props.active}
                       onLayoutFailed={(reason) => props.state.demoteOfficeToText(reason)}
+                      registerActions={props.registerActions}
                     />
                   )}
                 </Show>
@@ -535,6 +565,7 @@ export function FileViewerView(props: {
               overlayIO={props.overlayIO}
               phase={phase() as Extract<ViewerFilePhase, { phase: "overlay" }>}
               active={props.active}
+              registerActions={props.registerActions}
             />
           </Match>
           <Match when={phase()?.phase === "oversize"}>

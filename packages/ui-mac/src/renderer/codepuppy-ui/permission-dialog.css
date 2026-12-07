@@ -1,11 +1,11 @@
 @import "./base.css";
 
-/* #1617:「要做什么」一行人话 + 至多一行工具 / 助手 / 资源(批准稿 2026-10-30-req236-permission-cards 帧 A–D)。 */
+/* #1994 (DESIGN-desktop-sole-authority-and-ux §4.5):工具 / 文件夹 / 命令与联网同一张 ApprovalDockCard ——
+   标题与风险、来源靠右,正文一行目标,右下三键。这里只剩卡外壳(锚定、关不掉)与少量正文细节。 */
 .a-permission-what {
   display: grid;
   gap: var(--a-space-2);
   min-width: 0;
-  margin-top: var(--a-space-3);
 }
 
 .a-permission-what small {
@@ -14,130 +14,10 @@
   font-size: var(--a-text-xs);
 }
 
-.a-permission-verb {
-  margin: 0;
-  color: var(--a-text-secondary);
-  font-size: var(--a-text-sm);
-}
-
-.a-permission-tool {
-  display: grid;
-  gap: 1px;
-  padding: 8px 10px;
-  overflow-wrap: anywhere;
-  border-radius: var(--a-radius-sm);
-  background: var(--a-bg-subtle);
-}
-
-.a-permission-tool b {
-  color: var(--a-text);
-  font-size: var(--a-text-sm);
-  font-weight: var(--a-weight-medium);
-}
-
-.a-permission-tool small {
-  font-size: var(--a-text-2xs);
-}
-
-/* 适用范围 / 期限:名称 — 值行(组件库 KeyValueList 同款 .a-kv-*),不再一格一个方框。 */
-.a-permission-facts {
-  min-width: 0;
-  margin: var(--a-space-2) 0 0;
-}
-
-.a-permission-fact {
-  align-items: baseline;
-}
-
-.a-permission-fact dd small {
-  display: block;
-  margin-top: var(--a-space-1);
-  overflow-wrap: anywhere;
-  color: var(--a-text-tertiary);
-  font-size: var(--a-text-xs);
-  font-weight: var(--a-weight-normal);
-}
-
-.a-permission-resources {
-  display: flex;
-  flex-direction: column;
-  gap: var(--a-space-1);
-}
-
-/* 命令 / 资源:一块安静的等宽底,长内容照常换行(批准时不能把内容藏进省略号)。 */
-.a-permission-resources code {
-  max-width: 100%;
-  padding: 8px 10px;
-  overflow-wrap: anywhere;
-  border-radius: var(--a-radius-sm);
-  background: var(--a-bg-subtle);
-  color: var(--a-text);
-  font-family: var(--a-font-mono);
-  font-size: var(--a-text-sm);
-}
-
-/* REQ-236:「记住」框与卡内提示行(批准稿 2026-10-30-req236-permission-cards,行样式同能力授权框)。 */
-.a-permission-remember {
-  margin-top: var(--a-space-3);
-  overflow: hidden;
-  border: 1px solid var(--a-border-faint);
-  border-radius: var(--a-radius-lg);
-  background: var(--a-surface);
-}
-
-.a-permission-remember-label {
-  padding: 8px 14px;
-  border-bottom: 1px solid var(--a-border-faint);
-  background: var(--a-bg-subtle);
-  color: var(--a-text-secondary);
-  font-size: var(--a-text-xs);
-  font-weight: var(--a-weight-medium);
-}
-
-.a-permission-remember-what {
-  display: grid;
-  gap: 1px;
-  padding: 10px 14px;
-  overflow-wrap: anywhere;
-}
-
-.a-permission-remember-what b {
-  color: var(--a-text);
-  font-size: var(--a-text-sm);
-  font-weight: var(--a-weight-medium);
-}
-
-.a-permission-remember-what small {
-  color: var(--a-text-tertiary);
-  font-size: var(--a-text-2xs);
-}
-
-.a-permission-note,
-.a-permission-risk,
-.a-permission-save-failed {
-  margin: var(--a-space-3) 0 0;
-  line-height: var(--a-leading-snug);
-}
-
-.a-permission-note {
-  color: var(--a-text-tertiary);
-  font-size: var(--a-text-xs);
-}
-
-.a-permission-risk {
-  color: var(--a-warning);
-  font-size: var(--a-text-sm);
-}
-
-.a-permission-save-failed {
-  color: var(--a-error);
-  font-size: var(--a-text-sm);
-}
-
 .a-permission-error {
   display: grid;
   gap: var(--a-space-1);
-  margin-top: var(--a-space-4);
+  margin-top: var(--a-space-3);
   padding: var(--a-space-3);
   border: 1px solid var(--a-error);
   border-radius: var(--a-radius-lg);
@@ -155,48 +35,9 @@
   overflow-wrap: anywhere;
 }
 
-.a-permission-footer {
-  display: grid;
-  gap: var(--a-space-2);
-  width: 100%;
-}
-
-.a-permission-grant-note {
-  color: var(--a-text-tertiary);
-  font-size: var(--a-text-xs);
-}
-
-.a-permission-actions {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: var(--a-space-2);
-  width: 100%;
-}
-
-@media (max-width: 560px) {
-  .a-permission-facts {
-    grid-template-columns: 1fr;
-  }
-
-  .a-permission-actions {
-    align-items: stretch;
-    flex-direction: column-reverse;
-  }
-
-  .a-permission-grant-note {
-    text-align: left;
-  }
-
-  .a-permission-actions .a-btn {
-    width: 100%;
-    min-height: 44px;
-  }
-}
-
 /* ── 工具批准面板(#1478):非模态、全应用唯一、关不掉 ──────────────────────
    没有遮罩、不冻结页面;窗口底部居中,有会话输入框时由 JS 锚到它正上方(写 left/width/bottom)。
-   视觉沿用提问卡一族:细边框、大圆角、轻阴影、盾形图标(新外壳稿 #session)。 */
+   卡本身(边框、圆角、阴影)由 .ui-approval 画;面板只负责位置与可滚动的高度上限。 */
 .a-permission-panel-root {
   position: fixed;
   z-index: var(--a-z-overlay);
@@ -211,12 +52,20 @@
   display: flex;
   flex-direction: column;
   max-height: min(560px, calc(100vh - var(--a-permission-panel-bottom, 16px) - 16px));
-  border: 1px solid var(--a-border);
-  border-radius: var(--a-radius-xl);
-  background: var(--a-surface);
-  box-shadow: var(--a-shadow-md);
+  border-radius: var(--a-radius-lg);
   color: var(--a-text);
   pointer-events: auto;
+}
+
+.a-permission-panel > .ui-approval {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.a-permission-panel > .ui-approval > .ui-approval-b {
+  min-height: 0;
+  overflow-y: auto;
 }
 
 .a-permission-panel:focus-visible {
@@ -224,51 +73,8 @@
   outline-offset: 2px;
 }
 
-.a-permission-panel-header {
-  display: flex;
-  align-items: center;
-  gap: var(--a-space-2);
-  padding: 14px 16px 0;
-}
-
-.a-permission-panel-icon {
-  display: inline-flex;
-  flex: none;
-  color: var(--a-text-secondary);
-}
-
-.a-permission-panel-icon .a-ic {
-  stroke-width: 1.8;
-}
-
-.a-permission-panel-title {
-  font-size: var(--a-text-base);
-  font-weight: var(--a-weight-semibold);
-}
-
-.a-permission-panel-body {
-  min-height: 0;
-  overflow-y: auto;
-  padding: var(--a-space-2) 16px 0;
-}
-
-.a-permission-panel-description {
-  color: var(--a-text-secondary);
-  font-size: var(--a-text-sm);
-}
-
-.a-permission-panel-footer {
-  padding: var(--a-space-3) 16px 12px;
-}
-
-/* The network request lives in the conversation dock; it reuses the approval card's interior. */
 .a-network-egress-card {
   margin-block: var(--a-space-2);
-  min-width: 0;
-}
-
-.a-network-egress-card .a-permission-resources code {
-  overflow-wrap: anywhere;
 }
 
 /* 窗口级出网批准宿主(DESIGN-v033-plugins-preview-office §4.2):body 下的非模态顶层,高于模态层,窗口上沿居中。 */

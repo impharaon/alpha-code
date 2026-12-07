@@ -9,7 +9,7 @@ import {
   type UnattendedProfile,
 } from "../../../schema/src/codepuppy-unattended"
 import { buildUnattendedLive } from "../../../ui-mac/src/main/codepuppy-sidecar-messages"
-import { registerPolicy } from "./index"
+import { policyWorkspace, registerPolicy } from "./index"
 import { createUnattendedState } from "./unattended"
 import { createToolPolicyStore, defaultPolicyBaseDir, mcpBindingEvidence } from "./resolver"
 import * as sourceGate from "./gate"
@@ -118,7 +118,7 @@ const setup = (
     const store = createToolPolicyStore({
       baseDir: defaultPolicyBaseDir(path.join(ROOT, "data", "opencode")),
       account: () => account,
-      workspace: () => location.directory,
+      workspace: () => policyWorkspace(location as never),
     })
     if (selected !== undefined)
       state.install(

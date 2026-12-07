@@ -41,7 +41,7 @@ const LAYER_LAYOUT = {
   engine: "state/engine", engineSkills: "state/engine/skills", endpointRoute: "state/engine/endpoint-route", instructions: "state/engine/instructions", behavior: "state/engine/codepuppy-behavior.md", identity: "state/engine/codepuppy-identity.md", connectors: "state/connectors", automations: "state/automations", fence: "state/fence",
   workspaces: "state/fence/workspaces.json", writeLocations: "state/fence/write-locations.json",
   customProviders: "state/custom-providers.json", egress: "state/egress", egressSites: "state/egress/sites.json",
-  egressPasses: "state/egress/passes.jsonl", ecosystemImport: "state/ecosystem-import.json", ui: "state/ui",
+  egressPasses: "state/egress/passes.jsonl", policyCapabilityRules: "state/policy/capability-rules.json", ecosystemImport: "state/ecosystem-import.json", ui: "state/ui",
   app: "state/app.json", backups: "state/backups", migrations: "state/migrations",
   cache: "cache", officePreview: "cache/office-preview", catalog: "cache/catalog", remoteCatalog: "cache/catalog/remote-catalog.json", catalogChannels: "cache/catalog/catalog-channel-state.json", models: "cache/models",
   liveModels: "cache/models/codepuppy-live-models.json", byokCatalog: "cache/models/codepuppy-byok-catalog.json", appliedCatalog: "cache/models/codepuppy-applied-catalog.json",

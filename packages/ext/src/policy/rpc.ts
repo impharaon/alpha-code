@@ -23,7 +23,7 @@ import {
 import type { PermissionRule } from "./managed"
 import { effectiveFor } from "./gate"
 import type { ToolFacts } from "./identity"
-import { ToolPolicyWriteError, type ToolPolicySnapshot, type ToolPolicyStore } from "./resolver"
+import { ToolPolicyWriteError, type ToolPolicySnapshot, type ToolPolicyStore, type ToolPolicyTargetScope } from "./resolver"
 
 /** §3: a dynamic tool with no applicable broad override is "newly discovered" in Settings. */
 const DYNAMIC_CLASSES = new Set<ToolClass>(["third-party-mcp", "plugin"])
@@ -141,21 +141,31 @@ function writeFailure(error: unknown, fail: Fail) {
   return fail(TOOL_POLICY_RPC.errors.writeFailed, error instanceof Error ? error.message : String(error))
 }
 
+/**
+ * #1994 (orchestrator ruling r1): Settings' 全局 view reads and writes the user-global partition from any Location. The wrapper forms
+ * `{ scope: "user" }`, `{ record, scope: "user" }` and `{ selector, scope: "user" }` select it; a bare record / `{ selector }` / no input
+ * keep this Location's partition, so the frozen `TOOL_POLICY_RPC` table is unchanged.
+ */
+function targetScope(input: unknown): ToolPolicyTargetScope {
+  return typeof input === "object" && input !== null && (input as { scope?: unknown }).scope === "user" ? "user" : undefined
+}
+
 export function toolPolicyHandlers(deps: RpcDeps) {
   return {
-    [TOOL_POLICY_RPC.methods.inventory]: async () => {
-      const [snapshot, tools, ruleset] = await Promise.all([deps.store.snapshot(), deps.tools(), deps.ruleset()])
+    [TOOL_POLICY_RPC.methods.inventory]: async (input?: unknown) => {
+      const [snapshot, tools, ruleset] = await Promise.all([deps.store.snapshot(targetScope(input)), deps.tools(), deps.ruleset()])
       return buildInventory(snapshot, tools, ruleset)
     },
     [TOOL_POLICY_RPC.methods.setRecord]: async (input: unknown, context: { error: Fail }) => {
+      const scope = targetScope(input)
       let record: ToolPolicyRecord
       try {
-        record = parseRecord(input)
+        record = parseRecord(typeof input === "object" && input !== null && "record" in input ? (input as { record: unknown }).record : input)
       } catch (error) {
         return context.error(TOOL_POLICY_RPC.errors.invalidRecord, error instanceof Error ? error.message : String(error))
       }
       try {
-        await deps.store.setRecord(record)
+        await deps.store.setRecord(record, scope)
       } catch (error) {
         return writeFailure(error, context.error)
       }
@@ -171,18 +181,19 @@ export function toolPolicyHandlers(deps: RpcDeps) {
         return context.error(TOOL_POLICY_RPC.errors.invalidRecord, error instanceof Error ? error.message : String(error))
       }
       try {
-        await deps.store.removeRecord(parsed)
+        await deps.store.removeRecord(parsed, targetScope(input))
       } catch (error) {
         return writeFailure(error, context.error)
       }
       await deps.changed()
       return undefined
     },
-    [TOOL_POLICY_RPC.methods.reset]: async () => {
-      const result = await deps.store.reset()
+    [TOOL_POLICY_RPC.methods.reset]: async (input?: unknown) => {
+      const scope = targetScope(input)
+      const result = await deps.store.reset(scope)
       await deps.changed()
-      return result
+      // #1994: name the partition that was reset, so main clears the same partition's capability rules.
+      return { ...result, workspace: deps.store.partitionOf(scope).workspace }
     },
   }
 }
-

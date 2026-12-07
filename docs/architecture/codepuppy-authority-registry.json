@@ -371,7 +371,7 @@
     },
     {
       "id": "tool-policy-partitions",
-      "decision": "Policy is partitioned per signed-in account and per folder (outside git) / per project (inside git) (#1575, #1644).",
+      "decision": "Policy is partitioned per signed-in account and per project inside git; every location outside git (the default user workspace included) shares one user-global partition, and a git project falls back to the user-global record for a tool it has none for (project > user-global > default). Settings reads and writes either scope (#1575, #1644, #1994 DESIGN-desktop-sole-authority-and-ux §4.5.1).",
       "adr": [
         "ADR-047"
       ],
@@ -384,7 +384,15 @@
       "tests": [
         {
           "file": "packages/ext/src/policy/resolver.test.ts",
+          "name": "AC1 every folder outside git shares the user-global partition; the old per-folder partitions stay unread"
+        },
+        {
+          "file": "packages/ext/src/policy/resolver.test.ts",
           "name": "AC2 subdirectories of one git project share its grant; different git projects stay isolated"
+        },
+        {
+          "file": "packages/ext/src/policy/resolver.test.ts",
+          "name": "AC3 inside a git project a tool with no project record reads the user-global record; a project record wins over it"
         },
         {
           "file": "packages/ext/src/policy/resolver.test.ts",
@@ -942,7 +950,7 @@
     },
     {
       "id": "permission-session-grant",
-      "decision": "\"Allow for this session\" behaves as in the current release 0.1.26: an always reply grants (action, each save item) to that session only, in memory; a configured deny still wins; another session and a child session created later still ask; nothing is written to the session row or the project's saved approvals, and the grant is gone when the engine stops; the reply's cascade releases only pending requests of the same session and never a Code Puppy policy ask (metadata.policy), which only its own card answers (I-05 contract A, design upgrade-fewer-takeovers §4).",
+      "decision": "\"Always allow\" for folders, commands and capabilities is a rule main persists outside the engine in <userData>/state/policy/capability-rules.json, partitioned per account × scope (the request's real Location: its git project, else user-global); the extension reads it only to answer an ask the engine made, never opens a configured or managed deny, never answers a folder write the fence still has to grant, and the engine database holds no persistent grant (I-13) — the card replies once after persisting (#1994 DESIGN-desktop-sole-authority-and-ux §4.5.1). The engine's own always reply still grants (action, each save item) to that session only, in memory; a configured deny still wins; another session and a child session created later still ask; nothing is written to the session row or the project's saved approvals, and the grant is gone when the engine stops; the reply's cascade releases only pending requests of the same session and never a Code Puppy policy ask (metadata.policy), which only its own card answers (I-05 contract A, design upgrade-fewer-takeovers §4).",
       "adr": [
         "ADR-047"
       ],
@@ -1006,6 +1014,18 @@
         {
           "file": "packages/ext/src/policy/tool-shell-zsh-approvals-upstream-reds.scenario.test.ts",
           "name": "the pinned zsh-approval cases in tool-shell.test.ts are present and red"
+        },
+        {
+          "file": "packages/ext/src/policy/register-policy.test.ts",
+          "name": "a rule in this Location's scope and account answers the ask; no rule, another account's or a resource outside it still asks with the scope on the card"
+        },
+        {
+          "file": "packages/ext/src/policy/register-policy.test.ts",
+          "name": "a configured deny is not opened by a saved allow; a malformed rules file answers nothing"
+        },
+        {
+          "file": "packages/ui-mac/src/main/capability-policy-store.test.ts",
+          "name": "partitions are isolated per account and per scope; the extension reads exactly the partition main wrote"
         }
       ],
       "note": "Known red by design (orchestrator ruling 2026-11-12, option 甲: not taken over). Upstream tests asserting that an always reply writes a project-level saved approval: packages/core/test/permission.test.ts \"stores and removes saved resources for a project\" and the seven \"<fixture>: always allow covers repeat execution and narrows prefix scope\" cases (numeric npm script prefix, numeric AWS option prefix, substitution prefix, redirect prefix, assignment redirect prefix, PowerShell method prefix, PowerShell tab prefix); packages/core/test/tool-shell.test.ts \"declarations reuse approvals while substitutions retain reject/once/always behavior\"; packages/server/test/permission-saved.test.ts \"edits saved permissions through PATCH\". Reproduce: cd packages/core && bun test test/permission.test.ts test/tool-shell.test.ts; cd packages/server && bun test test/permission-saved.test.ts. session-grant-upstream-reds.cases.ts requires exactly these to fail (tool-shell's two pre-existing \"conditional substitutions respect once|always\" reds tolerated). Rollback: never revert permission.ts alone while the adapter sends always as it is — \"allow for this session\" would become a permanent project-level approval; revert the I-05 slice as one commit. Since I-13 L1 (entry engine-db-records-not-honoured) the same pinned list also carries 64 upstream cases that seed a saved approval and expect it to allow; the two session-grant.test.ts cases that used a session-rule allow as their known-bad arm now assert that such an allow decides nothing (I-13 L2), and session-grant-restart.test.ts's control is a session-rule deny."

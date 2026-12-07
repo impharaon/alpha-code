@@ -10,12 +10,20 @@
 // 返回的清单在 main 侧再 decode 一次 wire 契约(`parseToolPolicyInventory`)—— 与 ext 侧 decode 同一份 schema。
 import { parseToolPolicyInventory } from "@opencode/schema/codepuppy-tool-inventory"
 import { TOOL_POLICY_RPC } from "@opencode/schema/codepuppy-tool-policy"
-import type {
-  ToolPolicyApi,
-  ToolPolicyInventoryResult,
-  ToolPolicyResetResult,
-  ToolPolicyWriteResult,
+import {
+  approvalScopeOfWorkspace,
+  parseApprovalScope,
+  parseCapabilityRule,
+  USER_GLOBAL_WORKSPACE,
+  type CapabilityRule,
+  type CapabilityScopeRules,
+  type ToolPolicyApi,
+  type ToolPolicyInventoryResult,
+  type ToolPolicyResetResult,
+  type ToolPolicyScope,
+  type ToolPolicyWriteResult,
 } from "../shared/tool-policy-wire"
+import type { CapabilityPolicyStore } from "./capability-policy-store"
 
 export type ToolPolicyServerInfo = {
   url: string
@@ -28,6 +36,8 @@ export type ToolPolicyClientDeps = {
   fetch?: typeof fetch
   /** 单次请求上限;inventory 要枚举 live registry + MCP,给足但不无限。 */
   timeoutMs?: number
+  /** #1994:目录 / 命令 / 能力类的持久规则(main 独写);缺席 = 这一路不可用(写返回 not-wired,清单带空规则)。 */
+  capabilities?: Pick<CapabilityPolicyStore, "read" | "add" | "remove" | "clear">
 }
 
 type Method = (typeof TOOL_POLICY_RPC.methods)[keyof typeof TOOL_POLICY_RPC.methods]
@@ -122,43 +132,74 @@ export function createToolPolicyClient(deps: ToolPolicyClientDeps): ToolPolicyAp
     return typeof directory === "string" && directory.trim().length > 0
   }
 
+  /** 编排器裁决 r1:显式用户全局 = 让 ext 读写 user-global 分区;缺省 = 按 directory 所在位置。 */
+  const scoped = (scope: ToolPolicyScope | undefined) => scope?.kind === "user"
+  const capabilityFailure = { ok: false as const, code: "invalid-record" as const }
+
   return {
     async inventory(input) {
       if (!requireDirectory(input?.directory)) return { ok: false, code: "request-failed" }
-      const sent = await call(TOOL_POLICY_RPC.methods.inventory, input.directory)
+      const sent = await call(TOOL_POLICY_RPC.methods.inventory, input.directory, scoped(input.scope) ? { scope: "user" } : undefined)
       if (!sent.ok) return sent
       if (sent.response.status !== 200) return readFailure(await rpcFailure(sent.response))
+      let inventory
       try {
         const body = (await sent.response.json()) as { output?: unknown }
-        return { ok: true, inventory: parseToolPolicyInventory(body?.output) }
+        inventory = parseToolPolicyInventory(body?.output)
       } catch {
         return { ok: false, code: "invalid-shape" }
       }
+      const own = approvalScopeOfWorkspace(inventory.partition.workspace)
+      const scopes = own.kind === "project" ? [own, approvalScopeOfWorkspace(USER_GLOBAL_WORKSPACE)] : [own]
+      const capabilities = scopes.map((scope): CapabilityScopeRules => {
+        const rules = deps.capabilities ? deps.capabilities.read(scope) : []
+        return rules ? { scope, rules } : { scope, rules: [], unreadable: true }
+      })
+      return { ok: true, inventory, capabilities }
     },
     async setRecord(input) {
+      if (input && "capabilityScope" in input) {
+        const scope = parseApprovalScope(input.capabilityScope)
+        const rules = Array.isArray(input.rules) ? input.rules.map(parseCapabilityRule) : []
+        if (!scope || !rules.length || rules.some((rule) => !rule)) return capabilityFailure
+        if (!deps.capabilities) return { ok: false, code: "not-wired" }
+        return deps.capabilities.add(scope, rules as CapabilityRule[])
+      }
       if (!requireDirectory(input?.directory)) return { ok: false, code: "request-failed" }
-      const sent = await call(TOOL_POLICY_RPC.methods.setRecord, input.directory, input.record)
+      const sent = await call(TOOL_POLICY_RPC.methods.setRecord, input.directory, scoped(input.scope) ? { record: input.record, scope: "user" } : input.record)
       if (!sent.ok) return sent
       return sent.response.status === 200 ? { ok: true } : writeFailure(await rpcFailure(sent.response))
     },
     async removeRecord(input) {
+      if (input && "capabilityScope" in input) {
+        const scope = parseApprovalScope(input.capabilityScope)
+        const rule = parseCapabilityRule(input.rule)
+        if (!scope || !rule) return capabilityFailure
+        if (!deps.capabilities) return { ok: false, code: "not-wired" }
+        return deps.capabilities.remove(scope, rule)
+      }
       if (!requireDirectory(input?.directory)) return { ok: false, code: "request-failed" }
-      const sent = await call(TOOL_POLICY_RPC.methods.removeRecord, input.directory, { selector: input.selector })
+      const sent = await call(TOOL_POLICY_RPC.methods.removeRecord, input.directory, { selector: input.selector, ...(scoped(input.scope) ? { scope: "user" } : {}) })
       if (!sent.ok) return sent
       return sent.response.status === 200 ? { ok: true } : writeFailure(await rpcFailure(sent.response))
     },
     async reset(input): Promise<ToolPolicyResetResult> {
       if (!requireDirectory(input?.directory)) return { ok: false, code: "request-failed" }
-      const sent = await call(TOOL_POLICY_RPC.methods.reset, input.directory)
+      const sent = await call(TOOL_POLICY_RPC.methods.reset, input.directory, scoped(input.scope) ? { scope: "user" } : undefined)
       if (!sent.ok) return sent
       if (sent.response.status !== 200) return resetFailure(await rpcFailure(sent.response))
+      let output: { backup?: unknown; workspace?: unknown } | undefined
       try {
-        const body = (await sent.response.json()) as { output?: { backup?: unknown } }
-        const backup = body?.output?.backup
-        return typeof backup === "string" ? { ok: true, backup } : { ok: true }
+        output = ((await sent.response.json()) as { output?: { backup?: unknown; workspace?: unknown } })?.output
       } catch {
         return { ok: false, code: "invalid-shape" }
       }
+      // 恢复默认同时清掉这一分区的文件夹 / 命令规则(分区由 ext 回报,与清单同一个)。
+      if (typeof output?.workspace === "string" && deps.capabilities) {
+        const cleared = await deps.capabilities.clear(approvalScopeOfWorkspace(output.workspace))
+        if (!cleared.ok) return { ok: false, code: "write-failed" }
+      }
+      return typeof output?.backup === "string" ? { ok: true, backup: output.backup } : { ok: true }
     },
   }
 }

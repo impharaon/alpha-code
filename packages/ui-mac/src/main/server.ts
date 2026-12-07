@@ -30,7 +30,7 @@ import { configurePluginMcpProxy, attachPluginMcpProxyPublisher, pluginMcpProxyS
 import type { PluginMcpProxies } from "@opencode/util/codepuppy-plugin-mcp"
 import { publishPluginDataHome, publishPluginEnvironment } from "./plugin-package-data"
 import { clearOfficialConnectorRuntime, clearOfficialConnectorRuntimeOnExit, officialAvailabilityPublished, restoreCommittedOfficialConnectors } from "./official-connector-resources"
-import { createHash } from "node:crypto"
+import { policyAccountPartition } from "./capability-policy-store"
 import { existsSync } from "node:fs"
 import { delimiter, dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -823,7 +823,7 @@ export async function spawnLocalServer(
   // identity-change),fork 时算一次即可。`#1698`:不再写进 sidecar env(第三方 MCP / LSP / shell 子进程从此拿不到它)。
   const accountTag = getAuthIdentityTag()
   const installation = installationMachineId()
-  const policyAccount = accountTag && installation ? `acct:${createHash("sha256").update(`${installation}:${accountTag}`).digest("hex")}` : undefined
+  const policyAccount = policyAccountPartition(accountTag, installation)
   // REQ-137 `#1379`:这一代的 BYOK 放行集合。平台无关(代理只在 darwin 起,但「放行集合 = 这一代的配置」
   // 这条不该长两个样子),排在密钥文件落定之后、fork 之前。
   const endpointRoute = refreshConfiguredEgressDestinations(options.userDataPath)

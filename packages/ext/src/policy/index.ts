@@ -1,6 +1,8 @@
 import { UNSANDBOXED_AGENT } from "../../../ui-mac/src/shared/permission-tier"
 import { NOTHING_PRODUCED_NOTE, PACKAGE_TOOL_DEPENDENCY_ID, renderWrapper } from "../context-injection"
-import { canonicalJsonDigest } from "./store"
+import { canonicalJsonDigest, capabilityRulesAllow, loadCapabilityRules } from "./store"
+import { APPROVAL_SCOPE_KEY, approvalScopeOfWorkspace, capabilityRuleWorkspaces, workspaceOfProject } from "../../../ui-mac/src/shared/tool-policy-wire"
+import { layoutPaths } from "../../../ui-mac/src/main/user-data-layout"
 import { subjectBindingDigest } from "./resolver"
 import { packageToolRule, packageToolCall } from "./identity"
 import type { Invocation } from "@codepuppy/kernel"
@@ -29,7 +31,7 @@ import os from "node:os"
 import path from "node:path"
 import type { Plugin } from "@opencode/plugin"
 import { createCatalog } from "./catalog"
-import { attachDirectoryDisplay, attachFailureGrounding, attachUnattendedDenial, attachNetFailure, attachTerminal, displaySnapshot, groundRefusal, refusedWriteNote, refusedWritePaths, wrapForDisplay } from "./display"
+import { attachDirectoryDisplay, attachFailureGrounding, attachUnattendedDenial, attachNetFailure, attachTerminal, displaySnapshot, groundRefusal, refusedWriteNote, refusedWritePaths, withDisplay, wrapForDisplay } from "./display"
 import { PACKAGE_INVOCATION_ALLOW, PACKAGE_HOOK_DECISION, packageCallAllows, confirm, decide, effectiveFor, gateWithoutToolCall, holdAsk, holdUnattendedDeny, isInstallAsk, deepFreeze, pin, type GateCall, type GateDecision, type GateDeps } from "./gate"
 import {
   codeModeFacts,
@@ -95,9 +97,12 @@ function dataRoot(env: NodeJS.ProcessEnv) {
   return path.join(env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share"), "opencode")
 }
 
-/** #1644: grants partition per folder outside git (the global project) and per project inside git. */
+/**
+ * #1644, #1994 (DESIGN-desktop-sole-authority-and-ux §4.5.1): grants partition per project inside git; every location outside git (the
+ * global project, the default user workspace included) shares the one user-global partition.
+ */
 export function policyWorkspace(location: Plugin.Context["location"]): string {
-  return String(location.project.id) === "global" ? location.directory : String(location.project.id)
+  return workspaceOfProject(String(location.project.id))
 }
 
 
@@ -127,10 +132,14 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
     displayOf: (call) => displays.get(call.id),
     attachmentOf: stagedAttachments.attachmentOf,
   })
+  // `#1698` G2:账户分区来自启动文档(main 按当刻登录态算的哈希),缺席 = anonymous
+  const policyAccount = () => bootstrap.policy.account ?? "anonymous"
+  // #1994: the capability rules main writes; read on each ask, never written here.
+  const capabilityRulesFile = layoutPaths(bootstrap.paths.userData).policyCapabilityRules
+  const approvalScope = approvalScopeOfWorkspace(policyWorkspace(context.location))
   const store = createToolPolicyStore({
     baseDir: defaultPolicyBaseDir(dataRoot(env)),
-    // `#1698` G2:账户分区来自启动文档(main 按当刻登录态算的哈希),缺席 = anonymous
-    account: () => bootstrap.policy.account ?? "anonymous",
+    account: policyAccount,
     workspace: () => policyWorkspace(context.location),
     write: toolPolicy,
   })
@@ -476,7 +485,7 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
     externalRead.evaluate(event)
     // v7 BR-11: an after-the-fact card whose calls all stopped before the engine created the request is not shown.
     if (event.action === "external_directory" && event.source?.type === "tool" && withdrawnRefusedWrites.has(toolCallKey({ sessionID: event.sessionID, messageID: event.source.messageID, id: event.source.id }))) { event.effect = "deny"; return }
-    await evaluateDirectoryWrite(event, readWriteScope)
+    const directoryAsked = await evaluateDirectoryWrite(event, readWriteScope)
     if (isCodePuppyPolicyRequest(event.metadata)) {
       // BR-10: an assistant-initiated install asks in every tier — no allow rule, saved approval or tier skips it.
       if (isInstallAsk(event.metadata) && event.effect !== "deny") event.effect = "ask"
@@ -499,7 +508,17 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
       else if (event.effect === "ask" && (packageCallAllows(canonicalToolIdentity(sourceFacts.identity), rules) || hook !== undefined)) event.effect = "allow"
     }
     await requestPackagePermission(event)
+    // #1994 (DESIGN §4.5.1): a folder / command / capability "always allow" the user saved answers an ask the engine made — in a Git
+    // project the project's rules and the user-global ones, elsewhere the user-global ones. It never turns a deny into allow (managed and
+    // configured denies stay), never reaches an every-time ask (a Code Puppy policy request, held above), never answers a folder write
+    // the fence still has to grant (`directoryAsked`), and the engine database never holds the grant (I-13).
+    if (event.effect === "ask" && directoryAsked !== "ask" && capabilityRulesAllow(loadCapabilityRules(capabilityRulesFile, policyAccount(), ...capabilityRuleWorkspaces(approvalScope)), event.action, event.resources))
+      event.effect = "allow"
+    // The engine puts the asserting code's own metadata object on the request. An assert without one (reading a file outside the
+    // workspace) has no object to write into, so its card takes the scope from the session's project instead (`approvalScopeOfProject`).
     if (event.effect !== "ask" || !event.metadata) return
+    // The card persists "always allow" into the scope of the request's real Location, not the route the window shows.
+    ;(event.metadata as Record<string, unknown>)[APPROVAL_SCOPE_KEY] = approvalScope
     ;(event.metadata as Record<string, unknown>)[RISK_METADATA_KEY] = classifyPermissionRequest({
       protectedRoots: secrets.roots,
       permission: event.action,
@@ -600,6 +619,8 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
           const install = facts.identity.source === "plugin" ? hubInstallAsk(event, facts.authority.kind === "codepuppy-bundled", installSubject) : undefined
           const preparedHook = packageHook(event, facts)
           calls.set(toolCallKey(event), event)
+          // #1994 (AC-03 refusal half): the snapshot exists before the ask, so a declined call still shows its tool and source.
+          displays.set(event.id, displaySnapshot(decision.facts))
           // BR-10: the verified install tool asks from its own call (`askInstall`), once it has recorded what it installs.
           if (install?.subject) installAsks.set(toolCallKey(event), { decision, call: { tool: event.tool, sessionID: event.sessionID, agent: event.agent, messageID: event.messageID, id: event.id, input: event.input }, install })
           else await confirm(deps, decision, event, install)
@@ -612,17 +633,17 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
               await confirm(deps, final, event, install)
             } else hook.phase = "confirmed"
           }
-          displays.set(event.id, displaySnapshot(decision.facts))
           pin(event)
           if (event.tool === CODE_MODE_TOOL && await profile(event.sessionID, event.agent) !== undefined) codeModeDenials.set(event.id, undefined)
           await secrets.begin({ call: event, kind: event.tool === CODE_MODE_TOOL ? "execute" : "tool" })
           if (secrets.isRoot(event, event.tool)) externalRead.begin(event, decision.facts)
         } catch (error) {
+          const display = displays.get(event.id)
           displays.delete(event.id)
           packageHooks.delete(toolCallKey(event))
           calls.delete(toolCallKey(event))
           installAsks.delete(toolCallKey(event))
-          throw await refused(event, error)
+          throw withDisplay(await refused(event, error), display)
         }
       })
 
@@ -687,21 +708,22 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
 
 
 
-export async function evaluateDirectoryWrite(event: { agent?: string; action: string; effect: "allow" | "ask" | "deny"; metadata?: unknown }, readWriteScope?: HubBridge["readWriteScope"]) {
+/** Returns `"ask"` when the fence still has to grant the folder (the card must be answered; no saved rule answers it). */
+export async function evaluateDirectoryWrite(event: { agent?: string; action: string; effect: "allow" | "ask" | "deny"; metadata?: unknown }, readWriteScope?: HubBridge["readWriteScope"]): Promise<"ask" | undefined> {
   if (event.agent === UNSANDBOXED_AGENT) return
   if (event.action !== "external_directory" || event.effect === "deny") return
   const request = directoryAccessMetadata(event.metadata)
   if (!request || request.access !== "write") return
   const result = await readWriteScope?.(request).catch(() => ({ error: "unavailable" as const }))
-  if (!result || "error" in result) { event.effect = "ask"; return }
-  if (result.targets.length !== request.targets.length || result.targets.some((target, index) => target.absolute !== request.targets[index]!.absolute)) { event.effect = "ask"; return }
+  if (!result || "error" in result) { event.effect = "ask"; return "ask" }
+  if (result.targets.length !== request.targets.length || result.targets.some((target, index) => target.absolute !== request.targets[index]!.absolute)) { event.effect = "ask"; return "ask" }
   if (result.targets.every((target) => target.outcome === "no-fence")) return
   if (result.targets.some((target) => target.outcome === "protected")) { event.effect = "deny"; return }
   // BR-08: a folder R4 can grant asks. One it can never grant (`ineligible`: HOME itself, the data directory — the same
   // eligibility BR-11 uses) offers no card, since approving it still fails; the write goes on to the fence's refusal and
   // the BR-06 stop sentence (AC-08).
   const grantable = result.targets.filter((target) => target.outcome !== "ineligible")
-  if (grantable.some((target) => target.outcome === "needs-approval")) { event.effect = "ask"; return }
+  if (grantable.some((target) => target.outcome === "needs-approval")) { event.effect = "ask"; return "ask" }
   // R6: only fixed global-install/user-config targets skip external_directory; for /tmp, caches and run-approved
   // folders the engine's own decision stands (BR-08).
   if (grantable.every((target) => target.outcome === "fixed")) event.effect = "allow"

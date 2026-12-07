@@ -111,10 +111,6 @@ const DEFAULT_WEBSEARCH_PROVIDER = "exa"
  */
 const RELOAD_POKE_EVENTS = ["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"] as const
 
-/** §4.1.1 source ③: the engine registers a remote MCP skill under `mcp-<sha256>` (codepuppy-skill-consent.ts `remoteSkillLocalId`). */
-const MCP_SKILL = /^skill:\/\/(mcp-[0-9a-f]{64})\/SKILL\.md$/
-const remoteMcpSkill = (skill: { id: string; path: string }) => MCP_SKILL.exec(skill.path)?.[1] === skill.id
-
 /** §4.1.1 source ②: this Location's `.codepuppy/skills`, as written and as its canonical realpath (aliases such as /var → /private/var). */
 function projectSkillRoots(directory: string): string[] {
   const root = resolve(directory, PROJECT_HIDDEN_DIR, "skills")
@@ -518,6 +514,10 @@ export const CodePuppyExt: Plugin.Plugin = {
           for (const name of owned) seenMcp.add(name)
           const allowSet = snapshot?.allowSet
           const managed = new Set([...(allowSet?.mcp.map((entry) => entry.name) ?? []), ...(allowSet?.scoped.filter(entry => entry.kind === "mcp").map(entry => entry.name) ?? [])])
+          // #1994 R1: a package the snapshot still lists but whose entry the reader isolated keeps its servers stopped (main
+          // still projects them); with an isolated package whose entries cannot be read, so does any server a package owned
+          // earlier in this process. A project's own server, and one an accepted package owns, keep their owner.
+          const withheld = (name: string) => !owned.has(name) && (snapshot?.withheldMcp.has(name) === true || (snapshot?.withheldUnnamed === true && seenMcp.has(name)))
           for (const [name, config] of editor.list()) {
             // A Location rebuild replays the process's launch image. Only retire our old
             // neutral placeholder; a later user-authored definition keeps its own owner.
@@ -525,7 +525,12 @@ export const CodePuppyExt: Plugin.Plugin = {
               editor.remove(name)
               continue
             }
-            if (projectMcp.has(name) || (allowSet && !managed.has(name))) continue
+            if (projectMcp.has(name)) continue
+            if (withheld(name)) {
+              editor.update(name, (config) => void (config.disabled = true))
+              continue
+            }
+            if (allowSet && !managed.has(name)) continue
             const disabled = !managedMcpAllowedHere(name, allowSet, projectRootFor(directory)?.directory)
             editor.update(name, (config) => {
               // Main publishes real definitions only after the credential acknowledgement.
@@ -706,13 +711,14 @@ export const CodePuppyExt: Plugin.Plugin = {
         apply: (editor) => {
           // DESIGN-desktop-sole-authority-and-ux §4.1.1 (#1994): a skill reaches the model only from one of three sources —
           // ① an enabled, untripped package skill in scope here (added below from the snapshot index), ② this Location's
-          // project `.codepuppy/skills`, ③ a remote MCP skill (`skill://mcp-<sha256>/SKILL.md`, ADR-054). Anything else the
-          // engine registered — upstream built-in `skill://*`, inherited `.claude` / `.agents` skills, package files the
-          // engine found on its own — is removed; nothing is reported back as a native source.
+          // project `.codepuppy/skills`, ③ a remote MCP skill (ADR-054). ③ never sits in this local registry: the engine
+          // serves it through its bound remote (core skill.ts `Remote`), and a local entry of the same ID would shadow it —
+          // so a local skill that calls itself `skill://mcp-*` is no exception. Anything else the engine registered —
+          // upstream built-in `skill://*`, inherited `.claude` / `.agents` skills, package files the engine found on its
+          // own — is removed; nothing is reported back as a native source.
           const index = runtimeSnapshotCache().get(bootstrap.paths.globalRoot)
           const projectSkills = projectSkillRoots(directory)
-          for (const skill of editor.list())
-            if (!(remoteMcpSkill(skill) || withinAny(skill.path, projectSkills))) editor.remove(skill.id)
+          for (const skill of editor.list()) if (!withinAny(skill.path, projectSkills)) editor.remove(skill.id)
           for (const skill of allInstalledPluginSkills(bootstrap.paths.globalRoot, index)) {
             if (!skillAllowed(skill, index)) continue
             // Native directory ids may also occupy the managed key; keep their registrations intact.

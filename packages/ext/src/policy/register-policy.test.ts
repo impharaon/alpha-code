@@ -2305,8 +2305,8 @@ describe("secret result boundaries", () => {
     const value = randomUUID()
     source(location.directory, value)
     const bad = path.join(location.directory, "credentials.json")
-    // #1994 §4.4.2 point 5: a failing file version is met once. It appears after Code Puppy's permission preview, so the
-    // root's own begin is the refresh that meets it.
+    // #1994 §4.4.2-3: a broken file stays uncovered until it changes. It appears after Code Puppy's permission preview, so
+    // the root's own begin is the first refresh that meets it; the first child removes it.
     let broken = false
     const observed: boolean[] = []
     const pinned: boolean[] = []

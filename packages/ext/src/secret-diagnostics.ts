@@ -25,9 +25,11 @@ export type SecretMaskErrorCode =
 export type SecretMaskSourceKind = ProtectedFiles.CredentialProfile | "shell-capture" | "tool-payload" | "unknown"
 /**
  * #1994 §4.4.1: `file-fallback` — a protected file read by the token-superset scan instead of its exact grammar;
- * `file-deferred` — a credential store held by a writer past the busy timeout, its earlier values kept until it opens again.
+ * `file-deferred` — a credential store held by a writer past the busy timeout, its earlier values kept until it opens again;
+ * `file-uncovered` — a protected file whose values could not be established (a read error, retried at the next refresh, or a
+ * document this version cannot be parsed from); until it is covered, output that may print a file is hidden.
  */
-export type SecretMaskOutcome = "file-unavailable" | "file-fallback" | "file-deferred" | "call-hidden" | "capture-withheld"
+export type SecretMaskOutcome = "file-unavailable" | "file-fallback" | "file-deferred" | "file-uncovered" | "call-hidden" | "capture-withheld"
 export type SecretMaskDiagnostic = {
   event: "secret-mask.failed"
   phase: SecretMaskPhase

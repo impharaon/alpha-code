@@ -54,10 +54,14 @@ test("a directory row with no validated live package behind it is not a live dir
   expect(skillGenerationLiveDirs(root)).toEqual([])
 })
 
-test("equal and older revisions cannot replace a newer package image", () => {
+test("an older revision cannot replace a newer package image; the same revision with other content withdraws it", () => {
   publish(snapshot(5, ["new"]))
   expect(skillGenerationLiveDirs(root)).toEqual([dir("new")])
+  // #1994 R1: a conflicting publication of the accepted revision is a publication violation; neither image is trusted
+  // until the accepted bytes, or a newer revision, are published.
   publish(snapshot(5, ["same-revision"]))
+  expect(skillGenerationLiveDirs(root)).toEqual([])
+  publish(snapshot(5, ["new"]))
   expect(skillGenerationLiveDirs(root)).toEqual([dir("new")])
   publish(snapshot(4, ["older"]))
   expect(skillGenerationLiveDirs(root)).toEqual([dir("new")])

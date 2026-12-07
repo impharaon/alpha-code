@@ -13,14 +13,21 @@ import { contextText, REHOME_NAMESPACE_DESCRIPTION_ID } from "./context-injectio
 
 export const REHOMED_NAMESPACE = "codepuppy"
 
-/** Each rehomed tool carries a token only this module mints, bound to the upstream ID it was moved from. */
+/**
+ * Each rehomed tool carries a token only this module mints, bound to the upstream ID it was moved from and to the tool it
+ * became: its name, its ID and the `codepuppy` namespace. A token copied onto another tool names a different tool.
+ */
 const MARK = Symbol.for("codepuppy.rehomed-tool")
-const minted = new WeakMap<object, string>()
+type Minted = { readonly upstreamId: string; readonly name: string; readonly id: string; readonly namespace: string }
+const minted = new WeakMap<object, Minted>()
 
-/** The upstream effective name a tool was moved from, when this module moved it; a forged mark is not one. */
-export function rehomedFrom(tool: object): string | undefined {
+/** The upstream effective name a tool was moved from, when this module moved this very tool; a forged or copied mark is not one. */
+export function rehomedFrom(tool: { readonly name?: string; readonly id?: string; readonly options?: { readonly namespace?: string } }): string | undefined {
   const token = (tool as Record<symbol, unknown>)[MARK]
-  return typeof token === "object" && token !== null ? minted.get(token) : undefined
+  const record = typeof token === "object" && token !== null ? minted.get(token) : undefined
+  if (!record || tool.name !== record.name || tool.options?.namespace !== record.namespace) return
+  if (tool.id !== undefined && tool.id !== record.id) return
+  return record.upstreamId
 }
 
 type Context = Parameters<Plugin.Plugin["setup"]>[0]
@@ -34,9 +41,11 @@ export async function registerUpstreamRehome(context: Pick<Context, "tool">) {
       const tool = editor.get(id)
       if (!tool) continue
       const token = {}
-      minted.set(token, id)
       editor.remove(id)
       editor.add({ ...tool, options: { ...tool.options, namespace: REHOMED_NAMESPACE }, [MARK]: token } as typeof tool)
+      // The ID the engine gave it; a tool the engine refused is not found, and its token vouches for nothing.
+      const added = editor.list().find((entry) => (entry as Record<symbol, unknown>)[MARK] === token)
+      if (added) minted.set(token, { upstreamId: id, name: added.name, id: added.id, namespace: REHOMED_NAMESPACE })
     }
   })
 }

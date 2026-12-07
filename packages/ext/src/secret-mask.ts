@@ -116,8 +116,16 @@ export function createSecretMask(
     if (call && epoch === started) shared = { turn: call.messageID, epoch, report }
     return report
   }
-  /** During a store's writer lock only the verified read tools keep their output; anything else is hidden for this call. */
-  const deferredGuard = (report: SecretRefreshReport, refreshClass: SecretRefreshClass) => {
+  /**
+   * While a protected file's values could not be established (a read error, or a version that does not parse), only the
+   * verified read tools keep their output; anything that may print a file is hidden for this call (§4.4.3).
+   */
+  const uncoveredGuard = (report: SecretRefreshReport, refreshClass: SecretRefreshClass) => {
+    if (report.uncovered !== undefined && !reusable(refreshClass)) throw report.uncovered
+  }
+  /** As `uncoveredGuard`, and the same during a store's writer lock, whose earlier values are all this refresh has. */
+  const coverageGuard = (report: SecretRefreshReport, refreshClass: SecretRefreshClass) => {
+    uncoveredGuard(report, refreshClass)
     if (report.deferred && !reusable(refreshClass)) throw secretMaskFailure("SQLITE_BUSY", "A credential store is held by a writer")
   }
   const endMutating = (state: CallState) => {
@@ -355,7 +363,7 @@ export function createSecretMask(
       try {
         if (input.withheld) throw secretMaskFailure("HIDDEN_PRIOR", "Hidden shell capture")
         // A shell may print a store a writer still holds: withheld for this one command (§4.4.3).
-        deferredGuard(await files.refresh(), "may-mutate-disk")
+        coverageGuard(await files.refresh(), "may-mutate-disk")
         if (input.phase === "start") {
           const raw = await createSecretSpool(input.file, input.id)
           // Capture material is cleared at release and never re-established, also when release came during this start
@@ -452,7 +460,7 @@ export function createSecretMask(
         epoch++
       }
       try {
-        await refreshFor(input.call, refreshClass)
+        uncoveredGuard(await refreshFor(input.call, refreshClass), refreshClass)
       } catch (cause) {
         failed("begin", "call-hidden", cause, "unknown")
         state.failed = true
@@ -474,7 +482,7 @@ export function createSecretMask(
       }
       try {
         if (!admitted(input.call)) throw secretMaskFailure("LOCATION_RELEASED", "Location released")
-        deferredGuard(await refreshFor(input.call, refreshClass), refreshClass)
+        coverageGuard(await refreshFor(input.call, refreshClass), refreshClass)
         if (state?.failed) throw secretMaskFailure("HIDDEN_PRIOR", "Hidden tool output")
         const view = views.get(input.result)?.()
         const payload = view ?? await mutationProjection(input.result, state) as Tool.Result
@@ -534,7 +542,7 @@ export function createSecretMask(
       }
       try {
         if (!admitted(input.call)) throw secretMaskFailure("LOCATION_RELEASED", "Location released")
-        deferredGuard(await refreshFor(input.call, refreshClass), refreshClass)
+        coverageGuard(await refreshFor(input.call, refreshClass), refreshClass)
         if (state?.failed) throw secretMaskFailure("HIDDEN_PRIOR", "Hidden tool output")
         if (state?.mutations?.some((snapshot) => [snapshot.before, snapshot.after].some((source) => source !== undefined && envAssignments(source).some((record) => envSecret(record) && record.rhs.split(/\r?\n/).some((part) => {
           const fragment = part.replace(/^["'`]|["'`]$/g, "")
@@ -578,7 +586,7 @@ export function createSecretMask(
       try {
         if (!admitted(input.call)) throw secretMaskFailure("LOCATION_RELEASED", "Location released")
         // A verified read tool's progress shares the turn's refresh instead of walking every root again.
-        deferredGuard(await refreshFor(input.call, refreshClass), refreshClass)
+        coverageGuard(await refreshFor(input.call, refreshClass), refreshClass)
         if (state?.failed) throw secretMaskFailure("HIDDEN_PRIOR", "Hidden tool output")
         const runtime = shellRuntime(input.update, input.facts).fields
         if (state) { state.last = input.update; state.runtime = runtime }
@@ -602,7 +610,7 @@ export function createSecretMask(
     },
     preview: async (value: Record<string, unknown>, call?: MaskCall) => {
       try {
-        await files.refresh()
+        uncoveredGuard(await files.refresh(), "may-mutate-disk")
         const safe = project(await mutationProjection(value, call ? calls.get(toolCallKey(call)) : undefined))
         return typeof safe === "object" && safe !== null
           ? (safe as Record<string, unknown>)

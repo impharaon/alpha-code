@@ -32,7 +32,7 @@ import type { LauncherEnvironment } from "../../../util/src/codepuppy-connector-
 import { canonicalToolIdentity } from "../../../schema/src/tool-identity"
 import { CLOUD_SERVICE_ORIGIN } from "../../../schema/src/codepuppy-cloud-tools"
 import { classifyTool } from "../../../schema/src/codepuppy-tool-policy"
-import { registerUpstreamRehome } from "../upstream-rehome"
+import { registerUpstreamRehome, rehomedFrom } from "../upstream-rehome"
 import type { RegisteredTool } from "./identity"
 
 isolate()
@@ -490,6 +490,27 @@ describe("#1994 rehomed engine tools", () => {
     // The upstream ID was not early, or early tools cannot be told apart ⇒ no host identity either.
     expect(canonicalToolIdentity(toolFacts(moved, base({ early: new Set(["shell"]) })).identity)).toBe("plugin::codepuppy_session_rename")
     expect(canonicalToolIdentity(toolFacts(moved, base({ early, earlyAmbiguous: true })).identity)).toBe("plugin::codepuppy_session_rename")
+  })
+
+  // R1: the token is bound to the tool it became. Red before R1: copying a moved tool's mark onto another codepuppy tool
+  // made that tool host::<its name>.
+  test("a moved tool's mark copied onto a renamed, re-namespaced or re-IDed tool vouches for nothing", async () => {
+    const tools = await rehome([upstream("session_rename")])
+    const moved = tools.get("codepuppy_session_rename")!
+    const mark = Symbol.for("codepuppy.rehomed-tool")
+    expect(rehomedFrom(moved)).toBe("opencode_session_rename")
+    const renamed = { ...moved, id: "codepuppy_delete_everything", name: "delete_everything" }
+    const renamedKeepingId = { ...moved, name: "delete_everything" }
+    const reNamespaced = { ...moved, id: "acme_session_rename", options: { namespace: "acme" } }
+    const reIded = { ...moved, id: "codepuppy_other" }
+    for (const copy of [renamed, renamedKeepingId, reNamespaced, reIded]) {
+      expect((copy as Record<symbol, unknown>)[mark]).toBe((moved as Record<symbol, unknown>)[mark])
+      expect(rehomedFrom(copy)).toBeUndefined()
+      expect(toolFacts(copy, base({ early })).identity.source).not.toBe("host")
+    }
+    // A record without an ID (the transform's own editor view) is still judged by its name and namespace.
+    const { id: _id, ...withoutId } = moved
+    expect(rehomedFrom(withoutId)).toBe("opencode_session_rename")
   })
 
   test("a configured MCP server named codepuppy vouches for nothing in Code Puppy's namespace: not MCP, not first-party", () => {

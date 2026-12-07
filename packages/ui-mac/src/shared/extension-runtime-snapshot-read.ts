@@ -34,10 +34,21 @@ export type SnapshotIndex = {
   allowSet: PackageAllowSetV3
   liveSkillDirs: readonly string[]
   diagnostics: readonly SnapshotDiagnostic[]
+  /**
+   * #1994 R1: MCP host names claimed by a package the snapshot lists but this reader isolated (malformed, or a contested
+   * identity). Main still projects those servers; a consumer stops them instead of treating them as unmanaged.
+   */
+  withheldMcp: ReadonlySet<string>
+  /** An isolated package whose entries cannot be read: which MCP names it claims is unknown. */
+  withheldUnnamed: boolean
 }
 export interface RuntimeSnapshotCache {
   get(root: string): SnapshotIndex | undefined
-  subscribe(root: string, changed: (index: SnapshotIndex) => void, log?: (line: string) => void): () => void
+  /**
+   * `changed` hears each newer accepted revision, and `undefined` once when the accepted snapshot is withdrawn (unreadable,
+   * malformed, a conflicting publication of its revision, or gone); the next accepted revision is heard again.
+   */
+  subscribe(root: string, changed: (index: SnapshotIndex | undefined) => void, log?: (line: string) => void): () => void
   notify(root: string, revision: number): void
 }
 
@@ -68,7 +79,12 @@ export function notifyRuntimeSnapshot(revision: number) {
   if (root) runtimeSnapshotCache().notify(root, revision)
 }
 
-type Subscriber = { changed: (index: SnapshotIndex) => void; revision: number }
+type Subscriber = {
+  changed: (index: SnapshotIndex | undefined) => void
+  revision: number
+  /** This subscriber last heard that nothing is accepted (or subscribed while nothing was). */
+  withdrawn: boolean
+}
 type Entry = {
   /** File identity the current outcome was decided for; undefined forces one read. */
   seen?: string
@@ -113,7 +129,8 @@ const cache: RuntimeSnapshotCache = {
     const file = runtimeSnapshotPath(root)
     const entry = entryFor(file)
     entry.log = log
-    const subscriber: Subscriber = { changed, revision: cache.get(root)?.revision ?? -1 }
+    const current = cache.get(root)
+    const subscriber: Subscriber = { changed, revision: current?.revision ?? -1, withdrawn: current === undefined }
     entry.subscribers.add(subscriber)
     if (!entry.watcher) {
       try {
@@ -157,9 +174,16 @@ function entryFor(file: string) {
 function deliver(root: string) {
   const entry = entryFor(runtimeSnapshotPath(root))
   const index = cache.get(root)
-  if (!index) return
   for (const subscriber of [...entry.subscribers]) {
-    if (index.revision <= subscriber.revision) continue
+    if (!index) {
+      // Withdrawn: the authority it held is gone; told once, and the next accepted revision is told again.
+      if (subscriber.withdrawn) continue
+      subscriber.withdrawn = true
+      subscriber.changed(undefined)
+      continue
+    }
+    if (!subscriber.withdrawn && index.revision <= subscriber.revision) continue
+    subscriber.withdrawn = false
     subscriber.revision = index.revision
     subscriber.changed(index)
   }
@@ -195,9 +219,11 @@ function read(file: string, entry: Entry) {
     if (!validEnvelope(value)) return fail(entry, identity, { code: "snapshot_invalid" })
     entry.seen = identity
     const current = entry.index
-    // A lower revision never replaces the accepted one; the same revision with other content is a publication violation.
-    if (current && (value.revision < current.revision || (value.revision === current.revision && digest !== entry.digest))) {
-      if (value.revision === current.revision) report(entry, identity, { code: "snapshot_invalid" })
+    // The same revision with other content is a publication violation: neither version is trusted until a readable one
+    // (the accepted bytes again, or a newer revision) appears.
+    if (current && value.revision === current.revision && digest !== entry.digest) return fail(entry, identity, { code: "snapshot_invalid" })
+    // A lower revision never replaces the accepted one.
+    if (current && value.revision < current.revision) {
       entry.outcome = "accepted"
       return
     }
@@ -243,9 +269,21 @@ function buildIndex(value: Envelope): SnapshotIndex {
     const id = record(pkg) ? pkg.packageId : undefined
     return typeof id === "string" && /^[A-Za-z0-9@._:/+-]{1,200}$/.test(id) ? { packageId: id } : {}
   }
+  const withheldMcp = new Set<string>()
+  let withheldUnnamed = false
+  const withhold = (pkg: unknown) => {
+    const entries = record(pkg) && Array.isArray(pkg.entries) ? pkg.entries : undefined
+    if (!entries) return void (withheldUnnamed = true)
+    for (const item of entries) {
+      const entry = record(item) && record(item.entry) ? item.entry : undefined
+      if (typeof entry?.kind !== "string") withheldUnnamed = true
+      else if (entry.kind === "mcp" && typeof item.hostName === "string" && item.hostName) withheldMcp.add(item.hostName)
+    }
+  }
   const valid = value.packages.flatMap((pkg): RuntimePackage[] => {
     if (validPackage(pkg)) return [pkg]
     diagnostics.push({ code: "package_invalid", ...named(pkg) })
+    withhold(pkg)
     return []
   })
   const live = (item: RuntimePackage["entries"][number]) => item.enabled && !item.tripped
@@ -265,7 +303,10 @@ function buildIndex(value: Envelope): SnapshotIndex {
       own.add(path)
     }
   }
-  for (const { pkg, key } of keyed) if (isolated.has(key)) diagnostics.push({ code: "duplicate_identity", ...named(pkg) })
+  for (const { pkg, key } of keyed) if (isolated.has(key)) {
+    diagnostics.push({ code: "duplicate_identity", ...named(pkg) })
+    withhold(pkg)
+  }
   const kept = keyed.filter(({ key }) => !isolated.has(key))
 
   const packageByKey = new Map(kept.map(({ pkg, key }) => [key, pkg] as const))
@@ -301,6 +342,8 @@ function buildIndex(value: Envelope): SnapshotIndex {
     allowSet,
     liveSkillDirs: [...new Set(enabledSkillDirs.map(item => item.dir))].sort(),
     diagnostics,
+    withheldMcp,
+    withheldUnnamed,
   }
   shared.views.set(index, { v: 1, revision: value.revision, projectTrust, enabledSkillDirs, packages: [...index.packagesList] })
   return index

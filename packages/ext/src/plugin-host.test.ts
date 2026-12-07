@@ -81,6 +81,7 @@ import { ReadTool } from "../../core/src/tool/plugin/read"
 import { ShellTool } from "../../core/src/tool/plugin/shell"
 import { TestLLM } from "../../ai/src/testing"
 import { dirname } from "node:path"
+import { writeFileAtomicSync } from "../../ui-mac/src/main/ext-atomic-fs"
 import { definition } from "../../core/src/tool/runtime"
 import { separatelyBundledEngine } from "./engine-runtime.harness"
 import { OpenCodeTools } from "../../core/src/tool/plugin/opencode"
@@ -893,7 +894,8 @@ const engineSkillsPlugin = (directory: string, mcpSkill: string): Plugin.Plugin 
   id: "test.engine-skills",
   async setup(context) {
     await context.skill.transform((editor) => {
-      // 引擎原生发现会交来的几类:继承的 `.claude` 技能、项目 `.codepuppy/skills`、远端 MCP 技能(id 与 URI 段一致)、URI 段对不上 id 的冒名者
+      // 本地注册表里会出现的几类:继承的 `.claude` 技能、项目 `.codepuppy/skills`、自称远端 MCP 技能的本地条目(id 与 URI 段一致或对不上)。
+      // 真的远端技能从不进本地注册表(core skill.ts `Remote`),本地同 id 条目会遮住它
       editor.add({ id: "inherited", name: "inherited", path: join(directory, ".claude", "skills", "inherited", "SKILL.md"), content: "x" } as never)
       editor.add({ id: "mine", name: "mine", path: join(directory, ".codepuppy", "skills", "mine", "SKILL.md"), content: "x" } as never)
       editor.add({ id: mcpSkill, name: "remote", path: `skill://${mcpSkill}/SKILL.md`, content: "x" } as never)
@@ -902,7 +904,7 @@ const engineSkillsPlugin = (directory: string, mcpSkill: string): Plugin.Plugin 
   },
 })
 
-it.live("#1994 AC-01 上游工具 L0 归口 + 技能三来源白名单:8 项管理 / 资源工具换到 codepuppy namespace 照原 executor 执行,工具表、Code Mode 目录与 SystemPart 无 opencode;OpenCode 内置技能与继承技能移除,项目 .codepuppy 技能与 skill://mcp-* 保留;反向臂:不装 ext ⇒ 原样", () =>
+it.live("#1994 AC-01 上游工具 L0 归口 + 技能三来源白名单:8 项管理 / 资源工具换到 codepuppy namespace 照原 executor 执行,工具表、Code Mode 目录与 SystemPart 无 opencode;OpenCode 内置技能、继承技能与自称 skill://mcp-* 的本地条目移除,项目 .codepuppy 技能保留,真的远端技能照常解析;反向臂:不装 ext ⇒ 原样", () =>
   Effect.gen(function* () {
     env({})
     const location = yield* Location.Service
@@ -937,7 +939,19 @@ it.live("#1994 AC-01 上游工具 L0 归口 + 技能三来源白名单:8 项管�
     const system = yield* systemOf
     expect(system).not.toContain("tools.opencode.")
     expect(system).toContain("tools.codepuppy.session_move")
-    expect(yield* skillIds).toEqual([mcpSkill, "mine"].sort())
+    // R1:自称 `skill://mcp-<sha256>/SKILL.md` 的本地条目也拿掉(修复前它留着,遮住同 id 的真远端技能)
+    expect(yield* skillIds).toEqual(["mine"])
+    // 真的远端技能经引擎绑定的 remote 列出与载入,不受本地白名单影响;权限评估也不拦它
+    const remoteBody = "remote skill body"
+    yield* skills.bindRemote({
+      descriptors: () => Effect.succeed([{ id: mcpSkill, name: "remote", origin: { kind: "mcp", serverName: "docs", ref: { scope: { kind: "global" }, serverKey: "docs", uri: "skill://remote" } } }]),
+      load: (id) => Effect.succeed(id === mcpSkill ? ({ id, name: "remote", path: `skill://${mcpSkill}/SKILL.md`, content: remoteBody } as never) : undefined),
+      readFile: () => Effect.succeed(undefined),
+    })
+    expect((yield* skills.describe(mcpSkill as never))?.origin.kind).toBe("mcp")
+    expect((yield* skills.load(mcpSkill as never))?.content).toBe(remoteBody)
+    const asked = { sessionID: ids.sessionID, action: "skill", resources: [mcpSkill], effect: "allow" as const }
+    expect((yield* hooks.trigger("permission", "evaluate", asked)).effect).toBe("allow")
     // 归口后经 Code Mode 照原 executor 执行:列 MCP 资源(没有服务器 ⇒ 空清单)
     const listed = yield* snapshot.execute({ sessionID: ids.sessionID, agent: "build" as never, messageID: "msg_rehome" as never, call: { type: "tool-call", id: "call_rehome", name: "execute", input: { code: "return await tools.codepuppy.list_mcp_resources({})" } } })
     expect(JSON.parse((listed.content as Array<{ text: string }>)[0]!.text)).toEqual({ resources: [], templates: [] })
@@ -1665,6 +1679,32 @@ it.live("scope · managed global MCP state follows the v3 projection over any co
     mcp.rerun()
     expect(mcp.servers.get("late")).toMatchObject({ disabled: true })
     expect(mcp.servers.get("remote-echo")).toMatchObject({ disabled: false })
+    expect(mcp.servers.get("unrelated")).toMatchObject({ disabled: false })
+  }),
+)
+
+// #1994 R1: a package the snapshot still lists but the reader isolates (here malformed) never leaves its server to the
+// unmanaged branch. Red before R1: M's server, enabled at rev 1, stayed enabled at rev 2 while N's state was still applied.
+it.live("scope · an isolated package's previously enabled MCP is stopped; a valid package's MCP keeps its state", () =>
+  Effect.gen(function* () {
+    env({})
+    const projection = join(scratch, "codepuppy-state", "env", "dev", "runtime-snapshot.json")
+    publishRuntimeMembership(dirname(projection), { v: 3, keys: [], scoped: [], mcp: [{ name: "m-mcp", enabled: true }, { name: "n-mcp", enabled: true }] })
+    const mcp = recordingMcp({
+      "m-mcp": { type: "remote", url: "https://example.test/m" },
+      "n-mcp": { type: "remote", url: "https://example.test/n" },
+      unrelated: { type: "local", command: ["user-mcp"], disabled: false },
+    })
+    yield* activate(CodePuppyExt, { mcp })
+    expect(mcp.servers.get("m-mcp")).toMatchObject({ disabled: false })
+    expect(mcp.servers.get("n-mcp")).toMatchObject({ disabled: false })
+    const snapshot = JSON.parse(readFileSync(projection, "utf8")) as { revision: number; packages: { name: string; manifestDigest: unknown }[] }
+    snapshot.revision++
+    snapshot.packages.find((pkg) => pkg.name === "m-mcp")!.manifestDigest = 7
+    writeFileAtomicSync(projection, JSON.stringify(snapshot))
+    mcp.rerun()
+    expect(mcp.servers.get("m-mcp")).toMatchObject({ disabled: true })
+    expect(mcp.servers.get("n-mcp")).toMatchObject({ disabled: false })
     expect(mcp.servers.get("unrelated")).toMatchObject({ disabled: false })
   }),
 )

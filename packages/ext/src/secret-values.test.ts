@@ -180,6 +180,41 @@ clusters:
   expect(plain).toEqual({ kind: "complete", values: [Buffer.from("fixture-plain-token")] })
 })
 
+// #1994 R1: the superset scan claims complete coverage, so it reads what YAML/TOML can say without a nested block. Red
+// before R1: an aliased short credential and every flow-collection value were missed.
+test("#1994 R1 the superset scan resolves aliases under the key that uses them and reads flow collections", () => {
+  const extract = (document: string) => {
+    const extraction = credentialExtraction(file("kube", "assignments"), Buffer.from(document))
+    expect(extraction.kind).toBe("fallback")
+    expect(extraction.kind === "fallback" && extraction.coverage).toBe("complete")
+    return strings(extraction.values)
+  }
+  // An anchored short scalar used under a credential key, and a short anchored scalar not used anywhere.
+  const aliased = extract("shared: &cred !!str s3cr3t\nunused: &spare !!str x7k2q\nusers:\n- name: fixture\n  user:\n    token: *cred\n")
+  expect(aliased).toEqual(expect.arrayContaining(["s3cr3t", "x7k2q"]))
+  // Flow mappings and sequences, nested and multi-line, each value under its own key; a credential key has no threshold.
+  const flow = extract(
+    [
+      "users: !!seq",
+      "- name: fixture",
+      "  user: {token: audit-long-secret-value, short_api_key: abc123, note: tiny}",
+      "  tokens: [s3cr3t-a, long-token-value]",
+      "  nested: {auth: {password: pw9x, mode: plain}, list: [{secret: q1w2}]}",
+      "  multi: {",
+      "    refresh_token: 'rt-7y',",
+      "    url: https://example.com:8443/path",
+      "  }",
+      "  aliased: {token: *inner}",
+      "  anchored: {value: &inner zz9}",
+    ].join("\n"),
+  )
+  expect(flow).toEqual(expect.arrayContaining(["audit-long-secret-value", "abc123", "s3cr3t-a", "long-token-value", "pw9x", "q1w2", "rt-7y", "zz9"]))
+  // The written collection is not a unit, and short public or structural words stay out.
+  for (const word of ["{token: audit-long-secret-value, short_api_key: abc123, note: tiny}", "tiny", "plain", "fixture", "token"]) expect(flow).not.toContain(word)
+  // A malformed flow collection keeps the line read as written.
+  expect(extract("broken: !!str x\nuser: {token: never-closed-secret-value\n")).toEqual(expect.arrayContaining(["{token: never-closed-secret-value"]))
+})
+
 test("#1994 a private key that is not UTF-8 is kept as its raw bytes", () => {
   const raw = Buffer.from([0x30, 0x82, 0x04, 0xa4, 0xff, 0xfe, 0x00, 0x01, 0x80])
   expect(credentialValues(file("private-key", "opaque"), raw)).toEqual([raw])

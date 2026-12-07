@@ -175,3 +175,61 @@ test("a file still being replaced while read decides nothing; the next read take
   expect(calls).toBe(7)
   expect(index()!.revision).toBe(2)
 })
+
+async function until(check: () => boolean, what: string) {
+  for (let n = 0; n < 200 && !check(); n++) await Bun.sleep(10)
+  if (!check()) throw new Error(`${what} was not delivered`)
+}
+
+// #1994 R1: a subscriber that held an accepted revision hears its withdrawal, once, and the next accepted revision. Red
+// before R1: delivery returned early with no index, so consumers kept the authority they had cached.
+test("#1994 R1 subscribers hear a withdrawal once, then the next accepted revision", async () => {
+  publish(1, [pkg("a", ["one"])])
+  const heard: (number | "withdrawn")[] = []
+  const stop = runtimeSnapshotCache().subscribe(root, (value) => heard.push(value?.revision ?? "withdrawn"), line => logs.push(line))
+  try {
+    expect(index()!.revision).toBe(1)
+    writeFileSync(join(root, "runtime-snapshot.json"), "{broken")
+    await until(() => heard.length === 1, "The withdrawal")
+    expect(heard).toEqual(["withdrawn"])
+    expect(index()).toBeUndefined()
+    // Still nothing accepted: no second notice.
+    writeFileSync(join(root, "runtime-snapshot.json"), "{still broken")
+    await Bun.sleep(100)
+    expect(heard).toEqual(["withdrawn"])
+    publish(2, [pkg("a", ["two"])])
+    await until(() => heard.length === 2, "The restored revision")
+    expect(heard).toEqual(["withdrawn", 2])
+    expect(index()!.revision).toBe(2)
+  } finally { stop() }
+})
+
+// #1994 R1: the same revision with other content is a publication violation, not an accepted snapshot. Red before R1: the
+// first version stayed accepted and its subscribers heard nothing.
+test("#1994 R1 the same revision with other content withdraws the snapshot; the accepted bytes or a newer revision restore it", async () => {
+  publish(3, [pkg("a", ["one"])])
+  const heard: (number | "withdrawn")[] = []
+  const stop = runtimeSnapshotCache().subscribe(root, (value) => heard.push(value?.revision ?? "withdrawn"), line => logs.push(line))
+  try {
+    expect(index()!.revision).toBe(3)
+    publish(3, [pkg("b", ["one"])])
+    await until(() => heard.length === 1, "The withdrawal")
+    expect(heard).toEqual(["withdrawn"])
+    expect(index()).toBeUndefined()
+    expect(logs.some(line => line.includes('"snapshot_invalid"'))).toBe(true)
+    // The accepted bytes again: accepted, and heard.
+    publish(3, [pkg("a", ["one"])])
+    await until(() => heard.length === 2, "The restored revision")
+    expect(heard).toEqual(["withdrawn", 3])
+    expect(index()!.packagesList.map(item => item.packageId)).toEqual(["a"])
+    // A strictly lower revision keeps the accepted one, and nobody is told anything.
+    publish(2, [])
+    await Bun.sleep(100)
+    expect(index()!.revision).toBe(3)
+    expect(index()!.packagesList.map(item => item.packageId)).toEqual(["a"])
+    expect(heard).toEqual(["withdrawn", 3])
+    publish(4, [pkg("c", ["one"])])
+    await until(() => heard.length === 3, "The newer revision")
+    expect(heard).toEqual(["withdrawn", 3, 4])
+  } finally { stop() }
+})

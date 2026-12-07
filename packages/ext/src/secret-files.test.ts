@@ -575,28 +575,57 @@ test("#1994 metadata is not collected, a binary key is kept as bytes, and browse
   files.dispose()
 })
 
-test("#1994 a file that fails is read and reported once per version; its next version is read again", async () => {
+test("#1994 a file that does not decode is read and reported once per version, uncovered until its next version", async () => {
   const { roots } = await setup()
   const reads: string[] = []
+  const diagnostics: Record<string, unknown>[] = []
   const restore = installFailingHost(new Map(), reads)
-  const files = createSecretFiles(roots, [], () => {})
+  const files = createSecretFiles(roots, [], (diagnostic) => void diagnostics.push(diagnostic))
   try {
     const good = randomUUID()
     await writeFile(path.join(roots.project, ".env"), await env(good))
     await mkdir(path.join(roots.project, "bad"))
     const bad = path.join(roots.project, "bad", ".env")
     await writeFile(bad, Buffer.from([0x41, 0x5f, 0x54, 0x4f, 0x4b, 0x45, 0x4e, 0x3d, 0xff, 0xfe, 0x0a]))
-    // The first sighting fails this one refresh (its call is hidden); every other file is still collected.
-    await expect(files.refresh()).rejects.toThrow()
+    // Every other file is still collected; this one's coverage stays unknown at every refresh of this version.
+    expect((await files.refresh()).uncovered).toBeDefined()
     expect(contains(files, good)).toBe(true)
-    await files.refresh()
-    await files.refresh()
+    expect((await files.refresh()).uncovered).toBeDefined()
+    expect((await files.refresh()).uncovered).toBeDefined()
     expect(reads.filter((file) => file === bad)).toHaveLength(1)
+    expect(diagnostics).toEqual([{ event: "secret-mask.failed", phase: "refresh", errorCode: "UTF8", sourceKind: "env", outcome: "file-uncovered" }])
     const fixed = randomUUID()
     await writeFile(bad, await env(fixed))
-    await files.refresh()
+    expect((await files.refresh()).uncovered).toBeUndefined()
     expect(contains(files, fixed)).toBe(true)
     expect(reads.filter((file) => file === bad)).toHaveLength(2)
+  } finally {
+    restore()
+    files.dispose()
+  }
+})
+
+// #1994 R1: a read that fails for I/O is not remembered for the file's version. Red before R1: the second refresh skipped
+// the file (same stat) and reported it covered, so its secret was never collected.
+test("#1994 R1 a read that fails for I/O is retried at the next refresh and reported once per version and error class", async () => {
+  const { roots } = await setup()
+  const reads: string[] = []
+  const diagnostics: Record<string, unknown>[] = []
+  const target = path.join(roots.project, ".env")
+  const secret = randomUUID()
+  await writeFile(target, await env(secret))
+  const failures = new Map<string, unknown>([[target, { _tag: "Environment.Failed", path: ".env", cause: { code: "EIO" } }]])
+  const restore = installFailingHost(failures, reads)
+  const files = createSecretFiles(roots, [], (diagnostic) => void diagnostics.push(diagnostic))
+  try {
+    expect((await files.refresh()).uncovered).toBeDefined()
+    expect((await files.refresh()).uncovered).toBeDefined()
+    expect(contains(files, secret)).toBe(false)
+    expect(reads.filter((file) => file === target)).toHaveLength(2)
+    expect(diagnostics).toEqual([{ event: "secret-mask.failed", phase: "refresh", errorCode: "IO_OTHER", sourceKind: "env", outcome: "file-uncovered" }])
+    failures.clear()
+    expect((await files.refresh()).uncovered).toBeUndefined()
+    expect(contains(files, secret)).toBe(true)
   } finally {
     restore()
     files.dispose()

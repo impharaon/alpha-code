@@ -15,6 +15,7 @@ import { definition } from "@opencode/core/tool/runtime"
 import { Skill } from "@opencode/core/skill"
 import { Command } from "@opencode/core/command"
 import { Agent } from "@opencode/core/agent"
+import { Flag } from "@opencode/core/flag"
 import { tempLocationLayer } from "../../../core/test/fixture/location"
 import { offlineModels } from "../../../core/test/fixture/models"
 import { testEffect } from "../../../core/test/lib/effect"
@@ -34,6 +35,9 @@ const digest = (value: unknown) => `sha256:${createHash("sha256").update(canonic
 
 const PROBE_MODELS = ["ledger", "claude-ledger", "gpt-ledger", "kimi-ledger", "trinity-ledger", "muse-ledger"]
 
+// #1994 R1: every feature flag on (`OPENCODE_FLAGS=all`), so a plugin's conditional surface — schedules, artifacts, todo —
+// is hashed as it reads when that flag is on, not as the empty surface a release build shows. Red before R1: those rows
+// held the empty-surface digest, and a change to their prompts or tool schemas went unclassified.
 const extract = (extra: readonly { id: string; effect: (host: never) => Effect.Effect<void, never, never> }[] = []) => Effect.gen(function* () {
   const location = yield* Location.Service
   const internal = yield* PluginInternal.list()
@@ -107,7 +111,7 @@ const extract = (extra: readonly { id: string; effect: (host: never) => Effect.E
     capabilities.push({ kind: "tool-namespace", id: ns, surfaceDigest: digest(surface), surface })
   }
   return capabilities
-})
+}).pipe(Effect.provideService(Flag.Overrides, "all"))
 
 const engine = AppNodeBuilder.build(PluginInternal.requirements, [Location.node.replace(tempLocationLayer), offlineModels])
 const report = (result: ReturnType<typeof classifyUpstreamCapabilities>) => result.ok ? [] : result.deltas.map((delta) => `${delta.reason} ${delta.capability.kind} ${delta.capability.id} ${delta.capability.surfaceDigest}`)

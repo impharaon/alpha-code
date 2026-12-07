@@ -1,4 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test"
+import { Effect } from "effect"
 import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, symlink, truncate, writeFile } from "node:fs/promises"
 import type { ShellCapture } from "@opencode/plugin/promise/shell"
 import { Shell } from "../../schema/src/shell"
@@ -21,12 +22,6 @@ afterEach(async () => {
   for (const directory of owned.splice(0)) await rm(directory, { recursive: true, force: true })
 })
 const call = { sessionID: "session", messageID: "message", id: "call" }
-let breaks = 0
-/**
- * #1994 (DESIGN-desktop-sole-authority-and-ux §4.4.2 point 5): a broken protected file hides only the call whose refresh
- * first meets that version. A test that needs another hidden call writes a new broken version first.
- */
-const breakAgain = (roots: ProtectedFiles.ProtectedRoots) => writeFile(path.join(roots.project, "credentials.json"), "{" + " ".repeat(++breaks))
 async function setup(values: string[] = [randomUUID()]) {
   const root = await mkdtemp(path.join(tmpdir(), "secret-mask-"))
   owned.push(root)
@@ -207,7 +202,6 @@ test("masking failure hides payload without stopping execution", async () => {
   expect(executed).toBe(1)
   expect(result.content).toEqual([{ type: "text", text: ProtectedFiles.MASKING_FAILED_TEXT }])
   expect(result.output).toBeUndefined()
-  await breakAgain(roots)
   const update = await mask.preview({ diff: value })
   expect(update).toEqual({ output: ProtectedFiles.MASKING_FAILED_TEXT })
 })
@@ -458,15 +452,11 @@ test("#1943 each hidden call and withheld capture leaves one zero-secret diagnos
   const broken = path.join(roots.project, "credentials.json")
   await writeFile(broken, (await Bun.file(new URL("./fixtures/secret-files/gcp.json", import.meta.url)).text()).slice(0, -3))
   await mask.begin({ call, kind: "tool" })
-  await breakAgain(roots)
   await mask.result({ facts: undefined, call, tool: "probe", result: { content: value, output: { body: value } } })
-  await breakAgain(roots)
   await mask.preview({ diff: value })
   const progressed = { ...call, id: "progressed" }
-  await breakAgain(roots)
   await mask.progress({ facts: undefined, call: progressed, update: { body: value } })
   const failing = { ...call, id: "failing" }
-  await breakAgain(roots)
   await mask.error({ call: failing, tool: "probe", error: new Tool.Error({ message: `failed ${value}` }) })
   await rm(broken)
   const cyclic: Record<string, unknown> = { body: value }
@@ -480,6 +470,8 @@ test("#1943 each hidden call and withheld capture leaves one zero-secret diagnos
   await mask.capture({ id: Shell.ID.make("sh_late"), file: path.join(root, "sh_late.out"), phase: "start", bytes: Buffer.from(""), withheld: false, disposition: "hold", publish: async () => {} })
   const event = "secret-mask.failed"
   expect(records).toEqual([
+    // #1994 R1: the broken version is parsed and reported once; every call that may print a file is hidden until it parses.
+    { event, phase: "refresh", errorCode: "PARSE", sourceKind: "credential-document", outcome: "file-uncovered" },
     { event, phase: "begin", errorCode: "PARSE", sourceKind: "credential-document", outcome: "call-hidden" },
     { event, phase: "result", errorCode: "PARSE", sourceKind: "credential-document", outcome: "call-hidden", tool: "probe" },
     { event, phase: "preview", errorCode: "PARSE", sourceKind: "credential-document", outcome: "call-hidden" },
@@ -528,7 +520,6 @@ test("#1960 a hidden call keeps the policy's snapshot and qualified inner calls 
   expect(failed.metadata).toEqual({ output: ProtectedFiles.MASKING_FAILED_TEXT, toolCalls: expected, [DISPLAY_KEY]: policyDisplay("execute") })
   // No progress was ever published for this call; the snapshot still comes from the policy, not from the tool.
   const direct = { ...call, id: "direct" }
-  await breakAgain(roots)
   await mask.begin({ call: direct, kind: "tool" })
   const result = await mask.result({ facts: undefined, call: direct, tool: "write", result: { content: value, metadata: { [DISPLAY_KEY]: forgedDisplay, path: value } } })
   expect(result.metadata).toEqual({ output: ProtectedFiles.MASKING_FAILED_TEXT, [DISPLAY_KEY]: policyDisplay("write") })
@@ -570,7 +561,6 @@ test("#1961 a masking fallback keeps the policy's static grounding note after th
   const result = await mask.result({ facts: undefined, call, tool: "shell", result: { content: [{ type: "text", text: value }, { type: "text", text: WRITE_APPROVED_RETRY_NOTE }] }, notes: [WRITE_APPROVED_RETRY_NOTE, `${WRITE_REFUSED_NOTE} ${value}`] })
   expect(result.content).toEqual([{ type: "text", text: ProtectedFiles.MASKING_FAILED_TEXT }, { type: "text", text: WRITE_APPROVED_RETRY_NOTE }])
   const failing = { ...call, id: "failing" }
-  await breakAgain(roots)
   await mask.begin({ call: failing, kind: "tool" })
   const error = await mask.error({ call: failing, tool: "write", error: new Tool.Error({ message: `Unable to write ${value}\n\n${WRITE_REFUSED_NOTE}` }), notes: [WRITE_REFUSED_NOTE, value] })
   expect(error.message).toBe(`${ProtectedFiles.MASKING_FAILED_TEXT}\n\n${WRITE_REFUSED_NOTE}`)
@@ -620,7 +610,6 @@ test.each(["result", "error"] as const)("#1961 a Code Mode %s that falls back ke
   await inner("codepuppy-word_write_docx", [NOTHING_PRODUCED_NOTE])
   await inner("write", [WRITE_REFUSED_NOTE, `${WRITE_REFUSED_NOTE} ${value}`])
   await inner("codepuppy-excel_excel_edit", [NOTHING_PRODUCED_NOTE])
-  await breakAgain(roots)
   const outer = terminal === "result"
     ? (await mask.result({ facts: undefined, call, tool: "execute", result: { content: `ran ${value}`, metadata: { toolCalls: [] } } })).content
     : (await mask.error({ call, tool: "execute", error: new Tool.Error({ message: `failed ${value}` }) })).message
@@ -628,7 +617,6 @@ test.each(["result", "error"] as const)("#1961 a Code Mode %s that falls back ke
   expect(outer).toEqual(terminal === "result" ? expected.map((text) => ({ type: "text", text })) : expected.join("\n\n"))
   expect(JSON.stringify(outer)).not.toContain(value)
   // Another Code Mode call's inner notes stay with it.
-  await breakAgain(roots)
   const separate = await mask.result({ facts: undefined, call: other, tool: "execute", result: { content: "ran" } })
   expect(separate.content).toEqual([{ type: "text", text: ProtectedFiles.MASKING_FAILED_TEXT }])
 })
@@ -647,7 +635,6 @@ test("#1961 an inner call refused before it ran hands its grounding note to the 
   await writeFile(path.join(roots.project, "credentials.json"), "{")
   const outer = await mask.result({ facts: undefined, call, tool: "execute", result: { content: `ran ${value}` } })
   expect(outer.content).toEqual([ProtectedFiles.MASKING_FAILED_TEXT, NOTHING_PRODUCED_NOTE].map((text) => ({ type: "text", text })))
-  await breakAgain(roots)
   const plain = await mask.result({ facts: undefined, call: direct, tool: "write", result: { content: value } })
   expect(plain.content).toEqual([{ type: "text", text: ProtectedFiles.MASKING_FAILED_TEXT }])
 })
@@ -739,7 +726,7 @@ test("#1994 a terminal event that arrives before execute.after keeps the call's 
   const { roots, values: [value] } = await setup()
   const displays = new Map<string, unknown>([[call.id, policyDisplay("write")], ["clean", policyDisplay("probe")]])
   const mask = createSecretMask(roots, [], () => {}, { displayOf: (target) => displays.get(target.id) })
-  await breakAgain(roots)
+  await writeFile(path.join(roots.project, "credentials.json"), "{")
   await mask.begin({ call, kind: "tool" })
   mask.release(call)
   const hidden = await mask.result({ facts: undefined, call, tool: "write", result: { content: value } })
@@ -834,3 +821,86 @@ test("#1994 while a credential store is held past the busy timeout, only that wi
   expect(records.filter((record) => record.outcome === "file-deferred")).toEqual([{ event: "secret-mask.failed", phase: "refresh", errorCode: "SQLITE_BUSY", sourceKind: "gcp-access-tokens", outcome: "file-deferred" }])
   mask.dispose()
 }, 20_000)
+
+// #1994 R1 (DESIGN-desktop-sole-authority-and-ux §4.4.1-3): the execution host seam. Reads pass through to disk, except a
+// path whose failure is set (the host's typed error, carrying its errno); every read is recorded.
+const HOST = Symbol.for("codepuppy.execution.host")
+function readingHost(failures: ReadonlyMap<string, unknown>, reads: string[]) {
+  ;(globalThis as Record<symbol, unknown>)[HOST] = {
+    files: () => ({
+      read: (file: string) => {
+        reads.push(file)
+        return failures.has(file)
+          ? Effect.fail(failures.get(file))
+          : Effect.promise(async () => ({ info: { type: "file", size: 0, mtimeMs: 0 }, bytes: new Uint8Array(await readFile(file)) }))
+      },
+    }),
+  }
+  return () => void delete (globalThis as Record<symbol, unknown>)[HOST]
+}
+const uncoveredRecords = (records: Record<string, unknown>[]) => records.filter((record) => record.outcome === "file-uncovered")
+
+// Red before R1: the read error was remembered for the file's version, so the next refresh skipped the file and the shell
+// output that printed it passed with the secret in it.
+test("#1994 R1 a file whose read fails for I/O hides shell output; the next refresh reads it again and masks it", async () => {
+  const { roots, values: [value] } = await setup()
+  const records: Record<string, unknown>[] = []
+  const displays = (id: string) => (id.startsWith("status") ? bundledDisplay("codepuppy_hub_status") : policyDisplay("shell"))
+  const mask = createSecretMask(roots, [], (diagnostic) => void records.push(diagnostic), { displayOf: (target) => displays(target.id) })
+  const env = path.join(roots.project, ".env")
+  const failures = new Map<string, unknown>([[env, { _tag: "Environment.Failed", path: ".env", cause: { code: "EIO" } }]])
+  const reads: string[] = []
+  const restore = readingHost(failures, reads)
+  const at = (id: string) => ({ ...call, id })
+  try {
+    await mask.begin({ call: at("first"), kind: "tool" })
+    expect((await mask.result({ facts: undefined, call: at("first"), tool: "shell", result: { content: `ran ${value}` } })).content).toEqual([{ type: "text", text: ProtectedFiles.MASKING_FAILED_TEXT }])
+    // A verified read tool keeps its output while the file is uncovered.
+    await mask.begin({ call: at("status"), kind: "tool" })
+    expect((await mask.result({ facts: undefined, call: at("status"), tool: "codepuppy_hub_status", result: { content: "2 installed" } })).content).toBe("2 installed")
+    failures.clear()
+    await mask.begin({ call: at("second"), kind: "tool" })
+    expect((await mask.result({ facts: undefined, call: at("second"), tool: "shell", result: { content: `ran ${value}` } })).content).toBe(`ran ${ProtectedFiles.REDACTED}`)
+    expect(reads.filter((file) => file === env).length).toBeGreaterThan(2)
+    // Read again at every refresh while it failed, reported once for its version and error class.
+    expect(uncoveredRecords(records)).toEqual([{ event: "secret-mask.failed", phase: "refresh", errorCode: "IO_OTHER", sourceKind: "env", outcome: "file-uncovered" }])
+  } finally {
+    restore()
+    mask.dispose()
+  }
+})
+
+// Red before R1: a broken document hid only the call whose refresh first met it; the next shell call printed it unmasked.
+test("#1994 R1 a document that does not parse stays uncovered at its version: read once, verified reads pass, shell output never", async () => {
+  const { roots } = await setup()
+  const records: Record<string, unknown>[] = []
+  const displays = (id: string) =>
+    id.startsWith("search") ? bundledDisplay("codepuppy_hub_search") : id.startsWith("status") ? bundledDisplay("codepuppy_hub_status") : policyDisplay("shell")
+  const mask = createSecretMask(roots, [], (diagnostic) => void records.push(diagnostic), { displayOf: (target) => displays(target.id) })
+  const broken = path.join(roots.project, "credentials.json")
+  const secret = `fixture-broken-${randomUUID()}`
+  await writeFile(broken, `{"client_secret": "${secret}"`)
+  const reads: string[] = []
+  const restore = readingHost(new Map(), reads)
+  const at = (id: string) => ({ ...call, id })
+  try {
+    for (const round of [1, 2, 3]) {
+      for (const [id, tool, content] of [[`search-${round}`, "codepuppy_hub_search", "Found 2 skills"], [`status-${round}`, "codepuppy_hub_status", "2 installed"]] as const) {
+        await mask.begin({ call: at(id), kind: "tool" })
+        expect((await mask.result({ facts: undefined, call: at(id), tool, result: { content } })).content, id).toBe(content)
+      }
+      await mask.begin({ call: at(`shell-${round}`), kind: "tool" })
+      const printed = await mask.result({ facts: undefined, call: at(`shell-${round}`), tool: "shell", result: { content: `cat credentials.json\n${secret}` } })
+      expect(printed.content).toEqual([{ type: "text", text: ProtectedFiles.MASKING_FAILED_TEXT }])
+    }
+    expect(reads.filter((file) => file === broken)).toHaveLength(1)
+    expect(uncoveredRecords(records)).toEqual([{ event: "secret-mask.failed", phase: "refresh", errorCode: "PARSE", sourceKind: "credential-document", outcome: "file-uncovered" }])
+    // A new version that parses is covered: its value is masked and shell output passes again.
+    await writeFile(broken, JSON.stringify({ client_secret: secret }))
+    await mask.begin({ call: at("fixed"), kind: "tool" })
+    expect((await mask.result({ facts: undefined, call: at("fixed"), tool: "shell", result: { content: `x ${secret}` } })).content).toBe(`x ${ProtectedFiles.REDACTED}`)
+  } finally {
+    restore()
+    mask.dispose()
+  }
+})

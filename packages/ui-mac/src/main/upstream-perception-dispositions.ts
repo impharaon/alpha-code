@@ -6,7 +6,8 @@
  *
  * Main owns this ledger; `@codepuppy/ext` reads the rehomed tool namespaces from it (`upstream-rehome.ts`, identity).
  * The digests are produced by `upstream-perception-dispositions.test.ts`, which activates every internal plugin of the
- * real engine (before the hosted Console exclusion) and hashes, after normalising the project and home paths:
+ * real engine (before the hosted Console exclusion) with every feature flag on — so a flag-gated surface (schedules,
+ * artifacts, todo) is pinned as it reads when enabled — and hashes, after normalising the project and home paths:
  *   · plugin         — the commands it adds (name, description, the prompt each one sends), the agents it adds, and
  *                      the system parts its own `context` hooks produce for one probe model per prompt family;
  *   · skill          — name, description and body (a runtime diagnostics section is per machine and left out);
@@ -106,7 +107,7 @@ export const UPSTREAM_PERCEPTION_DISPOSITIONS: readonly UpstreamPerceptionDispos
   plugin("opencode.tool.question", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", ENGINE),
   plugin("opencode.tool.read", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", ENGINE),
   plugin("opencode.tool.artifact", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", REHOMED),
-  plugin("opencode.tool.schedule", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", REHOMED),
+  plugin("opencode.tool.schedule", "sha256:95225fcc3a5a599e47a2a8b82fd236a05cbbaac3c422f8135c7b3932aebdedf4", REHOMED),
   plugin("opencode.tool.shell", "sha256:c0e636afce7bb9821022cfb70cc808864afa2197e93be394dd5c92cd27a51d69", ENGINE),
   plugin("opencode.tool.skill", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", ENGINE),
   plugin("opencode.tool.subagent", "sha256:c0e636afce7bb9821022cfb70cc808864afa2197e93be394dd5c92cd27a51d69", ENGINE),
@@ -136,8 +137,8 @@ export const UPSTREAM_PERCEPTION_DISPOSITIONS: readonly UpstreamPerceptionDispos
   skill("skill://opencode/SKILL.md", "sha256:9c93232873121d9354990566e64d081c667800f08749d965f59fcd6b97d5ef80", absorb("customize-codepuppy")),
   skill("skill://report/SKILL.md", "sha256:f51607728fd369d56f3b1d976d7327ddd95f0745a6902b57e052034030adbdeb", absorb("codepuppy-diagnostics")),
   skill("skill://browser/SKILL.md", "sha256:c233ef31307b98d9ddbd32fac723e16f358c53e7d1beff2c16e7f1af1565a0c5", retire("Ships with the upstream browser plugin, which Code Puppy does not load.")),
-  toolNamespace("<default>", "sha256:d24b319b9e8437e65654abd25dbd322c68bf1ecff3b3da4b0e484b766c43a960", ENGINE),
-  toolNamespace("opencode", "sha256:9e3436d2f3514264399d0d425a686d6889a6f033b2c456204746143e04eaaeb0", REHOMED),
+  toolNamespace("<default>", "sha256:71bb827fb4dc2539df07588ca543a98e6aa1cf7e1d87999f2fc7cf178827fe93", ENGINE),
+  toolNamespace("opencode", "sha256:0df682a5230cb90b2d2469aaa0a257a6877f38a818893a17d1c3f1b7263193ae", REHOMED),
   toolNamespace("browser.tabs", "sha256:c1fc15b83265b5443699854cb43672c68d22743eae74d327cfcc653ba6aa7daf", retire("Registered by the upstream browser plugin, which Code Puppy does not load.")),
   toolNamespace("browser", "sha256:38699b6eb9788d69256f9dd05dd024bac54fc8f3e1bd1ca80a1150fa85ae62df", retire("Registered by the upstream browser plugin, which Code Puppy does not load.")),
   toolNamespace("browser.files", "sha256:57b1088c81ec53376e5d567d53e0f652b2d59bef3b989e2c66e404e4789943d5", retire("Registered by the upstream browser plugin, which Code Puppy does not load.")),

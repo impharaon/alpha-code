@@ -213,7 +213,8 @@ describe("REQ-067 — 出厂默认禁内置化(deny 零明文)", () => {
     // customize-opencode 在、customize-codepuppy 不在;`#1698` R7:钩子的名单与 main 的菜单过滤是同一个常量,不经环境。
     expect(factoryDeniedSkills()).toEqual(["customize-opencode"])
     applyFactoryDeny(cfg)
-    expect(cfg.command["customize-opencode"].template).toBe("该技能(customize-opencode)已弃用。定制 Code Puppy 请改用 /customize-codepuppy。")
+    // #1994 退役了键入兜底占位 command:用户自己的同名 command 原样不动(与 ext/src/factory-deny.test.ts 同口径)。
+    expect(cfg.command["customize-opencode"].template).toBe("user's own")
   })
   test("materializeEdits:出厂项零物化 —— 空治理不产生任何 permission/command 叶子", () => {
     const edits = materializeEdits(structuredClone(DEFAULT_BUILTIN_POLICY), [])

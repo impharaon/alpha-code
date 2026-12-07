@@ -11,10 +11,11 @@
 //
 // 本文件由同名 `.test.ts` 宿主起独立 `bun test` 子进程跑。HOME / XDG 全在临时沙箱里,绝不碰 owner 的数据目录。
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { readFileSync } from "node:fs"
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import { assertEngineSandboxed, engineSandbox } from "../../test-component/engine-sandbox"
-import { allowProject, codepuppyEngine, scriptedModel, textOf, type Running } from "../../test-component/codepuppy-engine"
+import { codepuppyEngine, scriptedModel, textOf, type Running } from "../../test-component/codepuppy-engine"
+import { layoutPaths } from "./user-data-layout"
 
 // ── 网络桩(必须在起引擎之前)──────────────────────────────────────────────────────────────────
 const original = globalThis.fetch
@@ -55,16 +56,16 @@ afterAll(async () => {
 })
 
 async function engineWith(name: string, ext: boolean) {
-  const host = codepuppyEngine({
-    sandbox,
-    name,
-    modelBaseURL: model.baseURL,
-    ext,
-    // 不装 ext 时没有 Code Puppy 的默认选择,由用户配置选 exa(同一个上游 opencode.config.websearch)
-    projectFiles: ext ? {} : { "opencode.json": JSON.stringify({ websearch: { provider: "exa" } }) },
-  })
-  // `#1713`:不装 ext 那一臂由项目 opencode.json 选 exa —— 那是一个用户已允许的项目(未允许时 websearch 键暂缓)
-  if (!ext) allowProject(host.projectDirectory)
+  const userDataPath = path.join(sandbox.root, `${name}-userdata`)
+  // 不装 ext 时没有 Code Puppy 的默认选择,由用户自己的 codepuppy.jsonc 选 exa(同一个上游 opencode.config.websearch)。
+  // `#1994` BR-01:桌面宿主不读项目 opencode.json,选择只能写在 Code Puppy 的用户配置里;像启动前就有的用户文件一样先写好,
+  // 主进程 fork 前把它写进显式层,不覆盖已有文件。
+  if (!ext) {
+    const userConfig = layoutPaths(userDataPath).config
+    mkdirSync(path.dirname(userConfig), { recursive: true })
+    writeFileSync(userConfig, JSON.stringify({ websearch: { provider: "exa" } }))
+  }
+  const host = codepuppyEngine({ sandbox, name, modelBaseURL: model.baseURL, ext, userDataPath })
   const engine = await host.start()
   engines.push(engine)
   return { engine, directory: host.projectDirectory }

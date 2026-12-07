@@ -127,6 +127,7 @@ const REASON_KEYS = {
   "package-payload-integrity": "codepuppy.ext.packageReasonPayloadIntegrity",
   "package-payload-invalid": "codepuppy.ext.packageReasonPayloadInvalid",
   "package-prerequisite-invalid": "codepuppy.ext.packageReasonPrerequisiteInvalid",
+  "package-platform-unsupported": "codepuppy.ext.packageReasonPlatformUnsupported",
 } as const satisfies Record<CatalogPackageReasonCodeV1, string>
 
 const PREREQUISITE_KEYS = {

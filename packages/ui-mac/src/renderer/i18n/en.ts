@@ -968,6 +968,7 @@ export const dict = {
   "codepuppy.ext.packageReasonPayloadInvalid": "The package content is unsupported or did not pass validation.",
   "codepuppy.ext.packageReasonPrerequisiteInvalid":
     "The package prerequisite definition did not pass validation.",
+  "codepuppy.ext.packageReasonPlatformUnsupported": "This plugin isn't available for this computer's system",
   "codepuppy.ext.packageActions": "Action",
   "codepuppy.ext.packageActionInstall": "Install",
   "codepuppy.ext.packageActionUpdateCodePuppy": "Check for updates",

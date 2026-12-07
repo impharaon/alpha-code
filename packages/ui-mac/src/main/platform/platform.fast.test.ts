@@ -2,7 +2,7 @@
 // S35 gate 2 锚:darwin 分支的每个值 = 平台化收编前散落在消费方的既有 mac 行为,逐字锁定。
 
 import { describe, expect, test } from "bun:test"
-import { commandHeadBase, cspPlatformEligible, editorCliName, menuPlatform, posixModesEffective, safeStorageBackend, sqliteBinary, toolProbe } from "./index"
+import { commandHeadBase, cspPlatformEligible, editorCliName, hostTargetPlatform, menuPlatform, posixModesEffective, safeStorageBackend, sqliteBinary, toolProbe } from "./index"
 
 describe("toolProbe", () => {
   test("darwin:which + PATH 补 Homebrew/本地 bin(原 ext-ipc.PROBE_PATH 逐字等价)", () => {
@@ -75,5 +75,17 @@ describe("cspPlatformEligible / posixModesEffective / menuPlatform", () => {
     expect(safeStorageBackend("darwin")).toBe("keychain")
     expect(safeStorageBackend("win32")).toBe("dpapi")
     expect(safeStorageBackend("linux")).toBe("other")
+  })
+})
+
+describe("hostTargetPlatform", () => {
+  test("delegates (platform, arch) to the kernel targets; an x64 app on Windows on ARM takes win32-x64", () => {
+    expect(hostTargetPlatform({ platform: "darwin", arch: "arm64" })).toBe("darwin-arm64")
+    expect(hostTargetPlatform({ platform: "win32", arch: "x64" })).toBe("win32-x64")
+    expect(hostTargetPlatform({ platform: "win32", arch: "arm64" })).toBe("win32-arm64")
+    expect(hostTargetPlatform({ platform: "darwin", arch: "x64" })).toBeUndefined()
+    expect(hostTargetPlatform({ platform: "linux", arch: "x64" })).toBeUndefined()
+    expect(hostTargetPlatform({ platform: "win32" })).toBe(hostTargetPlatform({ platform: "win32", arch: process.arch }))
+    expect(hostTargetPlatform()).toBe(hostTargetPlatform({ platform: process.platform, arch: process.arch }))
   })
 })

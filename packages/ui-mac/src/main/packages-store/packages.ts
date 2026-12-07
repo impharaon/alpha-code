@@ -16,11 +16,15 @@ import { releaseConnectionBindings } from "../codepuppy-connection-store"
 import {
   canonicalJson,
   decodePluginPackageV2,
+  installedExecutables,
+  installedPackageTree,
   sha256Hex,
   type PluginPackageV2,
   type Sha256,
+  type TargetPlatform,
   type TreeNode,
 } from "@codepuppy/kernel"
+import { hostTargetPlatform } from "../platform"
 import { mkdirSync, readFileSync, realpathSync } from "node:fs"
 import { dirname, join } from "node:path"
 import type { ExtensionRuntimeSnapshotV1 } from "../../shared/extension-runtime-snapshot"
@@ -49,6 +53,8 @@ export type PackageInstall = {
   componentStates?: ReadonlyMap<string, boolean>
   /** Marks the row as seed-preinstalled; once set, later updates keep it. */
   preinstalled?: boolean
+  /** The host whose platform tree is installed; this host's when absent (§4.9 item 4). */
+  platform?: TargetPlatform
   scope: PackageScope
   readFile(path: string): Promise<Uint8Array>
   linkRoot?: string
@@ -98,6 +104,10 @@ export function installPackage(store: PackagesStore, userDataPath: string, input
   const manifest = decoded.value
   if (input.installMetadata !== undefined && !validPackageInstallMetadata(input.installMetadata))
     return Promise.reject(new PackagesStoreError("integrity", "Invalid package installation metadata"))
+  const platform = input.platform ?? hostTargetPlatform()
+  const installedTree = manifest.materialization === "copy" ? installedPackageTree(manifest, platform) : undefined
+  if (manifest.materialization === "copy" && !installedTree)
+    return Promise.reject(new PackagesStoreError("integrity", "Package has no build for this computer"))
   const scope = packageScope(input.scope)
   const old = store.read((db) => installedRow(db, manifest.id, scope))
   return store.mutate(
@@ -110,7 +120,7 @@ export function installPackage(store: PackagesStore, userDataPath: string, input
               tx,
               userDataPath,
               kind: "packages",
-              tree: manifest.tree,
+              tree: installedTree!,
               readFile: input.readFile,
             })
           : undefined
@@ -280,12 +290,19 @@ export function installPackage(store: PackagesStore, userDataPath: string, input
         const resources = prepared.hostCode?.policyResources.get(entry.id)
         if (entry.kind === "opencode-plugin" && nativeAdmitted && !resources)
           throw new PackagesStoreError("integrity", `Missing policy resources for ${entry.id}`)
+        // A native connector's digest covers the binaries its command runs, so a binary-only update changes it.
+        const binaries = new Set(
+          manifest.materialization === "copy" && entry.kind === "mcp" && entry.transport === "stdio"
+            ? entry.command.flatMap((item) => item.flatMap((part) => typeof part !== "string" && "executable" in part ? [installedExecutables(manifest, platform)[part.executable]] : []))
+            : [],
+        )
         const nodes =
           manifest.materialization === "copy"
-            ? manifest.tree.filter(
+            ? installedTree!.filter(
                 (node) =>
                   node.path === entry.sourcePath ||
-                  (entry.kind === "skill" && node.path.startsWith(entry.directory + "/")),
+                  (entry.kind === "skill" && node.path.startsWith(entry.directory + "/")) ||
+                  binaries.has(node.path),
               )
             : manifest.link.topLevel
         const digest = `sha256:${sha256Hex(new TextEncoder().encode(canonicalJson({ entry, nodes })))}`
@@ -347,7 +364,7 @@ export function isPackageReadyToEnable(
   )
 }
 
-export type PackageUpgrade = Pick<PackageInstall, "manifest" | "scope" | "readFile" | "secrets" | "grants" | "preinstalled" | "installMetadata"> & {
+export type PackageUpgrade = Pick<PackageInstall, "manifest" | "scope" | "readFile" | "secrets" | "grants" | "preinstalled" | "installMetadata" | "platform"> & {
   /** Commit only over an installed version this one is strictly newer than; otherwise a clean no-op (`skipped: "not-newer"`). */
   requireNewerVersion?: boolean
 }
@@ -437,6 +454,7 @@ export function setPackageState(
   packageId: string,
   scopeInput: PackageScope,
   enabled: boolean,
+  platform: TargetPlatform | undefined = hostTargetPlatform(),
 ) {
   const scope = packageScope(scopeInput)
   return store.mutate(
@@ -449,7 +467,7 @@ export function setPackageState(
       if (enabled && decoded.value.materialization === "copy")
         verifyPackageTree(
           join(layoutPaths(userDataPath).packages, String(row.content_digest).slice(7)),
-          decoded.value.tree,
+          installedTreeOrFail(decoded.value, platform),
         )
       return decoded.value
     },
@@ -478,6 +496,7 @@ export function setComponentState(
   scopeInput: PackageScope,
   entryId: string,
   enabled: boolean,
+  platform: TargetPlatform | undefined = hostTargetPlatform(),
 ) {
   const scope = packageScope(scopeInput)
   return store.mutate(
@@ -491,7 +510,7 @@ export function setComponentState(
       if (enabled && decoded.value.materialization === "copy")
         verifyPackageTree(
           join(layoutPaths(userDataPath).packages, String(row.content_digest).slice(7)),
-          decoded.value.tree,
+          installedTreeOrFail(decoded.value, platform),
         )
     },
     (db) => {
@@ -507,6 +526,13 @@ export function setComponentState(
       return { value: undefined, afterCommit: packageAfterCommit(scope) }
     },
   )
+}
+
+/** The tree a copied package installs on `platform`; a package with no build for it is damaged here, never repaired. */
+function installedTreeOrFail(manifest: Extract<PluginPackageV2, { materialization: "copy" }>, platform: TargetPlatform | undefined) {
+  const tree = installedPackageTree(manifest, platform)
+  if (!tree) throw new PackagesStoreError("integrity", "Package has no build for this computer")
+  return tree
 }
 
 function installedRow(db: Reader | Writer, packageId: string, scope: ReturnType<typeof packageScope>) {

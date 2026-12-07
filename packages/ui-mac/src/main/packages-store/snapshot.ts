@@ -1,6 +1,7 @@
 import { officialConnectorAvailable } from "../official-connector-resources"
 import { preparePluginData } from "../plugin-package-data"
-import { canonicalJson, decodePluginPackageV2, sha256Hex, type Sha256 } from "@codepuppy/kernel"
+import { canonicalJson, decodePluginPackageV2, installedExecutables, sha256Hex, type Sha256, type TargetPlatform } from "@codepuppy/kernel"
+import { hostTargetPlatform } from "../platform"
 import { join } from "node:path"
 import { readFileSync, readdirSync, existsSync, rmSync, chmodSync } from "node:fs"
 import type { ExtensionRuntimeSnapshotV1, OpenCodePluginBinding } from "../../shared/extension-runtime-snapshot"
@@ -11,7 +12,7 @@ import { packageKey } from "./names"
 import { EXTENSIONS_CONSENT_VERSION } from "../codepuppy-ext-trust"
 import { readInstallMetadata } from "../../shared/package-install-metadata"
 
-export function extensionRuntimeSnapshot(db: Reader, userDataPath: string, pluginData: string): ExtensionRuntimeSnapshotV1 {
+export function extensionRuntimeSnapshot(db: Reader, userDataPath: string, pluginData: string, platform: TargetPlatform | undefined = hostTargetPlatform()): ExtensionRuntimeSnapshotV1 {
   const paths = layoutPaths(userDataPath)
   const packages: ExtensionRuntimeSnapshotV1["packages"] = db.prepare("SELECT * FROM packages ORDER BY pkg").all().flatMap((row) => {
     const decoded = decodePluginPackageV2(JSON.parse(String(row.manifest_json)))
@@ -47,6 +48,8 @@ export function extensionRuntimeSnapshot(db: Reader, userDataPath: string, plugi
     return [{ packageId: manifest.id, provider: manifest.provider, name: manifest.name,
       scope: row.scope === "global" ? "global" as const : { scopeKey: String(row.scope_key), projectPath: String(row.project_path) },
       manifestDigest: String(row.manifest_digest) as Sha256, packageRoot, pluginData, hostCode: admitted.some(entry => entry.kind === "opencode-plugin"),
+      // §4.9 item 5: the sidecar renders native commands without the manifest; a host with no build gets none, so each connector fails by name.
+      ...(manifest.materialization === "copy" && manifest.platformTrees !== undefined ? { executables: { ...installedExecutables(manifest, platform) } } : {}),
       entries, secrets: manifest.secrets, ...(manifest.options ? { optionDefs: manifest.options } : {}), ...(manifest.defaults ? { defaults: manifest.defaults } : {}), ...(metadata.mcpVersions ? { mcpVersions: metadata.mcpVersions } : {}), options, secretRefs, grants,
     }]
   })

@@ -3,8 +3,9 @@
 // maintainer sync script, the offline integrity check and main all use the same decoders.
 import { existsSync, readFileSync, readdirSync } from "node:fs"
 import { join } from "node:path"
-import { KERNEL_REVISION, canonicalJsonBytes, decodePluginPackageV2, pluginTreeDigest, sha256Hex, type PluginPackageV2 } from "@codepuppy/kernel"
+import { KERNEL_REVISION, canonicalJsonBytes, decodePluginPackageV2, installedPackageTree, pluginTreeDigest, sha256Hex, type PluginPackageV2, type TargetPlatform } from "@codepuppy/kernel"
 import { readPluginPackageArchive } from "../shared/ooxml"
+import { hostTargetPlatform } from "./platform"
 
 export const PREINSTALL_SEED_SCHEMA = "codepuppy.preinstall-seed.v1"
 export const FIRST_PARTY_LOCK_SCHEMA = "codepuppy.first-party-plugins-lock.v1"
@@ -243,18 +244,22 @@ export function readPreinstallSeed(resourcesRoot: string) {
  * Unpacks one ZIP against its manifest tree: every file present with its declared size and digest, nothing extra.
  * Producer ZIPs omit directories; those are derived from file paths.
  */
-export async function packageFilesFromArchive(manifest: PluginPackageV2, bytes: Uint8Array | undefined) {
+export async function packageFilesFromArchive(manifest: PluginPackageV2, bytes: Uint8Array | undefined, platform: TargetPlatform | undefined = hostTargetPlatform()) {
   if (manifest.materialization !== "copy") throw Error("Only copied package trees come from a ZIP")
+  // A platform package's ZIP holds the tree installed on that platform: the common tree plus its overlay.
+  const tree = installedPackageTree(manifest, platform)
+  if (!tree) throw Error("package-platform-unsupported")
+  const treeDigest = manifest.platformTrees === undefined ? manifest.treeDigest : pluginTreeDigest(tree)
   const files = new Map<string, Uint8Array>()
   const directories = new Set<string>()
   if (bytes) {
-    const extracted = await readPluginPackageArchive(bytes, manifest.tree)
+    const extracted = await readPluginPackageArchive(bytes, tree)
     for (const [path, content] of extracted.files) files.set(path, content)
     for (const path of extracted.directories) directories.add(path)
   }
-  const extractedTree = manifest.tree.filter(node => node.kind === "directory" ? directories.has(node.path) || [...files.keys()].some(path => path.startsWith(node.path + "/")) : files.has(node.path))
-  if (extractedTree.length !== manifest.tree.length || pluginTreeDigest(extractedTree) !== manifest.treeDigest) throw Error("ZIP file set differs from the manifest tree")
-  for (const node of manifest.tree)
+  const extractedTree = tree.filter(node => node.kind === "directory" ? directories.has(node.path) || [...files.keys()].some(path => path.startsWith(node.path + "/")) : files.has(node.path))
+  if (extractedTree.length !== tree.length || pluginTreeDigest(extractedTree) !== treeDigest) throw Error("ZIP file set differs from the manifest tree")
+  for (const node of tree)
     if (node.kind === "file" && (files.get(node.path)?.length !== node.bytes || "sha256:" + sha256Hex(files.get(node.path)!) !== node.digest))
       throw Error("ZIP entry digest differs from the manifest tree")
   return files

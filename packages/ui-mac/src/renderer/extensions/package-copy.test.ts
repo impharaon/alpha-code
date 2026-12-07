@@ -1,6 +1,6 @@
 // `#1889`: the renderer shows a package's own copy for the interface language (presentation `locales`), else its top-level text.
 import { expect, test } from "bun:test"
-import { catalogFixture } from "../../../test-fixtures/catalog-v2/fixture"
+import { catalogFixture, nativePackageFixture } from "../../../test-fixtures/catalog-v2/fixture"
 import { catalogEntryViews } from "./catalog-entry-views"
 import { catalogDescription } from "./ext-presentation"
 import { packageCopy } from "./package-copy"
@@ -31,4 +31,10 @@ test("a catalog entry describes itself in the interface language from its own ma
   expect(packageCopy(entry!, "zh").description).toBe("中文说明")
   // catalogDescription reads the same choice for the current interface language.
   expect(["English description", "中文说明", manifest.description]).toContain(catalogDescription(entry!))
+})
+
+// §4.9 item 2: a native command item shows as its executable, never as the {workspace} slot the project policy reads.
+test("a native connector's catalog entry names its executable in the command", async () => {
+  const [entry] = catalogEntryViews([(await nativePackageFixture()).manifest])
+  expect(entry!.installSpec).toMatchObject({ kind: "mcp", mcpType: "local", command: ["${executable:dbtool}", "--transport", "stdio"] })
 })

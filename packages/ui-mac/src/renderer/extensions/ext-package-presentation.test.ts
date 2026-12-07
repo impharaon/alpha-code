@@ -82,6 +82,7 @@ const blockedReasons = [
   "package-payload-integrity",
   "package-payload-invalid",
   "package-prerequisite-invalid",
+  "package-platform-unsupported",
 ] as const
 
 const legalViews: CatalogPackageViewV1[] = [
@@ -138,7 +139,7 @@ const legalViews: CatalogPackageViewV1[] = [
 
 describe("package safe-view presentation", () => {
   test("exhausts every legal verdict/action/reason/prerequisite combination", () => {
-    expect(legalViews).toHaveLength(8)
+    expect(legalViews).toHaveLength(9)
     expect([...new Set(legalViews.map((view) => view.verdict))].sort()).toEqual(
       ["blocked", "compatible", "update-required"] satisfies CatalogPackageVerdictV1[],
     )
@@ -181,6 +182,7 @@ describe("package safe-view presentation", () => {
           "package-payload-integrity": "codepuppy.ext.packageReasonPayloadIntegrity",
           "package-payload-invalid": "codepuppy.ext.packageReasonPayloadInvalid",
           "package-prerequisite-invalid": "codepuppy.ext.packageReasonPrerequisiteInvalid",
+          "package-platform-unsupported": "codepuppy.ext.packageReasonPlatformUnsupported",
         }[reason],
         prerequisiteKey: "codepuppy.ext.packagePrerequisiteReady" as const,
       })),

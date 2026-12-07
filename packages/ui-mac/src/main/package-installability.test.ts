@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { decodePluginCatalogV2, KERNEL_REVISION } from "@codepuppy/kernel"
 import producer from "../../test-fixtures/catalog-v2/producer.json"
 import bundleProducer from "../../test-fixtures/catalog-v2/bundle.json"
-import { catalogFixture } from "../../test-fixtures/catalog-v2/fixture"
+import { catalogFixture, nativePackageFixture } from "../../test-fixtures/catalog-v2/fixture"
 import { evaluateCatalogPackagesForHost, evaluatePackageForHost, resolveVerifiedPackageV1 } from "./package-installability"
 
 test("V2 supported packages retain presentation, ownership and official recipes", async () => {
@@ -55,4 +55,18 @@ test("activation identity binds the canonical V2 manifest and each entry", () =>
   if (found.status !== "found") throw Error("fixture")
   expect(found.identity.components.map(entry => entry.id)).toEqual(manifest.entries.map(entry => entry.id))
   expect(resolveVerifiedPackageV1(catalog, manifest.id, "old")).toEqual({ status: "missing", anyVersionPresent: true })
+})
+
+// D-18: a platform package is installable only where it has a build; elsewhere it is blocked (the browse list hides it).
+test("a platform package is blocked on a host without its build; other packages ignore the host", async () => {
+  const { manifest, catalog } = await nativePackageFixture()
+  expect(await evaluatePackageForHost(manifest, { platform: "darwin-arm64" })).toMatchObject({ verdict: "compatible", action: { kind: "install", enabled: true, reasonCode: "package-compatible" } })
+  for (const platform of ["win32-arm64", undefined] as const) {
+    const view = await evaluatePackageForHost(manifest, { platform })
+    expect(view).toMatchObject({ verdict: "blocked", action: { kind: "none", enabled: false, reasonCode: "package-platform-unsupported" } })
+    expect(view.components.map(component => component.componentId)).toEqual(["dbtool"])
+  }
+  expect((await evaluateCatalogPackagesForHost(catalog, { platform: "win32-arm64" })).views).toMatchObject([{ catalogId: manifest.id, verdict: "blocked" }])
+  const plain = catalogFixture().usable[0]!.manifest
+  expect(await evaluatePackageForHost(plain, { platform: undefined })).toMatchObject({ verdict: "compatible" })
 })

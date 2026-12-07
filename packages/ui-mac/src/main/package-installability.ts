@@ -1,10 +1,18 @@
-import { canonicalJsonBytes, decodePluginPackageV2, sha256Hex, type PluginPackageV2 } from "@codepuppy/kernel"
+import { canonicalJsonBytes, decodePluginPackageV2, sha256Hex, type PluginPackageV2, type TargetPlatform } from "@codepuppy/kernel"
 import type { DecodedCatalog } from "./catalog-channels"
+import { hostTargetPlatform } from "./platform"
 import type { CatalogPackageActionV1, CatalogPackageReasonCodeV1, CatalogPackageViewV1 } from "../shared/catalog-package-view"
 
 export const PACKAGE_FETCH_TIMEOUT_MS = 8000
 export type PackageInstallabilityDeps = {
   accepted?: (manifest: PluginPackageV2) => void
+  /** The host's native-code target; absent means this host's, an explicit undefined means a host with no native build. */
+  platform?: TargetPlatform | undefined
+}
+
+/** The one place a package decision reads the host target; callers inject it to evaluate another host. */
+export function packageHostPlatform(deps?: PackageInstallabilityDeps): TargetPlatform | undefined {
+  return deps && "platform" in deps ? deps.platform : hostTargetPlatform()
 }
 export type PackageEvaluator = (manifest: PluginPackageV2, deps?: PackageInstallabilityDeps) => Promise<CatalogPackageViewV1>
 
@@ -51,8 +59,11 @@ export async function evaluatePackageForHost(manifest: PluginPackageV2, deps: Pa
   const secrets = manifest.secrets.map(need => ({ prerequisiteId: need.id, label: need.label, required: true }))
   const cloudEntries = manifest.entries.flatMap(entry => entry.kind === "cloud" ? [{ id: entry.id, behavior: entry.behavior }] : [])
   const cloud = cloudEntries[0]?.behavior
+  const platform = packageHostPlatform(deps)
+  const unsupported = manifest.materialization === "copy" && manifest.platformTrees !== undefined && (!platform || !manifest.platformTrees[platform])
   return {
-    catalogId: manifest.id, verdict: "compatible", action: packageActionForReason(secrets.length ? "package-prerequisite-required" : "package-compatible"),
+    catalogId: manifest.id, verdict: unsupported ? "blocked" : "compatible",
+    action: packageActionForReason(unsupported ? "package-platform-unsupported" : secrets.length ? "package-prerequisite-required" : "package-compatible"),
     components: manifest.entries.map((entry, index) => ({ componentId: entry.id, kind: entry.kind, role: index === 0 ? "root" : "leaf", required: true, included: true, skipReasonCode: null })),
     prerequisites: { status: secrets.length ? "required-action" : "ready", items: secrets },
     presentation: { ...manifest.presentation, displayName: manifest.presentation?.displayName ?? manifest.name, description: manifest.description ?? "", version: manifest.version ?? "" },

@@ -4,7 +4,10 @@ import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
 import { projectScopeIdentity } from "./packages-store/queries"
 import { packageStoreFixture, seedInstalledPackage } from "../../test-component/package-store-fixture"
-import { setPackageState } from "./packages-store/packages"
+import { exactComponentNames, installPackage, setPackageState } from "./packages-store/packages"
+import { nativePackageFixture } from "../../test-fixtures/catalog-v2/fixture"
+import { hostTargetPlatform } from "./platform"
+import { installedExecutables, installedPackageTree, pluginTreeDigest, type CopiedPluginPackage } from "@codepuppy/kernel"
 import { createManagedMcpConvergence, packageAppliesAt } from "./package-mcp-activation"
 
 const scratch: string[] = []
@@ -112,5 +115,40 @@ test("a round applies the definition it read with its acknowledgement; one writt
     if (previous === undefined) delete process.env.CODEPUPPY_GLOBAL_DIR
     else process.env.CODEPUPPY_GLOBAL_DIR = previous
     await rig.stop()
+  }
+})
+
+// §4.9 item 6 (D-19): main's activation round binds a native connector through bindPluginMcp with the snapshot's executable
+// table, so the engine receives the binary's absolute path and no Node parent. The ledger writes the snapshot for this host.
+test.skipIf(hostTargetPlatform() === undefined)("main's activation sends a native connector's binary path to the engine", async () => {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "converge-native-")))
+  scratch.push(base)
+  const fixture = packageStoreFixture(base)
+  const platform = hostTargetPlatform()!
+  const native = await nativePackageFixture()
+  const builds = native.manifest.materialization === "copy" ? native.manifest.platformTrees! : {}
+  // Give this host a build whatever it is, so the snapshot the ledger writes for it carries the table.
+  const overlay = builds["darwin-arm64"]!
+  const manifest = { ...native.manifest, platformTrees: { ...builds, [platform]: platform.startsWith("win32-") ? builds["win32-x64"]! : overlay } } as typeof native.manifest
+  const readFile = async (path: string) => path === "README.md" ? native.readme : Object.values(native.binaries).find(binary => binary.path === path)!.content
+  const definitions: unknown[] = []
+  const engine = Bun.serve({ port: 0, hostname: "127.0.0.1", async fetch(request) {
+    const path = new URL(request.url).pathname
+    if (request.method === "PUT") { definitions.push(await request.json()); return new Response(null, { status: 204 }) }
+    if (path === "/api/debug/location") return Response.json([])
+    if (path === "/api/mcp") return Response.json({ location: { directory: base }, data: [] })
+    return new Response(null, { status: 500 })
+  } })
+  try {
+    await installPackage(fixture.store, base, { manifest, scope: "global", readFile, platform, componentNames: exactComponentNames(manifest), desiredState: "enabled" })
+    const converge = createManagedMcpConvergence({ root: () => fixture.paths.engine, directory: () => base, userDataPath: () => base, awaitServer: async () => ({ url: engine.url.href, username: null, password: null }), credentialsPublished: async () => {} })
+    const results = await converge(["dbtool"])
+    const installed = installedPackageTree(manifest as CopiedPluginPackage, platform)!
+    const binary = join(fixture.paths.packages, pluginTreeDigest(installed).slice(7), ...installedExecutables(manifest as CopiedPluginPackage, platform).dbtool!.split("/"))
+    expect(JSON.stringify(results)).not.toContain("dependency-missing")
+    expect(definitions).toEqual([{ config: { type: "local", command: [binary, "--transport", "stdio"], environment: {}, disabled: false } }])
+  } finally {
+    await engine.stop(true)
+    await fixture.close()
   }
 })

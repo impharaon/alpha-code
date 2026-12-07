@@ -111,15 +111,17 @@ const DEFAULT_WEBSEARCH_PROVIDER = "exa"
  */
 const RELOAD_POKE_EVENTS = ["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"] as const
 
-/** §4.1.1 source ②: this Location's `.codepuppy/skills`, as written and as its canonical realpath (aliases such as /var → /private/var). */
-function projectSkillRoots(directory: string): string[] {
-  const root = resolve(directory, PROJECT_HIDDEN_DIR, "skills")
+/** A skill root as written and as its canonical realpath (aliases such as /var → /private/var). */
+function canonicalRoots(path: string): string[] {
+  const root = resolve(path)
   try {
     return [...new Set([root, realpathSync(root)])]
   } catch {
     return [root]
   }
 }
+/** §4.1.1 source ②: this Location's `.codepuppy/skills`. */
+const projectSkillRoots = (directory: string) => canonicalRoots(resolve(directory, PROJECT_HIDDEN_DIR, "skills"))
 function withinAny(path: string, roots: readonly string[]): boolean {
   if (path.startsWith("skill://")) return false
   const candidates = [resolve(path)]
@@ -715,10 +717,11 @@ export const CodePuppyExt: Plugin.Plugin = {
           // serves it through its bound remote (core skill.ts `Remote`), and a local entry of the same ID would shadow it —
           // so a local skill that calls itself `skill://mcp-*` is no exception. Anything else the engine registered —
           // upstream built-in `skill://*`, inherited `.claude` / `.agents` skills, package files the engine found on its
-          // own — is removed; nothing is reported back as a native source.
+          // own — is removed; nothing is reported back as a native source. Code Puppy's own factory skills (the explicit
+          // layer's `skills.factoryDirs`, shipped with the app) are not a native source and stay.
           const index = runtimeSnapshotCache().get(bootstrap.paths.globalRoot)
-          const projectSkills = projectSkillRoots(directory)
-          for (const skill of editor.list()) if (!withinAny(skill.path, projectSkills)) editor.remove(skill.id)
+          const localRoots = [...projectSkillRoots(directory), ...bootstrap.skills.factoryDirs.filter(Boolean).flatMap(canonicalRoots)]
+          for (const skill of editor.list()) if (!withinAny(skill.path, localRoots)) editor.remove(skill.id)
           for (const skill of allInstalledPluginSkills(bootstrap.paths.globalRoot, index)) {
             if (!skillAllowed(skill, index)) continue
             // Native directory ids may also occupy the managed key; keep their registrations intact.

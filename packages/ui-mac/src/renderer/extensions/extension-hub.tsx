@@ -79,7 +79,10 @@ import { catalogPackageSections, findManagedPackage, packageLabel, packageOwnerK
 import { sidebarCollapsed } from "../sidebar/sidebar-state"
 import { parseFailureCode } from "@opencode/schema/codepuppy-net-failure"
 import { extensionError, mcpFailureReason, catalogDescription, iconFor, iconForRow, MoreMenu, PackageLogo, typeLabel, Svg, HubIc, KitIc, lineIconFor, RowStatus, type MoreMenuItem } from "./ext-presentation"
-import { EXTENSION_STATE_COPY, packageCopy } from "./package-copy"
+import { EXTENSION_STATE_COPY, EXTERNAL_IMPORT_COPY, packageCopy } from "./package-copy"
+import { ExternalImportSheet } from "./external-import-sheet"
+import { projectionFor } from "./extension-status-client"
+import { stageNextAction } from "./package-stage"
 import type { ExtensionStatusProjectionV1 } from "../../shared/extension-status-projection"
 import { inventoryInstallRow, healthPresentation } from "./ext-inventory-present"
 import { ExtensionDetail, InstalledPackageDetail, type DetailTarget } from "./extension-detail"
@@ -91,7 +94,7 @@ import { findSessionGrant, sessionGrantKeyOf, sessionRefusalRoute, sessionToggle
 import { curationActivationFacts, type Curation, type CurationStatus } from "../../shared/catalog-curation"
 import type { CatalogPackageViewV1 } from "../../shared/catalog-package-view"
 import { packageSupportTierKey, packageComponentEntries, pluginInstallFailureKey, installedPackagePresentation, packageRetainedReasonKey, pluginSourceLabelKey } from "./ext-package-presentation"
-import { extIpc } from "./ext-ipc"
+import { extIpc, extensionsIpc } from "./ext-ipc"
 import { cloudAccessOfAuth } from "../../shared/cloud-native-bridge"
 import "./extension-hub.css"
 
@@ -533,6 +536,9 @@ export function ExtensionHub(props: {
   const [importDialog, setImportDialog] = createSignal<"git" | null>(null)
   // REQ-033:自定义连接器(catalog 外任意 MCP)+ agent 导入(两段式:预览映射 → 确认)
   const [customMcpOpen, setCustomMcpOpen] = createSignal(false)
+  // #1994 §4.3.4:外部导入只在用户点「添加 ▾ → 从本机其他工具导入」时出现,启动不弹。
+  const [externalImportOpen, setExternalImportOpen] = createSignal(false)
+  const [stagePrompt, setStagePrompt] = createSignal<{ packageId: string; action: "prompt_api_key" | "prompt_oauth" }>()
   const [cmType, setCmType] = createSignal<"local" | "remote">("local")
   const [cmName, setCmName] = createSignal("")
   const [cmCommand, setCmCommand] = createSignal("")
@@ -745,6 +751,7 @@ export function ExtensionHub(props: {
       const target = takePackageManagementRequest()
       if (!target) return
       setManagedTarget(target)
+      if (target.stage) setStagePrompt({ packageId: target.packageId, action: target.stage })
       setFocusManaged(true)
     }),
   )
@@ -779,7 +786,11 @@ export function ExtensionHub(props: {
       if (!result.ok) setErrFor(view.catalogId, "message" in result && typeof result.message === "string" ? result.message : extensionError(result.reason, "codepuppy.ext.error.installPackage"))
       if (result.ok) {
         await refetchPackages()
-        if (detail()?.kind === "package") { setDetail(null); setManagedPackageId(view.catalogId) }
+        // #1994 §4.3.3:装完缺密钥 / 缺授权 ⇒ 立即打开对应的对话框(在它的管理页上);下一步只读 main 的投影。
+        const installed = await extensionsIpc()?.status({ id: view.catalogId }).catch(() => undefined)
+        const next = stageNextAction(installed?.find((item) => item.packageId === view.catalogId))
+        if (next !== "none") setStagePrompt({ packageId: view.catalogId, action: next })
+        if (detail()?.kind === "package" || next !== "none") { setDetail(null); setManagedPackageId(view.catalogId) }
         flash(t("codepuppy.ext.packageAddedName", { name: packageCopy(view.presentation).displayName }), "success")
       }
       const latest = await extIpc.packageDetail(view.catalogId)
@@ -1885,7 +1896,7 @@ export function ExtensionHub(props: {
     }
     return (
       <Show when={runtimePlugins.rows().find(item => item.packageId === pack().packageId && item.scopeKey === (pack().effect?.projectPathHash ?? ""))} fallback={<DeclarativePackageRow />}>
-        {item => <RuntimePluginRow item={item()} changed={refreshRuntimePlugins} manage={() => managePackage(pack())} />}
+        {item => <RuntimePluginRow item={item()} status={projection()} changed={refreshRuntimePlugins} manage={() => managePackage(pack())} />}
       </Show>
     )
     function DeclarativePackageRow() { return (
@@ -2417,6 +2428,7 @@ export function ExtensionHub(props: {
       },
     },
     { key: "agent", label: t("codepuppy.ext.importAgent"), disabled: agentBusy(), onSelect: () => void runPickAgentFile() },
+    { key: "external", label: EXTERNAL_IMPORT_COPY.menu, onSelect: () => setExternalImportOpen(true) },
   ]
   const InstalledGroup = (cp: { count: number; children: JSX.Element }) => (
     <Group
@@ -2573,7 +2585,7 @@ export function ExtensionHub(props: {
                     sessionBusyFor={(id) => sessionBusy() === id}
                     onSessionToggle={runSessionToggle}
                   />}</Show>}>
-                    {(pack) => <><Show when={runtimePlugins.rows().find(item => item.packageId === pack().packageId && item.scopeKey === (pack().effect?.projectPathHash ?? ""))}>{item => <RuntimePluginRow item={item()} changed={refreshRuntimePlugins} />}</Show><InstalledPackageDetail pack={pack()} label={packLabel(pack())} crumb={sectionLabel()} cloudReady={cloudReady()} cloudRecovering={cloudRecovering()} description={managedDescription(pack())} ext={ext} directory={projectDir()} menu={<MoreMenu id={`manage:${pack().packageId}`} label={t("codepuppy.ext.packageManageName", { name: packLabel(pack()) })} items={packageMenu(pack())} />} error={packErr()[pack().packageId]} onBack={() => setManagedPackageId(null)} /></>}
+                    {(pack) => <><Show when={runtimePlugins.rows().find(item => item.packageId === pack().packageId && item.scopeKey === (pack().effect?.projectPathHash ?? ""))}>{item => <RuntimePluginRow item={item()} status={projectionFor(ext.store.projections, item().packageId, item().scopeKey)} changed={refreshRuntimePlugins} />}</Show><InstalledPackageDetail pack={pack()} label={packLabel(pack())} crumb={sectionLabel()} cloudReady={cloudReady()} cloudRecovering={cloudRecovering()} description={managedDescription(pack())} ext={ext} directory={projectDir()} menu={<MoreMenu id={`manage:${pack().packageId}`} label={t("codepuppy.ext.packageManageName", { name: packLabel(pack()) })} items={packageMenu(pack())} />} error={packErr()[pack().packageId]} stagePrompt={stagePrompt()?.packageId === pack().packageId ? stagePrompt()!.action : undefined} onStagePromptConsumed={() => setStagePrompt(undefined)} onBack={() => setManagedPackageId(null)} /></>}
                   </Show>
                   </Show>
                 }
@@ -2595,7 +2607,7 @@ export function ExtensionHub(props: {
                 <Show when={section() === "connectors"}>
                   <PackageFeedback />
                   <Show when={runtimePlugins.error()}><p role="alert" class="codepuppy-ext-import-err">无法读取运行代码插件的状态，请重新打开定制中心。</p></Show>
-                  <For each={runtimePlugins.rows().filter(item => !orderedPackages().some(pack => pack.packageId === item.packageId && (pack.effect?.projectPathHash ?? "") === item.scopeKey) && (!query().trim() || item.name.toLowerCase().includes(query().trim().toLowerCase())))}>{item => <RuntimePluginRow item={item} changed={refreshRuntimePlugins} />}</For>
+                  <For each={runtimePlugins.rows().filter(item => !orderedPackages().some(pack => pack.packageId === item.packageId && (pack.effect?.projectPathHash ?? "") === item.scopeKey) && (!query().trim() || item.name.toLowerCase().includes(query().trim().toLowerCase())))}>{item => <RuntimePluginRow item={item} status={projectionFor(ext.store.projections, item.packageId, item.scopeKey)} changed={refreshRuntimePlugins} />}</For>
                   <Skeleton />
                   <Show when={orderedPackages().length + installedPage().global.length + nativeGlobal().length > 0}>
                   <InstalledGroup
@@ -3007,6 +3019,12 @@ export function ExtensionHub(props: {
           </Show>
         </Dialog>
         <HostCodeConsentDialog />
+        <ExternalImportSheet
+          open={externalImportOpen()}
+          onOpenChange={setExternalImportOpen}
+          scope={{ kind: "global" }}
+          imported={() => void ext.refresh()}
+        />
       </>
     </Show>
   )

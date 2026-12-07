@@ -33,6 +33,8 @@ import {
   toolDevDetailsOf,
   toolGroupVerbOf,
   toolStepLineOf,
+  hubToolActionOf,
+  hubToolSubjectOf,
   type ToolCardKind,
 } from "./tool-card-model"
 import { DIFF_MAX_ROWS, DIFF_PATCH_MAX_CHARS, diffViewOf } from "./tool-diff"
@@ -1478,5 +1480,36 @@ describe("#1897 T2 two generations of cloud tool records share one card rule", (
   test("a third-party plugin with a native cloud name but no proof stays a degraded card", () => {
     const forged = { ...native("dispatch"), authority: { kind: "not-asserted" } } as ToolDisplaySnapshotV1
     expect(card(part("cloud_dispatch", undefined, forged)).kind).not.toBe("cloud")
+  })
+})
+
+// #1994 §4.3.3:定制中心安装调用没有显示快照时仍是安装卡,来源只说「待核实」;有快照却不是已核验的内置插件 = 不是这张卡。
+describe("#1994 hub install card without a display snapshot", () => {
+  const DIGEST = `sha256:${"b".repeat(64)}`
+  const bundled = (name: string): ToolDisplaySnapshotV1 => ({
+    identity: { source: "plugin", origin: "codepuppy", name },
+    technicalId: name,
+    authority: { kind: "codepuppy-bundled", bindingId: "plugin:codepuppy", evidenceDigest: DIGEST },
+    readable: `codepuppy:${name.replace("codepuppy_", "")}`,
+  })
+  test("install / create without a snapshot stay an install card, marked unverified", () => {
+    expect(hubToolSubjectOf(part("codepuppy_hub_install", undefined, null))).toEqual({ action: "install", verified: false })
+    expect(hubToolSubjectOf(part("codepuppy_hub_create", undefined, null))).toEqual({ action: "install", verified: false })
+    // 未核验的不算「已核验」的那条判据(其它面照旧只认已核验的)。
+    expect(hubToolActionOf(part("codepuppy_hub_install", undefined, null))).toBeUndefined()
+    // 搜索没有快照就不是这张卡(它没有要核实的安装对象)。
+    expect(hubToolSubjectOf(part("codepuppy_hub_search", undefined, null))).toBeUndefined()
+  })
+  test("the verified bundled plugin is a verified card", () => {
+    expect(hubToolSubjectOf(part("codepuppy_hub_install", undefined, bundled("codepuppy_hub_install")))).toEqual({ action: "install", verified: true })
+    expect(hubToolActionOf(part("codepuppy_hub_install", undefined, bundled("codepuppy_hub_install")))).toBe("install")
+  })
+  test("a same-name tool whose snapshot is not the verified bundled plugin is not the hub card", () => {
+    const thirdParty: ToolDisplaySnapshotV1 = { identity: { source: "plugin", origin: "someone", name: "codepuppy_hub_install" }, technicalId: "codepuppy_hub_install", authority: { kind: "not-asserted" } }
+    expect(hubToolSubjectOf(part("codepuppy_hub_install", undefined, thirdParty))).toBeUndefined()
+    // 写了却无效的快照(证明缺字段)不是「没快照」。
+    const broken = { ...bundled("codepuppy_hub_install"), authority: { kind: "codepuppy-bundled" } } as unknown as ToolDisplaySnapshotV1
+    expect(hubToolSubjectOf(part("codepuppy_hub_install", undefined, broken))).toBeUndefined()
+    expect(hubToolSubjectOf(part("codepuppy_hub_install"))).toBeUndefined()
   })
 })

@@ -88,14 +88,19 @@ const [locate, setLocate] = createSignal<string | undefined>()
 /** 一个已装包装在哪里:全局,或某个项目里(同一个包可以两处都装)。 */
 export type PackageScopeRef = { kind: "global" } | { kind: "project"; projectPath: string }
 /** 要打开的管理页:包 id,加上作用域(给了就按 id 与作用域一起找;没给只按 id)。 */
-export type PackageManagementTarget = { packageId: string; scope?: PackageScopeRef }
+export type PackageManagementTarget = {
+  packageId: string
+  scope?: PackageScopeRef
+  /** #1994 §4.3.3:进管理页即打开的那一步(缺密钥 / 缺授权);只用一次。 */
+  stage?: "prompt_api_key" | "prompt_oauth"
+}
 const [management, setManagement] = createSignal<PackageManagementTarget | undefined>()
 
 /** 从任一入口打开某个已装扩展包的管理页,停在 `section` 那一页(调用方给包所在的页,见 `packageSections`;缺省连接器页)。 */
-export function openPackageManagement(packageId: string, section: HubSection = "connectors", scope?: PackageScopeRef): void {
+export function openPackageManagement(packageId: string, section: HubSection = "connectors", scope?: PackageScopeRef, stage?: PackageManagementTarget["stage"]): void {
   setSection(section)
   setLocate(undefined)
-  setManagement(scope ? { packageId, scope } : { packageId })
+  setManagement({ packageId, ...(scope ? { scope } : {}), ...(stage ? { stage } : {}) })
   enter()
 }
 

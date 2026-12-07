@@ -15,7 +15,7 @@ Bun.plugin({ name: "package-account-dialog-dom", setup(builder) {
     return { contents: transformed?.code ?? "", loader: "js" }
   })
 } })
-const { PackageAccountDialog } = await import("../src/renderer/extensions/package-account-dialog")
+const { PackageAccountDialog, PackageApiKeyDialog, PackageOAuthDialog } = await import("../src/renderer/extensions/package-account-dialog")
 const { setLocale } = await import("../src/renderer/i18n")
 setLocale("zh")
 const disposers: (() => void)[] = []
@@ -194,4 +194,88 @@ for (const address of ["javascript:alert(1)", "file:///tmp/token", "http://conso
   mount([{ kind: "option", componentId: "bundle:svc", prerequisiteId: "key", serviceName: "svc", key: "API_KEY", label: "API key", type: "string", sensitive: true, required: true, configured: false, description: "Create one at " + address }], "key")
   await flush()
   expect(document.querySelector("button.codepuppy-ext-link")).toBeNull()
+})
+
+// ── #1994 §4.3.3:安装后的密钥 / 授权对话框(样张 #hub-stage-api-key / #hub-stage-oauth)。只换 main 的 IPC 与引擎授权,组件是生产的。
+const press = (selector: string) => { const node = document.querySelector<HTMLButtonElement>(selector); if (!node) throw Error("missing " + selector); node.click() }
+test("#1994 API key dialog: masked with a reveal toggle, a rejected key stays in the dialog with its input, cancel leaves it 待配置", async () => {
+ const saves: unknown[] = [], cancels: unknown[] = [], links: string[] = []
+ Object.assign(window, { api: { openLink: async (url: string) => { links.push(url) }, extensions: {
+  saveCredentials: async (input: unknown) => { saves.push(input); return { ok: false, code: "credential_rejected", message: "HTTP 401 Unauthorized" } },
+  cancelPrerequisite: async (input: unknown) => { cancels.push(input); return { ok: false, code: "not_found" } },
+ } } })
+ let closed = 0
+ const host = document.createElement("div"); document.body.append(host)
+ disposers.push(web.render(() => solid.createComponent(PackageApiKeyDialog, { open: true, packageId: "package:pitchbook", scopeKey: "", label: "PitchBook", keys: [{ id: "PITCHBOOK_KEY", label: "API key" }], getKeyUrl: "https://pitchbook.com/keys", prerequisite: true, onClose: () => { closed++ } }), host))
+ await flush()
+ const input = document.querySelector<HTMLInputElement>("[data-stage-api-key] input")!
+ expect(input.type).toBe("password")
+ expect(document.querySelector<HTMLButtonElement>("[data-stage-save]")!.disabled || document.querySelector("[data-stage-save]")!.getAttribute("aria-disabled") === "true").toBe(true)
+ press('[data-stage-api-key] button[aria-label="显示密钥"]'); await flush()
+ expect(document.querySelector<HTMLInputElement>("[data-stage-api-key] input")!.type).toBe("text")
+ input.value = "pk_live_1994"; input.dispatchEvent(new Event("input", { bubbles: true })); await flush()
+ press("[data-stage-save]"); await flush()
+ expect(saves).toEqual([{ packageId: "package:pitchbook", scopeKey: "", values: { PITCHBOOK_KEY: "pk_live_1994" } }])
+ expect(document.body.textContent).toContain("密钥无效：服务方拒绝了此密钥（401）")
+ expect(document.querySelector<HTMLInputElement>("[data-stage-api-key] input")!.value).toBe("pk_live_1994")
+ expect(closed).toBe(0)
+ press("[data-get-api-key]"); await flush()
+ expect(links).toEqual(["https://pitchbook.com/keys"])
+ press("[data-stage-cancel]"); await flush()
+ expect(cancels).toEqual([{ packageId: "package:pitchbook", scopeKey: "" }])
+ expect(closed).toBe(1)
+})
+
+test("#1994 OAuth dialog: waiting reports the attempt identity and can reopen the browser; a client failure stops waiting at once and reset retries", async () => {
+ const attempts: unknown[] = [], resets: unknown[] = [], links: string[] = []
+ Object.assign(window, { api: { openLink: async (url: string) => { links.push(url) }, extensions: {
+  trackOAuthAttempt: async (input: unknown) => { attempts.push(input); return true },
+  resetOAuthClient: async (input: unknown) => { resets.push(input); return { ok: true, status: {} } },
+  cancelPrerequisite: async () => ({ ok: false, code: "not_found" }),
+ } } })
+ let release!: () => void
+ const gate = new Promise<void>((resolve) => { release = resolve })
+ let calls = 0, closed = 0, authorized = 0
+ const authorize = async (_name: string, hooks: { onAttempt(a: { integrationID: string; attemptID: string }): void; onSignIn(e: { url: string; paste: boolean; complete(url: string): Promise<void> }): void }) => {
+  calls++
+  hooks.onAttempt({ integrationID: "mcp_supabase", attemptID: `att_${calls}` })
+  hooks.onSignIn({ url: "https://supabase.com/oauth/authorize", paste: true, complete: async () => {} })
+  if (calls === 1) { await gate; return { status: "failed", error: "Unrecognized client_id", code: "unrecognized_client_id" } }
+  return { status: "connected" }
+ }
+ const host = document.createElement("div"); document.body.append(host)
+ disposers.push(web.render(() => solid.createComponent(PackageOAuthDialog, { open: true, packageId: "package:supabase", scopeKey: "", label: "Supabase", serviceName: "supabase", authorize: authorize as never, onClose: () => { closed++ }, onAuthorized: () => { authorized++ } }), host))
+ await flush()
+ press("[data-stage-authorize]"); await flush()
+ expect(document.querySelector("[data-stage-waiting]")?.textContent).toBe("等待浏览器完成授权")
+ expect(attempts).toEqual([{ packageId: "package:supabase", scopeKey: "", integrationID: "mcp_supabase", attemptID: "att_1" }])
+ press("[data-stage-reopen]"); await flush()
+ expect(links).toEqual(["https://supabase.com/oauth/authorize"])
+ release(); await flush()
+ // 终态一到:不再等(没有等待行),说出原因并给复制诊断码与重置。
+ expect(document.querySelector("[data-stage-waiting]")).toBeNull()
+ expect(document.querySelector("[data-stage-failure]")?.getAttribute("data-stage-failure")).toBe("unrecognized_client_id")
+ expect(document.body.textContent).toContain("服务方未识别此连接器的授权客户端")
+ expect(document.querySelector("[data-stage-copy-diagnostic]")).not.toBeNull()
+ press("[data-stage-reset-auth]"); await flush()
+ expect(resets).toEqual([{ packageId: "package:supabase", scopeKey: "" }])
+ expect(calls).toBe(2)
+ expect(authorized).toBe(1)
+ expect(closed).toBe(1)
+})
+
+test("#1994 OAuth dialog: 取消 stops the attempt and leaves the package 待授权", async () => {
+ const cancels: unknown[] = []
+ Object.assign(window, { api: { openLink: async () => {}, extensions: { trackOAuthAttempt: async () => true, cancelPrerequisite: async (input: unknown) => { cancels.push(input); return { ok: false, code: "not_found" } } } } })
+ let aborted = false, closed = 0
+ const authorize = (_name: string, hooks: { signal: AbortSignal }) => new Promise((_, reject) => { hooks.signal.addEventListener("abort", () => { aborted = true; reject(new Error("aborted")) }) })
+ const host = document.createElement("div"); document.body.append(host)
+ disposers.push(web.render(() => solid.createComponent(PackageOAuthDialog, { open: true, packageId: "package:supabase", scopeKey: "", label: "Supabase", serviceName: "supabase", authorize: authorize as never, onClose: () => { closed++ } }), host))
+ await flush()
+ press("[data-stage-authorize]"); await flush()
+ press("[data-stage-cancel]"); await flush()
+ expect(aborted).toBe(true)
+ expect(cancels).toEqual([{ packageId: "package:supabase", scopeKey: "" }])
+ expect(closed).toBe(1)
+ expect(document.querySelector("[data-stage-failure]")).toBeNull()
 })

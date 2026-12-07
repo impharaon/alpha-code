@@ -333,3 +333,68 @@ test("the document runtime's failed preparation row appears under its own label 
   expect(items()[0]?.textContent).not.toContain(DOCUMENT_RUNTIME_LAUNCH_SERVER)
   expect(items()[0]?.querySelector(".codepuppy-problems-act")?.textContent).toBe("重试")
 })
+
+// #1994 §4.3.3(样张 #hub-in-chat):已装扩展包的问题只读 main 的状态投影;包里的连接器不再按 `mcp.list` 再列一遍,
+// 恢复(已启用)即离开入口。投影由 `extensions.status()` 给出,变化经 `onStatusChanged` 推来。
+describe("#1994 package problems come from the extension status projection", () => {
+  type Projection = import("../../shared/extension-status-projection").ExtensionStatusProjectionV1
+  const projection = (packageId: string, displayName: string, display: Projection["display"], readiness: Projection["readiness"]): Projection => ({
+    v: 1, packageId, scopeKey: "", revision: 1, observedAt: 0, installed: true, enabled: true, operation: { kind: "idle" },
+    readiness, components: [{ ...readiness, componentId: `${packageId}#mcp`, kind: "mcp" }], observation: "current", display, displayName,
+  })
+  const needsAuth = projection("package:supabase", "Supabase", { state: "needs_auth", actions: ["authorize"] }, { auth: { kind: "needs_auth" }, connection: { kind: "disconnected", canReconnect: true }, loaded: "loaded" })
+  const enabled = projection("package:supabase", "Supabase", { state: "enabled", actions: ["details"] }, { auth: { kind: "authenticated" }, connection: { kind: "connected", toolCount: 12 }, loaded: "loaded" })
+  const isolated = projection("package:superpowers", "superpowers", { state: "startup_isolated", actions: ["details", "retry"] }, { auth: { kind: "not_required" }, connection: { kind: "tripped", error: "load-failed" }, loaded: "tripped" })
+
+  function extensionsApi(initial: readonly Projection[]) {
+    let current = initial
+    const listeners = new Set<() => void>()
+    ;(window as unknown as { api: unknown }).api = {
+      workspaceDefaultDir: async () => "/w",
+      ext: { installedPackages: async () => ({ ok: true, packages: [{ packageId: "package:supabase", components: [{ componentId: "c", kind: "mcp", name: "supabase" }] }] }) },
+      extensions: {
+        status: async () => current,
+        onStatusChanged: (listener: () => void) => (listeners.add(listener), () => void listeners.delete(listener)),
+      },
+    }
+    return {
+      set(next: readonly Projection[]) {
+        current = next
+        listeners.forEach((listener) => listener())
+      },
+    }
+  }
+
+  test("a package that needs sign-in is one attention item from the projection, not a second 连不上 from mcp.list", async () => {
+    const api = extensionsApi([needsAuth])
+    const source = engine({ supabase: { status: "failed", error: "401" } })
+    mount(source)
+    await settle()
+    expect(entryLabel()).toBe(countLabel(1))
+    await openList()
+    expect(items()).toHaveLength(1)
+    expect(items()[0]!.querySelector("b")?.textContent).toBe("Supabase 需要授权")
+    expect(items()[0]!.textContent).not.toContain(failed("supabase"))
+    const action = items()[0]!.querySelector<HTMLButtonElement>(".codepuppy-problems-act")!
+    expect(action.textContent).toBe("去授权")
+    action.click()
+    await settle()
+    expect(runtime.takePackageManagementRequest()).toEqual({ packageId: "package:supabase", stage: "prompt_oauth" })
+    runtime.setExtHubOpen(false)
+    // main 的投影一变成已启用,条目立即离开入口(不等 mcp.list)。
+    api.set([enabled])
+    await settle()
+    expect(entry()).toBeNull()
+    expect(toasts()).toHaveLength(0)
+  })
+
+  test("a host-code package isolated at startup is listed as 启动异常,已暂停 with 重试", async () => {
+    extensionsApi([isolated])
+    mount(engine({}))
+    await settle()
+    await openList()
+    expect(items()[0]!.querySelector("b")?.textContent).toBe("superpowers 启动异常，已暂停")
+    expect(items()[0]!.querySelector(".codepuppy-problems-act")?.textContent).toBe("重试")
+    expect(toasts()).toHaveLength(0)
+  })
+})

@@ -40,6 +40,7 @@ import { grantsToReassert, sessionGrantKeyOf } from "./ext-session-toggle"
 import { authenticatePackageMcp } from "./package-account-auth"
 import { extIpc, extensionsIpc } from "./ext-ipc"
 import type { ExtensionStatusProjectionV1 } from "../../shared/extension-status-projection"
+import type { McpStatus } from "../../shared/engine-types"
 import { t } from "../i18n"
 import { subscribeRuntimeRecovery } from "../runtime-recovery"
 
@@ -359,6 +360,15 @@ export interface ExtensionsApi {
    * 在这里再加一个更短的 race 只会让界面说"超时了"而授权其实还在进行 —— 那是谎报。
    */
   authenticateMcp(name: string): Promise<ActionResult>
+  /** #1994 §4.3.3:定制中心授权对话框自己的那一次授权(尝试身份上报 main;浏览器地址与粘贴回填交给对话框)。 */
+  authorizeMcp(
+    name: string,
+    hooks: {
+      signal: AbortSignal
+      onAttempt: (attempt: { integrationID: string; attemptID: string }) => void
+      onSignIn: (entry: { url: string; paste: boolean; complete: (url: string) => Promise<void> }) => void
+    },
+  ): Promise<McpStatus>
   /** Remove an MCP server from the user config + disconnect. */
   removeMcp(name: string): Promise<ActionResult>
   /** #408:实验室条目的会话级授予(main 校验 + 内存登记 → 同 directory 引擎热连)。
@@ -750,6 +760,35 @@ export function useExtensions(
     const result = await authenticatePackageMcp(auth || undefined, projectDir?.(), name)
     await loadStatus()
     return result
+  }
+
+  /** #1994 §4.3.3(样张 #hub-stage-oauth):定制中心授权对话框自己的那一次授权。尝试身份交给 main(它自己读终态并投影);
+   *  浏览器地址与「粘贴返回地址」交给对话框本身 —— 不进窗口级登录登记,免得同一次授权出现两个框。 */
+  async function authorizeMcp(
+    name: string,
+    hooks: {
+      signal: AbortSignal
+      onAttempt: (attempt: { integrationID: string; attemptID: string }) => void
+      onSignIn: (entry: { url: string; paste: boolean; complete: (url: string) => Promise<void> }) => void
+    },
+  ): Promise<McpStatus> {
+    const c = client
+    if (!c) return { status: "failed", error: "no server", code: "transport" } as McpStatus
+    try {
+      return await authenticateEngineMcp(c.api, {
+        name,
+        directory: projectDir?.(),
+        signal: hooks.signal,
+        openLink: (url) => window.api.openLink(url),
+        onAttempt: hooks.onAttempt,
+        track: (entry) => {
+          hooks.onSignIn({ url: entry.url, paste: entry.paste, complete: entry.complete })
+          return () => {}
+        },
+      })
+    } finally {
+      void loadStatus()
+    }
   }
 
   // ── #408:session-grant(实验室扩展的会话级启用)────────────────────────────────────────────
@@ -1178,6 +1217,7 @@ export function useExtensions(
     addCustomMcp,
     setMcpConnected,
     authenticateMcp,
+    authorizeMcp,
     removeMcp,
     grantSession,
     revokeSession,

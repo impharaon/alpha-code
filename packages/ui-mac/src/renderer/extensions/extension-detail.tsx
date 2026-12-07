@@ -6,7 +6,7 @@ import { packageSecretKind, packageSupportTierKey } from "./ext-package-presenta
 // 运行时依赖 → 所需密钥 → 操作区. T3 fills the type-specific blocks (tools[]/SKILL.md/hooks…);
 // T4 upgrades 数据边界/依赖 to live which-checks.
 
-import { createMemo, createResource, createSignal, For, Show, type Accessor, type JSX } from "solid-js"
+import { createEffect, createMemo, createResource, createSignal, For, on, Show, type Accessor, type JSX } from "solid-js"
 import { t } from "../i18n"
 import type { CatalogEntry, CloudPipelineSpec, McpInstallSpec, PluginInstallSpec, SkillInstallSpec } from "./catalog-types"
 import type { InstallReceipt, ExtInventory, InstalledPackageV1 } from "../../preload/types"
@@ -30,8 +30,12 @@ import type { SessionToggleView } from "./ext-session-toggle"
 import type { CurationStatus } from "../../shared/catalog-curation"
 import type { CatalogPackageViewV1 } from "../../shared/catalog-package-view"
 import { installedPackagePresentation, packagePresentation, packageRetainedReasonKey } from "./ext-package-presentation"
-import { PackageAccountDialog } from "./package-account-dialog"
-import { extIpc } from "./ext-ipc"
+import { PackageAccountDialog, PackageApiKeyDialog, PackageOAuthDialog, packageKeyUrl } from "./package-account-dialog"
+import { extIpc, extensionsIpc } from "./ext-ipc"
+import { PackageStageStatus, stageStatusRows, type StageAction, type StageCredential } from "./package-stage"
+import { projectionFor } from "./extension-status-client"
+import { recoverHostCode } from "./runtime-plugins"
+import type { ConnectorAuthFailure } from "../../shared/extension-status-projection"
 import type { NativeSourceRowV1 } from "../../shared/native-source-view"
 import { PackageCapabilitiesSection } from "./package-capabilities"
 
@@ -162,6 +166,9 @@ export function InstalledPackageDetail(props: {
   /** 云表单的放行与「为什么不能点」(与目录云条目同一条门控)。 */
   cloudReady?: boolean
   cloudRecovering?: boolean
+  /** #1994 §4.3.3:刚装完、缺密钥 / 缺授权 ⇒ 进页即打开对应的对话框(一次)。 */
+  stagePrompt?: "prompt_api_key" | "prompt_oauth"
+  onStagePromptConsumed?: () => void
   onBack: () => void
 }) {
   const presentation = () => installedPackagePresentation(props.pack)
@@ -236,6 +243,72 @@ export function InstalledPackageDetail(props: {
     }
   }
   const tokenAccount = () => { const entry = account(); return entry?.kind === "secret" || entry?.kind === "option" || entry?.kind === "mcp-version" ? entry : undefined }
+  // ── #1994 §4.3.3:两行状态(账户 / 密钥 · 工具连接)与安装后的密钥 / 授权对话框,只读 main 的投影 ──
+  const scopeKey = () => props.pack.effect?.projectPathHash ?? ""
+  const stageStatus = () => projectionFor(props.ext.store.projections, props.pack.packageId, scopeKey())
+  const credential = (): StageCredential =>
+    items().some((item) => item.kind === "secret") ? "api_key" : items().some((item) => item.kind === "mcp-oauth") ? "oauth" : undefined
+  const stageShown = () => { const status = stageStatus(); return !!status && stageStatusRows(status, credential()).length > 0 }
+  type StageDialog =
+    | { kind: "api_key"; prerequisite: boolean; componentId?: string; keys: readonly { id: string; label: string }[] }
+    | { kind: "oauth"; componentId?: string; serviceName: string; failure?: ConnectorAuthFailure }
+  const [stageDialog, setStageDialog] = createSignal<StageDialog | null>(null)
+  const [stageBusy, setStageBusy] = createSignal<StageAction>()
+  const stageKey = (componentId?: string) => ({ packageId: props.pack.packageId, scopeKey: scopeKey(), ...(componentId ? { componentId } : {}) })
+  const openKeyDialog = (prerequisite: boolean) => {
+    const missing = stageStatus()?.components.find((component) => component.auth.kind === "needs_api_key")
+    const keys = missing?.auth.kind === "needs_api_key" ? missing.auth.missingKeys : items().flatMap((item) => (item.kind === "secret" ? [{ id: item.prerequisiteId, label: item.label }] : []))
+    if (keys.length) setStageDialog({ kind: "api_key", prerequisite, componentId: missing?.componentId, keys })
+  }
+  const openOAuthDialog = (options: { failure?: ConnectorAuthFailure } = {}) => {
+    const oauth = items().filter((item) => item.kind === "mcp-oauth")
+    const target = oauth.find((item) => item.kind === "mcp-oauth" && !item.authenticated) ?? oauth[0]
+    if (target) setStageDialog({ kind: "oauth", componentId: target.componentId, serviceName: target.serviceName, ...options })
+  }
+  const clientFailure = (): ConnectorAuthFailure | undefined => {
+    const failed = stageStatus()?.components.find((component) => component.auth.kind === "client_config_error")
+    return failed?.auth.kind === "client_config_error" ? { code: failed.auth.code as ConnectorAuthFailure["code"], message: failed.auth.message } : undefined
+  }
+  const runStageAction = async (action: StageAction) => {
+    if (stageBusy()) return
+    if (action === "configure") return openKeyDialog(stageStatus()?.display.state === "needs_config")
+    if (action === "authorize" || action === "reauthorize") return openOAuthDialog()
+    if (action === "reset_auth") return openOAuthDialog({ failure: clientFailure() })
+    if (action === "copy_diagnostic") {
+      const failure = clientFailure()
+      if (failure) await navigator.clipboard?.writeText(`${failure.code}${failure.message ? `: ${failure.message}` : ""}`).catch(() => undefined)
+      return
+    }
+    setStageBusy(action)
+    setError("")
+    try {
+      const status = stageStatus()
+      const isolatedPlugin = status?.components.some((component) => component.kind === "opencode-plugin" && component.loaded === "tripped")
+      if (action === "retry" && isolatedPlugin) {
+        const failure = await recoverHostCode({ packageId: props.pack.packageId, scopeKey: scopeKey(), projectPath: props.pack.effect?.projectPath }, "retry")
+        if (failure) setError(failure)
+      } else {
+        const result = await extensionsIpc()?.reconnect(stageKey()).catch(() => undefined)
+        if (!result?.ok) setError(t("codepuppy.ext.mcpAuthFailed"))
+      }
+    } finally {
+      setStageBusy(undefined)
+    }
+  }
+  // 刚装完:main 的投影已说缺密钥 / 缺授权 ⇒ 打开对应的对话框(只一次)。
+  createEffect(
+    on(
+      () => [props.stagePrompt, stageStatus()?.revision, items().length] as const,
+      ([prompt]) => {
+        if (!prompt || stageDialog() || authorization.loading) return
+        if (prompt === "prompt_api_key") openKeyDialog(true)
+        else openOAuthDialog()
+        if (stageDialog()) props.onStagePromptConsumed?.()
+      },
+    ),
+  )
+  // 有了两行状态,账户段里授权与「未填」的密钥交给它;已填的密钥、设置与版本仍在账户段里改。
+  const accountItems = () => (stageShown() ? items().filter((item) => item.kind !== "mcp-oauth" && !(item.kind === "secret" && !item.saved)) : items())
   // 名称旁的一个词:取第一件没做完的账户事。
   const pending = () => {
     const item = items().find((entry) => (entry.kind === "option" ? entry.required && !entry.configured : entry.kind === "secret" ? !entry.saved : entry.kind === "mcp-oauth" ? !entry.authenticated : false))
@@ -268,11 +341,14 @@ export function InstalledPackageDetail(props: {
         </Show>
         <div class="codepuppy-ext-dhead-act">{props.menu}</div>
       </header>
+      <Show when={stageStatus()}>
+        {(status) => <PackageStageStatus status={status()} credential={credential()} busy={stageBusy()} onAction={(action) => void runStageAction(action)} />}
+      </Show>
       {/* 只有带账户 / 凭据的包才画账户段:本地连接器没有账户,读不到状态也无话可说(冻结稿 #hub-manage 不画)。 */}
-      <Show when={!authorization.loading && items().length > 0}>
+      <Show when={!authorization.loading && accountItems().length > 0}>
         <section class="codepuppy-ext-kv-sec">
           <h3>{t("codepuppy.ext.packageAccounts")}</h3>
-          <For each={items()}>
+          <For each={accountItems()}>
             {(item) => (
               <div class="codepuppy-ext-kv-row">
                 <span class="k">
@@ -391,6 +467,38 @@ export function InstalledPackageDetail(props: {
       </Show>
       <Show when={tokenAccount()}>
         {item => <PackageAccountDialog packageId={props.pack.packageId} source={props.pack.source} label={props.label} needId={item().prerequisiteId} save={props.ext.savePackageSecrets} onClose={close} onSaved={async () => { await refetch() }} />}
+      </Show>
+      <Show when={stageDialog()?.kind === "api_key" ? (stageDialog() as Extract<StageDialog, { kind: "api_key" }>) : undefined}>
+        {(dialog) => (
+          <PackageApiKeyDialog
+            open
+            packageId={props.pack.packageId}
+            scopeKey={scopeKey()}
+            componentId={dialog().componentId}
+            label={props.label}
+            keys={dialog().keys}
+            getKeyUrl={packageKeyUrl(props.pack.packageId, props.pack.source, items())}
+            prerequisite={dialog().prerequisite}
+            onClose={() => setStageDialog(null)}
+            onSaved={() => void refetch()}
+          />
+        )}
+      </Show>
+      <Show when={stageDialog()?.kind === "oauth" ? (stageDialog() as Extract<StageDialog, { kind: "oauth" }>) : undefined}>
+        {(dialog) => (
+          <PackageOAuthDialog
+            open
+            packageId={props.pack.packageId}
+            scopeKey={scopeKey()}
+            componentId={dialog().componentId}
+            label={props.label}
+            serviceName={dialog().serviceName}
+            failure={dialog().failure}
+            authorize={props.ext.authorizeMcp}
+            onClose={() => setStageDialog(null)}
+            onAuthorized={() => void refetch()}
+          />
+        )}
       </Show>
       <Dialog open={account()?.kind === "mcp-oauth"} onClose={close} size="sm" title={t("codepuppy.ext.packageLoginTitle", { name: props.label })}
         footer={<Button variant="primary" loading={busy()} onClick={() => void submit()}>{t("codepuppy.ext.packageLogin")}</Button>}>

@@ -62,6 +62,8 @@ export type SessionDockProps = {
   queued?: ReadonlyArray<QueuedItem>
   /** 正在处理的排队行:只禁这一行的菜单(#1994 design §4.6)。 */
   queuedPending?: ReadonlySet<string>
+  /** 排队行动作没做成的原因(行 id → 一句话;键 `""` = 清空)。 */
+  queuedErrors?: ReadonlyMap<string, string>
   /** 排队行「⋯」里的一项:立即发送 / 退回编辑 / 移除。 */
   onQueuedAction?: (id: string, action: QueuedAction) => void
   onQueuedClear?: () => void
@@ -96,6 +98,7 @@ export function SessionDock(props: SessionDockProps) {
       <QueuedInputsBar
         items={props.queued ?? []}
         pending={props.queuedPending}
+        errors={props.queuedErrors}
         onAction={(id, action) => props.onQueuedAction?.(id, action)}
         onClear={() => props.onQueuedClear?.()}
       />

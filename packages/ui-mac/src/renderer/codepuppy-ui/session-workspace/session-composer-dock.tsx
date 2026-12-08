@@ -184,6 +184,8 @@ export function SessionComposerDock(props: {
      本会话的状态/消息变化时再重读一次对账(在途只读一份)。 */
   const [queued, setQueued] = createSignal<readonly QueuedItem[]>([])
   const [queuedPending, setQueuedPending] = createSignal<ReadonlySet<string>>(new Set())
+  /** U07:排队行动作没做成的原因(行 id → 一句话;`""` = 清空),就地显示在那一行;行离开排队即作废。 */
+  const [queuedErrors, setQueuedErrors] = createSignal<ReadonlyMap<string, string>>(new Map())
   const [inbox, setInbox] = createSignal<InboxQueue>()
   /** 当前会话收件箱的重读(在途只读一份);换会话随之换掉。 */
   let refreshQueued: (() => Promise<void>) | undefined
@@ -193,6 +195,7 @@ export function SessionComposerDock(props: {
       (sessionID) => {
         setQueued([])
         setQueuedPending(new Set<string>())
+        setQueuedErrors(new Map())
         setInbox(undefined)
         if (!sessionID) return
         const queue = createInboxQueue({ api: inboxApiOf(sync.client.api), sessionID, onChange: setQueued })
@@ -232,14 +235,31 @@ export function SessionComposerDock(props: {
   let composerDraft: { read: () => string; write: (text: string) => void } | undefined
   let composerFocus: (() => void) | undefined
   /** 排队栏的动作(立即发送 / 退回编辑 / 移除 / 清空):做完立刻重读收件箱,排队栏不等下一条引擎事件才更新。 */
-  const queuedAction = (run: (queue: InboxQueue) => Promise<unknown>) => {
+  const queuedAction = (run: (queue: InboxQueue) => Promise<unknown>, failure: { id: string; message: string }) => {
     const queue = inbox()
     const refresh = refreshQueued
-    if (queue)
-      void run(queue)
-        .catch((error) => console.warn("[session] inbox action failed", error))
-        .then(() => (inbox() === queue ? refresh?.() : undefined))
+    const noteError = (message: string | undefined) =>
+      setQueuedErrors((errors) => {
+        const next = new Map(errors)
+        if (message) next.set(failure.id, message)
+        else next.delete(failure.id)
+        return next
+      })
+    if (!queue) return
+    // U07:过去失败只进控制台,用户点了没反应;现在就地说没做成(下次再点先清掉上次的说明)。
+    noteError(undefined)
+    void run(queue)
+      .catch((error) => {
+        console.warn("[session] inbox action failed", error)
+        if (inbox() === queue) noteError(failure.message)
+      })
+      .then(() => (inbox() === queue ? refresh?.() : undefined))
   }
+  /** 行离开排队(送达 / 撤回)时,它那条说明随之作废。 */
+  const visibleQueuedErrors = createMemo(() => {
+    const ids = new Set(queued().map((item) => item.id))
+    return new Map([...queuedErrors()].filter(([id]) => id === "" || ids.has(id)))
+  })
 
   /**
    * 退回编辑(#1994):结果只回到发起它的那个会话。撤回在途时用户换到别的会话 —— 原会话的输入框已卸载、草稿进了窗口级暂存
@@ -247,32 +267,35 @@ export function SessionComposerDock(props: {
    * 也不抢它的焦点。
    */
   const takeBack = (id: string) =>
-    queuedAction(async (queue) => {
-      const origin = identity()
-      const originKey = origin ? identityKey(origin) : undefined
-      if (!originKey) return
-      const current = () => {
-        const bound = identity()
-        return bound !== undefined && identityKey(bound) === originKey
-      }
-      if (!composerDraft && !props.requestEdit) return
-      let stashed: ComposerDraftSnapshot | undefined
-      const merged = await queue.takeBack(id, () => {
-        if (current() && composerDraft) return composerDraft.read()
-        stashed = draftStash.restore(originKey)
-        return stashed?.text ?? ""
-      })
-      if (merged === undefined) return
-      if (current()) {
-        if (composerDraft) {
-          composerDraft.write(merged)
-          composerFocus?.()
-          return
+    queuedAction(
+      async (queue) => {
+        const origin = identity()
+        const originKey = origin ? identityKey(origin) : undefined
+        if (!originKey) return
+        const current = () => {
+          const bound = identity()
+          return bound !== undefined && identityKey(bound) === originKey
         }
-        if (!stashed) return props.requestEdit?.(merged)
-      }
-      draftStash.capture(originKey, { mentions: [], attachments: [], pendingReads: [], ...stashed, text: merged })
-    })
+        if (!composerDraft && !props.requestEdit) return
+        let stashed: ComposerDraftSnapshot | undefined
+        const merged = await queue.takeBack(id, () => {
+          if (current() && composerDraft) return composerDraft.read()
+          stashed = draftStash.restore(originKey)
+          return stashed?.text ?? ""
+        })
+        if (merged === undefined) return
+        if (current()) {
+          if (composerDraft) {
+            composerDraft.write(merged)
+            composerFocus?.()
+            return
+          }
+          if (!stashed) return props.requestEdit?.(merged)
+        }
+        draftStash.capture(originKey, { mentions: [], attachments: [], pendingReads: [], ...stashed, text: merged })
+      },
+      { id, message: "没能退回编辑" },
+    )
 
   // `#1399`:两个投影都已按当前身份收窄(feed 随身份重建、question 按 sessionID 读),发布值天然 I8;
   // 卸载时收回 —— 不让上一个 dock 的「在等你」挂在下一个时间线上。
@@ -369,10 +392,15 @@ export function SessionComposerDock(props: {
         sourceOf={sourceOf}
         queued={queued()}
         queuedPending={queuedPending()}
+        queuedErrors={visibleQueuedErrors()}
         onQueuedAction={(id, action) =>
-          action === "take-back" ? takeBack(id) : queuedAction((queue) => (action === "send-now" ? queue.sendNow(id) : queue.remove(id)))
+          action === "take-back"
+            ? takeBack(id)
+            : action === "send-now"
+              ? queuedAction((queue) => queue.sendNow(id), { id, message: "没能立即发送" })
+              : queuedAction((queue) => queue.remove(id), { id, message: "没能移除" })
         }
-        onQueuedClear={() => queuedAction((queue) => queue.clear())}
+        onQueuedClear={() => queuedAction((queue) => queue.clear(), { id: "", message: "有消息没能移除" })}
       />
       <Show when={todoDockVisible({ todos: todos(), running: running() })}>
         <SessionTodoCard todos={todos()} />

@@ -644,6 +644,7 @@
 .ui-queue-i .menu-t:hover, .ui-queue-i .menu-t[aria-expanded="true"] { background: var(--a-overlay-active); color: var(--a-text); }
 .ui-queue-i.is-steer .no { background: var(--a-info-subtle); color: var(--a-info-on-subtle); }
 .ui-queue-i .ui-status { flex: none; }
+.ui-queue-err { flex: none; font-size: var(--a-text-xs); color: var(--a-error-on-subtle); }
 .ui-queue + .ui-composer { border-top-left-radius: 18px; }
 
 /* 时间线消息与富块 */

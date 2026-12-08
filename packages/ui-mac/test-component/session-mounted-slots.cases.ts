@@ -206,6 +206,8 @@ type Scene = {
   projects?: unknown[]
   /** 撤回排队输入的请求在这里挂住,直到测试放行(#1994「退回编辑」途中换会话)。 */
   cancelGate?: Promise<void>
+  /** U07:撤回排队输入时引擎回这个失败状态(不撤回)。 */
+  cancelStatus?: number
 }
 const defaultScene = (): Scene => ({
   inbox: [{ id: "inb_1", type: "user", payload: { text: "之后再跑一遍测试" }, delivery: "queue", time: { created: 5 } }],
@@ -234,6 +236,7 @@ function sceneRoutes(scene: Scene): EngineRoute[] {
     // 撤回一条排队输入:只改收件箱,不推任何引擎事件 —— 排队栏要靠动作做完后的重读更新。
     ["DELETE", /^\/api\/session\/([^/]+)\/inbox\/([^/]+)$/, async (_, m) => {
       await scene.cancelGate
+      if (scene.cancelStatus) return json({ message: "busy" }, scene.cancelStatus)
       scene.inbox = (scene.inbox as Array<{ id: string }>).filter((item) => item.id !== m[2])
       return new Response(null, { status: 204 })
     }],
@@ -484,6 +487,19 @@ describe("切换会话各自保留未发送的草稿", () => {
     await waitFor(() => expect(input(shell.host)?.value).toBe("QA 第二会话草稿"))
     expect(thumbs(shell.host)).toBe(0)
     expect(shell.engine.calls.filter((call) => /\/prompt$/.test(call.path))).toEqual([])
+  })
+
+  // U07:过去排队行的动作失败只进控制台 —— 用户点了「移除」,行还在,什么也没说。
+  test("U07 排队行「移除」没做成:行留着,就地说没移除", async () => {
+    const shell = await mountShell({ ...defaultScene(), forms: [], roots: [SESSION], cancelStatus: 500 })
+    const bar = () => workspace(shell.host)?.querySelector('section[aria-label="排队的输入"]')
+    await waitFor(() => expect(bar()).toBeTruthy())
+    click(bar()!.querySelector('[aria-label="排队消息操作"]'))
+    await waitFor(() => expect(document.querySelector("[role='menu']:not([data-closed])")).not.toBeNull())
+    click([...document.querySelectorAll("[role='menu']:not([data-closed]) [role='menuitem']")].find((item) => text(item) === "移除"))
+    await waitFor(() => expect(shell.engine.calls.some((call) => call.method === "DELETE" && /\/inbox\/inb_1$/.test(call.path))).toBe(true))
+    await waitFor(() => expect(text(bar()!.querySelector(".ui-queue-i [role='alert']"))).toBe("没能移除"))
+    expect(text(bar())).toContain("之后再跑一遍测试")
   })
 
   // #1994:撤回在途时换到会话 B —— 原文回到发起它的会话 A(接在 A 的暂存草稿后),不写进 B 的输入框。

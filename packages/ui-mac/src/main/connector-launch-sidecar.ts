@@ -16,6 +16,20 @@ import {
   type PinnedFileCancel,
   type PinnedFileRequest,
 } from "../../../util/src/codepuppy-connector-launch"
+import type { ExtensionRuntimeSnapshotV1 } from "../shared/extension-runtime-snapshot"
+
+/**
+ * #2000: the loopback ports an installed, enabled local connector entry declares for this launch's server (its host name in
+ * this workspace), or undefined. Nothing else — a configured server of the same name, a disabled entry — gets them.
+ */
+export function declaredLoopbackPorts(snapshot: ExtensionRuntimeSnapshotV1 | undefined, identity: LaunchIdentity): readonly number[] | undefined {
+  for (const pkg of snapshot?.packages ?? []) {
+    if (pkg.scope !== "global" && pkg.scope.projectPath !== identity.directory) continue
+    for (const item of pkg.entries)
+      if (item.hostName === identity.server && item.enabled && item.entry.kind === "mcp" && item.entry.transport === "stdio" && item.entry.loopbackPorts?.length)
+        return item.entry.loopbackPorts
+  }
+}
 
 /**
  * The sidecar's §4.7 ConnectorLaunchHost over its parentPort: one per generation, published before the engine starts. Data only
@@ -26,6 +40,8 @@ export function createConnectorLaunchSidecarHost(input: {
   /** This generation's bootstrap descriptor; resolveAssets must return exactly it. */
   launchers: LauncherEnvironment
   post: (message: ConnectorLaunchSidecarMessage | PinnedFileRequest | PinnedFileCancel) => void
+  /** #2000: the process fence's grant for a declaring connector's launch (absent: no fence on this host). */
+  loopback?: ConnectorLaunchHost["loopback"]
 }) {
   const files = createPinnedFileRequester(input.post, input.sidecarGeneration)
   const pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>()
@@ -82,6 +98,7 @@ export function createConnectorLaunchSidecarHost(input: {
       if (!isDeepStrictEqual(assets, input.launchers)) throw new Error("bundled launchers differ from this generation's descriptor")
       return input.launchers
     },
+    ...(input.loopback ? { loopback: input.loopback } : {}),
   }
   return {
     host,

@@ -10,7 +10,10 @@ const SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 const GRANT = "CODEPUPPY_EXEC_GRANT"
 const RUN_AS_NODE = "ELECTRON_RUN_AS_NODE"
 type SpawnOptions = { env?: NodeJS.ProcessEnv; shell?: boolean | string; argv0?: string }
-type Grant = { command: string; argsHash: string; rootSessionID: string; callID: string }
+type Grant =
+  | { command: string; argsHash: string; rootSessionID: string; callID: string }
+  /** #2000: a connector launch that stays fenced but may reach its entry's declared loopback ports. */
+  | { command: string; argsHash: string; loopbackPorts: readonly number[] }
 type Pty = { spawn: (file: string, args: string[], options: SpawnOptions) => unknown }
 
 /**
@@ -22,6 +25,16 @@ export function fileWorkerLaunch(workerFile: string, nodeExecutable: string | un
   if (unpacked === workerFile) return { workerFile, nodeExecutable }
   if (!nodeExecutable) throw new ProcessFenceError("bundled Node launcher missing from bootstrap in packaged build")
   return { workerFile: unpacked, nodeExecutable }
+}
+
+/**
+ * #2000: the fence profile plus outbound access to these loopback ports (an app's local add-on server, such as Blender's
+ * on 9876), for one connector process and its children only. Every other rule of the profile is unchanged.
+ */
+export function withLoopbackPorts(profile: string, ports: readonly number[]) {
+  if (!ports.length || ports.some((port) => !Number.isSafeInteger(port) || port < 1 || port > 65535))
+    throw new ProcessFenceError("loopback ports must be integers 1..65535")
+  return [profile, ...ports.map((port) => `(allow network-outbound (remote ip "localhost:${port}"))`)].join("\n")
 }
 
 /**
@@ -51,14 +64,15 @@ export function installExecutionSpawnFloor(initialProfile: string, options: { no
     delete env[GRANT]
     const grant = token && grants.get(token)
     if (token) grants.delete(token)
-    if (!terminal && grant && grant.command === file && grant.argsHash === hash(args))
-      return { file, args, options: { ...options, env } }
-    if (token) console.warn("execution fence: invalid or consumed spawn grant; using sandbox")
+    const granted = !terminal && grant && grant.command === file && grant.argsHash === hash(args) ? grant : undefined
+    if (granted && !("loopbackPorts" in granted)) return { file, args, options: { ...options, env } }
+    if (token && !granted) console.warn("execution fence: invalid or consumed spawn grant; using sandbox")
     if (options.argv0 !== undefined) console.warn("execution fence: sandbox wrapper uses target path as argv[0]")
     const target = options.shell
       ? [typeof options.shell === "string" ? options.shell : "/bin/sh", "-c", [file, ...args].join(" ")]
       : [file, ...args]
-    return { file: SANDBOX_EXEC, args: ["-p", profile, "--", ...target], options: { ...options, env, shell: false } }
+    const applied = granted ? withLoopbackPorts(profile, granted.loopbackPorts) : profile
+    return { file: SANDBOX_EXEC, args: ["-p", applied, "--", ...target], options: { ...options, env, shell: false } }
   }
 
   childProcess.spawn = ((file: string, args?: string[] | SpawnOptions, options?: SpawnOptions) => {
@@ -220,6 +234,18 @@ export function installExecutionSpawnFloor(initialProfile: string, options: { no
     grant(command: string, args: readonly string[], rootSessionID: string, callID: string) {
       const token = randomBytes(32).toString("hex")
       grants.set(token, { command, argsHash: hash(args), rootSessionID, callID })
+      return {
+        environment: { [GRANT]: token },
+        revoke: () => {
+          grants.delete(token)
+        },
+      }
+    },
+    /** #2000: this exact command, spawned once, runs fenced plus `ports` on loopback (see `withLoopbackPorts`). */
+    loopback(command: string, args: readonly string[], ports: readonly number[]) {
+      withLoopbackPorts(profile, ports)
+      const token = randomBytes(32).toString("hex")
+      grants.set(token, { command, argsHash: hash(args), loopbackPorts: [...ports] })
       return {
         environment: { [GRANT]: token },
         revoke: () => {

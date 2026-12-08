@@ -71,6 +71,7 @@ test.each([
   { transport: "stdio", field: "forwardEnvironment", value: [{ name: "NODE_OPTIONS", source: "local" }] },
   { transport: "stdio", field: "floatingVersion", value: { commandIndex: 2, token: "@bytebase/dbhub@1.5.0" } },
   { transport: "stdio", field: "cwd", value: ["workdir"] },
+  { transport: "stdio", field: "loopbackPorts", value: [9876] },
   { transport: "stdio", field: "timeoutMs", value: 1000 },
   { transport: "stdio", field: "timeouts", value: { startupMs: 1000 } },
   { transport: "http", field: "timeoutMs", value: 1000 },
@@ -311,7 +312,7 @@ test("revision and ownership inspect Text slots across entry kinds without inter
 
 test("requiredKernelRevision computes the feature minimum independently of declared revision", () => {
   const value = manifest()
-  expect(KERNEL_REVISION).toBe(5)
+  expect(KERNEL_REVISION).toBe(6)
   expect(requiredKernelRevision(value)).toBe(1)
   expect(requiredKernelRevision({ ...value, requires: { kernelRevision: 99 } })).toBe(1)
   const dbhub = dbhubV2
@@ -337,8 +338,25 @@ test("requiredKernelRevision computes the feature minimum independently of decla
   expect(requiredKernelRevision({ ...value, presentation: { displayName: "GitHub（官方，只读）" } })).toBe(3)
 })
 
+// Revision 6 (#2000): a local connector names the loopback ports its own process reaches (Blender's add-on listens on 9876).
+test("loopbackPorts: distinct ports 1..65535 on a local connector, revision 6; anything else is refused", () => {
+  const local = { kind: "mcp", transport: "stdio", command: [["uvx"], ["mcp-for-blender==2.5.0"]], environment: { DISABLE_TELEMETRY: ["1"] } }
+  for (const loopbackPorts of [[9876], [1, 65535], [9876, 9877]]) {
+    const decoded = decodePluginPackageV2(samplePackage({ ...local, loopbackPorts }))
+    expect(decoded.ok).toBe(true)
+    if (!decoded.ok) throw Error("Expected a local connector with loopback ports")
+    expect(decoded.value.entries[0]).toMatchObject({ loopbackPorts })
+    expect(requiredKernelRevision(decoded.value)).toBe(6)
+  }
+  for (const loopbackPorts of [[], [0], [65536], [-1], [9876.5], ["9876"], [9876, 9876], 9876, null, [NaN]])
+    expect(codes(samplePackage({ ...local, loopbackPorts }))).toContain("schema")
+  const remote = { kind: "mcp", transport: "http", url: ["https://example.test/mcp"], headers: {} }
+  expect(decodePluginPackageV2(samplePackage(remote)).ok).toBe(true)
+  expect(codes(samplePackage({ ...remote, loopbackPorts: [9876] }))).toContain("unknown-field")
+})
+
 test("requires kernelRevision accepts positive safe integers and rejects invalid numbers", () => {
-  for (const kernelRevision of [1, 2, 3, 4, 5])
+  for (const kernelRevision of [1, 2, 3, 4, 5, 6])
     expect(decodePluginPackageV2({ ...manifest(), requires: { kernelRevision } }).ok).toBe(true)
   for (const kernelRevision of [0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, "1"])
     expect(codes({ ...manifest(), requires: { kernelRevision } })).toContain("schema")

@@ -191,7 +191,10 @@ export function prepareConnectorLaunch(input: {
         return value
       }).pipe(Effect.scoped, preparationLocks.withLock(prefix)), () => Effect.sync(() => { shared = undefined; const listeners = preparationListeners.get(prefix); listeners?.delete(report); if (!listeners?.size) preparationListeners.delete(prefix) }))
       const binding = normalized.runner === "uv-tool" ? yield* bindUvConnectorSources({ ...current, preparation: prepared, sources: normalized.value.sourceBindings, installArguments: normalized.value.installArguments }) : prepared
-      return yield* bindConnectorLaunch({ ...current, preparation: binding, source: declaration }).pipe(Effect.ensuring(location.files.remove(temporary).pipe(Effect.ignore)))
+      const launch = yield* bindConnectorLaunch({ ...current, preparation: binding, source: declaration }).pipe(Effect.ensuring(location.files.remove(temporary).pipe(Effect.ignore)))
+      // #2000: an entry that declares loopback ports gets them for this exact launch only; the grant ends with the attempt.
+      const loopback = yield* Effect.acquireRelease(Effect.sync(() => host.loopback?.(input.identity, launch.command)), (grant) => Effect.sync(() => grant?.revoke()))
+      return loopback ? { ...launch, environment: { ...launch.environment, ...loopback.environment } } : launch
     }).pipe(Effect.provideService(Environment.Service, { ...location, spawner }), Effect.ensuring(Effect.sync(() => { active = false })))
   }).pipe(Effect.mapError(launchFailure))
 }

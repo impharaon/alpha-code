@@ -91,6 +91,11 @@ export type ConnectorLaunchHost = {
   endEgress(identity: LaunchIdentity): void
   resolveAssets(): Promise<LauncherEnvironment>
   prepareFiles(input: { binding: ManagedFirstPartyBinding; ids: readonly PinnedFileId[] }, signal: AbortSignal, progress: (update: PinnedPreparationProgress) => void): Promise<ManagedPinnedFilesResult>
+  /**
+   * #2000: environment that lets exactly this launch command, spawned once, reach the loopback ports its installed entry
+   * declares (`loopbackPorts`); undefined when the entry declares none or this host has no process fence.
+   */
+  loopback?(identity: LaunchIdentity, command: readonly [string, ...string[]]): { environment: Record<string, string>; revoke(): void } | undefined
 }
 const hostKey = Symbol.for("codepuppy.connector-launch.host")
 export function publishConnectorLaunchHost(host: ConnectorLaunchHost) {

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { connectorDiagnosticTranscript, type LauncherEnvironment, type LaunchSnapshot } from "../../../util/src/codepuppy-connector-launch"
 import { createConnectorLaunchMainBridge } from "./connector-launch-host"
-import { createConnectorLaunchSidecarHost } from "./connector-launch-sidecar"
+import { createConnectorLaunchSidecarHost, declaredLoopbackPorts } from "./connector-launch-sidecar"
 import { createConnectorLaunchState } from "./connector-launch-state"
 import { connectorRuntimeDependencyReader } from "./connector-runtime-dependencies"
 
@@ -109,4 +109,29 @@ test("stopping either end settles every waiter, and another generation's replies
   const query = q.main.diagnostic(identity)
   q.main.dispose()
   expect(await query).toEqual({ ok: false, error: "unavailable" })
+})
+
+// #2000: which launch may reach loopback ports is read from main's snapshot: the installed, enabled local entry whose host name
+// is this launch's server, in this workspace. A configured server of the same name, a disabled entry or another project's
+// package gets none.
+test("only the installed, enabled local entry of this server and workspace yields its declared loopback ports", () => {
+  const entry = (patch: Record<string, unknown> = {}) => ({
+    entry: { id: "mcp:blender", kind: "mcp", transport: "stdio", sourcePath: "s.json", sourceName: "blender", command: [["uvx"], ["mcp-for-blender==2.5.0"]], environment: {}, loopbackPorts: [9876], ...patch },
+    hostName: "blender", enabled: true, tripped: false,
+  })
+  const snapshot = (scope: unknown, item: ReturnType<typeof entry> & { enabled?: boolean; hostName?: string }) =>
+    ({ v: 1, revision: 1, projectTrust: [], enabledSkillDirs: [], packages: [{ scope, entries: [item] }] }) as never
+  const identity = { directory: "/work/a", server: "blender", attempt: "1" }
+  expect(declaredLoopbackPorts(snapshot("global", entry()), identity)).toEqual([9876])
+  expect(declaredLoopbackPorts(snapshot({ scopeKey: "k", projectPath: "/work/a" }, entry()), identity)).toEqual([9876])
+  expect(declaredLoopbackPorts(snapshot({ scopeKey: "k", projectPath: "/work/b" }, entry()), identity)).toBeUndefined()
+  expect(declaredLoopbackPorts(snapshot("global", { ...entry(), enabled: false }), identity)).toBeUndefined()
+  expect(declaredLoopbackPorts(snapshot("global", { ...entry(), hostName: "other" }), identity)).toBeUndefined()
+  expect(declaredLoopbackPorts(snapshot("global", entry({ loopbackPorts: undefined })), identity)).toBeUndefined()
+  expect(declaredLoopbackPorts(undefined, identity)).toBeUndefined()
+  // The host passes the fence's grant through untouched, and has none when the sidecar has no fence.
+  const grant = { environment: { G: "1" }, revoke() {} }
+  const launchers = {} as LauncherEnvironment
+  expect(createConnectorLaunchSidecarHost({ sidecarGeneration: "1", launchers, post() {}, loopback: () => grant }).host.loopback?.(identity, ["uvx"])).toBe(grant)
+  expect(createConnectorLaunchSidecarHost({ sidecarGeneration: "1", launchers, post() {} }).host.loopback).toBeUndefined()
 })

@@ -2998,6 +2998,26 @@ describe("#568 本回合改动汇总(S2)", () => {
     expect(files.querySelector("button.ui-filepill")).toBeNull()
     expect(files.querySelectorAll("span.ui-filepill")).toHaveLength(2)
   })
+
+  // 帧上每张卡写的是文件大小;文件已经不在(或查不到)的那张才退回增删行数。查回来之前那一格空着,不先闪一个增删数。
+  test("本轮产出:卡上写文件大小,文件已不在的那张退回增删行数;查回来之前不先显示增删数", async () => {
+    let release!: () => void
+    runtime.setTimelineFileSizes({ sizes: { "AGENTS.md": 6 * 1024 }, gate: new Promise<void>((resolve) => (release = resolve)) })
+    const host = mount()
+    runtime.setTimelineIntentsEnabled(true)
+    runtime.setTimelineRows(diffsumRows())
+    await flush()
+
+    const files = host.querySelector("[data-codepuppy-timeline-row='diffsum']")!
+    const pills = () => [...files.querySelectorAll<HTMLButtonElement>("button.ui-filepill")].map((pill) => pill.textContent)
+    expect(pills()).toEqual(["AGENTS.md", "button.css"])
+    expect(runtime.getStatCalls()).toEqual([["AGENTS.md", "codepuppy-ui/button.css"]])
+
+    release()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(pills()).toEqual(["AGENTS.md6 KB", "button.css+8−2"])
+    expect(files.querySelector(".ui-filepill .sz")?.textContent).toBe("6 KB")
+  })
 })
 
 describe("#568 终局接线:C7 斜杠登记 → chip 渲染(端到端)", () => {

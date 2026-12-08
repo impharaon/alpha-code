@@ -42,6 +42,7 @@ import {
   type ToolStepSourceKind,
 } from "./tool-card-model"
 import { diffViewOf } from "./tool-diff"
+import { formatBytes } from "../../../features/activity/format"
 import { useTimelineIntents } from "./timeline-intents"
 import { McpTaskStatus } from "../../mcp/mcp-task-status"
 import "./cards.css"
@@ -856,11 +857,37 @@ export function ToolStepDetail(props: { part: ToolPart }) {
 }
 
 // ── 本轮产出(#timeline-rich-blocks / #topbar-activity `.turn-files`):这一回合改过的文件,每个一枚文件卡 ──
-// 名字 + 增删行数;点一下在右栏唯一预览里打开(宿主没接预览时跳到审查页签;两个都没有就只展示)。同名文件写出完整路径
-// 才分得开;完整路径也给读屏。
+// 名字 + 文件大小(文件已不在时退回增删行数);点一下在右栏唯一预览里打开(宿主没接预览时跳到审查页签;两个都没有就只展示)。
+// 同名文件写出完整路径才分得开;完整路径也给读屏。大小查回来之前那一格先空着,不先显示一个随后要换掉的数。
 export function TurnDiffSummaryRow(props: { row: Extract<TimelineRow, { kind: "diffsum" }> }) {
   const intents = useTimelineIntents()
   const open = () => intents.openWorkspaceFile ?? intents.openFile
+  const [sizes, setSizes] = createSignal<{ key: string; sizes: ReadonlyMap<string, number | undefined> }>()
+  const sizeKey = () => (intents.fileSizes ? props.row.files.map((file) => file.file).join("\n") : undefined)
+  createEffect(() => {
+    const key = sizeKey()
+    const lookup = intents.fileSizes
+    if (key === undefined || !lookup) return
+    const paths = key.split("\n")
+    void lookup(paths)
+      .catch(() => paths.map(() => undefined))
+      .then((found) => {
+        if (sizeKey() === key) setSizes({ key, sizes: new Map(paths.map((path, at) => [path, found[at]])) })
+      })
+  })
+  /** 查回来的大小;没接查询 / 文件已不在 → null(显示增删行数);还在查 → undefined(先空着)。 */
+  const sizeOf = (path: string): number | null | undefined => {
+    if (sizeKey() === undefined) return null
+    const current = sizes()
+    if (!current || current.key !== sizeKey()) return undefined
+    return current.sizes.get(path) ?? null
+  }
+  const sizeCell = (file: { file: string; additions: number; deletions: number }) => {
+    const size = sizeOf(file.file)
+    if (size === undefined) return undefined
+    if (size === null) return <StatBadge stat={{ additions: file.additions, deletions: file.deletions }} />
+    return <span class="sz num">{formatBytes(size)}</span>
+  }
   const shownName = (path: string) => {
     const name = basenameOf(path)
     return props.row.files.filter((other) => basenameOf(other.file) === name).length > 1 ? path : name
@@ -872,7 +899,7 @@ export function TurnDiffSummaryRow(props: { row: Extract<TimelineRow, { kind: "d
         <path d="M14 3v6h6" />
       </svg>
       <span class="ellipsis">{shownName(file.file)}</span>
-      <StatBadge stat={{ additions: file.additions, deletions: file.deletions }} />
+      {sizeCell(file)}
     </>
   )
   return (

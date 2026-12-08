@@ -11,6 +11,8 @@ import type { StagedAttachmentMeta } from "../../../../shared/attachment-path"
 import type { McpTaskView } from "@opencode/util/codepuppy-mcp-runtime"
 import type { McpViewToolData } from "../../../../shared/mcp-app"
 import type { SafeIcon } from "../../../../shared/mcp-safe-icons"
+import type { WorkspaceFileStatResult } from "../../../../shared/file-viewer"
+import { reviewPathOf } from "../../../services/workspace-path"
 
 export interface TimelineFocusArtifactIntent {
   name: string
@@ -53,6 +55,27 @@ export function bindFocusArtifact(
   }
 }
 
+/**
+ * 生产绑定:本轮产出文件卡的大小。每个路径先证明为工作区内的相对路径(reviewPathOf),证明不了的不查;
+ * 查到的是字节数,查不到(文件已不在等)是 undefined。绑定层与组件测试用同一个函数。
+ */
+export function bindFileSizes(
+  directory: string,
+  stat: (directory: string, relPaths: string[]) => Promise<WorkspaceFileStatResult[]>,
+): (paths: string[]) => Promise<Array<number | undefined>> {
+  return async (paths) => {
+    const relative = paths.map((path) => reviewPathOf(path, directory))
+    const proven = relative.filter((path): path is string => path !== undefined)
+    const stats = proven.length > 0 ? await stat(directory, proven) : []
+    let at = 0
+    return relative.map((path) => {
+      if (path === undefined) return undefined
+      const result = stats[at++]
+      return result?.ok ? result.size : undefined
+    })
+  }
+}
+
 /** 「在面板打开」的文件目标;path 可能是绝对(工具 input)或 git 相对(diffsum)。 */
 export interface TimelineOpenFileIntent {
   path: string
@@ -76,6 +99,11 @@ export interface TimelineIntents {
    * 宿主先把路径证明为工作区内的相对路径;证明不了零动作。缺席即入口不可点。
    */
   openWorkspaceFile?: (intent: TimelineOpenFileIntent) => void
+  /**
+   * 本轮产出文件卡的大小(字节):宿主把每个路径证明为工作区内的相对路径后批量查状态(与预览同一守卫,不读内容)。
+   * 与入参同序同长;文件已不在或证明不了 → undefined,那张卡退回增删行数。缺席即一律显示增删行数。
+   */
+  fileSizes?: (paths: string[]) => Promise<Array<number | undefined>>
   /**
    * 用户消息「编辑重发」:宿主接现有 session.revert + composer 预填；缺席即不出按钮。
    * 宿主负责明确失败反馈；时间线本身不猜写入结果。

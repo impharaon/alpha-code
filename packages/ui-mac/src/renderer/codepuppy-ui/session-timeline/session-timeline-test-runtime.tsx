@@ -4,10 +4,11 @@
 // C6:intents 可开关(记录调用),覆盖「handler 缺席 → 行降级纯展示」的 fail-closed 合同。
 import { createSignal } from "solid-js"
 import { render } from "solid-js/web"
-import type {
-  TimelineEditUserMessageIntent,
-  TimelineFocusArtifactIntent,
-  TimelineOpenFileIntent,
+import {
+  bindFileSizes,
+  type TimelineEditUserMessageIntent,
+  type TimelineFocusArtifactIntent,
+  type TimelineOpenFileIntent,
 } from "./cards/timeline-intents"
 import type { McpTaskOwner, McpTaskView } from "@opencode/util/codepuppy-mcp-runtime"
 import type { McpViewToolData } from "../../../shared/mcp-app"
@@ -29,6 +30,10 @@ const [turnWait, setTurnWait] = createSignal<TimelineTurnWait | undefined>(undef
 const [mcpTasks, setMcpTasks] = createSignal(new Map<string, McpTaskView>())
 let mcpViews = new Map<string, { serverKey: string; resourceUri: `ui://${string}` }>()
 let mcpIcons = new Map<string, SafeIcon>()
+// 本轮产出文件卡的大小:undefined = 宿主没接查询;表里没有的路径 = 文件已不在。gate 给了就等它放行再回答。
+// 走生产同一个绑定(bindFileSizes),桩只替 main 的批量 stat。
+let fileSizes: { sizes: Record<string, number>; gate?: Promise<void> } | undefined
+const statCalls: string[][] = []
 
 let loadOlderCalls = 0
 let pendingMode = false
@@ -91,6 +96,15 @@ const harnessIntents = {
   },
   get openFile() {
     return intentsEnabled() ? (intent: TimelineOpenFileIntent) => intentLog.openFile.push(intent) : undefined
+  },
+  get fileSizes() {
+    const current = fileSizes
+    if (!intentsEnabled() || !current) return undefined
+    return bindFileSizes("/tmp/workspace", async (_directory, relPaths) => {
+      statCalls.push(relPaths)
+      await current.gate
+      return relPaths.map((path) => (path in current.sizes ? { ok: true as const, size: current.sizes[path]! } : { ok: false as const, code: "not-found" as const }))
+    })
   },
   get openWorkspaceFile() {
     return intentsEnabled() ? (intent: TimelineOpenFileIntent) => void intentLog.openWorkspaceFile.push(intent) : undefined
@@ -185,6 +199,16 @@ export function setTimelineMcpViews(next: Record<string, { serverKey: string; re
   mcpViews = new Map(Object.entries(next))
 }
 
+/** 本轮产出文件卡的大小查询(见 fileSizes);在 setTimelineIntentsEnabled 之前设好。 */
+export function setTimelineFileSizes(next: { sizes: Record<string, number>; gate?: Promise<void> } | undefined) {
+  fileSizes = next
+}
+
+/** 本轮产出卡向 main 批量 stat 过的相对路径(每次一组)。 */
+export function getStatCalls() {
+  return statCalls
+}
+
 export function getIntentLog() {
   return intentLog
 }
@@ -245,6 +269,8 @@ export function resetTimelineHarness() {
   setMcpTasks(new Map())
   mcpViews = new Map()
   mcpIcons = new Map()
+  fileSizes = undefined
+  statCalls.length = 0
   intentLog.focusArtifact.length = 0
   intentLog.openSession.length = 0
   intentLog.openFile.length = 0

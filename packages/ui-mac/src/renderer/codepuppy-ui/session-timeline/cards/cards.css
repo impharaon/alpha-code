@@ -999,6 +999,11 @@ button.a-media-row:focus-visible {
   min-width: 0;
 }
 
+.a-turn-files .ui-filepill .sz {
+  flex: none;
+  white-space: nowrap;
+}
+
 /* ── 关键帧与 reduced-motion 关断 ────────────────────────────────────────── */
 @keyframes a-tc-caret {
   50% {

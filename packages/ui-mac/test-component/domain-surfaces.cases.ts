@@ -227,8 +227,8 @@ describe("ActivityPill", () => {
     expect(row("dl").querySelector("[role='progressbar']")?.getAttribute("aria-valuenow")).toBe("41")
   })
 
-  // #2000:行首对得上品牌的用设计系统现成的品牌标记(下载的 Word / Excel / PPT / PDF 文件),其余仍是种类图标。
-  test("下载的文件按类型用品牌标记;认不出的类型与其他种类仍是通用图标", async () => {
+  // #2000:行首对得上品牌的用设计系统现成的品牌标记(下载的 Word / Excel / PPT / PDF 文件、连接器、本机组件),其余仍是种类图标。
+  test("下载的文件按类型、连接器与本机组件按来源用品牌标记;认不出的仍是通用图标", async () => {
     const feed = activityApi({
       revision: 1,
       items: [
@@ -236,6 +236,11 @@ describe("ActivityPill", () => {
         item("p", "running", { title: "合同.PDF" }),
         item("z", "running", { title: "素材.zip" }),
         item("cr", "running", { title: "调研", kind: "cloud-run" }),
+        item("gh", "running", { title: "同步议题", kind: "mcp-task", source: "github" }),
+        item("gd", "running", { title: "整理文件", kind: "mcp-task", source: "Google Drive" }),
+        item("wp", "running", { title: "发文章", kind: "mcp-task", source: "wordpress" }),
+        item("lo", "running", { title: "下载文档转换组件", kind: "runtime-download", source: "libreoffice" }),
+        item("sv", "running", { title: "下载本地语音识别模型", kind: "runtime-download", source: "sensevoice" }),
       ],
     })
     mount(() => ActivityPill({}))
@@ -252,9 +257,14 @@ describe("ActivityPill", () => {
     }
     expect(brandPath("w")).toBe(drawn(BRAND_PATHS.word))
     expect(brandPath("p")).toBe(drawn(BRAND_PATHS.pdf))
+    expect(brandPath("gh")).toBe(drawn(BRAND_PATHS.github))
+    expect(brandPath("gd")).toBe(drawn(BRAND_PATHS.drive))
+    expect(brandPath("lo")).toBe(drawn(BRAND_PATHS.libreoffice))
     expect(lead("w").classList.contains("quiet")).toBe(false)
     expect(lead("w").querySelector("[aria-label]")?.getAttribute("aria-label")).toBe("下载产物")
-    for (const id of ["z", "cr"]) {
+    expect(lead("gh").querySelector("[aria-label]")?.getAttribute("aria-label")).toBe("连接器任务")
+    // 认不出的来源(「wordpress」不是 Word)与没有品牌标记的组件仍用种类图标。
+    for (const id of ["z", "cr", "wp", "sv"]) {
       expect(lead(id).querySelector("svg.brand"), `${id} 不该用品牌标记`).toBeNull()
       expect(lead(id).classList.contains("quiet")).toBe(true)
     }

@@ -60,11 +60,37 @@ export function remainingText(item: ActivityItem, now: number) {
 /** 下载的文件按类型用设计系统现成的品牌标记(同「本轮产出」文件卡);认不出的类型仍用通用的下载图标。 */
 const FILE_BRAND: Record<string, BrandName> = { doc: "word", docx: "word", xls: "excel", xlsx: "excel", ppt: "ppt", pptx: "ppt", pdf: "pdf" }
 
+/**
+ * 连接器 / 本机组件的名字里认得出的品牌(按词认:「Google Drive」「server-github」认得出,「wordpress」不是 Word)。
+ * 只用设计系统里已有的品牌标记。
+ */
+const SOURCE_BRAND: Record<string, BrandName> = {
+  github: "github",
+  slack: "slack",
+  notion: "notion",
+  linear: "linear",
+  figma: "figma",
+  gmail: "gmail",
+  drive: "drive",
+  googledrive: "drive",
+  sqlite: "sqlite",
+  chrome: "chrome",
+  vscode: "vscode",
+  libreoffice: "libreoffice",
+  excel: "excel",
+  word: "word",
+  powerpoint: "ppt",
+  pdf: "pdf",
+}
+
 /** 这一行用哪个品牌标记;没有对得上的就是 undefined(用种类图标)。 */
 export function brandOf(item: ActivityItem): BrandName | undefined {
-  if (item.kind !== "artifact-download") return undefined
-  const extension = /\.([a-z0-9]+)$/i.exec(item.title)?.[1]?.toLowerCase()
-  return extension ? FILE_BRAND[extension] : undefined
+  if (item.kind === "artifact-download") {
+    const extension = /\.([a-z0-9]+)$/i.exec(item.title)?.[1]?.toLowerCase()
+    return extension ? FILE_BRAND[extension] : undefined
+  }
+  const words = item.source?.toLowerCase().split(/[^a-z0-9]+/) ?? []
+  return words.map((word) => SOURCE_BRAND[word]).find(Boolean)
 }
 
 /** 行首的种类图标(#topbar-activity):云端任务一朵云,下载是下载,本机组件是包,连接器任务是插头。 */

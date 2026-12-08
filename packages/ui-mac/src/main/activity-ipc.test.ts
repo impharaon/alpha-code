@@ -115,7 +115,8 @@ test("MCP background tasks: in-flight snapshot, progress, origin, real cancel, a
   })
   emit({ type: "mcp.task.changed", directory: "/p", task: task("working") })
   const [item] = hub.snapshot().items
-  expect(item).toMatchObject({ kind: "mcp-task", title: "同步议题", status: "running", progress: { done: 128, total: 300, unit: "steps" }, origin: { directory: "/p", sessionID: "ses_1" }, cancellable: true })
+  // #2000:来源写连接器名(活动行据它用连接器的品牌标记)。
+  expect(item).toMatchObject({ kind: "mcp-task", title: "同步议题", source: "github", status: "running", progress: { done: 128, total: 300, unit: "steps" }, origin: { directory: "/p", sessionID: "ses_1" }, cancellable: true })
   expect(await hub.cancel(item!.id)).toEqual({ ok: true })
   expect(requests).toEqual([{ op: "tasks.cancel", owner: task("working").owner }])
   emit({ type: "mcp.task.changed", directory: "/p", task: task("working", { cancelRequested: true }) })

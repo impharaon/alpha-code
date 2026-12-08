@@ -175,6 +175,7 @@ export function mcpTaskActivity(directory: string, task: McpTaskView): Omit<Acti
     id: mcpTaskActivityId(task),
     kind: "mcp-task",
     title: task.presentation.title || task.presentation.serverName,
+    source: task.presentation.serverName,
     status: task.cancelRequested && task.status === "working" ? "pending" : MCP_STATUS[task.status],
     ...(progress ? { progress: { done: progress.completed, total: progress.total, unit: "steps" as const } } : {}),
     origin: { directory, sessionID: task.owner.sessionID },

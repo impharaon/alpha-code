@@ -163,7 +163,7 @@ export function createRuntimes(deps: {
       const activityId = `runtime-download:${id}:${attempt}`
       const report = (status: "running" | "success" | "error" | "cancelled", error?: string) =>
         hub.upsert(
-          { id: activityId, kind: "runtime-download", title: LABEL[id], status, progress: { done: running.done, total: running.total, unit: "bytes" }, ...(error ? { error } : {}) },
+          { id: activityId, kind: "runtime-download", title: LABEL[id], source: id, status, progress: { done: running.done, total: running.total, unit: "bytes" }, ...(error ? { error } : {}) },
           () => {
             controller.abort()
             return { ok: true }

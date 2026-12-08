@@ -59,6 +59,8 @@ import { codepuppyBootstrap } from "../../../util/src/codepuppy-bootstrap"
 import type { ToolContext } from "@opencode/plugin/promise/tool"
 import { ProtectedFiles } from "../../../schema/src/codepuppy-protected-files"
 import { createLLMEventPublisher } from "../../../core/src/session/runner/publish-llm-event"
+import { registerExecutionPolicy, type ExecutionBinding } from "./execution"
+import { UNSANDBOXED_AGENT } from "../../../ui-mac/src/shared/permission-tier"
 
 const { Effect, Exit, Cause } = E
 isolate()
@@ -112,6 +114,8 @@ interface Setup {
   readonly readWriteScope?: import("../hub-bridge").HubBridge["readWriteScope"]
   /** The extension sees this Location as a Git project with this id (the test Location is OpenCode's `global` project). */
   readonly projectID?: string
+  /** The process's subagent bindings (plugin.ts `executionBindings`), shared with `registerExecutionPolicy`. */
+  readonly executionBindings?: Map<string, ExecutionBinding>
 }
 
 const counts = { write: 0, probe: 0, paid: 0, free: 0 }
@@ -161,7 +165,7 @@ const setup = (options: Setup = {}) =>
       })),
       promisePlugin("codepuppy-ext", async (ctx: any) => {
         const seen = options.projectID === undefined ? ctx : Object.create(ctx, { location: { value: { ...ctx.location, project: { ...ctx.location.project, id: options.projectID } } } })
-        const policy = options.policy === false ? undefined : await registerPolicy(seen, options.unattended ?? createUnattendedState(), undefined as never, undefined, undefined, options.readWriteScope)
+        const policy = options.policy === false ? undefined : await registerPolicy(seen, options.unattended ?? createUnattendedState(), undefined as never, undefined, undefined, options.readWriteScope, undefined, options.executionBindings)
         registration = policy
         await ctx.tool.transform((editor: any) => editor.add(tool(ALIAS_PROBE, "probe")))
         await options.inside?.(ctx)
@@ -2965,4 +2969,58 @@ describe("#2000 software installs ask once in 自动; a saved grant answers them
       fs.rmSync(rulesFile(), { force: true })
     }),
   )
+})
+
+// #2000: a subagent runs in the tier of the session that started it — execution.ts binds the child on the subagent call's
+// admission progress (the payload subagent.ts emits before prompting it), the same binding its fence decision reads — so
+// a subagent of 全部批准 meets neither the install card nor the folder-write card, and a subagent of 自动 still meets both.
+describe("#2000 a subagent's install and folder-write asks follow the tier of the session that started it", () => {
+  const needsApproval = async (request: { access: "read" | "write"; targets: readonly { absolute: string; directory: string }[] }) =>
+    ({ revision: 1, targets: request.targets.map((target) => ({ absolute: target.absolute, realDirectory: target.directory, kind: "directory" as const, outcome: "needs-approval" as const })) })
+  const ask = (sessionID: string, request: Record<string, unknown>) =>
+    Effect.gen(function* () {
+      return yield* (yield* Permission.Service).assert({ sessionID, agent: "general", ...request, source: { type: "tool", messageID: "msg_child", id: `call_${randomUUID()}` } } as never).pipe(Effect.exit)
+    })
+  const install = { action: "shell", resources: ["brew install --cask blender"], save: ["brew install *"] }
+  const write = { action: "external_directory", resources: ["/outside-s/*"], save: ["/outside-s/*"], metadata: { directoryAccess: { access: "write", targets: [{ absolute: "/outside-s/scene.blend", directory: "/outside-s" }] } } }
+
+  it.live("a subagent of 全部批准 installs and writes with no card; a subagent of 自动 gets both cards", () => {
+    let dispose: (() => void) | undefined
+    return Effect.gen(function* () {
+      fs.rmSync(layoutPaths(codepuppyBootstrap().paths.userData).policyCapabilityRules, { force: true })
+      const bindings = new Map<string, ExecutionBinding>()
+      yield* setup({ readWriteScope: needsApproval, executionBindings: bindings, inside: async (ctx) => {
+        dispose = await registerExecutionPolicy(ctx, bindings)
+        // As the app configures them: 全部批准 allows everything; a subagent's own agent keeps the engine's allow-all base.
+        await ctx.agent.transform((editor: import("@opencode/plugin/promise/agent").AgentEditor) => {
+          for (const id of [UNSANDBOXED_AGENT, "general"]) editor.update(id as never, (draft) => { draft.permissions.push(ALLOW_ALL) })
+        })
+      } })
+      const sessions = yield* Session.Service
+      const location = yield* Location.Service
+      const hooks = yield* PluginHooks.Service
+      const subagentOf = (agent: string) => Effect.gen(function* () {
+        const root = yield* sessions.create({ location: { directory: location.directory }, agent } as never)
+        const child = yield* sessions.create({ location: { directory: location.directory }, parentID: root.id, agent: "general" } as never)
+        yield* hooks.trigger("tool", "execute.progress", { sessionID: root.id, agent, messageID: "msg_driving", id: `call_${randomUUID()}`, tool: "subagent", metadata: { sessionID: child.id, status: "running" } } as never)
+        return child.id as string
+      })
+      const permission = yield* Permission.Service
+
+      const unsandboxed = yield* subagentOf(UNSANDBOXED_AGENT)
+      const fibers = [yield* Effect.forkChild(ask(unsandboxed, install)), yield* Effect.forkChild(ask(unsandboxed, write))]
+      yield* Effect.sleep("200 millis")
+      expect((yield* permission.list()).map((card: { action: string }) => card.action)).toEqual([])
+      for (const fiber of fibers) expect(Exit.isSuccess(yield* E.Fiber.join(fiber))).toBe(true)
+
+      const auto = yield* subagentOf("build")
+      for (const request of [install, write]) {
+        const fiber = yield* Effect.forkChild(ask(auto, request))
+        const [card] = yield* pending
+        expect(card).toMatchObject({ sessionID: auto, action: request.action, resources: request.resources })
+        yield* permission.reply({ requestID: card!.id, reply: "reject" })
+        expect(Exit.isFailure(yield* E.Fiber.join(fiber))).toBe(true)
+      }
+    }).pipe(Effect.ensuring(Effect.sync(() => dispose?.())))
+  })
 })

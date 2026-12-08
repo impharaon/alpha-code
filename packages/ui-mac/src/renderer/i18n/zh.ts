@@ -1308,7 +1308,6 @@ export const dict = {
   "codepuppy.riskTag.high": "高风险",
   "codepuppy.riskTag.critical": "极高风险",
   "codepuppy.riskTag.unknown": "风险未知",
-  "codepuppy.permission.riskExfiltration": "可能把密钥或私人数据发到外部",
   "codepuppy.permission.submitting": "正在提交…",
   "codepuppy.permission.retryDecision": "重试「{{label}}」",
   "codepuppy.permission.alwaysNote": "「始终允许」会为当前项目创建永久授权，不会自动过期。",

@@ -24,13 +24,10 @@ describe("#1314 AC-02 permissionRiskOf", () => {
     expect(permissionRiskOf(request({ codepuppyRisk: low }))).toEqual({ level: "low" })
     expect(permissionRiskOf(request({ codepuppyRisk: medium }))).toEqual({ level: "medium" })
     expect(permissionRiskOf(request({ codepuppyRisk: high }))).toEqual({ level: "high" })
-    expect(permissionRiskOf(request({ codepuppyRisk: exfiltration }))).toEqual({
-      level: "critical",
-      reason: "codepuppy.permission.riskExfiltration",
-    })
+    expect(permissionRiskOf(request({ codepuppyRisk: exfiltration }))).toEqual({ level: "critical" })
   })
 
-  test("极高但不是外发:只有标签,没有说明句", () => {
+  test("极高但不是外发:同样只有档位", () => {
     const criticalNotExfiltration = { ...classify("read", ["README.md"]), level: "critical", kind: "destructive" }
     expect(permissionRiskOf(request({ codepuppyRisk: criticalNotExfiltration }))).toEqual({ level: "critical" })
   })

@@ -1330,7 +1330,6 @@ export const dict = {
   "codepuppy.riskTag.high": "High risk",
   "codepuppy.riskTag.critical": "Critical risk",
   "codepuppy.riskTag.unknown": "Risk unknown",
-  "codepuppy.permission.riskExfiltration": "May send keys or private data outside",
   "codepuppy.permission.submitting": "Submitting…",
   "codepuppy.permission.retryDecision": "Retry “{{label}}”",
   "codepuppy.permission.alwaysNote": "“Always allow” creates a permanent grant for this project; it doesn't expire.",

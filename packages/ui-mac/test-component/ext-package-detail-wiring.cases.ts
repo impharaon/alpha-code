@@ -806,12 +806,14 @@ describe("package detail production renderer path", () => {
     expect(search).toBeInstanceOf(HTMLInputElement)
     search!.value = "package:renderer-update"
     search!.dispatchEvent(new Event("input", { bubbles: true }))
+    // #2000 UX-01(冻结稿 #shell-hub):搜索先列本页的匹配 —— 「需要更新 Code Puppy」那一行的说明就是这几个字,
+    // 所以只有它;各来源没有这个包。
     await waitFor(() =>
       expect(
         Array.from(document.querySelectorAll("[data-package-card]")).map(
           (card) => card.getAttribute("data-package-card"),
         ),
-      ).toEqual([]),
+      ).toEqual(["package:renderer-update"]),
     )
     await waitFor(() => expect(harness.searchResults.at(-1)).toMatchObject({ query: "package:renderer-update", candidates: [] }))
     expect(harness.searchResults.at(-1)!.sources).toHaveLength(5)
@@ -821,8 +823,12 @@ describe("package detail production renderer path", () => {
     search!.dispatchEvent(new Event("input", { bubbles: true }))
     // Existing unified-search debounce is 250ms; observe its actual source rows.
     await sleep(300)
-    await waitFor(() => expect(Array.from(document.querySelectorAll("[data-source-candidate]"), row => row.getAttribute("data-source-candidate")))
+    // #2000 UX-01:目录里的这两个包已作为本页结果列在上面(按本地化名字匹配),来源结果不再重复它们。
+    await waitFor(() => expect(Array.from(document.querySelectorAll("[data-page-search-results] [data-package-card]"), row => row.getAttribute("data-package-card")))
       .toEqual(["package:renderer-ready", "package:renderer-prerequisite"]))
+    await waitFor(() => expect(harness.searchResults.at(-1)?.query).toBe("Generic Remote MCP · 本地化"))
+    expect(harness.searchResults.at(-1)!.candidates.map((candidate) => candidate.id)).toEqual(["package:renderer-ready", "package:renderer-prerequisite"])
+    expect(document.querySelectorAll("[data-source-candidate]")).toHaveLength(0)
     search!.value = ""
     search!.dispatchEvent(new Event("input", { bubbles: true }))
     await waitFor(expectInstallablePackageCards)

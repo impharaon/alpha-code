@@ -46,6 +46,8 @@ const { testEffect } = await import("./lib/effect")
 const { listingKey, rememberedListings } = await import("@opencode/core/mcp/codepuppy-first-use")
 const { mcpRuntimes } = await import("@opencode/util/codepuppy-mcp-runtime")
 const { Flock } = await import("@opencode/util/flock")
+const { AppNodeBuilder } = await import("@opencode/core/effect/app-node-builder")
+const { McpEvent } = await import("@opencode/schema/mcp-event")
 
 const FIXTURE = path.join(import.meta.dir, "fixture/codepuppy-mcp-startup-stdio.ts")
 const file = (name: string) => path.join(ROOT, `${name}-${crypto.randomUUID()}`)
@@ -86,8 +88,9 @@ afterAll(() => {
   fs.rmSync(ROOT, { recursive: true, force: true })
 })
 
+const silentBus = Layer.mock(Bus.Service, { subscribe: () => Stream.never, publish: (definition: any, data: any) => Effect.succeed({ id: "evt", type: definition.type, data } as never) })
 /** The production MCP service over the given servers, with the engine state directory (the upstream mcp.test.ts wiring). */
-const mcpLayer = (servers: Record<string, unknown>, state = STATE) =>
+const mcpLayer = <E = never>(servers: Record<string, unknown>, state = STATE, bus: import("effect").Layer.Layer<import("@opencode/core/bus").Bus.Service, E> = silentBus) =>
   Layer.effectDiscard(
     Effect.gen(function* () {
       const bus = yield* Bus.Service
@@ -107,7 +110,6 @@ const mcpLayer = (servers: Record<string, unknown>, state = STATE) =>
         McpPool.layer.pipe(Layer.provide(LayerNode.compile(CrossSpawnSpawner.node))),
         Config.testLayer([new Document({ type: "document", info: new Info({ policies: [], mcp: new ConfigMCP.Info({ servers: servers as never }) }) })]),
         Layer.succeed(Location.Service, Location.Service.of(location({ directory: AbsolutePath.make(ROOT) } as never))),
-        Layer.mock(Bus.Service, { subscribe: () => Stream.never, publish: (definition: any, data: any) => Effect.succeed({ id: "evt", type: definition.type, data } as never) }),
         Layer.mock(Integration.Service, {
           revision: () => 0,
           transform: () => Effect.succeed({ dispose: Effect.void }),
@@ -120,6 +122,7 @@ const mcpLayer = (servers: Record<string, unknown>, state = STATE) =>
         hostEnvironmentLayer,
       ),
     ),
+    Layer.provideMerge(bus),
   )
 
 const statusOf = (name: string) =>
@@ -439,6 +442,41 @@ describe("#2000 F9: before its first start, a waiting server's tool icons come f
       const runtime = mcpRuntimes().find((item) => item.directory === ROOT)!
       expect(yield* Effect.promise(() => runtime.apps.toolIcons("pictures"))).toEqual({ read_docx: [icon] })
       expect(launched(pid)).toBe(false)
+    }),
+  )
+})
+
+// #2000 integration gate (Codex R3 #1): red on d48195b010 — a waiting server whose remembered lists were announced and whose
+// explicit first start then failed (a missing runtime exits before the handshake) published only its status, so the tool
+// registry and the prompt commands, which reload only on these events, kept offering lists that were gone. Measured on the
+// real event bus.
+describe("#2000 F9: a waiting server whose first start fails withdraws the lists it was offering", () => {
+  const state = path.join(ROOT, "state-failing")
+  const failing = new ConfigMCP.Local({ type: "local", command: [process.execPath, FIXTURE, "--failing"], environment: { CODEPUPPY_MCP_EXIT_STDERR: "python3: command not found" } } as never)
+  fs.mkdirSync(state, { recursive: true })
+  fs.writeFileSync(path.join(state, "mcp-listings.json"), JSON.stringify({ [listingKey("failing", failing as never, ROOT)!]: { tools: [tool], prompts: [{ name: "summarize", description: "Summarize a document" }], resources: [], templates: [], skills: [] } }))
+
+  testEffect(mcpLayer({ failing }, state, AppNodeBuilder.build(Bus.node))).live("its tools, resources and prompts are each announced once as it fails", () =>
+    Effect.gen(function* () {
+      const mcp = yield* Mcp.Service
+      const bus = yield* Bus.Service
+      yield* until(toolNames.pipe(Effect.map((names) => (names.includes("failing/read_docx") ? true : undefined))), "its remembered tools were not offered")
+      const lists: string[] = [McpEvent.ToolsChanged.type, McpEvent.ResourcesChanged.type, Mcp.PromptsChanged.type]
+      const seen: string[] = []
+      yield* Effect.acquireRelease(
+        bus.listen((event) =>
+          Effect.sync(() => {
+            if (lists.includes(event.type) && (event.data as { server?: string }).server === "failing") seen.push(event.type)
+          }),
+        ),
+        (unsubscribe) => unsubscribe,
+      )
+      yield* mcp.connect("failing").pipe(Effect.ignore)
+      yield* until(statusOf("failing").pipe(Effect.map((status: any) => (status?.status === "failed" ? true : undefined))), "its start did not fail")
+      yield* Effect.promise(() => Bun.sleep(200))
+      expect(seen.toSorted()).toEqual(lists.toSorted())
+      expect(yield* toolNames).not.toContain("failing/read_docx")
+      expect((yield* mcp.prompts()).map((prompt: any) => prompt.name)).not.toContain("summarize")
     }),
   )
 })

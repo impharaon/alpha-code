@@ -896,6 +896,7 @@ export const layer = (options?: Options) =>
               }),
               failed: (failure, _answered, cause) =>
                 Effect.gen(function* () {
+                  const offered = waitsForFirstUse(entry) // codepuppy(#2000 F9): it was offering what it listed last time
                   // codepuppy(#1564): the failed status carries the named cause the desktop reads back (parseFailureCode).
                   entry.status =
                     failure.status === "failed" && cause ? { ...failure, error: withFailureCode(cause.code, failure.error) } : failure
@@ -903,6 +904,7 @@ export const layer = (options?: Options) =>
                   entry.generation = (entry.generation ?? 0) + 1 // codepuppy(review R1 #6)
                   yield* Effect.logWarning("mcp connect failed", { server: name, status: entry.status, code: cause?.code })
                   yield* bus.publish(McpEvent.StatusChanged, { server: name })
+                  if (offered) yield* announceLists(name) // codepuppy(#2000 F9): those lists leave with its failed start
                   if (failure.status === "failed" && cause?.reconnect) yield* scheduleReconnect(name, entry) // codepuppy(#1563)
                 }),
               // Every start runs under the server lock, so the attempt read here is the one it began.

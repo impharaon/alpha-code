@@ -7,7 +7,8 @@
 //   · enabling it after it was off at startup tells the desktop (an `mcp.status.changed` event), still without starting it;
 //   · turning it off or uninstalling it before it started takes its tools away;
 //   · off → on of a waiting connector starts nothing;
-//   · 重连 restarts it, whether it is waiting or connected.
+//   · 重连 restarts it, whether it is waiting or connected;
+//   · when its first start fails, its tools and its prompt command are taken away (Codex R3 #1).
 // Every case starts from a connector learned in its own engine (never seen ⇒ it runs once to learn its listing) with its own launch
 // environment, so the remembered listing shared by the subprocess's engines is never another case's.
 // This file runs in its own `bun test` subprocess from engine-cases.test.ts; HOME / XDG are in a temporary sandbox.
@@ -62,7 +63,7 @@ const setState = async (name: string, state: "enabled" | "disabled") =>
 const desktopStatus = async (engine: Running, directory: string, name: string) =>
   (await createMcpControl(createEngineClient({ type: "http", http: { url: new URL(engine.url).origin } }, { fetch: ((input, init) => engine.fetch(new Request(input, init))) as typeof fetch }).api).list(directory))[name]
 
-type Connector = { name: string; tool: string; log: string; host: ReturnType<typeof codepuppyEngine> }
+type Connector = { name: string; tool: string; log: string; server: string; host: ReturnType<typeof codepuppyEngine> }
 
 /** A connector this subprocess's engine has run once, so its listing is remembered; its engine is closed again. */
 async function learned(name: string): Promise<Connector> {
@@ -72,9 +73,12 @@ async function learned(name: string): Promise<Connector> {
   const tools = path.join(directory, "tools.json")
   fs.writeFileSync(tools, JSON.stringify([{ name: tool, description: "look it up", inputSchema: { type: "object", properties: {} } }]))
   const log = path.join(directory, "startup.log")
+  // The installed program the connector runs; a case can break it later without changing how it is launched.
+  const server = path.join(directory, "server.ts")
+  fs.writeFileSync(server, `await import(${JSON.stringify(MCP_FIXTURE)})\n`)
   const host = codepuppyEngine({
     sandbox, name, modelBaseURL: model.baseURL,
-    mcp: { [name]: { type: "local", command: [process.execPath, MCP_FIXTURE], environment: { CODEPUPPY_MCP_TOOLS_FILE: tools, CODEPUPPY_MCP_SERVES_EXTRAS: "1", CODEPUPPY_MCP_STARTUP_LOG: log } } },
+    mcp: { [name]: { type: "local", command: [process.execPath, server], environment: { CODEPUPPY_MCP_TOOLS_FILE: tools, CODEPUPPY_MCP_SERVES_EXTRAS: "1", CODEPUPPY_MCP_STARTUP_LOG: log } } },
   })
   const engine = await host.start()
   try {
@@ -83,7 +87,7 @@ async function learned(name: string): Promise<Connector> {
     await engine.close()
   }
   expect(marks(log, "+")).toBe(1)
-  return { name, tool, log, host }
+  return { name, tool, log, server, host }
 }
 
 /** The SSE stream the desktop subscribes to, collected from its first frame on. */
@@ -206,6 +210,37 @@ test("#2000 重连 restarts a connector, whether it waits for its first use or i
     await engine.converge!([connector.name], undefined, { restart: true })
     await until(() => marks(connector.log, "-") === 3, "重连 did not restart the connected connector")
     expect(marks(connector.log, "+")).toBe(3)
+  } finally {
+    await engine.close()
+  }
+}, 120_000)
+
+// Codex R3 #1: red on d48195b010 — the failed start published only its status, so the registry and the slash commands kept
+// offering the remembered lists the connector no longer has.
+test("#2000 when the first start of a connector waiting for its first use fails, its tools and its prompt command are taken away", async () => {
+  const connector = await learned("fu-broken")
+  const engine = await connector.host.start()
+  const directory = connector.host.projectDirectory
+  const command = `${connector.name}:summarize`
+  const commands = async () => (((await engine.send("GET", "/api/command")).json?.data ?? []) as Array<{ name: string }>).map((item) => item.name)
+  try {
+    await engine.converge!([connector.name]) // after the startup round
+    await until(() => offered(connector.tool), "its remembered tools never reached the tool registry")
+    await until(async () => (await commands()).includes(command), "its remembered prompt never became a slash command")
+    const stream = await events(engine, "mcp.resources.changed")
+    try {
+      // The program it runs is gone (as when its runtime was removed): it exits before the handshake.
+      fs.writeFileSync(connector.server, `process.stderr.write("python3: command not found\\n")\nprocess.exit(3)\n`)
+      await engine.converge!([connector.name], undefined, { restart: true })
+      await until(async () => (await desktopStatus(engine, directory, connector.name))?.status === "failed", "its first start did not fail")
+      await until(async () => !(await offered(connector.tool)), "the failed connector's tools stayed with the model")
+      await until(async () => !(await commands()).includes(command), "the failed connector's prompt stayed a slash command")
+      await Bun.sleep(300)
+      expect(stream.seen.filter((event) => event.type === "mcp.resources.changed" && event.data?.server === connector.name)).toHaveLength(1)
+    } finally {
+      await stream.close()
+    }
+    expect(marks(connector.log, "+")).toBe(1)
   } finally {
     await engine.close()
   }

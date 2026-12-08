@@ -574,10 +574,13 @@ export function ExtensionHub(props: {
     if (account?.name) return { ...base, kind: "oauth", componentId: account.componentId, serviceName: account.name }
     return undefined
   }
-  /** 打开一个包的下一步(缺密钥先于缺授权);没有要做的就什么都不开。 */
-  const openHubStage = async (packageId: string, label: string, want: "prompt_api_key" | "prompt_oauth" | "any", chain: boolean) => {
-    const fresh = await extensionsIpc()?.status({ id: packageId }).catch(() => undefined)
-    const item = fresh?.find((entry) => entry.packageId === packageId) ?? ext.store.projections?.find((entry) => entry.packageId === packageId)
+  /** 打开一个包的下一步(缺密钥先于缺授权);没有要做的就什么都不开。`scopeKey` 是那一行的安装范围("" = 所有项目):
+   *  同一个包装在全局又装在本项目时,问的是当前文件夹下的状态,取的是那一份(Codex 审查 #2000-2)。 */
+  const openHubStage = async (packageId: string, scopeKey: string, label: string, want: "prompt_api_key" | "prompt_oauth" | "any", chain: boolean) => {
+    const directory = projectDir()
+    const fresh = await extensionsIpc()?.status(directory ? { id: packageId, directory } : { id: packageId }).catch(() => undefined)
+    const same = (entry: ExtensionStatusProjectionV1) => entry.packageId === packageId && entry.scopeKey === scopeKey
+    const item = fresh?.find(same) ?? ext.store.projections?.find(same)
     const next = item ? stageOf(item, label, want, chain) : undefined
     if (next) setHubStage(next)
     return next !== undefined
@@ -652,7 +655,7 @@ export function ExtensionHub(props: {
       setHighlightPackage(result.packageId)
       await refetchPackages()
       // #2000 UX-02:市场 / 来源装上的包走同一条分步流程 —— 缺密钥或要授权就当场打开对话框。
-      void openHubStage(result.packageId, result.displayName ?? result.packageId, "any", true)
+      void openHubStage(result.packageId, "", result.displayName ?? result.packageId, "any", true)
     }
     return result
   }
@@ -846,9 +849,9 @@ export function ExtensionHub(props: {
         await refetchPackages()
         // #1994 §4.3.3:装完缺密钥 / 缺授权 ⇒ 立即打开对应的对话框(在它的管理页上);下一步只读 main 的投影。
         const installed = await extensionsIpc()?.status({ id: view.catalogId }).catch(() => undefined)
-        const next = stageNextAction(installed?.find((item) => item.packageId === view.catalogId))
+        const next = stageNextAction(installed?.find((item) => item.packageId === view.catalogId && item.scopeKey === ""))
         if (detail()?.kind === "package") { setDetail(null); setManagedPackageId(view.catalogId) }
-        if (next !== "none") void openHubStage(view.catalogId, packageCopy(view.presentation).displayName, next, true)
+        if (next !== "none") void openHubStage(view.catalogId, "", packageCopy(view.presentation).displayName, next, true)
         flash(t("codepuppy.ext.packageAddedName", { name: packageCopy(view.presentation).displayName }), "success")
       }
       const latest = await extIpc.packageDetail(view.catalogId)
@@ -1433,7 +1436,7 @@ export function ExtensionHub(props: {
       await refetchPackages()
       flash(t("codepuppy.ext.packageAddedName", { name: entry.displayName }), "success")
       // #2000 UX-02:目录条目的「+」与扩展包同一条分步流程 —— 缺密钥或要授权就当场打开对话框。
-      void openHubStage(entry.id, entry.displayName, "any", true)
+      void openHubStage(entry.id, "", entry.displayName, "any", true)
     } catch {
       setErrFor(entry.id, t("codepuppy.ext.error.installUnknown"))
     } finally {
@@ -1812,9 +1815,9 @@ export function ExtensionHub(props: {
       const item = projection()
       const problem = item ? extensionStatusWord(item)?.problem : undefined
       if (problem?.action.kind === "authorize")
-        return [{ key: "login", label: problem.action.label, separatorAfter: true, onSelect: () => void openHubStage(pack().packageId, packLabel(pack()), "prompt_oauth", false) }]
+        return [{ key: "login", label: problem.action.label, separatorAfter: true, onSelect: () => void openHubStage(pack().packageId, packScope(), packLabel(pack()), "prompt_oauth", false) }]
       if (problem?.action.kind === "configure")
-        return [{ key: "token", label: problem.action.label, separatorAfter: true, onSelect: () => void openHubStage(pack().packageId, packLabel(pack()), "prompt_api_key", false) }]
+        return [{ key: "token", label: problem.action.label, separatorAfter: true, onSelect: () => void openHubStage(pack().packageId, packScope(), packLabel(pack()), "prompt_api_key", false) }]
       return []
     }
     // 说明行只有一行;非目录来源(本地文件夹、我的插件、市场)把来源接在后面,同名的包才分得清。
@@ -1839,7 +1842,8 @@ export function ExtensionHub(props: {
     }
     // #1994 §2.2-D / #2000:行状态只读 main 的唯一投影,词只取 `extension-status-word.ts` 那一张表;
     // 只有本包自己的操作在跑才转圈。没有投影 = 不写状态,不按别的来源另推一遍。
-    const projection = () => projectionFor(ext.store.projections, pack().packageId, pack().effect?.projectPathHash ?? "")
+    const packScope = () => pack().effect?.projectPathHash ?? ""
+    const projection = () => projectionFor(ext.store.projections, pack().packageId, packScope())
     const status = () => {
       if (checkingPackage() === pack().packageId) return { tone: "progress" as const, text: "正在检查更新", state: "checking" }
       if (packBusy(pack().packageId)) return { tone: "progress" as const, text: t("codepuppy.ext.packageApplying"), state: "applying" }
@@ -1917,7 +1921,7 @@ export function ExtensionHub(props: {
               data-package-stage-action={action().kind}
               onClick={(event: MouseEvent) => {
                 event.stopPropagation()
-                void openHubStage(pack().packageId, packLabel(pack()), action().kind === "configure" ? "prompt_api_key" : "prompt_oauth", false)
+                void openHubStage(pack().packageId, packScope(), packLabel(pack()), action().kind === "configure" ? "prompt_api_key" : "prompt_oauth", false)
               }}
             >
               {action().label}
@@ -3135,7 +3139,7 @@ export function ExtensionHub(props: {
                 const done = stage()
                 setHubStage(null)
                 // 一串里还缺授权就接着问(用户取消即停)。
-                if (done.chain) void openHubStage(done.packageId, done.label, "prompt_oauth", true)
+                if (done.chain) void openHubStage(done.packageId, done.scopeKey, done.label, "prompt_oauth", true)
               }}
             />
           )}

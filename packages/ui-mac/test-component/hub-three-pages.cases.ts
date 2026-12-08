@@ -151,7 +151,11 @@ Object.defineProperty(window, "api", {
     get extensions() {
       if (projections === undefined && externalCandidates === undefined) return undefined
       return {
-        status: async () => projections ?? [],
+        // main 的读面:不带文件夹只回所有项目那一份;带文件夹连同这个文件夹的那一份一起回。
+        status: async (query?: { id?: string; directory?: string }) => (projections ?? []).filter((item) => {
+          const row = item as { packageId: string; scopeKey: string }
+          return (!query?.id || row.packageId === query.id) && (row.scopeKey === "" || !!query?.directory)
+        }),
         onStatusChanged: () => () => {},
         saveCredentials: async (input: { packageId: string; scopeKey: string }) => {
           credentialSaves.push(input)
@@ -2542,4 +2546,31 @@ test("#2000 search lists this page's installed, catalog and built-in matches fir
     search("build")
     await waitFor(() => expect(q("[data-builtin-search] [data-builtin-agent='build']")).toBeInstanceOf(HTMLElement))
   } finally { Object.assign(window.api.ext, { sourcesSearch: previous }) }
+})
+
+// Codex 审查 #2000-2:同一个包装在所有项目(已就绪)与当前项目(缺密钥)—— 点项目那一行的「填写密钥」,对话框为项目那一份打开,存进那一份。
+test("#2000 填写密钥 on the current project's copy opens the key dialog for that copy, not the ready all-projects copy", async () => {
+  reset()
+  pathname = hrefFor.directory("/work/app")
+  const hash = "a".repeat(64)
+  const base = { installedGraphDigest: "sha256:" + "d".repeat(64), displayName: "GitHub", rootComponentName: "github", version: "1.0.0", origin: "catalog" as const, desiredState: "enabled" as const, components: [{ componentId: "mcp:github-official", kind: "mcp" as const, name: "github", required: true, desiredState: "enabled" as const }] }
+  installedPackages = [{ ...base, packageId: "package:github-official" }, { ...base, packageId: "package:github-official", effect: { kind: "project", projectPath: "/work/app", projectPathHash: hash } }]
+  const ready = { auth: { kind: "not_required" }, connection: { kind: "connected", toolCount: 3 }, loaded: "loaded" }
+  const missing = { auth: { kind: "needs_api_key", missingKeys: [{ id: "mcp:github-official#TOKEN", label: "TOKEN" }] }, connection: { kind: "not_applicable" }, loaded: "loaded" }
+  projections = [
+    { ...statusOf("package:github-official", "enabled", { actions: ["reconnect", "details"], components: [mcpComponent("github", ready)] }), readiness: ready, displayName: "GitHub" },
+    { ...statusOf("package:github-official", "needs_config", { actions: ["configure", "get_api_key"], components: [mcpComponent("github", missing)] }), scopeKey: hash, readiness: missing, displayName: "GitHub" },
+  ]
+  mount("connectors")
+  const configure = () => q<HTMLButtonElement>("[data-installed-package='package:github-official'] [data-package-stage-action='configure']")
+  await waitFor(() => expect(configure()).toBeInstanceOf(HTMLButtonElement))
+  click(configure())
+  await waitFor(() => expect(q("[data-stage-api-key='package:github-official']")).toBeInstanceOf(HTMLElement))
+  const input = q<HTMLInputElement>("[data-stage-api-key] input")!
+  input.value = "tok-project"
+  input.dispatchEvent(new Event("input", { bubbles: true }))
+  await waitFor(() => expect(q<HTMLButtonElement>("[data-stage-save]")?.disabled).toBe(false))
+  q<HTMLButtonElement>("[data-stage-save]")!.click()
+  await waitFor(() => expect(credentialSaves).toHaveLength(1))
+  expect(credentialSaves[0]).toMatchObject({ packageId: "package:github-official", scopeKey: hash })
 })

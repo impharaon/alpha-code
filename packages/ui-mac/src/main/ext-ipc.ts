@@ -115,7 +115,7 @@ import { readPackageAuthorizationV1, savePackageSecretsV1, splitPackageCredentia
 
 import { createPackageUpdateChecker } from "./package-updates"
 import { missingPackagePrograms } from "./package-preflight"
-import { createPluginSources, installedPackageIdentity, suggestPluginVersion, type PreparePluginSourceResultV1 } from "./plugin-sources"
+import { candidateRuntime, createPluginSources, installedPackageIdentity, suggestPluginVersion, type PreparePluginSourceResultV1 } from "./plugin-sources"
 import { locateCommandSource } from "./plugin-command-source"
 import { locatedFiles } from "./plugin-command-fence"
 import { capturedPluginAdmission, createSourceInstaller, installCatalogFromSource } from "./install-from-source"
@@ -750,16 +750,16 @@ const pluginSources = createPluginSources({
       const loaded = await packageAdmissionDeps.loadVerifiedCatalog()
       if (loaded.source === "none") return []
       const evaluated = await evaluateCatalogPackagesForHost(loaded.catalog)
-      return evaluated.views.filter(view => view.verdict === "compatible").map(view => ({
-        id: view.catalogId, source: "catalog" as const,
-        name: loaded.catalog.usable.find(item => item.manifest.id === view.catalogId)!.manifest.name,
-        displayName: view.presentation.displayName, description: view.presentation.description,
-        kind: (() => {
-          const entries = loaded.catalog.usable.find(item => item.manifest.id === view.catalogId)!.manifest.entries
-          const kind = entries.length === 1 ? entries[0]!.kind : "plugin"
-          return kind === "mcp" || kind === "skill" || kind === "agent" ? kind : "plugin"
-        })(), upstream: { version: view.presentation.version },
-      }))
+      return evaluated.views.filter(view => view.verdict === "compatible").map(view => {
+        const manifest = loaded.catalog.usable.find(item => item.manifest.id === view.catalogId)!.manifest
+        const kind = manifest.entries.length === 1 ? manifest.entries[0]!.kind : "plugin"
+        return {
+          id: view.catalogId, source: "catalog" as const, name: manifest.name,
+          displayName: view.presentation.displayName, description: view.presentation.description,
+          kind: kind === "mcp" || kind === "skill" || kind === "agent" ? kind : "plugin" as const,
+          ...candidateRuntime(manifest), upstream: { version: view.presentation.version },
+        }
+      })
     },
     catalogPackage: async (id, version) => {
       const loaded = await packageAdmissionDeps.loadVerifiedCatalog()

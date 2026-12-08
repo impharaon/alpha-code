@@ -173,6 +173,14 @@ test("A3 bridge pairs source search and direct install replies; malformed candid
   const bad = bridge.search({ directory: "/work/a", query: "browser" })
   wire.deliver(buildSourcesSearchReply(3, { result: { ...result, candidates: [{ id: "cand_bad", source: "claude-marketplace", name: "bad", displayName: "bad", description: "bad", kind: "plugin", upstream: { token: "must-not-cross" } } as never] } }))
   expect(await bad).toMatchObject({ ok: false, reason: "error" })
+  // #2000: where a candidate runs and whether it needs sign-in reach the model; any other value does not cross.
+  const local = { id: "mcp-registry:io.github.example/blender@1.0.0", source: "mcp-registry" as const, name: "io.github.example/blender", displayName: "Blender", description: "", kind: "mcp" as const, runs: "local" as const, needsLogin: false, upstream: { serverName: "io.github.example/blender", version: "1.0.0" } }
+  const facts = bridge.search({ directory: "/work/a", query: "blender" })
+  wire.deliver(buildSourcesSearchReply(4, { result: { ...result, query: "blender", candidates: [local] } }))
+  expect(await facts).toEqual({ ok: true, result: { ...result, query: "blender", candidates: [local] } })
+  const forged = bridge.search({ directory: "/work/a", query: "blender" })
+  wire.deliver(buildSourcesSearchReply(5, { result: { ...result, query: "blender", candidates: [{ ...local, runs: "anywhere" } as never] } }))
+  expect(await forged).toMatchObject({ ok: false, reason: "error" })
 })
 
 

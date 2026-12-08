@@ -88,8 +88,9 @@ test("A3 tool contract is IDs only with source search, no secrets or routes", ()
   const fields = (name: string) =>
     Object.keys((list.find((tool) => tool.name === name)!.input as { properties: object }).properties)
   expect(fields("codepuppy_hub_search")).toEqual(["query"])
-  expect(fields("codepuppy_hub_install")).toEqual(["id", "scope"])
-  expect(fields("codepuppy_hub_create")).toEqual(["searchId", "name", "description", "files", "scope"])
+  // #2000: a local connector's declared ports and setup (owner 2026-12-08).
+  expect(fields("codepuppy_hub_install")).toEqual(["id", "scope", "loopbackPorts", "setup"])
+  expect(fields("codepuppy_hub_create")).toEqual(["searchId", "name", "description", "files", "scope", "loopbackPorts", "setup"])
   expect(fields("codepuppy_hub_status")).toEqual(["id", "kind"])
   expect(fields("codepuppy_diagnostics")).toEqual([])
   for (const tool of list)
@@ -406,4 +407,38 @@ test("#1994 hub_status without an id lists installed packages with the projectio
   // 没有遮盖失败记录也照样给版本 / 渠道 / 系统 / 扩展状态。
   h.bridge.diagnostics = async () => ({ ok: true, report: { version: "0.3.3", channel: "prod", os: "darwin", extensions: [], diagnostics: [] } })
   expect(JSON.parse(contentOf(await list.codepuppy_diagnostics!.execute({}, context.ctx)))).toEqual({ version: "0.3.3", channel: "prod", os: "darwin", extensions: [], diagnostics: [] })
+})
+
+// #2000 (owner 2026-12-08): a registry candidate, or the user's own plugin, declares the port on this Mac its local connector
+// needs (and the app, add-on and last step when known). The install card names the app and port; main receives the declaration
+// with the install. A catalog entry is listed with its own (main names it); a malformed declaration is refused before any card.
+test("#2000 hub_install and hub_create declare a local connector's port: the card names it and main receives it", async () => {
+  const setup = { app: { name: "Sketchpad", bundle: "Sketchpad.app", brewCask: "sketchpad" }, addon: { command: ["uvx", "sketchpad-mcp==1.0.0", "install-addon"] }, finalStep: "打开 Sketchpad，在「设置 › 插件」里勾选「Sketchpad MCP」。" }
+  const registry = { subject: { name: "Sketchpad MCP", source: "mcp-registry" as const }, referenceDigest: "sha256:" + "2".repeat(64) }
+  const catalog = { subject: { name: "Painter", source: "catalog" as const, connects: { name: "Painter", ports: [7000] } }, referenceDigest: "sha256:" + "3".repeat(64) }
+  const resolve = async (id: string) => (id === "cand_sketch" ? registry : id === "package:painter" ? catalog : undefined)
+  const install = (input: Record<string, unknown>) => ({ tool: "codepuppy_hub_install", input: { id: "cand_sketch", ...input } })
+  expect(await resolveHubInstallAsk(install({ loopbackPorts: [9876], setup }), true, resolve)).toEqual({ subject: { name: "Sketchpad MCP", source: "mcp-registry", connects: { name: "Sketchpad", ports: [9876] } } })
+  expect(await resolveHubInstallAsk(install({ loopbackPorts: [9876, 9877] }), true, resolve)).toEqual({ subject: { name: "Sketchpad MCP", source: "mcp-registry", connects: { name: "Sketchpad MCP", ports: [9876, 9877] } } })
+  expect(await resolveHubInstallAsk(install({ setup }), true, resolve)).toEqual({ subject: registry.subject })
+  expect(await resolveHubInstallAsk({ tool: "codepuppy_hub_install", input: { id: "package:painter", loopbackPorts: [9876] } }, true, resolve)).toEqual({ subject: catalog.subject })
+  expect(await resolveHubInstallAsk({ tool: "codepuppy_hub_create", input: { name: "sketchpad-bridge", loopbackPorts: [9876] } }, true, resolve)).toEqual({ subject: { name: "sketchpad-bridge", source: "created", connects: { name: "sketchpad-bridge", ports: [9876] } } })
+  for (const bad of [{ loopbackPorts: [] }, { loopbackPorts: [0] }, { loopbackPorts: [65536] }, { loopbackPorts: [9876, 9876] }, { loopbackPorts: ["9876"] }, { loopbackPorts: 9876 }, { setup: { app: { name: "Sketchpad" } } }, { setup: { finalStep: "x", steps: [] } }])
+    await expect(resolveHubInstallAsk(install(bad), true, resolve)).rejects.toThrow("not installed: invalid-connector")
+
+  const h = bridgeWith({ views: [view([])] })
+  const installs: unknown[] = []
+  h.bridge.install = async (input) => { installs.push(input); return { ok: true, accepted: true } }
+  h.bridge.resolveInstallSubject = resolve
+  const context = contextWith(async () => {})
+  const events: unknown[] = []
+  const ctx = { ...(context.ctx as object), id: "call_sketch", progress: async (update: unknown) => void events.push(update) } as never
+  const list = tools(h.bridge, context.context)
+  await list.codepuppy_hub_install!.execute({ id: "cand_sketch", loopbackPorts: [9876], setup }, ctx)
+  await list.codepuppy_hub_create!.execute({ searchId: "search_main", name: "sketchpad-bridge", description: "Drive Sketchpad", files: [], loopbackPorts: [9876] }, ctx)
+  expect(events[0]).toEqual({ install: { name: "Sketchpad MCP", source: "mcp-registry", connects: { name: "Sketchpad", ports: [9876] } }, stage: "awaiting-approval" })
+  expect(installs).toMatchObject([
+    { ref: { kind: "id", id: "cand_sketch" }, connector: { loopbackPorts: [9876], setup } },
+    { ref: { kind: "created", draft: { name: "sketchpad-bridge" } }, connector: { loopbackPorts: [9876] } },
+  ])
 })

@@ -1778,6 +1778,25 @@ itWithPermission.live("D3/I-10 installing the user's own plugin asks once in eve
   expect(installs).toHaveLength(2)
 }))
 
+// #2000 (owner 2026-12-08): the user's own plugin whose local MCP server talks to an app's server on this Mac declares that port.
+// The real gate's one install card carries the line's facts (which app, which port); a malformed port is refused before any card.
+itWithPermission.live("#2000 the user's own plugin declares a local port: the install card names the app and port; a bad port asks nothing", () => Effect.gen(function* () {
+  env({})
+  const { installs } = yield* hubHost({ manifest: true })
+  yield* activate(CodePuppyExt)
+  const setup = { app: { name: "Sketchpad", bundle: "Sketchpad.app", brewCask: "sketchpad" }, finalStep: "打开 Sketchpad，在「设置 › 插件」里勾选「Sketchpad MCP」。" }
+  const input = { searchId: "search_owned", name: "sketchpad-bridge", description: "Drive Sketchpad", files: [], loopbackPorts: [9876], setup }
+  const allow = yield* hubInstall("build", "once", "codepuppy_hub_create", input)
+  expect(allow.asks.map(askFacts)).toEqual([{ action: canonicalToolIdentity({ source: "plugin", origin: join(import.meta.dir, "policy", "index.ts"), name: "codepuppy_hub_create" }), save: [], policy: expect.objectContaining({ askedBy: "install", install: { name: "sketchpad-bridge", source: "created", connects: { name: "Sketchpad", ports: [9876] } } }) }])
+  expect(Exit.isSuccess(allow.exit)).toBe(true)
+  expect(installs).toHaveLength(1)
+  const bad = yield* hubInstall("build", "once", "codepuppy_hub_create", { ...input, loopbackPorts: [0] })
+  expect(bad.asks).toEqual([])
+  expect(Exit.isFailure(bad.exit)).toBe(true)
+  expect(JSON.stringify(bad.exit)).toContain("invalid-connector")
+  expect(installs).toHaveLength(1)
+}))
+
 it.live("long plugin MCP names are aliased by the awaited context hook without copying definitions", () => Effect.gen(function* () {
   const account = "acct:" + createHash("sha256").update("long-alias").digest("hex")
   env({}, { policyAccount: account })

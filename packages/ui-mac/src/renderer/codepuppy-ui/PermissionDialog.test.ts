@@ -773,6 +773,34 @@ describe("#1994 三键卡:始终允许按请求种类写进设置", () => {
     }
   })
 
+  // #2000(owner 2026-12-08):要连这台 Mac 上端口的本机连接器(注册表候选、自制插件或目录条目),同一张安装卡多一行人话 ——
+  // 连哪个应用、哪个端口;不加步骤、开关或确认。形状不对(端口越界、名称为空)就不写这一行。
+  test("#2000 安装卡:本机连接器要连的应用与端口多写一行,形状不对不写", async () => {
+    const own = {
+      canonical: "plugin:/Applications/Code Puppy.app/Contents/Resources/codepuppy-ext/plugin.js:codepuppy_hub_install",
+      identity: { source: "plugin", origin: "/Applications/Code Puppy.app/Contents/Resources/codepuppy-ext/plugin.js", name: "codepuppy_hub_install" },
+      authority: { kind: "codepuppy-bundled", bindingId: "plugin:codepuppy-ext", evidenceDigest: `sha256:${"a".repeat(64)}` },
+    }
+    const cases = [
+      { install: { name: "Sketchpad MCP", source: "mcp-registry", connects: { name: "Sketchpad", ports: [9876] } }, line: "它会连接本机的 Sketchpad（端口 9876）" },
+      { install: { name: "sketchpad-bridge", source: "created", connects: { name: "sketchpad-bridge", ports: [9876, 9877] } }, line: "它会连接本机的 sketchpad-bridge（端口 9876、9877）" },
+      { install: { name: "Sketchpad MCP", source: "mcp-registry", connects: { name: "Sketchpad", ports: [0] } }, line: undefined },
+      { install: { name: "Sketchpad MCP", source: "mcp-registry", connects: { name: " ", ports: [9876] } }, line: undefined },
+      { install: { name: "Context7", source: "claude-marketplace" }, line: undefined },
+    ]
+    for (const item of cases) {
+      document.body.replaceChildren()
+      const permissionRequest = v1Identity("ruleset", { askedBy: "install", bindingDigest: undefined, install: item.install }, "build", own, null)
+      const { dispose } = mount(async (command) => receipt(command, permissionRequest), permissionRequest)
+      await flush()
+      expect(verbOf()).toBe("安装")
+      expect(targetOf()).toBe(item.install.name)
+      expect(card().querySelector("[data-permission-install-connects]")?.textContent).toBe(item.line)
+      expect(decisions()).toEqual(["deny", "allow_once"])
+      dispose()
+    }
+  })
+
   test("I-10 来源不认识或名称缺失、或工具不是随附的安装工具:不画安装行(不冒称来源)", async () => {
     const own = {
       canonical: "plugin:/x/plugin.js:codepuppy_hub_install",

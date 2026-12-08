@@ -1169,9 +1169,13 @@ const sidecarHostDeps: Parameters<typeof createCodePuppySidecarHost>[0] = {
     },
     searchSources: (query) => pluginSources.searchSources(query),
     install: async (request) => {
-      const source = request.ref.kind === "created"
-        ? { kind: "created" as const, draft: request.ref.draft }
+      // #2000: what the assistant declares for a local connector applies to a source candidate or its own plugin; a catalog
+      // entry keeps the declarations it was listed with.
+      const declared = request.connector ? { connector: request.connector } : {}
+      const resolved = request.ref.kind === "created"
+        ? { kind: "created" as const, draft: request.ref.draft, ...declared }
         : await pluginSources.resolveInstallSource(request.ref.id)
+      const source = resolved?.kind === "candidate" ? { ...resolved, ...declared } : resolved
       if (!source) return { ok: false, code: "unknown-id", detail: "The ID was not issued by the application" }
       await ledgerReady
       const result = await trackedInstall({ requestId: request.requestId, source, effect: request.scope === "all-projects" ? { kind: "all-projects" } : { kind: "project", directory: request.directory }, via: "chat" })

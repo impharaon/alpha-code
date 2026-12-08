@@ -1335,6 +1335,7 @@ export const dict = {
   "codepuppy.permission.failedFallback": "权限决定提交失败",
   "codepuppy.permission.verbTool": "使用工具",
   "codepuppy.permission.verbInstall": "安装",
+  "codepuppy.permission.installConnects": "它会连接本机的 {{name}}（端口 {{ports}}）",
   "codepuppy.permission.verbBash": "运行命令",
   "codepuppy.permission.verbEdit": "改文件",
   "codepuppy.permission.verbExternalDirectory": "访问项目以外的文件夹",

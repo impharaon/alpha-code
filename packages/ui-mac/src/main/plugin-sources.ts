@@ -29,18 +29,26 @@ export type CandidateV1 = {
   needsLogin?: boolean
   /** #2000: the app, add-on and last user step a local connector in it needs, as its catalog entry declares (kernel revision 6). */
   setup?: ConnectorSetup
+  /** #2000: the loopback ports on this Mac its local connector reaches (an app add-on's server), as the package declares. */
+  loopbackPorts?: number[]
   upstream: { repository?: string; commit?: string; path?: string; serverName?: string; version?: string; npm?: string }
 }
 /**
- * #2000: `runs` / `needsLogin` read from the package install would produce, and the `setup` its local connector declares; a
- * package with no entries says none of them.
+ * #2000: `runs` / `needsLogin` read from the package install would produce, and the `setup` and `loopbackPorts` its local
+ * connector declares; a package with no entries says none of them.
  */
-export function candidateRuntime(pkg: Pick<PluginPackageV2, "entries" | "secrets">): Pick<CandidateV1, "runs" | "needsLogin" | "setup"> {
+export function candidateRuntime(pkg: Pick<PluginPackageV2, "entries" | "secrets">): Pick<CandidateV1, "runs" | "needsLogin" | "setup" | "loopbackPorts"> {
   if (!pkg.entries.length) return {}
   const hosted = pkg.entries.some((entry) => entry.kind === "cloud" || (entry.kind === "mcp" && entry.transport !== "stdio"))
   const login = pkg.secrets.length > 0 || pkg.entries.some((entry) => entry.kind === "mcp" && entry.transport !== "stdio" && !!entry.oauth && entry.oauth.required)
-  const setup = pkg.entries.find((entry) => entry.kind === "mcp" && entry.transport === "stdio" && entry.setup)
-  return { runs: hosted ? "cloud" : "local", needsLogin: login, ...(setup?.kind === "mcp" && setup.transport === "stdio" && setup.setup ? { setup: setup.setup } : {}) }
+  const local = pkg.entries.flatMap((entry) => (entry.kind === "mcp" && entry.transport === "stdio" ? [entry] : []))
+  const setup = local.find((entry) => entry.setup)?.setup
+  const ports = local.find((entry) => entry.loopbackPorts?.length)?.loopbackPorts
+  return { runs: hosted ? "cloud" : "local", needsLogin: login, ...(setup ? { setup } : {}), ...(ports ? { loopbackPorts: [...ports] } : {}) }
+}
+/** #2000: the install card's line for a candidate whose local connector reaches ports on this Mac: the app it names, else itself. */
+export function candidateConnects(candidate: Pick<CandidateV1, "displayName" | "setup" | "loopbackPorts">): { name: string; ports: number[] } | undefined {
+  return candidate.loopbackPorts?.length ? { name: candidate.setup?.app?.name ?? candidate.displayName, ports: [...candidate.loopbackPorts] } : undefined
 }
 export type SourceSearchResultV1 = { searchId: string; query: string; sources: SourceStatusV1[]; candidates: CandidateV1[] }
 export const PLUGIN_SOURCE_ORDER: readonly PluginSourceIdV1[] = ["catalog", "claude-marketplace", "codex-marketplace", "opencode-npm", "mcp-registry"]
@@ -568,14 +576,16 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
      * #1994 AC-01:main 核实的安装主题 —— 名字与来源来自已验 catalog、本 sidecar 发过的候选或官方市场坐标,
      * 不依赖搜索缓存。referenceDigest 绑定「这个 ID 解析到的那份主题」,审批卡与安装请求据此对得上。
      */
-    async installSubjectFor(id: string): Promise<{ ok: true; subject: { name: string; source: PluginSourceIdV1 }; referenceDigest: string } | { ok: false; code: "unknown_entry" | "unavailable" }> {
-      const digest = (subject: { name: string; source: PluginSourceIdV1 }) => "sha256:" + createHash("sha256").update(JSON.stringify([id, subject.source, subject.name])).digest("hex")
+    async installSubjectFor(id: string): Promise<{ ok: true; subject: { name: string; source: PluginSourceIdV1; connects?: { name: string; ports: number[] } }; referenceDigest: string } | { ok: false; code: "unknown_entry" | "unavailable" }> {
+      const digest = (subject: { name: string; source: PluginSourceIdV1; connects?: { name: string; ports: number[] } }) => "sha256:" + createHash("sha256").update(JSON.stringify([id, subject.source, subject.name, ...(subject.connects ? [subject.connects] : [])])).digest("hex")
+      // #2000: a package whose local connector declares loopback ports says so on the card.
+      const named = (candidate: CandidateV1, source: PluginSourceIdV1) => { const connects = candidateConnects(candidate); return { name: candidate.displayName, source, ...(connects ? { connects } : {}) } }
       const issued = [...candidates.values()].find(entry => entry.candidate.id === id)
-      if (issued && issued.kind !== "captured") { const subject = { name: issued.candidate.displayName, source: issued.candidate.source }; return { ok: true, subject, referenceDigest: digest(subject) } }
-      let catalog: readonly { id: string; displayName: string }[]
+      if (issued && issued.kind !== "captured") { const subject = named(issued.candidate, issued.candidate.source); return { ok: true, subject, referenceDigest: digest(subject) } }
+      let catalog: readonly CandidateV1[]
       try { catalog = catalogRows.has(id) ? [catalogRows.get(id)!] : await deps.catalog() } catch { return { ok: false, code: "unavailable" } }
       const row = catalog.find(item => item.id === id)
-      if (row) { const subject = { name: row.displayName, source: "catalog" as const }; return { ok: true, subject, referenceDigest: digest(subject) } }
+      if (row) { const subject = named(row, "catalog"); return { ok: true, subject, referenceDigest: digest(subject) } }
       if (!isCoordinate(id)) return { ok: false, code: "unknown_entry" }
       try {
         const resolved = await resolveCoordinate(id)

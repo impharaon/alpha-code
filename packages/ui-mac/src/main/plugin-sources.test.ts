@@ -1142,3 +1142,19 @@ test("#2000 a candidate carries its local connector's setup; a package without o
   expect(candidateRuntime({ entries: [{ ...stdio, setup }], secrets: [] } as never)).toEqual({ runs: "local", needsLogin: false, setup })
   expect(candidateRuntime({ entries: [stdio], secrets: [] } as never)).toEqual({ runs: "local", needsLogin: false })
 })
+
+// #2000 (owner 2026-12-08): a catalog connector that reaches an app's server on this Mac says so on the install card — the app
+// its setup names (else the entry itself) and the declared ports; an entry without ports adds no line.
+test("#2000 a catalog connector's declared ports name the app and port on the install card", async () => {
+  const { candidateRuntime, createPluginSources } = await sourcesModule()
+  const setup = { app: { name: "Sketchpad", bundle: "Sketchpad.app", brewCask: "sketchpad" }, finalStep: "打开 Sketchpad，在「设置 › 插件」里勾选「Sketchpad MCP」。" }
+  const stdio = { id: "mcp:sketchpad", kind: "mcp", sourcePath: "s.json", sourceName: "sketchpad", transport: "stdio", command: [["uvx"], ["sketchpad-mcp==1.0.0"]], environment: {}, loopbackPorts: [9876] } as const
+  const runtime = candidateRuntime({ entries: [{ ...stdio, setup }], secrets: [] } as never)
+  expect(runtime).toEqual({ runs: "local", needsLogin: false, setup, loopbackPorts: [9876] })
+  const row = (id: string, displayName: string, extra: object) => ({ id, source: "catalog" as const, name: id, displayName, description: "", kind: "mcp" as const, upstream: {}, ...extra })
+  const sources = createPluginSources({ catalog: async () => [row("mcp:sketchpad", "Sketchpad MCP", runtime), row("mcp:painter", "Painter", { loopbackPorts: [7000, 7001] }), row("mcp:notes", "Notes", { runs: "local" })], fetch: fixtureFetch })
+  expect((await sources.installSubjectFor("mcp:sketchpad"))).toMatchObject({ ok: true, subject: { name: "Sketchpad MCP", source: "catalog", connects: { name: "Sketchpad", ports: [9876] } } })
+  expect((await sources.installSubjectFor("mcp:painter"))).toMatchObject({ ok: true, subject: { connects: { name: "Painter", ports: [7000, 7001] } } })
+  const plain = await sources.installSubjectFor("mcp:notes")
+  expect(plain.ok && plain.subject).toEqual({ name: "Notes", source: "catalog" })
+})

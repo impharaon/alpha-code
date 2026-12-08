@@ -1,7 +1,9 @@
-import type { EnvironmentForward, McpTimeouts } from "@codepuppy/kernel"
+import type { ConnectorSetup, EnvironmentForward, McpTimeouts } from "@codepuppy/kernel"
 export type EffectScopeV1 = { kind: "all-projects" } | { kind: "project"; directory: string }
 export type CreatedPluginDraftV1 = { searchId: string; name: string; description: string; files: { path: string; text: string }[] }
-export type InstallSourceRefV1 = { kind: "catalog"; catalogId: string } | { kind: "candidate"; candidateId: string } | { kind: "folder" } | { kind: "created"; draft: CreatedPluginDraftV1 }
+/** #2000: what the installer declares for the package's one local connector (a source candidate's or the user's own plugin's). */
+export type ConnectorDeclarationV1 = { loopbackPorts?: number[]; setup?: ConnectorSetup }
+export type InstallSourceRefV1 = { kind: "catalog"; catalogId: string } | { kind: "candidate"; candidateId: string; connector?: ConnectorDeclarationV1 } | { kind: "folder" } | { kind: "created"; draft: CreatedPluginDraftV1; connector?: ConnectorDeclarationV1 }
 export type InstallRequestV1 = { requestId: string; source: InstallSourceRefV1; effect: EffectScopeV1; via: "hub" | "chat" }
 export type NotRunningReasonV1 = "kind-not-supported-yet" | "needs-plugin-files" | "unresolved-app-id" | "native-js-plugin" | "invalid-definition" | "missing-entry" | "unavailable-trigger" | "unsupported-host-capability" | "unsupported-setting"
 export type PackageNotRunningV1 = { kind: string; sourceName: string; reason: NotRunningReasonV1 }

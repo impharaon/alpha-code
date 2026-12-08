@@ -26,7 +26,7 @@ import {
 } from "../design-system"
 import { permissionRiskOf } from "./permission-risk"
 import type { RiskTagLevel } from "./RiskTag"
-import { t } from "../i18n"
+import { currentLocale, t } from "../i18n"
 import "./key-value-list.css"
 import "./permission-dialog.css"
 
@@ -219,6 +219,7 @@ export function PermissionDialog(props: {
             </Show>
           </Show>
           <Show when={what.delegate && what.line?.detail}>{(detail) => <small>{detail()}</small>}</Show>
+          <Show when={what.connects}>{(line) => <small data-permission-install-connects="">{line()}</small>}</Show>
         </div>
         <For each={directoryDescription()?.targets}>{(target) => <span hidden data-permission-real-directory>{target.realDirectory}</span>}</For>
         <Show when={directoryFailure()}>
@@ -548,7 +549,7 @@ function requestWhat(
   request: PermissionV2Request,
   approval: ReturnType<typeof permissionApprovalOf>,
   facts: ReturnType<typeof permissionRequestFacts>,
-): { verb: I18nKey; line?: { title: string; detail?: string }; delegate: boolean; provenance: string; remote: boolean } {
+): { verb: I18nKey; line?: { title: string; detail?: string }; delegate: boolean; provenance: string; remote: boolean; connects?: string } {
   const local = { provenance: t("codepuppy.permission.local"), remote: false }
   if (approval.kind === "project" || approval.kind === "every-time") {
     const tool = approvalToolOf({
@@ -559,7 +560,8 @@ function requestWhat(
     })
     // BR-10:助手发起的安装 —— Code Puppy 随附的安装工具,卡上只写要装的名称与真实来源(不写工具、编号或组件清单)。
     const install = tool?.source === "builtin" ? installSubjectOf(request) : undefined
-    if (install) return { verb: "codepuppy.permission.verbInstall", line: { title: install.name, detail: t(install.sourceKey) }, delegate: false, provenance: t(install.sourceKey), remote: false }
+    if (install) return { verb: "codepuppy.permission.verbInstall", line: { title: install.name, detail: t(install.sourceKey) }, delegate: false, provenance: t(install.sourceKey), remote: false,
+      ...(install.connects ? { connects: t("codepuppy.permission.installConnects", { name: install.connects.name, ports: install.connects.ports.join(currentLocale() === "zh" || currentLocale() === "zht" ? "、" : ", ") }) } : {}) }
     const source = tool ? t(PROVENANCE_SOURCE_KEYS[tool.source]) : ""
     const remote = tool?.location.kind === "remote"
     const detail = tool ? (tool.location.kind === "remote" ? `${source} · ${tool.location.host}` : source) : ""
@@ -586,12 +588,18 @@ function requestWhat(
   }
 }
 
-/** 执行闸写进安装请求的名称与来源(`metadata.policy.install`,packages/ext/src/policy/gate.ts `confirm`);缺项或来源不认识 ⇒ 不画安装行。 */
+/**
+ * 执行闸写进安装请求的名称与来源(`metadata.policy.install`,packages/ext/src/policy/gate.ts `confirm`);缺项或来源不认识 ⇒ 不画安装行。
+ * #2000:它的本机连接器要连这台 Mac 上的端口时(`connects`),卡上多一行写明连哪个应用、哪些端口;形状不对就不写这一行。
+ */
 function installSubjectOf(request: PermissionV2Request) {
   const install = errorRecord(errorRecord(request.metadata?.policy)?.install)
   const name = typeof install?.name === "string" && install.name.trim() ? install.name : undefined
   const sourceKey: I18nKey | undefined = installSourceLabelKey(install?.source)
-  return name && sourceKey ? { name, sourceKey } : undefined
+  const connects = errorRecord(install?.connects)
+  const target = typeof connects?.name === "string" && connects.name.trim() ? connects.name : undefined
+  const ports = Array.isArray(connects?.ports) && connects.ports.length && connects.ports.every((port) => Number.isSafeInteger(port) && port >= 1 && port <= 65535) ? (connects.ports as number[]) : undefined
+  return name && sourceKey ? { name, sourceKey, ...(target && ports ? { connects: { name: target, ports } } : {}) } : undefined
 }
 
 /** 资源行:外部文件夹去掉末尾通配(与「将记住」同一写法),其余原样。 */

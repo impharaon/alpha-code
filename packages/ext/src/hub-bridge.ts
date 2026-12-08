@@ -88,8 +88,11 @@ export type HubPort = {
 const CLOUD_ACCESS_REFRESH_MS = 2_000
 export type BridgeFailure = { ok: false; reason: "unavailable" | "timeout" | "error"; detail: string }
 
-/** BR-10:审批卡上「要装什么」—— main 在搜索结果里给出的名称与真实来源(自制插件为 `created`)。 */
-export type HubInstallSubject = { readonly name: string; readonly source: PluginSourceIdV1 | "created" }
+/**
+ * BR-10:审批卡上「要装什么」—— main 在搜索结果里给出的名称与真实来源(自制插件为 `created`)。
+ * #2000:它的本机连接器要连这台 Mac 上的端口时,`connects` 是卡上多出的那一行(连哪个应用、哪些端口)。
+ */
+export type HubInstallSubject = { readonly name: string; readonly source: PluginSourceIdV1 | "created"; readonly connects?: { readonly name: string; readonly ports: readonly number[] } }
 
 type VideoAction = VideoBridgeRequest extends infer Request ? Request extends VideoBridgeRequest ? Omit<Request,"type"|"id"> : never : never
 

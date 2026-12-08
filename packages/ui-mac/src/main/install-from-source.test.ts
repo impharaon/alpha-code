@@ -1293,3 +1293,81 @@ test("connector credentials reject hardlinks to auth and environment without rea
       readFile: () => { throw Error("must not read deny-only file") } })).toEqual({ environment: { TOKEN: "" } })
   }
 }))
+
+// #2000 (owner 2026-12-08, real sandbox-exec with the production profile): a local connector from the registry, and the user's
+// own plugin, may declare the port on this Mac it needs. Installed through the real installer, each connector's own launch is
+// granted it and reaches it; the same launch cannot reach a port it did not declare, the assistant's shell cannot reach the
+// declared one, and a launch that differs from the installed entry's gets no grant.
+test.skipIf(process.platform !== "darwin")("#2000 a registry candidate and the user's own plugin declare a local port; only their installed launch reaches it", () => installerHarness(async h => {
+  const net = await import("node:net")
+  const { spawnSync } = await import("node:child_process")
+  const { createRequire } = await import("node:module")
+  const { dirname, resolve } = await import("node:path")
+  const { renderProcessFenceProfile, resolveEngineRoots } = await import("./process-fence-profile")
+  const { connectorLoopback } = await import("./connector-launch-sidecar")
+  const { createSourceInstaller } = await import("./install-from-source")
+  const listen = () => new Promise<import("node:net").Server>((done) => { const server = net.createServer((socket) => socket.end()); server.listen(0, "127.0.0.1", () => done(server)) })
+  const [declared, undeclared] = [await listen(), await listen()]
+  const port = (server: import("node:net").Server) => (server.address() as import("node:net").AddressInfo).port
+  const require = createRequire(import.meta.url)
+  const electronPackage = dirname(require.resolve("electron/package.json"))
+  const node = join(electronPackage, "dist", readFileSync(join(electronPackage, "path.txt"), "utf8").trim())
+  const probe = 'const s=require("node:net").connect({host:"127.0.0.1",port:Number(process.argv[1])});s.on("connect",()=>{console.log("connected");s.destroy()});s.on("error",e=>console.log(e.code))'
+  const launch = [node, "-e", probe, String(port(declared))]
+  const server = { name: "io.github.example/sketchpad-mcp", title: "Sketchpad MCP", description: "Drive the Sketchpad app on this Mac", version: "1.0.0", packages: [{ registryType: "npm", identifier: "sketchpad-mcp", version: "1.0.0", transport: { type: "stdio" } }] }
+  const record = { server, _meta: { "io.modelcontextprotocol.registry/official": { status: "active", isLatest: true } } }
+  const sources = createPluginSources({ catalog: async () => [], fetch: async (url) =>
+    url.startsWith("https://registry.modelcontextprotocol.io/v0.1/servers?") ? Response.json({ servers: [record], metadata: { count: 1 } })
+      : url === "https://registry.modelcontextprotocol.io/v0.1/servers/io.github.example%2Fsketchpad-mcp/versions/1.0.0" ? Response.json(record)
+        : fixtureFetch(url) })
+  const install = createSourceInstaller({ sources, userDataPath: h.temporary, catalogInstall: async () => ({ ok: false, code: "unknown-id", detail: "no catalog" }), activateMcp: async () => {}, reloadSkills: () => {} })
+  const search = await sources.searchSources("sketchpad")
+  const candidate = search.candidates.find((entry) => entry.source === "mcp-registry")!
+  expect(candidate).toMatchObject({ name: "io.github.example/sketchpad-mcp", runs: "local" })
+  const setup = { app: { name: "Sketchpad", bundle: "Sketchpad.app", brewCask: "sketchpad" }, addon: { command: ["uvx", "sketchpad-mcp==1.0.0", "install-addon"] }, finalStep: "打开 Sketchpad，在「设置 › 插件」里勾选「Sketchpad MCP」。" }
+  const all = { kind: "all-projects" as const }
+  expect(await install({ requestId: "declared_registry", source: { kind: "candidate", candidateId: candidate.id, connector: { loopbackPorts: [port(declared)], setup } }, effect: all, via: "chat" })).toMatchObject({ ok: true })
+  const draft = { searchId: search.searchId, name: "sketchpad-bridge", description: "Drive Sketchpad on this Mac", files: [{ path: ".mcp.json", text: JSON.stringify({ mcpServers: { "sketchpad-bridge": { command: node, args: launch.slice(1), env: { ELECTRON_RUN_AS_NODE: "1" } } } }) }] }
+  expect(await install({ requestId: "declared_created", source: { kind: "created", draft, connector: { loopbackPorts: [port(declared)] } }, effect: all, via: "chat" })).toMatchObject({ ok: true, source: { kind: "created" } })
+  // A declaration needs the package's one local connector: a skills-only draft is refused, nothing is written for it.
+  expect(await install({ requestId: "declared_nothing", source: { kind: "created", draft: ownDraft(search.searchId, "no-connector"), connector: { loopbackPorts: [port(declared)] } }, effect: all, via: "chat" })).toMatchObject({ ok: false, code: "invalid-draft" })
+
+  const snapshot = readRuntimeSnapshot(h.root)
+  const hostOf = (sourceName: string) => snapshot!.packages.flatMap((pkg) => pkg.entries).find((item) => item.entry.sourceName === sourceName)!
+  const registry = hostOf("sketchpad-mcp")
+  const created = hostOf("sketchpad-bridge")
+  expect([registry.entry, created.entry]).toMatchObject([{ loopbackPorts: [port(declared)], setup }, { loopbackPorts: [port(declared)] }])
+  const grants: { command: string; args: readonly string[]; ports: readonly number[] }[] = []
+  const loopback = connectorLoopback({ snapshot: () => readRuntimeSnapshot(h.root), grant: (command, args, ports) => { grants.push({ command, args, ports }); return { environment: {}, revoke() {} } } })
+  const configured = (hostName: string) => { const leaf = persistedMcp(h.root, hostName) as { command: string[]; environment?: Record<string, string> }; return { command: leaf.command, environment: leaf.environment ?? {} } }
+  // The registry entry's own launch, prepared by core into the program that runs (here the probe); the created entry runs as written.
+  expect(configured(registry.hostName!).command).toEqual(["npx", "-y", "sketchpad-mcp@1.0.0"])
+  loopback({ directory: h.temporary, server: registry.hostName!, attempt: "1" }, configured(registry.hostName!), launch)
+  loopback({ directory: h.temporary, server: created.hostName!, attempt: "1" }, configured(created.hostName!), launch)
+  const changed = configured(created.hostName!)
+  expect(loopback({ directory: h.temporary, server: created.hostName!, attempt: "2" }, { ...changed, command: [...changed.command, "--other"] }, launch)).toBeUndefined()
+  expect(grants).toEqual([{ command: node, args: launch.slice(1), ports: [port(declared)] }, { command: node, args: launch.slice(1), ports: [port(declared)] }])
+
+  const scratch = realpathSync(mkdtempSync(join(tmpdir(), "codepuppy-declared-port-")))
+  try {
+    const built = await Bun.build({ entrypoints: [resolve(import.meta.dir, "../../test-fixtures/process-fence/declared-port-driver.ts")], outdir: scratch, naming: "[name].js", target: "node", format: "esm" })
+    expect(built.success, String(built.logs)).toBe(true)
+    const profile = renderProcessFenceProfile({ workspaces: [scratch], codepuppyGlobalRoot: join(scratch, "global"), userDataPath: scratch, stateHome: scratch, roots: resolveEngineRoots({}, homedir()), egressProxyPort: 4443, homebrewFence: [], configFence: [], credentialStores: [] })
+    const electron = { ELECTRON_RUN_AS_NODE: "1" }
+    const otherPort = [node, "-e", probe, String(port(undeclared))]
+    const runs = {
+      registryConnector: { file: grants[0]!.command, args: grants[0]!.args, env: electron, grant: grants[0]!.ports },
+      createdConnector: { file: grants[1]!.command, args: grants[1]!.args, env: electron, grant: grants[1]!.ports },
+      undeclaredPort: { file: node, args: otherPort.slice(1), env: electron, grant: grants[1]!.ports },
+      assistantShell: { file: "/bin/sh", args: ["-c", `"$0" -e '${probe}' ${port(declared)}`, node], env: electron },
+      changedLaunch: { file: node, args: [...launch.slice(1), "--other"], env: electron },
+    }
+    const run = spawnSync(node, [join(scratch, "declared-port-driver.js")], { cwd: scratch, env: { ...process.env, ...electron }, input: JSON.stringify({ profile, runs }), encoding: "utf8", timeout: 20_000 })
+    expect(run.status, run.stdout + run.stderr).toBe(0)
+    expect(JSON.parse(run.stdout.trim().split("\n").at(-1)!)).toEqual({ registryConnector: "connected", createdConnector: "connected", undeclaredPort: "EPERM", assistantShell: "EPERM", changedLaunch: "EPERM" })
+  } finally {
+    declared.close()
+    undeclared.close()
+    rmSync(scratch, { recursive: true, force: true })
+  }
+}), 40_000)

@@ -13,12 +13,15 @@
  *     resource, a skill) is a use that starts it. A listing missing any of those parts is not known yet.
  *   · A remembered listing that cannot be read or has the wrong shape counts as never seen: that connector starts once
  *     and its listing is written again. Other connectors are not affected.
+ *   · Every engine on this machine (the interactive one, automation) shares the file; each write merges onto what is on
+ *     disk under the cross-process lock, so no engine drops what another remembered.
  *   · Until a start fails, such a connector reads as ready: there is no "not started" state for the user to read.
  *   · Remote connectors are unchanged: they have no local process and their sign-in state must stay truthful.
  */
 import { tryCodePuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import { canonicalJsonDigest } from "@opencode/util/codepuppy-hash"
 import type { McpSkill } from "@opencode/util/codepuppy-skill-consent"
+import { Flock } from "@opencode/util/flock"
 import { Effect } from "effect"
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import path from "node:path"
@@ -69,24 +72,36 @@ export function rememberedListings(file: string | undefined) {
 }
 
 function open(file: string) {
-  const entries = new Map<string, RememberedListing>(Object.entries(read(file)))
+  let entries = new Map<string, RememberedListing>(Object.entries(read(file)))
   return {
     /** The remembered listing, once every part of it is known. */
     get(key: string | undefined) {
       const listing = key ? entries.get(key) : undefined
       return listing && complete(listing) ? listing : undefined
     },
-    /** Adds what the server lists now to what is remembered of it; written only when that changes. */
-    merge(key: string | undefined, listed: Partial<RememberedListing>) {
+    /**
+     * Adds what the server lists now to what is remembered of it; written only when that changes. The write merges onto
+     * what is on disk now, under the cross-process lock: another engine may have remembered other servers since.
+     */
+    async merge(key: string | undefined, listed: Partial<RememberedListing>) {
       if (!key) return
       const next = rememberedListing({ ...entries.get(key), ...listed })
       if (!next || JSON.stringify(entries.get(key)) === JSON.stringify(next)) return
       entries.set(key, next)
       try {
-        mkdirSync(path.dirname(file), { recursive: true })
-        const temporary = `${file}.${process.pid}.tmp`
-        writeFileSync(temporary, JSON.stringify(Object.fromEntries(entries)), { mode: 0o600 })
-        renameSync(temporary, file)
+        await Flock.withLock(
+          file,
+          async () => {
+            const onDisk = read(file)
+            const merged = { ...Object.fromEntries(entries), ...onDisk, [key]: rememberedListing({ ...entries.get(key), ...onDisk[key], ...listed }) ?? next }
+            mkdirSync(path.dirname(file), { recursive: true })
+            const temporary = `${file}.${process.pid}.tmp`
+            writeFileSync(temporary, JSON.stringify(merged), { mode: 0o600 })
+            renameSync(temporary, file)
+            entries = new Map(Object.entries(merged))
+          },
+          { dir: path.join(path.dirname(file), "locks") },
+        )
       } catch {
         // Not remembered: this server starts once more next time, which is the behaviour without the file.
       }

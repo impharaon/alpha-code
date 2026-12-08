@@ -12,7 +12,7 @@ import { CODEPUPPY_BOOTSTRAP_VERSION } from "@opencode/util/codepuppy-bootstrap"
 //
 // Red on 08c18a2c30: both servers are spawned by the boot reconcile, so their pid files exist before any call and the
 // first-party server reads `pending` rather than ready.
-import { afterAll, describe, expect } from "bun:test"
+import { afterAll, describe, expect, test } from "bun:test"
 import { createHash } from "node:crypto"
 import fs from "node:fs"
 import os from "node:os"
@@ -43,7 +43,8 @@ const { hostEnvironmentLayer } = await import("./fixture/environment")
 const { location } = await import("./fixture/location")
 const { registerIntegrationPolicy } = await import("./fixture/policy")
 const { testEffect } = await import("./lib/effect")
-const { listingKey } = await import("@opencode/core/mcp/codepuppy-first-use")
+const { listingKey, rememberedListings } = await import("@opencode/core/mcp/codepuppy-first-use")
+const { Flock } = await import("@opencode/util/flock")
 
 const FIXTURE = path.join(import.meta.dir, "fixture/codepuppy-mcp-startup-stdio.ts")
 const file = (name: string) => path.join(ROOT, `${name}-${crypto.randomUUID()}`)
@@ -353,4 +354,31 @@ describe("#2000 F9: a connector with no tools but prompts and resources is remem
       expect(launched(pid)).toBe(true)
     }),
   )
+})
+
+// #2000 Codex review 5: red on 68cc74f6c3 — the interactive and the automation engine share this file and each wrote its own
+// whole snapshot, so a write dropped what the other engine had remembered since this one read the file.
+describe("#2000 F9: a write keeps what another engine remembered meanwhile", () => {
+  test("the store merges onto the file as it is now, not as it was when this engine read it", async () => {
+    const state = path.join(ROOT, "state-shared")
+    fs.mkdirSync(state, { recursive: true })
+    const listings = path.join(state, "mcp-listings.json")
+    const store = rememberedListings(listings)!
+    const complete = { tools: [tool], prompts: [], resources: [], templates: [], skills: [] }
+    // The other engine remembers a server after this one opened the file.
+    fs.writeFileSync(listings, JSON.stringify({ automation: complete }))
+    await store.merge("interactive", complete as never)
+    expect(Object.keys(JSON.parse(fs.readFileSync(listings, "utf8"))).sort()).toEqual(["automation", "interactive"])
+    expect(store.get("automation")?.tools.map((item) => item.name)).toEqual(["read_docx"])
+
+    // While another engine holds the lock, this write waits for it rather than writing beside it.
+    const lease = await Flock.acquire(listings, { dir: path.join(state, "locks") })
+    const waiting = store.merge("later", complete as never)
+    await Bun.sleep(300)
+    expect(Object.keys(JSON.parse(fs.readFileSync(listings, "utf8")))).not.toContain("later")
+    await lease.release()
+    await waiting
+    expect(Object.keys(JSON.parse(fs.readFileSync(listings, "utf8"))).sort()).toEqual(["automation", "interactive", "later"])
+    expect(fs.readdirSync(path.join(state, "locks"))).toEqual([])
+  })
 })

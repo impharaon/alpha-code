@@ -932,9 +932,9 @@ export const layer = (options?: Options) =>
                   Effect.suspend(() => {
                     const live = entry.connection.client
                     if (!live || !rememberable()) return Effect.void
-                    if (kind === "resources") return rememberCatalogs(live)
-                    listings?.merge(listing, { tools: entry.connection.tools as never, ...(kind === "prompts" ? { prompts: entry.connection.prompts as never } : {}) })
-                    return Effect.void
+                    if (kind === "resources") return Effect.sync(() => callbacks(rememberCatalogs(live)))
+                    const listed = { tools: entry.connection.tools as never, ...(kind === "prompts" ? { prompts: entry.connection.prompts as never } : {}) }
+                    return Effect.sync(() => callbacks(remember(listed)))
                   }),
                   bus.publish(changes[kind], { server: name }),
                 ),
@@ -943,8 +943,9 @@ export const layer = (options?: Options) =>
         }
         // codepuppy(#2000 F9): a third-party local server's listing is remembered once its tools are listed (none is a listing
         // too): its tools, instructions, prompts, resources and resource templates, skills; a failed read keeps what was
-        // remembered of that part.
+        // remembered of that part. The write waits for the cross-process lock, so it runs beside the event, not in it.
         const rememberable = () => config.type === "local" && !firstParty && entry.connection.tools !== undefined
+        const remember = (listed: Partial<RememberedListing>) => Effect.promise(() => listings?.merge(listing, listed) ?? Promise.resolve())
         const rememberCatalogs = (live: McpClient.Connection) =>
           Effect.all(
             {
@@ -953,8 +954,8 @@ export const layer = (options?: Options) =>
             },
             { concurrency: "unbounded" },
           ).pipe(
-            Effect.map(({ catalog, skills }) =>
-              listings?.merge(listing, {
+            Effect.flatMap(({ catalog, skills }) =>
+              remember({
                 tools: entry.connection.tools as never,
                 instructions: live.instructions,
                 ...(catalog ? { resources: catalog.resources as never, templates: catalog.templates as never } : {}),

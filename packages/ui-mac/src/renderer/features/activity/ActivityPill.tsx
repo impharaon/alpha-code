@@ -2,10 +2,10 @@
 // 点开看每一项的状态、进度与取消入口,完成后收进「最近完成」;有来源对话的条目可以回到那段对话。
 import "./activity.css"
 import { For, Show, createSignal } from "solid-js"
-import { Badge, Icon, IconButton, Popover, QuotaMeter, StatusIndicator, toast } from "../../design-system"
+import { Badge, BrandIcon, Icon, IconButton, Popover, QuotaMeter, StatusIndicator, toast } from "../../design-system"
 import { activityService, type ActivityItem } from "../../services/activity"
 import { createActivityState } from "./activity-state"
-import { KIND_ICON, KIND_LABEL, elapsedText, originText, progressRatio, progressText, remainingText } from "./format"
+import { KIND_ICON, KIND_LABEL, brandOf, elapsedText, originText, progressRatio, progressText, remainingText } from "./format"
 
 export type ActivityOrigin = NonNullable<ActivityItem["origin"]>
 
@@ -30,13 +30,24 @@ export function ActivityPill(props: { onOpenOrigin?: (origin: ActivityOrigin) =>
     props.onOpenOrigin?.(origin)
   }
 
-  // 一行(#topbar-activity `.ui-act-row`):行首是种类图标,标题后云端任务带「云端」;说明里是来源项目、进度与还要多久、已用时;
-  // 不在进行中的(等待、需要处理、失败、完成)在说明最前面写出状态。
+  // 一行(#topbar-activity `.ui-act-row`):行首是种类图标(对得上品牌的用品牌标记,如下载的 Word / PDF 文件),
+  // 标题后云端任务带「云端」;说明里是来源项目、进度与还要多久、已用时;不在进行中的(等待、需要处理、失败、完成)在说明最前面写出状态。
   const Row = (row: { item: ActivityItem; finished?: boolean }) => (
     <li class="ui-act-row cp-activity__row" data-activity-id={row.item.id} data-status={row.item.status}>
-      <span class="ui-logo sm quiet">
-        <Icon name={KIND_ICON[row.item.kind]} size={14} label={KIND_LABEL[row.item.kind]} />
-      </span>
+      <Show
+        when={brandOf(row.item)}
+        fallback={
+          <span class="ui-logo sm quiet">
+            <Icon name={KIND_ICON[row.item.kind]} size={14} label={KIND_LABEL[row.item.kind]} />
+          </span>
+        }
+      >
+        {(brand) => (
+          <span class="ui-logo sm">
+            <BrandIcon name={brand()} size={16} label={KIND_LABEL[row.item.kind]} />
+          </span>
+        )}
+      </Show>
       <div class="cp-activity__body">
         <div class="t cp-activity__title">
           <span class="ellipsis">{row.item.title}</span>

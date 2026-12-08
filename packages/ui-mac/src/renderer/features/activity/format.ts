@@ -1,5 +1,6 @@
 // 活动条目的人话:进度、用时、单位、来源。数字一律 tabular-nums 呈现。
 import type { ActivityItem } from "../../services/activity"
+import type { BrandName } from "../../design-system"
 import { projectLabel } from "../../sidebar/route"
 
 const MB = 1024 * 1024
@@ -54,6 +55,16 @@ export function remainingText(item: ActivityItem, now: number) {
   if (left < 60_000) return "不到 1 分钟"
   const minutes = Math.round(left / 60_000)
   return minutes < 60 ? `约 ${minutes} 分钟` : `约 ${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`
+}
+
+/** 下载的文件按类型用设计系统现成的品牌标记(同「本轮产出」文件卡);认不出的类型仍用通用的下载图标。 */
+const FILE_BRAND: Record<string, BrandName> = { doc: "word", docx: "word", xls: "excel", xlsx: "excel", ppt: "ppt", pptx: "ppt", pdf: "pdf" }
+
+/** 这一行用哪个品牌标记;没有对得上的就是 undefined(用种类图标)。 */
+export function brandOf(item: ActivityItem): BrandName | undefined {
+  if (item.kind !== "artifact-download") return undefined
+  const extension = /\.([a-z0-9]+)$/i.exec(item.title)?.[1]?.toLowerCase()
+  return extension ? FILE_BRAND[extension] : undefined
 }
 
 /** 行首的种类图标(#topbar-activity):云端任务一朵云,下载是下载,本机组件是包,连接器任务是插头。 */

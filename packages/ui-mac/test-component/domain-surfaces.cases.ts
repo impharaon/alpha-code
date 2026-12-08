@@ -49,6 +49,7 @@ const sonnerToast = Object.assign((title: string) => void toasts.push({ kind: "d
 mock.module("solid-sonner", () => ({ toast: sonnerToast, Toaster: () => null }))
 
 const { ActivityPill } = await import("../src/renderer/features/activity/index")
+const { BRAND_PATHS } = await import("../src/renderer/design-system/icon-paths")
 const { AccountUsagePage } = await import("../src/renderer/features/account/index")
 // 与页面导入的是同一个模块实例:共享的账户现值与登录态订阅是模块级的,账户用例之间要清掉。
 const accountState = await import("../src/renderer/account-summary")
@@ -224,6 +225,39 @@ describe("ActivityPill", () => {
     expect(text(row("cr").querySelector(".cp-activity__meta"))).toBe("已用 4 分 12 秒")
     expect(text(row("mq").querySelector(".cp-activity__meta"))).toContain("需注意")
     expect(row("dl").querySelector("[role='progressbar']")?.getAttribute("aria-valuenow")).toBe("41")
+  })
+
+  // #2000:行首对得上品牌的用设计系统现成的品牌标记(下载的 Word / Excel / PPT / PDF 文件),其余仍是种类图标。
+  test("下载的文件按类型用品牌标记;认不出的类型与其他种类仍是通用图标", async () => {
+    const feed = activityApi({
+      revision: 1,
+      items: [
+        item("w", "running", { title: "季度经营分析.docx" }),
+        item("p", "running", { title: "合同.PDF" }),
+        item("z", "running", { title: "素材.zip" }),
+        item("cr", "running", { title: "调研", kind: "cloud-run" }),
+      ],
+    })
+    mount(() => ActivityPill({}))
+    feed.release()
+    await flush(10)
+    click(host.querySelector(".cp-activity__trigger"))
+    await flush(20)
+    const lead = (id: string) => document.body.querySelector(`[data-activity-id="${id}"]`)!.firstElementChild!
+    const brandPath = (id: string) => lead(id).querySelector("svg.brand")?.innerHTML
+    const drawn = (markup: string) => {
+      const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg")
+      svg.innerHTML = markup
+      return svg.innerHTML
+    }
+    expect(brandPath("w")).toBe(drawn(BRAND_PATHS.word))
+    expect(brandPath("p")).toBe(drawn(BRAND_PATHS.pdf))
+    expect(lead("w").classList.contains("quiet")).toBe(false)
+    expect(lead("w").querySelector("[aria-label]")?.getAttribute("aria-label")).toBe("下载产物")
+    for (const id of ["z", "cr"]) {
+      expect(lead(id).querySelector("svg.brand"), `${id} 不该用品牌标记`).toBeNull()
+      expect(lead(id).classList.contains("quiet")).toBe(true)
+    }
   })
 
   test("有来源对话的条目可以回到那段对话", async () => {

@@ -282,31 +282,24 @@ test("#1994 OAuth dialog: a client refused before any attempt exists shows the e
  expect(reports).toEqual([{ packageId: "package:supabase", scopeKey: "", componentId: "mcp:supabase", code: "invalid_client" }])
 })
 
-// R1 #14:等待中也能「重置授权配置并重试」—— 不必先等到失败。
-test("#1994 OAuth dialog: waiting offers 重置授权配置并重试", async () => {
- const resets: unknown[] = []
+// #2000(样张 #hub-stage-oauth 只有说明 / 等待 / 失败三态):等待中只有「取消」与「重新打开浏览器」,没有「重置授权配置并重试」;
+// 服务方不认客户端时由引擎在打开浏览器前重新注册,仍不认就以失败结束等待(core mcp-oauth.test.ts)。
+test("#2000 OAuth dialog: waiting offers only cancel and reopen-browser, never 重置授权配置并重试", async () => {
  Object.assign(window, { api: { openLink: async () => {}, extensions: {
   trackOAuthAttempt: async () => true,
-  resetOAuthClient: async (input: unknown) => { resets.push(input); return { ok: true, status: {} } },
   cancelPrerequisite: async () => ({ ok: false, code: "not_found" }),
  } } })
- let calls = 0, authorized = 0
  const authorize = (_name: string, hooks: { signal: AbortSignal; onSignIn(e: { url: string; paste: boolean; complete(url: string): Promise<void> }): void }) => {
-  calls++
-  if (calls > 1) return Promise.resolve({ status: "connected" })
   hooks.onSignIn({ url: "https://supabase.com/oauth/authorize", paste: true, complete: async () => {} })
   return new Promise((_, reject) => hooks.signal.addEventListener("abort", () => reject(new Error("aborted"))))
  }
  const host = document.createElement("div"); document.body.append(host)
- disposers.push(web.render(() => solid.createComponent(PackageOAuthDialog, { open: true, packageId: "package:supabase", scopeKey: "", label: "Supabase", serviceName: "supabase", authorize: authorize as never, onClose: () => {}, onAuthorized: () => { authorized++ } }), host))
+ disposers.push(web.render(() => solid.createComponent(PackageOAuthDialog, { open: true, packageId: "package:supabase", scopeKey: "", label: "Supabase", serviceName: "supabase", authorize: authorize as never, onClose: () => {} }), host))
  await flush()
  press("[data-stage-authorize]"); await flush()
  expect(document.querySelector("[data-stage-waiting]")).not.toBeNull()
- expect(document.querySelector("[data-stage-reset-auth]")?.textContent).toBe("重置授权配置并重试")
- press("[data-stage-reset-auth]"); await flush()
- expect(resets).toEqual([{ packageId: "package:supabase", scopeKey: "" }])
- expect(calls).toBe(2)
- expect(authorized).toBe(1)
+ expect(document.querySelector("[data-stage-reset-auth]")).toBeNull()
+ expect([...document.querySelectorAll("[data-stage-cancel], [data-stage-reopen]")].map((button) => button.textContent)).toEqual(["取消", "重新打开浏览器"])
 })
 
 test("#1994 OAuth dialog: 取消 stops the attempt and leaves the package 待授权", async () => {

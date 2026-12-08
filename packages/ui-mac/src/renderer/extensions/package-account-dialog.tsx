@@ -379,29 +379,29 @@ export function PackageOAuthDialog(props: {
       open={props.open}
       onOpenChange={(open) => { if (!open) void cancel() }}
       title={EXTENSION_STAGE_COPY.oauthTitle(props.label)}
-      footerStart={
-        // R1 #14:浏览器一直没回来(客户端配置坏了常见)—— 等待中也能直接重置授权配置再来一次。
-        <Show when={phase().kind === "waiting"}>
-          <UiButton variant="ghost" size="sm" loading={resetting()} data-stage-reset-auth="" onClick={() => void resetAndRetry()}>
-            {EXTENSION_STAGE_COPY.resetAuth}
-          </UiButton>
-        </Show>
-      }
+      // 样张 #hub-stage-oauth 只有三态:说明 / 等待 / 失败。等待中不给「重置」:服务方不认客户端时引擎在打开浏览器之前
+      // 就重新注册一次,仍不认就直接以失败结束等待(#2000)。
       footer={
         <Switch>
           <Match when={phase().kind === "intro"}>
-            <UiButton variant="secondary" data-stage-cancel="" onClick={() => void cancel()}>{EXTENSION_STAGE_COPY.cancel}</UiButton>
-            <UiButton variant="primary" data-stage-authorize="" onClick={() => void start()}>{EXTENSION_STAGE_COPY.authorize}</UiButton>
+            <UiButton variant="ghost" data-stage-cancel="" onClick={() => void cancel()}>{EXTENSION_STAGE_COPY.cancel}</UiButton>
+            <UiButton variant="primary" icon="external" data-stage-authorize="" onClick={() => void start()}>{EXTENSION_STAGE_COPY.authorize}</UiButton>
           </Match>
           <Match when={phase().kind === "waiting"}>
-            <UiButton variant="secondary" data-stage-cancel="" onClick={() => void cancel()}>{EXTENSION_STAGE_COPY.cancel}</UiButton>
+            <UiButton variant="ghost" data-stage-cancel="" onClick={() => void cancel()}>{EXTENSION_STAGE_COPY.cancel}</UiButton>
             <UiButton variant="secondary" disabled={!signIn()} data-stage-reopen="" onClick={() => { const entry = signIn(); if (entry) void window.api.openLink(entry.url) }}>
               {EXTENSION_STAGE_COPY.reopenBrowser}
             </UiButton>
           </Match>
-          <Match when={phase().kind === "failed"}>
-            <UiButton variant="secondary" data-stage-cancel="" onClick={() => void cancel()}>{EXTENSION_STAGE_COPY.cancel}</UiButton>
-            <UiButton variant="primary" loading={resetting()} data-stage-reset-auth="" onClick={() => void resetAndRetry()}>{EXTENSION_STAGE_COPY.resetAuth}</UiButton>
+          <Match when={phase().kind === "failed" ? (phase() as { failure: ConnectorAuthFailure }).failure : undefined}>
+            {(failure) => (
+              <>
+                <UiButton variant="secondary" icon="copy" data-stage-copy-diagnostic="" onClick={() => void copyDiagnostic(failure())}>
+                  {copied() ? EXTENSION_STAGE_COPY.copied : EXTENSION_STAGE_COPY.copyDiagnostic}
+                </UiButton>
+                <UiButton variant="primary" loading={resetting()} data-stage-reset-auth="" onClick={() => void resetAndRetry()}>{EXTENSION_STAGE_COPY.resetAuth}</UiButton>
+              </>
+            )}
           </Match>
         </Switch>
       }
@@ -426,15 +426,7 @@ export function PackageOAuthDialog(props: {
           </Match>
           <Match when={phase().kind === "failed" ? (phase() as { failure: ConnectorAuthFailure }).failure : undefined}>
             {(failure) => (
-              <InlineNotice
-                tone="error"
-                title={EXTENSION_STAGE_COPY.authFailedTitle(props.label)}
-                actions={
-                  <UiButton size="sm" variant="ghost" icon="copy" data-stage-copy-diagnostic="" onClick={() => void copyDiagnostic(failure())}>
-                    {copied() ? EXTENSION_STAGE_COPY.copied : EXTENSION_STAGE_COPY.copyDiagnostic}
-                  </UiButton>
-                }
-              >
+              <InlineNotice tone="error" title={EXTENSION_STAGE_COPY.authFailedTitle(props.label)}>
                 <span data-stage-failure={failure().code}>{CONNECTOR_AUTH_FAILURE_COPY[failure().code] ?? failure().message}</span>
               </InlineNotice>
             )}

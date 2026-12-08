@@ -350,6 +350,7 @@ describe("具名失败码前缀:引擎写、适配层读", () => {
     "http",
     "timeout",
     "workspace_missing",
+    "workspace_not_git",
     "dependency_missing",
     "spawn_failed",
     "handshake_timeout",

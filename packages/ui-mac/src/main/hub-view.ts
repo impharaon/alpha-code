@@ -49,6 +49,7 @@ import type { PackageGraphV1 } from "../shared/installed-package-view"
 import { installedPackages, packageNodeRecord } from "./packages-store/queries"
 import { buildPackageAuthorizationReply, buildPackageLanguageOpen, type PackageLanguageStatusMessage, AGENT_NOTE_DENIED, AGENT_NOTE_UNVERIFIED, buildHubRequestReply, buildSourcesSearchReply, buildHubInstallReply, type HubInstallRequest, buildHubViewReply, buildNativeFileSyncReply, type NativeFileSync, isCodePuppySidecarMessage, isHubRequestId, parseCodePuppySidecarInbound, type CodePuppySidecarOutbound, type HubRequestRecord, type HubStateReason, type HubView, type HubViewRow, buildHubStatusReply, buildHubDiagnosticsReply, buildHubInstallSubjectReply, type HubStatusItem, type HubDiagnosticEntry } from "./codepuppy-sidecar-messages"
 import { CLOUD_SERVICE_ORIGIN } from "../../../schema/src/codepuppy-cloud-tools"
+import { parseFailureCode } from "../../../schema/src/codepuppy-net-failure"
 import { collectInventory, type InventoryCatalogInput, type InventoryRow } from "./ext-inventory"
 import { type McpVerification, verifyInstalledMcp } from "./ext-mcp-activation"
 
@@ -635,7 +636,12 @@ export function createHubViewService(deps: HubViewDeps): HubViewService {
       const server = listed.items.find((item) => item.name === node.name)
       const live = isRecord(server?.status) && typeof server.status.status === "string" ? server.status : undefined
       if (!live) return { readiness: { auth, connection: { kind: "connecting" }, loaded: "unknown" }, observed: true }
-      const liveAuth: ExtensionReadiness["auth"] = live.status === "needs_auth" && auth.kind !== "needs_api_key" && auth.kind !== "client_config_error" ? { kind: "needs_auth" } : auth
+      // 服务要求登录(远程服务回 401,不论包有没有声明账户前提):这是「待授权」,不是「未连接」;工具连接等授权后再说。
+      if (live.status === "needs_auth") {
+        const needs: ExtensionReadiness["auth"] = auth.kind === "needs_api_key" || auth.kind === "client_config_error" || auth.kind === "auth_expired" ? auth : { kind: "needs_auth" }
+        return { readiness: { auth: needs, connection: { kind: "not_applicable" }, loaded: "loaded" }, observed: true }
+      }
+      const liveAuth = auth
       if (live.status === "connected") {
         const inventory = await reads.toolInventory()
         const toolCount = inventory.ok
@@ -646,6 +652,9 @@ export function createHubViewService(deps: HubViewDeps): HubViewService {
       if (live.status === "pending") return { readiness: { auth: liveAuth, connection: { kind: "connecting" }, loaded: "unknown" }, observed: true }
       const dependency = deps.mcpDependencyError(directory, node.name)
       const error = dependency ?? (typeof live.error === "string" ? live.error : undefined)
+      // 引擎登记的原因原样带进状态:Git 连接器开在不是 Git 仓库的文件夹 = 在这里不适用,不是故障。
+      if (!dependency && error && parseFailureCode(error)?.code === "workspace_not_git")
+        return { readiness: { auth: liveAuth, connection: { kind: "inapplicable", reason: "not_git_repo" }, loaded: "loaded" }, observed: true }
       return { readiness: { auth: liveAuth, connection: { kind: "disconnected", ...(error ? { error } : {}), canReconnect: true }, loaded: "loaded" }, observed: true }
     }
     // §2.2-E:host-code 的换代 pending 不是本包的操作 —— 不转圈,沿用上次已知稳态。

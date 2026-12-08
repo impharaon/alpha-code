@@ -181,6 +181,8 @@ export function engineNetFailurePath(
 /** MCP 启动失败里不是网络层的那些原因(#1563 AC2);网络层沿用上面的九个层名。 */
 export type McpStartFailureCode =
   | "workspace_missing"
+  /** 连接器要求 Git 仓库,而这个文件夹不是(不是故障:这个连接器在这里不适用)。 */
+  | "workspace_not_git"
   | "dependency_missing"
   | "spawn_failed"
   | "handshake_timeout"
@@ -196,6 +198,7 @@ export type CodepuppyFailureCode = NetFailureLayer | McpStartFailureCode | McpOA
 
 const MCP_START_CODES: Record<McpStartFailureCode, true> = {
   workspace_missing: true,
+  workspace_not_git: true,
   dependency_missing: true,
   spawn_failed: true,
   handshake_timeout: true,

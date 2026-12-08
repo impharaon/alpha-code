@@ -334,7 +334,9 @@ export function make(input: Input): Connection {
                 ? "dependency_missing"
                 : error.kind === "workspace" && error.reason === "missing"
                   ? "workspace_missing"
-                  : "spawn_failed",
+                  : error.kind === "workspace" && error.reason === "not-git" // codepuppy(#2000): a distinct reason, not a spawn failure
+                    ? "workspace_not_git"
+                    : "spawn_failed",
             reconnect: false,
             failure: error,
           }

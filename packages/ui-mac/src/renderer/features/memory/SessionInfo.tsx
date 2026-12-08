@@ -1,4 +1,4 @@
-// 会话「⋯」里的会话信息(spec AC-14):消息数、轮次、工具调用、token,以及导出 Markdown / JSON。
+// 会话「⋯」里的会话信息(spec AC-14):消息数、轮次、工具调用、输入 / 输出用量,以及导出 Markdown / JSON。界面上不写「token」(#2000)。
 // 导出由 main 弹系统保存框,只在用户点击时执行。
 import "./memory.css"
 import { Show, createResource, createSignal } from "solid-js"
@@ -43,8 +43,8 @@ export function SessionInfo(props: { session: SessionRef; triggerLabel?: string 
                     { label: "消息", value: <span class="cp-num">{v().messages}</span> },
                     { label: "你的提问", value: <span class="cp-num">{v().userTurns}</span> },
                     { label: "工具调用", value: <span class="cp-num">{v().toolCalls}</span> },
-                    { label: "输入 token", value: <span class="cp-num">{formatTokens(v().tokens.input)}</span> },
-                    { label: "输出 token", value: <span class="cp-num">{formatTokens(v().tokens.output)}</span> },
+                    { label: "输入用量", value: <span class="cp-num">{formatTokens(v().tokens.input)}</span> },
+                    { label: "输出用量", value: <span class="cp-num">{formatTokens(v().tokens.output)}</span> },
                     { label: "缓存命中", value: <span class="cp-num">{formatTokens(v().tokens.cacheRead)}</span> },
                     { label: "开始", value: <span class="cp-num">{date(v().startedAt)}</span> },
                     { label: "最近更新", value: <span class="cp-num">{date(v().updatedAt)}</span> },

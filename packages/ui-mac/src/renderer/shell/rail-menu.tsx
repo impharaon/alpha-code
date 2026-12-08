@@ -89,7 +89,7 @@ function summaryEntries(summary: AccountSummary, actions: AccountMenuActions, no
           ...(plan.window5h ? [{ kind: "label" as const, label: `5 小时 ${remainingCredits(plan.window5h)} · ${resetText(plan.window5h.resetsInMin, now)}` }] : []),
         ]
       : [{ label: "查看套餐", icon: "arrow-up-right", onSelect: actions.openPlans }]
-  return [...membership, { kind: "label", label: `余额 ${yuan(summary.balanceFen)}` }, { kind: "label", label: `今日 ${compactTokens(summary.usage.todayTokens)} token` }]
+  return [...membership, { kind: "label", label: `余额 ${yuan(summary.balanceFen)}` }, { kind: "label", label: `今日用量 ${compactTokens(summary.usage.todayTokens)}` }]
 }
 
 export function RailAccountMenu(props: {

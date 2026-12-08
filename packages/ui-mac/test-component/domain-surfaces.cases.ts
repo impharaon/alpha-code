@@ -688,6 +688,8 @@ describe("ModelsProvidersPage", () => {
     const basis = [...host.querySelectorAll(".cp-models__name")].find((name) => text(name).includes("基准"))!
     expect(basis.querySelector(".ui-badge")).not.toBeNull()
     expect(host.querySelector(".sg .ui-table-wrap")).toBeNull()
+    // #2000:模型页按「万」与价格倍数说话,不写「token」「词元」。
+    expect(text(host)).not.toMatch(/token|词元/i)
   })
 })
 

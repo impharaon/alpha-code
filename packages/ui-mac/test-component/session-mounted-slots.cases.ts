@@ -544,6 +544,9 @@ describe("输入框区的上下文圆环与顶栏「⋯」", () => {
     await waitFor(() => expect(text(document.querySelector(".cp-session-info"))).toContain("你的提问"))
     const info = document.querySelector(".cp-session-info")!
     expect(text(info)).toContain("工具调用11")
+    // #2000:用量按万写,界面上不写「token」「词元」。
+    expect(text(info)).toContain("输入用量1.2 万")
+    expect(text(info)).not.toMatch(/token|词元/i)
     const button = (label: string) => [...info.querySelectorAll("button")].find((node) => text(node) === label)
     click(button("导出 Markdown"))
     await waitFor(() => expect(main.exports).toHaveLength(1))

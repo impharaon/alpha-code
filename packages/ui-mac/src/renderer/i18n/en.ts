@@ -1479,7 +1479,7 @@ export const dict = {
   "codepuppy.model.serverUnreachable": "Can't reach the server — retrying automatically",
   "codepuppy.model.pricingPair": "In {{input}}× · Out {{output}}×",
   "codepuppy.model.pricingUnavailable": "Pricing unavailable",
-  "codepuppy.model.pricingBasisNote": "Multipliers are relative to {{model}} uncached token pricing",
+  "codepuppy.model.pricingBasisNote": "Price multiples, with {{model}} as 1×",
 
   "codepuppy.provider.customEndpoint": "Custom endpoint",
   "codepuppy.provider.addTitle": "Add a provider / connect another service",

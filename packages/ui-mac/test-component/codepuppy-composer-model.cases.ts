@@ -4612,6 +4612,8 @@ describe("#679 生产 picker 呈现平台双倍数 / 不可用两态", () => {
     // 基准说明:完整值,基准名取自目录。
     const basis = document.body.querySelector(".a-mpp-basis")!
     expect(basis.textContent).toBe(zh["codepuppy.model.pricingBasisNote"].replace("{{model}}", basisName))
+    // #2000:基准说明是人话,不写「token」「未缓存」。
+    expect(basis.textContent).not.toMatch(/token|词元|未缓存/i)
     // BYOK / 自定义节点:行尾没有第二个状态元素的位置。
     expectNonPlatformRowsCarryNoPricing(zh)
     mounted.dispose()

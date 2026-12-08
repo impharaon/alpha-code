@@ -550,15 +550,11 @@ export const authorize = (input: {
     // codepuppy(#2000): a registered client is bound to the loopback redirect it registered. Listen on that port again so the
     // reused client still matches; if the port is taken, register a fresh client on an ephemeral one instead.
     const reusedPort = oauth?.callback_port || oauth?.redirect_uri ? undefined : loopbackPort(reused)
-    // The stored registration was rejected: forget it here and on the credential row so no later login presents it again.
-    const forgetReused = Effect.gen(function* () {
+    // This attempt stops presenting the stored registration. The stored credential keeps its client (and so its refresh
+    // token keeps working) until a new authorization succeeds; finalize then replaces the whole row.
+    const dropReused = Effect.sync(() => {
       reused = undefined
       store = memoryStore()
-      const row = previousID ? (yield* credentials.get(previousID))?.value : undefined
-      if (row?.type === "oauth" && row.metadata?.client) {
-        const { client: _dropped, ...metadata } = row.metadata
-        yield* credentials.update(previousID!, { value: { ...row, metadata } })
-      }
     })
     const code = yield* Deferred.make<{ code: string; iss: string | undefined; response?: ServerResponse }, Error>()
     const redirect = oauth?.redirect_uri ? new URL(oauth.redirect_uri) : undefined
@@ -615,7 +611,7 @@ export const authorize = (input: {
         })
       })
     const port = yield* listen(oauth?.callback_port ?? redirectPort ?? reusedPort ?? 0).pipe(
-      Effect.catch((error) => (reusedPort === undefined ? Effect.fail(error) : forgetReused.pipe(Effect.andThen(listen(0))))),
+      Effect.catch((error) => (reusedPort === undefined ? Effect.fail(error) : dropReused.pipe(Effect.andThen(listen(0))))),
     )
     yield* Effect.addFinalizer(() => Effect.sync(() => server.close()))
 
@@ -718,7 +714,7 @@ export const authorize = (input: {
     if (refusal && reused && !oauth?.client_id) {
       // The stored registration is dead: register a fresh client once and ask again.
       yield* Effect.logWarning("mcp oauth stored client rejected; registering again", { ...fields, code: refusal })
-      yield* forgetReused
+      yield* dropReused
       oauthProvider = makeProvider()
       refusal = yield* begin
     }

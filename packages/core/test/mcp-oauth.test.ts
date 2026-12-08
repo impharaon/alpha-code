@@ -789,8 +789,27 @@ describe("MCP OAuth", () => {
       expect(url.searchParams.get("client_id")).toBe("fresh-1")
       expect(registrations).toHaveLength(1)
       expect(authorizeRequests).toEqual(["dead", "fresh-1"])
+      // The stored row is replaced only when the new sign-in succeeds; until then it stays as it was.
       const row = store.rows.get(Credential.ID.make("cred_test"))?.value
-      expect(row?.type === "oauth" && row.metadata?.client).toBeUndefined()
+      expect(row?.type === "oauth" && (row.metadata?.client as { client_id?: string } | undefined)?.client_id).toBe("dead")
+    })
+
+    test("a reused client whose loopback port is taken registers a fresh client for this attempt and keeps the stored one until it succeeds", async () => {
+      const taken = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(null) })
+      const { server, registrations } = supabaseLike(() => true)
+      const previous = credential({ access: "a", refresh: "r", url: server.url.href })
+      const client = { client_id: "kept", issuer: server.url.origin, redirect_uris: [`http://127.0.0.1:${taken.port}/callback`] }
+      const store = memoryCredentials([new Credential.Info({ ...previous, value: { ...previous.value, metadata: { client } } })])
+      const { url } = await Effect.runPromise(Effect.scoped(start(server, undefined, store))).finally(() => {
+        server.stop(true)
+        taken.stop(true)
+      })
+      expect(url.searchParams.get("client_id")).toBe("fresh-1")
+      expect(url.searchParams.get("redirect_uri")).not.toBe(`http://127.0.0.1:${taken.port}/callback`)
+      expect(registrations).toHaveLength(1)
+      // The user may still cancel: the old refresh token must keep its client.
+      const row = store.rows.get(Credential.ID.make("cred_test"))?.value
+      expect(row?.type === "oauth" && [(row.metadata?.client as { client_id?: string } | undefined)?.client_id, row.refresh]).toEqual(["kept", "r"])
     })
 
     test("a client still refused after registering again ends the sign-in at once with the concrete reason", async () => {

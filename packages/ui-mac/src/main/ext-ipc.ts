@@ -124,7 +124,7 @@ import { createManagedMcpConvergence, extensionTargetsOf, managedMcpNamesOf, pac
 import { credentialsPublished } from "./sidecar-credentials"
 
 
-import { isInstallOutcomeV1, type InstallRequestV1 } from "../shared/plugin-install"
+import { isInstallOutcomeV1, packageRemoteHosts, type InstallRequestV1 } from "../shared/plugin-install"
 
 
 
@@ -435,6 +435,11 @@ ipcMain.handle(LOCAL_PACKAGE_READ_CHANNELS.listInstalledPackages, async (): Prom
       const languageServers = codepuppySidecarHost.languageServers(graph.packageId, graph.pluginTree?.treeDigest ?? graph.pluginLink?.bindingId)
       return languageServers.length ? { languageServers } : {}
     }
+    // #2000:远程连接器的主机名(详情页头「mcp.supabase.com」那一截)。
+    const remoteHostsOf = (graph: (typeof state.packageGraphs)[number]) => {
+      const hosts = packageRemoteHosts(graph.declarations)
+      return hosts.length ? { remoteHosts: hosts } : {}
+    }
     return {
       ok: true as const,
       packages: state.packageGraphs.filter(graph => graph.root.kind !== "mcp" || graph.children.length > 0).map((graph) => ({
@@ -445,6 +450,7 @@ ipcMain.handle(LOCAL_PACKAGE_READ_CHANNELS.listInstalledPackages, async (): Prom
         // 由呈现层回退到 root 组件名。**这一栏只管显示**,任何判定都不许读它。
         displayName: graph.displayName ?? null,
         ...(graph.description ? { description: graph.description } : {}),
+        ...remoteHostsOf(graph),
         // 回退用的 root 组件名。它**是**一个技能的名字,不是包名 —— 只在没有显示名时才用。
         rootComponentName: graph.root.name,
         version: packageVersionFromRecordsV1(graph, state.records),

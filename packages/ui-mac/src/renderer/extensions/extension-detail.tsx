@@ -18,7 +18,7 @@ import "../codepuppy-ui/settings.css"
 import { hubRowFor, hubStateView, type ExtensionsApi, type HubAgent } from "./use-extensions"
 import { CloudFormBox } from "./cloud-form-box"
 import { extensionError, catalogDescription, iconFor, iconForRow, PackageLogo, sourceLabel, typeLabel, Svg, LockIc, HubIc, RowStatus } from "./ext-presentation"
-import { packageCopy } from "./package-copy"
+import { EXTENSION_STAGE_COPY, packageCopy } from "./package-copy"
 import { ExtGrantedCapRow } from "./ext-authz"
 import { inventoryRowFor, inventoryInstallRow, ownershipRows, trustRows, runtimeSurfaceLabelKey, supportTierLabelKey, type PresentRow } from "./ext-inventory-present"
 import { derivePackFacts, formatPackBytes } from "./ext-pack-facts"
@@ -33,7 +33,7 @@ import { installedPackagePresentation, packagePresentation, packageRetainedReaso
 import { PackageAccountDialog, PackageApiKeyDialog, PackageOAuthDialog, packageKeyUrl } from "./package-account-dialog"
 import { extIpc, extensionsIpc } from "./ext-ipc"
 import { extensionStatusWord } from "./extension-status-word"
-import { StatusIndicator } from "../design-system"
+import { StatusIndicator, Tabs } from "../design-system"
 import { PackageStageStatus, stageStatusRows, type StageAction, type StageCredential } from "./package-stage"
 import { projectionFor } from "./extension-status-client"
 import { recoverHostCode } from "./runtime-plugins"
@@ -332,38 +332,15 @@ export function InstalledPackageDetail(props: {
   // 有了两行状态,账户段里授权与「未填」的密钥交给它;已填的密钥、设置与版本仍在账户段里改。
   const accountItems = () => (stageShown() ? items().filter((item) => item.kind !== "mcp-oauth" && !(item.kind === "secret" && !item.saved)) : items())
   const headerWord = () => { const status = stageStatus(); return status ? extensionStatusWord(status) : undefined }
-  return (
-    <div class="codepuppy-ext-detail" data-package-detail={props.pack.packageId}>
-      <nav class="codepuppy-ext-crumbs">
-        <button class="codepuppy-ext-crumb-link" onClick={props.onBack}>
-          <HubIc name="left" size={14} />
-          {props.crumb ?? t("codepuppy.ext.back")}
-        </button>
-      </nav>
-      <header class="codepuppy-ext-dhead">
-        <span class="codepuppy-ext-dhead-ic">
-          <PackageLogo fallback={props.label} />
-        </span>
-        <div class="codepuppy-ext-dhead-body">
-          <div class="codepuppy-ext-dhead-t">
-            {/* #1908:从左栏 / ⌘K 指向一个包时焦点落在这里(管理页的起点),读屏先读到包名。 */}
-            <h2 tabindex="-1" data-manage-heading>{props.label}</h2>
-          </div>
-          <p class="codepuppy-ext-dabout">{props.description ?? packageCopy(view()?.presentation ?? undefined)?.description}</p>
-        </div>
-        {/* #2000:名称旁的状态词与列表、左栏、问题入口同一张表,只读投影。 */}
-        <Show when={headerWord()}>
-          {(word) => (
-            <span data-detail-status={word().state}>
-              <StatusIndicator status={word().tone} label={word().text} variant="pill" />
-            </span>
-          )}
-        </Show>
-        <div class="codepuppy-ext-dhead-act">{props.menu}</div>
-      </header>
-      <Show when={stageStatus()}>
-        {(status) => <PackageStageStatus status={status()} credential={credential()} busy={stageBusy()} onAction={(action) => void runStageAction(action)} />}
-      </Show>
+  const [detailTab, setDetailTab] = createSignal<"tools" | "settings">("tools")
+  // 「测试连接」= 已启用且连着工具时的重连;点过之后在连接进行中一直转圈,落定后放下。
+  const testable = () => { const status = stageStatus(); return !!status && status.display.state === "enabled" && status.display.actions.includes("reconnect") || testHeld() }
+  const [testHeld, setTestHeld] = createSignal(false)
+  const settling = () => { const status = stageStatus(); return !!status && (status.operation.kind !== "idle" || status.display.state === "connecting") }
+  createEffect(() => { if (testHeld() && stageBusy() === undefined && !settling()) setTestHeld(false) })
+  const hasTools = () => props.pack.components.some((component) => component.kind === "mcp")
+  const settingsPage = () => (
+    <div data-detail-tab="settings">
       {/* 只有带账户 / 凭据的包才画账户段:本地连接器没有账户,读不到状态也无话可说(冻结稿 #hub-manage 不画)。 */}
       <Show when={!authorization.loading && accountItems().length > 0}>
         <section class="codepuppy-ext-kv-sec">
@@ -414,26 +391,6 @@ export function InstalledPackageDetail(props: {
           </For>
         </section>
       </Show>
-      <section class="codepuppy-ext-kv-sec">
-        <h3>{t("codepuppy.ext.packagePermissions")}</h3>
-        <div class="codepuppy-ext-kv-row">
-          <span class="k">{t("codepuppy.ext.packageUseTools")}</span>
-          <span class="v">
-            <Show when={toolStates().length} fallback={policyText()}>
-              {t("codepuppy.settings.toolsServiceSummary", { count: toolStates().length })}
-              <small>{policyText()}</small>
-            </Show>
-          </span>
-          <span class="act">
-            <button class="codepuppy-ext-add" data-variant="ghost" onClick={() => setEditingPolicy(!editingPolicy())}>
-              {t("codepuppy.ext.packageChange")}
-            </button>
-          </span>
-        </div>
-        <Show when={editingPolicy()}>
-          <CodePuppySettingsTools open active directory={props.directory} api={window.api.toolPolicy} />
-        </Show>
-      </section>
       <Show when={!catalogView.loading && !capabilities.loading}>
         <PackageCapabilitiesSection
           packageId={props.pack.packageId}
@@ -483,6 +440,88 @@ export function InstalledPackageDetail(props: {
           )}
         </For>
       </section>
+    </div>
+  )
+  return (
+    <div class="codepuppy-ext-detail" data-package-detail={props.pack.packageId}>
+      <nav class="codepuppy-ext-crumbs">
+        <button class="codepuppy-ext-crumb-link" onClick={props.onBack}>
+          <HubIc name="left" size={14} />
+          {props.crumb ?? t("codepuppy.ext.back")}
+        </button>
+      </nav>
+      {/* #2000(样张 #hub-stage-status):页头 = 图标、名称 + 状态词、主机与来源一行、「测试连接」与「⋯」。 */}
+      <header class="codepuppy-ext-dhead">
+        <span class="codepuppy-ext-dhead-ic">
+          <PackageLogo fallback={props.label} />
+        </span>
+        <div class="codepuppy-ext-dhead-body">
+          <div class="codepuppy-ext-dhead-t">
+            {/* #1908:从左栏 / ⌘K 指向一个包时焦点落在这里(管理页的起点),读屏先读到包名。 */}
+            <h2 tabindex="-1" data-manage-heading>{props.label}</h2>
+            {/* #2000:名称旁的状态词与列表、左栏、问题入口同一张表,只读投影。 */}
+            <Show when={headerWord()}>
+              {(word) => (
+                <span data-detail-status={word().state}>
+                  <StatusIndicator status={word().tone} label={word().text} variant="pill" />
+                </span>
+              )}
+            </Show>
+          </div>
+          <p class="codepuppy-ext-dabout" data-detail-sub="">
+            <Show when={props.pack.remoteHosts?.[0]}>{(host) => <span data-detail-host="">{host()}</span>}</Show>
+            <span>{t(presentation().sourceKey)}</span>
+          </p>
+          <p class="codepuppy-ext-dabout">{props.description ?? packageCopy(view()?.presentation ?? undefined)?.description}</p>
+        </div>
+        <div class="codepuppy-ext-dhead-act">
+          <Show when={testable()}>
+            <Button
+              size="sm"
+              variant="secondary"
+              data-detail-test-connection=""
+              loading={stageBusy() === "reconnect" || (testHeld() && settling())}
+              onClick={() => {
+                void runStageAction("reconnect")
+                setTestHeld(true)
+              }}
+            >
+              {EXTENSION_STAGE_COPY.testConnection}
+            </Button>
+          </Show>
+          {props.menu}
+        </div>
+      </header>
+      <Show when={stageStatus()}>
+        {(status) => <PackageStageStatus status={status()} credential={credential()} busy={stageBusy()} onAction={(action) => void runStageAction(action)} hideTest />}
+      </Show>
+      {/* #2000(样张 #hub-stage-status):「工具」与「设置」两页,取代原来的账户 / 权限 / 能力 / 关于四段。
+          包里没有工具(只有技能、助手)就没有「工具」页,直接是设置。 */}
+      <Show when={hasTools()} fallback={settingsPage()}>
+        <Tabs
+          label={props.label}
+          value={detailTab()}
+          onChange={setDetailTab}
+          items={[
+            {
+              value: "tools",
+              label: "工具",
+              content: () => (
+                <div data-detail-tab="tools">
+                  <CodePuppySettingsTools
+                    open
+                    active={detailTab() === "tools"}
+                    directory={props.directory}
+                    api={window.api.toolPolicy}
+                    onlyServices={(service) => props.pack.components.some((component) => component.kind === service.source && component.name === service.origin)}
+                  />
+                </div>
+              ),
+            },
+            { value: "settings", label: "设置", content: settingsPage },
+          ]}
+        />
+      </Show>
       <Show when={error() || props.error}>
         <p role="alert">{error() || props.error}</p>
       </Show>

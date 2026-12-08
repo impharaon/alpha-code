@@ -150,6 +150,8 @@ export function CodePuppySettingsTools(props: {
    * 扩展详情里的嵌入不带它(只看那一个扩展的工具)。
    */
   scoped?: boolean
+  /** #2000(样张 #hub-stage-status 的「工具」页):扩展详情里只列这个扩展自己的服务与工具,不带整类的总开关。 */
+  onlyServices?: (service: ToolPolicyInventoryServiceV1) => boolean
 }) {
   const [load, setLoad] = createSignal<LoadState>({ state: "idle" })
   const [inventory, setInventory] = createSignal<ToolPolicyInventoryV1 | null>(null)
@@ -269,7 +271,7 @@ export function CodePuppySettingsTools(props: {
     const inv = inventory()
     if (!inv) return []
     return CLASS_ORDER.map((cls) => {
-      const services = inv.services.filter((service) => service.class === cls)
+      const services = inv.services.filter((service) => service.class === cls && (!props.onlyServices || props.onlyServices(service)))
       const record = inv.classRecords.find((item) => item.selector.level === "class" && item.selector.class === cls)
       return {
         cls,
@@ -278,7 +280,7 @@ export function CodePuppySettingsTools(props: {
         toolCount: services.reduce((sum, service) => sum + service.tools.length, 0),
         verified: services.length > 0 && services.every((service) => service.authority.kind === "codepuppy-cloud"),
       }
-    })
+    }).filter((group) => !props.onlyServices || group.services.length > 0)
   })
 
   const isPending = (key: string) => pending().has(key)
@@ -783,6 +785,7 @@ export function CodePuppySettingsTools(props: {
 
   return (
     <>
+      <Show when={!props.onlyServices}>
       <div class="codepuppy-settings-section-head">
         <div>
           <h2>{t("codepuppy.settings.tools")}</h2>
@@ -801,6 +804,7 @@ export function CodePuppySettingsTools(props: {
           />
         </Show>
       </div>
+      </Show>
       <div class="codepuppy-tools-live" data-tools-live role="status" aria-live="polite">
         {live()}
       </div>
@@ -912,6 +916,7 @@ export function CodePuppySettingsTools(props: {
               <For each={groups()}>
                 {(group) => (
                   <div class="codepuppy-tools-group" data-tools-class={group.cls}>
+                    <Show when={!props.onlyServices}>
                     <div class="codepuppy-tools-group-head">
                       <h3>{classLabel(group.cls)}</h3>
                       <span class="codepuppy-tools-n">
@@ -947,6 +952,7 @@ export function CodePuppySettingsTools(props: {
                     <ConfirmBar forKey={`class:${group.cls}`} />
                     <RowAlert failureKey={`class:${group.cls}`} />
                     <p class="codepuppy-tools-group-cap">{classCaption(group.cls)}</p>
+                    </Show>
                     <Show when={group.services.length > 0}>
                       <div class="codepuppy-tools-card">
                         <Show

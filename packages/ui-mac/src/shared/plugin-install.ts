@@ -47,6 +47,19 @@ export type PackageUpdateCheckV1 =
 /** DESIGN-v033-plugins-preview-office §4.7: `not-listed` = the catalog no longer has it; `unreachable` = the catalog could not be read. */
 export type PackageUpdateUnknownReason = "unreachable" | "no-source" | "not-listed"
 
+/** #2000:远程连接器连的主机名(详情页头上那一截);只取主机名,读不出的地址不写。 */
+export function packageRemoteHosts(declarations: readonly PackageDeclarationV1[] | undefined): string[] {
+  const hosts = (declarations ?? []).flatMap((declaration) => {
+    if (declaration.mcp?.type !== "remote") return []
+    try {
+      return [new URL(declaration.mcp.url).hostname]
+    } catch {
+      return []
+    }
+  })
+  return [...new Set(hosts)]
+}
+
 const REASONS = new Set<string>(["kind-not-supported-yet", "needs-plugin-files", "unresolved-app-id", "native-js-plugin", "invalid-definition", "missing-entry", "unavailable-trigger", "unsupported-host-capability", "unsupported-setting"])
 
 /** The graph decoder calls this before accepting annotations; no files, values or engine handles cross it. */

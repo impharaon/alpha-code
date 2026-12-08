@@ -629,6 +629,8 @@ export type InstalledPackageV1 = {
   displayName: string | null
   /** #2000:包自己写的一句说明(目录里没有这个包时用它)。 */
   description?: string
+  /** #2000:远程连接器连的主机名(只有主机名,不含路径与参数),详情页头上写出来。 */
+  remoteHosts?: string[]
   /** 回退名。它**是**包里某个技能的名字,不是包名 —— 只在 `displayName` 缺席时才用。 */
   rootComponentName: string
   version: string | null

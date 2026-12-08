@@ -442,6 +442,13 @@ async function waitFor(assertion: () => void | Promise<void>): Promise<void> {
   }
   throw failure
 }
+/** #2000(样张 #hub-stage-status):管理页的账户与密钥在「设置」页。 */
+async function openSettingsTab(): Promise<void> {
+  await waitFor(() => expect(document.querySelector('[data-package-detail] [data-detail-tab]')).toBeInstanceOf(HTMLElement))
+  const tab = Array.from(document.querySelectorAll<HTMLElement>('[data-package-detail] [role="tab"]')).find((node) => node.textContent === "设置")
+  if (tab) for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) tab.dispatchEvent(new MouseEvent(type, { bubbles: true, button: 0 }))
+  await waitFor(() => expect(document.querySelector('[data-package-detail] [data-detail-tab="settings"]')).toBeInstanceOf(HTMLElement))
+}
 function click(element: Element | null | undefined): void {
   expect(element).toBeInstanceOf(HTMLElement)
   ;(element as HTMLElement).click()
@@ -506,6 +513,7 @@ test("② MCP 包管理页保存密钥,不重装且不请求重载", async () =>
   await waitFor(() => expect(q(`[data-installed-package="package:github"] [data-more]`)).toBeInstanceOf(HTMLElement))
   click(q(`[data-installed-package="package:github"] [data-more]`))
   click(q('[data-menu-item="manage"]'))
+  await openSettingsTab()
   await waitFor(() => expect(q('[data-package-secret]')).toBeInstanceOf(HTMLElement))
   click(q('[data-package-secret]'))
   await waitFor(() => expect(q('input[type="password"]')).toBeInstanceOf(HTMLInputElement))
@@ -533,6 +541,7 @@ test("I-11 replacing a remote connector credential applies it without a new gene
   await waitFor(() => expect(q(`[data-installed-package="package:github"] [data-more]`)).toBeInstanceOf(HTMLElement))
   click(q(`[data-installed-package="package:github"] [data-more]`))
   click(q('[data-menu-item="manage"]'))
+  await openSettingsTab()
   await waitFor(() => expect(q('[data-package-secret]')).toBeInstanceOf(HTMLElement))
   click(q('[data-package-secret]'))
   await waitFor(() => expect(q('input[type="password"]')).toBeInstanceOf(HTMLInputElement))

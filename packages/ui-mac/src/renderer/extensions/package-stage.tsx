@@ -82,6 +82,8 @@ export function PackageStageStatus(props: {
   credential: StageCredential
   busy?: StageAction
   onAction: (action: StageAction) => void
+  /** #2000(样张 #hub-stage-status):已启用时「测试连接」在页头,工具连接那一行不再重复一颗。 */
+  hideTest?: boolean
 }) {
   // #2000:点过的动作在连接进行中一直留在原处、转圈;本包的操作结束且不再「正在连接」后才放下,行上换成结果。
   const [held, setHeld] = createSignal<StageAction>()
@@ -96,7 +98,10 @@ export function PackageStageStatus(props: {
   }
   const pending = (action: StageAction) => props.busy === action || (held() === action && settling())
   const locked = () => props.busy !== undefined || (held() !== undefined && settling())
-  const rows = () => stageStatusRows(props.status, props.credential, held())
+  const rows = () =>
+    stageStatusRows(props.status, props.credential, held()).map((row) =>
+      props.hideTest && props.status.display.state === "enabled" && row.key === "tools" ? { ...row, actions: row.actions.filter((item) => item.action !== "reconnect") } : row,
+    )
   return (
     <Show when={rows().length > 0}>
       <section class="codepuppy-ext-kv-sec" data-stage-status={props.status.packageId} data-stage-state={props.status.display.state}>

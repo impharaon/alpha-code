@@ -709,8 +709,19 @@ async function installDirect(harness: Awaited<ReturnType<typeof mountHarness>>, 
 async function openManagement(id: string) {
   click(document.querySelector(`[data-installed-package="${id}"] [data-more]`))
   click(document.querySelector('[data-menu-item="manage"]'))
-  await waitFor(() => expect(document.querySelector('[data-package-detail]')?.textContent).toContain(zh["codepuppy.ext.packagePermissions"]))
+  // #2000:管理页是「工具 / 设置」两页(样张 #hub-stage-status)。
+  await waitFor(() => expect(document.querySelector('[data-package-detail] [data-detail-tab]')).toBeInstanceOf(HTMLElement))
+  await openSettingsTab()
 }
+/** #2000:管理页的账户、能力与「关于」在「设置」页(样张 #hub-stage-status)。 */
+async function openSettingsTab() {
+  await waitFor(() => expect(document.querySelector('[data-package-detail] [data-detail-tab]')).toBeInstanceOf(HTMLElement))
+  // 没有工具的包(只有技能、助手)没有页签,直接是设置。
+  const tab = Array.from(document.querySelectorAll<HTMLElement>('[data-package-detail] [role="tab"]')).find((node) => node.textContent === "设置")
+  if (tab) for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) tab.dispatchEvent(new MouseEvent(type, { bubbles: true, button: 0 }))
+  await waitFor(() => expect(document.querySelector('[data-package-detail] [data-detail-tab="settings"]')).toBeInstanceOf(HTMLElement))
+}
+
 async function removeManaged() {
   click(document.querySelector('[data-package-detail] [data-more]'))
   click(document.querySelector('[data-menu-item="remove-package"]'))
@@ -964,7 +975,7 @@ describe("package detail production renderer path", () => {
     await waitFor(() => expect(document.querySelector('[data-package-detail] .codepuppy-ext-dsub button')).toBeInstanceOf(HTMLElement))
     click(document.querySelector('[data-package-detail] .codepuppy-ext-dsub button'))
     await waitFor(() => expect(harness.installResults.at(-1)).toMatchObject({ ok: true }))
-    await waitFor(() => expect(document.querySelector('[data-package-detail="package:renderer-ready"]')?.textContent).toContain(zh["codepuppy.ext.packagePermissions"]))
+    await waitFor(() => expect(document.querySelector('[data-package-detail="package:renderer-ready"] [data-detail-tab]')).toBeInstanceOf(HTMLElement))
     // 名称下有说明行(冻结稿 #hub-manage),来源与列表行相同。
     expect(document.querySelector('[data-package-detail] .codepuppy-ext-dabout')?.textContent?.trim()).not.toBe("")
     // 没有账户 / 凭据的包不画账户段,也不显示「暂时无法读取账户状态」。

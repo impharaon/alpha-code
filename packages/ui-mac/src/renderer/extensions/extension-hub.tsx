@@ -2507,7 +2507,9 @@ export function ExtensionHub(props: {
         <div class="a-ui codepuppy-page codepuppy-ext-page" role="region" aria-label={t("codepuppy.ext.hub")} data-top-level-page="hub" tabindex="-1" ref={(element) => (hubAnchor = element)}>
           <div class="codepuppy-ext-scroll">
             <div class="codepuppy-ext-center">
-              {/* 共用页头(冻结稿 `.phd`):页签 + 本页搜索 +「添加 ▾」,列表页与管理页同一条。 */}
+              {/* 列表页页头(冻结稿 `.phd`):页签 + 本页搜索 +「添加 ▾」。#2000(样张 #hub-stage-status):详情 / 管理页
+                  不带这条工具条,只有面包屑回到列表。 */}
+              <Show when={!detail() && !managedPackageId() && !managedNative()}>
               <header class="codepuppy-ext-pagehd">
                 {/* #1908:侧栏展开时分类由左栏切换,主区不再给第二套入口;收起侧栏时页签回来。 */}
                 <Show when={sidebarCollapsed()}>
@@ -2547,6 +2549,7 @@ export function ExtensionHub(props: {
                 </label>
                 <MoreMenu id="add" trigger={t("codepuppy.ext.add")} items={addItems()} />
               </header>
+              </Show>
               <Show when={ext.store.hubWarnings.length || governance()?.warnings.length || governance()?.error}>
                 <Banner kind="warning" title={t("codepuppy.ext.warning.incomplete")} />
               </Show>

@@ -343,8 +343,7 @@ test("installed package management keeps token entry available after closing its
   click(q('[data-installed-package="package:github"] [data-more]'))
   await waitFor(() => expect(q('[data-menu-item="manage"]')).toBeInstanceOf(HTMLElement))
   click(q('[data-menu-item="manage"]'))
-  await waitFor(() => expect(q(".codepuppy-ext-detail")?.textContent).toContain("权限"))
-  expect(q(".codepuppy-ext-detail")?.textContent).toContain("权限")
+  await openSettingsTab()
   expect(q(".codepuppy-ext-detail")?.textContent).toContain("关于")
   const openToken = () => click(q(".codepuppy-ext-detail [data-package-secret]"))
   // 账户段在读到账户项之后才画。
@@ -960,8 +959,24 @@ async function managePackage(packageId: string) {
   click(q(`[data-installed-package="${packageId}"] [data-more]`))
   await waitFor(() => expect(q('[data-menu-item="manage"]')).toBeInstanceOf(HTMLElement))
   click(q('[data-menu-item="manage"]'))
-  await waitFor(() => expect(q('[data-package-detail]')?.textContent).toContain(zh["codepuppy.ext.packagePermissions"]))
+  // #2000:管理页是「工具 / 设置」两页(样张 #hub-stage-status)。
+  await waitFor(() => expect(q('[data-package-detail] [data-detail-tab]')).toBeInstanceOf(HTMLElement))
+  await openSettingsTab()
 }
+/** #2000:管理页的账户、能力与「关于」在「设置」页(样张 #hub-stage-status)。 */
+async function openDetailTab(label: "工具" | "设置") {
+  const tab = Array.from(document.querySelectorAll<HTMLElement>('[data-package-detail] [role="tab"]')).find((node) => node.textContent === label)!
+  for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) tab.dispatchEvent(new MouseEvent(type, { bubbles: true, button: 0 }))
+  await waitFor(() => expect(document.querySelector(`[data-package-detail] [data-detail-tab="${label === "工具" ? "tools" : "settings"}"]`)).toBeInstanceOf(HTMLElement))
+}
+async function openSettingsTab() {
+  await waitFor(() => expect(document.querySelector('[data-package-detail] [data-detail-tab]')).toBeInstanceOf(HTMLElement))
+  // 没有工具的包(只有技能、助手)没有页签,直接是设置。
+  const tab = Array.from(document.querySelectorAll<HTMLElement>('[data-package-detail] [role="tab"]')).find((node) => node.textContent === "设置")
+  if (tab) for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) tab.dispatchEvent(new MouseEvent(type, { bubbles: true, button: 0 }))
+  await waitFor(() => expect(document.querySelector('[data-package-detail] [data-detail-tab="settings"]')).toBeInstanceOf(HTMLElement))
+}
+
 
 test("package idle switch converges from applying to off on the existing event and can turn on again", async () => {
   reset()
@@ -1152,10 +1167,11 @@ test("package management uses the existing permission editor and removes once wi
   // `#1724`:按类型列出名字,不是计数。
   await waitFor(() => expect(componentNames("skill")).toEqual(entry.entries.filter((component) => component.kind === "skill").map((component) => component.sourceName)))
   expect(componentNames("mcp")).toEqual(entry.entries.filter((component) => component.kind === "mcp").map((component) => component.sourceName))
-  const permissionButton = qa('.codepuppy-ext-kv-sec button').find((button) => button.textContent === "更改")!
-  click(permissionButton)
-  expect(q('[data-tools-live]')).toBeInstanceOf(HTMLElement)
-  expect(q('[data-tools-state="no-project"]')).toBeInstanceOf(HTMLElement)
+  // #2000:权限在「工具」页里就是现成的工具设置,只列这个包自己的服务,没有整页的标题与说明。
+  await openDetailTab("工具")
+  expect(q('[data-detail-tab="tools"] [data-tools-live]')).toBeInstanceOf(HTMLElement)
+  expect(q('[data-detail-tab="tools"] [data-tools-state="no-project"]')).toBeInstanceOf(HTMLElement)
+  expect(q('[data-detail-tab="tools"] .codepuppy-settings-section-head')).toBeNull()
   click(q('[data-package-detail] [data-more]'))
   const remove = q('[data-menu-item="remove-package"]')!
   let finishRemoval: () => void = () => {}
@@ -1248,10 +1264,13 @@ test("openPackageManagement opens the requested installed identity from another 
   openPackageManagement(github.packageId)
   await waitFor(() => expect(q('[data-package-detail]')?.getAttribute("data-package-detail")).toBe(github.packageId))
   expect(extHubOpen()).toBe(true)
-  expect(q('[data-tab="connectors"]')?.hasAttribute("data-active")).toBe(true)
+  // #2000:管理页不带定制中心的页头与页签(样张 #hub-stage-status),分类仍是这个包所在的那一类。
+  expect(hubSection()).toBe("connectors")
+  expect(q(".codepuppy-ext-pagehd")).toBeNull()
   expect(q('[data-package-detail="package:supabase"]')).toBeNull()
   openPackageManagement(supabase.packageId)
   await waitFor(() => expect(q('[data-package-detail]')?.getAttribute("data-package-detail")).toBe(supabase.packageId))
+  await openSettingsTab()
   await waitFor(() => expect(componentNames("skill")).toEqual(supabase.components.filter((component) => component.kind === "skill").map((component) => component.name)))
   expect(componentNames("mcp")).toEqual(supabase.components.filter((component) => component.kind === "mcp").map((component) => component.name))
   expect(calls.installPackage).toEqual([])
@@ -1366,7 +1385,8 @@ test("#1908 F03 每一次进入或切换分类都离开旧的管理页:换分类
   expect(q('[data-tab="skills"]')?.hasAttribute("data-active")).toBe(true)
   openPackageManagement(entry.id, "skills")
   await waitFor(() => expect(q("[data-package-detail]")?.getAttribute("data-package-detail")).toBe(entry.id))
-  expect(q('[data-tab="skills"]')?.hasAttribute("data-active")).toBe(true)
+  // #2000:管理页没有页签条,分类读状态本身。
+  expect(hubSection()).toBe("skills")
   openExtHubAt("agents")
   await waitFor(() => expect(html(q("[data-package-detail]"))).toBeNull())
   expect(q('[data-tab="agents"]')?.hasAttribute("data-active")).toBe(true)
@@ -1846,9 +1866,11 @@ test("an installed catalog package shows its upstream origin on its own row; a p
   await waitFor(() => expect(qa("[data-installed-package]")).toHaveLength(2))
   openPackageManagement("package:upstream")
   await waitFor(() => expect(q('[data-package-detail]')?.getAttribute("data-package-detail")).toBe("package:upstream"))
+  await openSettingsTab()
   await waitFor(() => expect(q("[data-package-upstream]")?.textContent).toContain("anthropics/claude-plugins-official · b5b01ac4 · external_plugins/github"))
   openPackageManagement("package:plain")
   await waitFor(() => expect(q('[data-package-detail]')?.getAttribute("data-package-detail")).toBe("package:plain"))
+  await openSettingsTab()
   expect(q("[data-package-upstream]")).toBeNull()
 })
 
@@ -2165,6 +2187,64 @@ test("#2000 the detail's 重连 stays in its row, busy, while the tools connect,
   refreshHub()
   await waitFor(() => expect(q('[data-stage-row="tools"]')?.textContent).toContain("4 个工具可用"))
   expect(q('[data-stage-action][aria-busy="true"]')).toBeNull()
+})
+
+// #2000(样张 #hub-stage-status):管理页没有定制中心的页头;页头 = 名称 + 状态词、主机与来源、「测试连接」与「⋯」;
+// 下面「工具 / 设置」两页,「工具」只列这个包自己的服务。点过的「测试连接」在连接落定之前一直转圈。
+test("#2000 the management page header carries the word, host, source and a 测试连接 that stays busy; 工具 lists only this package's tools", async () => {
+  reset()
+  const entry = await realInstalledPackage(0)
+  installedPackages[0] = { ...installedPackages[0]!, remoteHosts: ["api.githubcopilot.com"] }
+  const at = (state: string, connection: Record<string, unknown>, operation?: string) => {
+    const readiness = { auth: { kind: "authenticated" }, connection, loaded: "loaded" }
+    return { ...statusOf(entry.id, state, { operation, actions: state === "enabled" ? ["reconnect", "reauthorize", "details"] : ["details"], components: [mcpComponent("github", readiness)] }), readiness, displayName: "GitHub" }
+  }
+  projections = [at("enabled", { kind: "connected", toolCount: 2 })]
+  pathname = hrefFor.directory("/tmp/hub-project-control")
+  const service = (origin: string, names: string[]) => ({
+    source: "mcp", origin, class: "third-party-mcp", authority: { kind: "not-asserted" }, bindingDigest: "sha256:" + "a".repeat(64),
+    tools: names.map((name) => ({ identity: { source: "mcp", origin, name }, technicalId: name, canonical: `mcp:${origin}:${name}`, authority: { kind: "not-asserted" }, bindingDigest: "sha256:" + "a".repeat(64), effective: { state: "ask", action: "ask", reason: { kind: "default", class: "third-party-mcp" } }, newlyDiscovered: false })),
+  })
+  const inventory = { version: 1, partition: { account: "anonymous", workspace: "prj_1" }, user: { status: "ok" }, managed: { status: "ok" }, classRecords: [], services: [service("github", ["list_repos", "create_issue"]), service("context7", ["get-library-docs"])], invalid: { count: 0, entries: [] } }
+  const api = window.api as unknown as { toolPolicy: unknown }
+  const previous = api.toolPolicy
+  api.toolPolicy = { inventory: async () => ({ ok: true as const, inventory: structuredClone(inventory), capabilities: [] }), setRecord: async () => ({ ok: true }), removeRecord: async () => ({ ok: true }), reset: async () => ({ ok: true }) }
+  let settle!: () => void
+  reconnectPending = new Promise((resolve) => (settle = resolve))
+  try {
+    mount()
+    openPackageManagement(entry.id)
+    await waitFor(() => expect(q("[data-package-detail]")?.getAttribute("data-package-detail")).toBe(entry.id))
+    expect(q(".codepuppy-ext-pagehd")).toBeNull()
+    expect(q("[data-detail-search], .codepuppy-ext-search")).toBeNull()
+    await waitFor(() => expect(q("[data-detail-status]")?.textContent).toBe("已启用"))
+    expect(q("[data-detail-host]")?.textContent).toBe("api.githubcopilot.com")
+    expect(q("[data-detail-sub]")?.textContent).toContain("定制中心")
+    expect(qa('[data-package-detail] [role="tab"]').map((node) => node.textContent)).toEqual(["工具", "设置"])
+    await waitFor(() => expect(q('[data-detail-tab="tools"] [data-tools-row="mcp:github:list_repos"]')).toBeInstanceOf(HTMLElement))
+    expect(q('[data-detail-tab="tools"] [data-tools-row="mcp:github:create_issue"]')).toBeInstanceOf(HTMLElement)
+    expect(q('[data-detail-tab="tools"] [data-tools-row="mcp:context7:get-library-docs"]')).toBeNull()
+    // 已启用时工具连接一行只读,「测试连接」在页头。
+    expect(q('[data-stage-row="tools"] [data-stage-action="reconnect"]')).toBeNull()
+    const test = () => q<HTMLButtonElement>("[data-detail-test-connection]")
+    expect(test()?.textContent).toBe("测试连接")
+    click(test())
+    await waitFor(() => expect(reconnects).toHaveLength(1))
+    expect(test()?.getAttribute("aria-busy")).toBe("true")
+    projections = [at("connecting", { kind: "connecting" }, "reconnecting")]
+    refreshHub()
+    await waitFor(() => expect(q("[data-detail-status]")?.textContent).toBe("正在连接工具"))
+    expect(test()?.getAttribute("aria-busy")).toBe("true")
+    settle()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(test()?.getAttribute("aria-busy")).toBe("true")
+    projections = [at("enabled", { kind: "connected", toolCount: 2 })]
+    refreshHub()
+    await waitFor(() => expect(q("[data-detail-status]")?.textContent).toBe("已启用"))
+    await waitFor(() => expect(test()?.getAttribute("aria-busy")).not.toBe("true"))
+  } finally {
+    api.toolPolicy = previous
+  }
 })
 
 test("#2000 left rail: four categories, an installed count, brand icons, and each item's tail read from the projection", async () => {

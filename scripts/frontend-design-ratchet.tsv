@@ -100,7 +100,7 @@ packages/ui-mac/src/renderer/extensions/ext-presentation.tsx	html-title	1
 packages/ui-mac/src/renderer/extensions/ext-presentation.tsx	intrinsic-control	7
 packages/ui-mac/src/renderer/extensions/ext-presentation.tsx	role-spoof	2
 packages/ui-mac/src/renderer/extensions/extension-detail.tsx	html-title	6
-packages/ui-mac/src/renderer/extensions/extension-detail.tsx	intrinsic-control	20
+packages/ui-mac/src/renderer/extensions/extension-detail.tsx	intrinsic-control	19
 packages/ui-mac/src/renderer/extensions/extension-hub.css	color-literal	9
 packages/ui-mac/src/renderer/extensions/extension-hub.tsx	html-title	8
 packages/ui-mac/src/renderer/extensions/extension-hub.tsx	intrinsic-control	31

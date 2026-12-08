@@ -44,6 +44,10 @@ export function registerAutomationIpcHandlers() {
     ensureUserWorkspaceDir(task?.target?.projectDir)
     // A3(REQ-025):云档 = 先注册/更新 B schedule(失败不落盘,loud);本地档若此前是云档,先删 B 侧。
     const prev = getAutomation(task?.id)
+    // U02:编辑器只改它展示的那些字段。运行记录、启停与熔断态、创建时间以磁盘上的为准 —— 编辑器开着时
+    // 调度器可能又跑了一次(或熔断停用了),拿打开时的快照写回会抹掉那次运行。
+    if (prev && task)
+      Object.assign(task, { enabled: prev.enabled, disabledReason: prev.disabledReason, createdAt: prev.createdAt, lastRun: prev.lastRun, history: prev.history })
     const wasCloud = !!prev?.cloudScheduleId
     if (task?.execution === "cloud") {
       const up = await upsertCloudSchedule({ ...task, cloudScheduleId: prev?.cloudScheduleId, enabled: cloudShouldRun(task) })

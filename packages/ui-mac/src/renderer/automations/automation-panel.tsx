@@ -307,10 +307,9 @@ export function AutomationPanel() {
       overlapPolicy: "skip",
       catchUpPolicy: "skip",
       notify: { system: fNotify() },
+      // U02:启停、运行记录与创建时间以 main 磁盘上的为准(编辑期间可能又跑了一次),这里不回传快照。
       enabled: prev?.enabled ?? true,
       createdAt: prev?.createdAt ?? new Date().toISOString(),
-      lastRun: prev?.lastRun,
-      history: prev?.history,
     }
     setSaving(true)
     try {

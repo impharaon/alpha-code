@@ -359,3 +359,30 @@ test("[U01] 全部暂停期间打开一条云端任务、或保存一条云端�
   expect(auto.getAutomation("auto-u01-new")?.enabled).toBe(true)
   auto.writeAutomationState({ ...auto.readAutomationState(), pausedAll: false })
 })
+
+// ── U02 编辑器保存不回写打开时的旧运行记录 ───────────────────────────────────────────────
+// 编辑器拿的是打开那一刻的任务快照;打开期间又跑了一次(或熔断停用了),保存时把快照里的旧
+// lastRun / history / 启停态写回去 ⇒ 新的运行记录被抹掉。判据按磁盘文件判。
+
+test("[U02] 编辑期间又跑了一次 ⇒ 保存只改编辑过的字段,新运行记录与熔断停用都留着", async () => {
+  clearTasks()
+  const older = { at: "2026-12-01T09:00:00.000Z", status: "ok" as const, summary: "old run" }
+  const opened = taskOf("auto-u02", { execution: "local", lastRun: older, history: [older] })
+  const seeded = auto.saveAutomation(opened)
+  if (!seeded.ok) throw new Error(seeded.reason)
+  // 编辑器开着时,调度器又跑完一次且连败熔断(scheduler 的落账路径:重读 → 叠加 → 写回)。
+  const newer = { at: "2026-12-02T09:00:00.000Z", status: "failed" as const, summary: "new run" }
+  const ran = auto.saveAutomation({ ...opened, lastRun: newer, history: [newer, older], enabled: false, disabledReason: "consecutive_failures" })
+  if (!ran.ok) throw new Error(ran.reason)
+
+  // 编辑器拿打开时的快照改了名字和指令后保存(快照里还是旧 lastRun / history / enabled)。
+  expect(await invoke("automations-save", { ...opened, name: "Renamed", prompt: "New prompt" })).toEqual({ ok: true })
+
+  const onDiskTask = JSON.parse(fs.readFileSync(join(ROOT, "state", "automations", "auto-u02.json"), "utf8")) as AutomationTask
+  expect(onDiskTask.name).toBe("Renamed")
+  expect(onDiskTask.prompt).toBe("New prompt")
+  expect(onDiskTask.lastRun?.summary).toBe("new run")
+  expect(onDiskTask.history?.map((h) => h.summary)).toEqual(["new run", "old run"])
+  expect(onDiskTask.enabled).toBe(false)
+  expect(onDiskTask.disabledReason).toBe("consecutive_failures")
+})

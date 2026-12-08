@@ -209,7 +209,8 @@ describe("AccountUsagePage", () => {
     usage: { todayTokens: 0, weekTokens: 0, tasksThisMonth: 0 },
     usageSeries: [],
   })
-  const dailyOf = (tokens: number) => ({ days: Array.from({ length: 7 }, (_, index) => ({ date: `2026-12-0${index + 1}`, tokens: tokens * (index + 1), spendFen: 100 })) })
+  // 每天花 fen 分,全在「对话」上。
+  const dailyOf = (fen: number) => ({ days: Array.from({ length: 7 }, (_, index) => ({ date: `2026-12-0${index + 1}`, tokens: 0, spendFen: fen, spendBySource: { chat: fen } })) })
   const ledgerOf = (amount: number) => ({ transactions: [{ seq: 1, opId: "o", kind: "usage_settled", domain: "wallet", amount, createdAt: Date.UTC(2026, 11, 4, 2, 21) }] })
 
   /** main 那一侧的账户面:登录态可以推送;各条回复按当时的登录态给出,账本与七日用量可以压住不回。 */
@@ -233,7 +234,7 @@ describe("AccountUsagePage", () => {
       cloud: { openBillingPage: async (page: string) => void seen.billing.push(page) },
       account: {
         summary: async () => (seen.summary++, replies.summary(current)),
-        dailyUsage: () => (seen.daily++, replies.daily ? replies.daily(current) : Promise.resolve(dailyOf(10_000))),
+        dailyUsage: () => (seen.daily++, replies.daily ? replies.daily(current) : Promise.resolve(dailyOf(100))),
         transactions: () => (seen.ledger++, replies.ledger ? replies.ledger(current) : Promise.resolve(ledgerOf(-284))),
       },
     })
@@ -256,7 +257,7 @@ describe("AccountUsagePage", () => {
     accountState.resetAccountSummaryForTests()
   })
 
-  test("余额、5h / 7d 额度(标题只写一次,脚注是剩余额度与重置时间)、近 7 日 token 与花费、账单;没有自动充值;摘要就是共享现值", async () => {
+  test("余额、5h / 7d 额度(标题只写一次,标题行是百分比与重置时间,脚注是剩余额度)、近 7 日花费、账单;没有自动充值;摘要就是共享现值", async () => {
     let balance = 128450
     const main = accountApi(accountA, { summary: () => activeSummary(balance) })
     mount(() => AccountUsagePage({ now: () => Date.UTC(2026, 11, 4) }))
@@ -273,8 +274,8 @@ describe("AccountUsagePage", () => {
     expect(text(meter7d).split("7 天额度").length - 1).toBe(1)
     expect(text(meter5h.querySelector(".ui-meter-f"))).toContain("剩余 38 额度")
     expect(text(meter7d.querySelector(".ui-meter-f"))).toContain("剩余 62 额度")
-    expect(page).toContain("合计 28.0 万 token")
-    expect(page).toContain("花费 ¥7.00")
+    expect(text(meter5h.querySelector(".ui-meter-h .v"))).toMatch(/^62% · \d\d:\d\d 重置$/)
+    expect(page).toContain("合计 ¥7.00")
     expect(page).toContain("用量结算")
     expect(page).toContain("−¥2.84")
     expect(page).not.toContain("自动充值")
@@ -315,7 +316,7 @@ describe("AccountUsagePage", () => {
     expect(main.seen.signIns).toBe(1)
   })
 
-  test("没有会员:页头「查看套餐」与「充值」并列;打开套餐页之前标记过期,回到窗口一定重取", async () => {
+  test("没有会员:账户卡上有「查看套餐」,余额卡上有「充值」;打开套餐页之前标记过期,回到窗口一定重取", async () => {
     const main = accountApi(accountA, { summary: () => ({ ...activeSummary(500), plan: { id: "none", status: "none" } }) })
     mount(() => AccountUsagePage({ now: () => Date.UTC(2026, 11, 4) }))
     await flush(30)
@@ -361,7 +362,7 @@ describe("AccountUsagePage", () => {
 
     await main.set(accountB)
     release("b@example.com", "ledger", ledgerOf(-284))
-    release("b@example.com", "daily", dailyOf(10_000))
+    release("b@example.com", "daily", dailyOf(100))
     await flush(10)
     // A 的账本与用量是换号之前发出的,这时才回来。
     release("a@example.com", "ledger", ledgerOf(10_000))
@@ -375,8 +376,8 @@ describe("AccountUsagePage", () => {
     expect(page).not.toContain("¥1,284.50")
     expect(page).toContain("−¥2.84")
     expect(page).not.toContain("+¥100.00")
-    expect(page).toContain("合计 28.0 万 token")
-    expect(page).not.toContain("合计 28 token")
+    expect(page).toContain("合计 ¥7.00")
+    expect(page).not.toContain("合计 ¥0.07")
   })
 
   test("登出:换成登录引导卡,上一个账号的数一个不留,共享现值也清空", async () => {
@@ -391,6 +392,101 @@ describe("AccountUsagePage", () => {
     expect(page).toContain("登录后可以查看账户与用量")
     for (const gone of ["a@example.com", "¥1,284.50", "−¥2.84", "合计"]) expect(page).not.toContain(gone)
     expect(accountState.accountSummary()).toBeNull()
+  })
+
+  // #2000 样张 #settings-account-usage:账户卡(头像、名字、会员、管理账户);手机号登录没有邮箱时不写「已登录」。
+  test("#2000 账户卡:头像与名字,会员标记,「管理账户」打开网页账户页;没有邮箱写「我的账户」、头像「我」", async () => {
+    const main = accountApi({ ...accountA, account: {} }, { summary: () => activeSummary(128450) })
+    mount(() => AccountUsagePage({ now: () => Date.UTC(2026, 11, 4) }))
+    await flush(30)
+    const card = host.querySelector(".sr-row")!
+    expect(text(card.querySelector(".avatar"))).toBe("我")
+    expect(text(card.querySelector(".t"))).toBe("我的账户专业版")
+    expect(card.querySelector(".ui-badge.ink")).not.toBeNull()
+    expect(text(host)).not.toContain("已登录")
+    expect(byText(host, "button", "查看套餐")).toBeUndefined()
+    click(byText(card, "button", "管理账户"))
+    await flush()
+    expect(main.seen.billing).toEqual(["account"])
+    // 余额在余额卡里,与充值同一张卡;额度条也在这张卡里。
+    const wallet = host.querySelector(".cp-account__wallet")!
+    expect(text(wallet.querySelector(".ui-kpi"))).toBe("余额¥1,284.50")
+    expect(byText(wallet, "button", "充值")).toBeDefined()
+    expect(wallet.querySelectorAll('[role="meter"]').length).toBe(2)
+  })
+
+  test("#2000 花费按来源叠加成一根柱,图例写来源、行尾写合计;悬停一天写出当天花费;页面不出现「token」", async () => {
+    const day = (date: string, chat: number, web: number) => ({ date, tokens: 123_456, spendFen: chat + web, spendBySource: { ...(chat ? { chat } : {}), ...(web ? { web } : {}) } })
+    accountApi(accountA, {
+      summary: () => activeSummary(128450),
+      daily: async () => ({ days: [day("2026-11-28", 620, 120), day("2026-11-29", 0, 0), day("2026-11-30", 180, 0), day("2026-12-01", 740, 640), day("2026-12-02", 890, 0), day("2026-12-03", 660, 220), day("2026-12-04", 510, 110)] }),
+    })
+    mount(() => AccountUsagePage({ now: () => Date.UTC(2026, 11, 4) }))
+    await flush(30)
+    const figure = host.querySelector(".ui-chart-fig")!
+    const bars = [...figure.querySelectorAll("rect.bar")]
+    // 11-29 没花钱不画;其余 6 天有对话,4 天有联网。
+    expect(bars.length).toBe(10)
+    expect(new Set(bars.map((bar) => bar.getAttribute("fill")))).toEqual(new Set(["var(--a-chart-1)", "var(--a-chart-2)"]))
+    expect([...figure.querySelector(".ui-legend")!.children].map((node) => text(node)).filter(Boolean)).toEqual(["对话", "联网搜索与读网页", "合计 ¥46.90"])
+    expect([...figure.querySelectorAll("text.lbl")].map((node) => text(node)).at(-1)).toBe("今天")
+    // 叠加:同一天的两段上下相接、同一个 x。
+    const [chat, web] = bars.filter((bar) => text(bar.querySelector("title")).startsWith("12-01"))
+    expect(chat!.getAttribute("x")).toBe(web!.getAttribute("x"))
+    expect(Number(web!.getAttribute("y")) + Number(web!.getAttribute("height"))).toBeCloseTo(Number(chat!.getAttribute("y")), 5)
+    expect(text(web!.querySelector("title"))).toBe("12-01 · 联网搜索与读网页:¥6.40")
+    // 刻度写钱,不写 token。
+    expect([...figure.querySelectorAll("text.axis")].map((node) => text(node))).toContain("¥0")
+    const hits = [...figure.querySelectorAll("rect.hit")]
+    hits[3]!.dispatchEvent(new Event("pointerenter"))
+    expect(text(figure.querySelector("[data-chart-readout]"))).toBe("¥13.80")
+    hits[3]!.dispatchEvent(new Event("pointerleave"))
+    expect(figure.querySelector("[data-chart-readout]")).toBeNull()
+    expect(text(host).toLowerCase()).not.toContain("token")
+  })
+
+  test("#2000 账单:时间、内容、类型、金额;按金额排序按数排、导出写原值(不是格式化的字)", async () => {
+    const at = Date.UTC(2026, 11, 4, 2, 21)
+    const fact = (seq: number, kind: string, amount: number, source?: string) => ({ seq, opId: `o${seq}`, kind, domain: "wallet", amount, createdAt: at + seq * 60_000, ...(source ? { source } : {}) })
+    accountApi(accountA, {
+      summary: () => activeSummary(128450),
+      ledger: async () => ({ transactions: [fact(3, "usage_settled", -284, "chat"), fact(2, "payment_credited", 50_000), fact(1, "usage_settled", -1200, "web")] }),
+    })
+    const blobs: Blob[] = []
+    const original = { create: URL.createObjectURL, revoke: URL.revokeObjectURL, click: HTMLAnchorElement.prototype.click }
+    URL.createObjectURL = (blob: Blob) => (blobs.push(blob), "blob:test")
+    URL.revokeObjectURL = () => {}
+    HTMLAnchorElement.prototype.click = () => {}
+    try {
+      mount(() => AccountUsagePage({ now: () => Date.UTC(2026, 11, 4) }))
+      await flush(30)
+      const table = host.querySelector('table[aria-label="账单"]')!
+      expect([...table.querySelectorAll("thead th")].map((th) => text(th))).toEqual(["时间", "内容", "类型", "金额"])
+      const contents = () => [...table.querySelectorAll("tbody tr")].map((row) => [...row.querySelectorAll("td")].slice(1).map((td) => text(td)))
+      expect(contents()).toEqual([
+        ["对话", "用量结算", "−¥2.84"],
+        ["充值", "—", "+¥500.00"],
+        ["联网搜索与读网页", "用量结算", "−¥12.00"],
+      ])
+      click(table.querySelector("thead th:nth-child(4) button"))
+      await flush()
+      expect(contents().map((row) => row[2])).toEqual(["−¥12.00", "−¥2.84", "+¥500.00"])
+      click(byText(host, "button", "导出"))
+      await flush()
+      expect(blobs.length).toBe(1)
+      const csv = (await blobs[0]!.text()).replace(/^\uFEFF/, "").split("\r\n")
+      expect(csv[0]).toBe("时间,内容,类型,金额")
+      expect(csv.slice(1).map((line) => line.split(",").slice(1))).toEqual([
+        ["对话", "用量结算", "-2.84"],
+        ["充值", "—", "500"],
+        ["联网搜索与读网页", "用量结算", "-12"],
+      ])
+      expect(csv[1]!.split(",")[0]).toMatch(/^2026-12-0\d \d\d:\d\d$/)
+    } finally {
+      URL.createObjectURL = original.create
+      URL.revokeObjectURL = original.revoke
+      HTMLAnchorElement.prototype.click = original.click
+    }
   })
 })
 

@@ -1,36 +1,60 @@
 // Chart(SVG:柱/线/面/环)与 QuotaMeter(条/环)。颜色只用 --a-chart-1..6 与语义令牌。
 // 图表对读屏是一张带标题的图,同时附一张隐藏的数据表,数字可被逐格读到。
-import { createMemo, For, Show, type JSX } from "solid-js"
-import { areaPath, barRects, bandCenter, chartColor, donutArcs, formatValue, linePath, niceScale, valueY, type Plot } from "./chart-geometry"
+import { createMemo, createSignal, For, Show, type JSX } from "solid-js"
+import { areaPath, barRects, bandCenter, chartColor, columnTotals, compactNumber, donutArcs, formatValue, linePath, niceScale, stackedRects, textWidth, valueY, type Plot } from "./chart-geometry"
 
 export type ChartKind = "bar" | "line" | "area" | "donut"
 export type ChartSeriesData = { name: string; values: ReadonlyArray<number> }
 
 const WIDTH = 600
+const AXIS_FONT = 10.5
 
-export function Chart(props: { type: ChartKind; labels: ReadonlyArray<string>; series: ReadonlyArray<ChartSeriesData>; title?: string; unit?: string; max?: number; height?: number }) {
+type ChartProps = {
+  type: ChartKind
+  labels: ReadonlyArray<string>
+  series: ReadonlyArray<ChartSeriesData>
+  title?: string
+  unit?: string
+  max?: number
+  height?: number
+  /** 柱状图把各序列叠成一根(构成,例如花费按来源);不给则并排。 */
+  stacked?: boolean
+  /** 数值的读法(悬停读数、读屏数据表、环心合计);不给则按 unit 写。 */
+  format?: (value: number) => string
+  /** 纵轴刻度的读法;不给则上万写「万」、上亿写「亿」。 */
+  tickFormat?: (value: number) => string
+  /** 图例行尾(例如合计);给了就总显示图例行。 */
+  legendEnd?: JSX.Element
+}
+
+export function Chart(props: ChartProps) {
   const height = () => props.height ?? 220
   const label = () => props.title ?? "图表"
-  const showLegend = () => props.type === "donut" || props.series.length > 1
+  const read = (value: number) => (props.format ? props.format(value) : formatValue(value, props.unit))
+  const showLegend = () => props.type === "donut" || props.series.length > 1 || props.legendEnd !== undefined
   const legend = () =>
-    props.type === "donut" ? props.labels.map((name, i) => ({ name, color: chartColor(i) })) : props.series.map((s, i) => ({ name: s.name, color: chartColor(i) }))
+    props.type === "donut" ? props.labels.map((name, i) => ({ name, color: chartColor(i) })) : props.series.length > 1 ? props.series.map((s, i) => ({ name: s.name, color: chartColor(i) })) : []
   return (
     <figure class="ui-chart-fig">
       <svg class="ui-chart" viewBox={`0 0 ${WIDTH} ${height()}`} width="100%" role="img" aria-label={label()}>
-        <Show when={props.type === "donut"} fallback={<Cartesian {...props} height={height()} />}>
-          <Donut labels={props.labels} values={props.series[0]?.values ?? []} unit={props.unit} height={height()} />
+        <Show when={props.type === "donut"} fallback={<Cartesian {...props} height={height()} read={read} />}>
+          <Donut labels={props.labels} values={props.series[0]?.values ?? []} read={read} height={height()} />
         </Show>
       </svg>
       <Show when={showLegend()}>
-        <div class="ui-legend" aria-hidden="true">
+        <div class="ui-legend">
           <For each={legend()}>
             {(item) => (
-              <span>
+              <span aria-hidden="true">
                 <i style={{ background: item.color }} />
                 {item.name}
               </span>
             )}
           </For>
+          <Show when={props.legendEnd}>
+            <span class="grow" />
+            {props.legendEnd}
+          </Show>
         </div>
       </Show>
       <table class="ui-sr">
@@ -46,7 +70,7 @@ export function Chart(props: { type: ChartKind; labels: ReadonlyArray<string>; s
             {(name, i) => (
               <tr>
                 <th scope="row">{name}</th>
-                <For each={props.series}>{(s) => <td>{formatValue(s.values[i()] ?? 0, props.unit)}</td>}</For>
+                <For each={props.series}>{(s) => <td>{read(s.values[i()] ?? 0)}</td>}</For>
               </tr>
             )}
           </For>
@@ -56,21 +80,43 @@ export function Chart(props: { type: ChartKind; labels: ReadonlyArray<string>; s
   )
 }
 
-function Cartesian(props: { type: ChartKind; labels: ReadonlyArray<string>; series: ReadonlyArray<ChartSeriesData>; unit?: string; max?: number; height: number }) {
-  const plot = (): Plot => ({ x: 44, y: 10, width: WIDTH - 54, height: props.height - 34 })
+function Cartesian(props: ChartProps & { height: number; read: (value: number) => string }) {
+  const values = () => props.series.map((s) => s.values)
+  const stacked = () => props.type === "bar" && props.stacked === true
   const scale = createMemo(() => {
-    const all = props.series.flatMap((s) => [...s.values])
+    const all = stacked() ? columnTotals(values()) : props.series.flatMap((s) => [...s.values])
     return niceScale(Math.min(0, ...all), props.max ?? Math.max(0, ...all))
   })
-  const values = () => props.series.map((s) => s.values)
+  const tick = (value: number) => (props.tickFormat ?? compactNumber)(value)
+  // 左侧留白按最长的刻度文字定:「12.5 万」「¥1,200」都不压到图上,也不留一大片空。
+  const gutter = createMemo(() => Math.ceil(Math.max(...scale().ticks.map((value) => textWidth(tick(value), AXIS_FONT)), 0)) + 14)
+  const plot = (): Plot => ({ x: gutter(), y: 18, width: WIDTH - gutter() - 10, height: props.height - 42 })
+  const rects = createMemo(() => (stacked() ? stackedRects(plot(), values(), scale().min, scale().max) : barRects(plot(), values(), scale().min, scale().max)))
+  // 悬停一个类目:柱顶写出读数(叠加柱 / 单序列写这一根的总数,并排多序列每根各写)。
+  const [hover, setHover] = createSignal<number>()
+  const count = () => Math.max(props.labels.length, ...values().map((series) => series.length))
+  const band = () => plot().width / Math.max(count(), 1)
+  const segment = (rect: { series: number; index: number; value: number }) =>
+    `${props.labels[rect.index] ?? ""}${props.series.length > 1 ? ` · ${props.series[rect.series]?.name ?? ""}` : ""}:${props.read(rect.value)}`
+  const readouts = () => {
+    const index = hover()
+    if (index === undefined) return []
+    if (stacked() || props.series.length === 1) {
+      const total = stacked() ? (columnTotals(values())[index] ?? 0) : (values()[0]?.[index] ?? 0)
+      return [{ x: bandCenter(plot(), count(), index), y: valueY(plot(), Math.max(total, 0), scale().min, scale().max) - 6, text: props.read(total) }]
+    }
+    return rects()
+      .filter((rect) => rect.index === index)
+      .map((rect) => ({ x: rect.x + rect.width / 2, y: rect.y - 6, text: props.read(rect.value) }))
+  }
   return (
     <>
       <For each={scale().ticks}>
-        {(tick) => (
+        {(value) => (
           <>
-            <line class="grid" x1={plot().x} x2={plot().x + plot().width} y1={valueY(plot(), tick, scale().min, scale().max)} y2={valueY(plot(), tick, scale().min, scale().max)} />
-            <text class="axis" x={plot().x - 8} y={valueY(plot(), tick, scale().min, scale().max) + 3.5} text-anchor="end">
-              {formatValue(tick)}
+            <line class="grid" x1={plot().x} x2={plot().x + plot().width} y1={valueY(plot(), value, scale().min, scale().max)} y2={valueY(plot(), value, scale().min, scale().max)} />
+            <text class="axis" x={plot().x - 8} y={valueY(plot(), value, scale().min, scale().max) + 3.5} text-anchor="end">
+              {tick(value)}
             </text>
           </>
         )}
@@ -83,8 +129,26 @@ function Cartesian(props: { type: ChartKind; labels: ReadonlyArray<string>; seri
         )}
       </For>
       <Show when={props.type === "bar"}>
-        <For each={barRects(plot(), values(), scale().min, scale().max)}>
-          {(rect) => <rect x={rect.x} y={rect.y} width={rect.width} height={rect.height} rx={2} fill={chartColor(rect.series)} />}
+        <For each={rects()}>
+          {(rect) => (
+            <rect class="bar" classList={{ dim: hover() !== undefined && hover() !== rect.index }} x={rect.x} y={rect.y} width={rect.width} height={rect.height} rx={2} fill={chartColor(rect.series)}>
+              <title>{segment(rect)}</title>
+            </rect>
+          )}
+        </For>
+        <For each={Array.from({ length: count() }, (_, i) => i)}>
+          {(index) => (
+            <rect class="hit" x={plot().x + band() * index} y={plot().y} width={band()} height={plot().height} onPointerEnter={() => setHover(index)} onPointerLeave={() => setHover(undefined)}>
+              <title>{`${props.labels[index] ?? ""}:${props.read(stacked() ? (columnTotals(values())[index] ?? 0) : (values()[0]?.[index] ?? 0))}`}</title>
+            </rect>
+          )}
+        </For>
+        <For each={readouts()}>
+          {(readout) => (
+            <text class="val" x={readout.x} y={readout.y} text-anchor="middle" data-chart-readout>
+              {readout.text}
+            </text>
+          )}
         </For>
       </Show>
       <Show when={props.type === "area"}>
@@ -104,14 +168,14 @@ function Cartesian(props: { type: ChartKind; labels: ReadonlyArray<string>; seri
   )
 }
 
-function Donut(props: { labels: ReadonlyArray<string>; values: ReadonlyArray<number>; unit?: string; height: number }) {
+function Donut(props: { labels: ReadonlyArray<string>; values: ReadonlyArray<number>; read: (value: number) => string; height: number }) {
   const r = () => Math.min(props.height / 2 - 8, 90)
   const total = () => props.values.reduce((sum, value) => sum + Math.max(value, 0), 0)
   return (
     <>
       <For each={donutArcs(props.values, WIDTH / 2, props.height / 2, r(), r() * 0.62)}>{(arc) => <path d={arc.path} fill={chartColor(arc.index)} />}</For>
       <text class="val" x={WIDTH / 2} y={props.height / 2 + 4} text-anchor="middle">
-        {formatValue(total(), props.unit)}
+        {props.read(total())}
       </text>
     </>
   )
@@ -132,6 +196,9 @@ export function QuotaMeter(props: {
   critAt?: number
   footStart?: string
   footEnd?: string
+  /** 标题行右侧的读数:`amount` = 已用 / 总量(默认);`percent` = 百分比,后面可跟一句 note(例如「16:40 重置」)。 */
+  readout?: "amount" | "percent"
+  note?: string
   size?: number
 }) {
   const ratio = () => (props.total > 0 ? Math.min(Math.max(props.used / props.total, 0), 1) : 0)
@@ -148,9 +215,21 @@ export function QuotaMeter(props: {
           <Show when={props.variant !== "track"}>
             <div class="ui-meter-h">
               <b>{props.label}</b>
-              <span class="v">
-                {formatValue(props.used, props.unit)} <small>/ {formatValue(props.total, props.unit)}</small>
-              </span>
+              <Show
+                when={props.readout === "percent"}
+                fallback={
+                  <span class="v">
+                    {formatValue(props.used, props.unit)} <small>/ {formatValue(props.total, props.unit)}</small>
+                  </span>
+                }
+              >
+                <span class="v">
+                  {percent()}
+                  <Show when={props.note}>
+                    <small> · {props.note}</small>
+                  </Show>
+                </span>
+              </Show>
             </div>
           </Show>
           <div class="ui-meter-bar">

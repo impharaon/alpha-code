@@ -433,7 +433,29 @@ test("dailyUsage(7): seven UTC days, tokens from the usage series, spend only fr
     now,
   )
   expect(days.map((day) => day.date)).toEqual(["2026-11-28", "2026-11-29", "2026-11-30", "2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04"])
-  expect(days.at(-1)).toEqual({ date: "2026-12-04", tokens: 1200, spendFen: 296 })
-  expect(days[5]).toEqual({ date: "2026-12-03", tokens: 0, spendFen: 220 })
-  expect(days[3]).toEqual({ date: "2026-12-01", tokens: 300, spendFen: 0 })
+  expect(days.at(-1)).toEqual({ date: "2026-12-04", tokens: 1200, spendFen: 296, spendBySource: { other: 296 } })
+  expect(days[5]).toEqual({ date: "2026-12-03", tokens: 0, spendFen: 220, spendBySource: { other: 220 } })
+  expect(days[3]).toEqual({ date: "2026-12-01", tokens: 300, spendFen: 0, spendBySource: {} })
+})
+
+// #2000:花费按来源叠加。只有预扣带 action_id;扣费经 reservation_id 认回它的预扣,认不回的记「其它」。
+test("dailyUsage(7): spend splits by the billing action of its reservation; unmatched charges count as other", async () => {
+  const { mockElectron } = await import("../../test-component/electron-mock")
+  mockElectron(() => ({ app: { getPath: () => process.env.TMPDIR!, isPackaged: false } }))
+  const { aggregateDailyUsage, withSpendSources } = await import("./codepuppy-account")
+  const at = Date.UTC(2026, 11, 4, 10)
+  const fact = (kind: string, amount: number, extra: Record<string, string> = {}) => ({ seq: 1, opId: "op", kind, domain: "wallet", amount, createdAt: at, ...extra }) as never
+  const page = withSpendSources([
+    fact("reservation_created", -1000, { actionId: "model.invoke.chat", reservationId: "r1" }),
+    fact("usage_settled", -284, { reservationId: "r1" }),
+    fact("reservation_created", -50, { actionId: "tool.web_fetch", reservationId: "r2" }),
+    fact("usage_settled", -12, { reservationId: "r2" }),
+    fact("reservation_created", -50, { actionId: "tool.something_new", reservationId: "r3" }),
+    fact("usage_settled", -7, { reservationId: "r3" }),
+    fact("usage_settled", -100, { reservationId: "gone" }),
+  ])
+  expect(page.map((entry) => entry.source)).toEqual(["chat", "chat", "web", "web", "other", "other", undefined])
+  const today = aggregateDailyUsage([], page, 7, at).at(-1)!
+  expect(today.spendFen).toBe(403)
+  expect(today.spendBySource).toEqual({ chat: 284, web: 12, other: 107 })
 })

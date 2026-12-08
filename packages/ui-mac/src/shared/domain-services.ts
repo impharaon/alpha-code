@@ -24,7 +24,10 @@ export type ActivityDelta = { revision: number; upserts: ActivityItem[]; removed
 export type ActivityCancelResult = { ok: true } | { ok: false; code: "not-found" | "not-cancellable" | "failed"; message?: string }
 
 // ── account ───────────────────────────────────────────────────────────────
-export type DailyUsageDay = { date: string; tokens: number; spendFen: number }
+/** 一笔花费花在哪类事上(由账本事实的 action_id 归类;平台账本不带模型名)。归不了类的记 `other`。 */
+export type SpendSource = "chat" | "web" | "vision" | "generate" | "decide" | "other"
+/** `spendBySource`:当日花费按来源拆开(分),各项之和 = `spendFen`;没花的来源不出现。 */
+export type DailyUsageDay = { date: string; tokens: number; spendFen: number; spendBySource: Partial<Record<SpendSource, number>> }
 
 // ── memory ────────────────────────────────────────────────────────────────
 export type MemoryScope = { kind: "project"; projectKey: string } | { kind: "user-private" } | { kind: "unassigned" }

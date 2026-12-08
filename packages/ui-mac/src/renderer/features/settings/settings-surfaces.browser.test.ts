@@ -161,3 +161,42 @@ test("工具与网络:页头吸顶,滚到底仍在顶上;紧凑行一行一个�
     }
   }
 })
+
+// #2000 样张 #settings-account-usage:余额卡里两条额度并排;花费图的刻度字完整落在图里、在网格线左边(以前左侧固定 44,
+// 「1,000,000」这类刻度被裁掉或压进图里),图例行尾是合计,与图例同一行、靠右。
+test("账户与用量:额度条并排在余额卡里;刻度字不出图、不压网格;合计在图例行尾", async () => {
+  const page = await openScene("account", { width: 1000, height: 1100 })
+  try {
+    await page.waitForSelector(".ui-chart text.axis")
+    const box = await page.evaluate(() => {
+      const meters = [...document.querySelectorAll<HTMLElement>(".cp-account__wallet [role='meter']")].map((meter) => meter.getBoundingClientRect())
+      const svg = document.querySelector<SVGSVGElement>(".ui-chart")!
+      const svgBox = svg.getBoundingClientRect()
+      const gridLeft = svg.querySelector("line.grid")!.getBoundingClientRect().left
+      const ticks = [...svg.querySelectorAll<SVGTextElement>("text.axis")].map((node) => ({ text: node.textContent, box: node.getBoundingClientRect() }))
+      const legend = document.querySelector<HTMLElement>(".ui-chart-fig .ui-legend")!
+      const total = legend.querySelector<HTMLElement>(".cp-account__total")!.getBoundingClientRect()
+      const first = legend.querySelector<HTMLElement>("span")!.getBoundingClientRect()
+      return {
+        meters: meters.length,
+        sideBySide: meters.length === 2 && Math.abs(meters[0]!.top - meters[1]!.top) < 1 && meters[0]!.right < meters[1]!.left,
+        ticks: ticks.map((tick) => tick.text),
+        ticksInside: ticks.every((tick) => tick.box.left >= svgBox.left),
+        ticksClearOfGrid: ticks.every((tick) => tick.box.right <= gridLeft - 4),
+        totalSameRow: Math.abs(total.top - first.top) < 2,
+        totalRight: Math.round(legend.getBoundingClientRect().right - total.right),
+      }
+    })
+    expect(box).toEqual({
+      meters: 2,
+      sideBySide: true,
+      ticks: ["¥0", "¥5,000", "¥1 万", "¥1.5 万"],
+      ticksInside: true,
+      ticksClearOfGrid: true,
+      totalSameRow: true,
+      totalRight: 0,
+    })
+  } finally {
+    await page.close()
+  }
+})

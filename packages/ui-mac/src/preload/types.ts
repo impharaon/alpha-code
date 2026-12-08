@@ -282,6 +282,8 @@ export type AccountTransaction = {
   windowId?: string
   externalRef?: string
   createdAt: number
+  /** main 从本页事实推出的花费来源(事实自己的 action_id,或同一笔预扣的 reservation_created 上的 action_id);推不出不给。 */
+  source?: SpendSource
 }
 /** Result envelope: the payload, or an error code (not-authenticated / unauthorized / http-NNN / network).
  *  [#965] HTTP 拒绝额外带 `status`(**结构槽**):`error` 是**呈现槽**(经 platform-error-code 咽喉的
@@ -310,6 +312,7 @@ import type {
   SessionExportResult,
   SessionRef,
   SessionStatsResult,
+  SpendSource,
 } from "../shared/domain-services"
 
 // Extension-hub install receipts (REQ-018): alpha's record of installed items and the files/config
@@ -1300,7 +1303,7 @@ export type ElectronAPI = {
   // reaches the renderer). The MCP facade path (agent-triggered cloud.* tools) is wired separately via
   // sidecar.ts mcp.servers.cloud; this HTTP surface is for app-driven dispatch/status.
   cloud: {
-    openBillingPage: (page: "recharge" | "overflow" | "subscription") => Promise<void>
+    openBillingPage: (page: "recharge" | "overflow" | "subscription" | "account") => Promise<void>
     /** Grandfathered input.diff/code-review dispatch. Explicit files use upload below.
      *  #1897:`directory` = 结果目录;受理即由主进程跟踪到产物落盘,界面经 `onRunState` 读交付态。 */
     dispatch: (envelope: CloudJobEnvelope, directory?: string) => Promise<CloudResult<CloudDispatchResult>>

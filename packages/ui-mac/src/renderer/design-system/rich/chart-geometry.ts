@@ -57,6 +57,48 @@ export function barRects(plot: Plot, series: ReadonlyArray<ReadonlyArray<number>
   return rects
 }
 
+/** 叠加柱:每个类目一根柱,序列从零基线往上叠(负值按 0 计 —— 叠加柱只用于非负的构成,例如花费按来源)。 */
+export function stackedRects(plot: Plot, series: ReadonlyArray<ReadonlyArray<number>>, min: number, max: number) {
+  const count = Math.max(...series.map((values) => values.length), 0)
+  const band = plot.width / Math.max(count, 1)
+  const width = Math.max(band * 0.56, 1)
+  const rects: Array<{ series: number; index: number; x: number; y: number; width: number; height: number; value: number }> = []
+  for (let i = 0; i < count; i++) {
+    let base = 0
+    series.forEach((values, s) => {
+      const value = Math.max(values[i] ?? 0, 0)
+      if (value <= 0) return
+      const bottom = valueY(plot, base, min, max)
+      const top = valueY(plot, base + value, min, max)
+      rects.push({ series: s, index: i, x: plot.x + band * i + (band - width) / 2, y: top, width, height: bottom - top, value })
+      base += value
+    })
+  }
+  return rects
+}
+
+/** 每个类目叠起来的总和(叠加柱的刻度上界与悬停读数)。 */
+export function columnTotals(series: ReadonlyArray<ReadonlyArray<number>>): number[] {
+  const count = Math.max(...series.map((values) => values.length), 0)
+  return Array.from({ length: count }, (_, i) => series.reduce((sum, values) => sum + Math.max(values[i] ?? 0, 0), 0))
+}
+
+/** 纵轴刻度的默认读法:上万写「万」、上亿写「亿」,刻度文字不会长到挤出图外。 */
+export function compactNumber(value: number): string {
+  const abs = Math.abs(value)
+  const short = (scaled: number) => scaled.toLocaleString("zh-CN", { maximumFractionDigits: 2 })
+  if (abs >= 100_000_000) return `${short(value / 100_000_000)} 亿`
+  if (abs >= 10_000) return `${short(value / 10_000)} 万`
+  return formatValue(value)
+}
+
+/** 文字在 SVG 里的大致宽度(没有布局可量时用):汉字一个字号宽,其他字符约 0.6 个字号。 */
+export function textWidth(text: string, fontSize: number): number {
+  let width = 0
+  for (const char of text) width += /[\u2e80-\u9fff\uff00-\uffef]/.test(char) ? fontSize : fontSize * 0.6
+  return width
+}
+
 export function linePath(plot: Plot, values: ReadonlyArray<number>, min: number, max: number): string {
   return values.map((value, i) => `${i === 0 ? "M" : "L"}${round(bandCenter(plot, values.length, i))} ${round(valueY(plot, value, min, max))}`).join(" ")
 }

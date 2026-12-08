@@ -553,6 +553,10 @@
 .ui-chart .axis { fill: var(--a-text-tertiary); font-size: 10.5px; font-family: var(--a-font-sans); font-variant-numeric: tabular-nums; }
 .ui-chart .lbl { fill: var(--a-text-secondary); font-size: 11px; font-family: var(--a-font-sans); }
 .ui-chart .val { fill: var(--a-text); font-size: 11px; font-weight: 600; font-family: var(--a-font-sans); font-variant-numeric: tabular-nums; }
+.ui-chart .hit { fill: transparent; }
+.ui-chart .bar { transition: opacity var(--a-dur-fast); }
+.ui-chart .bar.dim { opacity: 0.45; }
+.ui-chart [data-chart-readout] { pointer-events: none; }
 .ui-legend { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; font-size: var(--a-text-xs); color: var(--a-text-secondary); }
 .ui-legend i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 6px; vertical-align: 0; }
 .ui-kpi { display: flex; flex-direction: column; gap: 2px; min-width: 0; }

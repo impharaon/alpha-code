@@ -1,8 +1,10 @@
 // 设置页的真浏览器版式场景(#2000)。`?scene=primitives`:设计系统的设置原语(分组卡、留白正文、按钮忙碌、
 // 只画进度条的额度表、禁用原因、选择框)按生产组件与生产 CSS 摆在一张设置页宽度里,供 settings-surfaces.browser.test.ts 量布局。
+import type { JSX } from "solid-js"
 import { render } from "solid-js/web"
 import "../src/renderer/design-system/components.css"
 import { Button, PageScaffold, QuotaMeter, Select, SettingGroup, SettingRow, disabledReason } from "../src/renderer/design-system"
+import { AccountUsagePage } from "../src/renderer/features/account"
 import { ModelsProvidersPage } from "../src/renderer/features/models"
 import { createSettingsStore, SettingsPage } from "../src/renderer/features/settings"
 import { CODEPUPPY_SETTINGS_DEFAULTS } from "../src/shared/settings-adapters"
@@ -151,5 +153,41 @@ function Models() {
   )
 }
 
-render(() => (scene === "primitives" ? <Primitives /> : scene === "tools-network" ? <ToolsNetwork /> : scene === "models" ? <Models /> : <div />), document.getElementById("root")!)
+// ── 账户与用量(V2 #settings-account-usage):生产 AccountUsagePage,登录态与账户读走桩;花费大到刻度要写「万」。──
+function Account() {
+  const stub = (window as unknown as { api: Record<string, unknown> }).api
+  const auth = { status: "logged-in", mode: "platform", platformStatus: "ready", identityEpoch: 1, account: {} }
+  stub.auth = { getState: async () => auth, subscribe: () => () => {}, start: async () => {} }
+  stub.cloud = { openBillingPage: async () => {} }
+  const window5h = { usedCredits: 62, limitCredits: 100, resetsInMin: 140 }
+  const window7d = { usedCredits: 38, limitCredits: 100, resetsInMin: 5000 }
+  const day = (date: string, chat: number, web: number) => ({ date, tokens: 0, spendFen: chat + web, spendBySource: { chat, web } })
+  const at = Date.UTC(2026, 11, 4, 2, 21)
+  stub.account = {
+    summary: async () => ({ balanceFen: 128450, walletUsedFen: 0, plan: { id: "pro", name: "专业版", status: "active", window5h, window7d, renewsAt: "", daysLeft: 20 }, usage: { todayTokens: 0, weekTokens: 0, tasksThisMonth: 0 }, usageSeries: [] }),
+    dailyUsage: async () => ({
+      days: [day("2026-11-28", 620_000, 12_000), day("2026-11-29", 410_000, 0), day("2026-11-30", 180_000, 0), day("2026-12-01", 1_240_000, 64_000), day("2026-12-02", 890_000, 0), day("2026-12-03", 660_000, 22_000), day("2026-12-04", 510_000, 11_000)],
+    }),
+    transactions: async () => ({
+      transactions: [
+        { seq: 4, opId: "o4", kind: "usage_settled", domain: "wallet", amount: -284, createdAt: at, source: "chat" },
+        { seq: 3, opId: "o3", kind: "allowance_consumed", domain: "allowance", amount: -1200, createdAt: at - 3_600_000, source: "chat" },
+        { seq: 2, opId: "o2", kind: "usage_settled", domain: "wallet", amount: -12, createdAt: at - 7_200_000, source: "web" },
+        { seq: 1, opId: "o1", kind: "payment_credited", domain: "wallet", amount: 50_000, createdAt: at - 86_400_000 },
+      ],
+    }),
+  }
+  return (
+    <div class="ui-root a-ui" style={{ display: "flex", height: "100vh" }}>
+      <main class="main on-subtle" data-scene="account">
+        <PageScaffold title="账户与用量" variant="centered">
+          <AccountUsagePage now={() => Date.UTC(2026, 11, 4, 8)} />
+        </PageScaffold>
+      </main>
+    </div>
+  )
+}
+
+const SCENES: Record<string, () => JSX.Element> = { primitives: Primitives, "tools-network": ToolsNetwork, models: Models, account: Account }
+render(() => (SCENES[scene] ?? (() => <div />))(), document.getElementById("root")!)
 ;(window as unknown as { __harnessReady: boolean }).__harnessReady = true

@@ -1,6 +1,9 @@
 /* 设置 · 账户与用量(样张 #settings-account-usage)。只用令牌。 */
-.cp-account__meters { display: flex; flex-direction: column; gap: var(--a-space-4); }
-.cp-account__trend { display: flex; flex-direction: column; gap: var(--a-space-2); }
-.cp-account__totals { display: flex; justify-content: flex-end; gap: var(--a-space-4); font-size: var(--a-text-sm); color: var(--a-text-secondary); }
-.cp-account__plan { font-size: var(--a-text-xs); color: var(--a-text-secondary); }
+.cp-account__avatar .avatar { width: 36px; height: 36px; font-size: var(--a-text-sm); }
+.cp-account__balance { display: flex; align-items: center; gap: var(--a-space-4); padding: 16px; }
+.cp-account__amount { font-size: var(--a-text-2xl); }
+.cp-account__meters { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; padding: 14px 16px 16px; box-shadow: inset 0 1px 0 var(--a-border-faint); }
+.cp-account__total { color: var(--a-text-secondary); }
+.cp-account__total b { color: var(--a-text); font-weight: var(--a-weight-semibold); }
+.cp-account__in { color: var(--a-success-on-subtle); }
 .cp-num { font-variant-numeric: tabular-nums; }

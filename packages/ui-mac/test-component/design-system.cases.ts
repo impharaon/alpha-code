@@ -545,11 +545,27 @@ describe("Chart", () => {
     const svg = host.querySelector("svg.ui-chart")!
     expect(svg.getAttribute("role")).toBe("img")
     expect(svg.getAttribute("aria-label")).toBe("近 7 天用量")
-    const bars = [...svg.querySelectorAll("rect")]
+    const bars = [...svg.querySelectorAll("rect.bar")]
     expect(bars.length).toBe(6)
     expect(new Set(bars.map((bar) => bar.getAttribute("fill")))).toEqual(new Set(["var(--a-chart-1)", "var(--a-chart-2)"]))
     expect(text(host.querySelector("table.ui-sr"))).toContain("近 7 天用量")
     expect([...host.querySelectorAll("table.ui-sr tbody tr")].length).toBe(3)
+  })
+  // #2000:大数刻度写「万 / 亿」,左侧留白按最长的刻度字定(以前固定 44,「1,000,000」压进图里);悬停一个类目写出读数。
+  test("#2000 纵轴:大数写万 / 亿,留白够放最长刻度;悬停一根柱写出它的读数", () => {
+    mount(() => ds.Chart({ type: "bar", title: "用量", labels: ["一", "二", "三"], series: [{ name: "用量", values: [320_000, 1_250_000, 80_000] }] }))
+    const svg = host.querySelector("svg.ui-chart")!
+    const ticks = [...svg.querySelectorAll("text.axis")].map((node) => text(node))
+    expect(ticks).toEqual(["0", "50 万", "100 万", "150 万"])
+    const gridStart = Number(svg.querySelector("line.grid")!.getAttribute("x1"))
+    const tickRight = Number(svg.querySelector("text.axis")!.getAttribute("x"))
+    // 最长的「150 万」(10.5px:三个数字 + 空格 + 一个汉字 ≈ 35.7)放得下,右端离网格线 8。
+    expect(gridStart - tickRight).toBe(8)
+    expect(tickRight).toBeGreaterThanOrEqual(36)
+    expect(svg.querySelector("[data-chart-readout]")).toBeNull()
+    svg.querySelectorAll("rect.hit")[1]!.dispatchEvent(new Event("pointerenter"))
+    expect(text(svg.querySelector("[data-chart-readout]"))).toBe("1,250,000")
+    expect(svg.querySelectorAll("rect.bar.dim").length).toBe(2)
   })
   test("环形图:零值不画扇区,中心显示合计", () => {
     mount(() => ds.Chart({ type: "donut", labels: ["甲", "乙", "丙"], series: [{ name: "占比", values: [2, 0, 6] }], unit: "元" }))

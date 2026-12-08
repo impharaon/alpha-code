@@ -4,7 +4,7 @@ import type { AccountResult, AccountSummary, AccountTransaction } from "../../pr
 import type { DailyUsageDay } from "../../shared/domain-services"
 
 export type { AccountResult, AccountSummary, AccountTransaction, AccountWindow, AuthState } from "../../preload/types"
-export type { DailyUsageDay } from "../../shared/domain-services"
+export type { DailyUsageDay, SpendSource } from "../../shared/domain-services"
 
 export type AccountService = {
   summary(): Promise<AccountResult<AccountSummary>>
@@ -26,4 +26,5 @@ export const accountIdentity = {
   signIn: () => window.api.auth.start(),
   openRecharge: () => window.api.cloud.openBillingPage("recharge"),
   openPlans: () => window.api.cloud.openBillingPage("subscription"),
+  openAccount: () => window.api.cloud.openBillingPage("account"),
 }

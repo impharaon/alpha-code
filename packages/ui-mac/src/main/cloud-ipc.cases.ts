@@ -239,11 +239,13 @@ test("REQ-232 AC5 billing actions open the resolved portal pages in the in-app w
     await handlers.get("cloud-open-billing-page")!({}, "recharge")
     await handlers.get("cloud-open-billing-page")!({}, "overflow")
     await handlers.get("cloud-open-billing-page")!({}, "subscription")
+    await handlers.get("cloud-open-billing-page")!({}, "account")
     await handlers.get("cloud-open-billing-page")!({}, "https://evil.example")
     expect(walletLoads).toEqual([
       "https://portal.invalid/wallet?tab=recharge",
       "https://portal.invalid/account",
       "https://portal.invalid/wallet?tab=subscription",
+      "https://portal.invalid/account",
     ])
     expect(opened).toEqual([])
   } finally {

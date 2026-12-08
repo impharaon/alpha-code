@@ -1,5 +1,5 @@
 // 账户页与头像菜单的人话格式:金额(分 → 元)、剩余额度与重置时间、账本事实的类别。纯函数。
-import type { AccountTransaction, AccountWindow } from "../../services/account"
+import type { AccountTransaction, AccountWindow, AuthState, SpendSource } from "../../services/account"
 
 export function yuan(fen: number, signed = false) {
   const sign = signed ? (fen > 0 ? "+" : fen < 0 ? "−" : "") : fen < 0 ? "−" : ""
@@ -50,4 +50,44 @@ export function ledgerTime(createdAt: number) {
   const at = new Date(createdAt)
   const pad = (value: number) => String(value).padStart(2, "0")
   return `${pad(at.getMonth() + 1)}-${pad(at.getDate())} ${pad(at.getHours())}:${pad(at.getMinutes())}`
+}
+
+/** 花费来源的叫法(图例、账单「内容」)。 */
+export const SPEND_SOURCE_LABEL: Record<SpendSource, string> = {
+  chat: "对话",
+  web: "联网搜索与读网页",
+  vision: "识图与视频",
+  generate: "生成图片与文档",
+  decide: "批量判断",
+  other: "其它",
+}
+export const SPEND_SOURCE_ORDER: ReadonlyArray<SpendSource> = ["chat", "web", "vision", "generate", "decide", "other"]
+
+/**
+ * 账户卡上的名字与头像字。登录服务目前只给邮箱(手机号登录没有邮箱、也不给昵称或打码手机号):
+ * 有邮箱写邮箱、取首字母;没有写「我的账户」、头像写「我」(与头像菜单同一个字)。
+ */
+export function accountName(auth: AuthState | undefined) {
+  return auth?.account?.email ?? "我的账户"
+}
+export function accountInitial(auth: AuthState | undefined) {
+  const email = auth?.account?.email
+  return email ? email.slice(0, 1).toUpperCase() : "我"
+}
+
+/** 账单一行:时间按「年-月-日 时:分」排序与导出,表里只显示月日;金额按数排序与导出(余额是元、会员额度是点数)。 */
+export function ledgerRow(entry: AccountTransaction) {
+  const pad = (value: number) => String(value).padStart(2, "0")
+  const at = new Date(entry.createdAt)
+  const kind = LEDGER_KIND[entry.kind] ?? entry.kind
+  return {
+    seq: entry.seq,
+    createdAt: entry.createdAt,
+    at: `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())} ${pad(at.getHours())}:${pad(at.getMinutes())}`,
+    content: entry.source ? SPEND_SOURCE_LABEL[entry.source] : kind,
+    kind: entry.source ? kind : "—",
+    amount: entry.domain === "wallet" ? entry.amount / 100 : entry.amount,
+    amountText: ledgerAmount(entry),
+    positive: entry.amount > 0,
+  }
 }

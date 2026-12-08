@@ -24,6 +24,22 @@ export function isMacPlatform(platform: string): boolean {
   return /mac/i.test(platform)
 }
 
+/** 输入法组合、死键等不是一个能按出来的键:不能当快捷键的主键(#2000 UX-16:录到它们要说一声,而不是存一个按不出来的组合)。 */
+const UNUSABLE_KEYS = new Set(["Dead", "Process", "Unidentified", "Compose", "CapsLock", "Fn", "FnLock", "NumLock", "ScrollLock"])
+export function isUsableShortcutKey(key: string): boolean {
+  return !UNUSABLE_KEYS.has(key)
+}
+
+/** 正在按住的修饰键(录制时先显示出来,让人知道在听)。 */
+export function heldModifiers(event: KeyEventLike, mac: boolean): string {
+  const parts: string[] = []
+  if (mac ? event.metaKey : event.ctrlKey) parts.push("Mod")
+  if (mac && event.ctrlKey) parts.push("Ctrl")
+  if (event.altKey) parts.push("Alt")
+  if (event.shiftKey) parts.push("Shift")
+  return parts.join("+")
+}
+
 /** 按键事件 → 组合写法;只按了修饰键返回 null(还在等主键)。 */
 export function comboFromEvent(event: KeyEventLike, mac: boolean): string | null {
   if (MODIFIER_KEYS.has(event.key)) return null

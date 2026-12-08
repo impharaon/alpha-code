@@ -539,6 +539,40 @@ describe("DataTable", () => {
   })
 })
 
+// #2000 UX-16:录快捷键时按住修饰键先显示出来;按到不能用的键说一声;冲突提示离开后还在,下一次录制才清。
+describe("ShortcutRecorder(UX-16)", () => {
+  test("#2000 按住修饰键显示键帽;死键 / 输入法组合说不能用;冲突提示失焦后仍在,改成功才走", async () => {
+    const changes: Array<string | undefined> = []
+    mount(() => ds.ShortcutRecorder({ label: "停止回答", value: "Mod+.", mac: true, bindings: [{ combo: "Mod+K", label: "搜索" }], onChange: (combo) => changes.push(combo) }))
+    const box = host.querySelector<HTMLElement>(".ui-shortcut")!
+    const press = (key: string, mods: Partial<KeyboardEventInit> = {}) => box.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...mods }))
+    click(box)
+    await flush()
+    press("Meta", { metaKey: true })
+    press("Shift", { metaKey: true, shiftKey: true })
+    await flush()
+    expect([...box.querySelectorAll(".rec .ui-kbd")].map((node) => text(node))).toEqual(["⌘", "⇧", "…"])
+    press("Dead", { altKey: true })
+    await flush()
+    expect(text(box.querySelector(".rec"))).toBe("这个键不能用,换一个")
+    expect(changes).toEqual([])
+    press("k", { metaKey: true })
+    await flush()
+    expect(text(box.querySelector(".rec"))).toBe("已被「搜索」使用")
+    box.dispatchEvent(new FocusEvent("blur"))
+    await flush()
+    expect(box.classList.contains("is-recording")).toBe(false)
+    expect(text(box.querySelector("[data-shortcut-notice]"))).toBe("没改:已被「搜索」使用")
+    click(box)
+    await flush()
+    expect(box.querySelector("[data-shortcut-notice]")).toBeNull()
+    press("j", { metaKey: true })
+    await flush()
+    expect(changes).toEqual(["Mod+J"])
+    expect(box.classList.contains("is-conflict")).toBe(false)
+  })
+})
+
 // #2000 UX-08:设计系统的 Dialog / AlertDialog / Sheet 开着就报「强模态在场」,右栏的原生预览据此让开(它不在 DOM 里,压不住)。
 describe("强模态在场(UX-08)", () => {
   test("#2000 Dialog / AlertDialog / Sheet 开着时在场,关上或卸掉就撤回", async () => {

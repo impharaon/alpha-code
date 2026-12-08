@@ -239,6 +239,7 @@
 .ui-shortcut.is-recording .rec { display: inline-flex; align-items: center; gap: 6px; color: var(--a-text-tertiary); font-size: var(--a-text-sm); }
 .ui-shortcut .rec-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--a-error); animation: ui-pulse 1.2s ease-in-out infinite; }
 .ui-shortcut.is-conflict { box-shadow: inset 0 0 0 1px var(--a-warning), 0 0 0 3px var(--a-warning-subtle); }
+.ui-shortcut .note { color: var(--a-warning-on-subtle); font-size: var(--a-text-xs); white-space: nowrap; }
 @keyframes ui-pulse { 50% { opacity: 0.3; } }
 
 /* DropZone */

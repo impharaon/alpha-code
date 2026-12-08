@@ -4768,6 +4768,37 @@ describe("#679 生产 picker 呈现平台双倍数 / 不可用两态", () => {
       }
       mounted.dispose()
     })
+
+    // #2000 样张 #settings-models-byok:设置里的「新对话默认模型」排在目录声明的默认前面;没设与原来一样。
+    test("#2000 设了新对话默认模型:新对话开在它上面,而不是目录声明的默认", async () => {
+      const { CODEPUPPY_SETTINGS_DEFAULTS } = await import("../src/shared/settings-adapters")
+      const { settingsStore } = await import("../src/renderer/features/settings")
+      const store = settingsStore()
+      const read = async () => ({ ok: true, value: { ...CODEPUPPY_SETTINGS_DEFAULTS, models: { newChat: `${catalog.platformProvider.id}/gpt-6.2-astra` } }, revision: "r1" })
+      try {
+        setComposerModel(null)
+        resetComposerModelProjection()
+        let listReads = 0
+        installApi({ catalog: async () => pricedCatalog, extras: { settings: { read } } as never })
+        await store.load()
+        const mounted = mount(() =>
+          createComponent(CodePuppyComposerRuntime, {
+            mode: "home",
+            projects,
+            directory: () => "/workspace",
+            command,
+            modelContract: { list: async () => (listReads++, platformModels), current: async () => undefined, switch: async () => {} },
+          }),
+        )
+        await waitFor(() => expect(listReads).toBeGreaterThan(0))
+        await waitFor(() => expect(composerModel()?.id).toBe("gpt-6.2-astra"))
+        expect(composerModel()?.providerID).toBe(catalog.platformProvider.id)
+        mounted.dispose()
+      } finally {
+        installApi({ extras: { settings: { read: async () => ({ ok: true, value: CODEPUPPY_SETTINGS_DEFAULTS, revision: "r0" }) } } as never })
+        await store.load()
+      }
+    })
   })
 })
 

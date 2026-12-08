@@ -39,6 +39,10 @@ export type CodePuppySettings = {
   memory: {
     inject: boolean
   }
+  /** #2000 样张 #settings-models-byok:新对话默认模型,`服务商 id/模型 id`;空 = 自动(平台声明的默认)。 */
+  models: {
+    newChat: string
+  }
   sounds: {
     agentEnabled: boolean
     agent: string
@@ -82,6 +86,10 @@ export const CODEPUPPY_SETTINGS_DEFAULTS: CodePuppySettings = {
   memory: {
     inject: true,
   },
+  models: {
+    newChat: "",
+  },
+
   notifications: {
     agent: true,
     permissions: true,

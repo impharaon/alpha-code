@@ -2,14 +2,16 @@
 import { Combobox as KCombobox } from "@kobalte/core/combobox"
 import { Select as KSelect } from "@kobalte/core/select"
 import { Show } from "solid-js"
-import { Icon, type IconName } from "../icons"
+import { Icon, ProviderMark, type IconName } from "../icons"
 
-export type SelectOption<V extends string> = { value: V; label: string; meta?: string; icon?: IconName; disabled?: boolean }
+/** `brand`:服务商品牌标(模型选择这类选项),选项与触发器上都显示。 */
+export type SelectOption<V extends string> = { value: V; label: string; meta?: string; icon?: IconName; brand?: string; disabled?: boolean }
 
 function OptionBody(props: { option: SelectOption<string> }) {
   return (
     <>
       <Show when={props.option.icon}>{(icon) => <Icon name={icon()} size={14} class="lead" />}</Show>
+      <Show when={props.option.brand}>{(brand) => <span class="lead brand"><ProviderMark id={brand()} /></span>}</Show>
       <span class="grow ellipsis">{props.option.label}</span>
       <Show when={props.option.meta}>
         <span class="meta">{props.option.meta}</span>
@@ -55,6 +57,7 @@ export function Select<V extends string>(props: {
     >
       <KSelect.Label class={props.hideLabel ? "ui-sr" : "ui-label"}>{props.label}</KSelect.Label>
       <KSelect.Trigger class={["ui-select", props.size === "sm" ? "sm" : ""].filter(Boolean).join(" ")}>
+        <Show when={selected()?.brand}>{(brand) => <span class="lead brand"><ProviderMark id={brand()} /></span>}</Show>
         <KSelect.Value<SelectOption<V>> class="grow ellipsis">{(state) => props.display ?? state.selectedOption().label}</KSelect.Value>
         <KSelect.Icon class="chev">
           <Icon name="chevrons-up-down" size={14} />

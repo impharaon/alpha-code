@@ -24,6 +24,7 @@ import {
   settle,
   toast,
   type DataColumn,
+  type SelectOption,
 } from "../../design-system"
 import {
   modelsService,
@@ -34,6 +35,8 @@ import {
   type ProviderKeyState,
   type ProviderKeyStatus,
 } from "../../services/models"
+import { byokEngineId } from "../../../shared/codepuppy-model-types"
+import { settingsStore, type SettingsStore } from "../settings"
 import { keySourceText, multiplierText, windowText } from "./models-format"
 
 type MatrixRow = { id: string; name: string; brand: string; context: number; output: number; vision: boolean; price: string; priceValue: number; basis: boolean }
@@ -195,7 +198,57 @@ function ProviderDialog(props: { initial?: string; catalog: EffectiveCatalog; cu
   )
 }
 
-export function ModelsProvidersPage() {
+/**
+ * 新对话默认模型(样张 #settings-models-byok):平台模型 + 已接上的自带密钥服务的模型;「自动」= 平台推荐的默认。
+ * 值是 `服务商 id/模型 id`(与对话里选模型同一个引用),存进设置 `models.newChat`,新对话打开时优先用它。
+ */
+/** 「自动」在选择框里的值(设置里存空串);真实的模型引用总带 `/`,不会撞上。 */
+const AUTO_MODEL = "auto"
+
+function DefaultModelRow(props: { settings: SettingsStore; catalog: EffectiveCatalog; rows: readonly ProviderRow[] }) {
+  const row = () => props.settings.row("models.newChat")
+  const current = () => props.settings.value()?.models.newChat || AUTO_MODEL
+  const listed = createMemo((): SelectOption<string>[] => {
+    const platform = props.catalog.platformModels.map((model): SelectOption<string> => ({ value: `${props.catalog.platformProvider.id}/${model.id}`, label: model.name, brand: model.brand }))
+    const own = props.rows.flatMap((entry): SelectOption<string>[] =>
+      entry.kind === "catalog"
+        ? entry.provider.models.map((model) => ({ value: `${byokEngineId(entry.provider.id)}/${model}`, label: entry.provider.modelMeta?.[model]?.name ?? model, meta: entry.name, brand: entry.provider.brand }))
+        : entry.custom.models.map((model) => ({ value: `${entry.custom.id}/${model}`, label: model, meta: entry.name, icon: "server" as const })),
+    )
+    return [{ value: AUTO_MODEL, label: "自动" }, ...platform, ...own]
+  })
+  // 设过的模型不在清单里了(服务移除、目录下架):照样显示它的名字,不悄悄换成别的。
+  const missing = createMemo(() => {
+    const stored = current()
+    return listed().some((option) => option.value === stored) ? undefined : stored
+  })
+  const options = createMemo((): SelectOption<string>[] => {
+    const stored = missing()
+    return stored ? [...listed(), { value: stored, label: stored.slice(stored.indexOf("/") + 1) }] : listed()
+  })
+  return (
+    <SettingRow
+      title="新对话默认模型"
+      status={row().status}
+      error={row().error}
+      onRetry={() => props.settings.retry("models.newChat")}
+      control={
+        <Select
+          label="新对话默认模型"
+          hideLabel
+          value={current()}
+          options={options()}
+          disabled={!props.settings.value()}
+          onChange={(next) => next !== current() && void props.settings.commit("models.newChat", (value) => ({ ...value, models: { ...value.models, newChat: next === AUTO_MODEL ? "" : next } }))}
+        />
+      }
+    />
+  )
+}
+
+export function ModelsProvidersPage(props: { settings?: SettingsStore } = {}) {
+  const settings = props.settings ?? settingsStore()
+  if (settings.phase() !== "ready" && !settings.value()) void settings.load()
   const [catalog, { refetch: refetchCatalog }] = createResource(() => modelsService.catalog())
   const [keys, { refetch: refetchKeys }] = createResource(() => modelsService.keyStatus())
   const [customs, { refetch: refetchCustoms }] = createResource(() => modelsService.listCustom().catch(() => [] as CustomProviderSummary[]))
@@ -346,6 +399,9 @@ export function ModelsProvidersPage() {
     <AsyncBoundary state={catalog.loading && !catalog() ? { phase: "loading" } : settle<EffectiveCatalog>(catalog())}>
       {(value: EffectiveCatalog) => (
         <>
+          <SettingGroup>
+            <DefaultModelRow settings={settings} catalog={value} rows={rows()} />
+          </SettingGroup>
           <SettingGroup
             title="自带密钥"
             actions={

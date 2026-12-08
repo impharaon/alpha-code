@@ -209,6 +209,15 @@ describe("Settings typed adapter", () => {
     ).toEqual({ ok: true })
   })
 
+  test("#2000 models.newChat: empty (auto) or provider/model; anything else is refused", () => {
+    const adapter = createSettingsAdapter(file)
+    for (const newChat of ["", "codepuppy/claude-fable-5", "openrouter-byok/anthropic/claude"])
+      expect(adapter.validate({ ...settings(), models: { newChat } }), newChat).toEqual({ ok: true })
+    for (const newChat of ["claude", "/claude", "codepuppy/", "code puppy/x", 3])
+      expect(adapter.validate({ ...settings(), models: { newChat } }), String(newChat)).toEqual({ ok: false, code: "invalid-input" })
+    expect(adapter.validate({ ...settings(), models: { newChat: "", extra: true } })).toEqual({ ok: false, code: "invalid-input" })
+  })
+
   test("save is durable before success and a child process reopens the authoritative value", () => {
     writeAuthority(file, undefined, { unrelated: { preserved: true } })
     const first = createSettingsAdapter(file)

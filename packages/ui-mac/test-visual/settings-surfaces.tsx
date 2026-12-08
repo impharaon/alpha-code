@@ -146,6 +146,7 @@ function Models() {
   const stub = (window as unknown as { api: Record<string, unknown> }).api
   stub.models = {
     catalog: async () => ({
+      platformProvider: { id: "codepuppy", name: "Code Puppy", npm: "" },
       pricingBasisModelId: "flash",
       platformModels: [
         { id: "opus", name: "Claude Opus 5.5", brand: "anthropic", pricing: { input: 5, output: 5 }, limit: { context: 1_000_000, output: 128_000 }, imageInput: true },

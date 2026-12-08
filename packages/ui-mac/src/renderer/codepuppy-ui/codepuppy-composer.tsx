@@ -110,6 +110,7 @@ import {
   checkSelectedModel,
   preflightBlockReason,
   resolveDefaultModel,
+  preferredModelRef,
   type EngineModelRef,
 } from "./model-default-core"
 import { ModelPickPop } from "./codepuppy-composer-model"
@@ -1826,7 +1827,11 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
         if (!verdict.ok) suspendComposerModel(verdict.reason)
         return
       }
-      const resolved = resolveDefaultModel(baseCtx)
+      // #2000 新对话默认模型:设置读到了才解析(还没读到就先读一次),免得先落到自动默认上、设置回来也改不动了。
+      const settings = settingsStore()
+      if (!settings.value()) await settings.load()
+      if (chainDisposed || seq !== chainSeq) return
+      const resolved = resolveDefaultModel({ ...baseCtx, preferred: preferredModelRef(settings.value()?.models.newChat), accountVerified })
       if (resolved.kind !== "model") return
       if (sessionID) {
         const switched = await readState(modelContract.switch(sessionID, modelRefOf(resolved.model)))

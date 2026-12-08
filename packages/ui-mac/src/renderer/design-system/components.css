@@ -129,6 +129,8 @@
 .ui-option[aria-disabled="true"] { color: var(--a-text-disabled); cursor: not-allowed; }
 .ui-option mark { background: none; color: var(--a-text); font-weight: var(--a-weight-semibold); text-decoration: underline; text-underline-offset: 2px; }
 .ui-option .lead { color: var(--a-text-secondary); }
+.ui-option .lead.brand, .ui-select .lead.brand { display: inline-flex; flex: none; }
+.ui-option .lead.brand svg, .ui-select .lead.brand svg { width: 16px; height: 16px; }
 .ui-pop-label { padding: 6px 8px 4px; font-size: var(--a-text-xs); font-weight: var(--a-weight-medium); color: var(--a-text-tertiary); }
 .ui-pop-sep { height: 1px; margin: 4px -4px; background: var(--a-border-faint); }
 .ui-pop-search { display: flex; align-items: center; gap: 8px; height: 34px; margin: -4px -4px 4px; padding: 0 12px; border-bottom: 1px solid var(--a-border-faint); color: var(--a-text-tertiary); }

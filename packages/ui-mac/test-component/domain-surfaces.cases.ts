@@ -499,6 +499,7 @@ describe("AccountUsagePage", () => {
 
 describe("ModelsProvidersPage", () => {
   const catalog = (platformModels?: unknown[]) => ({
+    platformProvider: { id: "codepuppy", name: "Code Puppy", npm: "" },
     pricingBasisModelId: "flash",
     platformModels: platformModels ?? [
       { id: "opus", name: "Claude Opus 5.5", brand: "anthropic", pricing: { input: 5, output: 5 }, limit: { context: 1_000_000, output: 128_000 }, imageInput: true },
@@ -635,6 +636,35 @@ describe("ModelsProvidersPage", () => {
     expect(text(gateway())).not.toContain("连不上")
     expect(gateway().querySelector(".sr-row")!.classList.contains("is-error")).toBe(false)
     expect(byText(gateway(), "button", "测试")).toBeDefined()
+  })
+
+  test("#2000 新对话默认模型:默认「自动」;选项是平台模型与已接上的自带密钥服务的模型;选一个即存成 服务商/模型", async () => {
+    const calls: unknown[] = []
+    api({ models: { catalog: async () => catalog(), subscribeCatalog: () => () => {} }, providers: providersApi(calls) })
+    let settingsValue = structuredClone(CODEPUPPY_SETTINGS_DEFAULTS)
+    const settings = createSettingsStore({
+      read: async () => ({ ok: true, value: settingsValue, revision: "r0" }),
+      update: async (change) => ((settingsValue = change(settingsValue)), { value: settingsValue, revision: "r1" }),
+      repair: async () => ({ value: settingsValue, revision: "r1" }),
+      subscribe: () => () => {},
+    })
+    mount(() => ModelsProvidersPage({ settings }))
+    await flush(30)
+    const row = () => [...host.querySelectorAll(".sr-row")].find((node) => text(node).startsWith("新对话默认模型"))!
+    expect(text(row().querySelector(".ui-select"))).toBe("自动")
+    const trigger = row().querySelector<HTMLButtonElement>(".ui-select")!
+    expect(trigger.disabled).toBe(false)
+    trigger.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }))
+    await flush(5)
+    const options = [...document.querySelectorAll("[role='option']")]
+    expect(options.map((node) => text(node))).toEqual(["自动", "Claude Opus 5.5", "DeepSeek V4 Flash", "claudeAnthropic", "qwen公司内网网关"])
+    expect(options[1]!.querySelector("svg[data-provider-mark='anthropic']")).not.toBeNull()
+    click(options[1])
+    await flush(10)
+    expect(settingsValue.models.newChat).toBe("codepuppy/opus")
+    expect(text(row().querySelector(".ui-select"))).toBe("Claude Opus 5.5")
+    expect(row().querySelector(".ui-select svg[data-provider-mark='anthropic']")).not.toBeNull()
+    expect(text(row())).toContain("已保存")
   })
 
   test("平台模型表:窗口、单次输出、倍率、「基准」;输入输出倍率不同时表头说明顺序;都不识图时不显示识图列;表外不再套一层卡", async () => {

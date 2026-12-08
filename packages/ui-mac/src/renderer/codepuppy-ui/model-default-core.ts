@@ -13,6 +13,10 @@
 //      直接降级。绝不「挑一个便宜的」或「挑第一个」:客户端没有价格权威,任何挑选都是在重新发明它。
 //   3. 已配 KEY 的 BYOK provider → 其引擎注册的第一个模型(「上次使用」排序由第 1 级承担,MVP 不重复)。
 //   4. 全无 → none:composer 保持引导占位,picker 内登录/配 KEY 双出口,发送前 preflight 拦截。
+//
+// #2000(样张 #settings-models-byok「新对话默认模型」):用户设了就排在自动默认的最前面 —— 那个模型此刻真能用
+// (平台模型:登录 + 账户可用 + 代理已注册 + 在目录里;其它:引擎已注册这个模型)就用它;用不了照上面的链降级。
+// 没设 = 上面的链原样。平台模型的账户现值还没回来时先等,不抢先落到自带密钥的默认上。
 
 import type { ModelSelection as ModelRef } from "../../shared/engine-types"
 import type { ByokProvider } from "../../shared/codepuppy-model-types"
@@ -37,6 +41,10 @@ export type ModelResolveCtx = {
    *  判据只由本地目录 + 本地钥匙串决定,**不经引擎清单过滤** —— 它是「BYOK 本地可选择」谓词的载体,
    *  用于禁止引擎清单反向撤销一个本地事实支撑的选择。契约:docs/contracts/byok-availability.md。 */
   localKeyedByokProviders: string[]
+  /** #2000:用户设的新对话默认模型(设置 `models.newChat`);缺席 = 没设。 */
+  preferred?: EngineModelRef | null
+  /** 账户现值是否已取到(`accountUsable` 是确定的事实,不是「还不知道」);缺席按已取到算。 */
+  accountVerified?: boolean
   catalog: {
     defaultModel: string | null
     /** #679:平台代理自动默认的**唯一**依据,裸 model id。null / 不在 platformModels 中 ⇒ 不默认。 */
@@ -77,6 +85,10 @@ export type DefaultResolution = { kind: "model"; model: ResolvedModel } | { kind
 export function resolveDefaultModel(ctx: ModelResolveCtx): DefaultResolution {
   if (!ctx.engineModels.length) return { kind: "wait" }
 
+  // 自动默认之前:用户设的新对话默认模型(#2000)
+  const preferred = ctx.preferred ? preferredModel(ctx.preferred, ctx) : undefined
+  if (preferred) return preferred
+
   // ② 代理默认:登录 + 账户可用 + 代理 provider 已在引擎注册
   const cat = ctx.catalog
   if (cat && ctx.platformProviderId && ctx.loggedIn && ctx.accountUsable) {
@@ -115,6 +127,30 @@ export function resolveDefaultModel(ctx: ModelResolveCtx): DefaultResolution {
   }
 
   return { kind: "none" }
+}
+
+/** 用户设的新对话默认模型此刻能不能用。能用 → model;平台模型等账户现值 → wait;用不了 → undefined(照链降级)。 */
+function preferredModel(ref: EngineModelRef, ctx: ModelResolveCtx): DefaultResolution | undefined {
+  const cat = ctx.catalog
+  if (ctx.platformProviderId && ref.providerID === ctx.platformProviderId) {
+    const pick = cat?.platformModels.find((m) => m.id === ref.id)
+    if (!pick || !ctx.loggedIn || !ctx.engineModels.some((e) => e.providerID === ref.providerID)) return undefined
+    if (!ctx.accountUsable) return ctx.accountVerified === false ? { kind: "wait" } : undefined
+    return {
+      kind: "model",
+      model: { providerID: ref.providerID, id: pick.id, name: pick.name, variants: pick.variants ? Object.keys(pick.variants) : [] },
+    }
+  }
+  if (!ctx.engineModels.some((e) => e.providerID === ref.providerID && e.id === ref.id)) return undefined
+  const variants = isByokEngineId(ref.providerID) && cat ? Object.keys(byokModelMeta(cat, ref.providerID, ref.id).variants ?? {}) : []
+  return { kind: "model", model: { providerID: ref.providerID, id: ref.id, name: ref.id, variants } }
+}
+
+/** 设置里的 `服务商 id/模型 id` → 模型引用;空串或写法不对 = 没设。 */
+export function preferredModelRef(value: string | undefined): EngineModelRef | null {
+  const slash = value?.indexOf("/") ?? -1
+  if (!value || slash <= 0 || slash === value.length - 1) return null
+  return { providerID: value.slice(0, slash), id: value.slice(slash + 1) }
 }
 
 /** preflight(发送前最后一道)的结论。`not-ready` 是**「还不知道」**,不是一条拒绝理由 ——

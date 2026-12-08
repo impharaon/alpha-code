@@ -15,6 +15,7 @@ import { CODEPUPPY_SETTINGS_DEFAULTS, type CodePuppySettings, type ExtensionStor
 
 
 const REVISION_PATTERN = /^s1:[0-9a-f]{64}$/
+const MAX_MODEL_REF_CHARS = 300
 const MAX_FONT_CHARS = 256
 const MAX_KEYBINDS = 1_000
 const MAX_KEYBIND_CHARS = 256
@@ -168,7 +169,7 @@ function writeFailure(current: CurrentSettings): SettingsWriteResult {
 
 function decodeSettings(value: unknown, allowMissing: boolean): CodePuppySettings | undefined {
   const root = object(value)
-  if (!root || !keysAllowed(root, ["general", "appearance", "keybinds", "permissions", "memory", "notifications", "sounds"]))
+  if (!root || !keysAllowed(root, ["general", "appearance", "keybinds", "permissions", "memory", "models", "notifications", "sounds"]))
     return
   const general = decodeGeneral(root.general, allowMissing)
   const appearance = decodeAppearance(root.appearance, allowMissing)
@@ -187,7 +188,8 @@ function decodeSettings(value: unknown, allowMissing: boolean): CodePuppySetting
     allowMissing,
   )
   const sounds = decodeSounds(root.sounds, allowMissing)
-  if (!general || !appearance || !keybinds || !permissions || !memory || !notifications || !sounds) return
+  const models = decodeModels(root.models, allowMissing)
+  if (!general || !appearance || !keybinds || !permissions || !memory || !models || !notifications || !sounds) return
   if (root.memory !== undefined && !keysAllowed(root.memory as Record<string, unknown>, ["inject"])) return
   return {
     general,
@@ -195,6 +197,7 @@ function decodeSettings(value: unknown, allowMissing: boolean): CodePuppySetting
     keybinds,
     permissions: { autoApprove: permissions.autoApprove },
     memory: { inject: memory.inject },
+    models,
     notifications: {
       agent: notifications.agent,
       permissions: notifications.permissions,
@@ -314,6 +317,16 @@ function decodeKeybinds(value: unknown, allowMissing: boolean): Record<string, s
   )
     return
   return Object.fromEntries(Object.entries(source) as Array<[string, string]>)
+}
+
+/** 新对话默认模型:`服务商 id/模型 id` 或空串(自动)。 */
+function decodeModels(value: unknown, allowMissing: boolean): CodePuppySettings["models"] | undefined {
+  const source = group(value, allowMissing)
+  if (!source || !keysAllowed(source, ["newChat"])) return
+  const newChat = stringValue(source, "newChat", CODEPUPPY_SETTINGS_DEFAULTS.models.newChat, allowMissing)
+  if (newChat === INVALID || newChat.length > MAX_MODEL_REF_CHARS) return
+  if (newChat && !/^[^/\s]+\/\S+$/.test(newChat)) return
+  return { newChat }
 }
 
 function decodeSounds(value: unknown, allowMissing: boolean): CodePuppySettings["sounds"] | undefined {

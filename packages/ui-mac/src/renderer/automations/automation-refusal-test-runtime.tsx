@@ -52,6 +52,7 @@ const [toggleCalls, setToggleCalls] = createSignal<Array<[string, boolean]>>([])
 const [pauseAllResult, setPauseAllResult] = createSignal<MutationResult>({ ok: true })
 const [pauseAllCalls, setPauseAllCalls] = createSignal<boolean[]>([])
 const [loginItemCalls, setLoginItemCalls] = createSignal<boolean[]>([])
+const [pausedAll, setPausedAll] = createSignal(false)
 /** [#1592] 云端选项按账户登录状态判;默认已登录平台账户(云端档的既有用例都以此为前提)。 */
 const SIGNED_IN: AuthState = { status: "logged-in", mode: "platform", platformStatus: "ready" }
 let authState: AuthState = SIGNED_IN
@@ -127,6 +128,11 @@ export function queueListedTasks(tasks: ListedTask[]): void {
   setListedTasks(() => tasks)
 }
 
+/** 本机记着的「全部暂停」(`automations.list` 的 state.pausedAll)。 */
+export function queuePausedAll(value: boolean): void {
+  setPausedAll(value)
+}
+
 /** [#778] 云端回读(`automations.cloudSync` 的 schedules);null = 离线。 */
 export function queueCloudSchedules(schedules: CloudScheduleState[] | null): void {
   setCloudSchedules(() => schedules)
@@ -153,7 +159,7 @@ export function installPreloadStub(): void {
     },
     automations: {
       connection: async () => ({ serverKey: "http://127.0.0.1:65534", url: "http://127.0.0.1:65534" }),
-      list: async () => ({ tasks: listedTasks(), state: { pausedAll: false }, loginItem: false }),
+      list: async () => ({ tasks: listedTasks(), state: { pausedAll: pausedAll() }, loginItem: false }),
       onEvent: unsubscribe,
       cloudSync: async () => {
         setCloudSyncCalls((n) => n + 1)
@@ -222,6 +228,7 @@ export function resetHarness(): void {
   setPauseAllResult(() => ({ ok: true }))
   setPauseAllCalls([])
   setLoginItemCalls([])
+  setPausedAll(false)
   authState = SIGNED_IN
   resetAuthRecoveryForTests()
   setAuthStartCalls(0)

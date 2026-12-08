@@ -1451,8 +1451,9 @@ export type ElectronAPI = {
      *  `#1572`:`code === "network"` 且认得出卡在哪一层时另带 `netLayer`。 */
     remove: (id: string) => Promise<{ ok: true } | { ok: false; reason: string; code?: string; netLayer?: NetFailureLayer }>
     toggle: (id: string, enabled: boolean) => Promise<{ ok: true } | { ok: false; reason: string; code?: string; netLayer?: NetFailureLayer }>
-    /** U01:暂停 / 恢复同时推到云端定时任务;云端没改成时带 `code`(同 toggle),本机暂停态不变。 */
-    pauseAll: (paused: boolean) => Promise<{ ok: true } | { ok: false; reason: string; code?: string; netLayer?: NetFailureLayer }>
+    /** U01:暂停 / 恢复同时推到云端定时任务;云端没改成时带 `code`(同 toggle),本机暂停态不变。
+     *  `uncompensated`:已改了、却没能改回原状态的那几条云端定时任务(它们的真实开 / 停由清单回读显示)。 */
+    pauseAll: (paused: boolean) => Promise<{ ok: true } | { ok: false; reason: string; code?: string; netLayer?: NetFailureLayer; uncompensated?: string[] }>
     /** A2:立即运行(不改 next-fire;占并发位;计日 cap)。 */
     /** [#1592] 被拒时带本地结构码 `code`(界面按它出文案);`reason` 只是日志串。 */
     runNow: (id: string) => Promise<{ ok: true } | { ok: false; code: AutomationRunNowErrorCode; reason: string }>

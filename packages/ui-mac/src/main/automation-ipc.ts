@@ -24,8 +24,69 @@ import {
   upsertCloudSchedule,
 } from "./codepuppy-cloud-schedules"
 
-/** U01:平台上那条云端定时任务该不该按时跑 —— 任务自己开着,且没有「全部暂停」。保存、开关、全部暂停都按这一条推。 */
+/** U01:平台上那条云端定时任务该不该按时跑 —— 任务自己开着,且没有「全部暂停」。新建、开关、全部暂停都按这一条推。 */
 const cloudShouldRun = (task: AutomationTask) => task.enabled && !readAutomationState().pausedAll
+
+/**
+ * 自动化的改动(保存、删除、开关、全部暂停 / 恢复)一个接一个做:每个都要等云端,前一个没做完就开始下一个,
+ * 后者读到的是前者改之前的状态(全部暂停途中新建的云端任务读到「没暂停」就在平台上开着)。
+ * 调度器与云端拉回写运行记录是同步的「读 → 叠加 → 写」,中间不等任何东西,不会插进这里某一步的中间;
+ * 这里每一步等完云端、写盘之前再重读一次磁盘上的那条(storedFields),不拿等之前读的旧副本写回。
+ */
+let mutations: Promise<unknown> = Promise.resolve()
+function oneAtATime<T>(step: () => Promise<T>): Promise<T> {
+  const run = mutations.then(step, step)
+  mutations = run.catch(() => {})
+  return run
+}
+
+/**
+ * U02:编辑器只改它展示的那些字段。运行记录、启停与熔断态、创建时间以**写盘这一刻**磁盘上的为准 —— 编辑器开着时
+ * 调度器可能又跑了一次(或熔断停用了),等云端的那几秒里也可能刚记下一次运行。
+ */
+function storedFields(task: AutomationTask): AutomationTask {
+  const stored = getAutomation(task?.id)
+  if (!stored) return task
+  return { ...task, enabled: stored.enabled, disabledReason: stored.disabledReason, createdAt: stored.createdAt, lastRun: stored.lastRun, history: stored.history }
+}
+
+async function saveTask(task: AutomationTask) {
+  // REQ-071/ADR-025 lazy 供给:目标是默认工作目录 ~/Alpha 时先建它,存储层「必须是目录」校验
+  // 才能在全新机器上通过;其他路径 no-op(不代建任意目录,校验照旧 loud)。
+  ensureUserWorkspaceDir(task?.target?.projectDir)
+  // A3(REQ-025):云档 = 先注册/更新 B schedule(失败不落盘,loud);本地档若此前是云档,先删 B 侧。
+  const prev = getAutomation(task?.id)
+  const wasCloud = !!prev?.cloudScheduleId
+  if (task?.execution === "cloud") {
+    // 新注册的那条按「该不该跑」开或停;已在平台上的那条,编辑不动它的开 / 停(upsertCloudSchedule)。
+    const up = await upsertCloudSchedule({ ...storedFields(task), cloudScheduleId: prev?.cloudScheduleId, enabled: cloudShouldRun(storedFields(task)) })
+    // [#969] `code` 是承重接线:renderer 唯一有 i18n 的那一层据它选文案。丢掉这个槽 ⇒
+    // 面板永远走回落 ⇒ 用户照旧读到「云端注册失败:schedule_limit_reached」。
+    if (!up.ok) return { ok: false as const, reason: up.reason, code: up.code, netLayer: up.netLayer }
+    const res = saveAutomation({ ...storedFields(task), cloudScheduleId: up.scheduleId })
+    if (!res.ok && !wasCloud) {
+      // codex H2:B 注册成功但本地落盘失败 → 补偿删除,不留孤儿 schedule(否则离线持续触发且本地不可管)。
+      void deleteCloudSchedule(up.scheduleId).then((d) => {
+        if (!d.ok) getLogger().error(`automations: ORPHAN cloud schedule ${up.scheduleId} — local save failed AND compensating delete failed (${d.reason})`)
+      })
+      // [#1001] 面板读 `code`(本机失败的本地结构码)出人话;reason 只进日志,不再拼给用户看。
+      return { ok: false as const, reason: `${res.reason}(云端注册已回滚)`, code: res.code }
+    }
+    if (res.ok) rearmAutomations()
+    return res
+  }
+  let next = task
+  if (prev?.cloudScheduleId) {
+    const del = await deleteCloudSchedule(prev.cloudScheduleId)
+    // [#969] 「云档改本地」这一跳的失败也走 automations-save 的返回值 → 面板同一行错误。它与上面的注册失败
+    // 是同一个用户可观察面,所以同样带 code。
+    if (!del.ok) return { ok: false as const, reason: del.reason, code: del.code, netLayer: del.netLayer }
+    next = { ...task, cloudScheduleId: undefined }
+  }
+  const res = saveAutomation(storedFields(next))
+  if (res.ok) rearmAutomations()
+  return res
+}
 
 export function registerAutomationIpcHandlers() {
   ipcMain.handle("automations-list", () => ({
@@ -39,87 +100,59 @@ export function registerAutomationIpcHandlers() {
     loginItem: app.getLoginItemSettings().openAtLogin,
   }))
 
-  ipcMain.handle("automations-save", async (_e: IpcMainInvokeEvent, task: AutomationTask) => {
-    // REQ-071/ADR-025 lazy 供给:目标是默认工作目录 ~/Alpha 时先建它,存储层「必须是目录」校验
-    // 才能在全新机器上通过;其他路径 no-op(不代建任意目录,校验照旧 loud)。
-    ensureUserWorkspaceDir(task?.target?.projectDir)
-    // A3(REQ-025):云档 = 先注册/更新 B schedule(失败不落盘,loud);本地档若此前是云档,先删 B 侧。
-    const prev = getAutomation(task?.id)
-    // U02:编辑器只改它展示的那些字段。运行记录、启停与熔断态、创建时间以磁盘上的为准 —— 编辑器开着时
-    // 调度器可能又跑了一次(或熔断停用了),拿打开时的快照写回会抹掉那次运行。
-    if (prev && task)
-      Object.assign(task, { enabled: prev.enabled, disabledReason: prev.disabledReason, createdAt: prev.createdAt, lastRun: prev.lastRun, history: prev.history })
-    const wasCloud = !!prev?.cloudScheduleId
-    if (task?.execution === "cloud") {
-      const up = await upsertCloudSchedule({ ...task, cloudScheduleId: prev?.cloudScheduleId, enabled: cloudShouldRun(task) })
-      // [#969] `code` 是承重接线:renderer 唯一有 i18n 的那一层据它选文案。丢掉这个槽 ⇒
-      // 面板永远走回落 ⇒ 用户照旧读到「云端注册失败:schedule_limit_reached」。
-      if (!up.ok) return { ok: false as const, reason: up.reason, code: up.code, netLayer: up.netLayer }
-      task.cloudScheduleId = up.scheduleId
-      const res = saveAutomation(task)
-      if (!res.ok && !wasCloud) {
-        // codex H2:B 注册成功但本地落盘失败 → 补偿删除,不留孤儿 schedule(否则离线持续触发且本地不可管)。
-        void deleteCloudSchedule(up.scheduleId).then((d) => {
-          if (!d.ok) getLogger().error(`automations: ORPHAN cloud schedule ${up.scheduleId} — local save failed AND compensating delete failed (${d.reason})`)
-        })
-        // [#1001] 面板读 `code`(本机失败的本地结构码)出人话;reason 只进日志,不再拼给用户看。
-        return { ok: false as const, reason: `${res.reason}(云端注册已回滚)`, code: res.code }
+  ipcMain.handle("automations-save", (_e: IpcMainInvokeEvent, task: AutomationTask) => oneAtATime(() => saveTask(task)))
+
+  ipcMain.handle("automations-delete", (_e: IpcMainInvokeEvent, id: string) =>
+    oneAtATime(async () => {
+      const prev = getAutomation(id)
+      if (prev?.cloudScheduleId) {
+        const del = await deleteCloudSchedule(prev.cloudScheduleId)
+        // 云侧删不掉不静默(否则离线幽灵触发)。[#994] `code` 是承重接线:面板据它给删除失败的提示选人话。
+        if (!del.ok) return { ok: false as const, reason: del.reason, code: del.code, netLayer: del.netLayer }
       }
+      const res = deleteAutomation(id)
       if (res.ok) rearmAutomations()
       return res
-    }
-    if (prev?.cloudScheduleId) {
-      const del = await deleteCloudSchedule(prev.cloudScheduleId)
-      // [#969] 「云档改本地」这一跳的失败也走 automations-save 的返回值 → 面板同一行
-      // `.codepuppy-auto-err`。它与上面的注册失败是同一个用户可观察面,所以同样带 code。
-      if (!del.ok) return { ok: false as const, reason: del.reason, code: del.code, netLayer: del.netLayer }
-      delete task.cloudScheduleId
-    }
-    const res = saveAutomation(task)
-    if (res.ok) rearmAutomations()
-    return res
-  })
+    }),
+  )
 
-  ipcMain.handle("automations-delete", async (_e: IpcMainInvokeEvent, id: string) => {
-    const prev = getAutomation(id)
-    if (prev?.cloudScheduleId) {
-      const del = await deleteCloudSchedule(prev.cloudScheduleId)
-      // 云侧删不掉不静默(否则离线幽灵触发)。[#994] `code` 是承重接线:面板据它给删除失败的提示选人话。
-      if (!del.ok) return { ok: false as const, reason: del.reason, code: del.code, netLayer: del.netLayer }
-    }
-    const res = deleteAutomation(id)
-    if (res.ok) rearmAutomations()
-    return res
-  })
+  ipcMain.handle("automations-toggle", (_e: IpcMainInvokeEvent, id: string, enabled: boolean) =>
+    oneAtATime(async () => {
+      const task = getAutomation(id)
+      if (!task) return { ok: false as const, reason: "not found" }
+      const on = enabled === true
+      if (task.cloudScheduleId) {
+        const r = await setCloudScheduleEnabled(task.cloudScheduleId, on && !readAutomationState().pausedAll)
+        // [#994] 云端没停掉/没开起来 ⇒ 不落盘(本地开关态保持),`code` 交面板给提示选人话。
+        if (!r.ok) return { ok: false as const, reason: r.reason, code: r.code, netLayer: r.netLayer }
+      }
+      // 等云端时可能刚记下一次运行:重读再改开关。
+      const fresh = getAutomation(id)
+      if (!fresh) return { ok: false as const, reason: "not found" }
+      fresh.enabled = on
+      if (on) delete fresh.disabledReason // A2:手动重新启用 = 清熔断态
+      const res = saveAutomation(fresh)
+      if (res.ok) rearmAutomations()
+      return res
+    }),
+  )
 
-  ipcMain.handle("automations-toggle", async (_e: IpcMainInvokeEvent, id: string, enabled: boolean) => {
-    const task = getAutomation(id)
-    if (!task) return { ok: false as const, reason: "not found" }
-    task.enabled = enabled === true
-    if (task.enabled) delete task.disabledReason // A2:手动重新启用 = 清熔断态
-    if (task.cloudScheduleId) {
-      const r = await setCloudScheduleEnabled(task.cloudScheduleId, cloudShouldRun(task))
-      // [#994] 云端没停掉/没开起来 ⇒ 不落盘(本地开关态保持),`code` 交面板给提示选人话。
-      if (!r.ok) return { ok: false as const, reason: r.reason, code: r.code, netLayer: r.netLayer }
-    }
-    const res = saveAutomation(task)
-    if (res.ok) rearmAutomations()
-    return res
-  })
-
-  ipcMain.handle("automations-pause-all", async (_e: IpcMainInvokeEvent, paused: boolean) => {
-    const pause = paused === true
-    // U01:云端定时任务在平台上按时跑,本机调度器管不到 ⇒ 暂停 / 恢复也要推到平台。云端没改成 ⇒
-    // 不落本机暂停态(开关回到原位),`code` 交面板说原因;否则界面显示已暂停,云端照跑照花钱。
-    const cloud = await setCloudSchedulesEnabled(
-      listAutomations().flatMap((t) => (t.enabled && t.cloudScheduleId ? [t.cloudScheduleId] : [])),
-      !pause,
-    )
-    if (!cloud.ok) return { ok: false as const, reason: cloud.reason, code: cloud.code, netLayer: cloud.netLayer }
-    writeAutomationState({ ...readAutomationState(), pausedAll: pause })
-    rearmAutomations()
-    return { ok: true as const }
-  })
+  ipcMain.handle("automations-pause-all", (_e: IpcMainInvokeEvent, paused: boolean) =>
+    oneAtATime(async () => {
+      const pause = paused === true
+      // U01:云端定时任务在平台上按时跑,本机调度器管不到 ⇒ 暂停 / 恢复也要推到平台。云端没改成 ⇒
+      // 不落本机暂停态(开关回到原位),`code` 交面板说原因;没能改回原状态的那几条(uncompensated)
+      // 一并交回 —— 它们在平台上的真实开 / 停由清单回读照实显示。
+      const cloud = await setCloudSchedulesEnabled(
+        listAutomations().flatMap((t) => (t.enabled && t.cloudScheduleId ? [t.cloudScheduleId] : [])),
+        !pause,
+      )
+      if (!cloud.ok) return { ok: false as const, reason: cloud.reason, code: cloud.code, netLayer: cloud.netLayer, uncompensated: cloud.uncompensated }
+      writeAutomationState({ ...readAutomationState(), pausedAll: pause })
+      rearmAutomations()
+      return { ok: true as const }
+    }),
+  )
 
   // A3(REQ-025):云侧状态回读(熔断/停用原因)+ 错过 run 拉回;离线返回 null/error,UI 保持本地态。
   ipcMain.handle("automations-cloud-sync", async () => {

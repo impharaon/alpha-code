@@ -1239,6 +1239,21 @@ describe("#shell-automations 自动化左栏", () => {
     for (const row of sideRows()) expect(row.querySelector(".cs-hit")!.firstElementChild?.classList.contains("ui-status"), "状态点不在行首").toBe(true)
   })
 
+  // 复审 5:恢复做了一半(一条云端任务在平台上开起来了、又没能改回去),本机仍记着全部暂停 —— 那条真的在按时跑,
+  // 行上写它的下次运行,不写「已暂停」;平台上停着的那条照写「已暂停」。
+  test("全部暂停没能完全撤回:平台上开着的云端任务写下次运行,停着的写已暂停", async () => {
+    const next = new Date(2031, 0, 15, 7, 30).getTime()
+    runtime.queuePausedAll(true)
+    runtime.queueCloudSchedules([
+      { id: "sched_live", enabled: true, next_fire_at: next, disabled_reason: null },
+      { id: "sched_held", enabled: false, next_fire_at: next, disabled_reason: null },
+    ])
+    await renderSidebar([{ ...cloudTask("auto-live", "sched_live"), name: "开着的云端任务" }, { ...cloudTask("auto-held", "sched_held"), name: "停着的云端任务" }])
+    expect(runtime.cloudSyncCalls(), "云端回读一次都没被调用 —— 后面的断言会空绿").toBeGreaterThan(0)
+    expect(rowWhen("开着的云端任务")).toBe(runtime.fmtWhen(next))
+    expect(rowWhen("停着的云端任务")).toBe("已暂停")
+  })
+
   test("标题旁「+」打开新建表单;「登录时启动」开关交给 main", async () => {
     await renderSidebar([localTask("auto-a")])
     click(query("aside[aria-label='自动化'] .cs-h button[aria-label='新建自动化']"))

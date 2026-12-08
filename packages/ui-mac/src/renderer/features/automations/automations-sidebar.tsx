@@ -3,7 +3,7 @@
 // 底部是「登录时启动 Code Puppy」与「全部暂停」两个开关。
 // 列表读 main 的自动化清单并跟随 automation-event 刷新;点一条任务由主区打开它,点「+」由主区新建。
 import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js"
-import { automationList, refreshAutomations, watchAutomations, type ListedTask } from "../../automations/automation-list"
+import { automationList, refreshAutomations, taskPaused, watchAutomations, type ListedTask } from "../../automations/automation-list"
 import {
   automationFilter,
   automationMatchesFilter,
@@ -37,7 +37,7 @@ export type ListedAutomation = ListedTask
 /** 列表行的状态:正在执行 > 停用 > 上次结果。 */
 export function automationRowStatus(task: ListedAutomation, pausedAll: boolean): Status {
   if (task.running) return "running"
-  if (!task.enabled || pausedAll) return "idle"
+  if (taskPaused(task, pausedAll)) return "idle"
   const last = task.lastRun?.status
   if (!last) return "pending"
   if (last === "ok") return "success"
@@ -58,7 +58,7 @@ export function elapsedText(ms: number): string {
 
 /** 上次运行失败、此刻没在跑也没暂停的任务:左栏第二行写「上次失败」,窄轨「自动化」上的红色个数数的就是它们。 */
 export function automationLastRunFailed(task: ListedAutomation, pausedAll: boolean): boolean {
-  if (task.running || !task.enabled || pausedAll) return false
+  if (task.running || taskPaused(task, pausedAll)) return false
   const status = task.lastRun?.status
   return status === "failed" || status === "timeout"
 }
@@ -71,7 +71,7 @@ export function automationAttentionCount(): number {
 /** 任务行的第二行:运行中 · 已用时 > 已暂停 > 上次失败 · 日期 > 下次运行时间。 */
 export function automationRowWhen(task: ListedAutomation, pausedAll: boolean, now: number): string {
   if (task.running) return task.runningSince ? `运行中 · ${elapsedText(now - task.runningSince)}` : "运行中"
-  if (!task.enabled || pausedAll) return "已暂停"
+  if (taskPaused(task, pausedAll)) return "已暂停"
   if (automationLastRunFailed(task, pausedAll)) {
     const at = new Date(task.lastRun!.at)
     return `上次失败 · ${pad(at.getMonth() + 1)}-${pad(at.getDate())}`

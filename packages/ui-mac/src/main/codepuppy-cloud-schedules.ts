@@ -98,8 +98,10 @@ export async function upsertCloudSchedule(task: AutomationTask): Promise<{ ok: t
       code: SCHEDULE_FORM_UNSUPPORTED_CODE,
     }
   const body = cloudScheduleRegistrationFor(task, cron)
+  // 编辑一条已在平台上的定时任务不动它的开 / 停:平台可能已因连败、授权过期把它停住,本机记着的「开着」
+  // 写回去就会把它悄悄重新打开。开 / 停只走开关与全部暂停(setCloudScheduleEnabled)。
   const r = task.cloudScheduleId
-    ? await authed<CloudScheduleView>(`/v1/cloud/schedules/${encodeURIComponent(task.cloudScheduleId)}`, { method: "PATCH", body })
+    ? await authed<CloudScheduleView>(`/v1/cloud/schedules/${encodeURIComponent(task.cloudScheduleId)}`, { method: "PATCH", body: { ...body, enabled: undefined } })
     : await authed<CloudScheduleView>("/v1/cloud/schedules", { method: "POST", body })
   if (isErr(r)) return { ok: false, reason: `云端注册失败:${r.error}`, code: r.error, ...layerOf(r) }
   return { ok: true, scheduleId: r.id }
@@ -124,23 +126,37 @@ export async function setCloudScheduleEnabled(scheduleId: string, enabled: boole
   return { ok: true }
 }
 
+/** 一次批量开 / 停没做成:哪一条被拒(code),以及已经改了、却没能改回原状态的那几条(平台上的真实状态与本机记的不一致)。 */
+export type CloudBulkRefusal = CloudScheduleRefusal & { uncompensated: string[] }
+
 /**
- * U01:「全部暂停 / 恢复」推到平台 —— 这几条云端定时任务一起停或一起开。任一条没改成 ⇒ 已改成的
- * 按原样改回去(不留一条在平台上悄悄停着或开着),返回那条的拒绝;调用方据此不落本机的暂停态。
+ * U01:「全部暂停 / 恢复」推到平台 —— 这几条云端定时任务一起停或一起开。先读平台上每条此刻的开 / 停:本来就是目标
+ * 状态的不动,平台上已没有的跳过。任一条没改成 ⇒ 已改的按**平台原来的状态**改回去(不按目标取反:平台自己停住的
+ * 那条不能被「退回」成开着),返回那条的拒绝与没能改回的那几条;调用方据此不落本机的暂停态。
  */
-export async function setCloudSchedulesEnabled(scheduleIds: readonly string[], enabled: boolean): Promise<{ ok: true } | CloudScheduleRefusal> {
-  const done: string[] = []
+export async function setCloudSchedulesEnabled(scheduleIds: readonly string[], enabled: boolean): Promise<{ ok: true } | CloudBulkRefusal> {
+  if (scheduleIds.length === 0) return { ok: true }
+  const listed = await authed<{ schedules: CloudScheduleView[] }>("/v1/cloud/schedules")
+  if (isErr(listed)) return { ok: false, reason: `云端状态读取失败:${listed.error}`, code: listed.error, ...layerOf(listed), uncompensated: [] }
+  if (!Array.isArray(listed?.schedules)) return { ok: false, reason: "云端状态读取失败:unreadable", code: "cloud-schedules-unreadable", uncompensated: [] }
+  const before = new Map(listed.schedules.map((schedule) => [schedule.id, schedule.enabled]))
+  const changed: Array<{ id: string; was: boolean }> = []
   for (const id of scheduleIds) {
+    const was = before.get(id)
+    if (was === undefined || was === enabled) continue
     const r = await setCloudScheduleEnabled(id, enabled)
     if (r.ok) {
-      done.push(id)
+      changed.push({ id, was })
       continue
     }
-    for (const back of done) {
-      const undo = await setCloudScheduleEnabled(back, !enabled)
-      if (!undo.ok) getLogger().error(`cloud-schedules: pause-all rollback failed for ${back} (${undo.reason})`)
+    const uncompensated: string[] = []
+    for (const back of changed) {
+      const undo = await setCloudScheduleEnabled(back.id, back.was)
+      if (undo.ok) continue
+      uncompensated.push(back.id)
+      getLogger().error(`cloud-schedules: bulk enable rollback failed for ${back.id} (${undo.reason})`)
     }
-    return r
+    return { ...r, uncompensated }
   }
   return { ok: true }
 }

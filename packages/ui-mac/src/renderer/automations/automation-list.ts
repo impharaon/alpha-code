@@ -11,6 +11,8 @@ export type ListedTask = AutomationTask & {
   runningSince?: number | null
   /** 平台停用这条云端任务的原因(如连续失败);没停用或不是云端任务时缺席。 */
   cloudDisabledReason?: string | null
+  /** 平台上这条云端定时任务此刻开着没有(回读到才有)。 */
+  cloudEnabled?: boolean
 }
 
 /** 平台回读的一条云端定时任务(main 的 CloudScheduleView 里面板读的字段;next_fire_at 为毫秒)。 */
@@ -19,11 +21,18 @@ export type CloudScheduleState = { id: string; enabled: boolean; next_fire_at: n
 /**
  * 云端任务显示平台上的真实状态:开关 = 平台是否开着,下次运行 = 平台排的那一次。
  * 「全部暂停」时平台那条是被暂停停住的,开关仍显示任务自己的启停(恢复后按它开回去)。
+ * 平台上开着就照实写下次运行 —— 哪怕本机记着「全部暂停」(恢复做了一半没能改回去的那条,它真的在按时跑)。
  */
 export function withCloudState(task: ListedTask, schedule: CloudScheduleState | undefined, pausedAll: boolean): ListedTask {
   if (task.execution !== "cloud" || !schedule) return task
   const enabled = pausedAll ? task.enabled : schedule.enabled
-  return { ...task, enabled, nextFireAt: enabled && !pausedAll ? schedule.next_fire_at : null, cloudDisabledReason: schedule.disabled_reason }
+  return { ...task, enabled, cloudEnabled: schedule.enabled, nextFireAt: schedule.enabled ? schedule.next_fire_at : null, cloudDisabledReason: schedule.disabled_reason }
+}
+
+/** 这条任务此刻停着没有:云端任务以平台回读为准,其余按本机开关与「全部暂停」。 */
+export function taskPaused(task: ListedTask, pausedAll: boolean): boolean {
+  if (task.execution === "cloud" && task.cloudEnabled !== undefined) return !task.cloudEnabled
+  return !task.enabled || pausedAll
 }
 
 const [tasks, setTasks] = createSignal<readonly ListedTask[]>([])

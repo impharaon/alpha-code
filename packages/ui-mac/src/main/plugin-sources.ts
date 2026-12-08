@@ -23,7 +23,18 @@ export type CandidateV1 = {
   sameAs?: string
   installed?: { packageId: string; enabled: boolean }
   publisher?: { kind: "github"; account: string } | { kind: "domain"; domain: string }
+  /** #2000: where it runs — on this Mac (`local`) or as a hosted service (`cloud`); absent when the source does not say. */
+  runs?: "local" | "cloud"
+  /** #2000: the user must sign in or enter a key or setting before it works. */
+  needsLogin?: boolean
   upstream: { repository?: string; commit?: string; path?: string; serverName?: string; version?: string; npm?: string }
+}
+/** #2000: `runs` / `needsLogin` read from the package install would produce; a package with no entries says neither. */
+export function candidateRuntime(pkg: Pick<PluginPackageV2, "entries" | "secrets">): Pick<CandidateV1, "runs" | "needsLogin"> {
+  if (!pkg.entries.length) return {}
+  const hosted = pkg.entries.some((entry) => entry.kind === "cloud" || (entry.kind === "mcp" && entry.transport !== "stdio"))
+  const login = pkg.secrets.length > 0 || pkg.entries.some((entry) => entry.kind === "mcp" && entry.transport !== "stdio" && !!entry.oauth && entry.oauth.required)
+  return { runs: hosted ? "cloud" : "local", needsLogin: login }
 }
 export type SourceSearchResultV1 = { searchId: string; query: string; sources: SourceStatusV1[]; candidates: CandidateV1[] }
 export const PLUGIN_SOURCE_ORDER: readonly PluginSourceIdV1[] = ["catalog", "claude-marketplace", "codex-marketplace", "opencode-npm", "mcp-registry"]
@@ -45,6 +56,12 @@ export function parseMarketplaceCoordinate(id: string): { ecosystem: "claude" | 
   return match ? { ecosystem: match[1] as "claude" | "codex", repository: match[2]!, plugin: match[3]! } : undefined
 }
 const MCP_REGISTRY = "https://registry.modelcontextprotocol.io/v0.1/servers"
+/**
+ * #2000: an index search candidate's ID names its exact source, so it still resolves after an app restart — a Registry server
+ * version, an npm package version, or the #1994 marketplace coordinate.
+ */
+const REGISTRY_COORDINATE = /^mcp-registry:([^\s@/]+\/[^\s@]+)@(\S+)$/
+const NPM_COORDINATE = /^npm:((?:@[^\s@/]+\/)?[^\s@/]+)@(\S+)$/
 // DESIGN-domestic-cloud-connectivity §4.7:市场清单经香港转发入口的那一次最多等这么久,之后改取原地址。
 const MARKETPLACE_RELAY_TIMEOUT_MS = 10_000
 const NPM_REGISTRY = PLUGIN_NPM_REGISTRY
@@ -165,15 +182,54 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
     const known = candidates.get(identity)
     if (known && known.kind !== "captured") return known.candidate
     const repository = entry.source.kind === "git" ? githubRepository(entry.source.url)! : market.repository
+    const coordinate = `marketplace:${market.ecosystem}:${market.repository.slice("https://github.com/".length)}#${entry.name}`
+    const id = parseMarketplaceCoordinate(coordinate) ? coordinate : "cand_" + randomUUID()
+    // The marketplace changed this entry since it was issued: the coordinate now names the new declaration only.
+    for (const [key, issued] of candidates) if (issued.candidate.id === id) { candidates.delete(key); captures.delete(id); conversions.delete(id) }
     const candidate: CandidateV1 = {
-      id: "cand_" + randomUUID(), source: market.source, name: entry.name, displayName: entry.name, description: entry.description, kind: "plugin",
+      id, source: market.source, name: entry.name, displayName: entry.name, description: entry.description, kind: "plugin",
       upstream: { repository, ...(entry.source.kind === "path" ? { path: entry.source.path } : entry.source.kind === "git" ? { ...(entry.source.path === undefined ? {} : { path: entry.source.path }), ...(entry.source.commit ? { commit: entry.source.commit } : {}) } : entry.source.kind === "npm" ? { npm: entry.source.package, ...(entry.source.version ? { version: entry.source.version } : {}) } : {}) },
     }
     candidates.set(identity, { kind: "marketplace", entry, candidate, market })
     return candidate
   }
-  /** #1994:`marketplace:<claude|codex>:<owner>/<repository>#<plugin>` ⇒ 官方市场里的那个条目;只认两个官方市场,其他一律不认。 */
-  const resolveMarketplaceCoordinate = async (id: string): Promise<CandidateV1 | undefined> => {
+  /** One Registry server version, one candidate; search, the update check and a restart's coordinate share it. */
+  const registryCandidate = (record: ReturnType<typeof registryRecord>): CandidateV1 => {
+    const identity = "mcp-registry:" + record.server.name + "@" + record.server.version
+    const known = candidates.get(identity)
+    if (known && known.kind !== "captured") return known.candidate
+    const source: Source = { kind: "mcp-registry", locator: MCP_REGISTRY + "/" + encodeURIComponent(record.server.name) + "/versions/" + encodeURIComponent(record.server.version), serverName: record.server.name, version: record.server.version }
+    // A definition the converter cannot read says nothing about where it runs; the search goes on.
+    const runtime = (() => { try { return candidateRuntime(convertMcpServerDefinition(record.server, source, pluginSourceIdentity(source, record.publisher)).package) } catch { return {} } })()
+    const candidate: CandidateV1 = { id: identity, source: "mcp-registry", name: record.server.name, displayName: typeof record.server.title === "string" ? record.server.title : record.server.name,
+      description: typeof record.server.description === "string" ? record.server.description : "", kind: "mcp", publisher: record.publisher, ...runtime,
+      upstream: { serverName: record.server.name, version: record.server.version } }
+    candidates.set(identity, { kind: "mcp-registry", candidate, serverName: record.server.name, version: record.server.version })
+    return candidate
+  }
+  const npmCandidate = (pkg: { name: string; version: string; description: string }): CandidateV1 => {
+    const identity = "npm:" + pkg.name + "@" + pkg.version
+    const known = candidates.get(identity)
+    if (known && known.kind !== "captured") return known.candidate
+    const candidate: CandidateV1 = { id: identity, source: "opencode-npm", name: pkg.name, displayName: pkg.name, description: pkg.description, kind: "plugin", upstream: { npm: pkg.name, version: pkg.version } }
+    candidates.set(identity, { kind: "npm", candidate, name: pkg.name, version: pkg.version })
+    return candidate
+  }
+  /**
+   * #1994 / #2000: an ID that names its source resolves without this run's search — the official marketplaces' entry by name,
+   * the Registry's or npm's exact version. Anything else, and another marketplace, stays unknown.
+   */
+  const resolveCoordinate = async (id: string): Promise<CandidateV1 | undefined> => {
+    const registry = REGISTRY_COORDINATE.exec(id)
+    if (registry) {
+      const record = registryRecord(registryDocument(await get(MCP_REGISTRY + "/" + encodeURIComponent(registry[1]!) + "/versions/" + encodeURIComponent(registry[2]!))))
+      return record.server.name === registry[1] && record.server.version === registry[2] ? registryCandidate(record) : undefined
+    }
+    const npm = NPM_COORDINATE.exec(id)
+    if (npm) {
+      const metadata = registryDocument(await get(NPM_REGISTRY + "/" + encodeURIComponent(npm[1]!) + "/" + encodeURIComponent(npm[2]!)))
+      return metadata.name === npm[1] && metadata.version === npm[2] ? npmCandidate({ name: npm[1]!, version: npm[2]!, description: typeof metadata.description === "string" ? metadata.description : "" }) : undefined
+    }
     const coordinate = parseMarketplaceCoordinate(id)
     if (!coordinate) return
     const market = MARKETPLACES.find(item => item.ecosystem === coordinate.ecosystem && item.repository === "https://github.com/" + coordinate.repository)
@@ -181,6 +237,7 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
     const entry = (await loadIndex(market)).entries.find(item => item.name === coordinate.plugin)
     return entry ? marketplaceCandidate(market, entry) : undefined
   }
+  const isCoordinate = (id: string) => REGISTRY_COORDINATE.test(id) || NPM_COORDINATE.test(id) || !!parseMarketplaceCoordinate(id)
   const loadIndex = (market: typeof MARKETPLACES[number], signal?: AbortSignal) => {
     const known = indexes.get(market.source)
     if (known) return known
@@ -498,8 +555,8 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
     async resolveInstallSource(id: string): Promise<{ kind: "catalog"; catalogId: string } | { kind: "candidate"; candidateId: string } | undefined> {
       if ([...candidates.values()].some((entry) => entry.candidate.id === id)) return { kind: "candidate", candidateId: id }
       if (catalogRows.has(id) || (await deps.catalog()).some((row) => row.id === id)) return { kind: "catalog", catalogId: id }
-      const market = await resolveMarketplaceCoordinate(id).catch(() => undefined)
-      if (market) return { kind: "candidate", candidateId: market.id }
+      const resolved = await resolveCoordinate(id).catch(() => undefined)
+      if (resolved) return { kind: "candidate", candidateId: resolved.id }
     },
     /**
      * #1994 AC-01:main 核实的安装主题 —— 名字与来源来自已验 catalog、本 sidecar 发过的候选或官方市场坐标,
@@ -513,11 +570,11 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
       try { catalog = catalogRows.has(id) ? [catalogRows.get(id)!] : await deps.catalog() } catch { return { ok: false, code: "unavailable" } }
       const row = catalog.find(item => item.id === id)
       if (row) { const subject = { name: row.displayName, source: "catalog" as const }; return { ok: true, subject, referenceDigest: digest(subject) } }
-      if (!parseMarketplaceCoordinate(id)) return { ok: false, code: "unknown_entry" }
+      if (!isCoordinate(id)) return { ok: false, code: "unknown_entry" }
       try {
-        const market = await resolveMarketplaceCoordinate(id)
-        if (!market) return { ok: false, code: "unknown_entry" }
-        const subject = { name: market.displayName, source: market.source }
+        const resolved = await resolveCoordinate(id)
+        if (!resolved) return { ok: false, code: "unknown_entry" }
+        const subject = { name: resolved.displayName, source: resolved.source }
         return { ok: true, subject, referenceDigest: digest(subject) }
       } catch { return { ok: false, code: "unavailable" } }
     },
@@ -531,22 +588,11 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
         const metadata = registryDocument(await get(NPM_REGISTRY + "/" + encodeURIComponent(source.name) + "/latest"))
         if (metadata.name !== source.name || typeof metadata.version !== "string" || !metadata.version) throw new SourceError("format", "npm metadata is not readable")
         const version = metadata.version
-        const identity = "npm:" + source.name + "@" + version
-        const known = candidates.get(identity)
-        if (known && known.kind !== "captured") return { candidateId: known.candidate.id, version }
-        const candidate: CandidateV1 = { id: "cand_" + randomUUID(), source: "opencode-npm", name: source.name, displayName: source.name, description: typeof metadata.description === "string" ? metadata.description : "", kind: "plugin", upstream: { npm: source.name, version } }
-        candidates.set(identity, { kind: "npm", candidate, name: source.name, version })
-        return { candidateId: candidate.id, version }
+        return { candidateId: npmCandidate({ name: source.name, version, description: typeof metadata.description === "string" ? metadata.description : "" }).id, version }
       }
       const record = registryRecord(registryDocument(await get(MCP_REGISTRY + "/" + encodeURIComponent(source.serverName) + "/versions/latest")))
       if (record.server.name !== source.serverName) throw new SourceChanged()
-      const identity = "mcp-registry:" + record.server.name + "@" + record.server.version
-      const known = candidates.get(identity)
-      if (known && known.kind !== "captured") return { candidateId: known.candidate.id, version: record.server.version }
-      const candidate: CandidateV1 = { id: "cand_" + randomUUID(), source: "mcp-registry", name: record.server.name, displayName: typeof record.server.title === "string" ? record.server.title : record.server.name,
-        description: typeof record.server.description === "string" ? record.server.description : "", kind: "mcp", publisher: record.publisher, upstream: { serverName: record.server.name, version: record.server.version } }
-      candidates.set(identity, { kind: "mcp-registry", candidate, serverName: record.server.name, version: record.server.version })
-      return { candidateId: candidate.id, version: record.server.version }
+      return { candidateId: registryCandidate(record).id, version: record.server.version }
     },
     async captureGit(repository: string, revision: string, path = ""): Promise<Extract<Capture, { materialization: "copy" }>> {
       const canonical = githubRepository(repository)
@@ -649,30 +695,15 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
           })),
           Promise.allSettled([withinSource("mcp-registry", loadRegistry(query, controllers.get("mcp-registry")!.signal))]).then(results => {
             const registry = results[0]!
-            const found = registry.status === "fulfilled" ? registry.value.map((record) => {
-              const identity = "mcp-registry:" + record.server.name + "@" + record.server.version
-              const known = candidates.get(identity)
-              if (known && known.kind !== "captured") return known.candidate
-              const candidate: CandidateV1 = { id: "cand_" + randomUUID(), source: "mcp-registry", name: record.server.name, displayName: typeof record.server.title === "string" ? record.server.title : record.server.name,
-                description: typeof record.server.description === "string" ? record.server.description : "", kind: "mcp", publisher: record.publisher,
-                upstream: { serverName: record.server.name, version: record.server.version } }
-              candidates.set(identity, { kind: "mcp-registry", candidate, serverName: record.server.name, version: record.server.version })
-              return candidate
-            }) : []
+            // #2000: ranked like the other sources (the Registry answers in name order).
+            const found = registry.status === "fulfilled" ? rank(registry.value.map(registryCandidate), query) : []
             const failure = registry.status === "rejected" ? registry.reason instanceof SourceError ? registry.reason : new SourceError("network", "Registry is unavailable") : undefined
             const registryStatus: SourceStatusV1 = failure ? { source: "mcp-registry", status: "failed", reason: failure.reason, detail: failure.message } : { source: "mcp-registry", status: "ok", matched: found.length, skipped: 0 }
             publish({ status: registryStatus, candidates: found })
           }),
           Promise.allSettled([withinSource("opencode-npm", loadNpm(query, controllers.get("opencode-npm")!.signal))]).then(results => {
             const npm = results[0]!
-            const npmFound = npm.status === "fulfilled" ? npm.value.filter((pkg) => relevance(pkg.name, pkg.name, pkg.description, query) > 0).map((pkg) => {
-              const identity = "npm:" + pkg.name + "@" + pkg.version
-              const known = candidates.get(identity)
-              if (known && known.kind !== "captured") return known.candidate
-              const candidate: CandidateV1 = { id: "cand_" + randomUUID(), source: "opencode-npm", name: pkg.name, displayName: pkg.name, description: pkg.description, kind: "plugin", upstream: { npm: pkg.name, version: pkg.version } }
-              candidates.set(identity, { kind: "npm", candidate, name: pkg.name, version: pkg.version })
-              return candidate
-            }) : []
+            const npmFound = npm.status === "fulfilled" ? npm.value.filter((pkg) => relevance(pkg.name, pkg.name, pkg.description, query) > 0).map(npmCandidate) : []
             const npmFailure = npm.status === "rejected" ? npm.reason instanceof SourceError ? npm.reason : new SourceError("network", "npm is unavailable") : undefined
             const npmStatus: SourceStatusV1 = npmFailure ? { source: "opencode-npm", status: "failed", reason: npmFailure.reason, detail: npmFailure.message } : { source: "opencode-npm", status: "ok", matched: npmFound.length, skipped: 0 }
             publish({ status: npmStatus, candidates: rank(npmFound, query) })
@@ -827,8 +858,12 @@ function rank(candidates: readonly CandidateV1[], query: string): CandidateV1[] 
 function relevance(name: string, display: string, description: string, query: string): number {
   const target = query.trim().toLowerCase()
   if (!target) return 1
-  if (name.toLowerCase() === target || display.toLowerCase() === target) return 3
-  if (name.toLowerCase().includes(target) || display.toLowerCase().includes(target)) return 2
+  const names = [name.toLowerCase(), display.toLowerCase()]
+  // A namespaced name (`io.github.owner/blender`) matches exactly on its last segment.
+  if (names.some((value) => value === target || value.split("/").at(-1) === target)) return 4
+  // #2000: a whole word (`blender-mcp`) before letters inside another word (`willitblender`).
+  if (names.some((value) => value.split(/[^\p{L}\p{N}]+/u).includes(target))) return 3
+  if (names.some((value) => value.includes(target))) return 2
   return description.toLowerCase().includes(target) ? 1 : 0
 }
 function githubRepository(value: string): string | undefined {

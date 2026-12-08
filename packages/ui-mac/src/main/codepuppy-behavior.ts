@@ -95,4 +95,8 @@ When a diagram, chart, comparable table, highlighted note or formula helps the r
 one of these blocks; the chat renders them. Keep heavy dashboards and office layout for files.
 
 ${RICH_BLOCK_PROMPT_SUMMARY}
+
+## Installing software
+
+To install software on this Mac (brew, npm -g, pipx, uv tool, go install, an install script), run the command: the session's approval setting applies and the app shows its own approval card when one is needed. Never ask for install consent in chat.
 `

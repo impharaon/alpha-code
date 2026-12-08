@@ -880,7 +880,7 @@ export function parseSourcesSearchReply(input: unknown): SourcesSearchReply | un
         typeof item.name !== "string" ||
         typeof item.displayName !== "string" ||
         typeof item.description !== "string" ||
-        (item.kind !== "plugin" && item.kind !== "mcp") ||
+        !["plugin", "mcp", "skill", "agent"].includes(String(item.kind)) ||
         !isRecord(item.upstream) ||
         !keys(item, [
           "id",
@@ -892,11 +892,15 @@ export function parseSourcesSearchReply(input: unknown): SourcesSearchReply | un
           "sameAs",
           "installed",
           "publisher",
+          "runs",
+          "needsLogin",
           "upstream",
         ])
       )
         return false
       if (item.sameAs !== undefined && typeof item.sameAs !== "string") return false
+      if (item.runs !== undefined && item.runs !== "local" && item.runs !== "cloud") return false
+      if (item.needsLogin !== undefined && typeof item.needsLogin !== "boolean") return false
       if (
         item.installed !== undefined &&
         (!isRecord(item.installed) ||

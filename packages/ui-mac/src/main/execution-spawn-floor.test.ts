@@ -95,6 +95,60 @@ test.skipIf(process.platform !== "darwin")(
   },
 )
 
+// #2000 (real sandbox-exec, the rendered production profile): a connector launch granted its declared loopback port reaches
+// it, and so do the processes it starts; the same launch cannot reach another port, and an ordinary command spawned by the
+// same engine — without the grant, with a consumed one, or with one issued for another command — cannot reach either.
+test.skipIf(process.platform !== "darwin")(
+  "a connector's loopback grant opens its declared port to that launch only",
+  async () => {
+    const scratch = realpathSync(mkdtempSync(join(tmpdir(), "codepuppy-loopback-")))
+    const require = createRequire(import.meta.url)
+    const pkg = dirname(require.resolve("electron/package.json"))
+    const electron = join(pkg, "dist", readFileSync(join(pkg, "path.txt"), "utf8").trim())
+    const built = await Bun.build({
+      entrypoints: [resolve(import.meta.dir, "../../test-fixtures/process-fence/loopback-driver.ts")],
+      outdir: scratch,
+      naming: "[name].js",
+      target: "node",
+      format: "esm",
+    })
+    expect(built.success, String(built.logs)).toBe(true)
+    const profile = renderProcessFenceProfile({
+      workspaces: [scratch],
+      codepuppyGlobalRoot: join(scratch, "global"),
+      userDataPath: scratch,
+      stateHome: scratch,
+      roots: resolveEngineRoots({}, homedir()),
+      egressProxyPort: 4443,
+      homebrewFence: [],
+      configFence: [],
+      credentialStores: [],
+    })
+    try {
+      const run = spawnSync(electron, [join(scratch, "loopback-driver.js")], {
+        cwd: scratch,
+        env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+        input: JSON.stringify({ profile }),
+        encoding: "utf8",
+        timeout: 20_000,
+      })
+      expect(run.status, run.stdout + run.stderr).toBe(0)
+      expect(JSON.parse(run.stdout.trim().split("\n").at(-1)!)).toEqual({
+        listening: ["connected", "connected"],
+        connector: "connected",
+        connectorChild: "connected",
+        connectorOtherPort: "EPERM",
+        command: "EPERM",
+        replayed: "EPERM",
+        otherCommand: "EPERM",
+      })
+    } finally {
+      rmSync(scratch, { recursive: true, force: true })
+    }
+  },
+  25_000,
+)
+
 // Production host + main authorization + real Node children, isolated from the test runner's process globals.
 test.skipIf(process.platform !== "darwin")(
   "the execution host authenticates unfencing, restores only interactive proxies, and revises new processes without killing existing ones",

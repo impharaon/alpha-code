@@ -1,3 +1,4 @@
+// north-star:codepuppy-owned (#1760 connector launchers: Code Puppy's preparation harness)
 // Isolated Host for module integration. npm normalization/capture/binding and Location
 // IO are real; controlled processes replace only application-owned CLI dispatch and Python probes.
 import path from "node:path"
@@ -51,6 +52,8 @@ let late: ((received: number, total: number) => void) | undefined
 let resolveLate: (() => void) | undefined
 const downloaded = Deferred.makeUnsafe<void>(), started = Deferred.makeUnsafe<void>(), joined = Deferred.makeUnsafe<void>()
 const live: Effect.Effect<boolean, PlatformError.PlatformError>[] = []
+// #2000: the host's loopback grant, as the sidecar answers it for an entry that declares ports.
+const loopbacks: { attempt: string; requested: { command: string[]; environment: Record<string, string> }; command: string[]; revoked: boolean }[] = []
 const host: ConnectorLaunchHost = {
   resolveAssets: () => input.scenario === "resolve-cancel" ? new Promise(resolve => { resolveLate = () => resolve(launchers); Effect.runSync(Deferred.succeed(downloaded, undefined)) }) : Promise.resolve(launchers),
   ensureFile: async (_id, signal, report) => {
@@ -67,6 +70,13 @@ const host: ConnectorLaunchHost = {
   endEgress: value => { ended.push(value.attempt) },
   egressEvidence: async value => input.scenario.startsWith("egress") ? [{ identity: input.scenario === "egress-other-attempt" ? identity("other") : { ...value, ...(input.scenario === "egress-other-directory" ? { directory: "/other" } : {}), ...(input.scenario === "egress-other-server" ? { server: "other" } : {}) }, host: input.scenario === "egress-other-host" ? "other.invalid" : "registry.invalid", port: input.scenario === "egress-other-port" ? 8443 : 443, outcome: "refused" }] : [],
   changed() {}, runtimeDependencies: async () => ({ runtimeDep: [], executables: {}, missing: [] }), prepareFiles: async () => ({ ok: false, error: "unknown-file" }),
+  ...(input.scenario === "loopback" ? {
+    loopback: (value: { attempt: string }, requested: { command: readonly string[]; environment: Readonly<Record<string, string>> }, command: readonly string[]) => {
+      const grant = { attempt: value.attempt, requested: { command: [...requested.command], environment: { ...requested.environment } }, command: [...command], revoked: false }
+      loopbacks.push(grant)
+      return { environment: { OWN_LOOPBACK_GRANT: "grant-" + value.attempt }, revoke: () => { grant.revoked = true } }
+    },
+  } : {}),
 }
 publishConnectorLaunchHost(host)
 const layer = Layer.effect(Environment.Service, Effect.gen(function* () {
@@ -164,6 +174,22 @@ const result = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
     if (input.scenario === "cancel-waiter") assert.equal(progress.second!.length, count)
     assert.equal(installCount, 1)
     return { key: a.key, merged: true }
+  }
+  if (input.scenario === "loopback") {
+    const launch = yield* Effect.scoped(Effect.gen(function* () {
+      const value = yield* prepare("first")
+      assert.equal(loopbacks.length, 1); assert.equal(loopbacks[0]!.revoked, false)
+      return value
+    }))
+    // The host judges the configured launch (command and environment as configured), the grant names exactly the prepared
+    // launch command, rides in its environment, and ends with the attempt's scope.
+    assert.deepEqual(loopbacks[0]!.requested.command, ["npx", "--package=semver@" + input.version, "semver", "1.2.3"])
+    assert.equal(loopbacks[0]!.requested.environment.OWN_ROOT, root)
+    assert.equal(loopbacks[0]!.requested.environment.OWN_LOOPBACK_GRANT, undefined)
+    assert.deepEqual(loopbacks[0]!.command, launch.command)
+    assert.equal(launch.environment.OWN_LOOPBACK_GRANT, "grant-first")
+    assert.equal(loopbacks[0]!.revoked, true)
+    return { key: launch.key, loopback: true }
   }
   const outcome = yield* Effect.scoped(input.scenario === "egress-masked" ? observedPrepare("first") : prepare("first")).pipe(Effect.result)
   if (["failed", "failure-restart", "deterministic", "egress", "egress-masked", "egress-other-attempt", "egress-other-host", "egress-other-port", "egress-other-directory", "egress-other-server", "download-deterministic"].includes(input.scenario)) {

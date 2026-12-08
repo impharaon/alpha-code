@@ -45,6 +45,8 @@ import {
 import type { PermissionRule } from "./managed"
 import { createToolPolicyStore, defaultPolicyBaseDir, type McpEntry, type ToolPolicyWriter } from "./resolver"
 import { classifyPermissionRequest, RISK_METADATA_KEY } from "./risk"
+import { isSoftwareInstall } from "./software-install"
+import type { ExecutionBinding } from "./execution"
 import { TOOL_POLICY_RPC_DEFINITION, toolPolicyHandlers } from "./rpc"
 import type { ToolDisplaySnapshotV1 } from "../../../schema/src/tool-identity"
 import { isCodePuppyPolicyRequest } from "../../../schema/src/codepuppy-tool-policy"
@@ -111,7 +113,7 @@ export function policyWorkspace(location: Plugin.Context["location"]): string {
  * `toolPolicy`: who writes the tool policy document (SPEC-engine-config-fence BR-03, DESIGN §4.5). The extension passes the hub bridge's
  * writer — main, over the parent port — whenever the process has one; absent (CLI, test hosts) the store writes directly.
  */
-export async function registerPolicy(context: Plugin.Context, unattended: UnattendedState, resolveInstallSubject: HubBridge["resolveInstallSubject"], toolPolicy?: ToolPolicyWriter, network?: HubBridge["network"], readWriteScope?: HubBridge["readWriteScope"], cloudHost?: () => string | undefined): Promise<PolicyRegistration> {
+export async function registerPolicy(context: Plugin.Context, unattended: UnattendedState, resolveInstallSubject: HubBridge["resolveInstallSubject"], toolPolicy?: ToolPolicyWriter, network?: HubBridge["network"], readWriteScope?: HubBridge["readWriteScope"], cloudHost?: () => string | undefined, executionBindings?: ReadonlyMap<string, ExecutionBinding>): Promise<PolicyRegistration> {
   const env = process.env
   const externalRead = createExternalDirectoryRead()
   const home = os.homedir()
@@ -485,7 +487,9 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
     externalRead.evaluate(event)
     // v7 BR-11: an after-the-fact card whose calls all stopped before the engine created the request is not shown.
     if (event.action === "external_directory" && event.source?.type === "tool" && withdrawnRefusedWrites.has(toolCallKey({ sessionID: event.sessionID, messageID: event.source.messageID, id: event.source.id }))) { event.effect = "deny"; return }
-    const directoryAsked = await evaluateDirectoryWrite(event, readWriteScope)
+    // #2000: a subagent's session takes the tier of the step that started it (execution.ts), as its fence decision does.
+    const tier = executionBindings?.get(event.sessionID)?.tier ?? event.agent
+    const directoryAsked = await evaluateDirectoryWrite(event, readWriteScope, tier)
     if (isCodePuppyPolicyRequest(event.metadata)) {
       // BR-10: an assistant-initiated install asks in every tier — no allow rule, saved approval or tier skips it.
       if (isInstallAsk(event.metadata) && event.effect !== "deny") event.effect = "ask"
@@ -508,6 +512,9 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
       else if (event.effect === "ask" && (packageCallAllows(canonicalToolIdentity(sourceFacts.identity), rules) || hook !== undefined)) event.effect = "allow"
     }
     await requestPackagePermission(event)
+    // #2000 (owner 2026-12-08): in 自动 a software install onto this Mac (software-install.ts) asks on the ordinary card, and a saved
+    // 「始终允许」 answers it just below like any other command grant. 全部批准 never asks; 请求审批 already asks; 只读 denies the shell.
+    if (event.action === "shell" && event.effect === "allow" && tier !== UNSANDBOXED_AGENT && isSoftwareInstall(event.resources)) event.effect = "ask"
     // #1994 (DESIGN §4.5.1): a folder / command / capability "always allow" the user saved answers an ask the engine made — in a Git
     // project the project's rules and the user-global ones, elsewhere the user-global ones. It never turns a deny into allow (managed and
     // configured denies stay), never reaches an every-time ask (a Code Puppy policy request, held above), never answers a folder write
@@ -711,8 +718,8 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
 
 
 /** Returns `"ask"` when the fence still has to grant the folder (the card must be answered; no saved rule answers it). */
-export async function evaluateDirectoryWrite(event: { agent?: string; action: string; effect: "allow" | "ask" | "deny"; metadata?: unknown }, readWriteScope?: HubBridge["readWriteScope"]): Promise<"ask" | undefined> {
-  if (event.agent === UNSANDBOXED_AGENT) return
+export async function evaluateDirectoryWrite(event: { agent?: string; action: string; effect: "allow" | "ask" | "deny"; metadata?: unknown }, readWriteScope?: HubBridge["readWriteScope"], tier = event.agent): Promise<"ask" | undefined> {
+  if (tier === UNSANDBOXED_AGENT) return
   if (event.action !== "external_directory" || event.effect === "deny") return
   const request = directoryAccessMetadata(event.metadata)
   if (!request || request.access !== "write") return

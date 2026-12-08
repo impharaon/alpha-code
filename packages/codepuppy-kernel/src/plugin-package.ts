@@ -142,6 +142,11 @@ export type Entry = EntryBase &
         cwd?: Text
         timeoutMs?: number
         floatingVersion?: { commandIndex: number; token: string }
+        /**
+         * Revision 6: ports on this Mac's loopback the connector's own process may connect to (an app's local add-on server,
+         * such as Blender's on 9876). Only that process and its children gain them; other commands keep the fence as it is.
+         */
+        loopbackPorts?: number[]
       }
     | {
         kind: "mcp"
@@ -167,7 +172,7 @@ export type Diagnostic = {
   sourceName?: string
   message: string
 }
-export const KERNEL_REVISION = 5
+export const KERNEL_REVISION = 6
 /** Desktop targets for native code (I-37: no darwin-x64). */
 export const TARGET_PLATFORMS = ["darwin-arm64", "win32-x64", "win32-arm64"] as const
 export type TargetPlatform = (typeof TARGET_PLATFORMS)[number]
@@ -248,6 +253,7 @@ export type PluginPackageV2 = {
 )
 /** Minimum grammar revision used by this package, independent of its declared requirement. */
 export function requiredKernelRevision(pkg: PluginPackageV2): number {
+  if (pkg.entries.some(entry => entry.kind === "mcp" && entry.transport === "stdio" && entry.loopbackPorts !== undefined)) return 6
   // `{ executable }` is valid only beside platformTrees, so platformTrees is the sole trigger.
   if (pkg.materialization === "copy" && pkg.platformTrees !== undefined) return 5
   if (pkg.presentation?.locales !== undefined || pkg.entries.some(entry =>
@@ -408,7 +414,7 @@ function validEntryShape(value: unknown): value is EntryV2 {
       return false
     if (value.transport === "stdio")
       return (
-        keys(value, [...base, "transport", "officialRecipe", "command", "environment", "cwd", "timeoutMs", "floatingVersion", "forwardEnvironment", "timeouts"]) &&
+        keys(value, [...base, "transport", "officialRecipe", "command", "environment", "cwd", "timeoutMs", "floatingVersion", "forwardEnvironment", "timeouts", "loopbackPorts"]) &&
         Array.isArray(value.command) &&
         value.command.every(text) &&
         textMap(value.environment) &&
@@ -420,6 +426,10 @@ function validEntryShape(value: unknown): value is EntryV2 {
             Number(value.floatingVersion.commandIndex) >= 0 &&
             Number(value.floatingVersion.commandIndex) < value.command.length &&
             typeof value.floatingVersion.token === "string")) &&
+        (value.loopbackPorts === undefined ||
+          (Array.isArray(value.loopbackPorts) && value.loopbackPorts.length > 0 &&
+            value.loopbackPorts.every(port => Number.isSafeInteger(port) && Number(port) >= 1 && Number(port) <= 65535) &&
+            new Set(value.loopbackPorts).size === value.loopbackPorts.length)) &&
         officialMcpRecipe(value)
       )
     return (
@@ -489,7 +499,7 @@ function officialMcpRecipe(value: Record<string, unknown>): boolean {
   if (value.officialRecipe === undefined) return true
   if (value.timeoutMs !== undefined || value.timeouts !== undefined) return false
   if (value.transport === "stdio") {
-    if (!["forwardEnvironment", "floatingVersion", "cwd"].every(key => value[key] === undefined) ||
+    if (!["forwardEnvironment", "floatingVersion", "cwd", "loopbackPorts"].every(key => value[key] === undefined) ||
       !object(value.environment) || Object.keys(value.environment).length !== 0 || !Array.isArray(value.command)) return false
     if (value.officialRecipe === "dbhub-readonly-v1") return value.command.length === 5 &&
       value.command.every((part, index) => literalText(part, ["npx", "-y", "@bytebase/dbhub@1.5.0", "--transport", "stdio"][index]!))

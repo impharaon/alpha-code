@@ -1896,7 +1896,7 @@ async function preparationTransaction(scenario: string) {
   const child = Bun.spawn([process.execPath, new URL("./fixture/connector-preparation.ts", import.meta.url).pathname, JSON.stringify({ root: input.root, scenario, launchers: input.launchers, version: input.version, source: path.join(input.prefix, "node_modules/semver") })], { stdout: "pipe", stderr: "pipe" })
   const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()])
   expect({ code, stderr }).toEqual({ code: 0, stderr: "" })
-  return JSON.parse(stdout) as { cached?: boolean; merged?: boolean; cancelled?: boolean; recovered?: boolean; installCount: number; downloads: number; pythonInstalls: number; failure?: { kind: string; host?: string; port?: number }; progress: Record<string, number>; begun: string[]; ended: string[] }
+  return JSON.parse(stdout) as { loopback?: boolean; cached?: boolean; merged?: boolean; cancelled?: boolean; recovered?: boolean; installCount: number; downloads: number; pythonInstalls: number; failure?: { kind: string; host?: string; port?: number }; progress: Record<string, number>; begun: string[]; ended: string[] }
 }
 
 test("connector preparation repairs missing Python and a damaged standard library", async () => {
@@ -2004,6 +2004,11 @@ test("connector preparation names egress only for the current attempt directory 
   // The configured registry is masked in the displayed stderr; attribution keeps the de-credentialed host and port.
   expect(await preparationTransaction("egress-masked")).toMatchObject({ installCount: 1, failure: { kind: "egress", host: "registry.invalid", port: 443 } })
   for (const field of ["attempt", "directory", "server", "host", "port"]) expect(await preparationTransaction("egress-other-" + field)).toMatchObject({ installCount: 2, failure: { kind: "download" } })
+})
+
+// #2000: an entry that declares loopback ports gets the host's grant for its exact launch command, once per attempt.
+test("connector preparation carries the host's loopback grant for the exact launch and ends it with the attempt", async () => {
+  expect(await preparationTransaction("loopback")).toMatchObject({ loopback: true, installCount: 1 })
 })
 
 test("connector preparation replaces incomplete readiness and succeeds on a later retry", async () => {

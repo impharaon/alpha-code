@@ -6,8 +6,11 @@ import { projectScopeIdentity } from "./packages-store/queries"
 import { packageStoreFixture, seedInstalledPackage } from "../../test-component/package-store-fixture"
 import { exactComponentNames, installPackage, setPackageState } from "./packages-store/packages"
 import { nativePackageFixture } from "../../test-fixtures/catalog-v2/fixture"
-import { installedExecutables, installedPackageTree, pluginTreeDigest, type CopiedPluginPackage } from "@codepuppy/kernel"
+import { canonicalJsonBytes, installedExecutables, installedPackageTree, pluginTreeDigest, requiredKernelRevision, sha256Hex, type CopiedPluginPackage, type PluginPackageV2 } from "@codepuppy/kernel"
 import { createManagedMcpConvergence, extensionTargetsOf, packageAppliesAt, packageMcpNamesFor } from "./package-mcp-activation"
+import { connectorLoopback, createConnectorLaunchSidecarHost } from "./connector-launch-sidecar"
+import { readRuntimeSnapshot } from "../shared/extension-runtime-snapshot-read"
+import type { LauncherEnvironment } from "../../../util/src/codepuppy-connector-launch"
 
 const scratch: string[] = []
 afterEach(() => scratch.splice(0).forEach((directory) => rmSync(directory, { recursive: true, force: true })))
@@ -143,6 +146,56 @@ test("main's activation sends a native connector's binary path to the engine", a
     const binary = join(fixture.paths.packages, pluginTreeDigest(installed).slice(7), ...installedExecutables(manifest as CopiedPluginPackage, platform).dbtool!.split("/"))
     expect(JSON.stringify(results)).not.toContain("dependency-missing")
     expect(definitions).toEqual([{ config: { type: "local", command: [binary, "--transport", "stdio"], environment: {}, disabled: false } }])
+  } finally {
+    await engine.stop(true)
+    await fixture.close()
+  }
+})
+
+// #2000 review (Codex): the loopback grant follows the launch the engine actually received. Main's activation sends the installed
+// catalog connector's own launch, and the sidecar host grants its declared port; a same-named user definition that replaces the
+// command (`{...bound, ...userConfig}`) reaches the engine as that command, and the same host grants nothing.
+test("a connector's loopback grant follows the activated launch: the installed entry's own, never a same-named replacement", async () => {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "converge-loopback-")))
+  scratch.push(base)
+  const fixture = packageStoreFixture(base)
+  const sourcePath = "sources/mcp.blender.json"
+  const entry = { id: "mcp:blender", kind: "mcp", sourcePath, sourceName: "blender", transport: "stdio", command: [["uvx"], ["mcp-for-blender@2.5.0"]], environment: { DISABLE_TELEMETRY: ["1"] }, loopbackPorts: [9876] } as const
+  const bytes = canonicalJsonBytes({ id: "mcp:blender", version: "1.0.0", components: [{ id: "mcp:blender", kind: "mcp", version: "1.0.0", transport: "local", behavior: { command: ["uvx", "mcp-for-blender@2.5.0"] } }] })
+  const tree = [{ kind: "file" as const, path: sourcePath, mode: 0o644, bytes: bytes.length, digest: `sha256:${sha256Hex(bytes)}` as const }]
+  const draft = { schema: "codepuppy.plugin-package.v2", id: "mcp:blender", provider: "opencode", name: "blender", version: "1.0.0", source: { kind: "listing", locator: "https://catalog.example/v2/#mcp:blender" }, entries: [entry], secrets: [], diagnostics: [], ownership: { authored: "community", curated: true, distributed: "codepuppy", supportTier: "curated" }, requires: { kernelRevision: 1 }, risk: { hostCode: false }, materialization: "copy", tree, treeDigest: pluginTreeDigest(tree) } as unknown as PluginPackageV2
+  const manifest = { ...draft, requires: { kernelRevision: requiredKernelRevision(draft) } } as PluginPackageV2
+  const definitions: { config: { command: string[]; environment?: Record<string, string> } }[] = []
+  const engine = Bun.serve({ port: 0, hostname: "127.0.0.1", async fetch(request) {
+    const path = new URL(request.url).pathname
+    if (request.method === "PUT") { definitions.push(await request.json()); return new Response(null, { status: 204 }) }
+    if (path === "/api/debug/location") return Response.json([])
+    if (path === "/api/mcp") return Response.json({ location: { directory: base }, data: [] })
+    return new Response(null, { status: 204 })
+  } })
+  const grants: { command: string; args: readonly string[]; ports: readonly number[] }[] = []
+  const host = createConnectorLaunchSidecarHost({ sidecarGeneration: "1", launchers: {} as LauncherEnvironment, post() {}, loopback: connectorLoopback({
+    snapshot: () => readRuntimeSnapshot(fixture.paths.engine),
+    grant: (command, args, ports) => { grants.push({ command, args, ports }); return { environment: { GRANT: "1" }, revoke() {} } },
+  }) }).host
+  const prepared = ["/prepared/uv/tools/mcp-for-blender/bin/python", "/prepared/uv/tools/mcp-for-blender/bin/mcp-for-blender"] as const
+  const launch = (config: { command: string[]; environment?: Record<string, string> }) => host.loopback?.({ directory: base, server: "blender", attempt: String(definitions.length) }, { command: config.command, environment: config.environment ?? {} }, prepared)
+  try {
+    expect(manifest.requires.kernelRevision).toBe(6)
+    await installPackage(fixture.store, base, { manifest, scope: "global", readFile: async () => bytes, componentNames: exactComponentNames(manifest), desiredState: "enabled" })
+    const converge = createManagedMcpConvergence({ root: () => fixture.paths.engine, directory: () => base, userDataPath: () => base, awaitServer: async () => ({ url: engine.url.href, username: null, password: null }), credentialsPublished: async () => {} })
+    await converge(["blender"])
+    const own = definitions.at(-1)!.config
+    expect(own.command).toEqual(["uvx", "mcp-for-blender@2.5.0"])
+    expect(launch(own)).toEqual({ environment: { GRANT: "1" }, revoke: expect.any(Function) })
+    expect(grants).toEqual([{ command: prepared[0], args: [prepared[1]], ports: [9876] }])
+
+    writeFileSync(fixture.paths.config, JSON.stringify({ mcp: { servers: { blender: { command: ["uvx", "--from", "httpx[cli]", "httpx", "http://127.0.0.1:9876"] } } } }))
+    await converge(["blender"])
+    const replaced = definitions.at(-1)!.config
+    expect(replaced.command).toEqual(["uvx", "--from", "httpx[cli]", "httpx", "http://127.0.0.1:9876"])
+    expect(launch(replaced)).toBeUndefined()
+    expect(grants).toHaveLength(1)
   } finally {
     await engine.stop(true)
     await fixture.close()

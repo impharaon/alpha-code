@@ -59,7 +59,7 @@ test("catalog miss continues to the pinned Claude context7 entry", async () => {
   const result = await sources.searchSources("context7")
   expect(result.sources.slice(0, 2)).toMatchObject([{ source: "catalog", status: "ok", matched: 0 }, { source: "claude-marketplace", status: "ok", matched: 1 }])
   expect(result.candidates).toMatchObject([{ source: "claude-marketplace", name: "context7", upstream: { repository: "https://github.com/anthropics/claude-plugins-official", path: "external_plugins/context7" } }])
-  expect(result.candidates[0]!.id).toMatch(/^cand_/)
+  expect(result.candidates[0]!.id).toBe("marketplace:claude:anthropics/claude-plugins-official#context7")
   expect(result.searchId).not.toBe("")
   const captured = await sources.captureCandidate(result.candidates[0]!.id)
   expect(captured.ok).toBe(true)
@@ -1090,4 +1090,45 @@ test.each([429, 503])("all marketplace relay failures fall back once to origin (
   expect(requested.filter(url => url === "https://alpha-github-hk.tidelabs.click/npmjs" + new URL(npm.tarballUrl).pathname)).toHaveLength(1)
   expect(requested.filter(url => url.startsWith("https://registry.npmjs.org/-/v1/search?"))).toHaveLength(1)
   expect(requested.filter(url => url.startsWith("https://registry.modelcontextprotocol.io/v0.1/servers?"))).toHaveLength(1)
+})
+
+// #2000: a real registry search for "blender" (recorded 2026-12-08). Whole-word matches come before names that only contain the
+// letters, and each candidate says where it runs and whether it needs the user's sign-in, key or setting first (from the definition
+// install would use: a usable remote is cloud, a stdio package is local, a definition with no expressible connection says neither).
+test("#2000 registry results are ranked like the other sources and carry where they run and whether they need sign-in", async () => {
+  const page = await Bun.file(join(fixtureRoot, "registry/blender-registry-search.json")).json()
+  const sources = (await sourcesModule()).createPluginSources({ catalog: async () => [], fetch: async (url) => url.startsWith("https://registry.modelcontextprotocol.io/v0.1/servers?") ? Response.json(page) : fixtureFetch(url) })
+  const result = await sources.searchSources("blender")
+  expect(result.sources.at(-1)).toEqual({ source: "mcp-registry", status: "ok", matched: 11, skipped: 0 })
+  expect(result.candidates.filter((entry) => entry.source === "mcp-registry").map(({ name, runs, needsLogin }) => [name, runs, needsLogin])).toEqual([
+    ["com.blenderbridge/blender-bridge", "cloud", false],
+    ["io.github.Ker102/vipermesh-blender", undefined, undefined],
+    ["io.github.ellmos-ai/ellmos-blender-use-mcp", "local", false],
+    ["io.github.emircbngl/blender-optics-simulator", "local", false],
+    ["io.github.khoap1220-hue/blender-mcp-suite", undefined, undefined],
+    ["io.github.mohakmalviya/frugal-blender-mcp", "local", false],
+    ["io.github.nirholas/blender-mcp", "local", true],
+    ["com.tollblenders/site", "cloud", false],
+    ["dev.willitblender/willitblender", "cloud", false],
+    ["io.github.mifsopo1/mifblender", "local", true],
+    ["io.github.pzalutski-pixel/blenderlens", "local", true],
+  ])
+})
+
+// #2000: a search made before an app restart stays installable after it — the candidate ID names its exact source.
+test("#2000 registry, npm and marketplace candidates from an earlier app run resolve, verify and capture after a restart", async () => {
+  const before = (await sourcesModule()).createPluginSources({ catalog: async () => [], fetch: fixtureFetch })
+  const issued = [
+    (await before.searchSources("io.github.github/github-mcp-server")).candidates.find((entry) => entry.source === "mcp-registry")!,
+    (await before.searchSources("skills")).candidates.find((entry) => entry.source === "opencode-npm" && entry.name === "opencode-skills-hub")!,
+    (await before.searchSources("context7")).candidates.find((entry) => entry.source === "claude-marketplace")!,
+  ]
+  const restarted = (await sourcesModule()).createPluginSources({ catalog: async () => [], fetch: fixtureFetch })
+  for (const candidate of issued) {
+    expect(await restarted.installSubjectFor(candidate.id)).toMatchObject({ ok: true, subject: { name: candidate.displayName, source: candidate.source } })
+    expect(await restarted.resolveInstallSource(candidate.id)).toEqual({ kind: "candidate", candidateId: candidate.id })
+    expect((await restarted.captureCandidate(candidate.id)).ok).toBe(true)
+  }
+  // Only the official indexes resolve; an ID that was never a coordinate stays unknown.
+  expect(await restarted.installSubjectFor("cand_invented")).toEqual({ ok: false, code: "unknown_entry" })
 })

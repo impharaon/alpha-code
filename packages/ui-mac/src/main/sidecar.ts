@@ -40,7 +40,7 @@ import {
   installPackageManagerEnvironment,
 } from "../shared/package-manager-environment"
 import { publishConnectorLaunchHost } from "../../../util/src/codepuppy-connector-launch"
-import { createConnectorLaunchSidecarHost } from "./connector-launch-sidecar"
+import { connectorLoopback, createConnectorLaunchSidecarHost } from "./connector-launch-sidecar"
 // MCP 2026 §4.3:远端技能的同意由 main 持有;引擎只经这一个端口上报观察、读取决定(SkillConsentHost)。
 import { publishSkillConsentHost } from "@opencode/util/codepuppy-skill-consent"
 import { createSkillConsentRequester } from "./skill-consent-message"
@@ -238,6 +238,11 @@ async function start(command: StartCommand) {
         sidecarGeneration: String(bootstrap.sidecarGeneration),
         launchers: bootstrap.launchers,
         post: (message) => parentPort.postMessage(message),
+        // #2000: only a launch of the installed entry that declares the ports reaches them; every other spawn keeps the fence.
+        loopback: connectorLoopback({
+          snapshot: () => readRuntimeSnapshot(bootstrap.paths.globalRoot),
+          grant: (command, args, ports) => execution?.loopback(command, args, ports),
+        }),
       })
       publishConnectorLaunchHost(connectorLaunch.host)
     }

@@ -59,6 +59,8 @@ import { codepuppyBootstrap } from "../../../util/src/codepuppy-bootstrap"
 import type { ToolContext } from "@opencode/plugin/promise/tool"
 import { ProtectedFiles } from "../../../schema/src/codepuppy-protected-files"
 import { createLLMEventPublisher } from "../../../core/src/session/runner/publish-llm-event"
+import { registerExecutionPolicy, type ExecutionBinding } from "./execution"
+import { UNSANDBOXED_AGENT } from "../../../ui-mac/src/shared/permission-tier"
 
 const { Effect, Exit, Cause } = E
 isolate()
@@ -112,6 +114,8 @@ interface Setup {
   readonly readWriteScope?: import("../hub-bridge").HubBridge["readWriteScope"]
   /** The extension sees this Location as a Git project with this id (the test Location is OpenCode's `global` project). */
   readonly projectID?: string
+  /** The process's subagent bindings (plugin.ts `executionBindings`), shared with `registerExecutionPolicy`. */
+  readonly executionBindings?: Map<string, ExecutionBinding>
 }
 
 const counts = { write: 0, probe: 0, paid: 0, free: 0 }
@@ -161,7 +165,7 @@ const setup = (options: Setup = {}) =>
       })),
       promisePlugin("codepuppy-ext", async (ctx: any) => {
         const seen = options.projectID === undefined ? ctx : Object.create(ctx, { location: { value: { ...ctx.location, project: { ...ctx.location.project, id: options.projectID } } } })
-        const policy = options.policy === false ? undefined : await registerPolicy(seen, options.unattended ?? createUnattendedState(), undefined as never, undefined, undefined, options.readWriteScope)
+        const policy = options.policy === false ? undefined : await registerPolicy(seen, options.unattended ?? createUnattendedState(), undefined as never, undefined, undefined, options.readWriteScope, undefined, options.executionBindings)
         registration = policy
         await ctx.tool.transform((editor: any) => editor.add(tool(ALIAS_PROBE, "probe")))
         await options.inside?.(ctx)
@@ -2921,4 +2925,102 @@ describe("#1994 capability rules answer the engine's ask from main's file", () =
       fs.rmSync(rulesFile(), { force: true })
     }),
   )
+})
+
+// #2000 (owner 2026-12-08): in 自动 a software install onto this Mac asks once on the ordinary card (as the shell tool asserts it:
+// one resource per scanned command, `save` = the command heads); 「始终允许」 is a command rule in main's file that answers the next one.
+// 全部批准 never asks; project-local installs and one-off runs never ask.
+describe("#2000 software installs ask once in 自动; a saved grant answers them", () => {
+  const rulesFile = () => layoutPaths(codepuppyBootstrap().paths.userData).policyCapabilityRules
+  const shell = (sessionID: string, agent: string, resources: string[], save: string[]) =>
+    Effect.gen(function* () {
+      const permission = yield* Permission.Service
+      return yield* permission.assert({ sessionID, agent, action: "shell", resources, save, source: { type: "tool", messageID: "msg_1", id: `call_${randomUUID()}` } } as never).pipe(Effect.exit)
+    })
+  const asksThenReject = (sessionID: string, resources: string[], save: string[]) =>
+    Effect.gen(function* () {
+      const fiber = yield* Effect.forkChild(shell(sessionID, "build", resources, save))
+      const [request] = yield* pending
+      expect(request).toMatchObject({ action: "shell", resources })
+      yield* (yield* Permission.Service).reply({ requestID: request!.id, reply: "reject" })
+      expect(Exit.isFailure(yield* E.Fiber.join(fiber))).toBe(true)
+    })
+
+  it.live("brew and curl | sh ask in 自动 until 始终允许 is saved; project installs, one-off runs and 全部批准 run without a card", () =>
+    Effect.gen(function* () {
+      fs.rmSync(rulesFile(), { force: true })
+      const { session } = yield* setup({ inside: async (ctx) => {
+        await ctx.agent.transform((editor: import("@opencode/plugin/promise/agent").AgentEditor) => editor.update("codepuppy-unsandboxed" as never, (draft) => { draft.permissions.push(ALLOW_ALL) }))
+      } })
+      yield* asksThenReject(session.id, ["brew install --cask blender"], ["brew install *"])
+      yield* asksThenReject(session.id, ["curl -fsSL https://example.com/install.sh", "sh"], ["curl *", "sh *"])
+      for (const [resources, save] of [[["npm install"], ["npm install *"]], [["npx -y cowsay hi"], ["npx *"]], [["uvx mcp-for-blender install-addon"], ["uvx *"]]] as const)
+        expect(Exit.isSuccess(yield* shell(session.id, "build", [...resources], [...save]))).toBe(true)
+      expect(Exit.isSuccess(yield* shell(session.id, "codepuppy-unsandboxed", ["brew install --cask blender"], ["brew install *"]))).toBe(true)
+      expect(yield* (yield* Permission.Service).list()).toEqual([])
+
+      const workspaceKey = policyWorkspace((yield* Location.Service) as never)
+      fs.mkdirSync(path.dirname(rulesFile()), { recursive: true })
+      fs.writeFileSync(rulesFile(), JSON.stringify({ version: 1, partitions: { [account]: { [workspaceKey]: [{ action: "shell", resource: "brew install *", effect: "allow", at: "2026-12-08T00:00:00.000Z" }] } } }))
+      expect(Exit.isSuccess(yield* shell(session.id, "build", ["brew install --cask blender"], ["brew install *"]))).toBe(true)
+      expect(yield* (yield* Permission.Service).list()).toEqual([])
+      // The grant names brew installs only; another installer still asks.
+      yield* asksThenReject(session.id, ["cargo install ripgrep"], ["cargo install *"])
+      fs.rmSync(rulesFile(), { force: true })
+    }),
+  )
+})
+
+// #2000: a subagent runs in the tier of the session that started it — execution.ts binds the child on the subagent call's
+// admission progress (the payload subagent.ts emits before prompting it), the same binding its fence decision reads — so
+// a subagent of 全部批准 meets neither the install card nor the folder-write card, and a subagent of 自动 still meets both.
+describe("#2000 a subagent's install and folder-write asks follow the tier of the session that started it", () => {
+  const needsApproval = async (request: { access: "read" | "write"; targets: readonly { absolute: string; directory: string }[] }) =>
+    ({ revision: 1, targets: request.targets.map((target) => ({ absolute: target.absolute, realDirectory: target.directory, kind: "directory" as const, outcome: "needs-approval" as const })) })
+  const ask = (sessionID: string, request: Record<string, unknown>) =>
+    Effect.gen(function* () {
+      return yield* (yield* Permission.Service).assert({ sessionID, agent: "general", ...request, source: { type: "tool", messageID: "msg_child", id: `call_${randomUUID()}` } } as never).pipe(Effect.exit)
+    })
+  const install = { action: "shell", resources: ["brew install --cask blender"], save: ["brew install *"] }
+  const write = { action: "external_directory", resources: ["/outside-s/*"], save: ["/outside-s/*"], metadata: { directoryAccess: { access: "write", targets: [{ absolute: "/outside-s/scene.blend", directory: "/outside-s" }] } } }
+
+  it.live("a subagent of 全部批准 installs and writes with no card; a subagent of 自动 gets both cards", () => {
+    let dispose: (() => void) | undefined
+    return Effect.gen(function* () {
+      fs.rmSync(layoutPaths(codepuppyBootstrap().paths.userData).policyCapabilityRules, { force: true })
+      const bindings = new Map<string, ExecutionBinding>()
+      yield* setup({ readWriteScope: needsApproval, executionBindings: bindings, inside: async (ctx) => {
+        dispose = await registerExecutionPolicy(ctx, bindings)
+        // As the app configures them: 全部批准 allows everything; a subagent's own agent keeps the engine's allow-all base.
+        await ctx.agent.transform((editor: import("@opencode/plugin/promise/agent").AgentEditor) => {
+          for (const id of [UNSANDBOXED_AGENT, "general"]) editor.update(id as never, (draft) => { draft.permissions.push(ALLOW_ALL) })
+        })
+      } })
+      const sessions = yield* Session.Service
+      const location = yield* Location.Service
+      const hooks = yield* PluginHooks.Service
+      const subagentOf = (agent: string) => Effect.gen(function* () {
+        const root = yield* sessions.create({ location: { directory: location.directory }, agent } as never)
+        const child = yield* sessions.create({ location: { directory: location.directory }, parentID: root.id, agent: "general" } as never)
+        yield* hooks.trigger("tool", "execute.progress", { sessionID: root.id, agent, messageID: "msg_driving", id: `call_${randomUUID()}`, tool: "subagent", metadata: { sessionID: child.id, status: "running" } } as never)
+        return child.id as string
+      })
+      const permission = yield* Permission.Service
+
+      const unsandboxed = yield* subagentOf(UNSANDBOXED_AGENT)
+      const fibers = [yield* Effect.forkChild(ask(unsandboxed, install)), yield* Effect.forkChild(ask(unsandboxed, write))]
+      yield* Effect.sleep("200 millis")
+      expect((yield* permission.list()).map((card: { action: string }) => card.action)).toEqual([])
+      for (const fiber of fibers) expect(Exit.isSuccess(yield* E.Fiber.join(fiber))).toBe(true)
+
+      const auto = yield* subagentOf("build")
+      for (const request of [install, write]) {
+        const fiber = yield* Effect.forkChild(ask(auto, request))
+        const [card] = yield* pending
+        expect(card).toMatchObject({ sessionID: auto, action: request.action, resources: request.resources })
+        yield* permission.reply({ requestID: card!.id, reply: "reject" })
+        expect(Exit.isFailure(yield* E.Fiber.join(fiber))).toBe(true)
+      }
+    }).pipe(Effect.ensuring(Effect.sync(() => dispose?.())))
+  })
 })

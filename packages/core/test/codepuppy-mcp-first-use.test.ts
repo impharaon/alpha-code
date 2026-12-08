@@ -1,0 +1,202 @@
+import { CODEPUPPY_BOOTSTRAP_VERSION } from "@opencode/util/codepuppy-bootstrap"
+// #2000 F9 (owner 2026-12-08: 「这个使用到才启动。大部分的使用时不会使用 office 浏览器等工具吧。」): a local connector does
+// not start when its folder opens. Measured on the production `Mcp.Service` with the real stdio fixture
+// (fixture/codepuppy-mcp-startup-stdio.ts writes its pid at launch), wired like codepuppy-mcp-runtime.test.ts plus the
+// engine state directory that remembers listings. The rule lives in packages/core/src/mcp/codepuppy-first-use.ts.
+//
+//   · a bundled first-party server: opening the folder spawns no process; it reads ready, its declared tools are offered,
+//     and the first call starts it and gets the answer.
+//   · a third-party server: the first time it runs it is started to learn its tools (nothing is known); the next folder
+//     that opens offers that remembered listing without spawning, and a call starts it.
+//   · a remote / never-seen server is unchanged (it starts as before).
+//
+// Red on 08c18a2c30: both servers are spawned by the boot reconcile, so their pid files exist before any call and the
+// first-party server reads `pending` rather than ready.
+import { afterAll, describe, expect, test } from "bun:test"
+import { createHash } from "node:crypto"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
+
+const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), "codepuppy-mcp-first-use-"))
+const STATE = path.join(ROOT, "engine-state")
+
+const { Effect, Layer, Stream } = await import("effect")
+const { Document, Info } = await import("@opencode/schema/config")
+const { ConfigMCP } = await import("@opencode/schema/config/mcp")
+const { Config } = await import("@opencode/core/config")
+const { ConfigMcpPlugin } = await import("@opencode/core/config/plugin/mcp")
+const { Bus } = await import("@opencode/core/bus")
+const { Credential } = await import("@opencode/core/credential")
+const { Form } = await import("@opencode/core/form")
+const { Integration } = await import("@opencode/core/integration")
+const { Location } = await import("@opencode/core/location")
+const { Mcp } = await import("@opencode/core/mcp/index")
+const { McpPool } = await import("@opencode/core/mcp/pool")
+const { Global } = await import("@opencode/util/global")
+const { __resetCodePuppyBootstrapForTests, parseCodePuppyBootstrap, publishCodePuppyBootstrap } = await import("@opencode/util/codepuppy-bootstrap")
+const { AbsolutePath } = await import("@opencode/core/schema")
+const { State } = await import("@opencode/core/state")
+const { CrossSpawnSpawner } = await import("@opencode/util/cross-spawn-spawner")
+const { LayerNode } = await import("@opencode/util/effect/layer-node")
+const { hostEnvironmentLayer } = await import("./fixture/environment")
+const { location } = await import("./fixture/location")
+const { registerIntegrationPolicy } = await import("./fixture/policy")
+const { testEffect } = await import("./lib/effect")
+
+const FIXTURE = path.join(import.meta.dir, "fixture/codepuppy-mcp-startup-stdio.ts")
+const file = (name: string) => path.join(ROOT, `${name}-${crypto.randomUUID()}`)
+const unused = () => Effect.die("unused integration service")
+const tool = { name: "read_docx", description: "Read a Word document", inputSchema: { type: "object", properties: { path: { type: "string" } } } }
+const toolsFile = (() => {
+  const target = file("tools.json")
+  fs.writeFileSync(target, JSON.stringify([tool]))
+  return target
+})()
+
+// The bundled declaration: the same command main writes for a first-party Office server, bound to its protected code.
+const resources = path.join(ROOT, "Resources")
+fs.mkdirSync(path.join(resources, "office-mcp"), { recursive: true })
+fs.writeFileSync(path.join(resources, "office-mcp", "server.py"), "# bundled server\n")
+const manifest = path.join(resources, "office-mcp", "tools.json")
+const officeEnvironment = { CODEPUPPY_MCP_TOOLS_FILE: toolsFile }
+fs.writeFileSync(manifest, JSON.stringify({ formats: { docx: { command: [process.execPath, FIXTURE, "--office"], environment: officeEnvironment, cwd: null, codeSha256: { "office-mcp/server.py": createHash("sha256").update("# bundled server\n").digest("hex") }, tools: [tool] } } }))
+
+__resetCodePuppyBootstrapForTests()
+publishCodePuppyBootstrap(
+  parseCodePuppyBootstrap({
+    v: CODEPUPPY_BOOTSTRAP_VERSION,
+    purpose: "interactive",
+    paths: { userData: ROOT, globalRoot: ROOT, initialDirectory: ROOT, database: ":memory:", engineConfigDirectory: ROOT, engineStorage: { dataHome: ROOT, cacheHome: ROOT, stateHome: ROOT, data: ROOT, cache: ROOT, state: ROOT, database: ":memory:", config: ROOT }, standaloneConfigDirectory: ROOT, officeMcpManifest: manifest },
+    platform: { credentialRef: `{file:${path.join(ROOT, "codepuppy-secrets", "CODEPUPPY_API_KEY")}}` },
+    webSearch: { killSwitch: false },
+    policy: {},
+    network: {},
+    engine: { modelsFetch: false, filewatcher: true },
+    skills: { factoryDirs: [] },
+    permission: {},
+    switches: { modelsDisabled: false, identityDisabled: false, behaviorDisabled: false, promptRebrandDisabled: false, automationDisabled: false, readonlyDisabled: false, ecosystemInherit: false, extVerbose: false },
+  }),
+)
+afterAll(() => {
+  __resetCodePuppyBootstrapForTests()
+  fs.rmSync(ROOT, { recursive: true, force: true })
+})
+
+/** The production MCP service over the given servers, with the engine state directory (the upstream mcp.test.ts wiring). */
+const mcpLayer = (servers: Record<string, unknown>) =>
+  Layer.effectDiscard(
+    Effect.gen(function* () {
+      const bus = yield* Bus.Service
+      const mcp = yield* Mcp.Service
+      yield* State.batch(
+        Effect.gen(function* () {
+          yield* ConfigMcpPlugin.register(bus.subscribe())
+          yield* registerIntegrationPolicy({ mcp, events: bus.subscribe() })
+        }),
+      )
+    }),
+  ).pipe(
+    Layer.provideMerge(Mcp.layer()),
+    Layer.provideMerge(Form.layer),
+    Layer.provide(
+      Layer.mergeAll(
+        McpPool.layer.pipe(Layer.provide(LayerNode.compile(CrossSpawnSpawner.node))),
+        Config.testLayer([new Document({ type: "document", info: new Info({ policies: [], mcp: new ConfigMCP.Info({ servers: servers as never }) }) })]),
+        Layer.succeed(Location.Service, Location.Service.of(location({ directory: AbsolutePath.make(ROOT) } as never))),
+        Layer.mock(Bus.Service, { subscribe: () => Stream.never, publish: (definition: any, data: any) => Effect.succeed({ id: "evt", type: definition.type, data } as never) }),
+        Layer.mock(Integration.Service, {
+          revision: () => 0,
+          transform: () => Effect.succeed({ dispose: Effect.void }),
+          connection: { active: unused, resolve: unused, key: unused, external: unused, activate: unused, update: unused, remove: unused, status: unused },
+          oauth: { connect: unused, status: unused, complete: unused, cancel: unused },
+          command: { connect: unused, status: unused, cancel: unused },
+        } as never),
+        Layer.mock(Credential.Service, { list: () => Effect.succeed([]) } as never),
+        Layer.succeed(Global.Service, Global.Service.of(Global.make({ state: STATE }))),
+        hostEnvironmentLayer,
+      ),
+    ),
+  )
+
+const statusOf = (name: string) =>
+  Effect.gen(function* () {
+    return (yield* (yield* Mcp.Service).servers()).find((server: any) => server.name === name)?.status
+  })
+const until = <A, R>(probe: import("effect").Effect.Effect<A | undefined, never, R>, label: string, ms = 10_000) =>
+  Effect.gen(function* () {
+    const deadline = Date.now() + ms
+    while (Date.now() < deadline) {
+      const value = yield* probe
+      if (value !== undefined) return value
+      yield* Effect.promise(() => Bun.sleep(20))
+    }
+    return yield* Effect.die(new Error(`timed out: ${label}`))
+  })
+const toolNames = Effect.gen(function* () {
+  return (yield* (yield* Mcp.Service).tools()).map((item: any) => `${item.server}/${item.name}`)
+})
+const call = (server: string) =>
+  Effect.gen(function* () {
+    const result: any = yield* (yield* Mcp.Service).callTool({ server, name: "read_docx", args: {} })
+    return result.content.map((part: any) => part.text).join("")
+  })
+const launched = (pidFile: string) => fs.existsSync(pidFile)
+// The witness that the boot reconcile ran and forked every eager start: a never-seen server (a fresh name each time, so no
+// listing of it is remembered) is launched by it. Waiting for
+// its launch (not a duration) is what makes "the first-use server was not launched" an observation rather than a race.
+const witness = (pidFile: string) => new ConfigMCP.Local({ type: "local", command: [process.execPath, FIXTURE], environment: { CODEPUPPY_MCP_PID_FILE: pidFile } } as never)
+
+describe("#2000 F9: a first-party Office server starts on its first use", () => {
+  const officePid = file("office.pid")
+  const witnessPid = file("witness.pid")
+  const office = new ConfigMCP.Local({ type: "local", command: [process.execPath, FIXTURE, "--office"], environment: { ...officeEnvironment, CODEPUPPY_MCP_PID_FILE: officePid } } as never)
+  // The declaration binds the environment too; this one adds only the pid file, so bind that variant of the manifest.
+  const document = JSON.parse(fs.readFileSync(manifest, "utf8"))
+  document.formats.docxPid = { ...document.formats.docx, environment: { ...officeEnvironment, CODEPUPPY_MCP_PID_FILE: officePid } }
+  fs.writeFileSync(manifest, JSON.stringify(document))
+
+  testEffect(mcpLayer({ office, "witness-a": witness(witnessPid) })).live("opening the folder spawns nothing for it; it reads ready; the first call starts it and answers", () =>
+    Effect.gen(function* () {
+      yield* until(Effect.sync(() => (launched(witnessPid) ? true : undefined)), "boot reconcile launched the never-seen server")
+      expect(launched(officePid)).toBe(false)
+      expect((yield* statusOf("office"))?.status).toBe("connected")
+      expect(yield* toolNames).toContain("office/read_docx")
+      expect(launched(officePid)).toBe(false)
+
+      expect(yield* call("office")).toBe("read_docx")
+      expect(launched(officePid)).toBe(true)
+      expect((yield* statusOf("office"))?.status).toBe("connected")
+    }),
+  )
+})
+
+describe("#2000 F9: a third-party local server starts once to learn its tools, then waits for its first use", () => {
+  const firstPid = file("third-first.pid")
+  const secondPid = file("third-second.pid")
+  const witnessPid = file("witness-2.pid")
+  // The pid file is part of the launch environment, not of the listing's identity (name + command + cwd).
+  const thirdParty = (pidFile: string) => new ConfigMCP.Local({ type: "local", command: [process.execPath, FIXTURE, "--third-party"], environment: { CODEPUPPY_MCP_TOOLS_FILE: toolsFile, CODEPUPPY_MCP_PID_FILE: pidFile } } as never)
+
+  testEffect(mcpLayer({ files: thirdParty(firstPid) })).live("never seen: it starts with the folder and its listing is remembered", () =>
+    Effect.gen(function* () {
+      yield* until(statusOf("files").pipe(Effect.map((status: any) => (status?.status === "connected" ? status : undefined))), "files connected")
+      expect(launched(firstPid)).toBe(true)
+      const remembered = JSON.parse(fs.readFileSync(path.join(STATE, "mcp-listings.json"), "utf8"))
+      expect(Object.values(remembered).map((listing: any) => listing.tools.map((item: any) => item.name))).toContainEqual(["read_docx"])
+    }),
+  )
+
+  testEffect(mcpLayer({ files: thirdParty(secondPid), "witness-b": witness(witnessPid) })).live("seen before: the next folder spawns nothing for it until a tool is called", () =>
+    Effect.gen(function* () {
+      yield* until(Effect.sync(() => (launched(witnessPid) ? true : undefined)), "boot reconcile launched the never-seen server")
+      expect(launched(secondPid)).toBe(false)
+      expect((yield* statusOf("files"))?.status).toBe("connected")
+      expect(yield* toolNames).toContain("files/read_docx")
+      expect(launched(secondPid)).toBe(false)
+
+      expect(yield* call("files")).toBe("read_docx")
+      expect(launched(secondPid)).toBe(true)
+    }),
+  )
+})

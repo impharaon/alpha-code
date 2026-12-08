@@ -177,6 +177,10 @@ UPSTREAM_EXCLUDES=(
   # 判据 packages/core/test/codepuppy-mcp-runtime.test.ts。
   # INT-safety I-20(SPEC-stored-credentials-fence,owner 2026-11-20「两份都批准」):client.ts 的 codepuppy(#1562, I-20) 块里,治理云连接器每个
   # 请求的凭据改读进程内凭据表(readCodePuppyCredential),不读文件;判据 packages/ui-mac/src/main/engine-cases.test.ts。
+  # #2000 F9(owner 2026-12-08:「这个使用到才启动。大部分的使用时不会使用 office 浏览器等工具吧。」):本地连接器在第一次用到时才起进程,
+  # 不随目录打开而起。mcp/index.ts 已在本表(ADR-041),新决定只在它的 `codepuppy(#2000 F9)` 标注处调用 Code Puppy 自有的
+  # mcp/codepuppy-first-use.ts;登记 docs/architecture/codepuppy-authority-registry.json `mcp-local-first-use-start`,
+  # 判据 packages/core/test/codepuppy-mcp-first-use.test.ts。
   # #1776 S-12 / ADR-047: one optional RemoteConfig transport field; SDK selection stays in the existing client.
   ':(exclude)packages/schema/src/mcp.ts'
   # #1776 S-12 companion schema regression and generated public API projection; same approved transport field.

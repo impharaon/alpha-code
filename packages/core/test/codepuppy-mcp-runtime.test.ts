@@ -530,12 +530,15 @@ describe("#1565: bundled declarations while a first-party server starts", () => 
   }
   const thirdParty = local({ CODEPUPPY_MCP_INIT_DELAY_MS: "1500", CODEPUPPY_MCP_TOOLS_FILE: toolsFile([declaredTool]) }, { cwd: ROOT })
 
-  testEffect(mcpLayer({ office: office([declaredTool]), other: thirdParty })).live("offered while starting; the third party is not; the listing replaces it once connected", () =>
+  // #2000 F9: a declared local server no longer starts with its folder — it reads ready and its first use (here the call)
+  // starts it (codepuppy-mcp-first-use.test.ts); the declaration stands in until then.
+  testEffect(mcpLayer({ office: office([declaredTool]), other: thirdParty })).live("offered before it runs; the third party is not; the listing replaces it once connected", () =>
     Effect.gen(function* () {
-      expect((yield* statusOf("office"))?.status).toBe("pending")
+      expect((yield* statusOf("office"))?.status).toBe("connected")
       expect(yield* toolNames).toEqual(["office/read_docx"])
-      yield* connected("office")
       yield* connected("other")
+      expect(yield* toolNames).toEqual(["office/read_docx", "other/read_docx"])
+      yield* (yield* Mcp.Service).callTool({ server: "office", name: "read_docx", args: {} })
       expect(yield* toolNames).toEqual(["office/read_docx", "other/read_docx"])
     }),
   )

@@ -78,3 +78,60 @@ test("窄轨:设置在底部紧挨头像上方,「自动化」带红色个数;�
     await page.close()
   }
 }, 60_000)
+
+// #topbar-activity:胶囊是「N 项进行中」的圆角胶囊;弹层每行是 种类图标 | 标题与说明 | 动作 三列,长标题省略而「云端」与动作
+// 都在面板内,进度条按真实比例画。v0.3.4:胶囊是灰色幽灵按钮「后台活动 3」,行首是状态点、没有种类图标与「云端」。
+test("后台活动:胶囊写 N 项进行中,弹层三列行,长标题不挤走「云端」与动作", async () => {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, locale: "zh-CN" })
+  try {
+    await page.goto(`${base}pages.html?scene=shell-rail`, { waitUntil: "networkidle" })
+    await page.waitForFunction(() => (window as unknown as { __harnessReady?: boolean }).__harnessReady === true)
+    const trigger = page.locator(".tb-right .cp-activity__trigger")
+    await trigger.waitFor()
+    expect((await trigger.textContent())?.trim()).toBe("3 项进行中")
+    const pill = await trigger.evaluate((el) => ({ radius: getComputedStyle(el).borderRadius, height: el.getBoundingClientRect().height }))
+    expect(parseFloat(pill.radius), "胶囊不是圆角").toBeGreaterThanOrEqual(pill.height / 2 - 1)
+    await trigger.click()
+    await page.locator("[data-activity-id='dl']").waitFor()
+    const rows = await page.evaluate(() => {
+      const box = (el: Element | null) => {
+        const r = el!.getBoundingClientRect()
+        return { left: r.left, right: r.right, top: r.top, width: r.width }
+      }
+      const panel = document.querySelector(".ui-popover")!
+      return {
+        panel: box(panel),
+        viewport: window.innerWidth,
+        rows: [...panel.querySelectorAll("[data-activity-id]")].map((row) => {
+          const title = row.querySelector(".cp-activity__title .ellipsis") as HTMLElement
+          const bar = row.querySelector("[role='progressbar']")
+          return {
+            id: row.getAttribute("data-activity-id"),
+            lead: box(row.querySelector(".ui-logo")),
+            title: box(title),
+            titleClipped: title.scrollWidth > title.clientWidth,
+            badge: row.querySelector(".ui-badge") ? box(row.querySelector(".ui-badge")) : null,
+            acts: box(row.querySelector(".cp-activity__actions")),
+            body: box(row.querySelector(".cp-activity__body")),
+            bar: bar ? { track: box(bar).width, fill: box(bar.querySelector("i")).width } : null,
+          }
+        }),
+      }
+    })
+    expect(rows.panel.right).toBeLessThanOrEqual(rows.viewport)
+    expect(rows.rows.map((row) => row.id).sort()).toEqual(["cr", "dl", "mq"])
+    for (const row of rows.rows) {
+      expect(row.lead.right, `${row.id}:种类图标不在标题左边`).toBeLessThanOrEqual(row.title.left)
+      expect(row.acts.right, `${row.id}:动作出了面板`).toBeLessThanOrEqual(rows.panel.right)
+      expect(row.acts.left, `${row.id}:动作压在说明上`).toBeGreaterThanOrEqual(row.body.right - 1)
+    }
+    const cloud = rows.rows.find((row) => row.id === "cr")!
+    expect(cloud.titleClipped, "长标题没有省略").toBe(true)
+    expect(cloud.badge, "云端任务没有「云端」").not.toBeNull()
+    expect(cloud.badge!.right, "「云端」被挤出说明列").toBeLessThanOrEqual(cloud.body.right)
+    const download = rows.rows.find((row) => row.id === "dl")!
+    expect(download.bar!.fill / download.bar!.track).toBeCloseTo(86 / 212, 1)
+  } finally {
+    await page.close()
+  }
+}, 60_000)

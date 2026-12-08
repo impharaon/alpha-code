@@ -177,6 +177,40 @@ describe("ActivityPill", () => {
     expect(rule(".cp-activity__actions")).toMatch(/(^|;)\s*flex:\s*none\s*(;|$)/)
   })
 
+  // #topbar-activity:胶囊写「N 项进行中」;每行行首是种类图标,云端任务标题后有「云端」;有总量的进度在说明里写还要多久;
+  // 不在进行中的行在说明最前面写状态。v0.3.4:胶囊是「后台活动 + 个数」,行首是状态点,说明里写「下载产物」一类种类名。
+  test("胶囊写 N 项进行中;行首种类图标、云端标记、还要多久与状态", async () => {
+    const now = 600_000
+    const feed = activityApi({
+      revision: 1,
+      items: [
+        item("dl", "running", { title: "下载文档转换组件", kind: "runtime-download", startedAt: now - 60_000, progress: { done: 86, total: 212, unit: "steps" } }),
+        item("cr", "running", { title: "竞品周报", kind: "cloud-run", startedAt: now - 252_000 }),
+        item("mq", "warning", { title: "同步议题", kind: "mcp-task", startedAt: now - 1000 }),
+      ],
+    })
+    mount(() => ActivityPill({ now: () => now }))
+    feed.release()
+    await flush(10)
+    const trigger = host.querySelector(".cp-activity__trigger")!
+    expect(text(trigger)).toBe("3 项进行中")
+    expect(trigger.classList.contains("ui-activity")).toBe(true)
+    click(trigger)
+    await flush(20)
+    const row = (id: string) => document.body.querySelector(`[data-activity-id="${id}"]`)!
+    const lead = (id: string) => row(id).firstElementChild!
+    expect(lead("dl").classList.contains("ui-logo")).toBe(true)
+    expect(lead("dl").querySelector("[aria-label]")?.getAttribute("aria-label")).toBe("下载组件")
+    expect(lead("cr").querySelector("[aria-label]")?.getAttribute("aria-label")).toBe("云端任务")
+    expect(text(row("cr").querySelector(".cp-activity__title"))).toBe("竞品周报云端")
+    expect(text(row("dl").querySelector(".cp-activity__title"))).toBe("下载文档转换组件")
+    // 86 / 212 用了 1 分钟 ⇒ 剩下 126 约 1.5 分钟。
+    expect(text(row("dl").querySelector(".cp-activity__meta"))).toBe("86 / 212 · 约 1 分钟 · 已用 1 分 0 秒")
+    expect(text(row("cr").querySelector(".cp-activity__meta"))).toBe("已用 4 分 12 秒")
+    expect(text(row("mq").querySelector(".cp-activity__meta"))).toContain("需注意")
+    expect(row("dl").querySelector("[role='progressbar']")?.getAttribute("aria-valuenow")).toBe("41")
+  })
+
   test("有来源对话的条目可以回到那段对话", async () => {
     const feed = activityApi({ revision: 1, items: [item("r", "running", { kind: "cloud-run", origin: { directory: "/p", sessionID: "ses_1" } })] })
     const opened: unknown[] = []

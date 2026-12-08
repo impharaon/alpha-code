@@ -41,3 +41,25 @@ export const KIND_LABEL: Record<ActivityItem["kind"], string> = {
   "runtime-download": "下载组件",
   "mcp-task": "连接器任务",
 }
+
+/**
+ * 还要多久:按到目前为止的速度推算剩下的部分(「约 3 分钟」「不到 1 分钟」)。没有总量、还没进展、或刚开始不到 5 秒
+ * (速度还不稳)时不估,返回 undefined。
+ */
+export function remainingText(item: ActivityItem, now: number) {
+  const progress = item.progress
+  const elapsed = now - item.startedAt
+  if (!progress?.total || progress.done <= 0 || progress.done >= progress.total || elapsed < 5000) return undefined
+  const left = ((progress.total - progress.done) * elapsed) / progress.done
+  if (left < 60_000) return "不到 1 分钟"
+  const minutes = Math.round(left / 60_000)
+  return minutes < 60 ? `约 ${minutes} 分钟` : `约 ${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`
+}
+
+/** 行首的种类图标(#topbar-activity):云端任务一朵云,下载是下载,本机组件是包,连接器任务是插头。 */
+export const KIND_ICON = {
+  "cloud-run": "cloud",
+  "artifact-download": "download",
+  "runtime-download": "package",
+  "mcp-task": "plug",
+} as const satisfies Record<ActivityItem["kind"], string>

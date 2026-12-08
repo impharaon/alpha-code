@@ -24,6 +24,7 @@ import { SHELL_MODULES } from "../src/renderer/shell/app-shell"
 import { TopbarRight } from "../src/renderer/shell/topbar"
 import { RailAccountMenu } from "../src/renderer/shell/rail-menu"
 import { putProblem } from "../src/renderer/codepuppy-ui/problems"
+import { ActivityPill } from "../src/renderer/features/activity"
 import { SessionDock } from "../src/renderer/features/session-dock"
 import { Tooltip } from "../src/renderer/codepuppy-ui/Tooltip"
 import { setAutomationOpen } from "../src/renderer/automations/automation-state"
@@ -125,6 +126,19 @@ Object.defineProperty(window, "api", {
     },
   },
   workspaceDefaultDir: async () => "/Users/me/default-ws",
+  // #topbar-activity 场景:三条在途的后台活动(云端任务名很长、连接器任务、带总量的组件下载)。
+  activity: {
+    snapshot: async () => ({
+      revision: 1,
+      items: [
+        { id: "cr", kind: "cloud-run", title: "竞品周报:汇总五家竞品本周的价格与功能变化并写成一份对比报告", status: "running", cancellable: true, startedAt: Date.now() - 252_000, updatedAt: Date.now(), origin: { directory: "/Users/me/orbit-web", sessionID: "ses_1" } },
+        { id: "mq", kind: "mcp-task", title: "同步 GitHub 议题", status: "running", cancellable: true, startedAt: Date.now() - 30_000, updatedAt: Date.now(), progress: { done: 128, total: 300, unit: "steps" } },
+        { id: "dl", kind: "runtime-download", title: "下载文档转换组件", status: "running", cancellable: true, startedAt: Date.now() - 60_000, updatedAt: Date.now(), progress: { done: 86 * 1024 * 1024, total: 212 * 1024 * 1024, unit: "bytes" } },
+      ],
+    }),
+    onUpdate: () => () => {},
+    cancel: async () => ({ ok: true }),
+  },
   },
 })
 
@@ -383,7 +397,7 @@ function Page(): JSX.Element {
         mode="chat"
         onModeChange={() => {}}
         title={<span>对话</span>}
-        topbarRight={<TopbarRight chat={false} />}
+        topbarRight={<TopbarRight chat={false} activity={() => <ActivityPill onOpenOrigin={() => {}} />} />}
         railFooter={<RailAccountMenu api={railApi} colorScheme={() => "light"} setColorScheme={() => {}} onOpenSettings={() => {}} />}
         pages={{ chat: () => <div />, extensions: () => <div />, automations: () => <div />, settings: () => <div /> }}
       />

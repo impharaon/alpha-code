@@ -9,8 +9,10 @@ export type DataColumn<R extends Row> = {
   label: string
   align?: "left" | "right" | "center"
   sortable?: boolean
-  /** 自定义单元格;不给则显示原值。排序与导出始终用原值。 */
+  /** 自定义单元格;不给则显示原值。排序始终用原值。 */
   render?: (row: R) => JSX.Element
+  /** 导出 CSV 时这一列写什么;不给写原值(原值是给机器排序的数,导出要给人看时用它)。 */
+  csv?: (row: R) => Cell
   dim?: boolean
 }
 

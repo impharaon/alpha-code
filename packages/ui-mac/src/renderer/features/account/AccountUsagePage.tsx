@@ -111,7 +111,8 @@ export function AccountUsagePage(props: { now?: () => number }) {
   )
 
   const columns: DataColumn<LedgerRow>[] = [
-    { key: "at", label: "时间", sortable: true, dim: true, render: (row) => <span class="cp-num">{ledgerTime(row.createdAt)}</span> },
+    // 按记账时刻本身排序(同一分钟里的两笔也分得出先后);导出写到秒的完整时间;表里只显示月日时分。
+    { key: "createdAt", label: "时间", sortable: true, dim: true, render: (row) => <span class="cp-num">{ledgerTime(row.createdAt)}</span>, csv: (row) => row.at },
     { key: "content", label: "内容" },
     { key: "kind", label: "类型", dim: true },
     { key: "amount", label: "金额", align: "right", sortable: true, render: (row) => <span class={row.positive ? "cp-num cp-account__in" : "cp-num"}>{row.amountText}</span> },

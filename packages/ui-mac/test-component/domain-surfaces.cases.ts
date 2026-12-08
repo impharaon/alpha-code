@@ -447,12 +447,13 @@ describe("AccountUsagePage", () => {
     expect(text(host).toLowerCase()).not.toContain("token")
   })
 
-  test("#2000 账单:时间、内容、类型、金额;按金额排序按数排、导出写原值(不是格式化的字)", async () => {
+  test("#2000 账单:时间、内容、类型、金额;按金额排序按数排、按时间排序按记账时刻(同一分钟也分先后)、导出写原值与到秒的时间", async () => {
     const at = Date.UTC(2026, 11, 4, 2, 21)
-    const fact = (seq: number, kind: string, amount: number, source?: string) => ({ seq, opId: `o${seq}`, kind, domain: "wallet", amount, createdAt: at + seq * 60_000, ...(source ? { source } : {}) })
+    // 三笔落在同一分钟里,服务端给的顺序不是时间顺序。
+    const fact = (seq: number, second: number, kind: string, amount: number, source?: string) => ({ seq, opId: `o${seq}`, kind, domain: "wallet", amount, createdAt: at + second * 1000, ...(source ? { source } : {}) })
     accountApi(accountA, {
       summary: () => activeSummary(128450),
-      ledger: async () => ({ transactions: [fact(3, "usage_settled", -284, "chat"), fact(2, "payment_credited", 50_000), fact(1, "usage_settled", -1200, "web")] }),
+      ledger: async () => ({ transactions: [fact(3, 30, "usage_settled", -284, "chat"), fact(2, 50, "payment_credited", 50_000), fact(1, 10, "usage_settled", -1200, "web")] }),
     })
     const blobs: Blob[] = []
     const original = { create: URL.createObjectURL, revoke: URL.revokeObjectURL, click: HTMLAnchorElement.prototype.click }
@@ -473,6 +474,9 @@ describe("AccountUsagePage", () => {
       click(table.querySelector("thead th:nth-child(4) button"))
       await flush()
       expect(contents().map((row) => row[2])).toEqual(["−¥12.00", "−¥2.84", "+¥500.00"])
+      click(table.querySelector("thead th:nth-child(1) button"))
+      await flush()
+      expect(contents().map((row) => row[0])).toEqual(["联网搜索与读网页", "对话", "充值"])
       click(byText(host, "button", "导出"))
       await flush()
       expect(blobs.length).toBe(1)
@@ -483,7 +487,8 @@ describe("AccountUsagePage", () => {
         ["充值", "—", "500"],
         ["联网搜索与读网页", "用量结算", "-12"],
       ])
-      expect(csv[1]!.split(",")[0]).toMatch(/^2026-12-0\d \d\d:\d\d$/)
+      // 导出写到秒:同一分钟的三笔各是各的时间。
+      expect(csv.slice(1).map((line) => line.split(",")[0]!.match(/^2026-12-0\d \d\d:\d\d:(\d\d)$/)?.[1])).toEqual(["30", "50", "10"])
     } finally {
       URL.createObjectURL = original.create
       URL.revokeObjectURL = original.revoke

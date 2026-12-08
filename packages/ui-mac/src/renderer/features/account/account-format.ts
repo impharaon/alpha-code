@@ -75,7 +75,7 @@ export function accountInitial(auth: AuthState | undefined) {
   return email ? email.slice(0, 1).toUpperCase() : "我"
 }
 
-/** 账单一行:时间按「年-月-日 时:分」排序与导出,表里只显示月日;金额按数排序与导出(余额是元、会员额度是点数)。 */
+/** 账单一行:时间按记账时刻排序、按「年-月-日 时:分:秒」导出,表里只显示月日时分;金额按数排序与导出(余额是元、会员额度是点数)。 */
 export function ledgerRow(entry: AccountTransaction) {
   const pad = (value: number) => String(value).padStart(2, "0")
   const at = new Date(entry.createdAt)
@@ -83,7 +83,7 @@ export function ledgerRow(entry: AccountTransaction) {
   return {
     seq: entry.seq,
     createdAt: entry.createdAt,
-    at: `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())} ${pad(at.getHours())}:${pad(at.getMinutes())}`,
+    at: `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())} ${pad(at.getHours())}:${pad(at.getMinutes())}:${pad(at.getSeconds())}`,
     content: entry.source ? SPEND_SOURCE_LABEL[entry.source] : kind,
     kind: entry.source ? kind : "—",
     amount: entry.domain === "wallet" ? entry.amount / 100 : entry.amount,

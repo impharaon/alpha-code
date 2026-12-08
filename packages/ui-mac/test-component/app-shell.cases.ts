@@ -1492,6 +1492,20 @@ describe("窄栏更新状态条(REQ-147)", () => {
     expect(pill(), "后台检查的「已是最新」不该显示").toBeNull()
   })
 
+  // 复审 6:重启恢复的「已就绪」点「重启安装」,main 先重验一次(检查 → 失败或下载)。那次检查是用户点出来的:
+  // 「正在检查」与离线失败都要显示,不能当成后台检查藏起来、让按钮点了像没反应。
+  test("UX-10 重启恢复的更新点「重启安装」:安装前那次重验的「正在检查」与失败照样显示", async () => {
+    const shell = await mountShell({ status: "ready", version: VERSION_SENTINEL })
+    const install = [...pill()!.querySelectorAll("button")].find((button) => !button.getAttribute("aria-label"))
+    click(install)
+    await flush(5)
+    expect(shell.calls.install).toBe(1)
+    await shell.push({ status: "checking" })
+    expect(text(pill()), "安装前的重验应显示「正在检查」").toBe("正在检查更新…")
+    await shell.push({ status: "error", message: "网络断开" })
+    expect(text(pill()), "重验失败应说出来").toContain("网络断开")
+  })
+
   test("UX-10 检查早已在跑时点「检查更新」:那次的结果照样显示;再往后的后台检查不显示", async () => {
     const shell = await mountShell({ status: "checking" })
     expect(pill()).toBeNull()

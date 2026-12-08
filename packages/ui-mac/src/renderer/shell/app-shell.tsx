@@ -112,6 +112,13 @@ export function AppShell(props: AppShellProps) {
     setSolicited(true)
     rail().checkUpdates()
   }
+  // 重启恢复的「已就绪」安装前要先重验一次(main 的 install 先走检查 / 下载):那次检查是用户点「重启安装」要的,
+  // 它的「正在检查」与失败都要显示,不能被当成后台检查藏起来。
+  const installUpdate = () => {
+    checkRequested = true
+    setSolicited(true)
+    rail().installUpdate()
+  }
   const updaterStatus = (status: UpdaterState["status"]) => {
     if (status === "checking") {
       setSolicited(checkRequested)
@@ -274,7 +281,7 @@ export function AppShell(props: AppShellProps) {
         }
         topbarRight={
           <>
-            <UpdaterPill api={rail()} solicited={solicited} setSolicited={setSolicited} onStatus={updaterStatus} />
+            <UpdaterPill api={rail()} solicited={solicited} setSolicited={setSolicited} onStatus={updaterStatus} onInstall={installUpdate} />
             <TopbarRight chat={shellMode() === "chat"} activity={activity} sessionMenu={props.sessionMenu} />
           </>
         }

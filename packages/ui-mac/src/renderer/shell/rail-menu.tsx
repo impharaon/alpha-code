@@ -158,6 +158,8 @@ export function UpdaterPill(props: {
   setSolicited: (value: boolean) => void
   /** 每一次状态到达(含订阅回放),外壳据此判断这是不是用户要的那次检查。 */
   onStatus?: (status: UpdaterState["status"]) => void
+  /** 点「重启安装」:外壳把它记成用户要的那次 —— 重启恢复的更新安装前会先重验一次(检查 / 下载 / 失败都照实显示)。 */
+  onInstall: () => void
 }) {
   const [state, setState] = createSignal<UpdaterState>({ status: "disabled" })
   onMount(() => {
@@ -182,10 +184,7 @@ export function UpdaterPill(props: {
             <Button
               size="xs"
               variant="primary"
-              onClick={() => {
-                props.setSolicited(true)
-                props.api.installUpdate()
-              }}
+              onClick={() => props.onInstall()}
             >
               {t("codepuppy.updater.installNow")}
             </Button>

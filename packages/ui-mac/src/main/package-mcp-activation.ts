@@ -107,8 +107,7 @@ export function createManagedMcpConvergence(deps: ManagedMcpConvergenceDeps) {
   const running = new Map<string, (rerun: Promise<PackageMcpActivationV1[]>) => void>()
   const scopes = new Map<string, ConvergenceScope>()
   const runningScopes = new Map<string, ConvergenceScope>()
-  const restarts = new Set<string>() // #2000: names whose queued round carries the user's 重连 (restart every connector it reaches)
-  const runningRestarts = new Set<string>() // ... and whose running round does
+  const restarts = new Set<string>() // #2000: names whose next round carries the user's 重连 (restart every connector it reaches)
   const request = (name: string, only: string | undefined, restart: boolean): Promise<PackageMcpActivationV1[]> => {
     const asked: ConvergenceScope = only ? new Set([only]) : "all"
     const waiting = queued.get(name)
@@ -128,20 +127,21 @@ export function createManagedMcpConvergence(deps: ManagedMcpConvergenceDeps) {
       const restarting = restarts.delete(name)
       running.set(name, supersede)
       runningScopes.set(name, scope)
-      if (restarting) runningRestarts.add(name)
-      else runningRestarts.delete(name)
-      return converge(name, deps, superseded.promise.then(() => undefined), scope, restarting)
+      // A superseded round applied nothing: its 重连 passes to the round that took its place, which runs it once if still enabled.
+      return converge(name, deps, superseded.promise.then(() => undefined), scope, restarting).then((results) => {
+        if (!results && restarting) restarts.add(name)
+        return results
+      })
     }).finally(() => {
       if (running.get(name) !== supersede) return
       running.delete(name)
       runningScopes.delete(name)
-      runningRestarts.delete(name)
     })
     const run = round.then((results) => results ?? superseded.promise.then((next) => next.rerun))
     queued.set(name, run)
-    // Only a round that reaches every directory the running one would (and carries 重连 if it does) may take its place; others run after it.
+    // Only a round that reaches every directory the running one would may take its place; a narrower one runs after it.
     const current = runningScopes.get(name)
-    if (current && coversScope(asked, current) && (restart || !runningRestarts.has(name))) running.get(name)?.(run)
+    if (current && coversScope(asked, current)) running.get(name)?.(run)
     const tail = round.catch(() => undefined)
     tails.set(name, tail)
     void tail.then(() => {

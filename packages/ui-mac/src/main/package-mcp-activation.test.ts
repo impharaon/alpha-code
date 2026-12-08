@@ -204,45 +204,98 @@ test("#2000 F3: a folder that becomes ready is converged alone, and only a stopp
   }
 })
 
-// #2000 integration gate: red on 5cdd1f50e8 — 重连 ran the passive convergence, which leaves a connected (or connecting, or waiting)
-// connector alone, so the user's explicit reconnect restarted nothing. A 重连 round restarts every enabled connector it reaches; a
-// passive round still does not, and a passive request arriving meanwhile does not take the 重连 round's place.
-test("#2000 重连 restarts a connected connector; passive convergence does not, nor does it take over a running 重连", async () => {
+/**
+ * #2000: one connector `name`, enabled and connected in a fake engine that keeps each server's status (a disabled definition or a
+ * disconnect turns it off, a connect turns it on). Every round's credential receipt is `receipt`; `entered` resolves when a round
+ * reaches it — the only place a round still waiting can be superseded.
+ */
+async function restartRig(name: string) {
   const base = realpathSync(mkdtempSync(join(tmpdir(), "converge-restart-")))
   scratch.push(base)
   const fixture = packageStoreFixture(base)
-  await seedInstalledPackage({ id: "user:eps", kind: "mcp", name: "eps", desiredState: "enabled", leaf: { type: "remote", url: "https://eps.example/mcp", oauth: false } }, base)
+  await seedInstalledPackage({ id: `user:${name}`, kind: "mcp", name, desiredState: "enabled", leaf: { type: "remote", url: `https://${name}.example/mcp`, oauth: false } }, base)
   const requests: string[] = []
-  const gate = { open: Promise.resolve() as Promise<void> }
+  const definitions: Array<{ config: { disabled?: boolean } }> = []
+  let status = "connected"
   const engine = Bun.serve({ port: 0, hostname: "127.0.0.1", async fetch(request) {
-    const url = new URL(request.url)
-    if (url.pathname === "/api/debug/location") return Response.json([])
-    requests.push(`${request.method} ${url.pathname}`)
-    if (request.method === "PUT") await gate.open
-    if (url.pathname === "/api/mcp") return Response.json({ location: { directory: base }, data: [{ name: "eps", status: { status: "connected" } }] })
+    const path = new URL(request.url).pathname
+    if (path === "/api/debug/location") return Response.json([])
+    requests.push(`${request.method} ${path}`)
+    if (request.method === "PUT") {
+      const definition = (await request.json()) as { config: { disabled?: boolean } }
+      definitions.push(definition)
+      if (definition.config.disabled) status = "disabled"
+    }
+    if (path.endsWith("/connect")) status = "connected"
+    if (path.endsWith("/disconnect")) status = "disabled"
+    if (path === "/api/mcp") return Response.json({ location: { directory: base }, data: [{ name, status: { status } }] })
     return new Response(null, { status: 204 })
   } })
+  const receipt = Promise.withResolvers<void>()
+  const entered = Promise.withResolvers<void>()
+  const converge = createManagedMcpConvergence({ root: () => fixture.paths.engine, directory: () => base, userDataPath: () => base, awaitServer: async () => ({ url: engine.url.href, username: null, password: null }),
+    credentialsPublished: () => { entered.resolve(); return receipt.promise } })
+  return {
+    converge, requests, definitions, receipt,
+    entered: () => entered.promise,
+    status: () => status,
+    connects: () => requests.filter((request) => request === `POST /api/experimental/mcp/${name}/connect`).length,
+    toggle: (desiredState: "enabled" | "disabled") => setPackageState(fixture.store, base, `user:${name}`, "global", desiredState === "enabled"),
+    stop: async () => { receipt.resolve(); await engine.stop(true); await fixture.close() },
+  }
+}
+
+// #2000 integration gate: red on 5cdd1f50e8 — 重连 ran the passive convergence, which leaves a connected (or connecting, or waiting)
+// connector alone, so the user's explicit reconnect restarted nothing.
+test("#2000 重连 restarts a connected connector; passive convergence does not", async () => {
+  const rig = await restartRig("eps")
+  rig.receipt.resolve()
   try {
-    const converge = createManagedMcpConvergence({ root: () => fixture.paths.engine, directory: () => base, userDataPath: () => base, awaitServer: async () => ({ url: engine.url.href, username: null, password: null }), credentialsPublished: async () => {} })
-    const connects = () => requests.filter((request) => request === "POST /api/experimental/mcp/eps/connect").length
-
-    await converge(["eps"])
-    expect(connects()).toBe(0)
-    await converge(["eps"], undefined, { restart: true })
-    expect(connects()).toBe(1)
-
-    // A passive request while the 重连 round is applying runs after it; the restart still happens.
-    const held = Promise.withResolvers<void>()
-    gate.open = held.promise
-    const restarting = converge(["eps"], undefined, { restart: true })
-    for (let turn = 0; turn < 50 && !requests.includes("PUT /api/experimental/mcp/eps"); turn++) await Bun.sleep(5)
-    requests.length = 0
-    const passive = converge(["eps"])
-    held.resolve()
-    await Promise.all([restarting, passive])
-    expect(connects()).toBe(1)
+    await rig.converge(["eps"])
+    expect(rig.connects()).toBe(0)
+    await rig.converge(["eps"], undefined, { restart: true })
+    expect(rig.connects()).toBe(1)
   } finally {
-    await engine.stop(true)
-    await fixture.close()
+    await rig.stop()
+  }
+})
+
+// Codex R3 #3: a passive request that arrives while a 重连 round still waits for its credential receipt takes its place (it covers
+// the same directories); the 重连 is not lost with it, and it runs once. Red when the superseded round's 重连 is dropped.
+test("#2000 a passive round that takes the place of a 重连 still waiting for its credential receipt restarts the connector exactly once", async () => {
+  const rig = await restartRig("zeta")
+  try {
+    const restarting = rig.converge(["zeta"], undefined, { restart: true })
+    await rig.entered()
+    expect(rig.requests).toEqual([])
+    const passive = rig.converge(["zeta"])
+    rig.receipt.resolve()
+    await Promise.all([restarting, passive])
+    expect(rig.connects()).toBe(1)
+    expect(rig.status()).toBe("connected")
+  } finally {
+    await rig.stop()
+  }
+})
+
+// Codex R3 #2: red on d48195b010 — a 重连 round waiting for its credential receipt could be taken over only by another 重连, so a
+// 停用 queued behind a receipt that never came and never finished ("a disable never waits", createManagedMcpConvergence).
+test("#2000 a 停用 while a 重连 round waits for its credential receipt finishes without waiting; the connector ends off and is never restarted", async () => {
+  const rig = await restartRig("theta")
+  try {
+    const restarting = rig.converge(["theta"], undefined, { restart: true })
+    await rig.entered()
+    await rig.toggle("disabled")
+    const disabling = rig.converge(["theta"])
+    expect(await Promise.race([disabling.then(() => "finished"), Bun.sleep(1000).then(() => "still waiting")])).toBe("finished")
+    expect(await disabling).toMatchObject([{ name: "theta", status: "disabled" }])
+    expect(await restarting).toEqual(await disabling)
+    rig.receipt.resolve()
+    await Bun.sleep(50)
+    expect(rig.connects()).toBe(0)
+    expect(rig.status()).toBe("disabled")
+    expect(rig.definitions.map((definition) => definition.config.disabled)).toEqual([true])
+  } finally {
+    await rig.stop()
   }
 })

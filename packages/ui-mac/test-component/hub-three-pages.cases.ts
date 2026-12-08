@@ -2495,3 +2495,31 @@ test("#2000 detail: a failed 重连 says it could not connect, 复制诊断码 c
   expect(document.body.textContent).toContain("每次使用前问你")
   expect([...document.querySelectorAll("[data-action]")].map((node) => node.textContent)).not.toContain("ask")
 })
+
+// #2000(Gemini UX-01):在技能 / 助手页搜索,本页已装的条目和「系统」里的出厂技能(按中文名)仍能搜到;跨页结果照旧接在下面。
+test("#2000 search keeps this page's installed items and built-in skills findable, by their shown names", async () => {
+  reset()
+  receipts = [receipt("skill:conventional-commits", "conventional-commits", "skill")]
+  inventoryRows = [inventoryRow("skill:conventional-commits", "conventional-commits", "skill", "enabled")]
+  factorySkillIds = ["skill-creator", "codepuppy-diagnostics"]
+  const previous = window.api.ext.sourcesSearch
+  Object.assign(window.api.ext, { sourcesSearch: async (query: string) => ({ searchId: "page-search", query, sources: [], candidates: [] }) })
+  try {
+    mount("skills")
+    await waitFor(() => expect(q("[data-installed-row='skill:conventional-commits']")).toBeInstanceOf(HTMLElement))
+    const input = q<HTMLInputElement>('input[type="search"]')!
+    const search = (query: string) => { input.value = query; input.dispatchEvent(new Event("input", { bubbles: true })) }
+    search("conventional")
+    await waitFor(() => expect(q("[data-page-search-results='skills'] [data-installed-row='skill:conventional-commits']")).toBeInstanceOf(HTMLElement))
+    search("故障")
+    await waitFor(() => expect(q("[data-page-search-results='skills'] [data-factory-skill='codepuppy-diagnostics'] b")?.textContent).toBe("故障诊断"))
+    expect(q("[data-installed-row='skill:conventional-commits']")).toBeNull()
+    await Bun.sleep(300) // the source query is debounced by 250 ms; a page match is a match, not 「没有匹配」.
+    expect(document.body.textContent).not.toContain(zh["codepuppy.ext.sourceNoMatches"])
+    // 助手页:自建助手在本页的结果里,只列一次。
+    click(q("[data-tab='agents']"))
+    search("docs")
+    await waitFor(() => expect(qa("[data-own-agent='docs-writer']")).toHaveLength(1))
+    expect(q("[data-page-search-results='agents'] [data-own-agent='docs-writer']")).toBeInstanceOf(HTMLElement)
+  } finally { Object.assign(window.api.ext, { sourcesSearch: previous }) }
+})

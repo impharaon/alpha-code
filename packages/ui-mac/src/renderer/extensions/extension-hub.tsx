@@ -2428,7 +2428,18 @@ export function ExtensionHub(props: {
       (a) => !ext.store.receipts.some((r) => r.type === "agent" && r.name === a.name) && (!q || matchesAgent(a)),
     )
   })
-  const factorySkillNames = createMemo(() => ext.factorySkills().filter((name) => matchesAgent({ name })))
+  // 出厂技能按显示名也能搜到(UX-13/UX-01:中文名是用户看到的那个)。
+  const factorySkillNames = createMemo(() => ext.factorySkills().filter((name) => matchesAgent({ name: `${name} ${factoryDisplayName(name)}` })))
+  // #2000(Gemini UX-01):搜索时本页已装的、本机文件条目与「系统」里的出厂技能仍在本页先列出来;
+  // 别的页的本机 / 自建包与自建助手、各来源的搜索结果照旧接在下面(一个搜索框跨页找,不重复列同一行)。
+  const searchMatchesNative = (row: NativeSourceRowV1) => matchesAgent({ name: nativeName(row), description: nativeDescription(row) })
+  const pageSearchNative = () => [...nativeGlobal(), ...nativeProject()].filter(searchMatchesNative)
+  const pageSearchFactory = () => (section() === "skills" ? factorySkillNames() : [])
+  const pageSearchAgents = () => (section() === "agents" ? ownAgentsUnreceipted() : [])
+  const pageSearchCount = () =>
+    orderedPackages().length + installedPage().global.length + installedPage().project.length + pageSearchNative().length + pageSearchFactory().length + pageSearchAgents().length
+  const crossSearchPackages = () => localSearchPackages().filter((pack) => !orderedPackages().some((shown) => shown.packageId === pack.packageId))
+  const crossSearchAgents = () => (section() === "agents" ? [] : ownAgentsUnreceipted())
   // 「添加 ▾」(批准稿 `#hub-add`,取代「导入」页签):每一项打开的都是原来那个导入窗口,窗口本身不改。
   const addItems = (): MoreMenuItem[] => [
     { key: "folder", label: t("codepuppy.ext.importFolder"), disabled: importBusy(), onSelect: () => void runImportFolder() },
@@ -2847,15 +2858,25 @@ export function ExtensionHub(props: {
                   </Show>
                 </Show>
                 </>}>
-                  <Show when={localSearchPackages().length || ownAgentsUnreceipted().length}>
+                  <Show when={pageSearchCount() > 0}>
+                    <div class="codepuppy-ext-grid" data-page-search-results={section()}>
+                      <For each={orderedPackages()}>{(pack) => <InstalledPackageRow pack={pack} />}</For>
+                      <For each={installedPage().global}>{(row) => <InstalledRow row={row} />}</For>
+                      <For each={installedPage().project}>{(row) => <InstalledRow row={row} />}</For>
+                      <For each={pageSearchNative()}>{(row) => <NativeRow row={row} />}</For>
+                      <For each={pageSearchAgents()}>{(agent) => <AgentRow a={agent} />}</For>
+                      <For each={pageSearchFactory()}>{(name) => <FactorySkillRow name={name} />}</For>
+                    </div>
+                  </Show>
+                  <Show when={crossSearchPackages().length || crossSearchAgents().length}>
                     <div class="codepuppy-ext-grid" data-local-search-results="">
-                      <For each={localSearchPackages()}>{pack => <InstalledPackageRow pack={pack} />}</For>
-                      <For each={ownAgentsUnreceipted()}>{agent => <AgentRow a={agent} />}</For>
+                      <For each={crossSearchPackages()}>{pack => <InstalledPackageRow pack={pack} />}</For>
+                      <For each={crossSearchAgents()}>{agent => <AgentRow a={agent} />}</For>
                     </div>
                   </Show>
                   <PluginSourceResults query={query().trim()}
                     localPackageIds={localSearchPackages().map(pack => pack.packageId)}
-                    localMatchCount={localSearchPackages().length + ownAgentsUnreceipted().length} search={(value, progress) => {
+                    localMatchCount={pageSearchCount() + crossSearchPackages().length + crossSearchAgents().length} search={(value, progress) => {
                     const requestId = crypto.randomUUID()
                     const off = extIpc.onSourcesSearchProgress((id, result) => { if (id === requestId) progress?.(result) })
                     return extIpc.sourcesSearch(value, requestId).finally(off)

@@ -11,11 +11,15 @@ export const ONE_LOCAL_CONNECTOR_NEEDED = "loopbackPorts and setup go on a packa
  * exactly this target and never plans again.
  */
 export type InstallPlanTargetV1 = { kind: "catalog"; catalogId: string; packageDigest?: string } | { kind: "package"; packageDigest: string }
+/** #2000: one install-card line — a local connector the install grants loopback ports on this Mac, named by its app or itself. */
+export type InstallConnectsV1 = { name: string; ports: number[] }
 /**
  * `packageDigest`(#2000 审计 R2 #1):助手发起的目录安装只装审批卡上那份包;别的入口不带。
  * `plan`(#2000):审批卡上那份安装计划;没有 ⇒ 安装时由 main 现做一次计划再提交。
+ * `shown`(#2000):助手发起、批准时还没有计划的安装(命令来源、#1994 R-4 没有主题的卡、当时读不到的来源),批准的那张卡上列出的端口;
+ * 安装时做的计划只要放行任何一个卡上没有的(连接器,端口)就不装,交回 source-changed 再问一次。定制中心自己的安装不带。
  */
-export type InstallSourceRefV1 = { kind: "catalog"; catalogId: string; packageDigest?: string } | { kind: "candidate"; candidateId: string; connector?: ConnectorDeclarationV1; plan?: InstallPlanTargetV1 } | { kind: "folder" } | { kind: "created"; draft: CreatedPluginDraftV1; connector?: ConnectorDeclarationV1; plan?: InstallPlanTargetV1 }
+export type InstallSourceRefV1 = { kind: "catalog"; catalogId: string; packageDigest?: string; shown?: InstallConnectsV1[] } | { kind: "candidate"; candidateId: string; connector?: ConnectorDeclarationV1; plan?: InstallPlanTargetV1; shown?: InstallConnectsV1[] } | { kind: "folder" } | { kind: "created"; draft: CreatedPluginDraftV1; connector?: ConnectorDeclarationV1; plan?: InstallPlanTargetV1; shown?: InstallConnectsV1[] }
 export type InstallRequestV1 = { requestId: string; source: InstallSourceRefV1; effect: EffectScopeV1; via: "hub" | "chat" }
 export type NotRunningReasonV1 = "kind-not-supported-yet" | "needs-plugin-files" | "unresolved-app-id" | "native-js-plugin" | "invalid-definition" | "missing-entry" | "unavailable-trigger" | "unsupported-host-capability" | "unsupported-setting"
 export type PackageNotRunningV1 = { kind: string; sourceName: string; reason: NotRunningReasonV1 }

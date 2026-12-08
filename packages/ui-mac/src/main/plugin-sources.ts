@@ -8,7 +8,7 @@ import type { Capture, CommandPluginSource, ConnectorSetup, Json, LinkedNode, Ma
 import { canonicalJson, pluginRelativePath } from "@codepuppy/kernel"
 import { catalogPackageDigest } from "./catalog-package-digest"
 import type { CommandSourceBinding } from "../shared/installed-plugin-package"
-import { ONE_LOCAL_CONNECTOR_NEEDED, sourceCommandFailure, type ConnectorDeclarationV1, type CreatedPluginDraftV1, type InstallSourceRefV1 } from "../shared/plugin-install"
+import { ONE_LOCAL_CONNECTOR_NEEDED, sourceCommandFailure, type ConnectorDeclarationV1, type CreatedPluginDraftV1, type InstallConnectsV1, type InstallSourceRefV1 } from "../shared/plugin-install"
 import type { PackageScope } from "./packages-store/packages"
 
 import type { PackageGraphAnnotationsV1 } from "../shared/plugin-install"
@@ -122,12 +122,22 @@ export type InstallSubjectV1 = {
   /** #2000:这个候选或自制插件会按定制中心里同一个条目安装,端口只按该条目自己声明的给。 */
   listed?: true
 }
-/** #2000: one local connector an install grants loopback ports on this Mac, named by the app its setup names or by itself. */
-export type InstallConnectsV1 = { name: string; ports: number[] }
+export type { InstallConnectsV1 }
 /** #2000: what an install call names — a main-issued, catalog or coordinate ID, or the user's own plugin draft. */
 export type InstallRefV1 = string | { kind: "created"; draft: CreatedPluginDraftV1 }
-/** #2000: what the call states besides its ref: a declaration for the package's one local connector, and where it installs. */
+/**
+ * #2000: what an assistant's install call (hub_install / hub_create) states besides its ref: a declaration for the package's one
+ * local connector, and where it installs. The hub's own installs pass none.
+ */
 export type InstallCallV1 = { connector?: ConnectorDeclarationV1; scope?: PackageScope }
+/** #2000: a source that commits a plan made before approval — a catalog package at its digest, or a planned candidate / own plugin. */
+export function installPlanned(source: ResolvedInstallSourceV1): boolean {
+  return source.kind === "catalog" ? source.packageDigest !== undefined : source.plan !== undefined && (source.plan.kind === "package" || source.plan.packageDigest !== undefined)
+}
+/** #2000: every (connector, port) an install would grant is on a line of the approved card. */
+export function shownCovers(shown: readonly InstallConnectsV1[], granted: readonly InstallConnectsV1[]): boolean {
+  return granted.every((line) => line.ports.every((port) => shown.some((seen) => seen.name === line.name && seen.ports.includes(port))))
+}
 /** #2000: an install source main can commit — a catalog ID, or a candidate / own plugin, planned or not. */
 export type ResolvedInstallSourceV1 = Exclude<InstallSourceRefV1, { kind: "folder" }>
 /**
@@ -568,9 +578,10 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
    * connector it grants ports (`packageConnects`), and its content digest. A candidate or the user's own plugin is converted and
    * planned (`planConvertedInstall`): the listing it installs as, or its own connectors with the per-field declaration. The
    * referenceDigest covers the subject and the whole plan, so the approval binds what the commit installs. A source that cannot be
-   * converted yet still names itself on the card; its digest says so, and a plan made later differs (B2's `source-changed`).
+   * planned yet (a command source before its locator ran, a source or listing unreadable now) still names itself on the card with the
+   * ports the call itself states; its digest says so, and the plan made when it installs may grant nothing beyond those lines.
    */
-  const installPlan = async (ref: InstallRefV1, call: InstallCallV1 = {}): Promise<{ ok: true; subject: InstallSubjectV1; referenceDigest: string; source: ResolvedInstallSourceV1 } | { ok: false; code: "unknown_entry" | "unavailable" }> => {
+  const installPlan = async (ref: InstallRefV1, call: InstallCallV1 = {}): Promise<{ ok: true; subject: InstallSubjectV1; referenceDigest: string; source: ResolvedInstallSourceV1; refused?: string } | { ok: false; code: "unknown_entry" | "unavailable" }> => {
     const scope = call.scope ?? "global"
     const connector = call.connector ? { connector: call.connector } : {}
     const planned = (subject: InstallSubjectV1, source: ResolvedInstallSourceV1, unplanned?: string) => {
@@ -609,19 +620,24 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
       facts = { name: candidate.displayName, source: candidate.source, kind: candidate.kind }
       raw = { kind: "candidate", candidateId: candidate.id, ...connector }
     }
-    // BR-27: a command source runs its locator only once the user has chosen it, never to draw the card that asks; it is planned
-    // when it installs.
-    if (raw.kind === "candidate" && isCommandCandidate(raw.candidateId)) return planned(facts, raw, "command")
+    // Not planned yet: the card still names what the call itself states, so the plan made at install may grant exactly that.
+    const stated = call.connector?.loopbackPorts?.length ? [{ name: call.connector.setup?.app?.name ?? facts.name, ports: [...call.connector.loopbackPorts] }] : []
+    const unplanned = (why: string) => planned({ ...facts, ...(stated.length ? { connects: stated } : {}) }, raw, why)
+    // BR-27: a command source runs its locator only once the user has chosen it, never to draw the card that asks. Once it ran
+    // (an approved install captured it), the card that asks again is planned from that one capture.
+    if (raw.kind === "candidate" && isCommandCandidate(raw.candidateId) && !captures.has(raw.candidateId)) return unplanned("command")
     try {
       const converted = raw.kind === "candidate" ? await convertCandidate(raw.candidateId) : await (await import("./created-plugin")).convertCreatedPlugin(raw.draft)
-      if (!converted.ok) return planned(facts, raw, converted.code)
+      if (!converted.ok) return unplanned(converted.code)
       const plan = await planConvertedInstall({ catalogComparisons, installed: deps.installedDeclaration }, converted, call.connector, scope)
-      if (plan.kind === "refused") return planned(facts, raw, "refused")
+      if (plan.kind === "refused") return { ...planned(facts, raw, "refused"), refused: plan.detail }
       const { connector: _stated, ...target } = raw
       if (plan.kind === "catalog") {
         const { row, pkg, packageDigest } = await listingOf(plan.catalogId)
-        const connects = pkg && row ? packageConnects(pkg, row.displayName) : []
-        return planned({ ...facts, listed: true, ...(connects.length ? { connects } : {}) }, { ...target, plan: { kind: "catalog", catalogId: plan.catalogId, ...(packageDigest ? { packageDigest } : {}) } })
+        // A listing whose package cannot be read now has no ports to show; it is planned again when it installs.
+        if (!pkg || !row || !packageDigest) return unplanned("listing")
+        const connects = packageConnects(pkg, row.displayName)
+        return planned({ ...facts, listed: true, ...(connects.length ? { connects } : {}) }, { ...target, plan: { kind: "catalog", catalogId: plan.catalogId, packageDigest } })
       }
       const connects = packageConnects(plan.converted.package, facts.name)
       return planned({ ...facts, ...(connects.length ? { connects } : {}) }, { ...target, ...(plan.connector ? { connector: plan.connector } : {}), plan: { kind: "package", packageDigest: plan.packageDigest } })
@@ -721,19 +737,28 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
      * 目录包换了版本)⇒ `changed`,什么也不装;对得上的目录包带上卡上那份包的内容摘要,安装事务只认那一份。
      * #2000:核的是整份安装计划(`installPlan`,同一次调用的声明与作用域);对得上 ⇒ 交回的就是那份计划,安装照它提交、不再重算。
      * 没有卡(定制中心自己的安装)⇒ 只认出 ID;候选与自制插件带上这次调用的声明,由安装时做计划。
+     * #2000:助手的安装在批准时还没有计划(命令来源、当时读不到)⇒ 带上卡上列出的端口(`shown`);主题没画出来的助手安装
+     * (#1994 R-4,有 `call` 而没有 `shown`)卡上一个端口也没有。安装时做的计划不得放行这之外的端口。
      */
     async resolveInstallSource(ref: InstallRefV1, shown?: string, call?: InstallCallV1): Promise<ResolvedInstallSourceV1 | { kind: "changed" } | undefined> {
       if (shown !== undefined) {
         const bound = await installPlan(ref, call)
-        return bound.ok && bound.referenceDigest === shown ? bound.source : { kind: "changed" }
+        if (!bound.ok || bound.referenceDigest !== shown) return { kind: "changed" }
+        return installPlanned(bound.source) ? bound.source : { ...bound.source, shown: bound.subject.connects ?? [] }
       }
       const connector = call?.connector ? { connector: call.connector } : {}
-      if (typeof ref !== "string") return { kind: "created", draft: ref.draft, ...connector }
-      if ([...candidates.values()].some((entry) => entry.candidate.id === ref)) return { kind: "candidate", candidateId: ref, ...connector }
-      if (catalogRows.has(ref) || (await deps.catalog()).some((row) => row.id === ref)) return { kind: "catalog", catalogId: ref }
-      const resolved = await resolveCoordinate(ref).catch(() => undefined)
-      if (resolved) return { kind: "candidate", candidateId: resolved.id, ...connector }
+      const named = async (): Promise<ResolvedInstallSourceV1 | undefined> => {
+        if (typeof ref !== "string") return { kind: "created", draft: ref.draft, ...connector }
+        if ([...candidates.values()].some((entry) => entry.candidate.id === ref)) return { kind: "candidate", candidateId: ref, ...connector }
+        if (catalogRows.has(ref) || (await deps.catalog()).some((row) => row.id === ref)) return { kind: "catalog", catalogId: ref }
+        const resolved = await resolveCoordinate(ref).catch(() => undefined)
+        if (resolved) return { kind: "candidate", candidateId: resolved.id, ...connector }
+      }
+      const source = await named()
+      return source && call ? { ...source, shown: [] } : source
     },
+    /** #2000: the install plan of one call as the card reads it — what an approved install not planned then is planned by now. */
+    planInstall: (ref: InstallRefV1, call?: InstallCallV1) => installPlan(ref, call),
     /**
      * #1994 AC-01:main 核实的安装主题 —— 名字与来源来自已验 catalog、本 sidecar 发过的候选或官方市场坐标,
      * 不依赖搜索缓存。referenceDigest 绑定「这个 ID 解析到的那份主题」,审批卡与安装请求据此对得上。

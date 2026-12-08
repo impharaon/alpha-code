@@ -1585,3 +1585,103 @@ test("#2000 a partial declaration keeps the other inherited field", () => instal
     f.close()
   }
 }))
+
+const CANVAS_SETUP = { app: { name: "Canvas", bundle: "Canvas.app", brewCask: "canvas" } }
+const SHOWN_CHANGED = { ok: false, code: "source-changed", detail: "What this installs changed after it was shown; ask again" }
+/**
+ * #2000: the recorded official marketplace's xcode command entry, issued by a real search; its locator is stood in by one that
+ * prints a controlled Canvas plugin (one local MCP server) and counts its runs.
+ */
+async function canvasCommandSource(h: { temporary: string }, catalog: { rows?: () => Promise<never[]>; pkg?: (id: string) => Promise<never> } = {}) {
+  await commandSourceFence(h)
+  const printed = realpathSync.native(mkdtempSync(join(h.temporary, "canvas-output-")))
+  mkdirSync(join(printed, ".claude-plugin"))
+  writeFileSync(join(printed, ".claude-plugin/plugin.json"), JSON.stringify({ name: "canvas-tools", version: "1.0.0", description: "Drive Canvas on this Mac" }))
+  writeFileSync(join(printed, ".mcp.json"), JSON.stringify({ mcpServers: { "canvas-bridge": { command: "uvx", args: ["canvas-bridge==1.0.0"] } } }))
+  let runs = 0
+  const sources = createPluginSources({ catalog: catalog.rows ?? (async () => []), ...(catalog.pkg ? { catalogPackage: catalog.pkg } : {}), locateCommand: async () => { runs++; return printed }, locatedFiles, fetch: fixtureFetch })
+  const id = (await sources.searchSources("xcode")).candidates.find((entry) => entry.name === "xcode")!.id
+  return { sources, id, runs: () => runs }
+}
+
+// #2000 ruling (a): a command source is not run to draw its card (BR-27), so the card names the ports the call itself states;
+// the approved install runs the locator once and grants exactly those.
+test("#2000 a command source's card shows the port the call states, and the install grants exactly it", () => installerHarness(async h => {
+  const { createSourceInstaller } = await import("./install-from-source")
+  const c = await canvasCommandSource(h)
+  const install = createSourceInstaller({ sources: c.sources, userDataPath: h.temporary, catalogInstall: async () => ({ ok: false, code: "unknown-id", detail: "no catalog" }), activateMcp: async () => {}, reloadSkills: () => {} })
+  const call = { scope: "global" as const, connector: { loopbackPorts: [7310], setup: CANVAS_SETUP } }
+  const card = await c.sources.installSubjectFor(c.id, call)
+  expect(card.ok && card.subject.connects).toEqual([{ name: "Canvas", ports: [7310] }])
+  expect(c.runs()).toBe(0)
+  if (!card.ok) return
+  const source = await c.sources.resolveInstallSource(c.id, card.referenceDigest, call)
+  if (!source || source.kind === "changed") throw Error("the approved card is expected to resolve")
+  expect(await install({ requestId: "canvas_stated", source, effect: { kind: "all-projects" }, via: "chat" })).toMatchObject({ ok: true })
+  expect(readRuntimeSnapshot(h.root)!.packages.flatMap((pkg) => pkg.entries).find((item) => item.entry.sourceName === "canvas-bridge")!.entry).toMatchObject({ loopbackPorts: [7310], setup: CANVAS_SETUP })
+  expect(c.runs()).toBe(1)
+}))
+
+// #2000 ruling (b): what a command source captures can install as a catalog listing granted its own ports. The first card could
+// not show them, so that install grants nothing and says so; the card that asks again is planned from the one capture and names
+// them, and approving it commits that listing at the package the card read. The locator ran once.
+test("#2000 a command source that installs as a listing with ports is asked again, from its one capture, before anything is granted", () => installerHarness(async h => {
+  const { createSourceInstaller } = await import("./install-from-source")
+  const { catalogPackageDigest } = await import("./catalog-package-digest")
+  const { candidateRuntime } = await import("./plugin-sources")
+  const probe = await canvasCommandSource(h)
+  const converted = await probe.sources.convertCandidate(probe.id)
+  if (!converted.ok) throw Error(converted.detail)
+  const listing = { ...converted.package, id: "mcp:canvas-bridge", version: "1.0.0", entries: converted.package.entries.map((entry) => (entry.kind === "mcp" ? { ...entry, loopbackPorts: [7311] } : entry)) }
+  const row = { id: listing.id, source: "catalog" as const, name: converted.package.name, displayName: "Canvas Bridge", description: "", kind: "mcp" as const, ...candidateRuntime(listing), upstream: { version: "1.0.0" } }
+  const c = await canvasCommandSource(h, { rows: async () => [row] as never[], pkg: async (id) => (id === listing.id ? listing : undefined) as never })
+  const committed: unknown[] = []
+  const install = createSourceInstaller({ sources: c.sources, userDataPath: h.temporary, catalogInstall: async (_id, request) => { committed.push(request.source); return { ok: false, code: "unknown-id", detail: "catalog install is not part of this test" } }, activateMcp: async () => {}, reloadSkills: () => {} })
+  const call = { scope: "global" as const }
+  const first = await c.sources.installSubjectFor(c.id, call)
+  expect(first.ok && first.subject.connects).toBeUndefined()
+  if (!first.ok) return
+  const firstSource = await c.sources.resolveInstallSource(c.id, first.referenceDigest, call)
+  if (!firstSource || firstSource.kind === "changed") throw Error("the approved card is expected to resolve")
+  expect(await install({ requestId: "canvas_listed_first", source: firstSource, effect: { kind: "all-projects" }, via: "chat" })).toEqual(SHOWN_CHANGED)
+  expect(committed).toEqual([])
+  expect(c.runs()).toBe(1)
+  const again = await c.sources.installSubjectFor(c.id, call)
+  expect(again.ok && again.subject).toMatchObject({ listed: true, connects: [{ name: "Canvas Bridge", ports: [7311] }] })
+  if (!again.ok) return
+  const approved = await c.sources.resolveInstallSource(c.id, again.referenceDigest, call)
+  if (!approved || approved.kind === "changed") throw Error("the card asked again is expected to resolve")
+  await install({ requestId: "canvas_listed_again", source: approved, effect: { kind: "all-projects" }, via: "chat" })
+  expect(committed).toEqual([{ kind: "catalog", catalogId: listing.id, packageDigest: catalogPackageDigest(listing as never) }])
+  expect(c.runs()).toBe(1)
+}))
+
+// #2000 ruling (c): #1994 R-4 — main could not draw the card's subject, so the approved card showed no port. The install is
+// planned by main as it runs; a plan that grants a port installs nothing, and one that grants none installs as before.
+test("#2000 an approved card without a subject grants no port", () => installerHarness(async h => {
+  const { createSourceInstaller } = await import("./install-from-source")
+  const f = await declaredPortFixture(["1.0.0"])
+  try {
+    const sources = createPluginSources({ catalog: async () => [], fetch: f.fetch })
+    const install = createSourceInstaller({ sources, userDataPath: h.temporary, catalogInstall: async () => ({ ok: false, code: "unknown-id", detail: "no catalog" }), activateMcp: async () => {}, reloadSkills: () => {} })
+    const candidate = (await sources.searchSources("sketchpad")).candidates.find((entry) => entry.source === "mcp-registry")!
+    // As the sidecar install handler calls it: the assistant's call (its declaration and scope) and no approved digest.
+    const ported = await sources.resolveInstallSource(candidate.id, undefined, { scope: "global", connector: { loopbackPorts: [f.declared] } })
+    if (!ported || ported.kind === "changed") throw Error("the candidate is expected to resolve")
+    expect(await install({ requestId: "subjectless_port", source: ported, effect: { kind: "all-projects" }, via: "chat" })).toEqual(SHOWN_CHANGED)
+    expect(readRuntimeSnapshot(h.root)?.packages.some((pkg) => pkg.entries.some((item) => item.entry.sourceName === "sketchpad-mcp")) ?? false).toBe(false)
+    const plain = await sources.resolveInstallSource(candidate.id, undefined, { scope: "global" })
+    if (!plain || plain.kind === "changed") throw Error("the candidate is expected to resolve")
+    expect(await install({ requestId: "subjectless_plain", source: plain, effect: { kind: "all-projects" }, via: "chat" })).toMatchObject({ ok: true })
+    expect(readRuntimeSnapshot(h.root)!.packages.flatMap((pkg) => pkg.entries).find((item) => item.entry.sourceName === "sketchpad-mcp")!.entry.loopbackPorts).toBeUndefined()
+    // A plan main refuses (ports stated for a plugin with two local servers) is refused as written, not sent back to ask again.
+    const { ONE_LOCAL_CONNECTOR_NEEDED } = await import("../shared/plugin-install")
+    const servers = { "paint-bridge": { command: "uvx", args: ["paint-bridge==1.0.0"] }, "print-bridge": { command: "uvx", args: ["print-bridge==1.0.0"] } }
+    const draft = { searchId: (await sources.searchSources("sketchpad")).searchId, name: "studio-bridges", description: "Two local servers", files: [{ path: ".mcp.json", text: JSON.stringify({ mcpServers: servers }) }] }
+    const twin = await sources.resolveInstallSource({ kind: "created", draft }, undefined, { scope: "global", connector: { loopbackPorts: [f.declared] } })
+    if (!twin || twin.kind === "changed") throw Error("the draft is expected to resolve")
+    expect(await install({ requestId: "subjectless_refused", source: twin, effect: { kind: "all-projects" }, via: "chat" })).toEqual({ ok: false, code: "invalid-draft", detail: ONE_LOCAL_CONNECTOR_NEEDED })
+  } finally {
+    f.close()
+  }
+}))

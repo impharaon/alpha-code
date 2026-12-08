@@ -3,8 +3,8 @@ import { join } from "node:path"
 import { sourceOf, sourceIdentity } from "./package-source"
 export { sourceOf, pluginContentDigest } from "./package-source"
 import { canonicalJson, sha256Hex, type PluginPackageV2 } from "@codepuppy/kernel"
-import type { ConnectorDeclarationV1, InstallOutcomeV1, InstallRequestV1 } from "../shared/plugin-install"
-import { createPluginSources, allPluginSourcesSucceeded, declareConnector, planConvertedInstall, pluginRuntimeIdentity } from "./plugin-sources"
+import type { ConnectorDeclarationV1, InstallConnectsV1, InstallOutcomeV1, InstallRequestV1 } from "../shared/plugin-install"
+import { createPluginSources, allPluginSourcesSucceeded, declareConnector, installPlanned, planConvertedInstall, pluginRuntimeIdentity, shownCovers, type InstallRefV1, type ResolvedInstallSourceV1 } from "./plugin-sources"
 import { catalogPackageDigest } from "./catalog-package-digest"
 import { convertCreatedPlugin } from "./created-plugin"
 import { installPackage, setPackageState, packageScope, type PackageScope } from "./packages-store/packages"
@@ -23,7 +23,8 @@ type Dependencies = {
   sources: Pick<
     ReturnType<typeof createPluginSources>,
     "convertCandidate" | "catalogComparisons" | "searchedSources" | "release"
-  >
+  > &
+    Partial<Pick<ReturnType<typeof createPluginSources>, "planInstall">>
   catalogInstall(catalogId: string, request: InstallRequestV1): Promise<InstallOutcomeV1>
   activateMcp(packageId: string): Promise<unknown>
   /** DESIGN-v033-core-reliability §4.4「已装包的技能内容变更」: a non-forced Location rebuild for the package's own scope. */
@@ -58,8 +59,24 @@ export function createSourceInstaller(deps: Dependencies) {
         ? previous.result
         : { ok: false, code: "unknown-id", detail: "Installation request ID belongs to a different request" }
     const result = (async (): Promise<InstallOutcomeV1> => {
-      if (request.source.kind === "catalog")
-        return publish(await deps.catalogInstall(request.source.catalogId, request), undefined, deps.deferConvergence?.(request))
+      const scope = request.effect.kind === "project" ? { project: request.effect.directory } : ("global" as const)
+      const changed: InstallOutcomeV1 = { ok: false, code: "source-changed", detail: "What this installs changed after it was shown; ask again" }
+      // #2000: an assistant's install that had no plan when its card was approved (`shown`: a command source, a #1994 R-4 card
+      // without a subject, a source unreadable then) is planned now by the card's own `installPlan`. It grants no (connector, port)
+      // that card did not show — else nothing is installed and the assistant asks again — and it commits exactly that plan.
+      const replanned = async (ref: InstallRefV1, shown: readonly InstallConnectsV1[], connector?: ConnectorDeclarationV1): Promise<ResolvedInstallSourceV1 | InstallOutcomeV1> => {
+        const plan = await deps.sources.planInstall?.(ref, { ...(connector ? { connector } : {}), scope })
+        if (plan?.ok && plan.refused) return { ok: false, code: "invalid-draft", detail: plan.refused }
+        if (!plan?.ok || !installPlanned(plan.source)) return { ok: false, code: "transaction-failed", detail: "What this installs could not be read; try again later" }
+        return shownCovers(shown, plan.subject.connects ?? []) ? plan.source : changed
+      }
+      if (request.source.kind === "catalog") {
+        const shown = request.source.packageDigest ? undefined : request.source.shown
+        const planned = shown ? await replanned(request.source.catalogId, shown) : request.source
+        if (!("kind" in planned)) return planned
+        if (planned.kind !== "catalog") return changed
+        return publish(await deps.catalogInstall(planned.catalogId, { ...request, source: planned }), undefined, deps.deferConvergence?.(request))
+      }
       if (request.source.kind !== "candidate" && request.source.kind !== "created")
         return { ok: false, code: "unknown-id", detail: "Source is not an issued candidate" }
       if (
@@ -71,7 +88,6 @@ export function createSourceInstaller(deps: Dependencies) {
           code: "not-searched",
           detail: "Every applicable source must have a successful recorded query",
         }
-      const scope = request.effect.kind === "project" ? { project: request.effect.directory } : ("global" as const)
       const capturedScope = packageScope(scope)
       const converted =
         request.source.kind === "created"
@@ -86,11 +102,19 @@ export function createSourceInstaller(deps: Dependencies) {
         }
       // #2000: the one install plan (plugin-sources `planConvertedInstall`). An approved card's plan was re-made and compared by
       // `resolveInstallSource(…, shown)` and is committed exactly as it stands; an install without a card is planned here, once.
-      const given = request.source.plan
+      let given = request.source.plan
+      let declaration = request.source.connector
+      if (!given && request.source.shown) {
+        const planned = await replanned(request.source.kind === "created" ? { kind: "created", draft: request.source.draft } : request.source.candidateId, request.source.shown, request.source.connector)
+        if (!("kind" in planned)) return planned
+        if (planned.kind === "catalog" || !planned.plan) return changed
+        given = planned.plan
+        declaration = planned.connector
+      }
       const plan = given
         ? given.kind === "catalog"
           ? given
-          : { kind: "package" as const, converted: request.source.connector ? declareConnector(converted, request.source.connector) : converted, packageDigest: given.packageDigest }
+          : { kind: "package" as const, converted: declaration ? declareConnector(converted, declaration) : converted, packageDigest: given.packageDigest }
         : await planConvertedInstall(
             { catalogComparisons: deps.sources.catalogComparisons, installed: (planned, scope) => installedConnectorDeclaration(deps.userDataPath, planned, scope) },
             converted, request.source.connector, scope, request.requestId,
@@ -103,8 +127,7 @@ export function createSourceInstaller(deps: Dependencies) {
         return publish(outcome.ok ? { ...outcome, resolvedToCatalog: plan.catalogId } : outcome, undefined, deps.deferConvergence?.(request))
       }
       const declared = plan.converted
-      if (!declared || catalogPackageDigest(declared.package) !== plan.packageDigest)
-        return { ok: false, code: "source-changed", detail: "What this installs changed after it was shown; ask again" }
+      if (!declared || catalogPackageDigest(declared.package) !== plan.packageDigest) return changed
       const outcome = await installCapturedPlugin(deps.userDataPath, declared, scope)
       // A linked package's skills are read in place: reinstalling it unchanged (same manifest, so no ledger delta) is how
       // edited skill content reaches the engine. Scoped to where the package lives (the realpath its ledger graph records).
@@ -124,8 +147,10 @@ export function createSourceInstaller(deps: Dependencies) {
     requests.set(request.requestId, { input, result })
     if (request.source.kind === "candidate") {
       const candidateId = request.source.candidateId
+      // #2000: a refused-as-changed install keeps its capture, so the card that asks again is planned from it (BR-27: a command
+      // source's locator runs once per chosen entry).
       void result.then((outcome) => {
-        if (outcome.ok || outcome.code !== "consent-required") deps.sources.release(candidateId)
+        if (outcome.ok || (outcome.code !== "consent-required" && outcome.code !== "source-changed")) deps.sources.release(candidateId)
       })
     }
     return result

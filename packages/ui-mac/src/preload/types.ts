@@ -78,6 +78,7 @@ import type {
   ProviderResult,
   ProviderTestInput,
   ProviderTestResult,
+  CustomProviderSummary,
 } from "../shared/codepuppy-model-types"
 export type { CatalogRefreshFailure, CatalogRefreshHealth } from "../shared/codepuppy-model-types"
 export type {
@@ -1490,6 +1491,10 @@ export type ElectronAPI = {
   providers: {
     add: (input: ProviderInput) => Promise<ProviderResult>
     test: (input: ProviderTestInput) => Promise<ProviderTestResult>
+    /** Probe a SAVED provider: main resolves its address and stored key by id (the renderer never supplies either). */
+    testSaved: (id: string, model: string) => Promise<ProviderTestResult>
+    /** User-added custom providers (definition only, never a key). */
+    listCustom: () => Promise<CustomProviderSummary[]>
     /** Read-only BYOK key state per provider id (drives the picker's 需 Key / 已配置 gating). */
     keyStatus: () => Promise<ProviderKeyStatus>
     /** Store a catalog BYOK provider's key in alpha's encrypted keychain (codepuppy-byok-keys). */

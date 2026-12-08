@@ -395,49 +395,119 @@ describe("AccountUsagePage", () => {
 })
 
 describe("ModelsProvidersPage", () => {
-  test("平台模型矩阵给出窗口、单次输出、识图与倍率;自带密钥保存前可以测连通,密钥只发给 main", async () => {
-    const tests: unknown[] = []
-    const saved: unknown[] = []
+  const catalog = (platformModels?: unknown[]) => ({
+    pricingBasisModelId: "flash",
+    platformModels: platformModels ?? [
+      { id: "opus", name: "Claude Opus 5.5", brand: "anthropic", pricing: { input: 5, output: 5 }, limit: { context: 1_000_000, output: 128_000 }, imageInput: true },
+      { id: "flash", name: "DeepSeek V4 Flash", brand: "deepseek", pricing: { input: 1, output: 1 }, limit: { context: 128_000, output: 32_000 }, imageInput: false },
+    ],
+    byokProviders: [
+      { id: "anthropic", name: "Anthropic", brand: "anthropic", compat: "anthropic", baseURL: "https://api.anthropic.com", models: ["claude"] },
+      { id: "deepseek", name: "DeepSeek", brand: "deepseek", compat: "openai", baseURL: "https://api.deepseek.com/v1", models: ["deepseek-chat"] },
+    ],
+  })
+  const providersApi = (calls: unknown[], overrides: Record<string, unknown> = {}) => ({
+    keyStatus: async () => ({ anthropic: { configured: true, source: "keychain", hint: "3f9a" }, deepseek: { configured: false, source: "none" }, "corp-gw": { configured: true, source: "keychain", hint: "9z9z" } }),
+    listCustom: async () => [{ id: "corp-gw", name: "公司内网网关", compat: "openai", baseURL: "https://llm.corp.example/v1", models: ["qwen"] }],
+    test: async (input: unknown) => (calls.push(["test", input]), { ok: true, ms: 320 }),
+    testSaved: async (id: string, model: string) => (calls.push(["testSaved", id, model]), id === "corp-gw" ? { ok: false, reason: "密钥被拒绝" } : { ok: true, ms: 320 }),
+    setKey: async (id: string, key: string) => (calls.push(["setKey", id, key]), { ok: true }),
+    add: async (input: unknown) => (calls.push(["add", input]), { ok: true }),
+    removeKey: async () => ({ ok: true }),
+    remove: async () => ({ ok: true }),
+    ...overrides,
+  })
+  const typeInto = (label: string, value: string) => {
+    const field = [...document.body.querySelectorAll(".ui-dialog .ui-field")].find((node) => text(node.querySelector(".ui-label")) === label)!
+    const input = field.querySelector("input") as HTMLInputElement
+    input.value = value
+    input.dispatchEvent(new InputEvent("input", { bubbles: true, data: value }))
+  }
+  const pickOption = async (label: string, option: string) => {
+    const field = [...document.body.querySelectorAll(".ui-dialog .ui-field")].find((node) => text(node.querySelector(".ui-label")) === label)!
+    field.querySelector(".ui-select")!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }))
+    await flush()
+    click([...document.querySelectorAll("[role='option']")].find((node) => text(node) === option))
+    await flush()
+  }
+
+  test("自带密钥只列接上的服务商:品牌标、可用、密钥后 4 位;每行测试走 main 的已保存密钥,失败的行标红给「更新密钥」", async () => {
+    const calls: unknown[] = []
+    api({ models: { catalog: async () => catalog(), subscribeCatalog: () => () => {} }, providers: providersApi(calls) })
+    mount(() => ModelsProvidersPage())
+    await flush(30)
+    const rows = [...host.querySelectorAll("[data-provider-row]")].map((row) => row.getAttribute("data-provider-row"))
+    expect(rows).toEqual(["anthropic", "corp-gw"])
+    expect(text(host)).not.toContain("未配置密钥")
+    const anthropic = host.querySelector('[data-provider-row="anthropic"]')!
+    expect(anthropic.querySelector("svg[data-provider-mark='anthropic']")).not.toBeNull()
+    expect(text(anthropic)).toContain("可用")
+    expect(text(anthropic)).toContain("••••••••3f9a")
+    click(byText(anthropic, "button", "测试"))
+    await flush(10)
+    expect(calls).toContainEqual(["testSaved", "anthropic", "claude"])
+    expect(text(host.querySelector('[data-provider-row="anthropic"]'))).toContain("可用 · 320 毫秒")
+    const gateway = () => host.querySelector('[data-provider-row="corp-gw"]')!
+    expect(text(gateway())).toContain("llm.corp.example")
+    click(byText(gateway(), "button", "测试"))
+    await flush(10)
+    expect(gateway().querySelector(".sr-row")!.classList.contains("is-error")).toBe(true)
+    expect(text(gateway())).toContain("连不上")
+    expect(text(gateway())).toContain("密钥被拒绝")
+    expect(byText(gateway(), "button", "更新密钥")).toBeDefined()
+    // 没有单独的「测试自定义节点」表单卡。
+    expect(text(host)).not.toContain("测试自定义节点")
+  })
+
+  test("添加服务商:目录里的只填密钥;接入其它服务先测再存成一行(经 providers.add);换服务商时密钥与结果清空", async () => {
+    const calls: unknown[] = []
+    api({ models: { catalog: async () => catalog(), subscribeCatalog: () => () => {} }, providers: providersApi(calls) })
+    mount(() => ModelsProvidersPage())
+    await flush(30)
+    click(byText(host, "button", "添加服务商"))
+    await flush(20)
+    typeInto("密钥", "sk-anthropic")
+    await flush()
+    click(byText(document.body, ".ui-dialog button", "测试"))
+    await flush(10)
+    expect(calls).toContainEqual(["test", { compat: "anthropic", baseURL: "https://api.anthropic.com", apiKey: "sk-anthropic", model: "claude" }])
+    expect(text(document.body.querySelector(".ui-dialog"))).toContain("连通,320 毫秒")
+    // 换成「其它服务」:上一家的密钥与测试结果不带过去。
+    await pickOption("服务商", "其它服务(OpenAI / Anthropic 兼容)")
+    expect((document.body.querySelector('.ui-dialog input[type="password"]') as HTMLInputElement).value).toBe("")
+    expect(text(document.body.querySelector(".ui-dialog"))).not.toContain("连通")
+    typeInto("名称", "Corp Gateway")
+    typeInto("地址", "https://llm.corp.example/v1")
+    typeInto("模型", "qwen-max, qwen-plus")
+    typeInto("密钥", "sk-corp")
+    await flush()
+    click(byText(document.body, ".ui-dialog button", "保存"))
+    await flush(10)
+    expect(calls).toContainEqual(["add", { id: "corp-gateway", name: "Corp Gateway", compat: "openai", baseURL: "https://llm.corp.example/v1", apiKey: "sk-corp", models: ["qwen-max", "qwen-plus"] }])
+    expect(calls.filter((call) => (call as unknown[])[0] === "setKey")).toEqual([])
+  })
+
+  test("平台模型表:窗口、单次输出、倍率、「基准」;输入输出倍率不同时表头说明顺序;都不识图时不显示识图列;表外不再套一层卡", async () => {
     api({
       models: {
-        catalog: async () => ({
-          pricingBasisModelId: "flash",
-          platformModels: [
-            { id: "opus", name: "Claude Opus 5.5", brand: "anthropic", pricing: { input: 5, output: 5 }, limit: { context: 1_000_000, output: 128_000 }, imageInput: true },
+        catalog: async () =>
+          catalog([
             { id: "flash", name: "DeepSeek V4 Flash", brand: "deepseek", pricing: { input: 1, output: 1 }, limit: { context: 128_000, output: 32_000 }, imageInput: false },
-          ],
-          byokProviders: [{ id: "anthropic", name: "Anthropic", compat: "anthropic", baseURL: "https://api.anthropic.com", models: ["claude"] }],
-        }),
+            { id: "pro", name: "DeepSeek V4 Pro", brand: "deepseek", pricing: { input: 2, output: 4 }, limit: { context: 1_000_000, output: 64_000 }, imageInput: false },
+          ]),
         subscribeCatalog: () => () => {},
       },
-      providers: {
-        keyStatus: async () => ({ anthropic: { configured: true, source: "keychain", hint: "3f9a" } }),
-        test: async (input: unknown) => (tests.push(input), { ok: true, ms: 320 }),
-        setKey: async (id: string, key: string) => (saved.push([id, key]), { ok: true }),
-        removeKey: async () => ({ ok: true }),
-      },
+      providers: providersApi([]),
     })
     mount(() => ModelsProvidersPage())
     await flush(30)
-    const page = text(host)
-    expect(page).toContain("可用 · ••••3f9a")
-    expect(page).toContain("100 万")
-    expect(page).toContain("12.8 万")
-    expect(page).toContain("×5.0")
-    expect(page).toContain("基准")
-    click(byText(host, "button", "更新密钥"))
-    await flush(20)
-    const input = document.body.querySelector('.ui-dialog input[type="password"]') as HTMLInputElement
-    input.value = "sk-new"
-    input.dispatchEvent(new InputEvent("input", { bubbles: true, data: "sk-new" }))
-    await flush()
-    click(byText(document.body, "button", "测试"))
-    await flush(10)
-    expect(tests).toEqual([{ compat: "anthropic", baseURL: "https://api.anthropic.com", apiKey: "sk-new", model: "claude" }])
-    expect(text(document.body)).toContain("连通,320 毫秒")
-    click(byText(document.body, "button", "保存"))
-    await flush(10)
-    expect(saved).toEqual([["anthropic", "sk-new"]])
+    const headers = [...host.querySelectorAll("th")].map((th) => text(th))
+    expect(headers).toEqual(["模型", "上下文", "单次输出", "价格(输入 / 输出)"])
+    expect(text(host)).toContain("100 万")
+    expect(text(host)).toContain("×2.0 / ×4.0")
+    const basis = [...host.querySelectorAll(".cp-models__name")].find((name) => text(name).includes("基准"))!
+    expect(basis.querySelector(".ui-badge")).not.toBeNull()
+    expect(host.querySelector(".sg .ui-table-wrap")).toBeNull()
   })
 })
 

@@ -2,7 +2,8 @@
 // 只画进度条的额度表、禁用原因、选择框)按生产组件与生产 CSS 摆在一张设置页宽度里,供 settings-surfaces.browser.test.ts 量布局。
 import { render } from "solid-js/web"
 import "../src/renderer/design-system/components.css"
-import { Button, QuotaMeter, Select, SettingGroup, SettingRow, disabledReason } from "../src/renderer/design-system"
+import { Button, PageScaffold, QuotaMeter, Select, SettingGroup, SettingRow, disabledReason } from "../src/renderer/design-system"
+import { ModelsProvidersPage } from "../src/renderer/features/models"
 import { createSettingsStore, SettingsPage } from "../src/renderer/features/settings"
 import { CODEPUPPY_SETTINGS_DEFAULTS } from "../src/shared/settings-adapters"
 import { setLocale } from "../src/renderer/i18n"
@@ -119,5 +120,36 @@ function ToolsNetwork() {
   )
 }
 
-render(() => (scene === "primitives" ? <Primitives /> : scene === "tools-network" ? <ToolsNetwork /> : <div />), document.getElementById("root")!)
+// ── 模型与服务商(V2 #settings-models-byok):生产 ModelsProvidersPage,目录与服务商走桩。──
+function Models() {
+  const stub = (window as unknown as { api: Record<string, unknown> }).api
+  stub.models = {
+    catalog: async () => ({
+      pricingBasisModelId: "flash",
+      platformModels: [
+        { id: "opus", name: "Claude Opus 5.5", brand: "anthropic", pricing: { input: 5, output: 5 }, limit: { context: 1_000_000, output: 128_000 }, imageInput: true },
+        { id: "flash", name: "DeepSeek V4 Flash", brand: "deepseek", pricing: { input: 1, output: 1 }, limit: { context: 128_000, output: 32_000 }, imageInput: false },
+      ],
+      byokProviders: [{ id: "anthropic", name: "Anthropic", brand: "anthropic", compat: "anthropic", baseURL: "https://api.anthropic.com", models: ["claude"] }],
+    }),
+    subscribeCatalog: () => () => {},
+  }
+  stub.providers = {
+    keyStatus: async () => ({ anthropic: { configured: true, source: "keychain", hint: "3f9a" }, "corp-gw": { configured: false, source: "needs-reentry" } }),
+    listCustom: async () => [{ id: "corp-gw", name: "公司内网网关", compat: "openai", baseURL: "https://llm.corp.example/v1", models: ["qwen"] }],
+    testSaved: async () => ({ ok: true, ms: 320 }),
+    test: async () => ({ ok: true, ms: 320 }),
+  }
+  return (
+    <div class="ui-root a-ui" style={{ display: "flex", height: "100vh" }}>
+      <main class="main on-subtle" data-scene="models">
+        <PageScaffold title="模型与服务商" variant="centered">
+          <ModelsProvidersPage />
+        </PageScaffold>
+      </main>
+    </div>
+  )
+}
+
+render(() => (scene === "primitives" ? <Primitives /> : scene === "tools-network" ? <ToolsNetwork /> : scene === "models" ? <Models /> : <div />), document.getElementById("root")!)
 ;(window as unknown as { __harnessReady: boolean }).__harnessReady = true

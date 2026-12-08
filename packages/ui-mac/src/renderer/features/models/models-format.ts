@@ -16,10 +16,11 @@ export function multiplierText(model: Pick<PlatformModel, "pricing">) {
   return pricing.input === pricing.output ? `×${pricing.input.toFixed(1)}` : `×${pricing.input.toFixed(1)} / ×${pricing.output.toFixed(1)}`
 }
 
-export function keyStateText(state: ProviderKeyState | undefined) {
-  if (!state || state.source === "none") return { tone: "neutral" as const, text: "未配置密钥" }
-  if (state.source === "needs-reentry") return { tone: "warning" as const, text: "密钥需要重新输入" }
-  if (!state.configured) return { tone: "warning" as const, text: "密钥不可用" }
-  const where = state.source === "env" ? "来自环境变量" : state.source === "config" ? "来自配置文件" : state.hint ? `••••${state.hint}` : "已保存"
-  return { tone: "success" as const, text: `可用 · ${where}` }
+/** 已接上的服务商一行的小字:密钥只露最后 4 位;来自环境变量 / 配置文件的照实说。 */
+export function keySourceText(state: ProviderKeyState | undefined) {
+  if (!state || state.source === "none") return ""
+  if (state.source === "needs-reentry" || !state.configured) return "保存的密钥已不能使用"
+  if (state.source === "env") return "来自环境变量"
+  if (state.source === "config") return "来自配置文件"
+  return state.hint ? `••••••••${state.hint}` : "已保存"
 }

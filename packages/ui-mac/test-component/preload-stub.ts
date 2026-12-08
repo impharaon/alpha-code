@@ -89,6 +89,8 @@ function createBaseStub(data: PreloadStubData, overrides: PreloadStubOverrides) 
       keyStatus: overrides.keyStatus ?? (async () => data.providerKeys),
       add: overrides.providerAdd ?? (async () => ({ ok: true as const })),
       test: async () => ({ ok: true as const, ms: 1 }),
+      testSaved: async () => ({ ok: true as const, ms: 1 }),
+      listCustom: async () => [],
       setKey: overrides.providerSetKey ?? (async () => ({ ok: true as const })),
       remove: async () => ({ ok: true as const }),
       removeKey: async () => ({ ok: true as const }),

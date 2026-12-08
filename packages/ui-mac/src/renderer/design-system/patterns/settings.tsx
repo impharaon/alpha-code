@@ -55,6 +55,8 @@ export function SettingRow(props: {
   error?: string
   onRetry?: () => void
   nested?: boolean
+  /** 整行标红(例如服务商密钥被拒):原因与修复按钮由行自己给出,不占保存状态位。 */
+  alert?: boolean
 }) {
   const id = createUniqueId()
   // 说明只解析一次:既要渲染,又要决定行内控件的 aria-describedby 指不指向它。
@@ -68,7 +70,7 @@ export function SettingRow(props: {
   }
   return (
     <div
-      class={["sr-row", props.compact ? "compact" : "", props.nested ? "nested" : "", props.status === "error" ? "is-error" : ""].filter(Boolean).join(" ")}
+      class={["sr-row", props.compact ? "compact" : "", props.nested ? "nested" : "", props.status === "error" || props.alert ? "is-error" : ""].filter(Boolean).join(" ")}
       role="group"
       aria-labelledby={`sr-${id}`}
       data-save={props.status ?? "idle"}

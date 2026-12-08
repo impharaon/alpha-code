@@ -577,6 +577,8 @@ const api: ElectronAPI = {
   providers: {
     add: (input) => ipcRenderer.invoke("providers-add", input),
     test: (input) => ipcRenderer.invoke("providers-test", input),
+    testSaved: (id, model) => ipcRenderer.invoke("providers-test-saved", id, model),
+    listCustom: () => ipcRenderer.invoke("providers-list-custom"),
     keyStatus: () => ipcRenderer.invoke("providers-key-status"),
     setKey: (id, key) => ipcRenderer.invoke("providers-set-key", id, key),
     removeKey: (id) => ipcRenderer.invoke("providers-remove-key", id),

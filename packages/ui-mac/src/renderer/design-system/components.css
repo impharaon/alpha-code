@@ -436,6 +436,9 @@
 /* FormField / Fieldset / SchemaForm */
 .ui-form { display: grid; gap: 16px; }
 .ui-form.cols-2 { grid-template-columns: 1fr 1fr; }
+/* 标签在左、控件在右的表单(对话框里的短表单):标签一列对齐,说明与错误落在控件下面。 */
+.ui-form.labels-aside .ui-field { display: grid; grid-template-columns: 88px minmax(0, 1fr); align-items: center; column-gap: 12px; row-gap: 4px; }
+.ui-form.labels-aside .ui-field > :not(.ui-label) { grid-column: 2; }
 .ui-fieldset { border: 0; margin: 0; padding: 0; display: grid; gap: 12px; }
 .ui-fieldset legend { padding: 0; margin-bottom: 4px; font-size: var(--a-text-xs); font-weight: var(--a-weight-semibold); color: var(--a-text-tertiary); }
 

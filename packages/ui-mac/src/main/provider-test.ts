@@ -56,3 +56,26 @@ export async function testProvider(input: ProviderTestInput): Promise<ProviderTe
     clearTimeout(timer)
   }
 }
+
+/** 测一个**已保存**的服务商:地址与接口类型只取 main 自己的权威(目录适配器表 / 自定义节点真源),密钥只取已保存的那一份。 */
+export type SavedProviderSource = {
+  adapter: (id: string) => { compat: "openai" | "anthropic"; baseURL: string; keyEnv: string } | undefined
+  custom: (id: string) => { compat: "openai" | "anthropic"; baseURL: string; models: readonly string[] } | undefined
+  storedKey: (id: string) => string | undefined
+  env: (name: string) => string | undefined
+}
+
+/**
+ * 设置页每行的「测试」:渲染层手里没有密钥,也不能决定把密钥发去哪 —— 只给 id 和要测的模型名,
+ * 地址由 main 按 id 查(渲染层传来的地址一律不用),否则一个被攻破的渲染层就能把已保存的密钥送到任意地址。
+ */
+export async function testSavedProvider(id: string, model: string, source: SavedProviderSource): Promise<ProviderTestResult> {
+  const adapter = source.adapter(id)
+  const custom = adapter ? undefined : source.custom(id)
+  const target = adapter ?? custom
+  if (!target) return { ok: false, reason: "找不到这个服务商" }
+  const apiKey = source.storedKey(id) ?? (adapter ? source.env(adapter.keyEnv) : undefined)
+  if (!apiKey) return { ok: false, reason: "还没有保存密钥" }
+  const probeModel = model || custom?.models[0] || ""
+  return testProvider({ compat: target.compat, baseURL: target.baseURL, apiKey, model: probeModel })
+}

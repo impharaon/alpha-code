@@ -1,6 +1,8 @@
 /* 设置 · 模型与服务商(样张 #settings-models-byok)。只用令牌。 */
-.cp-models__row-actions { display: flex; gap: var(--a-space-2); }
-.cp-models__endpoint { display: flex; flex-direction: column; gap: var(--a-space-3); }
-.cp-models__endpoint-actions { display: flex; justify-content: flex-end; }
-.cp-models__endpoint .cp-num, .cp-num { font-variant-numeric: tabular-nums; }
+/* 模型名:品牌标 + 名称 + 「基准」,间距 8px。 */
+.cp-models__name { display: inline-flex; align-items: center; gap: 8px; }
+.cp-models__name svg[data-provider-mark], [data-provider-row] .ui-logo svg[data-provider-mark] { width: 16px; height: 16px; flex: none; }
+.cp-models__search { width: 180px; }
+.cp-models__form { margin-bottom: var(--a-space-3); }
+.cp-num { font-variant-numeric: tabular-nums; }
 .cp-dim { color: var(--a-text-tertiary); }

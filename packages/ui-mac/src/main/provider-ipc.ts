@@ -7,15 +7,30 @@
 import { ipcMain, type IpcMainInvokeEvent } from "electron"
 import type { ProviderInput, ProviderTestInput } from "../shared/codepuppy-model-types"
 import { getProviderKeyStatus } from "./codepuppy-provider-status"
-import { removeByokKey } from "./codepuppy-byok-keys"
+import { getByokKey, removeByokKey } from "./codepuppy-byok-keys"
+import { byokAdapter } from "./byok-adapters"
+import { readCustomProviderRecords } from "./custom-provider-records"
 import { persistProviderAndRefresh, removeProviderAndRefresh, setProviderKeyAndRetireLegacyKey } from "./provider-lifecycle"
-import { testProvider } from "./provider-test"
+import { testProvider, testSavedProvider } from "./provider-test"
 
 export function registerProviderIpcHandlers() {
   ipcMain.handle("providers-add", (_event: IpcMainInvokeEvent, input: ProviderInput) =>
     persistProviderAndRefresh(input),
   )
   ipcMain.handle("providers-test", (_event: IpcMainInvokeEvent, input: ProviderTestInput) => testProvider(input))
+  // 设置页每行「测试」:只收 id 与模型名,地址与密钥都由 main 按 id 自己取(见 testSavedProvider)。
+  ipcMain.handle("providers-test-saved", (_event: IpcMainInvokeEvent, id: string, model: string) =>
+    testSavedProvider(String(id), typeof model === "string" ? model : "", {
+      adapter: byokAdapter,
+      custom: (target) => readCustomProviderRecords().find((record) => record.id === target),
+      storedKey: getByokKey,
+      env: (name) => process.env[name] || undefined,
+    }),
+  )
+  // 设置页「自带密钥」列出用户自己接入的服务(名称、接口类型、地址、模型);不含任何密钥。
+  ipcMain.handle("providers-list-custom", () =>
+    readCustomProviderRecords().map(({ id, name, compat, baseURL, models }) => ({ id, name, compat, baseURL, models: [...models] })),
+  )
   // Read-only key-state for the picker's "需 Key / 已配置 / 需重填" gating. No secrets cross the boundary —
   // only { configured, source, hint(last4) } per provider id.
   ipcMain.handle("providers-key-status", () => getProviderKeyStatus())

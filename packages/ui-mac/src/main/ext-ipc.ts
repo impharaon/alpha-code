@@ -7,9 +7,6 @@ import type { PlannerDeps } from "./ext-install-planner"
 import { cancelOAuthPrerequisite, createOAuthAttemptTracker, createPackageMcpOauthEngineV1 } from "./package-mcp-oauth"
 import { grantSessionGrant, revokeSessionGrant, sessionGrantRegistry } from "./ext-session-grants"
 import { fetchCurationBlob } from "./curation-blobs"
-import { PROJECT_HIDDEN_DIR } from "../shared/project-hidden-dir"
-import { readProjectPrefs, writeProjectPrefs } from "./codepuppy-workdir"
-import { ecosystemInheritEnabled, detectExternal, hasExternalImportDecision, importExternalSkills, importProjectClaudeMd, withExternalImportDecision } from "./ecosystem-import"
 import { installCustomMcp, installCustomAgent } from "./packages-store/custom"
 import { installedPackages, installedPackageCapabilities } from "./packages-store/queries"
 import { readLedgerV2, readPackageLedgerStateV1 } from "./packages-store/queries"
@@ -656,74 +653,6 @@ ipcMain.handle("ext-trust-check", (event: IpcMainInvokeEvent, requestedDirectory
     return { prompted: true, granted }
     },
   )(event, requestedDirectory))
-
-ipcMain.handle("ext-external-check", async (event: IpcMainInvokeEvent, requestedDirectory: string) => {
-    const none = { prompted: false, imported: false, importedSkills: [] as string[], skipped: [] as Array<{ name: string; reason: string }>, claudeMd: "none" as const }
-    const project = resolveProjectEntry(requestedDirectory)
-    if (!project.ok) return none
-    const directory = project.projectDir
-    // ADR-030(#372):项目打开位点的残留报告 —— 只读、best-effort、loud;清理只走显式通道
-    // (ext-project-residuals-clean),这里零写入零弹窗。
-
-    if (ecosystemInheritEnabled()) return none
-    const detected = detectExternal(directory, "project")
-    if (detected.skills.length === 0 && !detected.claudeMd) return none
-    const prefs = readProjectPrefs(directory)
-    if (hasExternalImportDecision(prefs)) return none
-    const items = [
-      ...detected.skills.map((s) => `· 技能:${s.source === "claude" ? ".claude" : ".agents"}/skills/${s.name}`),
-      ...(detected.claudeMd ? [`· 指令文件:${path.relative(directory, detected.claudeMd)}`] : []),
-    ].join("\n")
-    const parent = BrowserWindow.fromWebContents(event.sender) ?? undefined
-    const opts = {
-      type: "info" as const,
-      title: "检测到其它工具的扩展内容(首次)",
-      message: "此项目自带 Claude Code / .agents 生态内容,导入为本项目的 Code Puppy 扩展?",
-      detail:
-        `Code Puppy 默认不读取其它工具的目录(防止陌生项目的自带内容未经确认进入模型上下文)。\n发现:\n${items}\n\n` +
-        `「导入」= 转换为本项目 ${PROJECT_HIDDEN_DIR} 下的原生扩展(快照,与原目录脱钩,原文件不动):技能进 ${PROJECT_HIDDEN_DIR}/skills;` +
-        "CLAUDE.md 转为 AGENTS.md(引擎原生约定;已存在 AGENTS.md 时不覆盖、提示手动合并)。\n" +
-        `「忽略」= 保持不可见。本决定按项目记录一次(存于本项目 ${PROJECT_HIDDEN_DIR}/prefs.json),之后不再询问;` +
-        "以后想导入/更新快照,在会话里说「导入这个项目的外部扩展」即可(integrate-project 技能)。",
-      buttons: ["导入", "忽略(保持不可见)"],
-      defaultId: 1,
-      cancelId: 1,
-    }
-    const res = parent ? await dialog.showMessageBox(parent, opts) : await dialog.showMessageBox(opts)
-    const doImport = res.response === 0
-    let importedSkills: string[] = []
-    let skipped: Array<{ name: string; reason: string }> = []
-    let claudeMd: "agents-md-created" | "agents-md-exists" | "none" = "none"
-    if (doImport) {
-      // #390:project scope 未策展技能维持 sanctioned flat 路径(ADR-030;不注入 global 安装器)。
-      const r = await importExternalSkills(detected.skills, { scope: "project", projectDir: directory })
-      importedSkills = r.importedSkills
-      skipped = r.skipped
-      if (detected.claudeMd) {
-        try {
-          claudeMd = importProjectClaudeMd(directory, detected.claudeMd)
-        } catch (error) {
-          skipped.push({ name: "CLAUDE.md", reason: error instanceof Error ? error.message : String(error) })
-        }
-      }
-      for (const s of skipped) getLogger().warn(`[req063] project import skipped ${s.name}: ${s.reason}`)
-    }
-    const written = writeProjectPrefs(
-      directory,
-      withExternalImportDecision(readProjectPrefs(directory), doImport ? "imported" : "declined", new Date().toISOString()),
-    )
-    if (!written.ok) {
-      // 写盘失败不静默放行(反 placebo,trust-check 同款):导入产物已落地的照常生效,但决策未留痕 → 下次仍弹
-      getLogger().error(`[req063] failed to persist decision: ${written.reason}`)
-      return { prompted: true, imported: doImport, importedSkills, skipped, claudeMd, persistError: written.reason }
-    }
-    getLogger().log(`[req063] ${doImport ? "imported" : "declined"} external content for project: ${directory}`, {
-      importedSkills,
-      skipped: skipped.length,
-      claudeMd,
-    })
-    return { prompted: true, imported: doImport, importedSkills, skipped, claudeMd }
-  })
 
 const resolveEffectiveCatalog = async (): Promise<{
     entries: Catalog["entries"]

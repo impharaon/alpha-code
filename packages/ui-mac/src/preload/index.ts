@@ -336,7 +336,6 @@ const api: ElectronAPI = {
     listGenerations: (intent) => ipcRenderer.invoke("ext-list-generations", intent),
     rollback: (intent, genId) => ipcRenderer.invoke("ext-rollback", intent, genId),
     trustCheck: (directory) => ipcRenderer.invoke("ext-trust-check", directory),
-    externalCheck: (directory) => ipcRenderer.invoke("ext-external-check", directory),
     projectResidualsCheck: (projectDir) => ipcRenderer.invoke("ext-project-residuals-check", projectDir),
     projectResidualsClean: (projectDir) => ipcRenderer.invoke("ext-project-residuals-clean", projectDir),
     journalRetainedList: (intent) => ipcRenderer.invoke("ext-journal-retained-list", intent),

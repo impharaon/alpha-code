@@ -1139,16 +1139,6 @@ export type ElectronAPI = {
     ) => Promise<{ ok: true; previous: string | null } | { ok: false; reason: string }>
     /** REQ-060 信任门:项目含可执行扩展且未决策 → main 弹 per-project 确认;granted 后调用方 dispose 生效。 */
     trustCheck: (directory: string) => Promise<{ prompted: boolean; granted: boolean; persistError?: string; incomplete?: boolean }>
-    /** REQ-063 外部生态导入门:项目含 .claude/.agents skills / CLAUDE.md 且未决策 → main 弹确认;
-     *  「导入」= 转换落项目 .codepuppy(imported 后调用方 dispose 生效)。 */
-    externalCheck: (directory: string) => Promise<{
-      prompted: boolean
-      imported: boolean
-      importedSkills: string[]
-      skipped: Array<{ name: string; reason: string }>
-      claudeMd: "agents-md-created" | "agents-md-exists" | "none"
-      persistError?: string
-    }>
     /** ADR-030(#372):收回的 project 受管安装 —— 残留只读检测(项目打开位点另有 loud 日志)。
      *  unknown 店 / orphan agent 面 = 只报告;cleanBlockers = 账本失据,清理会整单拒。 */
     projectResidualsCheck: (projectDir: string) => Promise<

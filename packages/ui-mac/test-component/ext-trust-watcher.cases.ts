@@ -42,7 +42,8 @@ test("incomplete ⇒ 下次进入同一文件夹重新查;完整之后不再查"
   result = { prompted: false, granted: false, incomplete: true }
   mount(); enter(); await flush()
   expect(calls).toEqual(["/workspace"])
-  expect(externalChecks).toBe(1)
+  // #2000(冻结稿 #hub-import):打开项目不再问「导入其它工具的扩展内容」—— 导入只在定制中心「添加 ▾」里由用户发起。
+  expect(externalChecks).toBe(0)
   setPathname("/"); await flush()
   result = { prompted: false, granted: false }
   enter(); await flush()

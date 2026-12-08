@@ -246,3 +246,53 @@ describe("#2000 F9: a waiting server offers its prompts and resources; reading o
   )
 })
 
+// #2000 F9 robustness: a remembered-listing file that cannot be parsed, or an entry of the wrong shape, counts as never seen
+// for that connector — it starts once and its listing is written again — while a valid entry beside it still waits.
+describe("#2000 F9: an unreadable or wrong-shape remembered listing is treated as never seen", () => {
+  const files = (pidFile: string) => new ConfigMCP.Local({ type: "local", command: [process.execPath, FIXTURE, "--robust"], environment: { CODEPUPPY_MCP_TOOLS_FILE: toolsFile, CODEPUPPY_MCP_PID_FILE: pidFile } } as never)
+  const known = (pidFile: string) => new ConfigMCP.Local({ type: "local", command: [process.execPath, FIXTURE, "--known"], environment: { CODEPUPPY_MCP_TOOLS_FILE: toolsFile, CODEPUPPY_MCP_PID_FILE: pidFile } } as never)
+  const listingOf = (state: string, name: string, config: unknown) => {
+    try {
+      return JSON.parse(fs.readFileSync(path.join(state, "mcp-listings.json"), "utf8"))[listingKey(name, config as never, ROOT)!]
+    } catch {
+      return undefined
+    }
+  }
+
+  const corrupt = path.join(ROOT, "state-corrupt")
+  fs.mkdirSync(corrupt, { recursive: true })
+  fs.writeFileSync(path.join(corrupt, "mcp-listings.json"), "{ not json")
+  const corruptPid = file("corrupt.pid")
+  testEffect(mcpLayer({ files: files(corruptPid) }, corrupt)).live("a file that does not parse: the connector starts once and the listing is written again", () =>
+    Effect.gen(function* () {
+      yield* until(statusOf("files").pipe(Effect.map((status: any) => (status?.status === "connected" ? status : undefined))), "files connected")
+      expect(launched(corruptPid)).toBe(true)
+      const listing: any = yield* until(Effect.sync(() => listingOf(corrupt, "files", files(corruptPid))), "listing written again")
+      expect(listing.tools.map((item: any) => item.name)).toEqual(["read_docx"])
+    }),
+  )
+
+  const mixed = path.join(ROOT, "state-mixed")
+  fs.mkdirSync(mixed, { recursive: true })
+  const wrongPid = file("wrong.pid")
+  const knownPid = file("known.pid")
+  const witnessPid = file("witness-4.pid")
+  fs.writeFileSync(
+    path.join(mixed, "mcp-listings.json"),
+    JSON.stringify({
+      [listingKey("files", files(wrongPid) as never, ROOT)!]: { tools: [tool], prompts: "not a list" },
+      [listingKey("known", known(knownPid) as never, ROOT)!]: { tools: [tool] },
+    }),
+  )
+  testEffect(mcpLayer({ files: files(wrongPid), known: known(knownPid), "witness-d": witness(witnessPid) }, mixed)).live("an entry of the wrong shape: that connector starts once; the valid one beside it still waits", () =>
+    Effect.gen(function* () {
+      yield* until(statusOf("files").pipe(Effect.map((status: any) => (status?.status === "connected" ? status : undefined))), "files connected")
+      yield* until(Effect.sync(() => (launched(witnessPid) ? true : undefined)), "boot reconcile launched the never-seen server")
+      expect(launched(wrongPid)).toBe(true)
+      expect(launched(knownPid)).toBe(false)
+      expect(yield* toolNames).toContain("known/read_docx")
+      const listing: any = yield* until(Effect.sync(() => (Array.isArray(listingOf(mixed, "files", files(wrongPid))?.tools) && listingOf(mixed, "files", files(wrongPid))?.prompts !== "not a list" ? listingOf(mixed, "files", files(wrongPid)) : undefined)), "wrong-shape listing written again")
+      expect(listing.tools.map((item: any) => item.name)).toEqual(["read_docx"])
+    }),
+  )
+})

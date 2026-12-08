@@ -45,6 +45,7 @@ import {
 import type { PermissionRule } from "./managed"
 import { createToolPolicyStore, defaultPolicyBaseDir, type McpEntry, type ToolPolicyWriter } from "./resolver"
 import { classifyPermissionRequest, RISK_METADATA_KEY } from "./risk"
+import { isSoftwareInstall } from "./software-install"
 import { TOOL_POLICY_RPC_DEFINITION, toolPolicyHandlers } from "./rpc"
 import type { ToolDisplaySnapshotV1 } from "../../../schema/src/tool-identity"
 import { isCodePuppyPolicyRequest } from "../../../schema/src/codepuppy-tool-policy"
@@ -508,6 +509,9 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
       else if (event.effect === "ask" && (packageCallAllows(canonicalToolIdentity(sourceFacts.identity), rules) || hook !== undefined)) event.effect = "allow"
     }
     await requestPackagePermission(event)
+    // #2000 (owner 2026-12-08): in 自动 a software install onto this Mac (software-install.ts) asks on the ordinary card, and a saved
+    // 「始终允许」 answers it just below like any other command grant. 全部批准 never asks; 请求审批 already asks; 只读 denies the shell.
+    if (event.action === "shell" && event.effect === "allow" && event.agent !== UNSANDBOXED_AGENT && isSoftwareInstall(event.resources)) event.effect = "ask"
     // #1994 (DESIGN §4.5.1): a folder / command / capability "always allow" the user saved answers an ask the engine made — in a Git
     // project the project's rules and the user-global ones, elsewhere the user-global ones. It never turns a deny into allow (managed and
     // configured denies stay), never reaches an every-time ask (a Code Puppy policy request, held above), never answers a folder write

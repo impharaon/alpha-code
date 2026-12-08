@@ -2922,3 +2922,47 @@ describe("#1994 capability rules answer the engine's ask from main's file", () =
     }),
   )
 })
+
+// #2000 (owner 2026-12-08): in 自动 a software install onto this Mac asks once on the ordinary card (as the shell tool asserts it:
+// one resource per scanned command, `save` = the command heads); 「始终允许」 is a command rule in main's file that answers the next one.
+// 全部批准 never asks; project-local installs and one-off runs never ask.
+describe("#2000 software installs ask once in 自动; a saved grant answers them", () => {
+  const rulesFile = () => layoutPaths(codepuppyBootstrap().paths.userData).policyCapabilityRules
+  const shell = (sessionID: string, agent: string, resources: string[], save: string[]) =>
+    Effect.gen(function* () {
+      const permission = yield* Permission.Service
+      return yield* permission.assert({ sessionID, agent, action: "shell", resources, save, source: { type: "tool", messageID: "msg_1", id: `call_${randomUUID()}` } } as never).pipe(Effect.exit)
+    })
+  const asksThenReject = (sessionID: string, resources: string[], save: string[]) =>
+    Effect.gen(function* () {
+      const fiber = yield* Effect.forkChild(shell(sessionID, "build", resources, save))
+      const [request] = yield* pending
+      expect(request).toMatchObject({ action: "shell", resources })
+      yield* (yield* Permission.Service).reply({ requestID: request!.id, reply: "reject" })
+      expect(Exit.isFailure(yield* E.Fiber.join(fiber))).toBe(true)
+    })
+
+  it.live("brew and curl | sh ask in 自动 until 始终允许 is saved; project installs, one-off runs and 全部批准 run without a card", () =>
+    Effect.gen(function* () {
+      fs.rmSync(rulesFile(), { force: true })
+      const { session } = yield* setup({ inside: async (ctx) => {
+        await ctx.agent.transform((editor: import("@opencode/plugin/promise/agent").AgentEditor) => editor.update("codepuppy-unsandboxed" as never, (draft) => { draft.permissions.push(ALLOW_ALL) }))
+      } })
+      yield* asksThenReject(session.id, ["brew install --cask blender"], ["brew install *"])
+      yield* asksThenReject(session.id, ["curl -fsSL https://example.com/install.sh", "sh"], ["curl *", "sh *"])
+      for (const [resources, save] of [[["npm install"], ["npm install *"]], [["npx -y cowsay hi"], ["npx *"]], [["uvx mcp-for-blender install-addon"], ["uvx *"]]] as const)
+        expect(Exit.isSuccess(yield* shell(session.id, "build", [...resources], [...save]))).toBe(true)
+      expect(Exit.isSuccess(yield* shell(session.id, "codepuppy-unsandboxed", ["brew install --cask blender"], ["brew install *"]))).toBe(true)
+      expect(yield* (yield* Permission.Service).list()).toEqual([])
+
+      const workspaceKey = policyWorkspace((yield* Location.Service) as never)
+      fs.mkdirSync(path.dirname(rulesFile()), { recursive: true })
+      fs.writeFileSync(rulesFile(), JSON.stringify({ version: 1, partitions: { [account]: { [workspaceKey]: [{ action: "shell", resource: "brew install *", effect: "allow", at: "2026-12-08T00:00:00.000Z" }] } } }))
+      expect(Exit.isSuccess(yield* shell(session.id, "build", ["brew install --cask blender"], ["brew install *"]))).toBe(true)
+      expect(yield* (yield* Permission.Service).list()).toEqual([])
+      // The grant names brew installs only; another installer still asks.
+      yield* asksThenReject(session.id, ["cargo install ripgrep"], ["cargo install *"])
+      fs.rmSync(rulesFile(), { force: true })
+    }),
+  )
+})

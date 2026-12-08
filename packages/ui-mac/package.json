@@ -1,7 +1,7 @@
 {
   "name": "ui-mac",
   "private": true,
-  "version": "0.3.3",
+  "version": "0.3.4",
   "type": "module",
   "description": "Code Puppy self-owned desktop Electron shell. The renderer is Code Puppy's own (ADR-056); the engine is reached through the native OpenCode 2 client; opencode source stays untouched.",
   "license": "MIT",

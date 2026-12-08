@@ -1,9 +1,9 @@
 {
   "schema": "codepuppy.first-party-plugins-lock.v1",
   "releaseVersion": "2026.12.07.1",
-  "gitCommit": "903a79591acf50dd7a5600230b772d9be3eb18c2",
-  "releaseManifestSha256": "665b8123ecbdeb8fb586066db788904fea0a3c3fbc05b13ceefa258183a9173d",
-  "preinstallSeedSha256": "4f8293facc945a18bb4dbbe0ba683ccc853db21f557f285301c2128607791e0b",
+  "gitCommit": "ebf0214a5ea76c8bb1bd2b817e352b56438234d0",
+  "releaseManifestSha256": "7d6e796dd300e36df81182fc342d85934953aad6131c9bf4a62867b8c236c8cf",
+  "preinstallSeedSha256": "ef25e898d79be962217afb09a27b7f8315d2d15911c1d1da4193df1713f972e4",
   "packages": [
     {
       "id": "package:core-skills",

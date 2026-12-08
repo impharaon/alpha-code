@@ -1,4 +1,4 @@
-import { For, Show, createMemo, createSignal } from "solid-js"
+import { For, Show, createMemo, createSignal, type JSX } from "solid-js"
 import {
   RECOVERY_ACTIONS,
   type RecoveryAction,
@@ -48,6 +48,14 @@ export function RecoverySurface(props: {
     props.onApplied?.(result)
   }
 
+  // 恢复页的每个动作按钮(平台给的恢复动作与窗口内的「重新加载此区域 / 关闭」)同一个样子:恢复页在设计系统外壳之外
+  // (启动期独立页面也用它),沿用本页自己的按钮样式。
+  const ActionButton = (button: { emphasis: "primary" | "secondary" | "danger"; action?: RecoveryAction; autofocus?: boolean; onClick: () => void; children: JSX.Element }) => (
+    <button type="button" data-action={button.action} data-emphasis={button.emphasis} disabled={!!submitting()} autofocus={button.autofocus} onClick={() => button.onClick()}>
+      {button.children}
+    </button>
+  )
+
   return (
     <section
       class="a-ui a-recovery"
@@ -86,22 +94,14 @@ export function RecoverySurface(props: {
                 <div class="a-recovery-actions">
                   <For each={props.incident?.plan.actions ?? []}>
                     {(action, index) => (
-                      <button
-                        type="button"
-                        data-action={action}
-                        data-emphasis={
-                          index() === 0
-                            ? "primary"
-                            : action === RECOVERY_ACTIONS.continueStartup
-                              ? "danger"
-                              : "secondary"
-                        }
-                        disabled={!!submitting()}
+                      <ActionButton
+                        action={action}
+                        emphasis={index() === 0 ? "primary" : action === RECOVERY_ACTIONS.continueStartup ? "danger" : "secondary"}
                         autofocus={index() === 0}
                         onClick={() => void submit(action)}
                       >
                         {actionLabel(action)}
-                      </button>
+                      </ActionButton>
                     )}
                   </For>
                 </div>
@@ -112,21 +112,16 @@ export function RecoverySurface(props: {
             <div class="a-recovery-actions" data-recovery-local>
               <Show when={props.onReload}>
                 {(reload) => (
-                  <button
-                    type="button"
-                    data-emphasis={(props.incident?.plan.actions.length ?? 0) === 0 ? "primary" : "secondary"}
-                    disabled={!!submitting()}
-                    onClick={() => reload()()}
-                  >
+                  <ActionButton emphasis={(props.incident?.plan.actions.length ?? 0) === 0 ? "primary" : "secondary"} onClick={() => reload()()}>
                     {t("codepuppy.error.reloadRegion")}
-                  </button>
+                  </ActionButton>
                 )}
               </Show>
               <Show when={props.onClose}>
                 {(close) => (
-                  <button type="button" data-emphasis="secondary" disabled={!!submitting()} onClick={() => close()()}>
+                  <ActionButton emphasis="secondary" onClick={() => close()()}>
                     {t("codepuppy.common.close")}
-                  </button>
+                  </ActionButton>
                 )}
               </Show>
             </div>

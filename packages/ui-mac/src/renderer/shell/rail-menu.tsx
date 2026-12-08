@@ -177,9 +177,7 @@ export function UpdaterPill(props: {
     <Show when={surface()} keyed>
       {(current) => (
         <div class="ui-updater-pill" role="status" data-status={state().status}>
-          <span class="ellipsis" title={t(current.textKey, current.params)}>
-            {t(current.textKey, current.params)}
-          </span>
+          <span class="ellipsis">{t(current.textKey, current.params)}</span>
           <Show when={current.action === "install"}>
             <Button
               size="xs"

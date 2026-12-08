@@ -5,6 +5,7 @@
 import { ErrorBoundary, type JSX } from "solid-js"
 import type { SurfaceId } from "../../shared/codepuppy-surfaces"
 import { admitSurfaceRecovery } from "./RuntimeRecoveryHost"
+import { Button } from "../design-system"
 import { t } from "../i18n"
 import "./codepuppy-boundary.css"
 
@@ -20,9 +21,9 @@ export function SurfaceBoundary(props: { surface: SurfaceId; children: JSX.Eleme
           <div class="a-ui a-boundary a-boundary--surface" data-codepuppy-surface-error="isolated" role="status">
             <span class="a-boundary-name">{t("codepuppy.error.surfaceStopped")}</span>
             <span class="a-boundary-msg">{t("codepuppy.error.recoveryPrompt")}</span>
-            <button type="button" class="a-boundary-btn" onClick={reset}>
+            <Button size="sm" onClick={reset}>
               {t("codepuppy.error.reloadRegion")}
-            </button>
+            </Button>
           </div>
         )
       }}

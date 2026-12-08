@@ -152,11 +152,21 @@ export function RailAccountMenu(props: {
  * 更新状态条:「已就绪,重启安装」等后台到达的状态始终可见;「已是最新 / 检查失败」只在用户主动检查后出现。
  * 呈现由 `updaterSurfaceFor` 穷尽映射决定。
  */
-export function UpdaterPill(props: { api: RailMenuApi; solicited: () => boolean; setSolicited: (value: boolean) => void }) {
+export function UpdaterPill(props: {
+  api: RailMenuApi
+  solicited: () => boolean
+  setSolicited: (value: boolean) => void
+  /** 每一次状态到达(含订阅回放),外壳据此判断这是不是用户要的那次检查。 */
+  onStatus?: (status: UpdaterState["status"]) => void
+}) {
   const [state, setState] = createSignal<UpdaterState>({ status: "disabled" })
   onMount(() => {
     let unsubscribe: (() => void) | undefined
-    void Promise.resolve(props.api.subscribeUpdater(setState)).then(
+    const receive = (next: UpdaterState) => {
+      props.onStatus?.(next.status)
+      setState(next)
+    }
+    void Promise.resolve(props.api.subscribeUpdater(receive)).then(
       (dispose) => (unsubscribe = typeof dispose === "function" ? dispose : undefined),
       () => undefined,
     )
@@ -167,7 +177,9 @@ export function UpdaterPill(props: { api: RailMenuApi; solicited: () => boolean;
     <Show when={surface()} keyed>
       {(current) => (
         <div class="ui-updater-pill" role="status" data-status={state().status}>
-          <span class="ellipsis">{t(current.textKey, current.params)}</span>
+          <span class="ellipsis" title={t(current.textKey, current.params)}>
+            {t(current.textKey, current.params)}
+          </span>
           <Show when={current.action === "install"}>
             <Button
               size="xs"

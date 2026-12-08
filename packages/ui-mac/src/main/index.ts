@@ -90,7 +90,8 @@ import { registerMcpIpc } from "./mcp-ipc"
 import { createMcpAppServices, mcpAppBindingKey } from "./mcp-app-services"
 import { createElectronMcpAppCarrier } from "./mcp-app-host-electron"
 import { applyPlatformCredentialsHot } from "./codepuppy-secret-files"
-import { setupAutoUpdater, showUpdaterDialog } from "./updater"
+import { setupAutoUpdater } from "./updater"
+import { CHECK_FOR_UPDATES_COMMAND } from "../shared/desktop-menu-contract"
 import { revealWindow, windowClose } from "./window-close"
 import { createMainWindow, productWindows, isRecoveryWebContents, registerRendererProtocol, setRelaunchHandler, setBackgroundColor, setDockIcon, setEngineConnection, setWslEngineConnection } from "./windows"
 import { createWslServersController } from "./wsl/servers"
@@ -903,6 +904,13 @@ const main = Effect.gen(function* () {
     current: (sessionID, requestID) => server?.permissionRequest(sessionID, requestID) ?? Promise.resolve(undefined),
   })
   const updater = setupAutoUpdater(stopSidecars)
+  // UX-10:系统菜单与窗口菜单的「检查更新」交给窗口里的更新条 —— 中文、就地显示这次检查的结果,不弹系统英文对话框。
+  const requestUpdateCheck = () => {
+    const win = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null
+    if (!win) return void updater.check()
+    if (!win.isVisible()) win.show()
+    sendMenuCommand(win, CHECK_FOR_UPDATES_COMMAND)
+  }
   const networkEgress = process.platform === "darwin" ? createNetworkEgressApproval({
     available: true, activity: networkEgressActivity,
     store: createEgressSiteStore((line) => logger.warn(line)), log: (line) => logger.warn(line),
@@ -983,7 +991,7 @@ const main = Effect.gen(function* () {
     checkAppExists: (appName) => checkAppExists(appName),
     resolveAppPath: async (appName) => resolveAppPath(appName),
     updater,
-    showUpdater: () => showUpdaterDialog(updater, true),
+    requestUpdateCheck,
     setBackgroundColor: (color) => setBackgroundColor(color),
     exportDebugLogs: () => exportDebugLogs(),
     recordFatalRendererError: (error) => writeLog("renderer", "fatal renderer error", { ...error }, "error"),
@@ -1696,9 +1704,7 @@ const main = Effect.gen(function* () {
         const win = BrowserWindow.getFocusedWindow() ?? mainWindow
         if (win) sendMenuCommand(win, id)
       },
-      checkForUpdates: () => {
-        void showUpdaterDialog(updater, true)
-      },
+      checkForUpdates: requestUpdateCheck,
       relaunch: () => {
         relaunch()
       },

@@ -6,6 +6,8 @@
 import { createMemo, createSignal, onCleanup, onMount, Show, type Accessor, type JSX } from "solid-js"
 import type { DesktopMode } from "../../shared/native-view"
 import type { WslServersPlatform } from "../../shared/wsl-types"
+import type { UpdaterState } from "../../shared/updater-types"
+import { CHECK_FOR_UPDATES_COMMAND } from "../../shared/desktop-menu-contract"
 import { AppShell as Frame, type ShellModule } from "../design-system"
 import {
   commitSidebarWidth,
@@ -101,6 +103,20 @@ export function AppShell(props: AppShellProps) {
   const [paletteOpen, setPaletteOpen] = createSignal(false)
   const [installed, setInstalled] = createSignal<readonly InstalledEntry[]>([])
   const [solicited, setSolicited] = createSignal(false)
+  // UX-10:「已是最新 / 检查失败」只回应用户这一次的检查。点「检查更新」(头像菜单或系统菜单)记下一次请求;
+  // 下一次「正在检查」接住它(检查早已在跑时由那次结果接住),用完即清 —— 之后后台定时检查的结果不再冒出来。
+  let checkRequested = false
+  const checkUpdates = () => {
+    checkRequested = true
+    setSolicited(true)
+    rail().checkUpdates()
+  }
+  const updaterStatus = (status: UpdaterState["status"]) => {
+    if (status === "checking") {
+      setSolicited(checkRequested)
+      checkRequested = false
+    } else if (status !== "downloading" && status !== "installing") checkRequested = false
+  }
   const rail = () => props.railApi ?? windowRailMenuApi()
   const mac = () => props.mac ?? /mac/i.test(navigator.platform)
 
@@ -144,6 +160,7 @@ export function AppShell(props: AppShellProps) {
     { id: "mode.automations", title: "切到自动化", keybind: keybind("mode.automations"), onSelect: () => setShellMode("automations") },
     { id: "common.goBack", title: "后退", hidden: !props.onGoBack, onSelect: () => props.onGoBack?.() },
     { id: "common.goForward", title: "前进", hidden: !props.onGoForward, onSelect: () => props.onGoForward?.() },
+    { id: CHECK_FOR_UPDATES_COMMAND, title: "检查更新", hidden: true, onSelect: checkUpdates },
   ])
 
   const openSession = (session: CodePuppySession) => {
@@ -246,7 +263,7 @@ export function AppShell(props: AppShellProps) {
         }
         topbarRight={
           <>
-            <UpdaterPill api={rail()} solicited={solicited} setSolicited={setSolicited} />
+            <UpdaterPill api={rail()} solicited={solicited} setSolicited={setSolicited} onStatus={updaterStatus} />
             <TopbarRight chat={shellMode() === "chat"} activity={activity} sessionMenu={props.sessionMenu} />
           </>
         }
@@ -256,7 +273,7 @@ export function AppShell(props: AppShellProps) {
         rightRail={shellMode() === "chat" ? props.rightRail?.() : undefined}
         railFooter={
           <RailAccountMenu
-            api={{ ...rail(), checkUpdates: () => (setSolicited(true), rail().checkUpdates()) }}
+            api={{ ...rail(), checkUpdates }}
             colorScheme={theme.colorScheme}
             setColorScheme={theme.setColorScheme}
             onOpenSettings={() => setShellMode("settings")}

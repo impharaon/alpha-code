@@ -1316,15 +1316,17 @@ describe("窄栏更新状态条(REQ-147)", () => {
       auth: { subscribe: () => () => {}, getState: async () => ({ status: "logged-out", mode: "byok" }) },
       activity: { snapshot: async () => ({ revision: 0, items: [] }), onUpdate: () => () => {}, cancel: async () => ({ ok: true }) },
     }
-    const { CommandProvider } = await import("../src/renderer/stores/commands")
+    const { CommandProvider, useCommand } = await import("../src/renderer/stores/commands")
     const { ThemeProvider } = await import("../src/renderer/stores/theme")
     const shell = await import("../src/renderer/shell/index")
     shell.setShellMode("chat")
     const projects = { store: { projects: [], ready: true, error: false }, reload: async () => {} } as never
+    let commands: ReturnType<typeof useCommand> | undefined
     mount(() =>
       CommandProvider({
         mac: true,
         get children() {
+          commands = useCommand()
           return ThemeProvider({
             defaultThemeId: "codepuppy",
             get children() {
@@ -1357,6 +1359,11 @@ describe("窄栏更新状态条(REQ-147)", () => {
     await flush(5)
     return {
       calls,
+      /** 系统菜单的命令经 MenuCommandBridge 进来,就是 trigger(id, "menu")。 */
+      menu: async (id: string) => {
+        commands!.trigger(id, "menu")
+        await flush(5)
+      },
       push: async (state: UpdaterState) => {
         expect(push, "窄栏应已订阅更新状态").toBeDefined()
         push!(state)
@@ -1419,6 +1426,33 @@ describe("窄栏更新状态条(REQ-147)", () => {
 
   test("反例:未主动检查时 up-to-date 不显示(可见性由映射门控,不是常亮)", async () => {
     await mountShell({ status: "up-to-date" })
+    expect(pill()).toBeNull()
+  })
+
+  // UX-10:过去系统菜单「检查更新」弹的是系统英文对话框(No Updates / Update Ready);头像菜单点过一次之后,
+  // 「主动检查过」永远为真,后台每十分钟一次的检查结果也冒出来。
+  test("UX-10 系统菜单「检查更新」:窗口里的更新条就地给中文结果;之后后台检查的结果不再冒出来", async () => {
+    const shell = await mountShell()
+    await shell.menu("app.checkForUpdates")
+    expect(shell.calls.check, "系统菜单的「检查更新」没交给窗口").toBe(1)
+    await shell.push({ status: "checking" })
+    expect(text(pill())).toBe("正在检查更新…")
+    await shell.push({ status: "up-to-date" })
+    expect(text(pill())).toBe("已是最新版本")
+    await shell.push({ status: "checking" })
+    expect(pill(), "后台检查不该显示").toBeNull()
+    await shell.push({ status: "up-to-date" })
+    expect(pill(), "后台检查的「已是最新」不该显示").toBeNull()
+  })
+
+  test("UX-10 检查早已在跑时点「检查更新」:那次的结果照样显示;再往后的后台检查不显示", async () => {
+    const shell = await mountShell({ status: "checking" })
+    expect(pill()).toBeNull()
+    await shell.menu("app.checkForUpdates")
+    await shell.push({ status: "error", message: "网络断开" })
+    expect(text(pill())).toContain("网络断开")
+    await shell.push({ status: "checking" })
+    await shell.push({ status: "error", message: "网络断开" })
     expect(pill()).toBeNull()
   })
 })

@@ -75,7 +75,7 @@ import { applyDownloadedModelCatalog, registerModelsIpcHandlers } from "./models
 import { onDownloadedCatalogChanged, requestCatalogRefresh } from "./catalog-refresher"
 import { registerProviderIpcHandlers } from "./provider-ipc"
 import { setProviderLifecycleDeps } from "./provider-lifecycle"
-import { forwardInitializationFailure, initializationSettled } from "./initialization"
+import { forwardInitializationFailure, openWindowFirst } from "./initialization"
 import { exportDebugLogs, initCrashReporter, initLogging, serverLogRoots, startNetLog, write as writeLog } from "./logging"
 import { getStore } from "./store"
 import { CLOUD_AWAITING_ADMISSION_KEY, CLOUD_PENDING_RUNS_KEY } from "./store-keys"
@@ -1495,19 +1495,16 @@ const main = Effect.gen(function* () {
     }
   }).pipe(forwardInitializationFailure(serverReady), Effect.forkChild)
 
-  // A1 (window-first): open the window as soon as the sidecar has spawned (serverReady settles) rather
-  // than blocking on the health probe, which can lag many seconds under a slow sidecar / MCP
-  // storm. The renderer shows a splash and gates on this same serverReady via awaitInitialization;
-  // the boot generation terminal (ready/failed) runs on a detached promise chain armed at spawn
-  // time (armBootGenerationTerminal, #577) that survives this fiber tree ending — including a
-  // spawn that fails before health exists. Awaiting serverReady (not zero-wait) keeps the forked spawn alive to
-  // completion; we ignore its failure so the window still opens to surface the connection error,
-  // matching the prior behavior.
-  yield* initializationSettled(serverReady)
-
-  // Deep-link stream ownership is attached inside createMainWindow — for this window and for every
-  // one the `window.new` menu action creates — so no window can exist unwired. See deep-links.ts.
-  mainWindow = createMainWindow()
+  // A1 (window-first), #2000 F8: open the window now, while the engine starts — it used to wait for the engine's ready
+  // message (5–8 s). The renderer shows its starting splash and gates on this same serverReady via awaitInitialization;
+  // the boot generation terminal (ready/failed) runs on a detached promise chain armed at spawn time
+  // (armBootGenerationTerminal, #577). Boot then waits for serverReady to settle (not zero-wait), which keeps the forked
+  // spawn alive to completion and holds the steps below until the engine is up; a failure still leaves the window open
+  // to surface the connection error. Deep-link stream ownership is attached inside createMainWindow — for this window
+  // and for every one the `window.new` menu action creates — so no window can exist unwired. See deep-links.ts.
+  yield* openWindowFirst(serverReady, () => {
+    mainWindow = createMainWindow()
+  })
 
   // #1994 §4.2.1:启动时的一次性外部导入弹窗已退役;导入改为定制中心「添加 ▾ → 从本机其他工具导入」的显式入口。
 

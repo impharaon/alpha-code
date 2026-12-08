@@ -50,6 +50,8 @@ import { codePuppyWebSearchFailureOf } from "./exa-websearch"
 import { buildHubInstallReply, buildHubInstallSubjectReply, buildHubRequestReply, buildHubViewReply, buildSourcesSearchReply } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
 import { activate, it, packageIt, recordingMcp } from "./plugin-host.harness"
 import { testEffect } from "../../core/test/lib/effect.ts"
+import { emptyMcp } from "../../core/test/fixture/mcp.ts"
+import { Mcp } from "../../core/src/mcp/index.ts"
 import { tempGlobalLayer } from "../../core/test/fixture/global"
 import { makePluginTestLayer } from "../../core/test/plugin/fixture.ts"
 import { CODEPUPPY_DOCS_PROMPT, CODEPUPPY_EXPLORE_PROMPT } from "./codepuppy-prompts"
@@ -4365,6 +4367,83 @@ it.live("#1963 mcp.transform records only the redefined server names, its durati
   expect(records.some((record) => record.servers.includes("codepuppy-word"))).toBe(true)
   expect(recorded.join("\n")).not.toContain(location.directory)
   expect(recorded.join("\n")).not.toContain(resources)
+}))
+
+// #2000 F2: the engine runs MCP transforms synchronously (plugin/promise/adapter.ts drops the callback's promise) and keeps
+// the definition a rebuild returned. Here the MCP service rebuilds like that: fresh servers, every transform run, the result
+// recorded the moment the rebuild returns; reload rebuilds. Main is a fake parentPort that answers the document requests.
+// Red on 08c18a2c30: the transform awaited the document Python environment, so no rebuild ever returned with it (it was
+// written into a definition the engine already held, and the next rebuild read the Office server as changed).
+it.live("#2000 F2 a rebuild returns the Office server with its document Python environment, and the next rebuild returns the same definition", () => Effect.gen(function* () {
+  const holder = globalThis as Record<symbol, unknown>
+  const savedState = holder[PROCESS_STATE_KEY]
+  const pythonHost = join(scratch, "python-host", "host.json")
+  const listeners: Array<(event: { data: unknown }) => void> = []
+  const port = {
+    postMessage: (message: { type?: string; id?: number; sidecarGeneration?: number; request?: { operation?: string } }) => queueMicrotask(() => {
+      if (message.type !== "codepuppy.document.host.request") return
+      const value = message.request?.operation === "python-environment" ? { CODEPUPPY_DOCUMENT_HOST: pythonHost } : null
+      for (const listener of listeners) listener({ data: { type: "codepuppy.document.host.reply", id: message.id, sidecarGeneration: message.sidecarGeneration, ok: true, value } })
+    }),
+    on: (_event: string, listener: (event: { data: unknown }) => void) => void listeners.push(listener),
+  }
+  delete holder[PROCESS_STATE_KEY]
+  ;(process as unknown as { parentPort?: unknown }).parentPort = port
+  yield* Effect.addFinalizer(() => Effect.sync(() => {
+    delete (process as unknown as { parentPort?: unknown }).parentPort
+    holder[PROCESS_STATE_KEY] = savedState
+    delete holder[Symbol.for("codepuppy.document.host")]
+    delete holder[Symbol.for("codepuppy.ext.document-host-bridge")]
+  }))
+  // The bundled declaration of the Word server, bound to its protected code (the shape main ships in office-mcp/tools.json).
+  const resources = join(scratch, "f2-resources")
+  mkdirSync(join(resources, "office-mcp"), { recursive: true })
+  writeFileSync(join(resources, "office-mcp", "server.py"), "# bundled server\n")
+  const manifest = join(resources, "office-mcp", "tools.json")
+  writeFileSync(manifest, JSON.stringify({ formats: { word: { command: codepuppyOfficeInstallCommand("word"), environment: {}, cwd: null, codeSha256: { "office-mcp/server.py": createHash("sha256").update("# bundled server\n").digest("hex") }, tools: [{ name: "read_docx", inputSchema: { type: "object" } }] } } }))
+  const pin = { id: "libreoffice/darwin-arm64/26.8.3", family: "libreoffice", target: "darwin-arm64", version: "26.8.3", originUrl: "https://example.test/lo.dmg", sha256: "a".repeat(64), bytes: 1, provenanceUrl: "https://example.test/release" } as const
+  env({}, { officeMcpManifest: manifest, sidecarGeneration: 2, documents: { python: process.execPath, assets: scratch, templates: scratch, documentRuntimeRoot: join(scratch, "document-runtime"), verify: join(scratch, "verify.py"), render: join(scratch, "render.py"), recalculate: join(scratch, "recalculate.py"), libreoffice: [pin] } })
+  const location = yield* Location.Service
+  mkdirSync(join(location.directory, ".codepuppy"), { recursive: true })
+  const command = codepuppyOfficeInstallCommand("word").map((value) => value.replaceAll("{codepuppyResources}", resources).replaceAll("{workspace}", location.directory))
+  writeFileSync(join(location.directory, ".codepuppy/codepuppy.jsonc"), JSON.stringify({ mcp: { "codepuppy-word": { type: "local", command } } }))
+  decide(location.directory, true)
+
+  const callbacks: Array<(editor: unknown) => void> = []
+  const returned: string[] = []
+  const rebuild = () => {
+    const servers = new Map<string, unknown>()
+    const editor = {
+      list: () => Array.from(servers),
+      get: (name: string) => servers.get(name),
+      set: (name: string, config: unknown) => void servers.set(name, structuredClone(config)),
+      update: (name: string, update: (config: unknown) => void) => {
+        const current = servers.get(name)
+        if (current) update(current)
+      },
+      remove: (name: string) => void servers.delete(name),
+    }
+    for (const callback of callbacks) callback(editor)
+    returned.push(JSON.stringify(servers.get("codepuppy-word") ?? null))
+  }
+  const service = Mcp.Service.of({
+    ...emptyMcp,
+    transform: (callback: (editor: unknown) => void) => Effect.sync(() => {
+      callbacks.push(callback)
+      rebuild()
+      return { dispose: Effect.void }
+    }),
+    reload: () => Effect.sync(rebuild),
+  } as unknown as Parameters<typeof Mcp.Service.of>[0])
+  yield* activate(CodePuppyExt, { mcp: { service } as never })
+
+  const carries = (definition: string | undefined) => definition !== undefined && (JSON.parse(definition) as { environment?: Record<string, string> } | null)?.environment?.CODEPUPPY_DOCUMENT_HOST === pythonHost
+  for (let attempt = 0; attempt < 100 && !carries(returned.at(-1)); attempt++)
+    yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 10)))
+  expect(carries(returned.at(-1))).toBe(true)
+  const settled = returned.at(-1)
+  yield* Effect.sync(rebuild)
+  expect(returned.at(-1)).toBe(settled)
 }))
 
 it.live("model timeout tail includes post-activation config providers, preserves explicit values and replays on plugin.updated", () =>

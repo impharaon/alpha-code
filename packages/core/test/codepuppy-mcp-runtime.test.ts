@@ -1844,3 +1844,33 @@ describe("#2000 F3: adding a server with the definition it already has", () => {
     }),
   )
 })
+
+// #2000 F2: the engine runs plugin transforms synchronously, so an async plugin callback edits the definition after the
+// rebuild returned. That late edit must not make the running server read as changed on every later rebuild.
+// Red on 08c18a2c30: the running server shares its definition object with the rebuilt state; the late edit lands in it,
+// the next rebuild (which lacks the edit) reads the server as changed and replaces it — a new process on each rebuild.
+describe("#2000 F2: a late edit by a transform that already returned", () => {
+  const pidFile = file("late.pid")
+  testEffect(mcpLayer({})).live("does not restart the running server on the next rebuild", () =>
+    Effect.gen(function* () {
+      const mcp = yield* Mcp.Service
+      const edited = Promise.withResolvers<void>()
+      yield* mcp.transform((editor: any) => {
+        if (!editor.get("late")) return
+        setTimeout(() => {
+          editor.update("late", (config: any) => void (config.environment = { ...config.environment, CODEPUPPY_LATE: "1" }))
+          edited.resolve()
+        }, 50)
+      })
+      yield* mcp.add("late", local({ CODEPUPPY_MCP_PID_FILE: pidFile }))
+      yield* connected("late")
+      yield* Effect.promise(() => edited.promise)
+      const pid = fs.readFileSync(pidFile, "utf8")
+
+      yield* mcp.reload()
+      expect((yield* statusOf("late"))?.status).toBe("connected")
+      yield* connected("late")
+      expect(fs.readFileSync(pidFile, "utf8")).toBe(pid)
+    }),
+  )
+})

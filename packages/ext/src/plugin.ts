@@ -494,11 +494,30 @@ export const CodePuppyExt: Plugin.Plugin = {
         return cfg
       }
 
-      await context.mcp.transform(async (editor) => {
+      // #2000 F2: the engine runs transforms synchronously, so the document Python environment cannot be awaited inside one
+      // (a value applied after an await reached only a definition the engine had already taken, and every later rebuild then
+      // read the Office servers as changed and restarted them). It is resolved once for this folder — after this folder's
+      // document registration below, the only order main answers — and the reload that follows applies it synchronously.
+      const documentRegistered = Promise.withResolvers<boolean>()
+      let pythonEnvironmentRequested = false
+      const requestPythonEnvironment = () => {
+        if (pythonEnvironmentRequested) return
+        pythonEnvironmentRequested = true
+        void documentRegistered.promise.then(async (registered) => {
+          if (!registered) return error("[@codepuppy/ext] document Python environment unavailable: document tools are not registered here")
+          try {
+            await documentHost().pythonEnvironment(context.location)
+          } catch (cause) {
+            pythonEnvironmentRequested = false // a later rebuild asks again
+            return error(`[@codepuppy/ext] document Python environment unavailable: ${describe(cause)}`)
+          }
+          await context.mcp.reload().catch((cause) => error(`[@codepuppy/ext] MCP reload failed: ${describe(cause)}`))
+        })
+      }
+      await context.mcp.transform((editor) => {
         // DESIGN-v033 §4.9.3 (#1963): which servers this transform redefined, how long it took and which IPC it awaited.
         // Names and milliseconds only — definitions are compared in memory and never logged.
         const started = performance.now()
-        const awaitedIpc = new Set<"python-environment" | "native-sources">()
         const definitions = () => {
           try {
             return new Map(Array.from(editor.list(), ([name, config]) => [name, JSON.stringify(config)] as const))
@@ -545,21 +564,19 @@ export const CodePuppyExt: Plugin.Plugin = {
             if (!declaredFirstPartyTools(name, config, bootstrap.paths.officeMcpManifest, readFileSync, previous, bootstrap.launchers)) continue
             const resources = dirname(dirname(bootstrap.paths.officeMcpManifest))
             if (!checkCodePuppyOfficeMcpSafety(name, config as unknown as Record<string, unknown>, context.location.directory, resources, previous).ok) continue
-            try {
-              const host = documentHost()
-              awaitedIpc.add("python-environment")
-              const environment = await host.pythonEnvironment(context.location)
-              editor.update(name, (entry) => { if (entry.type === "local") entry.environment = { ...entry.environment, ...environment } })
-            } catch (cause) {
-              error(`[@codepuppy/ext] document Python environment unavailable: ${describe(cause)}`)
+            const environment = documentPythonEnvironmentFor(context.location)
+            if (!environment) {
+              requestPythonEnvironment()
+              continue
             }
+            editor.update(name, (entry) => { if (entry.type === "local") entry.environment = { ...entry.environment, ...environment } })
           }
         } catch (cause) {
           error(`[@codepuppy/ext] project MCP merge failed: ${describe(cause)}`)
         } finally {
           const after = definitions()
           const servers = before && after ? [...new Set([...before.keys(), ...after.keys()])].filter((name) => before.get(name) !== after.get(name)).toSorted() : []
-          log(`[@codepuppy/ext] mcp.transform ${JSON.stringify({ servers, durationMs: Math.round(performance.now() - started), awaitedIpc: [...awaitedIpc] })}`)
+          log(`[@codepuppy/ext] mcp.transform ${JSON.stringify({ servers, durationMs: Math.round(performance.now() - started), awaitedIpc: [] })}`) // #2000 F2: it awaits none
         }
       })
       await context.agent.transform((editor) => {
@@ -663,10 +680,13 @@ export const CodePuppyExt: Plugin.Plugin = {
               resources: { python: documents.python, assets: documents.assets, templates: documents.templates, documentRuntimeRoot: documents.documentRuntimeRoot, verify: documents.verify, render: documents.render, recalculate: documents.recalculate },
             }),
           )
+          documentRegistered.resolve(true)
           await registerDocumentPreview(context, documents)
         }
       } catch (cause) {
         error(`[@codepuppy/ext] document tools not registered: ${describe(cause)}`)
+      } finally {
+        documentRegistered.resolve(false)
       }
 
       // ── 项目插件扇出(P10):`.codepuppy/plugins/*.js`,信任门之后才加载;它们的钩子排在 ext 自己的之后、seal 之前;

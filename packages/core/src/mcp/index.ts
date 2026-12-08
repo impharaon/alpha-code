@@ -770,7 +770,11 @@ export const layer = (options?: Options) =>
       })
       // codepuppy ── end
 
-      const makeEntry = (name: ServerName, config: Mcp.ServerConfig, started: number): ServerEntry => {
+      const makeEntry = (name: ServerName, source: Mcp.ServerConfig, started: number): ServerEntry => {
+        // codepuppy(#2000 F2): the entry owns its definition. A transform that edits after it returned (an async plugin
+        // callback) reaches only the rebuilt state, never the running server's copy, so the next rebuild does not read the
+        // running server as changed and restart it.
+        const config = cloneConfig(source) as Mcp.ServerConfig
         // codepuppy(#1565, #1760) ── one verified declaration feeds both the eager tool list and the trusted launch context.
         const bootstrap = tryCodePuppyBootstrap()
         const firstParty = declaredFirstPartyTools(name, config, bootstrap?.paths.officeMcpManifest, readFileSync, documentPythonEnvironmentFor(location), bootstrap?.launchers)

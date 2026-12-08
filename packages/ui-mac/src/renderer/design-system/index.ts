@@ -4,7 +4,7 @@
 export * from "./contracts"
 export * from "./cross-cutting"
 export * from "./icons"
-export { comboFromEvent, findConflict, isMacPlatform, shortcutKeys, type KeyEventLike } from "./shortcut"
+export { comboFromEvent, findConflict, isMacPlatform, shortcutKeys, shortcutMainKey, type KeyEventLike } from "./shortcut"
 export { initialValues, parseFormSchema, submittedValues, validateForm, type FieldSpec, type FormValue, type FormValues, type ParsedSchema, type SubmittedValue } from "./schema-form"
 
 // Tier 1 原子

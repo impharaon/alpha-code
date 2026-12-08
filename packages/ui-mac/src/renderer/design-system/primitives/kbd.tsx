@@ -1,7 +1,7 @@
 // Kbd / ShortcutRecorder / DropZone。
 import { createSignal, For, Show, type JSX } from "solid-js"
 import { Icon } from "../icons"
-import { comboFromEvent, findConflict, heldModifiers, isMacPlatform, isUsableShortcutKey, shortcutKeys } from "../shortcut"
+import { comboFromEvent, findConflict, heldModifiers, isMacPlatform, isUsableShortcutKey, shortcutKeys, shortcutMainKey } from "../shortcut"
 
 const MAC = typeof navigator !== "undefined" && isMacPlatform(navigator.platform)
 
@@ -60,7 +60,7 @@ export function ShortcutRecorder(props: {
     const combo = comboFromEvent(event, mac())
     if (!combo) return setHeld(heldModifiers(event, mac()))
     setHeld("")
-    if (!isUsableShortcutKey(event.key)) return (setConflict(undefined), setUnusable(true))
+    if (!isUsableShortcutKey(shortcutMainKey(event))) return (setConflict(undefined), setUnusable(true))
     setUnusable(false)
     const clash = findConflict(combo, (props.bindings ?? []).filter((b) => b.combo !== props.value))
     if (clash) return setConflict(clash)

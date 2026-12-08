@@ -47,3 +47,22 @@ test("停止回答与右栏开合有快捷键行,默认键按下去命中各自�
   expect(press(".")).toBe("session.stop")
   expect(press("B", true)).toBe("rail.toggle")
 })
+
+test("⌥ 组合按物理键位命中:macOS 上 ⌥A 打出 å、⌥E 是死键、俄文布局打出 ф,都照样命中;拉丁布局按印的字母算", () => {
+  const options = [
+    { id: "alt.a", title: "A", keybind: "alt+a" },
+    { id: "alt.e", title: "E", keybind: "alt+e" },
+    { id: "alt.period", title: "句点", keybind: "alt+period" },
+    { id: "mod.a", title: "全选", keybind: "mod+a" },
+  ]
+  const press = (key: string, code: string, mods: { altKey?: boolean; metaKey?: boolean }) =>
+    commandForKey(options, { key, code, metaKey: false, ctrlKey: false, shiftKey: false, altKey: false, ...mods }, true, true)?.id
+  // 在输入框里(editable = true)也要命中:带修饰键的组合本来就在输入框里生效。
+  expect(press("å", "KeyA", { altKey: true })).toBe("alt.a")
+  expect(press("Dead", "KeyE", { altKey: true })).toBe("alt.e")
+  expect(press("≥", "Period", { altKey: true })).toBe("alt.period")
+  expect(press("ф", "KeyA", { metaKey: true })).toBe("mod.a")
+  // AZERTY:印着 A 的键在 QWERTY 的 Q 位上 —— 按印的字母,不按键位。
+  expect(press("a", "KeyQ", { metaKey: true })).toBe("mod.a")
+  expect(press("q", "KeyA", { metaKey: true })).toBeUndefined()
+})

@@ -6,6 +6,7 @@
 // 是 ⌘、其他平台是 Ctrl。输入框内不带修饰键的按键不触发命令;强模态在场时整体不响应(焦点在对话框里)。
 import { createContext, createSignal, onCleanup, getOwner, useContext, type Accessor, type ParentProps } from "solid-js"
 import { modalPresent } from "../codepuppy-ui/modal-presence"
+import { shortcutMainKey } from "../design-system/shortcut"
 
 export const PALETTE_COMMAND_ID = "command.palette"
 
@@ -25,7 +26,7 @@ export type CommandOption = {
 
 export type Keybind = { key: string; ctrl: boolean; meta: boolean; shift: boolean; alt: boolean }
 
-type KeyEventLike = Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "shiftKey" | "altKey">
+type KeyEventLike = Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "shiftKey" | "altKey"> & { code?: string }
 
 function normalizeKey(key: string) {
   if (key === ",") return "comma"
@@ -52,7 +53,8 @@ export function parseKeybind(config: string | undefined, mac: boolean): Keybind[
 }
 
 export function matchKeybind(keybinds: readonly Keybind[], event: KeyEventLike) {
-  const key = normalizeKey(event.key)
+  // 主键按布局无关的键取:macOS 上 ⌥A 的 event.key 是 å,按它比对 alt+a 永远不中(#2000)。
+  const key = normalizeKey(shortcutMainKey(event))
   return keybinds.some(
     (kb) => kb.key === key && kb.ctrl === event.ctrlKey && kb.meta === event.metaKey && kb.shift === event.shiftKey && kb.alt === event.altKey,
   )

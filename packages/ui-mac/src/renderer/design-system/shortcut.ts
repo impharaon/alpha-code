@@ -1,6 +1,6 @@
 // 快捷键组合的纯逻辑:写法统一为 `Mod+Shift+K`(Mod = macOS ⌘ / 其它平台 Ctrl),显示时按平台换成键帽符号。
 
-export type KeyEventLike = { key: string; metaKey: boolean; ctrlKey: boolean; altKey: boolean; shiftKey: boolean }
+export type KeyEventLike = { key: string; code?: string; metaKey: boolean; ctrlKey: boolean; altKey: boolean; shiftKey: boolean }
 
 const MODIFIER_KEYS = new Set(["Meta", "Control", "Alt", "Shift", "OS"])
 const ORDER = ["Mod", "Ctrl", "Alt", "Shift"] as const
@@ -30,6 +30,39 @@ export function isUsableShortcutKey(key: string): boolean {
   return !UNUSABLE_KEYS.has(key)
 }
 
+/** 物理键位 → 主键(布局里没有可见字符时用)。 */
+const CODE_KEY: Record<string, string> = {
+  Comma: ",",
+  Period: ".",
+  Slash: "/",
+  Semicolon: ";",
+  Quote: "'",
+  BracketLeft: "[",
+  BracketRight: "]",
+  Backslash: "\\",
+  Minus: "-",
+  Equal: "=",
+  Backquote: "`",
+  Space: " ",
+}
+
+/**
+ * 这次按键的主键。当前布局打出一个可见 ASCII 字符就用它(QWERTY 以外的拉丁布局按印在键上的字母算);
+ * 打不出来时按物理键位取:macOS 上 ⌥ 把字母变成 å / ∂、⌥E 是死键,非拉丁布局打出 ф —— 这些都落回 A / E。
+ * 输入法正在组合(Process)不换:那一下是输入法的,不是快捷键。
+ */
+export function shortcutMainKey(event: { key: string; code?: string }): string {
+  if (/^[\x21-\x7e]$/.test(event.key)) return event.key
+  // 具名键(Enter、ArrowUp、Process…)原样;死键与认不出的键、非 ASCII 字符按键位。
+  if ([...event.key].length > 1 && event.key !== "Dead" && event.key !== "Unidentified") return event.key
+  const code = event.code ?? ""
+  const letter = /^Key([A-Z])$/.exec(code)
+  if (letter) return letter[1]!.toLowerCase()
+  const digit = /^Digit([0-9])$/.exec(code)
+  if (digit) return digit[1]!
+  return CODE_KEY[code] ?? event.key
+}
+
 /** 正在按住的修饰键(录制时先显示出来,让人知道在听)。 */
 export function heldModifiers(event: KeyEventLike, mac: boolean): string {
   const parts: string[] = []
@@ -48,7 +81,8 @@ export function comboFromEvent(event: KeyEventLike, mac: boolean): string | null
   if (mac && event.ctrlKey) parts.push("Ctrl")
   if (event.altKey) parts.push("Alt")
   if (event.shiftKey) parts.push("Shift")
-  const key = event.key.length === 1 ? event.key.toUpperCase() : event.key
+  const main = shortcutMainKey(event)
+  const key = main.length === 1 ? main.toUpperCase() : main
   return [...parts, key].join("+")
 }
 

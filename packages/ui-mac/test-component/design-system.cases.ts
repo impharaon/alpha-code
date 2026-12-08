@@ -570,6 +570,12 @@ describe("ShortcutRecorder(UX-16)", () => {
     await flush()
     expect(changes).toEqual(["Mod+J"])
     expect(box.classList.contains("is-conflict")).toBe(false)
+    // macOS 上 ⌥E 是死键,但它有键位:录成 Alt+E,不说「不能用」。
+    click(box)
+    await flush()
+    press("Dead", { altKey: true, code: "KeyE" })
+    await flush()
+    expect(changes).toEqual(["Mod+J", "Alt+E"])
   })
 })
 

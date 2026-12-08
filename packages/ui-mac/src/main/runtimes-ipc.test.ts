@@ -77,8 +77,15 @@ test("status: missing until installed; LibreOffice is ready only when the verifi
   fs.writeFileSync(path.join(current, "document-runtime.json"), JSON.stringify({ pinId: "libreoffice/darwin-arm64/lo-1", pinSha256: "a".repeat(64) }))
   expect(byId(runtimes.status(), "libreoffice")).toMatchObject({ state: "missing" })
   fs.mkdirSync(path.join(current, "LibreOffice/Contents/MacOS"), { recursive: true })
-  fs.writeFileSync(path.join(current, "LibreOffice/Contents/MacOS/soffice"), "")
-  expect(byId(runtimes.status(), "libreoffice")).toEqual({ id: "libreoffice", state: "ready", version: "1.0", bytes: 10, actions: [] })
+  fs.writeFileSync(path.join(current, "LibreOffice/Contents/MacOS/soffice"), "x".repeat(200))
+  fs.mkdirSync(path.join(current, "LibreOffice/Contents/Frameworks"), { recursive: true })
+  fs.writeFileSync(path.join(current, "LibreOffice/Contents/Frameworks/lib.dylib"), "y".repeat(300))
+  // #2000 样张 #settings-memory-storage「LibreOffice 7.6.2 · 412 MB」:装好了写盘上实占(解压出来的整个目录),不是下载包的大小。
+  const marker = fs.statSync(path.join(current, "document-runtime.json")).size
+  expect(byId(runtimes.status(), "libreoffice")).toEqual({ id: "libreoffice", state: "ready", version: "1.0", bytes: marker + 500, actions: [] })
+  // 归档还留着:一起算(它也占着盘)。
+  fs.writeFileSync(archive, "0123456789")
+  expect(byId(runtimes.status(), "libreoffice")).toMatchObject({ bytes: marker + 500 + 10 })
   expect(byId(setup("win32").runtimes.status(), "wsl")).toMatchObject({ actions: ["open-settings"] })
 })
 

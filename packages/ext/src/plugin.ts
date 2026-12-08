@@ -567,7 +567,7 @@ export const CodePuppyExt: Plugin.Plugin = {
         } finally {
           const after = definitions()
           const servers = before && after ? [...new Set([...before.keys(), ...after.keys()])].filter((name) => before.get(name) !== after.get(name)).toSorted() : []
-          log(`[@codepuppy/ext] mcp.transform ${JSON.stringify({ servers, durationMs: Math.round(performance.now() - started), awaitedIpc: [] })}`) // #2000 F2: it awaits none
+          log(`[@codepuppy/ext] mcp.transform ${JSON.stringify({ servers, durationMs: Math.round(performance.now() - started) })}`)
         }
       })
       await context.agent.transform((editor) => {

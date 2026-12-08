@@ -4336,7 +4336,7 @@ it.live("an unavailable document projection leaves the merged project Office MCP
 
 // DESIGN-v033 §4.9.3 point 3 (#1963): red if the transform stops recording, records a definition value (the merged
 // command carries the workspace and resource paths), or misses the server it redefined.
-it.live("#1963 mcp.transform records only the redefined server names, its duration and the IPC it awaited", () => Effect.gen(function* () {
+it.live("#1963 mcp.transform records only the redefined server names and its duration", () => Effect.gen(function* () {
   const resources = realpathSync(join(import.meta.dir, "../../ui-mac/resources"))
   env({}, { officeMcpManifest: join(resources, "../src/main/fixtures/office-mcp/tools.json") })
   const location = yield* Location.Service
@@ -4360,9 +4360,9 @@ it.live("#1963 mcp.transform records only the redefined server names, its durati
   const records = recorded.map((line) => JSON.parse(line.slice(prefix.length)))
   expect(records.length).toBeGreaterThan(0)
   for (const record of records) {
-    expect(Object.keys(record).toSorted()).toEqual(["awaitedIpc", "durationMs", "servers"])
+    // #2000 F2: the transform awaits no IPC any more, so the record no longer carries `awaitedIpc`.
+    expect(Object.keys(record).toSorted()).toEqual(["durationMs", "servers"])
     expect(typeof record.durationMs).toBe("number")
-    expect(record.awaitedIpc.every((ipc: string) => ipc === "python-environment" || ipc === "native-sources")).toBe(true)
   }
   expect(records.some((record) => record.servers.includes("codepuppy-word"))).toBe(true)
   expect(recorded.join("\n")).not.toContain(location.directory)

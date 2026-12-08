@@ -365,49 +365,52 @@ export function SessionComposerDock(props: {
 
   return (
     <div class="a-swk-dock" data-codepuppy-session-dock>
-      <SessionNetworkEgressCards
-        identity={identity}
-        visible={() => shellMode() === "chat"}
-        descendants={(sessionID) => pending.descendants(sessionID)}
-      />
-      <Show when={question()} keyed>
-        {(request) => (
-          <SessionQuestionCard
-            request={request}
-            identity={identity}
-            accepts={props.live.accepts}
-            client={() => sync.client}
-            within={pending.within}
-            source={sourceOf(request.sessionID)}
-          />
-        )}
-      </Show>
-      <SessionDock
-        subagents={subagents()}
-        elicitations={elicitation() ? [elicitation()!] : []}
-        onElicitationReply={(request, reply) => replyElicitation(request)(reply)}
-        forms={form() ? [form()!] : []}
-        onFormReply={answerForm}
-        onFormCancel={dismissForm}
-        sourceOf={sourceOf}
-        queued={queued()}
-        queuedPending={queuedPending()}
-        queuedErrors={visibleQueuedErrors()}
-        onQueuedAction={(id, action) =>
-          action === "take-back"
-            ? takeBack(id)
-            : action === "send-now"
-              ? queuedAction((queue) => queue.sendNow(id), { id, message: "没能立即发送" })
-              : queuedAction((queue) => queue.remove(id), { id, message: "没能移除" })
-        }
-        onQueuedClear={() => queuedAction((queue) => queue.clear(), { id: "", message: "有消息没能移除" })}
-      />
-      <Show when={todoDockVisible({ todos: todos(), running: running() })}>
-        <SessionTodoCard todos={todos()} />
-      </Show>
-      <Show when={revert()} keyed>
-        {(facts) => <SessionRevertCard facts={facts} />}
-      </Show>
+      {/* 待处理卡片自成一块、封顶可滚(U09):卡片再多也只在这一块里滚,输入框和它的按钮始终在视口里。 */}
+      <div class="a-swk-dock-pending" data-codepuppy-session-pending>
+        <SessionNetworkEgressCards
+          identity={identity}
+          visible={() => shellMode() === "chat"}
+          descendants={(sessionID) => pending.descendants(sessionID)}
+        />
+        <Show when={question()} keyed>
+          {(request) => (
+            <SessionQuestionCard
+              request={request}
+              identity={identity}
+              accepts={props.live.accepts}
+              client={() => sync.client}
+              within={pending.within}
+              source={sourceOf(request.sessionID)}
+            />
+          )}
+        </Show>
+        <SessionDock
+          subagents={subagents()}
+          elicitations={elicitation() ? [elicitation()!] : []}
+          onElicitationReply={(request, reply) => replyElicitation(request)(reply)}
+          forms={form() ? [form()!] : []}
+          onFormReply={answerForm}
+          onFormCancel={dismissForm}
+          sourceOf={sourceOf}
+          queued={queued()}
+          queuedPending={queuedPending()}
+          queuedErrors={visibleQueuedErrors()}
+          onQueuedAction={(id, action) =>
+            action === "take-back"
+              ? takeBack(id)
+              : action === "send-now"
+                ? queuedAction((queue) => queue.sendNow(id), { id, message: "没能立即发送" })
+                : queuedAction((queue) => queue.remove(id), { id, message: "没能移除" })
+          }
+          onQueuedClear={() => queuedAction((queue) => queue.clear(), { id: "", message: "有消息没能移除" })}
+        />
+        <Show when={todoDockVisible({ todos: todos(), running: running() })}>
+          <SessionTodoCard todos={todos()} />
+        </Show>
+        <Show when={revert()} keyed>
+          {(facts) => <SessionRevertCard facts={facts} />}
+        </Show>
+      </div>
       {/* 子会话与可发送 composer 互斥(对齐上游子会话语义):子会话(有 parentID)只呈现
           子会话条(运行指示 + 返回父会话入口)为主体,**不挂** composer——子会话零可发送路径,
           新输入只能回到父会话。非子会话才经 SessionComposerMount 挂 composer(按身份 keyed)。 */}

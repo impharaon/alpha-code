@@ -408,6 +408,15 @@ describe("停靠区挂在会话页的输入框上方(真外壳 + 假引擎)", ()
     expect(form, "MCP 提问应渲染成表单").not.toBeNull()
     expect(text(form)).toContain("令牌")
     expect(text(dock())).toContain("由「docs」发起")
+    // U09:卡片都在封顶可滚的待处理那一块里,输入框不在 —— 卡片再多也挤不走输入框(几何由
+    // session-workspace.browser.test.ts 在真浏览器里量)。
+    const pending = dock().querySelector("[data-codepuppy-session-pending]")
+    expect(pending?.contains(dock().querySelector('section[aria-label="排队的输入"]'))).toBe(true)
+    expect(pending?.contains(dock().querySelector('[aria-label="子助手:检查依赖"]'))).toBe(true)
+    expect(pending?.contains(form)).toBe(true)
+    const composer = dock().querySelector("[contenteditable], textarea")
+    expect(composer, "dock 里应有输入框").not.toBeNull()
+    expect(pending?.contains(composer)).toBe(false)
   })
 
   test("排队栏「移除」做完立刻重读收件箱,不等下一条引擎事件", async () => {

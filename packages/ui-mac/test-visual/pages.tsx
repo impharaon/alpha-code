@@ -18,6 +18,7 @@ import { PermissionDialog } from "../src/renderer/codepuppy-ui/PermissionDialog"
 import { CodePuppyComposerRuntime } from "../src/renderer/codepuppy-ui/codepuppy-composer"
 import { CodePuppyOnboarding } from "../src/renderer/codepuppy-ui/CodePuppyOnboarding"
 import { AutomationPanel } from "../src/renderer/automations/automation-panel"
+import { SessionDock } from "../src/renderer/features/session-dock"
 import { Tooltip } from "../src/renderer/codepuppy-ui/Tooltip"
 import { setAutomationOpen } from "../src/renderer/automations/automation-state"
 import { createSettingsStore, SettingsPage } from "../src/renderer/features/settings"
@@ -276,7 +277,60 @@ function Session(): JSX.Element {
   )
 }
 
+// U09:会话页停靠区堆满待处理卡片。外壳类名与层级照 session-workspace-shell.tsx / session-composer-dock.tsx
+// (.a-swk-root › .a-swk-main › 时间线 + .a-swk-composer-dock › .a-swk-composer-host › .a-swk-dock ›
+// [.a-swk-dock-pending › 卡片, 输入框, 免责小字]);那份层级由 session-mounted-slots.cases.ts 在真 dock 里钉住。
+function CrowdedDock(): JSX.Element {
+  const [sid] = createSignal("ses_1")
+  const [dir] = createSignal("/Users/me/orbit-web")
+  const count = Number(params.get("queued") ?? "12")
+  const queued = Array.from({ length: count }, (_, i) => ({
+    id: `inb_${i}`,
+    text: `第 ${i + 1} 条排队的后续输入:跑完测试再把定价表改成从配置读取`,
+    delivery: "queue" as const,
+    created: 1_764_000_000_000 + i,
+  }))
+  const subagents = ["检查依赖", "整理测试", "核对文案"].map((title, i) => ({
+    id: `sub_${i}`,
+    title,
+    agent: "explore",
+    status: "running" as const,
+  }))
+  return (
+    <Chrome title="orbit-web / 把定价表改成从配置读取" sidebar>
+      <div class="a-swk-root">
+        <main class="a-swk-main">
+          <section class="a-swk-timeline-host" data-codepuppy-session-timeline-host>
+            <SessionTimelineView
+              rows={sessionRows()}
+              ready={true}
+              epoch="sidecar /tmp ses_visual"
+              emptyTitle="整理架构说明"
+              history={{ more: false, loading: false }}
+              onLoadOlder={() => Promise.resolve()}
+              intents={{}}
+              displayNames={{ agent: (a) => a, model: (_p, m) => m }}
+            />
+          </section>
+          <section class="a-swk-composer-dock" data-codepuppy-session-composer-dock>
+            <div class="a-swk-composer-host">
+              <div class="a-swk-dock" data-codepuppy-session-dock>
+                <div class="a-swk-dock-pending" data-codepuppy-session-pending>
+                  <SessionDock subagents={subagents} queued={queued} />
+                </div>
+                <CodePuppyComposerRuntime mode="session" projects={projects as never} directory={dir} sessionID={sid} command={{ options: [], trigger: () => {} } as never} modelContract={modelContract as never} />
+                <p class="a-swk-ai-disclaimer">{t("codepuppy.session.aiDisclaimer")}</p>
+              </div>
+            </div>
+          </section>
+        </main>
+      </div>
+    </Chrome>
+  )
+}
+
 function Page(): JSX.Element {
+  if (scene === "session-crowded") return <CrowdedDock />
   if (scene === "onboarding")
     return (
       <Chrome title="新对话" sidebar>

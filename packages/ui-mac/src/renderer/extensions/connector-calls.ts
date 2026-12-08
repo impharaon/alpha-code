@@ -4,7 +4,7 @@
 import type { EngineApi } from "../../shared/engine-types"
 import { t } from "../i18n"
 
-export type ConnectorCall = { id: string; at: number; tool: string; result: "success" | "error" | "running"; ms: number | undefined }
+export type ConnectorCall = { id: string; origin: string; at: number; tool: string; result: "success" | "error" | "running"; ms: number | undefined }
 
 const PAGE = 200
 /** 每次多读这么多条;表尾「显示更多」再往前读一批。 */
@@ -28,7 +28,7 @@ export function connectorCallOf(part: unknown, origins: ReadonlySet<string>): Co
   const at = number(time.ran) ?? created
   const completed = number(time.completed)
   const result = state.status === "completed" ? "success" : state.status === "error" ? "error" : "running"
-  return { id: String(tool.id), at, tool: identity.name, result, ms: result !== "running" && completed !== undefined ? Math.max(0, completed - at) : undefined }
+  return { id: String(tool.id), origin: identity.origin, at, tool: identity.name, result, ms: result !== "running" && completed !== undefined ? Math.max(0, completed - at) : undefined }
 }
 
 type SessionCursor = NonNullable<Awaited<ReturnType<EngineApi["session"]["list"]>>["cursor"]["next"]>
@@ -92,10 +92,12 @@ export function connectorCallReader(api: EngineApi, scope: ConnectorCallScope) {
     else listing.cursor = page.cursor.next
   }
 
-  /** 至少 `newest` 次定论的调用;`complete` = 范围里的对话都读过了。 */
-  function read(newest: number, signal?: AbortSignal): Promise<{ calls: ConnectorCall[]; complete: boolean }> {
+  /** 至少最新的 `newest` 次,外加 `since` 之后的每一次,都成定论为止;`complete` = 范围里的对话都读过了。 */
+  function read(want: { newest?: number; since?: number }, signal?: AbortSignal): Promise<{ calls: ConnectorCall[]; complete: boolean }> {
+    const newest = want.newest ?? 0
+    const since = want.since ?? Number.POSITIVE_INFINITY
     const run = tail.then(async () => {
-      while (!complete() && settled().length < newest) {
+      while (!complete() && (settled().length < newest || frontier() >= since)) {
         signal?.throwIfAborted()
         await step(signal)
       }
@@ -105,6 +107,33 @@ export function connectorCallReader(api: EngineApi, scope: ConnectorCallScope) {
     return run
   }
   return { read }
+}
+export type ConnectorCallReader = ReturnType<typeof connectorCallReader>
+
+/** 本周从周一零点(本地时间)开始。 */
+export function weekStart(now: number) {
+  const date = new Date(now)
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate() - ((date.getDay() + 6) % 7)).getTime()
+}
+
+/** 一个工具在本连接器里的键(服务名 + 工具名),与工具表的行对上。 */
+export const callKey = (origin: string, tool: string) => `${origin}\u0000${tool}`
+
+/**
+ * 详情页的几个数:本周调用(总数与每个工具)、本周做完的调用的平均用时、最近一次使用。
+ * 没有的就是 undefined(界面不显示),不拿 0 或「—」占位。
+ */
+export function connectorCallStats(calls: readonly ConnectorCall[], since: number) {
+  const week = calls.filter((call) => call.at >= since)
+  const byTool = new Map<string, number>()
+  for (const call of week) byTool.set(callKey(call.origin, call.tool), (byTool.get(callKey(call.origin, call.tool)) ?? 0) + 1)
+  const timed = week.flatMap((call) => (call.ms === undefined ? [] : [call.ms]))
+  return {
+    week: week.length,
+    byTool,
+    averageMs: timed.length > 0 ? timed.reduce((sum, ms) => sum + ms, 0) / timed.length : undefined,
+    latest: calls.reduce<number | undefined>((latest, call) => (latest === undefined || call.at > latest ? call.at : latest), undefined),
+  }
 }
 
 const pad = (value: number) => String(value).padStart(2, "0")

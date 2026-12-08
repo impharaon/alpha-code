@@ -108,6 +108,8 @@ export function toolRiskLevel(annotations: ToolPolicyInventoryToolV1["annotation
   if (annotations?.destructiveHint === false) return "mid"
   return undefined
 }
+/** #2000:工具的显示名 —— 服务端给了 title 就用它,否则用原名。 */
+export const toolDisplayName = (tool: ToolPolicyInventoryToolV1) => tool.title ?? tool.identity.name
 const riskWord = (level: Exclude<RiskLevel, "unknown">) =>
   level === "high" ? t("codepuppy.settings.toolsRiskHigh") : level === "mid" ? t("codepuppy.settings.toolsRiskMid") : t("codepuppy.settings.toolsRiskLow")
 
@@ -165,6 +167,10 @@ export function CodePuppySettingsTools(props: {
   scoped?: boolean
   /** #2000(样张 #hub-stage-status 的「工具」页):扩展详情里只列这个扩展自己的服务与工具,不带整类的总开关。 */
   onlyServices?: (service: ToolPolicyInventoryServiceV1) => boolean
+  /** #2000:给了就多一列「本周调用」(这个工具本周被调用的次数)。 */
+  callsThisWeek?: (tool: ToolPolicyInventoryToolV1) => number
+  /** 读到清单时告诉嵌入方(扩展详情用它把调用记录里的工具名换成显示名)。 */
+  onInventory?: (inventory: ToolPolicyInventoryV1) => void
 }) {
   const [load, setLoad] = createSignal<LoadState>({ state: "idle" })
   const [inventory, setInventory] = createSignal<ToolPolicyInventoryV1 | null>(null)
@@ -197,6 +203,7 @@ export function CodePuppySettingsTools(props: {
         if (current !== run || !props.open) return
         if (result.ok) {
           setInventory(result.inventory)
+          props.onInventory?.(result.inventory)
           setCapabilities(result.capabilities ?? [])
           if (kind === "location") setLocationWorkspace(result.inventory.partition.workspace)
           setLoad({ state: "ready" })
@@ -704,8 +711,8 @@ export function CodePuppySettingsTools(props: {
   const hubToolRows = createMemo(() => {
     const query = toolQuery().trim().toLowerCase()
     return hubTools()
-      .filter((item) => !query || item.identity.name.toLowerCase().includes(query))
-      .map((item) => ({ key: item.canonical, name: item.identity.name }))
+      .filter((item) => !query || `${toolDisplayName(item)} ${item.identity.name}`.toLowerCase().includes(query))
+      .map((item) => ({ key: item.canonical, name: toolDisplayName(item), calls: props.callsThisWeek?.(item) ?? 0 }))
   })
   const hubTool = (canonical: string) => hubTools().find((item) => item.canonical === canonical)
 
@@ -736,7 +743,7 @@ export function CodePuppySettingsTools(props: {
         <DSSelect
           size="sm"
           hideLabel
-          label={cell.tool.identity.name}
+          label={toolDisplayName(cell.tool)}
           value={cell.tool.record?.state ?? cell.tool.effective.state}
           options={stateOptions(cell.tool.bindingDigest === undefined)}
           disabled={lockedBy(reason()) || readOnly() || isPending(keyOf(selector()))}
@@ -806,6 +813,9 @@ export function CodePuppySettingsTools(props: {
             label: t("codepuppy.settings.toolsColumnRisk"),
             render: (row) => <Show when={toolRiskLevel(hubTool(row.key)?.annotations)}>{(level) => <RiskTag level={level()} label={riskWord(level())} />}</Show>,
           },
+          ...(props.callsThisWeek
+            ? [{ key: "calls", label: t("codepuppy.settings.toolsColumnWeekCalls"), align: "right" as const, sortable: true, render: (row: { calls: number }) => <span class="num" classList={{ faint: row.calls === 0 }} data-tools-calls>{row.calls}</span> }]
+            : []),
           { key: "state", label: t("codepuppy.settings.toolsColumnPermission"), render: (row) => <Show when={hubTool(row.key)}>{(item) => <ToolPermission tool={item()} />}</Show> },
         ]}
         footer={<span class="num">{t("codepuppy.settings.toolsShownCount", { shown: hubToolRows().length, total: hubTools().length })}</span>}

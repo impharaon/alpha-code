@@ -2,7 +2,7 @@
 // 「显示更多」接着读不从头来;中止就停。只认调用上的身份快照。
 import { describe, expect, test } from "bun:test"
 import type { EngineApi } from "../../shared/engine-types"
-import { callDuration, connectorCallOf, connectorCallReader } from "./connector-calls"
+import { callDuration, callKey, connectorCallOf, connectorCallReader, connectorCallStats, weekStart } from "./connector-calls"
 
 const display = (origin: string, name: string, source = "mcp") => ({ codepuppyDisplay: { identity: { source, origin, name }, technicalId: `${origin}_${name}`, authority: { kind: "not-asserted" } } })
 const call = (id: string, origin: string, at: number, metadata: unknown = display(origin, "q")) => ({ type: "tool", id, name: `${origin}_q`, state: { status: "completed", input: {}, content: [{ type: "text", text: "ok" }], metadata }, time: { created: at, completed: at + 1 } })
@@ -48,11 +48,11 @@ describe("connector call log", () => {
       b: single(85, [call("b1", "github", 84), call("b2", "context7", 83)]),
     })
     const reader = connectorCallReader(api, { origins: new Set(["github"]) })
-    const first = await reader.read(2)
+    const first = await reader.read({ newest: 2 })
     expect(first.calls.map((item) => item.id).slice(0, 2)).toEqual(["a1", "b1"])
     expect(read).toEqual(["a", "b"])
     expect(first.complete).toBe(false)
-    const all = await reader.read(10)
+    const all = await reader.read({ newest: 10 })
     expect(all.calls.map((item) => item.id)).toEqual(["a1", "b1", "a2", "c1"])
     expect(all.complete).toBe(true)
     expect(read).toEqual(["a", "b", "c"])
@@ -64,7 +64,7 @@ describe("connector call log", () => {
       a1: single(100, [call("in-a", "github", 90)], "/work/a"),
       b1: single(120, [call("in-b", "github", 110)], "/work/b"),
     })
-    const scoped = await connectorCallReader(api, { directory: "/work/a", origins: new Set(["github"]) }).read(50)
+    const scoped = await connectorCallReader(api, { directory: "/work/a", origins: new Set(["github"]) }).read({ newest: 50 })
     expect(scoped.calls.map((item) => item.id)).toEqual(["in-a"])
     expect(listed).toEqual([{ directory: "/work/a" }])
     expect(read).toEqual(["a1"])
@@ -74,12 +74,12 @@ describe("connector call log", () => {
   test("the read stops once it has enough: one page of a long conversation, and only as many conversations as it takes", async () => {
     const long = { updated: 10_000, messages: Array.from({ length: 450 }, (_, index) => ({ created: index * 10, calls: [call(`l${index}`, "github", index * 10 + 1)] })) }
     const deep = fakeApi({ long })
-    const fromLong = await connectorCallReader(deep.api, { origins: new Set(["github"]) }).read(50)
+    const fromLong = await connectorCallReader(deep.api, { origins: new Set(["github"]) }).read({ newest: 50 })
     expect(fromLong.calls.length).toBeGreaterThanOrEqual(50)
     expect(fromLong.calls[0]!.id).toBe("l449")
     expect(deep.read).toEqual(["long"])
     const many = fakeApi(Object.fromEntries(Array.from({ length: 300 }, (_, index) => [`s${index}`, single(1_000 + index, [call(`c${index}`, "github", 999 + index)])])))
-    const fromMany = await connectorCallReader(many.api, { origins: new Set(["github"]) }).read(50)
+    const fromMany = await connectorCallReader(many.api, { origins: new Set(["github"]) }).read({ newest: 50 })
     expect(fromMany.calls.slice(0, 50).map((item) => item.id)).toEqual(Array.from({ length: 50 }, (_, index) => `c${299 - index}`))
     expect(many.read.length).toBeLessThanOrEqual(51)
     expect(many.listed).toHaveLength(1)
@@ -92,11 +92,42 @@ describe("connector call log", () => {
       { onMessages: (id) => id === "a" && stop.abort() },
     )
     const reader = connectorCallReader(api, { origins: new Set(["github"]) })
-    await expect(reader.read(50, stop.signal)).rejects.toThrow()
+    await expect(reader.read({ newest: 50 }, stop.signal)).rejects.toThrow()
     expect(read).toEqual(["a"])
-    const rest = await reader.read(50)
+    const rest = await reader.read({ newest: 50 })
     expect(rest.calls.map((item) => item.id)).toEqual(["a1", "b1", "c1"])
     expect(read).toEqual(["a", "b", "c"])
+  })
+
+  // #2000 详情页的「本周调用 / 平均用时 / 最近使用」:同一份调用记录,读到本周开始为止 —— 更早的对话不读。
+  test("a since-bound read keeps every call from that time on and reads no conversation that ended before it", async () => {
+    const { api, read } = fakeApi({
+      c: single(10, [call("c1", "github", 5)]),
+      a: single(100, [call("a1", "github", 90), call("a2", "github", 80)]),
+      b: single(85, [call("b1", "github", 84)]),
+    })
+    const week = await connectorCallReader(api, { origins: new Set(["github"]) }).read({ since: 82 })
+    expect(week.calls.filter((item) => item.at >= 82).map((item) => item.id)).toEqual(["a1", "b1"])
+    expect(read).toEqual(["a", "b"])
+  })
+
+  test("weekly figures: calls per tool and in total since the week began, average time of the finished ones, last use", () => {
+    const at = (id: string, tool: string, when: number, result: "success" | "error" | "running", ms?: number) => ({ id, origin: "github", tool, at: when, result, ms })
+    const stats = connectorCallStats([at("1", "get_me", 300, "running"), at("2", "create_issue", 200, "error", 2_500), at("3", "list_repos", 150, "success", 900), at("4", "list_repos", 50, "success", 65_000)], 100)
+    expect(stats.week).toBe(3)
+    expect(Object.fromEntries(stats.byTool)).toEqual({ [callKey("github", "get_me")]: 1, [callKey("github", "create_issue")]: 1, [callKey("github", "list_repos")]: 1 })
+    expect(stats.averageMs).toBe(1_700)
+    expect(stats.latest).toBe(300)
+    const none = connectorCallStats([at("4", "list_repos", 50, "success", 65_000)], 100)
+    expect([none.week, none.averageMs, none.latest]).toEqual([0, undefined, 50])
+    expect(connectorCallStats([], 100)).toEqual({ week: 0, byTool: new Map(), averageMs: undefined, latest: undefined })
+  })
+
+  test("the week begins on Monday at midnight, local time", () => {
+    const wednesday = new Date(2026, 11, 9, 15, 30).getTime()
+    expect(weekStart(wednesday)).toBe(new Date(2026, 11, 7).getTime())
+    expect(weekStart(new Date(2026, 11, 13, 23, 0).getTime())).toBe(new Date(2026, 11, 7).getTime())
+    expect(weekStart(new Date(2026, 11, 7, 0, 0).getTime())).toBe(new Date(2026, 11, 7).getTime())
   })
 
   test("only the identity on the call counts: other connectors, built-in tools and calls without one are not this connector's", () => {

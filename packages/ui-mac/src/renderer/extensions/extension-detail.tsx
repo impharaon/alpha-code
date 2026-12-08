@@ -32,7 +32,7 @@ import { installedPackagePresentation, packagePresentation, packageRetainedReaso
 import { PackageApiKeyDialog, PackageOAuthDialog, packageKeyUrl, type PackageSettingItem } from "./package-account-dialog"
 import { extIpc, extensionsIpc } from "./ext-ipc"
 import { extensionStatusWord } from "./extension-status-word"
-import { InlineNotice, StatusIndicator, Tabs } from "../design-system"
+import { InlineNotice, KeyValueCard, StatusIndicator, Tabs, type KeyValue } from "../design-system"
 import { PackageStageStatus, stageStatusRows, type StageAction, type StageCredential } from "./package-stage"
 import { projectionFor } from "./extension-status-client"
 import { recoverHostCode } from "./runtime-plugins"
@@ -40,6 +40,8 @@ import type { ConnectorAuthFailure } from "../../shared/extension-status-project
 import type { NativeSourceRowV1 } from "../../shared/native-source-view"
 import { PackageCapabilitiesSection } from "./package-capabilities"
 import { ConnectorCallLog } from "./connector-call-log"
+import { callDuration, callKey, callTime, connectorCallReader, connectorCallStats, weekStart } from "./connector-calls"
+import type { ToolPolicyInventoryV1 } from "../../shared/tool-policy-wire"
 import type { EngineApi } from "../../shared/engine-types"
 
 /** What the detail page shows: a legacy catalog entry, a host-projected package, an engine agent
@@ -331,6 +333,42 @@ export function InstalledPackageDetail(props: {
   const settling = () => { const status = stageStatus(); return !!status && (status.operation.kind !== "idle" || status.display.state === "connecting") }
   createEffect(() => { if (testHeld() && stageBusy() === undefined && !settling()) setTestHeld(false) })
   const hasTools = () => props.pack.components.some((component) => component.kind === "mcp")
+  // #2000(样张 #shell-hub-detail):本周调用(总数与每个工具)、平均用时、最近使用 —— 与「调用记录」同一份引擎调用记录,
+  // 只读详情所在目录里本周的对话;离开详情就停。没有的数不显示。
+  const callOrigins = createMemo(() => props.pack.components.filter((component) => component.kind === "mcp").map((component) => component.name), [], { equals: (a, b) => a.join("\n") === b.join("\n") })
+  let statsReading: AbortController | undefined
+  onCleanup(() => statsReading?.abort())
+  const [callStats] = createResource(
+    () => {
+      const api = props.engine?.()
+      return api && callOrigins().length > 0 ? { api, directory: props.directory, origins: callOrigins() } : undefined
+    },
+    async (input) => {
+      statsReading?.abort()
+      const own = (statsReading = new AbortController())
+      const since = weekStart(Date.now())
+      const read = await connectorCallReader(input.api, { directory: input.directory, origins: new Set(input.origins) }).read({ since }, own.signal).catch(() => undefined)
+      return read ? connectorCallStats(read.calls, since) : undefined
+    },
+  )
+  const callFigures = (): KeyValue[] => {
+    const stats = callStats.latest
+    if (!stats) return []
+    return [
+      ...(stats.week > 0 ? [{ label: t("codepuppy.settings.toolsColumnWeekCalls"), value: <span class="num" data-detail-figure="week">{stats.week}</span> }] : []),
+      ...(stats.averageMs !== undefined ? [{ label: t("codepuppy.ext.callsAverage"), value: <span class="num" data-detail-figure="average">{callDuration(stats.averageMs)}</span> }] : []),
+      ...(stats.latest !== undefined ? [{ label: t("codepuppy.ext.callsLatest"), value: <span data-detail-figure="latest">{callTime(stats.latest)}</span> }] : []),
+    ]
+  }
+  // 工具表的「本周调用」列:本周有调用才有这一列。
+  const weeklyCalls = () => {
+    const stats = callStats.latest
+    return stats && stats.week > 0 ? (tool: { identity: { origin: string; name: string } }) => stats.byTool.get(callKey(tool.identity.origin, tool.identity.name)) ?? 0 : undefined
+  }
+  // 工具的显示名:服务端给了 title 就用它(工具页读到清单时记下),调用记录与工具表一致。
+  const [toolTitles, setToolTitles] = createSignal<ReadonlyMap<string, string>>(new Map())
+  const rememberTitles = (inventory: ToolPolicyInventoryV1) =>
+    setToolTitles(new Map(inventory.services.flatMap((service) => service.tools.flatMap((tool) => (tool.title ? [[callKey(tool.identity.origin, tool.identity.name), tool.title] as const] : [])))))
   const settingsPage = () => (
     <div data-detail-tab="settings">
       {/* 只有带账户 / 凭据的包才画账户段:本地连接器没有账户,读不到状态也无话可说(冻结稿 #hub-manage 不画)。 */}
@@ -486,6 +524,11 @@ export function InstalledPackageDetail(props: {
       {/* #2000(样张 #hub-stage-status / #hub-stage-enabled):「工具」「设置」「调用记录」三页,取代原来的账户 / 权限 / 能力 / 关于四段。
           包里没有工具(只有技能、助手)就没有「工具」页,直接是设置。 */}
       <Show when={hasTools()} fallback={settingsPage()}>
+        <Show when={callFigures().length > 0}>
+          <div data-detail-figures="">
+            <KeyValueCard items={callFigures()} />
+          </div>
+        </Show>
         <Tabs
           label={props.label}
           value={detailTab()}
@@ -502,6 +545,8 @@ export function InstalledPackageDetail(props: {
                     directory={props.directory}
                     api={window.api.toolPolicy}
                     onlyServices={(service) => props.pack.components.some((component) => component.kind === service.source && component.name === service.origin)}
+                    onInventory={rememberTitles}
+                    callsThisWeek={weeklyCalls()}
                   />
                 </div>
               ),
@@ -515,7 +560,8 @@ export function InstalledPackageDetail(props: {
                   active={detailTab() === "calls"}
                   engine={() => props.engine?.()}
                   directory={props.directory}
-                  origins={props.pack.components.filter((component) => component.kind === "mcp").map((component) => component.name)}
+                  origins={callOrigins()}
+                  toolName={(origin, name) => toolTitles().get(callKey(origin, name)) ?? name}
                 />
               ),
             },

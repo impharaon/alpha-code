@@ -25,6 +25,7 @@
 //   「计费:按用量 / 未知」                  ⇒ `tools[].billing`(缺失 ⇒ 显示「未知」,§8)
 //   「N 项注册身份无法核验」                 ⇒ `invalid.count`(owner 已裁:暴露计数;原因归开发者详情 ⇒ `invalid.entries[].detail`)
 //   #2000 连接器详情「风险」列               ⇒ `tools[].annotations`(MCP 服务端的 readOnlyHint / destructiveHint)
+//   #2000 连接器详情的工具显示名             ⇒ `tools[].title`(MCP 服务端给的 title;缺席用原名)
 import { Schema, Types } from "effect"
 import { ToolAuthority, ToolBillingFact, ToolIdentity, ToolIdentitySource } from "./tool-identity.js"
 import { BindingDigest, ToolClass, ToolPolicyPartition, ToolPolicyRecord, ToolPolicyState } from "./codepuppy-tool-policy.js"
@@ -69,6 +70,8 @@ export const ToolPolicyInventoryToolV1 = Schema.Struct({
    * 只带这两项;服务端两项都没给 ⇒ 缺席。它不参与任何授权判决。
    */
   annotations: Schema.optional(Schema.Struct({ readOnlyHint: Schema.optional(Schema.Boolean), destructiveHint: Schema.optional(Schema.Boolean) })),
+  /** #2000:MCP 服务端给这个工具的显示名(工具的 title,其次提示里的 title);没给 ⇒ 缺席,界面用原名。 */
+  title: Schema.optional(Schema.String),
 }).annotate({ identifier: "ToolPolicyInventoryToolV1" })
 export type ToolPolicyInventoryToolV1 = Types.DeepMutable<Schema.Schema.Type<typeof ToolPolicyInventoryToolV1>>
 

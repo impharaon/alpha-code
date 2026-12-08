@@ -15,6 +15,8 @@ export function ConnectorCallLog(props: {
   directory?: string
   origins: readonly string[]
   active: boolean
+  /** 工具的显示名(服务端给了 title 就用它);不给 = 原名。 */
+  toolName?: (origin: string, name: string) => string
 }) {
   const [limit, setLimit] = createSignal(CONNECTOR_CALL_BATCH)
   const [attempt, setAttempt] = createSignal(0)
@@ -44,7 +46,7 @@ export function ConnectorCallLog(props: {
       stop()
       const own = (reading = new AbortController())
       try {
-        const read = await input.reader.read(input.limit, own.signal)
+        const read = await input.reader.read({ newest: input.limit }, own.signal)
         return { calls: read.calls.slice(0, input.limit), more: read.calls.length > input.limit || !read.complete }
       } catch {
         return undefined
@@ -55,7 +57,7 @@ export function ConnectorCallLog(props: {
   )
   const result = () => (log.loading && !log.latest ? undefined : log.latest)
   const failed = () => props.active && (!props.engine() || (log.state === "ready" && log.latest === undefined))
-  const rows = () => (result()?.calls ?? []).map((call) => ({ key: call.id, at: call.at, tool: call.tool, result: call.result, ms: call.ms ?? null }))
+  const rows = () => (result()?.calls ?? []).map((call) => ({ key: call.id, at: call.at, tool: props.toolName?.(call.origin, call.tool) ?? call.tool, result: call.result, ms: call.ms ?? null }))
   return (
     <div data-detail-tab="calls">
       <Switch>

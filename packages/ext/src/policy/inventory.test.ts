@@ -123,4 +123,13 @@ describe("Settings inventory", () => {
     const hints = Object.fromEntries(inventory.services[0]!.tools.map((row) => [row.identity.name, row.annotations]))
     expect(hints).toEqual({ read_rows: { readOnlyHint: true }, drop_table: { readOnlyHint: false, destructiveHint: true }, plain: undefined, bare: undefined })
   })
+
+  // #2000:工具的显示名用服务端给的 title(工具自己的 title 优先,其次提示里的 title),没有就用原名。
+  test("I7 each MCP tool carries the server's display title when it gives one", () => {
+    const tool = (name: string, extra: Record<string, unknown>) =>
+      toolFacts({ id: `policy_${name}`, name, options: { namespace: "policy" }, ...mcpToolMark("policy", name), ...extra } as never, input())
+    const inventory = buildInventory(snapshot(), [tool("list_projects", { title: "列出项目", annotations: { title: "List projects" } }), tool("run_sql", { annotations: { title: "执行 SQL" } }), tool("bare", {}), tool("blank", { title: "  " })], [])
+    const titles = Object.fromEntries(inventory.services[0]!.tools.map((row) => [row.identity.name, row.title]))
+    expect(titles).toEqual({ list_projects: "列出项目", run_sql: "执行 SQL", bare: undefined, blank: undefined })
+  })
 })

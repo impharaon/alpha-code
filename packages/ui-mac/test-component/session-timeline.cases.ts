@@ -5324,7 +5324,7 @@ describe("#1588 AC6 发送后:不在底部时自己发出的新消息出现 → 
 describe("#1649 对话小字", () => {
   for (const [agent, label] of [
     ["build", "自动"],
-    ["codepuppy-unsandboxed", "全部批准 · 无沙盒"],
+    ["codepuppy-unsandboxed", "全部批准"],
     ["codepuppy-ask", "请求审批"], ["alpha-ask", "请求审批"],
     ["codepuppy-readonly", "只读"], ["alpha-readonly", "只读"],
     ["plan", "计划"],

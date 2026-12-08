@@ -478,8 +478,9 @@ const PERM_TEXT: Record<PermMode, { label: DictKey; hint: DictKey }> = {
   readonly: { label: "codepuppy.composer.permReadonly", hint: "codepuppy.composer.permReadonlyHint" },
   unsandboxed: { label: "codepuppy.composer.permUnsandboxed", hint: "codepuppy.composer.permUnsandboxedHint" },
 }
-const UnsandboxedWarning = () => <svg class="a-ic a-ic-sm" viewBox={ico} aria-hidden="true" data-perm-warning=""><path d="m12 3 10 18H2Z"/><path d="M12 9v5m0 3v.1"/></svg>
-const PERM_ICON: Record<PermMode, () => JSX.Element> = { allow: ShieldOpen, ask: ShieldAsk, readonly: ShieldEye, unsandboxed: UnsandboxedWarning }
+/* 「全部批准」(#2000 owner:不要吓人、不要吸睛):与其它档同样的线性小图标(双勾),不用警告三角。 */
+const ApproveAll = () => <svg class="a-ic a-ic-sm" viewBox={ico} aria-hidden="true" data-perm-icon="approve-all"><path d="M18 6 7 17l-5-5"/><path d="m22 10-7.5 7.5L13 16"/></svg>
+const PERM_ICON: Record<PermMode, () => JSX.Element> = { allow: ShieldOpen, ask: ShieldAsk, readonly: ShieldEye, unsandboxed: ApproveAll }
 const permLabel = (mode: PermMode) => t(PERM_TEXT[mode].label)
 
 type CommandApi = ReturnType<typeof useCommand>
@@ -536,7 +537,7 @@ export function PermConfirmDialog(props: { picker: PermPicker }) {
     <Dialog open={props.picker.confirming()} onClose={props.picker.cancel} title={t("codepuppy.composer.permUnsandboxedConfirm")}
       description={t(props.picker.mac() ? "codepuppy.composer.permUnsandboxedBody" : "codepuppy.composer.permUnsandboxedBodyOther")}
       restoreFocus={props.picker.returnFocus}
-      footer={<><button class="a-btn" type="button" autofocus onClick={props.picker.cancel}>{t("codepuppy.composer.permCancel")}</button><button class="a-btn a-perm-confirm" type="button" onClick={props.picker.enable}>{t("codepuppy.composer.permUnsandboxedEnable")}</button></>}
+      footer={<><button class="a-btn" type="button" autofocus onClick={props.picker.cancel}>{t("codepuppy.composer.permCancel")}</button><button class="a-btn" data-variant="primary" type="button" onClick={props.picker.enable}>{t("codepuppy.composer.permUnsandboxedEnable")}</button></>}
     />
   )
 }

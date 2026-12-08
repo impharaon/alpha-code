@@ -76,45 +76,63 @@ for (const size of [{ width: 1440, height: 900 }, { width: 1280, height: 800 }])
   })
 }
 
-test("unsandboxed confirmation and persistent warning pill render with contrast in both themes", async () => {
+// #2000 owner:「这个无沙盒模式,直接显示全部批准……太醒目了,看起来太吓人了。不要这么吸睛。」「这里的 title 也去掉无沙盒,
+// 下面的按钮改为全部批准。」—— 芯片与其它档同一个样子(不铺底色、没有警告三角,只换档位色),确认框标题与按钮不提「无沙盒」、按钮不是红的。
+test("#2000 全部批准:确认框标题与按钮写「全部批准」、按钮不红;芯片与其它档同样子,只换档位色", async () => {
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, locale: "zh-CN" })
   try {
     await page.goto(`${base}?scene=composer-session`, { waitUntil: "networkidle" })
     await page.waitForFunction(() => (window as unknown as { __harnessReady?: boolean }).__harnessReady === true)
+    const chipLook = () =>
+      page.locator(".a-chip-perm").evaluate(async (pill) => {
+        await Promise.all(pill.getAnimations().map((animation) => animation.finished))
+        const token = (name: string) => {
+          const probe = document.createElement("span")
+          probe.style.color = `var(${name})`
+          document.body.append(probe)
+          const value = getComputedStyle(probe).color
+          probe.remove()
+          return value
+        }
+        const style = getComputedStyle(pill)
+        return { text: pill.textContent!.trim(), color: style.color, background: style.backgroundColor, tierColor: token("--a-perm-unsandboxed"), warning: pill.querySelector("[data-perm-warning]") !== null }
+      })
+    const before = await chipLook()
     await page.locator(".a-chip-perm").click()
     expect(await page.getByRole("menuitemradio").count()).toBe(4)
     await page.locator('[data-perm="unsandboxed"]').click()
-    await page.getByRole("dialog").waitFor()
-    await page.getByRole("dialog").evaluate(async (dialog) => { await Promise.all(dialog.getAnimations({ subtree: true }).map(animation => animation.finished)) })
-    await page.screenshot({ path: "/tmp/codepuppy-safety-4tier-confirm.png" })
+    const dialog = page.getByRole("dialog")
+    await dialog.waitFor()
+    await dialog.evaluate(async (node) => { await Promise.all(node.getAnimations({ subtree: true }).map((animation) => animation.finished)) })
+    const confirm = page.getByRole("button", { name: "全部批准", exact: true })
+    const look = await confirm.evaluate((button) => {
+      const probe = document.createElement("span")
+      probe.style.color = "var(--a-error)"
+      document.body.append(probe)
+      const error = getComputedStyle(probe).color
+      probe.remove()
+      return { background: getComputedStyle(button).backgroundColor, error }
+    })
+    expect(look.background).not.toBe(look.error)
+    expect(await dialog.textContent()).toContain("开启全部批准？")
+    expect(await dialog.textContent()).not.toContain("无沙盒")
     expect(await page.locator(".a-chip-perm").getAttribute("data-mode")).toBe("allow")
     await page.getByRole("button", { name: "取消", exact: true }).click()
     await page.locator(".a-chip-perm").click()
     await page.locator('[data-perm="unsandboxed"]').click()
-    await page.getByRole("button", { name: "开启无沙盒", exact: true }).click()
+    await confirm.click()
     expect(await page.locator(".a-chip-perm").getAttribute("data-mode")).toBe("unsandboxed")
-    expect(await page.locator(".a-chip-perm [data-perm-warning]").count()).toBe(1)
     for (const theme of ["light", "dark"] as const) {
       await page.evaluate((theme) => document.documentElement.setAttribute("data-color-scheme", theme), theme)
-      const colors = await page.locator(".a-chip-perm").evaluate(async (pill) => {
-        await Promise.all(pill.getAnimations().map((animation) => animation.finished))
-        const style = getComputedStyle(pill)
-        const token = document.createElement("span")
-        token.style.color = "var(--a-error)"
-        document.body.append(token)
-        const expected = getComputedStyle(token).color
-        token.remove()
-        return { foreground: style.color, background: style.backgroundColor, expected }
+      const after = await chipLook()
+      // 与「自动」档同一个底(都不铺色),只有文字 / 图标是档位色。
+      expect({ text: after.text, background: after.background, warning: after.warning, tinted: after.color === after.tierColor }).toEqual({
+        text: "全部批准",
+        background: before.background,
+        warning: false,
+        tinted: true,
       })
-      expect(colors.background).toBe(colors.expected)
-      const luminance = (color: string) => color.match(/[\d.]+/g)!.slice(0, 3).map(Number).map((value) => value / 255).map((value) => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4).reduce((sum, value, i) => sum + value * [0.2126, 0.7152, 0.0722][i]!, 0)
-      const light = Math.max(luminance(colors.foreground), luminance(colors.background))
-      const dark = Math.min(luminance(colors.foreground), luminance(colors.background))
-      expect((light + 0.05) / (dark + 0.05)).toBeGreaterThanOrEqual(4.5)
-      await page.screenshot({ path: `/tmp/codepuppy-safety-4tier-${theme}.png` })
     }
-    await page.setViewportSize({ width: 900, height: 800 })
-    await page.screenshot({ path: "/tmp/codepuppy-safety-4tier-narrow.png" })
   } finally { await page.close() }
 })
 
@@ -203,7 +221,7 @@ for (const width of [480, 420]) {
       expect(box.x).toBeGreaterThanOrEqual(0)
       expect(box.x + box.width).toBeLessThanOrEqual(width)
 
-      await page.getByRole("menuitem", { name: /全部批准 · 无沙盒/ }).click()
+      await page.getByRole("menuitem", { name: /全部批准/ }).click()
       await page.getByRole("dialog").waitFor()
       expect(await page.locator(".a-chip-perm").getAttribute("data-mode"), "没确认就切到了无沙盒").toBe("allow")
       await page.getByRole("button", { name: "取消", exact: true }).click()
@@ -212,11 +230,12 @@ for (const width of [480, 420]) {
       expect(await page.evaluate(() => document.querySelector("#root")?.getAttribute("aria-hidden") ?? null), "确认关闭后页面仍对读屏隐藏").toBe(null)
 
       await more.click()
-      await page.getByRole("menuitem", { name: /全部批准 · 无沙盒/ }).click()
-      await page.getByRole("button", { name: "开启无沙盒", exact: true }).click()
+      await page.getByRole("menuitem", { name: /全部批准/ }).click()
+      await page.getByRole("button", { name: "全部批准", exact: true }).click()
       await page.getByRole("dialog").waitFor({ state: "detached" })
       expect(await page.locator(".a-chip-perm").getAttribute("data-mode")).toBe("unsandboxed")
-      expect(await more.getAttribute("aria-label")).toContain("全部批准 · 无沙盒")
+      expect(await more.getAttribute("aria-label")).toContain("全部批准")
+      expect(await more.getAttribute("aria-label")).not.toContain("无沙盒")
       expectSingleRow(await toolbar(page))
     } finally {
       await page.close()

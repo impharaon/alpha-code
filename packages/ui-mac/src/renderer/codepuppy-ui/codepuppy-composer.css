@@ -238,7 +238,7 @@
 .a-chip-perm {
   font-weight: var(--a-weight-medium);
 }
-/* #1550:三档运行权限各一种颜色(tokens.css `--a-perm-*`),输入框入口、权限菜单每一行的图标、
+/* #1550:各档运行权限各一种颜色(tokens.css `--a-perm-*`),输入框入口、权限菜单每一行的图标、
  * 菜单选中态三处引用同一个 token —— 此前入口用警示黄 / 中性 / indigo,菜单选中态一律 indigo,
  * 于是「全部批准」入口黄、菜单里蓝。判据:perm-tier-color.test.ts。 */
 .a-chip-perm[data-mode="allow"],
@@ -261,6 +261,14 @@
 .a-pop-item.is-on[data-perm="readonly"],
 .a-pop-item.is-on[data-perm="readonly"] .a-ic {
   color: var(--a-perm-readonly);
+}
+/* 「全部批准」(#2000 owner:「不要这么吸睛」):与其它三档同一个样子,只换档位色;不铺底色、不用警告三角。 */
+.a-chip-perm[data-mode="unsandboxed"],
+.a-chip-perm[data-mode="unsandboxed"] .a-ic,
+.a-pop-item[data-perm="unsandboxed"] .a-ic,
+.a-pop-item.is-on[data-perm="unsandboxed"],
+.a-pop-item.is-on[data-perm="unsandboxed"] .a-ic {
+  color: var(--a-perm-unsandboxed);
 }
 /* 选中态除了颜色还要有一个不靠颜色的信号(「请求审批」是中性色,只靠颜色分不出选中)。 */
 .a-pop-item.is-on[data-perm] {
@@ -1177,21 +1185,6 @@
   font-weight: var(--a-weight-medium);
 }
 
-/* Approved four-tier selector: the unsandboxed state remains visible after the menu closes. */
-.a-chip-perm[data-mode="unsandboxed"],
-.a-chip-perm[data-mode="unsandboxed"]:hover,
-.a-perm-confirm {
-  background: var(--a-error);
-  color: var(--a-text-on-accent);
-}
-.a-chip-perm[data-mode="unsandboxed"] .a-ic { color: inherit; }
-.a-pop-item[data-perm="unsandboxed"] { color: var(--a-error); }
-:root[data-color-scheme="dark"] .a-chip-perm[data-mode="unsandboxed"],
-:root[data-color-scheme="dark"] .a-perm-confirm { color: var(--a-bg-canvas); }
-@media (prefers-color-scheme: dark) {
-  :root:not([data-color-scheme="light"]):not([data-color-scheme="dark"]) .a-chip-perm[data-mode="unsandboxed"],
-  :root:not([data-color-scheme="light"]):not([data-color-scheme="dark"]) .a-perm-confirm { color: var(--a-bg-canvas); }
-}
 
 /* `#1958`:审查行内评论的上下文条(复用设计系统 AttachmentChip),位于附件条下方、输入框上方。 */
 .a-comp-cmts {

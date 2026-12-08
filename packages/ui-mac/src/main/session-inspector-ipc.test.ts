@@ -67,34 +67,54 @@ test("stats count turns, tool calls and token totals from the engine session", a
   expect(await setup({ missing: true }).inspector.stats({ directory: "/repo", sessionID: "x" })).toMatchObject({ ok: false, code: "not-found" })
 })
 
-test("context breakdown lists injected rules, project memory and skills with bytes; usage is the last turn's prompt against the model window", async () => {
+// #2000 上下文弹层:各来源与三类都是 token(按正文粗估),不是字节;技能只列这次会话真带进来的(最近一次压缩之后)。
+test("context breakdown: rules, memory and in-context skills in estimated tokens; three groups add up to what is used", async () => {
   const { inspector } = setup()
   const result = await inspector.contextBreakdown({ directory: "/repo", sessionID: "ses_1" })
+  // 「你是 Code Puppy。」= 「你是」「。」3 个全宽 + 「 Code Puppy」11 个半角(四个一 token,进位)⇒ 3 + 3。
   expect(result).toEqual({
     ok: true,
     sources: [
-      { kind: "instruction", id: "identity", label: "身份", bytes: Buffer.byteLength("你是 Code Puppy。") },
-      { kind: "memory", id: "memory-context", label: "长期记忆", bytes: 11 },
-      { kind: "skill", id: "sk-1", label: "代码审查", bytes: Buffer.byteLength("代码审查审 diff") },
+      { kind: "instruction", id: "identity", label: "身份", tokens: 6 },
+      { kind: "memory", id: "memory-context", label: "长期记忆", tokens: 3 },
     ],
+    groups: { rules: 9, skills: 0, conversation: 5991 },
     usedTokens: 6000,
     windowTokens: 200_000,
   })
   expect(await setup({ running: false }).inspector.contextBreakdown({ directory: "/repo", sessionID: "ses_1" })).toMatchObject({ ok: false, code: "unavailable" })
 })
 
-test("memory bytes are what reaches the conversation: header-only files count 0, the 所有项目 file and the project file add up", async () => {
+test("only skills loaded after the last compaction are in context; the skill tool's result counts as its text", async () => {
+  const skill = (name: string, text: string) => ({ type: "skill", id: `s-${name}`, time: { created: 1 }, skill: `sk-${name}`, name, text })
+  const compaction = (status: string) => ({ type: "compaction", id: `c-${status}`, time: { created: 1 }, status, reason: "manual", summary: "…" })
+  const toolCall = (name: string, text: string) => ({
+    type: "assistant", id: "a-tool", time: { created: 1 }, agent: "build", model: { id: "m-1", providerID: "p" },
+    content: [{ type: "tool", id: "t", name: "skill", state: { status: "completed", input: { name }, content: [{ type: "text", text }] } }],
+  })
+  const { skillsInContext } = await import("./session-inspector-ipc")
+  expect(
+    skillsInContext([skill("旧技能", "压缩前带进来的"), compaction("completed"), skill("代码审查", "审查改动的步骤"), compaction("failed"), toolCall("写周报", "abcdefgh")] as never),
+  ).toEqual([
+    { kind: "skill", id: "sk-代码审查", label: "代码审查", tokens: 7 },
+    { kind: "skill", id: "写周报", label: "写周报", tokens: 2 },
+  ])
+  expect(skillsInContext([] as never)).toEqual([])
+})
+
+test("memory tokens are what reaches the conversation: header-only files count 0, the 所有项目 file and the project file add up", async () => {
   const { inspector, root } = setup()
   const memoryOf = async () =>
-    ((await inspector.contextBreakdown({ directory: "/repo", sessionID: "ses_1" })) as { sources: Array<{ kind: string; bytes: number }> }).sources.find((source) => source.kind === "memory")
+    ((await inspector.contextBreakdown({ directory: "/repo", sessionID: "ses_1" })) as { sources: Array<{ kind: string; tokens: number }> }).sources.find((source) => source.kind === "memory")
   const write = (key: string, text: string) => fs.writeFileSync(path.join(root, "memory-context", memoryContextFileName(key)), text)
   write("/repo", `${MEMORY_CONTEXT_HEADER} /repo -->\n`)
   write(MEMORY_USER_PRIVATE_KEY, `${MEMORY_CONTEXT_HEADER} ${MEMORY_USER_PRIVATE_KEY} -->\n`)
   expect(await memoryOf()).toBeUndefined()
   write(MEMORY_USER_PRIVATE_KEY, `${MEMORY_CONTEXT_HEADER} ${MEMORY_USER_PRIVATE_KEY} -->\n## 我 [m1]\n叫我 Jin。\n`)
-  expect((await memoryOf())?.bytes).toBe(Buffer.byteLength("## 我 [m1]\n叫我 Jin。"))
+  const one = (await memoryOf())?.tokens ?? 0
+  expect(one).toBeGreaterThan(0)
   write("/repo", `${MEMORY_CONTEXT_HEADER} /repo -->\n## 缩进 [m2]\n用 tab。\n`)
-  expect((await memoryOf())?.bytes).toBe(Buffer.byteLength("## 我 [m1]\n叫我 Jin。\n\n## 缩进 [m2]\n用 tab。"))
+  expect((await memoryOf())?.tokens).toBeGreaterThan(one)
 })
 
 test("export writes markdown or json only after the user picks a path; cancelling writes nothing", async () => {

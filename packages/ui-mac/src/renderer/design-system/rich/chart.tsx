@@ -249,6 +249,64 @@ export function QuotaMeter(props: {
   )
 }
 
+export type MeterSegment = { label: string; value: number }
+
+/**
+ * 分段占用条(#2000 样张:上下文的规则 / 技能 / 对话,本机存储的各类占用):一条条按顺序取图表色,剩下的是底色;
+ * 图例逐段写名字与数(`format` 由调用方给单位),`remaining` 给了就多一行「剩余」。`legend="columns"` 排成一行几列。
+ */
+export function StackedMeter(props: {
+  label: string
+  total: number
+  segments: readonly MeterSegment[]
+  format: (value: number) => string
+  remaining?: string
+  legend?: "rows" | "columns"
+}) {
+  const width = (value: number) => (props.total > 0 ? `${Math.min(Math.max(value / props.total, 0), 1) * 100}%` : "0%")
+  const used = () => props.segments.reduce((sum, segment) => sum + Math.max(segment.value, 0), 0)
+  const valueText = () => props.segments.map((segment) => `${segment.label} ${props.format(segment.value)}`).join(",")
+  return (
+    <div class="ui-meter ui-stacked">
+      <div
+        class="ui-meter-bar stack"
+        role="meter"
+        aria-label={props.label}
+        aria-valuemin={0}
+        aria-valuemax={props.total}
+        aria-valuenow={used()}
+        aria-valuetext={valueText()}
+      >
+        <For each={props.segments}>{(segment, index) => <i data-segment={segment.label} style={{ width: width(segment.value), background: chartColor(index()) }} />}</For>
+      </div>
+      <div class={`ui-legend ${props.legend === "columns" ? "cols" : "rows"}`} aria-hidden="true">
+        <For each={props.segments}>
+          {(segment, index) => (
+            <>
+              <span>
+                <i style={{ background: chartColor(index()) }} />
+                {segment.label}
+              </span>
+              <b class="num">{props.format(segment.value)}</b>
+            </>
+          )}
+        </For>
+        <Show when={props.remaining}>
+          {(label) => (
+            <>
+              <span>
+                <i class="rest" />
+                {label()}
+              </span>
+              <b class="num">{props.format(Math.max(props.total - used(), 0))}</b>
+            </>
+          )}
+        </Show>
+      </div>
+    </div>
+  )
+}
+
 function Ring(props: { ratio: number; level: string; size: number; aria: JSX.AriaAttributes & { role: "meter" } }) {
   const stroke = () => Math.max(2, props.size / 8)
   const r = () => (props.size - stroke()) / 2

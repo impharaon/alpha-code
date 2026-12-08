@@ -643,28 +643,55 @@ describe("MemoryStoragePage 与 ContextMeter", () => {
     expect(calls).toEqual([["confirm", "c"], ["delete", ["a"]], "open", "collect"])
   })
 
-  test("上下文圆环:已用 / 窗口,点开看本次带入的规则、技能与记忆", async () => {
+  // #2000 样张 #settings-memory-storage 弹层:百分比、「已用 X 万 / 共 Y 万」、规则与记忆 / 技能 / 对话 / 剩余的分段条(按万),
+  // 本次带入逐项写多少 token,「压缩对话」交给引擎后重读。以前是一列字节数(「2.0 KB」),没有分段与压缩。
+  test("上下文圆环:百分比与已用 / 共;按类分段的占用条与图例(万);本次带入逐项 token;压缩对话", async () => {
     const refs: unknown[] = []
+    let compacted = 0
     api({
       sessionInspector: {
         contextBreakdown: async (ref: unknown) => (
           refs.push(ref),
-          { ok: true, usedTokens: 88_000, windowTokens: 200_000, sources: [{ kind: "instruction", id: "i", label: "Code Puppy 行为规则", bytes: 2048 }, { kind: "skill", id: "s", label: "代码审查", bytes: 40 }, { kind: "memory", id: "m", label: "长期记忆", bytes: 900 }] }
+          {
+            ok: true,
+            usedTokens: 88_000,
+            windowTokens: 200_000,
+            groups: { rules: 18_000, skills: 4_000, conversation: 66_000 },
+            sources: [
+              { kind: "instruction", id: "i", label: "Code Puppy 行为规则", tokens: 1_200 },
+              { kind: "skill", id: "s", label: "代码审查", tokens: 4_000 },
+              { kind: "memory", id: "m", label: "长期记忆", tokens: 16_800 },
+            ],
+          }
         ),
       },
     })
-    mount(() => ContextMeter({ session: { directory: "/repo", sessionID: "ses_1" } }))
+    mount(() => ContextMeter({ session: { directory: "/repo", sessionID: "ses_1" }, onCompact: async () => void compacted++ }))
     await flush(20)
     const trigger = host.querySelector(".cp-context__trigger")
     expect(trigger?.getAttribute("aria-label")).toBe("上下文 44%")
     click(trigger)
     await flush(20)
-    const panel = text(document.body)
-    expect(panel).toContain("8.8 万 / 20.0 万")
-    expect(panel).toContain("Code Puppy 行为规则")
-    expect(panel).toContain("2.0 KB")
-    expect(panel).toContain("代码审查")
+    const panel = document.querySelector(".cp-context")!
+    expect(text(panel.querySelector("[data-context-percent]"))).toBe("44%")
+    expect(text(panel.querySelector("[data-context-amount]"))).toBe("已用 8.8 万 / 共 20.0 万")
+    const bar = panel.querySelector(".ui-meter-bar.stack")!
+    expect([...bar.querySelectorAll("i")].map((segment) => [segment.getAttribute("data-segment"), (segment as HTMLElement).style.width])).toEqual([
+      ["规则与记忆", "9%"],
+      ["技能", "2%"],
+      ["对话", "33%"],
+    ])
+    expect([...panel.querySelectorAll(".ui-legend > *")].map(text)).toEqual(["规则与记忆", "1.8 万", "技能", "4,000", "对话", "6.6 万", "剩余", "11.2 万"])
+    expect([...panel.querySelectorAll(".cp-context__row")].map((row) => [row.getAttribute("data-kind"), text(row)])).toEqual([
+      ["instruction", "Code Puppy 行为规则规则1,200"],
+      ["skill", "代码审查技能4,000"],
+      ["memory", "长期记忆长期记忆1.7 万"],
+    ])
+    expect(panel.querySelector(".cp-context__row svg")).not.toBeNull()
     expect(refs[0]).toEqual({ directory: "/repo", sessionID: "ses_1" })
+    click(byText(panel, "button", "压缩对话"))
+    await flush(20)
+    expect(compacted).toBe(1)
   })
 })
 

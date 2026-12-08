@@ -1,13 +1,14 @@
 // sessionInspector —— design §4.6 / spec AC-12、AC-14:会话的上下文来源与水位、统计、导出。
 // 数据全部在 main 从引擎会话读取(口令只在 main);导出走 main 的保存对话框,只在用户点了导出时执行。
-// 上下文来源 = main 注入的规则文件(identity / behavior)+ 本项目的记忆上下文文件 + 引擎当前装载的技能(索引只带名字与描述)。
-// 已用 = 最近一次助手回合的输入 + 缓存读 token;窗口 = 该模型在引擎模型表里的 limit.context。
+// 上下文来源 = main 注入的规则文件(identity / behavior)+ 本项目的记忆上下文文件 + 这次会话(最近一次压缩之后)真带进来的技能。
+// 已用 = 最近一次助手回合的输入 + 缓存读 token;窗口 = 该模型在引擎模型表里的 limit.context。各来源与三类的 token 是按正文粗估的。
 import * as fs from "node:fs"
 import * as path from "node:path"
 import { BrowserWindow, dialog, ipcMain } from "electron"
 import type { EngineConnection } from "./engine-authorization"
 import { engineClient, type EngineClient } from "./engine-client"
 import { readMemoryContext } from "../shared/memory-context-file"
+import { estimateTokens } from "../shared/token-estimate"
 import {
   type ContextBreakdownResult,
   type ContextSource,
@@ -19,14 +20,13 @@ import {
 
 type Message = Awaited<ReturnType<EngineClient["message"]["list"]>>["data"][number]
 type Session = Awaited<ReturnType<EngineClient["session"]["get"]>>
-type Inspectable = { session: Pick<EngineClient["session"], "get">; message: Pick<EngineClient["message"], "list">; skill: Pick<EngineClient["skill"], "list">; model: Pick<EngineClient["model"], "list"> }
+type Inspectable = { session: Pick<EngineClient["session"], "get">; message: Pick<EngineClient["message"], "list">; model: Pick<EngineClient["model"], "list"> }
 
-const bytesOf = (text: string) => Buffer.byteLength(text)
-const fileBytes = (file: string) => {
+const fileText = (file: string) => {
   try {
-    return fs.statSync(file).size
+    return fs.readFileSync(file, "utf8")
   } catch {
-    return undefined
+    return ""
   }
 }
 
@@ -39,6 +39,29 @@ async function allMessages(client: Inspectable, sessionID: string): Promise<Mess
     cursor = page.cursor?.next ?? undefined
   } while (cursor)
   return messages
+}
+
+/**
+ * 这次会话里真带进上下文的技能:最近一次完成的压缩之后,引擎记下的技能消息与「技能」工具的结果(同名取最后一次)。
+ * 压缩之前的已经被摘要替换,不再在上下文里。
+ */
+export function skillsInContext(messages: readonly Message[]): ContextSource[] {
+  const lastCompaction = messages.findLastIndex((message) => message.type === "compaction" && (message as { status?: string }).status === "completed")
+  const loaded = new Map<string, ContextSource>()
+  for (const message of messages.slice(lastCompaction + 1)) {
+    if (message.type === "skill") {
+      const skill = message as { skill: string; name: string; text: string }
+      loaded.set(skill.name, { kind: "skill", id: skill.skill, label: skill.name, tokens: estimateTokens(skill.text) })
+    }
+    if (message.type !== "assistant") continue
+    for (const part of (message as { content?: ReadonlyArray<Record<string, unknown>> }).content ?? []) {
+      const state = part.state as { status?: string; input?: { name?: unknown }; content?: ReadonlyArray<{ type?: string; text?: string }> } | undefined
+      if (part.type !== "tool" || part.name !== "skill" || state?.status !== "completed" || typeof state.input?.name !== "string") continue
+      const text = (state.content ?? []).map((item) => (item.type === "text" ? (item.text ?? "") : "")).join("\n")
+      loaded.set(state.input.name, { kind: "skill", id: state.input.name, label: state.input.name, tokens: estimateTokens(text) })
+    }
+  }
+  return [...loaded.values()]
 }
 
 const assistants = (messages: Message[]) => messages.filter((message): message is Extract<Message, { type: "assistant" }> => message.type === "assistant")
@@ -118,24 +141,33 @@ export function createSessionInspector(deps: {
       const { client, session } = loaded
       const sources: ContextSource[] = []
       for (const instruction of deps.instructionFiles()) {
-        const bytes = fileBytes(instruction.file)
-        if (bytes) sources.push({ kind: "instruction", id: instruction.id, label: instruction.label, bytes })
+        const tokens = estimateTokens(fileText(instruction.file))
+        if (tokens) sources.push({ kind: "instruction", id: instruction.id, label: instruction.label, tokens })
       }
       // 量的是真进对话的正文(去掉文件头、两份拼起来),没有条目就是 0,不把空文件的头算进去。
-      const memoryBytes = Buffer.byteLength(readMemoryContext(deps.memoryContextDir(), ref.directory))
-      if (memoryBytes) sources.push({ kind: "memory", id: "memory-context", label: "长期记忆", bytes: memoryBytes })
+      const memoryTokens = estimateTokens(readMemoryContext(deps.memoryContextDir(), ref.directory))
+      if (memoryTokens) sources.push({ kind: "memory", id: "memory-context", label: "长期记忆", tokens: memoryTokens })
       const location = { location: { directory: ref.directory } }
-      const [skills, models, messages] = await Promise.all([
-        client.skill.list(location).then((page) => page.data, () => []),
+      const [models, messages] = await Promise.all([
         client.model.list(location).then((page) => page.data, () => []),
         allMessages(client, ref.sessionID).catch(() => [] as Message[]),
       ])
-      for (const skill of skills) sources.push({ kind: "skill", id: skill.id, label: skill.name, bytes: bytesOf(`${skill.name}${skill.description ?? ""}`) })
+      const skills = skillsInContext(messages)
+      sources.push(...skills)
       const last = assistants(messages).filter((reply) => reply.tokens).at(-1)
-      const usedTokens = last?.tokens ? last.tokens.input + last.tokens.cache.read : 0
+      const rules = sources.filter((source) => source.kind === "instruction" || source.kind === "memory").reduce((sum, source) => sum + source.tokens, 0)
+      const skillTokens = skills.reduce((sum, source) => sum + source.tokens, 0)
+      // 还没有回复时引擎没报用量:至少是已经带进来的规则、记忆与技能。
+      const usedTokens = Math.max(last?.tokens ? last.tokens.input + last.tokens.cache.read : 0, rules + skillTokens)
       const modelRef = last?.model ?? session.model
       const model = modelRef ? models.find((entry) => entry.providerID === modelRef.providerID && (entry.id === modelRef.id || entry.modelID === modelRef.id)) : undefined
-      return { ok: true, sources, usedTokens, windowTokens: model?.limit.context ?? null }
+      return {
+        ok: true,
+        sources,
+        groups: { rules, skills: skillTokens, conversation: Math.max(usedTokens - rules - skillTokens, 0) },
+        usedTokens,
+        windowTokens: model?.limit.context ?? null,
+      }
     },
     async stats(ref: SessionRef): Promise<SessionStatsResult> {
       const loaded = await load(ref)

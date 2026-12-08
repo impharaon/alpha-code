@@ -1346,6 +1346,13 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
     const sessionID = props.sessionID?.()
     return props.mode === "session" && directory && sessionID ? { directory, sessionID } : undefined
   })
+  /** 上下文弹层「压缩对话」(#2000):引擎把前面的对话换成摘要。 */
+  const compactSession = async () => {
+    const c = props.projects.sdk()
+    const sid = contextSession()?.sessionID
+    if (!c || !sid) throw new Error("no session to compact")
+    await c.session.summarize(sid)
+  }
   // `#1318` AC3:把「聚焦输入框」登记给会话页的焦点通道(时间线空回合行「修改后再试」消费)。
   onMount(() => {
     if (props.mode !== "session") return
@@ -2519,7 +2526,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
         />
         <div class="a-comp-grow" />
         {/* 上下文圆环 + 本次带入了什么(AC-12;features/memory 的 ContextMeter,数据来自 main 读引擎会话)。首页无会话,不渲染。 */}
-        <ContextMeter session={contextSession()} refreshKey={running()} />
+        <ContextMeter session={contextSession()} refreshKey={running()} onCompact={compactSession} />
         <ModelChip
           contract={modelContract}
           directory={props.directory}

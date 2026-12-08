@@ -47,10 +47,13 @@ export type MemoryItemResult = { ok: true; item: MemoryItem } | MemoryError
 export type MemoryDeleteResult = { ok: true; deleted: string[] } | MemoryError
 
 // ── sessionInspector ──────────────────────────────────────────────────────
-export type ContextSource = { kind: "instruction" | "skill" | "mcp" | "memory"; id: string; label: string; bytes: number }
+/** `tokens` 是粗估(shared/token-estimate.ts),给人看大小用。 */
+export type ContextSource = { kind: "instruction" | "skill" | "mcp" | "memory"; id: string; label: string; tokens: number }
+/** 已用分三类:规则与记忆(注入的规则文件 + 长期记忆)、技能(这次会话真带进来的技能正文)、对话(其余:消息、工具结果、系统提示)。 */
+export type ContextGroups = { rules: number; skills: number; conversation: number }
 export type SessionRef = { directory: string; sessionID: string }
 export type ContextBreakdownResult =
-  | { ok: true; sources: ContextSource[]; usedTokens: number; windowTokens: number | null }
+  | { ok: true; sources: ContextSource[]; groups: ContextGroups; usedTokens: number; windowTokens: number | null }
   | { ok: false; code: "not-found" | "unavailable"; message: string }
 export type SessionStatsResult =
   | {

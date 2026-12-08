@@ -132,7 +132,7 @@ installPreloadStub({ catalog, account: summary, providerKeys: keys, auth: logged
   sessionInspector: {
     contextBreakdown: async (ref: { directory: string; sessionID: string }) => {
       main.breakdownReads.push(ref)
-      return { ok: true, usedTokens: 42_000, windowTokens: 128_000, sources: [{ kind: "instruction", id: "agents", label: "AGENTS.md", bytes: 2048 }] }
+      return { ok: true, usedTokens: 42_000, windowTokens: 128_000, groups: { rules: 600, skills: 0, conversation: 41_400 }, sources: [{ kind: "instruction", id: "agents", label: "AGENTS.md", tokens: 600 }] }
     },
     stats: async () => ({
       ok: true,

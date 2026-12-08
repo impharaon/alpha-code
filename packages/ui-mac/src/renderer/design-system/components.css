@@ -578,6 +578,14 @@
 .ui-meter-bar > i.c1 { background: var(--a-chart-1); } .ui-meter-bar > i.c2 { background: var(--a-chart-2); } .ui-meter-bar > i.c3 { background: var(--a-chart-3); } .ui-meter-bar > i.c4 { background: var(--a-chart-4); } .ui-meter-bar > i.c5 { background: var(--a-chart-5); } .ui-meter-bar > i.c6 { background: var(--a-chart-6); }
 .ui-meter-bar.stack { display: flex; gap: 2px; background: var(--a-bg-inset); }
 .ui-meter-bar.stack > i { position: static; border-radius: 0; }
+.ui-stacked .ui-meter-bar.stack { height: 8px; }
+.ui-stacked .ui-legend { display: grid; margin-top: 10px; }
+.ui-stacked .ui-legend.rows { grid-template-columns: 1fr auto; row-gap: 6px; }
+.ui-stacked .ui-legend.cols { grid-auto-flow: column; grid-template-rows: auto auto; grid-auto-columns: 1fr; row-gap: 2px; column-gap: 12px; }
+.ui-stacked .ui-legend b { font-weight: var(--a-weight-medium); color: var(--a-text); }
+.ui-stacked .ui-legend.rows b { text-align: right; }
+.ui-stacked .ui-legend.cols b { padding-left: 14px; }
+.ui-stacked .ui-legend i.rest { background: var(--a-bg-inset); }
 .ui-meter-f { display: flex; justify-content: space-between; font-size: var(--a-text-xs); color: var(--a-text-tertiary); font-variant-numeric: tabular-nums; }
 .ui-ring { display: block; }
 

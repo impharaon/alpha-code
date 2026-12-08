@@ -18,6 +18,7 @@ import { PermissionDialog } from "../src/renderer/codepuppy-ui/PermissionDialog"
 import { CodePuppyComposerRuntime } from "../src/renderer/codepuppy-ui/codepuppy-composer"
 import { CodePuppyOnboarding } from "../src/renderer/codepuppy-ui/CodePuppyOnboarding"
 import { AutomationPanel } from "../src/renderer/automations/automation-panel"
+import { AutomationsSidebar } from "../src/renderer/features/automations"
 import { SessionDock } from "../src/renderer/features/session-dock"
 import { Tooltip } from "../src/renderer/codepuppy-ui/Tooltip"
 import { setAutomationOpen } from "../src/renderer/automations/automation-state"
@@ -93,6 +94,12 @@ const fixtureTasks = [
   { id: "a2", name: "汇总上周提交写成周报", nlText: "", schedule: { kind: "cron", expr: "0 10 * * 1" }, target: { projectDir: "/Users/me/weekly-report", agent: "codepuppy-automation-standard" }, prompt: "周报", execution: "local", permissionProfile: "standard", budget: { maxDurationMin: 15 }, overlapPolicy: "skip", catchUpPolicy: "skip", notify: { system: true }, enabled: true, createdAt: "2026-11-01T00:00:00.000Z", nextFireAt: Date.now() + 5 * 86_400_000, running: false, lastRun: { at: "2026-11-11T09:00:00.000Z", status: "failed", summary: "x" } },
   { id: "a3", name: "清理过期的预览分支", nlText: "", schedule: { kind: "cron", expr: "0 3 1 * *" }, target: { projectDir: "/Users/me/orbit-web", agent: "codepuppy-automation-standard" }, prompt: "清理", execution: "local", permissionProfile: "standard", budget: { maxDurationMin: 15 }, overlapPolicy: "skip", catchUpPolicy: "skip", notify: { system: true }, enabled: false, createdAt: "2026-11-01T00:00:00.000Z", nextFireAt: null, running: false },
 ]
+// #shell-automations 左栏:再加一条正在跑的(两分钟前开始)与一条云端任务,四种第二行都出现。
+const sidebarTasks = [
+  ...fixtureTasks,
+  { ...fixtureTasks[0]!, id: "a4", name: "依赖安全巡检", running: true, runningSince: Date.now() - 134_000 },
+  { ...fixtureTasks[0]!, id: "a5", name: "每周汇总线上报错并分组成一份很长很长的报告", execution: "cloud", cloudScheduleId: "sched_a5" },
+]
 const stubbed = (window as unknown as { api: Record<string, unknown> }).api
 Object.defineProperty(window, "api", {
   configurable: true,
@@ -100,7 +107,7 @@ Object.defineProperty(window, "api", {
   value: {
   ...stubbed,
   automations: {
-    list: async () => ({ tasks: fixtureTasks, state: { pausedAll: false }, loginItem: false }),
+    list: async () => ({ tasks: scene === "automations-sidebar" ? sidebarTasks : fixtureTasks, state: { pausedAll: false }, loginItem: false }),
     onEvent: () => () => {},
     cloudSync: async () => ({ schedules: null, pulled: { pulled: 0 } }),
     loginItem: async () => ({ openAtLogin: false }),
@@ -229,7 +236,7 @@ const modelContract = {
 }
 
 /** 静态外壳占位:顶栏 + 窄轨 + 工作面(+ 可选侧栏),只用来核对页面的位置、留白与圆角。 */
-function Chrome(props: { title: string; sidebar?: boolean; children?: JSX.Element }) {
+function Chrome(props: { title: string; sidebar?: boolean; side?: JSX.Element; children?: JSX.Element }) {
   return (
     // `ui-root`:生产外壳根(design-system/spatial/app-shell.tsx)同款作用域 —— 设计系统的按钮重置与令牌在它下面生效。
     <div class="ui-root pv-root" data-sidebar={props.sidebar ? "open" : undefined}>
@@ -243,7 +250,7 @@ function Chrome(props: { title: string; sidebar?: boolean; children?: JSX.Elemen
       </div>
       <div class="pv-rail" />
       <div class="pv-box">
-        {props.sidebar && <aside class="pv-side" />}
+        {props.side ?? (props.sidebar && <aside class="pv-side" />)}
         <div class="pv-main">{props.children}</div>
       </div>
     </div>
@@ -343,6 +350,17 @@ function Page(): JSX.Element {
     setAutomationOpen(true)
     return (
       <Chrome title="自动化" sidebar>
+        <MemoryRouter root={(p) => <><AutomationPanel serverKey={() => "sidecar"} />{p.children}</>}>
+          <Route path="*" component={() => <div />} />
+        </MemoryRouter>
+      </Chrome>
+    )
+  }
+  if (scene === "automations-sidebar") {
+    // 生产左栏(AutomationsSidebar)放进生产外框,主区是生产 AutomationPanel;只桩任务清单。
+    setAutomationOpen(true)
+    return (
+      <Chrome title="自动化" side={<AutomationsSidebar onSearch={() => {}} />}>
         <MemoryRouter root={(p) => <><AutomationPanel serverKey={() => "sidecar"} />{p.children}</>}>
           <Route path="*" component={() => <div />} />
         </MemoryRouter>

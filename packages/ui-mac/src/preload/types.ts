@@ -1436,7 +1436,7 @@ export type ElectronAPI = {
   automations: {
     connection: () => Promise<{ serverKey: string; url: string }>
     list: () => Promise<{
-      tasks: (AutomationTask & { nextFireAt: number | null; running: boolean })[]
+      tasks: (AutomationTask & { nextFireAt: number | null; running: boolean; runningSince?: number | null })[]
       state: AutomationGlobalState
       loginItem: boolean
     }>

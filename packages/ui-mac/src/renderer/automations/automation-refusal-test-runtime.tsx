@@ -15,6 +15,8 @@ import { MemoryRouter, Route } from "@solidjs/router"
 import { createSignal, onCleanup, type JSX } from "solid-js"
 import { render } from "solid-js/web"
 import { AutomationPanel } from "./automation-panel"
+import { AutomationsSidebar } from "../features/automations"
+import { Toaster } from "../design-system"
 import { ToastViewport } from "../codepuppy-ui/Toast"
 import { registerAutomationRunOpener, registerRunArtifactOpener, setAutomationOpen, type RunArtifactOpener } from "./automation-state"
 import { scheduleRefusalCopy } from "./schedule-refusal-copy"
@@ -34,7 +36,7 @@ export const DEFAULT_DIR = "/Users/tester/proj-a"
 type SaveResult = { ok: true } | { ok: false; reason: string; code?: string; netLayer?: NetFailureLayer }
 /** [#994] 删除 / 开关的返回形状同 save。 */
 type MutationResult = SaveResult
-export type ListedTask = AutomationTask & { nextFireAt: number | null; running: boolean }
+export type ListedTask = AutomationTask & { nextFireAt: number | null; running: boolean; runningSince?: number | null }
 /** 云端 schedule 回读里面板真正读的字段(形状照 main 的 CloudScheduleView;next_fire_at 为毫秒)。 */
 export type CloudScheduleState = { id: string; enabled: boolean; next_fire_at?: number; disabled_reason: string | null }
 
@@ -49,6 +51,7 @@ const [toggleResult, setToggleResult] = createSignal<MutationResult>({ ok: true 
 const [toggleCalls, setToggleCalls] = createSignal<Array<[string, boolean]>>([])
 const [pauseAllResult, setPauseAllResult] = createSignal<MutationResult>({ ok: true })
 const [pauseAllCalls, setPauseAllCalls] = createSignal<boolean[]>([])
+const [loginItemCalls, setLoginItemCalls] = createSignal<boolean[]>([])
 /** [#1592] 云端选项按账户登录状态判;默认已登录平台账户(云端档的既有用例都以此为前提)。 */
 const SIGNED_IN: AuthState = { status: "logged-in", mode: "platform", platformStatus: "ready" }
 let authState: AuthState = SIGNED_IN
@@ -67,7 +70,7 @@ const [runListCalls, setRunListCalls] = createSignal<Array<[string, string]>>([]
 const EMPTY_RUN_LIST = { ok: true, entries: [], legacyFiles: [] }
 const [runListResult, setRunListResult] = createSignal<unknown>(EMPTY_RUN_LIST)
 
-export { authStartCalls, cloudArtifactCalls, cloudSyncCalls, pauseAllCalls, removeCalls, runListCalls, runNowCalls, saveCalls, toggleCalls }
+export { authStartCalls, cloudArtifactCalls, cloudSyncCalls, loginItemCalls, pauseAllCalls, removeCalls, runListCalls, runNowCalls, saveCalls, toggleCalls }
 
 /** [#1951] 排 `cloud.status(jobId)` 的返回值。 */
 export function queueCloudStatus(result: unknown): void {
@@ -156,7 +159,10 @@ export function installPreloadStub(): void {
         setCloudSyncCalls((n) => n + 1)
         return { schedules: cloudSchedules(), pulled: { pulled: 0 } }
       },
-      loginItem: async () => ({ openAtLogin: false }),
+      loginItem: async (enabled: boolean) => {
+        setLoginItemCalls((calls) => [...calls, enabled])
+        return { openAtLogin: enabled }
+      },
       pauseAll: async (paused: boolean) => {
         setPauseAllCalls((seen) => [...seen, paused])
         return pauseAllResult()
@@ -215,6 +221,7 @@ export function resetHarness(): void {
   setToggleCalls([])
   setPauseAllResult(() => ({ ok: true }))
   setPauseAllCalls([])
+  setLoginItemCalls([])
   authState = SIGNED_IN
   resetAuthRecoveryForTests()
   setAuthStartCalls(0)
@@ -247,6 +254,9 @@ export function AutomationRefusalHarness(): JSX.Element {
   onCleanup(registerRunArtifactOpener((input) => openedArtifacts.push(input)))
   const Shell = (p: { children?: JSX.Element }) => (
     <>
+      {/* #shell-automations:左栏(运行位置筛选、任务行、底部两个开关)与主区同挂,跟生产外壳一样。 */}
+      <AutomationsSidebar onSearch={() => {}} />
+      <Toaster />
       <AutomationPanel />
       {/* [#994] 真 toast 视口:删除/开关失败的提示落在这里,判据读它的 DOM */}
       <ToastViewport />

@@ -13,7 +13,7 @@ import {
   saveAutomation,
   writeAutomationState,
 } from "./codepuppy-automations"
-import { getPlannedFireAt, isAutomationRunning, rearmAutomations, runAutomationNow } from "./automation-scheduler"
+import { automationRunningSince, getPlannedFireAt, isAutomationRunning, rearmAutomations, runAutomationNow } from "./automation-scheduler"
 import { llmParseAutomation } from "./automation-llm"
 import {
   deleteCloudSchedule,
@@ -33,6 +33,7 @@ export function registerAutomationIpcHandlers() {
       ...t,
       nextFireAt: getPlannedFireAt(t.id),
       running: isAutomationRunning(t.id),
+      runningSince: automationRunningSince(t.id),
     })),
     state: readAutomationState(),
     loginItem: app.getLoginItemSettings().openAtLogin,

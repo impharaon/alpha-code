@@ -36,6 +36,8 @@ let awaitServer: ((directory: string) => Promise<AutomationServerInfo>) | null =
 const timers = new Map<string, ReturnType<typeof setTimeout>>()
 const plannedAt = new Map<string, number>()
 let runningTaskId: string | null = null
+/** 正在运行的那一次从何时开始(毫秒),左栏与详情据此显示「运行中 · 已用时」。 */
+let runningSince: number | null = null
 const MAX_TIMEOUT_MS = 2 ** 31 - 1 // setTimeout 上限 ~24.8 天 → 超长延迟分段
 
 export function getPlannedFireAt(id: string): number | null {
@@ -44,6 +46,10 @@ export function getPlannedFireAt(id: string): number | null {
 
 export function isAutomationRunning(id: string): boolean {
   return runningTaskId === id
+}
+
+export function automationRunningSince(id: string): number | null {
+  return runningTaskId === id ? runningSince : null
 }
 
 function broadcast(event: AutomationEvent): void {
@@ -138,6 +144,7 @@ export async function runAutomationNow(
     return { ok: false, code: "automation-run-daily-cap", reason: `daily run cap reached (${AUTOMATION_DEFAULTS.dailyRunCap}/day)` }
   writeAutomationState({ ...state, runCount: { date: today, count: usedToday + 1 } })
   runningTaskId = id
+  runningSince = Date.now()
   const at = new Date().toISOString()
   broadcast({ type: "run-started", taskId: id, at })
   let record: AutomationRunRecord
@@ -147,6 +154,7 @@ export async function runAutomationNow(
     record = { at, status: "failed", summary: error instanceof Error ? error.message : String(error) }
   } finally {
     runningTaskId = null
+    runningSince = null
   }
   const fresh = getAutomation(id)
   if (fresh) {
@@ -180,6 +188,7 @@ async function fire(id: string): Promise<void> {
   } else {
     writeAutomationState({ ...state, runCount: { date: today, count: usedToday + 1 } })
     runningTaskId = id
+    runningSince = Date.now()
     broadcast({ type: "run-started", taskId: id, at })
     try {
       record = await executeTask(task)
@@ -187,6 +196,7 @@ async function fire(id: string): Promise<void> {
       record = { at, status: "failed", summary: error instanceof Error ? error.message : String(error) }
     } finally {
       runningTaskId = null
+      runningSince = null
     }
   }
 

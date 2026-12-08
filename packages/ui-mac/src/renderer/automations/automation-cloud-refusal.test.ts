@@ -443,6 +443,13 @@ async function renderListWith(task: Runtime.ListedTask): Promise<void> {
   expect(document.querySelectorAll(".codepuppy-auto-list [role='listitem']").length, "列表行没渲染出来").toBe(1)
 }
 
+/** 设计系统(sonner)的提示:左栏的失败提示落在这里。 */
+const sonnerToasts = () =>
+  [...document.querySelectorAll("[data-sonner-toast]")].map((el) => ({
+    title: el.querySelector("[data-title]")?.textContent ?? "",
+    detail: el.querySelector("[data-description]")?.textContent ?? "",
+  }))
+
 const errorToasts = () =>
   [...document.querySelectorAll(".a-toast[data-kind='error']")].map((el) => ({
     title: el.querySelector("b")?.textContent ?? "",
@@ -482,18 +489,19 @@ describe("[#994] 删除 / 开关在云端失败时给出说明", () => {
     expect(query(".codepuppy-auto-list .codepuppy-ext-sw").getAttribute("data-on")).toBe("")
   })
 
-  test("[U01] 全部暂停时云端任务没停住 ⇒ 弹出说明原因的错误提示,开关回到未暂停", async () => {
+  test("[U01] 全部暂停时云端任务没停住 ⇒ 弹出说明原因的错误提示,开关停在未暂停", async () => {
     runtime.queuePauseAllResult({ ok: false, reason: "云端状态更新失败:network", code: "network" })
     await renderListWith(cloudTask("auto-u01-pause", "sched_u01_pause"))
-    const pauseSwitch = () => document.querySelectorAll<HTMLInputElement>(".codepuppy-auto-note input[type='checkbox']")[1]
+    // #shell-automations:「全部暂停」在左栏底部(设计系统开关)。
+    const pauseSwitch = () => query<HTMLInputElement>("input[aria-label='全部暂停']")
     expect(pauseSwitch().checked, "全部暂停起始就是开的").toBe(false)
 
-    pauseSwitch().checked = true
-    pauseSwitch().dispatchEvent(new Event("change", { bubbles: true }))
+    click(pauseSwitch())
+    await flush()
     await flush()
 
     expect(runtime.pauseAllCalls()).toEqual([true])
-    expect(errorToasts()).toEqual([{ title: zh["codepuppy.auto.pauseAllFailed"], detail: zh["codepuppy.ext.cloudErrNetwork"] }])
+    expect(sonnerToasts()).toEqual([{ title: zh["codepuppy.auto.pauseAllFailed"], detail: zh["codepuppy.ext.cloudErrNetwork"] }])
     expect(pauseSwitch().checked).toBe(false)
   })
 
@@ -871,11 +879,13 @@ describe("#1592 AC6:立即运行与 AI 解析的失败按结构码出文案,原�
     expect(rows[0]!.querySelector(".nm")!.textContent).toBe("检查未处理的 TODO")
     expect(rows[0]!.querySelector(".codepuppy-auto-row-st")!.textContent).toContain("下次")
     expect(document.querySelector(".codepuppy-auto-grp")!.textContent).toBe("任务2")
-    // 页头只有一枚页签,不再是「自动化」大标题;两个全局开关是设置页同款开关(不是原生复选框外观)
+    // 页头只有一枚页签,不再是「自动化」大标题;两个全局开关在左栏底部(#shell-automations),主区不再重复一份。
     expect(document.querySelector(".codepuppy-auto-head .codepuppy-auto-tab")!.textContent).toBe("全部任务")
-    const switches = [...document.querySelectorAll<HTMLInputElement>(".codepuppy-auto-note input")]
-    expect(switches).toHaveLength(2)
-    expect(switches.every((input) => input.classList.contains("codepuppy-settings-switch"))).toBe(true)
+    expect(document.querySelectorAll(".codepuppy-auto-note input")).toHaveLength(0)
+    expect([...document.querySelectorAll(".cs-foot input[role='switch'], .cs-foot input")].map((input) => input.getAttribute("aria-label"))).toEqual([
+      "登录时启动 Code Puppy",
+      "全部暂停",
+    ])
   })
 
   test("每个本地动作码在 en 下是英文人话(不含中文),不认识的码回落 undefined", () => {
@@ -1184,5 +1194,58 @@ describe("自动化页的 Esc", () => {
     expect(document.querySelector(".codepuppy-auto-form")).toBeNull()
     expect(document.querySelector(".codepuppy-auto-nl"), "没有退回列表").not.toBeNull()
     expect(page()).not.toBeNull()
+  })
+})
+
+// #shell-automations 左栏:运行位置筛选带个数;任务行两行(状态点在前,第二行说下次运行 / 运行中 · 已用时 / 已暂停 /
+// 上次失败 · 日期),云端任务行尾一朵云;标题旁「+」新建;底部两个开关。过去左栏是「全部 / 运行中 / 已暂停 / 模板」四个
+// 筛选 + 只有名字的单行,开关在主区。
+describe("#shell-automations 自动化左栏", () => {
+  const sideRows = () => [...document.querySelectorAll("aside[aria-label='自动化'] .cs-body .cs-item")]
+  const rowWhen = (name: string) => sideRows().find((row) => row.querySelector(".stack .lbl")?.textContent === name)?.querySelector("small")?.textContent
+  async function renderSidebar(tasks: Runtime.ListedTask[]) {
+    runtime.queueListedTasks(tasks)
+    disposers.push(runtime.render(() => runtime.AutomationRefusalHarness(), query<HTMLElement>("#root")))
+    runtime.openPanel()
+    await flush()
+  }
+
+  test("全部 / 本机 / 云端带个数,点「云端」只列云端任务;云端行尾有云", async () => {
+    await renderSidebar([localTask("auto-a"), localTask("auto-b"), cloudTask("auto-c", "sched_c")])
+    const segments = [...document.querySelectorAll("aside[aria-label='自动化'] .ui-seg-item")]
+    expect(segments.map((item) => item.textContent)).toEqual(["全部3", "本机2", "云端1"])
+    expect(sideRows()).toHaveLength(3)
+    click(segments[2]!)
+    await flush()
+    expect(sideRows().map((row) => row.querySelector(".stack .lbl")?.textContent)).toEqual(["云端任务 auto-c"])
+    expect(sideRows()[0]!.querySelector(".meta [aria-label='云端']")).not.toBeNull()
+    click(segments[0]!)
+    await flush()
+  })
+
+  test("任务行两行:状态点在最前;第二行依次是 运行中 · 已用时 / 已暂停 / 上次失败 · 日期 / 下次运行", async () => {
+    const running = { ...localTask("auto-run"), name: "依赖安全巡检", running: true, runningSince: Date.now() - 134_000 }
+    const paused = { ...localTask("auto-off"), name: "清理临时分支", enabled: false }
+    const failed = { ...localTask("auto-err"), name: "月度账单对账", lastRun: { at: "2026-12-01T02:00:00", status: "failed" as const } }
+    const tomorrow = new Date()
+    tomorrow.setDate(tomorrow.getDate() + 1)
+    tomorrow.setHours(9, 0, 0, 0)
+    const next = { ...localTask("auto-next"), name: "每日站会摘要", nextFireAt: tomorrow.getTime() }
+    await renderSidebar([running, paused, failed, next])
+    expect(rowWhen("依赖安全巡检")).toMatch(/^运行中 · 02:1[45]$/)
+    expect(rowWhen("清理临时分支")).toBe("已暂停")
+    expect(rowWhen("月度账单对账")).toBe("上次失败 · 12-01")
+    expect(rowWhen("每日站会摘要")).toBe("明天 09:00")
+    for (const row of sideRows()) expect(row.querySelector(".cs-hit")!.firstElementChild?.classList.contains("ui-status"), "状态点不在行首").toBe(true)
+  })
+
+  test("标题旁「+」打开新建表单;「登录时启动」开关交给 main", async () => {
+    await renderSidebar([localTask("auto-a")])
+    click(query("aside[aria-label='自动化'] .cs-h button[aria-label='新建自动化']"))
+    await flush()
+    expect(query(".codepuppy-auto-head .codepuppy-auto-tab").textContent).toBe(zh["codepuppy.auto.newTitle"])
+    click(query("input[aria-label='登录时启动 Code Puppy']"))
+    await flush()
+    expect(runtime.loginItemCalls()).toEqual([true])
   })
 })

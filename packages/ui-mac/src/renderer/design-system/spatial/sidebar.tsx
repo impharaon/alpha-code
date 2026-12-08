@@ -85,6 +85,8 @@ export function SidebarItem(props: {
   active?: boolean
   icon?: IconName
   brand?: BrandName
+  /** 行首的小标记(例如状态点),与 icon / brand 同位。 */
+  lead?: JSX.Element
   meta?: JSX.Element
   description?: JSX.Element
   sub?: boolean
@@ -95,6 +97,7 @@ export function SidebarItem(props: {
       <button type="button" class="cs-hit" aria-current={props.active ? "page" : undefined} onClick={() => props.onSelect()}>
         <Show when={props.icon}>{(icon) => <Icon name={icon()} />}</Show>
         <Show when={props.brand}>{(brand) => <BrandIcon name={brand()} size={16} />}</Show>
+        {props.lead}
         <Show when={props.description} fallback={<span class="lbl">{props.label}</span>}>
           <span class="stack">
             <span class="lbl">{props.label}</span>

@@ -74,7 +74,7 @@
   padding: 0 0 60px;
 }
 
-/* 说明 + 两个开关:一行,无底色无边框(#automation `.auto-opts`) */
+/* 离线说明:一行,无底色无边框(两个开关在左栏底部,#shell-automations) */
 .codepuppy-auto-note {
   display: flex;
   align-items: center;
@@ -84,9 +84,6 @@
   font-size: var(--a-text-sm);
   color: var(--a-text-tertiary);
 }
-.codepuppy-auto-note-grow {
-  flex: 1;
-}
 .codepuppy-auto-check {
   display: inline-flex;
   align-items: center;
@@ -95,20 +92,6 @@
   color: var(--a-text-secondary);
   cursor: pointer;
   white-space: nowrap;
-}
-.codepuppy-auto-check .codepuppy-settings-switch {
-  margin: 0;
-  width: 28px;
-  height: 16px;
-  border: 0;
-}
-.codepuppy-auto-check .codepuppy-settings-switch::before {
-  width: 12px;
-  height: 12px;
-  margin: 2px;
-}
-.codepuppy-auto-check .codepuppy-settings-switch:checked::before {
-  transform: translateX(12px);
 }
 .codepuppy-auto-hint {
   font-size: var(--a-text-sm);

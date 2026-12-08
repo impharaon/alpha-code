@@ -338,6 +338,10 @@
 .ui-root .cs-item.two .stack { flex: 1; min-width: 0; display: flex; flex-direction: column; line-height: 1.3; }
 .ui-root .cs-item.two .stack small { font-size: var(--a-text-xs); color: var(--a-text-tertiary); font-variant-numeric: tabular-nums; }
 .ui-root .cs-foot { flex: none; padding: 8px; border-top: 1px solid var(--a-border-faint); }
+/* 左栏底部的开关行(#shell-automations「登录时启动 Code Puppy」):标签在左、开关靠右,整行不是可点的条目。 */
+.ui-root .cs-item.cs-switch-row { cursor: default; }
+.ui-root .cs-item.cs-switch-row:hover { background: none; }
+.ui-root .cs-item.cs-switch-row .lbl { font-size: var(--a-text-xs); }
 
 /* PageScaffold:fluid 工作台 / centered 720 设置版心 */
 /* #1994 design §4.7:PageScaffold(设置)由页面内容体纵向滚动;自带列表的工作台页不用 PageScaffold,仍由列表唯一滚动。 */

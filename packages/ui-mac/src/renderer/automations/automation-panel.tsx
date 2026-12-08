@@ -98,7 +98,6 @@ export function AutomationPanel() {
   // U06:清单(含云端任务的真实启停与下次运行)由左栏与本页共用的唯一读者给。
   const tasks = automationList.tasks
   const pausedAll = automationList.pausedAll
-  const loginItem = automationList.loginItem
   const [authState, setAuthState] = createSignal<AuthState>({ status: "logged-out", mode: "byok" })
   onCleanup(subscribeAuthState(setAuthState))
 
@@ -226,7 +225,7 @@ export function AutomationPanel() {
   }
 
   // #1911 3A:左栏的筛选决定列哪些任务;左栏点一条任务或模板,这里取走请求并打开它。
-  const visibleTasks = createMemo(() => tasks().filter((task) => automationMatchesFilter(task, automationFilter(), pausedAll())))
+  const visibleTasks = createMemo(() => tasks().filter((task) => automationMatchesFilter(task, automationFilter())))
   const startEdit = (task: ListedTask) => {
     setEditing(task)
     setFName(task.name)
@@ -245,9 +244,10 @@ export function AutomationPanel() {
   createEffect(() => {
     const target = automationRequest()
     if (!target) return
-    if (target.kind === "template") {
+    if (target.kind === "new") {
       clearAutomationRequest()
-      startDailyTemplate()
+      setNlInput("")
+      startCreate()
       return
     }
     const task = tasks().find((item) => item.id === target.id)
@@ -370,44 +370,9 @@ export function AutomationPanel() {
           <div class="codepuppy-auto-scroll">
             <div class="codepuppy-auto-center">
               <Show when={view() === "list"}>
-                {/* 诚实边界 + 全局开关行 */}
+                {/* 诚实边界;「登录时启动」与「全部暂停」在左栏底部(#shell-automations)。 */}
                 <div class="codepuppy-auto-note">
                   <span>{t("codepuppy.auto.offlineNote")}</span>
-                  <span class="codepuppy-auto-note-grow" />
-                  <label class="codepuppy-auto-check">
-                    <input
-                      class="codepuppy-settings-switch"
-                      type="checkbox"
-                      checked={loginItem()}
-                      onChange={(e) => {
-                        void window.api.automations.loginItem(e.currentTarget.checked).then(() => void refresh())
-                      }}
-                    />
-                    {t("codepuppy.auto.loginItem")}
-                  </label>
-                  <label class="codepuppy-auto-check">
-                    <input
-                      class="codepuppy-settings-switch"
-                      type="checkbox"
-                      checked={pausedAll()}
-                      onChange={(e) => {
-                        const input = e.currentTarget
-                        const pause = input.checked
-                        void window.api.automations.pauseAll(pause).then((r) => {
-                          // U01:云端任务没停住 / 没开起来 ⇒ 开关回到原位(状态没变,信号不会替它翻回去),并说明原因。
-                          if (!r.ok) input.checked = !pause
-                          if (!r.ok)
-                            pushToast({
-                              kind: "error",
-                              title: pause ? t("codepuppy.auto.pauseAllFailed") : t("codepuppy.auto.resumeAllFailed"),
-                              detail: r.code ? scheduleRefusalCopy(r.code, r.netLayer) : undefined,
-                            })
-                          void refresh()
-                        })
-                      }}
-                    />
-                    {t("codepuppy.auto.pauseAll")}
-                  </label>
                 </div>
                 {/* `#1965`:额度说明按任务的执行位置:有本机任务(或还没有任务)说本机那句,有云端任务说云端那句,两种都有两句都在。 */}
                 <Show when={authState().status === "logged-in" && authState().mode === "platform" && (tasks().length === 0 || tasks().some((task) => task.execution !== "cloud"))}>

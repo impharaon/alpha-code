@@ -128,3 +128,70 @@ test("#1948 点「立即运行」只跑一次,不打开详情", async () => {
     await page.close()
   }
 })
+
+// #shell-automations 左栏在真浏览器里的版式:任务行是两行(状态点在名字左边、第二行完整可读),云端任务行尾的云在
+// 行内靠右,运行位置筛选三段都读得全,底部两个开关行贴着左栏底边、开关靠右。v0.3.4 的左栏没有这些(单行、无开关)。
+test("#shell-automations 左栏:两行任务行、筛选读得全、底部开关靠右", async () => {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, locale: "zh-CN" })
+  try {
+    await page.goto(`${base}pages.html?scene=automations-sidebar`, { waitUntil: "networkidle" })
+    await page.waitForFunction(() => (window as unknown as { __harnessReady?: boolean }).__harnessReady === true)
+    const side = page.locator("aside.cs[aria-label='自动化']")
+    await side.locator(".cs-body .cs-item").nth(4).waitFor()
+    const layout = await side.evaluate((aside) => {
+      const box = (el: Element | null) => {
+        const r = el!.getBoundingClientRect()
+        return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, height: r.height }
+      }
+      const clipped = (el: Element | null) => (el as HTMLElement).scrollWidth > (el as HTMLElement).clientWidth + 0.5
+      const rows = [...aside.querySelectorAll(".cs-body .cs-item")].map((row) => ({
+        name: row.querySelector(".stack .lbl")!.textContent,
+        when: row.querySelector(".stack small")!.textContent,
+        row: box(row),
+        dot: box(row.querySelector(".ui-status .d")),
+        label: box(row.querySelector(".stack .lbl")),
+        small: box(row.querySelector(".stack small")),
+        whenClipped: clipped(row.querySelector(".stack small")),
+        cloud: row.querySelector(".meta [aria-label='云端']") ? box(row.querySelector(".meta")) : null,
+      }))
+      const segments = [...aside.querySelectorAll(".cs-filter .ui-seg-item")].map((item) => ({ text: item.textContent, clipped: clipped(item) }))
+      const switches = [...aside.querySelectorAll(".cs-foot .cs-switch-row")].map((row) => ({
+        label: row.querySelector(".lbl")!.textContent,
+        row: box(row),
+        control: box(row.querySelector(".ui-switch")),
+        labelBox: box(row.querySelector(".lbl")),
+      }))
+      return { aside: box(aside), foot: box(aside.querySelector(".cs-foot")), plus: box(aside.querySelector(".cs-h button[aria-label='新建自动化']")), rows, segments, switches }
+    })
+
+    expect(layout.rows.map((row) => row.name)).toContain("依赖安全巡检")
+    for (const row of layout.rows) {
+      expect(row.row.height, `${row.name}:不是两行行高`).toBeGreaterThanOrEqual(40)
+      expect(row.dot.right, `${row.name}:状态点不在名字左边`).toBeLessThanOrEqual(row.label.left)
+      expect(row.small.top, `${row.name}:第二行没在名字下面`).toBeGreaterThanOrEqual(row.label.bottom - 1)
+      expect(row.whenClipped, `${row.name}:第二行「${row.when}」读不全`).toBe(false)
+      expect(row.small.bottom, `${row.name}:第二行出了行框`).toBeLessThanOrEqual(row.row.bottom)
+    }
+    expect(layout.rows.find((row) => row.name === "依赖安全巡检")!.when).toMatch(/^运行中 · 02:1\d$/)
+    expect(layout.rows.find((row) => row.name === "清理过期的预览分支")!.when).toBe("已暂停")
+    const cloud = layout.rows.find((row) => row.cloud)!
+    expect(cloud.name).toBe("每周汇总线上报错并分组成一份很长很长的报告")
+    expect(cloud.cloud!.right, "云图标出了行框").toBeLessThanOrEqual(cloud.row.right)
+    expect(cloud.cloud!.left, "长名字把云挤到了名字上").toBeGreaterThanOrEqual(cloud.label.right)
+
+    expect(layout.segments.map((item) => item.text)).toEqual(["全部5", "本机4", "云端1"])
+    expect(layout.segments.every((item) => !item.clipped), "筛选文字读不全").toBe(true)
+
+    expect(layout.plus.right).toBeLessThanOrEqual(layout.aside.right)
+    expect(layout.foot.bottom, "开关没贴着左栏底边").toBeCloseTo(layout.aside.bottom, 0)
+    expect(layout.switches.map((row) => row.label)).toEqual(["登录时启动 Code Puppy", "全部暂停"])
+    for (const row of layout.switches) {
+      expect(row.control.right, `${row.label}:开关出了行框`).toBeLessThanOrEqual(row.row.right)
+      expect(row.row.right - row.control.right, `${row.label}:开关没靠右`).toBeLessThanOrEqual(12)
+      expect(row.control.left, `${row.label}:开关压在文字上`).toBeGreaterThanOrEqual(row.labelBox.right)
+      expect(Math.abs((row.control.top + row.control.bottom) / 2 - (row.labelBox.top + row.labelBox.bottom) / 2), `${row.label}:文字与开关不在一条线上`).toBeLessThanOrEqual(2)
+    }
+  } finally {
+    await page.close()
+  }
+}, 60_000)

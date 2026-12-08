@@ -22,7 +22,7 @@ configureUserDataPath(ROOT)
 const PROJECT = fs.mkdtempSync(join(os.tmpdir(), "codepuppy-1353-project-"))
 
 /** 引擎侧被调用过什么。断言的核心是它**空着**。 */
-const engine: { created: unknown[]; prompted: unknown[]; down: boolean } = { created: [], prompted: [], down: false }
+const engine: { created: unknown[]; prompted: unknown[]; down: boolean; onPrompt?: () => void } = { created: [], prompted: [], down: false }
 /** 落盘的 run 文件:`status.json` 的内容就是本票在自动化侧的用户可观察面。 */
 const runFiles: Array<{ runId: string; files: Record<string, string> }> = []
 
@@ -69,6 +69,7 @@ mock.module("./engine-client", () => ({
       },
       prompt: async (args: unknown) => {
         engine.prompted.push(args)
+        engine.onPrompt?.()
         return {}
       },
       interrupt: async () => ({ interrupted: true }),
@@ -90,7 +91,7 @@ const { initModerationKeywords, resetModerationKeywordsForTests, MODERATION_BLOC
   "./moderation-keywords"
 )
 const { saveAutomation, getAutomation, readAutomationState, writeAutomationState } = await import("./codepuppy-automations")
-const { startAutomationScheduler, runAutomationNow, rearmAutomations } = await import("./automation-scheduler")
+const { startAutomationScheduler, runAutomationNow, rearmAutomations, automationRunningSince } = await import("./automation-scheduler")
 const { initAutomationLlm, llmParseAutomation } = await import("./automation-llm")
 const { unattendedRuns } = await import("./codepuppy-unattended")
 const { buildUnattendedAck } = await import("./codepuppy-sidecar-messages")
@@ -189,6 +190,28 @@ test("#1951 本机运行的记录写 target(local-session、自动化引擎、�
   expect(record && "sessionID" in record).toBe(false)
   expect(record && "enginePurpose" in record).toBe(false)
   expect(getAutomation("target-1")?.history?.[0]).toEqual(record)
+})
+
+// #shell-automations:左栏任务行在运行时写「运行中 · 已用时」—— main 的清单要带上这一次从何时开始,跑完即清掉。
+test("运行中的那一次带开始时刻;没在跑的任务与跑完之后都没有", async () => {
+  await armKeywords("赌博")
+  expect(saveAutomation(makeTask("since-1", "每天把测试跑一遍并写个小结")).ok).toBe(true)
+  const before = Date.now()
+  let during: number | null | undefined
+  let other: number | null | undefined
+  engine.onPrompt = () => {
+    during = automationRunningSince("since-1")
+    other = automationRunningSince("clean-1")
+  }
+  try {
+    expect(await runAutomationNow("since-1")).toEqual({ ok: true })
+  } finally {
+    engine.onPrompt = undefined
+  }
+  expect(during).toBeGreaterThanOrEqual(before)
+  expect(during).toBeLessThanOrEqual(Date.now())
+  expect(other).toBeNull()
+  expect(automationRunningSince("since-1")).toBeNull()
 })
 
 test("词表读不到时不拦 —— 定时任务照跑(没做过的检查不摆出一个做过的样子)", async () => {

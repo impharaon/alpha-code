@@ -118,10 +118,6 @@ function createPlatform(): Platform {
     os,
     version: pkg.version,
     openLink: (url) => window.api.openLink(url),
-    restart: async () => {
-      await window.api.killSidecar().catch(() => undefined)
-      window.api.relaunch()
-    },
     notify: async (title, description, onClick) => {
       const focused = await window.api.getWindowFocused().catch(() => document.hasFocus())
       if (focused) return
@@ -217,7 +213,6 @@ render(() => {
               defaultThemeId={CODEPUPPY_THEME_ID}
               themes={[CODEPUPPY_THEME]}
               engine={engine}
-              restartEngine={() => platform.restart().then(() => true)}
               openSession={(serverKey, directory, sessionID) => openFromNotification?.(serverKey, directory, sessionID)}
             >
               {/* I-11 / BR-07 与 §4.9:路由起点按挂载时的活动服务器(换服务器的交接,或本页第一次挂载时重载前的位置)。 */}

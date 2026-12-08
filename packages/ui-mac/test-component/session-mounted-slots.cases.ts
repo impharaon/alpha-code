@@ -354,7 +354,6 @@ async function mountShell(scene = defaultScene()) {
     os: "macos" as const,
     version: "0.0.0-test",
     openLink: () => {},
-    restart: async () => {},
     notify: async () => {},
     storage,
     fetch: engine.fetch,

@@ -1624,14 +1624,15 @@ describe("头像菜单的账户段(#1934)", () => {
 // 沿用现有文案与动作。反向验证:门改回 `<Show when={healthy() === true}>` ⇒「重连期间工作台不卸载」这一条转红。
 describe("引擎连接门", () => {
   type Phase = "cold-booting" | "unreachable" | "ready" | "reconnecting"
-  function gateEngine() {
+  function gateEngine(options: { local?: boolean; check?: () => Promise<boolean> } = {}) {
     const [connection, setConnection] = createSignal({ phase: "cold-booting" as Phase, since: 0, quietProbeFailures: 0, everReady: false })
     const calls = { checks: 0, switched: [] as string[], chosen: [] as string[] }
     const engine = {
       connection: () => connection(),
       healthy: () => connection().phase === "ready",
       pollHealth: () => () => {},
-      checkHealth: async () => (calls.checks++, false),
+      checkHealth: async () => (calls.checks++, (await options.check?.()) ?? false),
+      isLocal: () => options.local ?? true,
       list: [
         { type: "sidecar", variant: "base", http: { url: "http://127.0.0.1:4096" }, displayName: "本机" },
         { type: "http", http: { url: "http://10.0.0.2:4096" }, displayName: "工作站" },
@@ -1715,6 +1716,82 @@ describe("引擎连接门", () => {
     expect(host.querySelector("[data-test-workbench]")).toBe(workbench)
     expect([built, released]).toEqual([1, 0])
   })
+
+// UX-06:过去「重启本地引擎」走 platform.restart —— 杀掉引擎再把整个应用退出重开,横幅答应留着的草稿与终端跟着没了;
+// 看的是别的服务器时也给这个按钮;「重试」点了没有任何动静。
+describe("连接门的动作(UX-06)", () => {
+  const shellGate = async (gate: ReturnType<typeof gateEngine>, restartEngine?: () => Promise<boolean>) => {
+    const shell = await import("../src/renderer/shell/index")
+    mount(() => shell.EngineGate({ engine: gate.engine, restartEngine, children: document.createElement("div") }))
+    gate.set("unreachable", false)
+    await flush()
+  }
+  const button = (label: string) => [...host.querySelectorAll("button")].find((node) => text(node) === label)
+  const win = window as unknown as { api?: Record<string, unknown> }
+  let saved: Record<string, unknown> | undefined
+  /** 本组用例的 window.api:在原有桩上换掉恢复与重开应用这几个口子,用完放回。 */
+  const stubApi = (overrides: Record<string, unknown>) => (win.api = { ...(saved ?? {}), ...overrides })
+  beforeEach(() => {
+    saved = win.api
+  })
+  afterEach(() => {
+    win.api = saved
+  })
+
+  test("「重启本地引擎」只重启引擎进程:不杀引擎、不退出重开应用;按钮原地转圈到结果回来", async () => {
+    const calls = { retry: 0, relaunch: 0, kill: 0 }
+    let finish: ((ok: boolean) => void) | undefined
+    stubApi({
+      recovery: { retryEngine: () => (calls.retry++, new Promise<boolean>((resolve) => (finish = resolve))) },
+      relaunch: () => void calls.relaunch++,
+      killSidecar: async () => void calls.kill++,
+    })
+    const gate = gateEngine()
+    await shellGate(gate)
+    click(button("重启本地引擎"))
+    await flush()
+    expect(calls).toEqual({ retry: 1, relaunch: 0, kill: 0 })
+    expect(button("重启本地引擎")?.getAttribute("aria-busy")).toBe("true")
+    finish!(true)
+    await flush()
+    expect(button("重启本地引擎")?.getAttribute("aria-busy")).toBeNull()
+    expect(gate.calls.checks).toBe(1)
+  })
+
+  test("引擎没能重启:按钮恢复,并说没能重启", async () => {
+    const ds = await import("../src/renderer/design-system/index")
+    stubApi({ recovery: { retryEngine: async () => false } })
+    const gate = gateEngine()
+    const shell = await import("../src/renderer/shell/index")
+    mount(() => [ds.Toaster({}), shell.EngineGate({ engine: gate.engine, children: document.createElement("div") })])
+    gate.set("unreachable", false)
+    await flush()
+    click(button("重启本地引擎"))
+    await flush(50)
+    expect(text(document.body)).toContain("没能重启本地引擎")
+    expect(button("重启本地引擎")?.getAttribute("aria-busy")).toBeNull()
+  })
+
+  test("看的是别的服务器:不给「重启本地引擎」,只给重试", async () => {
+    const gate = gateEngine({ local: false })
+    await shellGate(gate, async () => true)
+    expect(button("重试")).toBeDefined()
+    expect(button("重启本地引擎")).toBeUndefined()
+  })
+
+  test("「重试」点了原地转圈,探活回来再恢复", async () => {
+    let answer: ((ok: boolean) => void) | undefined
+    const gate = gateEngine({ check: () => new Promise<boolean>((resolve) => (answer = resolve)) })
+    await shellGate(gate)
+    click(button("重试"))
+    await flush()
+    expect(gate.calls.checks).toBe(1)
+    expect(button("重试")?.getAttribute("aria-busy")).toBe("true")
+    answer!(false)
+    await flush()
+    expect(button("重试")?.getAttribute("aria-busy")).toBeNull()
+  })
+})
 })
 
 // U03:main 广播登录失败(auth-error),过去没有任何界面接它 —— 浏览器里点完登录回来,应用毫无反应。

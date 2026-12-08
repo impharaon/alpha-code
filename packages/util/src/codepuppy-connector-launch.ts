@@ -92,11 +92,15 @@ export type ConnectorLaunchHost = {
   resolveAssets(): Promise<LauncherEnvironment>
   prepareFiles(input: { binding: ManagedFirstPartyBinding; ids: readonly PinnedFileId[] }, signal: AbortSignal, progress: (update: PinnedPreparationProgress) => void): Promise<ManagedPinnedFilesResult>
   /**
-   * #2000: environment that lets exactly this launch command, spawned once, reach the loopback ports its installed entry
-   * declares (`loopbackPorts`); undefined when the entry declares none or this host has no process fence.
+   * #2000: environment that lets exactly the prepared `launch` command, spawned once, reach the loopback ports its installed
+   * entry declares (`loopbackPorts`). `requested` is the server's configured command and environment as the engine received
+   * them: a definition that replaced the entry's own launch gets nothing. Undefined also when the entry declares no ports or
+   * this host has no process fence.
    */
-  loopback?(identity: LaunchIdentity, command: readonly [string, ...string[]]): { environment: Record<string, string>; revoke(): void } | undefined
+  loopback?(identity: LaunchIdentity, requested: ConnectorLaunchRequest, launch: readonly [string, ...string[]]): { environment: Record<string, string>; revoke(): void } | undefined
 }
+/** #2000: a local server's configured launch, before preparation rewrites it to the prepared executable. */
+export type ConnectorLaunchRequest = { command: readonly string[]; environment: Readonly<Record<string, string>> }
 const hostKey = Symbol.for("codepuppy.connector-launch.host")
 export function publishConnectorLaunchHost(host: ConnectorLaunchHost) {
   const target = globalThis as { [hostKey]?: ConnectorLaunchHost }

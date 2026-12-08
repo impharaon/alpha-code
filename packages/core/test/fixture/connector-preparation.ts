@@ -53,7 +53,7 @@ let resolveLate: (() => void) | undefined
 const downloaded = Deferred.makeUnsafe<void>(), started = Deferred.makeUnsafe<void>(), joined = Deferred.makeUnsafe<void>()
 const live: Effect.Effect<boolean, PlatformError.PlatformError>[] = []
 // #2000: the host's loopback grant, as the sidecar answers it for an entry that declares ports.
-const loopbacks: { attempt: string; command: string[]; revoked: boolean }[] = []
+const loopbacks: { attempt: string; requested: { command: string[]; environment: Record<string, string> }; command: string[]; revoked: boolean }[] = []
 const host: ConnectorLaunchHost = {
   resolveAssets: () => input.scenario === "resolve-cancel" ? new Promise(resolve => { resolveLate = () => resolve(launchers); Effect.runSync(Deferred.succeed(downloaded, undefined)) }) : Promise.resolve(launchers),
   ensureFile: async (_id, signal, report) => {
@@ -71,8 +71,8 @@ const host: ConnectorLaunchHost = {
   egressEvidence: async value => input.scenario.startsWith("egress") ? [{ identity: input.scenario === "egress-other-attempt" ? identity("other") : { ...value, ...(input.scenario === "egress-other-directory" ? { directory: "/other" } : {}), ...(input.scenario === "egress-other-server" ? { server: "other" } : {}) }, host: input.scenario === "egress-other-host" ? "other.invalid" : "registry.invalid", port: input.scenario === "egress-other-port" ? 8443 : 443, outcome: "refused" }] : [],
   changed() {}, runtimeDependencies: async () => ({ runtimeDep: [], executables: {}, missing: [] }), prepareFiles: async () => ({ ok: false, error: "unknown-file" }),
   ...(input.scenario === "loopback" ? {
-    loopback: (value: { attempt: string }, command: readonly string[]) => {
-      const grant = { attempt: value.attempt, command: [...command], revoked: false }
+    loopback: (value: { attempt: string }, requested: { command: readonly string[]; environment: Readonly<Record<string, string>> }, command: readonly string[]) => {
+      const grant = { attempt: value.attempt, requested: { command: [...requested.command], environment: { ...requested.environment } }, command: [...command], revoked: false }
       loopbacks.push(grant)
       return { environment: { OWN_LOOPBACK_GRANT: "grant-" + value.attempt }, revoke: () => { grant.revoked = true } }
     },
@@ -181,7 +181,11 @@ const result = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
       assert.equal(loopbacks.length, 1); assert.equal(loopbacks[0]!.revoked, false)
       return value
     }))
-    // The grant names exactly the launch command, rides in its environment, and ends with the attempt's scope.
+    // The host judges the configured launch (command and environment as configured), the grant names exactly the prepared
+    // launch command, rides in its environment, and ends with the attempt's scope.
+    assert.deepEqual(loopbacks[0]!.requested.command, ["npx", "--package=semver@" + input.version, "semver", "1.2.3"])
+    assert.equal(loopbacks[0]!.requested.environment.OWN_ROOT, root)
+    assert.equal(loopbacks[0]!.requested.environment.OWN_LOOPBACK_GRANT, undefined)
     assert.deepEqual(loopbacks[0]!.command, launch.command)
     assert.equal(launch.environment.OWN_LOOPBACK_GRANT, "grant-first")
     assert.equal(loopbacks[0]!.revoked, true)

@@ -812,8 +812,12 @@ test("AC5 每页「已安装」组上的「全部更新」只更新这一页的�
   ]
   mount("connectors")
   await waitFor(() => expect(q("[data-installed-row='mcp:fetch'] [data-update-row]")).toBeInstanceOf(HTMLElement))
+  // #2000(裁决):连接器页的已装项在目录里原位,「全部更新」在页头,不另起一行「已安装」。
   const updateAll = () => qa(".codepuppy-ext-grp-h .codepuppy-ext-link").find((node) => node.textContent === zh["codepuppy.ext.updateAll"]) ?? null
-  click(updateAll())
+  const headerUpdateAll = () => q(".codepuppy-ext-pagehd [data-update-all]")
+  expect(headerUpdateAll()?.textContent).toBe(zh["codepuppy.ext.updateAll"])
+  expect(q("[data-group-id='installed']")).toBeNull()
+  click(headerUpdateAll())
   // 连接器的更新走确认框重装(既有行为);技能一条都不许被碰。
   await waitFor(() => expect(q("[role='dialog']")).toBeInstanceOf(HTMLElement))
   expect(calls.installCatalog).toEqual([])
@@ -1848,7 +1852,7 @@ test("#2000 a package found behind by 检查更新 shows 全部更新, which upd
     },
     installFromSource: async (input: unknown) => { wire.push(input); return { ok: true, packageId: "local:github", displayName: "github", source: { kind: "local-folder", path: "/Users/me/plugins/local" }, installed: [], notRunning: [] } },
   })
-  const updateAll = () => qa(".codepuppy-ext-grp-h .codepuppy-ext-link").find((node) => node.textContent === zh["codepuppy.ext.updateAll"]) ?? null
+  const updateAll = () => q(".codepuppy-ext-pagehd [data-update-all]")
   try {
     mount()
     const row = () => q('[data-installed-package="local:github"]')

@@ -113,6 +113,12 @@
   border-radius: 2px;
   background: var(--a-text);
 }
+.codepuppy-ext-pagehd-acts {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-bottom: 5px;
+}
 .codepuppy-ext-pagehd .codepuppy-ext-search {
   display: flex;
   align-items: center;

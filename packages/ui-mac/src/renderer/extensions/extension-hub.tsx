@@ -81,7 +81,7 @@ import { parseFailureCode } from "@opencode/schema/codepuppy-net-failure"
 import { extensionError, mcpFailureReason, catalogDescription, iconFor, iconForRow, MoreMenu, PackageLogo, typeLabel, Svg, HubIc, KitIc, lineIconFor, RowStatus, type MoreMenuItem } from "./ext-presentation"
 import { EXTERNAL_IMPORT_COPY, packageCopy } from "./package-copy"
 import { ACTION_LABEL, extensionStatusWord, rowToneOf } from "./extension-status-word"
-import { Icon } from "../design-system"
+import { Button as UiButton, Icon } from "../design-system"
 import { PackageApiKeyDialog, PackageOAuthDialog, packageKeyUrl } from "./package-account-dialog"
 import { ExternalImportSheet } from "./external-import-sheet"
 import { projectionFor } from "./extension-status-client"
@@ -2524,19 +2524,20 @@ export function ExtensionHub(props: {
     { key: "agent", label: t("codepuppy.ext.importAgent"), disabled: agentBusy(), onSelect: () => void runPickAgentFile() },
     { key: "external", label: EXTERNAL_IMPORT_COPY.menu, onSelect: () => setExternalImportOpen(true) },
   ]
-  const InstalledGroup = (cp: { count?: number; children: JSX.Element }) => (
+  // `pageActions = false`:连接器页把「检查更新」「全部更新」放在页头(#2000 裁决),这一组只列卡片。
+  const InstalledGroup = (cp: { count?: number; pageActions?: boolean; children: JSX.Element }) => (
     <Group
       id="installed"
       label={t("codepuppy.ext.tabInstalled")}
       count={cp.count}
       aside={
-        <Show when={orderedPackages().length > 0}>
+        <Show when={cp.pageActions !== false && orderedPackages().length > 0}>
           <button class="codepuppy-ext-link" data-check-updates="" disabled={checkingUpdates()} onClick={() => void runCheckUpdates()}>
             {checkingUpdates() ? t("codepuppy.ext.checkingUpdates") : t("codepuppy.ext.checkUpdates")}
           </button>
         </Show>
       }
-      actionLabel={pageHasUpdates() ? t("codepuppy.ext.updateAll") : undefined}
+      actionLabel={cp.pageActions !== false && pageHasUpdates() ? t("codepuppy.ext.updateAll") : undefined}
       onAction={() => void runUpdateAll()}
     >
       {cp.children}
@@ -2627,6 +2628,21 @@ export function ExtensionHub(props: {
                     }}
                   />
                 </label>
+                {/* #2000(裁决):连接器页的已装项在目录里原位,没有「已安装」组头 ——「检查更新」「全部更新」(AC5)放在页头。 */}
+                <Show when={section() === "connectors" && !searching() && (orderedPackages().length > 0 || pageHasUpdates())}>
+                  <span class="codepuppy-ext-pagehd-acts">
+                    <Show when={orderedPackages().length > 0}>
+                      <UiButton variant="ghost" size="sm" data-check-updates="" disabled={checkingUpdates()} onClick={() => void runCheckUpdates()}>
+                        {checkingUpdates() ? t("codepuppy.ext.checkingUpdates") : t("codepuppy.ext.checkUpdates")}
+                      </UiButton>
+                    </Show>
+                    <Show when={pageHasUpdates()}>
+                      <UiButton variant="ghost" size="sm" data-update-all="" onClick={() => void runUpdateAll()}>
+                        {t("codepuppy.ext.updateAll")}
+                      </UiButton>
+                    </Show>
+                  </span>
+                </Show>
                 <MoreMenu id="add" trigger={t("codepuppy.ext.add")} items={addItems()} />
               </header>
               </Show>
@@ -2706,16 +2722,13 @@ export function ExtensionHub(props: {
                   <Show when={runtimePlugins.error()}><p role="alert" class="codepuppy-ext-import-err">无法读取运行代码插件的状态，请重新打开定制中心。</p></Show>
                   <For each={runtimePlugins.rows().filter(item => !orderedPackages().some(pack => pack.packageId === item.packageId && (pack.effect?.projectPathHash ?? "") === item.scopeKey) && (!query().trim() || item.name.toLowerCase().includes(query().trim().toLowerCase())))}>{item => <RuntimePluginRow item={item} status={projectionFor(ext.store.projections, item.packageId, item.scopeKey)} changed={refreshRuntimePlugins} />}</For>
                   <Skeleton />
-                  {/* 已装的目录项都在目录里原位时,「已安装」只剩组头:「检查更新」与「全部更新」(AC5)仍在这里。 */}
-                  <Show when={unplacedCount() > 0 || orderedPackages().length > 0 || pageHasUpdates()}>
-                  <InstalledGroup count={unplacedCount() > 0 ? unplacedCount() : undefined}>
-                    <Show when={unplacedCount() > 0}>
+                  <Show when={unplacedCount() > 0}>
+                  <InstalledGroup count={unplacedCount()} pageActions={false}>
                     <div class="codepuppy-ext-grid" data-group="installed">
                       <For each={unplacedPackages()}>{(pack) => <InstalledPackageRow pack={pack} />}</For>
                       <For each={unplacedRows()}>{(row) => <InstalledRow row={row} />}</For>
                       <For each={nativeGlobal()}>{(row) => <NativeRow row={row} />}</For>
                     </div>
-                    </Show>
                   </InstalledGroup>
                   </Show>
                   {/* `#784` R1 Major:扩展包清单读不出时**不许**同时说「还没有安装」—— 两条互相矛盾的信息摆在一起,

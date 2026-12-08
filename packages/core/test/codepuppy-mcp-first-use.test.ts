@@ -382,3 +382,41 @@ describe("#2000 F9: a write keeps what another engine remembered meanwhile", () 
     expect(fs.readdirSync(path.join(state, "locks"))).toEqual([])
   })
 })
+
+// #2000 Codex round 2: red on 7ddd791b0a — two writes for the same connector (toolset V1, then V2) both waited on the lock, whose
+// polling is not first-come first-served; when V2 got it first, V1 landed after it and the earlier listing won on disk and in
+// memory. Here the lock is handed to the second write first, the order polling can produce.
+describe("#2000 F9: a later listing of a connector is never overwritten by an earlier one", () => {
+  test("V1 then V2 for the same connector: V2 is what is remembered, even when the lock would let V2 in first", async () => {
+    const state = path.join(ROOT, "state-order")
+    fs.mkdirSync(state, { recursive: true })
+    const listings = path.join(state, "mcp-listings.json")
+    const store = rememberedListings(listings)!
+    const parts = { prompts: [], resources: [], templates: [], skills: [] }
+    const v1 = { tools: [tool], ...parts }
+    const v2 = { tools: [{ ...tool, name: "write_docx" }], ...parts }
+
+    const withLock = Flock.withLock
+    let releaseFirst!: () => void
+    const secondDone = new Promise<void>((resolve) => (releaseFirst = resolve))
+    let calls = 0
+    Flock.withLock = (async (key: string, fn: () => Promise<unknown>, options?: Parameters<typeof withLock>[2]) => {
+      const call = ++calls
+      // The first write reaches the lock only after a second write has held it (or, when none is waiting, a moment later).
+      if (call === 1) await Promise.race([secondDone, Bun.sleep(300)])
+      try {
+        return await withLock(key, fn, options)
+      } finally {
+        if (call === 2) releaseFirst()
+      }
+    }) as typeof Flock.withLock
+    try {
+      await Promise.all([store.merge("toolset", v1 as never), store.merge("toolset", v2 as never)])
+    } finally {
+      Flock.withLock = withLock
+    }
+    expect(calls).toBe(2)
+    expect(JSON.parse(fs.readFileSync(listings, "utf8")).toolset.tools.map((item: any) => item.name)).toEqual(["write_docx"])
+    expect(store.get("toolset")?.tools.map((item) => item.name)).toEqual(["write_docx"])
+  })
+})

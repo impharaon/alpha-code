@@ -73,6 +73,9 @@ export function rememberedListings(file: string | undefined) {
 
 function open(file: string) {
   let entries = new Map<string, RememberedListing>(Object.entries(read(file)))
+  // Writes commit one after another in the order they were asked for: the lock's polling is not first-come first-served,
+  // and an earlier listing must never land after a later one.
+  let commits = Promise.resolve()
   return {
     /** The remembered listing, once every part of it is known. */
     get(key: string | undefined) {
@@ -80,31 +83,35 @@ function open(file: string) {
       return listing && complete(listing) ? listing : undefined
     },
     /**
-     * Adds what the server lists now to what is remembered of it; written only when that changes. The write merges onto
-     * what is on disk now, under the cross-process lock: another engine may have remembered other servers since.
+     * Adds what the server lists now to what is remembered of it; written only when that changes. Writes from this engine
+     * commit in call order; each merges onto what is on disk now, under the cross-process lock: another engine may have
+     * remembered other servers since.
      */
-    async merge(key: string | undefined, listed: Partial<RememberedListing>) {
-      if (!key) return
+    merge(key: string | undefined, listed: Partial<RememberedListing>) {
+      if (!key) return Promise.resolve()
       const next = rememberedListing({ ...entries.get(key), ...listed })
-      if (!next || JSON.stringify(entries.get(key)) === JSON.stringify(next)) return
+      if (!next || JSON.stringify(entries.get(key)) === JSON.stringify(next)) return Promise.resolve()
       entries.set(key, next)
-      try {
-        await Flock.withLock(
-          file,
-          async () => {
-            const onDisk = read(file)
-            const merged = { ...Object.fromEntries(entries), ...onDisk, [key]: rememberedListing({ ...entries.get(key), ...onDisk[key], ...listed }) ?? next }
-            mkdirSync(path.dirname(file), { recursive: true })
-            const temporary = `${file}.${process.pid}.tmp`
-            writeFileSync(temporary, JSON.stringify(merged), { mode: 0o600 })
-            renameSync(temporary, file)
-            entries = new Map(Object.entries(merged))
-          },
-          { dir: path.join(path.dirname(file), "locks") },
+      commits = commits
+        .then(() =>
+          Flock.withLock(
+            file,
+            async () => {
+              const onDisk = read(file)
+              const merged = { ...Object.fromEntries(entries), ...onDisk, [key]: rememberedListing({ ...entries.get(key), ...onDisk[key], ...listed }) ?? next }
+              mkdirSync(path.dirname(file), { recursive: true })
+              const temporary = `${file}.${process.pid}.tmp`
+              writeFileSync(temporary, JSON.stringify(merged), { mode: 0o600 })
+              renameSync(temporary, file)
+              entries = new Map(Object.entries(merged))
+            },
+            { dir: path.join(path.dirname(file), "locks") },
+          ),
         )
-      } catch {
-        // Not remembered: this server starts once more next time, which is the behaviour without the file.
-      }
+        .catch(() => {
+          // Not remembered: this server starts once more next time, which is the behaviour without the file.
+        })
+      return commits
     },
   }
 }

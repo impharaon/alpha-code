@@ -1386,6 +1386,7 @@ export const dict = {
   "codepuppy.permission.failedFallback": "Permission decision failed",
   "codepuppy.permission.verbTool": "Use a tool",
   "codepuppy.permission.verbInstall": "Install",
+  "codepuppy.permission.installConnects": "It will connect to {{name}} on this Mac (port {{ports}})",
   "codepuppy.permission.verbBash": "Run a command",
   "codepuppy.permission.verbEdit": "Edit files",
   "codepuppy.permission.verbExternalDirectory": "Access folders outside the project",

@@ -395,18 +395,25 @@ export const TOOL_TEXT = {
   },
   codepuppy_hub_install: {
     readable: "codepuppy:hub_install",
-    description: "Install an ID returned by codepuppy_hub_search. The user approves each install once on the ordinary approval card, which names it and its source; do not ask for consent in chat. Approved, the app installs and turns it on. Default: all my projects. Never request tokens in chat or write project configuration. The result reports main's state; pending does not mean the install was cancelled.",
-    args: { id: "Exact catalog or main-issued candidate ID", scope: "all-projects by default; this-project only when explicitly requested" },
+    description: "Install an ID returned by codepuppy_hub_search. The user approves each install once on the ordinary approval card, which names it and its source; do not ask for consent in chat. Approved, the app installs and turns it on. Default: all my projects. Never request tokens in chat or write project configuration. The result reports main's state; pending does not mean the install was cancelled. A non-catalog candidate whose one local connector talks to an app's own server on this Mac needs that port: pass loopbackPorts, and setup when known; the card shows them. Catalog entries declare their own.",
+    args: {
+      id: "Exact catalog or main-issued candidate ID",
+      scope: "all-projects by default; this-project only when explicitly requested",
+      loopbackPorts: "Local ports the connector connects to on this Mac (the app add-on's server), from its official docs",
+      setup: "The app (name, bundle, brewCask), add-on install command and the user's last step in the app, in plain Chinese",
+    },
   },
   codepuppy_hub_create: {
     readable: "codepuppy:hub_create",
-    description: "Create and install the user's own plugin after a successful query of every applicable source found no matching existing content. Reuse the returned searchId. Explain with the agreed sentence and proceed without another consent question. Main validates the draft and installs the whole package in the Customization Center as My plugin.",
+    description: "Create and install the user's own plugin after a successful query of every applicable source found no matching existing content. Reuse the returned searchId. Explain with the agreed sentence and proceed without another consent question. Main validates the draft and installs the whole package in the Customization Center as My plugin. If its one local MCP server talks to an app's own server on this Mac, pass that port as loopbackPorts, and setup when known.",
     args: {
       searchId: "ID of the completed successful source query",
       name: "Name of the user's own plugin",
       description: "The clear task this plugin serves",
       files: "Plugin-relative UTF-8 text files, including skills/<name>/SKILL.md and their resources",
       scope: "all-projects by default; this-project only when explicitly requested",
+      loopbackPorts: "Local ports its MCP server connects to on this Mac (the app add-on's server)",
+      setup: "The app (name, bundle, brewCask), add-on install command and the user's last step in the app, in plain Chinese",
     },
   },
   codepuppy_hub_status: {

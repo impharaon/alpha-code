@@ -4,7 +4,7 @@ import { posix, join } from "node:path"
 import { readdir, lstat, readFile, readlink } from "node:fs/promises"
 import { gunzip } from "node:zlib"
 import { readMarketplace, convertPluginTree, convertMcpServerDefinition, PLUGIN_NPM_REGISTRY } from "@codepuppy/kernel"
-import type { Capture, CommandPluginSource, Json, LinkedNode, MarketplaceEntry, Source, TreeNode, PluginPackageV2, Text } from "@codepuppy/kernel"
+import type { Capture, CommandPluginSource, ConnectorSetup, Json, LinkedNode, MarketplaceEntry, Source, TreeNode, PluginPackageV2, Text } from "@codepuppy/kernel"
 import { canonicalJson, pluginRelativePath } from "@codepuppy/kernel"
 import { catalogPackageDigest } from "./catalog-package-digest"
 import type { CommandSourceBinding } from "../shared/installed-plugin-package"
@@ -28,14 +28,28 @@ export type CandidateV1 = {
   runs?: "local" | "cloud"
   /** #2000: the user must sign in or enter a key or setting before it works. */
   needsLogin?: boolean
+  /** #2000: the app, add-on and last user step a local connector in it needs, as its catalog entry declares (kernel revision 6). */
+  setup?: ConnectorSetup
+  /** #2000: the loopback ports on this Mac its local connector reaches (an app add-on's server), as the package declares. */
+  loopbackPorts?: number[]
   upstream: { repository?: string; commit?: string; path?: string; serverName?: string; version?: string; npm?: string }
 }
-/** #2000: `runs` / `needsLogin` read from the package install would produce; a package with no entries says neither. */
-export function candidateRuntime(pkg: Pick<PluginPackageV2, "entries" | "secrets">): Pick<CandidateV1, "runs" | "needsLogin"> {
+/**
+ * #2000: `runs` / `needsLogin` read from the package install would produce, and the `setup` and `loopbackPorts` its local
+ * connector declares; a package with no entries says none of them.
+ */
+export function candidateRuntime(pkg: Pick<PluginPackageV2, "entries" | "secrets">): Pick<CandidateV1, "runs" | "needsLogin" | "setup" | "loopbackPorts"> {
   if (!pkg.entries.length) return {}
   const hosted = pkg.entries.some((entry) => entry.kind === "cloud" || (entry.kind === "mcp" && entry.transport !== "stdio"))
   const login = pkg.secrets.length > 0 || pkg.entries.some((entry) => entry.kind === "mcp" && entry.transport !== "stdio" && !!entry.oauth && entry.oauth.required)
-  return { runs: hosted ? "cloud" : "local", needsLogin: login }
+  const local = pkg.entries.flatMap((entry) => (entry.kind === "mcp" && entry.transport === "stdio" ? [entry] : []))
+  const setup = local.find((entry) => entry.setup)?.setup
+  const ports = local.find((entry) => entry.loopbackPorts?.length)?.loopbackPorts
+  return { runs: hosted ? "cloud" : "local", needsLogin: login, ...(setup ? { setup } : {}), ...(ports ? { loopbackPorts: [...ports] } : {}) }
+}
+/** #2000: the install card's line for a candidate whose local connector reaches ports on this Mac: the app it names, else itself. */
+export function candidateConnects(candidate: Pick<CandidateV1, "displayName" | "setup" | "loopbackPorts">): { name: string; ports: number[] } | undefined {
+  return candidate.loopbackPorts?.length ? { name: candidate.setup?.app?.name ?? candidate.displayName, ports: [...candidate.loopbackPorts] } : undefined
 }
 export type SourceSearchResultV1 = { searchId: string; query: string; sources: SourceStatusV1[]; candidates: CandidateV1[] }
 export const PLUGIN_SOURCE_ORDER: readonly PluginSourceIdV1[] = ["catalog", "claude-marketplace", "codex-marketplace", "opencode-npm", "mcp-registry"]
@@ -106,6 +120,10 @@ export type InstallSubjectV1 = {
   needs?: InstallSubjectNeedV1[]
   /** 目录包写明的出品方(`ownership.authored`:Code Puppy / 官方上游 / 第三方社区);没写或认不出 ⇒ 不写,卡上「来源」仍是定制中心。 */
   publisher?: InstallSubjectPublisherV1
+  /** #2000:它的本机连接器会被放行连这台 Mac 上的端口时,卡上多出的那一行(连哪个应用、哪些端口)。 */
+  connects?: { name: string; ports: number[] }
+  /** #2000:这个候选会按定制中心里同一个条目安装,端口只按该条目自己声明的给。 */
+  listed?: true
 }
 export type InstallSubjectPublisherV1 = "codepuppy" | "official" | "community"
 const INSTALL_SUBJECT_PUBLISHERS: readonly InstallSubjectPublisherV1[] = ["codepuppy", "official", "community"]
@@ -499,15 +517,25 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
    * 包换了版本摘要就变;读不出来时只绑 ID、来源与名称(卡上也就不写内容)。
    */
   const installSubject = async (id: string): Promise<{ ok: true; subject: InstallSubjectV1; referenceDigest: string; packageDigest?: string } | { ok: false; code: "unknown_entry" | "unavailable" }> => {
-    const digest = (subject: InstallSubjectV1, packageDigest?: string) => "sha256:" + createHash("sha256").update(JSON.stringify([id, subject.source, subject.name, ...(packageDigest ? [packageDigest] : [])])).digest("hex")
+    const digest = (subject: InstallSubjectV1, packageDigest?: string) => "sha256:" + createHash("sha256").update(JSON.stringify([id, subject.source, subject.name, ...(packageDigest ? [packageDigest] : []), ...(subject.connects || subject.listed ? [subject.connects ?? null, subject.listed ?? false] : [])])).digest("hex")
+    // #2000: a package whose local connector declares loopback ports says so on the card.
+    const named = (candidate: CandidateV1, source: PluginSourceIdV1): InstallSubjectV1 => { const connects = candidateConnects(candidate); return { name: candidate.displayName, source, kind: candidate.kind, ...(connects ? { connects } : {}) } }
+    // #2000: a source candidate that installs as a catalog listing (install-from-source's runtime-identity redirect) is
+    // granted that listing's ports, not any the assistant declares; the card shows exactly those.
+    const sourced = async (candidate: CandidateV1): Promise<InstallSubjectV1> => {
+      const listing = await catalogListing(candidate.id)
+      if (!listing) return named(candidate, candidate.source)
+      const connects = candidateConnects(listing)
+      return { name: candidate.displayName, source: candidate.source, kind: candidate.kind, listed: true, ...(connects ? { connects } : {}) }
+    }
     const issued = [...candidates.values()].find(entry => entry.candidate.id === id)
-    if (issued && issued.kind !== "captured") { const subject = { name: issued.candidate.displayName, source: issued.candidate.source, kind: issued.candidate.kind }; return { ok: true, subject, referenceDigest: digest(subject) } }
+    if (issued && issued.kind !== "captured") { const subject = await sourced(issued.candidate); return { ok: true, subject, referenceDigest: digest(subject) } }
     let catalog: readonly CandidateV1[]
     try { catalog = catalogRows.has(id) ? [catalogRows.get(id)!] : await deps.catalog() } catch { return { ok: false, code: "unavailable" } }
     const row = catalog.find(item => item.id === id)
     if (row) {
       const pkg = await deps.catalogPackage?.(row.id, row.upstream.version).catch(() => undefined)
-      const subject = { name: row.displayName, source: "catalog" as const, kind: row.kind, ...catalogInstallFacts(pkg) }
+      const subject = { ...named(row, "catalog"), ...catalogInstallFacts(pkg) }
       const packageDigest = pkg ? catalogPackageDigest(pkg) : undefined
       return { ok: true, subject, referenceDigest: digest(subject, packageDigest), ...(packageDigest ? { packageDigest } : {}) }
     }
@@ -515,7 +543,7 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
     try {
       const resolved = await resolveCoordinate(id)
       if (!resolved) return { ok: false, code: "unknown_entry" }
-      const subject = { name: resolved.displayName, source: resolved.source, kind: resolved.kind }
+      const subject = await sourced(resolved)
       return { ok: true, subject, referenceDigest: digest(subject) }
     } catch { return { ok: false, code: "unavailable" } }
   }
@@ -542,6 +570,16 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
     })().catch(error => { if (requestKey) catalogComparisonRequests.delete(requestKey); throw error })
     if (requestKey) catalogComparisonRequests.set(requestKey, pending)
     return pending
+  }
+  /** #2000: the catalog listing an issued candidate installs as — same name and runtime identity, as install-from-source compares. */
+  const catalogListing = async (candidateId: string): Promise<CandidateV1 | undefined> => {
+    if (isCommandCandidate(candidateId)) return
+    try {
+      const converted = await convertCandidate(candidateId)
+      if (!converted.ok || !converted.runtimeIdentity) return
+      const match = (await catalogComparisons(converted.package.name)).find((item) => item.runtimeIdentity === converted.runtimeIdentity)
+      return match ? (catalogRows.get(match.catalogId) ?? (await deps.catalog()).find((row) => row.id === match.catalogId)) : undefined
+    } catch { return }
   }
   const isCommandCandidate = (candidateId: string) => [...candidates.values()].some(entry => entry.candidate.id === candidateId &&
     (entry.kind === "marketplace" ? entry.entry.source.kind === "command" : entry.kind === "captured" && entry.source?.kind === "command"))
@@ -910,9 +948,9 @@ function relevance(name: string, display: string, description: string, query: st
   const target = query.trim().toLowerCase()
   if (!target) return 1
   const names = [name.toLowerCase(), display.toLowerCase()]
-  // A namespaced name (`io.github.owner/blender`) matches exactly on its last segment.
+  // A namespaced name (`io.github.owner/sketchpad`) matches exactly on its last segment.
   if (names.some((value) => value === target || value.split("/").at(-1) === target)) return 4
-  // #2000: a whole word (`blender-mcp`) before letters inside another word (`willitblender`).
+  // #2000: a whole word (`sketchpad-mcp`) before letters inside another word (`mysketchpad`).
   if (names.some((value) => value.split(/[^\p{L}\p{N}]+/u).includes(target))) return 3
   if (names.some((value) => value.includes(target))) return 2
   return description.toLowerCase().includes(target) ? 1 : 0

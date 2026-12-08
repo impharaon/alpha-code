@@ -1,11 +1,11 @@
-import type { CreatedPluginDraftV1 } from "../../ui-mac/src/shared/plugin-install"
+import { ONE_LOCAL_CONNECTOR_NEEDED, type CreatedPluginDraftV1 } from "../../ui-mac/src/shared/plugin-install"
 import { randomUUID } from "node:crypto"
 import type { Plugin } from "@opencode/plugin"
 import type { Info as ToolInfo, ToolContext } from "@opencode/plugin/promise/tool"
 import { AUTOMATION_PROFILES } from "../../schema/src/codepuppy-unattended"
 import { CLOUD_READ_ONLY_TOOLS, CLOUD_SERVICE_ORIGIN } from "../../schema/src/codepuppy-cloud-tools"
 import type { ToolIdentity } from "../../schema/src/tool-identity"
-import { AGENT_NOTE_DENIED, AGENT_NOTE_UNVERIFIED, type HubInstallRequest, type HubRequestRecord, type HubStatusItem, type HubView } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
+import { AGENT_NOTE_DENIED, AGENT_NOTE_UNVERIFIED, connectorDeclarationOf, type ConnectorDeclaration, type HubInstallRequest, type HubRequestRecord, type HubStatusItem, type HubView } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
 import { TOOL_TEXT } from "./context-injection"
 import type { BridgeFailure, HubBridge, HubInstallSubject } from "./hub-bridge"
 
@@ -55,13 +55,14 @@ export async function resolveHubInstallAsk(
 ): Promise<{ subject?: HubInstallSubject; referenceDigest?: string } | undefined> {
   if (call.tool !== HUB_INSTALL_ACTION && call.tool !== HUB_CREATE_ACTION) return
   if (!verified) return {}
-  const input = call.input as { id?: unknown; name?: unknown } | undefined
+  const input = call.input as { id?: unknown; name?: unknown; loopbackPorts?: unknown; setup?: unknown } | undefined
+  const connector = connectorOf(input)
   if (call.tool === HUB_CREATE_ACTION) {
-    if (typeof input?.name === "string" && input.name.trim()) return { subject: { name: input.name, source: "created" } }
+    if (typeof input?.name === "string" && input.name.trim()) return { subject: declaredSubject({ name: input.name, source: "created" }, connector) }
     throw Error("not installed: invalid-draft; the plugin needs a name")
   }
   const resolved = typeof input?.id === "string" ? await resolve(input.id).catch(() => undefined) : undefined
-  return resolved ? { subject: resolved.subject, referenceDigest: resolved.referenceDigest } : {}
+  return resolved ? { subject: declaredSubject(resolved.subject, connector), referenceDigest: resolved.referenceDigest } : {}
 }
 
 /** 用户批准的那张卡:装的就是它写的那份(`shown` 交给 main 核对)。 */
@@ -83,6 +84,22 @@ export async function confirmShownInstall(
       return shown.referenceDigest ? { subject: shown.subject, shown: shown.referenceDigest } : undefined
     shown = { subject: now.subject, referenceDigest: now.referenceDigest }
   }
+}
+const INVALID_CONNECTOR = "not installed: invalid-connector; loopbackPorts must list different port numbers from 1 to 65535, and setup may hold only app { name, bundle like Name.app, brewCask }, addon { command as a list of words } and finalStep as one plain sentence. Correct them and call again"
+/** #2000: what the call declares for the package's one local connector; malformed ⇒ refused before the card. */
+function connectorOf(input: { loopbackPorts?: unknown; setup?: unknown } | undefined): ConnectorDeclaration | undefined {
+  const declared = connectorDeclarationOf(input ?? {})
+  if (declared === false) throw Error(INVALID_CONNECTOR)
+  return declared
+}
+/**
+ * #2000 (owner 2026-12-08): ports declared for a source candidate's or the user's own plugin's local connector go on the install
+ * card — 「它会连接本机的 <应用或连接器>（端口 N）」. A catalog entry, or a candidate that installs as one (`listed`), is granted
+ * its own; main names those.
+ */
+export function declaredSubject(subject: HubInstallSubject, connector: ConnectorDeclaration | undefined): HubInstallSubject {
+  if (subject.source === "catalog" || subject.listed || !connector?.loopbackPorts) return subject
+  return { ...subject, connects: { name: connector.setup?.app?.name ?? subject.name, ports: connector.loopbackPorts } }
 }
 export const HUB_INSTALL_OUTCOME = {
   available: "installed; available",
@@ -107,12 +124,14 @@ const idInput = (description: string) => ({
 export function createHubTools(bridge: HubBridge, context: HubToolContext, askInstall: (call: { sessionID: string; messageID: string; id: string }) => Promise<HubInstallApproval | void>): ToolInfo[] {
   const directory = context.location.directory
   const viewOf = (ctx: ToolContext) => bridge.view({ directory, sessionID: ctx.sessionID, agent: ctx.agent })
-  const submit = async (ref: HubInstallRequest["ref"], scope: HubInstallRequest["scope"], ctx: ToolContext, action: string) => {
+  const submit = async (ref: HubInstallRequest["ref"], scope: HubInstallRequest["scope"], ctx: ToolContext, action: string, input: { loopbackPorts?: unknown; setup?: unknown }) => {
     denyHubMutationForAutomation(ctx.agent, action)
     if (!bridge.available) return result(HUB_UNAVAILABLE, { ok: false })
+    const connector = connectorOf(input)
     // BR-10:先把要装的名称与真实来源记在本次调用上(时间线卡在等待审批与拒绝之后都读它),再问一次;拒绝原样抛出、不交给 main。
     // #1994:主题由 main 核实,不依赖本进程的搜索缓存;核实不了就不写(时间线卡显示「来源待核实」)。
-    const subject = ref.kind === "created" ? (ref.draft.name.trim() ? { name: ref.draft.name, source: "created" as const } : undefined) : (await bridge.resolveInstallSubject(ref.id).catch(() => undefined))?.subject
+    const found = ref.kind === "created" ? (ref.draft.name.trim() ? { name: ref.draft.name, source: "created" as const } : undefined) : (await bridge.resolveInstallSubject(ref.id).catch(() => undefined))?.subject
+    const subject = found && declaredSubject(found, connector)
     // 进度更新原样成为工具状态的 metadata(core session/runner/publish-llm-event.ts progress),所以是扁平的键,时间线直接读。
     await ctx.progress({ ...(subject ? { install: subject } : {}), stage: "awaiting-approval" })
     // #2000 R2 #1:批准的那张卡(等审批期间换过内容就是换过之后的那张)才是要装的;时间线跟着写它,main 只装与它对得上的那份。
@@ -129,6 +148,7 @@ export function createHubTools(bridge: HubBridge, context: HubToolContext, askIn
       ref,
       scope,
       ...(approved ? { shown: approved.shown } : {}),
+      ...(connector ? { connector } : {}),
     })
     if (!accepted.ok)
       return result(
@@ -158,7 +178,8 @@ export function createHubTools(bridge: HubBridge, context: HubToolContext, askIn
         ...(record.packageId ? { packageId: record.packageId } : {}),
       }
       if (!outcome) return result(HUB_INSTALL_OUTCOME.submitted, identity)
-      if (!outcome.ok) return result("not installed: " + outcome.code, identity)
+      // #2000: main's reason for refusing a declaration is the one detail the assistant needs to act on; others stay codes.
+      if (!outcome.ok) return result("not installed: " + outcome.code + (outcome.detail === ONE_LOCAL_CONNECTOR_NEEDED ? "; " + outcome.detail : ""), identity)
       const after = await viewOf(ctx)
       const rows = after.ok
         ? after.view.rows.filter(
@@ -195,6 +216,15 @@ export function createHubTools(bridge: HubBridge, context: HubToolContext, askIn
     type: "string", description: TOOL_TEXT.codepuppy_hub_install.args.scope,
     enum: ["all-projects", "this-project"],
   }
+  // #2000: the kernel revision 6 shapes of a local connector's `loopbackPorts` and `setup`.
+  const connectorInput = (args: { loopbackPorts: string; setup: string }) => ({
+    loopbackPorts: { type: "array", description: args.loopbackPorts, items: { type: "integer", minimum: 1, maximum: 65535 }, minItems: 1, uniqueItems: true },
+    setup: { type: "object", description: args.setup, additionalProperties: false, properties: {
+      app: { type: "object", additionalProperties: false, properties: { name: { type: "string" }, bundle: { type: "string" }, brewCask: { type: "string" } }, required: ["name", "bundle", "brewCask"] },
+      addon: { type: "object", additionalProperties: false, properties: { command: { type: "array", items: { type: "string" }, minItems: 1 } }, required: ["command"] },
+      finalStep: { type: "string" },
+    } },
+  })
   return [
     {
       name: HUB_SEARCH_ACTION,
@@ -227,11 +257,12 @@ export function createHubTools(bridge: HubBridge, context: HubToolContext, askIn
         properties: {
           id: { type: "string", description: TOOL_TEXT.codepuppy_hub_install.args.id },
           scope: scopeInput,
+          ...connectorInput(TOOL_TEXT.codepuppy_hub_install.args),
         },
       },
       options: { codemode: false },
-      async execute(input: { id: string; scope?: "all-projects" | "this-project" }, ctx) {
-        return submit({ kind: "id", id: input.id }, input.scope ?? "all-projects", ctx, HUB_INSTALL_ACTION)
+      async execute(input: { id: string; scope?: "all-projects" | "this-project"; loopbackPorts?: unknown; setup?: unknown }, ctx) {
+        return submit({ kind: "id", id: input.id }, input.scope ?? "all-projects", ctx, HUB_INSTALL_ACTION, input)
       },
     },
     {
@@ -247,12 +278,13 @@ export function createHubTools(bridge: HubBridge, context: HubToolContext, askIn
             type: "object", properties: { path: { type: "string" }, text: { type: "string" } }, required: ["path", "text"], additionalProperties: false,
           } },
           scope: scopeInput,
+          ...connectorInput(TOOL_TEXT.codepuppy_hub_create.args),
         },
         required: ["searchId", "name", "description", "files"],
       },
       options: { codemode: false },
-      async execute(input: CreatedPluginDraftV1 & { scope?: HubInstallRequest["scope"] }, ctx) {
-        return submit({ kind: "created", draft: { searchId: input.searchId, name: input.name, description: input.description, files: input.files } }, input.scope ?? "all-projects", ctx, HUB_CREATE_ACTION)
+      async execute(input: CreatedPluginDraftV1 & { scope?: HubInstallRequest["scope"]; loopbackPorts?: unknown; setup?: unknown }, ctx) {
+        return submit({ kind: "created", draft: { searchId: input.searchId, name: input.name, description: input.description, files: input.files } }, input.scope ?? "all-projects", ctx, HUB_CREATE_ACTION, input)
       },
     },
     {

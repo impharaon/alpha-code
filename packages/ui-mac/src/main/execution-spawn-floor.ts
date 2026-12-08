@@ -28,8 +28,8 @@ export function fileWorkerLaunch(workerFile: string, nodeExecutable: string | un
 }
 
 /**
- * #2000: the fence profile plus outbound access to these loopback ports (an app's local add-on server, such as Blender's
- * on 9876), for one connector process and its children only. Every other rule of the profile is unchanged.
+ * #2000: the fence profile plus outbound access to these loopback ports (an app's local add-on server), for one connector
+ * process and its children only. Every other rule of the profile is unchanged.
  */
 export function withLoopbackPorts(profile: string, ports: readonly number[]) {
   if (!ports.length || ports.some((port) => !Number.isSafeInteger(port) || port < 1 || port > 65535))

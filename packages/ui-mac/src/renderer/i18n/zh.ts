@@ -2116,9 +2116,6 @@ export const dict = {
   "codepuppy.fileViewer.officeExtractFailedDetail": "文件已保存且未被改动；在系统应用中打开可看到完整文档。",
   // #1229 —— 版式画布画不出来时的降级说明。
   "codepuppy.fileViewer.officeLayoutFailed": "无法还原原始版式，已改为呈现提取出的文字与表格。",
-  "codepuppy.fileViewer.isolationHtml": "隔离预览 · 无网络访问",
-  "codepuppy.fileViewer.isolationBlocked": "已拦下 {{count}} 项",
-  "codepuppy.fileViewer.isolationBlockedAtLeast": "至少已拦下 {{count}} 项",
   "codepuppy.fileViewer.overlayRegion": "隔离预览内容区",
   "codepuppy.preview.document.loading": "正在打开预览",
   "codepuppy.preview.document.loadFailed": "预览没有加载出来",

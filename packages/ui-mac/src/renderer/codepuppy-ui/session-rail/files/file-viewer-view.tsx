@@ -29,12 +29,12 @@ import { parseCsvModel } from "../../artifact-workbench/renderers/csv-model"
 import { parseJsonModel } from "../../artifact-workbench/renderers/json-model"
 import { parseMarkdownModel } from "../../artifact-workbench/renderers/markdown-model"
 import { extensionOf } from "../../artifact-workbench/renderers/registry"
-import { HTML_PREVIEW_MAX_BLOCKED_ENTRIES } from "../../../../shared/html-preview"
 import { officeSubtypeOfKind, type FileViewerRefusal } from "../../../../shared/file-viewer"
 import { NativeDocument, type NativeDocumentIO } from "../../../features/preview/native-document"
 import type { RegisterViewerActions } from "../../../features/preview/preview-store"
 import type { FileViewerOverlayIO } from "./file-viewer-io"
 import type { FileViewerState, ViewerFilePhase } from "./file-viewer-state"
+import "./file-viewer-view.css"
 
 function BackIcon() {
   return (
@@ -266,12 +266,6 @@ function ImageContent(props: { state: FileViewerState; phase: Extract<ViewerFile
     >
       <figure class="a-fv-image" data-codepuppy-fv-image>
         <img src={src()} alt={props.state.current()?.name ?? ""} onError={() => setDecodeError(true)} />
-        <figcaption>
-          {props.state.current()?.name}
-          <Show when={"totalBytes" in props.phase}>
-            {" · "}{formatBytes("totalBytes" in props.phase ? props.phase.totalBytes : 0)}
-          </Show>
-        </figcaption>
       </figure>
     </Show>
   )
@@ -381,7 +375,6 @@ function OverlayRegion(props: {
   onLayoutFailed?: (reason: string) => void
   registerActions?: RegisterViewerActions
 }) {
-  const [blocked, setBlocked] = createSignal<number>(0)
   const ioFor = (path: string): NativeDocumentIO => ({
     open: (bounds) => props.overlayIO.open(path, props.phase.overlay, bounds),
     close: (previewId) => props.overlayIO.close(previewId),
@@ -397,20 +390,8 @@ function OverlayRegion(props: {
     },
   })
 
-  const blockedLabel = () =>
-    blocked() >= HTML_PREVIEW_MAX_BLOCKED_ENTRIES
-      ? t("codepuppy.fileViewer.isolationBlockedAtLeast", { count: blocked() })
-      : t("codepuppy.fileViewer.isolationBlocked", { count: blocked() })
-
   return (
     <div class="a-fv-overlay" data-codepuppy-fv-overlay={props.phase.overlay}>
-      <Show when={props.phase.overlay === "html"}>
-        <div class="a-fv-isobar" role="status">
-          <span class="a-fv-isodot" aria-hidden="true" />
-          {t("codepuppy.fileViewer.isolationHtml")}
-          <Show when={blocked() > 0}> · {blockedLabel()}</Show>
-        </div>
-      </Show>
       <div class="a-fv-isoregion" data-codepuppy-fv-overlay-region aria-label={t("codepuppy.fileViewer.overlayRegion")}>
         <Show when={props.active() ? props.state.current()?.path : undefined} keyed>
           {(path) => (
@@ -423,7 +404,6 @@ function OverlayRegion(props: {
               onCrashed={() => props.state.applyRefusal("read-failed")}
               // #1229:版式宿主页报「失败」就换回文字提取那块画布 —— 不让用户对着空白等下去。
               onOfficeFailed={(detail) => props.onLayoutFailed?.(detail)}
-              onBlocked={setBlocked}
               // 工作区文件没有快速查看通道;缺项时给「用其他应用打开」。
               openWith={officeSubtypeOfKind(props.phase.overlay) ? () => props.state.openExternal() : undefined}
               registerActions={props.registerActions}

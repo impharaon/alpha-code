@@ -568,6 +568,12 @@
   outline: none;
 }
 
+/* 原生预览(网页 / PDF / Office)画在页面之上,DOM 的层级盖不住它:占位让出左缘的拖拽热区,
+ * 分隔线与它的高亮在文档旁始终看得见、抓得住。宽度与上面的热区同值。 */
+.a-swk-rail-host .pv-native-slot {
+  margin-left: 6px;
+}
+
 /* Rail tab strip — the approved switching surface for the right-rail panels (审查/文件/终端). */
 .a-swk-rail-tabs {
   display: flex;

@@ -2143,9 +2143,6 @@ export const dict = {
   // #1229 —— 版式画布画不出来时的降级说明。
   "codepuppy.fileViewer.officeLayoutFailed":
     "Could not render the original layout; showing extracted text and tables instead.",
-  "codepuppy.fileViewer.isolationHtml": "Isolated preview · no network access",
-  "codepuppy.fileViewer.isolationBlocked": "{{count}} blocked",
-  "codepuppy.fileViewer.isolationBlockedAtLeast": "at least {{count}} blocked",
   "codepuppy.fileViewer.overlayRegion": "Isolated preview area",
   "codepuppy.preview.document.loading": "Opening preview",
   "codepuppy.preview.document.loadFailed": "The preview did not load",

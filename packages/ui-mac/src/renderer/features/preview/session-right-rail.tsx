@@ -2,13 +2,15 @@
 // 没有单独的「产物」页签:产物在文件页签的「本次产出」里。审查与终端的正文由外壳传入(各自已有权威);
 // 文件与预览在这里。
 import { createMemo, onCleanup, type JSX } from "solid-js"
-import { DropdownMenu, Icon, isMacPlatform, Tabs, type MenuEntry, type TabItem } from "../../design-system"
+import { DropdownMenu, Icon, isMacPlatform, Tabs, type BrandName, type IconName, type MenuEntry, type TabItem } from "../../design-system"
+import { viewerPlanFor } from "../../codepuppy-ui/session-rail/files/file-viewer-core"
 import { t } from "../../i18n"
 import { enterModal } from "../../codepuppy-ui/modal-presence"
 import { FilesPanel, type FilesPanelProps } from "./files-panel"
 import { stepZoom } from "./native-document"
 import { PreviewPane } from "./preview-pane"
-import { currentSource, sourceTitle } from "./preview-history"
+import { mediaKindOf } from "./media"
+import { currentSource, sourceTitle, type PreviewSource } from "./preview-history"
 import type { PreviewStore, RailTab } from "./preview-store"
 import "./preview.css"
 
@@ -67,6 +69,24 @@ export function previewMenuEntries(store: PreviewStore): MenuEntry[] {
   return entries
 }
 
+const OFFICE_BRAND: Record<string, BrandName> = { docx: "word", xlsx: "excel", pptx: "ppt" }
+const TEXT_ICON: Record<string, IconName> = { markdown: "file-text", text: "file-text", code: "file-code", json: "file-code", csv: "file-sheet" }
+
+/** 预览页签的文件类型标记(冻结稿 #shell-scroll-and-clean-preview):Office / PDF 用品牌标,其余用同一张格式判定表的线性图标。 */
+export function previewMarkOf(source: PreviewSource): { brand?: BrandName; icon?: IconName } {
+  if (source.kind === "McpAppDescriptor") return { icon: "plug" }
+  if (source.kind === "RichBlockSnapshot") return { icon: "chart" }
+  const name = sourceTitle(source)
+  const media = mediaKindOf(name)
+  if (media) return { icon: media.kind === "video" ? "video" : "volume" }
+  const plan = viewerPlanFor(name)
+  if (plan.kind === "office") return { brand: OFFICE_BRAND[plan.claimedSubtype] }
+  if (plan.kind === "overlay") return plan.overlay === "pdf" ? { brand: "pdf" } : { icon: "globe" }
+  if (plan.kind === "image") return { icon: "image" }
+  if (plan.kind === "text") return { icon: TEXT_ICON[plan.view] ?? "file-text" }
+  return { icon: "file" }
+}
+
 export type SessionRightRailProps = {
   store: PreviewStore
   /** 审查页签正文;缺席 = 没有审查页签(首页右栏,DESIGN-v033-plugins-preview-office §4.11)。 */
@@ -83,6 +103,10 @@ export function SessionRightRail(props: SessionRightRailProps) {
   const previewTitle = createMemo(() => {
     const source = currentSource(props.store.history())
     return source ? sourceTitle(source) : "预览"
+  })
+  const previewMark = createMemo(() => {
+    const source = currentSource(props.store.history())
+    return source ? previewMarkOf(source) : { icon: "file" as const }
   })
   // 页签对象只建一次,角标 / 运行点 / 预览标题用 getter 反应式读取:<For> 按对象身份复用页签正文,
   // 若每次角标或运行状态变化都重建对象,终端正文会被卸载重挂(终端面板一挂载就登记运行发布者,
@@ -118,7 +142,12 @@ export function SessionRightRail(props: SessionRightRailProps) {
     get label() {
       return previewTitle()
     },
-    icon: "eye",
+    get icon() {
+      return previewMark().icon
+    },
+    get brand() {
+      return previewMark().brand
+    },
     content: () => <PreviewPane store={props.store} />,
     onClose: props.store.closePreview,
   }

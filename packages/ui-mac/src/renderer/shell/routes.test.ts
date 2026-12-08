@@ -36,12 +36,20 @@ describe("turn notifications", () => {
 
   test("each kind notifies only when its switch is on", () => {
     expect(notificationFor(idle, on)?.kind).toBe("agent")
-    expect(notificationFor(asked, on)).toMatchObject({ kind: "permissions", body: "bash" })
+    expect(notificationFor(asked, on)).toMatchObject({ kind: "permissions", body: "运行命令" })
     expect(notificationFor(failed, on)).toMatchObject({ kind: "errors", body: "boom" })
     expect(notificationFor(idle, { ...on, agent: false })).toBeUndefined()
     expect(notificationFor(asked, { ...on, permissions: false })).toBeUndefined()
     expect(notificationFor(failed, { ...on, errors: false })).toBeUndefined()
     expect(notificationFor(idle, undefined)).toBeUndefined()
+  })
+
+  // UX-12:等待批准的系统通知过去把引擎的动作名原样当正文(bash / external_directory)。
+  test("UX-12 等待批准的通知正文说要做什么,不露引擎里的动作名;认不出的说「使用工具」", () => {
+    const ask = (permission: string) => ({ type: "permission.asked", properties: { sessionID: "s", permission } }) as never
+    expect(notificationFor(ask("external_directory"), on)?.body).toBe("访问项目以外的文件夹")
+    expect(notificationFor(ask("webfetch"), on)?.body).toBe("打开网页")
+    expect(notificationFor(ask("some_new_tool"), on)?.body).toBe("使用工具")
   })
 })
 

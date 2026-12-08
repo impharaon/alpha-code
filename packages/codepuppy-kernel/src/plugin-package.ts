@@ -40,6 +40,19 @@ export type Text = readonly (string | { binding: PackagePathBinding } | { secret
 export type PluginOption = { type: "string" | "number" | "boolean"; title: string; description: string; required: boolean; sensitive: boolean; default?: string | number | boolean | { secret: string } }
 export type EnvironmentForward = { name: string; source: "local" | "remote" }
 export type McpTimeouts = { startupMs?: number; catalogMs?: number; executionMs?: number }
+/**
+ * Revision 6: what a local connector needs on this Mac besides its own process. After installing the connector the assistant
+ * installs `app` when it is missing, runs `addon`, then tells the user `finalStep`; software installs go through the app's
+ * ordinary approval card.
+ */
+export type ConnectorSetup = {
+  /** The Mac app the connector drives: present when `bundle` is in /Applications or ~/Applications, else `brew install --cask <brewCask>`. */
+  app?: { name: string; bundle: string; brewCask: string }
+  /** The command (argument list) that installs the app's add-on, the bridge between the app and this connector. */
+  addon?: { command: string[] }
+  /** The one step left to the user, as one plain sentence in the user's language. */
+  finalStep?: string
+}
 export type PackageTextBindings = { pluginRoot: string; skillDir?: string; projectDir: string; pluginData: string; bundledNode?: string; bundledOfficePython?: string; appResources?: string; firstPartyCacheRoot?: string; resolveOption(key: string): string | number | boolean | undefined; resolveEnvironment(name: string): string | undefined; resolveSecret(id: string): string | undefined; resolveExecutable?(name: string): string | undefined }
 export type ToolRule = { tool: string; pattern?: string }
 export type ModelHint = { alias: string } | { providerID: string; modelID: string }
@@ -143,10 +156,12 @@ export type Entry = EntryBase &
         timeoutMs?: number
         floatingVersion?: { commandIndex: number; token: string }
         /**
-         * Revision 6: ports on this Mac's loopback the connector's own process may connect to (an app's local add-on server,
-         * such as Blender's on 9876). Only that process and its children gain them; other commands keep the fence as it is.
+         * Revision 6: ports on this Mac's loopback the connector's own process may connect to (an app's local add-on server).
+         * Only that process and its children gain them; other commands keep the fence as it is.
          */
         loopbackPorts?: number[]
+        /** Revision 6: the app, add-on and last user step this connector needs (see `ConnectorSetup`). */
+        setup?: ConnectorSetup
       }
     | {
         kind: "mcp"
@@ -253,7 +268,7 @@ export type PluginPackageV2 = {
 )
 /** Minimum grammar revision used by this package, independent of its declared requirement. */
 export function requiredKernelRevision(pkg: PluginPackageV2): number {
-  if (pkg.entries.some(entry => entry.kind === "mcp" && entry.transport === "stdio" && entry.loopbackPorts !== undefined)) return 6
+  if (pkg.entries.some(entry => entry.kind === "mcp" && entry.transport === "stdio" && (entry.loopbackPorts !== undefined || entry.setup !== undefined))) return 6
   // `{ executable }` is valid only beside platformTrees, so platformTrees is the sole trigger.
   if (pkg.materialization === "copy" && pkg.platformTrees !== undefined) return 5
   if (pkg.presentation?.locales !== undefined || pkg.entries.some(entry =>
@@ -414,7 +429,7 @@ function validEntryShape(value: unknown): value is EntryV2 {
       return false
     if (value.transport === "stdio")
       return (
-        keys(value, [...base, "transport", "officialRecipe", "command", "environment", "cwd", "timeoutMs", "floatingVersion", "forwardEnvironment", "timeouts", "loopbackPorts"]) &&
+        keys(value, [...base, "transport", "officialRecipe", "command", "environment", "cwd", "timeoutMs", "floatingVersion", "forwardEnvironment", "timeouts", "loopbackPorts", "setup"]) &&
         Array.isArray(value.command) &&
         value.command.every(text) &&
         textMap(value.environment) &&
@@ -430,6 +445,7 @@ function validEntryShape(value: unknown): value is EntryV2 {
           (Array.isArray(value.loopbackPorts) && value.loopbackPorts.length > 0 &&
             value.loopbackPorts.every(port => Number.isSafeInteger(port) && Number(port) >= 1 && Number(port) <= 65535) &&
             new Set(value.loopbackPorts).size === value.loopbackPorts.length)) &&
+        (value.setup === undefined || connectorSetup(value.setup)) &&
         officialMcpRecipe(value)
       )
     return (
@@ -499,7 +515,7 @@ function officialMcpRecipe(value: Record<string, unknown>): boolean {
   if (value.officialRecipe === undefined) return true
   if (value.timeoutMs !== undefined || value.timeouts !== undefined) return false
   if (value.transport === "stdio") {
-    if (!["forwardEnvironment", "floatingVersion", "cwd", "loopbackPorts"].every(key => value[key] === undefined) ||
+    if (!["forwardEnvironment", "floatingVersion", "cwd", "loopbackPorts", "setup"].every(key => value[key] === undefined) ||
       !object(value.environment) || Object.keys(value.environment).length !== 0 || !Array.isArray(value.command)) return false
     if (value.officialRecipe === "dbhub-readonly-v1") return value.command.length === 5 &&
       value.command.every((part, index) => literalText(part, ["npx", "-y", "@bytebase/dbhub@1.5.0", "--transport", "stdio"][index]!))
@@ -639,6 +655,29 @@ function optionalString(value: unknown): boolean {
 }
 function digest(value: unknown): boolean {
   return typeof value === "string" && /^sha256:[a-f0-9]{64}$/.test(value)
+}
+/** One line of text: not blank, at most `limit` characters, no control characters. */
+function plainLine(value: unknown, limit: number): value is string {
+  return typeof value === "string" && value.trim() !== "" && value.length <= limit && !/[\u0000-\u001f\u007f]/.test(value)
+}
+function connectorSetup(value: unknown): value is ConnectorSetup {
+  if (!object(value) || !keys(value, ["app", "addon", "finalStep"]) || Object.keys(value).length === 0) return false
+  const app = value.app
+  if (app !== undefined && !(object(app) && keys(app, ["name", "bundle", "brewCask"]) && plainLine(app.name, 80) &&
+    typeof app.bundle === "string" && /^[^./\\\u0000-\u001f][^/\\\u0000-\u001f]{0,250}\.app$/.test(app.bundle) &&
+    typeof app.brewCask === "string" && /^[a-z0-9][a-z0-9@._+-]{0,99}$/.test(app.brewCask))) return false
+  const addon = value.addon
+  if (addon !== undefined && !(object(addon) && keys(addon, ["command"]) && Array.isArray(addon.command) &&
+    addon.command.length > 0 && addon.command.length <= 64 && addon.command.every(word => plainLine(word, 4096)))) return false
+  return value.finalStep === undefined || plainLine(value.finalStep, 300)
+}
+/** Revision 6 `setup` of a local connector, for readers outside a package decode (search candidates); never throws. */
+export function validConnectorSetup(value: unknown): value is ConnectorSetup {
+  try {
+    return connectorSetup(value)
+  } catch {
+    return false
+  }
 }
 function keys(value: Record<string, unknown>, allowed: string[]): boolean {
   const key = Object.keys(value).find(key => !allowed.includes(key))

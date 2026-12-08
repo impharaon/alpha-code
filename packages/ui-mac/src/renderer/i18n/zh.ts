@@ -1887,7 +1887,7 @@ export const dict = {
   "codepuppy.timeline.tool.task": "子任务",
   "codepuppy.timeline.countItems": "共 {{count}} 项",
   "codepuppy.timeline.process": "思考与操作",
-  "codepuppy.timeline.processSteps": "{{count}} 步",
+  "codepuppy.timeline.processHandled": "已处理 {{count}} 步",
   "codepuppy.timeline.processAction": "{{verb}} {{count}} 次",
   "codepuppy.timeline.processFailed": "{{count}} 步没成功",
   "codepuppy.timeline.durationMinutes": "{{minutes}} 分 {{seconds}} 秒",

@@ -1910,7 +1910,7 @@ export const dict = {
   "codepuppy.timeline.tool.task": "Subtask",
   "codepuppy.timeline.countItems": "{{count}} items",
   "codepuppy.timeline.process": "Thinking and actions",
-  "codepuppy.timeline.processSteps": "{{count}} steps",
+  "codepuppy.timeline.processHandled": "Handled {{count}} steps",
   "codepuppy.timeline.processAction": "{{verb}} ×{{count}}",
   "codepuppy.timeline.processFailed": "{{count}} steps didn't succeed",
   "codepuppy.timeline.durationMinutes": "{{minutes}}m {{seconds}}s",

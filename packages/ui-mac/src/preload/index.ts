@@ -431,6 +431,7 @@ const api: ElectronAPI = {
   runtimes: {
     status: () => ipcRenderer.invoke("runtimes-status"),
     installOrUpdate: (id) => ipcRenderer.invoke("runtimes-install", id),
+    cancel: (id) => ipcRenderer.invoke("runtimes-cancel", id),
     onChange: (cb) => {
       const handler = () => cb()
       ipcRenderer.on("runtimes-changed", handler)

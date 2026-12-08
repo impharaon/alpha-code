@@ -7,10 +7,16 @@ import { SettingRowLabelContext, type SettingRowLabel } from "../primitives/togg
 
 export type SaveStatus = "idle" | "saving" | "saved" | "error"
 
-export function SettingGroup(props: { title?: string; actions?: JSX.Element; children: JSX.Element }) {
+/**
+ * 分组卡的正文形态:`rows` = 一行一行的 SettingRow(默认);`padded` = 卡内留白,放表单、图表、额度条;
+ * `bare` = 内容自带卡片外框(DataTable),标题下面不再套一层卡,避免卡中卡。
+ */
+export type SettingGroupBody = "rows" | "padded" | "bare"
+
+export function SettingGroup(props: { title?: string; actions?: JSX.Element; body?: SettingGroupBody; children: JSX.Element }) {
   const id = createUniqueId()
   return (
-    <section aria-labelledby={props.title ? `sg-${id}` : undefined}>
+    <section class={props.title ? "sg-group" : "sg-group untitled"} aria-labelledby={props.title ? `sg-${id}` : undefined}>
       <Show when={props.title}>
         <h3 class="sg-title" id={`sg-${id}`}>
           {props.title}
@@ -19,7 +25,12 @@ export function SettingGroup(props: { title?: string; actions?: JSX.Element; chi
           </Show>
         </h3>
       </Show>
-      <div class="sg">{props.children}</div>
+      <Switch fallback={<div class="sg">{props.children}</div>}>
+        <Match when={props.body === "padded"}>
+          <div class="sg padded">{props.children}</div>
+        </Match>
+        <Match when={props.body === "bare"}>{props.children}</Match>
+      </Switch>
     </section>
   )
 }

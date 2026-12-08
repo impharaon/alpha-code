@@ -54,8 +54,10 @@
 .ui-btn--lg { height: 36px; padding: 0 16px; }
 .ui-btn--pill { border-radius: var(--a-radius-full); }
 .ui-btn[disabled], .ui-btn.is-disabled { opacity: 0.45; cursor: not-allowed; pointer-events: none; }
-.ui-btn.is-loading { color: transparent !important; }
-.ui-btn.is-loading::after { content: ""; position: absolute; width: 14px; height: 14px; border-radius: 50%; border: 2px solid currentColor; border-color: var(--a-primary-fg) var(--a-primary-fg) transparent transparent; animation: ui-spin 0.8s linear infinite; }
+/* 忙碌:字与图标让位给转圈,转圈用按钮自己的文字色(主按钮白、次按钮与幽灵按钮深色),按钮不变淡。 */
+.ui-btn.is-loading { opacity: 1; -webkit-text-fill-color: transparent; }
+.ui-btn.is-loading > svg { visibility: hidden; }
+.ui-btn.is-loading::after { content: ""; position: absolute; width: 14px; height: 14px; border-radius: 50%; border: 2px solid currentColor; border-color: currentColor currentColor transparent transparent; animation: ui-spin 0.8s linear infinite; }
 .ui-iconbtn { width: 28px; height: 28px; border-radius: var(--a-radius-sm); display: inline-flex; align-items: center; justify-content: center; color: var(--a-text-secondary); flex: none; position: relative; }
 .ui-iconbtn:hover, .ui-iconbtn.is-hover { background: var(--a-overlay-hover); color: var(--a-text); }
 .ui-iconbtn.is-on { background: var(--a-overlay-active); color: var(--a-text); }
@@ -113,7 +115,7 @@
 .ui-radio-card.is-on { box-shadow: inset 0 0 0 1.5px var(--a-primary); }
 
 /* Select / Combobox 触发器与列表 */
-.ui-select { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 8px 0 10px; border-radius: var(--a-radius-sm); background: var(--a-surface); box-shadow: inset 0 0 0 1px var(--a-border), var(--a-shadow-xs); font-size: var(--a-text-base); color: var(--a-text); white-space: nowrap; cursor: pointer; }
+.ui-select { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 8px 0 10px; border-radius: var(--a-radius-sm); background: var(--a-surface); box-shadow: inset 0 0 0 1px var(--a-border), var(--a-shadow-xs); font-size: var(--a-text-base); color: var(--a-text); white-space: nowrap; cursor: pointer; text-align: left; }
 .ui-select:hover { background: var(--a-bg-muted); }
 .ui-select .chev { color: var(--a-text-tertiary); margin-left: 2px; }
 .ui-select.sm { height: 28px; font-size: var(--a-text-sm); }
@@ -405,6 +407,13 @@
 .ui-root .sg-title:first-child { margin-top: 0; }
 .ui-root .sg-title .acts { margin-left: auto; font-weight: var(--a-weight-normal); }
 .ui-root .sg { border-radius: var(--a-radius-lg); background: var(--a-surface); border: 1px solid var(--a-border); box-shadow: var(--a-shadow-xs); overflow: hidden; }
+/* SettingGroup 各自是一节:节与节之间一样的间距(有标题 24px、无标题的接续卡 12px),页面第一节贴顶。 */
+.ui-root .sg-group { margin-top: 24px; }
+.ui-root .sg-group.untitled { margin-top: 12px; }
+.ui-root .sg-group:first-child { margin-top: 0; }
+.ui-root .sg-group > .sg-title { margin-top: 0; }
+/* 卡内留白的正文:表单、图表、额度条;焦点环与禁用原因的锁不被裁掉。 */
+.ui-root .sg.padded { padding: 14px 16px 16px; overflow: visible; display: grid; gap: 12px; }
 .ui-root .sr-row { display: flex; align-items: center; gap: 16px; min-height: 52px; padding: 10px 16px; }
 .ui-root .sr-row + .sr-row { box-shadow: inset 0 1px 0 var(--a-border-faint); }
 .ui-root .sr-row .l { flex: 1; min-width: 0; }

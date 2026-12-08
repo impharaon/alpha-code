@@ -524,6 +524,44 @@ describe("RuntimesPage", () => {
     expect(opened).toEqual(["wsl"])
   })
 
+  // owner 报:toast 说「已就绪」,徽标还停在「未安装」。下载中与装完的状态都要跟着 main 的推送走,状态只说一次。
+  test("安装:徽标跟着推送从「正在下载」到「就绪」;下载中一条进度条与「已下 / 总量」,点过的按钮原地转圈,旁边可取消", async () => {
+    let current: RuntimeStatus = { id: "sensevoice", state: "missing", version: "2024-07-17", actions: ["install"] }
+    let changed: () => void = () => {}
+    let finish: (value: { ok: true }) => void = () => {}
+    const cancels: string[] = []
+    api({
+      runtimes: {
+        status: async () => [current],
+        installOrUpdate: () => new Promise((resolve) => (finish = resolve)),
+        cancel: async (id: string) => (cancels.push(id), true),
+        onChange: (cb: () => void) => ((changed = cb), () => {}),
+      },
+    })
+    mount(() => RuntimesPage({}))
+    await flush(30)
+    const row = () => host.querySelector('[data-runtime="sensevoice"]')!.closest(".sr-row")!
+    expect(text(row())).toContain("未安装")
+    click(byText(host, "button", "安装"))
+    current = { id: "sensevoice", state: "installing", version: "2024-07-17", progress: { done: 90 * 1024 * 1024, total: 212 * 1024 * 1024 }, actions: [] }
+    changed()
+    await flush(30)
+    expect(text(row())).toContain("正在下载")
+    expect(text(row())).not.toContain("未安装")
+    expect(text(row().querySelector("[data-runtime-progress]"))).toBe("90 MB / 212 MB")
+    expect(row().querySelectorAll("[role='meter']")).toHaveLength(1)
+    expect(row().querySelector(".ui-meter-h")).toBeNull()
+    expect(byText(row(), "button", "安装")?.getAttribute("aria-busy")).toBe("true")
+    click(byText(row(), "button", "取消下载本地语音识别模型"))
+    expect(cancels).toEqual(["sensevoice"])
+    current = { id: "sensevoice", state: "ready", version: "2024-07-17", actions: [] }
+    finish({ ok: true })
+    await flush(30)
+    expect(text(row())).toContain("就绪")
+    expect(text(row())).not.toContain("正在下载")
+    expect(byText(row(), "button", "安装")).toBeUndefined()
+  })
+
   // DESIGN-v033-shell-layout-a11y §4.16(`#1974`):主动取消下载不是失败 —— 给一句「已取消」,不报「没能安装」;真正的失败照旧报错。
   test("主动取消下载给「已取消」提示,不报「没能安装」;真正的失败照旧报错", async () => {
     toasts.length = 0

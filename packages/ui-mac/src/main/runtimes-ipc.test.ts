@@ -62,12 +62,14 @@ test("status: missing until installed; LibreOffice is ready only when the verifi
   fs.mkdirSync(old, { recursive: true })
   fs.writeFileSync(path.join(old, "document-runtime.json"), JSON.stringify({ pinId: "libreoffice/darwin-arm64/lo-0", pinSha256: "b".repeat(64) }))
   expect(byId(runtimes.status(), "libreoffice")).toMatchObject({ state: "missing", version: "0.9", actions: ["update"] })
-  // 只下载了归档、还没解压核验:不算就绪,也没有要用户做的事(首次生成文档时引擎解压)。
+  // 只下载了归档、还没解压核验:用户这边没有要做的事了(首次生成文档时引擎解压),设置页与「已就绪」提示一致,说就绪;
+  // 高保真预览仍只认解压核验过的那一份(libreofficeReady,下一条测试)。
   const archive = path.join(userData, "pinned", "libreoffice/darwin-arm64/lo-1")
   fs.mkdirSync(path.dirname(archive), { recursive: true })
   fs.writeFileSync(archive, "0123456789")
   fs.rmSync(old, { recursive: true })
-  expect(byId(runtimes.status(), "libreoffice")).toEqual({ id: "libreoffice", state: "missing", version: "1.0", detail: "已下载,首次生成文档时解压并核验", actions: [] })
+  expect(byId(runtimes.status(), "libreoffice")).toEqual({ id: "libreoffice", state: "ready", version: "1.0", actions: [] })
+  fs.rmSync(archive)
   // 标记对得上但 soffice 不在:不算就绪。
   const current = path.join(programs, "1.0")
   fs.mkdirSync(current, { recursive: true })
@@ -164,6 +166,15 @@ test("a failed download shows repair; cancelling from the activity pill aborts t
   expect(await pending).toEqual({ ok: false, code: "cancelled" })
   expect(cancelled.hub.snapshot().items[0]).toMatchObject({ status: "cancelled" })
   expect(byId(cancelled.runtimes.status(), "libreoffice")).toMatchObject({ state: "missing", actions: ["install"] })
+
+  // 设置页行内的取消与活动胶囊是同一个下载:中止它,结果同样是 cancelled;没有在途下载时不做事。
+  const inline = setup()
+  expect(inline.runtimes.cancel("sensevoice")).toBe(false)
+  const download = inline.runtimes.installOrUpdate("sensevoice")
+  expect(inline.runtimes.cancel("sensevoice")).toBe(true)
+  expect(await download).toEqual({ ok: false, code: "cancelled" })
+  expect(inline.hub.snapshot().items[0]).toMatchObject({ status: "cancelled" })
+  expect(byId(inline.runtimes.status(), "sensevoice")).toMatchObject({ state: "missing", actions: ["install"] })
 })
 
 // DESIGN-v033-shell-layout-a11y §4.16(`#1976`):每次尝试是独立的活动条目 —— 取消后重下,新任务的用时从这一次算起,

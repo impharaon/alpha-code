@@ -1,5 +1,5 @@
 // 横切组件:StatusIndicator(七态闭集)、Skeleton、AsyncBoundary(四态 + 短等待静默)。
-import { createEffect, createSignal, Match, onCleanup, Show, Switch, type JSX } from "solid-js"
+import { createEffect, createMemo, createSignal, Match, onCleanup, Show, Switch, type JSX } from "solid-js"
 import { QUIET_LOADING_MS, readStatus, STATUS_LABEL, type AsyncState, type Status } from "./contracts"
 import { Icon } from "./icons"
 import { Button } from "./primitives/button"
@@ -36,7 +36,8 @@ export function Skeleton(props: { width?: string; height?: string; lines?: numbe
 
 /**
  * 四态边界。loading 先静默 QUIET_LOADING_MS,仍未结束才显示骨架(短等待不闪);error 显示原因与可选重试;
- * empty 只表示当前结果为空;ready 交给 children。loading 不渲染上一次的数据。
+ * empty 只表示当前结果为空;ready 交给 children,并且始终画当前值:ready 期间值换了(重取、推送)就按新值重画,
+ * 同一个值反复读不重画。loading 不渲染上一次的数据。
  */
 export function AsyncBoundary<T>(props: {
   state: AsyncState<T>
@@ -47,6 +48,11 @@ export function AsyncBoundary<T>(props: {
   quietMs?: number
 }) {
   const [showSkeleton, setShowSkeleton] = createSignal(false)
+  const ready = createMemo<{ value: T } | undefined>(
+    () => (props.state.phase === "ready" ? { value: props.state.value } : undefined),
+    undefined,
+    { equals: (previous, next) => previous === next || (previous !== undefined && next !== undefined && previous.value === next.value) },
+  )
   createEffect(() => {
     if (props.state.phase !== "loading") return setShowSkeleton(false)
     setShowSkeleton(false)
@@ -82,7 +88,9 @@ export function AsyncBoundary<T>(props: {
           </div>
         )}
       </Match>
-      <Match when={props.state.phase === "ready" && props.state}>{(ready) => props.children(ready().value)}</Match>
+      <Match when={ready()} keyed>
+        {(current) => props.children(current.value)}
+      </Match>
     </Switch>
   )
 }

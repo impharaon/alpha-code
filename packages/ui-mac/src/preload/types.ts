@@ -1291,6 +1291,8 @@ export type ElectronAPI = {
   runtimes: {
     status: () => Promise<RuntimeStatus[]>
     installOrUpdate: (id: Exclude<RuntimeId, "wsl">) => Promise<RuntimeInstallResult>
+    /** 取消在途下载;没有在途下载 ⇒ false。 */
+    cancel: (id: Exclude<RuntimeId, "wsl" | "cli">) => Promise<boolean>
     onChange: (cb: () => void) => () => void
   }
   // alpha cloud jobs (ADR-016): dispatch a cloud job + poll status, via the main-held JWT (bearer never

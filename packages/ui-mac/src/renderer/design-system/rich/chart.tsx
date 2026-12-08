@@ -119,14 +119,15 @@ function Donut(props: { labels: ReadonlyArray<string>; values: ReadonlyArray<num
 
 /**
  * 额度表:已用 / 总量。超过 warnAt 变警示色,超过 critAt 变错误色(文字同时给出百分比,颜色不单独承担信号)。
- * ring 用于空间紧凑处(例如上下文用量)。
+ * ring 用于空间紧凑处(例如上下文用量);track 只画一条进度条,名字与读数只给读屏 —— 数字已经由旁边的文字说过一次
+ * (下载进度「86 MB / 212 MB」)时用它,同一个状态不重复显示。
  */
 export function QuotaMeter(props: {
   label: string
   used: number
   total: number
   unit?: string
-  variant?: "bar" | "ring"
+  variant?: "bar" | "ring" | "track"
   warnAt?: number
   critAt?: number
   footStart?: string
@@ -136,19 +137,22 @@ export function QuotaMeter(props: {
   const ratio = () => (props.total > 0 ? Math.min(Math.max(props.used / props.total, 0), 1) : 0)
   const level = () => (ratio() >= (props.critAt ?? 0.95) ? "crit" : ratio() >= (props.warnAt ?? 0.8) ? "warn" : "")
   const percent = () => `${Math.round(ratio() * 100)}%`
-  const valueText = () => `${formatValue(props.used, props.unit)} / ${formatValue(props.total, props.unit)}(${percent()})`
+  // track 的数字由旁边的文字给出,读屏只读百分比。
+  const valueText = () => (props.variant === "track" ? percent() : `${formatValue(props.used, props.unit)} / ${formatValue(props.total, props.unit)}(${percent()})`)
   const aria = () => ({ role: "meter" as const, "aria-label": props.label, "aria-valuemin": 0, "aria-valuemax": props.total, "aria-valuenow": props.used, "aria-valuetext": valueText() })
   return (
     <Show
       when={props.variant === "ring"}
       fallback={
         <div class="ui-meter" {...aria()}>
-          <div class="ui-meter-h">
-            <b>{props.label}</b>
-            <span class="v">
-              {formatValue(props.used, props.unit)} <small>/ {formatValue(props.total, props.unit)}</small>
-            </span>
-          </div>
+          <Show when={props.variant !== "track"}>
+            <div class="ui-meter-h">
+              <b>{props.label}</b>
+              <span class="v">
+                {formatValue(props.used, props.unit)} <small>/ {formatValue(props.total, props.unit)}</small>
+              </span>
+            </div>
+          </Show>
           <div class="ui-meter-bar">
             <i class={level() || undefined} style={{ width: percent() }} />
           </div>

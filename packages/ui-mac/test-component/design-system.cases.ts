@@ -101,6 +101,19 @@ describe("AsyncBoundary", () => {
     click(alert?.querySelector("button"))
     expect(retried).toBe(1)
   })
+  test("ready 期间值换了就按新值重画(重取、推送);同一个值反复读不重画", async () => {
+    const [state, setState] = createSignal<AsyncState<{ label: string }>>({ phase: "loading" })
+    let renders = 0
+    mount(() => ds.AsyncBoundary({ get state() { return state() }, quietMs: 40, children: (value: { label: string }) => (renders++, `状态:${value.label}`) }))
+    const missing = { label: "未安装" }
+    setState({ phase: "ready", value: missing })
+    expect(text(host)).toBe("状态:未安装")
+    setState({ phase: "ready", value: missing })
+    expect(renders).toBe(1)
+    setState({ phase: "ready", value: { label: "就绪" } })
+    expect(text(host)).toBe("状态:就绪")
+    expect(renders).toBe(2)
+  })
   test("短等待不闪:静默期内就结束的加载从不出现骨架", async () => {
     const [state, setState] = createSignal<AsyncState<number>>({ phase: "loading" })
     mount(() => ds.AsyncBoundary({ get state() { return state() }, quietMs: 40, children: (value: number) => String(value) }))

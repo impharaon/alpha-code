@@ -90,7 +90,9 @@ export function createRuntimes(deps: {
         status: { id: "libreoffice", state: "ready", version: pin.version, actions: [] },
         ready: { executable: installed.executable, pinSha256: pin.sha256 },
       }
-    if (cached(pin)) return { status: { id: "libreoffice", state: "missing", version: pin.version, detail: "已下载,首次生成文档时解压并核验", actions: [] } }
+    // 归档已下载且核过钉版:用户这边已经没有要做的事(首次生成文档时引擎自己解压核验),设置页说「就绪」。
+    // 高保真预览仍只认解压核验过的那一份(上面的 `ready` 字段,libreofficeReady)。
+    if (cached(pin)) return { status: { id: "libreoffice", state: "ready", version: pin.version, actions: [] } }
     if (installed) return { status: { id: "libreoffice", state: "missing", version: installed.version, detail: `可更新到 ${pin.version}`, actions: ["update"] } }
     return { status: { id: "libreoffice", state: "missing", version: pin.version, actions: ["install"] } }
   }
@@ -197,6 +199,13 @@ export function createRuntimes(deps: {
         changed()
       }
     },
+    /** 取消这个组件在途的下载(与活动胶囊的取消是同一个 AbortController);没有在途下载 ⇒ false。 */
+    cancel(id: RuntimeId): boolean {
+      const running = inflight.get(id)
+      if (!running) return false
+      running.controller.abort()
+      return true
+    },
     subscribe(listener: () => void) {
       listeners.add(listener)
       return () => listeners.delete(listener)
@@ -215,6 +224,9 @@ export function registerRuntimesIpc(input: { isAppRenderer: (id: number) => bool
     input.isAppRenderer(event.sender.id) && (id === "libreoffice" || id === "sensevoice" || id === "cli")
       ? runtimes.installOrUpdate(id)
       : ({ ok: false, code: "unsupported" } as const),
+  )
+  ipcMain.handle("runtimes-cancel", (event, id: unknown) =>
+    input.isAppRenderer(event.sender.id) && (id === "libreoffice" || id === "sensevoice") ? runtimes.cancel(id) : false,
   )
   return runtimes
 }

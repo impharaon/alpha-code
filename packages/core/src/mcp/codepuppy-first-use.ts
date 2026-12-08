@@ -5,11 +5,12 @@
  *   · A local connector (a process on this machine) whose tools are known without running it does not start when its
  *     folder opens. Its tools are offered from what is known; the first use — a tool call, a resource or prompt read,
  *     an explicit connect — starts it, and that call waits for the start.
- *   · Known = the bundled declaration (first-party Office / video servers, #1565) or the listing the server itself gave
- *     the last time it ran here with the same command, folder and environment (remembered below). A connector never seen
- *     running that way starts as before, once, so its listing becomes known. The remembered listing carries everything it serves — tools, instructions, prompts,
- *     resources and resource templates, Skills over MCP — and all of it is offered before the first start; reading any
- *     of them (a prompt, a resource, a skill) is a use that starts it.
+ *   · Known = the bundled declaration (first-party Office / video servers, #1565) or the complete listing the server
+ *     itself gave the last time it ran here with the same command, folder and environment (remembered below). A
+ *     connector never seen running that way starts as before, once, so its listing becomes known. The remembered
+ *     listing carries everything it serves — tools (possibly none), instructions, prompts, resources and resource
+ *     templates, Skills over MCP — and all of it is offered before the first start; reading any of them (a prompt, a
+ *     resource, a skill) is a use that starts it. A listing missing any of those parts is not known yet.
  *   · A remembered listing that cannot be read or has the wrong shape counts as never seen: that connector starts once
  *     and its listing is written again. Other connectors are not affected.
  *   · Until a start fails, such a connector reads as ready: there is no "not started" state for the user to read.
@@ -35,9 +36,9 @@ export type RememberedListing = {
   readonly skills?: ReadonlyArray<McpSkill>
 }
 
-/** Whether this server's process waits for its first use. */
+/** Whether this server's process waits for its first use: its tools are known (an empty list is known too). */
 export function startsOnFirstUse(config: { readonly type: string; readonly disabled?: boolean }, known: ReadonlyArray<unknown> | undefined) {
-  return config.type === "local" && config.disabled !== true && (known?.length ?? 0) > 0 && tryCodePuppyBootstrap() !== undefined
+  return config.type === "local" && config.disabled !== true && known !== undefined && tryCodePuppyBootstrap() !== undefined
 }
 
 /**
@@ -70,7 +71,11 @@ export function rememberedListings(file: string | undefined) {
 function open(file: string) {
   const entries = new Map<string, RememberedListing>(Object.entries(read(file)))
   return {
-    get: (key: string | undefined) => (key ? entries.get(key) : undefined),
+    /** The remembered listing, once every part of it is known. */
+    get(key: string | undefined) {
+      const listing = key ? entries.get(key) : undefined
+      return listing && complete(listing) ? listing : undefined
+    },
     /** Adds what the server lists now to what is remembered of it; written only when that changes. */
     merge(key: string | undefined, listed: Partial<RememberedListing>) {
       if (!key) return
@@ -88,6 +93,9 @@ function open(file: string) {
     },
   }
 }
+
+const complete = (listing: RememberedListing) =>
+  listing.prompts !== undefined && listing.resources !== undefined && listing.templates !== undefined && listing.skills !== undefined
 
 /** Every skill a server's directory lists (all pages). */
 export const listedSkills = Effect.fnUntraced(function* (client: Pick<McpClient.Connection, "listSkills">) {
@@ -118,7 +126,7 @@ function read(file: string): Record<string, RememberedListing> {
 
 /** The listing in the remembered shape, or undefined when any part of it has another shape (then it counts as never seen). */
 function rememberedListing(value: unknown): RememberedListing | undefined {
-  if (!record(value) || !Array.isArray(value.tools) || value.tools.length === 0 || !value.tools.every(isTool)) return undefined
+  if (!record(value) || !Array.isArray(value.tools) || !value.tools.every(isTool)) return undefined
   const { tools, instructions, prompts, resources, templates, skills } = value
   if (instructions !== undefined && typeof instructions !== "string") return undefined
   if (!optionalList(prompts, (item) => named(item)) || !optionalList(resources, (item) => named(item) && typeof item.uri === "string") || !optionalList(templates, (item) => named(item) && typeof item.uriTemplate === "string")) return undefined

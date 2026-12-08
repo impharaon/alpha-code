@@ -941,9 +941,10 @@ export const layer = (options?: Options) =>
             },
           }),
         }
-        // codepuppy(#2000 F9): a third-party local server's listing is remembered: its tools, instructions, resources and
-        // resource templates, skills; a failed read keeps what was remembered of that part.
-        const rememberable = () => config.type === "local" && !firstParty && (entry.connection.tools?.length ?? 0) > 0
+        // codepuppy(#2000 F9): a third-party local server's listing is remembered once its tools are listed (none is a listing
+        // too): its tools, instructions, prompts, resources and resource templates, skills; a failed read keeps what was
+        // remembered of that part.
+        const rememberable = () => config.type === "local" && !firstParty && entry.connection.tools !== undefined
         const rememberCatalogs = (live: McpClient.Connection) =>
           Effect.all(
             {

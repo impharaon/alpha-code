@@ -320,3 +320,37 @@ describe("#2000 F9: the same command with another environment is another listing
     }),
   )
 })
+
+// #2000 Codex review 4: red on 595774b194 — only a non-empty tool list was ever remembered, so a connector that serves prompts and
+// resources but no tools started at every folder open.
+describe("#2000 F9: a connector with no tools but prompts and resources is remembered and waits too", () => {
+  const state = path.join(ROOT, "state-no-tools")
+  const pid = file("no-tools.pid")
+  const witnessPid = file("witness-5.pid")
+  const noTools = file("tools-none.json")
+  fs.writeFileSync(noTools, "[]")
+  const guide = new ConfigMCP.Local({ type: "local", command: [process.execPath, FIXTURE, "--no-tools"], environment: { CODEPUPPY_MCP_TOOLS_FILE: noTools, CODEPUPPY_MCP_SERVES_EXTRAS: "1", CODEPUPPY_MCP_PID_FILE: pid } } as never)
+
+  testEffect(mcpLayer({ guide }, state)).live("never seen: it starts once and its empty tool list is remembered with its prompts and resources", () =>
+    Effect.gen(function* () {
+      const listing: any = yield* until(Effect.sync(() => rememberedIn(state, "guide", guide)), "listing remembered")
+      expect(launched(pid)).toBe(true)
+      expect(listing.tools).toEqual([])
+      expect(listing.prompts.map((prompt: any) => prompt.name)).toEqual(["summarize"])
+      fs.rmSync(pid)
+    }),
+  )
+
+  testEffect(mcpLayer({ guide, "witness-e": witness(witnessPid) }, state)).live("seen before: the next folder spawns nothing for it until its prompt is read", () =>
+    Effect.gen(function* () {
+      const mcp = yield* Mcp.Service
+      yield* until(Effect.sync(() => (launched(witnessPid) ? true : undefined)), "boot reconcile launched the never-seen server")
+      expect(launched(pid)).toBe(false)
+      expect((yield* mcp.prompts()).map((prompt: any) => `${prompt.server}/${prompt.name}`)).toContain("guide/summarize")
+      expect(launched(pid)).toBe(false)
+      const prompt: any = yield* mcp.prompt({ server: "guide", name: "summarize" })
+      expect(prompt?.messages?.[0]?.content?.text).toBe("summarize it")
+      expect(launched(pid)).toBe(true)
+    }),
+  )
+})

@@ -266,6 +266,37 @@ describe("⌘K 搜索与命令", () => {
     expect(open()).toBe(false)
   })
 
+  // U11:过去文件搜索还没回来、或者搜索出错,面板都说「没有找到匹配的内容」—— 用户以为真没有。
+  test("U11 文件搜索没回来时说正在搜索;出错时说没能搜索项目文件并给「重试」,重试按钮留在原地转圈,搜到了就出结果", async () => {
+    const [open, setOpen] = createSignal(true)
+    const pending: Array<{ resolve: (items: readonly { id: string; group: "项目文件"; label: string; run: () => void }[]) => void; reject: (error: Error) => void }> = []
+    const items = [
+      { group: "项目文件" as const, search: () => new Promise<readonly { id: string; group: "项目文件"; label: string; run: () => void }[]>((resolve, reject) => pending.push({ resolve, reject })) },
+    ]
+    const body = () => text(document.querySelector("[data-command-palette]"))
+    const retry = () => [...document.querySelectorAll("[data-command-palette] button")].find((button) => text(button) === "重试")
+    mount(() => palette.CommandPalette({ get open() { return open() }, onOpenChange: setOpen, sources: items, debounceMs: 5 }))
+    await flush()
+    typeInto(input(), "pricing")
+    await flush(20)
+    expect(pending).toHaveLength(1)
+    expect(body()).toContain("正在搜索")
+    expect(body()).not.toContain("没有找到匹配的内容")
+    pending[0]!.reject(new Error("ECONNRESET"))
+    await flush(5)
+    expect(body()).toContain("没能搜索项目文件")
+    expect(body()).not.toContain("没有找到匹配的内容")
+    expect(body()).not.toContain("ECONNRESET")
+    click(retry())
+    await flush(20)
+    expect(pending).toHaveLength(2)
+    expect(retry()?.getAttribute("aria-busy")).toBe("true")
+    pending[1]!.resolve([{ id: "file:pricing", group: "项目文件", label: "pricing.ts", run: () => {} }])
+    await flush(5)
+    expect(ids()).toEqual(["file:pricing"])
+    expect(retry()).toBeUndefined()
+  })
+
   /**
    * happy-dom 没有 CSS 动画:关闭后 Kobalte 的面板停在「正在退场」。补一次退场结束让它真的卸载
    * (真窗口里由面板的退场动画结束触发);卸载后 Kobalte 在下一个宏任务里处理关闭时的焦点。

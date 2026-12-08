@@ -12,7 +12,7 @@ import { CODEPUPPY_BOOTSTRAP_VERSION } from "@opencode/util/codepuppy-bootstrap"
 //
 // Red on 08c18a2c30: both servers are spawned by the boot reconcile, so their pid files exist before any call and the
 // first-party server reads `pending` rather than ready.
-import { afterAll, describe, expect, test } from "bun:test"
+import { afterAll, describe, expect } from "bun:test"
 import { createHash } from "node:crypto"
 import fs from "node:fs"
 import os from "node:os"

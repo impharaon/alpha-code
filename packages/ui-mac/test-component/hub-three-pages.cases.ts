@@ -1780,6 +1780,45 @@ test("review B7 one search finds own agents and local/created/Git packages acros
   } finally { Object.assign(window.api.ext, { sourcesSearch: previous }) }
 })
 
+// #2000(Gemini UX-14):「检查更新」与「全部更新」读同一份结果 —— 查出有新版的包让「全部更新」出现并更新它;
+// 单行「⋯ → 检查更新」在那一行上原地写「正在检查更新」,查完换成结果。
+test("#2000 a package found behind by 检查更新 shows 全部更新, which updates it; a row's own check shows progress in place", async () => {
+  reset()
+  await realInstalledPackage(0)
+  const original = installedPackages[0]!
+  installedPackages = [{ ...original, packageId: "local:github", origin: "imported", source: { kind: "git", repository: "https://github.com/acme/plug", commit: "a".repeat(40), path: "" } }]
+  const previous = { check: window.api.ext.checkPackageUpdates, install: window.api.ext.installFromSource, preflight: window.api.ext.preflightPackageSource }
+  const wire: unknown[] = []
+  let answer!: () => void
+  Object.assign(window.api.ext, {
+    preflightPackageSource: async () => [],
+    checkPackageUpdates: async () => {
+      await new Promise<void>((resolve) => (answer = resolve))
+      return [{ packageId: "local:github", status: "available", installed: "aaaaaaaaaaaa", latest: "bbbbbbbbbbbb", upgrade: { kind: "candidate", candidateId: "cand_newer" } }]
+    },
+    installFromSource: async (input: unknown) => { wire.push(input); return { ok: true, packageId: "local:github", displayName: "github", source: { kind: "local-folder", path: "/Users/me/plugins/local" }, installed: [], notRunning: [] } },
+  })
+  const updateAll = () => qa(".codepuppy-ext-grp-h .codepuppy-ext-link").find((node) => node.textContent === zh["codepuppy.ext.updateAll"]) ?? null
+  try {
+    mount()
+    const row = () => q('[data-installed-package="local:github"]')
+    await waitFor(() => expect(row()).toBeTruthy())
+    expect(updateAll()).toBeNull()
+    click(q("[data-more]", row()!))
+    await waitFor(() => expect(q('[data-menu-item="check-update"]')).toBeInstanceOf(HTMLElement))
+    click(q('[data-menu-item="check-update"]'))
+    await waitFor(() => expect(q("[data-status-word]", row()!)?.textContent).toBe("正在检查更新"))
+    answer()
+    await waitFor(() => expect(q('[data-package-upgrade="local:github"]')).toBeInstanceOf(HTMLElement))
+    expect(q("[data-status-word]", row()!)?.textContent).not.toBe("正在检查更新")
+    await waitFor(() => expect(updateAll()).toBeInstanceOf(HTMLElement))
+    click(updateAll())
+    await waitFor(() => expect(wire).toHaveLength(1))
+    expect(wire[0]).toMatchObject({ source: { kind: "candidate", candidateId: "cand_newer" } })
+    await waitFor(() => expect(updateAll()).toBeNull())
+  } finally { Object.assign(window.api.ext, { checkPackageUpdates: previous.check, installFromSource: previous.install, preflightPackageSource: previous.preflight }) }
+})
+
 test("I-07 checking for updates marks the package that is behind, and its one-click update installs the newer source", async () => {
   reset()
   await realInstalledPackage(0)

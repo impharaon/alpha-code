@@ -698,9 +698,12 @@ export function ExtensionHub(props: {
   // 一键更新就是走既有安装通道装那个更新 —— 不另开写通道。检查结果只在这次打开期间有效,更新后重新检查才有新结果。
   const [updateChecks, setUpdateChecks] = createSignal<Record<string, PackageUpdateCheckV1>>({})
   const [checkingUpdates, setCheckingUpdates] = createSignal(false)
+  // #2000:单行「⋯ → 检查更新」在那一行上原地转圈,查完换成结果。
+  const [checkingPackage, setCheckingPackage] = createSignal<string>()
   const runCheckUpdates = async (packageId?: string) => {
     if (checkingUpdates()) return
     setCheckingUpdates(true)
+    setCheckingPackage(packageId)
     try {
       const rows = await extIpc.checkPackageUpdates(packageId)
       setUpdateChecks((current) => ({ ...current, ...Object.fromEntries(rows.map((row) => [row.packageId, row])) }))
@@ -722,6 +725,7 @@ export function ExtensionHub(props: {
       flash(t("codepuppy.ext.updatesCheckFailed"), "error")
     } finally {
       setCheckingUpdates(false)
+      setCheckingPackage(undefined)
     }
   }
   const runUpgradePackage = async (packageId: string) => {
@@ -1254,6 +1258,8 @@ export function ExtensionHub(props: {
     try {
       for (const r of updatable().filter((r) => sectionOfType(r.type) === section()))
         if ((await runUpdateOne(r)) !== undefined) break
+      // #2000:「检查更新」查出有新版的包同样在这里更新 —— 两个按钮读同一份结果。
+      for (const pack of pageUpgradablePackages()) await runUpgradePackage(pack.packageId)
     } finally {
       setUpdFlight(false)
     }
@@ -1833,6 +1839,7 @@ export function ExtensionHub(props: {
     // 只有本包自己的操作在跑才转圈。没有投影 = 不写状态,不按别的来源另推一遍。
     const projection = () => projectionFor(ext.store.projections, pack().packageId, pack().effect?.projectPathHash ?? "")
     const status = () => {
+      if (checkingPackage() === pack().packageId) return { tone: "progress" as const, text: "正在检查更新", state: "checking" }
       if (packBusy(pack().packageId)) return { tone: "progress" as const, text: t("codepuppy.ext.packageApplying"), state: "applying" }
       const item = projection()
       const word = item ? extensionStatusWord(item) : undefined
@@ -2411,7 +2418,8 @@ export function ExtensionHub(props: {
   // ── 页 ───────────────────────────────────────────────────────────────────────────────────
   const currentTab = () => TABS.find((x) => x.key === section()) ?? TABS[0]!
   const installedPage = createMemo(() => installedFor(section()))
-  const pageHasUpdates = () => updatable().some((r) => sectionOfType(r.type) === section())
+  const pageUpgradablePackages = () => orderedPackages().filter((pack) => updateChecks()[pack.packageId]?.status === "available")
+  const pageHasUpdates = () => updatable().some((r) => sectionOfType(r.type) === section()) || pageUpgradablePackages().length > 0
   const ownAgentsUnreceipted = createMemo(() => {
     const q = query().trim().toLowerCase()
     return ownAgents().filter(

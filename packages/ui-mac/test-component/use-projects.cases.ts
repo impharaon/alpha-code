@@ -146,7 +146,7 @@ installPreloadStub(
 // 健康探测 = `GET /api/info`(按开关回答并计数);会话 / 项目 / 发送 / 命令 / 档位与模型 / 目录就绪 marker 都是 2.x 形状。
 let healthReachable = false
 let healthProbes = 0
-/** `GET /api/location` 被问到的目录 = 引擎为它建了实例(#692:绝不能是 `/`)。 */
+/** `GET /api/location` 被问到的目录 = 引擎为它建了实例(#692:绝不能是 `/`;#2000 F1:列左栏一个都不许)。 */
 const locatedDirectories: string[] = []
 /** 不带项目 / 目录的全局会话分页请求(`first` 或游标),#692:每次都要两页取完。 */
 const globalPages: string[] = []
@@ -167,13 +167,18 @@ const SESSIONS = Object.fromEntries(
     ...["ses-1", "ses_1573", "ses_home", "ses_elsewhere", "ses_pending_home", "ses_pending_error"].map((id) => sessionInfo(id, "/repos/alpha-code", "git-alpha", id, 1)),
   ].map((session) => [session.id, session]),
 )
-/** 第一页恰好 200 条(满页 ⇒ 生产要翻下一页):三条 global 夹具之外用别的项目的会话填满。 */
+/** 引擎的临时工作目录(main 经 engineInternalDirectories 告诉 renderer);它上面的会话不是用户的项目(#2000 F1)。 */
+const SCRATCH = "/Users/tester/Library/Application Support/com.tide.codepuppy/engine-scratch-cwd"
+/** 第一页恰好 200 条(满页 ⇒ 生产要翻下一页):四条 global 夹具之外用别的项目的会话填满。 */
 const firstGlobalPage = [
   SESSIONS["ses-documents"],
   SESSIONS["ses-root"],
   SESSIONS["ses-other-project"],
-  ...Array.from({ length: 197 }, (_, index) => sessionInfo(`ses-filler-${index}`, `/repos/filler-${index}`, "git-filler", "filler", 50)),
+  sessionInfo("ses-scratch", SCRATCH, "global", "Engine scratch", 120),
+  ...Array.from({ length: 196 }, (_, index) => sessionInfo(`ses-filler-${index}`, `/repos/filler-${index}`, "git-filler", "filler", 50)),
 ]
+/** 按项目 id 列会话的请求(#2000 F1)。 */
+const projectPages: string[] = []
 const { fakeEngine, fakeEngineServer, EngineProviders, SIDECAR } = await import("./fake-engine.fixture")
 type FakeEngine = ReturnType<typeof fakeEngine>
 const engineRoutes = (): NonNullable<Parameters<typeof fakeEngine>[0]> => [
@@ -192,6 +197,7 @@ const engineRoutes = (): NonNullable<Parameters<typeof fakeEngine>[0]> => [
     return Response.json({ directory, project: { id: directory === "/repos/alpha-code" ? "git-alpha" : "prj_other", canonical: directory } })
   }],
   ["GET", /^\/api\/session$/, (call) => {
+    if (call.query.get("project")) projectPages.push(call.query.get("project")!)
     if (call.query.get("project") || call.query.get("directory")) return Response.json({ data: [], cursor: {} })
     globalPages.push(call.query.get("cursor") ?? "first")
     return call.query.get("cursor")
@@ -251,7 +257,7 @@ const { composerModel, setComposerModel, setComposerAgent, resetComposerModelPro
 const { createModelContract } = await import("../src/renderer/codepuppy-ui/model-contract")
 const { CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID } = await import("../src/shared/codepuppy-config")
 
-const serverInfo: ServerInfo = serverInfoFor({ baseUrl: SIDECAR.http.url, fetch: ((input, init) => engine.fetch(input, init)) as typeof fetch })
+const serverInfo: ServerInfo = serverInfoFor({ baseUrl: SIDECAR.http.url, fetch: ((input, init) => engine.fetch(input, init)) as typeof fetch }, { internalDirectories: async () => ({ scratch: [SCRATCH], defaultWorkspace: [] }) })
 const tick = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms))
 async function waitFor(assertion: () => void, timeoutMs = 3_000) {
   const deadline = Date.now() + timeoutMs
@@ -308,6 +314,7 @@ afterEach(() => {
   document.body.replaceChildren()
   engine = fakeEngine(engineRoutes())
   globalPages.splice(0)
+  projectPages.splice(0)
   locatedDirectories.splice(0)
   markerReady = false
   onMarkerProbe = () => {}
@@ -635,7 +642,9 @@ test("REQ-236 AC3:首页斜杠命令之前落到会话的档位 —— 全部批
   }
 })
 
-test("#692 非 Git 会话冷加载与 SSE 新建都进入真实目录项目,且从不实例化或显示根目录", async () => {
+// #2000 F1 红在 08c18a2c30:Git 项目的会话先 `GET /api/location` 问项目 id(引擎为它起实例与全部连接器),临时工作目录上的
+// 会话被列成一个左栏目录。
+test("#692 非 Git 会话冷加载与 SSE 新建都进入真实目录项目,且从不实例化或显示根目录;#2000 F1 列左栏不为任何目录起实例、不显示引擎临时目录", async () => {
   const { api } = mountHook(60_000)
 
   // runtime-recovery 会向新订阅者回放上一条 ready;等待真实 project.list + 两页全局会话索引完成。
@@ -648,14 +657,17 @@ test("#692 非 Git 会话冷加载与 SSE 新建都进入真实目录项目,且�
   expect(globalPages.length).toBeGreaterThanOrEqual(2)
   expect(globalPages.filter((page) => page === "first").length).toBe(globalPages.filter((page) => page === "page-2").length)
   expect(new Set(globalPages)).toEqual(new Set(["first", "page-2"]))
-  expect([...new Set(locatedDirectories)]).toEqual(["/repos/alpha-code"])
-  expect(locatedDirectories).not.toContain("/")
+  // #2000 F1:Git 项目按项目 id 读库,不问引擎它的目录 —— 一个目录都没被实例化。
+  await waitFor(() => expect(api.store.projects.find((project) => project.id === "git-alpha")?.loaded).toBe(true))
+  expect(locatedDirectories).toEqual([])
+  expect(new Set(projectPages)).toEqual(new Set(["git-alpha"]))
 
   // 生产 display transform 按真实目录拆成侧栏项目,内部 "/" 会话不留下「全局」残桶。
   let groups = projectSidebarGroups(api.store.projects)
   expect(groups.map((project) => project.worktree)).toContain("/Users/tester/Documents")
   expect(groups.map((project) => project.worktree)).toContain("/Users/tester/Desktop")
   expect(groups.map((project) => project.worktree)).not.toContain("/")
+  expect(groups.map((project) => project.worktree)).not.toContain(SCRATCH)
   expect(groups.find((project) => project.worktree === "/Users/tester/Documents")?.sessions[0]?.title).toBe("Greeting")
 
   // 新会话不等 reload:2.x 事件流的 session.created 经投影器取回会话,按 projectID 命中内部哨兵,立刻生成真实目录分组。

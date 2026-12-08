@@ -41,6 +41,8 @@ const runtime = (await import(
 function engine(initial: Record<string, unknown>) {
   let status = initial
   const statusReads: number[] = []
+  /** #2000 F1:每次状态读带的目录(不带 = 引擎为它的临时目录另起一个实例与全部连接器)。 */
+  const statusDirectories: Array<string | null> = []
   const auths: string[] = []
   let push: ((type: string) => void) | undefined
   const encoder = new TextEncoder()
@@ -49,6 +51,7 @@ function engine(initial: Record<string, unknown>) {
     const path = new URL(request.url).pathname
     if (path === "/api/mcp" && request.method === "GET") {
       statusReads.push(Date.now())
+      statusDirectories.push(new URL(request.url).searchParams.get("location[directory]"))
       return Response.json({ data: Object.entries(status).map(([name, value]) => ({ name, status: value })) })
     }
     // 2.x 的授权走 integration:列表 → 详情(方法)→ 发起 OAuth → 完成(真实形状见 session-timeline.cases.ts BC4)。
@@ -75,6 +78,7 @@ function engine(initial: Record<string, unknown>) {
   return {
     server: ((info) => () => info)(serverInfoFor({ baseUrl: "http://127.0.0.1:4096", fetch: fetch as typeof globalThis.fetch })),
     statusReads,
+    statusDirectories,
     auths,
     set(next: Record<string, unknown>) {
       status = next
@@ -105,6 +109,8 @@ async function openList() {
 }
 
 function mount(source: ReturnType<typeof engine>) {
+  // 生产里总有一个用户在看的目录(当前会话的,或默认对话目录);用例没给就是默认对话目录 /w。
+  ;(window as unknown as { api?: unknown }).api ??= { workspaceDefaultDir: async () => "/w" }
   const host = document.createElement("div")
   document.body.append(host)
   disposers.push(runtime.render(() => runtime.RoutedToastHarness(), host))
@@ -236,6 +242,8 @@ describe("#1687 v2 connector failures go only to the entry", () => {
     advance(1)
     await settle()
     expect(source.statusReads[0]! - start).toBe(10_000)
+    // #2000 F1(红在 08c18a2c30:不带目录读):状态只按用户在看的目录读。
+    expect(source.statusDirectories).toEqual(source.statusReads.map(() => "/w"))
     expect(entryLabel()).toBe(countLabel(1))
     expect(toasts()).toHaveLength(0)
     await openList()

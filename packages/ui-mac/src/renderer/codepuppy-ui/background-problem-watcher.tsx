@@ -135,14 +135,16 @@ export function BackgroundProblemWatcher(props: { server: Accessor<ServerInfo | 
   async function readStatus() {
     const c = client
     const gen = generation
-    if (!c) return
+    // #2000 F1:按用户正在看的那个目录读;不带目录的读会让引擎为它的临时目录另起一个实例(连同全部连接器)。
+    const directory = watchedDirectory()
+    if (!c || !directory) return
     let data: Record<string, unknown> | undefined
     try {
-      data = await createMcpControl(c.api).list()
+      data = await createMcpControl(c.api).list(directory)
     } catch {
       return
     }
-    if (disposed || gen !== generation) return
+    if (disposed || gen !== generation || directory !== watchedDirectory()) return
     setStatus({ data })
   }
 
@@ -233,10 +235,12 @@ export function BackgroundProblemWatcher(props: { server: Accessor<ServerInfo | 
       }
     }),
   )
-  // 换了当前会话的工作目录:按新目录重读包状态(项目作用域的包随之出现 / 消失)。
+  // 换了当前会话的工作目录:按新目录重读包状态(项目作用域的包随之出现 / 消失)与连接器状态。
   createEffect(
     on(watchedDirectory, () => {
-      if (watching()) void readPackages()
+      if (!watching()) return
+      void readStatus()
+      void readPackages()
     }, { defer: true }),
   )
   onCleanup(() => {

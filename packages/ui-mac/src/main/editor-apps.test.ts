@@ -32,7 +32,7 @@ describe("#2000 installed editors are found by bundle id", () => {
       icon: async (app) => (app.includes("Visual Studio Code") ? "data:image/png;base64,AAAA" : undefined),
     })
     expect(editors).toEqual([
-      { bundleId: "com.microsoft.VSCode", name: "VS Code", icon: "data:image/png;base64,AAAA" },
+      { bundleId: "com.microsoft.VSCode", name: "Visual Studio Code", icon: "data:image/png;base64,AAAA" },
       { bundleId: "dev.zed.Zed", name: "Zed" },
       { bundleId: "com.apple.dt.Xcode", name: "Xcode" },
     ])

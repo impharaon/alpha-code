@@ -211,10 +211,10 @@ describe("设置页自动保存", () => {
   })
 
   // #2000 样张 #shell-settings 常规 › 界面「打开文件用」:系统默认 + 本机装了的编辑器(带它自己的图标);选了即保存 bundle id。
-  test("#2000 常规「打开文件用」:系统默认与本机编辑器;选 VS Code 即保存,触发器带它的图标", async () => {
+  test("#2000 常规「打开文件用」:系统默认与本机编辑器;选 Visual Studio Code 即保存,触发器带它的图标", async () => {
     ;(window as unknown as { api: unknown }).api = {
       installedEditors: async () => [
-        { bundleId: "com.microsoft.VSCode", name: "VS Code", icon: "data:image/png;base64,AAAA" },
+        { bundleId: "com.microsoft.VSCode", name: "Visual Studio Code", icon: "data:image/png;base64,AAAA" },
         { bundleId: "com.apple.dt.Xcode", name: "Xcode" },
       ],
     }
@@ -227,13 +227,13 @@ describe("设置页自动保存", () => {
     trigger().dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }))
     await flush()
     const options = [...document.querySelectorAll("[role='option']")]
-    expect(options.map(text)).toEqual(["系统默认", "VS Code", "Xcode"])
+    expect(options.map(text)).toEqual(["系统默认", "Visual Studio Code", "Xcode"])
     expect(options[1]!.querySelector("img")?.getAttribute("src")).toBe("data:image/png;base64,AAAA")
     click(options[1])
     await flush(5)
     expect(fake.calls).toEqual(["update"])
     expect(fake.current().general.openFilesWith).toBe("com.microsoft.VSCode")
-    expect(text(trigger())).toBe("VS Code")
+    expect(text(trigger())).toBe("Visual Studio Code")
     expect(trigger().querySelector("img")?.getAttribute("src")).toBe("data:image/png;base64,AAAA")
   })
 

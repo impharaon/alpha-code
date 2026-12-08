@@ -4,7 +4,7 @@
 export type EditorApp = { bundleId: string; name: string; /** 默认安装位置里的 .app 名(Spotlight 关着时按它找)。 */ appName: string }
 
 export const EDITOR_APPS: readonly EditorApp[] = [
-  { bundleId: "com.microsoft.VSCode", name: "VS Code", appName: "Visual Studio Code" },
+  { bundleId: "com.microsoft.VSCode", name: "Visual Studio Code", appName: "Visual Studio Code" },
   { bundleId: "com.todesktop.230313mzl4w4u92", name: "Cursor", appName: "Cursor" },
   { bundleId: "dev.zed.Zed", name: "Zed", appName: "Zed" },
   { bundleId: "com.sublimetext.4", name: "Sublime Text", appName: "Sublime Text" },

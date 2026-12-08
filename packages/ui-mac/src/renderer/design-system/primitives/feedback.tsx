@@ -24,7 +24,9 @@ export function Toaster() {
 /** 结果通知:标题一句话,description 可选;需要撤销等动作时给 action。 */
 export const toast = {
   success: (title: string, description?: string) => sonner.success(title, { description }),
-  error: (title: string, description?: string) => sonner.error(title, { description }),
+  /** 带 action 的报错要等用户处理:留着不自走(如「重新登录」),由用户点它或关掉。 */
+  error: (title: string, description?: string, action?: { label: string; onClick: () => void }) =>
+    sonner.error(title, action ? { description, duration: Number.POSITIVE_INFINITY, action: { label: action.label, onClick: () => action.onClick() } } : { description }),
   info: (title: string, description?: string) => sonner.info(title, { description }),
   action: (title: string, action: { label: string; onClick: () => void }, description?: string) =>
     sonner(title, { description, action: { label: action.label, onClick: () => action.onClick() } }),

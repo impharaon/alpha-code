@@ -17,7 +17,9 @@ import { EngineServerProvider, ServerConnection, useServer, type EngineServer } 
 import { useServerSync } from "../stores/engine-sync"
 import { useTabs } from "../stores/tabs"
 import { TerminalChannelProvider } from "../stores/terminal-channel"
-import { Banner, Button, EmptyState, Toaster } from "../design-system"
+import { Banner, Button, EmptyState, toast, Toaster } from "../design-system"
+import { t } from "../i18n"
+import type { AuthErrorCode } from "../../preload/types"
 import { settingsStore } from "../features/settings"
 import { registerAutomationRunOpener } from "../automations/automation-state"
 import { handOffRoute } from "../reload-place"
@@ -55,6 +57,7 @@ export function RootShell(props: RootShellProps) {
                   <EngineGate engine={props.engine} restartEngine={props.restartEngine}>
                     <MenuCommandBridge subscribe={props.onMenuCommand} />
                     <TurnNotifications platform={props.platform} openSession={props.openSession} />
+                    <AuthErrorNotice />
                     {props.children}
                   </EngineGate>
                 </EngineServerProvider>
@@ -128,6 +131,31 @@ export function EngineGate(props: { engine: EngineServer; restartEngine?: () => 
       {props.children}
     </Show>
   )
+}
+
+const AUTH_ERROR_COPY = {
+  provider_error: "codepuppy.auth.errProvider",
+  invalid_callback: "codepuppy.auth.errCallback",
+  state_mismatch: "codepuppy.auth.errState",
+  exchange_failed: "codepuppy.auth.errExchange",
+  contract_incompatible: "codepuppy.auth.errContract",
+} as const satisfies Record<AuthErrorCode, string>
+
+/**
+ * U03:浏览器里登录回来却没成(取消、过期、网络、版本不兼容)时说清楚,并给「重新登录」。
+ * main 一直广播 `auth-error`,但没有任何界面接它 —— 用户点完登录,应用毫无反应。版本不兼容时再登一次也不会成,不给重试。
+ */
+export function AuthErrorNotice(props: { subscribe?: (listener: (e: { code: AuthErrorCode }) => void) => () => void; signIn?: () => void }) {
+  const subscribe = props.subscribe ?? ((listener: (e: { code: AuthErrorCode }) => void) => window.api.auth.onError(listener))
+  const signIn = () => (props.signIn ?? (() => void window.api.auth.start()))()
+  onCleanup(
+    subscribe((event) => {
+      const detail = t(AUTH_ERROR_COPY[event.code] ?? "codepuppy.auth.errCallback")
+      if (event.code === "contract_incompatible") return void toast.error(t("codepuppy.auth.failed"), detail)
+      toast.error(t("codepuppy.auth.failed"), detail, { label: t("codepuppy.auth.retry"), onClick: signIn })
+    }),
+  )
+  return null
 }
 
 /** 主进程菜单(新建对话、打开设置、侧栏开关、前进后退…)派发到同一个命令服务。 */

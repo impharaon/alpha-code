@@ -1685,3 +1685,41 @@ describe("引擎连接门", () => {
     expect([built, released]).toEqual([1, 0])
   })
 })
+
+// U03:main 广播登录失败(auth-error),过去没有任何界面接它 —— 浏览器里点完登录回来,应用毫无反应。
+// 反向验证:根外壳不挂 AuthErrorNotice(或它不订阅)⇒ 两条都红(没有提示、没有「重新登录」)。
+describe("登录失败的提示", () => {
+  test("登录回调失败 ⇒ 说清楚并给「重新登录」,点它重新发起登录;提示等用户处理不自己消失", async () => {
+    const shell = await import("../src/renderer/shell/index")
+    const ds = await import("../src/renderer/design-system/index")
+    let emit: ((e: { code: "exchange_failed" | "contract_incompatible" }) => void) | undefined
+    let signIns = 0
+    mount(() => [
+      ds.Toaster({}),
+      shell.AuthErrorNotice({ subscribe: (listener) => ((emit = listener as never), () => (emit = undefined)), signIn: () => void signIns++ }),
+    ])
+    await flush()
+    expect(emit, "根外壳没订阅登录失败").toBeDefined()
+    emit!({ code: "exchange_failed" })
+    await flush(50)
+    expect(text(document.body)).toContain("登录没有完成")
+    expect(text(document.body)).toContain("没能连上服务，请检查网络后再试一次。")
+    const retry = [...document.querySelectorAll("button")].find((button) => text(button) === "重新登录")
+    expect(retry, "没有「重新登录」").toBeDefined()
+    click(retry)
+    await flush()
+    expect(signIns).toBe(1)
+  })
+
+  test("版本不兼容 ⇒ 说要更新,不给一个注定再失败的「重新登录」", async () => {
+    const shell = await import("../src/renderer/shell/index")
+    const ds = await import("../src/renderer/design-system/index")
+    let emit: ((e: { code: "contract_incompatible" }) => void) | undefined
+    mount(() => [ds.Toaster({}), shell.AuthErrorNotice({ subscribe: (listener) => ((emit = listener as never), () => {}), signIn: () => {} })])
+    await flush()
+    emit!({ code: "contract_incompatible" })
+    await flush(50)
+    expect(text(document.body)).toContain("当前版本需要更新后才能登录。")
+    expect([...document.querySelectorAll("button")].some((button) => text(button) === "重新登录")).toBe(false)
+  })
+})

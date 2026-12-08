@@ -1720,7 +1720,8 @@ describe("头像菜单的账户段(#1934)", () => {
 // 沿用现有文案与动作。反向验证:门改回 `<Show when={healthy() === true}>` ⇒「重连期间工作台不卸载」这一条转红。
 describe("引擎连接门", () => {
   type Phase = "cold-booting" | "unreachable" | "ready" | "reconnecting"
-  function gateEngine(options: { local?: boolean; check?: () => Promise<boolean> } = {}) {
+  const LOCAL_ENGINE = { type: "sidecar", variant: "base", http: { url: "http://127.0.0.1:4096" }, displayName: "本机" }
+  function gateEngine(options: { local?: boolean; check?: () => Promise<boolean>; current?: object } = {}) {
     const [connection, setConnection] = createSignal({ phase: "cold-booting" as Phase, since: 0, quietProbeFailures: 0, everReady: false })
     const calls = { checks: 0, switched: [] as string[], chosen: [] as string[] }
     const engine = {
@@ -1734,7 +1735,7 @@ describe("引擎连接门", () => {
         { type: "http", http: { url: "http://10.0.0.2:4096" }, displayName: "工作站" },
       ],
       key: "sidecar",
-      current: { type: "sidecar", variant: "base", http: { url: "http://127.0.0.1:4096" }, displayName: "本机" },
+      current: options.current ?? (options.local === false ? { type: "http", http: { url: "http://10.0.0.2:4096" }, displayName: "工作站" } : LOCAL_ENGINE),
       setActive: (key: string) => void calls.switched.push(key),
       choose: (key: string) => void calls.chosen.push(key),
     }
@@ -1870,6 +1871,15 @@ describe("连接门的动作(UX-06)", () => {
 
   test("看的是别的服务器:不给「重启本地引擎」,只给重试", async () => {
     const gate = gateEngine({ local: false })
+    await shellGate(gate, async () => true)
+    expect(button("重试")).toBeDefined()
+    expect(button("重启本地引擎")).toBeUndefined()
+  })
+
+  // 复审 7:后台自动化引擎也在本机回环地址上(isLocal 为真),但 retry-engine 重启的是内置引擎 —— 看自动化会话时
+  // 给这个按钮,点了重启的是另一台。
+  test("看的是后台自动化引擎的会话:不给「重启本地引擎」", async () => {
+    const gate = gateEngine({ current: { type: "http", http: { url: "http://127.0.0.1:52011" }, displayName: "自动化" } })
     await shellGate(gate, async () => true)
     expect(button("重试")).toBeDefined()
     expect(button("重启本地引擎")).toBeUndefined()

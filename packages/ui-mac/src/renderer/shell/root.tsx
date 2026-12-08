@@ -74,7 +74,8 @@ export function RootShell(props: RootShellProps) {
  * I-A1:某服务器首次就绪之后,探活或事件流出状况都**不再卸载**工作台(路由、首页选择、草稿、终端都留着),只在上方显示非阻断横幅,
  * 文案与动作同上。只有切服务器与引擎换代的整页重载会重建工作台。
  * UX-06:「重启本地引擎」只重启引擎进程(main 的 retry-engine,与设置页、输入框状态行同一条路),不退出重开整个应用 ——
- * 横幅之所以不卸载工作台,就是为了草稿与终端留着;只在看的是本机引擎时给。点了的按钮原地转圈,结果回来再恢复。
+ * 横幅之所以不卸载工作台,就是为了草稿与终端留着;只在看的是本机内置引擎时给(看后台自动化会话时不给 —— 那台
+ * 引擎不归这个按钮管)。点了的按钮原地转圈,结果回来再恢复。
  */
 export function EngineGate(props: {
   engine: EngineServer
@@ -111,7 +112,8 @@ export function EngineGate(props: {
       <Button variant="secondary" icon="refresh" loading={checking()} onClick={() => void retry()}>
         重试
       </Button>
-      <Show when={props.engine.isLocal()}>
+      {/* 只有本机内置引擎能被重启(retry-engine 重启的就是它);后台自动化引擎也走本机回环地址,但那不是它。 */}
+      <Show when={props.engine.current && ServerConnection.builtin(props.engine.current)}>
         <Button variant="primary" loading={restarting()} onClick={() => void restart()}>
           重启本地引擎
         </Button>

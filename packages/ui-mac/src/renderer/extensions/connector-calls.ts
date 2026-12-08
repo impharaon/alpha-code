@@ -110,26 +110,31 @@ export function connectorCallReader(api: EngineApi, scope: ConnectorCallScope) {
 }
 export type ConnectorCallReader = ReturnType<typeof connectorCallReader>
 
-/** 本周从周一零点(本地时间)开始。 */
-export function weekStart(now: number) {
+/**
+ * 「本周」= 今天和之前六天,每天从本地零点算起(样张里本周调用的数就是旁边七天走势的和)。返回这七天各自的零点,最早的在前。
+ */
+export function recentWeek(now: number) {
   const date = new Date(now)
-  return new Date(date.getFullYear(), date.getMonth(), date.getDate() - ((date.getDay() + 6) % 7)).getTime()
+  return Array.from({ length: 7 }, (_, index) => new Date(date.getFullYear(), date.getMonth(), date.getDate() - 6 + index).getTime())
 }
 
 /** 一个工具在本连接器里的键(服务名 + 工具名),与工具表的行对上。 */
 export const callKey = (origin: string, tool: string) => `${origin}\u0000${tool}`
 
 /**
- * 详情页的几个数:本周调用(总数与每个工具)、本周做完的调用的平均用时、最近一次使用。
+ * 详情页的几个数:本周调用(总数、每天、每个工具)、本周做完的调用的平均用时、最近一次使用。`days` 是 `recentWeek` 的七个零点。
  * 没有的就是 undefined(界面不显示),不拿 0 或「—」占位。
  */
-export function connectorCallStats(calls: readonly ConnectorCall[], since: number) {
+export function connectorCallStats(calls: readonly ConnectorCall[], days: readonly number[]) {
+  const since = days[0] ?? Number.POSITIVE_INFINITY
   const week = calls.filter((call) => call.at >= since)
   const byTool = new Map<string, number>()
   for (const call of week) byTool.set(callKey(call.origin, call.tool), (byTool.get(callKey(call.origin, call.tool)) ?? 0) + 1)
+  const daily = days.map((start, index) => week.filter((call) => call.at >= start && (index === days.length - 1 || call.at < days[index + 1]!)).length)
   const timed = week.flatMap((call) => (call.ms === undefined ? [] : [call.ms]))
   return {
     week: week.length,
+    daily,
     byTool,
     averageMs: timed.length > 0 ? timed.reduce((sum, ms) => sum + ms, 0) / timed.length : undefined,
     latest: calls.reduce<number | undefined>((latest, call) => (latest === undefined || call.at > latest ? call.at : latest), undefined),

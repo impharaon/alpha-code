@@ -199,6 +199,8 @@ export const dict = {
   "codepuppy.ext.callsMore": "显示更多",
   "codepuppy.ext.callsAverage": "平均用时",
   "codepuppy.ext.callsLatest": "最近使用",
+  "codepuppy.ext.callsDaily": "最近 7 天每天的调用次数：{{values}}",
+  "codepuppy.ext.toolsCount": "工具",
   "codepuppy.ext.packageConfigure": "配置",
   "codepuppy.ext.packagePendingConfig": "待配置",
   "codepuppy.ext.packageLoginBrowser": "登录后，助手就能使用 {{name}}。",

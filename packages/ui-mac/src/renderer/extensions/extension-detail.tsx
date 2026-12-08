@@ -32,7 +32,7 @@ import { installedPackagePresentation, packagePresentation, packageRetainedReaso
 import { PackageApiKeyDialog, PackageOAuthDialog, packageKeyUrl, type PackageSettingItem } from "./package-account-dialog"
 import { extIpc, extensionsIpc } from "./ext-ipc"
 import { extensionStatusWord } from "./extension-status-word"
-import { InlineNotice, KeyValueCard, StatusIndicator, Tabs, type KeyValue } from "../design-system"
+import { InlineNotice, KeyValueCard, Sparkline, StatusIndicator, Tabs, type KeyValue } from "../design-system"
 import { PackageStageStatus, stageStatusRows, type StageAction, type StageCredential } from "./package-stage"
 import { projectionFor } from "./extension-status-client"
 import { recoverHostCode } from "./runtime-plugins"
@@ -40,7 +40,7 @@ import type { ConnectorAuthFailure } from "../../shared/extension-status-project
 import type { NativeSourceRowV1 } from "../../shared/native-source-view"
 import { PackageCapabilitiesSection } from "./package-capabilities"
 import { ConnectorCallLog } from "./connector-call-log"
-import { callDuration, callKey, callTime, connectorCallReader, connectorCallStats, weekStart } from "./connector-calls"
+import { callDuration, callKey, callTime, connectorCallReader, connectorCallStats, recentWeek } from "./connector-calls"
 import type { ToolPolicyInventoryV1 } from "../../shared/tool-policy-wire"
 import type { EngineApi } from "../../shared/engine-types"
 
@@ -333,8 +333,8 @@ export function InstalledPackageDetail(props: {
   const settling = () => { const status = stageStatus(); return !!status && (status.operation.kind !== "idle" || status.display.state === "connecting") }
   createEffect(() => { if (testHeld() && stageBusy() === undefined && !settling()) setTestHeld(false) })
   const hasTools = () => props.pack.components.some((component) => component.kind === "mcp")
-  // #2000(样张 #shell-hub-detail):本周调用(总数与每个工具)、平均用时、最近使用 —— 与「调用记录」同一份引擎调用记录,
-  // 只读详情所在目录里本周的对话;离开详情就停。没有的数不显示。
+  // #2000(样张 #shell-hub-detail):工具数、本周调用(总数、七天走势与每个工具)、平均用时、最近使用 —— 调用的数与「调用记录」
+  // 同一份引擎调用记录,只读详情所在目录里本周(今天和之前六天)的对话,一次读完;离开详情就停。没有的数不显示。
   const callOrigins = createMemo(() => props.pack.components.filter((component) => component.kind === "mcp").map((component) => component.name), [], { equals: (a, b) => a.join("\n") === b.join("\n") })
   let statsReading: AbortController | undefined
   onCleanup(() => statsReading?.abort())
@@ -346,16 +346,32 @@ export function InstalledPackageDetail(props: {
     async (input) => {
       statsReading?.abort()
       const own = (statsReading = new AbortController())
-      const since = weekStart(Date.now())
-      const read = await connectorCallReader(input.api, { directory: input.directory, origins: new Set(input.origins) }).read({ since }, own.signal).catch(() => undefined)
-      return read ? connectorCallStats(read.calls, since) : undefined
+      const days = recentWeek(Date.now())
+      const read = await connectorCallReader(input.api, { directory: input.directory, origins: new Set(input.origins) }).read({ since: days[0] }, own.signal).catch(() => undefined)
+      return read ? connectorCallStats(read.calls, days) : undefined
     },
   )
   const callFigures = (): KeyValue[] => {
     const stats = callStats.latest
-    if (!stats) return []
+    const tools = toolCount()
     return [
-      ...(stats.week > 0 ? [{ label: t("codepuppy.settings.toolsColumnWeekCalls"), value: <span class="num" data-detail-figure="week">{stats.week}</span> }] : []),
+      ...(tools !== undefined ? [{ label: t("codepuppy.ext.toolsCount"), value: <span class="num" data-detail-figure="tools">{tools}</span> }] : []),
+      ...(!stats ? [] : figuresOf(stats)),
+    ]
+  }
+  const figuresOf = (stats: ReturnType<typeof connectorCallStats>): KeyValue[] => {
+    return [
+      ...(stats.week > 0
+        ? [{
+            label: t("codepuppy.settings.toolsColumnWeekCalls"),
+            value: (
+              <>
+                <span class="num" data-detail-figure="week">{stats.week}</span>
+                <Sparkline values={stats.daily} width={64} height={18} label={t("codepuppy.ext.callsDaily", { values: stats.daily.join(" · ") })} />
+              </>
+            ),
+          }]
+        : []),
       ...(stats.averageMs !== undefined ? [{ label: t("codepuppy.ext.callsAverage"), value: <span class="num" data-detail-figure="average">{callDuration(stats.averageMs)}</span> }] : []),
       ...(stats.latest !== undefined ? [{ label: t("codepuppy.ext.callsLatest"), value: <span data-detail-figure="latest">{callTime(stats.latest)}</span> }] : []),
     ]
@@ -365,10 +381,15 @@ export function InstalledPackageDetail(props: {
     const stats = callStats.latest
     return stats && stats.week > 0 ? (tool: { identity: { origin: string; name: string } }) => stats.byTool.get(callKey(tool.identity.origin, tool.identity.name)) ?? 0 : undefined
   }
-  // 工具的显示名:服务端给了 title 就用它(工具页读到清单时记下),调用记录与工具表一致。
+  // 工具页读到清单时记下:这个连接器有几个工具(清单里还没有它的服务 ⇒ 不知道,不显示),以及服务端给的工具显示名(title),
+  // 调用记录与工具表一致。
   const [toolTitles, setToolTitles] = createSignal<ReadonlyMap<string, string>>(new Map())
-  const rememberTitles = (inventory: ToolPolicyInventoryV1) =>
+  const [toolCount, setToolCount] = createSignal<number | undefined>()
+  const rememberInventory = (inventory: ToolPolicyInventoryV1) => {
+    const own = inventory.services.filter((service) => props.pack.components.some((component) => component.kind === service.source && component.name === service.origin))
+    setToolCount(own.length > 0 ? own.reduce((sum, service) => sum + service.tools.length, 0) : undefined)
     setToolTitles(new Map(inventory.services.flatMap((service) => service.tools.flatMap((tool) => (tool.title ? [[callKey(tool.identity.origin, tool.identity.name), tool.title] as const] : [])))))
+  }
   const settingsPage = () => (
     <div data-detail-tab="settings">
       {/* 只有带账户 / 凭据的包才画账户段:本地连接器没有账户,读不到状态也无话可说(冻结稿 #hub-manage 不画)。 */}
@@ -545,7 +566,7 @@ export function InstalledPackageDetail(props: {
                     directory={props.directory}
                     api={window.api.toolPolicy}
                     onlyServices={(service) => props.pack.components.some((component) => component.kind === service.source && component.name === service.origin)}
-                    onInventory={rememberTitles}
+                    onInventory={rememberInventory}
                     callsThisWeek={weeklyCalls()}
                   />
                 </div>

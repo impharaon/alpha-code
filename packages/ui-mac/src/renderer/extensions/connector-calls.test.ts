@@ -2,7 +2,7 @@
 // 「显示更多」接着读不从头来;中止就停。只认调用上的身份快照。
 import { describe, expect, test } from "bun:test"
 import type { EngineApi } from "../../shared/engine-types"
-import { callDuration, callKey, connectorCallOf, connectorCallReader, connectorCallStats, weekStart } from "./connector-calls"
+import { callDuration, callKey, connectorCallOf, connectorCallReader, connectorCallStats, recentWeek } from "./connector-calls"
 
 const display = (origin: string, name: string, source = "mcp") => ({ codepuppyDisplay: { identity: { source, origin, name }, technicalId: `${origin}_${name}`, authority: { kind: "not-asserted" } } })
 const call = (id: string, origin: string, at: number, metadata: unknown = display(origin, "q")) => ({ type: "tool", id, name: `${origin}_q`, state: { status: "completed", input: {}, content: [{ type: "text", text: "ok" }], metadata }, time: { created: at, completed: at + 1 } })
@@ -111,23 +111,24 @@ describe("connector call log", () => {
     expect(read).toEqual(["a", "b"])
   })
 
-  test("weekly figures: calls per tool and in total since the week began, average time of the finished ones, last use", () => {
+  test("weekly figures: calls per day, per tool and in total over the last seven days, average time of the finished ones, last use", () => {
     const at = (id: string, tool: string, when: number, result: "success" | "error" | "running", ms?: number) => ({ id, origin: "github", tool, at: when, result, ms })
-    const stats = connectorCallStats([at("1", "get_me", 300, "running"), at("2", "create_issue", 200, "error", 2_500), at("3", "list_repos", 150, "success", 900), at("4", "list_repos", 50, "success", 65_000)], 100)
+    const days = [100, 200, 300, 400, 500, 600, 700]
+    const stats = connectorCallStats([at("1", "get_me", 750, "running"), at("2", "create_issue", 700, "error", 2_500), at("3", "list_repos", 250, "success", 900), at("4", "list_repos", 50, "success", 65_000)], days)
     expect(stats.week).toBe(3)
+    expect(stats.daily).toEqual([0, 1, 0, 0, 0, 0, 2])
     expect(Object.fromEntries(stats.byTool)).toEqual({ [callKey("github", "get_me")]: 1, [callKey("github", "create_issue")]: 1, [callKey("github", "list_repos")]: 1 })
     expect(stats.averageMs).toBe(1_700)
-    expect(stats.latest).toBe(300)
-    const none = connectorCallStats([at("4", "list_repos", 50, "success", 65_000)], 100)
-    expect([none.week, none.averageMs, none.latest]).toEqual([0, undefined, 50])
-    expect(connectorCallStats([], 100)).toEqual({ week: 0, byTool: new Map(), averageMs: undefined, latest: undefined })
+    expect(stats.latest).toBe(750)
+    const none = connectorCallStats([at("4", "list_repos", 50, "success", 65_000)], days)
+    expect([none.week, none.daily, none.averageMs, none.latest]).toEqual([0, [0, 0, 0, 0, 0, 0, 0], undefined, 50])
+    expect(connectorCallStats([], days)).toEqual({ week: 0, daily: [0, 0, 0, 0, 0, 0, 0], byTool: new Map(), averageMs: undefined, latest: undefined })
   })
 
-  test("the week begins on Monday at midnight, local time", () => {
-    const wednesday = new Date(2026, 11, 9, 15, 30).getTime()
-    expect(weekStart(wednesday)).toBe(new Date(2026, 11, 7).getTime())
-    expect(weekStart(new Date(2026, 11, 13, 23, 0).getTime())).toBe(new Date(2026, 11, 7).getTime())
-    expect(weekStart(new Date(2026, 11, 7, 0, 0).getTime())).toBe(new Date(2026, 11, 7).getTime())
+  test("the week is today and the six days before it, each from local midnight", () => {
+    const days = recentWeek(new Date(2026, 11, 9, 15, 30).getTime())
+    expect(days).toEqual([3, 4, 5, 6, 7, 8, 9].map((day) => new Date(2026, 11, day).getTime()))
+    expect(recentWeek(new Date(2026, 11, 3, 0, 0).getTime())[0]).toBe(new Date(2026, 10, 27).getTime())
   })
 
   test("only the identity on the call counts: other connectors, built-in tools and calls without one are not this connector's", () => {

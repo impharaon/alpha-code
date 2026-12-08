@@ -200,6 +200,8 @@ export const dict = {
   "codepuppy.ext.callsMore": "Show more",
   "codepuppy.ext.callsAverage": "Average time",
   "codepuppy.ext.callsLatest": "Last used",
+  "codepuppy.ext.callsDaily": "Calls per day, last 7 days: {{values}}",
+  "codepuppy.ext.toolsCount": "Tools",
   "codepuppy.ext.packageConfigure": "Configure",
   "codepuppy.ext.packagePendingConfig": "Needs configuration",
   "codepuppy.ext.packageLoginBrowser": "After you log in, the assistant can use {{name}}.",

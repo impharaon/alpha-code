@@ -2333,10 +2333,13 @@ test("#2000 the management page header carries the word, host, source and a 测�
     await waitFor(() => expect(q('[data-detail-tab="tools"] [data-tools-row="mcp:github:list_repos"]')).toBeInstanceOf(HTMLElement))
     expect(q('[data-detail-tab="tools"] [data-tools-row="mcp:github:create_issue"]')).toBeInstanceOf(HTMLElement)
     expect(q('[data-detail-tab="tools"] [data-tools-row="mcp:context7:get-library-docs"]')).toBeNull()
-    // 没有调用记录:本周调用 / 平均用时 / 最近使用都不显示,工具表也没有「本周调用」一列(不拿 0 或「—」占位)。
+    // 没有调用记录:本周调用(连同七天走势)/ 平均用时 / 最近使用都不显示,工具表也没有「本周调用」一列(不拿 0 或「—」占位);
+    // 工具数照清单显示。
     await waitFor(() => expect(engine.calls.slice(engineCallsBefore).some((item) => item.path === "/api/session")).toBe(true))
     await new Promise((resolve) => setTimeout(resolve, 30))
-    expect(q("[data-detail-figures]")).toBeNull()
+    expect(qa("[data-detail-figures] dt").map((node) => node.textContent)).toEqual(["工具"])
+    expect(q('[data-detail-figure="tools"]')?.textContent).toBe("2")
+    expect(q("[data-detail-figures] .ui-spark")).toBeNull()
     expect(qa('[data-detail-tab="tools"] th').map((node) => node.textContent)).toEqual(["工具", "风险", "权限"])
     // 已启用时工具连接一行只读,「测试连接」在页头。
     expect(q('[data-stage-row="tools"] [data-stage-action="reconnect"]')).toBeNull()
@@ -2363,7 +2366,8 @@ test("#2000 the management page header carries the word, host, source and a 测�
 
 // #2000(样张 #hub-stage-enabled):「工具」页是一张表 —— 工具 / 风险 / 权限,上面搜索工具与「全部工具」,下面「n / m 项」;
 // 风险只看服务端给工具的只读 / 破坏性提示,没给就不标。「调用记录」页列这个连接器在各对话里的调用,最新的在上:时间 · 工具 · 结果 · 用时。
-// 页签上面是本周调用 / 平均用时 / 最近使用,工具表有「本周调用」一列 —— 都从同一份调用记录算;工具名用服务端给的 title。
+// 页签上面是工具数、本周调用(旁边七天走势)/ 平均用时 / 最近使用,工具表有「本周调用」一列 —— 调用的数都从同一份调用记录算,
+// 本周 = 今天和之前六天;工具名用服务端给的 title。
 test("#2000 the connector's 工具 page is a table with 风险 from the server's hints and a 权限 per tool; 调用记录 lists its calls newest first", async () => {
   reset()
   const entry = await realInstalledPackage(0)
@@ -2381,13 +2385,12 @@ test("#2000 the connector's 工具 page is a table with 风险 from the server's
   const api = window.api as unknown as { toolPolicy: unknown }
   const previous = api.toolPolicy
   api.toolPolicy = { inventory: async () => ({ ok: true as const, inventory: structuredClone(inventory), capabilities: [] }), setRecord: async (input: { record: unknown }) => { writes.push(input.record); return { ok: true } }, removeRecord: async () => ({ ok: true }), reset: async () => ({ ok: true }) }
-  // 引擎里存着的调用:两段对话,夹着别的连接器与内置工具的调用(不该出现)。新的那段在本周里(本周刚开始时按比例压进本周),
-  // 旧的那段在八天前(一定不在本周)。
+  // 引擎里存着的调用:两段对话,夹着别的连接器与内置工具的调用(不该出现)。新的那段在昨天和三天前的中午,旧的那段在八天前
+  // (不在本周)。时刻都按本地日期定,七天走势每格是几次就是确定的。
   const now = Date.now()
-  const { weekStart } = await import("../src/renderer/extensions/connector-calls")
-  const span = Math.min(1, (now - weekStart(now)) / 3_700_000)
-  const ago = (ms: number) => now - Math.floor(ms * span)
-  const old = now - 8 * 86_400_000
+  const today = new Date(now)
+  const day = (daysAgo: number, hour: number, minute = 0, second = 0) => new Date(today.getFullYear(), today.getMonth(), today.getDate() - daysAgo, hour, minute, second).getTime()
+  const old = day(8, 12)
   const display = (origin: string, name: string) => ({ codepuppyDisplay: { identity: { source: "mcp", origin, name }, technicalId: `${origin}_${name}`, authority: { kind: "not-asserted" } } })
   const call = (id: string, origin: string, name: string, status: "completed" | "error" | "running", at: number, ms?: number) => ({
     type: "tool", id, name: `${origin}_${name}`,
@@ -2397,13 +2400,13 @@ test("#2000 the connector's 工具 page is a table with 风险 from the server's
   const assistant = (id: string, at: number, content: unknown[]) => ({ id, type: "assistant", time: { created: at }, agent: "build", model: { id: "m", providerID: "p" }, content })
   engine.state.sessions = [
     { id: "ses_old", time: { created: old - 86_400_000, updated: old + 3_600_000 }, location: { directory: "/tmp/hub-project-control" } },
-    { id: "ses_new", time: { created: ago(3_600_000), updated: ago(10_000) }, location: { directory: "/tmp/hub-project-control" } },
+    { id: "ses_new", time: { created: day(3, 11), updated: day(1, 12, 1) }, location: { directory: "/tmp/hub-project-control" } },
   ]
   engine.state.messages = {
     ses_old: [assistant("msg_o1", old, [call("c_o1", "github", "list_repos", "completed", old, 65_000), call("c_o2", "context7", "get-library-docs", "completed", old + 5_000, 300)])],
     ses_new: [
-      assistant("msg_n1", ago(600_000), [call("c_n1", "github", "list_repos", "completed", ago(600_000), 900), { type: "tool", id: "c_n2", name: "read", state: { status: "completed", input: {}, content: [{ type: "text", text: "x" }] }, time: { created: ago(500_000), completed: ago(499_000) } }]),
-      assistant("msg_n2", ago(60_000), [call("c_n3", "github", "create_issue", "error", ago(60_000), 2_500), call("c_n4", "github", "get_me", "running", ago(30_000))]),
+      assistant("msg_n1", day(3, 12), [call("c_n1", "github", "list_repos", "completed", day(3, 12), 900), { type: "tool", id: "c_n2", name: "read", state: { status: "completed", input: {}, content: [{ type: "text", text: "x" }] }, time: { created: day(3, 12, 1), completed: day(3, 12, 2) } }]),
+      assistant("msg_n2", day(1, 12), [call("c_n3", "github", "create_issue", "error", day(1, 12), 2_500), call("c_n4", "github", "get_me", "running", day(1, 12, 0, 30))]),
     ],
   }
   try {
@@ -2413,11 +2416,14 @@ test("#2000 the connector's 工具 page is a table with 风险 from the server's
     expect(qa('[data-package-detail] [role="tab"]').map((node) => node.textContent)).toEqual(["工具", "设置", "调用记录"])
     // 工具:一张表,只列这个连接器自己的工具;风险按提示,没提示的不标。
     await waitFor(() => expect(qa('[data-detail-tab="tools"] table.ui-table [data-tools-row]').map((node) => node.textContent)).toEqual(["create_issue", "delete_repo", "get_me", "列出仓库"]))
-    // 本周调用 / 平均用时(本周做完的那几次)/ 最近使用;工具表多一列本周调用(八天前那次不算)。
-    await waitFor(() => expect(qa("[data-detail-figures] dt").map((node) => node.textContent)).toEqual(["本周调用", "平均用时", "最近使用"]))
+    // 工具数(这个连接器自己的四个)/ 本周调用与七天走势(最早的在前,今天在最后)/ 平均用时(本周做完的那几次)/ 最近使用;
+    // 工具表多一列本周调用(八天前那次不算)。
+    await waitFor(() => expect(qa("[data-detail-figures] dt").map((node) => node.textContent)).toEqual(["工具", "本周调用", "平均用时", "最近使用"]))
+    expect(q('[data-detail-figure="tools"]')?.textContent).toBe("4")
     expect(q('[data-detail-figure="week"]')?.textContent).toBe("3")
+    expect(q("[data-detail-figures] .ui-spark")?.getAttribute("aria-label")).toBe("最近 7 天每天的调用次数：0 · 0 · 0 · 1 · 0 · 2 · 0")
     expect(q('[data-detail-figure="average"]')?.textContent).toBe("1.7 秒")
-    expect(q('[data-detail-figure="latest"]')?.textContent).toMatch(/^(今天|昨天) \d\d:\d\d$/)
+    expect(q('[data-detail-figure="latest"]')?.textContent).toBe("昨天 12:00")
     expect(qa('[data-detail-tab="tools"] th').map((node) => node.textContent)).toEqual(["工具", "风险", "本周调用", "权限"])
     expect(qa('[data-detail-tab="tools"] [data-tools-calls]').map((node) => node.textContent)).toEqual(["1", "0", "1", "1"])
     const row = (name: string) => q(`[data-tools-row="mcp:github:${name}"]`)!.closest("tr")!
@@ -2484,6 +2490,9 @@ test("#2000 R2 调用记录 reads only this project's conversations, and leaving
     tab("调用记录")
     await waitFor(() => expect(qa('[data-detail-tab="calls"] [data-call-tool]').map((node) => node.textContent)).toEqual(["list_repos"]))
     expect(qa('[data-detail-tab="calls"] [data-call-time]')).toHaveLength(1)
+    // 清单里还没有这个连接器的服务:工具数不知道就不显示。
+    await waitFor(() => expect(qa("[data-detail-figures] dt").map((node) => node.textContent)).toContain("本周调用"))
+    expect(qa("[data-detail-figures] dt").map((node) => node.textContent)).not.toContain("工具")
     expect(sessionLists().slice(listsBefore).map((item) => item.query.get("directory"))).toEqual(["/tmp/hub-project-control"])
     expect(messageReads()).not.toContain("ses_other")
     // 离开这一页:挂住的那段读完之后,不再往下读别的对话。

@@ -252,7 +252,7 @@ describe("REQ-125 #554 I1 whitelist channel static ratchets", () => {
 
   // 适配器粘合(身份稳定投影、宿主缺席 fail-closed、新建先等可写判定)与工作区终端宿主
   // (PTY 连接、游标续读、尺寸、退出顶替、保活、聚焦、关闭、脚条)的行为证据都在这个 cases 文件里。
-  test("terminal channel cases run green in a real Solid mount (connect, resume, resize, replacement, keep-alive, focus, close, foot, identity)", () => {
+  test("terminal channel cases run green in a real Solid mount (connect, resume, resize, replacement, keep-alive, focus, close, close failure, foot, identity)", () => {
     const result = Bun.spawnSync({
       cmd: [
         process.execPath,
@@ -266,7 +266,7 @@ describe("REQ-125 #554 I1 whitelist channel static ratchets", () => {
     if (result.exitCode !== 0) throw new Error(output)
     // 本断言就是那个 cases 文件的登记簿:取回真实数字再比,不用 `toContain("7 pass")`
     // —— 后者会被 "17 pass" 满足,粗一格就守不住自己(范式同 terminal-rail.test.ts)。
-    expect(output.match(/(\d+) pass\b/)?.[1]).toBe("9")
+    expect(output.match(/(\d+) pass\b/)?.[1]).toBe("10")
     expect(output.match(/(\d+) fail\b/)?.[1]).toBe("0")
   })
 

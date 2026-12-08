@@ -22,19 +22,20 @@ import { scheduleRefusalCopy } from "./schedule-refusal-copy"
 import { automationActionCopy } from "./schedule-refusal-copy"
 import { setLocale, t } from "../i18n"
 import { fmtWhen } from "./automation-when"
+import { notePauseAllResult, refreshAutomations } from "./automation-list"
 import { resetAuthRecoveryForTests } from "../auth-recovery"
 import type { AuthState } from "../../preload/types"
 import { applyAutomationEdit, type AutomationEdit, type AutomationTask } from "../../shared/automation-types"
 import type { NetFailureLayer } from "@opencode/schema/codepuppy-net-failure"
 
-export { automationActionCopy, fmtWhen, render, scheduleRefusalCopy, setLocale, t }
+export { automationActionCopy, fmtWhen, refreshAutomations, render, scheduleRefusalCopy, setLocale, t }
 
 /** `workspaceDefaultDir` 回给面板的目录 —— 表单的「项目」字段靠它填上,否则保存会早返。 */
 export const DEFAULT_DIR = "/Users/tester/proj-a"
 
 type SaveResult = { ok: true } | { ok: false; reason: string; code?: string; netLayer?: NetFailureLayer }
-/** [#994] 删除 / 开关的返回形状同 save。 */
-type MutationResult = SaveResult
+/** [#994] 删除 / 开关的返回形状同 save;全部暂停失败时另带没能改回去的那几条云端定时任务。 */
+type MutationResult = SaveResult | { ok: false; reason: string; code?: string; netLayer?: NetFailureLayer; uncompensated?: string[] }
 export type ListedTask = AutomationTask & { nextFireAt: number | null; running: boolean; runningSince?: number | null }
 /** 云端 schedule 回读里面板真正读的字段(形状照 main 的 CloudScheduleView;next_fire_at 为毫秒)。 */
 export type CloudScheduleState = { id: string; enabled: boolean; next_fire_at?: number; disabled_reason: string | null }
@@ -269,6 +270,7 @@ export function resetHarness(): void {
   setPauseAllCalls([])
   setLoginItemCalls([])
   setPausedAll(false)
+  notePauseAllResult(false, { ok: true })
   authState = SIGNED_IN
   resetAuthRecoveryForTests()
   setAuthStartCalls(0)

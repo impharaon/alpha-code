@@ -39,9 +39,31 @@ const [tasks, setTasks] = createSignal<readonly ListedTask[]>([])
 const [pausedAll, setPausedAll] = createSignal(false)
 const [loginItem, setLoginItem] = createSignal(false)
 const [status, setStatus] = createSignal<"loading" | "ready" | "error">("loading")
+/**
+ * 「全部暂停 / 全部恢复」做了一半、没能改回原状态的云端定时任务(平台定时任务 id → 平台上此刻开着没有):它们停在这次操作
+ * 要的状态。平台回读成功之前按这个显示,不拿本机记着的「全部暂停」断言它已暂停;回读成功后以平台为准、清掉。
+ */
+const [unsettled, setUnsettled] = createSignal<ReadonlyMap<string, boolean>>(new Map())
 
 /** 清单的只读视图。 */
 export const automationList = { tasks, pausedAll, loginItem, status }
+
+/** 记下一次「全部暂停 / 全部恢复」的结果:做成了 = 平台上都按这次的要求,之前记着的作废;没做成 = 记下没改回去的那几条。 */
+export function notePauseAllResult(pause: boolean, result: { ok: boolean; uncompensated?: readonly string[] }): void {
+  if (result.ok) return void setUnsettled(new Map())
+  const ids = result.uncompensated ?? []
+  if (ids.length > 0) setUnsettled((current) => new Map([...current, ...ids.map((id) => [id, !pause] as const)]))
+}
+
+/** 没改回去的那几条按它们在平台上被改成的样子显示(下次运行等回读)。 */
+function withUnsettled(tasks: readonly ListedTask[]): readonly ListedTask[] {
+  const marks = unsettled()
+  if (marks.size === 0) return tasks
+  return tasks.map((task) => {
+    const enabled = task.execution === "cloud" && task.cloudScheduleId ? marks.get(task.cloudScheduleId) : undefined
+    return enabled === undefined ? task : { ...task, cloudEnabled: enabled, nextFireAt: null }
+  })
+}
 
 let generation = 0
 
@@ -54,11 +76,12 @@ export async function refreshAutomations(): Promise<void> {
     if (mine !== generation) return
     setPausedAll(Boolean(listed.state.pausedAll))
     setLoginItem(listed.loginItem)
-    setTasks(listed.tasks)
+    setTasks(withUnsettled(listed.tasks))
     setStatus("ready")
     if (!listed.tasks.some((task) => task.execution === "cloud")) return
     const sync = await api.cloudSync()
     if (mine !== generation || !sync.schedules) return
+    setUnsettled(new Map())
     const byId = new Map(sync.schedules.map((schedule) => [schedule.id, schedule]))
     const latest = "pulled" in sync.pulled && sync.pulled.pulled > 0 ? (await api.list()).tasks : listed.tasks
     if (mine !== generation) return

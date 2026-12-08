@@ -1444,6 +1444,34 @@ describe("#shell-automations 自动化左栏", () => {
     expect(rowWhen("停着的云端任务")).toBe("已暂停")
   })
 
+  // 复审 2-4:全部恢复时 A 在平台上开起来了、B 没开起来、A 又没能改回去,随后平台回读也失败 ⇒ 过去 A 仍写「已暂停」
+  // (本机还记着全部暂停),其实它在按时跑。没改回去的那条按它在平台上被改成的样子显示,直到回读成功给出真实状态。
+  test("全部恢复做了一半、平台回读又失败:没改回去的那条不写「已暂停」;回读成功后按平台上的真实状态", async () => {
+    runtime.queuePausedAll(true)
+    runtime.queueCloudSchedules(null)
+    await mountAutomations([{ ...cloudTask("auto-a", "sched_a"), name: "云端任务 A" }, { ...cloudTask("auto-b", "sched_b"), name: "云端任务 B" }])
+    expect(rowWhen("云端任务 A")).toBe("已暂停")
+    runtime.queuePauseAllResult({ ok: false, reason: "云端状态更新失败:http-503", code: "http-503", uncompensated: ["sched_a"] })
+    const syncsBefore = runtime.cloudSyncCalls()
+    click(query("aside[aria-label='自动化'] [data-automation-pause-all]"))
+    for (let i = 0; i < 4; i++) await flush()
+    expect(runtime.pauseAllCalls()).toEqual([false])
+    expect(runtime.cloudSyncCalls(), "做完之后没有回读平台 —— 后面的断言会空绿").toBeGreaterThan(syncsBefore)
+    expect(rowWhen("云端任务 A"), "A 在平台上开着,不能写已暂停").not.toBe("已暂停")
+    expect(rowWhen("云端任务 B")).toBe("已暂停")
+    expect(document.querySelector("[data-automation-detail='auto-a'] .ui-entity .ui-badge")?.textContent ?? "").not.toBe("已暂停")
+
+    // 回读成功:平台上的真实状态说了算(A 其实又被停住了)。
+    const next = new Date(2031, 0, 15, 7, 30).getTime()
+    runtime.queueCloudSchedules([
+      { id: "sched_a", enabled: false, next_fire_at: next, disabled_reason: null },
+      { id: "sched_b", enabled: false, next_fire_at: next, disabled_reason: null },
+    ])
+    await runtime.refreshAutomations()
+    await flush()
+    expect(rowWhen("云端任务 A")).toBe("已暂停")
+  })
+
   test("主区先打开第一条任务并在左栏高亮;点另一条 ⇒ 主区换成它、高亮跟着走", async () => {
     await mountAutomations([localTask("auto-1"), localTask("auto-2")])
     const current = () => [...document.querySelectorAll("aside[aria-label='自动化'] .cs-hit[aria-current='page']")].map((hit) => text(hit.querySelector(".stack .lbl")))

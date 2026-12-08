@@ -1,6 +1,6 @@
 // #1994 §4.3.3(样张 #hub-stage-status):已安装包详情顶部的两行状态 —— 「账户 / 密钥」与「工具连接」。
 // 状态与可点的动作都只读 main 的唯一投影(display.actions);这里不按错误文字自己推导。
-import { createEffect, createSignal, For, Show } from "solid-js"
+import { createEffect, createSignal, For, onCleanup, Show } from "solid-js"
 import { Button, StatusIndicator, type Status } from "../design-system"
 import type { ExtensionDisplayAction, ExtensionStatusProjectionV1 } from "../../shared/extension-status-projection"
 import { EXTENSION_STAGE_COPY } from "./package-copy"
@@ -81,7 +81,8 @@ export function PackageStageStatus(props: {
   status: ExtensionStatusProjectionV1
   credential: StageCredential
   busy?: StageAction
-  onAction: (action: StageAction) => void
+  /** 「复制诊断码」交回 true = 已复制,按钮上回一句「诊断码已复制」。 */
+  onAction: (action: StageAction) => unknown
   /** #2000(样张 #hub-stage-status):已启用时「测试连接」在页头,工具连接那一行不再重复一颗。 */
   hideTest?: boolean
 }) {
@@ -91,10 +92,20 @@ export function PackageStageStatus(props: {
   createEffect(() => {
     if (held() && props.busy === undefined && !settling()) setHeld(undefined)
   })
+  const [copied, setCopied] = createSignal(false)
+  let copiedTimer: ReturnType<typeof setTimeout> | undefined
+  onCleanup(() => clearTimeout(copiedTimer))
   const run = (action: StageAction) => {
     // 先交给调用方(它同步标上 busy),再钉住 —— 否则钉住的那一刻 busy 还空着,立刻就被放下。
-    props.onAction(action)
+    const result = props.onAction(action)
     if (action === "reconnect" || action === "retry") setHeld(action)
+    if (action === "copy_diagnostic")
+      void Promise.resolve(result).then((ok) => {
+        if (ok !== true) return
+        setCopied(true)
+        clearTimeout(copiedTimer)
+        copiedTimer = setTimeout(() => setCopied(false), 2000)
+      })
   }
   const pending = (action: StageAction) => props.busy === action || (held() === action && settling())
   const locked = () => props.busy !== undefined || (held() !== undefined && settling())
@@ -125,7 +136,7 @@ export function PackageStageStatus(props: {
                         data-busy={pending(item.action) ? "" : undefined}
                         onClick={() => run(item.action)}
                       >
-                        {item.label}
+                        {item.action === "copy_diagnostic" && copied() ? EXTENSION_STAGE_COPY.copied : item.label}
                       </Button>
                     )}
                   </For>

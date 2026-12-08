@@ -13,6 +13,7 @@ import type { CodePuppyBuiltinPolicy } from "../../preload/types"
 import type { HubAgent } from "./use-extensions"
 import { t } from "../i18n"
 import { extIpc } from "./ext-ipc"
+import { AlertDialog, Button, Dialog, Textarea } from "../design-system"
 
 /** 引擎内置 command(REQ-037 机制核实面;上游冻结,变更随 sync retro 复核)。 */
 const BUILTIN_COMMANDS = ["init", "review"]
@@ -40,6 +41,9 @@ export function BuiltinControlsPanel(props: {
   const [err, setErr] = createSignal("")
   const [cmdEdit, setCmdEdit] = createSignal<{ name: string; template: string } | null>(null)
   const [agentEdit, setAgentEdit] = createSignal<{ name: string; prompt: string } | null>(null)
+  // #2000 UX-13:停用默认助手与恢复默认都在应用内的确认框里问,不弹系统框。
+  const [buildPending, setBuildPending] = createSignal<CodePuppyBuiltinPolicy | null>(null)
+  const [resetAsked, setResetAsked] = createSignal(false)
 
   onMount(() => {
     void extIpc.builtinRead().then((r) => {
@@ -100,8 +104,8 @@ export function BuiltinControlsPanel(props: {
     if (i >= 0) arr.splice(i, 1)
     else arr.push(name)
     const needConfirm = list === "disable" && arr.includes(name) && protection().confirm.includes(name)
-    if (needConfirm && !window.confirm(t("codepuppy.builtin.buildConfirm"))) return
-    void apply(g, needConfirm)
+    if (needConfirm) return void setBuildPending(g)
+    void apply(g)
   }
   const toggleAllow = (name: string) => {
     const g = structuredClone(gov())
@@ -141,7 +145,6 @@ export function BuiltinControlsPanel(props: {
     void apply(g)
   }
   const reset = async () => {
-    if (!window.confirm(t("codepuppy.builtin.resetConfirm"))) return
     setBusy(true)
     try {
       const r = await extIpc.builtinReset()
@@ -173,7 +176,7 @@ export function BuiltinControlsPanel(props: {
               {t("codepuppy.builtin.allowlist")}
             </button>
           </span>
-          <button class="codepuppy-ext-inline-cta" disabled={busy()} onClick={() => void reset()}>
+          <button class="codepuppy-ext-inline-cta" disabled={busy()} onClick={() => setResetAsked(true)}>
             {t("codepuppy.builtin.reset")}
           </button>
         </div>
@@ -274,44 +277,80 @@ export function BuiltinControlsPanel(props: {
         </Show>
       </div>
 
-      {/* command 重写编辑器(极简:模板 textarea;空 = 恢复上游) */}
+      {/* 重写编辑器:模态对话框(焦点进框、按钮在右下),空 = 恢复默认。关上即卸载。 */}
       <Show when={cmdEdit()}>
         {(e) => (
-          <div class="codepuppy-gov-editor">
-            <div class="codepuppy-ext-flabel">/{e().name} {t("codepuppy.builtin.cmdTemplate")}</div>
-            <textarea
-              class="codepuppy-ext-input codepuppy-ext-textarea codepuppy-mono"
+          <Dialog
+            open
+            onOpenChange={(open) => !open && setCmdEdit(null)}
+            title={`${t("codepuppy.builtin.override")} /${e().name}`}
+            width="lg"
+            footer={
+              <>
+                <Button variant="ghost" onClick={() => setCmdEdit(null)}>{t("codepuppy.builtin.cancel")}</Button>
+                <Button variant="primary" loading={busy()} onClick={saveCmdOverride} data-gov-save="">{t("codepuppy.builtin.save")}</Button>
+              </>
+            }
+          >
+            <Textarea
+              label={t("codepuppy.builtin.cmdTemplate")}
+              rows={8}
               value={e().template}
-              onInput={(ev) => setCmdEdit({ ...e(), template: ev.currentTarget.value })}
+              onChange={(template) => setCmdEdit({ ...e(), template })}
               placeholder={t("codepuppy.builtin.cmdPlaceholder")}
             />
-            <div class="codepuppy-gov-acts">
-              <button class="codepuppy-ext-add" data-variant="primary" disabled={busy()} onClick={saveCmdOverride}>
-                {t("codepuppy.builtin.save")}
-              </button>
-              <button class="codepuppy-ext-add" onClick={() => setCmdEdit(null)}>{t("codepuppy.builtin.cancel")}</button>
-            </div>
-          </div>
+          </Dialog>
         )}
       </Show>
       <Show when={agentEdit()}>
         {(e) => (
-          <div class="codepuppy-gov-editor">
-            <div class="codepuppy-ext-flabel">{e().name} {t("codepuppy.builtin.agentPrompt")}</div>
-            <textarea
-              class="codepuppy-ext-input codepuppy-ext-textarea codepuppy-mono"
+          <Dialog
+            open
+            onOpenChange={(open) => !open && setAgentEdit(null)}
+            title={`${t("codepuppy.builtin.override")} ${e().name}`}
+            width="lg"
+            footer={
+              <>
+                <Button variant="ghost" onClick={() => setAgentEdit(null)}>{t("codepuppy.builtin.cancel")}</Button>
+                <Button variant="primary" loading={busy()} onClick={saveAgentOverride} data-gov-save="">{t("codepuppy.builtin.save")}</Button>
+              </>
+            }
+          >
+            <Textarea
+              label={t("codepuppy.builtin.agentPrompt")}
+              rows={8}
               value={e().prompt}
-              onInput={(ev) => setAgentEdit({ ...e(), prompt: ev.currentTarget.value })}
+              onChange={(prompt) => setAgentEdit({ ...e(), prompt })}
               placeholder={t("codepuppy.builtin.agentPromptPlaceholder")}
             />
-            <div class="codepuppy-gov-acts">
-              <button class="codepuppy-ext-add" data-variant="primary" disabled={busy()} onClick={saveAgentOverride}>
-                {t("codepuppy.builtin.save")}
-              </button>
-              <button class="codepuppy-ext-add" onClick={() => setAgentEdit(null)}>{t("codepuppy.builtin.cancel")}</button>
-            </div>
-          </div>
+          </Dialog>
         )}
+      </Show>
+      <Show when={buildPending()}>
+        {(next) => (
+          <AlertDialog
+            open
+            onOpenChange={(open) => !open && setBuildPending(null)}
+            title={t("codepuppy.builtin.buildConfirmTitle")}
+            description={t("codepuppy.builtin.buildConfirm")}
+            confirmLabel={t("codepuppy.builtin.disable")}
+            cancelLabel={t("codepuppy.builtin.cancel")}
+            tone="danger"
+            onConfirm={() => apply(next(), true)}
+          />
+        )}
+      </Show>
+      <Show when={resetAsked()}>
+        <AlertDialog
+          open
+          onOpenChange={setResetAsked}
+          title={t("codepuppy.builtin.resetConfirmTitle")}
+          description={t("codepuppy.builtin.resetConfirm")}
+          confirmLabel={t("codepuppy.builtin.reset")}
+          cancelLabel={t("codepuppy.builtin.cancel")}
+          tone="danger"
+          onConfirm={reset}
+        />
       </Show>
     </div>
   )

@@ -85,6 +85,9 @@ let remoteCatalog: unknown = { source: "none" }
 const reconnects: unknown[] = []
 let installPending: Promise<void> | undefined
 let reconnectPending: Promise<void> | undefined
+let reconnectOk = true
+/** 内置治理:main 要求先确认的助手(生产里是 build)。 */
+let builtinConfirm: string[] = []
 // D6 片 6b:本机文件条目走 main 的真实实现(createNativeSources + 临时账本),只替换引擎列表、项目同意与重载出口。
 type NativeMain = ReturnType<(typeof import("../src/main/native-sources"))["createNativeSources"]>
 let nativeMain: NativeMain | undefined
@@ -95,6 +98,8 @@ const calls = {
   setInstallState: [] as Array<Record<string, unknown>>,
   uninstall: [] as Array<Record<string, unknown>>,
   builtinApply: [] as unknown[],
+  builtinConfirmed: [] as boolean[],
+  builtinReset: 0,
   installPackage: [] as string[],
   packageState: [] as Array<{ packageId: string; state: string }>,
   packageSecrets: [] as Array<{ packageId: string; secrets: Record<string, string> }>,
@@ -114,7 +119,7 @@ const { fakeEngine } = await import("./fake-engine.fixture")
 const { serverInfoFor } = await import("./server-info.fixture")
 const engine = fakeEngine([
   ["GET", /^\/api\/mcp$/, () => Response.json({ data: Object.entries(mcpStates).map(([name, status]) => ({ name, status })) })],
-  ["GET", /^\/api\/agent$/, () => Response.json({ data: [agentInfo("build", "primary"), agentInfo("docs-writer", "subagent", "写文档:报告、规范、设计说明。")] })],
+  ["GET", /^\/api\/agent$/, () => Response.json({ data: [agentInfo("build", "primary"), { ...agentInfo("docs-writer", "subagent", "写文档:报告、规范、设计说明。"), permissions: [{ action: "edit", resource: "*", effect: "ask" }] }] })],
   ["POST", /^\/api\/experimental\/mcp\/[^/]+\/(connect|disconnect)$/, () => new Response(null, { status: 204 })],
 ])
 const windowAuth = {
@@ -159,7 +164,7 @@ Object.defineProperty(window, "api", {
         reconnect: async (input: unknown) => {
           reconnects.push(input)
           await reconnectPending
-          return { ok: true as const }
+          return reconnectOk ? { ok: true as const } : { ok: false as const, code: "not_found" as const }
         },
         discoverExternalCandidates: async (input: { source: "claude" | "codex" }) => {
           externalDiscovers.push(input)
@@ -236,10 +241,15 @@ Object.defineProperty(window, "api", {
       onHubViewChanged: (listener: () => void) => { hubListeners.add(listener); return () => { hubListeners.delete(listener) } },
       builtinRead: async () => ({
         gov: structuredClone(DEFAULT_BUILTIN_POLICY),
-        protection: { hard: [], codepuppyInjected: [], confirm: [] },
+        protection: { hard: [], codepuppyInjected: [], confirm: builtinConfirm },
       }),
-      builtinApply: async (next: unknown) => {
+      builtinApply: async (next: unknown, _visible: unknown, confirmBuild?: boolean) => {
         calls.builtinApply.push(next)
+        calls.builtinConfirmed.push(!!confirmBuild)
+        return { ok: true as const }
+      },
+      builtinReset: async () => {
+        calls.builtinReset++
         return { ok: true as const }
       },
       curationBlob: async () => undefined,
@@ -428,11 +438,14 @@ function reset() {
   stateFailure = undefined
   reconnects.splice(0)
   reconnectPending = undefined
+  reconnectOk = true
+  builtinConfirm = []
+  calls.builtinReset = 0
   installPending = undefined
   leaveApplying = false
   calls.importSkillFolder = 0
   nativeMain = undefined
-  for (const list of [calls.filePicker, calls.installCatalog, calls.setInstallState, calls.uninstall, calls.builtinApply, calls.installPackage, calls.packageState, calls.packageSecrets, calls.packageRemove, calls.reloadRequest, calls.auth, calls.links]) list.length = 0
+  for (const list of [calls.filePicker, calls.installCatalog, calls.setInstallState, calls.uninstall, calls.builtinApply, calls.builtinConfirmed, calls.installPackage, calls.packageState, calls.packageSecrets, calls.packageRemove, calls.reloadRequest, calls.auth, calls.links]) list.length = 0
 }
 afterAll(async () => {
   reset()
@@ -661,7 +674,9 @@ test("AC5 每页顶部「已安装」一组,已装行的「…」含停用 / 移
   await waitFor(() => expect(qa("[data-builtin-command]").map((n) => n.getAttribute("data-builtin-command"))).toEqual(["init", "review"]))
   expect(await openMenu(q("[data-builtin-command='init'] [data-more]"))).toEqual(["override"])
   click(q("[data-menu-item='override']"))
-  await waitFor(() => expect(q(".codepuppy-gov-editor")).toBeInstanceOf(HTMLElement))
+  await waitFor(() => expect(q('.ui-dialog textarea')).toBeInstanceOf(HTMLElement))
+  click(q('.ui-dialog [aria-label="关闭"]'))
+  await waitFor(() => expect(q('.ui-dialog')).toBeNull())
 
   // 助手页「系统」:应用自带的助手,「…」= 隐藏 / 停用 / 自定义,点下去真的写治理。
   click(q("[data-tab='agents']"))
@@ -2376,4 +2391,107 @@ test("#2000 install: only the clicked card shades with 正在安装; a missing k
   click(q("[data-package-stage-action='configure']", row()!))
   await waitFor(() => expect(q("[data-stage-api-key='package:github-official']")).toBeInstanceOf(HTMLElement))
   expect(q("[data-package-detail]")).toBeNull()
+})
+
+// #2000 UX-13:「系统」里的确认与编辑都在应用内的对话框里,不弹系统框;出厂技能都显示中文名。
+test("#2000 built-ins: disabling build and restoring defaults ask in an in-app dialog, overrides edit in a dialog, factory skills have plain names", async () => {
+  reset()
+  factorySkillIds = ["skill-creator", "codepuppy-diagnostics"]
+  builtinConfirm = ["build"]
+  const nativeConfirms: unknown[] = []
+  const originalConfirm = window.confirm
+  window.confirm = ((message?: string) => {
+    nativeConfirms.push(message)
+    return true
+  }) as typeof window.confirm
+  try {
+    mount("skills")
+    click(q("[data-segment='system']"))
+    await waitFor(() => expect(q("[data-factory-skill='codepuppy-diagnostics']")).toBeInstanceOf(HTMLElement))
+    expect(q("[data-factory-skill='codepuppy-diagnostics'] b")!.textContent).toBe("故障诊断")
+    expect(q("[data-factory-skill='skill-creator'] b")!.textContent).toBe("技能创建助手")
+
+    // 命令「自定义」:对话框里写模板,保存才写治理。
+    await waitFor(() => expect(q("[data-builtin-command='init']")).toBeInstanceOf(HTMLElement))
+    await openMenu(q("[data-builtin-command='init'] [data-more]"))
+    click(q("[data-menu-item='override']"))
+    await waitFor(() => expect(q('.ui-dialog textarea')).toBeInstanceOf(HTMLElement))
+    expect(q('.ui-dialog')!.textContent).toContain("自定义 /init")
+    const area = q<HTMLTextAreaElement>('.ui-dialog textarea')!
+    area.value = "整理这个项目的说明"
+    area.dispatchEvent(new Event("input", { bubbles: true }))
+    click(q('.ui-dialog [data-gov-save]'))
+    await waitFor(() => expect(calls.builtinApply).toHaveLength(1))
+    expect((calls.builtinApply[0] as { commands: { override: Record<string, unknown> } }).commands.override.init).toEqual({ template: "整理这个项目的说明" })
+    await waitFor(() => expect(q('.ui-dialog')).toBeNull())
+
+    // 停用 build:先在应用内问,点「禁用」才写治理(并带上已确认)。
+    click(q("[data-tab='agents']"))
+    click(q("[data-segment='system']"))
+    await waitFor(() => expect(q("[data-builtin-agent='build']")).toBeInstanceOf(HTMLElement))
+    await openMenu(q("[data-builtin-agent='build'] [data-more]"))
+    click(q("[data-menu-item='disable']"))
+    await waitFor(() => expect(q('.ui-dialog')).toBeInstanceOf(HTMLElement))
+    expect(q('.ui-dialog')!.textContent).toContain("禁用 build？")
+    expect(calls.builtinApply).toHaveLength(1)
+    const confirmIn = () => [...document.querySelectorAll<HTMLButtonElement>('.ui-dialog button')].find((button) => button.textContent === "禁用" || button.textContent === "恢复默认设置")
+    click(confirmIn()!)
+    await waitFor(() => expect(calls.builtinApply).toHaveLength(2))
+    expect((calls.builtinApply[1] as { agents: { disable: string[] } }).agents.disable).toEqual(["build"])
+    expect(calls.builtinConfirmed[1]).toBe(true)
+    await waitFor(() => expect(q('.ui-dialog')).toBeNull())
+
+    // 恢复默认:同样在应用内问。
+    click([...document.querySelectorAll<HTMLButtonElement>(".codepuppy-gov-bar button")].find((button) => button.textContent === "恢复默认设置")!)
+    await waitFor(() => expect(q('.ui-dialog')!.textContent).toContain("恢复全部内置功能的默认设置？"))
+    expect(calls.builtinReset).toBe(0)
+    click(confirmIn()!)
+    await waitFor(() => expect(calls.builtinReset).toBe(1))
+    expect(nativeConfirms).toEqual([])
+  } finally {
+    window.confirm = originalConfirm
+  }
+})
+
+// #2000 UX-13:管理页上重连没成说「没有连上」,不说成授权失败;「复制诊断码」复制后在按钮上回一句;助手详情不露英文枚举。
+test("#2000 detail: a failed 重连 says it could not connect, 复制诊断码 confirms on the button, agent facts are plain words", async () => {
+  reset()
+  const entry = await realInstalledPackage(0)
+  const disconnected = { auth: { kind: "authenticated" }, connection: { kind: "disconnected", canReconnect: true }, loaded: "loaded" }
+  projections = [{ ...statusOf(entry.id, "authorized_disconnected", { actions: ["reconnect", "reauthorize"], components: [mcpComponent("github", disconnected)] }), readiness: disconnected, displayName: "GitHub" }]
+  reconnectOk = false
+  const copiedTexts: string[] = []
+  const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard")
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (text: string) => void copiedTexts.push(text) } })
+  try {
+    mount()
+    await managePackage(entry.id)
+    const reconnect = () => q<HTMLButtonElement>('[data-stage-row="tools"] [data-stage-action="reconnect"]')
+    await waitFor(() => expect(reconnect()).toBeInstanceOf(HTMLButtonElement))
+    click(reconnect())
+    await waitFor(() => expect(q("[data-stage-error]")?.textContent).toBe("没有连上，请稍后再试"))
+    expect(document.body.textContent).not.toContain("授权没有完成")
+
+    const rejected = { auth: { kind: "client_config_error", code: "unrecognized_client_id", message: "client not registered" }, connection: { kind: "not_applicable" }, loaded: "loaded" }
+    projections = [{ ...statusOf(entry.id, "error", { actions: ["reset_auth", "retry", "copy_diagnostic"], components: [mcpComponent("github", rejected)] }), readiness: rejected, displayName: "GitHub" }]
+    refreshHub()
+    const copy = () => q<HTMLButtonElement>('[data-stage-action="copy_diagnostic"]')
+    await waitFor(() => expect(copy()?.textContent).toBe("复制诊断码"))
+    click(copy())
+    await waitFor(() => expect(copy()?.textContent).toBe("诊断码已复制"))
+    expect(copiedTexts).toEqual(["unrecognized_client_id: client not registered"])
+  } finally {
+    if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard)
+    else delete (navigator as { clipboard?: unknown }).clipboard
+  }
+
+  // 助手详情:模式与权限动作是中文词。
+  reset()
+  mount("agents")
+  await waitFor(() => expect(q("[data-own-agent='docs-writer']")).toBeInstanceOf(HTMLElement))
+  click(q("[data-own-agent='docs-writer']"))
+  await waitFor(() => expect(document.body.textContent).toContain("由其它助手调用"))
+  expect(document.body.textContent).not.toContain("subagent")
+  expect(document.body.textContent).toContain("每次使用前问你")
+  expect([...document.querySelectorAll("[data-action]")].map((node) => node.textContent)).not.toContain("ask")
 })

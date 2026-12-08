@@ -1674,6 +1674,8 @@ export function ExtensionHub(props: {
     "codepuppy-workspace": "codepuppy.ext.factoryName.codepuppy-workspace",
     "cloud-capabilities": "codepuppy.ext.factoryName.cloud-capabilities",
     "office-docs": "codepuppy.ext.factoryName.office-docs",
+    "codepuppy-diagnostics": "codepuppy.ext.factoryName.codepuppy-diagnostics",
+    "skill-creator": "codepuppy.ext.factoryName.skill-creator",
   } as const
   const factoryDisplayName = (id: string) => (id in FACTORY_NAME_KEYS ? t(FACTORY_NAME_KEYS[id as keyof typeof FACTORY_NAME_KEYS]) : id)
   // 出厂内置技能(skill-creator 等):技能页「系统」分段。有目录条目的可进详情页。
@@ -2185,7 +2187,7 @@ export function ExtensionHub(props: {
           if (!result.ok) flash(t("codepuppy.ext.mcpAuthFailed"), "error")
         } else {
           const result = await extensionsIpc()?.reconnect({ packageId: item.packageId, scopeKey: item.scopeKey }).catch(() => undefined)
-          if (!result?.ok) flash(t("codepuppy.ext.mcpAuthFailed"), "error")
+          if (!result?.ok) flash(t("codepuppy.ext.reconnectFailed"), "error")
         }
       } finally {
         // 连接还在进行时按钮留在原处转圈,投影落定后才放下(见上面的 effect)。

@@ -33,7 +33,7 @@ import { installedPackagePresentation, packagePresentation, packageRetainedReaso
 import { PackageAccountDialog, PackageApiKeyDialog, PackageOAuthDialog, packageKeyUrl } from "./package-account-dialog"
 import { extIpc, extensionsIpc } from "./ext-ipc"
 import { extensionStatusWord } from "./extension-status-word"
-import { StatusIndicator, Tabs } from "../design-system"
+import { InlineNotice, StatusIndicator, Tabs } from "../design-system"
 import { PackageStageStatus, stageStatusRows, type StageAction, type StageCredential } from "./package-stage"
 import { projectionFor } from "./extension-status-client"
 import { recoverHostCode } from "./runtime-plugins"
@@ -257,6 +257,8 @@ export function InstalledPackageDetail(props: {
     | { kind: "oauth"; componentId?: string; serviceName: string; failure?: ConnectorAuthFailure; chain?: boolean }
   const [stageDialog, setStageDialog] = createSignal<StageDialog | null>(null)
   const [stageBusy, setStageBusy] = createSignal<StageAction>()
+  // 重连 / 重试没成:在两行状态下面说一句连接没成(#2000 UX-13),不说成授权失败。
+  const [stageError, setStageError] = createSignal("")
   const stageKey = (componentId?: string) => ({ packageId: props.pack.packageId, scopeKey: scopeKey(), ...(componentId ? { componentId } : {}) })
   const openKeyDialog = (prerequisite: boolean, chain = false) => {
     const missing = stageStatus()?.components.find((component) => component.auth.kind === "needs_api_key")
@@ -297,20 +299,21 @@ export function InstalledPackageDetail(props: {
     if (action === "reset_auth") return openOAuthDialog({ failure: clientFailure() })
     if (action === "copy_diagnostic") {
       const failure = clientFailure()
-      if (failure) await navigator.clipboard?.writeText(`${failure.code}${failure.message ? `: ${failure.message}` : ""}`).catch(() => undefined)
-      return
+      if (!failure || !navigator.clipboard) return false
+      // 复制成功才在按钮上回一句「诊断码已复制」(#2000 UX-13)。
+      return navigator.clipboard.writeText(`${failure.code}${failure.message ? `: ${failure.message}` : ""}`).then(() => true, () => false)
     }
     setStageBusy(action)
-    setError("")
+    setStageError("")
     try {
       const status = stageStatus()
       const isolatedPlugin = status?.components.some((component) => component.kind === "opencode-plugin" && component.loaded === "tripped")
       if (action === "retry" && isolatedPlugin) {
         const failure = await recoverHostCode({ packageId: props.pack.packageId, scopeKey: scopeKey(), projectPath: props.pack.effect?.projectPath }, "retry")
-        if (failure) setError(failure)
+        if (failure) setStageError(failure)
       } else {
         const result = await extensionsIpc()?.reconnect(stageKey()).catch(() => undefined)
-        if (!result?.ok) setError(t("codepuppy.ext.mcpAuthFailed"))
+        if (!result?.ok) setStageError(t("codepuppy.ext.reconnectFailed"))
       }
     } finally {
       setStageBusy(undefined)
@@ -493,8 +496,9 @@ export function InstalledPackageDetail(props: {
         </div>
       </header>
       <Show when={stageStatus()}>
-        {(status) => <PackageStageStatus status={status()} credential={credential()} busy={stageBusy()} onAction={(action) => void runStageAction(action)} hideTest />}
+        {(status) => <PackageStageStatus status={status()} credential={credential()} busy={stageBusy()} onAction={(action) => runStageAction(action)} hideTest />}
       </Show>
+      <Show when={stageError()}>{(message) => <div data-stage-error=""><InlineNotice tone="error">{message()}</InlineNotice></div>}</Show>
       {/* #2000(样张 #hub-stage-status):「工具」与「设置」两页,取代原来的账户 / 权限 / 能力 / 关于四段。
           包里没有工具(只有技能、助手)就没有「工具」页,直接是设置。 */}
       <Show when={hasTools()} fallback={settingsPage()}>
@@ -775,7 +779,7 @@ export function ExtensionDetail(props: {
 
         </Section>
 
-        <Show when={view().presentation.license}><FactRow label="License">{view().presentation.license}</FactRow></Show>
+        <Show when={view().presentation.license}><FactRow label={t("codepuppy.ext.detailLicense")}>{view().presentation.license}</FactRow></Show>
         <Show when={view().presentation.runtimeDep}><FactRow label={t("codepuppy.ext.detailRuntime")}>{view().presentation.runtimeDep}</FactRow></Show>
         <Show when={view().presentation.tools?.length}><FactRow label={t("codepuppy.ext.detailTools")}>{view().presentation.tools?.join(", ")}</FactRow></Show>
         <Show when={view().ownership}>{(ownership) => <FactRow label={t("codepuppy.ext.packageSourceHub")}>{ownership().authored} · {ownership().distributed} · {t(packageSupportTierKey(ownership().supportTier))} · {ownership().curated ? t("codepuppy.ext.curatedCodePuppy") : t("codepuppy.ext.sourceCommunity")}</FactRow>}</Show>
@@ -1640,7 +1644,7 @@ export function ExtensionDetail(props: {
         <Show when={agent()}>
           {(a) => (
             <>
-              <FactRow label={t("codepuppy.ext.detailMode")}>{a().mode}</FactRow>
+              <FactRow label={t("codepuppy.ext.detailMode")}>{t(`codepuppy.ext.agentMode.${a().mode}` as const)}</FactRow>
               <FactRow label={t("codepuppy.ext.detailSource")}>
                 {a().native ? t("codepuppy.ext.agentBuiltinNote") : t("codepuppy.ext.agentSelf")}
               </FactRow>
@@ -1670,7 +1674,9 @@ export function ExtensionDetail(props: {
                             {rule.permission}
                             {rule.pattern && rule.pattern !== "*" ? ` (${rule.pattern})` : ""}
                           </code>
-                          <span data-action={rule.action}>{rule.action}</span>
+                          <span data-action={rule.action}>
+                            {rule.action === "allow" ? t("codepuppy.ext.ruleAllow") : rule.action === "ask" ? t("codepuppy.ext.packageAskEachTime") : rule.action === "deny" ? t("codepuppy.ext.ruleDeny") : rule.action}
+                          </span>
                         </div>
                       )}
                     </For>

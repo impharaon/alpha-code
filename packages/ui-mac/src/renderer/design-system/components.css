@@ -335,6 +335,8 @@
 .ui-root .cs-item.is-hover .meta { display: none; }
 .ui-root .cs-item.sub { padding-left: 32px; color: var(--a-text-secondary); }
 .ui-root .cs-item.sub.is-on { color: var(--a-text); font-weight: var(--a-weight-normal); background: var(--a-overlay-active); }
+.ui-root .cs-item.faint { color: var(--a-text-tertiary); font-size: var(--a-text-xs); }
+.ui-root .cs-item .meta .spin { display: block; color: var(--a-text-tertiary); }
 .ui-root .cs-item .brand { width: 16px; height: 16px; }
 .ui-root .cs-item.two { height: 44px; align-items: center; }
 .ui-root .cs-item.two .stack { flex: 1; min-width: 0; display: flex; flex-direction: column; line-height: 1.3; }

@@ -14,10 +14,12 @@ export function ContextualSidebar(props: { label: string; children: JSX.Element 
   )
 }
 
-export function SidebarHeader(props: { title: string; onBack?: () => void; actions?: JSX.Element }) {
+/** `lead`:标题前的标记(例如对话左栏的品牌标,#2000)。 */
+export function SidebarHeader(props: { title: string; lead?: JSX.Element; onBack?: () => void; actions?: JSX.Element }) {
   return (
     <div class="cs-h">
       <Show when={props.onBack}>{(back) => <IconButton icon="arrow-left" label="返回" class="back" onClick={() => back()()} />}</Show>
+      {props.lead}
       <b class="grow ellipsis">{props.title}</b>
       {props.actions}
     </div>
@@ -88,10 +90,12 @@ export function SidebarItem(props: {
   meta?: JSX.Element
   description?: JSX.Element
   sub?: boolean
+  /** 弱一档的小字行(例如「显示另外 N 个」)。 */
+  muted?: boolean
   actions?: JSX.Element
 }) {
   return (
-    <div class={["cs-item", props.active ? "is-on" : "", props.sub ? "sub" : "", props.description ? "two" : ""].filter(Boolean).join(" ")}>
+    <div class={["cs-item", props.active ? "is-on" : "", props.sub ? "sub" : "", props.description ? "two" : "", props.muted ? "faint" : ""].filter(Boolean).join(" ")}>
       <button type="button" class="cs-hit" aria-current={props.active ? "page" : undefined} onClick={() => props.onSelect()}>
         <Show when={props.icon}>{(icon) => <Icon name={icon()} />}</Show>
         <Show when={props.brand}>{(brand) => <BrandIcon name={brand()} size={16} />}</Show>

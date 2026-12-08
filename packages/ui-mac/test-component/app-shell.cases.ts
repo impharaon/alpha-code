@@ -910,7 +910,7 @@ describe("对话左栏", () => {
     const scrolled: string[] = []
     const original = HTMLElement.prototype.scrollIntoView
     HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
-      scrolled.push(text(this))
+      scrolled.push(text(this.querySelector(".lbl") ?? this))
     }
     try {
       mount(() =>
@@ -921,7 +921,7 @@ describe("对话左栏", () => {
       expect(titleOf("app")!.getAttribute("aria-expanded")).toBe("true")
       expect(titleOf("app")!.querySelector("[aria-label='app 的操作']")).toBeNull()
       expect(host.querySelector("[aria-label='app 的操作']")).not.toBeNull()
-      const row = (label: string) => [...host.querySelectorAll(".cs-item")].find((item) => text(item) === label)
+      const row = (label: string) => [...host.querySelectorAll(".cs-item")].find((item) => text(item.querySelector(".lbl")) === label)
       expect(row("修复登录")!.classList.contains("sub")).toBe(true)
 
       click(titleOf("app"))
@@ -951,7 +951,7 @@ describe("对话左栏", () => {
     const scrolled: string[] = []
     const original = HTMLElement.prototype.scrollIntoView
     HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
-      scrolled.push(text(this))
+      scrolled.push(text(this.querySelector(".lbl") ?? this))
     }
     try {
       mount(() =>
@@ -995,6 +995,59 @@ describe("对话左栏", () => {
       "app · server",
       "docs",
     ])
+  })
+
+  // #2000 样张 #shell-chat:品牌标与「Code Puppy」;「项目」一组(+ 添加项目)与默认工作区的「对话」一组;行尾多久以前 / 转圈;
+  // 超过 5 个收成「显示另外 N 个」。
+  test("#2000 左栏:品牌头;项目与对话分组;行尾时间与正在回答的转圈;「显示另外 N 个」", async () => {
+    const shell = await import("../src/renderer/shell/index")
+    const { EngineSyncProvider } = await import("../src/renderer/stores/engine-sync")
+    const { createComponent } = solid
+    ;(window as unknown as { api: Record<string, unknown> }).api = { ...((window as unknown as { api?: Record<string, unknown> }).api ?? {}), workspaceDefaultDir: async () => "/Users/me/Code Puppy" }
+    const now = Date.now()
+    const at = (minutes: number) => now - minutes * 60_000
+    const many = Array.from({ length: 8 }, (_, index) => ({ ...session(`p${index}`, `第 ${index + 1} 个`, "/work/app"), updated: at(12 + index) }))
+    const fake = fakeProjects([project("/work/app", many), project("/Users/me/Code Puppy", [{ ...session("c1", "周末旅行计划", "/Users/me/Code Puppy"), updated: at(30) }])])
+    const opened: string[] = []
+    const [active, setActive] = createSignal<string | undefined>()
+    const sync = { start() {}, session: { status: (id: string) => (id === "p1" ? { type: "busy" } : undefined) } }
+    mount(() =>
+      createComponent(EngineSyncProvider, {
+        sync: sync as never,
+        get children() {
+          return shell.ChatSidebar({ projects: fake.api, activeSessionId: active, onOpenSession: () => {}, onNewChat: () => {}, onOpenProject: () => opened.push("project"), onSearch: () => {} })
+        },
+      }),
+    )
+    await flush(10)
+    const head = host.querySelector(".cs-h")!
+    expect(text(head.querySelector("b"))).toBe("Code Puppy")
+    expect(head.querySelector("svg.mark[data-component='logo-mark']")).not.toBeNull()
+    expect(head.querySelector("[aria-label='新建对话']")).not.toBeNull()
+    expect([...host.querySelectorAll("section")].map((section) => section.getAttribute("aria-label"))).toEqual(["项目", "app", "对话"])
+    click(host.querySelector("[aria-label='添加项目']"))
+    expect(opened).toEqual(["project"])
+
+    const rows = () => [...host.querySelectorAll("section[aria-label='app'] .cs-item")].map((item) => [text(item.querySelector(".lbl")), text(item.querySelector(".meta"))])
+    expect(rows()).toEqual([["第 1 个", "12 分钟"], ["第 2 个", ""], ["第 3 个", "14 分钟"], ["第 4 个", "15 分钟"], ["第 5 个", "16 分钟"], ["显示另外 3 个", ""]])
+    expect(host.querySelector("section[aria-label='app'] [data-session-running]")!.getAttribute("aria-label")).toBe("正在回答")
+    const chat = host.querySelector("section[aria-label='对话'] .cs-item")!
+    expect([text(chat.querySelector(".lbl")), text(chat.querySelector(".meta")), chat.classList.contains("sub"), chat.querySelector("svg") !== null]).toEqual(["周末旅行计划", "30 分钟", false, true])
+
+    // 打开收在里面的那个:整组展开,那一行看得见。
+    setActive("p7")
+    await flush(10)
+    expect(rows().map((row) => row[0])).toEqual(["第 1 个", "第 2 个", "第 3 个", "第 4 个", "第 5 个", "第 6 个", "第 7 个", "第 8 个"])
+  })
+
+  test("#2000 多久以前:刚刚 / 分钟 / 小时 / 昨天 / 天 / 月-日 / 跨年", async () => {
+    const { sessionAge } = await import("../src/renderer/shell/chat-sidebar")
+    const now = new Date(2026, 11, 4, 15, 0).getTime()
+    expect(
+      [new Date(2026, 11, 4, 14, 59, 30), new Date(2026, 11, 4, 14, 48), new Date(2026, 11, 4, 13, 0), new Date(2026, 11, 3, 23, 0), new Date(2026, 11, 1, 9, 0), new Date(2026, 10, 30, 9, 0), new Date(2026, 10, 28, 9, 0), new Date(2025, 11, 30, 9, 0)].map((date) =>
+        sessionAge(date.getTime(), now),
+      ),
+    ).toEqual(["刚刚", "12 分钟", "2 小时", "昨天", "3 天", "11-30", "11-28", "2025-12-30"])
   })
 })
 

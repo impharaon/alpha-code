@@ -14,7 +14,7 @@ import type { NetworkOutbound } from "../shared/network-egress-wire"
 import { decodeDiagnosticsReport, type ExtensionDiagnosticsReport } from "../shared/extension-status-projection"
 import type { PackageAuthorizationResultV1 } from "../shared/package-admission"
 import { isInstallOutcomeV1, type InstallOutcomeV1, type CreatedPluginDraftV1 } from "../shared/plugin-install"
-import type { SourceSearchResultV1, CandidateV1, SourceStatusV1, PluginSourceIdV1, InstallSubjectV1, InstallSubjectContentsV1, InstallSubjectNeedV1 } from "./plugin-sources"
+import type { SourceSearchResultV1, CandidateV1, SourceStatusV1, PluginSourceIdV1, InstallSubjectV1, InstallSubjectContentsV1, InstallSubjectNeedV1, InstallSubjectPublisherV1 } from "./plugin-sources"
 import type { ToolPolicyPartition, ToolPolicyRecord } from "../../../schema/src/codepuppy-tool-policy"
 import { NATIVE_FILE_KINDS, type NativeFileRef, type NativeFileSource, type NativeFileState } from "../../../schema/src/codepuppy-project-config"
 import type { PackageManagerExecutionLease, PreparedShellExecution } from "@opencode/plugin/codepuppy-package-manager"
@@ -670,19 +670,22 @@ export function parseHubInstallSubjectReply(value: unknown): HubInstallSubjectRe
 const INSTALL_SUBJECT_KINDS: readonly CandidateV1["kind"][] = ["plugin", "mcp", "skill", "agent"]
 const INSTALL_SUBJECT_CONTENTS: readonly (keyof InstallSubjectContentsV1)[] = ["connectors", "skills", "agents", "commands", "tools"]
 const INSTALL_SUBJECT_NEEDS: readonly InstallSubjectNeedV1[] = ["sign-in", "key"]
+const INSTALL_SUBJECT_PUBLISHERS: readonly InstallSubjectPublisherV1[] = ["codepuppy", "official", "community"]
 /** #2000:安装主题的种类 / 内容 / 需要只作审批卡展示;任何一项形状不对 ⇒ 整个主题作废(不写半份)。 */
 function parseInstallSubject(value: unknown): InstallSubjectV1 | undefined {
   if (!isRecord(value) || !isText(value.name, 512) || !isPluginSourceId(value.source)) return
-  const { kind, contents, needs } = value
+  const { kind, contents, needs, publisher } = value
   if (kind !== undefined && !(INSTALL_SUBJECT_KINDS as readonly unknown[]).includes(kind)) return
   if (contents !== undefined && (!isRecord(contents) || !onlyKeys(contents, INSTALL_SUBJECT_CONTENTS) || !Object.values(contents).every((count) => Number.isSafeInteger(count) && (count as number) > 0))) return
   if (needs !== undefined && (!Array.isArray(needs) || !needs.every((need) => (INSTALL_SUBJECT_NEEDS as readonly unknown[]).includes(need)))) return
+  if (publisher !== undefined && !(INSTALL_SUBJECT_PUBLISHERS as readonly unknown[]).includes(publisher)) return
   return {
     name: value.name,
     source: value.source,
     ...(kind !== undefined ? { kind: kind as CandidateV1["kind"] } : {}),
     ...(contents !== undefined ? { contents: { ...(contents as InstallSubjectContentsV1) } } : {}),
     ...(needs !== undefined ? { needs: [...(needs as InstallSubjectNeedV1[])] } : {}),
+    ...(publisher !== undefined ? { publisher: publisher as InstallSubjectPublisherV1 } : {}),
   }
 }
 

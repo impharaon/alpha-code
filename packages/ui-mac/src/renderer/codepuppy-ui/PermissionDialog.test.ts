@@ -798,6 +798,11 @@ describe("#1994 三键卡:始终允许按请求种类写进设置", () => {
       },
       { install: { name: "提交说明", source: "catalog", kind: "skill", contents: { skills: 1 } }, title: "安装 提交说明 技能？", rows: ["来源", "定制中心", "内容", "1 个技能"] },
       { install: { name: "排查", source: "catalog", kind: "agent" }, title: "安装 排查 助手？", rows: ["来源", "定制中心"] },
+      // 目录包写明了出品方 ⇒「来源」写出品方;认不出的出品方不写,仍是定制中心。
+      { install: { name: "Word 文档", source: "catalog", kind: "mcp", publisher: "codepuppy" }, title: "安装 Word 文档 连接器？", rows: ["来源", "Code Puppy"] },
+      { install: { name: "网页排查", source: "catalog", kind: "mcp", publisher: "official" }, title: "安装 网页排查 连接器？", rows: ["来源", "官方上游"] },
+      { install: { name: "supabase", source: "catalog", kind: "plugin", publisher: "community" }, title: "安装 supabase 扩展包？", rows: ["来源", "第三方社区"] },
+      { install: { name: "Y", source: "catalog", kind: "mcp", publisher: "acme" }, title: "安装 Y 连接器？", rows: ["来源", "定制中心"] },
       // 形状认不出:种类不认识 ⇒ 标题不带种类;内容 / 需要里认不出的项不写。
       { install: { name: "X", source: "catalog", kind: "theme", contents: { widgets: 2, tools: -1 }, needs: ["payment"] }, title: "安装 X？", rows: ["来源", "定制中心"] },
     ]

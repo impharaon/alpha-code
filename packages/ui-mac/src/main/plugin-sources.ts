@@ -87,11 +87,15 @@ export type InstallSubjectV1 = {
   kind?: CandidateV1["kind"]
   contents?: InstallSubjectContentsV1
   needs?: InstallSubjectNeedV1[]
+  /** 目录包写明的出品方(`ownership.authored`:Code Puppy / 官方上游 / 第三方社区);没写或认不出 ⇒ 不写,卡上「来源」仍是定制中心。 */
+  publisher?: InstallSubjectPublisherV1
 }
+export type InstallSubjectPublisherV1 = "codepuppy" | "official" | "community"
+const INSTALL_SUBJECT_PUBLISHERS: readonly InstallSubjectPublisherV1[] = ["codepuppy", "official", "community"]
 export type InstallSubjectContentsV1 = { connectors?: number; skills?: number; agents?: number; commands?: number; tools?: number }
 export type InstallSubjectNeedV1 = "sign-in" | "key"
-/** 目录包里会装上的连接器 / 技能 / 助手 / 命令与它列出的工具数,以及装完要登录还是要填密钥;读不到包 ⇒ 不写。 */
-function catalogInstallFacts(pkg: CatalogContents | undefined): Pick<InstallSubjectV1, "contents" | "needs"> {
+/** 目录包里会装上的连接器 / 技能 / 助手 / 命令与它列出的工具数,装完要登录还是要填密钥,以及出品方;读不到包 ⇒ 不写。 */
+function catalogInstallFacts(pkg: CatalogContents | undefined): Pick<InstallSubjectV1, "contents" | "needs" | "publisher"> {
   if (!pkg) return {}
   const count = (kind: string) => pkg.entries.filter((entry) => entry.kind === kind).length
   const counted: [keyof InstallSubjectContentsV1, number][] = [["connectors", count("mcp")], ["skills", count("skill")], ["agents", count("agent")], ["commands", count("command")], ["tools", pkg.presentation?.tools?.length ?? 0]]
@@ -100,7 +104,8 @@ function catalogInstallFacts(pkg: CatalogContents | undefined): Pick<InstallSubj
     ...(pkg.entries.some((entry) => entry.kind === "mcp" && entry.transport !== "stdio" && !!entry.oauth) ? ["sign-in" as const] : []),
     ...(pkg.secrets.length > 0 ? ["key" as const] : []),
   ]
-  return { ...(Object.keys(contents).length > 0 ? { contents } : {}), ...(needs.length > 0 ? { needs } : {}) }
+  const publisher = INSTALL_SUBJECT_PUBLISHERS.find((known) => known === pkg.ownership?.authored)
+  return { ...(Object.keys(contents).length > 0 ? { contents } : {}), ...(needs.length > 0 ? { needs } : {}), ...(publisher ? { publisher } : {}) }
 }
 type CatalogComparison = { catalogId: string; packageId: string; version: string; runtimeIdentity: string }
 

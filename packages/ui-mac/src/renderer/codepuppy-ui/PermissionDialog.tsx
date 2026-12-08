@@ -13,6 +13,7 @@ import { Portal } from "solid-js/web"
 import { APPROVAL_SCOPE_KEY, parseApprovalScope, TOOL_POLICY_CHANGED_EVENT, type ApprovalScope, type ToolPolicyApi, type ToolPolicyChangedDetail } from "../../shared/tool-policy-wire"
 import { approvalToolOf, PROVENANCE_SOURCE_KEYS } from "./session-timeline/cards/tool-card-model"
 import { installSourceLabelKey } from "../extensions/ext-package-presentation"
+import { authoredLabelKey } from "../extensions/ext-inventory-present"
 import {
   ApprovalDockCard,
   ApprovalProvenance,
@@ -620,8 +621,15 @@ function installSubjectOf(request: PermissionV2Request): InstallSubjectView | un
     ...(listed.includes("sign-in") ? [t("codepuppy.permission.installNeedsSignIn", { name })] : []),
     ...(listed.includes("key") ? [t("codepuppy.permission.installNeedsKey")] : []),
   ]
-  return { name, sourceKey, ...(kind ? { kind } : {}), contents, needs }
+  // #2000:目录包写明了出品方 ⇒「来源」写出品方(Code Puppy / 官方上游 / 第三方社区);没写 ⇒ 仍是来源本身(定制中心等)。
+  const publisherKey = typeof install?.publisher === "string" && Object.hasOwn(INSTALL_PUBLISHER_KEYS, install.publisher) ? INSTALL_PUBLISHER_KEYS[install.publisher as keyof typeof INSTALL_PUBLISHER_KEYS] : undefined
+  return { name, sourceKey: publisherKey ?? sourceKey, ...(kind ? { kind } : {}), contents, needs }
 }
+const INSTALL_PUBLISHER_KEYS = {
+  codepuppy: authoredLabelKey("codepuppy"),
+  official: authoredLabelKey("official"),
+  community: authoredLabelKey("community"),
+} as const satisfies Record<string, I18nKey>
 /** 冻结稿 #hub-in-chat 的 kvlist:来源 / 内容 / 需要;没有的那一行不画。 */
 function installRows(install: InstallSubjectView) {
   return [

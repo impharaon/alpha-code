@@ -410,8 +410,11 @@ test("#2000 install-subject reply carries kind, contents and needs across the bo
   const subject = { name: "Supabase", source: "catalog" as const, kind: "mcp" as const, contents: { connectors: 1, tools: 12 }, needs: ["sign-in" as const] }
   const reply = m.buildHubInstallSubjectReply(3, { ok: true, subject, referenceDigest: "sha256:" + "a".repeat(64) })
   expect(m.parseHubInstallSubjectReply(JSON.parse(JSON.stringify(reply)))).toEqual({ type: "codepuppy.hub.install-subject.reply", id: 3, ok: true, subject, referenceDigest: "sha256:" + "a".repeat(64) })
-  for (const bad of [{ kind: "theme" }, { contents: { connectors: -1 } }, { contents: { widgets: 2 } }, { contents: { tools: 1.5 } }, { needs: ["payment"] }, { needs: "sign-in" }])
+  for (const bad of [{ kind: "theme" }, { contents: { connectors: -1 } }, { contents: { widgets: 2 } }, { contents: { tools: 1.5 } }, { needs: ["payment"] }, { needs: "sign-in" }, { publisher: "acme" }])
     expect([bad, m.parseHubInstallSubjectReply({ ...reply, subject: { ...subject, ...bad } })]).toEqual([bad, undefined])
+  // 出品方随主题过界(卡上「来源」写它)。
+  const published = m.buildHubInstallSubjectReply(4, { ok: true, subject: { ...subject, publisher: "official" }, referenceDigest: "sha256:" + "a".repeat(64) })
+  expect(m.parseHubInstallSubjectReply(JSON.parse(JSON.stringify(published)))).toMatchObject({ ok: true, subject: { publisher: "official" } })
 })
 
 test("#1994 the diagnostics ring takes only the closed secret-mask fields from the ext's stderr line", async () => {

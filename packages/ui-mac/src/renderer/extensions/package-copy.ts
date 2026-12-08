@@ -35,6 +35,7 @@ export const EXTERNAL_IMPORT_COPY = {
   consentRequired: "所选项里有需要运行代码的插件，请在定制中心单独安装并确认。这次一项都没有导入。",
   cancel: "取消",
   submit: "导入所选",
+  pickFirst: "先勾选要导入的项",
   selected: (items: number, components: number) => `已选 ${items} 项 · ${components} 个组件`,
 } as const
 

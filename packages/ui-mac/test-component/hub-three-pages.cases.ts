@@ -622,7 +622,9 @@ test("#1994 从本机其他工具导入:抽屉打开时一项都不勾,已安装
   const count = () => q("[data-import-count]")?.textContent
   const submit = () => qa("[data-external-import-footer] button").find((node) => node.textContent?.includes("导入所选"))!
   expect(count()).toBe("已选 0 项 · 0 个组件")
-  expect(submit().getAttribute("aria-disabled") === "true" || (submit() as HTMLButtonElement).disabled).toBe(true)
+  expect(submit().getAttribute("aria-disabled")).toBe("true")
+  // 不可点时说为什么(UX-15):读屏与悬停读到同一句。
+  expect(document.getElementById(submit().getAttribute("aria-describedby") ?? "")?.textContent).toBe("先勾选要导入的项")
   expect(qa("[data-import-pick] input").filter((input) => (input as HTMLInputElement).checked)).toHaveLength(0)
   // 已安装那一行的勾选框不能点。
   const installedPick = q("[data-import-pick='claude:github'] input") as HTMLInputElement

@@ -80,7 +80,7 @@ import { sidebarCollapsed } from "../sidebar/sidebar-state"
 import { parseFailureCode } from "@opencode/schema/codepuppy-net-failure"
 import { extensionError, mcpFailureReason, catalogDescription, iconFor, iconForRow, MoreMenu, PackageLogo, typeLabel, Svg, HubIc, KitIc, lineIconFor, RowStatus, type MoreMenuItem } from "./ext-presentation"
 import { EXTERNAL_IMPORT_COPY, packageCopy } from "./package-copy"
-import { extensionStatusWord, rowToneOf } from "./extension-status-word"
+import { ACTION_LABEL, extensionStatusWord, rowToneOf } from "./extension-status-word"
 import { Icon } from "../design-system"
 import { PackageApiKeyDialog, PackageOAuthDialog, packageKeyUrl } from "./package-account-dialog"
 import { ExternalImportSheet } from "./external-import-sheet"
@@ -2177,7 +2177,15 @@ export function ExtensionHub(props: {
         return next
       })
     const actionBusy = () => heldAction() !== undefined
-    const shownAction = () => heldAction() ?? managedWord()?.problem?.action
+    // 没有详情可看的行(自己加的连接器)上,「查看」点了什么也不会发生:改给投影自己的「重试 / 重连」(Codex 审查 #2000-3)。
+    const rowAction = (): HeldRowAction["action"] | undefined => {
+      const action = managedWord()?.problem?.action
+      if (action?.kind !== "view" || row.entry || row.type === "agent") return action
+      const offered = managed()?.display.actions ?? []
+      const kind = offered.includes("retry") ? "retry" : offered.includes("reconnect") ? "reconnect" : undefined
+      return kind ? { label: ACTION_LABEL[kind], kind } : undefined
+    }
+    const shownAction = () => heldAction() ?? rowAction()
     const managedSettling = () => { const item = managed(); return !!item && (item.operation.kind !== "idle" || item.display.state === "connecting") }
     createEffect(() => { if (heldAction() && !inFlight() && !managedSettling()) setHeldAction(undefined) })
     const runManagedAction = async (kind: "authorize" | "configure" | "reconnect" | "retry" | "view") => {

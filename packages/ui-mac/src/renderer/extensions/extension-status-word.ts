@@ -35,7 +35,7 @@ export type ExtensionStatusWord = {
   quiet: boolean
 }
 
-const ACTION_LABEL: Record<ExtensionProblemAction, string> = {
+export const ACTION_LABEL: Record<ExtensionProblemAction, string> = {
   authorize: "登录",
   configure: "填写密钥",
   reconnect: "重连",

@@ -2574,3 +2574,19 @@ test("#2000 填写密钥 on the current project's copy opens the key dialog for 
   await waitFor(() => expect(credentialSaves).toHaveLength(1))
   expect(credentialSaves[0]).toMatchObject({ packageId: "package:github-official", scopeKey: hash })
 })
+
+// Codex 审查 #2000-3:自己加的连接器(目录里没有)启动失败 —— 行上不能是点了没反应的「查看」,而是投影给的「重试」,点了真的重启。
+test("#2000 a connector the user added (not in the catalog) that failed to start offers 重试, which restarts it", async () => {
+  reset()
+  receipts = [receipt("mcp:my-server", "my-server", "mcp")]
+  mcpStates["my-server"] = { status: "failed", error: "[codepuppy:spawn_failed] exited" }
+  const failed = { auth: { kind: "not_required" }, connection: { kind: "not_applicable" }, loaded: "failed" }
+  projections = [{ ...statusOf("mcp:my-server", "error", { actions: ["details", "retry"], components: [mcpComponent("my-server", failed)] }), readiness: failed, displayName: "my-server", surface: "native" }]
+  mount()
+  const row = () => q("[data-installed-row='mcp:my-server']")!
+  const button = () => q<HTMLButtonElement>("[data-managed-action]", row())
+  await waitFor(() => expect(button()?.textContent).toBe("重试"))
+  expect(q("[data-status-word]", row())?.textContent).toBe("未能启用")
+  click(button())
+  await waitFor(() => expect(reconnects).toEqual([{ packageId: "mcp:my-server", scopeKey: "" }]))
+})

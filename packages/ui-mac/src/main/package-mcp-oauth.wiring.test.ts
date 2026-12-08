@@ -36,7 +36,14 @@ test("V2 content with an optional login installs on without authorizing, and its
 })
 
 // ── #1994 D-1 / D-2:重置授权配置与 main 侧的尝试跟踪 ─────────────────────────────────────────────
-function fakeEngine(connections: { type: string; id: string; method?: string }[], attempts: Record<string, { status: string; message?: string }> = {}, open = ["/work/open"]) {
+const LISTED = [{ name: "github", integrationID: "int_github", status: { status: "needs_auth" } }, { name: "other", integrationID: "int_other", status: { status: "connected" } }]
+
+function fakeEngine(
+  connections: { type: string; id: string; method?: string }[],
+  attempts: Record<string, { status: string; message?: string }> = {},
+  open = ["/work/open"],
+  listings: Record<string, unknown[]> = {},
+) {
   const calls: string[] = []
   const requests: { method: string; path: string; directory: string | null }[] = []
   const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -47,8 +54,7 @@ function fakeEngine(connections: { type: string; id: string; method?: string }[]
     requests.push({ method: request.method, path, directory: url.searchParams.get("location[directory]") })
     if (request.method === "GET" && path === "/api/debug/location") return Response.json(open.map((directory) => ({ directory })))
     const json = (body: unknown) => Response.json({ location: { directory: "x" }, data: body })
-    if (request.method === "GET" && path === "/api/mcp")
-      return json([{ name: "github", integrationID: "int_github", status: { status: "needs_auth" } }, { name: "other", integrationID: "int_other", status: { status: "connected" } }])
+    if (request.method === "GET" && path === "/api/mcp") return json(listings[url.searchParams.get("location[directory]") ?? ""] ?? LISTED)
     if (request.method === "GET" && path === "/api/integration/int_github")
       return json({ id: "int_github", name: "github", methods: [], connections: connections.map((c) => ({ label: c.id, ...c })) })
     const attempt = /^\/api\/integration\/int_github\/connect\/oauth\/([^/]+)$/.exec(path)
@@ -76,6 +82,22 @@ test("#2000 the connector account status, attempt, reset and cancel ask only fol
   const closed = fakeEngine([], {}, [])
   expect(await closed.engine.read("github")).toMatchObject({ ok: false })
   expect(closed.requests.map((request) => request.path)).toEqual(["/api/debug/location"])
+})
+
+// #2000 Codex review 1: red on 76b60d9a4c — a folder where the package does not apply lists the same name as a neutralised
+// placeholder (codepuppy-config-injection: disabled, oauth off, so no integration). It was the first open folder, so the
+// signed-in project connector read as not signed in and reset found no integration.
+test("#2000 the connector's status and reset come from the open folder that owns its integration, not a placeholder", async () => {
+  const placeholder = [{ name: "github", status: { status: "disabled" } }]
+  const { requests, engine } = fakeEngine([{ type: "credential", id: "cred_oauth", method: "oauth" }], {}, ["/work/other", "/work/project"], { "/work/other": placeholder })
+  expect(await engine.read("github")).toMatchObject({ ok: true, status: "needs_auth", authenticated: true, integrationID: "int_github" })
+  expect(await engine.resetClient!("github")).toEqual({ ok: true })
+  expect(requests.filter((request) => request.path === "/api/integration/int_github").map((request) => request.directory)).toEqual(["/work/project", "/work/project"])
+  expect(requests.some((request) => request.method === "DELETE" && request.path === "/api/credential/cred_oauth")).toBe(true)
+
+  // Only placeholders open: it still answers with what the engine lists (off), signed out.
+  const off = fakeEngine([], {}, ["/work/other"], { "/work/other": placeholder })
+  expect(await off.engine.read("github")).toEqual({ ok: true, status: "disabled", authenticated: false })
 })
 
 test("#1994 reset cancels the attempt first, then removes only this connector's OAuth credential rows", async () => {

@@ -61,19 +61,22 @@ export async function probePackageMcpOauthPrerequisiteV1(
 
 /**
  * #2000: every question goes to a folder the engine already has open. A request without a folder makes the engine open its
- * internal scratch folder — a whole Location with its connectors — just to answer it. Package connectors are listed in
- * each folder they apply to, so the first open folder that lists the server answers for it; with none open there is
- * nothing to ask.
+ * internal scratch folder — a whole Location with its connectors — just to answer it; with none open there is nothing to
+ * ask. A folder where the package does not apply still lists the name as a neutralised placeholder (no integration), so
+ * the folder whose listing carries the integration answers; the placeholder only answers when no open folder owns it.
  */
 async function openFolders(client: EngineClient) {
   return (await client.debug.location.list()).map((location) => ({ directory: location.directory }))
 }
 
 async function serverAt(client: EngineClient, name: string) {
+  const listed = []
   for (const location of await openFolders(client)) {
     const server = (await client.mcp.list({ location })).data.find((entry) => entry.name === name)
-    if (server) return { location, server }
+    if (server?.integrationID) return { location, server }
+    if (server) listed.push({ location, server })
   }
+  return listed[0]
 }
 
 /** A sign-in attempt lives in the folder that started it; only that folder can answer for it. */

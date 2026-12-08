@@ -64,8 +64,8 @@ export function SessionComposerDock(props: {
   const navigate = useNavigate()
   const identity = () => props.live.current()?.identity
   const running = () => props.live.current()?.activity === "running"
-  // per-identity 草稿暂存(I8):composer 卸载(child-session 门翻转、切会话、整个工作区重挂)时按身份捕获草稿,
-  // 回到同一身份时注入。暂存在窗口级 store 里,不随本组件重挂丢失(#1957)。
+  // per-identity 草稿暂存(I8):切会话时草稿换出(#2000 F6,输入框不重挂)、composer 卸载(child-session 门翻转、
+  // 整个工作区重挂)时按身份捕获,回到同一身份时取回。暂存在窗口级 store 里,不随本组件重挂丢失(#1957)。
   const draftStash = sessionDraftStash
   /** 当前身份所在目录的同步 store(审批、提问、MCP 输入、待办、消息都在这里,按会话 id 取)。 */
   const state = () => {
@@ -262,7 +262,7 @@ export function SessionComposerDock(props: {
   })
 
   /**
-   * 退回编辑(#1994):结果只回到发起它的那个会话。撤回在途时用户换到别的会话 —— 原会话的输入框已卸载、草稿进了窗口级暂存
+   * 退回编辑(#1994):结果只回到发起它的那个会话。撤回在途时用户换到别的会话 —— 原会话的草稿已换出、进了窗口级暂存
    * (`sessionDraftStash`,键 = 会话身份三元组),原文就接在那份暂存草稿后面,回到原会话时随草稿出现;不写进眼前这个会话的输入框,
    * 也不抢它的焦点。
    */
@@ -413,7 +413,7 @@ export function SessionComposerDock(props: {
       </div>
       {/* 子会话与可发送 composer 互斥(对齐上游子会话语义):子会话(有 parentID)只呈现
           子会话条(运行指示 + 返回父会话入口)为主体,**不挂** composer——子会话零可发送路径,
-          新输入只能回到父会话。非子会话才经 SessionComposerMount 挂 composer(按身份 keyed)。 */}
+          新输入只能回到父会话。非子会话才经 SessionComposerMount 挂 composer(同一服务器挂一次,草稿按会话换入换出)。 */}
       <Show
         when={childSession()}
         keyed

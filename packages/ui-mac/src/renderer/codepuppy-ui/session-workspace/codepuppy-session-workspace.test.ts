@@ -182,26 +182,15 @@ describe("REQ-125 C1b I1 and Recovery static ratchets", () => {
     expect(composerMount.match(/<CodePuppyComposer\b/g)).toHaveLength(1)
   })
 
-  test("composer instance is keyed by identity; the per-identity stash captures/restores on remount (I8-bound)", () => {
-    // The gate unmounts the composer when a session turns out to be a child (info late). A
-    // per-identity draft stash captures the draft on that unmount and re-injects it on remount,
-    // so unmount is not unrecoverable loss. The stash is window-level (#1957): the dock itself
-    // remounts on a project switch, so a stash created inside it would drop every draft.
+  test("the per-identity draft stash is window-level and is the one the dock's composer mount uses (I8-bound)", () => {
+    // Drafts move in and out of the stash per session identity: on a session switch (#2000 F6, the composer stays
+    // mounted) and when the gate unmounts the composer for a child session. The stash is window-level (#1957): the dock
+    // itself remounts on a project switch, so a stash created inside it would drop every draft. Which draft lands under
+    // which key, with no remount on a same-server switch, is asserted on the real components in
+    // test-component/codepuppy-composer-model.cases.ts (SessionComposerMount ①–⑦) and session-mounted-slots.cases.ts.
     expect(dock).toContain('import { sessionDraftStash } from "../../stores/session-drafts"')
     expect(dock).not.toContain("createComposerDraftStash")
     expect(dock).toMatch(/<SessionComposerMount\b[\s\S]*?drafts=\{draftStash\}/)
-    // Root fix (round 4): the composer instance is KEYED by identity — a same-workspace session
-    // switch tears down the old instance (its cleanup captures under its own keyed key) and
-    // mounts a fresh one for the new identity. Key and instance lifecycle are one, so there is no
-    // "frozen key vs reactive directory" split: continued edits after a switch land in the new key.
-    expect(composerMount).toContain("const key = identityKey(props.identity())")
-    expect(composerMount).toContain("when={mount()}")
-    expect(composerMount).toContain("keyed")
-    // restore/capture use the memoized mounted identity key, never a cleanup-time re-read of identity().
-    expect(composerMount).toContain("const draft = props.drafts.restore(key)")
-    expect(composerMount).toContain("initialText={mounted.initialText}")
-    expect(composerMount).toMatch(/onDraftSnapshot=\{[^}]*props\.drafts\.capture\(mounted\.key,\s*draft\)/)
-    expect(composerMount).not.toMatch(/capture\(identityKey\(/)
     // Identity undefined ⇒ no composer, just a light placeholder (mounts once identity resolves;
     // avoids the empty-key drop).
     expect(composerMount).toContain("a-swk-composer-pending")
@@ -221,8 +210,6 @@ describe("REQ-125 C1b I1 and Recovery static ratchets", () => {
     expect(tsx).toContain("discardStaleEditRequest(editRequest(), current()?.identity")
     expect(tsx).toContain('pushToast({ kind: "error", title: t("codepuppy.timeline.editResendFailed") })')
     expect(dock).toContain("editRequest={props.editRequest}")
-    expect(composerMount).toContain("edit?.identityKey === key")
-    expect(composerMount).toContain("revision: edit.revision")
   })
 
   test("the window chrome owns the single top bar and its drag region; the workspace only fills its title slot (#574)", () => {

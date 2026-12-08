@@ -73,7 +73,7 @@ export type TokenResponse = {
   expires_in?: number
   email?: string
   plan?: string
-  /** alpha-code#2000:打码手机号(`138****1234`),手机号登录没有邮箱时当账户名。只用于显示:缺席或形状不对一律当没有。 */
+  /** #2000:打码手机号(`138****1234`),手机号登录没有邮箱时当账户名。只用于显示:缺席或形状不对一律当没有。 */
   phone_masked?: string
   /** ① optional endpoint discovery — alpha-web may tell the app where the gateway/account live, so a
    *  moved backend updates clients without a release (see codepuppy-endpoints.ts). Producer side optional. */
@@ -327,7 +327,7 @@ function publish() {
     mode: state.mode,
     email: state.account?.email,
     plan: state.account?.plan,
-    // alpha-code#2000:已登录的会话在续期时才第一次拿到打码手机号 —— 这一次必须送达,账户名才换得过来。
+    // #2000:已登录的会话在续期时才第一次拿到打码手机号 —— 这一次必须送达,账户名才换得过来。
     phone: state.account?.phone,
     platformStatus: state.platformStatus,
     // #1543:「正在续」与「续不上」对渲染层是两句不同的话 —— 只翻这一位也必须送达。
@@ -720,7 +720,7 @@ export function decodeTokenResponse(value: unknown): TokenResponse {
   const expiresIn = usableExpiresIn(response.expires_in)
   if (response.email !== undefined && typeof response.email !== "string") throw invalidTokenResponse()
   if (response.plan !== undefined && typeof response.plan !== "string") throw invalidTokenResponse()
-  // alpha-code#2000:只用于显示的名字,不拿它挡登录 —— 非空字符串才收,其余当缺席。
+  // #2000:只用于显示的名字,不拿它挡登录 —— 非空字符串才收,其余当缺席。
   const phoneMasked = typeof response.phone_masked === "string" && response.phone_masked ? response.phone_masked : undefined
   const endpoints = response.endpoints !== undefined ? decodeEndpointDiscovery(response.endpoints) : undefined
   return {
@@ -976,7 +976,7 @@ async function doRefresh(): Promise<Exclude<RenewalOutcome, "still-valid">> {
     sessionId: tokens.session_id ?? stored.sessionId,
     expiresAt: refreshedExpiresAt,
     lifetimeMs: refreshedExpiresAt - refreshedNow,
-    // alpha-code#2000:登录早于这个字段的会话在续期时补上账户名;信封缺它就保留已知的。
+    // #2000:登录早于这个字段的会话在续期时补上账户名;信封缺它就保留已知的。
     ...(tokens.phone_masked ? { account: { ...stored.account, phone: tokens.phone_masked } } : {}),
     // alpha-web#283 AC4:用当前客户端 id 刷新成功 = 一次性迁移完成,此后按到期时间正常续期。
     clientId: CLIENT_ID,

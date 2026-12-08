@@ -60,7 +60,7 @@ export const fetchTransactions = (limit?: number): Promise<AccountResult<{ trans
     }),
   )
 
-// #2000:花费来源。平台账本的计费动作(alpha-platform contracts/v1/billing-actions.ts)归成用户认得的几类;
+// #2000:花费来源。平台账本的计费动作(平台 contracts/v1/billing-actions.ts)归成用户认得的几类;
 // 新动作没归类前记「其它」,不丢钱。
 const SOURCE_OF_ACTION: Readonly<Record<string, SpendSource>> = {
   "model.invoke.chat": "chat",

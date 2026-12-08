@@ -3057,6 +3057,74 @@ describe("REQ-125 C558 SessionComposerMount 按身份 keyed:切会话草稿正�
     expect(original.value).toBe("正在输入的草稿")
     mounted.dispose()
   })
+
+  /** 模型链走到底(目录就绪探针 / 清单 / 会话当前模型都答,会话模型是平台模型):发送门要等账户状态,开了就说明这一轮账户已判完。 */
+  function readyWorld() {
+    const prompts: Array<Record<string, unknown>> = []
+    const client = {
+      command: { list: async () => ({ data: [] }) },
+      session: { promptAsync: async (args: Record<string, unknown>) => (prompts.push(args), {}) },
+      v2: {
+        provider: { get: async () => ({ data: { data: { id: CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID } } }) },
+        model: { list: async () => ({ data: { data: platformModels } }) },
+        session: {
+          get: async ({ sessionID }: { sessionID: string }) => ({
+            data: { data: { id: sessionID, model: { providerID: catalog.platformProvider.id, id: catalog.platformModels[0]!.id }, agent: undefined } },
+          }),
+          switchModel: async () => ({}),
+        },
+      },
+    }
+    return { prompts, projects: { ...projects, sdk: () => engineClientOf(client) as never } satisfies CodePuppyProjectsApi }
+  }
+  async function typeUntilSendable(host: HTMLElement, value: string) {
+    type(ta(host)!, value)
+    await waitFor(() => expect(host.querySelector<HTMLButtonElement>(".a-comp-send")!.disabled).toBe(false))
+  }
+
+  // #2000 F6:切会话时输入框用账户的共享现值,不再为自己去问 main —— 哪怕上次取到已过去半分钟。
+  // 红在 c5f1408d28:每切一次会话输入框就重挂、模型链从头走,共享现值超过 30 秒就再取一次。
+  test("⑥ #2000 切会话不取账户摘要:A→B→A 只有第一次挂上时取过", async () => {
+    let summaryReads = 0
+    installApi({ account: async () => (summaryReads++, summary) })
+    const world = readyWorld()
+    const [identity, setIdentity] = createSignal(identityFor("A"))
+    const mounted = mount(() => createComponent(SessionComposerMount, { identity, projects: world.projects, dock: dockApi, drafts: createComposerDraftStash() }))
+    await typeUntilSendable(mounted.host, "A")
+    expect(summaryReads).toBe(1)
+    try {
+      setSystemTime(new Date(Date.now() + 31_000))
+      setIdentity(identityFor("B"))
+      await typeUntilSendable(mounted.host, "B")
+      setIdentity(identityFor("A"))
+      await typeUntilSendable(mounted.host, "A again")
+    } finally {
+      setSystemTime()
+    }
+    expect(summaryReads).toBe(1)
+    mounted.dispose()
+  })
+
+  // #2000 F6:A 的发送还在途时换到 B —— 这条话仍发给 A,落定时也不动 B 的输入框。
+  // 红在 c5f1408d28:发送过了审核才读会话,读到的已是 B,A 的话发进了 B。
+  test("⑦ #2000 A 的发送在途时换到 B:话发给 A,B 的草稿原样", async () => {
+    const moderation = deferred<boolean>()
+    installApi({ moderation: () => moderation.promise })
+    const world = readyWorld()
+    const [identity, setIdentity] = createSignal(identityFor("A"))
+    const mounted = mount(() => createComponent(SessionComposerMount, { identity, projects: world.projects, dock: dockApi, drafts: createComposerDraftStash() }))
+    await typeUntilSendable(mounted.host, "发给 A 的话")
+    mounted.host.querySelector<HTMLButtonElement>(".a-comp-send")!.click()
+    await flush()
+    setIdentity(identityFor("B"))
+    await typeUntilSendable(mounted.host, "B 的草稿")
+    moderation.resolve(false)
+    await waitFor(() => expect(world.prompts).toHaveLength(1))
+    expect(world.prompts[0]).toMatchObject({ sessionID: "A" })
+    await flush()
+    expect(ta(mounted.host)!.value).toBe("B 的草稿")
+    mounted.dispose()
+  })
 })
 
 /* ── #570 档位的作用域是「一个会话」,不是「这个 app」────────────────────────────────────

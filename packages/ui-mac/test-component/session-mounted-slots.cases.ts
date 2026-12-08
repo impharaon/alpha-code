@@ -103,8 +103,11 @@ const main = {
   leaves: [] as Array<{ sessionId: string; action: string; reason: string }>,
   /** 每次 leave 交回去的回执;用例自己决定什么时候放行。 */
   releaseLeave: () => {},
+  /** 输入框挂上的次数(生产的 `renderer.composer.mount` 时序标记)。 */
+  composerMounts: 0,
 }
 function resetMain() {
+  main.composerMounts = 0
   main.exports = []
   main.breakdownReads = []
   main.detailReads = []
@@ -161,6 +164,7 @@ installPreloadStub({ catalog, account: summary, providerKeys: keys, auth: logged
     return new Promise<void>((resolve) => (main.releaseLeave = resolve))
   },
   onMenuCommand: () => () => {},
+  startupTimeline: { mark: (name: string) => void (name === "renderer.composer.mount" && main.composerMounts++) },
   // 时间线上方的运行时隔离条读本机插件视图;这段对话里没有隔离的插件。
   ext: {
     hostCode: { view: async () => ({ ok: true, value: [] }) },
@@ -550,6 +554,34 @@ describe("切换会话各自保留未发送的草稿", () => {
 
     await switchTo(shell, SESSION)
     await waitFor(() => expect(input(shell.host)?.value).toBe("A 的草稿\n之后再跑一遍测试"))
+  })
+
+  // #2000 F6:同一项目里换会话,输入框不重挂 —— 各会话的草稿在同一个输入框里换入换出。
+  // 两段会话是本条自己的(窗口级暂存里没有别的用例留下的草稿)。红在 c5f1408d28:输入框按会话身份重挂,每换一次挂一次。
+  test("同一项目里 A→B→A→B:输入框只挂一次,A 的文字与附件换回来,B 不出现 A 的", async () => {
+    const A = "ses_f6_a"
+    const B = "ses_f6_b"
+    const shell = await mountShell({ ...defaultScene(), inbox: [], forms: [], roots: [SESSION, A, B] })
+    await waitFor(() => expect(input(shell.host) !== null).toBe(true))
+    await switchTo(shell, A)
+    await waitFor(() => expect(input(shell.host)?.value).toBe(""))
+    typeDraft(input(shell.host)!, "A 的草稿")
+    pasteImage(input(shell.host)!)
+    await waitFor(() => expect(thumbs(shell.host)).toBe(1))
+
+    await switchTo(shell, B)
+    await waitFor(() => expect(input(shell.host)?.value).toBe(""))
+    expect(thumbs(shell.host)).toBe(0)
+    typeDraft(input(shell.host)!, "B 的草稿")
+
+    await switchTo(shell, A)
+    await waitFor(() => expect(input(shell.host)?.value).toBe("A 的草稿"))
+    await waitFor(() => expect(thumbs(shell.host)).toBe(1))
+    await switchTo(shell, B)
+    await waitFor(() => expect(input(shell.host)?.value).toBe("B 的草稿"))
+    expect(thumbs(shell.host)).toBe(0)
+    expect(main.composerMounts).toBe(1)
+    expect(shell.engine.calls.filter((call) => /\/prompt$/.test(call.path))).toEqual([])
   })
 
   test("超过两万字的未发送草稿,切到别的会话再回来一字不少(输入框本身不限长)", async () => {

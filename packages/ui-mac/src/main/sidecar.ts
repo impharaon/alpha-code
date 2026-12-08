@@ -18,7 +18,7 @@ import { injectCodePuppyConfig, type CodePuppyConfigInjectionResult } from "./co
 import { sidecarNativeSources } from "./sidecar-native-sources"
 // #613 R1:ready 消息构造抽成 bun 可真执行的单元 —— 文本锚锁不住「值真的上车」,运行时闸门
 // 在 sidecar-ready-message.test.ts;本文件不得字面量构造 ready 消息(接线锚断言其不存在)。
-import { buildReadyMessage, type SidecarReadyMessage } from "./sidecar-ready-message"
+import { buildReadyMessage, startupPhaseClock, type SidecarReadyMessage } from "./sidecar-ready-message"
 // #858:停止命令的形状与执行住在 sidecar-stop.ts —— 本文件顶层的
 // registerHooks / getParentPort() 让它无法被测试 import(与 #607 同因),真判据必须在可 import
 // 的模块里跑(见 sidecar-stop.test.ts)。
@@ -183,6 +183,7 @@ parentPort.on("message", (event) => {
 let proxyEnvironment: EgressProxyEnvV1 = { NO_PROXY: SIDECAR_EGRESS_NO_PROXY, no_proxy: SIDECAR_EGRESS_NO_PROXY }
 async function start(command: StartCommand) {
   proxyEnvironment = { ...proxyEnvironment, ...command.fence?.originalProxyEnvironment }
+  const clock = startupPhaseClock() // #2000: engine startup phases, carried by the ready message
   try {
     // `#1698`(§4.2 第 2 步):解析并发布启动文档 —— 之后本进程里的注入、ext 与引擎只从它读 main 的决定。
     // #1891:纯内存解析(不写文件、不 import 引擎),先于围栏,围栏的 Node 子进程才能用文档里的随包 Node。
@@ -203,6 +204,7 @@ async function start(command: StartCommand) {
       console.warn(
         `process fence: not available on ${process.platform} — no OS file or network sandbox on this platform`,
       )
+    clock.end("fence")
     // DESIGN-stored-credentials-fence §4.2 T1:在注入与 import 引擎之前发布主进程交来的整表,再装上「装载前拉取」的来源(P)。
     publishCodePuppyCredentials(command.credentials)
     publishPluginMcpProxies(command.pluginMcpProxies ?? {})
@@ -254,7 +256,9 @@ async function start(command: StartCommand) {
     useSystemCertificates()
     // 裁决书 R15 ④ / L1a armC 对 armCraw:必须在 import 引擎之前,否则 2.x 的模型请求绕开 HTTPS_PROXY 直连,在围栏下 DNS 失败。
     useEnvProxy()
+    clock.end("setup")
     const engineModule = await import("virtual:opencode-server")
+    clock.end("engineImport")
     // `#1698`(§4.2 第 4 步):引擎 bundle 认不得这份文档(迁移前的 dist-engine,或另一提交构建)⇒ 不起。
     assertEngineReadsBootstrap(engineModule)
     const { startEngine, ENGINE_VERSION, projectConfigView } = engineModule
@@ -305,18 +309,21 @@ async function start(command: StartCommand) {
       },
     )
     engine = started
+    clock.end("engineStart")
     const fetch = inProcess!
 
     // #857:在 renderer 第一次要模型之前,经进程内 fetch 把初始 Location 与模型目录拉起来;不论结局都随 ready 上报(#881)。
     const prewarmResult = await prewarmInitialLocation({ request: fetch }, bootstrap.paths.initialDirectory, {
       password: command.password,
     })
+    clock.end("prewarm")
     await extPreload
     if (prewarmResult.outcome === "ready") console.log("initial governed catalog location prewarmed")
     else console.warn("initial governed catalog location prewarm did not become ready", prewarmResult)
     // I4(裁决书 R22):ext 在初始目录上没装上 = 那里没有 Code Puppy 的执行闸 ⇒ 不报 ready,走下面同一条 fail-closed 路。
     await assertExtPluginActive(fetch, bootstrap.paths.initialDirectory, bootstrap.paths.extPlugin)
-    parentPort.postMessage(buildReadyMessage(injection, prewarmResult))
+    clock.end("extCheck")
+    parentPort.postMessage(buildReadyMessage(injection, prewarmResult, clock.phases()))
   } catch (error) {
     installCodePuppyInlineConfigSource(undefined)
     parentPort.postMessage({ type: "error", error: serializeError(error) })

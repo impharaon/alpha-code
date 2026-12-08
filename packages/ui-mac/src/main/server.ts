@@ -127,6 +127,7 @@ import { attributeConnectorEgress, isConnectorAttributionHeader } from "./connec
 import { openDocumentGeneration } from "./document-generation"
 import { documentBootstrap } from "./document-resources"
 import type { SidecarControlPort, StartCommand } from "./sidecar-protocol"
+import { phaseTimelineFields, type SidecarReadyMessage } from "./sidecar-ready-message"
 import { documentRuntimeLocations } from "./document-runtime"
 import { readPinnedFiles } from "./pinned-files"
 
@@ -142,6 +143,7 @@ type SidecarMessage =
       prewarmOutcome?: string
       prewarmMs?: number
       prewarmStatus?: number
+      phases?: SidecarReadyMessage["phases"]
     }
   | { type: "stopped" }
   | { type: "error"; error: { message: string; stack?: string } }
@@ -193,7 +195,7 @@ export type SidecarListener = {
   generationWrites: (directory: string) => boolean
 }
 
-const SIDECAR_SERVICE_NAME = "opencode server"
+export const SIDECAR_SERVICE_NAME = "opencode server"
 const SIDECAR_START_STALL_TIMEOUT = HOST_CODE_TIMING.startupStall
 
 export type SpawnLocalServerOptions = {
@@ -1384,6 +1386,7 @@ export async function spawnLocalServer(
           ...(message.prewarmOutcome === undefined ? {} : { prewarmOutcome: message.prewarmOutcome }),
           ...(message.prewarmMs === undefined ? {} : { prewarmMs: message.prewarmMs }),
           ...(message.prewarmStatus === undefined ? {} : { prewarmStatus: message.prewarmStatus }),
+          ...phaseTimelineFields(message.phases), // #2000: engine startup phases
         })
         done = true
         cleanup()

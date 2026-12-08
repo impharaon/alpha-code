@@ -145,7 +145,8 @@ import { mainCloudHttp, archiveFetch, archiveSend, catalogChannelFetch } from ".
 import { setMainOutboundFetch, electronMainOutboundFetch } from "./main-outbound"
 import { upstreamProxyDecision } from "./network-egress-upstream"
 import { SIDECAR_EGRESS_NO_PROXY } from "./sidecar-env"
-import { refreshConfiguredEgressDestinations, refreshSidecarProxyEnvironment } from "./server"
+import { SIDECAR_SERVICE_NAME, refreshConfiguredEgressDestinations, refreshSidecarProxyEnvironment } from "./server"
+import { startMemorySampler } from "./memory-sampler"
 import { setCatalogChannelDefaultFetch } from "./catalog-channels"
 import { initModerationKeywords, notifyModerationAuthChanged } from "./moderation-keywords"
 import { registerModerationIpcHandlers } from "./moderation-ipc"
@@ -776,6 +777,8 @@ const main = Effect.gen(function* () {
 
   yield* Effect.promise(() => app.whenReady())
   markStartupTimeline("main.app.ready")
+  // #2000: a memory sample a minute (main.memory.sample in the startup timeline).
+  app.once("will-quit", startMemorySampler({ metrics: () => app.getAppMetrics(), engineServiceName: SIDECAR_SERVICE_NAME, mark: markStartupTimeline }))
 
   const artifactQuotaEnvironment = yield* Effect.promise(() =>
     initializeArtifactQuotaEnvironment(app.getPath("userData")),

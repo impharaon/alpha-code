@@ -36,6 +36,7 @@ import { createDeepLinkConsumer, createDeepLinkPublisher, deepLinkEvent, makeEve
 import { CODEPUPPY_THEME, CODEPUPPY_THEME_ID } from "./theme-codepuppy"
 import { Splash } from "./logo-codepuppy"
 import { markStartupTimeline } from "./startup-timeline"
+import { sessionSwitchStarted } from "./session-switch-timing"
 import { Button, EmptyState } from "./design-system"
 import "./styles.css"
 import "./sidebar/sidebar.css"
@@ -318,6 +319,7 @@ function Window(props: { route: Accessor<Route>; engine: EngineServer }) {
   }
   /** R2:左栏(与活动胶囊、系统通知)打开一段对话。键取列出或发出这段对话的那个数据源:左栏 = 用户在浏览的服务器,通知 = 发出它的服务器。 */
   const openSession = async (session: CodePuppySession, key: string = server.primaryKey) => {
+    sessionSwitchStarted(session.id) // #2000: click → first paint
     await recordWorkspaceOpen(key, session.directory)
     tabs.addSessionTab({ server: key, sessionId: session.id, directory: session.directory })
     navigate(hrefFor.session(key, session.id))
@@ -330,6 +332,7 @@ function Window(props: { route: Accessor<Route>; engine: EngineServer }) {
   onCleanup(() => (openFromNotification = undefined))
   /** R4:⌘K 搜索结果打开一段对话;打开后把焦点交给这段会话的输入框(请求绑定目标会话,旧会话的输入框拿不走,#1959)。 */
   const openSearchResult = async (session: CodePuppySession) => {
+    sessionSwitchStarted(session.id) // #2000: click → first paint
     const key = server.primaryKey
     await recordWorkspaceOpen(key, session.directory)
     tabs.addSessionTab({ server: key, sessionId: session.id, directory: session.directory })

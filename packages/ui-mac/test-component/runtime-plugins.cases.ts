@@ -379,7 +379,7 @@ test("the conversation lists each connector that needs attention once, with the 
   const node = mount(() => solid.createComponent(ExtensionProblemNotices, { directory: "/work/app" }))
   await flush()
   const notices = [...node.querySelectorAll("[data-extension-problem]")]
-  expect(notices.map((notice) => notice.textContent)).toEqual(["Supabase 需要授权去授权", "Files 工具未连接重连"])
+  expect(notices.map((notice) => notice.textContent)).toEqual(["Supabase 需要登录登录", "Files 工具未连接重连"])
   expect(node.textContent).not.toContain("Git")
   expect(node.querySelector('[data-extension-problem="needs_auth"] .ui-notice.warning')).not.toBeNull()
   const reconnect = node.querySelector<HTMLButtonElement>('[data-problem-action="reconnect"]')!

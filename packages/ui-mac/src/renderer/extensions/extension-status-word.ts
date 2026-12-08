@@ -36,7 +36,7 @@ export type ExtensionStatusWord = {
 }
 
 const ACTION_LABEL: Record<ExtensionProblemAction, string> = {
-  authorize: "去授权",
+  authorize: "登录",
   configure: "填写密钥",
   reconnect: "重连",
   retry: "重试",
@@ -77,7 +77,7 @@ export function extensionStatusWord(item: ExtensionStatusProjectionV1): Extensio
     case "needs_config":
       return word("needs_config", "warning", "待配置", { problem: { title: (name) => `${name} 缺少密钥`, attention: true, action: "configure" } })
     case "needs_auth":
-      return word("needs_auth", "warning", "待授权", { problem: { title: (name) => `${name} 需要授权`, attention: true, action: "authorize" } })
+      return word("needs_auth", "warning", "需要登录", { problem: { title: (name) => `${name} 需要登录`, attention: true, action: "authorize" } })
     case "authorized_disconnected":
       return word("authorized_disconnected", "warning", "工具未连接", { problem: { title: (name) => `${name} 工具未连接`, attention: false, action: "reconnect" } })
     case "connecting":
@@ -87,7 +87,7 @@ export function extensionStatusWord(item: ExtensionStatusProjectionV1): Extensio
       return word("startup_isolated", "error", "启动异常", { problem: { title: (name) => `${name} 启动异常，已暂停`, attention: false, action: "retry" } })
     case "error":
       return item.components.some((component) => component.auth.kind === "client_config_error")
-        ? word("auth_failed", "error", "授权失败", { problem: { title: (name) => `${name} 授权失败`, attention: true, action: "authorize" } })
+        ? word("auth_failed", "error", "登录失败", { problem: { title: (name) => `${name} 登录失败`, attention: true, action: "authorize" } })
         : word("failed", "error", "未能启用", { problem: { title: (name) => `${name} 未能启用`, attention: false, action: "view" } })
     case "inapplicable":
       // 这个连接器只是在这个文件夹里用不上:说明原因,不算问题,没有重连。

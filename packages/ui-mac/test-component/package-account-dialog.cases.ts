@@ -247,7 +247,7 @@ test("#1994 OAuth dialog: waiting reports the attempt identity and can reopen th
  disposers.push(web.render(() => solid.createComponent(PackageOAuthDialog, { open: true, packageId: "package:supabase", scopeKey: "", label: "Supabase", serviceName: "supabase", authorize: authorize as never, onClose: () => { closed++ }, onAuthorized: () => { authorized++ } }), host))
  await flush()
  press("[data-stage-authorize]"); await flush()
- expect(document.querySelector("[data-stage-waiting]")?.textContent).toBe("等待浏览器完成授权")
+ expect(document.querySelector("[data-stage-waiting]")?.textContent).toBe("等待浏览器完成登录")
  expect(attempts).toEqual([{ packageId: "package:supabase", scopeKey: "", integrationID: "mcp_supabase", attemptID: "att_1" }])
  press("[data-stage-reopen]"); await flush()
  expect(links).toEqual(["https://supabase.com/oauth/authorize"])
@@ -284,7 +284,7 @@ test("#1994 OAuth dialog: a client refused before any attempt exists shows the e
 
 // #2000(样张 #hub-stage-oauth 只有说明 / 等待 / 失败三态):等待中只有「取消」与「重新打开浏览器」,没有「重置授权配置并重试」;
 // 服务方不认客户端时由引擎在打开浏览器前重新注册,仍不认就以失败结束等待(core mcp-oauth.test.ts)。
-test("#2000 OAuth dialog: waiting offers only cancel and reopen-browser, never 重置授权配置并重试", async () => {
+test("#2000 OAuth dialog: waiting offers only cancel and reopen-browser, never 重置登录配置并重试", async () => {
  Object.assign(window, { api: { openLink: async () => {}, extensions: {
   trackOAuthAttempt: async () => true,
   cancelPrerequisite: async () => ({ ok: false, code: "not_found" }),
@@ -302,7 +302,7 @@ test("#2000 OAuth dialog: waiting offers only cancel and reopen-browser, never �
  expect([...document.querySelectorAll("[data-stage-cancel], [data-stage-reopen]")].map((button) => button.textContent)).toEqual(["取消", "重新打开浏览器"])
 })
 
-test("#1994 OAuth dialog: 取消 stops the attempt and leaves the package 待授权", async () => {
+test("#1994 OAuth dialog: 取消 stops the attempt and leaves the package 需要登录", async () => {
  const cancels: unknown[] = []
  Object.assign(window, { api: { openLink: async () => {}, extensions: { trackOAuthAttempt: async () => true, cancelPrerequisite: async (input: unknown) => { cancels.push(input); return { ok: false, code: "not_found" } } } } })
  let aborted = false, closed = 0

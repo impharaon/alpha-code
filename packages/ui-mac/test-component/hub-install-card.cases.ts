@@ -292,7 +292,7 @@ test("A4 missing both identities only shows tool result; running search reports 
 
 // #2000:要登录的远程连接器(blender-bridge)—— 写显示名,一个「待授权」,一个「去授权」打开定制中心里那一个授权对话框;
 // 缺密钥同理是「待配置」+「填写密钥」。内部服务名(`blender-bridg-a91fcb0990`)从不出现。
-test("#2000 a connector that needs sign-in shows its display name, 待授权 and one 去授权 that opens the one sign-in dialog", async () => {
+test("#2000 a connector that needs sign-in shows its display name, 需要登录 and one 登录 that opens the one sign-in dialog", async () => {
   const p = pack()
   p.displayName = "blender-bridge"
   p.components = [{ componentId: `${PACKAGE_ID}/mcp:blender-bridg-a91fcb0990`, kind: "mcp", name: "blender-bridg-a91fcb0990", required: true, desiredState: "enabled" }]
@@ -300,10 +300,10 @@ test("#2000 a connector that needs sign-in shows its display name, 待授权 and
   h.change({ projections: [status("needs_auth", { displayName: "Blender Bridge", components: [mcp("blender-bridg-a91fcb0990", { kind: "needs_auth" }, { kind: "not_applicable" })] })] })
   const host = mount(row())
   await flush()
-  expect(word(host)).toBe("待授权")
+  expect(word(host)).toBe("需要登录")
   expect(host.querySelector(".ui-tool-h .arg")?.textContent).toBe("Blender Bridge")
   expect(host.textContent).not.toContain("blender-bridg-a91fcb0990")
-  expect(buttons(host)).toEqual(["去授权", "在定制中心查看"])
+  expect(buttons(host)).toEqual(["登录", "在定制中心查看"])
   host.querySelector<HTMLButtonElement>("[data-install-action]")!.click()
   await flush()
   expect(extHubOpen()).toBe(true)
@@ -319,7 +319,7 @@ test("#2000 a connector that needs sign-in shows its display name, 待授权 and
 })
 
 // 对话里有当前文件夹的登录入口时,「去授权」一次点击就走那一份登录(不再另弹确认、不离开对话);在跑时原地转圈,没完成就说一句。
-test("BC4 去授权 on the card signs in once in place through the current directory's auth intent", async () => {
+test("BC4 登录 on the card signs in once in place through the current directory's auth intent", async () => {
   const h = harness(committed())
   const needs = [status("needs_auth", { displayName: "Docs", components: [mcp("docs", { kind: "needs_auth" }, { kind: "not_applicable" })] })]
   h.change({ projections: needs })
@@ -333,7 +333,7 @@ test("BC4 去授权 on the card signs in once in place through the current direc
   })
   await flush()
   const button = () => host.querySelector<HTMLButtonElement>("[data-install-action]")!
-  expect(button().textContent).toBe("去授权")
+  expect(button().textContent).toBe("登录")
   button().click()
   button().click()
   await flush()
@@ -342,7 +342,7 @@ test("BC4 去授权 on the card signs in once in place through the current direc
   expect(document.querySelector('[role="dialog"]')).toBeNull()
   finish(false)
   await flush()
-  expect(host.querySelector('[role="alert"]')?.textContent).toBe("授权没有完成，请再试一次")
+  expect(host.querySelector('[role="alert"]')?.textContent).toBe("登录没有完成，请再试一次")
   expect(button().getAttribute("aria-busy")).toBeNull()
   button().click()
   await flush()

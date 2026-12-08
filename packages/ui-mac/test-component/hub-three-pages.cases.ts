@@ -1306,9 +1306,9 @@ test("#1994 package management shows the two stage rows from the projection and 
   await waitFor(() => expect(q(`[data-installed-package="${entry.id}"]`)).toBeInstanceOf(HTMLElement))
   openPackageManagement(entry.id, "connectors", undefined, "prompt_oauth")
   await waitFor(() => expect(q("[data-stage-status]")).toBeInstanceOf(HTMLElement))
-  expect(q('[data-stage-row="account"]')?.textContent).toContain("未授权")
-  expect(q('[data-stage-row="account"] [data-stage-action="authorize"]')?.textContent).toBe("去授权")
-  expect(q('[data-stage-row="tools"]')?.textContent).toContain("授权后自动连接")
+  expect(q('[data-stage-row="account"]')?.textContent).toContain("需要登录")
+  expect(q('[data-stage-row="account"] [data-stage-action="authorize"]')?.textContent).toBe("登录")
+  expect(q('[data-stage-row="tools"]')?.textContent).toContain("登录后自动连接")
   expect(q("[data-package-login]")).toBeNull()
   await waitFor(() => expect(q("[data-stage-oauth]")).toBeInstanceOf(HTMLElement))
   expect(q("[data-stage-oauth]")?.getAttribute("data-stage-phase")).toBe("intro")
@@ -2164,7 +2164,7 @@ test("#2000 Git connector in a folder that is not a Git repository: the row says
   expect(row()?.textContent).not.toContain("重连")
 })
 
-test("#2000 a connector that needs sign-in shows its display name, one 待授权 word and one 去授权 action", async () => {
+test("#2000 a connector that needs sign-in shows its display name, one 需要登录 word and one 登录 action", async () => {
   reset()
   receipts = [receipt("mcp:blender-bridg-a91fcb0990", "blender-bridg-a91fcb0990", "mcp")]
   mcpStates["blender-bridg-a91fcb0990"] = { status: "needs_auth" }
@@ -2172,10 +2172,10 @@ test("#2000 a connector that needs sign-in shows its display name, one 待授权
   projections = [{ ...statusOf("mcp:blender-bridg-a91fcb0990", "needs_auth", { actions: ["authorize"], components: [mcpComponent("blender-bridg-a91fcb0990", readiness)] }), readiness, displayName: "Blender Bridge", surface: "native" }]
   mount()
   const row = () => q("[data-installed-row='mcp:blender-bridg-a91fcb0990']")
-  await waitFor(() => expect(q("[data-status-word]", row()!)?.textContent).toBe("待授权"))
+  await waitFor(() => expect(q("[data-status-word]", row()!)?.textContent).toBe("需要登录"))
   expect(q("b", row()!)?.textContent).toBe("Blender Bridge")
   expect(row()?.textContent).not.toContain("blender-bridg-a91fcb0990")
-  expect(qa("[data-managed-action]", row()!).map((node) => node.textContent)).toEqual(["去授权"])
+  expect(qa("[data-managed-action]", row()!).map((node) => node.textContent)).toEqual(["登录"])
   expect(q("[data-mcp-authorize]", row()!)).toBeNull()
   click(q("[data-managed-action='authorize']", row()!))
   await waitFor(() => expect(calls.auth).toEqual(["blender-bridg-a91fcb0990"]))
@@ -2314,7 +2314,7 @@ test("#2000 left rail: four categories, an installed count, brand icons, and eac
   document.body.append(side)
   disposals.push(render(() => createComponent(ExtensionsSidebar, { projectDir: "/work/app", onSearch: () => {} }), side))
   const item = (label: string) => qa('#sidebar-host section[aria-label="已安装"] .cs-item').find((row) => row.querySelector(".lbl")?.textContent === label)
-  await waitFor(() => expect(item("Blender Bridge")?.querySelector("[data-rail-status]")?.textContent).toBe("待授权"))
+  await waitFor(() => expect(item("Blender Bridge")?.querySelector("[data-rail-status]")?.textContent).toBe("需要登录"))
   // 四类货架(样张 #shell-hub):连接器 / 技能 / 助手 / 扩展包,分类上不挂数字;已安装段头带数量。
   expect(qa("#sidebar-host .cs-item .lbl").slice(0, 4).map((node) => node.textContent)).toEqual(["连接器", "技能", "助手", "扩展包"])
   expect(q('#sidebar-host [data-installed-count]')?.textContent).toBe("4")
@@ -2470,7 +2470,7 @@ test("#2000 detail: a failed 重连 says it could not connect, 复制诊断码 c
     await waitFor(() => expect(reconnect()).toBeInstanceOf(HTMLButtonElement))
     click(reconnect())
     await waitFor(() => expect(q("[data-stage-error]")?.textContent).toBe("没有连上，请稍后再试"))
-    expect(document.body.textContent).not.toContain("授权没有完成")
+    expect(document.body.textContent).not.toContain("登录没有完成")
 
     const rejected = { auth: { kind: "client_config_error", code: "unrecognized_client_id", message: "client not registered" }, connection: { kind: "not_applicable" }, loaded: "loaded" }
     projections = [{ ...statusOf(entry.id, "error", { actions: ["reset_auth", "retry", "copy_diagnostic"], components: [mcpComponent("github", rejected)] }), readiness: rejected, displayName: "GitHub" }]

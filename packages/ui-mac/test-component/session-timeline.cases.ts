@@ -5382,7 +5382,7 @@ test("BC4 production timeline intent reaches the existing SDK OAuth adapter and 
   const integration=()=>engine.calls.filter(call=>call.path.startsWith("/api/integration"))
   for(const end=Date.now()+1000;!host.querySelector('[data-install-action]');await new Promise(resolve=>setTimeout(resolve,10)))if(Date.now()>end)break
   const button=host.querySelector<HTMLButtonElement>('[data-install-action]')
-  expect(button?.textContent).toBe("去授权")
+  expect(button?.textContent).toBe("登录")
   button!.click()
   for(const end=Date.now()+5000;!authenticated;await new Promise(resolve=>setTimeout(resolve,20)))if(Date.now()>end)throw Error(`OAuth intent did not reach engine: ${engine.unrouted.join(", ")}`)
   await new Promise(resolve=>setTimeout(resolve,650))

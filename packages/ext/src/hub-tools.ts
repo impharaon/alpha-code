@@ -5,7 +5,7 @@ import type { Info as ToolInfo, ToolContext } from "@opencode/plugin/promise/too
 import { AUTOMATION_PROFILES } from "../../schema/src/codepuppy-unattended"
 import { CLOUD_READ_ONLY_TOOLS, CLOUD_SERVICE_ORIGIN } from "../../schema/src/codepuppy-cloud-tools"
 import type { ToolIdentity } from "../../schema/src/tool-identity"
-import { AGENT_NOTE_DENIED, AGENT_NOTE_UNVERIFIED, connectorDeclarationOf, type ConnectorDeclaration, type HubInstallRequest, type HubRequestRecord, type HubStatusItem, type HubView } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
+import { AGENT_NOTE_DENIED, AGENT_NOTE_UNVERIFIED, connectorDeclarationOf, createdDraftOf, type ConnectorDeclaration, type HubInstallRequest, type HubRequestRecord, type HubStatusItem, type HubView } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
 import { TOOL_TEXT } from "./context-injection"
 import type { BridgeFailure, HubBridge, HubInstallSubject } from "./hub-bridge"
 
@@ -52,17 +52,23 @@ export async function resolveHubInstallAsk(
   call: { tool: string; input: unknown },
   verified: boolean,
   resolve: HubBridge["resolveInstallSubject"],
+  directory?: string,
 ): Promise<{ subject?: HubInstallSubject; referenceDigest?: string } | undefined> {
   if (call.tool !== HUB_INSTALL_ACTION && call.tool !== HUB_CREATE_ACTION) return
   if (!verified) return {}
-  const input = call.input as { id?: unknown; name?: unknown; loopbackPorts?: unknown; setup?: unknown } | undefined
+  const input = call.input as { id?: unknown; name?: unknown; scope?: unknown; loopbackPorts?: unknown; setup?: unknown } | undefined
   const connector = connectorOf(input)
+  // #2000: the card is main's install plan of this call — its ref, where it installs and what it declares (InstallSubjectCall).
+  const asked = { scope: input?.scope === "this-project" ? "this-project" as const : "all-projects" as const, ...(directory ? { directory } : {}), ...(connector ? { connector } : {}) }
   if (call.tool === HUB_CREATE_ACTION) {
-    if (typeof input?.name === "string" && input.name.trim()) return { subject: declaredSubject({ name: input.name, source: "created" }, connector) }
-    throw Error("not installed: invalid-draft; the plugin needs a name")
+    if (typeof input?.name !== "string" || !input.name.trim()) throw Error("not installed: invalid-draft; the plugin needs a name")
+    // The user's own plugin is planned by main too: it may install as a catalog listing, whose ports are then the ones granted.
+    const draft = createdDraftOf(input)
+    const planned = draft ? await resolve({ kind: "created", draft }, asked).catch(() => undefined) : undefined
+    return planned ? { subject: planned.subject, referenceDigest: planned.referenceDigest } : { subject: { name: input.name, source: "created" } }
   }
-  const resolved = typeof input?.id === "string" ? await resolve(input.id).catch(() => undefined) : undefined
-  return resolved ? { subject: declaredSubject(resolved.subject, connector), referenceDigest: resolved.referenceDigest } : {}
+  const resolved = typeof input?.id === "string" ? await resolve(input.id, asked).catch(() => undefined) : undefined
+  return resolved ? { subject: resolved.subject, referenceDigest: resolved.referenceDigest } : {}
 }
 
 /** 用户批准的那张卡:装的就是它写的那份(`shown` 交给 main 核对)。 */
@@ -92,15 +98,6 @@ function connectorOf(input: { loopbackPorts?: unknown; setup?: unknown } | undef
   if (declared === false) throw Error(INVALID_CONNECTOR)
   return declared
 }
-/**
- * #2000 (owner 2026-12-08): ports declared for a source candidate's or the user's own plugin's local connector go on the install
- * card — 「它会连接本机的 <应用或连接器>（端口 N）」. A catalog entry, or a candidate that installs as one (`listed`), is granted
- * its own; main names those.
- */
-export function declaredSubject(subject: HubInstallSubject, connector: ConnectorDeclaration | undefined): HubInstallSubject {
-  if (subject.source === "catalog" || subject.listed || !connector?.loopbackPorts) return subject
-  return { ...subject, connects: { name: connector.setup?.app?.name ?? subject.name, ports: connector.loopbackPorts } }
-}
 export const HUB_INSTALL_OUTCOME = {
   available: "installed; available",
   submitted: "submitted; result pending",
@@ -129,9 +126,9 @@ export function createHubTools(bridge: HubBridge, context: HubToolContext, askIn
     if (!bridge.available) return result(HUB_UNAVAILABLE, { ok: false })
     const connector = connectorOf(input)
     // BR-10:先把要装的名称与真实来源记在本次调用上(时间线卡在等待审批与拒绝之后都读它),再问一次;拒绝原样抛出、不交给 main。
-    // #1994:主题由 main 核实,不依赖本进程的搜索缓存;核实不了就不写(时间线卡显示「来源待核实」)。
-    const found = ref.kind === "created" ? (ref.draft.name.trim() ? { name: ref.draft.name, source: "created" as const } : undefined) : (await bridge.resolveInstallSubject(ref.id).catch(() => undefined))?.subject
-    const subject = found && declaredSubject(found, connector)
+    // #1994:主题由 main 核实,不依赖本进程的搜索缓存;核实不了就不写(时间线卡显示「来源待核实」)。#2000:与审批卡同一份安装计划。
+    const subject = ref.kind === "created" && !ref.draft.name.trim() ? undefined
+      : (await resolveHubInstallAsk({ tool: action, input: ref.kind === "created" ? { ...ref.draft, ...input, scope } : { ...input, id: ref.id, scope } }, true, bridge.resolveInstallSubject, directory))?.subject
     // 进度更新原样成为工具状态的 metadata(core session/runner/publish-llm-event.ts progress),所以是扁平的键,时间线直接读。
     await ctx.progress({ ...(subject ? { install: subject } : {}), stage: "awaiting-approval" })
     // #2000 R2 #1:批准的那张卡(等审批期间换过内容就是换过之后的那张)才是要装的;时间线跟着写它,main 只装与它对得上的那份。

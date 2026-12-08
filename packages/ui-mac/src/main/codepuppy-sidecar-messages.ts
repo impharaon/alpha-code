@@ -160,13 +160,18 @@ export type HubDiagnosticsRequestMessage = { type: "codepuppy.hub.diagnostics.re
 export type HubDiagnosticsReplyMessage =
   | { type: "codepuppy.hub.diagnostics.reply"; id: number; report: ExtensionDiagnosticsReport }
   | { type: "codepuppy.hub.diagnostics.reply"; id: number; error: string }
-export type HubInstallSubjectRequestMessage = { type: "codepuppy.hub.install-subject.request"; id: number; ref: string }
+/**
+ * #2000: an install card asks main for the plan of the call it shows — the ID or the user's own plugin draft, where it installs
+ * (this project needs `directory`) and what the call declares for the package's one local connector.
+ */
+export type InstallSubjectCall = { scope?: HubInstallRequest["scope"]; directory?: string; connector?: ConnectorDeclaration }
+export type HubInstallSubjectRequestMessage = { type: "codepuppy.hub.install-subject.request"; id: number; ref: string | { kind: "created"; draft: CreatedPluginDraftV1 } } & InstallSubjectCall
 /**
  * #2000 (owner 2026-12-08): what a local connector from a source, or one the assistant builds, declares when it is installed —
  * the loopback ports on this Mac it needs and, when known, the app, add-on and last user step (kernel revision 6 grammar).
  */
 export type ConnectorDeclaration = ConnectorDeclarationV1
-/** #2000: the install card's extra line — the app (or connector) on this Mac it will connect to, and on which ports. */
+/** #2000: one line of the install card — a local connector granted ports on this Mac, named by its app or itself. */
 export type InstallConnects = { name: string; ports: number[] }
 export function validLoopbackPorts(value: unknown): value is number[] {
   return Array.isArray(value) && value.length > 0 && value.every((port) => Number.isSafeInteger(port) && port >= 1 && port <= 65535) && new Set(value).size === value.length
@@ -177,6 +182,12 @@ export function connectorDeclarationOf(value: { loopbackPorts?: unknown; setup?:
   if (value.loopbackPorts !== undefined && !validLoopbackPorts(value.loopbackPorts)) return false
   if (value.setup !== undefined && !validConnectorSetup(value.setup)) return false
   return { ...(value.loopbackPorts !== undefined ? { loopbackPorts: [...value.loopbackPorts] } : {}), ...(value.setup !== undefined ? { setup: value.setup } : {}) }
+}
+/** The user's own plugin draft as the assistant sends it; any other shape is undefined. */
+export function createdDraftOf(value: unknown): CreatedPluginDraftV1 | undefined {
+  if (!isRecord(value) || typeof value.searchId !== "string" || typeof value.name !== "string" || typeof value.description !== "string" || !Array.isArray(value.files)) return
+  if (!value.files.every((file: unknown) => isRecord(file) && typeof file.path === "string" && typeof file.text === "string" && Object.keys(file).every((key) => key === "path" || key === "text"))) return
+  return { searchId: value.searchId, name: value.name, description: value.description, files: (value.files as CreatedPluginDraftV1["files"]).map((file) => ({ path: file.path, text: file.text })) }
 }
 export function validInstallConnects(value: unknown): value is InstallConnects {
   return isRecord(value) && onlyKeys(value, ["name", "ports"]) && isText(value.name, 512) && validLoopbackPorts(value.ports)
@@ -481,38 +492,17 @@ export function parseCodePuppySidecarInbound(value: unknown): CodePuppySidecarIn
         ...(typeof value.shown === "string" ? { shown: value.shown } : {}),
         ...declared,
       })
-    if (
-      ref.kind === "created" &&
-      Object.keys(ref).every((key) => key === "kind" || key === "draft") &&
-      isRecord(ref.draft) &&
-      typeof ref.draft.searchId === "string" &&
-      typeof ref.draft.name === "string" &&
-      typeof ref.draft.description === "string" &&
-      Array.isArray(ref.draft.files) &&
-      ref.draft.files.every(
-        (file: unknown) =>
-          isRecord(file) &&
-          typeof file.path === "string" &&
-          typeof file.text === "string" &&
-          Object.keys(file).every((key) => key === "path" || key === "text"),
-      )
-    )
+    const draft = ref.kind === "created" && Object.keys(ref).every((key) => key === "kind" || key === "draft") ? createdDraftOf(ref.draft) : undefined
+    if (draft)
       return buildHubInstallRequest({
         id: value.id,
         requestId: value.requestId,
         directory: value.directory,
         sessionID: value.sessionID,
         agent: value.agent,
-        ref: {
-          kind: "created",
-          draft: {
-            searchId: ref.draft.searchId,
-            name: ref.draft.name,
-            description: ref.draft.description,
-            files: ref.draft.files as CreatedPluginDraftV1["files"],
-          },
-        },
+        ref: { kind: "created", draft },
         scope: value.scope,
+        ...(typeof value.shown === "string" ? { shown: value.shown } : {}),
         ...declared,
       })
     return
@@ -541,8 +531,18 @@ export function parseCodePuppySidecarInbound(value: unknown): CodePuppySidecarIn
     return { type: "codepuppy.hub.diagnostics.request", id: value.id, ...(typeof value.directory === "string" ? { directory: value.directory } : {}) }
   }
   if (value.type === "codepuppy.hub.install-subject.request") {
-    if (!isId(value.id) || !isText(value.ref, 512) || !onlyKeys(value, ["type", "id", "ref"])) return
-    return { type: "codepuppy.hub.install-subject.request", id: value.id, ref: value.ref }
+    if (!isId(value.id) || !onlyKeys(value, ["type", "id", "ref", "scope", "directory", "connector"])) return
+    const ref = isText(value.ref, 512) ? value.ref : isRecord(value.ref) && value.ref.kind === "created" && onlyKeys(value.ref, ["kind", "draft"]) ? createdDraftOf(value.ref.draft) : undefined
+    if (!ref) return
+    if (value.scope !== undefined && value.scope !== "all-projects" && value.scope !== "this-project") return
+    if (value.directory !== undefined && !isText(value.directory)) return
+    const connector = value.connector === undefined ? undefined : isRecord(value.connector) && onlyKeys(value.connector, ["loopbackPorts", "setup"]) ? connectorDeclarationOf(value.connector) : false
+    if (connector === false) return
+    return buildHubInstallSubjectRequest(value.id, typeof ref === "string" ? ref : { kind: "created", draft: ref }, {
+      ...(value.scope !== undefined ? { scope: value.scope } : {}),
+      ...(typeof value.directory === "string" ? { directory: value.directory } : {}),
+      ...(connector ? { connector } : {}),
+    })
   }
   if (value.type === "codepuppy.hub.request.request") {
     if (!isId(value.id) || !isHubRequestId(value.requestId)) return
@@ -641,8 +641,8 @@ export function buildHubViewRequest(input: {
   }
 }
 
-export function buildHubInstallSubjectRequest(id: number, ref: string): HubInstallSubjectRequestMessage {
-  return { type: "codepuppy.hub.install-subject.request", id, ref }
+export function buildHubInstallSubjectRequest(id: number, ref: HubInstallSubjectRequestMessage["ref"], call: InstallSubjectCall = {}): HubInstallSubjectRequestMessage {
+  return { type: "codepuppy.hub.install-subject.request", id, ref, ...call }
 }
 export function buildHubStatusRequest(input: { id: number; directory: string; packageId?: string; kind?: string }): HubStatusRequestMessage {
   return {
@@ -701,13 +701,13 @@ const INSTALL_SUBJECT_NEEDS: readonly InstallSubjectNeedV1[] = ["sign-in", "key"
 const INSTALL_SUBJECT_PUBLISHERS: readonly InstallSubjectPublisherV1[] = ["codepuppy", "official", "community"]
 /** #2000:安装主题的种类 / 内容 / 需要 / 连接的端口只作审批卡展示;任何一项形状不对 ⇒ 整个主题作废(不写半份)。 */
 function parseInstallSubject(value: unknown): InstallSubjectV1 | undefined {
-  if (!isRecord(value) || !isText(value.name, 512) || !isPluginSourceId(value.source)) return
+  if (!isRecord(value) || !isText(value.name, 512) || !(isPluginSourceId(value.source) || value.source === "created")) return
   const { kind, contents, needs, publisher, connects, listed } = value
   if (kind !== undefined && !(INSTALL_SUBJECT_KINDS as readonly unknown[]).includes(kind)) return
   if (contents !== undefined && (!isRecord(contents) || !onlyKeys(contents, INSTALL_SUBJECT_CONTENTS) || !Object.values(contents).every((count) => Number.isSafeInteger(count) && (count as number) > 0))) return
   if (needs !== undefined && (!Array.isArray(needs) || !needs.every((need) => (INSTALL_SUBJECT_NEEDS as readonly unknown[]).includes(need)))) return
   if (publisher !== undefined && !(INSTALL_SUBJECT_PUBLISHERS as readonly unknown[]).includes(publisher)) return
-  if (connects !== undefined && !validInstallConnects(connects)) return
+  if (connects !== undefined && (!Array.isArray(connects) || !connects.length || !connects.every(validInstallConnects))) return
   if (listed !== undefined && listed !== true) return
   return {
     name: value.name,
@@ -716,7 +716,7 @@ function parseInstallSubject(value: unknown): InstallSubjectV1 | undefined {
     ...(contents !== undefined ? { contents: { ...(contents as InstallSubjectContentsV1) } } : {}),
     ...(needs !== undefined ? { needs: [...(needs as InstallSubjectNeedV1[])] } : {}),
     ...(publisher !== undefined ? { publisher: publisher as InstallSubjectPublisherV1 } : {}),
-    ...(connects !== undefined ? { connects: { name: connects.name, ports: [...connects.ports] } } : {}),
+    ...(connects !== undefined ? { connects: connects.map((line) => ({ name: line.name, ports: [...line.ports] })) } : {}),
     ...(listed ? { listed: true as const } : {}),
   }
 }

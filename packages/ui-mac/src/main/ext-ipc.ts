@@ -80,7 +80,7 @@ import { decodeCatalogInstallIntent, decodeSetStateIntent, decodeUninstallIntent
 import { GATED_WRITE_CHANNELS, HUB_READ_CHANNELS, LOCAL_PACKAGE_READ_CHANNELS } from "./ext-write-channels"
 // REQ-234 `#1529`:三档状态的唯一权威 + 重载请求方/记录方 + parentPort `codepuppy.*` 分发(基线 §2.2 / §2.5 / §2.6)。
 import { buildDiagnosticsReport, createActivePackageOperations, createCodePuppySidecarHost, createHubRequestStages, createHubViewService, type CodePuppySidecarHost } from "./hub-view"
-import { packageScope } from "./packages-store/packages"
+import { packageScope, type PackageScope } from "./packages-store/packages"
 import {
   decodeCredentialValues,
   decodeExtensionScope,
@@ -115,7 +115,7 @@ import { missingPackagePrograms } from "./package-preflight"
 import { candidateRuntime, createPluginSources, installedPackageIdentity, suggestPluginVersion, type PreparePluginSourceResultV1 } from "./plugin-sources"
 import { locateCommandSource } from "./plugin-command-source"
 import { locatedFiles } from "./plugin-command-fence"
-import { capturedPluginAdmission, createSourceInstaller, installCatalogFromSource } from "./install-from-source"
+import { capturedPluginAdmission, createSourceInstaller, installCatalogFromSource, installedConnectorDeclaration } from "./install-from-source"
 import { createPackageDeclarationResolver } from "./package-declarations"
 import { createManagedMcpConvergence, extensionTargetsOf, managedMcpNamesOf, packageMcpNamesFor } from "./package-mcp-activation"
 import { credentialsPublished } from "./sidecar-credentials"
@@ -674,6 +674,8 @@ const resolveEffectiveCatalog = async (): Promise<{
 const pluginSources = createPluginSources({
     locateCommand: locateCommandSource,
     locatedFiles,
+    // #2000: an update or rebuilt own plugin inherits, per field, what its installed package declared (the install plan).
+    installedDeclaration: (converted, scope) => installedConnectorDeclaration(userDataPath, converted, scope),
     installed: () => {
       const state = readPackageLedgerStateV1(codepuppyGlobalRoot(), { sideEffectFree: true })
       if (!state.ok) return []
@@ -1083,6 +1085,9 @@ ipcMain.handle(HUB_READ_CHANNELS.sourcesSearch, (event: IpcMainInvokeEvent, quer
 ipcMain.handle(HUB_READ_CHANNELS.hubRequest, (_event: IpcMainInvokeEvent, requestId: unknown) => isHubRequestId(requestId) ? hubRequests.get(requestId) : null)
 
 let videoDisconnected: (() => Promise<void>) | undefined
+/** #2000: where an assistant install goes, as the install plan reads it; this project needs its folder. */
+const installScopeOf = (call: { scope?: "all-projects" | "this-project"; directory?: string }): PackageScope | undefined =>
+  call.scope === "this-project" ? (call.directory ? { project: call.directory } : undefined) : "global"
 
 const sidecarHostDeps: Parameters<typeof createCodePuppySidecarHost>[0] = {
     videoDisconnected: async () => { await videoDisconnected?.() },
@@ -1095,7 +1100,10 @@ const sidecarHostDeps: Parameters<typeof createCodePuppySidecarHost>[0] = {
     view: hubView,
     requests: hubRequests,
     installName: ref => ref.kind === "created" ? ref.draft.name : pluginSources.displayNameForId(ref.id),
-    installSubject: (ref) => pluginSources.installSubjectFor(ref),
+    installSubject: async (ref, call) => {
+      const scope = installScopeOf(call)
+      return scope ? pluginSources.installSubjectFor(ref, { ...(call.connector ? { connector: call.connector } : {}), scope }) : { ok: false, code: "unavailable" }
+    },
     diagnostics: (directory) => diagnosticsReport(directory),
     packageAuthorization: async (packageId) => {
       await ledgerReady
@@ -1105,13 +1113,10 @@ const sidecarHostDeps: Parameters<typeof createCodePuppySidecarHost>[0] = {
     },
     searchSources: (query) => pluginSources.searchSources(query),
     install: async (request) => {
-      // #2000: what the assistant declares for a local connector applies to a source candidate or its own plugin; a catalog
-      // entry keeps the declarations it was listed with.
-      const declared = request.connector ? { connector: request.connector } : {}
-      const resolved = request.ref.kind === "created"
-        ? { kind: "created" as const, draft: request.ref.draft, ...declared }
-        : await pluginSources.resolveInstallSource(request.ref.id, request.shown)
-      const source = resolved?.kind === "candidate" ? { ...resolved, ...declared } : resolved
+      // #2000: the call's ref, declaration and scope make the install plan; with the approved card's digest (`shown`) it is
+      // re-made and compared, and the source handed on is that plan. A catalog entry keeps the declarations it was listed with.
+      const scope = installScopeOf(request)
+      const source = scope && await pluginSources.resolveInstallSource(request.ref.kind === "created" ? request.ref : request.ref.id, request.shown, { ...(request.connector ? { connector: request.connector } : {}), scope })
       if (!source) return { ok: false, code: "unknown-id", detail: "The ID was not issued by the application" }
       if (source.kind === "changed") return { ok: false, code: "source-changed", detail: "What this installs changed after it was shown; ask again" }
       await ledgerReady

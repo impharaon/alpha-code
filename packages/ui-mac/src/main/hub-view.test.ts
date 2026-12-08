@@ -635,11 +635,12 @@ describe("#1994 AC-01:agent 的状态 / 诊断 / 安装主题经同一投影", (
     bare.receive({ type: "codepuppy.hub.diagnostics.request", id: 2 }, post)
     expect(posted.pop()).toEqual({ type: "codepuppy.hub.diagnostics.reply", id: 2, error: "unavailable" })
     const host = createCodePuppySidecarHost({ ...deps,
-      installSubject: async (ref) => (ref === "package:x" ? { ok: true as const, subject: { name: "X", source: "catalog" as const }, referenceDigest: "sha256:" + "b".repeat(64) } : { ok: false as const, code: "unknown_entry" as const }),
+      installSubject: async (ref, call) => (ref === "package:x" && call.scope === "this-project" && call.directory === "/work/a" && call.connector?.loopbackPorts?.[0] === 7000 ? { ok: true as const, subject: { name: "X", source: "catalog" as const }, referenceDigest: "sha256:" + "b".repeat(64) } : { ok: false as const, code: "unknown_entry" as const }),
       diagnostics: async (directory?: string) =>
         buildDiagnosticsReport({ version: "0.3.3", channel: "prod", os: "darwin", extensions: await w.service.status({ directory }), diagnostics: [{ at: 1, event: "secret-mask.failed" as const, phase: "read", errorCode: "EIO", sourceKind: "shell-capture", outcome: "call-hidden" }] }),
     })
-    host.receive({ type: "codepuppy.hub.install-subject.request", id: 3, ref: "package:x" }, post)
+    // #2000: main plans the call the card shows — where it installs and what it declares go with the ref.
+    host.receive({ type: "codepuppy.hub.install-subject.request", id: 3, ref: "package:x", scope: "this-project", directory: "/work/a", connector: { loopbackPorts: [7000] } }, post)
     await new Promise((resolve) => setTimeout(resolve, 20))
     expect(posted.pop()).toMatchObject({ id: 3, ok: true, subject: { name: "X", source: "catalog" } })
     host.receive({ type: "codepuppy.hub.diagnostics.request", id: 4, directory: w.projectDir }, post)

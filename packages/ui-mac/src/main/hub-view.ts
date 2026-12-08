@@ -47,7 +47,7 @@ import type { NativeFileState } from "../../../schema/src/codepuppy-project-conf
 import { packageAppliesAt } from "./package-mcp-activation"
 import type { PackageGraphV1 } from "../shared/installed-package-view"
 import { installedPackages, packageNodeRecord } from "./packages-store/queries"
-import { buildPackageAuthorizationReply, buildPackageLanguageOpen, type PackageLanguageStatusMessage, AGENT_NOTE_DENIED, AGENT_NOTE_UNVERIFIED, buildHubRequestReply, buildSourcesSearchReply, buildHubInstallReply, type HubInstallRequest, buildHubViewReply, buildNativeFileSyncReply, type NativeFileSync, isCodePuppySidecarMessage, isHubRequestId, parseCodePuppySidecarInbound, type CodePuppySidecarOutbound, type HubRequestRecord, type HubStateReason, type HubView, type HubViewRow, buildHubStatusReply, buildHubDiagnosticsReply, buildHubInstallSubjectReply, type HubStatusItem, type HubDiagnosticEntry } from "./codepuppy-sidecar-messages"
+import { buildPackageAuthorizationReply, buildPackageLanguageOpen, type PackageLanguageStatusMessage, AGENT_NOTE_DENIED, AGENT_NOTE_UNVERIFIED, buildHubRequestReply, buildSourcesSearchReply, buildHubInstallReply, type HubInstallRequest, buildHubViewReply, buildNativeFileSyncReply, type NativeFileSync, isCodePuppySidecarMessage, isHubRequestId, parseCodePuppySidecarInbound, type CodePuppySidecarOutbound, type HubRequestRecord, type HubStateReason, type HubView, type HubViewRow, buildHubStatusReply, buildHubDiagnosticsReply, buildHubInstallSubjectReply, type HubStatusItem, type HubDiagnosticEntry, type HubInstallSubjectRequestMessage, type InstallSubjectCall } from "./codepuppy-sidecar-messages"
 import { CLOUD_SERVICE_ORIGIN } from "../../../schema/src/codepuppy-cloud-tools"
 import { parseFailureCode } from "../../../schema/src/codepuppy-net-failure"
 import { collectInventory, type InventoryCatalogInput, type InventoryRow } from "./ext-inventory"
@@ -817,8 +817,11 @@ export function createCodePuppySidecarHost(deps: {
   view: HubViewService
   requests: HubRequestStages
   installName(ref: HubInstallRequest["ref"]): string | undefined
-  /** #1994 AC-01:main 核实的安装主题(名字 + 来源),不依赖本 sidecar 先搜过;缺席(测试宿主)⇒ unavailable。 */
-  installSubject?(ref: string): Promise<{ ok: true; subject: InstallSubjectV1; referenceDigest: string } | { ok: false; code: "unknown_entry" | "unavailable" }>
+  /**
+   * #1994 AC-01:main 核实的安装主题(名字 + 来源),不依赖本 sidecar 先搜过;缺席(测试宿主)⇒ unavailable。
+   * #2000:读自这次调用的安装计划(ID 或自制插件草稿、作用域、声明)。
+   */
+  installSubject?(ref: HubInstallSubjectRequestMessage["ref"], call: InstallSubjectCall): Promise<{ ok: true; subject: InstallSubjectV1; referenceDigest: string } | { ok: false; code: "unknown_entry" | "unavailable" }>
   /** #1994 AC-01:密钥遮盖失败的有界诊断环(只含闭集字段);缺席 ⇒ 空。 */
   /** §4.1.3:与 IPC `extensions-diagnostics` 同一份报告(main 的同一个构造)。 */
   diagnostics?(directory?: string): Promise<ExtensionDiagnosticsReport>
@@ -943,7 +946,8 @@ export function createCodePuppySidecarHost(deps: {
       if (inbound.type === "codepuppy.hub.install-subject.request") {
         const resolve = deps.installSubject
         if (!resolve) { reply(post, buildHubInstallSubjectReply(inbound.id, { ok: false, code: "unavailable" })); return true }
-        resolve(inbound.ref).then(
+        const { type: _type, id: _id, ref, ...call } = inbound
+        resolve(ref, call).then(
           (result) => reply(post, buildHubInstallSubjectReply(inbound.id, result)),
           () => reply(post, buildHubInstallSubjectReply(inbound.id, { ok: false, code: "unavailable" })),
         )

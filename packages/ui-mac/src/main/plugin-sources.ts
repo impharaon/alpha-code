@@ -8,7 +8,8 @@ import type { Capture, CommandPluginSource, ConnectorSetup, Json, LinkedNode, Ma
 import { canonicalJson, pluginRelativePath } from "@codepuppy/kernel"
 import { catalogPackageDigest } from "./catalog-package-digest"
 import type { CommandSourceBinding } from "../shared/installed-plugin-package"
-import { sourceCommandFailure } from "../shared/plugin-install"
+import { ONE_LOCAL_CONNECTOR_NEEDED, sourceCommandFailure, type ConnectorDeclarationV1, type CreatedPluginDraftV1, type InstallSourceRefV1 } from "../shared/plugin-install"
+import type { PackageScope } from "./packages-store/packages"
 
 import type { PackageGraphAnnotationsV1 } from "../shared/plugin-install"
 
@@ -46,10 +47,6 @@ export function candidateRuntime(pkg: Pick<PluginPackageV2, "entries" | "secrets
   const setup = local.find((entry) => entry.setup)?.setup
   const ports = local.find((entry) => entry.loopbackPorts?.length)?.loopbackPorts
   return { runs: hosted ? "cloud" : "local", needsLogin: login, ...(setup ? { setup } : {}), ...(ports ? { loopbackPorts: [...ports] } : {}) }
-}
-/** #2000: the install card's line for a candidate whose local connector reaches ports on this Mac: the app it names, else itself. */
-export function candidateConnects(candidate: Pick<CandidateV1, "displayName" | "setup" | "loopbackPorts">): { name: string; ports: number[] } | undefined {
-  return candidate.loopbackPorts?.length ? { name: candidate.setup?.app?.name ?? candidate.displayName, ports: [...candidate.loopbackPorts] } : undefined
 }
 export type SourceSearchResultV1 = { searchId: string; query: string; sources: SourceStatusV1[]; candidates: CandidateV1[] }
 export const PLUGIN_SOURCE_ORDER: readonly PluginSourceIdV1[] = ["catalog", "claude-marketplace", "codex-marketplace", "opencode-npm", "mcp-registry"]
@@ -114,16 +111,70 @@ type CatalogContents = PluginPackageV2
  */
 export type InstallSubjectV1 = {
   name: string
-  source: PluginSourceIdV1
+  source: PluginSourceIdV1 | "created"
   kind?: CandidateV1["kind"]
   contents?: InstallSubjectContentsV1
   needs?: InstallSubjectNeedV1[]
   /** 目录包写明的出品方(`ownership.authored`:Code Puppy / 官方上游 / 第三方社区);没写或认不出 ⇒ 不写,卡上「来源」仍是定制中心。 */
   publisher?: InstallSubjectPublisherV1
-  /** #2000:它的本机连接器会被放行连这台 Mac 上的端口时,卡上多出的那一行(连哪个应用、哪些端口)。 */
-  connects?: { name: string; ports: number[] }
-  /** #2000:这个候选会按定制中心里同一个条目安装,端口只按该条目自己声明的给。 */
+  /** #2000:安装计划里每个会被放行连这台 Mac 上端口的本机连接器,卡上各一行(连哪个应用或连接器、哪些端口)。 */
+  connects?: InstallConnectsV1[]
+  /** #2000:这个候选或自制插件会按定制中心里同一个条目安装,端口只按该条目自己声明的给。 */
   listed?: true
+}
+/** #2000: one local connector an install grants loopback ports on this Mac, named by the app its setup names or by itself. */
+export type InstallConnectsV1 = { name: string; ports: number[] }
+/** #2000: what an install call names — a main-issued, catalog or coordinate ID, or the user's own plugin draft. */
+export type InstallRefV1 = string | { kind: "created"; draft: CreatedPluginDraftV1 }
+/** #2000: what the call states besides its ref: a declaration for the package's one local connector, and where it installs. */
+export type InstallCallV1 = { connector?: ConnectorDeclarationV1; scope?: PackageScope }
+/** #2000: an install source main can commit — a catalog ID, or a candidate / own plugin, planned or not. */
+export type ResolvedInstallSourceV1 = Exclude<InstallSourceRefV1, { kind: "folder" }>
+/**
+ * #2000 (owner 2026-12-08): every local connector of a package that is granted loopback ports — each line names the app its setup
+ * names, else the package when it is the package's only local connector, else the connector itself.
+ */
+export function packageConnects(pkg: Pick<PluginPackageV2, "entries">, name: string): InstallConnectsV1[] {
+  const local = pkg.entries.flatMap((entry) => (entry.kind === "mcp" && entry.transport === "stdio" ? [entry] : []))
+  return local.flatMap((entry) => (entry.loopbackPorts?.length ? [{ name: entry.setup?.app?.name ?? (local.length === 1 ? name : entry.sourceName), ports: [...entry.loopbackPorts] }] : []))
+}
+/**
+ * #2000: a declaration goes on the package's one local connector entry, so the installed launch — and only that launch — is granted
+ * its ports. Undefined when the package has no single local connector.
+ */
+export function declareConnector<T extends { package: PluginPackageV2 }>(converted: T, connector: ConnectorDeclarationV1): T | undefined {
+  const local = converted.package.entries.filter((entry) => entry.kind === "mcp" && entry.transport === "stdio")
+  if (local.length !== 1) return
+  const entries = converted.package.entries.map((entry) => entry !== local[0] ? entry : {
+    ...entry,
+    ...(connector.loopbackPorts ? { loopbackPorts: [...connector.loopbackPorts] } : {}),
+    ...(connector.setup ? { setup: connector.setup } : {}),
+  })
+  return { ...converted, package: { ...converted.package, entries } }
+}
+type PlannedPackage = { package: PluginPackageV2; capture: Capture; runtimeIdentity?: string; publisher?: CandidateV1["publisher"] }
+/** #2000: what an install plan reads besides the converted package: the catalog's run identities and the installed declaration. */
+export type InstallPlanReads<T extends PlannedPackage> = {
+  catalogComparisons(name: string, requestId?: string): Promise<readonly { catalogId: string; runtimeIdentity: string }[]>
+  /** The declaration the installed package this install replaces (same package, same scope) gives its one local connector. */
+  installed?(converted: T, scope: PackageScope): ConnectorDeclarationV1 | undefined
+}
+/**
+ * #2000: the one install plan of a candidate or the user's own plugin. A package whose run identity is a catalog listing's installs as
+ * that listing (which keeps its own declarations); otherwise its one local connector carries, per field, the installed package's
+ * declaration overridden by what the call states. A call that declares something for a package with no single local connector is
+ * refused. The card shows this plan, the approval binds it, and the commit installs it.
+ */
+export async function planConvertedInstall<T extends PlannedPackage>(reads: InstallPlanReads<T>, converted: T, connector: ConnectorDeclarationV1 | undefined, scope: PackageScope, requestId?: string):
+  Promise<{ kind: "catalog"; catalogId: string } | { kind: "package"; converted: T; connector?: ConnectorDeclarationV1; packageDigest: string } | { kind: "refused"; detail: string }> {
+  const listing = converted.runtimeIdentity ? (await reads.catalogComparisons(converted.package.name, requestId)).find((item) => item.runtimeIdentity === converted.runtimeIdentity)?.catalogId : undefined
+  if (listing) return { kind: "catalog", catalogId: listing }
+  const inherited = reads.installed?.(converted, scope)
+  const declaration = inherited || connector ? { ...inherited, ...connector } : undefined
+  const declared = declaration ? declareConnector(converted, declaration) : converted
+  if (declared) return { kind: "package", converted: declared, ...(declaration ? { connector: declaration } : {}), packageDigest: catalogPackageDigest(declared.package) }
+  // Only an inherited declaration and no single local connector to keep it on: the package installs as it is.
+  return connector ? { kind: "refused", detail: ONE_LOCAL_CONNECTOR_NEEDED } : { kind: "package", converted, packageDigest: catalogPackageDigest(converted.package) }
 }
 export type InstallSubjectPublisherV1 = "codepuppy" | "official" | "community"
 const INSTALL_SUBJECT_PUBLISHERS: readonly InstallSubjectPublisherV1[] = ["codepuppy", "official", "community"]
@@ -152,7 +203,7 @@ export type LocatedFiles = { listable(path: string): boolean; readFile(path: str
  * `locateCommand` runs a marketplace `source: command` entry's declared command once (main's fenced locator,
  * plugin-command-source.ts); its rejection message is the user-facing source error.
  */
-export function createPluginSources(deps: { locateCommand?: (source: CommandPluginSource) => Promise<string>; locatedFiles?: () => LocatedFiles; catalog: () => Promise<readonly CandidateV1[]>; catalogPackage?: (id: string, version?: string) => Promise<CatalogContents | undefined>; installed?: () => readonly { packageId: string; name: string; enabled: boolean; runtimeIdentity?: string }[]; fetch?: (url: string, init?: RequestInit) => Promise<Response> }) {
+export function createPluginSources(deps: { locateCommand?: (source: CommandPluginSource) => Promise<string>; locatedFiles?: () => LocatedFiles; catalog: () => Promise<readonly CandidateV1[]>; catalogPackage?: (id: string, version?: string) => Promise<CatalogContents | undefined>; installed?: () => readonly { packageId: string; name: string; enabled: boolean; runtimeIdentity?: string }[]; installedDeclaration?: InstallPlanReads<PlannedPackage>["installed"]; fetch?: (url: string, init?: RequestInit) => Promise<Response> }) {
   const searches = new Map<string, readonly SourceStatusV1[]>()
   const candidates = new Map<string, SourceCandidate>()
   const captures = new Map<string, Promise<Capture>>()
@@ -513,38 +564,67 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
     return result
   }
   /**
-   * 安装主题与它的 referenceDigest。目录包读得出来时摘要也绑住包的内容(`packageDigest`):卡上「内容 / 需要」读的就是这份包,
-   * 包换了版本摘要就变;读不出来时只绑 ID、来源与名称(卡上也就不写内容)。
+   * #2000: the install plan of one call and the card's subject read from it. A catalog ID is its catalog package: every local
+   * connector it grants ports (`packageConnects`), and its content digest. A candidate or the user's own plugin is converted and
+   * planned (`planConvertedInstall`): the listing it installs as, or its own connectors with the per-field declaration. The
+   * referenceDigest covers the subject and the whole plan, so the approval binds what the commit installs. A source that cannot be
+   * converted yet still names itself on the card; its digest says so, and a plan made later differs (B2's `source-changed`).
    */
-  const installSubject = async (id: string): Promise<{ ok: true; subject: InstallSubjectV1; referenceDigest: string; packageDigest?: string } | { ok: false; code: "unknown_entry" | "unavailable" }> => {
-    const digest = (subject: InstallSubjectV1, packageDigest?: string) => "sha256:" + createHash("sha256").update(JSON.stringify([id, subject.source, subject.name, ...(packageDigest ? [packageDigest] : []), ...(subject.connects || subject.listed ? [subject.connects ?? null, subject.listed ?? false] : [])])).digest("hex")
-    // #2000: a package whose local connector declares loopback ports says so on the card.
-    const named = (candidate: CandidateV1, source: PluginSourceIdV1): InstallSubjectV1 => { const connects = candidateConnects(candidate); return { name: candidate.displayName, source, kind: candidate.kind, ...(connects ? { connects } : {}) } }
-    // #2000: a source candidate that installs as a catalog listing (install-from-source's runtime-identity redirect) is
-    // granted that listing's ports, not any the assistant declares; the card shows exactly those.
-    const sourced = async (candidate: CandidateV1): Promise<InstallSubjectV1> => {
-      const listing = await catalogListing(candidate.id)
-      if (!listing) return named(candidate, candidate.source)
-      const connects = candidateConnects(listing)
-      return { name: candidate.displayName, source: candidate.source, kind: candidate.kind, listed: true, ...(connects ? { connects } : {}) }
+  const installPlan = async (ref: InstallRefV1, call: InstallCallV1 = {}): Promise<{ ok: true; subject: InstallSubjectV1; referenceDigest: string; source: ResolvedInstallSourceV1 } | { ok: false; code: "unknown_entry" | "unavailable" }> => {
+    const scope = call.scope ?? "global"
+    const connector = call.connector ? { connector: call.connector } : {}
+    const planned = (subject: InstallSubjectV1, source: ResolvedInstallSourceV1, unplanned?: string) => {
+      const { draft, ...target } = source as ResolvedInstallSourceV1 & { draft?: CreatedPluginDraftV1 }
+      const key = typeof ref === "string" ? ref : "created:" + createHash("sha256").update(canonicalJson(ref.draft)).digest("hex")
+      const referenceDigest = "sha256:" + createHash("sha256").update(canonicalJson([key, subject, target, unplanned ?? null])).digest("hex")
+      return { ok: true as const, subject, referenceDigest, source }
     }
-    const issued = [...candidates.values()].find(entry => entry.candidate.id === id)
-    if (issued && issued.kind !== "captured") { const subject = await sourced(issued.candidate); return { ok: true, subject, referenceDigest: digest(subject) } }
-    let catalog: readonly CandidateV1[]
-    try { catalog = catalogRows.has(id) ? [catalogRows.get(id)!] : await deps.catalog() } catch { return { ok: false, code: "unavailable" } }
-    const row = catalog.find(item => item.id === id)
-    if (row) {
-      const pkg = await deps.catalogPackage?.(row.id, row.upstream.version).catch(() => undefined)
-      const subject = { ...named(row, "catalog"), ...catalogInstallFacts(pkg) }
-      const packageDigest = pkg ? catalogPackageDigest(pkg) : undefined
-      return { ok: true, subject, referenceDigest: digest(subject, packageDigest), ...(packageDigest ? { packageDigest } : {}) }
+    const listingOf = async (catalogId: string) => {
+      const row = catalogRows.get(catalogId) ?? (await deps.catalog()).find((item) => item.id === catalogId)
+      const pkg = row ? await deps.catalogPackage?.(row.id, row.upstream.version).catch(() => undefined) : undefined
+      return { row, pkg, packageDigest: pkg ? catalogPackageDigest(pkg) : undefined }
     }
-    if (!isCoordinate(id)) return { ok: false, code: "unknown_entry" }
+    let facts: InstallSubjectV1
+    let raw: Extract<ResolvedInstallSourceV1, { kind: "candidate" | "created" }>
+    if (typeof ref !== "string") {
+      facts = { name: ref.draft.name, source: "created" }
+      raw = { kind: "created", draft: ref.draft, ...connector }
+    } else {
+      const issued = [...candidates.values()].find(entry => entry.candidate.id === ref)
+      let candidate = issued && issued.kind !== "captured" ? issued.candidate : undefined
+      if (!candidate) {
+        let catalog: readonly CandidateV1[]
+        try { catalog = catalogRows.has(ref) ? [catalogRows.get(ref)!] : await deps.catalog() } catch { return { ok: false, code: "unavailable" } }
+        const row = catalog.find(item => item.id === ref)
+        if (row) {
+          const { pkg, packageDigest } = await listingOf(row.id)
+          const connects = pkg ? packageConnects(pkg, row.displayName) : []
+          const subject: InstallSubjectV1 = { name: row.displayName, source: "catalog", kind: row.kind, ...catalogInstallFacts(pkg), ...(connects.length ? { connects } : {}) }
+          return planned(subject, { kind: "catalog", catalogId: row.id, ...(packageDigest ? { packageDigest } : {}) })
+        }
+        if (!isCoordinate(ref)) return { ok: false, code: "unknown_entry" }
+        try { candidate = await resolveCoordinate(ref) } catch { return { ok: false, code: "unavailable" } }
+        if (!candidate) return { ok: false, code: "unknown_entry" }
+      }
+      facts = { name: candidate.displayName, source: candidate.source, kind: candidate.kind }
+      raw = { kind: "candidate", candidateId: candidate.id, ...connector }
+    }
+    // BR-27: a command source runs its locator only once the user has chosen it, never to draw the card that asks; it is planned
+    // when it installs.
+    if (raw.kind === "candidate" && isCommandCandidate(raw.candidateId)) return planned(facts, raw, "command")
     try {
-      const resolved = await resolveCoordinate(id)
-      if (!resolved) return { ok: false, code: "unknown_entry" }
-      const subject = await sourced(resolved)
-      return { ok: true, subject, referenceDigest: digest(subject) }
+      const converted = raw.kind === "candidate" ? await convertCandidate(raw.candidateId) : await (await import("./created-plugin")).convertCreatedPlugin(raw.draft)
+      if (!converted.ok) return planned(facts, raw, converted.code)
+      const plan = await planConvertedInstall({ catalogComparisons, installed: deps.installedDeclaration }, converted, call.connector, scope)
+      if (plan.kind === "refused") return planned(facts, raw, "refused")
+      const { connector: _stated, ...target } = raw
+      if (plan.kind === "catalog") {
+        const { row, pkg, packageDigest } = await listingOf(plan.catalogId)
+        const connects = pkg && row ? packageConnects(pkg, row.displayName) : []
+        return planned({ ...facts, listed: true, ...(connects.length ? { connects } : {}) }, { ...target, plan: { kind: "catalog", catalogId: plan.catalogId, ...(packageDigest ? { packageDigest } : {}) } })
+      }
+      const connects = packageConnects(plan.converted.package, facts.name)
+      return planned({ ...facts, ...(connects.length ? { connects } : {}) }, { ...target, ...(plan.connector ? { connector: plan.connector } : {}), plan: { kind: "package", packageDigest: plan.packageDigest } })
     } catch { return { ok: false, code: "unavailable" } }
   }
   const catalogComparisons = (name: string, requestId?: string): Promise<CatalogComparison[]> => {
@@ -570,16 +650,6 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
     })().catch(error => { if (requestKey) catalogComparisonRequests.delete(requestKey); throw error })
     if (requestKey) catalogComparisonRequests.set(requestKey, pending)
     return pending
-  }
-  /** #2000: the catalog listing an issued candidate installs as — same name and runtime identity, as install-from-source compares. */
-  const catalogListing = async (candidateId: string): Promise<CandidateV1 | undefined> => {
-    if (isCommandCandidate(candidateId)) return
-    try {
-      const converted = await convertCandidate(candidateId)
-      if (!converted.ok || !converted.runtimeIdentity) return
-      const match = (await catalogComparisons(converted.package.name)).find((item) => item.runtimeIdentity === converted.runtimeIdentity)
-      return match ? (catalogRows.get(match.catalogId) ?? (await deps.catalog()).find((row) => row.id === match.catalogId)) : undefined
-    } catch { return }
   }
   const isCommandCandidate = (candidateId: string) => [...candidates.values()].some(entry => entry.candidate.id === candidateId &&
     (entry.kind === "marketplace" ? entry.entry.source.kind === "command" : entry.kind === "captured" && entry.source?.kind === "command"))
@@ -649,22 +719,28 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
     /**
      * `shown` = 审批卡上那份主题的 referenceDigest(助手发起的安装才有)。#2000 审计 R2 #1:装之前再核一次 —— 对不上(等审批期间
      * 目录包换了版本)⇒ `changed`,什么也不装;对得上的目录包带上卡上那份包的内容摘要,安装事务只认那一份。
+     * #2000:核的是整份安装计划(`installPlan`,同一次调用的声明与作用域);对得上 ⇒ 交回的就是那份计划,安装照它提交、不再重算。
+     * 没有卡(定制中心自己的安装)⇒ 只认出 ID;候选与自制插件带上这次调用的声明,由安装时做计划。
      */
-    async resolveInstallSource(id: string, shown?: string): Promise<{ kind: "catalog"; catalogId: string; packageDigest?: string } | { kind: "candidate"; candidateId: string } | { kind: "changed" } | undefined> {
-      const bound = shown === undefined ? undefined : await installSubject(id)
-      if (bound && (!bound.ok || bound.referenceDigest !== shown)) return { kind: "changed" }
-      const packageDigest = bound?.ok ? bound.packageDigest : undefined
-      if ([...candidates.values()].some((entry) => entry.candidate.id === id)) return { kind: "candidate", candidateId: id }
-      if (catalogRows.has(id) || (await deps.catalog()).some((row) => row.id === id)) return { kind: "catalog", catalogId: id, ...(packageDigest ? { packageDigest } : {}) }
-      const resolved = await resolveCoordinate(id).catch(() => undefined)
-      if (resolved) return { kind: "candidate", candidateId: resolved.id }
+    async resolveInstallSource(ref: InstallRefV1, shown?: string, call?: InstallCallV1): Promise<ResolvedInstallSourceV1 | { kind: "changed" } | undefined> {
+      if (shown !== undefined) {
+        const bound = await installPlan(ref, call)
+        return bound.ok && bound.referenceDigest === shown ? bound.source : { kind: "changed" }
+      }
+      const connector = call?.connector ? { connector: call.connector } : {}
+      if (typeof ref !== "string") return { kind: "created", draft: ref.draft, ...connector }
+      if ([...candidates.values()].some((entry) => entry.candidate.id === ref)) return { kind: "candidate", candidateId: ref, ...connector }
+      if (catalogRows.has(ref) || (await deps.catalog()).some((row) => row.id === ref)) return { kind: "catalog", catalogId: ref }
+      const resolved = await resolveCoordinate(ref).catch(() => undefined)
+      if (resolved) return { kind: "candidate", candidateId: resolved.id, ...connector }
     },
     /**
      * #1994 AC-01:main 核实的安装主题 —— 名字与来源来自已验 catalog、本 sidecar 发过的候选或官方市场坐标,
      * 不依赖搜索缓存。referenceDigest 绑定「这个 ID 解析到的那份主题」,审批卡与安装请求据此对得上。
+     * #2000:主题读自这次调用的安装计划(自制插件也经这里),卡上列出计划会放行的每个本机端口,摘要覆盖整份计划。
      */
-    async installSubjectFor(id: string): Promise<{ ok: true; subject: InstallSubjectV1; referenceDigest: string } | { ok: false; code: "unknown_entry" | "unavailable" }> {
-      const result = await installSubject(id)
+    async installSubjectFor(ref: InstallRefV1, call?: InstallCallV1): Promise<{ ok: true; subject: InstallSubjectV1; referenceDigest: string } | { ok: false; code: "unknown_entry" | "unavailable" }> {
+      const result = await installPlan(ref, call)
       return result.ok ? { ok: true, subject: result.subject, referenceDigest: result.referenceDigest } : result
     },
     captureFolder,

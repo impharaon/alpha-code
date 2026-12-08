@@ -1192,17 +1192,54 @@ test("#2000 a candidate carries its local connector's setup; a package without o
 })
 
 // #2000 (owner 2026-12-08): a catalog connector that reaches an app's server on this Mac says so on the install card — the app
-// its setup names (else the entry itself) and the declared ports; an entry without ports adds no line.
+// its setup names (else the package, its only local connector) and the ports its package declares; an entry without ports adds
+// no line. The card reads the package the install commits, not the catalog row.
 test("#2000 a catalog connector's declared ports name the app and port on the install card", async () => {
   const { candidateRuntime, createPluginSources } = await sourcesModule()
   const setup = { app: { name: "Sketchpad", bundle: "Sketchpad.app", brewCask: "sketchpad" }, finalStep: "打开 Sketchpad，在「设置 › 插件」里勾选「Sketchpad MCP」。" }
   const stdio = { id: "mcp:sketchpad", kind: "mcp", sourcePath: "s.json", sourceName: "sketchpad", transport: "stdio", command: [["uvx"], ["sketchpad-mcp==1.0.0"]], environment: {}, loopbackPorts: [9876] } as const
   const runtime = candidateRuntime({ entries: [{ ...stdio, setup }], secrets: [] } as never)
   expect(runtime).toEqual({ runs: "local", needsLogin: false, setup, loopbackPorts: [9876] })
-  const row = (id: string, displayName: string, extra: object) => ({ id, source: "catalog" as const, name: id, displayName, description: "", kind: "mcp" as const, upstream: {}, ...extra })
-  const sources = createPluginSources({ catalog: async () => [row("mcp:sketchpad", "Sketchpad MCP", runtime), row("mcp:painter", "Painter", { loopbackPorts: [7000, 7001] }), row("mcp:notes", "Notes", { runs: "local" })], fetch: fixtureFetch })
-  expect((await sources.installSubjectFor("mcp:sketchpad"))).toMatchObject({ ok: true, subject: { name: "Sketchpad MCP", source: "catalog", connects: { name: "Sketchpad", ports: [9876] } } })
-  expect((await sources.installSubjectFor("mcp:painter"))).toMatchObject({ ok: true, subject: { connects: { name: "Painter", ports: [7000, 7001] } } })
+  const pkg = (id: string, entry: object) => ({ id, name: id, version: "1.0.0", entries: [entry], secrets: [] })
+  const packages: Record<string, object> = { "mcp:sketchpad": pkg("mcp:sketchpad", { ...stdio, setup }), "mcp:painter": pkg("mcp:painter", { ...stdio, sourceName: "painter", loopbackPorts: [7000, 7001] }), "mcp:notes": pkg("mcp:notes", { ...stdio, sourceName: "notes", loopbackPorts: undefined }) }
+  const row = (id: string, displayName: string) => ({ id, source: "catalog" as const, name: id, displayName, description: "", kind: "mcp" as const, upstream: { version: "1.0.0" } })
+  const sources = createPluginSources({ catalog: async () => [row("mcp:sketchpad", "Sketchpad MCP"), row("mcp:painter", "Painter"), row("mcp:notes", "Notes")], catalogPackage: async (id) => packages[id] as never, fetch: fixtureFetch })
+  expect((await sources.installSubjectFor("mcp:sketchpad"))).toMatchObject({ ok: true, subject: { name: "Sketchpad MCP", source: "catalog", connects: [{ name: "Sketchpad", ports: [9876] }] } })
+  expect((await sources.installSubjectFor("mcp:painter"))).toMatchObject({ ok: true, subject: { connects: [{ name: "Painter", ports: [7000, 7001] }] } })
   const plain = await sources.installSubjectFor("mcp:notes")
-  expect(plain.ok && plain.subject).toEqual({ name: "Notes", source: "catalog", kind: "mcp" })
+  expect(plain.ok && plain.subject).toEqual({ name: "Notes", source: "catalog", kind: "mcp", contents: { connectors: 1 } })
+})
+
+// #2000 review (finding 2): a catalog package with two local connectors grants each its own ports. The card lists every one of
+// them with its name — the app its setup names, else the connector itself — and no port the package does not grant.
+test("#2000 a catalog package with two local connectors lists both connectors' ports on the card", async () => {
+  const { candidateRuntime, createPluginSources } = await sourcesModule()
+  const base = catalogFixture().usable.find(({ manifest }) => manifest.id === "package:supabase")!.manifest
+  const stdio = (sourceName: string, ports: number[], extra: object = {}) => ({ id: "mcp:" + sourceName, kind: "mcp", sourcePath: sourceName + ".json", sourceName, transport: "stdio", command: [["uvx"], [sourceName + "-mcp==1.0.0"]], environment: {}, loopbackPorts: ports, ...extra })
+  const pair = { ...base, id: "package:studio", name: "studio", version: "1.0.0", secrets: [], entries: [stdio("sketch", [7000], { setup: { app: { name: "Sketchpad", bundle: "Sketchpad.app", brewCask: "sketchpad" } } }), stdio("paint", [8000])] } as unknown as typeof base
+  // The row is built as main builds catalog rows (ext-ipc `catalog`); the package is the one install commits.
+  const row = { id: pair.id, source: "catalog" as const, name: pair.name, displayName: "Studio", description: "", kind: "plugin" as const, ...candidateRuntime(pair), upstream: { version: "1.0.0" } }
+  const sources = createPluginSources({ catalog: async () => [row], catalogPackage: async (id) => (id === pair.id ? pair : undefined), fetch: fixtureFetch })
+  const card = await sources.installSubjectFor(pair.id)
+  if (!card.ok) throw Error("subject expected")
+  expect(card.subject.connects).toEqual([{ name: "Sketchpad", ports: [7000] }, { name: "paint", ports: [8000] }])
+  const granted = pair.entries.flatMap((entry) => (entry.kind === "mcp" && entry.transport === "stdio" ? entry.loopbackPorts ?? [] : []))
+  expect((card.subject.connects as { ports: number[] }[]).flatMap((line) => line.ports)).toEqual(granted)
+})
+
+test("#2000 the card for a command source names it without running its locator (BR-27)", async () => {
+  const document = JSON.parse(await marketplace()) as { plugins: { name: string; source: Record<string, unknown> }[] }
+  const xcode = document.plugins.find(entry => entry.name === "xcode")!
+  const index = JSON.stringify({ name: "recorded", plugins: [xcode] })
+  let located = 0
+  const sources = (await sourcesModule()).createPluginSources({
+    catalog: async () => [],
+    locateCommand: async () => { located++; throw Error("not chosen yet") },
+    fetch: async (url) => (String(url).includes("raw.githubusercontent.com/anthropics/") ? new Response(index) : fixtureFetch(url)),
+  })
+  const found = (await sources.searchSources("xcode")).candidates.find((candidate) => candidate.name === "xcode")
+  if (!found) throw Error("the command entry is expected among the results")
+  const card = await sources.installSubjectFor(found.id, { connector: { loopbackPorts: [7000] } })
+  expect(card).toMatchObject({ ok: true, subject: { name: found.displayName } })
+  expect(located).toBe(0)
 })

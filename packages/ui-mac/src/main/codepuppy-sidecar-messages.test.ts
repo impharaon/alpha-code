@@ -248,6 +248,9 @@ test("A3 source search and install messages round-trip only opaque IDs and rejec
   const bound = { ...install, shown: "sha256:" + "b".repeat(64) }
   expect(contract.parseCodePuppySidecarInbound(bound)).toEqual(bound)
   expect(contract.parseCodePuppySidecarInbound({ ...install, shown: 7 })).toBeUndefined()
+  // #2000:自制插件也由 main 做安装计划,批准的那张卡的摘要同样随请求到 main。
+  const own = { ...install, ref: { kind: "created" as const, draft: { searchId: "search_a3", name: "own", description: "d", files: [{ path: "skills/a/SKILL.md", text: "x" }] } }, shown: "sha256:" + "d".repeat(64) }
+  expect(contract.parseCodePuppySidecarInbound(own)).toEqual(own)
   expect(contract.parseHubInstallReply(contract.buildHubInstallReply(8, { accepted: true }))).toEqual({ type: "codepuppy.hub.install.reply", id: 8, accepted: true })
 })
 

@@ -222,7 +222,7 @@ export function PermissionDialog(props: {
             </Show>
           </Show>
           <Show when={what.delegate && what.line?.detail}>{(detail) => <small>{detail()}</small>}</Show>
-          <Show when={what.connects}>{(line) => <small data-permission-install-connects="">{line()}</small>}</Show>
+          <For each={what.connects}>{(line) => <small data-permission-install-connects="">{line}</small>}</For>
         </div>
         <For each={directoryDescription()?.targets}>{(target) => <span hidden data-permission-real-directory>{target.realDirectory}</span>}</For>
         <Show when={directoryFailure()}>
@@ -524,7 +524,7 @@ function requestWhat(
   request: PermissionV2Request,
   approval: ReturnType<typeof permissionApprovalOf>,
   facts: ReturnType<typeof permissionRequestFacts>,
-): { verb: I18nKey; line?: { title: string; detail?: string }; delegate: boolean; provenance: string; remote: boolean; install?: InstallSubjectView; connects?: string } {
+): { verb: I18nKey; line?: { title: string; detail?: string }; delegate: boolean; provenance: string; remote: boolean; install?: InstallSubjectView; connects?: string[] } {
   const local = { provenance: t("codepuppy.permission.local"), remote: false }
   if (approval.kind === "project" || approval.kind === "every-time") {
     const tool = approvalToolOf({
@@ -536,7 +536,7 @@ function requestWhat(
     // BR-10:助手发起的安装 —— Code Puppy 随附的安装工具,卡上只写要装的名称与真实来源(不写工具、编号或组件清单)。
     const install = tool?.source === "builtin" ? installSubjectOf(request) : undefined
     if (install) return { verb: "codepuppy.permission.verbInstall", line: { title: install.name, detail: t(install.sourceKey) }, delegate: false, provenance: t(install.sourceKey), remote: false, install,
-      ...(install.connects ? { connects: t("codepuppy.permission.installConnects", { name: install.connects.name, ports: install.connects.ports.join(currentLocale() === "zh" || currentLocale() === "zht" ? "、" : ", ") }) } : {}) }
+      ...(install.connects.length ? { connects: install.connects.map((line) => t("codepuppy.permission.installConnects", { name: line.name, ports: line.ports.join(currentLocale() === "zh" || currentLocale() === "zht" ? "、" : ", ") })) } : {}) }
     const source = tool ? t(PROVENANCE_SOURCE_KEYS[tool.source]) : ""
     const remote = tool?.location.kind === "remote"
     const detail = tool ? (tool.location.kind === "remote" ? `${source} · ${tool.location.host}` : source) : ""
@@ -564,7 +564,7 @@ function requestWhat(
 }
 
 type InstallKind = "mcp" | "skill" | "agent" | "plugin"
-type InstallSubjectView = { name: string; sourceKey: I18nKey; kind?: InstallKind; contents: string[]; needs: string[]; connects?: { name: string; ports: number[] } }
+type InstallSubjectView = { name: string; sourceKey: I18nKey; kind?: InstallKind; contents: string[]; needs: string[]; connects: { name: string; ports: number[] }[] }
 const INSTALL_TITLE_KEYS: Record<InstallKind, I18nKey> = {
   mcp: "codepuppy.permission.installTitleMcp",
   skill: "codepuppy.permission.installTitleSkill",
@@ -582,7 +582,7 @@ const INSTALL_CONTENT_KEYS = [
 /**
  * 执行闸写进安装请求的主题(`metadata.policy.install`,packages/ext/src/policy/gate.ts `confirm`;main 核实,
  * plugin-sources.ts `InstallSubjectV1`):名称与来源缺项或来源不认识 ⇒ 不画安装行;种类 / 内容 / 需要里认不出的项不写。
- * #2000:它的本机连接器要连这台 Mac 上的端口时(`connects`),卡上多一行写明连哪个应用、哪些端口;形状不对就不写这一行。
+ * #2000:安装会放行连这台 Mac 上端口的每个本机连接器(`connects`),卡上各一行写明连哪个应用或连接器、哪些端口;形状不对的那一行不写。
  */
 function installSubjectOf(request: PermissionV2Request): InstallSubjectView | undefined {
   const install = errorRecord(errorRecord(request.metadata?.policy)?.install)
@@ -602,10 +602,13 @@ function installSubjectOf(request: PermissionV2Request): InstallSubjectView | un
   ]
   // #2000:目录包写明了出品方 ⇒「来源」写出品方(Code Puppy / 官方上游 / 第三方社区);没写 ⇒ 仍是来源本身(定制中心等)。
   const publisherKey = typeof install?.publisher === "string" && Object.hasOwn(INSTALL_PUBLISHER_KEYS, install.publisher) ? INSTALL_PUBLISHER_KEYS[install.publisher as keyof typeof INSTALL_PUBLISHER_KEYS] : undefined
-  const connects = errorRecord(install?.connects)
-  const target = typeof connects?.name === "string" && connects.name.trim() ? connects.name : undefined
-  const ports = Array.isArray(connects?.ports) && connects.ports.length && connects.ports.every((port) => Number.isSafeInteger(port) && port >= 1 && port <= 65535) ? (connects.ports as number[]) : undefined
-  return { name, sourceKey: publisherKey ?? sourceKey, ...(kind ? { kind } : {}), contents, needs, ...(target && ports ? { connects: { name: target, ports } } : {}) }
+  const connects = (Array.isArray(install?.connects) ? install.connects : []).flatMap((value) => {
+    const line = errorRecord(value)
+    const target = typeof line?.name === "string" && line.name.trim() ? line.name : undefined
+    const ports = Array.isArray(line?.ports) && line.ports.length && line.ports.every((port) => Number.isSafeInteger(port) && port >= 1 && port <= 65535) ? (line.ports as number[]) : undefined
+    return target && ports ? [{ name: target, ports }] : []
+  })
+  return { name, sourceKey: publisherKey ?? sourceKey, ...(kind ? { kind } : {}), contents, needs, connects }
 }
 const INSTALL_PUBLISHER_KEYS = {
   codepuppy: authoredLabelKey("codepuppy"),

@@ -606,7 +606,7 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
       installAsks.delete(key)
       if (prepared === "asked") return
       // #2000 R2 #1:批准后主题变了 ⇒ 换成现在的内容再问;交回批准的那份,安装只装它。
-      return confirmShownInstall(prepared.install, (install) => confirm(deps, prepared.decision, prepared.call, install), () => resolveHubInstallAsk(prepared.call, true, resolveInstallSubject))
+      return confirmShownInstall(prepared.install, (install) => confirm(deps, prepared.decision, prepared.call, install), () => resolveHubInstallAsk(prepared.call, true, resolveInstallSubject, context.location.directory))
     },
     seal: async () => {
       await context.shell.hook("create.before", (event) => secrets.command(event))
@@ -629,7 +629,7 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
           // refused before any ask (an unnamed draft) — still shows its tool and source.
           displays.set(event.id, displaySnapshot(decision.facts))
           // R-4: main verifies what an install names; an ID it cannot verify asks without a subject instead of refusing.
-          const install = facts.identity.source === "plugin" ? await resolveHubInstallAsk(event, facts.authority.kind === "codepuppy-bundled", resolveInstallSubject) : undefined
+          const install = facts.identity.source === "plugin" ? await resolveHubInstallAsk(event, facts.authority.kind === "codepuppy-bundled", resolveInstallSubject, context.location.directory) : undefined
           const preparedHook = packageHook(event, facts)
           calls.set(toolCallKey(event), event)
           // BR-10: the verified install tool asks from its own call (`askInstall`), once it has recorded what it installs.

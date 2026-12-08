@@ -216,9 +216,11 @@ test("#1994 R-4 the install approval card's subject is the one main verifies ove
   expect(await createHubBridge(undefined).resolveInstallSubject("package:github")).toBeUndefined()
 })
 
-// #2000 (owner 2026-12-08): the port and setup declared for a local connector cross with the install request; the card's line
-// (which app, which ports) crosses with main's subject, and a catalog connector's ports with its candidate. Malformed ones do not.
-test("#2000 a declared local connector crosses the port with the install; the card's connects line with the subject", async () => {
+// #2000 (owner 2026-12-08): the port and setup declared for a local connector cross with the install request; the card asks main
+// for the plan of the same call (ID or own plugin draft, scope, folder, declaration); the card's lines (which app or connector,
+// which ports — one per connector the plan grants) cross with main's subject, and a catalog connector's ports with its candidate.
+// Malformed ones do not.
+test("#2000 a declared local connector crosses the port with the install; the card's connects lines with the subject", async () => {
   const { buildHubInstallSubjectReply, buildSourcesSearchReply } = await import("../../ui-mac/src/main/codepuppy-sidecar-messages")
   const wire = fakePort()
   const bridge = createHubBridge(wire.port, { log: () => {} })
@@ -230,32 +232,45 @@ test("#2000 a declared local connector crosses the port with the install; the ca
   for (const connector of [{ loopbackPorts: [0] }, { loopbackPorts: [9876, 9876] }, { setup: { app: setup.app, steps: [] } }, { loopbackPorts: [9876], shell: "x" }, "9876"])
     expect(parseCodePuppySidecarInbound({ ...sent, connector })).toBeUndefined()
   const digest = "sha256:" + "c".repeat(64)
-  const subject = { name: "Sketchpad MCP", source: "mcp-registry" as const, connects: { name: "Sketchpad", ports: [9876] } }
-  const named = bridge.resolveInstallSubject("cand_sketch")
-  wire.deliver(buildHubInstallSubjectReply(2, { ok: true, subject, referenceDigest: digest }))
+  const lastId = () => (wire.sent.at(-1) as { id: number }).id
+  const subject = { name: "Sketchpad MCP", source: "mcp-registry" as const, connects: [{ name: "Sketchpad", ports: [9876] }, { name: "paint", ports: [8000] }] }
+  const call = { scope: "this-project" as const, directory: "/work/a", connector: { loopbackPorts: [9876] } }
+  const named = bridge.resolveInstallSubject("cand_sketch", call)
+  expect(parseCodePuppySidecarInbound(wire.sent.at(-1))).toEqual({ type: "codepuppy.hub.install-subject.request", id: lastId(), ref: "cand_sketch", ...call })
+  wire.deliver(buildHubInstallSubjectReply(lastId(), { ok: true, subject, referenceDigest: digest }))
   expect(await named).toEqual({ subject, referenceDigest: digest })
-  for (const [id, connects] of [[3, { name: "Sketchpad", ports: [70000] }], [4, { name: "", ports: [9876] }], [5, { name: "Sketchpad", ports: [9876], host: "0.0.0.0" }]] as const) {
+  for (const connects of [[{ name: "Sketchpad", ports: [70000] }], [{ name: "", ports: [9876] }], [{ name: "Sketchpad", ports: [9876], host: "0.0.0.0" }], { name: "Sketchpad", ports: [9876] }, []] as const) {
     const forged = bridge.resolveInstallSubject("cand_sketch")
-    wire.deliver(buildHubInstallSubjectReply(id, { ok: true, subject: { ...subject, connects } as never, referenceDigest: digest }))
+    wire.deliver(buildHubInstallSubjectReply(lastId(), { ok: true, subject: { ...subject, connects } as never, referenceDigest: digest }))
     expect(await forged).toBeUndefined()
   }
+  // #2000 review: the user's own plugin is planned by main as well; its subject is `created`. A malformed draft is not sent on.
+  const draft = { searchId: "search_main", name: "sketchpad-bridge", description: "Drive Sketchpad", files: [{ path: ".mcp.json", text: "{}" }] }
+  const own = { name: "sketchpad-bridge", source: "created" as const, listed: true as const, connects: [{ name: "Sketchpad", ports: [7000] }] }
+  const planned = bridge.resolveInstallSubject({ kind: "created", draft })
+  expect(parseCodePuppySidecarInbound(wire.sent.at(-1))).toEqual({ type: "codepuppy.hub.install-subject.request", id: lastId(), ref: { kind: "created", draft } })
+  wire.deliver(buildHubInstallSubjectReply(lastId(), { ok: true, subject: own, referenceDigest: digest }))
+  expect(await planned).toEqual({ subject: own, referenceDigest: digest })
+  for (const ref of [{ kind: "created", draft: { ...draft, files: [{ path: 1 }] } }, { kind: "created", draft, extra: 1 }, { kind: "id", id: "cand_sketch" }])
+    expect(parseCodePuppySidecarInbound({ type: "codepuppy.hub.install-subject.request", id: 54, ref })).toBeUndefined()
+  expect(parseCodePuppySidecarInbound({ type: "codepuppy.hub.install-subject.request", id: 54, ref: "cand_sketch", scope: "everywhere" })).toBeUndefined()
   // #2000 review: a candidate that installs as a catalog listing says so (`listed`), and nothing else does.
   const asListing = { ...subject, listed: true as const }
   const viaListing = bridge.resolveInstallSubject("cand_sketch")
-  wire.deliver(buildHubInstallSubjectReply(6, { ok: true, subject: asListing, referenceDigest: digest }))
+  wire.deliver(buildHubInstallSubjectReply(lastId(), { ok: true, subject: asListing, referenceDigest: digest }))
   expect(await viaListing).toEqual({ subject: asListing, referenceDigest: digest })
-  for (const [id, flag] of [[7, false], [8, "yes"]] as const) {
+  for (const flag of [false, "yes"] as const) {
     const forged = bridge.resolveInstallSubject("cand_sketch")
-    wire.deliver(buildHubInstallSubjectReply(id, { ok: true, subject: { ...subject, listed: flag } as never, referenceDigest: digest }))
+    wire.deliver(buildHubInstallSubjectReply(lastId(), { ok: true, subject: { ...subject, listed: flag } as never, referenceDigest: digest }))
     expect(await forged).toBeUndefined()
   }
   const result = { searchId: "search_main", query: "sketchpad", sources: [{ source: "catalog" as const, status: "ok" as const, matched: 1, skipped: 0 }], candidates: [] }
   const listed = { id: "mcp:sketchpad", source: "catalog" as const, name: "sketchpad", displayName: "Sketchpad", description: "", kind: "mcp" as const, runs: "local" as const, needsLogin: false, setup, loopbackPorts: [9876], upstream: { version: "1.0.0" } }
   const search = bridge.search({ directory: "/work/a", query: "sketchpad" })
-  wire.deliver(buildSourcesSearchReply(9, { result: { ...result, candidates: [listed] } }))
+  wire.deliver(buildSourcesSearchReply(lastId(), { result: { ...result, candidates: [listed] } }))
   expect(await search).toEqual({ ok: true, result: { ...result, candidates: [listed] } })
   const forgedPorts = bridge.search({ directory: "/work/a", query: "sketchpad" })
-  wire.deliver(buildSourcesSearchReply(10, { result: { ...result, candidates: [{ ...listed, loopbackPorts: [-1] }] } }))
+  wire.deliver(buildSourcesSearchReply(lastId(), { result: { ...result, candidates: [{ ...listed, loopbackPorts: [-1] }] } }))
   expect(await forgedPorts).toMatchObject({ ok: false, reason: "error" })
 })
 

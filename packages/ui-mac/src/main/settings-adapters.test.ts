@@ -218,6 +218,15 @@ describe("Settings typed adapter", () => {
     expect(adapter.validate({ ...settings(), models: { newChat: "", extra: true } })).toEqual({ ok: false, code: "invalid-input" })
   })
 
+  test("#2000 memory.maxItems: a whole number from 1 to 40 (default 5); anything else is refused", () => {
+    const adapter = createSettingsAdapter(file)
+    expect(settings().memory.maxItems).toBe(5)
+    for (const maxItems of [1, 5, 40])
+      expect(adapter.validate({ ...settings(), memory: { inject: true, maxItems } }), String(maxItems)).toEqual({ ok: true })
+    for (const maxItems of [0, 41, 2.5, "5", null])
+      expect(adapter.validate({ ...settings(), memory: { inject: true, maxItems } }), String(maxItems)).toEqual({ ok: false, code: "invalid-input" })
+  })
+
   test("save is durable before success and a child process reopens the authoritative value", () => {
     writeAuthority(file, undefined, { unrelated: { preserved: true } })
     const first = createSettingsAdapter(file)

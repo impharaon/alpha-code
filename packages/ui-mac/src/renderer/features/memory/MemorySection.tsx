@@ -11,6 +11,7 @@ import {
   IconButton,
   InlineNotice,
   Input,
+  NumberStepper,
   SegmentedControl,
   SettingGroup,
   SettingRow,
@@ -21,6 +22,7 @@ import {
   toast,
 } from "../../design-system"
 import { memoryProjectKey, memoryService, type MemoryItem, type MemoryScope } from "../../services/memory"
+import { MEMORY_CONTEXT_MAX_ITEMS } from "../../../shared/memory-context"
 import { settingsStore, type SettingsStore } from "../settings"
 
 type MemoryScopeOption = MemoryScope["kind"]
@@ -54,6 +56,33 @@ function UseMemoryRow(props: { settings: SettingsStore }) {
               checked={current().memory.inject}
               ariaLabel="在对话中使用记忆"
               onChange={(inject) => void props.settings.commit("memory.inject", (value) => ({ ...value, memory: { ...value.memory, inject } }))}
+            />
+          }
+        />
+      )}
+    </Show>
+  )
+}
+
+/** 每次最多带入(样张 #settings-memory-storage,默认 5 条):本项目的先、所有项目的后,新的在前。 */
+function MaxItemsRow(props: { settings: SettingsStore }) {
+  const row = () => props.settings.row("memory.maxItems")
+  return (
+    <Show when={props.settings.value()}>
+      {(current) => (
+        <SettingRow
+          title="每次最多带入"
+          status={row().status}
+          error={row().error}
+          onRetry={() => props.settings.retry("memory.maxItems")}
+          control={
+            <NumberStepper
+              label="每次最多带入"
+              unit="条"
+              min={1}
+              max={MEMORY_CONTEXT_MAX_ITEMS}
+              value={current().memory.maxItems}
+              onChange={(maxItems) => void props.settings.commit("memory.maxItems", (value) => ({ ...value, memory: { ...value.memory, maxItems } }))}
             />
           }
         />
@@ -130,6 +159,7 @@ export function MemorySection(props: { projectDirectory?: string; settings?: Set
         }
       >
         <UseMemoryRow settings={settings} />
+        <MaxItemsRow settings={settings} />
       </SettingGroup>
       <Show when={candidates().length > 0}>
         <div class="cp-memory__notice">

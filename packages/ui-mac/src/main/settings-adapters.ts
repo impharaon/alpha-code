@@ -1,5 +1,6 @@
 import { readdirSync } from "node:fs"
 
+import { MEMORY_CONTEXT_MAX_ITEMS } from "../shared/memory-context"
 import { packagesStore } from "./packages-store/service"
 import { layoutPaths } from "./user-data-layout"
 import { writeLayerFile } from "./layer-file"
@@ -181,6 +182,8 @@ function decodeSettings(value: unknown, allowMissing: boolean): CodePuppySetting
     allowMissing,
   )
   const memory = decodeBooleans(root.memory, ["inject"], CODEPUPPY_SETTINGS_DEFAULTS.memory, allowMissing)
+  const memorySource = group(root.memory, allowMissing)
+  const maxItems = memorySource ? numberValue(memorySource, "maxItems", CODEPUPPY_SETTINGS_DEFAULTS.memory.maxItems, allowMissing) : INVALID
   const notifications = decodeBooleans(
     root.notifications,
     ["agent", "permissions", "errors"],
@@ -190,13 +193,14 @@ function decodeSettings(value: unknown, allowMissing: boolean): CodePuppySetting
   const sounds = decodeSounds(root.sounds, allowMissing)
   const models = decodeModels(root.models, allowMissing)
   if (!general || !appearance || !keybinds || !permissions || !memory || !models || !notifications || !sounds) return
-  if (root.memory !== undefined && !keysAllowed(root.memory as Record<string, unknown>, ["inject"])) return
+  if (root.memory !== undefined && !keysAllowed(root.memory as Record<string, unknown>, ["inject", "maxItems"])) return
+  if (maxItems === INVALID || maxItems < 1 || maxItems > MEMORY_CONTEXT_MAX_ITEMS) return
   return {
     general,
     appearance,
     keybinds,
     permissions: { autoApprove: permissions.autoApprove },
-    memory: { inject: memory.inject },
+    memory: { inject: memory.inject, maxItems },
     models,
     notifications: {
       agent: notifications.agent,

@@ -6,7 +6,7 @@ import { BrowserWindow, ipcMain, shell } from "electron"
 import { codepuppyUserWorkspaceDir, ensureUserWorkspaceDir } from "./codepuppy-user-workspace"
 import { createMemoryStore, type MemoryStore } from "./codepuppy-memory"
 import type { MemoryUpsertInput } from "../shared/domain-services"
-import { MEMORY_CONTEXT_DIR } from "../shared/memory-context"
+import { MEMORY_CONTEXT_DIR, MEMORY_DEFAULT_MAX_ITEMS } from "../shared/memory-context"
 import { onSettingsWritten, readSettingsValue } from "./settings-ipc"
 
 export const MEMORY_DIRNAME = "Memory"
@@ -59,13 +59,14 @@ export function registerMemoryIpc(input: { isAppRenderer: (id: number) => boolea
     memoryDir,
     contextDir: () => path.join(input.globalRoot(), MEMORY_CONTEXT_DIR),
     injectEnabled: () => readSettingsValue()?.memory.inject ?? true,
+    maxItems: () => readSettingsValue()?.memory.maxItems ?? MEMORY_DEFAULT_MAX_ITEMS,
   })
   const changed = () => {
     for (const win of BrowserWindow.getAllWindows())
       if (!win.webContents.isDestroyed() && input.isAppRenderer(win.webContents.id)) win.webContents.send("memory-changed")
   }
   const watcher = watchMemory({ store, dir: memoryDir, changed })
-  // 「在对话中使用记忆」改了:按新开关重渲带入的那份文件(下一次请求即生效)。
+  // 「在对话中使用记忆」「每次最多带入」改了:按新设置重渲带入的那份文件与条数(下一次请求即生效)。
   onSettingsWritten(() => {
     try {
       store.render()

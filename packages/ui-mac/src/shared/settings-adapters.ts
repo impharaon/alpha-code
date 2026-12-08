@@ -38,6 +38,8 @@ export type CodePuppySettings = {
   /** #2000 样张 #settings-memory-storage:长期记忆带不带进对话(关了 main 把带入的那份写空)。 */
   memory: {
     inject: boolean
+    /** 每次对话最多带入几条(1–40);main 写进渲染目录的 limit.json,ext 读时按它截。 */
+    maxItems: number
   }
   /** #2000 样张 #settings-models-byok:新对话默认模型,`服务商 id/模型 id`;空 = 自动(平台声明的默认)。 */
   models: {
@@ -85,6 +87,7 @@ export const CODEPUPPY_SETTINGS_DEFAULTS: CodePuppySettings = {
   },
   memory: {
     inject: true,
+    maxItems: 5,
   },
   models: {
     newChat: "",

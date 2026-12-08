@@ -751,6 +751,14 @@ describe("MemoryStoragePage 与 ContextMeter", () => {
     await flush(10)
     expect(settingsValue.memory.inject).toBe(false)
 
+    // 每次最多带入:默认 5 条,步进即写进设置。
+    const maxItems = [...host.querySelectorAll(".sr-row")].find((row) => text(row).startsWith("每次最多带入"))!
+    expect((maxItems.querySelector("input") as HTMLInputElement).value).toBe("5")
+    expect(text(maxItems)).toContain("条")
+    click(maxItems.querySelector('[aria-label="增加 每次最多带入"]'))
+    await flush(10)
+    expect(settingsValue.memory.maxItems).toBe(6)
+
     // 新记忆提示 → 查看:焦点落在那条的「确认」上。
     expect(text(host.querySelector(".cp-memory__notice"))).toContain("有 1 条来自对话的新记忆等你确认")
     click(byText(host.querySelector(".cp-memory__notice")!, "button", "查看"))

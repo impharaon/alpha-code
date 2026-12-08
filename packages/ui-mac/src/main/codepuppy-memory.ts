@@ -18,7 +18,7 @@ import type {
   MemoryScope,
   MemoryUpsertInput,
 } from "../shared/domain-services"
-import { MEMORY_CONTEXT_HEADER, MEMORY_CONTEXT_MAX_BYTES, MEMORY_CONTEXT_MAX_ITEMS, MEMORY_USER_PRIVATE_KEY } from "../shared/memory-context"
+import { MEMORY_CONTEXT_HEADER, MEMORY_CONTEXT_ITEM_MARK, MEMORY_CONTEXT_LIMIT_FILE, MEMORY_CONTEXT_MAX_BYTES, MEMORY_CONTEXT_MAX_ITEMS, MEMORY_DEFAULT_MAX_ITEMS, MEMORY_USER_PRIVATE_KEY } from "../shared/memory-context"
 import { memoryContextFileName } from "../shared/memory-context-file"
 
 // 渲染文件只装用户的字;「这是背景、不是指令」那句是 alpha 的字,由 ext 的登记外框 `user.memory-context` 加(ADR-045 §2、REQ-157)。
@@ -74,7 +74,8 @@ const ioFailure = (error: unknown) => failure("io", error instanceof Error ? err
 
 type Entry = { item: MemoryItem; body: string; file: string }
 
-export function createMemoryStore(deps: { memoryDir: () => string; contextDir: () => string; injectEnabled?: () => boolean }) {
+/** `maxItems`:每次对话最多带入几条(设置「每次最多带入」);渲染时写进 limit.json,ext 读两份文件时按它截。 */
+export function createMemoryStore(deps: { memoryDir: () => string; contextDir: () => string; injectEnabled?: () => boolean; maxItems?: () => number }) {
 
   function scan(): Entry[] {
     const dir = deps.memoryDir()
@@ -136,6 +137,7 @@ export function createMemoryStore(deps: { memoryDir: () => string; contextDir: (
       /* 目录还没建:没有旧文件要清。 */
     }
     const written: string[] = []
+    writeAtomic(path.join(contextDir, MEMORY_CONTEXT_LIMIT_FILE), `${JSON.stringify({ maxItems: deps.maxItems?.() ?? MEMORY_DEFAULT_MAX_ITEMS })}\n`)
     for (const key of keys) {
       const chosen = entries.filter((entry) =>
         key === MEMORY_USER_PRIVATE_KEY ? entry.item.scope.kind === "user-private" : entry.item.scope.kind === "project" && entry.item.scope.projectKey === key,
@@ -144,7 +146,7 @@ export function createMemoryStore(deps: { memoryDir: () => string; contextDir: (
       let bytes = 0
       for (const entry of chosen) {
         if (blocks.length >= MEMORY_CONTEXT_MAX_ITEMS) break
-        const block = `## ${entry.item.title} [${entry.item.id}]\n${entry.body.trim()}\n`
+        const block = `${MEMORY_CONTEXT_ITEM_MARK}\n## ${entry.item.title} [${entry.item.id}]\n${entry.body.trim()}\n`
         const size = Buffer.byteLength(block)
         if (bytes + size > MEMORY_CONTEXT_MAX_BYTES) break
         blocks.push(block)

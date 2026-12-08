@@ -109,8 +109,8 @@ test("turning 在对话中使用记忆 off in settings empties what goes into co
   await call("memory-upsert", { title: "私人", body: "我叫 Jin。", scope: { kind: "user-private" } })
   expect(contextOf("/repo/a")).toContain("用两个空格缩进。")
   const setInject = async (inject: boolean) => {
-    const read = (await call<{ ok: boolean; value: { memory: { inject: boolean } }; revision: string }>("settings-read"))
-    const written = await call<{ ok: boolean }>("settings-write", { value: { ...read.value, memory: { inject } }, expectedRevision: read.revision })
+    const read = (await call<{ ok: boolean; value: { memory: { inject: boolean; maxItems: number } }; revision: string }>("settings-read"))
+    const written = await call<{ ok: boolean }>("settings-write", { value: { ...read.value, memory: { ...read.value.memory, inject } }, expectedRevision: read.revision })
     expect(written.ok).toBe(true)
   }
   await setInject(false)
@@ -120,4 +120,23 @@ test("turning 在对话中使用记忆 off in settings empties what goes into co
   await setInject(true)
   expect(contextOf("/repo/a")).toContain("用两个空格缩进。")
   expect(contextOf(MEMORY_USER_PRIVATE_KEY)).toContain("我叫 Jin。")
+})
+
+// #2000 样张 #settings-memory-storage「每次最多带入 N 条」:设置写下去 ⇒ 下一次对话读到的条数跟着变(本项目的先、新的在前)。
+test("每次最多带入 in settings caps how many memories the next conversation reads (this project first, newest first)", async () => {
+  registerSettingsIpcHandlers()
+  const { readMemoryContext } = await import("../shared/memory-context-file")
+  for (const n of [1, 2, 3]) {
+    const saved = await call<{ ok: true; item: MemoryItem }>("memory-upsert", { title: `项目 ${n}`, body: `CP-P${n}`, scope: { kind: "project", projectKey: "/repo/a" } })
+    const at = new Date(Date.UTC(2026, 11, 1, 0, 0, n))
+    fs.utimesSync(path.join(workspace, saved.item.relPath), at, at)
+  }
+  await call("memory-upsert", { title: "私人", body: "CP-U1", scope: { kind: "user-private" } })
+  const read = await call<{ ok: boolean; value: { memory: { inject: boolean; maxItems: number } }; revision: string }>("settings-read")
+  expect(read.value.memory.maxItems).toBe(5)
+  const carried = () => readMemoryContext(path.join(globalRoot, "memory-context"), "/repo/a").match(/CP-[PU]\d/g)
+  expect(carried()).toEqual(["CP-P3", "CP-P2", "CP-P1", "CP-U1"])
+  const written = await call<{ ok: boolean }>("settings-write", { value: { ...read.value, memory: { ...read.value.memory, maxItems: 2 } }, expectedRevision: read.revision })
+  expect(written.ok).toBe(true)
+  expect(carried()).toEqual(["CP-P3", "CP-P2"])
 })

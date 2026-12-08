@@ -442,3 +442,27 @@ test("#2000 hub_install and hub_create declare a local connector's port: the car
     { ref: { kind: "created", draft: { name: "sketchpad-bridge" } }, connector: { loopbackPorts: [9876] } },
   ])
 })
+
+// #2000 review: a candidate that installs as a catalog listing (`listed`) is granted the listing's ports, so the card keeps
+// main's line for them and never shows the ports the assistant declared.
+test("#2000 a candidate that installs as a catalog listing keeps the listing's ports on the card", async () => {
+  const listed = { subject: { name: "Sketchpad MCP", source: "mcp-registry" as const, listed: true as const, connects: { name: "Sketchpad", ports: [7000] } }, referenceDigest: "sha256:" + "4".repeat(64) }
+  const bare = { subject: { name: "Sketchpad MCP", source: "mcp-registry" as const, listed: true as const }, referenceDigest: "sha256:" + "5".repeat(64) }
+  const resolve = async (id: string) => (id === "cand_listed" ? listed : id === "cand_bare" ? bare : undefined)
+  expect(await resolveHubInstallAsk({ tool: "codepuppy_hub_install", input: { id: "cand_listed", loopbackPorts: [9876] } }, true, resolve)).toEqual({ subject: listed.subject })
+  expect(await resolveHubInstallAsk({ tool: "codepuppy_hub_install", input: { id: "cand_bare", loopbackPorts: [9876] } }, true, resolve)).toEqual({ subject: bare.subject })
+})
+
+// #2000 review: a refused declaration tells the assistant why in plain words it can act on; main's other details stay out.
+test("#2000 refused declarations say why: no single local connector, or a malformed port or setup", async () => {
+  const { ONE_LOCAL_CONNECTOR_NEEDED } = await import("../../ui-mac/src/shared/plugin-install")
+  const context = contextWith(async () => {})
+  const refused = (detail: string) => bridgeWith({ views: [view([])], record: { requestId: "request_declared", stage: "failed", outcome: { ok: false, code: "invalid-draft", detail } } }).bridge
+  const none = await tools(refused(ONE_LOCAL_CONNECTOR_NEEDED), context.context).codepuppy_hub_install!.execute({ id: "cand_skills", loopbackPorts: [9876] }, context.ctx)
+  expect(contentOf(none)).toBe("not installed: invalid-draft; loopbackPorts and setup go on a package with exactly one local MCP server, and this one has none or more than one. Install it without them, or build your own plugin with a single local server")
+  const other = await tools(refused("Created plugin draft is invalid at /private/tmp/x"), context.context).codepuppy_hub_install!.execute({ id: "cand_skills" }, context.ctx)
+  expect(contentOf(other)).toBe("not installed: invalid-draft")
+  const malformed = "not installed: invalid-connector; loopbackPorts must list different port numbers from 1 to 65535, and setup may hold only app { name, bundle like Name.app, brewCask }, addon { command as a list of words } and finalStep as one plain sentence. Correct them and call again"
+  await expect(resolveHubInstallAsk({ tool: "codepuppy_hub_install", input: { id: "cand_sketch", loopbackPorts: [0] } }, true, async () => undefined)).rejects.toThrow(malformed)
+  await expect(tools(refused(""), context.context).codepuppy_hub_create!.execute({ searchId: "search_main", name: "n", description: "d", files: [], setup: { steps: [] } }, context.ctx)).rejects.toThrow(malformed)
+})

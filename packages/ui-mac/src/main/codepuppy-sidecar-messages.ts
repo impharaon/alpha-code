@@ -182,7 +182,7 @@ export function validInstallConnects(value: unknown): value is InstallConnects {
   return isRecord(value) && onlyKeys(value, ["name", "ports"]) && isText(value.name, 512) && validLoopbackPorts(value.ports)
 }
 export type HubInstallSubjectReplyMessage =
-  | { type: "codepuppy.hub.install-subject.reply"; id: number; ok: true; subject: { name: string; source: PluginSourceIdV1; connects?: InstallConnects }; referenceDigest: string }
+  | { type: "codepuppy.hub.install-subject.reply"; id: number; ok: true; subject: { name: string; source: PluginSourceIdV1; connects?: InstallConnects; listed?: true }; referenceDigest: string }
   | { type: "codepuppy.hub.install-subject.reply"; id: number; ok: false; code: "unknown_entry" | "unavailable" }
 export type ReloadReportMessage = {
   type: "codepuppy.reload.report"
@@ -657,7 +657,7 @@ export function buildHubDiagnosticsReply(id: number, result: { report: Extension
 }
 export function buildHubInstallSubjectReply(
   id: number,
-  result: { ok: true; subject: { name: string; source: PluginSourceIdV1; connects?: InstallConnects }; referenceDigest: string } | { ok: false; code: "unknown_entry" | "unavailable" },
+  result: { ok: true; subject: { name: string; source: PluginSourceIdV1; connects?: InstallConnects; listed?: true }; referenceDigest: string } | { ok: false; code: "unknown_entry" | "unavailable" },
 ): HubInstallSubjectReplyMessage {
   return { type: "codepuppy.hub.install-subject.reply", id, ...result }
 }
@@ -690,7 +690,8 @@ export function parseHubInstallSubjectReply(value: unknown): HubInstallSubjectRe
   const subject = value.subject
   if (value.ok !== true || !isRecord(subject) || !isText(subject.name, 512) || !isPluginSourceId(subject.source) || !isText(value.referenceDigest, 128)) return
   if (subject.connects !== undefined && !validInstallConnects(subject.connects)) return
-  return { type: "codepuppy.hub.install-subject.reply", id: value.id, ok: true, subject: { name: subject.name, source: subject.source, ...(subject.connects ? { connects: subject.connects } : {}) }, referenceDigest: value.referenceDigest }
+  if (subject.listed !== undefined && subject.listed !== true) return
+  return { type: "codepuppy.hub.install-subject.reply", id: value.id, ok: true, subject: { name: subject.name, source: subject.source, ...(subject.connects ? { connects: subject.connects } : {}), ...(subject.listed ? { listed: true as const } : {}) }, referenceDigest: value.referenceDigest }
 }
 
 export function buildHubRequestQuery(id: number, requestId: string): HubRequestQueryMessage {

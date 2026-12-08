@@ -90,9 +90,10 @@ export type BridgeFailure = { ok: false; reason: "unavailable" | "timeout" | "er
 
 /**
  * BR-10:审批卡上「要装什么」—— main 在搜索结果里给出的名称与真实来源(自制插件为 `created`)。
- * #2000:它的本机连接器要连这台 Mac 上的端口时,`connects` 是卡上多出的那一行(连哪个应用、哪些端口)。
+ * #2000:它的本机连接器要连这台 Mac 上的端口时,`connects` 是卡上多出的那一行(连哪个应用、哪些端口);
+ * `listed` = 这个候选会按定制中心里同一个条目安装,端口只按该条目自己声明的给。
  */
-export type HubInstallSubject = { readonly name: string; readonly source: PluginSourceIdV1 | "created"; readonly connects?: { readonly name: string; readonly ports: readonly number[] } }
+export type HubInstallSubject = { readonly name: string; readonly source: PluginSourceIdV1 | "created"; readonly connects?: { readonly name: string; readonly ports: readonly number[] }; readonly listed?: true }
 
 type VideoAction = VideoBridgeRequest extends infer Request ? Request extends VideoBridgeRequest ? Omit<Request,"type"|"id"> : never : never
 

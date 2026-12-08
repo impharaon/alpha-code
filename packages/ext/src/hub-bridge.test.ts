@@ -239,13 +239,23 @@ test("#2000 a declared local connector crosses the port with the install; the ca
     wire.deliver(buildHubInstallSubjectReply(id, { ok: true, subject: { ...subject, connects } as never, referenceDigest: digest }))
     expect(await forged).toBeUndefined()
   }
+  // #2000 review: a candidate that installs as a catalog listing says so (`listed`), and nothing else does.
+  const asListing = { ...subject, listed: true as const }
+  const viaListing = bridge.resolveInstallSubject("cand_sketch")
+  wire.deliver(buildHubInstallSubjectReply(6, { ok: true, subject: asListing, referenceDigest: digest }))
+  expect(await viaListing).toEqual({ subject: asListing, referenceDigest: digest })
+  for (const [id, flag] of [[7, false], [8, "yes"]] as const) {
+    const forged = bridge.resolveInstallSubject("cand_sketch")
+    wire.deliver(buildHubInstallSubjectReply(id, { ok: true, subject: { ...subject, listed: flag } as never, referenceDigest: digest }))
+    expect(await forged).toBeUndefined()
+  }
   const result = { searchId: "search_main", query: "sketchpad", sources: [{ source: "catalog" as const, status: "ok" as const, matched: 1, skipped: 0 }], candidates: [] }
   const listed = { id: "mcp:sketchpad", source: "catalog" as const, name: "sketchpad", displayName: "Sketchpad", description: "", kind: "mcp" as const, runs: "local" as const, needsLogin: false, setup, loopbackPorts: [9876], upstream: { version: "1.0.0" } }
   const search = bridge.search({ directory: "/work/a", query: "sketchpad" })
-  wire.deliver(buildSourcesSearchReply(6, { result: { ...result, candidates: [listed] } }))
+  wire.deliver(buildSourcesSearchReply(9, { result: { ...result, candidates: [listed] } }))
   expect(await search).toEqual({ ok: true, result: { ...result, candidates: [listed] } })
   const forgedPorts = bridge.search({ directory: "/work/a", query: "sketchpad" })
-  wire.deliver(buildSourcesSearchReply(7, { result: { ...result, candidates: [{ ...listed, loopbackPorts: [-1] }] } }))
+  wire.deliver(buildSourcesSearchReply(10, { result: { ...result, candidates: [{ ...listed, loopbackPorts: [-1] }] } }))
   expect(await forgedPorts).toMatchObject({ ok: false, reason: "error" })
 })
 

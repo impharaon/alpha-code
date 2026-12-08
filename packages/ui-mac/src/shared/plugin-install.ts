@@ -3,6 +3,8 @@ export type EffectScopeV1 = { kind: "all-projects" } | { kind: "project"; direct
 export type CreatedPluginDraftV1 = { searchId: string; name: string; description: string; files: { path: string; text: string }[] }
 /** #2000: what the installer declares for the package's one local connector (a source candidate's or the user's own plugin's). */
 export type ConnectorDeclarationV1 = { loopbackPorts?: number[]; setup?: ConnectorSetup }
+/** #2000: main's refusal when a declaration has no single local connector to go on; the assistant receives it as written. */
+export const ONE_LOCAL_CONNECTOR_NEEDED = "loopbackPorts and setup go on a package with exactly one local MCP server, and this one has none or more than one. Install it without them, or build your own plugin with a single local server"
 export type InstallSourceRefV1 = { kind: "catalog"; catalogId: string } | { kind: "candidate"; candidateId: string; connector?: ConnectorDeclarationV1 } | { kind: "folder" } | { kind: "created"; draft: CreatedPluginDraftV1; connector?: ConnectorDeclarationV1 }
 export type InstallRequestV1 = { requestId: string; source: InstallSourceRefV1; effect: EffectScopeV1; via: "hub" | "chat" }
 export type NotRunningReasonV1 = "kind-not-supported-yet" | "needs-plugin-files" | "unresolved-app-id" | "native-js-plugin" | "invalid-definition" | "missing-entry" | "unavailable-trigger" | "unsupported-host-capability" | "unsupported-setting"

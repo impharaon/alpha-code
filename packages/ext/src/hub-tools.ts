@@ -1,4 +1,4 @@
-import type { CreatedPluginDraftV1 } from "../../ui-mac/src/shared/plugin-install"
+import { ONE_LOCAL_CONNECTOR_NEEDED, type CreatedPluginDraftV1 } from "../../ui-mac/src/shared/plugin-install"
 import { randomUUID } from "node:crypto"
 import type { Plugin } from "@opencode/plugin"
 import type { Info as ToolInfo, ToolContext } from "@opencode/plugin/promise/tool"
@@ -64,7 +64,7 @@ export async function resolveHubInstallAsk(
   const resolved = typeof input?.id === "string" ? await resolve(input.id).catch(() => undefined) : undefined
   return resolved ? { subject: declaredSubject(resolved.subject, connector) } : {}
 }
-const INVALID_CONNECTOR = "not installed: invalid-connector; loopbackPorts are distinct ports from 1 to 65535, setup is { app: { name, bundle, brewCask }, addon: { command }, finalStep }"
+const INVALID_CONNECTOR = "not installed: invalid-connector; loopbackPorts must list different port numbers from 1 to 65535, and setup may hold only app { name, bundle like Name.app, brewCask }, addon { command as a list of words } and finalStep as one plain sentence. Correct them and call again"
 /** #2000: what the call declares for the package's one local connector; malformed ⇒ refused before the card. */
 function connectorOf(input: { loopbackPorts?: unknown; setup?: unknown } | undefined): ConnectorDeclaration | undefined {
   const declared = connectorDeclarationOf(input ?? {})
@@ -73,10 +73,11 @@ function connectorOf(input: { loopbackPorts?: unknown; setup?: unknown } | undef
 }
 /**
  * #2000 (owner 2026-12-08): ports declared for a source candidate's or the user's own plugin's local connector go on the install
- * card — 「它会连接本机的 <应用或连接器>（端口 N）」. A catalog entry is listed with its own; main names those.
+ * card — 「它会连接本机的 <应用或连接器>（端口 N）」. A catalog entry, or a candidate that installs as one (`listed`), is granted
+ * its own; main names those.
  */
 export function declaredSubject(subject: HubInstallSubject, connector: ConnectorDeclaration | undefined): HubInstallSubject {
-  if (subject.source === "catalog" || !connector?.loopbackPorts) return subject
+  if (subject.source === "catalog" || subject.listed || !connector?.loopbackPorts) return subject
   return { ...subject, connects: { name: connector.setup?.app?.name ?? subject.name, ports: connector.loopbackPorts } }
 }
 export const HUB_INSTALL_OUTCOME = {
@@ -154,7 +155,8 @@ export function createHubTools(bridge: HubBridge, context: HubToolContext, askIn
         ...(record.packageId ? { packageId: record.packageId } : {}),
       }
       if (!outcome) return result(HUB_INSTALL_OUTCOME.submitted, identity)
-      if (!outcome.ok) return result("not installed: " + outcome.code, identity)
+      // #2000: main's reason for refusing a declaration is the one detail the assistant needs to act on; others stay codes.
+      if (!outcome.ok) return result("not installed: " + outcome.code + (outcome.detail === ONE_LOCAL_CONNECTOR_NEEDED ? "; " + outcome.detail : ""), identity)
       const after = await viewOf(ctx)
       const rows = after.ok
         ? after.view.rows.filter(

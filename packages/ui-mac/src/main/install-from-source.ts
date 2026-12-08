@@ -3,7 +3,7 @@ import { join } from "node:path"
 import { sourceOf, sourceIdentity } from "./package-source"
 export { sourceOf, pluginContentDigest } from "./package-source"
 import { canonicalJson, sha256Hex, type PluginPackageV2 } from "@codepuppy/kernel"
-import type { ConnectorDeclarationV1, InstallOutcomeV1, InstallRequestV1 } from "../shared/plugin-install"
+import { ONE_LOCAL_CONNECTOR_NEEDED, type ConnectorDeclarationV1, type InstallOutcomeV1, type InstallRequestV1 } from "../shared/plugin-install"
 import { createPluginSources, allPluginSourcesSucceeded, pluginRuntimeIdentity } from "./plugin-sources"
 import { convertCreatedPlugin } from "./created-plugin"
 import { installPackage, setPackageState, packageScope, type PackageScope } from "./packages-store/packages"
@@ -95,8 +95,10 @@ export function createSourceInstaller(deps: Dependencies) {
         return publish(outcome.ok ? { ...outcome, resolvedToCatalog: catalog } : outcome, undefined, deps.deferConvergence?.(request))
       }
       const connector = request.source.connector
-      const declared = connector ? declareConnector(converted, connector) : converted
-      if (!declared) return { ok: false, code: "invalid-draft", detail: "Loopback ports and setup are declared for a package with exactly one local connector" }
+      // #2000: an update (or a rebuilt own plugin) declares nothing itself and keeps what the installed package declared.
+      const kept = connector ? undefined : installedDeclaration(deps.userDataPath, converted, scope)
+      const declared = connector ? declareConnector(converted, connector) : kept ? (declareConnector(converted, kept) ?? converted) : converted
+      if (!declared) return { ok: false, code: "invalid-draft", detail: ONE_LOCAL_CONNECTOR_NEEDED }
       const outcome = await installCapturedPlugin(deps.userDataPath, declared, scope)
       // A linked package's skills are read in place: reinstalling it unchanged (same manifest, so no ledger delta) is how
       // edited skill content reaches the engine. Scoped to where the package lives (the realpath its ledger graph records).
@@ -139,6 +141,14 @@ export function declareConnector<T extends { package: PluginPackage }>(converted
     ...(connector.setup ? { setup: connector.setup } : {}),
   })
   return { ...converted, package: { ...converted.package, entries } }
+}
+
+/** #2000: the ports and setup the installed package this install replaces (same identity, same scope) declared for its one local connector. */
+function installedDeclaration(userDataPath: string, converted: Parameters<typeof capturedPluginIdentity>[1], scope: PackageScope): ConnectorDeclarationV1 | undefined {
+  const local = capturedPluginIdentity(userDataPath, converted, scope).sameScope?.manifest.entries.filter((entry) => entry.kind === "mcp" && entry.transport === "stdio") ?? []
+  const entry = local.length === 1 ? local[0] : undefined
+  if (entry?.kind !== "mcp" || entry.transport !== "stdio" || (!entry.loopbackPorts && !entry.setup)) return
+  return { ...(entry.loopbackPorts ? { loopbackPorts: [...entry.loopbackPorts] } : {}), ...(entry.setup ? { setup: entry.setup } : {}) }
 }
 
 /** Catalog installation uses the same canonical package transaction as captured sources. */

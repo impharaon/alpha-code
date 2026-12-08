@@ -46,6 +46,11 @@ export function candidateRuntime(pkg: Pick<PluginPackageV2, "entries" | "secrets
   const ports = local.find((entry) => entry.loopbackPorts?.length)?.loopbackPorts
   return { runs: hosted ? "cloud" : "local", needsLogin: login, ...(setup ? { setup } : {}), ...(ports ? { loopbackPorts: [...ports] } : {}) }
 }
+/**
+ * The install card's subject (#1994): name and real source. #2000: `connects` is the card's line for the ports that will be
+ * granted; `listed` says the candidate installs as a catalog listing, whose own declarations apply.
+ */
+export type InstallSubject = { name: string; source: PluginSourceIdV1; connects?: { name: string; ports: number[] }; listed?: true }
 /** #2000: the install card's line for a candidate whose local connector reaches ports on this Mac: the app it names, else itself. */
 export function candidateConnects(candidate: Pick<CandidateV1, "displayName" | "setup" | "loopbackPorts">): { name: string; ports: number[] } | undefined {
   return candidate.loopbackPorts?.length ? { name: candidate.setup?.app?.name ?? candidate.displayName, ports: [...candidate.loopbackPorts] } : undefined
@@ -501,6 +506,16 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
     if (requestKey) catalogComparisonRequests.set(requestKey, pending)
     return pending
   }
+  /** #2000: the catalog listing an issued candidate installs as — same name and runtime identity, as install-from-source compares. */
+  const catalogListing = async (candidateId: string): Promise<CandidateV1 | undefined> => {
+    if (isCommandCandidate(candidateId)) return
+    try {
+      const converted = await convertCandidate(candidateId)
+      if (!converted.ok || !converted.runtimeIdentity) return
+      const match = (await catalogComparisons(converted.package.name)).find((item) => item.runtimeIdentity === converted.runtimeIdentity)
+      return match ? (catalogRows.get(match.catalogId) ?? (await deps.catalog()).find((row) => row.id === match.catalogId)) : undefined
+    } catch { return }
+  }
   const isCommandCandidate = (candidateId: string) => [...candidates.values()].some(entry => entry.candidate.id === candidateId &&
     (entry.kind === "marketplace" ? entry.entry.source.kind === "command" : entry.kind === "captured" && entry.source?.kind === "command"))
   return {
@@ -576,12 +591,20 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
      * #1994 AC-01:main 核实的安装主题 —— 名字与来源来自已验 catalog、本 sidecar 发过的候选或官方市场坐标,
      * 不依赖搜索缓存。referenceDigest 绑定「这个 ID 解析到的那份主题」,审批卡与安装请求据此对得上。
      */
-    async installSubjectFor(id: string): Promise<{ ok: true; subject: { name: string; source: PluginSourceIdV1; connects?: { name: string; ports: number[] } }; referenceDigest: string } | { ok: false; code: "unknown_entry" | "unavailable" }> {
-      const digest = (subject: { name: string; source: PluginSourceIdV1; connects?: { name: string; ports: number[] } }) => "sha256:" + createHash("sha256").update(JSON.stringify([id, subject.source, subject.name, ...(subject.connects ? [subject.connects] : [])])).digest("hex")
+    async installSubjectFor(id: string): Promise<{ ok: true; subject: InstallSubject; referenceDigest: string } | { ok: false; code: "unknown_entry" | "unavailable" }> {
+      const digest = (subject: InstallSubject) => "sha256:" + createHash("sha256").update(JSON.stringify([id, subject.source, subject.name, ...(subject.connects || subject.listed ? [subject.connects ?? null, subject.listed ?? false] : [])])).digest("hex")
       // #2000: a package whose local connector declares loopback ports says so on the card.
       const named = (candidate: CandidateV1, source: PluginSourceIdV1) => { const connects = candidateConnects(candidate); return { name: candidate.displayName, source, ...(connects ? { connects } : {}) } }
+      // #2000: a source candidate that installs as a catalog listing (install-from-source's runtime-identity redirect) is
+      // granted that listing's ports, not any the assistant declares; the card shows exactly those.
+      const sourced = async (candidate: CandidateV1): Promise<InstallSubject> => {
+        const listing = await catalogListing(candidate.id)
+        if (!listing) return named(candidate, candidate.source)
+        const connects = candidateConnects(listing)
+        return { name: candidate.displayName, source: candidate.source, listed: true, ...(connects ? { connects } : {}) }
+      }
       const issued = [...candidates.values()].find(entry => entry.candidate.id === id)
-      if (issued && issued.kind !== "captured") { const subject = named(issued.candidate, issued.candidate.source); return { ok: true, subject, referenceDigest: digest(subject) } }
+      if (issued && issued.kind !== "captured") { const subject = await sourced(issued.candidate); return { ok: true, subject, referenceDigest: digest(subject) } }
       let catalog: readonly CandidateV1[]
       try { catalog = catalogRows.has(id) ? [catalogRows.get(id)!] : await deps.catalog() } catch { return { ok: false, code: "unavailable" } }
       const row = catalog.find(item => item.id === id)
@@ -590,7 +613,7 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
       try {
         const resolved = await resolveCoordinate(id)
         if (!resolved) return { ok: false, code: "unknown_entry" }
-        const subject = { name: resolved.displayName, source: resolved.source }
+        const subject = await sourced(resolved)
         return { ok: true, subject, referenceDigest: digest(subject) }
       } catch { return { ok: false, code: "unavailable" } }
     },

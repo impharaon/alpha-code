@@ -1,11 +1,12 @@
 // 常规 / 外观 / 通知 / 快捷键 / 运行权限 —— `CodePuppySettings` 的各项,改动即经 settings-store 自动保存。
 // 开关与分段控件在选择时提交;字号在步进确定后提交;快捷键在录到新组合时提交。每行行尾自己显示保存状态。
-import { For, Show } from "solid-js"
+import { createSignal, For, Show } from "solid-js"
 import type { CodePuppySettings } from "../../../shared/settings-adapters"
 import type { ColorScheme } from "../../../shared/theme-contract"
-import { IconButton, NumberStepper, SegmentedControl, SettingGroup, SettingRow, ShortcutRecorder, Switch } from "../../design-system"
+import { IconButton, NumberStepper, SegmentedControl, Select, SettingGroup, SettingRow, ShortcutRecorder, Switch, type SaveStatus } from "../../design-system"
+import { chooseLocale, currentLocale } from "../../i18n"
 import { comboToKeybind, effectiveKeybind, keybindToCombo, SHORTCUTS, type ShortcutGroup } from "./keybinds"
-import type { SettingsChange, SettingsStore } from "./settings-store"
+import { SAVED_HINT_MS, type SettingsChange, type SettingsStore } from "./settings-store"
 
 export type SectionProps = { store: SettingsStore; editable: boolean }
 
@@ -44,21 +45,59 @@ const general =
 export function GeneralSection(props: SectionProps) {
   const value = () => props.store.value()
   return (
-    <Show when={value()}>
-      {(current) => (
-        <SettingGroup title="行为">
-          <ToggleRow {...props} rowKey="general.releaseNotes" title="更新后显示版本说明" checked={current().general.releaseNotes} change={(v) => general("releaseNotes", v)} />
-          <ToggleRow
-            {...props}
-            rowKey="general.showCustomAgents"
-            title="显示自定义助手"
-            description="在助手选择里列出你创建或导入的助手"
-            checked={current().general.showCustomAgents}
-            change={(v) => general("showCustomAgents", v)}
-          />
-        </SettingGroup>
-      )}
-    </Show>
+    <>
+      <Show when={value()}>
+        {(current) => (
+          <SettingGroup title="行为">
+            <ToggleRow
+              {...props}
+              rowKey="general.showCustomAgents"
+              title="显示自定义助手"
+              description="在助手选择里列出你创建或导入的助手"
+              checked={current().general.showCustomAgents}
+              change={(v) => general("showCustomAgents", v)}
+            />
+            <ToggleRow {...props} rowKey="general.releaseNotes" title="更新后显示版本说明" checked={current().general.releaseNotes} change={(v) => general("releaseNotes", v)} />
+          </SettingGroup>
+        )}
+      </Show>
+      <SettingGroup title="界面">
+        <LanguageRow />
+      </SettingGroup>
+    </>
+  )
+}
+
+/** 界面文案维护了简体中文与英文两份;别的系统语言落到英文。 */
+const LANGUAGES = [
+  { value: "zh", label: "简体中文" },
+  { value: "en", label: "English" },
+] as const
+type LanguageChoice = (typeof LANGUAGES)[number]["value"]
+
+/** 语言(#2000 样张 #shell-settings):选了立刻换,行尾说保存结果;不走设置仓(界面语言另有自己的存放处)。 */
+function LanguageRow() {
+  const [language, setLanguage] = createSignal<LanguageChoice>(currentLocale() === "zh" ? "zh" : "en")
+  const [status, setStatus] = createSignal<SaveStatus>("idle")
+  const choose = (next: LanguageChoice) => {
+    setLanguage(next)
+    setStatus("saving")
+    chooseLocale(next).then(
+      () => {
+        setStatus("saved")
+        setTimeout(() => setStatus((now) => (now === "saved" ? "idle" : now)), SAVED_HINT_MS)
+      },
+      () => setStatus("error"),
+    )
+  }
+  return (
+    <SettingRow
+      title="语言"
+      status={status()}
+      error="没有记下来,下次打开会回到原来的语言"
+      onRetry={() => choose(language())}
+      control={<Select label="语言" hideLabel value={language()} options={LANGUAGES} onChange={choose} />}
+    />
   )
 }
 

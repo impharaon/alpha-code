@@ -29,6 +29,7 @@ type KeyEventLike = Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "shiftKe
 
 function normalizeKey(key: string) {
   if (key === ",") return "comma"
+  if (key === ".") return "period"
   if (key === "+") return "plus"
   if (key === " ") return "space"
   return key.toLowerCase()

@@ -9,6 +9,7 @@ import type { CodePuppyProjectsApi } from "../../sidebar/use-projects"
 import { abortUserTurn } from "./user-stopped-turns"
 import { pushToast } from "../Toast"
 import { createPreviewStore, pendingPreview, takePreview, type PreviewSource } from "../../features/preview"
+import { effectiveKeybind, settingsStore } from "../../features/settings"
 import { setRightPanelOpen } from "./right-panel-state"
 import { TimelineRichProvider } from "../session-timeline/timeline-markdown"
 import { reviewChangeCount } from "../session-rail/review/review-core"
@@ -78,6 +79,23 @@ export function CodePuppySessionWorkspace(props: { projects: CodePuppyProjectsAp
     current,
     accepts: (identity) => sameSessionIdentity(identity, current()?.identity),
   }
+  // #2000:「停止回答」快捷键(设置 → 快捷键可改)—— 与输入框的停止按钮同一条路径,只在回答进行中可用。
+  const stopAnswer = () => {
+    const identity = current()?.identity
+    if (!identity) return
+    const id = identity.sessionID
+    abortUserTurn(sessionState(id)?.message[id], () => client().session.abort(id)).catch(() => pushToast({ kind: "error", title: t("codepuppy.composer.abortFailed") }))
+  }
+  command.register("codepuppy.session", () => [
+    {
+      id: "session.stop",
+      title: "停止回答",
+      keybind: effectiveKeybind("session.stop", settingsStore().value()?.keybinds),
+      hidden: current()?.activity !== "running",
+      disabled: current()?.activity !== "running",
+      onSelect: stopAnswer,
+    },
+  ])
   const [editRequest, setEditRequest] = createSignal<SessionComposerEditRequest | undefined>(undefined)
   // `#1399`:活跃回合「在等你」(审批 / 提问)—— dock 发布(它是审批 feed 与 question 投影的唯一真相源),
   // 时间线的回合脚行消费。审批卡本身仍只在独立 Permission surface(2026-07-26 裁决),这里传的只是一个词。

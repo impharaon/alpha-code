@@ -39,6 +39,9 @@ const copy = [
   ["packages/ui-mac/src/main/codepuppy-workdir.ts", "return { status: \"unknown\", reason: \"project Code Puppy endpoint is a canonical alias\" }", 1],
   ["packages/ui-mac/src/main/codepuppy-workdir.ts", "return { status: \"unknown\", reason: \"project Code Puppy root identity cannot be confirmed\" }", 1],
   ["packages/ui-mac/src/main/ext-project-entry.ts", "return { ok: false, reason: \"fail closed: project Code Puppy root identity drifted\" }", 1],
+  // #2000 UX-12:导出的诊断日志是 Code Puppy 的名字(以前是 opencode-debug-…zip)。
+  ["packages/ui-mac/src/main/logging.ts", "const output = join(app.getPath(\"downloads\"), `opencode-debug-${stamp()}.zip`)", 0],
+  ["packages/ui-mac/src/main/logging.ts", "const output = join(app.getPath(\"downloads\"), `codepuppy-debug-${stamp()}.zip`)", 1],
 ] as const
 
 test.each(copy)("#1507 AC1:①-A 显示文案 %s / %s", async (file, value, count) => {

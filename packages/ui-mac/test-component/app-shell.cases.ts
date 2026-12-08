@@ -169,6 +169,29 @@ describe("设置页自动保存", () => {
     expect(text(host)).not.toContain("本地设置已损坏")
   })
 
+  // #2000 样张 #shell-settings:常规 = 行为 + 界面(语言);选了语言界面立刻换、记到 initI18n 读的那个键,行尾说已保存。
+  test("常规:行为两行与语言;选 English 立刻换并记下", async () => {
+    const stored: unknown[] = []
+    ;(window as unknown as { api: unknown }).api = { storeSet: async (...args: unknown[]) => void stored.push(args) }
+    const i18n = await import("../src/renderer/i18n")
+    i18n.setLocale("zh")
+    const fake = fakeApi({ ok: true, value: CODEPUPPY_SETTINGS_DEFAULTS, revision: "r" })
+    const store = createRoot(() => settings.createSettingsStore(fake.api))
+    mount(() => settings.SettingsPage({ section: "general", store }))
+    await flush(5)
+    expect([...host.querySelectorAll(".sr-row .t")].map(text)).toEqual(["显示自定义助手", "更新后显示版本说明", "语言"])
+    const language = rowOf("语言")!
+    expect(text(language.querySelector(".ui-select"))).toBe("简体中文")
+    language.querySelector(".ui-select")!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }))
+    await flush()
+    click([...document.querySelectorAll("[role='option']")].find((node) => text(node) === "English"))
+    await flush(5)
+    expect(i18n.currentLocale()).toBe("en")
+    expect(stored).toEqual([["opencode.global.dat", "language", "en"]])
+    expect(text(rowOf("语言"))).toContain("已保存")
+    i18n.setLocale("zh")
+  })
+
   test("失败文案按结果码给出可读原因", () => {
     expect(settings.failureText(new Error("x: revision-conflict"))).toBe("设置刚被别处改过,请重试")
     expect(settings.failureText(new Error("boom"))).toBe("保存失败")
@@ -1225,6 +1248,30 @@ describe("单一顶栏与顶栏右侧", () => {
       expect(text(host.querySelector(".tb-right"))).toContain("问题 1")
       expect(toggle() === null).toBe(mode !== "chat")
     }
+
+    // #2000 样张 #shell-settings:设置左栏四组;诊断与恢复带未恢复问题数;「←」回到进设置之前的模式。
+    shell.setShellMode("automations")
+    await flush(5)
+    shell.setShellMode("settings")
+    await flush(10)
+    const side = host.querySelector("aside.cs")!
+    expect([...side.querySelectorAll(".cs-sec")].map(text)).toEqual(["通用", "账户", "安全", "数据"])
+    const diagnostics = [...side.querySelectorAll(".cs-item")].find((row) => text(row.querySelector(".lbl")) === "诊断与恢复")!
+    expect(text(diagnostics.querySelector("[data-settings-problems]"))).toBe("1")
+    click(side.querySelector('[aria-label="返回"]'))
+    await flush(5)
+    expect(shell.shellMode()).toBe("automations")
+    // 「显示或隐藏右栏」(默认 ⌘⇧B):对话里开合右栏;别的模式下不动它。
+    const railKey = () => document.dispatchEvent(new KeyboardEvent("keydown", { key: "B", metaKey: true, shiftKey: true, bubbles: true, cancelable: true }))
+    railKey()
+    await flush(5)
+    expect(rightPanel.rightPanelOpen()).toBe(false)
+    shell.setShellMode("chat")
+    await flush(5)
+    railKey()
+    await flush(5)
+    expect(rightPanel.rightPanelOpen()).toBe(true)
+    rightPanel.setRightPanelOpen(false)
 
     // 「回到对话」:来源会话不在侧栏清单里(归档项目)也直接打开它,不退回开新对话。
     shell.setShellMode("settings")

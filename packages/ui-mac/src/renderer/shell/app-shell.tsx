@@ -31,7 +31,7 @@ import { AccountUsagePage } from "../features/account"
 import { ModelsProvidersPage } from "../features/models"
 import { MemoryStoragePage } from "../features/memory"
 import { RuntimesSettings } from "../features/runtimes"
-import { openSettingsSection, setShellMode, settingsSectionNow, shellMode } from "./mode"
+import { leaveSettings, openSettingsSection, setShellMode, settingsSectionNow, shellMode } from "./mode"
 import { ChatSidebar } from "./chat-sidebar"
 import { commandItems, extensionItems, fileSource, sessionItems, settingsItems } from "./palette-sources"
 import { problemItems } from "./palette-problems"
@@ -39,6 +39,7 @@ import { takeProblemAction, unresolvedProblems } from "../codepuppy-ui/problems"
 import { RailAccountMenu, UpdaterPill, windowRailMenuApi, type RailMenuApi } from "./rail-menu"
 import { TopbarRight } from "./topbar"
 import { setTopbarTitleHost } from "../codepuppy-ui/shell-chrome-state"
+import { toggleRightPanel } from "../codepuppy-ui/session-workspace/right-panel-state"
 import { WindowNetworkEgressHost } from "../codepuppy-ui/network-egress-card"
 import { visibleProjectGroups } from "./chat-sidebar"
 import { hiddenProjects } from "../sidebar/sidebar-state"
@@ -139,6 +140,8 @@ export function AppShell(props: AppShellProps) {
     { id: "project.open", title: "打开项目", keybind: keybind("project.open"), onSelect: () => props.onOpenProject() },
     { id: "settings.open", title: "打开设置", keybind: keybind("settings.open"), onSelect: () => setShellMode("settings") },
     { id: "sidebar.toggle", title: "显示或隐藏左栏", keybind: keybind("sidebar.toggle"), onSelect: toggleSidebar },
+    // 右栏只在对话里有;别的模式下按它不悄悄改一个看不见的开关。
+    { id: "rail.toggle", title: "显示或隐藏右栏", keybind: keybind("rail.toggle"), disabled: shellMode() !== "chat", onSelect: toggleRightPanel },
     { id: "mode.chat", title: "切到对话", keybind: keybind("mode.chat"), onSelect: () => setShellMode("chat") },
     { id: "mode.extensions", title: "切到定制中心", keybind: keybind("mode.extensions"), onSelect: () => setShellMode("extensions") },
     { id: "mode.automations", title: "切到自动化", keybind: keybind("mode.automations"), onSelect: () => setShellMode("automations") },
@@ -213,7 +216,16 @@ export function AppShell(props: AppShellProps) {
       case "automations":
         return <AutomationsSidebar onSearch={openPalette} searchShortcut={searchShortcut()} />
       case "settings":
-        return <SettingsSidebar section={settingsSectionNow()} onSelect={openSettingsSection} onSearch={openPalette} searchShortcut={searchShortcut()} />
+        return (
+          <SettingsSidebar
+            section={settingsSectionNow()}
+            onSelect={openSettingsSection}
+            onSearch={openPalette}
+            searchShortcut={searchShortcut()}
+            onBack={leaveSettings}
+            problems={unresolvedProblems().length}
+          />
+        )
     }
   }
 

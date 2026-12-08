@@ -162,6 +162,8 @@ export function MemorySection(props: { apis: SystemApis; directory: string | und
   return <Slot id="memory" directory={props.directory} fallback={<Show when={props.apis.extensionStorage}>{(api) => <ExtensionStorageGroup api={api()} />}</Show>} />
 }
 
+const fileName = (path: string) => path.split(/[\\/]/).at(-1) ?? path
+
 export function DiagnosticsSection(props: { apis: SystemApis }) {
   const [exported, setExported] = createSignal<{ ok: true; path: string } | { ok: false }>()
   const [exporting, setExporting] = createSignal(false)
@@ -192,7 +194,7 @@ export function DiagnosticsSection(props: { apis: SystemApis }) {
         <SettingRow
           title="导出诊断日志"
           description={
-            <Show when={exported()}>{(result) => (result().ok ? `已导出到 ${(result() as { path: string }).path}` : "导出没有完成,可以再试一次")}</Show>
+            <Show when={exported()}>{(result) => (result().ok ? `已存到「下载」文件夹:${fileName((result() as { path: string }).path)}` : "导出没有完成,可以再试一次")}</Show>
           }
           control={
             <Button size="sm" variant="secondary" icon="download" loading={exporting()} disabled={!props.apis.exportDebugLogs} onClick={() => void exportLogs()}>

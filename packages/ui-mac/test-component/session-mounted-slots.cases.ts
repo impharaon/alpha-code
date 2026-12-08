@@ -556,6 +556,27 @@ describe("输入框区的上下文圆环与顶栏「⋯」", () => {
   })
 })
 
+// #2000 样张 #shell-settings:「停止回答」有快捷键(默认 ⌘.),与输入框的停止按钮同一条路径;没在回答时按它什么都不发。
+describe("停止回答的快捷键", () => {
+  const press = () => document.dispatchEvent(new KeyboardEvent("keydown", { key: ".", metaKey: true, bubbles: true, cancelable: true }))
+  const interrupts = (engine: { calls: Array<{ path: string }> }) => engine.calls.filter((call) => call.path === `/api/session/${SESSION}/interrupt`)
+  test("回答进行中按 ⌘. 停下这一轮;空闲时按它不发停止", async () => {
+    const idle = await mountShell()
+    await waitFor(() => expect(workspace(idle.host)?.querySelector(".a-comp-send")).toBeTruthy())
+    press()
+    for (let round = 0; round < 10; round++) await tick()
+    expect(interrupts(idle.engine)).toEqual([])
+    disposers.pop()!()
+
+    const scene = defaultScene()
+    scene.active = { [SESSION]: {} }
+    const busy = await mountShell(scene)
+    await waitFor(() => expect(workspace(busy.host)?.querySelector(".a-comp-stop")).toBeTruthy())
+    press()
+    await waitFor(() => expect(interrupts(busy.engine)).toHaveLength(1))
+  })
+})
+
 describe("右栏页签的角标与运行点", () => {
   // ADR-058 / SPEC §3.1:右栏默认收起,用户点顶栏右栏开关或可预览项才展开;角标与运行点长在展开后的页签上。
   beforeEach(() => setRightPanelOpen(true))

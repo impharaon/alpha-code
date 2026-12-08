@@ -7,6 +7,7 @@ import { Popover as KPopover } from "@kobalte/core/popover"
 import { createSignal, Show, type JSX } from "solid-js"
 import { Icon } from "../icons"
 import { Button } from "./button"
+import { trackModalPresence } from "../modal-presence"
 
 export type DialogProps = {
   open: boolean
@@ -21,6 +22,8 @@ export type DialogProps = {
 }
 
 export function Dialog(props: DialogProps) {
+  // 开着就报强模态在场:右栏的原生预览(WebContentsView)不在 DOM 里,不让开就会浮在弹窗上面(#2000 UX-08)。
+  trackModalPresence(() => props.open)
   return (
     <KDialog open={props.open} onOpenChange={props.onOpenChange} modal>
       <KDialog.Portal>
@@ -70,6 +73,7 @@ export function AlertDialog(props: {
 }) {
   const [pending, setPending] = createSignal(false)
   const [error, setError] = createSignal<string>()
+  trackModalPresence(() => props.open)
   const confirm = async () => {
     setPending(true)
     setError(undefined)

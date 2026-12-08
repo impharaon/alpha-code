@@ -539,6 +539,35 @@ describe("DataTable", () => {
   })
 })
 
+// #2000 UX-08:设计系统的 Dialog / AlertDialog / Sheet 开着就报「强模态在场」,右栏的原生预览据此让开(它不在 DOM 里,压不住)。
+describe("强模态在场(UX-08)", () => {
+  test("#2000 Dialog / AlertDialog / Sheet 开着时在场,关上或卸掉就撤回", async () => {
+    const presence = await import("../src/renderer/design-system/modal-presence")
+    for (const kind of ["Dialog", "AlertDialog", "Sheet"] as const) {
+      const [open, setOpen] = createSignal(false)
+      const view = () => {
+        // 展开运算会把 getter 读死;每种各写一份带 getter 的 props。
+        if (kind === "Dialog") return ds.Dialog({ get open() { return open() }, onOpenChange: setOpen, title: kind, children: "正文" })
+        if (kind === "AlertDialog") return ds.AlertDialog({ get open() { return open() }, onOpenChange: setOpen, title: kind, description: "说明", confirmLabel: "确定", onConfirm: () => {} })
+        return ds.Sheet({ get open() { return open() }, onOpenChange: setOpen, title: kind, children: "正文" })
+      }
+      mount(view)
+      expect({ kind, present: presence.modalPresent() }).toEqual({ kind, present: false })
+      setOpen(true)
+      await flush()
+      expect({ kind, present: presence.modalPresent() }).toEqual({ kind, present: true })
+      setOpen(false)
+      await flush()
+      expect({ kind, present: presence.modalPresent() }).toEqual({ kind, present: false })
+      setOpen(true)
+      await flush()
+      dispose?.()
+      dispose = undefined
+      expect({ kind, present: presence.modalPresent() }).toEqual({ kind, present: false })
+    }
+  })
+})
+
 describe("Chart", () => {
   test("柱状图:每个类目每个序列一根柱,颜色只引用图表令牌;读屏有标题与数据表", () => {
     mount(() => ds.Chart({ type: "bar", title: "近 7 天用量", labels: ["一", "二", "三"], series: [{ name: "输入", values: [3, 5, 2] }, { name: "输出", values: [1, 2, 4] }] }))

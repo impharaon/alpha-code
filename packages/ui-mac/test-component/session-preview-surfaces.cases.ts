@@ -695,6 +695,42 @@ describe("右栏唯一预览", () => {
     }
   })
 
+  // #2000:每个任务的标题写它的时间(「今天 15:02 的任务」),不写内部编号;本机 / 云端读不到时只说一句人话,不贴原始报错。
+  test("#2000 本次产出:任务标题按时间写、不露编号;读不到时说人话,不贴原始报错", async () => {
+    const api = (window as unknown as { api: Record<string, any> }).api
+    const today = new Date()
+    today.setHours(15, 2, 0, 0)
+    const run = (runId: string, updatedAt: string | null) => ({ runId, artifactCount: 0, recordedBytes: 0, diskBytes: 0, legacyBytes: 0, missingCount: 0, readOnly: false, updatedAt, sessionID: "s1" })
+    const usage = { totalRecordedBytes: 0, totalDiskBytes: 0, totalArtifacts: 0, limits: { artifactMaxBytes: 1, runMaxBytes: 1, runMaxCount: 1, projectMaxBytes: 100 }, runs: [run("job_7f3a91c2e44d", today.toISOString()), run("job_0b1c2d3e4f5a", null)] }
+    api.runArtifacts = {
+      projectUsage: async () => ({ ok: true, usage }),
+      list: async () => ({ ok: false, reason: "manifest unreadable: ENOENT job_7f3a91c2e44d/artifacts.json" }),
+    }
+    api.cloud = { artifacts: async () => ({ error: "fetch failed: ECONNRESET" }) }
+    try {
+      const store = preview.createPreviewStore()
+      mount(() =>
+        preview.FilesPanel({
+          workspace: ws,
+          sessionID: "s1",
+          listDir: async () => [],
+          onOpen: store.open,
+          initialFilter: "produced",
+          local: { messagesOf: async () => Promise.reject(new Error("EACCES: permission denied, open '/p/.codepuppy/session.json'")), revision: () => "" },
+        }),
+      )
+      for (let i = 0; i < 10; i++) await flush()
+      expect([...host.querySelectorAll(".pv-run-h")].map(text)).toEqual(["今天 15:02 的任务", "一次任务"])
+      expect(text(host)).toContain("读不到本次对话写成的文件")
+      expect(text(host)).toContain("读不到这次任务在本机的产出记录")
+      expect(text(host)).toContain("云端产出暂时取不到")
+      for (const raw of ["job_", "ENOENT", "ECONNRESET", "EACCES", "manifest", "fetch failed"]) expect(text(host)).not.toContain(raw)
+    } finally {
+      delete api.runArtifacts
+      delete api.cloud
+    }
+  })
+
   // #1922 R1:「本次产出」的本机写成 —— 文件变动、同步抖动、摘要通道缺席、换范围。
   const NO_RUNS = { totalRecordedBytes: 0, totalDiskBytes: 0, totalArtifacts: 0, limits: { artifactMaxBytes: 1, runMaxBytes: 1, runMaxCount: 1, projectMaxBytes: 100 }, runs: [] }
   const SHA_B = "b".repeat(64)

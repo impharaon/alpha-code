@@ -8,15 +8,14 @@ import {
   GeneralSection,
   NotificationsSection,
   resetShortcuts,
-  RunPermissionsSection,
   ShortcutsSection,
   type ThemeControl,
 } from "./sections-personal"
-import { DiagnosticsSection, MemorySection, SlotSection, ToolsNetworkSection, windowSystemApis, type SystemApis } from "./sections-system"
+import { createToolsView, DiagnosticsSection, MemorySection, SlotSection, ToolsHeader, ToolsNetworkSection, windowSystemApis, type SystemApis } from "./sections-system"
 import { settingsStore, type SettingsStore } from "./settings-store"
 
 /** 依赖 `CodePuppySettings` 读值的分节(读不到 / 损坏时才需要提示)。 */
-const STORE_SECTIONS: ReadonlySet<SettingsSectionId> = new Set(["general", "appearance", "notifications", "shortcuts", "run-permissions"])
+const STORE_SECTIONS: ReadonlySet<SettingsSectionId> = new Set(["general", "appearance", "notifications", "shortcuts"])
 
 export function SettingsPage(props: { section: SettingsSectionId; directory?: string; store?: SettingsStore; apis?: SystemApis; theme?: ThemeControl }) {
   const store = () => props.store ?? settingsStore()
@@ -27,16 +26,24 @@ export function SettingsPage(props: { section: SettingsSectionId; directory?: st
     if (store().phase() !== "ready") void store().load()
   })
   const sectionProps = () => ({ store: store(), editable: editable() })
+  // 工具与网络:页头吸顶,范围与搜索在页头上(#1994 #perm-settings);状态跨分节保留。
+  const toolsView = createToolsView()
   return (
     <PageScaffold
       title={section().label}
       variant="centered"
+      sticky={props.section === "tools-network"}
       actions={
-        <Show when={props.section === "shortcuts" && editable()}>
-          <Button size="sm" variant="ghost" icon="undo" onClick={() => void store().commit("keybinds", resetShortcuts)}>
-            全部恢复默认
-          </Button>
-        </Show>
+        <Switch>
+          <Match when={props.section === "shortcuts" && editable()}>
+            <Button size="sm" variant="ghost" icon="undo" onClick={() => void store().commit("keybinds", resetShortcuts)}>
+              全部恢复默认
+            </Button>
+          </Match>
+          <Match when={props.section === "tools-network" && apis().toolPolicy !== undefined}>
+            <ToolsHeader view={toolsView} directory={props.directory} />
+          </Match>
+        </Switch>
       }
     >
       <div data-settings-section={props.section}>
@@ -84,11 +91,8 @@ export function SettingsPage(props: { section: SettingsSectionId; directory?: st
           <Match when={props.section === "shortcuts"}>
             <ShortcutsSection {...sectionProps()} />
           </Match>
-          <Match when={props.section === "run-permissions"}>
-            <RunPermissionsSection {...sectionProps()} />
-          </Match>
           <Match when={props.section === "tools-network"}>
-            <ToolsNetworkSection apis={apis()} directory={props.directory} />
+            <ToolsNetworkSection apis={apis()} directory={props.directory} view={toolsView} />
           </Match>
           <Match when={props.section === "memory"}>
             <MemorySection apis={apis()} directory={props.directory} />

@@ -192,6 +192,93 @@ describe("设置页自动保存", () => {
     expect(text(host)).not.toContain("本地设置已损坏")
   })
 
+  // #2000 样张 #shell-settings:常规 = 行为 + 界面(语言);选了语言界面立刻换、记到 initI18n 读的那个键,行尾说已保存。
+  test("常规:行为两行与语言;选 English 立刻换并记下", async () => {
+    const stored: unknown[] = []
+    ;(window as unknown as { api: unknown }).api = { storeSet: async (...args: unknown[]) => void stored.push(args) }
+    const i18n = await import("../src/renderer/i18n")
+    i18n.setLocale("zh")
+    const fake = fakeApi({ ok: true, value: CODEPUPPY_SETTINGS_DEFAULTS, revision: "r" })
+    const store = createRoot(() => settings.createSettingsStore(fake.api))
+    mount(() => settings.SettingsPage({ section: "general", store }))
+    await flush(5)
+    expect([...host.querySelectorAll(".sr-row .t")].map(text)).toEqual(["回答进行中继续发送", "自动批准权限", "显示自定义助手", "更新后显示版本说明", "语言", "字号", "打开文件用"])
+    const language = rowOf("语言")!
+    expect(text(language.querySelector(".ui-select"))).toBe("简体中文")
+    language.querySelector(".ui-select")!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }))
+    await flush()
+    click([...document.querySelectorAll("[role='option']")].find((node) => text(node) === "English"))
+    await flush(5)
+    expect(i18n.currentLocale()).toBe("en")
+    expect(stored).toEqual([["opencode.global.dat", "language", "en"]])
+    expect(text(rowOf("语言"))).toContain("已保存")
+    i18n.setLocale("zh")
+  })
+
+  test("#2000 常规「回答进行中继续发送」:默认排队;点插入即保存为 steer", async () => {
+    const fake = fakeApi({ ok: true, value: CODEPUPPY_SETTINGS_DEFAULTS, revision: "r" })
+    const store = createRoot(() => settings.createSettingsStore(fake.api))
+    mount(() => settings.SettingsPage({ section: "general", store }))
+    await flush(5)
+    const row = rowOf("回答进行中继续发送")!
+    const items = [...row.querySelectorAll<HTMLElement>(".ui-seg [role='radio'], .ui-seg button")]
+    expect(items.map((item) => [text(item), item.getAttribute("aria-checked") ?? String(item.hasAttribute("data-pressed"))])).toEqual([
+      ["排队", "true"],
+      ["插入", "false"],
+    ])
+    click(items[1])
+    await flush(5)
+    expect(fake.calls).toEqual(["update"])
+    expect(fake.current().general.followup).toBe("steer")
+    expect(text(rowOf("回答进行中继续发送"))).toContain("已保存")
+  })
+
+  // #2000 样张 #shell-settings 常规 › 界面「打开文件用」:系统默认 + 本机装了的编辑器(带它自己的图标);选了即保存 bundle id。
+  test("#2000 常规「打开文件用」:系统默认与本机编辑器;选 Visual Studio Code 即保存,触发器带它的图标", async () => {
+    ;(window as unknown as { api: unknown }).api = {
+      installedEditors: async () => [
+        { bundleId: "com.microsoft.VSCode", name: "Visual Studio Code", icon: "data:image/png;base64,AAAA" },
+        { bundleId: "com.apple.dt.Xcode", name: "Xcode" },
+      ],
+    }
+    const fake = fakeApi({ ok: true, value: CODEPUPPY_SETTINGS_DEFAULTS, revision: "r" })
+    const store = createRoot(() => settings.createSettingsStore(fake.api))
+    mount(() => settings.SettingsPage({ section: "general", store }))
+    await flush(5)
+    const trigger = () => rowOf("打开文件用")!.querySelector(".ui-select")!
+    expect(text(trigger())).toBe("系统默认")
+    trigger().dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }))
+    await flush()
+    const options = [...document.querySelectorAll("[role='option']")]
+    expect(options.map(text)).toEqual(["系统默认", "Visual Studio Code", "Xcode"])
+    expect(options[1]!.querySelector("img")?.getAttribute("src")).toBe("data:image/png;base64,AAAA")
+    click(options[1])
+    await flush(5)
+    expect(fake.calls).toEqual(["update"])
+    expect(fake.current().general.openFilesWith).toBe("com.microsoft.VSCode")
+    expect(text(trigger())).toBe("Visual Studio Code")
+    expect(trigger().querySelector("img")?.getAttribute("src")).toBe("data:image/png;base64,AAAA")
+  })
+
+  // #2000 样张 #shell-settings:「自动批准权限」「字号」只在常规里(行为 / 界面),外观只剩浅色与深色;常规里改了即保存。
+  test("#2000 常规里的「自动批准权限」与「字号」即改即存;外观不再重复字号", async () => {
+    const fake = fakeApi({ ok: true, value: CODEPUPPY_SETTINGS_DEFAULTS, revision: "r" })
+    const store = createRoot(() => settings.createSettingsStore(fake.api))
+    mount(() => settings.SettingsPage({ section: "general", store }))
+    await flush(5)
+    click(switchIn(rowOf("自动批准权限")))
+    await flush(5)
+    expect(fake.current().permissions.autoApprove).toBe(true)
+    click(rowOf("字号")!.querySelector('[aria-label="增加 字号"]'))
+    await flush(5)
+    expect(fake.current().appearance.fontSize).toBe(CODEPUPPY_SETTINGS_DEFAULTS.appearance.fontSize + 1)
+    expect(fake.calls).toEqual(["update", "update"])
+    dispose?.()
+    mount(() => settings.SettingsPage({ section: "appearance", store, theme: { colorScheme: () => "light", setColorScheme: () => {} } }))
+    await flush(5)
+    expect([...host.querySelectorAll(".sr-row .t")].map(text)).toEqual(["浅色与深色"])
+  })
+
   test("失败文案按结果码给出可读原因", () => {
     expect(settings.failureText(new Error("x: revision-conflict"))).toBe("设置刚被别处改过,请重试")
     expect(settings.failureText(new Error("boom"))).toBe("保存失败")
@@ -965,7 +1052,7 @@ describe("对话左栏", () => {
     const scrolled: string[] = []
     const original = HTMLElement.prototype.scrollIntoView
     HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
-      scrolled.push(text(this))
+      scrolled.push(text(this.querySelector(".lbl") ?? this))
     }
     try {
       mount(() =>
@@ -976,7 +1063,7 @@ describe("对话左栏", () => {
       expect(titleOf("app")!.getAttribute("aria-expanded")).toBe("true")
       expect(titleOf("app")!.querySelector("[aria-label='app 的操作']")).toBeNull()
       expect(host.querySelector("[aria-label='app 的操作']")).not.toBeNull()
-      const row = (label: string) => [...host.querySelectorAll(".cs-item")].find((item) => text(item) === label)
+      const row = (label: string) => [...host.querySelectorAll(".cs-item")].find((item) => text(item.querySelector(".lbl")) === label)
       expect(row("修复登录")!.classList.contains("sub")).toBe(true)
 
       click(titleOf("app"))
@@ -1006,7 +1093,7 @@ describe("对话左栏", () => {
     const scrolled: string[] = []
     const original = HTMLElement.prototype.scrollIntoView
     HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
-      scrolled.push(text(this))
+      scrolled.push(text(this.querySelector(".lbl") ?? this))
     }
     try {
       mount(() =>
@@ -1050,6 +1137,59 @@ describe("对话左栏", () => {
       "app · server",
       "docs",
     ])
+  })
+
+  // #2000 样张 #shell-chat:品牌标与「Code Puppy」;「项目」一组(+ 添加项目)与默认工作区的「对话」一组;行尾多久以前 / 转圈;
+  // 超过 5 个收成「显示另外 N 个」。
+  test("#2000 左栏:品牌头;项目与对话分组;行尾时间与正在回答的转圈;「显示另外 N 个」", async () => {
+    const shell = await import("../src/renderer/shell/index")
+    const { EngineSyncProvider } = await import("../src/renderer/stores/engine-sync")
+    const { createComponent } = solid
+    ;(window as unknown as { api: Record<string, unknown> }).api = { ...((window as unknown as { api?: Record<string, unknown> }).api ?? {}), workspaceDefaultDir: async () => "/Users/me/Code Puppy" }
+    const now = Date.now()
+    const at = (minutes: number) => now - minutes * 60_000
+    const many = Array.from({ length: 8 }, (_, index) => ({ ...session(`p${index}`, `第 ${index + 1} 个`, "/work/app"), updated: at(12 + index) }))
+    const fake = fakeProjects([project("/work/app", many), project("/Users/me/Code Puppy", [{ ...session("c1", "周末旅行计划", "/Users/me/Code Puppy"), updated: at(30) }])])
+    const opened: string[] = []
+    const [active, setActive] = createSignal<string | undefined>()
+    const sync = { start() {}, session: { status: (id: string) => (id === "p1" ? { type: "busy" } : undefined) } }
+    mount(() =>
+      createComponent(EngineSyncProvider, {
+        sync: sync as never,
+        get children() {
+          return shell.ChatSidebar({ projects: fake.api, activeSessionId: active, onOpenSession: () => {}, onNewChat: () => {}, onOpenProject: () => opened.push("project"), onSearch: () => {} })
+        },
+      }),
+    )
+    await flush(10)
+    const head = host.querySelector(".cs-h")!
+    expect(text(head.querySelector("b"))).toBe("Code Puppy")
+    expect(head.querySelector("svg.mark[data-component='logo-mark']")).not.toBeNull()
+    expect(head.querySelector("[aria-label='新建对话']")).not.toBeNull()
+    expect([...host.querySelectorAll("section")].map((section) => section.getAttribute("aria-label"))).toEqual(["项目", "app", "对话"])
+    click(host.querySelector("[aria-label='添加项目']"))
+    expect(opened).toEqual(["project"])
+
+    const rows = () => [...host.querySelectorAll("section[aria-label='app'] .cs-item")].map((item) => [text(item.querySelector(".lbl")), text(item.querySelector(".meta"))])
+    expect(rows()).toEqual([["第 1 个", "12 分钟"], ["第 2 个", ""], ["第 3 个", "14 分钟"], ["第 4 个", "15 分钟"], ["第 5 个", "16 分钟"], ["显示另外 3 个", ""]])
+    expect(host.querySelector("section[aria-label='app'] [data-session-running]")!.getAttribute("aria-label")).toBe("正在回答")
+    const chat = host.querySelector("section[aria-label='对话'] .cs-item")!
+    expect([text(chat.querySelector(".lbl")), text(chat.querySelector(".meta")), chat.classList.contains("sub"), chat.querySelector("svg") !== null]).toEqual(["周末旅行计划", "30 分钟", false, true])
+
+    // 打开收在里面的那个:整组展开,那一行看得见。
+    setActive("p7")
+    await flush(10)
+    expect(rows().map((row) => row[0])).toEqual(["第 1 个", "第 2 个", "第 3 个", "第 4 个", "第 5 个", "第 6 个", "第 7 个", "第 8 个"])
+  })
+
+  test("#2000 多久以前:刚刚 / 分钟 / 小时 / 昨天 / 天 / 月-日 / 跨年", async () => {
+    const { sessionAge } = await import("../src/renderer/shell/chat-sidebar")
+    const now = new Date(2026, 11, 4, 15, 0).getTime()
+    expect(
+      [new Date(2026, 11, 4, 14, 59, 30), new Date(2026, 11, 4, 14, 48), new Date(2026, 11, 4, 13, 0), new Date(2026, 11, 3, 23, 0), new Date(2026, 11, 1, 9, 0), new Date(2026, 10, 30, 9, 0), new Date(2026, 10, 28, 9, 0), new Date(2025, 11, 30, 9, 0)].map((date) =>
+        sessionAge(date.getTime(), now),
+      ),
+    ).toEqual(["刚刚", "12 分钟", "2 小时", "昨天", "3 天", "11-30", "11-28", "2025-12-30"])
   })
 })
 
@@ -1249,6 +1389,34 @@ describe("单一顶栏与顶栏右侧", () => {
       expect(text(host.querySelector(".tb-right"))).toContain("问题 1")
       expect(toggle() === null).toBe(mode !== "chat")
     }
+
+    // #2000 样张 #shell-settings:设置左栏四组;诊断与恢复带未恢复问题数;「←」回到进设置之前的模式。
+    shell.setShellMode("automations")
+    await flush(5)
+    shell.setShellMode("settings")
+    await flush(10)
+    const side = host.querySelector("aside.cs")!
+    expect([...side.querySelectorAll(".cs-sec")].map(text)).toEqual(["通用", "账户", "安全", "数据"])
+    // 同一样张的左栏:数据组第一项叫「存储与记忆」;「自动批准权限」已在常规里,安全组不再单列一个只有它的「运行权限」。
+    expect([...side.querySelectorAll(".cs-item .lbl")].map(text)).toEqual([
+      "常规", "外观", "通知", "快捷键", "账户与用量", "模型与服务商", "工具与网络", "存储与记忆", "运行环境", "诊断与恢复",
+    ])
+    const diagnostics = [...side.querySelectorAll(".cs-item")].find((row) => text(row.querySelector(".lbl")) === "诊断与恢复")!
+    expect(text(diagnostics.querySelector("[data-settings-problems]"))).toBe("1")
+    click(side.querySelector('[aria-label="返回"]'))
+    await flush(5)
+    expect(shell.shellMode()).toBe("automations")
+    // 「显示或隐藏右栏」(默认 ⌘⇧B):对话里开合右栏;别的模式下不动它。
+    const railKey = () => document.dispatchEvent(new KeyboardEvent("keydown", { key: "B", metaKey: true, shiftKey: true, bubbles: true, cancelable: true }))
+    railKey()
+    await flush(5)
+    expect(rightPanel.rightPanelOpen()).toBe(false)
+    shell.setShellMode("chat")
+    await flush(5)
+    railKey()
+    await flush(5)
+    expect(rightPanel.rightPanelOpen()).toBe(true)
+    rightPanel.setRightPanelOpen(false)
 
     // 「回到对话」:来源会话不在侧栏清单里(归档项目)也直接打开它,不退回开新对话。
     shell.setShellMode("settings")
@@ -1665,9 +1833,9 @@ describe("头像菜单的账户段(#1934)", () => {
     expect(lines.some((line) => line.startsWith("专业版 · 7 天 剩余 62 额度 · ") && line.endsWith("重置"))).toBe(true)
     expect(lines.some((line) => line.startsWith("5 小时 剩余 38 额度 · ") && line.endsWith("重置"))).toBe(true)
     expect(lines).toContain("余额 ¥1,284.50")
-    // #2000:用量写「万」,不写「token」(同「账户与用量」的数字写法)。
+    // #2000:界面上不写「token」,用量按万写。
     expect(lines).toContain("今日用量 1.2 万")
-    expect(lines.some((line) => /token|词元/i.test(line))).toBe(false)
+    expect(lines.join("\n")).not.toMatch(/token|词元/i)
     expect(lines).not.toContain("查看套餐")
 
     await chooseItem("账户与用量")
@@ -1718,6 +1886,20 @@ describe("头像菜单的账户段(#1934)", () => {
     key(document.activeElement, "Enter")
     await flush(30)
     expect(main.seen.logout).toBe(1)
+  })
+
+  // #2000:手机号登录没有邮箱 ⇒ 名字写打码手机号、头像写它的第一个字(与设置「账户与用量」同一个写法)。
+  // 已登录的旧会话是续期时才拿到手机号的:那一次推送必须送达菜单,否则要重新登录才看得到。
+  test("#2000 手机号登录没有邮箱:续期带来打码手机号后,头像与账户段写它", async () => {
+    const main = accountMain(signedIn)
+    await mountMenu(main.seen)
+    expect(host.querySelector('[role="img"]')?.getAttribute("aria-label")).toBe("已登录")
+
+    await main.set({ ...signedIn, account: { phone: "138****0002" } })
+    expect(host.querySelector('[role="img"]')?.getAttribute("aria-label")).toBe("138****0002")
+    expect(text(host.querySelector('[role="img"]'))).toBe("1")
+    await openMenu()
+    expect(menuLines()[0]).toBe("138****0002")
   })
 
   test("换号、登出之后菜单不再显示上一个账号的数", async () => {

@@ -5,6 +5,8 @@ interface ImportMetaEnv {
   readonly CODEPUPPY_BUILD_COMMIT?: string
   readonly CODEPUPPY_BUILD_DATE?: string
   readonly CODEPUPPY_BUILD_ORIGIN?: string
+  // #2000:随包引擎(内核)的版本,构建期 define 写入(scripts/build-identity.ts)。
+  readonly CODEPUPPY_ENGINE_VERSION?: string
 }
 
 interface ImportMeta {

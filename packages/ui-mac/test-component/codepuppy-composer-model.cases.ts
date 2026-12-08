@@ -2176,6 +2176,32 @@ describe("#652 会话发送走 v1 promptAsync(与首页同一条)+ 停止键诚�
     mounted.dispose()
   })
 
+  test("#2000 设置「回答进行中继续发送」选插入:空闲与运行中都按 steer 投递(客户端不按忙闲改投递,由引擎判)", async () => {
+    const { CODEPUPPY_SETTINGS_DEFAULTS } = await import("../src/shared/settings-adapters")
+    const { settingsStore } = await import("../src/renderer/features/settings")
+    let followup: "queue" | "steer" = "steer"
+    const read = async () => ({ ok: true, value: { ...CODEPUPPY_SETTINGS_DEFAULTS, general: { ...CODEPUPPY_SETTINGS_DEFAULTS.general, followup } }, revision: "r1" })
+    installApi({ extras: { settings: { read } } as never })
+    await settingsStore().load()
+    try {
+      const sdk = fakeSessionSdk()
+      const [running, setRunning] = createSignal(false)
+      const mounted = sessionMount(sdk, running)
+      await waitFor(() => expect(composerModel()?.id).toBe(catalog.platformModels[0]!.id))
+      pressEnter(await waitReady(mounted.host, "空闲时发"))
+      await waitFor(() => expect(sdk.promptAsyncCalls).toHaveLength(1))
+      setRunning(true)
+      await waitFor(() => expect(mounted.host.querySelector(".a-comp-stop")).not.toBeNull())
+      pressEnter(typeText(mounted.host, "回答中插一句"))
+      await waitFor(() => expect(sdk.promptAsyncCalls).toHaveLength(2))
+      expect(sdk.promptAsyncCalls.map((call) => (call as { delivery?: string }).delivery)).toEqual(["steer", "steer"])
+      mounted.dispose()
+    } finally {
+      followup = "queue"
+      await settingsStore().load()
+    }
+  })
+
   test("引擎把这条发送装进 { error } 信封时如实失败:正文保留,可原地重发", async () => {
     installApi()
     let failing = true
@@ -4605,6 +4631,8 @@ describe("#679 生产 picker 呈现平台双倍数 / 不可用两态", () => {
     // 基准说明:完整值,基准名取自目录。
     const basis = document.body.querySelector(".a-mpp-basis")!
     expect(basis.textContent).toBe(zh["codepuppy.model.pricingBasisNote"].replace("{{model}}", basisName))
+    // #2000:基准说明是人话,不写「token」「未缓存」。
+    expect(basis.textContent).not.toMatch(/token|词元|未缓存/i)
     // BYOK / 自定义节点:行尾没有第二个状态元素的位置。
     expectNonPlatformRowsCarryNoPricing(zh)
     mounted.dispose()
@@ -4760,6 +4788,37 @@ describe("#679 生产 picker 呈现平台双倍数 / 不可用两态", () => {
         expect(composerModel()?.providerID).toBe(catalog.platformProvider.id)
       }
       mounted.dispose()
+    })
+
+    // #2000 样张 #settings-models-byok:设置里的「新对话默认模型」排在目录声明的默认前面;没设与原来一样。
+    test("#2000 设了新对话默认模型:新对话开在它上面,而不是目录声明的默认", async () => {
+      const { CODEPUPPY_SETTINGS_DEFAULTS } = await import("../src/shared/settings-adapters")
+      const { settingsStore } = await import("../src/renderer/features/settings")
+      const store = settingsStore()
+      const read = async () => ({ ok: true, value: { ...CODEPUPPY_SETTINGS_DEFAULTS, models: { newChat: `${catalog.platformProvider.id}/gpt-6.2-astra` } }, revision: "r1" })
+      try {
+        setComposerModel(null)
+        resetComposerModelProjection()
+        let listReads = 0
+        installApi({ catalog: async () => pricedCatalog, extras: { settings: { read } } as never })
+        await store.load()
+        const mounted = mount(() =>
+          createComponent(CodePuppyComposerRuntime, {
+            mode: "home",
+            projects,
+            directory: () => "/workspace",
+            command,
+            modelContract: { list: async () => (listReads++, platformModels), current: async () => undefined, switch: async () => {} },
+          }),
+        )
+        await waitFor(() => expect(listReads).toBeGreaterThan(0))
+        await waitFor(() => expect(composerModel()?.id).toBe("gpt-6.2-astra"))
+        expect(composerModel()?.providerID).toBe(catalog.platformProvider.id)
+        mounted.dispose()
+      } finally {
+        installApi({ extras: { settings: { read: async () => ({ ok: true, value: CODEPUPPY_SETTINGS_DEFAULTS, revision: "r0" }) } } as never })
+        await store.load()
+      }
     })
   })
 })
@@ -5909,7 +5968,7 @@ describe("#1928 输入框「更多」:三组选项与芯片同一套处理,无�
     await waitFor(() => expect(composerModel()?.id).toBe(withVariants!.id))
     await openMore(mounted.host)
     expect(groups()).toEqual(["会话权限", "计划模式", "推理强度"])
-    for (const label of ["只读", "请求审批", "全部批准 · 无沙盒", "计划关", "计划", "默认", ...Object.keys(withVariants!.variants!)])
+    for (const label of ["只读", "请求审批", "全部批准", "计划关", "计划", "默认", ...Object.keys(withVariants!.variants!)])
       expect(itemNamed(label), `「更多」缺少「${label}」`).toBeDefined()
     expect(current()).toHaveLength(3)
     expect(current()).toContain("计划关")
@@ -5924,18 +5983,19 @@ describe("#1928 输入框「更多」:三组选项与芯片同一套处理,无�
     const mounted = mountSession(withVariants!.id)
     await waitFor(() => expect(composerModel()?.id).toBe(withVariants!.id))
     await openMore(mounted.host)
-    await choose("全部批准 · 无沙盒")
+    await choose("全部批准")
     await waitFor(() => expect(dialogs()).toHaveLength(1))
-    expect(dialogs()[0]!.textContent).toContain("开启全部批准（无沙盒）？")
+    expect(dialogs()[0]!.textContent).toContain("开启全部批准？")
+    expect(dialogs()[0]!.textContent).not.toContain("无沙盒")
     expect(mounted.host.querySelector(".a-chip-perm")?.getAttribute("data-mode"), "没确认就切到了无沙盒").toBe("allow")
     click(dialogButton("取消") ?? null)
     await waitFor(() => expect(dialogs()).toHaveLength(0))
     expect(mounted.host.querySelector(".a-chip-perm")?.getAttribute("data-mode")).toBe("allow")
 
     await openMore(mounted.host)
-    await choose("全部批准 · 无沙盒")
+    await choose("全部批准")
     await waitFor(() => expect(dialogs()).toHaveLength(1))
-    click(dialogButton("开启无沙盒") ?? null)
+    click(dialogButton("全部批准") ?? null)
     await waitFor(() => expect(mounted.host.querySelector(".a-chip-perm")?.getAttribute("data-mode")).toBe("unsandboxed"))
 
     setComposerPerm("allow")

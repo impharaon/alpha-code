@@ -3,7 +3,7 @@ import { expect, test } from "bun:test"
 import { mkdtempSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { buildIdentityDefine, isReleaseBuild } from "../../scripts/build-identity"
+import { buildIdentityDefine, engineVersion, isReleaseBuild } from "../../scripts/build-identity"
 
 test("isReleaseBuild:非 dev 渠道 + 签名开关(CI 或 CODEPUPPY_SIGN=1)才算正式发布", () => {
   expect(isReleaseBuild("prod", { CODEPUPPY_SIGN: "1" })).toBe(true)
@@ -24,4 +24,13 @@ test("buildIdentityDefine:来源随条件、提交在仓库里是 7 位十六进
 
   const noGit = buildIdentityDefine("prod", {}, mkdtempSync(join(tmpdir(), "no-git-")))
   expect(JSON.parse(noGit["import.meta.env.CODEPUPPY_BUILD_COMMIT"])).toBe("")
+})
+
+// #2000 运行环境「版本」卡的「内核」行:与 build-engine.ts 打引擎包读同一个 packages/core/package.json。
+test("engineVersion:读随包引擎的版本(packages/core/package.json);目录不对时为空串不抛错", async () => {
+  const uiMac = join(import.meta.dir, "..", "..")
+  const core = (await Bun.file(join(uiMac, "..", "core", "package.json")).json()) as { version: string }
+  expect(engineVersion(uiMac)).toBe(core.version)
+  expect(JSON.parse(buildIdentityDefine("prod", {}, uiMac)["import.meta.env.CODEPUPPY_ENGINE_VERSION"])).toBe(core.version)
+  expect(engineVersion(mkdtempSync(join(tmpdir(), "no-core-")))).toBe("")
 })

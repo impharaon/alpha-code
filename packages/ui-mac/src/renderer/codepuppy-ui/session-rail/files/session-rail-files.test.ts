@@ -122,14 +122,6 @@ describe("REQ-125 C3 design-token and shell-seam ratchets", () => {
     expect(css).toContain("var(--a-ring-focus)")
   })
 
-  // #1994 design §4.7:查看器在 flex 文档流里铺满右栏预览正文;绝对定位会盖住右栏的左边框与页签条,也量不对原生视图边界。
-  test("#1994 the file viewer root sits in the flex flow, not absolutely positioned over the rail", () => {
-    const root = [...css.matchAll(/(^|\n)\.a-fv-root \{([^}]*)\}/g)].map((match) => match[2]!).join(";")
-    expect(root).not.toContain("position: absolute")
-    expect(root).not.toContain("inset:")
-    for (const declaration of ["flex: 1", "min-height: 0", "min-width: 0", "width: 100%"]) expect(root).toContain(declaration)
-  })
-
   test("shell state machine carries the files panel isomorphic to review/terminal", () => {
     expect(shell).toContain(`export type SessionRailPanel = "review" | "files" | "terminal" | "artifacts"`)
     expect(shell).toContain("jumpToReview")

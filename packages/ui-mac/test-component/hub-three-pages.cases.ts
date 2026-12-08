@@ -1121,7 +1121,8 @@ test("package management uses the existing permission editor and removes once wi
   const permissionButton = qa('.codepuppy-ext-kv-sec button').find((button) => button.textContent === "更改")!
   click(permissionButton)
   expect(q('[data-tools-live]')).toBeInstanceOf(HTMLElement)
-  expect(q('[data-tools-state="no-project"]')).toBeInstanceOf(HTMLElement)
+  // 没有打开项目时权限编辑器经默认对话目录读全局(#2000 UX-04),不再停在「先打开一个项目」。
+  expect(q('[data-tools-state="no-project"]')).toBeNull()
   click(q('[data-package-detail] [data-more]'))
   const remove = q('[data-menu-item="remove-package"]')!
   let finishRemoval: () => void = () => {}

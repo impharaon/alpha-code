@@ -183,6 +183,7 @@ const api: ElectronAPI = {
   parseMarkdownCommand: (markdown) => ipcRenderer.invoke("parse-markdown", markdown),
   checkAppExists: (appName) => ipcRenderer.invoke("check-app-exists", appName),
   resolveAppPath: (appName) => ipcRenderer.invoke("resolve-app-path", appName),
+  installedEditors: () => ipcRenderer.invoke("installed-editors"),
   storeGet: (name, key) => ipcRenderer.invoke("store-get", name, key),
   storeSet: (name, key, value) => ipcRenderer.invoke("store-set", name, key, value),
   storeDelete: (name, key) => ipcRenderer.invoke("store-delete", name, key),
@@ -425,12 +426,15 @@ const api: ElectronAPI = {
   },
   sessionInspector: {
     contextBreakdown: (ref) => ipcRenderer.invoke("session-context-breakdown", ref),
+    contextDetail: (ref) => ipcRenderer.invoke("session-context-detail", ref),
     stats: (ref) => ipcRenderer.invoke("session-stats", ref),
     exportSession: (ref) => ipcRenderer.invoke("session-export", ref),
   },
+  storageUsage: () => ipcRenderer.invoke("storage-usage"),
   runtimes: {
     status: () => ipcRenderer.invoke("runtimes-status"),
     installOrUpdate: (id) => ipcRenderer.invoke("runtimes-install", id),
+    cancel: (id) => ipcRenderer.invoke("runtimes-cancel", id),
     onChange: (cb) => {
       const handler = () => cb()
       ipcRenderer.on("runtimes-changed", handler)
@@ -512,7 +516,7 @@ const api: ElectronAPI = {
     openRead: (directory, relPath) => ipcRenderer.invoke("workspace-file-open-read", directory, relPath),
     readChunk: (readId, offset, length) => ipcRenderer.invoke("workspace-file-read-chunk", readId, offset, length),
     closeRead: (readId) => ipcRenderer.invoke("workspace-file-close-read", readId),
-    openExternal: (directory, relPath) => ipcRenderer.invoke("workspace-file-open-external", directory, relPath),
+    openExternal: (directory, relPath, kind) => ipcRenderer.invoke("workspace-file-open-external", directory, relPath, kind),
     reveal: (directory, relPath) => ipcRenderer.invoke("workspace-file-reveal", directory, relPath),
     saveCopy: (directory, relPath) => ipcRenderer.invoke("workspace-file-save-copy", directory, relPath),
     stat: (directory, relPaths) => ipcRenderer.invoke("workspace-file-stat", directory, relPaths),
@@ -578,6 +582,8 @@ const api: ElectronAPI = {
   providers: {
     add: (input) => ipcRenderer.invoke("providers-add", input),
     test: (input) => ipcRenderer.invoke("providers-test", input),
+    testSaved: (id, model) => ipcRenderer.invoke("providers-test-saved", id, model),
+    listCustom: () => ipcRenderer.invoke("providers-list-custom"),
     keyStatus: () => ipcRenderer.invoke("providers-key-status"),
     setKey: (id, key) => ipcRenderer.invoke("providers-set-key", id, key),
     removeKey: (id) => ipcRenderer.invoke("providers-remove-key", id),

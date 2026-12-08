@@ -4,9 +4,12 @@ import { createVirtualizer } from "@tanstack/solid-virtual"
 import { createMemo, createSignal, For, Show, type JSX } from "solid-js"
 import { Icon, type IconName } from "../icons"
 import { IconButton } from "../primitives/button"
+import { trackModalPresence } from "../modal-presence"
 
 /** 侧边抽屉:非阻塞的详情/编辑面板,可拖动关闭;Esc 与遮罩点击关闭。 */
 export function Sheet(props: { open: boolean; onOpenChange: (open: boolean) => void; title: string; children: JSX.Element; footer?: JSX.Element; side?: "right" | "left" }) {
+  // 抽屉从右边盖住右栏:原生预览要让开(#2000 UX-08)。
+  trackModalPresence(() => props.open)
   return (
     <Drawer open={props.open} onOpenChange={props.onOpenChange} side={props.side ?? "right"}>
       <Drawer.Portal>

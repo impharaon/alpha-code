@@ -2,25 +2,31 @@
 import { createHash } from "node:crypto"
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
-import { MEMORY_CONTEXT_READ_LIMIT, MEMORY_USER_PRIVATE_KEY, memoryContextBody, memoryProjectKey } from "./memory-context"
+import { MEMORY_CONTEXT_LIMIT_FILE, MEMORY_CONTEXT_READ_LIMIT, MEMORY_USER_PRIVATE_KEY, memoryContextItems, memoryContextLimit, memoryProjectKey } from "./memory-context"
 
 export const memoryContextFileName = (projectKey: string) => `${createHash("sha256").update(projectKey).digest("hex").slice(0, 32)}.md`
 
 /**
- * 这个目录的对话带入的记忆正文:「所有项目」那份 + 本项目那份(各自去掉文件头)。读不到、超过读上限或没有条目的那份不带;
- * 都没有 ⇒ 空串。ext 拼进对话、main 量上下文用量,读的是同一份。
+ * 这个目录的对话带入的记忆正文:本项目那份的条目在前、「所有项目」那份在后(各自新的在前),一共最多 `limit.json`
+ * 写的那么多条。读不到、超过读上限或没有条目的那份不带;都没有 ⇒ 空串。ext 拼进对话、main 量上下文用量,读的是同一份。
  */
 export function readMemoryContext(contextDir: string, directory: string, read: (file: string) => Buffer = readFileSync): string {
-  return [MEMORY_USER_PRIVATE_KEY, memoryProjectKey(directory)]
+  let limitText: string | undefined
+  try {
+    limitText = read(join(contextDir, MEMORY_CONTEXT_LIMIT_FILE)).toString("utf8")
+  } catch {
+    limitText = undefined
+  }
+  return [memoryProjectKey(directory), MEMORY_USER_PRIVATE_KEY]
     .flatMap((key) => {
       try {
         const raw = read(join(contextDir, memoryContextFileName(key)))
         if (raw.byteLength > MEMORY_CONTEXT_READ_LIMIT) return []
-        const body = memoryContextBody(raw.toString("utf8"))
-        return body ? [body] : []
+        return memoryContextItems(raw.toString("utf8"))
       } catch {
         return []
       }
     })
+    .slice(0, memoryContextLimit(limitText))
     .join("\n\n")
 }

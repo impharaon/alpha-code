@@ -1,0 +1,94 @@
+// 右栏唯一预览的真浏览器版式场景(#1994 design §4.7,冻结稿 #shell-scroll-and-clean-preview,AC-07)。
+// 挂的是生产右栏 WorkspaceRightPanel(aside + 左缘拖拽热区 + SessionRightRail + PreviewPane + FileViewerView +
+// NativeDocument + NativeSlot)与它们自己导入的 CSS;只桩 IPC。原生视图(网页 / PDF / Office)画在 main 的
+// WebContentsView 上,所以它占的位置只看朝 main 去的那条边:每次 nativeView.place 的放置都记在 window.__placements。
+// 文件字节来自仓库里的真实样本(Office 结构闸要读真 OOXML)。
+import { render } from "solid-js/web"
+import "../src/renderer/design-system/components.css"
+import "../src/renderer/codepuppy-ui/session-workspace/session-workspace.css"
+import { createPreviewStore } from "../src/renderer/features/preview"
+import { setRightPanelOpen } from "../src/renderer/codepuppy-ui/session-workspace/right-panel-state"
+import { WorkspaceRightPanel } from "../src/renderer/codepuppy-ui/session-workspace/session-workspace-shell"
+import type { NativePlacement } from "../src/shared/native-view"
+import docx from "../src/main/fixtures/document-assets/templates/chinese-report.docx?url"
+import pptx from "../src/main/fixtures/document-assets/templates/chinese-presentation.pptx?url"
+import xlsx from "../src/main/fixtures/document-assets/templates/chinese-analysis.xlsx?url"
+import png from "../src/renderer/brand/brand-mark.png?url"
+
+const SAMPLES: Record<string, string> = { "report.docx": docx, "deck.pptx": pptx, "sheet.xlsx": xlsx, "chart.png": png }
+const directory = "/Users/me/orbit-web"
+const identity = { serverKey: "sidecar", directory, sessionID: "ses_1" }
+
+type Harness = { __placements: NativePlacement[]; __openPreview: (relPath: string) => void; __harnessReady: boolean }
+const harness = window as unknown as Harness
+harness.__placements = []
+
+const reads = new Map<string, Uint8Array>()
+let nextRead = 0
+let nextPreview = 0
+const ok = <T,>(value: T) => Promise.resolve(value)
+Object.defineProperty(window, "api", {
+  configurable: true,
+  value: {
+    nativeView: {
+      place: (placement: NativePlacement) => {
+        harness.__placements.push(structuredClone(placement))
+        return ok({ ok: true })
+      },
+    },
+    workspaceFile: {
+      openRead: async (_directory: string, relPath: string) => {
+        const url = SAMPLES[relPath]
+        if (!url) return { ok: false, code: "not-found" }
+        const bytes = new Uint8Array(await (await fetch(url)).arrayBuffer())
+        const readId = `read_${++nextRead}`
+        reads.set(readId, bytes)
+        return { ok: true, readId, totalBytes: bytes.length }
+      },
+      readChunk: async (readId: string, offset: number, length: number) => {
+        const bytes = reads.get(readId)!
+        const chunk = bytes.slice(offset, offset + length)
+        return { ok: true, bytes: chunk, eof: offset + chunk.length >= bytes.length }
+      },
+      closeRead: (readId: string) => void reads.delete(readId),
+      openExternal: () => ok({ ok: true }),
+      reveal: () => ok({ ok: true }),
+      saveCopy: () => ok({ ok: true }),
+      digest: () => ok({ ok: true, digests: {} }),
+    },
+    railPreview: {
+      open: () => ok({ ok: true, previewId: `rp_${++nextPreview}` }),
+      close: () => ok({ ok: true }),
+      status: (previewId: string) => ok({ ok: true, previewId, open: true, blockedPaths: [], load: "ready" }),
+      onClosed: () => () => {},
+      onStatusChanged: () => () => {},
+      plan: () => ok({ engine: "native", reason: "runtime-not-ready" }),
+      openHighFidelity: () => ok({ ok: false, code: "runtime-not-ready" }),
+      setZoom: () => ok({ ok: true }),
+    },
+    runArtifacts: { projectUsage: () => ok({ ok: false, reason: "harness" }) },
+  },
+})
+
+const preview = createPreviewStore()
+harness.__openPreview = (relPath) => preview.open({ kind: "WorkspaceFile", workspace: { serverKey: identity.serverKey, directory }, relPath })
+setRightPanelOpen(true)
+
+render(
+  () => (
+    <div class="ui-root a-ui" style={{ position: "fixed", inset: "0", display: "flex" }}>
+      <div style={{ flex: "1" }} />
+      <div class="a-swk-root" style={{ display: "flex", width: "900px" }}>
+        <main style={{ flex: "1" }} />
+        <WorkspaceRightPanel
+          live={{ current: () => ({ identity, project: "orbit-web", title: "", activity: "idle" }), accepts: () => true }}
+          panels={{ files: () => null }}
+          preview={preview}
+          files={{ listDir: async () => [] }}
+        />
+      </div>
+    </div>
+  ),
+  document.getElementById("root")!,
+)
+harness.__harnessReady = true

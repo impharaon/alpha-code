@@ -200,12 +200,24 @@ export function canonicalEgressHost(host: string): string | undefined {
   } catch { return undefined }
 }
 
+/**
+ * 代理软件(Clash / Surge 等 TUN 模式)的 fake-IP 段:DNS 回的是这些假地址,真连接由代理按主机名接走。
+ * IPv4 198.18.0.0/15 与 IPv6 2001:2::/48(两段都是 IANA 基准测试段,内网不会用)。
+ */
+const fakeIpV6 = new BlockList()
+fakeIpV6.addSubnet("2001:2::", 48, "ipv6")
+export function isFakeIpAddress(address: string | undefined): boolean {
+  const host = address && isIP(address) ? canonicalEgressHost(address) : undefined
+  if (!host) return false
+  return isIP(host) === 4 ? /^198\.(18|19)\./.test(host) : fakeIpV6.check(host, "ipv6")
+}
+
 export function isNonPublicEgressAddress(address: string): boolean {
   if (!isIP(address)) return true
   const host = canonicalEgressHost(address)
   if (!host) return true
   const family = isIP(host)
-  if (family === 4 && /^198\.(18|19)\./.test(host)) return false
+  if (isFakeIpAddress(host)) return false
   if (family === 4 && isNonPublicV4Literal(host)) return true
   return addressRules.find((rule) => rule.family === family && rule.block.check(host, family === 4 ? "ipv4" : "ipv6"))?.denied ?? false
 }

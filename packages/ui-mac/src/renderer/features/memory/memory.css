@@ -1,10 +1,16 @@
 /* 记忆与存储、上下文圆环、会话信息(样张 #settings-memory-storage)。只用令牌。 */
 .cp-memory__actions { display: flex; align-items: center; gap: var(--a-space-1); }
-.cp-context { display: flex; flex-direction: column; gap: var(--a-space-2); min-width: 280px; }
-.cp-context__head { font-size: var(--a-text-md); }
-.cp-context__section { font-size: var(--a-text-xs); color: var(--a-text-tertiary); }
+.cp-memory__notice { margin-top: var(--a-space-4); }
+.cp-memory__list { display: contents; }
+.cp-storage__usage { padding: 16px 16px 14px; box-shadow: inset 0 -1px 0 var(--a-border-faint); }
+.cp-context { display: flex; flex-direction: column; gap: var(--a-space-2); width: 320px; }
+.cp-context__head { display: flex; align-items: baseline; gap: var(--a-space-2); font-size: var(--a-text-sm); }
+.cp-context__head .grow { flex: 1; }
+.cp-context__head .cp-dim { font-size: var(--a-text-xs); }
+.cp-context__section { margin-top: var(--a-space-2); padding-top: var(--a-space-2); box-shadow: inset 0 1px 0 var(--a-border-faint); font-size: var(--a-text-xs); color: var(--a-text-tertiary); }
 .cp-context__list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--a-space-1); }
-.cp-context__row { display: grid; grid-template-columns: 1fr auto auto; gap: var(--a-space-3); font-size: var(--a-text-sm); }
+.cp-context__row { display: grid; grid-template-columns: auto 1fr auto auto; align-items: center; gap: var(--a-space-2); font-size: var(--a-text-sm); color: var(--a-text-secondary); }
+.cp-context__actions { display: flex; justify-content: flex-end; margin-top: var(--a-space-1); }
 .cp-context__label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cp-session-info { display: flex; flex-direction: column; gap: var(--a-space-3); min-width: 260px; }
 .cp-session-info__actions { display: flex; gap: var(--a-space-2); justify-content: flex-end; }

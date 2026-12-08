@@ -7,7 +7,8 @@ import { describe, expect, test } from "bun:test"
 import { join } from "node:path"
 
 const dir = import.meta.dir
-const MODES = ["allow", "ask", "readonly"] as const
+// #2000:「全部批准」(unsandboxed)与其它三档同一套着色,不再整颗铺红底(owner:「太醒目了,看起来太吓人了」)。
+const MODES = ["allow", "ask", "readonly", "unsandboxed"] as const
 const THEME_BLOCKS = [
   ":root",
   ':root[data-color-scheme="dark"]',
@@ -71,6 +72,18 @@ describe("#1550 AC1 permission tier colors", () => {
     const pendingOverrides = onChip.filter((rule) => rule.selectors.some((s) => s.includes("data-approval")))
     expect(pendingOverrides.map((rule) => rule.selectors.join(", "))).toEqual([])
     expect(onChip.filter((rule) => rule.body.includes("--a-warning")).map((rule) => rule.selectors.join(", "))).toEqual([])
+  })
+
+  test("#2000 no tier paints a fill or swaps in a warning icon — 全部批准 looks like the other tiers", async () => {
+    const all = await styleRules()
+    const filled = all
+      .filter((rule) => rule.selectors.some((s) => s.includes(".a-chip-perm") || s.includes(".a-perm-confirm") || s.includes('data-perm="unsandboxed"')))
+      .filter((rule) => /(?:^|[;\s])background(?:-color)?\s*:/.test(rule.body))
+      .map((rule) => rule.selectors.join(", "))
+    expect(filled).toEqual([])
+    const source = await Bun.file(join(dir, "codepuppy-composer.tsx")).text()
+    expect(source).not.toContain("data-perm-warning")
+    expect(source).not.toContain("a-perm-confirm")
   })
 
   test("the chip and menu rows carry the attributes those selectors key on", async () => {

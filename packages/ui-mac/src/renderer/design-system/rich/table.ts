@@ -44,7 +44,7 @@ export function sortRows<R extends Row>(rows: ReadonlyArray<R>, sort: SortState 
  * RFC 4180 CSV:含逗号、引号、换行的字段加引号,引号翻倍。以 = + - @ 开头的文字前加单引号,
  * 防止表格软件把单元格当公式执行。数字原样输出。
  */
-export function toCsv(columns: ReadonlyArray<{ key: string; label: string }>, rows: ReadonlyArray<Row>): string {
+export function toCsv<R extends Row>(columns: ReadonlyArray<{ key: string; label: string; csv?: (row: R) => Cell }>, rows: ReadonlyArray<R>): string {
   const field = (value: Cell): string => {
     if (value === null || value === undefined) return ""
     if (typeof value === "number") return Number.isFinite(value) ? String(value) : ""
@@ -53,12 +53,12 @@ export function toCsv(columns: ReadonlyArray<{ key: string; label: string }>, ro
     return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text
   }
   const lines = [columns.map((column) => field(column.label)).join(",")]
-  for (const row of rows) lines.push(columns.map((column) => field(row[column.key])).join(","))
+  for (const row of rows) lines.push(columns.map((column) => field(column.csv ? column.csv(row) : row[column.key])).join(","))
   return lines.join("\r\n")
 }
 
 /** 带 BOM 的 CSV 文件内容,表格软件按 UTF-8 打开中文不乱码。 */
-export function csvFileContent(columns: ReadonlyArray<{ key: string; label: string }>, rows: ReadonlyArray<Row>): string {
+export function csvFileContent<R extends Row>(columns: ReadonlyArray<{ key: string; label: string; csv?: (row: R) => Cell }>, rows: ReadonlyArray<R>): string {
   return `﻿${toCsv(columns, rows)}`
 }
 

@@ -1,10 +1,13 @@
 // design §4.6 SessionInspectorService:上下文来源与水位、会话统计与导出(导出只在用户点击时由 main 弹保存框)。
-import type { ContextBreakdownResult, SessionExportFormat, SessionExportResult, SessionRef, SessionStatsResult } from "../../shared/domain-services"
+import type { ContextBreakdownResult, ContextMeterResult, SessionExportFormat, SessionExportResult, SessionRef, SessionStatsResult } from "../../shared/domain-services"
 
-export type { ContextBreakdownResult, ContextSource, SessionRef, SessionStatsResult } from "../../shared/domain-services"
+export type { ContextBreakdownResult, ContextMeterResult, ContextSource, SessionRef, SessionStatsResult } from "../../shared/domain-services"
 
 export type SessionInspectorService = {
-  contextBreakdown(ref: SessionRef): Promise<ContextBreakdownResult>
+  /** 输入框圆环的水位:切会话就读,只读最新一页(#2000 F6)。 */
+  contextBreakdown(ref: SessionRef): Promise<ContextMeterResult>
+  /** 上下文弹层的来源与分项:只在打开弹层时读。 */
+  contextDetail(ref: SessionRef): Promise<ContextBreakdownResult>
   stats(ref: SessionRef): Promise<SessionStatsResult>
   exportSession(ref: SessionRef & { format: SessionExportFormat }): Promise<SessionExportResult>
 }
@@ -22,6 +25,7 @@ export function onWorkspaceFileSaved(listener: (saved: WorkspaceFileSaved) => vo
 
 export const sessionInspectorService: SessionInspectorService = {
   contextBreakdown: (ref) => window.api.sessionInspector.contextBreakdown(ref),
+  contextDetail: (ref) => window.api.sessionInspector.contextDetail(ref),
   stats: (ref) => window.api.sessionInspector.stats(ref),
   // 只在 main 判定存进了会话工作区时广播(renderer 不自己比路径)。
   exportSession: async (ref) => {

@@ -40,7 +40,7 @@ export function createFileViewerIO(directory: string): FileViewerIO {
     openRead: (path) => window.api.workspaceFile.openRead(directory, path),
     readChunk: (readId, offset, length) => window.api.workspaceFile.readChunk(readId, offset, length),
     closeRead: (readId) => void window.api.workspaceFile.closeRead(readId),
-    openExternal: (path) => void window.api.workspaceFile.openExternal(directory, path),
+    openExternal: (path, kind) => void window.api.workspaceFile.openExternal(directory, path, kind),
     reveal: (path) => void window.api.workspaceFile.reveal(directory, path),
     saveCopy: (path) => void window.api.workspaceFile.saveCopy(directory, path),
   }

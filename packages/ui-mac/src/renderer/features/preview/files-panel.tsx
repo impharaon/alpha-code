@@ -24,7 +24,7 @@ import type { FileNode } from "../../../shared/engine-types"
 import { onWorkspaceFileSaved } from "../../services/session-inspector"
 import { reviewPathOf } from "../../services/workspace-path"
 import { formatBytes, sortRunUsages, type ArtifactCardState } from "../../codepuppy-ui/artifact-workbench/workbench-core"
-import { createRunOwnership } from "../../codepuppy-ui/session-rail/artifacts/artifacts-core"
+import { createRunOwnership, runMomentOf } from "../../codepuppy-ui/session-rail/artifacts/artifacts-core"
 import { readLocalArtifacts, type SessionMessageWithParts } from "../../codepuppy-ui/session-rail/artifacts/local-artifacts"
 import type { PreviewSource, WorkspaceIdentity } from "./preview-history"
 import { artifactSource, deliveriesEmpty, loadRun, openable, readLocalDeliveries, runDeliveries, type CloudListState, type RunGroup, type TurnDeliveries } from "./turn-deliveries"
@@ -172,6 +172,21 @@ function WorkspaceFiles(props: FilesPanelProps) {
   )
 }
 
+/** 一次任务的标题:按它最后写产物的时间(「今天 15:02 的任务」);时间缺失 ⇒「一次任务」,不显示内部编号。 */
+export function runTitle(updatedAt: string | null | undefined, now = new Date()): string {
+  const moment = runMomentOf(updatedAt, now)
+  if (!moment) return "一次任务"
+  const day =
+    moment.kind === "today"
+      ? "今天"
+      : moment.kind === "yesterday"
+        ? "昨天"
+        : moment.kind === "date"
+          ? `${moment.month} 月 ${moment.day} 日`
+          : `${moment.year} 年 ${moment.month} 月 ${moment.day} 日`
+  return `${day} ${moment.time} 的任务`
+}
+
 /** 同一帧里的多次请求合成一次(随组件释放取消)。 */
 function perFrame(run: () => void) {
   let frame: number | undefined
@@ -226,7 +241,9 @@ function ProducedFiles(props: FilesPanelProps) {
     async ([projectUsage, currentScope]): Promise<RunGroup[]> => {
       const runs = sortRunUsages(projectUsage.runs)
       const owned = await Promise.all(runs.map(async (run) => (currentScope === "project" || (await ownerOf(run.sessionID ?? null)) === "this" ? run : undefined)))
-      return Promise.all(owned.filter((run) => run !== undefined).map((run) => loadRun(props.workspace.directory, run.runId)))
+      return Promise.all(
+        owned.filter((run) => run !== undefined).map(async (run) => ({ ...(await loadRun(props.workspace.directory, run.runId)), updatedAt: run.updatedAt })),
+      )
     },
   )
   // 本次对话里本机写成的交付件(§4.10):只在「本次对话」范围读;同步 store 的写成修订串变了才重读全量 ——
@@ -256,7 +273,9 @@ function ProducedFiles(props: FilesPanelProps) {
     )
   // 云清单取不到时的重试:只重读这一个任务,其余组不动。
   const retryRun = (runId: string) =>
-    void loadRun(props.workspace.directory, runId).then((next) => mutate((previous) => previous?.map((group) => (group.runId === runId ? next : group))))
+    void loadRun(props.workspace.directory, runId).then((next) =>
+      mutate((previous) => previous?.map((group) => (group.runId === runId ? { ...next, updatedAt: group.updatedAt } : group))),
+    )
   // 「项目全部」不带本次对话的本机写成(不读换范围之前留下的那一份);重读期间沿用上一份,清单不闪。
   const deliveries = createMemo((): TurnDeliveries | undefined => {
     const session = sessionScope()
@@ -307,12 +326,10 @@ function ProducedFiles(props: FilesPanelProps) {
           when={!deliveries() || !deliveriesEmpty(deliveries()!)}
           fallback={<EmptyState icon="package" title={scope() === "session" ? "这次对话还没有产出文件" : "这个项目还没有产出文件"} />}
         >
-          <Show when={deliveries()?.local.status === "failed" && (deliveries()!.local as { message: string })}>
-            {(failed) => (
-              <InlineNotice tone="warning" title="读不到本次对话写成的文件">
-                <span>{failed().message}</span>
-              </InlineNotice>
-            )}
+          <Show when={deliveries()?.local.status === "failed"}>
+            <InlineNotice tone="warning">
+              <span>读不到本次对话写成的文件</span>
+            </InlineNotice>
           </Show>
           <Show when={localEntries().length > 0}>
             <div class="pv-run-h">本机写成</div>
@@ -333,30 +350,27 @@ function ProducedFiles(props: FilesPanelProps) {
           <For each={deliveries()?.runs ?? []}>
             {(run) => (
               <Show when={run.entries.length > 0 || run.localFailure || run.cloud.status === "failed"}>
-                <div class="pv-run-h num">{run.runId}</div>
+                <div class="pv-run-h num">{runTitle(run.updatedAt)}</div>
                 <Show when={run.localFailure}>
-                  {(reason) => (
-                    <InlineNotice tone="warning">
-                      <span>{reason()}</span>
-                    </InlineNotice>
-                  )}
+                  <InlineNotice tone="warning">
+                    <span>读不到这次任务在本机的产出记录</span>
+                  </InlineNotice>
                 </Show>
                 <Show when={run.cloud.status === "failed" && (run.cloud as Extract<CloudListState, { status: "failed" }>)}>
                   {(cloud) => (
                     <InlineNotice
                       tone="warning"
-                      title="云端产出暂时取不到"
                       actions={
                         <Button size="sm" variant="secondary" icon="refresh" onClick={() => cloud().retry()}>
                           重试
                         </Button>
                       }
                     >
-                      <span>{cloud().message}</span>
+                      <span>云端产出暂时取不到</span>
                     </InlineNotice>
                   )}
                 </Show>
-                <div role="list" aria-label={`产出 ${run.runId}`}>
+                <div role="list" aria-label={`${runTitle(run.updatedAt)}的产出`}>
                   <For each={run.entries.flatMap((entry) => (entry.origin === "run" ? [entry.card] : []))}>
                     {(card) => (
                       <DirectoryRow

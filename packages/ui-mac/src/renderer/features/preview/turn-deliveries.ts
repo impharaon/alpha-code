@@ -15,7 +15,8 @@ export type DeliveryEntry =
 export type CloudListState = { status: "ok" } | { status: "failed"; message: string; retry: () => void }
 export type TurnDeliveries = {
   local: { status: "ok"; entries: readonly DeliveryEntry[] } | { status: "failed"; message: string }
-  runs: ReadonlyArray<{ runId: string; entries: readonly DeliveryEntry[]; localFailure?: string; cloud: CloudListState }>
+  /** `updatedAt`:这次任务最后写产物的时间(manifest;缺 ⇒ 不写时间),标题按它写。 */
+  runs: ReadonlyArray<{ runId: string; updatedAt?: string | null; entries: readonly DeliveryEntry[]; localFailure?: string; cloud: CloudListState }>
 }
 
 /** 当前内容摘要的来源(生产 = main 的 `workspaceFile.digest`,路径证明与查看器同一个守卫)。 */
@@ -55,7 +56,7 @@ export async function readLocalDeliveries(read: () => Promise<LocalArtifact[]>, 
 }
 
 /** 一个 run 的交付清单:本地清单读不到记 `failure`;平台那份读不到记 `cloudFailure`(可重试)。 */
-export type RunGroup = { runId: string; cards: ArtifactCard[]; failure?: string; cloudFailure?: string }
+export type RunGroup = { runId: string; cards: ArtifactCard[]; failure?: string; cloudFailure?: string; updatedAt?: string | null }
 
 /** 一个 run 的交付清单(「本次产出」与云作业结果共用这一份读取,DESIGN-v033-plugins-preview-office §4.9)。 */
 export async function loadRun(directory: string, runId: string): Promise<RunGroup> {
@@ -74,6 +75,7 @@ export async function loadRun(directory: string, runId: string): Promise<RunGrou
 export function runDeliveries(group: RunGroup, retry: () => void): TurnDeliveries["runs"][number] {
   return {
     runId: group.runId,
+    ...(group.updatedAt !== undefined ? { updatedAt: group.updatedAt } : {}),
     entries: group.cards.map((card) => ({ origin: "run", runId: group.runId, card })),
     ...(group.failure ? { localFailure: group.failure } : {}),
     cloud: group.cloudFailure !== undefined ? { status: "failed", message: group.cloudFailure, retry } : { status: "ok" },

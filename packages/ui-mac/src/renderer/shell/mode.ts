@@ -12,7 +12,12 @@ import type { SettingsSectionId } from "../features/settings"
 
 export const shellMode = desktopMode
 
+/** 进设置之前在哪个模式(设置左栏的「←」回到这里)。 */
+let beforeSettings: Exclude<DesktopMode, "settings"> = "chat"
+
 export function setShellMode(mode: DesktopMode): void {
+  const now = desktopMode()
+  if (mode === "settings" && now !== "settings") beforeSettings = now
   setSettingsOpen(mode === "settings")
   setExtHubOpen(mode === "extensions")
   setAutomationOpen(mode === "automations")
@@ -30,4 +35,9 @@ export const settingsSectionNow = section
 export function openSettingsSection(id: SettingsSectionId): void {
   setSection(id)
   setShellMode("settings")
+}
+
+/** 离开设置:回到进来之前的模式。 */
+export function leaveSettings(): void {
+  setShellMode(beforeSettings)
 }

@@ -1,5 +1,7 @@
 import { readdirSync } from "node:fs"
 
+import { isEditorBundleId } from "../shared/editor-apps"
+import { MEMORY_CONTEXT_MAX_ITEMS } from "../shared/memory-context"
 import { packagesStore } from "./packages-store/service"
 import { layoutPaths } from "./user-data-layout"
 import { writeLayerFile } from "./layer-file"
@@ -15,6 +17,7 @@ import { CODEPUPPY_SETTINGS_DEFAULTS, type CodePuppySettings, type ExtensionStor
 
 
 const REVISION_PATTERN = /^s1:[0-9a-f]{64}$/
+const MAX_MODEL_REF_CHARS = 300
 const MAX_FONT_CHARS = 256
 const MAX_KEYBINDS = 1_000
 const MAX_KEYBIND_CHARS = 256
@@ -168,7 +171,7 @@ function writeFailure(current: CurrentSettings): SettingsWriteResult {
 
 function decodeSettings(value: unknown, allowMissing: boolean): CodePuppySettings | undefined {
   const root = object(value)
-  if (!root || !keysAllowed(root, ["general", "appearance", "keybinds", "permissions", "notifications", "sounds"]))
+  if (!root || !keysAllowed(root, ["general", "appearance", "keybinds", "permissions", "memory", "models", "notifications", "sounds"]))
     return
   const general = decodeGeneral(root.general, allowMissing)
   const appearance = decodeAppearance(root.appearance, allowMissing)
@@ -179,6 +182,9 @@ function decodeSettings(value: unknown, allowMissing: boolean): CodePuppySetting
     CODEPUPPY_SETTINGS_DEFAULTS.permissions,
     allowMissing,
   )
+  const memory = decodeBooleans(root.memory, ["inject"], CODEPUPPY_SETTINGS_DEFAULTS.memory, allowMissing)
+  const memorySource = group(root.memory, allowMissing)
+  const maxItems = memorySource ? numberValue(memorySource, "maxItems", CODEPUPPY_SETTINGS_DEFAULTS.memory.maxItems, allowMissing) : INVALID
   const notifications = decodeBooleans(
     root.notifications,
     ["agent", "permissions", "errors"],
@@ -186,12 +192,17 @@ function decodeSettings(value: unknown, allowMissing: boolean): CodePuppySetting
     allowMissing,
   )
   const sounds = decodeSounds(root.sounds, allowMissing)
-  if (!general || !appearance || !keybinds || !permissions || !notifications || !sounds) return
+  const models = decodeModels(root.models, allowMissing)
+  if (!general || !appearance || !keybinds || !permissions || !memory || !models || !notifications || !sounds) return
+  if (root.memory !== undefined && !keysAllowed(root.memory as Record<string, unknown>, ["inject", "maxItems"])) return
+  if (maxItems === INVALID || maxItems < 1 || maxItems > MEMORY_CONTEXT_MAX_ITEMS) return
   return {
     general,
     appearance,
     keybinds,
     permissions: { autoApprove: permissions.autoApprove },
+    memory: { inject: memory.inject, maxItems },
+    models,
     notifications: {
       agent: notifications.agent,
       permissions: notifications.permissions,
@@ -217,6 +228,7 @@ function decodeGeneral(value: unknown, allowMissing: boolean): CodePuppySettings
     "editToolPartsExpanded",
     "showSessionProgressBar",
     "showCustomAgents",
+    "openFilesWith",
     "mobileTitlebarPosition",
     "newLayoutDesigns",
     "layoutTransitionEligible",
@@ -229,6 +241,7 @@ function decodeGeneral(value: unknown, allowMissing: boolean): CodePuppySettings
     keys.filter(
       (key) =>
         key !== "followup" &&
+        key !== "openFilesWith" &&
         key !== "mobileTitlebarPosition" &&
         key !== "newLayoutDesigns" &&
         key !== "layoutTransitionEligible" &&
@@ -246,6 +259,8 @@ function decodeGeneral(value: unknown, allowMissing: boolean): CodePuppySettings
     allowMissing,
   )
   if (!booleans || followup === INVALID || (followup !== "queue" && followup !== "steer")) return
+  const openFilesWith = stringValue(source, "openFilesWith", CODEPUPPY_SETTINGS_DEFAULTS.general.openFilesWith, allowMissing)
+  if (openFilesWith === INVALID || (openFilesWith !== "" && !isEditorBundleId(openFilesWith))) return
   if (
     mobileTitlebarPosition === INVALID ||
     (mobileTitlebarPosition !== "top" && mobileTitlebarPosition !== "bottom")
@@ -270,6 +285,7 @@ function decodeGeneral(value: unknown, allowMissing: boolean): CodePuppySettings
     editToolPartsExpanded: booleans.editToolPartsExpanded,
     showSessionProgressBar: booleans.showSessionProgressBar,
     showCustomAgents: booleans.showCustomAgents,
+    openFilesWith,
     mobileTitlebarPosition,
     ...(typeof source.newLayoutDesigns === "boolean" ? { newLayoutDesigns: source.newLayoutDesigns } : {}),
     ...(typeof source.layoutTransitionEligible === "boolean"
@@ -311,6 +327,16 @@ function decodeKeybinds(value: unknown, allowMissing: boolean): Record<string, s
   )
     return
   return Object.fromEntries(Object.entries(source) as Array<[string, string]>)
+}
+
+/** 新对话默认模型:`服务商 id/模型 id` 或空串(自动)。 */
+function decodeModels(value: unknown, allowMissing: boolean): CodePuppySettings["models"] | undefined {
+  const source = group(value, allowMissing)
+  if (!source || !keysAllowed(source, ["newChat"])) return
+  const newChat = stringValue(source, "newChat", CODEPUPPY_SETTINGS_DEFAULTS.models.newChat, allowMissing)
+  if (newChat === INVALID || newChat.length > MAX_MODEL_REF_CHARS) return
+  if (newChat && !/^[^/\s]+\/\S+$/.test(newChat)) return
+  return { newChat }
 }
 
 function decodeSounds(value: unknown, allowMissing: boolean): CodePuppySettings["sounds"] | undefined {

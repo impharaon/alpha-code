@@ -192,10 +192,15 @@ export function __workspaceReadCount(): number {
 
 // ---- 应用自有的诚实动作(全部走同一套守卫;拒绝即不转交)----
 
-export function openWorkspaceFileExternal(workspaceDir: string, relPath: string): WorkspaceFileActionResult {
+/** `openText`:代码 / 文本文件按「打开文件用」交给编辑器(#2000);缺省 ⇒ 系统默认程序。 */
+export function openWorkspaceFileExternal(
+  workspaceDir: string,
+  relPath: string,
+  openText?: (file: string) => Promise<void>,
+): WorkspaceFileActionResult {
   const resolved = resolveWorkspaceFile(workspaceDir, relPath)
   if (!resolved.ok) return { ok: false, code: resolved.code }
-  void electronRef.shell.openPath(resolved.file.abs)
+  void (openText ? openText(resolved.file.abs) : electronRef.shell.openPath(resolved.file.abs))
   return { ok: true }
 }
 
@@ -238,7 +243,11 @@ function trackSender(sender: WebContents) {
 const str = (v: unknown): v is string => typeof v === "string" && v.length > 0
 const num = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v)
 
-export function registerWorkspaceFileIpcHandlers(opened: (workspaceDir: string, file: string) => void) {
+export function registerWorkspaceFileIpcHandlers(
+  opened: (workspaceDir: string, file: string) => void,
+  /** 代码 / 文本文件的「在系统中打开」(renderer 按查看器的格式判定传 `"text"`)。 */
+  openText?: (file: string) => Promise<void>,
+) {
   electronRef.ipcMain.handle("workspace-file-open-read", (e: IpcMainInvokeEvent, dir: unknown, rel: unknown) => {
     if (!str(dir) || !str(rel)) return { ok: false, code: "invalid-path" } satisfies WorkspaceFileOpenResult
     trackSender(e.sender)
@@ -266,9 +275,9 @@ export function registerWorkspaceFileIpcHandlers(opened: (workspaceDir: string, 
     if (!str(dir)) return rels.map(() => ({ ok: false, code: "invalid-path" }) satisfies WorkspaceFileDigestResult)
     return digestWorkspaceFiles(dir, rels)
   })
-  electronRef.ipcMain.handle("workspace-file-open-external", (_e: IpcMainInvokeEvent, dir: unknown, rel: unknown) =>
+  electronRef.ipcMain.handle("workspace-file-open-external", (_e: IpcMainInvokeEvent, dir: unknown, rel: unknown, kind: unknown) =>
     str(dir) && str(rel)
-      ? openWorkspaceFileExternal(dir, rel)
+      ? openWorkspaceFileExternal(dir, rel, kind === "text" ? openText : undefined)
       : ({ ok: false, code: "invalid-path" } satisfies WorkspaceFileActionResult),
   )
   electronRef.ipcMain.handle("workspace-file-reveal", (_e: IpcMainInvokeEvent, dir: unknown, rel: unknown) =>

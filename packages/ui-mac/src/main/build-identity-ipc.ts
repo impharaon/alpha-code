@@ -2,7 +2,7 @@
 // 身份只来自运行中的这个包:版本 = app.getVersion() 实时值,渠道 = CHANNEL,提交/日期/来源 = 构建期
 // define 写入的 import.meta.env 值(scripts/build-identity.ts),系统与架构 = 当前进程。不读源码目录、不跑 git。
 // 取数点都写在 handler 里而不是模块顶层:wiring 测试换掉真源后,返回必须跟着变。
-// 返回的键恰为 BuildIdentity 的七个字段 —— 不含用户名、家目录、账号、项目名(SPEC AC-04)。
+// 返回的键恰为 BuildIdentity 的八个字段(#2000 加了内核版本)—— 不含用户名、家目录、账号、项目名(SPEC AC-04)。
 import { app, ipcMain } from "electron"
 import type { BuildIdentity } from "../shared/build-identity"
 import { CHANNEL } from "./constants"
@@ -21,6 +21,7 @@ export function registerBuildIdentityIpcHandler() {
       origin: import.meta.env.CODEPUPPY_BUILD_ORIGIN ?? "",
       os: `${osName} ${osVersion}`.trim(),
       arch: process.arch,
+      engine: import.meta.env.CODEPUPPY_ENGINE_VERSION ?? "",
     }
   })
 }

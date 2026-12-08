@@ -53,8 +53,9 @@ const byId = (list: Array<{ id: string }>, id: string) => list.find((entry) => e
 
 test("status: missing until installed; LibreOffice is ready only when the verified marker matches the pin and soffice is in place", () => {
   const { runtimes, userData } = setup()
-  expect(byId(runtimes.status(), "libreoffice")).toEqual({ id: "libreoffice", state: "missing", version: "1.0", actions: ["install"] })
-  expect(byId(runtimes.status(), "sensevoice")).toEqual({ id: "sensevoice", state: "missing", version: "1.0", actions: ["install"] })
+  // #2000 运行环境:钉版组件带上包的大小(给「SenseVoice · 230 MB」那一格);命令行工具与 WSL 没有。
+  expect(byId(runtimes.status(), "libreoffice")).toEqual({ id: "libreoffice", state: "missing", version: "1.0", bytes: 10, actions: ["install"] })
+  expect(byId(runtimes.status(), "sensevoice")).toEqual({ id: "sensevoice", state: "missing", version: "1.0", bytes: 4, actions: ["install"] })
   expect(byId(runtimes.status(), "cli")).toEqual({ id: "cli", state: "missing", actions: ["install"] })
   expect(byId(runtimes.status(), "wsl")).toMatchObject({ state: "unsupported", actions: [] })
   const programs = path.join(documentRuntimeLocations(userData).programs, "darwin-arm64")
@@ -62,20 +63,29 @@ test("status: missing until installed; LibreOffice is ready only when the verifi
   fs.mkdirSync(old, { recursive: true })
   fs.writeFileSync(path.join(old, "document-runtime.json"), JSON.stringify({ pinId: "libreoffice/darwin-arm64/lo-0", pinSha256: "b".repeat(64) }))
   expect(byId(runtimes.status(), "libreoffice")).toMatchObject({ state: "missing", version: "0.9", actions: ["update"] })
-  // 只下载了归档、还没解压核验:不算就绪,也没有要用户做的事(首次生成文档时引擎解压)。
+  // 只下载了归档、还没解压核验:用户这边没有要做的事了(首次生成文档时引擎解压),设置页与「已就绪」提示一致,说就绪;
+  // 高保真预览仍只认解压核验过的那一份(libreofficeReady,下一条测试)。
   const archive = path.join(userData, "pinned", "libreoffice/darwin-arm64/lo-1")
   fs.mkdirSync(path.dirname(archive), { recursive: true })
   fs.writeFileSync(archive, "0123456789")
   fs.rmSync(old, { recursive: true })
-  expect(byId(runtimes.status(), "libreoffice")).toEqual({ id: "libreoffice", state: "missing", version: "1.0", detail: "已下载,首次生成文档时解压并核验", actions: [] })
+  expect(byId(runtimes.status(), "libreoffice")).toEqual({ id: "libreoffice", state: "ready", version: "1.0", bytes: 10, actions: [] })
+  fs.rmSync(archive)
   // 标记对得上但 soffice 不在:不算就绪。
   const current = path.join(programs, "1.0")
   fs.mkdirSync(current, { recursive: true })
   fs.writeFileSync(path.join(current, "document-runtime.json"), JSON.stringify({ pinId: "libreoffice/darwin-arm64/lo-1", pinSha256: "a".repeat(64) }))
   expect(byId(runtimes.status(), "libreoffice")).toMatchObject({ state: "missing" })
   fs.mkdirSync(path.join(current, "LibreOffice/Contents/MacOS"), { recursive: true })
-  fs.writeFileSync(path.join(current, "LibreOffice/Contents/MacOS/soffice"), "")
-  expect(byId(runtimes.status(), "libreoffice")).toEqual({ id: "libreoffice", state: "ready", version: "1.0", actions: [] })
+  fs.writeFileSync(path.join(current, "LibreOffice/Contents/MacOS/soffice"), "x".repeat(200))
+  fs.mkdirSync(path.join(current, "LibreOffice/Contents/Frameworks"), { recursive: true })
+  fs.writeFileSync(path.join(current, "LibreOffice/Contents/Frameworks/lib.dylib"), "y".repeat(300))
+  // #2000 样张 #settings-memory-storage「LibreOffice 7.6.2 · 412 MB」:装好了写盘上实占(解压出来的整个目录),不是下载包的大小。
+  const marker = fs.statSync(path.join(current, "document-runtime.json")).size
+  expect(byId(runtimes.status(), "libreoffice")).toEqual({ id: "libreoffice", state: "ready", version: "1.0", bytes: marker + 500, actions: [] })
+  // 归档还留着:一起算(它也占着盘)。
+  fs.writeFileSync(archive, "0123456789")
+  expect(byId(runtimes.status(), "libreoffice")).toMatchObject({ bytes: marker + 500 + 10 })
   expect(byId(setup("win32").runtimes.status(), "wsl")).toMatchObject({ actions: ["open-settings"] })
 })
 
@@ -141,7 +151,7 @@ test("install reuses the pinned-file authority, reports progress to the activity
   const { runtimes, hub, calls, finish } = setup()
   const running = runtimes.installOrUpdate("sensevoice")
   expect(calls).toEqual(["speech-model/any/sensevoice-2024-07-17-int8"])
-  expect(byId(runtimes.status(), "sensevoice")).toEqual({ id: "sensevoice", state: "installing", version: "1.0", progress: { done: 2, total: 4 }, actions: [] })
+  expect(byId(runtimes.status(), "sensevoice")).toEqual({ id: "sensevoice", state: "installing", version: "1.0", bytes: 4, progress: { done: 2, total: 4 }, actions: [] })
   expect(hub.snapshot().items[0]).toMatchObject({ kind: "runtime-download", source: "sensevoice", status: "running", progress: { done: 2, total: 4, unit: "bytes" }, cancellable: true })
   expect(await runtimes.installOrUpdate("sensevoice")).toEqual({ ok: false, code: "busy" })
   finish(true)
@@ -164,6 +174,15 @@ test("a failed download shows repair; cancelling from the activity pill aborts t
   expect(await pending).toEqual({ ok: false, code: "cancelled" })
   expect(cancelled.hub.snapshot().items[0]).toMatchObject({ status: "cancelled" })
   expect(byId(cancelled.runtimes.status(), "libreoffice")).toMatchObject({ state: "missing", actions: ["install"] })
+
+  // 设置页行内的取消与活动胶囊是同一个下载:中止它,结果同样是 cancelled;没有在途下载时不做事。
+  const inline = setup()
+  expect(inline.runtimes.cancel("sensevoice")).toBe(false)
+  const download = inline.runtimes.installOrUpdate("sensevoice")
+  expect(inline.runtimes.cancel("sensevoice")).toBe(true)
+  expect(await download).toEqual({ ok: false, code: "cancelled" })
+  expect(inline.hub.snapshot().items[0]).toMatchObject({ status: "cancelled" })
+  expect(byId(inline.runtimes.status(), "sensevoice")).toMatchObject({ state: "missing", actions: ["install"] })
 })
 
 // DESIGN-v033-shell-layout-a11y §4.16(`#1976`):每次尝试是独立的活动条目 —— 取消后重下,新任务的用时从这一次算起,

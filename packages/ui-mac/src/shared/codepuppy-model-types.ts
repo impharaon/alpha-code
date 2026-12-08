@@ -233,6 +233,8 @@ export type ProviderTestInput = {
 export type ProviderAddressRejection = "invalid-url" | "not-https" | "loopback" | "host-shape" | "port"
 export type ProviderResult = { ok: true } | { ok: false; reason: string; code?: ProviderAddressRejection }
 export type ProviderTestResult = { ok: true; ms: number } | { ok: false; reason: string }
+/** 设置页「自带密钥」里一条用户自己接入的服务(只有定义,没有密钥)。 */
+export type CustomProviderSummary = { id: string; name: string; compat: "openai" | "anthropic"; baseURL: string; models: string[] }
 
 // Per-provider BYOK key state for the picker. Builtin providers are injected as opencode CONFIG
 // providers (codepuppy-models.ts), so opencode lists their models whether or not a key exists — the

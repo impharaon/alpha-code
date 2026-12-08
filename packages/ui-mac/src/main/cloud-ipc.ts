@@ -404,10 +404,11 @@ export function registerCloudIpcHandlers() {
   // 充值 / 会员页 / 余额扣费开关都进同一个应用内钱包窗口（门户页面，不是系统浏览器）。
   // 溢出开关在门户账户页，不在钱包充值 tab 上。
   ipcMain.handle("cloud-open-billing-page", (_event, page: unknown) => {
-    if (page !== "recharge" && page !== "overflow" && page !== "subscription") return
+    if (page !== "recharge" && page !== "overflow" && page !== "subscription" && page !== "account") return
     const web = resolveEndpoints().web
+    // 「管理账户」(#2000)与余额溢出处理是同一张网页账户页。
     const url =
-      page === "overflow"
+      page === "overflow" || page === "account"
         ? new URL("/account", web).href
         : new URL(`${CODEPUPPY_PATHS.wallet}?tab=${page === "subscription" ? "subscription" : "recharge"}`, web).href
     openWalletWindow(url)

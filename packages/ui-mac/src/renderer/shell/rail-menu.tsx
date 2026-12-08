@@ -9,7 +9,7 @@ import { Avatar, Button, DropdownMenu, IconButton, type IconName, type MenuEntry
 import { subscribeAuthState } from "../auth-recovery"
 import { accountIdentityKey, accountSummary, markAccountSummaryStale, refreshAccountSummary } from "../account-summary"
 import { accountIdentity } from "../services/account"
-import { compactTokens, remainingCredits, resetText, yuan } from "../features/account"
+import { accountDisplayName, accountInitial, compactTokens, remainingCredits, resetText, yuan } from "../features/account"
 import { updaterSurfaceFor } from "../sidebar/updater-state-surface"
 import { t } from "../i18n"
 import { openSettingsSection } from "./mode"
@@ -42,17 +42,16 @@ const SCHEMES: ReadonlyArray<{ value: ColorScheme; label: string; icon: IconName
   { value: "system", label: "跟随系统", icon: "monitor" },
 ]
 
-/** 头像上的两个字:邮箱首字母;没有邮箱(含已登录没邮箱、未登录、尚未读到)显示「我」。 */
+/** 头像上的字:与设置「账户与用量」同一个(账户名的第一个字;没有名字 —— 含未登录、尚未读到 —— 写「我」)。 */
 export function avatarInitials(auth: AuthState | undefined): string {
-  const email = auth?.account?.email
-  return email ? email.slice(0, 1).toUpperCase() : "我"
+  return accountInitial(auth)
 }
 
-/** 账户段第一行与头像的读屏名:尚未读到 / 未登录 / 邮箱(已登录没邮箱写「已登录」,不当未登录)。 */
+/** 账户段第一行与头像的读屏名:尚未读到 / 未登录 / 账户名(邮箱或打码手机号,#2000;都没有写「已登录」,不当未登录)。 */
 function accountLabel(auth: AuthState | undefined): string {
   if (!auth) return "正在读取账户…"
   if (auth.status !== "logged-in") return "未登录"
-  return auth.account?.email ?? "已登录"
+  return accountDisplayName(auth) ?? "已登录"
 }
 
 export type AccountMenuActions = {

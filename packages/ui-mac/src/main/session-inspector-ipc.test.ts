@@ -32,6 +32,8 @@ const MESSAGES = [
 ] as never[]
 const SESSION = { id: "ses_1", title: "Q3 留存", time: { created: 100, updated: 200 }, model: { id: "m-1", providerID: "p" } } as never
 
+type McpServerFixture = { name: string; title?: string; status: { status: string; error?: string } }
+
 /** Pages like the engine: `order: "desc"` starts at the newest message, a cursor continues in that direction. */
 function pages(messages: never[], size: number, reads: Array<{ order?: string; cursor?: string }>) {
   return async (input: { limit?: number; order?: "asc" | "desc"; cursor?: string }) => {
@@ -44,16 +46,19 @@ function pages(messages: never[], size: number, reads: Array<{ order?: string; c
   }
 }
 
-function engine(overrides: { missing?: boolean; messages?: never[]; reads?: Array<{ order?: string; cursor?: string }> } = {}) {
+function engine(overrides: { missing?: boolean; messages?: never[]; reads?: Array<{ order?: string; cursor?: string }>; mcp?: McpServerFixture[] | "fails" } = {}) {
   return {
     session: { get: async () => (overrides.missing ? Promise.reject(new Error("404")) : SESSION) },
     message: { list: pages(overrides.messages ?? MESSAGES, 200, overrides.reads ?? []) },
+    mcp: { list: async () => (overrides.mcp === "fails" ? Promise.reject(new Error("engine busy")) : { data: overrides.mcp ?? [] }) },
     skill: { list: async () => ({ data: [{ id: "sk-1", name: "代码审查", description: "审 diff", path: "/x", content: "long" }] }) },
     model: { list: async () => ({ data: [{ id: "p/m-1", modelID: "m-1", providerID: "p", limit: { context: 200_000, output: 8000 } }] }) },
   } as never
 }
 
-function setup(overrides: { missing?: boolean; save?: string | null; running?: boolean; messages?: never[]; reads?: Array<{ order?: string; cursor?: string }> } = {}) {
+function setup(
+  overrides: { missing?: boolean; save?: string | null; running?: boolean; messages?: never[]; reads?: Array<{ order?: string; cursor?: string }>; mcp?: McpServerFixture[] | "fails" } = {},
+) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "cp-inspect-"))
   const identity = path.join(root, "identity.md")
   fs.writeFileSync(identity, "你是 Code Puppy。")
@@ -79,20 +84,29 @@ test("stats count turns, tool calls and token totals from the engine session", a
   expect(await setup({ missing: true }).inspector.stats({ directory: "/repo", sessionID: "x" })).toMatchObject({ ok: false, code: "not-found" })
 })
 
-test("context breakdown lists injected rules, project memory and skills with bytes; usage is the last turn's prompt against the model window", async () => {
+// #2000 上下文弹层:各来源与三类都是 token(按正文粗估),不是字节;技能只列这次会话真带进来的(最近一次压缩之后)。
+test("context breakdown: rules, memory and in-context skills in estimated tokens; three groups add up to what is used", async () => {
   const { inspector } = setup()
-  const result = await inspector.contextBreakdown({ directory: "/repo", sessionID: "ses_1" })
+  const result = await inspector.contextDetail({ directory: "/repo", sessionID: "ses_1" })
+  // 「你是 Code Puppy。」= 「你是」「。」3 个全宽 + 「 Code Puppy」11 个半角(四个一 token,进位)⇒ 3 + 3。
   expect(result).toEqual({
     ok: true,
     sources: [
-      { kind: "instruction", id: "identity", label: "身份", bytes: Buffer.byteLength("你是 Code Puppy。") },
-      { kind: "memory", id: "memory-context", label: "长期记忆", bytes: 11 },
-      { kind: "skill", id: "sk-1", label: "代码审查", bytes: Buffer.byteLength("代码审查审 diff") },
+      { kind: "instruction", id: "identity", label: "身份", tokens: 6 },
+      { kind: "memory", id: "memory-context", label: "长期记忆", tokens: 3 },
     ],
+    groups: { rules: 9, skills: 0, files: 0, conversation: 5991 },
     usedTokens: 6000,
     windowTokens: 200_000,
   })
+  expect(await setup({ running: false }).inspector.contextDetail({ directory: "/repo", sessionID: "ses_1" })).toMatchObject({ ok: false, code: "unavailable" })
+})
+
+// 圆环的水位与弹层分开读:水位只有已用与窗口,不读来源、不读连接器。
+test("the context meter returns only what is used and the window; a stopped engine is unavailable", async () => {
+  expect(await setup().inspector.contextBreakdown({ directory: "/repo", sessionID: "ses_1" })).toEqual({ ok: true, usedTokens: 6000, windowTokens: 200_000 })
   expect(await setup({ running: false }).inspector.contextBreakdown({ directory: "/repo", sessionID: "ses_1" })).toMatchObject({ ok: false, code: "unavailable" })
+  expect(await setup({ missing: true }).inspector.contextBreakdown({ directory: "/repo", sessionID: "x" })).toMatchObject({ ok: false, code: "not-found" })
 })
 
 // #2000 F6:切到一段长对话时,水位只读最新一页(找到最近一次报了用量的回复就停)。红在 08c18a2c30:从头逐页读完整段对话。
@@ -108,18 +122,77 @@ test("the context meter reads only the newest page of a long conversation", asyn
   expect(reads).toEqual([{ order: "desc", cursor: undefined }])
 })
 
-test("memory bytes are what reaches the conversation: header-only files count 0, the 所有项目 file and the project file add up", async () => {
+test("only skills loaded after the last compaction are in context; the skill tool's result counts as its text", async () => {
+  const skill = (name: string, text: string) => ({ type: "skill", id: `s-${name}`, time: { created: 1 }, skill: `sk-${name}`, name, text })
+  const compaction = (status: string) => ({ type: "compaction", id: `c-${status}`, time: { created: 1 }, status, reason: "manual", summary: "…" })
+  const toolCall = (name: string, text: string) => ({
+    type: "assistant", id: "a-tool", time: { created: 1 }, agent: "build", model: { id: "m-1", providerID: "p" },
+    content: [{ type: "tool", id: "t", name: "skill", state: { status: "completed", input: { name }, content: [{ type: "text", text }] } }],
+  })
+  const { skillsInContext } = await import("./session-inspector-ipc")
+  expect(
+    skillsInContext([skill("旧技能", "压缩前带进来的"), compaction("completed"), skill("代码审查", "审查改动的步骤"), compaction("failed"), toolCall("写周报", "abcdefgh")] as never),
+  ).toEqual([
+    { kind: "skill", id: "sk-代码审查", label: "代码审查", tokens: 7 },
+    { kind: "skill", id: "写周报", label: "写周报", tokens: 2 },
+  ])
+  expect(skillsInContext([] as never)).toEqual([])
+})
+
+// #2000 样张弹层:「文件与工具结果」= 最近一次压缩之后的工具结果(技能工具的算进技能)+ 用户附上、引擎按文字交给模型的文件
+// (packages/core session/runner/to-llm-message.ts:`text/plain` 与目录;图片 / PDF 走媒体,不在这里估);
+// 「连接器」= 这个目录里连上了、工具交给模型的连接器(App 自带的识图与视频服务不算连接器)。
+test("#2000 files and tool results since the last compaction form their own group; connected connectors are listed as brought in", async () => {
+  const assistant = (id: string, parts: unknown[], used?: ReturnType<typeof tokens>) => ({
+    type: "assistant", id, time: { created: 1 }, agent: "build", model: { id: "m-1", providerID: "p" }, content: parts, ...(used ? { tokens: used } : {}),
+  })
+  const tool = (name: string, text: string, status = "completed") => ({ type: "tool", id: `t-${name}`, name, state: { status, input: { name: "写周报" }, content: [{ type: "text", text }], ...(status === "error" ? { error: { message: "x" } } : {}) } })
+  const file = (mime: string, body: string) => ({ data: Buffer.from(body).toString("base64"), mime, source: { type: "file", path: "/repo/x" }, name: "x" })
+  const messages = [
+    assistant("a0", [tool("read", "压缩之前读过的文件内容压缩之前读过的文件内容")]),
+    { type: "compaction", id: "c1", time: { created: 1 }, status: "completed", reason: "manual", summary: "…" },
+    { type: "user", id: "u1", time: { created: 2 }, text: "看看这两个文件", files: [file("text/plain", "abcdefgh"), file("image/png", "not text at all, an image")] },
+    assistant("a1", [tool("sqlite_query", "abcdefghabcd"), tool("bash", "abcd", "error"), tool("skill", "技能正文技能正文")]),
+    assistant("a2", [{ type: "text", text: "完成" }], tokens(4000, 100, 2000)),
+  ] as never[]
+  const { inspector } = setup({
+    messages,
+    mcp: [
+      { name: "sqlite", title: "SQLite", status: { status: "connected" } },
+      { name: "github", status: { status: "connected" } },
+      { name: "postgres", status: { status: "failed", error: "refused" } },
+      { name: "codepuppy-video", status: { status: "connected" } },
+    ],
+  })
+  const result = await inspector.contextDetail({ directory: "/repo", sessionID: "ses_1" })
+  if (!result.ok) throw new Error("expected a breakdown")
+  // 附件「abcdefgh」2 + sqlite 结果 3 + 出错的 bash 结果 1 = 6;压缩之前的读取、图片、技能工具都不算。
+  expect(result.groups.files).toBe(6)
+  expect(result.groups.skills).toBe(8)
+  expect(result.groups.rules + result.groups.skills + result.groups.files + result.groups.conversation).toBe(result.usedTokens)
+  expect(result.sources.filter((source) => source.kind === "mcp")).toEqual([
+    { kind: "mcp", id: "sqlite", label: "SQLite" },
+    { kind: "mcp", id: "github", label: "github" },
+  ])
+  // 引擎答不上来连接器 ⇒ 不列连接器,其余照常。
+  const quiet = await setup({ messages, mcp: "fails" }).inspector.contextDetail({ directory: "/repo", sessionID: "ses_1" })
+  expect(quiet.ok && quiet.sources.some((source) => source.kind === "mcp")).toBe(false)
+  expect(quiet.ok && quiet.groups.files).toBe(6)
+})
+
+test("memory tokens are what reaches the conversation: header-only files count 0, the 所有项目 file and the project file add up", async () => {
   const { inspector, root } = setup()
   const memoryOf = async () =>
-    ((await inspector.contextBreakdown({ directory: "/repo", sessionID: "ses_1" })) as { sources: Array<{ kind: string; bytes: number }> }).sources.find((source) => source.kind === "memory")
+    ((await inspector.contextDetail({ directory: "/repo", sessionID: "ses_1" })) as { sources: Array<{ kind: string; tokens: number }> }).sources.find((source) => source.kind === "memory")
   const write = (key: string, text: string) => fs.writeFileSync(path.join(root, "memory-context", memoryContextFileName(key)), text)
   write("/repo", `${MEMORY_CONTEXT_HEADER} /repo -->\n`)
   write(MEMORY_USER_PRIVATE_KEY, `${MEMORY_CONTEXT_HEADER} ${MEMORY_USER_PRIVATE_KEY} -->\n`)
   expect(await memoryOf()).toBeUndefined()
   write(MEMORY_USER_PRIVATE_KEY, `${MEMORY_CONTEXT_HEADER} ${MEMORY_USER_PRIVATE_KEY} -->\n## 我 [m1]\n叫我 Jin。\n`)
-  expect((await memoryOf())?.bytes).toBe(Buffer.byteLength("## 我 [m1]\n叫我 Jin。"))
+  const one = (await memoryOf())?.tokens ?? 0
+  expect(one).toBeGreaterThan(0)
   write("/repo", `${MEMORY_CONTEXT_HEADER} /repo -->\n## 缩进 [m2]\n用 tab。\n`)
-  expect((await memoryOf())?.bytes).toBe(Buffer.byteLength("## 我 [m1]\n叫我 Jin。\n\n## 缩进 [m2]\n用 tab。"))
+  expect((await memoryOf())?.tokens).toBeGreaterThan(one)
 })
 
 test("export writes markdown or json only after the user picks a path; cancelling writes nothing", async () => {

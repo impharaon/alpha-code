@@ -15,7 +15,7 @@
 
 import { publishTestBootstrap, unpublishTestBootstrap, type TestBootstrapInput } from "../../ui-mac/test-component/codepuppy-bootstrap-fixture"
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs"
 import { __resetCodePuppyCredentialsForTests, publishCodePuppyCredentials } from "../../util/src/codepuppy-credentials"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
@@ -554,6 +554,49 @@ describe("③l 长期记忆:本项目的渲染文件每次请求现读,删掉即
       const withMemory = systemOf(yield* runContext(input, SEES))
       expect(unexplainedSystem(input, withMemory)).toEqual([])
       expect(withMemory[1]!.split("CP-MEM-ONLY-PRIVATE")).toHaveLength(2)
+    }),
+  )
+  it.live("#2000 每次最多带入 N 条:默认 5 条;本项目的先、「所有项目」的后,各自新的在前;改了设置下一次请求就按新的条数", () =>
+    Effect.gen(function* () {
+      const directory = (yield* Location.Service).directory
+      const store = memoryStore()
+      let maxItems = 0
+      const limited = createMemoryStore({ memoryDir: () => join(root, "workspace", "Memory"), contextDir: () => join(global, "memory-context"), maxItems: () => maxItems })
+      const project = { kind: "project" as const, projectKey: memoryProjectKey(directory) }
+      const saved = [
+        ...[1, 2, 3, 4, 5, 6].map((n) => ({ marker: `CP-MEM-P${n}`, scope: project })),
+        ...[1, 2].map((n) => ({ marker: `CP-MEM-U${n}`, scope: { kind: "user-private" as const } })),
+      ].map((entry) => {
+        const result = store.upsert({ title: entry.marker, body: entry.marker, scope: entry.scope })
+        if (!result.ok) throw new Error("upsert failed")
+        return { marker: entry.marker, item: result.item }
+      })
+      // 编号大的更新:P6 最新,U2 比 U1 新;所有「所有项目」的条目都比本项目的新(只看归属,不看谁更新)。
+      const seconds: Record<string, number> = { "CP-MEM-P1": 1, "CP-MEM-P2": 2, "CP-MEM-P3": 3, "CP-MEM-P4": 4, "CP-MEM-P5": 5, "CP-MEM-P6": 6, "CP-MEM-U1": 7, "CP-MEM-U2": 8 }
+      for (const entry of saved) {
+        const at = new Date(Date.UTC(2026, 11, 1, 0, 0, seconds[entry.marker]!))
+        utimesSync(join(root, "workspace", entry.item.relPath), at, at)
+      }
+      store.render()
+      yield* activate(visionModels)
+      yield* activate(CodePuppyExt)
+      const input = ["base system"]
+      const carried = (segment: string) => saved.map((entry) => entry.marker).filter((marker) => segment.includes(marker)).sort((a, b) => segment.indexOf(a) - segment.indexOf(b))
+
+      const byDefault = systemOf(yield* runContext(input, SEES))
+      expect(unexplainedSystem(input, byDefault)).toEqual([])
+      expect(carried(byDefault[1]!)).toEqual(["CP-MEM-P6", "CP-MEM-P5", "CP-MEM-P4", "CP-MEM-P3", "CP-MEM-P2"])
+      expect(byDefault[1]).not.toContain("codepuppy-memory item")
+
+      maxItems = 7
+      limited.render()
+      const seven = systemOf(yield* runContext(input, SEES))
+      expect(unexplainedSystem(input, seven)).toEqual([])
+      expect(carried(seven[1]!)).toEqual(["CP-MEM-P6", "CP-MEM-P5", "CP-MEM-P4", "CP-MEM-P3", "CP-MEM-P2", "CP-MEM-P1", "CP-MEM-U2"])
+
+      maxItems = 1
+      limited.render()
+      expect(carried(systemOf(yield* runContext(input, SEES))[1]!)).toEqual(["CP-MEM-P6"])
     }),
   )
   it.live("启动文档 memory.injectDisabled ⇒ 文件在也不带入", () =>

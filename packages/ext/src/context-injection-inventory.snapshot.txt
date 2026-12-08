@@ -7,7 +7,7 @@ agent.codepuppy-automation.description                    text      agent-descri
 agent.codepuppy-automation.prompt                         text      system                   391    8192    5%
 agent.codepuppy-readonly.description                      text      agent-description        108    1024   11%
 agent.codepuppy-readonly.prompt                           text      system                   296    8192    4%
-agent.codepuppy-unsandboxed.description                   text      agent-description        138    1024   13%
+agent.codepuppy-unsandboxed.description                   text      agent-description        123    1024   12%
 agent.docs.description                                    text      agent-description        131    1024   13%
 agent.docs.prompt                                         text      system                  3344    8192   41%
 agent.explore.prompt                                      text      system                  1137    8192   14%
@@ -154,7 +154,7 @@ rebrand.identity-meta                                     rebrand   system      
 rebrand.identity-trinity                                  rebrand   system                    97     512   19%
 rebrand.tool-use-meta                                     rebrand   system                    33     512    6%
 rebrand.worktree-hint                                     rebrand   system                   245     512   48%
-fragments: 154; injected bytes: 38246; declared limits total: 218112
+fragments: 154; injected bytes: 38231; declared limits total: 218112
 references (paths / verbs / definitions supplied by others — carry no Code Puppy text, not counted):
   ref.mcp                /mcp               MCP server 定义(type / url / oauth / headers):项目 MCP 经 ext 的 mcp.transform 补缺;ui-mac 主进程直写配置(codepuppy-config-injection.ts / mcp-default-deny.ts / ext-disabled-injection.ts);工具表是远端 server 的字。#1897:桌面不再注入云 MCP
   ref.schema             /$schema           ui-mac 无继承 config 时种下的 JSON Schema URL(codepuppy-config-injection.ts:91)

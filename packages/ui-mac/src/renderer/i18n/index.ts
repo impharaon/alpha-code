@@ -196,6 +196,12 @@ export function setLocale(locale: Locale) {
   return locale
 }
 
+/** 用户在设置里选的界面语言:立刻换,并记下来(下次启动 initI18n 读同一个键)。记不下来时抛错,界面已经换了。 */
+export async function chooseLocale(locale: Locale): Promise<void> {
+  setLocale(locale)
+  await window.api.storeSet("opencode.global.dat", "language", locale)
+}
+
 export function initI18n(): Promise<Locale> {
   const cached = state.init
   if (cached) return cached

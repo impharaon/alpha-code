@@ -97,6 +97,8 @@ const CHILD = "ses_child"
 const main = {
   exports: [] as Array<{ directory: string; sessionID: string; format: string }>,
   breakdownReads: [] as Array<{ directory: string; sessionID: string }>,
+  /** 上下文弹层的全量分项(contextDetail)被读到的次数:只有打开弹层才该有。 */
+  detailReads: [] as Array<{ directory: string; sessionID: string }>,
   viewed: [] as Array<string | undefined>,
   leaves: [] as Array<{ sessionId: string; action: string; reason: string }>,
   /** 每次 leave 交回去的回执;用例自己决定什么时候放行。 */
@@ -105,6 +107,7 @@ const main = {
 function resetMain() {
   main.exports = []
   main.breakdownReads = []
+  main.detailReads = []
   main.viewed = []
   main.leaves = []
   main.releaseLeave = () => {}
@@ -132,7 +135,11 @@ installPreloadStub({ catalog, account: summary, providerKeys: keys, auth: logged
   sessionInspector: {
     contextBreakdown: async (ref: { directory: string; sessionID: string }) => {
       main.breakdownReads.push(ref)
-      return { ok: true, usedTokens: 42_000, windowTokens: 128_000, sources: [{ kind: "instruction", id: "agents", label: "AGENTS.md", bytes: 2048 }] }
+      return { ok: true, usedTokens: 42_000, windowTokens: 128_000 }
+    },
+    contextDetail: async (ref: { directory: string; sessionID: string }) => {
+      main.detailReads.push(ref)
+      return { ok: true, usedTokens: 42_000, windowTokens: 128_000, groups: { rules: 600, skills: 0, files: 0, conversation: 41_400 }, sources: [{ kind: "instruction", id: "agents", label: "AGENTS.md", tokens: 600 }] }
     },
     stats: async () => ({
       ok: true,
@@ -501,6 +508,9 @@ describe("切换会话各自保留未发送的草稿", () => {
     await waitFor(() => expect(input(shell.host)?.value).toBe("QA 第二会话草稿"))
     expect(thumbs(shell.host)).toBe(0)
     expect(shell.engine.calls.filter((call) => /\/prompt$/.test(call.path))).toEqual([])
+    // #2000 F6:换会话只读圆环的水位(切到的会话读到了),从不读上下文弹层的全量分项。
+    await waitFor(() => expect(main.breakdownReads.some((ref) => ref.sessionID === OTHER)).toBe(true))
+    expect(main.detailReads).toEqual([])
   })
 
   // U07:过去排队行的动作失败只进控制台 —— 用户点了「移除」,行还在,什么也没说。
@@ -574,10 +584,10 @@ describe("输入框区的上下文圆环与顶栏「⋯」", () => {
     await waitFor(() => expect(text(document.querySelector(".cp-session-info"))).toContain("你的提问"))
     const info = document.querySelector(".cp-session-info")!
     expect(text(info)).toContain("工具调用11")
-    // 用量是人话(不写「输入 token / 输出 token / 缓存命中」):发给模型 1.2 万、模型回复 3,400。
-    expect(text(info)).toContain("发给模型1.2 万")
-    expect(text(info)).toContain("模型回复3,400")
-    expect(text(info)).not.toMatch(/token|缓存/i)
+    // #2000:用量按万写,界面上不写「token」「词元」;缓存命中只关乎计费细节,不列。
+    expect(text(info)).toContain("输入用量1.2 万")
+    expect(text(info)).toContain("输出用量3,400")
+    expect(text(info)).not.toMatch(/token|词元|缓存/i)
     const button = (label: string) => [...info.querySelectorAll("button")].find((node) => text(node) === label)
     click(button("导出 Markdown"))
     await waitFor(() => expect(main.exports).toHaveLength(1))
@@ -587,6 +597,27 @@ describe("输入框区的上下文圆环与顶栏「⋯」", () => {
       { directory: DIRECTORY, sessionID: SESSION, format: "markdown" },
       { directory: DIRECTORY, sessionID: SESSION, format: "json" },
     ])
+  })
+})
+
+// #2000 样张 #shell-settings:「停止回答」有快捷键(默认 ⌘.),与输入框的停止按钮同一条路径;没在回答时按它什么都不发。
+describe("停止回答的快捷键", () => {
+  const press = () => document.dispatchEvent(new KeyboardEvent("keydown", { key: ".", metaKey: true, bubbles: true, cancelable: true }))
+  const interrupts = (engine: { calls: Array<{ path: string }> }) => engine.calls.filter((call) => call.path === `/api/session/${SESSION}/interrupt`)
+  test("回答进行中按 ⌘. 停下这一轮;空闲时按它不发停止", async () => {
+    const idle = await mountShell()
+    await waitFor(() => expect(workspace(idle.host)?.querySelector(".a-comp-send")).toBeTruthy())
+    press()
+    for (let round = 0; round < 10; round++) await tick()
+    expect(interrupts(idle.engine)).toEqual([])
+    disposers.pop()!()
+
+    const scene = defaultScene()
+    scene.active = { [SESSION]: {} }
+    const busy = await mountShell(scene)
+    await waitFor(() => expect(workspace(busy.host)?.querySelector(".a-comp-stop")).toBeTruthy())
+    press()
+    await waitFor(() => expect(interrupts(busy.engine)).toHaveLength(1))
   })
 })
 

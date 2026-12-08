@@ -81,8 +81,6 @@ packages/ui-mac/src/renderer/codepuppy-ui/session-workspace/session-question-car
 packages/ui-mac/src/renderer/codepuppy-ui/session-workspace/session-question-card.tsx	intrinsic-control	4
 packages/ui-mac/src/renderer/codepuppy-ui/session-workspace/session-workspace-shell.tsx	intrinsic-control	5
 packages/ui-mac/src/renderer/codepuppy-ui/session-workspace/session-workspace-test-runtime.tsx	test-runtime-file	1
-packages/ui-mac/src/renderer/codepuppy-ui/settings-tools.tsx	html-title	2
-packages/ui-mac/src/renderer/codepuppy-ui/settings-tools.tsx	intrinsic-control	4
 packages/ui-mac/src/renderer/codepuppy-ui/toast-lifetime-test-runtime.tsx	test-runtime-file	1
 packages/ui-mac/src/renderer/codepuppy-ui/workspace-chip.tsx	html-title	1
 packages/ui-mac/src/renderer/codepuppy-ui/workspace-chip.tsx	intrinsic-control	8

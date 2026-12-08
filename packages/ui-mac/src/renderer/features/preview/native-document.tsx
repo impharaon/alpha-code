@@ -69,8 +69,6 @@ export function NativeDocument(props: {
   onOfficeFailed?: (detail: string) => void
   /** PPTX 已换到转换出的 PDF:之前的版式失败提示不再相关。 */
   onOfficeRecovered?: () => void
-  /** html 载体的拦截条目数(隔离条用)。 */
-  onBlocked?: (count: number) => void
   quickLook?: () => void
   openWith?: () => void
   /** 视图就绪后把缩放登记为查看器动作(#1994 design §4.7);缺席 = 不提供缩放入口。 */
@@ -103,7 +101,6 @@ export function NativeDocument(props: {
         setCurrent(id)
         setStatus(next)
       })
-      props.onBlocked?.(next.blockedPaths.length)
       if (next.office?.status === "failed") {
         const detail = next.office.detail || next.office.code
         if (converting) deferredOfficeFailure ??= detail

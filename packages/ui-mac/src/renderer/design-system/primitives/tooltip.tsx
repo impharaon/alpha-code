@@ -77,10 +77,11 @@ export function DisabledReasonTip(props: {
     >
       {(reason) => (
         <TipFrame content={reason().message} wrap class="ui-disabled-reason">
-          {render(`dr-${id}`)}
+          {/* 锁在控件前面:控件靠右放在卡片里时,锁仍落在卡内,不被卡边裁掉。 */}
           <span class="why" aria-hidden="true">
             <Icon name="lock" size={12} />
           </span>
+          {render(`dr-${id}`)}
           <span id={`dr-${id}`} class="ui-sr">
             {reason().message}
           </span>

@@ -548,6 +548,11 @@ export function createEngineSync(input: {
       open: openSession,
       /** 会话所在目录(还不知道 = undefined)。 */
       directoryOf: (sessionID: string): string | undefined => located[sessionID],
+      /** 会话的运行态,只读已经打开的目录(不为它去引导别的目录;左栏的「正在回答」转圈用,#2000)。 */
+      status: (sessionID: string): SessionStatus | undefined => {
+        const directory = located[sessionID]
+        return directory ? children.get(directory)?.state.session_status[sessionID] : undefined
+      },
       /** 会话所在目录的 store(还不知道目录 = undefined)。 */
       state(sessionID: string): DirectoryState | undefined {
         const directory = located[sessionID]

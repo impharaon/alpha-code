@@ -1,5 +1,6 @@
 import { desktopOS } from "../desktop-os"
 import { ContextMeter } from "../features/memory"
+import { settingsStore } from "../features/settings"
 import { Dialog } from "./Dialog"
 import { setSessionNetworkTier } from "./network-egress"
 // CodePuppyComposer — REQ-055/REQ-125 C7:alpha 唯一的 composer 组件(用户拍板 2026-07-07:「一个 CSS
@@ -109,6 +110,7 @@ import {
   checkSelectedModel,
   preflightBlockReason,
   resolveDefaultModel,
+  preferredModelRef,
   type EngineModelRef,
 } from "./model-default-core"
 import { ModelPickPop } from "./codepuppy-composer-model"
@@ -478,8 +480,9 @@ const PERM_TEXT: Record<PermMode, { label: DictKey; hint: DictKey }> = {
   readonly: { label: "codepuppy.composer.permReadonly", hint: "codepuppy.composer.permReadonlyHint" },
   unsandboxed: { label: "codepuppy.composer.permUnsandboxed", hint: "codepuppy.composer.permUnsandboxedHint" },
 }
-const UnsandboxedWarning = () => <svg class="a-ic a-ic-sm" viewBox={ico} aria-hidden="true" data-perm-warning=""><path d="m12 3 10 18H2Z"/><path d="M12 9v5m0 3v.1"/></svg>
-const PERM_ICON: Record<PermMode, () => JSX.Element> = { allow: ShieldOpen, ask: ShieldAsk, readonly: ShieldEye, unsandboxed: UnsandboxedWarning }
+/* 「全部批准」(#2000 owner:不要吓人、不要吸睛):与其它档同样的线性小图标(双勾),不用警告三角。 */
+const ApproveAll = () => <svg class="a-ic a-ic-sm" viewBox={ico} aria-hidden="true" data-perm-icon="approve-all"><path d="M18 6 7 17l-5-5"/><path d="m22 10-7.5 7.5L13 16"/></svg>
+const PERM_ICON: Record<PermMode, () => JSX.Element> = { allow: ShieldOpen, ask: ShieldAsk, readonly: ShieldEye, unsandboxed: ApproveAll }
 const permLabel = (mode: PermMode) => t(PERM_TEXT[mode].label)
 
 type CommandApi = ReturnType<typeof useCommand>
@@ -536,7 +539,7 @@ export function PermConfirmDialog(props: { picker: PermPicker }) {
     <Dialog open={props.picker.confirming()} onClose={props.picker.cancel} title={t("codepuppy.composer.permUnsandboxedConfirm")}
       description={t(props.picker.mac() ? "codepuppy.composer.permUnsandboxedBody" : "codepuppy.composer.permUnsandboxedBodyOther")}
       restoreFocus={props.picker.returnFocus}
-      footer={<><button class="a-btn" type="button" autofocus onClick={props.picker.cancel}>{t("codepuppy.composer.permCancel")}</button><button class="a-btn a-perm-confirm" type="button" onClick={props.picker.enable}>{t("codepuppy.composer.permUnsandboxedEnable")}</button></>}
+      footer={<><button class="a-btn" type="button" autofocus onClick={props.picker.cancel}>{t("codepuppy.composer.permCancel")}</button><button class="a-btn" data-variant="primary" type="button" onClick={props.picker.enable}>{t("codepuppy.composer.permUnsandboxedEnable")}</button></>}
     />
   )
 }
@@ -1345,6 +1348,13 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
     const sessionID = props.sessionID?.()
     return props.mode === "session" && directory && sessionID ? { directory, sessionID } : undefined
   })
+  /** 上下文弹层「压缩对话」(#2000):引擎把前面的对话换成摘要。 */
+  const compactSession = async () => {
+    const c = props.projects.sdk()
+    const sid = contextSession()?.sessionID
+    if (!c || !sid) throw new Error("no session to compact")
+    await c.session.summarize(sid)
+  }
   // `#1318` AC3:把「聚焦输入框」登记给会话页的焦点通道(时间线空回合行「修改后再试」消费)。
   onMount(() => {
     if (props.mode !== "session") return
@@ -1818,7 +1828,11 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
         if (!verdict.ok) suspendComposerModel(verdict.reason)
         return
       }
-      const resolved = resolveDefaultModel(baseCtx)
+      // #2000 新对话默认模型:设置读到了才解析(还没读到就先读一次),免得先落到自动默认上、设置回来也改不动了。
+      const settings = settingsStore()
+      if (!settings.value()) await settings.load()
+      if (chainDisposed || seq !== chainSeq) return
+      const resolved = resolveDefaultModel({ ...baseCtx, preferred: preferredModelRef(settings.value()?.models.newChat), accountVerified })
       if (resolved.kind !== "model") return
       if (sessionID) {
         const switched = await readState(modelContract.switch(sessionID, modelRefOf(resolved.model)))
@@ -2274,8 +2288,10 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
       // 随 v2 发送一起退役 —— 留着它只会在每次发送前多两次网络往返,并把「读不到会话档」
       // 变成一个新的发送拦截点。
       //
-      // `#1932`(§4.7):普通发送恒为 queue —— 忙时排在上一回合的终稿之后,空闲时引擎在空闲边界立即取走;
-      // steer 只来自停靠区的「立即发送」。`#1918`:草稿只在引擎确认受理(含歧义失败后的只读对账确认)之后清除。
+      // `#1932`(§4.7)/ #2000:投递方式取设置「回答进行中继续发送」—— 排队(默认)= 忙时排在上一回合的终稿之后,
+      // 插入 = 下一步边界就带进正在进行的回答。客户端不按自己猜的忙闲改投递:空闲时两种都由引擎在空闲边界立即取走
+      // (引擎的判据,core session.prompt 受理后 wake,空闲边界先取 steer 再取 queue)。
+      // `#1918`:草稿只在引擎确认受理(含歧义失败后的只读对账确认)之后清除。
       const submission = (pendingSubmission = promptSubmission(pendingSubmission, {
         directory: dir,
         sessionID: sid,
@@ -2284,7 +2300,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
       const undo = stageImageSend(sid, req.parts, { agent: req.agent, model: req.model })
       const sent = await c.session.promptAsync(sid, {
         messageID: submission.messageID,
-        delivery: "queue",
+        delivery: settingsStore().value()?.general.followup ?? "queue",
         parts: req.parts as never,
         ...(req.agent ? { agent: req.agent } : {}),
         ...v1PromptModelFields(submittedExplicitModel),
@@ -2519,7 +2535,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
         />
         <div class="a-comp-grow" />
         {/* 上下文圆环 + 本次带入了什么(AC-12;features/memory 的 ContextMeter,数据来自 main 读引擎会话)。首页无会话,不渲染。 */}
-        <ContextMeter session={contextSession()} refreshKey={running()} />
+        <ContextMeter session={contextSession()} refreshKey={running()} onCompact={compactSession} />
         <ModelChip
           contract={modelContract}
           directory={props.directory}

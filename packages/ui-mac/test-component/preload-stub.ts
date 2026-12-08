@@ -84,6 +84,7 @@ function createBaseStub(data: PreloadStubData, overrides: PreloadStubOverrides) 
     // design §4.6:composer 自带上下文圆环(features/memory ContextMeter),挂 composer 就会读它;没有真 main,如实「不可用」(圆环不画)。
     sessionInspector: {
       contextBreakdown: async () => ({ ok: false as const, code: "unavailable" as const, message: "no main process in component tests" }),
+      contextDetail: async () => ({ ok: false as const, code: "unavailable" as const, message: "no main process in component tests" }),
       stats: async () => ({ ok: false as const, code: "unavailable" as const, message: "no main process in component tests" }),
       exportSession: async () => ({ ok: false as const, code: "unavailable" as const, message: "no main process in component tests" }),
     },
@@ -91,6 +92,8 @@ function createBaseStub(data: PreloadStubData, overrides: PreloadStubOverrides) 
       keyStatus: overrides.keyStatus ?? (async () => data.providerKeys),
       add: overrides.providerAdd ?? (async () => ({ ok: true as const })),
       test: async () => ({ ok: true as const, ms: 1 }),
+      testSaved: async () => ({ ok: true as const, ms: 1 }),
+      listCustom: async () => [],
       setKey: overrides.providerSetKey ?? (async () => ({ ok: true as const })),
       remove: async () => ({ ok: true as const }),
       removeKey: async () => ({ ok: true as const }),
@@ -153,6 +156,7 @@ export type AbsentOnPurposeKey =
   | "parseMarkdownCommand"
   | "checkAppExists"
   | "resolveAppPath"
+  | "installedEditors" // #2000「打开文件用」:设置页用例自己注入本机编辑器;缺席时那一行只有「系统默认」。
   | "storeGet"
   | "storeSet"
   | "storeDelete"
@@ -161,6 +165,7 @@ export type AbsentOnPurposeKey =
   | "storeLength"
   | "settings"
   | "extensionStorage"
+  | "storageUsage"
   | "toolPolicy"
   | "getWindowCount"
   | "onMenuCommand"

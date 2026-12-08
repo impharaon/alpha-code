@@ -40,6 +40,7 @@ import {
   bytesLookBinary,
   concatChunks,
   decodeUtf8,
+  opensInEditor,
   splitViewerPath,
   viewerPlanFor,
   type ViewerPlan,
@@ -98,7 +99,8 @@ export interface FileViewerIO {
   openRead: (path: string) => Promise<WorkspaceFileOpenResult>
   readChunk: (readId: string, offset: number, length: number) => Promise<WorkspaceFileChunkResult>
   closeRead: (readId: string) => void
-  openExternal: (path: string) => void
+  /** `kind: "text"`:代码 / 文本文件,main 按「打开文件用」交给编辑器(#2000)。 */
+  openExternal: (path: string, kind?: "text") => void
   reveal: (path: string) => void
   saveCopy: (path: string) => void
 }
@@ -344,7 +346,7 @@ export function createFileViewerState(io: FileViewerIO) {
 
   const openExternal = () => {
     const entry = current()
-    if (entry) io.openExternal(entry.path)
+    if (entry) io.openExternal(entry.path, opensInEditor(entry.plan, entry.name) ? "text" : undefined)
   }
   const reveal = () => {
     const entry = current()

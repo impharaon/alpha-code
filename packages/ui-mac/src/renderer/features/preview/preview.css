@@ -4,7 +4,7 @@
 .pv-pane > .ui-preview { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .pv-pane .ui-preview-body { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: var(--a-space-2); }
 .pv-file { display: flex; flex-direction: column; height: 100%; min-height: 0; }
-.pv-native-slot { flex: 1; min-height: 240px; }
+.pv-native-slot { flex: 1; min-height: 0; }
 .pv-rail { display: flex; flex-direction: column; flex: 1; min-height: 0; gap: var(--a-space-2); }
 .pv-image { max-width: 100%; height: auto; align-self: center; background: var(--a-surface); }
 .pv-artifact-body { flex: 1; min-height: 0; overflow: auto; }

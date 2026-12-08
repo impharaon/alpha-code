@@ -7,17 +7,33 @@
  *     an explicit connect — starts it, and that call waits for the start.
  *   · Known = the bundled declaration (first-party Office / video servers, #1565) or the listing the server itself gave
  *     the last time it ran here (remembered below). A connector never seen running starts as before, once, so its
- *     listing becomes known.
+ *     listing becomes known. The remembered listing carries everything it serves — tools, instructions, prompts,
+ *     resources and resource templates, Skills over MCP — and all of it is offered before the first start; reading any
+ *     of them (a prompt, a resource, a skill) is a use that starts it.
+ *   · A remembered listing that cannot be read or has the wrong shape counts as never seen: that connector starts once
+ *     and its listing is written again. Other connectors are not affected.
  *   · Until a start fails, such a connector reads as ready: there is no "not started" state for the user to read.
  *   · Remote connectors are unchanged: they have no local process and their sign-in state must stay truthful.
  */
 import { tryCodePuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import { canonicalJsonDigest } from "@opencode/util/codepuppy-hash"
+import type { McpSkill } from "@opencode/util/codepuppy-skill-consent"
+import { Effect } from "effect"
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import path from "node:path"
+import type * as McpClient from "./client.js"
+import { ListSkillsResultSchema } from "./skills.js"
 
 export type RememberedTool = { readonly name: string; readonly inputSchema: { readonly type: "object"; readonly [key: string]: unknown } } & Record<string, unknown>
-export type RememberedListing = { readonly tools: ReadonlyArray<RememberedTool>; readonly instructions?: string }
+type Named = { readonly name: string } & Record<string, unknown>
+export type RememberedListing = {
+  readonly tools: ReadonlyArray<RememberedTool>
+  readonly instructions?: string
+  readonly prompts?: ReadonlyArray<Named>
+  readonly resources?: ReadonlyArray<Named & { readonly uri: string }>
+  readonly templates?: ReadonlyArray<Named & { readonly uriTemplate: string }>
+  readonly skills?: ReadonlyArray<McpSkill>
+}
 
 /** Whether this server's process waits for its first use. */
 export function startsOnFirstUse(config: { readonly type: string; readonly disabled?: boolean }, known: ReadonlyArray<unknown> | undefined) {
@@ -47,11 +63,11 @@ function open(file: string) {
   const entries = new Map<string, RememberedListing>(Object.entries(read(file)))
   return {
     get: (key: string | undefined) => (key ? entries.get(key) : undefined),
-    /** Records what the server listed; written only when it differs from what is remembered. */
-    set(key: string | undefined, listing: RememberedListing) {
-      if (!key || !listing.tools.every(isTool)) return
-      const next: RememberedListing = { tools: listing.tools, ...(listing.instructions ? { instructions: listing.instructions } : {}) }
-      if (JSON.stringify(entries.get(key)) === JSON.stringify(next)) return
+    /** Adds what the server lists now to what is remembered of it; written only when that changes. */
+    merge(key: string | undefined, listed: Partial<RememberedListing>) {
+      if (!key) return
+      const next = rememberedListing({ ...entries.get(key), ...listed })
+      if (!next || JSON.stringify(entries.get(key)) === JSON.stringify(next)) return
       entries.set(key, next)
       try {
         mkdirSync(path.dirname(file), { recursive: true })
@@ -65,21 +81,53 @@ function open(file: string) {
   }
 }
 
+/** Every skill a server's directory lists (all pages). */
+export const listedSkills = Effect.fnUntraced(function* (client: Pick<McpClient.Connection, "listSkills">) {
+  const skills: McpSkill[] = []
+  let cursor: string | undefined
+  do {
+    const page = yield* client.listSkills({ cursor })
+    skills.push(...page.skills)
+    cursor = page.nextCursor
+  } while (cursor !== undefined)
+  return skills
+})
+
 function read(file: string): Record<string, RememberedListing> {
   try {
     const value: unknown = JSON.parse(readFileSync(file, "utf8"))
     if (!record(value)) return {}
     return Object.fromEntries(
-      Object.entries(value).flatMap(([key, listing]) =>
-        record(listing) && Array.isArray(listing.tools) && listing.tools.length > 0 && listing.tools.every(isTool) && (listing.instructions === undefined || typeof listing.instructions === "string")
-          ? [[key, listing as RememberedListing]]
-          : [],
-      ),
+      Object.entries(value).flatMap(([key, listing]) => {
+        const valid = rememberedListing(listing)
+        return valid ? [[key, valid]] : []
+      }),
     )
   } catch {
     return {}
   }
 }
+
+/** The listing in the remembered shape, or undefined when any part of it has another shape (then it counts as never seen). */
+function rememberedListing(value: unknown): RememberedListing | undefined {
+  if (!record(value) || !Array.isArray(value.tools) || value.tools.length === 0 || !value.tools.every(isTool)) return undefined
+  const { tools, instructions, prompts, resources, templates, skills } = value
+  if (instructions !== undefined && typeof instructions !== "string") return undefined
+  if (!optionalList(prompts, (item) => named(item)) || !optionalList(resources, (item) => named(item) && typeof item.uri === "string") || !optionalList(templates, (item) => named(item) && typeof item.uriTemplate === "string")) return undefined
+  if (skills !== undefined && !ListSkillsResultSchema.shape.skills.safeParse(skills).success) return undefined
+  return {
+    tools: tools as RememberedTool[],
+    ...(instructions ? { instructions } : {}),
+    ...(prompts === undefined ? {} : { prompts: prompts as Named[] }),
+    ...(resources === undefined ? {} : { resources: resources as RememberedListing["resources"] }),
+    ...(templates === undefined ? {} : { templates: templates as RememberedListing["templates"] }),
+    ...(skills === undefined ? {} : { skills: skills as McpSkill[] }),
+  }
+}
+
+const optionalList = (value: unknown, valid: (item: Record<string, unknown>) => boolean) =>
+  value === undefined || (Array.isArray(value) && value.every((item) => record(item) && valid(item)))
+const named = (item: Record<string, unknown>) => typeof item.name === "string" && item.name !== ""
 
 const record = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value)
 const isTool = (value: unknown): value is RememberedTool => record(value) && typeof value.name === "string" && value.name !== "" && record(value.inputSchema) && value.inputSchema.type === "object"

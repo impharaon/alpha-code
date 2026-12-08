@@ -65,7 +65,7 @@ import { publishedConnectorLaunchHost } from "@opencode/util/codepuppy-connector
 import type { PinnedFilesCallPreparation } from "@opencode/util/codepuppy-connector-launch"
 import { LOCAL_RESTART_LIMIT, reconnectDelay, type StartFailure } from "./codepuppy-startup.js"
 import { recordStepUpScope, withStepUpScope } from "./codepuppy-step-up.js" // codepuppy(I-01)
-import { listingKey, rememberedListings, startsOnFirstUse } from "./codepuppy-first-use.js" // codepuppy(#2000 F9)
+import { listedSkills, listingKey, rememberedListings, startsOnFirstUse, type RememberedListing } from "./codepuppy-first-use.js" // codepuppy(#2000 F9)
 import { packageRuntime, registerPackageMcpRuntime } from "@opencode/plugin/codepuppy-package-runtime" // codepuppy(S-07)
 import { SessionEvent } from "../session/event.js"
 import { effectiveName, normalizedName } from "../tool/runtime.js"
@@ -167,7 +167,7 @@ type ServerEntry = {
   // codepuppy(#2000 F9): a local process that waits for its first use (codepuppy-first-use.ts); `demanded` once a use asked for it.
   firstUse?: boolean
   demanded?: boolean
-  rememberedInstructions?: string
+  remembered?: RememberedListing
 }
 
 // A client-hosted MCP server attached over a connection the client opened. Internal: never listed,
@@ -837,7 +837,7 @@ export const layer = (options?: Options) =>
           config,
           declared, // codepuppy(#1565, #2000 F9)
           firstUse,
-          ...(firstUse && remembered?.instructions ? { rememberedInstructions: remembered.instructions } : {}),
+          ...(firstUse && remembered ? { remembered } : {}),
           status: { status: "pending" },
           startup: Latch.makeUnsafe(),
           // codepuppy(#2000 F9): a server waiting for its first use has no attempt, so no model call waits for it.
@@ -882,9 +882,9 @@ export const layer = (options?: Options) =>
                 if (live) {
                   yield* Effect.tryPromise(() => entry.resourceWatches.attach(toWatchHubClient(live))).pipe(Effect.ignore)
                 }
-                // codepuppy(#2000 F9): remember this listing so the next folder that opens offers it without starting the server.
-                if (config.type === "local" && !firstParty && entry.connection.tools?.length)
-                  listings?.set(listing, { tools: entry.connection.tools as never, ...(live?.instructions ? { instructions: live.instructions } : {}) })
+                // codepuppy(#2000 F9): remember what it serves so the next folder that opens offers it without starting the server
+                // (prompts are remembered when they load, at `changed`).
+                if (live && rememberable()) callbacks(rememberCatalogs(live))
                 yield* Effect.logInfo("mcp connected", { server: name, tools: entry.connection.tools?.length })
                 // Announce every list a consumer may read, since each reads them only on these events. A
                 // connection another Location already holds has loaded its prompts, and no later change
@@ -926,12 +926,46 @@ export const layer = (options?: Options) =>
                   yield* bus.publish(McpEvent.StatusChanged, { server: name })
                   if (entry.cause.reconnect) yield* scheduleReconnect(name, entry)
                 }),
-              changed: (kind) => bus.publish(changes[kind], { server: name }),
+              changed: (kind) =>
+                Effect.andThen(
+                  // codepuppy(#2000 F9): a refreshed list joins what is remembered of this server.
+                  Effect.suspend(() => {
+                    const live = entry.connection.client
+                    if (!live || !rememberable()) return Effect.void
+                    if (kind === "resources") return rememberCatalogs(live)
+                    listings?.merge(listing, { tools: entry.connection.tools as never, ...(kind === "prompts" ? { prompts: entry.connection.prompts as never } : {}) })
+                    return Effect.void
+                  }),
+                  bus.publish(changes[kind], { server: name }),
+                ),
             },
           }),
         }
+        // codepuppy(#2000 F9): a third-party local server's listing is remembered: its tools, instructions, resources and
+        // resource templates, skills; a failed read keeps what was remembered of that part.
+        const rememberable = () => config.type === "local" && !firstParty && (entry.connection.tools?.length ?? 0) > 0
+        const rememberCatalogs = (live: McpClient.Connection) =>
+          Effect.all(
+            {
+              catalog: entry.connection.catalog(live).pipe(Effect.orElseSucceed(() => undefined)),
+              skills: live.supportsSkills ? listedSkills(live).pipe(Effect.orElseSucceed(() => undefined)) : Effect.succeed([]),
+            },
+            { concurrency: "unbounded" },
+          ).pipe(
+            Effect.map(({ catalog, skills }) =>
+              listings?.merge(listing, {
+                tools: entry.connection.tools as never,
+                instructions: live.instructions,
+                ...(catalog ? { resources: catalog.resources as never, templates: catalog.templates as never } : {}),
+                ...(skills ? { skills } : {}),
+              }),
+            ),
+          )
         return entry
       }
+
+      // codepuppy(#2000 F9): until a server waiting for its first use runs, what it served last time stands in for its lists.
+      const waiting = (entry: ServerEntry) => (!entry.connection.client && entry.status.status === "pending" ? entry.remembered : undefined)
 
       // codepuppy(#1565) ── while a first-party server starts, its bundled declaration stands in for its listing.
       const declaredFor = (name: ServerName, entry: ServerEntry): ReadonlyArray<Tool> => {
@@ -969,6 +1003,12 @@ export const layer = (options?: Options) =>
         return entry.tagged.tools
       }
 
+      // codepuppy(#2000 F9): the resources and templates a server waiting for its first use served last time.
+      const rememberedCatalog = (name: ServerName, entry: ServerEntry) => {
+        const remembered = waiting(entry)
+        if (!remembered) return undefined
+        return toCatalog(name, { resources: (remembered.resources ?? []) as never, templates: (remembered.templates ?? []) as never })
+      }
       const toCatalog = (name: ServerName, catalog: McpConnection.Catalog) =>
         ResourceCatalog.make({
           resources: catalog.resources.map((resource) =>
@@ -1316,6 +1356,13 @@ export const layer = (options?: Options) =>
             Array.from(entries),
             ([name, entry]) => {
               const client = entry.connection.client
+              // codepuppy(#2000 F9): a server waiting for its first use lists the skills it served last time.
+              const remembered = client ? undefined : waiting(entry)?.skills
+              if (remembered?.length)
+                return skillServerKey(entry).pipe(
+                  Effect.map((serverKey) => [{ server: name, serverKey, skills: [...remembered] }]),
+                  Effect.orElseSucceed(() => []),
+                )
               if (!client?.supportsSkills) return Effect.succeed([])
               return Effect.all({ skills: listSkills(client), serverKey: skillServerKey(entry) }).pipe(
                 Effect.map(({ skills, serverKey }) => [{ server: name, serverKey, skills }]),
@@ -1545,7 +1592,7 @@ export const layer = (options?: Options) =>
         instructions: Effect.fn("MCP.instructions")(function* () {
           return Array.from(entries)
             .flatMap(([server, entry]) => {
-              const instructions = entry.connection.client?.instructions ?? (entry.connection.client ? undefined : entry.rememberedInstructions) // codepuppy(#2000 F9)
+              const instructions = entry.connection.client?.instructions ?? waiting(entry)?.instructions // codepuppy(#2000 F9)
               if (!instructions) return []
               return [{ server, instructions }]
             })
@@ -1554,7 +1601,7 @@ export const layer = (options?: Options) =>
         prompts: Effect.fn("MCP.prompts")(function* () {
           return Array.from(entries)
             .flatMap(([server, entry]) =>
-              (entry.connection.prompts ?? []).map((prompt): Prompt => ({ ...prompt, server })),
+              (entry.connection.prompts ?? waiting(entry)?.prompts ?? []).map((prompt): Prompt => ({ ...(prompt as McpClient.Prompt), server })), // codepuppy(#2000 F9)
             )
             .toSorted((a, b) => a.server.localeCompare(b.server) || a.name.localeCompare(b.name))
         }),
@@ -1575,7 +1622,7 @@ export const layer = (options?: Options) =>
                     Effect.map((catalog) => toCatalog(name, catalog)),
                     Effect.orElseSucceed(() => empty),
                   )
-                : Effect.succeed(empty),
+                : Effect.succeed(rememberedCatalog(name, entry) ?? empty), // codepuppy(#2000 F9)
             { concurrency: "unbounded" },
           )
           return mergeCatalogs(catalogs)

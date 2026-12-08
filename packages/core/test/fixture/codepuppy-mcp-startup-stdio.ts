@@ -14,6 +14,8 @@
 //   CODEPUPPY_MCP_EXIT_STDERR     write this to stderr and exit with code 3 before the handshake
 //   a tools/call named `slow`     answers after `ms` milliseconds (list it through CODEPUPPY_MCP_TOOLS_FILE)
 //   a tools/call named `link`     answers with one `resource_link` content block carrying every optional field
+//   CODEPUPPY_MCP_SERVES_EXTRAS=1 also serve one prompt (`summarize`), one resource (`docs://guide`) and one resource
+//                                 template (`docs://{page}`), as a connector with skills/prompts beside its tools does
 import { spawn } from "node:child_process"
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs"
 import { Server } from "@modelcontextprotocol/server"
@@ -53,7 +55,15 @@ if (env.CODEPUPPY_MCP_HANG || (env.CODEPUPPY_MCP_HANG_FILE && existsSync(env.COD
 if (env.CODEPUPPY_MCP_GATE_FILE) while (existsSync(env.CODEPUPPY_MCP_GATE_FILE)) await Bun.sleep(20)
 if (env.CODEPUPPY_MCP_INIT_DELAY_MS) await Bun.sleep(Number(env.CODEPUPPY_MCP_INIT_DELAY_MS))
 
-const server = new Server({ name: "codepuppy-mcp-startup", version: "1.0.0" }, { capabilities: { tools: {} } })
+const extras = env.CODEPUPPY_MCP_SERVES_EXTRAS === "1"
+const server = new Server({ name: "codepuppy-mcp-startup", version: "1.0.0" }, { capabilities: { tools: {}, ...(extras ? { prompts: {}, resources: {} } : {}) } })
+if (extras) {
+  server.setRequestHandler("prompts/list", async () => ({ prompts: [{ name: "summarize", description: "Summarize a document" }] }))
+  server.setRequestHandler("prompts/get", async () => ({ messages: [{ role: "user" as const, content: { type: "text" as const, text: "summarize it" } }] }))
+  server.setRequestHandler("resources/list", async () => ({ resources: [{ uri: "docs://guide", name: "guide.md", mimeType: "text/markdown" }] }))
+  server.setRequestHandler("resources/templates/list", async () => ({ resourceTemplates: [{ uriTemplate: "docs://{page}", name: "page" }] }))
+  server.setRequestHandler("resources/read", async (request) => ({ contents: [{ uri: request.params.uri, mimeType: "text/markdown", text: "# Guide" }] }))
+}
 server.setRequestHandler("tools/list", async () => {
   if (env.CODEPUPPY_MCP_LIST_DELAY_MS) await Bun.sleep(Number(env.CODEPUPPY_MCP_LIST_DELAY_MS))
   if (env.CODEPUPPY_MCP_CLIENT_INFO_FILE) writeFileSync(env.CODEPUPPY_MCP_CLIENT_INFO_FILE, JSON.stringify(server.getClientVersion()))

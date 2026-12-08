@@ -1,5 +1,6 @@
 /* 顶栏活动胶囊(样张 #topbar-activity)。只用令牌。 */
-/* 宽度跟随设计系统弹层(.ui-popover);主窗口不设最小宽度,极窄时也不越出视口(§4.17,`#1975`)。 */
+/* 弹层宽 384、内边距 6(样张 #topbar-activity);主窗口不设最小宽度,极窄时也不越出视口(§4.17,`#1975`)。 */
+.ui-popover:has(> .cp-activity) { width: 384px; max-width: calc(100vw - 24px); padding: 6px; }
 .cp-activity { display: flex; flex-direction: column; gap: var(--a-space-2); max-width: calc(100vw - 24px); }
 .cp-activity__list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
 .cp-activity__body { min-width: 0; }

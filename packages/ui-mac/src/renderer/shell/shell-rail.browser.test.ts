@@ -119,6 +119,8 @@ test("后台活动:胶囊写 N 项进行中,弹层三列行,长标题不挤走�
       }
     })
     expect(rows.panel.right).toBeLessThanOrEqual(rows.viewport)
+    // 样张 #topbar-activity 的弹层宽 384(设计系统弹层默认 300,长标题与进度说明挤不下)。
+    expect(rows.panel.width, "后台活动弹层不是样张的宽度").toBeCloseTo(384, 0)
     expect(rows.rows.map((row) => row.id).sort()).toEqual(["cr", "dl", "mq"])
     for (const row of rows.rows) {
       expect(row.lead.right, `${row.id}:种类图标不在标题左边`).toBeLessThanOrEqual(row.title.left)

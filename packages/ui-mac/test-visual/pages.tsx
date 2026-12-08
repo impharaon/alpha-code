@@ -19,6 +19,11 @@ import { CodePuppyComposerRuntime } from "../src/renderer/codepuppy-ui/codepuppy
 import { CodePuppyOnboarding } from "../src/renderer/codepuppy-ui/CodePuppyOnboarding"
 import { AutomationPanel } from "../src/renderer/automations/automation-panel"
 import { AutomationsSidebar } from "../src/renderer/features/automations"
+import { AppShell as Frame } from "../src/renderer/design-system"
+import { SHELL_MODULES } from "../src/renderer/shell/app-shell"
+import { TopbarRight } from "../src/renderer/shell/topbar"
+import { RailAccountMenu } from "../src/renderer/shell/rail-menu"
+import { putProblem } from "../src/renderer/codepuppy-ui/problems"
 import { SessionDock } from "../src/renderer/features/session-dock"
 import { Tooltip } from "../src/renderer/codepuppy-ui/Tooltip"
 import { setAutomationOpen } from "../src/renderer/automations/automation-state"
@@ -365,6 +370,23 @@ function Page(): JSX.Element {
           <Route path="*" component={() => <div />} />
         </MemoryRouter>
       </Chrome>
+    )
+  }
+  if (scene === "shell-rail") {
+    // 生产窄轨(设计系统 AppShell + 外壳的模式表 + 头像菜单)与顶栏右侧(「问题 N」),生产 CSS;「自动化」带外壳给的个数。
+    putProblem({ key: "visual", title: "连接器断开", attention: true })
+    const modules = SHELL_MODULES.map((module) => (module.id === "automations" ? { ...module, badge: 1, badgeLabel: "1 个任务上次运行失败" } : module))
+    const railApi = { login() {}, logout() {}, openLink() {}, checkUpdates() {}, installUpdate() {}, subscribeUpdater: () => () => {} }
+    return (
+      <Frame
+        modules={modules}
+        mode="chat"
+        onModeChange={() => {}}
+        title={<span>对话</span>}
+        topbarRight={<TopbarRight chat={false} />}
+        railFooter={<RailAccountMenu api={railApi} colorScheme={() => "light"} setColorScheme={() => {}} onOpenSettings={() => {}} />}
+        pages={{ chat: () => <div />, extensions: () => <div />, automations: () => <div />, settings: () => <div /> }}
+      />
     )
   }
   if (scene === "hub-native") {

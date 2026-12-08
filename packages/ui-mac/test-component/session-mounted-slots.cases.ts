@@ -162,6 +162,12 @@ installPreloadStub({ catalog, account: summary, providerKeys: keys, auth: logged
     configHealth: async () => ({ broken: false }),
   },
   activity: { snapshot: async () => ({ revision: 0, items: [] }), onUpdate: () => () => {}, cancel: async () => ({ ok: true }) },
+  // 外壳一挂上就读自动化清单(窄轨「自动化」上的个数);这段对话不涉及自动化。
+  automations: {
+    list: async () => ({ tasks: [], state: { pausedAll: false }, loginItem: false }),
+    onEvent: () => () => {},
+    cloudSync: async () => ({ schedules: [], pulled: { pulled: 0 } }),
+  },
 } as never)
 
 const { RootShell, ShellRoutes, AppShell, WorkspaceTerminal } = await import("../src/renderer/shell")

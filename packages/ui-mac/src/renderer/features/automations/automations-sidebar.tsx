@@ -56,13 +56,24 @@ export function elapsedText(ms: number): string {
   return hours > 0 ? `${hours}:${pad(minutes)}:${pad(seconds)}` : `${pad(minutes)}:${pad(seconds)}`
 }
 
+/** 上次运行失败、此刻没在跑也没暂停的任务:左栏第二行写「上次失败」,窄轨「自动化」上的红色个数数的就是它们。 */
+export function automationLastRunFailed(task: ListedAutomation, pausedAll: boolean): boolean {
+  if (task.running || !task.enabled || pausedAll) return false
+  const status = task.lastRun?.status
+  return status === "failed" || status === "timeout"
+}
+
+/** 窄轨「自动化」上的个数:上次运行失败的任务数。 */
+export function automationAttentionCount(): number {
+  return automationList.tasks().filter((task) => automationLastRunFailed(task, automationList.pausedAll())).length
+}
+
 /** 任务行的第二行:运行中 · 已用时 > 已暂停 > 上次失败 · 日期 > 下次运行时间。 */
 export function automationRowWhen(task: ListedAutomation, pausedAll: boolean, now: number): string {
   if (task.running) return task.runningSince ? `运行中 · ${elapsedText(now - task.runningSince)}` : "运行中"
   if (!task.enabled || pausedAll) return "已暂停"
-  const last = task.lastRun
-  if (last && (last.status === "failed" || last.status === "timeout")) {
-    const at = new Date(last.at)
+  if (automationLastRunFailed(task, pausedAll)) {
+    const at = new Date(task.lastRun!.at)
     return `上次失败 · ${pad(at.getMonth() + 1)}-${pad(at.getDate())}`
   }
   return task.nextFireAt ? fmtWhen(task.nextFireAt, now) : "—"

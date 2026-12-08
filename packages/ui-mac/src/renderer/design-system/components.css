@@ -289,6 +289,9 @@
 .ui-root .rail-btn.is-on { background: var(--a-bg-canvas); color: var(--a-text); box-shadow: var(--a-shadow-xs), inset 0 0 0 1px var(--a-divider); }
 .ui-root .rail-btn .ui-badge.count { position: absolute; top: 1px; right: 0; height: 14px; min-width: 14px; padding: 0 3px; font-size: 9.5px; background: var(--a-error-solid); color: var(--a-on-solid); box-shadow: 0 0 0 2px var(--a-bg-chrome); }
 .ui-root .rail-grow { flex: 1; }
+/* 顶栏「问题 N」:警示色徽标作入口(#topbar-activity)。 */
+.ui-root .ui-badge.ui-problems-trigger { height: 24px; margin-right: 4px; cursor: pointer; }
+.ui-root .ui-badge.ui-problems-trigger:hover { box-shadow: inset 0 0 0 1px currentColor; }
 .ui-root .avatar { width: 28px; height: 28px; border-radius: 50%; flex: none; display: inline-flex; align-items: center; justify-content: center; font-size: var(--a-text-xs); font-weight: var(--a-weight-semibold); color: var(--a-on-solid); background: linear-gradient(135deg, var(--a-avatar-from), var(--a-avatar-to)); }
 .ui-root .box { position: relative; flex: 1; min-width: 0; display: flex; margin: var(--a-topbar-h) var(--a-frame-gap) var(--a-frame-gap) 0; border-radius: var(--a-surface-r); background: var(--a-bg-canvas); box-shadow: var(--a-shadow-xs), inset 0 0 0 1px var(--a-divider); overflow: hidden; }
 .ui-root .main { position: relative; flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }

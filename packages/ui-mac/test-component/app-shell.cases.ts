@@ -55,6 +55,29 @@ const mount = (view: () => unknown) => {
   dispose = render(view as () => Element, host)
 }
 const text = (node: Element | null | undefined) => node?.textContent?.replace(/\s+/g, " ").trim() ?? ""
+/** 一条完整的本机自动化任务(main 清单的形状)。 */
+const SHELL_TASK = {
+  nlText: "",
+  schedule: { kind: "cron", expr: "0 9 * * *" },
+  target: { projectDir: "/Users/me/app", agent: "codepuppy-automation" },
+  prompt: "检查 TODO",
+  execution: "local",
+  permissionProfile: "readonly",
+  budget: { maxDurationMin: 15 },
+  overlapPolicy: "skip",
+  catchUpPolicy: "skip",
+  notify: { system: true },
+  enabled: true,
+  createdAt: "2026-11-01T00:00:00.000Z",
+  nextFireAt: null,
+  running: false,
+}
+/** 外壳一挂上就读自动化清单(窄轨「自动化」上的个数);不关心自动化的格子给一份空清单。 */
+const NO_AUTOMATIONS = {
+  list: async () => ({ tasks: [], state: { pausedAll: false }, loginItem: false }),
+  onEvent: () => () => {},
+  cloudSync: async () => ({ schedules: [], pulled: { pulled: 0 } }),
+}
 const click = (node: Element | null | undefined) => (node as HTMLElement).dispatchEvent(new MouseEvent("click", { bubbles: true }))
 const key = (node: Element | null | undefined, name: string) =>
   (node as HTMLElement).dispatchEvent(new KeyboardEvent("keydown", { key: name, bubbles: true, cancelable: true }))
@@ -450,6 +473,7 @@ describe("外壳", () => {
   test("窄栏切模式:对话工作区离开时隐藏不卸载;设置页标题随分区;左栏「搜索」打开 ⌘K 且能搜到设置项", async () => {
     // 外壳挂载时读的窗口能力:账户状态、设置权威、已装扩展。只给到这条路径用得到的部分。
     ;(window as unknown as { api: unknown }).api = {
+      automations: NO_AUTOMATIONS,
       auth: { subscribe: () => () => {}, getState: async () => ({ signedIn: false }) },
       settings: { read: async () => ({ ok: true, value: CODEPUPPY_SETTINGS_DEFAULTS, revision: "0" }) },
       ext: { listInstalls: async () => ({ global: [], project: [] }) },
@@ -1032,6 +1056,7 @@ describe("对话左栏", () => {
 describe("左栏宽度(#1927)", () => {
   test("拖分隔条实时改根上的 --ui-sidebar-w,松手才写 codepuppy.sidebar.width;键盘每步 16;四个模式共用;收起时为 0 且没有分隔条", async () => {
     ;(window as unknown as { api: unknown }).api = {
+      automations: NO_AUTOMATIONS,
       auth: { subscribe: () => () => {}, getState: async () => ({ signedIn: false }) },
       settings: { read: async () => ({ ok: true, value: CODEPUPPY_SETTINGS_DEFAULTS, revision: "0" }) },
       ext: { listInstalls: async () => ({ global: [], project: [] }) },
@@ -1130,7 +1155,15 @@ describe("单一顶栏与顶栏右侧", () => {
       ext: { listInstalls: async () => ({ global: [], project: [] }) },
       activity: { snapshot: async () => ({ revision: 1, items: [item] }), onUpdate: () => () => {}, cancel: async () => ({ ok: true }) },
       automations: {
-        list: async () => ({ tasks: [], state: { pausedAll: false }, loginItem: false }),
+        // 一条上次失败、一条好好的:窄轨「自动化」上只数失败的那条。
+        list: async () => ({
+          tasks: [
+            { ...SHELL_TASK, id: "t_fail", name: "月度账单对账", lastRun: { at: "2026-12-01T02:00:00", status: "failed" } },
+            { ...SHELL_TASK, id: "t_ok", name: "每日站会摘要", lastRun: { at: "2026-12-01T09:00:00", status: "ok" } },
+          ],
+          state: { pausedAll: false },
+          loginItem: false,
+        }),
         onEvent: () => () => {},
         loginItem: async () => ({ openAtLogin: false }),
         cloudSync: async () => ({ schedules: [], pulled: { pulled: 0 } }),
@@ -1194,8 +1227,21 @@ describe("单一顶栏与顶栏右侧", () => {
     expect(host.querySelector("[data-codepuppy-session-rail-host]")).not.toBeNull()
     rightPanel.setRightPanelOpen(false)
 
-    // 问题与后台活动:四个模式都在;会话菜单与右栏开关只在对话模式。
+    // 窄轨(#shell-chat):对话 / 定制中心 / 自动化在上,设置在底部头像上方;「自动化」上的红色个数 = 上次运行失败的任务数,
+    // 不用先进自动化页。
+    const rail = host.querySelector(".rail")!
+    const railOrder = [...rail.children].map((node) => (node.classList.contains("rail-grow") ? "—" : (node.querySelector("[aria-label]") ?? node).getAttribute("aria-label")))
+    expect(railOrder.slice(0, 5)).toEqual(["对话", "定制中心", "自动化", "—", "设置"])
+    expect(railOrder.length, "设置下面应该紧跟头像菜单").toBe(6)
+    expect(text(rail.querySelector('[aria-label="自动化"] .ui-badge'))).toBe("1")
+    expect(rail.querySelector('[aria-label="对话"] .ui-badge')).toBeNull()
+
+    // 问题与后台活动:四个模式都在;会话菜单与右栏开关只在对话模式。「问题 N」是警示色徽标(#topbar-activity)。
     problems.putProblem({ key: "p1", title: "连接器断开", attention: true })
+    await flush(5)
+    const problemsTrigger = host.querySelector(".tb-right [aria-label='1 个未恢复问题']")!
+    expect([...problemsTrigger.classList]).toEqual(expect.arrayContaining(["ui-badge", "warning"]))
+    expect(problemsTrigger.classList.contains("ui-btn")).toBe(false)
     for (const mode of ["extensions", "automations", "settings", "chat"] as const) {
       shell.setShellMode(mode)
       await flush(20)
@@ -1313,6 +1359,7 @@ describe("窄栏更新状态条(REQ-147)", () => {
     const calls = { check: 0, install: 0 }
     let push: ((state: UpdaterState) => void) | undefined
     ;(window as unknown as { api: unknown }).api = {
+      automations: NO_AUTOMATIONS,
       auth: { subscribe: () => () => {}, getState: async () => ({ status: "logged-out", mode: "byok" }) },
       activity: { snapshot: async () => ({ revision: 0, items: [] }), onUpdate: () => () => {}, cancel: async () => ({ ok: true }) },
     }
@@ -1482,6 +1529,7 @@ describe("头像菜单的账户段(#1934)", () => {
     let releaseFirst: ((state: AuthState) => void) | undefined
     const seen = { summary: 0, billing: [] as string[], login: 0, logout: 0 }
     ;(window as unknown as { api: unknown }).api = {
+      automations: NO_AUTOMATIONS,
       auth: {
         getState: () => (current ? Promise.resolve(current) : new Promise<AuthState>((resolve) => (releaseFirst = resolve))),
         subscribe: (callback: (state: AuthState) => void) => ((push = callback), () => {}),

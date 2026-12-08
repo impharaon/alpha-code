@@ -26,7 +26,7 @@ import { useCommand } from "../stores/commands"
 import { useTheme } from "../stores/theme"
 import { CommandPalette } from "../features/command-palette"
 import { ExtensionsPage, ExtensionsSidebar, installedEntries, type InstalledEntry } from "../features/extensions"
-import { AutomationsPage, AutomationsSidebar } from "../features/automations"
+import { automationAttentionCount, AutomationsPage, AutomationsSidebar, watchAutomations } from "../features/automations"
 import { effectiveKeybind, keybindToCombo, registerSettingsSlot, SettingsPage, SettingsSidebar, settingsSection, settingsStore } from "../features/settings"
 import { ActivityPill, type ActivityOrigin } from "../features/activity"
 import { AccountUsagePage } from "../features/account"
@@ -51,7 +51,8 @@ export const SHELL_MODULES: ReadonlyArray<ShellModule<DesktopMode>> = [
   { id: "chat", label: "对话", icon: "message", shortcut: "Mod+1" },
   { id: "extensions", label: "定制中心", icon: "blocks", shortcut: "Mod+2" },
   { id: "automations", label: "自动化", icon: "clock", shortcut: "Mod+3" },
-  { id: "settings", label: "设置", icon: "settings", shortcut: "Mod+," },
+  // 设置在窄轨底部、头像上方(#shell-chat 窄轨)。
+  { id: "settings", label: "设置", icon: "settings", shortcut: "Mod+,", placement: "end" },
 ]
 
 const MODE_TITLE: Record<DesktopMode, string> = { chat: "对话", extensions: "定制中心", automations: "自动化", settings: "设置" }
@@ -234,6 +235,16 @@ export function AppShell(props: AppShellProps) {
     }
   }
 
+  // 窄轨「自动化」上的红色个数 = 上次运行失败的任务数;在哪个模式都跟着清单走。只换自动化那一项,其余按钮不重建。
+  onMount(() => onCleanup(watchAutomations()))
+  const attention = createMemo(automationAttentionCount)
+  const automationsModule = createMemo(() => {
+    const count = attention()
+    const base = SHELL_MODULES.find((module) => module.id === "automations")!
+    return count > 0 ? { ...base, badge: count, badgeLabel: `${count} 个任务上次运行失败` } : base
+  })
+  const modules = createMemo(() => SHELL_MODULES.map((module) => (module.id === "automations" ? automationsModule() : module)))
+
   // 对话页的会话面包屑渲染进外框顶栏唯一的标题位(单一顶栏,#574):工作区经 topbarTitleHost 挂进来。
   onCleanup(() => setTopbarTitleHost(undefined))
   const sessionCrumb = () => shellMode() === "chat" && props.activeSessionId?.() !== undefined
@@ -248,7 +259,7 @@ export function AppShell(props: AppShellProps) {
   return (
     <>
       <Frame<DesktopMode>
-        modules={SHELL_MODULES}
+        modules={modules()}
         mode={shellMode()}
         onModeChange={setShellMode}
         keepAlive={["chat"]}

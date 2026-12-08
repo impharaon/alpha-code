@@ -11,12 +11,13 @@ export function ProblemsTrigger() {
     <Show when={count() > 0}>
       <Popover
         label={`${count()} 个未恢复问题`}
-        triggerClass="ui-btn ui-btn--ghost ui-btn--sm"
+        // #topbar-activity:「问题 N」是一枚警示色徽标(不是普通按钮),一眼看出有事要处理。
+        triggerClass="ui-badge warning num ui-problems-trigger"
         placement="bottom-end"
         title="未恢复问题"
         trigger={
           <>
-            <Icon name="circle-alert" size={14} />
+            <Icon name="circle-alert" size={12} />
             <span>{`问题 ${count()}`}</span>
           </>
         }

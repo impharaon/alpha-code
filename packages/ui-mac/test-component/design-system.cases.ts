@@ -323,6 +323,40 @@ describe("左栏调宽与项目标题(#1927)", () => {
     expect(shellRoot().style.getPropertyValue("--ui-sidebar-w")).toBe("504px")
   })
 
+  // 外壳给「自动化」挂上 / 换掉红色个数时传进来的是新的模式对象:按钮与那一页都按模式 id 留着,不因角标重建 ——
+  // 否则自动化页一挂上就读清单 → 个数换新对象 → 页面重挂 → 再读清单,死循环;编辑到一半的表单也会被冲掉。
+  test("窄轨角标变化只更新角标:按钮与已挂的页面不重建;placement end 的模式排在空白之后", async () => {
+    const [badge, setBadge] = createSignal<number | undefined>(undefined)
+    let pageMounts = 0
+    mount(() =>
+      ds.AppShell({
+        get modules() {
+          return [
+            { id: "chat", label: "对话", icon: "message" },
+            { id: "automations", label: "自动化", icon: "clock", badge: badge(), badgeLabel: `${badge()} 个任务上次运行失败` },
+            { id: "settings", label: "设置", icon: "settings", placement: "end" },
+          ]
+        },
+        mode: "automations",
+        onModeChange: () => {},
+        pages: { chat: () => "对话页", automations: () => (pageMounts++, "自动化页"), settings: () => "设置页" },
+      }),
+    )
+    await flush()
+    const button = () => host.querySelector('.rail [aria-label="自动化"]')
+    const first = button()
+    const order = () => [...host.querySelector(".rail")!.children].map((node) => (node.classList.contains("rail-grow") ? "—" : (node.querySelector("[aria-label]") ?? node).getAttribute("aria-label")))
+    expect(order()).toEqual(["对话", "自动化", "—", "设置"])
+    setBadge(2)
+    await flush()
+    expect(button()?.querySelector(".ui-badge")?.textContent).toBe("2")
+    setBadge(3)
+    await flush()
+    expect(button()?.querySelector(".ui-badge")?.textContent).toBe("3")
+    expect(button(), "角标一变按钮就重建了").toBe(first)
+    expect(pageMounts, "角标一变自动化页就重挂了").toBe(1)
+  })
+
   test("没有左栏时没有分隔条;不传 sidebarWidth 时根上不写 --ui-sidebar-w", async () => {
     mount(() => ds.AppShell({ modules: [{ id: "chat", label: "对话", icon: "message" }], mode: "chat", onModeChange: () => {}, pages: { chat: () => "主区" } }))
     await flush()

@@ -7,7 +7,18 @@ import { Badge } from "../primitives/feedback"
 import { Tooltip } from "../primitives/tooltip"
 import { useDragWidth } from "./layout"
 
-export type ShellModule<M extends string> = { id: M; label: string; icon: IconName; shortcut?: string; badge?: number }
+export type ShellModule<M extends string> = {
+  id: M
+  label: string
+  icon: IconName
+  shortcut?: string
+  /** 窄轨图标右上角的红色个数(要用户看一眼的事);0 或缺省不显示。 */
+  badge?: number
+  /** 个数指什么,悬停提示里跟在模式名后面。 */
+  badgeLabel?: string
+  /** "end":放在窄轨底部、头像上方(设置)。 */
+  placement?: "end"
+}
 
 /** 左栏右缘分隔条的约束与回调:拖动中 onMove(实时),松手与按键 onCommit。 */
 export type SidebarResize = { min: number; max: () => number; onMove: (width: number) => void; onCommit: (width: number) => void }
@@ -40,6 +51,32 @@ export function AppShell<M extends string>(props: {
     if (!visited().has(mode)) setVisited(new Set([...visited(), mode]))
   })
   const mounted = (mode: M) => mode === props.mode || (visited().has(mode) && (props.keepAlive ?? []).includes(mode))
+  // 按模式 id 列(字符串键稳定):某一项的个数变了只更新那枚角标,不重建按钮、更不重挂那一页。
+  const moduleOf = (id: M) => props.modules.find((module) => module.id === id)!
+  const idsWhere = (end: boolean) => props.modules.filter((module) => (module.placement === "end") === end).map((module) => module.id)
+  const railButton = (id: M) => {
+    const module = () => moduleOf(id)
+    return (
+      <Tooltip content={module().badge && module().badgeLabel ? `${module().label} · ${module().badgeLabel}` : module().label} shortcut={module().shortcut} placement="right">
+        <button
+          type="button"
+          class={["rail-btn", id === props.mode ? "is-on" : ""].filter(Boolean).join(" ")}
+          aria-label={module().label}
+          aria-current={id === props.mode ? "page" : undefined}
+          onClick={() => props.onModeChange(id)}
+        >
+          <Icon name={module().icon} size={18} />
+          <Show when={module().badge}>
+            {(count) => (
+              <Badge count tone="error">
+                {count()}
+              </Badge>
+            )}
+          </Show>
+        </button>
+      </Tooltip>
+    )
+  }
   return (
     <div
       class="ui-root ui-app-shell fr"
@@ -51,29 +88,9 @@ export function AppShell<M extends string>(props: {
         <div class="tb-right">{props.topbarRight}</div>
       </header>
       <nav class="rail" aria-label="模块">
-        <For each={props.modules}>
-          {(module) => (
-            <Tooltip content={module.label} shortcut={module.shortcut} placement="right">
-              <button
-                type="button"
-                class={["rail-btn", module.id === props.mode ? "is-on" : ""].filter(Boolean).join(" ")}
-                aria-label={module.label}
-                aria-current={module.id === props.mode ? "page" : undefined}
-                onClick={() => props.onModeChange(module.id)}
-              >
-                <Icon name={module.icon} size={18} />
-                <Show when={module.badge}>
-                  {(count) => (
-                    <Badge count tone="error">
-                      {count()}
-                    </Badge>
-                  )}
-                </Show>
-              </button>
-            </Tooltip>
-          )}
-        </For>
+        <For each={idsWhere(false)}>{railButton}</For>
         <div class="rail-grow" />
+        <For each={idsWhere(true)}>{railButton}</For>
         {props.railFooter}
       </nav>
       <div class="box">
@@ -86,11 +103,11 @@ export function AppShell<M extends string>(props: {
           )}
         </Show>
         <main class={["main", props.subtleMain ? "on-subtle" : ""].filter(Boolean).join(" ")}>
-          <For each={props.modules}>
-            {(module) => (
-              <Show when={mounted(module.id)}>
-                <div class="ui-shell-slot" data-mode={module.id} hidden={module.id !== props.mode}>
-                  {props.pages[module.id]()}
+          <For each={props.modules.map((module) => module.id)}>
+            {(id) => (
+              <Show when={mounted(id)}>
+                <div class="ui-shell-slot" data-mode={id} hidden={id !== props.mode}>
+                  {props.pages[id]()}
                 </div>
               </Show>
             )}

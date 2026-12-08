@@ -15,6 +15,7 @@ import { packagesStore } from "./packages-store/service"
 import { pluginOptionAuthorization, pluginVersionAuthorization } from "./plugin-package-config"
 import { packageScope, type PackageScope } from "./packages-store/packages"
 import type { suggestPluginVersion } from "./plugin-sources"
+import { catalogPackageDigest } from "./catalog-package-digest"
 const ATTEMPT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 const DIGEST = /^[a-f0-9]{64}$/
 const TX_ITEM_KEY = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/
@@ -144,9 +145,14 @@ export function createPackageAdmissionCoordinator(deps: PackageAdmissionDeps) {
     } catch (cause) { return { ok: false, reason: cause instanceof Error ? cause.message : "Package could not be installed" } }
   }
 }
-export async function installDesktopPackageV1(packageId: unknown, deps: PackageAdmissionDeps, scope: PackageScope = "global"): Promise<PackageAdmissionOutcome> {
+/** `packageDigest`(#2000 审计 R2 #1):给了就只装内容摘要与它相同的那份包;目录在此期间换了 ⇒ source-changed,什么也不写。 */
+export async function installDesktopPackageV1(packageId: unknown, deps: PackageAdmissionDeps, scope: PackageScope = "global", packageDigest?: string): Promise<PackageAdmissionOutcome> {
   if (typeof packageId !== "string") return { ok: false, reason: "Invalid package identity" }
-  try { return await commit(await prepare(packageId, deps), deps, scope) }
+  try {
+    const prepared = await prepare(packageId, deps)
+    if (packageDigest !== undefined && catalogPackageDigest(prepared.manifest) !== packageDigest) return { ok: false, code: "source-changed", reason: "The package changed after it was shown" }
+    return await commit(prepared, deps, scope)
+  }
   catch (cause) { return { ok: false, reason: cause instanceof Error ? cause.message : "Package could not be installed" } }
 }
 async function commit(prepared: PreparedCatalog, deps: PackageAdmissionDeps, scope: PackageScope, secretValues?: Record<string, string>): Promise<PackageAdmissionOutcome> {

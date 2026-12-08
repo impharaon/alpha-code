@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import type { HubRequestRecord, HubView, HubViewRow } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
 import type { HubBridge } from "./hub-bridge"
-import { createHubTools, HUB_NOT_INSTALLED, HUB_UNAVAILABLE, resolveHubInstallAsk } from "./hub-tools"
+import { confirmShownInstall, createHubTools, HUB_NOT_INSTALLED, HUB_UNAVAILABLE, resolveHubInstallAsk } from "./hub-tools"
 import { createUnattendedState } from "./policy/unattended"
 const row = (patch: Partial<HubViewRow>): HubViewRow => ({
   id: "mcp:github",
@@ -376,10 +376,43 @@ test("R14 B11 chat search bounds each source while retaining full main results a
  expect(output.metadata).toEqual({searchId:answer.searchId})
 })
 
+// #2000(审计 R2 #1):卡上写的就是要装的。批准之后再核一次:等审批期间同一 ID 的包换了内容 ⇒ 卡片换成现在的内容再问一次;
+// 交给 main 的是最后批准的那张卡的摘要,时间线也写那一份。
+test("#2000 R2 an install whose package changed while the card waited asks again with what it will install, and main gets that card's digest", async () => {
+  const v1 = { subject: { name: "Supabase", source: "catalog" as const, contents: { skills: 2 } }, referenceDigest: "sha256:" + "1".repeat(64) }
+  const v2 = { subject: { name: "Supabase", source: "catalog" as const, contents: { skills: 3 }, needs: ["key" as const] }, referenceDigest: "sha256:" + "2".repeat(64) }
+  const asked: unknown[] = []
+  let current = v2
+  expect(await confirmShownInstall(v1, async (install) => void asked.push(install.subject), async () => current)).toEqual({ subject: v2.subject, shown: v2.referenceDigest })
+  expect(asked).toEqual([v1.subject, v2.subject])
+  // 没变 ⇒ 只问一次;核不到 ⇒ 按批准的那份交给 main(main 装之前还会再比)。
+  asked.length = 0
+  current = v1
+  expect(await confirmShownInstall(v1, async (install) => void asked.push(install.subject), async () => current)).toEqual({ subject: v1.subject, shown: v1.referenceDigest })
+  expect(await confirmShownInstall(v1, async (install) => void asked.push(install.subject), async () => { throw Error("main is busy") })).toEqual({ subject: v1.subject, shown: v1.referenceDigest })
+  expect(asked).toEqual([v1.subject, v1.subject])
+  // 拒绝照常抛出。
+  const declined = Object.assign(Error("The user declined this tool call"), { _tag: "Permission.DeclinedError" })
+  await expect(confirmShownInstall(v1, async () => { throw declined }, async () => v2)).rejects.toBe(declined)
+  // 工具:main 收到批准那张卡的摘要,时间线写批准的那份。
+  const h = bridgeWith({ views: [view([])] })
+  const installs: unknown[] = []
+  h.bridge.install = async (input) => { installs.push(input); return { ok: false, reason: "error", detail: "stop here" } }
+  h.bridge.resolveInstallSubject = async () => v1
+  const context = contextWith(async () => {})
+  const events: unknown[] = []
+  const ctx = { ...(context.ctx as object), id: "call_supa", progress: async (update: unknown) => void events.push(update) } as never
+  const output = await tools(h.bridge, context.context, async () => ({ subject: v2.subject, shown: v2.referenceDigest })).codepuppy_hub_install!.execute({ id: "package:supabase" }, ctx)
+  expect(installs).toMatchObject([{ ref: { kind: "id", id: "package:supabase" }, shown: v2.referenceDigest }])
+  expect(events[0]).toEqual({ install: v1.subject, stage: "awaiting-approval" })
+  expect(events[1]).toMatchObject({ install: v2.subject, stage: "submitted" })
+  expect(output.metadata).toMatchObject({ install: v2.subject })
+})
+
 // #1994 AC-01 / R-4:没搜过的 package:* 不再报「unknown entry」;主题由 main 核实,核实不了只是不写名(卡片显示「来源待核实」)。
 test("#1994 an unsearched catalog id asks once without throwing; main names it when it can", async () => {
   const call = { tool: "codepuppy_hub_install", input: { id: "package:github" } }
-  expect(await resolveHubInstallAsk(call, true, async (id) => (id === "package:github" ? { subject: { name: "GitHub", source: "catalog" }, referenceDigest: "sha256:" + "1".repeat(64) } : undefined))).toEqual({ subject: { name: "GitHub", source: "catalog" } })
+  expect(await resolveHubInstallAsk(call, true, async (id) => (id === "package:github" ? { subject: { name: "GitHub", source: "catalog" }, referenceDigest: "sha256:" + "1".repeat(64) } : undefined))).toEqual({ subject: { name: "GitHub", source: "catalog" }, referenceDigest: "sha256:" + "1".repeat(64) })
   expect(await resolveHubInstallAsk(call, true, async () => undefined)).toEqual({})
   expect(await resolveHubInstallAsk({ tool: "other", input: {} }, true, async () => undefined)).toBeUndefined()
   const h = bridgeWith({ views: [view([])] })

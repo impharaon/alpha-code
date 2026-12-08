@@ -244,6 +244,10 @@ test("A3 source search and install messages round-trip only opaque IDs and rejec
   expect(contract.parseCodePuppySidecarInbound(install)).toEqual(install)
   expect(contract.parseCodePuppySidecarInbound({ ...install, ref: { kind: "id", id: "cand_main_issued", url: "https://not-an-issued-definition.example/plugin" } })).toBeUndefined()
   expect(contract.parseCodePuppySidecarInbound({ ...install, scope: "choose-route" })).toBeUndefined()
+  // #2000 R2 #1:批准的那张卡的摘要随请求到 main。
+  const bound = { ...install, shown: "sha256:" + "b".repeat(64) }
+  expect(contract.parseCodePuppySidecarInbound(bound)).toEqual(bound)
+  expect(contract.parseCodePuppySidecarInbound({ ...install, shown: 7 })).toBeUndefined()
   expect(contract.parseHubInstallReply(contract.buildHubInstallReply(8, { accepted: true }))).toEqual({ type: "codepuppy.hub.install.reply", id: 8, accepted: true })
 })
 

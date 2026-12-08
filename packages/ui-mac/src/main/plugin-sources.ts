@@ -6,6 +6,7 @@ import { gunzip } from "node:zlib"
 import { readMarketplace, convertPluginTree, convertMcpServerDefinition, PLUGIN_NPM_REGISTRY } from "@codepuppy/kernel"
 import type { Capture, CommandPluginSource, Json, LinkedNode, MarketplaceEntry, Source, TreeNode, PluginPackageV2, Text } from "@codepuppy/kernel"
 import { canonicalJson, pluginRelativePath } from "@codepuppy/kernel"
+import { catalogPackageDigest } from "./catalog-package-digest"
 import type { CommandSourceBinding } from "../shared/installed-plugin-package"
 import { sourceCommandFailure } from "../shared/plugin-install"
 
@@ -78,7 +79,7 @@ type ConvertedCandidate = Awaited<ReturnType<typeof convertPluginTree>> & { ok: 
 type CatalogContents = PluginPackageV2
 /**
  * #2000(冻结稿 #hub-in-chat):助手发起安装时审批卡上的主题 —— 名称与来源,外加卡上「安装 <名称> 连接器？」的种类和
- * 「内容 / 需要」两行。种类来自候选,内容与需要来自已验目录包;只作展示,referenceDigest 仍只绑 ID、来源与名称。
+ * 「内容 / 需要」两行。种类来自候选,内容与需要来自已验目录包;referenceDigest 同时绑住那份包的内容(审计 R2 #1)。
  */
 export type InstallSubjectV1 = {
   name: string
@@ -431,6 +432,31 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
     if (!result.ok) conversions.delete(candidateId)
     return result
   }
+  /**
+   * 安装主题与它的 referenceDigest。目录包读得出来时摘要也绑住包的内容(`packageDigest`):卡上「内容 / 需要」读的就是这份包,
+   * 包换了版本摘要就变;读不出来时只绑 ID、来源与名称(卡上也就不写内容)。
+   */
+  const installSubject = async (id: string): Promise<{ ok: true; subject: InstallSubjectV1; referenceDigest: string; packageDigest?: string } | { ok: false; code: "unknown_entry" | "unavailable" }> => {
+    const digest = (subject: InstallSubjectV1, packageDigest?: string) => "sha256:" + createHash("sha256").update(JSON.stringify([id, subject.source, subject.name, ...(packageDigest ? [packageDigest] : [])])).digest("hex")
+    const issued = [...candidates.values()].find(entry => entry.candidate.id === id)
+    if (issued && issued.kind !== "captured") { const subject = { name: issued.candidate.displayName, source: issued.candidate.source, kind: issued.candidate.kind }; return { ok: true, subject, referenceDigest: digest(subject) } }
+    let catalog: readonly CandidateV1[]
+    try { catalog = catalogRows.has(id) ? [catalogRows.get(id)!] : await deps.catalog() } catch { return { ok: false, code: "unavailable" } }
+    const row = catalog.find(item => item.id === id)
+    if (row) {
+      const pkg = await deps.catalogPackage?.(row.id, row.upstream.version).catch(() => undefined)
+      const subject = { name: row.displayName, source: "catalog" as const, kind: row.kind, ...catalogInstallFacts(pkg) }
+      const packageDigest = pkg ? catalogPackageDigest(pkg) : undefined
+      return { ok: true, subject, referenceDigest: digest(subject, packageDigest), ...(packageDigest ? { packageDigest } : {}) }
+    }
+    if (!parseMarketplaceCoordinate(id)) return { ok: false, code: "unknown_entry" }
+    try {
+      const market = await resolveMarketplaceCoordinate(id)
+      if (!market) return { ok: false, code: "unknown_entry" }
+      const subject = { name: market.displayName, source: market.source, kind: market.kind }
+      return { ok: true, subject, referenceDigest: digest(subject) }
+    } catch { return { ok: false, code: "unavailable" } }
+  }
   const catalogComparisons = (name: string, requestId?: string): Promise<CatalogComparison[]> => {
     const requestKey = requestId ? JSON.stringify([requestId, name.toLowerCase()]) : undefined
     const known = requestKey ? catalogComparisonRequests.get(requestKey) : undefined
@@ -520,9 +546,16 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
       if (!converted.ok) throw Error(converted.detail)
       return { kind: "package", candidateId, displayName: converted.package.name }
     },
-    async resolveInstallSource(id: string): Promise<{ kind: "catalog"; catalogId: string } | { kind: "candidate"; candidateId: string } | undefined> {
+    /**
+     * `shown` = 审批卡上那份主题的 referenceDigest(助手发起的安装才有)。#2000 审计 R2 #1:装之前再核一次 —— 对不上(等审批期间
+     * 目录包换了版本)⇒ `changed`,什么也不装;对得上的目录包带上卡上那份包的内容摘要,安装事务只认那一份。
+     */
+    async resolveInstallSource(id: string, shown?: string): Promise<{ kind: "catalog"; catalogId: string; packageDigest?: string } | { kind: "candidate"; candidateId: string } | { kind: "changed" } | undefined> {
+      const bound = shown === undefined ? undefined : await installSubject(id)
+      if (bound && (!bound.ok || bound.referenceDigest !== shown)) return { kind: "changed" }
+      const packageDigest = bound?.ok ? bound.packageDigest : undefined
       if ([...candidates.values()].some((entry) => entry.candidate.id === id)) return { kind: "candidate", candidateId: id }
-      if (catalogRows.has(id) || (await deps.catalog()).some((row) => row.id === id)) return { kind: "catalog", catalogId: id }
+      if (catalogRows.has(id) || (await deps.catalog()).some((row) => row.id === id)) return { kind: "catalog", catalogId: id, ...(packageDigest ? { packageDigest } : {}) }
       const market = await resolveMarketplaceCoordinate(id).catch(() => undefined)
       if (market) return { kind: "candidate", candidateId: market.id }
     },
@@ -531,24 +564,8 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
      * 不依赖搜索缓存。referenceDigest 绑定「这个 ID 解析到的那份主题」,审批卡与安装请求据此对得上。
      */
     async installSubjectFor(id: string): Promise<{ ok: true; subject: InstallSubjectV1; referenceDigest: string } | { ok: false; code: "unknown_entry" | "unavailable" }> {
-      const digest = (subject: InstallSubjectV1) => "sha256:" + createHash("sha256").update(JSON.stringify([id, subject.source, subject.name])).digest("hex")
-      const issued = [...candidates.values()].find(entry => entry.candidate.id === id)
-      if (issued && issued.kind !== "captured") { const subject = { name: issued.candidate.displayName, source: issued.candidate.source, kind: issued.candidate.kind }; return { ok: true, subject, referenceDigest: digest(subject) } }
-      let catalog: readonly CandidateV1[]
-      try { catalog = catalogRows.has(id) ? [catalogRows.get(id)!] : await deps.catalog() } catch { return { ok: false, code: "unavailable" } }
-      const row = catalog.find(item => item.id === id)
-      if (row) {
-        const facts = catalogInstallFacts(await deps.catalogPackage?.(row.id, row.upstream.version).catch(() => undefined))
-        const subject = { name: row.displayName, source: "catalog" as const, kind: row.kind, ...facts }
-        return { ok: true, subject, referenceDigest: digest(subject) }
-      }
-      if (!parseMarketplaceCoordinate(id)) return { ok: false, code: "unknown_entry" }
-      try {
-        const market = await resolveMarketplaceCoordinate(id)
-        if (!market) return { ok: false, code: "unknown_entry" }
-        const subject = { name: market.displayName, source: market.source, kind: market.kind }
-        return { ok: true, subject, referenceDigest: digest(subject) }
-      } catch { return { ok: false, code: "unavailable" } }
+      const result = await installSubject(id)
+      return result.ok ? { ok: true, subject: result.subject, referenceDigest: result.referenceDigest } : result
     },
     captureFolder,
     /**

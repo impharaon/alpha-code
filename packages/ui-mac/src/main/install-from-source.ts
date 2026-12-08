@@ -125,8 +125,8 @@ export function createSourceInstaller(deps: Dependencies) {
 /** Catalog installation uses the same canonical package transaction as captured sources. */
 export async function installCatalogFromSource(catalogId: string, request: InstallRequestV1, deps: { admission: PackageAdmissionDeps; catalogInstall?: (input: unknown) => Promise<import("./ext-install-planner").CatalogInstallOutcome> }): Promise<InstallOutcomeV1> {
   const scope = request.effect.kind === "project" ? { project: request.effect.directory } : "global" as const
-  const result = await installDesktopPackageV1(catalogId, deps.admission, scope)
-  if (!result.ok) return { ok: false, code: "transaction-failed", detail: result.reason }
+  const result = await installDesktopPackageV1(catalogId, deps.admission, scope, request.source.kind === "catalog" ? request.source.packageDigest : undefined)
+  if (!result.ok) return { ok: false, code: "code" in result && result.code === "source-changed" ? "source-changed" : "transaction-failed", detail: result.reason }
   const scopeKey = packageScope(scope).scopeKey
   const pkg = readRuntimeSnapshot(layoutPaths(deps.admission.userDataPath).engine)?.packages.find(
     (pkg) =>

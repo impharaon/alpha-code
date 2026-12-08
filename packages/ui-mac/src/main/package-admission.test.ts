@@ -48,6 +48,18 @@ test("a package still waiting for a secret installs off and says so", async () =
   expect(installedPackages()[0]!.entries.every(item => !item.enabled)).toBe(true)
 })
 
+// #2000(审计 R2 #1):助手发起的目录安装只装审批卡上那份包。目录在这期间换了版本 ⇒ source-changed,账本里什么也不写。
+test("#2000 R2 a catalog install bound to the package it showed refuses a catalog that changed, and writes nothing", async () => {
+  const { catalogPackageDigest } = await import("./catalog-package-digest")
+  const manifest = catalog().usable.find(item => item.manifest.id === "package:supabase")!.manifest
+  const serving = (version: string) => ({ ...deps(), loadVerifiedCatalog: async () => ({ source: "remote" as const, catalog: catalogWithPackages({ ...manifest, version }), snapshotDigest: "a".repeat(64) }), fetchAsset: producerArchive })
+  const shown = catalogPackageDigest(catalogWithPackages({ ...manifest, version: "1.0.0" }).usable.find(item => item.manifest.id === manifest.id)!.manifest)
+  expect(await installDesktopPackageV1(manifest.id, serving("2.0.0"), "global", shown)).toMatchObject({ ok: false, code: "source-changed" })
+  expect(installedPackages()).toEqual([])
+  expect(await installDesktopPackageV1(manifest.id, serving("1.0.0"), "global", shown)).toMatchObject({ ok: true })
+  expect(installedPackages().map(pkg => pkg.manifest.version)).toEqual(["1.0.0"])
+})
+
 // AC-04 (manual update path): a newer catalog version keeps the package switch and every component switch.
 test("installing a newer catalog version over an installed package keeps the user's switches", async () => {
   const manifest = catalog().usable.find(item => item.manifest.id === "package:supabase")!.manifest

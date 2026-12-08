@@ -1,7 +1,8 @@
 import type { EnvironmentForward, McpTimeouts } from "@codepuppy/kernel"
 export type EffectScopeV1 = { kind: "all-projects" } | { kind: "project"; directory: string }
 export type CreatedPluginDraftV1 = { searchId: string; name: string; description: string; files: { path: string; text: string }[] }
-export type InstallSourceRefV1 = { kind: "catalog"; catalogId: string } | { kind: "candidate"; candidateId: string } | { kind: "folder" } | { kind: "created"; draft: CreatedPluginDraftV1 }
+/** `packageDigest`(#2000 审计 R2 #1):助手发起的目录安装只装审批卡上那份包;别的入口不带。 */
+export type InstallSourceRefV1 = { kind: "catalog"; catalogId: string; packageDigest?: string } | { kind: "candidate"; candidateId: string } | { kind: "folder" } | { kind: "created"; draft: CreatedPluginDraftV1 }
 export type InstallRequestV1 = { requestId: string; source: InstallSourceRefV1; effect: EffectScopeV1; via: "hub" | "chat" }
 export type NotRunningReasonV1 = "kind-not-supported-yet" | "needs-plugin-files" | "unresolved-app-id" | "native-js-plugin" | "invalid-definition" | "missing-entry" | "unavailable-trigger" | "unsupported-host-capability" | "unsupported-setting"
 export type PackageNotRunningV1 = { kind: string; sourceName: string; reason: NotRunningReasonV1 }

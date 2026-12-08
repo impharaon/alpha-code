@@ -219,6 +219,8 @@ export type HubInstallRequest = {
   agent: string
   ref: { kind: "id"; id: string } | { kind: "created"; draft: CreatedPluginDraftV1 }
   scope: "all-projects" | "this-project"
+  /** #2000(审计 R2 #1):用户批准的那张审批卡上主题的 referenceDigest;main 只装与它对得上的那一份。 */
+  shown?: string
 }
 export type SourcesSearchReply =
   | { type: "codepuppy.sources.search.reply"; id: number; result: SourceSearchResultV1 }
@@ -431,7 +433,8 @@ export function parseCodePuppySidecarInbound(value: unknown): CodePuppySidecarIn
       !isText(value.sessionID) ||
       !isText(value.agent) ||
       (value.scope !== "all-projects" && value.scope !== "this-project") ||
-      !isRecord(value.ref)
+      !isRecord(value.ref) ||
+      (value.shown !== undefined && !isText(value.shown, 128))
     )
       return
     const ref = value.ref
@@ -449,6 +452,7 @@ export function parseCodePuppySidecarInbound(value: unknown): CodePuppySidecarIn
         agent: value.agent,
         ref: { kind: "id", id: ref.id },
         scope: value.scope,
+        ...(typeof value.shown === "string" ? { shown: value.shown } : {}),
       })
     if (
       ref.kind === "created" &&

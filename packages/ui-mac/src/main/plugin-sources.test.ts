@@ -171,9 +171,35 @@ test("#2000 the install subject carries the kind, what it contains and what it n
   const unreadable = (await sourcesModule()).createPluginSources({ catalog: async () => rows, catalogPackage: async () => { throw Error("controlled package read failure") }, fetch: fixtureFetch })
   expect(await unreadable.installSubjectFor("package:supabase")).toMatchObject({ ok: true, subject: { name: "supabase", source: "catalog", kind: "plugin" } })
   expect(((await unreadable.installSubjectFor("package:supabase")) as { subject: object }).subject).not.toHaveProperty("contents")
-  // 展示事实不进摘要:同一 ID 两次核实得到同一个 referenceDigest,与读不读得到内容无关。
+  // 同一份包两次核实得到同一个 referenceDigest。
   const digest = async (from: typeof sources) => { const result = await from.installSubjectFor("package:supabase"); return result.ok ? result.referenceDigest : undefined }
-  expect(await digest(sources)).toBe(await digest(unreadable))
+  expect(await digest(sources)).toBe(await digest(sources))
+})
+
+// #2000(审计 R2 #1):卡上「内容 / 需要」读的那份包就是要装的那份。等审批期间同一 ID 的目录包换了版本(多了一个技能、多要一把密钥),
+// 卡上那份的摘要就对不上 ⇒ main 不装(changed);对得上 ⇒ 目录安装带上那份包的内容摘要,事务只认它。
+test("#2000 R2 an install approved on one catalog package never installs a different one that replaced it while the card waited", async () => {
+  const { catalogPackageDigest } = await import("./catalog-package-digest")
+  const base = catalogFixture().usable.find(({ manifest }) => manifest.id === "package:supabase")!.manifest
+  const v1 = { ...base, version: "1.0.0" }
+  const v2 = { ...base, version: "2.0.0", entries: [...base.entries, { ...base.entries.find((entry) => entry.kind === "skill")!, id: "skill-extra", sourceName: "extra" }], secrets: [{ id: "token", componentId: "$package", label: "Token" }] } as typeof base
+  let served = v1
+  const row = () => ({ id: base.id, source: "catalog" as const, name: base.name, displayName: base.presentation?.displayName ?? base.name, description: "", kind: "plugin" as const, upstream: { version: served.version } })
+  const sources = (await sourcesModule()).createPluginSources({ catalog: async () => [row()], catalogPackage: async (_id, version) => (version === served.version ? served : undefined), fetch: fixtureFetch })
+  const shown = await sources.installSubjectFor(base.id)
+  if (!shown.ok) throw Error("subject expected")
+  expect(shown.subject.contents).toEqual({ connectors: 1, skills: 2 })
+  // 卡片还在等:目录换成 v2。
+  served = v2
+  const now = await sources.installSubjectFor(base.id)
+  if (!now.ok) throw Error("subject expected")
+  expect(now.subject).toMatchObject({ contents: { connectors: 1, skills: 3 }, needs: ["sign-in", "key"] })
+  expect(now.referenceDigest).not.toBe(shown.referenceDigest)
+  expect(await sources.resolveInstallSource(base.id, shown.referenceDigest)).toEqual({ kind: "changed" })
+  // 批准的就是现在这份 ⇒ 装它,而且只装它。
+  expect(await sources.resolveInstallSource(base.id, now.referenceDigest)).toEqual({ kind: "catalog", catalogId: base.id, packageDigest: catalogPackageDigest(v2) })
+  // 定制中心自己的安装(没有审批卡)照旧。
+  expect(await sources.resolveInstallSource(base.id)).toEqual({ kind: "catalog", catalogId: base.id })
 })
 
 test("corrupt tar header is rejected before exposing a capture", async () => {

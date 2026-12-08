@@ -1107,8 +1107,9 @@ const sidecarHostDeps: Parameters<typeof createCodePuppySidecarHost>[0] = {
     install: async (request) => {
       const source = request.ref.kind === "created"
         ? { kind: "created" as const, draft: request.ref.draft }
-        : await pluginSources.resolveInstallSource(request.ref.id)
+        : await pluginSources.resolveInstallSource(request.ref.id, request.shown)
       if (!source) return { ok: false, code: "unknown-id", detail: "The ID was not issued by the application" }
+      if (source.kind === "changed") return { ok: false, code: "source-changed", detail: "What this installs changed after it was shown; ask again" }
       await ledgerReady
       const result = await trackedInstall({ requestId: request.requestId, source, effect: request.scope === "all-projects" ? { kind: "all-projects" } : { kind: "project", directory: request.directory }, via: "chat" })
       return isInstallOutcomeV1(result) ? result : { ok: false, code: "transaction-failed", detail: "Installation recovery is incomplete" }
@@ -1200,7 +1201,7 @@ ipcMain.handle("extensions-install", productHandler(async (_event: IpcMainInvoke
   const source = ref.kind === "catalog" ? await pluginSources.resolveInstallSource(ref.id)
     : ref.kind === "candidate" ? await pluginSources.resolveInstallSource(ref.id)
     : await pluginSources.resolveInstallSource(`marketplace:${ref.marketplace}#${ref.plugin}`)
-  if (!source) return { status: "failed", code: "unknown_entry" }
+  if (!source || source.kind === "changed") return { status: "failed", code: "unknown_entry" }
   const request: InstallRequestV1 = { requestId: "hub_" + randomUUID(), source, effect: target.kind === "project" ? { kind: "project", directory: target.directory } : { kind: "all-projects" }, via: "hub" }
   // 安装结束(含拿到 nextAction)即结束 installing;缺凭据不让卡片继续转圈。
   return packageOperations.run(installTargetOf(request), "installing", async (bind, operationId) => {

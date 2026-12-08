@@ -52,7 +52,7 @@ export async function resolveHubInstallAsk(
   call: { tool: string; input: unknown },
   verified: boolean,
   resolve: HubBridge["resolveInstallSubject"],
-): Promise<{ subject?: HubInstallSubject } | undefined> {
+): Promise<{ subject?: HubInstallSubject; referenceDigest?: string } | undefined> {
   if (call.tool !== HUB_INSTALL_ACTION && call.tool !== HUB_CREATE_ACTION) return
   if (!verified) return {}
   const input = call.input as { id?: unknown; name?: unknown } | undefined
@@ -61,7 +61,28 @@ export async function resolveHubInstallAsk(
     throw Error("not installed: invalid-draft; the plugin needs a name")
   }
   const resolved = typeof input?.id === "string" ? await resolve(input.id).catch(() => undefined) : undefined
-  return resolved ? { subject: resolved.subject } : {}
+  return resolved ? { subject: resolved.subject, referenceDigest: resolved.referenceDigest } : {}
+}
+
+/** 用户批准的那张卡:装的就是它写的那份(`shown` 交给 main 核对)。 */
+export type HubInstallApproval = { readonly subject: HubInstallSubject; readonly shown: string }
+
+/**
+ * #2000(审计 R2 #1):批准之后再核一次要装的东西。等审批期间同一 ID 的包变了(多了技能或密钥)⇒ 卡片换成现在的内容再问一次,
+ * 直到批准的就是要装的;核不到(main 一时答不上)⇒ 按批准的那份交给 main,main 装之前还会再比一次。
+ */
+export async function confirmShownInstall(
+  install: { readonly subject: HubInstallSubject; readonly referenceDigest?: string },
+  ask: (install: { readonly subject: HubInstallSubject }) => Promise<void>,
+  current: () => Promise<{ subject?: HubInstallSubject; referenceDigest?: string } | undefined>,
+): Promise<HubInstallApproval | undefined> {
+  for (let shown = install; ; ) {
+    await ask(shown)
+    const now = await current().catch(() => undefined)
+    if (!now?.subject || !now.referenceDigest || now.referenceDigest === shown.referenceDigest)
+      return shown.referenceDigest ? { subject: shown.subject, shown: shown.referenceDigest } : undefined
+    shown = { subject: now.subject, referenceDigest: now.referenceDigest }
+  }
 }
 export const HUB_INSTALL_OUTCOME = {
   available: "installed; available",
@@ -83,7 +104,7 @@ const idInput = (description: string) => ({
   additionalProperties: false,
 })
 
-export function createHubTools(bridge: HubBridge, context: HubToolContext, askInstall: (call: { sessionID: string; messageID: string; id: string }) => Promise<void>): ToolInfo[] {
+export function createHubTools(bridge: HubBridge, context: HubToolContext, askInstall: (call: { sessionID: string; messageID: string; id: string }) => Promise<HubInstallApproval | void>): ToolInfo[] {
   const directory = context.location.directory
   const viewOf = (ctx: ToolContext) => bridge.view({ directory, sessionID: ctx.sessionID, agent: ctx.agent })
   const submit = async (ref: HubInstallRequest["ref"], scope: HubInstallRequest["scope"], ctx: ToolContext, action: string) => {
@@ -92,10 +113,11 @@ export function createHubTools(bridge: HubBridge, context: HubToolContext, askIn
     // BR-10:先把要装的名称与真实来源记在本次调用上(时间线卡在等待审批与拒绝之后都读它),再问一次;拒绝原样抛出、不交给 main。
     // #1994:主题由 main 核实,不依赖本进程的搜索缓存;核实不了就不写(时间线卡显示「来源待核实」)。
     const subject = ref.kind === "created" ? (ref.draft.name.trim() ? { name: ref.draft.name, source: "created" as const } : undefined) : (await bridge.resolveInstallSubject(ref.id).catch(() => undefined))?.subject
-    const named = subject ? { install: subject } : {}
     // 进度更新原样成为工具状态的 metadata(core session/runner/publish-llm-event.ts progress),所以是扁平的键,时间线直接读。
-    await ctx.progress({ ...named, stage: "awaiting-approval" })
-    await askInstall({ sessionID: ctx.sessionID, messageID: ctx.messageID, id: ctx.id })
+    await ctx.progress({ ...(subject ? { install: subject } : {}), stage: "awaiting-approval" })
+    // #2000 R2 #1:批准的那张卡(等审批期间换过内容就是换过之后的那张)才是要装的;时间线跟着写它,main 只装与它对得上的那份。
+    const approved = (await askInstall({ sessionID: ctx.sessionID, messageID: ctx.messageID, id: ctx.id })) ?? undefined
+    const named = approved ? { install: approved.subject } : subject ? { install: subject } : {}
     const requestId = randomUUID().replaceAll("-", "")
     const metadata = { ...named, requestId, stage: "submitted" }
     await ctx.progress(metadata)
@@ -106,6 +128,7 @@ export function createHubTools(bridge: HubBridge, context: HubToolContext, askIn
       agent: ctx.agent,
       ref,
       scope,
+      ...(approved ? { shown: approved.shown } : {}),
     })
     if (!accepted.ok)
       return result(

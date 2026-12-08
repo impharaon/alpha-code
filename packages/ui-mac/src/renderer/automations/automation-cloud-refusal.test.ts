@@ -1472,6 +1472,18 @@ describe("#shell-automations 自动化左栏", () => {
     expect(rowWhen("云端任务 A")).toBe("已暂停")
   })
 
+  // 复审 2-4 续:没改回去的那条记在本机状态里 —— 应用重启后平台回读仍失败,它照样不写「已暂停」(过去只记在窗口内存里,
+  // 一重启就丢,本机的「全部暂停」又把在平台上开着的那条写成已暂停)。
+  test("重启后平台回读仍失败:本机状态里记着没改回去的那条照它在平台上的样子显示,不写「已暂停」", async () => {
+    runtime.queuePausedAll(true)
+    runtime.queueUncompensated({ sched_a: true })
+    runtime.queueCloudSchedules(null)
+    await mountAutomations([{ ...cloudTask("auto-a", "sched_a"), name: "云端任务 A" }, { ...cloudTask("auto-b", "sched_b"), name: "云端任务 B" }])
+    expect(runtime.cloudSyncCalls(), "云端回读一次都没被调用 —— 后面的断言会空绿").toBeGreaterThan(0)
+    expect(rowWhen("云端任务 A"), "A 在平台上开着,不能写已暂停").not.toBe("已暂停")
+    expect(rowWhen("云端任务 B")).toBe("已暂停")
+  })
+
   test("主区先打开第一条任务并在左栏高亮;点另一条 ⇒ 主区换成它、高亮跟着走", async () => {
     await mountAutomations([localTask("auto-1"), localTask("auto-2")])
     const current = () => [...document.querySelectorAll("aside[aria-label='自动化'] .cs-hit[aria-current='page']")].map((hit) => text(hit.querySelector(".stack .lbl")))

@@ -3,7 +3,7 @@
 // 底部是「登录时启动 Code Puppy」开关。样张没有「全部暂停」:它是标题旁的一个按钮(暂停 / 恢复全部任务)。
 // 列表读 main 的自动化清单并跟随 automation-event 刷新;点一条任务由主区打开它(行高亮),点「+」由主区新建。
 import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js"
-import { automationList, notePauseAllResult, refreshAutomations, taskPaused, watchAutomations, type ListedTask } from "../../automations/automation-list"
+import { automationList, refreshAutomations, taskPaused, watchAutomations, type ListedTask } from "../../automations/automation-list"
 import {
   automationFilter,
   automationMatchesFilter,
@@ -130,8 +130,6 @@ export function AutomationsSidebar(props: { onSearch: () => void; searchShortcut
     setPausePending(true)
     try {
       const result = await window.api.automations.pauseAll(pause)
-      // 没改回去的那几条在平台上停在这次要的状态:回读成功之前照它显示,不按本机的暂停态写「已暂停」。
-      notePauseAllResult(pause, result)
       // U01:云端任务没停住 / 没开起来 ⇒ 状态没变(开关随清单停在原位),并说明原因。
       if (!result.ok) toast.error(failedTitle, result.code ? scheduleRefusalCopy(result.code, result.netLayer) : undefined)
     } catch {

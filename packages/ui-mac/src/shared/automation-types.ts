@@ -126,6 +126,11 @@ export interface AutomationGlobalState {
   pausedAll: boolean
   /** 全局 dailyRunCap 记账:日期(YYYY-MM-DD,本地)+ 当日已运行次数。 */
   runCount: { date: string; count: number }
+  /**
+   * 全部暂停 / 恢复做了一半、又没能改回原状态的云端定时任务:平台日程 id → 它此刻在平台上是否开着。
+   * 记在本机(重启后仍在),平台清单回读成功或下一次全部暂停 / 恢复完全做成后清掉;在那之前界面按这里的开 / 停显示。
+   */
+  uncompensated?: Record<string, boolean>
 }
 
 const automationAgents = Object.keys(AUTOMATION_PROFILES) as AutomationAgentID[]

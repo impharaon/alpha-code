@@ -537,3 +537,45 @@ test("[复审 2-1] 一行的改动只动那一行:权限改成自动连带换成
   expect(((await invoke("automations-edit", "auto-gone", { name: "x" })) as { ok: boolean }).ok).toBe(false)
   expect(onDisk("auto-gone")).toBe(false)
 })
+
+// ── 复审 2-4 续:没改回去的那几条记在本机状态里(重启后仍在),回读成功或全部暂停 / 恢复完全做成后清掉 ─────────
+// 过去只记在窗口内存里:重启后平台回读仍失败,本机的「全部暂停」又把在平台上开着的那条写成已暂停。
+
+test("[复审 2-4] 全部恢复做了一半:没改回去的那条写进本机状态(重启后清单仍带着);回读失败不清,回读成功才清", async () => {
+  clearTasks()
+  auto.writeAutomationState({ ...auto.readAutomationState(), pausedAll: true })
+  seed("auto-u-a", "sched_u_a")
+  seed("auto-u-b", "sched_u_b")
+  sent.length = 0
+  responses.push({ status: 200, body: platformList(["sched_u_a", false], ["sched_u_b", false]) })
+  responses.push({ status: 200, body: scheduleOf("sched_u_a") })
+  responses.push({ status: 503, body: JSON.stringify({ error: "schedules unavailable" }) })
+  responses.push({ status: 503, body: JSON.stringify({ error: "schedules unavailable" }) })
+  const result = (await invoke("automations-pause-all", false)) as { ok: boolean; uncompensated?: string[] }
+  const first = sent[0]!.path.split("/").pop()!
+  expect(result).toMatchObject({ ok: false, uncompensated: [first] })
+  // 落在磁盘上的状态文件里:重启后读到的还是它。
+  expect(JSON.parse(fs.readFileSync(STATE_FILE, "utf8")).uncompensated).toEqual({ [first]: true })
+  expect(((await invoke("automations-list")) as { state: { uncompensated?: Record<string, boolean> } }).state.uncompensated).toEqual({ [first]: true })
+
+  responses.push({ status: 503, body: JSON.stringify({ error: "schedules unavailable" }) })
+  expect(((await invoke("automations-cloud-sync")) as { schedules: unknown }).schedules).toBeNull()
+  expect(auto.readAutomationState().uncompensated, "回读失败就清掉了").toEqual({ [first]: true })
+
+  responses.push({ status: 200, body: platformList(["sched_u_a", true], ["sched_u_b", false]) })
+  expect(((await invoke("automations-cloud-sync")) as { schedules: unknown }).schedules).not.toBeNull()
+  expect(auto.readAutomationState().uncompensated ?? {}).toEqual({})
+  auto.writeAutomationState({ ...auto.readAutomationState(), pausedAll: false })
+})
+
+test("[复审 2-4] 全部暂停 / 恢复完全做成 ⇒ 之前记着的没改回去的那几条清掉", async () => {
+  clearTasks()
+  auto.writeAutomationState({ ...auto.readAutomationState(), pausedAll: false, uncompensated: { sched_old: false } })
+  seed("auto-u-c", "sched_u_c")
+  responses.push({ status: 200, body: platformList(["sched_u_c", true]) })
+  responses.push({ status: 200, body: scheduleOf("sched_u_c", false) })
+  expect(await invoke("automations-pause-all", true)).toEqual({ ok: true })
+  expect(auto.readAutomationState().uncompensated ?? {}).toEqual({})
+  expect(pausedOnDisk()).toBe(true)
+  auto.writeAutomationState({ ...auto.readAutomationState(), pausedAll: false })
+})

@@ -4,7 +4,7 @@
 import { app, ipcMain, type IpcMainInvokeEvent } from "electron"
 import { getLogger } from "./logging"
 import { ensureUserWorkspaceDir } from "./codepuppy-user-workspace"
-import { applyAutomationEdit, type AutomationEdit, type AutomationTask } from "../shared/automation-types"
+import { applyAutomationEdit, type AutomationEdit, type AutomationGlobalState, type AutomationTask } from "../shared/automation-types"
 import {
   deleteAutomation,
   getAutomation,
@@ -34,6 +34,11 @@ const cloudShouldRun = (task: AutomationTask) => task.enabled && !readAutomation
  * 这里每一步等完云端、写盘之前再重读一次磁盘上的那条(storedFields),不拿等之前读的旧副本写回。
  */
 let mutations: Promise<unknown> = Promise.resolve()
+function withoutUncompensated(state: AutomationGlobalState): AutomationGlobalState {
+  const { uncompensated: _settled, ...rest } = state
+  return rest
+}
+
 function oneAtATime<T>(step: () => Promise<T>): Promise<T> {
   const run = mutations.then(step, step)
   mutations = run.catch(() => {})
@@ -156,16 +161,33 @@ export function registerAutomationIpcHandlers() {
         listAutomations().flatMap((t) => (t.enabled && t.cloudScheduleId ? [t.cloudScheduleId] : [])),
         !pause,
       )
-      if (!cloud.ok) return { ok: false as const, reason: cloud.reason, code: cloud.code, netLayer: cloud.netLayer, uncompensated: cloud.uncompensated }
-      writeAutomationState({ ...readAutomationState(), pausedAll: pause })
+      // 没改回去的那几条记进本机状态(重启后仍在):平台回读成功之前,界面按它们在平台上的真实开 / 停显示。
+      if (!cloud.ok) {
+        if (cloud.uncompensated.length > 0) {
+          const state = readAutomationState()
+          const marks = Object.fromEntries(cloud.uncompensated.map((id) => [id, !pause] as const))
+          writeAutomationState({ ...state, uncompensated: { ...state.uncompensated, ...marks } })
+        }
+        return { ok: false as const, reason: cloud.reason, code: cloud.code, netLayer: cloud.netLayer, uncompensated: cloud.uncompensated }
+      }
+      writeAutomationState(withoutUncompensated({ ...readAutomationState(), pausedAll: pause }))
       rearmAutomations()
       return { ok: true as const }
     }),
   )
 
   // A3(REQ-025):云侧状态回读(熔断/停用原因)+ 错过 run 拉回;离线返回 null/error,UI 保持本地态。
+  // 回读与全部暂停 / 恢复排在同一条队列里:回读成功 ⇒ 平台上的真实开 / 停已照实可见,清掉没改回去的记账;
+  // 排队保证较早发起的一次回读不会清掉之后那次全部暂停 / 恢复才记下的条目。
   ipcMain.handle("automations-cloud-sync", async () => {
-    const schedules = await listCloudSchedules()
+    const schedules = await oneAtATime(async () => {
+      const listed = await listCloudSchedules()
+      if (listed) {
+        const state = readAutomationState()
+        if (state.uncompensated) writeAutomationState(withoutUncompensated(state))
+      }
+      return listed
+    })
     const pulled = await pullCloudScheduleRuns()
     return { schedules, pulled }
   })

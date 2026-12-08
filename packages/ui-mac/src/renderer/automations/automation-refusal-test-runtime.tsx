@@ -22,7 +22,7 @@ import { scheduleRefusalCopy } from "./schedule-refusal-copy"
 import { automationActionCopy } from "./schedule-refusal-copy"
 import { setLocale, t } from "../i18n"
 import { fmtWhen } from "./automation-when"
-import { notePauseAllResult, refreshAutomations } from "./automation-list"
+import { refreshAutomations } from "./automation-list"
 import { resetAuthRecoveryForTests } from "../auth-recovery"
 import type { AuthState } from "../../preload/types"
 import { applyAutomationEdit, type AutomationEdit, type AutomationTask } from "../../shared/automation-types"
@@ -57,6 +57,7 @@ const [pauseAllResult, setPauseAllResult] = createSignal<MutationResult>({ ok: t
 const [pauseAllCalls, setPauseAllCalls] = createSignal<boolean[]>([])
 const [loginItemCalls, setLoginItemCalls] = createSignal<boolean[]>([])
 const [pausedAll, setPausedAll] = createSignal(false)
+const [uncompensated, setUncompensated] = createSignal<Record<string, boolean> | undefined>(undefined)
 /** [#1592] 云端选项按账户登录状态判;默认已登录平台账户(云端档的既有用例都以此为前提)。 */
 const SIGNED_IN: AuthState = { status: "logged-in", mode: "platform", platformStatus: "ready" }
 let authState: AuthState = SIGNED_IN
@@ -148,6 +149,11 @@ export function queuePausedAll(value: boolean): void {
   setPausedAll(value)
 }
 
+/** 本机状态里记着的「没改回去」的云端定时任务(`automations.list` 的 state.uncompensated;重启后仍在)。 */
+export function queueUncompensated(marks: Record<string, boolean> | undefined): void {
+  setUncompensated(marks)
+}
+
 /** [#778] 云端回读(`automations.cloudSync` 的 schedules);null = 离线。 */
 export function queueCloudSchedules(schedules: CloudScheduleState[] | null): void {
   setCloudSchedules(() => schedules)
@@ -174,10 +180,12 @@ export function installPreloadStub(): void {
     },
     automations: {
       connection: async () => ({ serverKey: "http://127.0.0.1:65534", url: "http://127.0.0.1:65534" }),
-      list: async () => ({ tasks: listedTasks(), state: { pausedAll: pausedAll() }, loginItem: false }),
+      list: async () => ({ tasks: listedTasks(), state: { pausedAll: pausedAll(), ...(uncompensated() ? { uncompensated: uncompensated() } : {}) }, loginItem: false }),
       onEvent: unsubscribe,
       cloudSync: async () => {
         setCloudSyncCalls((n) => n + 1)
+        // 跟 main 一样:回读成功 ⇒ 本机记着的「没改回去」清掉。
+        if (cloudSchedules()) setUncompensated(undefined)
         return { schedules: cloudSchedules(), pulled: { pulled: 0 } }
       },
       loginItem: async (enabled: boolean) => {
@@ -186,9 +194,16 @@ export function installPreloadStub(): void {
       },
       pauseAll: async (paused: boolean) => {
         setPauseAllCalls((seen) => [...seen, paused])
-        // 跟 main 一样:做成了才记下暂停态。
-        if (pauseAllResult().ok) setPausedAll(paused)
-        return pauseAllResult()
+        // 跟 main 一样:做成了才记下暂停态(并清掉没改回去的记账);没做成 ⇒ 没改回去的那几条记进本机状态。
+        const result = pauseAllResult()
+        if (result.ok) {
+          setPausedAll(paused)
+          setUncompensated(undefined)
+        } else if ("uncompensated" in result && result.uncompensated?.length) {
+          const ids = result.uncompensated
+          setUncompensated((marks) => ({ ...marks, ...Object.fromEntries(ids.map((id) => [id, !paused])) }))
+        }
+        return result
       },
       save: async (task: AutomationTask) => {
         setSaveCalls((seen) => [...seen, task])
@@ -270,7 +285,7 @@ export function resetHarness(): void {
   setPauseAllCalls([])
   setLoginItemCalls([])
   setPausedAll(false)
-  notePauseAllResult(false, { ok: true })
+  setUncompensated(undefined)
   authState = SIGNED_IN
   resetAuthRecoveryForTests()
   setAuthStartCalls(0)

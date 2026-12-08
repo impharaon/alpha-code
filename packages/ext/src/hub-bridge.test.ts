@@ -181,6 +181,11 @@ test("A3 bridge pairs source search and direct install replies; malformed candid
   const forged = bridge.search({ directory: "/work/a", query: "blender" })
   wire.deliver(buildSourcesSearchReply(5, { result: { ...result, query: "blender", candidates: [{ ...local, runs: "anywhere" } as never] } }))
   expect(await forged).toMatchObject({ ok: false, reason: "error" })
+  // #2000: the catalog's single-skill and single-agent packages are candidates like any other (ext-ipc emits their kind).
+  const catalogKinds = (["skill", "agent"] as const).map((kind) => ({ id: `${kind}:supabase`, source: "catalog" as const, name: "supabase", displayName: "Supabase", description: "", kind, upstream: { version: "1.0.0" } }))
+  const kinds = bridge.search({ directory: "/work/a", query: "supabase" })
+  wire.deliver(buildSourcesSearchReply(6, { result: { ...result, query: "supabase", candidates: catalogKinds } }))
+  expect(await kinds).toEqual({ ok: true, result: { ...result, query: "supabase", candidates: catalogKinds } })
 })
 
 

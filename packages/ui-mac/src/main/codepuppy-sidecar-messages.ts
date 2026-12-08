@@ -880,7 +880,7 @@ export function parseSourcesSearchReply(input: unknown): SourcesSearchReply | un
         typeof item.name !== "string" ||
         typeof item.displayName !== "string" ||
         typeof item.description !== "string" ||
-        (item.kind !== "plugin" && item.kind !== "mcp") ||
+        !["plugin", "mcp", "skill", "agent"].includes(String(item.kind)) ||
         !isRecord(item.upstream) ||
         !keys(item, [
           "id",

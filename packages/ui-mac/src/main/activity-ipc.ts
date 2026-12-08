@@ -5,7 +5,7 @@
 import { BrowserWindow, ipcMain } from "electron"
 import type { McpTaskView } from "@opencode/util/codepuppy-mcp-runtime"
 import type { ActivityCancelResult, ActivityDelta, ActivityItem, ActivitySnapshot, Status } from "../shared/domain-services"
-import type { CloudRunState } from "./cloud-run-tracker"
+import type { CloudRunNote, CloudRunState } from "./cloud-run-tracker"
 
 const TERMINAL: ReadonlySet<Status> = new Set(["success", "error", "cancelled"])
 
@@ -96,8 +96,38 @@ export type ActivityHub = ReturnType<typeof createActivityHub>
 
 // ── 来源投影(纯函数,各宿主调用) ───────────────────────────────────────────
 
+/** 云任务的名字:按平台回报的任务种类写人话;还不知道种类时就叫「云端任务」(run id 不给人看)。 */
+const CLOUD_KIND_TITLE: Record<string, string> = {
+  research: "调研",
+  "code-review": "代码审查",
+  docs: "写文档",
+  "office-report": "生成报告",
+  "data-analysis": "数据分析",
+  bugfix: "修复问题",
+  migration: "代码迁移",
+  "video-understanding": "视频理解",
+}
+
+/** 任务失败的原因码 → 一句人话(同定制中心云端表单的说法);认不出的码一律「任务没有完成」。原码只进日志。 */
+const CLOUD_JOB_ERROR: Record<string, string> = {
+  "not-authenticated": "需要重新登录",
+  unauthorized: "需要重新登录",
+  account_allowance_exhausted: "会员额度已用完",
+  account_wallet_insufficient: "钱包余额不够",
+  account_suspended: "账户已被停用",
+  pipeline_kind_retired: "这项云端功能已停用",
+  dispatch_dead: "任务没能开始",
+}
+
+function cloudRunError(state: CloudRunState, status: Status): string | undefined {
+  // 交付失败:任务在云端做完了,结果没能取回本机;还在自动重试时照实说在重试。
+  if (state.delivery.failure) return state.delivery.status === "failed" ? "结果没能取回本机" : "取回结果没成功，正在重试"
+  if (status !== "error") return undefined
+  return (state.job.code && CLOUD_JOB_ERROR[state.job.code]) || "任务没有完成"
+}
+
 /** 云任务七态 + 交付态 → 显示状态。交付失败压过任务成功;任务进行中时显示进行中。 */
-export function cloudRunActivity(state: CloudRunState): Omit<ActivityItem, "startedAt" | "updatedAt" | "cancellable"> {
+export function cloudRunActivity(state: CloudRunState, note: CloudRunNote = {}): Omit<ActivityItem, "startedAt" | "updatedAt" | "cancellable"> {
   const job = state.job.status
   const delivery = state.delivery.status
   const status: Status =
@@ -110,11 +140,11 @@ export function cloudRunActivity(state: CloudRunState): Omit<ActivityItem, "star
           : job === "blocked"
             ? "warning"
             : job === "queued" || job === "unknown" || job === "cancelling" ? "pending" : "running"
-  const error = state.delivery.failure ? state.delivery.failure.code : status === "error" ? state.job.code : undefined
+  const error = cloudRunError(state, status)
   return {
     id: `cloud-run:${state.directory}:${state.runId}`,
     kind: "cloud-run",
-    title: state.runId,
+    title: (note.kind && CLOUD_KIND_TITLE[note.kind]) || "云端任务",
     status,
     origin: { directory: state.directory, ...(state.sessionID ? { sessionID: state.sessionID } : {}) },
     ...(error ? { error } : {}),
@@ -145,6 +175,7 @@ export function mcpTaskActivity(directory: string, task: McpTaskView): Omit<Acti
     id: mcpTaskActivityId(task),
     kind: "mcp-task",
     title: task.presentation.title || task.presentation.serverName,
+    source: task.presentation.serverName,
     status: task.cancelRequested && task.status === "working" ? "pending" : MCP_STATUS[task.status],
     ...(progress ? { progress: { done: progress.completed, total: progress.total, unit: "steps" as const } } : {}),
     origin: { directory, sessionID: task.owner.sessionID },

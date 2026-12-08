@@ -176,7 +176,7 @@ export const FRONTEND_SURFACE_MANIFEST = [
     target: "codepuppy",
     mount: { kind: "shell-mode", mode: "automations", slot: "main" },
     availability: "default",
-    source: "packages/ui-mac/src/renderer/automations/automation-panel.tsx",
+    source: "packages/ui-mac/src/renderer/features/automations/automations-page.tsx",
     entrypoints: ["侧栏自动化"],
     transitions: [
       { label: "关闭", target: "current-route" },

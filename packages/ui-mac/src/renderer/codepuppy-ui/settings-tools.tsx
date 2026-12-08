@@ -37,7 +37,7 @@ import type {
 } from "../../shared/tool-policy-wire"
 import { Button } from "./Button"
 import { Button as DSButton, DataTable, SegmentedControl } from "../design-system"
-import { actionVerbKey } from "./PermissionDialog"
+import { actionVerbKey } from "./permission-verbs"
 import { rovingKey, rovingTabIndex } from "./roving-focus"
 import { t } from "../i18n"
 

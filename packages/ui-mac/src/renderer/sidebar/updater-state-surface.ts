@@ -23,8 +23,8 @@ export type UpdaterSurfaceSpec = {
   textKey: I18nKey
   /** true = 后台到达也显示;false = 只在用户主动检查(solicited)后显示。 */
   unsolicited: boolean
-  /** 主动作:目前只有 ready → install。 */
-  action?: "install"
+  /** 主动作:ready → install(重启安装);error → retry(就地再检查一次)。 */
+  action?: "install" | "retry"
   /** 终态反馈,可手动关掉(up-to-date / error)。 */
   dismissible?: boolean
 }
@@ -38,7 +38,8 @@ export const UPDATER_STATUS_SURFACE: Record<UpdaterState["status"], UpdaterSurfa
   ready: { textKey: "codepuppy.updater.ready", unsolicited: true, action: "install" },
   "up-to-date": { textKey: "codepuppy.updater.upToDate", unsolicited: false, dismissible: true },
   installing: { textKey: "codepuppy.updater.installing", unsolicited: true },
-  error: { textKey: "codepuppy.updater.error", unsolicited: false, dismissible: true },
+  // UX-10:失败写一句人话,不把下载器的原话(英文 / 网络错误码)摆到用户面前;原话由 main 的更新日志记下。
+  error: { textKey: "codepuppy.updater.error", unsolicited: false, action: "retry", dismissible: true },
 }
 
 /** 文案插值参数(版本号 / 错误消息)。窄化只能按 status 写 switch,穷尽权威仍是上面那张表。 */

@@ -8,9 +8,6 @@
 # 迁移出这些路径(Layer 2～5)时对应行一并删除;换个路径或换个 role 写法保留违规同样会被判红。
 #
 # 基线:2026-12-04 Slice 1(#1909)按实测生成,`bun scripts/assert-frontend-design-system.ts --report` 可复现。
-packages/ui-mac/src/renderer/automations/automation-panel.css	color-literal	8
-packages/ui-mac/src/renderer/automations/automation-panel.tsx	html-title	3
-packages/ui-mac/src/renderer/automations/automation-panel.tsx	intrinsic-control	33
 packages/ui-mac/src/renderer/automations/automation-refusal-test-runtime.tsx	test-runtime-file	1
 packages/ui-mac/src/renderer/codepuppy-ui/Banner.tsx	intrinsic-control	1
 packages/ui-mac/src/renderer/codepuppy-ui/Button.tsx	intrinsic-control	1
@@ -74,7 +71,7 @@ packages/ui-mac/src/renderer/codepuppy-ui/session-rail/terminal/terminal-rail.cs
 packages/ui-mac/src/renderer/codepuppy-ui/session-rail/terminal/terminal-rail.css	token-redeclare	5
 packages/ui-mac/src/renderer/codepuppy-ui/session-timeline/cards/cloud-image-card.tsx	intrinsic-control	10
 packages/ui-mac/src/renderer/codepuppy-ui/session-timeline/cards/hub-install-card.tsx	intrinsic-control	4
-packages/ui-mac/src/renderer/codepuppy-ui/session-timeline/cards/tool-cards.tsx	intrinsic-control	38
+packages/ui-mac/src/renderer/codepuppy-ui/session-timeline/cards/tool-cards.tsx	intrinsic-control	35
 packages/ui-mac/src/renderer/codepuppy-ui/session-timeline/process-fold.tsx	html-title	1
 packages/ui-mac/src/renderer/codepuppy-ui/session-timeline/process-fold.tsx	intrinsic-control	8
 packages/ui-mac/src/renderer/codepuppy-ui/session-timeline/session-timeline-test-runtime.tsx	test-runtime-file	1

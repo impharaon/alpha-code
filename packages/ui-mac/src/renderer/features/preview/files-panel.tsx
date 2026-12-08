@@ -107,7 +107,9 @@ function WorkspaceFiles(props: FilesPanelProps) {
         known = next
         return { path: sub, ok: true as const, nodes: listed }
       } catch (error) {
-        return { path: sub, ok: false as const, reason: error instanceof Error ? error.message : String(error) }
+        // 原始异常只进日志;用户看到的是一句话 + 「重试」(U10)。
+        console.warn("[files] list directory failed", sub, error)
+        return { path: sub, ok: false as const }
       }
     },
   )
@@ -135,8 +137,15 @@ function WorkspaceFiles(props: FilesPanelProps) {
         <Show
           when={nodes.latest?.ok && (nodes.latest as { ok: true; nodes: FileNode[] })}
           fallback={
-            <InlineNotice tone="error" title="列不出这个目录">
-              <span>{(nodes.latest as { reason?: string } | undefined)?.reason}</span>
+            <InlineNotice
+              tone="error"
+              actions={
+                <Button size="sm" loading={nodes.loading} onClick={() => void refetch()}>
+                  重试
+                </Button>
+              }
+            >
+              <span>没能读取这个目录。</span>
             </InlineNotice>
           }
         >
@@ -194,13 +203,16 @@ export function relativeOf(directory: string, node: FileNode): string {
 function ProducedFiles(props: FilesPanelProps) {
   const [scope, setScope] = createSignal<ArtifactScope>("session")
   const ownerOf = createRunOwnership(props.sessionID, props.parentOf ?? (async () => null))
-  const [usage] = createResource(async () => {
+  // 读不到产出记录时,原因只进日志;用户看到的是一句话 + 「重试」(同文件页签读不出目录)。
+  const [usage, { refetch: refetchUsage }] = createResource(async () => {
     try {
       const result = await window.api.runArtifacts.projectUsage(props.workspace.directory)
-      return result.ok ? { ok: true as const, usage: result.usage } : { ok: false as const, reason: result.reason }
+      if (result.ok) return { ok: true as const, usage: result.usage }
+      console.warn("[files] project artifact usage failed", result.reason)
     } catch (error) {
-      return { ok: false as const, reason: error instanceof Error ? error.message : String(error) }
+      console.warn("[files] project artifact usage failed", error)
     }
+    return { ok: false as const }
   })
   const projectUsage = createMemo(() => {
     const current = usage()
@@ -279,8 +291,15 @@ function ProducedFiles(props: FilesPanelProps) {
         )}
       </Show>
       <Show when={usage() && !usage()!.ok}>
-        <InlineNotice tone="error" title="读不到项目的产出记录">
-          <span>{(usage() as { reason?: string }).reason}</span>
+        <InlineNotice
+          tone="error"
+          actions={
+            <Button size="sm" loading={usage.loading} onClick={() => void refetchUsage()}>
+              重试
+            </Button>
+          }
+        >
+          <span>没能读取这个项目的产出记录。</span>
         </InlineNotice>
       </Show>
       <Show when={usage()?.ok === false || deliveries()} fallback={<Skeleton lines={4} />}>

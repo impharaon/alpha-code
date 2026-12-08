@@ -18,6 +18,8 @@ export type ActivityItem = {
   startedAt: number
   updatedAt: number
   error?: string
+  /** 这一项来自哪个连接器 / 本机组件(MCP 服务名、运行环境 id);活动行据它挑现成的品牌标记,认不出就用种类图标。 */
+  source?: string
 }
 export type ActivitySnapshot = { revision: number; items: ActivityItem[] }
 export type ActivityDelta = { revision: number; upserts: ActivityItem[]; removed: string[] }

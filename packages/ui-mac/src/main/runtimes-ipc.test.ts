@@ -142,7 +142,7 @@ test("install reuses the pinned-file authority, reports progress to the activity
   const running = runtimes.installOrUpdate("sensevoice")
   expect(calls).toEqual(["speech-model/any/sensevoice-2024-07-17-int8"])
   expect(byId(runtimes.status(), "sensevoice")).toEqual({ id: "sensevoice", state: "installing", version: "1.0", progress: { done: 2, total: 4 }, actions: [] })
-  expect(hub.snapshot().items[0]).toMatchObject({ kind: "runtime-download", status: "running", progress: { done: 2, total: 4, unit: "bytes" }, cancellable: true })
+  expect(hub.snapshot().items[0]).toMatchObject({ kind: "runtime-download", source: "sensevoice", status: "running", progress: { done: 2, total: 4, unit: "bytes" }, cancellable: true })
   expect(await runtimes.installOrUpdate("sensevoice")).toEqual({ ok: false, code: "busy" })
   finish(true)
   expect(await running).toEqual({ ok: true })

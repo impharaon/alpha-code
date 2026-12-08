@@ -1,4 +1,27 @@
 /* 自动化在外壳主区的模式槽里随文档流铺满(#1908):页面根是宿主的直接子节点,尺寸由外壳的网格给,
-   不贴窗口定位;页面自己的列表与表单在页内滚动。 */
+   不贴窗口定位;新建表单与任务详情在页内滚动。 */
 .ui-feature-host[data-feature="automations"] { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
-.ui-feature-host[data-feature="automations"] > .codepuppy-page { flex: 1; min-height: 0; display: flex; flex-direction: column; border-radius: 0; box-shadow: none; }
+.cp-auto-page { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.cp-auto-page > .page { flex: 1; min-height: 0; }
+
+/* 新建表单(#shell-automations「新建」帧) */
+.cp-auto-heard { margin: 8px 0 0; display: flex; align-items: center; gap: 4px; font-size: var(--a-text-sm); color: var(--a-text-secondary); }
+.cp-auto-templates { margin-top: 12px; }
+.cp-auto-templates-l { margin-right: 4px; font-size: var(--a-text-xs); color: var(--a-text-tertiary); }
+.cp-auto-time { display: inline-flex; align-items: center; gap: 6px; }
+.cp-auto-upcoming { margin-top: 16px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: var(--a-text-sm); }
+.cp-auto-confirm,
+.cp-auto-error { margin-top: 16px; }
+.cp-auto-actions { margin-top: 28px; display: flex; justify-content: flex-end; gap: 8px; }
+
+/* 任务详情(#shell-automations「任务详情」帧) */
+.cp-auto-page .ui-entity { margin-bottom: 20px; }
+.cp-auto-notice { margin-bottom: 16px; }
+.cp-auto-tabs > .ui-tabs { margin: 20px 0 16px; }
+.cp-auto-retry { margin-left: 6px; }
+.cp-auto-row-acts { display: inline-flex; gap: 2px; }
+.cp-auto-content { display: flex; flex-direction: column; gap: 16px; }
+.cp-auto-content-save { min-height: 1lh; font-size: var(--a-text-xs); }
+
+/* 左栏标题旁「全部暂停 / 全部恢复」在等结果时原地转圈。 */
+.cp-auto-spin svg { animation: ui-spin 0.9s linear infinite; }

@@ -133,6 +133,29 @@ describe("时间线富块", () => {
     expect((host.querySelector("[data-rich-state='ready'] > pre.md-code") as HTMLElement).hidden).toBe(true)
   })
 
+  // #timeline-rich-blocks:图表上方是关键数字(每个系列的最新值 + 比上一个点 ↗/↘ 多少),色块与名字兼作图例;标题栏有图表
+  // 图标与「下载数据」,下载的是图背后的那张表。v0.3.4:图上方只有图例,标题栏是流程图图标,没有下载。
+  test("图表:关键数字带涨跌,标题栏能下载图背后的数据", () => {
+    const exported: Array<{ content: string; name: string }> = []
+    const chart = '```chart\n{"type":"bar","title":"各地区毛利率","labels":["7 月","8 月","9 月"],"series":[{"name":"华东","values":[39.6,38.9,38.2]},{"name":"西南","values":[41.8,43.6,45]}],"unit":"%"}\n```'
+    mount(() => timeline.RichMarkdown({ text: chart, onExportCsv: (content: string, name: string) => void exported.push({ content, name }) }))
+    const kpis = [...host.querySelectorAll(".ui-chart-kpis .ui-kpi")].map((kpi) => ({
+      name: text(kpi.querySelector(".k")),
+      value: text(kpi.querySelector(".v")),
+      change: kpi.querySelector(".dt") ? { dir: kpi.querySelector(".dt")!.classList.contains("up") ? "up" : "down", text: text(kpi.querySelector(".dt")) } : null,
+    }))
+    expect(kpis).toEqual([
+      { name: "华东", value: "38.2%", change: { dir: "down", text: "0.7" } },
+      { name: "西南", value: "45%", change: { dir: "up", text: "1.4" } },
+    ])
+    expect(host.querySelector(".ui-legend"), "关键数字已经是图例,不该再画一份").toBeNull()
+    const frame = host.querySelector("figure.ui-diagram")!
+    click(frame.querySelector("button[aria-label='下载数据']"))
+    expect(exported).toHaveLength(1)
+    expect(exported[0]!.name).toBe("各地区毛利率.csv")
+    expect(exported[0]!.content.replace(/^\uFEFF/, "").trim().split(/\r?\n/)).toEqual(["项目,华东,西南", "7 月,39.6,41.8", "8 月,38.9,43.6", "9 月,38.2,45"])
+  })
+
   test("坏格式只影响那一块:原文保持可见并说明原因,前后的回答照常显示", async () => {
     mount(() => timeline.RichMarkdown({ text: ["前面一段。", "```chart\n{not json\n```", "```mermaid\n这不是流程图\n```", "后面一段。"].join("\n\n") }))
     const mermaidIsland = host.querySelector("[data-island^='mermaid:']") as HTMLElement
@@ -598,6 +621,68 @@ describe("右栏唯一预览", () => {
     }
   })
 
+  // U10:过去读不出目录时把原始异常原样摆出来,也没有重试 —— 用户只能关掉右栏再开。
+  test("U10 文件页签读不出目录:一句话 + 「重试」,不露原始异常;点了重试按钮留在原地转圈,读到了就换成文件列表", async () => {
+    const store = preview.createPreviewStore()
+    let attempt = 0
+    let release: (() => void) | undefined
+    const listDir = async () => {
+      attempt += 1
+      if (attempt === 1) throw new Error("EACCES: permission denied, scandir '/p'")
+      await new Promise<void>((resolve) => (release = resolve))
+      return [{ name: "README.md", path: "README.md", absolute: "/p/README.md", type: "file" as const, ignored: false }]
+    }
+    mount(() => preview.FilesPanel({ workspace: ws, sessionID: "s1", listDir, onOpen: store.open }))
+    await flush()
+    expect(text(host)).toContain("没能读取这个目录")
+    expect(text(host)).not.toContain("EACCES")
+    const retry = () => [...host.querySelectorAll("button")].find((button) => text(button) === "重试")
+    expect(retry(), "读不出目录时要有「重试」").toBeTruthy()
+    click(retry())
+    await flush()
+    expect(attempt).toBe(2)
+    expect(retry()?.getAttribute("aria-busy")).toBe("true")
+    release!()
+    await flush(10)
+    expect(retry()).toBeUndefined()
+    expect(treeRows()).toEqual(["README.md"])
+  })
+
+  // #2000:「本次产出」读不到项目的产出记录时,过去把 main 的原因(英文 / 路径)原样摆出来,也没有重试。
+  test("#2000 本次产出读不到产出记录:一句话 + 「重试」,不露原因;点了重试按钮留在原地转圈,读到了就换成清单", async () => {
+    const api = (window as unknown as { api: Record<string, any> }).api
+    let attempt = 0
+    let release: (() => void) | undefined
+    api.runArtifacts = {
+      projectUsage: async () => {
+        attempt += 1
+        if (attempt === 1) return { ok: false, reason: "ENOENT: no such file or directory, scandir '/p/.codepuppy/runs'" }
+        await new Promise<void>((resolve) => (release = resolve))
+        return { ok: true, usage: { totalRecordedBytes: 0, totalDiskBytes: 0, totalArtifacts: 0, limits: { artifactMaxBytes: 1, runMaxBytes: 1, runMaxCount: 1, projectMaxBytes: 100 }, runs: [] } }
+      },
+    }
+    try {
+      const store = preview.createPreviewStore()
+      mount(() => preview.FilesPanel({ workspace: ws, sessionID: "s1", listDir: async () => [], onOpen: store.open, initialFilter: "produced" }))
+      for (let i = 0; i < 10; i++) await flush()
+      expect(text(host)).toContain("没能读取这个项目的产出记录")
+      expect(text(host)).not.toContain("ENOENT")
+      const retry = () => [...host.querySelectorAll("button")].find((button) => text(button) === "重试")
+      expect(retry(), "读不到产出记录时要有「重试」").toBeTruthy()
+      click(retry())
+      await flush()
+      expect(attempt).toBe(2)
+      expect(retry()?.getAttribute("aria-busy")).toBe("true")
+      release!()
+      for (let i = 0; i < 10; i++) await flush()
+      expect(retry()).toBeUndefined()
+      expect(text(host)).not.toContain("没能读取这个项目的产出记录")
+      expect(text(host)).toContain("这次对话还没有产出文件")
+    } finally {
+      delete api.runArtifacts
+    }
+  })
+
   test("#1938 R1 文件页签:首次列目录还没回来时来了变动,照样是骨架、不报列不出;重叠的两次刷新先回来一个也不闪骨架", async () => {
     const store = preview.createPreviewStore()
     const node = (path: string) => ({ name: path, path, absolute: `/p/${path}`, type: "file" as const, ignored: false })
@@ -618,7 +703,7 @@ describe("右栏唯一预览", () => {
     const rows = treeRows
     emit("/p/new.md")
     await flush(40)
-    expect(text(host)).not.toContain("列不出这个目录")
+    expect(text(host)).not.toContain("没能读取这个目录")
     expect(host.querySelector(".ui-skel")).not.toBeNull()
     gated = false
     gates.splice(0).forEach((release) => release())
@@ -982,6 +1067,39 @@ describe("输入框上方的停靠区", () => {
     const cards = [...host.querySelectorAll(".ui-approval")]
     expect(text(cards[0])).toContain("子会话 · 整理测试")
     expect(text(cards[1])).not.toContain("子会话")
+  })
+
+  // U08:只要求「在浏览器完成」的连接器提问:过去「完成」发 `{}` 被引擎拒(external 字段必须确认),
+  // 点下去没有任何反应;也没有进行中 / 失败的样子。
+  test("U08 在浏览器完成的提问:「完成」确认那一项,在原位转圈;没交回去就说出来、按钮还在可再点", async () => {
+    const replies: unknown[] = []
+    let fail = true
+    let release!: () => void
+    mount(() =>
+      dock.SessionDock({
+        elicitations: [{ id: "e2", sessionID: "s1", server: "Linear", title: "授权 Linear", fields: [{ key: "elicitation", type: "external", url: "https://linear.app/oauth" }] }],
+        onElicitationReply: (_r: unknown, reply: unknown) => {
+          replies.push(reply)
+          return new Promise<void>((resolve, reject) => (release = () => (fail ? reject(new Error("form gone")) : resolve())))
+        },
+      }),
+    )
+    const done = () => [...host.querySelectorAll("button")].find((button) => text(button) === "完成") as HTMLButtonElement | undefined
+    click(done())
+    await flush()
+    expect(replies).toEqual([{ action: "accept", content: { elicitation: true } }])
+    expect(done()!.classList.contains("is-loading")).toBe(true)
+    release()
+    await flush()
+    expect(text(host)).toContain("没能交回去，请再试一次。")
+    expect(done()!.classList.contains("is-loading")).toBe(false)
+    fail = false
+    click(done())
+    await flush()
+    release()
+    await flush()
+    expect(replies).toHaveLength(2)
+    expect(text(host)).not.toContain("没能交回去")
   })
 
   test("连接器提问用表单作答(含多选);排队的后续输入经行尾「⋯」立即发送、移除", async () => {

@@ -70,7 +70,6 @@ describe("Alpha Settings ownership ratchets", () => {
     const pages = [
       "src/renderer/codepuppy-ui/settings.css",
       "src/renderer/extensions/extension-hub.css",
-      "src/renderer/automations/automation-panel.css",
       "src/renderer/sidebar/sidebar.css",
       "src/renderer/features/extensions/extensions-page.css",
       "src/renderer/features/automations/automations-page.css",

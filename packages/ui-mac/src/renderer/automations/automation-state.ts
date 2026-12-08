@@ -19,7 +19,8 @@ export function toggleAutomation(): void {
 }
 
 // #1911 3A:自动化模式的上下文左栏与主区共用的筛选与「打开哪一项」。左栏写,面板读;都只活在本窗口会话里。
-export type AutomationFilter = "all" | "running" | "paused" | "templates"
+// #shell-automations:左栏按运行位置分 全部 / 本机 / 云端。
+export type AutomationFilter = "all" | "local" | "cloud"
 
 const [filter, setFilterSignal] = createSignal<AutomationFilter>("all")
 
@@ -31,29 +32,40 @@ export function setAutomationFilter(value: AutomationFilter): void {
   setFilterSignal(value)
 }
 
-/** 一条任务在某筛选下是否可见:运行中 = 已启用且未全部暂停;已暂停 = 停用或全部暂停;模板页不列任务。 */
-export function automationMatchesFilter(task: { enabled: boolean }, value: AutomationFilter, pausedAll: boolean): boolean {
+/** 一条任务在某筛选下是否可见:按它在哪里运行。 */
+export function automationMatchesFilter(task: { execution?: "local" | "cloud" }, value: AutomationFilter): boolean {
   if (value === "all") return true
-  if (value === "templates") return false
-  const active = task.enabled && !pausedAll
-  return value === "running" ? active : !active
+  return value === "cloud" ? task.execution === "cloud" : task.execution !== "cloud"
 }
 
-export type AutomationRequest = { kind: "edit"; id: string } | { kind: "template" }
+/** 自动化主区此刻显示什么:新建表单,或某条任务的详情。左栏写(点任务 / 点「+」),主区读。 */
+export type AutomationView = { kind: "new" } | { kind: "task"; id: string }
 
-const [request, setRequest] = createSignal<AutomationRequest | undefined>()
+const [view, setView] = createSignal<AutomationView | undefined>()
 
-/** 左栏请求面板打开某条任务或模板;面板取走后清空。 */
-export function requestAutomation(value: AutomationRequest): void {
-  setRequest(value)
+/** 用户选定的视图;undefined = 还没选过(主区按清单定:有任务开第一条,没有就是新建表单)。 */
+export function automationView(): AutomationView | undefined {
+  return view()
 }
 
-export function automationRequest(): AutomationRequest | undefined {
-  return request()
+export function showAutomation(value: AutomationView | undefined): void {
+  setView(value)
 }
 
-export function clearAutomationRequest(): void {
-  setRequest(undefined)
+/**
+ * 主区实际显示的视图:选定的那条任务已经不在(删了)或还没选过 ⇒ 当前筛选下的第一条任务;一条任务都没有 ⇒ 新建表单。
+ * 清单还在读时返回 undefined(不先闪一下新建表单)。左栏据此高亮当前任务。
+ */
+export function resolveAutomationView(
+  tasks: ReadonlyArray<{ id: string; execution?: "local" | "cloud" }>,
+  loading: boolean,
+): AutomationView | undefined {
+  const chosen = view()
+  if (chosen?.kind === "new") return chosen
+  if (chosen?.kind === "task" && tasks.some((task) => task.id === chosen.id)) return chosen
+  if (loading) return undefined
+  const first = tasks.find((task) => automationMatchesFilter(task, filter())) ?? tasks[0]
+  return first ? { kind: "task", id: first.id } : { kind: "new" }
 }
 
 /**

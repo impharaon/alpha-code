@@ -162,6 +162,12 @@ installPreloadStub({ catalog, account: summary, providerKeys: keys, auth: logged
     configHealth: async () => ({ broken: false }),
   },
   activity: { snapshot: async () => ({ revision: 0, items: [] }), onUpdate: () => () => {}, cancel: async () => ({ ok: true }) },
+  // 外壳一挂上就读自动化清单(窄轨「自动化」上的个数);这段对话不涉及自动化。
+  automations: {
+    list: async () => ({ tasks: [], state: { pausedAll: false }, loginItem: false }),
+    onEvent: () => () => {},
+    cloudSync: async () => ({ schedules: [], pulled: { pulled: 0 } }),
+  },
 } as never)
 
 const { RootShell, ShellRoutes, AppShell, WorkspaceTerminal } = await import("../src/renderer/shell")
@@ -206,6 +212,8 @@ type Scene = {
   projects?: unknown[]
   /** 撤回排队输入的请求在这里挂住,直到测试放行(#1994「退回编辑」途中换会话)。 */
   cancelGate?: Promise<void>
+  /** U07:撤回排队输入时引擎回这个失败状态(不撤回)。 */
+  cancelStatus?: number
 }
 const defaultScene = (): Scene => ({
   inbox: [{ id: "inb_1", type: "user", payload: { text: "之后再跑一遍测试" }, delivery: "queue", time: { created: 5 } }],
@@ -234,6 +242,7 @@ function sceneRoutes(scene: Scene): EngineRoute[] {
     // 撤回一条排队输入:只改收件箱,不推任何引擎事件 —— 排队栏要靠动作做完后的重读更新。
     ["DELETE", /^\/api\/session\/([^/]+)\/inbox\/([^/]+)$/, async (_, m) => {
       await scene.cancelGate
+      if (scene.cancelStatus) return json({ message: "busy" }, scene.cancelStatus)
       scene.inbox = (scene.inbox as Array<{ id: string }>).filter((item) => item.id !== m[2])
       return new Response(null, { status: 204 })
     }],
@@ -351,7 +360,6 @@ async function mountShell(scene = defaultScene()) {
     os: "macos" as const,
     version: "0.0.0-test",
     openLink: () => {},
-    restart: async () => {},
     notify: async () => {},
     storage,
     fetch: engine.fetch,
@@ -405,6 +413,15 @@ describe("停靠区挂在会话页的输入框上方(真外壳 + 假引擎)", ()
     expect(form, "MCP 提问应渲染成表单").not.toBeNull()
     expect(text(form)).toContain("令牌")
     expect(text(dock())).toContain("由「docs」发起")
+    // U09:卡片都在封顶可滚的待处理那一块里,输入框不在 —— 卡片再多也挤不走输入框(几何由
+    // session-workspace.browser.test.ts 在真浏览器里量)。
+    const pending = dock().querySelector("[data-codepuppy-session-pending]")
+    expect(pending?.contains(dock().querySelector('section[aria-label="排队的输入"]'))).toBe(true)
+    expect(pending?.contains(dock().querySelector('[aria-label="子助手:检查依赖"]'))).toBe(true)
+    expect(pending?.contains(form)).toBe(true)
+    const composer = dock().querySelector("[contenteditable], textarea")
+    expect(composer, "dock 里应有输入框").not.toBeNull()
+    expect(pending?.contains(composer)).toBe(false)
   })
 
   test("排队栏「移除」做完立刻重读收件箱,不等下一条引擎事件", async () => {
@@ -486,6 +503,19 @@ describe("切换会话各自保留未发送的草稿", () => {
     expect(shell.engine.calls.filter((call) => /\/prompt$/.test(call.path))).toEqual([])
   })
 
+  // U07:过去排队行的动作失败只进控制台 —— 用户点了「移除」,行还在,什么也没说。
+  test("U07 排队行「移除」没做成:行留着,就地说没移除", async () => {
+    const shell = await mountShell({ ...defaultScene(), forms: [], roots: [SESSION], cancelStatus: 500 })
+    const bar = () => workspace(shell.host)?.querySelector('section[aria-label="排队的输入"]')
+    await waitFor(() => expect(bar()).toBeTruthy())
+    click(bar()!.querySelector('[aria-label="排队消息操作"]'))
+    await waitFor(() => expect(document.querySelector("[role='menu']:not([data-closed])")).not.toBeNull())
+    click([...document.querySelectorAll("[role='menu']:not([data-closed]) [role='menuitem']")].find((item) => text(item) === "移除"))
+    await waitFor(() => expect(shell.engine.calls.some((call) => call.method === "DELETE" && /\/inbox\/inb_1$/.test(call.path))).toBe(true))
+    await waitFor(() => expect(text(bar()!.querySelector(".ui-queue-i [role='alert']"))).toBe("没能移除"))
+    expect(text(bar())).toContain("之后再跑一遍测试")
+  })
+
   // #1994:撤回在途时换到会话 B —— 原文回到发起它的会话 A(接在 A 的暂存草稿后),不写进 B 的输入框。
   // 反向验证:dock 不按发起会话分辨、照旧读写眼前的输入框 ⇒ B 的输入框被写成「B 的草稿 + 原文」,本条转红。
   test("#1994 「退回编辑」撤回途中换会话:原文回到发起的会话,眼前会话的输入框不动", async () => {
@@ -544,6 +574,10 @@ describe("输入框区的上下文圆环与顶栏「⋯」", () => {
     await waitFor(() => expect(text(document.querySelector(".cp-session-info"))).toContain("你的提问"))
     const info = document.querySelector(".cp-session-info")!
     expect(text(info)).toContain("工具调用11")
+    // 用量是人话(不写「输入 token / 输出 token / 缓存命中」):发给模型 1.2 万、模型回复 3,400。
+    expect(text(info)).toContain("发给模型1.2 万")
+    expect(text(info)).toContain("模型回复3,400")
+    expect(text(info)).not.toMatch(/token|缓存/i)
     const button = (label: string) => [...info.querySelectorAll("button")].find((node) => text(node) === label)
     click(button("导出 Markdown"))
     await waitFor(() => expect(main.exports).toHaveLength(1))

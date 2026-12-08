@@ -77,6 +77,8 @@ function createBaseStub(data: PreloadStubData, overrides: PreloadStubOverrides) 
       getState: overrides.authGetState ?? (async () => data.auth),
       subscribe: overrides.authSubscribe ?? (() => () => {}),
       start: overrides.authStart ?? (async () => {}),
+      // U03:根外壳订阅登录失败。
+      onError: () => () => {},
     },
     account: { summary: overrides.accountSummary ?? (async () => data.account) },
     // design §4.6:composer 自带上下文圆环(features/memory ContextMeter),挂 composer 就会读它;没有真 main,如实「不可用」(圆环不画)。

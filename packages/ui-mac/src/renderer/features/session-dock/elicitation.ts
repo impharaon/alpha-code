@@ -57,9 +57,13 @@ export function externalFields(fields: readonly ElicitationField[]) {
   return fields.flatMap((field) => (field.type === "external" ? [field] : []))
 }
 
-/** SchemaForm 提交的值 → 引擎的接受回复。 */
-export function acceptReply(values: Record<string, string | number | boolean | string[]>): McpElicitationReply {
+/**
+ * SchemaForm 提交的值 → 引擎的接受回复。U08:需要在浏览器完成的字段由「完成 / 提交」本身确认(`true`)——
+ * 引擎要求每个 external 字段都被确认,少了它整条回复被拒,用户点「完成」什么也不发生。
+ */
+export function acceptReply(values: Record<string, string | number | boolean | string[]>, fields: readonly ElicitationField[]): McpElicitationReply {
   const content: Record<string, ElicitationValue> = {}
   for (const [key, value] of Object.entries(values)) content[key] = Array.isArray(value) ? [...value] : value
+  for (const field of externalFields(fields)) content[field.key] = true
   return { action: "accept", content }
 }

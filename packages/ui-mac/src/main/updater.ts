@@ -238,28 +238,3 @@ async function verifyUpdateManifest(
   )
     throw new Error("更新文件与已签名的发行清单不一致，已停止更新。")
 }
-
-export async function showUpdaterDialog(controller: ReturnType<typeof setupAutoUpdater>, alertOnFail: boolean) {
-  const state = await controller.check()
-  if (state.status === "error") {
-    if (!alertOnFail) return
-    await dialog.showMessageBox({ type: "error", message: state.message, title: "更新提示" })
-    return
-  }
-  if (state.status === "up-to-date") {
-    if (!alertOnFail) return
-    await dialog.showMessageBox({ type: "info", message: "You're up to date.", title: "No Updates" })
-    return
-  }
-  if (state.status !== "ready") return
-
-  const response = await dialog.showMessageBox({
-    type: "info",
-    message: `Update ${state.version} downloaded. Restart now?`,
-    title: "Update Ready",
-    buttons: ["Restart", "Later"],
-    defaultId: 0,
-    cancelId: 1,
-  })
-  if (response.response === 0) await controller.install()
-}

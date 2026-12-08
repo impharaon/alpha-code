@@ -141,6 +141,8 @@ type ActivityItem = {
   progress?: { done: number; total?: number; unit: "bytes" | "steps" }
   origin?: { directory: string; sessionID?: string }
   cancellable: boolean; startedAt: number; updatedAt: number; error?: string
+  // #2000:来源的连接器 / 本机组件名(MCP 服务名、运行环境 id);活动行据它挑设计系统已有的品牌标记,认不出用种类图标
+  source?: string
 }
 type ActivityService = {
   snapshot(): Promise<{ revision: number; items: ActivityItem[] }>

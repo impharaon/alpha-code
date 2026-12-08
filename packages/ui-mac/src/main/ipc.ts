@@ -79,7 +79,8 @@ type Deps = {
   checkAppExists: (appName: string) => Promise<boolean> | boolean
   resolveAppPath: (appName: string) => Promise<string | null>
   updater: UpdaterController
-  showUpdater: () => Promise<void> | void
+  /** 用户要检查更新:交给窗口里的更新条就地反馈。 */
+  requestUpdateCheck: () => void
   setBackgroundColor: (color: string) => void
   exportDebugLogs: () => Promise<string>
   recordFatalRendererError: (error: FatalRendererError) => Promise<void> | void
@@ -447,7 +448,7 @@ export function registerIpcHandlers(deps: Deps) {
   })
   ipcMain.handle("run-desktop-menu-action", (event: IpcMainInvokeEvent, action: DesktopMenuAction) => {
     runDesktopMenuAction(BrowserWindow.fromWebContents(event.sender), action, {
-      checkForUpdates: () => void deps.showUpdater(),
+      checkForUpdates: deps.requestUpdateCheck,
       relaunch: deps.relaunch,
     })
   })

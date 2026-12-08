@@ -89,7 +89,7 @@ function summaryEntries(summary: AccountSummary, actions: AccountMenuActions, no
           ...(plan.window5h ? [{ kind: "label" as const, label: `5 小时 ${remainingCredits(plan.window5h)} · ${resetText(plan.window5h.resetsInMin, now)}` }] : []),
         ]
       : [{ label: "查看套餐", icon: "arrow-up-right", onSelect: actions.openPlans }]
-  return [...membership, { kind: "label", label: `余额 ${yuan(summary.balanceFen)}` }, { kind: "label", label: `今日 ${compactTokens(summary.usage.todayTokens)} token` }]
+  return [...membership, { kind: "label", label: `余额 ${yuan(summary.balanceFen)}` }, { kind: "label", label: `今日用量 ${compactTokens(summary.usage.todayTokens)}` }]
 }
 
 export function RailAccountMenu(props: {
@@ -152,11 +152,25 @@ export function RailAccountMenu(props: {
  * 更新状态条:「已就绪,重启安装」等后台到达的状态始终可见;「已是最新 / 检查失败」只在用户主动检查后出现。
  * 呈现由 `updaterSurfaceFor` 穷尽映射决定。
  */
-export function UpdaterPill(props: { api: RailMenuApi; solicited: () => boolean; setSolicited: (value: boolean) => void }) {
+export function UpdaterPill(props: {
+  api: RailMenuApi
+  solicited: () => boolean
+  setSolicited: (value: boolean) => void
+  /** 每一次状态到达(含订阅回放),外壳据此判断这是不是用户要的那次检查。 */
+  onStatus?: (status: UpdaterState["status"]) => void
+  /** 点「重启安装」:外壳把它记成用户要的那次 —— 重启恢复的更新安装前会先重验一次(检查 / 下载 / 失败都照实显示)。 */
+  onInstall: () => void
+  /** 失败后点「重试」:与「检查更新」同一个入口,这一条随即就地变成「正在检查更新…」再给结果。 */
+  onRetry: () => void
+}) {
   const [state, setState] = createSignal<UpdaterState>({ status: "disabled" })
   onMount(() => {
     let unsubscribe: (() => void) | undefined
-    void Promise.resolve(props.api.subscribeUpdater(setState)).then(
+    const receive = (next: UpdaterState) => {
+      props.onStatus?.(next.status)
+      setState(next)
+    }
+    void Promise.resolve(props.api.subscribeUpdater(receive)).then(
       (dispose) => (unsubscribe = typeof dispose === "function" ? dispose : undefined),
       () => undefined,
     )
@@ -168,14 +182,16 @@ export function UpdaterPill(props: { api: RailMenuApi; solicited: () => boolean;
       {(current) => (
         <div class="ui-updater-pill" role="status" data-status={state().status}>
           <span class="ellipsis">{t(current.textKey, current.params)}</span>
+          <Show when={current.action === "retry"}>
+            <Button size="xs" variant="secondary" onClick={() => props.onRetry()}>
+              {t("codepuppy.updater.retry")}
+            </Button>
+          </Show>
           <Show when={current.action === "install"}>
             <Button
               size="xs"
               variant="primary"
-              onClick={() => {
-                props.setSolicited(true)
-                props.api.installUpdate()
-              }}
+              onClick={() => props.onInstall()}
             >
               {t("codepuppy.updater.installNow")}
             </Button>

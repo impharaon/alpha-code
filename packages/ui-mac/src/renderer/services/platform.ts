@@ -21,7 +21,6 @@ export type Platform = {
   version: string
   /** 用系统浏览器打开外部链接。 */
   openLink(url: string): void
-  restart(): Promise<void>
   /** 系统通知;点击回调可缺省。 */
   notify(title: string, description?: string, onClick?: () => void): Promise<void>
   /** 取一只命名存储桶(缺省 `default.dat`)。同名多次取得同一份。 */

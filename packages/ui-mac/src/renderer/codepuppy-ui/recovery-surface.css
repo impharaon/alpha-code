@@ -34,14 +34,10 @@
 }
 
 .a-recovery-mark {
-  display: grid;
-  place-items: center;
+  display: block;
   width: 28px;
   height: 28px;
-  border-radius: var(--a-radius-md);
-  background: var(--a-accent-solid);
-  color: var(--a-text-on-accent);
-  font-size: var(--a-text-lg);
+  object-fit: contain;
 }
 
 .a-recovery-main {

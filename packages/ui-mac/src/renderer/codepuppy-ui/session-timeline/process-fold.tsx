@@ -270,12 +270,13 @@ export function ProcessRow(props: { row: Extract<TimelineRow, { kind: "process" 
   const summary = createMemo(() => processSummaryOf(props.row.steps))
   const parts = createMemo(() => {
     const value = summary()
-    // 收起行 = 「思考与操作 · N 步 · 不顺 · 整轮用时」(#session 稿 `.proc`);动作清单在展开后的步骤里。
+    // 收起行 = 「已处理 N 步 · 不顺 · 整轮用时」(#timeline-rich-blocks `.ui-step-h`);只有思考、没有操作时写「思考与操作」。
+    // 动作清单在展开后的步骤里。
     const segments: { text: string; tone?: "warn" | "num" }[] = []
     // 回答已开始、过程里还一步都没有(纯文字回答):收起行写「正在生成」,不写空洞的标题。
     const bare = value.toolCount === 0 && value.reasoningCount === 0 && value.failed === 0
-    segments.push({ text: bare && props.row.active ? t("codepuppy.timeline.turnRunning") : t("codepuppy.timeline.process") })
-    if (value.toolCount > 0) segments.push({ text: t("codepuppy.timeline.processSteps", { count: value.toolCount }) })
+    if (value.toolCount > 0) segments.push({ text: t("codepuppy.timeline.processHandled", { count: value.toolCount }) })
+    else segments.push({ text: bare && props.row.active ? t("codepuppy.timeline.turnRunning") : t("codepuppy.timeline.process") })
     // 「不顺」只在有失败步骤且回合本身成功时出现;回合失败时错误卡已在外面,不重复。
     if (value.failed > 0 && !props.row.turnFailed)
       segments.push({ text: t("codepuppy.timeline.processFailed", { count: value.failed }), tone: "warn" })

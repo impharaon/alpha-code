@@ -62,8 +62,10 @@ import type {
   AutomationGlobalState,
   AutomationParseErrorCode,
   AutomationRunNowErrorCode,
+  AutomationStopErrorCode,
   AutomationTask,
   AutomationSchedule,
+  AutomationEdit,
 } from "../shared/automation-types"
 import type {
   CodePuppyModelCatalog,
@@ -1438,7 +1440,7 @@ export type ElectronAPI = {
   automations: {
     connection: () => Promise<{ serverKey: string; url: string }>
     list: () => Promise<{
-      tasks: (AutomationTask & { nextFireAt: number | null; running: boolean })[]
+      tasks: (AutomationTask & { nextFireAt: number | null; running: boolean; runningSince?: number | null })[]
       state: AutomationGlobalState
       loginItem: boolean
     }>
@@ -1448,14 +1450,20 @@ export type ElectronAPI = {
      * 据 `code` 选人话文案,`reason` 只是 main 拼的日志串,不许被解析。
      */
     save: (task: AutomationTask) => Promise<{ ok: true } | { ok: false; reason: string; code?: string; netLayer?: NetFailureLayer }>
+    /** 任务详情一行的改动:main 叠到写盘这一刻的那条任务上再保存(返回同 save)。 */
+    edit: (id: string, edit: AutomationEdit) => Promise<{ ok: true } | { ok: false; reason: string; code?: string; netLayer?: NetFailureLayer }>
     /** [#994] 云端删不掉 / 停不掉时带 `code`(同 save 的结构槽);本地失败一类没有。
      *  `#1572`:`code === "network"` 且认得出卡在哪一层时另带 `netLayer`。 */
     remove: (id: string) => Promise<{ ok: true } | { ok: false; reason: string; code?: string; netLayer?: NetFailureLayer }>
     toggle: (id: string, enabled: boolean) => Promise<{ ok: true } | { ok: false; reason: string; code?: string; netLayer?: NetFailureLayer }>
-    pauseAll: (paused: boolean) => Promise<{ ok: true }>
+    /** U01:暂停 / 恢复同时推到云端定时任务;云端没改成时带 `code`(同 toggle),本机暂停态不变。
+     *  `uncompensated`:已改了、却没能改回原状态的那几条云端定时任务(它们的真实开 / 停由清单回读显示)。 */
+    pauseAll: (paused: boolean) => Promise<{ ok: true } | { ok: false; reason: string; code?: string; netLayer?: NetFailureLayer; uncompensated?: string[] }>
     /** A2:立即运行(不改 next-fire;占并发位;计日 cap)。 */
     /** [#1592] 被拒时带本地结构码 `code`(界面按它出文案);`reason` 只是日志串。 */
     runNow: (id: string) => Promise<{ ok: true } | { ok: false; code: AutomationRunNowErrorCode; reason: string }>
+    /** 「停止本次」:停这条任务此刻在本机的那一次运行;没在跑时带 `code`。 */
+    stop: (id: string) => Promise<{ ok: true } | { ok: false; code: AutomationStopErrorCode; reason: string }>
     /** A2:LLM 辅助解析(规则失败时用户显式触发;临时会话一次抽取即删)。 */
     nlLlm: (
       text: string,

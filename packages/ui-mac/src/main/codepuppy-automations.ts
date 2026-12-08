@@ -126,6 +126,12 @@ export function deleteAutomation(id: string): { ok: true } | { ok: false; reason
 
 const DEFAULT_STATE: AutomationGlobalState = { pausedAll: false, runCount: { date: "", count: 0 } }
 
+function uncompensatedOf(value: unknown): Pick<AutomationGlobalState, "uncompensated"> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {}
+  const marks = Object.entries(value).filter((entry): entry is [string, boolean] => typeof entry[1] === "boolean")
+  return marks.length > 0 ? { uncompensated: Object.fromEntries(marks) } : {}
+}
+
 export function readAutomationState(): AutomationGlobalState {
   try {
     const parsed = JSON.parse(fs.readFileSync(path.join(automationsRoot(), "_state.json"), "utf8"))
@@ -135,6 +141,7 @@ export function readAutomationState(): AutomationGlobalState {
         parsed.runCount && typeof parsed.runCount.date === "string" && typeof parsed.runCount.count === "number"
           ? parsed.runCount
           : { ...DEFAULT_STATE.runCount },
+      ...uncompensatedOf(parsed.uncompensated),
     }
   } catch {
     return { ...DEFAULT_STATE, runCount: { ...DEFAULT_STATE.runCount } }

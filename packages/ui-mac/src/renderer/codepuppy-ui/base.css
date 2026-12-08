@@ -75,7 +75,6 @@
  * reserve no gutter, so the centred column is centred in the page. A standard `scrollbar-color` makes Chromium
  * ignore the ::-webkit-scrollbar rules for these containers. */
 .a-ui .codepuppy-ext-scroll,
-.a-ui .codepuppy-auto-scroll,
 .a-ui .codepuppy-settings-main {
   scrollbar-gutter: auto;
   scrollbar-color: var(--a-border-strong) transparent;

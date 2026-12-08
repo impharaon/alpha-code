@@ -29,7 +29,7 @@ import type { McpTaskView } from "@opencode/util/codepuppy-mcp-runtime"
 import type { McpViewToolData } from "../../../shared/mcp-app"
 import { openedMcpView, requestMcpView } from "../mcp/mcp-app-view"
 import type { SafeIcon } from "../../../shared/mcp-safe-icons"
-import { bindFocusArtifact, type TimelineEditUserMessageIntent, type TimelineIntents } from "./cards/timeline-intents"
+import { bindFileSizes, bindFocusArtifact, type TimelineEditUserMessageIntent, type TimelineIntents } from "./cards/timeline-intents"
 import { SessionTimelineView, type TimelineDisplayNames } from "./session-timeline-view"
 import {
   projectTimelineRows,
@@ -331,6 +331,12 @@ export function CodePuppySessionTimeline(props: CodePuppySessionTimelineProps = 
         const relative = reviewPathOf(intent.path, identity.directory)
         if (relative !== undefined) rail.openFileViewer(relative)
       }
+    },
+    // 本轮产出文件卡的大小:证明不了的路径不查,直接退回增删行数。
+    fileSizes: (paths: string[]) => {
+      const identity = live.current()?.identity
+      if (!identity) return Promise.resolve(paths.map(() => undefined))
+      return bindFileSizes(identity.directory, (directory, relPaths) => window.api.workspaceFile.stat(directory, relPaths))(paths)
     },
     // write/edit pill 与 diffsum 行 → 右栏审查面板的文件卡。路径必须先被证明为
     // 安全 workspace-relative(reviewPathOf,审计 Major-2):证明不了 → 零动作,

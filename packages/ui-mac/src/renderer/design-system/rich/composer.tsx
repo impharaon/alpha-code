@@ -128,6 +128,8 @@ export type QueuedAction = "send-now" | "take-back" | "remove"
 export function QueuedInputsBar(props: {
   items: ReadonlyArray<QueuedInput>
   pending?: ReadonlySet<string>
+  /** 动作没做成的原因,按行 id 放在那一行;「清空」没做成的放在键 `""`(计数那一行)。 */
+  errors?: ReadonlyMap<string, string>
   onAction: (id: string, action: QueuedAction) => void
   onClear: () => void
 }) {
@@ -140,6 +142,13 @@ export function QueuedInputsBar(props: {
             <span class="ui-badge count num" aria-label={`排队 ${props.items.length} 条`}>
               {props.items.length}
             </span>
+            <Show when={props.errors?.get("")}>
+              {(error) => (
+                <span class="ui-queue-err" role="alert">
+                  {error()}
+                </span>
+              )}
+            </Show>
             <span class="acts">
               <Button variant="ghost" size="xs" onClick={() => props.onClear()}>
                 清空
@@ -157,6 +166,13 @@ export function QueuedInputsBar(props: {
                     {i() + 1}
                   </span>
                   <span class="grow ui-ellipsis">{item.text}</span>
+                  <Show when={props.errors?.get(item.id)}>
+                    {(error) => (
+                      <span class="ui-queue-err" role="alert">
+                        {error()}
+                      </span>
+                    )}
+                  </Show>
                   <Show when={item.delivery === "steer"}>
                     <StatusIndicator status="running" variant="pill" label="正在插入" />
                   </Show>

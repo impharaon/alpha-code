@@ -49,6 +49,7 @@ const sonnerToast = Object.assign((title: string) => void toasts.push({ kind: "d
 mock.module("solid-sonner", () => ({ toast: sonnerToast, Toaster: () => null }))
 
 const { ActivityPill } = await import("../src/renderer/features/activity/index")
+const { BRAND_PATHS } = await import("../src/renderer/design-system/icon-paths")
 const { AccountUsagePage } = await import("../src/renderer/features/account/index")
 // 与页面导入的是同一个模块实例:共享的账户现值与登录态订阅是模块级的,账户用例之间要清掉。
 const accountState = await import("../src/renderer/account-summary")
@@ -85,7 +86,7 @@ const item = (id: string, status: ActivityItem["status"], extra: Partial<Activit
   id, kind: "artifact-download", title: `文件 ${id}`, status, cancellable: status === "running", startedAt: 1, updatedAt: 2, ...extra,
 })
 
-function activityApi(initial: { revision: number; items: ActivityItem[] }) {
+function activityApi(initial: { revision: number; items: ActivityItem[] }, cancelResult: unknown = { ok: true }) {
   let push: (delta: ActivityDelta) => void = () => {}
   let resolveSnapshot: (value: { revision: number; items: ActivityItem[] }) => void = () => {}
   const cancels: string[] = []
@@ -94,7 +95,7 @@ function activityApi(initial: { revision: number; items: ActivityItem[] }) {
     activity: {
       snapshot: () => snapshot,
       onUpdate: (cb: (delta: ActivityDelta) => void) => ((push = cb), () => {}),
-      cancel: async (id: string) => (cancels.push(id), { ok: true }),
+      cancel: async (id: string) => (cancels.push(id), cancelResult),
     },
   })
   return { push: (delta: ActivityDelta) => push(delta), release: () => resolveSnapshot(initial), cancels }
@@ -141,6 +142,21 @@ describe("ActivityPill", () => {
     expect(host.querySelector(".cp-activity__trigger")).toBeNull()
   })
 
+  // #2000:取消没成功时过去把来源的原话接在「没能取消:」后面(英文异常 / 平台原因码)。
+  test("取消没成功:一句人话,不接来源的原话", async () => {
+    const feed = activityApi({ revision: 1, items: [item("a", "running", { kind: "cloud-run", title: "调研" })] }, { ok: false, code: "failed", message: "http_503 upstream reset" })
+    mount(() => ActivityPill({}))
+    feed.release()
+    await flush(10)
+    click(host.querySelector(".cp-activity__trigger"))
+    await flush(20)
+    toasts.length = 0
+    click(byText(document.body, "button", "取消 调研"))
+    await flush(10)
+    expect(feed.cancels).toEqual(["a"])
+    expect(toasts).toEqual([{ kind: "error", title: "没能取消，请稍后再试" }])
+  })
+
   // DESIGN-v033-shell-layout-a11y §4.17(`#1908` 补-活动来源):两个同名任务只能靠来源分开 —— 有项目目录的条目在说明里写项目名。
   test("同名任务分得出来源:有项目目录的条目在说明里写项目名,没有的不写", async () => {
     const feed = activityApi({
@@ -175,6 +191,83 @@ describe("ActivityPill", () => {
     expect(rule(".cp-activity")).not.toContain("min-width")
     expect(rule(".cp-activity")).toContain("max-width: calc(100vw - 24px)")
     expect(rule(".cp-activity__actions")).toMatch(/(^|;)\s*flex:\s*none\s*(;|$)/)
+  })
+
+  // #topbar-activity:胶囊写「N 项进行中」;每行行首是种类图标,云端任务标题后有「云端」;有总量的进度在说明里写还要多久;
+  // 不在进行中的行在说明最前面写状态。v0.3.4:胶囊是「后台活动 + 个数」,行首是状态点,说明里写「下载产物」一类种类名。
+  test("胶囊写 N 项进行中;行首种类图标、云端标记、还要多久与状态", async () => {
+    const now = 600_000
+    const feed = activityApi({
+      revision: 1,
+      items: [
+        item("dl", "running", { title: "下载文档转换组件", kind: "runtime-download", startedAt: now - 60_000, progress: { done: 86, total: 212, unit: "steps" } }),
+        item("cr", "running", { title: "竞品周报", kind: "cloud-run", startedAt: now - 252_000 }),
+        item("mq", "warning", { title: "同步议题", kind: "mcp-task", startedAt: now - 1000 }),
+      ],
+    })
+    mount(() => ActivityPill({ now: () => now }))
+    feed.release()
+    await flush(10)
+    const trigger = host.querySelector(".cp-activity__trigger")!
+    expect(text(trigger)).toBe("3 项进行中")
+    expect(trigger.classList.contains("ui-activity")).toBe(true)
+    click(trigger)
+    await flush(20)
+    const row = (id: string) => document.body.querySelector(`[data-activity-id="${id}"]`)!
+    const lead = (id: string) => row(id).firstElementChild!
+    expect(lead("dl").classList.contains("ui-logo")).toBe(true)
+    expect(lead("dl").querySelector("[aria-label]")?.getAttribute("aria-label")).toBe("下载组件")
+    expect(lead("cr").querySelector("[aria-label]")?.getAttribute("aria-label")).toBe("云端任务")
+    expect(text(row("cr").querySelector(".cp-activity__title"))).toBe("竞品周报云端")
+    expect(text(row("dl").querySelector(".cp-activity__title"))).toBe("下载文档转换组件")
+    // 86 / 212 用了 1 分钟 ⇒ 剩下 126 约 1.5 分钟。
+    expect(text(row("dl").querySelector(".cp-activity__meta"))).toBe("86 / 212 · 约 1 分钟 · 已用 1 分 0 秒")
+    expect(text(row("cr").querySelector(".cp-activity__meta"))).toBe("已用 4 分 12 秒")
+    expect(text(row("mq").querySelector(".cp-activity__meta"))).toContain("需注意")
+    expect(row("dl").querySelector("[role='progressbar']")?.getAttribute("aria-valuenow")).toBe("41")
+  })
+
+  // #2000:行首对得上品牌的用设计系统现成的品牌标记(下载的 Word / Excel / PPT / PDF 文件、连接器、本机组件),其余仍是种类图标。
+  test("下载的文件按类型、连接器与本机组件按来源用品牌标记;认不出的仍是通用图标", async () => {
+    const feed = activityApi({
+      revision: 1,
+      items: [
+        item("w", "running", { title: "季度经营分析.docx" }),
+        item("p", "running", { title: "合同.PDF" }),
+        item("z", "running", { title: "素材.zip" }),
+        item("cr", "running", { title: "调研", kind: "cloud-run" }),
+        item("gh", "running", { title: "同步议题", kind: "mcp-task", source: "github" }),
+        item("gd", "running", { title: "整理文件", kind: "mcp-task", source: "Google Drive" }),
+        item("wp", "running", { title: "发文章", kind: "mcp-task", source: "wordpress" }),
+        item("lo", "running", { title: "下载文档转换组件", kind: "runtime-download", source: "libreoffice" }),
+        item("sv", "running", { title: "下载本地语音识别模型", kind: "runtime-download", source: "sensevoice" }),
+      ],
+    })
+    mount(() => ActivityPill({}))
+    feed.release()
+    await flush(10)
+    click(host.querySelector(".cp-activity__trigger"))
+    await flush(20)
+    const lead = (id: string) => document.body.querySelector(`[data-activity-id="${id}"]`)!.firstElementChild!
+    const brandPath = (id: string) => lead(id).querySelector("svg.brand")?.innerHTML
+    const drawn = (markup: string) => {
+      const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg")
+      svg.innerHTML = markup
+      return svg.innerHTML
+    }
+    expect(brandPath("w")).toBe(drawn(BRAND_PATHS.word))
+    expect(brandPath("p")).toBe(drawn(BRAND_PATHS.pdf))
+    expect(brandPath("gh")).toBe(drawn(BRAND_PATHS.github))
+    expect(brandPath("gd")).toBe(drawn(BRAND_PATHS.drive))
+    expect(brandPath("lo")).toBe(drawn(BRAND_PATHS.libreoffice))
+    expect(lead("w").classList.contains("quiet")).toBe(false)
+    expect(lead("w").querySelector("[aria-label]")?.getAttribute("aria-label")).toBe("下载产物")
+    expect(lead("gh").querySelector("[aria-label]")?.getAttribute("aria-label")).toBe("连接器任务")
+    // 认不出的来源(「wordpress」不是 Word)与没有品牌标记的组件仍用种类图标。
+    for (const id of ["z", "cr", "wp", "sv"]) {
+      expect(lead(id).querySelector("svg.brand"), `${id} 不该用品牌标记`).toBeNull()
+      expect(lead(id).classList.contains("quiet")).toBe(true)
+    }
   })
 
   test("有来源对话的条目可以回到那段对话", async () => {

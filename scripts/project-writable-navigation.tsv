@@ -1,8 +1,8 @@
 # P-15 navigation / selection sites and entry-function references. Columns: file, owner, AST call/reference, occurrence, classification.
 # Consuming paths never register; R1 includes its picker wrapper openProject.
-packages/ui-mac/src/renderer/automations/automation-panel.tsx	AutomationPanel	reference openSession	1	reference:R5
-packages/ui-mac/src/renderer/automations/automation-panel.tsx	openSession	recordWorkspaceOpen	1	record:R5
-packages/ui-mac/src/renderer/automations/automation-panel.tsx	onClick	reference openSession	1	reference:R5
+packages/ui-mac/src/renderer/features/automations/automation-detail.tsx	AutomationDetail	reference openSession	1	reference:R5
+packages/ui-mac/src/renderer/features/automations/automation-detail.tsx	openSession	recordWorkspaceOpen	1	record:R5
+packages/ui-mac/src/renderer/features/automations/automation-detail.tsx	onClick	reference openSession	1	reference:R5
 packages/ui-mac/src/renderer/codepuppy-ui/CodePuppyHome.tsx	onSubmitted	navigate	1	consume:user-consume
 packages/ui-mac/src/renderer/codepuppy-ui/CodePuppyHome.tsx	onSubmitted	hrefFor.session	1	consume:user-consume
 packages/ui-mac/src/renderer/codepuppy-ui/codepuppy-composer.tsx	submit	props.projects.startChat	1	consume:user-consume
@@ -68,6 +68,8 @@ packages/ui-mac/src/renderer/index.tsx	promoteDraft	navigate	1	consume:user-cons
 packages/ui-mac/src/renderer/index.tsx	promoteDraft	hrefFor.session	1	consume:user-consume
 packages/ui-mac/src/renderer/index.tsx	onClick	navigate	2	consume:user-consume
 packages/ui-mac/src/renderer/index.tsx	onClick	hrefFor.home	2	consume:user-consume
+packages/ui-mac/src/renderer/index.tsx	onHome	navigate	1	consume:user-consume
+packages/ui-mac/src/renderer/index.tsx	onHome	hrefFor.home	1	consume:user-consume
 packages/ui-mac/src/renderer/shell/root.tsx	RouteOutlet	navigate	1	consume:restore
 packages/ui-mac/src/renderer/shell/root.tsx	RouteOutlet	navigate	2	consume:user-consume
 packages/ui-mac/src/renderer/shell/root.tsx	RouteOutlet	hrefFor.session	1	consume:user-consume

@@ -30,8 +30,14 @@ describe("elicitationSchema", () => {
 
   test("提交值原样成为接受回复,多选是数组副本", () => {
     const labels = ["bug"]
-    const reply = acceptReply({ repo: "a/b", labels })
+    const reply = acceptReply({ repo: "a/b", labels }, fields.slice(0, 5))
     expect(reply).toEqual({ action: "accept", content: { repo: "a/b", labels: ["bug"] } })
     expect(reply.action === "accept" && reply.content.labels).not.toBe(labels)
+  })
+
+  // U08:引擎(core/src/form.ts validateAnswer)要求每个 external 字段为 true;过去「完成」发 `{}` 被拒。
+  test("在浏览器完成的字段由「完成 / 提交」确认为 true,只有它时回复也带上它", () => {
+    expect(acceptReply({}, [fields[5]!])).toEqual({ action: "accept", content: { auth: true } })
+    expect(acceptReply({ repo: "a/b" }, fields)).toEqual({ action: "accept", content: { repo: "a/b", auth: true } })
   })
 })

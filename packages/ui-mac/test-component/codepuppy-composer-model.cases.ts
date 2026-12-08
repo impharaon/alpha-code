@@ -2994,6 +2994,25 @@ describe("REQ-125 C558 SessionComposerMount 按身份 keyed:切会话草稿正�
     mounted.dispose()
   })
 
+  test("U04 附件「重新读取」接在还没发的草稿后面,不把草稿换掉", async () => {
+    installApi()
+    const drafts = createComposerDraftStash()
+    const identity = () => identityFor("A")
+    const key = identityKey(identity())!
+    const [editRequest, setEditRequest] = createSignal<
+      { identityKey: string; revision: number; text: string; keepDraft?: boolean } | undefined
+    >(undefined)
+    const mounted = mount(() => createComponent(SessionComposerMount, { identity, projects: keyedProjects, dock: dockApi, drafts, editRequest }))
+    await flush()
+    type(ta(mounted.host)!, "尚未发送的草稿")
+    await flush()
+
+    setEditRequest({ identityKey: key, revision: 1, text: "请读取 报告.pdf", keepDraft: true })
+    await flush()
+    expect(ta(mounted.host)!.value).toBe("尚未发送的草稿\n请读取 报告.pdf")
+    mounted.dispose()
+  })
+
   test("⑤ #862 同一身份对象刷新不重挂 composer,正在输入的草稿留在原实例", async () => {
     installApi()
     const drafts = createComposerDraftStash()

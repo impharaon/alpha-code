@@ -10,7 +10,8 @@ export type AutomationSchedule =
   | { kind: "interval"; everyMinutes: number; tz?: string }
   | { kind: "once"; at: string; tz?: string } // ISO 时间戳(A1 UI 不产,实体预留)
 
-export type AutomationRunStatus = "ok" | "failed" | "timeout" | "skipped-overlap" | "skipped-cap"
+/** stopped = 用户在运行中点了「停止本次」(不算失败,不计入连败熔断,不发完成通知)。 */
+export type AutomationRunStatus = "ok" | "failed" | "timeout" | "stopped" | "skipped-overlap" | "skipped-cap"
 
 /**
  * 这次运行可打开的结果在哪(DESIGN-v033-plugins-preview-office §4.9,`#1951`):
@@ -67,6 +68,22 @@ export interface AutomationTask {
 }
 
 /**
+ * 任务详情里一行的改动(逐行自动保存)。只带这一行改了什么;main 在自动化改动队列里把它叠到写盘这一刻的那条任务上,
+ * 不拿 renderer 手里的旧副本整条写回(否则前一行还在等平台时改的后一行会把前一行改回去)。
+ * `permission` 连带决定无人值守用哪个助手(只读 / 可改文件)。
+ */
+export type AutomationEdit = {
+  name?: string
+  prompt?: string
+  schedule?: AutomationSchedule
+  execution?: "local" | "cloud"
+  projectDir?: string
+  permission?: "readonly" | "standard"
+  notify?: boolean
+  maxDurationMin?: number
+}
+
+/**
  * [#1001] 存储层拒绝一个任务时的**本地结构码**(main 铸,经 IPC 原样带到 renderer,由那里唯一有
  * i18n 的一层选文案;英文 reason 只进日志)。刻意用 kebab + `automation-` 前缀:平台分类码是 snake,
  * 桌面传输伪码不带这个前缀,三个域结构上不相交。renderer 的文案表以本类型为键,漏一个码 typecheck 即红。
@@ -89,6 +106,9 @@ export type AutomationRunNowErrorCode =
   | "automation-run-busy" // 另一个任务在运行(全局并发 1)
   | "automation-run-daily-cap" // 今日已达每日上限
 
+/** 「停止本次」被拒的本地结构码:这条任务此刻没有在本机运行(已跑完,或从未开始)。 */
+export type AutomationStopErrorCode = "automation-stop-not-running"
+
 /** [#1592] 「用 AI 解析」失败的本地结构码;原始报错只进日志。 */
 export type AutomationParseErrorCode =
   | "automation-parse-no-schedule" // 模型没给出可用的周期
@@ -106,6 +126,11 @@ export interface AutomationGlobalState {
   pausedAll: boolean
   /** 全局 dailyRunCap 记账:日期(YYYY-MM-DD,本地)+ 当日已运行次数。 */
   runCount: { date: string; count: number }
+  /**
+   * 全部暂停 / 恢复做了一半、又没能改回原状态的云端定时任务:平台日程 id → 它此刻在平台上是否开着。
+   * 记在本机(重启后仍在),平台清单回读成功或下一次全部暂停 / 恢复完全做成后清掉;在那之前界面按这里的开 / 停显示。
+   */
+  uncompensated?: Record<string, boolean>
 }
 
 const automationAgents = Object.keys(AUTOMATION_PROFILES) as AutomationAgentID[]
@@ -122,3 +147,26 @@ export const AUTOMATION_DEFAULTS = {
   /** A2:连败熔断阈值(连续 failed/timeout 次数)。 */
   failureBreaker: 3,
 } as const
+
+/**
+ * 把任务详情一行的改动叠到这条任务上(main 在改动队列里用;组件测试的桩用同一个函数)。edit 里没有的字段一律不动,
+ * 形状不对的值交给存储层校验(loud)。
+ */
+export function applyAutomationEdit(task: AutomationTask, edit: AutomationEdit): AutomationTask {
+  const change: AutomationEdit = edit && typeof edit === "object" ? edit : {}
+  return {
+    ...task,
+    ...(change.name !== undefined ? { name: change.name } : {}),
+    ...(change.prompt !== undefined ? { prompt: change.prompt } : {}),
+    ...(change.schedule !== undefined ? { schedule: change.schedule } : {}),
+    ...(change.execution !== undefined ? { execution: change.execution } : {}),
+    ...(change.permission !== undefined ? { permissionProfile: change.permission } : {}),
+    target: {
+      ...task.target,
+      ...(change.projectDir !== undefined ? { projectDir: change.projectDir } : {}),
+      ...(change.permission !== undefined ? { agent: change.permission === "standard" ? AUTOMATION_DEFAULTS.agentStandard : AUTOMATION_DEFAULTS.agent } : {}),
+    },
+    ...(change.notify !== undefined ? { notify: { ...task.notify, system: change.notify } } : {}),
+    ...(change.maxDurationMin !== undefined ? { budget: { ...task.budget, maxDurationMin: change.maxDurationMin } } : {}),
+  }
+}

@@ -977,124 +977,31 @@ button.a-media-row:focus-visible {
   overflow-wrap: anywhere;
 }
 
-/* ── 本回合改动汇总(S2,design ④ .diffsum 帧) ─────────────────────────── */
-.a-diffsum {
+/* ── 本轮产出(#timeline-rich-blocks `.turn-files` / `.ui-filepill`,样式在设计系统) ─────────── */
+.a-turn-files {
   align-self: flex-start;
   width: 100%;
   max-width: 760px;
-  overflow: hidden;
-  border: 1px solid var(--a-border);
-  border-radius: var(--a-radius-lg);
-  background: var(--a-surface);
-  box-shadow: var(--a-edge-light);
 }
 
-.a-diffsum-head {
-  display: flex;
-  gap: 10px;
-  align-items: center;
-  width: 100%;
-  padding: 9px 12px;
-  border: 0;
-  background: transparent;
-  color: var(--a-text);
-  font-family: inherit;
-  font-size: var(--a-text-sm);
-  text-align: left;
-  cursor: pointer;
-}
-
-.a-diffsum-head:hover {
-  background: var(--a-bg-subtle);
-}
-
-.a-diffsum-head:focus-visible {
-  outline: none;
-  box-shadow: inset var(--a-ring-focus);
-}
-
-.a-diffsum-head b {
-  font-weight: var(--a-weight-medium);
-}
-
-.a-diffsum-head .a-tc-chev {
-  margin-left: auto;
-}
-
-.a-diffsum-ico {
-  display: grid;
+.a-turn-files .ui-filepill > svg {
   flex: none;
-  place-items: center;
-  width: 23px;
-  height: 23px;
-  border-radius: var(--a-radius-sm);
-  background: var(--a-tool-list);
-  color: var(--a-text-on-accent);
-}
-
-.a-diffsum-ico svg {
-  width: 13px;
-  height: 13px;
+  width: 16px;
+  height: 16px;
   fill: none;
-  stroke: currentColor;
+  stroke: var(--a-text-tertiary);
   stroke-width: 1.7;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
 
-.a-diffsum-body {
-  padding: 4px;
-  border-top: 1px solid var(--a-border-faint);
+.a-turn-files .ui-filepill .ellipsis {
+  min-width: 0;
 }
 
-.a-diffsum-row {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-  width: 100%;
-  padding: 4px 8px;
-  border: 0;
-  border-radius: var(--a-radius-sm);
-  background: transparent;
-  color: var(--a-text-secondary);
-  font-family: inherit;
-  font-size: var(--a-text-sm);
-  text-align: left;
-}
-
-button.a-diffsum-row {
-  cursor: pointer;
-}
-
-button.a-diffsum-row:hover {
-  background: var(--a-bg-subtle);
-}
-
-button.a-diffsum-row:focus-visible {
-  outline: none;
-  box-shadow: inset var(--a-ring-focus);
-}
-
-.a-diffsum-row > svg {
+.a-turn-files .ui-filepill .sz {
   flex: none;
-  width: 14px;
-  height: 14px;
-  fill: none;
-  stroke: var(--a-tool-read);
-  stroke-width: 1.7;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-
-.a-diffsum-row .a-tc-stat {
-  margin-left: auto;
-}
-
-.a-diffsum-row .a-diffsum-go {
-  flex: none;
-  width: 12px;
-  height: 12px;
-  stroke: var(--a-accent);
+  white-space: nowrap;
 }
 
 /* ── 关键帧与 reduced-motion 关断 ────────────────────────────────────────── */

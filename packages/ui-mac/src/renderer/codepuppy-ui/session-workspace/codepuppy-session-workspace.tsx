@@ -121,6 +121,8 @@ export function CodePuppySessionWorkspace(props: { projects: CodePuppyProjectsAp
       revision: ++composerRequestRevision,
       text: t("codepuppy.attach.readRequest", { name: staged.name }),
       attachments: [stagedComposerAttachment(staged, identity.directory)],
+      // U04:接在还没发的草稿后面,不把它换掉。
+      keepDraft: true,
     })
   }
   // `#1958`:输入框评论标签的跳回 —— 展开右栏、选中审查页签,把审查面带到那一行(过期评论只到文件卡)。

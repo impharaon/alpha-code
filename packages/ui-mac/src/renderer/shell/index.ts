@@ -1,6 +1,6 @@
 // shell 层公开入口(ADR-056 决定 3)。集成车道在 renderer/index.tsx 里用 RootShell + ShellRoutes + AppShell 取代 AppInterface。
 export { AppShell, SHELL_MODULES, type AppShellProps } from "./app-shell"
-export { RootShell, EngineGate, ShellRoutes, WorkspaceTerminal, PluginSessionLifecycle, type RootShellProps } from "./root"
+export { RootShell, EngineGate, AuthErrorNotice, ShellRoutes, WorkspaceTerminal, PluginSessionLifecycle, type RootShellProps } from "./root"
 export { resolveShellRoute, type ShellRouteOutcome } from "./routes"
 export { notificationFor, type ShellNotification } from "./notifications"
 export { setShellMode, shellMode, openSettingsSection, settingsSectionNow } from "./mode"

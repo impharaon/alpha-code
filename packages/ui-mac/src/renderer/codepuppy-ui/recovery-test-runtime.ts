@@ -1,3 +1,6 @@
 export { createComponent } from "solid-js"
 export { render } from "solid-js/web"
 export { RecoverySurface } from "./RecoverySurface"
+export { RuntimeRecoveryHost } from "./RuntimeRecoveryHost"
+export { SurfaceBoundary } from "./surface-boundary"
+export { modalPresent } from "./modal-presence"

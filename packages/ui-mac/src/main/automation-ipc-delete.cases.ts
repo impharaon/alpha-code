@@ -33,7 +33,7 @@ import { expect, mock, test } from "bun:test"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import { join } from "node:path"
-import type { AutomationTask } from "../shared/automation-types"
+import { AUTOMATION_DEFAULTS, type AutomationTask } from "../shared/automation-types"
 
 const BASE = "https://cloud.invalid"
 const ROOT = fs.mkdtempSync(join(os.tmpdir(), "codepuppy-963-"))
@@ -57,6 +57,8 @@ mock.module("./logging", () => ({ getLogger: () => ({ log: () => {}, warn: () =>
 mock.module("./codepuppy-installs", () => ({ codepuppyGlobalRoot: () => ROOT }))
 mock.module("./codepuppy-user-workspace", () => ({ ensureUserWorkspaceDir: () => {}, mirrorRunArtifacts: () => {} }))
 mock.module("./automation-scheduler", () => ({
+  automationRunningSince: () => null,
+  stopAutomationRun: () => ({ ok: false, code: "automation-stop-not-running", reason: "unused" }),
   getPlannedFireAt: () => null,
   isAutomationRunning: () => false,
   rearmAutomations: () => {},
@@ -76,11 +78,17 @@ mock.module("./codepuppy-cloud-jobs", () => ({
 
 /** 每次出网的 (method, path);响应从队列取,空队列 = 500 兜底(测试必须显式排响应)。 */
 const wire: Array<{ method: string; path: string }> = []
-const responses: Array<{ status: number; body: string }> = []
+/** 写请求的正文(U01 判平台那条被设成停还是开)。 */
+const sent: Array<{ method: string; path: string; body: unknown }> = []
+/** `during`:请求到了、回话之前做的事(在等平台的那几秒里记下一次运行,或一直等到测试放行)。 */
+const responses: Array<{ status: number; body: string; during?: () => unknown }> = []
 
 globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
   wire.push({ method: init?.method ?? "GET", path: new URL(typeof input === "string" ? input : input.toString()).pathname })
+  if (typeof init?.body === "string")
+    sent.push({ method: init.method ?? "GET", path: new URL(typeof input === "string" ? input : input.toString()).pathname, body: JSON.parse(init.body) })
   const next = responses.shift() ?? { status: 500, body: JSON.stringify({ error: "unqueued response" }) }
+  await next.during?.()
   return new Response(next.body, { status: next.status })
 }) as typeof fetch
 
@@ -279,4 +287,295 @@ test("[#1001] 云端注册成功但本机保存失败 ⇒ 返回本地结构码,
     { method: "POST", path: "/v1/cloud/schedules" },
     { method: "DELETE", path: "/v1/cloud/schedules/sched_new_1001" },
   ])
+})
+
+// ── U01 「全部暂停」也要停住云端定时任务 ─────────────────────────────────────────────────
+// 云端任务在平台上按时跑,本机调度器管不到它;过去「全部暂停」只写本机的暂停态 ⇒ 界面显示已暂停,
+// 云端照跑照花钱。判据按平台收到的写请求正文 + 磁盘上的暂停态判。
+
+const STATE_FILE = join(ROOT, "state", "automations", "_state.json")
+const pausedOnDisk = (): boolean => fs.existsSync(STATE_FILE) && JSON.parse(fs.readFileSync(STATE_FILE, "utf8")).pausedAll === true
+const scheduleOf = (id: string, enabled = true) =>
+  JSON.stringify({ id, name: "x", cron: "0 9 * * *", enabled, next_fire_at: 0, last_job_id: null, consecutive_failures: 0, disabled_reason: null })
+/** 平台上那几条此刻的开 / 停(批量开停先读它)。 */
+const platformList = (...schedules: Array<[string, boolean]>) =>
+  JSON.stringify({ schedules: schedules.map(([id, enabled]) => JSON.parse(scheduleOf(id, enabled))) })
+
+/** 清掉前面用例留下的任务(它们带着云端 id),让「全部暂停」波及的集合只含本用例种下的。 */
+function clearTasks(): void {
+  const dir = join(ROOT, "state", "automations")
+  for (const name of fs.existsSync(dir) ? fs.readdirSync(dir) : []) fs.rmSync(join(dir, name))
+}
+
+test("[U01] 全部暂停 ⇒ 每个开着的云端定时任务都在平台上停住;恢复 ⇒ 重新开起来,停用的那条不动", async () => {
+  clearTasks()
+  seed("auto-u01-on", "sched_u01_on")
+  const off = auto.saveAutomation(taskOf("auto-u01-off", { cloudScheduleId: "sched_u01_off", enabled: false }))
+  if (!off.ok) throw new Error(off.reason)
+  const local = auto.saveAutomation(taskOf("auto-u01-local", { execution: "local" }))
+  if (!local.ok) throw new Error(local.reason)
+
+  wire.length = 0
+  sent.length = 0
+  responses.push({ status: 200, body: platformList(["sched_u01_on", true], ["sched_u01_off", false]) })
+  responses.push({ status: 200, body: scheduleOf("sched_u01_on") })
+  expect(await invoke("automations-pause-all", true)).toEqual({ ok: true })
+  expect(sent).toEqual([{ method: "PATCH", path: "/v1/cloud/schedules/sched_u01_on", body: { enabled: false } }])
+  expect(pausedOnDisk()).toBe(true)
+
+  sent.length = 0
+  responses.push({ status: 200, body: platformList(["sched_u01_on", false], ["sched_u01_off", false]) })
+  responses.push({ status: 200, body: scheduleOf("sched_u01_on") })
+  expect(await invoke("automations-pause-all", false)).toEqual({ ok: true })
+  expect(sent).toEqual([{ method: "PATCH", path: "/v1/cloud/schedules/sched_u01_on", body: { enabled: true } }])
+  expect(pausedOnDisk()).toBe(false)
+})
+
+test("[U01] 有一条云端任务停不住 ⇒ 不显示成已暂停,已停住的那条退回去,返回带 code", async () => {
+  clearTasks()
+  seed("auto-u01-a", "sched_u01_a")
+  seed("auto-u01-b", "sched_u01_b")
+
+  sent.length = 0
+  responses.push({ status: 200, body: platformList(["sched_u01_a", true], ["sched_u01_b", true]) })
+  responses.push({ status: 200, body: scheduleOf("sched_u01_a") })
+  responses.push({ status: 503, body: JSON.stringify({ error: "schedules unavailable" }) })
+  responses.push({ status: 200, body: scheduleOf("sched_u01_a") })
+  expect(await invoke("automations-pause-all", true)).toEqual({ ok: false, reason: "云端状态更新失败:http-503", code: "http-503", uncompensated: [] })
+  expect(pausedOnDisk()).toBe(false)
+  // 两条都要求停 → 第二条失败 → 已停住的第一条按原样开回去(不留一条在平台上悄悄停着)。顺序随列表,不钉死哪条先。
+  const calls = sent.map((x) => [x.path.split("/").pop(), (x.body as { enabled: boolean }).enabled] as const)
+  expect(calls.slice(0, 2).map(([id]) => id).sort()).toEqual(["sched_u01_a", "sched_u01_b"])
+  expect(calls.map(([, enabled]) => enabled)).toEqual([false, false, true])
+  expect(calls[2][0]).toBe(calls[0][0])
+})
+
+test("[U01] 全部暂停期间打开一条云端任务、或保存一条云端任务 ⇒ 平台那条仍是停的,本机记下开着", async () => {
+  clearTasks()
+  auto.writeAutomationState({ ...auto.readAutomationState(), pausedAll: true })
+  const off = auto.saveAutomation(taskOf("auto-u01-toggle", { cloudScheduleId: "sched_u01_toggle", enabled: false }))
+  if (!off.ok) throw new Error(off.reason)
+
+  sent.length = 0
+  responses.push({ status: 200, body: scheduleOf("sched_u01_toggle") })
+  expect(await invoke("automations-toggle", "auto-u01-toggle", true)).toEqual({ ok: true })
+  expect(sent).toEqual([{ method: "PATCH", path: "/v1/cloud/schedules/sched_u01_toggle", body: { enabled: false } }])
+  expect(auto.getAutomation("auto-u01-toggle")?.enabled).toBe(true)
+
+  sent.length = 0
+  responses.push({ status: 200, body: scheduleOf("sched_u01_new") })
+  expect(await invoke("automations-save", taskOf("auto-u01-new"))).toEqual({ ok: true })
+  expect(sent.map((x) => [x.method, (x.body as { enabled: boolean }).enabled])).toEqual([["POST", false]])
+  expect(auto.getAutomation("auto-u01-new")?.enabled).toBe(true)
+  auto.writeAutomationState({ ...auto.readAutomationState(), pausedAll: false })
+})
+
+// ── U02 编辑器保存不回写打开时的旧运行记录 ───────────────────────────────────────────────
+// 编辑器拿的是打开那一刻的任务快照;打开期间又跑了一次(或熔断停用了),保存时把快照里的旧
+// lastRun / history / 启停态写回去 ⇒ 新的运行记录被抹掉。判据按磁盘文件判。
+
+test("[U02] 编辑期间又跑了一次 ⇒ 保存只改编辑过的字段,新运行记录与熔断停用都留着", async () => {
+  clearTasks()
+  const older = { at: "2026-12-01T09:00:00.000Z", status: "ok" as const, summary: "old run" }
+  const opened = taskOf("auto-u02", { execution: "local", lastRun: older, history: [older] })
+  const seeded = auto.saveAutomation(opened)
+  if (!seeded.ok) throw new Error(seeded.reason)
+  // 编辑器开着时,调度器又跑完一次且连败熔断(scheduler 的落账路径:重读 → 叠加 → 写回)。
+  const newer = { at: "2026-12-02T09:00:00.000Z", status: "failed" as const, summary: "new run" }
+  const ran = auto.saveAutomation({ ...opened, lastRun: newer, history: [newer, older], enabled: false, disabledReason: "consecutive_failures" })
+  if (!ran.ok) throw new Error(ran.reason)
+
+  // 编辑器拿打开时的快照改了名字和指令后保存(快照里还是旧 lastRun / history / enabled)。
+  expect(await invoke("automations-save", { ...opened, name: "Renamed", prompt: "New prompt" })).toEqual({ ok: true })
+
+  const onDiskTask = JSON.parse(fs.readFileSync(join(ROOT, "state", "automations", "auto-u02.json"), "utf8")) as AutomationTask
+  expect(onDiskTask.name).toBe("Renamed")
+  expect(onDiskTask.prompt).toBe("New prompt")
+  expect(onDiskTask.lastRun?.summary).toBe("new run")
+  expect(onDiskTask.history?.map((h) => h.summary)).toEqual(["new run", "old run"])
+  expect(onDiskTask.enabled).toBe(false)
+  expect(onDiskTask.disabledReason).toBe("consecutive_failures")
+})
+
+// ── 复审:自动化的改动在 main 里一个接一个做,等完云端后重读磁盘再写 ───────────────────────────
+// 每个改动都要等平台回话;两件改动交错时,后一件读到的是前一件改之前的状态,等之前读的旧副本写回去会抹掉
+// 等待期间记下的运行。判据按平台收到的请求正文与磁盘文件判。
+
+const tick = async () => {
+  for (let i = 0; i < 5; i++) await new Promise((resolve) => setTimeout(resolve, 0))
+}
+
+test("[复审 1] 保存云端任务时,等平台回话的那几秒里刚记下一次运行 ⇒ 那次运行留着", async () => {
+  clearTasks()
+  seed("auto-r1", "sched_r1")
+  const ran = { at: "2026-12-03T09:00:00.000Z", status: "ok" as const, summary: "ran while saving", target: { kind: "cloud-job" as const, jobId: "job_r1" } }
+  responses.push({
+    status: 200,
+    body: scheduleOf("sched_r1"),
+    // 云端拉回 / 调度器在这时记下一次运行(它们的落账路径:重读 → 叠加 → 写回)。
+    during: () => {
+      const fresh = auto.getAutomation("auto-r1")!
+      const w = auto.saveAutomation({ ...fresh, lastRun: ran, history: [ran] })
+      if (!w.ok) throw new Error(w.reason)
+    },
+  })
+  expect(await invoke("automations-save", { ...taskOf("auto-r1", { cloudScheduleId: "sched_r1" }), name: "Renamed" })).toEqual({ ok: true })
+  const onDiskTask = JSON.parse(fs.readFileSync(join(ROOT, "state", "automations", "auto-r1.json"), "utf8")) as AutomationTask
+  expect(onDiskTask.name).toBe("Renamed")
+  expect(onDiskTask.lastRun?.summary).toBe("ran while saving")
+  expect(onDiskTask.history?.map((h) => h.summary)).toEqual(["ran while saving"])
+})
+
+test("[复审 2] 全部暂停途中保存一条新的云端任务 ⇒ 等暂停做完再保存,平台上那条是停的", async () => {
+  clearTasks()
+  seed("auto-r2-a", "sched_r2_a")
+  let release!: () => void
+  const held = new Promise<void>((resolve) => (release = resolve))
+  sent.length = 0
+  responses.push({ status: 200, body: platformList(["sched_r2_a", true]), during: () => held })
+  responses.push({ status: 200, body: scheduleOf("sched_r2_a") })
+  responses.push({ status: 200, body: scheduleOf("sched_r2_new") })
+  const pausing = invoke("automations-pause-all", true)
+  await tick()
+  const saving = invoke("automations-save", taskOf("auto-r2-new"))
+  await tick()
+  release()
+  expect(await pausing).toEqual({ ok: true })
+  expect(await saving).toEqual({ ok: true })
+  expect(sent.map((x) => [x.method, x.path.split("/").pop(), (x.body as { enabled?: boolean }).enabled])).toEqual([
+    ["PATCH", "sched_r2_a", false],
+    ["POST", "schedules", false],
+  ])
+  expect(pausedOnDisk()).toBe(true)
+  auto.writeAutomationState({ ...auto.readAutomationState(), pausedAll: false })
+})
+
+test("[复审 3] 全部暂停:平台上本来就停着的那条不动;另一条停不住时也不会把它「退回」成开着", async () => {
+  clearTasks()
+  seed("auto-r3-a", "sched_r3_a")
+  seed("auto-r3-b", "sched_r3_b")
+  sent.length = 0
+  responses.push({ status: 200, body: platformList(["sched_r3_a", false], ["sched_r3_b", true]) })
+  responses.push({ status: 503, body: JSON.stringify({ error: "schedules unavailable" }) })
+  expect(await invoke("automations-pause-all", true)).toEqual({ ok: false, reason: "云端状态更新失败:http-503", code: "http-503", uncompensated: [] })
+  expect(sent).toEqual([{ method: "PATCH", path: "/v1/cloud/schedules/sched_r3_b", body: { enabled: false } }])
+  expect(pausedOnDisk()).toBe(false)
+})
+
+test("[复审 4] 改一条已在平台上的云端任务(改名)⇒ 不动平台上的开 / 停", async () => {
+  clearTasks()
+  seed("auto-r4", "sched_r4")
+  sent.length = 0
+  responses.push({ status: 200, body: scheduleOf("sched_r4", false) })
+  expect(await invoke("automations-save", { ...taskOf("auto-r4", { cloudScheduleId: "sched_r4" }), name: "Renamed" })).toEqual({ ok: true })
+  expect(sent).toHaveLength(1)
+  expect(sent[0]!.method).toBe("PATCH")
+  expect((sent[0]!.body as { name: string }).name).toBe("Renamed")
+  expect("enabled" in (sent[0]!.body as object)).toBe(false)
+})
+
+test("[复审 5] 恢复时一条开不起来、已开的那条又改不回去 ⇒ 返回没改回的那条,本机仍记着暂停", async () => {
+  clearTasks()
+  auto.writeAutomationState({ ...auto.readAutomationState(), pausedAll: true })
+  seed("auto-r5-a", "sched_r5_a")
+  seed("auto-r5-b", "sched_r5_b")
+  sent.length = 0
+  responses.push({ status: 200, body: platformList(["sched_r5_a", false], ["sched_r5_b", false]) })
+  responses.push({ status: 200, body: scheduleOf("sched_r5_a") })
+  responses.push({ status: 503, body: JSON.stringify({ error: "schedules unavailable" }) })
+  responses.push({ status: 503, body: JSON.stringify({ error: "schedules unavailable" }) })
+  const result = (await invoke("automations-pause-all", false)) as { ok: boolean; code?: string; uncompensated?: string[] }
+  const first = sent[0]!.path.split("/").pop()
+  expect(sent.map((x) => [x.path.split("/").pop(), (x.body as { enabled: boolean }).enabled])).toEqual([
+    [first, true],
+    [sent[1]!.path.split("/").pop(), true],
+    [first, false],
+  ])
+  expect(result).toMatchObject({ ok: false, code: "http-503", uncompensated: [first] })
+  expect(pausedOnDisk()).toBe(true)
+  auto.writeAutomationState({ ...auto.readAutomationState(), pausedAll: false })
+})
+
+// ── 复审 2-1:任务详情逐行自动保存,每行只送自己的改动 ─────────────────────────────────────────────
+// 过去每行把 renderer 手里的整条任务写回:改名还在等平台时又改了时间,第二次带着旧名字,两次都显示成功,
+// 名字却退回去了。现在 main 在改动队列里把这一行的改动叠到写盘这一刻的那条任务上。
+
+test("[复审 2-1] 改名还在等平台时又改了时间 ⇒ 两次都成功,名字与时间都是新的", async () => {
+  clearTasks()
+  seed("auto-e1", "sched_e1")
+  let release!: () => void
+  const held = new Promise<void>((resolve) => (release = resolve))
+  sent.length = 0
+  responses.push({ status: 200, body: scheduleOf("sched_e1"), during: () => held })
+  responses.push({ status: 200, body: scheduleOf("sched_e1") })
+  const renaming = invoke("automations-edit", "auto-e1", { name: "Renamed" })
+  await tick()
+  const retiming = invoke("automations-edit", "auto-e1", { schedule: { kind: "cron", expr: "0 10 * * *" } })
+  await tick()
+  release()
+  expect(await renaming).toEqual({ ok: true })
+  expect(await retiming).toEqual({ ok: true })
+  const onDiskTask = JSON.parse(fs.readFileSync(join(ROOT, "state", "automations", "auto-e1.json"), "utf8")) as AutomationTask
+  expect(onDiskTask.name).toBe("Renamed")
+  expect(onDiskTask.schedule).toEqual({ kind: "cron", expr: "0 10 * * *" })
+  expect(sent.map((x) => (x.body as { name: string }).name)).toEqual(["Renamed", "Renamed"])
+})
+
+test("[复审 2-1] 一行的改动只动那一行:权限改成自动连带换成可写的助手;通知开关不碰权限;任务已删除 ⇒ 不落盘", async () => {
+  clearTasks()
+  expect(auto.saveAutomation(taskOf("auto-e2", { execution: "local" })).ok).toBe(true)
+  expect(await invoke("automations-edit", "auto-e2", { notify: false })).toEqual({ ok: true })
+  let stored = auto.getAutomation("auto-e2")!
+  expect(stored.notify.system).toBe(false)
+  expect(stored.permissionProfile).toBe("readonly")
+  expect(stored.target.agent).toBe(AUTOMATION_DEFAULTS.agent)
+  expect(await invoke("automations-edit", "auto-e2", { permission: "standard" })).toEqual({ ok: true })
+  stored = auto.getAutomation("auto-e2")!
+  expect(stored.permissionProfile).toBe("standard")
+  expect(stored.target).toEqual({ projectDir: ROOT, agent: AUTOMATION_DEFAULTS.agentStandard })
+  expect(stored.notify.system).toBe(false)
+  expect(((await invoke("automations-edit", "auto-gone", { name: "x" })) as { ok: boolean }).ok).toBe(false)
+  expect(onDisk("auto-gone")).toBe(false)
+})
+
+// ── 复审 2-4 续:没改回去的那几条记在本机状态里(重启后仍在),回读成功或全部暂停 / 恢复完全做成后清掉 ─────────
+// 过去只记在窗口内存里:重启后平台回读仍失败,本机的「全部暂停」又把在平台上开着的那条写成已暂停。
+
+test("[复审 2-4] 全部恢复做了一半:没改回去的那条写进本机状态(重启后清单仍带着);回读失败不清,回读成功才清", async () => {
+  clearTasks()
+  auto.writeAutomationState({ ...auto.readAutomationState(), pausedAll: true })
+  seed("auto-u-a", "sched_u_a")
+  seed("auto-u-b", "sched_u_b")
+  sent.length = 0
+  responses.push({ status: 200, body: platformList(["sched_u_a", false], ["sched_u_b", false]) })
+  responses.push({ status: 200, body: scheduleOf("sched_u_a") })
+  responses.push({ status: 503, body: JSON.stringify({ error: "schedules unavailable" }) })
+  responses.push({ status: 503, body: JSON.stringify({ error: "schedules unavailable" }) })
+  const result = (await invoke("automations-pause-all", false)) as { ok: boolean; uncompensated?: string[] }
+  const first = sent[0]!.path.split("/").pop()!
+  expect(result).toMatchObject({ ok: false, uncompensated: [first] })
+  // 落在磁盘上的状态文件里:重启后读到的还是它。
+  expect(JSON.parse(fs.readFileSync(STATE_FILE, "utf8")).uncompensated).toEqual({ [first]: true })
+  expect(((await invoke("automations-list")) as { state: { uncompensated?: Record<string, boolean> } }).state.uncompensated).toEqual({ [first]: true })
+
+  responses.push({ status: 503, body: JSON.stringify({ error: "schedules unavailable" }) })
+  expect(((await invoke("automations-cloud-sync")) as { schedules: unknown }).schedules).toBeNull()
+  expect(auto.readAutomationState().uncompensated, "回读失败就清掉了").toEqual({ [first]: true })
+
+  responses.push({ status: 200, body: platformList(["sched_u_a", true], ["sched_u_b", false]) })
+  expect(((await invoke("automations-cloud-sync")) as { schedules: unknown }).schedules).not.toBeNull()
+  expect(auto.readAutomationState().uncompensated ?? {}).toEqual({})
+  auto.writeAutomationState({ ...auto.readAutomationState(), pausedAll: false })
+})
+
+test("[复审 2-4] 全部暂停 / 恢复完全做成 ⇒ 之前记着的没改回去的那几条清掉", async () => {
+  clearTasks()
+  auto.writeAutomationState({ ...auto.readAutomationState(), pausedAll: false, uncompensated: { sched_old: false } })
+  seed("auto-u-c", "sched_u_c")
+  responses.push({ status: 200, body: platformList(["sched_u_c", true]) })
+  responses.push({ status: 200, body: scheduleOf("sched_u_c", false) })
+  expect(await invoke("automations-pause-all", true)).toEqual({ ok: true })
+  expect(auto.readAutomationState().uncompensated ?? {}).toEqual({})
+  expect(pausedOnDisk()).toBe(true)
+  auto.writeAutomationState({ ...auto.readAutomationState(), pausedAll: false })
 })

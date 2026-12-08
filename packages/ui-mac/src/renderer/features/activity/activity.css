@@ -1,13 +1,14 @@
 /* 顶栏活动胶囊(样张 #topbar-activity)。只用令牌。 */
-/* 宽度跟随设计系统弹层(.ui-popover);主窗口不设最小宽度,极窄时也不越出视口(§4.17,`#1975`)。 */
+/* 弹层宽 384、内边距 6(样张 #topbar-activity);主窗口不设最小宽度,极窄时也不越出视口(§4.17,`#1975`)。 */
+.ui-popover:has(> .cp-activity) { width: 384px; max-width: calc(100vw - 24px); padding: 6px; }
 .cp-activity { display: flex; flex-direction: column; gap: var(--a-space-2); max-width: calc(100vw - 24px); }
-.cp-activity__list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--a-space-2); }
-.cp-activity__row { display: flex; align-items: flex-start; gap: var(--a-space-2); }
-.cp-activity__body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: var(--a-space-1); }
-.cp-activity__title { font-size: var(--a-text-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cp-activity__meta { display: flex; flex-wrap: wrap; gap: var(--a-space-2); font-size: var(--a-text-xs); color: var(--a-text-secondary); }
+.cp-activity__list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.cp-activity__body { min-width: 0; }
+.cp-activity__title { min-width: 0; }
+.cp-activity__meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--a-space-2); }
 .cp-activity__num { font-variant-numeric: tabular-nums; }
-.cp-activity__error { color: var(--a-text-secondary); }
 .cp-activity__actions { display: flex; gap: var(--a-space-1); flex: none; }
 .cp-activity__section { font-size: var(--a-text-xs); color: var(--a-text-tertiary); padding-top: var(--a-space-1); }
-.cp-activity__trigger { display: inline-flex; align-items: center; gap: var(--a-space-2); }
+/* #topbar-activity 行:标题过长省略,不挤走「云端」;进度条在说明下面。 */
+.cp-activity__title .ellipsis { min-width: 0; }
+.cp-activity__bar { margin-top: var(--a-space-2); }

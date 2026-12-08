@@ -3,7 +3,7 @@
 import type { JSX } from "solid-js"
 import { render } from "solid-js/web"
 import "../src/renderer/design-system/components.css"
-import { Button, PageScaffold, QuotaMeter, Select, SettingGroup, SettingRow, disabledReason } from "../src/renderer/design-system"
+import { Button, PageScaffold, QuotaMeter, Select, SettingGroup, SettingRow, StackedMeter, disabledReason } from "../src/renderer/design-system"
 import { AccountUsagePage } from "../src/renderer/features/account"
 import { ModelsProvidersPage } from "../src/renderer/features/models"
 import { createSettingsStore, SettingsPage } from "../src/renderer/features/settings"
@@ -62,6 +62,25 @@ function Primitives() {
           }
         />
       </SettingGroup>
+      {/* #2000 分段占用条:上下文弹层的竖排图例(数字一列靠右)与本机存储的横排图例(四类一行)。 */}
+      <div style={{ width: "320px" }} data-stacked="rows">
+        <StackedMeter
+          label="上下文占用"
+          total={200_000}
+          segments={[{ label: "规则与记忆", value: 18_000 }, { label: "技能", value: 4_000 }, { label: "对话", value: 66_000 }]}
+          format={(value) => `${(value / 10_000).toFixed(1)} 万`}
+          remaining="剩余"
+        />
+      </div>
+      <div style={{ width: "592px" }} data-stacked="columns">
+        <StackedMeter
+          label="本机存储占用"
+          total={8_400}
+          segments={[{ label: "会话记录", value: 3_900 }, { label: "扩展与组件", value: 2_600 }, { label: "缓存", value: 1_200 }, { label: "备份", value: 700 }]}
+          format={(value) => `${(value / 1000).toFixed(1)} GB`}
+          legend="columns"
+        />
+      </div>
     </div>
   )
 }

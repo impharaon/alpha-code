@@ -200,3 +200,30 @@ test("账户与用量:额度条并排在余额卡里;刻度字不出图、不压
     await page.close()
   }
 })
+
+// #2000 分段占用条(上下文弹层、本机存储):段宽按占比、依次取图表色;竖排图例数字一列右对齐,横排图例四类一行、各占一列。
+test("分段占用条:段宽按占比、颜色各不相同;竖排图例数字右对齐成一列;横排图例四类在一行", async () => {
+  const page = await openScene("primitives", { width: 900, height: 1400 })
+  try {
+    const box = await page.evaluate(() => {
+      const rows = document.querySelector<HTMLElement>("[data-stacked='rows']")!
+      const bar = rows.querySelector<HTMLElement>(".ui-meter-bar")!
+      const barWidth = bar.getBoundingClientRect().width
+      const segments = [...bar.querySelectorAll<HTMLElement>("i")]
+      const values = [...rows.querySelectorAll<HTMLElement>(".ui-legend b")].map((node) => Math.round(node.getBoundingClientRect().right))
+      const columns = document.querySelector<HTMLElement>("[data-stacked='columns']")!
+      const labels = [...columns.querySelectorAll<HTMLElement>(".ui-legend > span")].map((node) => node.getBoundingClientRect())
+      return {
+        ratios: segments.map((segment) => Math.round((segment.getBoundingClientRect().width / barWidth) * 100)),
+        colors: new Set(segments.map((segment) => getComputedStyle(segment).backgroundColor)).size,
+        valuesRightAligned: new Set(values).size === 1 && values[0] === Math.round(rows.getBoundingClientRect().right),
+        oneRow: labels.every((label) => Math.abs(label.top - labels[0]!.top) < 1),
+        ascending: labels.every((label, index) => index === 0 || label.left > labels[index - 1]!.right),
+      }
+    })
+    // 段与段之间有 2px 缝,所以按整数百分比看:9% / 2% / 33%。
+    expect(box).toEqual({ ratios: [9, 2, 33], colors: 3, valuesRightAligned: true, oneRow: true, ascending: true })
+  } finally {
+    await page.close()
+  }
+})

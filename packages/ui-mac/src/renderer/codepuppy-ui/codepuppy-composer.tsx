@@ -126,7 +126,7 @@ import { t } from "../i18n"
 import { markStartupTimeline } from "../startup-timeline"
 import { subscribeRuntimeRecovery, subscribeSseReconnected } from "../runtime-recovery"
 import { reconcileAuthSnapshot, subscribeAuthState } from "../auth-recovery"
-import { accountSummary, readAccountSummary } from "../account-summary"
+import { accountSummary, currentAccountSummary, readAccountSummary } from "../account-summary"
 import { catalogFailureReason, createCatalogRefreshHealth, retryCatalogRefresh } from "./catalog-refresh-health"
 import "./codepuppy-composer.css"
 
@@ -1699,8 +1699,9 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
           let recovering = false
           const classify = (summary: Awaited<ReturnType<typeof readSummary>>) =>
             summary.status === "error" ? ("recovering" as const) : accountResultState(summary.data)
-          function readSummary() {
-            return readState(readAccountSummary())
+          // #2000 F6:第一次读可以用刚取到的共享现值(每次切会话都会重新挂上输入框);重试一定重新取。
+          function readSummary(attempt: number) {
+            return readState(attempt === 1 ? currentAccountSummary() : readAccountSummary())
           }
           const resolved = await resolveAccountWithRetry({
             read: async (attempt) => {
@@ -1710,7 +1711,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
                 homeAccountMarkCount++
                 markStartupTimeline("renderer.home.account_summary.start", { attempt, chain: seq })
               }
-              const summary = await readSummary()
+              const summary = await readSummary(attempt)
               if (markAccount)
                 markStartupTimeline("renderer.home.account_summary.end", {
                   attempt,

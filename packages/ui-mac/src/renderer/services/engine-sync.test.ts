@@ -924,6 +924,31 @@ describe("engine sync reconnect (#1918)", () => {
   })
 })
 
+// #2000 F6:切回一个读过、事件流一直连着的会话,不再整页重读消息(事件已让 store 保持现值);断过线之后再打开才重读。
+// 红在 08c18a2c30:每次打开都重读并整份替换。
+describe("#2000 F6: switching back to a session", () => {
+  test("does not read its messages again while the event stream stayed connected; after a reconnect it does", async () => {
+    ;(globalThis as { window?: unknown }).window ??= new EventTarget()
+    const engine = fakeEngine()
+    const T = "ses_2"
+    engine.state.sessions = [sessionInfo(S), sessionInfo(T)]
+    const { sync } = await connected(engine, async () => {})
+    const reads = (id: string) => engine.calls.filter((call) => call.path === `/api/session/${id}/message`).length
+    await sync.session.open(S)
+    await sync.session.open(T)
+    await sync.session.open(S)
+    expect(reads(S)).toBe(1)
+    expect(sync.session.loaded(S)).toBe(true)
+
+    const before = engine.subscriptions()
+    engine.drop()
+    await waitFor(() => engine.subscriptions() > before && sync.global.connected, "resubscribed")
+    await sync.session.open(S)
+    expect(reads(S)).toBe(2)
+    sync.dispose()
+  })
+})
+
 // #2000 F5 / D2:引擎关掉一个目录(空闲回收)时,只有窗口正看着的那个立刻重新引导;别的目录等再看到它才引导(重新引导 = 把它重新起起来)。
 // 看着的目录每隔一段续一次租约(打到那个目录的 RPC),引擎的空闲清理就不收走它。
 // 红在 08c18a2c30:store 认识的每个目录一被关掉就重新引导,没有租约。

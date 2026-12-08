@@ -158,6 +158,8 @@ type Child = {
   state: DirectoryState
   setState: SetStoreFunction<DirectoryState>
   loaded: Set<string>
+  /** #2000 F6:读过消息、此后事件流一直连着的会话 —— 切回来时 store 里的就是现值,不再整页重读、整份替换。重连时清空。 */
+  current: Set<string>
   settled: Set<string>
   asked: Map<string, { sessionID: string; id: string }>
   /** 停靠区登记过的会话(引用计数):引导时连它们的整棵子树一起读回(§4.1)。 */
@@ -215,7 +217,7 @@ export function createEngineSync(input: {
     const existing = children.get(directory)
     if (existing) return existing
     const [state, setState] = createStore(emptyDirectory())
-    const created: Child = { state, setState, loaded: new Set(), settled: new Set(), asked: new Map(), trees: new Map(), covered: new Set(), generation: 0 }
+    const created: Child = { state, setState, loaded: new Set(), current: new Set(), settled: new Set(), asked: new Map(), trees: new Map(), covered: new Set(), generation: 0 }
     children.set(directory, created)
     void bootstrap(directory)
     return created
@@ -357,10 +359,12 @@ export function createEngineSync(input: {
           if (page.diff) draft.session_diff[sessionID] = page.diff
         }),
       )
+      target.current.add(sessionID)
       setPaging(sessionID, { next: page.next, loading: false })
     } catch (error) {
       if (!isNotFound(error)) throw error
       target.loaded.delete(sessionID)
+      target.current.delete(sessionID)
       setGlobal("sessionNotFound", { directory, sessionID })
     }
   }
@@ -389,6 +393,8 @@ export function createEngineSync(input: {
     const directory = known ?? (await client.directories.of(sessionID).catch((error) => (isNotFound(error) ? undefined : Promise.reject(error))))
     if (!directory) return setGlobal("sessionNotFound", { directory: "", sessionID })
     client.directories.remember(sessionID, directory)
+    // #2000 F6:切回一个读过、事件一直跟着的会话不重读(重试走 syncSession,照旧重读)。
+    if (children.get(directory)?.current.has(sessionID)) return
     await syncSession(directory, sessionID)
   }
 
@@ -423,6 +429,8 @@ export function createEngineSync(input: {
       // DESIGN-v033-core-reliability §4.1 规则 8:连上了 ⇒ 下次断开从 1 秒重新退避;不是第一次连上 ⇒ 告诉停跑的消费链传输已恢复。
       backoff = 1_000
       if (everConnected) notifySseReconnected()
+      // #2000 F6:断过线就可能漏了事件,读过的会话下次打开时重读。
+      if (everConnected) for (const target of children.values()) target.current.clear()
       everConnected = true
       void refreshProjects()
       // #2000 F5:引擎关掉过、还没再看的目录不在这里起它,再看它时才引导。

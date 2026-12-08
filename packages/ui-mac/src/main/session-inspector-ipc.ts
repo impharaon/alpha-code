@@ -43,6 +43,18 @@ async function allMessages(client: Inspectable, sessionID: string): Promise<Mess
 
 const assistants = (messages: Message[]) => messages.filter((message): message is Extract<Message, { type: "assistant" }> => message.type === "assistant")
 
+/** #2000 F6:水位只要最近一次报了用量的回复 —— 从最新往前读,读到就停,不把整段对话搬进 main。 */
+async function latestMeasuredReply(client: Inspectable, sessionID: string) {
+  let cursor: string | undefined
+  do {
+    const page = await client.message.list({ sessionID, limit: 20, ...(cursor ? { cursor } : { order: "desc" as const }) })
+    const found = assistants(page.data).find((reply) => reply.tokens)
+    if (found) return found
+    cursor = page.cursor?.next ?? undefined
+  } while (cursor)
+  return undefined
+}
+
 export function sessionStatsOf(session: Session, messages: Message[]): Extract<SessionStatsResult, { ok: true }> {
   const replies = assistants(messages)
   const sum = (pick: (tokens: NonNullable<(typeof replies)[number]["tokens"]>) => number) => replies.reduce((total, reply) => total + (reply.tokens ? pick(reply.tokens) : 0), 0)
@@ -125,13 +137,12 @@ export function createSessionInspector(deps: {
       const memoryBytes = Buffer.byteLength(readMemoryContext(deps.memoryContextDir(), ref.directory))
       if (memoryBytes) sources.push({ kind: "memory", id: "memory-context", label: "长期记忆", bytes: memoryBytes })
       const location = { location: { directory: ref.directory } }
-      const [skills, models, messages] = await Promise.all([
+      const [skills, models, last] = await Promise.all([
         client.skill.list(location).then((page) => page.data, () => []),
         client.model.list(location).then((page) => page.data, () => []),
-        allMessages(client, ref.sessionID).catch(() => [] as Message[]),
+        latestMeasuredReply(client, ref.sessionID).catch(() => undefined),
       ])
       for (const skill of skills) sources.push({ kind: "skill", id: skill.id, label: skill.name, bytes: bytesOf(`${skill.name}${skill.description ?? ""}`) })
-      const last = assistants(messages).filter((reply) => reply.tokens).at(-1)
       const usedTokens = last?.tokens ? last.tokens.input + last.tokens.cache.read : 0
       const modelRef = last?.model ?? session.model
       const model = modelRef ? models.find((entry) => entry.providerID === modelRef.providerID && (entry.id === modelRef.id || entry.modelID === modelRef.id)) : undefined

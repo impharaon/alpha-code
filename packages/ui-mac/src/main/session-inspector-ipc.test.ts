@@ -32,16 +32,28 @@ const MESSAGES = [
 ] as never[]
 const SESSION = { id: "ses_1", title: "Q3 留存", time: { created: 100, updated: 200 }, model: { id: "m-1", providerID: "p" } } as never
 
-function engine(overrides: { missing?: boolean } = {}) {
+/** Pages like the engine: `order: "desc"` starts at the newest message, a cursor continues in that direction. */
+function pages(messages: never[], size: number, reads: Array<{ order?: string; cursor?: string }>) {
+  return async (input: { limit?: number; order?: "asc" | "desc"; cursor?: string }) => {
+    reads.push({ order: input.order, cursor: input.cursor })
+    const [direction, from] = input.cursor ? (JSON.parse(input.cursor) as ["asc" | "desc", number]) : [input.order ?? "asc", 0]
+    const ordered = direction === "desc" ? [...messages].reverse() : messages
+    const limit = Math.min(input.limit ?? size, size)
+    const data = ordered.slice(from, from + limit)
+    return { data, cursor: from + limit < ordered.length ? { next: JSON.stringify([direction, from + limit]) } : {} }
+  }
+}
+
+function engine(overrides: { missing?: boolean; messages?: never[]; reads?: Array<{ order?: string; cursor?: string }> } = {}) {
   return {
     session: { get: async () => (overrides.missing ? Promise.reject(new Error("404")) : SESSION) },
-    message: { list: async () => ({ data: MESSAGES, cursor: {} }) },
+    message: { list: pages(overrides.messages ?? MESSAGES, 200, overrides.reads ?? []) },
     skill: { list: async () => ({ data: [{ id: "sk-1", name: "代码审查", description: "审 diff", path: "/x", content: "long" }] }) },
     model: { list: async () => ({ data: [{ id: "p/m-1", modelID: "m-1", providerID: "p", limit: { context: 200_000, output: 8000 } }] }) },
   } as never
 }
 
-function setup(overrides: { missing?: boolean; save?: string | null; running?: boolean } = {}) {
+function setup(overrides: { missing?: boolean; save?: string | null; running?: boolean; messages?: never[]; reads?: Array<{ order?: string; cursor?: string }> } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "cp-inspect-"))
   const identity = path.join(root, "identity.md")
   fs.writeFileSync(identity, "你是 Code Puppy。")
@@ -81,6 +93,19 @@ test("context breakdown lists injected rules, project memory and skills with byt
     windowTokens: 200_000,
   })
   expect(await setup({ running: false }).inspector.contextBreakdown({ directory: "/repo", sessionID: "ses_1" })).toMatchObject({ ok: false, code: "unavailable" })
+})
+
+// #2000 F6:切到一段长对话时,水位只读最新一页(找到最近一次报了用量的回复就停)。红在 08c18a2c30:从头逐页读完整段对话。
+test("the context meter reads only the newest page of a long conversation", async () => {
+  const long = Array.from({ length: 600 }, (_, index) =>
+    index % 2 === 0
+      ? { type: "user", id: `u${index}`, time: { created: index }, text: "继续" }
+      : { type: "assistant", id: `a${index}`, time: { created: index }, agent: "build", model: { id: "m-1", providerID: "p" }, content: [], tokens: tokens(index, 1, 0) },
+  ) as never[]
+  const reads: Array<{ order?: string; cursor?: string }> = []
+  const result = await setup({ messages: long, reads }).inspector.contextBreakdown({ directory: "/repo", sessionID: "ses_1" })
+  expect(result).toMatchObject({ ok: true, usedTokens: 599 })
+  expect(reads).toEqual([{ order: "desc", cursor: undefined }])
 })
 
 test("memory bytes are what reaches the conversation: header-only files count 0, the 所有项目 file and the project file add up", async () => {

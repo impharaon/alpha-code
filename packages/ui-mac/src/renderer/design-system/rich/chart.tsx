@@ -253,7 +253,7 @@ export type MeterSegment = { label: string; value: number }
 
 /**
  * 分段占用条(#2000 样张:上下文的规则 / 技能 / 对话,本机存储的各类占用):一条条按顺序取图表色,剩下的是底色;
- * 图例逐段写名字与数(`format` 由调用方给单位),`remaining` 给了就多一行「剩余」。`legend="columns"` 排成一行几列。
+ * 图例逐段写名字与数(`format` 由调用方给单位),`remaining` 给了就多一行「剩余」。`legend="columns"` 排成一行几列,每列「名字 数」在同一行。
  */
 export function StackedMeter(props: {
   label: string
@@ -279,30 +279,55 @@ export function StackedMeter(props: {
       >
         <For each={props.segments}>{(segment, index) => <i data-segment={segment.label} style={{ width: width(segment.value), background: chartColor(index()) }} />}</For>
       </div>
-      <div class={`ui-legend ${props.legend === "columns" ? "cols" : "rows"}`} aria-hidden="true">
-        <For each={props.segments}>
-          {(segment, index) => (
-            <>
+      <Show
+        when={props.legend === "columns"}
+        fallback={
+          <div class="ui-legend rows" aria-hidden="true">
+            <For each={props.segments}>
+              {(segment, index) => (
+                <>
+                  <span>
+                    <i style={{ background: chartColor(index()) }} />
+                    {segment.label}
+                  </span>
+                  <b class="num">{props.format(segment.value)}</b>
+                </>
+              )}
+            </For>
+            <Show when={props.remaining}>
+              {(label) => (
+                <>
+                  <span>
+                    <i class="rest" />
+                    {label()}
+                  </span>
+                  <b class="num">{props.format(Math.max(props.total - used(), 0))}</b>
+                </>
+              )}
+            </Show>
+          </div>
+        }
+      >
+        {/* 横排(样张 #settings-memory-storage 本机存储):一类一列,名字与数在同一行。 */}
+        <div class="ui-legend cols" aria-hidden="true">
+          <For each={props.segments}>
+            {(segment, index) => (
               <span>
                 <i style={{ background: chartColor(index()) }} />
-                {segment.label}
+                {segment.label} <b class="num">{props.format(segment.value)}</b>
               </span>
-              <b class="num">{props.format(segment.value)}</b>
-            </>
-          )}
-        </For>
-        <Show when={props.remaining}>
-          {(label) => (
-            <>
+            )}
+          </For>
+          <Show when={props.remaining}>
+            {(label) => (
               <span>
                 <i class="rest" />
-                {label()}
+                {label()} <b class="num">{props.format(Math.max(props.total - used(), 0))}</b>
               </span>
-              <b class="num">{props.format(Math.max(props.total - used(), 0))}</b>
-            </>
-          )}
-        </Show>
-      </div>
+            )}
+          </Show>
+        </div>
+      </Show>
     </div>
   )
 }

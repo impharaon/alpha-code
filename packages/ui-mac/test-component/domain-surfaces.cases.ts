@@ -741,8 +741,8 @@ describe("MemoryStoragePage 与 ContextMeter", () => {
     await flush(30)
     // 本机存储:总量在标题行,四类按顺序分段。
     expect(text(host.querySelector("[data-storage-total]"))).toBe("7.8 GB")
-    expect([...host.querySelectorAll(".cp-storage__usage .ui-legend > span")].map(text)).toEqual(["会话记录", "扩展与组件", "缓存", "备份"])
-    expect(text(host.querySelector(".cp-storage__usage .ui-legend"))).toContain("3.6 GB")
+    // 样张:图例四列,每列「名字 数」在一起。
+    expect([...host.querySelectorAll(".cp-storage__usage .ui-legend > span")].map(text)).toEqual(["会话记录 3.6 GB", "扩展与组件 2.4 GB", "缓存 1.1 GB", "备份 668 MB"])
     const cacheRow = [...host.querySelectorAll(".sr-row")].find((row) => text(row).startsWith("可回收的缓存"))!
     expect(text(cacheRow)).toContain("12 个可回收 · 共 3,204 个 · 4 个刚用过,先留着 · 已安装的扩展不受影响")
     expect(host.querySelector(".ui-kv")).toBeNull()

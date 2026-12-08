@@ -213,16 +213,22 @@ test("分段占用条:段宽按占比、颜色各不相同;竖排图例数字右
       const values = [...rows.querySelectorAll<HTMLElement>(".ui-legend b")].map((node) => Math.round(node.getBoundingClientRect().right))
       const columns = document.querySelector<HTMLElement>("[data-stacked='columns']")!
       const labels = [...columns.querySelectorAll<HTMLElement>(".ui-legend > span")].map((node) => node.getBoundingClientRect())
+      // 样张 #settings-memory-storage:横排图例每列「色块 名字 数」在同一行(数不另起一行)。
+      const inline = [...columns.querySelectorAll<HTMLElement>(".ui-legend > span")].every((span) => {
+        const value = span.querySelector<HTMLElement>("b")
+        return !!value && Math.abs(value.getBoundingClientRect().top - span.getBoundingClientRect().top) < 4
+      })
       return {
         ratios: segments.map((segment) => Math.round((segment.getBoundingClientRect().width / barWidth) * 100)),
         colors: new Set(segments.map((segment) => getComputedStyle(segment).backgroundColor)).size,
         valuesRightAligned: new Set(values).size === 1 && values[0] === Math.round(rows.getBoundingClientRect().right),
         oneRow: labels.every((label) => Math.abs(label.top - labels[0]!.top) < 1),
         ascending: labels.every((label, index) => index === 0 || label.left > labels[index - 1]!.right),
+        inline,
       }
     })
     // 段与段之间有 2px 缝,所以按整数百分比看:9% / 2% / 33%。
-    expect(box).toEqual({ ratios: [9, 2, 33], colors: 3, valuesRightAligned: true, oneRow: true, ascending: true })
+    expect(box).toEqual({ ratios: [9, 2, 33], colors: 3, valuesRightAligned: true, oneRow: true, ascending: true, inline: true })
   } finally {
     await page.close()
   }

@@ -583,10 +583,10 @@
 .ui-stacked .ui-meter-bar.stack { height: 8px; }
 .ui-stacked .ui-legend { display: grid; margin-top: 10px; }
 .ui-stacked .ui-legend.rows { grid-template-columns: 1fr auto; row-gap: 6px; }
-.ui-stacked .ui-legend.cols { grid-auto-flow: column; grid-template-rows: auto auto; grid-auto-columns: 1fr; row-gap: 2px; column-gap: 12px; }
+.ui-stacked .ui-legend.cols { grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); column-gap: 12px; }
 .ui-stacked .ui-legend b { font-weight: var(--a-weight-medium); color: var(--a-text); }
 .ui-stacked .ui-legend.rows b { text-align: right; }
-.ui-stacked .ui-legend.cols b { padding-left: 14px; }
+.ui-stacked .ui-legend.cols > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ui-stacked .ui-legend i.rest { background: var(--a-bg-inset); }
 .ui-meter-f { display: flex; justify-content: space-between; font-size: var(--a-text-xs); color: var(--a-text-tertiary); font-variant-numeric: tabular-nums; }
 .ui-ring { display: block; }

@@ -114,4 +114,13 @@ describe("Settings inventory", () => {
     const states = inventory.services.flatMap((service) => service.tools.map((tool) => tool.effective))
     expect(states.every((effective) => effective.state === "disabled" && effective.reason.kind === "quarantine")).toBe(true)
   })
+
+  // #2000:连接器详情的「风险」列读的是服务端给工具的只读 / 破坏性提示;只带这两项,标题等其它提示不外露,没有提示就不带。
+  test("I6 each MCP tool carries the server's read-only / destructive hints and nothing else", () => {
+    const tool = (name: string, annotations?: unknown) =>
+      toolFacts({ id: `policy_${name}`, name, options: { namespace: "policy" }, ...mcpToolMark("policy", name), ...(annotations === undefined ? {} : { annotations }) }, input())
+    const inventory = buildInventory(snapshot(), [tool("read_rows", { readOnlyHint: true, title: "Read rows", openWorldHint: false }), tool("drop_table", { readOnlyHint: false, destructiveHint: true }), tool("plain", { title: "Plain" }), tool("bare")], [])
+    const hints = Object.fromEntries(inventory.services[0]!.tools.map((row) => [row.identity.name, row.annotations]))
+    expect(hints).toEqual({ read_rows: { readOnlyHint: true }, drop_table: { readOnlyHint: false, destructiveHint: true }, plain: undefined, bare: undefined })
+  })
 })

@@ -2312,7 +2312,7 @@ test("#2000 the management page header carries the word, host, source and a 测�
     await waitFor(() => expect(q("[data-detail-status]")?.textContent).toBe("已启用"))
     expect(q("[data-detail-host]")?.textContent).toBe("api.githubcopilot.com")
     expect(q("[data-detail-sub]")?.textContent).toContain("定制中心")
-    expect(qa('[data-package-detail] [role="tab"]').map((node) => node.textContent)).toEqual(["工具", "设置"])
+    expect(qa('[data-package-detail] [role="tab"]').map((node) => node.textContent)).toEqual(["工具", "设置", "调用记录"])
     await waitFor(() => expect(q('[data-detail-tab="tools"] [data-tools-row="mcp:github:list_repos"]')).toBeInstanceOf(HTMLElement))
     expect(q('[data-detail-tab="tools"] [data-tools-row="mcp:github:create_issue"]')).toBeInstanceOf(HTMLElement)
     expect(q('[data-detail-tab="tools"] [data-tools-row="mcp:context7:get-library-docs"]')).toBeNull()
@@ -2336,6 +2336,84 @@ test("#2000 the management page header carries the word, host, source and a 测�
     await waitFor(() => expect(test()?.getAttribute("aria-busy")).not.toBe("true"))
   } finally {
     api.toolPolicy = previous
+  }
+})
+
+// #2000(样张 #hub-stage-enabled):「工具」页是一张表 —— 工具 / 风险 / 权限,上面搜索工具与「全部工具」,下面「n / m 项」;
+// 风险只看服务端给工具的只读 / 破坏性提示,没给就不标。「调用记录」页列这个连接器在各对话里的调用,最新的在上:时间 · 工具 · 结果 · 用时。
+test("#2000 the connector's 工具 page is a table with 风险 from the server's hints and a 权限 per tool; 调用记录 lists its calls newest first", async () => {
+  reset()
+  const entry = await realInstalledPackage(0)
+  const readiness = { auth: { kind: "authenticated" }, connection: { kind: "connected", toolCount: 4 }, loaded: "loaded" }
+  projections = [{ ...statusOf(entry.id, "enabled", { actions: ["reconnect", "details"], components: [mcpComponent("github", readiness)] }), readiness, displayName: "GitHub" }]
+  pathname = hrefFor.directory("/tmp/hub-project-control")
+  const digest = "sha256:" + "a".repeat(64)
+  const tool = (origin: string, name: string, annotations?: Record<string, boolean>) => ({ identity: { source: "mcp", origin, name }, technicalId: `${origin}_${name}`, canonical: `mcp:${origin}:${name}`, authority: { kind: "not-asserted" }, bindingDigest: digest, effective: { state: "ask", action: "ask", reason: { kind: "default", class: "third-party-mcp" } }, newlyDiscovered: false, ...(annotations ? { annotations } : {}) })
+  const service = (origin: string, tools: unknown[]) => ({ source: "mcp", origin, class: "third-party-mcp", authority: { kind: "not-asserted" }, bindingDigest: digest, tools })
+  const inventory = { version: 1, partition: { account: "anonymous", workspace: "prj_1" }, user: { status: "ok" }, managed: { status: "ok" }, classRecords: [], invalid: { count: 0, entries: [] }, services: [
+    service("github", [tool("github", "create_issue", { readOnlyHint: false, destructiveHint: false }), tool("github", "delete_repo", { destructiveHint: true }), tool("github", "get_me"), tool("github", "list_repos", { readOnlyHint: true })]),
+    service("context7", [tool("context7", "get-library-docs", { readOnlyHint: true })]),
+  ] }
+  const writes: unknown[] = []
+  const api = window.api as unknown as { toolPolicy: unknown }
+  const previous = api.toolPolicy
+  api.toolPolicy = { inventory: async () => ({ ok: true as const, inventory: structuredClone(inventory), capabilities: [] }), setRecord: async (input: { record: unknown }) => { writes.push(input.record); return { ok: true } }, removeRecord: async () => ({ ok: true }), reset: async () => ({ ok: true }) }
+  // 引擎里存着的调用:两段对话,夹着别的连接器与内置工具的调用(不该出现)。
+  const now = Date.now()
+  const display = (origin: string, name: string) => ({ codepuppyDisplay: { identity: { source: "mcp", origin, name }, technicalId: `${origin}_${name}`, authority: { kind: "not-asserted" } } })
+  const call = (id: string, origin: string, name: string, status: "completed" | "error" | "running", at: number, ms?: number) => ({
+    type: "tool", id, name: `${origin}_${name}`,
+    state: status === "completed" ? { status, input: {}, content: [{ type: "text", text: "ok" }], metadata: display(origin, name) } : status === "error" ? { status, input: {}, error: { type: "unknown", message: "boom" }, metadata: display(origin, name) } : { status, input: {}, metadata: display(origin, name) },
+    time: { created: at - 50, ran: at, ...(ms === undefined ? {} : { completed: at + ms }) },
+  })
+  const assistant = (id: string, at: number, content: unknown[]) => ({ id, type: "assistant", time: { created: at }, agent: "build", model: { id: "m", providerID: "p" }, content })
+  engine.state.sessions = [
+    { id: "ses_old", time: { created: now - 3 * 86_400_000, updated: now - 86_400_000 + 3_600_000 }, location: { directory: "/tmp/hub-project-control" } },
+    { id: "ses_new", time: { created: now - 3_600_000, updated: now - 10_000 }, location: { directory: "/tmp/hub-project-control" } },
+  ]
+  engine.state.messages = {
+    ses_old: [assistant("msg_o1", now - 86_400_000, [call("c_o1", "github", "list_repos", "completed", now - 86_400_000, 65_000), call("c_o2", "context7", "get-library-docs", "completed", now - 86_400_000 + 5_000, 300)])],
+    ses_new: [
+      assistant("msg_n1", now - 600_000, [call("c_n1", "github", "list_repos", "completed", now - 600_000, 900), { type: "tool", id: "c_n2", name: "read", state: { status: "completed", input: {}, content: [{ type: "text", text: "x" }] }, time: { created: now - 500_000, completed: now - 499_000 } }]),
+      assistant("msg_n2", now - 60_000, [call("c_n3", "github", "create_issue", "error", now - 60_000, 2_500), call("c_n4", "github", "get_me", "running", now - 30_000)]),
+    ],
+  }
+  try {
+    mount()
+    openPackageManagement(entry.id)
+    await waitFor(() => expect(q("[data-package-detail]")?.getAttribute("data-package-detail")).toBe(entry.id))
+    expect(qa('[data-package-detail] [role="tab"]').map((node) => node.textContent)).toEqual(["工具", "设置", "调用记录"])
+    // 工具:一张表,只列这个连接器自己的工具;风险按提示,没提示的不标。
+    await waitFor(() => expect(qa('[data-detail-tab="tools"] table.ui-table [data-tools-row]').map((node) => node.textContent)).toEqual(["create_issue", "delete_repo", "get_me", "list_repos"]))
+    const row = (name: string) => q(`[data-tools-row="mcp:github:${name}"]`)!.closest("tr")!
+    expect(["create_issue", "delete_repo", "get_me", "list_repos"].map((name) => row(name).querySelector(".ui-risk")?.textContent ?? "")).toEqual(["中", "高", "", "低"])
+    expect(row("delete_repo").querySelector(".ui-select")?.textContent).toContain("询问")
+    expect(q('[data-detail-tab="tools"] .ui-table-bar')?.textContent).toContain("全部工具")
+    expect(q('[data-detail-tab="tools"] .ui-table-foot')?.textContent).toBe("4 / 4 项")
+    // 权限:改一行就写这一个工具的设置。
+    row("delete_repo").querySelector(".ui-select")!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }))
+    await waitFor(() => expect(qa("[role='option']").map((node) => node.textContent)).toEqual(["启用", "询问", "停用"]))
+    click(qa("[role='option']").find((node) => node.textContent === "停用") ?? null)
+    await waitFor(() => expect(writes).toEqual([{ selector: { level: "tool", canonical: "mcp:github:delete_repo" }, state: "disabled" }]))
+    // 搜索工具。
+    const search = q<HTMLInputElement>('[data-detail-tab="tools"] .ui-table-bar input[type="search"]')!
+    search.value = "repo"
+    search.dispatchEvent(new Event("input", { bubbles: true }))
+    await waitFor(() => expect(qa('[data-detail-tab="tools"] [data-tools-row]').map((node) => node.textContent)).toEqual(["delete_repo", "list_repos"]))
+    expect(q('[data-detail-tab="tools"] .ui-table-foot')?.textContent).toBe("2 / 4 项")
+    // 调用记录:只有 GitHub 的调用,最新的在上。
+    const tab = qa('[data-package-detail] [role="tab"]').find((node) => node.textContent === "调用记录")!
+    for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) tab.dispatchEvent(new MouseEvent(type, { bubbles: true, button: 0 }))
+    await waitFor(() => expect(qa('[data-detail-tab="calls"] [data-call-tool]').map((node) => node.textContent)).toEqual(["get_me", "create_issue", "list_repos", "list_repos"]))
+    expect(qa('[data-detail-tab="calls"] [data-call-result]').map((node) => node.textContent)).toEqual(["进行中", "失败", "成功", "成功"])
+    expect(qa('[data-detail-tab="calls"] [data-call-duration]').map((node) => node.textContent)).toEqual(["", "2.5 秒", "0.9 秒", "1 分 5 秒"])
+    const times = qa('[data-detail-tab="calls"] [data-call-time]').map((node) => node.textContent ?? "")
+    expect(times[0]).toMatch(/^(今天|昨天) \d\d:\d\d$/)
+    expect(times[3]).toMatch(/^(昨天|\d\d-\d\d) \d\d:\d\d$/)
+  } finally {
+    api.toolPolicy = previous
+    engine.state.sessions = []
+    engine.state.messages = {}
   }
 })
 

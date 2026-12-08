@@ -36,7 +36,7 @@ import type {
   ToolPolicyWriteResult,
 } from "../../shared/tool-policy-wire"
 import { Button } from "./Button"
-import { Button as DSButton, DataTable, SegmentedControl } from "../design-system"
+import { Button as DSButton, DataTable, RiskTag, SearchInput, SegmentedControl, Select as DSSelect, type RiskLevel } from "../design-system"
 import { actionVerbKey } from "./PermissionDialog"
 import { rovingKey, rovingTabIndex } from "./roving-focus"
 import { t } from "../i18n"
@@ -97,6 +97,19 @@ function reasonCopy(reason: EffectiveToolPolicyV1["reason"]): string {
       return t("codepuppy.settings.toolsReasonInvalid")
   }
 }
+
+/**
+ * #2000(样张 #hub-stage-enabled 的「风险」列):只看服务端给工具的提示 —— 明说破坏性 ⇒ 高;明说只读 ⇒ 低;
+ * 明说不是破坏性 ⇒ 中;什么都没说 ⇒ 不标。这只是显示,授权判决不读它。
+ */
+export function toolRiskLevel(annotations: ToolPolicyInventoryToolV1["annotations"]): Exclude<RiskLevel, "unknown"> | undefined {
+  if (annotations?.destructiveHint === true) return "high"
+  if (annotations?.readOnlyHint === true) return "low"
+  if (annotations?.destructiveHint === false) return "mid"
+  return undefined
+}
+const riskWord = (level: Exclude<RiskLevel, "unknown">) =>
+  level === "high" ? t("codepuppy.settings.toolsRiskHigh") : level === "mid" ? t("codepuppy.settings.toolsRiskMid") : t("codepuppy.settings.toolsRiskLow")
 
 /** cap 永远压住用户层:这些原因下控件锁定(§4)。 */
 function lockedBy(reason: EffectiveToolPolicyV1["reason"]) {
@@ -681,6 +694,125 @@ export function CodePuppySettingsTools(props: {
     )
   }
 
+  // ── #2000 连接器详情的「工具」页(样张 #hub-stage-enabled):一张表 —— 工具 / 风险 / 权限;
+  // 表头搜索工具与「全部工具」(服务层设置),表尾「n / m 项」。写入走与设置页同一条 pick / setRecord。
+  const [toolQuery, setToolQuery] = createSignal("")
+  const stateOptions = (enableBlocked: boolean) =>
+    STATES.map((state) => ({ value: state, label: stateLabel(state), disabled: state === "enabled" && enableBlocked }))
+  const hubServices = createMemo(() => groups().flatMap((group) => group.services.map((service) => ({ service, group }))))
+  const hubTools = createMemo(() => hubServices().flatMap(({ service }) => service.tools))
+  const hubToolRows = createMemo(() => {
+    const query = toolQuery().trim().toLowerCase()
+    return hubTools()
+      .filter((item) => !query || item.identity.name.toLowerCase().includes(query))
+      .map((item) => ({ key: item.canonical, name: item.identity.name }))
+  })
+  const hubTool = (canonical: string) => hubTools().find((item) => item.canonical === canonical)
+
+  const ToolPermission = (cell: { tool: ToolPolicyInventoryToolV1 }) => {
+    const selector = (): ToolPolicySelector => ({ level: "tool", canonical: cell.tool.canonical })
+    const reason = () => cell.tool.effective.reason
+    const rebindLevel = () => {
+      const r = reason()
+      return r.kind === "binding-changed" ? r.level : undefined
+    }
+    return (
+      <Show
+        when={rebindLevel() === undefined}
+        fallback={
+          <Show when={rebindLevel() === "tool"}>
+            <DSButton
+              size="xs"
+              variant="secondary"
+              data-tools-reenable
+              disabled={readOnly() || isPending(keyOf(selector())) || cell.tool.bindingDigest === undefined}
+              onClick={() => cell.tool.bindingDigest !== undefined && setRecord({ selector: selector(), state: "enabled", bindingDigest: cell.tool.bindingDigest })}
+            >
+              {t("codepuppy.settings.toolsReenable")}
+            </DSButton>
+          </Show>
+        }
+      >
+        <DSSelect
+          size="sm"
+          hideLabel
+          label={cell.tool.identity.name}
+          value={cell.tool.record?.state ?? cell.tool.effective.state}
+          options={stateOptions(cell.tool.bindingDigest === undefined)}
+          disabled={lockedBy(reason()) || readOnly() || isPending(keyOf(selector()))}
+          onChange={(state) => pick(selector(), state, cell.tool.bindingDigest, cell.tool.record?.state)}
+        />
+      </Show>
+    )
+  }
+
+  const ServicePermission = (cell: { service: ToolPolicyInventoryServiceV1; group: Group; named: boolean }) => {
+    const selector = () => serviceSelector(cell.service)
+    const rebind = () => cell.service.tools.some((item) => item.effective.reason.kind === "binding-changed" && item.effective.reason.level === "service")
+    const inherited = (): ToolPolicyState => cell.group.record?.state ?? (cell.group.cls === "builtin" ? "enabled" : "ask")
+    return (
+      <span data-tools-service={`${cell.service.source}:${cell.service.origin}`}>
+        <span class="faint">{cell.named ? cell.service.origin : t("codepuppy.settings.toolsAll")}</span>
+        <Show
+          when={!rebind()}
+          fallback={
+            <DSButton
+              size="xs"
+              variant="secondary"
+              data-tools-reenable
+              disabled={readOnly() || isPending(keyOf(selector())) || cell.service.bindingDigest === undefined}
+              onClick={() => cell.service.bindingDigest !== undefined && setRecord({ selector: selector(), state: "enabled", bindingDigest: cell.service.bindingDigest })}
+            >
+              {t("codepuppy.settings.toolsReenable")}
+            </DSButton>
+          }
+        >
+          <DSSelect
+            size="sm"
+            hideLabel
+            label={t("codepuppy.settings.toolsServiceLabel", { name: cell.service.origin })}
+            value={cell.service.record?.state ?? inherited()}
+            options={stateOptions(cell.service.bindingDigest === undefined)}
+            disabled={readOnly() || isPending(keyOf(selector()))}
+            onChange={(state) => pick(selector(), state, cell.service.bindingDigest, cell.service.record?.state)}
+          />
+        </Show>
+      </span>
+    )
+  }
+
+  const HubToolsTable = () => (
+    <div data-tools-table>
+      <For each={hubServices()}>
+        {({ service }) => (
+          <>
+            <ConfirmBar forKey={keyOf(serviceSelector(service))} />
+            <RowAlert failureKey={keyOf(serviceSelector(service))} />
+          </>
+        )}
+      </For>
+      <For each={hubTools()}>{(item) => <RowAlert failureKey={keyOf({ level: "tool", canonical: item.canonical })} />}</For>
+      <DataTable
+        label={t("codepuppy.settings.toolsColumnTool")}
+        dense
+        title={<SearchInput label={t("codepuppy.settings.toolsSearch")} placeholder={t("codepuppy.settings.toolsSearch")} value={toolQuery()} onChange={setToolQuery} />}
+        actions={<For each={hubServices()}>{({ service, group }) => <ServicePermission service={service} group={group} named={hubServices().length > 1} />}</For>}
+        rows={hubToolRows()}
+        rowKey={(row) => row.key}
+        columns={[
+          { key: "name", label: t("codepuppy.settings.toolsColumnTool"), render: (row) => <span data-tools-row={row.key}>{row.name}</span> },
+          {
+            key: "risk",
+            label: t("codepuppy.settings.toolsColumnRisk"),
+            render: (row) => <Show when={toolRiskLevel(hubTool(row.key)?.annotations)}>{(level) => <RiskTag level={level()} label={riskWord(level())} />}</Show>,
+          },
+          { key: "state", label: t("codepuppy.settings.toolsColumnPermission"), render: (row) => <Show when={hubTool(row.key)}>{(item) => <ToolPermission tool={item()} />}</Show> },
+        ]}
+        footer={<span class="num">{t("codepuppy.settings.toolsShownCount", { shown: hubToolRows().length, total: hubTools().length })}</span>}
+      />
+    </div>
+  )
+
   const ServiceRow = (sr: { service: ToolPolicyInventoryServiceV1; index: number; group: Group }) => {
     const selector = () => serviceSelector(sr.service)
     const key = () => keyOf(selector())
@@ -913,7 +1045,10 @@ export function CodePuppySettingsTools(props: {
             {/* 整节只读时用 inert(而不是 aria-hidden):展开钮与 <details> summary 本身不是 disabled,
                 aria-hidden 只把它们从无障碍树里藏起来却仍可 Tab 到 —— 读屏用户会落在一个不宣告的控件上。 */}
             <div class={readOnly() ? "codepuppy-tools-dim" : undefined} inert={readOnly() ? true : undefined}>
-              <For each={groups()}>
+              <Show when={props.onlyServices}>
+                <HubToolsTable />
+              </Show>
+              <For each={props.onlyServices ? [] : groups()}>
                 {(group) => (
                   <div class="codepuppy-tools-group" data-tools-class={group.cls}>
                     <Show when={!props.onlyServices}>

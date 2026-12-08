@@ -24,6 +24,7 @@
 //   「新发现」徽标                           ⇒ `tools[].newlyDiscovered`(§3:无 broad override 的新动态工具)
 //   「计费:按用量 / 未知」                  ⇒ `tools[].billing`(缺失 ⇒ 显示「未知」,§8)
 //   「N 项注册身份无法核验」                 ⇒ `invalid.count`(owner 已裁:暴露计数;原因归开发者详情 ⇒ `invalid.entries[].detail`)
+//   #2000 连接器详情「风险」列               ⇒ `tools[].annotations`(MCP 服务端的 readOnlyHint / destructiveHint)
 import { Schema, Types } from "effect"
 import { ToolAuthority, ToolBillingFact, ToolIdentity, ToolIdentitySource } from "./tool-identity.js"
 import { BindingDigest, ToolClass, ToolPolicyPartition, ToolPolicyRecord, ToolPolicyState } from "./codepuppy-tool-policy.js"
@@ -63,6 +64,11 @@ export const ToolPolicyInventoryToolV1 = Schema.Struct({
   record: Schema.optional(ToolPolicyRecord),
   /** §3:没有适用 broad override 的新**动态**工具(mcp/plugin 类)⇒ Settings 标「新发现」。 */
   newlyDiscovered: Schema.Boolean,
+  /**
+   * #2000:MCP 服务端给这个工具的只读 / 破坏性提示(MCP ToolAnnotations,服务端自报、只是提示),连接器详情的「风险」列据此显示。
+   * 只带这两项;服务端两项都没给 ⇒ 缺席。它不参与任何授权判决。
+   */
+  annotations: Schema.optional(Schema.Struct({ readOnlyHint: Schema.optional(Schema.Boolean), destructiveHint: Schema.optional(Schema.Boolean) })),
 }).annotate({ identifier: "ToolPolicyInventoryToolV1" })
 export type ToolPolicyInventoryToolV1 = Types.DeepMutable<Schema.Schema.Type<typeof ToolPolicyInventoryToolV1>>
 

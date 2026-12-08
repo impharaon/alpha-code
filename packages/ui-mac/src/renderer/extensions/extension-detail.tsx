@@ -39,6 +39,8 @@ import { recoverHostCode } from "./runtime-plugins"
 import type { ConnectorAuthFailure } from "../../shared/extension-status-projection"
 import type { NativeSourceRowV1 } from "../../shared/native-source-view"
 import { PackageCapabilitiesSection } from "./package-capabilities"
+import { ConnectorCallLog } from "./connector-call-log"
+import type { EngineApi } from "../../shared/engine-types"
 
 /** What the detail page shows: a legacy catalog entry, a host-projected package, an engine agent
  *  (no catalog identity), or the injected platform cloud connector. */
@@ -171,6 +173,8 @@ export function InstalledPackageDetail(props: {
   stagePrompt?: "prompt_api_key" | "prompt_oauth"
   onStagePromptConsumed?: () => void
   onBack: () => void
+  /** #2000「调用记录」页读引擎存着的工具调用。 */
+  engine?: () => EngineApi | undefined
 }) {
   const presentation = () => installedPackagePresentation(props.pack)
   // §4.5 / R8:目录视图只管说明(没有 = null);已安装的能力只读包账本(读不出 = null,退回目录视图)。
@@ -320,7 +324,7 @@ export function InstalledPackageDetail(props: {
   // 有了两行状态,账户段里授权与「未填」的密钥交给它;已填的密钥、设置与版本仍在账户段里改。
   const accountItems = () => (stageShown() ? items().filter((item) => item.kind !== "mcp-oauth" && !(item.kind === "secret" && !item.saved)) : items())
   const headerWord = () => { const status = stageStatus(); return status ? extensionStatusWord(status) : undefined }
-  const [detailTab, setDetailTab] = createSignal<"tools" | "settings">("tools")
+  const [detailTab, setDetailTab] = createSignal<"tools" | "settings" | "calls">("tools")
   // 「测试连接」= 已启用且连着工具时的重连;点过之后在连接进行中一直转圈,落定后放下。
   const testable = () => { const status = stageStatus(); return !!status && status.display.state === "enabled" && status.display.actions.includes("reconnect") || testHeld() }
   const [testHeld, setTestHeld] = createSignal(false)
@@ -479,7 +483,7 @@ export function InstalledPackageDetail(props: {
         {(status) => <PackageStageStatus status={status()} credential={credential()} busy={stageBusy()} onAction={(action) => runStageAction(action)} hideTest />}
       </Show>
       <Show when={stageError()}>{(message) => <div data-stage-error=""><InlineNotice tone="error">{message()}</InlineNotice></div>}</Show>
-      {/* #2000(样张 #hub-stage-status):「工具」与「设置」两页,取代原来的账户 / 权限 / 能力 / 关于四段。
+      {/* #2000(样张 #hub-stage-status / #hub-stage-enabled):「工具」「设置」「调用记录」三页,取代原来的账户 / 权限 / 能力 / 关于四段。
           包里没有工具(只有技能、助手)就没有「工具」页,直接是设置。 */}
       <Show when={hasTools()} fallback={settingsPage()}>
         <Tabs
@@ -503,6 +507,17 @@ export function InstalledPackageDetail(props: {
               ),
             },
             { value: "settings", label: "设置", content: settingsPage },
+            {
+              value: "calls",
+              label: t("codepuppy.ext.calls"),
+              content: () => (
+                <ConnectorCallLog
+                  active={detailTab() === "calls"}
+                  engine={() => props.engine?.()}
+                  origins={props.pack.components.filter((component) => component.kind === "mcp").map((component) => component.name)}
+                />
+              ),
+            },
           ]}
         />
       </Show>

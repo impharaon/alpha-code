@@ -11,7 +11,7 @@ import { configureUserDataPath } from "./user-data-path"
 //
 // mock.module 是进程级的,会污染同进程其它测试文件 ⇒ 由 subprocess-cases.test.ts 起子进程跑。
 
-import { expect, mock, test } from "bun:test"
+import { expect, jest, mock, test } from "bun:test"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import { join } from "node:path"
@@ -284,6 +284,38 @@ test("停止本次:等引擎就绪时停止 ⇒ 这次立刻记为 stopped,运�
   // 运行位已经让出:再跑一次不会被「另一个任务在运行」挡回。
   expect(await runAutomationNow("stop-2")).toEqual({ ok: true })
   expect(getAutomation("stop-2")?.lastRun?.status).not.toBe("stopped")
+})
+
+// 复审 2-3 续:引擎一直不就绪时,没人点停止的定时运行过去会一直占着运行位。单次最长运行时间从这次开始就算,
+// 等就绪也在里面:到点了这次记为失败(人话原因「应用未就绪」),运行位让出。
+test("引擎一直不就绪:到了单次最长运行时间,这次记为失败(应用未就绪)并让出运行位,不用手动停止", async () => {
+  expect(saveAutomation(makeTask("ready-timeout", "每天把测试跑一遍并写个小结")).ok).toBe(true)
+  let waiting!: () => void
+  const waitingStarted = new Promise<void>((resolve) => (waiting = resolve))
+  serverWait = () => {
+    waiting()
+    return new Promise(() => {})
+  }
+  jest.useFakeTimers()
+  let run: Promise<unknown>
+  try {
+    run = runAutomationNow("ready-timeout")
+    await waitingStarted
+    jest.advanceTimersByTime(4 * 60_000)
+    await Promise.resolve()
+    expect(automationRunningSince("ready-timeout"), "还没到单次最长运行时间就结束了").not.toBeNull()
+    jest.advanceTimersByTime(60_000)
+  } finally {
+    jest.useRealTimers()
+    serverWait = readyServer
+  }
+  const settled = await Promise.race([run!, new Promise((resolve) => setTimeout(() => resolve("still running"), 1000))])
+  expect(settled).toEqual({ ok: true })
+  const record = getAutomation("ready-timeout")?.lastRun
+  expect(record?.status).toBe("failed")
+  expect(record?.reasonCode).toBe("automation-run-not-ready")
+  expect(automationRunningSince("ready-timeout")).toBeNull()
+  expect(await runAutomationNow("ready-timeout")).toEqual({ ok: true })
 })
 
 test("词表读不到时不拦 —— 定时任务照跑(没做过的检查不摆出一个做过的样子)", async () => {

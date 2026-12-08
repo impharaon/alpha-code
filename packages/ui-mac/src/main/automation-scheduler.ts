@@ -283,10 +283,20 @@ async function executeTask(task: AutomationTask): Promise<AutomationRunRecord> {
     controller.abort()
     if (client && sessionID) void client.session.interrupt({ sessionID }).catch(() => {})
   }
-  // 等引擎就绪可能没有尽头(进程活着、健康检查一直不过):停止本次要结束这段等待、让出运行位,不能等它回来。
+  // 等引擎就绪可能没有尽头(进程活着、健康检查一直不过):停止本次要结束这段等待、让出运行位,不能等它回来;
+  // 单次最长运行时间从这次开始就算、等就绪也在里面 —— 到点还没就绪,这次记为没能运行(应用未就绪),运行位让出。
+  const budgetMs = task.budget.maxDurationMin * 60_000
   const stoppedWhileWaiting = new Promise<undefined>((resolve) => controller.signal.addEventListener("abort", () => resolve(undefined), { once: true }))
-  const server = await Promise.race([awaitServer(task.target.projectDir).catch(() => undefined), stoppedWhileWaiting])
+  let readinessTimer: ReturnType<typeof setTimeout> | undefined
+  const outOfTime = new Promise<"out-of-time">((resolve) => {
+    readinessTimer = setTimeout(() => resolve("out-of-time"), budgetMs)
+    readinessTimer.unref?.()
+  })
+  const server = await Promise.race([awaitServer(task.target.projectDir).catch(() => undefined), stoppedWhileWaiting, outOfTime])
+  clearTimeout(readinessTimer)
   if (stopped) return { at, status: "stopped", durationMs: Date.now() - started, summary: "已手动停止" }
+  if (server === "out-of-time")
+    return { at, status: "failed", durationMs: Date.now() - started, summary: "engine not ready within the run time limit", reasonCode: "automation-run-not-ready" }
   if (!server) return { at, status: "failed", summary: "runtime-unavailable", reasonCode: "automation-run-not-ready" }
   // `#1667`(清点表 S6 / S9):OpenCode 2 的客户端;口令由 engineClient 补成 Basic 头(I8:只在 main 里)。
   const engine = (client = engineClient(server))
@@ -301,7 +311,7 @@ async function executeTask(task: AutomationTask): Promise<AutomationRunRecord> {
       controller.abort()
       if (sessionID) void engine.session.interrupt({ sessionID }).catch(() => {})
     },
-    task.budget.maxDurationMin * 60_000,
+    Math.max(0, started + budgetMs - Date.now()),
   )
   killer.unref()
 

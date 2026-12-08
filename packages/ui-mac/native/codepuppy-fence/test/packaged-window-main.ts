@@ -511,6 +511,7 @@ async function run() {
     parseMarkdown: (value) => value,
     checkAppExists: () => false,
     resolveAppPath: async () => null,
+    installedEditors: async () => [],
     updater: {
       subscribe: () => () => {},
       getState: () => ({ status: "disabled" }),

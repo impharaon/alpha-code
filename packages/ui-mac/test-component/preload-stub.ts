@@ -153,6 +153,7 @@ export type AbsentOnPurposeKey =
   | "parseMarkdownCommand"
   | "checkAppExists"
   | "resolveAppPath"
+  | "installedEditors" // #2000「打开文件用」:设置页用例自己注入本机编辑器;缺席时那一行只有「系统默认」。
   | "storeGet"
   | "storeSet"
   | "storeDelete"

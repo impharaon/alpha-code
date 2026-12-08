@@ -55,6 +55,14 @@ export function viewerPlanFor(name: string): ViewerPlan {
   return { kind: "unsupported" }
 }
 
+/**
+ * 「打开文件用」(#2000 样张 #shell-settings):代码 / 文本这一族交给设置里的编辑器;Office / PDF / 图片 / 影音、表格(CSV)
+ * 和 SVG 图仍由系统默认程序打开。判据就是查看器自己的呈现计划,不另建扩展名表。
+ */
+export function opensInEditor(plan: ViewerPlan, name: string): boolean {
+  return plan.kind === "text" && plan.view !== "csv" && extensionOf(name) !== "svg"
+}
+
 /** 扩展名声称的 OOXML 子类型;非 Office 家族(模板/宏变体等)返回 null —— 它们仍走 unsupported。 */
 function ooxmlSubtypeOf(name: string): OoxmlSubtype | null {
   if (!shouldGateOoxml({ name })) return null

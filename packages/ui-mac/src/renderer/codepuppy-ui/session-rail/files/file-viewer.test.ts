@@ -93,3 +93,14 @@ describe("REQ-108 drill-down composition & linkage ratchets", () => {
     expect(reviewView).toContain(`props.change.kind !== "deleted"`)
   })
 })
+
+// #2000 样张 #shell-settings「打开文件用」:代码 / 文本交给编辑器,别的格式仍用系统默认程序。
+describe("#2000 打开文件用 applies to code and text files only", () => {
+  test("code, Markdown, JSON and plain text go to the editor; tables, images, PDF, Office and media keep their default apps", async () => {
+    const { opensInEditor, viewerPlanFor } = await import("./file-viewer-core")
+    const editor = (name: string) => opensInEditor(viewerPlanFor(name), name)
+    for (const name of ["src/app.ts", "README.md", "package.json", "notes.txt", "main.py"]) expect(editor(name), name).toBe(true)
+    for (const name of ["data.csv", "logo.svg", "photo.png", "spec.pdf", "deck.pptx", "report.docx", "clip.mp4", "model.bin"])
+      expect(editor(name), name).toBe(false)
+  })
+})

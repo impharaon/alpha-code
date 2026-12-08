@@ -1,6 +1,7 @@
 // 常规 / 外观 / 通知 / 快捷键 / 运行权限 —— `CodePuppySettings` 的各项,改动即经 settings-store 自动保存。
 // 开关与分段控件在选择时提交;字号在步进确定后提交;快捷键在录到新组合时提交。每行行尾自己显示保存状态。
-import { createSignal, For, Show } from "solid-js"
+import { createMemo, createResource, createSignal, For, Show } from "solid-js"
+import { EDITOR_APPS, type InstalledEditor } from "../../../shared/editor-apps"
 import type { CodePuppySettings } from "../../../shared/settings-adapters"
 import type { ColorScheme } from "../../../shared/theme-contract"
 import { IconButton, NumberStepper, SegmentedControl, Select, SettingGroup, SettingRow, ShortcutRecorder, Switch, type SaveStatus } from "../../design-system"
@@ -64,8 +65,61 @@ export function GeneralSection(props: SectionProps) {
       </Show>
       <SettingGroup title="界面">
         <LanguageRow />
+        <Show when={value()}>{(current) => <OpenFilesWithRow {...props} value={current().general.openFilesWith} />}</Show>
       </SettingGroup>
     </>
+  )
+}
+
+/** 「系统默认」在选择框里的值(空串会被当成没选)。 */
+const SYSTEM_DEFAULT = "system"
+
+/** 本机装了的编辑器(main 按 bundle id 找);取不到 ⇒ 只有「系统默认」。 */
+function loadInstalledEditors(): Promise<InstalledEditor[]> {
+  const api = typeof window === "object" ? window.api : undefined
+  return Promise.resolve()
+    .then(() => api?.installedEditors?.())
+    .then((list) => (Array.isArray(list) ? list : []), () => [])
+}
+
+/** 打开文件用(#2000 样张 #shell-settings):在 App 里打开代码 / 文本文件时用哪个编辑器;Office、PDF、图片和影音不受影响。 */
+function OpenFilesWithRow(props: SectionProps & { value: string }) {
+  const row = rowStatus(props.store, "general.openFilesWith")
+  const [installed] = createResource(loadInstalledEditors, { initialValue: [] })
+  const listed = createMemo(() => [
+    { value: SYSTEM_DEFAULT, label: "系统默认" },
+    ...installed().map((editor) => ({ value: editor.bundleId, label: editor.name, ...(editor.icon ? { image: editor.icon } : {}) })),
+  ])
+  // 选过的编辑器后来卸了:仍写出它的名字(打开时会落到系统默认)。
+  const missing = createMemo(() => {
+    const app = EDITOR_APPS.find((editor) => editor.bundleId === props.value)
+    return app && !installed().some((editor) => editor.bundleId === app.bundleId) ? { value: app.bundleId, label: app.name } : undefined
+  })
+  const options = createMemo(() => {
+    const extra = missing()
+    return extra ? [...listed(), extra] : listed()
+  })
+  const current = () => props.value || SYSTEM_DEFAULT
+  return (
+    <SettingRow
+      title="打开文件用"
+      status={row.status}
+      error={row.error}
+      onRetry={row.onRetry}
+      control={
+        <Select
+          label="打开文件用"
+          hideLabel
+          value={current()}
+          options={options()}
+          disabled={!props.editable}
+          onChange={(next) => {
+            if (next === current()) return
+            void props.store.commit("general.openFilesWith", general("openFilesWith", next === SYSTEM_DEFAULT ? "" : next))
+          }}
+        />
+      }
+    />
   )
 }
 

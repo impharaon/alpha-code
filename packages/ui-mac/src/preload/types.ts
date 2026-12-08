@@ -4,6 +4,7 @@ import type { HostCodePreviewRequest, HostCodePreview, HostCodeResult, HostCodeR
 import type { ConnectorLaunchApi } from "../../../util/src/codepuppy-connector-launch"
 import type { DirectoryAccessDescriptionInput, DirectoryAccessDescription, DirectoryWriteApproval, DirectoryWriteApprovalResult } from "../shared/directory-write-approval"
 import type { NetworkEgressApi } from "../shared/network-egress-wire"
+import type { InstalledEditor } from "../shared/editor-apps"
 import type { SourceSearchResultV1, PreparePluginSourceInputV1, PreparePluginSourceResultV1 } from "../main/plugin-sources"
 import type { InstallRequestV1, InstallOutcomeV1, PackageUpdateCheckV1 } from "../shared/plugin-install"
 import type { DesktopMenuAction } from "../shared/desktop-menu-contract"
@@ -758,6 +759,8 @@ export type ElectronAPI = {
   parseMarkdownCommand: (markdown: string) => Promise<string>
   checkAppExists: (appName: string) => Promise<boolean>
   resolveAppPath: (appName: string) => Promise<string | null>
+  /** 「打开文件用」可选的、本机装了的编辑器(#2000;非 macOS 恒空)。 */
+  installedEditors: () => Promise<InstalledEditor[]>
   storeGet: (name: string, key: string) => Promise<string | null>
   storeSet: (name: string, key: string, value: string) => Promise<void>
   storeDelete: (name: string, key: string) => Promise<void>
@@ -1405,7 +1408,8 @@ export type ElectronAPI = {
     openRead: (directory: string, relPath: string) => Promise<WorkspaceFileOpenResult>
     readChunk: (readId: string, offset: number, length: number) => Promise<WorkspaceFileChunkResult>
     closeRead: (readId: string) => Promise<void>
-    openExternal: (directory: string, relPath: string) => Promise<WorkspaceFileActionResult>
+    /** `kind: "text"`:代码 / 文本文件,按「打开文件用」交给编辑器;缺省 ⇒ 系统默认程序。 */
+    openExternal: (directory: string, relPath: string, kind?: "text") => Promise<WorkspaceFileActionResult>
     reveal: (directory: string, relPath: string) => Promise<WorkspaceFileActionResult>
     saveCopy: (directory: string, relPath: string) => Promise<WorkspaceFileActionResult>
     /** 批量只查状态(与查看器打开同一个守卫;不读内容)。与入参同序同长。 */

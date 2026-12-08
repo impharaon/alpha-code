@@ -218,6 +218,15 @@ describe("Settings typed adapter", () => {
     expect(adapter.validate({ ...settings(), models: { newChat: "", extra: true } })).toEqual({ ok: false, code: "invalid-input" })
   })
 
+  test("#2000 general.openFilesWith: empty (系统默认) or a known editor's bundle id; anything else is refused", () => {
+    const adapter = createSettingsAdapter(file)
+    expect(settings().general.openFilesWith).toBe("")
+    for (const openFilesWith of ["", "com.microsoft.VSCode", "dev.zed.Zed"])
+      expect(adapter.validate({ ...settings(), general: { ...settings().general, openFilesWith } }), openFilesWith).toEqual({ ok: true })
+    for (const openFilesWith of ["com.apple.Terminal", "Visual Studio Code", 1])
+      expect(adapter.validate({ ...settings(), general: { ...settings().general, openFilesWith } }), String(openFilesWith)).toEqual({ ok: false, code: "invalid-input" })
+  })
+
   test("#2000 memory.maxItems: a whole number from 1 to 40 (default 5); anything else is refused", () => {
     const adapter = createSettingsAdapter(file)
     expect(settings().memory.maxItems).toBe(5)

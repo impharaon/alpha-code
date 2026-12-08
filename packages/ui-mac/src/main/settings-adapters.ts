@@ -1,5 +1,6 @@
 import { readdirSync } from "node:fs"
 
+import { isEditorBundleId } from "../shared/editor-apps"
 import { MEMORY_CONTEXT_MAX_ITEMS } from "../shared/memory-context"
 import { packagesStore } from "./packages-store/service"
 import { layoutPaths } from "./user-data-layout"
@@ -227,6 +228,7 @@ function decodeGeneral(value: unknown, allowMissing: boolean): CodePuppySettings
     "editToolPartsExpanded",
     "showSessionProgressBar",
     "showCustomAgents",
+    "openFilesWith",
     "mobileTitlebarPosition",
     "newLayoutDesigns",
     "layoutTransitionEligible",
@@ -239,6 +241,7 @@ function decodeGeneral(value: unknown, allowMissing: boolean): CodePuppySettings
     keys.filter(
       (key) =>
         key !== "followup" &&
+        key !== "openFilesWith" &&
         key !== "mobileTitlebarPosition" &&
         key !== "newLayoutDesigns" &&
         key !== "layoutTransitionEligible" &&
@@ -256,6 +259,8 @@ function decodeGeneral(value: unknown, allowMissing: boolean): CodePuppySettings
     allowMissing,
   )
   if (!booleans || followup === INVALID || (followup !== "queue" && followup !== "steer")) return
+  const openFilesWith = stringValue(source, "openFilesWith", CODEPUPPY_SETTINGS_DEFAULTS.general.openFilesWith, allowMissing)
+  if (openFilesWith === INVALID || (openFilesWith !== "" && !isEditorBundleId(openFilesWith))) return
   if (
     mobileTitlebarPosition === INVALID ||
     (mobileTitlebarPosition !== "top" && mobileTitlebarPosition !== "bottom")
@@ -280,6 +285,7 @@ function decodeGeneral(value: unknown, allowMissing: boolean): CodePuppySettings
     editToolPartsExpanded: booleans.editToolPartsExpanded,
     showSessionProgressBar: booleans.showSessionProgressBar,
     showCustomAgents: booleans.showCustomAgents,
+    openFilesWith,
     mobileTitlebarPosition,
     ...(typeof source.newLayoutDesigns === "boolean" ? { newLayoutDesigns: source.newLayoutDesigns } : {}),
     ...(typeof source.layoutTransitionEligible === "boolean"

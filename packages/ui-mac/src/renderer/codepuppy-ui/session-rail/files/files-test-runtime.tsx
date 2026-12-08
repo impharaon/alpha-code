@@ -276,7 +276,8 @@ export function createViewerHarness(options: {
       calls.closeRead.push(readId)
       contents.delete(readId)
     },
-    openExternal: (path: string) => calls.openExternal.push(path),
+    // 代码 / 文本文件带 `[text]`(main 按「打开文件用」交给编辑器),其余是系统默认程序。
+    openExternal: (path: string, kind?: "text") => calls.openExternal.push(kind ? `${path} [${kind}]` : path),
     reveal: (path: string) => calls.reveal.push(path),
     saveCopy: (path: string) => calls.saveCopy.push(path),
   }

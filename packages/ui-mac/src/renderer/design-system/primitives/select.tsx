@@ -4,14 +4,23 @@ import { Select as KSelect } from "@kobalte/core/select"
 import { Show } from "solid-js"
 import { Icon, ProviderMark, type IconName } from "../icons"
 
-/** `brand`:服务商品牌标(模型选择这类选项),选项与触发器上都显示。 */
-export type SelectOption<V extends string> = { value: V; label: string; meta?: string; icon?: IconName; brand?: string; disabled?: boolean }
+/** `brand`:服务商品牌标(模型选择这类选项);`image`:应用自己的图标(图片地址,如「打开文件用」的编辑器)。选项与触发器上都显示。 */
+export type SelectOption<V extends string> = { value: V; label: string; meta?: string; icon?: IconName; brand?: string; image?: string; disabled?: boolean }
+
+function OptionMark(props: { option: SelectOption<string> | null | undefined }) {
+  return (
+    <>
+      <Show when={props.option?.brand}>{(brand) => <span class="lead brand"><ProviderMark id={brand()} /></span>}</Show>
+      <Show when={props.option?.image}>{(image) => <span class="lead brand"><img src={image()} alt="" /></span>}</Show>
+    </>
+  )
+}
 
 function OptionBody(props: { option: SelectOption<string> }) {
   return (
     <>
       <Show when={props.option.icon}>{(icon) => <Icon name={icon()} size={14} class="lead" />}</Show>
-      <Show when={props.option.brand}>{(brand) => <span class="lead brand"><ProviderMark id={brand()} /></span>}</Show>
+      <OptionMark option={props.option} />
       <span class="grow ellipsis">{props.option.label}</span>
       <Show when={props.option.meta}>
         <span class="meta">{props.option.meta}</span>
@@ -57,7 +66,7 @@ export function Select<V extends string>(props: {
     >
       <KSelect.Label class={props.hideLabel ? "ui-sr" : "ui-label"}>{props.label}</KSelect.Label>
       <KSelect.Trigger class={["ui-select", props.size === "sm" ? "sm" : ""].filter(Boolean).join(" ")}>
-        <Show when={selected()?.brand}>{(brand) => <span class="lead brand"><ProviderMark id={brand()} /></span>}</Show>
+        <OptionMark option={selected()} />
         <KSelect.Value<SelectOption<V>> class="grow ellipsis">{(state) => props.display ?? state.selectedOption().label}</KSelect.Value>
         <KSelect.Icon class="chev">
           <Icon name="chevrons-up-down" size={14} />

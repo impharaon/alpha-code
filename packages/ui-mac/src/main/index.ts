@@ -37,7 +37,7 @@ import { dirname, join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { getCACertificates, setDefaultCACertificates } from "node:tls"
 import type { Event } from "electron"
-import { app, BrowserWindow, dialog, ipcMain, powerMonitor } from "electron"
+import { app, BrowserWindow, dialog, ipcMain, powerMonitor, shell } from "electron"
 
 import { Deferred, Effect } from "effect"
 import contextMenu from "electron-context-menu"
@@ -103,7 +103,8 @@ import { usableExportedPaths } from "./codepuppy-bootstrap-build"
 import { catalogRegistryChannel, initCodePuppyEnvironment, resolveAppEnvironment } from "./codepuppy-environment"
 
 
-import { registerSettingsIpcHandlers } from "./settings-ipc"
+import { readSettingsValue, registerSettingsIpcHandlers } from "./settings-ipc"
+import { installedEditors, openTextFile } from "./editor-apps"
 import { ensureCodePuppyLayoutDefault } from "./codepuppy-defaults"
 import { initialSelfHealState, noteSpawn, planSelfHeal } from "./sidecar-self-heal"
 import { ensureEngineScratchCwd } from "./engine-scratch-cwd"
@@ -982,6 +983,8 @@ const main = Effect.gen(function* () {
     parseMarkdown: async (markdown) => parseMarkdown(markdown),
     checkAppExists: (appName) => checkAppExists(appName),
     resolveAppPath: async (appName) => resolveAppPath(appName),
+    installedEditors: () =>
+      installedEditors({ icon: async (appPath) => (await app.getFileIcon(appPath, { size: "small" })).toDataURL() }),
     updater,
     showUpdater: () => showUpdaterDialog(updater, true),
     setBackgroundColor: (color) => setBackgroundColor(color),
@@ -1062,7 +1065,11 @@ const main = Effect.gen(function* () {
   registerHtmlPreviewIpcHandlers()
   // REQ-108(#244):右栏文件查看器 —— workspace 文件 descriptor/有界读取 + html/pdf 叠放载体。
   // Design §4.11 / S-02: a successful preview open reaches the same project's package language runtime in ext.
-  registerWorkspaceFileIpcHandlers((workspaceDir, file) => codepuppySidecar.openLanguageFile(workspaceDir, pathToFileURL(file).href))
+  registerWorkspaceFileIpcHandlers(
+    (workspaceDir, file) => codepuppySidecar.openLanguageFile(workspaceDir, pathToFileURL(file).href),
+    // #2000「打开文件用」:代码 / 文本文件交给设置里选的编辑器。
+    (file) => openTextFile(file, { editor: () => readSettingsValue()?.general.openFilesWith, openPath: (target) => shell.openPath(target) }),
+  )
   registerRailPreviewIpcHandlers()
   // #1964 design §4.12:PPTX 高保真预览 —— 就绪判据取 runtimes,Python 取本代 ext 收到的同一份,转换走 ext 的插件 RPC(围栏内)。
   configureRailPreviewHighFidelity({

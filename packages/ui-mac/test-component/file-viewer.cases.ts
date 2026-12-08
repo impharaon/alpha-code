@@ -931,6 +931,7 @@ describe("#1926 #1994 native document zoom through the preview menu", () => {
     await choose(harness, "保存到…")
     await choose(harness, "用默认应用打开")
     expect(harness.calls.saveCopy).toEqual(["docs/arch.md"])
-    expect(harness.calls.openExternal).toEqual(["docs/arch.md"])
+    // #2000「打开文件用」:Markdown 是文本,交给设置里的编辑器(main 侧按设置决定,没设就是系统默认)。
+    expect(harness.calls.openExternal).toEqual(["docs/arch.md [text]"])
   })
 })

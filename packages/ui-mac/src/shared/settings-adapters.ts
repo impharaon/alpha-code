@@ -14,6 +14,8 @@ export type CodePuppySettings = {
     editToolPartsExpanded: boolean
     showSessionProgressBar?: boolean
     showCustomAgents: boolean
+    /** 打开代码 / 文本文件用的编辑器 bundle id(`shared/editor-apps.ts`);空串 = 系统默认。 */
+    openFilesWith: string
     mobileTitlebarPosition: "top" | "bottom"
     newLayoutDesigns?: boolean
     layoutTransitionEligible?: boolean
@@ -71,6 +73,7 @@ export const CODEPUPPY_SETTINGS_DEFAULTS: CodePuppySettings = {
     editToolPartsExpanded: false,
     showSessionProgressBar: true,
     showCustomAgents: false,
+    openFilesWith: "",
     mobileTitlebarPosition: "top",
     // #1476:上游「Introducing tabs」推广卡不显示(主进程设置适配器同样把它钉为 false)。
     shouldDisplayTabsToast: false,

@@ -21,9 +21,8 @@ import { cloudDisabledReasonCopy } from "./cloud-disabled-reason-copy"
 import { fmtWhen } from "./automation-when"
 import { CloudJobResultSheet } from "./cloud-job-result"
 import { Button, DirectoryRow } from "../design-system"
+import { automationList, refreshAutomations, watchAutomations, type ListedTask } from "./automation-list"
 import "./automation-panel.css"
-
-type ListedTask = AutomationTask & { nextFireAt: number | null; running: boolean }
 
 // ── 表单模型:schedule ⇄ 可编辑字段 ──────────────────────────────────────────────────────────
 
@@ -96,9 +95,10 @@ function statusDot(r: AutomationRunRecord | undefined): { cls: string; label: st
 }
 
 export function AutomationPanel() {
-  const [tasks, setTasks] = createSignal<ListedTask[]>([])
-  const [pausedAll, setPausedAll] = createSignal(false)
-  const [loginItem, setLoginItem] = createSignal(false)
+  // U06:清单(含云端任务的真实启停与下次运行)由左栏与本页共用的唯一读者给。
+  const tasks = automationList.tasks
+  const pausedAll = automationList.pausedAll
+  const loginItem = automationList.loginItem
   const [authState, setAuthState] = createSignal<AuthState>({ status: "logged-out", mode: "byok" })
   onCleanup(subscribeAuthState(setAuthState))
 
@@ -120,7 +120,6 @@ export function AutomationPanel() {
   const [fMaxMin, setFMaxMin] = createSignal<number>(AUTOMATION_DEFAULTS.maxDurationMin)
   const [fProfile, setFProfile] = createSignal<"readonly" | "standard">("readonly")
   const [fExec, setFExec] = createSignal<"local" | "cloud">("local")
-  const [cloudStates, setCloudStates] = createSignal<Map<string, { enabled: boolean; disabled_reason: string | null }>>(new Map())
   const [llmBusy, setLlmBusy] = createSignal(false)
   const [runNowBusy, setRunNowBusy] = createSignal<string | null>(null)
   const [fNotify, setFNotify] = createSignal(true)
@@ -139,25 +138,8 @@ export function AutomationPanel() {
   // (已登录、正在用自带 Key 的用户照样能存云端任务)。
   const accountSignedIn = () => authState().status === "logged-in"
 
-  const refresh = async () => {
-    try {
-      const r = await window.api.automations.list()
-      setTasks(r.tasks)
-      setPausedAll(r.state.pausedAll)
-      setLoginItem(r.loginItem)
-      // A3:云档存在时回读 B 侧状态(熔断/停用原因)+ 拉回错过 run;离线保持本地态。
-      if (r.tasks.some((t) => t.execution === "cloud")) {
-        void window.api.automations.cloudSync().then((cs) => {
-          if (cs.schedules) setCloudStates(new Map(cs.schedules.map((x) => [x.id, { enabled: x.enabled, disabled_reason: x.disabled_reason }])))
-          if ("pulled" in cs.pulled && cs.pulled.pulled > 0) void window.api.automations.list().then((r2) => setTasks(r2.tasks))
-        })
-      }
-    } catch {
-      /* transient */
-    }
-  }
-  void refresh()
-  onCleanup(window.api.automations.onEvent(() => void refresh()))
+  const refresh = refreshAutomations
+  onCleanup(watchAutomations())
 
   // 面板打开时刷新(nextFireAt 是快照)
   let wasOpen = false
@@ -398,7 +380,7 @@ export function AutomationPanel() {
                       type="checkbox"
                       checked={loginItem()}
                       onChange={(e) => {
-                        void window.api.automations.loginItem(e.currentTarget.checked).then((r) => setLoginItem(r.openAtLogin))
+                        void window.api.automations.loginItem(e.currentTarget.checked).then(() => void refresh())
                       }}
                     />
                     {t("codepuppy.auto.loginItem")}
@@ -509,7 +491,7 @@ export function AutomationPanel() {
                                         : t("codepuppy.auto.disabled")}
                                 </span>
                                 <small>
-                                  <Show when={task.cloudScheduleId && cloudStates().get(task.cloudScheduleId!)?.disabled_reason}>
+                                  <Show when={task.cloudDisabledReason}>
                                     {(reason) => (
                                       <>
                                         {/* [#778] 每个停用理由各说各的;不认识的走兜底,不归进任何已知理由 */}

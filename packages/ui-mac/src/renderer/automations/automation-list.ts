@@ -1,0 +1,74 @@
+// 自动化任务清单的唯一读者:左栏与主区共用这一份。读 main 的清单,随 automation-event 刷新;
+// 云端任务换成平台上的真实启停与下次运行(U06)—— 本机调度器不排云端任务,main 清单里它们的
+// 「下次运行」恒为空、开关只是本机记下的意图。
+import { createSignal } from "solid-js"
+import type { AutomationTask } from "../../shared/automation-types"
+
+export type ListedTask = AutomationTask & {
+  nextFireAt: number | null
+  running: boolean
+  /** 正在运行的这一次从何时开始(毫秒);没在跑时缺席。 */
+  runningSince?: number | null
+  /** 平台停用这条云端任务的原因(如连续失败);没停用或不是云端任务时缺席。 */
+  cloudDisabledReason?: string | null
+}
+
+/** 平台回读的一条云端定时任务(main 的 CloudScheduleView 里面板读的字段;next_fire_at 为毫秒)。 */
+export type CloudScheduleState = { id: string; enabled: boolean; next_fire_at: number; disabled_reason: string | null }
+
+/**
+ * 云端任务显示平台上的真实状态:开关 = 平台是否开着,下次运行 = 平台排的那一次。
+ * 「全部暂停」时平台那条是被暂停停住的,开关仍显示任务自己的启停(恢复后按它开回去)。
+ */
+export function withCloudState(task: ListedTask, schedule: CloudScheduleState | undefined, pausedAll: boolean): ListedTask {
+  if (task.execution !== "cloud" || !schedule) return task
+  const enabled = pausedAll ? task.enabled : schedule.enabled
+  return { ...task, enabled, nextFireAt: enabled && !pausedAll ? schedule.next_fire_at : null, cloudDisabledReason: schedule.disabled_reason }
+}
+
+const [tasks, setTasks] = createSignal<readonly ListedTask[]>([])
+const [pausedAll, setPausedAll] = createSignal(false)
+const [loginItem, setLoginItem] = createSignal(false)
+const [status, setStatus] = createSignal<"loading" | "ready" | "error">("loading")
+
+/** 清单的只读视图。 */
+export const automationList = { tasks, pausedAll, loginItem, status }
+
+let generation = 0
+
+/** 重读一次清单(有云端任务时连带回读平台状态、拉回错过的运行)。并发时以最后一次为准。 */
+export async function refreshAutomations(): Promise<void> {
+  const api = window.api.automations
+  const mine = ++generation
+  try {
+    const listed = await api.list()
+    if (mine !== generation) return
+    setPausedAll(Boolean(listed.state.pausedAll))
+    setLoginItem(listed.loginItem)
+    setTasks(listed.tasks)
+    setStatus("ready")
+    if (!listed.tasks.some((task) => task.execution === "cloud")) return
+    const sync = await api.cloudSync()
+    if (mine !== generation || !sync.schedules) return
+    const byId = new Map(sync.schedules.map((schedule) => [schedule.id, schedule]))
+    const latest = "pulled" in sync.pulled && sync.pulled.pulled > 0 ? (await api.list()).tasks : listed.tasks
+    if (mine !== generation) return
+    setTasks(latest.map((task) => withCloudState(task, task.cloudScheduleId ? byId.get(task.cloudScheduleId) : undefined, Boolean(listed.state.pausedAll))))
+  } catch {
+    if (mine === generation) setStatus("error")
+  }
+}
+
+let watchers = 0
+let stopEvents: (() => void) | undefined
+
+/** 开始跟随清单(挂载时调用,返回的函数在卸载时调用)。多处同时跟随只订阅一次。 */
+export function watchAutomations(): () => void {
+  if (watchers++ === 0) stopEvents = window.api.automations.onEvent(() => void refreshAutomations())
+  void refreshAutomations()
+  return () => {
+    if (--watchers > 0) return
+    stopEvents?.()
+    stopEvents = undefined
+  }
+}

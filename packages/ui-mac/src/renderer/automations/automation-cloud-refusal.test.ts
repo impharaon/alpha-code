@@ -355,6 +355,31 @@ async function rowStatusFor(disabledReason: string): Promise<string> {
   return query(".codepuppy-auto-row-st").textContent ?? ""
 }
 
+describe("[U06] 云端任务显示平台上的真实启停与下次运行", () => {
+  async function renderCloud(schedule: Runtime.CloudScheduleState): Promise<void> {
+    runtime.queueListedTasks([cloudTask("auto-u06", "sched_u06")])
+    runtime.queueCloudSchedules([schedule])
+    disposers.push(runtime.render(() => runtime.AutomationRefusalHarness(), query<HTMLElement>("#root")))
+    runtime.openPanel()
+    await flush()
+    expect(runtime.cloudSyncCalls(), "云端回读一次都没被调用 —— 后面的断言会空绿").toBeGreaterThan(0)
+  }
+
+  test("平台排了下一次 ⇒ 行上写出那一次的时间(本机调度器不排云端任务,不能写「—」)", async () => {
+    const next = new Date(2031, 0, 15, 7, 30).getTime()
+    await renderCloud({ id: "sched_u06", enabled: true, next_fire_at: next, disabled_reason: null })
+    const when = query(".codepuppy-auto-when").textContent ?? ""
+    expect(when).toContain(runtime.fmtWhen(next))
+    expect(when).not.toContain("—")
+  })
+
+  test("平台上已停用(本机记着开)⇒ 开关显示关,不写下次运行", async () => {
+    await renderCloud({ id: "sched_u06", enabled: false, next_fire_at: new Date(2031, 0, 15, 7, 30).getTime(), disabled_reason: null })
+    expect(query(".codepuppy-auto-list .codepuppy-ext-sw").getAttribute("data-on")).toBeNull()
+    expect(query(".codepuppy-auto-when").textContent).toBe(zh["codepuppy.auto.disabled"])
+  })
+})
+
 describe("[#778] 云端停用理由逐个说清「发生了什么、该做什么」", () => {
   test("四个已知理由各自渲染出自己那一句,两两不同,都不是兜底", async () => {
     const seen = new Map<string, string>()

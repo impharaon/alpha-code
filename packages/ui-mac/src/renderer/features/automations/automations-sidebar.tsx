@@ -1,7 +1,7 @@
 // 自动化模式的上下文左栏:全部 / 运行中 / 已暂停 / 模板 四个筛选 + 实时任务列表(#1911 3A,AC-02,已批样张 #shell-automations)。
 // 列表读 main 的自动化清单并跟随 automation-event 刷新;点一条任务由主区面板打开它(面板仍是唯一的编辑与运行入口)。
-import { createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js"
-import type { AutomationTask } from "../../../shared/automation-types"
+import { createMemo, For, onCleanup, onMount, Show } from "solid-js"
+import { automationList, watchAutomations, type ListedTask } from "../../automations/automation-list"
 import {
   automationFilter,
   automationMatchesFilter,
@@ -21,12 +21,7 @@ import {
   type Status,
 } from "../../design-system"
 
-export type ListedAutomation = AutomationTask & { nextFireAt: number | null; running: boolean }
-
-export type AutomationsListApi = {
-  list: () => Promise<{ tasks: ListedAutomation[]; state: { pausedAll?: boolean } }>
-  onEvent: (cb: () => void) => () => void
-}
+export type ListedAutomation = ListedTask
 
 const FILTERS: ReadonlyArray<{ value: AutomationFilter; label: string; icon: "list-tree" | "play" | "pause-circle" | "layers" }> = [
   { value: "all", label: "全部", icon: "list-tree" },
@@ -46,25 +41,12 @@ export function automationRowStatus(task: ListedAutomation, pausedAll: boolean):
   return "error"
 }
 
-export function AutomationsSidebar(props: { api?: AutomationsListApi; onSearch: () => void; searchShortcut?: string }) {
-  const api = () => props.api ?? (window.api.automations as unknown as AutomationsListApi)
-  const [tasks, setTasks] = createSignal<readonly ListedAutomation[]>([])
-  const [pausedAll, setPausedAll] = createSignal(false)
-  const [failed, setFailed] = createSignal(false)
-  const refresh = async () => {
-    try {
-      const listed = await api().list()
-      setTasks(listed.tasks)
-      setPausedAll(Boolean(listed.state.pausedAll))
-      setFailed(false)
-    } catch {
-      setFailed(true)
-    }
-  }
-  onMount(() => {
-    void refresh()
-    onCleanup(api().onEvent(() => void refresh()))
-  })
+export function AutomationsSidebar(props: { onSearch: () => void; searchShortcut?: string }) {
+  // U06:与主区共用同一个清单读者(云端任务带平台上的真实启停与下次运行)。
+  const tasks = automationList.tasks
+  const pausedAll = automationList.pausedAll
+  const failed = () => automationList.status() === "error"
+  onMount(() => onCleanup(watchAutomations()))
   const visible = createMemo(() => tasks().filter((task) => automationMatchesFilter(task, automationFilter(), pausedAll())))
   const count = (value: AutomationFilter) => (value === "templates" ? undefined : tasks().filter((task) => automationMatchesFilter(task, value, pausedAll())).length)
   return (

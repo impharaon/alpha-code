@@ -20,12 +20,13 @@ import { registerAutomationRunOpener, registerRunArtifactOpener, setAutomationOp
 import { scheduleRefusalCopy } from "./schedule-refusal-copy"
 import { automationActionCopy } from "./schedule-refusal-copy"
 import { setLocale, t } from "../i18n"
+import { fmtWhen } from "./automation-when"
 import { resetAuthRecoveryForTests } from "../auth-recovery"
 import type { AuthState } from "../../preload/types"
 import type { AutomationTask } from "../../shared/automation-types"
 import type { NetFailureLayer } from "@opencode/schema/codepuppy-net-failure"
 
-export { automationActionCopy, render, scheduleRefusalCopy, setLocale, t }
+export { automationActionCopy, fmtWhen, render, scheduleRefusalCopy, setLocale, t }
 
 /** `workspaceDefaultDir` 回给面板的目录 —— 表单的「项目」字段靠它填上,否则保存会早返。 */
 export const DEFAULT_DIR = "/Users/tester/proj-a"
@@ -34,8 +35,8 @@ type SaveResult = { ok: true } | { ok: false; reason: string; code?: string; net
 /** [#994] 删除 / 开关的返回形状同 save。 */
 type MutationResult = SaveResult
 export type ListedTask = AutomationTask & { nextFireAt: number | null; running: boolean }
-/** 云端 schedule 回读里面板真正读的那两个字段(形状照 main 的 CloudScheduleView)。 */
-export type CloudScheduleState = { id: string; enabled: boolean; disabled_reason: string | null }
+/** 云端 schedule 回读里面板真正读的字段(形状照 main 的 CloudScheduleView;next_fire_at 为毫秒)。 */
+export type CloudScheduleState = { id: string; enabled: boolean; next_fire_at?: number; disabled_reason: string | null }
 
 const [saveResult, setSaveResult] = createSignal<SaveResult>({ ok: true })
 const [saveCalls, setSaveCalls] = createSignal<AutomationTask[]>([])

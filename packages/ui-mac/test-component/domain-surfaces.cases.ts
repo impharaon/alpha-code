@@ -56,6 +56,8 @@ const { resetAuthRecoveryForTests } = await import("../src/renderer/auth-recover
 const { ModelsProvidersPage } = await import("../src/renderer/features/models/index")
 const { MemoryStoragePage, ContextMeter } = await import("../src/renderer/features/memory/index")
 const { RuntimesPage, RuntimesSettings } = await import("../src/renderer/features/runtimes/index")
+const { createSettingsStore } = await import("../src/renderer/features/settings/index")
+const { CODEPUPPY_SETTINGS_DEFAULTS } = await import("../src/shared/settings-adapters")
 
 let host: HTMLDivElement
 let dispose: (() => void) | undefined
@@ -610,16 +612,32 @@ describe("ModelsProvidersPage", () => {
 describe("MemoryStoragePage 与 ContextMeter", () => {
   const memory = (id: string, state: MemoryItem["state"], scope: MemoryItem["scope"]): MemoryItem => ({ id, title: `记忆 ${id}`, scope, revision: "r1", relPath: `Memory/${id}.md`, updatedAt: 1, state })
 
-  test("长期记忆:候选可确认、条目可删除(只删点的那条)、可打开文件夹;可回收缓存的数字直接给出", async () => {
+  // #2000 样张 #settings-memory-storage:本机存储标题行写总量,卡里按类分段(以前只有缓存条目个数、五格数字);
+  // 「可回收的缓存」一行一句话;「在对话中使用记忆」开关即存;有待确认的新记忆先给一条提示;条目可按全部 / 当前项目筛,写归属与日期。
+  test("记忆与存储:按类占用与总量;可回收缓存一行;记忆开关即存;新记忆提示与查看;全部 / 当前项目筛选;确认、删除、打开文件夹、回收", async () => {
     const calls: unknown[] = []
+    const updatedAt = new Date(2026, 10, 28, 9).getTime()
     api({
+      storageUsage: async () => ({
+        total: 8_400_000_000,
+        categories: [
+          { id: "sessions", bytes: 3_900_000_000 },
+          { id: "extensions", bytes: 2_600_000_000 },
+          { id: "cache", bytes: 1_200_000_000 },
+          { id: "backups", bytes: 700_000_000 },
+        ],
+      }),
       extensionStorage: {
         snapshot: async () => ({ state: "ready", result: { code: "ok", blobsTotal: 3204, sweepableCount: 12, sweptCount: 0, keptByGrace: 4, warningCount: 0 } }),
         inspect: async () => ({ code: "ok", blobsTotal: 3204, sweepableCount: 12, sweptCount: 0, keptByGrace: 4, warningCount: 0 }),
         collect: async () => (calls.push("collect"), { code: "ok", blobsTotal: 3192, sweepableCount: 0, sweptCount: 12, keptByGrace: 4, warningCount: 0 }),
       },
       memory: {
-        list: async () => [memory("a", "active", { kind: "project", projectKey: "/repo" }), memory("c", "candidate", { kind: "user-private" })],
+        list: async () => [
+          { ...memory("a", "active", { kind: "project", projectKey: "/repo" }), updatedAt },
+          { ...memory("b", "active", { kind: "project", projectKey: "/other" }), updatedAt },
+          { ...memory("c", "candidate", { kind: "user-private" }), updatedAt },
+        ],
         read: async () => ({ ok: false, code: "not-found", message: "" }),
         upsert: async () => ({ ok: false, code: "invalid", message: "" }),
         delete: async (ids: string[]) => (calls.push(["delete", ids]), { ok: true, deleted: ids }),
@@ -628,13 +646,44 @@ describe("MemoryStoragePage 与 ContextMeter", () => {
         onChange: () => () => {},
       },
     })
-    mount(() => MemoryStoragePage({ projectDirectory: "/repo" }))
+    let settingsValue = structuredClone(CODEPUPPY_SETTINGS_DEFAULTS)
+    const settings = createSettingsStore({
+      read: async () => ({ ok: true, value: settingsValue, revision: "r0" }),
+      update: async (change) => ((settingsValue = change(settingsValue)), { value: settingsValue, revision: "r1" }),
+      repair: async () => ({ value: settingsValue, revision: "r1" }),
+      subscribe: () => () => {},
+    })
+    mount(() => MemoryStoragePage({ projectDirectory: "/repo", settings }))
     await flush(30)
-    const page = text(host)
-    expect(page).toContain("3,204")
-    expect(page).toContain("待确认")
-    expect(page).toContain("本项目")
-    expect(page).toContain("所有项目")
+    // 本机存储:总量在标题行,四类按顺序分段。
+    expect(text(host.querySelector("[data-storage-total]"))).toBe("7.8 GB")
+    expect([...host.querySelectorAll(".cp-storage__usage .ui-legend > span")].map(text)).toEqual(["会话记录", "扩展与组件", "缓存", "备份"])
+    expect(text(host.querySelector(".cp-storage__usage .ui-legend"))).toContain("3.6 GB")
+    const cacheRow = [...host.querySelectorAll(".sr-row")].find((row) => text(row).startsWith("可回收的缓存"))!
+    expect(text(cacheRow)).toContain("12 个可回收 · 共 3,204 个 · 4 个刚用过,先留着 · 已安装的扩展不受影响")
+    expect(host.querySelector(".ui-kv")).toBeNull()
+
+    // 在对话中使用记忆:关掉即写进设置。
+    const useMemory = [...host.querySelectorAll(".sr-row")].find((row) => text(row).startsWith("在对话中使用记忆"))!
+    click(useMemory.querySelector("input"))
+    await flush(10)
+    expect(settingsValue.memory.inject).toBe(false)
+
+    // 新记忆提示 → 查看:焦点落在那条的「确认」上。
+    expect(text(host.querySelector(".cp-memory__notice"))).toContain("有 1 条来自对话的新记忆等你确认")
+    click(byText(host.querySelector(".cp-memory__notice")!, "button", "查看"))
+    await flush(5)
+    expect((document.activeElement as HTMLElement | null)?.textContent?.trim()).toBe("确认")
+
+    // 筛选:全部 3 / 当前项目 2(本项目 + 所有项目);每条写归属与日期。
+    expect([...host.querySelectorAll(".ui-seg-item")].map(text)).toEqual(["全部3", "当前项目2"])
+    const titles = () => [...host.querySelectorAll(".cp-memory__list .sr-row .t")].map((node) => text(node).replace("待确认", ""))
+    expect(titles()).toEqual(["记忆 c", "记忆 a", "记忆 b"])
+    expect(text([...host.querySelectorAll(".cp-memory__list .sr-row")].find((row) => text(row).includes("记忆 a")))).toContain("本项目 · 11-28")
+    click([...host.querySelectorAll(".ui-seg-item")].find((node) => text(node).startsWith("当前项目")))
+    await flush(5)
+    expect(titles()).toEqual(["记忆 c", "记忆 a"])
+
     click(byText(host, "button", "确认"))
     click(byText(host, "button", "删除 记忆 a"))
     click(byText(host, "button", "打开记忆文件夹"))

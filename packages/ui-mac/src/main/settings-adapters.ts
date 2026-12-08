@@ -168,7 +168,7 @@ function writeFailure(current: CurrentSettings): SettingsWriteResult {
 
 function decodeSettings(value: unknown, allowMissing: boolean): CodePuppySettings | undefined {
   const root = object(value)
-  if (!root || !keysAllowed(root, ["general", "appearance", "keybinds", "permissions", "notifications", "sounds"]))
+  if (!root || !keysAllowed(root, ["general", "appearance", "keybinds", "permissions", "memory", "notifications", "sounds"]))
     return
   const general = decodeGeneral(root.general, allowMissing)
   const appearance = decodeAppearance(root.appearance, allowMissing)
@@ -179,6 +179,7 @@ function decodeSettings(value: unknown, allowMissing: boolean): CodePuppySetting
     CODEPUPPY_SETTINGS_DEFAULTS.permissions,
     allowMissing,
   )
+  const memory = decodeBooleans(root.memory, ["inject"], CODEPUPPY_SETTINGS_DEFAULTS.memory, allowMissing)
   const notifications = decodeBooleans(
     root.notifications,
     ["agent", "permissions", "errors"],
@@ -186,12 +187,14 @@ function decodeSettings(value: unknown, allowMissing: boolean): CodePuppySetting
     allowMissing,
   )
   const sounds = decodeSounds(root.sounds, allowMissing)
-  if (!general || !appearance || !keybinds || !permissions || !notifications || !sounds) return
+  if (!general || !appearance || !keybinds || !permissions || !memory || !notifications || !sounds) return
+  if (root.memory !== undefined && !keysAllowed(root.memory as Record<string, unknown>, ["inject"])) return
   return {
     general,
     appearance,
     keybinds,
     permissions: { autoApprove: permissions.autoApprove },
+    memory: { inject: memory.inject },
     notifications: {
       agent: notifications.agent,
       permissions: notifications.permissions,

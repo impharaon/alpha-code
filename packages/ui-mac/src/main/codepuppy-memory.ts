@@ -74,7 +74,7 @@ const ioFailure = (error: unknown) => failure("io", error instanceof Error ? err
 
 type Entry = { item: MemoryItem; body: string; file: string }
 
-export function createMemoryStore(deps: { memoryDir: () => string; contextDir: () => string }) {
+export function createMemoryStore(deps: { memoryDir: () => string; contextDir: () => string; injectEnabled?: () => boolean }) {
 
   function scan(): Entry[] {
     const dir = deps.memoryDir()
@@ -120,7 +120,9 @@ export function createMemoryStore(deps: { memoryDir: () => string; contextDir: (
 
   /** 按当前真源重渲上下文文件(同步):「所有项目」一份 + 每个有关项目一份,同一条只进一份。返回写过的文件名。 */
   function render(): string[] {
-    const entries = scan().filter((entry) => entry.item.state === "active").sort((a, b) => b.item.updatedAt - a.item.updatedAt)
+    // 「在对话中使用记忆」关着:每一份带入文件都写空(只留文件头),对话里不带任何记忆;条目本身不动。
+    const inject = deps.injectEnabled?.() ?? true
+    const entries = scan().filter((entry) => inject && entry.item.state === "active").sort((a, b) => b.item.updatedAt - a.item.updatedAt)
     const contextDir = deps.contextDir()
     const keys = new Set([MEMORY_USER_PRIVATE_KEY, ...entries.flatMap((entry) => (entry.item.scope.kind === "project" ? [entry.item.scope.projectKey] : []))])
     // 以前写过的项目:条目都删了也要写空,读文件头里记下的 projectKey。

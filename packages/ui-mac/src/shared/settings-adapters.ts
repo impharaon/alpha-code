@@ -35,6 +35,10 @@ export type CodePuppySettings = {
     permissions: boolean
     errors: boolean
   }
+  /** #2000 样张 #settings-memory-storage:长期记忆带不带进对话(关了 main 把带入的那份写空)。 */
+  memory: {
+    inject: boolean
+  }
   sounds: {
     agentEnabled: boolean
     agent: string
@@ -73,6 +77,9 @@ export const CODEPUPPY_SETTINGS_DEFAULTS: CodePuppySettings = {
   keybinds: {},
   permissions: {
     autoApprove: false,
+  },
+  memory: {
+    inject: true,
   },
   notifications: {
     agent: true,

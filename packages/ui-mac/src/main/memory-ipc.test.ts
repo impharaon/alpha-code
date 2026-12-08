@@ -6,12 +6,15 @@ import { mockElectron } from "../../test-component/electron-mock"
 
 const handlers = new Map<string, (event: { sender: { id: number } }, ...args: unknown[]) => unknown>()
 const opened: string[] = []
+let userData = ""
 mockElectron(() => ({
   ipcMain: { handle: (channel: string, fn: (event: { sender: { id: number } }, ...args: unknown[]) => unknown) => handlers.set(channel, fn) },
   BrowserWindow: { getAllWindows: () => [] },
   shell: { openPath: async (target: string) => (opened.push(target), "") },
+  app: { getPath: () => userData },
 }))
 const { registerMemoryIpc } = await import("./memory-ipc")
+const { registerSettingsIpcHandlers } = await import("./settings-ipc")
 const { memoryContextFileName } = await import("./codepuppy-memory")
 const { MEMORY_USER_PRIVATE_KEY } = await import("../shared/memory-context")
 import type { MemoryItem } from "../shared/domain-services"
@@ -26,6 +29,8 @@ beforeEach(() => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "cp-memory-"))
   workspace = path.join(root, "code-puppy")
   globalRoot = path.join(root, "global")
+  userData = path.join(root, "user-data")
+  fs.mkdirSync(userData)
   process.env.CODEPUPPY_USER_WORKSPACE_DIR = workspace
   handlers.clear()
   registerMemoryIpc({ isAppRenderer: (id) => id === 1, globalRoot: () => globalRoot })
@@ -95,4 +100,24 @@ test("registering renders the context files from memories already on disk (edite
   registerMemoryIpc({ isAppRenderer: (id) => id === 1, globalRoot: () => globalRoot })
   expect(contextOf(MEMORY_USER_PRIVATE_KEY)).toContain("叫我 Jin。")
   expect(contextOf("/repo/c")).toContain("用 tab。")
+})
+
+// #2000 样张 #settings-memory-storage「在对话中使用记忆」:关掉 ⇒ 带入的那份文件写空(条目还在);打开 ⇒ 下一次重渲就带回来。
+test("turning 在对话中使用记忆 off in settings empties what goes into conversations; turning it on brings it back", async () => {
+  registerSettingsIpcHandlers()
+  await call("memory-upsert", { title: "缩进偏好", body: "用两个空格缩进。", scope: { kind: "project", projectKey: "/repo/a" } })
+  await call("memory-upsert", { title: "私人", body: "我叫 Jin。", scope: { kind: "user-private" } })
+  expect(contextOf("/repo/a")).toContain("用两个空格缩进。")
+  const setInject = async (inject: boolean) => {
+    const read = (await call<{ ok: boolean; value: { memory: { inject: boolean } }; revision: string }>("settings-read"))
+    const written = await call<{ ok: boolean }>("settings-write", { value: { ...read.value, memory: { inject } }, expectedRevision: read.revision })
+    expect(written.ok).toBe(true)
+  }
+  await setInject(false)
+  expect(contextOf("/repo/a")).not.toContain("用两个空格缩进。")
+  expect(contextOf(MEMORY_USER_PRIVATE_KEY)).not.toContain("我叫 Jin。")
+  expect((await call<MemoryItem[]>("memory-list")).map((item) => item.title).sort()).toEqual(["私人", "缩进偏好"])
+  await setInject(true)
+  expect(contextOf("/repo/a")).toContain("用两个空格缩进。")
+  expect(contextOf(MEMORY_USER_PRIVATE_KEY)).toContain("我叫 Jin。")
 })

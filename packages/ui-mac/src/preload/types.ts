@@ -313,6 +313,7 @@ import type {
   SessionRef,
   SessionStatsResult,
   SpendSource,
+  StorageUsage,
 } from "../shared/domain-services"
 
 // Extension-hub install receipts (REQ-018): alpha's record of installed items and the files/config
@@ -1291,6 +1292,8 @@ export type ElectronAPI = {
     stats: (ref: SessionRef) => Promise<SessionStatsResult>
     exportSession: (ref: SessionRef & { format: SessionExportFormat }) => Promise<SessionExportResult>
   }
+  /** #2000:本机存储按类的占用(只有聚合字节)。 */
+  storageUsage: () => Promise<StorageUsage>
   /** design §4.6 RuntimesService:本机组件就绪状态与安装/更新。 */
   runtimes: {
     status: () => Promise<RuntimeStatus[]>

@@ -428,6 +428,7 @@ const api: ElectronAPI = {
     stats: (ref) => ipcRenderer.invoke("session-stats", ref),
     exportSession: (ref) => ipcRenderer.invoke("session-export", ref),
   },
+  storageUsage: () => ipcRenderer.invoke("storage-usage"),
   runtimes: {
     status: () => ipcRenderer.invoke("runtimes-status"),
     installOrUpdate: (id) => ipcRenderer.invoke("runtimes-install", id),

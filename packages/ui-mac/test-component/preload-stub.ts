@@ -161,6 +161,7 @@ export type AbsentOnPurposeKey =
   | "storeLength"
   | "settings"
   | "extensionStorage"
+  | "storageUsage"
   | "toolPolicy"
   | "getWindowCount"
   | "onMenuCommand"

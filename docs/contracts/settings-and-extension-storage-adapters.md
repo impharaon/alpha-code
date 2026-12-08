@@ -116,6 +116,9 @@ warnings 明细或其它未知字段。warning 只允许聚合为 `warningCount`
 
 ## 3. 边界与验证
 
+- 本机存储按类的占用(#2000「本机存储」)**不经**本 adapter:preload `window.api.storageUsage()` 只回
+  `{ total, categories: [{ id: "sessions" | "extensions" | "cache" | "backups", bytes }] }` 四类字节合计,
+  同样不带路径;回收结果的数据合同(上一节)不变,仍不含容量。
 - Settings「工具」节(REQ-131 #1130)**不经**本文的 adapter:它逐条即写引擎的策略文档,通道是 preload
   `window.api.toolPolicy`,合同在 [`tool-policy.md`](tool-policy.md)「出口:HTTP 面与桌面 IPC」一节。
 - 无用户/租户参数；设置与扩展存储只作用于当前本机 app 环境。

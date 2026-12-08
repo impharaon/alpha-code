@@ -1,5 +1,8 @@
 /* 记忆与存储、上下文圆环、会话信息(样张 #settings-memory-storage)。只用令牌。 */
 .cp-memory__actions { display: flex; align-items: center; gap: var(--a-space-1); }
+.cp-memory__notice { margin-top: var(--a-space-4); }
+.cp-memory__list { display: contents; }
+.cp-storage__usage { padding: 16px 16px 14px; box-shadow: inset 0 -1px 0 var(--a-border-faint); }
 .cp-context { display: flex; flex-direction: column; gap: var(--a-space-2); width: 320px; }
 .cp-context__head { display: flex; align-items: baseline; gap: var(--a-space-2); font-size: var(--a-text-sm); }
 .cp-context__head .grow { flex: 1; }

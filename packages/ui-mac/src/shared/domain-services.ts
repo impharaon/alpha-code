@@ -72,6 +72,11 @@ export type SessionExportResult =
   | { ok: true; savedTo: string; savedInWorkspace?: { relPath: string } }
   | { ok: false; code: "cancelled" | "not-found" | "io"; message?: string }
 
+// ── storage usage ─────────────────────────────────────────────────────────
+/** 本机存储的四类:会话记录、扩展与组件、缓存、备份。只有聚合字节,没有路径。 */
+export type StorageUsageCategory = "sessions" | "extensions" | "cache" | "backups"
+export type StorageUsage = { total: number; categories: Array<{ id: StorageUsageCategory; bytes: number }> }
+
 // ── runtimes ──────────────────────────────────────────────────────────────
 export type RuntimeId = "libreoffice" | "sensevoice" | "cli" | "wsl"
 export type RuntimeAction = "install" | "update" | "repair" | "open-settings"

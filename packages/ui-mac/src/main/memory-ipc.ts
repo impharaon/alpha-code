@@ -7,6 +7,7 @@ import { codepuppyUserWorkspaceDir, ensureUserWorkspaceDir } from "./codepuppy-u
 import { createMemoryStore, type MemoryStore } from "./codepuppy-memory"
 import type { MemoryUpsertInput } from "../shared/domain-services"
 import { MEMORY_CONTEXT_DIR } from "../shared/memory-context"
+import { onSettingsWritten, readSettingsValue } from "./settings-ipc"
 
 export const MEMORY_DIRNAME = "Memory"
 
@@ -54,12 +55,24 @@ export function watchMemory(input: { store: MemoryStore; dir: () => string; chan
 }
 
 export function registerMemoryIpc(input: { isAppRenderer: (id: number) => boolean; globalRoot: () => string }) {
-  const store = createMemoryStore({ memoryDir, contextDir: () => path.join(input.globalRoot(), MEMORY_CONTEXT_DIR) })
+  const store = createMemoryStore({
+    memoryDir,
+    contextDir: () => path.join(input.globalRoot(), MEMORY_CONTEXT_DIR),
+    injectEnabled: () => readSettingsValue()?.memory.inject ?? true,
+  })
   const changed = () => {
     for (const win of BrowserWindow.getAllWindows())
       if (!win.webContents.isDestroyed() && input.isAppRenderer(win.webContents.id)) win.webContents.send("memory-changed")
   }
   const watcher = watchMemory({ store, dir: memoryDir, changed })
+  // 「在对话中使用记忆」改了:按新开关重渲带入的那份文件(下一次请求即生效)。
+  onSettingsWritten(() => {
+    try {
+      store.render()
+    } catch (error) {
+      console.warn("[memory] render after settings change failed", error)
+    }
+  })
   // 启动时按磁盘上已有的记忆重渲一次:关着应用时改过的条目,第一条消息就带对的那份。
   try {
     store.render()

@@ -1,16 +1,16 @@
 {
   "schema": "codepuppy.first-party-plugins-lock.v1",
-  "releaseVersion": "2026.12.07.1",
-  "gitCommit": "ebf0214a5ea76c8bb1bd2b817e352b56438234d0",
-  "releaseManifestSha256": "7d6e796dd300e36df81182fc342d85934953aad6131c9bf4a62867b8c236c8cf",
-  "preinstallSeedSha256": "ef25e898d79be962217afb09a27b7f8315d2d15911c1d1da4193df1713f972e4",
+  "releaseVersion": "2026.12.08.1",
+  "gitCommit": "577204e8f2c2889305a3b9865f18e5da1a5ba1e4",
+  "releaseManifestSha256": "2fb2ce788bb958bc5cdbbc4341d187ba4a0c6094e590a9c39456cbeebc82b0d9",
+  "preinstallSeedSha256": "c6835f3c145c2ae16bf990486560d5a4f20ea88eead5c88f6c1fbd69284155eb",
   "packages": [
     {
       "id": "package:core-skills",
-      "version": "1.2.0",
-      "zipRelPath": "packages/package.core-skills-8edfb873cb83f5eb5e159ab8f20524af2f249e4f752770d29348ed8ab7ad99df.zip",
-      "zipSha256": "sha256:8edfb873cb83f5eb5e159ab8f20524af2f249e4f752770d29348ed8ab7ad99df",
-      "zipBytes": 218574
+      "version": "1.3.0",
+      "zipRelPath": "packages/package.core-skills-9743d0006defe22154470bd46de288287f09dbe8aa976e793559277f3c1c4ee8.zip",
+      "zipSha256": "sha256:9743d0006defe22154470bd46de288287f09dbe8aa976e793559277f3c1c4ee8",
+      "zipBytes": 221029
     },
     {
       "id": "package:dev-kit",

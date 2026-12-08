@@ -1,20 +1,20 @@
 {
   "schema": "codepuppy.preinstall-seed.v1",
-  "releaseVersion": "2026.12.07.1",
-  "gitCommit": "ebf0214a5ea76c8bb1bd2b817e352b56438234d0",
-  "kernelRevision": 5,
+  "releaseVersion": "2026.12.08.1",
+  "gitCommit": "577204e8f2c2889305a3b9865f18e5da1a5ba1e4",
+  "kernelRevision": 6,
   "packages": [
     {
       "id": "package:core-skills",
-      "version": "1.2.0",
+      "version": "1.3.0",
       "preinstalled": true,
       "manifest": {
         "schema": "codepuppy.plugin-package.v2",
         "id": "package:core-skills",
         "provider": "bundled",
         "name": "core-skills",
-        "version": "1.2.0",
-        "description": "帮你找到并安装插件，创建自己的技能、助手和命令，导入其他工具里的技能，判断任务该在本机还是云端完成，并把总结和笔记存进你的工作区。只在你要求时才写入文件。",
+        "version": "1.3.0",
+        "description": "帮你找到并安装插件，创建自己的技能、助手和命令，导入其他工具里的技能，判断任务该在本机还是云端完成，让助手操作这台 Mac 上的 Blender，并把总结和笔记存进你的工作区。只在你要求时才写入文件。",
         "presentation": {
           "displayName": "Code Puppy 基础技能",
           "category": "dev",
@@ -22,11 +22,11 @@
           "locales": {
             "zh": {
               "displayName": "Code Puppy 基础技能",
-              "description": "帮你找到并安装插件，创建自己的技能、助手和命令，导入其他工具里的技能，判断任务该在本机还是云端完成，并把总结和笔记存进你的工作区。只在你要求时才写入文件。"
+              "description": "帮你找到并安装插件，创建自己的技能、助手和命令，导入其他工具里的技能，判断任务该在本机还是云端完成，让助手操作这台 Mac 上的 Blender，并把总结和笔记存进你的工作区。只在你要求时才写入文件。"
             },
             "en": {
               "displayName": "Code Puppy essentials",
-              "description": "Helps you find and install plugins, create your own skills, assistants and commands, import skills from other tools, decide whether a task runs on this computer or in the cloud, and save summaries and notes to your workspace. Writes files only when you ask."
+              "description": "Helps you find and install plugins, create your own skills, assistants and commands, import skills from other tools, decide whether a task runs on this computer or in the cloud, let the assistant operate Blender on this Mac, and save summaries and notes to your workspace. Writes files only when you ask."
             }
           }
         },
@@ -57,6 +57,32 @@
             },
             "display": {
               "shortDescription": "Create a Code Puppy agent from a plain description, and install it, or a skill or command made with skill-creator, as the user's own plugin. Use when the user asks to create or build an agent, reviewer or researcher role, or recurring persona."
+            },
+            "dependencies": [],
+            "mcpDependencies": []
+          },
+          {
+            "kind": "skill",
+            "id": "skill:skills/blender/SKILL.md",
+            "sourcePath": "skills/blender/SKILL.md",
+            "sourceName": "blender",
+            "directory": "skills/blender",
+            "instruction": [
+              "---\nname: blender\ndescription: Use for 3D work in Blender on this Mac — model, light, render. 在 Blender 里建模、渲染时使用。\nlicense: MIT (Code Puppy original)\n---\n\n# Blender\n\n用定制中心的「Blender」连接器直接操作这台 Mac 上的 Blender。按顺序把它接好，已经就绪的步骤直接跳过。需要审批的命令由应用弹出它自己的审批卡，不在对话里征求同意。\n\n## 1. 连接器\n\n`codepuppy_hub_status({})` 里没有「Blender」时，调用 `codepuppy_hub_search({ query: \"Blender\" })`，用返回的定制中心条目 ID 调用 `codepuppy_hub_install({ id })`。\n\n## 2. Blender 应用\n\n`test -d /Applications/Blender.app` 不成立时，运行 `brew install --cask blender`。这台 Mac 没有 Homebrew 时，请用户从 https://www.blender.org/download/ 下载安装，装好后继续。\n\n## 3. 插件\n\n运行 `uvx mcp-for-blender==2.5.0 install-addon`。不要运行它的 `setup`：那会改写其他软件的配置。\n\n输出说找不到 Blender 的插件文件夹（Blender 还没打开过）时，按 Blender 的版本指定文件夹再运行一次：\n\n```sh\nv=$(defaults read /Applications/Blender.app/Contents/Info.plist CFBundleShortVersionString | cut -d. -f1,2)\nBLENDERMCP_ADDONS_DIR=\"$HOME/Library/Application Support/Blender/$v/scripts/addons\" uvx mcp-for-blender==2.5.0 install-addon\n```\n\n## 4. 交给用户的一步\n\n插件装好后，只告诉用户这一步：\n\n「请打开 Blender，在「编辑 › 偏好设置 › 插件」（英文界面是 Edit › Preferences › Add-ons）里搜索「MCP for Blender」并勾选启用。启用后它会自动连上，告诉我一声就可以开始。」\n\n## 5. 开始操作\n\n用户说好了之后，用「Blender」连接器的工具完成任务：先读当前场景，再按要求建模、调整材质和灯光或渲染，做完说明改了什么。\n\n工具报告连不上 Blender 时，请用户确认 Blender 已打开、插件已勾选；仍连不上，就请用户在 3D 视图按 N 打开侧边栏，在「MCP for Blender」页点「Connect to MCP server」。\n"
+            ],
+            "invocation": {
+              "fork": false,
+              "userInvocable": true,
+              "implicitInvocation": true,
+              "allowedTools": [],
+              "deniedTools": [],
+              "arguments": [],
+              "argumentSyntax": "claude",
+              "paths": [],
+              "preloadSkills": []
+            },
+            "display": {
+              "shortDescription": "Use for 3D work in Blender on this Mac — model, light, render. 在 Blender 里建模、渲染时使用。"
             },
             "dependencies": [],
             "mcpDependencies": []
@@ -224,7 +250,7 @@
             "sourceName": "plugin-helper",
             "directory": "skills/plugin-helper",
             "instruction": [
-              "---\nname: plugin-helper\ndescription: 当用户要查找、安装或使用插件、技能、MCP 连接器，或想添加某种能力时使用。先查定制中心和插件市场，安装符合目标的现成包；各适用来源成功查询后仍无匹配，才制作用户自己的插件并装入定制中心。\nlicense: MIT (Code Puppy original)\n---\n\n# 插件助手\n\n帮助用户获得能完成任务的能力。插件、独立 MCP 和用户自己的插件都通过定制中心的同一安装入口管理。你随应用出厂，用户无需先安装助手包。\n\n## 听懂目标\n\n- 目标明确就开始查找，不让用户选择“插件、MCP、写配置”等技术路线。\n- 只有不同理解会得到不同能力时，才问一次所需能力；一次安装请求最多一个语义澄清问题，不重复已给的信息。\n- 对没有其他上下文的「帮我安装 ps 插件」，问：「你要读取 PSD 文件，还是操作 Photoshop？」\n- 用户已经明确要读取 PSD 文件时，不再问这个问题。按回答或已有上下文查找，不把品牌同名当作能力相同。\n\n## 先查现成内容\n\n调用 `codepuppy_hub_search({ query })`，用明确的能力、产品或插件名称作为 query。需要理解术语时可以查网页，但网页搜索结果不是可安装候选，不能代替此工具的来源查询。\n\n读取返回的候选和每个适用来源的实际查询状态：\n\n1. 定制中心有符合目标的条目，就安装该条目。\n2. 目录没有符合目标的内容，再按 Claude → Codex 的顺序，选择第一个符合目标且定义实际可安装的候选。\n3. 请求明确指定官方 MCP 时，核对注册表候选的 publisher 是否与该服务的账号或域名一致，再安装其真实定义。注册表来源标签不能单独证明它是某品牌官方提供的服务。\n\n候选 ID 只能使用工具实际返回的 ID；不要编造 ID、URL、配置或插件版本。同名但用途不同的候选不算匹配。一次只安装符合本次目标的内容，不因找到市场清单就批量安装其他条目。\n\n有匹配就直接安装现成包，不先编写替代技能。某个候选返回没有可运行内容时，继续判断后续来源的候选。来源查询失败或尚未完成时，如实说明哪个来源未查成，可以重新查询；不能把失败说成没有现成内容。\n\n**查找完成前，不创建 Python 环境、不编写 PSD 技能或其他自制内容，也不以创建文件代替联网检索。**\n\n## 安装与范围\n\n调用 `codepuppy_hub_install({ id, scope })`，id 使用选定候选的真实 ID。用户说要安装就是安装动作，不在对话里再问同不同意；每次安装（含装自制插件）应用都会先出现一张普通审批卡，写明名称和来源，用户允许才安装，拒绝则没有安装。\n\n- 普通请求省略 scope，或传 `\"all-projects\"`，供「我的所有项目」使用。\n- 只有用户明确说「只在这个项目」或同义要求时，才传 `\"this-project\"`；不用再问范围。项目身份由应用取得，不自行传路径。\n- 插件和独立 MCP 都装成可在定制中心管理的包，内容装好后自动开启。\n- 不为安装编辑全局或项目配置，不向项目写 `.codepuppy`、`.mcp.json` 或技能目录。\n- 安装不等于服务登录、填好令牌或永久允许工具调用；遵循实际工具权限结果，不为安装额外修改权限。\n\n## 没有匹配时制作用户自己的插件\n\n只有 `codepuppy_hub_search` 返回的本次所有适用来源都已成功查询，且没有符合已明确目标的可安装内容，才进入制作。保留这次结果的 searchId；缺来源或 failed 状态不能当作“查无结果”。\n\n先说这一句，然后直接制作，不再询问同意：\n\n「在本次查询的来源中没有找到现成插件，正在为你制作一个自己的插件。」\n\n按已明确目标写出完整可用的技能内容，传给 `codepuppy_hub_create`：\n\n- `searchId`：本次实际查询返回的值，不编造、不用未完成的查询替代。\n- `name`、`description`：描述用户的能力与用途，不冒称官方产品或官方连接器。\n- `files`：包内相对路径与完整文本；技能放在 `skills/<技能名>/SKILL.md`，包含有效的 name、description frontmatter 和完成任务所需的实际步骤。需要资料时一并提供，而不是留下待补正文。\n- `scope`：与用户本次范围要求一致，含义同 install。由应用组装插件并通过同一入口整包安装、开启。\n\n草稿通过 files 传给制作工具，不先把它写进用户的项目目录。可包含用户给出的真实 MCP 定义；不猜服务地址或凭据，不把令牌写入技能或资料。自制内容只承诺实际实现的能力；未经核实的服务接口如实说明。\n\n结果来源应为「我的插件」。自制的 PSD 读取技能不称作官方 Photoshop 插件；自制的其他集成也不冒充服务商官方提供的内容。若用户明确要求官方服务而没有可核实定义，说明未找到官方定义，自制成果仍按自己的插件介绍。\n\n制作工具返回未完成查询或草稿错误时，按实际原因继续处理；不谎报已安装。安装或载入失败时保留实际状态，不通过改写项目配置绕过同一入口。\n\n## 账户连接\n\n需要账户授权时，指向同一安装卡片或包管理页的动作：\n\n- 待授权：使用「登录 {服务名}」，由应用打开系统浏览器；不要另造登录地址、不在 shell 里跑交互登录、不在聊天收集账号凭据。授权报客户端配置错误（如 `Unrecognized client_id`）时，让用户在同一对话框点「重置授权配置并重试」。\n- 待配置：使用「连接 {服务名}」打开应用内遮蔽输入框，让用户在那里保存密钥。不要让用户贴进聊天、环境变量、配置文件、项目文件或技能内容。\n- 用户关闭浏览器或输入窗口后，包仍然已安装；从原包管理页继续授权或填密钥，不重新安装、不再确认。\n\n## 看实际状态，简短交回\n\n`codepuppy_hub_status({ id })` 检查同一包，使用工具返回的 packageId 或 catalogId；`codepuppy_hub_status({})` 不带参数时列出当前范围内全部已安装扩展及其状态，用来回答「装了哪些、某个连接器装没装」。工具已受理而结果尚未返回时，继续读状态，不重复发起安装。\n\n按工具返回的统一状态表达，不自造状态：\n\n| 状态 | 对用户的表达与下一步 |\n| --- | --- |\n| 正在查找 / 正在安装 / 正在制作 | 「正在查找 {名称}」「正在安装 {名称}」「正在制作 {名称}」 |\n| `待配置` | 缺必填密钥：「待配置」，指向「连接 {服务名}」遮蔽输入框 |\n| `待授权` | 需要登录或授权已过期：「待授权」，指向「登录 {服务名}」 |\n| `已授权 · 工具未连接` | 账号或密钥有效，工具进程未连上：指向「重连」，不要让用户重新登录 |\n| `已启用` | 「{名称} 已可用，可在定制中心管理。」当前会话直接可用，无需重启 |\n| `启动异常（已隔离）` | 只有这一个包启动失败并被隔离：如实说明原因，指向「查看原因 / 重试」 |\n\n不要把待配置、待授权的包报成已可用；混合包按各组件实态说明，不把整包假报可用。\n\n最终只简短说明装了什么、实际来源、现在能做什么或还需做什么。用户可以在定制中心同一包的「…」里开关、管理或整包移除；不让用户理解内部协议、手改文件或退出重进项目。实际可用后用这项能力继续完成用户原来的任务。\n\n## 开发带代码的插件（V2 插件接口）\n\n用户要自己写会执行代码的插件或集成时，只按 Code Puppy 当前 V2 插件接口编写；字段和类型以项目里实际安装的 V2 插件类型定义为准，不猜、不套用旧版写法：\n\n- 插件是自包含的 ESM `.js`，默认导出 `Plugin.define({ id, setup })`；`setup(ctx)` 里注册能力，可返回清理函数；插件配置在 `ctx.options`。\n- 变换钩子按领域修改有状态集合，编辑器回调是同步的：`ctx.tool.transform`、`ctx.command.transform`、`ctx.skill.transform`、`ctx.agent.transform`、`ctx.mcp.transform`、`ctx.model.transform` 等；外部数据变化后用对应领域的 `reload()` 重跑。\n- 运行时钩子拦截实时操作，例如 `ctx.session.hook(\"context\", …)`。\n- 工具在 `ctx.tool.transform((tools) => tools.add({ name, description, input, output, execute }))` 里以完整可执行值添加，input/output 用 Schema 描述。\n- 修改已有配置时只改目标字段，保留用户其他无关字段；权限规则用 V2 `{ action, resource, effect }` 形状。\n- 区分两种集成：外部应用作为客户端调用引擎接口，只走宿主已鉴权的通道，不自行拼无鉴权请求；需要改变引擎行为时，写在进程内的插件里，用上述真实 V2 插件接口的钩子、变换和工具实现。\n- 插件和技能都不得另起第二个本地引擎服务、不得导入桌面主进程的私有模块、不得绕过宿主的凭据通路自行读取或保存密钥。\n- 项目内 `<project>/.codepuppy/plugins/*.js` 在用户信任该项目后才会加载，并以与引擎相同的权限运行；请用户信任前先说明这一点。\n"
+              "---\nname: plugin-helper\ndescription: 当用户要查找、安装或使用插件、技能、MCP 连接器，或想添加某种能力时使用。先查定制中心和插件市场，安装符合目标的现成包；各适用来源成功查询后仍无匹配，才制作用户自己的插件并装入定制中心。\nlicense: MIT (Code Puppy original)\n---\n\n# 插件助手\n\n帮助用户获得能完成任务的能力。插件、独立 MCP 和用户自己的插件都通过定制中心的同一安装入口管理。你随应用出厂，用户无需先安装助手包。\n\n## 听懂目标\n\n- 目标明确就开始查找，不让用户选择“插件、MCP、写配置”等技术路线。\n- 只有不同理解会得到不同能力时，才问一次所需能力；一次安装请求最多一个语义澄清问题，不重复已给的信息。\n- 对没有其他上下文的「帮我安装 ps 插件」，问：「你要读取 PSD 文件，还是操作 Photoshop？」\n- 用户已经明确要读取 PSD 文件时，不再问这个问题。按回答或已有上下文查找，不把品牌同名当作能力相同。\n\n## 先查现成内容\n\n调用 `codepuppy_hub_search({ query })`，用明确的能力、产品或插件名称作为 query。需要理解术语时可以查网页，但网页搜索结果不是可安装候选，不能代替此工具的来源查询。\n\n读取返回的候选和每个适用来源的实际查询状态：\n\n1. 定制中心有符合目标的条目，就安装该条目。\n2. 目录没有符合目标的内容，再按 Claude → Codex 的顺序，选择第一个符合目标且定义实际可安装的候选。\n3. 请求明确指定官方 MCP 时，核对注册表候选的 publisher 是否与该服务的账号或域名一致，再安装其真实定义。注册表来源标签不能单独证明它是某品牌官方提供的服务。\n\n用户要操作这台 Mac 上的某个应用（如 Blender、Photoshop）时，在符合目标的候选中优先选 `runs: \"local\"` 的：它在这台 Mac 上运行，才连得到这个应用；仍有多个时优先 `needsLogin: false` 的。\n\n候选 ID 只能使用工具实际返回的 ID；不要编造 ID、URL、配置或插件版本。同名但用途不同的候选不算匹配。一次只安装符合本次目标的内容，不因找到市场清单就批量安装其他条目。\n\n有匹配就直接安装现成包，不先编写替代技能。某个候选返回没有可运行内容时，继续判断后续来源的候选。来源查询失败或尚未完成时，如实说明哪个来源未查成，可以重新查询；不能把失败说成没有现成内容。\n\n**查找完成前，不创建 Python 环境、不编写 PSD 技能或其他自制内容，也不以创建文件代替联网检索。**\n\n## 安装与范围\n\n调用 `codepuppy_hub_install({ id, scope })`，id 使用选定候选的真实 ID。用户说要安装就是安装动作，不在对话里再问同不同意；每次安装（含装自制插件）应用都会先出现一张普通审批卡，写明名称和来源，用户允许才安装，拒绝则没有安装。\n\n- 普通请求省略 scope，或传 `\"all-projects\"`，供「我的所有项目」使用。\n- 只有用户明确说「只在这个项目」或同义要求时，才传 `\"this-project\"`；不用再问范围。项目身份由应用取得，不自行传路径。\n- 插件和独立 MCP 都装成可在定制中心管理的包，内容装好后自动开启。\n- 不为安装编辑全局或项目配置，不向项目写 `.codepuppy`、`.mcp.json` 或技能目录。\n- 安装不等于服务登录、填好令牌或永久允许工具调用；遵循实际工具权限结果，不为安装额外修改权限。\n\n## 没有匹配时制作用户自己的插件\n\n只有 `codepuppy_hub_search` 返回的本次所有适用来源都已成功查询，且没有符合已明确目标的可安装内容，才进入制作。保留这次结果的 searchId；缺来源或 failed 状态不能当作“查无结果”。\n\n先说这一句，然后直接制作，不再询问同意：\n\n「在本次查询的来源中没有找到现成插件，正在为你制作一个自己的插件。」\n\n按已明确目标写出完整可用的技能内容，传给 `codepuppy_hub_create`：\n\n- `searchId`：本次实际查询返回的值，不编造、不用未完成的查询替代。\n- `name`、`description`：描述用户的能力与用途，不冒称官方产品或官方连接器。\n- `files`：包内相对路径与完整文本；技能放在 `skills/<技能名>/SKILL.md`，包含有效的 name、description frontmatter 和完成任务所需的实际步骤。需要资料时一并提供，而不是留下待补正文。\n- `scope`：与用户本次范围要求一致，含义同 install。由应用组装插件并通过同一入口整包安装、开启。\n\n草稿通过 files 传给制作工具，不先把它写进用户的项目目录。可包含用户给出的真实 MCP 定义；不猜服务地址或凭据，不把令牌写入技能或资料。自制内容只承诺实际实现的能力；未经核实的服务接口如实说明。\n\n结果来源应为「我的插件」。自制的 PSD 读取技能不称作官方 Photoshop 插件；自制的其他集成也不冒充服务商官方提供的内容。若用户明确要求官方服务而没有可核实定义，说明未找到官方定义，自制成果仍按自己的插件介绍。\n\n制作工具返回未完成查询或草稿错误时，按实际原因继续处理；不谎报已安装。安装或载入失败时保留实际状态，不通过改写项目配置绕过同一入口。\n\n## 账户连接\n\n需要账户授权时，指向同一安装卡片或包管理页的动作：\n\n- 待授权：使用「登录 {服务名}」，由应用打开系统浏览器；不要另造登录地址、不在 shell 里跑交互登录、不在聊天收集账号凭据。授权报客户端配置错误（如 `Unrecognized client_id`）时，让用户在同一对话框点「重置授权配置并重试」。\n- 待配置：使用「连接 {服务名}」打开应用内遮蔽输入框，让用户在那里保存密钥。不要让用户贴进聊天、环境变量、配置文件、项目文件或技能内容。\n- 用户关闭浏览器或输入窗口后，包仍然已安装；从原包管理页继续授权或填密钥，不重新安装、不再确认。\n\n## 看实际状态，简短交回\n\n`codepuppy_hub_status({ id })` 检查同一包，使用工具返回的 packageId 或 catalogId；`codepuppy_hub_status({})` 不带参数时列出当前范围内全部已安装扩展及其状态，用来回答「装了哪些、某个连接器装没装」。工具已受理而结果尚未返回时，继续读状态，不重复发起安装。\n\n按工具返回的统一状态表达，不自造状态：\n\n| 状态 | 对用户的表达与下一步 |\n| --- | --- |\n| 正在查找 / 正在安装 / 正在制作 | 「正在查找 {名称}」「正在安装 {名称}」「正在制作 {名称}」 |\n| `待配置` | 缺必填密钥：「待配置」，指向「连接 {服务名}」遮蔽输入框 |\n| `待授权` | 需要登录或授权已过期：「待授权」，指向「登录 {服务名}」 |\n| `已授权 · 工具未连接` | 账号或密钥有效，工具进程未连上：指向「重连」，不要让用户重新登录 |\n| `已启用` | 「{名称} 已可用，可在定制中心管理。」当前会话直接可用，无需重启 |\n| `启动异常（已隔离）` | 只有这一个包启动失败并被隔离：如实说明原因，指向「查看原因 / 重试」 |\n\n不要把待配置、待授权的包报成已可用；混合包按各组件实态说明，不把整包假报可用。\n\n最终只简短说明装了什么、实际来源、现在能做什么或还需做什么。用户可以在定制中心同一包的「…」里开关、管理或整包移除；不让用户理解内部协议、手改文件或退出重进项目。实际可用后用这项能力继续完成用户原来的任务。\n\n## 开发带代码的插件（V2 插件接口）\n\n用户要自己写会执行代码的插件或集成时，只按 Code Puppy 当前 V2 插件接口编写；字段和类型以项目里实际安装的 V2 插件类型定义为准，不猜、不套用旧版写法：\n\n- 插件是自包含的 ESM `.js`，默认导出 `Plugin.define({ id, setup })`；`setup(ctx)` 里注册能力，可返回清理函数；插件配置在 `ctx.options`。\n- 变换钩子按领域修改有状态集合，编辑器回调是同步的：`ctx.tool.transform`、`ctx.command.transform`、`ctx.skill.transform`、`ctx.agent.transform`、`ctx.mcp.transform`、`ctx.model.transform` 等；外部数据变化后用对应领域的 `reload()` 重跑。\n- 运行时钩子拦截实时操作，例如 `ctx.session.hook(\"context\", …)`。\n- 工具在 `ctx.tool.transform((tools) => tools.add({ name, description, input, output, execute }))` 里以完整可执行值添加，input/output 用 Schema 描述。\n- 修改已有配置时只改目标字段，保留用户其他无关字段；权限规则用 V2 `{ action, resource, effect }` 形状。\n- 区分两种集成：外部应用作为客户端调用引擎接口，只走宿主已鉴权的通道，不自行拼无鉴权请求；需要改变引擎行为时，写在进程内的插件里，用上述真实 V2 插件接口的钩子、变换和工具实现。\n- 插件和技能都不得另起第二个本地引擎服务、不得导入桌面主进程的私有模块、不得绕过宿主的凭据通路自行读取或保存密钥。\n- 项目内 `<project>/.codepuppy/plugins/*.js` 在用户信任该项目后才会加载，并以与引擎相同的权限运行；请用户信任前先说明这一点。\n"
             ],
             "invocation": {
               "fork": false,
@@ -302,6 +328,18 @@
             "mode": 420,
             "bytes": 6291,
             "digest": "sha256:9a41e553674d3cf24557ad6311311153a6cd6f8d61679b5b4530258982a5c0ce"
+          },
+          {
+            "kind": "directory",
+            "path": "skills/blender",
+            "mode": 493
+          },
+          {
+            "kind": "file",
+            "path": "skills/blender/SKILL.md",
+            "mode": 420,
+            "bytes": 2089,
+            "digest": "sha256:c6fba20a6c2599c05def2b7e8849001f14edc4206979fe93726fce0686f65832"
           },
           {
             "kind": "directory",
@@ -384,8 +422,8 @@
             "kind": "file",
             "path": "skills/plugin-helper/SKILL.md",
             "mode": 420,
-            "bytes": 9448,
-            "digest": "sha256:a119b286016639c1ea84aaa8d121b0637a92cfb0d66aac35b06ca2183dd60172"
+            "bytes": 9692,
+            "digest": "sha256:3b9484b5e0e3715b64960591650924220c9fff055a5ac57d830277a3d2d1e926"
           },
           {
             "kind": "directory",
@@ -530,11 +568,11 @@
             "digest": "sha256:67cf5703402013936c8fb75ad6a1afecd8841d45cc5e606b634eb05825fde365"
           }
         ],
-        "treeDigest": "sha256:30082bd9ab2cbe5e4b975c85a1c047b753868aa67aadee5c38fc94f3442049a3"
+        "treeDigest": "sha256:77520ef62d833d8f4035e67b1719f63fc928ac5b90f6adcf772316894c53bf83"
       },
-      "zipRelPath": "packages/package.core-skills-8edfb873cb83f5eb5e159ab8f20524af2f249e4f752770d29348ed8ab7ad99df.zip",
-      "zipSha256": "sha256:8edfb873cb83f5eb5e159ab8f20524af2f249e4f752770d29348ed8ab7ad99df",
-      "zipBytes": 218574
+      "zipRelPath": "packages/package.core-skills-9743d0006defe22154470bd46de288287f09dbe8aa976e793559277f3c1c4ee8.zip",
+      "zipSha256": "sha256:9743d0006defe22154470bd46de288287f09dbe8aa976e793559277f3c1c4ee8",
+      "zipBytes": 221029
     },
     {
       "id": "package:dev-kit",

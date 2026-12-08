@@ -12,6 +12,7 @@
  *     能力授权 ext-authz、上传同意、上游 dialog host、会话搜索、扩展导入)都经 registerDialog。
  *   · 生产者②:`settings` 全页(顶级页面,铺满工作面)—— 不在 dialog-core 栈上,自己上报。
  *   · 生产者③:右栏预览页签栏的「⋯」菜单(`features/preview/session-right-rail`)—— 它向下展开、正好压在预览正文上,开着时上报(#1994)。
+ *   · 生产者④:首次引导卡(`CodePuppyOnboarding`)—— 铺满窗口的模态对话框,开着时上报。
  *   · 消费者:`session-rail/files/file-viewer-view` 的 OverlayRegion(转发 railPreview.setVisible)。
  * 其余非模态浮层(tooltip / 别处的下拉 / toast、工具批准面板 PermissionDialog —— #1478 起不再是强模态,
  * 它贴在会话输入框上方,不与右栏预览重叠)与 role=region 的全屏面(扩展中心、自动化面板)不在此列。

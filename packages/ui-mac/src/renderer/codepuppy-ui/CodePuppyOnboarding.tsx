@@ -4,11 +4,12 @@
 // (logged-in flips step 1 to done). Mounted as a route-agnostic AppInterface child like CodePuppyHome.
 
 import { Dialog as KDialog } from "@kobalte/core/dialog"
-import { createSignal, onCleanup, onMount, Show } from "solid-js"
+import { createEffect, createSignal, onCleanup, onMount, Show } from "solid-js"
 import type { AuthState } from "../../preload/types"
 import { t } from "../i18n"
 import { subscribeAuthState } from "../auth-recovery"
 import { requestComposer } from "../stores/composer-channel"
+import { enterModal } from "./modal-presence"
 import brandMark from "../brand/brand-mark.png"
 import { Button } from "./Button"
 import "./onboarding.css"
@@ -21,6 +22,10 @@ export function CodePuppyOnboarding() {
   onMount(() => {
     const unsub = subscribeAuthState(setAuth)
     onCleanup(unsub)
+  })
+  // 开着时声明强模态:右栏的原生预览层让位,不盖在引导卡上。
+  createEffect(() => {
+    if (!dismissed()) onCleanup(enterModal())
   })
   const loggedIn = () => auth().status === "logged-in"
   let card: HTMLDivElement | undefined

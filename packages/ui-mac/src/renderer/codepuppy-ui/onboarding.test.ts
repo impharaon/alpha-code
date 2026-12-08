@@ -19,6 +19,7 @@ type TestRuntime = {
   CodePuppyOnboarding: typeof CodePuppyOnboarding
   resetAuthRecoveryForTests: () => void
   setLocale: typeof setLocale
+  modalPresent: () => boolean
 }
 
 const runtimeDirectory = mkdtempSync(join(tmpdir(), "codepuppy-onboarding-render-"))
@@ -138,6 +139,11 @@ describe("首次引导卡 #onboarding", () => {
     await flush()
     expect(card()).not.toBeNull()
     expect(localStorage.getItem("codepuppy.onboarding.done")).toBeNull()
+    // 开着时是强模态(右栏原生预览让位);跳过后放开。
+    expect(runtime.modalPresent()).toBe(true)
+    card()!.querySelector<HTMLButtonElement>(".a-ob-skip")!.click()
+    await flush()
+    expect(runtime.modalPresent()).toBe(false)
   })
 
   test("跳过 = 收起并记住(不再弹);登录钮发起真实登录", async () => {

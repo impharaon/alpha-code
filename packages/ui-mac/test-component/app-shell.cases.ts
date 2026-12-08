@@ -179,7 +179,7 @@ describe("设置页自动保存", () => {
     const store = createRoot(() => settings.createSettingsStore(fake.api))
     mount(() => settings.SettingsPage({ section: "general", store }))
     await flush(5)
-    expect([...host.querySelectorAll(".sr-row .t")].map(text)).toEqual(["显示自定义助手", "更新后显示版本说明", "语言"])
+    expect([...host.querySelectorAll(".sr-row .t")].map(text)).toEqual(["回答进行中继续发送", "显示自定义助手", "更新后显示版本说明", "语言"])
     const language = rowOf("语言")!
     expect(text(language.querySelector(".ui-select"))).toBe("简体中文")
     language.querySelector(".ui-select")!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }))
@@ -190,6 +190,24 @@ describe("设置页自动保存", () => {
     expect(stored).toEqual([["opencode.global.dat", "language", "en"]])
     expect(text(rowOf("语言"))).toContain("已保存")
     i18n.setLocale("zh")
+  })
+
+  test("#2000 常规「回答进行中继续发送」:默认排队;点插入即保存为 steer", async () => {
+    const fake = fakeApi({ ok: true, value: CODEPUPPY_SETTINGS_DEFAULTS, revision: "r" })
+    const store = createRoot(() => settings.createSettingsStore(fake.api))
+    mount(() => settings.SettingsPage({ section: "general", store }))
+    await flush(5)
+    const row = rowOf("回答进行中继续发送")!
+    const items = [...row.querySelectorAll<HTMLElement>(".ui-seg [role='radio'], .ui-seg button")]
+    expect(items.map((item) => [text(item), item.getAttribute("aria-checked") ?? String(item.hasAttribute("data-pressed"))])).toEqual([
+      ["排队", "true"],
+      ["插入", "false"],
+    ])
+    click(items[1])
+    await flush(5)
+    expect(fake.calls).toEqual(["update"])
+    expect(fake.current().general.followup).toBe("steer")
+    expect(text(rowOf("回答进行中继续发送"))).toContain("已保存")
   })
 
   test("失败文案按结果码给出可读原因", () => {

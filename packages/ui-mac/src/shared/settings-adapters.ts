@@ -53,7 +53,8 @@ export const CODEPUPPY_SETTINGS_DEFAULTS: CodePuppySettings = {
   general: {
     autoSave: true,
     releaseNotes: true,
-    followup: "steer",
+    // #2000 样张 #shell-settings:「回答进行中继续发送」默认排队。
+    followup: "queue",
     showFileTree: false,
     showNavigation: false,
     showSearch: false,

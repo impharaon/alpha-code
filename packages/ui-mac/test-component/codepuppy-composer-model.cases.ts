@@ -2176,6 +2176,32 @@ describe("#652 会话发送走 v1 promptAsync(与首页同一条)+ 停止键诚�
     mounted.dispose()
   })
 
+  test("#2000 设置「回答进行中继续发送」选插入:空闲与运行中都按 steer 投递(客户端不按忙闲改投递,由引擎判)", async () => {
+    const { CODEPUPPY_SETTINGS_DEFAULTS } = await import("../src/shared/settings-adapters")
+    const { settingsStore } = await import("../src/renderer/features/settings")
+    let followup: "queue" | "steer" = "steer"
+    const read = async () => ({ ok: true, value: { ...CODEPUPPY_SETTINGS_DEFAULTS, general: { ...CODEPUPPY_SETTINGS_DEFAULTS.general, followup } }, revision: "r1" })
+    installApi({ extras: { settings: { read } } as never })
+    await settingsStore().load()
+    try {
+      const sdk = fakeSessionSdk()
+      const [running, setRunning] = createSignal(false)
+      const mounted = sessionMount(sdk, running)
+      await waitFor(() => expect(composerModel()?.id).toBe(catalog.platformModels[0]!.id))
+      pressEnter(await waitReady(mounted.host, "空闲时发"))
+      await waitFor(() => expect(sdk.promptAsyncCalls).toHaveLength(1))
+      setRunning(true)
+      await waitFor(() => expect(mounted.host.querySelector(".a-comp-stop")).not.toBeNull())
+      pressEnter(typeText(mounted.host, "回答中插一句"))
+      await waitFor(() => expect(sdk.promptAsyncCalls).toHaveLength(2))
+      expect(sdk.promptAsyncCalls.map((call) => (call as { delivery?: string }).delivery)).toEqual(["steer", "steer"])
+      mounted.dispose()
+    } finally {
+      followup = "queue"
+      await settingsStore().load()
+    }
+  })
+
   test("引擎把这条发送装进 { error } 信封时如实失败:正文保留,可原地重发", async () => {
     installApi()
     let failing = true

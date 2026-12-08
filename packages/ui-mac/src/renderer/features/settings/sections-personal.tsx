@@ -49,6 +49,7 @@ export function GeneralSection(props: SectionProps) {
       <Show when={value()}>
         {(current) => (
           <SettingGroup title="行为">
+            <FollowupRow {...props} value={current().general.followup} />
             <ToggleRow
               {...props}
               rowKey="general.showCustomAgents"
@@ -65,6 +66,30 @@ export function GeneralSection(props: SectionProps) {
         <LanguageRow />
       </SettingGroup>
     </>
+  )
+}
+
+/** 回答进行中继续发送(#2000 样张 #shell-settings):排队 = 等这一轮答完再发;插入 = 带进正在进行的回答。 */
+function FollowupRow(props: SectionProps & { value: CodePuppySettings["general"]["followup"] }) {
+  const row = rowStatus(props.store, "general.followup")
+  return (
+    <SettingRow
+      title="回答进行中继续发送"
+      status={row.status}
+      error={row.error}
+      onRetry={row.onRetry}
+      control={
+        <SegmentedControl
+          label="回答进行中继续发送"
+          value={props.value}
+          onChange={(next) => props.editable && void props.store.commit("general.followup", general("followup", next))}
+          items={[
+            { value: "queue", label: "排队" },
+            { value: "steer", label: "插入" },
+          ]}
+        />
+      }
+    />
   )
 }
 

@@ -1,5 +1,6 @@
 import { desktopOS } from "../desktop-os"
 import { ContextMeter } from "../features/memory"
+import { settingsStore } from "../features/settings"
 import { Dialog } from "./Dialog"
 import { setSessionNetworkTier } from "./network-egress"
 // CodePuppyComposer — REQ-055/REQ-125 C7:alpha 唯一的 composer 组件(用户拍板 2026-07-07:「一个 CSS
@@ -2281,8 +2282,10 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
       // 随 v2 发送一起退役 —— 留着它只会在每次发送前多两次网络往返,并把「读不到会话档」
       // 变成一个新的发送拦截点。
       //
-      // `#1932`(§4.7):普通发送恒为 queue —— 忙时排在上一回合的终稿之后,空闲时引擎在空闲边界立即取走;
-      // steer 只来自停靠区的「立即发送」。`#1918`:草稿只在引擎确认受理(含歧义失败后的只读对账确认)之后清除。
+      // `#1932`(§4.7)/ #2000:投递方式取设置「回答进行中继续发送」—— 排队(默认)= 忙时排在上一回合的终稿之后,
+      // 插入 = 下一步边界就带进正在进行的回答。客户端不按自己猜的忙闲改投递:空闲时两种都由引擎在空闲边界立即取走
+      // (引擎的判据,core session.prompt 受理后 wake,空闲边界先取 steer 再取 queue)。
+      // `#1918`:草稿只在引擎确认受理(含歧义失败后的只读对账确认)之后清除。
       const submission = (pendingSubmission = promptSubmission(pendingSubmission, {
         directory: dir,
         sessionID: sid,
@@ -2291,7 +2294,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
       const undo = stageImageSend(sid, req.parts, { agent: req.agent, model: req.model })
       const sent = await c.session.promptAsync(sid, {
         messageID: submission.messageID,
-        delivery: "queue",
+        delivery: settingsStore().value()?.general.followup ?? "queue",
         parts: req.parts as never,
         ...(req.agent ? { agent: req.agent } : {}),
         ...v1PromptModelFields(submittedExplicitModel),

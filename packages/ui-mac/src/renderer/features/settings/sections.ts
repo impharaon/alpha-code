@@ -32,7 +32,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   {
     label: "通用",
     sections: [
-      { id: "general", label: "常规", icon: "settings", items: ["语言", "显示自定义助手", "更新后显示版本说明"] },
+      { id: "general", label: "常规", icon: "settings", items: ["回答进行中继续发送", "显示自定义助手", "更新后显示版本说明", "语言"] },
       { id: "appearance", label: "外观", icon: "sun", items: ["浅色与深色", "字号"] },
       { id: "notifications", label: "通知", icon: "bell", items: ["助手完成时通知", "需要批准时通知", "出错时通知"] },
       { id: "shortcuts", label: "快捷键", icon: "keyboard", items: ["新建对话快捷键", "搜索与命令快捷键", "停止回答快捷键", "打开项目快捷键", "打开设置快捷键", "显示或隐藏右栏快捷键"] },

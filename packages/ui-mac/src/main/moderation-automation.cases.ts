@@ -108,9 +108,10 @@ const { unattendedRuns } = await import("./codepuppy-unattended")
 const { buildUnattendedAck } = await import("./codepuppy-sidecar-messages")
 unattendedRuns.attach((message) => unattendedRuns.acknowledge(buildUnattendedAck(message.seq, message.nonce)))
 
-startAutomationScheduler({
-  awaitServer: async () => ({ url: "http://127.0.0.1:1/", username: null, password: null }),
-})
+const readyServer = async () => ({ url: "http://127.0.0.1:1/", username: null, password: null })
+/** 等引擎就绪的那一步;停止本次的用例把它换成一直不就绪。 */
+let serverWait: () => Promise<{ url: string; username: string | null; password: string | null }> = readyServer
+startAutomationScheduler({ awaitServer: () => serverWait() })
 
 /** 真词表 store,由一个假 fetch 喂一条真形状的响应 —— 匹配语义走生产的 shared/moderation-keywords。 */
 async function armKeywords(...words: string[]) {
@@ -254,6 +255,35 @@ test("停止本次:正在跑的那一轮被中断,这一次记为 stopped;没在
   expect(engine.interrupted).toEqual([{ sessionID: `sess-${engine.created.length}` }])
   expect(automationRunningSince("stop-1")).toBeNull()
   expect(stopAutomationRun("stop-1").ok).toBe(false)
+})
+
+// 复审 2-3:引擎进程活着但一直不就绪(就绪等待没有尽头)时点「停止本次」,过去返回成功、这次却一直「运行中」,
+// 之后的运行全被「另一个任务在运行」挡住。停止要结束这段等待、让出运行位,这次记为「已停止」。
+test("停止本次:等引擎就绪时停止 ⇒ 这次立刻记为 stopped,运行位让出,下一次照常能跑", async () => {
+  expect(saveAutomation(makeTask("stop-2", "每天把测试跑一遍并写个小结")).ok).toBe(true)
+  let waiting!: () => void
+  const waitingStarted = new Promise<void>((resolve) => (waiting = resolve))
+  serverWait = () => {
+    waiting()
+    return new Promise(() => {})
+  }
+  try {
+    const run = runAutomationNow("stop-2")
+    await waitingStarted
+    expect(automationRunningSince("stop-2")).not.toBeNull()
+    expect(stopAutomationRun("stop-2")).toEqual({ ok: true })
+    const settled = await Promise.race([run, new Promise((resolve) => setTimeout(() => resolve("still running"), 1000))])
+    expect(settled).toEqual({ ok: true })
+  } finally {
+    serverWait = readyServer
+  }
+  const record = getAutomation("stop-2")?.lastRun
+  expect(record?.status).toBe("stopped")
+  expect(record?.summary).toBe("已手动停止")
+  expect(automationRunningSince("stop-2")).toBeNull()
+  // 运行位已经让出:再跑一次不会被「另一个任务在运行」挡回。
+  expect(await runAutomationNow("stop-2")).toEqual({ ok: true })
+  expect(getAutomation("stop-2")?.lastRun?.status).not.toBe("stopped")
 })
 
 test("词表读不到时不拦 —— 定时任务照跑(没做过的检查不摆出一个做过的样子)", async () => {

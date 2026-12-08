@@ -283,7 +283,9 @@ async function executeTask(task: AutomationTask): Promise<AutomationRunRecord> {
     controller.abort()
     if (client && sessionID) void client.session.interrupt({ sessionID }).catch(() => {})
   }
-  const server = await awaitServer(task.target.projectDir).catch(() => undefined)
+  // 等引擎就绪可能没有尽头(进程活着、健康检查一直不过):停止本次要结束这段等待、让出运行位,不能等它回来。
+  const stoppedWhileWaiting = new Promise<undefined>((resolve) => controller.signal.addEventListener("abort", () => resolve(undefined), { once: true }))
+  const server = await Promise.race([awaitServer(task.target.projectDir).catch(() => undefined), stoppedWhileWaiting])
   if (stopped) return { at, status: "stopped", durationMs: Date.now() - started, summary: "已手动停止" }
   if (!server) return { at, status: "failed", summary: "runtime-unavailable", reasonCode: "automation-run-not-ready" }
   // `#1667`(清点表 S6 / S9):OpenCode 2 的客户端;口令由 engineClient 补成 Basic 头(I8:只在 main 里)。

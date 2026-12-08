@@ -652,6 +652,44 @@ describe("ModelsProvidersPage", () => {
     expect(byText(gateway(), "button", "测试")).toBeDefined()
   })
 
+  // #2000 复审 R2:旧密钥的测试还在路上时存了新密钥 ⇒ 那次测试晚到的「连不上」不再算数(不把行标红、不藏「测试」)。
+  test("#2000 测试还没回来就更新了密钥:旧密钥那次测试晚到的结果作废,这一行仍可用、「测试」还在", async () => {
+    const calls: unknown[] = []
+    let finishOld: (outcome: unknown) => void = () => {}
+    api({
+      models: { catalog: async () => catalog(), subscribeCatalog: () => () => {} },
+      providers: providersApi(calls, {
+        testSaved: (id: string, model: string) => (calls.push(["testSaved", id, model]), new Promise((resolve) => (finishOld = resolve))),
+      }),
+    })
+    mount(() => ModelsProvidersPage())
+    await flush(30)
+    const anthropic = () => host.querySelector('[data-provider-row="anthropic"]')!
+    click(byText(anthropic(), "button", "测试"))
+    await flush(10)
+    expect(calls).toContainEqual(["testSaved", "anthropic", "claude"])
+
+    const more = anthropic().querySelector('[aria-label="Anthropic 更多操作"]')!
+    more.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" }))
+    click(more)
+    await flush(20)
+    const update = [...document.querySelectorAll('[role="menuitem"]')].find((node) => text(node) === "更新密钥")!
+    update.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, button: 0, pointerType: "mouse" }))
+    click(update)
+    await flush(20)
+    typeInto("密钥", "sk-new")
+    await flush()
+    click(byText(document.body, ".ui-dialog button", "保存"))
+    await flush(20)
+    expect(calls).toContainEqual(["setKey", "anthropic", "sk-new"])
+
+    finishOld({ ok: false, reason: "密钥被拒绝" })
+    await flush(20)
+    expect(text(anthropic())).not.toContain("连不上")
+    expect(anthropic().querySelector(".sr-row")!.classList.contains("is-error")).toBe(false)
+    expect(byText(anthropic(), "button", "测试")).toBeDefined()
+  })
+
   test("#2000 新对话默认模型:默认「自动」;选项是平台模型与已接上的自带密钥服务的模型;选一个即存成 服务商/模型", async () => {
     const calls: unknown[] = []
     api({ models: { catalog: async () => catalog(), subscribeCatalog: () => () => {} }, providers: providersApi(calls) })

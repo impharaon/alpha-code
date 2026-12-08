@@ -257,6 +257,18 @@ export function ModelsProvidersPage(props: { settings?: SettingsStore } = {}) {
   const [dialog, setDialog] = createSignal<string>()
   const [query, setQuery] = createSignal("")
   const [tests, setTests] = createSignal<Readonly<Record<string, TestOutcome | "testing">>>({})
+  /** 每家服务商测试的代数:存了新密钥或移除后加一,之前发出、晚到的测试结果作废(#2000 复审 R2)。 */
+  const testGeneration = new Map<string, number>()
+  const nextTestGeneration = (id: string) => {
+    const next = (testGeneration.get(id) ?? 0) + 1
+    testGeneration.set(id, next)
+    return next
+  }
+  /** 作废这家之前所有的测试并清掉显示的结果。 */
+  const forgetTests = (id: string) => {
+    nextTestGeneration(id)
+    setTests(({ [id]: _stale, ...rest }) => rest)
+  }
   const refresh = () => {
     void refetchKeys()
     void refetchCustoms()
@@ -275,15 +287,17 @@ export function ModelsProvidersPage(props: { settings?: SettingsStore } = {}) {
   })
 
   const test = async (row: ProviderRow) => {
+    const generation = nextTestGeneration(row.id)
     setTests((current) => ({ ...current, [row.id]: "testing" }))
     const model = row.kind === "catalog" ? (row.provider.models[0] ?? "") : (row.custom.models[0] ?? "")
     const outcome = await modelsService.testSaved(row.id, model).catch((): TestOutcome => ({ ok: false, reason: "测试没有完成" }))
+    if (testGeneration.get(row.id) !== generation) return
     setTests((current) => ({ ...current, [row.id]: outcome }))
   }
   const remove = async (row: ProviderRow) => {
     const result = row.kind === "catalog" ? await modelsService.removeKey(row.id) : await modelsService.remove(row.id)
     if (!result.ok) return toast.error(row.kind === "catalog" ? "没能移除密钥" : "没能移除服务", result.reason)
-    setTests(({ [row.id]: _gone, ...rest }) => rest)
+    forgetTests(row.id)
     refresh()
   }
 
@@ -427,8 +441,8 @@ export function ModelsProvidersPage(props: { settings?: SettingsStore } = {}) {
               customs={customs() ?? []}
               onClose={() => setDialog(undefined)}
               onSaved={(id) => {
-                // 存了新密钥,上一次「连不上」就不再算数:状态回到可用,「测试」按钮回来。
-                setTests(({ [id]: _stale, ...rest }) => rest)
+                // 存了新密钥,之前的测试(含还在路上的)都不再算数:状态回到可用,「测试」按钮回来。
+                forgetTests(id)
                 refresh()
               }}
             />

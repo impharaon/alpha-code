@@ -471,14 +471,16 @@ const hubRow = (id: string, name: string, kind: string, state: string, code?: st
 
 // ═══════════════════════════════════════════════════════════════════════════════════════
 
-test("AC1 定制中心顶层只有「连接器」「技能」「助手」三个页签,点哪页显示哪页", async () => {
+test("AC1 定制中心顶层是「连接器」「技能」「助手」「扩展包」四个页签,点哪页显示哪页", async () => {
   reset()
   mount()
-  await waitFor(() => expect(qa(".codepuppy-ext-tab").length).toBe(3))
+  // #2000(样张 #shell-hub):第四类「扩展包」。
+  await waitFor(() => expect(qa(".codepuppy-ext-tab").length).toBe(4))
   expect(qa(".codepuppy-ext-tab").map((tab) => tab.textContent)).toEqual([
     zh["codepuppy.ext.tabConnectors"],
     zh["codepuppy.ext.tabSkills"],
     zh["codepuppy.ext.tabAgents"],
+    zh["codepuppy.ext.tabPackages"],
   ])
   // 原推荐 / 插件 / 套件 / 已安装 / 导入 / 云能力不再是页签。
   for (const gone of ["codepuppy.ext.tabFeatured", "codepuppy.ext.tabPlugins", "codepuppy.ext.tabBundles", "codepuppy.ext.tabInstalled", "codepuppy.ext.tabCreate", "codepuppy.ext.tabCloud"] as const)
@@ -932,7 +934,7 @@ test("#1691 AC-02 查看指向的连接器已不在:页面照常打开、不报�
   mount()
   await waitFor(() => expect(q("[data-installed-row='mcp:notes-mcp']")).toBeInstanceOf(HTMLElement))
   await flush()
-  expect(qa(".codepuppy-ext-tab").length).toBe(3)
+  expect(qa(".codepuppy-ext-tab").length).toBe(4)
   expect(locatedRows()).toEqual([])
   expect(scrolled).toEqual([])
   expect(qa("[role='alert']").map((node) => node.textContent)).toEqual([])
@@ -1341,14 +1343,14 @@ test("package management navigation survives a closed hub and a later reopen", a
 test("#1908 主区页签只在侧栏收起时出现;侧栏展开时由左栏分类切换", async () => {
   reset()
   mount()
-  await waitFor(() => expect(qa(".codepuppy-ext-tab")).toHaveLength(3))
+  await waitFor(() => expect(qa(".codepuppy-ext-tab")).toHaveLength(4))
   setSidebarCollapsed(false)
   await waitFor(() => expect(html(q(".codepuppy-ext-tabs"))).toBeNull())
   expect(qa(".codepuppy-ext-tab")).toHaveLength(0)
   // 页面本身还在:分组照常渲染,只是没有第二套分类入口。
   expect(q("[data-group='bundles']")).toBeInstanceOf(HTMLElement)
   setSidebarCollapsed(true)
-  await waitFor(() => expect(qa(".codepuppy-ext-tab")).toHaveLength(3))
+  await waitFor(() => expect(qa(".codepuppy-ext-tab")).toHaveLength(4))
 })
 
 test("#1908 F03 每一次进入或切换分类都离开旧的管理页:换分类回到列表,再次指向某个包就停在那个包与指定分类", async () => {
@@ -2019,7 +2021,7 @@ for (const source of ["hub", "inventory"] as const) test(`degraded ${source} rec
   if (source === "inventory") inventoryError = { code: "integrity", message: "扩展记录无法读取" }
   mount()
   await waitFor(() => expect(q(".a-banner.warning")?.textContent).toContain("当前列表可能不完整"))
-  expect(qa(".codepuppy-ext-tab")).toHaveLength(3)
+  expect(qa(".codepuppy-ext-tab")).toHaveLength(4)
   if (source === "hub") {
     hubWarnings = []
     for (const listener of hubListeners) listener()
@@ -2030,7 +2032,7 @@ for (const source of ["hub", "inventory"] as const) test(`degraded ${source} rec
 test("healthy extension records do not show a degraded-store warning", async () => {
   reset()
   mount()
-  await waitFor(() => expect(qa(".codepuppy-ext-tab")).toHaveLength(3))
+  await waitFor(() => expect(qa(".codepuppy-ext-tab")).toHaveLength(4))
   await flush()
   expect(q(".a-banner.warning")).toBeNull()
 })
@@ -2161,4 +2163,47 @@ test("#2000 the detail's 重连 stays in its row, busy, while the tools connect,
   refreshHub()
   await waitFor(() => expect(q('[data-stage-row="tools"]')?.textContent).toContain("4 个工具可用"))
   expect(q('[data-stage-action][aria-busy="true"]')).toBeNull()
+})
+
+test("#2000 left rail: four categories, an installed count, brand icons, and each item's tail read from the projection", async () => {
+  reset()
+  receipts = [receipt("mcp:git", "git", "mcp"), receipt("mcp:github", "github", "mcp"), receipt("mcp:blender-bridg-a91fcb0990", "blender-bridg-a91fcb0990", "mcp"), receipt("mcp:files", "files", "mcp")]
+  const ready = { auth: { kind: "not_required" }, connection: { kind: "connected", toolCount: 3 }, loaded: "loaded" }
+  const native = (name: string, displayName: string, state: string, operation?: string) => ({ ...statusOf(`mcp:${name}`, state, { operation, components: [mcpComponent(name, ready)] }), displayName, surface: "native" })
+  projections = [native("git", "Git", "inapplicable"), native("github", "GitHub", "enabled"), native("blender-bridg-a91fcb0990", "Blender Bridge", "needs_auth"), native("files", "Files", "enabled", "reconnecting")]
+  mount("connectors")
+  const { ExtensionsSidebar } = await import("../src/renderer/features/extensions/index")
+  const side = document.createElement("div")
+  side.id = "sidebar-host"
+  document.body.append(side)
+  disposals.push(render(() => createComponent(ExtensionsSidebar, { projectDir: "/work/app", onSearch: () => {} }), side))
+  const item = (label: string) => qa('#sidebar-host section[aria-label="已安装"] .cs-item').find((row) => row.querySelector(".lbl")?.textContent === label)
+  await waitFor(() => expect(item("Blender Bridge")?.querySelector("[data-rail-status]")?.textContent).toBe("待授权"))
+  // 四类货架(样张 #shell-hub):连接器 / 技能 / 助手 / 扩展包,分类上不挂数字;已安装段头带数量。
+  expect(qa("#sidebar-host .cs-item .lbl").slice(0, 4).map((node) => node.textContent)).toEqual(["连接器", "技能", "助手", "扩展包"])
+  expect(q('#sidebar-host [data-installed-count]')?.textContent).toBe("4")
+  // 内部服务名不出现;已启用只有绿点(不写字);只有正在被操作的那一条转圈。
+  expect(q("#sidebar-host")?.textContent).not.toContain("blender-bridg-a91fcb0990")
+  expect(item("GitHub")?.querySelector("[data-rail-status='enabled'] .ui-status.only")).toBeInstanceOf(Element)
+  expect(item("GitHub")?.querySelector("svg.brand, [data-brand], .ui-brand, svg")).toBeInstanceOf(Element)
+  expect(item("Git")?.querySelector("[data-rail-status]")?.textContent).toBe("这个文件夹不是 Git 仓库")
+  expect(qa("#sidebar-host .spin").length).toBe(1)
+  expect(item("Files")?.querySelector(".spin")).toBeInstanceOf(Element)
+  // 读不到已安装列表 ⇒ 原地给「重试」。
+  const previous = window.api.ext.listInstalls
+  let attempts = 0
+  Object.assign(window.api.ext, { listInstalls: async () => { attempts++; if (attempts === 1) throw new Error("fixture: unreadable"); return { global: receipts, project: projectReceipts, warnings: [] } } })
+  try {
+    const failing = document.createElement("div")
+    failing.id = "sidebar-failing"
+    document.body.append(failing)
+    disposals.push(render(() => createComponent(ExtensionsSidebar, { projectDir: "/work/app", onSearch: () => {} }), failing))
+    await waitFor(() => expect(q("#sidebar-failing")?.textContent).toContain("读不到已安装列表"))
+    const retry = qa("#sidebar-failing button").find((node) => node.textContent === "重试")
+    expect(retry).toBeInstanceOf(HTMLButtonElement)
+    click(retry!)
+    await waitFor(() => expect(q("#sidebar-failing")?.textContent).not.toContain("读不到已安装列表"))
+  } finally {
+    Object.assign(window.api.ext, { listInstalls: previous })
+  }
 })

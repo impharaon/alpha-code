@@ -121,6 +121,7 @@ const TABS: { key: HubSection; labelKey: string; subKey: string; searchKey: stri
   { key: "connectors", labelKey: "codepuppy.ext.tabConnectors", subKey: "codepuppy.ext.connectorsSub", searchKey: "codepuppy.ext.searchConnectors" },
   { key: "skills", labelKey: "codepuppy.ext.tabSkills", subKey: "codepuppy.ext.skillsSub", searchKey: "codepuppy.ext.searchSkills" },
   { key: "agents", labelKey: "codepuppy.ext.tabAgents", subKey: "codepuppy.ext.agentsSub", searchKey: "codepuppy.ext.searchAgents" },
+  { key: "packages", labelKey: "codepuppy.ext.tabPackages", subKey: "codepuppy.ext.packagesSub", searchKey: "codepuppy.ext.searchPackages" },
 ]
 // Connector grouping order (catalog `category`). "other" catches anything unmapped.
 const CAT_ORDER = ["dev", "office", "research", "china-office", "design", "other"] as const
@@ -214,7 +215,7 @@ export function ExtensionHub(props: {
     () => extIpc.nativeSources(projectDir()),
   )
   onCleanup(extIpc.onHubViewChanged(() => { void refetchNative() }))
-  const NATIVE_PAGE: Record<HubSection, readonly NativeSourceRowV1["kind"][]> = { connectors: ["mcp", "plugin"], skills: ["skill", "command"], agents: ["agent"] }
+  const NATIVE_PAGE: Record<HubSection, readonly NativeSourceRowV1["kind"][]> = { connectors: ["mcp", "plugin"], skills: ["skill", "command"], agents: ["agent"], packages: [] }
   const nativeKey = (row: NativeSourceRowV1) => JSON.stringify([row.file, row.kind, row.entry, row.target ?? null])
   const nativeAll = () => {
     const state = nativeRows()
@@ -1002,7 +1003,7 @@ export function ExtensionHub(props: {
   const packageIsInstalled = (view: CatalogPackageViewV1) => { const state = installedPackages(); return (state?.ok && state.packages.some((pack) => pack.packageId === view.catalogId)) || ext.isInstalled(view) }
   // #1992:可添加的扩展包按组件种类分到各页 —— 纯技能包在技能页、纯助手包在助手页,混合包出现在它组件落到的每一页。
   const browsableKitPackages = createMemo(() => installablePackages().filter((view) => !view.cloud && !packageIsInstalled(view) && matchesPackage(view)))
-  const browsablePackagesOn = (page: HubSection) => browsableKitPackages().filter((view) => catalogPackageSections(view).includes(page))
+  const browsablePackagesOn = (page: HubSection) => (page === "packages" ? browsableKitPackages() : browsableKitPackages().filter((view) => catalogPackageSections(view).includes(page)))
   const browsablePackages = createMemo(() => browsablePackagesOn("connectors"))
   const browsableAgentPackages = createMemo(() => browsablePackagesOn("agents"))
   // 技能页「推荐」:目录条目与扩展包按同一份目录分类成组,一个分类只出一个组头。
@@ -1686,7 +1687,7 @@ export function ExtensionHub(props: {
     const top = highlightPackage()
     // 刚装完的排最前(裁决 B 之下,不这么做用户按完确认「什么都看不到」)。
     return s.packages
-      .filter((pack) => packageSections(pack).includes(section()) && (!q || packLabel(pack).toLowerCase().includes(q)))
+      .filter((pack) => (section() === "packages" || packageSections(pack).includes(section())) && (!q || packLabel(pack).toLowerCase().includes(q)))
       .sort((a, b) => (a.packageId === top ? -1 : b.packageId === top ? 1 : packLabel(a) < packLabel(b) ? -1 : 1))
   })
   const localSearchPackages = createMemo(() => {
@@ -2712,6 +2713,25 @@ export function ExtensionHub(props: {
                 </Show>
 
                 {/* ░░ 助手 ░░(REQ-018 T7 / ADR-014 O2:Agent 作一等原语) */}
+                {/* ░░ 扩展包(#2000,样张 #shell-hub 第四类)░░ 已装的包在上,可添加的包在下;行与其它页同一种。 */}
+                <Show when={section() === "packages"}>
+                  <PackageFeedback />
+                  <Show when={orderedPackages().length > 0}>
+                    <InstalledGroup count={orderedPackages().length}>
+                      <div class="codepuppy-ext-grid" data-group="installed">
+                        <For each={orderedPackages()}>{(pack) => <InstalledPackageRow pack={pack} />}</For>
+                      </div>
+                    </InstalledGroup>
+                  </Show>
+                  <Show when={browsablePackagesOn("packages").length > 0}>
+                    <div class="codepuppy-ext-grid" data-group="recommended">
+                      <For each={browsablePackagesOn("packages")}>{(view) => <PackageRow view={view} />}</For>
+                    </div>
+                  </Show>
+                  <Show when={ext.store.ready && !searching() && orderedPackages().length === 0 && browsablePackagesOn("packages").length === 0}>
+                    <p class="codepuppy-ext-man-empty">{t("codepuppy.ext.empty")}</p>
+                  </Show>
+                </Show>
                 <Show when={section() === "agents"}>
                   <Skeleton />
                   <Show

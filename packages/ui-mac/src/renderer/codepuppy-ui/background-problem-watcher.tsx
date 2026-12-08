@@ -72,7 +72,10 @@ export function extensionProblemOf(item: ExtensionStatusProjectionV1): { title: 
 const packageKeyOf = (item: ExtensionStatusProjectionV1) => `package\0${item.packageId}\0${item.scopeKey}`
 
 export function BackgroundProblemWatcher(props: { server: Accessor<ServerInfo | undefined> }) {
-  const [status, setStatus] = createSignal<{ data: Record<string, unknown> }>({ data: {} })
+  /** 连接器状态表与读出它的目录(登录要在同一个目录里做:只在项目里配置的连接器,别的目录没有它)。 */
+  const [status, setStatus] = createSignal<{ data: Record<string, unknown>; directory?: string }>({ data: {} })
+  /** 上一次「登录」没有完成的连接器:它的条目原地带上失败说明,直到下一次点登录。 */
+  const [signInFailed, setSignInFailed] = createSignal<ReadonlySet<string>>(new Set())
   const [watching, setWatching] = createSignal(false)
   const [defaultDirectory] = createResource(watching, loadDefaultWorkspaceDir)
   const launch = useConnectorLaunchSnapshots(() => watching() ? activeSessionIdentity()?.directory ?? defaultDirectory() : undefined, props.server)
@@ -135,15 +138,17 @@ export function BackgroundProblemWatcher(props: { server: Accessor<ServerInfo | 
   async function readStatus() {
     const c = client
     const gen = generation
-    if (!c) return
+    // #2000 F1:按用户正在看的那个目录读;不带目录的读会让引擎为它的临时目录另起一个实例(连同全部连接器)。
+    const directory = watchedDirectory()
+    if (!c || !directory) return
     let data: Record<string, unknown> | undefined
     try {
-      data = await createMcpControl(c.api).list()
+      data = await createMcpControl(c.api).list(directory)
     } catch {
       return
     }
-    if (disposed || gen !== generation) return
-    setStatus({ data })
+    if (disposed || gen !== generation || directory !== watchedDirectory()) return
+    setStatus({ data, directory })
   }
 
   /** 授权走窗口的同一份登录登记(壳层给了就用它,登录对话框据此显示)。 */
@@ -152,6 +157,27 @@ export function BackgroundProblemWatcher(props: { server: Accessor<ServerInfo | 
     return shared
       ? shared.mcp.authenticate(directory, name)
       : authenticateMcp(c.api, { name, directory, openLink: (url) => window.api.openLink(url), track: createMcpSignIns().track })
+  }
+
+  /** 条目上的「登录」:在读出状态的那个目录里登录;没完成(用户自己取消除外)就让条目带着失败说明回到原处。 */
+  function signIn(c: Client, name: string, directory: string | undefined) {
+    const mark = (failed: boolean) =>
+      setSignInFailed((names) => {
+        const next = new Set(names)
+        if (failed) next.add(name)
+        else next.delete(name)
+        return next
+      })
+    mark(false)
+    void authenticate(c, name, directory)
+      .then(
+        (result) => result.status === "connected" || result.status === "disabled" || result.code === "cancelled",
+        () => false,
+      )
+      .then((done) => {
+        if (!done) mark(true)
+        return readStatus()
+      })
   }
 
   createEffect(() => {
@@ -183,10 +209,8 @@ export function BackgroundProblemWatcher(props: { server: Accessor<ServerInfo | 
         putProblem({
           key: keyOf(name),
           title: t("codepuppy.problems.connectorNeedsAuth", { name: title }),
-          action: {
-            label: t("codepuppy.ext.mcpAuthorize"),
-            run: () => void authenticate(c, name).catch(() => undefined).then(() => readStatus()),
-          },
+          ...(signInFailed().has(name) ? { detail: t("codepuppy.ext.mcpAuthFailed") } : {}),
+          action: { label: t("codepuppy.ext.mcpAuthorize"), run: () => signIn(c, name, current.directory) },
           attention: true,
         })
         continue
@@ -233,10 +257,12 @@ export function BackgroundProblemWatcher(props: { server: Accessor<ServerInfo | 
       }
     }),
   )
-  // 换了当前会话的工作目录:按新目录重读包状态(项目作用域的包随之出现 / 消失)。
+  // 换了当前会话的工作目录:按新目录重读包状态(项目作用域的包随之出现 / 消失)与连接器状态。
   createEffect(
     on(watchedDirectory, () => {
-      if (watching()) void readPackages()
+      if (!watching()) return
+      void readStatus()
+      void readPackages()
     }, { defer: true }),
   )
   onCleanup(() => {

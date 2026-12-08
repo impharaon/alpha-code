@@ -280,10 +280,10 @@ const mcpDependencyErrors = new Map<string, string>()
 
 const mcpDependencyKey = (directory: string, name: string) => JSON.stringify([directory, name])
 
-const convergeManagedMcp = async (names: readonly string[]) => {
+const convergeManagedMcp = async (names: readonly string[], directory?: string) => {
     // DESIGN-v033-core-reliability §4.5(#1919):连接器增删的出网放行先在 main 热替换,收敛再连;失败清空动态半场(fail-closed)。
     refreshEgress?.()
-    const results = await runManagedMcp(names)
+    const results = await runManagedMcp(names, directory)
     for (const result of results) {
       const key = mcpDependencyKey(result.directory, result.name)
       if (result.detail?.startsWith("dependency-missing:")) mcpDependencyErrors.set(key, result.detail)
@@ -300,7 +300,7 @@ const reloads = createReloadCoordinator({
       const state = readPackageLedgerStateV1(codepuppyGlobalRoot(), { sideEffectFree: true })
       if (!state.ok) return
       const names = packageMcpNamesFor(state.packageGraphs, convergence.phase === "engine-ready" ? convergence : { phase: "reload", targets: extensionTargetsOf(state.packageGraphs, convergence.items.map(item => item.id)) })
-      if (names.length) await convergeManagedMcp(names)
+      if (names.length) await convergeManagedMcp(names, convergence.phase === "engine-ready" ? convergence.directory : undefined)
     },
     log: (line) => getLogger()?.log(line),
     onChange: notifyHubViewChanged,

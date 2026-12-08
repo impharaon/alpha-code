@@ -530,12 +530,15 @@ describe("#1565: bundled declarations while a first-party server starts", () => 
   }
   const thirdParty = local({ CODEPUPPY_MCP_INIT_DELAY_MS: "1500", CODEPUPPY_MCP_TOOLS_FILE: toolsFile([declaredTool]) }, { cwd: ROOT })
 
-  testEffect(mcpLayer({ office: office([declaredTool]), other: thirdParty })).live("offered while starting; the third party is not; the listing replaces it once connected", () =>
+  // #2000 F9: a declared local server no longer starts with its folder — it reads ready and its first use (here the call)
+  // starts it (codepuppy-mcp-first-use.test.ts); the declaration stands in until then.
+  testEffect(mcpLayer({ office: office([declaredTool]), other: thirdParty })).live("offered before it runs; the third party is not; the listing replaces it once connected", () =>
     Effect.gen(function* () {
-      expect((yield* statusOf("office"))?.status).toBe("pending")
+      expect((yield* statusOf("office"))?.status).toBe("connected")
       expect(yield* toolNames).toEqual(["office/read_docx"])
-      yield* connected("office")
       yield* connected("other")
+      expect(yield* toolNames).toEqual(["office/read_docx", "other/read_docx"])
+      yield* (yield* Mcp.Service).callTool({ server: "office", name: "read_docx", args: {} })
       expect(yield* toolNames).toEqual(["office/read_docx", "other/read_docx"])
     }),
   )
@@ -1813,6 +1816,61 @@ describe("#1994: an engine with no bootstrap keeps the upstream client name", ()
     Effect.gen(function* () {
       yield* connected("named")
       expect(JSON.parse(fs.readFileSync(plain, "utf8")).name).toBe("opencode")
+    }),
+  )
+})
+
+// #2000 F3: the desktop re-adds every package connector on each convergence; the same definition again rebuilds nothing.
+// Red on 08c18a2c30: every add reloads the MCP state, so every registered transform (in the desktop: each extension's
+// mcp.transform) runs again although nothing changed.
+describe("#2000 F3: adding a server with the definition it already has", () => {
+  const pidFile = file("same.pid")
+  const definition = (extra: Record<string, string> = {}) => local({ CODEPUPPY_MCP_PID_FILE: pidFile, ...extra }, { disabled: true })
+  testEffect(mcpLayer({})).live("rebuilds nothing; a changed definition still does", () =>
+    Effect.gen(function* () {
+      const mcp = yield* Mcp.Service
+      yield* mcp.add("dynamic", definition())
+      let runs = 0
+      yield* mcp.transform(() => {
+        runs++
+      })
+      const before = runs
+
+      yield* mcp.add("dynamic", definition())
+      expect(runs).toBe(before)
+
+      yield* mcp.add("dynamic", definition({ CODEPUPPY_CHANGED: "1" }))
+      expect(runs).toBeGreaterThan(before)
+    }),
+  )
+})
+
+// #2000 F2: the engine runs plugin transforms synchronously, so an async plugin callback edits the definition after the
+// rebuild returned. That late edit must not make the running server read as changed on every later rebuild.
+// Red on 08c18a2c30: the running server shares its definition object with the rebuilt state; the late edit lands in it,
+// the next rebuild (which lacks the edit) reads the server as changed and replaces it — a new process on each rebuild.
+describe("#2000 F2: a late edit by a transform that already returned", () => {
+  const pidFile = file("late.pid")
+  testEffect(mcpLayer({})).live("does not restart the running server on the next rebuild", () =>
+    Effect.gen(function* () {
+      const mcp = yield* Mcp.Service
+      const edited = Promise.withResolvers<void>()
+      yield* mcp.transform((editor: any) => {
+        if (!editor.get("late")) return
+        setTimeout(() => {
+          editor.update("late", (config: any) => void (config.environment = { ...config.environment, CODEPUPPY_LATE: "1" }))
+          edited.resolve()
+        }, 50)
+      })
+      yield* mcp.add("late", local({ CODEPUPPY_MCP_PID_FILE: pidFile }))
+      yield* connected("late")
+      yield* Effect.promise(() => edited.promise)
+      const pid = fs.readFileSync(pidFile, "utf8")
+
+      yield* mcp.reload()
+      expect((yield* statusOf("late"))?.status).toBe("connected")
+      yield* connected("late")
+      expect(fs.readFileSync(pidFile, "utf8")).toBe(pid)
     }),
   )
 })

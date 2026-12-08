@@ -114,7 +114,7 @@ type GenerationRecord = {
 }
 
 /** 交给 main 的连接器收敛输入;条目 → 包 / 组件目标的映射在 main 侧按账本做(package-mcp-activation.ts)。 */
-export type PackageMcpConvergence = { phase: "engine-ready" } | { phase: "reload"; items: readonly ReloadItem[] }
+export type PackageMcpConvergence = { phase: "engine-ready"; directory?: string } | { phase: "reload"; items: readonly ReloadItem[] }
 
 export type ReloadCoordinator = {
   /** 记一笔并(sidecar 在时)立即发出。返回分配的 generation。 */
@@ -259,7 +259,8 @@ export function createReloadCoordinator(deps: {
     },
 
     locationReady(directory: string) {
-      void deps.applyPackageMcp?.({ phase: "engine-ready" }).catch(() => deps.log(`reload: package connectors could not be bound for Location ${directory}`))
+      // #2000 F3:一个目录就绪只把连接器绑到这个目录;已在跑的别的目录不重复收敛(装 / 删包仍经 reload 与 engine-ready 到全部目录)。
+      void deps.applyPackageMcp?.({ phase: "engine-ready", directory }).catch(() => deps.log(`reload: package connectors could not be bound for Location ${directory}`))
     },
 
     attach(next) {

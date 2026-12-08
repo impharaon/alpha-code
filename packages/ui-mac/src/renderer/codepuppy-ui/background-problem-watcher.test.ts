@@ -38,10 +38,15 @@ const runtime = (await import(
 )) as typeof Runtime
 
 /** 引擎替身:状态表 + 每次 `GET /mcp` 的时刻 + 可推送的事件流。 */
-function engine(initial: Record<string, unknown>) {
+/** `integrationsAt`:只有这些目录认得这些连接器的集成(只在项目里配置的远程连接器);不给 = 每个目录都认得。 */
+function engine(initial: Record<string, unknown>, options: { integrationsAt?: string[] } = {}) {
   let status = initial
   const statusReads: number[] = []
+  /** #2000 F1:每次状态读带的目录(不带 = 引擎为它的临时目录另起一个实例与全部连接器)。 */
+  const statusDirectories: Array<string | null> = []
   const auths: string[] = []
+  /** 每次集成请求带的目录(#2000 Codex review 2)。 */
+  const authDirectories: Array<string | null> = []
   let push: ((type: string) => void) | undefined
   const encoder = new TextEncoder()
   const fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -49,12 +54,16 @@ function engine(initial: Record<string, unknown>) {
     const path = new URL(request.url).pathname
     if (path === "/api/mcp" && request.method === "GET") {
       statusReads.push(Date.now())
+      statusDirectories.push(new URL(request.url).searchParams.get("location[directory]"))
       return Response.json({ data: Object.entries(status).map(([name, value]) => ({ name, status: value })) })
     }
     // 2.x 的授权走 integration:列表 → 详情(方法)→ 发起 OAuth → 完成(真实形状见 session-timeline.cases.ts BC4)。
     const integration = path.match(/^\/api\/integration(?:\/mcp_([^/]+))?(\/connect\/oauth(\/attempt)?)?$/)
     if (integration) {
-      if (!integration[1]) return Response.json({ data: Object.keys(status).map((name) => ({ id: `mcp_${name}`, name, metadata: { source: "mcp" } })) })
+      const directory = new URL(request.url).searchParams.get("location[directory]")
+      authDirectories.push(directory)
+      const known = !options.integrationsAt || options.integrationsAt.includes(directory ?? "")
+      if (!integration[1]) return Response.json({ data: known ? Object.keys(status).map((name) => ({ id: `mcp_${name}`, name, metadata: { source: "mcp" } })) : [] })
       if (!integration[2]) return Response.json({ data: { methods: [{ type: "oauth", id: "oauth" }] } })
       if (!integration[3]) {
         auths.push(decodeURIComponent(integration[1]))
@@ -75,7 +84,9 @@ function engine(initial: Record<string, unknown>) {
   return {
     server: ((info) => () => info)(serverInfoFor({ baseUrl: "http://127.0.0.1:4096", fetch: fetch as typeof globalThis.fetch })),
     statusReads,
+    statusDirectories,
     auths,
+    authDirectories,
     set(next: Record<string, unknown>) {
       status = next
     },
@@ -105,6 +116,8 @@ async function openList() {
 }
 
 function mount(source: ReturnType<typeof engine>) {
+  // 生产里总有一个用户在看的目录(当前会话的,或默认对话目录);用例没给就是默认对话目录 /w。
+  ;(window as unknown as { api?: unknown }).api ??= { workspaceDefaultDir: async () => "/w" }
   const host = document.createElement("div")
   document.body.append(host)
   disposers.push(runtime.render(() => runtime.RoutedToastHarness(), host))
@@ -181,6 +194,37 @@ describe("#1687 v2 connector failures go only to the entry", () => {
     expect(entry()).toBeNull()
   })
 
+  // #2000 Codex review 2: red on d753d3ef7b — the status came from the watched folder but 登录 was sent without one, so the
+  // engine looked in its scratch folder, found no such integration, and the error was swallowed.
+  test("#2000 登录 signs in in the folder whose status asked for it; a connector only that folder has is found", async () => {
+    const source = engine({ notion: { status: "needs_auth" } }, { integrationsAt: ["/w"] })
+    mount(source)
+    await settle()
+    await openList()
+    source.set({ notion: { status: "connected" } })
+    items()[0]!.querySelector<HTMLButtonElement>(".codepuppy-problems-act")!.click()
+    await settle()
+    expect(source.auths).toEqual(["notion"])
+    expect(source.authDirectories.length).toBeGreaterThan(0)
+    expect(source.authDirectories.filter((directory) => directory !== "/w")).toEqual([])
+    expect(entry()).toBeNull()
+  })
+
+  test("#2000 a sign-in that cannot complete puts the item back in place with why, and 登录 stays on it", async () => {
+    const source = engine({ notion: { status: "needs_auth" } }, { integrationsAt: [] })
+    mount(source)
+    await settle()
+    await openList()
+    items()[0]!.querySelector<HTMLButtonElement>(".codepuppy-problems-act")!.click()
+    await settle()
+    await openList()
+    expect(items()).toHaveLength(1)
+    expect(items()[0]!.querySelector("b")?.textContent).toBe(zh["codepuppy.problems.connectorNeedsAuth"].replace("{{name}}", "notion"))
+    expect(items()[0]!.querySelector("small")?.textContent).toBe(zh["codepuppy.ext.mcpAuthFailed"])
+    expect(items()[0]!.querySelector(".codepuppy-problems-act")?.textContent).toBe(zh["codepuppy.ext.mcpAuthorize"])
+    expect(toasts()).toHaveLength(0)
+  })
+
   test("AC-05: two connectors failing at startup and reconnecting inside the window: no status request, no toast, no mark", async () => {
     runtime.beginStartupQuiet()
     const source = engine({ feishu: { status: "failed" }, github: { status: "failed" } })
@@ -236,6 +280,8 @@ describe("#1687 v2 connector failures go only to the entry", () => {
     advance(1)
     await settle()
     expect(source.statusReads[0]! - start).toBe(10_000)
+    // #2000 F1(红在 08c18a2c30:不带目录读):状态只按用户在看的目录读。
+    expect(source.statusDirectories).toEqual(source.statusReads.map(() => "/w"))
     expect(entryLabel()).toBe(countLabel(1))
     expect(toasts()).toHaveLength(0)
     await openList()

@@ -6,7 +6,8 @@
 // 双断言:任何让 injectionFailure 变成 undefined / 缺失 / 改名 / 内容截断的等义改写都当场转红。
 import { describe, expect, test } from "bun:test"
 import type { LocationPrewarmResult } from "./sidecar-location-prewarm"
-import { buildReadyMessage } from "./sidecar-ready-message"
+import { buildReadyMessage, phaseTimelineFields, startupPhaseClock } from "./sidecar-ready-message"
+import { createStartupTimeline } from "./startup-timeline"
 
 /** 夹具用**独立字面量**,不从生产模块读回来(自指等价链一起改错就一起自洽)。 */
 const prewarmUnavailable: LocationPrewarmResult = { outcome: "unavailable", status: 404, durationMs: 118.25 }
@@ -64,5 +65,27 @@ describe("buildReadyMessage —— ready IPC 的注入失败字段(#613 运行�
     // 两支的 outcome / ms / status 三者互不相同 ⇒ 任何写死常量的实现至少在一支上红。
     const ready = buildReadyMessage({ ok: true }, { outcome: "ready", status: 200, durationMs: 87.5 })
     expect(ready).toEqual({ type: "ready", prewarmOutcome: "ready", prewarmMs: 87.5, prewarmStatus: 200 })
+  })
+})
+
+// #2000: the engine's startup phases ride the ready message into the startup timeline. Measured through the real timeline
+// recorder, whose field filter silently drops names containing words like "env" or "token" (#881).
+test("#2000 engine startup phases reach the startup timeline under their own names", () => {
+  const ticks = [0, 40, 45, 1240, 4100, 4150, 4400]
+  const clock = startupPhaseClock(() => ticks.shift()!)
+  for (const phase of ["fence", "setup", "engineImport", "engineStart", "prewarm", "extCheck"] as const) clock.end(phase)
+  const message = buildReadyMessage({ ok: true, config: { content: "{}" } } as never, prewarmUnavailable, clock.phases())
+  expect(message.phases).toEqual({ fence: 40, setup: 5, engineImport: 1195, engineStart: 2860, prewarm: 50, extCheck: 250 })
+  const records: Record<string, unknown>[] = []
+  const timeline = createStartupTimeline({ now: () => 0 })
+  timeline.initialize((record) => records.push(record))
+  timeline.mark("main.sidecar.ready_ipc", { context: "boot", ...phaseTimelineFields(message.phases) })
+  expect(records.at(-1)).toMatchObject({
+    phaseFenceMs: 40,
+    phaseSetupMs: 5,
+    phaseEngineImportMs: 1195,
+    phaseEngineStartMs: 2860,
+    phasePrewarmMs: 50,
+    phaseExtCheckMs: 250,
   })
 })

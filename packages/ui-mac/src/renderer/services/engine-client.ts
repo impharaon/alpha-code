@@ -293,10 +293,10 @@ export function createEngineClient(conn: Conn.Any, options: EngineClientOptions 
   }
 
   const session = {
-    async list(input: { directory?: string; roots?: boolean; parentID?: string; search?: string; scope?: "project" } = {}): Promise<Session[]> {
-      const project = input.scope === "project" && input.directory ? (await api.location.get(at(input.directory))).project.id : undefined
+    /** `project`:按项目 id 列(工作树 + 沙箱目录的会话都在内),只读库,不为这个目录起引擎实例(#2000 F1)。 */
+    async list(input: { project?: string; directory?: string; roots?: boolean; parentID?: string; search?: string } = {}): Promise<Session[]> {
       const sessions = await allSessions({
-        ...(project ? { project } : input.directory ? { directory: input.directory } : {}),
+        ...(input.project ? { project: input.project as never } : input.directory ? { directory: input.directory } : {}),
         ...(input.roots ? { parentID: null } : input.parentID ? { parentID: input.parentID as never } : {}),
         ...(input.search ? { search: input.search } : {}),
       })

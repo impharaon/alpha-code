@@ -215,3 +215,42 @@ test("package MCP convergence selects only the target package's connectors; engi
   expect(packageMcpNamesFor(graphs, { phase: "reload", targets: extensionTargetsOf(graphs, []) })).toEqual([])
   expect(packageMcpNamesFor(graphs, { phase: "reload", targets: extensionTargetsOf(graphs, ["skill:unrelated"]) })).toEqual([])
 })
+
+// #2000 F3:一个目录就绪只把连接器绑到这个目录;已连上 / 等第一次用到的不重连(connect 先停再起),停着的才连。
+// 红在 08c18a2c30:第二个参数被忽略 ⇒ 另一个活着的目录也被收敛;add 之后无条件 connect ⇒ 已连上的那个目录被停了再起。
+test("#2000 F3: a folder that becomes ready is converged alone, and only a stopped connector is reconnected", async () => {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "converge-scope-")))
+  scratch.push(base)
+  const fixture = packageStoreFixture(base)
+  await seedInstalledPackage({ id: "user:eps", kind: "mcp", name: "eps", desiredState: "enabled", leaf: { type: "remote", url: "https://eps.example/mcp", oauth: false } }, base)
+  const viewed = join(base, "viewed")
+  const opened = join(base, "opened")
+  const statuses: Record<string, string> = { [viewed]: "connected", [opened]: "disabled" }
+  const requests: string[] = []
+  const engine = Bun.serve({ port: 0, hostname: "127.0.0.1", async fetch(request) {
+    const url = new URL(request.url)
+    const directory = url.searchParams.get("location[directory]") ?? ""
+    if (url.pathname === "/api/debug/location") return Response.json([{ directory: viewed }, { directory: opened }])
+    requests.push(`${request.method} ${url.pathname} ${directory}`)
+    if (url.pathname === "/api/mcp") return Response.json({ location: { directory }, data: statuses[directory] ? [{ name: "eps", status: { status: statuses[directory] } }] : [] })
+    return new Response(null, { status: 204 })
+  } })
+  try {
+    const converge = createManagedMcpConvergence({ root: () => fixture.paths.engine, directory: () => base, userDataPath: () => base, awaitServer: async () => ({ url: engine.url.href, username: null, password: null }), credentialsPublished: async () => {} })
+    const connects = () => requests.filter((request) => request.startsWith("POST") && request.includes("/connect"))
+    const touched = () => [...new Set(requests.map((request) => request.split(" ")[2]))].toSorted()
+
+    await converge(["eps"], opened)
+    expect(touched()).toEqual([opened])
+    expect(connects()).toEqual([expect.stringContaining(opened)])
+
+    requests.length = 0
+    statuses[opened] = "connected"
+    await converge(["eps"])
+    expect(touched()).toEqual([base, opened, viewed].toSorted())
+    expect(connects()).toEqual([])
+  } finally {
+    await engine.stop(true)
+    await fixture.close()
+  }
+})

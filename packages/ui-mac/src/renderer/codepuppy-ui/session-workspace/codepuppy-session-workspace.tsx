@@ -20,6 +20,7 @@ import { RuntimeQuarantineBanner } from "../../extensions/runtime-plugins"
 import { CodePuppySessionTimeline } from "../session-timeline/session-timeline"
 import type { TimelineTurnWait } from "../session-timeline/timeline-model"
 import { publishActiveSessionIdentity } from "../active-session-directory"
+import { sessionSwitchShown } from "../../session-switch-timing"
 import { sandboxApplied } from "../sandbox-state"
 import { SurfaceBoundary } from "../surface-boundary"
 import { useWorkspaceWritable } from "../workspace-writable"
@@ -179,8 +180,8 @@ export function CodePuppySessionWorkspace(props: { projects: CodePuppyProjectsAp
     const route = parseRoute(location.pathname, location.search)
     if (route.kind !== "session" || !route.id) return
     const id = route.id
-    if (untrack(() => sync.session.loaded(id))) return
-    void sync.session.open(id).catch((error) => console.error("[session] open failed", id, error))
+    if (untrack(() => sync.session.loaded(id))) return sessionSwitchShown(id, true)
+    void sync.session.open(id).then(() => sessionSwitchShown(id, false), (error) => console.error("[session] open failed", id, error))
   })
   // `#1361`:把此刻解出的身份登记到壳层活会话通道。设置页「工具」节挂在 `AppInterface` 的 children 上,
   // 在 `ServerSyncProvider` **之外** —— 它读不到上面这份 session info,只能读被 worktree-filter 过滤过的

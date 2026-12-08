@@ -30,7 +30,7 @@ const HOSTS: Host[] = [
   { title: "#1911 3D-2 会话工作区槽位挂进生产外壳(fake-engine):停靠区排队输入(移除后立刻刷新、退回编辑与草稿合并、撤回途中换会话原文回原会话 #1994)、上下文圆环、会话菜单、右栏角标与本机插件离开守卫、审查评论标签跳回那一行(#1958)", cases: "test-component/session-mounted-slots.cases.ts", pass: 11, args: ["--timeout", "20000"], timeout: 120_000 },
   { title: "#1911 会话三块界面真组件:时间线富块(挂载/坏格式/离线流程图与晚到结果丢弃/流式不重挂/排序导出展开/高度占位/[mm:ss])、右栏唯一预览与前后历史、右栏页签铺满高度(#1929)、页签角标/运行点/预览标题就地更新不重挂正文、文件页签、云产物下载卡、停靠审批与阻断同意分离、连接器多选表单与排队输入;设置「自动批准权限」开关", cases: "test-component/session-preview-surfaces.cases.ts", pass: 31, timeout: 120_000 },
   { title: "#652 会话内连发三条:第 2、3 条真发出去并渲染出回复", cases: "test-component/session-second-send.cases.ts", pass: 14, timeout: 60_000 },
-  { title: "use-projects 恢复语义(8 例)+ REQ-126 供给回报(2 例)+ #692 非 Git 侧栏(1 例)+ #882 catalog.updated 接线(1 例)+ REQ-236 首页斜杠命令档位(1 例)+ #1560 首发显式模型(1 例)+ #1739 session.idle 取账户现值(1 例)", cases: "test-component/use-projects.cases.ts", pass: 19, timeout: 120_000 },
+  { title: "use-projects 恢复语义(8 例)+ REQ-126 供给回报(2 例)+ #692 非 Git 侧栏与 #2000 F1 不为列表起实例(1 例)+ #882 catalog.updated 接线(1 例)+ REQ-236 首页斜杠命令档位(1 例)+ #1560 首发显式模型(1 例)+ #1739 session.idle 取账户现值(1 例)", cases: "test-component/use-projects.cases.ts", pass: 19, timeout: 120_000 },
 ]
 
 test.each(HOSTS)(

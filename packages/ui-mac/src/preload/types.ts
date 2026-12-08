@@ -166,6 +166,8 @@ export const RENDERER_STARTUP_MARK_NAMES = [
   "renderer.sse.reconnected",
   "renderer.retry_backoff.cancel",
   "renderer.generation.interruption",
+  // #2000:点开一段对话 → 画出它的第一帧(session-switch-timing.ts)。
+  "renderer.session_switch.painted",
 ] as const
 export type RendererStartupMarkName = (typeof RENDERER_STARTUP_MARK_NAMES)[number]
 export type StartupTimelineValue = string | number | boolean | null

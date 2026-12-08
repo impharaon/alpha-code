@@ -177,6 +177,10 @@ UPSTREAM_EXCLUDES=(
   # 判据 packages/core/test/codepuppy-mcp-runtime.test.ts。
   # INT-safety I-20(SPEC-stored-credentials-fence,owner 2026-11-20「两份都批准」):client.ts 的 codepuppy(#1562, I-20) 块里,治理云连接器每个
   # 请求的凭据改读进程内凭据表(readCodePuppyCredential),不读文件;判据 packages/ui-mac/src/main/engine-cases.test.ts。
+  # #2000 F9(owner 2026-12-08:「这个使用到才启动。大部分的使用时不会使用 office 浏览器等工具吧。」):本地连接器在第一次用到时才起进程,
+  # 不随目录打开而起。mcp/index.ts 已在本表(ADR-041),新决定只在它的 `codepuppy(#2000 F9)` 标注处调用 Code Puppy 自有的
+  # mcp/codepuppy-first-use.ts;登记 docs/architecture/codepuppy-authority-registry.json `mcp-local-first-use-start`,
+  # 判据 packages/core/test/codepuppy-mcp-first-use.test.ts。
   # #1776 S-12 / ADR-047: one optional RemoteConfig transport field; SDK selection stays in the existing client.
   ':(exclude)packages/schema/src/mcp.ts'
   # #1776 S-12 companion schema regression and generated public API projection; same approved transport field.
@@ -269,6 +273,11 @@ UPSTREAM_EXCLUDES=(
   ':(exclude)packages/core/src/tool/plugin/read.ts'
   ':(exclude)packages/core/test/skill/instructions.test.ts'
   ':(exclude)packages/core/test/tool-skill.test.ts'
+  # #2000 D2(owner 2026-12-08 裁决,经编排器派发书转达:打开着视图的目录从不因空闲被回收 —— 看着就算活动;没打开的目录照旧可回收):
+  # 空闲清理只认对话活动、终端与后台任务,没有插件挂点。接管面只有清理判定那一行的 `codepuppy(#2000 D2)` 标注,读 Code Puppy 自有的
+  # util/codepuppy-location-view.ts 里桌面续的租约;租约由 ext 的 RPC(ext/src/location-view.ts)续。登记
+  # docs/architecture/codepuppy-authority-registry.json `location-viewed-not-idle`,判据 packages/core/test/codepuppy-location-view.test.ts。
+  ':(exclude)packages/core/src/location-activity.ts'
 )
 
 # ── UPSTREAM_PATHS 里住着的 Code Puppy 自有文件:结构性谓词,不是逐文件清单(`#1085` / ADR-043)──

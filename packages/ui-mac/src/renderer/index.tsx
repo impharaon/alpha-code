@@ -472,7 +472,12 @@ function Window(props: { route: Accessor<Route>; engine: EngineServer }) {
       <CodePuppyBoundary name="ContractFailureBanner">
         <ContractFailureBanner />
       </CodePuppyBoundary>
-      <RuntimeRecoveryHost />
+      <RuntimeRecoveryHost
+        onHome={() => {
+          setShellMode("chat")
+          navigate(hrefFor.home())
+        }}
+      />
       <DevSurfaceMapInspector />
     </>
   )

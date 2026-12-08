@@ -19,6 +19,8 @@ export function RecoverySurface(props: {
   presentation?: "boot" | "overlay"
   /** 窗口内的恢复页:重新渲染出错的那一块(只有界面出错时有)。 */
   onReload?: () => void
+  /** 窗口内的恢复页:收起并回到首页(出错的那一块多半是当前页面,离开它才能接着用)。 */
+  onHome?: () => void
   /** 窗口内的恢复页:收起,回到应用(出错的那一块留着自己的提示)。 */
   onClose?: () => void
 }) {
@@ -108,12 +110,19 @@ export function RecoverySurface(props: {
               </Show>
             </div>
           </Show>
-          <Show when={props.onReload || props.onClose}>
+          <Show when={props.onReload || props.onHome || props.onClose}>
             <div class="a-recovery-actions" data-recovery-local>
               <Show when={props.onReload}>
                 {(reload) => (
                   <ActionButton emphasis={(props.incident?.plan.actions.length ?? 0) === 0 ? "primary" : "secondary"} onClick={() => reload()()}>
                     {t("codepuppy.error.reloadRegion")}
+                  </ActionButton>
+                )}
+              </Show>
+              <Show when={props.onHome}>
+                {(home) => (
+                  <ActionButton emphasis="secondary" onClick={() => home()()}>
+                    {t("codepuppy.error.goHome")}
                   </ActionButton>
                 )}
               </Show>

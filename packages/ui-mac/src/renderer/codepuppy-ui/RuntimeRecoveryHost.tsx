@@ -36,8 +36,11 @@ function closeRecovery() {
   setUnavailable(false)
 }
 
-/** The sole runtime Recovery mount. Main sends opaque incidents; the host never renders raw faults. */
-export function RuntimeRecoveryHost() {
+/**
+ * The sole runtime Recovery mount. Main sends opaque incidents; the host never renders raw faults.
+ * `onHome`:窗口给的「回到首页」(离开出错的页面);界面出错时恢复页给它,与「重新加载此区域 / 关闭」并列。
+ */
+export function RuntimeRecoveryHost(props: { onHome?: () => void } = {}) {
   onCleanup(
     window.api.recovery.onIncident((wire) => {
       setPending(false)
@@ -77,6 +80,18 @@ export function RuntimeRecoveryHost() {
                 const reload = reloadRegion()
                 setReloadRegion(undefined)
                 closeRecovery()
+                reload?.()
+              }
+            : undefined
+        }
+        onHome={
+          reloadRegion() && props.onHome
+            ? () => {
+                const reload = reloadRegion()
+                setReloadRegion(undefined)
+                closeRecovery()
+                props.onHome?.()
+                // 换到首页后那一块重新渲染新页面,不留出错时的提示。
                 reload?.()
               }
             : undefined

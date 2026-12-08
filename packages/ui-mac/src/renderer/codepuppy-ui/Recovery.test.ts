@@ -182,7 +182,7 @@ describe("Recovery real Solid render — four partitions plus the surface save-f
 describe("窗口内恢复页不困住用户(UX-07)", () => {
   const savedIncident = cases[4]!
   let crash = true
-  function mountRegion() {
+  function mountRegion(onHome?: () => void) {
     crash = true
     Object.defineProperty(window, "api", {
       configurable: true,
@@ -210,7 +210,7 @@ describe("窗口内恢复页不困住用户(UX-07)", () => {
               return runtime.createComponent(Region, {})
             },
           }),
-          runtime.createComponent(runtime.RuntimeRecoveryHost, {}),
+          runtime.createComponent(runtime.RuntimeRecoveryHost, onHome ? { onHome } : {}),
         ],
         host,
       ),
@@ -247,6 +247,24 @@ describe("窗口内恢复页不困住用户(UX-07)", () => {
     crash = false
     buttonIn(notice, "重新加载此区域")!.click()
     await flush()
+    expect(document.querySelector("[data-codepuppy-surface-error]")).toBeNull()
+    expect(document.querySelector("[data-region]")?.textContent).toBe("区域内容")
+  })
+
+  // 复审 8:「关闭」只收起恢复页,人还停在出错的页面上;要能直接回到首页接着用。
+  test("「回到首页」:恢复页收起,交给窗口回首页,出错那一块重新渲染", async () => {
+    let homes = 0
+    mountRegion(() => {
+      homes++
+      crash = false
+    })
+    await flush()
+    const home = buttonIn(overlay(), "回到首页")
+    expect(home, "恢复页没有「回到首页」").toBeDefined()
+    home!.click()
+    await flush()
+    expect(homes).toBe(1)
+    expect(overlay()).toBeNull()
     expect(document.querySelector("[data-codepuppy-surface-error]")).toBeNull()
     expect(document.querySelector("[data-region]")?.textContent).toBe("区域内容")
   })

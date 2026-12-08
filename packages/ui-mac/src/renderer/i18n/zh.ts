@@ -1265,6 +1265,7 @@ export const dict = {
   "codepuppy.search.keyOpen": "打开",
   "codepuppy.search.keyClose": "关闭",
   "codepuppy.engine.starting": "正在启动引擎…",
+  "codepuppy.error.goHome": "回到首页",
   "codepuppy.error.reloadRegion": "重新加载此区域",
   "codepuppy.error.regionStopped": "{{name}} 区域已停止运行",
   "codepuppy.error.surfaceStopped": "这一块界面出错了",

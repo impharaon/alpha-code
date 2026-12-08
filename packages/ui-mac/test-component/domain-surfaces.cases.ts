@@ -417,6 +417,20 @@ describe("AccountUsagePage", () => {
     expect(wallet.querySelectorAll('[role="meter"]').length).toBe(2)
   })
 
+  test("#2000 手机号登录没有邮箱:账户卡的名字写打码手机号,头像写它的第一个字;有邮箱仍写邮箱", async () => {
+    const main = accountApi({ ...accountA, account: { phone: "138****0002" } }, { summary: () => activeSummary(128450) })
+    mount(() => AccountUsagePage({ now: () => Date.UTC(2026, 11, 4) }))
+    await flush(30)
+    const card = () => host.querySelector(".sr-row")!
+    expect(text(card().querySelector(".avatar"))).toBe("1")
+    expect(text(card().querySelector(".t"))).toBe("138****0002专业版")
+    expect(text(host)).not.toContain("我的账户")
+
+    await main.set({ ...accountA, account: { email: "a@example.com", phone: "138****0002" } })
+    expect(text(card().querySelector(".avatar"))).toBe("A")
+    expect(text(card().querySelector(".t"))).toBe("a@example.com专业版")
+  })
+
   test("#2000 花费按来源叠加成一根柱,图例写来源、行尾写合计;悬停一天写出当天花费;页面不出现「token」", async () => {
     const day = (date: string, chat: number, web: number) => ({ date, tokens: 123_456, spendFen: chat + web, spendBySource: { ...(chat ? { chat } : {}), ...(web ? { web } : {}) } })
     accountApi(accountA, {

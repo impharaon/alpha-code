@@ -223,7 +223,8 @@ export type AuthStatus = "logged-out" | "logged-in"
 export type AuthState = {
   status: AuthStatus
   mode: AuthMode
-  account?: { email?: string; plan?: string }
+  /** `phone`:打码手机号(`138****1234`),手机号登录没有邮箱时当账户名(alpha-code#2000)。 */
+  account?: { email?: string; plan?: string; phone?: string }
   expiresAt?: number
   /** 登录态的平台代理凭证是否已经验证可用；过期续期与瞬态恢复窗口必须保持 recovering。 */
   platformStatus?: "ready" | "recovering"

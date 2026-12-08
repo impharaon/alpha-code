@@ -1740,6 +1740,20 @@ describe("头像菜单的账户段(#1934)", () => {
     expect(main.seen.logout).toBe(1)
   })
 
+  // #2000:手机号登录没有邮箱 ⇒ 名字写打码手机号、头像写它的第一个字(与设置「账户与用量」同一个写法)。
+  // 已登录的旧会话是续期时才拿到手机号的:那一次推送必须送达菜单,否则要重新登录才看得到。
+  test("#2000 手机号登录没有邮箱:续期带来打码手机号后,头像与账户段写它", async () => {
+    const main = accountMain(signedIn)
+    await mountMenu(main.seen)
+    expect(host.querySelector('[role="img"]')?.getAttribute("aria-label")).toBe("已登录")
+
+    await main.set({ ...signedIn, account: { phone: "138****0002" } })
+    expect(host.querySelector('[role="img"]')?.getAttribute("aria-label")).toBe("138****0002")
+    expect(text(host.querySelector('[role="img"]'))).toBe("1")
+    await openMenu()
+    expect(menuLines()[0]).toBe("138****0002")
+  })
+
   test("换号、登出之后菜单不再显示上一个账号的数", async () => {
     const accountA: AuthState = { ...signedIn, account: { email: "a@example.com" } }
     const main = accountMain(accountA)

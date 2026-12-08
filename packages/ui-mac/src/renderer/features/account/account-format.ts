@@ -64,15 +64,18 @@ export const SPEND_SOURCE_LABEL: Record<SpendSource, string> = {
 export const SPEND_SOURCE_ORDER: ReadonlyArray<SpendSource> = ["chat", "web", "vision", "generate", "decide", "other"]
 
 /**
- * 账户卡上的名字与头像字。登录服务目前只给邮箱(手机号登录没有邮箱、也不给昵称或打码手机号):
- * 有邮箱写邮箱、取首字母;没有写「我的账户」、头像写「我」(与头像菜单同一个字)。
+ * 账户的名字(#2000):有邮箱写邮箱,手机号登录没有邮箱写打码手机号(`138****1234`,登录服务给的);都没有 ⇒ undefined,
+ * 由各处写自己的兜底(账户卡「我的账户」、头像菜单「已登录」)。头像字取这个名字的第一个字,没有名字写「我」。
  */
+export function accountDisplayName(auth: AuthState | undefined): string | undefined {
+  return auth?.account?.email || auth?.account?.phone || undefined
+}
 export function accountName(auth: AuthState | undefined) {
-  return auth?.account?.email ?? "我的账户"
+  return accountDisplayName(auth) ?? "我的账户"
 }
 export function accountInitial(auth: AuthState | undefined) {
-  const email = auth?.account?.email
-  return email ? email.slice(0, 1).toUpperCase() : "我"
+  const name = accountDisplayName(auth)
+  return name ? name.slice(0, 1).toUpperCase() : "我"
 }
 
 /** 账单一行:时间按记账时刻排序、按「年-月-日 时:分:秒」导出,表里只显示月日时分;金额按数排序与导出(余额是元、会员额度是点数)。 */

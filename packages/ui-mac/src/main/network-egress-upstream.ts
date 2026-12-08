@@ -96,15 +96,26 @@ export async function resolveEgressRoutes(target: Destination, signal: AbortSign
 }
 
 /**
- * 解析结果里任何一个真实的非公网地址(回环、内网、CGNAT、链路本地、ULA……)⇒ 拒。fake-IP(代理软件 TUN 模式回的假地址)
- * 不算数:不拒、也不钉 —— 拿去连只会连到代理自己的假段;剩下的真实公网地址照钉。只剩 fake-IP 时返回 undefined,
- * 按主机名走系统代理路由去连(由代理按名字接走),与没开代理软件时同一条路。
+ * 解析结果里任何一个真实的非公网地址(回环、内网、CGNAT、链路本地、ULA……)⇒ 拒。fake-IP(代理软件 TUN 模式回的假地址,
+ * 198.18.0.0/15 与 2001:2::/48)不拒,和公网地址一样钉死:直连与 SOCKS4 只连检查过的这些地址,连 fake-IP 就是进代理软件的
+ * TUN、由它按名字接走 —— 我们这边绝不再按主机名重新解析(否则攻击者先回假地址、再回内网地址,就绕过了上面的检查)。
  */
-function publicAddresses(addresses: LookupAddress[]): LookupAddress[] | undefined {
+function checkedAddresses(addresses: LookupAddress[]): LookupAddress[] {
   if (!addresses.length) throw failure("ENONPUBLIC")
-  const real = addresses.filter((entry) => !isFakeIpAddress(entry.address))
-  if (real.some((entry) => isNonPublicEgressAddress(entry.address))) throw failure("ENONPUBLIC")
-  return real.length ? real : undefined
+  if (addresses.some((entry) => isNonPublicEgressAddress(entry.address))) throw failure("ENONPUBLIC")
+  return addresses
+}
+
+/**
+ * 这条路由该拨的目的地。直连:目标名字 + 钉死的检查集合(connectSocket 的 lookup 只交出它)。HTTP / HTTPS / SOCKS5 代理:
+ * 钉死的真实地址;答案全是 fake-IP 时把主机名交给代理 —— 由那个代理解析,不是我们。SOCKS4:检查集合里的 IPv4。
+ */
+function routeDestinations(target: Destination, route: UpstreamRoute, checked: LookupAddress[] | undefined): Destination[] {
+  if (!checked || route.kind === "direct") return [target]
+  const pin = (entries: LookupAddress[]) => entries.map((entry) => ({ host: entry.address, port: target.port }))
+  if (route.kind === "socks4") return pin(checked.filter((entry) => entry.family === 4))
+  const real = checked.filter((entry) => !isFakeIpAddress(entry.address))
+  return real.length ? pin(real) : [target]
 }
 
 export async function dialEgressUpstream(target: Destination, routes: UpstreamRoute[], policy: EgressDialPolicy, signal: AbortSignal): Promise<UpstreamTunnel> {
@@ -114,20 +125,19 @@ export async function dialEgressUpstream(target: Destination, routes: UpstreamRo
     const admitted = admitEgressPass(target)
     if (!admitted) throw failure("ENONPUBLIC")
     const addresses = isIP(admitted.host) ? [{ address: admitted.host, family: isIP(admitted.host) }] : await abortable(dns.lookup(admitted.host, { all: true }), signal)
-    checked = publicAddresses(addresses)
+    checked = checkedAddresses(addresses)
     signal.throwIfAborted()
     policy.onPass()
   } else if (policy.kind === "public-only") {
     const addresses = isIP(target.host) ? [{ address: target.host, family: isIP(target.host) }] : await abortable(dns.lookup(target.host, { all: true }), signal)
-    checked = publicAddresses(addresses)
+    checked = checkedAddresses(addresses)
     signal.throwIfAborted()
   }
   let last: unknown = failure("EPROXYCONFIG")
   for (const route of routes) {
     // DIRECT gives TCP the whole checked set for family fallback. Proxy protocols
     // receive pinned IPs too; SOCKS4 can only represent the IPv4 subset.
-    const destinations = !checked || route.kind === "direct" ? [target]
-      : checked.filter((entry) => route.kind !== "socks4" || entry.family === 4).map((entry) => ({ host: entry.address, port: target.port }))
+    const destinations = routeDestinations(target, route, checked)
     if (!destinations.length) last = failure("EPROXYCONNECT")
     for (const destination of destinations) {
       signal.throwIfAborted()

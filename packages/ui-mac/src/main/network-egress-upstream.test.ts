@@ -71,8 +71,9 @@ test("目标 lookup 的混合非公网答案拒绝且零上游拨号；通过的
 })
 
 // #2000:Clash 等代理软件的 TUN fake-IP 模式下,DNS 只回 198.18.0.0/15 与 2001:2::/48 的假地址。以前 IPv6 那个被当成非公网,
-// 网页读取整条被拒(「不是公网地址」);现在假地址不拒也不钉,只剩假地址时按主机名走系统代理路由。真实的非公网地址照拒。
-test("#2000 fake-IP answers: not refused, not pinned — dial by name; real private answers still refused", async () => {
+// 网页读取整条被拒(「不是公网地址」);现在假地址不拒。走代理路由且只剩假地址时把主机名交给代理(由代理解析);
+// 直连与 SOCKS4 只连检查过的地址(见下面两条防重绑定)。真实的非公网地址照拒。
+test("#2000 fake-IP answers on a proxy route: not refused — the proxy gets the name; real private answers still refused", async () => {
   const lookup = spyOn(dns, "lookup").mockResolvedValue([{ address: "198.18.0.144", family: 4 }, { address: "2001:2::90", family: 6 }] as never)
   cleanups.push(() => lookup.mockRestore())
   const upstream = await httpPeer()
@@ -92,6 +93,58 @@ test("#2000 fake-IP answers: not refused, not pinned — dial by name; real priv
     await expect(dialEgressUpstream({ host: "fake.egress.test", port: 443 }, [upstream.route], { kind: "public-only" }, new AbortController().signal), address).rejects.toMatchObject({ code: "ENONPUBLIC" })
   }
   expect(upstream.requests).toHaveLength(3)
+})
+
+// #2000 复审(DNS 重绑定):攻击者的 DNS 先回 fake-IP 过检查,连接时再回回环 / 元数据 / 内网地址。直连必须只连检查过的那组地址,
+// 绝不让 TCP 按名字重新解析。子进程里换掉 node:net 的 connect:没带 lookup 就是「按名字重新解析」,这里按攻击者的第二个答案
+// 连到本机;带了 lookup 就记下它交出的地址集合,再映射到本机对端把连接走完。
+test("#2000 direct dial after a fake-IP answer never re-resolves the name: only the checked fake addresses are dialed", () => {
+  const script = `
+    import { mock } from "bun:test";
+    import net from "node:net";
+    import dns from "node:dns/promises";
+    const connect = net.connect.bind(net);
+    let lookups = 0;
+    dns.lookup = async () => (++lookups === 1 ? [{ address: "198.18.0.144", family: 4 }, { address: "2001:2::90", family: 6 }] : [{ address: "127.0.0.1", family: 4 }]);
+    const dialed = [];
+    mock.module("node:net", () => ({ ...net, connect(options) {
+      if (!options.lookup) { dialed.push("re-resolved by name: " + options.host); return connect({ ...options, host: "127.0.0.1" }) }
+      return connect({ ...options, lookup(host, opts, callback) {
+        options.lookup(host, opts, (error, result) => {
+          dialed.push(result);
+          callback(error, result.map(entry => ({ ...entry, address: "127.0.0.1", family: 4 })));
+        });
+      } });
+    } }));
+    const { dialEgressUpstream } = await import(${JSON.stringify(new URL("./network-egress-upstream.ts", import.meta.url).pathname)});
+    const server = net.createServer(socket => socket.end("ok"));
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    for (const policy of [{ kind: "allow-all", onPass() {} }, { kind: "public-only" }]) {
+      lookups = 0;
+      const tunnel = await dialEgressUpstream({ host: "rebind.egress.test", port: server.address().port }, [{ kind: "direct" }], policy, new AbortController().signal);
+      tunnel.socket.destroy();
+    }
+    server.close();
+    console.log(JSON.stringify({ dialed, lookups }));
+    process.exit(0);
+  `
+  const child = Bun.spawnSync([process.execPath, "-e", script], { stdout: "pipe", stderr: "pipe" })
+  expect(child.exitCode, child.stderr.toString()).toBe(0)
+  const fake = [{ address: "198.18.0.144", family: 4 }, { address: "2001:2::90", family: 6 }]
+  expect(JSON.parse(child.stdout.toString())).toEqual({ dialed: [fake, fake], lookups: 1 })
+})
+
+test("#2000 SOCKS4 after a fake-IP answer sends the checked IPv4, never a fresh lookup of the name", async () => {
+  let calls = 0
+  const lookup = spyOn(dns, "lookup").mockImplementation((async () =>
+    ++calls === 1 ? [{ address: "198.18.0.144", family: 4 }, { address: "2001:2::90", family: 6 }] : { address: "127.0.0.1", family: 4 }) as never)
+  cleanups.push(() => lookup.mockRestore())
+  const requests: Buffer[] = []
+  const port = await peer((socket) => socket.once("data", (request) => { requests.push(request); socket.write(Buffer.from([0, 90, 1, 187, 198, 18, 0, 144])) }))
+  const tunnel = await dialEgressUpstream({ host: "rebind.egress.test", port: 443 }, [{ kind: "socks4", host: "127.0.0.1", port }], { kind: "public-only" }, new AbortController().signal)
+  cleanups.push(() => tunnel.socket.destroy())
+  expect([...requests[0]!]).toEqual([4, 1, 1, 187, 198, 18, 0, 144, 0])
+  expect(calls).toBe(1)
 })
 
 test("真实 SOCKS4 与 SOCKS5 握手后才就绪，域名/IPv6 与多读字节不丢", async () => {

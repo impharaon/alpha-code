@@ -81,6 +81,8 @@ import { parseFailureCode } from "@opencode/schema/codepuppy-net-failure"
 import { extensionError, mcpFailureReason, catalogDescription, iconFor, iconForRow, MoreMenu, PackageLogo, typeLabel, Svg, HubIc, KitIc, lineIconFor, RowStatus, type MoreMenuItem } from "./ext-presentation"
 import { EXTERNAL_IMPORT_COPY, packageCopy } from "./package-copy"
 import { extensionStatusWord, rowToneOf } from "./extension-status-word"
+import { Icon } from "../design-system"
+import { PackageApiKeyDialog, PackageOAuthDialog, packageKeyUrl } from "./package-account-dialog"
 import { ExternalImportSheet } from "./external-import-sheet"
 import { projectionFor } from "./extension-status-client"
 import { stageNextAction } from "./package-stage"
@@ -458,13 +460,26 @@ export function ExtensionHub(props: {
       else delete next[id]
       return next
     })
-  const setErrFor = (id: string, msg: string | null) =>
+  // #2000(样张 #hub-stage-install):目录卡只有图标、名称、一行说明与一个动作 —— 安装失败说一次(提示条),不钉在卡上;
+  // 详情页仍在原处说明。
+  const setErrFor = (id: string, msg: string | null) => {
+    if (msg && cardErr()[id] !== msg) pushToast({ kind: "error", title: msg })
     setCardErr((prev) => {
       const next = { ...prev }
       if (msg) next[id] = msg
       else delete next[id]
       return next
     })
+  }
+  /** 正在安装的那一张卡:按钮的位置换成「正在安装」,只有这一张。 */
+  const InstallingPill = (cp: { text: string }) => (
+    <span class="codepuppy-ext-act-status" data-installing="">
+      <span class="ui-status pill running">
+        <Icon name="loader" size={12} class="spin" />
+        <span class="lbl">{cp.text}</span>
+      </span>
+    </span>
+  )
   // REQ-019 T2:详情页目标(catalog 条目或引擎 agent)。非空 = 当前 tab 内下钻显示详情页。
   const [detail, setDetail] = createSignal<DetailTarget | null>(null)
   // 管理页的目标:包 id 加作用域(#1908:同一个包装在全局与本项目时两份分得清;只知道 id 的入口不带作用域)。
@@ -545,6 +560,28 @@ export function ExtensionHub(props: {
   // #1994 §4.3.4:外部导入只在用户点「添加 ▾ → 从本机其他工具导入」时出现,启动不弹。
   const [externalImportOpen, setExternalImportOpen] = createSignal(false)
   const [stagePrompt, setStagePrompt] = createSignal<{ packageId: string; action: "prompt_api_key" | "prompt_oauth" }>()
+  // #2000(样张 #hub-stage-api-key / #hub-stage-oauth):装完缺密钥 / 缺授权,或在列表行上点「填写密钥 / 去授权」——
+  // 对话框就开在当前列表之上,不跳到管理页;取消即落在「待配置 / 待授权」,入口留在原处。下一步只读 main 的投影。
+  type HubStage =
+    | { kind: "api_key"; packageId: string; scopeKey: string; label: string; componentId?: string; keys: readonly { id: string; label: string }[]; chain: boolean }
+    | { kind: "oauth"; packageId: string; scopeKey: string; label: string; componentId?: string; serviceName: string; chain: boolean }
+  const [hubStage, setHubStage] = createSignal<HubStage | null>(null)
+  const stageOf = (item: ExtensionStatusProjectionV1, label: string, want: "prompt_api_key" | "prompt_oauth" | "any", chain: boolean): HubStage | undefined => {
+    const base = { packageId: item.packageId, scopeKey: item.scopeKey, label, chain }
+    const key = want !== "prompt_oauth" ? item.components.find((component) => component.auth.kind === "needs_api_key") : undefined
+    if (key?.auth.kind === "needs_api_key" && key.auth.missingKeys.length) return { ...base, kind: "api_key", componentId: key.componentId, keys: key.auth.missingKeys }
+    const account = want !== "prompt_api_key" ? item.components.find((component) => component.kind === "mcp" && component.name && (component.auth.kind === "needs_auth" || component.auth.kind === "auth_expired" || component.auth.kind === "client_config_error")) : undefined
+    if (account?.name) return { ...base, kind: "oauth", componentId: account.componentId, serviceName: account.name }
+    return undefined
+  }
+  /** 打开一个包的下一步(缺密钥先于缺授权);没有要做的就什么都不开。 */
+  const openHubStage = async (packageId: string, label: string, want: "prompt_api_key" | "prompt_oauth" | "any", chain: boolean) => {
+    const fresh = await extensionsIpc()?.status({ id: packageId }).catch(() => undefined)
+    const item = fresh?.find((entry) => entry.packageId === packageId) ?? ext.store.projections?.find((entry) => entry.packageId === packageId)
+    const next = item ? stageOf(item, label, want, chain) : undefined
+    if (next) setHubStage(next)
+    return next !== undefined
+  }
   const [cmType, setCmType] = createSignal<"local" | "remote">("local")
   const [cmName, setCmName] = createSignal("")
   const [cmCommand, setCmCommand] = createSignal("")
@@ -614,6 +651,8 @@ export function ExtensionHub(props: {
     if (result.ok) {
       setHighlightPackage(result.packageId)
       await refetchPackages()
+      // #2000 UX-02:市场 / 来源装上的包走同一条分步流程 —— 缺密钥或要授权就当场打开对话框。
+      void openHubStage(result.packageId, result.displayName ?? result.packageId, "any", true)
     }
     return result
   }
@@ -804,8 +843,8 @@ export function ExtensionHub(props: {
         // #1994 §4.3.3:装完缺密钥 / 缺授权 ⇒ 立即打开对应的对话框(在它的管理页上);下一步只读 main 的投影。
         const installed = await extensionsIpc()?.status({ id: view.catalogId }).catch(() => undefined)
         const next = stageNextAction(installed?.find((item) => item.packageId === view.catalogId))
-        if (next !== "none") setStagePrompt({ packageId: view.catalogId, action: next })
-        if (detail()?.kind === "package" || next !== "none") { setDetail(null); setManagedPackageId(view.catalogId) }
+        if (detail()?.kind === "package") { setDetail(null); setManagedPackageId(view.catalogId) }
+        if (next !== "none") void openHubStage(view.catalogId, packageCopy(view.presentation).displayName, next, true)
         flash(t("codepuppy.ext.packageAddedName", { name: packageCopy(view.presentation).displayName }), "success")
       }
       const latest = await extIpc.packageDetail(view.catalogId)
@@ -1387,6 +1426,8 @@ export function ExtensionHub(props: {
       if (!result.ok) { setErrFor(entry.id, "message" in result && typeof result.message === "string" ? result.message : extensionError(result.reason, "codepuppy.ext.error.installPackage")); return }
       await refetchPackages()
       flash(t("codepuppy.ext.packageAddedName", { name: entry.displayName }), "success")
+      // #2000 UX-02:目录条目的「+」与扩展包同一条分步流程 —— 缺密钥或要授权就当场打开对话框。
+      void openHubStage(entry.id, entry.displayName, "any", true)
     } catch {
       setErrFor(entry.id, t("codepuppy.ext.error.installUnknown"))
     } finally {
@@ -1494,28 +1535,24 @@ export function ExtensionHub(props: {
     const cst = createMemo(() => statusOf(e.id))
     const archivedNow = () => isArchived(cst())
     const retiredNow = () => retiredCommunityOfficeFor({ id: e.id, name: e.name }) !== undefined
+    const installingNow = () => stage()[e.id] === "checking" || stage()[e.id] === "installing" || isBusy()
     return (
       <div
         class="codepuppy-ext-kit codepuppy-ext-card"
         data-clickable=""
         data-entry={e.id}
         data-dim={cp.dim ? "" : undefined}
+        data-busy={installingNow() ? "" : undefined}
         onClick={() => openEntryDetail(e)}
       >
         <span class="codepuppy-ext-kit-ic"><KitIc id={e.id} glyph={ic.glyph} /></span>
         <div class="codepuppy-ext-kit-body">
           <div class="codepuppy-ext-kit-ttl">
             <b title={e.name}>{e.displayName}</b>
-            <Show when={stage()[e.id] === "checking" || stage()[e.id] === "installing" || isBusy()}>
-              <RowStatus tone="progress" text={stage()[e.id] === "checking" ? t("codepuppy.ext.stageChecking") : t("codepuppy.ext.stageInstalling")} />
-            </Show>
           </div>
           <div class="codepuppy-ext-kit-desc">{catalogDescription(e)}</div>
-          {/* B11:失败行内,不裸 toast */}
-          <Show when={cardErr()[e.id]}>
-            <p class="codepuppy-ext-card-err">{cardErr()[e.id]}</p>
-          </Show>
         </div>
+        <Show when={!installingNow()} fallback={<InstallingPill text={stage()[e.id] === "checking" ? t("codepuppy.ext.stageChecking") : "正在安装"} />}>
         <Show
           when={!archivedNow() && !retiredNow()}
           fallback={
@@ -1543,6 +1580,7 @@ export function ExtensionHub(props: {
             <HubIc name="plus" />
           </button>
         </Show>
+        </Show>
       </div>
     )
   }
@@ -1558,6 +1596,7 @@ export function ExtensionHub(props: {
     const view = () => currentPackageView(cp.view)
     const installed = () => ext.isInstalled(view())
     const needsSetup = () => view().action.kind === "resolve-prerequisite"
+    const installingNow = () => busy() === view().catalogId
     return (
       <div
         class="codepuppy-ext-kit"
@@ -1565,6 +1604,7 @@ export function ExtensionHub(props: {
         data-package-card={view().catalogId}
         data-prerequisite={view().prerequisites.status}
         data-dim={cp.dim ? "" : undefined}
+        data-busy={installingNow() ? "" : undefined}
         onClick={() => openPackageDetail(view())}
       >
         {/* `#1287`:发布者签名的 logo;缺就是首字母(底色一律是中性的 --a-monogram-bg,冻结稿 `#hub-connectors`)。 */}
@@ -1578,19 +1618,12 @@ export function ExtensionHub(props: {
             <b>{packageCopy(view().presentation).displayName}</b>
             <Show when={view().verdict === "update-required"}><small>{t("codepuppy.ext.packageVerdictUpdateRequired")}</small></Show>
           </div>
+          {/* #2000(样张 #hub-stage-install):卡上只说它是做什么的;前提、发布者与分类 · 许可在详情页。 */}
           <div class="codepuppy-ext-kit-desc" data-package-need={needsSetup() ? "" : undefined}>
             {packageCopy(view().presentation).description}
           </div>
-          {/* §4.5(`#1949`):说明下方列出全部前提,每项一个徽标,放不下就换行。 */}
-          <PrerequisiteBadges items={view().prerequisites.items.map((item) => ({ id: item.prerequisiteId, label: item.label, required: item.required }))} />
-          <Show when={view().ownership}>{(ownership) => <small>{ownership().authored} · {t(packageSupportTierKey(ownership().supportTier))}</small>}</Show>
-          <Show when={view().presentation.category || view().presentation.license || view().presentation.runtimeDep || view().presentation.tools?.length}>
-            <small>{[view().presentation.category, view().presentation.license, view().presentation.runtimeDep, view().presentation.tools?.join(", ")].filter(Boolean).join(" · ")}</small>
-          </Show>
-          <Show when={cardErr()[view().catalogId]}>
-            <p class="codepuppy-ext-card-err" role="alert">{cardErr()[view().catalogId]}</p>
-          </Show>
         </div>
+        <Show when={!installingNow()} fallback={<InstallingPill text="正在安装" />}>
         <button
           class="codepuppy-ext-add"
           data-iact=""
@@ -1603,6 +1636,7 @@ export function ExtensionHub(props: {
         >
           <Show when={view().action.kind === "update-codepuppy"} fallback={<HubIc name="plus" />}>{t("codepuppy.ext.packageActionUpdateCodePuppy")}</Show>
         </button>
+        </Show>
       </div>
     )
   }
@@ -1770,9 +1804,9 @@ export function ExtensionHub(props: {
       const item = projection()
       const problem = item ? extensionStatusWord(item)?.problem : undefined
       if (problem?.action.kind === "authorize")
-        return [{ key: "login", label: problem.action.label, separatorAfter: true, onSelect: () => managePackage(pack(), "prompt_oauth") }]
+        return [{ key: "login", label: problem.action.label, separatorAfter: true, onSelect: () => void openHubStage(pack().packageId, packLabel(pack()), "prompt_oauth", false) }]
       if (problem?.action.kind === "configure")
-        return [{ key: "token", label: problem.action.label, separatorAfter: true, onSelect: () => managePackage(pack(), "prompt_api_key") }]
+        return [{ key: "token", label: problem.action.label, separatorAfter: true, onSelect: () => void openHubStage(pack().packageId, packLabel(pack()), "prompt_api_key", false) }]
       return []
     }
     // 说明行只有一行;非目录来源(本地文件夹、我的插件、市场)把来源接在后面,同名的包才分得清。
@@ -1863,6 +1897,22 @@ export function ExtensionHub(props: {
             >
               {packBusy(pack().packageId) ? t("codepuppy.ext.adding") : t("codepuppy.ext.upgradeTo", { version: update().latest })}
             </button>
+          )}
+        </Show>
+        {/* #2000(样张 #hub-api-key-cancelled / #hub-oauth-cancelled):待配置 / 待授权时动作就在卡上,对话框开在列表之上。 */}
+        <Show when={(() => { const item = projection(); const kind = item ? extensionStatusWord(item)?.problem?.action : undefined; return kind && (kind.kind === "configure" || kind.kind === "authorize") ? kind : undefined })()}>
+          {(action) => (
+            <Button
+              size="sm"
+              variant="secondary"
+              data-package-stage-action={action().kind}
+              onClick={(event: MouseEvent) => {
+                event.stopPropagation()
+                void openHubStage(pack().packageId, packLabel(pack()), action().kind === "configure" ? "prompt_api_key" : "prompt_oauth", false)
+              }}
+            >
+              {action().label}
+            </Button>
           )}
         </Show>
         <MoreMenu
@@ -3002,6 +3052,42 @@ export function ExtensionHub(props: {
           </Show>
         </Dialog>
         <HostCodeConsentDialog />
+        <Show when={hubStage()?.kind === "api_key" ? (hubStage() as Extract<HubStage, { kind: "api_key" }>) : undefined}>
+          {(stage) => (
+            <PackageApiKeyDialog
+              open
+              packageId={stage().packageId}
+              scopeKey={stage().scopeKey}
+              componentId={stage().componentId}
+              label={stage().label}
+              keys={stage().keys}
+              getKeyUrl={packageKeyUrl(stage().packageId, undefined, [])}
+              prerequisite
+              onClose={() => setHubStage(null)}
+              onSaved={() => {
+                const done = stage()
+                setHubStage(null)
+                // 一串里还缺授权就接着问(用户取消即停)。
+                if (done.chain) void openHubStage(done.packageId, done.label, "prompt_oauth", true)
+              }}
+            />
+          )}
+        </Show>
+        <Show when={hubStage()?.kind === "oauth" ? (hubStage() as Extract<HubStage, { kind: "oauth" }>) : undefined}>
+          {(stage) => (
+            <PackageOAuthDialog
+              open
+              packageId={stage().packageId}
+              scopeKey={stage().scopeKey}
+              componentId={stage().componentId}
+              label={stage().label}
+              serviceName={stage().serviceName}
+              authorize={ext.authorizeMcp}
+              onClose={() => setHubStage(null)}
+              onAuthorized={() => setHubStage(null)}
+            />
+          )}
+        </Show>
         <ExternalImportSheet
           open={externalImportOpen()}
           onOpenChange={setExternalImportOpen}

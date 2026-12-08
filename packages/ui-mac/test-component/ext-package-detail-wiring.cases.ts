@@ -1051,13 +1051,17 @@ describe("package detail production renderer path", () => {
     expect(harness.installIntents).toHaveLength(1)
   })
 
-  test("direct install transport and declared failure render inline, leave no content and permit retry", async () => {
+  test("direct install transport and declared failure are said once (toast), leave no content and permit retry", async () => {
     for (const options of [{ rejectPreviewOnce: true }, { failPreviewOnce: true }]) {
       const harness = await mountHarness(options)
       click(packageCard("package:renderer-ready").querySelector('button'))
-      await waitFor(() => expect(packageCard("package:renderer-ready").querySelector('[role="alert"]')).toBeInstanceOf(HTMLElement))
+      // #2000(样张 #hub-stage-install):卡上不钉错误;失败经提示条说一次,卡回到可再装的样子。
+      await waitFor(() => expect(document.querySelector('.a-toast[data-kind="error"]')).toBeInstanceOf(HTMLElement))
+      expect(packageCard("package:renderer-ready").querySelector('[role="alert"]')).toBeNull()
       expect(readPackageGraphs(harness.globalRoot)).toEqual({ ok: true, packageGraphs: [] })
       expect(document.querySelector('[data-package-authorization]')).toBeNull()
+      // 安装结束:「正在安装」换回可再点的按钮。
+      await waitFor(() => expect(packageCard("package:renderer-ready").querySelector("button[data-iact]")).toBeInstanceOf(HTMLElement))
       await installDirect(harness)
       expect(harness.installIntents).toHaveLength(2)
       for (const dispose of disposals.splice(0)) dispose()
@@ -1152,14 +1156,14 @@ describe("package detail production renderer path", () => {
   })
 
   // `#1949`:市场卡片在说明下方列出全部前提,每项一个徽标,不截断;安装前详情用同一个徽标并分出必需与可选。
-  test("#1949 a market card and the pre-install detail list every prerequisite as a badge", async () => {
+  test("#1949 / #2000 the market card stays clean; the pre-install detail lists every prerequisite as a badge", async () => {
     const harness = await mountHarness()
     const view = (harness.browseResults.at(-1) as { catalog: { packages: CatalogPackageViewV1[] } }).catalog.packages.find(item => item.catalogId === "package:renderer-prerequisite")!
     expect(view.prerequisites.items.length).toBeGreaterThan(0)
     const badges = (scope: Element) => Array.from(scope.querySelectorAll("[data-prerequisite-badge]"))
     const card = packageCard("package:renderer-prerequisite")
-    expect(badges(card).map(node => node.getAttribute("data-prerequisite-badge"))).toEqual(view.prerequisites.items.map(item => item.prerequisiteId))
-    for (const [index, item] of view.prerequisites.items.entries()) expect(badges(card)[index]!.textContent).toContain(item.label)
+    // #2000(样张 #hub-stage-install):卡上只有图标、名称、一行说明与一个动作 —— 前提徽标挪到详情页。
+    expect(badges(card)).toEqual([])
     expect(badges(packageCard("package:renderer-ready"))).toEqual([])
     click(card)
     await waitFor(() => expect(document.querySelector('[data-package-detail="package:renderer-prerequisite"] [data-prerequisite-badge]')).toBeInstanceOf(HTMLElement))
@@ -1169,13 +1173,14 @@ describe("package detail production renderer path", () => {
       expect(badges(detail)[index]!.textContent).toContain(item.required ? zh["codepuppy.ext.packageRequired"] : zh["codepuppy.ext.packageOptional"])
   })
 
-  test("V2 ownership and presentation are visible in Hub and Detail", async () => {
+  test("V2 ownership and presentation: the card says what it does; publisher and support tier are on the detail", async () => {
     const harness = await mountHarness()
     const card = packageCard("package:renderer-ready")
     expect(card.textContent).toContain("本地化")
     const view = (harness.browseResults.at(-1) as { catalog: { packages: CatalogPackageViewV1[] } }).catalog.packages.find(item => item.catalogId === "package:renderer-ready")!
-    expect(card.textContent).toContain(view.ownership!.authored)
-    expect(card.textContent).toContain(zh[({ "first-party": "codepuppy.ext.supportFirstParty", curated: "codepuppy.ext.supportCurated", community: "codepuppy.ext.supportCommunity" } as const)[view.ownership!.supportTier]])
+    // #2000(样张 #hub-stage-install):发布者 / 支持级别、分类 · 许可都不在卡上。
+    expect(card.textContent).not.toContain(view.ownership!.authored)
+    expect(card.textContent).not.toContain(zh[({ "first-party": "codepuppy.ext.supportFirstParty", curated: "codepuppy.ext.supportCurated", community: "codepuppy.ext.supportCommunity" } as const)[view.ownership!.supportTier]])
     expect(card.textContent).not.toContain(view.ownership!.supportTier)
     click(card)
     await waitFor(() => expect(document.querySelector("[data-package-detail]")?.textContent).toContain(view.ownership!.authored))

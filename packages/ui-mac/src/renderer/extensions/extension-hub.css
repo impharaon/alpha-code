@@ -401,6 +401,13 @@
 .codepuppy-ext-kit:hover {
   background: var(--a-overlay-hover);
 }
+/* #2000(样张 #hub-stage-install):正在安装的那一张卡底色加深,按钮的位置是「正在安装」。 */
+.codepuppy-ext-kit[data-busy] {
+  background: var(--a-overlay-active);
+}
+.codepuppy-ext-act-status {
+  flex: none;
+}
 /* `#1691`:「查看」定位到的行 —— 淡灰底闪一下,经上面的过渡消退。 */
 .codepuppy-ext-kit[data-located] {
   background: var(--a-overlay-active);

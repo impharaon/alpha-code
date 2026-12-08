@@ -83,6 +83,7 @@ let stateFailure: string | undefined
 let leaveApplying = false
 let remoteCatalog: unknown = { source: "none" }
 const reconnects: unknown[] = []
+let installPending: Promise<void> | undefined
 let reconnectPending: Promise<void> | undefined
 // D6 片 6b:本机文件条目走 main 的真实实现(createNativeSources + 临时账本),只替换引擎列表、项目同意与重载出口。
 type NativeMain = ReturnType<(typeof import("../src/main/native-sources"))["createNativeSources"]>
@@ -197,7 +198,7 @@ Object.defineProperty(window, "api", {
           components: pack.components.flatMap((component) => component.kind === "bundle" ? [] : [{ componentId: component.componentId, kind: component.kind, name: component.name }]), cloudEntries: [], secretNeeds: [] } : null
       },
       packageDetail: async (catalogId: string) => (remoteCatalog as { catalog?: { packages?: CatalogPackageViewV1[] } } | undefined)?.catalog?.packages?.find((view) => view.catalogId === catalogId) ?? null,
-      installPackage: async (id: string) => { calls.installPackage.push(id); return { ok: true } },
+      installPackage: async (id: string) => { calls.installPackage.push(id); await installPending; return { ok: true } },
       setPackageState: async (intent: { packageId: string; state: "enabled" | "disabled" }) => {
         calls.packageState.push(intent)
         if (stateFailure) return { ok: false, reason: stateFailure }
@@ -428,6 +429,7 @@ function reset() {
   stateFailure = undefined
   reconnects.splice(0)
   reconnectPending = undefined
+  installPending = undefined
   leaveApplying = false
   calls.importSkillFolder = 0
   nativeMain = undefined
@@ -698,8 +700,8 @@ test("AC6 需要令牌的扩展包仍可直接添加,安装与令牌填写分开
   const row = q("[data-package-card='package:github-official']")!
   expect(q(".codepuppy-ext-kit-desc", row)?.textContent).toBe(sample.description ?? "")
   expect(qa("button", row).map((button) => [button.hasAttribute("data-iact"), button.getAttribute("aria-label")?.startsWith("安装")])).toEqual([[true, true]])
-  // §4.5(`#1949`):卡片在说明下方列出前提,每项一个徽标。
-  expect(qa("[data-prerequisite-badge]", row).map((badge) => badge.textContent)).toEqual(["GITHUB_PERSONAL_ACCESS_TOKEN · 必需"])
+  // #2000(样张 #hub-stage-install):卡上只有图标、名称、一行说明与一个动作;前提徽标在详情页。
+  expect(qa("[data-prerequisite-badge]", row)).toEqual([])
   expect(document.body.textContent).not.toContain("需要先处理")
   expect(document.body.textContent).not.toContain("处理前置条件")
   // 「设置」= 原来的「处理前置条件」那一趟:同一条安装意图出站(随后由 main 的 authorize 臂打开填令牌的确认屏)。
@@ -2206,4 +2208,53 @@ test("#2000 left rail: four categories, an installed count, brand icons, and eac
   } finally {
     Object.assign(window.api.ext, { listInstalls: previous })
   }
+})
+
+
+test("#2000 install: only the clicked card shades with 正在安装; a missing key opens the key dialog over the catalog; cancel leaves 待配置 + 填写密钥", async () => {
+  reset()
+  const sample = catalogFixture().usable.find(item => item.manifest.id === "package:github-official")!.manifest
+  const viewOf = (catalogId: string, displayName: string): CatalogPackageViewV1 => ({
+    catalogId,
+    verdict: "compatible",
+    action: packageActionForReason("package-prerequisite-required"),
+    components: [{ componentId: catalogId.replace("package:", "mcp:"), role: "root", required: true, included: true, skipReasonCode: null }],
+    prerequisites: { status: "required-action", items: [{ prerequisiteId: `${catalogId.replace("package:", "mcp:")}#TOKEN`, label: "TOKEN", required: true }] },
+    presentation: { ...sample.presentation, displayName, description: sample.description ?? "", version: sample.version! },
+  })
+  remoteCatalog = { source: "remote", catalog: { version: (bundledCatalog as { version: string }).version, entries: (bundledCatalog as { entries: unknown[] }).entries, packages: [viewOf("package:github-official", "GitHub"), viewOf("package:other-tool", "Other Tool")] } }
+  projections = []
+  let release!: () => void
+  installPending = new Promise((resolve) => (release = resolve))
+  mount("connectors")
+  const card = (id: string) => q(`[data-package-card='${id}']`)
+  await waitFor(() => expect(card("package:other-tool")).toBeInstanceOf(HTMLElement))
+  click(q("button[data-iact]", card("package:github-official")!))
+  await waitFor(() => expect(calls.installPackage).toEqual(["package:github-official"]))
+  // 只有被点的那一张进入安装:加深底色,按钮的位置是「正在安装」。
+  await waitFor(() => expect(card("package:github-official")?.hasAttribute("data-busy")).toBe(true))
+  expect(q("[data-installing]", card("package:github-official")!)?.textContent).toBe("正在安装")
+  expect(card("package:other-tool")?.hasAttribute("data-busy")).toBe(false)
+  expect(q("[data-installing]", card("package:other-tool")!)).toBeNull()
+  expect(q("button[data-iact]", card("package:other-tool")!)).toBeInstanceOf(HTMLButtonElement)
+  // main 装好:缺密钥(投影 needs_config)。
+  installedPackages = [{ packageId: "package:github-official", installedGraphDigest: "sha256:" + "d".repeat(64), displayName: "GitHub", rootComponentName: "github", version: "1.0.0", origin: "catalog", desiredState: "enabled", components: [{ componentId: "mcp:github-official", kind: "mcp", name: "github", required: true, desiredState: "enabled" }] }]
+  const missing = { auth: { kind: "needs_api_key", missingKeys: [{ id: "mcp:github-official#TOKEN", label: "TOKEN" }] }, connection: { kind: "not_applicable" }, loaded: "loaded" }
+  projections = [{ ...statusOf("package:github-official", "needs_config", { actions: ["configure", "get_api_key"], components: [mcpComponent("github", missing)] }), readiness: missing, displayName: "GitHub" }]
+  release()
+  // 密钥框开在目录之上:不跳到管理页。
+  await waitFor(() => expect(q("[data-stage-api-key='package:github-official']")).toBeInstanceOf(HTMLElement))
+  expect(document.body.textContent).toContain("配置 GitHub 密钥")
+  expect(q("[data-stage-api-key] input[type='password']")).toBeInstanceOf(HTMLInputElement)
+  expect(q("[data-package-detail]")).toBeNull()
+  expect(card("package:other-tool")).toBeInstanceOf(HTMLElement)
+  // 取消:落到「待配置」,「填写密钥」就在卡上。
+  click(q("[data-stage-cancel]"))
+  await waitFor(() => expect(q("[data-stage-api-key]")).toBeNull())
+  const row = () => q("[data-installed-package='package:github-official']")
+  await waitFor(() => expect(q("[data-status-word]", row()!)?.textContent).toBe("待配置"))
+  expect(q("[data-package-stage-action='configure']", row()!)?.textContent).toBe("填写密钥")
+  click(q("[data-package-stage-action='configure']", row()!))
+  await waitFor(() => expect(q("[data-stage-api-key='package:github-official']")).toBeInstanceOf(HTMLElement))
+  expect(q("[data-package-detail]")).toBeNull()
 })

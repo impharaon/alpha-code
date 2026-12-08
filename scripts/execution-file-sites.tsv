@@ -137,6 +137,10 @@ packages/ext/src/secret-mask.ts	stat	target	metadata	只获取身份、权限、
 packages/ext/src/secret-mask.ts	unlink	staging	engine-fixed	遮盖捕获器自有随机 staging 文件；路径只用于发布已遮盖内容
 packages/ext/src/secret-spool.ts	open	file	engine-fixed	遮盖捕获器自有随机暂存文件，字节只在捕获器中使用
 packages/ext/src/secret-spool.ts	unlink	file	engine-fixed	遮盖捕获器自有随机暂存文件，字节只在捕获器中使用
+packages/core/src/mcp/codepuppy-first-use.ts	mkdirSync	path.dirname(file)	engine-fixed	第一方连接器首用启动(#2000 F9)记住的工具清单：Global.state/mcp-listings.json，路径由引擎状态根派生；不消费模型文件路径
+packages/core/src/mcp/codepuppy-first-use.ts	readFileSync	file	engine-fixed	第一方连接器首用启动(#2000 F9)记住的工具清单：Global.state/mcp-listings.json，路径由引擎状态根派生；不消费模型文件路径
+packages/core/src/mcp/codepuppy-first-use.ts	renameSync	temporary	engine-fixed	第一方连接器首用启动(#2000 F9)记住的工具清单：Global.state/mcp-listings.json，路径由引擎状态根派生；不消费模型文件路径
+packages/core/src/mcp/codepuppy-first-use.ts	writeFileSync	temporary	engine-fixed	第一方连接器首用启动(#2000 F9)记住的工具清单：Global.state/mcp-listings.json，路径由引擎状态根派生；不消费模型文件路径
 packages/core/src/mcp/index.ts	mkdir	path.dirname(file)	engine-fixed	MCP Tasks 跟踪记录：Global.state/mcp-tasks/<Location 目录摘要>.json，路径由引擎状态根与目录哈希派生；不消费模型文件路径
 packages/core/src/mcp/index.ts	readFile	file	engine-fixed	MCP Tasks 跟踪记录：Global.state/mcp-tasks/<Location 目录摘要>.json，路径由引擎状态根与目录哈希派生；不消费模型文件路径
 packages/core/src/mcp/index.ts	rename	temporary	engine-fixed	MCP Tasks 跟踪记录：Global.state/mcp-tasks/<Location 目录摘要>.json，路径由引擎状态根与目录哈希派生；不消费模型文件路径

@@ -46,6 +46,8 @@ const [removeResult, setRemoveResult] = createSignal<MutationResult>({ ok: true 
 const [removeCalls, setRemoveCalls] = createSignal<string[]>([])
 const [toggleResult, setToggleResult] = createSignal<MutationResult>({ ok: true })
 const [toggleCalls, setToggleCalls] = createSignal<Array<[string, boolean]>>([])
+const [pauseAllResult, setPauseAllResult] = createSignal<MutationResult>({ ok: true })
+const [pauseAllCalls, setPauseAllCalls] = createSignal<boolean[]>([])
 /** [#1592] 云端选项按账户登录状态判;默认已登录平台账户(云端档的既有用例都以此为前提)。 */
 const SIGNED_IN: AuthState = { status: "logged-in", mode: "platform", platformStatus: "ready" }
 let authState: AuthState = SIGNED_IN
@@ -64,7 +66,7 @@ const [runListCalls, setRunListCalls] = createSignal<Array<[string, string]>>([]
 const EMPTY_RUN_LIST = { ok: true, entries: [], legacyFiles: [] }
 const [runListResult, setRunListResult] = createSignal<unknown>(EMPTY_RUN_LIST)
 
-export { authStartCalls, cloudArtifactCalls, cloudSyncCalls, removeCalls, runListCalls, runNowCalls, saveCalls, toggleCalls }
+export { authStartCalls, cloudArtifactCalls, cloudSyncCalls, pauseAllCalls, removeCalls, runListCalls, runNowCalls, saveCalls, toggleCalls }
 
 /** [#1951] 排 `cloud.status(jobId)` 的返回值。 */
 export function queueCloudStatus(result: unknown): void {
@@ -104,6 +106,11 @@ export function queueRemoveResult(result: MutationResult): void {
 /** [#994] 排 `automations.toggle` 的返回值。 */
 export function queueToggleResult(result: MutationResult): void {
   setToggleResult(() => result)
+}
+
+/** U01:排 `automations.pauseAll` 的返回值。 */
+export function queuePauseAllResult(result: MutationResult): void {
+  setPauseAllResult(() => result)
 }
 
 /** 排下一次(以及之后每一次)`automations.save` 的返回值 —— 模拟 main 交回来的那个对象。 */
@@ -149,7 +156,10 @@ export function installPreloadStub(): void {
         return { schedules: cloudSchedules(), pulled: { pulled: 0 } }
       },
       loginItem: async () => ({ openAtLogin: false }),
-      pauseAll: async () => ({ ok: true }),
+      pauseAll: async (paused: boolean) => {
+        setPauseAllCalls((seen) => [...seen, paused])
+        return pauseAllResult()
+      },
       save: async (task: AutomationTask) => {
         setSaveCalls((seen) => [...seen, task])
         return saveResult()
@@ -202,6 +212,8 @@ export function resetHarness(): void {
   setRemoveCalls([])
   setToggleResult(() => ({ ok: true }))
   setToggleCalls([])
+  setPauseAllResult(() => ({ ok: true }))
+  setPauseAllCalls([])
   authState = SIGNED_IN
   resetAuthRecoveryForTests()
   setAuthStartCalls(0)

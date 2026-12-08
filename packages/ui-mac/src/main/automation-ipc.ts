@@ -15,7 +15,17 @@ import {
 } from "./codepuppy-automations"
 import { getPlannedFireAt, isAutomationRunning, rearmAutomations, runAutomationNow } from "./automation-scheduler"
 import { llmParseAutomation } from "./automation-llm"
-import { deleteCloudSchedule, listCloudSchedules, pullCloudScheduleRuns, setCloudScheduleEnabled, upsertCloudSchedule } from "./codepuppy-cloud-schedules"
+import {
+  deleteCloudSchedule,
+  listCloudSchedules,
+  pullCloudScheduleRuns,
+  setCloudScheduleEnabled,
+  setCloudSchedulesEnabled,
+  upsertCloudSchedule,
+} from "./codepuppy-cloud-schedules"
+
+/** U01:平台上那条云端定时任务该不该按时跑 —— 任务自己开着,且没有「全部暂停」。保存、开关、全部暂停都按这一条推。 */
+const cloudShouldRun = (task: AutomationTask) => task.enabled && !readAutomationState().pausedAll
 
 export function registerAutomationIpcHandlers() {
   ipcMain.handle("automations-list", () => ({
@@ -36,7 +46,7 @@ export function registerAutomationIpcHandlers() {
     const prev = getAutomation(task?.id)
     const wasCloud = !!prev?.cloudScheduleId
     if (task?.execution === "cloud") {
-      const up = await upsertCloudSchedule({ ...task, cloudScheduleId: prev?.cloudScheduleId })
+      const up = await upsertCloudSchedule({ ...task, cloudScheduleId: prev?.cloudScheduleId, enabled: cloudShouldRun(task) })
       // [#969] `code` 是承重接线:renderer 唯一有 i18n 的那一层据它选文案。丢掉这个槽 ⇒
       // 面板永远走回落 ⇒ 用户照旧读到「云端注册失败:schedule_limit_reached」。
       if (!up.ok) return { ok: false as const, reason: up.reason, code: up.code, netLayer: up.netLayer }
@@ -83,7 +93,7 @@ export function registerAutomationIpcHandlers() {
     task.enabled = enabled === true
     if (task.enabled) delete task.disabledReason // A2:手动重新启用 = 清熔断态
     if (task.cloudScheduleId) {
-      const r = await setCloudScheduleEnabled(task.cloudScheduleId, task.enabled)
+      const r = await setCloudScheduleEnabled(task.cloudScheduleId, cloudShouldRun(task))
       // [#994] 云端没停掉/没开起来 ⇒ 不落盘(本地开关态保持),`code` 交面板给提示选人话。
       if (!r.ok) return { ok: false as const, reason: r.reason, code: r.code, netLayer: r.netLayer }
     }
@@ -92,9 +102,16 @@ export function registerAutomationIpcHandlers() {
     return res
   })
 
-  ipcMain.handle("automations-pause-all", (_e: IpcMainInvokeEvent, paused: boolean) => {
-    const state = readAutomationState()
-    writeAutomationState({ ...state, pausedAll: paused === true })
+  ipcMain.handle("automations-pause-all", async (_e: IpcMainInvokeEvent, paused: boolean) => {
+    const pause = paused === true
+    // U01:云端定时任务在平台上按时跑,本机调度器管不到 ⇒ 暂停 / 恢复也要推到平台。云端没改成 ⇒
+    // 不落本机暂停态(开关回到原位),`code` 交面板说原因;否则界面显示已暂停,云端照跑照花钱。
+    const cloud = await setCloudSchedulesEnabled(
+      listAutomations().flatMap((t) => (t.enabled && t.cloudScheduleId ? [t.cloudScheduleId] : [])),
+      !pause,
+    )
+    if (!cloud.ok) return { ok: false as const, reason: cloud.reason, code: cloud.code, netLayer: cloud.netLayer }
+    writeAutomationState({ ...readAutomationState(), pausedAll: pause })
     rearmAutomations()
     return { ok: true as const }
   })

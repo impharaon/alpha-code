@@ -76,10 +76,14 @@ mock.module("./codepuppy-cloud-jobs", () => ({
 
 /** 每次出网的 (method, path);响应从队列取,空队列 = 500 兜底(测试必须显式排响应)。 */
 const wire: Array<{ method: string; path: string }> = []
+/** 写请求的正文(U01 判平台那条被设成停还是开)。 */
+const sent: Array<{ method: string; path: string; body: unknown }> = []
 const responses: Array<{ status: number; body: string }> = []
 
 globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
   wire.push({ method: init?.method ?? "GET", path: new URL(typeof input === "string" ? input : input.toString()).pathname })
+  if (typeof init?.body === "string")
+    sent.push({ method: init.method ?? "GET", path: new URL(typeof input === "string" ? input : input.toString()).pathname, body: JSON.parse(init.body) })
   const next = responses.shift() ?? { status: 500, body: JSON.stringify({ error: "unqueued response" }) }
   return new Response(next.body, { status: next.status })
 }) as typeof fetch
@@ -279,4 +283,79 @@ test("[#1001] 云端注册成功但本机保存失败 ⇒ 返回本地结构码,
     { method: "POST", path: "/v1/cloud/schedules" },
     { method: "DELETE", path: "/v1/cloud/schedules/sched_new_1001" },
   ])
+})
+
+// ── U01 「全部暂停」也要停住云端定时任务 ─────────────────────────────────────────────────
+// 云端任务在平台上按时跑,本机调度器管不到它;过去「全部暂停」只写本机的暂停态 ⇒ 界面显示已暂停,
+// 云端照跑照花钱。判据按平台收到的写请求正文 + 磁盘上的暂停态判。
+
+const STATE_FILE = join(ROOT, "state", "automations", "_state.json")
+const pausedOnDisk = (): boolean => fs.existsSync(STATE_FILE) && JSON.parse(fs.readFileSync(STATE_FILE, "utf8")).pausedAll === true
+const scheduleOf = (id: string) =>
+  JSON.stringify({ id, name: "x", cron: "0 9 * * *", enabled: true, next_fire_at: 0, last_job_id: null, consecutive_failures: 0, disabled_reason: null })
+
+/** 清掉前面用例留下的任务(它们带着云端 id),让「全部暂停」波及的集合只含本用例种下的。 */
+function clearTasks(): void {
+  const dir = join(ROOT, "state", "automations")
+  for (const name of fs.existsSync(dir) ? fs.readdirSync(dir) : []) fs.rmSync(join(dir, name))
+}
+
+test("[U01] 全部暂停 ⇒ 每个开着的云端定时任务都在平台上停住;恢复 ⇒ 重新开起来,停用的那条不动", async () => {
+  clearTasks()
+  seed("auto-u01-on", "sched_u01_on")
+  const off = auto.saveAutomation(taskOf("auto-u01-off", { cloudScheduleId: "sched_u01_off", enabled: false }))
+  if (!off.ok) throw new Error(off.reason)
+  const local = auto.saveAutomation(taskOf("auto-u01-local", { execution: "local" }))
+  if (!local.ok) throw new Error(local.reason)
+
+  wire.length = 0
+  sent.length = 0
+  responses.push({ status: 200, body: scheduleOf("sched_u01_on") })
+  expect(await invoke("automations-pause-all", true)).toEqual({ ok: true })
+  expect(sent).toEqual([{ method: "PATCH", path: "/v1/cloud/schedules/sched_u01_on", body: { enabled: false } }])
+  expect(pausedOnDisk()).toBe(true)
+
+  sent.length = 0
+  responses.push({ status: 200, body: scheduleOf("sched_u01_on") })
+  expect(await invoke("automations-pause-all", false)).toEqual({ ok: true })
+  expect(sent).toEqual([{ method: "PATCH", path: "/v1/cloud/schedules/sched_u01_on", body: { enabled: true } }])
+  expect(pausedOnDisk()).toBe(false)
+})
+
+test("[U01] 有一条云端任务停不住 ⇒ 不显示成已暂停,已停住的那条退回去,返回带 code", async () => {
+  clearTasks()
+  seed("auto-u01-a", "sched_u01_a")
+  seed("auto-u01-b", "sched_u01_b")
+
+  sent.length = 0
+  responses.push({ status: 200, body: scheduleOf("sched_u01_a") })
+  responses.push({ status: 503, body: JSON.stringify({ error: "schedules unavailable" }) })
+  responses.push({ status: 200, body: scheduleOf("sched_u01_a") })
+  expect(await invoke("automations-pause-all", true)).toEqual({ ok: false, reason: "云端状态更新失败:http-503", code: "http-503" })
+  expect(pausedOnDisk()).toBe(false)
+  // 两条都要求停 → 第二条失败 → 已停住的第一条按原样开回去(不留一条在平台上悄悄停着)。顺序随列表,不钉死哪条先。
+  const calls = sent.map((x) => [x.path.split("/").pop(), (x.body as { enabled: boolean }).enabled] as const)
+  expect(calls.slice(0, 2).map(([id]) => id).sort()).toEqual(["sched_u01_a", "sched_u01_b"])
+  expect(calls.map(([, enabled]) => enabled)).toEqual([false, false, true])
+  expect(calls[2][0]).toBe(calls[0][0])
+})
+
+test("[U01] 全部暂停期间打开一条云端任务、或保存一条云端任务 ⇒ 平台那条仍是停的,本机记下开着", async () => {
+  clearTasks()
+  auto.writeAutomationState({ ...auto.readAutomationState(), pausedAll: true })
+  const off = auto.saveAutomation(taskOf("auto-u01-toggle", { cloudScheduleId: "sched_u01_toggle", enabled: false }))
+  if (!off.ok) throw new Error(off.reason)
+
+  sent.length = 0
+  responses.push({ status: 200, body: scheduleOf("sched_u01_toggle") })
+  expect(await invoke("automations-toggle", "auto-u01-toggle", true)).toEqual({ ok: true })
+  expect(sent).toEqual([{ method: "PATCH", path: "/v1/cloud/schedules/sched_u01_toggle", body: { enabled: false } }])
+  expect(auto.getAutomation("auto-u01-toggle")?.enabled).toBe(true)
+
+  sent.length = 0
+  responses.push({ status: 200, body: scheduleOf("sched_u01_new") })
+  expect(await invoke("automations-save", taskOf("auto-u01-new"))).toEqual({ ok: true })
+  expect(sent.map((x) => [x.method, (x.body as { enabled: boolean }).enabled])).toEqual([["POST", false]])
+  expect(auto.getAutomation("auto-u01-new")?.enabled).toBe(true)
+  auto.writeAutomationState({ ...auto.readAutomationState(), pausedAll: false })
 })

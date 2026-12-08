@@ -13,7 +13,7 @@ type Host = { title: string; cases: string; pass: number; args?: string[]; cwd?:
 const HOSTS: Host[] = [
   { title: "updater:签名发行清单与 Windows 手动更新保护", cases: "src/main/updater-wiring.cases.ts", pass: 36, timeout: 30_000 },
   { title: "app-version / build-identity IPC wiring(取值来源 = app.getVersion 实时值与构建事实)", cases: "src/main/app-version-ipc.wiring.cases.ts", pass: 4, timeout: 120_000 },
-  { title: "automation IPC cloud-leg cases run green in an isolated child process", cases: "src/main/automation-ipc-delete.cases.ts", pass: 9, timeout: 120_000 },
+  { title: "automation IPC cloud-leg cases run green in an isolated child process", cases: "src/main/automation-ipc-delete.cases.ts", pass: 12, timeout: 120_000 },
   { title: "BYOK catalog adoption: envelope, version, unknown provider, option keys, bundled bootstrap (#1556)", cases: "src/main/byok-catalog-adopt.cases.ts", pass: 7, timeout: 60_000 },
   { title: "cloud dispatch gate cases run green in an isolated child process", cases: "src/main/cloud-dispatch-gate.cases.ts", pass: 6, timeout: 120_000 },
   { title: "cloud SSE reselects its destination on reconnect without losing the cursor", cases: "src/main/cloud-events-route.cases.ts", pass: 6, args: ["--max-concurrency", "2"], timeout: 15_000 },

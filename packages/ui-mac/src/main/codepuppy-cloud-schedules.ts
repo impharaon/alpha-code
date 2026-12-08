@@ -124,6 +124,27 @@ export async function setCloudScheduleEnabled(scheduleId: string, enabled: boole
   return { ok: true }
 }
 
+/**
+ * U01:「全部暂停 / 恢复」推到平台 —— 这几条云端定时任务一起停或一起开。任一条没改成 ⇒ 已改成的
+ * 按原样改回去(不留一条在平台上悄悄停着或开着),返回那条的拒绝;调用方据此不落本机的暂停态。
+ */
+export async function setCloudSchedulesEnabled(scheduleIds: readonly string[], enabled: boolean): Promise<{ ok: true } | CloudScheduleRefusal> {
+  const done: string[] = []
+  for (const id of scheduleIds) {
+    const r = await setCloudScheduleEnabled(id, enabled)
+    if (r.ok) {
+      done.push(id)
+      continue
+    }
+    for (const back of done) {
+      const undo = await setCloudScheduleEnabled(back, !enabled)
+      if (!undo.ok) getLogger().error(`cloud-schedules: pause-all rollback failed for ${back} (${undo.reason})`)
+    }
+    return r
+  }
+  return { ok: true }
+}
+
 /** 面板刷新用:B 侧 schedule 状态(熔断/停用原因回读,验收③)。失败返回 null(离线时 UI 保持本地态)。 */
 export async function listCloudSchedules(): Promise<CloudScheduleView[] | null> {
   const r = await authed<{ schedules: CloudScheduleView[] }>("/v1/cloud/schedules")

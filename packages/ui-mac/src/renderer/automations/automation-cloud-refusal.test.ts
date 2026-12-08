@@ -457,6 +457,21 @@ describe("[#994] 删除 / 开关在云端失败时给出说明", () => {
     expect(query(".codepuppy-auto-list .codepuppy-ext-sw").getAttribute("data-on")).toBe("")
   })
 
+  test("[U01] 全部暂停时云端任务没停住 ⇒ 弹出说明原因的错误提示,开关回到未暂停", async () => {
+    runtime.queuePauseAllResult({ ok: false, reason: "云端状态更新失败:network", code: "network" })
+    await renderListWith(cloudTask("auto-u01-pause", "sched_u01_pause"))
+    const pauseSwitch = () => document.querySelectorAll<HTMLInputElement>(".codepuppy-auto-note input[type='checkbox']")[1]
+    expect(pauseSwitch().checked, "全部暂停起始就是开的").toBe(false)
+
+    pauseSwitch().checked = true
+    pauseSwitch().dispatchEvent(new Event("change", { bubbles: true }))
+    await flush()
+
+    expect(runtime.pauseAllCalls()).toEqual([true])
+    expect(errorToasts()).toEqual([{ title: zh["codepuppy.auto.pauseAllFailed"], detail: zh["codepuppy.ext.cloudErrNetwork"] }])
+    expect(pauseSwitch().checked).toBe(false)
+  })
+
   test("对照:删除与开关都成功时不弹错误提示(证明上面两格的 toast 不是恒在)", async () => {
     await renderListWith(cloudTask("auto-994-ok", "sched_994_ok"))
     click(query(".codepuppy-auto-list .codepuppy-ext-sw"))

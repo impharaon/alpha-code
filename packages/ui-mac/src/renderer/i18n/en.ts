@@ -338,6 +338,8 @@ export const dict = {
   "codepuppy.auto.saveFailed": "Failed to save — not written",
   "codepuppy.auto.removeFailed": "Failed to delete",
   "codepuppy.auto.toggleFailed": "Couldn't switch this task on or off",
+  "codepuppy.auto.pauseAllFailed": "Couldn't pause everything",
+  "codepuppy.auto.resumeAllFailed": "Couldn't resume",
   "codepuppy.auto.history": "Run history",
   "codepuppy.auto.openSession": "Open session",
   "codepuppy.auto.openRun": "Open results",

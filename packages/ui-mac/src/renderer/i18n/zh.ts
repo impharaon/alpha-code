@@ -337,6 +337,8 @@ export const dict = {
   "codepuppy.auto.saveFailed": "保存失败，未写入",
   "codepuppy.auto.removeFailed": "删除失败",
   "codepuppy.auto.toggleFailed": "开关没有生效",
+  "codepuppy.auto.pauseAllFailed": "没能全部暂停",
+  "codepuppy.auto.resumeAllFailed": "没能恢复运行",
   "codepuppy.auto.history": "运行历史",
   "codepuppy.auto.openSession": "打开会话",
   "codepuppy.auto.openRun": "打开结果",

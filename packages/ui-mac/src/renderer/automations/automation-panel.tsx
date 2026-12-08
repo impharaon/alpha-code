@@ -410,7 +410,19 @@ export function AutomationPanel() {
                       type="checkbox"
                       checked={pausedAll()}
                       onChange={(e) => {
-                        void window.api.automations.pauseAll(e.currentTarget.checked).then(() => void refresh())
+                        const input = e.currentTarget
+                        const pause = input.checked
+                        void window.api.automations.pauseAll(pause).then((r) => {
+                          // U01:云端任务没停住 / 没开起来 ⇒ 开关回到原位(状态没变,信号不会替它翻回去),并说明原因。
+                          if (!r.ok) input.checked = !pause
+                          if (!r.ok)
+                            pushToast({
+                              kind: "error",
+                              title: pause ? t("codepuppy.auto.pauseAllFailed") : t("codepuppy.auto.resumeAllFailed"),
+                              detail: r.code ? scheduleRefusalCopy(r.code, r.netLayer) : undefined,
+                            })
+                          void refresh()
+                        })
                       }}
                     />
                     {t("codepuppy.auto.pauseAll")}

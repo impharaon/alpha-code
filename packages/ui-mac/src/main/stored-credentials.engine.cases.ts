@@ -142,6 +142,11 @@ async function machine(name: string) {
       return raw ? JSON.parse(raw) : undefined
     }
     await at("POST", "/api/session", { location: { directory } })
+    // #2000 F9 (owner 2026-12-08:「这个使用到才启动」): a local connector starts on its first use, not when its folder loads, so
+    // alpha is used once here (an explicit connect, once this load has listed it) to read the token its process got; the value
+    // still comes from this load's pull.
+    for (let i = 0; i < 200 && !((await at("GET", "/api/mcp"))?.data ?? []).some((server: { name: string }) => server.name === "alpha"); i++) await Bun.sleep(50)
+    await at("POST", "/api/experimental/mcp/alpha/connect")
     const real = fs.realpathSync(directory)
     let status = ""
     let seen: string | null | undefined

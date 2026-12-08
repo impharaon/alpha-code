@@ -66,7 +66,9 @@ test("disabled local MCP survives startup and the installed-list enable path con
      advisoryGate: () => ({ allowed: true }), resolveEntry: async () => null, resolvePackage: async () => { throw Error("not a catalog package") },
   })).toEqual({ ok: true })
   expect(findRecordV2(root, "mcp", "local-files")?.desiredState).toBe("enabled")
-  await createManagedMcpConvergence({ credentialsPublished, root: () => root, awaitServer: async () => ({ url: engine.url, username: "opencode", password: `cp-${name}` }), directory: () => host.projectDirectory, userDataPath: () => userData })(["local-files"])
+  // #2000: enabled through the engine's one convergence (as main's installed-list path is), so this round queues behind the startup
+  // round the host started while the connector was still disabled, instead of racing a second, separately queued convergence.
+  await engine.converge!(["local-files"])
   let status = await statusOf()
   for (let attempt = 0; status?.status === "pending" && attempt < 100; attempt++) {
     await Bun.sleep(100)

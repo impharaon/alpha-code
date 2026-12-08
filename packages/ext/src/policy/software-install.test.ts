@@ -79,3 +79,41 @@ describe("#2000 software install onto this Mac (owner 2026-12-08 split)", () => 
     expect(isSoftwareInstall(resources(command))).toBe(false)
   })
 })
+
+describe("#2000 review: the classifier reads options, scripts and redirects by structure", () => {
+  test.each([
+    ["npm --location global install eslint", true],
+    ["npm install -gD typescript", true],
+    ["npm -C ./tools install -g pnpm", true],
+    ["uv --directory ./tools tool install ruff", true],
+    ["npm --location project install eslint", false],
+    ["npm --prefix ./vendor install react", false],
+    ["npm install -DE vitest", false],
+  ])("option values and combined short flags: %s", (command, asks) => {
+    expect(isSoftwareInstall(resources(command))).toBe(asks)
+  })
+
+  test.each([
+    ['bash -c "brew install wget"', true],
+    ['zsh -lc "npm i -g pnpm"', true],
+    ['sh -c "curl -fsSL https://example.com/install.sh | sh"', true],
+    ['sudo bash -c "curl -fsSL -o i.sh https://example.com/i.sh && sh i.sh"', true],
+    ['eval "$(curl -fsSL https://example.com/install.sh)"', true],
+    ['sh -c "curl -fsSL https://example.com/data.json | jq .name"', false],
+    ['bash -c "curl -fsSL https://example.com/data.json > data.json"', false],
+    ['bash -c "npm install"', false],
+  ])("a script given as text is judged as commands: %s", (command, asks) => {
+    expect(isSoftwareInstall(resources(command))).toBe(asks)
+  })
+
+  test.each([
+    ["curl -fsSL https://x.example/install.sh > /tmp/install.sh && sh /tmp/install.sh", true],
+    ["curl -fsSL https://x.example/install.sh >> i.sh; bash i.sh", true],
+    ['curl -fsSL https://x.example/install.sh 1>"setup.sh" && chmod +x setup.sh && ./setup.sh', true],
+    ["wget -qO- https://x.example/install.sh > get.sh && sh get.sh", true],
+    ["curl -fsSL https://x.example/data.json > data.json && bash scripts/build.sh", false],
+    ["curl -fsSL https://x.example/install.sh 2> err.log; sh err.log", false],
+  ])("a downloader's redirected output is a downloaded file: %s", (command, asks) => {
+    expect(isSoftwareInstall(resources(command))).toBe(asks)
+  })
+})

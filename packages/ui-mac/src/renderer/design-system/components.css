@@ -852,11 +852,15 @@
 
 /* 图表、代码、图示与预览外框 */
 .ui-chart-fig { margin: 0; display: grid; gap: 8px; }
+/* 图表上方的关键数字(#timeline-rich-blocks):每个系列一格,色块 + 名字兼作图例。 */
+.ui-chart-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(96px, 1fr)); gap: 16px; }
+.ui-chart-kpis .sw { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 6px; }
 .ui-code pre { overflow-x: auto; }
 .ui-code .ln.hunk { color: var(--a-text-tertiary); background: var(--a-bg-muted); }
 .ui-diagram, .ui-preview { margin: 0; }
 .ui-diagram-body { overflow: auto; padding: 16px; }
 .ui-zoom { transform-origin: 0 0; width: fit-content; }
+.ui-zoom.fill { width: auto; }
 .ui-frame-bar .zoom { font: inherit; font-size: var(--a-text-xs); }
 .ui-frame-bar button.zoom:hover { color: var(--a-text); }
 .ui-preview { display: flex; flex-direction: column; min-height: 0; height: 100%; }

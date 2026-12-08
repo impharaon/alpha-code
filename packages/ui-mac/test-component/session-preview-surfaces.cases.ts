@@ -133,6 +133,29 @@ describe("时间线富块", () => {
     expect((host.querySelector("[data-rich-state='ready'] > pre.md-code") as HTMLElement).hidden).toBe(true)
   })
 
+  // #timeline-rich-blocks:图表上方是关键数字(每个系列的最新值 + 比上一个点 ↗/↘ 多少),色块与名字兼作图例;标题栏有图表
+  // 图标与「下载数据」,下载的是图背后的那张表。v0.3.4:图上方只有图例,标题栏是流程图图标,没有下载。
+  test("图表:关键数字带涨跌,标题栏能下载图背后的数据", () => {
+    const exported: Array<{ content: string; name: string }> = []
+    const chart = '```chart\n{"type":"bar","title":"各地区毛利率","labels":["7 月","8 月","9 月"],"series":[{"name":"华东","values":[39.6,38.9,38.2]},{"name":"西南","values":[41.8,43.6,45]}],"unit":"%"}\n```'
+    mount(() => timeline.RichMarkdown({ text: chart, onExportCsv: (content: string, name: string) => void exported.push({ content, name }) }))
+    const kpis = [...host.querySelectorAll(".ui-chart-kpis .ui-kpi")].map((kpi) => ({
+      name: text(kpi.querySelector(".k")),
+      value: text(kpi.querySelector(".v")),
+      change: kpi.querySelector(".dt") ? { dir: kpi.querySelector(".dt")!.classList.contains("up") ? "up" : "down", text: text(kpi.querySelector(".dt")) } : null,
+    }))
+    expect(kpis).toEqual([
+      { name: "华东", value: "38.2%", change: { dir: "down", text: "0.7" } },
+      { name: "西南", value: "45%", change: { dir: "up", text: "1.4" } },
+    ])
+    expect(host.querySelector(".ui-legend"), "关键数字已经是图例,不该再画一份").toBeNull()
+    const frame = host.querySelector("figure.ui-diagram")!
+    click(frame.querySelector("button[aria-label='下载数据']"))
+    expect(exported).toHaveLength(1)
+    expect(exported[0]!.name).toBe("各地区毛利率.csv")
+    expect(exported[0]!.content.replace(/^\uFEFF/, "").trim().split(/\r?\n/)).toEqual(["项目,华东,西南", "7 月,39.6,41.8", "8 月,38.9,43.6", "9 月,38.2,45"])
+  })
+
   test("坏格式只影响那一块:原文保持可见并说明原因,前后的回答照常显示", async () => {
     mount(() => timeline.RichMarkdown({ text: ["前面一段。", "```chart\n{not json\n```", "```mermaid\n这不是流程图\n```", "后面一段。"].join("\n\n") }))
     const mermaidIsland = host.querySelector("[data-island^='mermaid:']") as HTMLElement

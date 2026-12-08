@@ -25,6 +25,7 @@ import { TopbarRight } from "../src/renderer/shell/topbar"
 import { RailAccountMenu } from "../src/renderer/shell/rail-menu"
 import { putProblem } from "../src/renderer/codepuppy-ui/problems"
 import { ActivityPill } from "../src/renderer/features/activity"
+import { RichMarkdown } from "../src/renderer/features/timeline"
 import { SessionDock } from "../src/renderer/features/session-dock"
 import { Tooltip } from "../src/renderer/codepuppy-ui/Tooltip"
 import { setAutomationOpen } from "../src/renderer/automations/automation-state"
@@ -383,6 +384,19 @@ function Page(): JSX.Element {
         <MemoryRouter root={(p) => <><AutomationPanel serverKey={() => "sidecar"} />{p.children}</>}>
           <Route path="*" component={() => <div />} />
         </MemoryRouter>
+      </Chrome>
+    )
+  }
+  if (scene === "rich-chart") {
+    // #timeline-rich-blocks 的图表块:生产 RichMarkdown(图表外框 + 关键数字 + 图),放进生产外框的对话主区宽度里。
+    const chart = '```chart\n{"type":"bar","title":"各地区毛利率","labels":["7 月","8 月","9 月"],"series":[{"name":"华东","values":[39.6,38.9,38.2]},{"name":"华南","values":[39.7,40.1,40.6]},{"name":"华北","values":[39.6,39.8,39.9]},{"name":"西南","values":[41.8,43.6,45.0]}],"unit":"%","max":50}\n```'
+    return (
+      <Chrome title="季度经营分析报告" sidebar>
+        <div class="pv-thread" style={{ padding: "24px", overflow: "auto" }}>
+          <div style={{ "max-width": "720px", margin: "0 auto", width: "100%" }}>
+            <RichMarkdown text={chart} />
+          </div>
+        </div>
       </Chrome>
     )
   }

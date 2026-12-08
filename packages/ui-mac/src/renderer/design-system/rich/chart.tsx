@@ -2,20 +2,69 @@
 // 图表对读屏是一张带标题的图,同时附一张隐藏的数据表,数字可被逐格读到。
 import { createMemo, For, Show, type JSX } from "solid-js"
 import { areaPath, barRects, bandCenter, chartColor, donutArcs, formatValue, linePath, niceScale, valueY, type Plot } from "./chart-geometry"
+import { Icon } from "../icons"
 
 export type ChartKind = "bar" | "line" | "area" | "donut"
 export type ChartSeriesData = { name: string; values: ReadonlyArray<number> }
 
 const WIDTH = 600
 
-export function Chart(props: { type: ChartKind; labels: ReadonlyArray<string>; series: ReadonlyArray<ChartSeriesData>; title?: string; unit?: string; max?: number; height?: number }) {
+/**
+ * 图表上方的关键数字(#timeline-rich-blocks `.ui-kpi`):每个系列的最新值,以及比上一个点涨了(↗)还是跌了(↘)多少。
+ * 色块与系列名同时充当图例。环形图与只有一个点的系列没有「上一个点」,不给涨跌。
+ */
+function ChartSummary(props: { series: ReadonlyArray<ChartSeriesData>; unit?: string }) {
+  return (
+    <div class="ui-chart-kpis">
+      <For each={props.series}>
+        {(series, i) => {
+          const last = () => series.values.at(-1)
+          const change = () => (series.values.length > 1 ? last()! - series.values.at(-2)! : 0)
+          return (
+            <Show when={last() !== undefined}>
+              <div class="ui-kpi">
+                <span class="k">
+                  <i class="sw" style={{ background: chartColor(i()) }} />
+                  {series.name}
+                </span>
+                <span class="v">{formatValue(last()!, props.unit)}</span>
+                <Show when={change() !== 0}>
+                  <span class={`dt ${change() > 0 ? "up" : "down"}`} aria-label={`${change() > 0 ? "比上一个点高" : "比上一个点低"} ${formatValue(Math.abs(change()))}`}>
+                    <Icon name={change() > 0 ? "arrow-up-right" : "arrow-down-right"} size={12} />
+                    {formatValue(Math.abs(change()))}
+                  </span>
+                </Show>
+              </div>
+            </Show>
+          )
+        }}
+      </For>
+    </div>
+  )
+}
+
+export function Chart(props: {
+  type: ChartKind
+  labels: ReadonlyArray<string>
+  series: ReadonlyArray<ChartSeriesData>
+  title?: string
+  unit?: string
+  max?: number
+  height?: number
+  /** 在图上方给出关键数字(各系列最新值与涨跌);给了就不再画单独的图例。环形图不适用。 */
+  summary?: boolean
+}) {
   const height = () => props.height ?? 220
   const label = () => props.title ?? "图表"
-  const showLegend = () => props.type === "donut" || props.series.length > 1
+  const summary = () => props.summary === true && props.type !== "donut"
+  const showLegend = () => !summary() && (props.type === "donut" || props.series.length > 1)
   const legend = () =>
     props.type === "donut" ? props.labels.map((name, i) => ({ name, color: chartColor(i) })) : props.series.map((s, i) => ({ name: s.name, color: chartColor(i) }))
   return (
     <figure class="ui-chart-fig">
+      <Show when={summary()}>
+        <ChartSummary series={props.series} unit={props.unit} />
+      </Show>
       <svg class="ui-chart" viewBox={`0 0 ${WIDTH} ${height()}`} width="100%" role="img" aria-label={label()}>
         <Show when={props.type === "donut"} fallback={<Cartesian {...props} height={height()} />}>
           <Donut labels={props.labels} values={props.series[0]?.values ?? []} unit={props.unit} height={height()} />

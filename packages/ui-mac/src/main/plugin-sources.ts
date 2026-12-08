@@ -4,7 +4,7 @@ import { posix, join } from "node:path"
 import { readdir, lstat, readFile, readlink } from "node:fs/promises"
 import { gunzip } from "node:zlib"
 import { readMarketplace, convertPluginTree, convertMcpServerDefinition, PLUGIN_NPM_REGISTRY } from "@codepuppy/kernel"
-import type { Capture, CommandPluginSource, Json, LinkedNode, MarketplaceEntry, Source, TreeNode, PluginPackageV2, Text } from "@codepuppy/kernel"
+import type { Capture, CommandPluginSource, ConnectorSetup, Json, LinkedNode, MarketplaceEntry, Source, TreeNode, PluginPackageV2, Text } from "@codepuppy/kernel"
 import { canonicalJson, pluginRelativePath } from "@codepuppy/kernel"
 import type { CommandSourceBinding } from "../shared/installed-plugin-package"
 import { sourceCommandFailure } from "../shared/plugin-install"
@@ -27,14 +27,20 @@ export type CandidateV1 = {
   runs?: "local" | "cloud"
   /** #2000: the user must sign in or enter a key or setting before it works. */
   needsLogin?: boolean
+  /** #2000: the app, add-on and last user step a local connector in it needs, as its catalog entry declares (kernel revision 6). */
+  setup?: ConnectorSetup
   upstream: { repository?: string; commit?: string; path?: string; serverName?: string; version?: string; npm?: string }
 }
-/** #2000: `runs` / `needsLogin` read from the package install would produce; a package with no entries says neither. */
-export function candidateRuntime(pkg: Pick<PluginPackageV2, "entries" | "secrets">): Pick<CandidateV1, "runs" | "needsLogin"> {
+/**
+ * #2000: `runs` / `needsLogin` read from the package install would produce, and the `setup` its local connector declares; a
+ * package with no entries says none of them.
+ */
+export function candidateRuntime(pkg: Pick<PluginPackageV2, "entries" | "secrets">): Pick<CandidateV1, "runs" | "needsLogin" | "setup"> {
   if (!pkg.entries.length) return {}
   const hosted = pkg.entries.some((entry) => entry.kind === "cloud" || (entry.kind === "mcp" && entry.transport !== "stdio"))
   const login = pkg.secrets.length > 0 || pkg.entries.some((entry) => entry.kind === "mcp" && entry.transport !== "stdio" && !!entry.oauth && entry.oauth.required)
-  return { runs: hosted ? "cloud" : "local", needsLogin: login }
+  const setup = pkg.entries.find((entry) => entry.kind === "mcp" && entry.transport === "stdio" && entry.setup)
+  return { runs: hosted ? "cloud" : "local", needsLogin: login, ...(setup?.kind === "mcp" && setup.transport === "stdio" && setup.setup ? { setup: setup.setup } : {}) }
 }
 export type SourceSearchResultV1 = { searchId: string; query: string; sources: SourceStatusV1[]; candidates: CandidateV1[] }
 export const PLUGIN_SOURCE_ORDER: readonly PluginSourceIdV1[] = ["catalog", "claude-marketplace", "codex-marketplace", "opencode-npm", "mcp-registry"]
@@ -859,9 +865,9 @@ function relevance(name: string, display: string, description: string, query: st
   const target = query.trim().toLowerCase()
   if (!target) return 1
   const names = [name.toLowerCase(), display.toLowerCase()]
-  // A namespaced name (`io.github.owner/blender`) matches exactly on its last segment.
+  // A namespaced name (`io.github.owner/sketchpad`) matches exactly on its last segment.
   if (names.some((value) => value === target || value.split("/").at(-1) === target)) return 4
-  // #2000: a whole word (`blender-mcp`) before letters inside another word (`willitblender`).
+  // #2000: a whole word (`sketchpad-mcp`) before letters inside another word (`mysketchpad`).
   if (names.some((value) => value.split(/[^\p{L}\p{N}]+/u).includes(target))) return 3
   if (names.some((value) => value.includes(target))) return 2
   return description.toLowerCase().includes(target) ? 1 : 0

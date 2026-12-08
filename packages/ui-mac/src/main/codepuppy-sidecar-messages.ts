@@ -15,6 +15,7 @@ import { decodeDiagnosticsReport, type ExtensionDiagnosticsReport } from "../sha
 import type { PackageAuthorizationResultV1 } from "../shared/package-admission"
 import { isInstallOutcomeV1, type InstallOutcomeV1, type CreatedPluginDraftV1 } from "../shared/plugin-install"
 import type { SourceSearchResultV1, CandidateV1, SourceStatusV1, PluginSourceIdV1 } from "./plugin-sources"
+import { validConnectorSetup } from "@codepuppy/kernel"
 import type { ToolPolicyPartition, ToolPolicyRecord } from "../../../schema/src/codepuppy-tool-policy"
 import { NATIVE_FILE_KINDS, type NativeFileRef, type NativeFileSource, type NativeFileState } from "../../../schema/src/codepuppy-project-config"
 import type { PackageManagerExecutionLease, PreparedShellExecution } from "@opencode/plugin/codepuppy-package-manager"
@@ -894,6 +895,7 @@ export function parseSourcesSearchReply(input: unknown): SourcesSearchReply | un
           "publisher",
           "runs",
           "needsLogin",
+          "setup",
           "upstream",
         ])
       )
@@ -901,6 +903,7 @@ export function parseSourcesSearchReply(input: unknown): SourcesSearchReply | un
       if (item.sameAs !== undefined && typeof item.sameAs !== "string") return false
       if (item.runs !== undefined && item.runs !== "local" && item.runs !== "cloud") return false
       if (item.needsLogin !== undefined && typeof item.needsLogin !== "boolean") return false
+      if (item.setup !== undefined && !validConnectorSetup(item.setup)) return false
       if (
         item.installed !== undefined &&
         (!isRecord(item.installed) ||

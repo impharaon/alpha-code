@@ -1132,3 +1132,13 @@ test("#2000 registry, npm and marketplace candidates from an earlier app run res
   // Only the official indexes resolve; an ID that was never a coordinate stays unknown.
   expect(await restarted.installSubjectFor("cand_invented")).toEqual({ ok: false, code: "unknown_entry" })
 })
+
+// #2000 (owner 2026-12-08): a catalog connector's candidate carries the `setup` its local entry declares, so the assistant can
+// install the app and add-on after installing it and tell the user the last step. Any app: the fixture is a made-up one.
+test("#2000 a candidate carries its local connector's setup; a package without one says none", async () => {
+  const { candidateRuntime } = await sourcesModule()
+  const setup = { app: { name: "Sketchpad", bundle: "Sketchpad.app", brewCask: "sketchpad" }, addon: { command: ["uvx", "sketchpad-mcp==1.0.0", "install-addon"] }, finalStep: "打开 Sketchpad，在「设置 › 插件」里勾选「Sketchpad MCP」。" }
+  const stdio = { id: "mcp:sketchpad", kind: "mcp", sourcePath: "s.json", sourceName: "sketchpad", transport: "stdio", command: [["uvx"], ["sketchpad-mcp==1.0.0"]], environment: {} } as const
+  expect(candidateRuntime({ entries: [{ ...stdio, setup }], secrets: [] } as never)).toEqual({ runs: "local", needsLogin: false, setup })
+  expect(candidateRuntime({ entries: [stdio], secrets: [] } as never)).toEqual({ runs: "local", needsLogin: false })
+})

@@ -2699,7 +2699,7 @@ describe("#1560 会话内发送:显式选择的模型随消息与命令发出,�
   })
 
   /* r1(编排器裁定 (c)):显式选择在本次运行内按会话记住 —— 首页的选择带进它新建的会话,离开再回来仍算
-     显式。两臂都用生产宿主同形的卸载→重挂(SessionComposerMount 按身份 keyed),会话模型的服务端真值
+     显式。两臂都用卸载→重挂(会话模型挂上时读),会话模型的服务端真值
      由 contract 的 current/switch 按会话保存,与 startChat 建会话时写进去的模型同口径。 */
   const SRV = "srv-1560"
   function sessionWorld(initial: Record<string, ModelRef>) {
@@ -2899,10 +2899,10 @@ describe("REQ-125 C558 composer draft capture/restore contract", () => {
   })
 })
 
-// REQ-125 C558 复审第4轮 Major(根修):composer 实例按身份 keyed —— 身份切换=旧实例卸载(用自身
-// keyed 键捕获)+ 新实例挂载(restore 新身份)。键与实例生命周期一致,消除「键定格 A、目录响应式
-// 切 B」的分裂。对真实 SessionComposerMount(内挂真实 CodePuppyComposer)验复审点名的三个序。
-describe("REQ-125 C558 SessionComposerMount 按身份 keyed:切会话草稿正确归属", () => {
+// REQ-125 C558 复审第4轮 Major:切会话后继续编辑,草稿必须落在正在编辑的那个会话的键下(消除「键定格 A、目录响应式
+// 切 B」的分裂)。#2000 F6 起同一服务器上切会话不重挂输入框:离开的草稿按自己的键换出、到达的换入,卸载时按此刻装着的
+// 那份的键存。对真实 SessionComposerMount(内挂真实 CodePuppyComposer)验复审点名的三个序。
+describe("REQ-125 C558 SessionComposerMount:切会话草稿正确归属", () => {
   const identityFor = (sessionID: string) => ({ serverKey: "sidecar", directory: "/ws", sessionID })
   const dockApi = {
     running: () => false,
@@ -2943,11 +2943,11 @@ describe("REQ-125 C558 SessionComposerMount 按身份 keyed:切会话草稿正�
     expect(taA).not.toBeNull()
     type(taA, "A-draft")
     await flush()
-    setIdentity(identityFor("B")) // keyed 重挂:旧 A 实例卸载(捕获 A-draft@keyA)+ 新 B 实例挂载
+    setIdentity(identityFor("B")) // 同一个输入框:A-draft 换出存进 keyA,B 的(无)换入
     await flush()
     const taB = ta(mounted.host)!
-    expect(taB).not.toBe(taA) // 已是新实例的 textarea
-    expect(taB.value).toBe("") // B 首挂:无暂存
+    expect(taB).toBe(taA) // 没有重挂
+    expect(taB.value).toBe("") // B 无暂存
     type(taB, "B-draft") // 继续在 B 编辑(根修前会误入 A 键)
     await flush()
     mounted.dispose() // 卸载 B 实例 → 捕获 B-draft@keyB
@@ -2989,7 +2989,7 @@ describe("REQ-125 C558 SessionComposerMount 按身份 keyed:切会话草稿正�
     mounted.dispose()
   })
 
-  test("④ #862 同身份 edit revision 重挂 composer 并预填原消息,旧未发草稿仍按身份暂存", async () => {
+  test("④ #862 同身份 edit revision 在原输入框里预填原消息,旧未发草稿仍按身份暂存", async () => {
     installApi()
     const drafts = createComposerDraftStash()
     const identity = () => identityFor("A")
@@ -3014,7 +3014,7 @@ describe("REQ-125 C558 SessionComposerMount 按身份 keyed:切会话草稿正�
     setEditRequest({ identityKey: key, revision: 1, text: "历史消息原文" })
     await flush()
     const edited = ta(mounted.host)!
-    expect(edited).not.toBe(original)
+    expect(edited).toBe(original)
     expect(edited.value).toBe("历史消息原文")
     expect(drafts.restore(key)?.text).toBe("尚未发送的草稿")
     mounted.dispose()
@@ -3057,6 +3057,74 @@ describe("REQ-125 C558 SessionComposerMount 按身份 keyed:切会话草稿正�
     expect(original.value).toBe("正在输入的草稿")
     mounted.dispose()
   })
+
+  /** 模型链走到底(目录就绪探针 / 清单 / 会话当前模型都答,会话模型是平台模型):发送门要等账户状态,开了就说明这一轮账户已判完。 */
+  function readyWorld() {
+    const prompts: Array<Record<string, unknown>> = []
+    const client = {
+      command: { list: async () => ({ data: [] }) },
+      session: { promptAsync: async (args: Record<string, unknown>) => (prompts.push(args), {}) },
+      v2: {
+        provider: { get: async () => ({ data: { data: { id: CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID } } }) },
+        model: { list: async () => ({ data: { data: platformModels } }) },
+        session: {
+          get: async ({ sessionID }: { sessionID: string }) => ({
+            data: { data: { id: sessionID, model: { providerID: catalog.platformProvider.id, id: catalog.platformModels[0]!.id }, agent: undefined } },
+          }),
+          switchModel: async () => ({}),
+        },
+      },
+    }
+    return { prompts, projects: { ...projects, sdk: () => engineClientOf(client) as never } satisfies CodePuppyProjectsApi }
+  }
+  async function typeUntilSendable(host: HTMLElement, value: string) {
+    type(ta(host)!, value)
+    await waitFor(() => expect(host.querySelector<HTMLButtonElement>(".a-comp-send")!.disabled).toBe(false))
+  }
+
+  // #2000 F6:切会话时输入框用账户的共享现值,不再为自己去问 main —— 哪怕上次取到已过去半分钟。
+  // 红在 c5f1408d28:每切一次会话输入框就重挂、模型链从头走,共享现值超过 30 秒就再取一次。
+  test("⑥ #2000 切会话不取账户摘要:A→B→A 只有第一次挂上时取过", async () => {
+    let summaryReads = 0
+    installApi({ account: async () => (summaryReads++, summary) })
+    const world = readyWorld()
+    const [identity, setIdentity] = createSignal(identityFor("A"))
+    const mounted = mount(() => createComponent(SessionComposerMount, { identity, projects: world.projects, dock: dockApi, drafts: createComposerDraftStash() }))
+    await typeUntilSendable(mounted.host, "A")
+    expect(summaryReads).toBe(1)
+    try {
+      setSystemTime(new Date(Date.now() + 31_000))
+      setIdentity(identityFor("B"))
+      await typeUntilSendable(mounted.host, "B")
+      setIdentity(identityFor("A"))
+      await typeUntilSendable(mounted.host, "A again")
+    } finally {
+      setSystemTime()
+    }
+    expect(summaryReads).toBe(1)
+    mounted.dispose()
+  })
+
+  // #2000 F6:A 的发送还在途时换到 B —— 这条话仍发给 A,落定时也不动 B 的输入框。
+  // 红在 c5f1408d28:发送过了审核才读会话,读到的已是 B,A 的话发进了 B。
+  test("⑦ #2000 A 的发送在途时换到 B:话发给 A,B 的草稿原样", async () => {
+    const moderation = deferred<boolean>()
+    installApi({ moderation: () => moderation.promise })
+    const world = readyWorld()
+    const [identity, setIdentity] = createSignal(identityFor("A"))
+    const mounted = mount(() => createComponent(SessionComposerMount, { identity, projects: world.projects, dock: dockApi, drafts: createComposerDraftStash() }))
+    await typeUntilSendable(mounted.host, "发给 A 的话")
+    mounted.host.querySelector<HTMLButtonElement>(".a-comp-send")!.click()
+    await flush()
+    setIdentity(identityFor("B"))
+    await typeUntilSendable(mounted.host, "B 的草稿")
+    moderation.resolve(false)
+    await waitFor(() => expect(world.prompts).toHaveLength(1))
+    expect(world.prompts[0]).toMatchObject({ sessionID: "A" })
+    await flush()
+    expect(ta(mounted.host)!.value).toBe("B 的草稿")
+    mounted.dispose()
+  })
 })
 
 /* ── #570 档位的作用域是「一个会话」,不是「这个 app」────────────────────────────────────
@@ -3067,7 +3135,7 @@ describe("REQ-125 C558 SessionComposerMount 按身份 keyed:切会话草稿正�
    判据只认用户看得见 / 引擎收得到的那两样:**渲染出来的 chip** 与 **promptAsync 真实载荷里的
    agent 字段**。档位一律经生产写入口打开(Shift+Tab,codepuppy-composer 的 onKey),不直接调
    setComposerAgent —— 只驱动内层 signal 的话,分流层被绕过也照样绿。会话切换走生产的
-   SessionComposerMount(按身份 keyed 重挂),不自己拼一条等价链。
+   SessionComposerMount(同一服务器不重挂,档位随会话身份换),不自己拼一条等价链。
 
    变异验证(三条都实跑过,每条各只打掉一处):删掉 codepuppy-composer 里 adopt/release 那段
    createEffect ⇒ ①② 红(54 pass / 2 fail);删掉首页发送后的 `seedComposerAgentScope` ⇒ ③ 红;
@@ -3091,6 +3159,8 @@ describe("#570 档位按会话归属:切会话不把上一个会话的档位带�
    *  卡在「正在同步」——发送门开不了,就什么行为都断不到。 */
   function scopedSdk() {
     const promptAsyncCalls: Array<Record<string, unknown>> = []
+    /** 输入框读「会话当前模型」的会话(换到哪个会话,模型链就读哪个):换会话后据此确认输入框已在那个会话上。 */
+    const modelReads: string[] = []
     const client = {
       command: { list: async () => ({ data: [] }) },
       session: {
@@ -3106,20 +3176,23 @@ describe("#570 档位按会话归属:切会话不把上一个会话的档位带�
         },
         model: { list: async () => ({ data: { data: platformModels } }) },
         session: {
-          get: async ({ sessionID }: { sessionID: string }) => ({
-            data: {
+          get: async ({ sessionID }: { sessionID: string }) => (
+            modelReads.push(sessionID),
+            {
               data: {
-                id: sessionID,
-                model: { providerID: catalog.platformProvider.id, id: catalog.platformModels[0]!.id },
-                agent: undefined,
+                data: {
+                  id: sessionID,
+                  model: { providerID: catalog.platformProvider.id, id: catalog.platformModels[0]!.id },
+                  agent: undefined,
+                },
               },
-            },
-          }),
+            }
+          ),
           switchModel: async () => ({}),
         },
       },
     }
-    return { client, promptAsyncCalls }
+    return { client, promptAsyncCalls, modelReads }
   }
 
   const startedChats: Array<{ agent: string | undefined }> = []
@@ -3171,7 +3244,7 @@ describe("#570 档位按会话归属:切会话不把上一个会话的档位带�
     shiftTab(ta(mounted.host)) // 生产写入口:Shift+Tab 切计划模式
     await waitFor(() => expect(planChip(mounted.host)?.textContent).toContain(zh["codepuppy.composer.plan"]))
 
-    setIdentity(identityFor("B")) // 侧栏切会话 = 按身份 keyed 重挂
+    setIdentity(identityFor("B")) // 侧栏切会话(同一个输入框换到 B)
     await waitFor(() => expect(ta(mounted.host)).not.toBeNull())
 
     expect(planChip(mounted.host)).toBeNull() // 用户看得见的那一半
@@ -3361,7 +3434,7 @@ describe("#570 档位按会话归属:切会话不把上一个会话的档位带�
 
       await pickReadonly(mounted.host)
 
-      setIdentity(identityFor("B")) // 侧栏切会话 = 按身份 keyed 重挂
+      setIdentity(identityFor("B")) // 侧栏切会话(同一个输入框换到 B)
       await waitFor(() => expect(ta(mounted.host)).not.toBeNull())
 
       // 用户看得见的那一半
@@ -3777,24 +3850,22 @@ describe("#570 档位按会话归属:切会话不把上一个会话的档位带�
       await waitFor(() => expect(planChip(mounted.host)).not.toBeNull())
     }
 
-    // 回 P1 与回程同理:P33 的 chip 也是「计划」,等不到态变化,只能等 keyed 重挂真的换掉节点 ——
-    // 否则读到的是 P33 的 DOM,一个照旧淘汰的实现会假绿。
-    const beforeBack = ta(mounted.host)
+    // 回 P1 与回程同理:P33 的 chip 也是「计划」,等不到态变化,只能等输入框真的换到 P1(它去读了 P1 的当前模型)——
+    // 否则读到的是 P33 的状态,一个照旧淘汰的实现会假绿。
     setIdentity(identityFor("P1"))
-    await waitFor(() => expect(ta(mounted.host) === beforeBack).toBe(false))
+    await waitFor(() => expect(sdk.modelReads.at(-1)).toBe("P1"))
     expect(planChip(mounted.host)).not.toBeNull() // 用户看得见的那一半
     await sendVia(mounted.host, "回到第一个会话") // 引擎收得到的那一半
     await waitFor(() => expect(sdk.promptAsyncCalls).toHaveLength(1))
     expect(sdk.promptAsyncCalls[0]).toMatchObject({ sessionID: "P1", agent: "plan" })
 
     // 回程逐个核对:33 条登记全在,不是只保住了被点名的那一条。回程相邻两个会话的 chip 态相同,
-    // 「等 chip 变化」在这里等不到任何东西 —— 换成等**那个 textarea 节点被换掉**(按身份 keyed
-    // 重挂的真实产物),否则读到的可能还是上一个会话的 DOM,断言就成了自欺。
+    // 「等 chip 变化」在这里等不到任何东西 —— 换成等**输入框去读了那个会话的当前模型**(它换到那个会话的真实产物),
+    // 否则读到的可能还是上一个会话的状态,断言就成了自欺。
     const lost: string[] = []
     for (let n = 33; n >= 1; n--) {
-      const before = ta(mounted.host)
       setIdentity(identityFor(`P${n}`))
-      await waitFor(() => expect(ta(mounted.host) === before).toBe(false))
+      await waitFor(() => expect(sdk.modelReads.at(-1)).toBe(`P${n}`))
       if (planChip(mounted.host) === null) lost.push(`P${n}`)
     }
     expect(lost).toEqual([])
@@ -6134,7 +6205,7 @@ describe("#1959 / #1947 窗口级输入框通道:首页与会话页输入框都�
     expect(opened, "回车没有打开选中的会话 —— 本次测量作废").toEqual(["B"])
     expect(document.activeElement === oldComposer, "旧会话的输入框把焦点请求吃掉了").toBe(false)
     routed.resolve()
-    await waitFor(() => expect(textarea(workspace.host) === oldComposer, "会话没有换成 B").toBe(false))
+    // #2000 F6:同一服务器上换会话不重挂,还是这个输入框 —— 换到 B 之后它以 B 登记,才接得到这次聚焦。
     await waitFor(() => expect(document.activeElement === textarea(workspace.host), "打开的会话输入框没有拿到焦点").toBe(true))
     await flush()
     expect(document.activeElement === textarea(workspace.host), "面板关闭后焦点被抢回").toBe(true)

@@ -67,6 +67,7 @@ import { stageImageSend } from "./pending-image-sends"
 import type { CodePuppyProjectsApi } from "../sidebar/use-projects"
 import { promptSubmission, type PromptSubmission } from "../services/engine-client"
 import type { AuthState } from "../../preload/types"
+import type { ComposerDraftSnapshot } from "./new-session-draft-stash"
 import {
   adoptComposerAgentScope,
   adoptComposerPermScope,
@@ -929,6 +930,10 @@ export type ComposerSessionDockApi = {
  *  身份不成立时宁可什么都不做,也不要拿一个猜出来的 server 当落点。 */
 export type ComposerSubmission = { serverKey: string | undefined; directory: string }
 
+/** #2000 F6:换草稿口 —— 交出输入框眼下这份草稿、装上 `next`(缺席 = 空草稿),输入框本身不重挂。
+ *  交出 undefined = 眼下这份正是在途、没改过的那次提交(与卸载时同一判据:不暂存,免得回来时已发的文字又复活)。 */
+export type ComposerDraftSwap = (next: ComposerDraftSnapshot | undefined) => ComposerDraftSnapshot | undefined
+
 export type CodePuppyComposerProps = {
   mode: "home" | "session"
   projects: CodePuppyProjectsApi
@@ -979,6 +984,8 @@ export type CodePuppyComposerProps = {
    *  **拦住**会导致重挂的操作(切目录)并明确提示,而不是让用户对着一个暂时空着的附件区发愣。
    *  (#663 起内容本身不会因重挂而丢:在途工单随草稿快照移交,见 `initialPendingReads`。) */
   onAttachmentReadPending?: (pending: boolean) => void
+  /** #2000 F6:会话页切会话不重挂输入框,宿主经这个口换草稿(见 `ComposerDraftSwap`)。缺席 = 草稿只随挂载 / 卸载进出。 */
+  registerDraftSwap?: (swap: ComposerDraftSwap) => void
   /** 界面优化 BR-04:托盘里的项目选择器(首页 / 新对话页的 `CodePuppyWorkspaceChip`)。缺席 = 项目固定
    *  (对话页),托盘里只写项目名,不带箭头。 */
   workspaceChip?: JSX.Element
@@ -1038,6 +1045,8 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
     })
   // #663:本实例是否已卸载。异步读盘 settle 时据此让位 —— 已卸载的实例不写暂存、不弹 toast。
   let disposed = false
+  // #2000 F6:输入框里这份草稿的代号;换草稿就前进。在途的发送落定时据此判断草稿还是不是它的。
+  let draftEpoch = 0
   const [text, setText] = createSignal(props.initialText ?? "")
   const [sending, setSending] = createSignal(false)
   // REQ-160 AC2(`#1353`):本机词表命中、因而没有发给引擎的那一段正文。
@@ -1140,6 +1149,8 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
     for (const id of durationPending)
       if (!present.has(id)) {
         durationPending.delete(id)
+        // #2000 F6:附件随草稿换走又换回来时再问一次。
+        durationRequested.delete(id)
         window.api.attachments.cancelMediaDuration(id)
       }
   })
@@ -1218,7 +1229,8 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
     setAttachmentReads((n) => n + 1)
     inflightReads.add(read)
     void read.then((result) => {
-      inflightReads.delete(read)
+      // #2000 F6:换草稿时工单随草稿交出去了 —— 由草稿回来时重新认领的那一次并入。
+      if (!inflightReads.delete(read)) return
       setAttachmentReads((n) => n - 1)
       if (disposed) return
       const merged = mergeAttachments(attachments(), result.accepted)
@@ -1247,6 +1259,32 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
   // #663:接手上一实例交下来的在途工单(离开 draft 时随草稿快照移交)。已经 settle 的照接 ——
   // promise 记着结果,接手即并入;「读完时正好没人活着」因此不再是丢失,只是晚一点并进来。
   props.initialPendingReads?.forEach(trackRead)
+  const swapDraft: ComposerDraftSwap = (next) => {
+    const outgoing =
+      sending() && text() === submittedText
+        ? undefined
+        : { text: text(), mentions: mentions(), attachments: attachments(), pendingReads: [...inflightReads] }
+    draftEpoch++
+    inflightReads.clear()
+    submittedText = undefined
+    pendingSubmission = undefined
+    pasteSeq = 0
+    const value = next?.text ?? ""
+    // 先让 textarea 的值与光标落到新草稿末尾(补全菜单按光标判触发词),与新挂上的输入框同一起点。
+    if (taRef) {
+      taRef.value = value
+      taRef.setSelectionRange(value.length, value.length)
+    }
+    setAttachmentReads(0)
+    setSending(false)
+    setBlockedSend(undefined)
+    setText(value)
+    setMentions([...(next?.mentions ?? [])])
+    setAttachments([...(next?.attachments ?? [])])
+    next?.pendingReads.forEach(trackRead)
+    return outgoing
+  }
+  props.registerDraftSwap?.(swapDraft)
   const removeAttachment = (id: string) => setAttachments((xs) => xs.filter((a) => a.id !== id))
   /** 失败卡的「重试」:拿留着的原文件重走一遍读盘 / 暂存(仍是用户这一次点击发起的)。 */
   const retryAttachment = (id: string) => {
@@ -1269,8 +1307,8 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
      **跟着人跑**:在会话 A 开「计划」、点侧栏进会话 B,B 的 chip 照样显示「计划」,B 的下一条
      消息也真的以 agent=plan 发出。这里把作用域接上:进一个会话就接管它自己的档位(没开过 =
      默认 build),离开就把当前档位交还给它。home 按 draftId 登记;无草稿身份才回默认。
-     用 createEffect 而不是 onMount:生产的会话 composer 由 SessionComposerMount 按身份 keyed
-     重挂,但同一实例内 sessionID 换代(模型链已按此换代)也必须换档位 —— 两种都盖住。
+     用 createEffect 而不是 onMount:生产的会话 composer 在同一服务器上切会话不重挂(#2000 F6),
+     同一实例内 sessionID 换代(模型链已按此换代)就必须换档位;换服务器时重挂,两种都盖住。
 
      #884:已建会话的只读档(perm)走**同一把钥匙、同一处 adopt/release**。它不跟上就等于上面白改 ——
      `buildPromptRequest` 里 readonly 强制 codepuppy-readonly 并压过手选档位,只读档跨会话粘连时
@@ -1709,7 +1747,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
           let recovering = false
           const classify = (summary: Awaited<ReturnType<typeof readSummary>>) =>
             summary.status === "error" ? ("recovering" as const) : accountResultState(summary.data)
-          // #2000 F6:第一次读可以用刚取到的共享现值(每次切会话都会重新挂上输入框);重试一定重新取。
+          // #2000 F6:第一次读用共享现值(挂上、切会话都会把这条链走一遍,不为它再取);重试一定重新取。
           function readSummary(attempt: number) {
             return readState(attempt === 1 ? currentAccountSummary() : readAccountSummary())
           }
@@ -2039,6 +2077,11 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
       props.onNeedWorkspace?.()
       return
     }
+    // #2000 F6:会话页输入框跨会话不重挂 —— 这次发送属于按下发送这一刻的会话,在途换了会话也不改投;落定后清草稿、
+    // 复位发送态只对这一份草稿做,换走了就不碰换上来的那份。
+    const submittedSessionID = props.sessionID?.()
+    const epoch = draftEpoch
+    const ownDraft = () => epoch === draftEpoch
     if (runtimeUnavailable()) {
       pushToast({ kind: "info", title: t("codepuppy.composer.modelStateReading"), detail: t("codepuppy.composer.modelStateDetail") })
       return
@@ -2164,7 +2207,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
       if (interrupted()) return
       const sentComments = matchedCommand ? undefined : commentBlock
       if (await window.api.moderation.check(sentComments ? `${body}\n${sentComments}` : body)) {
-        setBlockedSend({ body, comments: sentComments })
+        if (ownDraft()) setBlockedSend({ body, comments: sentComments })
         return
       }
       await whenSettled(submittedServerKey, dir)
@@ -2233,7 +2276,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
       }
       // session 模式
       const c = props.projects.sdk()
-      const sid = props.sessionID?.()
+      const sid = submittedSessionID
       if (!c || !sid) {
         pushToast({ kind: "error", title: t("codepuppy.composer.sessionPending") })
         return
@@ -2267,8 +2310,10 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
             ...(typeof assistantMessageID === "string" && assistantMessageID ? { assistantMessageID } : {}),
             ...(slashSource ? { source: slashSource } : {}),
           })
-          setText("")
-          setMentions([])
+          if (ownDraft()) {
+            setText("")
+            setMentions([])
+          }
           return
         }
       }
@@ -2310,10 +2355,11 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
         if (!interrupted()) pushToast({ kind: "error", title: t("codepuppy.composer.sendFailed") })
         return
       }
-      // 引擎已确认受理:换血打断也照常清草稿(受理是事实;留着草稿,再按一次就是重复发送)。
-      pendingSubmission = undefined
       // `#1958`:只清发送那一刻拍下、且此后没被改过的评论;失败或中断走不到这里,评论保留可再发。
       if (commentsKey) sessionReviewComments.consume(commentsKey, claim)
+      if (!ownDraft()) return
+      // 引擎已确认受理:换血打断也照常清草稿(受理是事实;留着草稿,再按一次就是重复发送)。
+      pendingSubmission = undefined
       setBlockedSend(undefined)
       setText("")
       setMentions([])
@@ -2322,8 +2368,10 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
     } catch {
       if (!interrupted()) pushToast({ kind: "error", title: t("codepuppy.composer.sendFailed") })
     } finally {
-      setSending(false)
-      submittedText = undefined // 落定后复位:成功已清空、失败保留,此后一律按草稿捕获
+      if (ownDraft()) {
+        setSending(false)
+        submittedText = undefined // 落定后复位:成功已清空、失败保留,此后一律按草稿捕获
+      }
     }
   }
 

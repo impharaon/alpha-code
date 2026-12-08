@@ -1359,6 +1359,8 @@ export const layer = (options?: Options) =>
         }),
         add: Effect.fn("MCP.add")(function* (server, config) {
           const name = ServerName.make(server)
+          // codepuppy(#2000 F3): the same definition again changes nothing, so it rebuilds nothing (the desktop re-adds on every convergence).
+          if (isDeepStrictEqual(overrides.get(name), config)) return
           overrides.set(name, config)
           yield* state.reload()
         }),

@@ -1819,3 +1819,28 @@ describe("#1994: an engine with no bootstrap keeps the upstream client name", ()
     }),
   )
 })
+
+// #2000 F3: the desktop re-adds every package connector on each convergence; the same definition again rebuilds nothing.
+// Red on 08c18a2c30: every add reloads the MCP state, so every registered transform (in the desktop: each extension's
+// mcp.transform) runs again although nothing changed.
+describe("#2000 F3: adding a server with the definition it already has", () => {
+  const pidFile = file("same.pid")
+  const definition = (extra: Record<string, string> = {}) => local({ CODEPUPPY_MCP_PID_FILE: pidFile, ...extra }, { disabled: true })
+  testEffect(mcpLayer({})).live("rebuilds nothing; a changed definition still does", () =>
+    Effect.gen(function* () {
+      const mcp = yield* Mcp.Service
+      yield* mcp.add("dynamic", definition())
+      let runs = 0
+      yield* mcp.transform(() => {
+        runs++
+      })
+      const before = runs
+
+      yield* mcp.add("dynamic", definition())
+      expect(runs).toBe(before)
+
+      yield* mcp.add("dynamic", definition({ CODEPUPPY_CHANGED: "1" }))
+      expect(runs).toBeGreaterThan(before)
+    }),
+  )
+})

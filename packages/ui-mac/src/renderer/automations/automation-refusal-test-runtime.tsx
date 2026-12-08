@@ -1,8 +1,8 @@
 // [#969] 「云档拒绝在用户那一行长什么样」闸门的 harness。
 //
-// 挂的是**生产 AutomationPanel** 本体(零替身)+ 真 `@solidjs/router`。替身只剩最外围的
+// 挂的是**生产自动化模式**本体(左栏 + 主区页面,零替身)+ 真 `@solidjs/router`。替身只剩最外围的
 // preload 桥 `window.api` —— renderer 侧一切 IPC 都从那里过,而 main 进程不在这个闸门里。
-// 于是判据能落在「`.codepuppy-auto-err` 里那串字符」这个**用户可观察结果**上,而不是某个信号的值
+// 于是判据能落在「错误行 / 设置行里那串字符」这个**用户可观察结果**上,而不是某个信号的值
 // 或源码文本(后两者修前就能绿)。
 //
 // 形制沿用同目录之外的既有 harness(upload-consent / shell-commands):由测试文件用生产
@@ -12,13 +12,12 @@
 // src/main 里走真实 `ipcMain.handle` 的用例守着;两端合起来才是完整链条。
 
 import { MemoryRouter, Route } from "@solidjs/router"
-import { createSignal, onCleanup, type JSX } from "solid-js"
+import { createSignal, onCleanup, Show, type JSX } from "solid-js"
 import { render } from "solid-js/web"
-import { AutomationPanel } from "./automation-panel"
-import { AutomationsSidebar } from "../features/automations"
+import { AutomationsPage, AutomationsSidebar } from "../features/automations"
 import { Toaster } from "../design-system"
 import { ToastViewport } from "../codepuppy-ui/Toast"
-import { registerAutomationRunOpener, registerRunArtifactOpener, setAutomationOpen, type RunArtifactOpener } from "./automation-state"
+import { automationOpen, registerAutomationRunOpener, registerRunArtifactOpener, setAutomationOpen, showAutomation, setAutomationFilter, type RunArtifactOpener } from "./automation-state"
 import { scheduleRefusalCopy } from "./schedule-refusal-copy"
 import { automationActionCopy } from "./schedule-refusal-copy"
 import { setLocale, t } from "../i18n"
@@ -60,6 +59,7 @@ const [authStartCalls, setAuthStartCalls] = createSignal(0)
 type RunNowResult = { ok: true } | { ok: false; code: string; reason: string }
 const [runNowResult, setRunNowResult] = createSignal<RunNowResult>({ ok: true })
 const [runNowCalls, setRunNowCalls] = createSignal<string[]>([])
+const [stopCalls, setStopCalls] = createSignal<string[]>([])
 type NlLlmResult = { ok: true; name: string; schedule: AutomationTask["schedule"]; prompt: string } | { ok: false; code: string; reason: string }
 const [nlLlmResult, setNlLlmResult] = createSignal<NlLlmResult>({ ok: false, code: "automation-parse-unavailable", reason: "unused" })
 
@@ -71,7 +71,7 @@ const [runListCalls, setRunListCalls] = createSignal<Array<[string, string]>>([]
 const EMPTY_RUN_LIST = { ok: true, entries: [], legacyFiles: [] }
 const [runListResult, setRunListResult] = createSignal<unknown>(EMPTY_RUN_LIST)
 
-export { authStartCalls, cloudArtifactCalls, cloudSyncCalls, loginItemCalls, pauseAllCalls, removeCalls, runListCalls, runNowCalls, saveCalls, toggleCalls }
+export { authStartCalls, cloudArtifactCalls, cloudSyncCalls, loginItemCalls, pauseAllCalls, removeCalls, runListCalls, runNowCalls, saveCalls, stopCalls, toggleCalls }
 
 /** [#1951] 排 `cloud.status(jobId)` 的返回值。 */
 export function queueCloudStatus(result: unknown): void {
@@ -171,10 +171,20 @@ export function installPreloadStub(): void {
       },
       pauseAll: async (paused: boolean) => {
         setPauseAllCalls((seen) => [...seen, paused])
+        // 跟 main 一样:做成了才记下暂停态。
+        if (pauseAllResult().ok) setPausedAll(paused)
         return pauseAllResult()
       },
       save: async (task: AutomationTask) => {
         setSaveCalls((seen) => [...seen, task])
+        // 跟 main 一样:存成了,清单里就是这一份(运行态沿用清单里原有的)。
+        if (saveResult().ok) {
+          setListedTasks((tasks) => {
+            const at = tasks.findIndex((item) => item.id === task.id)
+            const listed: ListedTask = { ...(tasks[at] ?? { nextFireAt: null, running: false }), ...task }
+            return at < 0 ? [...tasks, listed] : tasks.map((item, index) => (index === at ? listed : item))
+          })
+        }
         return saveResult()
       },
       remove: async (id: string) => {
@@ -188,6 +198,10 @@ export function installPreloadStub(): void {
       runNow: async (id: string) => {
         setRunNowCalls((seen) => [...seen, id])
         return runNowResult()
+      },
+      stop: async (id: string) => {
+        setStopCalls((seen) => [...seen, id])
+        return { ok: true }
       },
       nlLlm: async () => nlLlmResult(),
     },
@@ -216,6 +230,8 @@ export function installPreloadStub(): void {
 
 export function resetHarness(): void {
   setAutomationOpen(false)
+  showAutomation(undefined)
+  setAutomationFilter("all")
   setSaveCalls([])
   setSaveResult(() => ({ ok: true }))
   setListedTasks([])
@@ -234,6 +250,7 @@ export function resetHarness(): void {
   setAuthStartCalls(0)
   setRunNowResult(() => ({ ok: true }))
   setRunNowCalls([])
+  setStopCalls([])
   setNlLlmResult(() => ({ ok: false, code: "automation-parse-unavailable", reason: "unused" }))
   setCloudStatusResult(() => ({ error: "unused" }))
   setCloudArtifactQueue([{ error: "unused" }])
@@ -243,7 +260,7 @@ export function resetHarness(): void {
   setLocale("zh")
 }
 
-/** 面板的开合是模块级信号(生产里由侧栏按钮翻);本闸门不测开合,直接置位。 */
+/** 自动化模式的开合是模块级信号(生产里由窄轨切模式);直接置位。 */
 export function openPanel(): void {
   setAutomationOpen(true)
 }
@@ -264,7 +281,10 @@ export function AutomationRefusalHarness(): JSX.Element {
       {/* #shell-automations:左栏(运行位置筛选、任务行、底部两个开关)与主区同挂,跟生产外壳一样。 */}
       <AutomationsSidebar onSearch={() => {}} />
       <Toaster />
-      <AutomationPanel />
+      {/* 生产外壳只在自动化模式下挂主区页面(Esc 退出模式 ⇒ 页面卸下)。 */}
+      <Show when={automationOpen()}>
+        <AutomationsPage />
+      </Show>
       {/* [#994] 真 toast 视口:删除/开关失败的提示落在这里,判据读它的 DOM */}
       <ToastViewport />
       {p.children}

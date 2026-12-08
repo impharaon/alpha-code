@@ -108,7 +108,7 @@ export async function upsertCloudSchedule(task: AutomationTask): Promise<{ ok: t
 }
 
 // [#969] 删除也带 code:`automations-save` 在「云档改本地」那一跳调它(automation-ipc.ts),
-// 失败原因会原样落到面板同一行 `.codepuppy-auto-err` 上 —— 与注册失败是同一个用户可观察面。
+// 失败原因落到界面上同一处(任务详情「运行位置」那一行)—— 与注册失败是同一个用户可观察面。
 export async function deleteCloudSchedule(scheduleId: string): Promise<{ ok: true } | CloudScheduleRefusal> {
   const r = await authed<{ deleted: string }>(`/v1/cloud/schedules/${encodeURIComponent(scheduleId)}`, { method: "DELETE" })
   // [#963] 幂等容忍按结构化 status 判:404 = 云端那行本来就没了(另一台设备删过 / 清理过 /

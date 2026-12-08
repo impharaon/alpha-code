@@ -692,14 +692,11 @@ async function run() {
   assert(!existsSync(join(directories.R5, "auto-before.txt")), "automatic run must not write arbitrary target")
   report.automaticRun = getAutomation(task.id)?.history?.[0]
   await click('document.querySelector(\'button[title="自动化"],button[aria-label="自动化"]\')')
-  await waitFor(() => evaluate<boolean>("!!document.querySelector('.codepuppy-auto-row')"), "automation history list")
-  await click("document.querySelector('.codepuppy-auto-row')")
-  await waitFor(
-    () => evaluate<boolean>("!!document.querySelector('.codepuppy-auto-hist .codepuppy-ext-link')"),
-    "automation history loaded",
-  )
+  // The only task opens in the automation main area by itself; its run table carries the 「打开会话」 row action.
+  const openRun = `document.querySelector('[data-automation-detail="${task.id}"] tbody button[aria-label="打开会话"]')`
+  await waitFor(() => evaluate<boolean>(`!!${openRun}`), "automation history loaded")
   assert(!tracker.userOpened.has("sidecar", directories.R5), "history load must not register")
-  await click("document.querySelector('.codepuppy-auto-hist .codepuppy-ext-link')")
+  await click(openRun)
   await normal("R5", directories.R5)
   // Delay genuine response bytes over CDP, including the new session's directory lookup.
   const delays: Array<{ kind: string; elapsedMs: number }> = []

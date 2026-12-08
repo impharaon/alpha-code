@@ -12,7 +12,7 @@ const roles = [
   { id: "R2", file: `${renderer}index.tsx`, fn: "openSession" },
   { id: "R3", file: `${renderer}codepuppy-ui/workspace-chip.tsx`, fn: "choose" },
   { id: "R4", file: `${renderer}index.tsx`, fn: "openSearchResult" },
-  { id: "R5", file: `${renderer}automations/automation-panel.tsx`, fn: "openSession" },
+  { id: "R5", file: `${renderer}features/automations/automation-detail.tsx`, fn: "openSession" },
 ]
 const walk = (dir: string): string[] => readdirSync(join(repo, dir), { withFileTypes: true }).flatMap((entry): string[] => entry.isDirectory() ? walk(`${dir}/${entry.name}`) : /\.[jt]sx?$/.test(entry.name) && !/(?:\.test\.|\.cases\.|test-runtime|test-fixture)/.test(entry.name) ? [`${dir}/${entry.name}`] : [])
 const files = walk(renderer.slice(0, -1)).sort()

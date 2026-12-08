@@ -1,6 +1,6 @@
 // 页面级视觉 harness 入口(新外壳 · 本车道各面)。场景经 `?scene=` 选择,`?theme=dark` 切深色。
 // 挂的全是生产组件(SessionTimelineView / PermissionDialog / CodePuppyComposerRuntime /
-// CodePuppyOnboarding / AutomationPanel / SettingsPage),只有数据与 IPC 是桩;
+// CodePuppyOnboarding / AutomationsPage / SettingsPage),只有数据与 IPC 是桩;
 // 顶栏 / 窄轨 / 侧栏由 `.pv-*` 画的静态占位代替(那是壳车道的东西,这里只用来核对页面的位置与留白)。
 import type { ApprovalRequest as PermissionV2Request } from "../src/shared/engine-types"
 import { render } from "solid-js/web"
@@ -17,8 +17,7 @@ import { SessionTimelineView } from "../src/renderer/codepuppy-ui/session-timeli
 import { PermissionDialog } from "../src/renderer/codepuppy-ui/PermissionDialog"
 import { CodePuppyComposerRuntime } from "../src/renderer/codepuppy-ui/codepuppy-composer"
 import { CodePuppyOnboarding } from "../src/renderer/codepuppy-ui/CodePuppyOnboarding"
-import { AutomationPanel } from "../src/renderer/automations/automation-panel"
-import { AutomationsSidebar } from "../src/renderer/features/automations"
+import { AutomationsPage, AutomationsSidebar } from "../src/renderer/features/automations"
 import { AppShell as Frame } from "../src/renderer/design-system"
 import { SHELL_MODULES } from "../src/renderer/shell/app-shell"
 import { TopbarRight } from "../src/renderer/shell/topbar"
@@ -97,7 +96,13 @@ installPreloadStub({
 })
 
 const fixtureTasks = [
-  { id: "a1", name: "检查未处理的 TODO", nlText: "", schedule: { kind: "cron", expr: "0 9 * * *" }, target: { projectDir: "/Users/me/orbit-web", agent: "codepuppy-automation" }, prompt: "检查 TODO", execution: "local", permissionProfile: "readonly", budget: { maxDurationMin: 15 }, overlapPolicy: "skip", catchUpPolicy: "skip", notify: { system: true }, enabled: true, createdAt: "2026-11-01T00:00:00.000Z", nextFireAt: Date.now() + 86_400_000, running: false, lastRun: { at: new Date().toISOString(), status: "ok", summary: "完成" } },
+  { id: "a1", name: "检查未处理的 TODO", nlText: "", schedule: { kind: "cron", expr: "0 9 * * *" }, target: { projectDir: "/Users/me/orbit-web", agent: "codepuppy-automation" }, prompt: "检查 TODO", execution: "local", permissionProfile: "readonly", budget: { maxDurationMin: 15 }, overlapPolicy: "skip", catchUpPolicy: "skip", notify: { system: true }, enabled: true, createdAt: "2026-11-01T00:00:00.000Z", nextFireAt: Date.now() + 86_400_000, running: false, lastRun: { at: new Date().toISOString(), status: "ok", summary: "完成" },
+    // 任务详情的运行表:成功(回复首行)、失败(带重试)、手动停止各一行,会话可打开。
+    history: [
+      { at: new Date().toISOString(), status: "ok", durationMs: 149_000, summary: "找到 3 处未处理的 TODO，已列成清单", target: { kind: "local-session", engine: "automation", sessionID: "ses_a1" } },
+      { at: new Date(Date.now() - 86_400_000).toISOString(), status: "failed", durationMs: 41_000, summary: "x", reasonCode: "automation-run-not-ready" },
+      { at: new Date(Date.now() - 2 * 86_400_000).toISOString(), status: "stopped", durationMs: 63_000, summary: "已手动停止" },
+    ] },
   { id: "a2", name: "汇总上周提交写成周报", nlText: "", schedule: { kind: "cron", expr: "0 10 * * 1" }, target: { projectDir: "/Users/me/weekly-report", agent: "codepuppy-automation-standard" }, prompt: "周报", execution: "local", permissionProfile: "standard", budget: { maxDurationMin: 15 }, overlapPolicy: "skip", catchUpPolicy: "skip", notify: { system: true }, enabled: true, createdAt: "2026-11-01T00:00:00.000Z", nextFireAt: Date.now() + 5 * 86_400_000, running: false, lastRun: { at: "2026-11-11T09:00:00.000Z", status: "failed", summary: "x" } },
   { id: "a3", name: "清理过期的预览分支", nlText: "", schedule: { kind: "cron", expr: "0 3 1 * *" }, target: { projectDir: "/Users/me/orbit-web", agent: "codepuppy-automation-standard" }, prompt: "清理", execution: "local", permissionProfile: "standard", budget: { maxDurationMin: 15 }, overlapPolicy: "skip", catchUpPolicy: "skip", notify: { system: true }, enabled: false, createdAt: "2026-11-01T00:00:00.000Z", nextFireAt: null, running: false },
 ]
@@ -119,12 +124,14 @@ Object.defineProperty(window, "api", {
     cloudSync: async () => ({ schedules: null, pulled: { pulled: 0 } }),
     loginItem: async () => ({ openAtLogin: false }),
     pauseAll: async () => ({ ok: true }),
-    // automation-panel.browser.test.ts 断言「立即运行」只跑一次:调用记在页面上供它读。
+    // automations-page.browser.test.ts 断言「立即运行」只跑一次:调用记在页面上供它读。
     runNow: async (id: string) => {
       const calls = ((window as unknown as { __runNowCalls?: string[] }).__runNowCalls ??= [])
       calls.push(id)
       return { ok: true }
     },
+    stop: async () => ({ ok: true }),
+    connection: async () => ({ serverKey: "automation", url: "http://127.0.0.1:1" }),
   },
   workspaceDefaultDir: async () => "/Users/me/default-ws",
   // #topbar-activity 场景:三条在途的后台活动(云端任务名很长、连接器任务、带总量的组件下载)。
@@ -395,18 +402,18 @@ function Page(): JSX.Element {
     setAutomationOpen(true)
     return (
       <Chrome title="自动化" sidebar>
-        <MemoryRouter root={(p) => <><AutomationPanel serverKey={() => "sidecar"} />{p.children}</>}>
+        <MemoryRouter root={(p) => <><AutomationsPage />{p.children}</>}>
           <Route path="*" component={() => <div />} />
         </MemoryRouter>
       </Chrome>
     )
   }
   if (scene === "automations-sidebar") {
-    // 生产左栏(AutomationsSidebar)放进生产外框,主区是生产 AutomationPanel;只桩任务清单。
+    // 生产左栏(AutomationsSidebar)放进生产外框,主区是生产 AutomationsPage;只桩任务清单。
     setAutomationOpen(true)
     return (
       <Chrome title="自动化" side={<AutomationsSidebar onSearch={() => {}} />}>
-        <MemoryRouter root={(p) => <><AutomationPanel serverKey={() => "sidecar"} />{p.children}</>}>
+        <MemoryRouter root={(p) => <><AutomationsPage />{p.children}</>}>
           <Route path="*" component={() => <div />} />
         </MemoryRouter>
       </Chrome>

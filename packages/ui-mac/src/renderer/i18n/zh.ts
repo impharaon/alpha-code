@@ -286,6 +286,9 @@ export const dict = {
   "codepuppy.auto.offlineNote": "应用关着时，本机任务不运行。",
   "codepuppy.auto.loginItem": "登录时启动 Code Puppy",
   "codepuppy.auto.pauseAll": "全部暂停",
+  "codepuppy.auto.resumeAll": "全部恢复",
+  "codepuppy.auto.stopRun": "停止本次",
+  "codepuppy.auto.stopFailed": "没能停止这次运行",
   "codepuppy.auto.platformCost": "本机任务消耗平台额度。",
   "codepuppy.auto.nlPlaceholder": "一句话描述：每天早上 9 点，检查本项目未处理的 TODO 并生成清单",
   "codepuppy.auto.create": "创建",
@@ -412,7 +415,7 @@ export const dict = {
   // 那些数字住在 alpha-platform,抄一份就会静默漂移(见 schedule-refusal-copy.ts 抬头)。
   "codepuppy.auto.cloudErrLimitReached": "云端定时任务的数量已达上限 —— 先删掉一条已有的云端任务，再保存这一条。",
   "codepuppy.auto.cloudErrNameInvalid": "云端不接受这个任务名称（太长或为空）—— 换一个更短的名称再保存。",
-  "codepuppy.auto.cloudErrCronInvalid": "云端算不出这条周期的下次执行时间 —— 改用上面的每天/每周/每月档，或修正 cron 表达式。",
+  "codepuppy.auto.cloudErrCronInvalid": "云端算不出这条周期的下次运行时间 —— 在「时间」里改选每天、每周或每月。",
   "codepuppy.auto.cloudErrIntervalTooTight": "两次执行之间隔得太近，云端不接受 —— 把间隔调长一些再保存。",
   "codepuppy.auto.cloudErrEnvelopeTooLarge": "执行内容太长，超出云端单次请求的体积上限 —— 精简后重试。",
   "codepuppy.auto.cloudErrRateLimited": "操作太频繁，云端正在限流 —— 稍等片刻再保存。",

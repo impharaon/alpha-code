@@ -287,6 +287,9 @@ export const dict = {
   "codepuppy.auto.offlineNote": "Local tasks don't run while the app is closed",
   "codepuppy.auto.loginItem": "Launch Code Puppy at login",
   "codepuppy.auto.pauseAll": "Pause all",
+  "codepuppy.auto.resumeAll": "Resume all",
+  "codepuppy.auto.stopRun": "Stop this run",
+  "codepuppy.auto.stopFailed": "Couldn't stop this run",
   "codepuppy.auto.platformCost": "Local tasks use your platform quota",
   "codepuppy.auto.nlPlaceholder": "Describe it in one line: every day at 9am, list unhandled TODOs in this project",
   "codepuppy.auto.create": "Create",
@@ -421,7 +424,7 @@ export const dict = {
     "The cloud is already holding as many scheduled tasks as it allows — delete an existing cloud task, then save this one.",
   "codepuppy.auto.cloudErrNameInvalid": "The cloud rejected this task name (empty or too long) — pick a shorter one and save again.",
   "codepuppy.auto.cloudErrCronInvalid":
-    "The cloud cannot work out when this schedule would next run — use the daily/weekly/monthly options above, or fix the cron expression.",
+    "The cloud cannot work out when this schedule would next run — pick daily, weekly or monthly under Time.",
   "codepuppy.auto.cloudErrIntervalTooTight": "The runs are spaced too closely for the cloud — widen the interval and save again.",
   "codepuppy.auto.cloudErrEnvelopeTooLarge": "This instruction is too big for a single cloud request — shorten it and retry.",
   "codepuppy.auto.cloudErrRateLimited": "Too many requests too fast; the cloud is throttling — wait a moment and save again.",

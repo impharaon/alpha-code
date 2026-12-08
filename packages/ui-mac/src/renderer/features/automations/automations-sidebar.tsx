@@ -1,14 +1,15 @@
 // 自动化模式的上下文左栏(已批样张 #shell-automations):标题 + 新建、搜索、全部 / 本机 / 云端(带个数)、
 // 两行任务行(状态点在前;第二行是下次运行 / 运行中 · 已用时 / 已暂停 / 上次失败 · 日期;云端任务行尾一朵云),
-// 底部是「登录时启动 Code Puppy」与「全部暂停」两个开关。
-// 列表读 main 的自动化清单并跟随 automation-event 刷新;点一条任务由主区打开它,点「+」由主区新建。
+// 底部是「登录时启动 Code Puppy」开关。样张没有「全部暂停」:它是标题旁的一个按钮(暂停 / 恢复全部任务)。
+// 列表读 main 的自动化清单并跟随 automation-event 刷新;点一条任务由主区打开它(行高亮),点「+」由主区新建。
 import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js"
 import { automationList, refreshAutomations, taskPaused, watchAutomations, type ListedTask } from "../../automations/automation-list"
 import {
   automationFilter,
   automationMatchesFilter,
-  requestAutomation,
+  resolveAutomationView,
   setAutomationFilter,
+  showAutomation,
   type AutomationFilter,
 } from "../../automations/automation-state"
 import { fmtWhen } from "../../automations/automation-when"
@@ -42,6 +43,7 @@ export function automationRowStatus(task: ListedAutomation, pausedAll: boolean):
   if (!last) return "pending"
   if (last === "ok") return "success"
   if (last === "skipped-overlap" || last === "skipped-cap") return "warning"
+  if (last === "stopped") return "cancelled"
   return "error"
 }
 
@@ -103,7 +105,13 @@ export function AutomationsSidebar(props: { onSearch: () => void; searchShortcut
     { value: "cloud" as const, label: "云端", count: count("cloud") },
   ]
 
-  // 底部两个开关:点了原地转圈,结果回来才定;没做成说原因,开关停在原位。
+  // 主区此刻打开的那条任务:左栏高亮它。
+  const current = () => {
+    const view = resolveAutomationView(tasks(), automationList.status() === "loading")
+    return view?.kind === "task" ? view.id : undefined
+  }
+
+  // 「登录时启动」与「全部暂停」:点了原地转圈,结果回来才定;没做成说原因,状态停在原位。
   const [loginPending, setLoginPending] = createSignal(false)
   const [pausePending, setPausePending] = createSignal(false)
   const setLoginItem = async (enabled: boolean) => {
@@ -134,7 +142,25 @@ export function AutomationsSidebar(props: { onSearch: () => void; searchShortcut
 
   return (
     <ContextualSidebar label="自动化">
-      <SidebarHeader title="自动化" actions={<IconButton icon="plus" label="新建自动化" onClick={() => requestAutomation({ kind: "new" })} />} />
+      <SidebarHeader
+        title="自动化"
+        actions={
+          <>
+            <Show when={tasks().length > 0}>
+              <IconButton
+                icon={pausePending() ? "loader" : pausedAll() ? "play" : "pause"}
+                class={pausePending() ? "cp-auto-spin" : undefined}
+                label={pausedAll() ? t("codepuppy.auto.resumeAll") : t("codepuppy.auto.pauseAll")}
+                aria-busy={pausePending() ? "true" : undefined}
+                disabled={pausePending()}
+                data-automation-pause-all={pausedAll() ? "paused" : "running"}
+                onClick={() => void setPaused(!pausedAll())}
+              />
+            </Show>
+            <IconButton icon="plus" label="新建自动化" onClick={() => showAutomation({ kind: "new" })} />
+          </>
+        }
+      />
       <SidebarSearchTrigger onOpen={props.onSearch} shortcut={props.searchShortcut} />
       <SidebarFilter>
         <SegmentedControl size="sm" label="运行位置" value={automationFilter()} onChange={setAutomationFilter} items={filters()} />
@@ -149,7 +175,8 @@ export function AutomationsSidebar(props: { onSearch: () => void; searchShortcut
                   lead={<StatusIndicator status={automationRowStatus(task, pausedAll())} variant="only" />}
                   description={<span class="num">{automationRowWhen(task, pausedAll(), now())}</span>}
                   meta={task.execution === "cloud" ? <Icon name="cloud" size={14} class="faint" label="云端" /> : undefined}
-                  onSelect={() => requestAutomation({ kind: "edit", id: task.id })}
+                  active={current() === task.id}
+                  onSelect={() => showAutomation({ kind: "task", id: task.id })}
                 />
               )}
             </For>
@@ -160,10 +187,6 @@ export function AutomationsSidebar(props: { onSearch: () => void; searchShortcut
         <div class="cs-item cs-switch-row">
           <span class="lbl muted">{t("codepuppy.auto.loginItem")}</span>
           <Switch ariaLabel={t("codepuppy.auto.loginItem")} checked={automationList.loginItem()} pending={loginPending()} disabled={loginPending()} onChange={(next) => void setLoginItem(next)} />
-        </div>
-        <div class="cs-item cs-switch-row">
-          <span class="lbl muted">{t("codepuppy.auto.pauseAll")}</span>
-          <Switch ariaLabel={t("codepuppy.auto.pauseAll")} checked={pausedAll()} pending={pausePending()} disabled={pausePending()} onChange={(next) => void setPaused(next)} />
         </div>
       </SidebarFooter>
     </ContextualSidebar>

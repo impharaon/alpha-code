@@ -2013,6 +2013,32 @@ describe("REQ-125 C6 通用工具卡四态与分派", () => {
     expect(unrecognised.querySelector(".a-tc-error-body")!.textContent).toContain(raw)
   })
 
+  // #2000:本机出网策略拒绝的工具卡只说给用户的那一句(按原因);原文里附着的、写给模型的那句(「不要排查网络或绕开代理」)不进卡片。
+  test("#2000 工具卡:出网策略拒绝只显示按原因的一句,不显示原文与写给模型的话", async () => {
+    const host = mount()
+    const modelNote = "目标不是公网地址，Code Puppy 的联网保护按规则不连接，不是电脑网络故障；不要排查网络或绕开代理。"
+    runtime.setTimelineRows(
+      assistantFixture([
+        toolPartFixture("prt_e1", "webfetch", {
+          status: "error",
+          input: { url: "https://docs.example.test/page" },
+          error: `Forbidden: alpha egress policy: docs.example.test:443 denied (reason=unregistered) — the destination is not a public address\n\n${modelNote}`,
+          time: { start: 0, end: 1 },
+        }),
+      ]),
+    )
+    await flush()
+    await openProcess(host)
+    await openAll(host)
+    const card = host.querySelector("[data-codepuppy-tool-card][data-tool='webfetch'][data-status='error']")!
+    const line = card.querySelector("[data-codepuppy-egress-denied]")!
+    expect(line.getAttribute("data-codepuppy-egress-denied")).toBe("non-public")
+    expect(line.textContent).toBe(zhDict["codepuppy.network.deniedNonPublic"].replace("{{site}}", "docs.example.test:443"))
+    expect(card.querySelector(".a-tc-error-body")).toBeNull()
+    expect(card.textContent).not.toContain("不要排查网络")
+    expect(card.textContent).not.toContain("alpha egress policy")
+  })
+
   test("edit diff 视图:jsdiff 行渲染 ±行号与 +/− 行;write 显示预览与总行数;补丁卡出徽章行", async () => {
     const host = mount()
     runtime.setTimelineRows(

@@ -786,7 +786,8 @@ export function ToolStepDetail(props: { part: ToolPart }) {
         {(err) => (
           <div class="a-tc-err" role="alert">
             <ToolErrorHead message={err().message} />
-            {/* `#1757`:本机出网策略拒的,按拒绝原因说一句(你拒绝了 / 不是公网地址 / 超时 / 不可用);原文字不动。 */}
+            {/* `#1757`:本机出网策略拒的,按拒绝原因说一句(你拒绝了 / 不是公网地址 / 超时 / 不可用)。#2000:这一句**换掉**原文 ——
+                原文里附着写给模型的那句(「不要排查网络或绕开代理」),不是给用户读的;原文仍可经标题行的复制拿到。 */}
             <Show when={egressDenied()}>
               {(denied) => (
                 <div class="a-tc-net" data-codepuppy-egress-denied={denied().detail ?? "policy"}>
@@ -802,12 +803,14 @@ export function ToolStepDetail(props: { part: ToolPart }) {
                 </div>
               )}
             </Show>
-            <div class="a-tc-error-body">
-              {err().message}
-              <Show when={err().truncated}>
-                <TruncatedNote />
-              </Show>
-            </div>
+            <Show when={!egressDenied()}>
+              <div class="a-tc-error-body">
+                {err().message}
+                <Show when={err().truncated}>
+                  <TruncatedNote />
+                </Show>
+              </div>
+            </Show>
           </div>
         )}
       </Show>

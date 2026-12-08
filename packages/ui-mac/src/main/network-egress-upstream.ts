@@ -4,7 +4,7 @@ import type { LookupAddress } from "node:dns"
 import http from "node:http"
 import https from "node:https"
 import type { Destination } from "../shared/network-egress-wire"
-import { admitEgressPass, isNonPublicEgressAddress } from "./network-egress-grants"
+import { admitEgressPass, isFakeIpAddress, isNonPublicEgressAddress } from "./network-egress-grants"
 import { isLoopbackHost } from "./network-egress-registry"
 import { SIDECAR_EGRESS_NO_PROXY, type EgressProxyEnvV1 } from "./sidecar-env"
 
@@ -95,6 +95,18 @@ export async function resolveEgressRoutes(target: Destination, signal: AbortSign
   }
 }
 
+/**
+ * 解析结果里任何一个真实的非公网地址(回环、内网、CGNAT、链路本地、ULA……)⇒ 拒。fake-IP(代理软件 TUN 模式回的假地址)
+ * 不算数:不拒、也不钉 —— 拿去连只会连到代理自己的假段;剩下的真实公网地址照钉。只剩 fake-IP 时返回 undefined,
+ * 按主机名走系统代理路由去连(由代理按名字接走),与没开代理软件时同一条路。
+ */
+function publicAddresses(addresses: LookupAddress[]): LookupAddress[] | undefined {
+  if (!addresses.length) throw failure("ENONPUBLIC")
+  const real = addresses.filter((entry) => !isFakeIpAddress(entry.address))
+  if (real.some((entry) => isNonPublicEgressAddress(entry.address))) throw failure("ENONPUBLIC")
+  return real.length ? real : undefined
+}
+
 export async function dialEgressUpstream(target: Destination, routes: UpstreamRoute[], policy: EgressDialPolicy, signal: AbortSignal): Promise<UpstreamTunnel> {
   signal.throwIfAborted()
   let checked: LookupAddress[] | undefined
@@ -102,14 +114,12 @@ export async function dialEgressUpstream(target: Destination, routes: UpstreamRo
     const admitted = admitEgressPass(target)
     if (!admitted) throw failure("ENONPUBLIC")
     const addresses = isIP(admitted.host) ? [{ address: admitted.host, family: isIP(admitted.host) }] : await abortable(dns.lookup(admitted.host, { all: true }), signal)
-    if (!addresses.length || addresses.some((entry) => isNonPublicEgressAddress(entry.address))) throw failure("ENONPUBLIC")
-    checked = addresses
+    checked = publicAddresses(addresses)
     signal.throwIfAborted()
     policy.onPass()
   } else if (policy.kind === "public-only") {
     const addresses = isIP(target.host) ? [{ address: target.host, family: isIP(target.host) }] : await abortable(dns.lookup(target.host, { all: true }), signal)
-    if (!addresses.length || addresses.some((entry) => isNonPublicEgressAddress(entry.address))) throw failure("ENONPUBLIC")
-    checked = addresses
+    checked = publicAddresses(addresses)
     signal.throwIfAborted()
   }
   let last: unknown = failure("EPROXYCONFIG")

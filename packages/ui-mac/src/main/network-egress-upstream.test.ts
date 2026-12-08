@@ -62,12 +62,36 @@ test("目标 lookup 的混合非公网答案拒绝且零上游拨号；通过的
   const policy = { kind: "allow-all" as const, onPass: () => { passes++ } }
   await expect(dialEgressUpstream({ host: "lookup.egress.test", port: 443 }, [upstream.route], policy, new AbortController().signal)).rejects.toMatchObject({ code: "ENONPUBLIC" })
   expect(upstream.requests).toEqual([]); expect(passes).toBe(0)
-  lookup.mockResolvedValue([{ address: "198.18.1.1", family: 4 }])
+  lookup.mockResolvedValue([{ address: "8.8.4.4", family: 4 }])
   const tunnel = await dialEgressUpstream({ host: "lookup.egress.test", port: 443 }, [upstream.route], policy, new AbortController().signal)
   cleanups.push(() => tunnel.socket.destroy())
-  expect(upstream.requests).toEqual(["198.18.1.1:443"])
+  expect(upstream.requests).toEqual(["8.8.4.4:443"])
   expect(lookup).toHaveBeenCalledTimes(2)
   expect(passes).toBe(1)
+})
+
+// #2000:Clash 等代理软件的 TUN fake-IP 模式下,DNS 只回 198.18.0.0/15 与 2001:2::/48 的假地址。以前 IPv6 那个被当成非公网,
+// 网页读取整条被拒(「不是公网地址」);现在假地址不拒也不钉,只剩假地址时按主机名走系统代理路由。真实的非公网地址照拒。
+test("#2000 fake-IP answers: not refused, not pinned — dial by name; real private answers still refused", async () => {
+  const lookup = spyOn(dns, "lookup").mockResolvedValue([{ address: "198.18.0.144", family: 4 }, { address: "2001:2::90", family: 6 }] as never)
+  cleanups.push(() => lookup.mockRestore())
+  const upstream = await httpPeer()
+  for (const policy of [{ kind: "allow-all" as const, onPass() {} }, { kind: "public-only" as const }]) {
+    const tunnel = await dialEgressUpstream({ host: "fake.egress.test", port: 443 }, [upstream.route], policy, new AbortController().signal)
+    cleanups.push(() => tunnel.socket.destroy())
+  }
+  expect(upstream.requests).toEqual(["fake.egress.test:443", "fake.egress.test:443"])
+  // 假地址旁边有真实公网地址:只钉真实的那个。
+  lookup.mockResolvedValue([{ address: "198.18.0.144", family: 4 }, { address: "8.8.8.8", family: 4 }] as never)
+  const pinned = await dialEgressUpstream({ host: "fake.egress.test", port: 443 }, [upstream.route], { kind: "public-only" }, new AbortController().signal)
+  cleanups.push(() => pinned.socket.destroy())
+  expect(upstream.requests.at(-1)).toEqual("8.8.8.8:443")
+  // 假地址掩护不了真实的内网 / 回环 / 链路本地 / ULA 地址。
+  for (const address of ["10.0.0.1", "127.0.0.1", "100.64.0.1", "169.254.169.254", "fd00::1", "fe80::1"]) {
+    lookup.mockResolvedValue([{ address: "198.18.0.144", family: 4 }, { address, family: address.includes(":") ? 6 : 4 }] as never)
+    await expect(dialEgressUpstream({ host: "fake.egress.test", port: 443 }, [upstream.route], { kind: "public-only" }, new AbortController().signal), address).rejects.toMatchObject({ code: "ENONPUBLIC" })
+  }
+  expect(upstream.requests).toHaveLength(3)
 })
 
 test("真实 SOCKS4 与 SOCKS5 握手后才就绪，域名/IPv6 与多读字节不丢", async () => {
@@ -173,13 +197,13 @@ test("通放直连把全部已检查地址交给 TCP，IPv6 不通时仍连接 I
 })
 
 test("通放 SOCKS4 从检查过的双栈集合选 IPv4，不再次解析目标", async () => {
-  const lookup = spyOn(dns, "lookup").mockResolvedValue([{ address: "2001:4860:4860::8888", family: 6 }, { address: "198.18.1.1", family: 4 }])
+  const lookup = spyOn(dns, "lookup").mockResolvedValue([{ address: "2001:4860:4860::8888", family: 6 }, { address: "8.8.4.4", family: 4 }])
   cleanups.push(() => lookup.mockRestore())
   const requests: Buffer[] = []
-  const port = await peer((socket) => socket.once("data", (request) => { requests.push(request); socket.write(Buffer.from([0, 90, 1, 187, 198, 18, 1, 1])) }))
+  const port = await peer((socket) => socket.once("data", (request) => { requests.push(request); socket.write(Buffer.from([0, 90, 1, 187, 8, 8, 4, 4])) }))
   const tunnel = await dialEgressUpstream({ host: "dual.egress.test", port: 443 }, [{ kind: "socks4", host: "127.0.0.1", port }], { kind: "allow-all", onPass() {} }, new AbortController().signal)
   cleanups.push(() => tunnel.socket.destroy())
-  expect([...requests[0]!]).toEqual([4, 1, 1, 187, 198, 18, 1, 1, 0])
+  expect([...requests[0]!]).toEqual([4, 1, 1, 187, 8, 8, 4, 4, 0])
   expect(lookup).toHaveBeenCalledTimes(1)
 })
 

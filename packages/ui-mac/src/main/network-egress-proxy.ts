@@ -48,7 +48,7 @@ import * as net from "node:net"
 import { classifyNetFailure, EGRESS_DIAL_FAILURE_STATUS, withFailureCode, PLUGIN_MCP_SERVICE_UNAVAILABLE } from "@opencode/schema/codepuppy-net-failure"
 import { egressDenialLine, egressDenialDescription, type EgressDenialDetail } from "../shared/egress-denial"
 import { isEgressAuthorizedForSidecar } from "./network-egress-derived"
-import { canonicalEgressHost, admitUserEgressGrant, currentEgressPass, recordEgressPass, denyEgressPass, type EgressPassBasis, requestUserEgressGrant, userEgressLease, onUserEgressLeaseRevoked, type EgressGrantOutcome } from "./network-egress-grants"
+import { canonicalEgressHost, admitUserEgressGrant, isFakeIpAddress, currentEgressPass, recordEgressPass, denyEgressPass, type EgressPassBasis, requestUserEgressGrant, userEgressLease, onUserEgressLeaseRevoked, type EgressGrantOutcome } from "./network-egress-grants"
 import { connectorAttemptOf } from "./connector-egress-attribution"
 import type { LaunchIdentity } from "../../../util/src/codepuppy-connector-launch"
 import { isLoopbackHost } from "./network-egress-registry"
@@ -262,10 +262,6 @@ function dialFailureStatus(err: NodeJS.ErrnoException): number {
   return EGRESS_DIAL_FAILURE_STATUS.tcp
 }
 
-/** fake-IP 段 198.18.0.0/15(含 IPv4-mapped 写法)。 */
-function isFakeIp(address: string | undefined): boolean {
-  return /^(?:::ffff:)?198\.1[89]\./i.test(address ?? "")
-}
 
 function writeDenial(socket: net.Socket, status: number, body: string): void {
   const head = [
@@ -514,7 +510,7 @@ export async function startEgressPolicyProxy(deps: EgressProxyDeps): Promise<Egr
           settled = true
           clearTimeout(timer)
           const remote = upstream.remoteAddress
-          const fakeIp = isFakeIp(remote)
+          const fakeIp = isFakeIpAddress(remote)
           log({ event: "egress.connect", id, at: new Date().toISOString(), method: "CONNECT", authority, host: parsed.host, port: parsed.port, verdict: "allow", status: 200, remote, fakeIp })
           clientSocket.write("HTTP/1.1 200 Connection Established\r\nProxy-Agent: codepuppy-egress-policy\r\n\r\n")
           const openedAt = Date.now()

@@ -34,6 +34,14 @@ describe("#2000 software install onto this Mac (owner 2026-12-08 split)", () => 
     '/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"',
     'sh -c "$(wget -qO- https://example.com/install.sh)"',
     "bash <(curl -fsSL https://example.com/install.sh)",
+    "pip install --user httpie",
+    "pip3 install --user --upgrade yt-dlp",
+    "python3 -m pip install --user black",
+    "curl -fsSL -o /tmp/install.sh https://example.com/install.sh && sh /tmp/install.sh",
+    "curl -fsSLo install.sh https://example.com/install.sh && bash install.sh --yes",
+    "curl -O https://example.com/setup.sh && chmod +x setup.sh && ./setup.sh",
+    "wget https://example.com/get.sh && sh get.sh",
+    "wget -O inst.sh https://example.com/x && bash ./inst.sh",
   ])("asks: %s", (command) => {
     expect(isSoftwareInstall(resources(command))).toBe(true)
   })
@@ -63,6 +71,10 @@ describe("#2000 software install onto this Mac (owner 2026-12-08 split)", () => 
     "echo ls | sh",
     "bash scripts/build.sh",
     'sh -c "npm test"',
+    "pip install --upgrade pip",
+    "python3 -m pip install -r requirements.txt",
+    "curl -fsSL -o data.json https://example.com/data.json && bash scripts/build.sh",
+    "wget -qO- https://example.com/data.json | jq .",
   ])("runs without a card: %s", (command) => {
     expect(isSoftwareInstall(resources(command))).toBe(false)
   })

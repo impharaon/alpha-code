@@ -674,6 +674,7 @@ function launchConnection(input: {
     const scope = yield* Effect.scope
     const closed = yield* Deferred.make<void>()
     const failures: McpConnection.Failure[] = []
+    const causes: (string | undefined)[] = []
     const unused = async (): Promise<never> => {
       throw Error("unused host port")
     }
@@ -723,9 +724,10 @@ function launchConnection(input: {
         connected: Effect.void,
         settled: Effect.void,
         changed: () => Effect.void,
-        failed: (failure) =>
+        failed: (failure, _answered, cause) =>
           Effect.sync(() => {
             failures.push(failure)
+            causes.push(cause?.code)
           }),
         closed: () => connection.stop.pipe(Effect.andThen(Deferred.succeed(closed, undefined))),
       },
@@ -738,7 +740,7 @@ function launchConnection(input: {
         firstParty: input.firstParty,
       },
     })
-    return { connection, closed, failures }
+    return { connection, closed, failures, causes }
   })
 }
 /** The attempt's persisted diagnostic, at the one derivation main and the sidecar read (§4.6); no connection API exposes it. */
@@ -985,6 +987,20 @@ test("first-party Node refuses an asset result from a different trusted descript
       }),
     ).pipe(Effect.provide(hostEnvironmentLayer)),
   )
+})
+
+// #2000:非 Git 文件夹是它自己的原因,不压成笼统的 spawn_failed(桌面据此说「这个文件夹不是 Git 仓库」,不进问题入口)。
+test("a folder that is not a Git repository fails with its own registered code, not spawn_failed", async () => {
+  const root = connectionRoot()
+  const snapshots: LaunchSnapshot[] = []
+  const spawns: ChildProcess.Command[] = []
+  await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+    const current = yield* launchConnection({ root, snapshots, spawns, prepare: () => Effect.fail({ kind: "workspace", reason: "not-git" } as const) })
+    yield* current.connection.start
+    expect(spawns).toHaveLength(0)
+    expect(current.causes).toEqual(["workspace_not_git"])
+    expect(snapshots.at(-1)?.state).toMatchObject({ phase: "failed", failure: { kind: "workspace", reason: "not-git" } })
+  })).pipe(Effect.provide(hostEnvironmentLayer)))
 })
 
 test("connector missing workspace is reported before package preparation or service spawn", async () => {

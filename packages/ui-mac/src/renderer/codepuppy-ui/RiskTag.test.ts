@@ -107,14 +107,13 @@ describe("#1314 AC-01 风险标签组件:五档", () => {
     expect(host.querySelector("#tag-1")?.className).toBe("a-risk-tag")
   })
 
-  test("词典:五个档位名与那句外发说明中英文都有", () => {
+  test("词典:五个档位名中英文都有", () => {
     for (const key of [
       "codepuppy.riskTag.low",
       "codepuppy.riskTag.medium",
       "codepuppy.riskTag.high",
       "codepuppy.riskTag.critical",
       "codepuppy.riskTag.unknown",
-      "codepuppy.permission.riskExfiltration",
     ] as const) {
       expect(typeof zh[key]).toBe("string")
       expect(typeof en[key]).toBe("string")

@@ -1,4 +1,4 @@
-import { createEffect, createResource, createSignal, onCleanup, Show } from "solid-js"
+import { createEffect, createMemo, createResource, createSignal, For, onCleanup, Show } from "solid-js"
 import {
   HOST_CODE_DISCLOSURE,
   type HostCodeError,
@@ -12,7 +12,9 @@ import { Dialog } from "../codepuppy-ui/Dialog"
 import { extIpc } from "./ext-ipc"
 import { setExtHubOpen, setHubSection } from "./ext-hub-state"
 import { useExtensionStatus } from "./extension-status-client"
-import { EXTENSION_STATE_COPY } from "./package-copy"
+import { extensionStatusWord } from "./extension-status-word"
+import { runExtensionProblemAction } from "./extension-problem-action"
+import { Button as DsButton, InlineNotice } from "../design-system"
 import "../codepuppy-ui/banner.css"
 import "./runtime-plugins.css"
 
@@ -189,14 +191,6 @@ export function runtimePluginState(status: ExtensionStatusProjectionV1 | undefin
       return "blocked"
   }
 }
-const RUNTIME_STATE_LABEL: Record<RuntimeRowState, string | undefined> = {
-  normal: "正常",
-  disabled: "已停用",
-  isolated: EXTENSION_STATE_COPY.startup_isolated,
-  blocked: "未能启用",
-  applying: EXTENSION_STATE_COPY.applying,
-  unknown: undefined,
-}
 
 /** 「重新启用 / 停用 / 卸载」的唯一实现:需要授权时走同一个风险确认框。返回给用户看的错误(没有 = 成功或取消)。 */
 export async function recoverHostCode(item: Pick<HostCodeRuntimeView, "packageId" | "scopeKey" | "projectPath">, action: "retry" | "disable" | "uninstall"): Promise<string | undefined> {
@@ -283,7 +277,8 @@ export function RuntimePluginRow(props: {
             {props.item.name}
           </button>
           <span class="runtime-plugin-tag">运行代码 · 无沙盒</span>
-          <Show when={RUNTIME_STATE_LABEL[state()]}>
+          {/* #2000:状态词与定制中心其它各处同一张词表。 */}
+          <Show when={props.status ? extensionStatusWord(props.status)?.text : undefined}>
             {(label) => (
               <span class="runtime-plugin-status" data-state={state()}>
                 {label()}
@@ -330,6 +325,57 @@ export function RuntimePluginRow(props: {
         </p>
       </Show>
     </div>
+  )
+}
+
+/**
+ * #2000(冻结稿 `2026-12-07-1994-ux-convergence/frames.html#hub-stage-status` 的「对话 · 问题提醒」一列):
+ * 这个会话所在文件夹里要处理的连接器,一条一句话 + 一个动作,词与动作只取 `extension-status-word.ts` 那一张表;
+ * 处理好了(投影不再是问题)这一条自己消失。启动异常(已隔离)由下面的隔离横幅说,这里不重复。
+ */
+export function ExtensionProblemNotices(props: { directory?: string }) {
+  const status = useExtensionStatus(() => props.directory)
+  const [running, setRunning] = createSignal<string>()
+  const problems = createMemo(() =>
+    status.projections().flatMap((item) => {
+      if (item.display.state === "startup_isolated") return []
+      const word = extensionStatusWord(item)
+      return word?.problem ? [{ item, word, problem: word.problem, key: `${item.packageId}\0${item.scopeKey}` }] : []
+    }),
+  )
+  return (
+    <Show when={problems().length > 0}>
+      <div class="extension-problem-notices" data-extension-problems="">
+        <For each={problems()}>
+          {(entry) => (
+            <div data-extension-problem={entry.word.state}>
+              <InlineNotice
+                tone={entry.word.tone === "error" ? "error" : "warning"}
+                actions={
+                  <DsButton
+                    size="xs"
+                    variant="secondary"
+                    data-problem-action={entry.problem.action.kind}
+                    loading={running() === entry.key}
+                    onClick={() => {
+                      if (running()) return
+                      setRunning(entry.key)
+                      void runExtensionProblemAction(entry.item, entry.problem.action.kind)
+                        .then(() => status.refresh())
+                        .finally(() => setRunning(undefined))
+                    }}
+                  >
+                    {entry.problem.action.label}
+                  </DsButton>
+                }
+              >
+                {entry.problem.title(entry.item.displayName ?? entry.item.packageId)}
+              </InlineNotice>
+            </div>
+          )}
+        </For>
+      </div>
+    </Show>
   )
 }
 

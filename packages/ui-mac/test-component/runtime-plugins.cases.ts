@@ -26,9 +26,9 @@ Bun.plugin({
     })
   },
 })
-const { HostCodeConsentDialog, RuntimePluginRow, RuntimeQuarantineBanner, requestHostCodeConsent, runtimePluginState, useRuntimePlugins } =
+const { ExtensionProblemNotices, HostCodeConsentDialog, RuntimePluginRow, RuntimeQuarantineBanner, requestHostCodeConsent, runtimePluginState, useRuntimePlugins } =
   await import("../src/renderer/extensions/runtime-plugins")
-const { extHubOpen, setExtHubOpen, hubSection } = await import("../src/renderer/extensions/ext-hub-state")
+const { extHubOpen, setExtHubOpen, hubSection, takePackageManagementRequest } = await import("../src/renderer/extensions/ext-hub-state")
 const cleanup: (() => void)[] = []
 afterEach(() => {
   cleanup
@@ -196,7 +196,8 @@ test("runtime management shows code badge and normal disable and uninstall actio
   const transport = api()
   const node = mount(() => solid.createComponent(RuntimePluginRow, { item, status: projection(item), changed() {} }))
   expect(node.textContent).toContain("运行代码 · 无沙盒")
-  expect(node.textContent).toContain("正常")
+  // #2000:与定制中心其它各处同一张词表。
+  expect(node.querySelector(".runtime-plugin-status")?.textContent).toBe("已启用")
   node.querySelector<HTMLButtonElement>(".runtime-plugin-more")!.click()
   button("停用", node).click()
   await flush()
@@ -228,14 +229,14 @@ test("quarantine retry stays explicit and a second failure returns to recovery c
       },
     }),
   )
-  expect(node.textContent).toContain("启动异常（已隔离）")
+  expect(node.querySelector(".runtime-plugin-status")?.textContent).toBe("启动异常")
   button("重试", node).click()
   await flush()
   expect(transport.actions).toEqual(["retry"])
   expect(transport.previews).toEqual([])
   setCurrent({ ...item, state: "quarantined", reason: "quarantined", tripReason: "load-failed" })
   await flush()
-  expect(node.textContent).toContain("启动异常（已隔离）")
+  expect(node.querySelector(".runtime-plugin-status")?.textContent).toBe("启动异常")
   expect(transport.actions).toEqual(["retry"])
   expect(button("重试", node)).toBeTruthy()
 })
@@ -245,7 +246,7 @@ test("a pending generation without this package's own operation keeps the steady
   api()
   const pending: HostCodeRuntimeView = { ...item, state: "pending" }
   const idle = mount(() => solid.createComponent(RuntimePluginRow, { item: pending, status: projection(pending), changed() {} }))
-  expect(idle.querySelector(".runtime-plugin-status")?.textContent).toBe("正常")
+  expect(idle.querySelector(".runtime-plugin-status")?.textContent).toBe("已启用")
   expect(idle.textContent).not.toContain("正在")
   const own = mount(() =>
     solid.createComponent(RuntimePluginRow, {
@@ -260,7 +261,7 @@ test("a pending generation without this package's own operation keeps the steady
   // #1994 R1 #3:运行视图在换代中报「runtime-unavailable」原因,行仍只听投影 —— 不因本地原因串改成「未能启用」。
   const generating: HostCodeRuntimeView = { ...item, state: "pending", reason: "runtime-unavailable" }
   const quiet = mount(() => solid.createComponent(RuntimePluginRow, { item: generating, status: projection(generating), changed() {} }))
-  expect(quiet.querySelector(".runtime-plugin-status")?.textContent).toBe("正常")
+  expect(quiet.querySelector(".runtime-plugin-status")?.textContent).toBe("已启用")
   expect(quiet.textContent).not.toContain("未能启用")
   const unknown = mount(() => solid.createComponent(RuntimePluginRow, { item: pending, changed() {} }))
   expect(unknown.querySelector(".runtime-plugin-status")).toBeNull()
@@ -276,7 +277,7 @@ test.each([
   const node = mount(() => solid.createComponent(RuntimePluginRow, { item: blocked, status: projection(blocked), changed() {} }))
   expect(node.querySelector(".runtime-plugin-status")?.textContent).toBe("未能启用")
   expect(node.textContent).toContain(copy)
-  expect(node.querySelector(".runtime-plugin-status")?.textContent).not.toBe("正常")
+  expect(node.querySelector(".runtime-plugin-status")?.textContent).not.toBe("已启用")
 })
 
 test("exact recovery banner names its plugin and opens focused management without replaying a prompt", async () => {
@@ -340,4 +341,57 @@ test("unavailable consent transport returns a visible domain failure without lea
   mount(() => solid.createComponent(HostCodeConsentDialog, {}))
   expect(await requestHostCodeConsent({ ...request, ref: { kind: "candidate", candidateId: "unavailable" } })).toEqual({ kind: "failed", code: "runtime-unavailable" })
   expect(document.querySelector("[role=dialog]")).toBeNull()
+})
+
+// #2000(冻结稿 #hub-stage-status 的「对话 · 问题提醒」一列):会话里每个要处理的连接器一条一句话 + 一个动作,
+// 词只取那一张表;在这个文件夹里不适用的 Git、已启用的、已隔离的(由隔离横幅说)都不出现。点过的动作在跑完前一直转圈。
+test("the conversation lists each connector that needs attention once, with the word table's sentence and action", async () => {
+  const projection = (packageId: string, displayName: string, state: string, components: unknown[], surface?: "native") => ({
+    v: 1, packageId, scopeKey: "", revision: 1, observedAt: 0, installed: true, enabled: true, operation: { kind: "idle" },
+    readiness: { auth: { kind: "not_required" }, connection: { kind: "not_applicable" }, loaded: "loaded" },
+    components, observation: "current", display: { state, actions: [] }, displayName, ...(surface ? { surface } : {}),
+  })
+  const mcp = (name: string, auth: unknown, connection: unknown) => ({ componentId: `mcp:${name}`, kind: "mcp", name, auth, connection, loaded: "loaded" })
+  const projections = [
+    projection("package:supabase", "Supabase", "needs_auth", [mcp("supabase", { kind: "needs_auth" }, { kind: "not_applicable" })]),
+    projection("mcp:files", "Files", "authorized_disconnected", [mcp("files", { kind: "not_required" }, { kind: "disconnected", canReconnect: true })], "native"),
+    projection("mcp:git", "Git", "inapplicable", [mcp("git", { kind: "not_required" }, { kind: "inapplicable", reason: "not_git_repo" })], "native"),
+    projection("package:github", "GitHub", "enabled", [mcp("github", { kind: "authenticated" }, { kind: "connected", toolCount: 3 })]),
+  ]
+  const reconnects: unknown[] = []
+  let settle!: () => void
+  const pending = new Promise<void>((resolve) => (settle = resolve))
+  Object.defineProperty(window, "api", {
+    configurable: true,
+    value: {
+      ext: { onHubViewChanged: () => () => {} },
+      extensions: {
+        status: async () => projections,
+        onStatusChanged: () => () => {},
+        reconnect: async (input: unknown) => {
+          reconnects.push(input)
+          await pending
+          return { ok: true }
+        },
+      },
+    },
+  })
+  const node = mount(() => solid.createComponent(ExtensionProblemNotices, { directory: "/work/app" }))
+  await flush()
+  const notices = [...node.querySelectorAll("[data-extension-problem]")]
+  expect(notices.map((notice) => notice.textContent)).toEqual(["Supabase 需要登录登录", "Files 工具未连接重连"])
+  expect(node.textContent).not.toContain("Git")
+  expect(node.querySelector('[data-extension-problem="needs_auth"] .ui-notice.warning')).not.toBeNull()
+  const reconnect = node.querySelector<HTMLButtonElement>('[data-problem-action="reconnect"]')!
+  reconnect.click()
+  await flush()
+  expect(reconnects).toEqual([{ packageId: "mcp:files", scopeKey: "" }])
+  expect(reconnect.getAttribute("aria-busy")).toBe("true")
+  settle()
+  await flush()
+  expect(node.querySelector('[data-problem-action="reconnect"]')?.getAttribute("aria-busy")).toBeNull()
+  node.querySelector<HTMLButtonElement>('[data-problem-action="authorize"]')!.click()
+  await flush()
+  expect(extHubOpen()).toBe(true)
+  expect(takePackageManagementRequest()).toMatchObject({ packageId: "package:supabase", stage: "prompt_oauth" })
 })

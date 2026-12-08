@@ -51,7 +51,7 @@ import { TOOL_POLICY_RPC_DEFINITION, toolPolicyHandlers } from "./rpc"
 import type { ToolDisplaySnapshotV1 } from "../../../schema/src/tool-identity"
 import { isCodePuppyPolicyRequest } from "../../../schema/src/codepuppy-tool-policy"
 import type { HubBridge, HubInstallSubject } from "../hub-bridge"
-import { denyHubMutationForAutomation, resolveHubInstallAsk } from "../hub-tools"
+import { confirmShownInstall, denyHubMutationForAutomation, resolveHubInstallAsk, type HubInstallApproval } from "../hub-tools"
 import { createExternalDirectoryRead } from "../external-directory-rule"
 import { createSecretMask } from "../secret-mask"
 import { createSessionStagedAttachments } from "../attachment-reader-hooks"
@@ -81,7 +81,7 @@ export interface PolicyRegistration {
    * card names it while the approval waits and after a decline). Resolves when allowed; a decline is rethrown as the
    * engine raised it. A call the gate did not prepare is refused (fail-closed).
    */
-  readonly askInstall: (call: InstallCall) => Promise<void>
+  readonly askInstall: (call: InstallCall) => Promise<HubInstallApproval | void>
 }
 
 /** One tool call: provider call IDs repeat across sessions and messages, so all three identify it. */
@@ -152,7 +152,7 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
   const displays = new Map<string, ToolDisplaySnapshotV1>()
   // BR-10: install calls the gate prepared (keyed by session + message + call) — deferred to the tool's own ask, or already
   // asked here (same-named unverified tool).
-  const installAsks = new Map<string, { decision: GateDecision; call: GateCall; install: { subject?: HubInstallSubject } } | "asked">()
+  const installAsks = new Map<string, { decision: GateDecision; call: GateCall; install: { subject: HubInstallSubject; referenceDigest?: string } } | "asked">()
   const codeModeDenials = new Map<string, UnattendedDenial | undefined>()
   const profile = (sessionID: string, agent?: string) => unattended.unattendedProfile(sessionID, agent, async () => (await context.session.get({ sessionID })).agent ?? "")
   const denied = (callID: string | undefined, denial: UnattendedDenial) => {
@@ -604,7 +604,9 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
       const prepared = installAsks.get(key)
       if (!prepared) throw Error("not installed: this install has no prepared approval")
       installAsks.delete(key)
-      if (prepared !== "asked") await confirm(deps, prepared.decision, prepared.call, prepared.install)
+      if (prepared === "asked") return
+      // #2000 R2 #1:批准后主题变了 ⇒ 换成现在的内容再问;交回批准的那份,安装只装它。
+      return confirmShownInstall(prepared.install, (install) => confirm(deps, prepared.decision, prepared.call, install), () => resolveHubInstallAsk(prepared.call, true, resolveInstallSubject))
     },
     seal: async () => {
       await context.shell.hook("create.before", (event) => secrets.command(event))
@@ -631,7 +633,7 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
           const preparedHook = packageHook(event, facts)
           calls.set(toolCallKey(event), event)
           // BR-10: the verified install tool asks from its own call (`askInstall`), once it has recorded what it installs.
-          if (install?.subject) installAsks.set(toolCallKey(event), { decision, call: { tool: event.tool, sessionID: event.sessionID, agent: event.agent, messageID: event.messageID, id: event.id, input: event.input }, install })
+          if (install?.subject) installAsks.set(toolCallKey(event), { decision, call: { tool: event.tool, sessionID: event.sessionID, agent: event.agent, messageID: event.messageID, id: event.id, input: event.input }, install: { subject: install.subject, ...(install.referenceDigest ? { referenceDigest: install.referenceDigest } : {}) } })
           else await confirm(deps, decision, event, install)
           if (install && !install.subject) installAsks.set(toolCallKey(event), "asked")
           const hook = preparedHook ?? packageHook(event, facts)

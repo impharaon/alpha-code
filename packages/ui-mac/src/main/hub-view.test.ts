@@ -272,7 +272,7 @@ describe("hub-view 三档状态(§2.5)", () => {
     const w = await world("projection")
     const files = installedPackages().find((pkg) => pkg.entries.some((item) => item.hostName === "files"))!.manifest.id
     const of = async () => (await w.service.status({ directory: w.projectDir })).find((p) => p.packageId === files)!
-    expect(await of()).toMatchObject({ installed: true, enabled: true, observation: "current", display: { state: "enabled" }, readiness: { connection: { kind: "connected" } } })
+    expect(await of()).toMatchObject({ installed: true, enabled: true, observation: "current", display: { state: "enabled", actions: ["reconnect", "details"] }, readiness: { connection: { kind: "connected" } } })
     w.engine.mcp.files = { status: "failed", error: "boom" }
     expect(await of()).toMatchObject({ display: { state: "error", actions: ["reconnect", "details"] }, readiness: { connection: { kind: "disconnected", error: "boom" } } })
     w.engine.mcp.files = { status: "connected" }
@@ -281,6 +281,26 @@ describe("hub-view 三档状态(§2.5)", () => {
     const cold = (await down.status()).find((p) => p.packageId === files)!
     expect(cold).toMatchObject({ observation: "unavailable", operation: { kind: "idle" }, display: { state: "connecting" } })
     expect((await w.service.status({ kind: "agent", directory: w.projectDir })).every((p) => p.components.some((c) => c.kind === "agent"))).toBe(true)
+  })
+
+  // #2000:原因不在路上丢 —— 服务要求登录 = 待授权(工具连接等授权后);Git 连接器开在非 Git 文件夹 = 不适用(不是故障,没有重连)。
+  test("#2000 status carries the reason: a live needs_auth is needs_auth with no tool connection yet; workspace_not_git is inapplicable", async () => {
+    const w = await world("reasons")
+    const files = installedPackages().find((pkg) => pkg.entries.some((item) => item.hostName === "files"))!.manifest.id
+    const of = async () => (await w.service.status({ directory: w.projectDir })).find((p) => p.packageId === files)!
+    w.engine.mcp.files = { status: "needs_auth", error: "MCP server \"files\" needs authorization" }
+    expect(await of()).toMatchObject({ display: { state: "needs_auth", actions: ["authorize"] }, readiness: { auth: { kind: "needs_auth" }, connection: { kind: "not_applicable" } } })
+    w.engine.mcp.files = { status: "failed", error: "[codepuppy:workspace_not_git] workspace" }
+    expect(await of()).toMatchObject({ display: { state: "inapplicable", actions: ["details"] }, readiness: { connection: { kind: "inapplicable", reason: "not_git_repo" } } })
+    w.engine.mcp.files = { status: "failed", error: "[codepuppy:spawn_failed] workspace" }
+    expect((await of()).display.state).toBe("error")
+  })
+
+  test("#2000 a single-connector package is projected under its own display name, never the internal host name", async () => {
+    const w = await world("names")
+    await record(w.globalRoot, { id: "mcp:blender-bridg-a91fcb0990", name: "blender-bridg-a91fcb0990", kind: "mcp", presentation: { displayName: "Blender Bridge" } as never })
+    const blender = (await w.service.status({ directory: w.projectDir })).find((p) => p.packageId === "mcp:blender-bridg-a91fcb0990")
+    expect(blender?.displayName).toBe("Blender Bridge")
   })
 
   // #1994 R1 #2:包账本的图不含 opencode-plugin 节点;运行代码组件按 packageId + scopeKey 从 host-code 运行视图接回同一个包。

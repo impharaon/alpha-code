@@ -223,6 +223,32 @@ function Donut(props: { labels: ReadonlyArray<string>; values: ReadonlyArray<num
 }
 
 /**
+ * 迷你折线(样张 `data-chart="spark"`):一排数字的走势,放在键值卡的数字旁边;不带坐标轴,最后一个点加圆点。
+ * 纵向按这排数自己的最小到最大铺开。对读屏是一张图,`label` 由调用方写成整句(含每个数)。
+ */
+export function Sparkline(props: { values: ReadonlyArray<number>; label: string; width?: number; height?: number; color?: number }) {
+  const width = () => props.width ?? 96
+  const height = () => props.height ?? 28
+  const points = createMemo(() => {
+    const values = props.values
+    const max = Math.max(...values)
+    const min = Math.min(...values)
+    const range = max - min || 1
+    return values.map((value, i) => ({
+      x: values.length > 1 ? ((width() - 4) * i) / (values.length - 1) + 2 : width() / 2,
+      y: height() - 3 - ((height() - 6) * (value - min)) / range,
+    }))
+  })
+  const color = () => chartColor(props.color ?? 0)
+  return (
+    <svg class="ui-chart ui-spark" width={width()} height={height()} viewBox={`0 0 ${width()} ${height()}`} role="img" aria-label={props.label}>
+      <polyline points={points().map((point) => `${point.x.toFixed(1)},${point.y.toFixed(1)}`).join(" ")} fill="none" stroke={color()} stroke-width={1.6} stroke-linejoin="round" stroke-linecap="round" />
+      <Show when={points().at(-1)}>{(last) => <circle cx={last().x} cy={last().y} r={2.2} fill={color()} />}</Show>
+    </svg>
+  )
+}
+
+/**
  * 额度表:已用 / 总量。超过 warnAt 变警示色,超过 critAt 变错误色(文字同时给出百分比,颜色不单独承担信号)。
  * ring 用于空间紧凑处(例如上下文用量);track 只画一条进度条,名字与读数只给读屏 —— 数字已经由旁边的文字说过一次
  * (下载进度「86 MB / 212 MB」)时用它,同一个状态不重复显示。

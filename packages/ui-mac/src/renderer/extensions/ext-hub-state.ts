@@ -21,14 +21,15 @@ const setOpen = (value: boolean | ((prev: boolean) => boolean)) => {
 // REQ-019 T1:hub 顶部横向 tab 分区(横向导航 + 详情面包屑)。`#1594`(REQ-236 批准稿 `#hub-tabs`):
 // 九个页签收成连接器 / 技能 / 助手三页 —— 推荐、套件、云能力成了连接器页的分组,已安装成了每页顶部一组,
 // 导入收进每页的「添加」下拉。模块级 = session 内记住上次分区,重开 hub 回到原处;不落盘(下次启动回「连接器」)。
-export type HubSection = "connectors" | "skills" | "agents"
+// #2000(样张 #shell-hub):第四类「扩展包」—— 一页列出所有扩展包(已安装的与可添加的)。
+export type HubSection = "connectors" | "skills" | "agents" | "packages"
 
 const [section, setSectionSignal] = createSignal<HubSection>("connectors")
 const setSection = (value: HubSection) => {
   setSectionSignal(value)
   if (open()) rememberHub({ section: value })
 }
-const HUB_SECTIONS: readonly HubSection[] = ["connectors", "skills", "agents"]
+const HUB_SECTIONS: readonly HubSection[] = ["connectors", "skills", "agents", "packages"]
 
 // 进入定制中心的那一步:缺省只把定制中心打开;外壳登记后改为切到定制中心模式(同时关掉设置与自动化)。
 let enterHub: () => void = () => setOpen(true)

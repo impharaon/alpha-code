@@ -7,9 +7,6 @@ import type { PlannerDeps } from "./ext-install-planner"
 import { cancelOAuthPrerequisite, createOAuthAttemptTracker, createPackageMcpOauthEngineV1 } from "./package-mcp-oauth"
 import { grantSessionGrant, revokeSessionGrant, sessionGrantRegistry } from "./ext-session-grants"
 import { fetchCurationBlob } from "./curation-blobs"
-import { PROJECT_HIDDEN_DIR } from "../shared/project-hidden-dir"
-import { readProjectPrefs, writeProjectPrefs } from "./codepuppy-workdir"
-import { ecosystemInheritEnabled, detectExternal, hasExternalImportDecision, importExternalSkills, importProjectClaudeMd, withExternalImportDecision } from "./ecosystem-import"
 import { installCustomMcp, installCustomAgent } from "./packages-store/custom"
 import { installedPackages, installedPackageCapabilities } from "./packages-store/queries"
 import { readLedgerV2, readPackageLedgerStateV1 } from "./packages-store/queries"
@@ -124,7 +121,7 @@ import { createManagedMcpConvergence, extensionTargetsOf, managedMcpNamesOf, pac
 import { credentialsPublished } from "./sidecar-credentials"
 
 
-import { isInstallOutcomeV1, type InstallRequestV1 } from "../shared/plugin-install"
+import { isInstallOutcomeV1, packageRemoteHosts, type InstallRequestV1 } from "../shared/plugin-install"
 
 
 
@@ -435,6 +432,11 @@ ipcMain.handle(LOCAL_PACKAGE_READ_CHANNELS.listInstalledPackages, async (): Prom
       const languageServers = codepuppySidecarHost.languageServers(graph.packageId, graph.pluginTree?.treeDigest ?? graph.pluginLink?.bindingId)
       return languageServers.length ? { languageServers } : {}
     }
+    // #2000:远程连接器的主机名(详情页头「mcp.supabase.com」那一截)。
+    const remoteHostsOf = (graph: (typeof state.packageGraphs)[number]) => {
+      const hosts = packageRemoteHosts(graph.declarations)
+      return hosts.length ? { remoteHosts: hosts } : {}
+    }
     return {
       ok: true as const,
       packages: state.packageGraphs.filter(graph => graph.root.kind !== "mcp" || graph.children.length > 0).map((graph) => ({
@@ -444,6 +446,8 @@ ipcMain.handle(LOCAL_PACKAGE_READ_CHANNELS.listInstalledPackages, async (): Prom
         // `#784`(owner 裁决):插件作者自己声明的显示名。存量图没有这个字段 ⇒ `null`,
         // 由呈现层回退到 root 组件名。**这一栏只管显示**,任何判定都不许读它。
         displayName: graph.displayName ?? null,
+        ...(graph.description ? { description: graph.description } : {}),
+        ...remoteHostsOf(graph),
         // 回退用的 root 组件名。它**是**一个技能的名字,不是包名 —— 只在没有显示名时才用。
         rootComponentName: graph.root.name,
         version: packageVersionFromRecordsV1(graph, state.records),
@@ -649,74 +653,6 @@ ipcMain.handle("ext-trust-check", (event: IpcMainInvokeEvent, requestedDirectory
     return { prompted: true, granted }
     },
   )(event, requestedDirectory))
-
-ipcMain.handle("ext-external-check", async (event: IpcMainInvokeEvent, requestedDirectory: string) => {
-    const none = { prompted: false, imported: false, importedSkills: [] as string[], skipped: [] as Array<{ name: string; reason: string }>, claudeMd: "none" as const }
-    const project = resolveProjectEntry(requestedDirectory)
-    if (!project.ok) return none
-    const directory = project.projectDir
-    // ADR-030(#372):项目打开位点的残留报告 —— 只读、best-effort、loud;清理只走显式通道
-    // (ext-project-residuals-clean),这里零写入零弹窗。
-
-    if (ecosystemInheritEnabled()) return none
-    const detected = detectExternal(directory, "project")
-    if (detected.skills.length === 0 && !detected.claudeMd) return none
-    const prefs = readProjectPrefs(directory)
-    if (hasExternalImportDecision(prefs)) return none
-    const items = [
-      ...detected.skills.map((s) => `· 技能:${s.source === "claude" ? ".claude" : ".agents"}/skills/${s.name}`),
-      ...(detected.claudeMd ? [`· 指令文件:${path.relative(directory, detected.claudeMd)}`] : []),
-    ].join("\n")
-    const parent = BrowserWindow.fromWebContents(event.sender) ?? undefined
-    const opts = {
-      type: "info" as const,
-      title: "检测到其它工具的扩展内容(首次)",
-      message: "此项目自带 Claude Code / .agents 生态内容,导入为本项目的 Code Puppy 扩展?",
-      detail:
-        `Code Puppy 默认不读取其它工具的目录(防止陌生项目的自带内容未经确认进入模型上下文)。\n发现:\n${items}\n\n` +
-        `「导入」= 转换为本项目 ${PROJECT_HIDDEN_DIR} 下的原生扩展(快照,与原目录脱钩,原文件不动):技能进 ${PROJECT_HIDDEN_DIR}/skills;` +
-        "CLAUDE.md 转为 AGENTS.md(引擎原生约定;已存在 AGENTS.md 时不覆盖、提示手动合并)。\n" +
-        `「忽略」= 保持不可见。本决定按项目记录一次(存于本项目 ${PROJECT_HIDDEN_DIR}/prefs.json),之后不再询问;` +
-        "以后想导入/更新快照,在会话里说「导入这个项目的外部扩展」即可(integrate-project 技能)。",
-      buttons: ["导入", "忽略(保持不可见)"],
-      defaultId: 1,
-      cancelId: 1,
-    }
-    const res = parent ? await dialog.showMessageBox(parent, opts) : await dialog.showMessageBox(opts)
-    const doImport = res.response === 0
-    let importedSkills: string[] = []
-    let skipped: Array<{ name: string; reason: string }> = []
-    let claudeMd: "agents-md-created" | "agents-md-exists" | "none" = "none"
-    if (doImport) {
-      // #390:project scope 未策展技能维持 sanctioned flat 路径(ADR-030;不注入 global 安装器)。
-      const r = await importExternalSkills(detected.skills, { scope: "project", projectDir: directory })
-      importedSkills = r.importedSkills
-      skipped = r.skipped
-      if (detected.claudeMd) {
-        try {
-          claudeMd = importProjectClaudeMd(directory, detected.claudeMd)
-        } catch (error) {
-          skipped.push({ name: "CLAUDE.md", reason: error instanceof Error ? error.message : String(error) })
-        }
-      }
-      for (const s of skipped) getLogger().warn(`[req063] project import skipped ${s.name}: ${s.reason}`)
-    }
-    const written = writeProjectPrefs(
-      directory,
-      withExternalImportDecision(readProjectPrefs(directory), doImport ? "imported" : "declined", new Date().toISOString()),
-    )
-    if (!written.ok) {
-      // 写盘失败不静默放行(反 placebo,trust-check 同款):导入产物已落地的照常生效,但决策未留痕 → 下次仍弹
-      getLogger().error(`[req063] failed to persist decision: ${written.reason}`)
-      return { prompted: true, imported: doImport, importedSkills, skipped, claudeMd, persistError: written.reason }
-    }
-    getLogger().log(`[req063] ${doImport ? "imported" : "declined"} external content for project: ${directory}`, {
-      importedSkills,
-      skipped: skipped.length,
-      claudeMd,
-    })
-    return { prompted: true, imported: doImport, importedSkills, skipped, claudeMd }
-  })
 
 const resolveEffectiveCatalog = async (): Promise<{
     entries: Catalog["entries"]
@@ -1171,8 +1107,9 @@ const sidecarHostDeps: Parameters<typeof createCodePuppySidecarHost>[0] = {
     install: async (request) => {
       const source = request.ref.kind === "created"
         ? { kind: "created" as const, draft: request.ref.draft }
-        : await pluginSources.resolveInstallSource(request.ref.id)
+        : await pluginSources.resolveInstallSource(request.ref.id, request.shown)
       if (!source) return { ok: false, code: "unknown-id", detail: "The ID was not issued by the application" }
+      if (source.kind === "changed") return { ok: false, code: "source-changed", detail: "What this installs changed after it was shown; ask again" }
       await ledgerReady
       const result = await trackedInstall({ requestId: request.requestId, source, effect: request.scope === "all-projects" ? { kind: "all-projects" } : { kind: "project", directory: request.directory }, via: "chat" })
       return isInstallOutcomeV1(result) ? result : { ok: false, code: "transaction-failed", detail: "Installation recovery is incomplete" }
@@ -1264,7 +1201,7 @@ ipcMain.handle("extensions-install", productHandler(async (_event: IpcMainInvoke
   const source = ref.kind === "catalog" ? await pluginSources.resolveInstallSource(ref.id)
     : ref.kind === "candidate" ? await pluginSources.resolveInstallSource(ref.id)
     : await pluginSources.resolveInstallSource(`marketplace:${ref.marketplace}#${ref.plugin}`)
-  if (!source) return { status: "failed", code: "unknown_entry" }
+  if (!source || source.kind === "changed") return { status: "failed", code: "unknown_entry" }
   const request: InstallRequestV1 = { requestId: "hub_" + randomUUID(), source, effect: target.kind === "project" ? { kind: "project", directory: target.directory } : { kind: "all-projects" }, via: "hub" }
   // 安装结束(含拿到 nextAction)即结束 installing;缺凭据不让卡片继续转圈。
   return packageOperations.run(installTargetOf(request), "installing", async (bind, operationId) => {
@@ -1277,7 +1214,7 @@ ipcMain.handle("extensions-install", productHandler(async (_event: IpcMainInvoke
 ipcMain.handle("extensions-save-credentials", productHandler(barrier(async (input: unknown): Promise<PackageActionResult> => {
   const key = decodePackageScopeKey(input, ["componentId", "values"])
   const values = key ? decodeCredentialValues(key.values) : undefined
-  if (!key || !values || Object.values(values).some((value) => !value.trim())) return { ok: false, code: "invalid_input" }
+  if (!key || !values) return { ok: false, code: "invalid_input" }
   const graph = ledgerGraphOf(key)
   if (!graph) return { ok: false, code: "not_found" }
   const projectDir = graph.effect?.kind === "project" ? graph.effect.projectPath : undefined
@@ -1291,6 +1228,7 @@ ipcMain.handle("extensions-save-credentials", productHandler(barrier(async (inpu
         ...(projectDir ? { projectDir } : {}),
         ...(Object.keys(split.secrets).length ? { secrets: split.secrets } : {}),
         ...(Object.keys(split.options).length ? { options: split.options } : {}),
+        ...(Object.keys(split.mcpVersions).length ? { mcpVersions: split.mcpVersions } : {}),
       })
       if (result.ok) await convergeManagedMcp(managedMcpNamesOf(codepuppyGlobalRoot(), key.packageId))
       return result

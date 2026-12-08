@@ -15,7 +15,7 @@ export type InstallRecordV2 = {
 export type PackageGraphNodeV1 = { componentId: string; kind: InstallReceiptType; name: string; required: boolean; manifestDigest: string }
 export type PackageChildRefV1 = { kind: InstallReceiptType; name: string }
 export type PackageGraphV1 = PackageGraphAnnotationsV1 & {
-  packageId: string; envelopeDigest: string; displayName?: string; installedGraphDigest: string
+  packageId: string; envelopeDigest: string; displayName?: string; description?: string; installedGraphDigest: string
   root: PackageGraphNodeV1; children: PackageGraphNodeV1[]
   pluginTree?: { treeDigest: string; storeKey: string }; pluginLink?: { bindingId: string; storeKey: string }
 }

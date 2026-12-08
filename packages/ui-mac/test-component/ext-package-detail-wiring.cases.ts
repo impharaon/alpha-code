@@ -22,7 +22,7 @@ import type { CatalogPackageViewV1 } from "../src/shared/catalog-package-view"
 import type { PluginPackageV2 } from "@codepuppy/kernel"
 import { catalogFixture, catalogWithPackages, packageArchive } from "../test-fixtures/catalog-v2/fixture"
 import { evaluatePackageForHost, resolveVerifiedPackageV1 } from "../src/main/package-installability"
-import { createPackageAdmissionCoordinator, installDesktopPackageV1, savePackageSecretsV1, readPackageAuthorizationV1 } from "../src/main/package-admission"
+import { createPackageAdmissionCoordinator, installDesktopPackageV1, savePackageSecretsV1, readPackageAuthorizationV1, splitPackageCredentialValues } from "../src/main/package-admission"
 import { installCatalog, setPackageStateV1 } from "../src/main/ext-install-planner"
 import { createPluginSources, type SourceSearchResultV1 } from "../src/main/plugin-sources"
 import { fixtureFetch } from "../test-fixtures/plugin-helper/source-fetch"
@@ -92,7 +92,6 @@ const extensions = {
   listInstalledPackages: async () => extIpcRef!.installedPackages(),
   installPackage: async (packageId: string) => extIpcRef!.installPackage(packageId),
   setPackageState: async (intent: { packageId: string; state: "enabled" | "disabled" }) => extIpcRef!.setPackageState(intent),
-  savePackageSecrets: async (intent: { packageId: string; secrets: Record<string, string> }) => extIpcRef!.savePackageSecrets(intent),
   uninstallPackage: async (packageId: string) => {
     dataLayerPackageUninstalls.push(packageId)
     // **照生产那条链走**:`use-extensions.uninstallPackage` 调的是 `extIpc`(`#765` 的呈现咽喉),
@@ -265,6 +264,26 @@ async function mountHarness(options?: {
       },
       auth: {
         start: async () => {},
+      },
+      // #2000 UX-03:管理页的密钥 / 设置对话框只经 main 的 `extensions.saveCredentials` 写 —— 这里是生产处理器
+      // (ext-ipc「extensions-save-credentials」)的那两步:按授权清单分开(splitPackageCredentialValues),再写进包
+      // (savePackageSecretsV1)。投影面本宿主没有:读状态如实失败,定制中心照旧走它自己的读面。
+      extensions: {
+        status: async () => { throw new Error("no projection surface in this harness") },
+        onStatusChanged: () => () => {},
+        cancelPrerequisite: async () => ({ ok: false as const, code: "not_found" as const }),
+        saveCredentials: async (input: { packageId: string; values: Record<string, string> }) => {
+          const authorization = await readPackageAuthorizationV1(input.packageId, admissionDeps)
+          const split = splitPackageCredentialValues(input.values, authorization.ok ? authorization.items : [])
+          if (!split) return { ok: false as const, code: "invalid_input" as const }
+          const saved = await savePackageSecretsV1({
+            packageId: input.packageId,
+            ...(Object.keys(split.secrets).length ? { secrets: split.secrets } : {}),
+            ...(Object.keys(split.options).length ? { options: split.options } : {}),
+            ...(Object.keys(split.mcpVersions).length ? { mcpVersions: split.mcpVersions } : {}),
+          }, admissionDeps)
+          return saved.ok ? { ok: true as const, status: { components: [] } } : { ok: false as const, code: "io" as const, message: saved.reason }
+        },
       },
       ext: {
       hostCode: { view: async () => ({ ok: true as const, value: [] }) },
@@ -709,22 +728,38 @@ async function installDirect(harness: Awaited<ReturnType<typeof mountHarness>>, 
 async function openManagement(id: string) {
   click(document.querySelector(`[data-installed-package="${id}"] [data-more]`))
   click(document.querySelector('[data-menu-item="manage"]'))
-  await waitFor(() => expect(document.querySelector('[data-package-detail]')?.textContent).toContain(zh["codepuppy.ext.packagePermissions"]))
+  // #2000:管理页是「工具 / 设置」两页(样张 #hub-stage-status)。
+  await waitFor(() => expect(document.querySelector('[data-package-detail] [data-detail-tab]')).toBeInstanceOf(HTMLElement))
+  await openSettingsTab()
 }
+/** #2000:管理页的账户、能力与「关于」在「设置」页(样张 #hub-stage-status)。 */
+async function openSettingsTab() {
+  await waitFor(() => expect(document.querySelector('[data-package-detail] [data-detail-tab]')).toBeInstanceOf(HTMLElement))
+  // 没有工具的包(只有技能、助手)没有页签,直接是设置。
+  const tab = Array.from(document.querySelectorAll<HTMLElement>('[data-package-detail] [role="tab"]')).find((node) => node.textContent === "设置")
+  if (tab) for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) tab.dispatchEvent(new MouseEvent(type, { bubbles: true, button: 0 }))
+  await waitFor(() => expect(document.querySelector('[data-package-detail] [data-detail-tab="settings"]')).toBeInstanceOf(HTMLElement))
+}
+
 async function removeManaged() {
   click(document.querySelector('[data-package-detail] [data-more]'))
   click(document.querySelector('[data-menu-item="remove-package"]'))
 }
 async function openToken() {
-  // 账户段只在读到账户项之后才画 —— 先等它出现再点。
+  // 账户段只在读到账户项之后才画 —— 先等它出现再点。#2000 UX-03:打开的是安装后同一个密钥框。
   await waitFor(() => expect(document.querySelector('[data-package-secret]')).toBeInstanceOf(HTMLElement))
   click(document.querySelector('[data-package-secret]'))
-  await waitFor(() => expect(document.querySelector('input[type="password"]')).toBeInstanceOf(HTMLInputElement))
+  await waitFor(() => expect(document.querySelector('[data-stage-api-key] input[type="password"]')).toBeInstanceOf(HTMLInputElement))
 }
 function fillManagementToken(value: string) {
-  filledSecretInput = document.querySelector<HTMLInputElement>('input[type="password"]')!
+  filledSecretInput = document.querySelector<HTMLInputElement>('[data-stage-api-key] input[type="password"]')!
   filledSecretInput.value = value
   filledSecretInput.dispatchEvent(new Event("input", { bubbles: true }))
+}
+const saveBlocked = () => { const save = document.querySelector<HTMLButtonElement>("[data-stage-save]"); return !!save && (save.disabled || save.getAttribute("aria-disabled") === "true") }
+async function saveManagementToken() {
+  await waitFor(() => expect(saveBlocked()).toBe(false))
+  click(document.querySelector("[data-stage-save]"))
 }
 
 describe("package detail production renderer path", () => {
@@ -795,12 +830,14 @@ describe("package detail production renderer path", () => {
     expect(search).toBeInstanceOf(HTMLInputElement)
     search!.value = "package:renderer-update"
     search!.dispatchEvent(new Event("input", { bubbles: true }))
+    // #2000 UX-01(冻结稿 #shell-hub):搜索先列本页的匹配 —— 「需要更新 Code Puppy」那一行的说明就是这几个字,
+    // 所以只有它;各来源没有这个包。
     await waitFor(() =>
       expect(
         Array.from(document.querySelectorAll("[data-package-card]")).map(
           (card) => card.getAttribute("data-package-card"),
         ),
-      ).toEqual([]),
+      ).toEqual(["package:renderer-update"]),
     )
     await waitFor(() => expect(harness.searchResults.at(-1)).toMatchObject({ query: "package:renderer-update", candidates: [] }))
     expect(harness.searchResults.at(-1)!.sources).toHaveLength(5)
@@ -810,8 +847,12 @@ describe("package detail production renderer path", () => {
     search!.dispatchEvent(new Event("input", { bubbles: true }))
     // Existing unified-search debounce is 250ms; observe its actual source rows.
     await sleep(300)
-    await waitFor(() => expect(Array.from(document.querySelectorAll("[data-source-candidate]"), row => row.getAttribute("data-source-candidate")))
+    // #2000 UX-01:目录里的这两个包已作为本页结果列在上面(按本地化名字匹配),来源结果不再重复它们。
+    await waitFor(() => expect(Array.from(document.querySelectorAll("[data-page-search-results] [data-package-card]"), row => row.getAttribute("data-package-card")))
       .toEqual(["package:renderer-ready", "package:renderer-prerequisite"]))
+    await waitFor(() => expect(harness.searchResults.at(-1)?.query).toBe("Generic Remote MCP · 本地化"))
+    expect(harness.searchResults.at(-1)!.candidates.map((candidate) => candidate.id)).toEqual(["package:renderer-ready", "package:renderer-prerequisite"])
+    expect(document.querySelectorAll("[data-source-candidate]")).toHaveLength(0)
     search!.value = ""
     search!.dispatchEvent(new Event("input", { bubbles: true }))
     await waitFor(expectInstallablePackageCards)
@@ -964,12 +1005,11 @@ describe("package detail production renderer path", () => {
     await waitFor(() => expect(document.querySelector('[data-package-detail] .codepuppy-ext-dsub button')).toBeInstanceOf(HTMLElement))
     click(document.querySelector('[data-package-detail] .codepuppy-ext-dsub button'))
     await waitFor(() => expect(harness.installResults.at(-1)).toMatchObject({ ok: true }))
-    await waitFor(() => expect(document.querySelector('[data-package-detail="package:renderer-ready"]')?.textContent).toContain(zh["codepuppy.ext.packagePermissions"]))
+    await waitFor(() => expect(document.querySelector('[data-package-detail="package:renderer-ready"] [data-detail-tab]')).toBeInstanceOf(HTMLElement))
     // 名称下有说明行(冻结稿 #hub-manage),来源与列表行相同。
     expect(document.querySelector('[data-package-detail] .codepuppy-ext-dabout')?.textContent?.trim()).not.toBe("")
-    // 没有账户 / 凭据的包不画账户段,也不显示「暂时无法读取账户状态」。
+    // 没有账户 / 凭据的包不画账户段。
     expect(document.querySelector('[data-package-detail]')?.textContent).not.toContain(zh["codepuppy.ext.packageAccounts"])
-    expect(document.querySelector('[data-package-detail]')?.textContent).not.toContain(zh["codepuppy.ext.packageAccountUnavailable"])
     expect(harness.installIntents).toEqual([{ catalogId: "package:renderer-ready" }])
     expect(document.querySelector('[data-package-authorization]')).toBeNull()
     // Nothing is left to supply, so the package is on as soon as it is installed.
@@ -986,8 +1026,8 @@ describe("package detail production renderer path", () => {
       await openToken()
       fillManagementToken(secretCanary)
       expectNoCanaryAnywhere(secretCanary, consoleOutput)
-      click(document.querySelector('[role="dialog"] .a-dialog-footer button'))
-      await waitFor(() => expect(document.querySelector('input[type="password"]')).toBeNull())
+      await saveManagementToken()
+      await waitFor(() => expect(document.querySelector('[data-stage-api-key]')).toBeNull())
       const file = currentLedger!.store.read(db => String(db.prepare("SELECT credential_path FROM package_secrets").get()!.credential_path))
       expect(readFileSync(file, "utf8")).toBe(secretCanary)
       expect(statSync(file).mode & 0o777).toBe(0o600)
@@ -1014,18 +1054,17 @@ describe("package detail production renderer path", () => {
     await installDirect(harness, "package:renderer-prerequisite")
     await openManagement("package:renderer-prerequisite")
     await openToken()
-    const input = document.querySelector<HTMLInputElement>('input[type="password"]')!
+    const input = document.querySelector<HTMLInputElement>('[data-stage-api-key] input[type="password"]')!
     expect(input.value).toBe("")
-    expect(input.required).toBe(false)
-    expect(input.placeholder).toBe(zh["codepuppy.ext.packageTokenPlaceholder"])
-    expect(document.querySelector<HTMLButtonElement>('[role="dialog"] .a-dialog-footer button')?.disabled).toBe(false)
+    // 样张 #hub-stage-api-key:密钥必填,没填之前「保存」点不了。
+    expect(saveBlocked()).toBe(true)
     fillManagementToken(secretCanary)
-    click(document.querySelector('[role="dialog"] .a-dialog-close'))
-    await waitFor(() => expect(document.querySelector('input[type="password"]')).toBeNull())
+    click(document.querySelector("[data-stage-cancel]"))
+    await waitFor(() => expect(document.querySelector('[data-stage-api-key]')).toBeNull())
     expect(readPackageLedgerStateV1(harness.globalRoot)).toMatchObject({ ok: true, packageGraphs: [{ packageId: "package:renderer-prerequisite" }] })
     expect(existsSync(join(layoutPaths(harness.userData).mcpSecrets, "generic-remote"))).toBe(false)
     await openToken()
-    expect(document.querySelector<HTMLInputElement>('input[type="password"]')?.value).toBe("")
+    expect(document.querySelector<HTMLInputElement>('[data-stage-api-key] input[type="password"]')?.value).toBe("")
     expectNoCanaryAnywhere(secretCanary, consoleOutput)
     expect(harness.installIntents).toHaveLength(1)
   })
@@ -1036,14 +1075,16 @@ describe("package detail production renderer path", () => {
     await openManagement("package:renderer-prerequisite")
     await openToken()
     fillManagementToken(secretCanary)
-    click(document.querySelector('[role="dialog"] .a-dialog-footer button'))
-    await waitFor(() => expect(document.querySelector('input[type="password"]')).toBeNull())
+    await saveManagementToken()
+    await waitFor(() => expect(document.querySelector('[data-stage-api-key]')).toBeNull())
     await openToken()
     const original = currentLedger!.store.mutate.bind(currentLedger!.store)
     const failure = spyOn(currentLedger!.store, "mutate").mockImplementation((op, prepare, commit) => original(op, prepare, (db, staged) => { commit(db, staged); throw Error("injected credential commit failure") }))
     fillManagementToken("invalid-replacement-canary-r2")
-    click(document.querySelector('[role="dialog"] .a-dialog-footer button'))
-    await waitFor(() => expect(document.querySelector('[role="dialog"] [role="alert"]')).toBeInstanceOf(HTMLElement))
+    await saveManagementToken()
+    // 写没成:框里说一句并给「重试」,已存的令牌不变。
+    await waitFor(() => expect(document.querySelector('[data-stage-api-key] [role="alert"]')).toBeInstanceOf(HTMLElement))
+    expect(document.querySelector("[data-stage-retry]")).toBeInstanceOf(HTMLElement)
     failure.mockRestore()
     const file = currentLedger!.store.read(db => String(db.prepare("SELECT credential_path FROM package_secrets").get()!.credential_path))
     expect(readFileSync(file, "utf8")).toBe(secretCanary)
@@ -1051,13 +1092,17 @@ describe("package detail production renderer path", () => {
     expect(harness.installIntents).toHaveLength(1)
   })
 
-  test("direct install transport and declared failure render inline, leave no content and permit retry", async () => {
+  test("direct install transport and declared failure are said once (toast), leave no content and permit retry", async () => {
     for (const options of [{ rejectPreviewOnce: true }, { failPreviewOnce: true }]) {
       const harness = await mountHarness(options)
       click(packageCard("package:renderer-ready").querySelector('button'))
-      await waitFor(() => expect(packageCard("package:renderer-ready").querySelector('[role="alert"]')).toBeInstanceOf(HTMLElement))
+      // #2000(样张 #hub-stage-install):卡上不钉错误;失败经提示条说一次,卡回到可再装的样子。
+      await waitFor(() => expect(document.querySelector('.a-toast[data-kind="error"]')).toBeInstanceOf(HTMLElement))
+      expect(packageCard("package:renderer-ready").querySelector('[role="alert"]')).toBeNull()
       expect(readPackageGraphs(harness.globalRoot)).toEqual({ ok: true, packageGraphs: [] })
       expect(document.querySelector('[data-package-authorization]')).toBeNull()
+      // 安装结束:「正在安装」换回可再点的按钮。
+      await waitFor(() => expect(packageCard("package:renderer-ready").querySelector("button[data-iact]")).toBeInstanceOf(HTMLElement))
       await installDirect(harness)
       expect(harness.installIntents).toHaveLength(2)
       for (const dispose of disposals.splice(0)) dispose()
@@ -1152,14 +1197,14 @@ describe("package detail production renderer path", () => {
   })
 
   // `#1949`:市场卡片在说明下方列出全部前提,每项一个徽标,不截断;安装前详情用同一个徽标并分出必需与可选。
-  test("#1949 a market card and the pre-install detail list every prerequisite as a badge", async () => {
+  test("#1949 / #2000 the market card stays clean; the pre-install detail lists every prerequisite as a badge", async () => {
     const harness = await mountHarness()
     const view = (harness.browseResults.at(-1) as { catalog: { packages: CatalogPackageViewV1[] } }).catalog.packages.find(item => item.catalogId === "package:renderer-prerequisite")!
     expect(view.prerequisites.items.length).toBeGreaterThan(0)
     const badges = (scope: Element) => Array.from(scope.querySelectorAll("[data-prerequisite-badge]"))
     const card = packageCard("package:renderer-prerequisite")
-    expect(badges(card).map(node => node.getAttribute("data-prerequisite-badge"))).toEqual(view.prerequisites.items.map(item => item.prerequisiteId))
-    for (const [index, item] of view.prerequisites.items.entries()) expect(badges(card)[index]!.textContent).toContain(item.label)
+    // #2000(样张 #hub-stage-install):卡上只有图标、名称、一行说明与一个动作 —— 前提徽标挪到详情页。
+    expect(badges(card)).toEqual([])
     expect(badges(packageCard("package:renderer-ready"))).toEqual([])
     click(card)
     await waitFor(() => expect(document.querySelector('[data-package-detail="package:renderer-prerequisite"] [data-prerequisite-badge]')).toBeInstanceOf(HTMLElement))
@@ -1169,13 +1214,14 @@ describe("package detail production renderer path", () => {
       expect(badges(detail)[index]!.textContent).toContain(item.required ? zh["codepuppy.ext.packageRequired"] : zh["codepuppy.ext.packageOptional"])
   })
 
-  test("V2 ownership and presentation are visible in Hub and Detail", async () => {
+  test("V2 ownership and presentation: the card says what it does; publisher and support tier are on the detail", async () => {
     const harness = await mountHarness()
     const card = packageCard("package:renderer-ready")
     expect(card.textContent).toContain("本地化")
     const view = (harness.browseResults.at(-1) as { catalog: { packages: CatalogPackageViewV1[] } }).catalog.packages.find(item => item.catalogId === "package:renderer-ready")!
-    expect(card.textContent).toContain(view.ownership!.authored)
-    expect(card.textContent).toContain(zh[({ "first-party": "codepuppy.ext.supportFirstParty", curated: "codepuppy.ext.supportCurated", community: "codepuppy.ext.supportCommunity" } as const)[view.ownership!.supportTier]])
+    // #2000(样张 #hub-stage-install):发布者 / 支持级别、分类 · 许可都不在卡上。
+    expect(card.textContent).not.toContain(view.ownership!.authored)
+    expect(card.textContent).not.toContain(zh[({ "first-party": "codepuppy.ext.supportFirstParty", curated: "codepuppy.ext.supportCurated", community: "codepuppy.ext.supportCommunity" } as const)[view.ownership!.supportTier]])
     expect(card.textContent).not.toContain(view.ownership!.supportTier)
     click(card)
     await waitFor(() => expect(document.querySelector("[data-package-detail]")?.textContent).toContain(view.ownership!.authored))

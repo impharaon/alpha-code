@@ -639,6 +639,10 @@ export type InstalledPackageV1 = {
    *  **只管显示**:不是 provenance(那是 child record 的 `origin`)、不是身份(那是 `packageId`),
    *  也不是任何判定的输入。 */
   displayName: string | null
+  /** #2000:包自己写的一句说明(目录里没有这个包时用它)。 */
+  description?: string
+  /** #2000:远程连接器连的主机名(只有主机名,不含路径与参数),详情页头上写出来。 */
+  remoteHosts?: string[]
   /** 回退名。它**是**包里某个技能的名字,不是包名 —— 只在 `displayName` 缺席时才用。 */
   rootComponentName: string
   version: string | null
@@ -1149,16 +1153,6 @@ export type ElectronAPI = {
     ) => Promise<{ ok: true; previous: string | null } | { ok: false; reason: string }>
     /** REQ-060 信任门:项目含可执行扩展且未决策 → main 弹 per-project 确认;granted 后调用方 dispose 生效。 */
     trustCheck: (directory: string) => Promise<{ prompted: boolean; granted: boolean; persistError?: string; incomplete?: boolean }>
-    /** REQ-063 外部生态导入门:项目含 .claude/.agents skills / CLAUDE.md 且未决策 → main 弹确认;
-     *  「导入」= 转换落项目 .codepuppy(imported 后调用方 dispose 生效)。 */
-    externalCheck: (directory: string) => Promise<{
-      prompted: boolean
-      imported: boolean
-      importedSkills: string[]
-      skipped: Array<{ name: string; reason: string }>
-      claudeMd: "agents-md-created" | "agents-md-exists" | "none"
-      persistError?: string
-    }>
     /** ADR-030(#372):收回的 project 受管安装 —— 残留只读检测(项目打开位点另有 loud 日志)。
      *  unknown 店 / orphan agent 面 = 只报告;cleanBlockers = 账本失据,清理会整单拒。 */
     projectResidualsCheck: (projectDir: string) => Promise<

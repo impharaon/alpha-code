@@ -1,41 +1,20 @@
 import { layoutPaths } from "./user-data-layout"
 import { desktopUserDataPath } from "./user-data-path"
 import { writeLayerFile } from "./layer-file"
-// ecosystem-import — REQ-063(ADR-024):外部生态继承 default-deny 的「同意 = 安装期转换导入」后端。
+// ecosystem-import — REQ-063(ADR-024):本机其他工具(Claude Code / Codex)里的扩展内容的检测与转换导入。
 //
 // 上游静默继承面只有两类(源码钉死,skill/index.ts:21-22 + instruction.ts:62-66):
 //   skill(~/.claude/skills、~/.agents/skills、项目同名目录)与 CLAUDE.md(全局 + 项目)。
 // default-deny `#1667` 起由注入配置里的移除指令 `-opencode.config.compatibility` 承担(裁决书 N3,codepuppy-config-injection.ts
-// 的 governanceFloor;v1 的两个进程级 flag OPENCODE_DISABLE_EXTERNAL_SKILLS / OPENCODE_DISABLE_CLAUDE_CODE_PROMPT 在 2.x
-// 无读者,随之删除;2.x 核心也不读 CLAUDE.md,指令文件只认 AGENTS.md)。本模块承载 consent 之后的
-// **转换导入**(ADR-023 一脉:产物为原生 alpha 资产,与外部目录脱钩 —— 快照语义,重导入是唯一
-// 更新通道):
-//   - skill  → importSkillFolder(既有 REQ-033 管线:frontmatter 校验/防逃逸/receipts),
-//              origin 标 imported-claude / imported-agents 可溯源;
-//   - 项目 CLAUDE.md → AGENTS.md(引擎原生指令约定,零新通道;已有 AGENTS.md → loud 让用户手动
-//              合并,绝不静默覆盖/追加,C28);
-//   - 全局 CLAUDE.md → `<current-environment-root>/instructions/imported-claude-code.md`(sidecar injectCodePuppyConfig
-//              扫描该目录并入 instructions —— alpha 原生通道)。
-//
-// 记账:项目决策 = `.codepuppy/prefs.json` 的 externalImport(版本化,REQ-060 extensionsConsent 同款);
-// 全局一次性迁移门 = `<current-environment-root>/ecosystem-import.json`(marker,防重复弹)。
+// 的 governanceFloor)。导入只从定制中心「添加 ▾ → 从本机其他工具导入」开始(#1994 §4.2.1;打开项目时不再弹框,#2000);
+// 产物为原生资产,与外部目录脱钩 —— 快照语义,重导入是唯一更新通道。
 
 import { createHash } from "node:crypto"
 import * as fs from "node:fs"
 import * as path from "node:path"
 import { parse as parseJsonc, type ParseError } from "jsonc-parser"
 import type { Capture } from "@codepuppy/kernel"
-import { exportedFlag } from "@opencode/util/codepuppy-bootstrap"
 import { codepuppyGlobalRoot } from "./engine-config-truth"
-import { importSkillFolder } from "./ext-fs-installer"
-import type { InstallTarget } from "../preload/types"
-
-export const EXTERNAL_IMPORT_VERSION = 1
-
-/** 与启动文档的 switches.ecosystemInherit 同一判法(开关的唯一判法 exportedFlag,`#1698`),main 的检测 / 弹窗与引擎侧不会各判各的。 */
-export function ecosystemInheritEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  return exportedFlag(env.CODEPUPPY_ECOSYSTEM_INHERIT) === true
-}
 
 export type ExternalSkill = { name: string; dir: string; source: "claude" | "agents" }
 export type ExternalContent = { skills: ExternalSkill[]; claudeMd: string | null }
@@ -78,58 +57,6 @@ export function detectExternal(root: string, scope: "project" | "global"): Exter
     /* absent */
   }
   return { skills, claudeMd }
-}
-
-export type ImportOutcome = {
-  importedSkills: string[]
-  skipped: Array<{ name: string; reason: string }>
-  claudeMd: "agents-md-created" | "agents-md-exists" | "instructions-file" | "none"
-}
-
-/** skills 转换导入(项目/全局同一管线,只差 target 与 origin)。
- *  项目 scope 成功导入 ≥1 项时,补项目 `codepuppy.jsonc` 的 skills.paths 注册("./.codepuppy/skills")
- *  —— 引擎经 ext config hook 按此发现项目技能;漏注册 =
- *  文件落了但引擎永远看不见(2026-07-08 真机验收当场抓到的缺口)。 */
-/** #390:global 未策展技能安装器 —— 由 electron 侧调用方注入(planner 的 CAS 事务路径),使本
- *  纯 fs 模块不必 import planner(保持 bun test 无 electron 加载不变量,见文件头 §纯 fs)。 */
-export type EcosystemGlobalSkillInstaller = (
-  dir: string,
-  origin: "imported-claude" | "imported-agents",
-) => Promise<{ ok: true; name?: string } | { ok: false; reason: string }>
-
-export async function importExternalSkills(
-  skills: readonly ExternalSkill[],
-  target: InstallTarget,
-  // #390:global scope **必须**注入 CAS 事务安装器(缺省即 fail-closed,不静默退回 flat —— review r1
-  // Major 1);project scope 走 flat sanctioned 路径(ADR-030,忽略 installGlobal)。
-  installGlobal?: EcosystemGlobalSkillInstaller,
-): Promise<Pick<ImportOutcome, "importedSkills" | "skipped">> {
-  const importedSkills: string[] = []
-  const skipped: Array<{ name: string; reason: string }> = []
-  // global 漏注入安装器 = fail-closed 全跳(绝不把 global 内容退回 flat 直写路径)。
-  if (target.scope === "global" && !installGlobal) {
-    return { importedSkills, skipped: skills.map((s) => ({ name: s.name, reason: "global import requires a transactional installer (fail-closed)" })) }
-  }
-  for (const s of skills) {
-    const origin = s.source === "claude" ? "imported-claude" : "imported-agents"
-    const r =
-      target.scope === "global"
-        ? await installGlobal!(s.dir, origin)
-        : await importSkillFolder(s.dir, target, origin)
-    if (r.ok) importedSkills.push(("name" in r && r.name) ? r.name : s.name)
-    else skipped.push({ name: s.name, reason: r.reason })
-  }
-  return { importedSkills, skipped }
-}
-
-/** 项目 CLAUDE.md → AGENTS.md(引擎原生约定)。已有 AGENTS.md → 不动 + 如实报告(C28)。 */
-export function importProjectClaudeMd(projectDir: string, claudeMdPath: string): "agents-md-created" | "agents-md-exists" {
-  const agentsMd = path.join(projectDir, "AGENTS.md")
-  if (fs.existsSync(agentsMd)) return "agents-md-exists"
-  const body = fs.readFileSync(claudeMdPath, "utf8")
-  const provenance = `<!-- imported from ${path.basename(path.dirname(claudeMdPath)) === ".claude" ? ".claude/CLAUDE.md" : "CLAUDE.md"} by Code Puppy (REQ-063 snapshot import; re-import to refresh) -->\n\n`
-  fs.writeFileSync(agentsMd, provenance + body)
-  return "agents-md-created"
 }
 
 /** 全局 CLAUDE.md → `<current-environment-root>/instructions/imported-claude-code.md`(sidecar 注入通道)。 */
@@ -222,22 +149,6 @@ export function externalMcpCapture(config: ExternalMcpConfig): Extract<Capture, 
       return bytes
     },
   }
-}
-
-
-// ── 项目决策记账(T2;REQ-060 extensionsConsent 同款版本化)────────────────────────
-import type { ProjectPrefs } from "./codepuppy-cloud-consent"
-import { PROJECT_HIDDEN_DIR } from "../shared/project-hidden-dir"
-
-export type ExternalImportPref = { version: number; decision: "imported" | "declined"; at: string }
-
-export function hasExternalImportDecision(prefs: ProjectPrefs): boolean {
-  const p = prefs.externalImport as ExternalImportPref | undefined
-  return p?.version === EXTERNAL_IMPORT_VERSION
-}
-
-export function withExternalImportDecision(prefs: ProjectPrefs, decision: "imported" | "declined", iso: string): ProjectPrefs {
-  return { ...prefs, externalImport: { version: EXTERNAL_IMPORT_VERSION, decision, at: iso } }
 }
 
 // ── #1994 §4.2.1:「添加 ▾ → 从本机其他工具导入」(显式入口,取代启动时的一次性导入弹窗)──────────────────

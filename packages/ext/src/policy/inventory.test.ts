@@ -114,4 +114,22 @@ describe("Settings inventory", () => {
     const states = inventory.services.flatMap((service) => service.tools.map((tool) => tool.effective))
     expect(states.every((effective) => effective.state === "disabled" && effective.reason.kind === "quarantine")).toBe(true)
   })
+
+  // #2000:连接器详情的「风险」列读的是服务端给工具的只读 / 破坏性提示;只带这两项,标题等其它提示不外露,没有提示就不带。
+  test("I6 each MCP tool carries the server's read-only / destructive hints and nothing else", () => {
+    const tool = (name: string, annotations?: unknown) =>
+      toolFacts({ id: `policy_${name}`, name, options: { namespace: "policy" }, ...mcpToolMark("policy", name), ...(annotations === undefined ? {} : { annotations }) }, input())
+    const inventory = buildInventory(snapshot(), [tool("read_rows", { readOnlyHint: true, title: "Read rows", openWorldHint: false }), tool("drop_table", { readOnlyHint: false, destructiveHint: true }), tool("plain", { title: "Plain" }), tool("bare")], [])
+    const hints = Object.fromEntries(inventory.services[0]!.tools.map((row) => [row.identity.name, row.annotations]))
+    expect(hints).toEqual({ read_rows: { readOnlyHint: true }, drop_table: { readOnlyHint: false, destructiveHint: true }, plain: undefined, bare: undefined })
+  })
+
+  // #2000:工具的显示名用服务端给的 title(工具自己的 title 优先,其次提示里的 title),没有就用原名。
+  test("I7 each MCP tool carries the server's display title when it gives one", () => {
+    const tool = (name: string, extra: Record<string, unknown>) =>
+      toolFacts({ id: `policy_${name}`, name, options: { namespace: "policy" }, ...mcpToolMark("policy", name), ...extra } as never, input())
+    const inventory = buildInventory(snapshot(), [tool("list_projects", { title: "列出项目", annotations: { title: "List projects" } }), tool("run_sql", { annotations: { title: "执行 SQL" } }), tool("bare", {}), tool("blank", { title: "  " })], [])
+    const titles = Object.fromEntries(inventory.services[0]!.tools.map((row) => [row.identity.name, row.title]))
+    expect(titles).toEqual({ list_projects: "列出项目", run_sql: "执行 SQL", bare: undefined, blank: undefined })
+  })
 })

@@ -421,10 +421,10 @@ describe("#1994 package problems come from the extension status projection", () 
     expect(entryLabel()).toBe(countLabel(1))
     await openList()
     expect(items()).toHaveLength(1)
-    expect(items()[0]!.querySelector("b")?.textContent).toBe("Supabase 需要授权")
+    expect(items()[0]!.querySelector("b")?.textContent).toBe("Supabase 需要登录")
     expect(items()[0]!.textContent).not.toContain(failed("supabase"))
     const action = items()[0]!.querySelector<HTMLButtonElement>(".codepuppy-problems-act")!
-    expect(action.textContent).toBe("去授权")
+    expect(action.textContent).toBe("登录")
     action.click()
     await settle()
     expect(runtime.takePackageManagementRequest()).toEqual({ packageId: "package:supabase", stage: "prompt_oauth" })
@@ -452,6 +452,26 @@ describe("#1994 package problems come from the extension status projection", () 
     expect(runtime.takePackageManagementRequest()).toBeUndefined()
     expect(runtime.takeHubLocateTarget("mcp:files")).toBe(true)
     runtime.setExtHubOpen(false)
+  })
+
+  // #2000:已装包里的连接器只有一个状态 —— 投影说了算;它的启动快照不再在入口里另列一条(同一个连接器两种说法)。
+  // Git 连接器开在非 Git 文件夹:投影是「不适用」,入口里什么都没有。
+  test("#2000 a managed connector is listed once from its projection; its launch snapshot is not a second item, and not-a-Git-repo is no item", async () => {
+    const git = projection("package:git", "Git", { state: "inapplicable", actions: ["details"] }, { auth: { kind: "not_required" }, connection: { kind: "inapplicable", reason: "not_git_repo" }, loaded: "loaded" })
+    const api = extensionsApi([needsAuth, git])
+    const snapshot: LaunchSnapshot = { identity: { directory: "/w", server: "supabase", attempt: "one" }, sidecarGeneration: "7", sequence: 1, state: { phase: "failed", failure: { kind: "download", detail: "connection interrupted" }, diagnostic: "one" } }
+    const host = (window as unknown as { api: Record<string, unknown> }).api
+    host.sidecarGeneration = { subscribe: () => () => {} }
+    host.connectorLaunch = { list: async () => [snapshot], subscribe: () => () => {}, retry: async () => ({ ok: true }) }
+    // 引擎对 Git 报的是带登记码的启动失败(`[codepuppy:workspace_not_git]`);入口(设置 › 诊断与恢复读的同一份)只听投影。
+    mount(engine({ supabase: { status: "needs_auth" }, git: { status: "failed", error: "[codepuppy:workspace_not_git] workspace is not a git repository" } }))
+    await settle()
+    await openList()
+    expect(items().map((item) => item.querySelector("b")?.textContent)).toEqual(["Supabase 需要登录"])
+    api.set([enabled, git])
+    await settle()
+    expect(entry()).toBeNull()
+    expect(toasts()).toHaveLength(0)
   })
 
   // R1 #8:连接器状态事件到来 ⇒ 包状态同一刻重读(不只等 main 的推送)。

@@ -474,6 +474,7 @@ export function extensionWarning(warning: string): string {
 // net-failure-copy 的同一套句子;认不出的码说「上次未能生效」。引擎原文只留在开发者详情 / 悬停。
 const MCP_START_FAILURE: Record<string, Parameters<typeof t>[0]> = {
   workspace_missing: "codepuppy.ext.mcpFailure.workspaceMissing",
+  workspace_not_git: "codepuppy.connectorLaunch.notGit",
   dependency_missing: "codepuppy.ext.mcpFailure.dependencyMissing",
   spawn_failed: "codepuppy.ext.mcpFailure.spawnFailed",
   handshake_timeout: "codepuppy.ext.mcpFailure.handshakeTimeout",

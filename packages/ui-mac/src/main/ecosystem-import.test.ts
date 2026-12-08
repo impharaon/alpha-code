@@ -13,18 +13,14 @@ import {
   detectExternal,
   detectExternalMcp,
   externalMcpCapture,
-  EXTERNAL_IMPORT_VERSION,
-  hasExternalImportDecision,
-  importExternalSkills,
   importGlobalClaudeMd,
-  importProjectClaudeMd,
   listCodePuppyInstructionFiles,
-  withExternalImportDecision,
   detectExternalSources,
   discoverExternalCandidates,
   importSelectedCandidates,
   type ImportSelectedDeps,
 } from "./ecosystem-import"
+import { importSkillFolder } from "./ext-fs-installer"
 import { PROJECT_HIDDEN_DIR } from "../shared/project-hidden-dir"
 import { ECOSYSTEM_COMPATIBILITY_PLUGIN, injectCodePuppyConfig } from "./codepuppy-config-injection"
 import { publishMainBootstrap, unpublishTestBootstrap } from "../../test-component/codepuppy-bootstrap-fixture"
@@ -116,46 +112,18 @@ describe("detectExternal — 只报上游真会继承的范围", () => {
 })
 
 describe("转换导入 — 快照 + 溯源 + 不碰源", () => {
-  // #390(review r1 Major 1):global scope 漏注入事务安装器 = fail-closed 全跳,绝不静默退回 flat
-  // 直写路径。global 走事务的正例见 ext-uncurated-import.test.ts 的路由 wiring 用例。
-  test("global skills(无注入 installer)→ fail-closed 全跳,不落 flat、源不动", async () => {
-    const home = path.join(tmp, "home")
-    mkSkill(home, ".claude", "graphify")
-    mkSkill(home, ".agents", "helper")
-    const detected = detectExternal(home, "global")
-    const r = await importExternalSkills(detected.skills, { scope: "global" })
-    expect(r.importedSkills).toEqual([])
-    expect(r.skipped.map((s) => s.name).sort()).toEqual(["graphify", "helper"])
-    expect(r.skipped.every((s) => s.reason.includes("fail-closed"))).toBe(true)
-    // 未走 flat:~/.alpha/skills 未创建,源目录不动。
-    expect(fs.existsSync(path.join(tmp, PROJECT_HIDDEN_DIR, "skills", "graphify"))).toBe(false)
-    expect(fs.existsSync(path.join(home, ".claude", "skills", "graphify", "SKILL.md"))).toBe(true)
-  })
   test("project package re-import is idempotent and preserves same-name user files", async () => {
     const proj = path.join(tmp, "proj-dup")
     mkSkill(proj, ".claude", "graphify")
     fs.mkdirSync(path.join(proj, PROJECT_HIDDEN_DIR, "skills", "graphify"), { recursive: true })
     fs.writeFileSync(path.join(proj, PROJECT_HIDDEN_DIR, "skills", "graphify", "SKILL.md"), "user's own\n")
     for (let attempt = 0; attempt < 2; attempt++) {
-      const r = await importExternalSkills(detectExternal(proj, "project").skills, { scope: "project", projectDir: proj })
-      expect(r.importedSkills).toEqual(["graphify"])
-      expect(r.skipped).toEqual([])
+      const [skill] = detectExternal(proj, "project").skills
+      expect(await importSkillFolder(skill!.dir, { scope: "project", projectDir: proj })).toMatchObject({ ok: true })
     }
     expect(fs.readFileSync(path.join(proj, PROJECT_HIDDEN_DIR, "skills", "graphify", "SKILL.md"), "utf8")).toBe("user's own\n")
     expect(readRuntimeSnapshot(ledger.paths.engine)?.packages).toHaveLength(1)
 
-  })
-  test("项目 CLAUDE.md → AGENTS.md(带快照溯源头);已存在 AGENTS.md → 不动 + 如实报告", () => {
-    const proj = path.join(tmp, "proj")
-    fs.mkdirSync(proj, { recursive: true })
-    fs.writeFileSync(path.join(proj, "CLAUDE.md"), "# my rules\n")
-    expect(importProjectClaudeMd(proj, path.join(proj, "CLAUDE.md"))).toBe("agents-md-created")
-    const agents = fs.readFileSync(path.join(proj, "AGENTS.md"), "utf8")
-    expect(agents).toContain("imported from CLAUDE.md")
-    expect(agents).toContain("# my rules")
-    fs.writeFileSync(path.join(proj, "AGENTS.md"), "existing agents md\n")
-    expect(importProjectClaudeMd(proj, path.join(proj, "CLAUDE.md"))).toBe("agents-md-exists")
-    expect(fs.readFileSync(path.join(proj, "AGENTS.md"), "utf8")).toBe("existing agents md\n") // 绝不覆盖
   })
   test("全局 CLAUDE.md → ~/.alpha/instructions/(sidecar 注入清单可见)", () => {
     const home = path.join(tmp, "home")
@@ -167,21 +135,12 @@ describe("转换导入 — 快照 + 溯源 + 不碰源", () => {
   })
 })
 
-describe("记账 — 项目 prefs 版本化 + 全局 marker 一次性", () => {
-  test("prefs:决策落版本;版本升级 = 重新弹(REQ-060 同款语义)", () => {
-    const p1 = withExternalImportDecision({}, "declined", "2026-07-08T00:00:00Z")
-    expect(hasExternalImportDecision(p1)).toBe(true)
-    expect(hasExternalImportDecision({ externalImport: { version: EXTERNAL_IMPORT_VERSION - 1, decision: "imported", at: "x" } })).toBe(false)
-    expect(hasExternalImportDecision({})).toBe(false)
-  })
-})
-
 describe("project skill discovery uses the runtime snapshot", () => {
   test("imported project skills enter the scoped image without writing a skills config", async () => {
     const proj = path.join(tmp, "proj-reg")
     mkSkill(proj, ".claude", "demo")
-    const r = await importExternalSkills(detectExternal(proj, "project").skills, { scope: "project", projectDir: proj })
-    expect(r.importedSkills).toEqual(["demo"])
+    const [skill] = detectExternal(proj, "project").skills
+    expect(await importSkillFolder(skill!.dir, { scope: "project", projectDir: proj })).toMatchObject({ ok: true })
     const snapshot = readRuntimeSnapshot(ledger.paths.engine)!
     expect(snapshot.enabledSkillDirs).toHaveLength(1)
     expect(snapshot.enabledSkillDirs[0]!.scope).toEqual({ scopeKey: packageScope({ project: proj }).scopeKey })
@@ -196,7 +155,7 @@ describe("project skill discovery uses the runtime snapshot", () => {
     const original = '{\n  // user comment\n  "mcp": { "servers": { "x": { "transport": "http", "url": "https://e" } } }\n}\n'
     fs.writeFileSync(file, original)
     for (let attempt = 0; attempt < 2; attempt++) {
-      expect((await importExternalSkills(detectExternal(proj, "project").skills, { scope: "project", projectDir: proj })).importedSkills).toEqual(["demo"])
+      expect(await importSkillFolder(detectExternal(proj, "project").skills[0]!.dir, { scope: "project", projectDir: proj })).toMatchObject({ ok: true })
       expect(fs.readFileSync(file, "utf8")).toBe("// codepuppy-packages:[]\n" + original)
     }
     expect(readRuntimeSnapshot(ledger.paths.engine)?.enabledSkillDirs).toHaveLength(1)

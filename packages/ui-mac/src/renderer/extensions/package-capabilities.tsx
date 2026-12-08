@@ -17,6 +17,8 @@ export type PackageCapabilitiesInput = {
   packageId: string
   /** extIpc.packageDetail(packageId):目录视图;目录里没有(已下架、经来源安装)时为 null。 */
   view: CatalogPackageViewV1 | null
+  /** #2000:这个包是不是从目录装的 —— 只有目录来源的包,目录里没有它时才说「目录里已没有这个包的说明」。 */
+  catalogSourced?: boolean
   /** 已安装时传:包账本的能力视图。 */
   installed?: InstalledPackageCapabilitiesV1
   /** 已安装时传:工具策略清单(tool-policy inventory),用于 MCP 发现的工具名。 */
@@ -90,7 +92,7 @@ export function PackageCapabilitiesSection(props: PackageCapabilitiesInput) {
   )
   return (
     <>
-      <Show when={props.view === null}>
+      <Show when={props.view === null && props.catalogSourced}>
         <p class="codepuppy-ext-dnote" data-package-catalog-gone="">{t("codepuppy.ext.packageCatalogGone")}</p>
       </Show>
       {/* 能力来自账本(已安装)时用管理页的形制;来自目录时(安装前,或账本读不出)用目录详情的形制。 */}

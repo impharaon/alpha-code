@@ -28,6 +28,21 @@ import { ToolPolicyWriteError, type ToolPolicySnapshot, type ToolPolicyStore, ty
 /** §3: a dynamic tool with no applicable broad override is "newly discovered" in Settings. */
 const DYNAMIC_CLASSES = new Set<ToolClass>(["third-party-mcp", "plugin"])
 
+/** #2000: the server's read-only / destructive hints, for the connector page's risk column; absent when it gave neither. */
+function riskHints(annotations: ToolFacts["annotations"]): Pick<ToolPolicyInventoryToolV1, "annotations"> {
+  const hints = Object.fromEntries(
+    (["readOnlyHint", "destructiveHint"] as const).filter((key) => typeof annotations?.[key] === "boolean").map((key) => [key, annotations![key]]),
+  )
+  return Object.keys(hints).length > 0 ? { annotations: hints } : {}
+}
+
+/** #2000: the server's display title (the tool's own, else its hints' title); absent when it gave none. */
+function displayTitle(facts: ToolFacts): Pick<ToolPolicyInventoryToolV1, "title"> {
+  const hinted = facts.annotations?.title
+  const title = facts.title ?? (typeof hinted === "string" && hinted.trim() ? hinted.trim() : undefined)
+  return title === undefined ? {} : { title }
+}
+
 export function buildInventory(
   snapshot: ToolPolicySnapshot,
   tools: readonly ToolFacts[],
@@ -64,6 +79,8 @@ export function buildInventory(
       effective: { state: effective.state, action: effective.action, reason: effective.reason as ToolPolicyInventoryToolV1["effective"]["reason"] },
       ...(toolRecord !== undefined ? { record: toolRecord } : {}),
       newlyDiscovered: DYNAMIC_CLASSES.has(cls) && !records.some((record) => selectorMatches(record.selector, subject)),
+      ...riskHints(facts.annotations),
+      ...displayTitle(facts),
     }
     const key = selectorKey({ level: "service", source: facts.identity.source, origin: facts.identity.origin })
     let service = services.get(key)

@@ -6,19 +6,18 @@ import { packageSecretKind, packageSupportTierKey } from "./ext-package-presenta
 // 运行时依赖 → 所需密钥 → 操作区. T3 fills the type-specific blocks (tools[]/SKILL.md/hooks…);
 // T4 upgrades 数据边界/依赖 to live which-checks.
 
-import { createEffect, createMemo, createResource, createSignal, For, on, Show, type Accessor, type JSX } from "solid-js"
+import { createEffect, createMemo, createResource, createSignal, For, on, onCleanup, Show, type Accessor, type JSX } from "solid-js"
 import { t } from "../i18n"
 import type { CatalogEntry, CloudPipelineSpec, McpInstallSpec, PluginInstallSpec, SkillInstallSpec } from "./catalog-types"
 import type { InstallReceipt, ExtInventory, InstalledPackageV1 } from "../../preload/types"
 import type { PackageAuthorizationItemV1 } from "../../shared/package-admission"
-import { Dialog } from "../codepuppy-ui/Dialog"
 import { Button } from "../codepuppy-ui/Button"
 import { CodePuppySettingsTools } from "../codepuppy-ui/settings-tools"
 import "../codepuppy-ui/settings.css"
 import { hubRowFor, hubStateView, type ExtensionsApi, type HubAgent } from "./use-extensions"
 import { CloudFormBox } from "./cloud-form-box"
 import { extensionError, catalogDescription, iconFor, iconForRow, PackageLogo, sourceLabel, typeLabel, Svg, LockIc, HubIc, RowStatus } from "./ext-presentation"
-import { packageCopy } from "./package-copy"
+import { EXTENSION_STAGE_COPY, packageCopy } from "./package-copy"
 import { ExtGrantedCapRow } from "./ext-authz"
 import { inventoryRowFor, inventoryInstallRow, ownershipRows, trustRows, runtimeSurfaceLabelKey, supportTierLabelKey, type PresentRow } from "./ext-inventory-present"
 import { derivePackFacts, formatPackBytes } from "./ext-pack-facts"
@@ -30,14 +29,20 @@ import type { SessionToggleView } from "./ext-session-toggle"
 import type { CurationStatus } from "../../shared/catalog-curation"
 import type { CatalogPackageViewV1 } from "../../shared/catalog-package-view"
 import { installedPackagePresentation, packagePresentation, packageRetainedReasonKey } from "./ext-package-presentation"
-import { PackageAccountDialog, PackageApiKeyDialog, PackageOAuthDialog, packageKeyUrl } from "./package-account-dialog"
+import { PackageApiKeyDialog, PackageOAuthDialog, packageKeyUrl, type PackageSettingItem } from "./package-account-dialog"
 import { extIpc, extensionsIpc } from "./ext-ipc"
+import { extensionStatusWord } from "./extension-status-word"
+import { InlineNotice, KeyValueCard, Sparkline, StatusIndicator, Tabs, type KeyValue } from "../design-system"
 import { PackageStageStatus, stageStatusRows, type StageAction, type StageCredential } from "./package-stage"
 import { projectionFor } from "./extension-status-client"
 import { recoverHostCode } from "./runtime-plugins"
 import type { ConnectorAuthFailure } from "../../shared/extension-status-projection"
 import type { NativeSourceRowV1 } from "../../shared/native-source-view"
 import { PackageCapabilitiesSection } from "./package-capabilities"
+import { ConnectorCallLog } from "./connector-call-log"
+import { callDuration, callKey, callTime, connectorCallReader, connectorCallStats, recentWeek } from "./connector-calls"
+import type { ToolPolicyInventoryV1 } from "../../shared/tool-policy-wire"
+import type { EngineApi } from "../../shared/engine-types"
 
 /** What the detail page shows: a legacy catalog entry, a host-projected package, an engine agent
  *  (no catalog identity), or the injected platform cloud connector. */
@@ -170,6 +175,8 @@ export function InstalledPackageDetail(props: {
   stagePrompt?: "prompt_api_key" | "prompt_oauth"
   onStagePromptConsumed?: () => void
   onBack: () => void
+  /** #2000「调用记录」页读引擎存着的工具调用。 */
+  engine?: () => EngineApi | undefined
 }) {
   const presentation = () => installedPackagePresentation(props.pack)
   // §4.5 / R8:目录视图只管说明(没有 = null);已安装的能力只读包账本(读不出 = null,退回目录视图)。
@@ -190,9 +197,6 @@ export function InstalledPackageDetail(props: {
     const value = authorization()
     return value?.ok ? value.items : []
   }
-  const [account, setAccount] = createSignal<PackageAuthorizationItemV1 | null>(null)
-  const [busy, setBusy] = createSignal(false)
-  const [error, setError] = createSignal("")
   const [editingPolicy, setEditingPolicy] = createSignal(false)
   const [policy] = createResource(
     () => props.directory,
@@ -222,27 +226,6 @@ export function InstalledPackageDetail(props: {
       )
       .join(" · ")
   }
-  const close = () => {
-    setAccount(null)
-  }
-  const submit = async () => {
-    const selected = account()
-    if (selected?.kind !== "mcp-oauth" || busy()) return
-    setBusy(true)
-    setError("")
-    try {
-      const result = await props.ext.authenticateMcp(selected.serviceName)
-      if (!result.ok) {
-        setError(extensionError(result.reason, "codepuppy.ext.mcpAuthFailed"))
-        return
-      }
-      close()
-      await refetch()
-    } finally {
-      setBusy(false)
-    }
-  }
-  const tokenAccount = () => { const entry = account(); return entry?.kind === "secret" || entry?.kind === "option" || entry?.kind === "mcp-version" ? entry : undefined }
   // ── #1994 §4.3.3:两行状态(账户 / 密钥 · 工具连接)与安装后的密钥 / 授权对话框,只读 main 的投影 ──
   const scopeKey = () => props.pack.effect?.projectPathHash ?? ""
   const stageStatus = () => projectionFor(props.ext.store.projections, props.pack.packageId, scopeKey())
@@ -251,10 +234,12 @@ export function InstalledPackageDetail(props: {
   const stageShown = () => { const status = stageStatus(); return !!status && stageStatusRows(status, credential()).length > 0 }
   // chain:安装后带出来的那一串 —— 存完 / 授权完再看投影,还缺就接着问下一个(用户取消即停)。
   type StageDialog =
-    | { kind: "api_key"; prerequisite: boolean; componentId?: string; keys: readonly { id: string; label: string }[]; chain?: boolean }
+    | { kind: "api_key"; prerequisite: boolean; componentId?: string; keys: readonly { id: string; label: string }[]; settings?: boolean; chain?: boolean }
     | { kind: "oauth"; componentId?: string; serviceName: string; failure?: ConnectorAuthFailure; chain?: boolean }
   const [stageDialog, setStageDialog] = createSignal<StageDialog | null>(null)
   const [stageBusy, setStageBusy] = createSignal<StageAction>()
+  // 重连 / 重试没成:在两行状态下面说一句连接没成(#2000 UX-13),不说成授权失败。
+  const [stageError, setStageError] = createSignal("")
   const stageKey = (componentId?: string) => ({ packageId: props.pack.packageId, scopeKey: scopeKey(), ...(componentId ? { componentId } : {}) })
   const openKeyDialog = (prerequisite: boolean, chain = false) => {
     const missing = stageStatus()?.components.find((component) => component.auth.kind === "needs_api_key")
@@ -264,8 +249,21 @@ export function InstalledPackageDetail(props: {
   const openOAuthDialog = (options: { failure?: ConnectorAuthFailure; chain?: boolean } = {}) => {
     const oauth = items().filter((item) => item.kind === "mcp-oauth")
     const target = oauth.find((item) => item.kind === "mcp-oauth" && !item.authenticated) ?? oauth[0]
-    if (target) setStageDialog({ kind: "oauth", componentId: target.componentId, serviceName: target.serviceName, ...options })
+    if (target) return void setStageDialog({ kind: "oauth", componentId: target.componentId, serviceName: target.serviceName, ...options })
+    // #2000:没在包里声明账户、连上时服务方才要求登录的远程连接器(如 blender-bridge):按投影里要授权的那个连接器走同一个对话框。
+    const live = stageStatus()?.components.find((component) => component.kind === "mcp" && component.name && (component.auth.kind === "needs_auth" || component.auth.kind === "auth_expired" || component.auth.kind === "client_config_error"))
+    if (live?.name) setStageDialog({ kind: "oauth", componentId: live.componentId, serviceName: live.name, ...options })
   }
+  // #2000 UX-03:账户段的「填写 / 更换」「配置」「登录」打开与安装后、列表行上同一组对话框;设置与版本也经 main 同一个写口。
+  const settingItems = () => items().filter((item): item is PackageSettingItem => item.kind === "option" || item.kind === "mcp-version")
+  const openAccount = (item: PackageAuthorizationItemV1) => {
+    if (item.kind === "secret")
+      return void setStageDialog({ kind: "api_key", prerequisite: !item.saved && stageStatus()?.display.state === "needs_config", componentId: item.componentId, keys: [{ id: item.prerequisiteId, label: item.label }] })
+    if (item.kind === "option" || item.kind === "mcp-version") return void setStageDialog({ kind: "api_key", prerequisite: false, keys: [], settings: true })
+    if (item.kind === "mcp-oauth") setStageDialog({ kind: "oauth", componentId: item.componentId, serviceName: item.serviceName })
+  }
+  // 连接器版本建议、设置的当前值由 main 推来:开着的对话框跟着更新(用户动过的输入不被覆盖)。
+  onCleanup(extIpc.onHubViewChanged(() => void refetch()))
   // R1 #12:这一串里已经处理过的组件(同一组件不在一串里问两遍,哪怕投影还没跟上)。
   const chainDone = new Set<string>()
   const continueChain = async (done: string) => {
@@ -279,6 +277,7 @@ export function InstalledPackageDetail(props: {
     const oauth = status.components.find((component) => (component.auth.kind === "needs_auth" || component.auth.kind === "auth_expired") && !chainDone.has(`oauth:${component.componentId}`))
     const item = oauth ? items().find((entry) => entry.kind === "mcp-oauth" && entry.componentId === oauth.componentId) : undefined
     if (item?.kind === "mcp-oauth") setStageDialog({ kind: "oauth", componentId: item.componentId, serviceName: item.serviceName, chain: true })
+    else if (oauth?.kind === "mcp" && oauth.name) setStageDialog({ kind: "oauth", componentId: oauth.componentId, serviceName: oauth.name, chain: true })
   }
   const clientFailure = (): ConnectorAuthFailure | undefined => {
     const failed = stageStatus()?.components.find((component) => component.auth.kind === "client_config_error")
@@ -291,20 +290,21 @@ export function InstalledPackageDetail(props: {
     if (action === "reset_auth") return openOAuthDialog({ failure: clientFailure() })
     if (action === "copy_diagnostic") {
       const failure = clientFailure()
-      if (failure) await navigator.clipboard?.writeText(`${failure.code}${failure.message ? `: ${failure.message}` : ""}`).catch(() => undefined)
-      return
+      if (!failure || !navigator.clipboard) return false
+      // 复制成功才在按钮上回一句「诊断码已复制」(#2000 UX-13)。
+      return navigator.clipboard.writeText(`${failure.code}${failure.message ? `: ${failure.message}` : ""}`).then(() => true, () => false)
     }
     setStageBusy(action)
-    setError("")
+    setStageError("")
     try {
       const status = stageStatus()
       const isolatedPlugin = status?.components.some((component) => component.kind === "opencode-plugin" && component.loaded === "tripped")
       if (action === "retry" && isolatedPlugin) {
         const failure = await recoverHostCode({ packageId: props.pack.packageId, scopeKey: scopeKey(), projectPath: props.pack.effect?.projectPath }, "retry")
-        if (failure) setError(failure)
+        if (failure) setStageError(failure)
       } else {
         const result = await extensionsIpc()?.reconnect(stageKey()).catch(() => undefined)
-        if (!result?.ok) setError(t("codepuppy.ext.mcpAuthFailed"))
+        if (!result?.ok) setStageError(t("codepuppy.ext.reconnectFailed"))
       }
     } finally {
       setStageBusy(undefined)
@@ -325,41 +325,73 @@ export function InstalledPackageDetail(props: {
   )
   // 有了两行状态,账户段里授权与「未填」的密钥交给它;已填的密钥、设置与版本仍在账户段里改。
   const accountItems = () => (stageShown() ? items().filter((item) => item.kind !== "mcp-oauth" && !(item.kind === "secret" && !item.saved)) : items())
-  // 名称旁的一个词:取第一件没做完的账户事。
-  const pending = () => {
-    const item = items().find((entry) => (entry.kind === "option" ? entry.required && !entry.configured : entry.kind === "secret" ? !entry.saved : entry.kind === "mcp-oauth" ? !entry.authenticated : false))
-    if (!item) return undefined
-    return item.kind === "option" ? t("codepuppy.ext.packagePendingConfig") : item.kind === "secret"
-      ? t(packageSecretKind(props.pack.packageId, item.prerequisiteId) === "sqlite" ? "codepuppy.ext.packagePendingSqliteAddress" : "codepuppy.ext.packagePendingToken")
-      : t("codepuppy.ext.packagePendingLogin")
+  const headerWord = () => { const status = stageStatus(); return status ? extensionStatusWord(status) : undefined }
+  const [detailTab, setDetailTab] = createSignal<"tools" | "settings" | "calls">("tools")
+  // 「测试连接」= 已启用且连着工具时的重连;点过之后在连接进行中一直转圈,落定后放下。
+  const testable = () => { const status = stageStatus(); return !!status && status.display.state === "enabled" && status.display.actions.includes("reconnect") || testHeld() }
+  const [testHeld, setTestHeld] = createSignal(false)
+  const settling = () => { const status = stageStatus(); return !!status && (status.operation.kind !== "idle" || status.display.state === "connecting") }
+  createEffect(() => { if (testHeld() && stageBusy() === undefined && !settling()) setTestHeld(false) })
+  const hasTools = () => props.pack.components.some((component) => component.kind === "mcp")
+  // #2000(样张 #shell-hub-detail):工具数、本周调用(总数、七天走势与每个工具)、平均用时、最近使用 —— 调用的数与「调用记录」
+  // 同一份引擎调用记录,只读详情所在目录里本周(今天和之前六天)的对话,一次读完;离开详情就停。没有的数不显示。
+  const callOrigins = createMemo(() => props.pack.components.filter((component) => component.kind === "mcp").map((component) => component.name), [], { equals: (a, b) => a.join("\n") === b.join("\n") })
+  let statsReading: AbortController | undefined
+  onCleanup(() => statsReading?.abort())
+  const [callStats] = createResource(
+    () => {
+      const api = props.engine?.()
+      return api && callOrigins().length > 0 ? { api, directory: props.directory, origins: callOrigins() } : undefined
+    },
+    async (input) => {
+      statsReading?.abort()
+      const own = (statsReading = new AbortController())
+      const days = recentWeek(Date.now())
+      const read = await connectorCallReader(input.api, { directory: input.directory, origins: new Set(input.origins) }).read({ since: days[0] }, own.signal).catch(() => undefined)
+      return read ? connectorCallStats(read.calls, days) : undefined
+    },
+  )
+  const callFigures = (): KeyValue[] => {
+    const stats = callStats.latest
+    const tools = toolCount()
+    return [
+      ...(tools !== undefined ? [{ label: t("codepuppy.ext.toolsCount"), value: <span class="num" data-detail-figure="tools">{tools}</span> }] : []),
+      ...(!stats ? [] : figuresOf(stats)),
+    ]
   }
-  return (
-    <div class="codepuppy-ext-detail" data-package-detail={props.pack.packageId}>
-      <nav class="codepuppy-ext-crumbs">
-        <button class="codepuppy-ext-crumb-link" onClick={props.onBack}>
-          <HubIc name="left" size={14} />
-          {props.crumb ?? t("codepuppy.ext.back")}
-        </button>
-      </nav>
-      <header class="codepuppy-ext-dhead">
-        <span class="codepuppy-ext-dhead-ic">
-          <PackageLogo fallback={props.label} />
-        </span>
-        <div class="codepuppy-ext-dhead-body">
-          <div class="codepuppy-ext-dhead-t">
-            {/* #1908:从左栏 / ⌘K 指向一个包时焦点落在这里(管理页的起点),读屏先读到包名。 */}
-            <h2 tabindex="-1" data-manage-heading>{props.label}</h2>
-          </div>
-          <p class="codepuppy-ext-dabout">{props.description ?? packageCopy(view()?.presentation ?? undefined)?.description}</p>
-        </div>
-        <Show when={pending()} fallback={<Show when={props.pack.desiredState === "disabled"}><RowStatus tone="off" text={t("codepuppy.ext.packageOff")} /></Show>}>
-          {(text) => <RowStatus tone="warn" text={text()} />}
-        </Show>
-        <div class="codepuppy-ext-dhead-act">{props.menu}</div>
-      </header>
-      <Show when={stageStatus()}>
-        {(status) => <PackageStageStatus status={status()} credential={credential()} busy={stageBusy()} onAction={(action) => void runStageAction(action)} />}
-      </Show>
+  const figuresOf = (stats: ReturnType<typeof connectorCallStats>): KeyValue[] => {
+    return [
+      ...(stats.week > 0
+        ? [{
+            label: t("codepuppy.settings.toolsColumnWeekCalls"),
+            value: (
+              <>
+                <span class="num" data-detail-figure="week">{stats.week}</span>
+                <Sparkline values={stats.daily} width={64} height={18} label={t("codepuppy.ext.callsDaily", { values: stats.daily.join(" · ") })} />
+              </>
+            ),
+          }]
+        : []),
+      ...(stats.averageMs !== undefined ? [{ label: t("codepuppy.ext.callsAverage"), value: <span class="num" data-detail-figure="average">{callDuration(stats.averageMs)}</span> }] : []),
+      ...(stats.latest !== undefined ? [{ label: t("codepuppy.ext.callsLatest"), value: <span data-detail-figure="latest">{callTime(stats.latest)}</span> }] : []),
+    ]
+  }
+  // 工具表的「本周调用」列:本周有调用才有这一列。
+  const weeklyCalls = () => {
+    const stats = callStats.latest
+    return stats && stats.week > 0 ? (tool: { identity: { origin: string; name: string } }) => stats.byTool.get(callKey(tool.identity.origin, tool.identity.name)) ?? 0 : undefined
+  }
+  // 工具页读到清单时记下:这个连接器有几个工具(清单里还没有它的服务 ⇒ 不知道,不显示),以及服务端给的工具显示名(title),
+  // 调用记录与工具表一致。
+  const [toolTitles, setToolTitles] = createSignal<ReadonlyMap<string, string>>(new Map())
+  const [toolCount, setToolCount] = createSignal<number | undefined>()
+  const rememberInventory = (inventory: ToolPolicyInventoryV1) => {
+    const own = inventory.services.filter((service) => props.pack.components.some((component) => component.kind === service.source && component.name === service.origin))
+    setToolCount(own.length > 0 ? own.reduce((sum, service) => sum + service.tools.length, 0) : undefined)
+    setToolTitles(new Map(inventory.services.flatMap((service) => service.tools.flatMap((tool) => (tool.title ? [[callKey(tool.identity.origin, tool.identity.name), tool.title] as const] : [])))))
+  }
+  const settingsPage = () => (
+    <div data-detail-tab="settings">
       {/* 只有带账户 / 凭据的包才画账户段:本地连接器没有账户,读不到状态也无话可说(冻结稿 #hub-manage 不画)。 */}
       <Show when={!authorization.loading && accountItems().length > 0}>
         <section class="codepuppy-ext-kv-sec">
@@ -388,12 +420,7 @@ export function InstalledPackageDetail(props: {
                       class="codepuppy-ext-add"
                       data-package-secret={item.kind === "secret" ? "" : undefined}
                       data-package-login={item.kind === "mcp-oauth" ? "" : undefined}
-                      disabled={busy()}
-                      onClick={() => {
-                        setError("")
-                        setAccount(item)
-                        if (item.kind === "mcp-oauth") void submit()
-                      }}
+                      onClick={() => openAccount(item)}
                     >
                       {item.kind === "option" || item.kind === "mcp-version" ? t("codepuppy.ext.packageConfigure") : item.kind === "secret"
                         ? t(item.saved ? "codepuppy.ext.packageChangeToken" : packageSecretKind(props.pack.packageId, item.prerequisiteId) === "sqlite" ? "codepuppy.ext.packageFillSqliteAddress" : "codepuppy.ext.packageFillToken")
@@ -410,30 +437,11 @@ export function InstalledPackageDetail(props: {
           </For>
         </section>
       </Show>
-      <section class="codepuppy-ext-kv-sec">
-        <h3>{t("codepuppy.ext.packagePermissions")}</h3>
-        <div class="codepuppy-ext-kv-row">
-          <span class="k">{t("codepuppy.ext.packageUseTools")}</span>
-          <span class="v">
-            <Show when={toolStates().length} fallback={policyText()}>
-              {t("codepuppy.settings.toolsServiceSummary", { count: toolStates().length })}
-              <small>{policyText()}</small>
-            </Show>
-          </span>
-          <span class="act">
-            <button class="codepuppy-ext-add" data-variant="ghost" onClick={() => setEditingPolicy(!editingPolicy())}>
-              {t("codepuppy.ext.packageChange")}
-            </button>
-          </span>
-        </div>
-        <Show when={editingPolicy()}>
-          <CodePuppySettingsTools open active directory={props.directory} api={window.api.toolPolicy} />
-        </Show>
-      </section>
       <Show when={!catalogView.loading && !capabilities.loading}>
         <PackageCapabilitiesSection
           packageId={props.pack.packageId}
           view={view()}
+          catalogSourced={props.pack.source ? props.pack.source.kind === "catalog" : props.pack.origin === "catalog"}
           installed={capabilities.error ? undefined : (capabilities() ?? undefined)}
           inventory={(() => { const result = policy.error ? undefined : policy(); return result?.ok ? result.inventory : undefined })()}
           directory={props.directory}
@@ -478,14 +486,115 @@ export function InstalledPackageDetail(props: {
           )}
         </For>
       </section>
-      <Show when={error() || props.error}>
-        <p role="alert">{error() || props.error}</p>
+    </div>
+  )
+  return (
+    <div class="codepuppy-ext-detail" data-package-detail={props.pack.packageId}>
+      <nav class="codepuppy-ext-crumbs">
+        <button class="codepuppy-ext-crumb-link" onClick={props.onBack}>
+          <HubIc name="left" size={14} />
+          {props.crumb ?? t("codepuppy.ext.back")}
+        </button>
+      </nav>
+      {/* #2000(样张 #hub-stage-status):页头 = 图标、名称 + 状态词、主机与来源一行、「测试连接」与「⋯」。 */}
+      <header class="codepuppy-ext-dhead">
+        <span class="codepuppy-ext-dhead-ic">
+          <PackageLogo fallback={props.label} />
+        </span>
+        <div class="codepuppy-ext-dhead-body">
+          <div class="codepuppy-ext-dhead-t">
+            {/* #1908:从左栏 / ⌘K 指向一个包时焦点落在这里(管理页的起点),读屏先读到包名。 */}
+            <h2 tabindex="-1" data-manage-heading>{props.label}</h2>
+            {/* #2000:名称旁的状态词与列表、左栏、问题入口同一张表,只读投影。 */}
+            <Show when={headerWord()}>
+              {(word) => (
+                <span data-detail-status={word().state}>
+                  <StatusIndicator status={word().tone} label={word().text} variant="pill" />
+                </span>
+              )}
+            </Show>
+          </div>
+          <p class="codepuppy-ext-dabout" data-detail-sub="">
+            <Show when={props.pack.remoteHosts?.[0]}>{(host) => <span data-detail-host="">{host()}</span>}</Show>
+            <span>{t(presentation().sourceKey)}</span>
+          </p>
+          <p class="codepuppy-ext-dabout">{props.description ?? packageCopy(view()?.presentation ?? undefined)?.description}</p>
+        </div>
+        <div class="codepuppy-ext-dhead-act">
+          <Show when={testable()}>
+            <Button
+              size="sm"
+              variant="secondary"
+              data-detail-test-connection=""
+              loading={stageBusy() === "reconnect" || (testHeld() && settling())}
+              onClick={() => {
+                void runStageAction("reconnect")
+                setTestHeld(true)
+              }}
+            >
+              {EXTENSION_STAGE_COPY.testConnection}
+            </Button>
+          </Show>
+          {props.menu}
+        </div>
+      </header>
+      <Show when={stageStatus()}>
+        {(status) => <PackageStageStatus status={status()} credential={credential()} busy={stageBusy()} onAction={(action) => runStageAction(action)} hideTest />}
       </Show>
-      <Show when={tokenAccount()}>
-        {item => <PackageAccountDialog packageId={props.pack.packageId} source={props.pack.source} label={props.label} needId={item().prerequisiteId} save={props.ext.savePackageSecrets} onClose={close} onSaved={async () => { await refetch() }} />}
+      <Show when={stageError()}>{(message) => <div data-stage-error=""><InlineNotice tone="error">{message()}</InlineNotice></div>}</Show>
+      {/* #2000(样张 #hub-stage-status / #hub-stage-enabled):「工具」「设置」「调用记录」三页,取代原来的账户 / 权限 / 能力 / 关于四段。
+          包里没有工具(只有技能、助手)就没有「工具」页,直接是设置。 */}
+      <Show when={hasTools()} fallback={settingsPage()}>
+        <Show when={callFigures().length > 0}>
+          <div data-detail-figures="">
+            <KeyValueCard items={callFigures()} />
+          </div>
+        </Show>
+        <Tabs
+          label={props.label}
+          value={detailTab()}
+          onChange={setDetailTab}
+          items={[
+            {
+              value: "tools",
+              label: "工具",
+              content: () => (
+                <div data-detail-tab="tools">
+                  <CodePuppySettingsTools
+                    open
+                    active={detailTab() === "tools"}
+                    directory={props.directory}
+                    api={window.api.toolPolicy}
+                    onlyServices={(service) => props.pack.components.some((component) => component.kind === service.source && component.name === service.origin)}
+                    onInventory={rememberInventory}
+                    callsThisWeek={weeklyCalls()}
+                  />
+                </div>
+              ),
+            },
+            { value: "settings", label: "设置", content: settingsPage },
+            {
+              value: "calls",
+              label: t("codepuppy.ext.calls"),
+              content: () => (
+                <ConnectorCallLog
+                  active={detailTab() === "calls"}
+                  engine={() => props.engine?.()}
+                  directory={props.directory}
+                  origins={callOrigins()}
+                  toolName={(origin, name) => toolTitles().get(callKey(origin, name)) ?? name}
+                />
+              ),
+            },
+          ]}
+        />
       </Show>
-      <Show when={stageDialog()?.kind === "api_key" ? (stageDialog() as Extract<StageDialog, { kind: "api_key" }>) : undefined}>
-        {(dialog) => (
+      <Show when={props.error}>
+        <p role="alert">{props.error}</p>
+      </Show>
+      {/* keyed:对话框拿到的是这一次的值,关掉之后不再回读(非 keyed 的访问器在 Show 落下后再读会抛 stale read)。 */}
+      <Show when={stageDialog()?.kind === "api_key" ? (stageDialog() as Extract<StageDialog, { kind: "api_key" }>) : undefined} keyed>
+        {(current) => { const dialog = () => current; return (
           <PackageApiKeyDialog
             open
             packageId={props.pack.packageId}
@@ -493,15 +602,16 @@ export function InstalledPackageDetail(props: {
             componentId={dialog().componentId}
             label={props.label}
             keys={dialog().keys}
+            settings={dialog().settings ? settingItems() : undefined}
             getKeyUrl={packageKeyUrl(props.pack.packageId, props.pack.source, items())}
             prerequisite={dialog().prerequisite}
             onClose={() => setStageDialog(null)}
             onSaved={() => void (dialog().chain ? continueChain(`api_key:${dialog().componentId ?? ""}`) : refetch())}
           />
-        )}
+        )}}
       </Show>
-      <Show when={stageDialog()?.kind === "oauth" ? (stageDialog() as Extract<StageDialog, { kind: "oauth" }>) : undefined}>
-        {(dialog) => (
+      <Show when={stageDialog()?.kind === "oauth" ? (stageDialog() as Extract<StageDialog, { kind: "oauth" }>) : undefined} keyed>
+        {(current) => { const dialog = () => current; return (
           <PackageOAuthDialog
             open
             packageId={props.pack.packageId}
@@ -514,13 +624,8 @@ export function InstalledPackageDetail(props: {
             onClose={() => setStageDialog(null)}
             onAuthorized={() => void (dialog().chain ? continueChain(`oauth:${dialog().componentId ?? ""}`) : refetch())}
           />
-        )}
+        )}}
       </Show>
-      <Dialog open={account()?.kind === "mcp-oauth"} onClose={close} size="sm" title={t("codepuppy.ext.packageLoginTitle", { name: props.label })}
-        footer={<Button variant="primary" loading={busy()} onClick={() => void submit()}>{t("codepuppy.ext.packageLogin")}</Button>}>
-        <p>{t("codepuppy.ext.packageLoginBrowser", { name: props.label })}</p>
-        <Show when={error()}><p role="alert">{error()}</p></Show>
-      </Dialog>
     </div>
   )
 }
@@ -731,7 +836,7 @@ export function ExtensionDetail(props: {
 
         </Section>
 
-        <Show when={view().presentation.license}><FactRow label="License">{view().presentation.license}</FactRow></Show>
+        <Show when={view().presentation.license}><FactRow label={t("codepuppy.ext.detailLicense")}>{view().presentation.license}</FactRow></Show>
         <Show when={view().presentation.runtimeDep}><FactRow label={t("codepuppy.ext.detailRuntime")}>{view().presentation.runtimeDep}</FactRow></Show>
         <Show when={view().presentation.tools?.length}><FactRow label={t("codepuppy.ext.detailTools")}>{view().presentation.tools?.join(", ")}</FactRow></Show>
         <Show when={view().ownership}>{(ownership) => <FactRow label={t("codepuppy.ext.packageSourceHub")}>{ownership().authored} · {ownership().distributed} · {t(packageSupportTierKey(ownership().supportTier))} · {ownership().curated ? t("codepuppy.ext.curatedCodePuppy") : t("codepuppy.ext.sourceCommunity")}</FactRow>}</Show>
@@ -1596,7 +1701,7 @@ export function ExtensionDetail(props: {
         <Show when={agent()}>
           {(a) => (
             <>
-              <FactRow label={t("codepuppy.ext.detailMode")}>{a().mode}</FactRow>
+              <FactRow label={t("codepuppy.ext.detailMode")}>{t(`codepuppy.ext.agentMode.${a().mode}` as const)}</FactRow>
               <FactRow label={t("codepuppy.ext.detailSource")}>
                 {a().native ? t("codepuppy.ext.agentBuiltinNote") : t("codepuppy.ext.agentSelf")}
               </FactRow>
@@ -1626,7 +1731,9 @@ export function ExtensionDetail(props: {
                             {rule.permission}
                             {rule.pattern && rule.pattern !== "*" ? ` (${rule.pattern})` : ""}
                           </code>
-                          <span data-action={rule.action}>{rule.action}</span>
+                          <span data-action={rule.action}>
+                            {rule.action === "allow" ? t("codepuppy.ext.ruleAllow") : rule.action === "ask" ? t("codepuppy.ext.packageAskEachTime") : rule.action === "deny" ? t("codepuppy.ext.ruleDeny") : rule.action}
+                          </span>
                         </div>
                       )}
                     </For>

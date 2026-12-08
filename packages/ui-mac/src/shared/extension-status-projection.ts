@@ -25,6 +25,11 @@ export type ExtensionConnection =
   | { kind: "connected"; toolCount: number }
   | { kind: "disconnected"; error?: string; canReconnect: true }
   | { kind: "tripped"; error: string }
+  /** 这个连接器在这个文件夹里不适用(例如 Git 连接器开在不是 Git 仓库的文件夹):不是故障,没有重连。 */
+  | { kind: "inapplicable"; reason: ExtensionInapplicableReason }
+
+/** 闭集:连接器在当前文件夹不适用的原因(引擎登记码 `workspace_not_git` ⇒ `not_git_repo`)。 */
+export type ExtensionInapplicableReason = "not_git_repo"
 
 export type ExtensionLoaded = "not_applicable" | "unknown" | "loaded" | "failed" | "tripped"
 export type ExtensionReadiness = { auth: ExtensionAuth; connection: ExtensionConnection; loaded: ExtensionLoaded }
@@ -35,7 +40,7 @@ export type ExtensionDisplayAction =
 
 export type ExtensionDisplayState =
   | "not_installed" | "disabled" | "needs_config" | "needs_auth" | "authorized_disconnected"
-  | "enabled" | "connecting" | "startup_isolated" | "error" | "unknown"
+  | "enabled" | "connecting" | "startup_isolated" | "error" | "unknown" | "inapplicable"
 
 /** `name`:连接器组件在引擎里的服务名(展示附加字段;问题提醒据此认出「这个连接器归某个已装包管」)。 */
 export type ExtensionComponentStatus = ExtensionReadiness & { componentId: string; kind: ExtensionComponentKind; name?: string }
@@ -117,8 +122,9 @@ export type ImportSelectedCandidatesResult =
 
 // ── 纯函数:§4.3.1 的聚合顺序与 display ─────────────────────────────────────────────────────────
 
+const READY = 8
 /** 多组件包的聚合顺序:tripped/failed → client_config_error → needs_api_key → needs_auth/auth_expired → authenticated+disconnected
- *  → connecting/unknown → 全部就绪。返回值越小越「靠前」。 */
+ *  → 本文件夹不适用 → connecting/unknown → 全部就绪。返回值越小越「靠前」。 */
 function rank(readiness: ExtensionReadiness): number {
   if (readiness.loaded === "tripped" || readiness.connection.kind === "tripped") return 0
   if (readiness.loaded === "failed") return 1
@@ -126,15 +132,16 @@ function rank(readiness: ExtensionReadiness): number {
   if (readiness.auth.kind === "needs_api_key") return 3
   if (readiness.auth.kind === "needs_auth" || readiness.auth.kind === "auth_expired") return 4
   if (readiness.connection.kind === "disconnected") return 5
-  if (readiness.connection.kind === "connecting" || readiness.loaded === "unknown") return 6
-  return 7
+  if (readiness.connection.kind === "inapplicable") return 6
+  if (readiness.connection.kind === "connecting" || readiness.loaded === "unknown") return 7
+  return READY
 }
 
 /** 组件状态 ⇒ 包聚合状态。混合包不能「任一个 connected 即 enabled」;toolCount 为去重后各连接器工具数之和。 */
 export function aggregateReadiness(components: readonly ExtensionReadiness[]): ExtensionReadiness {
   if (!components.length) return { auth: { kind: "not_required" }, connection: { kind: "not_applicable" }, loaded: "not_applicable" }
   const worst = components.reduce((a, b) => (rank(b) < rank(a) ? b : a))
-  if (rank(worst) < 7) return worst
+  if (rank(worst) < READY) return worst
   const connected = components.filter((item) => item.connection.kind === "connected")
   const auth = components.find((item) => item.auth.kind === "authenticated")?.auth ?? { kind: "not_required" as const }
   return {
@@ -161,9 +168,13 @@ export function projectExtensionDisplay(input: { installed: boolean; enabled: bo
     return readiness.auth.kind === "authenticated"
       ? { state: "authorized_disconnected", actions: ["reconnect", "reauthorize"] }
       : { state: "error", actions: ["reconnect", "details"] }
+  // 不适用不是问题:只说原因,不给重连。
+  if (readiness.connection.kind === "inapplicable") return { state: "inapplicable", actions: ["details"] }
   if (readiness.connection.kind === "connecting") return { state: "connecting", actions: ["details"] }
   if (readiness.loaded === "unknown") return { state: "unknown", actions: ["details"] }
-  return { state: "enabled", actions: readiness.auth.kind === "authenticated" ? ["reconnect", "reauthorize", "details"] : ["details"] }
+  // 已连上的工具连接可以「测试连接」(重连同一条路);有账户的还能切换账户。
+  const test: ExtensionDisplayAction[] = readiness.connection.kind === "connected" ? ["reconnect"] : []
+  return { state: "enabled", actions: [...test, ...(readiness.auth.kind === "authenticated" ? (["reauthorize"] as const) : []), "details"] }
 }
 
 /** §2.2-E:host-code 运行态 ⇒ 组件就绪。熔断立即投影为 tripped(⇒ 启动异常(已隔离));准入被确定性拒绝
@@ -184,10 +195,11 @@ export function hostCodeReadiness(
 // ── §4.1.3 诊断用的投影:按白名单重建,丢掉一切自由文本 ─────────────────────────────────────────
 
 const AUTH_KINDS = new Set(["not_required", "authenticated", "needs_auth", "auth_expired", "needs_api_key", "client_config_error"])
-const CONNECTION_KINDS = new Set(["not_applicable", "connecting", "connected", "disconnected", "tripped"])
+const CONNECTION_KINDS = new Set(["not_applicable", "connecting", "connected", "disconnected", "tripped", "inapplicable"])
+const INAPPLICABLE_REASONS = new Set<string>(["not_git_repo"])
 const LOADED = new Set<string>(["not_applicable", "unknown", "loaded", "failed", "tripped"])
 const OPERATION_KINDS = new Set<string>(["installing", "activating", "updating", "removing", "reconnecting"])
-const DISPLAY_STATES = new Set<string>(["not_installed", "disabled", "needs_config", "needs_auth", "authorized_disconnected", "enabled", "connecting", "startup_isolated", "error", "unknown"])
+const DISPLAY_STATES = new Set<string>(["not_installed", "disabled", "needs_config", "needs_auth", "authorized_disconnected", "enabled", "connecting", "startup_isolated", "error", "unknown", "inapplicable"])
 const DISPLAY_ACTIONS = new Set<string>(["install", "configure", "get_api_key", "authorize", "reauthorize", "reconnect", "reset_auth", "copy_diagnostic", "retry", "details"])
 const COMPONENT_KINDS = new Set<string>(["skill", "agent", "command", "mcp", "cloud", "opencode-plugin"])
 const TOKEN = /^[a-z0-9_.:-]{1,64}$/i
@@ -208,14 +220,17 @@ function diagnosticReadiness(raw: unknown): ExtensionReadiness | undefined {
   } else auth = { kind: authKind } as ExtensionAuth
   const connectionKind = raw.connection.kind
   if (typeof connectionKind !== "string" || !CONNECTION_KINDS.has(connectionKind)) return
-  const connection: ExtensionConnection =
+  const connection: ExtensionConnection | undefined =
     connectionKind === "connected"
       ? { kind: "connected", toolCount: typeof raw.connection.toolCount === "number" && Number.isFinite(raw.connection.toolCount) ? raw.connection.toolCount : 0 }
       : connectionKind === "disconnected"
         ? { kind: "disconnected", canReconnect: true }
         : connectionKind === "tripped"
           ? { kind: "tripped", error: typeof raw.connection.error === "string" && TOKEN.test(raw.connection.error) ? raw.connection.error : "quarantined" }
-          : ({ kind: connectionKind } as ExtensionConnection)
+          : connectionKind === "inapplicable"
+            ? typeof raw.connection.reason === "string" && INAPPLICABLE_REASONS.has(raw.connection.reason) ? { kind: "inapplicable", reason: raw.connection.reason as ExtensionInapplicableReason } : undefined
+            : ({ kind: connectionKind } as ExtensionConnection)
+  if (!connection) return
   return { auth, connection, loaded: raw.loaded as ExtensionLoaded }
 }
 

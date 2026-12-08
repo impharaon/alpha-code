@@ -28,6 +28,7 @@ import { resolveToolPolicy, subjectBindingDigest, type EffectiveToolPolicy, type
 import { mcpToolAnnotations, type ToolFacts } from "./identity"
 import { classifyPermissionRequest, withRiskClassification } from "./risk"
 import { displaySnapshot } from "./display"
+import type { HubInstallSubject } from "../hub-bridge"
 
 /** Source name a ruleset-axis deny folds into the cap under (shown in Settings reasons). */
 export const RULESET_HARD_DENY_SOURCE = "permission-ruleset"
@@ -170,9 +171,10 @@ export function isInstallAsk(metadata: Record<string, unknown> | undefined): boo
  * Tail of the chain: ask when needed with the input the implementation will receive, then decide again. Disabled
  * while the request waited ⇒ named deny; the binding changed (rebind, endpoint switch) ⇒ named deny, retry.
  * `install` (BR-10, design plugin-helper-and-hub §4.6): asked like a rule that asks every time — this call only, nothing
- * saved, the evaluate hook keeps it an ask in every tier (`isInstallAsk`); `subject` is what the card names.
+ * saved, the evaluate hook keeps it an ask in every tier (`isInstallAsk`); `subject` is what the card names, and (#2000) its
+ * kind, contents and needs, all as main verified them.
  */
-export async function confirm(deps: GateDeps, decision: GateDecision, call: GateCall, install?: { readonly subject?: { readonly name: string; readonly source: string } }): Promise<void> {
+export async function confirm(deps: GateDeps, decision: GateDecision, call: GateCall, install?: { readonly subject?: HubInstallSubject }): Promise<void> {
   const { facts } = decision
   const canonical = canonicalToolIdentity(facts.identity)
   const invocationAllows = packageCallAllows(canonical, decision.ruleset)

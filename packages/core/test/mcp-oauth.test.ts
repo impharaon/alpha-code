@@ -754,6 +754,97 @@ describe("MCP OAuth", () => {
       expect(registrations).toHaveLength(0)
     })
 
+    // #2000:Supabase 不再认得 12-05 注册的客户端 —— 授权页回 422 JSON、不跳转,浏览器永远等着。
+    const supabaseLike = (known: (clientID: string | null) => boolean) => {
+      let issued = 0
+      const registrations: unknown[] = []
+      const authorizeRequests: string[] = []
+      const server = Bun.serve({
+        port: 0,
+        async fetch(request) {
+          const url = new URL(request.url)
+          if (url.pathname === "/.well-known/oauth-authorization-server")
+            return Response.json({ issuer: url.origin, authorization_endpoint: `${url.origin}/authorize`, token_endpoint: `${url.origin}/token`, registration_endpoint: `${url.origin}/register`, response_types_supported: ["code"] })
+          if (request.method === "POST" && url.pathname === "/register") {
+            const body = (await request.json()) as { redirect_uris: string[] }
+            registrations.push(body)
+            return Response.json({ client_id: `fresh-${++issued}`, redirect_uris: body.redirect_uris })
+          }
+          if (url.pathname === "/authorize") {
+            authorizeRequests.push(url.searchParams.get("client_id") ?? "")
+            return known(url.searchParams.get("client_id")) ? new Response(null, { status: 302, headers: { location: `${url.origin}/login` } }) : Response.json({ message: "Unrecognized client_id" }, { status: 422 })
+          }
+          if (request.method === "POST" && url.pathname === "/token") return Response.json({ message: "Unrecognized client_id" }, { status: 422 })
+          return new Response(null, { status: 404 })
+        },
+      })
+      return { server, registrations, authorizeRequests }
+    }
+
+    test("a stored client the provider no longer recognizes is forgotten and registered again once, before the browser opens", async () => {
+      const { server, registrations, authorizeRequests } = supabaseLike((id) => id !== "dead")
+      const previous = credential({ access: "a", refresh: "r", url: server.url.href })
+      const store = memoryCredentials([new Credential.Info({ ...previous, value: { ...previous.value, metadata: { client: { client_id: "dead", issuer: server.url.origin } } } })])
+      const { url } = await Effect.runPromise(Effect.scoped(start(server, undefined, store))).finally(() => server.stop(true))
+      expect(url.searchParams.get("client_id")).toBe("fresh-1")
+      expect(registrations).toHaveLength(1)
+      expect(authorizeRequests).toEqual(["dead", "fresh-1"])
+      // The stored row is replaced only when the new sign-in succeeds; until then it stays as it was.
+      const row = store.rows.get(Credential.ID.make("cred_test"))?.value
+      expect(row?.type === "oauth" && (row.metadata?.client as { client_id?: string } | undefined)?.client_id).toBe("dead")
+    })
+
+    test("a reused client whose loopback port is taken registers a fresh client for this attempt and keeps the stored one until it succeeds", async () => {
+      const taken = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(null) })
+      const { server, registrations } = supabaseLike(() => true)
+      const previous = credential({ access: "a", refresh: "r", url: server.url.href })
+      const client = { client_id: "kept", issuer: server.url.origin, redirect_uris: [`http://127.0.0.1:${taken.port}/callback`] }
+      const store = memoryCredentials([new Credential.Info({ ...previous, value: { ...previous.value, metadata: { client } } })])
+      const { url } = await Effect.runPromise(Effect.scoped(start(server, undefined, store))).finally(() => {
+        server.stop(true)
+        taken.stop(true)
+      })
+      expect(url.searchParams.get("client_id")).toBe("fresh-1")
+      expect(url.searchParams.get("redirect_uri")).not.toBe(`http://127.0.0.1:${taken.port}/callback`)
+      expect(registrations).toHaveLength(1)
+      // The user may still cancel: the old refresh token must keep its client.
+      const row = store.rows.get(Credential.ID.make("cred_test"))?.value
+      expect(row?.type === "oauth" && [(row.metadata?.client as { client_id?: string } | undefined)?.client_id, row.refresh]).toEqual(["kept", "r"])
+    })
+
+    test("a client still refused after registering again ends the sign-in at once with the concrete reason", async () => {
+      const { server, registrations } = supabaseLike(() => false)
+      const exit = await Effect.runPromise(Effect.scoped(start(server)).pipe(Effect.exit)).finally(() => server.stop(true))
+      const error = Exit.isFailure(exit) ? Cause.squash(exit.cause) : undefined
+      expect(parseFailureCode(error instanceof Error ? error.message : "")?.code).toBe("unrecognized_client_id")
+      expect(registrations).toHaveLength(1)
+    })
+
+    test("a reused client listens on the loopback port it registered, so its redirect URI still matches", async () => {
+      const probe = Bun.serve({ port: 0, fetch: () => new Response(null) })
+      const free = probe.port
+      probe.stop(true)
+      const { server, registrations } = supabaseLike(() => true)
+      const previous = credential({ access: "a", refresh: "r", url: server.url.href })
+      const client = { client_id: "kept", issuer: server.url.origin, redirect_uris: [`http://127.0.0.1:${free}/callback`] }
+      const store = memoryCredentials([new Credential.Info({ ...previous, value: { ...previous.value, metadata: { client } } })])
+      const { url } = await Effect.runPromise(Effect.scoped(start(server, undefined, store))).finally(() => server.stop(true))
+      expect(url.searchParams.get("client_id")).toBe("kept")
+      expect(url.searchParams.get("redirect_uri")).toBe(`http://127.0.0.1:${free}/callback`)
+      expect(registrations).toHaveLength(0)
+    })
+
+    test("a refresh the provider answers with a non-standard unrecognized client body drops the stored registration", async () => {
+      const { server } = supabaseLike(() => true)
+      const previous = credential({ access: "expired", refresh: "r", url: server.url.href })
+      const store = memoryCredentials([new Credential.Info({ ...previous, value: { ...previous.value, metadata: { client: { client_id: "dead", issuer: server.url.origin } } } })])
+      const oauthProvider = await connectProvider(remote(server.url.href), store)
+      // The transport hands the SDK the same host fetch a connection uses (client.ts: McpOAuth.loggedFetch).
+      const fetchFn = await Effect.runPromise(McpOAuth.loggedFetch({ server: "test" }))
+      await auth(oauthProvider, { serverUrl: server.url.href, fetchFn }).catch(() => undefined).finally(() => server.stop(true))
+      expect(store.rows.size).toBe(0)
+    })
+
     test("registers dynamically when a custom redirect_uri is configured", async () => {
       const { server, registrations } = authorizationServer(cimd)
       const { url } = await Effect.runPromise(

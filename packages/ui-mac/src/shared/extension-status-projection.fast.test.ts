@@ -20,7 +20,9 @@ describe("#1994 §4.3.1 display order", () => {
     ["the authorization server rejected the client", ready({ auth: { kind: "client_config_error", code: "unrecognized_client_id", message: "x" } }), "error", ["reset_auth", "retry", "copy_diagnostic"]],
     ["a quarantined host-code plugin", ready({ loaded: "tripped", connection: { kind: "tripped", error: "startup-stall" } }), "startup_isolated", ["details", "retry"]],
     ["connecting is a static state", ready({ connection: { kind: "connecting" }, loaded: "unknown" }), "connecting", ["details"]],
-    ["everything ready", ready({ connection: { kind: "connected", toolCount: 3 } }), "enabled", ["details"]],
+    ["everything ready: a connected tool connection can be tested", ready({ connection: { kind: "connected", toolCount: 3 } }), "enabled", ["reconnect", "details"]],
+    ["a ready package without a tool connection", ready(), "enabled", ["details"]],
+    ["a connector that does not apply to this folder is not a failure and offers no reconnect", ready({ connection: { kind: "inapplicable", reason: "not_git_repo" } }), "inapplicable", ["details"]],
   ] as const)("%s", (_name, readiness, state, actions) => {
     expect(display(readiness)).toEqual({ state, actions: [...actions] })
   })
@@ -36,6 +38,7 @@ describe("#1994 §4.3.1 display order", () => {
     const all = aggregateReadiness([ready({ connection: { kind: "connected", toolCount: 2 } }), ready({ connection: { kind: "connected", toolCount: 3 } })])
     expect(all.connection).toEqual({ kind: "connected", toolCount: 5 })
     expect(aggregateReadiness([ready({ loaded: "tripped", connection: { kind: "tripped", error: "x" } }), ready({ auth: { kind: "client_config_error", code: "c", message: "m" } })]).loaded).toBe("tripped")
+    expect(aggregateReadiness([ready({ connection: { kind: "connected", toolCount: 2 } }), ready({ connection: { kind: "inapplicable", reason: "not_git_repo" } })]).connection.kind).toBe("inapplicable")
   })
 })
 

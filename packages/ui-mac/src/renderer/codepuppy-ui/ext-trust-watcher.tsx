@@ -57,28 +57,8 @@ export function ExtTrustWatcher(props: { server: Accessor<ServerInfo | undefined
           await extIpc.reloadRequest({ origin: "ledger-commit", scope: "global", items: [], reason: "project trusted" }).catch(() => null)
           pushToast({ kind: "success", title: t("codepuppy.ext.trustGranted") })
         }
-        // REQ-063:外部生态导入门(.claude/.agents skills + CLAUDE.md)——信任门之后串行,
-        // 避免两个原生对话框叠弹;导入成功同走 dispose 免重启链。
-        const ext = await extIpc.externalCheck(dir)
-        if (ext.persistError)
-          pushToast({ kind: "error", title: t("codepuppy.ext.trustPersistFailed"), detail: t("codepuppy.ext.trustPersistDetail"), action: viewIn("skills") })
-        if (ext.prompted && ext.imported) {
-          await extIpc.reloadRequest({ origin: "ledger-commit", scope: "global", items: [], reason: "external skills imported" }).catch(() => null)
-          pushToast({
-            kind: "success",
-            title: t("codepuppy.ext.externalImported"),
-            detail: ext.importedSkills.length ? ext.importedSkills.map((s) => `/${s}`).join(" · ") : undefined,
-          })
-          if (ext.claudeMd === "agents-md-exists")
-            pushToast({ kind: "error", title: t("codepuppy.ext.externalClaudeMdConflict"), action: viewIn("skills") })
-          for (const s of ext.skipped)
-            pushToast({
-              kind: "error",
-              title: t("codepuppy.ext.externalSkipped"),
-              detail: t("codepuppy.ext.externalSkippedDetail", { name: s.name }),
-              action: viewIn("skills"),
-            })
-        }
+        // #2000(冻结稿 #hub-import):从本机其他工具导入只在「定制中心 → 添加 ▾ → 从本机其他工具导入」里由用户发起,
+        // 打开项目时不再弹原生确认框。
       } catch {
         checked.delete(dir) // IPC 瞬时失败允许重查
       }

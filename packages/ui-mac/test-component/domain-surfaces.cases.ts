@@ -798,9 +798,9 @@ describe("MemoryStoragePage 与 ContextMeter", () => {
     expect(calls).toEqual([["confirm", "c"], ["delete", ["a"]], "open", "collect"])
   })
 
-  // #2000 样张 #settings-memory-storage 弹层:百分比、「已用 X 万 / 共 Y 万」、规则与记忆 / 技能 / 对话 / 剩余的分段条(按万),
-  // 本次带入逐项写多少 token,「压缩对话」交给引擎后重读。以前是一列字节数(「2.0 KB」),没有分段与压缩。
-  test("上下文圆环:百分比与已用 / 共;按类分段的占用条与图例(万);本次带入逐项 token;压缩对话", async () => {
+  // #2000 样张 #settings-memory-storage 弹层:百分比、「已用 X 万 / 共 Y 万」、规则与记忆 / 技能 / 对话 / 文件与工具结果 / 剩余的分段条(按万),
+  // 本次带入逐项写多少(连接器量不出大小,只写名字与「连接器」),「压缩对话」交给引擎后重读。以前是一列字节数(「2.0 KB」),没有分段与压缩。
+  test("上下文圆环:百分比与已用 / 共;按类分段的占用条与图例(万),含文件与工具结果;本次带入逐项写多少、连接器只写名字;压缩对话", async () => {
     const refs: unknown[] = []
     let compacted = 0
     api({
@@ -811,10 +811,11 @@ describe("MemoryStoragePage 与 ContextMeter", () => {
             ok: true,
             usedTokens: 88_000,
             windowTokens: 200_000,
-            groups: { rules: 18_000, skills: 4_000, conversation: 66_000 },
+            groups: { rules: 18_000, skills: 4_000, conversation: 42_000, files: 24_000 },
             sources: [
               { kind: "instruction", id: "i", label: "Code Puppy 行为规则", tokens: 1_200 },
               { kind: "skill", id: "s", label: "代码审查", tokens: 4_000 },
+              { kind: "mcp", id: "sqlite", label: "SQLite" },
               { kind: "memory", id: "m", label: "长期记忆", tokens: 16_800 },
             ],
           }
@@ -834,12 +835,14 @@ describe("MemoryStoragePage 与 ContextMeter", () => {
     expect([...bar.querySelectorAll("i")].map((segment) => [segment.getAttribute("data-segment"), (segment as HTMLElement).style.width])).toEqual([
       ["规则与记忆", "9%"],
       ["技能", "2%"],
-      ["对话", "33%"],
+      ["对话", "21%"],
+      ["文件与工具结果", "12%"],
     ])
-    expect([...panel.querySelectorAll(".ui-legend > *")].map(text)).toEqual(["规则与记忆", "1.8 万", "技能", "4,000", "对话", "6.6 万", "剩余", "11.2 万"])
+    expect([...panel.querySelectorAll(".ui-legend > *")].map(text)).toEqual(["规则与记忆", "1.8 万", "技能", "4,000", "对话", "4.2 万", "文件与工具结果", "2.4 万", "剩余", "11.2 万"])
     expect([...panel.querySelectorAll(".cp-context__row")].map((row) => [row.getAttribute("data-kind"), text(row)])).toEqual([
       ["instruction", "Code Puppy 行为规则规则1,200"],
       ["skill", "代码审查技能4,000"],
+      ["mcp", "SQLite连接器"],
       ["memory", "长期记忆长期记忆1.7 万"],
     ])
     expect(panel.querySelector(".cp-context__row svg")).not.toBeNull()

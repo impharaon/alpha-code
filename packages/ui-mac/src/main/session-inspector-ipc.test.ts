@@ -32,16 +32,18 @@ const MESSAGES = [
 ] as never[]
 const SESSION = { id: "ses_1", title: "Q3 留存", time: { created: 100, updated: 200 }, model: { id: "m-1", providerID: "p" } } as never
 
-function engine(overrides: { missing?: boolean } = {}) {
+type McpServerFixture = { name: string; title?: string; status: { status: string; error?: string } }
+function engine(overrides: { missing?: boolean; messages?: never[]; mcp?: McpServerFixture[] | "fails" } = {}) {
   return {
     session: { get: async () => (overrides.missing ? Promise.reject(new Error("404")) : SESSION) },
-    message: { list: async () => ({ data: MESSAGES, cursor: {} }) },
+    message: { list: async () => ({ data: overrides.messages ?? MESSAGES, cursor: {} }) },
+    mcp: { list: async () => (overrides.mcp === "fails" ? Promise.reject(new Error("engine busy")) : { data: overrides.mcp ?? [] }) },
     skill: { list: async () => ({ data: [{ id: "sk-1", name: "代码审查", description: "审 diff", path: "/x", content: "long" }] }) },
     model: { list: async () => ({ data: [{ id: "p/m-1", modelID: "m-1", providerID: "p", limit: { context: 200_000, output: 8000 } }] }) },
   } as never
 }
 
-function setup(overrides: { missing?: boolean; save?: string | null; running?: boolean } = {}) {
+function setup(overrides: { missing?: boolean; save?: string | null; running?: boolean; messages?: never[]; mcp?: McpServerFixture[] | "fails" } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "cp-inspect-"))
   const identity = path.join(root, "identity.md")
   fs.writeFileSync(identity, "你是 Code Puppy。")
@@ -78,7 +80,7 @@ test("context breakdown: rules, memory and in-context skills in estimated tokens
       { kind: "instruction", id: "identity", label: "身份", tokens: 6 },
       { kind: "memory", id: "memory-context", label: "长期记忆", tokens: 3 },
     ],
-    groups: { rules: 9, skills: 0, conversation: 5991 },
+    groups: { rules: 9, skills: 0, files: 0, conversation: 5991 },
     usedTokens: 6000,
     windowTokens: 200_000,
   })
@@ -100,6 +102,47 @@ test("only skills loaded after the last compaction are in context; the skill too
     { kind: "skill", id: "写周报", label: "写周报", tokens: 2 },
   ])
   expect(skillsInContext([] as never)).toEqual([])
+})
+
+// #2000 样张弹层:「文件与工具结果」= 最近一次压缩之后的工具结果(技能工具的算进技能)+ 用户附上、引擎按文字交给模型的文件
+// (packages/core session/runner/to-llm-message.ts:`text/plain` 与目录;图片 / PDF 走媒体,不在这里估);
+// 「连接器」= 这个目录里连上了、工具交给模型的连接器(App 自带的识图与视频服务不算连接器)。
+test("#2000 files and tool results since the last compaction form their own group; connected connectors are listed as brought in", async () => {
+  const assistant = (id: string, parts: unknown[], used?: ReturnType<typeof tokens>) => ({
+    type: "assistant", id, time: { created: 1 }, agent: "build", model: { id: "m-1", providerID: "p" }, content: parts, ...(used ? { tokens: used } : {}),
+  })
+  const tool = (name: string, text: string, status = "completed") => ({ type: "tool", id: `t-${name}`, name, state: { status, input: { name: "写周报" }, content: [{ type: "text", text }], ...(status === "error" ? { error: { message: "x" } } : {}) } })
+  const file = (mime: string, body: string) => ({ data: Buffer.from(body).toString("base64"), mime, source: { type: "file", path: "/repo/x" }, name: "x" })
+  const messages = [
+    assistant("a0", [tool("read", "压缩之前读过的文件内容压缩之前读过的文件内容")]),
+    { type: "compaction", id: "c1", time: { created: 1 }, status: "completed", reason: "manual", summary: "…" },
+    { type: "user", id: "u1", time: { created: 2 }, text: "看看这两个文件", files: [file("text/plain", "abcdefgh"), file("image/png", "not text at all, an image")] },
+    assistant("a1", [tool("sqlite_query", "abcdefghabcd"), tool("bash", "abcd", "error"), tool("skill", "技能正文技能正文")]),
+    assistant("a2", [{ type: "text", text: "完成" }], tokens(4000, 100, 2000)),
+  ] as never[]
+  const { inspector } = setup({
+    messages,
+    mcp: [
+      { name: "sqlite", title: "SQLite", status: { status: "connected" } },
+      { name: "github", status: { status: "connected" } },
+      { name: "postgres", status: { status: "failed", error: "refused" } },
+      { name: "codepuppy-video", status: { status: "connected" } },
+    ],
+  })
+  const result = await inspector.contextBreakdown({ directory: "/repo", sessionID: "ses_1" })
+  if (!result.ok) throw new Error("expected a breakdown")
+  // 附件「abcdefgh」2 + sqlite 结果 3 + 出错的 bash 结果 1 = 6;压缩之前的读取、图片、技能工具都不算。
+  expect(result.groups.files).toBe(6)
+  expect(result.groups.skills).toBe(8)
+  expect(result.groups.rules + result.groups.skills + result.groups.files + result.groups.conversation).toBe(result.usedTokens)
+  expect(result.sources.filter((source) => source.kind === "mcp")).toEqual([
+    { kind: "mcp", id: "sqlite", label: "SQLite" },
+    { kind: "mcp", id: "github", label: "github" },
+  ])
+  // 引擎答不上来连接器 ⇒ 不列连接器,其余照常。
+  const quiet = await setup({ messages, mcp: "fails" }).inspector.contextBreakdown({ directory: "/repo", sessionID: "ses_1" })
+  expect(quiet.ok && quiet.sources.some((source) => source.kind === "mcp")).toBe(false)
+  expect(quiet.ok && quiet.groups.files).toBe(6)
 })
 
 test("memory tokens are what reaches the conversation: header-only files count 0, the 所有项目 file and the project file add up", async () => {

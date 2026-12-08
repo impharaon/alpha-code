@@ -1,7 +1,8 @@
 // sessionInspector —— design §4.6 / spec AC-12、AC-14:会话的上下文来源与水位、统计、导出。
 // 数据全部在 main 从引擎会话读取(口令只在 main);导出走 main 的保存对话框,只在用户点了导出时执行。
-// 上下文来源 = main 注入的规则文件(identity / behavior)+ 本项目的记忆上下文文件 + 这次会话(最近一次压缩之后)真带进来的技能。
-// 已用 = 最近一次助手回合的输入 + 缓存读 token;窗口 = 该模型在引擎模型表里的 limit.context。各来源与三类的 token 是按正文粗估的。
+// 上下文来源 = main 注入的规则文件(identity / behavior)+ 本项目的记忆上下文文件 + 这次会话(最近一次压缩之后)真带进来的技能
+// + 这个目录里连上了的连接器(#2000;它们的工具定义交给模型,大小量不出来,只列名字)。
+// 已用 = 最近一次助手回合的输入 + 缓存读 token;窗口 = 该模型在引擎模型表里的 limit.context。各来源与各类的 token 是按正文粗估的。
 import * as fs from "node:fs"
 import * as path from "node:path"
 import { BrowserWindow, dialog, ipcMain } from "electron"
@@ -9,6 +10,7 @@ import type { EngineConnection } from "./engine-authorization"
 import { engineClient, type EngineClient } from "./engine-client"
 import { readMemoryContext } from "../shared/memory-context-file"
 import { estimateTokens } from "../shared/token-estimate"
+import { VIDEO_MCP_NAME } from "../shared/media-attachment"
 import {
   type ContextBreakdownResult,
   type ContextSource,
@@ -20,7 +22,13 @@ import {
 
 type Message = Awaited<ReturnType<EngineClient["message"]["list"]>>["data"][number]
 type Session = Awaited<ReturnType<EngineClient["session"]["get"]>>
-type Inspectable = { session: Pick<EngineClient["session"], "get">; message: Pick<EngineClient["message"], "list">; model: Pick<EngineClient["model"], "list"> }
+type Inspectable = {
+  session: Pick<EngineClient["session"], "get">
+  message: Pick<EngineClient["message"], "list">
+  model: Pick<EngineClient["model"], "list">
+  mcp: Pick<EngineClient["mcp"], "list">
+}
+type McpServer = Awaited<ReturnType<EngineClient["mcp"]["list"]>>["data"][number]
 
 const fileText = (file: string) => {
   try {
@@ -45,10 +53,12 @@ async function allMessages(client: Inspectable, sessionID: string): Promise<Mess
  * 这次会话里真带进上下文的技能:最近一次完成的压缩之后,引擎记下的技能消息与「技能」工具的结果(同名取最后一次)。
  * 压缩之前的已经被摘要替换,不再在上下文里。
  */
+const sinceLastCompaction = (messages: readonly Message[]) =>
+  messages.slice(messages.findLastIndex((message) => message.type === "compaction" && (message as { status?: string }).status === "completed") + 1)
+
 export function skillsInContext(messages: readonly Message[]): ContextSource[] {
-  const lastCompaction = messages.findLastIndex((message) => message.type === "compaction" && (message as { status?: string }).status === "completed")
   const loaded = new Map<string, ContextSource>()
-  for (const message of messages.slice(lastCompaction + 1)) {
+  for (const message of sinceLastCompaction(messages)) {
     if (message.type === "skill") {
       const skill = message as { skill: string; name: string; text: string }
       loaded.set(skill.name, { kind: "skill", id: skill.skill, label: skill.name, tokens: estimateTokens(skill.text) })
@@ -62,6 +72,37 @@ export function skillsInContext(messages: readonly Message[]): ContextSource[] {
     }
   }
   return [...loaded.values()]
+}
+
+/** 引擎按文字交给模型的附件(packages/core session/runner/to-llm-message.ts:`text/plain` 与目录);图片 / PDF 走媒体,不在这里估。 */
+const TEXT_ATTACHMENT_MIMES = new Set(["text/plain", "application/x-directory"])
+
+/**
+ * 「文件与工具结果」(#2000):最近一次压缩之后的工具结果文字(技能工具的结果算进技能)+ 用户附上、按文字交给模型的文件。
+ */
+export function filesInContext(messages: readonly Message[]): number {
+  let total = 0
+  for (const message of sinceLastCompaction(messages)) {
+    if (message.type === "user") {
+      for (const file of (message as { files?: ReadonlyArray<{ mime?: string; data?: string }> }).files ?? [])
+        if (file.mime && TEXT_ATTACHMENT_MIMES.has(file.mime) && typeof file.data === "string") total += estimateTokens(Buffer.from(file.data, "base64").toString("utf8"))
+      continue
+    }
+    if (message.type !== "assistant") continue
+    for (const part of (message as { content?: ReadonlyArray<Record<string, unknown>> }).content ?? []) {
+      const state = part.state as { content?: ReadonlyArray<{ type?: string; text?: string }> } | undefined
+      if (part.type !== "tool" || part.name === "skill") continue
+      for (const item of state?.content ?? []) if (item.type === "text" && typeof item.text === "string") total += estimateTokens(item.text)
+    }
+  }
+  return total
+}
+
+/** 本次带入的连接器(#2000):这个目录里连上了的(它们的工具交给模型);App 自带的识图与视频服务不算连接器。 */
+export function connectorsInContext(servers: readonly McpServer[]): ContextSource[] {
+  return servers
+    .filter((server) => server.status.status === "connected" && server.name !== VIDEO_MCP_NAME)
+    .map((server) => ({ kind: "mcp" as const, id: server.name, label: server.title || server.name }))
 }
 
 const assistants = (messages: Message[]) => messages.filter((message): message is Extract<Message, { type: "assistant" }> => message.type === "assistant")
@@ -148,23 +189,27 @@ export function createSessionInspector(deps: {
       const memoryTokens = estimateTokens(readMemoryContext(deps.memoryContextDir(), ref.directory))
       if (memoryTokens) sources.push({ kind: "memory", id: "memory-context", label: "长期记忆", tokens: memoryTokens })
       const location = { location: { directory: ref.directory } }
-      const [models, messages] = await Promise.all([
+      const [models, messages, servers] = await Promise.all([
         client.model.list(location).then((page) => page.data, () => []),
         allMessages(client, ref.sessionID).catch(() => [] as Message[]),
+        client.mcp.list(location).then((page) => page.data, () => [] as McpServer[]),
       ])
       const skills = skillsInContext(messages)
-      sources.push(...skills)
+      sources.push(...skills, ...connectorsInContext(servers))
       const last = assistants(messages).filter((reply) => reply.tokens).at(-1)
-      const rules = sources.filter((source) => source.kind === "instruction" || source.kind === "memory").reduce((sum, source) => sum + source.tokens, 0)
-      const skillTokens = skills.reduce((sum, source) => sum + source.tokens, 0)
-      // 还没有回复时引擎没报用量:至少是已经带进来的规则、记忆与技能。
-      const usedTokens = Math.max(last?.tokens ? last.tokens.input + last.tokens.cache.read : 0, rules + skillTokens)
+      const rules = sources.filter((source) => source.kind === "instruction" || source.kind === "memory").reduce((sum, source) => sum + (source.tokens ?? 0), 0)
+      const skillTokens = skills.reduce((sum, source) => sum + (source.tokens ?? 0), 0)
+      const fileTokens = filesInContext(messages)
+      // 还没有回复时引擎没报用量:至少是已经带进来的规则、记忆、技能与文件。
+      const usedTokens = Math.max(last?.tokens ? last.tokens.input + last.tokens.cache.read : 0, rules + skillTokens + fileTokens)
+      // 各类都是粗估:文件与工具结果最多占到规则、记忆与技能之外的全部,几类加起来正好是已用。
+      const files = Math.min(fileTokens, Math.max(usedTokens - rules - skillTokens, 0))
       const modelRef = last?.model ?? session.model
       const model = modelRef ? models.find((entry) => entry.providerID === modelRef.providerID && (entry.id === modelRef.id || entry.modelID === modelRef.id)) : undefined
       return {
         ok: true,
         sources,
-        groups: { rules, skills: skillTokens, conversation: Math.max(usedTokens - rules - skillTokens, 0) },
+        groups: { rules, skills: skillTokens, files, conversation: Math.max(usedTokens - rules - skillTokens - files, 0) },
         usedTokens,
         windowTokens: model?.limit.context ?? null,
       }

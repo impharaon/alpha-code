@@ -1,5 +1,5 @@
 // 输入框右下角的上下文圆环(样张 #settings-memory-storage 上半):圆环是已用 / 模型窗口;点开是百分比、「已用 X 万 / 共 Y 万」、
-// 按规则与记忆 / 技能 / 对话分段的占用条,本次带入了哪些规则、技能与记忆(各自多少),以及「压缩对话」。
+// 按规则与记忆 / 技能 / 对话 / 文件与工具结果分段的占用条,本次带入了哪些规则、技能、连接器与记忆(量得出的写多少),以及「压缩对话」。
 // 数据来自 services/session-inspector(main 读引擎会话,token 按正文粗估)。没有会话或引擎没起时不渲染。
 import "./memory.css"
 import { For, Show, createResource, createSignal } from "solid-js"
@@ -80,6 +80,7 @@ export function ContextMeter(props: { session: SessionRef | undefined; refreshKe
                 { label: "规则与记忆", value: value().groups.rules },
                 { label: "技能", value: value().groups.skills },
                 { label: "对话", value: value().groups.conversation },
+                { label: "文件与工具结果", value: value().groups.files },
               ]}
               format={formatTokens}
               remaining={value().windowTokens ? "剩余" : undefined}
@@ -93,7 +94,9 @@ export function ContextMeter(props: { session: SessionRef | undefined; refreshKe
                       <Icon name={KIND[source.kind].icon} size={14} />
                       <span class="cp-context__label">{source.label}</span>
                       <span class="cp-dim">{KIND[source.kind].label}</span>
-                      <span class="cp-num cp-dim">{formatTokens(source.tokens)}</span>
+                      <Show when={source.tokens !== undefined}>
+                        <span class="cp-num cp-dim">{formatTokens(source.tokens!)}</span>
+                      </Show>
                     </li>
                   )}
                 </For>
@@ -102,7 +105,7 @@ export function ContextMeter(props: { session: SessionRef | undefined; refreshKe
             <Show when={props.onCompact}>
               {(run) => (
                 <div class="cp-context__actions">
-                  <Button variant="secondary" size="sm" loading={compacting()} disabled={value().groups.conversation === 0} onClick={() => void compact(run())}>
+                  <Button variant="secondary" size="sm" loading={compacting()} disabled={value().groups.conversation + value().groups.files === 0} onClick={() => void compact(run())}>
                     压缩对话
                   </Button>
                 </div>

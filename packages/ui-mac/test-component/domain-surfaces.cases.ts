@@ -585,6 +585,53 @@ describe("ModelsProvidersPage", () => {
     expect(calls.filter((call) => (call as unknown[])[0] === "setKey")).toEqual([])
   })
 
+  // #2000 复审:中文名都落到 custom,第二家会把第一家整个换掉;取 id 时避开已有的服务与目录里的服务商。
+  test("#2000 接入第二个中文名的服务:取一个没人用的 id,不覆盖已有的那一家", async () => {
+    const calls: unknown[] = []
+    const providers = providersApi(calls, {
+      listCustom: async () => [{ id: "custom", name: "公司内网网关", compat: "openai", baseURL: "https://llm.corp.example/v1", models: ["qwen"] }],
+    })
+    api({ models: { catalog: async () => catalog(), subscribeCatalog: () => () => {} }, providers })
+    mount(() => ModelsProvidersPage())
+    await flush(30)
+    for (const name of ["私人服务", "Anthropic"]) {
+      click(byText(host, "button", "添加服务商"))
+      await flush(20)
+      await pickOption("服务商", "其它服务(OpenAI / Anthropic 兼容)")
+      typeInto("名称", name)
+      typeInto("地址", "https://llm.home.example/v1")
+      typeInto("模型", "glm")
+      typeInto("密钥", "sk-home")
+      await flush()
+      click(byText(document.body, ".ui-dialog button", "保存"))
+      await flush(10)
+    }
+    expect(calls.filter((call) => (call as unknown[])[0] === "add").map((call) => ((call as unknown[])[1] as { id: string }).id)).toEqual(["custom-2", "anthropic-2"])
+  })
+
+  // #2000 复审:自定义服务「更新密钥」只写密钥(定义里的识图等声明不能被一次整条重写丢掉);存成功后上一次「连不上」清掉,「测试」回来。
+  test("#2000 自定义服务测试失败后更新密钥:只写密钥,不重写定义;这一行回到可用并重新给「测试」", async () => {
+    const calls: unknown[] = []
+    api({ models: { catalog: async () => catalog(), subscribeCatalog: () => () => {} }, providers: providersApi(calls) })
+    mount(() => ModelsProvidersPage())
+    await flush(30)
+    const gateway = () => host.querySelector('[data-provider-row="corp-gw"]')!
+    click(byText(gateway(), "button", "测试"))
+    await flush(10)
+    expect(text(gateway())).toContain("连不上")
+    click(byText(gateway(), "button", "更新密钥"))
+    await flush(20)
+    typeInto("密钥", "sk-new")
+    await flush()
+    click(byText(document.body, ".ui-dialog button", "保存"))
+    await flush(20)
+    expect(calls).toContainEqual(["setKey", "corp-gw", "sk-new"])
+    expect(calls.filter((call) => (call as unknown[])[0] === "add")).toEqual([])
+    expect(text(gateway())).not.toContain("连不上")
+    expect(gateway().querySelector(".sr-row")!.classList.contains("is-error")).toBe(false)
+    expect(byText(gateway(), "button", "测试")).toBeDefined()
+  })
+
   test("平台模型表:窗口、单次输出、倍率、「基准」;输入输出倍率不同时表头说明顺序;都不识图时不显示识图列;表外不再套一层卡", async () => {
     api({
       models: {

@@ -57,7 +57,18 @@ const slug = (name: string) =>
     .toLowerCase()
     .replace(/[^a-z0-9._-]+/g, "-")
     .replace(/^-+|-+$/g, "")
-    .slice(0, 63) || "custom"
+    .slice(0, 60) || "custom"
+
+/**
+ * 新接入的服务取一个没人用过的 id:密钥与定义都按 id 存,撞上已有的那一家就会把它整个换掉(中文名都落到 custom)。
+ * 已有的自定义服务、目录里的服务商(及其引擎侧 `<id>-byok`)都算占用;撞了就接 -2、-3……
+ */
+function newProviderId(name: string, taken: ReadonlySet<string>): string {
+  const base = slug(name)
+  let id = base
+  for (let n = 2; taken.has(id); n++) id = `${base}-${n}`
+  return id
+}
 
 function TestResult(props: { outcome: TestOutcome | undefined }) {
   return (
@@ -78,8 +89,8 @@ function TestResult(props: { outcome: TestOutcome | undefined }) {
  * 添加服务商 / 更新密钥。`initial` 给了 = 从某一行进来(只换那一家的密钥);没给 = 先选服务商。
  * 换服务商时密钥与测试结果清空 —— 上一家的密钥不会被拿去测或存到下一家。
  */
-function ProviderDialog(props: { initial?: string; catalog: EffectiveCatalog; customs: readonly CustomProviderSummary[]; onClose: () => void; onSaved: () => void }) {
-  /** 从「自己接入的服务」那一行进来:定义照旧,只换密钥(经同一个 add 写回)。 */
+function ProviderDialog(props: { initial?: string; catalog: EffectiveCatalog; customs: readonly CustomProviderSummary[]; onClose: () => void; onSaved: (id: string) => void }) {
+  /** 从「自己接入的服务」那一行进来:定义照旧,只换密钥(只写密钥,定义里识图等声明原样保留)。 */
   const existing = props.customs.find((entry) => entry.id === props.initial)
   const [choice, setChoice] = createSignal<string>(existing ? CUSTOM : (props.initial ?? props.catalog.byokProviders[0]?.id ?? CUSTOM))
   const [key, setKey] = createSignal("")
@@ -125,13 +136,16 @@ function ProviderDialog(props: { initial?: string; catalog: EffectiveCatalog; cu
   const save = async () => {
     setSaving(true)
     const chosen = provider()
-    const result = chosen
-      ? await modelsService.setKey(chosen.id, key())
-      : await modelsService.add({ id: existing?.id ?? slug(name()), name: name().trim(), compat: compat(), baseURL: baseURL().trim(), apiKey: key(), models: models() })
+    const keyOnly = chosen?.id ?? existing?.id
+    const taken = new Set([...props.customs.map((entry) => entry.id), ...props.catalog.byokProviders.flatMap((entry) => [entry.id, `${entry.id}-byok`])])
+    const id = keyOnly ?? newProviderId(name(), taken)
+    const result = keyOnly
+      ? await modelsService.setKey(keyOnly, key())
+      : await modelsService.add({ id, name: name().trim(), compat: compat(), baseURL: baseURL().trim(), apiKey: key(), models: models() })
     setSaving(false)
-    if (!result.ok) return toast.error(chosen ? "没能保存密钥" : "没能添加服务", result.reason)
+    if (!result.ok) return toast.error(keyOnly ? "没能保存密钥" : "没能添加服务", result.reason)
     toast.success(chosen ? `${chosen.name} 的密钥已保存` : existing ? `${existing.name} 的密钥已保存` : `已添加 ${name().trim()}`)
-    props.onSaved()
+    props.onSaved(id)
     props.onClose()
   }
   const blocked = () => (missing() ? { message: missing()! } : undefined)
@@ -356,7 +370,11 @@ export function ModelsProvidersPage() {
               catalog={value}
               customs={customs() ?? []}
               onClose={() => setDialog(undefined)}
-              onSaved={refresh}
+              onSaved={(id) => {
+                // 存了新密钥,上一次「连不上」就不再算数:状态回到可用,「测试」按钮回来。
+                setTests(({ [id]: _stale, ...rest }) => rest)
+                refresh()
+              }}
             />
           </Show>
         </>

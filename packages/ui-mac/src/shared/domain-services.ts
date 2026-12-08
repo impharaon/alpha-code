@@ -84,6 +84,8 @@ export type RuntimeStatus = {
   id: RuntimeId
   state: "ready" | "missing" | "installing" | "error" | "unsupported"
   version?: string
+  /** 组件包的大小(字节,来自钉版清单);没有钉版文件的组件(命令行工具、WSL)没有。 */
+  bytes?: number
   detail?: string
   progress?: { done: number; total?: number }
   actions: RuntimeAction[]

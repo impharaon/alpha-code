@@ -3,18 +3,46 @@
 // 状态只说一次:下载中徽标是「正在下载」,说明行给一条进度条与「已下 / 总量」;点过的按钮留在原处转圈,下载结束后换成真实结果。
 import "./runtimes.css"
 import { For, Show, createResource, createSignal, onCleanup } from "solid-js"
-import { AsyncBoundary, Button, IconButton, QuotaMeter, SettingGroup, SettingRow, StatusIndicator, settle, toast, type Status } from "../../design-system"
-import { runtimesService, type RuntimeAction, type RuntimeId, type RuntimeStatus } from "../../services/runtimes"
+import {
+  AsyncBoundary,
+  BrandIcon,
+  Button,
+  Icon,
+  IconButton,
+  KeyValueList,
+  QuotaMeter,
+  SettingGroup,
+  SettingRow,
+  StatusIndicator,
+  settle,
+  toast,
+  type BrandName,
+  type IconName,
+  type Status,
+} from "../../design-system"
+import { formatBuildIdentity, runtimesService, type BuildIdentity, type RuntimeAction, type RuntimeId, type RuntimeStatus } from "../../services/runtimes"
 import type { WslServersPlatform } from "../../../shared/wsl-types"
 import { formatBytes } from "../activity"
 import { WslSettingsDialog } from "./WslSettingsDialog"
 
-const NAME: Record<RuntimeId, { title: string; description: string }> = {
-  libreoffice: { title: "文档转换组件", description: "生成与转换 Word、Excel、PPT、PDF" },
-  sensevoice: { title: "本地语音识别模型", description: "在本机把音视频里的说话转成文字" },
-  cli: { title: "命令行工具", description: "在终端里使用 Code Puppy" },
-  wsl: { title: "WSL", description: "在 Windows 的 Linux 子系统里运行项目" },
+const NAME: Record<RuntimeId, { title: string; description: string; brand?: BrandName; icon?: IconName }> = {
+  libreoffice: { title: "文档转换组件", description: "生成与转换 Word、Excel、PPT、PDF", brand: "libreoffice" },
+  sensevoice: { title: "本地语音识别模型", description: "在本机把音视频里的说话转成文字", icon: "mic" },
+  cli: { title: "命令行工具", description: "在终端里使用 Code Puppy", icon: "square-terminal" },
+  wsl: { title: "WSL", description: "在 Windows 的 Linux 子系统里运行项目", icon: "server" },
 }
+
+/** 行首标:有品牌标用品牌标,否则弱色小图标(样张 #settings-memory-storage「本地组件」)。 */
+function RuntimeMark(props: { id: RuntimeId }) {
+  return (
+    <span class={NAME[props.id].brand ? "ui-logo sm" : "ui-logo sm quiet"} data-runtime-mark={props.id}>
+      {NAME[props.id].brand ? <BrandIcon name={NAME[props.id].brand!} size={16} /> : <Icon name={NAME[props.id].icon!} size={14} />}
+    </span>
+  )
+}
+
+/** 说明行末尾的「版本 · 大小」。 */
+const versionAndSize = (runtime: RuntimeStatus) => [runtime.version ? `版本 ${runtime.version}` : "", runtime.bytes ? formatBytes(runtime.bytes) : ""].filter(Boolean).join(" · ")
 const STATE: Record<RuntimeStatus["state"], { status: Status; text: string }> = {
   ready: { status: "success", text: "就绪" },
   missing: { status: "idle", text: "未安装" },
@@ -55,6 +83,7 @@ export function RuntimesPage(props: { onOpenSettings?: (id: RuntimeId) => void }
           <For each={runtimes}>
             {(runtime) => (
               <SettingRow
+                lead={<RuntimeMark id={runtime.id} />}
                 title={NAME[runtime.id].title}
                 badge={<StatusIndicator status={STATE[runtime.state].status} label={STATE[runtime.state].text} variant="pill" />}
                 description={
@@ -64,7 +93,7 @@ export function RuntimesPage(props: { onOpenSettings?: (id: RuntimeId) => void }
                       fallback={
                         <>
                           <span>{runtime.detail ?? NAME[runtime.id].description}</span>
-                          <Show when={runtime.version}>{(version) => <span class="cp-num cp-dim">版本 {version()}</span>}</Show>
+                          <Show when={versionAndSize(runtime)}>{(line) => <span class="cp-num cp-dim">{line()}</span>}</Show>
                         </>
                       }
                     >
@@ -107,12 +136,54 @@ export function RuntimesPage(props: { onOpenSettings?: (id: RuntimeId) => void }
   )
 }
 
-/** 运行环境一节:组件列表 + WSL 的设置对话框(只在 Windows、有 WSL 管理器时有「打开设置」)。 */
+const CHANNEL: Record<string, string> = { prod: "正式版", dev: "开发版" }
+
+/** 「版本」卡:版本与渠道、构建日期与系统;「复制」给出完整的一行(报问题时贴它)。 */
+export function VersionCard() {
+  const [identity] = createResource(async () => {
+    try {
+      return await runtimesService.buildIdentity()
+    } catch {
+      return undefined
+    }
+  })
+  const [copied, setCopied] = createSignal(false)
+  const copy = (value: BuildIdentity) =>
+    void navigator.clipboard.writeText(formatBuildIdentity(value)).then(
+      () => {
+        setCopied(true)
+        setTimeout(() => setCopied(false), 1500)
+      },
+      () => toast.error("没能复制"),
+    )
+  return (
+    <Show when={identity()}>
+      {(value) => (
+        <SettingGroup title="版本">
+          <div class="cp-runtime__version" data-version-card>
+            <KeyValueList
+              items={[
+                { label: "Code Puppy", value: [value().version, CHANNEL[value().channel] ?? value().channel].filter(Boolean).join(" · ") },
+                { label: "构建", value: [value().date, [value().os, value().arch].filter(Boolean).join(" ")].filter(Boolean).join(" · ") || "未知" },
+              ]}
+            />
+            <Button variant="ghost" size="sm" icon={copied() ? "check" : "copy"} onClick={() => copy(value())}>
+              {copied() ? "已复制" : "复制"}
+            </Button>
+          </div>
+        </SettingGroup>
+      )}
+    </Show>
+  )
+}
+
+/** 运行环境一节:组件列表、版本卡 + WSL 的设置对话框(只在 Windows、有 WSL 管理器时有「打开设置」)。 */
 export function RuntimesSettings(props: { wsl?: WslServersPlatform }) {
   const [open, setOpen] = createSignal(false)
   return (
     <>
       <RuntimesPage onOpenSettings={props.wsl ? (id) => id === "wsl" && setOpen(true) : undefined} />
+      <VersionCard />
       <Show when={open() && props.wsl}>{(api) => <WslSettingsDialog open onOpenChange={setOpen} api={api()} />}</Show>
     </>
   )

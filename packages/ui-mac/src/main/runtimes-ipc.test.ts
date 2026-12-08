@@ -53,8 +53,9 @@ const byId = (list: Array<{ id: string }>, id: string) => list.find((entry) => e
 
 test("status: missing until installed; LibreOffice is ready only when the verified marker matches the pin and soffice is in place", () => {
   const { runtimes, userData } = setup()
-  expect(byId(runtimes.status(), "libreoffice")).toEqual({ id: "libreoffice", state: "missing", version: "1.0", actions: ["install"] })
-  expect(byId(runtimes.status(), "sensevoice")).toEqual({ id: "sensevoice", state: "missing", version: "1.0", actions: ["install"] })
+  // #2000 运行环境:钉版组件带上包的大小(给「SenseVoice · 230 MB」那一格);命令行工具与 WSL 没有。
+  expect(byId(runtimes.status(), "libreoffice")).toEqual({ id: "libreoffice", state: "missing", version: "1.0", bytes: 10, actions: ["install"] })
+  expect(byId(runtimes.status(), "sensevoice")).toEqual({ id: "sensevoice", state: "missing", version: "1.0", bytes: 4, actions: ["install"] })
   expect(byId(runtimes.status(), "cli")).toEqual({ id: "cli", state: "missing", actions: ["install"] })
   expect(byId(runtimes.status(), "wsl")).toMatchObject({ state: "unsupported", actions: [] })
   const programs = path.join(documentRuntimeLocations(userData).programs, "darwin-arm64")
@@ -68,7 +69,7 @@ test("status: missing until installed; LibreOffice is ready only when the verifi
   fs.mkdirSync(path.dirname(archive), { recursive: true })
   fs.writeFileSync(archive, "0123456789")
   fs.rmSync(old, { recursive: true })
-  expect(byId(runtimes.status(), "libreoffice")).toEqual({ id: "libreoffice", state: "ready", version: "1.0", actions: [] })
+  expect(byId(runtimes.status(), "libreoffice")).toEqual({ id: "libreoffice", state: "ready", version: "1.0", bytes: 10, actions: [] })
   fs.rmSync(archive)
   // 标记对得上但 soffice 不在:不算就绪。
   const current = path.join(programs, "1.0")
@@ -77,7 +78,7 @@ test("status: missing until installed; LibreOffice is ready only when the verifi
   expect(byId(runtimes.status(), "libreoffice")).toMatchObject({ state: "missing" })
   fs.mkdirSync(path.join(current, "LibreOffice/Contents/MacOS"), { recursive: true })
   fs.writeFileSync(path.join(current, "LibreOffice/Contents/MacOS/soffice"), "")
-  expect(byId(runtimes.status(), "libreoffice")).toEqual({ id: "libreoffice", state: "ready", version: "1.0", actions: [] })
+  expect(byId(runtimes.status(), "libreoffice")).toEqual({ id: "libreoffice", state: "ready", version: "1.0", bytes: 10, actions: [] })
   expect(byId(setup("win32").runtimes.status(), "wsl")).toMatchObject({ actions: ["open-settings"] })
 })
 
@@ -143,7 +144,7 @@ test("install reuses the pinned-file authority, reports progress to the activity
   const { runtimes, hub, calls, finish } = setup()
   const running = runtimes.installOrUpdate("sensevoice")
   expect(calls).toEqual(["speech-model/any/sensevoice-2024-07-17-int8"])
-  expect(byId(runtimes.status(), "sensevoice")).toEqual({ id: "sensevoice", state: "installing", version: "1.0", progress: { done: 2, total: 4 }, actions: [] })
+  expect(byId(runtimes.status(), "sensevoice")).toEqual({ id: "sensevoice", state: "installing", version: "1.0", bytes: 4, progress: { done: 2, total: 4 }, actions: [] })
   expect(hub.snapshot().items[0]).toMatchObject({ kind: "runtime-download", status: "running", progress: { done: 2, total: 4, unit: "bytes" }, cancellable: true })
   expect(await runtimes.installOrUpdate("sensevoice")).toEqual({ ok: false, code: "busy" })
   finish(true)

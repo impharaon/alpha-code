@@ -888,4 +888,37 @@ describe("运行环境 → WSL 设置(spec 设置能力保留映射「WSL」)", 
     await flush(30)
     expect(byText(host, "button", "打开设置")).toBeUndefined()
   })
+
+  // #2000 样张 #settings-memory-storage 运行环境:行首品牌标 / 图标;说明行写版本与包大小;下面一张「版本」卡,「复制」给报问题用的一整行。
+  test("运行环境:行首有标,说明写版本与大小;版本卡写版本、渠道、构建日期与系统,复制一整行", async () => {
+    const copied: string[] = []
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (value: string) => void copied.push(value) } })
+    api({
+      runtimes: {
+        status: async () => [
+          { id: "libreoffice", state: "ready", version: "24.8", bytes: 432_013_312, actions: [] },
+          { id: "sensevoice", state: "missing", version: "2024-07-17", bytes: 241_172_480, actions: ["install"] },
+          { id: "cli", state: "ready", detail: "终端里输入 codepuppy 打开", actions: [] },
+        ],
+        installOrUpdate: async () => ({ ok: true }),
+        onChange: () => () => {},
+      },
+      buildIdentity: async () => ({ version: "0.3.5", channel: "prod", commit: "abc1234", date: "2026-12-08", origin: "release", os: "macOS 15.3", arch: "arm64" }),
+    })
+    mount(() => RuntimesSettings({}))
+    await flush(30)
+    expect([...host.querySelectorAll("[data-runtime-mark]")].map((mark) => [mark.getAttribute("data-runtime-mark"), mark.querySelector("svg") !== null])).toEqual([
+      ["libreoffice", true],
+      ["sensevoice", true],
+      ["cli", true],
+    ])
+    expect(text(host.querySelector('[data-runtime="libreoffice"]'))).toContain("版本 24.8 · 412 MB")
+    expect(text(host.querySelector('[data-runtime="sensevoice"]'))).toContain("版本 2024-07-17 · 230 MB")
+    const card = host.querySelector("[data-version-card]")!
+    expect([...card.querySelectorAll("dt, dd")].map(text)).toEqual(["Code Puppy", "0.3.5 · 正式版", "构建", "2026-12-08 · macOS 15.3 arm64"])
+    click(byText(card, "button", "复制"))
+    await flush(5)
+    expect(copied).toEqual(["Code Puppy 0.3.5 · 正式 · abc1234 · 2026-12-08 · 正式发布 · macOS 15.3 arm64"])
+    expect(byText(card, "button", "已复制")).toBeDefined()
+  })
 })

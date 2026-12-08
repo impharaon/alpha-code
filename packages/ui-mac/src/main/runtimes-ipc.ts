@@ -130,9 +130,10 @@ export function createRuntimes(deps: {
       return inspectLibreoffice().ready
     },
     status(): RuntimeStatus[] {
+      const sized = (status: RuntimeStatus, pin: Pin | undefined): RuntimeStatus => (pin ? { ...status, bytes: pin.bytes } : status)
       return [
-        libreoffice(),
-        sensevoice(),
+        sized(libreoffice(), pinOf("libreoffice")),
+        sized(sensevoice(), pinOf("sensevoice")),
         cliStatus(),
         deps.osPlatform === "win32" ? { id: "wsl", state: "ready", actions: ["open-settings"] } : { id: "wsl", state: "unsupported", detail: "只在 Windows 上可用", actions: [] },
       ]

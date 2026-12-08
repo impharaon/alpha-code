@@ -18,6 +18,7 @@ import {
   DELIVERY_SLOW_GAP_MS,
   deliveryRetryDelayMs,
   type AwaitingCloudRun,
+  type CloudRunNote,
   type CloudRunState,
   type CloudRunTrackerDeps,
 } from "./cloud-run-tracker"
@@ -74,6 +75,7 @@ function harness(over: {
   account?: string
 } = {}) {
   const states: CloudRunState[] = []
+  const notes: CloudRunNote[] = []
   const calls: string[] = []
   const waits: number[] = []
   const signals: AbortSignal[] = []
@@ -127,7 +129,10 @@ function harness(over: {
       artifactNameOwner: (name) => registeredArtifactNameOwner(directory, runId, name),
     }),
     afterSave: () => calls.push("afterSave"),
-    broadcast: (state) => states.push(structuredClone(state)),
+    broadcast: (state, note) => {
+      states.push(structuredClone(state))
+      notes.push(structuredClone(note))
+    },
     wait:
       over.wait ??
       (async (attempt) => {
@@ -139,7 +144,7 @@ function harness(over: {
   const last = () => states.at(-1)
   const settled = () => until(() => !tracker.isDelivering(projectDir, RUN), "delivery to settle")
   const emit = (ev: CloudJobEvent) => sinks.at(-1)?.(ev)
-  return { tracker, states, calls, waits, signals, ref, last, settled, emit, sinks, ready }
+  return { tracker, states, notes, calls, waits, signals, ref, last, settled, emit, sinks, ready }
 }
 
 describe("AC1 the host follows an accepted dispatch to disk without the model awaiting", () => {
@@ -165,6 +170,8 @@ describe("AC1 the host follows an accepted dispatch to disk without the model aw
       "completed/downloading",
       "completed/saved",
     ])
+    // #2000:活动面板按任务种类起名;种类来自状态回包,SSE 帧不带它也不丢,冻结的广播载荷里没有它。
+    expect(h.notes.map((note) => note.kind ?? "")).toEqual(["", "code-review", "code-review", "code-review", "code-review"])
     expect(fs.readFileSync(savedFile(), "utf8")).toBe(CONTENT)
     const manifest = readArtifactManifest(projectDir, RUN)
     expect(manifest.ok && manifest.manifest?.artifacts.map((e) => [e.descriptor.id, e.local.state])).toEqual([[DESCRIPTOR.id, "verified"]])

@@ -1968,7 +1968,7 @@ export const dict = {
   "codepuppy.timeline.efficiencyMedium": "中",
   "codepuppy.timeline.efficiencyLow": "低",
   "codepuppy.timeline.cacheHit": "缓存命中 {{percent}}%",
-  "codepuppy.timeline.tokens": "{{tokens}}词元",
+  "codepuppy.timeline.tokens": "用量 {{tokens}}",
   "codepuppy.timeline.actualModel": "实际使用 {{model}}",
   "codepuppy.timeline.turnFiles": "本轮产出",
   "codepuppy.timeline.turnFilesOpen": "打开",

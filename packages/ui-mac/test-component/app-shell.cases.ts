@@ -1665,7 +1665,9 @@ describe("头像菜单的账户段(#1934)", () => {
     expect(lines.some((line) => line.startsWith("专业版 · 7 天 剩余 62 额度 · ") && line.endsWith("重置"))).toBe(true)
     expect(lines.some((line) => line.startsWith("5 小时 剩余 38 额度 · ") && line.endsWith("重置"))).toBe(true)
     expect(lines).toContain("余额 ¥1,284.50")
-    expect(lines).toContain("今日 1.2 万 token")
+    // #2000:用量写「万」,不写「token」(同「账户与用量」的数字写法)。
+    expect(lines).toContain("今日用量 1.2 万")
+    expect(lines.some((line) => /token|词元/i.test(line))).toBe(false)
     expect(lines).not.toContain("查看套餐")
 
     await chooseItem("账户与用量")

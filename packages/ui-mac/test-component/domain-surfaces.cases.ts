@@ -85,7 +85,7 @@ const item = (id: string, status: ActivityItem["status"], extra: Partial<Activit
   id, kind: "artifact-download", title: `文件 ${id}`, status, cancellable: status === "running", startedAt: 1, updatedAt: 2, ...extra,
 })
 
-function activityApi(initial: { revision: number; items: ActivityItem[] }) {
+function activityApi(initial: { revision: number; items: ActivityItem[] }, cancelResult: unknown = { ok: true }) {
   let push: (delta: ActivityDelta) => void = () => {}
   let resolveSnapshot: (value: { revision: number; items: ActivityItem[] }) => void = () => {}
   const cancels: string[] = []
@@ -94,7 +94,7 @@ function activityApi(initial: { revision: number; items: ActivityItem[] }) {
     activity: {
       snapshot: () => snapshot,
       onUpdate: (cb: (delta: ActivityDelta) => void) => ((push = cb), () => {}),
-      cancel: async (id: string) => (cancels.push(id), { ok: true }),
+      cancel: async (id: string) => (cancels.push(id), cancelResult),
     },
   })
   return { push: (delta: ActivityDelta) => push(delta), release: () => resolveSnapshot(initial), cancels }
@@ -139,6 +139,21 @@ describe("ActivityPill", () => {
     feed.push({ revision: 2, upserts: [], removed: ["a", "done"] })
     await flush(10)
     expect(host.querySelector(".cp-activity__trigger")).toBeNull()
+  })
+
+  // #2000:取消没成功时过去把来源的原话接在「没能取消:」后面(英文异常 / 平台原因码)。
+  test("取消没成功:一句人话,不接来源的原话", async () => {
+    const feed = activityApi({ revision: 1, items: [item("a", "running", { kind: "cloud-run", title: "调研" })] }, { ok: false, code: "failed", message: "http_503 upstream reset" })
+    mount(() => ActivityPill({}))
+    feed.release()
+    await flush(10)
+    click(host.querySelector(".cp-activity__trigger"))
+    await flush(20)
+    toasts.length = 0
+    click(byText(document.body, "button", "取消 调研"))
+    await flush(10)
+    expect(feed.cancels).toEqual(["a"])
+    expect(toasts).toEqual([{ kind: "error", title: "没能取消，请稍后再试" }])
   })
 
   // DESIGN-v033-shell-layout-a11y §4.17(`#1908` 补-活动来源):两个同名任务只能靠来源分开 —— 有项目目录的条目在说明里写项目名。

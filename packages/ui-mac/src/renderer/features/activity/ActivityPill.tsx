@@ -23,7 +23,7 @@ export function ActivityPill(props: { onOpenOrigin?: (origin: ActivityOrigin) =>
     setCancelling(item.id)
     const result = await activityService.cancel(item.id)
     setCancelling(undefined)
-    if (!result.ok) toast.error(result.code === "not-cancellable" ? "这一项已经不能取消" : result.code === "not-found" ? "这一项已经结束" : `没能取消:${result.message ?? "请稍后再试"}`)
+    if (!result.ok) toast.error(result.code === "not-cancellable" ? "这一项已经不能取消" : result.code === "not-found" ? "这一项已经结束" : "没能取消，请稍后再试")
   }
   const openOrigin = (origin: ActivityOrigin) => {
     setOpen(false)

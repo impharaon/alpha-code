@@ -648,6 +648,41 @@ describe("右栏唯一预览", () => {
     expect(treeRows()).toEqual(["README.md"])
   })
 
+  // #2000:「本次产出」读不到项目的产出记录时,过去把 main 的原因(英文 / 路径)原样摆出来,也没有重试。
+  test("#2000 本次产出读不到产出记录:一句话 + 「重试」,不露原因;点了重试按钮留在原地转圈,读到了就换成清单", async () => {
+    const api = (window as unknown as { api: Record<string, any> }).api
+    let attempt = 0
+    let release: (() => void) | undefined
+    api.runArtifacts = {
+      projectUsage: async () => {
+        attempt += 1
+        if (attempt === 1) return { ok: false, reason: "ENOENT: no such file or directory, scandir '/p/.codepuppy/runs'" }
+        await new Promise<void>((resolve) => (release = resolve))
+        return { ok: true, usage: { totalRecordedBytes: 0, totalDiskBytes: 0, totalArtifacts: 0, limits: { artifactMaxBytes: 1, runMaxBytes: 1, runMaxCount: 1, projectMaxBytes: 100 }, runs: [] } }
+      },
+    }
+    try {
+      const store = preview.createPreviewStore()
+      mount(() => preview.FilesPanel({ workspace: ws, sessionID: "s1", listDir: async () => [], onOpen: store.open, initialFilter: "produced" }))
+      for (let i = 0; i < 10; i++) await flush()
+      expect(text(host)).toContain("没能读取这个项目的产出记录")
+      expect(text(host)).not.toContain("ENOENT")
+      const retry = () => [...host.querySelectorAll("button")].find((button) => text(button) === "重试")
+      expect(retry(), "读不到产出记录时要有「重试」").toBeTruthy()
+      click(retry())
+      await flush()
+      expect(attempt).toBe(2)
+      expect(retry()?.getAttribute("aria-busy")).toBe("true")
+      release!()
+      for (let i = 0; i < 10; i++) await flush()
+      expect(retry()).toBeUndefined()
+      expect(text(host)).not.toContain("没能读取这个项目的产出记录")
+      expect(text(host)).toContain("这次对话还没有产出文件")
+    } finally {
+      delete api.runArtifacts
+    }
+  })
+
   test("#1938 R1 文件页签:首次列目录还没回来时来了变动,照样是骨架、不报列不出;重叠的两次刷新先回来一个也不闪骨架", async () => {
     const store = preview.createPreviewStore()
     const node = (path: string) => ({ name: path, path, absolute: `/p/${path}`, type: "file" as const, ignored: false })

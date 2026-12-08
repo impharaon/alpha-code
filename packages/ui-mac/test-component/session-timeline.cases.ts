@@ -3597,9 +3597,9 @@ describe("#591 富脚注:provider 图标 + 效率段", () => {
     expect(document.getElementById(efficiency.getAttribute("aria-describedby")!)!.textContent).toBe("缓存命中 75%")
     // `#1473`:用时移到工作过程摘要,脚注不再写。
     expect(footnote.textContent).not.toContain("秒")
-    // 词元数按界面语言写(中文不到「万」写整数,单位是中文「词元」),不再是英文「3.2k tokens」。
-    expect(footnote.textContent).toContain("3200词元")
-    expect(footnote.textContent).not.toMatch(/tokens/i)
+    // 用量按界面语言写(中文不到「万」写整数,到了写「万」),不写「词元」也不写英文「tokens」(#2000)。
+    expect(footnote.textContent).toContain("用量 3200")
+    expect(footnote.textContent).not.toMatch(/词元|tokens?/i)
 
     runtime.setTimelineRows(footnoteRows({ input: 1000, output: 2100, reasoning: 100, cache: { read: 0, write: 0 } }))
     await flush()

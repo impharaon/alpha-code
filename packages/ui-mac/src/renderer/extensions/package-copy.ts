@@ -16,22 +16,6 @@ export function packageCopy(text: PackageText | undefined, locale: Locale = curr
   return { displayName: own?.displayName ?? text.displayName, description: own?.description ?? text.description }
 }
 
-/**
- * #1994 §4.3.1:扩展状态投影的状态词(直接写产品中文,不进 i18n 表 —— 计划 §改动 package-copy 行)。
- * 只有这一个包自己的操作在跑时才出现「正在…」;别的包的重载、探测不让它转圈。
- */
-export const EXTENSION_STATE_COPY = {
-  installing: "正在安装",
-  applying: "正在生效",
-  needs_config: "待配置",
-  needs_auth: "待授权",
-  authorized_disconnected: "已授权 · 工具未连接",
-  connecting: "正在连接工具",
-  startup_isolated: "启动异常（已隔离）",
-  error: "授权失败",
-} as const
-
-
 /** #1994 §4.3.4:「从本机其他工具导入」抽屉(样张 #hub-import)。打开时一项都不勾。 */
 export const EXTERNAL_IMPORT_COPY = {
   menu: "从本机其他工具导入",
@@ -62,6 +46,7 @@ export const EXTENSION_STAGE_COPY = {
   authorized: "已授权",
   unauthorized: "未授权",
   expired: "授权已过期",
+  authFailed: "授权失败",
   keySaved: "已填写",
   keyMissing: "未填写",
   connected: (count: number) => `已连接 · ${count} 个工具可用`,
@@ -108,21 +93,6 @@ export const CONNECTOR_AUTH_FAILURE_COPY: Record<string, string> = {
   cancelled: "授权已取消",
   transport: "连接授权服务失败，请检查网络后重试",
 }
-
-/** #1994 §4.3.3(样张 #hub-in-chat):后台问题入口里扩展包的那一条;恢复(已启用)即自动消失。 */
-export const EXTENSION_PROBLEM_COPY = {
-  needs_auth: (name: string) => `${name} 需要授权`,
-  needs_config: (name: string) => `${name} 缺少密钥`,
-  authorized_disconnected: (name: string) => `${name} 工具未连接`,
-  startup_isolated: (name: string) => `${name} 启动异常，已暂停`,
-  auth_failed: (name: string) => `${name} 授权失败`,
-  failed: (name: string) => `${name} 未能启用`,
-  authorize: "去授权",
-  fillKey: "填写密钥",
-  reconnect: "重连",
-  retry: "重试",
-  view: "查看",
-} as const
 
 /** #1994:时间线安装卡在调用没有已核验来源时的来源行(不写「位置未知」,也不冒称本机内置)。 */
 export const HUB_SUBJECT_UNVERIFIED = "来源待核实"

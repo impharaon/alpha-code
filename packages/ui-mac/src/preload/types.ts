@@ -627,6 +627,8 @@ export type InstalledPackageV1 = {
    *  **只管显示**:不是 provenance(那是 child record 的 `origin`)、不是身份(那是 `packageId`),
    *  也不是任何判定的输入。 */
   displayName: string | null
+  /** #2000:包自己写的一句说明(目录里没有这个包时用它)。 */
+  description?: string
   /** 回退名。它**是**包里某个技能的名字,不是包名 —— 只在 `displayName` 缺席时才用。 */
   rootComponentName: string
   version: string | null

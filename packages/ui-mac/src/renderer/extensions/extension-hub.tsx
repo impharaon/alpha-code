@@ -79,7 +79,8 @@ import { catalogPackageSections, findManagedPackage, packageLabel, packageOwnerK
 import { sidebarCollapsed } from "../sidebar/sidebar-state"
 import { parseFailureCode } from "@opencode/schema/codepuppy-net-failure"
 import { extensionError, mcpFailureReason, catalogDescription, iconFor, iconForRow, MoreMenu, PackageLogo, typeLabel, Svg, HubIc, KitIc, lineIconFor, RowStatus, type MoreMenuItem } from "./ext-presentation"
-import { EXTENSION_STATE_COPY, EXTERNAL_IMPORT_COPY, packageCopy } from "./package-copy"
+import { EXTERNAL_IMPORT_COPY, packageCopy } from "./package-copy"
+import { extensionStatusWord, rowToneOf } from "./extension-status-word"
 import { ExternalImportSheet } from "./external-import-sheet"
 import { projectionFor } from "./extension-status-client"
 import { stageNextAction } from "./package-stage"
@@ -470,13 +471,17 @@ export function ExtensionHub(props: {
   const managedPackageId = () => managedTarget()?.packageId ?? null
   const setManagedPackageId = (packageId: string | null) => setManagedTarget(packageId === null ? null : { packageId })
   /** 从一行已装包打开它的管理页:带上这一份的作用域。 */
-  const managePackage = (pack: InstalledPackageV1) => setManagedTarget({ packageId: pack.packageId, scope: packageScopeOf(pack) })
+  const managePackage = (pack: InstalledPackageV1, stage?: "prompt_api_key" | "prompt_oauth") => {
+    setManagedTarget({ packageId: pack.packageId, scope: packageScopeOf(pack) })
+    if (stage) setStagePrompt({ packageId: pack.packageId, action: stage })
+  }
   // 管理页名称下的说明:与列表行同一来源(目录视图 → 目录条目 → 组成类型)。
   const managedDescription = (pack: InstalledPackageV1) => {
     const entry = installableEntries().find((candidate) => candidate.id === pack.packageId)
     return (
       packageCopy(catalog().packages?.find((view) => view.catalogId === pack.packageId)?.presentation)?.description ??
       (entry ? catalogDescription(entry) : undefined) ??
+      pack.description ??
       packageComponentEntries(pack.components).map((component) => typeLabel(component.kind as InstallReceipt["type"])).join(" · ")
     )
   }
@@ -566,7 +571,16 @@ export function ExtensionHub(props: {
       else next.delete(packageId)
       return next
     })
-  const [packErr, setPackErr] = createSignal<Record<string, string>>({})
+  type HeldRowAction = { action: { label: string; kind: "authorize" | "configure" | "reconnect" | "retry" | "view" }; inFlight: boolean }
+  const [heldRowActions, setHeldRowActions] = createSignal<Record<string, HeldRowAction>>({})
+  const [packErr, setPackErrSignal] = createSignal<Record<string, string>>({})
+  // #2000:包操作的失败说一次(提示条),不再钉在卡上;详情页照旧在原处说明。
+  const setPackErr = (next: (current: Record<string, string>) => Record<string, string>) =>
+    setPackErrSignal((current) => {
+      const value = next(current)
+      for (const [id, text] of Object.entries(value)) if (text && current[id] !== text) pushToast({ kind: "error", title: text })
+      return value
+    })
   /** 上一次整包移除**留下了什么、为什么**。
    *
    *  它**不能**挂在包卡里:移除成功之后那张卡当场就没了(包图没了),挂在卡里的解释会跟着
@@ -1735,11 +1749,6 @@ export function ExtensionHub(props: {
     const pack = () => cp.pack
     const presentation = () => installedPackagePresentation(pack())
     const view = () => catalog().packages?.find((entry) => entry.catalogId === pack().packageId)
-    const [authorization, { refetch: refetchAuthorization }] = createResource(
-      () => `${pack().packageId}:${JSON.stringify(ext.store.mcp)}`,
-      () => extIpc.packageAuthorization(pack().packageId),
-    )
-    onCleanup(extIpc.onHubViewChanged(() => { void refetchAuthorization() }))
     const rootHub = () =>
       hubStateView(
         hubRowFor(
@@ -1748,35 +1757,21 @@ export function ExtensionHub(props: {
           "global",
         ),
       )
-    // 冻结稿 `#hub-connectors`:状态是名称旁的一个词(待登录 / 待填令牌 / 已关闭 / 未能启用),说明行只写原因或这个包是干什么的。
+    // 冻结稿 `#hub-connectors`:状态是名称旁的一个词(只读投影),说明行写这个包是干什么的。
     // Design v3.4 R-l: enabled packages also show each language server's latest runtime state on the same line.
     const languageServers = () => pack().desiredState === "enabled" ? presentation().languageServers : []
     const notRunning = () => [
       ...presentation().notRunning.map((item) => `${item.sourceName} · ${t(item.reasonKey)}`),
       ...languageServers().map((item) => `${item.sourceName} · ${t(item.reasonKey, { detail: item.detail })}`),
     ].join("；")
-    const showsFailure = () => status()?.kind === "error" || (status() === undefined && (presentation().notRunning.length > 0 || languageServers().some((item) => item.failed)))
-    // 冻结稿 `#hub-row-menu`:待登录 / 待填令牌时,菜单第一项就是那个动作 —— 登录直接发起,令牌进管理页的填写框。
+    // 冻结稿 `#hub-row-menu`:待授权 / 待配置时,菜单第一项就是那个动作 —— 与名称旁的状态词同一个投影(#2000)。
     const accountItem = (): MoreMenuItem[] => {
-      const auth = authorization()
-      if (!auth?.ok || pack().desiredState !== "enabled") return []
-      const name = packLabel(pack())
-      const login = auth.items.find((item) => item.kind === "mcp-oauth" && !item.authenticated)
-      if (login?.kind === "mcp-oauth")
-        return [
-          {
-            key: "login",
-            label: t("codepuppy.ext.packageLoginTitle", { name }),
-            separatorAfter: true,
-            onSelect: () =>
-              void ext.authenticateMcp(login.serviceName).then((result) => {
-                if (!result.ok)
-                  setPackErr((current) => ({ ...current, [pack().packageId]: extensionError(result.reason, "codepuppy.ext.mcpAuthFailed") }))
-              }),
-          },
-        ]
-      if (auth.items.some((item) => item.kind === "secret" && !item.saved))
-        return [{ key: "token", label: t("codepuppy.ext.packageFillToken"), separatorAfter: true, onSelect: () => managePackage(pack()) }]
+      const item = projection()
+      const problem = item ? extensionStatusWord(item)?.problem : undefined
+      if (problem?.action.kind === "authorize")
+        return [{ key: "login", label: problem.action.label, separatorAfter: true, onSelect: () => managePackage(pack(), "prompt_oauth") }]
+      if (problem?.action.kind === "configure")
+        return [{ key: "token", label: problem.action.label, separatorAfter: true, onSelect: () => managePackage(pack(), "prompt_api_key") }]
       return []
     }
     // 说明行只有一行;非目录来源(本地文件夹、我的插件、市场)把来源接在后面,同名的包才分得清。
@@ -1784,9 +1779,7 @@ export function ExtensionHub(props: {
       pack().source && presentation().sourceKey !== pluginSourceLabelKey("catalog") ? `${text} · ${t(presentation().sourceKey)}` : text
     const description = () => withSource(baseDescription())
     const baseDescription = () => {
-      const current = status()
-      if (current?.kind === "error") return current.reason
-      if (!current && (presentation().notRunning.length > 0 || languageServers().length > 0)) return notRunning()
+      if (presentation().notRunning.length > 0 || languageServers().length > 0) return notRunning()
       const state = rootHub()
       if (pack().components.some((component) => component.kind === "cloud") && state && state.state !== "available")
         return state.reasonKey ? `${t(state.textKey)} · ${t(state.reasonKey)}` : t(state.textKey)
@@ -1794,100 +1787,21 @@ export function ExtensionHub(props: {
       return (
         packageCopy(view()?.presentation)?.description ??
         (entry ? catalogDescription(entry) : undefined) ??
+        // #2000:目录里没有时用包自己写的那句说明。
+        pack().description ??
         pack()
           .components.map((component) => typeLabel(component.kind as InstallReceipt["type"]))
           .join(" · ")
       )
     }
-    // #1994 §2.2-D:行状态只读 main 的唯一投影;只有本包自己的操作在跑才转圈。
-    const projection = () =>
-      // 组件测试宿主可能只给部分 store;没有投影 = 回到既有推导。
-      ext.store.projections?.find((item) => item.packageId === pack().packageId && item.scopeKey === (pack().effect?.projectPathHash ?? ""))
-    const projectedStatus = (item: ExtensionStatusProjectionV1) => {
-      if (item.operation.kind !== "idle")
-        return { kind: "progress" as const, text: item.operation.kind === "installing" ? EXTENSION_STATE_COPY.installing : EXTENSION_STATE_COPY.applying }
-      switch (item.display.state) {
-        case "disabled":
-          return { kind: "off" as const, text: t("codepuppy.ext.packageOff") }
-        case "needs_config":
-          return { kind: "prerequisite" as const, text: EXTENSION_STATE_COPY.needs_config }
-        case "needs_auth":
-          return { kind: "prerequisite" as const, text: EXTENSION_STATE_COPY.needs_auth }
-        case "authorized_disconnected":
-          return { kind: "prerequisite" as const, text: EXTENSION_STATE_COPY.authorized_disconnected }
-        case "connecting":
-          // 静态状态,不转圈(§4.3.1)。
-          return { kind: "off" as const, text: EXTENSION_STATE_COPY.connecting }
-        case "startup_isolated":
-          return { kind: "error" as const, reason: EXTENSION_STATE_COPY.startup_isolated, raw: undefined }
-        case "error": {
-          const failure = item.components.find((component) => component.auth.kind === "client_config_error" || component.loaded === "failed" || component.connection.kind === "disconnected")
-          const raw = failure?.auth.kind === "client_config_error" ? failure.auth.message : failure?.connection.kind === "disconnected" ? failure.connection.error : undefined
-          return { kind: "error" as const, reason: failure?.auth.kind === "client_config_error" ? EXTENSION_STATE_COPY.error : mcpFailureReason(raw ? parseFailureCode(raw)?.code : undefined, raw), raw }
-        }
-        default:
-          return undefined
-      }
-    }
+    // #1994 §2.2-D / #2000:行状态只读 main 的唯一投影,词只取 `extension-status-word.ts` 那一张表;
+    // 只有本包自己的操作在跑才转圈。没有投影 = 不写状态,不按别的来源另推一遍。
+    const projection = () => projectionFor(ext.store.projections, pack().packageId, pack().effect?.projectPathHash ?? "")
     const status = () => {
-      if (packBusy(pack().packageId)) return { kind: "progress" as const, text: t("codepuppy.ext.packageApplying") }
-      const projected = projection()
-      if (projected) return projectedStatus(projected)
-      const failedReload = ext.store.hubRows.find(
-        (row) =>
-          row.scope === "global" &&
-          pack().components.some((component) => component.componentId === row.id) &&
-          row.stateReason?.code === "reload-failed",
-      )
-      // `#1724`:main 的重载失败原因是内部文本(可能带引擎登记码);行上只说本地化的短原因,原文进开发者详情。
-      if (failedReload) {
-        const raw = failedReload.stateReason?.detail
-        return {
-          kind: "error" as const,
-          reason: mcpFailureReason(raw ? parseFailureCode(raw)?.code : undefined, raw),
-          raw,
-        }
-      }
-      // `#1724`:开启时缺令牌 / 缺登录的连接器在引擎里本来就连不上,hub-view 会一直给 reload-pending ——
-      // 缺的前置项必须先说,不然行永远停在「正在生效」。
-      const auth = pack().desiredState === "enabled" ? authorization() : undefined
-      const missingSecret = auth?.ok ? auth.items.find((item) => item.kind === "secret" && !item.saved) : undefined
-      if (missingSecret)
-        return { kind: "prerequisite" as const, text: t(missingSecret.prerequisiteId === "mcp:dbhub-readonly#DSN" ? "codepuppy.ext.packagePendingSqliteAddress" : "codepuppy.ext.packagePendingToken") }
-      if (auth?.ok && auth.items.some((item) => item.kind === "mcp-oauth" && !item.authenticated))
-        return { kind: "prerequisite" as const, text: t("codepuppy.ext.packagePendingLogin") }
-      // `#1724`(BR-04):连接器在引擎里已经启动失败、又没有在途重载 ⇒ hub-view 的核验永远不过,「正在生效」不会收拢;
-      // 说出失败与本地化的短原因,引擎原文进开发者详情。
-      const live = pack().components.flatMap((component) =>
-        component.kind === "mcp" && ext.store.mcp[component.name] ? [ext.store.mcp[component.name]!] : [],
-      )
-      const failed = pack().desiredState === "enabled" ? live.find((item) => item.error && !item.needsAuth && !item.pending) : undefined
-      const reloading = ext.store.hubRows.some(
-        (row) =>
-          row.scope === "global" &&
-          pack().components.some((component) => component.componentId === row.id) &&
-          row.stateReason?.code === "reload-waiting",
-      )
-      if (failed && !reloading)
-        return { kind: "error" as const, reason: mcpFailureReason(failed.code, failed.error), raw: failed.error }
-      if (
-        ext.store.hubRows.some(
-          (row) =>
-            row.scope === "global" &&
-            pack().components.some((component) => component.componentId === row.id) &&
-            row.state === "reload-pending",
-        )
-      )
-        return { kind: "progress" as const, text: t("codepuppy.ext.packageApplying") }
-      if (pack().desiredState === "disabled") return { kind: "off" as const, text: t("codepuppy.ext.packageOff") }
-      if (live.some((item) => item.needsAuth))
-        return { kind: "prerequisite" as const, text: t("codepuppy.ext.packagePendingLogin") }
-      // #1994 §2.2-D:连接器自己在连(引擎级 pending)不是这个包的操作,不转圈。
-      return undefined
-    }
-    const failureDetail = () => {
-      const current = status()
-      return current && "raw" in current ? current.raw : undefined
+      if (packBusy(pack().packageId)) return { tone: "progress" as const, text: t("codepuppy.ext.packageApplying"), state: "applying" }
+      const item = projection()
+      const word = item ? extensionStatusWord(item) : undefined
+      return word && !word.quiet ? { tone: rowToneOf(word), text: word.text, state: word.state } : undefined
     }
     const ic = () => iconForRow(undefined, "bundle", packLabel(pack()))
     const availableUpdate = () => {
@@ -1924,37 +1838,16 @@ export function ExtensionHub(props: {
             </Show>
             <Show when={status()}>
               {(current) => (
-                <Show when={current().kind !== "error"} fallback={<RowStatus tone="err" text={t("codepuppy.ext.statusFailed")} />}>
-                  <RowStatus
-                    tone={current().kind === "off" ? "off" : current().kind === "progress" ? "progress" : "warn"}
-                    text={(current() as { text: string }).text}
-                    attrs={{ "data-prerequisite": current().kind === "prerequisite" ? "required-action" : undefined }}
-                  />
-                </Show>
+                <RowStatus
+                  tone={current().tone}
+                  text={current().text}
+                  attrs={{ "data-status-word": current().state, "data-prerequisite": current().tone === "warn" ? "required-action" : undefined }}
+                />
               )}
             </Show>
-            <Show when={!status() && (presentation().notRunning.length > 0 || languageServers().some((item) => item.failed))}>
-              <RowStatus tone="err" text={t("codepuppy.ext.statusFailed")} />
-            </Show>
           </div>
-          <div class="codepuppy-ext-kit-desc" data-err={showsFailure() ? "" : undefined}>
-            {description()}
-          </div>
-          <Show when={failureDetail() ?? rootHub()?.detail}>
-            {(detail) => (
-              <details onClick={(event) => event.stopPropagation()}>
-                <summary>{t("codepuppy.settings.toolsDevDetails")}</summary>
-                {detail()}
-              </details>
-            )}
-          </Show>
-          <Show when={packErr()[pack().packageId]}>
-            {(error) => (
-              <p class="codepuppy-ext-card-err" data-package-error={pack().packageId} role="alert">
-                {error()}
-              </p>
-            )}
-          </Show>
+          {/* #2000(样张 #hub-stage-install):已安装卡只有名称、状态词与一行说明;原因与原文在详情页与问题入口里。 */}
+          <div class="codepuppy-ext-kit-desc">{description()}</div>
         </div>
         <Show when={availableUpdate()}>
           {(update) => (
@@ -2195,8 +2088,55 @@ export function ExtensionHub(props: {
       try { await runConnectorLaunchAction(snapshot, action.kind, (name) => ext.authenticateMcp(name)) }
       catch (error) { flash(error instanceof Error ? error.message : String(error), "error") }
     }
+    // #2000:归某个已装包(含原生单条连接器,如 Git)的连接器 —— 状态只读 main 的投影、词只取那一张表;
+    // 启动快照、引擎原文与三档状态都不再在行上另推一遍。
+    const managed = createMemo(() =>
+      row.type === "mcp"
+        ? ext.store.projections?.find(
+            (item) =>
+              (row.receipt.scope === "project" ? item.scopeKey !== "" : item.scopeKey === "") &&
+              item.components.some((component) => component.kind === "mcp" && component.name === row.name),
+          )
+        : undefined,
+    )
+    const managedWord = () => { const item = managed(); return item ? extensionStatusWord(item) : undefined }
+    // 点过的动作:请求在途或投影还在连接时一直留在原处转圈;两者都落定后才放下。记在定制中心这一层 ——
+    // 列表重读会重建这一行,点过的动作不能跟着丢。
+    const inFlight = () => heldRowActions()[rowKey]?.inFlight ?? false
+    const setInFlight = (value: boolean) => setHeldRowActions((current) => (current[rowKey] ? { ...current, [rowKey]: { ...current[rowKey]!, inFlight: value } } : current))
+    const heldAction = () => heldRowActions()[rowKey]?.action
+    const setHeldAction = (action: HeldRowAction["action"] | undefined) =>
+      setHeldRowActions((current) => {
+        const next = { ...current }
+        if (action) next[rowKey] = { action, inFlight: current[rowKey]?.inFlight ?? true }
+        else delete next[rowKey]
+        return next
+      })
+    const actionBusy = () => heldAction() !== undefined
+    const shownAction = () => heldAction() ?? managedWord()?.problem?.action
+    const managedSettling = () => { const item = managed(); return !!item && (item.operation.kind !== "idle" || item.display.state === "connecting") }
+    createEffect(() => { if (heldAction() && !inFlight() && !managedSettling()) setHeldAction(undefined) })
+    const runManagedAction = async (kind: "authorize" | "configure" | "reconnect" | "retry" | "view") => {
+      const item = managed()
+      if (!item || actionBusy()) return
+      if (kind === "view" || kind === "configure") return openRow()
+      setHeldAction(shownAction())
+      try {
+        if (kind === "authorize") {
+          const result = await ext.authenticateMcp(row.name)
+          if (!result.ok) flash(t("codepuppy.ext.mcpAuthFailed"), "error")
+        } else {
+          const result = await extensionsIpc()?.reconnect({ packageId: item.packageId, scopeKey: item.scopeKey }).catch(() => undefined)
+          if (!result?.ok) flash(t("codepuppy.ext.mcpAuthFailed"), "error")
+        }
+      } finally {
+        // 连接还在进行时按钮留在原处转圈,投影落定后才放下(见上面的 effect)。
+        setInFlight(false)
+      }
+    }
     // 一行状态:取最要紧的那一件。
     const line = (): { text: string; err?: boolean; hub?: string; detail?: string } => {
+      if (managed()) return { text: row.entry ? catalogDescription(row.entry) : activationText() }
       const presentation = launchPresentation()
       if (presentation) return { text: launch()?.state.phase === "preparing" && presentation.detail ? `${presentation.reason} · ${presentation.detail}` : presentation.reason, err: presentation.problem, detail: presentation.detail }
       if (row.type === "mcp" && row.mcp?.error && !row.mcp.pending)
@@ -2223,6 +2163,7 @@ export function ExtensionHub(props: {
       return { text: hs ? t(hs.textKey) : activationText(), hub: hs?.state }
     }
     const attention = (): "auth" | "session" | "enable" | "reload" | "update" | undefined => {
+      if (managed()) return isUpdatable() ? "update" : undefined
       if (!launch() && row.type === "mcp" && row.mcp?.needsAuth) return "auth"
       if (row.type === "mcp" && row.receipt.scope !== "project" && rowSessionGrant()) return "session"
       if (hubState()?.reloadNow) return "reload"
@@ -2250,14 +2191,22 @@ export function ExtensionHub(props: {
         <span class="codepuppy-ext-kit-ic"><KitIc id={row.receipt.id} glyph={ic.glyph} /></span>
         <div class="codepuppy-ext-kit-body">
           <div class="codepuppy-ext-kit-ttl">
-            <b title={row.name}>{row.displayName}</b>
-            <Show when={!projectMcpView() && !launchPresentation() && line().err}>
-              <RowStatus tone="err" text={t("codepuppy.ext.statusFailed")} />
+            <b title={managed() ? undefined : row.name}>{managed()?.displayName ?? row.displayName}</b>
+            <Show when={managedWord()} fallback={
+              <Show when={!projectMcpView() && !launchPresentation() && line().err}>
+                <RowStatus tone="err" text={t("codepuppy.ext.statusFailed")} />
+              </Show>
+            }>
+              {(word) => (
+                <Show when={!word().quiet}>
+                  <RowStatus tone={actionBusy() ? "progress" : rowToneOf(word())} text={word().text} attrs={{ "data-status-word": word().state }} />
+                </Show>
+              )}
             </Show>
           </div>
           {/* REQ-136:项目行的状态只消费 main 给的项目范围判定(name-only 的全局实时状态不许串进来)。 */}
           <Show
-            when={!launchPresentation() && projectMcpView()}
+            when={!managed() && !launchPresentation() && projectMcpView()}
             fallback={
               <div class="codepuppy-ext-kit-desc" data-err={line().err ? "" : undefined} data-hub-state={line().hub} title={row.type === "cloud" ? undefined : line().detail}>
                 {line().text}
@@ -2270,7 +2219,7 @@ export function ExtensionHub(props: {
               </div>
             )}
           </Show>
-          <Show when={launch()?.state.phase === "failed"}>
+          <Show when={!managed() && launch()?.state.phase === "failed"}>
             <details class="codepuppy-ext-dprompt" onClick={(event) => event.stopPropagation()} onToggle={(event) => { if (event.currentTarget.open) void readLaunchDetails().catch(() => setLaunchDetails(t("codepuppy.connectorLaunch.detailsUnavailable"))) }}>
               <summary>{t("codepuppy.timeline.devDetails")}</summary>
               <pre>{launchDetails() ?? launchPresentation()?.detail}</pre>
@@ -2316,10 +2265,24 @@ export function ExtensionHub(props: {
             </div>
           </Show>
         </div>
-        <Show when={launchPresentation()?.action}>
+        {/* #2000:投影给出的那一个动作;点过之后在连接进行中留在原处转圈,落定后换成结果。 */}
+        <Show when={shownAction()}>
+          {(action) => (
+            <Button
+              size="sm"
+              variant="secondary"
+              loading={actionBusy()}
+              data-managed-action={action().kind}
+              onClick={(event: MouseEvent) => { event.stopPropagation(); void runManagedAction(action().kind) }}
+            >
+              {action().label}
+            </Button>
+          )}
+        </Show>
+        <Show when={!managed() && launchPresentation()?.action}>
           {(action) => <button class="codepuppy-ext-updbtn" onClick={(event) => { event.stopPropagation(); void launchAction() }}>{action().label}</button>}
         </Show>
-        <Show when={!launchPresentation()?.action && attention()}>
+        <Show when={(managed() || !launchPresentation()?.action) && attention()}>
           {(kind) => (
             <>
               {/* `#733`:MCP 走 OAuth 且当前没令牌 ⇒ 一颗能点的「去授权」,与状态「需要重新登录」是同一个事实的两半。 */}

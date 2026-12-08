@@ -82,6 +82,8 @@ let secretFailure: string | undefined
 let stateFailure: string | undefined
 let leaveApplying = false
 let remoteCatalog: unknown = { source: "none" }
+const reconnects: unknown[] = []
+let reconnectPending: Promise<void> | undefined
 // D6 片 6b:本机文件条目走 main 的真实实现(createNativeSources + 临时账本),只替换引擎列表、项目同意与重载出口。
 type NativeMain = ReturnType<(typeof import("../src/main/native-sources"))["createNativeSources"]>
 let nativeMain: NativeMain | undefined
@@ -152,6 +154,12 @@ Object.defineProperty(window, "api", {
           return { ok: true as const, status }
         },
         cancelPrerequisite: async () => ({ ok: false as const, code: "not_found" as const }),
+        // #2000:重连 —— 用例自己决定什么时候落定(reconnectPending)。
+        reconnect: async (input: unknown) => {
+          reconnects.push(input)
+          await reconnectPending
+          return { ok: true as const }
+        },
         discoverExternalCandidates: async (input: { source: "claude" | "codex" }) => {
           externalDiscovers.push(input)
           return (externalCandidates ?? []).filter((item) => item.source === input.source)
@@ -381,6 +389,16 @@ function mount(section: "connectors" | "skills" | "agents" = "connectors") {
     ),
   )
 }
+/** #2000:main 的唯一投影(形状 = `ExtensionStatusProjectionV1`);行、左栏、详情只读它。 */
+function statusOf(packageId: string, state: string, options: { operation?: string; components?: unknown[]; actions?: string[] } = {}) {
+  return {
+    v: 1, packageId, scopeKey: "", installed: true, enabled: state !== "disabled", revision: 1, observedAt: 0,
+    operation: options.operation ? { kind: options.operation, operationId: "op_1", startedAt: 0 } : { kind: "idle" },
+    readiness: { auth: { kind: "not_required" }, connection: { kind: "not_applicable" }, loaded: "loaded" },
+    components: options.components ?? [], observation: "current", display: { state, actions: options.actions ?? [] },
+  }
+}
+const refreshHub = () => { for (const listener of hubListeners) listener() }
 function reset() {
   projections = undefined
   externalCandidates = undefined
@@ -408,6 +426,8 @@ function reset() {
   authOutcome = "connected"
   authPending = undefined
   stateFailure = undefined
+  reconnects.splice(0)
+  reconnectPending = undefined
   leaveApplying = false
   calls.importSkillFolder = 0
   nativeMain = undefined
@@ -841,14 +861,9 @@ test("#1658 AC3 cloud verification identifies connection, tools or policy; raw d
     mount()
     await waitFor(() => expect(q("[data-installed-package='package:cloud-image'] .codepuppy-ext-kit-desc")?.textContent).toBe(`已安装 · ${text}`))
     const row = q("[data-installed-package='package:cloud-image']")!
-    const details = q<HTMLDetailsElement>("details", row)!
-    expect(details.open).toBe(false)
-    expect(details.textContent).toContain(detail)
-    expect(q("summary", details)?.textContent).toBe("开发者详情")
-    const visible = document.createElement("div")
-    visible.append(row.cloneNode(true))
-    visible.querySelectorAll("details").forEach((node) => node.remove())
-    expect(visible.textContent).not.toContain(detail)
+    // #2000(样张 #hub-stage-install):已安装卡不带开发者详情,原文不在卡上。
+    expect(q("details", row)).toBeNull()
+    expect(row.textContent).not.toContain(detail)
     expect(q(".codepuppy-ext-kit-desc", row)?.getAttribute("title")).toBeNull()
   }
 })
@@ -949,8 +964,9 @@ test("package idle switch converges from applying to off on the existing event a
   const entry = await realInstalledPackage(0)
   packageAuthorizationItems = [{ kind: "secret", componentId: entry.entries[0]!.id, prerequisiteId: "GITHUB_PERSONAL_ACCESS_TOKEN", serviceName: "github", label: "GITHUB_PERSONAL_ACCESS_TOKEN", saved: false }]
   mcpStates.github = { status: "connected" }
+  projections = [statusOf(entry.id, "needs_config")]
   mount()
-  await waitFor(() => expect(q('[data-installed-package]')?.textContent).toContain("待填令牌"))
+  await waitFor(() => expect(q('[data-installed-package]')?.textContent).toContain("待配置"))
   leaveApplying = true
   click(q('[data-installed-package] [data-more]'))
   click(q('[role="switch"]'))
@@ -960,13 +976,15 @@ test("package idle switch converges from applying to off on the existing event a
   expect(q('[data-hub-reload-now]')).toBeNull()
   mcpStates.github = { status: "disabled" }
   hubRows = [hubRow(entry.entries[0]!.id, "github", "mcp", "installed")]
-  for (const listener of hubListeners) listener()
+  projections = [statusOf(entry.id, "disabled")]
+  refreshHub()
   await waitFor(() => expect(q('[data-installed-package]')?.textContent).toContain("已关闭"))
   leaveApplying = false
+  projections = [statusOf(entry.id, "needs_config")]
   click(q('[data-installed-package] [data-more]'))
   click(q('[role="switch"]'))
   await waitFor(() => expect(calls.packageState).toHaveLength(2))
-  await waitFor(() => expect(q('[data-installed-package]')?.textContent).toContain("待填令牌"))
+  await waitFor(() => expect(q('[data-installed-package]')?.textContent).toContain("待配置"))
   expect(q('[data-installed-row="mcp:github"]')).toBeNull()
 })
 
@@ -978,8 +996,10 @@ test("enabled package missing its token shows the prerequisite even while its co
   packageAuthorizationItems = [{ kind: "secret", componentId: entry.entries[0]!.id, prerequisiteId: "GITHUB_PERSONAL_ACCESS_TOKEN", serviceName: "github", label: "GITHUB_PERSONAL_ACCESS_TOKEN", saved: false }]
   mcpStates.github = { status: "failed", error: "MCP failed" }
   hubRows = [hubRow(entry.entries[0]!.id, "github", "mcp", "reload-pending", "not-loaded"), hubRow(entry.id, "github", "package", "reload-pending", "not-loaded")]
+  // #2000:缺什么由 main 的投影说(needs_config ⇒「待配置」),行不再按授权清单 / 三档状态另推。
+  projections = [statusOf(entry.id, "needs_config")]
   mount()
-  await waitFor(() => expect(q('[data-installed-package] [data-prerequisite]')?.textContent).toBe("待填令牌"))
+  await waitFor(() => expect(q('[data-installed-package] [data-prerequisite]')?.textContent).toBe("待配置"))
   expect(q('[data-installed-package]')?.textContent).not.toContain("正在生效")
 })
 
@@ -992,11 +1012,13 @@ test("enabled package whose local connector failed to start shows a localized fa
   packageAuthorizationItems = [{ kind: "secret", componentId: entry.entries[0]!.id, prerequisiteId: "GITHUB_PERSONAL_ACCESS_TOKEN", serviceName: "github", label: "GITHUB_PERSONAL_ACCESS_TOKEN", saved: true }]
   mcpStates.github = { status: "failed", error: "[codepuppy:handshake_timeout] Request timed out (handshake_timeout)" }
   hubRows = [hubRow(entry.entries[0]!.id, "github", "mcp", "reload-pending", "not-loaded"), hubRow(entry.id, "github", "package", "reload-pending", "not-loaded")]
+  // #2000:状态词只读投影;卡上只有名称、状态词与一行说明 —— 原因在详情页与问题入口。
+  projections = [statusOf(entry.id, "error", { components: [{ componentId: entry.entries[0]!.id, kind: "mcp", name: "github", auth: { kind: "not_required" }, connection: { kind: "disconnected", error: mcpStates.github.error, canReconnect: true }, loaded: "loaded" }] })]
   mount()
-  await waitFor(() => expect(q('[data-installed-package] .codepuppy-ext-kit-desc[data-err]')?.textContent).toBe("启动超时"))
-  expect(q('[data-installed-package] [data-row-status]')?.textContent).toBe("未能启用")
+  await waitFor(() => expect(q('[data-installed-package] [data-row-status]')?.textContent).toBe("未能启用"))
   expect(q('[data-installed-package]')?.textContent).not.toContain("正在生效")
-  expect(q('[data-installed-package] .codepuppy-ext-kit-desc')?.textContent).not.toContain("Request timed out")
+  expect(q('[data-installed-package]')?.textContent).not.toContain("Request timed out")
+  expect(q('[data-installed-package] details')).toBeNull()
 })
 
 test("catalog connector row with a start failure shows the localized short reason, never the engine's English text", async () => {
@@ -1017,21 +1039,29 @@ test("package whose last reload failed shows a localized short reason and keeps 
   packageAuthorizationItems = [{ kind: "secret", componentId: entry.entries[0]!.id, prerequisiteId: "GITHUB_PERSONAL_ACCESS_TOKEN", serviceName: "github", label: "GITHUB_PERSONAL_ACCESS_TOKEN", saved: true }]
   const raw = "official-connector-needs-reentry: runtime refresh failed"
   hubRows = [{ ...hubRow(entry.entries[0]!.id, "github", "mcp", "reload-pending"), stateReason: { code: "reload-failed", detail: raw } }]
+  projections = [statusOf(entry.id, "error")]
   mount()
-  await waitFor(() => expect(q('[data-installed-package] .codepuppy-ext-kit-desc[data-err]')?.textContent).toBe("上次未能生效"))
-  expect(q('[data-installed-package] [data-row-status]')?.textContent).toBe("未能启用")
-  expect(q('[data-installed-package] details')?.textContent).toContain(raw)
+  await waitFor(() => expect(q('[data-installed-package] [data-row-status]')?.textContent).toBe("未能启用"))
+  // #2000:main 的原文不上卡(没有开发者详情),三档状态的「上次未能生效」也不再是第二个说法。
+  expect(q('[data-installed-package]')?.textContent).not.toContain(raw)
+  expect(q('[data-installed-package]')?.textContent).not.toContain("上次未能生效")
+  expect(q('[data-installed-package] details')).toBeNull()
 })
 
 test("package switch reflects failed and completed main results without a second apply action", async () => {
   reset()
-  await realInstalledPackage(0, "disabled")
+  const entry = await realInstalledPackage(0, "disabled")
   stateFailure = "fixture: package write failed"
+  projections = [statusOf(entry.id, "disabled")]
+  mountToasts()
   mount()
   await waitFor(() => expect(q('[data-installed-package]')?.textContent).toContain("已关闭"))
+  expect(q('.a-toast[data-kind="error"]')).toBeNull()
   click(q('[data-installed-package] [data-more]'))
   click(q('[role="switch"]'))
-  await waitFor(() => expect(q('[data-package-error]')).toBeInstanceOf(HTMLElement))
+  // #2000:操作失败说一次(提示条),不钉在卡上。
+  await waitFor(() => expect(q('.a-toast[data-kind="error"]')).toBeInstanceOf(HTMLElement))
+  expect(q('[data-package-error]')).toBeNull()
   click(q('[data-installed-package] [data-more]'))
   expect(q('[role="switch"]')?.getAttribute("aria-checked")).toBe("false")
   stateFailure = undefined
@@ -1163,7 +1193,8 @@ test("graph marketplace source and notRunning facts reach the installed row and 
     mount()
     const source = ecosystem === "claude" ? "Claude 插件市场" : "Codex 插件市场"
     await waitFor(() => expect(q('[data-installed-package]')?.textContent).toContain(source))
-    expect(q('[data-installed-package] [data-row-status]')?.textContent).toBe("未能启用")
+    // #2000:状态词只读投影(这里没有投影 ⇒ 不写状态);没在运行的部分照旧是说明行的事实。
+    expect(q('[data-installed-package] [data-row-status]')).toBeNull()
     expect(q('[data-installed-package]')?.textContent).toContain("Code Puppy 不在引擎里运行第三方插件代码")
     await managePackage(entry.id)
     expect(q('[data-package-detail]')?.textContent).toContain(source)
@@ -1187,7 +1218,9 @@ test("language server runtime states reach the enabled installed row on its reas
     Object.assign(installedPackages[0]!, { desiredState: "enabled", languageServers: [{ sourceName: "pyright", state, ...(detail ? { detail } : {}) }] })
     mount()
     await waitFor(() => expect(q('[data-installed-package]')?.textContent).toContain(text))
-    expect(q('[data-installed-package] [data-row-status]')?.textContent === "未能启用").toBe(failed)
+    // #2000:说明行写语言服务的状态;名称旁的状态词只读投影,不按说明行另推「未能启用」。
+    expect(q('[data-installed-package] [data-row-status]')).toBeNull()
+    void failed
   }
   reset()
   await realInstalledPackage(0)
@@ -2025,8 +2058,107 @@ test("#1994 a bystander package never spins; connecting is static and authorized
   expect(q(`[data-installed-package="${entry.id}"] [data-tone="progress"]`)).toBeNull()
   projections = [projection("authorized_disconnected")]
   for (const listener of hubListeners) listener()
-  await waitFor(() => expect(q(`[data-installed-package="${entry.id}"]`)?.textContent).toContain("已授权 · 工具未连接"))
+  await waitFor(() => expect(q(`[data-installed-package="${entry.id}"]`)?.textContent).toContain("工具未连接"))
   projections = [projection("enabled", "installing")]
   for (const listener of hubListeners) listener()
   await waitFor(() => expect(q(`[data-installed-package="${entry.id}"]`)?.textContent).toContain("正在安装"))
+})
+
+
+// ── #2000:一个包在一个文件夹里只有一个状态 —— 原生单条连接器(如 Git)的行也只读投影 ─────────────────────────────
+const mcpComponent = (name: string, readiness: Record<string, unknown>) => ({ componentId: `mcp:${name}`, kind: "mcp", name, ...readiness })
+
+test("#2000 Git connector in a folder that is not a Git repository: the row says so, no red 未能启用 and no 重连", async () => {
+  reset()
+  receipts = [receipt("mcp:git", "git", "mcp")]
+  // 引擎真实形状:带登记码的失败原文(`[codepuppy:workspace_not_git]`)。
+  mcpStates.git = { status: "failed", error: "[codepuppy:workspace_not_git] workspace is not a git repository" }
+  const readiness = { auth: { kind: "not_required" }, connection: { kind: "inapplicable", reason: "not_git_repo" }, loaded: "loaded" }
+  projections = [{ ...statusOf("mcp:git", "inapplicable", { actions: ["details"], components: [mcpComponent("git", readiness)] }), readiness, displayName: "Git", surface: "native" }]
+  mount()
+  const row = () => q("[data-installed-row='mcp:git']")
+  await waitFor(() => expect(q("[data-status-word]", row()!)?.textContent).toBe("这个文件夹不是 Git 仓库"))
+  expect(row()?.textContent).not.toContain("未能启用")
+  expect(q("[data-tone='err']", row()!)).toBeNull()
+  expect(q("[data-managed-action]", row()!)).toBeNull()
+  expect(row()?.textContent).not.toContain("重连")
+})
+
+test("#2000 a connector that needs sign-in shows its display name, one 待授权 word and one 去授权 action", async () => {
+  reset()
+  receipts = [receipt("mcp:blender-bridg-a91fcb0990", "blender-bridg-a91fcb0990", "mcp")]
+  mcpStates["blender-bridg-a91fcb0990"] = { status: "needs_auth" }
+  const readiness = { auth: { kind: "needs_auth" }, connection: { kind: "not_applicable" }, loaded: "loaded" }
+  projections = [{ ...statusOf("mcp:blender-bridg-a91fcb0990", "needs_auth", { actions: ["authorize"], components: [mcpComponent("blender-bridg-a91fcb0990", readiness)] }), readiness, displayName: "Blender Bridge", surface: "native" }]
+  mount()
+  const row = () => q("[data-installed-row='mcp:blender-bridg-a91fcb0990']")
+  await waitFor(() => expect(q("[data-status-word]", row()!)?.textContent).toBe("待授权"))
+  expect(q("b", row()!)?.textContent).toBe("Blender Bridge")
+  expect(row()?.textContent).not.toContain("blender-bridg-a91fcb0990")
+  expect(qa("[data-managed-action]", row()!).map((node) => node.textContent)).toEqual(["去授权"])
+  expect(q("[data-mcp-authorize]", row()!)).toBeNull()
+  click(q("[data-managed-action='authorize']", row()!))
+  await waitFor(() => expect(calls.auth).toEqual(["blender-bridg-a91fcb0990"]))
+})
+
+test("#2000 a clicked 重连 stays in place, busy, while the tools connect; then the row shows the result", async () => {
+  reset()
+  receipts = [receipt("mcp:files", "files", "mcp")]
+  mcpStates.files = { status: "failed", error: "[codepuppy:transport_closed] closed" }
+  const disconnected = { auth: { kind: "authenticated" }, connection: { kind: "disconnected", canReconnect: true }, loaded: "loaded" }
+  const native = (state: string, readiness: Record<string, unknown>, operation?: string) => ({ ...statusOf("mcp:files", state, { operation, actions: state === "authorized_disconnected" ? ["reconnect", "reauthorize"] : ["details"], components: [mcpComponent("files", readiness)] }), readiness, displayName: "Files", surface: "native" })
+  projections = [native("authorized_disconnected", disconnected)]
+  let settle!: () => void
+  reconnectPending = new Promise((resolve) => (settle = resolve))
+  mount()
+  const row = () => q("[data-installed-row='mcp:files']")!
+  const button = () => q<HTMLButtonElement>("[data-managed-action]", row())
+  await waitFor(() => expect(button()?.textContent).toBe("重连"))
+  click(button())
+  await waitFor(() => expect(reconnects).toHaveLength(1))
+  // main 把它投影成「正在连接」:投影里已没有「重连」,被点的按钮仍在原处转圈。
+  projections = [native("connecting", { ...disconnected, connection: { kind: "connecting" } }, "reconnecting")]
+  refreshHub()
+  await waitFor(() => expect(q("[data-status-word]", row())?.textContent).toBe("正在连接工具"))
+  expect(button()?.textContent).toBe("重连")
+  expect(button()?.getAttribute("aria-busy")).toBe("true")
+  settle()
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  expect(button()?.getAttribute("aria-busy")).toBe("true")
+  // 落定:已启用 ⇒ 只剩名称与说明,按钮放下。
+  projections = [native("enabled", { ...disconnected, connection: { kind: "connected", toolCount: 3 } })]
+  refreshHub()
+  await waitFor(() => expect(button()).toBeNull())
+  expect(q("[data-status-word]", row())).toBeNull()
+})
+
+test("#2000 the detail's 重连 stays in its row, busy, while the tools connect, then the row shows the result", async () => {
+  reset()
+  const entry = await realInstalledPackage(0)
+  const componentId = entry.entries[0]!.id
+  const at = (state: string, connection: Record<string, unknown>, operation?: string) => {
+    const readiness = { auth: { kind: "authenticated" }, connection, loaded: "loaded" }
+    return { ...statusOf(entry.id, state, { operation, actions: state === "authorized_disconnected" ? ["reconnect", "reauthorize"] : state === "enabled" ? ["reconnect", "reauthorize", "details"] : ["details"], components: [mcpComponent("github", readiness)] }), readiness, displayName: "GitHub" }
+  }
+  void componentId
+  projections = [at("authorized_disconnected", { kind: "disconnected", canReconnect: true })]
+  let settle!: () => void
+  reconnectPending = new Promise((resolve) => (settle = resolve))
+  mount()
+  await managePackage(entry.id)
+  const reconnect = () => q<HTMLButtonElement>('[data-stage-row="tools"] [data-stage-action="reconnect"]')
+  await waitFor(() => expect(reconnect()?.textContent).toBe("重连"))
+  click(reconnect())
+  await waitFor(() => expect(reconnects).toHaveLength(1))
+  projections = [at("connecting", { kind: "connecting" }, "reconnecting")]
+  refreshHub()
+  await waitFor(() => expect(q('[data-stage-row="tools"]')?.textContent).toContain("正在连接"))
+  expect(reconnect()?.getAttribute("aria-busy")).toBe("true")
+  settle()
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  expect(reconnect()?.getAttribute("aria-busy")).toBe("true")
+  projections = [at("enabled", { kind: "connected", toolCount: 4 })]
+  refreshHub()
+  await waitFor(() => expect(q('[data-stage-row="tools"]')?.textContent).toContain("4 个工具可用"))
+  expect(q('[data-stage-action][aria-busy="true"]')).toBeNull()
 })

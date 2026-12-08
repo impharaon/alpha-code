@@ -32,6 +32,8 @@ import type { CatalogPackageViewV1 } from "../../shared/catalog-package-view"
 import { installedPackagePresentation, packagePresentation, packageRetainedReasonKey } from "./ext-package-presentation"
 import { PackageAccountDialog, PackageApiKeyDialog, PackageOAuthDialog, packageKeyUrl } from "./package-account-dialog"
 import { extIpc, extensionsIpc } from "./ext-ipc"
+import { extensionStatusWord } from "./extension-status-word"
+import { StatusIndicator } from "../design-system"
 import { PackageStageStatus, stageStatusRows, type StageAction, type StageCredential } from "./package-stage"
 import { projectionFor } from "./extension-status-client"
 import { recoverHostCode } from "./runtime-plugins"
@@ -264,7 +266,10 @@ export function InstalledPackageDetail(props: {
   const openOAuthDialog = (options: { failure?: ConnectorAuthFailure; chain?: boolean } = {}) => {
     const oauth = items().filter((item) => item.kind === "mcp-oauth")
     const target = oauth.find((item) => item.kind === "mcp-oauth" && !item.authenticated) ?? oauth[0]
-    if (target) setStageDialog({ kind: "oauth", componentId: target.componentId, serviceName: target.serviceName, ...options })
+    if (target) return void setStageDialog({ kind: "oauth", componentId: target.componentId, serviceName: target.serviceName, ...options })
+    // #2000:没在包里声明账户、连上时服务方才要求登录的远程连接器(如 blender-bridge):按投影里要授权的那个连接器走同一个对话框。
+    const live = stageStatus()?.components.find((component) => component.kind === "mcp" && component.name && (component.auth.kind === "needs_auth" || component.auth.kind === "auth_expired" || component.auth.kind === "client_config_error"))
+    if (live?.name) setStageDialog({ kind: "oauth", componentId: live.componentId, serviceName: live.name, ...options })
   }
   // R1 #12:这一串里已经处理过的组件(同一组件不在一串里问两遍,哪怕投影还没跟上)。
   const chainDone = new Set<string>()
@@ -279,6 +284,7 @@ export function InstalledPackageDetail(props: {
     const oauth = status.components.find((component) => (component.auth.kind === "needs_auth" || component.auth.kind === "auth_expired") && !chainDone.has(`oauth:${component.componentId}`))
     const item = oauth ? items().find((entry) => entry.kind === "mcp-oauth" && entry.componentId === oauth.componentId) : undefined
     if (item?.kind === "mcp-oauth") setStageDialog({ kind: "oauth", componentId: item.componentId, serviceName: item.serviceName, chain: true })
+    else if (oauth?.kind === "mcp" && oauth.name) setStageDialog({ kind: "oauth", componentId: oauth.componentId, serviceName: oauth.name, chain: true })
   }
   const clientFailure = (): ConnectorAuthFailure | undefined => {
     const failed = stageStatus()?.components.find((component) => component.auth.kind === "client_config_error")
@@ -325,14 +331,7 @@ export function InstalledPackageDetail(props: {
   )
   // 有了两行状态,账户段里授权与「未填」的密钥交给它;已填的密钥、设置与版本仍在账户段里改。
   const accountItems = () => (stageShown() ? items().filter((item) => item.kind !== "mcp-oauth" && !(item.kind === "secret" && !item.saved)) : items())
-  // 名称旁的一个词:取第一件没做完的账户事。
-  const pending = () => {
-    const item = items().find((entry) => (entry.kind === "option" ? entry.required && !entry.configured : entry.kind === "secret" ? !entry.saved : entry.kind === "mcp-oauth" ? !entry.authenticated : false))
-    if (!item) return undefined
-    return item.kind === "option" ? t("codepuppy.ext.packagePendingConfig") : item.kind === "secret"
-      ? t(packageSecretKind(props.pack.packageId, item.prerequisiteId) === "sqlite" ? "codepuppy.ext.packagePendingSqliteAddress" : "codepuppy.ext.packagePendingToken")
-      : t("codepuppy.ext.packagePendingLogin")
-  }
+  const headerWord = () => { const status = stageStatus(); return status ? extensionStatusWord(status) : undefined }
   return (
     <div class="codepuppy-ext-detail" data-package-detail={props.pack.packageId}>
       <nav class="codepuppy-ext-crumbs">
@@ -352,8 +351,13 @@ export function InstalledPackageDetail(props: {
           </div>
           <p class="codepuppy-ext-dabout">{props.description ?? packageCopy(view()?.presentation ?? undefined)?.description}</p>
         </div>
-        <Show when={pending()} fallback={<Show when={props.pack.desiredState === "disabled"}><RowStatus tone="off" text={t("codepuppy.ext.packageOff")} /></Show>}>
-          {(text) => <RowStatus tone="warn" text={text()} />}
+        {/* #2000:名称旁的状态词与列表、左栏、问题入口同一张表,只读投影。 */}
+        <Show when={headerWord()}>
+          {(word) => (
+            <span data-detail-status={word().state}>
+              <StatusIndicator status={word().tone} label={word().text} variant="pill" />
+            </span>
+          )}
         </Show>
         <div class="codepuppy-ext-dhead-act">{props.menu}</div>
       </header>
@@ -434,6 +438,7 @@ export function InstalledPackageDetail(props: {
         <PackageCapabilitiesSection
           packageId={props.pack.packageId}
           view={view()}
+          catalogSourced={props.pack.source ? props.pack.source.kind === "catalog" : props.pack.origin === "catalog"}
           installed={capabilities.error ? undefined : (capabilities() ?? undefined)}
           inventory={(() => { const result = policy.error ? undefined : policy(); return result?.ok ? result.inventory : undefined })()}
           directory={props.directory}

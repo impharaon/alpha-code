@@ -408,6 +408,25 @@ describe("#1994 package problems come from the extension status projection", () 
     runtime.setExtHubOpen(false)
   })
 
+  // #2000:已装包里的连接器只有一个状态 —— 投影说了算;它的启动快照不再在入口里另列一条(同一个连接器两种说法)。
+  // Git 连接器开在非 Git 文件夹:投影是「不适用」,入口里什么都没有。
+  test("#2000 a managed connector is listed once from its projection; its launch snapshot is not a second item, and not-a-Git-repo is no item", async () => {
+    const api = extensionsApi([needsAuth])
+    const snapshot: LaunchSnapshot = { identity: { directory: "/w", server: "supabase", attempt: "one" }, sidecarGeneration: "7", sequence: 1, state: { phase: "failed", failure: { kind: "download", detail: "connection interrupted" }, diagnostic: "one" } }
+    const host = (window as unknown as { api: Record<string, unknown> }).api
+    host.sidecarGeneration = { subscribe: () => () => {} }
+    host.connectorLaunch = { list: async () => [snapshot], subscribe: () => () => {}, retry: async () => ({ ok: true }) }
+    mount(engine({ supabase: { status: "needs_auth" } }))
+    await settle()
+    await openList()
+    expect(items().map((item) => item.querySelector("b")?.textContent)).toEqual(["Supabase 需要授权"])
+    const git = projection("package:git", "Git", { state: "inapplicable", actions: ["details"] }, { auth: { kind: "not_required" }, connection: { kind: "inapplicable", reason: "not_git_repo" }, loaded: "loaded" })
+    api.set([enabled, git])
+    await settle()
+    expect(entry()).toBeNull()
+    expect(toasts()).toHaveLength(0)
+  })
+
   // R1 #8:连接器状态事件到来 ⇒ 包状态同一刻重读(不只等 main 的推送)。
   test("an MCP status event re-reads the package projection", async () => {
     const api = extensionsApi([needsAuth])

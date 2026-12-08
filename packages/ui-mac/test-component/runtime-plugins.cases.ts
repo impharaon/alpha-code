@@ -196,7 +196,8 @@ test("runtime management shows code badge and normal disable and uninstall actio
   const transport = api()
   const node = mount(() => solid.createComponent(RuntimePluginRow, { item, status: projection(item), changed() {} }))
   expect(node.textContent).toContain("运行代码 · 无沙盒")
-  expect(node.textContent).toContain("正常")
+  // #2000:与定制中心其它各处同一张词表。
+  expect(node.querySelector(".runtime-plugin-status")?.textContent).toBe("已启用")
   node.querySelector<HTMLButtonElement>(".runtime-plugin-more")!.click()
   button("停用", node).click()
   await flush()
@@ -228,14 +229,14 @@ test("quarantine retry stays explicit and a second failure returns to recovery c
       },
     }),
   )
-  expect(node.textContent).toContain("启动异常（已隔离）")
+  expect(node.querySelector(".runtime-plugin-status")?.textContent).toBe("启动异常")
   button("重试", node).click()
   await flush()
   expect(transport.actions).toEqual(["retry"])
   expect(transport.previews).toEqual([])
   setCurrent({ ...item, state: "quarantined", reason: "quarantined", tripReason: "load-failed" })
   await flush()
-  expect(node.textContent).toContain("启动异常（已隔离）")
+  expect(node.querySelector(".runtime-plugin-status")?.textContent).toBe("启动异常")
   expect(transport.actions).toEqual(["retry"])
   expect(button("重试", node)).toBeTruthy()
 })
@@ -245,7 +246,7 @@ test("a pending generation without this package's own operation keeps the steady
   api()
   const pending: HostCodeRuntimeView = { ...item, state: "pending" }
   const idle = mount(() => solid.createComponent(RuntimePluginRow, { item: pending, status: projection(pending), changed() {} }))
-  expect(idle.querySelector(".runtime-plugin-status")?.textContent).toBe("正常")
+  expect(idle.querySelector(".runtime-plugin-status")?.textContent).toBe("已启用")
   expect(idle.textContent).not.toContain("正在")
   const own = mount(() =>
     solid.createComponent(RuntimePluginRow, {
@@ -260,7 +261,7 @@ test("a pending generation without this package's own operation keeps the steady
   // #1994 R1 #3:运行视图在换代中报「runtime-unavailable」原因,行仍只听投影 —— 不因本地原因串改成「未能启用」。
   const generating: HostCodeRuntimeView = { ...item, state: "pending", reason: "runtime-unavailable" }
   const quiet = mount(() => solid.createComponent(RuntimePluginRow, { item: generating, status: projection(generating), changed() {} }))
-  expect(quiet.querySelector(".runtime-plugin-status")?.textContent).toBe("正常")
+  expect(quiet.querySelector(".runtime-plugin-status")?.textContent).toBe("已启用")
   expect(quiet.textContent).not.toContain("未能启用")
   const unknown = mount(() => solid.createComponent(RuntimePluginRow, { item: pending, changed() {} }))
   expect(unknown.querySelector(".runtime-plugin-status")).toBeNull()
@@ -276,7 +277,7 @@ test.each([
   const node = mount(() => solid.createComponent(RuntimePluginRow, { item: blocked, status: projection(blocked), changed() {} }))
   expect(node.querySelector(".runtime-plugin-status")?.textContent).toBe("未能启用")
   expect(node.textContent).toContain(copy)
-  expect(node.querySelector(".runtime-plugin-status")?.textContent).not.toBe("正常")
+  expect(node.querySelector(".runtime-plugin-status")?.textContent).not.toBe("已启用")
 })
 
 test("exact recovery banner names its plugin and opens focused management without replaying a prompt", async () => {

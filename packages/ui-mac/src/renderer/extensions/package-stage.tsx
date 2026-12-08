@@ -1,9 +1,9 @@
 // #1994 §4.3.3(样张 #hub-stage-status):已安装包详情顶部的两行状态 —— 「账户 / 密钥」与「工具连接」。
 // 状态与可点的动作都只读 main 的唯一投影(display.actions);这里不按错误文字自己推导。
-import { For, Show } from "solid-js"
+import { createEffect, createSignal, For, Show } from "solid-js"
 import { Button, StatusIndicator, type Status } from "../design-system"
 import type { ExtensionDisplayAction, ExtensionStatusProjectionV1 } from "../../shared/extension-status-projection"
-import { EXTENSION_STAGE_COPY, EXTENSION_STATE_COPY } from "./package-copy"
+import { EXTENSION_STAGE_COPY } from "./package-copy"
 
 export type StageAction = Exclude<ExtensionDisplayAction, "install" | "details" | "get_api_key">
 export type StageRow = {
@@ -38,21 +38,25 @@ function actionLabel(action: StageAction, status: ExtensionStatusProjectionV1): 
   }
 }
 
-/** 投影 ⇒ 两行状态。没有账户、也没有要连的工具(纯技能 / 指令包)时返回空数组 —— 不画这一段。 */
-export function stageStatusRows(status: ExtensionStatusProjectionV1, credential: StageCredential): StageRow[] {
+/** 投影 ⇒ 两行状态。没有账户、也没有要连的工具(纯技能 / 指令包)时返回空数组 —— 不画这一段。
+ *  `held`:用户刚点的那个动作(#2000)—— 连接进行中投影暂时不给它,也留在原处,不让按钮消失。 */
+export function stageStatusRows(status: ExtensionStatusProjectionV1, credential: StageCredential, held?: StageAction): StageRow[] {
   // A disabled package carries no observed readiness (main skips its checks): no stage rows, so the manage page keeps the
   // account rows read from the real authorization instead of claiming a key is saved.
   if (status.display.state === "disabled") return []
   const { auth, connection } = status.readiness
-  const actions = (allowed: readonly StageAction[]) =>
-    status.display.actions.filter((action): action is StageAction => (allowed as readonly string[]).includes(action)).map((action) => ({ action, label: actionLabel(action, status) }))
+  const actions = (allowed: readonly StageAction[]) => {
+    const offered = status.display.actions.filter((action): action is StageAction => (allowed as readonly string[]).includes(action))
+    const kept = held && allowed.includes(held) && !offered.includes(held) ? [...offered, held] : offered
+    return kept.map((action) => ({ action, label: actionLabel(action, status) }))
+  }
   const rows: StageRow[] = []
   if (auth.kind === "needs_api_key") rows.push({ key: "key", label: EXTENSION_STAGE_COPY.key, value: EXTENSION_STAGE_COPY.keyMissing, status: "warning", actions: actions(ROW1_ACTIONS) })
   else if (auth.kind === "authenticated")
     rows.push({ key: "account", label: EXTENSION_STAGE_COPY.account, value: auth.accountLabel ? `${EXTENSION_STAGE_COPY.authorized} · ${auth.accountLabel}` : EXTENSION_STAGE_COPY.authorized, status: "success", actions: actions(ROW1_ACTIONS) })
   else if (auth.kind === "needs_auth") rows.push({ key: "account", label: EXTENSION_STAGE_COPY.account, value: EXTENSION_STAGE_COPY.unauthorized, status: "warning", actions: actions(ROW1_ACTIONS) })
   else if (auth.kind === "auth_expired") rows.push({ key: "account", label: EXTENSION_STAGE_COPY.account, value: EXTENSION_STAGE_COPY.expired, status: "warning", actions: actions(ROW1_ACTIONS) })
-  else if (auth.kind === "client_config_error") rows.push({ key: "account", label: EXTENSION_STAGE_COPY.account, value: EXTENSION_STATE_COPY.error, status: "error", actions: actions(ROW1_ACTIONS) })
+  else if (auth.kind === "client_config_error") rows.push({ key: "account", label: EXTENSION_STAGE_COPY.account, value: EXTENSION_STAGE_COPY.authFailed, status: "error", actions: actions(ROW1_ACTIONS) })
   else if (credential === "api_key") rows.push({ key: "key", label: EXTENSION_STAGE_COPY.key, value: EXTENSION_STAGE_COPY.keySaved, status: "success", actions: actions(ROW1_ACTIONS) })
 
   const tools = (value: string, tone: Status): StageRow => ({ key: "tools", label: EXTENSION_STAGE_COPY.tools, value, status: tone, actions: actions(ROW2_ACTIONS) })
@@ -79,7 +83,20 @@ export function PackageStageStatus(props: {
   busy?: StageAction
   onAction: (action: StageAction) => void
 }) {
-  const rows = () => stageStatusRows(props.status, props.credential)
+  // #2000:点过的动作在连接进行中一直留在原处、转圈;本包的操作结束且不再「正在连接」后才放下,行上换成结果。
+  const [held, setHeld] = createSignal<StageAction>()
+  const settling = () => props.status.operation.kind !== "idle" || props.status.display.state === "connecting"
+  createEffect(() => {
+    if (held() && props.busy === undefined && !settling()) setHeld(undefined)
+  })
+  const run = (action: StageAction) => {
+    // 先交给调用方(它同步标上 busy),再钉住 —— 否则钉住的那一刻 busy 还空着,立刻就被放下。
+    props.onAction(action)
+    if (action === "reconnect" || action === "retry") setHeld(action)
+  }
+  const pending = (action: StageAction) => props.busy === action || (held() === action && settling())
+  const locked = () => props.busy !== undefined || (held() !== undefined && settling())
+  const rows = () => stageStatusRows(props.status, props.credential, held())
   return (
     <Show when={rows().length > 0}>
       <section class="codepuppy-ext-kv-sec" data-stage-status={props.status.packageId} data-stage-state={props.status.display.state}>
@@ -97,10 +114,11 @@ export function PackageStageStatus(props: {
                       <Button
                         size="sm"
                         variant={item.action === "authorize" || item.action === "configure" ? "primary" : "secondary"}
-                        loading={props.busy === item.action}
-                        disabled={props.busy !== undefined && props.busy !== item.action}
+                        loading={pending(item.action)}
+                        disabled={locked() && !pending(item.action)}
                         data-stage-action={item.action}
-                        onClick={() => props.onAction(item.action)}
+                        data-busy={pending(item.action) ? "" : undefined}
+                        onClick={() => run(item.action)}
                       >
                         {item.label}
                       </Button>

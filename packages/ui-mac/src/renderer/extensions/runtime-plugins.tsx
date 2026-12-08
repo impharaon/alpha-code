@@ -12,7 +12,7 @@ import { Dialog } from "../codepuppy-ui/Dialog"
 import { extIpc } from "./ext-ipc"
 import { setExtHubOpen, setHubSection } from "./ext-hub-state"
 import { useExtensionStatus } from "./extension-status-client"
-import { EXTENSION_STATE_COPY } from "./package-copy"
+import { extensionStatusWord } from "./extension-status-word"
 import "../codepuppy-ui/banner.css"
 import "./runtime-plugins.css"
 
@@ -189,14 +189,6 @@ export function runtimePluginState(status: ExtensionStatusProjectionV1 | undefin
       return "blocked"
   }
 }
-const RUNTIME_STATE_LABEL: Record<RuntimeRowState, string | undefined> = {
-  normal: "正常",
-  disabled: "已停用",
-  isolated: EXTENSION_STATE_COPY.startup_isolated,
-  blocked: "未能启用",
-  applying: EXTENSION_STATE_COPY.applying,
-  unknown: undefined,
-}
 
 /** 「重新启用 / 停用 / 卸载」的唯一实现:需要授权时走同一个风险确认框。返回给用户看的错误(没有 = 成功或取消)。 */
 export async function recoverHostCode(item: Pick<HostCodeRuntimeView, "packageId" | "scopeKey" | "projectPath">, action: "retry" | "disable" | "uninstall"): Promise<string | undefined> {
@@ -283,7 +275,8 @@ export function RuntimePluginRow(props: {
             {props.item.name}
           </button>
           <span class="runtime-plugin-tag">运行代码 · 无沙盒</span>
-          <Show when={RUNTIME_STATE_LABEL[state()]}>
+          {/* #2000:状态词与定制中心其它各处同一张词表。 */}
+          <Show when={props.status ? extensionStatusWord(props.status)?.text : undefined}>
             {(label) => (
               <span class="runtime-plugin-status" data-state={state()}>
                 {label()}

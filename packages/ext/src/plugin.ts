@@ -71,6 +71,7 @@ import { inProcessEngine } from "../../ui-mac/src/main/in-process-engine"
 import { PROJECT_HIDDEN_DIR } from "../../ui-mac/src/shared/project-hidden-dir"
 import { memoryContextSegment } from "./memory-context"
 import { registerLocationView } from "./location-view"
+import { documentPythonEnvironmentRequest } from "./document-python-request"
 
 // ── `#1665` I2:进程级对象(定制中心桥 + 重载调度器)──────────────────────────────────────────────
 // OpenCode 2 给**每个 Location** 各求值一次本模块(开工实测:两个目录 ⇒ 求值 2 次、setup 2 次;重载后再各 1 次;Node 下
@@ -495,26 +496,15 @@ export const CodePuppyExt: Plugin.Plugin = {
         return cfg
       }
 
-      // #2000 F2: the engine runs transforms synchronously, so the document Python environment cannot be awaited inside one
-      // (a value applied after an await reached only a definition the engine had already taken, and every later rebuild then
-      // read the Office servers as changed and restarted them). It is resolved once for this folder — after this folder's
-      // document registration below, the only order main answers — and the reload that follows applies it synchronously.
+      // #2000 F2: the document Python environment is asked for once, outside the synchronous transform (document-python-request.ts).
       const documentRegistered = Promise.withResolvers<boolean>()
-      let pythonEnvironmentRequested = false
-      const requestPythonEnvironment = () => {
-        if (pythonEnvironmentRequested) return
-        pythonEnvironmentRequested = true
-        void documentRegistered.promise.then(async (registered) => {
-          if (!registered) return error("[@codepuppy/ext] document Python environment unavailable: document tools are not registered here")
-          try {
-            await documentHost().pythonEnvironment(context.location)
-          } catch (cause) {
-            pythonEnvironmentRequested = false // a later rebuild asks again
-            return error(`[@codepuppy/ext] document Python environment unavailable: ${describe(cause)}`)
-          }
-          await context.mcp.reload().catch((cause) => error(`[@codepuppy/ext] MCP reload failed: ${describe(cause)}`))
-        })
-      }
+      const requestPythonEnvironment = documentPythonEnvironmentRequest({
+        registered: documentRegistered.promise,
+        resolve: () => documentHost().pythonEnvironment(context.location),
+        reload: () => context.mcp.reload(),
+        error,
+        describe,
+      })
       await context.mcp.transform((editor) => {
         // DESIGN-v033 §4.9.3 (#1963): which servers this transform redefined, how long it took and which IPC it awaited.
         // Names and milliseconds only — definitions are compared in memory and never logged.
@@ -667,11 +657,7 @@ export const CodePuppyExt: Plugin.Plugin = {
       })
 
       // #2000 D2:桌面打开着这个目录时续一份租约,引擎的空闲清理就不收走它。
-      try {
-        await registerLocationView(context)
-      } catch (cause) {
-        error(`[@codepuppy/ext] folder view lease not registered: ${describe(cause)}`)
-      }
+      await registerLocationView(context).catch((cause) => error(`[@codepuppy/ext] folder view lease not registered: ${describe(cause)}`))
 
       // #1761 的生产调用者(#1760):本进程一个经桥的文档宿主,本 Location 按 main 的启动文档投影登记;缺投影(没有文档资源的构建)
       // 时不登记,文档工具如实报未登记。失败只记一行,不撤掉已挂的闸。

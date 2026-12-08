@@ -190,6 +190,21 @@ function ElicitationCard(props: { request: McpElicitationRequest; source?: strin
   const reply = (value: McpElicitationReply) => props.onReply?.(props.request, value) ?? Promise.resolve()
   const external = externalFields(props.request.fields)
   const formFields = props.request.fields.filter((field) => field.type !== "external")
+  // U08:只有「在浏览器完成」时,「完成 / 拒绝」点下去在原位转圈,没交回去就说出来(按钮不消失,可再点)。
+  const [busy, setBusy] = createSignal<"accept" | "decline">()
+  const [failed, setFailed] = createSignal(false)
+  const settle = async (value: McpElicitationReply) => {
+    if (busy()) return
+    setBusy(value.action === "decline" ? "decline" : "accept")
+    setFailed(false)
+    try {
+      await reply(value)
+    } catch {
+      setFailed(true)
+    } finally {
+      setBusy(undefined)
+    }
+  }
   return (
     <ApvCard title={props.request.title} server={props.source ? `${props.request.server} · ${props.source}` : props.request.server}>
       <Show when={props.request.message}>
@@ -213,14 +228,21 @@ function ElicitationCard(props: { request: McpElicitationRequest; source?: strin
       <Show
         when={formFields.length > 0}
         fallback={
-          <div class="ui-approval-f">
-            <Button variant="ghost" size="sm" onClick={() => void reply({ action: "decline" })}>
-              拒绝
-            </Button>
-            <Button variant="primary" size="sm" onClick={() => void reply({ action: "accept", content: {} })}>
-              完成
-            </Button>
-          </div>
+          <>
+            <Show when={failed()}>
+              <InlineNotice tone="error">
+                <span>没能交回去，请再试一次。</span>
+              </InlineNotice>
+            </Show>
+            <div class="ui-approval-f">
+              <Button variant="ghost" size="sm" loading={busy() === "decline"} disabled={busy() !== undefined} onClick={() => void settle({ action: "decline" })}>
+                拒绝
+              </Button>
+              <Button variant="primary" size="sm" loading={busy() === "accept"} disabled={busy() !== undefined} onClick={() => void settle(acceptReply({}, props.request.fields))}>
+                完成
+              </Button>
+            </div>
+          </>
         }
       >
         <SchemaForm
@@ -228,7 +250,7 @@ function ElicitationCard(props: { request: McpElicitationRequest; source?: strin
           submitLabel="提交"
           cancelLabel="拒绝"
           footerNote={<span>由「{props.request.server}」发起</span>}
-          onSubmit={(values) => reply(acceptReply(values))}
+          onSubmit={(values) => reply(acceptReply(values, props.request.fields))}
           onCancel={() => void reply({ action: "decline" })}
         />
       </Show>

@@ -984,6 +984,39 @@ describe("输入框上方的停靠区", () => {
     expect(text(cards[1])).not.toContain("子会话")
   })
 
+  // U08:只要求「在浏览器完成」的连接器提问:过去「完成」发 `{}` 被引擎拒(external 字段必须确认),
+  // 点下去没有任何反应;也没有进行中 / 失败的样子。
+  test("U08 在浏览器完成的提问:「完成」确认那一项,在原位转圈;没交回去就说出来、按钮还在可再点", async () => {
+    const replies: unknown[] = []
+    let fail = true
+    let release!: () => void
+    mount(() =>
+      dock.SessionDock({
+        elicitations: [{ id: "e2", sessionID: "s1", server: "Linear", title: "授权 Linear", fields: [{ key: "elicitation", type: "external", url: "https://linear.app/oauth" }] }],
+        onElicitationReply: (_r: unknown, reply: unknown) => {
+          replies.push(reply)
+          return new Promise<void>((resolve, reject) => (release = () => (fail ? reject(new Error("form gone")) : resolve())))
+        },
+      }),
+    )
+    const done = () => [...host.querySelectorAll("button")].find((button) => text(button) === "完成") as HTMLButtonElement | undefined
+    click(done())
+    await flush()
+    expect(replies).toEqual([{ action: "accept", content: { elicitation: true } }])
+    expect(done()!.classList.contains("is-loading")).toBe(true)
+    release()
+    await flush()
+    expect(text(host)).toContain("没能交回去，请再试一次。")
+    expect(done()!.classList.contains("is-loading")).toBe(false)
+    fail = false
+    click(done())
+    await flush()
+    release()
+    await flush()
+    expect(replies).toHaveLength(2)
+    expect(text(host)).not.toContain("没能交回去")
+  })
+
   test("连接器提问用表单作答(含多选);排队的后续输入经行尾「⋯」立即发送、移除", async () => {
     const replies: unknown[] = []
     const queued: string[] = []

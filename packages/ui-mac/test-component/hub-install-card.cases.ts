@@ -318,6 +318,43 @@ test("#2000 a connector that needs sign-in shows its display name, 待授权 and
   expect(h.installs).toEqual([])
 })
 
+// 对话里有当前文件夹的登录入口时,「去授权」一次点击就走那一份登录(不再另弹确认、不离开对话);在跑时原地转圈,没完成就说一句。
+test("BC4 去授权 on the card signs in once in place through the current directory's auth intent", async () => {
+  const h = harness(committed())
+  const needs = [status("needs_auth", { displayName: "Docs", components: [mcp("docs", { kind: "needs_auth" }, { kind: "not_applicable" })] })]
+  h.change({ projections: needs })
+  const calls: string[] = []
+  let finish!: (ok: boolean) => void
+  const host = mount(row(), {
+    authenticateMcp: (name: string) => {
+      calls.push(name)
+      return new Promise((resolve) => (finish = (ok) => resolve(ok ? { ok: true } : { ok: false, reason: "auth-failed" })))
+    },
+  })
+  await flush()
+  const button = () => host.querySelector<HTMLButtonElement>("[data-install-action]")!
+  expect(button().textContent).toBe("去授权")
+  button().click()
+  button().click()
+  await flush()
+  expect(calls).toEqual(["docs"])
+  expect(button().getAttribute("aria-busy")).toBe("true")
+  expect(document.querySelector('[role="dialog"]')).toBeNull()
+  finish(false)
+  await flush()
+  expect(host.querySelector('[role="alert"]')?.textContent).toBe("授权没有完成，请再试一次")
+  expect(button().getAttribute("aria-busy")).toBeNull()
+  button().click()
+  await flush()
+  h.change({ projections: [status("enabled", { displayName: "Docs", components: connected(4) })] }, false)
+  finish(true)
+  await flush()
+  expect(calls).toEqual(["docs", "docs"])
+  expect(word(host)).toBe("已启用")
+  expect(host.querySelector('[role="alert"]')).toBeNull()
+  expect(h.installs).toEqual([])
+})
+
 test("A4 a projection that is still applying is reread without a notification", async () => {
   const h = harness(committed())
   h.change({ projections: [status("connecting", { operation: "activating" })] })

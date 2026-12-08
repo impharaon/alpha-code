@@ -7,12 +7,12 @@ import type { InstalledPackageV1 } from "../../../../preload/types"
 import type { ExtensionStatusProjectionV1 } from "../../../../shared/extension-status-projection"
 import { t } from "../../../i18n"
 import { extIpc, extensionsIpc } from "../../../extensions/ext-ipc"
-import { openExtHubAt, openPackageManagement } from "../../../extensions/ext-hub-state"
+import { openExtHubAt, openPackageManagement, type HubSection } from "../../../extensions/ext-hub-state"
 // 纯函数模块直取(只有类型依赖):经 features/extensions 的入口会把整个定制中心组件树带进时间线卡片。
 import { packageSections } from "../../../features/extensions/installed"
 import { installedPackagePresentation, installSourceLabelKey, pluginInstallFailureDetail, pluginInstallFailureKey } from "../../../extensions/ext-package-presentation"
 import { HUB_SUBJECT_UNVERIFIED } from "../../../extensions/package-copy"
-import { extensionStatusWord, type ExtensionStatusWord } from "../../../extensions/extension-status-word"
+import { extensionStatusWord, type ExtensionProblemAction, type ExtensionStatusWord } from "../../../extensions/extension-status-word"
 import { runExtensionProblemAction } from "../../../extensions/extension-problem-action"
 import { brandOf } from "../../../extensions/brand-of"
 import { BrandIcon, Button, Icon, ProvenanceBadge, StatusIndicator, type Status } from "../../../design-system"
@@ -77,11 +77,17 @@ const FIND_AGAIN = new Set(["unknown-id", "source-changed", "not-searched"])
 export function HubInstallCard(props: { row: HubInstallRow }) {
   const intents = useTimelineIntents()
   const [facts, setFacts] = createSignal<Facts>({ record: null })
+  const [refreshFacts, setRefreshFacts] = createSignal<() => Promise<void>>(async () => {})
+  // 「去授权」在对话里一次点击就走当前文件夹的那一份登录(浏览器打开授权页);在跑时按钮原地转圈,没完成就说一句。
+  const [signingIn, setSigningIn] = createSignal(false)
+  const [signInFailed, setSignInFailed] = createSignal(false)
   createEffect(
     on(
       () => props.row.install,
       (call) => {
         setFacts({ record: null })
+        setSignInFailed(false)
+        setRefreshFacts(() => async () => {})
         if (call.operation === "search" || (!call.requestId && !call.packageId)) return
         let alive = true
         let revision = 0
@@ -117,6 +123,7 @@ export function HubInstallCard(props: { row: HubInstallRow }) {
           const pending = (next.record?.stage === "submitted" || call.phase === "running") && next.record?.stage !== "failed" && !next.pack
           if (pending || settling(next.projection)) timer = setTimeout(() => void refresh(), 1000)
         }
+        setRefreshFacts(() => refresh)
         const offHub = extIpc.onHubViewChanged(() => void refresh())
         const offStatus = extensionsIpc()?.onStatusChanged(() => void refresh())
         void refresh()
@@ -180,11 +187,32 @@ export function HubInstallCard(props: { row: HubInstallRow }) {
       pill: word ? { tone: word.tone, text: word.text } : undefined,
       lines: presentation.notRunning.map((item) => `${safeText(item.sourceName)}：${t(item.reasonKey)}`),
       source: t(presentation.sourceKey),
-      action: problem && projection ? { label: problem.action.label, run: () => void runExtensionProblemAction(projection, problem.action.kind, { section }) } : undefined,
+      action: problem && projection ? { label: problem.action.label, run: () => runAction(projection, problem.action.kind, section) } : undefined,
       view: () => openPackageManagement(pack.packageId, section),
     }
   })
 
+  const signIn = async (authenticate: (name: string) => Promise<{ ok: boolean }>, connector: string) => {
+    if (signingIn()) return
+    setSigningIn(true)
+    setSignInFailed(false)
+    try {
+      const result = await authenticate(connector)
+      if (!result.ok) setSignInFailed(true)
+      await refreshFacts()()
+    } catch {
+      setSignInFailed(true)
+    } finally {
+      setSigningIn(false)
+    }
+  }
+  const runAction = (projection: ExtensionStatusProjectionV1, kind: ExtensionProblemAction, section: HubSection | undefined) => {
+    const authenticate = intents.authenticateMcp
+    const connector = projection.components.find((component) => component.kind === "mcp" && component.name && (component.auth.kind === "needs_auth" || component.auth.kind === "auth_expired"))?.name
+    if (kind === "authorize" && authenticate && connector) return void signIn(authenticate, connector)
+    // 填写密钥、授权配置出错等:打开定制中心里那一个对话框。
+    void runExtensionProblemAction(projection, kind, { section })
+  }
   const brand = () => brandOf(card().name)
   return (
     <div class="a-tl-row" data-codepuppy-timeline-row="hubInstall">
@@ -215,6 +243,9 @@ export function HubInstallCard(props: { row: HubInstallRow }) {
             <Show when={card().unverified}>
               <small data-hub-subject="unverified">{HUB_SUBJECT_UNVERIFIED}</small>
             </Show>
+            <Show when={signInFailed()}>
+              <small role="alert">{t("codepuppy.ext.mcpAuthFailed")}</small>
+            </Show>
           </span>
           <Show when={card().pill}>
             {(pill) => (
@@ -227,7 +258,7 @@ export function HubInstallCard(props: { row: HubInstallRow }) {
             <span class="acts">
               <Show when={card().action}>
                 {(action) => (
-                  <Button size="xs" variant="secondary" data-install-action="" onClick={() => action().run()}>
+                  <Button size="xs" variant="secondary" data-install-action="" loading={signingIn()} onClick={() => action().run()}>
                     {action().label}
                   </Button>
                 )}

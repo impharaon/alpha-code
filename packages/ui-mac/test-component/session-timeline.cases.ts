@@ -5367,7 +5367,9 @@ test("BC4 production timeline intent reaches the existing SDK OAuth adapter and 
  ]
  const previous=window.api
  const pack={packageId:"bc4-main-package",displayName:"Docs",rootComponentName:"docs",version:"recorded",origin:"local-import",source:{kind:"local-folder",path:"/Users/me/plugins/local"},desiredState:"enabled",installedGraphDigest:"digest",components:[]}
- Object.assign(window,{api:{...previous,openLink:(url:string)=>{opened.push(url)},ext:{hubRequest:async()=>null,installedPackages:async()=>({ok:true,packages:[pack]}),hubView:async()=>({directory:"/tmp/workspace",rows:[],warnings:[]}),packageAuthorization:async()=>({ok:true,packageId:pack.packageId,items:[{kind:"mcp-oauth",componentId:"mcp_docs",prerequisiteId:"oauth",serviceName:"docs",label:"Docs",authenticated,status:authenticated?"connected":"needs_auth"}]}),onHubViewChanged:()=>()=>{}}}})
+ // #2000:卡上的词与「去授权」只读 main 的状态投影(同一张词表);旧的定制中心视图与账户项读取已删。
+ const projection=()=>{const readiness={auth:{kind:authenticated?"authenticated":"needs_auth"},connection:{kind:authenticated?"connected":"not_applicable",...(authenticated?{toolCount:1}:{})},loaded:"loaded"};return {v:1,packageId:pack.packageId,scopeKey:"",revision:1,observedAt:0,installed:true,enabled:true,operation:{kind:"idle"},readiness,components:[{...readiness,componentId:"mcp_docs",kind:"mcp",name:"docs"}],observation:"current",display:{state:authenticated?"enabled":"needs_auth",actions:[]},displayName:"Docs"}}
+ Object.assign(window,{api:{...previous,openLink:(url:string)=>{opened.push(url)},ext:{hubRequest:async()=>null,installedPackages:async()=>({ok:true,packages:[pack]}),onHubViewChanged:()=>()=>{}},extensions:{status:async()=>[projection()],onStatusChanged:()=>()=>{}}}})
  bindingData.message[BINDING_SESSION_ID]=[
   {id:"bc4_u",sessionID:BINDING_SESSION_ID,role:"user",time:{created:1},agent:"build",model:{providerID:"test",modelID:"test"}},
   {id:"bc4_a",sessionID:BINDING_SESSION_ID,role:"assistant",parentID:"bc4_u",time:{created:2,completed:3},agent:"build",providerID:"test",modelID:"test",mode:"build",path:{cwd:"/tmp/workspace",root:"/tmp/workspace"},cost:0,tokens:{input:0,output:0,reasoning:0,cache:{read:0,write:0}}},
@@ -5378,9 +5380,9 @@ test("BC4 production timeline intent reaches the existing SDK OAuth adapter and 
  try{
   const {host,engine}=await mountWithEngine(()=>solid.createComponent(binding.CodePuppySessionTimeline,{}),{extra})
   const integration=()=>engine.calls.filter(call=>call.path.startsWith("/api/integration"))
-  for(const end=Date.now()+1000;!host.querySelector('[data-package-login-action]');await new Promise(resolve=>setTimeout(resolve,10)))if(Date.now()>end)break
-  const button=host.querySelector<HTMLButtonElement>('[data-package-login-action]')
-  expect(button?.textContent).toBe("登录 docs")
+  for(const end=Date.now()+1000;!host.querySelector('[data-install-action]');await new Promise(resolve=>setTimeout(resolve,10)))if(Date.now()>end)break
+  const button=host.querySelector<HTMLButtonElement>('[data-install-action]')
+  expect(button?.textContent).toBe("去授权")
   button!.click()
   for(const end=Date.now()+5000;!authenticated;await new Promise(resolve=>setTimeout(resolve,20)))if(Date.now()>end)throw Error(`OAuth intent did not reach engine: ${engine.unrouted.join(", ")}`)
   await new Promise(resolve=>setTimeout(resolve,650))

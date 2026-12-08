@@ -23,8 +23,9 @@ import { authenticateMcp, createMcpControl, createMcpSignIns } from "../services
 import type { ServerInfo } from "../sidebar/use-projects"
 import { isConnected, isDisabled, isPending, needsAuth } from "../extensions/use-extensions"
 import { catalog } from "../extensions/catalog-source"
-import { installedRowKey, openExtHubAt, openPackageManagement } from "../extensions/ext-hub-state"
-import { extIpc, extensionsIpc } from "../extensions/ext-ipc"
+import { installedRowKey, openExtHubAt } from "../extensions/ext-hub-state"
+import { extensionsIpc } from "../extensions/ext-ipc"
+import { runExtensionProblemAction } from "../extensions/extension-problem-action"
 import { extensionStatusWord, type ExtensionProblemAction } from "../extensions/extension-status-word"
 import type { ExtensionStatusProjectionV1 } from "../../shared/extension-status-projection"
 import { subscribeRuntimeRecovery } from "../runtime-recovery"
@@ -91,32 +92,10 @@ export function BackgroundProblemWatcher(props: { server: Accessor<ServerInfo | 
   }
 
   function runPackageAction(item: ExtensionStatusProjectionV1, kind: ExtensionProblemAction) {
-    const key = { packageId: item.packageId, scopeKey: item.scopeKey }
-    // 原生单条连接器没有包管理页:授权走窗口的同一份登录登记,其余定位到连接器页的那一行。
-    const connector = item.surface === "native" ? item.components.find((component) => component.kind === "mcp" && component.name)?.name : undefined
-    if (connector && kind === "authorize" && client) {
-      const c = client
-      return void authenticate(c, connector, watchedDirectory()).catch(() => undefined).then(() => Promise.all([readStatus(), readPackages()]))
-    }
-    if (connector && (kind === "authorize" || kind === "configure" || kind === "view")) return viewConnector(connector)
-    if (item.surface === "native" && kind === "view") return openExtHubAt("connectors")
-    if (kind === "authorize") return openPackageManagement(item.packageId, "connectors", undefined, "prompt_oauth")
-    if (kind === "configure") return openPackageManagement(item.packageId, "connectors", undefined, "prompt_api_key")
-    if (kind === "view") return openPackageManagement(item.packageId)
-    const recover =
-      kind === "retry" && item.components.some((component) => component.loaded === "tripped")
-        ? extIpc.hostCode.recover({ ...key, action: "retry" }).then((result) => result.ok)
-        : (extensionsIpc()?.reconnect(key).then((result) => result.ok) ?? Promise.resolve(false))
-    // 要重新授权 / 允许时(重试被拒),带到管理页由用户确认,不在后台替他放行。
-    void recover
-      .catch(() => false)
-      .then((ok) => {
-        if (ok) return
-        if (connector) viewConnector(connector)
-        else if (item.surface === "native") openExtHubAt("connectors")
-        else openPackageManagement(item.packageId)
-      })
-      .then(() => readPackages())
+    const c = client
+    void runExtensionProblemAction(item, kind, c ? { authenticate: (connector) => authenticate(c, connector, watchedDirectory()) } : {}).then(() =>
+      Promise.all([readStatus(), readPackages()]),
+    )
   }
 
   async function readStatus() {

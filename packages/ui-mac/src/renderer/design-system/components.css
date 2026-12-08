@@ -600,6 +600,8 @@
 .ui-prov { display: inline-flex; align-items: center; gap: 4px; height: 18px; padding: 0 6px; border-radius: var(--a-radius-xs); background: var(--a-bg-muted); color: var(--a-text-secondary); font-size: var(--a-text-2xs); font-weight: var(--a-weight-medium); white-space: nowrap; }
 .ui-prov .brand { width: 12px; height: 12px; }
 .ui-tool-b { border-top: 1px solid var(--a-border-faint); padding: 8px 10px; background: var(--a-bg-subtle); font-family: var(--a-font-mono); font-size: 11.5px; color: var(--a-text-secondary); line-height: 1.6; }
+.ui-tool-b.plain { display: flex; align-items: center; gap: 10px; padding: 10px; background: var(--a-surface); font-family: var(--a-font-sans); font-size: var(--a-text-sm); color: var(--a-text); }
+.ui-tool-b.plain .acts { margin-left: auto; display: flex; gap: 4px; }
 
 /* TerminalView */
 .ui-term { border-radius: var(--a-radius-md); background: var(--a-term-bg); color: var(--a-term-text); font-family: var(--a-font-mono); font-size: 12px; line-height: 1.6; padding: 10px 12px; overflow: hidden; }

@@ -73,7 +73,6 @@ packages/ui-mac/src/renderer/codepuppy-ui/session-rail/terminal/terminal-rail-te
 packages/ui-mac/src/renderer/codepuppy-ui/session-rail/terminal/terminal-rail.css	color-literal	5
 packages/ui-mac/src/renderer/codepuppy-ui/session-rail/terminal/terminal-rail.css	token-redeclare	5
 packages/ui-mac/src/renderer/codepuppy-ui/session-timeline/cards/cloud-image-card.tsx	intrinsic-control	10
-packages/ui-mac/src/renderer/codepuppy-ui/session-timeline/cards/hub-install-card.tsx	intrinsic-control	4
 packages/ui-mac/src/renderer/codepuppy-ui/session-timeline/cards/tool-cards.tsx	intrinsic-control	38
 packages/ui-mac/src/renderer/codepuppy-ui/session-timeline/process-fold.tsx	html-title	1
 packages/ui-mac/src/renderer/codepuppy-ui/session-timeline/process-fold.tsx	intrinsic-control	8

@@ -26,9 +26,9 @@ Bun.plugin({
     })
   },
 })
-const { HostCodeConsentDialog, RuntimePluginRow, RuntimeQuarantineBanner, requestHostCodeConsent, runtimePluginState, useRuntimePlugins } =
+const { ExtensionProblemNotices, HostCodeConsentDialog, RuntimePluginRow, RuntimeQuarantineBanner, requestHostCodeConsent, runtimePluginState, useRuntimePlugins } =
   await import("../src/renderer/extensions/runtime-plugins")
-const { extHubOpen, setExtHubOpen, hubSection } = await import("../src/renderer/extensions/ext-hub-state")
+const { extHubOpen, setExtHubOpen, hubSection, takePackageManagementRequest } = await import("../src/renderer/extensions/ext-hub-state")
 const cleanup: (() => void)[] = []
 afterEach(() => {
   cleanup
@@ -341,4 +341,57 @@ test("unavailable consent transport returns a visible domain failure without lea
   mount(() => solid.createComponent(HostCodeConsentDialog, {}))
   expect(await requestHostCodeConsent({ ...request, ref: { kind: "candidate", candidateId: "unavailable" } })).toEqual({ kind: "failed", code: "runtime-unavailable" })
   expect(document.querySelector("[role=dialog]")).toBeNull()
+})
+
+// #2000(冻结稿 #hub-stage-status 的「对话 · 问题提醒」一列):会话里每个要处理的连接器一条一句话 + 一个动作,
+// 词只取那一张表;在这个文件夹里不适用的 Git、已启用的、已隔离的(由隔离横幅说)都不出现。点过的动作在跑完前一直转圈。
+test("the conversation lists each connector that needs attention once, with the word table's sentence and action", async () => {
+  const projection = (packageId: string, displayName: string, state: string, components: unknown[], surface?: "native") => ({
+    v: 1, packageId, scopeKey: "", revision: 1, observedAt: 0, installed: true, enabled: true, operation: { kind: "idle" },
+    readiness: { auth: { kind: "not_required" }, connection: { kind: "not_applicable" }, loaded: "loaded" },
+    components, observation: "current", display: { state, actions: [] }, displayName, ...(surface ? { surface } : {}),
+  })
+  const mcp = (name: string, auth: unknown, connection: unknown) => ({ componentId: `mcp:${name}`, kind: "mcp", name, auth, connection, loaded: "loaded" })
+  const projections = [
+    projection("package:supabase", "Supabase", "needs_auth", [mcp("supabase", { kind: "needs_auth" }, { kind: "not_applicable" })]),
+    projection("mcp:files", "Files", "authorized_disconnected", [mcp("files", { kind: "not_required" }, { kind: "disconnected", canReconnect: true })], "native"),
+    projection("mcp:git", "Git", "inapplicable", [mcp("git", { kind: "not_required" }, { kind: "inapplicable", reason: "not_git_repo" })], "native"),
+    projection("package:github", "GitHub", "enabled", [mcp("github", { kind: "authenticated" }, { kind: "connected", toolCount: 3 })]),
+  ]
+  const reconnects: unknown[] = []
+  let settle!: () => void
+  const pending = new Promise<void>((resolve) => (settle = resolve))
+  Object.defineProperty(window, "api", {
+    configurable: true,
+    value: {
+      ext: { onHubViewChanged: () => () => {} },
+      extensions: {
+        status: async () => projections,
+        onStatusChanged: () => () => {},
+        reconnect: async (input: unknown) => {
+          reconnects.push(input)
+          await pending
+          return { ok: true }
+        },
+      },
+    },
+  })
+  const node = mount(() => solid.createComponent(ExtensionProblemNotices, { directory: "/work/app" }))
+  await flush()
+  const notices = [...node.querySelectorAll("[data-extension-problem]")]
+  expect(notices.map((notice) => notice.textContent)).toEqual(["Supabase 需要授权去授权", "Files 工具未连接重连"])
+  expect(node.textContent).not.toContain("Git")
+  expect(node.querySelector('[data-extension-problem="needs_auth"] .ui-notice.warning')).not.toBeNull()
+  const reconnect = node.querySelector<HTMLButtonElement>('[data-problem-action="reconnect"]')!
+  reconnect.click()
+  await flush()
+  expect(reconnects).toEqual([{ packageId: "mcp:files", scopeKey: "" }])
+  expect(reconnect.getAttribute("aria-busy")).toBe("true")
+  settle()
+  await flush()
+  expect(node.querySelector('[data-problem-action="reconnect"]')?.getAttribute("aria-busy")).toBeNull()
+  node.querySelector<HTMLButtonElement>('[data-problem-action="authorize"]')!.click()
+  await flush()
+  expect(extHubOpen()).toBe(true)
+  expect(takePackageManagementRequest()).toMatchObject({ packageId: "package:supabase", stage: "prompt_oauth" })
 })

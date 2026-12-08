@@ -16,7 +16,7 @@ import { turnDiffsOf } from "../session-rail/review/review-turn-diffs"
 import { SessionRailReviewPanel, type ReviewFocusRequest } from "../session-rail/review/review-panel"
 import { sessionReviewComments, type ReviewLineComment } from "../../stores/session-review-comments"
 import { useCodePuppyTerminalEngineChannel } from "../session-rail/terminal/terminal-engine-adapter"
-import { RuntimeQuarantineBanner } from "../../extensions/runtime-plugins"
+import { ExtensionProblemNotices, RuntimeQuarantineBanner } from "../../extensions/runtime-plugins"
 import { CodePuppySessionTimeline } from "../session-timeline/session-timeline"
 import type { TimelineTurnWait } from "../session-timeline/timeline-model"
 import { publishActiveSessionIdentity } from "../active-session-directory"
@@ -205,6 +205,7 @@ export function CodePuppySessionWorkspace(props: { projects: CodePuppyProjectsAp
             }}
           >
             <RuntimeQuarantineBanner directory={current()?.identity.directory} />
+            <ExtensionProblemNotices directory={current()?.identity.directory} />
             <CodePuppySessionTimeline
               rail={rail}
               slashOriginsFor={sessionSlashOriginsFor}

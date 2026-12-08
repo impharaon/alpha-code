@@ -7,7 +7,8 @@
 // 只有正在被操作的那一条转圈。
 import { createMemo, createSignal, For, on, onCleanup, Show, createEffect } from "solid-js"
 import { hubSection, installedRowKey, openExtHubAt, openPackageManagement, setHubSection, type HubSection } from "../../extensions/ext-hub-state"
-import { Button, ContextualSidebar, EmptyState, Icon, SidebarBody, SidebarHeader, SidebarItem, SidebarSearchTrigger, SidebarSection, StatusIndicator, type BrandName, type IconName } from "../../design-system"
+import { Button, ContextualSidebar, EmptyState, Icon, SidebarBody, SidebarHeader, SidebarItem, SidebarSearchTrigger, SidebarSection, StatusIndicator, type IconName } from "../../design-system"
+import { brandOf } from "../../extensions/brand-of"
 import { extIpc } from "../../extensions/ext-ipc"
 import { useExtensionStatus } from "../../extensions/extension-status-client"
 import { extensionStatusWord } from "../../extensions/extension-status-word"
@@ -20,33 +21,6 @@ const CATEGORIES: ReadonlyArray<{ value: HubSection; label: string; icon: IconNa
   { value: "agents", label: "助手", icon: "bot" },
   { value: "packages", label: "扩展包", icon: "package" },
 ]
-
-/** 认得出的品牌用品牌图标(设计系统里有的那几家);其余用这一类的线条图标。 */
-const BRANDS: ReadonlyArray<readonly [RegExp, BrandName]> = [
-  [/github/i, "github"],
-  [/excel|xlsx/i, "excel"],
-  [/\bword\b|docx/i, "word"],
-  [/powerpoint|pptx|\bppt\b/i, "ppt"],
-  [/\bpdf\b/i, "pdf"],
-  [/sqlite/i, "sqlite"],
-  [/figma/i, "figma"],
-  [/slack/i, "slack"],
-  [/notion/i, "notion"],
-  [/linear/i, "linear"],
-  [/google drive|\bdrive\b/i, "drive"],
-  [/gmail/i, "gmail"],
-  [/chrome|浏览器/i, "chrome"],
-  [/vs ?code/i, "vscode"],
-  [/libreoffice/i, "libreoffice"],
-]
-export function brandOf(...names: readonly (string | undefined)[]): BrandName | undefined {
-  for (const name of names) {
-    if (!name) continue
-    const hit = BRANDS.find(([pattern]) => pattern.test(name))
-    if (hit) return hit[1]
-  }
-  return undefined
-}
 
 const KIND_ICON: Record<HubSection, IconName> = { connectors: "plug", skills: "zap", agents: "bot", packages: "package" }
 

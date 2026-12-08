@@ -7,7 +7,7 @@ import type {
   ApprovalReceipt as PermissionV2DecisionReceipt,
   ApprovalRequest as PermissionV2Request,
 } from "../../shared/engine-types"
-import { createSignal, createUniqueId, For, type JSX, onCleanup, onMount, Show } from "solid-js"
+import { createSignal, For, type JSX, onCleanup, onMount, Show } from "solid-js"
 import { createStore } from "solid-js/store"
 import { Portal } from "solid-js/web"
 import { APPROVAL_SCOPE_KEY, parseApprovalScope, TOOL_POLICY_CHANGED_EVENT, type ApprovalScope, type ToolPolicyApi, type ToolPolicyChangedDetail } from "../../shared/tool-policy-wire"
@@ -19,6 +19,7 @@ import {
   ApprovalTarget,
   Button,
   InlineNotice,
+  KeyValueList,
   toast,
   type ApprovalDecision,
   type IconName,
@@ -166,13 +167,13 @@ export function PermissionDialog(props: {
     return state.failed?.decision === decision ? t("codepuppy.permission.retryDecision", { label: base }) : base
   }
   const waitingForFolder = () => !!directoryWrite && !directoryDescription()
-  // `#1314`:极高风险且属于数据外发时,正文第一行一句原因(只看卡面看不出为什么是红的)。
-  const reasonId = createUniqueId()
+  // #2000(冻结稿 #hub-in-chat):助手发起的安装,标题就是「安装 <名称>？」,正文一行来源;审批卡不带说明段落。
+  const title = what.install ? t("codepuppy.permission.installTitle", { name: what.install.name }) : t("codepuppy.permission.title")
 
   return (
-    <PermissionPanel busy={!!state.busy} label={`${t("codepuppy.permission.title")} ${t(RISK_LABEL_KEYS[risk.level])}`} describedBy={risk.reason ? reasonId : undefined}>
+    <PermissionPanel busy={!!state.busy} label={`${title} ${t(RISK_LABEL_KEYS[risk.level])}`}>
       <ApprovalDockCard
-        title={t("codepuppy.permission.title")}
+        title={title}
         icon={ACTION_ICONS[facts.action ?? ""] ?? "shield"}
         risk={DS_RISK[risk.level]}
         riskLabel={t(RISK_LABEL_KEYS[risk.level])}
@@ -186,13 +187,6 @@ export function PermissionDialog(props: {
         decisionAttrs={(decision) => ({ "data-permission-decision": decision })}
         autofocus
       >
-        <Show when={risk.reason}>
-          {(reason) => (
-            <p id={reasonId} class="a-permission-panel-description">
-              {t(reason())}
-            </p>
-          )}
-        </Show>
         <div class="a-permission-what" data-permission-fact="action">
           <Show
             when={facts.action}
@@ -200,7 +194,11 @@ export function PermissionDialog(props: {
           >
             <Show
               when={approval.kind === "session" && !what.delegate}
-              fallback={<ApprovalTarget what={t(what.verb)}>{what.line?.title}</ApprovalTarget>}
+              fallback={
+                <Show when={what.install} fallback={<ApprovalTarget what={t(what.verb)}>{what.line?.title}</ApprovalTarget>}>
+                  {(install) => <KeyValueList items={[{ label: t("codepuppy.ext.packageSource"), value: t(install().sourceKey) }]} />}
+                </Show>
+              }
             >
               <div data-permission-fact="resources">
                 <Show
@@ -292,8 +290,6 @@ function PermissionPanel(props: {
   busy?: boolean
   /** 对话框的可读名称 = 标题 + 风险档位(`#1314`:读屏先听到档位)。 */
   label: string
-  /** 原因句的 id(只有极高风险且外发时才有)。 */
-  describedBy?: string
   children: JSX.Element
 }) {
   const [anchor, setAnchor] = createSignal<PanelAnchor>()
@@ -365,7 +361,6 @@ function PermissionPanel(props: {
           class="a-permission-panel"
           role="dialog"
           aria-label={props.label}
-          aria-describedby={props.describedBy}
           aria-busy={props.busy ? "true" : undefined}
           tabIndex={-1}
           data-codepuppy-permission-panel=""
@@ -548,7 +543,7 @@ function requestWhat(
   request: PermissionV2Request,
   approval: ReturnType<typeof permissionApprovalOf>,
   facts: ReturnType<typeof permissionRequestFacts>,
-): { verb: I18nKey; line?: { title: string; detail?: string }; delegate: boolean; provenance: string; remote: boolean } {
+): { verb: I18nKey; line?: { title: string; detail?: string }; delegate: boolean; provenance: string; remote: boolean; install?: { name: string; sourceKey: I18nKey } } {
   const local = { provenance: t("codepuppy.permission.local"), remote: false }
   if (approval.kind === "project" || approval.kind === "every-time") {
     const tool = approvalToolOf({
@@ -559,7 +554,7 @@ function requestWhat(
     })
     // BR-10:助手发起的安装 —— Code Puppy 随附的安装工具,卡上只写要装的名称与真实来源(不写工具、编号或组件清单)。
     const install = tool?.source === "builtin" ? installSubjectOf(request) : undefined
-    if (install) return { verb: "codepuppy.permission.verbInstall", line: { title: install.name, detail: t(install.sourceKey) }, delegate: false, provenance: t(install.sourceKey), remote: false }
+    if (install) return { verb: "codepuppy.permission.verbInstall", line: { title: install.name, detail: t(install.sourceKey) }, delegate: false, provenance: t(install.sourceKey), remote: false, install }
     const source = tool ? t(PROVENANCE_SOURCE_KEYS[tool.source]) : ""
     const remote = tool?.location.kind === "remote"
     const detail = tool ? (tool.location.kind === "remote" ? `${source} · ${tool.location.host}` : source) : ""

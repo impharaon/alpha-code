@@ -968,6 +968,22 @@ export const layer = (options?: Options) =>
 
       // codepuppy(#2000 F9): until a server waiting for its first use runs, what it served last time stands in for its lists.
       const waiting = (entry: ServerEntry) => (!entry.connection.client && entry.status.status === "pending" ? entry.remembered : undefined)
+      // codepuppy(#2000 F9): such a server has no connection to announce its lists, and every reader (the tool registry, the prompt
+      // commands, resource catalogs, the desktop) reads them only on these events. A waiting server follows a started one's event
+      // lifecycle: its lists are announced when it is registered (with its status, as `connecting` announces a started one's) and
+      // again when it leaves without having started — disconnected, replaced, removed — as `stop` announces a running one's.
+      const waitsForFirstUse = (entry: ServerEntry) => entry.firstUse === true && !entry.connection.client && entry.status.status === "pending"
+      const announceLists = (name: ServerName) =>
+        Effect.all(
+          [
+            bus.publish(McpEvent.ToolsChanged, { server: name }),
+            bus.publish(McpEvent.ResourcesChanged, { server: name }),
+            bus.publish(PromptsChanged, { server: name }),
+          ],
+          { discard: true },
+        )
+      const announceWaiting = (name: ServerName) =>
+        Effect.andThen(announceLists(name), bus.publish(McpEvent.StatusChanged, { server: name }))
 
       // codepuppy(#1565) ── while a first-party server starts, its bundled declaration stands in for its listing.
       const declaredFor = (name: ServerName, entry: ServerEntry): ReadonlyArray<Tool> => {
@@ -1066,6 +1082,7 @@ export const layer = (options?: Options) =>
       // waits for one server's handshake. Returns whether a start was forked.
       const replaceServer = Effect.fnUntraced(function* (name: ServerName, serverConfig: Mcp.ServerConfig) {
         const previous = entries.get(name)
+        const previousWaited = previous !== undefined && waitsForFirstUse(previous) // codepuppy(#2000 F9)
         if (previous) yield* disposeServer(previous)
         const entry = makeEntry(name, serverConfig, yield* Clock.currentTimeMillis)
         entries.set(name, entry)
@@ -1075,10 +1092,13 @@ export const layer = (options?: Options) =>
           if (serverConfig.disabled) {
             entry.status = { status: "disabled" }
             yield* bus.publish(McpEvent.StatusChanged, { server: name })
+            if (previousWaited) yield* announceLists(name) // codepuppy(#2000 F9): the lists it was offering leave with it
             return
           }
-          // codepuppy(#2000 F9): its first use starts it; readers then wait for that start, not for this replacement.
-          if (entry.firstUse) return
+          // codepuppy(#2000 F9): its first use starts it; readers then wait for that start, not for this replacement. Its known
+          // lists are announced now; a waiting one it replaces takes its lists with it.
+          if (entry.firstUse) return yield* announceWaiting(name)
+          if (previousWaited) yield* announceLists(name)
           entry.starting = fork(
             Effect.gen(function* () {
               // connect() or disconnect() may have settled the server while this start waited for the lock.
@@ -1096,10 +1116,12 @@ export const layer = (options?: Options) =>
       })
 
       const removeServer = Effect.fnUntraced(function* (name: ServerName, entry: ServerEntry) {
+        const waited = waitsForFirstUse(entry) // codepuppy(#2000 F9)
         yield* disposeServer(entry)
         // Credentials are keyed by name + URL and intentionally survive removal for a later re-add.
         entries.delete(name)
         yield* bus.publish(McpEvent.StatusChanged, { server: name })
+        if (waited) yield* announceLists(name) // codepuppy(#2000 F9)
       })
 
       const toAttachedTools = (server: ServerName, tools: ReadonlyArray<McpClient.Tool>) =>
@@ -1230,7 +1252,11 @@ export const layer = (options?: Options) =>
               yield* bus.publish(McpEvent.StatusChanged, { server: name })
               continue
             }
-            if (entry.firstUse) continue // codepuppy(#2000 F9): its first use starts it
+            // codepuppy(#2000 F9): its first use starts it; its known lists are announced now.
+            if (entry.firstUse) {
+              yield* announceWaiting(name)
+              continue
+            }
             entry.starting = fork( // codepuppy(#1690)
               Effect.gen(function* () {
                 // connect() or disconnect() may have settled the server while this startup waited to run.
@@ -1447,10 +1473,12 @@ export const layer = (options?: Options) =>
           yield* transition(
             Effect.gen(function* () {
               const entry = yield* requireServer(name)
+              const waited = waitsForFirstUse(entry) // codepuppy(#2000 F9)
               entry.resourceWatches.detach()
               yield* releaseEntrySessions(entry)
               yield* entry.connection.stop
               entry.status = { status: "disabled" }
+              if (waited) yield* announceLists(name) // codepuppy(#2000 F9): its known lists leave with it
               // codepuppy(I-01): explicit disconnect logs this MCP account out; ordinary transport teardown does not.
               entry.stepUpScope = undefined
               const credential = yield* selectCredential(entry)
@@ -1676,7 +1704,9 @@ export const layer = (options?: Options) =>
         serverByKey(serverKey).pipe(
           Effect.flatMap((found) => (found ? use(found.name) : Effect.fail(new Error("This MCP server is no longer connected.")))),
         )
-      const listedTool = (entry: ServerEntry, name: string) => entry.connection.tools?.find((tool) => tool.name === name)
+      // codepuppy(#2000 F9): before its first start, a waiting server's tools are the remembered or declared ones.
+      const knownTools = (entry: ServerEntry) => entry.connection.tools ?? (entry.declared as ReadonlyArray<McpClient.Tool> | undefined)
+      const listedTool = (entry: ServerEntry, name: string) => knownTools(entry)?.find((tool) => tool.name === name)
       const uiMeta = (meta: unknown) =>
         isRecord(meta) && isRecord(meta["ui"]) ? (meta["ui"] as { resourceUri?: unknown; visibility?: unknown; csp?: unknown }) : undefined
       // codepuppy(#1886) ── §4.5 `ui/update-model-context`: each view's latest context, per session. It is untrusted data for
@@ -1725,7 +1755,8 @@ export const layer = (options?: Options) =>
             ),
           toolIcons: (server) => {
             const icons: Record<string, readonly unknown[]> = {}
-            for (const tool of entries.get(ServerName.make(server))?.connection.tools ?? []) if (tool.icons?.length) icons[tool.name] = tool.icons
+            const entry = entries.get(ServerName.make(server))
+            for (const tool of (entry && knownTools(entry)) ?? []) if (tool.icons?.length) icons[tool.name] = tool.icons // codepuppy(#2000 F9)
             return Promise.resolve(icons)
           },
           resource: (serverKey, uri) =>

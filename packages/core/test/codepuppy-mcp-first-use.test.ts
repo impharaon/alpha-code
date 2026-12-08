@@ -44,6 +44,7 @@ const { location } = await import("./fixture/location")
 const { registerIntegrationPolicy } = await import("./fixture/policy")
 const { testEffect } = await import("./lib/effect")
 const { listingKey, rememberedListings } = await import("@opencode/core/mcp/codepuppy-first-use")
+const { mcpRuntimes } = await import("@opencode/util/codepuppy-mcp-runtime")
 const { Flock } = await import("@opencode/util/flock")
 
 const FIXTURE = path.join(import.meta.dir, "fixture/codepuppy-mcp-startup-stdio.ts")
@@ -419,4 +420,25 @@ describe("#2000 F9: a later listing of a connector is never overwritten by an ea
     expect(JSON.parse(fs.readFileSync(listings, "utf8")).toolset.tools.map((item: any) => item.name)).toEqual(["write_docx"])
     expect(store.get("toolset")?.tools.map((item) => item.name)).toEqual(["write_docx"])
   })
+})
+
+// #2000 integration gate: red on 5cdd1f50e8 — the MCP App bridge read a server's tools only from its live connection, so before
+// a waiting server's first start its tool icons (and the App view and visibility of its tools) were unknown.
+describe("#2000 F9: before its first start, a waiting server's tool icons come from what it listed last time", () => {
+  const state = path.join(ROOT, "state-icons")
+  const pid = file("icons.pid")
+  const witnessPid = file("witness-6.pid")
+  const icon = { src: "data:image/png;base64,AAAA", mimeType: "image/png" }
+  const pictures = new ConfigMCP.Local({ type: "local", command: [process.execPath, FIXTURE, "--icons"], environment: { CODEPUPPY_MCP_TOOLS_FILE: toolsFile, CODEPUPPY_MCP_PID_FILE: pid } } as never)
+  fs.mkdirSync(state, { recursive: true })
+  fs.writeFileSync(path.join(state, "mcp-listings.json"), JSON.stringify({ [listingKey("pictures", pictures as never, ROOT)!]: { tools: [{ ...tool, icons: [icon] }], prompts: [], resources: [], templates: [], skills: [] } }))
+
+  testEffect(mcpLayer({ pictures, "witness-f": witness(witnessPid) }, state)).live("its icons are offered without starting it", () =>
+    Effect.gen(function* () {
+      yield* until(Effect.sync(() => (launched(witnessPid) ? true : undefined)), "boot reconcile launched the never-seen server")
+      const runtime = mcpRuntimes().find((item) => item.directory === ROOT)!
+      expect(yield* Effect.promise(() => runtime.apps.toolIcons("pictures"))).toEqual({ read_docx: [icon] })
+      expect(launched(pid)).toBe(false)
+    }),
+  )
 })

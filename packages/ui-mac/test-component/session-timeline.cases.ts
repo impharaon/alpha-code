@@ -2976,32 +2976,27 @@ describe("#568 本回合改动汇总(S2)", () => {
     })
   }
 
-  test("汇总头(计数+徽标)默认折叠;展开出文件行,点击经 openFile 联动;intent 缺席行降级纯展示", async () => {
+  // #timeline-rich-blocks「本轮产出」:回合下面直接是一排文件卡(名字 + 增删行数),不用先展开;点一下在右栏预览里打开,
+  // 宿主没接预览时跳审查页签,两个都没有就只展示。v0.3.4:一条默认折叠的「本回合改动 · N 个文件」汇总条,展开才有文件行。
+  test("本轮产出:文件卡直接可见,点开走预览(没有预览走审查);入口缺席降级纯展示", async () => {
     const host = mount()
     runtime.setTimelineIntentsEnabled(true)
     runtime.setTimelineRows(diffsumRows())
     await flush()
 
-    const diffsum = host.querySelector("[data-codepuppy-timeline-row='diffsum']")!
-    const head = diffsum.querySelector<HTMLButtonElement>(".a-diffsum-head")!
-    expect(head.textContent).toContain("本回合改动 · 2 个文件")
-    expect(head.textContent).toContain("+104")
-    expect(head.textContent).toContain("−2")
-    expect(head.getAttribute("aria-expanded")).toBe("false")
-    expect(diffsum.querySelector(".a-diffsum-body")).toBeNull()
-
-    head.click()
-    await flush()
-    const rows = [...diffsum.querySelectorAll<HTMLButtonElement>("button.a-diffsum-row")]
-    expect(rows).toHaveLength(2)
-    expect(rows[1]!.textContent).toContain("button.css")
-    rows[0]!.click()
-    expect(runtime.getIntentLog().openFile).toEqual([{ path: "AGENTS.md" }])
+    const files = host.querySelector("[data-codepuppy-timeline-row='diffsum']")!
+    expect(files.querySelector(".turn-files-h")?.textContent).toBe("本轮产出")
+    const pills = [...files.querySelectorAll<HTMLButtonElement>("button.ui-filepill")]
+    expect(pills.map((pill) => pill.textContent)).toEqual(["AGENTS.md+96", "button.css+8−2"])
+    expect(pills[1]!.getAttribute("aria-label")).toBe("打开 codepuppy-ui/button.css")
+    pills[1]!.click()
+    expect(runtime.getIntentLog().openWorkspaceFile).toEqual([{ path: "codepuppy-ui/button.css" }])
+    expect(runtime.getIntentLog().openFile ?? []).toEqual([])
 
     runtime.setTimelineIntentsEnabled(false)
     await flush()
-    expect(diffsum.querySelector("button.a-diffsum-row")).toBeNull()
-    expect(diffsum.querySelectorAll("div.a-diffsum-row")).toHaveLength(2)
+    expect(files.querySelector("button.ui-filepill")).toBeNull()
+    expect(files.querySelectorAll("span.ui-filepill")).toHaveLength(2)
   })
 })
 

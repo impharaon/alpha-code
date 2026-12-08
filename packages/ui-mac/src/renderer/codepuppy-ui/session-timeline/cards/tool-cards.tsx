@@ -855,59 +855,44 @@ export function ToolStepDetail(props: { part: ToolPart }) {
   )
 }
 
-// ── 本回合改动汇总(S2,design §④ .diffsum 帧) ────────────────────────────
+// ── 本轮产出(#timeline-rich-blocks / #topbar-activity `.turn-files`):这一回合改过的文件,每个一枚文件卡 ──
+// 名字 + 增删行数;点一下在右栏唯一预览里打开(宿主没接预览时跳到审查页签;两个都没有就只展示)。同名文件写出完整路径
+// 才分得开;完整路径也给读屏。
 export function TurnDiffSummaryRow(props: { row: Extract<TimelineRow, { kind: "diffsum" }> }) {
   const intents = useTimelineIntents()
-  const [open, setOpen] = createSignal(false)
+  const open = () => intents.openWorkspaceFile ?? intents.openFile
+  const shownName = (path: string) => {
+    const name = basenameOf(path)
+    return props.row.files.filter((other) => basenameOf(other.file) === name).length > 1 ? path : name
+  }
   const fileInner = (file: { file: string; additions: number; deletions: number }) => (
     <>
       <svg viewBox="0 0 24 24" aria-hidden="true">
         <path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z" />
         <path d="M14 3v6h6" />
       </svg>
-      <span class="a-tc-file-dir">{dirnameOf(file.file)}</span>
-      <span class="a-tc-file-name">{basenameOf(file.file)}</span>
+      <span class="ellipsis">{shownName(file.file)}</span>
       <StatBadge stat={{ additions: file.additions, deletions: file.deletions }} />
     </>
   )
   return (
-    <section class="a-tl-row a-diffsum" data-codepuppy-timeline-row="diffsum" data-open={open() ? "true" : undefined}>
-      <button type="button" class="a-diffsum-head" aria-expanded={open()} onClick={() => setOpen((value) => !value)}>
-        <span class="a-diffsum-ico" aria-hidden="true">
-          <svg viewBox="0 0 24 24">
-            <circle cx="6" cy="6" r="2.4" />
-            <circle cx="6" cy="18" r="2.4" />
-            <circle cx="18" cy="9" r="2.4" />
-            <path d="M6 8.4v7.2M18 11.4a6 6 0 0 1-6 6H8.4" />
-          </svg>
-        </span>
-        <b>{t("codepuppy.timeline.turnDiffs", { count: props.row.files.length })}</b>
-        <StatBadge stat={{ additions: props.row.additions, deletions: props.row.deletions }} />
-        {chevron()}
-      </button>
-      <Show when={open()}>
-        <div class="a-diffsum-body">
-          <For each={props.row.files}>
-            {(file) => (
-              <Show when={intents.openFile} fallback={<div class="a-diffsum-row">{fileInner(file)}</div>}>
-                <button
-                  type="button"
-                  class="a-diffsum-row"
-                  aria-label={t("codepuppy.session.filesOpenInReview")}
-                  onClick={() => intents.openFile!({ path: file.file })}
-                >
+    <section class="a-tl-row a-turn-files" data-codepuppy-timeline-row="diffsum" aria-label={t("codepuppy.timeline.turnFiles")}>
+      <div class="turn-files-h">{t("codepuppy.timeline.turnFiles")}</div>
+      <div class="turn-files">
+        <For each={props.row.files}>
+          {(file) => (
+            <Show when={open()} fallback={<span class="ui-filepill">{fileInner(file)}</span>}>
+              {(openFile) => (
+                <button type="button" class="ui-filepill" aria-label={`${t("codepuppy.timeline.turnFilesOpen")} ${file.file}`} onClick={() => openFile()({ path: file.file })}>
                   {fileInner(file)}
-                  <svg class="a-diffsum-go" viewBox="0 0 24 24" aria-hidden="true">
-                    <path d="M15 3h6v6M10 14L21 3" />
-                  </svg>
                 </button>
-              </Show>
-            )}
-          </For>
-          <Show when={props.row.truncated}>
-            <TruncatedNote />
-          </Show>
-        </div>
+              )}
+            </Show>
+          )}
+        </For>
+      </div>
+      <Show when={props.row.truncated}>
+        <TruncatedNote />
       </Show>
     </section>
   )

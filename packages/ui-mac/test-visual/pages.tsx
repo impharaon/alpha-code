@@ -208,6 +208,31 @@ function sessionRows(): TimelineRow[] {
   })
 }
 
+// #timeline-rich-blocks「本轮产出」:一个结束的回合,改过四个文件(一个名字很长,两个同名在不同目录)。
+function turnFilesRows(): TimelineRow[] {
+  const t0 = now - 300_000
+  const user = {
+    ...msgUser("u_tf", t0),
+    summary: {
+      diffs: [
+        { file: "CHANGELOG.md", additions: 42, deletions: 3 },
+        { file: "docs/reports/2026-q4-quarterly-business-review-with-regional-breakdown-final.md", additions: 210, deletions: 0 },
+        { file: "src/pages/index.ts", additions: 6, deletions: 1 },
+        { file: "src/config/index.ts", additions: 12, deletions: 0 },
+      ],
+    },
+  }
+  const parts: Record<string, unknown[]> = {
+    u_tf: [text("tu_tf", "u_tf", "根据本周合并的拉取请求写发布说明。")],
+    a_tf: [text("ta_tf", "a_tf", "已经写好发布说明。")],
+  }
+  return projectTimelineRows({
+    messages: [user, msgAsst("a_tf", "u_tf", t0 + 1000, t0 + 45_000)] as never,
+    partsOf: (id: string) => (parts[id] ?? []) as never,
+    status: "idle",
+  })
+}
+
 function installRows(): TimelineRow[] {
   const mk = (id: string, status: "running" | "error", name: string) => ({
     u: msgUser(`u_${id}`, now - 60_000),
@@ -280,7 +305,7 @@ function Chrome(props: { title: string; sidebar?: boolean; side?: JSX.Element; c
 function Session(): JSX.Element {
   const [sid] = createSignal("ses_1")
   const [dir] = createSignal("/Users/me/orbit-web")
-  const rows = scene === "install-card" ? installRows() : sessionRows()
+  const rows = scene === "install-card" ? installRows() : scene === "turn-files" ? turnFilesRows() : sessionRows()
   return (
     <Chrome title={scene === "install-card" ? "新对话" : "orbit-web / 把定价表改成从配置读取"} sidebar>
       <div class="pv-thread">

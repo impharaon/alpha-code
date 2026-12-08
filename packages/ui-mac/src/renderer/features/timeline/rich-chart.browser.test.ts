@@ -72,3 +72,44 @@ test("图表关键数字:四格一行、在外框内、读得全、在图上方;
     await page.close()
   }
 }, 60_000)
+
+// #timeline-rich-blocks「本轮产出」:回合下面一排文件卡,高 36、横排可换行;长名字在卡内省略、增删行数仍看得见;同名文件
+// 写出路径分得开。场景 turn-files = 生产 SessionTimelineView + 生产 CSS。v0.3.4:是一条折叠的「本回合改动」汇总条。
+test("本轮产出:文件卡横排、长名字卡内省略且增删数可见、同名文件写出路径", async () => {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, locale: "zh-CN" })
+  try {
+    await page.goto(`${base}pages.html?scene=turn-files`, { waitUntil: "networkidle" })
+    await page.waitForFunction(() => (window as unknown as { __harnessReady?: boolean }).__harnessReady === true)
+    await page.locator(".turn-files .ui-filepill").nth(3).waitFor()
+    const read = await page.evaluate(() => {
+      const box = (el: Element | null) => {
+        const r = el!.getBoundingClientRect()
+        return { top: r.top, bottom: r.bottom, left: r.left, right: r.right, height: r.height, width: r.width }
+      }
+      const row = document.querySelector(".turn-files")!
+      return {
+        title: document.querySelector(".turn-files-h")?.textContent,
+        row: box(row),
+        pills: [...row.querySelectorAll(".ui-filepill")].map((pill) => {
+          const name = pill.querySelector(".ellipsis") as HTMLElement
+          const stat = pill.querySelector(".a-tc-stat")
+          return { name: name.textContent, clipped: name.scrollWidth > name.clientWidth, box: box(pill), stat: stat ? box(stat) : null }
+        }),
+      }
+    })
+    expect(read.title).toBe("本轮产出")
+    expect(read.pills.map((pill) => pill.name)).toEqual(["CHANGELOG.md", "2026-q4-quarterly-business-review-with-regional-breakdown-final.md", "src/pages/index.ts", "src/config/index.ts"])
+    for (const pill of read.pills) {
+      expect(pill.box.height, `${pill.name}:卡高不对`).toBeCloseTo(36, 0)
+      expect(pill.box.right, `${pill.name}:卡出了这一排`).toBeLessThanOrEqual(read.row.right + 0.5)
+      expect(pill.stat!.right, `${pill.name}:增删数被挤出卡外`).toBeLessThanOrEqual(pill.box.right)
+      expect(pill.stat!.width, `${pill.name}:增删数没显示`).toBeGreaterThan(0)
+    }
+    const long = read.pills[1]!
+    expect(long.clipped, "长名字没有省略").toBe(true)
+    expect(long.box.width).toBeLessThanOrEqual(280.5)
+    expect(read.pills[0]!.box.top, "第一张卡与第二张卡没排在一行").toBeCloseTo(read.pills[1]!.box.top, 0)
+  } finally {
+    await page.close()
+  }
+}, 60_000)

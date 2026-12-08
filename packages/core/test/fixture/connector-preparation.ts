@@ -1,3 +1,4 @@
+// north-star:codepuppy-owned (#1760: Code Puppy's own preparation fixture; origin/dev never had this path)
 // Isolated Host for module integration. npm normalization/capture/binding and Location
 // IO are real; controlled processes replace only application-owned CLI dispatch and Python probes.
 import path from "node:path"
@@ -46,6 +47,8 @@ const progress: Record<string, { stage: string; value: PreparationProgress }[]> 
 const begun: string[] = [], ended: string[] = []
 const installs: ChildProcess.StandardCommand["args"][] = []
 let downloads = 0, pythonInstalls = 0, installCount = 0, aborted = 0
+/** #2000 F4: how many times the Location environment was read (the node probe every preparation starts with). */
+let environmentReads = 0
 let recovering = false
 let late: ((received: number, total: number) => void) | undefined
 let resolveLate: (() => void) | undefined
@@ -84,6 +87,7 @@ const layer = Layer.effect(Environment.Service, Effect.gen(function* () {
       }
       return yield* current.spawner.spawn(ChildProcess.make(process.execPath, ["-e", "process.stdout.write(process.argv[1]+'\\n')", python], command.options))
     }
+    if (command.command === launchers.node && command.args.includes("process.stdout.write(JSON.stringify(process.env))")) environmentReads++
     let options = command.options
     let installing = false
     if (command.command === launchers.node && options.stdin && typeof options.stdin === "object" && "stream" in options.stdin) {
@@ -202,4 +206,4 @@ const result = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
 })).pipe(Effect.provide(layer), Effect.provideService(References.MinimumLogLevel, "None")))
 assert.deepEqual([...begun].sort(), [...ended].sort())
 assert.ok(!existsSync(path.join(root, "tmp")) || readdirSync(path.join(root, "tmp")).length === 0)
-console.log(JSON.stringify({ ...result, installCount, pythonInstalls, downloads, progress: Object.fromEntries(Object.entries(progress).map(([key, value]) => [key, value.length])), begun, ended }))
+console.log(JSON.stringify({ ...result, installCount, pythonInstalls, downloads, environmentReads, progress: Object.fromEntries(Object.entries(progress).map(([key, value]) => [key, value.length])), begun, ended }))

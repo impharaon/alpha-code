@@ -1896,8 +1896,14 @@ async function preparationTransaction(scenario: string) {
   const child = Bun.spawn([process.execPath, new URL("./fixture/connector-preparation.ts", import.meta.url).pathname, JSON.stringify({ root: input.root, scenario, launchers: input.launchers, version: input.version, source: path.join(input.prefix, "node_modules/semver") })], { stdout: "pipe", stderr: "pipe" })
   const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()])
   expect({ code, stderr }).toEqual({ code: 0, stderr: "" })
-  return JSON.parse(stdout) as { cached?: boolean; merged?: boolean; cancelled?: boolean; recovered?: boolean; installCount: number; downloads: number; pythonInstalls: number; failure?: { kind: string; host?: string; port?: number }; progress: Record<string, number>; begun: string[]; ended: string[] }
+  return JSON.parse(stdout) as { cached?: boolean; merged?: boolean; cancelled?: boolean; recovered?: boolean; installCount: number; downloads: number; pythonInstalls: number; environmentReads: number; failure?: { kind: string; host?: string; port?: number }; progress: Record<string, number>; begun: string[]; ended: string[] }
 }
+
+// #2000 F4: a connector started again in the same engine (another attempt, another folder of the same launch shape) does
+// not re-measure what its first preparation measured. Red on 08c18a2c30: every preparation spawns the environment probe again.
+test("a second preparation in the same engine reads the Location environment only once", async () => {
+  expect(await preparationTransaction("plain")).toMatchObject({ cached: true, environmentReads: 1 })
+})
 
 test("connector preparation repairs missing Python and a damaged standard library", async () => {
   for (const scenario of ["damaged-python", "damaged-stdlib"]) {

@@ -24,6 +24,11 @@ import { classifyStartFailure } from "./codepuppy-startup.js"
 import { KeyedMutex } from "../effect/keyed-mutex.js"
 
 const preparationLocks = KeyedMutex.makeUnsafe<string>()
+// #2000 F4: what a launch check found stays true for this engine process (one sidecar generation): the environment a
+// connector inherits in a folder, and that a folder is a git work tree. Both are still measured on the Location's own
+// execution plane, once; only a positive git answer is kept, so a folder that becomes a repository is seen next time.
+const inheritedEnvironments = new Map<string, Record<string, string>>()
+const gitWorkTrees = new Set<string>()
 const preparationListeners = new Map<string, Set<typeof ConnectorPreparationProgress.Service>>()
 const PreparedPython = Schema.Struct({ schema: Schema.Literal(1), pinSet: Schema.String, id: Schema.String, path: Schema.String })
 
@@ -82,16 +87,25 @@ export function prepareConnectorLaunch(input: {
       yield* location.files.mkdir(launchers.runtimeRoot)
       for (const directory of new Set(["TMPDIR", "TMP", "TEMP", "XDG_CACHE_HOME", "XDG_DATA_HOME", "UV_PYTHON_BIN_DIR"].flatMap(key => launchers.environment[key] ? [launchers.environment[key]!] : []))) yield* location.files.mkdir(directory)
       const egress = yield* Effect.acquireRelease(Effect.tryPromise({ try: () => host.beginEgress(input.identity), catch: launchFailure }), () => Effect.sync(() => host.endEgress(input.identity)))
-      const inherited = yield* run(ChildProcess.make(launchers.node, ["--input-type=commonjs", "-e", "process.stdout.write(JSON.stringify(process.env))"], { cwd: input.cwd, env: { ...launchers.environment, NODE_OPTIONS: "", PYTHONHOME: "", PYTHONPATH: "", VIRTUAL_ENV: "" }, extendEnv: true }))
-      if (inherited.exitCode !== 0) return yield* Effect.fail({ kind: "unknown", detail: inherited.stderr } as const)
-      const base = yield* Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Record(Schema.String, Schema.String)))(inherited.stdout).pipe(Effect.mapError((): ConnectorLaunchFailure => ({ kind: "unknown", detail: "Could not read the Location environment" })))
+      const inheritedKey = JSON.stringify([input.cwd, launchers.node, launchers.environment])
+      const base = inheritedEnvironments.get(inheritedKey) ?? (yield* Effect.gen(function* () {
+        const inherited = yield* run(ChildProcess.make(launchers.node, ["--input-type=commonjs", "-e", "process.stdout.write(JSON.stringify(process.env))"], { cwd: input.cwd, env: { ...launchers.environment, NODE_OPTIONS: "", PYTHONHOME: "", PYTHONPATH: "", VIRTUAL_ENV: "" }, extendEnv: true }))
+        if (inherited.exitCode !== 0) return yield* Effect.fail({ kind: "unknown", detail: inherited.stderr } as const)
+        const read = yield* Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Record(Schema.String, Schema.String)))(inherited.stdout).pipe(Effect.mapError((): ConnectorLaunchFailure => ({ kind: "unknown", detail: "Could not read the Location environment" })))
+        inheritedEnvironments.set(inheritedKey, read)
+        return read
+      }))
       const environment = (key: string, python?: string) => connectorRunnerEnvironment({ runner: input.runner, launchers, key, python, inherited: base, declared: { ...input.environment, ...egress.proxyEnvironment }, packageBins: [] })
       const initial = environment("0".repeat(64))
       if (input.runtimeDep.runtimeDep.includes("git")) {
         const git = input.runtimeDep.executables.git
         if (!git) return yield* Effect.fail({ kind: "dependency", program: "git" } as const)
-        const result = yield* run(ChildProcess.make(git, ["-C", input.cwd, "rev-parse", "--is-inside-work-tree"], { cwd: input.cwd, env: { ...initial, LC_ALL: "C" }, extendEnv: false }))
-        if (result.exitCode !== 0) return yield* Effect.fail(/not a git repository/i.test(result.stderr) ? { kind: "workspace", reason: "not-git" } as const : { kind: "unknown", detail: result.stderr } as const)
+        const workTree = JSON.stringify([git, input.cwd])
+        if (!gitWorkTrees.has(workTree)) {
+          const result = yield* run(ChildProcess.make(git, ["-C", input.cwd, "rev-parse", "--is-inside-work-tree"], { cwd: input.cwd, env: { ...initial, LC_ALL: "C" }, extendEnv: false }))
+          if (result.exitCode !== 0) return yield* Effect.fail(/not a git repository/i.test(result.stderr) ? { kind: "workspace", reason: "not-git" } as const : { kind: "unknown", detail: result.stderr } as const)
+          gitWorkTrees.add(workTree)
+        }
       }
       report("python", { unit: "activity", detail: "Preparing pinned Python" })
       const pythonReceipt = path.join(launchers.runtimeRoot, "python", canonicalJsonDigest({ pinSet: launchers.pinSet, id: launchers.pythonFileId }).slice("sha256:".length) + ".json")

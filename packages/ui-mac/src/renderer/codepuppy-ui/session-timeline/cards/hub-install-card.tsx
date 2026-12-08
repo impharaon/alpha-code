@@ -81,12 +81,19 @@ export function HubInstallCard(props: { row: HubInstallRow }) {
   // 「去授权」在对话里一次点击就走当前文件夹的那一份登录(浏览器打开授权页);在跑时按钮原地转圈,没完成就说一句。
   const [signingIn, setSigningIn] = createSignal(false)
   const [signInFailed, setSignInFailed] = createSignal(false)
+  // 点过的「重连 / 重试」(Codex 审查 #2000-4):请求在途或投影还在连就一直留在原处转圈 —— 投影进入「正在连接」后
+  // 状态词里已没有这个动作,按钮也不能跟着消失;落定后换成真实结果,没连上就在卡上说一句。
+  const [held, setHeld] = createSignal<{ label: string; kind: ExtensionProblemAction }>()
+  const [heldInFlight, setHeldInFlight] = createSignal(false)
+  const [reconnectFailed, setReconnectFailed] = createSignal(false)
   createEffect(
     on(
       () => props.row.install,
       (call) => {
         setFacts({ record: null })
         setSignInFailed(false)
+        setHeld(undefined)
+        setReconnectFailed(false)
         setRefreshFacts(() => async () => {})
         if (call.operation === "search" || (!call.requestId && !call.packageId)) return
         let alive = true
@@ -187,11 +194,32 @@ export function HubInstallCard(props: { row: HubInstallRow }) {
       pill: word ? { tone: word.tone, text: word.text } : undefined,
       lines: presentation.notRunning.map((item) => `${safeText(item.sourceName)}：${t(item.reasonKey)}`),
       source: t(presentation.sourceKey),
-      action: problem && projection ? { label: problem.action.label, run: () => runAction(projection, problem.action.kind, section) } : undefined,
+      action: projection && (held() ?? problem?.action) ? { label: (held() ?? problem!.action).label, run: () => runAction(projection, (held() ?? problem!.action).kind, section) } : undefined,
       view: () => openPackageManagement(pack.packageId, section),
     }
   })
 
+  createEffect(() => {
+    if (held() && !heldInFlight() && !settling(facts().projection)) setHeld(undefined)
+  })
+  const reconnectHere = async (projection: ExtensionStatusProjectionV1, action: { label: string; kind: ExtensionProblemAction }) => {
+    if (held()) return
+    // 先标在途再钉住 —— 否则钉住的那一刻在途还是假,上面的 effect 立刻把它放下。
+    setHeldInFlight(true)
+    setHeld(action)
+    setReconnectFailed(false)
+    const key = { packageId: projection.packageId, scopeKey: projection.scopeKey }
+    const tripped = action.kind === "retry" && projection.components.some((component) => component.loaded === "tripped")
+    try {
+      const ok = await (tripped ? extIpc.hostCode.recover({ ...key, action: "retry" }) : (extensionsIpc()?.reconnect(key) ?? Promise.resolve({ ok: false })))
+        .then((result) => result.ok)
+        .catch(() => false)
+      if (!ok) setReconnectFailed(true)
+      await refreshFacts()()
+    } finally {
+      setHeldInFlight(false)
+    }
+  }
   const signIn = async (authenticate: (name: string) => Promise<{ ok: boolean }>, connector: string) => {
     if (signingIn()) return
     setSigningIn(true)
@@ -210,6 +238,7 @@ export function HubInstallCard(props: { row: HubInstallRow }) {
     const authenticate = intents.authenticateMcp
     const connector = projection.components.find((component) => component.kind === "mcp" && component.name && (component.auth.kind === "needs_auth" || component.auth.kind === "auth_expired"))?.name
     if (kind === "authorize" && authenticate && connector) return void signIn(authenticate, connector)
+    if (kind === "reconnect" || kind === "retry") return void reconnectHere(projection, { label: extensionStatusWord(projection)?.problem?.action.label ?? held()?.label ?? "", kind })
     // 填写密钥、授权配置出错等:打开定制中心里那一个对话框。
     void runExtensionProblemAction(projection, kind, { section })
   }
@@ -246,6 +275,9 @@ export function HubInstallCard(props: { row: HubInstallRow }) {
             <Show when={signInFailed()}>
               <small role="alert">{t("codepuppy.ext.mcpAuthFailed")}</small>
             </Show>
+            <Show when={reconnectFailed() && !held()}>
+              <small role="alert">{t("codepuppy.ext.reconnectFailed")}</small>
+            </Show>
           </span>
           <Show when={card().pill}>
             {(pill) => (
@@ -258,7 +290,7 @@ export function HubInstallCard(props: { row: HubInstallRow }) {
             <span class="acts">
               <Show when={card().action}>
                 {(action) => (
-                  <Button size="xs" variant="secondary" data-install-action="" loading={signingIn()} onClick={() => action().run()}>
+                  <Button size="xs" variant="secondary" data-install-action="" loading={signingIn() || !!held()} onClick={() => action().run()}>
                     {action().label}
                   </Button>
                 )}

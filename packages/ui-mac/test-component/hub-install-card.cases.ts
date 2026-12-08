@@ -429,3 +429,41 @@ test("安装卡:来源是不认识的值时不写来源行(不把原值露给用
   expect(host.querySelector(".ui-prov")).toBeNull()
   expect(host.textContent).not.toContain("constructor")
 })
+
+// Codex 审查 #2000-4:对话里的安装卡上点「重连」—— 投影进入「正在连接」后状态词里已没有这个动作,按钮也不能消失;
+// 一直在原处转圈,落定后换成真实结果,没连上就在卡上说一句。
+test("#2000 重连 on the card stays in place and busy while the tools connect, then shows the real result in place", async () => {
+  const h = harness(committed())
+  const disconnected = (operation?: string) => status(operation ? "connecting" : "authorized_disconnected", { operation, displayName: "Docs", components: [mcp("docs", { kind: "authenticated" }, operation ? { kind: "connecting" } : { kind: "disconnected", canReconnect: true })] })
+  h.change({ projections: [disconnected()] })
+  const reconnects: unknown[] = []
+  let settle!: (ok: boolean) => void
+  Object.assign((window as unknown as { api: { extensions: Record<string, unknown> } }).api.extensions, {
+    reconnect: (input: unknown) => {
+      reconnects.push(input)
+      return new Promise((resolve) => (settle = (ok) => resolve(ok ? { ok: true } : { ok: false, code: "not_found" })))
+    },
+  })
+  const host = mount(row())
+  await flush()
+  const button = () => host.querySelector<HTMLButtonElement>("[data-install-action]")
+  expect(button()?.textContent).toBe("重连")
+  button()!.click()
+  await flush()
+  expect(reconnects).toEqual([{ packageId: PACKAGE_ID, scopeKey: "" }])
+  // main 把它投影成「正在连接」:状态词里没有动作了,被点的按钮仍在原处转圈。
+  h.change({ projections: [disconnected("reconnecting")] })
+  await flush()
+  expect(word(host)).toBe("正在连接工具")
+  expect(button()?.textContent).toBe("重连")
+  expect(button()?.getAttribute("aria-busy")).toBe("true")
+  // 没连上:投影回到「工具未连接」,按钮放下,卡上说一句。
+  h.change({ projections: [disconnected()] }, false)
+  settle(false)
+  await flush()
+  await flush()
+  expect(word(host)).toBe("工具未连接")
+  expect(button()?.getAttribute("aria-busy")).toBeNull()
+  expect(host.querySelector('[role="alert"]')?.textContent).toBe("没有连上，请稍后再试")
+  expect(document.querySelector("[data-top-level-page='hub']")).toBeNull()
+})

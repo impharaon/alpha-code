@@ -10,6 +10,7 @@ const official: BuildIdentity = {
   origin: "release",
   os: "macOS 15.3",
   arch: "arm64",
+  engine: "2.2.5",
 }
 
 test("BR-02:规格示例那一行逐字相等", () => {
@@ -22,7 +23,7 @@ test("AC-03:取不到的字段写「未知」,其余照常,不省略不编造", 
   expect(formatBuildIdentity({ ...official, commit: "" })).toBe(
     "Code Puppy 0.1.26 · 正式 · 未知 · 2026-11-05 · 正式发布 · macOS 15.3 arm64",
   )
-  expect(formatBuildIdentity({ version: "", channel: "", commit: "", date: "", origin: "", os: "", arch: "" })).toBe(
+  expect(formatBuildIdentity({ version: "", channel: "", commit: "", date: "", origin: "", os: "", arch: "", engine: "" })).toBe(
     "Code Puppy 未知 · 未知 · 未知 · 未知 · 本机构建 · 未知",
   )
 })

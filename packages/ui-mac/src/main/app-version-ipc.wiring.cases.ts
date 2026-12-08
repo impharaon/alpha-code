@@ -45,7 +45,7 @@ test("app-version IPC 返回 app.getVersion() 的实时值(换掉真源 ⇒ 返�
 process.env.OPENCODE_CHANNEL = "prod"
 const { registerBuildIdentityIpcHandler } = await import("./build-identity-ipc")
 
-const BUILD_ENV = ["CODEPUPPY_BUILD_COMMIT", "CODEPUPPY_BUILD_DATE", "CODEPUPPY_BUILD_ORIGIN"] as const
+const BUILD_ENV = ["CODEPUPPY_BUILD_COMMIT", "CODEPUPPY_BUILD_DATE", "CODEPUPPY_BUILD_ORIGIN", "CODEPUPPY_ENGINE_VERSION"] as const
 async function identityHandler() {
   registerBuildIdentityIpcHandler()
   const handler = handlers.get("build-identity")
@@ -60,6 +60,7 @@ test("AC-01:build-identity 返回运行中这个包的实时事实,复制行逐�
   process.env.CODEPUPPY_BUILD_COMMIT = "abc1234"
   process.env.CODEPUPPY_BUILD_DATE = "2026-11-12"
   process.env.CODEPUPPY_BUILD_ORIGIN = "release"
+  process.env.CODEPUPPY_ENGINE_VERSION = "2.2.5"
   const first = await read()
   expect(first.version).toBe("1.2.3-first")
   expect(first.channel).toBe("prod")
@@ -68,6 +69,8 @@ test("AC-01:build-identity 返回运行中这个包的实时事实,复制行逐�
   expect(first.origin).toBe("release")
   expect(first.os.endsWith(" 15.3.1")).toBe(true)
   expect(first.arch).toBe(process.arch)
+  // #2000:内核版本来自构建期 define,只上「版本」卡,不进复制的那一行。
+  expect(first.engine).toBe("2.2.5")
   expect(formatBuildIdentity(first)).toBe(
     `Code Puppy 1.2.3-first · 正式 · abc1234 · 2026-11-12 · 正式发布 · ${first.os} ${process.arch}`,
   )
@@ -93,14 +96,14 @@ test("AC-03:取不到构建提交(源码直跑)⇒ 「未知」,其余字段照�
   expect(line.startsWith("Code Puppy 7.7.7 · 正式 · 未知 · 未知 · 本机构建 · ")).toBe(true)
 })
 
-test("AC-04:返回的键恰为约定的七个,值里没有用户名/家目录/账号/项目名", async () => {
+test("AC-04:返回的键恰为约定的八个(#2000 加了内核版本),值里没有用户名/家目录/账号/项目名", async () => {
   const read = await identityHandler()
   process.env.HOME = "/Users/sentinel-user-ac237"
   process.env.USER = "sentinel-user-ac237"
   process.env.LOGNAME = "sentinel-user-ac237"
   process.env.CODEPUPPY_BUILD_COMMIT = "abc1234"
   const id = await read()
-  expect(Object.keys(id).sort()).toEqual(["arch", "channel", "commit", "date", "origin", "os", "version"])
+  expect(Object.keys(id).sort()).toEqual(["arch", "channel", "commit", "date", "engine", "origin", "os", "version"])
   for (const text of [JSON.stringify(id), formatBuildIdentity(id)]) {
     expect(text).not.toContain("sentinel")
     expect(text).not.toContain("/Users/")

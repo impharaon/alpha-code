@@ -993,7 +993,7 @@ describe("运行环境 → WSL 设置(spec 设置能力保留映射「WSL」)", 
         installOrUpdate: async () => ({ ok: true }),
         onChange: () => () => {},
       },
-      buildIdentity: async () => ({ version: "0.3.5", channel: "prod", commit: "abc1234", date: "2026-12-08", origin: "release", os: "macOS 15.3", arch: "arm64" }),
+      buildIdentity: async () => ({ version: "0.3.5", channel: "prod", commit: "abc1234", date: "2026-12-08", origin: "release", os: "macOS 15.3", arch: "arm64", engine: "2.2.5" }),
     })
     mount(() => RuntimesSettings({}))
     await flush(30)
@@ -1005,7 +1005,8 @@ describe("运行环境 → WSL 设置(spec 设置能力保留映射「WSL」)", 
     expect(text(host.querySelector('[data-runtime="libreoffice"]'))).toContain("版本 24.8 · 412 MB")
     expect(text(host.querySelector('[data-runtime="sensevoice"]'))).toContain("版本 2024-07-17 · 230 MB")
     const card = host.querySelector("[data-version-card]")!
-    expect([...card.querySelectorAll("dt, dd")].map(text)).toEqual(["Code Puppy", "0.3.5 · 正式版", "构建", "2026-12-08 · macOS 15.3 arm64"])
+    // #2000 样张 #settings-memory-storage「版本」卡:Code Puppy / 构建 / 内核(随包引擎的版本)。
+    expect([...card.querySelectorAll("dt, dd")].map(text)).toEqual(["Code Puppy", "0.3.5 · 正式版", "构建", "2026-12-08 · macOS 15.3 arm64", "内核", "2.2.5"])
     click(byText(card, "button", "复制"))
     await flush(5)
     expect(copied).toEqual(["Code Puppy 0.3.5 · 正式 · abc1234 · 2026-12-08 · 正式发布 · macOS 15.3 arm64"])

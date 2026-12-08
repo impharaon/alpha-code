@@ -138,7 +138,7 @@ export function RuntimesPage(props: { onOpenSettings?: (id: RuntimeId) => void }
 
 const CHANNEL: Record<string, string> = { prod: "正式版", dev: "开发版" }
 
-/** 「版本」卡:版本与渠道、构建日期与系统;「复制」给出完整的一行(报问题时贴它)。 */
+/** 「版本」卡:版本与渠道、构建日期与系统、内核(随包引擎)版本;「复制」给出完整的一行(报问题时贴它)。 */
 export function VersionCard() {
   const [identity] = createResource(async () => {
     try {
@@ -165,6 +165,7 @@ export function VersionCard() {
               items={[
                 { label: "Code Puppy", value: [value().version, CHANNEL[value().channel] ?? value().channel].filter(Boolean).join(" · ") },
                 { label: "构建", value: [value().date, [value().os, value().arch].filter(Boolean).join(" ")].filter(Boolean).join(" · ") || "未知" },
+                { label: "内核", value: value().engine || "未知" },
               ]}
             />
             <Button variant="ghost" size="sm" icon={copied() ? "check" : "copy"} onClick={() => copy(value())}>

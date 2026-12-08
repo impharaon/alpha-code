@@ -2479,6 +2479,9 @@ test("#2000 install: only the clicked card shades with 正在安装; a missing k
   mount("connectors")
   const card = (id: string) => q(`[data-package-card='${id}']`)
   await waitFor(() => expect(card("package:other-tool")).toBeInstanceOf(HTMLElement))
+  // 样张 #hub-stage-install:装上的那一张留在目录里它原来的位置,不挪去别的组。
+  const placeOf = (id: string) => { const node = q(`[data-package-card='${id}'], [data-installed-package='${id}']`)!; return [node.closest("[data-group]")?.getAttribute("data-group"), [...node.parentElement!.children].indexOf(node)] }
+  const before = placeOf("package:github-official")
   click(q("button[data-iact]", card("package:github-official")!))
   await waitFor(() => expect(calls.installPackage).toEqual(["package:github-official"]))
   // 只有被点的那一张进入安装:加深底色,按钮的位置是「正在安装」。
@@ -2504,9 +2507,26 @@ test("#2000 install: only the clicked card shades with 正在安装; a missing k
   const row = () => q("[data-installed-package='package:github-official']")
   await waitFor(() => expect(q("[data-status-word]", row()!)?.textContent).toBe("待配置"))
   expect(q("[data-package-stage-action='configure']", row()!)?.textContent).toBe("填写密钥")
+  expect(placeOf("package:github-official")).toEqual(before)
+  expect(q("[data-group='installed']")).toBeNull()
   click(q("[data-package-stage-action='configure']", row()!))
   await waitFor(() => expect(q("[data-stage-api-key='package:github-official']")).toBeInstanceOf(HTMLElement))
   expect(q("[data-package-detail]")).toBeNull()
+})
+
+// 样张 #shell-hub / #hub-stage-install:连接器页只有目录分组;目录里列着的已装项在它的分类里原位显示(名称、状态与 ⋯),
+// 目录里没有位置的(自己添加的)才在「已安装」组里。
+test("#2000 an installed catalog connector stays in its catalog group; only what the catalog does not list sits under 已安装", async () => {
+  reset()
+  receipts = twoConnectors()
+  mount("connectors")
+  const groupOf = (selector: string) => q(selector)?.closest("[data-group]")?.getAttribute("data-group")
+  await waitFor(() => expect(q("[data-installed-row='mcp:markitdown']")).toBeInstanceOf(HTMLElement))
+  expect(groupOf("[data-installed-row='mcp:markitdown']")).toBe("office")
+  expect(q("[data-entry='mcp:markitdown']")).toBeNull()
+  expect(q("[data-installed-row='mcp:markitdown'] [data-more]")).toBeInstanceOf(HTMLElement)
+  expect(groupOf("[data-installed-row='mcp:notes-mcp']")).toBe("installed")
+  expect(qa("[data-group='installed'] [data-installed-row]").map((node) => node.getAttribute("data-installed-row"))).toEqual(["mcp:notes-mcp"])
 })
 
 // #2000 UX-13:「系统」里的确认与编辑都在应用内的对话框里,不弹系统框;出厂技能都显示中文名。

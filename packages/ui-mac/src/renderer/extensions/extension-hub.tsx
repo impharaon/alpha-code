@@ -1045,7 +1045,6 @@ export function ExtensionHub(props: {
     }
     return CAT_ORDER.filter((c) => map.has(c)).map((c) => ({ cat: c as string, items: map.get(c)! }))
   }
-  const connectorGroups = createMemo(() => groupByCategory([...browsable("mcp"), ...browsable("plugin")]))
   const packageIsInstalled = (view: CatalogPackageViewV1) => { const state = installedPackages(); return (state?.ok && state.packages.some((pack) => pack.packageId === view.catalogId)) || ext.isInstalled(view) }
   // #1992:可添加的扩展包按组件种类分到各页 —— 纯技能包在技能页、纯助手包在助手页,混合包出现在它组件落到的每一页。
   const browsableKitPackages = createMemo(() => installablePackages().filter((view) => !view.cloud && !packageIsInstalled(view) && matchesPackage(view)))
@@ -1594,9 +1593,16 @@ export function ExtensionHub(props: {
     )
   }
 
+  // #2000:连接器页上已装的目录条目原位显示它的已安装卡(见 placedPack / placedRow);其余是目录卡。
   const Grid = (cp: { items: CatalogEntry[]; group: string }) => (
     <div class="codepuppy-ext-grid" data-group={cp.group}>
-      <For each={cp.items}>{(e) => <EntryRow e={e} />}</For>
+      <For each={cp.items}>
+        {(e) => (
+          <Show when={placedPack(e.id)} keyed fallback={<Show when={placedRow(e.id)} keyed fallback={<EntryRow e={e} />}>{(row) => <InstalledRow row={row} />}</Show>}>
+            {(pack) => <InstalledPackageRow pack={pack} />}
+          </Show>
+        )}
+      </For>
     </div>
   )
 
@@ -2434,6 +2440,25 @@ export function ExtensionHub(props: {
   // ── 页 ───────────────────────────────────────────────────────────────────────────────────
   const currentTab = () => TABS.find((x) => x.key === section()) ?? TABS[0]!
   const installedPage = createMemo(() => installedFor(section()))
+  // #2000(样张 #hub-stage-install / #shell-hub):连接器页只有目录分组 —— 目录里列着的已装项留在目录里它原来的位置
+  // (名称、状态词、⋯),装上之后不挪走;目录里没有位置的(自己添加的、本机导入的、目录已不再提供的)才在「已安装」组里。
+  const placedPack = (catalogId: string) => (section() === "connectors" ? orderedPackages().find((pack) => pack.packageId === catalogId && !pack.effect) : undefined)
+  const placedRow = (catalogId: string) => (section() === "connectors" && !placedPack(catalogId) ? installedPage().global.find((row) => row.receipt.id === catalogId) : undefined)
+  const connectorPackageViews = createMemo(() =>
+    installablePackages().filter((view) => !view.cloud && matchesPackage(view) && catalogPackageSections(view).includes("connectors") && (!packageIsInstalled(view) || !!placedPack(view.catalogId))),
+  )
+  const connectorEntries = (type: CatalogEntry["type"]) => {
+    // 同一个 id 既是目录条目又是扩展包视图时,已装的那张只在扩展包视图的位置出现一次。
+    const viewIds = new Set(connectorPackageViews().map((view) => view.catalogId))
+    const items = byType(type).filter((e) => matches(e) && (viewIds.has(e.id) ? !placedPack(e.id) && !ext.isInstalled(e) : ext.isInstalled(e) ? !!placedPack(e.id) || !!placedRow(e.id) : true))
+    const split = splitBrowse(items, curationById())
+    return [...split.graded, ...split.ungraded]
+  }
+  const connectorGroups = createMemo(() => groupByCategory([...connectorEntries("mcp"), ...connectorEntries("plugin")]))
+  const placedIds = createMemo(() => new Set(section() === "connectors" ? [...connectorGroups().flatMap((group) => group.items.map((e) => e.id)), ...connectorPackageViews().map((view) => view.catalogId)] : []))
+  const unplacedPackages = () => orderedPackages().filter((pack) => !(placedIds().has(pack.packageId) && placedPack(pack.packageId) === pack))
+  const unplacedRows = () => installedPage().global.filter((row) => !(placedIds().has(row.receipt.id) && placedRow(row.receipt.id) === row))
+  const unplacedCount = () => unplacedPackages().length + unplacedRows().length + nativeGlobal().length
   const pageUpgradablePackages = () => orderedPackages().filter((pack) => updateChecks()[pack.packageId]?.status === "available")
   const pageHasUpdates = () => updatable().some((r) => sectionOfType(r.type) === section()) || pageUpgradablePackages().length > 0
   const ownAgentsUnreceipted = createMemo(() => {
@@ -2499,7 +2524,7 @@ export function ExtensionHub(props: {
     { key: "agent", label: t("codepuppy.ext.importAgent"), disabled: agentBusy(), onSelect: () => void runPickAgentFile() },
     { key: "external", label: EXTERNAL_IMPORT_COPY.menu, onSelect: () => setExternalImportOpen(true) },
   ]
-  const InstalledGroup = (cp: { count: number; children: JSX.Element }) => (
+  const InstalledGroup = (cp: { count?: number; children: JSX.Element }) => (
     <Group
       id="installed"
       label={t("codepuppy.ext.tabInstalled")}
@@ -2681,15 +2706,16 @@ export function ExtensionHub(props: {
                   <Show when={runtimePlugins.error()}><p role="alert" class="codepuppy-ext-import-err">无法读取运行代码插件的状态，请重新打开定制中心。</p></Show>
                   <For each={runtimePlugins.rows().filter(item => !orderedPackages().some(pack => pack.packageId === item.packageId && (pack.effect?.projectPathHash ?? "") === item.scopeKey) && (!query().trim() || item.name.toLowerCase().includes(query().trim().toLowerCase())))}>{item => <RuntimePluginRow item={item} status={projectionFor(ext.store.projections, item.packageId, item.scopeKey)} changed={refreshRuntimePlugins} />}</For>
                   <Skeleton />
-                  <Show when={orderedPackages().length + installedPage().global.length + nativeGlobal().length > 0}>
-                  <InstalledGroup
-                    count={orderedPackages().length + installedPage().global.length + nativeGlobal().length}
-                  >
+                  {/* 已装的目录项都在目录里原位时,「已安装」只剩组头:「检查更新」与「全部更新」(AC5)仍在这里。 */}
+                  <Show when={unplacedCount() > 0 || orderedPackages().length > 0 || pageHasUpdates()}>
+                  <InstalledGroup count={unplacedCount() > 0 ? unplacedCount() : undefined}>
+                    <Show when={unplacedCount() > 0}>
                     <div class="codepuppy-ext-grid" data-group="installed">
-                      <For each={orderedPackages()}>{(pack) => <InstalledPackageRow pack={pack} />}</For>
-                      <For each={installedPage().global}>{(row) => <InstalledRow row={row} />}</For>
+                      <For each={unplacedPackages()}>{(pack) => <InstalledPackageRow pack={pack} />}</For>
+                      <For each={unplacedRows()}>{(row) => <InstalledRow row={row} />}</For>
                       <For each={nativeGlobal()}>{(row) => <NativeRow row={row} />}</For>
                     </div>
+                    </Show>
                   </InstalledGroup>
                   </Show>
                   {/* `#784` R1 Major:扩展包清单读不出时**不许**同时说「还没有安装」—— 两条互相矛盾的信息摆在一起,
@@ -2716,10 +2742,16 @@ export function ExtensionHub(props: {
                       </Group>
                     )}
                   </For>
-                  <Show when={browsablePackages().length > 0}>
-                    <Group id="packages" label={t("codepuppy.ext.packageType")} count={browsablePackages().length}>
+                  <Show when={connectorPackageViews().length > 0}>
+                    <Group id="packages" label={t("codepuppy.ext.packageType")} count={connectorPackageViews().length}>
                       <div class="codepuppy-ext-grid" data-group="packages">
-                        <For each={browsablePackages()}>{(view) => <PackageRow view={view} />}</For>
+                        <For each={connectorPackageViews()}>
+                          {(view) => (
+                            <Show when={placedPack(view.catalogId)} keyed fallback={<PackageRow view={view} />}>
+                              {(pack) => <InstalledPackageRow pack={pack} />}
+                            </Show>
+                          )}
+                        </For>
                       </div>
                     </Group>
                   </Show>
@@ -2759,7 +2791,7 @@ export function ExtensionHub(props: {
                       installedPage().project.length === 0 &&
                       orderedPackages().length === 0 &&
                       connectorGroups().length === 0 &&
-                      browsablePackages().length === 0 &&
+                      connectorPackageViews().length === 0 &&
                       browsableCloud().length === 0 &&
                       browsableCloudPackages().length === 0 &&
                       browsable("bundle").length === 0

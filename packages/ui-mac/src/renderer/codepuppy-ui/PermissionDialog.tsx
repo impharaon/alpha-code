@@ -167,8 +167,11 @@ export function PermissionDialog(props: {
     return state.failed?.decision === decision ? t("codepuppy.permission.retryDecision", { label: base }) : base
   }
   const waitingForFolder = () => !!directoryWrite && !directoryDescription()
-  // #2000(冻结稿 #hub-in-chat):助手发起的安装,标题就是「安装 <名称>？」,正文一行来源;审批卡不带说明段落。
-  const title = what.install ? t("codepuppy.permission.installTitle", { name: what.install.name }) : t("codepuppy.permission.title")
+  // #2000(冻结稿 #hub-in-chat):助手发起的安装,标题就是「安装 <名称> 连接器？」(种类认不出就不写),正文 来源 / 内容 / 需要;
+  // 审批卡不带说明段落。
+  const title = what.install
+    ? t(what.install.kind ? INSTALL_TITLE_KEYS[what.install.kind] : "codepuppy.permission.installTitle", { name: what.install.name })
+    : t("codepuppy.permission.title")
 
   return (
     <PermissionPanel busy={!!state.busy} label={`${title} ${t(RISK_LABEL_KEYS[risk.level])}`}>
@@ -196,7 +199,7 @@ export function PermissionDialog(props: {
               when={approval.kind === "session" && !what.delegate}
               fallback={
                 <Show when={what.install} fallback={<ApprovalTarget what={t(what.verb)}>{what.line?.title}</ApprovalTarget>}>
-                  {(install) => <KeyValueList items={[{ label: t("codepuppy.ext.packageSource"), value: t(install().sourceKey) }]} />}
+                  {(install) => <KeyValueList items={installRows(install())} />}
                 </Show>
               }
             >
@@ -543,7 +546,7 @@ function requestWhat(
   request: PermissionV2Request,
   approval: ReturnType<typeof permissionApprovalOf>,
   facts: ReturnType<typeof permissionRequestFacts>,
-): { verb: I18nKey; line?: { title: string; detail?: string }; delegate: boolean; provenance: string; remote: boolean; install?: { name: string; sourceKey: I18nKey } } {
+): { verb: I18nKey; line?: { title: string; detail?: string }; delegate: boolean; provenance: string; remote: boolean; install?: InstallSubjectView } {
   const local = { provenance: t("codepuppy.permission.local"), remote: false }
   if (approval.kind === "project" || approval.kind === "every-time") {
     const tool = approvalToolOf({
@@ -581,12 +584,51 @@ function requestWhat(
   }
 }
 
-/** 执行闸写进安装请求的名称与来源(`metadata.policy.install`,packages/ext/src/policy/gate.ts `confirm`);缺项或来源不认识 ⇒ 不画安装行。 */
-function installSubjectOf(request: PermissionV2Request) {
+type InstallKind = "mcp" | "skill" | "agent" | "plugin"
+type InstallSubjectView = { name: string; sourceKey: I18nKey; kind?: InstallKind; contents: string[]; needs: string[] }
+const INSTALL_TITLE_KEYS: Record<InstallKind, I18nKey> = {
+  mcp: "codepuppy.permission.installTitleMcp",
+  skill: "codepuppy.permission.installTitleSkill",
+  agent: "codepuppy.permission.installTitleAgent",
+  plugin: "codepuppy.permission.installTitlePlugin",
+}
+/** 「内容」一行的顺序与写法:1 个连接器 · 12 个工具。 */
+const INSTALL_CONTENT_KEYS = [
+  ["connectors", "codepuppy.permission.installConnectors"],
+  ["skills", "codepuppy.permission.installSkills"],
+  ["agents", "codepuppy.permission.installAgents"],
+  ["commands", "codepuppy.permission.installCommands"],
+  ["tools", "codepuppy.permission.installTools"],
+] as const satisfies readonly (readonly [string, I18nKey])[]
+/**
+ * 执行闸写进安装请求的主题(`metadata.policy.install`,packages/ext/src/policy/gate.ts `confirm`;main 核实,
+ * plugin-sources.ts `InstallSubjectV1`):名称与来源缺项或来源不认识 ⇒ 不画安装行;种类 / 内容 / 需要里认不出的项不写。
+ */
+function installSubjectOf(request: PermissionV2Request): InstallSubjectView | undefined {
   const install = errorRecord(errorRecord(request.metadata?.policy)?.install)
   const name = typeof install?.name === "string" && install.name.trim() ? install.name : undefined
   const sourceKey: I18nKey | undefined = installSourceLabelKey(install?.source)
-  return name && sourceKey ? { name, sourceKey } : undefined
+  if (!name || !sourceKey) return
+  const kind = Object.hasOwn(INSTALL_TITLE_KEYS, String(install?.kind)) ? (install?.kind as InstallKind) : undefined
+  const counts = errorRecord(install?.contents)
+  const contents = INSTALL_CONTENT_KEYS.flatMap(([field, key]) => {
+    const count = counts?.[field]
+    return Number.isSafeInteger(count) && (count as number) > 0 ? [t(key, { count: count as number })] : []
+  })
+  const listed = Array.isArray(install?.needs) ? install.needs : []
+  const needs = [
+    ...(listed.includes("sign-in") ? [t("codepuppy.permission.installNeedsSignIn", { name })] : []),
+    ...(listed.includes("key") ? [t("codepuppy.permission.installNeedsKey")] : []),
+  ]
+  return { name, sourceKey, ...(kind ? { kind } : {}), contents, needs }
+}
+/** 冻结稿 #hub-in-chat 的 kvlist:来源 / 内容 / 需要;没有的那一行不画。 */
+function installRows(install: InstallSubjectView) {
+  return [
+    { label: t("codepuppy.ext.packageSource"), value: t(install.sourceKey) },
+    ...(install.contents.length ? [{ label: t("codepuppy.permission.installContents"), value: install.contents.join(" · ") }] : []),
+    ...(install.needs.length ? [{ label: t("codepuppy.permission.installNeeds"), value: install.needs.join(" · ") }] : []),
+  ]
 }
 
 /** 资源行:外部文件夹去掉末尾通配(与「将记住」同一写法),其余原样。 */

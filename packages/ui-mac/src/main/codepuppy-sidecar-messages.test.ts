@@ -400,6 +400,16 @@ test("#1994 hub status / diagnostics / install-subject round-trip; malformed sha
   expect(m.parseHubInstallSubjectReply(m.buildHubInstallSubjectReply(2, { ok: false, code: "unknown_entry" }))).toMatchObject({ ok: false, code: "unknown_entry" })
 })
 
+// #2000:审批卡的种类、「内容」「需要」随安装主题过界;任何一项形状不对 ⇒ 整条作废(卡上说「来源待核实」,不写半份)。
+test("#2000 install-subject reply carries kind, contents and needs across the boundary; a malformed one is discarded", async () => {
+  const m = await import("./codepuppy-sidecar-messages")
+  const subject = { name: "Supabase", source: "catalog" as const, kind: "mcp" as const, contents: { connectors: 1, tools: 12 }, needs: ["sign-in" as const] }
+  const reply = m.buildHubInstallSubjectReply(3, { ok: true, subject, referenceDigest: "sha256:" + "a".repeat(64) })
+  expect(m.parseHubInstallSubjectReply(JSON.parse(JSON.stringify(reply)))).toEqual({ type: "codepuppy.hub.install-subject.reply", id: 3, ok: true, subject, referenceDigest: "sha256:" + "a".repeat(64) })
+  for (const bad of [{ kind: "theme" }, { contents: { connectors: -1 } }, { contents: { widgets: 2 } }, { contents: { tools: 1.5 } }, { needs: ["payment"] }, { needs: "sign-in" }])
+    expect([bad, m.parseHubInstallSubjectReply({ ...reply, subject: { ...subject, ...bad } })]).toEqual([bad, undefined])
+})
+
 test("#1994 the diagnostics ring takes only the closed secret-mask fields from the ext's stderr line", async () => {
   const { secretMaskDiagnosticsIn } = await import("./codepuppy-sidecar-messages")
   const line = (record: Record<string, unknown>) => "[@codepuppy/ext] " + JSON.stringify(record)

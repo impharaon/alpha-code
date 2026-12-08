@@ -777,6 +777,43 @@ describe("#1994 三键卡:始终允许按请求种类写进设置", () => {
     }
   })
 
+  // #2000(冻结稿 #hub-in-chat):main 核实的主题带种类、内容与需要 ⇒ 标题「安装 Supabase 连接器？」,正文三行
+  // 来源 / 内容「1 个连接器 · 12 个工具」/ 需要「登录 Supabase 账户」;认不出的项不写那一行(不猜)。
+  test("#2000 安装请求写明是什么、里面有什么、装完要做什么:标题带种类,正文 来源 / 内容 / 需要", async () => {
+    const own = {
+      canonical: "plugin:/Applications/Code Puppy.app/Contents/Resources/codepuppy-ext/plugin.js:codepuppy_hub_install",
+      identity: { source: "plugin", origin: "/Applications/Code Puppy.app/Contents/Resources/codepuppy-ext/plugin.js", name: "codepuppy_hub_install" },
+      authority: { kind: "codepuppy-bundled", bindingId: "plugin:codepuppy-ext", evidenceDigest: `sha256:${"a".repeat(64)}` },
+    }
+    const cases = [
+      {
+        install: { name: "Supabase", source: "catalog", kind: "mcp", contents: { connectors: 1, tools: 12 }, needs: ["sign-in"] },
+        title: "安装 Supabase 连接器？",
+        rows: ["来源", "定制中心", "内容", "1 个连接器 · 12 个工具", "需要", "登录 Supabase 账户"],
+      },
+      {
+        install: { name: "开发套件", source: "catalog", kind: "plugin", contents: { connectors: 1, skills: 2, agents: 1, commands: 3 }, needs: ["sign-in", "key"] },
+        title: "安装 开发套件 扩展包？",
+        rows: ["来源", "定制中心", "内容", "1 个连接器 · 2 个技能 · 1 个助手 · 3 个命令", "需要", "登录 开发套件 账户 · 填写密钥"],
+      },
+      { install: { name: "提交说明", source: "catalog", kind: "skill", contents: { skills: 1 } }, title: "安装 提交说明 技能？", rows: ["来源", "定制中心", "内容", "1 个技能"] },
+      { install: { name: "排查", source: "catalog", kind: "agent" }, title: "安装 排查 助手？", rows: ["来源", "定制中心"] },
+      // 形状认不出:种类不认识 ⇒ 标题不带种类;内容 / 需要里认不出的项不写。
+      { install: { name: "X", source: "catalog", kind: "theme", contents: { widgets: 2, tools: -1 }, needs: ["payment"] }, title: "安装 X？", rows: ["来源", "定制中心"] },
+    ]
+    for (const item of cases) {
+      document.body.replaceChildren()
+      const permissionRequest = v1Identity("ruleset", { askedBy: "install", bindingDigest: undefined, install: item.install }, "build", own, null)
+      permissionRequest.metadata = { ...permissionRequest.metadata, args: { id: "package:x", scope: "all-projects" } }
+      const { dispose } = mount(async (command) => receipt(command, permissionRequest), permissionRequest)
+      await flush()
+      expect(card().querySelector(".ui-approval-h b")?.textContent).toBe(item.title)
+      expect([...card().querySelectorAll(".ui-approval-b .ui-kvlist dt, .ui-approval-b .ui-kvlist dd")].map((node) => node.textContent)).toEqual(item.rows)
+      expect(decisions()).toEqual(["deny", "allow_once"])
+      dispose()
+    }
+  })
+
   test("I-10 来源不认识或名称缺失、或工具不是随附的安装工具:不画安装行(不冒称来源)", async () => {
     const own = {
       canonical: "plugin:/x/plugin.js:codepuppy_hub_install",

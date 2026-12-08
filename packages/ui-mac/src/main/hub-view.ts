@@ -5,7 +5,7 @@ import { linkedPluginSourceGap } from "./plugin-package-config"
 import { networkEgressActivity, type NetworkInspection } from "./network-egress-activity"
 import type { PackageAuthorizationResultV1 } from "../shared/package-admission"
 import type { InstallOutcomeV1 } from "../shared/plugin-install"
-import type { PluginSourceIdV1, SourceSearchResultV1 } from "./plugin-sources"
+import type { InstallSubjectV1, SourceSearchResultV1 } from "./plugin-sources"
 import { unattendedRuns } from "./codepuppy-unattended"
 // REQ-234 `#1529`(基线 §2.2 / §2.5,不变量 I4)—— 「已安装 / 待重载 / 可用」的**唯一权威**。
 //
@@ -818,7 +818,7 @@ export function createCodePuppySidecarHost(deps: {
   requests: HubRequestStages
   installName(ref: HubInstallRequest["ref"]): string | undefined
   /** #1994 AC-01:main 核实的安装主题(名字 + 来源),不依赖本 sidecar 先搜过;缺席(测试宿主)⇒ unavailable。 */
-  installSubject?(ref: string): Promise<{ ok: true; subject: { name: string; source: PluginSourceIdV1 }; referenceDigest: string } | { ok: false; code: "unknown_entry" | "unavailable" }>
+  installSubject?(ref: string): Promise<{ ok: true; subject: InstallSubjectV1; referenceDigest: string } | { ok: false; code: "unknown_entry" | "unavailable" }>
   /** #1994 AC-01:密钥遮盖失败的有界诊断环(只含闭集字段);缺席 ⇒ 空。 */
   /** §4.1.3:与 IPC `extensions-diagnostics` 同一份报告(main 的同一个构造)。 */
   diagnostics?(directory?: string): Promise<ExtensionDiagnosticsReport>

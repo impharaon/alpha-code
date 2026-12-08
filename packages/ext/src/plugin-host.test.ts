@@ -48,6 +48,7 @@ import { codepuppyOfficeInstallCommand } from "../../ui-mac/src/shared/office-ad
 import CodePuppyExt, { PROCESS_STATE_KEY } from "./plugin"
 import { codePuppyWebSearchFailureOf } from "./exa-websearch"
 import { buildHubInstallReply, buildHubInstallSubjectReply, buildHubRequestReply, buildHubViewReply, buildSourcesSearchReply } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
+import type { InstallSubjectV1 } from "../../ui-mac/src/main/plugin-sources"
 import { activate, it, packageIt, recordingMcp } from "./plugin-host.harness"
 import { testEffect } from "../../core/test/lib/effect.ts"
 import { tempGlobalLayer } from "../../core/test/fixture/global"
@@ -569,6 +570,8 @@ it.live("P6 / S5:平台凭据头只对平台节点、每次现读;别的节点�
  * 文档的 `paths.extBundledManifest` 核验 ext 自己的安装与制作工具;main 注入的两个 Code Puppy agent 带上决定本用例的那条规则
  * (codepuppy-config-injection.ts 的「tool-policy-default」ask)。之后再装 ext。
  */
+/** #2000:main 核实的安装主题带种类、内容与需要;审批卡(metadata.policy.install)与进度原样带着它们。 */
+const GITHUB_SUBJECT: InstallSubjectV1 = { name: "GitHub", source: "catalog", kind: "mcp", contents: { connectors: 1 }, needs: ["key"] }
 const hubHost = (options: { manifest: boolean }) =>
   Effect.gen(function* () {
     const holder = globalThis as Record<symbol, unknown>
@@ -579,7 +582,7 @@ const hubHost = (options: { manifest: boolean }) =>
     const toolPolicyWrites: unknown[] = []
     const row = { id: "mcp:github", scope: null, name: "github", kind: "mcp", displayName: "GitHub", description: "repos", installed: false, enabled: false, state: "not-installed", authorization: "none" }
     const candidate = { id: "mcp:github", source: "catalog", name: "github", displayName: "GitHub", description: "repos", kind: "mcp", upstream: {} } as const
-    const subjects: Record<string, { name: string; source: "catalog" | "claude-marketplace" }> = { "mcp:github": { name: "GitHub", source: "catalog" }, cand_ctx7: { name: "Context7", source: "claude-marketplace" } }
+    const subjects: Record<string, InstallSubjectV1> = { "mcp:github": GITHUB_SUBJECT, cand_ctx7: { name: "Context7", source: "claude-marketplace" } }
     const port = {
       postMessage: (message: { type: string; id: number; directory?: string; query?: string; ref?: string }) =>
         queueMicrotask(() => {
@@ -706,27 +709,27 @@ itWithPermission.live("I-10 an assistant install asks once in every interactive 
 
   // 「全部批准」:先出卡;拒绝 ⇒ 这次请求到不了 main 的安装入口
   const declined = yield* hubInstall("build", "reject")
-  expect(declined.asks.map(askFacts)).toEqual([installAsk({ name: "GitHub", source: "catalog" })])
+  expect(declined.asks.map(askFacts)).toEqual([installAsk(GITHUB_SUBJECT)])
   // 等审批时本次调用已记下(扁平,引擎原样存成工具状态 metadata):Code Puppy 的来源快照、要装的名称与来源、等待阶段;
   // 引擎在拒绝时把最后一次记下的进度并入失败状态(core session/runner/publish-llm-event.ts failureSnapshot),卡片据此写「已拒绝，未安装」。
-  expect(declined.asks[0]!.progress).toMatchObject({ install: { name: "GitHub", source: "catalog" }, stage: "awaiting-approval", codepuppyDisplay: { technicalId: "codepuppy_hub_install" } })
-  expect(declined.progress.at(-1)).toMatchObject({ install: { name: "GitHub", source: "catalog" }, stage: "awaiting-approval" })
+  expect(declined.asks[0]!.progress).toMatchObject({ install: GITHUB_SUBJECT, stage: "awaiting-approval", codepuppyDisplay: { technicalId: "codepuppy_hub_install" } })
+  expect(declined.progress.at(-1)).toMatchObject({ install: GITHUB_SUBJECT, stage: "awaiting-approval" })
   expect(declined.asks[0]!.resources).toEqual([expect.stringMatching(/^call:call_hub_install_\d+$/)])
   expect(Exit.isFailure(declined.exit)).toBe(true)
   expect(installs).toEqual([])
 
   // 「请求审批」:同一张卡;即便回复「始终允许」,同一会话里下一次安装照样出卡(只放行那一次,不留任何放行)
   const first = yield* hubInstall("codepuppy-ask", "always")
-  expect(first.asks.map(askFacts)).toEqual([installAsk({ name: "GitHub", source: "catalog" })])
+  expect(first.asks.map(askFacts)).toEqual([installAsk(GITHUB_SUBJECT)])
   expect(Exit.isSuccess(first.exit)).toBe(true)
   expect(installs).toHaveLength(1)
   const again = yield* hubInstall("codepuppy-ask", "once", "codepuppy_hub_install", { id: "mcp:github" }, first.sessionID)
-  expect(again.asks.map(askFacts)).toEqual([installAsk({ name: "GitHub", source: "catalog" })])
+  expect(again.asks.map(askFacts)).toEqual([installAsk(GITHUB_SUBJECT)])
   expect(installs).toHaveLength(2)
 
   // 「全部批准」允许 ⇒ 照常提交给 main
   const allowed = yield* hubInstall("build", "once")
-  expect(allowed.asks.map(askFacts)).toEqual([installAsk({ name: "GitHub", source: "catalog" })])
+  expect(allowed.asks.map(askFacts)).toEqual([installAsk(GITHUB_SUBJECT)])
   expect(Exit.isSuccess(allowed.exit)).toBe(true)
   expect(installs).toHaveLength(3)
 
@@ -802,7 +805,7 @@ itWithPermission.live("I-10 concurrent installs in two sessions with the same ca
   const secondAsk = yield* answerNext(callB)
   yield* Fiber.join(callB)
   expect([firstAsk, secondAsk]).toEqual([
-    { sessionID: a.id, install: { name: "GitHub", source: "catalog" } },
+    { sessionID: a.id, install: GITHUB_SUBJECT },
     { sessionID: b.id, install: { name: "Context7", source: "claude-marketplace" } },
   ])
   expect(installs.map((message) => [(message as { sessionID: string }).sessionID, (message as { ref: { id: string } }).ref.id])).toEqual([[a.id, "mcp:github"], [b.id, "cand_ctx7"]])
@@ -825,7 +828,7 @@ itWithPermission.live("I-10 a tool the user enabled in Settings does not skip th
     const searched = yield* hubInstall("codepuppy-ask", "once", "codepuppy_hub_search", { query: "github" })
     expect(searched.asks).toEqual([])
     const asked = yield* hubInstall("codepuppy-ask", "reject")
-    expect(asked.asks.map(askFacts)).toEqual([installAsk({ name: "GitHub", source: "catalog" })])
+    expect(asked.asks.map(askFacts)).toEqual([installAsk(GITHUB_SUBJECT)])
     expect(installs).toEqual([])
   } finally {
     yield* Effect.promise(() => store.removeRecord({ level: "class", class: "plugin" } as never)).pipe(Effect.ignore)

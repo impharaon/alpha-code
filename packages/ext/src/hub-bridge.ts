@@ -14,7 +14,7 @@ import { notifyRuntimeSnapshot } from "../../ui-mac/src/shared/extension-runtime
 import type { ExtensionDiagnosticsReport } from "../../ui-mac/src/shared/extension-status-projection"
 import { parseNetworkOutbound } from "../../ui-mac/src/shared/network-egress-wire"
 import type { PackageAuthorizationResultV1 } from "../../ui-mac/src/shared/package-admission"
-import type { PluginSourceIdV1, SourceSearchResultV1 } from "../../ui-mac/src/main/plugin-sources"
+import type { InstallSubjectV1, PluginSourceIdV1, SourceSearchResultV1 } from "../../ui-mac/src/main/plugin-sources"
 import { PLUGIN_SOURCE_SEARCH_REPLY_TIMEOUT_MS } from "../../ui-mac/src/shared/plugin-source-timing"
 // hub-bridge — REQ-234 `#1531`(基线 docs/design/2026-10-14-req234-hub-agent-install-baseline.md §2.2 / §2.6)。
 //
@@ -88,8 +88,11 @@ export type HubPort = {
 const CLOUD_ACCESS_REFRESH_MS = 2_000
 export type BridgeFailure = { ok: false; reason: "unavailable" | "timeout" | "error"; detail: string }
 
-/** BR-10:审批卡上「要装什么」—— main 在搜索结果里给出的名称与真实来源(自制插件为 `created`)。 */
-export type HubInstallSubject = { readonly name: string; readonly source: PluginSourceIdV1 | "created" }
+/**
+ * BR-10:审批卡上「要装什么」—— main 核实的名称与真实来源(自制插件为 `created`);#2000 起还带 main 读出的种类、
+ * 内容与需要(`InstallSubjectV1`),原样进审批请求的 `metadata.policy.install`。
+ */
+export type HubInstallSubject = Readonly<Omit<InstallSubjectV1, "source">> & { readonly source: PluginSourceIdV1 | "created" }
 
 type VideoAction = VideoBridgeRequest extends infer Request ? Request extends VideoBridgeRequest ? Omit<Request,"type"|"id"> : never : never
 

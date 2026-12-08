@@ -154,6 +154,28 @@ test("#1994 a marketplace coordinate resolves without a prior search, and main v
   expect(await sources.installSubjectFor(catalogId)).toMatchObject({ ok: true, subject: { source: "catalog", name: catalogCandidates()[0]!.displayName } })
 })
 
+// #2000(冻结稿 #hub-in-chat):审批卡写「安装 <名称> 连接器？」和「内容 / 需要」两行 —— 这些由 main 从已验目录包读出
+// (连接器数、技能数、工具数、要登录还是要填密钥),搜索来源的候选只报它自己的种类。只作展示:referenceDigest 不变。
+test("#2000 the install subject carries the kind, what it contains and what it needs, read from the verified catalog package", async () => {
+  const manifests = new Map(catalogFixture().usable.map(({ manifest }) => [manifest.id, manifest]))
+  const row = (id: string, kind: "plugin" | "mcp") => ({ id, source: "catalog" as const, name: manifests.get(id)!.name, displayName: manifests.get(id)!.presentation?.displayName ?? manifests.get(id)!.name, description: "", kind, upstream: { version: manifests.get(id)!.version } })
+  const rows = [row("mcp:chrome-devtools", "mcp"), row("package:supabase", "plugin"), row("package:github", "mcp")]
+  const sources = (await sourcesModule()).createPluginSources({ catalog: async () => rows, catalogPackage: formalPackage, fetch: fixtureFetch })
+  const subject = async (id: string) => { const result = await sources.installSubjectFor(id); return result.ok ? result.subject : result }
+  expect(await subject("mcp:chrome-devtools")).toEqual({ name: "网页排查（Chrome DevTools）", source: "catalog", kind: "mcp", contents: { connectors: 1, tools: 6 } })
+  expect(await subject("package:supabase")).toEqual({ name: "supabase", source: "catalog", kind: "plugin", contents: { connectors: 1, skills: 2 }, needs: ["sign-in"] })
+  expect(await subject("package:github")).toEqual({ name: "GitHub（官方，完整）", source: "catalog", kind: "mcp", contents: { connectors: 1 }, needs: ["key"] })
+  // 市场条目只报种类(内容要等下载转换后才知道,卡上不写)。
+  expect(await subject("marketplace:claude:anthropics/claude-plugins-official#context7")).toEqual({ name: "context7", source: "claude-marketplace", kind: "plugin" })
+  // 目录包一时读不出来:名字与来源照给,只是不写内容。
+  const unreadable = (await sourcesModule()).createPluginSources({ catalog: async () => rows, catalogPackage: async () => { throw Error("controlled package read failure") }, fetch: fixtureFetch })
+  expect(await unreadable.installSubjectFor("package:supabase")).toMatchObject({ ok: true, subject: { name: "supabase", source: "catalog", kind: "plugin" } })
+  expect(((await unreadable.installSubjectFor("package:supabase")) as { subject: object }).subject).not.toHaveProperty("contents")
+  // 展示事实不进摘要:同一 ID 两次核实得到同一个 referenceDigest,与读不读得到内容无关。
+  const digest = async (from: typeof sources) => { const result = await from.installSubjectFor("package:supabase"); return result.ok ? result.referenceDigest : undefined }
+  expect(await digest(sources)).toBe(await digest(unreadable))
+})
+
 test("corrupt tar header is rejected before exposing a capture", async () => {
   const bytes = new Uint8Array(gunzipSync(await archive()))
   bytes[0] = bytes[0]! ^ 1 // corrupt a real tar header without recomputing its checksum

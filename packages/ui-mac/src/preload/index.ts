@@ -542,6 +542,7 @@ const api: ElectronAPI = {
     connection: () => ipcRenderer.invoke("automation-engine-connection"),
     list: () => ipcRenderer.invoke("automations-list"),
     save: (task) => ipcRenderer.invoke("automations-save", task),
+    edit: (id, edit) => ipcRenderer.invoke("automations-edit", id, edit),
     remove: (id) => ipcRenderer.invoke("automations-delete", id),
     toggle: (id, enabled) => ipcRenderer.invoke("automations-toggle", id, enabled),
     pauseAll: (paused) => ipcRenderer.invoke("automations-pause-all", paused),

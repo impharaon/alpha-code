@@ -33,7 +33,7 @@ import { expect, mock, test } from "bun:test"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import { join } from "node:path"
-import type { AutomationTask } from "../shared/automation-types"
+import { AUTOMATION_DEFAULTS, type AutomationTask } from "../shared/automation-types"
 
 const BASE = "https://cloud.invalid"
 const ROOT = fs.mkdtempSync(join(os.tmpdir(), "codepuppy-963-"))
@@ -494,4 +494,46 @@ test("[复审 5] 恢复时一条开不起来、已开的那条又改不回去 �
   expect(result).toMatchObject({ ok: false, code: "http-503", uncompensated: [first] })
   expect(pausedOnDisk()).toBe(true)
   auto.writeAutomationState({ ...auto.readAutomationState(), pausedAll: false })
+})
+
+// ── 复审 2-1:任务详情逐行自动保存,每行只送自己的改动 ─────────────────────────────────────────────
+// 过去每行把 renderer 手里的整条任务写回:改名还在等平台时又改了时间,第二次带着旧名字,两次都显示成功,
+// 名字却退回去了。现在 main 在改动队列里把这一行的改动叠到写盘这一刻的那条任务上。
+
+test("[复审 2-1] 改名还在等平台时又改了时间 ⇒ 两次都成功,名字与时间都是新的", async () => {
+  clearTasks()
+  seed("auto-e1", "sched_e1")
+  let release!: () => void
+  const held = new Promise<void>((resolve) => (release = resolve))
+  sent.length = 0
+  responses.push({ status: 200, body: scheduleOf("sched_e1"), during: () => held })
+  responses.push({ status: 200, body: scheduleOf("sched_e1") })
+  const renaming = invoke("automations-edit", "auto-e1", { name: "Renamed" })
+  await tick()
+  const retiming = invoke("automations-edit", "auto-e1", { schedule: { kind: "cron", expr: "0 10 * * *" } })
+  await tick()
+  release()
+  expect(await renaming).toEqual({ ok: true })
+  expect(await retiming).toEqual({ ok: true })
+  const onDiskTask = JSON.parse(fs.readFileSync(join(ROOT, "state", "automations", "auto-e1.json"), "utf8")) as AutomationTask
+  expect(onDiskTask.name).toBe("Renamed")
+  expect(onDiskTask.schedule).toEqual({ kind: "cron", expr: "0 10 * * *" })
+  expect(sent.map((x) => (x.body as { name: string }).name)).toEqual(["Renamed", "Renamed"])
+})
+
+test("[复审 2-1] 一行的改动只动那一行:权限改成自动连带换成可写的助手;通知开关不碰权限;任务已删除 ⇒ 不落盘", async () => {
+  clearTasks()
+  expect(auto.saveAutomation(taskOf("auto-e2", { execution: "local" })).ok).toBe(true)
+  expect(await invoke("automations-edit", "auto-e2", { notify: false })).toEqual({ ok: true })
+  let stored = auto.getAutomation("auto-e2")!
+  expect(stored.notify.system).toBe(false)
+  expect(stored.permissionProfile).toBe("readonly")
+  expect(stored.target.agent).toBe(AUTOMATION_DEFAULTS.agent)
+  expect(await invoke("automations-edit", "auto-e2", { permission: "standard" })).toEqual({ ok: true })
+  stored = auto.getAutomation("auto-e2")!
+  expect(stored.permissionProfile).toBe("standard")
+  expect(stored.target).toEqual({ projectDir: ROOT, agent: AUTOMATION_DEFAULTS.agentStandard })
+  expect(stored.notify.system).toBe(false)
+  expect(((await invoke("automations-edit", "auto-gone", { name: "x" })) as { ok: boolean }).ok).toBe(false)
+  expect(onDisk("auto-gone")).toBe(false)
 })

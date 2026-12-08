@@ -1,8 +1,8 @@
 // 任务详情(#shell-automations「任务详情」帧):页头 = 任务名 + 运行状态 + 一行「周期 · 位置 · 项目 · 权限」,右侧启用开关、
 // 立即运行 / 停止本次、更多(删除);下面三个关键数字;页签 运行记录 / 任务内容 / 设置。设置与任务内容逐行自动保存,
 // 行尾显示保存中 / 已保存 / 没保存成功(带重试)。
-import { createEffect, createMemo, createSignal, on, onCleanup, Show } from "solid-js"
-import { AUTOMATION_DEFAULTS, type AutomationRunRecord, type AutomationTask } from "../../../shared/automation-types"
+import { createEffect, createMemo, createSignal, on, onCleanup, Show, untrack } from "solid-js"
+import { AUTOMATION_DEFAULTS, type AutomationEdit, type AutomationRunRecord } from "../../../shared/automation-types"
 import type { AuthState } from "../../../preload/types"
 import { subscribeAuthState } from "../../auth-recovery"
 import { recordWorkspaceOpen } from "../../codepuppy-ui/workspace-writable"
@@ -44,12 +44,6 @@ type RowKey = "time" | "execution" | "project" | "permission" | "notify" | "dura
 /** 运行表默认列出的条数;更早的点「查看全部」。 */
 const RECENT = 10
 const SAVED_HINT_MS = 1500
-
-/** 存回 main 的是任务本身;清单里附带的运行态(下次运行、是否在跑、平台回读)不写回。 */
-function storedTask(listed: ListedTask): AutomationTask {
-  const { nextFireAt: _next, running: _running, runningSince: _since, cloudDisabledReason: _reason, cloudEnabled: _cloud, ...task } = listed
-  return task
-}
 
 const draftOf = (task: ListedTask): PlanDraft => ({
   plan: planFromSchedule(task.schedule),
@@ -162,6 +156,8 @@ export function AutomationDetail(props: { task: ListedTask; onDeleted: () => voi
 
   // ── 设置与任务内容:逐行自动保存 ─────────────────────────────────────────────────────────────
   // 草稿只盖住正在改的那几行;保存成功后清单刷新,草稿随之回到磁盘上的值。没保存成功的行留着用户的选择与原因,可重试。
+  // 每行只把自己的改动交给 main,由它叠到写盘这一刻的那条任务上:前一行还在等平台时改下一行,不会把前一行改回去;
+  // 改成「自动」还没确认时,别的行保存也不会把它带进去。
   const [draft, setDraft] = createSignal<PlanDraft>(draftOf(task()))
   const [maxMin, setMaxMin] = createSignal(task().budget.maxDurationMin)
   const [name, setName] = createSignal(task().name)
@@ -169,18 +165,25 @@ export function AutomationDetail(props: { task: ListedTask; onDeleted: () => voi
   const [rows, setRows] = createSignal<Partial<Record<RowKey, { status: SaveStatus; error?: string; retry?: () => void }>>>({})
   const [confirming, setConfirming] = createSignal(false)
   // 磁盘上的值变了(这里保存成功、或别处改了)⇒ 对应的行跟上;只是清单刷新(运行写回)不动用户正在改的字。
-  createEffect(on(() => JSON.stringify(draftOf(task())), () => setDraft(draftOf(task())), { defer: true }))
+  // 「自动」还在等确认时,权限一行仍显示用户刚选的「自动」。
+  createEffect(
+    on(
+      () => JSON.stringify(draftOf(task())),
+      () => setDraft({ ...draftOf(task()), ...(untrack(confirming) ? { permission: "standard" as const } : {}) }),
+      { defer: true },
+    ),
+  )
   createEffect(on(() => task().budget.maxDurationMin, setMaxMin, { defer: true }))
   createEffect(on(() => task().name, setName, { defer: true }))
   createEffect(on(() => task().prompt, setPrompt, { defer: true }))
 
   const setRow = (key: RowKey, value: { status: SaveStatus; error?: string; retry?: () => void } | undefined) => setRows((all) => ({ ...all, [key]: value }))
 
-  const save = async (key: RowKey, edit: (task: AutomationTask) => AutomationTask) => {
+  const save = async (key: RowKey, edit: AutomationEdit) => {
     setRow(key, { status: "saving" })
     const attempt = () => void save(key, edit)
     try {
-      const result = await window.api.automations.save(edit(storedTask(task())))
+      const result = await window.api.automations.edit(task().id, edit)
       // 拒绝带结构码 `code`,换成人话;main 的 reason 是日志串,永不上屏。
       if (!result.ok) return setRow(key, { status: "error", error: result.code ? scheduleRefusalCopy(result.code, result.netLayer) : t("codepuppy.auto.saveFailed"), retry: attempt })
       await refreshAutomations()
@@ -193,23 +196,25 @@ export function AutomationDetail(props: { task: ListedTask; onDeleted: () => voi
     }
   }
 
-  const savePlan = (value: PlanDraft, key: RowKey) =>
-    save(key, (stored) => ({
-      ...stored,
-      schedule: scheduleFromPlan(value.plan),
-      execution: value.execution,
-      target: { projectDir: value.projectDir, agent: value.permission === "standard" ? AUTOMATION_DEFAULTS.agentStandard : AUTOMATION_DEFAULTS.agent },
-      permissionProfile: value.permission,
-      notify: { system: value.notify },
-    }))
+  /** 这一行改了什么(只带这一行的字段)。 */
+  const editOf = (patch: Partial<PlanDraft>): AutomationEdit => ({
+    ...(patch.plan ? { schedule: scheduleFromPlan(patch.plan) } : {}),
+    ...(patch.execution ? { execution: patch.execution } : {}),
+    ...(patch.projectDir !== undefined ? { projectDir: patch.projectDir } : {}),
+    ...(patch.permission ? { permission: patch.permission } : {}),
+    ...(patch.notify !== undefined ? { notify: patch.notify } : {}),
+  })
 
   const changePlan = (patch: Partial<PlanDraft>, key: RowKey) => {
-    const next = { ...draft(), ...patch }
-    setDraft(next)
+    setDraft({ ...draft(), ...patch })
     // 改成「自动」(无人值守可改文件、运行命令)先就地确认一次;确认了才保存。
     if (patch.permission === "standard" && task().permissionProfile !== "standard") return setConfirming(true)
-    if (patch.permission === "readonly") setConfirming(false)
-    void savePlan(next, key)
+    if (patch.permission === "readonly") {
+      setConfirming(false)
+      // 选了「自动」还没确认又改回「只读」:磁盘上本来就是只读,不用再存。
+      if (task().permissionProfile !== "standard") return
+    }
+    void save(key, editOf(patch))
   }
   const revertPermission = () => {
     setConfirming(false)
@@ -230,12 +235,12 @@ export function AutomationDetail(props: { task: ListedTask; onDeleted: () => voi
   const commitName = (value: string) => {
     const next = value.trim()
     if (!next) return setRow("name", { status: "error", error: t("codepuppy.auto.errName") })
-    if (next !== task().name) void save("name", (stored) => ({ ...stored, name: next }))
+    if (next !== task().name) void save("name", { name: next })
   }
   const commitPrompt = (value: string) => {
     const next = value.trim()
     if (!next) return setRow("prompt", { status: "error", error: t("codepuppy.auto.errPrompt") })
-    if (next !== task().prompt) void save("prompt", (stored) => ({ ...stored, prompt: next }))
+    if (next !== task().prompt) void save("prompt", { prompt: next })
   }
 
   // ── 打开一次运行的结果 ────────────────────────────────────────────────────────────────────
@@ -482,7 +487,7 @@ export function AutomationDetail(props: { task: ListedTask; onDeleted: () => voi
                               const minutes = Number(value)
                               if (minutes === maxMin()) return
                               setMaxMin(minutes)
-                              void save("duration", (stored) => ({ ...stored, budget: { ...stored.budget, maxDurationMin: minutes } }))
+                              void save("duration", { maxDurationMin: minutes })
                             }}
                           />
                         }
@@ -493,7 +498,7 @@ export function AutomationDetail(props: { task: ListedTask; onDeleted: () => voi
                     <StandardConfirm
                       onConfirm={() => {
                         setConfirming(false)
-                        void savePlan(draft(), "permission")
+                        void save("permission", { permission: "standard" })
                       }}
                       onRevert={revertPermission}
                       onDismiss={revertPermission}

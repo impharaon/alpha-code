@@ -65,6 +65,7 @@ import type {
   AutomationStopErrorCode,
   AutomationTask,
   AutomationSchedule,
+  AutomationEdit,
 } from "../shared/automation-types"
 import type {
   CodePuppyModelCatalog,
@@ -1447,6 +1448,8 @@ export type ElectronAPI = {
      * 据 `code` 选人话文案,`reason` 只是 main 拼的日志串,不许被解析。
      */
     save: (task: AutomationTask) => Promise<{ ok: true } | { ok: false; reason: string; code?: string; netLayer?: NetFailureLayer }>
+    /** 任务详情一行的改动:main 叠到写盘这一刻的那条任务上再保存(返回同 save)。 */
+    edit: (id: string, edit: AutomationEdit) => Promise<{ ok: true } | { ok: false; reason: string; code?: string; netLayer?: NetFailureLayer }>
     /** [#994] 云端删不掉 / 停不掉时带 `code`(同 save 的结构槽);本地失败一类没有。
      *  `#1572`:`code === "network"` 且认得出卡在哪一层时另带 `netLayer`。 */
     remove: (id: string) => Promise<{ ok: true } | { ok: false; reason: string; code?: string; netLayer?: NetFailureLayer }>

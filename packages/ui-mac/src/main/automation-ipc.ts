@@ -4,7 +4,7 @@
 import { app, ipcMain, type IpcMainInvokeEvent } from "electron"
 import { getLogger } from "./logging"
 import { ensureUserWorkspaceDir } from "./codepuppy-user-workspace"
-import type { AutomationTask } from "../shared/automation-types"
+import { applyAutomationEdit, type AutomationEdit, type AutomationTask } from "../shared/automation-types"
 import {
   deleteAutomation,
   getAutomation,
@@ -101,6 +101,15 @@ export function registerAutomationIpcHandlers() {
   }))
 
   ipcMain.handle("automations-save", (_e: IpcMainInvokeEvent, task: AutomationTask) => oneAtATime(() => saveTask(task)))
+
+  // 任务详情逐行保存:轮到这一件时才读磁盘上的那条、叠上这一行的改动(前一件改动已经写盘)。
+  ipcMain.handle("automations-edit", (_e: IpcMainInvokeEvent, id: string, edit: AutomationEdit) =>
+    oneAtATime(async () => {
+      const stored = getAutomation(id)
+      if (!stored) return { ok: false as const, reason: "not found" }
+      return saveTask(applyAutomationEdit(stored, edit))
+    }),
+  )
 
   ipcMain.handle("automations-delete", (_e: IpcMainInvokeEvent, id: string) =>
     oneAtATime(async () => {

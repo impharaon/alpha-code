@@ -24,7 +24,7 @@ import { setLocale, t } from "../i18n"
 import { fmtWhen } from "./automation-when"
 import { resetAuthRecoveryForTests } from "../auth-recovery"
 import type { AuthState } from "../../preload/types"
-import type { AutomationTask } from "../../shared/automation-types"
+import { applyAutomationEdit, type AutomationEdit, type AutomationTask } from "../../shared/automation-types"
 import type { NetFailureLayer } from "@opencode/schema/codepuppy-net-failure"
 
 export { automationActionCopy, fmtWhen, render, scheduleRefusalCopy, setLocale, t }
@@ -41,6 +41,10 @@ export type CloudScheduleState = { id: string; enabled: boolean; next_fire_at?: 
 
 const [saveResult, setSaveResult] = createSignal<SaveResult>({ ok: true })
 const [saveCalls, setSaveCalls] = createSignal<AutomationTask[]>([])
+/** 任务详情逐行保存送给 main 的改动(只带那一行的字段)。 */
+const [editCalls, setEditCalls] = createSignal<Array<[string, AutomationEdit]>>([])
+/** 给了就让每次 edit 等它放行再回话(前一行还在保存时改下一行)。 */
+let editGate: Promise<void> | undefined
 const [listedTasks, setListedTasks] = createSignal<ListedTask[]>([])
 const [cloudSchedules, setCloudSchedules] = createSignal<CloudScheduleState[] | null>(null)
 const [cloudSyncCalls, setCloudSyncCalls] = createSignal(0)
@@ -71,7 +75,17 @@ const [runListCalls, setRunListCalls] = createSignal<Array<[string, string]>>([]
 const EMPTY_RUN_LIST = { ok: true, entries: [], legacyFiles: [] }
 const [runListResult, setRunListResult] = createSignal<unknown>(EMPTY_RUN_LIST)
 
-export { authStartCalls, cloudArtifactCalls, cloudSyncCalls, loginItemCalls, pauseAllCalls, removeCalls, runListCalls, runNowCalls, saveCalls, stopCalls, toggleCalls }
+export { authStartCalls, cloudArtifactCalls, cloudSyncCalls, editCalls, loginItemCalls, pauseAllCalls, removeCalls, runListCalls, runNowCalls, saveCalls, stopCalls, toggleCalls }
+
+/** 清单里此刻的那条任务(main 落盘的那一份在桩里的替身)。 */
+export function listedTask(id: string): ListedTask | undefined {
+  return listedTasks().find((task) => task.id === id)
+}
+
+/** 让之后的 `automations.edit` 等这个 promise 放行再回话;undefined = 立刻回。 */
+export function holdEdits(gate: Promise<void> | undefined): void {
+  editGate = gate
+}
 
 /** [#1951] 排 `cloud.status(jobId)` 的返回值。 */
 export function queueCloudStatus(result: unknown): void {
@@ -187,6 +201,14 @@ export function installPreloadStub(): void {
         }
         return saveResult()
       },
+      // 跟 main 一样:轮到这一件时把这一行的改动叠到清单里此刻的那条上(同一个 applyAutomationEdit)。
+      edit: async (id: string, edit: AutomationEdit) => {
+        setEditCalls((seen) => [...seen, [id, edit]])
+        await editGate
+        if (!saveResult().ok) return saveResult()
+        setListedTasks((tasks) => tasks.map((item) => (item.id === id ? { ...item, ...applyAutomationEdit(item, edit) } : item)))
+        return saveResult()
+      },
       remove: async (id: string) => {
         setRemoveCalls((seen) => [...seen, id])
         return removeResult()
@@ -233,6 +255,8 @@ export function resetHarness(): void {
   showAutomation(undefined)
   setAutomationFilter("all")
   setSaveCalls([])
+  setEditCalls([])
+  editGate = undefined
   setSaveResult(() => ({ ok: true }))
   setListedTasks([])
   setCloudSchedules(null)

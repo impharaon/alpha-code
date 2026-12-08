@@ -68,6 +68,22 @@ export interface AutomationTask {
 }
 
 /**
+ * 任务详情里一行的改动(逐行自动保存)。只带这一行改了什么;main 在自动化改动队列里把它叠到写盘这一刻的那条任务上,
+ * 不拿 renderer 手里的旧副本整条写回(否则前一行还在等平台时改的后一行会把前一行改回去)。
+ * `permission` 连带决定无人值守用哪个助手(只读 / 可改文件)。
+ */
+export type AutomationEdit = {
+  name?: string
+  prompt?: string
+  schedule?: AutomationSchedule
+  execution?: "local" | "cloud"
+  projectDir?: string
+  permission?: "readonly" | "standard"
+  notify?: boolean
+  maxDurationMin?: number
+}
+
+/**
  * [#1001] 存储层拒绝一个任务时的**本地结构码**(main 铸,经 IPC 原样带到 renderer,由那里唯一有
  * i18n 的一层选文案;英文 reason 只进日志)。刻意用 kebab + `automation-` 前缀:平台分类码是 snake,
  * 桌面传输伪码不带这个前缀,三个域结构上不相交。renderer 的文案表以本类型为键,漏一个码 typecheck 即红。
@@ -126,3 +142,26 @@ export const AUTOMATION_DEFAULTS = {
   /** A2:连败熔断阈值(连续 failed/timeout 次数)。 */
   failureBreaker: 3,
 } as const
+
+/**
+ * 把任务详情一行的改动叠到这条任务上(main 在改动队列里用;组件测试的桩用同一个函数)。edit 里没有的字段一律不动,
+ * 形状不对的值交给存储层校验(loud)。
+ */
+export function applyAutomationEdit(task: AutomationTask, edit: AutomationEdit): AutomationTask {
+  const change: AutomationEdit = edit && typeof edit === "object" ? edit : {}
+  return {
+    ...task,
+    ...(change.name !== undefined ? { name: change.name } : {}),
+    ...(change.prompt !== undefined ? { prompt: change.prompt } : {}),
+    ...(change.schedule !== undefined ? { schedule: change.schedule } : {}),
+    ...(change.execution !== undefined ? { execution: change.execution } : {}),
+    ...(change.permission !== undefined ? { permissionProfile: change.permission } : {}),
+    target: {
+      ...task.target,
+      ...(change.projectDir !== undefined ? { projectDir: change.projectDir } : {}),
+      ...(change.permission !== undefined ? { agent: change.permission === "standard" ? AUTOMATION_DEFAULTS.agentStandard : AUTOMATION_DEFAULTS.agent } : {}),
+    },
+    ...(change.notify !== undefined ? { notify: { ...task.notify, system: change.notify } } : {}),
+    ...(change.maxDurationMin !== undefined ? { budget: { ...task.budget, maxDurationMin: change.maxDurationMin } } : {}),
+  }
+}

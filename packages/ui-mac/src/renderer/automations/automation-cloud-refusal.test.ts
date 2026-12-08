@@ -860,11 +860,31 @@ describe("#1592 AC5:改成「自动」(可改文件)的确认就地完成,不弹
     await openTask([localTask("auto-perm")], "auto-perm", "设置")
     await choose(settingRow("权限"), "自动")
     expect(query("[data-automation-standard-confirm]")).not.toBeNull()
-    expect(runtime.saveCalls()).toHaveLength(0)
+    expect(runtime.editCalls()).toHaveLength(0)
     click(buttonIn(query("[data-automation-standard-confirm]"), "确定"))
     await flush()
-    expect(runtime.saveCalls()).toHaveLength(1)
-    expect(runtime.saveCalls()[0]!.permissionProfile).toBe("standard")
+    expect(runtime.editCalls()).toEqual([["auto-perm", { permission: "standard" }]])
+  })
+
+  // 复审 2-2:过去别的行保存时把整份草稿写回 ⇒ 选了「自动」还没确认、去点「完成后通知我」,就把「自动」和可写的助手存进去了,
+  // 确认还在屏幕上。
+  test("任务详情「设置」:选了「自动」还没确认时改别的行 ⇒ 只存那一行,权限不动,确认仍在、权限仍显示「自动」", async () => {
+    await openTask([localTask("auto-perm-draft")], "auto-perm-draft", "设置")
+    await choose(settingRow("权限"), "自动")
+    expect(query("[data-automation-standard-confirm]")).not.toBeNull()
+    click(settingRow("完成后通知我").querySelector("input")!)
+    await flush()
+    await flush()
+    expect(runtime.editCalls()).toEqual([["auto-perm-draft", { notify: false }]])
+    const listed = runtime.listedTask("auto-perm-draft")!
+    expect(listed.permissionProfile).toBe("readonly")
+    expect(listed.target.agent).toBe("codepuppy-automation")
+    expect(query("[data-automation-standard-confirm]"), "确认被别的行的保存收掉了").not.toBeNull()
+    expect(text(settingRow("权限").querySelector(".ui-select"))).toBe("自动")
+    click(buttonIn(query("[data-automation-standard-confirm]"), "确定"))
+    await flush()
+    await flush()
+    expect(runtime.editCalls().at(-1)).toEqual(["auto-perm-draft", { permission: "standard" }])
   })
 })
 
@@ -1196,11 +1216,9 @@ describe("#shell-automations 任务详情", () => {
     click(settingRow("完成后通知我").querySelector("input")!)
     await flush()
     await flush()
-    expect(runtime.saveCalls()).toHaveLength(1)
-    const saved = runtime.saveCalls()[0]! as unknown as Record<string, unknown>
-    expect((saved.notify as { system: boolean }).system).toBe(false)
-    expect(saved.name).toBe(task.name)
-    expect("nextFireAt" in saved || "running" in saved, "清单里的运行态被写回了").toBe(false)
+    // 只送这一行的改动,由 main 叠到磁盘上的那条上(清单里的运行态、别的字段都不经过 renderer 写回)。
+    expect(runtime.editCalls()).toEqual([["auto-set", { notify: false }]])
+    expect(runtime.saveCalls()).toHaveLength(0)
     expect(text(settingRow("完成后通知我").querySelector(".save"))).toBe("已保存")
 
     runtime.queueSaveResult({ ok: false, reason: "projectDir not a directory", code: "automation-project-dir-invalid" })
@@ -1213,8 +1231,35 @@ describe("#shell-automations 任务详情", () => {
     click(buttonIn(row, "重试"))
     await flush()
     await flush()
-    expect(runtime.saveCalls()).toHaveLength(3)
-    expect(runtime.saveCalls()[2]!.schedule).toEqual({ kind: "cron", expr: "0 9 * * 1" })
+    expect(runtime.editCalls()).toHaveLength(3)
+    expect(runtime.editCalls()[2]).toEqual(["auto-set", { schedule: { kind: "cron", expr: "0 9 * * 1" } }])
+  })
+
+  // 复审 2-1:过去每行把手里的整条任务写回 ⇒ 改名还在保存时改了时间,第二次带着旧名字,两次都显示成功,名字却退回去了。
+  test("前一行还在保存时改下一行:第二次只送时间,不带旧名字;两行都保存好后名字与时间都是新的", async () => {
+    await openTask([localTask("auto-race")], "auto-race", "任务内容")
+    let release!: () => void
+    runtime.holdEdits(new Promise<void>((resolve) => (release = resolve)))
+    const name = query<HTMLInputElement>("[data-automation-content] input")
+    name.value = "每日依赖巡检"
+    name.dispatchEvent(new InputEvent("input", { bubbles: true }))
+    name.dispatchEvent(new FocusEvent("blur"))
+    name.dispatchEvent(new FocusEvent("focusout", { bubbles: true }))
+    await flush()
+    press(tabButton("设置")!)
+    await flush()
+    await choose(settingRow("时间"), "每周")
+    await flush()
+    release()
+    runtime.holdEdits(undefined)
+    for (let i = 0; i < 4; i++) await flush()
+    expect(runtime.editCalls()).toEqual([
+      ["auto-race", { name: "每日依赖巡检" }],
+      ["auto-race", { schedule: { kind: "cron", expr: "0 9 * * 1" } }],
+    ])
+    const listed = runtime.listedTask("auto-race")!
+    expect(listed.name).toBe("每日依赖巡检")
+    expect(listed.schedule).toEqual({ kind: "cron", expr: "0 9 * * 1" })
   })
 
   test("任务内容:改名失焦即保存;改成空的不保存并说明", async () => {
@@ -1226,14 +1271,14 @@ describe("#shell-automations 任务详情", () => {
     name.dispatchEvent(new FocusEvent("focusout", { bubbles: true }))
     await flush()
     await flush()
-    expect(runtime.saveCalls().map((task) => task.name)).toEqual(["每日依赖巡检"])
+    expect(runtime.editCalls()).toEqual([["auto-name", { name: "每日依赖巡检" }]])
 
     name.value = "  "
     name.dispatchEvent(new InputEvent("input", { bubbles: true }))
     name.dispatchEvent(new FocusEvent("blur"))
     name.dispatchEvent(new FocusEvent("focusout", { bubbles: true }))
     await flush()
-    expect(runtime.saveCalls()).toHaveLength(1)
+    expect(runtime.editCalls()).toHaveLength(1)
     expect(text(query("[data-automation-content]"))).toContain(zh["codepuppy.auto.errName"])
   })
 

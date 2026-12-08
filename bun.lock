@@ -869,7 +869,7 @@
     },
     "packages/ui-mac": {
       "name": "ui-mac",
-      "version": "0.3.3",
+      "version": "0.3.4",
       "dependencies": {
         "@codepuppy/contracts-consumer": "workspace:*",
         "@codepuppy/kernel": "workspace:*",

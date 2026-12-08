@@ -9,6 +9,8 @@ import { build } from "vite"
 import type { createComponent } from "solid-js"
 import type { render } from "solid-js/web"
 import type { RecoverySurface } from "./RecoverySurface"
+import type { RuntimeRecoveryHost } from "./RuntimeRecoveryHost"
+import type { SurfaceBoundary } from "./surface-boundary"
 import { dict as zh } from "../i18n/zh"
 import {
   RECOVERY_ACTIONS,
@@ -22,6 +24,9 @@ type Runtime = {
   createComponent: typeof createComponent
   render: typeof render
   RecoverySurface: typeof RecoverySurface
+  RuntimeRecoveryHost: typeof RuntimeRecoveryHost
+  SurfaceBoundary: typeof SurfaceBoundary
+  modalPresent: () => boolean
 }
 
 const runtimeDirectory = mkdtempSync(join(tmpdir(), "codepuppy-recovery-render-"))
@@ -166,6 +171,91 @@ describe("Recovery real Solid render — four partitions plus the surface save-f
       expect(document.body.textContent).not.toContain("/Users/")
       expect(document.body.textContent).not.toContain(":\\Users\\")
       expect(document.querySelector("[data-recovery-code='RECOVERY_SURFACE_CRASHED']")).not.toBeNull()
+      disposers.pop()?.()
+      document.body.replaceChildren()
+    }
+  })
+})
+
+// UX-07:过去界面一出错,盖满窗口的恢复页没有一个按钮(出错记录已保存时),还满是 Surface / DbSafety / Sidecar 这类内部词,
+// 用户只能退出应用。现在窗口内的恢复页给「重新加载此区域」与「关闭」,文案说人话。
+describe("窗口内恢复页不困住用户(UX-07)", () => {
+  const savedIncident = cases[4]!
+  let crash = true
+  function mountRegion() {
+    crash = true
+    Object.defineProperty(window, "api", {
+      configurable: true,
+      writable: true,
+      value: {
+        recovery: { onIncident: () => () => {}, submit: async () => ({ ok: false, code: "RECOVERY_ACTION_FAILED", action: "exit-app", retryable: false }) },
+        surfaces: { reportFailure: async () => savedIncident },
+      },
+    })
+    const host = document.createElement("div")
+    document.body.append(host)
+    const Region = () => {
+      if (crash) throw new Error("render failed")
+      const node = document.createElement("div")
+      node.setAttribute("data-region", "")
+      node.textContent = "区域内容"
+      return node
+    }
+    disposers.push(
+      runtime.render(
+        () => [
+          runtime.createComponent(runtime.SurfaceBoundary, {
+            surface: "session",
+            get children() {
+              return runtime.createComponent(Region, {})
+            },
+          }),
+          runtime.createComponent(runtime.RuntimeRecoveryHost, {}),
+        ],
+        host,
+      ),
+    )
+  }
+  const overlay = () => document.querySelector("[data-recovery-code]")
+  const buttonIn = (root: ParentNode | null, label: string) =>
+    [...(root?.querySelectorAll("button") ?? [])].find((button) => button.textContent?.trim() === label)
+
+  test("出错的那一块:恢复页给「重新加载此区域」与「关闭」,开着时是强模态;重新加载后那一块回来、恢复页收起", async () => {
+    mountRegion()
+    await flush()
+    expect(overlay(), "恢复页没出来").not.toBeNull()
+    expect(runtime.modalPresent()).toBe(true)
+    const reload = buttonIn(overlay(), "重新加载此区域")
+    expect(reload, "恢复页没有「重新加载此区域」").toBeDefined()
+    expect(buttonIn(overlay(), "关闭")).toBeDefined()
+    crash = false
+    reload!.click()
+    await flush()
+    expect(overlay()).toBeNull()
+    expect(document.querySelector("[data-region]")?.textContent).toBe("区域内容")
+    expect(runtime.modalPresent()).toBe(false)
+  })
+
+  test("「关闭」:恢复页收起,出错那一块留着一句话和「重新加载此区域」,点它那一块回来", async () => {
+    mountRegion()
+    await flush()
+    buttonIn(overlay(), "关闭")!.click()
+    await flush()
+    expect(overlay()).toBeNull()
+    const notice = document.querySelector("[data-codepuppy-surface-error]")
+    expect(notice?.textContent).toContain("这一块界面出错了")
+    crash = false
+    buttonIn(notice, "重新加载此区域")!.click()
+    await flush()
+    expect(document.querySelector("[data-codepuppy-surface-error]")).toBeNull()
+    expect(document.querySelector("[data-region]")?.textContent).toBe("区域内容")
+  })
+
+  test("五种恢复页都不出现内部词与旧标志", async () => {
+    for (const incident of cases) {
+      mount(incident)
+      await flush()
+      expect(document.body.textContent).not.toMatch(/Surface|DbSafety|Sidecar|α|调用面|脱敏|渲染/)
       disposers.pop()?.()
       document.body.replaceChildren()
     }

@@ -8,6 +8,7 @@ import {
 } from "../../shared/recovery"
 import "./recovery-surface.css"
 import { t } from "../i18n"
+import brandMark from "../brand/brand-mark.png"
 
 export function RecoverySurface(props: {
   incident?: RecoveryIncidentWire
@@ -16,6 +17,10 @@ export function RecoverySurface(props: {
   submit: (incident: string, action: RecoveryAction) => Promise<RecoveryActionResult>
   onApplied?: (result: RecoveryActionResult) => void
   presentation?: "boot" | "overlay"
+  /** 窗口内的恢复页:重新渲染出错的那一块(只有界面出错时有)。 */
+  onReload?: () => void
+  /** 窗口内的恢复页:收起,回到应用(出错的那一块留着自己的提示)。 */
+  onClose?: () => void
 }) {
   const [submitting, setSubmitting] = createSignal<RecoveryAction>()
   const [status, setStatus] = createSignal<string>()
@@ -53,9 +58,7 @@ export function RecoverySurface(props: {
     >
       <div class="a-recovery-shell">
         <header class="a-recovery-brand" aria-label={t("codepuppy.brand.product")}>
-          <span class="a-recovery-mark" aria-hidden="true">
-            α
-          </span>
+          <img class="a-recovery-mark" src={brandMark} alt="" />
           <span>{t("codepuppy.brand.product")}</span>
         </header>
         <main class="a-recovery-main">
@@ -102,6 +105,29 @@ export function RecoverySurface(props: {
                     )}
                   </For>
                 </div>
+              </Show>
+            </div>
+          </Show>
+          <Show when={props.onReload || props.onClose}>
+            <div class="a-recovery-actions" data-recovery-local>
+              <Show when={props.onReload}>
+                {(reload) => (
+                  <button
+                    type="button"
+                    data-emphasis={(props.incident?.plan.actions.length ?? 0) === 0 ? "primary" : "secondary"}
+                    disabled={!!submitting()}
+                    onClick={() => reload()()}
+                  >
+                    {t("codepuppy.error.reloadRegion")}
+                  </button>
+                )}
+              </Show>
+              <Show when={props.onClose}>
+                {(close) => (
+                  <button type="button" data-emphasis="secondary" disabled={!!submitting()} onClick={() => close()()}>
+                    {t("codepuppy.common.close")}
+                  </button>
+                )}
               </Show>
             </div>
           </Show>

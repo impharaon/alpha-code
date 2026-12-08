@@ -1,5 +1,5 @@
 import type { EngineConnection } from "./engine-authorization"
-import { engineClient } from "./engine-client"
+import { engineClient, type EngineClient } from "./engine-client"
 import {
   evaluatePackageMcpOauthStatusV1,
   type PackageMcpOauthEngineStatusV1,
@@ -59,6 +59,31 @@ export async function probePackageMcpOauthPrerequisiteV1(
   return evaluatePackageMcpOauthStatusV1(added.status)
 }
 
+/**
+ * #2000: every question goes to a folder the engine already has open. A request without a folder makes the engine open its
+ * internal scratch folder — a whole Location with its connectors — just to answer it. Package connectors are listed in
+ * each folder they apply to, so the first open folder that lists the server answers for it; with none open there is
+ * nothing to ask.
+ */
+async function openFolders(client: EngineClient) {
+  return (await client.debug.location.list()).map((location) => ({ directory: location.directory }))
+}
+
+async function serverAt(client: EngineClient, name: string) {
+  for (const location of await openFolders(client)) {
+    const server = (await client.mcp.list({ location })).data.find((entry) => entry.name === name)
+    if (server) return { location, server }
+  }
+}
+
+/** A sign-in attempt lives in the folder that started it; only that folder can answer for it. */
+async function attemptAt(client: EngineClient, integrationID: string, attemptID: string) {
+  for (const location of await openFolders(client)) {
+    const status = await client.integration.oauth.status({ integrationID, attemptID, location }).then((response) => response.data, () => undefined)
+    if (status) return { location, status }
+  }
+}
+
 /** The production engine seam: OpenCode 2 routes through `engineClient` (password stays in main, I8). */
 export function createPackageMcpOauthEngineV1(
   awaitServer: () => Promise<EngineConnection>,
@@ -68,9 +93,10 @@ export function createPackageMcpOauthEngineV1(
     read: async (name) => {
       try {
         const client = engineClient(await awaitServer(), fetchImpl)
-        const server = (await client.mcp.list()).data.find((entry) => entry.name === name)
-        if (!server) return { ok: false, reason: "engine lists no status for the service" }
-        const integration = server.integrationID ? (await client.integration.get({ integrationID: server.integrationID })).data : undefined
+        const found = await serverAt(client, name)
+        if (!found) return { ok: false, reason: "engine lists no status for the service" }
+        const { server, location } = found
+        const integration = server.integrationID ? (await client.integration.get({ integrationID: server.integrationID, location })).data : undefined
         return {
           ok: true,
           status: server.status.status,
@@ -84,7 +110,8 @@ export function createPackageMcpOauthEngineV1(
     attempt: async (integrationID, attemptID) => {
       try {
         const client = engineClient(await awaitServer(), fetchImpl)
-        const status = (await client.integration.oauth.status({ integrationID, attemptID })).data
+        const status = (await attemptAt(client, integrationID, attemptID))?.status
+        if (!status) return { ok: false, reason: "authorization attempt status is unavailable" }
         return { ok: true, status: { status: status.status, ...("message" in status && typeof status.message === "string" ? { message: status.message } : {}) } }
       } catch {
         return { ok: false, reason: "authorization attempt status is unavailable" }
@@ -93,10 +120,12 @@ export function createPackageMcpOauthEngineV1(
     resetClient: async (name, attemptID) => {
       try {
         const client = engineClient(await awaitServer(), fetchImpl)
-        const integrationID = (await client.mcp.list()).data.find((entry) => entry.name === name)?.integrationID
-        if (!integrationID) return { ok: false, reason: "engine lists no integration for the service" }
-        if (attemptID) await client.integration.oauth.cancel({ integrationID, attemptID }).catch(() => undefined)
-        const integration = (await client.integration.get({ integrationID })).data
+        const found = await serverAt(client, name)
+        const integrationID = found?.server.integrationID
+        if (!found || !integrationID) return { ok: false, reason: "engine lists no integration for the service" }
+        const attempt = attemptID ? await attemptAt(client, integrationID, attemptID) : undefined
+        if (attempt) await client.integration.oauth.cancel({ integrationID, attemptID: attemptID!, location: attempt.location }).catch(() => undefined)
+        const integration = (await client.integration.get({ integrationID, location: found.location })).data
         for (const connection of integration.connections)
           if (connection.type === "credential" && connection.method === "oauth") await client.credential.remove({ credentialID: connection.id })
         return { ok: true }
@@ -107,9 +136,11 @@ export function createPackageMcpOauthEngineV1(
     cancelAttempt: async (name, attemptID) => {
       try {
         const client = engineClient(await awaitServer(), fetchImpl)
-        const integrationID = (await client.mcp.list()).data.find((entry) => entry.name === name)?.integrationID
+        const integrationID = (await serverAt(client, name))?.server.integrationID
         if (!integrationID) return { ok: false, reason: "engine lists no integration for the service" }
-        await client.integration.oauth.cancel({ integrationID, attemptID })
+        const attempt = await attemptAt(client, integrationID, attemptID)
+        if (!attempt) return { ok: false, reason: "no open folder holds the authorization attempt" }
+        await client.integration.oauth.cancel({ integrationID, attemptID, location: attempt.location })
         return { ok: true }
       } catch (cause) {
         return { ok: false, reason: cause instanceof Error ? cause.message : String(cause) }

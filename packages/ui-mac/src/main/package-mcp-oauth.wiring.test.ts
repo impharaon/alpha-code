@@ -36,12 +36,16 @@ test("V2 content with an optional login installs on without authorizing, and its
 })
 
 // ── #1994 D-1 / D-2:重置授权配置与 main 侧的尝试跟踪 ─────────────────────────────────────────────
-function fakeEngine(connections: { type: string; id: string; method?: string }[], attempts: Record<string, { status: string; message?: string }> = {}) {
+function fakeEngine(connections: { type: string; id: string; method?: string }[], attempts: Record<string, { status: string; message?: string }> = {}, open = ["/work/open"]) {
   const calls: string[] = []
+  const requests: { method: string; path: string; directory: string | null }[] = []
   const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const request = new Request(input, init)
-    const path = new URL(request.url).pathname
+    const url = new URL(request.url)
+    const path = url.pathname
     calls.push(`${request.method} ${path}`)
+    requests.push({ method: request.method, path, directory: url.searchParams.get("location[directory]") })
+    if (request.method === "GET" && path === "/api/debug/location") return Response.json(open.map((directory) => ({ directory })))
     const json = (body: unknown) => Response.json({ location: { directory: "x" }, data: body })
     if (request.method === "GET" && path === "/api/mcp")
       return json([{ name: "github", integrationID: "int_github", status: { status: "needs_auth" } }, { name: "other", integrationID: "int_other", status: { status: "connected" } }])
@@ -53,8 +57,26 @@ function fakeEngine(connections: { type: string; id: string; method?: string }[]
     if (request.method === "DELETE" && path.startsWith("/api/credential/")) return new Response(null, { status: 204 })
     return new Response("not found", { status: 404 })
   }) as typeof fetch
-  return { calls, engine: createPackageMcpOauthEngineV1(async () => ({ url: "http://127.0.0.1:1", password: "" }), fetchImpl) }
+  return { calls, requests, engine: createPackageMcpOauthEngineV1(async () => ({ url: "http://127.0.0.1:1", password: "" }), fetchImpl) }
 }
+
+// #2000 (#2000 item 21): red on 08c18a2c30 — the status read, the attempt poll, reset and cancel all asked the engine without
+// a folder, which the engine answers by opening its internal scratch folder (a whole Location, its connectors included).
+test("#2000 the connector account status, attempt, reset and cancel ask only folders the engine already has open", async () => {
+  const { requests, engine } = fakeEngine([{ type: "credential", id: "cred_oauth", method: "oauth" }], { att_1: { status: "pending" } })
+  expect(await engine.read("github")).toMatchObject({ ok: true, status: "needs_auth", authenticated: true })
+  expect(await engine.attempt!("int_github", "att_1")).toMatchObject({ ok: true, status: { status: "pending" } })
+  expect(await engine.cancelAttempt!("github", "att_1")).toEqual({ ok: true })
+  expect(await engine.resetClient!("github", "att_1")).toEqual({ ok: true })
+  const folderScoped = requests.filter((request) => !request.path.startsWith("/api/debug/") && !request.path.startsWith("/api/credential/"))
+  expect(folderScoped.length).toBeGreaterThanOrEqual(8)
+  expect(folderScoped.filter((request) => request.directory !== "/work/open")).toEqual([])
+
+  // Nothing open: nothing is asked of any folder, and the status reads as unavailable.
+  const closed = fakeEngine([], {}, [])
+  expect(await closed.engine.read("github")).toMatchObject({ ok: false })
+  expect(closed.requests.map((request) => request.path)).toEqual(["/api/debug/location"])
+})
 
 test("#1994 reset cancels the attempt first, then removes only this connector's OAuth credential rows", async () => {
   const { calls, engine } = fakeEngine([

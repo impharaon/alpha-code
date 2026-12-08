@@ -119,7 +119,17 @@ const agentInfo = (id: string, mode: "primary" | "subagent", description?: strin
 })
 const { fakeEngine } = await import("./fake-engine.fixture")
 const { serverInfoFor } = await import("./server-info.fixture")
+// 对话列表照引擎真实形状按 `directory` 过滤(SessionTable.directory);某段对话的消息可以先挂住(`messageGates`),看离开页签后还读不读。
+const messageGates: Record<string, Promise<void>> = {}
 const engine = fakeEngine([
+  ["GET", /^\/api\/session$/, (call) => {
+    const directory = call.query.get("directory")
+    return Response.json({ data: (engine.state.sessions as { location?: { directory?: string } }[]).filter((item) => !directory || item.location?.directory === directory), cursor: {} })
+  }],
+  ["GET", /^\/api\/session\/([^/]+)\/message$/, async (_, m) => {
+    await messageGates[m[1]!]
+    return Response.json({ data: [...(engine.state.messages[m[1]!] ?? [])].reverse(), cursor: {} })
+  }],
   ["GET", /^\/api\/mcp$/, () => Response.json({ data: Object.entries(mcpStates).map(([name, status]) => ({ name, status })) })],
   ["GET", /^\/api\/agent$/, () => Response.json({ data: [agentInfo("build", "primary"), { ...agentInfo("docs-writer", "subagent", "写文档:报告、规范、设计说明。"), permissions: [{ action: "edit", resource: "*", effect: "ask" }] }] })],
   ["POST", /^\/api\/experimental\/mcp\/[^/]+\/(connect|disconnect)$/, () => new Response(null, { status: 204 })],
@@ -2416,6 +2426,60 @@ test("#2000 the connector's 工具 page is a table with 风险 from the server's
     expect(times[3]).toMatch(/^(昨天|\d\d-\d\d) \d\d:\d\d$/)
   } finally {
     api.toolPolicy = previous
+    engine.state.sessions = []
+    engine.state.messages = {}
+  }
+})
+
+// 审计 R2 #2/#3:「调用记录」只读详情所在项目里的对话 —— 别的项目装了同名连接器、指向别的服务,它的调用不算这个;
+// 离开这一页,正在读的那一次就停,不再往下读别的对话。
+test("#2000 R2 调用记录 reads only this project's conversations, and leaving the tab stops the read", async () => {
+  reset()
+  const entry = await realInstalledPackage(0)
+  const readiness = { auth: { kind: "authenticated" }, connection: { kind: "connected", toolCount: 1 }, loaded: "loaded" }
+  projections = [{ ...statusOf(entry.id, "enabled", { actions: ["reconnect", "details"], components: [mcpComponent("github", readiness)] }), readiness, displayName: "GitHub" }]
+  pathname = hrefFor.directory("/tmp/hub-project-control")
+  const api = window.api as unknown as { toolPolicy: unknown }
+  const previous = api.toolPolicy
+  const inventory = { version: 1, partition: { account: "anonymous", workspace: "prj_1" }, user: { status: "ok" }, managed: { status: "ok" }, classRecords: [], invalid: { count: 0, entries: [] }, services: [] }
+  api.toolPolicy = { inventory: async () => ({ ok: true as const, inventory: structuredClone(inventory), capabilities: [] }), setRecord: async () => ({ ok: true }), removeRecord: async () => ({ ok: true }), reset: async () => ({ ok: true }) }
+  const now = Date.now()
+  const call = (id: string, at: number) => ({ type: "tool", id, name: "github_list_repos", state: { status: "completed", input: {}, content: [{ type: "text", text: "ok" }], metadata: { codepuppyDisplay: { identity: { source: "mcp", origin: "github", name: "list_repos" }, technicalId: "github_list_repos", authority: { kind: "not-asserted" } } } }, time: { created: at - 10, ran: at, completed: at + 100 } })
+  const assistant = (id: string, at: number, content: unknown[]) => ({ id, type: "assistant", time: { created: at }, agent: "build", model: { id: "m", providerID: "p" }, content })
+  const session = (id: string, directory: string, updated: number) => ({ id, time: { created: updated - 1_000, updated }, location: { directory } })
+  const messageReads = () => engine.calls.filter((item) => /^\/api\/session\/[^/]+\/message$/.test(item.path)).map((item) => item.path.split("/")[3])
+  const sessionLists = () => engine.calls.filter((item) => item.path === "/api/session")
+  const tab = (label: string) => {
+    const node = qa('[data-package-detail] [role="tab"]').find((item) => item.textContent === label)!
+    for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) node.dispatchEvent(new MouseEvent(type, { bubbles: true, button: 0 }))
+  }
+  engine.state.sessions = [session("ses_other", "/tmp/other-project", now - 1_000), session("ses_here", "/tmp/hub-project-control", now - 5_000)]
+  engine.state.messages = { ses_other: [assistant("m_other", now - 2_000, [call("c_other", now - 2_000)])], ses_here: [assistant("m_here", now - 6_000, [call("c_here", now - 6_000)])] }
+  try {
+    mount()
+    openPackageManagement(entry.id)
+    await waitFor(() => expect(q("[data-package-detail]")?.getAttribute("data-package-detail")).toBe(entry.id))
+    const listsBefore = sessionLists().length
+    tab("调用记录")
+    await waitFor(() => expect(qa('[data-detail-tab="calls"] [data-call-tool]').map((node) => node.textContent)).toEqual(["list_repos"]))
+    expect(qa('[data-detail-tab="calls"] [data-call-time]')).toHaveLength(1)
+    expect(sessionLists().slice(listsBefore).map((item) => item.query.get("directory"))).toEqual(["/tmp/hub-project-control"])
+    expect(messageReads()).not.toContain("ses_other")
+    // 离开这一页:挂住的那段读完之后,不再往下读别的对话。
+    let release!: () => void
+    messageGates.ses_a = new Promise<void>((resolve) => (release = resolve))
+    engine.state.sessions = [session("ses_a", "/tmp/hub-project-control", now - 1_000), session("ses_b", "/tmp/hub-project-control", now - 3_000), session("ses_c", "/tmp/hub-project-control", now - 4_000)]
+    engine.state.messages = { ses_a: [assistant("m_a", now - 1_500, [call("c_a", now - 1_500)])], ses_b: [assistant("m_b", now - 3_500, [call("c_b", now - 3_500)])], ses_c: [assistant("m_c", now - 4_500, [call("c_c", now - 4_500)])] }
+    tab("工具")
+    tab("调用记录")
+    await waitFor(() => expect(messageReads()).toContain("ses_a"))
+    tab("工具")
+    release()
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(messageReads().filter((id) => id === "ses_b" || id === "ses_c")).toEqual([])
+  } finally {
+    api.toolPolicy = previous
+    delete messageGates.ses_a
     engine.state.sessions = []
     engine.state.messages = {}
   }

@@ -31,40 +31,80 @@ export function connectorCallOf(part: unknown, origins: ReadonlySet<string>): Co
   return { id: String(tool.id), at, tool: identity.name, result, ms: result !== "running" && completed !== undefined ? Math.max(0, completed - at) : undefined }
 }
 
+type SessionCursor = NonNullable<Awaited<ReturnType<EngineApi["session"]["list"]>>["cursor"]["next"]>
+
+/** 读调用的范围:这个连接器的服务名,外加装在哪个目录 —— 同名连接器在别的项目里可能指向别的服务,只读这个目录里的对话;
+ *  没有目录(在首页打开定制中心)⇒ 所有对话。 */
+export type ConnectorCallScope = { directory?: string; origins: ReadonlySet<string> }
+
 /**
- * 最新的 `limit` 次调用(新的在前)。对话按最后更新时间从新到旧读;已经攒够、而下一段对话最后一次更新也早于攒到的最早一条时停 ——
- * 它里面不会有更新的调用。`more` = 可能还有更早的。
+ * 一个连接器的调用读取器,新的在前。按需往前读、记住读到哪儿:「显示更多」接着读,不从头再来;够数就停。
+ * 对话按最后更新时间从新到旧一页页列,一段对话的消息从新到旧一页页读。只交出「定论」的调用 —— 比所有还没读到的都新,
+ * 后读到的不会排到它们前面。`signal` 中止 ⇒ 立刻停(离开页签、关掉详情);停下时读到的仍记着,下次接着读。
  */
-export async function readConnectorCalls(api: EngineApi, origins: ReadonlySet<string>, limit: number, signal?: AbortSignal): Promise<{ calls: ConnectorCall[]; more: boolean }> {
-  const read = signal ? { signal } : undefined
-  const sessions: { id: string; updated: number }[] = []
-  for (let cursor: string | undefined; ; ) {
-    const page = await api.session.list({ limit: PAGE, ...(cursor ? { cursor } : {}) }, read)
-    for (const session of page.data) sessions.push({ id: session.id, updated: number(session.time?.updated) ?? 0 })
-    if (page.data.length < PAGE || !page.cursor?.next) break
-    cursor = page.cursor.next
+export function connectorCallReader(api: EngineApi, scope: ConnectorCallScope) {
+  const found: ConnectorCall[] = []
+  const queue: { id: string; updated: number }[] = []
+  const listing: { cursor?: SessionCursor; done: boolean; last: number } = { done: false, last: Number.POSITIVE_INFINITY }
+  let open: { id: string; cursor?: string; oldest: number } | undefined
+  let tail: Promise<unknown> = Promise.resolve()
+
+  // 还没读到的调用最晚可能在何时:正在读的对话里更早的消息、排着的对话、还没列出来的对话,取最晚的。
+  const frontier = () => Math.max(open?.oldest ?? Number.NEGATIVE_INFINITY, queue[0]?.updated ?? Number.NEGATIVE_INFINITY, listing.done ? Number.NEGATIVE_INFINITY : listing.last)
+  const settled = () => {
+    const edge = frontier()
+    const index = found.findIndex((call) => call.at <= edge)
+    return index < 0 ? found.slice() : found.slice(0, index)
   }
-  sessions.sort((a, b) => b.updated - a.updated)
-  const calls: ConnectorCall[] = []
-  let index = 0
-  for (; index < sessions.length; index++) {
-    const session = sessions[index]!
-    if (calls.length >= limit && session.updated < calls[limit - 1]!.at) break
-    for (let cursor: string | undefined; ; ) {
-      const page = await api.message.list({ sessionID: session.id, type: "assistant", limit: PAGE, ...(cursor ? { cursor } : { order: "desc" as const }) }, read)
+  const complete = () => listing.done && queue.length === 0 && !open
+
+  async function step(signal?: AbortSignal) {
+    const read = signal ? { signal } : undefined
+    if (open) {
+      const current = open
+      const page = await api.message.list({ sessionID: current.id, type: "assistant", limit: PAGE, ...(current.cursor ? { cursor: current.cursor } : { order: "desc" as const }) }, read)
       for (const message of page.data) {
         if (message.type !== "assistant") continue
         for (const part of message.content) {
-          const call = connectorCallOf(part, origins)
-          if (call) calls.push(call)
+          const call = connectorCallOf(part, scope.origins)
+          if (call) found.push(call)
         }
+        const created = number(record(message.time)?.created)
+        if (created !== undefined) current.oldest = Math.min(current.oldest, created)
       }
-      if (page.data.length < PAGE || !page.cursor?.next) break
-      cursor = page.cursor.next
+      found.sort((a, b) => b.at - a.at)
+      if (page.data.length < PAGE || !page.cursor?.next) open = undefined
+      else current.cursor = page.cursor.next
+      return
     }
-    calls.sort((a, b) => b.at - a.at)
+    const next = queue.shift()
+    if (next) {
+      open = { id: next.id, oldest: next.updated }
+      return
+    }
+    const page = await api.session.list(listing.cursor ? { cursor: listing.cursor, limit: PAGE } : { ...(scope.directory ? { directory: scope.directory } : {}), order: "desc", limit: PAGE }, read)
+    for (const session of page.data) {
+      const updated = number(session.time?.updated) ?? 0
+      queue.push({ id: session.id, updated })
+      listing.last = Math.min(listing.last, updated)
+    }
+    if (page.data.length < PAGE || !page.cursor?.next) listing.done = true
+    else listing.cursor = page.cursor.next
   }
-  return { calls: calls.slice(0, limit), more: calls.length > limit || index < sessions.length }
+
+  /** 至少 `newest` 次定论的调用;`complete` = 范围里的对话都读过了。 */
+  function read(newest: number, signal?: AbortSignal): Promise<{ calls: ConnectorCall[]; complete: boolean }> {
+    const run = tail.then(async () => {
+      while (!complete() && settled().length < newest) {
+        signal?.throwIfAborted()
+        await step(signal)
+      }
+      return { calls: settled(), complete: complete() }
+    })
+    tail = run.catch(() => undefined)
+    return run
+  }
+  return { read }
 }
 
 const pad = (value: number) => String(value).padStart(2, "0")

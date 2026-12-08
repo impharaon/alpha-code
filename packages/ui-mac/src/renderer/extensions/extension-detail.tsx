@@ -514,6 +514,7 @@ export function InstalledPackageDetail(props: {
                 <ConnectorCallLog
                   active={detailTab() === "calls"}
                   engine={() => props.engine?.()}
+                  directory={props.directory}
                   origins={props.pack.components.filter((component) => component.kind === "mcp").map((component) => component.name)}
                 />
               ),

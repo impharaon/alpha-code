@@ -1,24 +1,57 @@
 // #2000(样张 #hub-stage-enabled 的「调用记录」页):时间 · 工具 · 结果 · 用时,最新的在上;读法在 connector-calls.ts。
-import { createResource, createSignal, Match, Switch } from "solid-js"
+import { createEffect, createMemo, createResource, createSignal, Match, onCleanup, Switch } from "solid-js"
 import type { EngineApi } from "../../shared/engine-types"
 import { Button, DataTable, EmptyState, InlineNotice, Skeleton, StatusIndicator } from "../design-system"
 import { t } from "../i18n"
-import { callDuration, callTime, CONNECTOR_CALL_BATCH, readConnectorCalls, type ConnectorCall } from "./connector-calls"
+import { callDuration, callTime, CONNECTOR_CALL_BATCH, connectorCallReader, type ConnectorCall } from "./connector-calls"
 
 const RESULT = { success: "success", error: "error", running: "running" } as const
 const resultWord = (result: ConnectorCall["result"]) =>
   result === "success" ? t("codepuppy.ext.callSucceeded") : result === "error" ? t("codepuppy.ext.callFailed") : t("codepuppy.ext.callRunning")
 
-export function ConnectorCallLog(props: { engine: () => EngineApi | undefined; origins: readonly string[]; active: boolean }) {
+export function ConnectorCallLog(props: {
+  engine: () => EngineApi | undefined
+  /** 装在哪个目录(详情页所在的项目);只读这个目录里的对话。 */
+  directory?: string
+  origins: readonly string[]
+  active: boolean
+}) {
   const [limit, setLimit] = createSignal(CONNECTOR_CALL_BATCH)
   const [attempt, setAttempt] = createSignal(0)
+  // 每次进这一页(或点「重试」)换一个读取器,从最新的读起;「显示更多」用同一个,接着往前读。
+  const reader = createMemo(() => {
+    attempt()
+    const api = props.active ? props.engine() : undefined
+    return api ? connectorCallReader(api, { directory: props.directory, origins: new Set(props.origins) }) : undefined
+  })
+  // 离开这一页、关掉详情 ⇒ 正在读的那一次立刻停。
+  let reading: AbortController | undefined
+  const stop = () => {
+    reading?.abort()
+    reading = undefined
+  }
+  onCleanup(stop)
+  createEffect(() => {
+    if (!props.active) stop()
+  })
   const [log] = createResource(
     () => {
-      const api = props.active ? props.engine() : undefined
-      return api ? { api, origins: props.origins, limit: limit(), attempt: attempt() } : undefined
+      const current = reader()
+      return current ? { reader: current, limit: limit() } : undefined
     },
     // 读不出来不抛:失败也是一个值,页面说原因并给「重试」。
-    (input) => readConnectorCalls(input.api, new Set(input.origins), input.limit).catch(() => undefined),
+    async (input) => {
+      stop()
+      const own = (reading = new AbortController())
+      try {
+        const read = await input.reader.read(input.limit, own.signal)
+        return { calls: read.calls.slice(0, input.limit), more: read.calls.length > input.limit || !read.complete }
+      } catch {
+        return undefined
+      } finally {
+        if (reading === own) reading = undefined
+      }
+    },
   )
   const result = () => (log.loading && !log.latest ? undefined : log.latest)
   const failed = () => props.active && (!props.engine() || (log.state === "ready" && log.latest === undefined))

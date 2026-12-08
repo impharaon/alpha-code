@@ -6,8 +6,8 @@
  *     folder opens. Its tools are offered from what is known; the first use — a tool call, a resource or prompt read,
  *     an explicit connect — starts it, and that call waits for the start.
  *   · Known = the bundled declaration (first-party Office / video servers, #1565) or the listing the server itself gave
- *     the last time it ran here (remembered below). A connector never seen running starts as before, once, so its
- *     listing becomes known. The remembered listing carries everything it serves — tools, instructions, prompts,
+ *     the last time it ran here with the same command, folder and environment (remembered below). A connector never seen
+ *     running that way starts as before, once, so its listing becomes known. The remembered listing carries everything it serves — tools, instructions, prompts,
  *     resources and resource templates, Skills over MCP — and all of it is offered before the first start; reading any
  *     of them (a prompt, a resource, a skill) is a use that starts it.
  *   · A remembered listing that cannot be read or has the wrong shape counts as never seen: that connector starts once
@@ -40,11 +40,19 @@ export function startsOnFirstUse(config: { readonly type: string; readonly disab
   return config.type === "local" && config.disabled !== true && (known?.length ?? 0) > 0 && tryCodePuppyBootstrap() !== undefined
 }
 
-/** One remembered listing per server name and launch shape; the folder in the command reads the same in every folder. */
-export function listingKey(name: string, config: { readonly type: string; readonly command?: ReadonlyArray<string>; readonly cwd?: string }, directory: string) {
+/**
+ * One remembered listing per server name and launch shape — command with its arguments, folder, environment (any of them
+ * can change what the server lists, e.g. a toolset switch); the folder reads the same in every folder.
+ */
+export function listingKey(
+  name: string,
+  config: { readonly type: string; readonly command?: ReadonlyArray<string>; readonly cwd?: string; readonly environment?: Readonly<Record<string, string>> },
+  directory: string,
+) {
   if (config.type !== "local" || !config.command) return undefined
   const portable = (token: string | undefined) => (token === directory ? "{workspace}" : token ?? null)
-  return canonicalJsonDigest({ kind: "codepuppy-mcp-listing", name, command: config.command.map(portable), cwd: portable(config.cwd) }).slice("sha256:".length)
+  const environment = Object.fromEntries(Object.entries(config.environment ?? {}).map(([key, value]) => [key, portable(value)]))
+  return canonicalJsonDigest({ kind: "codepuppy-mcp-listing", name, command: config.command.map(portable), cwd: portable(config.cwd), environment }).slice("sha256:".length)
 }
 
 const stores = new Map<string, ReturnType<typeof open>>()

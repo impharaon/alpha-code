@@ -143,6 +143,15 @@ const call = (server: string) =>
     return result.content.map((part: any) => part.text).join("")
   })
 const launched = (pidFile: string) => fs.existsSync(pidFile)
+/** The remembered listing of a server under its launch shape, once every part of it has been written. */
+const rememberedIn = (state: string, name: string, config: unknown) => {
+  try {
+    const listing = JSON.parse(fs.readFileSync(path.join(state, "mcp-listings.json"), "utf8"))[listingKey(name, config as never, ROOT)!]
+    return ["prompts", "resources", "templates", "skills"].every((part) => Array.isArray(listing?.[part])) ? listing : undefined
+  } catch {
+    return undefined
+  }
+}
 // The witness that the boot reconcile ran and forked every eager start: a never-seen server (a fresh name each time, so no
 // listing of it is remembered) is launched by it. Waiting for
 // its launch (not a duration) is what makes "the first-use server was not launched" an observation rather than a race.
@@ -173,31 +182,32 @@ describe("#2000 F9: a first-party Office server starts on its first use", () => 
 })
 
 describe("#2000 F9: a third-party local server starts once to learn its tools, then waits for its first use", () => {
-  const firstPid = file("third-first.pid")
-  const secondPid = file("third-second.pid")
+  const pid = file("third.pid")
   const witnessPid = file("witness-2.pid")
-  // The pid file is part of the launch environment, not of the listing's identity (name + command + cwd).
-  const thirdParty = (pidFile: string) => new ConfigMCP.Local({ type: "local", command: [process.execPath, FIXTURE, "--third-party"], environment: { CODEPUPPY_MCP_TOOLS_FILE: toolsFile, CODEPUPPY_MCP_PID_FILE: pidFile } } as never)
+  // The same launch both times (the environment is part of the listing's identity); the first test removes the pid file
+  // once the listing is remembered, so the second sees whether its folder launched the server again.
+  const thirdParty = new ConfigMCP.Local({ type: "local", command: [process.execPath, FIXTURE, "--third-party"], environment: { CODEPUPPY_MCP_TOOLS_FILE: toolsFile, CODEPUPPY_MCP_PID_FILE: pid } } as never)
 
-  testEffect(mcpLayer({ files: thirdParty(firstPid) })).live("never seen: it starts with the folder and its listing is remembered", () =>
+  testEffect(mcpLayer({ files: thirdParty })).live("never seen: it starts with the folder and its listing is remembered", () =>
     Effect.gen(function* () {
       yield* until(statusOf("files").pipe(Effect.map((status: any) => (status?.status === "connected" ? status : undefined))), "files connected")
-      expect(launched(firstPid)).toBe(true)
-      const remembered = JSON.parse(fs.readFileSync(path.join(STATE, "mcp-listings.json"), "utf8"))
-      expect(Object.values(remembered).map((listing: any) => listing.tools.map((item: any) => item.name))).toContainEqual(["read_docx"])
+      expect(launched(pid)).toBe(true)
+      const listing: any = yield* until(Effect.sync(() => rememberedIn(STATE, "files", thirdParty)), "listing remembered")
+      expect(listing.tools.map((item: any) => item.name)).toEqual(["read_docx"])
+      fs.rmSync(pid)
     }),
   )
 
-  testEffect(mcpLayer({ files: thirdParty(secondPid), "witness-b": witness(witnessPid) })).live("seen before: the next folder spawns nothing for it until a tool is called", () =>
+  testEffect(mcpLayer({ files: thirdParty, "witness-b": witness(witnessPid) })).live("seen before: the next folder spawns nothing for it until a tool is called", () =>
     Effect.gen(function* () {
       yield* until(Effect.sync(() => (launched(witnessPid) ? true : undefined)), "boot reconcile launched the never-seen server")
-      expect(launched(secondPid)).toBe(false)
+      expect(launched(pid)).toBe(false)
       expect((yield* statusOf("files"))?.status).toBe("connected")
       expect(yield* toolNames).toContain("files/read_docx")
-      expect(launched(secondPid)).toBe(false)
+      expect(launched(pid)).toBe(false)
 
       expect(yield* call("files")).toBe("read_docx")
-      expect(launched(secondPid)).toBe(true)
+      expect(launched(pid)).toBe(true)
     }),
   )
 })
@@ -206,42 +216,35 @@ describe("#2000 F9: a third-party local server starts once to learn its tools, t
 // MCP, remembered the same way) — is offered before its first start from the same remembered listing, and reading one starts
 // it. Red before this change: a waiting server listed no prompt and no resource until something else started it.
 describe("#2000 F9: a waiting server offers its prompts and resources; reading one starts it", () => {
-  const firstPid = file("extras-first.pid")
-  const secondPid = file("extras-second.pid")
+  const pid = file("extras.pid")
   const witnessPid = file("witness-3.pid")
-  const docs = (pidFile: string) => new ConfigMCP.Local({ type: "local", command: [process.execPath, FIXTURE, "--extras"], environment: { CODEPUPPY_MCP_TOOLS_FILE: toolsFile, CODEPUPPY_MCP_SERVES_EXTRAS: "1", CODEPUPPY_MCP_PID_FILE: pidFile } } as never)
-  const remembered = () => {
-    try {
-      return JSON.parse(fs.readFileSync(path.join(STATE, "mcp-listings.json"), "utf8"))[listingKey("docs", docs(firstPid) as never, ROOT)!]
-    } catch {
-      return undefined
-    }
-  }
+  const docs = new ConfigMCP.Local({ type: "local", command: [process.execPath, FIXTURE, "--extras"], environment: { CODEPUPPY_MCP_TOOLS_FILE: toolsFile, CODEPUPPY_MCP_SERVES_EXTRAS: "1", CODEPUPPY_MCP_PID_FILE: pid } } as never)
 
-  testEffect(mcpLayer({ docs: docs(firstPid) })).live("never seen: it starts once and its prompts and resources are remembered with its tools", () =>
+  testEffect(mcpLayer({ docs })).live("never seen: it starts once and its prompts and resources are remembered with its tools", () =>
     Effect.gen(function* () {
-      const listing: any = yield* until(Effect.sync(() => (remembered()?.prompts?.length && remembered()?.resources?.length ? remembered() : undefined)), "prompts and resources remembered")
-      expect(launched(firstPid)).toBe(true)
+      const listing: any = yield* until(Effect.sync(() => rememberedIn(STATE, "docs", docs)), "prompts and resources remembered")
+      expect(launched(pid)).toBe(true)
       expect(listing.prompts.map((prompt: any) => prompt.name)).toEqual(["summarize"])
       expect(listing.resources.map((resource: any) => resource.uri)).toEqual(["docs://guide"])
       expect(listing.templates.map((template: any) => template.uriTemplate)).toEqual(["docs://{page}"])
+      fs.rmSync(pid)
     }),
   )
 
-  testEffect(mcpLayer({ docs: docs(secondPid), "witness-c": witness(witnessPid) })).live("seen before: its prompt and resources are listed without starting it; reading the prompt starts it", () =>
+  testEffect(mcpLayer({ docs, "witness-c": witness(witnessPid) })).live("seen before: its prompt and resources are listed without starting it; reading the prompt starts it", () =>
     Effect.gen(function* () {
       const mcp = yield* Mcp.Service
       yield* until(Effect.sync(() => (launched(witnessPid) ? true : undefined)), "boot reconcile launched the never-seen server")
-      expect(launched(secondPid)).toBe(false)
+      expect(launched(pid)).toBe(false)
       expect((yield* mcp.prompts()).map((prompt: any) => `${prompt.server}/${prompt.name}`)).toContain("docs/summarize")
       const catalog: any = yield* mcp.resourceCatalog()
       expect(catalog.resources.map((resource: any) => `${resource.server} ${resource.uri}`)).toContain("docs docs://guide")
       expect(catalog.templates.map((template: any) => `${template.server} ${template.uriTemplate}`)).toContain("docs docs://{page}")
-      expect(launched(secondPid)).toBe(false)
+      expect(launched(pid)).toBe(false)
 
       const prompt: any = yield* mcp.prompt({ server: "docs", name: "summarize" })
       expect(prompt?.messages?.[0]?.content?.text).toBe("summarize it")
-      expect(launched(secondPid)).toBe(true)
+      expect(launched(pid)).toBe(true)
     }),
   )
 })
@@ -281,7 +284,7 @@ describe("#2000 F9: an unreadable or wrong-shape remembered listing is treated a
     path.join(mixed, "mcp-listings.json"),
     JSON.stringify({
       [listingKey("files", files(wrongPid) as never, ROOT)!]: { tools: [tool], prompts: "not a list" },
-      [listingKey("known", known(knownPid) as never, ROOT)!]: { tools: [tool] },
+      [listingKey("known", known(knownPid) as never, ROOT)!]: { tools: [tool], prompts: [], resources: [], templates: [], skills: [] },
     }),
   )
   testEffect(mcpLayer({ files: files(wrongPid), known: known(knownPid), "witness-d": witness(witnessPid) }, mixed)).live("an entry of the wrong shape: that connector starts once; the valid one beside it still waits", () =>
@@ -293,6 +296,27 @@ describe("#2000 F9: an unreadable or wrong-shape remembered listing is treated a
       expect(yield* toolNames).toContain("known/read_docx")
       const listing: any = yield* until(Effect.sync(() => (Array.isArray(listingOf(mixed, "files", files(wrongPid))?.tools) && listingOf(mixed, "files", files(wrongPid))?.prompts !== "not a list" ? listingOf(mixed, "files", files(wrongPid)) : undefined)), "wrong-shape listing written again")
       expect(listing.tools.map((item: any) => item.name)).toEqual(["read_docx"])
+    }),
+  )
+})
+
+// #2000 Codex review 3: red on 16d3eedf44 — the listing's identity left out the environment, so the same command started with
+// another toolset (here: another tools file) reused the old listing: it did not start, showed the old tool and not the new.
+describe("#2000 F9: the same command with another environment is another listing", () => {
+  const state = path.join(ROOT, "state-environment")
+  const pid = file("toolset.pid")
+  const writeTool = { ...tool, name: "write_docx", description: "Write a Word document" }
+  const otherTools = file("tools-other.json")
+  fs.writeFileSync(otherTools, JSON.stringify([writeTool]))
+  const toolset = (tools: string) => new ConfigMCP.Local({ type: "local", command: [process.execPath, FIXTURE, "--toolset"], environment: { CODEPUPPY_MCP_TOOLS_FILE: tools, CODEPUPPY_MCP_PID_FILE: pid } } as never)
+  fs.mkdirSync(state, { recursive: true })
+  fs.writeFileSync(path.join(state, "mcp-listings.json"), JSON.stringify({ [listingKey("toolset", toolset(toolsFile) as never, ROOT)!]: { tools: [tool], prompts: [], resources: [], templates: [], skills: [] } }))
+
+  testEffect(mcpLayer({ toolset: toolset(otherTools) }, state)).live("switching the toolset starts it with the folder and offers only the new tools", () =>
+    Effect.gen(function* () {
+      yield* until(Effect.sync(() => (launched(pid) ? true : undefined)), "the folder launched the server")
+      yield* until(toolNames.pipe(Effect.map((names) => (names.includes("toolset/write_docx") ? names : undefined))), "new tool offered")
+      expect(yield* toolNames).not.toContain("toolset/read_docx")
     }),
   )
 })

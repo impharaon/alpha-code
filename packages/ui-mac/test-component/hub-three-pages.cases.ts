@@ -524,7 +524,8 @@ test("AC2 每页只有标题、一行副标题、搜索框和「添加 ▾」;�
     click(q(`[data-tab="${key}"]`))
     await waitFor(() => expect(q(".codepuppy-ext-ph-desc")?.textContent).toBe(zh[sub]))
     const head = q(".codepuppy-ext-pagehd")!
-    expect(q<HTMLInputElement>("input[type='search']", head)?.placeholder).toBe(zh["codepuppy.ext.sourceSearchPlaceholder"])
+    // #2000(冻结稿 2026-12-04 #shell-hub):搜索框写这一页的名字。
+    expect(q<HTMLInputElement>("input[type='search']", head)?.placeholder).toBe(zh[placeholder])
     expect(q("[data-more='add']", head)?.textContent).toBe(zh["codepuppy.ext.add"])
     // 页上不再有筛选条、说明框;技能页「推荐 / 系统」两个分段都看一遍。
     for (const segment of key === "connectors" ? [null] : ["recommended", "system"]) {
@@ -1679,7 +1680,7 @@ test("BC1 the one Hub search input reaches sources and its plus reaches the sing
  const calls:unknown[]=[]
  Object.assign(window.api.ext,{sourcesSearch:async(query:string)=>{calls.push(["search",query]);return answer},installFromSource:async(request:unknown)=>{calls.push(["install",request]);return {ok:true,packageId:"claude:context7",displayName:"context7",source:{kind:"marketplace",ecosystem:"claude",repository:"anthropics/claude-plugins-official",commit:"b5b01ac4",path:"external_plugins/context7",entryName:"context7"},installed:[],notRunning:[]}}})
  const input=q<HTMLInputElement>('input[type="search"]')!
- expect(input.placeholder).toBe("搜索插件、技能或 MCP")
+ expect(input.placeholder).toBe("搜索连接器")
  input.value="context7";input.dispatchEvent(new Event("input",{bubbles:true}))
  await waitFor(()=>expect(q("[data-source-candidate]" )).not.toBeNull())
  expect(qa('input[type="search"]')).toHaveLength(1)
@@ -2497,7 +2498,7 @@ test("#2000 detail: a failed 重连 says it could not connect, 复制诊断码 c
 })
 
 // #2000(Gemini UX-01):在技能 / 助手页搜索,本页已装的条目和「系统」里的出厂技能(按中文名)仍能搜到;跨页结果照旧接在下面。
-test("#2000 search keeps this page's installed items and built-in skills findable, by their shown names", async () => {
+test("#2000 search lists this page's installed, catalog and built-in matches first, by their shown names; other pages and sources follow", async () => {
   reset()
   receipts = [receipt("skill:conventional-commits", "conventional-commits", "skill")]
   inventoryRows = [inventoryRow("skill:conventional-commits", "conventional-commits", "skill", "enabled")]
@@ -2508,9 +2509,22 @@ test("#2000 search keeps this page's installed items and built-in skills findabl
     mount("skills")
     await waitFor(() => expect(q("[data-installed-row='skill:conventional-commits']")).toBeInstanceOf(HTMLElement))
     const input = q<HTMLInputElement>('input[type="search"]')!
+    expect(input.placeholder).toBe("搜索技能")
     const search = (query: string) => { input.value = query; input.dispatchEvent(new Event("input", { bubbles: true })) }
     search("conventional")
     await waitFor(() => expect(q("[data-page-search-results='skills'] [data-installed-row='skill:conventional-commits']")).toBeInstanceOf(HTMLElement))
+    // 本页的结果排在各来源的结果之前。
+    await waitFor(() => expect(q("[data-source-results]")).toBeInstanceOf(HTMLElement))
+    expect(q("[data-page-search-results]")!.compareDocumentPosition(q("[data-source-results]")!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    // 目录里这一页的条目。
+    const catalogSkill = (bundledCatalog as { entries: { id: string; type: string; name: string; displayName: string }[] }).entries.find((entry) => entry.type === "skill" && entry.id !== "skill:conventional-commits" && !factorySkillIds.includes(entry.name))!
+    search(catalogSkill.displayName)
+    await waitFor(() => expect(q(`[data-page-search-results='skills'] [data-entry='${catalogSkill.id}']`)).toBeInstanceOf(HTMLElement))
+    // 「系统」里应用自带的命令。
+    search("init")
+    await waitFor(() => expect(q("[data-builtin-search] [data-builtin-command='init']")).toBeInstanceOf(HTMLElement))
+    expect(q("[data-builtin-command='review']")).toBeNull()
+    expect(q(".codepuppy-gov-bar")).toBeNull()
     search("故障")
     await waitFor(() => expect(q("[data-page-search-results='skills'] [data-factory-skill='codepuppy-diagnostics'] b")?.textContent).toBe("故障诊断"))
     expect(q("[data-installed-row='skill:conventional-commits']")).toBeNull()
@@ -2521,5 +2535,9 @@ test("#2000 search keeps this page's installed items and built-in skills findabl
     search("docs")
     await waitFor(() => expect(qa("[data-own-agent='docs-writer']")).toHaveLength(1))
     expect(q("[data-page-search-results='agents'] [data-own-agent='docs-writer']")).toBeInstanceOf(HTMLElement)
+    expect(input.placeholder).toBe("搜索助手")
+    // 「系统」里应用自带的助手。
+    search("build")
+    await waitFor(() => expect(q("[data-builtin-search] [data-builtin-agent='build']")).toBeInstanceOf(HTMLElement))
   } finally { Object.assign(window.api.ext, { sourcesSearch: previous }) }
 })

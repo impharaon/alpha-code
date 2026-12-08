@@ -106,7 +106,6 @@ export const dict = {
   "codepuppy.ext.packageEffectAll": "All my projects",
   "codepuppy.ext.packageEffectProject": "This project only",
   "codepuppy.ext.sourceMarketplaceTitle": "Marketplace plugins",
-  "codepuppy.ext.sourceSearchPlaceholder": "Search plugins, skills or MCP",
   "codepuppy.ext.sourceGitFailed": "Could not read the Git plugin source. Check the address and try again.",
   "codepuppy.ext.sourceFailureDetail": "Reason: {{detail}}",
   "codepuppy.ext.checkUpdates": "Check for updates",

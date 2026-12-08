@@ -35,7 +35,7 @@ import { PluginSourceResults, PluginSourceChoices } from "./plugin-source-result
 import { PrerequisiteBadges } from "./package-capabilities"
 import type { PreparedPluginSourceV1, PreparePluginSourceInputV1 } from "../../main/plugin-sources"
 import type { PackageUpdateCheckV1 } from "../../shared/plugin-install"
-import { BuiltinControlsPanel } from "./builtin-controls-panel"
+import { BUILTIN_COMMANDS, BuiltinControlsPanel } from "./builtin-controls-panel"
 import { catalog, catalogSource, entryVersion, refreshCatalog } from "./catalog-source"
 import { installableCatalogEntries, installableCatalogPackages } from "./catalog-installable-view"
 import { Dialog } from "../codepuppy-ui/Dialog"
@@ -2430,14 +2430,34 @@ export function ExtensionHub(props: {
   })
   // 出厂技能按显示名也能搜到(UX-13/UX-01:中文名是用户看到的那个)。
   const factorySkillNames = createMemo(() => ext.factorySkills().filter((name) => matchesAgent({ name: `${name} ${factoryDisplayName(name)}` })))
-  // #2000(Gemini UX-01):搜索时本页已装的、本机文件条目与「系统」里的出厂技能仍在本页先列出来;
+  // #2000(Gemini UX-01,冻结稿 #shell-hub):搜索先列本页的 —— 已安装、目录里的、「系统」里应用自带的(技能、命令、助手);
   // 别的页的本机 / 自建包与自建助手、各来源的搜索结果照旧接在下面(一个搜索框跨页找,不重复列同一行)。
   const searchMatchesNative = (row: NativeSourceRowV1) => matchesAgent({ name: nativeName(row), description: nativeDescription(row) })
   const pageSearchNative = () => [...nativeGlobal(), ...nativeProject()].filter(searchMatchesNative)
   const pageSearchFactory = () => (section() === "skills" ? factorySkillNames() : [])
   const pageSearchAgents = () => (section() === "agents" ? ownAgentsUnreceipted() : [])
+  const pageSearchCatalog = (): { entries: CatalogEntry[]; packages: CatalogPackageViewV1[] } => {
+    switch (section()) {
+      case "connectors":
+        return { entries: [...browsable("mcp"), ...browsable("plugin"), ...browsableCloud(), ...browsable("bundle")], packages: [...browsablePackages(), ...browsableCloudPackages()] }
+      case "skills":
+        return { entries: browsable("skill"), packages: browsablePackagesOn("skills") }
+      case "agents":
+        return { entries: browsable("agent"), packages: browsableAgentPackages() }
+      default:
+        return { entries: [], packages: browsablePackagesOn("packages") }
+    }
+  }
+  const searchMatchesBuiltin = (name: string) => name.toLowerCase().includes(query().trim().toLowerCase())
+  const pageSearchBuiltinCount = () =>
+    section() === "skills"
+      ? BUILTIN_COMMANDS.filter((name) => searchMatchesBuiltin(`/${name}`)).length
+      : section() === "agents"
+        ? ext.store.agents.filter((agent) => agent.native !== false && searchMatchesBuiltin(agent.name)).length
+        : 0
   const pageSearchCount = () =>
-    orderedPackages().length + installedPage().global.length + installedPage().project.length + pageSearchNative().length + pageSearchFactory().length + pageSearchAgents().length
+    orderedPackages().length + installedPage().global.length + installedPage().project.length + pageSearchNative().length + pageSearchFactory().length + pageSearchAgents().length +
+    pageSearchCatalog().entries.length + pageSearchCatalog().packages.length + pageSearchBuiltinCount()
   const crossSearchPackages = () => localSearchPackages().filter((pack) => !orderedPackages().some((shown) => shown.packageId === pack.packageId))
   const crossSearchAgents = () => (section() === "agents" ? [] : ownAgentsUnreceipted())
   // 「添加 ▾」(批准稿 `#hub-add`,取代「导入」页签):每一项打开的都是原来那个导入窗口,窗口本身不改。
@@ -2555,7 +2575,7 @@ export function ExtensionHub(props: {
                   <HubIc name="search" size={14} />
                   <input
                     type="search"
-                    placeholder={t("codepuppy.ext.sourceSearchPlaceholder")}
+                    placeholder={t(currentTab().searchKey as never)}
                     value={query()}
                     onInput={(ev) => {
                       setQuery(ev.currentTarget.value)
@@ -2865,8 +2885,20 @@ export function ExtensionHub(props: {
                       <For each={installedPage().project}>{(row) => <InstalledRow row={row} />}</For>
                       <For each={pageSearchNative()}>{(row) => <NativeRow row={row} />}</For>
                       <For each={pageSearchAgents()}>{(agent) => <AgentRow a={agent} />}</For>
+                      <For each={pageSearchCatalog().entries}>{(e) => <EntryRow e={e} dim={e.type === "cloud" && !cloudReady()} />}</For>
+                      <For each={pageSearchCatalog().packages}>{(view) => <PackageRow view={view} dim={view.cloud && !cloudReady()} />}</For>
                       <For each={pageSearchFactory()}>{(name) => <FactorySkillRow name={name} />}</For>
                     </div>
+                  </Show>
+                  <Show when={section() === "skills" || section() === "agents"}>
+                    <BuiltinControlsPanel
+                      part={section() === "skills" ? "commands" : "agents"}
+                      query={query()}
+                      agents={ext.store.agents}
+                      requestReload={() => ext.requestEngineReload("built-in policy changed")}
+                      reloadAgents={ext.reloadAgents}
+                      flash={flash}
+                    />
                   </Show>
                   <Show when={crossSearchPackages().length || crossSearchAgents().length}>
                     <div class="codepuppy-ext-grid" data-local-search-results="">
@@ -2876,6 +2908,7 @@ export function ExtensionHub(props: {
                   </Show>
                   <PluginSourceResults query={query().trim()}
                     localPackageIds={localSearchPackages().map(pack => pack.packageId)}
+                    shownIds={pageSearchCatalog().packages.map((view) => view.catalogId)}
                     localMatchCount={pageSearchCount() + crossSearchPackages().length + crossSearchAgents().length} search={(value, progress) => {
                     const requestId = crypto.randomUUID()
                     const off = extIpc.onSourcesSearchProgress((id, result) => { if (id === requestId) progress?.(result) })

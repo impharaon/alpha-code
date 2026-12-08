@@ -20,27 +20,27 @@ beforeAll(async () => {
 }, 60_000)
 afterAll(async () => { await browser?.close(); server?.stop(true) })
 
-test("the shipped search placeholder fits the approved header at the default window size", async () => {
+// #2000(冻结稿 2026-12-04 #shell-hub):每一页的搜索框写这一页的名字(「搜索连接器」…),每一句都放得下。
+test("each page's shipped search placeholder fits the approved header at the default window size", async () => {
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, locale: "zh-CN" })
   try {
     await page.goto(new URL("docs/design/2026-11-15-plugin-package-install-and-card/frame.html#search", server.url).href)
     const input = page.locator("#search .codepuppy-ext-search input")
-    await input.evaluate((element, placeholder) => {
-      const field = element as HTMLInputElement
-      field.placeholder = placeholder
-      field.value = ""
-    }, dict["codepuppy.ext.sourceSearchPlaceholder"])
     await page.evaluate(() => document.fonts.ready)
-    const box = await input.evaluate(element => {
-      const field = element as HTMLInputElement
-      const style = getComputedStyle(field)
-      const context = document.createElement("canvas").getContext("2d")!
-      context.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`
-      return { height: field.parentElement!.getBoundingClientRect().height, placeholder: field.placeholder, available: field.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight),
-        required: context.measureText(field.placeholder).width + (parseFloat(style.letterSpacing) || 0) * Array.from(field.placeholder).length }
-    })
-    expect(box.height).toBe(30) // 新外壳页头搜索框 30px(冻结稿 2026-11-18 .phd .a-field),原 34
-    expect(box.placeholder).toBe("搜索插件、技能或 MCP")
-    expect(box.available).toBeGreaterThanOrEqual(box.required)
+    for (const key of ["codepuppy.ext.searchConnectors", "codepuppy.ext.searchSkills", "codepuppy.ext.searchAgents", "codepuppy.ext.searchPackages"] as const) {
+      const box = await input.evaluate((element, placeholder) => {
+        const field = element as HTMLInputElement
+        field.placeholder = placeholder
+        field.value = ""
+        const style = getComputedStyle(field)
+        const context = document.createElement("canvas").getContext("2d")!
+        context.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`
+        return { height: field.parentElement!.getBoundingClientRect().height, placeholder: field.placeholder, available: field.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight),
+          required: context.measureText(field.placeholder).width + (parseFloat(style.letterSpacing) || 0) * Array.from(field.placeholder).length }
+      }, dict[key])
+      expect(box.height).toBe(30) // 新外壳页头搜索框 30px(冻结稿 2026-11-18 .phd .a-field)
+      expect(box.placeholder).toBe(dict[key])
+      expect(box.available).toBeGreaterThanOrEqual(box.required)
+    }
   } finally { await page.close() }
 })

@@ -16,7 +16,7 @@ import { extIpc } from "./ext-ipc"
 import { AlertDialog, Button, Dialog, Textarea } from "../design-system"
 
 /** 引擎内置 command(REQ-037 机制核实面;上游冻结,变更随 sync retro 复核)。 */
-const BUILTIN_COMMANDS = ["init", "review"]
+export const BUILTIN_COMMANDS = ["init", "review"]
 
 const DEFAULT_GOV: CodePuppyBuiltinPolicy = {
   version: 1,
@@ -29,6 +29,8 @@ const DEFAULT_GOV: CodePuppyBuiltinPolicy = {
 export function BuiltinControlsPanel(props: {
   /** 只列哪一半;缺省两半都列。 */
   part?: "agents" | "commands"
+  /** 定制中心搜索时:只列名字里有这段字的项,不带名单模式与「恢复默认设置」;一项都不匹配就什么都不画(#2000 UX-01)。 */
+  query?: string
   agents: HubAgent[]
   /** 请 ext 调度器重载(等会话空闲);false = 请求没被受理。 */
   requestReload: () => Promise<boolean>
@@ -61,8 +63,13 @@ export function BuiltinControlsPanel(props: {
     for (const a of props.agents) if (a.native !== false) names.add(a.name)
     for (const n of gov().agents.hide) names.add(n)
     for (const n of gov().agents.disable) names.add(n)
-    return [...names].sort()
+    const q = props.query?.trim().toLowerCase()
+    return [...names].filter((name) => !q || name.toLowerCase().includes(q)).sort()
   })
+  const commandNames = () => {
+    const q = props.query?.trim().toLowerCase()
+    return BUILTIN_COMMANDS.filter((name) => !q || `/${name}`.includes(q))
+  }
   const visibleAgentNames = createMemo(() => props.agents.map((a) => a.name))
 
   const protectedReason = (name: string): string | null => {
@@ -164,9 +171,12 @@ export function BuiltinControlsPanel(props: {
   const g = gov
   const showAgents = () => props.part !== "commands"
   const showCommands = () => props.part !== "agents"
+  const searching = () => !!props.query?.trim()
+  const listed = () => (showAgents() ? agentNames().length : 0) + (showCommands() ? commandNames().length : 0)
   return (
-    <div class="codepuppy-gov">
-      <Show when={showAgents()}>
+    <Show when={!searching() || listed() > 0}>
+    <div class="codepuppy-gov" data-builtin-search={searching() ? "" : undefined}>
+      <Show when={showAgents() && !searching()}>
         <div class="codepuppy-gov-bar">
           <span class="codepuppy-gov-mode">
             <button data-on={g().mode === "denylist" ? "" : undefined} disabled={busy()} onClick={() => switchMode("denylist")}>
@@ -243,7 +253,7 @@ export function BuiltinControlsPanel(props: {
 
         {/* builtin commands */}
         <Show when={showCommands()}>
-          <For each={BUILTIN_COMMANDS}>
+          <For each={commandNames()}>
             {(name) => {
               const overridden = () => !!g().commands.override[name]
               return (
@@ -353,5 +363,6 @@ export function BuiltinControlsPanel(props: {
         />
       </Show>
     </div>
+    </Show>
   )
 }

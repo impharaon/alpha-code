@@ -106,7 +106,6 @@ export const dict = {
   "codepuppy.ext.packageEffectAll": "我的所有项目",
   "codepuppy.ext.packageEffectProject": "仅当前项目",
   "codepuppy.ext.sourceMarketplaceTitle": "市场插件",
-  "codepuppy.ext.sourceSearchPlaceholder": "搜索插件、技能或 MCP",
   "codepuppy.ext.sourceGitFailed": "未能读取 Git 插件来源，请检查地址后重试。",
   "codepuppy.ext.sourceFailureDetail": "原因：{{detail}}",
   "codepuppy.ext.checkUpdates": "检查更新",

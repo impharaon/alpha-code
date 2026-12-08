@@ -12,6 +12,8 @@ export type SourceInstallResult = { ok: true; packageId: string; displayName: st
 export function PluginSourceResults(props: {
   query: string
   localPackageIds?: string[]
+  /** 定制中心本页已经列出的目录条目:目录来源里的同一条不再列第二遍。 */
+  shownIds?: string[]
   localMatchCount?: number
   search(query: string, progress?: (result: SourceSearchResultV1) => void): Promise<SourceSearchResultV1>
   install(candidate: CandidateV1): Promise<SourceInstallResult>
@@ -40,7 +42,7 @@ export function PluginSourceResults(props: {
   const current = () => !result.error && result()?.query === props.query && !result.loading ? result() : progress()?.query === props.query ? progress() : undefined
   const candidates = createMemo(() => {
     const all = current()?.candidates ?? []
-    return all.filter(candidate => !candidate.installed || !props.localPackageIds?.includes(candidate.installed.packageId)).filter(
+    return all.filter(candidate => !candidate.installed || !props.localPackageIds?.includes(candidate.installed.packageId)).filter(candidate => !props.shownIds?.includes(candidate.id)).filter(
       (candidate) =>
         !candidate.sameAs || !all.some((other) => other.id === candidate.sameAs && other.id !== candidate.id),
     )

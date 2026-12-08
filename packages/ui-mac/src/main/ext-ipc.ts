@@ -280,10 +280,10 @@ const mcpDependencyErrors = new Map<string, string>()
 
 const mcpDependencyKey = (directory: string, name: string) => JSON.stringify([directory, name])
 
-const convergeManagedMcp = async (names: readonly string[], directory?: string) => {
+const convergeManagedMcp = async (names: readonly string[], directory?: string, options?: { restart?: boolean }) => {
     // DESIGN-v033-core-reliability §4.5(#1919):连接器增删的出网放行先在 main 热替换,收敛再连;失败清空动态半场(fail-closed)。
     refreshEgress?.()
-    const results = await runManagedMcp(names, directory)
+    const results = await runManagedMcp(names, directory, options)
     for (const result of results) {
       const key = mcpDependencyKey(result.directory, result.name)
       if (result.detail?.startsWith("dependency-missing:")) mcpDependencyErrors.set(key, result.detail)
@@ -1317,7 +1317,7 @@ ipcMain.handle("extensions-reconnect", productHandler(async (_event: IpcMainInvo
   const key = decodePackageScopeKey(input, ["componentId"])
   if (!key) return { ok: false, code: "invalid_input" }
   if (!ledgerGraphOf(key)) return { ok: false, code: "not_found" }
-  await packageOperations.run({ targetKey: key.packageId, scopeKey: key.scopeKey }, "reconnecting", () => convergeManagedMcp(managedMcpNamesOf(codepuppyGlobalRoot(), key.packageId)))
+  await packageOperations.run({ targetKey: key.packageId, scopeKey: key.scopeKey }, "reconnecting", () => convergeManagedMcp(managedMcpNamesOf(codepuppyGlobalRoot(), key.packageId), undefined, { restart: true }))
   return actionResult(key)
 }))
 

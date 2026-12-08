@@ -1,6 +1,6 @@
 // 设置的分组、分节与可搜索条目(#1911 3A,AC-02 / AC-04 / AC-13)。
 //
-// 左栏分组、设置页标题与 ⌘K 的「设置」结果共用这一张表,不各写一份。账户与用量 / 模型与服务商 / 记忆与存储 /
+// 左栏分组、设置页标题与 ⌘K 的「设置」结果共用这一张表,不各写一份。账户与用量 / 模型与服务商 / 存储与记忆 /
 // 运行环境四节的内容由 3C 经 `registerSettingsSlot` 挂进来;本表只登记它们的位置与名字。
 import { createSignal, type JSX } from "solid-js"
 import type { IconName } from "../../design-system"
@@ -12,7 +12,6 @@ export type SettingsSectionId =
   | "shortcuts"
   | "account"
   | "models"
-  | "run-permissions"
   | "tools-network"
   | "memory"
   | "runtimes"
@@ -32,8 +31,8 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   {
     label: "通用",
     sections: [
-      { id: "general", label: "常规", icon: "settings", items: ["回答进行中继续发送", "显示自定义助手", "更新后显示版本说明", "语言"] },
-      { id: "appearance", label: "外观", icon: "sun", items: ["浅色与深色", "字号"] },
+      { id: "general", label: "常规", icon: "settings", items: ["回答进行中继续发送", "自动批准权限", "显示自定义助手", "更新后显示版本说明", "语言", "字号", "打开文件用"] },
+      { id: "appearance", label: "外观", icon: "sun", items: ["浅色与深色"] },
       { id: "notifications", label: "通知", icon: "bell", items: ["助手完成时通知", "需要批准时通知", "出错时通知"] },
       { id: "shortcuts", label: "快捷键", icon: "keyboard", items: ["新建对话快捷键", "搜索与命令快捷键", "停止回答快捷键", "打开项目快捷键", "打开设置快捷键", "显示或隐藏右栏快捷键"] },
     ],
@@ -48,14 +47,13 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   {
     label: "安全",
     sections: [
-      { id: "run-permissions", label: "运行权限", icon: "shield", items: ["自动批准权限"] },
       { id: "tools-network", label: "工具与网络", icon: "wrench", items: ["工具启用与询问", "云端工具按次计费", "已允许的文件夹与命令", "联网站点", "联网记录"] },
     ],
   },
   {
     label: "数据",
     sections: [
-      { id: "memory", label: "记忆与存储", icon: "notebook", items: ["本机记忆", "扩展存储清理"] },
+      { id: "memory", label: "存储与记忆", icon: "notebook", items: ["本机记忆", "每次最多带入", "扩展存储清理"] },
       { id: "runtimes", label: "运行环境", icon: "package", items: ["本机组件", "WSL"] },
       { id: "diagnostics", label: "诊断与恢复", icon: "activity", items: ["导出诊断日志", "重启本地引擎", "未恢复问题"] },
     ],

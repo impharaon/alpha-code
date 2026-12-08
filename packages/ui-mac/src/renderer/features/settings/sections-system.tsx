@@ -1,4 +1,4 @@
-// 工具与网络 / 记忆与存储 / 运行环境 / 账户与用量 / 模型与服务商 / 诊断与恢复。
+// 工具与网络 / 存储与记忆 / 运行环境 / 账户与用量 / 模型与服务商 / 诊断与恢复。
 // 工具策略与出网围栏继续走各自即写的既有服务(design §4.5),这里只把它们放进新的设置页;清理存储、导出日志、
 // 重启引擎是显式动作,只在用户点击时执行。3C 的四节经 `registerSettingsSlot` 挂内容。
 import { createSignal, For, onCleanup, onMount, Show, type JSX } from "solid-js"
@@ -157,7 +157,7 @@ export function SlotSection(props: { id: Exclude<SettingsSlotId, "memory">; dire
   return <Slot id={props.id} directory={props.directory} />
 }
 
-/** 记忆与存储:挂了 3C 的页面(长期记忆 + 可回收缓存)就只显示它;没挂时至少保留扩展存储清理。 */
+/** 存储与记忆:挂了 3C 的页面(长期记忆 + 可回收缓存)就只显示它;没挂时至少保留扩展存储清理。 */
 export function MemorySection(props: { apis: SystemApis; directory: string | undefined }) {
   return <Slot id="memory" directory={props.directory} fallback={<Show when={props.apis.extensionStorage}>{(api) => <ExtensionStorageGroup api={api()} />}</Show>} />
 }

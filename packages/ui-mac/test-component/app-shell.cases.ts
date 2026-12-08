@@ -179,7 +179,7 @@ describe("设置页自动保存", () => {
     const store = createRoot(() => settings.createSettingsStore(fake.api))
     mount(() => settings.SettingsPage({ section: "general", store }))
     await flush(5)
-    expect([...host.querySelectorAll(".sr-row .t")].map(text)).toEqual(["回答进行中继续发送", "显示自定义助手", "更新后显示版本说明", "语言", "打开文件用"])
+    expect([...host.querySelectorAll(".sr-row .t")].map(text)).toEqual(["回答进行中继续发送", "自动批准权限", "显示自定义助手", "更新后显示版本说明", "语言", "字号", "打开文件用"])
     const language = rowOf("语言")!
     expect(text(language.querySelector(".ui-select"))).toBe("简体中文")
     language.querySelector(".ui-select")!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }))
@@ -235,6 +235,25 @@ describe("设置页自动保存", () => {
     expect(fake.current().general.openFilesWith).toBe("com.microsoft.VSCode")
     expect(text(trigger())).toBe("VS Code")
     expect(trigger().querySelector("img")?.getAttribute("src")).toBe("data:image/png;base64,AAAA")
+  })
+
+  // #2000 样张 #shell-settings:「自动批准权限」「字号」只在常规里(行为 / 界面),外观只剩浅色与深色;常规里改了即保存。
+  test("#2000 常规里的「自动批准权限」与「字号」即改即存;外观不再重复字号", async () => {
+    const fake = fakeApi({ ok: true, value: CODEPUPPY_SETTINGS_DEFAULTS, revision: "r" })
+    const store = createRoot(() => settings.createSettingsStore(fake.api))
+    mount(() => settings.SettingsPage({ section: "general", store }))
+    await flush(5)
+    click(switchIn(rowOf("自动批准权限")))
+    await flush(5)
+    expect(fake.current().permissions.autoApprove).toBe(true)
+    click(rowOf("字号")!.querySelector('[aria-label="增加 字号"]'))
+    await flush(5)
+    expect(fake.current().appearance.fontSize).toBe(CODEPUPPY_SETTINGS_DEFAULTS.appearance.fontSize + 1)
+    expect(fake.calls).toEqual(["update", "update"])
+    dispose?.()
+    mount(() => settings.SettingsPage({ section: "appearance", store, theme: { colorScheme: () => "light", setColorScheme: () => {} } }))
+    await flush(5)
+    expect([...host.querySelectorAll(".sr-row .t")].map(text)).toEqual(["浅色与深色"])
   })
 
   test("失败文案按结果码给出可读原因", () => {
@@ -1301,6 +1320,10 @@ describe("单一顶栏与顶栏右侧", () => {
     await flush(10)
     const side = host.querySelector("aside.cs")!
     expect([...side.querySelectorAll(".cs-sec")].map(text)).toEqual(["通用", "账户", "安全", "数据"])
+    // 同一样张的左栏:数据组第一项叫「存储与记忆」;「自动批准权限」已在常规里,安全组不再单列一个只有它的「运行权限」。
+    expect([...side.querySelectorAll(".cs-item .lbl")].map(text)).toEqual([
+      "常规", "外观", "通知", "快捷键", "账户与用量", "模型与服务商", "工具与网络", "存储与记忆", "运行环境", "诊断与恢复",
+    ])
     const diagnostics = [...side.querySelectorAll(".cs-item")].find((row) => text(row.querySelector(".lbl")) === "诊断与恢复")!
     expect(text(diagnostics.querySelector("[data-settings-problems]"))).toBe("1")
     click(side.querySelector('[aria-label="返回"]'))

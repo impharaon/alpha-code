@@ -8,7 +8,6 @@ import {
   GeneralSection,
   NotificationsSection,
   resetShortcuts,
-  RunPermissionsSection,
   ShortcutsSection,
   type ThemeControl,
 } from "./sections-personal"
@@ -16,7 +15,7 @@ import { createToolsView, DiagnosticsSection, MemorySection, SlotSection, ToolsH
 import { settingsStore, type SettingsStore } from "./settings-store"
 
 /** 依赖 `CodePuppySettings` 读值的分节(读不到 / 损坏时才需要提示)。 */
-const STORE_SECTIONS: ReadonlySet<SettingsSectionId> = new Set(["general", "appearance", "notifications", "shortcuts", "run-permissions"])
+const STORE_SECTIONS: ReadonlySet<SettingsSectionId> = new Set(["general", "appearance", "notifications", "shortcuts"])
 
 export function SettingsPage(props: { section: SettingsSectionId; directory?: string; store?: SettingsStore; apis?: SystemApis; theme?: ThemeControl }) {
   const store = () => props.store ?? settingsStore()
@@ -91,9 +90,6 @@ export function SettingsPage(props: { section: SettingsSectionId; directory?: st
           </Match>
           <Match when={props.section === "shortcuts"}>
             <ShortcutsSection {...sectionProps()} />
-          </Match>
-          <Match when={props.section === "run-permissions"}>
-            <RunPermissionsSection {...sectionProps()} />
           </Match>
           <Match when={props.section === "tools-network"}>
             <ToolsNetworkSection apis={apis()} directory={props.directory} view={toolsView} />

@@ -1,4 +1,4 @@
-// 常规 / 外观 / 通知 / 快捷键 / 运行权限 —— `CodePuppySettings` 的各项,改动即经 settings-store 自动保存。
+// 常规 / 外观 / 通知 / 快捷键 —— `CodePuppySettings` 的各项,改动即经 settings-store 自动保存。
 // 开关与分段控件在选择时提交;字号在步进确定后提交;快捷键在录到新组合时提交。每行行尾自己显示保存状态。
 import { createMemo, createResource, createSignal, For, Show } from "solid-js"
 import { EDITOR_APPS, type InstalledEditor } from "../../../shared/editor-apps"
@@ -53,6 +53,14 @@ export function GeneralSection(props: SectionProps) {
             <FollowupRow {...props} value={current().general.followup} />
             <ToggleRow
               {...props}
+              rowKey="permissions.autoApprove"
+              title="自动批准权限"
+              description="普通审批自动允许一次;访问工作区外的文件夹和安装扩展仍会询问"
+              checked={current().permissions.autoApprove}
+              change={(v) => (s) => ({ ...s, permissions: { ...s.permissions, autoApprove: v } })}
+            />
+            <ToggleRow
+              {...props}
               rowKey="general.showCustomAgents"
               title="显示自定义助手"
               description="在助手选择里列出你创建或导入的助手"
@@ -65,7 +73,14 @@ export function GeneralSection(props: SectionProps) {
       </Show>
       <SettingGroup title="界面">
         <LanguageRow />
-        <Show when={value()}>{(current) => <OpenFilesWithRow {...props} value={current().general.openFilesWith} />}</Show>
+        <Show when={value()}>
+          {(current) => (
+            <>
+              <FontSizeRow {...props} value={current().appearance.fontSize} />
+              <OpenFilesWithRow {...props} value={current().general.openFilesWith} />
+            </>
+          )}
+        </Show>
       </SettingGroup>
     </>
   )
@@ -183,7 +198,6 @@ function LanguageRow() {
 export type ThemeControl = { colorScheme: () => ColorScheme; setColorScheme: (scheme: ColorScheme) => void }
 
 export function AppearanceSection(props: SectionProps & { theme?: ThemeControl }) {
-  const font = rowStatus(props.store, "appearance.fontSize")
   return (
     <SettingGroup title="界面">
       <Show when={props.theme}>
@@ -205,28 +219,31 @@ export function AppearanceSection(props: SectionProps & { theme?: ThemeControl }
           />
         )}
       </Show>
-      <Show when={props.store.value()}>
-        {(current) => (
-          <SettingRow
-            title="字号"
-            status={font.status}
-            error={font.error}
-            onRetry={font.onRetry}
-            control={
-              <NumberStepper
-                label="字号"
-                unit="px"
-                min={8}
-                max={72}
-                value={current().appearance.fontSize}
-                disabled={!props.editable}
-                onChange={(size) => void props.store.commit("appearance.fontSize", (s) => ({ ...s, appearance: { ...s.appearance, fontSize: size } }))}
-              />
-            }
-          />
-        )}
-      </Show>
     </SettingGroup>
+  )
+}
+
+/** 字号(#2000 样张 #shell-settings 常规 › 界面):步进确定后提交。 */
+function FontSizeRow(props: SectionProps & { value: number }) {
+  const font = rowStatus(props.store, "appearance.fontSize")
+  return (
+    <SettingRow
+      title="字号"
+      status={font.status}
+      error={font.error}
+      onRetry={font.onRetry}
+      control={
+        <NumberStepper
+          label="字号"
+          unit="px"
+          min={8}
+          max={72}
+          value={props.value}
+          disabled={!props.editable}
+          onChange={(size) => void props.store.commit("appearance.fontSize", (s) => ({ ...s, appearance: { ...s.appearance, fontSize: size } }))}
+        />
+      }
+    />
   )
 }
 
@@ -252,25 +269,6 @@ export function NotificationsSection(props: SectionProps) {
               />
             )}
           </For>
-        </SettingGroup>
-      )}
-    </Show>
-  )
-}
-
-export function RunPermissionsSection(props: SectionProps) {
-  return (
-    <Show when={props.store.value()}>
-      {(current) => (
-        <SettingGroup title="批准">
-          <ToggleRow
-            {...props}
-            rowKey="permissions.autoApprove"
-            title="自动批准权限"
-            description="普通审批自动允许一次;访问工作区外的文件夹和安装扩展仍会询问"
-            checked={current().permissions.autoApprove}
-            change={(v) => (s) => ({ ...s, permissions: { ...s.permissions, autoApprove: v } })}
-          />
         </SettingGroup>
       )}
     </Show>

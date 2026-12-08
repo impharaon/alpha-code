@@ -517,7 +517,7 @@ async function run() {
       check: async () => {},
       install: async () => {},
     } as never,
-    showUpdater: () => {},
+    requestUpdateCheck: () => {},
     setBackgroundColor: () => {},
     exportDebugLogs: async () => "",
     recordFatalRendererError: (value) => record("renderer-fatal", { value }),

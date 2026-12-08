@@ -9,6 +9,7 @@ import { transformAsync } from "@babel/core"
 import presetTypescript from "@babel/preset-typescript"
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import presetSolid from "babel-preset-solid"
+import type { ShellModule } from "../src/renderer/design-system/spatial/app-shell"
 
 GlobalRegistrator.register()
 const solid = await import("solid-js/dist/solid.js")
@@ -330,7 +331,7 @@ describe("左栏调宽与项目标题(#1927)", () => {
     let pageMounts = 0
     mount(() =>
       ds.AppShell({
-        get modules() {
+        get modules(): ShellModule<"chat" | "automations" | "settings">[] {
           return [
             { id: "chat", label: "对话", icon: "message" },
             { id: "automations", label: "自动化", icon: "clock", badge: badge(), badgeLabel: `${badge()} 个任务上次运行失败` },

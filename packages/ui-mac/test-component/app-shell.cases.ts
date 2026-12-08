@@ -1845,7 +1845,7 @@ describe("连接门的动作(UX-06)", () => {
     stubApi({ recovery: { retryEngine: async () => false } })
     const gate = gateEngine()
     const shell = await import("../src/renderer/shell/index")
-    mount(() => [ds.Toaster({}), shell.EngineGate({ engine: gate.engine, children: document.createElement("div") })])
+    mount(() => [ds.Toaster(), shell.EngineGate({ engine: gate.engine, children: document.createElement("div") })])
     gate.set("unreachable", false)
     await flush()
     click(button("重启本地引擎"))
@@ -1885,7 +1885,7 @@ describe("登录失败的提示", () => {
     let emit: ((e: { code: "exchange_failed" | "contract_incompatible" }) => void) | undefined
     let signIns = 0
     mount(() => [
-      ds.Toaster({}),
+      ds.Toaster(),
       shell.AuthErrorNotice({ subscribe: (listener) => ((emit = listener as never), () => (emit = undefined)), signIn: () => void signIns++ }),
     ])
     await flush()
@@ -1905,7 +1905,7 @@ describe("登录失败的提示", () => {
     const shell = await import("../src/renderer/shell/index")
     const ds = await import("../src/renderer/design-system/index")
     let emit: ((e: { code: "contract_incompatible" }) => void) | undefined
-    mount(() => [ds.Toaster({}), shell.AuthErrorNotice({ subscribe: (listener) => ((emit = listener as never), () => {}), signIn: () => {} })])
+    mount(() => [ds.Toaster(), shell.AuthErrorNotice({ subscribe: (listener) => ((emit = listener as never), () => {}), signIn: () => {} })])
     await flush()
     emit!({ code: "contract_incompatible" })
     await flush(50)

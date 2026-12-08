@@ -17,7 +17,7 @@ import { BrowserWindow, Notification, powerMonitor } from "electron"
 // CLIENT subpath(纯 fetch,main 的 Node 环境同样适用;v2 barrel 的 Node-only 依赖问题是 renderer 限定)
 import { engineClient } from "./engine-client"
 import { promptAndWait } from "./engine-session-turn"
-import type { AutomationEvent, AutomationRunNowErrorCode, AutomationRunRecord, AutomationTask } from "../shared/automation-types"
+import type { AutomationEvent, AutomationRunNowErrorCode, AutomationRunRecord, AutomationStopErrorCode, AutomationTask } from "../shared/automation-types"
 import { AUTOMATION_DEFAULTS } from "../shared/automation-types"
 import { rescheduleAfterGap, shouldTripBreaker } from "../shared/automation-schedule"
 import { getAutomation, listAutomations, readAutomationState, saveAutomation, writeAutomationState } from "./codepuppy-automations"
@@ -38,6 +38,8 @@ const plannedAt = new Map<string, number>()
 let runningTaskId: string | null = null
 /** 正在运行的那一次从何时开始(毫秒),左栏与详情据此显示「运行中 · 已用时」。 */
 let runningSince: number | null = null
+/** 正在运行的那一次的「停止」:中断引擎那一轮并让这次运行记为 stopped。没在跑时为 null。 */
+let stopRunning: (() => void) | null = null
 const MAX_TIMEOUT_MS = 2 ** 31 - 1 // setTimeout 上限 ~24.8 天 → 超长延迟分段
 
 export function getPlannedFireAt(id: string): number | null {
@@ -50,6 +52,13 @@ export function isAutomationRunning(id: string): boolean {
 
 export function automationRunningSince(id: string): number | null {
   return runningTaskId === id ? runningSince : null
+}
+
+/** 「停止本次」:只停这条任务此刻在本机的那一次运行(云端平台上的运行不经本机,停不到)。 */
+export function stopAutomationRun(id: string): { ok: true } | { ok: false; code: AutomationStopErrorCode; reason: string } {
+  if (runningTaskId !== id || !stopRunning) return { ok: false, code: "automation-stop-not-running", reason: "task is not running" }
+  stopRunning()
+  return { ok: true }
 }
 
 function broadcast(event: AutomationEvent): void {
@@ -155,6 +164,7 @@ export async function runAutomationNow(
   } finally {
     runningTaskId = null
     runningSince = null
+    stopRunning = null
   }
   const fresh = getAutomation(id)
   if (fresh) {
@@ -197,6 +207,7 @@ async function fire(id: string): Promise<void> {
     } finally {
       runningTaskId = null
       runningSince = null
+      stopRunning = null
     }
   }
 
@@ -222,7 +233,7 @@ async function fire(id: string): Promise<void> {
     broadcast({ type: "tasks-changed" })
   }
 
-  if (task.notify.system && record.status !== "skipped-overlap" && record.status !== "skipped-cap") {
+  if (task.notify.system && record.status !== "skipped-overlap" && record.status !== "skipped-cap" && record.status !== "stopped") {
     const body =
       record.status === "ok"
         ? (record.summary ?? "已完成")
@@ -262,22 +273,31 @@ async function executeTask(task: AutomationTask): Promise<AutomationRunRecord> {
     return { at: new Date().toISOString(), status: "failed", summary: "scheduler not started", reasonCode: "automation-run-not-ready" }
   const at = new Date().toISOString()
   const started = Date.now()
+  // 「停止本次」从这一刻起就有效:等引擎就绪那几秒里点了停止,这次运行不再开始。
+  let sessionID: string | undefined
+  let stopped = false
+  let client: ReturnType<typeof engineClient> | undefined
+  const controller = new AbortController()
+  stopRunning = () => {
+    stopped = true
+    controller.abort()
+    if (client && sessionID) void client.session.interrupt({ sessionID }).catch(() => {})
+  }
   const server = await awaitServer(task.target.projectDir).catch(() => undefined)
+  if (stopped) return { at, status: "stopped", durationMs: Date.now() - started, summary: "已手动停止" }
   if (!server) return { at, status: "failed", summary: "runtime-unavailable", reasonCode: "automation-run-not-ready" }
   // `#1667`(清点表 S6 / S9):OpenCode 2 的客户端;口令由 engineClient 补成 Basic 头(I8:只在 main 里)。
-  const client = engineClient(server)
+  const engine = (client = engineClient(server))
   const directory = task.target.projectDir
   const profile = AUTOMATION_PROFILES[task.target.agent as AutomationAgentID] ?? "none"
 
-  let sessionID: string | undefined
   let timedOut = false
   let elicitation: ReturnType<typeof watchAutomationElicitations> | undefined
-  const controller = new AbortController()
   const killer = setTimeout(
     () => {
       timedOut = true
       controller.abort()
-      if (sessionID) void client.session.interrupt({ sessionID }).catch(() => {})
+      if (sessionID) void engine.session.interrupt({ sessionID }).catch(() => {})
     },
     task.budget.maxDurationMin * 60_000,
   )
@@ -292,7 +312,7 @@ async function executeTask(task: AutomationTask): Promise<AutomationRunRecord> {
       throw new Error(`这条任务没有发出去:${MODERATION_BLOCKED_REASON}。修改任务内容后可以重新运行。`)
     // 2.x 的 agent / 模型挂在会话上(prompt 的载荷里没有这两格),建会话时一并给。
     const model = parseModel(task.target.model)
-    const created = await client.session.create(
+    const created = await engine.session.create(
       {
         location: { directory },
         title: `⏱ 自动化 · ${task.name}`,
@@ -305,14 +325,14 @@ async function executeTask(task: AutomationTask): Promise<AutomationRunRecord> {
 
     const promptID = SessionMessage.ID.create()
     if (!await unattendedRuns.register(sessionID, { agent: task.target.agent, promptID }, controller.signal)) {
-      await client.session.remove({ sessionID }).catch(() => {})
+      await engine.session.remove({ sessionID }).catch(() => {})
       return { at, status: "failed", summary: "automation run not ready", reasonCode: "automation-run-not-ready" }
     }
-    elicitation = watchAutomationElicitations(client, directory)
-    const reply = await promptAndWait(client, { sessionID, text: task.prompt, id: promptID }, controller.signal)
+    elicitation = watchAutomationElicitations(engine, directory)
+    const reply = await promptAndWait(engine, { sessionID, text: task.prompt, id: promptID }, controller.signal)
 
     await elicitation.stop()
-    const denial = await readAutomationDenial(client, sessionID, profile, controller.signal)
+    const denial = await readAutomationDenial(engine, sessionID, profile, controller.signal)
     controller.signal.throwIfAborted()
     const status = denial ? "failed" as const : "ok" as const
     const finishedAt = new Date().toISOString()
@@ -339,11 +359,13 @@ async function executeTask(task: AutomationTask): Promise<AutomationRunRecord> {
     }
   } catch (error) {
     await elicitation?.stop()
-    const denial = !timedOut && sessionID ? await readAutomationDenial(client, sessionID, profile, controller.signal) : undefined
-    const status = timedOut ? "timeout" : "failed"
+    const denial = !timedOut && !stopped && sessionID ? await readAutomationDenial(engine, sessionID, profile, controller.signal) : undefined
+    const status = timedOut ? "timeout" : stopped ? "stopped" : "failed"
     const summary = timedOut
       ? `超过 ${task.budget.maxDurationMin} 分钟,已中断`
-      : denial ?? (elicitation?.connector ? elicitationCopy(elicitation.connector) : error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300))
+      : stopped
+        ? "已手动停止"
+        : denial ?? (elicitation?.connector ? elicitationCopy(elicitation.connector) : error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300))
     // 失败也留痕(best-effort):status.json 进 run 目录,方便详情页回溯。
     const runId = `auto-${task.id}-${runTimestamp(new Date(started))}`
     const saved = writeRunFiles(directory, runId, {

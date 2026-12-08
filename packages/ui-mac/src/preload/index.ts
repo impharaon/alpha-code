@@ -547,6 +547,7 @@ const api: ElectronAPI = {
     pauseAll: (paused) => ipcRenderer.invoke("automations-pause-all", paused),
     loginItem: (open) => ipcRenderer.invoke("automations-login-item", open),
     runNow: (id) => ipcRenderer.invoke("automations-run-now", id),
+    stop: (id) => ipcRenderer.invoke("automations-stop", id),
     nlLlm: (text, projectDir) => ipcRenderer.invoke("automations-nl-llm", text, projectDir),
     cloudSync: () => ipcRenderer.invoke("automations-cloud-sync"),
     onEvent: (cb) => {

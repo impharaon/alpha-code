@@ -22,7 +22,15 @@ configureUserDataPath(ROOT)
 const PROJECT = fs.mkdtempSync(join(os.tmpdir(), "codepuppy-1353-project-"))
 
 /** 引擎侧被调用过什么。断言的核心是它**空着**。 */
-const engine: { created: unknown[]; prompted: unknown[]; down: boolean; onPrompt?: () => void } = { created: [], prompted: [], down: false }
+const engine: {
+  created: unknown[]
+  prompted: unknown[]
+  interrupted: unknown[]
+  down: boolean
+  onPrompt?: () => void
+  /** 给了就由它决定「等这一轮跑完」什么时候回来(停止本次的用例让它一直等到被中断)。 */
+  onWait?: (signal: AbortSignal | undefined) => Promise<unknown>
+} = { created: [], prompted: [], interrupted: [], down: false }
 /** 落盘的 run 文件:`status.json` 的内容就是本票在自动化侧的用户可观察面。 */
 const runFiles: Array<{ runId: string; files: Record<string, string> }> = []
 
@@ -72,10 +80,13 @@ mock.module("./engine-client", () => ({
         engine.onPrompt?.()
         return {}
       },
-      interrupt: async () => ({ interrupted: true }),
+      interrupt: async (args: unknown) => {
+        engine.interrupted.push(args)
+        return { interrupted: true }
+      },
       remove: async () => undefined,
     },
-    experimental: { session: { wait: async () => undefined } },
+    experimental: { session: { wait: async (_args: unknown, options?: { signal?: AbortSignal }) => engine.onWait?.(options?.signal) } },
     message: {
       list: async () => ({
         data: [
@@ -91,7 +102,7 @@ const { initModerationKeywords, resetModerationKeywordsForTests, MODERATION_BLOC
   "./moderation-keywords"
 )
 const { saveAutomation, getAutomation, readAutomationState, writeAutomationState } = await import("./codepuppy-automations")
-const { startAutomationScheduler, runAutomationNow, rearmAutomations, automationRunningSince } = await import("./automation-scheduler")
+const { startAutomationScheduler, runAutomationNow, rearmAutomations, automationRunningSince, stopAutomationRun } = await import("./automation-scheduler")
 const { initAutomationLlm, llmParseAutomation } = await import("./automation-llm")
 const { unattendedRuns } = await import("./codepuppy-unattended")
 const { buildUnattendedAck } = await import("./codepuppy-sidecar-messages")
@@ -212,6 +223,37 @@ test("运行中的那一次带开始时刻;没在跑的任务与跑完之后都�
   expect(during).toBeLessThanOrEqual(Date.now())
   expect(other).toBeNull()
   expect(automationRunningSince("since-1")).toBeNull()
+})
+
+// #shell-automations 任务详情的「停止本次」:中断引擎那一轮,这一次记为「已停止」(不是失败、不计入连败熔断);
+// 没在跑的任务停不了,说清楚原因码。
+test("停止本次:正在跑的那一轮被中断,这一次记为 stopped;没在跑的任务返回 automation-stop-not-running", async () => {
+  await armKeywords("赌博")
+  expect(saveAutomation(makeTask("stop-1", "每天把测试跑一遍并写个小结")).ok).toBe(true)
+  expect(stopAutomationRun("stop-1")).toEqual({ ok: false, code: "automation-stop-not-running", reason: "task is not running" })
+  engine.interrupted.length = 0
+  let waiting!: () => void
+  const waitingStarted = new Promise<void>((resolve) => (waiting = resolve))
+  engine.onWait = (signal) =>
+    new Promise((_resolve, reject) => {
+      waiting()
+      signal?.addEventListener("abort", () => reject(signal.reason))
+    })
+  try {
+    const run = runAutomationNow("stop-1")
+    await waitingStarted
+    expect(automationRunningSince("stop-1")).not.toBeNull()
+    expect(stopAutomationRun("stop-1")).toEqual({ ok: true })
+    expect(await run).toEqual({ ok: true })
+  } finally {
+    engine.onWait = undefined
+  }
+  const record = getAutomation("stop-1")?.lastRun
+  expect(record?.status).toBe("stopped")
+  expect(record?.summary).toBe("已手动停止")
+  expect(engine.interrupted).toEqual([{ sessionID: `sess-${engine.created.length}` }])
+  expect(automationRunningSince("stop-1")).toBeNull()
+  expect(stopAutomationRun("stop-1").ok).toBe(false)
 })
 
 test("词表读不到时不拦 —— 定时任务照跑(没做过的检查不摆出一个做过的样子)", async () => {

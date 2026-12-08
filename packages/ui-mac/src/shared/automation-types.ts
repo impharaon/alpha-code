@@ -10,7 +10,8 @@ export type AutomationSchedule =
   | { kind: "interval"; everyMinutes: number; tz?: string }
   | { kind: "once"; at: string; tz?: string } // ISO 时间戳(A1 UI 不产,实体预留)
 
-export type AutomationRunStatus = "ok" | "failed" | "timeout" | "skipped-overlap" | "skipped-cap"
+/** stopped = 用户在运行中点了「停止本次」(不算失败,不计入连败熔断,不发完成通知)。 */
+export type AutomationRunStatus = "ok" | "failed" | "timeout" | "stopped" | "skipped-overlap" | "skipped-cap"
 
 /**
  * 这次运行可打开的结果在哪(DESIGN-v033-plugins-preview-office §4.9,`#1951`):
@@ -88,6 +89,9 @@ export type AutomationRunNowErrorCode =
   | "automation-run-not-found" // 任务已删除
   | "automation-run-busy" // 另一个任务在运行(全局并发 1)
   | "automation-run-daily-cap" // 今日已达每日上限
+
+/** 「停止本次」被拒的本地结构码:这条任务此刻没有在本机运行(已跑完,或从未开始)。 */
+export type AutomationStopErrorCode = "automation-stop-not-running"
 
 /** [#1592] 「用 AI 解析」失败的本地结构码;原始报错只进日志。 */
 export type AutomationParseErrorCode =

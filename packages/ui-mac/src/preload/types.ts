@@ -62,6 +62,7 @@ import type {
   AutomationGlobalState,
   AutomationParseErrorCode,
   AutomationRunNowErrorCode,
+  AutomationStopErrorCode,
   AutomationTask,
   AutomationSchedule,
 } from "../shared/automation-types"
@@ -1455,6 +1456,8 @@ export type ElectronAPI = {
     /** A2:立即运行(不改 next-fire;占并发位;计日 cap)。 */
     /** [#1592] 被拒时带本地结构码 `code`(界面按它出文案);`reason` 只是日志串。 */
     runNow: (id: string) => Promise<{ ok: true } | { ok: false; code: AutomationRunNowErrorCode; reason: string }>
+    /** 「停止本次」:停这条任务此刻在本机的那一次运行;没在跑时带 `code`。 */
+    stop: (id: string) => Promise<{ ok: true } | { ok: false; code: AutomationStopErrorCode; reason: string }>
     /** A2:LLM 辅助解析(规则失败时用户显式触发;临时会话一次抽取即删)。 */
     nlLlm: (
       text: string,

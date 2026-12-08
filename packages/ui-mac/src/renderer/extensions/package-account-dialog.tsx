@@ -1,13 +1,11 @@
 import { packageSecretKind } from "./ext-package-presentation"
-import { createEffect, createResource, createSignal, on, onCleanup, For, Match, Show, Switch } from "solid-js"
-import type { ElectronAPI, InstalledPackageV1 } from "../../preload/types"
-import { Button } from "../codepuppy-ui/Button"
-import { Dialog } from "../codepuppy-ui/Dialog"
+import { createEffect, createSignal, on, onCleanup, For, Match, Show, Switch } from "solid-js"
+import type { InstalledPackageV1 } from "../../preload/types"
 import { t } from "../i18n"
-import { extensionError } from "./ext-presentation"
-import { Button as UiButton, CollapsibleGroup, Dialog as UiDialog, IconButton, InlineNotice, Input } from "../design-system"
+import { Button as UiButton, Checkbox, CollapsibleGroup, Dialog as UiDialog, IconButton, InlineNotice, Input } from "../design-system"
 import { connectorAuthFailureOf, type ConnectorAuthFailure, type PackageActionResult } from "../../shared/extension-status-projection"
-import { extIpc, extensionsIpc } from "./ext-ipc"
+import type { PackageAuthorizationItemV1 } from "../../shared/package-admission"
+import { extensionsIpc } from "./ext-ipc"
 import { CONNECTOR_AUTH_FAILURE_COPY, EXTENSION_STAGE_COPY } from "./package-copy"
 import type { ExtensionsApi } from "./use-extensions"
 
@@ -39,98 +37,6 @@ function declaredTokenUrl(items: readonly { kind: string; sensitive?: boolean; d
   }
 }
 
-/** Management and timeline use the same package-bound input and the existing main credential writer. */
-export function PackageAccountDialog(props: {
-  packageId: string
-  source: InstalledPackageV1["source"]
-  label: string
-  needId: string
-  save: ElectronAPI["ext"]["savePackageSecrets"]
-  onClose(): void
-  onSaved(): void | Promise<void>
-}) {
-  const [authorization, { refetch }] = createResource(() => [props.packageId, props.needId], () => extIpc.packageAuthorization(props.packageId))
-  onCleanup(extIpc.onHubViewChanged(() => { void refetch() }))
-  const items = () => {
-    if (authorization.error) return []
-    const value = authorization()
-    return value?.ok ? value.items.filter(item => item.kind === "secret" || item.kind === "option" || item.kind === "mcp-version") : []
-  }
-  const selected = () => items().find(item => item.prerequisiteId === props.needId)
-  // One dialog edits everything the package asks for (connector credentials, service settings, connector versions), saved together.
-  const fields = () => selected() ? items() : []
-  const [values, setValues] = createSignal<Record<string, string | number | boolean>>({})
-  createEffect(on(() => [props.packageId, props.needId], () => setValues({})))
-  const [busy, setBusy] = createSignal(false)
-  const [error, setError] = createSignal("")
-  const close = () => { setValues({}); props.onClose() }
-  const submit = async () => {
-    if (busy()) return
-    if (!selected()) { setError(t("codepuppy.ext.packageAccountUnavailable")); return }
-    setBusy(true)
-    setError("")
-    try {
-      const options = Object.fromEntries(fields().flatMap(item => {
-        const value = values()[item.prerequisiteId]
-        if (item.kind !== "option" || value === undefined) return []
-        if (item.type === "number" && (String(value).trim() === "" || !Number.isFinite(Number(value)))) throw Error("Invalid number")
-        return [[item.key, item.type === "number" ? Number(value) : value]]
-      }))
-      const secrets = Object.fromEntries(fields().flatMap(item => {
-        const value = values()[item.prerequisiteId]
-        return item.kind === "secret" && typeof value === "string" && value.length ? [[item.prerequisiteId, value]] : []
-      }))
-      const mcpVersions = Object.fromEntries(fields().flatMap(item => item.kind === "mcp-version" ? [[item.key, String(values()[item.prerequisiteId] ?? item.value)]] : []))
-      const settings = fields().some(item => item.kind === "option")
-      const versions = fields().some(item => item.kind === "mcp-version")
-      const result = await props.save({ packageId: props.packageId, ...(fields().some(item => item.kind === "secret") ? { secrets } : {}), ...(settings ? { options } : {}), ...(versions ? { mcpVersions } : {}) })
-      if (!result.ok) {
-        setError(extensionError(result.reason, "codepuppy.ext.packageCredentialSaveFailed"))
-        return
-      }
-      setValues({})
-      await props.onSaved()
-      close()
-    } catch {
-      setError(t("codepuppy.ext.packageCredentialSaveFailed"))
-    } finally {
-      setBusy(false)
-    }
-  }
-  return (
-    <Dialog open onClose={close} size="sm" title={t(selected()?.kind === "option" || selected()?.kind === "mcp-version" ? "codepuppy.ext.packageSettingsTitle" : "codepuppy.ext.packageTokenTitle", { name: props.label })}
-      footer={<Button variant="primary" loading={busy()} onClick={() => void submit()}>{t("codepuppy.ext.packageSaveToken")}</Button>}>
-      <p>{t(selected()?.kind === "option" || selected()?.kind === "mcp-version" ? "codepuppy.ext.packageSettingsPurpose" : packageSecretKind(props.packageId, props.needId ?? "") === "sqlite" ? "codepuppy.ext.packageSqlitePurpose" : "codepuppy.ext.packageTokenPurpose", { name: props.label })}</p>
-      <Show when={tokenUrl(props.packageId, props.source)}>
-        {url => <button class="codepuppy-ext-link" onClick={() => void window.api.openLink(url())}>{t("codepuppy.ext.packageGithubTokenLink")}</button>}
-      </Show>
-      <Show when={!tokenUrl(props.packageId, props.source) && declaredTokenUrl(fields())}>
-        {url => <button class="codepuppy-ext-link" onClick={() => void window.api.openLink(url().href)}>{t("codepuppy.ext.packageTokenLinkHost", { host: url().hostname })}</button>}
-      </Show>
-      <For each={fields()}>
-        {item => (
-          <label class="codepuppy-ext-flabel">
-            {item.kind === "mcp-version" ? t("codepuppy.ext.packageVersion", { name: item.label }) : item.kind === "option" ? item.label : packageSecretKind(props.packageId, item.prerequisiteId) === "github" ? t("codepuppy.ext.officialGithubPat") : packageSecretKind(props.packageId, item.prerequisiteId) === "sqlite" ? t("codepuppy.ext.officialSqliteDsn") : fields().length > 1 ? item.label : t("codepuppy.ext.packageToken", { name: props.label })}
-            <Show when={item.kind === "mcp-version"}><small>{item.kind === "mcp-version" ? t("codepuppy.ext.packageVersionHint", { token: item.token }) : ""}</small></Show>
-            <Show when={item.kind === "option"}><small>{item.kind === "option" ? item.description : ""}</small></Show>
-            <Show when={item.kind === "option" && item.type === "boolean"} fallback={
-              <input class="codepuppy-ext-input" type={item.kind === "mcp-version" ? "text" : item.kind === "option" && !item.sensitive ? item.type === "number" ? "number" : "text" : "password"} autocomplete="off"
-                placeholder={item.kind === "secret" ? t(packageSecretKind(props.packageId, item.prerequisiteId) === "github" ? "codepuppy.ext.officialGithubPat" : packageSecretKind(props.packageId, item.prerequisiteId) === "sqlite" ? "codepuppy.ext.officialSqliteDsn" : "codepuppy.ext.packageTokenPlaceholder") : undefined}
-                value={String(values()[item.prerequisiteId] ?? (item.kind === "option" || item.kind === "mcp-version" ? item.value ?? "" : ""))}
-                onInput={event => setValues(current => ({ ...current, [item.prerequisiteId]: event.currentTarget.value }))} />
-            }>
-              <input type="checkbox" checked={(values()[item.prerequisiteId] ?? (item.kind === "option" ? item.value : false)) === true}
-                onChange={event => setValues(current => ({ ...current, [item.prerequisiteId]: event.currentTarget.checked }))} />
-            </Show>
-          </label>
-        )}
-      </For>
-      <Show when={!authorization.loading && !selected()}><p role="alert">{t("codepuppy.ext.packageAccountUnavailable")}</p></Show>
-      <Show when={error()}><p role="alert">{error()}</p></Show>
-    </Dialog>
-  )
-}
-
 /** 密钥对话框里「去获取密钥」的去处:平台已知的签发页,或包自己在敏感设置说明里写的 https 地址;都没有就不画。 */
 export function packageKeyUrl(packageId: string, source: InstalledPackageV1["source"], items: readonly { kind: string; sensitive?: boolean; description?: string }[]) {
   return tokenUrl(packageId, source) ?? declaredTokenUrl(items)?.href
@@ -147,9 +53,21 @@ export function credentialRejection(result: PackageActionResult): { detail?: str
   return undefined
 }
 
+/** 包的设置项(main 授权清单里的服务设置与连接器版本),与密钥在同一个对话框里填。 */
+export type PackageSettingItem = Extract<PackageAuthorizationItemV1, { kind: "option" | "mcp-version" }>
+
+/** 保存没成的原因:main 的码 ⇒ 一句人话(原文可能带路径,不上屏)。被服务方拒绝的密钥由输入框下那一行另说。 */
+function saveFailureText(code: string | undefined) {
+  if (code === "invalid_input") return EXTENSION_STAGE_COPY.saveInvalid
+  if (code === "not_found") return EXTENSION_STAGE_COPY.saveGone
+  if (code === "conflict") return EXTENSION_STAGE_COPY.saveBusy
+  return EXTENSION_STAGE_COPY.saveFailed
+}
+
 /**
- * #1994 §4.3.3(样张 #hub-stage-api-key):安装后缺密钥 / 「填写密钥」打开的那一个对话框。
- * 被服务方拒绝时留在框里、保留已填的内容;取消 = 包留在「待配置」(不卸载,随时可补),转圈立即停。
+ * #1994 §4.3.3(样张 #hub-stage-api-key):安装后缺密钥 / 「填写密钥」「更换」「配置」打开的那一个对话框(#2000 UX-03:
+ * 管理页的服务设置与连接器版本也在这里,经 main 同一个写口 `extensions.saveCredentials`)。
+ * 被服务方拒绝时留在框里、保留已填的内容;保存没成说原因并给「重试」;取消 = 包留在「待配置」(不卸载,随时可补)。
  */
 export function PackageApiKeyDialog(props: {
   open: boolean
@@ -158,8 +76,10 @@ export function PackageApiKeyDialog(props: {
   componentId?: string
   label: string
   keys: readonly { id: string; label: string }[]
+  /** 服务设置与连接器版本(管理页「配置」);没有就只填密钥。 */
+  settings?: readonly PackageSettingItem[]
   getKeyUrl?: string
-  /** 缺密钥时打开(取消要告诉 main 停在「待配置」);更换已填的密钥时 false。 */
+  /** 缺密钥时打开(取消要告诉 main 停在「待配置」);更换已填的密钥、改设置时 false。 */
   prerequisite: boolean
   onClose: () => void
   onSaved?: () => void
@@ -168,15 +88,27 @@ export function PackageApiKeyDialog(props: {
   const [shown, setShown] = createSignal<Record<string, boolean>>({})
   const [busy, setBusy] = createSignal(false)
   const [rejected, setRejected] = createSignal<{ detail?: string }>()
-  const [failed, setFailed] = createSignal(false)
+  const [failure, setFailure] = createSignal<string>()
   createEffect(on(() => [props.open, props.packageId], () => {
     setValues({})
     setShown({})
     setRejected(undefined)
-    setFailed(false)
+    setFailure(undefined)
   }))
-  const complete = () => props.keys.length > 0 && props.keys.every((key) => (values()[key.id] ?? "").trim().length > 0)
+  const settings = () => props.settings ?? []
+  const complete = () => props.keys.length + settings().length > 0 && props.keys.every((key) => (values()[key.id] ?? "").trim().length > 0)
   const key = () => ({ packageId: props.packageId, scopeKey: props.scopeKey, ...(props.componentId ? { componentId: props.componentId } : {}) })
+  const set = (id: string, value: string) => {
+    setValues((current) => ({ ...current, [id]: value }))
+    setRejected(undefined)
+  }
+  // 没动过的设置显示当前值(版本建议到了就跟着变);动过的以用户填的为准。
+  const settingValue = (item: PackageSettingItem) => values()[item.prerequisiteId] ?? (item.kind === "mcp-version" ? item.value : item.value === undefined ? "" : String(item.value))
+  // 设置只送改过的那几项;连接器版本总带上当前选择(与旧设置框同一语义:留空 = 用原命令)。
+  const payload = () => ({
+    ...Object.fromEntries(props.keys.map((item) => [item.id, values()[item.id]!.trim()])),
+    ...Object.fromEntries(settings().flatMap((item) => (item.kind === "mcp-version" || values()[item.prerequisiteId] !== undefined ? [[item.prerequisiteId, settingValue(item)]] : []))),
+  })
   const cancel = async () => {
     if (busy()) return
     if (props.prerequisite) await extensionsIpc()?.cancelPrerequisite(key()).catch(() => undefined)
@@ -187,25 +119,31 @@ export function PackageApiKeyDialog(props: {
     if (!api || !complete() || busy()) return
     setBusy(true)
     setRejected(undefined)
-    setFailed(false)
+    setFailure(undefined)
     try {
-      const result = await api.saveCredentials({ ...key(), values: Object.fromEntries(props.keys.map((item) => [item.id, values()[item.id]!.trim()])) })
+      const result = await api.saveCredentials({ ...key(), values: payload() })
       const refusal = credentialRejection(result)
       if (refusal) return void setRejected(refusal)
-      if (!result.ok) return void setFailed(true)
+      if (!result.ok) return void setFailure(saveFailureText(result.code))
       props.onSaved?.()
       props.onClose()
     } catch {
-      setFailed(true)
+      setFailure(saveFailureText(undefined))
     } finally {
       setBusy(false)
     }
+  }
+  const keyLabel = (item: { id: string; label: string }) =>
+    packageSecretKind(props.packageId, item.id) === "sqlite" ? t("codepuppy.ext.packageSqliteAddress", { name: props.label }) : props.keys.length > 1 ? item.label : EXTENSION_STAGE_COPY.keyLabel
+  const keyHint = (item: { id: string }) => {
+    const kind = packageSecretKind(props.packageId, item.id)
+    return kind === "sqlite" ? t("codepuppy.ext.officialSqliteDsn") : kind === "github" ? t("codepuppy.ext.officialGithubPat") : undefined
   }
   return (
     <UiDialog
       open={props.open}
       onOpenChange={(open) => { if (!open) void cancel() }}
-      title={EXTENSION_STAGE_COPY.keyTitle(props.label)}
+      title={props.keys.length ? EXTENSION_STAGE_COPY.keyTitle(props.label) : t("codepuppy.ext.packageSettingsTitle", { name: props.label })}
       footerStart={
         <Show when={props.getKeyUrl}>
           {(url) => (
@@ -221,7 +159,7 @@ export function PackageApiKeyDialog(props: {
             {EXTENSION_STAGE_COPY.cancel}
           </UiButton>
           <UiButton variant="primary" loading={busy()} disabled={!complete()} data-stage-save="" onClick={() => void save()}>
-            {EXTENSION_STAGE_COPY.saveAndEnable}
+            {props.prerequisite ? EXTENSION_STAGE_COPY.saveAndEnable : EXTENSION_STAGE_COPY.save}
           </UiButton>
         </>
       }
@@ -230,14 +168,12 @@ export function PackageApiKeyDialog(props: {
         <For each={props.keys}>
           {(item) => (
             <Input
-              label={props.keys.length > 1 ? item.label : EXTENSION_STAGE_COPY.keyLabel}
+              label={keyLabel(item)}
+              description={keyHint(item)}
               required
               type={shown()[item.id] ? "text" : "password"}
               value={values()[item.id] ?? ""}
-              onChange={(value) => {
-                setValues((current) => ({ ...current, [item.id]: value }))
-                setRejected(undefined)
-              }}
+              onChange={(value) => set(item.id, value)}
               onSubmit={() => void save()}
               error={rejected() ? EXTENSION_STAGE_COPY.keyRejected(rejected()!.detail) : undefined}
               suffix={
@@ -252,8 +188,48 @@ export function PackageApiKeyDialog(props: {
             />
           )}
         </For>
-        <Show when={failed()}>
-          <InlineNotice tone="error">{EXTENSION_STAGE_COPY.saveFailed}</InlineNotice>
+        <For each={settings()}>
+          {(item) => (
+            <Switch>
+              <Match when={item.kind === "option" && item.type === "boolean"}>
+                <Checkbox label={item.label} checked={settingValue(item) === "true"} onChange={(checked) => set(item.prerequisiteId, String(checked))} />
+                <Show when={item.kind === "option" && item.description}>{(text) => <p class="ui-hint">{text()}</p>}</Show>
+              </Match>
+              <Match when={item.kind === "mcp-version" ? item : undefined}>
+                {(version) => (
+                  <Input
+                    label={t("codepuppy.ext.packageVersion", { name: version().label })}
+                    description={t("codepuppy.ext.packageVersionHint", { token: version().token })}
+                    value={settingValue(version())}
+                    onChange={(value) => set(version().prerequisiteId, value)}
+                    onSubmit={() => void save()}
+                  />
+                )}
+              </Match>
+              <Match when={item.kind === "option" ? item : undefined}>
+                {(option) => (
+                  <Input
+                    label={option().label}
+                    description={option().description || undefined}
+                    type={option().type === "number" ? "number" : option().sensitive ? "password" : "text"}
+                    value={settingValue(option())}
+                    onChange={(value) => set(option().prerequisiteId, value)}
+                    onSubmit={() => void save()}
+                  />
+                )}
+              </Match>
+            </Switch>
+          )}
+        </For>
+        <Show when={failure()}>
+          {(text) => (
+            <InlineNotice
+              tone="error"
+              actions={<UiButton size="sm" variant="secondary" loading={busy()} data-stage-retry="" onClick={() => void save()}>{EXTENSION_STAGE_COPY.retry}</UiButton>}
+            >
+              {text()}
+            </InlineNotice>
+          )}
         </Show>
       </div>
     </UiDialog>
@@ -263,6 +239,8 @@ export function PackageApiKeyDialog(props: {
 type OAuthPhase = { kind: "intro" } | { kind: "waiting" } | { kind: "failed"; failure: ConnectorAuthFailure }
 
 const AUTH_FAILURE_CODES: ReadonlySet<string> = new Set<ConnectorAuthFailure["code"]>(["invalid_client", "unrecognized_client_id", "access_denied", "expired", "cancelled", "transport"])
+/** 服务方不认这个连接器的授权客户端:只有重置登录配置(重新注册客户端)才可能好。 */
+const CLIENT_FAILURE_CODES: ReadonlySet<string> = new Set<ConnectorAuthFailure["code"]>(["invalid_client", "unrecognized_client_id"])
 /** 一次授权的结果 ⇒ 授权失败(授权流程已把协议终态翻成登记码;其余失败按可重试的 transport,原文照给)。 */
 export function oauthFailureOf(status: { status: string; error?: string; code?: string }): ConnectorAuthFailure | undefined {
   if (status.status !== "failed") return undefined
@@ -271,8 +249,8 @@ export function oauthFailureOf(status: { status: string; error?: string; code?: 
 }
 
 /**
- * #1994 §4.3.3(样张 #hub-stage-oauth):去授权 → 等待浏览器;授权没完成(服务方不认客户端、拒绝、过期……)立即停转,
- * 说出原因并给「复制诊断码」与「重置授权配置并重试」。取消 = 包留在「待授权」。
+ * #1994 §4.3.3(样张 #hub-stage-oauth):登录 → 等待浏览器;登录没完成立即停转,说出原因并给「复制诊断码」与下一步 ——
+ * 服务方不认客户端时「重置登录配置并重试」,其余(拒绝、过期、连不上)「重试」。取消 = 包留在「需要登录」。
  */
 export function PackageOAuthDialog(props: {
   open: boolean
@@ -399,7 +377,13 @@ export function PackageOAuthDialog(props: {
                 <UiButton variant="secondary" icon="copy" data-stage-copy-diagnostic="" onClick={() => void copyDiagnostic(failure())}>
                   {copied() ? EXTENSION_STAGE_COPY.copied : EXTENSION_STAGE_COPY.copyDiagnostic}
                 </UiButton>
-                <UiButton variant="primary" loading={resetting()} data-stage-reset-auth="" onClick={() => void resetAndRetry()}>{EXTENSION_STAGE_COPY.resetAuth}</UiButton>
+                {/* 样张 #hub-oauth-client-error:服务方不认客户端 ⇒ 重置登录配置再来;被拒绝、过期、连不上 ⇒ 原样再登录一次(#2000 UX-03)。 */}
+                <Show
+                  when={CLIENT_FAILURE_CODES.has(failure().code)}
+                  fallback={<UiButton variant="primary" data-stage-retry="" onClick={() => void start()}>{EXTENSION_STAGE_COPY.retry}</UiButton>}
+                >
+                  <UiButton variant="primary" loading={resetting()} data-stage-reset-auth="" onClick={() => void resetAndRetry()}>{EXTENSION_STAGE_COPY.resetAuth}</UiButton>
+                </Show>
               </>
             )}
           </Match>

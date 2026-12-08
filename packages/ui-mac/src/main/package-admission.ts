@@ -182,12 +182,20 @@ export async function readPackageAuthorizationV1(packageId: unknown, deps: Packa
 export function splitPackageCredentialValues(
   values: Readonly<Record<string, string>>,
   items: readonly import("../shared/package-admission").PackageAuthorizationItemV1[],
-): { secrets: Record<string, string>; options: Record<string, string | number | boolean> } | undefined {
+): { secrets: Record<string, string>; options: Record<string, string | number | boolean>; mcpVersions: Record<string, string> } | undefined {
   const secrets: Record<string, string> = {}
   const options: Record<string, string | number | boolean> = {}
+  // #2000 UX-03:管理页的设置与连接器版本也经这一个写口;文字设置与版本可以留空(留空 = 用原命令),密钥不能。
+  const mcpVersions: Record<string, string> = {}
   for (const [id, value] of Object.entries(values)) {
-    const option = items.find(item => item.kind === "option" && item.prerequisiteId === id)
-    if (option?.kind !== "option") {
+    const declared = items.find(item => (item.kind === "option" || item.kind === "mcp-version") && item.prerequisiteId === id)
+    if (declared?.kind === "mcp-version") {
+      mcpVersions[declared.key] = value.trim()
+      continue
+    }
+    const option = declared?.kind === "option" ? declared : undefined
+    if (!option) {
+      if (!value.trim()) return
       secrets[id] = value
       continue
     }
@@ -199,7 +207,7 @@ export function splitPackageCredentialValues(
     } else if (value === "true" || value === "false") options[option.key] = value === "true"
     else return
   }
-  return { secrets, options }
+  return { secrets, options, mcpVersions }
 }
 
 export async function savePackageSecretsV1(input: unknown, deps: PackageAdmissionDeps): Promise<PackageActionResultV1> {

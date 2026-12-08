@@ -105,7 +105,6 @@ packages/ui-mac/src/renderer/extensions/extension-hub.tsx	html-title	8
 packages/ui-mac/src/renderer/extensions/extension-hub.tsx	intrinsic-control	31
 packages/ui-mac/src/renderer/extensions/extension-hub.tsx	role-spoof	5
 packages/ui-mac/src/renderer/extensions/install-confirm.tsx	intrinsic-control	4
-packages/ui-mac/src/renderer/extensions/package-account-dialog.tsx	intrinsic-control	4
 packages/ui-mac/src/renderer/extensions/plugin-source-results.tsx	intrinsic-control	1
 packages/ui-mac/src/renderer/extensions/runtime-plugins.tsx	intrinsic-control	5
 packages/ui-mac/src/renderer/extensions/upload-consent-dialog.tsx	html-title	1

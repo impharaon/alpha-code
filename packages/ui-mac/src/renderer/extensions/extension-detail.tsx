@@ -6,12 +6,11 @@ import { packageSecretKind, packageSupportTierKey } from "./ext-package-presenta
 // 运行时依赖 → 所需密钥 → 操作区. T3 fills the type-specific blocks (tools[]/SKILL.md/hooks…);
 // T4 upgrades 数据边界/依赖 to live which-checks.
 
-import { createEffect, createMemo, createResource, createSignal, For, on, Show, type Accessor, type JSX } from "solid-js"
+import { createEffect, createMemo, createResource, createSignal, For, on, onCleanup, Show, type Accessor, type JSX } from "solid-js"
 import { t } from "../i18n"
 import type { CatalogEntry, CloudPipelineSpec, McpInstallSpec, PluginInstallSpec, SkillInstallSpec } from "./catalog-types"
 import type { InstallReceipt, ExtInventory, InstalledPackageV1 } from "../../preload/types"
 import type { PackageAuthorizationItemV1 } from "../../shared/package-admission"
-import { Dialog } from "../codepuppy-ui/Dialog"
 import { Button } from "../codepuppy-ui/Button"
 import { CodePuppySettingsTools } from "../codepuppy-ui/settings-tools"
 import "../codepuppy-ui/settings.css"
@@ -30,7 +29,7 @@ import type { SessionToggleView } from "./ext-session-toggle"
 import type { CurationStatus } from "../../shared/catalog-curation"
 import type { CatalogPackageViewV1 } from "../../shared/catalog-package-view"
 import { installedPackagePresentation, packagePresentation, packageRetainedReasonKey } from "./ext-package-presentation"
-import { PackageAccountDialog, PackageApiKeyDialog, PackageOAuthDialog, packageKeyUrl } from "./package-account-dialog"
+import { PackageApiKeyDialog, PackageOAuthDialog, packageKeyUrl, type PackageSettingItem } from "./package-account-dialog"
 import { extIpc, extensionsIpc } from "./ext-ipc"
 import { extensionStatusWord } from "./extension-status-word"
 import { InlineNotice, StatusIndicator, Tabs } from "../design-system"
@@ -192,9 +191,6 @@ export function InstalledPackageDetail(props: {
     const value = authorization()
     return value?.ok ? value.items : []
   }
-  const [account, setAccount] = createSignal<PackageAuthorizationItemV1 | null>(null)
-  const [busy, setBusy] = createSignal(false)
-  const [error, setError] = createSignal("")
   const [editingPolicy, setEditingPolicy] = createSignal(false)
   const [policy] = createResource(
     () => props.directory,
@@ -224,27 +220,6 @@ export function InstalledPackageDetail(props: {
       )
       .join(" · ")
   }
-  const close = () => {
-    setAccount(null)
-  }
-  const submit = async () => {
-    const selected = account()
-    if (selected?.kind !== "mcp-oauth" || busy()) return
-    setBusy(true)
-    setError("")
-    try {
-      const result = await props.ext.authenticateMcp(selected.serviceName)
-      if (!result.ok) {
-        setError(extensionError(result.reason, "codepuppy.ext.mcpAuthFailed"))
-        return
-      }
-      close()
-      await refetch()
-    } finally {
-      setBusy(false)
-    }
-  }
-  const tokenAccount = () => { const entry = account(); return entry?.kind === "secret" || entry?.kind === "option" || entry?.kind === "mcp-version" ? entry : undefined }
   // ── #1994 §4.3.3:两行状态(账户 / 密钥 · 工具连接)与安装后的密钥 / 授权对话框,只读 main 的投影 ──
   const scopeKey = () => props.pack.effect?.projectPathHash ?? ""
   const stageStatus = () => projectionFor(props.ext.store.projections, props.pack.packageId, scopeKey())
@@ -253,7 +228,7 @@ export function InstalledPackageDetail(props: {
   const stageShown = () => { const status = stageStatus(); return !!status && stageStatusRows(status, credential()).length > 0 }
   // chain:安装后带出来的那一串 —— 存完 / 授权完再看投影,还缺就接着问下一个(用户取消即停)。
   type StageDialog =
-    | { kind: "api_key"; prerequisite: boolean; componentId?: string; keys: readonly { id: string; label: string }[]; chain?: boolean }
+    | { kind: "api_key"; prerequisite: boolean; componentId?: string; keys: readonly { id: string; label: string }[]; settings?: boolean; chain?: boolean }
     | { kind: "oauth"; componentId?: string; serviceName: string; failure?: ConnectorAuthFailure; chain?: boolean }
   const [stageDialog, setStageDialog] = createSignal<StageDialog | null>(null)
   const [stageBusy, setStageBusy] = createSignal<StageAction>()
@@ -273,6 +248,16 @@ export function InstalledPackageDetail(props: {
     const live = stageStatus()?.components.find((component) => component.kind === "mcp" && component.name && (component.auth.kind === "needs_auth" || component.auth.kind === "auth_expired" || component.auth.kind === "client_config_error"))
     if (live?.name) setStageDialog({ kind: "oauth", componentId: live.componentId, serviceName: live.name, ...options })
   }
+  // #2000 UX-03:账户段的「填写 / 更换」「配置」「登录」打开与安装后、列表行上同一组对话框;设置与版本也经 main 同一个写口。
+  const settingItems = () => items().filter((item): item is PackageSettingItem => item.kind === "option" || item.kind === "mcp-version")
+  const openAccount = (item: PackageAuthorizationItemV1) => {
+    if (item.kind === "secret")
+      return void setStageDialog({ kind: "api_key", prerequisite: !item.saved && stageStatus()?.display.state === "needs_config", componentId: item.componentId, keys: [{ id: item.prerequisiteId, label: item.label }] })
+    if (item.kind === "option" || item.kind === "mcp-version") return void setStageDialog({ kind: "api_key", prerequisite: false, keys: [], settings: true })
+    if (item.kind === "mcp-oauth") setStageDialog({ kind: "oauth", componentId: item.componentId, serviceName: item.serviceName })
+  }
+  // 连接器版本建议、设置的当前值由 main 推来:开着的对话框跟着更新(用户动过的输入不被覆盖)。
+  onCleanup(extIpc.onHubViewChanged(() => void refetch()))
   // R1 #12:这一串里已经处理过的组件(同一组件不在一串里问两遍,哪怕投影还没跟上)。
   const chainDone = new Set<string>()
   const continueChain = async (done: string) => {
@@ -372,12 +357,7 @@ export function InstalledPackageDetail(props: {
                       class="codepuppy-ext-add"
                       data-package-secret={item.kind === "secret" ? "" : undefined}
                       data-package-login={item.kind === "mcp-oauth" ? "" : undefined}
-                      disabled={busy()}
-                      onClick={() => {
-                        setError("")
-                        setAccount(item)
-                        if (item.kind === "mcp-oauth") void submit()
-                      }}
+                      onClick={() => openAccount(item)}
                     >
                       {item.kind === "option" || item.kind === "mcp-version" ? t("codepuppy.ext.packageConfigure") : item.kind === "secret"
                         ? t(item.saved ? "codepuppy.ext.packageChangeToken" : packageSecretKind(props.pack.packageId, item.prerequisiteId) === "sqlite" ? "codepuppy.ext.packageFillSqliteAddress" : "codepuppy.ext.packageFillToken")
@@ -526,14 +506,12 @@ export function InstalledPackageDetail(props: {
           ]}
         />
       </Show>
-      <Show when={error() || props.error}>
-        <p role="alert">{error() || props.error}</p>
+      <Show when={props.error}>
+        <p role="alert">{props.error}</p>
       </Show>
-      <Show when={tokenAccount()}>
-        {item => <PackageAccountDialog packageId={props.pack.packageId} source={props.pack.source} label={props.label} needId={item().prerequisiteId} save={props.ext.savePackageSecrets} onClose={close} onSaved={async () => { await refetch() }} />}
-      </Show>
-      <Show when={stageDialog()?.kind === "api_key" ? (stageDialog() as Extract<StageDialog, { kind: "api_key" }>) : undefined}>
-        {(dialog) => (
+      {/* keyed:对话框拿到的是这一次的值,关掉之后不再回读(非 keyed 的访问器在 Show 落下后再读会抛 stale read)。 */}
+      <Show when={stageDialog()?.kind === "api_key" ? (stageDialog() as Extract<StageDialog, { kind: "api_key" }>) : undefined} keyed>
+        {(current) => { const dialog = () => current; return (
           <PackageApiKeyDialog
             open
             packageId={props.pack.packageId}
@@ -541,15 +519,16 @@ export function InstalledPackageDetail(props: {
             componentId={dialog().componentId}
             label={props.label}
             keys={dialog().keys}
+            settings={dialog().settings ? settingItems() : undefined}
             getKeyUrl={packageKeyUrl(props.pack.packageId, props.pack.source, items())}
             prerequisite={dialog().prerequisite}
             onClose={() => setStageDialog(null)}
             onSaved={() => void (dialog().chain ? continueChain(`api_key:${dialog().componentId ?? ""}`) : refetch())}
           />
-        )}
+        )}}
       </Show>
-      <Show when={stageDialog()?.kind === "oauth" ? (stageDialog() as Extract<StageDialog, { kind: "oauth" }>) : undefined}>
-        {(dialog) => (
+      <Show when={stageDialog()?.kind === "oauth" ? (stageDialog() as Extract<StageDialog, { kind: "oauth" }>) : undefined} keyed>
+        {(current) => { const dialog = () => current; return (
           <PackageOAuthDialog
             open
             packageId={props.pack.packageId}
@@ -562,13 +541,8 @@ export function InstalledPackageDetail(props: {
             onClose={() => setStageDialog(null)}
             onAuthorized={() => void (dialog().chain ? continueChain(`oauth:${dialog().componentId ?? ""}`) : refetch())}
           />
-        )}
+        )}}
       </Show>
-      <Dialog open={account()?.kind === "mcp-oauth"} onClose={close} size="sm" title={t("codepuppy.ext.packageLoginTitle", { name: props.label })}
-        footer={<Button variant="primary" loading={busy()} onClick={() => void submit()}>{t("codepuppy.ext.packageLogin")}</Button>}>
-        <p>{t("codepuppy.ext.packageLoginBrowser", { name: props.label })}</p>
-        <Show when={error()}><p role="alert">{error()}</p></Show>
-      </Dialog>
     </div>
   )
 }

@@ -1213,7 +1213,7 @@ ipcMain.handle("extensions-install", productHandler(async (_event: IpcMainInvoke
 ipcMain.handle("extensions-save-credentials", productHandler(barrier(async (input: unknown): Promise<PackageActionResult> => {
   const key = decodePackageScopeKey(input, ["componentId", "values"])
   const values = key ? decodeCredentialValues(key.values) : undefined
-  if (!key || !values || Object.values(values).some((value) => !value.trim())) return { ok: false, code: "invalid_input" }
+  if (!key || !values) return { ok: false, code: "invalid_input" }
   const graph = ledgerGraphOf(key)
   if (!graph) return { ok: false, code: "not_found" }
   const projectDir = graph.effect?.kind === "project" ? graph.effect.projectPath : undefined
@@ -1227,6 +1227,7 @@ ipcMain.handle("extensions-save-credentials", productHandler(barrier(async (inpu
         ...(projectDir ? { projectDir } : {}),
         ...(Object.keys(split.secrets).length ? { secrets: split.secrets } : {}),
         ...(Object.keys(split.options).length ? { options: split.options } : {}),
+        ...(Object.keys(split.mcpVersions).length ? { mcpVersions: split.mcpVersions } : {}),
       })
       if (result.ok) await convergeManagedMcp(managedMcpNamesOf(codepuppyGlobalRoot(), key.packageId))
       return result

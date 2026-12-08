@@ -516,13 +516,15 @@ test("② MCP 包管理页保存密钥,不重装且不请求重载", async () =>
   await openSettingsTab()
   await waitFor(() => expect(q('[data-package-secret]')).toBeInstanceOf(HTMLElement))
   click(q('[data-package-secret]'))
-  await waitFor(() => expect(q('input[type="password"]')).toBeInstanceOf(HTMLInputElement))
-  const input = q<HTMLInputElement>('input[type="password"]')!
+  // #2000 UX-03:管理页的「填写 / 更换」打开安装后同一个密钥框,经 main 的 extensions-save-credentials 存。
+  await waitFor(() => expect(q('[data-stage-api-key] input[type="password"]')).toBeInstanceOf(HTMLInputElement))
+  const input = q<HTMLInputElement>('[data-stage-api-key] input[type="password"]')!
   input.value = "req810-secret"
   input.dispatchEvent(new Event("input", { bubbles: true }))
+  await waitFor(() => expect(q<HTMLButtonElement>("[data-stage-save]")?.disabled).toBe(false))
   const reloadsBefore = reloadRequests.length
-  click(q('[role="dialog"] .a-dialog-footer button'))
-  await waitFor(() => expect(q('input[type="password"]')).toBeNull())
+  click(q("[data-stage-save]"))
+  await waitFor(() => expect(q("[data-stage-api-key]")).toBeNull())
   expect(desktopCalls).toEqual(["package:github"])
   expect(reloadRequests.slice(reloadsBefore)).toEqual([])
   expect(disposeCalls).toBe(0)
@@ -544,14 +546,16 @@ test("I-11 replacing a remote connector credential applies it without a new gene
   await openSettingsTab()
   await waitFor(() => expect(q('[data-package-secret]')).toBeInstanceOf(HTMLElement))
   click(q('[data-package-secret]'))
-  await waitFor(() => expect(q('input[type="password"]')).toBeInstanceOf(HTMLInputElement))
-  const input = q<HTMLInputElement>('input[type="password"]')!
+  // #2000 UX-03:管理页的「填写 / 更换」打开安装后同一个密钥框,经 main 的 extensions-save-credentials 存。
+  await waitFor(() => expect(q('[data-stage-api-key] input[type="password"]')).toBeInstanceOf(HTMLInputElement))
+  const input = q<HTMLInputElement>('[data-stage-api-key] input[type="password"]')!
   input.value = "req810-secret-replaced"
   input.dispatchEvent(new Event("input", { bubbles: true }))
+  await waitFor(() => expect(q<HTMLButtonElement>("[data-stage-save]")?.disabled).toBe(false))
   const reloadsBefore = reloadRequests.length
   const refreshesBefore = connectorRefreshes
-  click(q('[role="dialog"] .a-dialog-footer button'))
-  await waitFor(() => expect(q('input[type="password"]')).toBeNull())
+  click(q("[data-stage-save]"))
+  await waitFor(() => expect(q("[data-stage-api-key]")).toBeNull())
   expect(reloadRequests.length).toBe(reloadsBefore)
   expect(connectorRefreshes).toBe(refreshesBefore)
   click(q('.codepuppy-ext-crumb-link'))

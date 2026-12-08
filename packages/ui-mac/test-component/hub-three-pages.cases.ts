@@ -79,6 +79,8 @@ const externalDiscovers: unknown[] = []
 const credentialSaves: unknown[] = []
 let projectionsAfterSave: unknown[] | undefined
 let secretFailure: string | undefined
+/** #2000 UX-03:main 的凭据写口这一次失败(码同 `PackageActionResult`)。 */
+let credentialFailure: "io" | "invalid_input" | undefined
 let stateFailure: string | undefined
 let leaveApplying = false
 let remoteCatalog: unknown = { source: "none" }
@@ -159,6 +161,7 @@ Object.defineProperty(window, "api", {
         onStatusChanged: () => () => {},
         saveCredentials: async (input: { packageId: string; scopeKey: string }) => {
           credentialSaves.push(input)
+          if (credentialFailure) return { ok: false as const, code: credentialFailure }
           if (projectionsAfterSave) projections = projectionsAfterSave
           const status = (projections ?? []).find((item) => (item as { packageId: string }).packageId === input.packageId)
           return { ok: true as const, status }
@@ -363,12 +366,12 @@ test("installed package management keeps token entry available after closing its
   // 账户段在读到账户项之后才画。
   await waitFor(() => expect(q(".codepuppy-ext-detail [data-package-secret]")).toBeInstanceOf(HTMLElement))
   openToken()
-  await waitFor(() => expect(q('input[type="password"]')).toBeInstanceOf(HTMLInputElement))
-  expect(q('[role="dialog"]')?.textContent).not.toContain("GITHUB_PERSONAL_ACCESS_TOKEN")
-  click(q('[role="dialog"] .a-dialog-close'))
-  await waitFor(() => expect(q('input[type="password"]')).toBeNull())
+  await waitFor(() => expect(q('[data-stage-api-key] input[type="password"]')).toBeInstanceOf(HTMLInputElement))
+  expect(q(".ui-dialog")?.textContent).not.toContain("GITHUB_PERSONAL_ACCESS_TOKEN")
+  click(q('.ui-dialog .ui-dialog-h button[aria-label="关闭"]'))
+  await waitFor(() => expect(q('[data-stage-api-key]')).toBeNull())
   openToken()
-  await waitFor(() => expect(q('input[type="password"]')).toBeInstanceOf(HTMLInputElement))
+  await waitFor(() => expect(q('[data-stage-api-key] input[type="password"]')).toBeInstanceOf(HTMLInputElement))
 })
 const q = <T extends Element = HTMLElement>(selector: string, root: ParentNode = document) => root.querySelector<T>(selector)
 const qa = (selector: string, root: ParentNode = document) => Array.from(root.querySelectorAll<HTMLElement>(selector))
@@ -423,6 +426,7 @@ function reset() {
   setSidebarCollapsed(true)
   authStateForCase = LOGGED_OUT
   secretFailure = undefined
+  credentialFailure = undefined
   projectReceipts = []
   pathname = "/"
   removalPending = undefined
@@ -1113,72 +1117,92 @@ test("package switch reflects failed and completed main results without a second
   expect(document.body.textContent).not.toContain("这轮回答结束后生效")
 })
 
-test("package token dialog explains purpose and real retrieval, clears cancelled input and saves to its package only", async () => {
+// #2000 UX-03:管理页「填写 / 更换」「配置」「登录」与安装后、列表行上的是同一组对话框(样张 #hub-stage-api-key /
+// #hub-stage-oauth):密钥框经 main 的 `extensions.saveCredentials` 存进这个包的这一份;旧账户对话框已删。
+test("#2000 detail 填写 opens the one key dialog for this copy, links to where the token is issued, and saves through main's credential write", async () => {
   reset()
   const entry = await realInstalledPackage(0, "disabled")
   const prerequisiteId = "GITHUB_PERSONAL_ACCESS_TOKEN"
   packageAuthorizationItems = [{ kind: "secret", componentId: entry.entries[0]!.id, prerequisiteId, serviceName: "github", label: "GITHUB_PERSONAL_ACCESS_TOKEN", saved: false }]
+  projections = [statusOf(entry.id, "disabled")]
   mount()
   await managePackage(entry.id)
   expect(q('[data-package-detail]')?.textContent).toContain("定制中心")
   expect(q('[data-package-detail]')?.textContent).toContain(entry.version)
   click(q('[data-package-secret]'))
-  await waitFor(() => expect(q('input[type="password"]')).toBeInstanceOf(HTMLInputElement))
-  expect(q('[role="dialog"]')?.textContent).toContain("连接 " + entry.presentation!.displayName!)
-  expect(q('input[type="password"]')?.getAttribute("placeholder")).toBe("粘贴令牌")
-  expect(q('[role="dialog"]')?.textContent).toContain("助手用它访问你的 GitHub（官方，完整），保存在这台电脑的专用密钥存储中。")
-  expect(q('[role="dialog"]')?.textContent).toContain("专用密钥存储")
-  click(q('[role="dialog"] .codepuppy-ext-link'))
+  await waitFor(() => expect(q(`[data-stage-api-key="${entry.id}"]`)).toBeInstanceOf(HTMLElement))
+  expect(q(".ui-dialog")?.textContent).toContain("配置 " + entry.presentation!.displayName! + " 密钥")
+  expect(q(".ui-dialog")?.textContent).not.toContain("GITHUB_PERSONAL_ACCESS_TOKEN")
+  click(q("[data-get-api-key]"))
   expect(calls.links).toEqual(["https://github.com/settings/personal-access-tokens/new"])
-  const input = q<HTMLInputElement>('input[type="password"]')!
-  input.value = "invalid-hub-token-canary-r2"
-  input.dispatchEvent(new Event("input", { bubbles: true }))
-  click(q('[role="dialog"] .a-dialog-close'))
-  expect(calls.packageSecrets).toEqual([])
+  const input = () => q<HTMLInputElement>(`[data-stage-api-key="${entry.id}"] input`)!
+  expect(input().type).toBe("password")
+  input().value = "invalid-hub-token-canary-r2"
+  input().dispatchEvent(new Event("input", { bubbles: true }))
+  click(q("[data-stage-cancel]"))
+  await waitFor(() => expect(q("[data-stage-api-key]")).toBeNull())
+  expect(credentialSaves).toEqual([])
   click(q('[data-package-secret]'))
-  await waitFor(() => expect(q<HTMLInputElement>('input[type="password"]')?.value).toBe(""))
-  const fresh = q<HTMLInputElement>('input[type="password"]')!
-  fresh.value = "invalid-hub-token-canary-r2"
-  fresh.dispatchEvent(new Event("input", { bubbles: true }))
-  click(q('[role="dialog"] .a-dialog-footer button'))
-  await waitFor(() => expect(calls.packageSecrets).toEqual([{ packageId: entry.id, secrets: { [prerequisiteId]: "invalid-hub-token-canary-r2" } }]))
-  await waitFor(() => expect(q('input[type="password"]')).toBeNull())
+  await waitFor(() => expect(input()?.value).toBe(""))
+  input().value = "invalid-hub-token-canary-r2"
+  input().dispatchEvent(new Event("input", { bubbles: true }))
+  await flush()
+  click(q("[data-stage-save]"))
+  await waitFor(() => expect(credentialSaves).toEqual([{ packageId: entry.id, scopeKey: "", componentId: entry.entries[0]!.id, values: { [prerequisiteId]: "invalid-hub-token-canary-r2" } }]))
+  await waitFor(() => expect(q("[data-stage-api-key]")).toBeNull())
+  expect(calls.packageSecrets).toEqual([])
   expect(document.body.textContent).not.toContain("invalid-hub-token-canary-r2")
-  expect(document.body.textContent).not.toContain("GITHUB_PERSONAL_ACCESS_TOKEN")
   expect(installedPackages[0]?.desiredState).toBe("disabled")
   expect(calls.installPackage).toEqual([])
 })
 
-test("package login cancellation and failure keep the same installed package; disabled login can complete", async () => {
+test("#2000 detail 配置 edits the package's settings and connector versions in the same dialog and the same main write", async () => {
+  reset()
+  const entry = await realInstalledPackage(0, "disabled")
+  packageAuthorizationItems = [
+    { kind: "option", componentId: "bundle:github", prerequisiteId: "github#option:url", serviceName: "github", label: "Server URL", key: "url", type: "string", description: "Where your server runs", required: false, sensitive: false, configured: true, value: "http://localhost:3000" },
+    { kind: "mcp-version", componentId: entry.entries[0]!.id, prerequisiteId: "github#version", serviceName: "github", label: "github", key: entry.entries[0]!.id, token: "github-mcp@latest", value: "1.2.0" },
+  ]
+  projections = [statusOf(entry.id, "disabled")]
+  mount()
+  await managePackage(entry.id)
+  const configure = () => qa("[data-package-detail] .codepuppy-ext-kv-row button").find((button) => button.textContent === "配置")
+  await waitFor(() => expect(configure()).toBeInstanceOf(HTMLElement))
+  click(configure()!)
+  await waitFor(() => expect(q(`[data-stage-api-key="${entry.id}"]`)).toBeInstanceOf(HTMLElement))
+  expect(q(".ui-dialog")?.textContent).toContain(entry.presentation!.displayName! + " 设置")
+  expect(q(".ui-dialog")?.textContent).toContain("Where your server runs")
+  expect(q(".ui-dialog")?.textContent).toContain("留空使用原命令：github-mcp@latest")
+  const url = qa(`[data-stage-api-key="${entry.id}"] input[type="text"]`)[0] as HTMLInputElement
+  expect(url.value).toBe("http://localhost:3000")
+  url.value = "http://localhost:4000"
+  url.dispatchEvent(new Event("input", { bubbles: true }))
+  await flush()
+  click(q("[data-stage-save]"))
+  await waitFor(() => expect(credentialSaves).toEqual([{ packageId: entry.id, scopeKey: "", values: { "github#option:url": "http://localhost:4000", "github#version": "1.2.0" } }]))
+  expect(calls.packageSecrets).toEqual([])
+})
+
+test("#2000 detail 登录 opens the one sign-in dialog; a sign-in that cannot finish says why and offers 重试", async () => {
   reset()
   const entry = await realInstalledPackage(1, "disabled")
   packageAuthorizationItems = [{ kind: "mcp-oauth", componentId: "mcp:supabase", prerequisiteId: "mcp:supabase#oauth", serviceName: "supabase", label: "Supabase", authenticated: false, status: "disabled" }]
   mcpStates.supabase = { status: "disabled" }
-  authOutcome = "failed"
+  projections = [statusOf(entry.id, "disabled")]
   mount()
   await managePackage(entry.id)
-  let finishAuth: () => void = () => {}
-  authPending = new Promise<void>((resolve) => { finishAuth = resolve })
   click(q('[data-package-login]'))
-  await waitFor(() => expect(calls.auth).toEqual(["supabase"]))
-  expect(q('[role="dialog"]')?.textContent).toContain("登录后，助手就能使用")
-  expect(q('input[type="password"]')).toBeNull()
-  click(q('[role="dialog"] .a-dialog-close'))
-  finishAuth()
-  authPending = undefined
-  await flush()
+  await waitFor(() => expect(q(`[data-stage-oauth="${entry.id}"]`)?.getAttribute("data-stage-phase")).toBe("intro"))
+  expect(q(".ui-dialog")?.textContent).toContain("将在浏览器中完成登录")
+  expect(calls.auth).toEqual([])
+  // 这台替身引擎没有登录服务:登录连不上 ⇒ 框里说原因,给「重试」,不是「重置登录配置」。
+  click(q("[data-stage-authorize]"))
+  await waitFor(() => expect(q(`[data-stage-oauth="${entry.id}"]`)?.getAttribute("data-stage-phase")).toBe("failed"))
+  expect(q("[data-stage-failure]")?.textContent).toBe("连不上登录服务，请检查网络后重试")
+  expect(q("[data-stage-retry]")?.textContent).toBe("重试")
+  expect(q("[data-stage-reset-auth]")).toBeNull()
   expect(installedPackages[0]?.packageId).toBe(entry.id)
-  click(q('[data-package-login]'))
-  await waitFor(() => expect(q('[role="dialog"] [role="alert"]')).toBeInstanceOf(HTMLElement))
-  click(q('[role="dialog"] .a-dialog-close'))
-  authOutcome = "disabled"
-  click(q('[data-package-login]'))
-  await waitFor(() => expect(q('[role="dialog"]')).toBeNull())
-  await waitFor(() => expect(q('[data-package-detail]')?.textContent).toContain("已登录"))
-  expect(q('[data-package-login]')?.textContent).toBe("重新登录")
-  expect(calls.auth).toEqual(["supabase", "supabase", "supabase"])
   expect(calls.installPackage).toEqual([])
-  expect(installedPackages[0]?.desiredState).toBe("disabled")
 })
 
 test("package management uses the existing permission editor and removes once without component remnants", async () => {
@@ -1593,7 +1617,7 @@ test("#1908 指向的包已不在:不停在管理页;之后从列表里点开别
   expect((document.activeElement as HTMLElement | null)?.hasAttribute("data-manage-heading") ?? false).toBe(false)
 })
 
-test("official credential dialogs reuse DSN and PAT help and report credential save failures", async () => {
+test("official credential dialogs reuse DSN and PAT help and report credential save failures with 重试", async () => {
   for (const [name, variable, help] of [["dbhub-readonly", "DSN", "codepuppy.ext.officialSqliteDsn"], ["github-official", "GITHUB_PERSONAL_ACCESS_TOKEN", "codepuppy.ext.officialGithubPat"]] as const) {
     reset()
     const entry = catalogFixture().usable.find(item => item.manifest.id === `package:${name}`)!.manifest
@@ -1601,20 +1625,24 @@ test("official credential dialogs reuse DSN and PAT help and report credential s
     installedPackages = [{ packageId: entry.id, installedGraphDigest: "sha256:" + "a".repeat(64), displayName: entry.presentation!.displayName!, rootComponentName: name, version: entry.version ?? null, origin: "catalog", desiredState: "enabled", components: entry.entries.map((component) => ({ componentId: component.id, kind: "mcp", name, required: true, desiredState: "enabled" })) }]
     receipts = [receipt(entry.entries[0]!.id, name, "mcp")]
     packageAuthorizationItems = [{ kind: "secret", componentId: entry.entries[0]!.id, prerequisiteId: variable, serviceName: name, label: variable, saved: false }]
-    secretFailure = "package credentials could not be saved"
+    credentialFailure = "io"
+    // 投影说缺这一把密钥:管理页顶上的「密钥 未填写」那一行给「填写密钥」,打开的是同一个密钥框。
+    const missing = { auth: { kind: "needs_api_key", missingKeys: [{ id: variable, label: variable }] }, connection: { kind: "not_applicable" }, loaded: "loaded" }
+    projections = [{ ...statusOf(entry.id, "needs_config", { actions: ["configure"], components: [{ ...missing, componentId: entry.entries[0]!.id, kind: "mcp", name }] }), readiness: missing }]
     mount()
     await managePackage(entry.id)
-    click(q('[data-package-secret]'))
-    await waitFor(() => expect(q('input[type="password"]')).toBeInstanceOf(HTMLInputElement))
-    expect(q('[role="dialog"]')?.textContent).toContain(zh[help])
-    const input = q<HTMLInputElement>('input[type="password"]')!
-    expect(input.placeholder).toBe(zh[help])
-    expect(input.required).toBe(false)
+    click(q('[data-stage-row="key"] [data-stage-action="configure"]'))
+    await waitFor(() => expect(q('[data-stage-api-key] input[type="password"]')).toBeInstanceOf(HTMLInputElement))
+    expect(q(".ui-dialog")?.textContent).toContain(zh[help])
+    const input = q<HTMLInputElement>('[data-stage-api-key] input[type="password"]')!
     input.value = "invalid-local-credential-r4"
     input.dispatchEvent(new Event("input", { bubbles: true }))
-    click(q('[role="dialog"] .a-dialog-footer button'))
-    await waitFor(() => expect(q('[role="dialog"] [role="alert"]')?.textContent).toBe("凭据未能保存，请检查填写内容后重试。"))
-    expect(q('[role="dialog"]')?.textContent).not.toContain(zh["codepuppy.ext.mcpAuthFailed"])
+    await flush()
+    click(q("[data-stage-save]"))
+    await waitFor(() => expect(q('[data-stage-api-key] [role="alert"]')?.textContent).toContain("没有保存成功，请重试。"))
+    expect(q("[data-stage-retry]")?.textContent).toBe("重试")
+    expect(q(".ui-dialog")?.textContent).not.toContain(zh["codepuppy.ext.mcpAuthFailed"])
+    expect(document.body.innerHTML).not.toContain("invalid-local-credential-r4")
     expect(installedPackages[0]?.packageId).toBe(entry.id)
   }
 })
@@ -2184,8 +2212,11 @@ test("#2000 a connector that needs sign-in shows its display name, one 需要登
   expect(row()?.textContent).not.toContain("blender-bridg-a91fcb0990")
   expect(qa("[data-managed-action]", row()!).map((node) => node.textContent)).toEqual(["登录"])
   expect(q("[data-mcp-authorize]", row()!)).toBeNull()
+  // #2000 UX-03:行上的「登录」打开同一个登录对话框(样张 #hub-stage-oauth),不在背后直接开浏览器。
   click(q("[data-managed-action='authorize']", row()!))
-  await waitFor(() => expect(calls.auth).toEqual(["blender-bridg-a91fcb0990"]))
+  await waitFor(() => expect(q('[data-stage-oauth="mcp:blender-bridg-a91fcb0990"]')?.getAttribute("data-stage-phase")).toBe("intro"))
+  expect(q(".ui-dialog")?.textContent).toContain("连接 Blender Bridge 账户")
+  expect(calls.auth).toEqual([])
 })
 
 test("#2000 a clicked 重连 stays in place, busy, while the tools connect; then the row shows the result", async () => {

@@ -273,7 +273,21 @@ test("credential values split into declared secrets and typed plugin options", (
   expect(splitPackageCredentialValues({ "pkg#option:token": "t0k", "pkg#option:port": "8080", "pkg#option:verbose": "true", "api-key": "k" }, items)).toEqual({
     secrets: { "api-key": "k" },
     options: { token: "t0k", port: 8080, verbose: true },
+    mcpVersions: {},
   })
   expect(splitPackageCredentialValues({ "pkg#option:port": "eighty" }, items)).toBeUndefined()
   expect(splitPackageCredentialValues({ "pkg#option:verbose": "yes" }, items)).toBeUndefined()
+})
+
+// #2000 UX-03:管理页的「配置」也走同一个写口 —— 连接器版本进 mcpVersions[key];文字设置与版本可以留空
+// (留空 = 用原命令),只有密钥不能是空的。
+test("#2000 the one credential write also carries connector versions; only a key may not be empty", () => {
+  const items = [
+    { kind: "option" as const, componentId: "c", prerequisiteId: "pkg#option:user", serviceName: "s", label: "user", key: "user", type: "string" as const, description: "", required: false, sensitive: false, configured: false },
+    { kind: "mcp-version" as const, componentId: "mcp:x", prerequisiteId: "pkg#version", serviceName: "x", label: "x", key: "mcp:x", token: "x@latest", value: "1.0.0" },
+    { kind: "secret" as const, componentId: "c", prerequisiteId: "api-key", serviceName: "s", label: "API Key", saved: false },
+  ]
+  expect(splitPackageCredentialValues({ "pkg#option:user": "", "pkg#version": "" }, items)).toEqual({ secrets: {}, options: { user: "" }, mcpVersions: { "mcp:x": "" } })
+  expect(splitPackageCredentialValues({ "pkg#version": "2.0.0", "api-key": "k" }, items)).toEqual({ secrets: { "api-key": "k" }, options: {}, mcpVersions: { "mcp:x": "2.0.0" } })
+  expect(splitPackageCredentialValues({ "api-key": "  " }, items)).toBeUndefined()
 })

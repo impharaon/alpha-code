@@ -2192,6 +2192,8 @@ export function ExtensionHub(props: {
       const item = managed()
       if (!item || actionBusy()) return
       if (kind === "view" || kind === "configure") return openRow()
+      // #2000 UX-03:「登录」打开与安装后同一个登录对话框(样张 #hub-stage-oauth),由它说进度、原因与重试。
+      if (kind === "authorize" && (await openHubStage(item.packageId, item.scopeKey, item.displayName ?? row.displayName, "prompt_oauth", false))) return
       setHeldAction(shownAction())
       try {
         if (kind === "authorize") {
@@ -3131,8 +3133,9 @@ export function ExtensionHub(props: {
           </Show>
         </Dialog>
         <HostCodeConsentDialog />
-        <Show when={hubStage()?.kind === "api_key" ? (hubStage() as Extract<HubStage, { kind: "api_key" }>) : undefined}>
-          {(stage) => (
+        {/* keyed:关掉之后不再回读这一次的值(非 keyed 访问器在 Show 落下后再读会抛 stale read)。 */}
+        <Show when={hubStage()?.kind === "api_key" ? (hubStage() as Extract<HubStage, { kind: "api_key" }>) : undefined} keyed>
+          {(current) => { const stage = () => current; return (
             <PackageApiKeyDialog
               open
               packageId={stage().packageId}
@@ -3150,10 +3153,10 @@ export function ExtensionHub(props: {
                 if (done.chain) void openHubStage(done.packageId, done.scopeKey, done.label, "prompt_oauth", true)
               }}
             />
-          )}
+          )}}
         </Show>
-        <Show when={hubStage()?.kind === "oauth" ? (hubStage() as Extract<HubStage, { kind: "oauth" }>) : undefined}>
-          {(stage) => (
+        <Show when={hubStage()?.kind === "oauth" ? (hubStage() as Extract<HubStage, { kind: "oauth" }>) : undefined} keyed>
+          {(current) => { const stage = () => current; return (
             <PackageOAuthDialog
               open
               packageId={stage().packageId}
@@ -3165,7 +3168,7 @@ export function ExtensionHub(props: {
               onClose={() => setHubStage(null)}
               onAuthorized={() => setHubStage(null)}
             />
-          )}
+          )}}
         </Show>
         <ExternalImportSheet
           open={externalImportOpen()}

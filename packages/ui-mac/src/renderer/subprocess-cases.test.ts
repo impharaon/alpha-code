@@ -20,7 +20,7 @@ const HOSTS: Host[] = [
   { title: "项目信任组件:不完整下次再查、已有决定不再查、允许后重载(ext-trust-watcher.cases.ts,3 条)", cases: "test-component/ext-trust-watcher.cases.ts", pass: 3, timeout: 60_000 },
   { title: "desktop-ui-refresh BR-05 首页右栏(文件/终端)按项目挂载、本项目的运行产物请求在唯一预览位打开的真组件用例", cases: "test-component/home-right-panel.cases.ts", pass: 5, timeout: 60_000 },
   { title: "A4 production install card: main progress, engine truth, remount, provenance and management", cases: "test-component/hub-install-card.cases.ts", pass: 16, args: ["--max-concurrency", "2"], timeout: 60_000 },
-  { title: "定制中心三页结构:页签、页头、列表行、「添加 ▾」、已安装与系统分段、缺什么直接说、默认关闭与待生效、本机文件条目(真 useExtensions + 真 ExtensionHub)", cases: "test-component/hub-three-pages.cases.ts", pass: 78, args: ["--max-concurrency", "2"], timeout: 120_000 },
+  { title: "定制中心三页结构:页签、页头、列表行、「添加 ▾」、已安装与系统分段、缺什么直接说、默认关闭与待生效、本机文件条目(真 useExtensions + 真 ExtensionHub)", cases: "test-component/hub-three-pages.cases.ts", pass: 79, args: ["--max-concurrency", "2"], timeout: 120_000 },
   { title: "needs_auth 从引擎状态一路走到用户能点的按钮(真 useExtensions + 真 ExtensionHub)", cases: "test-component/mcp-needs-auth-wiring.cases.ts", pass: 15, timeout: 120_000 },
   { title: "REQ-126 CODE-D 新对话页工作区选择器与切目录内容保护的真组件用例", cases: "test-component/new-session-workspace.cases.ts", pass: 66, timeout: 60_000 },
   { title: "BC4 shared package token dialog uses main declarations and one credential writer", cases: "test-component/package-account-dialog.cases.ts", pass: 19, args: ["--max-concurrency", "2"], timeout: 60_000 },

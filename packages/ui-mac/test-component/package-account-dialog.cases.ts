@@ -3,7 +3,7 @@ import { transformAsync } from "@babel/core"
 import presetTypescript from "@babel/preset-typescript"
 import presetSolid from "babel-preset-solid"
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
-import type { PackageActionResultV1, PackageAuthorizationItemV1 } from "../src/shared/package-admission"
+import type { PackageAuthorizationItemV1 } from "../src/shared/package-admission"
 GlobalRegistrator.register()
 const solid = await import("solid-js/dist/solid.js")
 mock.module("solid-js", () => solid)
@@ -15,185 +15,160 @@ Bun.plugin({ name: "package-account-dialog-dom", setup(builder) {
     return { contents: transformed?.code ?? "", loader: "js" }
   })
 } })
-const { PackageAccountDialog, PackageApiKeyDialog, PackageOAuthDialog } = await import("../src/renderer/extensions/package-account-dialog")
+const { PackageApiKeyDialog, PackageOAuthDialog, packageKeyUrl } = await import("../src/renderer/extensions/package-account-dialog")
 const { setLocale } = await import("../src/renderer/i18n")
 setLocale("zh")
 const disposers: (() => void)[] = []
 afterEach(() => { while (disposers.length) disposers.pop()!(); document.body.innerHTML = "" })
 const flush = async () => { for (let n=0;n<8;n++) await Bun.sleep(0) }
-const field = (id: string, componentId = "mcp_docs"): PackageAuthorizationItemV1 => ({ kind: "secret", componentId, prerequisiteId: id, serviceName: "docs", label: id, saved: false })
-function mount(items: PackageAuthorizationItemV1[], needId = "FIRST", result: PackageActionResultV1 = { ok: true }) {
-  const reads: string[] = []
-  const writes: unknown[] = []
+type Setting = Extract<PackageAuthorizationItemV1, { kind: "option" | "mcp-version" }>
+type Save = { packageId: string; scopeKey: string; componentId?: string; values: Record<string, string> }
+/**
+ * #2000 UX-03:一个对话框 —— 密钥、服务设置与连接器版本都在 PackageApiKeyDialog 里填,经 main 同一个写口
+ * (`extensions.saveCredentials`)保存;旧的账户对话框已删。`settings` 是包的设置项(main 的授权清单原样)。
+ */
+function mountDialog(input: { keys?: { id: string; label: string }[]; settings?: Setting[] | (() => Setting[]); result?: unknown; packageId?: string | (() => string); getKeyUrl?: string }) {
+  const saves: Save[] = []
+  const links: string[] = []
   let closed = 0
-  Object.assign(window, { api: { ext: { onHubViewChanged: () => () => {}, packageAuthorization: async (id: string) => { reads.push(id); return { ok: true, packageId: id, items } } } } })
-  const host=document.createElement("div");document.body.append(host)
-  disposers.push(web.render(()=>solid.createComponent(PackageAccountDialog,{packageId:"main-package",source:undefined,label:"Docs",needId,save:async(input:unknown)=>{writes.push(input);return result},onClose:()=>{closed++},onSaved:()=>{}}),host))
-  return { reads, writes, closed:()=>closed }
+  let result: unknown = input.result ?? { ok: true, status: { components: [] } }
+  Object.assign(window, { api: { openLink: async (url: string) => { links.push(url) }, extensions: {
+    saveCredentials: async (value: Save) => { saves.push(value); return result },
+    cancelPrerequisite: async () => ({ ok: false, code: "not_found" }),
+  } } })
+  const host = document.createElement("div"); document.body.append(host)
+  const settings = input.settings
+  const packageId = input.packageId
+  disposers.push(web.render(() => solid.createComponent(PackageApiKeyDialog, {
+    open: true, get packageId() { return typeof packageId === "function" ? packageId() : packageId ?? "main-package" }, scopeKey: "", label: "Docs", keys: input.keys ?? [],
+    get settings() { return typeof settings === "function" ? settings() : settings }, getKeyUrl: input.getKeyUrl, prerequisite: false, onClose: () => { closed++ },
+  } as never), host))
+  return { saves, links, closed: () => closed, setResult: (next: unknown) => { result = next } }
 }
-test("BC4 shared password dialog re-reads package needs, keeps fields optional, and submits only nonempty values",async()=>{
- const h=mount([field("FIRST"),field("SECOND"),field("OTHER","other_component")]);await flush()
- expect(h.reads).toEqual(["main-package"])
- const inputs=Array.from(document.querySelectorAll<HTMLInputElement>('input[type="password"]'))
- expect(inputs).toHaveLength(3)
- expect(inputs.map(input=>input.closest("label")?.textContent?.trim())).toEqual(["FIRST","SECOND","OTHER"])
- for(const input of inputs){expect(input.required).toBe(false);expect(input.autocomplete).toBe("off")}
- const canary="BC4_DIALOG_PRIVATE_CANARY_398d"
- inputs[0]!.value=canary;inputs[0]!.dispatchEvent(new Event("input",{bubbles:true}))
- inputs[1]!.value="";inputs[1]!.dispatchEvent(new Event("input",{bubbles:true}))
- expect(document.body.innerHTML).not.toContain(canary)
- document.querySelector<HTMLButtonElement>('.a-dialog-footer button')!.click();await flush()
- expect(h.writes).toEqual([{packageId:"main-package",secrets:{FIRST:canary}}])
+const type = (input: HTMLInputElement, value: string) => { input.value = value; input.dispatchEvent(new Event("input", { bubbles: true })) }
+const pressSave = () => document.querySelector<HTMLButtonElement>("[data-stage-save]")!.click()
+
+test("BC4 a failed save stays in the dialog, says why with 重试, and never displays the submitted value", async () => {
+ const h = mountDialog({ keys: [{ id: "FIRST", label: "First" }], result: { ok: false, code: "io", message: "disk full at /Users/me/secret" } })
+ await flush()
+ const input = document.querySelector<HTMLInputElement>("[data-stage-api-key] input")!
+ type(input, "BC4_REFUSED_PRIVATE_TOKEN"); await flush()
+ pressSave(); await flush()
+ expect(h.closed()).toBe(0)
+ expect(document.querySelector("[data-stage-api-key] [role=\"alert\"]")?.textContent).toContain("没有保存成功")
+ expect(document.body.innerHTML).not.toContain("BC4_REFUSED_PRIVATE_TOKEN")
+ expect(document.body.textContent).not.toContain("disk full")
+ // 重试 = 原样再存一次(不用重新填)。
+ h.setResult({ ok: true, status: { components: [] } })
+ document.querySelector<HTMLButtonElement>("[data-stage-retry]")!.click(); await flush()
+ expect(h.saves.map((save) => save.values)).toEqual([{ FIRST: "BC4_REFUSED_PRIVATE_TOKEN" }, { FIRST: "BC4_REFUSED_PRIVATE_TOKEN" }])
  expect(h.closed()).toBe(1)
 })
-test("BC4 a removed need cannot submit a stale token and reports the same package as unavailable",async()=>{
- const h=mount([field("OTHER","other_component")]);await flush()
- expect(document.querySelector('input[type="password"]')).toBeNull()
- expect(document.querySelector('[role="alert"]')?.textContent).toContain("暂时无法读取账户状态")
- document.querySelector<HTMLButtonElement>('.a-dialog-footer button')!.click();await flush()
- expect(h.writes).toEqual([]);expect(h.closed()).toBe(0)
-})
-test("BC4 account save failure stays in the shared dialog and never displays the submitted value",async()=>{
- const h=mount([field("FIRST")],"FIRST",{ok:false,reason:""});await flush()
- const input=document.querySelector<HTMLInputElement>('input[type="password"]')!
- input.value="BC4_REFUSED_PRIVATE_TOKEN";input.dispatchEvent(new Event("input",{bubbles:true}))
- document.querySelector<HTMLButtonElement>('.a-dialog-footer button')!.click();await flush()
- expect(h.closed()).toBe(0)
- expect(document.querySelector('[role="alert"]')?.textContent).toBe("凭据未能保存，请检查填写内容后重试。")
- expect(document.body.innerHTML).not.toContain(input.value)
-})
 
-test("BC4 changing the package target clears the previous input before a different package can save",async()=>{
- const [packageId,setPackageId]=solid.createSignal("first-package")
- const writes:unknown[]=[]
- Object.assign(window,{api:{ext:{onHubViewChanged:()=>()=>{},packageAuthorization:async(id:string)=>({ok:true,packageId:id,items:[field("FIRST")]})}}})
- const host=document.createElement("div");document.body.append(host)
- disposers.push(web.render(()=>solid.createComponent(PackageAccountDialog,{get packageId(){return packageId()},source:undefined,label:"Docs",needId:"FIRST",save:async(input:unknown)=>{writes.push(input);return {ok:true}},onClose:()=>{},onSaved:()=>{}}),host))
+test("BC4 a malformed value is named as such in the dialog", async () => {
+ mountDialog({ settings: [{ kind: "option", componentId: "c", prerequisiteId: "max", serviceName: "s", key: "MAX", label: "Max", type: "number", description: "", required: false, sensitive: false, configured: false }], result: { ok: false, code: "invalid_input" } })
  await flush()
- const fieldBefore=document.querySelector<HTMLInputElement>('input[type="password"]')!
- fieldBefore.value="BC4_FIRST_PACKAGE_PRIVATE_TOKEN";fieldBefore.dispatchEvent(new Event("input",{bubbles:true}))
- setPackageId("second-package");await flush()
- expect(document.querySelector<HTMLInputElement>('input[type="password"]')!.value).toBe("")
- document.querySelector<HTMLButtonElement>('.a-dialog-footer button')!.click();await flush()
- expect(writes).toEqual([{packageId:"second-package",secrets:{}}])
- expect(JSON.stringify(writes)).not.toContain("BC4_FIRST_PACKAGE_PRIVATE_TOKEN")
+ type(document.querySelector<HTMLInputElement>('[data-stage-api-key] input[type="number"]')!, "12"); await flush()
+ pressSave(); await flush()
+ expect(document.querySelector("[data-stage-api-key] [role=\"alert\"]")?.textContent).toContain("填写的内容格式不对")
 })
 
-// I-15(alpha-code#1726 审查)/ BR-05:令牌窗写明服务的获取位置。官方 MCP 注册表来源的 GitHub 服务器(已验命名空间
-// io.github.github)与目录的 GitHub 包一样给「去 GitHub 获取」;其他服务、或只是名字叫 github 的本机包不给(名字不证明来源)。
-test("I-15 the official Registry GitHub server's token form links to where GitHub issues the token, like the catalog GitHub packages", async () => {
- const opened: string[] = []
- const show = (packageId: string, source: unknown) => {
-  document.body.innerHTML = ""
-  Object.assign(window, { api: { openLink: async (url: string) => { opened.push(url) }, ext: { onHubViewChanged: () => () => {}, packageAuthorization: async (id: string) => ({ ok: true, packageId: id, items: [field("TOKEN", "mcp_github")] }) } } })
-  const host = document.createElement("div"); document.body.append(host)
-  disposers.push(web.render(() => solid.createComponent(PackageAccountDialog, { packageId, source, label: "GitHub", needId: "TOKEN", save: async () => ({ ok: true }), onClose: () => {}, onSaved: () => {} } as never), host))
- }
- const link = () => Array.from(document.querySelectorAll<HTMLButtonElement>("button.codepuppy-ext-link")).find(button => button.textContent === "去 GitHub 获取")
+test("BC4 changing the package target clears the previous input before a different package can save", async () => {
+ const [packageId, setPackageId] = solid.createSignal("first-package")
+ const h = mountDialog({ keys: [{ id: "FIRST", label: "First" }], packageId })
+ await flush()
+ type(document.querySelector<HTMLInputElement>("[data-stage-api-key] input")!, "BC4_FIRST_PACKAGE_PRIVATE_TOKEN")
+ setPackageId("second-package"); await flush()
+ expect(document.querySelector<HTMLInputElement>("[data-stage-api-key] input")!.value).toBe("")
+ pressSave(); await flush()
+ expect(h.saves).toEqual([])
+})
+
+// I-15(alpha-code#1726 审查)/ BR-05:密钥框写明服务的获取位置。官方 MCP 注册表来源的 GitHub 服务器(已验命名空间
+// io.github.github)与目录的 GitHub 包一样指向 GitHub 的签发页;其他服务、或只是名字叫 github 的本机包不给(名字不证明来源)。
+test("I-15 the official Registry GitHub server's key link points where GitHub issues the token, like the catalog GitHub packages", () => {
  const github = { kind: "mcp-registry", serverName: "io.github.github/github-mcp-server", version: "2.1.0", publisher: { kind: "github", account: "github" } }
- for (const [packageId, source] of [["mcpreg:github-mcp-server", github], ["package:github", { kind: "catalog" }], ["package:github-official", { kind: "catalog" }]] as const) {
-  show(packageId, source); await flush()
-  expect([packageId, !!link()]).toEqual([packageId, true])
-  link()!.click(); await flush()
- }
- expect(opened).toEqual(Array(3).fill("https://github.com/settings/personal-access-tokens/new"))
- for (const [packageId, source] of [["mcpreg:mcp", { kind: "mcp-registry", serverName: "com.figma.mcp/mcp", version: "1.0.3", publisher: { kind: "domain", domain: "figma.com" } }], ["local:github", { kind: "local-folder", path: "/Users/me/plugins/local" }]] as const) {
-  show(packageId, source); await flush()
-  expect([packageId, !!link()]).toEqual([packageId, false])
- }
+ for (const [packageId, source] of [["mcpreg:github-mcp-server", github], ["package:github", { kind: "catalog" }], ["package:github-official", { kind: "catalog" }]] as const)
+  expect([packageId, packageKeyUrl(packageId, source as never, [])]).toEqual([packageId, "https://github.com/settings/personal-access-tokens/new"])
+ for (const [packageId, source] of [["mcpreg:mcp", { kind: "mcp-registry", serverName: "com.figma.mcp/mcp", version: "1.0.3", publisher: { kind: "domain", domain: "figma.com" } }], ["local:github", { kind: "local-folder", path: "/Users/me/plugins/local" }]] as const)
+  expect([packageId, packageKeyUrl(packageId, source as never, [])]).toEqual([packageId, undefined])
 })
-
 
 test("package service settings preserve false zero empty text and keep sensitive input transient", async () => {
   const base = { kind: "option" as const, componentId: "bundle:langfuse", serviceName: "langfuse", configured: false, required: false, sensitive: false, description: "Source option description" }
-  const h = mount([
+  const h = mountDialog({ settings: [
     { ...base, prerequisiteId: "debug", key: "CC_LANGFUSE_DEBUG", label: "Debug logging", type: "boolean", value: true },
     { ...base, prerequisiteId: "max", key: "CC_LANGFUSE_MAX_CHARS", label: "Max characters", type: "number", value: 20000 },
     { ...base, prerequisiteId: "user", key: "LANGFUSE_USER_ID", label: "User ID", type: "string", value: "default user" },
     { ...base, prerequisiteId: "secret", key: "LANGFUSE_SECRET_KEY", label: "Langfuse Secret Key", type: "string", sensitive: true },
-  ], "debug")
+  ] })
   await flush()
-  const checkbox = document.querySelector<HTMLInputElement>('input[type="checkbox"]')!
-  checkbox.checked = false; checkbox.dispatchEvent(new Event("change", { bubbles: true }))
-  const number = document.querySelector<HTMLInputElement>('input[type="number"]')!
-  number.value = "0"; number.dispatchEvent(new Event("input", { bubbles: true }))
-  const text = document.querySelector<HTMLInputElement>('input[type="text"]')!
-  text.value = ""; text.dispatchEvent(new Event("input", { bubbles: true }))
-  const secret = document.querySelector<HTMLInputElement>('input[type="password"]')!
-  secret.value = "UI_TRANSIENT_TEST_TOKEN"; secret.dispatchEvent(new Event("input", { bubbles: true }))
+  expect(document.querySelector("[data-stage-api-key]")?.closest(".ui-dialog")?.textContent).toContain("Docs 设置")
+  const checkbox = document.querySelector<HTMLInputElement>('[data-stage-api-key] input[type="checkbox"]')!
+  expect(checkbox.checked).toBe(true)
+  checkbox.click(); await flush()
+  type(document.querySelector<HTMLInputElement>('[data-stage-api-key] input[type="number"]')!, "0")
+  type(document.querySelector<HTMLInputElement>('[data-stage-api-key] input[type="text"]')!, "")
+  type(document.querySelector<HTMLInputElement>('[data-stage-api-key] input[type="password"]')!, "UI_TRANSIENT_TEST_TOKEN")
+  await flush()
   expect(document.body.innerHTML).not.toContain("UI_TRANSIENT_TEST_TOKEN")
   expect(document.body.textContent).toContain("Source option description")
-  document.querySelector<HTMLButtonElement>('.a-dialog-footer button')!.click(); await flush()
-  expect(h.writes).toEqual([{ packageId: "main-package", options: { CC_LANGFUSE_DEBUG: false, CC_LANGFUSE_MAX_CHARS: 0, LANGFUSE_USER_ID: "", LANGFUSE_SECRET_KEY: "UI_TRANSIENT_TEST_TOKEN" } }])
+  pressSave(); await flush()
+  expect(h.saves).toEqual([{ packageId: "main-package", scopeKey: "", values: { debug: "false", max: "0", user: "", secret: "UI_TRANSIENT_TEST_TOKEN" } }])
 })
 
 test("connector version suggestion is prefilled and clearing it submits the original-command choice", async () => {
-  const h = mount([{ kind: "mcp-version", componentId: "mcp:xcodebuildmcp", prerequisiteId: "version", serviceName: "xcodebuildmcp", label: "xcodebuildmcp", key: "mcp:xcodebuildmcp", token: "xcodebuildmcp@latest", value: "2.0.0", suggestion: "2.0.0" }], "version")
+  const h = mountDialog({ settings: [{ kind: "mcp-version", componentId: "mcp:xcodebuildmcp", prerequisiteId: "version", serviceName: "xcodebuildmcp", label: "xcodebuildmcp", key: "mcp:xcodebuildmcp", token: "xcodebuildmcp@latest", value: "2.0.0", suggestion: "2.0.0" }] })
   await flush()
-  const input = document.querySelector<HTMLInputElement>('input[type="text"]')!
+  const input = document.querySelector<HTMLInputElement>('[data-stage-api-key] input[type="text"]')!
   expect(input.value).toBe("2.0.0")
   expect(input.required).toBe(false)
   expect(document.body.textContent).toContain("留空使用原命令：xcodebuildmcp@latest")
-  input.value = ""; input.dispatchEvent(new Event("input", { bubbles: true }))
-  document.querySelector<HTMLButtonElement>('.a-dialog-footer button')!.click(); await flush()
-  expect(h.writes).toEqual([{ packageId: "main-package", mcpVersions: { "mcp:xcodebuildmcp": "" } }])
+  type(input, ""); await flush()
+  pressSave(); await flush()
+  expect(h.saves).toEqual([{ packageId: "main-package", scopeKey: "", values: { version: "" } }])
 })
 
 test("connector suggestion refreshes an open dialog without replacing user input", async () => {
-  const item: PackageAuthorizationItemV1 = { kind: "mcp-version", componentId: "mcp:xcodebuildmcp", prerequisiteId: "version", serviceName: "xcodebuildmcp", label: "xcodebuildmcp", key: "mcp:xcodebuildmcp", token: "xcodebuildmcp@latest", value: "" }
-  let changed: (() => void) | undefined
-  let disposed = false
-  Object.assign(window, { api: { ext: {
-    onHubViewChanged: (listener: () => void) => { changed = listener; return () => { disposed = true } },
-    packageAuthorization: async (packageId: string) => ({ ok: true, packageId, items: [{ ...item }] }),
-  } } })
-  const host = document.createElement("div"); document.body.append(host)
-  const dispose = web.render(() => solid.createComponent(PackageAccountDialog, { packageId: "build-ios-apps", label: "Xcode", needId: "version", save: async () => ({ ok: true }), onClose: () => {}, onSaved: () => {} } as never), host)
-  disposers.push(dispose)
+  const [item, setItem] = solid.createSignal<Setting>({ kind: "mcp-version", componentId: "mcp:xcodebuildmcp", prerequisiteId: "version", serviceName: "xcodebuildmcp", label: "xcodebuildmcp", key: "mcp:xcodebuildmcp", token: "xcodebuildmcp@latest", value: "" })
+  mountDialog({ settings: () => [item()] })
   await flush()
-  const input = () => document.querySelector<HTMLInputElement>('input[type="text"]')!
+  const input = () => document.querySelector<HTMLInputElement>('[data-stage-api-key] input[type="text"]')!
   expect(input().value).toBe("")
-  Object.assign(item, { value: "2.0.0", suggestion: "2.0.0" }); changed?.(); await flush()
+  setItem({ ...item(), value: "2.0.0", suggestion: "2.0.0" } as Setting); await flush()
   expect(input().value).toBe("2.0.0")
-  input().value = "my-version"; input().dispatchEvent(new Event("input", { bubbles: true }))
-  Object.assign(item, { value: "3.0.0", suggestion: "3.0.0" }); changed?.(); await flush()
+  type(input(), "my-version"); await flush()
+  setItem({ ...item(), value: "3.0.0", suggestion: "3.0.0" } as Setting); await flush()
   expect(input().value).toBe("my-version")
-  dispose(); disposers.pop()
-  expect(disposed).toBe(true)
 })
 
 test("one save carries connector credentials, service settings and connector versions together", async () => {
   const base = { componentId: "bundle:grafana", serviceName: "grafana", configured: false, required: false, sensitive: false, description: "Source option description" }
-  const h = mount([
-    { kind: "secret", componentId: "mcp:grafana", prerequisiteId: "TOKEN", serviceName: "grafana", label: "TOKEN", saved: false },
+  const h = mountDialog({ keys: [{ id: "TOKEN", label: "TOKEN" }], settings: [
     { ...base, kind: "option", prerequisiteId: "url", key: "grafana_url", label: "Grafana URL", type: "string", value: "http://localhost:3000" },
     { kind: "mcp-version", componentId: "mcp:grafana", prerequisiteId: "version", serviceName: "grafana", label: "grafana", key: "mcp:grafana", token: "mcp-grafana", value: "1.2.0", suggestion: "1.2.0" },
-  ], "TOKEN")
+  ] })
   await flush()
-  const token = document.querySelector<HTMLInputElement>('input[type="password"]')!
-  token.value = "PRIVATE_TOKEN_VALUE"; token.dispatchEvent(new Event("input", { bubbles: true }))
-  const url = document.querySelector<HTMLInputElement>('input[type="text"]')!
-  url.value = "http://localhost:4000"; url.dispatchEvent(new Event("input", { bubbles: true }))
-  document.querySelector<HTMLButtonElement>(".a-dialog-footer button")!.click(); await flush()
-  expect(h.writes).toEqual([{ packageId: "main-package", secrets: { TOKEN: "PRIVATE_TOKEN_VALUE" }, options: { grafana_url: "http://localhost:4000" }, mcpVersions: { "mcp:grafana": "1.2.0" } }])
+  type(document.querySelector<HTMLInputElement>('[data-stage-api-key] input[type="password"]')!, "PRIVATE_TOKEN_VALUE")
+  const texts = document.querySelectorAll<HTMLInputElement>('[data-stage-api-key] input[type="text"]')
+  type(texts[0]!, "http://localhost:4000"); await flush()
+  pressSave(); await flush()
+  expect(h.saves).toEqual([{ packageId: "main-package", scopeKey: "", values: { TOKEN: "PRIVATE_TOKEN_VALUE", url: "http://localhost:4000", version: "1.2.0" } }])
 })
 
 test("a sensitive setting that names where its token is issued gets a plain link to that host", async () => {
-  const opened: string[] = []
-  mount([{ kind: "option", componentId: "bundle:svc", prerequisiteId: "key", serviceName: "svc", key: "API_KEY", label: "API key", type: "string", sensitive: true, required: true, configured: false,
-    description: "Create one at https://console.example.com/settings/keys. Keep it private." }], "key")
-  Object.assign((window as unknown as { api: Record<string, unknown> }).api, { openLink: async (url: string) => { opened.push(url) } })
+  const setting: Setting = { kind: "option", componentId: "bundle:svc", prerequisiteId: "key", serviceName: "svc", key: "API_KEY", label: "API key", type: "string", sensitive: true, required: true, configured: false,
+    description: "Create one at https://console.example.com/settings/keys. Keep it private." }
+  const url = packageKeyUrl("bundle:svc", undefined, [setting])
+  expect(url).toBe("https://console.example.com/settings/keys")
+  const h = mountDialog({ settings: [setting], getKeyUrl: url })
   await flush()
-  const link = Array.from(document.querySelectorAll<HTMLButtonElement>("button.codepuppy-ext-link")).find(button => button.textContent === "去 console.example.com 获取")
-  expect(link).toBeDefined()
-  link!.click(); await flush()
-  expect(opened).toEqual(["https://console.example.com/settings/keys"])
+  document.querySelector<HTMLButtonElement>("[data-get-api-key]")!.click(); await flush()
+  expect(h.links).toEqual(["https://console.example.com/settings/keys"])
 })
 
-for (const address of ["javascript:alert(1)", "file:///tmp/token", "http://console.example.com/keys", "https://user:password@console.example.com/keys"]) test("token issue links reject " + address.split(":")[0] + (address.includes("@") ? " userinfo" : ""), async () => {
-  mount([{ kind: "option", componentId: "bundle:svc", prerequisiteId: "key", serviceName: "svc", key: "API_KEY", label: "API key", type: "string", sensitive: true, required: true, configured: false, description: "Create one at " + address }], "key")
-  await flush()
-  expect(document.querySelector("button.codepuppy-ext-link")).toBeNull()
+for (const address of ["javascript:alert(1)", "file:///tmp/token", "http://console.example.com/keys", "https://user:password@console.example.com/keys"]) test("token issue links reject " + address.split(":")[0] + (address.includes("@") ? " userinfo" : ""), () => {
+  expect(packageKeyUrl("bundle:svc", undefined, [{ kind: "option", sensitive: true, description: "Create one at " + address }])).toBeUndefined()
 })
 
 // ── #1994 §4.3.3:安装后的密钥 / 授权对话框(样张 #hub-stage-api-key / #hub-stage-oauth)。只换 main 的 IPC 与引擎授权,组件是生产的。
@@ -316,4 +291,22 @@ test("#1994 OAuth dialog: 取消 stops the attempt and leaves the package 需要
  expect(cancels).toEqual([{ packageId: "package:supabase", scopeKey: "" }])
  expect(closed).toBe(1)
  expect(document.querySelector("[data-stage-failure]")).toBeNull()
+})
+
+// #2000 UX-03:登录没完成(被拒绝、过期、连不上)⇒ 说出原因,给「重试」—— 再走一遍登录;只有服务方不认客户端时才是
+// 「重置登录配置并重试」(样张 #hub-oauth-client-error)。
+test("#2000 OAuth dialog: a refused or failed sign-in says why and offers 重试, which signs in again", async () => {
+ Object.assign(window, { api: { openLink: async () => {}, extensions: { trackOAuthAttempt: async () => true, cancelPrerequisite: async () => ({ ok: false, code: "not_found" }) } } })
+ let calls = 0, authorized = 0
+ const authorize = async () => (++calls === 1 ? { status: "failed", error: "access_denied", code: "access_denied" } : { status: "connected" })
+ const host = document.createElement("div"); document.body.append(host)
+ disposers.push(web.render(() => solid.createComponent(PackageOAuthDialog, { open: true, packageId: "package:supabase", scopeKey: "", label: "Supabase", serviceName: "supabase", authorize: authorize as never, onClose: () => {}, onAuthorized: () => { authorized++ } }), host))
+ await flush()
+ press("[data-stage-authorize]"); await flush()
+ expect(document.querySelector("[data-stage-failure]")?.textContent).toBe("登录被拒绝")
+ expect(document.querySelector("[data-stage-reset-auth]")).toBeNull()
+ expect(document.querySelector("[data-stage-retry]")?.textContent).toBe("重试")
+ press("[data-stage-retry]"); await flush()
+ expect(calls).toBe(2)
+ expect(authorized).toBe(1)
 })

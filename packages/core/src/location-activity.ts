@@ -12,6 +12,7 @@ import { SessionEvent } from "./session/event.js"
 import { SessionExecution } from "./session/execution.js"
 import { SessionStore } from "./session/store.js"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
+import { locationViewed } from "@opencode/util/codepuppy-location-view"
 
 const isSessionEvent = Schema.is(SessionEvent.Durable)
 
@@ -106,7 +107,8 @@ export function layer(options: { readonly timeToLive?: Duration.Input; readonly 
           expired,
           (entry) =>
             Effect.gen(function* () {
-              if (occupied.has(key(entry.ref)) || (yield* retained(entry.ref))) return yield* touch(entry.ref)
+              // codepuppy(#2000 D2): a folder the desktop shows is in use even without chat activity.
+              if (occupied.has(key(entry.ref)) || (yield* retained(entry.ref)) || locationViewed(entry.ref)) return yield* touch(entry.ref)
               entries.delete(key(entry.ref))
               yield* Effect.logInfo("location services evicted", {
                 directory: entry.ref.directory,

@@ -14,6 +14,7 @@ import { notifySseReconnected } from "../runtime-recovery"
 import { createApprovalEngine, createReceiptLedger, toPermissionRequest, toQuestion } from "../services/engine-approvals"
 import { authenticateMcp, createMcpControl, createMcpSignIns, toMcpElicitation } from "../services/engine-mcp-signin"
 import { SCOPE_ANCESTRY_MAX_DEPTH } from "./session-tree"
+import { LOCATION_VIEW_RENEW_MS, LOCATION_VIEW_RPC } from "../../../../util/src/codepuppy-location-view"
 
 export type DirectoryState = {
   status: "loading" | "ready" | "error"
@@ -168,6 +169,8 @@ type Child = {
   generation: number
   /** 引导期间到达的事件按到达顺序暂存,快照落下后立刻重放,免得旧快照盖掉新事件。 */
   buffer?: EngineEvent[]
+  /** #2000 F5:引擎关掉了这个目录(空闲回收等)而它当时没在看 —— 不立刻重新引导(那会把它重新起起来),再看它时才引导。 */
+  stale?: boolean
 }
 export type EngineSyncListener = (directory: string, event: EngineEvent) => void
 
@@ -181,6 +184,8 @@ export function createEngineSync(input: {
   onActivity?: () => void
   /** 测试可注入的退避等待,默认是随 signal 取消的 setTimeout。 */
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>
+  /** 测试可注入的周期定时器(看着的目录续租约,#2000 D2);默认 setInterval。 */
+  every?: (ms: number, run: () => void) => () => void
 }) {
   const { client } = input
   const wait =
@@ -219,6 +224,7 @@ export function createEngineSync(input: {
   async function bootstrap(directory: string) {
     const target = children.get(directory)
     if (!target) return
+    target.stale = false
     const generation = ++target.generation
     target.buffer ??= []
     target.settled = new Set()
@@ -368,7 +374,11 @@ export function createEngineSync(input: {
 
   function reduceInto(directory: string, target: Child, event: EngineEvent) {
     target.setState(produce((draft) => reduceDirectory(draft, event)))
-    if (event.type === "server.instance.disposed") void bootstrap(directory)
+    // #2000 F5:正看着的目录立刻重新引导;没在看的只记下,不为它把刚关掉的目录又起起来 —— 再看它时(view)才引导。
+    if (event.type === "server.instance.disposed") {
+      if (directory === viewing) void bootstrap(directory)
+      else target.stale = true
+    }
     if (event.type === "mcp.status.changed") void mcpControl.list(directory).then((mcp) => target.setState("mcp", reconcile(mcp)), () => {})
     if (event.type === "vcs.branch.updated") void client.vcs.get(directory).then((vcs) => target.setState("vcs", vcs), () => {})
   }
@@ -415,7 +425,8 @@ export function createEngineSync(input: {
       if (everConnected) notifySseReconnected()
       everConnected = true
       void refreshProjects()
-      for (const known of children.keys()) void bootstrap(known)
+      // #2000 F5:引擎关掉过、还没再看的目录不在这里起它,再看它时才引导。
+      for (const [known, target] of children) if (!target.stale) void bootstrap(known)
     } else if (event.type === "project.updated") {
       setGlobal("projects", produce((list: Project[]) => upsert(list, event.properties)))
     }
@@ -428,6 +439,32 @@ export function createEngineSync(input: {
       else reduceInto(directory, target, event)
     }
     for (const listener of listeners) listener(directory, event)
+  }
+
+  /**
+   * #2000 D2 / F5:窗口正在看的目录(会话或新对话所在的目录;没有 = undefined)。看着的目录续租约 —— 引擎的空闲清理不收走它;
+   * 换到一个被关掉过的目录时才重新引导它。
+   */
+  let viewing: string | undefined
+  let stopRenewing: (() => void) | undefined
+  const every =
+    input.every ??
+    ((ms: number, run: () => void) => {
+      const timer = setInterval(run, ms)
+      return () => clearInterval(timer)
+    })
+  function view(directory: string | undefined) {
+    if (directory === viewing) return
+    viewing = directory
+    stopRenewing?.()
+    stopRenewing = undefined
+    if (!directory) return
+    const target = children.get(directory)
+    if (target?.stale) void bootstrap(directory)
+    const renew = () =>
+      void api.rpc.call({ rpcID: LOCATION_VIEW_RPC.id, method: LOCATION_VIEW_RPC.methods.viewing, location: { directory } }).catch(() => {})
+    renew()
+    stopRenewing = every(LOCATION_VIEW_RENEW_MS, renew)
   }
 
   async function refreshProjects() {
@@ -487,7 +524,8 @@ export function createEngineSync(input: {
     start,
     reconnect,
     trackTree,
-    dispose: () => (controller?.abort(), (controller = undefined)),
+    view,
+    dispose: () => (controller?.abort(), (controller = undefined), view(undefined)),
     on(listener: EngineSyncListener) {
       listeners.add(listener)
       return () => void listeners.delete(listener)

@@ -273,6 +273,11 @@ UPSTREAM_EXCLUDES=(
   ':(exclude)packages/core/src/tool/plugin/read.ts'
   ':(exclude)packages/core/test/skill/instructions.test.ts'
   ':(exclude)packages/core/test/tool-skill.test.ts'
+  # #2000 D2(owner 2026-12-08 裁决,经编排器派发书转达:打开着视图的目录从不因空闲被回收 —— 看着就算活动;没打开的目录照旧可回收):
+  # 空闲清理只认对话活动、终端与后台任务,没有插件挂点。接管面只有清理判定那一行的 `codepuppy(#2000 D2)` 标注,读 Code Puppy 自有的
+  # util/codepuppy-location-view.ts 里桌面续的租约;租约由 ext 的 RPC(ext/src/location-view.ts)续。登记
+  # docs/architecture/codepuppy-authority-registry.json `location-viewed-not-idle`,判据 packages/core/test/codepuppy-location-view.test.ts。
+  ':(exclude)packages/core/src/location-activity.ts'
 )
 
 # ── UPSTREAM_PATHS 里住着的 Code Puppy 自有文件:结构性谓词,不是逐文件清单(`#1085` / ADR-043)──

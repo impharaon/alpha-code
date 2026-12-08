@@ -119,6 +119,7 @@ function fakeEngine() {
     ["GET", /^\/api\/form$/, () => json({ data: state.forms })],
     ["GET", /^\/api\/mcp$/, () => json({ data: state.mcp })],
     ["GET", /^\/api\/vcs$/, () => json({ data: { branch: { current: "main", default: "main" } } })],
+    ["POST", /^\/api\/rpc\/([^/]+)\/([^/]+)$/, () => json({ output: null })],
     ["GET", /^\/api\/project$/, () => json(state.projects)],
     // 2.x fs.list:列出 `path`(相对请求的 location)的直接子项;条目 path 恒相对 location,不相对 `path`。
     ["GET", /^\/api\/fs\/list$/, (call) => {
@@ -919,6 +920,44 @@ describe("engine sync reconnect (#1918)", () => {
     expect(engine.subscriptions()).toBe(3)
     timer.waits[2]!.release()
     await waitFor(() => engine.subscriptions() === 4, "the retry after one second")
+    sync.dispose()
+  })
+})
+
+// #2000 F5 / D2:引擎关掉一个目录(空闲回收)时,只有窗口正看着的那个立刻重新引导;别的目录等再看到它才引导(重新引导 = 把它重新起起来)。
+// 看着的目录每隔一段续一次租约(打到那个目录的 RPC),引擎的空闲清理就不收走它。
+// 红在 08c18a2c30:store 认识的每个目录一被关掉就重新引导,没有租约。
+describe("#2000 F5 / D2: a folder the engine shut down", () => {
+  const OTHER = "/work/other"
+  const at = (call: Call) => call.query.get("location[directory]") ?? (call.headers.get("x-opencode-directory") ? decodeURIComponent(call.headers.get("x-opencode-directory")!) : undefined)
+  test("is booted again at once only while it is shown; another is booted when it is shown next, and the shown folder's lease is renewed", async () => {
+    ;(globalThis as { window?: unknown }).window ??= new EventTarget()
+    const engine = fakeEngine()
+    const renewals: Array<() => void> = []
+    const client = createEngineClient(SIDECAR, { fetch: engine.fetch })
+    const sync = createEngineSync({ client, every: (_ms, run) => (renewals.push(run), () => {}) })
+    await sync.directory(D).ready()
+    await sync.directory(OTHER).ready()
+    sync.start()
+    await waitFor(() => sync.global.connected, "event stream")
+    const boots = (directory: string) => engine.calls.filter((call) => call.path === "/api/vcs" && at(call) === directory).length
+    const leases = () => engine.calls.filter((call) => call.path.startsWith("/api/rpc/codepuppy.location-view/")).map(at)
+
+    sync.view(D)
+    await waitFor(() => leases().length === 1, "the shown folder's lease")
+    expect(leases()).toEqual([D])
+    const before = { shown: boots(D), other: boots(OTHER) }
+    engine.push({ type: "location.shutdown", location: { directory: OTHER }, data: {} })
+    engine.push({ type: "location.shutdown", location: { directory: D }, data: {} })
+    // The two shutdowns reduce in order, so by the time the shown folder's boot is on the wire the other one's would be too.
+    await waitFor(() => boots(D) > before.shown, "the shown folder booted again")
+    expect(boots(OTHER)).toBe(before.other)
+
+    sync.view(OTHER)
+    await waitFor(() => boots(OTHER) > before.other, "the folder booted when shown")
+    renewals.at(-1)!()
+    await waitFor(() => leases().length === 3, "the renewal")
+    expect(leases()).toEqual([D, OTHER, OTHER])
     sync.dispose()
   })
 })

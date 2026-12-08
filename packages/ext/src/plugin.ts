@@ -70,6 +70,7 @@ import { providerAllowList, providerAllowTail, refuseOutsideProviderAllowList } 
 import { inProcessEngine } from "../../ui-mac/src/main/in-process-engine"
 import { PROJECT_HIDDEN_DIR } from "../../ui-mac/src/shared/project-hidden-dir"
 import { memoryContextSegment } from "./memory-context"
+import { registerLocationView } from "./location-view"
 
 // ── `#1665` I2:进程级对象(定制中心桥 + 重载调度器)──────────────────────────────────────────────
 // OpenCode 2 给**每个 Location** 各求值一次本模块(开工实测:两个目录 ⇒ 求值 2 次、setup 2 次;重载后再各 1 次;Node 下
@@ -664,6 +665,13 @@ export const CodePuppyExt: Plugin.Plugin = {
       })().catch((cause) => {
         if (!events.signal.aborted) error(`[@codepuppy/ext] event subscription ended: ${describe(cause)}`)
       })
+
+      // #2000 D2:桌面打开着这个目录时续一份租约,引擎的空闲清理就不收走它。
+      try {
+        await registerLocationView(context)
+      } catch (cause) {
+        error(`[@codepuppy/ext] folder view lease not registered: ${describe(cause)}`)
+      }
 
       // #1761 的生产调用者(#1760):本进程一个经桥的文档宿主,本 Location 按 main 的启动文档投影登记;缺投影(没有文档资源的构建)
       // 时不登记,文档工具如实报未登记。失败只记一行,不撤掉已挂的闸。

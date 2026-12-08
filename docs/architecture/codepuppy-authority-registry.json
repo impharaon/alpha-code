@@ -3235,6 +3235,27 @@
           "name": "seen before: the next folder spawns nothing for it until a tool is called"
         }
       ]
+    },
+    {
+      "id": "location-viewed-not-idle",
+      "decision": "A folder whose view is open in the desktop is never evicted for idleness — viewing counts as activity; a folder nobody shows may still be evicted after idle and is not booted again until it is shown. Owner decision D2, 2026-12-08 (#2000), relayed in the coordinator's lane brief.",
+      "adr": [
+        "ADR-029"
+      ],
+      "lane": "#2000 D2",
+      "takeovers": [
+        "packages/core/src/location-activity.ts"
+      ],
+      "mechanism": {
+        "file": "packages/util/src/codepuppy-location-view.ts",
+        "ladder": "L3: the taken-over packages/core/src/location-activity.ts keeps a Location whose desktop view lease is live, at its codepuppy(#2000 D2) mark; the lease lives in the Code Puppy-owned util file and is renewed through ext's RPC (packages/ext/src/location-view.ts) by the renderer's sync store while the folder is shown."
+      },
+      "tests": [
+        {
+          "file": "packages/core/test/codepuppy-location-view.test.ts",
+          "name": "#2000 D2: the idle sweep keeps the folder the desktop shows and evicts it once nobody shows it"
+        }
+      ]
     }
   ]
 }

@@ -291,6 +291,10 @@ function Window(props: { route: Accessor<Route>; engine: EngineServer }) {
     })
   })
 
+  // #2000 D2 / F5:窗口正在看的目录交给同步 store —— 看着的目录不被空闲回收,被回收过的目录再看到它时才重新引导。
+  createEffect(() => sync.view(workspaceDirectory()))
+  onCleanup(() => sync.view(undefined))
+
   /** 新对话:给了目录就落一个草稿;没给就回首页(首页输入框默认落默认对话目录,ADR-025)。草稿落在用户在浏览的服务器。 */
   const newChat = (directory?: string, prompt?: string) => {
     setShellMode("chat")

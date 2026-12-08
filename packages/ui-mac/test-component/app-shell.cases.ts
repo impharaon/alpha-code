@@ -1420,7 +1420,7 @@ describe("窄栏更新状态条(REQ-147)", () => {
   }
   const pill = () => document.querySelector(".ui-updater-pill")
 
-  test("AC1:头像菜单点「检查更新」后,五个状态各有可见文案且互不相同(载荷哨兵逐字出现)", async () => {
+  test("AC1:头像菜单点「检查更新」后,五个状态各有可见文案且互不相同(版本号逐字出现,失败不露原话)", async () => {
     const shell = await mountShell()
     expect(pill(), "初始(disabled)不画更新条").toBeNull()
     const trigger = host.querySelector('.rail [aria-label="账户与偏好"]') ?? host.querySelector(".rail-btn[aria-haspopup]")
@@ -1456,7 +1456,8 @@ describe("窄栏更新状态条(REQ-147)", () => {
     expect(new Set(copies).size, copies.join(" | ")).toBe(states.length)
     expect(copies[1]).toContain(VERSION_SENTINEL)
     expect(copies[2]).toContain(VERSION_SENTINEL)
-    expect(copies[4]).toContain(MESSAGE_SENTINEL)
+    // UX-10:失败只写人话,下载器的原话不上条。
+    expect(copies[4]).not.toContain(MESSAGE_SENTINEL)
   })
 
   test("AC2:订阅回放 ready(重启恢复投影)→ 零交互即可见安装入口,点它调 install", async () => {
@@ -1503,7 +1504,27 @@ describe("窄栏更新状态条(REQ-147)", () => {
     await shell.push({ status: "checking" })
     expect(text(pill()), "安装前的重验应显示「正在检查」").toBe("正在检查更新…")
     await shell.push({ status: "error", message: "网络断开" })
-    expect(text(pill()), "重验失败应说出来").toContain("网络断开")
+    expect(text(pill()), "重验失败应说出来").toContain("更新没成功")
+  })
+
+  // UX-10:失败过去写「检查更新失败：<下载器原话>」(英文 / 网络错误码),也没有再试一次的地方。
+  test("UX-10 更新失败:一句人话 + 「重试」;点重试走同一个检查入口,这一条就地变成「正在检查」再给结果", async () => {
+    const shell = await mountShell()
+    await shell.menu("app.checkForUpdates")
+    await shell.push({ status: "checking" })
+    await shell.push({ status: "error", message: "net::ERR_INTERNET_DISCONNECTED" })
+    const failed = pill()!
+    expect(text(failed.querySelector(".ellipsis"))).toBe("更新没成功")
+    expect(text(failed)).not.toContain("ERR_INTERNET_DISCONNECTED")
+    const retry = [...failed.querySelectorAll("button")].find((button) => text(button) === "重试")
+    expect(retry, "失败的更新条上没有「重试」").toBeDefined()
+    click(retry)
+    await flush(5)
+    expect(shell.calls.check, "「重试」没有再检查一次").toBe(2)
+    await shell.push({ status: "checking" })
+    expect(text(pill()), "重试的那次检查应就地显示").toBe("正在检查更新…")
+    await shell.push({ status: "up-to-date" })
+    expect(text(pill())).toBe("已是最新版本")
   })
 
   test("UX-10 检查早已在跑时点「检查更新」:那次的结果照样显示;再往后的后台检查不显示", async () => {
@@ -1511,7 +1532,7 @@ describe("窄栏更新状态条(REQ-147)", () => {
     expect(pill()).toBeNull()
     await shell.menu("app.checkForUpdates")
     await shell.push({ status: "error", message: "网络断开" })
-    expect(text(pill())).toContain("网络断开")
+    expect(text(pill())).toContain("更新没成功")
     await shell.push({ status: "checking" })
     await shell.push({ status: "error", message: "网络断开" })
     expect(pill()).toBeNull()

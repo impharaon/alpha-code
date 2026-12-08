@@ -1,7 +1,7 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, shell } from "electron"
 import type { MenuItemConstructorOptions } from "electron"
 import { join } from "node:path"
-import { DESKTOP_NATIVE_ENGLISH, type DesktopMenuEntry, type DesktopMenuPlatform, type DesktopMenuRole } from "../shared/desktop-menu-contract"
+import { DESKTOP_NATIVE_ENGLISH, type DesktopMenuEntry, type DesktopMenuPlatform, type DesktopMenuRole, type DesktopNativeKey } from "../shared/desktop-menu-contract"
 
 import { codepuppyDesktopMenu } from "../shared/desktop-menu-policy"
 import { UPDATER_ENABLED } from "./constants"
@@ -105,12 +105,15 @@ function showAboutDialog() {
   })
 }
 
+// UX-10:「检查更新」的结果由窗口里的中文更新条就地给出,菜单项本身也写中文(main 无 i18n,同「数据」菜单)。
+const NATIVE_CHINESE: Partial<Record<DesktopNativeKey, string>> = { "desktop.menu.checkForUpdates": "检查更新…" }
+
 function nativeItem(entry: DesktopMenuEntry, deps: Deps, target: DesktopMenuPlatform): MenuItemConstructorOptions {
   if (entry.type === "separator") return { type: "separator" }
   if (entry.role) return roleItem(entry.role)
 
   const item: MenuItemConstructorOptions = {
-    label: entry.labelKey ? DESKTOP_NATIVE_ENGLISH[entry.labelKey] : undefined,
+    label: entry.labelKey ? (NATIVE_CHINESE[entry.labelKey] ?? DESKTOP_NATIVE_ENGLISH[entry.labelKey]) : undefined,
     accelerator: entry.accelerator?.[target],
     enabled: entry.enabled === "updater" ? UPDATER_ENABLED : undefined,
   }

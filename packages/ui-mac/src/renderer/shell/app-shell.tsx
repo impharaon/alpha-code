@@ -281,7 +281,7 @@ export function AppShell(props: AppShellProps) {
         }
         topbarRight={
           <>
-            <UpdaterPill api={rail()} solicited={solicited} setSolicited={setSolicited} onStatus={updaterStatus} onInstall={installUpdate} />
+            <UpdaterPill api={rail()} solicited={solicited} setSolicited={setSolicited} onStatus={updaterStatus} onInstall={installUpdate} onRetry={checkUpdates} />
             <TopbarRight chat={shellMode() === "chat"} activity={activity} sessionMenu={props.sessionMenu} />
           </>
         }

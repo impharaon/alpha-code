@@ -160,6 +160,8 @@ export function UpdaterPill(props: {
   onStatus?: (status: UpdaterState["status"]) => void
   /** 点「重启安装」:外壳把它记成用户要的那次 —— 重启恢复的更新安装前会先重验一次(检查 / 下载 / 失败都照实显示)。 */
   onInstall: () => void
+  /** 失败后点「重试」:与「检查更新」同一个入口,这一条随即就地变成「正在检查更新…」再给结果。 */
+  onRetry: () => void
 }) {
   const [state, setState] = createSignal<UpdaterState>({ status: "disabled" })
   onMount(() => {
@@ -180,6 +182,11 @@ export function UpdaterPill(props: {
       {(current) => (
         <div class="ui-updater-pill" role="status" data-status={state().status}>
           <span class="ellipsis">{t(current.textKey, current.params)}</span>
+          <Show when={current.action === "retry"}>
+            <Button size="xs" variant="secondary" onClick={() => props.onRetry()}>
+              {t("codepuppy.updater.retry")}
+            </Button>
+          </Show>
           <Show when={current.action === "install"}>
             <Button
               size="xs"

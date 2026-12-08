@@ -63,10 +63,11 @@ describe("updater-state-surface(REQ-147 AC1)", () => {
     expect(UPDATER_STATUS_SURFACE.idle).toBeNull()
   })
 
-  test("ready 带 install 动作;其余可见 status 不带", () => {
+  test("ready 带 install 动作,error 带 retry;其余可见 status 不带", () => {
     expect(UPDATER_STATUS_SURFACE.ready?.action).toBe("install")
+    expect(UPDATER_STATUS_SURFACE.error?.action).toBe("retry")
     for (const status of VISIBLE_STATUSES) {
-      if (status === "ready") continue
+      if (status === "ready" || status === "error") continue
       expect(UPDATER_STATUS_SURFACE[status]?.action).toBeUndefined()
     }
   })

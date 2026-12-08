@@ -107,7 +107,9 @@ function WorkspaceFiles(props: FilesPanelProps) {
         known = next
         return { path: sub, ok: true as const, nodes: listed }
       } catch (error) {
-        return { path: sub, ok: false as const, reason: error instanceof Error ? error.message : String(error) }
+        // 原始异常只进日志;用户看到的是一句话 + 「重试」(U10)。
+        console.warn("[files] list directory failed", sub, error)
+        return { path: sub, ok: false as const }
       }
     },
   )
@@ -135,8 +137,15 @@ function WorkspaceFiles(props: FilesPanelProps) {
         <Show
           when={nodes.latest?.ok && (nodes.latest as { ok: true; nodes: FileNode[] })}
           fallback={
-            <InlineNotice tone="error" title="列不出这个目录">
-              <span>{(nodes.latest as { reason?: string } | undefined)?.reason}</span>
+            <InlineNotice
+              tone="error"
+              actions={
+                <Button size="sm" loading={nodes.loading} onClick={() => void refetch()}>
+                  重试
+                </Button>
+              }
+            >
+              <span>没能读取这个目录。</span>
             </InlineNotice>
           }
         >

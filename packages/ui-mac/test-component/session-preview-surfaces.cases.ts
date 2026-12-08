@@ -598,6 +598,33 @@ describe("右栏唯一预览", () => {
     }
   })
 
+  // U10:过去读不出目录时把原始异常原样摆出来,也没有重试 —— 用户只能关掉右栏再开。
+  test("U10 文件页签读不出目录:一句话 + 「重试」,不露原始异常;点了重试按钮留在原地转圈,读到了就换成文件列表", async () => {
+    const store = preview.createPreviewStore()
+    let attempt = 0
+    let release: (() => void) | undefined
+    const listDir = async () => {
+      attempt += 1
+      if (attempt === 1) throw new Error("EACCES: permission denied, scandir '/p'")
+      await new Promise<void>((resolve) => (release = resolve))
+      return [{ name: "README.md", path: "README.md", absolute: "/p/README.md", type: "file" as const, ignored: false }]
+    }
+    mount(() => preview.FilesPanel({ workspace: ws, sessionID: "s1", listDir, onOpen: store.open }))
+    await flush()
+    expect(text(host)).toContain("没能读取这个目录")
+    expect(text(host)).not.toContain("EACCES")
+    const retry = () => [...host.querySelectorAll("button")].find((button) => text(button) === "重试")
+    expect(retry(), "读不出目录时要有「重试」").toBeTruthy()
+    click(retry())
+    await flush()
+    expect(attempt).toBe(2)
+    expect(retry()?.getAttribute("aria-busy")).toBe("true")
+    release!()
+    await flush(10)
+    expect(retry()).toBeUndefined()
+    expect(treeRows()).toEqual(["README.md"])
+  })
+
   test("#1938 R1 文件页签:首次列目录还没回来时来了变动,照样是骨架、不报列不出;重叠的两次刷新先回来一个也不闪骨架", async () => {
     const store = preview.createPreviewStore()
     const node = (path: string) => ({ name: path, path, absolute: `/p/${path}`, type: "file" as const, ignored: false })
@@ -618,7 +645,7 @@ describe("右栏唯一预览", () => {
     const rows = treeRows
     emit("/p/new.md")
     await flush(40)
-    expect(text(host)).not.toContain("列不出这个目录")
+    expect(text(host)).not.toContain("没能读取这个目录")
     expect(host.querySelector(".ui-skel")).not.toBeNull()
     gated = false
     gates.splice(0).forEach((release) => release())

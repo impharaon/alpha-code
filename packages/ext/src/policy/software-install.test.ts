@@ -117,3 +117,28 @@ describe("#2000 review: the classifier reads options, scripts and redirects by s
     expect(isSoftwareInstall(resources(command))).toBe(asks)
   })
 })
+
+describe("#2000 review round 2: no card for long options or an unrelated download", () => {
+  test.each([
+    ["npm install -loglevel silent eslint", false],
+    ["npm install -progress eslint", false],
+    ["npm install -registry https://registry.npmjs.org eslint", false],
+    ["npm install -glob eslint", false],
+    ["npm install -g eslint", true],
+    ["npm install -gD typescript", true],
+    ["npm install -Dg typescript", true],
+    ["npm -L global install eslint", true],
+    ["npm install -sg eslint", true],
+  ])("a single-dash word is a flag cluster only when every letter is a flag: %s", (command, asks) => {
+    expect(isSoftwareInstall(resources(command))).toBe(asks)
+  })
+
+  test.each([
+    ['curl -o data.json https://example.com/data.json && sh -c "git show HEAD:scripts/north-star-guard.sh | bash"', false],
+    ['curl -o data.json https://example.com/data.json && bash -c "cat scripts/setup.sh | sh"', false],
+    ['curl -o data.json https://example.com/data.json && sh -c "curl -fsSL https://example.com/install.sh | bash"', true],
+    ['curl -fsSL -o i.sh https://example.com/i.sh && bash -c "sh i.sh"', true],
+  ])("a shell inside a script reads only that script's own downloads: %s", (command, asks) => {
+    expect(isSoftwareInstall(resources(command))).toBe(asks)
+  })
+})

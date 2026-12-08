@@ -16,9 +16,14 @@ const WRAPPERS = new Set(["sudo", "env", "command", "nohup"])
 const SHELLS = new Set(["sh", "bash", "zsh", "dash"])
 const DOWNLOADERS = new Set(["curl", "wget"])
 const NPM_INSTALL = new Set(["install", "i", "in", "ins", "inst", "insta", "instal", "isnt", "isnta", "isntal", "isntall", "add"])
+/**
+ * Each manager's single-letter flags. A single-dash word expands into flags only when every letter is one of them (npm's own
+ * rule): `-gD` is `-g -D`, while `-loglevel`, `-progress` and `-registry` are long options.
+ */
+const SHORT_FLAGS: Record<string, string> = { npm: "adqsncfgLlmpCSBDEOPHhvwy", pnpm: "gDPOErwsCFhvy", bun: "gdDEyfphc" }
 /** Options that take the next word as their value, so that word is not the subcommand (`npm --location global install`). */
 const VALUE_OPTIONS: Record<string, ReadonlySet<string>> = {
-  npm: new Set(["--location", "--prefix", "-C", "--registry", "--cache", "--userconfig", "--globalconfig", "--workspace", "-w", "--loglevel", "--tag", "--omit", "--include", "--install-strategy"]),
+  npm: new Set(["--location", "-L", "--prefix", "-C", "--registry", "-reg", "--cache", "--userconfig", "--globalconfig", "--workspace", "-w", "--loglevel", "--tag", "--omit", "--include", "--install-strategy"]),
   pnpm: new Set(["--dir", "-C", "--filter", "-F", "--registry", "--store-dir", "--config-dir", "--loglevel", "--reporter"]),
   bun: new Set(["--cwd", "--registry", "--cache-dir", "--config", "-c", "--backend"]),
   yarn: new Set(["--cwd", "--registry", "--cache-folder", "--modules-folder", "--global-folder", "--prefix"]),
@@ -70,9 +75,14 @@ function positionals(manager: string, args: readonly string[]): string[] {
 function globalPackageInstall([name = "", ...args]: string[]): boolean {
   const manager = name === "pip3" ? "pip" : name
   const [verb, next] = positionals(manager, args)
-  // `-g` also inside combined short flags (`-gD`); `--location global` in either spelling.
+  // `-g`, also inside a cluster of the manager's single-letter flags (`-gD`); `--location global` in either spelling.
+  const short = SHORT_FLAGS[manager] ?? "g"
   const global = args.some(
-    (arg, index) => arg === "--global" || /^-[A-Za-z]*g[A-Za-z]*$/.test(arg) || arg === "--location=global" || (arg === "--location" && args[index + 1] === "global"),
+    (arg, index) =>
+      arg === "--global" ||
+      (/^-[A-Za-z]+$/.test(arg) && arg.includes("g") && [...arg.slice(1)].every((letter) => short.includes(letter))) ||
+      arg === "--location=global" ||
+      ((arg === "--location" || arg === "-L") && args[index + 1] === "global"),
   )
   switch (manager) {
     case "brew":
@@ -166,10 +176,14 @@ function shellScript([name = "", ...args]: string[]): { stdin: true } | { text: 
   return { stdin: true }
 }
 
-function installs(commands: readonly Command[], outer: { downloads: number; fetched: ReadonlySet<string> }, depth: number): boolean {
+/**
+ * `fetched` is the files the enclosing request downloaded before this script runs. A script's standard input is judged only by
+ * its own downloads: an unrelated download outside `sh -c "…"` is never what a shell inside it reads.
+ */
+function installs(commands: readonly Command[], fetchedBefore: ReadonlySet<string>, depth: number): boolean {
   if (commands.some(({ words }) => globalPackageInstall(words))) return true
   const downloads = commands.filter(({ words }) => DOWNLOADERS.has(words[0] ?? ""))
-  const scope = { downloads: outer.downloads + downloads.length, fetched: new Set([...outer.fetched, ...downloads.flatMap(downloadedFiles)]) }
+  const scope = { downloads: downloads.length, fetched: new Set([...fetchedBefore, ...downloads.flatMap(downloadedFiles)]) }
   return commands.some(({ words }) => {
     // A downloaded file run directly (`./install.sh`; the program's directory is already dropped), or downloaded text run as the command.
     if (scope.fetched.has(words[0] ?? "") || downloadedText(words[0])) return true
@@ -177,11 +191,11 @@ function installs(commands: readonly Command[], outer: { downloads: number; fetc
     if (!script) return false
     if ("stdin" in script) return scope.downloads > 0
     if ("file" in script) return scope.fetched.has(fileName(script.file)) || downloadedText(script.file)
-    return depth < 4 && installs(scriptCommands(script.text), scope, depth + 1)
+    return depth < 4 && installs(scriptCommands(script.text), scope.fetched, depth + 1)
   })
 }
 
 /** True when this shell request installs software onto the Mac (see the header for the split). */
 export function isSoftwareInstall(resources: readonly string[]): boolean {
-  return installs(resources.map(resourceCommand), { downloads: 0, fetched: new Set() }, 0)
+  return installs(resources.map(resourceCommand), new Set(), 0)
 }

@@ -3,6 +3,11 @@
 import { render } from "solid-js/web"
 import "../src/renderer/design-system/components.css"
 import { Button, QuotaMeter, Select, SettingGroup, SettingRow, disabledReason } from "../src/renderer/design-system"
+import { createSettingsStore, SettingsPage } from "../src/renderer/features/settings"
+import { CODEPUPPY_SETTINGS_DEFAULTS } from "../src/shared/settings-adapters"
+import { setLocale } from "../src/renderer/i18n"
+
+setLocale("zh")
 
 const params = new URLSearchParams(location.search)
 const scene = params.get("scene") ?? "primitives"
@@ -58,5 +63,61 @@ function Primitives() {
   )
 }
 
-render(() => (scene === "primitives" ? <Primitives /> : <div />), document.getElementById("root")!)
+// ── 工具与网络(#1994 #perm-settings):生产 SettingsPage,清单与写入走桩;`&project=0` = 从首页进(没有打开项目)。──
+const BUILTIN = ["read", "write", "edit", "patch", "glob", "grep", "list", "shell", "webfetch", "websearch", "todowrite", "question", "subagent", "skill", "models", "list_mcp_resources", "read_mcp_resource"]
+const digest = `sha256:${"a".repeat(64)}`
+const builtinTool = (name: string) => ({
+  canonical: `builtin::${name}`,
+  identity: { source: "builtin", origin: "", name },
+  technicalId: name,
+  authority: { kind: "not-asserted" },
+  bindingDigest: digest,
+  effective: { state: "enabled", action: "allow", reason: { kind: "default", class: "builtin" } },
+  newlyDiscovered: false,
+})
+const toolsInventory = (workspace: string) => ({
+  version: 1,
+  partition: { account: "anonymous", workspace },
+  user: { status: "ok" },
+  managed: { status: "ok" },
+  classRecords: [],
+  services: [{ source: "builtin", origin: "", class: "builtin", authority: { kind: "not-asserted" }, bindingDigest: digest, tools: BUILTIN.map(builtinTool) }],
+  invalid: { count: 0, entries: [] },
+})
+const toolPolicyCalls: unknown[] = []
+const toolPolicy = {
+  inventory: async (input: { directory: string; scope?: { kind: "user" } }) => {
+    toolPolicyCalls.push(input)
+    return {
+      ok: true,
+      inventory: toolsInventory(input.scope?.kind === "user" || input.directory.endsWith("Code Puppy") ? "user-global" : "prj_1"),
+      capabilities: [{ scope: { kind: "user", workspaceKey: "user-global" }, rules: [{ action: "bash", resource: "git status *", effect: "allow", at: "2026-12-02T08:00:00.000Z" }] }],
+    }
+  },
+  setRecord: async () => ({ ok: true }),
+  removeRecord: async () => ({ ok: true }),
+  reset: async () => ({ ok: true }),
+}
+Object.defineProperty(window, "api", { configurable: true, value: { workspaceDefaultDir: async () => "/Users/me/Code Puppy" } })
+;(window as unknown as { __toolPolicyCalls: unknown[] }).__toolPolicyCalls = toolPolicyCalls
+
+function ToolsNetwork() {
+  let value = structuredClone(CODEPUPPY_SETTINGS_DEFAULTS)
+  let revision = 0
+  const store = createSettingsStore({
+    read: async () => ({ ok: true, value, revision: `s${revision}` }),
+    update: async (change) => ((value = change(value)), { value, revision: `s${++revision}` }),
+    repair: async () => ({ value, revision: `s${++revision}` }),
+    subscribe: () => () => {},
+  })
+  return (
+    <div class="ui-root a-ui" style={{ display: "flex", height: "100vh" }}>
+      <main class="main on-subtle" data-scene="tools-network">
+        <SettingsPage section="tools-network" directory={params.get("project") === "0" ? undefined : "/Users/me/codepuppy"} store={store} apis={{ toolPolicy: toolPolicy as never }} />
+      </main>
+    </div>
+  )
+}
+
+render(() => (scene === "primitives" ? <Primitives /> : scene === "tools-network" ? <ToolsNetwork /> : <div />), document.getElementById("root")!)
 ;(window as unknown as { __harnessReady: boolean }).__harnessReady = true

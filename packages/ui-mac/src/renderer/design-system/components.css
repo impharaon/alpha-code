@@ -350,6 +350,9 @@
 .ui-root .page-h { display: flex; align-items: center; gap: 12px; margin-bottom: 24px; min-height: 36px; }
 .ui-root .page-h h1 { margin: 0; font-size: var(--a-text-2xl); font-weight: var(--a-weight-semibold); letter-spacing: -0.015em; line-height: var(--a-leading-tight); }
 .ui-root .page-h .acts { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+/* 长列表页:页头吸顶(设置画布同色,滚过的内容从它下面经过)。 */
+.ui-root .page-in.sticky-top { padding-top: 0; }
+.ui-root .page-h.sticky { position: sticky; top: 0; z-index: 2; margin: 0 0 8px; padding: 24px 0 12px; background: var(--a-bg-subtle); }
 .ui-root .sec-h { display: flex; align-items: center; gap: 8px; margin: 24px 0 8px; font-size: var(--a-text-base); font-weight: var(--a-weight-semibold); }
 .ui-root .sec-h .acts { margin-left: auto; display: flex; align-items: center; gap: 8px; font-weight: var(--a-weight-normal); }
 .ui-root .sec-h .ic.chev { color: var(--a-text-tertiary); }
@@ -427,6 +430,8 @@
 .ui-root .sr-row .save.err { color: var(--a-error-on-subtle); }
 .ui-root .sr-row.nested { padding-left: 40px; }
 .ui-root .sr-row .lead { width: 32px; height: 32px; }
+.ui-root .sr-row.compact { min-height: 40px; padding: 6px 12px 6px 16px; }
+.ui-root .sr-row > .ic { flex: none; margin-right: -6px; color: var(--a-text-tertiary); }
 
 /* FormField / Fieldset / SchemaForm */
 .ui-form { display: grid; gap: 16px; }

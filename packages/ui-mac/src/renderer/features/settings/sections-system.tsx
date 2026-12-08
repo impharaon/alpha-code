@@ -5,7 +5,7 @@ import { createSignal, For, onCleanup, onMount, Show, type JSX } from "solid-js"
 import type { ExtensionStorageResult, ExtensionStorageSnapshot } from "../../../shared/settings-adapters"
 import type { NetworkEgressApi } from "../../../shared/network-egress-wire"
 import type { ToolPolicyApi } from "../../../shared/tool-policy-wire"
-import { CodePuppySettingsTools } from "../../codepuppy-ui/settings-tools"
+import { CodePuppySettingsTools, createToolsView, ToolsHeader, type ToolsView } from "../../codepuppy-ui/settings-tools"
 import { SettingsNetworkEgress } from "../../codepuppy-ui/settings-network-egress"
 import { takeProblemAction, unresolvedProblems } from "../../codepuppy-ui/problems"
 import { Button, EmptyState, InlineNotice, SettingGroup, SettingRow, StatusIndicator } from "../../design-system"
@@ -35,15 +35,18 @@ export function windowSystemApis(): SystemApis {
   }
 }
 
+/** 工具与网络的吸顶页头操作:范围(全局 | 项目,只在项目里出现)与搜索。 */
+export { createToolsView, ToolsHeader }
+
 /**
  * 工具与网络(#1994,样张 #perm-settings):一页看全 —— 工具启用与询问(全局 / 当前项目)、已允许的文件夹与命令、
  * 联网站点(用户全局)与本次运行的放行,都在这里移除。
  */
-export function ToolsNetworkSection(props: { apis: SystemApis; directory: string | undefined }) {
+export function ToolsNetworkSection(props: { apis: SystemApis; directory: string | undefined; view: ToolsView }) {
   return (
     <>
       <Show when={props.apis.toolPolicy} fallback={<EmptyState icon="wrench" title="工具权限暂不可用" />}>
-        {(api) => <CodePuppySettingsTools open active scoped directory={props.directory} api={api()} />}
+        {(api) => <CodePuppySettingsTools open active scoped directory={props.directory} api={api()} view={props.view} />}
       </Show>
       <SettingsNetworkEgress api={props.apis.networkEgress} />
     </>

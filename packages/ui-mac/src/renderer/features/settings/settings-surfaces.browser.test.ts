@@ -119,3 +119,45 @@ test("只画进度条的额度表没有标题行;禁用原因的锁在控件前�
     await page.close()
   }
 })
+
+// #1994 冻结稿 #perm-settings:「一页看全,滚到底能操作最后一项」。页头吸顶(范围与搜索在上面),每个工具一行 40px、
+// 只有一个选择框;没有 ↺、没有状态点。UX-04:从首页进(没有打开项目)照样列出工具,读写全局。
+test("工具与网络:页头吸顶,滚到底仍在顶上;紧凑行一行一个选择框;没有项目也能管全局", async () => {
+  for (const project of ["1", "0"]) {
+    const page = await openScene(`tools-network&project=${project}`, { width: 1000, height: 640 })
+    try {
+      await page.waitForSelector("[data-tools-row='builtin::read_mcp_resource']")
+      const box = await page.evaluate(() => {
+        const rows = [...document.querySelectorAll<HTMLElement>("[data-tools-row]")]
+        const scroller = document.querySelector<HTMLElement>(".page")!
+        scroller.scrollTop = scroller.scrollHeight
+        const header = document.querySelector<HTMLElement>(".page-h")!.getBoundingClientRect()
+        const last = rows.at(-1)!.getBoundingClientRect()
+        return {
+          rows: rows.length,
+          selects: rows.every((row) => row.querySelectorAll(".ui-select").length === 1),
+          heights: [...new Set(rows.map((row) => Math.round(row.querySelector<HTMLElement>(".sr-row")!.getBoundingClientRect().height)))],
+          undo: document.body.textContent!.includes("↺"),
+          headerAtTop: Math.round(header.top - scroller.getBoundingClientRect().top),
+          search: document.querySelector(".page-h input[type='search']") !== null,
+          lastBelowHeader: last.top >= header.bottom - 1,
+          names: rows.slice(0, 3).map((row) => row.querySelector(".t")!.textContent),
+          calls: (window as unknown as { __toolPolicyCalls: Array<{ directory: string; scope?: unknown }> }).__toolPolicyCalls[0],
+        }
+      })
+      expect(box).toEqual({
+        rows: 17,
+        selects: true,
+        heights: [40],
+        undo: false,
+        headerAtTop: 0,
+        search: true,
+        lastBelowHeader: true,
+        names: ["读取文件", "写入文件", "编辑文件"],
+        calls: project === "1" ? { directory: "/Users/me/codepuppy" } : { directory: "/Users/me/Code Puppy", scope: { kind: "user" } },
+      })
+    } finally {
+      await page.close()
+    }
+  }
+})

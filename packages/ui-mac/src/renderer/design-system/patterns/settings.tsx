@@ -1,7 +1,7 @@
 // SettingGroup / SettingRow:设置页的分组卡与行。没有「保存」按钮 —— 改动由设置 store 串行提交,
 // 行尾只显示这一行自己的保存状态;失败只标红这一行并给重试,其他行照常可改。
 import { children, createUniqueId, Match, Show, Switch, type JSX } from "solid-js"
-import { Icon } from "../icons"
+import { Icon, type IconName } from "../icons"
 import { Button } from "../primitives/button"
 import { SettingRowLabelContext, type SettingRowLabel } from "../primitives/toggles"
 
@@ -40,6 +40,10 @@ export function SettingRow(props: {
   description?: JSX.Element
   /** 行首图标或品牌标(32px)。 */
   lead?: JSX.Element
+  /** 行首小图标(14px,弱色);长列表的紧凑行用它,不用 32px 的 lead。 */
+  icon?: IconName
+  /** 紧凑行(40px 高):长列表(例如工具清单)一屏多放几行。 */
+  compact?: boolean
   /** 标题后的标记(例如「按次计费」)。 */
   badge?: JSX.Element
   /** 只读值(右侧灰字)。 */
@@ -64,7 +68,7 @@ export function SettingRow(props: {
   }
   return (
     <div
-      class={["sr-row", props.nested ? "nested" : "", props.status === "error" ? "is-error" : ""].filter(Boolean).join(" ")}
+      class={["sr-row", props.compact ? "compact" : "", props.nested ? "nested" : "", props.status === "error" ? "is-error" : ""].filter(Boolean).join(" ")}
       role="group"
       aria-labelledby={`sr-${id}`}
       data-save={props.status ?? "idle"}
@@ -72,6 +76,7 @@ export function SettingRow(props: {
       <Show when={props.lead}>
         <span class="lead">{props.lead}</span>
       </Show>
+      <Show when={props.icon}>{(icon) => <Icon name={icon()} size={14} class="ic" />}</Show>
       <div class="l">
         <div class="t" id={`sr-${id}`}>
           {props.title}

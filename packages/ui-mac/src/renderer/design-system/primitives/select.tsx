@@ -28,6 +28,8 @@ export function Select<V extends string>(props: {
   placeholder?: string
   size?: "sm" | "md"
   disabled?: boolean
+  /** 触发器上显示的文字(缺省 = 选中项的标签),例如选中「跟随整类」时触发器只写生效值。 */
+  display?: string
 }) {
   const selected = () => props.options.find((option) => option.value === props.value) ?? null
   return (
@@ -53,7 +55,7 @@ export function Select<V extends string>(props: {
     >
       <KSelect.Label class={props.hideLabel ? "ui-sr" : "ui-label"}>{props.label}</KSelect.Label>
       <KSelect.Trigger class={["ui-select", props.size === "sm" ? "sm" : ""].filter(Boolean).join(" ")}>
-        <KSelect.Value<SelectOption<V>> class="grow ellipsis">{(state) => state.selectedOption().label}</KSelect.Value>
+        <KSelect.Value<SelectOption<V>> class="grow ellipsis">{(state) => props.display ?? state.selectedOption().label}</KSelect.Value>
         <KSelect.Icon class="chev">
           <Icon name="chevrons-up-down" size={14} />
         </KSelect.Icon>

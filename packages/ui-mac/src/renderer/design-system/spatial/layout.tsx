@@ -2,13 +2,16 @@
 import { createSignal, For, Show, type JSX } from "solid-js"
 import { Icon } from "../icons"
 
-/** 页面版心:fluid = 工作台(1040),centered = 设置等阅读型页面(720 居中)。 */
-export function PageScaffold(props: { title: string; variant?: "fluid" | "centered"; actions?: JSX.Element; breadcrumb?: JSX.Element; children: JSX.Element }) {
+/**
+ * 页面版心:fluid = 工作台(1040),centered = 设置等阅读型页面(720 居中)。
+ * sticky = 长列表页:页头(标题 + 操作)吸在顶部,滚到底时范围切换与搜索仍在手边。
+ */
+export function PageScaffold(props: { title: string; variant?: "fluid" | "centered"; sticky?: boolean; actions?: JSX.Element; breadcrumb?: JSX.Element; children: JSX.Element }) {
   return (
     <div class="page ui-scroll-y">
-      <div class={["page-in", props.variant ?? "fluid"].join(" ")}>
+      <div class={["page-in", props.variant ?? "fluid", props.sticky ? "sticky-top" : ""].filter(Boolean).join(" ")}>
         {props.breadcrumb}
-        <div class="page-h">
+        <div class={props.sticky ? "page-h sticky" : "page-h"}>
           <h1>{props.title}</h1>
           <Show when={props.actions}>
             <div class="acts">{props.actions}</div>

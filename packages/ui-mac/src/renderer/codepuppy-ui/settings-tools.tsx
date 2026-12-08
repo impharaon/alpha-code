@@ -1,18 +1,20 @@
-// REQ-131 / #1130 —— Settings「工具」节:按来源分组的工具三态策略面。
-// 视觉与交互基线:docs/design/2026-08-25-req131-settings-tool-policy(approved,§3 数据映射 / §4 交互规范);
-// 活稿锚 docs/design/current/settings/design.html#set-tools。
+// REQ-131 / #1130 —— Settings「工具与网络」的工具清单:按来源分组,每个工具一行、一个选择框。
+// 视觉基线:#1994 冻结稿 docs/design/2026-12-07-1994-ux-convergence/frames.html#perm-settings(紧凑行 = 图标 + 工具名 + 一个选择框;
+// 吸顶页头放范围切换与搜索,由设置页画,状态在 ToolsView 里)。
 //
 // 这一面只消费引擎的 live inventory(#1129 `CodePuppyToolInventory.list()` 经 #1130 的 HTTP 出口 → main → IPC),
 // 不建第二份工具名单、不做任何授权判决:
-//   · 三态 radiogroup 显示的是**用户 override**(无记录 = 无选中);
-//   · 「生效」徽标是 resolver 终值,「生效:…」小字是原因(9 型 reason 逐型文案,一型不落);
-//   · 三者可以不一致(record=enabled 而 binding 变了 ⇒ 徽标是每次询问),这正是要让用户看见的。
+//   · 选择框的触发器写**生效值**(resolver 终值);展开后勾选的是**用户 override**,没有 override 时勾在「跟随整类(当前:X)」;
+//   · 选「跟随整类」= 删掉这一层的 override(以前的 ↺ 按钮);
+//   · 只有被锁住(设备管理 / 套餐 / 安全开关 / 来源无法确认)或服务变更后需要重新启用的行,才多一行小字说明原因。
 // 逐条即写、无草稿、无整页保存键:每次写完重读 inventory,控件永远显示权威值;写失败不做乐观更新,
-// 只给 role=alert + 重试(§4「写失败 ⇒ 回退到权威值」的实现就是「从不离开权威值」)。
-// 收紧畅通,放宽有闸:询问 / 停用一点即存;class / service 层「启用」先弹行内确认(broad intent 明示
+// 行上标红并给重试(「写失败 ⇒ 回退到权威值」的实现就是「从不离开权威值」)。
+// 收紧畅通,放宽有闸:询问 / 停用一选即存;class / service 层「启用」先弹行内确认(broad intent 明示
 // 未来成员),service / tool 层的启用写入携带 inventory 给出的**当前** bindingDigest,class 层不带 ——
 // 这条由 wire schema 在引擎侧再执行一次(400),本文件不是最后一道。
-import { createEffect, createMemo, createSignal, createUniqueId, For, on, onCleanup, Show } from "solid-js"
+// 横幅、确认条与开发者详情的样式随本组件导入(以前只由扩展详情导入,设置页靠它碰巧被打包)。
+import "./settings.css"
+import { createEffect, createMemo, createResource, createSignal, createUniqueId, For, on, onCleanup, Show } from "solid-js"
 import {
   TOOL_POLICY_CHANGED_EVENT,
   USER_GLOBAL_WORKSPACE,
@@ -36,14 +38,29 @@ import type {
   ToolPolicyWriteResult,
 } from "../../shared/tool-policy-wire"
 import { Button } from "./Button"
-import { Button as DSButton, DataTable, SegmentedControl } from "../design-system"
+import {
+  Badge,
+  Button as DSButton,
+  DataTable,
+  Icon,
+  IconButton,
+  SearchInput,
+  SegmentedControl,
+  Select,
+  SettingGroup,
+  SettingRow,
+  Skeleton,
+  type IconName,
+  type SelectOption,
+} from "../design-system"
 import { actionVerbKey } from "./PermissionDialog"
-import { rovingKey, rovingTabIndex } from "./roving-focus"
+import { loadDefaultWorkspaceDir } from "./default-workspace"
 import { t } from "../i18n"
+
+type I18nKey = Parameters<typeof t>[0]
 
 // #1578 AC3:`codepuppy-bundled` = 经随包清单核验成立的文档工具(「Code Puppy 文档工具」组)。
 const CLASS_ORDER: readonly ToolClass[] = ["builtin", "codepuppy-bundled", "codepuppy-cloud", "third-party-mcp", "plugin"]
-const STATES: readonly ToolPolicyState[] = ["enabled", "ask", "disabled"]
 
 const classLabel = (cls: ToolClass) => {
   if (cls === "builtin") return t("codepuppy.settings.toolsClassBuiltin")
@@ -51,13 +68,6 @@ const classLabel = (cls: ToolClass) => {
   if (cls === "codepuppy-cloud") return t("codepuppy.settings.toolsClassCloud")
   if (cls === "third-party-mcp") return t("codepuppy.settings.toolsClassMcp")
   return t("codepuppy.settings.toolsClassPlugin")
-}
-const classCaption = (cls: ToolClass) => {
-  if (cls === "builtin") return t("codepuppy.settings.toolsCapBuiltin")
-  if (cls === "codepuppy-bundled") return t("codepuppy.settings.toolsCapBundled")
-  if (cls === "codepuppy-cloud") return t("codepuppy.settings.toolsCapCloud")
-  if (cls === "third-party-mcp") return t("codepuppy.settings.toolsCapMcp")
-  return t("codepuppy.settings.toolsCapPlugin")
 }
 const stateLabel = (state: ToolPolicyState) => {
   if (state === "enabled") return t("codepuppy.settings.toolsStateEnabled")
@@ -68,6 +78,38 @@ const effectiveLabel = (state: ToolPolicyState) => {
   if (state === "enabled") return t("codepuppy.settings.toolsEffectiveEnabled")
   if (state === "ask") return t("codepuppy.settings.toolsEffectiveAsk")
   return t("codepuppy.settings.toolsEffectiveDisabled")
+}
+/** 没有任何用户设置时整类的默认值:本地工具启用,其余询问(与引擎 resolver 的 default 一致)。 */
+const classDefault = (cls: ToolClass): ToolPolicyState => (cls === "builtin" ? "enabled" : "ask")
+
+/** 本地工具的可读名与图标(引擎内建工具的 identity.name;新旧名同一行)。未登记的工具照原名显示。 */
+const BUILTIN_TOOLS: Readonly<Record<string, { key: I18nKey; icon: IconName }>> = {
+  read: { key: "codepuppy.settings.toolName.read", icon: "file-text" },
+  write: { key: "codepuppy.settings.toolName.write", icon: "pencil" },
+  edit: { key: "codepuppy.settings.toolName.edit", icon: "file-code" },
+  patch: { key: "codepuppy.settings.toolName.patch", icon: "git-compare" },
+  apply_patch: { key: "codepuppy.settings.toolName.patch", icon: "git-compare" },
+  glob: { key: "codepuppy.settings.toolName.glob", icon: "search" },
+  grep: { key: "codepuppy.settings.toolName.grep", icon: "search" },
+  list: { key: "codepuppy.settings.toolName.list", icon: "folder" },
+  shell: { key: "codepuppy.settings.toolName.shell", icon: "terminal" },
+  bash: { key: "codepuppy.settings.toolName.shell", icon: "terminal" },
+  webfetch: { key: "codepuppy.settings.toolName.webfetch", icon: "globe" },
+  websearch: { key: "codepuppy.settings.toolName.websearch", icon: "compass" },
+  todowrite: { key: "codepuppy.settings.toolName.todo", icon: "list-tree" },
+  question: { key: "codepuppy.settings.toolName.question", icon: "circle-help" },
+  subagent: { key: "codepuppy.settings.toolName.subagent", icon: "bot" },
+  task: { key: "codepuppy.settings.toolName.subagent", icon: "bot" },
+  skill: { key: "codepuppy.settings.toolName.skill", icon: "wrench" },
+  models: { key: "codepuppy.settings.toolName.models", icon: "cpu" },
+  list_mcp_resources: { key: "codepuppy.settings.toolName.mcpResources", icon: "layers" },
+  read_mcp_resource: { key: "codepuppy.settings.toolName.mcpResource", icon: "layers" },
+}
+const builtinTool = (tool: ToolPolicyInventoryToolV1) =>
+  tool.identity.source === "builtin" && Object.hasOwn(BUILTIN_TOOLS, tool.identity.name) ? BUILTIN_TOOLS[tool.identity.name] : undefined
+const toolTitle = (tool: ToolPolicyInventoryToolV1) => {
+  const known = builtinTool(tool)
+  return known ? t(known.key) : tool.identity.name
 }
 
 /** 9 型 reason 逐型文案(exhaustive switch:resolver 加第 10 型,这里当场红)。 */
@@ -139,6 +181,61 @@ type Group = {
   toolCount: number
   verified: boolean
 }
+/** 选择框的一项:三态之一,或「跟随上级」(= 删掉这一层的 override)。 */
+type Choice = ToolPolicyState | "inherit"
+
+/**
+ * 设置页吸顶页头上的范围切换与搜索(#1994 #perm-settings)。页头由设置页画,清单由本节画,两边读写同一份状态。
+ * `locationWorkspace` 是当前位置自己的分区,清单按位置读回后由本节写入;是项目分区时页头才给「全局 | 项目」切换。
+ */
+export type ToolsView = {
+  scope: () => "location" | "user"
+  setScope: (scope: "location" | "user") => void
+  query: () => string
+  setQuery: (query: string) => void
+  locationWorkspace: () => string | undefined
+  setLocationWorkspace: (workspace: string | undefined) => void
+}
+
+export function createToolsView(): ToolsView {
+  const [scope, setScope] = createSignal<"location" | "user">("location")
+  const [query, setQuery] = createSignal("")
+  const [locationWorkspace, setLocationWorkspace] = createSignal<string>()
+  return { scope, setScope, query, setQuery, locationWorkspace, setLocationWorkspace }
+}
+
+const projectNameOf = (directory: string | undefined) => (directory ?? "").split(/[\\/]/).filter(Boolean).pop() ?? ""
+
+/** 页头操作:「全局 | 项目」(只在项目里出现)+ 搜索工具。 */
+export function ToolsHeader(props: { view: ToolsView; directory: string | undefined }) {
+  const projectScoped = () => {
+    const workspace = props.view.locationWorkspace()
+    return Boolean(props.directory) && workspace !== undefined && workspace !== USER_GLOBAL_WORKSPACE
+  }
+  return (
+    <>
+      <Show when={projectScoped()}>
+        <SegmentedControl
+          label={t("codepuppy.settings.scopeLabel")}
+          size="sm"
+          value={props.view.scope()}
+          onChange={(value) => props.view.setScope(value)}
+          items={[
+            { value: "user", label: t("codepuppy.settings.scopeGlobal") },
+            { value: "location", label: projectNameOf(props.directory) },
+          ]}
+        />
+      </Show>
+      <SearchInput
+        class="codepuppy-tools-search"
+        label={t("codepuppy.settings.toolsSearch")}
+        placeholder={t("codepuppy.settings.toolsSearchPlaceholder")}
+        value={props.view.query()}
+        onChange={props.view.setQuery}
+      />
+    </>
+  )
+}
 
 export function CodePuppySettingsTools(props: {
   open: boolean
@@ -150,7 +247,10 @@ export function CodePuppySettingsTools(props: {
    * 扩展详情里的嵌入不带它(只看那一个扩展的工具)。
    */
   scoped?: boolean
+  /** 设置页页头上的范围与搜索;不给(扩展详情里的嵌入)= 按位置读、不筛选。 */
+  view?: ToolsView
 }) {
+  const view = props.view ?? createToolsView()
   const [load, setLoad] = createSignal<LoadState>({ state: "idle" })
   const [inventory, setInventory] = createSignal<ToolPolicyInventoryV1 | null>(null)
   const [pending, setPending] = createSignal<ReadonlySet<string>>(new Set())
@@ -159,11 +259,12 @@ export function CodePuppySettingsTools(props: {
   const [collapsed, setCollapsed] = createSignal<ReadonlySet<string>>(new Set())
   const [live, setLive] = createSignal("")
   const [resetting, setResetting] = createSignal(false)
-  /** 「全局」= 用户全局分区;「当前项目」= 这个目录所在的分区(git 项目按项目,其余就是全局)。 */
-  const [scopeKind, setScopeKind] = createSignal<"location" | "user">("location")
-  /** 当前位置自己的分区键;是 user-global 时只有「全局」一档,不画切换。 */
-  const [locationWorkspace, setLocationWorkspace] = createSignal<string>()
   const [capabilities, setCapabilities] = createSignal<readonly CapabilityScopeRules[]>([])
+  // 首页(没有打开项目)也能管全局:请求经默认对话目录路由到引擎,读写用户全局分区。
+  const [defaultDirectory, { refetch: refetchDefaultDirectory }] = createResource(() => (props.directory ? false : true), () => loadDefaultWorkspaceDir())
+  const routeDirectory = () => props.directory ?? (defaultDirectory.loading ? undefined : defaultDirectory())
+  /** 「全局」= 用户全局分区;「当前项目」= 这个目录所在的分区(git 项目按项目,其余就是全局)。没有项目 ⇒ 只有全局。 */
+  const scopeKind = (): "location" | "user" => (props.directory ? view.scope() : "user")
   const scope = (): ToolPolicyScope | undefined => (scopeKind() === "user" ? { kind: "user" } : undefined)
   let run = 0
   let loadedFor: string | undefined
@@ -172,18 +273,18 @@ export function CodePuppySettingsTools(props: {
   let bannerFocused = false
 
   const reload = (silent: boolean) => {
-    const directory = props.directory
+    const directory = routeDirectory()
     if (!directory) return
     const current = ++run
     if (!silent) setLoad({ state: "loading" })
     const kind = scopeKind()
-    void props.api.inventory({ directory, scope: scope() }).then(
+    void props.api.inventory(scope() ? { directory, scope: scope() } : { directory }).then(
       (result) => {
         if (current !== run || !props.open) return
         if (result.ok) {
           setInventory(result.inventory)
           setCapabilities(result.capabilities ?? [])
-          if (kind === "location") setLocationWorkspace(result.inventory.partition.workspace)
+          if (kind === "location") view.setLocationWorkspace(result.inventory.partition.workspace)
           setLoad({ state: "ready" })
           return
         }
@@ -198,11 +299,11 @@ export function CodePuppySettingsTools(props: {
     )
   }
 
-  // 首次进入本节(或项目目录变了)才读;关闭整页时作废在途读取,下次打开重读。
+  // 首次进入本节(或项目目录、范围变了)才读;关闭整页时作废在途读取,下次打开重读。
   createEffect(
     on(
-      () => [props.open, props.active, props.directory, scopeKind()] as const,
-      ([open, active, directory, kind]) => {
+      () => [props.open, props.active, routeDirectory(), scopeKind(), !props.directory && defaultDirectory.loading] as const,
+      ([open, active, directory, kind, resolving]) => {
         if (!open) {
           run += 1
           loadedFor = undefined
@@ -218,7 +319,8 @@ export function CodePuppySettingsTools(props: {
         if (!directory) {
           loadedFor = undefined
           setInventory(null)
-          setLoad({ state: "idle" })
+          // 默认对话目录还在解析 ⇒ 读取中;解析不出来 ⇒ 与读取失败同一张卡(带重试)。
+          setLoad(resolving ? { state: "loading" } : { state: "failed", code: "request-failed" })
           return
         }
         if (loadedFor === `${kind}\u0000${directory}`) return
@@ -240,7 +342,7 @@ export function CodePuppySettingsTools(props: {
     if (!props.open) return
     const changed = (event: Event) => {
       if ((event as CustomEvent<ToolPolicyChangedDetail>).detail?.origin === origin) return
-      if (props.active && props.directory && loadedFor !== undefined) reload(true)
+      if (props.active && routeDirectory() && loadedFor !== undefined) reload(true)
       else loadedFor = undefined
     }
     window.addEventListener(TOOL_POLICY_CHANGED_EVENT, changed)
@@ -280,6 +382,17 @@ export function CodePuppySettingsTools(props: {
       }
     })
   })
+
+  // 搜索:按显示名、原名与服务名包含匹配(不分大小写);服务名命中 ⇒ 整个服务都在。
+  const needle = () => view.query().trim().toLowerCase()
+  const toolMatches = (tool: ToolPolicyInventoryToolV1) => {
+    const q = needle()
+    return !q || toolTitle(tool).toLowerCase().includes(q) || tool.identity.name.toLowerCase().includes(q)
+  }
+  const serviceTools = (service: ToolPolicyInventoryServiceV1) =>
+    needle() && !service.origin.toLowerCase().includes(needle()) ? service.tools.filter(toolMatches) : service.tools
+  const visibleServices = (group: Group) => group.services.filter((service) => serviceTools(service).length > 0)
+  const visibleGroups = () => groups().filter((group) => group.services.length > 0 && (!needle() || visibleServices(group).length > 0))
 
   const isPending = (key: string) => pending().has(key)
   const failureFor = (key: string) => failures().get(key)
@@ -322,11 +435,9 @@ export function CodePuppySettingsTools(props: {
     attempt()
   }
 
-  const directoryOrEmpty = () => props.directory ?? ""
-  const setRecord = (record: ToolPolicyRecord) =>
-    write(keyOf(record.selector), () => props.api.setRecord({ directory: directoryOrEmpty(), scope: scope(), record }))
-  const removeRecord = (selector: ToolPolicySelector) =>
-    write(keyOf(selector), () => props.api.removeRecord({ directory: directoryOrEmpty(), scope: scope(), selector }))
+  const target = () => ({ directory: routeDirectory() ?? "", ...(scope() ? { scope: scope() } : {}) })
+  const setRecord = (record: ToolPolicyRecord) => write(keyOf(record.selector), () => props.api.setRecord({ ...target(), record }))
+  const removeRecord = (selector: ToolPolicySelector) => write(keyOf(selector), () => props.api.removeRecord({ ...target(), selector }))
   // DataTable rows carry display cells only; the rule and its scope are looked up by the row key.
   const capabilityTargets = new Map<string, { scope: CapabilityScopeRules["scope"]; action: string; resource: string }>()
   const removeCapability = (key: string) => {
@@ -336,7 +447,6 @@ export function CodePuppySettingsTools(props: {
   }
 
   type CapabilityRow = { key: string; kind: string; content: string; scopeLabel: string; at: string; added: string }
-  const projectName = () => (props.directory ?? "").split(/[\\/]/).filter(Boolean).pop() ?? ""
   const capabilityRows = createMemo((): CapabilityRow[] => {
     capabilityTargets.clear()
     return capabilities().flatMap((group) =>
@@ -347,7 +457,7 @@ export function CodePuppySettingsTools(props: {
           key,
           kind: capabilityKind(rule.action),
           content: capabilityContent(rule.action, rule.resource),
-          scopeLabel: group.scope.kind === "user" ? t("codepuppy.settings.scopeGlobal") : projectName(),
+          scopeLabel: group.scope.kind === "user" ? t("codepuppy.settings.scopeGlobal") : projectNameOf(props.directory),
           at: rule.at,
           added: new Date(rule.at).toLocaleDateString(),
         }
@@ -356,22 +466,26 @@ export function CodePuppySettingsTools(props: {
   })
 
   /**
-   * 三态点选(§4):收紧一点即存;class / service 层启用先确认;service / tool 层启用带当前 digest。
-   * 没有可核验的 digest 时「启用」按钮本身是禁用的(见 Tri),这里不再判。
+   * 选择框落值(§4):收紧一选即存;class / service 层启用先确认;service / tool 层启用带当前 digest;
+   * 「跟随上级」= 删掉这一层的 override。没有可核验的 digest 时「启用」那一项本身是禁用的,这里不再判。
    */
-  const pick = (selector: ToolPolicySelector, state: ToolPolicyState, digest: string | undefined, current?: ToolPolicyState) => {
+  const choose = (selector: ToolPolicySelector, choice: Choice, digest: string | undefined, current?: ToolPolicyState) => {
     setConfirm(null)
-    if (state === current) return
-    if (state !== "enabled") {
-      setRecord({ selector, state })
+    if (choice === "inherit") {
+      if (current !== undefined) removeRecord(selector)
+      return
+    }
+    if (choice === current) return
+    if (choice !== "enabled") {
+      setRecord({ selector, state: choice })
       return
     }
     if (selector.level === "class") {
-      setConfirm({ key: keyOf(selector), level: "class", record: { selector, state } })
+      setConfirm({ key: keyOf(selector), level: "class", record: { selector, state: choice } })
       return
     }
     if (digest === undefined) return
-    const record: ToolPolicyRecord = { selector, state, bindingDigest: digest }
+    const record: ToolPolicyRecord = { selector, state: choice, bindingDigest: digest }
     if (selector.level === "service") {
       setConfirm({ key: keyOf(selector), level: "service", record })
       return
@@ -380,12 +494,12 @@ export function CodePuppySettingsTools(props: {
   }
 
   const reset = () => {
-    const directory = props.directory
+    const directory = routeDirectory()
     if (!directory || resetting()) return
     setResetting(true)
     setLive("")
     void props.api
-      .reset({ directory, scope: scope() })
+      .reset(scope() ? { directory, scope: scope() } : { directory })
       .then(
         (result) => result,
         () => ({ ok: false as const, code: "request-failed" as const }),
@@ -411,8 +525,9 @@ export function CodePuppySettingsTools(props: {
       else next.add(key)
       return next
     })
-  // 默认:每组第一个服务展开,其余折叠(与帧一致);用户点过之后按点的来。
+  // 默认:每组第一个服务展开,其余折叠;用户点过之后按点的来;搜索时命中的服务都展开。
   const expanded = (service: ToolPolicyInventoryServiceV1, index: number) => {
+    if (needle()) return true
     const key = keyOf(serviceSelector(service))
     return collapsed().has(key) ? index !== 0 : index === 0
   }
@@ -425,117 +540,40 @@ export function CodePuppySettingsTools(props: {
   const failureDetail = (failure: Failure) =>
     failure.code === "quarantined"
       ? t("codepuppy.settings.toolsSaveFailedQuarantined")
-      : t("codepuppy.settings.toolsSaveFailedDetail")
+      : t("codepuppy.settings.toolsSaveFailed")
+  /** 行尾的保存状态:写入中转圈,失败标红并给重试(重试 = 同一条记录再写一次)。 */
+  const rowStatus = (key: string) => (isPending(key) ? "saving" : failureFor(key) ? "error" : undefined)
 
   // ── 子组件 ─────────────────────────────────────────────────────────────────
-  // 三态 radiogroup 的方向键走全 codepuppy-ui 唯一的 roving-focus 实现(C21 AC2 棘轮):
-  // `radio` 键表 = →↓ 下一项、←↑ 上一项;Tab 进出整组一次。
-  // 但**移动只移动焦点,不写入**(已批帧:「左右键切换、空格确认」)—— 这是放宽权限的路径
-  // (询问 → 启用),方向键不该在无确认下改动长期策略;空格 / 回车落在原生 <button> 上才走 pick。
-  const Tri = (tri: {
+  /** 一个选择框:触发器写生效值,展开后勾在用户 override 上(没有就勾「跟随上级」)。 */
+  const Choose = (choose: {
     label: string
-    value: ToolPolicyState | undefined
+    record: ToolPolicyState | undefined
+    shown: ToolPolicyState
+    inherit: string
     disabled: boolean
     enableBlocked: boolean
-    busy: boolean
-    attr: "data-tools-radio" | "data-tools-class-radio"
-    onPick: (state: ToolPolicyState) => void
+    onChoose: (choice: Choice) => void
   }) => {
-    let group: HTMLDivElement | undefined
-    const selectable = () =>
-      tri.disabled || tri.busy ? [] : STATES.filter((state) => !(state === "enabled" && tri.enableBlocked))
-    const focusState = (state: ToolPolicyState) =>
-      group?.querySelector<HTMLButtonElement>(`button[${tri.attr}="${state}"]`)?.focus()
-    // 方向键相对**此刻聚焦**的那一项移动(不是相对记录值 —— 否则连按两次会卡在同一项)。
-    const focused = (): ToolPolicyState | undefined => {
-      const element = document.activeElement
-      if (!(element instanceof HTMLElement) || !group?.contains(element)) return tri.value
-      return (element.getAttribute(tri.attr) as ToolPolicyState | null) ?? tri.value
-    }
-    // Tab 落点:有记录落在选中项;无记录落在第一个可选项(无选中 = 无记录,不是「默认选中启用」)。
-    const active = () => tri.value ?? selectable()[0]
+    const options = (): SelectOption<Choice>[] => [
+      { value: "enabled", label: stateLabel("enabled"), disabled: choose.enableBlocked },
+      { value: "ask", label: stateLabel("ask") },
+      { value: "disabled", label: stateLabel("disabled") },
+      { value: "inherit", label: choose.inherit },
+    ]
     return (
-      <div
-        ref={(element) => (group = element)}
-        class="codepuppy-tools-seg"
-        role="radiogroup"
-        aria-label={tri.label}
-        aria-disabled={tri.disabled ? "true" : undefined}
-        aria-busy={tri.busy ? "true" : undefined}
-        onKeyDown={(event) =>
-          rovingKey(event, "radio", selectable(), focused(), focusState)
-        }
-      >
-        <For each={STATES}>
-          {(state) => (
-            <button
-              type="button"
-              role="radio"
-              aria-checked={tri.value === state ? "true" : "false"}
-              tabIndex={rovingTabIndex(active() === state)}
-              disabled={tri.disabled || tri.busy || (state === "enabled" && tri.enableBlocked)}
-              title={state === "enabled" && tri.enableBlocked && !tri.disabled ? t("codepuppy.settings.toolsNoBinding") : undefined}
-              {...{ [tri.attr]: state }}
-              onClick={() => tri.onPick(state)}
-            >
-              {stateLabel(state)}
-            </button>
-          )}
-        </For>
-      </div>
+      <Select<Choice>
+        label={choose.label}
+        hideLabel
+        size="sm"
+        value={choose.record ?? "inherit"}
+        display={stateLabel(choose.shown)}
+        options={options()}
+        disabled={choose.disabled}
+        onChange={choose.onChoose}
+      />
     )
   }
-
-  const Lock = () => (
-    <span class="codepuppy-tools-lock" role="img" aria-label={t("codepuppy.settings.toolsLocked")}>
-      <svg viewBox="0 0 24 24" aria-hidden="true">
-        <rect x="5" y="11" width="14" height="9" rx="2" />
-        <path d="M8 11V7a4 4 0 0 1 8 0v4" />
-      </svg>
-    </span>
-  )
-
-  const Clear = (clear: { selector: ToolPolicySelector }) => (
-    <button
-      type="button"
-      class="codepuppy-tools-clear"
-      data-tools-clear
-      title={t("codepuppy.settings.toolsInherit")}
-      aria-label={t("codepuppy.settings.toolsInherit")}
-      disabled={readOnly() || isPending(keyOf(clear.selector))}
-      onClick={() => {
-        setConfirm(null)
-        removeRecord(clear.selector)
-      }}
-    >
-      ↺
-    </button>
-  )
-
-  const RowAlert = (alert: { failureKey: string }) => (
-    <Show when={failureFor(alert.failureKey)}>
-      {(failure) => (
-        <div
-          ref={(element) => (alertToFocus = element)}
-          class="codepuppy-tools-alert"
-          role="alert"
-          tabIndex={-1}
-          data-tools-row-alert
-        >
-          <span class="codepuppy-tools-dot" aria-hidden="true" />
-          <div>
-            <b>{t("codepuppy.settings.toolsSaveFailed")}</b>
-            {failureDetail(failure())}
-            <div class="codepuppy-tools-act">
-              <Button size="sm" data-tools-retry onClick={() => failure().retry()}>
-                {t("codepuppy.common.retry")}
-              </Button>
-            </div>
-          </div>
-        </div>
-      )}
-    </Show>
-  )
 
   const ConfirmBar = (bar: { forKey: string }) => (
     <Show when={confirm()?.key === bar.forKey ? confirm() : null}>
@@ -596,7 +634,39 @@ export function CodePuppySettingsTools(props: {
     </details>
   )
 
-  const ToolRow = (tr: { tool: ToolPolicyInventoryToolV1; cls: ToolClass }) => {
+  /** 整类那一行:「全部本地工具」+ 选择框(默认 = 本类的出厂值)。 */
+  const ClassRow = (cr: { group: Group }) => {
+    const selector = (): ToolPolicySelector => ({ level: "class", class: cr.group.cls })
+    const key = () => keyOf(selector())
+    const current = () => cr.group.record?.state
+    return (
+      <>
+        <div data-tools-class-row={cr.group.cls}>
+          <SettingRow
+            compact
+            title={t("codepuppy.settings.toolsClassRow", { name: classLabel(cr.group.cls) })}
+            status={rowStatus(key())}
+            error={failureFor(key()) ? failureDetail(failureFor(key())!) : undefined}
+            onRetry={() => failureFor(key())?.retry()}
+            control={
+              <Choose
+                label={t("codepuppy.settings.toolsGroupLabel", { name: classLabel(cr.group.cls) })}
+                record={current()}
+                shown={current() ?? classDefault(cr.group.cls)}
+                inherit={t("codepuppy.settings.toolsClassDefault", { state: effectiveLabel(classDefault(cr.group.cls)) })}
+                disabled={readOnly() || isPending(key())}
+                enableBlocked={false}
+                onChoose={(choice) => choose(selector(), choice, undefined, current())}
+              />
+            }
+          />
+        </div>
+        <ConfirmBar forKey={key()} />
+      </>
+    )
+  }
+
+  const ToolRow = (tr: { tool: ToolPolicyInventoryToolV1; group: Group; service: ToolPolicyInventoryServiceV1; nested: boolean }) => {
     const selector = (): ToolPolicySelector => ({ level: "tool", canonical: tr.tool.canonical })
     const key = () => keyOf(selector())
     const reason = () => tr.tool.effective.reason
@@ -607,9 +677,16 @@ export function CodePuppySettingsTools(props: {
       const r = reason()
       return r.kind === "binding-changed" ? r.level : undefined
     }
-    // #1593 AC5:只有真有计费数据的工具才挂徽标;不再给每行挂「计费:未知」(计费说法写在组说明里一次)。
+    const classValue = () => tr.group.record?.state ?? classDefault(tr.group.cls)
+    // 「跟随上级」时它会是什么:服务层有设置就跟服务,否则跟整类。
+    const inherited = () => tr.service.record?.state ?? classValue()
+    const inheritLabel = () =>
+      tr.nested
+        ? t("codepuppy.settings.toolsFollowService", { name: tr.service.origin, state: effectiveLabel(inherited()) })
+        : t("codepuppy.settings.toolsFollowClass", { state: effectiveLabel(inherited()) })
+    // #1593 AC5:只有真有计费数据的工具才挂徽标。
     const billing = () =>
-      (tr.cls === "codepuppy-cloud" || tr.cls === "third-party-mcp") && tr.tool.billing
+      (tr.group.cls === "codepuppy-cloud" || tr.group.cls === "third-party-mcp") && tr.tool.billing
         ? t("codepuppy.settings.toolsBilling", { value: tr.tool.billing.class })
         : undefined
     // 重新启用:以**当前** digest 重写 enabled 记录,层级 = 失效的那条记录所在层(§3)。
@@ -621,61 +698,54 @@ export function CodePuppySettingsTools(props: {
       if (r.level === "tool") setRecord({ selector: selector(), state: "enabled", bindingDigest: digest })
     }
     return (
-      <>
-        <div class="codepuppy-tools-row" data-tools-row={tr.tool.canonical}>
-          <div class="codepuppy-tools-meta">
-            <div class="codepuppy-tools-name">
-              <b>{tr.tool.identity.name}</b>
+      <div data-tools-row={tr.tool.canonical} data-locked={locked() ? "" : undefined}>
+        <SettingRow
+          compact
+          nested={tr.nested}
+          icon={builtinTool(tr.tool)?.icon}
+          title={toolTitle(tr.tool)}
+          badge={
+            <>
               <Show when={tr.tool.newlyDiscovered}>
-                <span class="codepuppy-tools-badge new">{t("codepuppy.settings.toolsNew")}</span>
+                <Badge tone="info">{t("codepuppy.settings.toolsNew")}</Badge>
               </Show>
-              <Show when={billing()}>{(value) => <span class="codepuppy-tools-badge">{value()}</span>}</Show>
-            </div>
-            <small>
-              {t("codepuppy.settings.toolsEffective", {
-                state: effectiveLabel(tr.tool.effective.state),
-                reason: reasonCopy(reason()),
-              })}
-            </small>
-          </div>
-          <span class={`codepuppy-tools-eff ${tr.tool.effective.state}`}>
-            <i aria-hidden="true" />
-            {effectiveLabel(tr.tool.effective.state)}
-          </span>
-          <Show when={locked()}>
-            <Lock />
-          </Show>
-          <Show
-            when={!rebind()}
-            fallback={
+              <Show when={billing()}>{(value) => <Badge>{value()}</Badge>}</Show>
+            </>
+          }
+          description={
+            // 只有被锁住或需要重新启用的行才说原因;其余行的生效值就写在选择框上。
+            locked() || rebind() ? (
+              <span class="codepuppy-tools-why">
+                <Show when={locked()}>
+                  <Icon name="lock" size={12} label={t("codepuppy.settings.toolsLocked")} />
+                </Show>
+                {reasonCopy(reason())}
+              </span>
+            ) : undefined
+          }
+          status={rowStatus(key())}
+          error={failureFor(key()) ? failureDetail(failureFor(key())!) : undefined}
+          onRetry={() => failureFor(key())?.retry()}
+          control={
+            <>
               <Show when={rebindLevel() === "tool"}>
-                <Button
-                  size="sm"
-                  data-tools-reenable
-                  disabled={readOnly() || isPending(key()) || tr.tool.bindingDigest === undefined}
-                  onClick={reenable}
-                >
+                <DSButton size="sm" data-tools-reenable disabled={readOnly() || isPending(key()) || tr.tool.bindingDigest === undefined} onClick={reenable}>
                   {t("codepuppy.settings.toolsReenable")}
-                </Button>
+                </DSButton>
               </Show>
-            }
-          >
-            <Tri
-              label={tr.tool.identity.name}
-              value={tr.tool.record?.state}
-              disabled={locked() || readOnly()}
-              enableBlocked={tr.tool.bindingDigest === undefined}
-              busy={isPending(key())}
-              attr="data-tools-radio"
-              onPick={(state) => pick(selector(), state, tr.tool.bindingDigest, tr.tool.record?.state)}
-            />
-          </Show>
-          <Show when={tr.tool.record && !locked()}>
-            <Clear selector={selector()} />
-          </Show>
-        </div>
-        <RowAlert failureKey={key()} />
-      </>
+              <Choose
+                label={toolTitle(tr.tool)}
+                record={tr.tool.record?.state}
+                shown={tr.tool.effective.state}
+                inherit={inheritLabel()}
+                disabled={locked() || readOnly() || isPending(key())}
+                enableBlocked={tr.tool.bindingDigest === undefined}
+                onChoose={(choice) => choose(selector(), choice, tr.tool.bindingDigest, tr.tool.record?.state)}
+              />
+            </>
+          }
+        />
+      </div>
     )
   }
 
@@ -688,22 +758,7 @@ export function CodePuppySettingsTools(props: {
         (item) => item.effective.reason.kind === "binding-changed" && item.effective.reason.level === "service",
       )
     const newCount = () => sr.service.tools.filter((item) => item.newlyDiscovered).length
-    const inherited = () => {
-      if (sr.service.record) return t("codepuppy.settings.toolsInheritedUser")
-      if (sr.group.record) return t("codepuppy.settings.toolsInheritedUser")
-      return sr.group.cls === "builtin"
-        ? t("codepuppy.settings.toolsInheritedDefaultEnabled")
-        : t("codepuppy.settings.toolsInheritedDefaultAsk")
-    }
-    const summary = () => {
-      const parts = [t("codepuppy.settings.toolsServiceSummary", { count: sr.service.tools.length })]
-      if (sr.group.cls === "codepuppy-cloud" || sr.group.cls === "third-party-mcp") {
-        const billed = sr.service.tools.find((item) => item.billing)?.billing?.class
-        if (billed) parts.push(t("codepuppy.settings.toolsBilling", { value: billed }))
-      }
-      parts.push(t("codepuppy.settings.toolsInherited", { value: inherited() }))
-      return parts.join(" · ")
-    }
+    const classValue = () => sr.group.record?.state ?? classDefault(sr.group.cls)
     // 服务层「重新启用」:失效的是 service 层记录 ⇒ 以服务当前 digest 重写。
     const reenable = () => {
       const digest = sr.service.bindingDigest
@@ -712,70 +767,61 @@ export function CodePuppySettingsTools(props: {
     }
     return (
       <>
-        <div class="codepuppy-tools-row codepuppy-tools-service" data-tools-service={`${sr.service.source}:${sr.service.origin}`}>
-          <button
-            type="button"
-            class="codepuppy-tools-exp"
-            data-tools-expand
-            aria-expanded={open() ? "true" : "false"}
-            aria-label={
-              open()
-                ? t("codepuppy.settings.toolsCollapse", { name: sr.service.origin })
-                : t("codepuppy.settings.toolsExpand", { name: sr.service.origin })
-            }
-            onClick={() => toggleService(key())}
-          >
-            {open() ? "▾" : "▸"}
-          </button>
-          <div class="codepuppy-tools-meta">
-            <div class="codepuppy-tools-name">
-              <b>{sr.service.origin}</b>
-              <Show when={sr.service.authority.kind === "codepuppy-cloud"}>
-                <span class="codepuppy-tools-badge cloud">{t("codepuppy.settings.toolsVerified")}</span>
-              </Show>
-              <Show when={rebind()}>
-                <span class="codepuppy-tools-badge warn">{t("codepuppy.settings.toolsChanged")}</span>
-              </Show>
-              <Show when={newCount() > 0}>
-                <span class="codepuppy-tools-badge new">{t("codepuppy.settings.toolsNewCount", { count: newCount() })}</span>
-              </Show>
-            </div>
-            <small>{rebind() ? t("codepuppy.settings.toolsChangedDetail") : summary()}</small>
-          </div>
-          <Show
-            when={!rebind()}
-            fallback={
-              <Button
+        <div data-tools-service={`${sr.service.source}:${sr.service.origin}`}>
+          <SettingRow
+            compact
+            lead={
+              <IconButton
+                icon={open() ? "chevron-down" : "chevron-right"}
                 size="sm"
-                data-tools-reenable
-                disabled={readOnly() || isPending(key()) || sr.service.bindingDigest === undefined}
-                onClick={reenable}
-              >
-                {t("codepuppy.settings.toolsReenable")}
-              </Button>
+                data-tools-expand
+                aria-expanded={open() ? "true" : "false"}
+                label={open() ? t("codepuppy.settings.toolsCollapse", { name: sr.service.origin }) : t("codepuppy.settings.toolsExpand", { name: sr.service.origin })}
+                onClick={() => toggleService(key())}
+              />
             }
-          >
-            <Tri
-              label={t("codepuppy.settings.toolsServiceLabel", { name: sr.service.origin })}
-              value={sr.service.record?.state}
-              disabled={readOnly()}
-              enableBlocked={sr.service.bindingDigest === undefined}
-              busy={isPending(key())}
-              attr="data-tools-radio"
-              onPick={(state) => pick(selector(), state, sr.service.bindingDigest, sr.service.record?.state)}
-            />
-          </Show>
-          <Show when={sr.service.record}>
-            <Clear selector={selector()} />
-          </Show>
+            title={sr.service.origin}
+            badge={
+              <>
+                <Show when={sr.service.authority.kind === "codepuppy-cloud"}>
+                  <Badge tone="info">{t("codepuppy.settings.toolsVerified")}</Badge>
+                </Show>
+                <Show when={rebind()}>
+                  <Badge tone="warning">{t("codepuppy.settings.toolsChanged")}</Badge>
+                </Show>
+                <Show when={newCount() > 0}>
+                  <Badge tone="info">{t("codepuppy.settings.toolsNewCount", { count: newCount() })}</Badge>
+                </Show>
+              </>
+            }
+            description={rebind() ? t("codepuppy.settings.toolsChangedDetail") : undefined}
+            status={rowStatus(key())}
+            error={failureFor(key()) ? failureDetail(failureFor(key())!) : undefined}
+            onRetry={() => failureFor(key())?.retry()}
+            control={
+              <>
+                <Show when={rebind()}>
+                  <DSButton size="sm" data-tools-reenable disabled={readOnly() || isPending(key()) || sr.service.bindingDigest === undefined} onClick={reenable}>
+                    {t("codepuppy.settings.toolsReenable")}
+                  </DSButton>
+                </Show>
+                <Choose
+                  label={t("codepuppy.settings.toolsServiceLabel", { name: sr.service.origin })}
+                  record={sr.service.record?.state}
+                  shown={sr.service.record?.state ?? classValue()}
+                  inherit={t("codepuppy.settings.toolsFollowClass", { state: effectiveLabel(classValue()) })}
+                  disabled={readOnly() || isPending(key())}
+                  enableBlocked={sr.service.bindingDigest === undefined}
+                  onChoose={(choice) => choose(selector(), choice, sr.service.bindingDigest, sr.service.record?.state)}
+                />
+              </>
+            }
+          />
         </div>
         <ConfirmBar forKey={key()} />
-        <RowAlert failureKey={key()} />
         <Show when={open()}>
-          <div class="codepuppy-tools-svc-tools">
-            <For each={sr.service.tools}>{(item) => <ToolRow tool={item} cls={sr.group.cls} />}</For>
-            <DevDetails tools={sr.service.tools} />
-          </div>
+          <For each={serviceTools(sr.service)}>{(item) => <ToolRow tool={item} group={sr.group} service={sr.service} nested />}</For>
+          <DevDetails tools={sr.service.tools} />
         </Show>
       </>
     )
@@ -783,59 +829,17 @@ export function CodePuppySettingsTools(props: {
 
   return (
     <>
-      <div class="codepuppy-settings-section-head">
-        <div>
-          <h2>{t("codepuppy.settings.tools")}</h2>
-          <p>{load().state === "loading" ? t("codepuppy.settings.toolsLoading") : t("codepuppy.settings.toolsDetail")}</p>
-        </div>
-        <Show when={props.scoped && locationWorkspace() !== undefined && locationWorkspace() !== USER_GLOBAL_WORKSPACE}>
-          <SegmentedControl
-            label={t("codepuppy.settings.scopeLabel")}
-            size="sm"
-            value={scopeKind()}
-            onChange={(value) => setScopeKind(value)}
-            items={[
-              { value: "user", label: t("codepuppy.settings.scopeGlobal") },
-              { value: "location", label: projectName() },
-            ]}
-          />
-        </Show>
-      </div>
       <div class="codepuppy-tools-live" data-tools-live role="status" aria-live="polite">
         {live()}
       </div>
 
-      <Show when={!props.directory}>
-        <div class="codepuppy-tools-banner" role="status" data-tools-state="no-project">
-          <span class="codepuppy-tools-dot" aria-hidden="true" />
-          <div>
-            <b>{t("codepuppy.settings.toolsNoProject")}</b>
-            <p>{t("codepuppy.settings.toolsNoProjectDetail")}</p>
-          </div>
-        </div>
-      </Show>
-
-      <Show when={props.directory && load().state === "loading"}>
-        <div class="codepuppy-tools-group" data-tools-state="loading" aria-busy="true">
-          <div class="codepuppy-tools-group-head">
-            <div class="codepuppy-tools-skel" style={{ width: "90px" }} />
-          </div>
-          <div class="codepuppy-tools-card">
-            <div class="codepuppy-tools-row">
-              <div class="codepuppy-tools-meta">
-                <div class="codepuppy-tools-skel" style={{ width: "140px" }} />
-                <div class="codepuppy-tools-skel" style={{ width: "220px", "margin-top": "7px", height: "9px" }} />
-              </div>
-              <div class="codepuppy-tools-skel" style={{ width: "130px", height: "24px" }} />
+      <Show when={load().state === "loading"}>
+        <div data-tools-state="loading" aria-busy="true">
+          <SettingGroup title={t("codepuppy.settings.toolsClassBuiltin")}>
+            <div class="codepuppy-tools-skeleton">
+              <Skeleton lines={4} />
             </div>
-            <div class="codepuppy-tools-row">
-              <div class="codepuppy-tools-meta">
-                <div class="codepuppy-tools-skel" style={{ width: "110px" }} />
-                <div class="codepuppy-tools-skel" style={{ width: "180px", "margin-top": "7px", height: "9px" }} />
-              </div>
-              <div class="codepuppy-tools-skel" style={{ width: "130px", height: "24px" }} />
-            </div>
-          </div>
+          </SettingGroup>
         </div>
       </Show>
 
@@ -847,7 +851,7 @@ export function CodePuppySettingsTools(props: {
               <b>{loadTitle((failed() as { code: ToolPolicyReadFailureCode }).code)}</b>
               <p>{t("codepuppy.settings.toolsLoadFailedDetail")}</p>
               <div class="codepuppy-tools-act">
-                <Button size="sm" data-tools-retry onClick={() => reload(false)}>
+                <Button size="sm" data-tools-retry onClick={() => (routeDirectory() ? reload(false) : void refetchDefaultDirectory())}>
                   {t("codepuppy.common.retry")}
                 </Button>
               </div>
@@ -909,66 +913,51 @@ export function CodePuppySettingsTools(props: {
             {/* 整节只读时用 inert(而不是 aria-hidden):展开钮与 <details> summary 本身不是 disabled,
                 aria-hidden 只把它们从无障碍树里藏起来却仍可 Tab 到 —— 读屏用户会落在一个不宣告的控件上。 */}
             <div class={readOnly() ? "codepuppy-tools-dim" : undefined} inert={readOnly() ? true : undefined}>
-              <For each={groups()}>
+              <For each={visibleGroups()}>
                 {(group) => (
                   <div class="codepuppy-tools-group" data-tools-class={group.cls}>
-                    <div class="codepuppy-tools-group-head">
-                      <h3>{classLabel(group.cls)}</h3>
-                      <span class="codepuppy-tools-n">
-                        {group.cls === "builtin"
-                          ? t("codepuppy.settings.toolsCountItems", { count: group.toolCount })
-                          : group.cls === "plugin"
-                            ? t("codepuppy.settings.toolsCountSources", { services: group.services.length, count: group.toolCount })
-                            : t("codepuppy.settings.toolsCountServices", { services: group.services.length, count: group.toolCount })}
-                      </span>
-                      {/* #1911 3A(已批样张 #shell-settings 工具权限):云端工具这一类按调用计费,组标题上标出。 */}
-                      <Show when={group.cls === "codepuppy-cloud"}>
-                        <span class="codepuppy-tools-badge" data-tools-billing>按次计费</span>
-                      </Show>
-                      <Show when={group.verified}>
-                        <span class="codepuppy-tools-badge cloud">{t("codepuppy.settings.toolsVerified")}</span>
-                      </Show>
-                      <span class="codepuppy-tools-sp" />
-                      <Tri
-                        label={t("codepuppy.settings.toolsGroupLabel", { name: classLabel(group.cls) })}
-                        value={group.record?.state}
-                        disabled={readOnly()}
-                        enableBlocked={false}
-                        busy={isPending(`class:${group.cls}`)}
-                        attr="data-tools-class-radio"
-                        onPick={(state) =>
-                          pick({ level: "class", class: group.cls }, state, undefined, group.record?.state)
+                    <SettingGroup
+                      title={classLabel(group.cls)}
+                      actions={
+                        <>
+                          {/* #1911 3A:云端工具这一类按调用计费,组标题上标出。 */}
+                          <Show when={group.cls === "codepuppy-cloud"}>
+                            <span data-tools-billing>
+                              <Badge>{t("codepuppy.settings.toolsBilledPerCall")}</Badge>
+                            </span>
+                          </Show>
+                          <Show when={group.verified}>
+                            <Badge tone="info">{t("codepuppy.settings.toolsVerified")}</Badge>
+                          </Show>
+                          <span class="faint num">{group.toolCount}</span>
+                        </>
+                      }
+                    >
+                      <ClassRow group={group} />
+                      <Show
+                        when={group.cls !== "builtin"}
+                        fallback={
+                          <>
+                            <For each={group.services.flatMap((service) => serviceTools(service).map((tool) => ({ tool, service })))}>
+                              {(item) => <ToolRow tool={item.tool} group={group} service={item.service} nested={false} />}
+                            </For>
+                            <DevDetails tools={group.services.flatMap((service) => service.tools)} />
+                          </>
                         }
-                      />
-                      <Show when={group.record}>
-                        <Clear selector={{ level: "class", class: group.cls }} />
+                      >
+                        <For each={visibleServices(group)}>
+                          {(service, index) => <ServiceRow service={service} index={index()} group={group} />}
+                        </For>
                       </Show>
-                    </div>
-                    <ConfirmBar forKey={`class:${group.cls}`} />
-                    <RowAlert failureKey={`class:${group.cls}`} />
-                    <p class="codepuppy-tools-group-cap">{classCaption(group.cls)}</p>
-                    <Show when={group.services.length > 0}>
-                      <div class="codepuppy-tools-card">
-                        <Show
-                          when={group.cls !== "builtin"}
-                          fallback={
-                            <>
-                              <For each={group.services.flatMap((service) => service.tools)}>
-                                {(item) => <ToolRow tool={item} cls={group.cls} />}
-                              </For>
-                              <DevDetails tools={group.services.flatMap((service) => service.tools)} />
-                            </>
-                          }
-                        >
-                          <For each={group.services}>
-                            {(service, index) => <ServiceRow service={service} index={index()} group={group} />}
-                          </For>
-                        </Show>
-                      </div>
-                    </Show>
+                    </SettingGroup>
                   </div>
                 )}
               </For>
+              <Show when={needle() && visibleGroups().length === 0}>
+                <p class="codepuppy-tools-none" data-tools-none>
+                  {t("codepuppy.settings.toolsNoMatch", { query: view.query().trim() })}
+                </p>
+              </Show>
 
               <Show when={inv().invalid.count > 0}>
                 <div class="codepuppy-tools-degraded" data-tools-invalid>
@@ -989,8 +978,6 @@ export function CodePuppySettingsTools(props: {
                 </div>
               </Show>
             </div>
-
-            <p class="codepuppy-tools-foot">{t("codepuppy.settings.toolsFooter")}</p>
           </div>
         )}
       </Show>
@@ -1003,7 +990,20 @@ export function CodePuppySettingsTools(props: {
               <b>{t("codepuppy.settings.capabilitiesUnreadable")}</b>
             </div>
           </Show>
-          <For each={[...failures().keys()].filter((key) => key.startsWith("capability:"))}>{(key) => <RowAlert failureKey={key} />}</For>
+          <For each={[...failures().keys()].filter((key) => key.startsWith("capability:"))}>
+            {(key) => (
+              <Show when={failureFor(key)}>
+                {(failure) => (
+                  <div ref={(element) => (alertToFocus = element)} class="codepuppy-tools-act" role="alert" tabIndex={-1} data-tools-row-alert>
+                    <span>{failureDetail(failure())}</span>
+                    <Button size="sm" data-tools-retry onClick={() => failure().retry()}>
+                      {t("codepuppy.common.retry")}
+                    </Button>
+                  </div>
+                )}
+              </Show>
+            )}
+          </For>
           <DataTable
             label={t("codepuppy.settings.capabilitiesTitle")}
             title={<>{t("codepuppy.settings.capabilitiesTitle")} <span class="faint num">{capabilityRows().length}</span></>}

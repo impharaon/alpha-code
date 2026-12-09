@@ -1,4 +1,4 @@
-// 对话里用户发的图片的真浏览器版式场景(alpha-code#2004 第 25 项)。挂生产 SessionTimelineView:一条带图片附件的用户消息
+// 对话里用户发的图片的真浏览器版式场景(#2004 第 25 项)。挂生产 SessionTimelineView:一条带图片附件的用户消息
 // (经生产投影 projectTimelineRows → 附件缩略图)后面跟一条助手回复,与生产同一套时间线 CSS 与设计系统 CSS,只桩数据。
 // `?images=portrait`(默认)一张竖图;`?images=portrait,landscape` 两张。图片在页面里用 canvas 现画(上沿一条「头」色带,
 // 下沿一条「脚」色带),尺寸写在 window.__images 里供测试比对。

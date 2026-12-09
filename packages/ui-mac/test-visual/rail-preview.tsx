@@ -85,7 +85,7 @@ const terminalSessions = {
     let view = views.get(id)
     if (!view) {
       view = createTerminalView({ onInput: () => {}, onSize: () => {}, openLink: () => {}, passthrough: () => false })
-      view.write("Last login: Tue Dec  8 21:36:02 on ttys001\r\ntide@mac-mini code-puppy % ")
+      view.write("Last login: Tue Dec  8 21:36:02 on ttys001\r\nuser@mac project % ")
       views.set(id, view)
     }
     return view

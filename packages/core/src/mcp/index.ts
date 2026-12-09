@@ -434,8 +434,9 @@ export const layer = (options?: Options) =>
         return entry
       })
       const connected = Effect.fnUntraced(function* (name: ServerName) {
-        const entry = yield* requireServer(name)
-        yield* firstUse(name, entry) // codepuppy(#2000 F9)
+        yield* requireServer(name)
+        const entry = yield* claim(name) // codepuppy(#2000 F9, item 21)
+        if (!entry) return yield* new NotFoundError({ server: name })
         yield* entry.startup.await
         return { entry, client: entry.connection.client }
       })
@@ -1073,10 +1074,7 @@ export const layer = (options?: Options) =>
       // codepuppy(#2000 F9) ── the first use of a server waiting for it starts it, in the same shape as the initial start;
       // the caller then waits for that attempt (callTool on `attempt.settled`, other reads on `startup`).
       const firstUse = Effect.fnUntraced(function* (name: ServerName, entry: ServerEntry) {
-        if (entries.get(name) !== entry) return
-        // A use of a server that started on its own (to learn its listing) keeps it running.
-        if (!entry.firstUse) return void (entry.demanded = true)
-        if (entry.demanded) return
+        if (!entry.firstUse || entry.demanded || entries.get(name) !== entry) return
         entry.demanded = true
         const attempt = (entry.attempt ??= { started: yield* Clock.currentTimeMillis, settled: Latch.makeUnsafe() })
         yield* Effect.logInfo("mcp.first-use", { server: name })
@@ -1087,6 +1085,22 @@ export const layer = (options?: Options) =>
             yield* entry.connection.start
           }).pipe(locks.withLock(name), Effect.ensuring(Effect.andThen(attempt.settled.open, entry.startup.open))),
         )
+      })
+      // codepuppy(#2000 item 21): a use claims its server. One that started on its own (to learn its listing) and is not used yet is
+      // re-read and marked used under its lock — the lock a retirement holds until its waiting replacement is registered — so a use
+      // and a retirement exclude each other: the use either keeps the running server or starts its replacement.
+      const claim = Effect.fnUntraced(function* (name: ServerName) {
+        const seen = entries.get(name)
+        const entry =
+          !seen || seen.firstUse || seen.demanded
+            ? seen
+            : yield* Effect.sync(() => {
+                const current = entries.get(name)
+                if (current && !current.firstUse) current.demanded = true
+                return current
+              }).pipe(locks.withLock(name))
+        if (entry) yield* firstUse(name, entry)
+        return entry
       })
       // codepuppy ── end
 
@@ -1573,8 +1587,7 @@ export const layer = (options?: Options) =>
             )
           // codepuppy(#1565): a call planned against the bundled declaration waits for this server's own attempt, and
           // runs only if the connection lists the declared definition; otherwise it fails and the declaration is dropped.
-          const planned = entries.get(server)
-          if (planned) yield* firstUse(server, planned) // codepuppy(#2000 F9)
+          const planned = yield* claim(server) // codepuppy(#2000 F9, item 21)
           const declared =
             planned && !planned.refuted && planned.status.status === "pending"
               ? planned.declared?.find((tool) => tool.name === input.name)

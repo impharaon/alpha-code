@@ -25,7 +25,7 @@ const proxyEnvironment = (port: number) => {
 
 type Created = { Id: string; body: Record<string, any>; running: boolean; Labels: Record<string, string>; socket?: net.Socket }
 /** A fake Docker Engine: just the endpoints container-connectors calls, with a request log. */
-function fakeEngine(path: string, options: { images?: Set<string>; failCreate?: boolean; pullError?: string; hold?: { route: string; reached: () => void; until: Promise<void> } } = {}) {
+function fakeEngine(path: string, options: { images?: Set<string>; failCreate?: boolean; pullError?: string; hold?: { route: string | RegExp; reached: () => void; until: Promise<void> } } = {}) {
   const images = options.images ?? new Set([RELAY_IMAGE.replace(/:3\.23@/, "@"), IMAGE.replace(/:0\.1\.0@/, "@")])
   const containers = new Map<string, Created>()
   const networks = new Map<string, { Id: string; Name: string; Labels: Record<string, string>; Internal: boolean }>()
@@ -48,7 +48,7 @@ function fakeEngine(path: string, options: { images?: Set<string>; failCreate?: 
       const route = url.pathname.replace(/^\/v1\.44/, "")
       log.push(`${method} ${route}`)
       // A held request answers (and takes effect) only once `until` settles: an engine call still in flight.
-      if (options.hold?.route === route) {
+      if (options.hold && (typeof options.hold.route === "string" ? options.hold.route === route : options.hold.route.test(route))) {
         const hold = options.hold
         options.hold = undefined
         hold.reached()
@@ -337,6 +337,27 @@ test("a release while its attempt is still being created waits for the creation 
   await Bun.sleep(100)
   expect([engine.containers.size, engine.networks.size]).toEqual([0, 0])
   expect(engine.log.filter((line) => line === "POST /containers/create")).toEqual([])
+})
+
+// Codex round 2: red if a release arriving while the connector's attach is still unanswered let the launch go on to
+// `/start` — a cancelled connector would run. No relay here, so any `/start` would be the connector's.
+test("a release while the connector's attach is unanswered never starts it and leaves nothing", async () => {
+  const s = setup()
+  let reached!: () => void
+  const atAttach = new Promise<void>((resolve) => { reached = resolve })
+  let respond!: () => void
+  const held = new Promise<void>((resolve) => { respond = resolve })
+  const engine = fakeEngine(s.socket, { hold: { route: /^\/containers\/[^/]+\/attach$/, reached, until: held } })
+  await engine.ready
+  const starting = s.connectors.startContainer(identity, { image: IMAGE, args: [], environment: {} }, {}).then(() => "started", (error: unknown) => error)
+  await atAttach
+  s.connectors.release(identity)
+  respond()
+  expect(await starting).toMatchObject({ kind: "unknown" })
+  await until(() => engine.containers.size === 0 && engine.networks.size === 0, "nothing left")
+  await Bun.sleep(100)
+  expect([engine.containers.size, engine.networks.size]).toEqual([0, 0])
+  expect(engine.log.filter((line) => line.endsWith("/start"))).toEqual([])
 })
 
 // Codex round 1 (4): red if a startup sweep that found Docker not running used up the only sweep — once main opens Docker,

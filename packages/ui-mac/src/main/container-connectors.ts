@@ -385,6 +385,11 @@ export function createContainerConnectors(deps: ContainerConnectorsDeps) {
       live()
       const id = (JSON.parse(connector.body.toString("utf8")) as { Id: string }).Id
       const stream = await attach(path, id)
+      // Released while attach was unanswered (Codex round 2): never `/start` a cancelled connector.
+      if (launch.released) {
+        stream.destroy()
+        live()
+      }
       const begun = await engine("POST", `/containers/${id}/start`).catch((error: unknown) => {
         stream.destroy()
         throw error

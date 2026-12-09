@@ -361,6 +361,31 @@ test("A2 source MCP installation keeps credential values outside public state", 
 
 }))
 
+// #2000 C9 (owner 2026-12-09): a registry candidate — here the real record of a local stdio connector with a cloud key — installs
+// like a catalog package that needs a key: the key is a prerequisite the 「连接 X」 box asks for (never a value in the definition),
+// main reads it back as not saved yet (what the assistant is told and the hub shows as 待配置), and its own `--stdio` argument is
+// on the installed launch.
+test("#2000 C9 a registry stdio connector that needs a key installs and waits for that key like a catalog package", () => installerHarness(async h => {
+  const version = "https://registry.modelcontextprotocol.io/v0.1/servers/io.github.GLips%2FFigma-Context-MCP/versions/0.13.2"
+  const record = readFileSync(join(fixtureRoot, "registry/figma-context-registry-version.json"))
+  const sources = createPluginSources({ catalog: async () => [], fetch: async (url) => (String(url) === version ? new Response(record) : fixtureFetch(url)) })
+  const { createSourceInstaller } = await import("./install-from-source")
+  const install = createSourceInstaller({ sources, userDataPath: h.temporary, catalogInstall: async () => ({ ok: false, code: "unknown-id", detail: "no catalog" }), activateMcp: async () => {}, reloadSkills: () => {} })
+  // The card the assistant's install asks with is drawn first, as in the app.
+  expect(await sources.installSubjectFor("mcp-registry:io.github.GLips/Figma-Context-MCP@0.13.2")).toMatchObject({ ok: true, subject: { needs: ["key"] } })
+  const result = await install(h.request("mcp-registry:io.github.GLips/Figma-Context-MCP@0.13.2", "request_c9_figma"))
+  if (!result.ok) throw Error(result.detail)
+  const hostName = result.installed[0]!.hostName
+  const { readPackageAuthorizationV1 } = await import("./package-admission")
+  const authorization = await readPackageAuthorizationV1(result.packageId, { root: () => h.root } as never)
+  expect(authorization.ok && authorization.items).toMatchObject([{ kind: "secret", label: "FIGMA_API_KEY", serviceName: hostName, saved: false }])
+  const pkg = readRuntimeSnapshot(h.root)!.packages.find((item) => item.entries.some((entry) => entry.hostName === hostName))!
+  const entry = pkg.entries.find((item) => item.hostName === hostName)!.entry
+  expect(entry.kind === "mcp" && entry.transport === "stdio" && entry.command).toEqual([["npx"], ["-y"], ["figma-developer-mcp@0.13.2"], ["--stdio"]])
+  // The installed definition holds a reference to the key the box saves, never a value.
+  expect(persistedMcp(h.root, hostName)).toMatchObject({ environment: { FIGMA_API_KEY: expect.stringMatching(/^\{secret:need_[a-f0-9]+\}$/) } })
+}))
+
 test("A2 invalid canonical source declarations are rejected before ledger writes", () => installerHarness(async h => {
 
   const capture = await captureFixture("external_plugins/context7")
@@ -1474,7 +1499,7 @@ test("#2000 a candidate that installs as a catalog listing shows the listing's p
     const install = createSourceInstaller({ sources, userDataPath: h.temporary, catalogInstall: async (catalogId) => { installedAs.push(catalogId); return { ok: false, code: "unknown-id", detail: "catalog install is not part of this test" } }, activateMcp: async () => {}, reloadSkills: () => {} })
     const candidate = (await sources.searchSources("sketchpad")).candidates.find((entry) => entry.source === "mcp-registry")!
     const subject = await sources.installSubjectFor(candidate.id)
-    expect(subject.ok && subject.subject).toEqual({ name: "Sketchpad MCP", source: "mcp-registry", kind: "mcp", listed: true, connects: [{ name: "Sketchpad", ports: [7000] }] })
+    expect(subject.ok && subject.subject).toEqual({ name: "Sketchpad MCP", source: "mcp-registry", kind: "mcp", listed: true, contents: { connectors: 1 }, connects: [{ name: "Sketchpad", ports: [7000] }] })
     await install({ requestId: "listed_install", source: { kind: "candidate", candidateId: candidate.id, connector: { loopbackPorts: [9876] } }, effect: { kind: "all-projects" }, via: "chat" })
     expect(installedAs).toEqual(["mcp:sketchpad"])
     // No listing with that runtime: the subject is the candidate's own, and the assistant's declaration is what applies.
@@ -1482,7 +1507,7 @@ test("#2000 a candidate that installs as a catalog listing shows the listing's p
     const fresh = createPluginSources({ catalog: async () => rows, fetch: f.fetch })
     const alone = (await fresh.searchSources("sketchpad")).candidates.find((entry) => entry.source === "mcp-registry")!
     const own = await fresh.installSubjectFor(alone.id)
-    expect(own.ok && own.subject).toEqual({ name: "Sketchpad MCP", source: "mcp-registry", kind: "mcp" })
+    expect(own.ok && own.subject).toEqual({ name: "Sketchpad MCP", source: "mcp-registry", kind: "mcp", contents: { connectors: 1 } })
   } finally {
     f.close()
   }

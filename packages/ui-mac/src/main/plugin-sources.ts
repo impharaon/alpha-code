@@ -15,6 +15,7 @@ import type { PackageGraphAnnotationsV1 } from "../shared/plugin-install"
 
 import { PLUGIN_SOURCE_REQUEST_TIMEOUT_MS, PLUGIN_SOURCE_DEADLINE_MS } from "../shared/plugin-source-timing"
 import { CODEPUPPY_GITHUB_RELAY_HOST } from "../shared/codepuppy-config"
+import { pluginMcpLoopback } from "@opencode/util/codepuppy-plugin-mcp"
 
 export type PluginSourceIdV1 = "catalog" | "claude-marketplace" | "codex-marketplace" | "opencode-npm" | "mcp-registry"
 export type SourceStatusV1 =
@@ -41,12 +42,21 @@ export type CandidateV1 = {
  */
 export function candidateRuntime(pkg: Pick<PluginPackageV2, "entries" | "secrets">): Pick<CandidateV1, "runs" | "needsLogin" | "setup" | "loopbackPorts"> {
   if (!pkg.entries.length) return {}
-  const hosted = pkg.entries.some((entry) => entry.kind === "cloud" || (entry.kind === "mcp" && entry.transport !== "stdio"))
+  // #2000 C5: an http / sse connector at this Mac's loopback address is an app's own local server, so it runs here.
+  const hosted = pkg.entries.some((entry) => entry.kind === "cloud" || (entry.kind === "mcp" && entry.transport !== "stdio" && !loopbackPort(entry)))
   const login = pkg.secrets.length > 0 || pkg.entries.some((entry) => entry.kind === "mcp" && entry.transport !== "stdio" && !!entry.oauth && entry.oauth.required)
   const local = pkg.entries.flatMap((entry) => (entry.kind === "mcp" && entry.transport === "stdio" ? [entry] : []))
   const setup = local.find((entry) => entry.setup)?.setup
-  const ports = local.find((entry) => entry.loopbackPorts?.length)?.loopbackPorts
+  const server = pkg.entries.map(loopbackPort).find((port) => port !== undefined)
+  const ports = local.find((entry) => entry.loopbackPorts?.length)?.loopbackPorts ?? (server ? [server] : undefined)
   return { runs: hosted ? "cloud" : "local", needsLogin: login, ...(setup ? { setup } : {}), ...(ports ? { loopbackPorts: [...ports] } : {}) }
+}
+/** #2000 C5: the port of an http / sse connector whose literal address is this Mac's loopback; undefined for any other entry. */
+function loopbackPort(entry: PluginPackageV2["entries"][number]): number | undefined {
+  if (entry.kind !== "mcp" || entry.transport === "stdio" || !entry.url.every((part) => typeof part === "string")) return
+  const text = entry.url.join("")
+  const url = URL.canParse(text) ? new URL(text) : undefined
+  return url && pluginMcpLoopback(url) ? Number(url.port) || (url.protocol === "https:" ? 443 : 80) : undefined
 }
 export type SourceSearchResultV1 = { searchId: string; query: string; sources: SourceStatusV1[]; candidates: CandidateV1[] }
 export const PLUGIN_SOURCE_ORDER: readonly PluginSourceIdV1[] = ["catalog", "claude-marketplace", "codex-marketplace", "opencode-npm", "mcp-registry"]
@@ -146,7 +156,10 @@ export type ResolvedInstallSourceV1 = Exclude<InstallSourceRefV1, { kind: "folde
  */
 export function packageConnects(pkg: Pick<PluginPackageV2, "entries">, name: string): InstallConnectsV1[] {
   const local = pkg.entries.flatMap((entry) => (entry.kind === "mcp" && entry.transport === "stdio" ? [entry] : []))
-  return local.flatMap((entry) => (entry.loopbackPorts?.length ? [{ name: entry.setup?.app?.name ?? (local.length === 1 ? name : entry.sourceName), ports: [...entry.loopbackPorts] }] : []))
+  const declared = local.flatMap((entry) => (entry.loopbackPorts?.length ? [{ name: entry.setup?.app?.name ?? (local.length === 1 ? name : entry.sourceName), ports: [...entry.loopbackPorts] }] : []))
+  // #2000 C5: an app's own local server (an http / sse connector at this Mac's loopback address) is reached on its URL's port.
+  const servers = pkg.entries.flatMap((entry) => { const port = loopbackPort(entry); return port && entry.kind === "mcp" ? [{ entry, port }] : [] })
+  return [...declared, ...servers.map(({ entry, port }) => ({ name: local.length + servers.length === 1 ? name : entry.sourceName, ports: [port] }))]
 }
 /**
  * #2000: a declaration goes on the package's one local connector entry, so the installed launch — and only that launch — is granted
@@ -190,8 +203,8 @@ export type InstallSubjectPublisherV1 = "codepuppy" | "official" | "community"
 const INSTALL_SUBJECT_PUBLISHERS: readonly InstallSubjectPublisherV1[] = ["codepuppy", "official", "community"]
 export type InstallSubjectContentsV1 = { connectors?: number; skills?: number; agents?: number; commands?: number; tools?: number }
 export type InstallSubjectNeedV1 = "sign-in" | "key"
-/** 目录包里会装上的连接器 / 技能 / 助手 / 命令与它列出的工具数,装完要登录还是要填密钥,以及出品方;读不到包 ⇒ 不写。 */
-function catalogInstallFacts(pkg: CatalogContents | undefined): Pick<InstallSubjectV1, "contents" | "needs" | "publisher"> {
+/** 安装计划里那份包(目录包,或任一来源转换来的包)会装上的连接器 / 技能 / 助手 / 命令与它列出的工具数,装完要登录还是要填密钥,以及出品方;读不到包 ⇒ 不写。 */
+function packageInstallFacts(pkg: CatalogContents | undefined): Pick<InstallSubjectV1, "contents" | "needs" | "publisher"> {
   if (!pkg) return {}
   const count = (kind: string) => pkg.entries.filter((entry) => entry.kind === kind).length
   const counted: [keyof InstallSubjectContentsV1, number][] = [["connectors", count("mcp")], ["skills", count("skill")], ["agents", count("agent")], ["commands", count("command")], ["tools", pkg.presentation?.tools?.length ?? 0]]
@@ -610,7 +623,7 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
         if (row) {
           const { pkg, packageDigest } = await listingOf(row.id)
           const connects = pkg ? packageConnects(pkg, row.displayName) : []
-          const subject: InstallSubjectV1 = { name: row.displayName, source: "catalog", kind: row.kind, ...catalogInstallFacts(pkg), ...(connects.length ? { connects } : {}) }
+          const subject: InstallSubjectV1 = { name: row.displayName, source: "catalog", kind: row.kind, ...packageInstallFacts(pkg), ...(connects.length ? { connects } : {}) }
           return planned(subject, { kind: "catalog", catalogId: row.id, ...(packageDigest ? { packageDigest } : {}) })
         }
         if (!isCoordinate(ref)) return { ok: false, code: "unknown_entry" }
@@ -637,10 +650,11 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
         // A listing whose package cannot be read now has no ports to show; it is planned again when it installs.
         if (!pkg || !row || !packageDigest) return unplanned("listing")
         const connects = packageConnects(pkg, row.displayName)
-        return planned({ ...facts, listed: true, ...(connects.length ? { connects } : {}) }, { ...target, plan: { kind: "catalog", catalogId: plan.catalogId, packageDigest } })
+        return planned({ ...facts, listed: true, ...packageInstallFacts(pkg), ...(connects.length ? { connects } : {}) }, { ...target, plan: { kind: "catalog", catalogId: plan.catalogId, packageDigest } })
       }
+      // #2000 C8/C9: from any source, the card's contents and needs (key, sign-in) come from the package this plan installs.
       const connects = packageConnects(plan.converted.package, facts.name)
-      return planned({ ...facts, ...(connects.length ? { connects } : {}) }, { ...target, ...(plan.connector ? { connector: plan.connector } : {}), plan: { kind: "package", packageDigest: plan.packageDigest } })
+      return planned({ ...facts, ...packageInstallFacts(plan.converted.package), ...(connects.length ? { connects } : {}) }, { ...target, ...(plan.connector ? { connector: plan.connector } : {}), plan: { kind: "package", packageDigest: plan.packageDigest } })
     } catch { return { ok: false, code: "unavailable" } }
   }
   const catalogComparisons = (name: string, requestId?: string): Promise<CatalogComparison[]> => {

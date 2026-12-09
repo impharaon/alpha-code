@@ -1,16 +1,15 @@
-// 「计划」设置行(#shell-automations):时间、运行位置、项目、权限、完成后通知我。新建表单与任务详情的「设置」页共用;
-// 本机任务才有权限与通知(云端只带周期与任务内容)。
-import { onCleanup, Show } from "solid-js"
-import { Button, InlineNotice, SegmentedControl, Select, SettingRow, Switch, type SaveStatus } from "../../design-system"
+// 「计划」设置行(#shell-automations):时间、运行位置、项目、完成后通知我。新建表单与任务详情的「设置」页共用;
+// 本机任务才有通知(云端只带周期与任务内容)。定时任务一律按自动档运行(owner 2026-12-09),这里不选权限。
+import { Show } from "solid-js"
+import { Button, SegmentedControl, Select, SettingRow, Switch, type SaveStatus } from "../../design-system"
 import { t } from "../../i18n"
 import { DOM_OPTIONS, DOW_OPTIONS, frequencyOptions, intervalOptions, timeOptions, type Plan } from "./automation-plan"
 
 export type Execution = "local" | "cloud"
-export type Permission = "readonly" | "standard"
 
-export type PlanDraft = { plan: Plan; execution: Execution; projectDir: string; permission: Permission; notify: boolean }
+export type PlanDraft = { plan: Plan; execution: Execution; projectDir: string; notify: boolean }
 
-export type PlanRowKey = "time" | "execution" | "project" | "permission" | "notify"
+export type PlanRowKey = "time" | "execution" | "project" | "notify"
 
 /** 一行自己的保存状态(详情的「设置」页逐行自动保存;新建表单不传)。 */
 export type RowState = { status?: SaveStatus; error?: string; onRetry?: () => void }
@@ -104,66 +103,8 @@ export function PlanRows(props: {
         }
       />
       <Show when={props.draft.execution === "local"}>
-        <SettingRow
-          title="权限"
-          description={props.draft.permission === "standard" ? t("codepuppy.auto.permStandardNote") : t("codepuppy.auto.permNote")}
-          {...state("permission")}
-          control={
-            <Select
-              size="sm"
-              hideLabel
-              label="权限"
-              value={props.draft.permission}
-              options={[
-                { value: "readonly", label: t("codepuppy.auto.permReadonly"), icon: "eye" },
-                { value: "standard", label: t("codepuppy.auto.permStandard"), icon: "pencil" },
-              ]}
-              onChange={(permission) => permission !== props.draft.permission && props.onChange({ permission }, "permission")}
-            />
-          }
-        />
         <SettingRow title="完成后通知我" {...state("notify")} control={<Switch checked={props.draft.notify} onChange={(notify) => notify !== props.draft.notify && props.onChange({ notify }, "notify")} />} />
       </Show>
     </>
   )
-}
-
-/** 改成「自动」(可改文件、运行命令)前的确认:就地一条提示,「确定」才生效,「改回只读」退回。Esc 只收起这条确认。 */
-export function StandardConfirm(props: { onConfirm: () => void; onRevert: () => void; onDismiss: () => void }) {
-  return (
-    <div class="cp-auto-confirm" role="alertdialog" aria-label={t("codepuppy.auto.standardConfirm")} data-automation-standard-confirm ref={(element) => escapeOnly(element, props.onDismiss)}>
-      <InlineConfirm onConfirm={props.onConfirm} onRevert={props.onRevert} />
-    </div>
-  )
-}
-
-function InlineConfirm(props: { onConfirm: () => void; onRevert: () => void }) {
-  return (
-    <InlineNotice
-      tone="warning"
-      actions={
-        <>
-          <Button size="sm" variant="secondary" onClick={() => props.onRevert()}>
-            {t("codepuppy.auto.standardConfirmRevert")}
-          </Button>
-          <Button size="sm" variant="primary" onClick={() => props.onConfirm()}>
-            {t("codepuppy.auto.standardConfirmOk")}
-          </Button>
-        </>
-      }
-    >
-      {t("codepuppy.auto.standardConfirm")}
-    </InlineNotice>
-  )
-}
-
-/** 确认在场时 Esc 先归它(捕获阶段先于页面的 Esc),页面不跟着退出。 */
-function escapeOnly(_element: HTMLElement, dismiss: () => void) {
-  const onKey = (event: KeyboardEvent) => {
-    if (event.key !== "Escape" || event.defaultPrevented) return
-    event.preventDefault()
-    dismiss()
-  }
-  document.addEventListener("keydown", onKey, true)
-  onCleanup(() => document.removeEventListener("keydown", onKey, true))
 }

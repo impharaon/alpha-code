@@ -1,4 +1,4 @@
-// 自动化(定时任务)实体 —— REQ-021 全期共用形状(A1 只消费其中本地只读子集)。
+// 自动化(定时任务)实体 —— REQ-021 全期共用形状。本机运行一律用自动档助手(owner 2026-12-09),任务里不存档位。
 // 落盘:<current-environment-root>/automations/<id>.json(main/codepuppy-automations.ts);运行记录写目标项目
 // .codepuppy/runs/auto-<id>-<ts>/(ADR-019 schema)。跨 bundle 共享类型与默认值,载体消费 schema 权威。
 
@@ -9,6 +9,7 @@ import {
   type AutomationAgentID,
   type UnattendedDenial,
 } from "@opencode/schema/codepuppy-unattended"
+import { MODERATION_BLOCKED_REASON } from "./moderation-keywords"
 
 /** 调度形状。tz 字段 A1 只存不算(计算用系统本地时区,ADR-022 §边界)。 */
 export type AutomationSchedule =
@@ -29,15 +30,19 @@ export type AutomationRunTarget =
   | { kind: "cloud-job"; jobId: string }
 
 /**
- * 这次运行停在哪一步(SPEC-unattended-run-permissions BR-06,设计 §4.4):调度器从运行会话投影出的结构化原因。
- * summary 与运行表那一行都用 `automationRunBlockCopy` 的同一句话(规格文案的唯一出处在 schema);界面不读 summary。
+ * 这次运行停在哪一步(SPEC-unattended-run-permissions BR-06,设计 §4.4):调度器从运行会话投影出的结构化原因;
+ * 内容安全审核在发出之前拦下的那次是 `moderation`。summary 与运行表那一行都用 `automationRunBlockCopy` 的同一句话
+ * (拒绝与补充信息的文案唯一出处在 schema);界面不读 summary。
  */
 export type AutomationRunBlock =
   | { kind: "denied"; reason: UnattendedDenial["reason"]; tool: string }
   | { kind: "elicitation"; connector: string }
+  | { kind: "moderation" }
 
 export function automationRunBlockCopy(block: AutomationRunBlock): string {
-  return block.kind === "denied" ? unattendedDenialCopy(block.reason, block.tool) : elicitationCopy(block.connector)
+  if (block.kind === "denied") return unattendedDenialCopy(block.reason, block.tool)
+  if (block.kind === "elicitation") return elicitationCopy(block.connector)
+  return `这条任务没有发出去:${MODERATION_BLOCKED_REASON}。修改任务内容后可以重新运行。`
 }
 
 export interface AutomationRunRecord {
@@ -64,8 +69,6 @@ export interface AutomationTask {
   schedule: AutomationSchedule
   target: {
     projectDir: string
-    /** 引擎 agent 名;A1 恒为 "codepuppy-automation"(readonly 档)。 */
-    agent: string
     /** "providerID/modelID" 形式;缺省用引擎默认模型。 */
     model?: string
   }
@@ -73,7 +76,6 @@ export interface AutomationTask {
   execution: "local" | "cloud" // cloud = A3(REQ-025):B 侧 schedule,app 不在线也执行
   /** A3:B 侧 schedule id(execution:cloud 时存在;删除/启停随任务同步到 B)。 */
   cloudScheduleId?: string
-  permissionProfile: "readonly" | "standard" // A1 恒 readonly;standard 归 A2
   budget: { maxDurationMin: number }
   overlapPolicy: "skip"
   catchUpPolicy: "skip"
@@ -90,7 +92,6 @@ export interface AutomationTask {
 /**
  * 任务详情里一行的改动(逐行自动保存)。只带这一行改了什么;main 在自动化改动队列里把它叠到写盘这一刻的那条任务上,
  * 不拿 renderer 手里的旧副本整条写回(否则前一行还在等平台时改的后一行会把前一行改回去)。
- * `permission` 连带决定无人值守用哪个助手(只读 / 可改文件)。
  */
 export type AutomationEdit = {
   name?: string
@@ -98,7 +99,6 @@ export type AutomationEdit = {
   schedule?: AutomationSchedule
   execution?: "local" | "cloud"
   projectDir?: string
-  permission?: "readonly" | "standard"
   notify?: boolean
   maxDurationMin?: number
 }
@@ -109,7 +109,7 @@ export type AutomationEdit = {
  * 桌面传输伪码不带这个前缀,三个域结构上不相交。renderer 的文案表以本类型为键,漏一个码 typecheck 即红。
  */
 export type AutomationStoreErrorCode =
-  | "automation-invalid" // 面板结构上发不出的形状(id / execution / permissionProfile / 非对象)
+  | "automation-invalid" // 面板结构上发不出的形状(id / execution / 非对象)
   | "automation-name-invalid"
   | "automation-prompt-invalid"
   | "automation-project-dir-invalid" // 非绝对路径 / 不存在 / 不是目录
@@ -161,8 +161,9 @@ export const AUTOMATION_DEFAULTS = {
   historyKeep: 30,
   /** interval 下限(防打点风暴;cap 之外的第二道)。 */
   minIntervalMinutes: 5,
+  /** 只读档 agent:定时任务不再用它(owner 2026-12-09),引擎注入与时间线标签仍认得这个名字。 */
   agent: automationAgents.find((agent) => AUTOMATION_PROFILES[agent] === "readonly")!,
-  /** A2:standard(可写)档 agent。 */
+  /** 自动档 agent:本机运行一律用它(owner 2026-12-09)。 */
   agentStandard: automationAgents.find((agent) => AUTOMATION_PROFILES[agent] === "standard")!,
   /** A2:连败熔断阈值(连续 failed/timeout 次数)。 */
   failureBreaker: 3,
@@ -180,11 +181,9 @@ export function applyAutomationEdit(task: AutomationTask, edit: AutomationEdit):
     ...(change.prompt !== undefined ? { prompt: change.prompt } : {}),
     ...(change.schedule !== undefined ? { schedule: change.schedule } : {}),
     ...(change.execution !== undefined ? { execution: change.execution } : {}),
-    ...(change.permission !== undefined ? { permissionProfile: change.permission } : {}),
     target: {
       ...task.target,
       ...(change.projectDir !== undefined ? { projectDir: change.projectDir } : {}),
-      ...(change.permission !== undefined ? { agent: change.permission === "standard" ? AUTOMATION_DEFAULTS.agentStandard : AUTOMATION_DEFAULTS.agent } : {}),
     },
     ...(change.notify !== undefined ? { notify: { ...task.notify, system: change.notify } } : {}),
     ...(change.maxDurationMin !== undefined ? { budget: { ...task.budget, maxDurationMin: change.maxDurationMin } } : {}),

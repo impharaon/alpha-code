@@ -59,10 +59,9 @@ const text = (node: Element | null | undefined) => node?.textContent?.replace(/\
 const SHELL_TASK = {
   nlText: "",
   schedule: { kind: "cron", expr: "0 9 * * *" },
-  target: { projectDir: "/Users/me/app", agent: "codepuppy-automation" },
+  target: { projectDir: "/Users/me/app" },
   prompt: "检查 TODO",
   execution: "local",
-  permissionProfile: "readonly",
   budget: { maxDurationMin: 15 },
   overlapPolicy: "skip",
   catchUpPolicy: "skip",

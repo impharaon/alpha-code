@@ -224,14 +224,8 @@ export function initModerationKeywords(deps: ModerationKeywordDeps): ModerationK
   return active
 }
 
-/**
- * 自动化侧命中时说的那半句。与界面上那条提示用**同一个说法**(已批稿 §4:「没有通过内容安全
- * 审核」是产品里已经在用的词,时间线空回合行也是它)—— 两处说法不一致,用户会以为是两件事。
- *
- * 界面上是完整两句;这里是写进 `status.json` 的摘要与自动化解析的失败原因,所以只取承重的那半句,
- * 由调用点按各自的语境补上框。**不写「违规」「禁止」**,理由同已批稿 §4。
- */
-export const MODERATION_BLOCKED_REASON = "没有通过内容安全审核"
+// 自动化侧命中时说的那半句定义在 shared(运行表那一行也要用它)。
+export { MODERATION_BLOCKED_REASON } from "../shared/moderation-keywords"
 
 /** 主进程侧的唯一查询点。表不在、没初始化、或匹配本身抛了 ⇒ `false`。 */
 export function moderationBlocks(text: string): boolean {

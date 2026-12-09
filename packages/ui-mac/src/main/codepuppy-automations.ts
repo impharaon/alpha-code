@@ -43,10 +43,8 @@ export function validateAutomation(task: AutomationTask): AutomationStoreRefusal
   } catch {
     return refuse("automation-project-dir-invalid", "projectDir not found")
   }
-  // A1 恒 local;A2(REQ-024)放开 standard 可写档(cloud 仍归 A3/REQ-025)。
+  // 本机运行一律用自动档助手(owner 2026-12-09),任务里没有档位一项。
   if (task.execution !== "local" && task.execution !== "cloud") return refuse("automation-invalid", "execution must be local | cloud")
-  if (task.permissionProfile !== "readonly" && task.permissionProfile !== "standard")
-    return refuse("automation-invalid", "permissionProfile must be readonly | standard")
   const s = task.schedule
   if (!s || typeof s !== "object") return refuse("automation-schedule-invalid", "invalid schedule")
   if (s.kind === "cron") {

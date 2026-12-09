@@ -4,10 +4,10 @@
 // 全局并发 1,overlap skip 记账;dailyRunCap(默认 24/日,跨重启持久)。
 //
 // 执行链只走 SDK(ADR-002):session.create(标题「⏱ 自动化 · <name>」)→ session.prompt
-// (agent=codepuppy-automation readonly 档,阻塞到回复完成)→ 最终回复落 report.md + status.json
+// (一律用自动档助手,不读任务里存过的档位,owner 2026-12-09;阻塞到回复完成)→ 最终回复落 report.md + status.json
 // 进目标项目 .codepuppy/runs/auto-<id>-<ts>/(codepuppy-workdir 守卫)。超 maxDurationMin 中断(abort)。
 
-import { AUTOMATION_PROFILES, type AutomationAgentID } from "@opencode/schema/codepuppy-unattended"
+import { AUTOMATION_PROFILES } from "@opencode/schema/codepuppy-unattended"
 import { readAutomationDenial } from "./automation-run-outcome"
 import { watchAutomationElicitations } from "./automation-elicitation"
 import { SessionMessage } from "@opencode/schema/session-message"
@@ -24,7 +24,7 @@ import { getAutomation, listAutomations, readAutomationState, saveAutomation, wr
 import { writeRunFiles } from "./codepuppy-workdir"
 import { saveVisibleOutputs } from "./codepuppy-user-workspace"
 import { getLogger } from "./logging"
-import { moderationBlocks, MODERATION_BLOCKED_REASON } from "./moderation-keywords"
+import { moderationBlocks } from "./moderation-keywords"
 
 export interface AutomationServerInfo {
   url: string
@@ -301,7 +301,10 @@ async function executeTask(task: AutomationTask): Promise<AutomationRunRecord> {
   // `#1667`(清点表 S6 / S9):OpenCode 2 的客户端;口令由 engineClient 补成 Basic 头(I8:只在 main 里)。
   const engine = (client = engineClient(server))
   const directory = task.target.projectDir
-  const profile = AUTOMATION_PROFILES[task.target.agent as AutomationAgentID] ?? "none"
+  // owner 2026-12-09「定时任务全部按照 自动 档。」:每次运行都用自动档助手,任务文件里存过的档位不读。
+  const agent = AUTOMATION_DEFAULTS.agentStandard
+  const profile = AUTOMATION_PROFILES[agent]
+  let moderated = false
 
   let timedOut = false
   let elicitation: ReturnType<typeof watchAutomationElicitations> | undefined
@@ -320,15 +323,17 @@ async function executeTask(task: AutomationTask): Promise<AutomationRunRecord> {
     // 已批稿 §3「自动化」一行:**不产生任何界面元素** —— 这一刻没有人在屏幕前。它落进那次
     // 运行的 `status.json`,与超时、引擎报错走同一条既有失败路径(下面的 catch),摘要用
     // 与界面上同一句人话。查在 `session.create` 之前:拦下的这次不该留下一个空会话。
-    if (moderationBlocks(task.prompt))
-      throw new Error(`这条任务没有发出去:${MODERATION_BLOCKED_REASON}。修改任务内容后可以重新运行。`)
+    if (moderationBlocks(task.prompt)) {
+      moderated = true
+      throw new Error(automationRunBlockCopy({ kind: "moderation" }))
+    }
     // 2.x 的 agent / 模型挂在会话上(prompt 的载荷里没有这两格),建会话时一并给。
     const model = parseModel(task.target.model)
     const created = await engine.session.create(
       {
         location: { directory },
         title: `⏱ 自动化 · ${task.name}`,
-        agent: task.target.agent,
+        agent,
         ...(model ? { model: { providerID: model.providerID, id: model.modelID } } : {}),
       },
       { signal: controller.signal },
@@ -336,7 +341,7 @@ async function executeTask(task: AutomationTask): Promise<AutomationRunRecord> {
     sessionID = created.id
 
     const promptID = SessionMessage.ID.create()
-    if (!await unattendedRuns.register(sessionID, { agent: task.target.agent, promptID }, controller.signal)) {
+    if (!await unattendedRuns.register(sessionID, { agent, promptID }, controller.signal)) {
       await engine.session.remove({ sessionID }).catch(() => {})
       return { at, status: "failed", summary: "automation run not ready", reasonCode: "automation-run-not-ready" }
     }
@@ -375,11 +380,13 @@ async function executeTask(task: AutomationTask): Promise<AutomationRunRecord> {
     await elicitation?.stop()
     const denial = !timedOut && !stopped && sessionID ? await readAutomationDenial(engine, sessionID, profile, controller.signal) : undefined
     const status = timedOut ? "timeout" : stopped ? "stopped" : "failed"
-    const blocked: AutomationRunBlock | undefined = denial
-      ? { kind: "denied", reason: denial.reason, tool: denial.tool }
-      : !timedOut && !stopped && elicitation?.connector
-        ? { kind: "elicitation", connector: elicitation.connector }
-        : undefined
+    const blocked: AutomationRunBlock | undefined = moderated
+      ? { kind: "moderation" }
+      : denial
+        ? { kind: "denied", reason: denial.reason, tool: denial.tool }
+        : !timedOut && !stopped && elicitation?.connector
+          ? { kind: "elicitation", connector: elicitation.connector }
+          : undefined
     const summary = timedOut
       ? `超过 ${task.budget.maxDurationMin} 分钟,已中断`
       : stopped

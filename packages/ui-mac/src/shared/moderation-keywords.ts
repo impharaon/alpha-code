@@ -76,3 +76,12 @@ export function parseKeywordPayload(value: unknown): ModerationKeyword[] | undef
   }
   return parsed
 }
+
+/**
+ * 自动化侧命中时说的那半句。与界面上那条提示用**同一个说法**(已批稿 §4:「没有通过内容安全
+ * 审核」是产品里已经在用的词,时间线空回合行也是它)—— 两处说法不一致,用户会以为是两件事。
+ *
+ * 界面上是完整两句;这里是写进 `status.json` 的摘要、运行表那一行与自动化解析的失败原因,所以只取承重的那半句,
+ * 由调用点按各自的语境补上框。**不写「违规」「禁止」**,理由同已批稿 §4。
+ */
+export const MODERATION_BLOCKED_REASON = "没有通过内容安全审核"

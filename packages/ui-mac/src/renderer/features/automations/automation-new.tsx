@@ -11,17 +11,17 @@ import { Badge, Button, FilterBar, FilterChip, Icon, InlineNotice, PageScaffold,
 import { t } from "../../i18n"
 import type { AuthState } from "../../../preload/types"
 import { DEFAULT_PLAN, planFromSchedule, scheduleFromPlan, upcomingLabel, upcomingRuns } from "./automation-plan"
-import { PlanRows, StandardConfirm, type PlanDraft } from "./automation-plan-rows"
+import { PlanRows, type PlanDraft } from "./automation-plan-rows"
 
-type Template = { name: string; icon: IconName; text: string; permission?: "standard" }
+type Template = { name: string; icon: IconName; text: string }
 
-/** #shell-automations 的四个模板 + 既有的「每日总结」(写当天的 Journal,要可改文件)。 */
+/** #shell-automations 的四个模板 + 既有的「每日总结」(写当天的 Journal)。 */
 const templates = (): Template[] => [
   { name: "每日站会摘要", icon: "message", text: "每个工作日早上 9 点，汇总昨天合并的拉取请求和还没关闭的议题" },
   { name: "依赖安全巡检", icon: "shield-check", text: "每天凌晨 2 点，检查本项目依赖里有没有已知的安全漏洞，列出需要升级的包" },
   { name: "竞品周报", icon: "globe", text: "每周五下午 6 点，整理竞品这一周的更新和新闻，写成一份周报" },
   { name: "清理临时分支", icon: "git-branch", text: "每周一早上 9 点，列出已经合并、可以删除的临时分支" },
-  { name: t("codepuppy.auto.tplDailyName"), icon: "notebook", text: `每天晚上 9 点，${t("codepuppy.auto.tplDailyPrompt")}`, permission: "standard" },
+  { name: t("codepuppy.auto.tplDailyName"), icon: "notebook", text: `每天晚上 9 点，${t("codepuppy.auto.tplDailyPrompt")}` },
 ]
 
 /** AI 识别出的名称、周期与指令(只对识别时那一句有效;句子一改就作废)。 */
@@ -33,12 +33,11 @@ export function AutomationNewForm(props: { onCreated: (id: string) => void; onCa
 
   const [text, setText] = createSignal("")
   const [templateName, setTemplateName] = createSignal<string>()
-  const [draft, setDraft] = createSignal<PlanDraft>({ plan: DEFAULT_PLAN, execution: "local", projectDir: "", permission: "readonly", notify: true })
+  const [draft, setDraft] = createSignal<PlanDraft>({ plan: DEFAULT_PLAN, execution: "local", projectDir: "", notify: true })
   const [recognized, setRecognized] = createSignal<Recognized>()
   const [recognizing, setRecognizing] = createSignal(false)
   const [error, setError] = createSignal("")
   const [saving, setSaving] = createSignal(false)
-  const [confirming, setConfirming] = createSignal(false)
 
   void window.api
     .workspaceDefaultDir()
@@ -59,7 +58,6 @@ export function AutomationNewForm(props: { onCreated: (id: string) => void; onCa
   const useTemplate = (template: Template) => {
     hear(template.text)
     setTemplateName(template.name)
-    setDraft((current) => ({ ...current, permission: template.permission ?? "readonly" }))
   }
 
   const current = () => {
@@ -92,23 +90,20 @@ export function AutomationNewForm(props: { onCreated: (id: string) => void; onCa
     if (dir) setDraft((value) => ({ ...value, projectDir: dir }))
   }
 
-  const create = async (acknowledged = false) => {
+  const create = async () => {
     setError("")
     const { prompt, name } = current()
     if (!prompt.trim()) return setError(t("codepuppy.auto.errPrompt"))
     if (!draft().projectDir) return setError(t("codepuppy.auto.errDir"))
-    // 「自动」档(无人值守可改文件、运行命令)先在表单里确认一次。
-    if (draft().execution === "local" && draft().permission === "standard" && !acknowledged) return setConfirming(true)
     const value = draft()
     const task: AutomationTask = {
       id: `auto-${crypto.randomUUID().slice(0, 8)}`,
       name: name.trim(),
       nlText: text().trim(),
       schedule: scheduleFromPlan(value.plan),
-      target: { projectDir: value.projectDir, agent: value.permission === "standard" ? AUTOMATION_DEFAULTS.agentStandard : AUTOMATION_DEFAULTS.agent },
+      target: { projectDir: value.projectDir },
       prompt: prompt.trim(),
       execution: value.execution,
-      permissionProfile: value.permission,
       budget: { maxDurationMin: AUTOMATION_DEFAULTS.maxDurationMin },
       overlapPolicy: "skip",
       catchUpPolicy: "skip",
@@ -153,10 +148,7 @@ export function AutomationNewForm(props: { onCreated: (id: string) => void; onCa
       <SettingGroup title="计划">
         <PlanRows
           draft={draft()}
-          onChange={(patch) => {
-            setDraft((value) => ({ ...value, ...patch }))
-            if (patch.permission === "readonly") setConfirming(false)
-          }}
+          onChange={(patch) => setDraft((value) => ({ ...value, ...patch }))}
           onPickProject={() => void pickProject()}
           signedIn={auth().status === "logged-in"}
           platformMode={auth().status === "logged-in" && auth().mode === "platform"}
@@ -175,19 +167,6 @@ export function AutomationNewForm(props: { onCreated: (id: string) => void; onCa
             )}
           </For>
         </div>
-      </Show>
-      <Show when={confirming()}>
-        <StandardConfirm
-          onConfirm={() => {
-            setConfirming(false)
-            void create(true)
-          }}
-          onRevert={() => {
-            setConfirming(false)
-            setDraft((value) => ({ ...value, permission: "readonly" }))
-          }}
-          onDismiss={() => setConfirming(false)}
-        />
       </Show>
       <Show when={error()}>
         <div class="cp-auto-error" data-automation-error>

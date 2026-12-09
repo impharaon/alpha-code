@@ -2,13 +2,14 @@ import { basename, resolve } from "node:path"
 import { scanPackageManagerSource, resolvePackageManagerWord, shellName, shellPs } from "virtual:codepuppy-shell-scan"
 import type { ShellPrivateInput } from "@opencode/plugin/codepuppy-package-manager"
 import type { PackageManagerSyntax } from "../src/shared/package-manager-syntax"
-import { isGlobalPackageInstall } from "../src/shared/software-install-command"
+import { isGlobalPackageInstall, staticWord } from "../src/shared/software-install-command"
 
 export type PackageManagerAssignment = { name: string; value: string; origin: "prefix" | "export"; start: number; end: number }
 export type PackageManagerCommand = {
   /**
    * `homebrew`: brew doing package-manager work; `addon`: an installed connector's declared add-on install command (U-53);
-   * `install`: another manager's global install (pipx, npm -g, gem, cargo, uv tool …), run with the user's own tool (C1).
+   * `install`: another manager's global install (C1); main runs it only with this call's approval and an installer protected the way
+   * brew is (src/main/package-installer.ts), otherwise it keeps the fence.
    */
   kind: "homebrew" | "addon" | "install"
   nodeID: string; start: number; end: number; program: string; argv: readonly string[]; cwd: string
@@ -171,7 +172,7 @@ export function planPackageManagerExecution(input: {
     // shared/software-install-command.ts; brew keeps its own block above), word for word as written: plain words only (no
     // expansion, no glob), no prefix assignment, wrapper or precommand, and no variable the command itself exported. What runs
     // is exactly what the card showed. Anything else stays fenced.
-    const literal = leaf.words.map((raw) => literalWord(raw.raw))
+    const literal = leaf.words.map((raw) => staticWord(raw.raw))
     if (leaf.command === 0 && leaf.builtin === 0 && literal.every((word) => word !== undefined) && node.cwd && plans.at(-1)?.nodeID !== `node-${leaf.words[0]?.start}`
       && node.assignments.every(({ name }) => name === "PWD" || name === "OLDPWD")) {
       const words = literal as string[]
@@ -316,10 +317,4 @@ export function packageManagerExecutionSource(input: {
 }
 
 /** A word that is its own value: plain characters, or one single-quoted string. */
-function literalWord(raw: string): string | undefined {
-  if (/^[\w@%+=:,./-]+$/.test(raw)) return raw
-  const quoted = /^'([^']*)'$/.exec(raw)
-  return quoted ? quoted[1] : undefined
-}
-
 function shellQuote(value: string) { return `'${value.replaceAll("'", "'\\''")}'` }

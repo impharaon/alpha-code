@@ -36,43 +36,102 @@ function positionals(manager: string, args: readonly string[]): string[] {
   return out
 }
 
-export function isGlobalPackageInstall([name = "", ...args]: readonly string[]): boolean {
+/** The manager a global install runs with (`pip` for pip, pip3 and `python -m pip`), or undefined when the words are not one. */
+export function globalInstallManager([name = "", ...args]: readonly string[]): string | undefined {
   const manager = name === "pip3" ? "pip" : name
   const [verb, next] = positionals(manager, args)
-  // `-g`, also inside a cluster of the manager's single-letter flags (`-gD`); `--location global` in either spelling.
-  const short = SHORT_FLAGS[manager] ?? "g"
-  const global = args.some(
-    (arg, index) =>
-      arg === "--global" ||
-      (/^-[A-Za-z]+$/.test(arg) && arg.includes("g") && [...arg.slice(1)].every((letter) => short.includes(letter))) ||
-      arg === "--location=global" ||
-      ((arg === "--location" || arg === "-L") && args[index + 1] === "global"),
-  )
+  const global = globalMode(manager, args)
   switch (manager) {
     case "brew":
-      return verb === "install" || verb === "instal" || verb === "reinstall"
+      return verb === "install" || verb === "instal" || verb === "reinstall" ? manager : undefined
     case "npm":
-      return NPM_INSTALL.has(verb ?? "") && global
+      return NPM_INSTALL.has(verb ?? "") && global ? manager : undefined
     case "pnpm":
     case "bun":
-      return (verb === "add" || verb === "install" || verb === "i") && global
+      return (verb === "add" || verb === "install" || verb === "i") && global ? manager : undefined
     case "yarn":
-      return verb === "global" && next === "add"
+      return verb === "global" && next === "add" ? manager : undefined
     case "uv":
-      return verb === "tool" && next === "install"
+      return verb === "tool" && next === "install" ? manager : undefined
     case "pip":
-      return verb === "install" && args.includes("--user")
+      return verb === "install" && args.includes("--user") ? manager : undefined
     case "python":
     case "python3":
-      return args[0] === "-m" && args[1] === "pip" && isGlobalPackageInstall(["pip", ...args.slice(2)])
+      return args[0] === "-m" && args[1] === "pip" ? globalInstallManager(["pip", ...args.slice(2)]) : undefined
     case "pipx":
     case "go":
     case "cargo":
     case "gem":
     case "port":
     case "mas":
-      return verb === "install"
+      return verb === "install" ? manager : undefined
     default:
-      return false
+      return undefined
   }
+}
+
+export function isGlobalPackageInstall(words: readonly string[]): boolean {
+  return globalInstallManager(words) !== undefined
+}
+
+/**
+ * Global mode as the manager resolves it (npm's own reading): the last of `-g` (also in a flag cluster) / `--global[=true]` and
+ * `--no-global` / `--global=false` wins, `--location global` (`-L`, `=`) also makes it global, and after `--` nothing is an option.
+ */
+function globalMode(manager: string, args: readonly string[]): boolean {
+  const short = SHORT_FLAGS[manager] ?? "g"
+  let global = false
+  let location: string | undefined
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index]!
+    if (arg === "--") break
+    if (arg === "--global" || arg === "--global=true") global = true
+    else if (arg === "--no-global" || arg === "--global=false") global = false
+    else if (/^-[A-Za-z]+$/.test(arg) && arg.includes("g") && [...arg.slice(1)].every((letter) => short.includes(letter))) global = true
+    else if (arg.startsWith("--location=")) location = arg.slice("--location=".length)
+    else if (arg === "--location" || arg === "-L") location = args[++index]
+    else if (VALUE_OPTIONS[manager]?.has(arg)) index += 1
+  }
+  return global || location === "global"
+}
+
+/**
+ * A shell word's value when the shell would pass it unchanged — no expansion, substitution, glob, brace or tilde — or undefined.
+ * Plain characters, `\`-escapes, single quotes, and double quotes without `$` or a backquote (inside them `\` escapes only
+ * `$`, a backquote, `"` and `\`, as bash reads them). One decoder for the approval card's matching (ext policy) and for main's
+ * planner, so the command approved and the command run outside the fence are read the same way.
+ */
+export function staticWord(raw: string): string | undefined {
+  let value = ""
+  let index = 0
+  while (index < raw.length) {
+    const char = raw[index]!
+    if (char === "'") {
+      const end = raw.indexOf("'", index + 1)
+      if (end < 0) return undefined
+      value += raw.slice(index + 1, end)
+      index = end + 1
+    } else if (char === '"') {
+      index += 1
+      for (;;) {
+        const inner = raw[index]
+        if (inner === undefined || inner === "$" || inner === "`") return undefined
+        index += 1
+        if (inner === '"') break
+        if (inner !== "\\") { value += inner; continue }
+        const escaped = raw[index]
+        if (escaped === undefined || escaped === "\n") return undefined
+        if ("$`\"\\".includes(escaped)) { value += escaped; index += 1 } else value += "\\"
+      }
+    } else if (char === "\\") {
+      const escaped = raw[index + 1]
+      if (escaped === undefined || escaped === "\n") return undefined
+      value += escaped
+      index += 2
+    } else if (/[\w@%+=:,./-]/.test(char)) {
+      value += char
+      index += 1
+    } else return undefined
+  }
+  return value
 }

@@ -21,10 +21,12 @@ import {
 } from "./codepuppy-sidecar-messages"
 
 test("prepared package-manager wire accepts only host identity and private binary input", () => {
-  const input = { fenced: true as const, shellID: "sh_1", sessionID: "ses_1", messageID: "msg_1", callID: "call_1", command: "brew --prefix", cwd: "/project", shell: "/bin/sh" }
+  // #2000 C1: the approval evidence is word lists; anything else is not an authorization.
+  const input = { fenced: true as const, shellID: "sh_1", sessionID: "ses_1", messageID: "msg_1", callID: "call_1", command: "brew --prefix", cwd: "/project", shell: "/bin/sh", approvedCommands: [["pipx", "install", "cowsay"]] }
   const request = buildPackageManagerControlRequest(1, { op: "authorize", input })
   expect(parseCodePuppySidecarInbound(request)).toEqual(request)
-  for (const forged of [{ ...input, env: {} }, { ...input, approved: true }, { ...input, callID: undefined }]) expect(parseCodePuppySidecarInbound({ ...request, request: { op: "authorize", input: forged } })).toBeUndefined()
+  const { approvedCommands: _, ...unapproved } = input
+  for (const forged of [{ ...input, env: {} }, { ...input, approved: true }, { ...input, callID: undefined }, unapproved, { ...input, approvedCommands: [[]] }, { ...input, approvedCommands: ["pipx install cowsay"] }, { ...input, approvedCommands: [["pipx", 1]] }]) expect(parseCodePuppySidecarInbound({ ...request, request: { op: "authorize", input: forged } })).toBeUndefined()
   const lease = { executionID: "execution", nodes: [{ nodeID: "node" }], helperService: "service", executionSource: "source", shellPrivateInput: { fd: 3, data: new Uint8Array([10]) } }
   const reply = buildPackageManagerControlReply(1, { ok: true, lease })
   expect(parsePackageManagerControlReply(reply)).toEqual(reply)

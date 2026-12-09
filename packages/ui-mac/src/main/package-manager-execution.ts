@@ -2,12 +2,13 @@ import { egressProxyEnvFor } from "./network-egress-upstream"
 import { withEgressProxyEnv } from "./sidecar-env"
 import { randomBytes, randomUUID, createHash, timingSafeEqual } from "node:crypto"
 import { spawn, type ChildProcess } from "node:child_process"
-import { accessSync, constants, realpathSync, statSync } from "node:fs"
-import { dirname, isAbsolute, join } from "node:path"
+import { realpathSync } from "node:fs"
+import { dirname, join } from "node:path"
 import type { IncomingMessage, ServerResponse } from "node:http"
 import { planPackageManagerExecution, packageManagerExecutionSource, type PackageManagerCommand } from "../../engine/package-manager-plan"
-import type { PackageManagerExecutionLease, PreparedShellExecution } from "@opencode/plugin/codepuppy-package-manager"
+import type { PackageManagerAuthorization, PackageManagerExecutionLease } from "@opencode/plugin/codepuppy-package-manager"
 import { resolveHomebrewExecutable, type HomebrewInstallation } from "./homebrew-installation"
+import { resolveInstallerLaunch } from "./package-installer"
 import { loadPackageManagerNative, packageManagerHelperPath, type BoundShellProcess, type PackageManagerNative, type NativeHelperPeer, type PackageManagerNodeClaim, type PackageManagerNodeGrant } from "./package-manager-helper"
 import type { PackageManagerCancelReason, PackageManagerControlHandler } from "./codepuppy-sidecar-messages"
 import type { LauncherEnvironment } from "../../../util/src/codepuppy-connector-launch"
@@ -79,11 +80,14 @@ export function openPackageManagerGeneration(input: {
   }
 }
 
-function authorizePackageManagerExecution(input: PreparedShellExecution, generation: Generation): PackageManagerExecutionLease {
+function authorizePackageManagerExecution(input: PackageManagerAuthorization, generation: Generation): PackageManagerExecutionLease {
   const executionID = randomUUID()
   const env = Object.freeze({ ...generation.env })
+  // #2000 C1 review: a global install or a declared add-on command leaves the fence only when this call's approval (the card, or a
+  // saved 「始终允许」) covers it word for word; with none — an unattended run, a tier that never asks — it keeps the fence.
+  const approved = (plan: PackageManagerCommand) => plan.kind === "homebrew" || input.approvedCommands.some((words) => words.length === plan.argv.length + 1 && words.every((word, at) => word === (at === 0 ? plan.program : plan.argv[at - 1])))
   // The shell starts with its physical working directory as PWD (design §10 C-2).
-  const nodes = planPackageManagerExecution({ manager: "homebrew", ...input, cwd: physicalDirectory(input.cwd), env, addons: generation.addons() }).filter((plan) => runnable(plan, nodeEnvironment(generation.env, plan), generation.installations))
+  const nodes = planPackageManagerExecution({ manager: "homebrew", ...input, cwd: physicalDirectory(input.cwd), env, addons: generation.addons() }).filter((plan) => approved(plan) && runnable(plan, nodeEnvironment(generation.env, plan), generation.installations))
   if (nodes.length && generation.service === undefined) generation.service = generation.native.startPackageManagerService(generation.serviceName, generation.helper, (claim, peer, reply) => {
     claimPackageManagerNode(claim, peer, generation).then(reply, () => reply({ kind: "error", error: "unauthorized" }))
   })
@@ -119,27 +123,19 @@ async function claimPackageManagerNode(claim: PackageManagerNodeClaim, peer: Nat
 
 type Launch = { executable: string; args: string[]; env: Record<string, string> }
 
-/** A planned node main can run: brew resolves to a known installation; a global install's tool is on the user's PATH; an add-on always plans. */
+/**
+ * A planned node main can run: brew resolves to a known installation; another global install's installer is protected the way brew
+ * is (package-installer.ts — resolved again right before launch); a declared add-on runs on the bundled runners.
+ */
 function runnable(plan: PackageManagerCommand, env: Record<string, string>, installations: readonly HomebrewInstallation[]): boolean {
   if (plan.kind === "addon") return true
-  if (plan.kind === "install") return userExecutable(plan.program, env) !== undefined
+  if (plan.kind === "install") return installLaunch(plan, env, installations) !== undefined
   return !!resolveHomebrewExecutable({ ...plan, env, installations })
 }
 
-/**
- * #2000 C1 (owner 2026-12-09: 「和 brew 一样，批准后在沙箱外装（推荐）」): an approved global install runs the user's own tool — the one
- * the fenced shell would have run, found on the same PATH — with the user's inherited environment, so it installs where that tool
- * always does (pipx under ~/.local/pipx, gem under ~/.gem, …). A tool that is not there keeps the command fenced.
- */
-function installLaunch(plan: PackageManagerCommand, env: Record<string, string>): Launch | undefined {
-  const executable = userExecutable(plan.program, env)
-  return executable === undefined ? undefined : { executable, args: [...plan.argv], env }
-}
-function userExecutable(program: string, env: Record<string, string>): string | undefined {
-  const candidates = program.includes("/") ? (isAbsolute(program) ? [program] : []) : (env.PATH ?? "").split(":").filter((dir) => isAbsolute(dir)).map((dir) => join(dir, program))
-  return candidates.find((file) => {
-    try { accessSync(file, constants.X_OK); return statSync(file).isFile() } catch { return false }
-  })
+/** #2000 C1 (owner 2026-12-09: 「和 brew 一样，批准后在沙箱外装（推荐）」): the approved words, run by the protected installer. */
+function installLaunch(plan: PackageManagerCommand, env: Record<string, string>, installations: readonly HomebrewInstallation[]): Launch | undefined {
+  return resolveInstallerLaunch({ program: plan.program, argv: plan.argv, cwd: plan.cwd, env, installations })
 }
 /** Where a global install fetches from, for the user's proxy route (PAC answers per origin). */
 const INSTALL_ORIGINS = ["https://pypi.org", "https://files.pythonhosted.org", "https://registry.npmjs.org", "https://rubygems.org", "https://index.crates.io", "https://proxy.golang.org", "https://github.com"]
@@ -258,7 +254,7 @@ export async function handlePackageManagerProcess(req: IncomingMessage, res: Ser
           const base = nodeEnvironment(withEgressProxyEnv(execution.env, await egressProxyEnvFor(node.plan.kind === "addon" ? ["https://pypi.org", "https://registry.npmjs.org", "https://github.com"] : node.plan.kind === "install" ? INSTALL_ORIGINS : ["https://github.com", "https://registry.npmjs.org"])), node.plan)
           const selected = node.plan.kind === "addon"
             ? addonLaunch(node.plan, base, await execution.generation.runners().catch(() => undefined))
-            : node.plan.kind === "install" ? installLaunch(node.plan, base)
+            : node.plan.kind === "install" ? installLaunch(node.plan, base, execution.generation.installations)
             : brewLaunch(node.plan, base, execution.generation.installations)
           res.writeHead(200, { "Content-Type": "application/x-ndjson", "Cache-Control": "no-store", Connection: "close" })
           if (!selected) { terminal(node); ended = true; emit({ type: "fenced" }); res.end(); return }

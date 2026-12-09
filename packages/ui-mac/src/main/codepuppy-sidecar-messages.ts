@@ -18,12 +18,12 @@ import type { SourceSearchResultV1, CandidateV1, SourceStatusV1, PluginSourceIdV
 import { validConnectorSetup } from "@codepuppy/kernel"
 import type { ToolPolicyPartition, ToolPolicyRecord } from "../../../schema/src/codepuppy-tool-policy"
 import { NATIVE_FILE_KINDS, type NativeFileRef, type NativeFileSource, type NativeFileState } from "../../../schema/src/codepuppy-project-config"
-import type { PackageManagerExecutionLease, PreparedShellExecution } from "@opencode/plugin/codepuppy-package-manager"
+import type { PackageManagerAuthorization, PackageManagerExecutionLease } from "@opencode/plugin/codepuppy-package-manager"
 
 export const PACKAGE_MANAGER_CANCEL_REASONS = ["cancelled", "timeout", "engine-disconnected", "app-quitting"] as const
 export type PackageManagerCancelReason = typeof PACKAGE_MANAGER_CANCEL_REASONS[number]
 export type PackageManagerControl =
-  | { op: "authorize"; input: PreparedShellExecution }
+  | { op: "authorize"; input: PackageManagerAuthorization }
   | { op: "bind"; executionID: string; pid: number }
   | { op: "finish"; executionID: string }
   | { op: "cancel"; executionID: string; reason: PackageManagerCancelReason }
@@ -1145,8 +1145,10 @@ export function parsePackageManagerControlRequest(value: unknown): PackageManage
   if (request.op === "authorize") {
     const input = request.input
     const keys = ["shellID", "sessionID", "messageID", "callID", "command", "cwd", "shell"] as const
-    if (!closedKeys(request, ["op", "input"]) || !isRecord(input) || !closedKeys(input, [...keys, "fenced"]) || input.fenced !== true || !keys.every((key) => typeof input[key] === "string") || !keys.filter((key) => key !== "command").every((key) => isText(input[key]))) return
-    return buildPackageManagerControlRequest(value.id, { op: "authorize", input: input as PreparedShellExecution })
+    if (!closedKeys(request, ["op", "input"]) || !isRecord(input) || !closedKeys(input, [...keys, "fenced", "approvedCommands"]) || input.fenced !== true || !keys.every((key) => typeof input[key] === "string") || !keys.filter((key) => key !== "command").every((key) => isText(input[key]))) return
+    const approved = input.approvedCommands
+    if (!Array.isArray(approved) || !approved.every((words) => Array.isArray(words) && words.length > 0 && words.every((word) => typeof word === "string"))) return
+    return buildPackageManagerControlRequest(value.id, { op: "authorize", input: input as PackageManagerAuthorization })
   }
   if (!isText(request.executionID)) return
   if (request.op === "bind" && closedKeys(request, ["op", "executionID", "pid"]) && Number.isSafeInteger(request.pid) && typeof request.pid === "number" && request.pid > 0) return buildPackageManagerControlRequest(value.id, { op: "bind", executionID: request.executionID, pid: request.pid })

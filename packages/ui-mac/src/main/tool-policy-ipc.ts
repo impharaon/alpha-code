@@ -8,7 +8,10 @@
 import { app, ipcMain } from "electron"
 import type { ToolPolicyApi } from "../shared/tool-policy-wire"
 import { installationMachineId } from "./artifact-service"
-import { ANONYMOUS_POLICY_ACCOUNT, capabilityRulesFile, createCapabilityPolicyStore, policyAccountPartition } from "./capability-policy-store"
+import { ANONYMOUS_POLICY_ACCOUNT, capabilityRulesFile, createCapabilityPolicyStore, declaredAddonRule, policyAccountPartition } from "./capability-policy-store"
+import { codepuppyGlobalRoot } from "./engine-config-truth"
+import { declaredAddonCommands } from "../shared/extension-runtime-snapshot"
+import { readRuntimeSnapshot } from "../shared/extension-runtime-snapshot-read"
 import { getAuthIdentityTag } from "./codepuppy-auth"
 import { createToolPolicyClient, type ToolPolicyServerInfo } from "./tool-policy-client"
 
@@ -16,6 +19,7 @@ export function registerToolPolicyIpcHandlers(deps: { awaitServer: () => Promise
   const capabilities = createCapabilityPolicyStore({
     file: capabilityRulesFile(app.getPath("userData")),
     account: () => policyAccountPartition(getAuthIdentityTag(), installationMachineId()) ?? ANONYMOUS_POLICY_ACCOUNT,
+    exact: (rule) => declaredAddonRule(declaredAddonCommands(readRuntimeSnapshot(codepuppyGlobalRoot())))(rule),
   })
   const client = createToolPolicyClient({ ...deps, capabilities })
   ipcMain.handle("tool-policy-inventory", (_event, input: Parameters<ToolPolicyApi["inventory"]>[0]) => client.inventory(input))

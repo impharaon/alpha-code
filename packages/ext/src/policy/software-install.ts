@@ -10,7 +10,7 @@
 // (`bash -c "…"`, `eval "…"`) is scanned the same way and judged by the same rules.
 import { ShellScan } from "../../../core/src/shell/scan"
 import { addonCommandText } from "../../../ui-mac/src/shared/extension-runtime-snapshot"
-import { isGlobalPackageInstall } from "../../../ui-mac/src/shared/software-install-command"
+import { isGlobalPackageInstall, staticWord } from "../../../ui-mac/src/shared/software-install-command"
 
 type Command = { resource: string; words: string[] }
 
@@ -129,8 +129,19 @@ export function isSoftwareInstall(resources: readonly string[]): boolean {
   return installs(resources.map(resourceCommand), new Set(), 0)
 }
 
-/** A word that is its own value: plain characters, or one single-quoted string (as main's planner reads it). */
-const LITERAL_WORD = /^(?:[\w@%+=:,./-]+|'[^']*')$/
+/**
+ * #2000 C1 review: the request's global installs and declared add-on commands (`addons`, from `declaredAddonResources`) as their
+ * static words — what an approval of this request covers, and so what main may run outside the fence. A command whose words the
+ * shell would still expand is not listed (main's planner does not run it outside the fence either).
+ */
+export function approvedInstallCommands(resources: readonly string[], addons: ReadonlyMap<string, string>): string[][] {
+  return resources.flatMap((resource) => {
+    if (!addons.has(resource) && !isSoftwareInstall([resource])) return []
+    const scanned = ShellScan.scan(resource, "bash")
+    const words = scanned.kind === "scanned" && scanned.commands.length === 1 ? scanned.commands[0]!.rawWords.map(staticWord) : undefined
+    return words?.every((word): word is string => word !== undefined) && words.length ? [words] : []
+  })
+}
 
 /**
  * #2000 U-53: the request's commands that are an installed connector's declared add-on install command (`declared`, each a literal
@@ -142,8 +153,9 @@ export function declaredAddonResources(resources: readonly string[], declared: r
   for (const resource of resources) {
     const scanned = ShellScan.scan(resource, "bash")
     const command = scanned.kind === "scanned" && scanned.commands.length === 1 ? scanned.commands[0]! : undefined
-    if (!command || !command.rawWords.every((word) => LITERAL_WORD.test(word))) continue
-    const match = declared.find((words) => words.length === command.words.length && words.every((word, at) => word === command.words[at]))
+    const words = command?.rawWords.map(staticWord)
+    if (!words?.every((word) => word !== undefined)) continue
+    const match = declared.find((declaredWords) => declaredWords.length === words.length && declaredWords.every((word, at) => word === words[at]))
     if (match) found.set(resource, addonCommandText(match))
   }
   return found

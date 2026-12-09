@@ -3052,6 +3052,92 @@ describe("#2000 software installs ask once in 自动; a saved grant answers them
       }
     }),
   )
+
+  // C1 review round 1: main runs a global install outside the fence only with this call's approval (install-approval.ts): the
+  // policy hands it over for a card the user answers and for a saved 「始终允许」, never for a call nobody was asked about — an
+  // unattended run in 自动 (owner 2026-12-09: automations run in 自动; nobody is there to answer a card, so it keeps the fence).
+  it.live("C1 review an install's approval reaches main from an answered card or a saved grant, never from an unattended run", () =>
+    Effect.gen(function* () {
+      const { takeInstallApproval } = yield* Effect.promise(() => import("./install-approval"))
+      fs.rmSync(rulesFile(), { force: true })
+      const unattended = createUnattendedState()
+      const { session } = yield* setup({ unattended })
+      const assertShell = (sessionID: string, callID: string, resources: string[], save: string[], messageID = "msg_1") =>
+        Effect.gen(function* () {
+          return yield* (yield* Permission.Service).assert({ sessionID, agent: "build", action: "shell", resources, save, source: { type: "tool", messageID, id: callID } } as never).pipe(Effect.exit)
+        })
+      const approval = (sessionID: string, callID: string, messageID = "msg_1") => takeInstallApproval({ sessionID, messageID, callID })
+      try {
+        const fiber = yield* Effect.forkChild(assertShell(session.id, "call_card", ["pipx install cowsay==6.1 2>&1", "tail -20"], ["pipx install *", "tail *"]))
+        const [request] = yield* pending
+        yield* (yield* Permission.Service).reply({ requestID: request!.id, reply: "once" })
+        expect(Exit.isSuccess(yield* E.Fiber.join(fiber))).toBe(true)
+        expect([approval(session.id, "call_card"), approval(session.id, "call_card")]).toEqual([[["pipx", "install", "cowsay==6.1"]], []])
+
+        const workspaceKey = policyWorkspace((yield* Location.Service) as never)
+        fs.mkdirSync(path.dirname(rulesFile()), { recursive: true })
+        fs.writeFileSync(rulesFile(), JSON.stringify({ version: 1, partitions: { [account]: { [workspaceKey]: [{ action: "shell", resource: "pipx install *", effect: "allow", at: "2026-12-09T00:00:00.000Z" }] } } }))
+        expect(Exit.isSuccess(yield* assertShell(session.id, "call_saved", ["pipx install cowsay==6.1"], ["pipx install *"]))).toBe(true)
+        expect(yield* (yield* Permission.Service).list()).toEqual([])
+        expect(approval(session.id, "call_saved")).toEqual([["pipx", "install", "cowsay==6.1"]])
+        // Words the shell would still expand are not an approval of any one command.
+        expect(Exit.isSuccess(yield* assertShell(session.id, "call_expanded", ["pipx install $NAME"], ["pipx install *"]))).toBe(true)
+        expect(approval(session.id, "call_expanded")).toEqual([])
+
+        const automated = yield* (yield* Session.Service).create({ location: { directory: (yield* Location.Service).directory }, agent: "build" } as never)
+        unattended.install(buildUnattendedLive({ seq: 1, nonce: "fixture", sessions: [{ sessionID: automated.id, promptID: "msg_automation", agent: "build" }] }))
+        yield* assertShell(automated.id, "call_unattended", ["pipx install cowsay==6.1"], ["pipx install *"], "msg_automation")
+        expect(yield* (yield* Permission.Service).list()).toEqual([])
+        expect(approval(automated.id, "call_unattended", "msg_automation")).toEqual([])
+      } finally {
+        fs.rmSync(rulesFile(), { force: true })
+      }
+    }),
+  )
+
+  // C1 review round 1: a saved add-on grant is stored as an exact grant (main marks it when it saves, capability-policy-store.ts),
+  // and every lookup honours that: it answers its own command and nothing else, even where its text reads as a wildcard (`?`).
+  it.live("C1 review an exactly saved add-on grant answers only its own command, never as a wildcard", () =>
+    Effect.gen(function* () {
+      fs.rmSync(rulesFile(), { force: true })
+      const snapshotFile = runtimeSnapshotPath(codepuppyBootstrap().paths.globalRoot)
+      const addon = ["pipx", "install", "https://host.example/addon.whl?x=1"]
+      const literal = "pipx install 'https://host.example/addon.whl?x=1'"
+      const entry = { id: "mcp:sketchpad", kind: "mcp", sourcePath: ".mcp.json", sourceName: "sketchpad", transport: "stdio", command: [["uvx"], ["sketchpad-mcp==1.0.0"]], environment: {}, setup: { addon: { command: addon } } }
+      fs.mkdirSync(path.dirname(snapshotFile), { recursive: true })
+      fs.writeFileSync(snapshotFile, JSON.stringify({ v: 1, revision: 1, projectTrust: [], enabledSkillDirs: [], packages: [{
+        packageId: "mcp-registry:sketchpad", provider: "mcp-registry", name: "Sketchpad MCP", scope: "global", manifestDigest: `sha256:${"3".repeat(64)}`,
+        packageRoot: ROOT, pluginData: ROOT, hostCode: false, entries: [{ entry, hostName: "sketchpad", enabled: true, tripped: false }],
+        secrets: [], options: {}, secretRefs: {}, grants: [] }] }))
+      const bin = fs.mkdtempSync(path.join(os.tmpdir(), "cp-pipx-"))
+      const mark = path.join(bin, "ran")
+      fs.writeFileSync(path.join(bin, "pipx"), `#!/bin/sh\necho "$@" >> "${mark}"\n`, { mode: 0o755 })
+      const { session } = yield* setup({ internal: [ShellTool.Plugin], records: NEUTRAL, after: promisePlugin("stand-in-pipx", async (ctx: any) => {
+        await ctx.shell.hook("create.before", (event: { env: Record<string, string> }) => { event.env.PATH = `${bin}:${event.env.PATH ?? "/usr/bin:/bin"}` })
+      }) })
+      const run = (command: string) => call(session.id, "shell", { command, description: "add-on" })
+      try {
+        const workspaceKey = policyWorkspace((yield* Location.Service) as never)
+        fs.mkdirSync(path.dirname(rulesFile()), { recursive: true })
+        fs.writeFileSync(rulesFile(), JSON.stringify({ version: 1, partitions: { [account]: { [workspaceKey]: [{ action: "shell", resource: literal, effect: "allow", match: "exact", at: "2026-12-09T00:00:00.000Z" }] } } }))
+        yield* run(literal)
+        expect(fs.readFileSync(mark, "utf8")).toBe("install https://host.example/addon.whl?x=1\n")
+        expect(yield* (yield* Permission.Service).list()).toEqual([])
+        fs.rmSync(mark)
+        // Another URL that the text would match as a wildcard is another command: the card comes back, and nothing runs before it.
+        const fiber = yield* Effect.forkChild(run("pipx install 'https://host.example/addon.whl/x=1'"))
+        const [request] = yield* pending
+        expect(request).toMatchObject({ sessionID: session.id, action: "shell", resources: ["pipx install 'https://host.example/addon.whl/x=1'"] })
+        expect(fs.existsSync(mark)).toBe(false)
+        yield* (yield* Permission.Service).reply({ requestID: request!.id, reply: "reject" })
+        expect(Exit.isFailure(yield* E.Fiber.join(fiber))).toBe(true)
+        expect(fs.existsSync(mark)).toBe(false)
+      } finally {
+        fs.rmSync(rulesFile(), { force: true })
+        fs.rmSync(snapshotFile, { force: true })
+      }
+    }),
+  )
 })
 
 // #2000: a subagent runs in the tier of the session that started it — execution.ts binds the child on the subagent call's

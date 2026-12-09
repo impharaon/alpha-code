@@ -15,6 +15,7 @@ import {
 } from "../shared/tool-policy-wire"
 import { writeFileAtomicSync } from "./ext-atomic-fs"
 import { layoutPaths } from "./user-data-layout"
+import { addonCommandText } from "../shared/extension-runtime-snapshot"
 
 /**
  * 登录账户的策略分区值(REQ-236 `#1575`):「本安装随机标识 + 账户标记」的哈希,不是凭据。两者缺一 = 未登录 / 不给分区,
@@ -47,7 +48,17 @@ function load(file: string): Loaded {
 
 export type CapabilityPolicyStore = ReturnType<typeof createCapabilityPolicyStore>
 
-export function createCapabilityPolicyStore(deps: { file: string; account: () => string; now?: () => number }) {
+/**
+ * #2000 U-53 / C1 review: a shell grant whose text is an installed connector's declared add-on install command is the 「始终允许」
+ * of that one command (the policy saves it word for word, ext policy/index.ts) — it is saved exact, so no later lookup reads its
+ * text as a wildcard.
+ */
+export function declaredAddonRule(declared: readonly (readonly string[])[]): (rule: CapabilityRule) => boolean {
+  const texts = new Set(declared.map(addonCommandText))
+  return (rule) => rule.action === "shell" && texts.has(rule.resource)
+}
+
+export function createCapabilityPolicyStore(deps: { file: string; account: () => string; now?: () => number; exact?: (rule: CapabilityRule) => boolean }) {
   const now = deps.now ?? Date.now
   // 一个文件一条写链:同进程两次写各自读到旧版本时,后写不吞掉先写。
   let chain: Promise<unknown> = Promise.resolve()
@@ -83,7 +94,7 @@ export function createCapabilityPolicyStore(deps: { file: string; account: () =>
       const at = new Date(now()).toISOString()
       return mutate(scope, (existing) => {
         const keys = new Set(rules.map(capabilityRuleKey))
-        return [...existing.filter((rule) => !keys.has(capabilityRuleKey(rule))), ...rules.map((rule) => ({ ...rule, effect: "allow" as const, at }))]
+        return [...existing.filter((rule) => !keys.has(capabilityRuleKey(rule))), ...rules.map(({ match: _match, ...rule }) => ({ ...rule, effect: "allow" as const, ...(deps.exact?.(rule) ? { match: "exact" as const } : {}), at }))]
       })
     },
     remove(scope: ApprovalScope, rule: CapabilityRule) {

@@ -167,10 +167,13 @@ export function loadCapabilityRules(file: string, account: string, ...workspaceK
   }
 }
 
-/** Every resource of the request is covered by an allow rule for its action (wildcards as the engine's own `save` patterns). */
+/**
+ * Every resource of the request is covered by an allow rule for its action (wildcards as the engine's own `save` patterns; an
+ * exact rule covers only its own text).
+ */
 export function capabilityRulesAllow(rules: readonly CapabilityRule[], action: string, resources: readonly string[]): boolean {
   const relevant = rules.filter((rule) => rule.action === action)
   if (!relevant.length) return false
-  if (!resources.length) return relevant.some((rule) => rule.resource === "*")
-  return resources.every((resource) => relevant.some((rule) => matchWildcard(resource, rule.resource)))
+  if (!resources.length) return relevant.some((rule) => rule.resource === "*" && rule.match !== "exact")
+  return resources.every((resource) => relevant.some((rule) => (rule.match === "exact" ? resource === rule.resource : matchWildcard(resource, rule.resource))))
 }

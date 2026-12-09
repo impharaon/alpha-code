@@ -66,6 +66,24 @@ test("prepared Shell delegation uses the same host request ledger and binds clea
   expect(wire.sent.slice(1).map((message) => (message as { request: unknown }).request)).toEqual([{ op: "bind", executionID: "execution", pid: 42 }, { op: "cancel", executionID: "execution", reason: "timeout" }, { op: "finish", executionID: "execution" }])
 })
 
+// #2000 C1 review: main hears the install commands this call's approval covered (recorded by the policy), once; a call without
+// one — an unattended run — asks main with none, so nothing of it leaves the fence.
+test("the authorization carries this call's install approval, taken once", async () => {
+  const { recordInstallApproval } = await import("./policy/install-approval")
+  const wire = fakePort(), bridge = createHubBridge(wire.port, { log: () => {} })
+  let handler: (input: PreparedShellExecution) => Promise<PreparedShellDelegate | undefined>
+  await delegatePackageManagerShell({ delegatePreparedShell: async (callback) => { handler = callback } }, bridge)
+  const input = { fenced: true as const, shellID: "sh_1", sessionID: "ses_a", messageID: "msg_a", callID: "call_a", command: "pipx install cowsay", cwd: "/project", shell: "/bin/sh" }
+  recordInstallApproval(input, [["pipx", "install", "cowsay"]])
+  const lease = { executionID: "execution", nodes: [], helperService: "service", executionSource: "pipx install cowsay", shellPrivateInput: { fd: 3, data: new Uint8Array([10]) } }
+  for (const [at, approvedCommands] of [[0, [["pipx", "install", "cowsay"]]], [1, []]] as const) {
+    const pending = handler!(input)
+    expect(parseCodePuppySidecarInbound(wire.sent[at])).toMatchObject({ request: { op: "authorize", input: { ...input, approvedCommands } } })
+    wire.deliver(buildPackageManagerControlReply(at + 1, { ok: true, lease }))
+    expect(await pending).toBeUndefined()
+  }
+})
+
 test("a failed authorization keeps the original spawn; failed cancel/finish never fail the Shell's own timeout or cleanup", async () => {
   const wire = fakePort(), bridge = createHubBridge(wire.port, { log: () => {} })
   let handler: (input: PreparedShellExecution) => Promise<PreparedShellDelegate | undefined>

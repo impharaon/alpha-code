@@ -45,7 +45,8 @@ import {
 import type { PermissionRule } from "./managed"
 import { createToolPolicyStore, defaultPolicyBaseDir, type McpEntry, type ToolPolicyWriter } from "./resolver"
 import { classifyPermissionRequest, RISK_METADATA_KEY } from "./risk"
-import { declaredAddonResources, isSoftwareInstall } from "./software-install"
+import { approvedInstallCommands, declaredAddonResources, isSoftwareInstall } from "./software-install"
+import { recordInstallApproval } from "./install-approval"
 import { readRuntimeSnapshot } from "../../../ui-mac/src/shared/extension-runtime-snapshot-read"
 import { declaredAddonCommands } from "../../../ui-mac/src/shared/extension-runtime-snapshot"
 import type { ExecutionBinding } from "./execution"
@@ -538,6 +539,10 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
         : capabilityRulesAllow(saved, event.action, event.resources)
       if (answered) event.effect = "allow"
     }
+    // #2000 C1 review: a fenced shell call that is asked about (it runs only once the user approves) or that a saved grant answered
+    // carries its global installs and add-on commands to main, which runs only those outside the fence (install-approval.ts).
+    if (event.action === "shell" && event.source?.type === "tool" && tier !== UNSANDBOXED_AGENT)
+      recordInstallApproval({ sessionID: event.sessionID, messageID: event.source.messageID, callID: event.source.id }, event.effect === "ask" || event.effect === "allow" ? approvedInstallCommands(event.resources, addons) : [])
     // The engine puts the asserting code's own metadata object on the request. An assert without one (reading a file outside the
     // workspace) has no object to write into, so its card takes the scope from the session's project instead (`approvalScopeOfProject`).
     if (event.effect !== "ask" || !event.metadata) return

@@ -80,10 +80,10 @@ describe("点名标识符不许经 import 起别名 (ac#1571)", () => {
   })
 
   test("变异副本:`BrowserWindow as Win` / `session as s` ⇒ 报违例", () => {
-    const electronImport = 'import { app, BrowserWindow, dialog, ipcMain, powerMonitor } from "electron"\n'
+    const electronImport = 'import { app, BrowserWindow, dialog, ipcMain, powerMonitor, shell } from "electron"\n'
     const window = replaceOnce(INDEX_SOURCE, electronImport, electronImport.replace("BrowserWindow,", "BrowserWindow as Win,"))
     expect(aliasViolations(window).join("\n")).toContain("BrowserWindow as Win")
-    const session = replaceOnce(INDEX_SOURCE, electronImport, electronImport.replace("powerMonitor }", "powerMonitor, session as s }"))
+    const session = replaceOnce(INDEX_SOURCE, electronImport, electronImport.replace(" } from", ", session as s } from"))
     expect(aliasViolations(session).join("\n")).toContain("session as s")
   })
 })

@@ -293,6 +293,23 @@ describe("看着自动化会话时,用户在浏览的服务器照样连着", () 
     expect(signInWindow()).toBeNull()
   }, 20_000)
 
+  // Codex review of b96a0c3cd6 (Minor): 过期 → 重试 → 取消,发起方拿到的是「已取消」,不是上一次的「过期」(问题入口据此不把
+  // 用户自己的取消标成登录失败)。Red on b96a0c3cd6: the caller got `expired`.
+  test("expired, then 重试, then 取消: the caller gets cancelled, not the earlier expiry", async () => {
+    const { server, browser } = oauthEngine()
+    const settled = await startSignIn(server)
+    browser.outcome = { status: "expired" }
+    await until(() => expect(phase()).toBe("failed"))
+    browser.outcome = { status: "pending" }
+    ;(document.querySelector("[data-stage-retry]") as HTMLButtonElement).click()
+    await until(() => expect(browser.connects).toBe(2))
+    await until(() => expect(phase()).toBe("waiting"))
+    ;(document.querySelector("[data-stage-cancel]") as HTMLButtonElement).click()
+    await until(() => expect(settled()).toBeDefined())
+    expect(settled(), "取消之后发起方拿到的仍是上一次的过期").toMatchObject({ status: "failed", code: "cancelled" })
+    expect(signInWindow()).toBeNull()
+  }, 20_000)
+
   // Codex review of b96a0c3cd6 (Major): the browser finished, but the connector still asks to sign in. That is not a success: the
   // window stays, says so and offers 重试; the caller has no result yet. Red on b96a0c3cd6: the window closed with no reason.
   test("browser sign-in finished but the connector still asks to sign in: the window stays with the reason and 重试", async () => {

@@ -36,6 +36,35 @@ function positionals(manager: string, args: readonly string[]): string[] {
   return out
 }
 
+/**
+ * Words that run the command after them, read alike by the approval card (ext policy), main's planner and main's approval match:
+ * the shell scanner's precommands (bash `builtin` `command` `time` `coproc` `!`, zsh `noglob` `nocorrect` `exec` `-`, core/src/shell/
+ * scan.ts) plus `sudo`, `env A=b` and `nohup`, each with its options and `A=b` assignments, and any leading `A=b` prefix assignment.
+ * Neutral ones leave the program, its privileges and its lifetime as they are.
+ */
+const PRECOMMANDS = new Set(["builtin", "command", "time", "coproc", "!", "noglob", "nocorrect", "exec", "-", "sudo", "env", "nohup"])
+const NEUTRAL_PRECOMMANDS = new Set(["builtin", "command", "time", "coproc", "!", "noglob", "nocorrect", "exec", "-", "env"])
+const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/
+const precommand = (word: string) => PRECOMMANDS.has(word.split("/").at(-1) ?? "")
+
+/** The index of the program word in a simple command's words (past assignments, precommands and their options). */
+export function programIndex(words: readonly string[]): number {
+  let index = 0
+  while (index < words.length && ASSIGNMENT.test(words[index]!)) index += 1
+  while (index < words.length && precommand(words[index]!)) {
+    index += 1
+    while (index < words.length && (words[index]!.startsWith("-") || ASSIGNMENT.test(words[index]!))) index += 1
+  }
+  return index
+}
+
+/** An approved command (its static words as written) covers what main runs (program and arguments) only word for word, with neutral precommands in front. */
+export function approvesCommand(approved: readonly string[], runs: readonly string[]): boolean {
+  const at = programIndex(approved)
+  if (approved.slice(0, at).some((word) => precommand(word) && !NEUTRAL_PRECOMMANDS.has(word.split("/").at(-1)!))) return false
+  return approved.length - at === runs.length && runs.every((word, offset) => approved[at + offset] === word)
+}
+
 /** The manager a global install runs with (`pip` for pip, pip3 and `python -m pip`), or undefined when the words are not one. */
 export function globalInstallManager([name = "", ...args]: readonly string[]): string | undefined {
   const manager = name === "pip3" ? "pip" : name

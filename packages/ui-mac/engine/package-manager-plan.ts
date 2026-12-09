@@ -2,7 +2,7 @@ import { basename, resolve } from "node:path"
 import { scanPackageManagerSource, resolvePackageManagerWord, shellName, shellPs } from "virtual:codepuppy-shell-scan"
 import type { ShellPrivateInput } from "@opencode/plugin/codepuppy-package-manager"
 import type { PackageManagerSyntax } from "../src/shared/package-manager-syntax"
-import { isGlobalPackageInstall, staticWord } from "../src/shared/software-install-command"
+import { isGlobalPackageInstall, programIndex, staticWord } from "../src/shared/software-install-command"
 
 export type PackageManagerAssignment = { name: string; value: string; origin: "prefix" | "export"; start: number; end: number }
 export type PackageManagerCommand = {
@@ -156,6 +156,8 @@ export function planPackageManagerExecution(input: {
       if (index > leaf.builtin && envAssignments.length !== index - leaf.builtin - 1) return { success: state, failure: state }
       // #1857:brew 在围栏外跑。这一条不是包管理活儿,或命令自己给 brew 带了白名单外的变量 ⇒ 不代理,原命令留在围栏里。
       if (!delegableBrew(args, [...node.assignments, ...envAssignments])) return { success: state, failure: state }
+      // #2000 C1: brew runs here only where the approval card reads the same program (one precommand decoder, shared/software-install-command.ts).
+      if (programIndex(leaf.words.map((raw) => staticWord(raw.raw) ?? raw.raw)) !== index) return { success: state, failure: state }
       const first = Math.min(leaf.words[0].start, ...leaf.redirects.map((redir) => redir.start))
       const last = Math.max(...leaf.words.map((raw) => raw.end), ...leaf.redirects.map((redir) => redir.end))
       plans.push({

@@ -10,11 +10,10 @@
 // (`bash -c "…"`, `eval "…"`) is scanned the same way and judged by the same rules.
 import { ShellScan } from "../../../core/src/shell/scan"
 import { addonCommandText } from "../../../ui-mac/src/shared/extension-runtime-snapshot"
-import { isGlobalPackageInstall, staticWord } from "../../../ui-mac/src/shared/software-install-command"
+import { isGlobalPackageInstall, programIndex, staticWord } from "../../../ui-mac/src/shared/software-install-command"
 
 type Command = { resource: string; words: string[] }
 
-const WRAPPERS = new Set(["sudo", "env", "command", "nohup"])
 const SHELLS = new Set(["sh", "bash", "zsh", "dash"])
 const DOWNLOADERS = new Set(["curl", "wget"])
 const SUBSTITUTION = /^(?:\$\(|`|<\()/
@@ -22,13 +21,9 @@ const SUBSTITUTION = /^(?:\$\(|`|<\()/
 const program = (word: string | undefined) => (SUBSTITUTION.test(word ?? "") ? word! : (word?.split("/").at(-1) ?? ""))
 const fileName = (path: string) => path.split("/").at(-1) ?? ""
 
-/** The words from the program on: wrappers (`sudo`, `env A=b`) and the program's directory dropped. */
+/** The words from the program on: precommands (`sudo`, `env A=b`, `time` …; one decoder with main's planner) and the program's directory dropped. */
 function programWords(words: readonly string[]): string[] {
-  let index = 0
-  while (index < words.length && WRAPPERS.has(program(words[index]))) {
-    index += 1
-    while (index < words.length && (words[index]!.startsWith("-") || /^[A-Za-z_]\w*=/.test(words[index]!))) index += 1
-  }
+  const index = programIndex(words)
   return index < words.length ? [program(words[index]), ...words.slice(index + 1)] : []
 }
 

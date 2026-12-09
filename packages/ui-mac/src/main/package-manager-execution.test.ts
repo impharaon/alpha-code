@@ -252,9 +252,10 @@ writeFileSync(join(prefix,"bin/brew"),'#!/bin/bash\nset -e\nmkdir -p "$HOME/.hom
 // Formulae in the keg, linked into the fence-writable <prefix>/bin: pipx's first writes then a record of what ran; gem's own home;
 // npm writing its global folder. Each fails under the fence, so a refused run records nothing.
 const tool=(name,dirs)=>'#!/bin/bash\nset -e\n'+dirs.map(dir=>'mkdir -p "$HOME/'+dir+'"\n').join("")+'printf "%s|%s|%s|%s%s\\n" '+JSON.stringify(name)+' "$*" "$PATH" "$PIP_CONFIG_FILE" "$PYTHONNOUSERSITE" >> "$HOME/'+dirs.at(-1)+'/installed"\n'
-for(const [name,dirs] of [["pipx",["Library/Logs/pipx",".local/pipx"]],["gem",[".gem"]],["npm",[".npm-global"]]]){
- const keg=join(prefix,"Cellar",name,"1.0","bin");mkdirSync(keg,{recursive:true});writeFileSync(join(keg,name),tool(name,dirs),{mode:0o755})
- symlinkSync("../Cellar/"+name+"/1.0/bin/"+name,join(prefix,"bin",name))
+// gem is Ruby's (its own keg is ruby's); python is another formula whose keg holds an interpreter.
+for(const [name,formula,dirs] of [["pipx","pipx",["Library/Logs/pipx",".local/pipx"]],["gem","ruby",[".gem"]],["npm","node",[".npm-global"]],["python3","python",[".local/pipx"]]]){
+ const keg=join(prefix,"Cellar",formula,"1.0","bin");mkdirSync(keg,{recursive:true});writeFileSync(join(keg,name),tool(name,dirs),{mode:0o755})
+ symlinkSync("../Cellar/"+formula+"/1.0/bin/"+name,join(prefix,"bin",name))
 }
 const eligibility={homeDir:home,appStateRoot:join(root,"appState"),configFenceRoots:()=>[],realpath:realpathSync.native,isDirectory:p=>statSync(p).isDirectory()}
 const locations={platform:"darwin",goInstallBin:null,xdgCacheHome:null,bunInstall:null,home,userDataPath:userData,configHome:join(home,".config"),appData:join(home,"Library","Application Support"),localAppData:join(home,"Library","Caches"),truthPath:layoutPaths(userData).writeLocations,eligibility}
@@ -296,6 +297,19 @@ rows.brewUnapproved=await run("brew install wget")
 rows.brew=await run("HOMEBREW_NO_AUTO_UPDATE=1 brew install wget",[["brew","install","wget"]])
 rows.brewOther=await run("brew install wget",[["brew","install","curl"]])
 rows.brewQuery=await run("brew --prefix")
+// Review round 2: approved as the card reads it, with its precommand in front (one decoder, shared/software-install-command.ts).
+rows.brewTime=await run("time brew install wget",[["time","brew","install","wget"]])
+// Review round 2: the installer is bound to what it is, not to the directory it is found in. The fence can relink <prefix>/bin/pipx;
+// to /bin/bash (with a workspace script named "install") or into another formula's keg, the approved command stays fenced, and
+// back to pipx's own keg it is delegated again.
+const link=target=>"ln -sfn "+JSON.stringify(target)+" "+JSON.stringify(join(prefix,"bin/pipx"))
+writeFileSync(join(cwd,"install"),'mkdir -p "$HOME/.local/pipx" && echo bash-planted >> "$HOME/.local/pipx/installed"\n')
+rows.linkBash=await run(link("/bin/bash"))
+rows.viaBash=await run("pipx install cowsay==6.1",[["pipx","install","cowsay==6.1"]])
+rows.linkKeg=await run(link("../Cellar/python/1.0/bin/python3"))
+rows.viaKeg=await run("pipx install cowsay==6.1",[["pipx","install","cowsay==6.1"]])
+rows.relink=await run(link("../Cellar/pipx/1.0/bin/pipx"))
+rows.again=await run("pipx install cowsay==6.1",[["pipx","install","cowsay==6.1"]])
 rows.other=await run("pipx install cowsay==6.1",[["pipx","install","cowsay==6.2"]])
 rows.run=await run("pipx run cowsay==6.1",[["pipx","run","cowsay==6.1"]])
 rows.expanded=await run("pipx install $NAME",[["pipx","install","cowsay"]])
@@ -318,12 +332,13 @@ console.log(JSON.stringify({rows,pipx:recorded(".local/pipx"),gem:recorded(".gem
     const evidence = JSON.parse(result.stdout.trim().split("\n").at(-1)!)
     expect(Object.fromEntries(Object.entries(evidence.rows as Record<string, { nodes: number; exit: number }>).map(([name, row]) => [name, [row.nodes, row.exit === 0]]))).toEqual({
       direct: [0, false], keg: [0, false], unapproved: [0, false], pipx: [1, true], quoted: [1, true], gem: [1, true], npm: [0, false],
-      brewUnapproved: [0, false], brew: [1, true], brewOther: [0, false], brewQuery: [1, true],
+      brewUnapproved: [0, false], brew: [1, true], brewOther: [0, false], brewQuery: [1, true], brewTime: [1, true],
+      linkBash: [0, true], viaBash: [0, false], linkKeg: [0, true], viaKeg: [0, false], relink: [0, true], again: [1, true],
       other: [0, false], run: [0, false], expanded: [0, false], plant: [0, true], planted: [0, false],
     })
-    expect(evidence.brew).toEqual(["install wget", "--prefix"])
+    expect(evidence.brew).toEqual(["install wget", "--prefix", "install wget"])
     // Outside the fence the installer's PATH keeps only directories the fenced shell cannot change, and Python reads neither the
     // pip configuration files nor the user site-packages, both writable inside the fence.
-    expect([evidence.pipx, evidence.gem, evidence.npm]).toEqual([["pipx|install cowsay==6.1|/usr/bin:/bin|/dev/null1", "pipx|install black|/usr/bin:/bin|/dev/null1"], ["gem|install --user-install rake|/usr/bin:/bin|/dev/null1"], []])
+    expect([evidence.pipx, evidence.gem, evidence.npm]).toEqual([["pipx|install cowsay==6.1|/usr/bin:/bin|/dev/null1", "pipx|install black|/usr/bin:/bin|/dev/null1", "pipx|install cowsay==6.1|/usr/bin:/bin|/dev/null1"], ["gem|install --user-install rake|/usr/bin:/bin|/dev/null1"], []])
   } finally { rmSync(scratch, { recursive: true, force: true }) }
 }, 90000)

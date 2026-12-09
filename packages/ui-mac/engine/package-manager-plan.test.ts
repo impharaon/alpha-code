@@ -278,6 +278,32 @@ test("C1 plans a global install only word for word; one-off runs, local installs
   }
 })
 
+// #2000 C1 review round 2: every install the planner would delegate is one the approval card reads the same way — the card asks
+// for it and its approval names exactly what main runs — because the classifier, the approval evidence and main's match read the
+// words in front of the program with one decoder (shared/software-install-command.ts). `time brew install wget` was planned while
+// the card read `time` as the program: no card in 自动, no approval, and the approved install failed inside the fence.
+test("C1 every install the planner delegates is asked about, and its approval names exactly what main runs", async () => {
+  const { approvedInstallCommands, isSoftwareInstall } = await import("../../ext/src/policy/software-install")
+  const { approvesCommand } = await import("../src/shared/software-install-command")
+  const forms = [
+    "brew install wget", "time brew install wget", "time -p brew install wget", "command brew install wget", "exec brew install wget",
+    "env HOMEBREW_NO_ANALYTICS=1 brew install wget", "HOMEBREW_NO_AUTO_UPDATE=1 brew install wget", "/usr/bin/time brew install wget",
+    "pipx install cowsay", "nohup brew install wget", "sudo brew install wget",
+  ]
+  const delegated = forms.filter((command) => plan(command).length)
+  expect(delegated).toEqual(["brew install wget", "time brew install wget", "time -p brew install wget", "command brew install wget",
+    "env HOMEBREW_NO_ANALYTICS=1 brew install wget", "HOMEBREW_NO_AUTO_UPDATE=1 brew install wget", "pipx install cowsay"])
+  for (const command of delegated) {
+    const scanned = ShellScan.scan(command, "bash")
+    const resources = scanned.kind === "scanned" ? scanned.commands.map((entry) => entry.resource) : []
+    const approvals = approvedInstallCommands(resources, new Map())
+    expect([command, isSoftwareInstall(resources), plan(command).map((node) => approvals.some((words) => approvesCommand(words, [node.program, ...node.argv])))]).toEqual([command, true, [true]])
+  }
+  // A precommand that changes what runs is no approval of the bare command.
+  expect(approvesCommand(["sudo", "brew", "install", "wget"], ["brew", "install", "wget"])).toBe(false)
+  expect(approvesCommand(["brew", "install", "wget", "curl"], ["brew", "install", "wget"])).toBe(false)
+})
+
 test("production config bundling retains the scanner owner's original source directory", async () => {
   const { loadConfigFromFile } = await import("electron-vite")
   const loaded = await loadConfigFromFile({ command: "build", mode: "production" }, resolve(import.meta.dirname, "../electron.vite.config.ts"))

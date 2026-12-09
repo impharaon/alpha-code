@@ -1523,13 +1523,14 @@ describe("窄栏更新状态条(REQ-147)", () => {
   const MESSAGE_SENTINEL = "boom-ac1207-sentinel"
   type UpdaterState = import("../src/shared/updater-types").UpdaterState
 
-  async function mountShell(initial?: UpdaterState) {
+  async function mountShell(initial?: UpdaterState, api: Record<string, unknown> = {}) {
     const calls = { check: 0, install: 0 }
     let push: ((state: UpdaterState) => void) | undefined
     ;(window as unknown as { api: unknown }).api = {
       automations: NO_AUTOMATIONS,
       auth: { subscribe: () => () => {}, getState: async () => ({ status: "logged-out", mode: "byok" }) },
       activity: { snapshot: async () => ({ revision: 0, items: [] }), onUpdate: () => () => {}, cancel: async () => ({ ok: true }) },
+      ...api,
     }
     const { CommandProvider, useCommand } = await import("../src/renderer/stores/commands")
     const { ThemeProvider } = await import("../src/renderer/stores/theme")
@@ -1659,6 +1660,30 @@ describe("窄栏更新状态条(REQ-147)", () => {
     expect(pill(), "后台检查不该显示").toBeNull()
     await shell.push({ status: "up-to-date" })
     expect(pill(), "后台检查的「已是最新」不该显示").toBeNull()
+  })
+
+  // #2000 31c:设置「版本」卡上有「检查更新」(过去只在头像菜单与系统菜单里)。它走同一个检查入口:结果在窗口的更新条里用中文就地给出。
+  // Red on 6a7c948ce5: the 版本 card had no 「检查更新」.
+  test("#2000 31c 设置「版本」卡点「检查更新」:与头像菜单同一个检查,结果就地用中文给出", async () => {
+    const shell = await mountShell(undefined, {
+      settings: { read: async () => ({ ok: true, value: CODEPUPPY_SETTINGS_DEFAULTS, revision: "0" }) },
+      runtimes: { status: async () => [], onChange: () => () => {} },
+      buildIdentity: async () => ({ version: "0.3.6", channel: "prod", commit: "abc1234", date: "2026-12-09", origin: "release", os: "macOS 15.3", arch: "arm64", engine: "2.2.5" }),
+    })
+    const { openSettingsSection } = await import("../src/renderer/shell/index")
+    openSettingsSection("runtimes")
+    await flush(30)
+    const card = host.querySelector("[data-version-card]")
+    expect(card, "设置里没有「版本」卡").not.toBeNull()
+    const check = [...card!.querySelectorAll("button")].find((button) => text(button) === "检查更新")
+    expect(check, "「版本」卡上没有「检查更新」").toBeDefined()
+    click(check)
+    await flush(5)
+    expect(shell.calls.check).toBe(1)
+    await shell.push({ status: "checking" })
+    expect(text(pill())).toBe("正在检查更新…")
+    await shell.push({ status: "up-to-date" })
+    expect(text(pill())).toBe("已是最新版本")
   })
 
   // 复审 6:重启恢复的「已就绪」点「重启安装」,main 先重验一次(检查 → 失败或下载)。那次检查是用户点出来的:

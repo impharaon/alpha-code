@@ -9,6 +9,7 @@ import { planPackageManagerExecution, packageManagerExecutionSource, type Packag
 import type { PackageManagerAuthorization, PackageManagerExecutionLease } from "@opencode/plugin/codepuppy-package-manager"
 import { resolveHomebrewExecutable, type HomebrewInstallation } from "./homebrew-installation"
 import { resolveInstallerLaunch } from "./package-installer"
+import { isGlobalPackageInstall } from "../shared/software-install-command"
 import { loadPackageManagerNative, packageManagerHelperPath, type BoundShellProcess, type PackageManagerNative, type NativeHelperPeer, type PackageManagerNodeClaim, type PackageManagerNodeGrant } from "./package-manager-helper"
 import type { PackageManagerCancelReason, PackageManagerControlHandler } from "./codepuppy-sidecar-messages"
 import type { LauncherEnvironment } from "../../../util/src/codepuppy-connector-launch"
@@ -80,12 +81,20 @@ export function openPackageManagerGeneration(input: {
   }
 }
 
+/** Precommand words the approved text may carry in front of what runs (`time`, `command`, `exec`, `env A=b`); main runs the rest. */
+const PRECOMMANDS = new Set(["time", "command", "exec", "coproc", "env"])
+function approves(approved: readonly string[], runs: readonly string[]): boolean {
+  const head = approved.length - runs.length
+  return head >= 0 && runs.every((word, at) => approved[head + at] === word) && approved.slice(0, head).every((word) => PRECOMMANDS.has(word) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(word))
+}
+
 function authorizePackageManagerExecution(input: PackageManagerAuthorization, generation: Generation): PackageManagerExecutionLease {
   const executionID = randomUUID()
   const env = Object.freeze({ ...generation.env })
-  // #2000 C1 review: a global install or a declared add-on command leaves the fence only when this call's approval (the card, or a
-  // saved 「始终允许」) covers it word for word; with none — an unattended run, a tier that never asks — it keeps the fence.
-  const approved = (plan: PackageManagerCommand) => plan.kind === "homebrew" || input.approvedCommands.some((words) => words.length === plan.argv.length + 1 && words.every((word, at) => word === (at === 0 ? plan.program : plan.argv[at - 1])))
+  // #2000 C1 review: a software install — brew's included — or a declared add-on command leaves the fence only when this call's
+  // approval (the card, or a saved 「始终允许」) covers it word for word; with none — an unattended run (automations run in 自动, where
+  // nobody answers a card), a tier that never asks — it keeps the fence. brew's other package work asks no card and is delegated as before.
+  const approved = (plan: PackageManagerCommand) => (plan.kind === "homebrew" && !isGlobalPackageInstall(["brew", ...plan.argv])) || input.approvedCommands.some((words) => approves(words, [plan.program, ...plan.argv]))
   // The shell starts with its physical working directory as PWD (design §10 C-2).
   const nodes = planPackageManagerExecution({ manager: "homebrew", ...input, cwd: physicalDirectory(input.cwd), env, addons: generation.addons() }).filter((plan) => approved(plan) && runnable(plan, nodeEnvironment(generation.env, plan), generation.installations))
   if (nodes.length && generation.service === undefined) generation.service = generation.native.startPackageManagerService(generation.serviceName, generation.helper, (claim, peer, reply) => {

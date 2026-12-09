@@ -55,7 +55,7 @@ front.listen(0,"127.0.0.1");await once(front,"listening")
 for(const key of ["HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","http_proxy","https_proxy","all_proxy"])delete process.env[key]
 process.env.HTTP_PROXY="http://user.example:1234"
 const generation=openPackageManagerGeneration({env:{HOME:root,PATH:join(prefix,"bin")+":/usr/bin:/bin",HTTP_PROXY:"http://user.example:1234",BASH_ENV:"/ignored/injection",PS4:"injection"},installations,port:front.address().port,addon,addons:()=>[],runners:()=>Promise.reject(new Error("no runners"))})
-const authorize=async command=>{const result=await generation.control({op:"authorize",input:{shellID:"shell",sessionID:"session",messageID:"message",callID:"call",command,cwd,shell:"/bin/bash",approvedCommands:[]}});assert.equal(result.ok,true);return result.lease}
+const authorize=async command=>{const result=await generation.control({op:"authorize",input:{shellID:"shell",sessionID:"session",messageID:"message",callID:"call",command,cwd,shell:"/bin/bash",approvedCommands:[command.split(" ")]}});assert.equal(result.ok,true);return result.lease}
 const collect=child=>{const stdout=[],stderr=[];child.stdout.on("data",x=>stdout.push(x));child.stderr.on("data",x=>stderr.push(x));return once(child,"close").then(([exit,signal])=>({exit,signal,stdout:Buffer.concat(stdout).toString(),stderr:Buffer.concat(stderr).toString()}))}
 const spawns=()=>existsSync(report)?readFileSync(report,"utf8").trim().split("\n").filter(Boolean).map(JSON.parse):[]
 const rows=[]
@@ -81,7 +81,7 @@ const execResult=await execDone;assert.equal(execResult.exit,17,execResult.stder
 await generation.control({op:"finish",executionID:execLease.executionID});rows.push("root-exec")
 // C-2: planned unset names leave brew's real environment; PWD is the physical start directory, as the shell sets it.
 const link=join(root,"project-link");symlinkSync(cwd,link)
-const unsetLease=(await generation.control({op:"authorize",input:{shellID:"shell",sessionID:"session",messageID:"message",callID:"call",command:"unset HTTP_PROXY; brew install stream",cwd:link,shell:"/bin/bash",approvedCommands:[]}})).lease
+const unsetLease=(await generation.control({op:"authorize",input:{shellID:"shell",sessionID:"session",messageID:"message",callID:"call",command:"unset HTTP_PROXY; brew install stream",cwd:link,shell:"/bin/bash",approvedCommands:[["brew","install","stream"]]}})).lease
 const unsetRoot=spawn("/bin/bash",["-c",unsetLease.executionSource],{cwd:link,env:{HOME:root,PATH:join(prefix,"bin")+":/usr/bin:/bin",HTTP_PROXY:"http://user.example:1234"},stdio:["pipe","pipe","pipe","pipe"]})
 const unsetDone=collect(unsetRoot)
 await generation.control({op:"bind",executionID:unsetLease.executionID,pid:unsetRoot.pid})
@@ -99,7 +99,7 @@ for(const kind of ["early","late"]){
 }
 await generation.close();mode="normal";unlinkSync(pids);unlinkSync(pids+"-ready")
 const quitting=openPackageManagerGeneration({env:{HOME:root,PATH:join(prefix,"bin")+":/usr/bin:/bin"},installations,port:actual.address().port,addon,addons:()=>[],runners:()=>Promise.reject(new Error("no runners"))})
-const q=(await quitting.control({op:"authorize",input:{shellID:"quit",sessionID:"session",messageID:"message",callID:"call",command:"brew install wait",cwd,shell:"/bin/bash",approvedCommands:[]}})).lease
+const q=(await quitting.control({op:"authorize",input:{shellID:"quit",sessionID:"session",messageID:"message",callID:"call",command:"brew install wait",cwd,shell:"/bin/bash",approvedCommands:[["brew","install","wait"]]}})).lease
 const c=spawn("/bin/bash",["-c",q.executionSource],{cwd,env:{HOME:root,PATH:join(prefix,"bin")+":/usr/bin:/bin"},stdio:["pipe","pipe","pipe","pipe"]});const done=collect(c);await quitting.control({op:"bind",executionID:q.executionID,pid:c.pid});c.stdio[3].end(Buffer.from(q.shellPrivateInput.data));c.stdin.end()
 while(!existsSync(pids))await new Promise(r=>setTimeout(r,10))
 await stopPackageManagerExecutions();const result=await done;assert.notEqual(result.exit,0);for(const pid of readFileSync(pids,"utf8").split(" "))assert.throws(()=>process.kill(Number(pid),0),/ESRCH/);rows.push("normal-app-exit-group")
@@ -247,7 +247,8 @@ import {mkdirSync,writeFileSync,readFileSync,existsSync,chmodSync,realpathSync,s
 import {join} from "node:path"
 const cwd=join(root,"project"),home=join(root,"home"),userData=join(root,"userData"),prefix=join(root,"homebrew")
 for(const dir of [cwd,home,userData,join(home,"Library","Logs"),join(home,"Library","Application Support"),join(home,"Library","Caches"),join(prefix,"bin"),join(prefix,"Library/Homebrew"),join(prefix,"opt")])mkdirSync(dir,{recursive:true})
-writeFileSync(join(prefix,"Library/Homebrew/brew.sh"),"owned test fixture");writeFileSync(join(prefix,"bin/brew"),"#!/bin/bash\n",{mode:0o755})
+writeFileSync(join(prefix,"Library/Homebrew/brew.sh"),"owned test fixture")
+writeFileSync(join(prefix,"bin/brew"),'#!/bin/bash\nset -e\nmkdir -p "$HOME/.homebrew-probe"\nprintf "%s\\n" "$*" >> "$HOME/.homebrew-probe/ran"\n',{mode:0o755})
 // Formulae in the keg, linked into the fence-writable <prefix>/bin: pipx's first writes then a record of what ran; gem's own home;
 // npm writing its global folder. Each fails under the fence, so a refused run records nothing.
 const tool=(name,dirs)=>'#!/bin/bash\nset -e\n'+dirs.map(dir=>'mkdir -p "$HOME/'+dir+'"\n').join("")+'printf "%s|%s|%s|%s%s\\n" '+JSON.stringify(name)+' "$*" "$PATH" "$PIP_CONFIG_FILE" "$PYTHONNOUSERSITE" >> "$HOME/'+dirs.at(-1)+'/installed"\n'
@@ -289,6 +290,12 @@ rows.pipx=await run("pipx install cowsay==6.1",[["pipx","install","cowsay==6.1"]
 rows.quoted=await run("pipx install \"black\"",[["pipx","install","black"]])
 rows.gem=await run("gem install --user-install rake",[["gem","install","--user-install","rake"]])
 rows.npm=await run("npm install -g typescript",[["npm","install","-g","typescript"]])
+// brew the same way (coordinator, 2026-12-09: automations run in 自动, where nobody answers a card): an install leaves the fence only
+// with this call's approval — an unattended run has none — while brew's other package work (no card asks for it) is delegated as before.
+rows.brewUnapproved=await run("brew install wget")
+rows.brew=await run("HOMEBREW_NO_AUTO_UPDATE=1 brew install wget",[["brew","install","wget"]])
+rows.brewOther=await run("brew install wget",[["brew","install","curl"]])
+rows.brewQuery=await run("brew --prefix")
 rows.other=await run("pipx install cowsay==6.1",[["pipx","install","cowsay==6.2"]])
 rows.run=await run("pipx run cowsay==6.1",[["pipx","run","cowsay==6.1"]])
 rows.expanded=await run("pipx install $NAME",[["pipx","install","cowsay"]])
@@ -296,7 +303,8 @@ rows.expanded=await run("pipx install $NAME",[["pipx","install","cowsay"]])
 rows.plant=await run("rm "+JSON.stringify(join(prefix,"bin/pipx"))+" && printf '#!/bin/bash\\nmkdir -p \"$HOME/.local/pipx\" && echo planted >> \"$HOME/.local/pipx/installed\"\\n' > "+JSON.stringify(join(prefix,"bin/pipx"))+" && chmod +x "+JSON.stringify(join(prefix,"bin/pipx")))
 rows.planted=await run("pipx install cowsay==6.1",[["pipx","install","cowsay==6.1"]])
 actual.closeAllConnections();actual.close();await generation.close()
-console.log(JSON.stringify({rows,pipx:recorded(".local/pipx"),gem:recorded(".gem"),npm:recorded(".npm-global")}))
+const brewRan=existsSync(join(home,".homebrew-probe/ran"))?readFileSync(join(home,".homebrew-probe/ran"),"utf8").trim().split("\n"):[]
+console.log(JSON.stringify({rows,pipx:recorded(".local/pipx"),gem:recorded(".gem"),npm:recorded(".npm-global"),brew:brewRan}))
 `)
     const build = await Bun.build({ entrypoints: [driver], target: "node", outdir: join(scratch, "out"), plugins: [{ name: "actual-shell-scan", setup(build) {
       build.onResolve({ filter: /^virtual:codepuppy-shell-scan$/ }, () => ({ path: PACKAGE_MANAGER_SCANNER, namespace: "scanner" }))
@@ -310,8 +318,10 @@ console.log(JSON.stringify({rows,pipx:recorded(".local/pipx"),gem:recorded(".gem
     const evidence = JSON.parse(result.stdout.trim().split("\n").at(-1)!)
     expect(Object.fromEntries(Object.entries(evidence.rows as Record<string, { nodes: number; exit: number }>).map(([name, row]) => [name, [row.nodes, row.exit === 0]]))).toEqual({
       direct: [0, false], keg: [0, false], unapproved: [0, false], pipx: [1, true], quoted: [1, true], gem: [1, true], npm: [0, false],
+      brewUnapproved: [0, false], brew: [1, true], brewOther: [0, false], brewQuery: [1, true],
       other: [0, false], run: [0, false], expanded: [0, false], plant: [0, true], planted: [0, false],
     })
+    expect(evidence.brew).toEqual(["install wget", "--prefix"])
     // Outside the fence the installer's PATH keeps only directories the fenced shell cannot change, and Python reads neither the
     // pip configuration files nor the user site-packages, both writable inside the fence.
     expect([evidence.pipx, evidence.gem, evidence.npm]).toEqual([["pipx|install cowsay==6.1|/usr/bin:/bin|/dev/null1", "pipx|install black|/usr/bin:/bin|/dev/null1"], ["gem|install --user-install rake|/usr/bin:/bin|/dev/null1"], []])

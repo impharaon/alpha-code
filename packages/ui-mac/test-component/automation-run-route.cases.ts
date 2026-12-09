@@ -76,9 +76,9 @@ async function waitFor(check: () => void, rounds = 60) {
 }
 
 // 用户在浏览的引擎(本机 sidecar)与后台自动化引擎各是一台假引擎,按地址分流:断言能分清事件流开在哪一台上。
-function mountRoutes(primaryRoutes: Parameters<typeof engineFixture.fakeEngine>[0] = [], signInHost = false) {
+function mountRoutes(primaryRoutes: Parameters<typeof engineFixture.fakeEngine>[0] = [], signInHost = false, automationRoutes: Parameters<typeof engineFixture.fakeEngine>[0] = []) {
   const primary = engineFixture.fakeEngine(primaryRoutes)
-  const automation = engineFixture.fakeEngine()
+  const automation = engineFixture.fakeEngine(automationRoutes)
   const fetch = ((input: RequestInfo | URL, init?: RequestInit) =>
     (new URL(String(input instanceof Request ? input.url : input)).origin === AUTOMATION_URL ? automation : primary).fetch(input, init)) as typeof globalThis.fetch
   const server = createEngineServer({ defaultServer: "sidecar" as never, servers: () => [engineFixture.SIDECAR], client: { fetch } })
@@ -209,6 +209,28 @@ describe("看着自动化会话时,用户在浏览的服务器照样连着", () 
     const stop = new AbortController()
     const signIn = server.sync(server.primaryKey)!.mcp.authenticate(undefined, "github", stop.signal).catch(() => undefined)
     await waitFor(() => expect(signInWindow()?.textContent ?? "").toContain("github"))
+    stop.abort()
+    await signIn
+    await waitFor(() => expect(signInWindow()).toBeNull())
+  })
+
+  // #2000 20c:看着后台自动化会话时,对话里的卡片经那台自动化引擎发起登录(活动服务器是它);登录同样进窗口里唯一的登录窗口,
+  // 而不是排在一份没人显示的登记里、点了没反应。
+  test("a sign-in started through the automation engine while its session is open shows in the same sign-in window", async () => {
+    const attempt = { attemptID: "att_auto", url: "https://auth.example/authorize", paste: false, time: { expires: Date.now() + 600_000 } }
+    const { server, where } = mountRoutes([], true, [
+      ["GET", /^\/api\/integration$/, () => Response.json({ data: [{ id: "int_gh", name: "github", metadata: { source: "mcp" } }] })],
+      ["GET", /^\/api\/integration\/int_gh$/, () => Response.json({ data: { methods: [{ type: "oauth", id: "oauth" }] } })],
+      ["POST", /^\/api\/integration\/int_gh\/connect\/oauth$/, () => Response.json({ data: attempt })],
+      ["GET", /^\/api\/integration\/int_gh\/connect\/oauth\/att_auto$/, () => Response.json({ data: { status: "pending" } })],
+      ["DELETE", /^\/api\/integration\/int_gh\/connect\/oauth\/att_auto$/, () => new Response(null, { status: 204 })],
+    ])
+    await waitFor(() => expect(where()?.kind).toBe("home"))
+    automationRunOpener()!({ serverKey: AUTOMATION_URL, url: AUTOMATION_URL }, "ses_run")
+    await waitFor(() => expect(where()).toEqual({ kind: "session", serverKey: AUTOMATION_URL, id: "ses_run" }))
+    const stop = new AbortController()
+    const signIn = server.sync(AUTOMATION_URL)!.mcp.authenticate(undefined, "github", stop.signal).catch(() => undefined)
+    await waitFor(() => expect(signInWindow()?.textContent ?? "", "the automation engine's sign-in never reached the window").toContain("github"))
     stop.abort()
     await signIn
     await waitFor(() => expect(signInWindow()).toBeNull())

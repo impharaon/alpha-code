@@ -27,8 +27,8 @@ import { outputs } from "../../ui-mac/resources/video-mcp/contracts"
 // (基线 §2-B 第 6 条:代价是多一次识图,不会漏识)。
 
 import { createHash } from "node:crypto"
-import { readFile } from "node:fs/promises"
 import path from "node:path"
+import { readExecutionFile } from "./execution"
 import type { CloudCallContext, CloudCallTool } from "../../ui-mac/src/shared/cloud-native-bridge"
 import {
   CLOUD_VISION_FALLBACK_ON_REFUSAL,
@@ -147,7 +147,7 @@ function generatedImageClaim(part: Part, directory: string): { path: string; sha
  * 没读过的文件一样,得先 Read。所以这里送云端的只会是本会话工具自己写下的那份内容,不是任意文件。
  */
 async function generatedImageBytes(claim: { path: string; sha256: string }): Promise<Buffer | undefined> {
-  const bytes = await readFile(claim.path).catch(() => undefined)
+  const bytes = await readExecutionFile(claim.path).catch(() => undefined)
   return bytes && createHash("sha256").update(bytes).digest("hex") === claim.sha256 ? bytes : undefined
 }
 

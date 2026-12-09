@@ -12,7 +12,7 @@ import { setSessionNetworkTier } from "../network-egress"
 // continueTurn(中断态续钮)接 composer 同一条会话发送入口(#652 起 = v1
 // session.promptAsync),不另建通道;写入面用同一个原生客户端。
 import { useServerSync } from "../../stores/engine-sync"
-import { subscribeCatalogUpdated, subscribeRuntimeRecovery } from "../../runtime-recovery"
+import { subscribeRuntimeRecovery } from "../../runtime-recovery"
 import { mintMessageID } from "../../services/engine-client"
 import type { ProviderList } from "../../../shared/engine-types"
 import { useNavigate } from "@solidjs/router"
@@ -193,9 +193,9 @@ export function CodePuppySessionTimeline(props: CodePuppySessionTimelineProps = 
   }
 
   const navigate = useNavigate()
-  // 模型显示名:当前目录的服务商目录。换目录时清空重读;模型清单真的变了 —— 引擎为这个目录重新提交了目录、main 的模型目录
-  // 有更新、引擎换了一代并就绪(加服务商 / 自带 Key 会让引擎换代;上一次读取赶上引擎重启而失败也由它补上)—— 时原地重读、
-  // 读到再替换,不先清空(不闪)。回合阶段不算。
+  // 模型显示名:当前目录的服务商目录。换目录时清空重读;模型清单真的变了 —— 引擎为这个目录重新登记了目录(`catalog.updated`,
+  // 含 `model.updated`;这个目录的同步 store 记着次数,哪台引擎都一样)、main 的模型目录有更新、引擎换了一代并就绪(加服务商 /
+  // 自带 Key 会让引擎换代;上一次读取赶上引擎重启而失败也由它补上)—— 时原地重读、读到再替换,不先清空(不闪)。回合阶段不算。
   const [providers, setProviders] = createSignal<ProviderList | undefined>()
   const [catalogRevision, setCatalogRevision] = createSignal(0)
   const catalogChanged = () => setCatalogRevision((revision) => revision + 1)
@@ -208,14 +208,9 @@ export function CodePuppySessionTimeline(props: CodePuppySessionTimelineProps = 
     stopCatalog?.()
     stopRuntime()
   })
+  createEffect(on(sessionDirectory, () => setProviders(undefined)))
   createEffect(
-    on(sessionDirectory, (directory) => {
-      setProviders(undefined)
-      if (directory) onCleanup(subscribeCatalogUpdated(directory, catalogChanged))
-    }),
-  )
-  createEffect(
-    on([sessionDirectory, catalogRevision], ([directory]) => {
+    on([sessionDirectory, catalogRevision, () => state()?.catalog], ([directory]) => {
       if (!directory) return
       let stale = false
       void sync.client.catalog.providers(directory).then((list) => !stale && setProviders(list), () => {})

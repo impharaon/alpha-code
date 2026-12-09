@@ -12,7 +12,7 @@ import type { EngineClient } from "../services/engine-client"
 import { streamEngineEvents } from "../services/engine-events"
 import { notifySseReconnected } from "../runtime-recovery"
 import { createApprovalEngine, createReceiptLedger, toPermissionRequest, toQuestion } from "../services/engine-approvals"
-import { authenticateMcp, createMcpControl, createMcpSignIns, toMcpElicitation } from "../services/engine-mcp-signin"
+import { authenticateMcp, createMcpControl, toMcpElicitation, windowMcpSignIns } from "../services/engine-mcp-signin"
 import { SCOPE_ANCESTRY_MAX_DEPTH } from "./session-tree"
 import { LOCATION_VIEW_RENEW_MS, LOCATION_VIEW_RPC } from "../../../../util/src/codepuppy-location-view"
 
@@ -201,7 +201,7 @@ export function createEngineSync(input: {
   const api = client.api
   const ledger = createReceiptLedger(createApprovalEngine(api))
   const mcpControl = createMcpControl(api)
-  const signIns = createMcpSignIns()
+  const signIns = windowMcpSignIns
   const children = new Map<string, Child>()
   const listeners = new Set<EngineSyncListener>()
   const [global, setGlobal] = createStore({ connected: false, projects: [] as Project[], sessionNotFound: undefined as { directory: string; sessionID: string } | undefined })
@@ -524,7 +524,6 @@ export function createEngineSync(input: {
     ledger,
     mcp: {
       ...mcpControl,
-      signIns: signIns.registry,
       /** #2000 20c:登录交给窗口里唯一的登录窗口去办(失败时它留着给「重试」);这里拿到的是窗口关上时的结果。 */
       authenticate: (directory: string | undefined, name: string, signal?: AbortSignal) =>
         signIns.request({

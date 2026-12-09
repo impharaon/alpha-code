@@ -5,20 +5,14 @@
 import { createSignal, onCleanup, Show } from "solid-js"
 import type { McpSignIns, McpStatus } from "../../shared/engine-types"
 import { PackageOAuthDialog } from "../extensions/package-account-dialog"
-import { MCP_SIGN_IN_CANCELLED } from "../services/engine-mcp-signin"
-import { useServer } from "../stores/engine-server"
+import { MCP_SIGN_IN_CANCELLED, windowMcpSignIns } from "../services/engine-mcp-signin"
 
 /**
- * 挂在用户在浏览的服务器(primaryKey)的登录登记上:连接器登录都从那台发起,
- * 看着后台自动化会话(活动服务器是自动化引擎)时照样弹得出来(DESIGN-v033-plugins-preview-office §4.9)。
+ * 挂在窗口唯一的登录登记上:用户在浏览的服务器与后台自动化引擎发起的登录都在这里显示(看着自动化会话时,对话里的卡片经那台
+ * 自动化引擎发起;DESIGN-v033-plugins-preview-office §4.9)。
  */
 export function McpSignInHost() {
-  const server = useServer()
-  return (
-    <Show when={server.sync(server.primaryKey)} keyed>
-      {(primary) => <McpSignInWindow signIns={primary.mcp.signIns} />}
-    </Show>
-  )
+  return <McpSignInWindow signIns={windowMcpSignIns.registry} />
 }
 
 function McpSignInWindow(props: { signIns: McpSignIns }) {

@@ -75,7 +75,7 @@ export type McpSignInTrack = (attempt: McpSignInAttempt) => () => void
 export const MCP_SIGN_IN_CANCELLED = { status: "failed", error: "cancelled", code: "cancelled" } as McpStatus
 
 /**
- * 一个窗口一份(#2000 20c):对话、问题入口、连接器启动、定制中心的登录都进窗口里唯一的那个登录窗口(样张 #hub-stage-oauth)。
+ * 登录登记(#2000 20c;窗口用 `windowMcpSignIns` 那一份):对话、问题入口、连接器启动、定制中心的登录都进窗口里唯一的那个登录窗口(样张 #hub-stage-oauth)。
  * 发起方拿到的是窗口关上时的结果:登录没成时窗口留着说原因、给「重试」,发起方一直等到用户重试成功或关掉窗口。
  * 发起方中止(换了服务器、离开)⇒ 这次登录以「已取消」结束,窗口关上。
  */
@@ -116,6 +116,9 @@ export function createMcpSignIns() {
   }
   return { registry, request }
 }
+
+/** 窗口里唯一的一份:每台引擎(用户在浏览的、后台自动化的)的登录都进它,窗口里唯一的登录窗口据它显示。 */
+export const windowMcpSignIns = createMcpSignIns()
 
 /** 轮询间隔(设计「MCP OAuth on 2.x」§4),固定常量。 */
 export const MCP_AUTH_POLL_MS = 1_000

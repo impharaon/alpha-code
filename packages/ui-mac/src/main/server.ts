@@ -286,15 +286,16 @@ let containerWrites: (path: string) => boolean = () => true
 let containerAddon: string | undefined
 let containerSingleton: ReturnType<typeof createContainerConnectors> | undefined
 let containerSwept = false
+const containerNative = () => {
+  try {
+    return containerAddon ? loadPackageManagerNative(containerAddon) : undefined
+  } catch {
+    return undefined
+  }
+}
 export function containerConnectors(): ReturnType<typeof createContainerConnectors> {
   if (containerSingleton) return containerSingleton
-  const native = (() => {
-    try {
-      return containerAddon ? loadPackageManagerNative(containerAddon) : undefined
-    } catch {
-      return undefined
-    }
-  })()
+  const native = containerNative()
   const birth = (pid: number): string | undefined => {
     if (native) return native.packageManagerProcessIdentity(pid)?.startAbstime.toString()
     try {
@@ -333,6 +334,15 @@ export function containerConnectors(): ReturnType<typeof createContainerConnecto
     log: (line) => getLogger()?.log(line),
   })
   return containerSingleton
+}
+/**
+ * C-7: once per app run, after the first engine generation named the native module, containers and networks whose owner main
+ * is gone are removed. Without the kernel's process identity a live owner cannot be told from a reused pid, so nothing is.
+ */
+export async function sweepLeftoverContainers(): Promise<void> {
+  if (containerSwept || !containerNative()) return
+  containerSwept = true
+  await containerConnectors().sweep()
 }
 /** App quit (P-28): after the sidecars stopped, every container and network this main created goes (bounded; §4.4). */
 export async function releaseOwnedContainers(): Promise<void> {
@@ -1258,10 +1268,6 @@ export async function spawnLocalServer(
   // Without a fence no process is fenced, so nothing is fence-writable; with one, its write rules decide (unreadable ⇒ all).
   containerWrites = fence ? generationWrites : () => false
   containerAddon = fence?.addonPath ?? containerAddon
-  if (!containerSwept) {
-    containerSwept = true
-    void containerConnectors().sweep().catch((error: unknown) => getLogger()?.warn(`container: startup sweep failed: ${serializeError(error).message}`))
-  }
   const listening = (() => {
     try {
       return fence ? loadListeningProcesses(fence.addonPath) : undefined

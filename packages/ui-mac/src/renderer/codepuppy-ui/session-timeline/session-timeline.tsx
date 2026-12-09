@@ -80,7 +80,10 @@ export function CodePuppySessionTimeline(props: CodePuppySessionTimelineProps = 
     if (!identity) return ""
     return `${identity.serverKey} ${identity.directory} ${identity.sessionID}`
   })
-  const sessionID = () => live.current()?.identity.sessionID
+  // 按值收成 memo:current() 在回合每换一个阶段、标题每改一次都重建快照,会话并没有换;
+  // 直接透传会让下面按会话 / 目录重读的东西(后台任务卡、模型显示名)在回答途中一遍遍清空重读。
+  const sessionID = createMemo(() => live.current()?.identity.sessionID)
+  const sessionDirectory = createMemo(() => live.current()?.identity.directory)
 
   const state = () => {
     const id = sessionID()
@@ -193,7 +196,7 @@ export function CodePuppySessionTimeline(props: CodePuppySessionTimelineProps = 
   const [providers, setProviders] = createSignal<ProviderList | undefined>()
   createEffect(
     on(
-      () => live.current()?.identity.directory,
+      sessionDirectory,
       (directory) => {
         setProviders(undefined)
         if (!directory) return

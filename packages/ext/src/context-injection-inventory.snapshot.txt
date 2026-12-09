@@ -58,7 +58,7 @@ tool.cloud_image_generate.description                     text      tool-descrip
 tool.cloud_status.args.job_id                             text      tool-arg-description      30    1024    3%
 tool.cloud_status.description                             text      tool-description         172    1024   17%
 tool.cloud_video_understand.description                   text      tool-description         203    1024   20%
-tool.cloud_vision.args.image                              text      tool-arg-description      93    1024    9%
+tool.cloud_vision.args.image                              text      tool-arg-description     126    1024   12%
 tool.cloud_vision.args.question                           text      tool-arg-description      57    1024    6%
 tool.cloud_vision.description                             text      tool-description         197    1024   19%
 tool.cloud_web_fetch.args.url                             text      tool-arg-description      18    1024    2%
@@ -158,7 +158,7 @@ rebrand.identity-meta                                     rebrand   system      
 rebrand.identity-trinity                                  rebrand   system                    97     512   19%
 rebrand.tool-use-meta                                     rebrand   system                    33     512    6%
 rebrand.worktree-hint                                     rebrand   system                   245     512   48%
-fragments: 158; injected bytes: 38957; declared limits total: 222208
+fragments: 158; injected bytes: 38990; declared limits total: 222208
 references (paths / verbs / definitions supplied by others — carry no Code Puppy text, not counted):
   ref.mcp                /mcp               MCP server 定义(type / url / oauth / headers):项目 MCP 经 ext 的 mcp.transform 补缺;ui-mac 主进程直写配置(codepuppy-config-injection.ts / mcp-default-deny.ts / ext-disabled-injection.ts);工具表是远端 server 的字。#1897:桌面不再注入云 MCP
   ref.schema             /$schema           ui-mac 无继承 config 时种下的 JSON Schema URL(codepuppy-config-injection.ts:91)

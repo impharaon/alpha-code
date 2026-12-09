@@ -7,7 +7,8 @@ import { outputs } from "../../ui-mac/resources/video-mcp/contracts"
 // 2.x 的形状和 v1 不同,做法随之收成两处:
 //   · `session.hook.context`(每次模型请求前,拿到这次请求的 `messages` 副本与 `model`):
 //       ① 从这次请求的历史里重建本会话的图片登记簿 —— 用户消息里的图片 `media` 部件、`read` 工具结果里的图片文件项
-//          (路径取同一次调用的 `input.path`);编号按出现顺序,所以每次请求重建的结果一样,重启也不漂移;
+//          (路径取同一次调用的 `input.path`)、本会话 `cloud_image_generate` 写下且盘上内容仍是那份的图(路径与 sha256 取它的
+//          结果,只登记、不自动识图);编号按出现顺序,所以每次请求重建的结果一样,重启也不漂移;
 //       ② 历史里 `codepuppy_vision` 因审核被拒的结果(远端 isError ⇒ 2.x 记成 error 结果),换成一句登记过的「这张图片无法识别」;
 //       ③ 模型看不了图 ⇒ 把每张图换成登记过的转写块 / 失败块(只改本次请求的副本,不动持久化的消息),并在 system 末尾追加
 //          一段登记过的说明(云端可用 ⇒ 带追问工具 id 的那句,不可用 ⇒ 离线那句)。2.x 自己对不支持的部件会换成一句报错
@@ -24,8 +25,10 @@ import { outputs } from "../../ui-mac/resources/video-mcp/contracts"
 // 「模型能不能看图」的真源是引擎目录里该模型的 `capabilities.input`(modelFacts);查不到 ⇒ 按看不了处理
 // (基线 §2-B 第 6 条:代价是多一次识图,不会漏识)。
 
+import { createHash } from "node:crypto"
+import { readFile } from "node:fs/promises"
 import path from "node:path"
-import type { CloudCallContext } from "../../ui-mac/src/shared/cloud-native-bridge"
+import type { CloudCallContext, CloudCallTool } from "../../ui-mac/src/shared/cloud-native-bridge"
 import {
   CLOUD_VISION_FALLBACK_ON_REFUSAL,
   CLOUD_VISION_MODEL,
@@ -121,6 +124,33 @@ const imageFileItem = (item: unknown): item is { type: "file"; uri: string; mime
 const toolName = (part: Part) =>
   typeof part.namespace === "string" && part.namespace ? `${part.namespace}_${String(part.name)}` : String(part.name)
 
+/** 本会话自己写图的工具:生图结果只有落盘路径与 sha256(cloud-native-tools.ts imageGenerate),图片字节不进历史。 */
+const IMAGE_GENERATE_TOOL = "cloud_image_generate" satisfies CloudCallTool
+
+/** 生图结果声明的落盘文件(绝对路径)与它的 sha256;不是生图结果、结果不是那个形状 ⇒ undefined。 */
+function generatedImageClaim(part: Part, directory: string): { path: string; sha256: string } | undefined {
+  const result = part.result as { type?: unknown; value?: unknown } | undefined
+  if (toolName(part) !== IMAGE_GENERATE_TOOL || result?.type !== "text" || typeof result.value !== "string") return undefined
+  let declared: { saved_path?: unknown; sha256?: unknown }
+  try {
+    declared = JSON.parse(result.value)
+  } catch {
+    return undefined
+  }
+  if (typeof declared?.saved_path !== "string" || !declared.saved_path || typeof declared.sha256 !== "string") return undefined
+  return { path: path.resolve(directory, declared.saved_path), sha256: declared.sha256 }
+}
+
+/**
+ * 声明的那张图 → 登记用的字节。只认盘上内容的 sha256 与声明一致:生成之后被改过、删掉、读不出的都不算 —— 那就和任何
+ * 没读过的文件一样,得先 Read。所以这里送云端的只会是本会话工具自己写下的那份内容,不是任意文件。
+ */
+async function generatedImageBytes(claim: { path: string; sha256: string }): Promise<string | undefined> {
+  const bytes = await readFile(claim.path).catch(() => undefined)
+  if (!bytes || createHash("sha256").update(bytes).digest("hex") !== claim.sha256) return undefined
+  return bytes.toString("base64")
+}
+
 /** 按原类重建一条消息(2.x 的消息是 Schema 类的实例;不 import 上游的类,沿用实例自己的构造器)。 */
 const withContent = (message: MessageLike, content: unknown[]) => new message.constructor({ ...message, content })
 
@@ -172,12 +202,19 @@ export function createCloudVisionHooks(deps: CloudVisionHookDeps) {
         const replaced = new Map<number, unknown[]>()
         const contentOf = (index: number) => replaced.get(index) ?? ((event.messages[index] as MessageLike).content as unknown[])
         const videoTools = new Set<string>()
+        /** 生图结果的工具调用 id → 盘上那张图(读盘是异步的,先读好,下面按出现顺序登记,编号与 Read 的图一起不漂移)。 */
+        const generated = new Map<string, { base64: string; path: string }>()
         for (const raw of event.messages) {
           const content = (raw as MessageLike).content
           if (!Array.isArray(content)) continue
           for (const value of content) {
             const part = value as Part
-            if (part.type === "tool-result" && !videoTools.has(toolName(part)) && await deps.isVideoFrames(toolName(part))) videoTools.add(toolName(part))
+            if (part.type !== "tool-result") continue
+            if (!videoTools.has(toolName(part)) && await deps.isVideoFrames(toolName(part))) videoTools.add(toolName(part))
+            const claim = generatedImageClaim(part, deps.directory)
+            if (!claim || session.list().some((entry) => entry.hash === claim.sha256 && entry.path === claim.path)) continue
+            const base64 = await generatedImageBytes(claim)
+            if (base64) generated.set(String(part.id), { base64, path: claim.path })
           }
         }
         event.messages.forEach((raw, m) => {
@@ -199,6 +236,12 @@ export function createCloudVisionHooks(deps: CloudVisionHookDeps) {
               return
             }
             if (part.type !== "tool-result") return
+            // 本会话工具写下的图:只登记(之后可按路径 / 文件名追问),不进 slots —— 历史里没有图可换,也不自动出网识图。
+            const made = generated.get(String(part.id))
+            if (made) {
+              session.register(made)
+              return
+            }
             const result = part.result as { type?: unknown; value?: unknown }
             if (
               VISION_TOOL_NAMES.has(toolName(part)) &&
@@ -287,8 +330,8 @@ export function createCloudVisionHooks(deps: CloudVisionHookDeps) {
     },
 
     /**
-     * #1897:原生识图工具 `cloud_vision`。`image` 只认本会话里出现过的图(附件编号 / 文件名 / Read 读过的路径 / 视频画面
-     * frameId)或 base64 本体 —— 不从路径读盘(读盘的权限判定归 Read,见 cloud-vision.ts 文件头)。同一张图同一个问题
+     * #1897:原生识图工具 `cloud_vision`。`image` 只认本会话里出现过的图(附件编号 / 文件名 / Read 读过的路径 / 本会话生图写下的路径 /
+     * 视频画面 frameId)或 base64 本体 —— 不按模型给的路径读盘(读盘的权限判定归 Read,见 cloud-vision.ts 文件头)。同一张图同一个问题
      * 只出网一次(登记簿与插件存储的转写缓存)。失败一律抛 CloudToolFailureV1(与其它云工具同一形:第一行指引 + 失败体):
      * 未登录 ⇒ `not-authenticated`;平台拒绝(402 额度、审核、限流…)⇒ 平台给的 code / next / request_id 原样;本机判出的
      * (解不开图、回答没有正文)⇒ 以失败类为 code。登记过的失败块只给自动转写(context 钩子)用。
@@ -333,7 +376,7 @@ export function createCloudVisionHooks(deps: CloudVisionHookDeps) {
               message:
                 `${CLOUD_VISION_TOOL}: no image in this session matches "${ref}". ` +
                 (known ? `Known images: ${known}. ` : "No images have been seen in this session yet. ") +
-                "Pass an attachment number, a file name, or a path that was already read with the Read tool; for a file that has not been read yet, call Read on that path first — reading it registers the image here.",
+                "Pass an attachment number, a file name, or a path that was already read with the Read tool or saved by cloud_image_generate in this session; for any other file, call Read on that path first — reading it registers the image here.",
             })
           }
           const frameMetadata = frame ? { [VIDEO_FRAME_KEY]: frame } : {}

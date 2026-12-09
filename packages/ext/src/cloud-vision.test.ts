@@ -590,6 +590,36 @@ describe("#1897 原生 cloud_vision(模型追问)", () => {
     expect((refused as { metadata?: Record<string, unknown> }).metadata).toMatchObject({ codepuppyCloudFailure: failure })
   })
 
+  // cloud_image_generate 的结果只有 `{ saved_path, width, height, sha256 }`(main 落盘,cloud-native-tools.ts imageGenerate),
+  // 图片字节不进历史;以前登记簿只认历史里的字节,刚生成的图要先 Read 一遍才能追问。
+  test("本会话 cloud_image_generate 写下的图:按路径 / 文件名第一次追问就命中,登记本身不出网;没读过的别的图、生成后被换掉的图仍被拒", async () => {
+    const generated = join(root, "art", "furina_marker_watercolor.png")
+    const unread = join(root, "art", "unread.png")
+    mkdirSync(join(root, "art"), { recursive: true })
+    writeFileSync(generated, screenshot)
+    writeFileSync(unread, await syntheticScreenshot(64, 48))
+    const history = [
+      Message.user([Message.text("画一张水彩风的芙宁娜,然后看看画得怎么样")]),
+      Message.assistant([ToolCallPart.make({ id: "call_gen", name: "cloud_image_generate", input: { prompt: "水彩芙宁娜", output_path: "art/furina_marker_watercolor.png" } })]),
+      Message.tool(ToolResultPart.make({ id: "call_gen", name: "cloud_image_generate", result: { type: "text", value: JSON.stringify({ saved_path: generated, width: 2600, height: 1600, sha256: screenshotHash }) } })),
+    ]
+    const h = createCloudVisionHooks({ directory: root, seesImages: async () => false, isVideoFrames: async () => false, bridge: mainBridge as never })
+    await h.context({ sessionID: "ses_g1", model: GLM, system: [], messages: history })
+    expect(requests).toHaveLength(0)
+    for (const image of [generated, "art/furina_marker_watercolor.png", "furina_marker_watercolor.png"]) {
+      const answer = (await h.tool().execute({ image, question: "画面里有什么?" }, ctx("ses_g1"))) as { content: string }
+      expect(answer.content).toBe(CLOUD_TEXT)
+    }
+    expect(requests).toHaveLength(1)
+    const refused = async (sessionID: string, image: string) =>
+      String(((await h.tool().execute({ image }, ctx(sessionID)).then(() => undefined, (error: unknown) => error)) as { message?: string } | undefined)?.message)
+    expect(await refused("ses_g1", unread)).toContain(`no image in this session matches "${unread}"`)
+    writeFileSync(generated, await syntheticScreenshot(64, 48))
+    await h.context({ sessionID: "ses_g2", model: GLM, system: [], messages: history })
+    expect(await refused("ses_g2", generated)).toContain("No images have been seen in this session yet")
+    expect(requests).toHaveLength(1)
+  }, 60_000)
+
   test("平台故障(502 provider_unavailable)⇒ 平台的 code 原样、next none;连不上桥 ⇒ cloud-bridge-unavailable", async () => {
     const h = hooks()
     await seen(h, "ses_n4")

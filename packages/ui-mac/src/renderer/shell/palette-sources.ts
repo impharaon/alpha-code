@@ -4,6 +4,7 @@ import type { CommandOption } from "../stores/commands"
 import { PALETTE_COMMAND_ID } from "../stores/commands"
 import type { CodePuppyProject, CodePuppySession } from "../sidebar/use-projects"
 import { sessionDisplayTitle } from "../codepuppy-ui/session-title"
+import { workspaceDisplayName } from "../codepuppy-ui/default-workspace"
 import type { PaletteItem, PaletteSource } from "../features/command-palette"
 import type { InstalledEntry } from "../features/extensions"
 import { SETTINGS_SECTIONS, keybindToCombo, type SettingsSectionId } from "../features/settings"
@@ -37,7 +38,8 @@ export function sessionItems(projects: readonly CodePuppyProject[], open: Palett
       id: `session:${session.id}`,
       group: "对话" as const,
       label: sessionDisplayTitle(session.title),
-      sub: project.name,
+      // 与左栏同一个名字:默认工作区写「Code Puppy」。
+      sub: workspaceDisplayName(project.worktree, project.name),
       end: relativeDay(session.updated, now),
       icon: "message" as const,
       // 打开后焦点交给这段会话的输入框(stores/composer-channel),面板关闭时不把焦点还回去(#1959)。

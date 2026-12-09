@@ -1150,7 +1150,8 @@ describe("对话左栏", () => {
     const now = Date.now()
     const at = (minutes: number) => now - minutes * 60_000
     const many = Array.from({ length: 8 }, (_, index) => ({ ...session(`p${index}`, `第 ${index + 1} 个`, "/work/app"), updated: at(12 + index) }))
-    const fake = fakeProjects([project("/work/app", many), project("/Users/me/code-puppy", [{ ...session("c1", "周末旅行计划", "/Users/me/code-puppy"), updated: at(30) }])])
+    const listed = [project("/work/app", many), project("/Users/me/code-puppy", [{ ...session("c1", "周末旅行计划", "/Users/me/code-puppy"), updated: at(30) }])]
+    const fake = fakeProjects(listed)
     const opened: string[] = []
     const [active, setActive] = createSignal<string | undefined>()
     const sync = { start() {}, session: { status: (id: string) => (id === "p1" ? { type: "busy" } : undefined) } }
@@ -1177,7 +1178,7 @@ describe("对话左栏", () => {
     const puppy = [...host.querySelectorAll("section[aria-label='Code Puppy'] .cs-item")].map((item) => [text(item.querySelector(".lbl")), text(item.querySelector(".meta")), item.classList.contains("sub")])
     expect(puppy).toEqual([["周末旅行计划", "30 分钟", true]])
     // ⌘K「对话」一组:行下的小字是它所在的项目,同一个名字。
-    expect(shell.sessionItems(fake.api.store.projects, () => {}).find((item) => item.label === "周末旅行计划")?.sub).toBe("Code Puppy")
+    expect(shell.sessionItems(listed as never, () => {}).find((item) => item.label === "周末旅行计划")?.sub).toBe("Code Puppy")
 
     // 打开收在里面的那个:整组展开,那一行看得见。
     setActive("p7")

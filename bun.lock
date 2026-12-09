@@ -224,7 +224,7 @@
     },
     "packages/codepuppy-kernel": {
       "name": "@codepuppy/kernel",
-      "version": "0.0.4",
+      "version": "0.0.5",
     },
     "packages/core": {
       "name": "@opencode/core",
@@ -869,7 +869,7 @@
     },
     "packages/ui-mac": {
       "name": "ui-mac",
-      "version": "0.3.5",
+      "version": "0.3.6",
       "dependencies": {
         "@codepuppy/contracts-consumer": "workspace:*",
         "@codepuppy/kernel": "workspace:*",

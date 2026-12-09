@@ -107,13 +107,13 @@ export function parseAutomationText(input: string): NlParseResult {
   const hasEnWeekly = /\bevery\s+(sun|mon|tue|wed|thu|fri|sat)/i.test(text)
   const dows = hasZhWeekly ? zhDows : hasEnWeekly ? enDows : new Set<number>()
 
-  // 工作日 / 周末 / weekdays / weekends
-  if (/工作日|每个工作日|\bweekdays?\b/i.test(text) && dows.size === 0) {
-    const hit = /工作日|weekdays?/i.exec(text)!
+  // 工作日 / 周末 / weekdays / weekends。「每个工作日」「每周末」整段是周期,前面的「每个 / 每」一起去掉(`#2000`)。
+  if (/工作日|\bweekdays?\b/i.test(text) && dows.size === 0) {
+    const hit = /(?:每个|每)?工作日|weekdays?/i.exec(text)!
     return cronResult(text, `${(time ?? DEFAULT_TIME).minute} ${(time ?? DEFAULT_TIME).hour} * * 1-5`, hit[0], time)
   }
   if (/周末|\bweekends?\b/i.test(text) && dows.size === 0) {
-    const hit = /周末|weekends?/i.exec(text)!
+    const hit = /(?:每个|每)?周末|weekends?/i.exec(text)!
     return cronResult(text, `${(time ?? DEFAULT_TIME).minute} ${(time ?? DEFAULT_TIME).hour} * * 0,6`, hit[0], time)
   }
 

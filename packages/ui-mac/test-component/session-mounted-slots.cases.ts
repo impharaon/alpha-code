@@ -189,6 +189,7 @@ const { hrefFor } = await import("../src/shared/route-manifest")
 const { useServerSync } = await import("../src/renderer/stores/engine-sync")
 const { setRightPanelOpen } = await import("../src/renderer/codepuppy-ui/session-workspace/right-panel-state")
 const { createEngineServer } = await import("../src/renderer/stores/engine-server")
+const { createEngineClient } = await import("../src/renderer/services/engine-client")
 const reviewComments = await import("../src/renderer/stores/session-review-comments")
 const router = await import("@solidjs/router")
 const engineFixture = await import("./fake-engine.fixture")
@@ -225,6 +226,8 @@ type Scene = {
   cancelGate?: Promise<void>
   /** U07:撤回排队输入时引擎回这个失败状态(不撤回)。 */
   cancelStatus?: number
+  /** 引擎答得出模型:目录就绪、平台模型清单、会话在用的模型;输入框经原生客户端读到,模型芯片显示模型名。 */
+  models?: boolean
 }
 const defaultScene = (): Scene => ({
   inbox: [{ id: "inb_1", type: "user", payload: { text: "之后再跑一遍测试" }, delivery: "queue", time: { created: 5 } }],
@@ -242,9 +245,32 @@ const defaultScene = (): Scene => ({
   ptys: [{ id: "pty_1", title: "Terminal 1", command: "zsh", args: [], cwd: DIRECTORY, status: "running", pid: 1 }],
 })
 
+/** 引擎模型清单里的平台模型(与 main 给的有效目录同一份)。 */
+const platformModels = catalog.platformModels.map((model) => ({
+  id: model.id,
+  providerID: catalog.platformProvider.id,
+  name: model.name,
+  api: { id: catalog.platformProvider.id, type: "aisdk", package: "@ai-sdk/openai-compatible" },
+  capabilities: { tools: true, input: ["text"], output: ["text"] },
+  request: { headers: {}, body: {} },
+  variants: [],
+  time: { released: 0 },
+  cost: [],
+  status: "active",
+  enabled: true,
+  limit: { context: 128_000, output: 8_192 },
+}))
+
 function sceneRoutes(scene: Scene): EngineRoute[] {
   const json = (value: unknown, status = 200) => Response.json(value, { status })
+  const modelRoutes: EngineRoute[] = [
+    ["GET", /^\/api\/provider\/([^/]+)$/, (_, m) => json({ data: { id: decodeURIComponent(m[1]!) } })],
+    ["GET", /^\/api\/model$/, () => json({ data: platformModels })],
+    ["GET", /^\/api\/session\/([^/]+)$/, (_, m) =>
+      json({ data: m[1] === CHILD ? session(CHILD, SESSION) : { ...session(m[1]!), model: { providerID: catalog.platformProvider.id, id: catalog.platformModels[0]!.id } } })],
+  ]
   return [
+    ...(scene.models ? modelRoutes : []),
     ["GET", /^\/api\/session\/active$/, () => json({ data: scene.active })],
     ["GET", /^\/api\/project$/, () => json(scene.projects ?? [])],
     ["GET", /^\/api\/session$/, () => json({ data: [...(scene.roots ?? [SESSION]).map((id) => session(id)), session(CHILD, SESSION)], cursor: {} })],
@@ -311,7 +337,7 @@ const click = (node: Element | null | undefined) => {
 }
 
 /** 生产 index.tsx 的窗口(只取会话页要用的那几件:外壳、顶栏「⋯」、对话叶、工作区终端)。 */
-function SessionWindow(props: { onNavigate: (navigate: (href: string) => void) => void }) {
+function SessionWindow(props: { projects: CodePuppyProjectsApi; onNavigate: (navigate: (href: string) => void) => void }) {
   const sync = useServerSync()
   const location = router.useLocation()
   props.onNavigate(router.useNavigate())
@@ -329,7 +355,7 @@ function SessionWindow(props: { onNavigate: (navigate: (href: string) => void) =
     return id && dir ? { directory: dir, sessionID: id } : undefined
   })
   return AppShell({
-    projects,
+    projects: props.projects,
     server: () => undefined,
     directory,
     activeSessionId: sessionId,
@@ -348,7 +374,7 @@ function SessionWindow(props: { onNavigate: (navigate: (href: string) => void) =
       WorkspaceTerminal({
         workspace: directory,
         get children() {
-          return CodePuppySessionWorkspace({ projects })
+          return CodePuppySessionWorkspace({ projects: props.projects })
         },
       }),
     onOpenSession: () => {},
@@ -378,6 +404,9 @@ async function mountShell(scene = defaultScene()) {
     installUpdate: async () => {},
     webviewZoom: () => 1,
   }
+  // 输入框的模型链经 projects.sdk 的原生客户端读引擎;场景不给模型时保持没有客户端(其余用例不涉及模型)。
+  const client = scene.models ? createEngineClient(engineFixture.SIDECAR, { fetch: engine.fetch }) : undefined
+  const shellProjects = client ? ({ ...projects, sdk: () => client } as CodePuppyProjectsApi) : projects
   let navigate: (href: string) => void = () => {}
   const history = router.createMemoryHistory()
   history.set({ value: hrefFor.session("sidecar", SESSION) })
@@ -395,7 +424,7 @@ async function mountShell(scene = defaultScene()) {
         get children() {
           return ShellRoutes({
             router: ((routerProps: Record<string, unknown>) => router.MemoryRouter({ ...routerProps, history } as never)) as never,
-            render: () => SessionWindow({ onNavigate: (next) => (navigate = next) }),
+            render: () => SessionWindow({ projects: shellProjects, onNavigate: (next) => (navigate = next) }),
           })
         },
       }) as never,
@@ -744,5 +773,57 @@ describe("离开本机插件会话先等 SessionEnd 回执", () => {
     main.releaseLeave()
     await waitFor(() => expect(shell.path()).toBe(hrefFor.home()))
     expect(main.leaves).toHaveLength(1)
+  })
+})
+
+// owner 0.3.5 实机:输入框在发送前后、回答完之后一闪一闪 —— 模型芯片左边冒出灰色转圈,整行跟着跳。
+// 回合里会话的运行阶段每变一次(开始、出字、调工具、答完)、标题每改一次,会话快照都换一个新对象;输入框不能因此重读模型。
+describe("回答进行中与答完,输入框的模型区不闪", () => {
+  test("开始回答、出字、调工具、答完、起标题:模型芯片一直是模型名,不出「正在读取」转圈行,引擎模型清单不重读", async () => {
+    const scene = defaultScene()
+    scene.models = true
+    const { host, engine } = await mountShell(scene)
+    const dock = () => workspace(host)
+    const name = catalog.platformModels[0]!.name
+    const chip = () => text(dock()?.querySelector(".a-chip-model .a-chip-label"))
+    await waitFor(() => expect(chip()).toBe(name))
+    await waitFor(() => expect(dock()?.querySelector(".a-comp-model-status, .a-comp-model-alert")).toBeNull())
+    const modelReads = () => engine.calls.filter((call) => call.method === "GET" && call.path === "/api/model").length
+    const readsBefore = modelReads()
+
+    // 每次 DOM 变化都记下这一刻输入框里看得见的:模型芯片的字、有没有状态行、是不是停止按钮。
+    const seen: string[] = []
+    const note = () => {
+      const row = dock()?.querySelector(".a-comp-model-status, .a-comp-model-alert")
+      const entry = `${chip()} | ${row ? text(row) : "-"} | ${dock()?.querySelector(".a-comp-stop") ? "停止" : "发送"}`
+      if (seen.at(-1) !== entry) seen.push(entry)
+    }
+    note()
+    const observer = new MutationObserver(note)
+    observer.observe(host, { subtree: true, childList: true, characterData: true, attributes: true })
+    const frame = (type: string, data: Record<string, unknown> = {}) => engine.push({ type, location: { directory: DIRECTORY }, data: { sessionID: SESSION, ...data } })
+    try {
+      frame("session.execution.started")
+      await waitFor(() => expect(dock()?.querySelector(".a-comp-stop")).toBeTruthy())
+      for (const [type, data] of [
+        ["session.text.started", {}],
+        ["session.tool.called", { id: "call_1" }],
+        ["session.tool.success", { id: "call_1" }],
+        ["session.text.started", {}],
+        ["session.step.ended", {}],
+        ["session.execution.succeeded", {}],
+      ] as const) {
+        frame(type, data)
+        for (let round = 0; round < 10; round++) await tick()
+      }
+      await waitFor(() => expect(dock()?.querySelector(".a-comp-send:not(.a-comp-stop)")).toBeTruthy())
+      frame("session.renamed", { title: "整理架构说明(定稿)" })
+      for (let round = 0; round < 30; round++) await tick()
+      await new Promise((resolve) => setTimeout(resolve, 100))
+    } finally {
+      observer.disconnect()
+    }
+    expect(seen).toEqual([`${name} | - | 发送`, `${name} | - | 停止`, `${name} | - | 发送`])
+    expect(modelReads(), "回合里不该重读引擎模型清单").toBe(readsBefore)
   })
 })

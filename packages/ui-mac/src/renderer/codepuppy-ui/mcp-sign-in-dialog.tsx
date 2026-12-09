@@ -28,7 +28,11 @@ function McpSignInWindow(props: { signIns: McpSignIns }) {
             label={request.name}
             serviceName={request.name}
             startOnOpen
-            authorize={(_name, hooks) => request.attempt(hooks)}
+            authorize={(_name, hooks) => {
+              // 每次尝试从「已取消」算起:这次取消了,发起方就拿到取消,而不是上一次的结果。
+              outcome = MCP_SIGN_IN_CANCELLED
+              return request.attempt(hooks)
+            }}
             onOutcome={(status) => void (outcome = status)}
             onClose={() => request.settle(outcome)}
           />

@@ -3213,7 +3213,7 @@
     },
     {
       "id": "mcp-local-first-use-start",
-      "decision": "A local connector whose tools are known without running it (bundled declaration, or the listing it gave when it last ran) starts on its first use — a tool call, a resource or prompt read, an explicit connect — never because its folder opened; it reads as ready until a start fails. Owner 2026-12-08 (#2000 D1): 「这个使用到才启动。大部分的使用时不会使用 office 浏览器等工具吧。」",
+      "decision": "A local connector whose tools are known without running it (bundled declaration, or the listing it gave when it last ran) starts on its first use — a tool call, a resource or prompt read, an explicit connect — never because its folder opened; it reads as ready until a start fails. A connector never seen running starts once to learn its listing and stops as soon as that listing is saved, unless it was used meanwhile (#2000 item 21). Owner 2026-12-08 (#2000 D1): 「这个使用到才启动。大部分的使用时不会使用 office 浏览器等工具吧。」",
       "adr": [
         "ADR-041"
       ],

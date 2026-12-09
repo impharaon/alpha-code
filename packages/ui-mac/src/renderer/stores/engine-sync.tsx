@@ -525,8 +525,21 @@ export function createEngineSync(input: {
     mcp: {
       ...mcpControl,
       signIns: signIns.registry,
+      /** #2000 20c:登录交给窗口里唯一的登录窗口去办(失败时它留着给「重试」);这里拿到的是窗口关上时的结果。 */
       authenticate: (directory: string | undefined, name: string, signal?: AbortSignal) =>
-        authenticateMcp(api, { name, directory, signal, openLink: input.openLink ?? (() => {}), track: signIns.track }),
+        signIns.request({
+          name,
+          signal,
+          attempt: (hooks) =>
+            authenticateMcp(api, {
+              name,
+              directory,
+              signal: hooks.signal,
+              openLink: input.openLink ?? (() => {}),
+              onAttempt: hooks.onAttempt,
+              track: (entry) => (hooks.onSignIn({ url: entry.url, paste: entry.paste, complete: entry.complete }), () => {}),
+            }),
+        }),
     },
     global,
     start,

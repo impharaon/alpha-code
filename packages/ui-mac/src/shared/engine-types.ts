@@ -228,13 +228,22 @@ export type ProviderList = { all: Provider[]; default: Record<string, string>; c
 export type McpStatus = McpServer["status"] & { code?: string }
 
 /** 进行中的 MCP 登录(OAuth)。 */
-export type McpSignIn = { readonly id: string; readonly name: string; readonly url: string; readonly paste: boolean; readonly expires: number }
+/** 一次连接器登录,由窗口里唯一的登录窗口去办(#2000 20c):打开时与「重试」时各跑一次尝试,关上时把结果交回发起方。 */
+export interface McpSignInRequest {
+  readonly id: string
+  readonly name: string
+  /** 跑一次尝试;浏览器那边开始等待时经 `onSignIn` 交出地址与「交回回调地址」。 */
+  attempt(hooks: {
+    signal: AbortSignal
+    onAttempt?: (attempt: { integrationID: string; attemptID: string }) => void
+    onSignIn: (entry: { url: string; paste: boolean; complete: (url: string) => Promise<void> }) => void
+  }): Promise<McpStatus>
+  /** 窗口关上:发起方拿到这个结果。 */
+  settle(status: McpStatus): void
+}
 export interface McpSignIns {
-  list(): readonly McpSignIn[]
+  list(): readonly McpSignInRequest[]
   subscribe(listener: () => void): () => void
-  /** 交回浏览器地址栏里的回调地址;引擎不认时以它给的原因拒绝,登录照旧等着。 */
-  complete(id: string, url: string): Promise<void>
-  cancel(id: string): void
 }
 
 export type ElicitationOption = { readonly value: string; readonly label: string }

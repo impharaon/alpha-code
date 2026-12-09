@@ -101,7 +101,7 @@ function mountRoutes(primaryRoutes: Parameters<typeof engineFixture.fakeEngine>[
         server,
         get children() {
           // 窗口里的登录对话框与路由同住(生产的 Window 挂在路由里)。
-          const render = (route: () => Route) => (signInHost ? [Probe({ route }), solid.createComponent(McpSignInHost, { openLink: () => {} })] : Probe({ route }))
+          const render = (route: () => Route) => (signInHost ? [Probe({ route }), solid.createComponent(McpSignInHost, {})] : Probe({ route }))
           return ShellRoutes({ router: RestoredMemoryRouter as never, render: render as never })
         },
       }) as never,
@@ -118,6 +118,9 @@ function mountRoutes(primaryRoutes: Parameters<typeof engineFixture.fakeEngine>[
   }
   return { server, seen, where, primary, automation }
 }
+
+// 窗口里的登录窗口(定制中心的同一个登录窗口,标题「连接 … 账户」)。
+const signInWindow = () => document.querySelector<HTMLElement>("[data-stage-oauth]")?.closest<HTMLElement>('[role="dialog"], [role="alertdialog"]') ?? null
 
 describe("打开自动化运行会话到得了那段会话", () => {
   test("面板点「打开会话」⇒ 路由落在后台自动化引擎的那段会话;活动服务器换过去,用户在浏览的服务器不变;对话模式", async () => {
@@ -205,10 +208,10 @@ describe("看着自动化会话时,用户在浏览的服务器照样连着", () 
     await waitFor(() => expect(where()).toEqual({ kind: "session", serverKey: AUTOMATION_URL, id: "ses_run" }))
     const stop = new AbortController()
     const signIn = server.sync(server.primaryKey)!.mcp.authenticate(undefined, "github", stop.signal).catch(() => undefined)
-    await waitFor(() => expect(document.querySelector('[role="dialog"]')?.textContent ?? "").toContain("github"))
+    await waitFor(() => expect(signInWindow()?.textContent ?? "").toContain("github"))
     stop.abort()
     await signIn
-    await waitFor(() => expect(document.querySelector('[role="dialog"]')).toBeNull())
+    await waitFor(() => expect(signInWindow()).toBeNull())
   })
 
   // #2000 20c:对话、问题入口、连接器启动发起的登录与定制中心是同一个登录窗口(样张 #hub-stage-oauth 的等待 / 失败两态):
@@ -240,20 +243,21 @@ describe("看着自动化会话时,用户在浏览的服务器照样连着", () 
     await until(() => expect(server.sync(server.primaryKey)).toBeDefined())
     let settled: { status: string } | undefined
     void server.sync(server.primaryKey)!.mcp.authenticate(undefined, "github").then((status) => void (settled = status))
-    const signInWindow = () => document.querySelector<HTMLElement>("[data-stage-oauth]")
-    await until(() => expect(document.querySelector('[role="dialog"]')?.textContent ?? "").toContain("github"))
+    const phase = () => document.querySelector("[data-stage-oauth]")?.getAttribute("data-stage-phase")
+    await until(() => expect(signInWindow()?.textContent ?? "").toContain("github"))
+    expect(phase()).toBe("waiting")
     // 浏览器那边过期了:窗口留着,说原因,给「重试」;发起方还没拿到结果。
     outcome = { status: "expired" }
-    await until(() => expect(signInWindow()?.getAttribute("data-stage-phase"), "登录没成,窗口突然消失了").toBe("failed"))
+    await until(() => expect(phase(), "登录没成,窗口突然消失了").toBe("failed"))
     expect(document.querySelector("[data-stage-failure]")?.textContent).toBe("登录已过期，请重新登录")
     expect(settled).toBeUndefined()
     outcome = { status: "pending" }
     ;(document.querySelector("[data-stage-retry]") as HTMLButtonElement).click()
     await until(() => expect(connects).toBe(2))
-    await until(() => expect(signInWindow()?.getAttribute("data-stage-phase")).toBe("waiting"))
+    await until(() => expect(phase()).toBe("waiting"))
     primary.state.mcp = [{ name: "github", status: { status: "connected" } }]
     outcome = { status: "complete" }
     await until(() => expect(settled?.status).toBe("connected"))
-    expect(document.querySelector('[role="dialog"]')).toBeNull()
+    expect(signInWindow()).toBeNull()
   }, 20_000)
 })

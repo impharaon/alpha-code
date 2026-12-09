@@ -11,8 +11,6 @@ import type { render } from "solid-js/web"
 import type { DIALOG_TITLE_ERROR, Dialog } from "./Dialog"
 import type { MODAL_EXEMPT_ATTR, returnFocusToDialog } from "./dialog-core"
 import type { ExtAuthzDialogState, ExtStandaloneAuthzDialog } from "../extensions/ext-authz"
-import type { McpSignIn, McpSignIns } from "../../shared/engine-types"
-import type { McpSignInDialog } from "./mcp-sign-in-dialog"
 
 type TestRuntime = {
   createComponent: typeof createComponent
@@ -21,7 +19,6 @@ type TestRuntime = {
   DIALOG_TITLE_ERROR: typeof DIALOG_TITLE_ERROR
   Dialog: typeof Dialog
   ExtStandaloneAuthzDialog: typeof ExtStandaloneAuthzDialog
-  McpSignInDialog: typeof McpSignInDialog
   MODAL_EXEMPT_ATTR: typeof MODAL_EXEMPT_ATTR
   returnFocusToDialog: typeof returnFocusToDialog
 }
@@ -820,78 +817,5 @@ describe("fail-closed title and focus restoration", () => {
 
     expect(document.activeElement).toBe(document.querySelector("[data-dialog-focus-anchor]"))
     expect(document.activeElement).not.toBe(document.body)
-  })
-})
-
-// I-01:连接器登录进行中的对话框 —— 照上游 DialogMcpSignIn:粘贴回调地址交回引擎、取消(含关掉对话框)、引擎拒绝时说出原因、
-// 登录结束(登记撤下)即关闭。
-describe("I-01 McpSignInDialog", () => {
-  function store(rejectWith?: string) {
-    let list: McpSignIn[] = [{ id: "att_1", name: "docs", url: "https://auth.example/authorize", paste: true, expires: Date.UTC(2026, 10, 30, 6, 30) }]
-    const listeners = new Set<() => void>()
-    const completed: Array<[string, string]> = []
-    const cancelled: string[] = []
-    const signIns: McpSignIns = {
-      list: () => list,
-      subscribe: (listener) => (listeners.add(listener), () => listeners.delete(listener)),
-      complete: async (id, url) => {
-        completed.push([id, url])
-        if (rejectWith) throw new Error(rejectWith)
-      },
-      cancel: (id) => void cancelled.push(id),
-    }
-    const end = () => ((list = []), listeners.forEach((listener) => listener()))
-    return { signIns, completed, cancelled, end }
-  }
-  function mount(signIns: McpSignIns, opened: string[] = []) {
-    const host = document.createElement("div")
-    document.body.append(host)
-    disposers.push(runtime.render(() => runtime.createComponent(runtime.McpSignInDialog, { signIns, openLink: (url: string) => void opened.push(url) }), host))
-  }
-  // 再次打开浏览器、取消登录(对话框自带的关闭按钮有 aria-label,不在其中)。
-  const footer = () => [...dialog().querySelectorAll<HTMLButtonElement>("button[type='button']:not([aria-label])")]
-  const paste = async (value: string) => {
-    const input = dialog().querySelector<HTMLInputElement>("input[name='redirect']")!
-    input.value = value
-    input.dispatchEvent(new Event("input", { bubbles: true }))
-    dialog().querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
-    await flush()
-  }
-
-  test("粘贴的回调地址交回引擎;登录结束时对话框关闭", async () => {
-    const fake = store()
-    const opened: string[] = []
-    mount(fake.signIns, opened)
-    await flush()
-    expect(dialog().textContent).toContain("docs")
-    await paste("  http://127.0.0.1:50123/callback?code=abc&state=xyz ")
-    expect(fake.completed).toEqual([["att_1", "http://127.0.0.1:50123/callback?code=abc&state=xyz"]])
-    footer()[0]!.click()
-    expect(opened).toEqual(["https://auth.example/authorize"])
-    fake.end()
-    await flush()
-    expect(document.querySelector("[role='dialog']")).toBeNull()
-  })
-
-  test("引擎不认粘贴的地址:说出原因,登录照旧等着", async () => {
-    const fake = store("This URL belongs to a different sign-in")
-    mount(fake.signIns)
-    await flush()
-    await paste("http://127.0.0.1:1/callback?code=x&state=other")
-    await flush()
-    expect(dialog().querySelector("[role='alert']")?.textContent).toBe("This URL belongs to a different sign-in")
-    expect(fake.cancelled).toEqual([])
-  })
-
-  test("取消按钮与 Esc 都取消这次登录;空地址不提交", async () => {
-    const fake = store()
-    mount(fake.signIns)
-    await flush()
-    await paste("   ")
-    expect(fake.completed).toEqual([])
-    expect(dialog().querySelector("[role='alert']")).not.toBeNull()
-    footer()[1]!.click()
-    keydown(dialog(), "Escape")
-    expect(fake.cancelled).toEqual(["att_1", "att_1"])
   })
 })

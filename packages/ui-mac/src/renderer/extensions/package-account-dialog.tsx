@@ -8,6 +8,7 @@ import type { PackageAuthorizationItemV1 } from "../../shared/package-admission"
 import { extensionsIpc } from "./ext-ipc"
 import { CONNECTOR_AUTH_FAILURE_COPY, EXTENSION_STAGE_COPY } from "./package-copy"
 import type { ExtensionsApi } from "./use-extensions"
+import type { McpStatus } from "../../shared/engine-types"
 
 const GITHUB_TOKEN_URL = "https://github.com/settings/personal-access-tokens/new"
 
@@ -251,11 +252,14 @@ export function oauthFailureOf(status: { status: string; error?: string; code?: 
 /**
  * #1994 §4.3.3(样张 #hub-stage-oauth):登录 → 等待浏览器;登录没完成立即停转,说出原因并给「复制诊断码」与下一步 ——
  * 服务方不认客户端时「重置登录配置并重试」,其余(拒绝、过期、连不上)「重试」。取消 = 包留在「需要登录」。
+ * #2000 20c:对话、问题入口、连接器启动发起的登录也用它(窗口里唯一的登录窗口,mcp-sign-in-dialog 的 McpSignInHost);
+ * 那时没有包身份:打开就开始登录,不上报尝试,「重置登录配置」退回「重试」。
  */
 export function PackageOAuthDialog(props: {
   open: boolean
-  packageId: string
-  scopeKey: string
+  /** 没有 = 不是从包发起的登录(窗口登录)。 */
+  packageId?: string
+  scopeKey?: string
   componentId?: string
   label: string
   serviceName: string
@@ -263,8 +267,12 @@ export function PackageOAuthDialog(props: {
   /** 打开即是失败态(投影已是授权配置错误)。 */
   failure?: ConnectorAuthFailure
   authorize: ExtensionsApi["authorizeMcp"]
+  /** 打开即开始登录(跳过说明页)。 */
+  startOnOpen?: boolean
   onClose: () => void
   onAuthorized?: () => void
+  /** 每次登录有了结果(成功或失败;取消不算)。 */
+  onOutcome?: (status: McpStatus) => void
 }) {
   const [phase, setPhase] = createSignal<OAuthPhase>({ kind: "intro" })
   const [signIn, setSignIn] = createSignal<{ url: string; paste: boolean; complete: (url: string) => Promise<void> }>()
@@ -281,9 +289,11 @@ export function PackageOAuthDialog(props: {
     setPasteError("")
     setCopied(false)
     setPhase(props.failure ? { kind: "failed", failure: props.failure } : { kind: "intro" })
+    if (props.open && props.startOnOpen && !props.failure) void start()
   }))
   onCleanup(() => attempt?.abort())
-  const key = () => ({ packageId: props.packageId, scopeKey: props.scopeKey, ...(props.componentId ? { componentId: props.componentId } : {}) })
+  const key = () =>
+    props.packageId === undefined ? undefined : { packageId: props.packageId, scopeKey: props.scopeKey ?? "", ...(props.componentId ? { componentId: props.componentId } : {}) }
   const start = async () => {
     attempt?.abort()
     const controller = new AbortController()
@@ -296,7 +306,8 @@ export function PackageOAuthDialog(props: {
         signal: controller.signal,
         onAttempt: (identity) => {
           attempted = true
-          void extensionsIpc()?.trackOAuthAttempt({ ...key(), ...identity }).catch(() => false)
+          const pack = key()
+          if (pack) void extensionsIpc()?.trackOAuthAttempt({ ...pack, ...identity }).catch(() => false)
         },
         onSignIn: (entry) => { if (attempt === controller) setSignIn(entry) },
       })
@@ -304,22 +315,27 @@ export function PackageOAuthDialog(props: {
       attempt = undefined
       const failure = oauthFailureOf(status)
       if (failure?.code === "cancelled") return
+      props.onOutcome?.(status)
       // R1 #13:还没建出尝试就被拒(main 读不到尝试状态)—— 把码报给 main,投影同样显示「授权配置错误」。
-      if (failure && !attempted && (failure.code === "invalid_client" || failure.code === "unrecognized_client_id"))
-        void extensionsIpc()?.reportOAuthFailure({ ...key(), code: failure.code }).catch(() => false)
+      const pack = key()
+      if (pack && failure && !attempted && (failure.code === "invalid_client" || failure.code === "unrecognized_client_id"))
+        void extensionsIpc()?.reportOAuthFailure({ ...pack, code: failure.code }).catch(() => false)
       if (failure) return void setPhase({ kind: "failed", failure })
       props.onAuthorized?.()
       props.onClose()
     } catch {
       if (attempt !== controller) return
       attempt = undefined
-      if (!controller.signal.aborted) setPhase({ kind: "failed", failure: { code: "transport", message: "" } })
+      if (controller.signal.aborted) return
+      props.onOutcome?.({ status: "failed", error: "", code: "transport" } as McpStatus)
+      setPhase({ kind: "failed", failure: { code: "transport", message: "" } })
     }
   }
   const cancel = async () => {
     attempt?.abort()
     attempt = undefined
-    await extensionsIpc()?.cancelPrerequisite(key()).catch(() => undefined)
+    const pack = key()
+    if (pack) await extensionsIpc()?.cancelPrerequisite(pack).catch(() => undefined)
     props.onClose()
   }
   const submitPaste = async () => {
@@ -334,10 +350,11 @@ export function PackageOAuthDialog(props: {
     }
   }
   const resetAndRetry = async () => {
-    if (resetting()) return
+    const pack = key()
+    if (resetting() || !pack) return
     setResetting(true)
     try {
-      const reset = await extensionsIpc()?.resetOAuthClient(key()).catch(() => undefined)
+      const reset = await extensionsIpc()?.resetOAuthClient(pack).catch(() => undefined)
       if (reset && !reset.ok) return
       await start()
     } finally {
@@ -379,7 +396,7 @@ export function PackageOAuthDialog(props: {
                 </UiButton>
                 {/* 样张 #hub-oauth-client-error:服务方不认客户端 ⇒ 重置登录配置再来;被拒绝、过期、连不上 ⇒ 原样再登录一次(#2000 UX-03)。 */}
                 <Show
-                  when={CLIENT_FAILURE_CODES.has(failure().code)}
+                  when={CLIENT_FAILURE_CODES.has(failure().code) && props.packageId !== undefined}
                   fallback={<UiButton variant="primary" data-stage-retry="" onClick={() => void start()}>{EXTENSION_STAGE_COPY.retry}</UiButton>}
                 >
                   <UiButton variant="primary" loading={resetting()} data-stage-reset-auth="" onClick={() => void resetAndRetry()}>{EXTENSION_STAGE_COPY.resetAuth}</UiButton>
@@ -390,7 +407,7 @@ export function PackageOAuthDialog(props: {
         </Switch>
       }
     >
-      <div data-stage-oauth={props.packageId} data-stage-phase={phase().kind}>
+      <div data-stage-oauth={props.packageId ?? ""} data-stage-phase={phase().kind}>
         <Switch>
           <Match when={phase().kind === "intro"}>
             <p>{EXTENSION_STAGE_COPY.oauthIntro(props.host)}</p>

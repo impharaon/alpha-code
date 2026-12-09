@@ -84,13 +84,15 @@ body[data-width="narrow"]{--at-stage:440px;--at-col:440px;--at-tl:428px}
 .at-route-line svg{margin-top:2px;width:13px;height:13px;stroke:currentColor;stroke-width:1.8;fill:none;stroke-linecap:round;stroke-linejoin:round;flex:none;color:var(--a-text-tertiary)}
 .at-route-line.warn svg{color:var(--a-warning)}
 .at-route-line .muted{color:var(--a-text-tertiary)}
-/* 预览浮层(时间线弹出层家族 #overlays 的「浮层」) */
-.at-peek{position:relative;width:300px;padding:8px;border:1px solid var(--a-border);border-radius:var(--a-radius-lg);background:var(--a-surface-raised,var(--a-surface));box-shadow:var(--a-shadow-lg)}
-.at-peek .img{aspect-ratio:4/3;border-radius:8px;overflow:hidden;background:var(--a-bg-subtle)}
-.at-peek .img svg{width:100%;height:100%;display:block}
-.at-peek .cap{display:flex;justify-content:space-between;gap:8px;padding:8px 4px 2px;font-size:var(--a-text-xs);color:var(--a-text-secondary)}
-.at-peek .cap span:last-child{color:var(--a-text-tertiary);font-variant-numeric:tabular-nums}
-.at-peek::after{content:"";position:absolute;left:30px;bottom:-6px;width:10px;height:10px;background:var(--a-surface);border-right:1px solid var(--a-border);border-bottom:1px solid var(--a-border);transform:rotate(45deg)}
+/* 看大图:设计系统现成的对话框(Dialog 宽档)的缩小示意,不是本稿新画的组件 */
+.at-viewer-stage{display:flex;align-items:center;justify-content:center;padding:28px 20px;border-radius:var(--a-radius-lg);background:var(--a-scrim)}
+.at-viewer{width:100%;max-width:440px;border-radius:var(--a-radius-lg);background:var(--a-surface-raised,var(--a-surface));box-shadow:var(--a-shadow-overlay),inset 0 0 0 1px var(--a-border);overflow:hidden}
+.at-viewer-h{display:flex;align-items:center;gap:12px;padding:16px 16px 0 20px;font-size:var(--a-text-md);font-weight:var(--a-weight-semibold);color:var(--a-text)}
+.at-viewer-h span{flex:1}
+.at-viewer-h svg{width:14px;height:14px;stroke:var(--a-text-secondary);stroke-width:1.8;fill:none;stroke-linecap:round}
+.at-viewer figure{display:flex;flex-direction:column;align-items:center;gap:8px;margin:0;padding:12px 20px 20px}
+.at-viewer figure svg{display:block;width:100%;aspect-ratio:4/3;border-radius:var(--a-radius-md)}
+.at-viewer figcaption{font-size:var(--a-text-xs);color:var(--a-text-tertiary);font-variant-numeric:tabular-nums}
 /* 拖入 */
 .composer.drop{outline:2px dashed var(--a-accent);outline-offset:-2px}
 .at-drop{display:flex;align-items:center;justify-content:center;gap:8px;height:84px;margin:10px 12px 0;border-radius:var(--a-radius-lg);background:var(--a-accent-subtle);color:var(--a-accent);font-size:var(--a-text-sm);font-weight:var(--a-weight-medium)}
@@ -103,8 +105,11 @@ body[data-width="narrow"]{--at-stage:440px;--at-col:440px;--at-tl:428px}
 .at-imgs{display:flex;flex-wrap:wrap;gap:6px;justify-content:flex-end}
 .at-img{display:block;padding:0;border:1px solid var(--a-border);border-radius:var(--a-radius-lg);overflow:hidden;background:var(--a-bg-subtle);cursor:zoom-in}
 .at-img svg{display:block;width:100%;height:100%}
-.at-img.one{width:240px;height:180px}
-.at-img.tile{width:104px;height:104px}
+/* 缩略图随原图比例,整张都在:单张缩进 240 × 180 之内,多张每张缩进 104 × 104 之内;不裁切,小图不放大 */
+.at-img.one.land{width:240px;height:180px}
+.at-img.one.port{width:135px;height:180px}
+.at-img.tile.land{width:104px;height:78px}
+.at-img.tile.port{width:78px;height:104px}
 .at-img:focus-visible{outline:none;box-shadow:var(--a-ring-focus)}
 .at-files{display:flex;flex-wrap:wrap;gap:6px;justify-content:flex-end}
 .at-files .at-file{--at-fw:248px;background:var(--a-surface);box-shadow:var(--a-shadow-xs)}
@@ -142,6 +147,7 @@ body[data-width="narrow"]{--at-stage:440px;--at-col:440px;--at-tl:428px}
     <symbol id="ph1" viewBox="0 0 120 90" preserveAspectRatio="xMidYMid slice"><rect width="120" height="90" fill="#cfd8e3"/><rect y="52" width="120" height="38" fill="#7c8fa6"/><circle cx="88" cy="30" r="12" fill="#f4e3c1"/><path d="M0 60 L30 40 L52 58 L78 36 L120 64 V90 H0z" fill="#5b6d83"/></symbol>
     <symbol id="ph2" viewBox="0 0 120 90" preserveAspectRatio="xMidYMid slice"><rect width="120" height="90" fill="#f1ede6"/><rect x="14" y="14" width="92" height="62" rx="4" fill="#fff" stroke="#d9d2c6"/><rect x="22" y="24" width="40" height="5" rx="2" fill="#3d4757"/><rect x="22" y="34" width="70" height="3" rx="1.5" fill="#a5adba"/><rect x="22" y="41" width="62" height="3" rx="1.5" fill="#a5adba"/><rect x="22" y="52" width="30" height="16" rx="2" fill="#7aa2d6"/><rect x="56" y="58" width="30" height="10" rx="2" fill="#e3b96b"/></symbol>
     <symbol id="ph3" viewBox="0 0 120 90" preserveAspectRatio="xMidYMid slice"><rect width="120" height="90" fill="#2c3440"/><rect x="10" y="10" width="100" height="70" rx="3" fill="#1e252f"/><path d="M18 22h30M18 30h52M24 38h40M24 46h28M18 54h44M18 62h20" stroke="#8fb3a0" stroke-width="3" stroke-linecap="round"/><path d="M60 22h22M74 46h18" stroke="#d6a86c" stroke-width="3" stroke-linecap="round"/></symbol>
+    <symbol id="ph4" viewBox="0 0 90 120"><rect width="90" height="120" fill="#e9dfd3"/><circle cx="45" cy="38" r="17" fill="#c99b7a"/><path d="M14 120 C14 86 28 68 45 68 C62 68 76 86 76 120z" fill="#5b6d83"/></symbol>
   </defs>
 </svg>
 
@@ -171,15 +177,16 @@ body[data-width="narrow"]{--at-stage:440px;--at-col:440px;--at-tl:428px}
     <ul>
       <li>输入框里:图片由 20px 小图标改为 <b>56px 缩略图</b>(可点开看大、可移除);文件由图标 + 文件名改为<b>文件卡</b>(类型图形、文件名、大小、读取路径);拒绝从「一闪而过的提示」改为<b>卡内说明</b>。</li>
       <li>输入框里新增一行:这些图片会被怎样看(模型直接看 / 云端识图 / 当前模型看不了图 / 还不确定)。</li>
-      <li>用户消息里:图片由扩展名方块改为<b>缩略图</b>;文件卡新增<b>读取状态</b>一行。</li>
-      <li>新增一个小浮层:点缩略图在原位看大图(时间线弹出层家族里的「浮层」,同一套外观与关闭方式)。</li>
+      <li>用户消息里:图片由扩展名方块改为<b>保持原图比例的缩略图</b>;文件卡新增<b>读取状态</b>一行。</li>
+      <li>点缩略图看大图:打开设计系统现成的对话框,整张图按原比例完整显示、随窗口收放;不是新路由或新窗口。</li>
     </ul>
-    <b>取代</b>:输入框 <code>.a-comp-att</code> 与时间线 <code>.a-tl-attach</code> 的视觉形态。
+    <b>取代</b>:输入框 <code>.a-comp-att</code> 与时间线 <code>.a-tl-attach</code> 的视觉形态。<br />
+    <b>2026-12-09 订正</b>(ac#2004 第 25 项):原稿让消息里的单张图按 240 × 180 裁切,竖图会被裁掉上下两头(人像丢了头顶);看大图原是贴缩略图弹出的小浮层,在消息里会被时间线行裁掉。现改为缩略图保持原图比例、点开用对话框,下文已按现状改写。
   </div>
 
   <!-- ════════ 一、输入框里 ════════ -->
   <h2 class="at-h2" id="composer">一、放进输入框时</h2>
-  <p class="at-sub">图片是缩略图,文件是文件卡,两者同高 56px、排成一行。右上角的叉移除;点缩略图在上方看大图。读取路径写在文件卡的第二行;图片的读取路径取决于当前选的模型,所以对一组图片只写一次,放在附件条下方。</p>
+  <p class="at-sub">图片是缩略图,文件是文件卡,两者同高 56px、排成一行。右上角的叉移除;点缩略图打开对话框看大图。读取路径写在文件卡的第二行;图片的读取路径取决于当前选的模型,所以对一组图片只写一次,放在附件条下方。</p>
 
   <div class="at-cap"><b>常态 · 已登录、当前模型能直接看图</b>两张截图 + 一份 Word + 一个文本文件 + 一份 PDF</div>
   <div class="at-stage"><div class="composer focus">
@@ -226,9 +233,9 @@ body[data-width="narrow"]{--at-stage:440px;--at-col:440px;--at-tl:428px}
 
   <div class="at-grid" style="margin-top:20px">
     <div>
-      <div class="at-cap"><b>点缩略图看大图</b>在缩略图上方弹出;Esc、再点一次或点别处关闭</div>
-      <div class="at-stage" style="padding-top:30px">
-        <div class="at-peek" role="dialog" aria-label="首页截图.png"><div class="img"><svg preserveAspectRatio="xMidYMid slice"><use href="#ph2"/></svg></div><div class="cap"><span>首页截图.png</span><span>1440 × 1080 · 860 KB</span></div></div>
+      <div class="at-cap"><b>点缩略图看大图</b>对话框里整张图按原比例完整显示、随窗口收放;Esc、关闭按钮或点对话框外关闭,焦点回到缩略图。输入框和消息里的缩略图打开的是同一个对话框</div>
+      <div class="at-stage">
+        <div class="at-viewer-stage"><div class="at-viewer" role="dialog" aria-label="首页截图.png"><div class="at-viewer-h"><span>首页截图.png</span><svg viewBox="0 0 24 24" aria-label="关闭"><use href="#x"/></svg></div><figure><svg><use href="#ph2"/></svg><figcaption>1440 × 1080 · 860 KB</figcaption></figure></div></div>
         <div class="composer" style="margin-top:12px"><div class="at-strip"><div class="at-thumb"><button class="pic" style="box-shadow:var(--a-ring-focus)"><svg><use href="#ph2"/></svg></button><span class="rt"><svg><use href="#r-eye"/></svg></span><button class="at-x"><svg><use href="#x"/></svg></button></div><div class="at-thumb"><button class="pic"><svg><use href="#ph3"/></svg></button><span class="rt"><svg><use href="#r-eye"/></svg></span><button class="at-x"><svg><use href="#x"/></svg></button></div></div><div class="toolbar" style="height:14px"></div></div>
       </div>
     </div>
@@ -261,12 +268,12 @@ body[data-width="narrow"]{--at-stage:440px;--at-col:440px;--at-tl:428px}
 
   <!-- ════════ 二、发出去后 ════════ -->
   <h2 class="at-h2" id="timeline">二、发出去之后:用户消息里</h2>
-  <p class="at-sub">图片以缩略图跟在消息上方(一张时 240 × 180 按原比例裁切,多张时 104 × 104 方块),点开看大图。文件卡和输入框里同形,第二行换成<b>读取结果</b>:文本文件在发送那一刻已经进了对话;PDF 与 Office 文件要等助手用本机读取工具打开它,结果按事实变化。</p>
+  <p class="at-sub">图片以缩略图跟在消息上方,保持原图比例、整张都在(一张时缩进 240 × 180 之内,多张时每张缩进 104 × 104 之内,小图不放大),点开在对话框里看大图。文件卡和输入框里同形,第二行换成<b>读取结果</b>:文本文件在发送那一刻已经进了对话;PDF 与 Office 文件要等助手用本机读取工具打开它,结果按事实变化。</p>
 
   <div class="at-cap"><b>一个回合里 · 读取结果按事实变化</b>Word 已读取、PDF 读到 0 字、Excel 读取失败、文本已随消息发出</div>
   <div class="at-stage"><div class="at-tl">
     <div class="at-user">
-      <div class="at-imgs"><button class="at-img tile" aria-label="查看大图:首页截图.png"><svg preserveAspectRatio="xMidYMid slice"><use href="#ph2"/></svg></button><button class="at-img tile" aria-label="查看大图:报错.png"><svg preserveAspectRatio="xMidYMid slice"><use href="#ph3"/></svg></button></div>
+      <div class="at-imgs"><button class="at-img tile land" aria-label="查看大图:首页截图.png"><svg><use href="#ph2"/></svg></button><button class="at-img tile land" aria-label="查看大图:报错.png"><svg><use href="#ph3"/></svg></button></div>
       <div class="at-files">
         <div class="at-file"><span class="at-type"><svg class="doc"><use href="#doc"/></svg><i>DOCX</i></span><span class="at-meta"><span class="at-name">2026 第三季度经营复盘.docx</span><span class="at-line"><svg class="ok"><use href="#s-check"/></svg><span class="route">已读取</span><span class="sep">·</span><span class="sz">1.8 MB</span></span></span></div>
         <div class="at-file"><span class="at-type"><svg class="doc"><use href="#doc"/></svg><i>PDF</i></span><span class="at-meta"><span class="at-name">扫描版合同.pdf</span><span class="at-line"><svg class="warn"><use href="#s-tri"/></svg><span class="route">读到 0 字,可能是扫描件</span></span></span></div>
@@ -293,15 +300,16 @@ body[data-width="narrow"]{--at-stage:440px;--at-col:440px;--at-tl:428px}
       </div>
     </div>
     <div>
-      <div class="at-cap"><b>只有图片 · 单张</b>240 × 180,超出按中心裁切;点开看完整图</div>
+      <div class="at-cap"><b>只有图片 · 单张</b>按原比例缩进 240 × 180 之内:横图 240 × 180,竖图 135 × 180,整张都在;点开看大图</div>
       <div class="at-stage"><div class="at-tl" style="width:100%">
-        <div class="at-user"><div class="at-imgs"><button class="at-img one" aria-label="查看大图:报错.png"><svg preserveAspectRatio="xMidYMid slice"><use href="#ph3"/></svg></button></div><div class="at-bubble">这个报错是什么意思?</div></div>
+        <div class="at-user"><div class="at-imgs"><button class="at-img one land" aria-label="查看大图:报错.png"><svg><use href="#ph3"/></svg></button></div><div class="at-bubble">这个报错是什么意思?</div></div>
+        <div class="at-user"><div class="at-imgs"><button class="at-img one port" aria-label="查看大图:证件照.jpg"><svg><use href="#ph4"/></svg></button></div><div class="at-bubble">把背景换成白色</div></div>
       </div></div>
-      <div class="at-cap" style="margin-top:20px"><b>多张图片</b>104 × 104 方块,一行放不下就换行;最多 8 张</div>
+      <div class="at-cap" style="margin-top:20px"><b>多张图片</b>每张按原比例缩进 104 × 104 之内,一行放不下就换行;最多 8 张</div>
       <div class="at-stage"><div class="at-tl" style="width:100%">
         <div class="at-user"><div class="at-imgs">
-          <button class="at-img tile"><svg preserveAspectRatio="xMidYMid slice"><use href="#ph1"/></svg></button><button class="at-img tile"><svg preserveAspectRatio="xMidYMid slice"><use href="#ph2"/></svg></button><button class="at-img tile"><svg preserveAspectRatio="xMidYMid slice"><use href="#ph3"/></svg></button><button class="at-img tile"><svg preserveAspectRatio="xMidYMid slice" style="filter:hue-rotate(90deg)"><use href="#ph1"/></svg></button><button class="at-img tile"><svg preserveAspectRatio="xMidYMid slice" style="filter:hue-rotate(200deg)"><use href="#ph2"/></svg></button>
-        </div><div class="at-bubble">这五个版本哪个更清楚?</div></div>
+          <button class="at-img tile land"><svg><use href="#ph1"/></svg></button><button class="at-img tile land"><svg><use href="#ph2"/></svg></button><button class="at-img tile port"><svg><use href="#ph4"/></svg></button><button class="at-img tile land"><svg><use href="#ph3"/></svg></button><button class="at-img tile land"><svg style="filter:hue-rotate(200deg)"><use href="#ph2"/></svg></button>
+        </div><div class="at-bubble">这几张里哪张适合做封面?</div></div>
       </div></div>
     </div>
   </div>
@@ -328,15 +336,15 @@ body[data-width="narrow"]{--at-stage:440px;--at-col:440px;--at-tl:428px}
     <tr><td>文件卡文字</td><td>文件名 <code>--a-text-sm</code> 12.5 / 500 / <code>--a-text</code>,单行末尾省略,完整名在悬停提示;第二行 <code>--a-text-xs</code> 11.5,大小用 <code>--a-text-tertiary</code>(在 <code>--a-bg-subtle</code> 上 5.41:1),路径与结果用 <code>--a-text-secondary</code>;状态图标 12px:成功 <code>--a-success</code>、注意 <code>--a-warning</code>、失败 <code>--a-error</code>(图形对比度 ≥ 3:1;文字不用这三色,颜色从不单独承载含义)</td></tr>
     <tr><td>失败的卡</td><td>边框 <code>--a-error</code> 45% 混合,底 <code>--a-error-subtle</code>;说明文字 <code>--a-error-on-subtle</code>(5.37:1,深色 5.56:1);「重试」下划线文字按钮</td></tr>
     <tr><td>移除</td><td>右上角外挂 20px 圆,<code>--a-text</code> 底、<code>--a-bg-canvas</code> 色叉,1.5px <code>--a-surface</code> 描边隔开卡片;常显(不只悬停才出现),键盘可达</td></tr>
-    <tr><td>消息里的图片</td><td>单张 240 × 180、多张 104 × 104,间距 6,圆角 <code>--a-radius-lg</code>,靠右;在气泡上方,先图片后文件</td></tr>
-    <tr><td>看大图浮层</td><td>宽 300,内边距 8,圆角 <code>--a-radius-lg</code>,<code>--a-shadow-lg</code>;图片按原比例完整显示(最高 360);下方文件名 + 像素尺寸 + 大小;贴缩略图上方 8px 弹出,带小尖角;Esc、点别处、再点缩略图关闭;焦点回到缩略图。与时间线弹出层家族同一套关闭规则</td></tr>
+    <tr><td>消息里的图片</td><td>保持原图比例、整张都在,不裁切、小图不放大:单张缩进 240 × 180 之内,多张每张缩进 104 × 104 之内;间距 6,圆角 <code>--a-radius-lg</code>,靠右;在气泡上方,先图片后文件</td></tr>
+    <tr><td>看大图对话框</td><td>设计系统现成的对话框(<code>Dialog</code> 宽档 640,窗口窄时左右各留 24);标题是文件名,右上角关闭按钮;图片按原比例完整显示,最宽到对话框正文宽,最高为窗口高度减 176(标题栏、内边距、说明行与上下留白),整个对话框总在窗口之内;图片下方一行像素尺寸 + 大小;Esc、关闭按钮、点对话框外关闭,焦点回到缩略图。输入框附件条和消息里的缩略图打开的是同一个对话框</td></tr>
     <tr><td>键盘</td><td>每张缩略图是一个按钮(Enter / 空格看大图),其后是它的移除按钮;文件卡本身不可聚焦,只有移除、重试、重新读取可聚焦。Backspace 在输入框为空时不删附件(防误删)</td></tr>
     <tr><td>读屏</td><td>附件条是一个列表「N 个附件」;每项读出名字、大小、读取路径或失败原因;读取结果变化时以 <code>role="status"</code> 播报一次(「需求说明 v3.docx 已读取」)</td></tr>
     <tr><td>窄窗口</td><td>输入框里:卡宽不变,条内横向滚动;消息里:文件卡宽 248 不变、按行换行,整组最宽为时间线正文的 82%(与气泡同上限)</td></tr>
     <tr><td>重开会话</td><td>缩略图、文件卡与读取结果全部从消息记录恢复;正在等待的读取工具状态按当下重新取</td></tr>
     <tr><td>「重新读取」/「请助手读取」</td><td>在输入框里以同一个附件再发一条请求读取这个文件的消息(用户看得到这条消息),不在后台悄悄重读</td></tr>
   </table>
-  <div class="at-note"><b>帧外 · 超出验收条目的两处,按 owner 2026-10-30 的要求加入,需要一并认可:</b>① 点缩略图看大图的小浮层(票面没有这一项;它属于时间线弹出层家族,不是新路由或新窗口);② 输入框里的图片读取路径改为「条下一行 + 缩略图角标」,而不是逐张写字 —— 读取路径取决于当前模型,同一组图片永远相同,逐张写八遍只是重复。</div>
+  <div class="at-note"><b>帧外 · 超出验收条目的两处,按 owner 2026-10-30 的要求加入,需要一并认可:</b>① 点缩略图看大图(票面没有这一项;用设计系统现成的对话框,不是新路由或新窗口);② 输入框里的图片读取路径改为「条下一行 + 缩略图角标」,而不是逐张写字 —— 读取路径取决于当前模型,同一组图片永远相同,逐张写八遍只是重复。</div>
 </div>
 
 <script>

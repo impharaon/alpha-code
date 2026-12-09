@@ -3,16 +3,16 @@ id: DESIGN-connector-local-reach
 title: 本机连接器连应用桥接与容器连接器 技术设计
 summary: alpha-code#2000（0.3.6）——两类今天跑不起来的本机连接器：经随机端口、连接文件或本机套接字找应用的桥接（C4），与只发布容器镜像的连接器（C11）。内核 revision 7 新增 appEndpoints（按应用标识）与 container；C4 的授权 = 该应用（按 bundle identifier，排除 Code Puppy 自己的进程树）此刻开着的本机端点，启动与每次使用前各取一次原子快照核对；C11 不运行 docker 命令行，由 main 直接经 Docker Engine API 按钉住的安装计划建固定规格的容器、代理它的 stdio，出网经每次尝试一个的中继到既有策略代理；摘要经策略代理解析，安装计划保留钉住的包、提交时不再转换。
 kind: tech-design
-status: draft
+status: approved
 spec: ""            # 没有独立规格：用户可见的只有安装卡片上的一行字，沿 U-52 已批的卡片形式；owner 按本设计顶部的一页说明审批（brief：owner 先审方案再实现）
 spec_version: ""
 issue: impharaon/alpha-code#2000
 review:
   rounds: 1
   reviewed_sha: "0d2a9c97bc"
-  verdict: "absorbed"   # 第 1 轮：Codex、Gemini 两份只读对抗审查均 BLOCK；按编排者裁决一次吸收（§10）。待 owner 审批
+  verdict: "approved"   # 第 1 轮：Codex、Gemini 两份只读对抗审查均 BLOCK；按编排者裁决一次吸收（§10）。owner 2026-12-09 按 1f9cccf94b 批准（§1）
 owners: [owner]
-last_reviewed: 2026-12-08
+last_reviewed: 2026-12-09
 ---
 
 # DESIGN-connector-local-reach｜本机连接器连应用桥接与容器连接器 技术设计
@@ -57,7 +57,14 @@ last_reviewed: 2026-12-08
 - 经代理查镜像版本，拿到的结果与 Docker 自己下载时一致。
 - 官方 MCP 注册表：读了前 20,000 条记录（没读完），只以本机容器方式发布的连接器只有 7 个，细看的两个都要填云服务的密钥。第 2 类今天会用到的人不多，主要价值在第 1 类。
 
-**要你定的（不阻断实现）。**
+**你定了的（2026-12-09）。**
+
+- 本设计：选「批准，按方案实现（推荐）」，含上面两行卡片文字。
+- 第 1 问：选「装了没开就替你打开，没装就换别的（推荐）」：
+  - 装了没开：第一次用到容器连接器时，应用自己打开 Docker、等它就绪再连，你不用做什么；
+  - 没装：这个候选标为「这台 Mac 跑不了」，助手换别的候选；应用不替你装 Docker。
+
+以下是当时递给你的原题，留档：
 
 1. **这台 Mac 没装 Docker 或没打开 Docker 时，要不要由应用替你准备？** 本设计没有替你选。三种做法用的是同一套状态和提示，差别只在要不要多做一个动作：
    - **A：不替你准备。** 这类连接器标为「这台 Mac 现在跑不了」，助手换别的；没有别的，就告诉你需要先安装或打开 Docker。代价：Docker 没开时这类连接器用不了，要你自己去开。
@@ -72,6 +79,7 @@ last_reviewed: 2026-12-08
   - owner 对「第 4 类 / 第 12 类要不要新开放行」选「要支持，先出方案，纳入 0.3.6」。这句原话由编排会话转来，截至 alpha-work `5b52416` 和 #2000 评论 7538821714，尚未登记进 intents，待编排者补录原话。
   - owner 规则：通用做法，应用名只出现在数据里。
   - owner 审完本设计再开始实现。
+  - **owner 审批（2026-12-09，原选项文字）：** 本设计（`1f9cccf94b`）选「批准，按方案实现（推荐）」，含卡片两行「它会连接本机正在运行的 <应用名>」「它会用 Docker 运行 <镜像:版本>」；顶部第 1 问选「装了没开就替你打开，没装就换别的（推荐）」。落点见 §4.4「Docker 没开」与 §5 C-1、C-2。
 - **第 1 轮审查后的编排者裁决（2026-12-08，转述；是设计指令，不是 owner 批准）：** 共 8 条，逐条落在 §4–§6，对照见 §10。
 - **已生效、不重开的约束：**
   - [impharaon/alpha-work:INT-safety U-52](https://github.com/impharaon/alpha-work/blob/5b52416/docs/intents/originals/INT-safety.chat.md#u-52)：本机连接器写明要连的东西，写在已有安装卡片上；只放行给那个已安装条目按字面原样的启动。
@@ -369,6 +377,11 @@ export type ContainerStartedV1 = { key: string }
   - 找到套接字，`GET /_ping` 在 2 秒内回 `OK` ⇒ `ready`；
   - 否则，套接字文件存在，或装着 bundle identifier 为 `com.docker.docker` 的应用（§4.4 C4 的同一 bundle 读法）⇒ `not-running`；
   - 都没有 ⇒ `not-installed`。
+- **Docker 没开（owner 2026-12-09 第 1 问）：** `startContainer` 第 1 步遇到 `not-running` 时，main 自己打开 Docker 再等引擎：
+  - 按 bundle identifier `com.docker.docker` 经 LaunchServices 打开（`/usr/bin/open -g -b com.docker.docker`，后台打开、不抢前台），不经 shell、不读 `~/.docker`；
+  - 每 1 秒重测一次 `dockerState()`，变成 `ready` 就继续第 2 步；同一个 main 同时只打开一次，并发的启动共用这一次等待；
+  - 等待上限 120 秒（健壮性边界：引擎起不来时不让启动永远挂着），超时抛 `{ kind: "docker", state: "not-running" }`；
+  - `not-installed` 不打开、不安装，直接抛 `{ kind: "docker", state: "not-installed" }`；搜索结果的 `docker: "not-installed"` 让助手换别的候选。
 - **`startContainer(identity, start)`**，每次尝试一份资源，全部打标签：
   - 标签：`codepuppy.connector.owner = <main pid>.<main 内核出生时间>`（P-26 的 `process_start`）、`codepuppy.connector.attempt = <随机 UUID>`、`codepuppy.connector.role = connector | relay`。
   1. `dockerState()` 必须是 `ready`，否则抛 `{ kind: "docker", state }`。
@@ -503,7 +516,8 @@ type ListeningProcessV1 = {
 | 标签键 | `codepuppy.connector.owner`、`codepuppy.connector.attempt`、`codepuppy.connector.role` | 同上 |
 | Docker 套接字候选 | `/var/run/docker.sock`、`<HOME>/.docker/run/docker.sock` | 同上 |
 | Engine API 版本前缀 | `/v1.44` | 同上 |
-| Docker 应用标识（只用于分辨「装了没开」） | `com.docker.docker` | 同上 |
+| Docker 应用标识（分辨「装了没开」，并按它打开 Docker） | `com.docker.docker` | 同上 |
+| 打开 Docker 后的等待 | 每 1 s 重测，上限 120 s（健壮性边界） | 同上 |
 | 健壮性边界（防坏输入，没有真实样本接近） | 清单正文 ≤ 4 MiB；`_ping` 2 s；退出清理 5 s；单条消息 16 MiB 与 stderr 尾 1,000 字符沿用 `stdio.ts` | 同上 |
 
 ## 5. 数据与失败
@@ -524,8 +538,8 @@ type ListeningProcessV1 = {
 | B-4 | 应用的监听在 bundle 之外的进程上 | 不算这个应用的端点。已知样本（Blender 插件）在应用进程里；零样本的情形不另设计。 |
 | B-5 | 监听进程的可执行文件在 bundle 里，但由 Code Puppy 启动（助手的命令） | 排除（`descendsFromHost`）。 |
 | B-6 | 同标识的 bundle 放在围栏可写的位置 | 排除，也不用它的名字上卡。 |
-| C-1 | 没装 Docker | 搜索给 `docker: "not-installed"`；已装好的容器条目启动失败为 `{ kind: "docker", state: "not-installed" }`，显示「需要先安装 Docker」。之后由谁做什么，见顶部第 1 问。 |
-| C-2 | Docker 装了没开 | `not-running`；显示「需要先打开 Docker」。之后由谁做什么，见顶部第 1 问。 |
+| C-1 | 没装 Docker | 搜索给 `docker: "not-installed"`，助手把该候选当作这台 Mac 跑不了、换别的候选；应用不装 Docker（owner 2026-12-09）。已装好的容器条目启动失败为 `{ kind: "docker", state: "not-installed" }`，显示「需要先安装 Docker」。 |
+| C-2 | Docker 装了没开 | 第一次用到时 main 自己打开 Docker、等引擎就绪再启动（§4.4「Docker 没开」，owner 2026-12-09）。超过 120 秒仍没就绪：`{ kind: "docker", state: "not-running" }`，显示「需要先打开 Docker」。 |
 | C-3 | 计划时钉不到摘要 | `PinError` 四种之一：`installPlan` 交回 `unavailable`，不出卡；审批档下仓库主机需要批准时，弹现有的联网审批卡。 |
 | C-4 | 卡片之后标签被改到别的版本 | 提交装的是计划保留的那份钉住的包，不重新转换，所以装的就是卡上批准的摘要。没有保留的包时重新计划，`shownCovers` 发现镜像行不同，就交回 `source-changed`、再问一次。 |
 | C-5 | 启动时拉取失败 | `{ kind: "download", detail }`，走现有下载失败的重试与提示。 |
@@ -627,7 +641,7 @@ type ListeningProcessV1 = {
 | 产出方(仓/负责) | 产出与 AC/设计小节 | 消费的契约 | 开工依赖 | 集成/验收依赖 |
 | --- | --- | --- | --- | --- |
 | alpha-code（实现会话） | §4 全部：kernel 0.0.5 / rev 7 及其 tarball、转换、安装计划与卡片、围栏、原生快照、main 两类新模块、引擎 | 本设计 §4 | owner 批准本设计 | owner 本机 0.3.6 验收（§5 验收） |
-| codepuppy-plugins（core-skills plugin-helper 下一版） | 「操作桌面应用」第 1、3 步：<br>- 端口每次不同、靠连接文件或套接字找应用的候选，按 README 写明是哪个应用后，用 `appEndpoints { bundleId }` 安装，不再排除；<br>- 候选带 `container` 时，按搜索结果的 `docker` 状态与顶部第 1 问的结论处理，不在对话里问用户；<br>- 内置 kernel 换为 0.0.5 | §4.2 的 `ConnectorDeclarationV1.appEndpoints`、`CandidateV1.container`、`SourceSearchResultV1.docker` | alpha-code §4.1–4.2 冻结；第 1 问有结论 | 同一版 0.3.6 实机重放 |
+| codepuppy-plugins（core-skills plugin-helper 下一版） | 「操作桌面应用」第 1、3 步：<br>- 端口每次不同、靠连接文件或套接字找应用的候选，按 README 写明是哪个应用后，用 `appEndpoints { bundleId }` 安装，不再排除；<br>- 候选带 `container` 时，按搜索结果的 `docker` 状态处理（owner 2026-12-09）：`not-installed` ⇒ 这台 Mac 跑不了，换别的候选；`not-running` 与 `ready` ⇒ 照常安装（应用会在第一次用到时自己打开 Docker）；不在对话里问用户；<br>- 内置 kernel 换为 0.0.5 | §4.2 的 `ConnectorDeclarationV1.appEndpoints`、`CandidateV1.container`、`SourceSearchResultV1.docker` | alpha-code §4.1–4.2 冻结；第 1 问已定（2026-12-09） | 同一版 0.3.6 实机重放 |
 | alpha-web（目录） | 本次 AC 不需要改。目录里第一次出现 rev 7 条目时，再把 `release-manifest.json` 的 kernel tarball 换成 0.0.5、`kernelRevision` 改为 7 | §4.1 | — | — |
 
 ## 9. 回滚
@@ -643,7 +657,7 @@ type ListeningProcessV1 = {
 | C11 的授权 = Docker 套接字，只给可信 CLI 的一次固定参数启动 | **作废**：不运行 CLI，main 经 Engine API 按固定规格建容器（编排者裁决 1） |
 | 容器出网走中继到既有策略代理 | 保留并冻结为 alpine busybox `nc`，已实测（编排者裁决 4，P-21） |
 | 只给包运行器签授权的路径扩到容器启动 | **改为**：授权在 `connection.ts` 一处签发，包运行器与原生命令都覆盖；容器不经这条路（Gemini 11.4） |
-| Docker 不可用时默认换别的连接器 | **改为**：A/B/C 中立地交 owner 定，本设计不设默认（编排者裁决 8） |
+| Docker 不可用时默认换别的连接器 | **改为**：A/B/C 中立地交 owner 定，本设计不设默认（编排者裁决 8）。**owner 2026-12-09 定为**：装了没开由应用打开并等待；没装就换别的候选，不替用户装 |
 | 内核 revision 6 → 7，`@codepuppy/kernel` 0.0.4 → 0.0.5 | 保留 |
 
 **第 1 轮编排者裁决**（2026-12-08，转述，先于审查方建议执行）：

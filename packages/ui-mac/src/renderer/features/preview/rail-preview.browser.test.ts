@@ -226,3 +226,50 @@ test("终端:点进去后画布铺满输出区,提示符下面是一整块深底
     await page.close()
   }
 })
+
+// 终端在接收键盘时要看得出来(光标在没焦点时也照样闪,不能当焦点标志):终端外框换成焦点色,四边都在框里;
+// 焦点离开就恢复。不再画被裁掉三边、只剩一条横线的那圈。
+test("终端:有键盘焦点时外框换成焦点色,焦点离开就恢复;输出区里没有横线", async () => {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, locale: "zh-CN" })
+  try {
+    await page.goto(`${base}rail-preview.html?scene=terminal`, { waitUntil: "networkidle" })
+    await page.waitForFunction(() => (window as unknown as { __harnessReady?: boolean }).__harnessReady === true)
+    await page.getByRole("tab", { name: /终端/ }).click()
+    const canvas = page.locator("[data-codepuppy-terminal-output] canvas")
+    await canvas.waitFor()
+    const frame = () =>
+      page.evaluate(() => {
+        const stage = document.querySelector<HTMLElement>(".a-term-stage")!
+        const probe = document.createElement("span")
+        probe.style.color = "var(--a-ring)"
+        stage.append(probe)
+        const ring = getComputedStyle(probe).color
+        probe.remove()
+        const style = getComputedStyle(stage)
+        const output = document.querySelector("[data-codepuppy-terminal-output]")!
+        const focused = output.contains(document.activeElement)
+        return { ring, sides: [style.borderTopColor, style.borderRightColor, style.borderBottomColor, style.borderLeftColor], focused }
+      })
+    // 打开终端页签时焦点就交给终端;先把焦点拿走,量没焦点的样子。
+    const blur = () => page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur())
+    await blur()
+    const before = await frame()
+    expect(before.focused).toBe(false)
+    expect(new Set(before.sides).size, "外框四边同色").toBe(1)
+    expect(before.sides[0], "没焦点时不是焦点色").not.toBe(before.ring)
+
+    await canvas.click({ position: { x: 40, y: 10 } })
+    const focused = await frame()
+    expect(focused.focused, "没点进终端 —— 本次测量作废").toBe(true)
+    expect(focused.sides, "有焦点时外框四边都是焦点色").toEqual([focused.ring, focused.ring, focused.ring, focused.ring])
+    const shadow = await page.evaluate(() => getComputedStyle(document.activeElement!).boxShadow)
+    expect(shadow, "终端本身不套那圈会被裁成横线的阴影").toBe("none")
+
+    await blur()
+    const after = await frame()
+    expect(after.focused).toBe(false)
+    expect(after.sides).toEqual(before.sides)
+  } finally {
+    await page.close()
+  }
+})

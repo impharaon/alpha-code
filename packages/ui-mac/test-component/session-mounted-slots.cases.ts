@@ -105,6 +105,8 @@ const main = {
   releaseLeave: () => {},
   /** 输入框挂上的次数(生产的 `renderer.composer.mount` 时序标记)。 */
   composerMounts: 0,
+  /** 模型目录有更新时 main 广播给谁(preload `models.subscribeCatalog`)。 */
+  catalogListeners: new Set<() => void>(),
 }
 function resetMain() {
   main.composerMounts = 0
@@ -134,7 +136,12 @@ const summary: AccountSummary = {
   usage: { todayTokens: 0, weekTokens: 0, tasksThisMonth: 0 },
   usageSeries: [],
 }
-installPreloadStub({ catalog, account: summary, providerKeys: keys, auth: loggedIn }, {}, {
+installPreloadStub({ catalog, account: summary, providerKeys: keys, auth: loggedIn }, {
+  subscribeCatalog: (listener) => {
+    main.catalogListeners.add(listener)
+    return () => void main.catalogListeners.delete(listener)
+  },
+}, {
   sessionInspector: {
     contextBreakdown: async (ref: { directory: string; sessionID: string }) => {
       main.breakdownReads.push(ref)
@@ -190,6 +197,7 @@ const { useServerSync } = await import("../src/renderer/stores/engine-sync")
 const { setRightPanelOpen } = await import("../src/renderer/codepuppy-ui/session-workspace/right-panel-state")
 const { createEngineServer } = await import("../src/renderer/stores/engine-server")
 const { createEngineClient } = await import("../src/renderer/services/engine-client")
+const { RUNTIME_RECOVERY_EVENT } = await import("../src/renderer/runtime-recovery")
 const reviewComments = await import("../src/renderer/stores/session-review-comments")
 const router = await import("@solidjs/router")
 const engineFixture = await import("./fake-engine.fixture")
@@ -228,6 +236,8 @@ type Scene = {
   cancelStatus?: number
   /** 引擎答得出模型:目录就绪、平台模型清单、会话在用的模型;输入框经原生客户端读到,模型芯片显示模型名。 */
   models?: boolean
+  /** 用户自己加的服务商(会话里那一轮用的就是它的模型);缺席 = 还没加。 */
+  custom?: { provider: string; model: string; name: string }
 }
 const defaultScene = (): Scene => ({
   inbox: [{ id: "inb_1", type: "user", payload: { text: "之后再跑一遍测试" }, delivery: "queue", time: { created: 5 } }],
@@ -263,9 +273,12 @@ const platformModels = catalog.platformModels.map((model) => ({
 
 function sceneRoutes(scene: Scene): EngineRoute[] {
   const json = (value: unknown, status = 200) => Response.json(value, { status })
+  const customModels = () => (scene.custom ? [{ ...platformModels[0]!, id: scene.custom.model, providerID: scene.custom.provider, name: scene.custom.name, api: { ...platformModels[0]!.api, id: scene.custom.provider } }] : [])
   const modelRoutes: EngineRoute[] = [
     ["GET", /^\/api\/provider\/([^/]+)$/, (_, m) => json({ data: { id: decodeURIComponent(m[1]!) } })],
-    ["GET", /^\/api\/model$/, () => json({ data: platformModels })],
+    ["GET", /^\/api\/provider$/, () =>
+      json({ location: { directory: DIRECTORY }, data: [{ id: catalog.platformProvider.id, name: catalog.platformProvider.name }, ...(scene.custom ? [{ id: scene.custom.provider, name: scene.custom.provider }] : [])] })],
+    ["GET", /^\/api\/model$/, () => json({ data: [...platformModels, ...customModels()] })],
     ["GET", /^\/api\/session\/([^/]+)$/, (_, m) =>
       json({ data: m[1] === CHILD ? session(CHILD, SESSION) : { ...session(m[1]!), model: { providerID: catalog.platformProvider.id, id: catalog.platformModels[0]!.id } } })],
   ]
@@ -825,5 +838,28 @@ describe("回答进行中与答完,输入框的模型区不闪", () => {
     }
     expect(seen).toEqual([`${name} | - | 发送`, `${name} | - | 停止`, `${name} | - | 发送`])
     expect(modelReads(), "回合里不该重读引擎模型清单").toBe(readsBefore)
+  })
+})
+
+// 会话中途加了自己的服务商(或平台模型目录更新、引擎换代):时间线上那一轮写模型名,不是一串编号 —— 不用换会话。
+// 回合进行中不重读(上面那条);重读只跟着「模型清单真的变了」的信号走。
+describe("时间线上的模型名跟着引擎的模型清单走", () => {
+  test("模型目录更新、引擎换代就绪,都在原地换成新的模型名", async () => {
+    const scene = defaultScene()
+    scene.models = true
+    const { host } = await mountShell(scene)
+    // 用户那一行下面的小字:「档位 · 模型 · 时间」。
+    const footnote = () => text(host.querySelector("[data-codepuppy-timeline-row='user'] .a-tl-user-meta")).split(" · ")
+    await waitFor(() => expect(footnote()).toContain("m"))
+
+    // 用户加了服务商 p(那一轮用的是它的模型 m);main 广播模型目录有更新。
+    scene.custom = { provider: "p", model: "m", name: "我的模型" }
+    for (const listener of main.catalogListeners) listener()
+    await waitFor(() => expect(footnote()).toContain("我的模型"))
+
+    // 改了服务商设置,引擎换了一代并就绪:模型名跟着换。
+    scene.custom = { provider: "p", model: "m", name: "我的模型(新)" }
+    window.dispatchEvent(new CustomEvent(RUNTIME_RECOVERY_EVENT, { detail: { generation: 2, status: "ready", reason: "structural" } }))
+    await waitFor(() => expect(footnote()).toContain("我的模型(新)"))
   })
 })

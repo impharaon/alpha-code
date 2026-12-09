@@ -1176,6 +1176,8 @@ describe("对话左栏", () => {
     expect(host.querySelector("section[aria-label='app'] [data-session-running]")!.getAttribute("aria-label")).toBe("正在回答")
     const puppy = [...host.querySelectorAll("section[aria-label='Code Puppy'] .cs-item")].map((item) => [text(item.querySelector(".lbl")), text(item.querySelector(".meta")), item.classList.contains("sub")])
     expect(puppy).toEqual([["周末旅行计划", "30 分钟", true]])
+    // ⌘K「对话」一组:行下的小字是它所在的项目,同一个名字。
+    expect(shell.sessionItems(fake.api.store.projects, () => {}).find((item) => item.label === "周末旅行计划")?.sub).toBe("Code Puppy")
 
     // 打开收在里面的那个:整组展开,那一行看得见。
     setActive("p7")
@@ -1277,18 +1279,19 @@ describe("左栏宽度(#1927)", () => {
 // 对话列要留够最小宽度(480):窗口变窄时先把右栏收起来,还不够再收左栏;窗口变宽它们自己回来。收起是临时的 ——
 // 用户的左栏偏好不改写;用户自己点开的那一栏照开,另一栏让位。
 describe("窄窗口里对话列留够宽度", () => {
-  test("变窄先收右栏、再收左栏,变宽都回来;窄窗口里点开哪栏就开哪栏、另一栏让位;不改写左栏偏好", async () => {
+  const resize = async (width: number) => {
+    Object.defineProperty(window, "innerWidth", { value: width, configurable: true })
+    window.dispatchEvent(new Event("resize"))
+    await flush(5)
+  }
+  /** 生产外壳(对话模式,左栏 248 开着,右栏收着),从 1440 宽起步;返回读布局的几样东西与收尾。 */
+  async function mountWide() {
     ;(window as unknown as { api: unknown }).api = {
       automations: NO_AUTOMATIONS,
       auth: { subscribe: () => () => {}, getState: async () => ({ signedIn: false }) },
       settings: { read: async () => ({ ok: true, value: CODEPUPPY_SETTINGS_DEFAULTS, revision: "0" }) },
       ext: { listInstalls: async () => ({ global: [], project: [] }) },
       activity: { snapshot: async () => ({ revision: 0, items: [] }), onUpdate: () => () => {}, cancel: async () => ({ ok: true }) },
-    }
-    const resize = async (width: number) => {
-      Object.defineProperty(window, "innerWidth", { value: width, configurable: true })
-      window.dispatchEvent(new Event("resize"))
-      await flush(5)
     }
     const startWidth = window.innerWidth
     await resize(1440)
@@ -1328,11 +1331,27 @@ describe("窄窗口里对话列留够宽度", () => {
     await flush(5)
     const sidebar = () => host.querySelector<HTMLElement>(".ui-app-shell")!.style.getPropertyValue("--ui-sidebar-w")
     const railToggle = () => host.querySelector<HTMLButtonElement>(".tb-right [data-codepuppy-right-rail-toggle]")!
-    const rail = () => railToggle().getAttribute("aria-expanded")
-    const layout = () => ({ sidebar: sidebar(), rail: rail() })
-    try {
+    const layout = () => ({ sidebar: sidebar(), rail: railToggle().getAttribute("aria-expanded") })
+    const toggleRail = async () => {
       click(railToggle())
       await flush(5)
+    }
+    const restore = async () => {
+      shell.setShellMode("chat")
+      await resize(startWidth)
+      sidebarState.setSidebarCollapsed(false)
+      sidebarState.setSidebarWidth(248)
+      rightPanel.setRightPanelOpen(false)
+      localStorage.removeItem("codepuppy.sidebar.width")
+      localStorage.removeItem("codepuppy.sidebar.collapsed")
+    }
+    return { shell, sidebarState, rightPanel, sidebar, layout, toggleRail, restore }
+  }
+
+  test("变窄先收右栏、再收左栏,变宽都回来;窄窗口里点开哪栏就开哪栏、另一栏让位;不改写左栏偏好", async () => {
+    const { sidebarState, layout, toggleRail, restore } = await mountWide()
+    try {
+      await toggleRail()
       expect(layout(), "宽窗口:左栏与右栏都开着").toEqual({ sidebar: "248px", rail: "true" })
 
       // 1000 宽:左栏 248 + 右栏 320 之后对话列不到 480 —— 先收右栏,左栏留着。
@@ -1352,28 +1371,64 @@ describe("窄窗口里对话列留够宽度", () => {
       // 1000 宽窗口里亲手点开右栏:右栏开,左栏让位;关上右栏,左栏回来。
       await resize(1000)
       expect(layout()).toEqual({ sidebar: "248px", rail: "false" })
-      click(railToggle())
-      await flush(5)
+      await toggleRail()
       expect(layout()).toEqual({ sidebar: "0px", rail: "true" })
-      click(railToggle())
-      await flush(5)
+      await toggleRail()
       expect(layout()).toEqual({ sidebar: "248px", rail: "false" })
 
       // 680 宽窗口里亲手打开左栏:左栏开(右栏开着就让位)。
-      click(railToggle())
-      await flush(5)
+      await toggleRail()
       await resize(680)
       expect(layout()).toEqual({ sidebar: "0px", rail: "false" })
       sidebarState.toggleSidebar()
       await flush(5)
       expect(layout()).toEqual({ sidebar: "200px", rail: "false" })
     } finally {
-      await resize(startWidth)
-      sidebarState.setSidebarCollapsed(false)
-      sidebarState.setSidebarWidth(248)
-      rightPanel.setRightPanelOpen(false)
-      localStorage.removeItem("codepuppy.sidebar.width")
-      localStorage.removeItem("codepuppy.sidebar.collapsed")
+      await restore()
+    }
+  })
+
+  test("亲手开的右栏:变宽有地方左栏就回来,变宽不会把它收掉;切去设置再回来它还开着,设置与定制中心的左栏不被收", async () => {
+    const { shell, rightPanel, sidebar, layout, toggleRail, restore } = await mountWide()
+    try {
+      // 1000 宽亲手开右栏,左栏让位;拉到 1440 两栏都放得下:左栏回来,右栏还开着。
+      await resize(1000)
+      await toggleRail()
+      expect(layout()).toEqual({ sidebar: "0px", rail: "true" })
+      await resize(1440)
+      expect(layout()).toEqual({ sidebar: "248px", rail: "true" })
+
+      // 680 宽亲手开右栏;拉到 760 —— 地方变大了,右栏不收;两栏还放不下,左栏继续让位。
+      await toggleRail()
+      await resize(680)
+      await toggleRail()
+      expect(layout()).toEqual({ sidebar: "0px", rail: "true" })
+      await resize(760)
+      expect(layout()).toEqual({ sidebar: "0px", rail: "true" })
+
+      // 1000 宽开着右栏切去设置:设置的左栏照常在;回到对话,右栏还开着,左栏照旧让位。
+      await resize(1000)
+      expect(layout()).toEqual({ sidebar: "0px", rail: "true" })
+      shell.setShellMode("settings")
+      await flush(5)
+      expect(sidebar()).toBe("248px")
+      shell.setShellMode("chat")
+      await flush(5)
+      expect(layout()).toEqual({ sidebar: "0px", rail: "true" })
+
+      // 停在定制中心时,对话那边要求打开右栏(例如连接器视图):定制中心的左栏不收;回到对话,右栏开着、左栏让位。
+      await toggleRail()
+      expect(layout()).toEqual({ sidebar: "248px", rail: "false" })
+      shell.setShellMode("extensions")
+      await flush(5)
+      rightPanel.setRightPanelOpen(true)
+      await flush(5)
+      expect(sidebar()).toBe("248px")
+      shell.setShellMode("chat")
+      await flush(5)
+      expect(layout()).toEqual({ sidebar: "0px", rail: "true" })
+    } finally {
+      await restore()
     }
   })
 })

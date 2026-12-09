@@ -138,7 +138,7 @@ export function AppShell(props: AppShellProps) {
     registerSettingsSlot("account", () => <AccountUsagePage />),
     registerSettingsSlot("models", () => <ModelsProvidersPage />),
     registerSettingsSlot("memory", (context) => <MemoryStoragePage projectDirectory={context.directory} />),
-    registerSettingsSlot("runtimes", () => <RuntimesSettings wsl={props.wsl} />),
+    registerSettingsSlot("runtimes", () => <RuntimesSettings wsl={props.wsl} onCheckUpdates={checkUpdates} />),
   ]
   onCleanup(() => unregister.forEach((off) => off()))
 

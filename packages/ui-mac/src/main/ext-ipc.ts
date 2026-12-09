@@ -109,6 +109,7 @@ import type { NativeSourceRowsResultV1 } from "../shared/native-source-view"
 import { getLogger } from "./logging"
 
 import { readPackageAuthorizationV1, savePackageSecretsV1, splitPackageCredentialValues, type PackageAdmissionDeps } from "./package-admission"
+import { accountSignInNeeded } from "../shared/package-admission"
 
 import { createPackageUpdateChecker } from "./package-updates"
 import { missingPackagePrograms } from "./package-preflight"
@@ -1198,7 +1199,7 @@ const installResultOf = async (outcome: unknown, operationId: string): Promise<I
   const authorization = await readPackageAuthorizationV1(outcome.packageId, packageAdmissionDeps).catch(() => undefined)
   const items = authorization?.ok ? authorization.items : []
   const needsKey = items.some((item) => (item.kind === "secret" && !item.saved) || (item.kind === "option" && item.required && !item.configured))
-  const needsLogin = items.some((item) => item.kind === "mcp-oauth" && !item.authenticated)
+  const needsLogin = items.some((item) => item.kind === "mcp-oauth" && accountSignInNeeded(item))
   return { status: "installed", packageId: outcome.packageId, scopeKey: installed?.effect?.projectPathHash ?? "", operationId, nextAction: needsKey ? "prompt_api_key" : needsLogin ? "prompt_oauth" : "none" }
 }
 

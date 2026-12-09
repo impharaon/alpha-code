@@ -44,12 +44,22 @@ export function candidateRuntime(pkg: Pick<PluginPackageV2, "entries" | "secrets
   if (!pkg.entries.length) return {}
   // #2000 C5: an http / sse connector at this Mac's loopback address is an app's own local server, so it runs here.
   const hosted = pkg.entries.some((entry) => entry.kind === "cloud" || (entry.kind === "mcp" && entry.transport !== "stdio" && !loopbackPort(entry)))
-  const login = pkg.secrets.length > 0 || pkg.entries.some((entry) => entry.kind === "mcp" && entry.transport !== "stdio" && !!entry.oauth && entry.oauth.required)
   const local = pkg.entries.flatMap((entry) => (entry.kind === "mcp" && entry.transport === "stdio" ? [entry] : []))
   const setup = local.find((entry) => entry.setup)?.setup
   const server = pkg.entries.map(loopbackPort).find((port) => port !== undefined)
   const ports = local.find((entry) => entry.loopbackPorts?.length)?.loopbackPorts ?? (server ? [server] : undefined)
-  return { runs: hosted ? "cloud" : "local", needsLogin: login, ...(setup ? { setup } : {}), ...(ports ? { loopbackPorts: [...ports] } : {}) }
+  return { runs: hosted ? "cloud" : "local", needsLogin: packageNeeds(pkg).length > 0, ...(setup ? { setup } : {}), ...(ports ? { loopbackPorts: [...ports] } : {}) }
+}
+/**
+ * U-27: what a package needs from the user before it works — the search result and the install card both read this. A key it
+ * declares, or an account it declares required; an account the service only offers is not a need (after install, the status
+ * says 需要登录 when the service asks for one).
+ */
+function packageNeeds(pkg: Pick<PluginPackageV2, "entries" | "secrets">): InstallSubjectNeedV1[] {
+  return [
+    ...(pkg.entries.some((entry) => entry.kind === "mcp" && entry.transport !== "stdio" && !!entry.oauth && entry.oauth.required) ? ["sign-in" as const] : []),
+    ...(pkg.secrets.length > 0 ? ["key" as const] : []),
+  ]
 }
 /** #2000 C5: the port of an http / sse connector whose literal address is this Mac's loopback; undefined for any other entry. */
 function loopbackPort(entry: PluginPackageV2["entries"][number]): number | undefined {
@@ -209,10 +219,7 @@ function packageInstallFacts(pkg: CatalogContents | undefined): Pick<InstallSubj
   const count = (kind: string) => pkg.entries.filter((entry) => entry.kind === kind).length
   const counted: [keyof InstallSubjectContentsV1, number][] = [["connectors", count("mcp")], ["skills", count("skill")], ["agents", count("agent")], ["commands", count("command")], ["tools", pkg.presentation?.tools?.length ?? 0]]
   const contents: InstallSubjectContentsV1 = Object.fromEntries(counted.filter(([, value]) => value > 0))
-  const needs: InstallSubjectNeedV1[] = [
-    ...(pkg.entries.some((entry) => entry.kind === "mcp" && entry.transport !== "stdio" && !!entry.oauth) ? ["sign-in" as const] : []),
-    ...(pkg.secrets.length > 0 ? ["key" as const] : []),
-  ]
+  const needs = packageNeeds(pkg)
   const publisher = INSTALL_SUBJECT_PUBLISHERS.find((known) => known === pkg.ownership?.authored)
   return { ...(Object.keys(contents).length > 0 ? { contents } : {}), ...(needs.length > 0 ? { needs } : {}), ...(publisher ? { publisher } : {}) }
 }

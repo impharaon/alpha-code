@@ -171,7 +171,7 @@ export async function readPackageAuthorizationV1(packageId: unknown, deps: Packa
     if (item.entry.kind !== "mcp" || item.entry.transport === "stdio" || !item.entry.oauth) continue
     const need = item.entry.oauth
     const status = deps.mcpOauthEngine ? await deps.mcpOauthEngine.read(item.hostName) : undefined
-    catalogItems.push({ kind: "mcp-oauth", componentId: graph.declarations?.find(declaration => declaration.hostName === item.hostName)?.componentId ?? item.entry.id, prerequisiteId: need.id, serviceName: item.hostName, label: item.entry.sourceName, authenticated: status?.ok === true && status.authenticated, status: status?.ok ? status.status : "unavailable" })
+    catalogItems.push({ kind: "mcp-oauth", componentId: graph.declarations?.find(declaration => declaration.hostName === item.hostName)?.componentId ?? item.entry.id, prerequisiteId: need.id, serviceName: item.hostName, label: item.entry.sourceName, required: need.required, authenticated: status?.ok === true && status.authenticated, status: status?.ok ? status.status : "unavailable" })
   }
   return { ok: true, packageId, items: [
     ...catalogItems,

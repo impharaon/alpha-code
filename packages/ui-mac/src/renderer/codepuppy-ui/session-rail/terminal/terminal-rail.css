@@ -198,7 +198,7 @@
  * - 输出宿主(stores/terminal-channel 的 .a-term-host)与终端视图铺满输出区。少了它,视图只有画布自己那么高,
  *   尺寸适配量的又是视图自己,终端永远停在初始行数,下半截是空的深底;
  * - 终端视图是 contenteditable(Ghostty 挂上去的),点一下就算键盘焦点,设计系统的焦点圈(白 + 灰两圈阴影)
- *   套在它外面;舞台裁掉左、右、上三边,只剩底边那条横线。终端自己的焦点标志是闪烁的光标,不再套圈。 */
+ *   套在它外面;舞台裁掉左、右、上三边,只剩底边那条横线。终端本身不再套圈,焦点改由舞台自己的外框表示(见下)。 */
 .a-term-host {
   position: absolute;
   inset: 0;
@@ -213,6 +213,11 @@
 .a-term-output [data-component="terminal"]:focus-visible {
   outline: none;
   box-shadow: none !important;
+}
+
+/* 终端在接收键盘时看得出来:舞台外框换成焦点色(四边都在框里,不会被裁)。光标在没焦点时也照样闪,不能当焦点标志。 */
+.a-term-stage:has(.a-term-output:focus-within) {
+  border-color: var(--a-ring);
 }
 
 /* ── 脚条:运行状态 · 环境 · 尺寸(mono 小字,恒居深底内)────── */

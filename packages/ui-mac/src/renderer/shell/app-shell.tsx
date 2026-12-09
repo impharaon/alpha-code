@@ -3,7 +3,7 @@
 // 48px 窄栏只放四个模式与头像菜单;每个模式一条 248px 上下文左栏,顶部都是可见的「搜索… ⌘K」。对话工作区访问过
 // 就一直挂着,离开时 display:none(草稿、阅读位置、终端不断);模式由 shell/mode 写进既有开合信号,原生视图放置读
 // 同一个事实让位。时间线、输入框、右栏与活动胶囊是 3B / 3C / 3D 的内容,经 props 挂进来,外壳不读它们的状态。
-import { createMemo, createSignal, onCleanup, onMount, Show, type Accessor, type JSX } from "solid-js"
+import { createEffect, createMemo, createSignal, on, onCleanup, onMount, Show, type Accessor, type JSX } from "solid-js"
 import type { DesktopMode } from "../../shared/native-view"
 import type { WslServersPlatform } from "../../shared/wsl-types"
 import type { UpdaterState } from "../../shared/updater-types"
@@ -11,9 +11,12 @@ import { CHECK_FOR_UPDATES_COMMAND } from "../../shared/desktop-menu-contract"
 import { AppShell as Frame, type ShellModule } from "../design-system"
 import {
   commitSidebarWidth,
+  railFits,
+  setSidebarAutoCollapsed,
   setSidebarWidth,
   SIDEBAR_MIN_WIDTH,
   sidebarCollapsed,
+  sidebarFits,
   sidebarMaxWidth,
   sidebarWidth,
   toggleSidebar,
@@ -41,7 +44,7 @@ import { takeProblemAction, unresolvedProblems } from "../codepuppy-ui/problems"
 import { RailAccountMenu, UpdaterPill, windowRailMenuApi, type RailMenuApi } from "./rail-menu"
 import { TopbarRight } from "./topbar"
 import { setTopbarTitleHost } from "../codepuppy-ui/shell-chrome-state"
-import { toggleRightPanel } from "../codepuppy-ui/session-workspace/right-panel-state"
+import { rightPanelOpen, setRightPanelAutoHidden, toggleRightPanel } from "../codepuppy-ui/session-workspace/right-panel-state"
 import { WindowNetworkEgressHost } from "../codepuppy-ui/network-egress-card"
 import { visibleProjectGroups } from "./chat-sidebar"
 import { hiddenProjects } from "../sidebar/sidebar-state"
@@ -253,6 +256,15 @@ export function AppShell(props: AppShellProps) {
         )
     }
   }
+
+  // #2000(owner 0.3.5:窄窗口里对话列被挤到约 100px):对话列留够最小宽度。窗口变窄先收右栏、再收左栏,变宽都回来;
+  // 只在宽度跨过界线时重排,用户在这之间亲手开合的照他的来。左栏只在对话模式里收 —— 设置、定制中心靠它导航。
+  const sidebarRoom = createMemo(sidebarFits)
+  const railRoom = createMemo(railFits)
+  createEffect(on([() => shellMode() === "chat", sidebarRoom], ([chat, room]) => setSidebarAutoCollapsed(chat && !room)))
+  createEffect(on(railRoom, (room) => setRightPanelAutoHidden(!room), { defer: true }))
+  // 左栏出来时(放回或用户打开)右栏放不下,右栏让位。
+  createEffect(on(sidebarCollapsed, (collapsed) => !collapsed && rightPanelOpen() && !railFits() && setRightPanelAutoHidden(true), { defer: true }))
 
   // 窄轨「自动化」上的红色个数 = 上次运行失败的任务数;在哪个模式都跟着清单走。只换自动化那一项,其余按钮不重建。
   onMount(() => onCleanup(watchAutomations()))

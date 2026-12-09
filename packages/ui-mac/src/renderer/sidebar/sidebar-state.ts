@@ -4,7 +4,7 @@
 // module-level singletons are the simplest correct model (each renderer process is one window).
 
 import { createSignal } from "solid-js"
-import { SESSION_MIN_WIDTH } from "../codepuppy-ui/session-workspace/rail-width"
+import { RAIL_MIN_WIDTH, SESSION_MIN_WIDTH } from "../codepuppy-ui/session-workspace/rail-width"
 
 const COLLAPSED_KEY = "codepuppy.sidebar.collapsed"
 // Only the #1569 legacy migration below names this key; nothing reads it (#1927 replaced the
@@ -158,6 +158,21 @@ export function sidebarWidth(): number {
 /** Live (while dragging): this window only, not written to storage. */
 export function setSidebarWidth(width: number) {
   setStoredWidth(Math.max(SIDEBAR_MIN_WIDTH, Math.round(width)))
+}
+
+// ── Room for the columns (#2000) ─────────────────────────────────────────────────────────────────
+// The session column keeps SESSION_MIN_WIDTH. When the window cannot hold it next to the sidebar and the
+// right rail, the shell folds the right rail first, then the sidebar (both through their transient
+// overrides), and unfolds them when the window is wide enough again.
+
+/** The sidebar fits: the window minus the narrow rail and the session column's minimum leaves its minimum width. */
+export function sidebarFits(): boolean {
+  return windowWidth() - NARROW_RAIL_WIDTH - SESSION_MIN_WIDTH >= SIDEBAR_MIN_WIDTH
+}
+
+/** The right rail fits: the window minus the narrow rail, the sidebar as shown now and the session column's minimum leaves its minimum width. */
+export function railFits(): boolean {
+  return windowWidth() - NARROW_RAIL_WIDTH - (sidebarCollapsed() ? 0 : sidebarWidth()) - SESSION_MIN_WIDTH >= RAIL_MIN_WIDTH
 }
 
 /** On release / per key: also the seed for new windows and relaunches. */

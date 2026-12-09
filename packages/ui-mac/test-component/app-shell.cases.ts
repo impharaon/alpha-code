@@ -1139,17 +1139,18 @@ describe("对话左栏", () => {
     ])
   })
 
-  // #2000 样张 #shell-chat:品牌标与「Code Puppy」;「项目」一组(+ 添加项目)与默认工作区的「对话」一组;行尾多久以前 / 转圈;
-  // 超过 5 个收成「显示另外 N 个」。
-  test("#2000 左栏:品牌头;项目与对话分组;行尾时间与正在回答的转圈;「显示另外 N 个」", async () => {
+  // #2000 样张 #shell-chat:品牌标与「Code Puppy」;「项目」一组(+ 添加项目);行尾多久以前 / 转圈;超过 5 个收成「显示另外 N 个」。
+  // owner 0.3.5 实机:「Code Puppy 这个项目在左边栏怎么没有了呢。很多session 都是裸着的没有落在项目中。」—— 默认工作区
+  // (磁盘上是 ~/code-puppy)是「项目」里的「Code Puppy」,它的对话缩进在它下面,不另起一组光秃秃的「对话」。
+  test("#2000 左栏:品牌头;默认工作区是「项目」里的「Code Puppy」,对话在它下面;行尾时间与正在回答的转圈;「显示另外 N 个」", async () => {
     const shell = await import("../src/renderer/shell/index")
     const { EngineSyncProvider } = await import("../src/renderer/stores/engine-sync")
     const { createComponent } = solid
-    ;(window as unknown as { api: Record<string, unknown> }).api = { ...((window as unknown as { api?: Record<string, unknown> }).api ?? {}), workspaceDefaultDir: async () => "/Users/me/Code Puppy" }
+    ;(window as unknown as { api: Record<string, unknown> }).api = { ...((window as unknown as { api?: Record<string, unknown> }).api ?? {}), workspaceDefaultDir: async () => "/Users/me/code-puppy" }
     const now = Date.now()
     const at = (minutes: number) => now - minutes * 60_000
     const many = Array.from({ length: 8 }, (_, index) => ({ ...session(`p${index}`, `第 ${index + 1} 个`, "/work/app"), updated: at(12 + index) }))
-    const fake = fakeProjects([project("/work/app", many), project("/Users/me/Code Puppy", [{ ...session("c1", "周末旅行计划", "/Users/me/Code Puppy"), updated: at(30) }])])
+    const fake = fakeProjects([project("/work/app", many), project("/Users/me/code-puppy", [{ ...session("c1", "周末旅行计划", "/Users/me/code-puppy"), updated: at(30) }])])
     const opened: string[] = []
     const [active, setActive] = createSignal<string | undefined>()
     const sync = { start() {}, session: { status: (id: string) => (id === "p1" ? { type: "busy" } : undefined) } }
@@ -1166,15 +1167,15 @@ describe("对话左栏", () => {
     expect(text(head.querySelector("b"))).toBe("Code Puppy")
     expect(head.querySelector("svg.mark[data-component='logo-mark']")).not.toBeNull()
     expect(head.querySelector("[aria-label='新建对话']")).not.toBeNull()
-    expect([...host.querySelectorAll("section")].map((section) => section.getAttribute("aria-label"))).toEqual(["项目", "app", "对话"])
+    expect([...host.querySelectorAll("section")].map((section) => section.getAttribute("aria-label"))).toEqual(["项目", "app", "Code Puppy"])
     click(host.querySelector("[aria-label='添加项目']"))
     expect(opened).toEqual(["project"])
 
     const rows = () => [...host.querySelectorAll("section[aria-label='app'] .cs-item")].map((item) => [text(item.querySelector(".lbl")), text(item.querySelector(".meta"))])
     expect(rows()).toEqual([["第 1 个", "12 分钟"], ["第 2 个", ""], ["第 3 个", "14 分钟"], ["第 4 个", "15 分钟"], ["第 5 个", "16 分钟"], ["显示另外 3 个", ""]])
     expect(host.querySelector("section[aria-label='app'] [data-session-running]")!.getAttribute("aria-label")).toBe("正在回答")
-    const chat = host.querySelector("section[aria-label='对话'] .cs-item")!
-    expect([text(chat.querySelector(".lbl")), text(chat.querySelector(".meta")), chat.classList.contains("sub"), chat.querySelector("svg") !== null]).toEqual(["周末旅行计划", "30 分钟", false, true])
+    const puppy = [...host.querySelectorAll("section[aria-label='Code Puppy'] .cs-item")].map((item) => [text(item.querySelector(".lbl")), text(item.querySelector(".meta")), item.classList.contains("sub")])
+    expect(puppy).toEqual([["周末旅行计划", "30 分钟", true]])
 
     // 打开收在里面的那个:整组展开,那一行看得见。
     setActive("p7")

@@ -1273,6 +1273,111 @@ describe("左栏宽度(#1927)", () => {
   })
 })
 
+// owner 0.3.5 实机(窗口约 680 宽,左栏与右栏都开着):对话列被挤到约 100px,字一行一两个。
+// 对话列要留够最小宽度(480):窗口变窄时先把右栏收起来,还不够再收左栏;窗口变宽它们自己回来。收起是临时的 ——
+// 用户的左栏偏好不改写;用户自己点开的那一栏照开,另一栏让位。
+describe("窄窗口里对话列留够宽度", () => {
+  test("变窄先收右栏、再收左栏,变宽都回来;窄窗口里点开哪栏就开哪栏、另一栏让位;不改写左栏偏好", async () => {
+    ;(window as unknown as { api: unknown }).api = {
+      automations: NO_AUTOMATIONS,
+      auth: { subscribe: () => () => {}, getState: async () => ({ signedIn: false }) },
+      settings: { read: async () => ({ ok: true, value: CODEPUPPY_SETTINGS_DEFAULTS, revision: "0" }) },
+      ext: { listInstalls: async () => ({ global: [], project: [] }) },
+      activity: { snapshot: async () => ({ revision: 0, items: [] }), onUpdate: () => () => {}, cancel: async () => ({ ok: true }) },
+    }
+    const resize = async (width: number) => {
+      Object.defineProperty(window, "innerWidth", { value: width, configurable: true })
+      window.dispatchEvent(new Event("resize"))
+      await flush(5)
+    }
+    const startWidth = window.innerWidth
+    await resize(1440)
+    const sidebarState = await import("../src/renderer/sidebar/sidebar-state")
+    const rightPanel = await import("../src/renderer/codepuppy-ui/session-workspace/right-panel-state")
+    localStorage.removeItem("codepuppy.sidebar.width")
+    sidebarState.setSidebarWidth(248)
+    sidebarState.setSidebarCollapsed(false)
+    rightPanel.setRightPanelOpen(false)
+    const { CommandProvider } = await import("../src/renderer/stores/commands")
+    const { ThemeProvider } = await import("../src/renderer/stores/theme")
+    const shell = await import("../src/renderer/shell/index")
+    shell.setShellMode("chat")
+    const projects = { store: { projects: [], ready: true, error: false }, reload: async () => {} } as never
+    mount(() =>
+      CommandProvider({
+        mac: true,
+        get children() {
+          return ThemeProvider({
+            defaultThemeId: "codepuppy",
+            get children() {
+              return shell.AppShell({
+                projects,
+                server: () => undefined,
+                directory: () => "/work/app",
+                chat: () => "对话正文",
+                onOpenSession: () => {},
+                onNewChat: () => {},
+                onOpenProject: () => {},
+                railApi: { login() {}, logout() {}, openLink() {}, checkUpdates() {}, installUpdate() {}, subscribeUpdater: () => () => {} },
+              })
+            },
+          })
+        },
+      }),
+    )
+    await flush(5)
+    const sidebar = () => host.querySelector<HTMLElement>(".ui-app-shell")!.style.getPropertyValue("--ui-sidebar-w")
+    const railToggle = () => host.querySelector<HTMLButtonElement>(".tb-right [data-codepuppy-right-rail-toggle]")!
+    const rail = () => railToggle().getAttribute("aria-expanded")
+    const layout = () => ({ sidebar: sidebar(), rail: rail() })
+    try {
+      click(railToggle())
+      await flush(5)
+      expect(layout(), "宽窗口:左栏与右栏都开着").toEqual({ sidebar: "248px", rail: "true" })
+
+      // 1000 宽:左栏 248 + 右栏 320 之后对话列不到 480 —— 先收右栏,左栏留着。
+      await resize(1000)
+      expect(layout()).toEqual({ sidebar: "248px", rail: "false" })
+      // 680 宽:再收左栏。
+      await resize(680)
+      expect(layout()).toEqual({ sidebar: "0px", rail: "false" })
+      expect(localStorage.getItem("codepuppy.sidebar.collapsed"), "左栏偏好不被改写").toBe("0")
+
+      // 变宽:左栏先回来,够宽右栏也回来(用户没关过它)。
+      await resize(1000)
+      expect(layout()).toEqual({ sidebar: "248px", rail: "false" })
+      await resize(1440)
+      expect(layout()).toEqual({ sidebar: "248px", rail: "true" })
+
+      // 1000 宽窗口里亲手点开右栏:右栏开,左栏让位;关上右栏,左栏回来。
+      await resize(1000)
+      expect(layout()).toEqual({ sidebar: "248px", rail: "false" })
+      click(railToggle())
+      await flush(5)
+      expect(layout()).toEqual({ sidebar: "0px", rail: "true" })
+      click(railToggle())
+      await flush(5)
+      expect(layout()).toEqual({ sidebar: "248px", rail: "false" })
+
+      // 680 宽窗口里亲手打开左栏:左栏开(右栏开着就让位)。
+      click(railToggle())
+      await flush(5)
+      await resize(680)
+      expect(layout()).toEqual({ sidebar: "0px", rail: "false" })
+      sidebarState.toggleSidebar()
+      await flush(5)
+      expect(layout()).toEqual({ sidebar: "200px", rail: "false" })
+    } finally {
+      await resize(startWidth)
+      sidebarState.setSidebarCollapsed(false)
+      sidebarState.setSidebarWidth(248)
+      rightPanel.setRightPanelOpen(false)
+      localStorage.removeItem("codepuppy.sidebar.width")
+      localStorage.removeItem("codepuppy.sidebar.collapsed")
+    }
+  })
+})
+
 describe("单一顶栏与顶栏右侧", () => {
   test("会话面包屑进外框唯一顶栏;右栏开关在对话模式;问题与后台活动四个模式都在;归档项目里的来源会话照样打开", async () => {
     const item = { id: "a1", kind: "cloud-job", title: "生成报告", status: "running", origin: { directory: "/archived/app", sessionID: "s_archived" }, cancellable: false, startedAt: Date.now(), updatedAt: Date.now() }

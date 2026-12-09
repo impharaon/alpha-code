@@ -182,6 +182,30 @@ describe("locale regression gate", () => {
     expect(occurrences.filter((item) => !(item.key in visibleOpencodeAllowlist))).toEqual([])
   })
 
+  // INT-web-ux-greenfield I-22 / I-24:钱只用人民币,会员额度写「额度」;用户看得到的字里没有 credit、美元或美元价。键名不算。
+  test("locale values name money in yuan only: no credit, USD, US$ or 美元 in any locale", () => {
+    const foreignUnit = /\bcredits?\b|\bUSD\b|US\$|\$\s*(\d|\{\{)|美元|美金/i
+    const occurrences = Object.entries(localeDictionaries).flatMap(([locale, dictionary]) =>
+      Object.entries(dictionary)
+        .filter(([, value]) => foreignUnit.test(value))
+        .map(([key, value]) => ({ locale, key, value })),
+    )
+
+    expect(occurrences).toEqual([])
+  })
+
+  // I-22:会员额度的窗口与官网同一说法「7 天」,不写「本周」。
+  test("locale values name the membership allowance window as 7 days, never this week", () => {
+    const weekly = /本周(会员)?额度|本週(會員)?額度|this week'?s? (membership )?allowance/i
+    const occurrences = Object.entries(localeDictionaries).flatMap(([locale, dictionary]) =>
+      Object.entries(dictionary)
+        .filter(([, value]) => weekly.test(value))
+        .map(([key, value]) => ({ locale, key, value })),
+    )
+
+    expect(occurrences).toEqual([])
+  })
+
   test("catalog descriptions remove upstream branding at the presentation boundary", () => {
     const occurrences = (rawCatalog as unknown as Catalog).entries
       .map((entry) => ({ id: entry.id, description: catalogDescription(entry) }))

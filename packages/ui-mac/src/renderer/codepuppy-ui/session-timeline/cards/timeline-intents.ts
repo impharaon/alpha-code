@@ -91,6 +91,8 @@ export interface TimelineEditUserMessageIntent {
 export interface TimelineIntents {
   /** Package OAuth reuses the current directory SDK; no credential enters the tool or chat. */
   authenticateMcp?: (name: string) => Promise<{ ok: true } | { ok: false; reason: string }>
+  /** 这个连接器眼下是否要登录(会话目录里引擎报的状态,随状态事件更新)。缺席 = 不知道,步骤上不出「登录」。 */
+  connectorNeedsSignIn?: (server: string) => boolean
   focusArtifact?: (intent: TimelineFocusArtifactIntent) => void
   openSession?: (sessionID: string) => void
   openFile?: (intent: TimelineOpenFileIntent) => void

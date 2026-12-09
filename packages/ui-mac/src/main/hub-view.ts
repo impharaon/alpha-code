@@ -3,7 +3,7 @@ import type { VideoBridgeRequest, VideoBridgeReply } from "../shared/video-under
 import type { CloudAccessStateV1, CloudCallReply, CloudCallRequest, CloudRunReady } from "../shared/cloud-native-bridge"
 import { linkedPluginSourceGap } from "./plugin-package-config"
 import { networkEgressActivity, type NetworkInspection } from "./network-egress-activity"
-import type { PackageAuthorizationResultV1 } from "../shared/package-admission"
+import { accountSignInNeeded, type PackageAuthorizationResultV1 } from "../shared/package-admission"
 import type { InstallOutcomeV1 } from "../shared/plugin-install"
 import type { InstallSubjectV1, SourceSearchResultV1 } from "./plugin-sources"
 import { unattendedRuns } from "./codepuppy-unattended"
@@ -241,11 +241,9 @@ function packageRowsFor(views: CatalogPackageViewV1[], rows: HubViewRow[], graph
   })
 }
 
-/** REQ-235 的目录预留金额只作说明,沿用云表单文案;不是最终报价。 */
+/** REQ-235 的结算说明,沿用云表单文案。目录的预留额是美元,而钱只写人民币(INT-web-ux-greenfield I-22),所以不写金额。 */
 function priceNoteFor(view: CatalogPackageViewV1 | undefined) {
-  return view?.cloud && "holdUsd" in view.cloud
-    ? `预留 US$${view.cloud.holdUsd.toFixed(2)},按实际用量结算;失败时已产生的费用仍会结算。`
-    : undefined
+  return view?.cloud && "holdUsd" in view.cloud ? "按实际用量结算;失败时已产生的费用仍会结算。" : undefined
 }
 
 
@@ -626,9 +624,9 @@ export function createHubViewService(deps: HubViewDeps): HubViewService {
       : failure && (failure.code === "invalid_client" || failure.code === "unrecognized_client_id")
         ? { kind: "client_config_error", code: failure.code, message: failure.message }
         : oauth?.kind === "mcp-oauth"
-          ? oauth.status === "needs_auth" || !oauth.authenticated
+          ? accountSignInNeeded(oauth)
             ? failure?.code === "expired" ? { kind: "auth_expired" } : { kind: "needs_auth" }
-            : { kind: "authenticated" }
+            : oauth.authenticated ? { kind: "authenticated" } : { kind: "not_required" }
           : { kind: "not_required" }
     if (node.kind === "mcp") {
       const listed = await reads.mcp()

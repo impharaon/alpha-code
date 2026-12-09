@@ -1,8 +1,8 @@
 {
-  "version": "2026-12-07.1",
+  "version": "2026-12-08.1",
   "packages": 20,
-  "sha256": "0bf0c7fdacf3a8b853ecfff0c2f8a604c3c512ad9a256b57941e5afe5f6b93fd",
-  "snapshotDigest": "94a83e8402f476fc23777d94bc8e909c7cb9d6c98c687a487b9f77f32f138340",
+  "sha256": "09d2c3b0c570713426e68b874ff1670d440ddc48155ea541e68d624f1e1586aa",
+  "snapshotDigest": "872afda5bc7494eeab498468a8e17d4fd458f6e1596d1a304f6a280bf18b810f",
   "source": "https://codepuppy.cn/catalog/v2",
-  "fetchedAt": "2026-12-08T01:59:42.598Z"
+  "fetchedAt": "2026-12-09T07:38:22.064Z"
 }

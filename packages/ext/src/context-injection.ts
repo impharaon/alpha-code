@@ -334,7 +334,7 @@ export const TOOL_TEXT = {
   cloud_vision: {
     readable: "codepuppy:cloud_vision",
     description: "Code Puppy cloud image understanding (billed per call). Returns what an image in this session shows and its key text, or answers a question about it. Use for pictures the current model cannot read.",
-    args: { image: "An attachment number (e.g. 1), a file name, a path already read with Read, or a video frameId", question: "Optional question about the image (up to 2000 characters)" },
+    args: { image: "An attachment number (e.g. 1), a file name, a path already read with Read or saved by cloud_image_generate, or a video frameId", question: "Optional question about the image (up to 2000 characters)" },
   },
   cloud_decide: {
     readable: "codepuppy:cloud_decide",
@@ -395,11 +395,12 @@ export const TOOL_TEXT = {
   },
   codepuppy_hub_install: {
     readable: "codepuppy:hub_install",
-    description: "Install an ID returned by codepuppy_hub_search. The user approves each install once on the ordinary approval card, which names it and its source; do not ask for consent in chat. Approved, the app installs and turns it on. Default: all my projects. Never request tokens in chat or write project configuration. The result reports main's state; pending does not mean the install was cancelled. A non-catalog candidate whose one local connector talks to an app's own server on this Mac needs that port: pass loopbackPorts, and setup when known; the card shows them. Catalog entries declare their own.",
+    description: "Install an ID returned by codepuppy_hub_search. The user approves each install once on the ordinary approval card, which names it and its source; do not ask for consent in chat. Approved, the app installs and turns it on. Default: all my projects. Never request tokens in chat or write project configuration. The result reports main's state; pending does not mean the install was cancelled. A non-catalog candidate whose one local connector talks to an app's own server on this Mac needs that port: pass loopbackPorts, and setup when known; the card shows them. When that app's port changes each launch (found through a connection file or socket), pass appEndpoints with the app's bundle identifier instead. Catalog entries declare their own.",
     args: {
       id: "Exact catalog or main-issued candidate ID",
       scope: "all-projects by default; this-project only when explicitly requested",
       loopbackPorts: "Local ports the connector connects to on this Mac (the app add-on's server), from its official docs",
+      appEndpoints: "The app (by bundleId, its bundle identifier) whose own open ports and sockets the connector reaches while the app runs",
       setup: "The app (name, bundle, brewCask), add-on install command and the user's last step in the app, in plain Chinese",
     },
   },
@@ -413,6 +414,7 @@ export const TOOL_TEXT = {
       files: "Plugin-relative UTF-8 text files, including skills/<name>/SKILL.md and their resources",
       scope: "all-projects by default; this-project only when explicitly requested",
       loopbackPorts: "Local ports its MCP server connects to on this Mac (the app add-on's server)",
+      appEndpoints: "The app (by bundleId, its bundle identifier) whose own open ports and sockets its MCP server reaches while the app runs",
       setup: "The app (name, bundle, brewCask), add-on install command and the user's last step in the app, in plain Chinese",
     },
   },

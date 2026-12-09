@@ -49,7 +49,7 @@ export function CodePuppyOnboarding() {
   return (
     <Show when={!dismissed()}>
       {/* U12:引导卡是模态对话框 —— 读屏读得出它是什么,Tab 不会跑到遮罩后面看不见的页面上。
-          收起只走卡上的两个按钮(和以前一样):Esc 与点遮罩不收。 */}
+          Esc 收起并记住(同「跳过」);点遮罩不收,免得误点丢掉引导。 */}
       <KDialog open modal>
         <KDialog.Portal>
           <div class="a-ui a-ob" data-codepuppy-onboarding>
@@ -63,7 +63,10 @@ export function CodePuppyOnboarding() {
                 // 等焦点圈起来之后再落到卡片上:圈子记住它,焦点往外跑时就拉回这里。
                 queueMicrotask(() => card?.focus())
               }}
-              onEscapeKeyDown={(event) => event.preventDefault()}
+              onEscapeKeyDown={(event) => {
+                event.preventDefault()
+                finish()
+              }}
               onInteractOutside={(event) => event.preventDefault()}
             >
               <img class="a-ob-mark" src={brandMark} alt="" />

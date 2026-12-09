@@ -16,6 +16,8 @@ import {
   type DeclaredFirstParty,
   type LauncherEnvironment,
   type LaunchIdentity,
+  type LocalReachGrant,
+  type PackageLaunch,
   type PreparedLaunch,
   type RuntimeDependencyFacts,
 } from "@opencode/util/codepuppy-connector-launch"
@@ -93,7 +95,7 @@ export interface Input {
       identity: LaunchIdentity
       runtimeDep: RuntimeDependencyFacts
       preparing: Effect.Success<ReturnType<typeof createConnectorLaunchAttempt>>["preparing"]
-    }) => Effect.Effect<PreparedLaunch, ConnectorLaunchFailure, Environment.Service | Scope.Scope>
+    }) => Effect.Effect<PackageLaunch, ConnectorLaunchFailure, Environment.Service | Scope.Scope>
   }
 }
 
@@ -228,8 +230,21 @@ export function make(input: Input): Connection {
       // decides first: it can only be shared on 2026-07-28, so an older server is never asked to list.
       const config = input.config
       const result = yield* Effect.gen(function* () {
+        // codepuppy(DESIGN-connector-local-reach §4.4): an installed container entry is run by main; its channel is the transport.
+        // It needs no docker program, no package preparation and no local reach grant. Released with the attempt.
+        const container =
+          launch?.host.container && attempt && config.type === "local"
+            ? yield* Effect.acquireRelease(
+                Effect.tryPromise({
+                  try: () => launch.host.container!(attempt.identity, { command: config.command, environment: config.environment ?? {} }),
+                  catch: (error): ConnectorLaunchFailure => (isConnectorLaunchFailure(error) ? error : { kind: "unknown", detail: String(error) }),
+                }),
+                (started) => Effect.sync(() => started?.release()),
+              )
+            : undefined
+        if (container) attempt!.preparing("packages", { unit: "activity", detail: "Preparing container" })
         const runtimeDep =
-          launch && attempt
+          !container && launch && attempt
             ? yield* Effect.tryPromise({
                 try: () => launch.host.runtimeDependencies(attempt.identity),
                 catch: (error): ConnectorLaunchFailure => ({ kind: "unknown", detail: String(error) }),
@@ -237,7 +252,7 @@ export function make(input: Input): Connection {
             : undefined
         if (runtimeDep?.missing[0])
           return yield* Effect.fail({ kind: "dependency", program: runtimeDep.missing[0] } as const)
-        if (launch && config.type === "local") {
+        if (!container && launch && config.type === "local") {
           const cwd = yield* Environment.typeFollowing(
             input.environment.files,
             McpStdio.resolveCwd(input.directory, config.cwd),
@@ -257,15 +272,31 @@ export function make(input: Input): Connection {
               detail: "Bundled Node changed during connector preparation",
             } as const)
         }
-        if (launch?.packagePreparation)
+        if (!container && launch?.packagePreparation)
           attempt!.preparing("packages", { unit: "activity", detail: "Preparing connector packages" })
-        const prepared = launch?.packagePreparation
+        const packaged = !container && launch?.packagePreparation
           ? yield* launch.packagePreparation({
               identity: attempt!.identity,
               runtimeDep: runtimeDep!,
               preparing: attempt!.preparing,
             }).pipe(Effect.provideService(ConnectorPreparationProgress, attempt!.preparing))
           : undefined
+        // codepuppy(DESIGN-connector-local-reach §4.4): the one place a local launch's reach grant is issued — for the exact argv
+        // about to be spawned (a package runner's prepared command or a native command as configured), ended with the attempt.
+        const grant: LocalReachGrant | undefined =
+          !container && launch?.host.reach && attempt && config.type === "local"
+            ? yield* Effect.acquireRelease(
+                Effect.tryPromise({
+                  try: () => {
+                    const argv = packaged?.command ?? config.command
+                    return launch.host.reach!(attempt.identity, { command: config.command, environment: config.environment ?? {} }, [argv[0]!, ...argv.slice(1)])
+                  },
+                  catch: (error): ConnectorLaunchFailure => ({ kind: "unknown", detail: String(error) }),
+                }),
+                (issued) => Effect.sync(() => issued?.revoke()),
+              )
+            : undefined
+        const prepared: PreparedLaunch | undefined = container?.launch ?? (packaged && grant ? { ...packaged, environment: { ...packaged.environment, ...grant.environment } } : packaged || undefined)
         yield* attempt?.connecting ?? Effect.void
         return yield* McpClient.connect({
           server: input.name,
@@ -276,6 +307,7 @@ export function make(input: Input): Connection {
           clientInfo: input.clientInfo,
           roots: !input.shared,
           prepared,
+          ...(grant && !packaged ? { grantEnvironment: grant.environment } : {}),
           managedFirstParty:
             firstParty && attempt && config.type === "local"
               ? {

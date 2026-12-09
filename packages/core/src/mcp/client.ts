@@ -66,6 +66,7 @@ import { McpResources } from "./resources.js"
 import { McpSkills } from "./skills.js"
 import { McpTasks } from "./tasks.js"
 import { McpStdio } from "./stdio.js"
+import { McpSocketClient } from "./socket-client.js"
 import { classifyStartFailure } from "./codepuppy-startup.js" // codepuppy(#1563)
 import { isCodepuppyFailureCode, parseFailureCode, withFailureCode, EGRESS_DIAL_FAILURE_STATUS, PLUGIN_MCP_SERVICE_UNAVAILABLE } from "@opencode/schema/codepuppy-net-failure" // codepuppy(#1564)
 import { governedCredentialFetch, isGovernedMcpEntry } from "@opencode/plugin/alpha-cloud-authority" // codepuppy(#1562)
@@ -323,6 +324,8 @@ export interface ConnectOptions {
   readonly managedFirstParty?: { binding: ManagedFirstPartyBinding; declaration: DeclaredFirstParty }
   /** Host-private result of package preparation, completed before connection startup begins. */
   readonly prepared?: PreparedLaunch
+  /** codepuppy(DESIGN-connector-local-reach §4.4): a native command's one-launch reach grant, over its configured environment. */
+  readonly grantEnvironment?: Readonly<Record<string, string>>
 }
 
 /**
@@ -493,6 +496,15 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
     if (config.type === "attached") return yield* initialize(config.transport)
     if (config.type === "local") {
       const prepared = options.prepared
+      // codepuppy(DESIGN-connector-local-reach §4.4): main runs a container connector and proxies its stdio over this channel; the
+      // two stdio accessors let the SDK's protocol probe treat it as stdio (same reason as stdio.ts).
+      if (prepared?.runner === "container") {
+        const channel = prepared.channel
+        const socket = McpSocketClient.make({ send: (text) => channel.send(text), close: () => channel.close() })
+        channel.onMessage((message) => socket.deliver(message))
+        channel.onEnd(() => socket.ended())
+        return yield* initialize(Object.assign(socket, { pid: null, stderr: null }))
+      }
       const [command, ...args] = prepared?.command ?? config.command
       const environment = yield* Environment.Service
       const transport = yield* McpStdio.make({
@@ -503,6 +515,7 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
         environment: prepared?.environment ?? {
           ...(command === "opencode" ? { BUN_BE_BUN: "1" } : {}),
           ...config.environment,
+          ...options.grantEnvironment,
         },
       }).pipe(
         // Stdio retains its upstream inherited-env behavior for native commands. A prepared

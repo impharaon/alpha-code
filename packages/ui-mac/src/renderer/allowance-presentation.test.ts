@@ -105,10 +105,13 @@ describe("allowance copy and reset time", () => {
     expect(allowanceResetDate({ resetAt: "2026-12-03T13:30:00.000Z" })?.toISOString()).toBe(when.toISOString())
   })
 
-  test("message keys name the exhausted window", () => {
+  test("message keys name the 7-day window; a 5-hour rejection reads as the plain membership allowance (I-24)", () => {
     expect(allowanceMessageKey(["7d"], true)).toBe("codepuppy.timeline.turnErrorAllowance7d")
-    expect(allowanceMessageKey(["5h"], true)).toBe("codepuppy.timeline.turnErrorAllowance5h")
-    expect(allowanceMessageKey(["5h", "7d"], true)).toBe("codepuppy.timeline.turnErrorAllowanceBoth")
+    expect(allowanceMessageKey(["7d"], false)).toBe("codepuppy.timeline.turnErrorAllowance7dPlain")
+    expect(allowanceMessageKey(["5h"], true)).toBe("codepuppy.timeline.turnErrorAllowancePlainWhen")
+    expect(allowanceMessageKey(["5h"], false)).toBe("codepuppy.timeline.turnErrorAllowancePlain")
+    expect(allowanceMessageKey(["5h", "7d"], true)).toBe("codepuppy.timeline.turnErrorAllowancePlainWhen")
+    expect(allowanceMessageKey(["5h", "7d"], false)).toBe("codepuppy.timeline.turnErrorAllowancePlain")
     expect(allowanceMessageKey([], false)).toBe("codepuppy.timeline.turnErrorAllowancePlain")
   })
 })

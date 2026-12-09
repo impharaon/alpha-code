@@ -4,7 +4,7 @@
 import type { FormInfo, McpServer } from "@opencode/client/promise"
 import { parseFailureCode } from "@opencode/schema/codepuppy-net-failure"
 import { connectorAuthFailureOf } from "../../shared/extension-status-projection"
-import type { ElicitationField, EngineApi, McpElicitationReply, McpElicitationRequest, McpSignIn, McpSignIns, McpStatus } from "../../shared/engine-types"
+import type { ElicitationField, EngineApi, McpElicitationReply, McpElicitationRequest, McpSignInRequest, McpSignIns, McpStatus } from "../../shared/engine-types"
 
 const at = (directory?: string) => (directory ? { location: { directory } } : {})
 
@@ -65,37 +65,60 @@ export function createMcpControl(api: EngineApi) {
   }
 }
 
-// ── 进行中的登录 ─────────────────────────────────────────────────────────────────────────────────
-type Tracked = McpSignIn & { readonly complete: (url: string) => Promise<void>; readonly cancel: () => void }
+// ── 登录窗口 ─────────────────────────────────────────────────────────────────────────────────────
+/** 一次尝试在浏览器那边进行中时交给界面的东西:地址、能否粘贴回调地址、交回回调地址、取消。 */
+export type McpSignInAttempt = { readonly id: string; readonly name: string; readonly url: string; readonly paste: boolean; readonly expires: number; readonly complete: (url: string) => Promise<void>; readonly cancel: () => void }
+/** 尝试开始时登记、结束时撤下;不需要界面的调用方给一个什么都不做的。 */
+export type McpSignInTrack = (attempt: McpSignInAttempt) => () => void
 
-/** 一个窗口一份(登录对话框只有一个)。 */
+/** 用户取消、或发起方中止了这次登录。 */
+export const MCP_SIGN_IN_CANCELLED = { status: "failed", error: "cancelled", code: "cancelled" } as McpStatus
+
+/**
+ * 登录登记(#2000 20c;窗口用 `windowMcpSignIns` 那一份):对话、问题入口、连接器启动、定制中心的登录都进窗口里唯一的那个登录窗口(样张 #hub-stage-oauth)。
+ * 发起方拿到的是窗口关上时的结果:登录没成时窗口留着说原因、给「重试」,发起方一直等到用户重试成功或关掉窗口。
+ * 发起方中止(换了服务器、离开)⇒ 这次登录以「已取消」结束,窗口关上。
+ */
 export function createMcpSignIns() {
-  const tracked = new Map<string, Tracked>()
+  const pending: McpSignInRequest[] = []
   const listeners = new Set<() => void>()
   const changed = () => listeners.forEach((listener) => listener())
+  let next = 0
   const registry: McpSignIns = {
-    list: () => [...tracked.values()].map(({ id, name, url, paste, expires }) => ({ id, name, url, paste, expires })),
+    list: () => [...pending],
     subscribe(listener) {
       listeners.add(listener)
       return () => void listeners.delete(listener)
     },
-    async complete(id, url) {
-      const entry = tracked.get(id)
-      if (!entry) throw new Error("This sign-in has already ended")
-      await entry.complete(url)
-    },
-    cancel: (id) => tracked.get(id)?.cancel(),
   }
-  function track(entry: Tracked) {
-    tracked.set(entry.id, entry)
-    changed()
-    return () => {
-      if (tracked.get(entry.id) === entry) tracked.delete(entry.id)
+  function request(input: { name: string; signal?: AbortSignal; attempt: McpSignInRequest["attempt"] }): Promise<McpStatus> {
+    const caller = input.signal
+    if (caller?.aborted) return Promise.resolve(MCP_SIGN_IN_CANCELLED)
+    return new Promise((resolve) => {
+      const abort = () => entry.settle(MCP_SIGN_IN_CANCELLED)
+      const entry: McpSignInRequest = {
+        id: `signin_${++next}`,
+        name: input.name,
+        attempt: (hooks) => input.attempt({ ...hooks, signal: caller ? AbortSignal.any([hooks.signal, caller]) : hooks.signal }),
+        settle(status) {
+          const at = pending.indexOf(entry)
+          if (at < 0) return
+          pending.splice(at, 1)
+          caller?.removeEventListener("abort", abort)
+          changed()
+          resolve(status)
+        },
+      }
+      caller?.addEventListener("abort", abort, { once: true })
+      pending.push(entry)
       changed()
-    }
+    })
   }
-  return { registry, track }
+  return { registry, request }
 }
+
+/** 窗口里唯一的一份:每台引擎(用户在浏览的、后台自动化的)的登录都进它,窗口里唯一的登录窗口据它显示。 */
+export const windowMcpSignIns = createMcpSignIns()
 
 /** 轮询间隔(设计「MCP OAuth on 2.x」§4),固定常量。 */
 export const MCP_AUTH_POLL_MS = 1_000
@@ -111,7 +134,7 @@ export async function authenticateMcp(
     directory?: string
     signal?: AbortSignal
     openLink: (url: string) => void
-    track: ReturnType<typeof createMcpSignIns>["track"]
+    track: McpSignInTrack
     /** #1994 D-1:尝试身份交给 main(main 自己读终态并投影);不传 = 不上报。 */
     onAttempt?: (attempt: { integrationID: string; attemptID: string }) => void
   },
@@ -137,19 +160,13 @@ export async function authenticateMcp(
     throw error
   }
   const target = { ...at(directory), integrationID: integration.id, attemptID: attempt.data.attemptID }
-  input.onAttempt?.({ integrationID: integration.id, attemptID: attempt.data.attemptID })
   const cancelled = new AbortController()
-  const untrack = input.track({
-    id: attempt.data.attemptID,
-    name,
-    url: attempt.data.url,
-    paste: attempt.data.paste === true,
-    expires: attempt.data.time.expires,
-    complete: async (url) => void (await api.integration.oauth.complete({ ...target, code: url })),
-    cancel: () => cancelled.abort(),
-  })
-  input.openLink(attempt.data.url)
   const stopped = () => cancelled.signal.aborted || signal.aborted
+  /** 取消到了:调用方中止的照它的原因抛出,界面里点的「取消」回 cancelled。 */
+  const cancel = () => {
+    signal.throwIfAborted()
+    return MCP_SIGN_IN_CANCELLED
+  }
   const poll = () =>
     new Promise<void>((resolve) => {
       if (stopped()) return resolve()
@@ -166,13 +183,24 @@ export async function authenticateMcp(
   let outcome = "pending"
   let terminal: { status: string; message?: string } = { status: "pending" }
   let settled = false
+  let untrack = () => {}
   try {
+    // #2000(Codex 复审第 2 轮):建尝试时取消已经到了(迟到的应答)—— 不交给界面、不开浏览器,在引擎那边撤掉这次尝试。
+    if (stopped()) return cancel()
+    input.onAttempt?.({ integrationID: integration.id, attemptID: attempt.data.attemptID })
+    untrack = input.track({
+      id: attempt.data.attemptID,
+      name,
+      url: attempt.data.url,
+      paste: attempt.data.paste === true,
+      expires: attempt.data.time.expires,
+      complete: async (url) => void (await api.integration.oauth.complete({ ...target, code: url })),
+      cancel: () => cancelled.abort(),
+    })
+    input.openLink(attempt.data.url)
     while (outcome === "pending") {
       await poll()
-      if (stopped()) {
-        signal.throwIfAborted()
-        return { status: "failed", error: "cancelled", code: "cancelled" } as McpStatus
-      }
+      if (stopped()) return cancel()
       terminal = (await api.integration.oauth.status(target)).data as { status: string; message?: string }
       outcome = terminal.status
     }
@@ -185,7 +213,11 @@ export async function authenticateMcp(
   const failure = connectorAuthFailureOf(terminal)
   if (failure) return { status: "failed", error: failure.message, code: failure.code } as McpStatus
   for (;;) {
-    if (outcome === "complete") await poll()
+    // 登录已成、等连接器重连时取消到了:不再读这台引擎(`poll` 在取消后立即返回,不查就会连续不停地读)。
+    if (outcome === "complete") {
+      await poll()
+      if (stopped()) return cancel()
+    }
     const server = (await api.mcp.list(at(directory))).data.find((item) => item.name === name)
     if (outcome !== "complete" && server?.status.status === "disabled") return { status: "failed", error: outcome } as McpStatus
     if (outcome !== "complete" || server?.status.status !== "pending") return server ? mcpStatus(server.status) : ({ status: "failed", error: outcome } as McpStatus)

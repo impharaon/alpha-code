@@ -2,7 +2,7 @@
 //
 // 真挂载生产 ComposerAttachmentStrip / TimelineAttachments,对真 DOM 断言用户看得见的字:
 //   · 输入框:文本卡「直接进对话」、PDF / Office 卡「本机读取」;图片的读取方式随引擎能力与登录状态
-//     (imageRouteOf 的四种结局)在附件条下写一句,缩略图角上有标记;缩略图可点开看大图,Esc 关闭;
+//     (imageRouteOf 的四种结局)在附件条下写一句,缩略图角上有标记;缩略图点开看大图对话框,Esc 关闭;
 //   · 发送前就没能附上的:卡内说明 + 移除;读盘 / 暂存失败才有「重试」;
 //   · 用户消息里:读取结果一行;读取失败给「重新读取」、本回合没读给「请助手读取」,点了把同一个暂存记录交给宿主。
 //
@@ -46,6 +46,7 @@ Bun.plugin({
 const { setLocale } = await import("../src/renderer/i18n")
 const { ComposerAttachmentStrip, TimelineAttachments } = await import("../src/renderer/codepuppy-ui/attachment-cards")
 const { imageRouteOf } = await import("../src/renderer/codepuppy-ui/composer-attachments-core")
+const { modalPresent } = await import("../src/renderer/design-system/modal-presence")
 type ComposerAttachment = import("../src/renderer/codepuppy-ui/composer-attachments-core").ComposerAttachment
 type TimelineAttachment = import("../src/renderer/codepuppy-ui/session-timeline/timeline-attachments").TimelineAttachment
 setLocale("zh")
@@ -100,7 +101,7 @@ describe("输入框附件条", () => {
     expect(line().getAttribute("data-route")).toBe("unknown")
   })
 
-  test("AC6 发送前拒绝在卡内说明且可移除;读盘 / 暂存失败才有「重试」;缩略图点开看大图,Esc 关闭", async () => {
+  test("AC6 发送前拒绝在卡内说明且可移除;读盘 / 暂存失败才有「重试」;缩略图有看大图的读屏名", async () => {
     const removed: string[] = []
     const retried: string[] = []
     const file = new File(["x"], "年度审计报告.pdf")
@@ -132,53 +133,11 @@ describe("输入框附件条", () => {
 
     const thumb = host.querySelector<HTMLButtonElement>(".a-att-thumb")!
     expect(thumb.getAttribute("aria-label")).toBe(zh["codepuppy.attach.open"].replace("{{name}}", "首页截图.png"))
-    thumb.click()
-    await flush()
-    expect(document.querySelector(".a-att-lightbox")?.textContent).toContain("首页截图.png")
-    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }))
-    await flush()
-    expect(document.querySelector(".a-att-lightbox")).toBeNull()
   })
-
-  test.each(["a-home-stage", "a-swk-dock"])(
-    "#1641 AC1 %s 输入框灯箱逃出附件条和输入框,再点或 Esc 关闭",
-    async (shell) => {
-      const host = mount(() =>
-        createComponent(ComposerAttachmentStrip, {
-          attachments: [image("i1", "首页截图.png")],
-          reading: false,
-          imageRoute: "native",
-          onRemove: () => {},
-          onRetry: () => {},
-        }),
-      )
-      host.className = `${shell} a-comp`
-      await flush()
-      const thumb = host.querySelector<HTMLButtonElement>(".a-att-thumb")!
-      thumb.getBoundingClientRect = () => new DOMRect(400, 600, 56, 56)
-      thumb.click()
-      await flush()
-      const box = document.querySelector<HTMLElement>(".a-att-lightbox")!
-      expect(box).not.toBeNull()
-      expect(box.closest(".a-comp-atts")?.className).toBeUndefined()
-      expect(host.contains(box)).toBe(false)
-      expect(box.style.position).toBe("fixed")
-      expect(box.style.bottom).toBe(`${window.innerHeight - thumb.getBoundingClientRect().top + 8}px`)
-      thumb.click()
-      await flush()
-      expect(document.querySelector(".a-att-lightbox")).toBeNull()
-      thumb.click()
-      await flush()
-      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }))
-      await flush()
-      expect(document.querySelector(".a-att-lightbox")).toBeNull()
-      expect(document.activeElement).toBe(thumb)
-    },
-  )
 })
 
 describe("用户消息里的附件", () => {
-  test("#1641 AC2 时间线灯箱原位开关;AC4 读取结果与重新读取行为不变", async () => {
+  test("AC4 读取结果与重新读取;一张图时缩略图是大号", async () => {
     const meta = (name: string) => ({ v: 1 as const, name, mime: "x", size: 1, path: `attachments/${UUID}/${name}`, reader: "word" as const })
     const asked: string[] = []
     const items: TimelineAttachment[] = [
@@ -203,95 +162,38 @@ describe("用户消息里的附件", () => {
     card("渠道.xlsx").querySelector<HTMLButtonElement>(".a-att-link")!.click()
     card("需求.docx").querySelector<HTMLButtonElement>(".a-att-link")!.click()
     expect(asked).toEqual(["渠道.xlsx", "需求.docx"])
-    const single = host.querySelector<HTMLButtonElement>(".a-tl-attach[data-media=image] .a-att-thumb")!
-    expect(single.hasAttribute("data-large")).toBe(true)
-    single.click()
-    await flush()
-    const box = host.querySelector<HTMLElement>(".a-att-lightbox")!
-    expect(box).not.toBeNull()
-    expect(box.parentElement).toBe(single.parentElement)
-    expect(box.style.position).toBe("")
-    single.click()
-    await flush()
-    expect(host.querySelector(".a-att-lightbox")).toBeNull()
-    single.click()
-    await flush()
-    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }))
-    await flush()
-    expect(host.querySelector(".a-att-lightbox")).toBeNull()
+    expect(host.querySelector(".a-tl-attach[data-media=image] .a-att-thumb")!.hasAttribute("data-large")).toBe(true)
   })
 })
 
-// 几何回归取自 #1641 顶部图片实测:原浮层 y=-56..62,即高 118、缩略图上沿 70、间距 8。
-test.each(["composer", "timeline"])("#1641 AC2 %s 上方放不下翻到下方,放得下仍在上方", async (surface) => {
+// 看大图(#2004 第 25 项):两处缩略图都打开设计系统的对话框(经 Portal 挂到 body,不在附件条 / 时间线行里,不被它们裁掉),
+// 里面是同一张图与名字,开着时报「强模态在场」(右栏原生预览据此让开);点关闭撤回在场、焦点回到缩略图。图的完整显示、
+// 按窗口收放与 Esc / 点外面关闭在 attachment-cards.browser.test.ts 里量(happy-dom 里 Kobalte 的 Esc 不触发,关上的内容
+// 等一个永远不来的 animationend 而留在 DOM 里)。
+test.each(["composer", "timeline"])("%s 缩略图点开看大图对话框,关闭后焦点回到缩略图", async (surface) => {
   const host = mount(() => surface === "composer"
     ? createComponent(ComposerAttachmentStrip, {
-        attachments: [image("i1", "截图.png")], reading: false, imageRoute: "native",
-        onRemove: () => {}, onRetry: () => {},
+        attachments: [image("i1", "截图.png")], reading: false, imageRoute: "native", onRemove: () => {}, onRetry: () => {},
       })
     : createComponent(TimelineAttachments, {
-        attachments: [{ partID: "6", name: "截图.png", media: "image", label: "PNG", url: PNG }],
-        onReadAgain: () => {},
+        attachments: [{ partID: "6", name: "截图.png", media: "image", label: "PNG", url: PNG }], onReadAgain: () => {},
       }))
   const thumb = host.querySelector<HTMLButtonElement>(".a-att-thumb")!
-  for (const top of [70, 500]) {
-    thumb.getBoundingClientRect = () => new DOMRect(400, top, 240, 180)
-    thumb.click()
-    await flush()
-    const box = document.querySelector<HTMLElement>(".a-att-lightbox")!
-    box.getBoundingClientRect = () => new DOMRect(340, top - 126, 300, 118)
-    box.querySelector("img")!.dispatchEvent(new Event("load"))
-    await flush()
-    expect(box.style.top).toBe(top === 70 ? (surface === "composer" ? "258px" : "calc(100% + 8px)") : "auto")
-    expect(box.style.bottom).toBe(top === 70 ? "auto" : (surface === "composer" ? `${window.innerHeight - top + 8}px` : "calc(100% + 8px)"))
-    thumb.click()
-  }
-})
-
-// Extend the measured thumbnail/lightbox geometry above to a timeline clipped below its header.
-test.each([
-  { surface: "timeline", top: 210, height: 118, imageHeight: 72, below: true, maxHeight: 196 },
-  { surface: "timeline", top: 350, height: 406, imageHeight: 360, below: false, maxHeight: 96 },
-  { surface: "timeline", top: 280, height: 406, imageHeight: 360, below: true, maxHeight: 126 },
-  { surface: "composer", top: 70, height: 406, imageHeight: 360, below: true, maxHeight: 360 },
-  { surface: "composer", top: 390, height: 406, imageHeight: 360, below: false, maxHeight: 336 },
-])("#1641 AC2 $surface 灯箱遵守滚动边界,两边不足选较大空间并限制图片 $top", async (geometry) => {
-  const host = mount(() => geometry.surface === "composer"
-    ? createComponent(ComposerAttachmentStrip, {
-        attachments: [image("i", "截图.png")], reading: false, imageRoute: "native", onRemove: () => {}, onRetry: () => {},
-      })
-    : createComponent(TimelineAttachments, {
-        attachments: [{ partID: "i", name: "截图.png", media: "image", label: "PNG", url: PNG }], onReadAgain: () => {},
-      }))
-  if (geometry.surface === "timeline") {
-    host.className = "a-tl-scroll"
-    host.getBoundingClientRect = () => new DOMRect(0, 200, 1000, 300)
-  }
-  const thumb = host.querySelector<HTMLButtonElement>(".a-att-thumb")!
-  thumb.getBoundingClientRect = () => new DOMRect(400, geometry.top, 56, 40)
+  expect(thumb.getAttribute("aria-haspopup")).toBe("dialog")
+  thumb.focus()
   thumb.click()
   await flush()
-  const box = document.querySelector<HTMLElement>(".a-att-lightbox")!
-  box.getBoundingClientRect = () => new DOMRect(400, 0, 300, geometry.height)
-  const img = box.querySelector("img")!
-  img.getBoundingClientRect = () => new DOMRect(0, 0, 282, geometry.imageHeight)
-  img.dispatchEvent(new Event("load"))
+  const dialog = document.querySelector<HTMLElement>(".ui-dialog")!
+  expect(dialog).not.toBeNull()
+  expect(host.contains(dialog)).toBe(false)
+  expect(dialog.textContent).toContain("截图.png")
+  expect(dialog.querySelector("img")!.getAttribute("src")).toBe(PNG)
+  expect(modalPresent()).toBe(true)
+  dialog.querySelector<HTMLButtonElement>("button[aria-label='关闭']")!.click()
   await flush()
-  expect(box.style.top === "auto").toBe(!geometry.below)
-  expect(img.style.maxHeight).toBe(`${geometry.maxHeight}px`)
-})
-
-test.each([{ left: -20, expected: "8px" }, { left: 400, expected: "400px" }, { left: 1200, expected: "716px" }])("#1641 AC1 输入框灯箱横向留在窗口内 left=$left", async ({ left, expected }) => {
-  const host = mount(() => createComponent(ComposerAttachmentStrip, {
-    attachments: [image("i", "截图.png")], reading: false, imageRoute: "native", onRemove: () => {}, onRetry: () => {},
-  }))
-  const thumb = host.querySelector<HTMLButtonElement>(".a-att-thumb")!
-  thumb.getBoundingClientRect = () => new DOMRect(left, 600, 56, 56)
-  thumb.click()
   await flush()
-  const box = document.querySelector<HTMLElement>(".a-att-lightbox")!
-  expect(window.innerWidth).toBe(1024)
-  expect(box.style.left).toBe(expected)
+  expect(modalPresent()).toBe(false)
+  expect(document.activeElement).toBe(thumb)
 })
 
 test("media cards show known durations, preserve unknown duration and explain source failures", () => {

@@ -4,7 +4,7 @@ import { sourceOf, sourceIdentity } from "./package-source"
 export { sourceOf, pluginContentDigest } from "./package-source"
 import { canonicalJson, sha256Hex, type PluginPackageV2 } from "@codepuppy/kernel"
 import type { ConnectorDeclarationV1, InstallConnectsV1, InstallOutcomeV1, InstallRequestV1 } from "../shared/plugin-install"
-import { createPluginSources, allPluginSourcesSucceeded, declareConnector, installPlanned, planConvertedInstall, pluginRuntimeIdentity, shownCovers, type InstallRefV1, type ResolvedInstallSourceV1 } from "./plugin-sources"
+import { createPluginSources, allPluginSourcesSucceeded, installPlanned, installRefKey, planConvertedInstall, pluginRuntimeIdentity, shownCovers, type InstallRefV1, type PlannedInstallV1, type ResolvedInstallSourceV1 } from "./plugin-sources"
 import { catalogPackageDigest } from "./catalog-package-digest"
 import { convertCreatedPlugin } from "./created-plugin"
 import { installPackage, setPackageState, packageScope, type PackageScope } from "./packages-store/packages"
@@ -24,7 +24,7 @@ type Dependencies = {
     ReturnType<typeof createPluginSources>,
     "convertCandidate" | "catalogComparisons" | "searchedSources" | "release"
   > &
-    Partial<Pick<ReturnType<typeof createPluginSources>, "planInstall">>
+    Partial<Pick<ReturnType<typeof createPluginSources>, "planInstall" | "plannedPackage" | "pinImage">>
   catalogInstall(catalogId: string, request: InstallRequestV1): Promise<InstallOutcomeV1>
   activateMcp(packageId: string): Promise<unknown>
   /** DESIGN-v033-core-reliability §4.4「已装包的技能内容变更」: a non-forced Location rebuild for the package's own scope. */
@@ -88,6 +88,46 @@ export function createSourceInstaller(deps: Dependencies) {
           code: "not-searched",
           detail: "Every applicable source must have a successful recorded query",
         }
+      // #2000: the one install plan (plugin-sources `planConvertedInstall`). An approved card's plan was re-made and compared by
+      // `resolveInstallSource(…, shown)`; an assistant install approved without a plan (`shown`) is planned now by its card's own
+      // `installPlan`; an install without a card is planned here, once.
+      let given = request.source.plan
+      if (!given && request.source.shown) {
+        // The user chose this source on the card: it is captured now (a command source's locator runs here, once), and the plan
+        // is made from that capture.
+        if (request.source.kind === "candidate") {
+          const captured = await deps.sources.convertCandidate(request.source.candidateId)
+          if (!captured.ok) return captured
+        }
+        const planned = await replanned(request.source.kind === "created" ? { kind: "created", draft: request.source.draft } : request.source.candidateId, request.source.shown, request.source.connector)
+        if (!("kind" in planned)) return planned
+        if (planned.kind === "catalog" || !planned.plan) return changed
+        given = planned.plan
+      }
+      const listed = async (catalogId: string, packageDigest?: string) => {
+        // A planned listing commits the package the card was read from; one planned here has no card to match.
+        const outcome = await deps.catalogInstall(catalogId, given ? { ...request, source: { kind: "catalog" as const, catalogId, ...(packageDigest ? { packageDigest } : {}) } } : request)
+        return publish(outcome.ok ? { ...outcome, resolvedToCatalog: catalogId } : outcome, undefined, deps.deferConvergence?.(request))
+      }
+      const commit = async (declared: PlannedInstallV1) => {
+        const outcome = await installCapturedPlugin(deps.userDataPath, declared, scope)
+        // A linked package's skills are read in place: reinstalling it unchanged (same manifest, so no ledger delta) is how
+        // edited skill content reaches the engine. Scoped to where the package lives (the realpath its ledger graph records).
+        const relinked =
+          outcome.ok &&
+          outcome.alreadyInstalled === true &&
+          declared.capture.materialization === "link" &&
+          outcome.installed.some((item) => item.kind === "skill")
+        const projectPath = relinked ? packageScope(scope).projectPath : undefined
+        return publish(outcome, relinked ? (projectPath ? { project: projectPath } : "global") : undefined, deps.deferConvergence?.(request))
+      }
+      if (given?.kind === "catalog") return listed(given.catalogId, given.packageDigest)
+      // DESIGN-connector-local-reach §4.2 (C-4): a card's plan commits the very package it showed — pinned and declared when it
+      // was planned, never converted again. Not held any more (the app restarted, or the install ended) ⇒ ask again.
+      if (given) {
+        const kept = deps.sources.plannedPackage?.(given.packageDigest)
+        return kept && catalogPackageDigest(kept.package) === given.packageDigest ? commit(kept) : changed
+      }
       const capturedScope = packageScope(scope)
       const converted =
         request.source.kind === "created"
@@ -100,43 +140,13 @@ export function createSourceInstaller(deps: Dependencies) {
           code: "transaction-failed",
           detail: "Project directory identity changed during source capture",
         }
-      // #2000: the one install plan (plugin-sources `planConvertedInstall`). An approved card's plan was re-made and compared by
-      // `resolveInstallSource(…, shown)` and is committed exactly as it stands; an install without a card is planned here, once.
-      let given = request.source.plan
-      let declaration = request.source.connector
-      if (!given && request.source.shown) {
-        const planned = await replanned(request.source.kind === "created" ? { kind: "created", draft: request.source.draft } : request.source.candidateId, request.source.shown, request.source.connector)
-        if (!("kind" in planned)) return planned
-        if (planned.kind === "catalog" || !planned.plan) return changed
-        given = planned.plan
-        declaration = planned.connector
-      }
-      const plan = given
-        ? given.kind === "catalog"
-          ? given
-          : { kind: "package" as const, converted: declaration ? declareConnector(converted, declaration) : converted, packageDigest: given.packageDigest }
-        : await planConvertedInstall(
-            { catalogComparisons: deps.sources.catalogComparisons, installed: (planned, scope) => installedConnectorDeclaration(deps.userDataPath, planned, scope) },
-            converted, request.source.connector, scope, request.requestId,
-          )
+      const plan = await planConvertedInstall(
+        { catalogComparisons: deps.sources.catalogComparisons, installed: (planned, scope) => installedConnectorDeclaration(deps.userDataPath, planned, scope), pinImage: deps.sources.pinImage },
+        converted, request.source.connector, scope, request.requestId,
+      )
       if (plan.kind === "refused") return { ok: false, code: "invalid-draft", detail: plan.detail }
-      if (plan.kind === "catalog") {
-        // A planned listing commits the package the card was read from; one planned here has no card to match.
-        const listed = given?.kind === "catalog" ? { ...request, source: { kind: "catalog" as const, catalogId: plan.catalogId, ...(given.packageDigest ? { packageDigest: given.packageDigest } : {}) } } : request
-        const outcome = await deps.catalogInstall(plan.catalogId, listed)
-        return publish(outcome.ok ? { ...outcome, resolvedToCatalog: plan.catalogId } : outcome, undefined, deps.deferConvergence?.(request))
-      }
-      const declared = plan.converted
-      if (!declared || catalogPackageDigest(declared.package) !== plan.packageDigest) return changed
-      const outcome = await installCapturedPlugin(deps.userDataPath, declared, scope)
-      // A linked package's skills are read in place: reinstalling it unchanged (same manifest, so no ledger delta) is how
-      // edited skill content reaches the engine. Scoped to where the package lives (the realpath its ledger graph records).
-      const relinked =
-        outcome.ok &&
-        outcome.alreadyInstalled === true &&
-        converted.capture.materialization === "link" &&
-        outcome.installed.some((item) => item.kind === "skill")
-      return publish(outcome, relinked ? (capturedScope.projectPath ? { project: capturedScope.projectPath } : "global") : undefined, deps.deferConvergence?.(request))
+      if (plan.kind === "catalog") return listed(plan.catalogId)
+      return commit(plan.converted)
     })().catch((cause: unknown): InstallOutcomeV1 => {
       console.warn(
         "[plugin-install] Package installation could not be committed",
@@ -145,12 +155,12 @@ export function createSourceInstaller(deps: Dependencies) {
       return { ok: false, code: "transaction-failed", detail: "Package installation could not be committed" }
     })
     requests.set(request.requestId, { input, result })
-    if (request.source.kind === "candidate") {
-      const candidateId = request.source.candidateId
+    if (request.source.kind === "candidate" || request.source.kind === "created") {
+      const key = installRefKey(request.source.kind === "candidate" ? request.source.candidateId : { kind: "created", draft: request.source.draft })
       // #2000: a refused-as-changed install keeps its capture, so the card that asks again is planned from it (BR-27: a command
-      // source's locator runs once per chosen entry).
+      // source's locator runs once per chosen entry). Its held plan (pinned package) goes with it (DESIGN-connector-local-reach §4.2).
       void result.then((outcome) => {
-        if (outcome.ok || (outcome.code !== "consent-required" && outcome.code !== "source-changed")) deps.sources.release(candidateId)
+        if (outcome.ok || (outcome.code !== "consent-required" && outcome.code !== "source-changed")) deps.sources.release(key)
       })
     }
     return result
@@ -165,8 +175,8 @@ export function createSourceInstaller(deps: Dependencies) {
 export function installedConnectorDeclaration(userDataPath: string, converted: Parameters<typeof capturedPluginIdentity>[1], scope: PackageScope): ConnectorDeclarationV1 | undefined {
   const local = capturedPluginIdentity(userDataPath, converted, scope).sameScope?.manifest.entries.filter((entry) => entry.kind === "mcp" && entry.transport === "stdio") ?? []
   const entry = local.length === 1 ? local[0] : undefined
-  if (entry?.kind !== "mcp" || entry.transport !== "stdio" || (!entry.loopbackPorts && !entry.setup)) return
-  return { ...(entry.loopbackPorts ? { loopbackPorts: [...entry.loopbackPorts] } : {}), ...(entry.setup ? { setup: entry.setup } : {}) }
+  if (entry?.kind !== "mcp" || entry.transport !== "stdio" || (!entry.loopbackPorts && !entry.setup && !entry.appEndpoints)) return
+  return { ...(entry.loopbackPorts ? { loopbackPorts: [...entry.loopbackPorts] } : {}), ...(entry.setup ? { setup: entry.setup } : {}), ...(entry.appEndpoints ? { appEndpoints: { bundleId: entry.appEndpoints.bundleId } } : {}) }
 }
 
 /** Catalog installation uses the same canonical package transaction as captured sources. */

@@ -439,7 +439,7 @@ export function injectCodePuppyConfig(
 
     //   2c. REQ-024(自动化 A2):standard 可写档 agent。无人值守语义同 codepuppy-automation
     //       (question/task/doom_loop deny,零 ask 硬前提);差异 = edit allow + bash 受限 allow
-    //       (破坏类命令模式 deny —— 模式黑名单**非穷尽**,UI 启用时有显式风险确认,不谎称安全)。
+    //       (破坏类命令模式 deny —— 模式黑名单**非穷尽**,不谎称安全)。定时任务一律用这个档(owner 2026-12-09)。
     if (!switches.automationDisabled) {
       config.agents = {
         ...config.agents,
@@ -463,7 +463,7 @@ export function injectCodePuppyConfig(
               {
                 "*": "allow",
                 // 破坏类直呼(codex 审计加固:绝对路径/包装器/嵌套 shell/find -delete/git clean 常见绕法补拦;
-                // 黑名单仍非穷尽 —— UI 风险确认与 agent prompt 如实声明,根治=沙箱化(后续)):
+                // 黑名单仍非穷尽 —— agent prompt 如实声明,根治=沙箱化(后续)):
                 "rm *": "deny",
                 "*/rm *": "deny",
                 "command *": "deny",

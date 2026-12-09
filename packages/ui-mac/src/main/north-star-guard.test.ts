@@ -226,8 +226,8 @@ function reportedWindow(output: string): number {
 type GuardRun = { exitCode: number; output: string }
 
 /** 跑**生产脚本本体**。`script` 只在基准控制组里换成一份改过基准的复制品。 */
-function runGuard(repo: string, script: string = GUARD): GuardRun {
-  const result = Bun.spawnSync(["bash", script], { cwd: repo, env: { ...GIT_ENV } })
+function runGuard(repo: string, script: string = GUARD, args: string[] = []): GuardRun {
+  const result = Bun.spawnSync(["bash", script, ...args], { cwd: repo, env: { ...GIT_ENV } })
   const exitCode = result.exitCode
   const output = `${result.stdout.toString()}${result.stderr.toString()}`
   // 测不到就抛。守卫无论红绿都必须说话 —— 一个什么都不打印的运行不是「通过」。
@@ -555,6 +555,25 @@ describe("#913 fetch 失败降级时,基准的身份与年龄必须可读", () =
       baseline.slice(0, 7),
     )
     expect(() => reportedWindow(run.output), `fetch 成功的一跑里出现了降级基准上报:\n${run.output}`).toThrow()
+  })
+
+  test("`--no-fetch`(bin/check --static):不碰远端,照判本地 origin/alpha,并报出基准身份;改上游文件照样红", () => {
+    const { origin, work } = forkFixture()
+    const localBase = git(work, ["rev-parse", "origin/alpha"])
+    // 远端在 clone 之后又走了一步:取了远端,本地 origin/alpha 就会跟着动。
+    const remoteMoved = commit(origin, "alpha moves on after the clone", { [CODEPUPPY_FILE]: "export const codepuppyOwned = 9\n" })
+    const run = runGuard(work, GUARD, ["--no-fetch"])
+    expect(run.exitCode, `干净分支在 --no-fetch 下被判红了:\n${run.output}`).toBe(0)
+    expect(git(work, ["rev-parse", "origin/alpha"]), `--no-fetch 仍然取了远端:\n${run.output}`).toBe(localBase)
+    expect(run.output, `--no-fetch 没报出它比对的本地基准:\n${run.output}`).toContain(localBase.slice(0, 7))
+    // 控制组:同一棵树不带参数 ⇒ 守卫取远端,本地 origin/alpha 跟到远端那一步(证明上面的「没动」不是夹具取不到)。
+    runGuard(work)
+    expect(git(work, ["rev-parse", "origin/alpha"]), "控制组:不带参数的守卫没取到远端 —— 上一条的「没动」证明不了什么").toBe(remoteMoved)
+    // 仍是一道在跑的门。
+    write(work, { [UPSTREAM_FILE]: "export const leaf = 555\n" })
+    const red = runGuard(work, GUARD, ["--no-fetch"])
+    expect(red.exitCode, `--no-fetch 放行了一次上游改动:\n${red.output}`).not.toBe(0)
+    expect(red.output).toContain(UPSTREAM_FILE)
   })
 
   test("降级仍然是一道**在跑**的门:陈旧基准下改上游文件依然红且点名", () => {

@@ -2,9 +2,16 @@ import { basename, resolve } from "node:path"
 import { scanPackageManagerSource, resolvePackageManagerWord, shellName, shellPs } from "virtual:codepuppy-shell-scan"
 import type { ShellPrivateInput } from "@opencode/plugin/codepuppy-package-manager"
 import type { PackageManagerSyntax } from "../src/shared/package-manager-syntax"
+import { isGlobalPackageInstall, programIndex, staticWord } from "../src/shared/software-install-command"
 
 export type PackageManagerAssignment = { name: string; value: string; origin: "prefix" | "export"; start: number; end: number }
 export type PackageManagerCommand = {
+  /**
+   * `homebrew`: brew doing package-manager work; `addon`: an installed connector's declared add-on install command (U-53);
+   * `install`: another manager's global install (C1); main runs it only with this call's approval and an installer protected the way
+   * brew is (src/main/package-installer.ts), otherwise it keeps the fence.
+   */
+  kind: "homebrew" | "addon" | "install"
   nodeID: string; start: number; end: number; program: string; argv: readonly string[]; cwd: string
   assignments: readonly PackageManagerAssignment[]
   /** Names main deletes from the snapshot before applying `assignments` (design §10 C-2): `unset NAME` and names the shell drops at startup. */
@@ -20,6 +27,8 @@ type Leaf = Exclude<PackageManagerSyntax, { kind: "separator" }>
 /** Facts are obtained by the original scanner. No caller-supplied expansion is accepted. */
 export function planPackageManagerExecution(input: {
   manager: "homebrew"; command: string; shell: string; cwd: string; env: Readonly<Record<string, string>>
+  /** #2000 U-53: the declared add-on install commands (`declaredAddonCommands`), each a literal argument list. */
+  addons?: readonly (readonly string[])[]
 }): readonly PackageManagerCommand[] {
   // PowerShell-class shells are not rewritten; the original spawn runs.
   if (shellPs(input.shell)) return []
@@ -147,15 +156,36 @@ export function planPackageManagerExecution(input: {
       if (index > leaf.builtin && envAssignments.length !== index - leaf.builtin - 1) return { success: state, failure: state }
       // #1857:brew 在围栏外跑。这一条不是包管理活儿,或命令自己给 brew 带了白名单外的变量 ⇒ 不代理,原命令留在围栏里。
       if (!delegableBrew(args, [...node.assignments, ...envAssignments])) return { success: state, failure: state }
+      // #2000 C1: brew runs here only where the approval card reads the same program (one precommand decoder, shared/software-install-command.ts).
+      if (programIndex(leaf.words.map((raw) => staticWord(raw.raw) ?? raw.raw)) !== index) return { success: state, failure: state }
       const first = Math.min(leaf.words[0].start, ...leaf.redirects.map((redir) => redir.start))
       const last = Math.max(...leaf.words.map((raw) => raw.end), ...leaf.redirects.map((redir) => redir.end))
       plans.push({
+        kind: "homebrew",
         nodeID: `node-${leaf.words[index].start}`, start: leaf.words[index].start, end: leaf.words[index].end,
         program, argv: args, cwd: node.cwd, assignments: [...node.assignments, ...envAssignments], unset: [...node.unset],
         leafStart: first, leafEnd: last, redirects: leaf.redirects,
         prefix: [...prefixes.map((raw) => raw.raw), ...leaf.words.slice(leaf.builtin + 1, index).map((raw) => raw.raw)].join(" "),
         exec: leaf.words.slice(leaf.command, leaf.builtin).some((raw) => raw.value === "exec"),
         wrapper: leaf.words.slice(leaf.command, leaf.builtin).filter((raw) => raw.value === "time" || raw.value === "coproc").map((raw) => raw.raw).join(" "),
+      })
+    }
+    // #2000 U-53 / C1: a declared add-on install command, or another manager's global install (one rule with the approval card,
+    // shared/software-install-command.ts; brew keeps its own block above), word for word as written: plain words only (no
+    // expansion, no glob), no prefix assignment, wrapper or precommand, and no variable the command itself exported. What runs
+    // is exactly what the card showed. Anything else stays fenced.
+    const literal = leaf.words.map((raw) => staticWord(raw.raw))
+    if (leaf.command === 0 && leaf.builtin === 0 && literal.every((word) => word !== undefined) && node.cwd && plans.at(-1)?.nodeID !== `node-${leaf.words[0]?.start}`
+      && node.assignments.every(({ name }) => name === "PWD" || name === "OLDPWD")) {
+      const words = literal as string[]
+      const kind = input.addons?.some((declared) => declared.length === words.length && declared.every((word, at) => word === words[at])) ? "addon"
+        : basename(words[0]!) !== "brew" && isGlobalPackageInstall([basename(words[0]!), ...words.slice(1)]) ? "install" : undefined
+      const first = Math.min(leaf.words[0].start, ...leaf.redirects.map((redir) => redir.start))
+      const last = Math.max(...leaf.words.map((raw) => raw.end), ...leaf.redirects.map((redir) => redir.end))
+      if (kind) plans.push({
+        kind, nodeID: `node-${leaf.words[0].start}`, start: leaf.words[0].start, end: leaf.words[0].end,
+        program: words[0]!, argv: words.slice(1), cwd: node.cwd, assignments: [], unset: [...node.unset],
+        leafStart: first, leafEnd: last, redirects: leaf.redirects, prefix: "", exec: false, wrapper: "",
       })
     }
     return { success: state, failure: state }
@@ -288,4 +318,5 @@ export function packageManagerExecutionSource(input: {
   return prelude + source
 }
 
+/** A word that is its own value: plain characters, or one single-quoted string. */
 function shellQuote(value: string) { return `'${value.replaceAll("'", "'\\''")}'` }

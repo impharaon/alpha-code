@@ -94,3 +94,22 @@ describe("#1592 全角分隔符", () => {
     expect(parseAutomationText(`每天 9 点${FULL.comma}拉取更新${FULL.comma}再跑测试${FULL.semicolon}`).prompt).toBe(`拉取更新${FULL.comma}再跑测试`)
   })
 })
+
+// alpha-code#2000(0.3.5 实机):新建页「每日站会摘要」模板这一句,存下来的指令是「每个  ，汇总昨天合并的拉取请求和还没关闭的议题」
+// (~/Library/Application Support/com.tide.codepuppy/state/automations/auto-3c49e864.json 的 prompt)—— 只去掉了「工作日」,
+// 「每个」留在指令开头,自动化里的模型把它读成缺了对象的半句话(那次运行的 report.md:「`每个` 后面是一个空位」)。
+describe("#2000 「每个工作日」「每个周末」整段是周期", () => {
+  test("站会模板原句 ⇒ 指令只剩要做的事", () => {
+    expect(parseAutomationText("每个工作日早上 9 点，汇总昨天合并的拉取请求和还没关闭的议题")).toMatchObject({
+      schedule: { kind: "cron", expr: "0 9 * * 1-5" },
+      prompt: "汇总昨天合并的拉取请求和还没关闭的议题",
+    })
+  })
+  test("每个周末 / 每周末 同理", () => {
+    expect(parseAutomationText("每个周末上午 10 点，整理这周的议题")).toMatchObject({
+      schedule: { kind: "cron", expr: "0 10 * * 0,6" },
+      prompt: "整理这周的议题",
+    })
+    expect(parseAutomationText("每周末 10 点 备份笔记").prompt).toBe("备份笔记")
+  })
+})

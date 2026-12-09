@@ -97,6 +97,7 @@ export const CONNECTOR_AUTH_FAILURE_COPY: Record<string, string> = {
   expired: "登录已过期，请重新登录",
   cancelled: "登录已取消",
   transport: "连不上登录服务，请检查网络后重试",
+  needs_auth: "登录没有生效，连接器仍要求登录",
 }
 
 /** #1994:时间线安装卡在调用没有已核验来源时的来源行(不写「位置未知」,也不冒称本机内置)。 */

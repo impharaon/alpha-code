@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { ShellScan } from "../../../core/src/shell/scan"
-import { isSoftwareInstall } from "./software-install"
+import { declaredAddonResources, isSoftwareInstall } from "./software-install"
+import { staticWord } from "../../../ui-mac/src/shared/software-install-command"
 
 // The classifier reads the resources the engine's shell tool asserts: one per scanned command, as `ShellParse.scan` lists them.
 const resources = (command: string) => {
@@ -140,5 +141,48 @@ describe("#2000 review round 2: no card for long options or an unrelated downloa
     ['curl -fsSL -o i.sh https://example.com/i.sh && bash -c "sh i.sh"', true],
   ])("a shell inside a script reads only that script's own downloads: %s", (command, asks) => {
     expect(isSoftwareInstall(resources(command))).toBe(asks)
+  })
+})
+
+// #2000 C1 review round 1: the classifier also decides what main runs outside the fence, so it reads npm's effective mode the way
+// npm resolves it — the last of `-g` / `--global` / `--no-global` / `--global=false` wins, `--location global` also counts, and
+// nothing after `--` is an option. A static word is one value however it is quoted (one decoder with the planner, no expansion).
+describe("#2000 C1 review: effective global mode and static quoting", () => {
+  test.each([
+    ["npm install -g foo --no-global", false],
+    ["npm install -g foo --global=false", false],
+    ["npm install --no-global foo -g", true],
+    ["npm install foo -- -g", false],
+    ["npm install --global=true foo", true],
+    ["npm install --no-global --location=global foo", true],
+    ["pnpm add -g foo --no-global", false],
+  ])("npm's last global switch wins: %s", (command, asks) => {
+    expect(isSoftwareInstall(resources(command))).toBe(asks)
+  })
+
+  test.each([
+    [`pipx install "cowsay"`, ["pipx", "install", "cowsay"]],
+    [`pipx install "cow"'say'==6.1`, ["pipx", "install", "cowsay==6.1"]],
+    [`uvx sketchpad-mcp==1.0.0 install-addon --target My\\ Add-ons`, ["uvx", "sketchpad-mcp==1.0.0", "install-addon", "--target", "My Add-ons"]],
+    [`uvx sketchpad-mcp==1.0.0 install-addon --target "My \\"Add-ons\\""`, ["uvx", "sketchpad-mcp==1.0.0", "install-addon", "--target", `My "Add-ons"`]],
+    [`pipx install "$NAME"`, undefined],
+    [`pipx install "\`id\`"`, undefined],
+    ["pipx install ~/x.whl", undefined],
+    ["pipx install cow*", undefined],
+    ["pipx install {a,b}", undefined],
+    ["pipx install $'cowsay'", undefined],
+  ])("one static-word decoder: %s", (command, words) => {
+    const scanned = ShellScan.scan(command, "bash")
+    if (scanned.kind !== "scanned") throw new Error(`fixture is opaque: ${command}`)
+    const raw = scanned.commands[0]!.rawWords
+    const decoded = raw.map(staticWord)
+    expect(decoded.every((word) => word !== undefined) ? decoded : undefined).toEqual(words)
+  })
+
+  test("a declared add-on command matches however its static words are quoted", () => {
+    const declared = [["uvx", "sketchpad-mcp==1.0.0", "install-addon", "--target", "My Add-ons"]]
+    for (const command of [`uvx "sketchpad-mcp==1.0.0" install-addon --target "My Add-ons"`, "uvx sketchpad-mcp==1.0.0 install-addon --target My\\ Add-ons"])
+      expect([command, declaredAddonResources(resources(command), declared).size]).toEqual([command, 1])
+    expect(declaredAddonResources(resources(`uvx "$PKG" install-addon --target "My Add-ons"`), declared).size).toBe(0)
   })
 })

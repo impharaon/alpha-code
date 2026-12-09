@@ -168,6 +168,9 @@ type ServerEntry = {
   firstUse?: boolean
   demanded?: boolean
   remembered?: RememberedListing
+  // codepuppy(DESIGN-connector-local-reach §4.4): whether the app endpoints this local server was last launched with are still the
+  // app's endpoints now (the sidecar host's `bridgeCurrent`); absent without a launch host.
+  bridgeCurrent?: () => Promise<boolean>
 }
 
 // A client-hosted MCP server attached over a connection the client opened. Internal: never listed,
@@ -433,9 +436,33 @@ export const layer = (options?: Options) =>
         if (!entry) return yield* new NotFoundError({ server: name })
         return entry
       })
+      // codepuppy(DESIGN-connector-local-reach §4.4) ── an app bridge that changed (the app reopened, the bridge restarted, the app
+      // opened after the connector started) restarts its connector in place, under the server lock and with the same steps as
+      // a credential switch; never through replaceServer, which takes that lock itself. Concurrent uses restart it once.
+      const bridgeChanged = (entry: ServerEntry) =>
+        entry.bridgeCurrent
+          ? Effect.tryPromise(entry.bridgeCurrent).pipe(Effect.map((current) => !current), Effect.orElseSucceed(() => false))
+          : Effect.succeed(false)
+      const refreshBridge = Effect.fnUntraced(function* (name: ServerName, entry: ServerEntry) {
+        yield* interruptReconnect(entry)
+        if (entry.starting) yield* Fiber.interrupt(entry.starting)
+        yield* Effect.gen(function* () {
+          if (entries.get(name) !== entry || entry.status.status === "disabled") return
+          if (!(yield* bridgeChanged(entry))) return
+          yield* Effect.logInfo("mcp.bridge-changed", { server: name })
+          entry.resourceWatches.detach()
+          yield* releaseEntrySessions(entry)
+          entry.exits = 0 // not the connector's own exit
+          yield* entry.connection.stop
+          yield* entry.connection.start
+        }).pipe(locks.withLock(name))
+      })
+      // codepuppy ── end
       const connected = Effect.fnUntraced(function* (name: ServerName) {
-        const entry = yield* requireServer(name)
-        yield* firstUse(name, entry) // codepuppy(#2000 F9)
+        yield* requireServer(name)
+        const entry = yield* claim(name) // codepuppy(#2000 F9, item 21)
+        if (!entry) return yield* new NotFoundError({ server: name })
+        if (!waitsForFirstUse(entry) && (yield* bridgeChanged(entry))) yield* refreshBridge(name, entry) // codepuppy(DESIGN-connector-local-reach §4.4)
         yield* entry.startup.await
         return { entry, client: entry.connection.client }
       })
@@ -833,7 +860,10 @@ export const layer = (options?: Options) =>
           },
         })
         const firstUse = startsOnFirstUse(config, declared) // codepuppy(#2000 F9)
+        const localLaunch = connectorLocalLaunch({ config, directory: location.directory, bootstrap, declared: firstParty, host: publishedConnectorLaunchHost }) // codepuppy(#1760)
+        const bridgeCurrent = localLaunch?.host.bridgeCurrent?.bind(localLaunch.host)
         const entry: ServerEntry = {
+          ...(bridgeCurrent ? { bridgeCurrent: () => bridgeCurrent({ directory: location.directory, server: name }) } : {}), // codepuppy(DESIGN-connector-local-reach §4.4)
           config,
           declared, // codepuppy(#1565, #2000 F9)
           firstUse,
@@ -859,7 +889,7 @@ export const layer = (options?: Options) =>
             lock: locks.withLock(name),
             callbacks,
             fork,
-            localLaunch: connectorLocalLaunch({ config, directory: location.directory, bootstrap, declared: firstParty, host: publishedConnectorLaunchHost }), // codepuppy(#1760)
+            localLaunch, // codepuppy(#1760)
             events: {
               connecting: Effect.gen(function* () {
                 // A server still pending from creation keeps the window that started with its entry.
@@ -947,7 +977,15 @@ export const layer = (options?: Options) =>
         // too): its tools, instructions, prompts, resources and resource templates, skills; a failed read keeps what was
         // remembered of that part. The write waits for the cross-process lock, so it runs beside the event, not in it.
         const rememberable = () => config.type === "local" && !firstParty && entry.connection.tools !== undefined
-        const remember = (listed: Partial<RememberedListing>) => Effect.promise(() => listings?.merge(listing, listed) ?? Promise.resolve())
+        const remember = (listed: Partial<RememberedListing>) =>
+          Effect.promise(() => listings?.merge(listing, listed) ?? Promise.resolve()).pipe(Effect.andThen(learned))
+        // codepuppy(#2000 item 21): a server never seen running started only so its listing becomes known. Once that listing is
+        // saved whole and nothing has used it, it stops and waits for its first use like any learned server.
+        const learned = Effect.suspend(() =>
+          entry.firstUse || entry.demanded || entries.get(name) !== entry || entry.status.status !== "connected" || !listings?.get(listing)
+            ? Effect.void
+            : retireLearned(name, entry),
+        )
         const rememberCatalogs = (live: McpClient.Connection) =>
           Effect.all(
             {
@@ -1076,6 +1114,22 @@ export const layer = (options?: Options) =>
             yield* entry.connection.start
           }).pipe(locks.withLock(name), Effect.ensuring(Effect.andThen(attempt.settled.open, entry.startup.open))),
         )
+      })
+      // codepuppy(#2000 item 21): a use claims its server. One that started on its own (to learn its listing) and is not used yet is
+      // re-read and marked used under its lock — the lock a retirement holds until its waiting replacement is registered — so a use
+      // and a retirement exclude each other: the use either keeps the running server or starts its replacement.
+      const claim = Effect.fnUntraced(function* (name: ServerName) {
+        const seen = entries.get(name)
+        const entry =
+          !seen || seen.firstUse || seen.demanded
+            ? seen
+            : yield* Effect.sync(() => {
+                const current = entries.get(name)
+                if (current && !current.firstUse) current.demanded = true
+                return current
+              }).pipe(locks.withLock(name))
+        if (entry) yield* firstUse(name, entry)
+        return entry
       })
       // codepuppy ── end
 
@@ -1225,6 +1279,17 @@ export const layer = (options?: Options) =>
       let booted = false
       const overrides = new Map<ServerName, Mcp.ServerConfig | false>()
       const reconcileLock = Semaphore.makeUnsafe(1)
+      // codepuppy(#2000 item 21): the learned server's process stops and a server waiting for its first use takes its place, built
+      // from the listing just saved. Same locks, in the same order, as a reconcile replacement; a use, a reconnect or a replacement
+      // that came first keeps it.
+      const retireLearned = (name: ServerName, entry: ServerEntry) =>
+        reconcileLock.withPermit(
+          Effect.gen(function* () {
+            if (entries.get(name) !== entry || entry.demanded || entry.firstUse || entry.status.status !== "connected") return
+            yield* Effect.logInfo("mcp.first-use.learned", { server: name })
+            yield* replaceServer(name, entry.config)
+          }).pipe(locks.withLock(name)),
+        )
       // codepuppy(#1963): DESIGN-v033 §4.9.3 —— which server changed and whether its start was forked; names only.
       const noteReconcile = (server: ServerName, change: "boot" | "changed" | "added" | "removed", inActivation: boolean, startForked: boolean) =>
         Effect.logInfo("mcp.reconcile", { server, change, inActivation, startForked })
@@ -1506,6 +1571,13 @@ export const layer = (options?: Options) =>
         }),
         // Reads report what is connected now; servers still starting contribute once they publish a change.
         tools: Effect.fn("MCP.tools")(function* () {
+          // codepuppy(DESIGN-connector-local-reach §4.4): a failed local connector whose app bridge has since changed (opened after
+          // the connector failed) restarts in the background; its tools arrive with the change it publishes.
+          for (const [name, entry] of entries)
+            if (entry.status.status === "failed" && entry.bridgeCurrent)
+              fork(Effect.gen(function* () {
+                if (yield* bridgeChanged(entry)) yield* refreshBridge(name, entry)
+              }))
           const clients = Array.from(attached.values()).flatMap((stack) => stack.at(-1)?.tools ?? [])
           // Match callTool: an attached client's tool shadows a configured server's tool of the same name.
           const shadowed = new Set(clients.map((tool) => `${tool.server}\0${tool.name}`))
@@ -1551,8 +1623,7 @@ export const layer = (options?: Options) =>
             )
           // codepuppy(#1565): a call planned against the bundled declaration waits for this server's own attempt, and
           // runs only if the connection lists the declared definition; otherwise it fails and the declaration is dropped.
-          const planned = entries.get(server)
-          if (planned) yield* firstUse(server, planned) // codepuppy(#2000 F9)
+          const planned = yield* claim(server) // codepuppy(#2000 F9, item 21)
           const declared =
             planned && !planned.refuted && planned.status.status === "pending"
               ? planned.declared?.find((tool) => tool.name === input.name)

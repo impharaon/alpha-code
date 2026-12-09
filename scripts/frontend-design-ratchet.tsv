@@ -33,7 +33,6 @@ packages/ui-mac/src/renderer/codepuppy-ui/artifact-workbench/renderers/xlsx-view
 packages/ui-mac/src/renderer/codepuppy-ui/attachment-cards.css	color-literal	1
 packages/ui-mac/src/renderer/codepuppy-ui/attachment-cards.tsx	html-title	2
 packages/ui-mac/src/renderer/codepuppy-ui/attachment-cards.tsx	intrinsic-control	8
-packages/ui-mac/src/renderer/codepuppy-ui/attachment-cards.tsx	role-spoof	1
 packages/ui-mac/src/renderer/codepuppy-ui/codepuppy-boundary.css	color-literal	6
 packages/ui-mac/src/renderer/codepuppy-ui/codepuppy-boundary.tsx	intrinsic-control	1
 packages/ui-mac/src/renderer/codepuppy-ui/codepuppy-composer-model.tsx	intrinsic-control	12

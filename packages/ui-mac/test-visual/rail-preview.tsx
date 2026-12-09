@@ -14,6 +14,9 @@ import docx from "../src/main/fixtures/document-assets/templates/chinese-report.
 import pptx from "../src/main/fixtures/document-assets/templates/chinese-presentation.pptx?url"
 import xlsx from "../src/main/fixtures/document-assets/templates/chinese-analysis.xlsx?url"
 import png from "../src/renderer/brand/brand-mark.png?url"
+import { createEngineOutput, type TerminalSessions } from "../src/renderer/stores/terminal-channel"
+import { createTerminalView, type TerminalView } from "../src/renderer/services/terminal-renderer"
+import type { CodePuppyTerminalEngineChannel } from "../src/renderer/codepuppy-ui/session-rail/terminal/terminal-rail-core"
 
 const SAMPLES: Record<string, string> = { "report.docx": docx, "deck.pptx": pptx, "sheet.xlsx": xlsx, "chart.png": png }
 const directory = "/Users/me/orbit-web"
@@ -70,6 +73,38 @@ Object.defineProperty(window, "api", {
   },
 })
 
+// `?scene=terminal`:终端页签挂一个真终端视图(生产 createEngineOutput + createTerminalView,Ghostty WASM 真画布),
+// 写一行提示符;没有 PTY,输入不去任何地方。脚条与 owner 0.3.5 截图同:运行中 · zsh · 沙箱开启。
+const terminalScene = new URLSearchParams(location.search).get("scene") === "terminal"
+const views = new Map<string, TerminalView>()
+const terminalSessions = {
+  all: () => [{ id: "pty_1", title: "Terminal 1", titleNumber: 1 }],
+  focusRequest: () => undefined,
+  cancelFocus: () => {},
+  view(id: string) {
+    let view = views.get(id)
+    if (!view) {
+      view = createTerminalView({ onInput: () => {}, onSize: () => {}, openLink: () => {}, passthrough: () => false })
+      view.write("Last login: Tue Dec  8 21:36:02 on ttys001\r\nuser@mac project % ")
+      views.set(id, view)
+    }
+    return view
+  },
+} as unknown as TerminalSessions
+const terminalChannel: CodePuppyTerminalEngineChannel = {
+  identity,
+  ready: () => true,
+  instances: () => [{ id: "pty_1", title: "Terminal 1", running: true }],
+  activeID: () => "pty_1",
+  open: () => {},
+  close: () => {},
+  create: () => {},
+  requestFocus: () => {},
+  cancelFocus: () => {},
+  footStatus: () => ({ running: true, shell: "zsh" }),
+  EngineOutput: createEngineOutput(terminalSessions),
+}
+
 const preview = createPreviewStore()
 harness.__openPreview = (relPath) => preview.open({ kind: "WorkspaceFile", workspace: { serverKey: identity.serverKey, directory }, relPath })
 setRightPanelOpen(true)
@@ -83,6 +118,8 @@ render(
         <WorkspaceRightPanel
           live={{ current: () => ({ identity, project: "orbit-web", title: "", activity: "idle" }), accepts: () => true }}
           panels={{ files: () => null }}
+          terminalChannel={terminalScene ? () => terminalChannel : undefined}
+          sandbox={terminalScene ? () => true : undefined}
           preview={preview}
           files={{ listDir: async () => [] }}
         />

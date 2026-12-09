@@ -25,9 +25,7 @@ export function AutomationsPage() {
   const onKey = (event: KeyboardEvent) => {
     if (event.key !== "Escape" || event.defaultPrevented) return
     // 页面在外壳主区里,与 ⌘K、结果抽屉这类叠层并存:页外还开着对话框时,这一下 Esc 归那一层。
-    // 页面自己的内嵌确认在捕获阶段先收走 Esc(见 StandardConfirm)。
     if ([...document.querySelectorAll('[role="dialog"], [role="alertdialog"]')].some((overlay) => !pageRoot?.contains(overlay))) return
-    if (pageRoot?.querySelector('[role="alertdialog"]')) return
     if (view()?.kind === "new" && automationList.tasks().length > 0) return cancelNew()
     setAutomationOpen(false)
   }

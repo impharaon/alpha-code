@@ -13,17 +13,17 @@ import {
 import type { NetworkOutbound } from "../shared/network-egress-wire"
 import { decodeDiagnosticsReport, type ExtensionDiagnosticsReport } from "../shared/extension-status-projection"
 import type { PackageAuthorizationResultV1 } from "../shared/package-admission"
-import { isInstallOutcomeV1, type InstallOutcomeV1, type ConnectorDeclarationV1, type CreatedPluginDraftV1 } from "../shared/plugin-install"
-import type { SourceSearchResultV1, CandidateV1, SourceStatusV1, PluginSourceIdV1, InstallSubjectV1, InstallSubjectContentsV1, InstallSubjectNeedV1, InstallSubjectPublisherV1 } from "./plugin-sources"
-import { validConnectorSetup } from "@codepuppy/kernel"
+import { isInstallOutcomeV1, type InstallOutcomeV1, type ConnectorDeclarationV1, type CreatedPluginDraftV1, type InstallConnectsV1 } from "../shared/plugin-install"
+import type { DockerStateV1, SourceSearchResultV1, CandidateV1, SourceStatusV1, PluginSourceIdV1, InstallSubjectV1, InstallSubjectContentsV1, InstallSubjectNeedV1, InstallSubjectPublisherV1 } from "./plugin-sources"
+import { parseImageReference, validConnectorApp, validConnectorSetup } from "@codepuppy/kernel"
 import type { ToolPolicyPartition, ToolPolicyRecord } from "../../../schema/src/codepuppy-tool-policy"
 import { NATIVE_FILE_KINDS, type NativeFileRef, type NativeFileSource, type NativeFileState } from "../../../schema/src/codepuppy-project-config"
-import type { PackageManagerExecutionLease, PreparedShellExecution } from "@opencode/plugin/codepuppy-package-manager"
+import type { PackageManagerAuthorization, PackageManagerExecutionLease } from "@opencode/plugin/codepuppy-package-manager"
 
 export const PACKAGE_MANAGER_CANCEL_REASONS = ["cancelled", "timeout", "engine-disconnected", "app-quitting"] as const
 export type PackageManagerCancelReason = typeof PACKAGE_MANAGER_CANCEL_REASONS[number]
 export type PackageManagerControl =
-  | { op: "authorize"; input: PreparedShellExecution }
+  | { op: "authorize"; input: PackageManagerAuthorization }
   | { op: "bind"; executionID: string; pid: number }
   | { op: "finish"; executionID: string }
   | { op: "cancel"; executionID: string; reason: PackageManagerCancelReason }
@@ -171,17 +171,22 @@ export type HubInstallSubjectRequestMessage = { type: "codepuppy.hub.install-sub
  * the loopback ports on this Mac it needs and, when known, the app, add-on and last user step (kernel revision 6 grammar).
  */
 export type ConnectorDeclaration = ConnectorDeclarationV1
-/** #2000: one line of the install card — a local connector granted ports on this Mac, named by its app or itself. */
-export type InstallConnects = { name: string; ports: number[] }
+/** One line of the install card (InstallConnectsV1): ports, a running app, or a pinned container image. */
+export type InstallConnects = InstallConnectsV1
 export function validLoopbackPorts(value: unknown): value is number[] {
   return Array.isArray(value) && value.length > 0 && value.every((port) => Number.isSafeInteger(port) && port >= 1 && port <= 65535) && new Set(value).size === value.length
 }
-/** Undefined when nothing is declared; false when what is declared is malformed. */
-export function connectorDeclarationOf(value: { loopbackPorts?: unknown; setup?: unknown }): ConnectorDeclaration | false | undefined {
-  if (value.loopbackPorts === undefined && value.setup === undefined) return undefined
+/** Undefined when nothing is declared; false when what is declared is malformed. `appEndpoints` is checked by the kernel's own rule. */
+export function connectorDeclarationOf(value: { loopbackPorts?: unknown; setup?: unknown; appEndpoints?: unknown }): ConnectorDeclaration | false | undefined {
+  if (value.loopbackPorts === undefined && value.setup === undefined && value.appEndpoints === undefined) return undefined
   if (value.loopbackPorts !== undefined && !validLoopbackPorts(value.loopbackPorts)) return false
   if (value.setup !== undefined && !validConnectorSetup(value.setup)) return false
-  return { ...(value.loopbackPorts !== undefined ? { loopbackPorts: [...value.loopbackPorts] } : {}), ...(value.setup !== undefined ? { setup: value.setup } : {}) }
+  if (value.appEndpoints !== undefined && !validConnectorApp(value.appEndpoints)) return false
+  return {
+    ...(value.loopbackPorts !== undefined ? { loopbackPorts: [...value.loopbackPorts] } : {}),
+    ...(value.setup !== undefined ? { setup: value.setup } : {}),
+    ...(value.appEndpoints !== undefined ? { appEndpoints: { bundleId: value.appEndpoints.bundleId } } : {}),
+  }
 }
 /** The user's own plugin draft as the assistant sends it; any other shape is undefined. */
 export function createdDraftOf(value: unknown): CreatedPluginDraftV1 | undefined {
@@ -190,7 +195,10 @@ export function createdDraftOf(value: unknown): CreatedPluginDraftV1 | undefined
   return { searchId: value.searchId, name: value.name, description: value.description, files: (value.files as CreatedPluginDraftV1["files"]).map((file) => ({ path: file.path, text: file.text })) }
 }
 export function validInstallConnects(value: unknown): value is InstallConnects {
-  return isRecord(value) && onlyKeys(value, ["name", "ports"]) && isText(value.name, 512) && validLoopbackPorts(value.ports)
+  if (!isRecord(value)) return false
+  if (value.kind === "ports") return onlyKeys(value, ["kind", "name", "ports"]) && isText(value.name, 512) && validLoopbackPorts(value.ports)
+  if (value.kind === "app") return onlyKeys(value, ["kind", "bundleId", "name"]) && validConnectorApp({ bundleId: value.bundleId }) && isText(value.name, 512)
+  return value.kind === "container" && onlyKeys(value, ["kind", "image"]) && typeof value.image === "string" && !!parseImageReference(value.image)?.digest
 }
 export type HubInstallSubjectReplyMessage =
   | { type: "codepuppy.hub.install-subject.reply"; id: number; ok: true; subject: InstallSubjectV1; referenceDigest: string }
@@ -472,7 +480,7 @@ export function parseCodePuppySidecarInbound(value: unknown): CodePuppySidecarIn
     )
       return
     const ref = value.ref
-    const connector = value.connector === undefined ? undefined : isRecord(value.connector) && onlyKeys(value.connector, ["loopbackPorts", "setup"]) ? connectorDeclarationOf(value.connector) : false
+    const connector = value.connector === undefined ? undefined : isRecord(value.connector) && onlyKeys(value.connector, ["loopbackPorts", "setup", "appEndpoints"]) ? connectorDeclarationOf(value.connector) : false
     if (connector === false) return
     const declared = connector ? { connector } : {}
     if (
@@ -536,7 +544,7 @@ export function parseCodePuppySidecarInbound(value: unknown): CodePuppySidecarIn
     if (!ref) return
     if (value.scope !== undefined && value.scope !== "all-projects" && value.scope !== "this-project") return
     if (value.directory !== undefined && !isText(value.directory)) return
-    const connector = value.connector === undefined ? undefined : isRecord(value.connector) && onlyKeys(value.connector, ["loopbackPorts", "setup"]) ? connectorDeclarationOf(value.connector) : false
+    const connector = value.connector === undefined ? undefined : isRecord(value.connector) && onlyKeys(value.connector, ["loopbackPorts", "setup", "appEndpoints"]) ? connectorDeclarationOf(value.connector) : false
     if (connector === false) return
     return buildHubInstallSubjectRequest(value.id, typeof ref === "string" ? ref : { kind: "created", draft: ref }, {
       ...(value.scope !== undefined ? { scope: value.scope } : {}),
@@ -716,7 +724,7 @@ function parseInstallSubject(value: unknown): InstallSubjectV1 | undefined {
     ...(contents !== undefined ? { contents: { ...(contents as InstallSubjectContentsV1) } } : {}),
     ...(needs !== undefined ? { needs: [...(needs as InstallSubjectNeedV1[])] } : {}),
     ...(publisher !== undefined ? { publisher: publisher as InstallSubjectPublisherV1 } : {}),
-    ...(connects !== undefined ? { connects: connects.map((line) => ({ name: line.name, ports: [...line.ports] })) } : {}),
+    ...(connects !== undefined ? { connects: connects.map((line): InstallConnects => (line.kind === "ports" ? { kind: "ports", name: line.name, ports: [...line.ports] } : { ...line })) } : {}),
     ...(listed ? { listed: true as const } : {}),
   }
 }
@@ -909,7 +917,8 @@ export function parseSourcesSearchReply(input: unknown): SourcesSearchReply | un
     return
   const keys = (input: Record<string, unknown>, allowed: string[]) =>
     Object.keys(input).every((key) => allowed.includes(key))
-  if (!keys(result, ["searchId", "query", "sources", "candidates"])) return
+  if (!keys(result, ["searchId", "query", "sources", "candidates", "docker"])) return
+  if (result.docker !== undefined && !["ready", "not-installed", "not-running"].includes(String(result.docker))) return
   if (
     !result.sources.every(
       (item: unknown) =>
@@ -953,6 +962,8 @@ export function parseSourcesSearchReply(input: unknown): SourcesSearchReply | un
           "needsLogin",
           "setup",
           "loopbackPorts",
+          "appEndpoints",
+          "container",
           "upstream",
         ])
       )
@@ -962,6 +973,8 @@ export function parseSourcesSearchReply(input: unknown): SourcesSearchReply | un
       if (item.needsLogin !== undefined && typeof item.needsLogin !== "boolean") return false
       if (item.setup !== undefined && !validConnectorSetup(item.setup)) return false
       if (item.loopbackPorts !== undefined && !validLoopbackPorts(item.loopbackPorts)) return false
+      if (item.appEndpoints !== undefined && !validConnectorApp(item.appEndpoints)) return false
+      if (item.container !== undefined && !(isRecord(item.container) && keys(item.container, ["image"]) && typeof item.container.image === "string" && parseImageReference(item.container.image))) return false
       if (
         item.installed !== undefined &&
         (!isRecord(item.installed) ||
@@ -993,6 +1006,7 @@ export function parseSourcesSearchReply(input: unknown): SourcesSearchReply | un
       query: result.query,
       sources: result.sources as SourceStatusV1[],
       candidates: result.candidates as CandidateV1[],
+      ...(result.docker !== undefined ? { docker: result.docker as DockerStateV1 } : {}),
     },
   })
 }
@@ -1145,8 +1159,10 @@ export function parsePackageManagerControlRequest(value: unknown): PackageManage
   if (request.op === "authorize") {
     const input = request.input
     const keys = ["shellID", "sessionID", "messageID", "callID", "command", "cwd", "shell"] as const
-    if (!closedKeys(request, ["op", "input"]) || !isRecord(input) || !closedKeys(input, [...keys, "fenced"]) || input.fenced !== true || !keys.every((key) => typeof input[key] === "string") || !keys.filter((key) => key !== "command").every((key) => isText(input[key]))) return
-    return buildPackageManagerControlRequest(value.id, { op: "authorize", input: input as PreparedShellExecution })
+    if (!closedKeys(request, ["op", "input"]) || !isRecord(input) || !closedKeys(input, [...keys, "fenced", "approvedCommands"]) || input.fenced !== true || !keys.every((key) => typeof input[key] === "string") || !keys.filter((key) => key !== "command").every((key) => isText(input[key]))) return
+    const approved = input.approvedCommands
+    if (!Array.isArray(approved) || !approved.every((words) => Array.isArray(words) && words.length > 0 && words.every((word) => typeof word === "string"))) return
+    return buildPackageManagerControlRequest(value.id, { op: "authorize", input: input as PackageManagerAuthorization })
   }
   if (!isText(request.executionID)) return
   if (request.op === "bind" && closedKeys(request, ["op", "executionID", "pid"]) && Number.isSafeInteger(request.pid) && typeof request.pid === "number" && request.pid > 0) return buildPackageManagerControlRequest(value.id, { op: "bind", executionID: request.executionID, pid: request.pid })

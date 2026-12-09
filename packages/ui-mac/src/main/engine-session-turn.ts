@@ -8,7 +8,18 @@ import { parseFailureCode } from "@opencode/schema/codepuppy-net-failure"
 import type { EngineClient } from "./engine-client"
 
 type Content = { type: string; text?: string }
-type Listed = { type: string; outcome?: string; error?: { message?: string }; content?: Content[] }
+type Listed = { type: string; outcome?: string; error?: { type?: string; message?: string }; content?: Content[] }
+
+/** 这一轮没有成功结束;`errorType` 是引擎记在 `idle` 上的结构类型(如 `provider.content-filter`),调用方据它分原因。 */
+export class EngineTurnError extends Error {
+  constructor(
+    message: string,
+    readonly errorType: string | undefined,
+  ) {
+    super(message)
+    this.name = "EngineTurnError"
+  }
+}
 
 /** 发一条用户输入、等这一轮跑完,返回最后一条助手消息的文字;这一轮没有成功结束就抛(原因来自引擎)。 */
 export async function promptAndWait(client: EngineClient, input: { sessionID: string; text: string; id?: string }, signal?: AbortSignal): Promise<string> {
@@ -18,7 +29,8 @@ export async function promptAndWait(client: EngineClient, input: { sessionID: st
   const messages = (page as { data: Listed[] }).data
   const idle = messages.find((message) => message.type === "idle")
   const reason = idle?.error?.message ? (parseFailureCode(idle.error.message)?.text ?? idle.error.message) : undefined
-  if (idle?.outcome !== "succeeded") throw new Error(`engine turn ${idle?.outcome ?? "did not finish"}${reason ? `: ${reason}` : ""}`)
+  if (idle?.outcome !== "succeeded")
+    throw new EngineTurnError(`engine turn ${idle?.outcome ?? "did not finish"}${reason ? `: ${reason}` : ""}`, idle?.error?.type)
   const reply = messages.find((message) => message.type === "assistant")
   return (reply?.content ?? [])
     .filter((item) => item.type === "text" && typeof item.text === "string")

@@ -2,11 +2,11 @@
 //
 // 输入框里:图片是 56px 缩略图(角上是读取方式图标,可点开看大图),文件是文件卡(类型图形、名字、大小 · 读取路径);
 // 发送前就没能附上的,是卡内说明 + 移除 / 重试。图片的读取方式对一组图只写一次,放在附件条下面(AC7)。
-// 用户消息里:图片缩略图(一张 240×180,多张 104×104),文件卡第二行是读取结果(AC4),失败 / 没读时给「重新读取 /
-// 请助手读取」—— 那是在输入框里以同一个附件再发一条请求读取的消息,不在后台悄悄重读。
+// 用户消息里:图片缩略图按原比例完整显示(一张时不超过 240×180,多张时每张不超过 104×104;owner 0.3.5 退回了裁切),
+// 文件卡第二行是读取结果(AC4),失败 / 没读时给「重新读取 / 请助手读取」—— 那是在输入框里以同一个附件再发一条请求读取的消息,不在后台悄悄重读。
 // 「已读取」只陈述打开过,不转述读懂了什么(卡上不显示摘要 / 页数)。
-import { createSignal, For, onCleanup, onMount, Show } from "solid-js"
-import { Portal } from "solid-js/web"
+import { createSignal, For, Show } from "solid-js"
+import { Dialog } from "../design-system"
 import { t } from "../i18n"
 import { mediaDurationText } from "../../shared/media-attachment"
 import { MAX_ATTACHMENT_BYTES } from "../../shared/attachment-path"
@@ -145,87 +145,20 @@ function StatusIcon(props: { tone: "ok" | "warn" | "error" | undefined }) {
   )
 }
 
-/** 看大图:贴缩略图上方、放不下时翻到下方的小浮层;Esc、点别处、再点缩略图关闭,焦点回到缩略图(时间线弹出层家族同一套关闭规则)。 */
-function Lightbox(props: { url: string; name: string; size?: number; anchor: HTMLElement; onClose: () => void }) {
-  let box: HTMLDivElement | undefined
-  // 输入框附件条的 mask 会裁掉 fixed 子元素;时间线仍在原位渲染。
-  const portal = !!props.anchor.closest(".a-comp-atts")
-  const rect = props.anchor.getBoundingClientRect()
-  const [below, setBelow] = createSignal(false)
-  const [maxHeight, setMaxHeight] = createSignal(360)
-  const place = () => {
-    setMaxHeight(360)
-    const bounds = portal ? undefined : props.anchor.closest(".a-tl-scroll")?.getBoundingClientRect()
-    const above = Math.max(0, rect.top - (bounds?.top ?? 0) - 8)
-    const under = Math.max(0, (bounds?.bottom ?? window.innerHeight) - rect.bottom - 8)
-    const height = box?.getBoundingClientRect().height ?? 0
-    const flip = above < height && under > above
-    setBelow(flip)
-    const imageHeight = box?.querySelector("img")?.getBoundingClientRect().height ?? 0
-    setMaxHeight(Math.max(0, Math.min(360, (flip ? under : above) - (height - imageHeight))))
-  }
-  const [dims, setDims] = createSignal("")
-  const close = () => {
-    props.onClose()
-    props.anchor.focus()
-  }
-  const onKey = (e: KeyboardEvent) => {
-    if (e.key !== "Escape") return
-    e.stopPropagation()
-    close()
-  }
-  const onPointer = (e: PointerEvent) => {
-    const target = e.target as Node | null
-    if (target && (box?.contains(target) || props.anchor.contains(target))) return
-    close()
-  }
-  onMount(() => {
-    place()
-    document.addEventListener("keydown", onKey, true)
-    document.addEventListener("pointerdown", onPointer, true)
-  })
-  onCleanup(() => {
-    document.removeEventListener("keydown", onKey, true)
-    document.removeEventListener("pointerdown", onPointer, true)
-  })
-  const content = (
-    <div
-      ref={box}
-      class="a-att-lightbox"
-      role="dialog"
-      aria-label={props.name}
-      style={
-        portal
-          ? {
-              position: "fixed",
-              left: `${Math.max(8, Math.min(rect.left, window.innerWidth - 308))}px`,
-              top: below() ? `${rect.bottom + 8}px` : "auto",
-              bottom: below() ? "auto" : `${window.innerHeight - rect.top + 8}px`,
-            }
-          : { top: below() ? "calc(100% + 8px)" : "auto", bottom: below() ? "auto" : "calc(100% + 8px)" }
-      }
-    >
-      <img
-        src={props.url}
-        alt=""
-        style={{ "max-height": `${maxHeight()}px` }}
-        onLoad={(e) => {
-          setDims(`${e.currentTarget.naturalWidth} × ${e.currentTarget.naturalHeight}`)
-          place()
-        }}
-      />
-      <div class="a-att-lightbox-meta">
-        <b>{props.name}</b>
-        <span>{[dims(), sizeText(props.size)].filter(Boolean).join(" · ")}</span>
-      </div>
-    </div>
-  )
-  return portal ? <Portal>{content}</Portal> : content
-}
-
+/**
+ * 缩略图 + 看大图。看大图是设计系统的对话框:整张图按原比例、按窗口大小收放,下方写像素与大小;Esc、点对话框外、
+ * 关闭按钮都关,焦点回到缩略图。不再在原位弹小浮层 —— 时间线的行带绘制隔离(`.a-tl-row` 的 content-visibility),
+ * 浮层出了这一行就被裁掉(#2004 第 25 项)。
+ */
 function Thumb(props: { url: string; name: string; size?: number; route?: ImageRoute; large?: boolean }) {
   const [open, setOpen] = createSignal(false)
+  const [dims, setDims] = createSignal("")
   let button: HTMLButtonElement | undefined
+  const onOpenChange = (next: boolean) => {
+    setOpen(next)
+    // 设计系统的对话框不经 Kobalte 的触发器打开,关上时 Kobalte 不会把焦点还回来:等它卸掉(下一拍)再还给缩略图。
+    if (!next) setTimeout(() => button?.focus())
+  }
   return (
     <span class="a-att-thumb-wrap">
       <button
@@ -234,8 +167,8 @@ function Thumb(props: { url: string; name: string; size?: number; route?: ImageR
         class="a-att-thumb"
         data-large={props.large ? "" : undefined}
         aria-label={t("codepuppy.attach.open", { name: props.name })}
-        aria-expanded={open()}
-        onClick={() => setOpen((v) => !v)}
+        aria-haspopup="dialog"
+        onClick={() => setOpen(true)}
       >
         <img src={props.url} alt="" />
         {/* 名字是按钮的可读名称(读屏);输入框条里它也是附件名的定位点。 */}
@@ -246,9 +179,12 @@ function Thumb(props: { url: string; name: string; size?: number; route?: ImageR
           </span>
         </Show>
       </button>
-      <Show when={open()}>
-        <Lightbox url={props.url} name={props.name} size={props.size} anchor={button!} onClose={() => setOpen(false)} />
-      </Show>
+      <Dialog open={open()} onOpenChange={onOpenChange} title={props.name} width="lg">
+        <figure class="a-att-viewer">
+          <img src={props.url} alt="" onLoad={(e) => setDims(`${e.currentTarget.naturalWidth} × ${e.currentTarget.naturalHeight}`)} />
+          <figcaption>{[dims(), sizeText(props.size)].filter(Boolean).join(" · ")}</figcaption>
+        </figure>
+      </Dialog>
     </span>
   )
 }

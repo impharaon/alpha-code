@@ -186,6 +186,26 @@ describe("#2000 F9: a first-party Office server starts on its first use", () => 
   )
 })
 
+// #2000 item 21, Codex review of b96a0c3cd6 (Major): a server never seen running stops once its listing is saved. A call that arrives
+// while that stop is under way (the old process still in its exit grace, the old entry still registered) must not run on the old
+// connection: it waits for the stop and starts the waiting replacement. Red on b96a0c3cd6: the call claimed the old entry without the
+// server lock and failed on the stopped connection.
+describe("#2000 item 21: a call during a learned server's stop waits for it and starts the replacement", () => {
+  const state = path.join(ROOT, "engine-state-retire")
+  const lingering = file("linger")
+  const starts = file("starts.log")
+  const learner = new ConfigMCP.Local({ type: "local", command: [process.execPath, FIXTURE, "--learner"], environment: { CODEPUPPY_MCP_TOOLS_FILE: toolsFile, CODEPUPPY_MCP_LINGER_FILE: lingering, CODEPUPPY_MCP_STARTUP_LOG: starts } } as never)
+
+  testEffect(mcpLayer({ learner }, state)).live("the call answers from a new start of the server", () =>
+    Effect.gen(function* () {
+      // The learned server is being stopped: its stdin closed and it lingers in the exit grace.
+      yield* until(Effect.sync(() => (fs.existsSync(lingering) ? true : undefined)), "the learned server was not stopped")
+      expect(yield* call("learner")).toBe("read_docx")
+      expect([...fs.readFileSync(starts, "utf8")].filter((mark) => mark === "+")).toHaveLength(2)
+    }),
+  )
+})
+
 describe("#2000 F9: a third-party local server starts once to learn its tools, then waits for its first use", () => {
   const pid = file("third.pid")
   const witnessPid = file("witness-2.pid")

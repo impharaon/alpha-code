@@ -122,18 +122,15 @@ export function allowanceResetDate(facts: { resetAt?: string }): Date | undefine
 export type AllowanceMessageKey =
   | "codepuppy.timeline.turnErrorAllowance7d"
   | "codepuppy.timeline.turnErrorAllowance7dPlain"
-  | "codepuppy.timeline.turnErrorAllowance5h"
-  | "codepuppy.timeline.turnErrorAllowance5hPlain"
-  | "codepuppy.timeline.turnErrorAllowanceBoth"
-  | "codepuppy.timeline.turnErrorAllowanceBothPlain"
   | "codepuppy.timeline.turnErrorAllowancePlain"
   | "codepuppy.timeline.turnErrorAllowancePlainWhen"
 
+/**
+ * 产品已取消 5 小时额度(INT-web-ux-greenfield I-24);平台改完之前仍可能按 5 小时窗拒绝。凡带 5 小时窗的拒绝都写通用的
+ * 会员额度句,恢复时刻照用平台给的;只有 7 天窗时才点名「7 天」。
+ */
 export function allowanceMessageKey(windows: readonly AllowanceWindowId[], hasWhen: boolean): AllowanceMessageKey {
-  const five = windows.includes("5h")
-  const seven = windows.includes("7d")
-  if (five && seven) return hasWhen ? "codepuppy.timeline.turnErrorAllowanceBoth" : "codepuppy.timeline.turnErrorAllowanceBothPlain"
-  if (seven) return hasWhen ? "codepuppy.timeline.turnErrorAllowance7d" : "codepuppy.timeline.turnErrorAllowance7dPlain"
-  if (five) return hasWhen ? "codepuppy.timeline.turnErrorAllowance5h" : "codepuppy.timeline.turnErrorAllowance5hPlain"
+  if (windows.includes("7d") && !windows.includes("5h"))
+    return hasWhen ? "codepuppy.timeline.turnErrorAllowance7d" : "codepuppy.timeline.turnErrorAllowance7dPlain"
   return hasWhen ? "codepuppy.timeline.turnErrorAllowancePlainWhen" : "codepuppy.timeline.turnErrorAllowancePlain"
 }

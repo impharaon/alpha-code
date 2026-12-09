@@ -23,9 +23,9 @@ test("catalog admission refuses the local namespace before fetching any archive"
   expect(fetches).toBe(0)
 })
 
-test("the same real V2 package in the catalog namespace installs disabled", async () => {
+test("the same real V2 package in the catalog namespace installs (on, its token still to save)", async () => {
   const manifest = fixture()
-  expect(await installDesktopPackageV1(manifest.id, { root: () => ledger.paths.engine, userDataPath: directory, advisoryGate: () => ({ allowed: true }), loadVerifiedCatalog: async () => ({ source: "remote", catalog: catalogWithPackages(manifest), snapshotDigest: "a".repeat(64) }), fetchAsset: producerArchive })).toMatchObject({ ok: true, installedDisabled: true })
+  expect(await installDesktopPackageV1(manifest.id, { root: () => ledger.paths.engine, userDataPath: directory, advisoryGate: () => ({ allowed: true }), loadVerifiedCatalog: async () => ({ source: "remote", catalog: catalogWithPackages(manifest), snapshotDigest: "a".repeat(64) }), fetchAsset: producerArchive })).toMatchObject({ ok: true })
 })
 
 for (const [id, curated, expected] of [["package:looks-imported", false, "imported-claude"], ["local:looks-catalog", true, "catalog"]] as const)

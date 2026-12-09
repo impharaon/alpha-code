@@ -7,7 +7,7 @@ import { createPackageLanguageServices, languageResultText, type LanguageFileRes
 import { registerPackageStyles } from "./plugin-package-styles"
 import { aliasPluginMcpTools } from "./plugin-package-tools"
 import { DOCUMENT_PYTHON_HOST, documentHost, documentPythonEnvironmentFor } from "../../util/src/codepuppy-document"
-import { declaredFirstPartyTools } from "../../core/src/mcp/codepuppy-first-party-mcp"
+import { declaredFirstPartyBinding } from "../../core/src/mcp/codepuppy-first-party-mcp"
 import { checkCodePuppyOfficeMcpSafety } from "../../ui-mac/src/shared/office-advisories"
 import { createCloudVideoTool } from "./video-understanding"
 import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs"
@@ -258,7 +258,7 @@ export const CodePuppyExt: Plugin.Plugin = {
           editor.add(tool)
         for (const tool of createHubTools(hubBridge, context, policy.askInstall)) editor.add(tool)
         // #1897(ADR-055):原生云工具;识图由识图钩子提供(用本会话的图片登记簿),视频理解见下方的视频变换。
-        for (const tool of createCloudTools(hubBridge, context)) editor.add(tool)
+        for (const tool of createCloudTools(hubBridge, context, vision.imageGenerated)) editor.add(tool)
         editor.add(vision.tool())
         editor.add(cloudVideo.tool)
         for (const tool of editor.list()) {
@@ -552,7 +552,9 @@ export const CodePuppyExt: Plugin.Plugin = {
           for (const [name, config] of editor.list()) {
             if (config.type !== "local" || config.disabled === true || !bootstrap.paths.officeMcpManifest) continue
             const previous = config.environment?.[DOCUMENT_PYTHON_HOST] ? documentPythonEnvironmentFor(context.location) : undefined
-            if (!declaredFirstPartyTools(name, config, bootstrap.paths.officeMcpManifest, readFileSync, previous, bootstrap.launchers)) continue
+            // #2000: only the Office servers take the document Python setting; any other bundled server (video) keeps its bundled
+            // definition, or the engine no longer knows it and starts it in every folder.
+            if (declaredFirstPartyBinding(name, config, bootstrap.paths.officeMcpManifest, readFileSync, previous, bootstrap.launchers)?.office !== true) continue
             const resources = dirname(dirname(bootstrap.paths.officeMcpManifest))
             if (!checkCodePuppyOfficeMcpSafety(name, config as unknown as Record<string, unknown>, context.location.directory, resources, previous).ok) continue
             const environment = documentPythonEnvironmentFor(context.location)
@@ -646,6 +648,12 @@ export const CodePuppyExt: Plugin.Plugin = {
         for await (const event of context.event.subscribe({ types: ["filesystem.changed"], signal: events.signal })) await languages.refresh(event.data.file)
       })().catch((cause) => {
         if (!events.signal.aborted) error(`[@codepuppy/ext] file change subscription ended: ${describe(cause)}`)
+      })
+      // 会话删掉 ⇒ 识图登记簿与本会话的生图记录一起清掉(导入可以复用已删会话的 id,不能继承它的记录)。
+      void (async () => {
+        for await (const event of context.event.subscribe({ types: ["session.deleted"], signal: events.signal })) vision.sessionDeleted(event.data.sessionID)
+      })().catch((cause) => {
+        if (!events.signal.aborted) error(`[@codepuppy/ext] session deletion subscription ended: ${describe(cause)}`)
       })
       void (async () => {
         for await (const event of context.event.subscribe({ types: [...RELOAD_POKE_EVENTS], signal: events.signal })) {

@@ -15,7 +15,7 @@ export async function bindMcpAppEgress(input: { viewId: string; session: Electro
     const url = new URL(origin)
     return `${url.hostname.replace(/^\[|\]$/g, "")}:${url.port || 443}`
   }))
-  const proxy = await startEgressPolicyProxy({ log: input.log, mcpApp: { admits: (host, port) => declared.has(`${host}:${port}`) } })
+  const proxy = await startEgressPolicyProxy({ log: input.log, declared: { admits: (host, port) => declared.has(`${host}:${port}`) } })
   await input.session.setProxy({ proxyRules: `http://${proxy.host}:${proxy.port}`, proxyBypassRules: "" })
   return { release: () => proxy.close() }
 }

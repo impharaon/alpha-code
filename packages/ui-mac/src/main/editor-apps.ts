@@ -1,15 +1,7 @@
 // 「打开文件用」(#2000):本机装了哪些编辑器(按 bundle id 认),以及按设置把代码 / 文本文件交给它打开。
 // 只在 macOS 上有编辑器可选;别的平台、没设、设的编辑器已经卸了或打开失败 ⇒ 系统默认程序打开(shell.openPath)。
-import { execFile } from "node:child_process"
-import { existsSync } from "node:fs"
-import { homedir } from "node:os"
-import { join } from "node:path"
 import { EDITOR_APPS, isEditorBundleId, type InstalledEditor } from "../shared/editor-apps"
-
-type Run = (command: string, args: string[]) => Promise<string>
-
-const run: Run = (command, args) =>
-  new Promise((resolve, reject) => execFile(command, args, { timeout: 5_000 }, (error, stdout) => (error ? reject(error) : resolve(String(stdout)))))
+import { createAppBundles, run, type Run } from "./app-bundles"
 
 export type EditorAppsDeps = {
   platform?: NodeJS.Platform
@@ -20,33 +12,16 @@ export type EditorAppsDeps = {
   icon?: (appPath: string) => Promise<string | undefined>
 }
 
-async function bundleIdOf(appPath: string, exec: Run): Promise<string | undefined> {
-  try {
-    return (await exec("/usr/bin/plutil", ["-extract", "CFBundleIdentifier", "raw", "-o", "-", join(appPath, "Contents", "Info.plist")])).trim()
-  } catch {
-    return undefined
-  }
-}
-
 /** 本机装了的编辑器,按 `EDITOR_APPS` 的顺序;先问 Spotlight,问不到再看默认安装位置,都以 .app 自己写的 bundle id 为准。 */
 export async function installedEditors(deps: EditorAppsDeps = {}): Promise<InstalledEditor[]> {
   if ((deps.platform ?? process.platform) !== "darwin") return []
-  const exec = deps.run ?? run
-  const exists = deps.exists ?? existsSync
-  const home = deps.home ?? homedir()
+  const bundles = createAppBundles({ run: deps.run ?? run, ...(deps.exists ? { exists: deps.exists } : {}), ...(deps.home ? { home: deps.home } : {}) })
   const found = await Promise.all(
     EDITOR_APPS.map(async (app): Promise<InstalledEditor | undefined> => {
-      const spotlight = await exec("/usr/bin/mdfind", [`kMDItemCFBundleIdentifier == "${app.bundleId}"`]).catch(() => "")
-      const candidates = [
-        ...spotlight.split("\n").map((line) => line.trim()).filter((line) => line.endsWith(".app")),
-        ...[`/Applications/${app.appName}.app`, join(home, "Applications", `${app.appName}.app`)].filter((path) => exists(path)),
-      ]
-      for (const path of candidates) {
-        if ((await bundleIdOf(path, exec)) !== app.bundleId) continue
-        const icon = await deps.icon?.(path).catch(() => undefined)
-        return { bundleId: app.bundleId, name: app.name, ...(icon ? { icon } : {}) }
-      }
-      return undefined
+      const [path] = await bundles.installedApps(app.bundleId, [app.appName])
+      if (!path) return undefined
+      const icon = await deps.icon?.(path).catch(() => undefined)
+      return { bundleId: app.bundleId, name: app.name, ...(icon ? { icon } : {}) }
     }),
   )
   return found.filter((editor): editor is InstalledEditor => !!editor)

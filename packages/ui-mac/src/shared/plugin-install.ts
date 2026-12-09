@@ -1,18 +1,25 @@
-import type { ConnectorSetup, EnvironmentForward, McpTimeouts } from "@codepuppy/kernel"
+import type { ConnectorApp, ConnectorSetup, EnvironmentForward, McpTimeouts } from "@codepuppy/kernel"
 export type EffectScopeV1 = { kind: "all-projects" } | { kind: "project"; directory: string }
 export type CreatedPluginDraftV1 = { searchId: string; name: string; description: string; files: { path: string; text: string }[] }
 /** #2000: what the installer declares for the package's one local connector (a source candidate's or the user's own plugin's). */
-export type ConnectorDeclarationV1 = { loopbackPorts?: number[]; setup?: ConnectorSetup }
+export type ConnectorDeclarationV1 = { loopbackPorts?: number[]; setup?: ConnectorSetup; appEndpoints?: ConnectorApp }
 /** #2000: main's refusal when a declaration has no single local connector to go on; the assistant receives it as written. */
-export const ONE_LOCAL_CONNECTOR_NEEDED = "loopbackPorts and setup go on a package with exactly one local MCP server, and this one has none or more than one. Install it without them, or build your own plugin with a single local server"
+export const ONE_LOCAL_CONNECTOR_NEEDED = "loopbackPorts, appEndpoints and setup go on a package with exactly one local MCP server, and this one has none or more than one. Install it without them, or build your own plugin with a single local server"
 /**
  * #2000: main's install plan for a candidate or own plugin (plugin-sources `planConvertedInstall`) — the catalog listing it installs
  * as, with that listing's package digest, or the package itself with `connector` applied (its content digest). The commit installs
  * exactly this target and never plans again.
  */
 export type InstallPlanTargetV1 = { kind: "catalog"; catalogId: string; packageDigest?: string } | { kind: "package"; packageDigest: string }
-/** #2000: one install-card line — a local connector the install grants loopback ports on this Mac, named by its app or itself. */
-export type InstallConnectsV1 = { name: string; ports: number[] }
+/**
+ * One install-card line: what the install lets a local connector reach on this Mac — loopback ports (#2000), a running app's own
+ * endpoints (DESIGN-connector-local-reach rev 7; `name` is read by main from the installed bundle, else the bundle ID), or one
+ * pinned container image it runs in Docker.
+ */
+export type InstallConnectsV1 =
+  | { kind: "ports"; name: string; ports: number[] }
+  | { kind: "app"; bundleId: string; name: string }
+  | { kind: "container"; image: string }
 /**
  * `packageDigest`(#2000 审计 R2 #1):助手发起的目录安装只装审批卡上那份包;别的入口不带。
  * `plan`(#2000):审批卡上那份安装计划;没有 ⇒ 安装时由 main 现做一次计划再提交。

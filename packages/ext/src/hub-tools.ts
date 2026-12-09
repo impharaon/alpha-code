@@ -56,7 +56,7 @@ export async function resolveHubInstallAsk(
 ): Promise<{ subject?: HubInstallSubject; referenceDigest?: string } | undefined> {
   if (call.tool !== HUB_INSTALL_ACTION && call.tool !== HUB_CREATE_ACTION) return
   if (!verified) return {}
-  const input = call.input as { id?: unknown; name?: unknown; scope?: unknown; loopbackPorts?: unknown; setup?: unknown } | undefined
+  const input = call.input as { id?: unknown; name?: unknown; scope?: unknown; loopbackPorts?: unknown; setup?: unknown; appEndpoints?: unknown } | undefined
   const connector = connectorOf(input)
   // #2000: the card is main's install plan of this call — its ref, where it installs and what it declares (InstallSubjectCall).
   const asked = { scope: input?.scope === "this-project" ? "this-project" as const : "all-projects" as const, ...(directory ? { directory } : {}), ...(connector ? { connector } : {}) }
@@ -91,9 +91,9 @@ export async function confirmShownInstall(
     shown = { subject: now.subject, referenceDigest: now.referenceDigest }
   }
 }
-const INVALID_CONNECTOR = "not installed: invalid-connector; loopbackPorts must list different port numbers from 1 to 65535, and setup may hold only app { name, bundle like Name.app, brewCask }, addon { command as a list of words } and finalStep as one plain sentence. Correct them and call again"
+const INVALID_CONNECTOR = "not installed: invalid-connector; loopbackPorts must list different port numbers from 1 to 65535, appEndpoints may hold only bundleId (the app's bundle identifier, like org.blenderfoundation.blender), and setup may hold only app { name, bundle like Name.app, brewCask }, addon { command as a list of words } and finalStep as one plain sentence. Correct them and call again"
 /** #2000: what the call declares for the package's one local connector; malformed ⇒ refused before the card. */
-function connectorOf(input: { loopbackPorts?: unknown; setup?: unknown } | undefined): ConnectorDeclaration | undefined {
+function connectorOf(input: { loopbackPorts?: unknown; setup?: unknown; appEndpoints?: unknown } | undefined): ConnectorDeclaration | undefined {
   const declared = connectorDeclarationOf(input ?? {})
   if (declared === false) throw Error(INVALID_CONNECTOR)
   return declared
@@ -121,7 +121,7 @@ const idInput = (description: string) => ({
 export function createHubTools(bridge: HubBridge, context: HubToolContext, askInstall: (call: { sessionID: string; messageID: string; id: string }) => Promise<HubInstallApproval | void>): ToolInfo[] {
   const directory = context.location.directory
   const viewOf = (ctx: ToolContext) => bridge.view({ directory, sessionID: ctx.sessionID, agent: ctx.agent })
-  const submit = async (ref: HubInstallRequest["ref"], scope: HubInstallRequest["scope"], ctx: ToolContext, action: string, input: { loopbackPorts?: unknown; setup?: unknown }) => {
+  const submit = async (ref: HubInstallRequest["ref"], scope: HubInstallRequest["scope"], ctx: ToolContext, action: string, input: { loopbackPorts?: unknown; setup?: unknown; appEndpoints?: unknown }) => {
     denyHubMutationForAutomation(ctx.agent, action)
     if (!bridge.available) return result(HUB_UNAVAILABLE, { ok: false })
     const connector = connectorOf(input)
@@ -213,8 +213,9 @@ export function createHubTools(bridge: HubBridge, context: HubToolContext, askIn
     type: "string", description: TOOL_TEXT.codepuppy_hub_install.args.scope,
     enum: ["all-projects", "this-project"],
   }
-  // #2000: the kernel revision 6 shapes of a local connector's `loopbackPorts` and `setup`.
-  const connectorInput = (args: { loopbackPorts: string; setup: string }) => ({
+  // #2000: the kernel revision 6 shapes of a local connector's `loopbackPorts` and `setup`; revision 7 `appEndpoints`.
+  const connectorInput = (args: { loopbackPorts: string; setup: string; appEndpoints: string }) => ({
+    appEndpoints: { type: "object", description: args.appEndpoints, additionalProperties: false, properties: { bundleId: { type: "string" } }, required: ["bundleId"] },
     loopbackPorts: { type: "array", description: args.loopbackPorts, items: { type: "integer", minimum: 1, maximum: 65535 }, minItems: 1, uniqueItems: true },
     setup: { type: "object", description: args.setup, additionalProperties: false, properties: {
       app: { type: "object", additionalProperties: false, properties: { name: { type: "string" }, bundle: { type: "string" }, brewCask: { type: "string" } }, required: ["name", "bundle", "brewCask"] },
@@ -258,7 +259,7 @@ export function createHubTools(bridge: HubBridge, context: HubToolContext, askIn
         },
       },
       options: { codemode: false },
-      async execute(input: { id: string; scope?: "all-projects" | "this-project"; loopbackPorts?: unknown; setup?: unknown }, ctx) {
+      async execute(input: { id: string; scope?: "all-projects" | "this-project"; loopbackPorts?: unknown; setup?: unknown; appEndpoints?: unknown }, ctx) {
         return submit({ kind: "id", id: input.id }, input.scope ?? "all-projects", ctx, HUB_INSTALL_ACTION, input)
       },
     },
@@ -280,7 +281,7 @@ export function createHubTools(bridge: HubBridge, context: HubToolContext, askIn
         required: ["searchId", "name", "description", "files"],
       },
       options: { codemode: false },
-      async execute(input: CreatedPluginDraftV1 & { scope?: HubInstallRequest["scope"]; loopbackPorts?: unknown; setup?: unknown }, ctx) {
+      async execute(input: CreatedPluginDraftV1 & { scope?: HubInstallRequest["scope"]; loopbackPorts?: unknown; setup?: unknown; appEndpoints?: unknown }, ctx) {
         return submit({ kind: "created", draft: { searchId: input.searchId, name: input.name, description: input.description, files: input.files } }, input.scope ?? "all-projects", ctx, HUB_CREATE_ACTION, input)
       },
     },

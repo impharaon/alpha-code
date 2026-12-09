@@ -125,6 +125,25 @@ test("MCP background tasks: in-flight snapshot, progress, origin, real cancel, a
   expect(hub.snapshot().items).toEqual([])
 })
 
+// #2000 item 29 (owner 2026-12-09:「显示任务自己报的当前状态（推荐）」): while a task runs, its activity carries what the task itself
+// says it is doing now, beside its done / total; a failure keeps its message as the error; a finished task says nothing more.
+// Red on 6a7c948ce5: the task's own status message reached the activity only when it failed.
+test("MCP background tasks: a running task's own status message rides with its progress; failures keep it as the error", () => {
+  const hub = createActivityHub({ schedule: fakeTimers().schedule })
+  let emit: (event: { type: string; directory?: string; task?: McpTaskView }) => void = () => {}
+  connectMcpTaskActivity({ hub, runtime: () => undefined, onTaskChange: (listener) => ((emit = listener), () => {}) })
+  emit({ type: "mcp.task.changed", directory: "/p", task: task("working", { statusMessage: "正在拉取第 3 页" }) })
+  expect(hub.snapshot().items[0], "the running task's own status message did not reach the activity").toMatchObject({ status: "running", detail: "正在拉取第 3 页", progress: { done: 128, total: 300 } })
+  expect(hub.snapshot().items[0]?.error).toBeUndefined()
+  emit({ type: "mcp.task.changed", directory: "/p", task: task("input_required", { statusMessage: "等你选一个仓库", revision: 2 }) })
+  expect(hub.snapshot().items[0]).toMatchObject({ status: "warning", detail: "等你选一个仓库" })
+  emit({ type: "mcp.task.changed", directory: "/p", task: task("failed", { statusMessage: "仓库不存在", revision: 3 }) })
+  expect(hub.snapshot().items[0]).toMatchObject({ status: "error", error: "仓库不存在" })
+  expect(hub.snapshot().items[0]?.detail).toBeUndefined()
+  emit({ type: "mcp.task.changed", directory: "/p", task: task("completed", { statusMessage: "完成", revision: 4 }) })
+  expect(hub.snapshot().items[0]?.detail).toBeUndefined()
+})
+
 test("IPC: snapshot and cancel reach the hub; deltas are pushed to app windows only", async () => {
   const hub = createActivityHub({ schedule: fakeTimers().schedule })
   registerActivityIpc({ hub, isAppRenderer: (id) => id === 1 })

@@ -130,7 +130,7 @@ function engineFetch(engine: Engine, seen: string[]): typeof fetch {
 
 async function world(
   name: string,
-  extra: { packages?: CatalogPackageViewV1[]; projectMcpState?: HubViewDeps["projectMcpState"]; hostCodeView?: HubViewDeps["hostCodeView"] } = {},
+  extra: { packages?: CatalogPackageViewV1[]; projectMcpState?: HubViewDeps["projectMcpState"]; hostCodeView?: HubViewDeps["hostCodeView"]; packageAuthorization?: HubViewDeps["packageAuthorization"] } = {},
 ) {
   userData = join(tmp, name, "user-data")
   ledger = packageStoreFixture(userData)
@@ -183,6 +183,7 @@ async function world(
     cloudAccess: () => engine.cloudAccess,
     timeoutMs: 2_000,
     ...(extra.hostCodeView ? { hostCodeView: extra.hostCodeView } : {}),
+    ...(extra.packageAuthorization ? { packageAuthorization: extra.packageAuthorization } : {}),
   }
   return { globalRoot, projectDir, workspace, engine, seen, coordinator, operations, service: createHubViewService(deps) }
 }
@@ -294,6 +295,48 @@ describe("hub-view 三档状态(§2.5)", () => {
     expect(await of()).toMatchObject({ display: { state: "inapplicable", actions: ["details"] }, readiness: { connection: { kind: "inapplicable", reason: "not_git_repo" } } })
     w.engine.mcp.files = { status: "failed", error: "[codepuppy:spawn_failed] workspace" }
     expect((await of()).display.state).toBe("error")
+  })
+
+  // U-27: 「需要登录」 only when it really is — the service answers that it needs an account (`needs_auth`), or the package declares
+  // the account required and nobody signed in. An account the service only offers, unused, leaves a connected connector 已启用.
+  test("U-27 an account the service only offers is not 需要登录; a required one or a service that asks for one is", async () => {
+    let account = { required: false, authenticated: false, status: "connected" }
+    let componentId = ""
+    const w = await world("account", { packageAuthorization: async (packageId) => ({ ok: true, packageId, items: [{ kind: "mcp-oauth", componentId, prerequisiteId: "login", serviceName: "files", label: "files", ...account }] }) })
+    const files = installedPackages().find((pkg) => pkg.entries.some((item) => item.hostName === "files"))!.manifest.id
+    const of = async () => (await w.service.status({ directory: w.projectDir })).find((p) => p.packageId === files)!
+    componentId = (await of()).components[0]!.componentId
+    expect(await of()).toMatchObject({ display: { state: "enabled" }, readiness: { auth: { kind: "not_required" }, connection: { kind: "connected" } } })
+    w.engine.mcp.files = { status: "needs_auth", error: "MCP server \"files\" needs authorization" }
+    account = { ...account, status: "needs_auth" }
+    expect(await of()).toMatchObject({ display: { state: "needs_auth", actions: ["authorize"] }, readiness: { auth: { kind: "needs_auth" } } })
+    w.engine.mcp.files = { status: "connected" }
+    account = { required: true, authenticated: false, status: "connected" }
+    expect(await of()).toMatchObject({ display: { state: "needs_auth", actions: ["authorize"] }, readiness: { auth: { kind: "needs_auth" } } })
+    account = { required: true, authenticated: true, status: "connected" }
+    expect(await of()).toMatchObject({ display: { state: "enabled" }, readiness: { auth: { kind: "authenticated" } } })
+  })
+
+  // U-27: a connector that needs a key installs the same way from any source — on and shown 待配置 with 「连接」 until the key is
+  // saved. A catalog install used to land 已停用, so the user had to turn the switch on as well before 「连接」 appeared.
+  test("U-27 a catalog package that needs a key installs on and shows 待配置 until the key is saved", async () => {
+    const { catalogFixture, catalogWithPackages, producerArchive } = await import("../../test-fixtures/catalog-v2/fixture")
+    const { prepareCatalogPackage, commitCatalogPackage } = await import("./packages-store/catalog")
+    const { readPackageAuthorizationV1 } = await import("./package-admission")
+    const { savePackageConfiguration } = await import("./packages-store/configuration")
+    const manifest = catalogFixture().usable.find((item) => item.manifest.id === "package:github")!.manifest
+    expect(manifest.secrets.length).toBeGreaterThan(0)
+    let globalRoot = ""
+    const w = await world("needs-key", { packageAuthorization: (packageId) => readPackageAuthorizationV1(packageId, { root: () => globalRoot, userDataPath: userData, loadVerifiedCatalog: async () => ({ source: "none" }), advisoryGate: () => ({ allowed: true }) } as never) })
+    globalRoot = w.globalRoot
+    const prepared = await prepareCatalogPackage({ catalog: catalogWithPackages(manifest), packageId: manifest.id, fetchAsset: producerArchive })
+    expect(await commitCatalogPackage(userData, prepared, "global", "manual")).toMatchObject({ enabled: true })
+    const status = async () => (await w.service.status({ directory: w.projectDir })).find((p) => p.packageId === manifest.id)!
+    expect(await status()).toMatchObject({ enabled: true, display: { state: "needs_config", actions: ["configure", "get_api_key"] } })
+    expect(installedPackages().find((pkg) => pkg.manifest.id === manifest.id)!.entries.every((item) => item.enabled)).toBe(true)
+    await savePackageConfiguration(userData, { packageId: manifest.id, scope: "global", secrets: Object.fromEntries(manifest.secrets.map((need) => [need.id, "test-value"])) })
+    expect(await status()).toMatchObject({ enabled: true, readiness: { auth: { kind: "not_required" } } })
+    expect((await status()).display.state).not.toBe("needs_config")
   })
 
   test("#2000 a single-connector package is projected under its own display name, never the internal host name", async () => {
@@ -437,7 +480,7 @@ describe("hub-view 三档状态(§2.5)", () => {
     await record(w.globalRoot, { id: "cloud:html", kind: "cloud", name: "html" })
     for (const view of [await w.service.view(w.projectDir), await w.service.viewForAgent({ directory: w.projectDir })]) {
       for (const id of ["package:cloud-html", "cloud:html"])
-        expect(row(view.rows, id).priceNote).toBe("预留 US$1.00,按实际用量结算;失败时已产生的费用仍会结算。")
+        expect(row(view.rows, id).priceNote).toBe("按实际用量结算;失败时已产生的费用仍会结算。")
       expect(row(view.rows, "cloud:docs")).not.toHaveProperty("priceNote")
     }
   })

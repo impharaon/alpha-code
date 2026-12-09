@@ -19,7 +19,7 @@ import { pushToast } from "./Toast"
 import { createEffect, createMemo, createResource, createSignal, on, onCleanup, type Accessor } from "solid-js"
 // CLIENT subpath only — the v2 barrel pulls Node-only deps that break the renderer (see ADR-008).
 import { type EngineClient } from "../services/engine-client"
-import { authenticateMcp, createMcpControl, createMcpSignIns } from "../services/engine-mcp-signin"
+import { authenticateMcp, createMcpControl } from "../services/engine-mcp-signin"
 import type { ServerInfo } from "../sidebar/use-projects"
 import { isConnected, isDisabled, isPending, needsAuth } from "../extensions/use-extensions"
 import { catalog } from "../extensions/catalog-source"
@@ -122,7 +122,7 @@ export function BackgroundProblemWatcher(props: { server: Accessor<ServerInfo | 
     const shared = props.server()?.auth
     return shared
       ? shared.mcp.authenticate(directory, name)
-      : authenticateMcp(c.api, { name, directory, openLink: (url) => window.api.openLink(url), track: createMcpSignIns().track })
+      : authenticateMcp(c.api, { name, directory, openLink: (url) => window.api.openLink(url), track: () => () => {} })
   }
 
   /** 条目上的「登录」:在读出状态的那个目录里登录;没完成(用户自己取消除外)就让条目带着失败说明回到原处。 */

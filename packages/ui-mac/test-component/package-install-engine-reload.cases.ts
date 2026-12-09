@@ -325,7 +325,9 @@ let lastInstalls: { global?: Array<{ id: string }> } | undefined
 const call = async (channel: string, ...args: unknown[]): Promise<unknown> => {
   const handler = handlers.get(channel)
   if (!handler) throw new Error(`handler not registered: ${channel}`)
-  return handler({ sender: SENDER }, ...args)
+  // 与 Electron invoke 同一边界:参数与返回值按结构化克隆过 IPC。直接交引用时，渲染端 store 的 reconcile 会就地改写 main 的
+  // 共享常量(状态投影的 IDLE 被改成上一次的「正在生效」,此后每个空闲包都显示正在生效)。
+  return structuredClone(await handler({ sender: SENDER }, ...structuredClone(args)))
 }
 
 /** 到达 IPC 边界的安装意图。与 `centralCalls` 判**相等**:多出来的那一次就是绕过收口的那一次。 */
@@ -496,7 +498,7 @@ async function installBundleThroughUi(name: string): Promise<void> {
 // 判据
 // ═══════════════════════════════════════════════════════════════════════════════════════
 
-test("① MCP 包直接保存为停用,经数据层一次出站且不请求重载", async () => {
+test("① MCP 包直接装好,经数据层一次出站且不请求重载", async () => {
   setHubSection("connectors")
   await waitFor(() => expect(q(`[data-package-card="package:github"]`)).toBeInstanceOf(HTMLElement))
   const reloadsBefore = reloadRequests.length
@@ -507,15 +509,19 @@ test("① MCP 包直接保存为停用,经数据层一次出站且不请求重�
   expect(desktopIpcCalls).toEqual(desktopCalls)
   expect(reloadRequests.slice(reloadsBefore)).toEqual([])
   expect(disposeCalls).toBe(0)
+  // U-27(#2000):还缺密钥的包装好即开、在目录之上弹密钥框;这里取消,包留在「待配置」,密钥由 ② 在管理页填。
+  await waitFor(() => expect(q("[data-stage-api-key]")).toBeInstanceOf(HTMLElement))
+  click(q("[data-stage-cancel]"))
+  await waitFor(() => expect(q("[data-stage-api-key]")).toBeNull())
 })
 
 test("② MCP 包管理页保存密钥,不重装且不请求重载", async () => {
   await waitFor(() => expect(q(`[data-installed-package="package:github"] [data-more]`)).toBeInstanceOf(HTMLElement))
   click(q(`[data-installed-package="package:github"] [data-more]`))
   click(q('[data-menu-item="manage"]'))
-  await openSettingsTab()
-  await waitFor(() => expect(q('[data-package-secret]')).toBeInstanceOf(HTMLElement))
-  click(q('[data-package-secret]'))
+  // U-27(#2000):还缺密钥的包装好即开、显示待配置;未填的密钥在头部状态行「填写密钥」里填(账户段只留已填的,#1994 §4.3.3)。
+  await waitFor(() => expect(q('[data-stage-row="key"] [data-stage-action="configure"]')).toBeInstanceOf(HTMLElement))
+  click(q('[data-stage-row="key"] [data-stage-action="configure"]'))
   // #2000 UX-03:管理页的「填写 / 更换」打开安装后同一个密钥框,经 main 的 extensions-save-credentials 存。
   await waitFor(() => expect(q('[data-stage-api-key] input[type="password"]')).toBeInstanceOf(HTMLInputElement))
   const input = q<HTMLInputElement>('[data-stage-api-key] input[type="password"]')!

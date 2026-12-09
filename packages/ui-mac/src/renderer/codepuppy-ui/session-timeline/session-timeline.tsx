@@ -12,6 +12,7 @@ import { setSessionNetworkTier } from "../network-egress"
 // continueTurn(中断态续钮)接 composer 同一条会话发送入口(#652 起 = v1
 // session.promptAsync),不另建通道;写入面用同一个原生客户端。
 import { useServerSync } from "../../stores/engine-sync"
+import { subscribeRuntimeRecovery } from "../../runtime-recovery"
 import { mintMessageID } from "../../services/engine-client"
 import type { ProviderList } from "../../../shared/engine-types"
 import { useNavigate } from "@solidjs/router"
@@ -80,7 +81,10 @@ export function CodePuppySessionTimeline(props: CodePuppySessionTimelineProps = 
     if (!identity) return ""
     return `${identity.serverKey} ${identity.directory} ${identity.sessionID}`
   })
-  const sessionID = () => live.current()?.identity.sessionID
+  // 按值收成 memo:current() 在回合每换一个阶段、标题每改一次都重建快照,会话并没有换;
+  // 直接透传会让下面按会话 / 目录重读的东西(后台任务卡、模型显示名)在回答途中一遍遍清空重读。
+  const sessionID = createMemo(() => live.current()?.identity.sessionID)
+  const sessionDirectory = createMemo(() => live.current()?.identity.directory)
 
   const state = () => {
     const id = sessionID()
@@ -189,19 +193,29 @@ export function CodePuppySessionTimeline(props: CodePuppySessionTimelineProps = 
   }
 
   const navigate = useNavigate()
-  // 模型显示名:当前目录的服务商目录(随目录换)。
+  // 模型显示名:当前目录的服务商目录。换目录时清空重读;模型清单真的变了 —— 引擎为这个目录重新登记了目录(`catalog.updated`,
+  // 含 `model.updated`;这个目录的同步 store 记着次数,哪台引擎都一样)、main 的模型目录有更新、引擎换了一代并就绪(加服务商 /
+  // 自带 Key 会让引擎换代;上一次读取赶上引擎重启而失败也由它补上)—— 时原地重读、读到再替换,不先清空(不闪)。回合阶段不算。
   const [providers, setProviders] = createSignal<ProviderList | undefined>()
+  const [catalogRevision, setCatalogRevision] = createSignal(0)
+  const catalogChanged = () => setCatalogRevision((revision) => revision + 1)
+  const stopCatalog = window.api?.models?.subscribeCatalog?.(catalogChanged)
+  // 订阅那一刻 runtime-recovery 用微任务回放当前状态:那是现状不是变化,排在它后面的微任务之后的「就绪」才算数。
+  let replaying = true
+  const stopRuntime = subscribeRuntimeRecovery((state) => !replaying && state.status === "ready" && catalogChanged())
+  queueMicrotask(() => (replaying = false))
+  onCleanup(() => {
+    stopCatalog?.()
+    stopRuntime()
+  })
+  createEffect(on(sessionDirectory, () => setProviders(undefined)))
   createEffect(
-    on(
-      () => live.current()?.identity.directory,
-      (directory) => {
-        setProviders(undefined)
-        if (!directory) return
-        let stale = false
-        void sync.client.catalog.providers(directory).then((list) => !stale && setProviders(list), () => {})
-        onCleanup(() => (stale = true))
-      },
-    ),
+    on([sessionDirectory, catalogRevision, () => state()?.catalog], ([directory]) => {
+      if (!directory) return
+      let stale = false
+      void sync.client.catalog.providers(directory).then((list) => !stale && setProviders(list), () => {})
+      onCleanup(() => (stale = true))
+    }),
   )
   const displayNames: TimelineDisplayNames = {
     // `#1588` AC5:第一方模式由视图映射成档名;其余(用户自建的助手)照写原名。
@@ -293,6 +307,10 @@ export function CodePuppySessionTimeline(props: CodePuppySessionTimelineProps = 
       }
     },
     authenticateMcp: (name) => authenticatePackageMcp(sync, live.current()?.identity.directory, name),
+    connectorNeedsSignIn: (server) => {
+      const directory = live.current()?.identity.directory
+      return !!directory && sync.directory(directory).state.mcp[server]?.status === "needs_auth"
+    },
     // 子任务卡「打开子会话」:route-manifest 构 href 失败即放弃(fail-closed,不裸拼路径)。
     openSession: (childSessionID) => {
       const identity = live.current()?.identity

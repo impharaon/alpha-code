@@ -13,6 +13,7 @@ import { extIpc } from "../../extensions/ext-ipc"
 import { useExtensionStatus } from "../../extensions/extension-status-client"
 import { extensionStatusWord } from "../../extensions/extension-status-word"
 import type { ExtensionStatusProjectionV1 } from "../../../shared/extension-status-projection"
+import type { ServerInfo } from "../../sidebar/use-projects"
 import { installedEntries, type InstalledEntry } from "./installed"
 
 const CATEGORIES: ReadonlyArray<{ value: HubSection; label: string; icon: IconName }> = [
@@ -55,10 +56,19 @@ function EntryTail(props: { projection: ExtensionStatusProjectionV1 | undefined 
   )
 }
 
-export function ExtensionsSidebar(props: { projectDir?: string; onSearch: () => void; searchShortcut?: string }) {
+export function ExtensionsSidebar(props: { projectDir?: string; server?: () => ServerInfo | undefined; onSearch: () => void; searchShortcut?: string }) {
   const [installed, setInstalled] = createSignal<readonly InstalledEntry[]>([])
   const [failed, setFailed] = createSignal(false)
   const status = useExtensionStatus(() => props.projectDir)
+  // 连接器的状态变化(连上、要登录、启动失败)由引擎事件流报告,main 不另发变更:和右边的列表(use-extensions)读同一条流、
+  // 在同样的事件上重读,左栏与列表才是同一个词。
+  createEffect(() => {
+    const follow = props.server?.()?.events
+    if (!follow) return
+    onCleanup(follow((_directory, event) => {
+      if (event.type.startsWith("mcp") || event.type === "server.instance.disposed") void status.refresh()
+    }))
+  })
   // 晚到的旧读数不覆盖新读数(换项目时两次读并发)。
   let generation = 0
   const refresh = async () => {

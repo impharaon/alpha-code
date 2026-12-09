@@ -12,7 +12,7 @@ import type { EngineClient } from "../services/engine-client"
 import { streamEngineEvents } from "../services/engine-events"
 import { notifySseReconnected } from "../runtime-recovery"
 import { createApprovalEngine, createReceiptLedger, toPermissionRequest, toQuestion } from "../services/engine-approvals"
-import { authenticateMcp, createMcpControl, createMcpSignIns, toMcpElicitation } from "../services/engine-mcp-signin"
+import { authenticateMcp, createMcpControl, toMcpElicitation, windowMcpSignIns } from "../services/engine-mcp-signin"
 import { SCOPE_ANCESTRY_MAX_DEPTH } from "./session-tree"
 import { LOCATION_VIEW_RENEW_MS, LOCATION_VIEW_RPC } from "../../../../util/src/codepuppy-location-view"
 
@@ -201,7 +201,10 @@ export function createEngineSync(input: {
   const api = client.api
   const ledger = createReceiptLedger(createApprovalEngine(api))
   const mcpControl = createMcpControl(api)
-  const signIns = createMcpSignIns()
+  const signIns = windowMcpSignIns
+  /** 这份同步(这一个连接身份)的寿命:连接身份换掉、服务器整体卸下时结束;它发起的登录随之以「已取消」结束、撤出登录窗口。
+   *  只是停流(活动服务器换走)不算结束 —— 那时登录照样进行。 */
+  const lifetime = new AbortController()
   const children = new Map<string, Child>()
   const listeners = new Set<EngineSyncListener>()
   const [global, setGlobal] = createStore({ connected: false, projects: [] as Project[], sessionNotFound: undefined as { directory: string; sessionID: string } | undefined })
@@ -524,9 +527,21 @@ export function createEngineSync(input: {
     ledger,
     mcp: {
       ...mcpControl,
-      signIns: signIns.registry,
+      /** #2000 20c:登录交给窗口里唯一的登录窗口去办(失败时它留着给「重试」);这里拿到的是窗口关上时的结果。 */
       authenticate: (directory: string | undefined, name: string, signal?: AbortSignal) =>
-        authenticateMcp(api, { name, directory, signal, openLink: input.openLink ?? (() => {}), track: signIns.track }),
+        signIns.request({
+          name,
+          signal: signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal,
+          attempt: (hooks) =>
+            authenticateMcp(api, {
+              name,
+              directory,
+              signal: hooks.signal,
+              openLink: input.openLink ?? (() => {}),
+              onAttempt: hooks.onAttempt,
+              track: (entry) => (hooks.onSignIn({ url: entry.url, paste: entry.paste, complete: entry.complete }), () => {}),
+            }),
+        }),
     },
     global,
     start,
@@ -534,6 +549,8 @@ export function createEngineSync(input: {
     trackTree,
     view,
     dispose: () => (controller?.abort(), (controller = undefined), view(undefined)),
+    /** 这份同步不再用了(连接身份换掉、服务器卸下):停流,并结束它发起的登录。 */
+    end: () => (lifetime.abort(), controller?.abort(), (controller = undefined), view(undefined)),
     on(listener: EngineSyncListener) {
       listeners.add(listener)
       return () => void listeners.delete(listener)

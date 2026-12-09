@@ -154,7 +154,7 @@
   stroke-linecap: round;
 }
 
-/* ── 缩略图:56×56,左下角 18px 读取方式标记;点开看大图 ── */
+/* ── 缩略图:56×56,左下角 18px 读取方式标记;点开看大图(用户消息里的尺寸见文末) ── */
 .a-att-thumb-wrap {
   position: relative;
   display: inline-flex;
@@ -210,40 +210,25 @@
   height: 13px;
 }
 
-.a-att-lightbox {
-  position: absolute;
-  z-index: 30;
-  bottom: calc(100% + 8px);
-  left: 0;
-  box-sizing: border-box;
-  width: 300px;
-  padding: 8px;
-  border: 1px solid var(--a-border);
-  border-radius: var(--a-radius-lg);
-  background: var(--a-surface);
-  box-shadow: var(--a-shadow-lg);
-}
-.a-att-lightbox img {
-  display: block;
-  width: 100%;
-  max-height: 360px;
-  object-fit: contain;
-  border-radius: 6px;
-}
-.a-att-lightbox-meta {
+/* 看大图:设计系统对话框(宽档)里整张图按原比例完整显示,随窗口收放;176px 是对话框标题栏、正文内边距、
+   像素说明行与上下各约 20px 的留白,保证对话框整个落在窗口里。 */
+.a-att-viewer {
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  padding: 6px 2px 0;
-  font-size: var(--a-text-xs);
-  color: var(--a-text-tertiary);
+  align-items: center;
+  gap: 8px;
+  margin: 0;
 }
-.a-att-lightbox-meta b {
-  overflow: hidden;
-  font-weight: 500;
-  color: var(--a-text);
-  white-space: nowrap;
-  text-overflow: ellipsis;
+.a-att-viewer img {
+  display: block;
+  max-width: 100%;
+  max-height: calc(100vh - 176px);
+  border-radius: var(--a-radius-md);
+}
+.a-att-viewer figcaption {
+  font-size: var(--a-text-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--a-text-tertiary);
 }
 
 /* ── 用户消息上方:靠右,先图片后文件;卡放在 --a-surface 上,不进气泡 ── */
@@ -262,18 +247,22 @@
   justify-content: flex-end;
   width: 100%;
 }
+/* 缩略图随图片的长宽比:整张图完整显示,一张时不超过 240×180,多张时每张不超过 104×104(不放大小图)。 */
 .a-tl-attach-thumbs .a-att-thumb {
-  width: 104px;
-  height: 104px;
+  width: auto;
+  height: auto;
   border-radius: var(--a-radius-lg);
 }
-.a-tl-attach-thumbs .a-att-thumb[data-large] {
-  width: 240px;
-  height: 180px;
+.a-tl-attach-thumbs .a-att-thumb img {
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: 104px;
+  max-height: 104px;
 }
-.a-tl-attachments .a-att-lightbox {
-  left: auto;
-  right: 0;
+.a-tl-attach-thumbs .a-att-thumb[data-large] img {
+  max-width: 240px;
+  max-height: 180px;
 }
 .a-tl-attach.a-att-card {
   width: 248px;

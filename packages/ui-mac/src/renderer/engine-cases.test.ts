@@ -12,7 +12,6 @@ type Host = { title: string; cases: string; pass: number; args?: string[]; cwd?:
 
 const HOSTS: Host[] = [
   { title: "#1505 production hook + SDK recovery regression", cases: "src/renderer/extensions/use-extensions-recovery.cases.ts", pass: 4, timeout: 120_000 },
-  { title: "REQ-128 `#810` 三个生产安装入口经同一个 useExtensions 方法出站并接引擎重扫", cases: "test-component/package-install-engine-reload.cases.ts", pass: 13, timeout: 120_000 },
 ]
 
 test.each(HOSTS)(

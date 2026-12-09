@@ -20,14 +20,18 @@
 set -uo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
-# PR 门只跑共享 affected-tests 选中的 fast / integration;--full 包含 scenario。
+# PR 门只跑共享 affected-tests 选中的 fast / integration;--full 包含 scenario;
+# --static 只跑确定性静态步与跨包普查测试(lane 交回前、整合器每合一路后,见下方 static_check)。
 full=0
+static=0
 for arg in "$@"; do
   case "$arg" in
     --full) full=1 ;;
-    *) echo "usage: bin/check [--full]" >&2; exit 2 ;;
+    --static) static=1 ;;
+    *) echo "usage: bin/check [--full | --static]" >&2; exit 2 ;;
   esac
 done
+[ $((full + static)) -le 1 ] || { echo "usage: bin/check [--full | --static]" >&2; exit 2; }
 export CODEPUPPY_TEST_FULL="$full"
 
 # [9/14] 的输入(I-06):「新建的 worktree 能不能跑出可信 typecheck」只随这几样变 —— bootstrap 与它的判据脚本、依赖清单与锁、
@@ -52,7 +56,7 @@ worktree_bootstrap_inputs_changed() {
   awk '/^(\+\+\+|---) /{next} /^[+-]/ && !/^[+-][[:space:]]*"version":/{found=1} END{exit !found}' <<<"$diff"
 }
 bootstrap_probe=1
-if [ "$full" -eq 0 ] && ! worktree_bootstrap_inputs_changed; then
+if [ "$static" -eq 1 ] || { [ "$full" -eq 0 ] && ! worktree_bootstrap_inputs_changed; }; then
   bootstrap_probe=0
 fi
 
@@ -128,6 +132,112 @@ unverified=0
 # 结果不好看」。把后者塞进前者会让总结行说出一句假话(「没检查」vs「检查了,超了」)。
 warned=0
 
+terminate_probe() {
+  local pid="$1" child
+  # probe 函数 → bash 脚本 → bun 可以有多层;只沿本次探针的子进程树从叶子收起。
+  for child in $(pgrep -P "$pid" 2>/dev/null); do terminate_probe "$child"; done
+  pkill -TERM -P "$pid" 2>/dev/null || true
+  kill -TERM "$pid" 2>/dev/null || true
+}
+
+# [4/14] 的命令表:全量门与 --static 共用这一份。
+# REQ-027:flag 必须在 `run` 之后 —— `bun --cwd X run Y` 在 bun 1.3.x 打印 usage 后静默退出 0(不执行脚本)。
+typecheck_packages() {
+  bun run --cwd packages/codepuppy-contracts-consumer typecheck \
+    && bun run --cwd packages/ext typecheck \
+    && bun run --cwd packages/ui-mac typecheck \
+    && bun run --cwd packages/plugin typecheck \
+    && bun run --cwd packages/core typecheck \
+    && bun run --cwd packages/schema typecheck
+}
+
+# [14/14] 的三档退出码(说明见该步):0 在基准内 / 2 闸响了不拦(记 warned)/ 其余 = 登记簿或度量作废。
+module_size_gate() {
+  local rc=0
+  bash scripts/assert-module-size.sh || rc=$?
+  case "$rc" in
+  0) echo "    ✓ 模块体积:棘轮全部在基线内,本分支改动里没有超阈值的文件" ;;
+  2) warned=1 ;; # 脚本自己点名了;不拦 push,但总结行不许再说「全绿」
+  *) echo "    ✗ 模块体积登记簿/度量作废 —— 登记的路径不存在、行格式非法、数不出行数,或**登记只做了一半**(抬了 tree 行却没改树下那个 file 行,#1435)。逐条点名在上面"; return 1 ;;
+  esac
+}
+
+# ── `bin/check --static`(owner 2026-12-09「三条都做，现在就做」)────────────────────────────
+# lane 交回前、整合器每合一路后跑的快门:只跑确定性、离线、不起引擎、不开浏览器的那几步(命令与全量门同一份),
+# 外加跨包普查测试。0.3.6 集成期 9 处逃逸里有 5 处它在 lane 上就能拦下:守卫在测试选择器之外;权威登记簿
+# (ext 里,管全仓测试标题)、执行文件读点登记(ui-mac 里,管 ext/core 源码)与旧名扫描(ui-mac 里,管全仓第一方路径)
+# 住在一个包里、管的是别的包,按包挑测试的 lane 恰好漏掉它们。
+# 不跑 affected-tests、不跑 [9]/[10]/[11]/[13] 探针、不 fetch(守卫比对本地 origin/alpha 与 origin/dev)。
+# 每步打印耗时,末尾一张汇总;任何一步红 ⇒ 非零退出并点名。全量门(无参数 / --full)不受本段影响。
+STATIC_CENSUS_EXT=(src/policy/authority-registry.test.ts)
+STATIC_CENSUS_UI_MAC=(src/main/execution-file-sites.test.ts src/main/old-name-scan.test.ts src/main/north-star-guard.test.ts)
+census_tests() {
+  local rc=0
+  bash scripts/bun-test-floor.sh "${#STATIC_CENSUS_EXT[@]}" packages/ext "${STATIC_CENSUS_EXT[@]}" || rc=1
+  bash scripts/bun-test-floor.sh "${#STATIC_CENSUS_UI_MAC[@]}" packages/ui-mac --parallel "${STATIC_CENSUS_UI_MAC[@]}" || rc=1
+  return "$rc"
+}
+static_now() { perl -MTime::HiRes=time -e 'printf "%.2f", time'; }
+static_since() { perl -e 'printf "%.1f", $ARGV[1] - $ARGV[0]' "$1" "$(static_now)"; }
+static_summary=()
+# <标记> <秒> <标签>:记进末尾汇总;✗ ⇒ fail=1。
+static_record() {
+  [ "$1" = ✓ ] || fail=1
+  echo "    $1 ${2}s"
+  static_summary+=("$(printf '%s %6ss  %s' "$1" "$2" "$3")")
+}
+# <标签> <命令…>:打印标签、跑命令、按退出码与耗时记一行。
+static_step() {
+  local label="$1" t0 rc=0
+  shift
+  echo "▶ $label"
+  t0="$(static_now)"
+  "$@" || rc=$?
+  if [ "$rc" -eq 0 ]; then static_record ✓ "$(static_since "$t0")" "$label"; else static_record ✗ "$(static_since "$t0")" "$label"; fi
+}
+static_check() {
+  local started census_label census_rc=0 census_secs
+  started="$(static_now)"
+  # 普查测试是最慢的一段(north-star-guard.test.ts 起几十个临时 git 仓,单文件约 17s),与下面的串行步重叠跑;
+  # 输出写进临时文件,在汇合处整块打印,耗时记的是它自己的墙钟。中途退出时沿子进程树收掉它。
+  census_label="[static] cross-package census tests (authority registry, execution file sites, old names, north-star guard)"
+  # 退出时 trap 还要用它们 ⇒ 全局变量(函数的 local 到那时已经没了)。
+  static_census_log="$(mktemp)"
+  ( t0="$(static_now)"; rc=0; census_tests || rc=$?; static_since "$t0" >"$static_census_log.secs"; exit "$rc" ) >"$static_census_log" 2>&1 &
+  static_census_pid=$!
+  trap 'terminate_probe "$static_census_pid"; wait "$static_census_pid" 2>/dev/null; rm -f "$static_census_log" "$static_census_log.secs"' EXIT
+  static_step "[1/14] north-star guard (zero upstream edits; local origin refs, no fetch)" bash scripts/north-star-guard.sh --no-fetch
+  static_step "[3/14] no literal NUL bytes in version-controlled files" docs_gate_nul
+  static_step "[4/14] typecheck (contracts-consumer + ext + ui-mac + plugin + core + schema)" typecheck_packages
+  static_step "[5/14] contract vendor lock (contracts-consumer check:vendor)" bun run --cwd packages/codepuppy-contracts-consumer check:vendor
+  static_step "[6/14] frontend design-system gate" bun scripts/assert-frontend-design-system.ts
+  static_step "[7/14] seed assets present" bash scripts/assert-seed-assets.sh
+  static_step "[8/14] docs gate (relative-link validity in changed Markdown)" docs_gate_links
+  static_step "[12/14] context-injection inventory --check" bun packages/ext/scripts/context-injection-inventory.ts --check
+  static_step "[14/14] module size ratchet" module_size_gate
+  echo "▶ $census_label(与上面各步同时跑)"
+  wait "$static_census_pid" || census_rc=$?
+  cat "$static_census_log"
+  census_secs="$(cat "$static_census_log.secs" 2>/dev/null)"
+  if [ "$census_rc" -eq 0 ]; then static_record ✓ "${census_secs:-?}" "$census_label"; else static_record ✗ "${census_secs:-?}" "$census_label"; fi
+  echo
+  echo "── bin/check --static: $(static_since "$started")s ──"
+  printf '   %s\n' "${static_summary[@]}"
+  if [ "$fail" -ne 0 ]; then
+    echo "❌ static check failed — 上面标 ✗ 的步骤红了。"
+    return 1
+  fi
+  if [ "$warned" -ne 0 ]; then
+    echo "⚠️  static check passed, but [14/14] 闸响了(模块体积超基线/超阈值,逐条点名在上面)。"
+  else
+    echo "✅ static check green — 这不是 PR 门:affected-tests 与探针没有跑。"
+  fi
+}
+if [ "$static" -eq 1 ]; then
+  static_check
+  exit $?
+fi
+
 # 串行 [1]–[3]:短静态守卫按顺序打印诊断,在昂贵的编译/测试前给出树与输入的结论。
 echo "▶ [1/14] north-star guard (zero upstream edits)"
 # `#889`:守卫本体住在 scripts/north-star-guard.sh —— 内联时它一个判据都没有(断言 shell
@@ -153,7 +263,7 @@ docs_gate_nul || fail=1
 
 # 串行 [4]:逐包 typecheck 限制同时常驻的编译器内存,完成后再让测试 worker 占用机器。
 echo "▶ [4/14] typecheck (alpha packages: contracts-consumer + ext + ui-mac + plugin + core + schema)"
-# REQ-027:flag 必须在 `run` 之后 —— `bun --cwd X run Y` 在 bun 1.3.x 打印 usage 后静默退出 0(不执行脚本)。
+# 命令表在上面的 typecheck_packages(与 --static 共用)。
 # `#1134`:opencode 也在这里。它是上游包,但 alpha 自有的判据文件(ADR-043 谓词:不在 origin/dev
 # 里 ∧ 自报家门)住在它的 test/ 下,而该包的 tsconfig **不排除** *.test.ts / *.cases.ts ⇒ 那些文件
 # 是被 typecheck 的;此前没有任何门跑这个包的 typecheck,于是 15 条真红在 alpha 上活了一整天,
@@ -164,12 +274,7 @@ echo "▶ [4/14] typecheck (alpha packages: contracts-consumer + ext + ui-mac + 
 # `#1664`:OpenCode 2 没有 packages/opencode,它的位置换成 packages/plugin —— ext 与 ui-mac 编译依赖
 # `@opencode/plugin`,接口冻结 I6 把一个 Code Puppy 自有的契约模块放在它的 src/ 下;往那个文件注入
 # 已知类型错误,该包 typecheck 当场红(TS2322),不是安慰剂。
-if bun run --cwd packages/codepuppy-contracts-consumer typecheck \
-  && bun run --cwd packages/ext typecheck \
-  && bun run --cwd packages/ui-mac typecheck \
-  && bun run --cwd packages/plugin typecheck \
-  && bun run --cwd packages/core typecheck \
-  && bun run --cwd packages/schema typecheck; then
+if typecheck_packages; then
   echo "    ✓ typecheck"
 else
   echo "    ✗ typecheck failed"; fail=1
@@ -221,13 +326,6 @@ if [ -z "${GATE_REPORT_DIR:-}" ]; then
 fi
 export GATE_REPORT_DIR
 probe_pids=()
-terminate_probe() {
-  local pid="$1" child
-  # probe 函数 → bash 脚本 → bun 可以有多层;只沿本次探针的子进程树从叶子收起。
-  for child in $(pgrep -P "$pid" 2>/dev/null); do terminate_probe "$child"; done
-  pkill -TERM -P "$pid" 2>/dev/null || true
-  kill -TERM "$pid" 2>/dev/null || true
-}
 cleanup() {
   # 非交互 bash 的后台作业忽略 SIGINT;父进程退出时显式终止每个探针及其直接子进程。
   for pid in ${probe_pids[@]+"${probe_pids[@]}"}; do
@@ -446,14 +544,7 @@ echo "▶ [14/14] 模块体积棘轮 + 阈值告警 (#1289)"
 # **登记只做了一半**:抬了 tree 行却没改树下那个 file 行(`#1381` 就这么漏了三个月)。
 # 判据本体:packages/ui-mac/src/main/module-size-ratchet.test.ts(反向用例:把登记文件加长到
 # 超基线,闸必须响并点名;每条都带控制组证明夹具测得出已知的坏)。
-bash scripts/assert-module-size.sh
-module_size_rc=$?
-case "$module_size_rc" in
-0) echo "    ✓ 模块体积:棘轮全部在基线内,本分支改动里没有超阈值的文件" ;;
-2) warned=1 ;; # 脚本自己点名了;不拦 push,但总结行不许再说「全绿」
-*) echo "    ✗ 模块体积登记簿/度量作废 —— 登记的路径不存在、行格式非法、数不出行数,或**登记只做了一半**(抬了 tree 行却没改树下那个 file 行,#1435)。逐条点名在上面"; fail=1 ;;
-esac
-unset module_size_rc
+module_size_gate || fail=1
 
 # 汇总必须等所有后台探针结束:任何真实失败仍拦门,未验证仍进入第三档,没有静默丢掉的状态。
 for i in "${!probe_steps[@]}"; do

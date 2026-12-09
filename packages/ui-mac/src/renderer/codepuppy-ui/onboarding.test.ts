@@ -119,7 +119,7 @@ describe("首次引导卡 #onboarding", () => {
   })
 
   // U12:过去引导卡只是一层遮罩 —— 读屏不知道这是对话框,Tab 会跑到遮罩后面看不见的页面上。
-  test("U12 引导卡是模态对话框:有名字与说明,页面其余部分对读屏隐藏,焦点出不去;Esc 与点遮罩不收起", async () => {
+  test("U12 引导卡是模态对话框:有名字与说明,页面其余部分对读屏隐藏,焦点出不去;点遮罩不收起,Esc 收起并记住", async () => {
     const behind = document.createElement("button")
     behind.textContent = "遮罩后面的按钮"
     document.body.append(behind)
@@ -134,15 +134,16 @@ describe("首次引导卡 #onboarding", () => {
     behind.focus()
     await flush()
     expect(dialog.contains(document.activeElement), "焦点跑出了引导卡").toBe(true)
-    document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))
     document.querySelector("[data-codepuppy-onboarding]")!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }))
     await flush()
     expect(card()).not.toBeNull()
     expect(localStorage.getItem("codepuppy.onboarding.done")).toBeNull()
-    // 开着时是强模态(右栏原生预览让位);跳过后放开。
+    // 开着时是强模态(右栏原生预览让位);Esc 收起(与「跳过」一样记住,不再弹)后放开。
     expect(runtime.modalPresent()).toBe(true)
-    card()!.querySelector<HTMLButtonElement>(".a-ob-skip")!.click()
+    document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))
     await flush()
+    expect(card(), "Esc 没有收起引导卡").toBeNull()
+    expect(localStorage.getItem("codepuppy.onboarding.done")).toBe("1")
     expect(runtime.modalPresent()).toBe(false)
   })
 

@@ -4,8 +4,9 @@ import { posix, join } from "node:path"
 import { readdir, lstat, readFile, readlink } from "node:fs/promises"
 import { gunzip } from "node:zlib"
 import { readMarketplace, convertPluginTree, convertMcpServerDefinition, PLUGIN_NPM_REGISTRY } from "@codepuppy/kernel"
-import type { Capture, CommandPluginSource, ConnectorSetup, Json, LinkedNode, MarketplaceEntry, Source, TreeNode, PluginPackageV2, Text } from "@codepuppy/kernel"
-import { canonicalJson, pluginRelativePath } from "@codepuppy/kernel"
+import type { Capture, CommandPluginSource, ConnectorSetup, ConvertedPlugin, Json, LinkedNode, MarketplaceEntry, Source, TreeNode, PluginPackageV2, Text } from "@codepuppy/kernel"
+import { canonicalJson, parseImageReference, pinContainerImages, pluginRelativePath, type ConnectorApp, type Sha256 } from "@codepuppy/kernel"
+import type { DockerStateV1 } from "./container-connectors"
 import { catalogPackageDigest } from "./catalog-package-digest"
 import type { CommandSourceBinding } from "../shared/installed-plugin-package"
 import { ONE_LOCAL_CONNECTOR_NEEDED, sourceCommandFailure, type ConnectorDeclarationV1, type CreatedPluginDraftV1, type InstallConnectsV1, type InstallSourceRefV1 } from "../shared/plugin-install"
@@ -15,6 +16,7 @@ import type { PackageGraphAnnotationsV1 } from "../shared/plugin-install"
 
 import { PLUGIN_SOURCE_REQUEST_TIMEOUT_MS, PLUGIN_SOURCE_DEADLINE_MS } from "../shared/plugin-source-timing"
 import { CODEPUPPY_GITHUB_RELAY_HOST } from "../shared/codepuppy-config"
+import { pluginMcpLoopback } from "@opencode/util/codepuppy-plugin-mcp"
 
 export type PluginSourceIdV1 = "catalog" | "claude-marketplace" | "codex-marketplace" | "opencode-npm" | "mcp-registry"
 export type SourceStatusV1 =
@@ -33,22 +35,49 @@ export type CandidateV1 = {
   setup?: ConnectorSetup
   /** #2000: the loopback ports on this Mac its local connector reaches (an app add-on's server), as the package declares. */
   loopbackPorts?: number[]
+  /** Revision 7: the app (by bundle ID) whose own open endpoints its local connector reaches while it runs. */
+  appEndpoints?: ConnectorApp
+  /** Revision 7: its local connector is this container image (not pinned yet when searched). */
+  container?: { image: string }
   upstream: { repository?: string; commit?: string; path?: string; serverName?: string; version?: string; npm?: string }
 }
 /**
  * #2000: `runs` / `needsLogin` read from the package install would produce, and the `setup` and `loopbackPorts` its local
  * connector declares; a package with no entries says none of them.
  */
-export function candidateRuntime(pkg: Pick<PluginPackageV2, "entries" | "secrets">): Pick<CandidateV1, "runs" | "needsLogin" | "setup" | "loopbackPorts"> {
+export function candidateRuntime(pkg: Pick<PluginPackageV2, "entries" | "secrets">): Pick<CandidateV1, "runs" | "needsLogin" | "setup" | "loopbackPorts" | "appEndpoints" | "container"> {
   if (!pkg.entries.length) return {}
-  const hosted = pkg.entries.some((entry) => entry.kind === "cloud" || (entry.kind === "mcp" && entry.transport !== "stdio"))
-  const login = pkg.secrets.length > 0 || pkg.entries.some((entry) => entry.kind === "mcp" && entry.transport !== "stdio" && !!entry.oauth && entry.oauth.required)
+  // #2000 C5: an http / sse connector at this Mac's loopback address is an app's own local server, so it runs here.
+  const hosted = pkg.entries.some((entry) => entry.kind === "cloud" || (entry.kind === "mcp" && entry.transport !== "stdio" && !loopbackPort(entry)))
   const local = pkg.entries.flatMap((entry) => (entry.kind === "mcp" && entry.transport === "stdio" ? [entry] : []))
   const setup = local.find((entry) => entry.setup)?.setup
-  const ports = local.find((entry) => entry.loopbackPorts?.length)?.loopbackPorts
-  return { runs: hosted ? "cloud" : "local", needsLogin: login, ...(setup ? { setup } : {}), ...(ports ? { loopbackPorts: [...ports] } : {}) }
+  const server = pkg.entries.map(loopbackPort).find((port) => port !== undefined)
+  const ports = local.find((entry) => entry.loopbackPorts?.length)?.loopbackPorts ?? (server ? [server] : undefined)
+  const app = local.find((entry) => entry.appEndpoints)?.appEndpoints
+  const container = local.find((entry) => entry.container)?.container
+  return { runs: hosted ? "cloud" : "local", needsLogin: packageNeeds(pkg).length > 0, ...(setup ? { setup } : {}), ...(ports ? { loopbackPorts: [...ports] } : {}), ...(app ? { appEndpoints: { bundleId: app.bundleId } } : {}), ...(container ? { container: { image: container.image } } : {}) }
 }
-export type SourceSearchResultV1 = { searchId: string; query: string; sources: SourceStatusV1[]; candidates: CandidateV1[] }
+/**
+ * U-27: what a package needs from the user before it works — the search result and the install card both read this. A key it
+ * declares, or an account it declares required; an account the service only offers is not a need (after install, the status
+ * says 需要登录 when the service asks for one).
+ */
+function packageNeeds(pkg: Pick<PluginPackageV2, "entries" | "secrets">): InstallSubjectNeedV1[] {
+  return [
+    ...(pkg.entries.some((entry) => entry.kind === "mcp" && entry.transport !== "stdio" && !!entry.oauth && entry.oauth.required) ? ["sign-in" as const] : []),
+    ...(pkg.secrets.length > 0 ? ["key" as const] : []),
+  ]
+}
+/** #2000 C5: the port of an http / sse connector whose literal address is this Mac's loopback; undefined for any other entry. */
+function loopbackPort(entry: PluginPackageV2["entries"][number]): number | undefined {
+  if (entry.kind !== "mcp" || entry.transport === "stdio" || !entry.url.every((part) => typeof part === "string")) return
+  const text = entry.url.join("")
+  const url = URL.canParse(text) ? new URL(text) : undefined
+  return url && pluginMcpLoopback(url) ? Number(url.port) || (url.protocol === "https:" ? 443 : 80) : undefined
+}
+export type { DockerStateV1 }
+/** `docker` (DESIGN-connector-local-reach C-1/C-2): given only when a candidate runs in a container — main's Docker state now. */
+export type SourceSearchResultV1 = { searchId: string; query: string; sources: SourceStatusV1[]; candidates: CandidateV1[]; docker?: DockerStateV1 }
 export const PLUGIN_SOURCE_ORDER: readonly PluginSourceIdV1[] = ["catalog", "claude-marketplace", "codex-marketplace", "opencode-npm", "mcp-registry"]
 export function allPluginSourcesSucceeded(sources: readonly SourceStatusV1[] | undefined): boolean {
   return !!sources && sources.every((source) => source.status === "ok") &&
@@ -125,6 +154,10 @@ export type InstallSubjectV1 = {
 export type { InstallConnectsV1 }
 /** #2000: what an install call names — a main-issued, catalog or coordinate ID, or the user's own plugin draft. */
 export type InstallRefV1 = string | { kind: "created"; draft: CreatedPluginDraftV1 }
+/** The key an install ref's plan is held (and released) under: its ID, or the user's own plugin draft's content. */
+export function installRefKey(ref: InstallRefV1): string {
+  return typeof ref === "string" ? ref : "created:" + createHash("sha256").update(canonicalJson(ref.draft)).digest("hex")
+}
 /**
  * #2000: what an assistant's install call (hub_install / hub_create) states besides its ref: a declaration for the package's one
  * local connector, and where it installs. The hub's own installs pass none.
@@ -134,19 +167,36 @@ export type InstallCallV1 = { connector?: ConnectorDeclarationV1; scope?: Packag
 export function installPlanned(source: ResolvedInstallSourceV1): boolean {
   return source.kind === "catalog" ? source.packageDigest !== undefined : source.plan !== undefined && (source.plan.kind === "package" || source.plan.packageDigest !== undefined)
 }
-/** #2000: every (connector, port) an install would grant is on a line of the approved card. */
+/**
+ * #2000: everything an install would let a local connector reach is on a line of the approved card of the same kind — each
+ * (connector, port); the app by bundle ID (its name is main's display value); the container image exactly.
+ */
 export function shownCovers(shown: readonly InstallConnectsV1[], granted: readonly InstallConnectsV1[]): boolean {
-  return granted.every((line) => line.ports.every((port) => shown.some((seen) => seen.name === line.name && seen.ports.includes(port))))
+  return granted.every((line) =>
+    line.kind === "ports" ? line.ports.every((port) => shown.some((seen) => seen.kind === "ports" && seen.name === line.name && seen.ports.includes(port)))
+      : line.kind === "app" ? shown.some((seen) => seen.kind === "app" && seen.bundleId === line.bundleId)
+        : shown.some((seen) => seen.kind === "container" && seen.image === line.image))
 }
 /** #2000: an install source main can commit — a catalog ID, or a candidate / own plugin, planned or not. */
 export type ResolvedInstallSourceV1 = Exclude<InstallSourceRefV1, { kind: "folder" }>
 /**
  * #2000 (owner 2026-12-08): every local connector of a package that is granted loopback ports — each line names the app its setup
- * names, else the package when it is the package's only local connector, else the connector itself.
+ * names, else the package when it is the package's only local connector, else the connector itself. Revision 7 adds a line per
+ * connector for the app whose endpoints it reaches (named as main read it from the installed bundle, `appNames`, else the bundle
+ * ID) and for the container image it runs.
  */
-export function packageConnects(pkg: Pick<PluginPackageV2, "entries">, name: string): InstallConnectsV1[] {
+export function packageConnects(pkg: Pick<PluginPackageV2, "entries">, name: string, appNames: ReadonlyMap<string, string>): InstallConnectsV1[] {
   const local = pkg.entries.flatMap((entry) => (entry.kind === "mcp" && entry.transport === "stdio" ? [entry] : []))
-  return local.flatMap((entry) => (entry.loopbackPorts?.length ? [{ name: entry.setup?.app?.name ?? (local.length === 1 ? name : entry.sourceName), ports: [...entry.loopbackPorts] }] : []))
+  // #2000 C5: an app's own local server (an http / sse connector at this Mac's loopback address) is reached on its URL's port.
+  const servers = pkg.entries.flatMap((entry) => { const port = loopbackPort(entry); return port && entry.kind === "mcp" ? [{ entry, port }] : [] })
+  return [
+    ...local.flatMap((entry): InstallConnectsV1[] => [
+      ...(entry.loopbackPorts?.length ? [{ kind: "ports" as const, name: entry.setup?.app?.name ?? (local.length === 1 ? name : entry.sourceName), ports: [...entry.loopbackPorts] }] : []),
+      ...(entry.appEndpoints ? [{ kind: "app" as const, bundleId: entry.appEndpoints.bundleId, name: appNames.get(entry.appEndpoints.bundleId) ?? entry.appEndpoints.bundleId }] : []),
+      ...(entry.container ? [{ kind: "container" as const, image: entry.container.image }] : []),
+    ]),
+    ...servers.map(({ entry, port }): InstallConnectsV1 => ({ kind: "ports" as const, name: local.length + servers.length === 1 ? name : entry.sourceName, ports: [port] })),
+  ]
 }
 /**
  * #2000: a declaration goes on the package's one local connector entry, so the installed launch — and only that launch — is granted
@@ -159,15 +209,20 @@ export function declareConnector<T extends { package: PluginPackageV2 }>(convert
     ...entry,
     ...(connector.loopbackPorts ? { loopbackPorts: [...connector.loopbackPorts] } : {}),
     ...(connector.setup ? { setup: connector.setup } : {}),
+    ...(connector.appEndpoints ? { appEndpoints: { bundleId: connector.appEndpoints.bundleId } } : {}),
   })
   return { ...converted, package: { ...converted.package, entries } }
 }
 type PlannedPackage = { package: PluginPackageV2; capture: Capture; runtimeIdentity?: string; publisher?: CandidateV1["publisher"] }
+/** DESIGN-connector-local-reach §4.2: the pinned, declared package a card's plan commits, as the install transaction takes it. */
+export type PlannedInstallV1 = ConvertedPlugin & PlannedPackage & { commandSource?: Omit<CommandSourceBinding, "identity"> }
 /** #2000: what an install plan reads besides the converted package: the catalog's run identities and the installed declaration. */
 export type InstallPlanReads<T extends PlannedPackage> = {
   catalogComparisons(name: string, requestId?: string): Promise<readonly { catalogId: string; runtimeIdentity: string }[]>
   /** The declaration the installed package this install replaces (same package, same scope) gives its one local connector. */
   installed?(converted: T, scope: PackageScope): ConnectorDeclarationV1 | undefined
+  /** DESIGN-connector-local-reach §4.2: an image reference's manifest digest, through the policy proxy; rejects with a PinError. */
+  pinImage?(reference: string): Promise<Sha256>
 }
 /**
  * #2000: the one install plan of a candidate or the user's own plugin. A package whose run identity is a catalog listing's installs as
@@ -179,6 +234,7 @@ export async function planConvertedInstall<T extends PlannedPackage>(reads: Inst
   Promise<{ kind: "catalog"; catalogId: string } | { kind: "package"; converted: T; connector?: ConnectorDeclarationV1; packageDigest: string } | { kind: "refused"; detail: string }> {
   const listing = converted.runtimeIdentity ? (await reads.catalogComparisons(converted.package.name, requestId)).find((item) => item.runtimeIdentity === converted.runtimeIdentity)?.catalogId : undefined
   if (listing) return { kind: "catalog", catalogId: listing }
+  converted = await pinnedImages(reads, converted)
   const inherited = reads.installed?.(converted, scope)
   const declaration = inherited || connector ? { ...inherited, ...connector } : undefined
   const declared = declaration ? declareConnector(converted, declaration) : converted
@@ -186,20 +242,25 @@ export async function planConvertedInstall<T extends PlannedPackage>(reads: Inst
   // Only an inherited declaration and no single local connector to keep it on: the package installs as it is.
   return connector ? { kind: "refused", detail: ONE_LOCAL_CONNECTOR_NEEDED } : { kind: "package", converted, packageDigest: catalogPackageDigest(converted.package) }
 }
+/** DESIGN-connector-local-reach §4.2: each container image not pinned yet takes its digest now; the plan is built on the pinned package. */
+async function pinnedImages<T extends PlannedPackage>(reads: InstallPlanReads<T>, converted: T): Promise<T> {
+  const unpinned = [...new Set(converted.package.entries.flatMap((entry) => (entry.kind === "mcp" && entry.transport === "stdio" && entry.container && !parseImageReference(entry.container.image)?.digest ? [entry.container.image] : [])))]
+  if (!unpinned.length) return converted
+  const pin = reads.pinImage ?? (() => Promise.reject(new Error("container image not pinned")))
+  const pins = new Map(await Promise.all(unpinned.map(async (image) => [image, await pin(image)] as const)))
+  return { ...converted, package: pinContainerImages(converted.package, pins) }
+}
 export type InstallSubjectPublisherV1 = "codepuppy" | "official" | "community"
 const INSTALL_SUBJECT_PUBLISHERS: readonly InstallSubjectPublisherV1[] = ["codepuppy", "official", "community"]
 export type InstallSubjectContentsV1 = { connectors?: number; skills?: number; agents?: number; commands?: number; tools?: number }
 export type InstallSubjectNeedV1 = "sign-in" | "key"
-/** 目录包里会装上的连接器 / 技能 / 助手 / 命令与它列出的工具数,装完要登录还是要填密钥,以及出品方;读不到包 ⇒ 不写。 */
-function catalogInstallFacts(pkg: CatalogContents | undefined): Pick<InstallSubjectV1, "contents" | "needs" | "publisher"> {
+/** 安装计划里那份包(目录包,或任一来源转换来的包)会装上的连接器 / 技能 / 助手 / 命令与它列出的工具数,装完要登录还是要填密钥,以及出品方;读不到包 ⇒ 不写。 */
+function packageInstallFacts(pkg: CatalogContents | undefined): Pick<InstallSubjectV1, "contents" | "needs" | "publisher"> {
   if (!pkg) return {}
   const count = (kind: string) => pkg.entries.filter((entry) => entry.kind === kind).length
   const counted: [keyof InstallSubjectContentsV1, number][] = [["connectors", count("mcp")], ["skills", count("skill")], ["agents", count("agent")], ["commands", count("command")], ["tools", pkg.presentation?.tools?.length ?? 0]]
   const contents: InstallSubjectContentsV1 = Object.fromEntries(counted.filter(([, value]) => value > 0))
-  const needs: InstallSubjectNeedV1[] = [
-    ...(pkg.entries.some((entry) => entry.kind === "mcp" && entry.transport !== "stdio" && !!entry.oauth) ? ["sign-in" as const] : []),
-    ...(pkg.secrets.length > 0 ? ["key" as const] : []),
-  ]
+  const needs = packageNeeds(pkg)
   const publisher = INSTALL_SUBJECT_PUBLISHERS.find((known) => known === pkg.ownership?.authored)
   return { ...(Object.keys(contents).length > 0 ? { contents } : {}), ...(needs.length > 0 ? { needs } : {}), ...(publisher ? { publisher } : {}) }
 }
@@ -213,7 +274,9 @@ export type LocatedFiles = { listable(path: string): boolean; readFile(path: str
  * `locateCommand` runs a marketplace `source: command` entry's declared command once (main's fenced locator,
  * plugin-command-source.ts); its rejection message is the user-facing source error.
  */
-export function createPluginSources(deps: { locateCommand?: (source: CommandPluginSource) => Promise<string>; locatedFiles?: () => LocatedFiles; catalog: () => Promise<readonly CandidateV1[]>; catalogPackage?: (id: string, version?: string) => Promise<CatalogContents | undefined>; installed?: () => readonly { packageId: string; name: string; enabled: boolean; runtimeIdentity?: string }[]; installedDeclaration?: InstallPlanReads<PlannedPackage>["installed"]; fetch?: (url: string, init?: RequestInit) => Promise<Response> }) {
+export function createPluginSources(deps: { locateCommand?: (source: CommandPluginSource) => Promise<string>; locatedFiles?: () => LocatedFiles; catalog: () => Promise<readonly CandidateV1[]>; catalogPackage?: (id: string, version?: string) => Promise<CatalogContents | undefined>; installed?: () => readonly { packageId: string; name: string; enabled: boolean; runtimeIdentity?: string }[]; installedDeclaration?: InstallPlanReads<PlannedPackage>["installed"]; fetch?: (url: string, init?: RequestInit) => Promise<Response>
+  /** DESIGN-connector-local-reach: main's image pinning, installed apps' display names and Docker state (container-connectors.ts, app-bundles.ts). */
+  pinImage?: (reference: string) => Promise<Sha256>; appName?: (bundleId: string) => Promise<string | undefined>; dockerState?: () => Promise<DockerStateV1> }) {
   const searches = new Map<string, readonly SourceStatusV1[]>()
   const candidates = new Map<string, SourceCandidate>()
   const captures = new Map<string, Promise<Capture>>()
@@ -227,6 +290,33 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
   const indexes = new Map<string, Promise<ReturnType<typeof readMarketplace>>>()
   const registryQueries = new Map<string, Promise<ReturnType<typeof registryRecord>[]>>()
   const npmQueries = new Map<string, Promise<{ name: string; version: string; description: string }[]>>()
+  // DESIGN-connector-local-reach §4.2: per install ref (installRefKey), the digest each container image was pinned to and the
+  // planned packages, so the commit installs exactly the package the card showed. Held with the candidate's captured bytes and
+  // dropped at the same I-15 point (`release`).
+  const plans = new Map<string, { pins: Map<string, Promise<Sha256>>; packages: Map<string, PlannedInstallV1> }>()
+  const planOf = (owner: string) => {
+    const known = plans.get(owner)
+    if (known) return known
+    const made = { pins: new Map<string, Promise<Sha256>>(), packages: new Map<string, PlannedInstallV1>() }
+    plans.set(owner, made)
+    return made
+  }
+  const pinFor = (owner: string) => (image: string): Promise<Sha256> => {
+    if (!deps.pinImage) return Promise.reject(new Error("container image not pinned"))
+    const pins = planOf(owner).pins
+    const known = pins.get(image)
+    if (known) return known
+    const pending = deps.pinImage(image)
+    pins.set(image, pending)
+    pending.catch(() => { if (pins.get(image) === pending) pins.delete(image) })
+    return pending
+  }
+  const appNamesOf = async (pkg: Pick<PluginPackageV2, "entries">): Promise<ReadonlyMap<string, string>> => {
+    const ids = [...new Set(pkg.entries.flatMap((entry) => (entry.kind === "mcp" && entry.transport === "stdio" && entry.appEndpoints ? [entry.appEndpoints.bundleId] : [])))]
+    const named = await Promise.all(ids.map(async (id) => [id, await deps.appName?.(id).catch(() => undefined)] as const))
+    return new Map(named.flatMap(([id, name]) => (name ? [[id, name] as const] : [])))
+  }
+  const connectsOf = async (pkg: Pick<PluginPackageV2, "entries">, name: string) => packageConnects(pkg, name, await appNamesOf(pkg))
   // Keep deadline/resource failure provenance private; the source failure wire shape remains unchanged.
   const boundedFailures = new WeakMap<SourceFailure, "network" | "format">()
   // Each relay/origin is attempted once; rate limits are observable failures, never an internal loop.
@@ -584,9 +674,9 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
   const installPlan = async (ref: InstallRefV1, call: InstallCallV1 = {}): Promise<{ ok: true; subject: InstallSubjectV1; referenceDigest: string; source: ResolvedInstallSourceV1; refused?: string } | { ok: false; code: "unknown_entry" | "unavailable" }> => {
     const scope = call.scope ?? "global"
     const connector = call.connector ? { connector: call.connector } : {}
+    const key = installRefKey(ref)
     const planned = (subject: InstallSubjectV1, source: ResolvedInstallSourceV1, unplanned?: string) => {
       const { draft, ...target } = source as ResolvedInstallSourceV1 & { draft?: CreatedPluginDraftV1 }
-      const key = typeof ref === "string" ? ref : "created:" + createHash("sha256").update(canonicalJson(ref.draft)).digest("hex")
       const referenceDigest = "sha256:" + createHash("sha256").update(canonicalJson([key, subject, target, unplanned ?? null])).digest("hex")
       return { ok: true as const, subject, referenceDigest, source }
     }
@@ -609,8 +699,8 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
         const row = catalog.find(item => item.id === ref)
         if (row) {
           const { pkg, packageDigest } = await listingOf(row.id)
-          const connects = pkg ? packageConnects(pkg, row.displayName) : []
-          const subject: InstallSubjectV1 = { name: row.displayName, source: "catalog", kind: row.kind, ...catalogInstallFacts(pkg), ...(connects.length ? { connects } : {}) }
+          const connects = pkg ? await connectsOf(pkg, row.displayName) : []
+          const subject: InstallSubjectV1 = { name: row.displayName, source: "catalog", kind: row.kind, ...packageInstallFacts(pkg), ...(connects.length ? { connects } : {}) }
           return planned(subject, { kind: "catalog", catalogId: row.id, ...(packageDigest ? { packageDigest } : {}) })
         }
         if (!isCoordinate(ref)) return { ok: false, code: "unknown_entry" }
@@ -621,7 +711,11 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
       raw = { kind: "candidate", candidateId: candidate.id, ...connector }
     }
     // Not planned yet: the card still names what the call itself states, so the plan made at install may grant exactly that.
-    const stated = call.connector?.loopbackPorts?.length ? [{ name: call.connector.setup?.app?.name ?? facts.name, ports: [...call.connector.loopbackPorts] }] : []
+    const statedApp = call.connector?.appEndpoints?.bundleId
+    const stated: InstallConnectsV1[] = [
+      ...(call.connector?.loopbackPorts?.length ? [{ kind: "ports" as const, name: call.connector.setup?.app?.name ?? facts.name, ports: [...call.connector.loopbackPorts] }] : []),
+      ...(statedApp ? [{ kind: "app" as const, bundleId: statedApp, name: (await deps.appName?.(statedApp).catch(() => undefined)) ?? statedApp }] : []),
+    ]
     const unplanned = (why: string) => planned({ ...facts, ...(stated.length ? { connects: stated } : {}) }, raw, why)
     // BR-27: a command source runs its locator only once the user has chosen it, never to draw the card that asks. Once it ran
     // (an approved install captured it), the card that asks again is planned from that one capture.
@@ -629,19 +723,25 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
     try {
       const converted = raw.kind === "candidate" ? await convertCandidate(raw.candidateId) : await (await import("./created-plugin")).convertCreatedPlugin(raw.draft)
       if (!converted.ok) return unplanned(converted.code)
-      const plan = await planConvertedInstall({ catalogComparisons, installed: deps.installedDeclaration }, converted, call.connector, scope)
+      const plan = await planConvertedInstall<PlannedInstallV1>({ catalogComparisons, installed: deps.installedDeclaration, pinImage: pinFor(key) }, converted, call.connector, scope)
       if (plan.kind === "refused") return { ...planned(facts, raw, "refused"), refused: plan.detail }
       const { connector: _stated, ...target } = raw
       if (plan.kind === "catalog") {
         const { row, pkg, packageDigest } = await listingOf(plan.catalogId)
         // A listing whose package cannot be read now has no ports to show; it is planned again when it installs.
         if (!pkg || !row || !packageDigest) return unplanned("listing")
-        const connects = packageConnects(pkg, row.displayName)
-        return planned({ ...facts, listed: true, ...(connects.length ? { connects } : {}) }, { ...target, plan: { kind: "catalog", catalogId: plan.catalogId, packageDigest } })
+        const connects = await connectsOf(pkg, row.displayName)
+        return planned({ ...facts, listed: true, ...packageInstallFacts(pkg), ...(connects.length ? { connects } : {}) }, { ...target, plan: { kind: "catalog", catalogId: plan.catalogId, packageDigest } })
       }
-      const connects = packageConnects(plan.converted.package, facts.name)
-      return planned({ ...facts, ...(connects.length ? { connects } : {}) }, { ...target, ...(plan.connector ? { connector: plan.connector } : {}), plan: { kind: "package", packageDigest: plan.packageDigest } })
-    } catch { return { ok: false, code: "unavailable" } }
+      // #2000 C8/C9: from any source, the card's contents and needs (key, sign-in) come from the package this plan installs.
+      const connects = await connectsOf(plan.converted.package, facts.name)
+      planOf(key).packages.set(plan.packageDigest, plan.converted)
+      return planned({ ...facts, ...packageInstallFacts(plan.converted.package), ...(connects.length ? { connects } : {}) }, { ...target, ...(plan.connector ? { connector: plan.connector } : {}), plan: { kind: "package", packageDigest: plan.packageDigest } })
+    } catch (error) {
+      // C-3: an image that cannot be pinned leaves the candidate unavailable (the assistant takes another); its code is logged.
+      if (typeof (error as { code?: unknown } | undefined)?.code === "string" && error instanceof Error) console.warn("[plugin-install] container image could not be pinned:", (error as Error & { code: string }).code)
+      return { ok: false, code: "unavailable" }
+    }
   }
   const catalogComparisons = (name: string, requestId?: string): Promise<CatalogComparison[]> => {
     const requestKey = requestId ? JSON.stringify([requestId, name.toLowerCase()]) : undefined
@@ -676,8 +776,18 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
     release(candidateId: string) {
       captures.delete(candidateId)
       conversions.delete(candidateId)
+      plans.delete(candidateId)
       archives.clear()
     },
+    /** DESIGN-connector-local-reach §4.2: the pinned, declared package a card's plan named by its digest; gone after `release`. */
+    plannedPackage(packageDigest: string): PlannedInstallV1 | undefined {
+      for (const plan of plans.values()) {
+        const kept = plan.packages.get(packageDigest)
+        if (kept) return kept
+      }
+    },
+    /** An install planned without a card (the Customization Center's own) pins its images once, here. */
+    pinImage: (reference: string): Promise<Sha256> => (deps.pinImage ? deps.pinImage(reference) : Promise.reject(new Error("container image not pinned"))),
     searchedSources(searchId: string) { return searches.get(searchId) },
     displayNameForId(id: string) { return [...candidates.values()].find(entry => entry.candidate.id === id)?.candidate.displayName ?? catalogRows.get(id)?.displayName },
     async prepareCapture(capture: Extract<Capture, { materialization: "copy" }>): Promise<PreparedPluginSourceV1> {
@@ -848,8 +958,11 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
         }
       }
       const comparisons: Promise<void>[] = []
+      // C-1/C-2: main's Docker state is read once, only when a candidate runs in a container.
+      let docker: Promise<DockerStateV1 | undefined> | undefined
       const publish = (group: { status: SourceStatusV1; candidates: CandidateV1[] }) => {
         for (const candidate of group.candidates) { delete candidate.sameAs; delete candidate.installed }
+        if (!docker && deps.dockerState && group.candidates.some((candidate) => candidate.container)) docker = deps.dockerState().catch(() => undefined)
         groups.push(group)
         onProgress?.(snapshot())
         if (Date.now() < expires) comparisons.push(decorate().then(() => { onProgress?.(snapshot()) }))
@@ -901,7 +1014,8 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
         ])
         await Promise.all(comparisons)
         if (Date.now() < expires) await decorate()
-        const result = snapshot()
+        const dockerState = await docker
+        const result: SourceSearchResultV1 = { ...snapshot(), ...(dockerState ? { docker: dockerState } : {}) }
         searches.set(searchId, result.sources.map(source => ({ ...source })))
         onProgress?.(result)
         return result

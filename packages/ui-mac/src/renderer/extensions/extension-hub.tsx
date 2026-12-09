@@ -956,8 +956,9 @@ export function ExtensionHub(props: {
     }
   }
 
-  // Esc pops ONE level per press (REQ-019 T2): confirm dialog (owned by alpha Dialog) → detail →
-  // hub. While the confirm dialog is up, Dialog's own listener closes it — the hub must not also act.
+  // Esc pops ONE level per press (REQ-019 T2): confirm dialog (owned by alpha Dialog) → detail → the
+  // hub's top level, where it stops: Esc never drops the user out of 定制中心 back to chat (#2000 11h).
+  // While the confirm dialog is up, Dialog's own listener closes it — the hub must not also act.
   const onKey = (e: KeyboardEvent) => {
     if (e.key !== "Escape" || !props.open()) return
     // #348(review Major 1):授权框在场(独立宿主)或驱动/重驱进行中,hub 层绝不消费 Esc ——
@@ -966,11 +967,7 @@ export function ExtensionHub(props: {
     if (document.querySelector("[role=dialog]")) return
     if (managedPackageId()) { setManagedPackageId(null); return }
     if (managedNativeKey()) { setManagedNativeKey(null); return }
-    if (detail()) {
-      setDetail(null)
-      return
-    }
-    props.onClose()
+    if (detail()) setDetail(null)
   }
   document.addEventListener("keydown", onKey)
   onCleanup(() => document.removeEventListener("keydown", onKey))
@@ -2592,8 +2589,9 @@ export function ExtensionHub(props: {
                   不带这条工具条,只有面包屑回到列表。 */}
               <Show when={!detail() && !managedPackageId() && !managedNative()}>
               <header class="codepuppy-ext-pagehd">
-                {/* #1908:侧栏展开时分类由左栏切换,主区不再给第二套入口;收起侧栏时页签回来。 */}
-                <Show when={sidebarCollapsed()}>
+                {/* #1908:侧栏展开时分类由左栏切换,主区不再给第二套入口;收起侧栏时页签回来。按宽度的临时收起只在对话模式里
+                    生效(#2000),定制中心的左栏只看用户自己收没收。 */}
+                <Show when={sidebarCollapsed(false)}>
                   <nav class="codepuppy-ext-tabs" role="tablist">
                     <For each={TABS}>
                       {(item) => (

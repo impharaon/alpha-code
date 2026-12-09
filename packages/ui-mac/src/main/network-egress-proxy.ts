@@ -152,10 +152,11 @@ export type EgressProxyDeps = {
    */
   attribute?: (authorization: string | string[] | undefined, fact: { host: string; port: number; outcome: "refused" | "granted" | "not-asked" }) => void
   /**
-   * MCP App views (§4.5): a per-view listener that additionally admits only the view's declared origins
-   * (intersected with — never replacing — the host policy) and dials only public addresses.
+   * A dedicated listener that additionally admits only declared destinations (intersected with — never replacing — the host
+   * policy) and dials only public addresses: an MCP App view's origins (§4.5), a container image's registry and token hosts
+   * while its digest is pinned (DESIGN-connector-local-reach §4.2).
    */
-  mcpApp?: { admits: (host: string, port: number) => boolean }
+  declared?: { admits: (host: string, port: number) => boolean }
   /** #1760 R5: true for a connector attempt's attribution header (live or ended); such a header is not a plugin MCP capability. */
   attributionHeader?: (authorization: string | string[] | undefined) => boolean
 }
@@ -398,7 +399,7 @@ export async function startEgressPolicyProxy(deps: EgressProxyDeps): Promise<Egr
     }
     // #1760 R5: a connector attempt's attribution mark is not a capability; its CONNECT takes the ordinary policy below.
     if (req.headers["proxy-authorization"] !== undefined && !deps.attributionHeader?.(req.headers["proxy-authorization"])) return deny(403, "unregistered", parsed)
-    if (deps.mcpApp && !deps.mcpApp.admits(parsed.host, parsed.port)) return deny(403, "unregistered", parsed, "undeclared")
+    if (deps.declared && !deps.declared.admits(parsed.host, parsed.port)) return deny(403, "unregistered", parsed, "undeclared")
     if (!admitted(parsed.host, parsed.port) && !admitUserEgressGrant(parsed.host, parsed.port)) {
       attribute("refused")
       return deny(403, "unregistered", parsed)
@@ -481,7 +482,7 @@ export async function startEgressPolicyProxy(deps: EgressProxyDeps): Promise<Egr
                 const record: EgressPass = { event: "egress.policy-pass", id, at: new Date().toISOString(), destination: parsed, basis: "allow-all", attribution: { kind: "unknown" }, ...passBasis }
                 log(record)
                 recordEgressPass(record)
-              } } : deps.mcpApp ? { kind: "public-only" } : { kind: "existing-authorization" }, controller.signal)).socket
+              } } : deps.declared ? { kind: "public-only" } : { kind: "existing-authorization" }, controller.signal)).socket
             } finally {
               if (dialLease !== undefined && dialingUnder) {
                 dialingUnder.delete(dialing)

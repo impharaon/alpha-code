@@ -245,3 +245,48 @@ test("#2000 when the first start of a connector waiting for its first use fails,
     await engine.close()
   }
 }, 120_000)
+
+// #2000 item 21 (0.3.5 window: six local connectors running with nothing used): a connector never seen running starts once so its
+// listing becomes known, and stops as soon as that listing is saved; it then waits for its first use like a learned one, and the
+// next boot starts nothing. Red on 6a7c948ce5: it kept running after its listing was saved.
+test("#2000 a connector never seen before starts once to learn its listing, stops once that listing is saved, and the next boot starts nothing", async () => {
+  const name = "fu-learn-stop"
+  const directory = path.join(sandbox.root, `${name}-connector`)
+  fs.mkdirSync(directory, { recursive: true })
+  const tool = `${name.replaceAll("-", "_")}_lookup`
+  const tools = path.join(directory, "tools.json")
+  fs.writeFileSync(tools, JSON.stringify([{ name: tool, description: "look it up", inputSchema: { type: "object", properties: {} } }]))
+  const log = path.join(directory, "startup.log")
+  const pidFile = path.join(directory, "server.pid")
+  const host = codepuppyEngine({
+    sandbox, name, modelBaseURL: model.baseURL,
+    mcp: { [name]: { type: "local", command: [process.execPath, MCP_FIXTURE], environment: { CODEPUPPY_MCP_TOOLS_FILE: tools, CODEPUPPY_MCP_SERVES_EXTRAS: "1", CODEPUPPY_MCP_STARTUP_LOG: log, CODEPUPPY_MCP_PID_FILE: pidFile } } },
+  })
+  const running = () => {
+    try {
+      process.kill(Number(fs.readFileSync(pidFile, "utf8")), 0)
+      return true
+    } catch {
+      return false
+    }
+  }
+  const first = await host.start()
+  try {
+    await until(() => remembered(tool), "its first run left no remembered listing", 30_000)
+    expect(marks(log, "+")).toBe(1)
+    await until(() => !running(), "it kept running after its listing was saved", 15_000)
+    // Still offered, and still reads as ready: stopping it is not something the user sees.
+    await until(() => offered(tool), "its tools left the model when it stopped")
+    expect(await desktopStatus(first, host.projectDirectory, name)).toEqual({ status: "connected" })
+  } finally {
+    await first.close()
+  }
+  const next = await host.start()
+  try {
+    await next.converge!([name]) // after the startup round
+    await until(() => offered(tool), "its remembered tools never reached the tool registry")
+    expect(marks(log, "+")).toBe(1)
+  } finally {
+    await next.close()
+  }
+}, 120_000)

@@ -10,7 +10,6 @@
 .cp-auto-templates-l { margin-right: 4px; font-size: var(--a-text-xs); color: var(--a-text-tertiary); }
 .cp-auto-time { display: inline-flex; align-items: center; gap: 6px; }
 .cp-auto-upcoming { margin-top: 16px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: var(--a-text-sm); }
-.cp-auto-confirm,
 .cp-auto-error { margin-top: 16px; }
 .cp-auto-actions { margin-top: 28px; display: flex; justify-content: flex-end; gap: 8px; }
 

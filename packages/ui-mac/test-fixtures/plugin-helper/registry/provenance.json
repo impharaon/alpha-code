@@ -36,6 +36,13 @@
       "sha256": "31de18ab27ae3746f2da6401b00532b3b3dff58e277b411c9bcc23de92c2b720"
     },
     {
+      "path": "figma-context-registry-version.json",
+      "url": "https://registry.modelcontextprotocol.io/v0.1/servers/io.github.GLips%2FFigma-Context-MCP/versions/0.13.2",
+      "fetchedAt": "2026-12-08",
+      "bytes": 986,
+      "sha256": "ee87968128111d1cdc2a631eb46d6e4dbb491af9403a30c4c03a9382aac2c7dc"
+    },
+    {
       "path": "empty-search.json",
       "url": "https://registry.modelcontextprotocol.io/v0.1/servers?search=codepuppy-no-such-server-1724&version=latest",
       "fetchedAt": "2026-11-16",
@@ -48,6 +55,20 @@
       "fetchedAt": "2026-12-08",
       "bytes": 17253,
       "sha256": "dcc23927cb83650fcfaca5395a9b997db3911578d4caee81c0fbc71565898d04"
+    },
+    {
+      "path": "spotdb-registry-version.json",
+      "url": "https://registry.modelcontextprotocol.io/v0.1/servers/ai.aliengiraffe%2Fspotdb/versions/0.1.0",
+      "fetchedAt": "2026-12-09",
+      "bytes": 797,
+      "sha256": "df4be397e36f6ed56a1482c2d607aa3da1daec7097aa3be49d06fdb2ab97bef1"
+    },
+    {
+      "path": "apithreshold-registry-version.json",
+      "url": "https://registry.modelcontextprotocol.io/v0.1/servers/ai.apithreshold%2Fapithreshold/versions/0.1.0",
+      "fetchedAt": "2026-12-09",
+      "bytes": 1356,
+      "sha256": "0168ed538c88c312ffb1be2186f525ee7b7fd095bd7443f5a627ee90b2791c24"
     }
   ]
 }

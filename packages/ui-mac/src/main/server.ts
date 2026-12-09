@@ -1,6 +1,7 @@
 import { hostCodeSupervisor } from "./host-code-supervisor"
 import { HOST_CODE_TIMING, type HostCodeBeginRequest, type HostCodeSettle } from "../shared/host-code"
 import { readRuntimeSnapshot } from "../shared/extension-runtime-snapshot-read"
+import { declaredAddonCommands } from "../shared/extension-runtime-snapshot"
 import { parseUnattendedAck } from "./codepuppy-sidecar-messages"
 import type { EnginePurpose } from "../shared/host-code"
 import { unattendedRuns } from "./codepuppy-unattended"
@@ -15,7 +16,10 @@ import { requestSidecarStop } from "./sidecar-stop"
 import { createPluginSessionRequester, watchPluginSessionNotifications } from "./plugin-session-lifecycle"
 import type { CodePuppySidecarHost } from "./hub-view"
 import { HOMEBREW_PREFIXES } from "./platform/darwin"
-import { packageManagerHelperPath } from "./package-manager-helper"
+import { loadPackageManagerNative, packageManagerHelperPath } from "./package-manager-helper"
+import { createAppBundles } from "./app-bundles"
+import { createAppEndpoints, loadListeningProcesses, mainStateHome } from "./app-endpoints"
+import { createContainerConnectors, electronPinFetch } from "./container-connectors"
 import type { HomebrewInstallation } from "./homebrew-installation"
 import { readHomebrewInstallations, homebrewFenceLocations } from "./homebrew-installation"
 import { engineAuthorization } from "./engine-authorization"
@@ -108,7 +112,7 @@ import { deriveEgressDestinations, deriveMcpEgressDestinations, egressDestinatio
 import { createProjectConfigViewRequester } from "./project-config-view-message"
 import type { ProjectConfigView } from "@opencode/schema/codepuppy-project-config"
 import { createWriteProbeRequester, type WorkspaceWriteGrantResult, type WorkspaceWriteProbeFact } from "./workspace-write-probe"
-import { configFenceLocations, fenceNameKey, processFenceRulesCover, processFenceWriteRules, resolveEngineRoots, type ProcessFenceWriteRule, type ProcessFenceWriteRules, type WorkspaceDirectoryInput } from "./process-fence-profile"
+import { configFenceLocations, fenceNameKey, processFenceRulesCover, processFenceRulesReachBundle, processFenceWriteRules, resolveEngineRoots, type ProcessFenceWriteRule, type ProcessFenceWriteRules, type WorkspaceDirectoryInput } from "./process-fence-profile"
 import { codepuppyGlobalRoot, codepuppyJsoncPath } from "./engine-config-truth"
 import { ensureUserWorkspaceDir } from "./codepuppy-user-workspace"
 import { readWorkspaceTruthOrThrow, type FenceRunWritable } from "./process-fence-workspaces"
@@ -273,6 +277,62 @@ export function onMcpRuntimeChange(listener: (event: McpHostEvent) => void): () 
 export const mcpSkillConsents = createMcpSkillConsentHost(() => packagesStore(), {
   readRoot: (ref) => mcpRuntimeClient?.request<Uint8Array | undefined>({ op: "skills.readRoot", ref }) ?? Promise.resolve(undefined),
 })
+// DESIGN-connector-local-reach §4.4: one container owner per main (its owner label, the one Docker opening, quit and startup
+// cleanup) and one app-bundle reader. Fence writability follows the newest engine generation; before any, nothing counts as
+// safe (no connector can start before one exists).
+const appBundles = createAppBundles()
+let containerWrites: (path: string) => boolean = () => true
+/** Whether the newest generation's fence reaches an app bundle (it, an ancestor, or anything inside; B-6). */
+let bundleWrites: (bundle: string) => boolean = () => true
+let containerAddon: string | undefined
+let containerSingleton: ReturnType<typeof createContainerConnectors> | undefined
+const containerNative = () => {
+  try {
+    return containerAddon ? loadPackageManagerNative(containerAddon) : undefined
+  } catch {
+    return undefined
+  }
+}
+export function containerConnectors(): ReturnType<typeof createContainerConnectors> {
+  if (containerSingleton) return containerSingleton
+  const native = containerNative()
+  // Without the kernel's process identity a live owner cannot be told from a reused pid: no sweep then (C-7).
+  const birth = native ? (pid: number) => native.packageManagerProcessIdentity(pid)?.startAbstime.toString() : undefined
+  containerSingleton = createContainerConnectors({
+    fenceWritable: (path) => containerWrites(path),
+    installedApps: (bundleId, names) => appBundles.installedApps(bundleId, names),
+    channel: () => {
+      const { port1, port2 } = new electronNs.MessageChannelMain()
+      port1.start()
+      return {
+        local: { post: (value) => port1.postMessage(value), onMessage: (listener) => void port1.on("message", (event) => listener(event.data)), onClose: (listener) => void port1.on("close", listener), close: () => port1.close() },
+        remote: port2,
+      }
+    },
+    owner: { pid: process.pid, birth: birth?.(process.pid) ?? "0" },
+    ...(birth ? { processBirth: birth } : {}),
+    // §4.2: a dedicated policy-proxy listener admitting only the registry (and its token realm), on a throwaway session.
+    openPinFetch: electronPinFetch(electronNs, (admits) => startEgressPolicyProxy({ log: (record) => getLogger()?.log(`network egress (image pin) ${JSON.stringify(record)}`), declared: { admits } })),
+    log: (line) => getLogger()?.log(line),
+  })
+  return containerSingleton
+}
+/**
+ * C-7 at boot: containers and networks whose owner main is gone are removed if Docker answers now. If it does not, the sweep
+ * runs the first time it does — a search, a start, or once main opened Docker (container-connectors.ts counts it only once
+ * it completed).
+ */
+export async function sweepLeftoverContainers(): Promise<void> {
+  await containerConnectors().sweep()
+}
+/** App quit (P-28): after the sidecars stopped, every container and network this main created goes (bounded; §4.4). */
+export async function releaseOwnedContainers(): Promise<void> {
+  await containerSingleton?.releaseOwned()
+}
+/** The bundle-identified app's display name for the install card (B-6: never from a copy the fence can write). */
+export function installedAppName(bundleId: string): Promise<string | undefined> {
+  return appBundles.appName(bundleId, (path) => bundleWrites(path))
+}
 function ensureEgressPolicyProxy(): Promise<EgressProxyHandle> {
   if (!egressProxySingleton) {
     const log = (record: EgressLogRecord) => {
@@ -959,7 +1019,12 @@ export async function spawnLocalServer(
       const { openPackageManagerGeneration } = await import("./package-manager-execution")
       // A generation can exit while its first authorization is awaiting a Go query/import.
       if (exited) return { ok: false, error: "unavailable" }
-      packageManagers ??= openPackageManagerGeneration({ env: packageManagerEnvironment, installations: fence.homebrewInstallations ?? [], port: egressProxyPort, addon: fence.addonPath })
+      packageManagers ??= openPackageManagerGeneration({
+        env: packageManagerEnvironment, installations: fence.homebrewInstallations ?? [], port: egressProxyPort, addon: fence.addonPath,
+        // #2000 U-53: installed connectors' declared add-on commands, run on the same bundled runners as the connectors.
+        addons: () => declaredAddonCommands(readRuntimeSnapshot(codepuppyGlobalRoot())),
+        runners: () => (launcher ? launcher.resolveAssets() : Promise.reject(new Error("this build has no bundled connector launchers"))),
+      })
     }
     return packageManagers.control(request)
   }
@@ -1185,13 +1250,31 @@ export async function spawnLocalServer(
     String(options.generation ?? 0),
     (message) => child.postMessage(message),
   )
+  // DESIGN-connector-local-reach §4.4: app endpoints are read with this generation's fence writability; containers belong to main.
+  // Without a fence no process is fenced, so nothing is fence-writable; with one, its write rules decide (unreadable ⇒ all).
+  containerWrites = fence ? generationWrites : () => false
+  bundleWrites = fence ? (bundle) => !writeRules || processFenceRulesReachBundle(writeRules, bundle) : () => false
+  containerAddon = fence?.addonPath ?? containerAddon
+  const listening = (() => {
+    try {
+      return fence ? loadListeningProcesses(fence.addonPath) : undefined
+    } catch (error) {
+      getLogger()?.warn(`app endpoints unavailable: ${serializeError(error).message}`)
+      return undefined
+    }
+  })()
+  const appEndpoints = listening
+    ? createAppEndpoints({ listeningProcesses: listening, bundleId: async (path) => (await appBundles.bundleInfo(path))?.bundleId, fenceWritable: bundleWrites, stateHome: mainStateHome() })
+    : async () => ({ loopbackPorts: [], unixSockets: [], stateHome: mainStateHome() })
   const connectorMain = launcher
     ? openConnectorLaunchMain({
         sidecarGeneration: String(options.generation ?? 0),
         authority: launcher,
         launches,
         proxyPort: egressProxyPort,
-        post: (message) => child.postMessage(message),
+        appEndpoints,
+        containers: containerConnectors(),
+        post: (message, transfer) => (transfer ? child.postMessage(message, transfer as Electron.MessagePortMain[]) : child.postMessage(message)),
       })
     : undefined
   // #1761 production composition on this lane; Node is the launcher authority's resolved entry.

@@ -7,7 +7,8 @@
  *     an explicit connect — starts it, and that call waits for the start.
  *   · Known = the bundled declaration (first-party Office / video servers, #1565) or the complete listing the server
  *     itself gave the last time it ran here with the same command, folder and environment (remembered below). A
- *     connector never seen running that way starts as before, once, so its listing becomes known. The remembered
+ *     connector never seen running that way starts as before, once, so its listing becomes known; once that listing is
+ *     saved whole it stops again unless something used it meanwhile (#2000 item 21, `retireLearned`). The remembered
  *     listing carries everything it serves — tools (possibly none), instructions, prompts, resources and resource
  *     templates, Skills over MCP — and all of it is offered before the first start; reading any of them (a prompt, a
  *     resource, a skill) is a use that starts it. A listing missing any of those parts is not known yet.

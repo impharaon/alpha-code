@@ -10,6 +10,12 @@ export type PreparedShellExecution = {
   shell: string
 }
 
+/**
+ * What the host authorizes: the prepared Shell, plus the global-install and add-on commands this call's approval covers — the card
+ * the user answered, or a saved 「始终允许」 — word for word (#2000 C1). Only those may run outside the fence.
+ */
+export type PackageManagerAuthorization = PreparedShellExecution & { approvedCommands: readonly (readonly string[])[] }
+
 export type ShellPrivateInput = { fd: number; data: Uint8Array }
 export type PackageManagerExecutionLease = {
   executionID: string

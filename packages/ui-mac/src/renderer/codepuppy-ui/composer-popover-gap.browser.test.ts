@@ -276,3 +276,46 @@ test("#1928 确认框开着时窗口跨过断点:取消后焦点回到现在看�
     await page.close()
   }
 })
+
+// owner 0.3.5 实机:「这个超出了」—— 上下文弹层的右列数字、来源行尾的「规则 240」与「压缩对话」越过弹层右边,露出背后的对话正文。
+// 弹层里看得见的每一样都在弹层的底色之内,弹层整块在窗口里,底色不透明。窄窗口(会话列只剩 480)同样成立。
+for (const size of [{ width: 1280, height: 800 }, { width: 480, height: 800 }]) {
+  test(`上下文弹层 ${size.width}×${size.height}:内容全在弹层底色之内、弹层整块在窗口里、底色不透明`, async () => {
+    const page = await browser.newPage({ viewport: size, locale: "zh-CN" })
+    try {
+      await page.goto(`${base}?scene=composer-session`, { waitUntil: "networkidle" })
+      await page.waitForFunction(() => (window as unknown as { __harnessReady?: boolean }).__harnessReady === true)
+      await page.locator(".cp-context__trigger").click()
+      await page.locator("[data-context-amount]").waitFor()
+      await page.getByRole("button", { name: "压缩对话" }).waitFor()
+      await page.evaluate(() => Promise.all(document.getAnimations().map((animation) => animation.finished)))
+      const read = await page.evaluate(() => {
+        const pop = document.querySelector<HTMLElement>(".ui-popover")!
+        const box = pop.getBoundingClientRect()
+        const outside = [...pop.querySelectorAll<HTMLElement>("*")]
+          .filter((el) => el.getClientRects().length > 0)
+          .map((el) => ({ el, r: el.getBoundingClientRect() }))
+          .filter(({ r }) => r.width > 0 && (r.left < box.left - 0.5 || r.right > box.right + 0.5 || r.top < box.top - 0.5 || r.bottom > box.bottom + 0.5))
+          .map(({ el, r }) => `${el.tagName.toLowerCase()}.${el.className} 「${el.textContent?.trim().slice(0, 12)}」 ${Math.round(r.left)}–${Math.round(r.right)}`)
+        return {
+          outside,
+          box: { left: box.left, right: box.right, top: box.top, bottom: box.bottom },
+          viewport: { width: window.innerWidth, height: window.innerHeight },
+          background: getComputedStyle(pop).backgroundColor,
+          amount: document.querySelector("[data-context-amount]")!.textContent,
+          rows: pop.querySelectorAll(".cp-context__row").length,
+        }
+      })
+      expect(read.amount, "弹层没读到分项 —— 本次测量作废").toBe("已用 14.7 万 / 共 105 万")
+      expect(read.rows, "来源行没渲染 —— 本次测量作废").toBe(3)
+      expect(read.outside, "这些越出了弹层的底色").toEqual([])
+      expect(read.box.left).toBeGreaterThanOrEqual(0)
+      expect(read.box.top).toBeGreaterThanOrEqual(0)
+      expect(read.box.right, "弹层越出窗口右边").toBeLessThanOrEqual(read.viewport.width)
+      expect(read.box.bottom).toBeLessThanOrEqual(read.viewport.height)
+      expect(read.background, "弹层底色透明").toMatch(/^rgb\(/)
+    } finally {
+      await page.close()
+    }
+  })
+}

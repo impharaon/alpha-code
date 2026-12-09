@@ -18,8 +18,9 @@ import type { VideoFrameReference } from "../../schema/src/codepuppy-video-progr
 //
 // ── 模型追问时「读路径」的权限判定(基线 §3 最后一行)────────────────────────────────
 // 插件里没有 Read 工具的 `ctx.ask`,而手写一份权限规则求值就是「替别人的文法造替身」。所以这里根本不从路径
-// 读盘:`image` 只能指向**本会话里已经出现过的图片** —— 用户贴的(附件编号 / 文件名)或 Read 工具读到的
-// (路径 / 文件名)。Read 那一步走的就是引擎自己的权限判定;没读过的路径在这里只会得到一句「先用 Read 读它」。
+// 读盘:`image` 只能指向**本会话里已经出现过的图片** —— 用户贴的(附件编号 / 文件名)、Read 工具读到的
+// (路径 / 文件名),或本会话 `cloud_image_generate` 写下、盘上内容与它声明的 sha256 仍一致的图(钩子按生图结果读那一份,
+// 不按模型给的路径读)。Read 那一步走的就是引擎自己的权限判定;其它没读过的路径在这里只会得到一句「先用 Read 读它」。
 // 登记簿按会话建,内容哈希去重;进程重启后由 `experimental.chat.messages.transform` 从历史消息里重建。
 
 import { createHash } from "node:crypto"
@@ -313,6 +314,15 @@ export class VisionSession {
       }
     }
     return entry
+  }
+
+  /**
+   * 撤下一张图的登记(生图写下的文件之后被改过,钩子在追问时核出来):移出登记簿,其余图的编号不动;不记进 evicted ——
+   * 同一内容日后经历史再出现(例如重新 Read)照常登记。
+   */
+  forget(hash: string): void {
+    const index = this.entries.findIndex((e) => e.hash === hash)
+    if (index >= 0) this.entries.splice(index, 1)
   }
 
   /** 本会话登记过的图(编号升序)。 */

@@ -448,7 +448,7 @@ function Window(props: { route: Accessor<Route>; engine: EngineServer }) {
       </CodePuppyBoundary>
       <VideoUploadDialog />
       <CodePuppyBoundary name="McpSignInDialog">
-        <McpSignInHost openLink={(url) => window.api.openLink(url)} />
+        <McpSignInHost />
       </CodePuppyBoundary>
       <CodePuppyBoundary name="PermissionWatcher">
         <PermissionWatcher

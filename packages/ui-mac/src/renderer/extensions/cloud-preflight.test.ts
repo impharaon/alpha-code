@@ -220,20 +220,19 @@ const submitFor = (box: Box) => primary().click()
 const HOLD = (yuan: string) => zh["codepuppy.ext.preflightHold"].replace("{{yuan}}", yuan)
 const FULL_CARD = [
   ["可用余额", "¥1000.00"],
-  ["7 日额度", "16,000 / 16,000"],
+  ["7 天额度", "16,000 / 16,000"],
   ["额度用完后用余额付", "关"],
 ]
 const PENDING_CARD = [
   ["可用余额", "…"],
-  ["5 小时额度", "…"],
-  ["7 日额度", "…"],
+  ["7 天额度", "…"],
   ["额度用完后用余额付", "…"],
 ]
 
 const BOXES: Box[] = ["form", "legacy", "code-review"]
 
 describe.each(BOXES)("alpha-code#1686 preflight in the %s send box", (box) => {
-  test("loading: asks once with this task and no format; four … rows, no verdict; submit is enabled and does not wait", async () => {
+  test("loading: asks once with this task and no format; three … rows, no verdict; submit is enabled and does not wait", async () => {
     const view = mount(box, { reply: () => new Promise(() => {}) })
     await flush()
     expect(view.calls).toEqual([TASK[box]])
@@ -262,6 +261,13 @@ describe.each(BOXES)("alpha-code#1686 preflight in the %s send box", (box) => {
     if (box === "form") expect(holdLine()).toBeNull()
   })
 
+  // I-24:平台仍给 Lite / Max 的 window5h,卡片不再写 5 小时额度。
+  test("a plan that still carries a 5-hour window shows no 5-hour row", async () => {
+    mount(box, { reply: async () => variant((value) => (value.account.plan.window5h = { remaining_credits: 180, limit_credits: 1000, resets_in_min: 120 })) })
+    await flush()
+    expect(card()).toEqual(FULL_CARD)
+  })
+
   test("a first step without a reserve gets no reserve sentence", async () => {
     mount(box, { reply: async () => variant((value) => delete value.task!.reserve) })
     await flush()
@@ -271,7 +277,7 @@ describe.each(BOXES)("alpha-code#1686 preflight in the %s send box", (box) => {
   test("allowance used up: warning with the existing sentence and 打开余额支付 → overflow page", async () => {
     const view = mount(box, { reply: async () => refused("account_allowance_exhausted", (v) => (v.account.plan.window7d!.remaining_credits = 0)) })
     await flush()
-    expect(card()![1]).toEqual(["7 日额度", "0 / 16,000"])
+    expect(card()![1]).toEqual(["7 天额度", "0 / 16,000"])
     const b = banner()!
     expect([b.kind, b.title, b.details]).toEqual(["warning", "现在发不了", [zh["codepuppy.ext.cloudErrAllowance"]]])
     expect(b.action!.textContent).toBe("打开余额支付")

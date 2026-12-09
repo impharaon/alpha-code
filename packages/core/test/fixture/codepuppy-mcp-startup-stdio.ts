@@ -14,6 +14,7 @@
 //   CODEPUPPY_MCP_EXIT_STDERR     write this to stderr and exit with code 3 before the handshake
 //   a tools/call named `slow`     answers after `ms` milliseconds (list it through CODEPUPPY_MCP_TOOLS_FILE)
 //   a tools/call named `link`     answers with one `resource_link` content block carrying every optional field
+//   CODEPUPPY_MCP_LINGER_FILE     when stdin closes, write this file and keep running until killed (a stop then waits out its grace)
 //   CODEPUPPY_MCP_SERVES_EXTRAS=1 also serve one prompt (`summarize`), one resource (`docs://guide`) and one resource
 //                                 template (`docs://{page}`), as a connector with skills/prompts beside its tools does
 import { spawn } from "node:child_process"
@@ -32,6 +33,9 @@ if (env.CODEPUPPY_MCP_LAUNCH_FILE)
       cwd: process.cwd(),
       key: env.CONNECTOR_CURRENT_KEY,
       homePresent: env.HOME !== undefined,
+      // DESIGN-connector-local-reach: the launch's reach grant and the state directory a bridge connector reads.
+      grant: env.CODEPUPPY_EXEC_GRANT,
+      stateHome: env.XDG_STATE_HOME,
     }),
   )
 const mark = (value: string) => {
@@ -43,7 +47,19 @@ if (env.CODEPUPPY_MCP_EXIT_STDERR) {
   process.stderr.write(`${env.CODEPUPPY_MCP_EXIT_STDERR}\n`)
   process.exit(3)
 }
+// DESIGN-connector-local-reach B-1: a bridge connector whose app is not open yet fails to start.
+if (env.CODEPUPPY_MCP_EXIT_UNLESS_FILE && !existsSync(env.CODEPUPPY_MCP_EXIT_UNLESS_FILE)) {
+  process.stderr.write("bridge not open\n")
+  process.exit(3)
+}
 if (env.CODEPUPPY_MCP_PID_FILE) writeFileSync(env.CODEPUPPY_MCP_PID_FILE, String(process.pid))
+if (env.CODEPUPPY_MCP_LINGER_FILE) {
+  const linger = env.CODEPUPPY_MCP_LINGER_FILE
+  process.stdin.once("end", () => {
+    writeFileSync(linger, String(process.pid))
+    setInterval(() => {}, 1 << 30)
+  })
+}
 if (env.CODEPUPPY_MCP_CHILD_PID_FILE) {
   const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1 << 30)"], { stdio: "ignore" })
   writeFileSync(env.CODEPUPPY_MCP_CHILD_PID_FILE, String(child.pid))

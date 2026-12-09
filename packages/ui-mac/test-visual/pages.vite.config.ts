@@ -19,5 +19,7 @@ export default defineConfig({
     },
     ...rendererPlugins(),
   ],
-  server: { port: 5198, strictPort: true, fs: { allow: [fileURLToPath(new URL("../../..", import.meta.url))] } },
+  // 与 vite.config.ts 同一个地址族(IPv4)。缺省的 localhost 绑在 ::1,同一端口号还能被那边的 127.0.0.1 再绑一次;
+  // 并行的真浏览器测试于是会连到别的测试进程的服务器(取不到自己的预构建依赖、连接断开后整页重载)。
+  server: { host: "127.0.0.1", port: 5198, strictPort: true, fs: { allow: [fileURLToPath(new URL("../../..", import.meta.url))] } },
 })

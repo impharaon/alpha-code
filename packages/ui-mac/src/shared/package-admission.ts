@@ -35,8 +35,17 @@ export type PackageAuthorizationItemV1 =
   | { kind: "mcp-version"; componentId: string; prerequisiteId: string; serviceName: string; label: string; key: string; token: string; value: string; suggestion?: string }
   | { kind: "option"; componentId: string; prerequisiteId: string; serviceName: string; label: string; key: string; type: "string" | "number" | "boolean"; description: string; required: boolean; sensitive: boolean; configured: boolean; value?: string | number | boolean }
   | { kind: "secret"; componentId: string; prerequisiteId: string; serviceName: string; label: string; saved: boolean }
-  | { kind: "mcp-oauth"; componentId: string; prerequisiteId: string; serviceName: string; label: string; authenticated: boolean; status: string }
+  /** `required`: the package declares the account needed before the connector works; otherwise the service only offers one. */
+  | { kind: "mcp-oauth"; componentId: string; prerequisiteId: string; serviceName: string; label: string; required: boolean; authenticated: boolean; status: string }
   | { kind: "connection"; componentId: string; prerequisiteId: string; serviceName: string; label: string; ready: boolean }
+
+/**
+ * U-27: an account needs signing in only when it really does — the service answers that it needs one (`needs_auth`), or the
+ * package declares it required and nobody signed in. An account the service only offers, unused, is not a need.
+ */
+export function accountSignInNeeded(item: Extract<PackageAuthorizationItemV1, { kind: "mcp-oauth" }>): boolean {
+  return item.status === "needs_auth" || (item.required && !item.authenticated)
+}
 
 export type PackageAuthorizationResultV1 =
   | { ok: true; packageId: string; items: PackageAuthorizationItemV1[] }

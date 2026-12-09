@@ -3,7 +3,7 @@
 - Keep runtime dependencies directed from Schema to Core and Protocol, then from Core and Protocol to Server. Client runtime code may depend on Schema and Protocol but never Core or Server; `sdk-next` composes Client, Core, and Server.
 - The default branch in this repo is `alpha`.
 - Local `main` ref may not exist; use `alpha` or `origin/alpha` for diffs.
-- Before pushing, run `bash scripts/north-star-guard.sh` and `cd packages/ui-mac && bun test src/main/old-name-scan.test.ts` in addition to the related tests.
+- Before handing work back (lanes) and after each merge (integrator), run `bin/check --static` in addition to the related tests. It runs the deterministic static gates (north-star guard against the local origin refs without fetching, NUL bytes, typecheck, contract lock, frontend design system, seed assets, docs links, context-injection inventory, module size) and the cross-package census tests (authority registry, execution file sites, old-name scan, north-star guard) in about 20 seconds, with no engine, browser or network. It is the only `bin/check` spelling lanes run.
 - GitHub Issues and Alpha Delivery are the only live delivery state.
 - `docs/README.md` is the current documentation entry point. Keep current
   architecture, contracts, runbooks, selected audits, and release history;

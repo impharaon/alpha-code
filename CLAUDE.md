@@ -24,7 +24,9 @@
 bun install
 ALPHA_ENV=prod bun run --cwd packages/ui-mac dev
 bash scripts/codepuppy-check.sh   # PR 门(14 步,测试用 affected-tests 选择;--full 跑三层);git push 时经 .githooks/pre-push → gate 自动跑并签 `check`
+bin/check --static                # 快门(约 20 秒):lane 交回前、整合器每合一路后跑
 ```
+- `bin/check --static` 是 lane 交回前的检查,也是 lane 唯一可跑的 `bin/check` 写法:确定性静态步(北极星守卫用本地 origin 引用不 fetch、NUL、typecheck、契约锁、前端设计系统、种子资源、文档链接、注入库存、模块体积)+ 跨包普查测试(权威登记簿、执行文件读点、旧名扫描、北极星守卫);不跑 affected-tests、不起引擎与浏览器。相关测试照旧自己跑。
 - 新 checkout / worktree 先跑 `bin/setup`(`bun install` + Electron 二进制 + 围栏 addon,幂等;`wt-new` 自动调用);缺围栏 addon 时 `process-fence-*` / `network-egress-fence` 三个测试文件恒红。
 - 门的规范与排查:`docs/runbooks/ci.md`;门的环境清单:`docs/architecture/quality-gate-environments.md`。
 - GitHub Actions 不判 PR:`codepuppy-ci` 已禁用。改名 workflow 文件会生成一个新的、启用的 workflow,改名后用 `gh workflow list --all` 核对。

@@ -63,13 +63,18 @@ cd "$(git rev-parse --show-toplevel)"
 # `:(exclude)` 前缀),给每日上游同步(`.github/workflows/sync-upstream.yml` 的
 # `Takeover intake check`)当接管清单用。同步从**合并前的可信树**取本文件执行这个模式,
 # 工作流里不另抄一份路径。与上一个模式同样不跑 git、不判字节。
+#
+# `--no-fetch`:守卫本体照判,只是不取远端 —— 比对本地已有的 origin/alpha 与 origin/dev(`bin/check --static`
+# 用它:lane 交回前与整合器每合一路后跑,要的是离线、确定、几秒内给结论)。基准的身份与年龄照 `#913` 降级档报出来。
 GUARD_MODE=guard
+GUARD_FETCH=1
 case "${1:-}" in
   '') ;;
+  --no-fetch) GUARD_FETCH=0; shift ;;
   --print-jurisdiction) GUARD_MODE=print-jurisdiction; shift ;;
   --print-takeover) GUARD_MODE=print-takeover; shift ;;
   --print-upstream-parent) GUARD_MODE=print-upstream-parent; shift ;;
-  *) echo "✗ 未知参数:$1(本脚本只接受 --print-jurisdiction / --print-takeover / --print-upstream-parent)" >&2; exit 2 ;;
+  *) echo "✗ 未知参数:$1(本脚本只接受 --no-fetch / --print-jurisdiction / --print-takeover / --print-upstream-parent)" >&2; exit 2 ;;
 esac
 [ "$#" -eq 0 ] || { echo "✗ 多余参数:$*" >&2; exit 2; }
 
@@ -425,15 +430,19 @@ is_codepuppy_owned() {
 # CI 不走这条路:codepuppy-ci.yml 的 `Ensure origin/alpha is available` 步是裸 fetch,失败即 job
 # 红。降级只属于本地档。
 fetched=1
-if ! git fetch --no-tags origin alpha --quiet 2>/dev/null; then
+mirror_fetched=1
+if [ "$GUARD_FETCH" -eq 0 ]; then
+  fetched=0
+  mirror_fetched=0
+  echo "    · --no-fetch: comparing against the local origin/alpha and origin/dev (no remote fetch)"
+elif ! git fetch --no-tags origin alpha --quiet 2>/dev/null; then
   fetched=0
   echo "    (warn: could not fetch origin/alpha — comparing against last-known origin/alpha)"
 fi
 
 # 上游镜像只用来判「这条路径是不是上游的」,**不参与比较基准**(基准仍是 origin/alpha,`#889`)。
 # 取不到不致命:用本地上一次拿到的 origin/dev,并把它的身份与年龄报出来(同 `#913` 的纪律)。
-mirror_fetched=1
-git fetch --no-tags origin dev --quiet 2>/dev/null || mirror_fetched=0
+[ "$GUARD_FETCH" -eq 0 ] || git fetch --no-tags origin dev --quiet 2>/dev/null || mirror_fetched=0
 
 # 基准取不到就**当场红**,不是静默放行(`#889`)。原来的写法是
 # `git diff … origin/dev…HEAD … 2>/dev/null || true`:ref 不存在时 git 报错被吞掉、

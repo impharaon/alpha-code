@@ -3,7 +3,7 @@ import { PLUGIN_HOOK_EVENTS, pluginRelativePath, pluginText, renderPluginText, p
 import { sha256Hex } from "./sha256"
 import { parseJsonc } from "./parsers"
 import { parseMarkdown } from "./markdown"
-import { KERNEL_REVISION, validOpenCodePluginTarget } from "./plugin-package"
+import { KERNEL_REVISION, containerCommand, parseImageReference, validOpenCodePluginTarget } from "./plugin-package"
 import { decodePluginPackageV2 } from "./decoder"
 
 export type { Sha256, RelPath, Json, JsonTemplate, LanguageServer, Source, Provider, TreeNode, LinkedNode, Capture, Text, ToolRule, ModelHint, ArgumentSyntax, SkillDisplay, McpToolDependency, Invocation, SecretNeed, LoginNeed, HookEvent, Hook, EntryV2, Diagnostic, PluginDefaults, PluginPackageV2, CopiedPluginPackage, CommandPluginSource, MarketplaceEntry, MarketplaceInline } from "./plugin-package"
@@ -496,6 +496,61 @@ export function convertMcpServerDefinition(input: Json, source: Source, identity
     context.replace(sanitized.join(""))
     return parts
   }
+  /**
+   * DESIGN-connector-local-reach §4.1: an `oci` package becomes a container entry (unpinned; the install plan pins it). Whether it
+   * can be expressed is decided from the record's shape before any `fieldText`, so a skipped package leaves no secret need and no
+   * rewritten byte. Runtime arguments may only set container variables (`-e`/`--env`) or repeat what the fixed container spec
+   * already does (`-i`, `--interactive`, `--rm`, `--init`); anything else (`-p`, `-v`, `--network`, `--privileged`, positional) is
+   * not expressible.
+   */
+  const ociEntry = (pkg: Record<string, Json>, index: number): EntryV2 | undefined => {
+    const identifier = String(pkg.identifier)
+    const written = parseImageReference(identifier)
+    const image = written && written.tag === undefined && written.digest === undefined && typeof pkg.version === "string" ? identifier + ":" + pkg.version : identifier
+    if (!parseImageReference(image)) return
+    const runtime = Array.isArray(pkg.runtimeArguments) ? pkg.runtimeArguments as Record<string, Json>[] : []
+    const valueOf = (arg: Record<string, Json>) => arg.value ?? arg.default
+    const variableName = (name: string) => /^[^=\s\u0000-\u001f{]{1,256}$/.test(name)
+    const settings: { name: string; arg?: Record<string, Json>; argIndex: number }[] = []
+    for (const [argIndex, arg] of runtime.entries()) {
+      if (arg.type !== "named" || typeof arg.name !== "string") return
+      const bare = valueOf(arg) === undefined && !object(arg.variables)
+      if (["-i", "--interactive", "--rm", "--init"].includes(arg.name) && bare) continue
+      if (arg.name !== "-e" && arg.name !== "--env") return
+      const raw = valueOf(arg)
+      if (typeof raw !== "string") return
+      const split = raw.indexOf("=")
+      const name = split < 0 ? raw : raw.slice(0, split)
+      if (!variableName(name)) return
+      settings.push({ name, argIndex, ...(split < 0 ? {} : { arg }) })
+    }
+    const variables = Array.isArray(pkg.environmentVariables) ? pkg.environmentVariables as Record<string, Json>[] : []
+    if (variables.some((env) => !variableName(String(env.name)))) return
+    const positional = Array.isArray(pkg.packageArguments) ? pkg.packageArguments : pkg.packageArguments === undefined ? [] : undefined
+    if (!positional || positional.some((arg) => !object(arg) || (arg.type !== "positional" && !(arg.type === "named" && typeof arg.name === "string")))) return
+    // Expressible: only now do fields become text (and secrets).
+    const given = new Set(settings.filter((setting) => setting.arg).map((setting) => setting.name))
+    const environment: Record<string, Text> = Object.fromEntries(variables.flatMap((env, envIndex) => given.has(String(env.name)) ? [] :
+      [[String(env.name), fieldText(env, "/packages/" + index + "/environmentVariables/" + envIndex + "/value", String(env.name))]]))
+    for (const setting of settings) {
+      const arg = setting.arg
+      if (!arg) continue
+      // Only the value after `NAME=` is a field: a secret covers the value, and the sanitized definition keeps `NAME=`.
+      const prefix = setting.name + "="
+      const field: Record<string, unknown> = { ...arg, value: String(valueOf(arg)).slice(prefix.length) }
+      delete field.default
+      environment[setting.name] = fieldText(field, "/packages/" + index + "/runtimeArguments/" + setting.argIndex + "/value", setting.name)
+      if (field.value !== String(valueOf(arg)).slice(prefix.length)) {
+        arg.value = prefix + String(field.value)
+        delete arg.default
+      }
+    }
+    const args = (positional as Record<string, Json>[]).flatMap((arg, argIndex): Text[] => [
+      ...(arg.type === "named" ? [[String(arg.name)]] : []),
+      ...(valueOf(arg) !== undefined || object(arg.variables) ? [fieldText(arg, "/packages/" + index + "/packageArguments/" + argIndex + "/value", string(arg.name) ?? "argument")] : []),
+    ])
+    return { kind: "mcp", id, sourcePath: "server.json", sourceName, transport: "stdio", container: { image }, command: containerCommand({ image }, args), environment }
+  }
   if (object(server)) {
     for (const [index, remote] of (Array.isArray(server.remotes) ? server.remotes : []).entries()) {
       if (!object(remote) || (remote.type !== "streamable-http" && remote.type !== "sse") || typeof remote.url !== "string" || /\{[^}]+\}/.test(remote.url)) continue
@@ -516,12 +571,17 @@ export function convertMcpServerDefinition(input: Json, source: Source, identity
       if (pkg.registryType !== "oci" && typeof pkg.version !== "string") continue
       if (pkg.runtimeArguments !== undefined && (!Array.isArray(pkg.runtimeArguments) || pkg.runtimeArguments.some((arg) => !object(arg)))) continue
       if (pkg.environmentVariables !== undefined && (!Array.isArray(pkg.environmentVariables) || pkg.environmentVariables.some((env) => !object(env) || typeof env.name !== "string"))) continue
+      if (pkg.registryType === "oci") {
+        const entry = ociEntry(pkg, index)
+        if (!entry) continue
+        entries.push(entry)
+        break
+      }
       const args = (Array.isArray(pkg.runtimeArguments) ? pkg.runtimeArguments as Record<string, Json>[] : []).flatMap((arg, argIndex): Text[] => [
         ...(arg.type === "named" && typeof arg.name === "string" ? [[arg.name]] : []),
         ...(arg.value !== undefined || object(arg.variables) ? [fieldText(arg, "/packages/" + index + "/runtimeArguments/" + argIndex + "/value", string(arg.name) ?? "argument")] : []),
       ])
-      const command: Text[] = pkg.registryType === "oci" ? [["docker"], ["run"], ["-i"], ["--rm"], ...args, [pkg.identifier]]
-        : pkg.registryType === "npm" ? [["npx"], ["-y"], ...args, [pkg.identifier + "@" + pkg.version]] : [["uvx"], ...args, [pkg.identifier + "==" + pkg.version]]
+      const command: Text[] = pkg.registryType === "npm" ? [["npx"], ["-y"], ...args, [pkg.identifier + "@" + pkg.version]] : [["uvx"], ...args, [pkg.identifier + "==" + pkg.version]]
       const environment = Object.fromEntries((Array.isArray(pkg.environmentVariables) ? pkg.environmentVariables as Record<string, Json>[] : []).map((env, envIndex) => [env.name, fieldText(env, "/packages/" + index + "/environmentVariables/" + envIndex + "/value", String(env.name))]))
       entries.push({ kind: "mcp", id, sourcePath: "server.json", sourceName, transport: "stdio", command, environment })
       break

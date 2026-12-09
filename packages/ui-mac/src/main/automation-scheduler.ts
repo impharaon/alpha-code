@@ -7,7 +7,7 @@
 // (agent=codepuppy-automation readonly 档,阻塞到回复完成)→ 最终回复落 report.md + status.json
 // 进目标项目 .codepuppy/runs/auto-<id>-<ts>/(codepuppy-workdir 守卫)。超 maxDurationMin 中断(abort)。
 
-import { AUTOMATION_PROFILES, elicitationCopy, type AutomationAgentID } from "@opencode/schema/codepuppy-unattended"
+import { AUTOMATION_PROFILES, type AutomationAgentID } from "@opencode/schema/codepuppy-unattended"
 import { readAutomationDenial } from "./automation-run-outcome"
 import { watchAutomationElicitations } from "./automation-elicitation"
 import { SessionMessage } from "@opencode/schema/session-message"
@@ -17,8 +17,8 @@ import { BrowserWindow, Notification, powerMonitor } from "electron"
 // CLIENT subpath(纯 fetch,main 的 Node 环境同样适用;v2 barrel 的 Node-only 依赖问题是 renderer 限定)
 import { engineClient } from "./engine-client"
 import { promptAndWait } from "./engine-session-turn"
-import type { AutomationEvent, AutomationRunNowErrorCode, AutomationRunRecord, AutomationStopErrorCode, AutomationTask } from "../shared/automation-types"
-import { AUTOMATION_DEFAULTS } from "../shared/automation-types"
+import type { AutomationEvent, AutomationRunBlock, AutomationRunNowErrorCode, AutomationRunRecord, AutomationStopErrorCode, AutomationTask } from "../shared/automation-types"
+import { AUTOMATION_DEFAULTS, automationRunBlockCopy } from "../shared/automation-types"
 import { rescheduleAfterGap, shouldTripBreaker } from "../shared/automation-schedule"
 import { getAutomation, listAutomations, readAutomationState, saveAutomation, writeAutomationState } from "./codepuppy-automations"
 import { writeRunFiles } from "./codepuppy-workdir"
@@ -346,13 +346,14 @@ async function executeTask(task: AutomationTask): Promise<AutomationRunRecord> {
     await elicitation.stop()
     const denial = await readAutomationDenial(engine, sessionID, profile, controller.signal)
     controller.signal.throwIfAborted()
-    const status = denial ? "failed" as const : "ok" as const
+    const blocked: AutomationRunBlock | undefined = denial && { kind: "denied", reason: denial.reason, tool: denial.tool }
+    const status = blocked ? "failed" as const : "ok" as const
     const finishedAt = new Date().toISOString()
     const runId = `auto-${task.id}-${runTimestamp(new Date(started))}`
     const saved = writeRunFiles(directory, runId, {
       "report.md": reply || "(空回复)",
       "status.json": JSON.stringify(
-        { taskId: task.id, name: task.name, sessionID, at, finishedAt, status, ...(denial ? { error: denial } : {}), schedule: task.schedule, prompt: task.prompt },
+        { taskId: task.id, name: task.name, sessionID, at, finishedAt, status, ...(blocked ? { error: automationRunBlockCopy(blocked) } : {}), schedule: task.schedule, prompt: task.prompt },
         null,
         2,
       ),
@@ -367,17 +368,25 @@ async function executeTask(task: AutomationTask): Promise<AutomationRunRecord> {
       durationMs: Date.now() - started,
       ...(sessionID ? { target: { kind: "local-session" as const, engine: "automation" as const, sessionID } } : {}),
       runDir: saved.ok ? saved.dir : undefined,
-      summary: denial ?? firstLine.slice(0, 120),
+      summary: blocked ? automationRunBlockCopy(blocked) : firstLine.slice(0, 120),
+      ...(blocked ? { blocked } : {}),
     }
   } catch (error) {
     await elicitation?.stop()
     const denial = !timedOut && !stopped && sessionID ? await readAutomationDenial(engine, sessionID, profile, controller.signal) : undefined
     const status = timedOut ? "timeout" : stopped ? "stopped" : "failed"
+    const blocked: AutomationRunBlock | undefined = denial
+      ? { kind: "denied", reason: denial.reason, tool: denial.tool }
+      : !timedOut && !stopped && elicitation?.connector
+        ? { kind: "elicitation", connector: elicitation.connector }
+        : undefined
     const summary = timedOut
       ? `超过 ${task.budget.maxDurationMin} 分钟,已中断`
       : stopped
         ? "已手动停止"
-        : denial ?? (elicitation?.connector ? elicitationCopy(elicitation.connector) : error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300))
+        : blocked
+          ? automationRunBlockCopy(blocked)
+          : error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300)
     // 失败也留痕(best-effort):status.json 进 run 目录,方便详情页回溯。
     const runId = `auto-${task.id}-${runTimestamp(new Date(started))}`
     const saved = writeRunFiles(directory, runId, {
@@ -394,6 +403,7 @@ async function executeTask(task: AutomationTask): Promise<AutomationRunRecord> {
       ...(sessionID ? { target: { kind: "local-session" as const, engine: "automation" as const, sessionID } } : {}),
       runDir: saved.ok ? saved.dir : undefined,
       summary,
+      ...(blocked ? { blocked } : {}),
     }
   } finally {
     await elicitation?.stop()

@@ -2,7 +2,7 @@
 // 立即运行 / 停止本次、更多(删除);下面三个关键数字;页签 运行记录 / 任务内容 / 设置。设置与任务内容逐行自动保存,
 // 行尾显示保存中 / 已保存 / 没保存成功(带重试)。
 import { createEffect, createMemo, createSignal, on, onCleanup, Show, untrack } from "solid-js"
-import { AUTOMATION_DEFAULTS, type AutomationEdit, type AutomationRunRecord } from "../../../shared/automation-types"
+import { AUTOMATION_DEFAULTS, automationRunBlockCopy, type AutomationEdit, type AutomationRunRecord } from "../../../shared/automation-types"
 import type { AuthState } from "../../../preload/types"
 import { subscribeAuthState } from "../../auth-recovery"
 import { recordWorkspaceOpen } from "../../codepuppy-ui/workspace-writable"
@@ -53,7 +53,7 @@ const draftOf = (task: ListedTask): PlanDraft => ({
   notify: task.notify.system,
 })
 
-/** 一次运行在「结果」一栏写什么:成功写回复首行;失败只写认得出的原因(原始报错只进日志)。 */
+/** 一次运行在「结果」一栏写什么:成功写回复首行;失败只写认得出的原因(停在哪一步、已知原因码;原始报错只进日志)。 */
 function resultText(record: AutomationRunRecord): string {
   switch (record.status) {
     case "ok":
@@ -67,6 +67,7 @@ function resultText(record: AutomationRunRecord): string {
     case "skipped-cap":
       return "今天的运行次数到上限了，这次跳过了"
     default:
+      if (record.blocked) return automationRunBlockCopy(record.blocked)
       return automationActionCopy(record.reasonCode) ?? "没能完成"
   }
 }

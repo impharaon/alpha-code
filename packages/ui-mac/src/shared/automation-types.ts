@@ -2,7 +2,13 @@
 // 落盘:<current-environment-root>/automations/<id>.json(main/codepuppy-automations.ts);运行记录写目标项目
 // .codepuppy/runs/auto-<id>-<ts>/(ADR-019 schema)。跨 bundle 共享类型与默认值,载体消费 schema 权威。
 
-import { AUTOMATION_PROFILES, type AutomationAgentID } from "@opencode/schema/codepuppy-unattended"
+import {
+  AUTOMATION_PROFILES,
+  elicitationCopy,
+  unattendedDenialCopy,
+  type AutomationAgentID,
+  type UnattendedDenial,
+} from "@opencode/schema/codepuppy-unattended"
 
 /** 调度形状。tz 字段 A1 只存不算(计算用系统本地时区,ADR-022 §边界)。 */
 export type AutomationSchedule =
@@ -22,6 +28,18 @@ export type AutomationRunTarget =
   | { kind: "local-session"; engine: "automation"; sessionID: string }
   | { kind: "cloud-job"; jobId: string }
 
+/**
+ * 这次运行停在哪一步(SPEC-unattended-run-permissions BR-06,设计 §4.4):调度器从运行会话投影出的结构化原因。
+ * summary 与运行表那一行都用 `automationRunBlockCopy` 的同一句话(规格文案的唯一出处在 schema);界面不读 summary。
+ */
+export type AutomationRunBlock =
+  | { kind: "denied"; reason: UnattendedDenial["reason"]; tool: string }
+  | { kind: "elicitation"; connector: string }
+
+export function automationRunBlockCopy(block: AutomationRunBlock): string {
+  return block.kind === "denied" ? unattendedDenialCopy(block.reason, block.tool) : elicitationCopy(block.connector)
+}
+
 export interface AutomationRunRecord {
   at: string // ISO,触发时刻
   status: AutomationRunStatus
@@ -34,6 +52,8 @@ export interface AutomationRunRecord {
   summary?: string
   /** [#1592] 已知失败原因的结构码:列表行据它出人话;没有码的失败列表行只写「上次失败」。 */
   reasonCode?: AutomationRunReasonCode
+  /** 被拒或连接器要补充信息而停下的那一步;运行表据它写原因(`#2000`)。 */
+  blocked?: AutomationRunBlock
 }
 
 export interface AutomationTask {

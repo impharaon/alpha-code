@@ -91,8 +91,7 @@ CI_STEPS=(
 # 重置回 .husky/_(其全量 turbo typecheck 在 ADR-020 冻结偏斜下因 session-ui 恒红)。
 # 此处仅在值偏离时重挂 alpha 门,使 .githooks/pre-push(= 本脚本)成为默认 push 门,同时
 # 让一次健康的 pre-push 连共享 .git/config 的文件身份都不改。逃生:CODEPUPPY_HOOKS_DISABLE=1。
-# --static 不是 push 门(lane 在共享 .git 的 worktree 里跑它),不碰 git 配置。
-if [ "$static" -eq 0 ] && [ "${CODEPUPPY_HOOKS_DISABLE:-}" != "1" ]; then
+if [ "${CODEPUPPY_HOOKS_DISABLE:-}" != "1" ]; then
   current_codepuppy_hooks_path="$(git config --local --get core.hooksPath 2>/dev/null || true)"
   if [ "$current_codepuppy_hooks_path" != ".githooks" ]; then
     git config --local core.hooksPath .githooks 2>/dev/null || true

@@ -1948,8 +1948,8 @@ export const dict = {
   "codepuppy.timeline.turnErrorTitle": "这轮回复没有完成",
   // `#1588` AC3(批准稿 #turn-error):认得出的五类原因 —— 标题与出路。
   "codepuppy.timeline.turnErrorBilling": "余额或会员不足",
-  "codepuppy.timeline.turnErrorAllowance7d": "本周会员额度已用完，将于 {{when}} 恢复",
-  "codepuppy.timeline.turnErrorAllowance7dPlain": "本周会员额度已用完。",
+  "codepuppy.timeline.turnErrorAllowance7d": "7 天会员额度已用完，将于 {{when}} 恢复",
+  "codepuppy.timeline.turnErrorAllowance7dPlain": "7 天会员额度已用完。",
   "codepuppy.timeline.turnErrorAllowancePlain": "会员额度已用完。",
   "codepuppy.timeline.turnErrorAllowancePlainWhen": "会员额度已用完，将于 {{when}} 恢复",
   "codepuppy.timeline.turnErrorRouteStopped": "这个模型的计费已暂停，待人工审核后再使用。这不是会员额度用完。",

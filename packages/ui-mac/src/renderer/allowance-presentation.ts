@@ -127,7 +127,7 @@ export type AllowanceMessageKey =
 
 /**
  * 产品已取消 5 小时额度(INT-web-ux-greenfield I-24);平台改完之前仍可能按 5 小时窗拒绝。凡带 5 小时窗的拒绝都写通用的
- * 会员额度句,恢复时刻照用平台给的;只有 7 天窗时才点名「本周」。
+ * 会员额度句,恢复时刻照用平台给的;只有 7 天窗时才点名「7 天」。
  */
 export function allowanceMessageKey(windows: readonly AllowanceWindowId[], hasWhen: boolean): AllowanceMessageKey {
   if (windows.includes("7d") && !windows.includes("5h"))

@@ -5079,7 +5079,7 @@ describe("#1588 AC3 回合错误卡:五类按错误名与状态码认,标题与�
   test("account_allowance_exhausted shows the same reset and actions on the OpenAI and Anthropic wires", async () => {
     const host = mount()
     runtime.setTimelineIntentsEnabled(true)
-    const title = `本周会员额度已用完，将于 ${localStamp(allowance.reset_at)} 恢复`
+    const title = `7 天会员额度已用完，将于 ${localStamp(allowance.reset_at)} 恢复`
     const carriers = [
       { message: "Payment Required", responseBody: openaiAllowance },
       { message: "Payment Required", responseBody: anthropicAllowance },

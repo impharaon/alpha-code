@@ -159,7 +159,7 @@ export function createCloudPreflight(input: { task: () => string; ready: () => b
     suppressVerdict: () => setVerdictSuppressed(true),
     /** 用户改了输入或开始新的提交时宿主调用。 */
     releaseVerdict: () => setVerdictSuppressed(false),
-    /** 目录表单原来那行「预留 US$…」:只在查不到、或表单未就绪(不请求)时保留。 */
+    /** 目录表单原来那行结算说明(不写目录的美元预留额,I-22):只在查不到、或表单未就绪(不请求)时保留。 */
     showsLegacyHold: () => view().kind === "off" || view().kind === "unavailable",
   }
 }

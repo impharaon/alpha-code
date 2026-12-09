@@ -131,7 +131,7 @@ function DescribedForm(props: { cloud: CloudBehaviorV1; ready: boolean; recoveri
       </div>
       <Show when={preflight.showsLegacyHold()}>
         <p class="codepuppy-ext-dnote" data-cloud-hold="">
-          {t("codepuppy.ext.cloudHold", { usd: props.cloud.holdUsd.toFixed(2) })}
+          {t("codepuppy.ext.cloudHold")}
         </p>
       </Show>
       <div class="codepuppy-ext-cloudrun">

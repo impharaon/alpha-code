@@ -220,12 +220,12 @@ const submitFor = (box: Box) => primary().click()
 const HOLD = (yuan: string) => zh["codepuppy.ext.preflightHold"].replace("{{yuan}}", yuan)
 const FULL_CARD = [
   ["可用余额", "¥1000.00"],
-  ["7 日额度", "16,000 / 16,000"],
+  ["7 天额度", "16,000 / 16,000"],
   ["额度用完后用余额付", "关"],
 ]
 const PENDING_CARD = [
   ["可用余额", "…"],
-  ["7 日额度", "…"],
+  ["7 天额度", "…"],
   ["额度用完后用余额付", "…"],
 ]
 
@@ -277,7 +277,7 @@ describe.each(BOXES)("alpha-code#1686 preflight in the %s send box", (box) => {
   test("allowance used up: warning with the existing sentence and 打开余额支付 → overflow page", async () => {
     const view = mount(box, { reply: async () => refused("account_allowance_exhausted", (v) => (v.account.plan.window7d!.remaining_credits = 0)) })
     await flush()
-    expect(card()![1]).toEqual(["7 日额度", "0 / 16,000"])
+    expect(card()![1]).toEqual(["7 天额度", "0 / 16,000"])
     const b = banner()!
     expect([b.kind, b.title, b.details]).toEqual(["warning", "现在发不了", [zh["codepuppy.ext.cloudErrAllowance"]]])
     expect(b.action!.textContent).toBe("打开余额支付")

@@ -647,6 +647,12 @@ export const CodePuppyExt: Plugin.Plugin = {
       })().catch((cause) => {
         if (!events.signal.aborted) error(`[@codepuppy/ext] file change subscription ended: ${describe(cause)}`)
       })
+      // 会话删掉 ⇒ 识图登记簿与本会话的生图记录一起清掉(导入可以复用已删会话的 id,不能继承它的记录)。
+      void (async () => {
+        for await (const event of context.event.subscribe({ types: ["session.deleted"], signal: events.signal })) vision.sessionDeleted(event.data.sessionID)
+      })().catch((cause) => {
+        if (!events.signal.aborted) error(`[@codepuppy/ext] session deletion subscription ended: ${describe(cause)}`)
+      })
       void (async () => {
         for await (const event of context.event.subscribe({ types: [...RELOAD_POKE_EVENTS], signal: events.signal })) {
           if (bootstrap.switches.extVerbose) log(`[@codepuppy/ext] event: ${event.type}`)

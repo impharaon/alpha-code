@@ -152,7 +152,7 @@ const dispatchInput = objectInput(
 export function createCloudTools(
   bridge: Pick<HubBridge, "cloudAccess" | "cloudCall">,
   context: Pick<Plugin.Context, "location">,
-  imageGenerated?: (sessionID: string, image: { saved_path: string; sha256: string }) => Promise<void>,
+  imageGenerated?: (sessionID: string, image: { saved_path: string; sha256: string }) => void,
 ): ToolInfo[] {
   const directory = context.location.directory
   const tool = (
@@ -167,7 +167,7 @@ export function createCloudTools(
       const output = await callCloud(bridge, { tool: name, args, directory, ctx, timeoutMs: BRIDGE_TIMEOUT_MS[name] })
       const saved = output as { saved_path?: unknown; sha256?: unknown } | null
       if (name === "cloud_image_generate" && imageGenerated && typeof saved?.saved_path === "string" && saved.saved_path && typeof saved.sha256 === "string")
-        await imageGenerated(ctx.sessionID, { saved_path: saved.saved_path, sha256: saved.sha256 })
+        imageGenerated(ctx.sessionID, { saved_path: saved.saved_path, sha256: saved.sha256 })
       return { content: JSON.stringify(output), metadata: {} }
     },
   })

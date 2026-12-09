@@ -8,8 +8,8 @@ import { outputs } from "../../ui-mac/resources/video-mcp/contracts"
 //   · `session.hook.context`(每次模型请求前,拿到这次请求的 `messages` 副本与 `model`):
 //       ① 从这次请求的历史里重建本会话的图片登记簿 —— 用户消息里的图片 `media` 部件、`read` 工具结果里的图片文件项
 //          (路径取同一次调用的 `input.path`)、本会话 `cloud_image_generate` 写下且盘上内容仍是那份的图(路径与 sha256 取它的
-//          结果,且要对得上生图工具执行时报来的记录 `imageGenerated` —— 历史本身可以伪造;只登记、不自动识图,追问时重新核对
-//          盘上内容);编号按出现顺序,所以每次请求重建的结果一样,重启也不漂移;
+//          结果,且要对得上本进程里生图工具执行时报来的记录 `imageGenerated` —— 历史本身可以伪造;只登记、不自动识图,追问时
+//          重新核对盘上内容);编号按出现顺序,所以每次请求重建的结果一样;
 //       ② 历史里 `codepuppy_vision` 因审核被拒的结果(远端 isError ⇒ 2.x 记成 error 结果),换成一句登记过的「这张图片无法识别」;
 //       ③ 模型看不了图 ⇒ 把每张图换成登记过的转写块 / 失败块(只改本次请求的副本,不动持久化的消息),并在 system 末尾追加
 //          一段登记过的说明(云端可用 ⇒ 带追问工具 id 的那句,不可用 ⇒ 离线那句)。2.x 自己对不支持的部件会换成一句报错
@@ -90,8 +90,6 @@ type ContextEvent = {
 
 const REFUSAL_CODES = /content_refused|content_blocked/
 const STORAGE_PREFIX = "vision:"
-/** 插件存储里本会话生图工具写下的文件(键 + 会话 id,值是 `sha256\0绝对路径` 的 JSON 数组)。 */
-const GENERATED_PREFIX = "vision-generated:"
 
 /** 2.x 媒体部件的字节(base64);拿不到(远端 URL / 供应商句柄)⇒ undefined。 */
 function mediaBase64(part: Part): { base64: string; mime: string } | undefined {
@@ -168,32 +166,14 @@ export function createCloudVisionHooks(deps: CloudVisionHookDeps) {
   const sessions = new Map<string, VisionSession>()
   const documentReads = new Map<string, Map<string, string>>()
   /**
-   * 本会话生图工具真的写下过的文件(会话 → `sha256\0绝对路径`),由 cloud_image_generate 执行完时报来(`imageGenerated`),
-   * 存在插件存储里,重启后同一份历史仍认。历史里的生图结果只有对得上这里的才登记:历史可以伪造(导入的会话原样保留工具结果,
-   * core/src/session/transfer.ts),名字和声明的哈希证明不了图是本会话生成的。
+   * 本进程里这个会话的生图工具真的写下过的文件(会话 → `sha256\0绝对路径`),由 cloud_image_generate 执行完时报来
+   * (`imageGenerated`)。历史里的生图结果只有对得上这里的才登记:历史可以伪造(导入的会话原样保留工具结果,
+   * core/src/session/transfer.ts),名字和声明的哈希证明不了图是本会话生成的。只在内存里:插件存储在引擎库的 KV 里,
+   * 工具写得到,不能当可信来源 —— 重启后,之前生成的图要先 Read 才能追问(拒绝、不出网)。会话删掉就清掉(`sessionDeleted`):
+   * 导入可以复用一个已删会话的 id。
    */
-  const generatedFiles = new Map<string, Promise<Set<string>>>()
+  const generatedFiles = new Map<string, Set<string>>()
   const generatedKey = (image: { path: string; sha256: string }) => `${image.sha256}\0${image.path}`
-  const generatedFor = (sessionID: string): Promise<Set<string>> => {
-    let files = generatedFiles.get(sessionID)
-    if (!files) {
-      files = (async () => {
-        let stored: unknown
-        try {
-          stored = await deps.storage?.get(GENERATED_PREFIX + sessionID)
-        } catch (error) {
-          deps.error?.(`[@codepuppy/ext] cloud vision: generated-image records unavailable (${error instanceof globalThis.Error ? error.message : String(error)})`)
-        }
-        let list: unknown = []
-        try {
-          if (typeof stored === "string") list = JSON.parse(stored)
-        } catch {}
-        return new Set(Array.isArray(list) ? list.filter((key): key is string => typeof key === "string") : [])
-      })()
-      generatedFiles.set(sessionID, files)
-    }
-    return files
-  }
   /** 只因生图写下而登记、历史里没有它字节的图(会话 → 哈希 → 路径):每次追问前重新核对盘上内容。 */
   const generatedOnly = new Map<string, Map<string, string>>()
   const sessionFor = (sessionID: string): VisionSession => {
@@ -235,7 +215,7 @@ export function createCloudVisionHooks(deps: CloudVisionHookDeps) {
         const videoTools = new Set<string>()
         /** 生图结果的工具调用 id → 盘上那张图(读盘是异步的,先读好,下面按出现顺序登记,编号与 Read 的图一起不漂移)。 */
         const generated = new Map<string, { base64: string; path: string }>()
-        const generatedHere = await generatedFor(event.sessionID)
+        const generatedHere = generatedFiles.get(event.sessionID)
         const onlyGenerated = generatedOnly.get(event.sessionID) ?? new Map<string, string>()
         generatedOnly.set(event.sessionID, onlyGenerated)
         /** 这次历史里带着字节出现过的图:它们不靠盘上文件,不必再核对。 */
@@ -248,7 +228,7 @@ export function createCloudVisionHooks(deps: CloudVisionHookDeps) {
             if (part.type !== "tool-result") continue
             if (!videoTools.has(toolName(part)) && await deps.isVideoFrames(toolName(part))) videoTools.add(toolName(part))
             const claim = generatedImageClaim(part, deps.directory)
-            if (!claim || !generatedHere.has(generatedKey(claim))) continue
+            if (!claim || !generatedHere?.has(generatedKey(claim))) continue
             if (session.list().some((entry) => entry.hash === claim.sha256 && entry.path === claim.path)) continue
             const bytes = await generatedImageBytes(claim)
             if (bytes) generated.set(String(part.id), { base64: bytes.toString("base64"), path: claim.path })
@@ -455,16 +435,20 @@ export function createCloudVisionHooks(deps: CloudVisionHookDeps) {
 
     /**
      * cloud_image_generate 执行完、main 报回落盘路径与 sha256 时由生图工具调用(plugin.ts 交给 createCloudTools):记下「这个会话的
-     * 生图工具写下了这份内容」,之后历史里那条生图结果才登记。绝不抛(存不进插件存储只影响重启后是否还认)。
+     * 生图工具写下了这份内容」,之后历史里那条生图结果才登记。
      */
-    async imageGenerated(sessionID: string, image: { saved_path: string; sha256: string }): Promise<void> {
-      const files = await generatedFor(sessionID)
+    imageGenerated(sessionID: string, image: { saved_path: string; sha256: string }): void {
+      const files = generatedFiles.get(sessionID) ?? new Set<string>()
       files.add(generatedKey({ path: path.resolve(deps.directory, image.saved_path), sha256: image.sha256 }))
-      try {
-        await deps.storage?.set(GENERATED_PREFIX + sessionID, JSON.stringify([...files]))
-      } catch (error) {
-        deps.error?.(`[@codepuppy/ext] cloud vision: generated-image record not stored (${error instanceof globalThis.Error ? error.message : String(error)})`)
-      }
+      generatedFiles.set(sessionID, files)
+    },
+
+    /** 会话删掉了(plugin.ts 订阅 `session.deleted`):忘掉它的登记簿与生图记录 —— 之后用同一个 id 导入的会话从零开始。 */
+    sessionDeleted(sessionID: string): void {
+      sessions.delete(sessionID)
+      documentReads.delete(sessionID)
+      generatedFiles.delete(sessionID)
+      generatedOnly.delete(sessionID)
     },
 
     /** 测试与诊断用:本 Location 里某会话的登记簿。 */

@@ -70,6 +70,8 @@ import { providerAllowList, providerAllowTail, refuseOutsideProviderAllowList } 
 import { inProcessEngine } from "../../ui-mac/src/main/in-process-engine"
 import { PROJECT_HIDDEN_DIR } from "../../ui-mac/src/shared/project-hidden-dir"
 import { memoryContextSegment } from "./memory-context"
+import { registerLocationView } from "./location-view"
+import { documentPythonEnvironmentRequest } from "./document-python-request"
 
 // ── `#1665` I2:进程级对象(定制中心桥 + 重载调度器)──────────────────────────────────────────────
 // OpenCode 2 给**每个 Location** 各求值一次本模块(开工实测:两个目录 ⇒ 求值 2 次、setup 2 次;重载后再各 1 次;Node 下
@@ -153,7 +155,7 @@ export const CodePuppyExt: Plugin.Plugin = {
     processState().managedMcpNames.set(bootstrap.paths.globalRoot, seenMcp)
     for (const pkg of readRuntimeSnapshot(bootstrap.paths.globalRoot)?.packages ?? []) for (const item of pkg.entries) if (item.entry.kind === "mcp" && item.hostName) seenMcp.add(item.hostName)
     // SPEC-engine-config-fence BR-03:工具策略文档由 main 写 —— 有 parentPort 时桥给出 main 的写者(DESIGN-engine-config-fence §4.5)
-    const policy = await registerPolicy(context, processState().hubBridge.unattended, processState().hubBridge.resolveInstallSubject, processState().hubBridge.toolPolicy, processState().hubBridge.network, processState().hubBridge.readWriteScope, () => processState().hubBridge.cloudAccess()?.host)
+    const policy = await registerPolicy(context, processState().hubBridge.unattended, processState().hubBridge.resolveInstallSubject, processState().hubBridge.toolPolicy, processState().hubBridge.network, processState().hubBridge.readWriteScope, () => processState().hubBridge.cloudAccess()?.host, processState().executionBindings)
     const directory = context.location.directory
     const { hubBridge, reloads } = processState()
     const registration = {}
@@ -494,11 +496,19 @@ export const CodePuppyExt: Plugin.Plugin = {
         return cfg
       }
 
-      await context.mcp.transform(async (editor) => {
+      // #2000 F2: the document Python environment is asked for once, outside the synchronous transform (document-python-request.ts).
+      const documentRegistered = Promise.withResolvers<boolean>()
+      const requestPythonEnvironment = documentPythonEnvironmentRequest({
+        registered: documentRegistered.promise,
+        resolve: () => documentHost().pythonEnvironment(context.location),
+        reload: () => context.mcp.reload(),
+        error,
+        describe,
+      })
+      await context.mcp.transform((editor) => {
         // DESIGN-v033 §4.9.3 (#1963): which servers this transform redefined, how long it took and which IPC it awaited.
         // Names and milliseconds only — definitions are compared in memory and never logged.
         const started = performance.now()
-        const awaitedIpc = new Set<"python-environment" | "native-sources">()
         const definitions = () => {
           try {
             return new Map(Array.from(editor.list(), ([name, config]) => [name, JSON.stringify(config)] as const))
@@ -545,21 +555,19 @@ export const CodePuppyExt: Plugin.Plugin = {
             if (!declaredFirstPartyTools(name, config, bootstrap.paths.officeMcpManifest, readFileSync, previous, bootstrap.launchers)) continue
             const resources = dirname(dirname(bootstrap.paths.officeMcpManifest))
             if (!checkCodePuppyOfficeMcpSafety(name, config as unknown as Record<string, unknown>, context.location.directory, resources, previous).ok) continue
-            try {
-              const host = documentHost()
-              awaitedIpc.add("python-environment")
-              const environment = await host.pythonEnvironment(context.location)
-              editor.update(name, (entry) => { if (entry.type === "local") entry.environment = { ...entry.environment, ...environment } })
-            } catch (cause) {
-              error(`[@codepuppy/ext] document Python environment unavailable: ${describe(cause)}`)
+            const environment = documentPythonEnvironmentFor(context.location)
+            if (!environment) {
+              requestPythonEnvironment()
+              continue
             }
+            editor.update(name, (entry) => { if (entry.type === "local") entry.environment = { ...entry.environment, ...environment } })
           }
         } catch (cause) {
           error(`[@codepuppy/ext] project MCP merge failed: ${describe(cause)}`)
         } finally {
           const after = definitions()
           const servers = before && after ? [...new Set([...before.keys(), ...after.keys()])].filter((name) => before.get(name) !== after.get(name)).toSorted() : []
-          log(`[@codepuppy/ext] mcp.transform ${JSON.stringify({ servers, durationMs: Math.round(performance.now() - started), awaitedIpc: [...awaitedIpc] })}`)
+          log(`[@codepuppy/ext] mcp.transform ${JSON.stringify({ servers, durationMs: Math.round(performance.now() - started) })}`)
         }
       })
       await context.agent.transform((editor) => {
@@ -648,6 +656,9 @@ export const CodePuppyExt: Plugin.Plugin = {
         if (!events.signal.aborted) error(`[@codepuppy/ext] event subscription ended: ${describe(cause)}`)
       })
 
+      // #2000 D2:桌面打开着这个目录时续一份租约,引擎的空闲清理就不收走它。
+      await registerLocationView(context).catch((cause) => error(`[@codepuppy/ext] folder view lease not registered: ${describe(cause)}`))
+
       // #1761 的生产调用者(#1760):本进程一个经桥的文档宿主,本 Location 按 main 的启动文档投影登记;缺投影(没有文档资源的构建)
       // 时不登记,文档工具如实报未登记。失败只记一行,不撤掉已挂的闸。
       try {
@@ -663,10 +674,13 @@ export const CodePuppyExt: Plugin.Plugin = {
               resources: { python: documents.python, assets: documents.assets, templates: documents.templates, documentRuntimeRoot: documents.documentRuntimeRoot, verify: documents.verify, render: documents.render, recalculate: documents.recalculate },
             }),
           )
+          documentRegistered.resolve(true)
           await registerDocumentPreview(context, documents)
         }
       } catch (cause) {
         error(`[@codepuppy/ext] document tools not registered: ${describe(cause)}`)
+      } finally {
+        documentRegistered.resolve(false)
       }
 
       // ── 项目插件扇出(P10):`.codepuppy/plugins/*.js`,信任门之后才加载;它们的钩子排在 ext 自己的之后、seal 之前;

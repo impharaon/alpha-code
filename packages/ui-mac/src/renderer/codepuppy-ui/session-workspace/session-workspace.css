@@ -183,13 +183,22 @@
   background: var(--a-bg-canvas);
 }
 
+/* U09:停靠区最多占会话区的 70%,时间线至少留 30%。超出的高度只由待处理卡片那一块让出
+ * (它自己滚),输入框不缩、始终整块在视口里 —— 这一串 flex 列 + min-height:0 把上限一路传到那一块。 */
 .a-swk-composer-dock {
-  flex: none;
+  display: flex;
+  flex: 0 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  max-height: 70%;
   padding: 12px 20px 16px;
   background: var(--a-bg-canvas);
 }
 
 .a-swk-composer-host {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
   width: min(680px, calc(100% - 64px)); /* 界面优化稿 .dock:与对话内容同一公式 */
   margin: 0 auto;
 }
@@ -199,6 +208,23 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-height: 0;
+}
+
+/* 待处理卡片(提问 / 子助手 / 表单 / 排队 / 任务清单 / 撤销)那一块:放不下时自己滚,不把输入框挤出去。 */
+.a-swk-dock-pending {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+/* 只有待处理那一块会缩;输入框、子会话条、免责小字与每张卡都按内容高度,不被压扁。 */
+.a-swk-dock > :not(.a-swk-dock-pending),
+.a-swk-dock-pending > * {
+  flex-shrink: 0;
 }
 
 /* alpha-code issue 1225(此处刻意不写 `#` + 数字 —— 那个形状会被本文件的
@@ -566,6 +592,12 @@
 
 .a-swk-rail-grip:focus-visible {
   outline: none;
+}
+
+/* 原生预览(网页 / PDF / Office)画在页面之上,DOM 的层级盖不住它:占位让出左缘的拖拽热区,
+ * 分隔线与它的高亮在文档旁始终看得见、抓得住。宽度与上面的热区同值。 */
+.a-swk-rail-host .pv-native-slot {
+  margin-left: 6px;
 }
 
 /* Rail tab strip — the approved switching surface for the right-rail panels (审查/文件/终端). */

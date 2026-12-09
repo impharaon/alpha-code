@@ -412,7 +412,6 @@ export interface ExtensionsApi {
   installFromSource: ExtApi["installFromSource"]
   installPackage: ExtApi["installPackage"]
   setPackageState: ExtApi["setPackageState"]
-  savePackageSecrets: ExtApi["savePackageSecrets"]
   /** `#784` 第 7/9 跳:整包移除。**唯一**一条整包卸载通道 —— 详情页与 Hub 的包卡都走它,
    *  于是「卸完要让引擎当场重载」只需要在这一个地方成立(G20)。
    *  今天详情页的 `removePackage` 只 `refetchInstalled()` 不 refresh ⇒ 移除之后技能仍然
@@ -1173,12 +1172,6 @@ export function useExtensions(
     return result
   }
 
-  async function savePackageSecrets(intent: Parameters<ExtApi["savePackageSecrets"]>[0]) {
-    const result = await extIpc.savePackageSecrets(intent)
-    if (result.ok) await Promise.all([loadInstalls(), loadHubView(), loadStatus()])
-    return result
-  }
-
   async function uninstallPackage(packageId: string): Promise<LocalPackageUninstallResult> {
     const r = await extIpc.uninstallPackage(packageId)
     if (!r.ok) return r
@@ -1236,7 +1229,6 @@ export function useExtensions(
     installFromSource,
     installPackage,
     setPackageState,
-    savePackageSecrets,
     uninstallPackage,
     installAgentEntry,
     installCatalogIntent,

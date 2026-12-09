@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import type { AccountResult, AccountSummary, AuthState } from "../preload/types"
-import { accountIdentityKey, accountSummary, readAccountSummary, resetAccountSummaryForTests } from "./account-summary"
+import { accountIdentityKey, accountSummary, currentAccountSummary, markAccountSummaryStale, readAccountSummary, resetAccountSummaryForTests } from "./account-summary"
 import { resetAuthRecoveryForTests } from "./auth-recovery"
 
 // #1934(DESIGN-v033-shell-layout-a11y §4.13):账户共享现值随登录身份走。账号身份只有 `accountIdentityKey` 一种写法;
@@ -148,5 +148,29 @@ describe("共享现值随登录身份清空(#1934)", () => {
     main.set(accountA)
     await settle()
     expect(accountSummary()?.balanceFen).toBe(100)
+  })
+})
+
+// #2000 F6:输入框每次走模型链(挂上、切会话)都要账户状态;有共享现值就直接用,不再问 main。
+// 红在 08c18a2c30:没有这个入口,输入框每挂一次就取一次。
+describe("切会话时输入框复用刚取到的账户状态(#2000 F6)", () => {
+  test("刚取到就复用;登出 / 换号后、打开过付款页之后都重新取", async () => {
+    const main = installMain(accountA)
+    await readAccountSummary()
+    await settle()
+    expect(main.summaryCalls).toBe(1)
+    expect((await currentAccountSummary()) as AccountSummary).toMatchObject({ balanceFen: 100 })
+    expect((await currentAccountSummary()) as AccountSummary).toMatchObject({ balanceFen: 100 })
+    expect(main.summaryCalls).toBe(1)
+
+    markAccountSummaryStale()
+    await currentAccountSummary()
+    expect(main.summaryCalls).toBe(2)
+
+    main.set(accountB)
+    await settle()
+    main.reply(async () => summaryOf(500))
+    expect((await currentAccountSummary()) as AccountSummary).toMatchObject({ balanceFen: 500 })
+    expect(main.summaryCalls).toBe(3)
   })
 })

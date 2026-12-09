@@ -1562,6 +1562,83 @@ describe("alpha-code#1686 the auth-state broadcast follows the account identity"
   })
 })
 
+// alpha-code#2000:手机号短信登录的账号没有邮箱,桌面没有名字可写。alpha-web 在桌面信封里加了顶层兄弟字段
+// `phone_masked`(alpha-web fix/account-display-phone)。本文件的 decodeTokenResponse 与 v0.3.4 逐字相同
+// (`git diff v0.3.4 -- codepuppy-auth.ts` 在本改动之前对这个函数为空),所以第一条用例在改动前跑就是
+// 「已发布的 0.3.4 拿到新信封照常登录」的证据。
+describe("alpha-code#2000 the masked phone names a phone-login account", () => {
+  /** alpha-web 桌面信封的十一个键(tests/oauth-token-endpoint-protocol.test.mjs 钉住同一组),endpoints 除外。 */
+  function webEnvelope(bundle: Record<RoutePurpose, string>, extra: Record<string, unknown> = {}) {
+    return {
+      token_type: "Bearer",
+      platform_access_tokens: bundle,
+      mcp_access_token: "mcp-opaque",
+      archive_access_token: "archive-opaque",
+      refresh_token: "refresh-new",
+      expires_in: 900,
+      refresh_expires_in: 2_592_000,
+      scope: "openid profile platform",
+      session_id: "session-new",
+      phone_masked: "138****0002",
+      ...extra,
+    }
+  }
+
+  test("the envelope with phone_masked decodes (the bundle stays strict); a malformed one is dropped, never a failed login", () => {
+    const bundle = tokenBundle()
+    const decoded = decodeTokenResponse(webEnvelope(bundle))
+    expect(decoded.platform_access_tokens).toEqual(bundle)
+    expect(decoded.phone_masked).toBe("138****0002")
+    for (const bad of ["", 13800000002, null, { masked: "138****0002" }]) {
+      const tolerated = decodeTokenResponse(webEnvelope(bundle, { phone_masked: bad }))
+      expect(tolerated.platform_access_tokens).toEqual(bundle)
+      expect("phone_masked" in tolerated).toBe(false)
+    }
+  })
+
+  test("login stores the masked phone on the account", async () => {
+    safeStorageAvailable = true
+    initAuthEnv(dataPath)
+    globalThis.fetch = fetchStub(async () => jsonResponse(webEnvelope(tokenBundle("login"))))
+    await startAuth()
+    const pkce: unknown = JSON.parse(readFileSync(layoutPaths(dataPath).pkce, "utf8"))
+    if (!isRecord(pkce) || typeof pkce.state !== "string") throw new Error("expected a persisted pkce state")
+    const callback = new URL(deepLinkFor.authCallback())
+    callback.searchParams.set("code", "code-phone")
+    callback.searchParams.set("state", pkce.state)
+    expect(handleAuthDeepLink(callback.toString())).toBe(true)
+    for (let tick = 0; tick < 500 && getAuthState().status !== "logged-in"; tick++)
+      await new Promise((resolve) => setTimeout(resolve, 1))
+    expect(getAuthState().account).toMatchObject({ phone: "138****0002" })
+    expect(readStoredAuth().account).toMatchObject({ phone: "138****0002" })
+  })
+
+  test("an account logged in before the field existed gets it on the next renewal, and that one renewal is broadcast", async () => {
+    const pushed: Record<string, unknown>[] = []
+    const win = windowWith((channel, payload) => {
+      if (channel === "auth-state" && isRecord(payload)) pushed.push(payload)
+    })
+    storeAuth({ platformAccessTokens: tokenBundle(), refreshToken: "refresh-a", expiresAt: Date.now() + 15 * 60_000, lifetimeMs: 15 * 60_000 })
+    setAuthDeps({ getWindow: () => win, respawn: () => {}, applyCredentials: () => "applied" })
+    expect(getAuthState().account?.phone).toBeUndefined()
+    pushed.length = 0
+
+    globalThis.fetch = fetchStub(async () => jsonResponse(webEnvelope(tokenBundle("new"))))
+    expect(await refreshTokens()).toMatchObject({ outcome: "refreshed" })
+    expect(getAuthState().account).toMatchObject({ phone: "138****0002" })
+    expect(pushed.length).toBe(1)
+    expect(pushed[0]).toMatchObject({ account: { phone: "138****0002" } })
+
+    // 同一个号再续期:没有新东西,不广播;信封偶尔缺这个字段也不抹掉已知的名字。
+    globalThis.fetch = fetchStub(async () => jsonResponse(webEnvelope(tokenBundle("newer"))))
+    expect(await refreshTokens()).toMatchObject({ outcome: "refreshed" })
+    globalThis.fetch = fetchStub(async () => jsonResponse(webEnvelope(tokenBundle("newest"), { phone_masked: undefined })))
+    expect(await refreshTokens()).toMatchObject({ outcome: "refreshed" })
+    expect(getAuthState().account).toMatchObject({ phone: "138****0002" })
+    expect(pushed.length).toBe(1)
+  })
+})
+
 // #1686 R1 M1:菜单「新建窗口」之后有不止一个产品窗口;换号通知只送首窗口时,第二个窗口继续显示上一个账号的
 // 预检与余额。auth-state 必须送达每一个产品窗口。
 describe("#1686 the auth-state broadcast reaches every product window", () => {

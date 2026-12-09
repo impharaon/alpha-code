@@ -442,6 +442,13 @@ async function waitFor(assertion: () => void | Promise<void>): Promise<void> {
   }
   throw failure
 }
+/** #2000(样张 #hub-stage-status):管理页的账户与密钥在「设置」页。 */
+async function openSettingsTab(): Promise<void> {
+  await waitFor(() => expect(document.querySelector('[data-package-detail] [data-detail-tab]')).toBeInstanceOf(HTMLElement))
+  const tab = Array.from(document.querySelectorAll<HTMLElement>('[data-package-detail] [role="tab"]')).find((node) => node.textContent === "设置")
+  if (tab) for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) tab.dispatchEvent(new MouseEvent(type, { bubbles: true, button: 0 }))
+  await waitFor(() => expect(document.querySelector('[data-package-detail] [data-detail-tab="settings"]')).toBeInstanceOf(HTMLElement))
+}
 function click(element: Element | null | undefined): void {
   expect(element).toBeInstanceOf(HTMLElement)
   ;(element as HTMLElement).click()
@@ -506,15 +513,18 @@ test("② MCP 包管理页保存密钥,不重装且不请求重载", async () =>
   await waitFor(() => expect(q(`[data-installed-package="package:github"] [data-more]`)).toBeInstanceOf(HTMLElement))
   click(q(`[data-installed-package="package:github"] [data-more]`))
   click(q('[data-menu-item="manage"]'))
+  await openSettingsTab()
   await waitFor(() => expect(q('[data-package-secret]')).toBeInstanceOf(HTMLElement))
   click(q('[data-package-secret]'))
-  await waitFor(() => expect(q('input[type="password"]')).toBeInstanceOf(HTMLInputElement))
-  const input = q<HTMLInputElement>('input[type="password"]')!
+  // #2000 UX-03:管理页的「填写 / 更换」打开安装后同一个密钥框,经 main 的 extensions-save-credentials 存。
+  await waitFor(() => expect(q('[data-stage-api-key] input[type="password"]')).toBeInstanceOf(HTMLInputElement))
+  const input = q<HTMLInputElement>('[data-stage-api-key] input[type="password"]')!
   input.value = "req810-secret"
   input.dispatchEvent(new Event("input", { bubbles: true }))
+  await waitFor(() => expect(q<HTMLButtonElement>("[data-stage-save]")?.disabled).toBe(false))
   const reloadsBefore = reloadRequests.length
-  click(q('[role="dialog"] .a-dialog-footer button'))
-  await waitFor(() => expect(q('input[type="password"]')).toBeNull())
+  click(q("[data-stage-save]"))
+  await waitFor(() => expect(q("[data-stage-api-key]")).toBeNull())
   expect(desktopCalls).toEqual(["package:github"])
   expect(reloadRequests.slice(reloadsBefore)).toEqual([])
   expect(disposeCalls).toBe(0)
@@ -533,16 +543,19 @@ test("I-11 replacing a remote connector credential applies it without a new gene
   await waitFor(() => expect(q(`[data-installed-package="package:github"] [data-more]`)).toBeInstanceOf(HTMLElement))
   click(q(`[data-installed-package="package:github"] [data-more]`))
   click(q('[data-menu-item="manage"]'))
+  await openSettingsTab()
   await waitFor(() => expect(q('[data-package-secret]')).toBeInstanceOf(HTMLElement))
   click(q('[data-package-secret]'))
-  await waitFor(() => expect(q('input[type="password"]')).toBeInstanceOf(HTMLInputElement))
-  const input = q<HTMLInputElement>('input[type="password"]')!
+  // #2000 UX-03:管理页的「填写 / 更换」打开安装后同一个密钥框,经 main 的 extensions-save-credentials 存。
+  await waitFor(() => expect(q('[data-stage-api-key] input[type="password"]')).toBeInstanceOf(HTMLInputElement))
+  const input = q<HTMLInputElement>('[data-stage-api-key] input[type="password"]')!
   input.value = "req810-secret-replaced"
   input.dispatchEvent(new Event("input", { bubbles: true }))
+  await waitFor(() => expect(q<HTMLButtonElement>("[data-stage-save]")?.disabled).toBe(false))
   const reloadsBefore = reloadRequests.length
   const refreshesBefore = connectorRefreshes
-  click(q('[role="dialog"] .a-dialog-footer button'))
-  await waitFor(() => expect(q('input[type="password"]')).toBeNull())
+  click(q("[data-stage-save]"))
+  await waitFor(() => expect(q("[data-stage-api-key]")).toBeNull())
   expect(reloadRequests.length).toBe(reloadsBefore)
   expect(connectorRefreshes).toBe(refreshesBefore)
   click(q('.codepuppy-ext-crumb-link'))

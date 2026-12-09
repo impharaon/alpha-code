@@ -48,10 +48,34 @@ const refreshKey = (url: string | URL, init: RequestInit | undefined) => {
 // can stay silent for minutes, so Bun's idle deadline is off; the MCP execution timeout still applies.
 const share = (pending: ReturnType<FetchLike>) => pending.then((response) => response.clone() as typeof response)
 
+// codepuppy(#2000): some providers answer a token request for a client they no longer know with a non-RFC 6749 body
+// (Supabase: HTTP 422 {"message":"Unrecognized client_id"}). The SDK reads that as a server error, keeps the dead
+// registration and keeps presenting it. Restate it as the standard invalid_client so the SDK's own recovery drops the
+// stored client and tokens; a later sign-in then registers a fresh client.
+const restateClientRejection = async (response: Response): Promise<Response> => {
+  if (response.status < 400 || response.status >= 500) return response
+  const text = await response.clone().text().catch(() => "")
+  const body = jsonRecord(text)
+  if (typeof body?.error === "string") return response
+  const description = typeof body?.message === "string" ? body.message : typeof body?.error_description === "string" ? body.error_description : text.slice(0, 512)
+  if (!UNRECOGNIZED_CLIENT_ID.test(description)) return response
+  return Response.json({ error: "invalid_client", error_description: "Unrecognized client_id" }, { status: response.status })
+}
+const jsonRecord = (text: string): Record<string, unknown> | undefined => {
+  try {
+    const value: unknown = JSON.parse(text)
+    return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined
+  } catch {
+    return undefined
+  }
+}
+
 // Requests use `FetchHttpClient.Fetch`, which an embedder can replace, rather than the global fetch.
 const sender = Effect.gen(function* () {
   const fetch = yield* FetchHttpClient.Fetch
-  const base: FetchLike = (url, init) => fetch(url, { ...init, timeout: false } as BunFetchRequestInit)
+  const raw: FetchLike = (url, init) => fetch(url, { ...init, timeout: false } as BunFetchRequestInit)
+  const base: FetchLike = (url, init) =>
+    init?.body instanceof URLSearchParams && init.body.has("grant_type") ? raw(url, init).then(restateClientRejection) as ReturnType<FetchLike> : raw(url, init)
   const send: FetchLike = (url, init) => {
     const key = refreshKey(url, init)
     if (key === undefined) return base(url, init)
@@ -424,10 +448,10 @@ export const connectProvider = Effect.fnUntraced(function* (input: {
 // 回调页给用户看的仍是不带前缀的原文。归不了类的保持原样,桌面按「未知」处理。
 const UNRECOGNIZED_CLIENT_ID = /\b(unrecognized|unknown|invalid|not found|no such)\b.*client[ _-]?id|client[ _-]?id.*\b(unrecognized|unknown|invalid|not found)\b/i
 const oauthFailureCode = (error: string | undefined, description: string | undefined): McpOAuthFailureCode | undefined => {
+  if ((error === "invalid_client" || error === "invalid_request" || error === undefined) && description && UNRECOGNIZED_CLIENT_ID.test(description)) return "unrecognized_client_id"
   if (error === "invalid_client" || error === "unauthorized_client" || error === "invalid_client_metadata" || error === "invalid_redirect_uri") return "invalid_client"
   if (error === "access_denied") return "access_denied"
   if (error === "invalid_grant") return "expired"
-  if ((error === "invalid_request" || error === undefined) && description && UNRECOGNIZED_CLIENT_ID.test(description)) return "unrecognized_client_id"
   return undefined
 }
 // codepuppy(#1994) R1 #5:尝试的失败原文只写固定短句 —— provider 的 error_description / OAuthError.message 可能回显
@@ -476,6 +500,32 @@ const codedAuthFailure = (error: unknown): Error => {
 const displayText = (error: Error | string) =>
   typeof error === "string" ? (parseFailureCode(error)?.text ?? error) : (pageText.get(error) ?? parseFailureCode(error.message)?.text ?? error.message)
 
+/** The loopback port a stored registration was bound to (its first registered redirect URI), if any. */
+const loopbackPort = (client: StoredOAuthClientInformation | undefined) => {
+  const uri = (client as { redirect_uris?: unknown } | undefined)?.redirect_uris
+  const first = Array.isArray(uri) && typeof uri[0] === "string" && URL.canParse(uri[0]) ? new URL(uri[0]) : undefined
+  return first && (first.hostname === "127.0.0.1" || first.hostname === "localhost") && Number(first.port) > 0 ? Number(first.port) : undefined
+}
+
+/**
+ * codepuppy(#2000): one GET of the authorization URL without following redirects. A provider that accepts the client
+ * redirects to its sign-in page (3xx) or shows it (2xx); one that refuses the client or its redirect URI answers 4xx naming
+ * it. Anything else (unreachable, 5xx, an unrecognizable 4xx) is not evidence and the browser opens as before.
+ */
+const authorizeRefusal = (fetchFn: FetchLike, url: URL) =>
+  Effect.tryPromise(async (signal): Promise<McpOAuthFailureCode | undefined> => {
+    const response = await fetchFn(url, { method: "GET", redirect: "manual", headers: { accept: "application/json, text/html" }, signal })
+    if (response.status < 400 || response.status >= 500) return undefined
+    const text = (await response.text().catch(() => "")).slice(0, 4096)
+    const body = jsonRecord(text)
+    const error = typeof body?.error === "string" ? body.error : undefined
+    const description = typeof body?.error_description === "string" ? body.error_description : typeof body?.message === "string" ? body.message : body ? undefined : text
+    const code = oauthFailureCode(error, description)
+    if (code === "unrecognized_client_id" || code === "invalid_client") return code
+    if (description && /redirect[_ ]?ur[il]/i.test(description) && /\b(invalid|mismatch|not (?:allowed|registered)|unregistered)\b/i.test(description)) return "invalid_client"
+    return undefined
+  }).pipe(Effect.timeout("5 seconds"), Effect.orElseSucceed(() => undefined))
+
 export const authorize = (input: {
   readonly name: string
   readonly config: typeof ConfigMCP.Remote.Type
@@ -491,14 +541,21 @@ export const authorize = (input: {
     const fetchFn = yield* loggedFetch({ server: input.name }).pipe(Effect.annotateLogs(fields))
     yield* Effect.logInfo("mcp oauth authorization started", fields)
     const oauth = input.config.oauth || undefined
-    const store = memoryStore()
+    let store = memoryStore()
     // Reuse the client registered by an earlier login; the SDK discards it if the issuer changed.
     const previousID = (yield* credentials.list(input.integrationID)).at(-1)?.id
     const previous = previousID ? (yield* credentials.get(previousID))?.value : undefined
-    if (previous?.type === "oauth") {
-      const client = clientFromCredential(previous)
-      if (client) yield* Effect.promise(() => store.saveClientInformation(client))
-    }
+    let reused = previous?.type === "oauth" ? clientFromCredential(previous) : undefined
+    if (reused) yield* Effect.promise(() => store.saveClientInformation(reused!))
+    // codepuppy(#2000): a registered client is bound to the loopback redirect it registered. Listen on that port again so the
+    // reused client still matches; if the port is taken, register a fresh client on an ephemeral one instead.
+    const reusedPort = oauth?.callback_port || oauth?.redirect_uri ? undefined : loopbackPort(reused)
+    // This attempt stops presenting the stored registration. The stored credential keeps its client (and so its refresh
+    // token keeps working) until a new authorization succeeds; finalize then replaces the whole row.
+    const dropReused = Effect.sync(() => {
+      reused = undefined
+      store = memoryStore()
+    })
     const code = yield* Deferred.make<{ code: string; iss: string | undefined; response?: ServerResponse }, Error>()
     const redirect = oauth?.redirect_uri ? new URL(oauth.redirect_uri) : undefined
     const redirectPath = redirect?.pathname ?? "/callback"
@@ -544,14 +601,18 @@ export const authorize = (input: {
         response.writeHead(409).end("OAuth callback already received")
     })
 
-    // callback_port, else the port pinned by redirect_uri, else ephemeral; a mismatch strands the browser.
+    // callback_port, else the port pinned by redirect_uri, else the reused client's port, else ephemeral; a mismatch strands the browser.
     const redirectPort = Number(redirect?.port) || undefined
-    const port = yield* Effect.callback<number, Error>((resume) => {
-      server.once("error", (error) => resume(Effect.fail(error)))
-      server.listen(oauth?.callback_port ?? redirectPort ?? 0, "127.0.0.1", () => {
-        resume(Effect.succeed((server.address() as AddressInfo).port))
+    const listen = (at: number) =>
+      Effect.callback<number, Error>((resume) => {
+        server.once("error", (error) => resume(Effect.fail(error)))
+        server.listen(at, "127.0.0.1", () => {
+          resume(Effect.succeed((server.address() as AddressInfo).port))
+        })
       })
-    })
+    const port = yield* listen(oauth?.callback_port ?? redirectPort ?? reusedPort ?? 0).pipe(
+      Effect.catch((error) => (reusedPort === undefined ? Effect.fail(error) : dropReused.pipe(Effect.andThen(listen(0))))),
+    )
     yield* Effect.addFinalizer(() => Effect.sync(() => server.close()))
 
     // The server's 401 names where its resource metadata lives and which scopes it wants; without it
@@ -597,7 +658,7 @@ export const authorize = (input: {
     })
 
     let authorizationUrl: URL | undefined
-    const oauthProvider = provider({
+    const makeProvider = () => provider({
       config: input.config,
       store,
       fetch: fetchFn,
@@ -612,6 +673,7 @@ export const authorize = (input: {
         },
       },
     })
+    let oauthProvider = makeProvider()
 
     const finalize = Effect.gen(function* () {
       const tokens = yield* Effect.promise(() => store.tokens())
@@ -636,13 +698,29 @@ export const authorize = (input: {
       return credential
     })
 
-    yield* Effect.tryPromise({
-      try: () => auth(oauthProvider, { serverUrl: input.config.url, scope: oauth?.scope ?? challenge.scope, fetchFn }),
-      catch: codedAuthFailure, // codepuppy(#1994)
+    const begin = Effect.gen(function* () {
+      authorizationUrl = undefined
+      yield* Effect.tryPromise({
+        try: () => auth(oauthProvider, { serverUrl: input.config.url, scope: oauth?.scope ?? challenge.scope, fetchFn }),
+        catch: codedAuthFailure, // codepuppy(#1994)
+      })
+      if (!authorizationUrl)
+        return yield* Effect.fail(new Error(`MCP server "${input.name}" did not provide an authorization URL`))
+      // codepuppy(#2000): ask the authorization endpoint before opening the browser. A provider that no longer knows the
+      // client answers with a 4xx (Supabase: 422 JSON) instead of a redirect, and the browser would wait on that page forever.
+      return yield* authorizeRefusal(fetchFn, authorizationUrl)
     })
-
-    if (!authorizationUrl)
-      return yield* Effect.fail(new Error(`MCP server "${input.name}" did not provide an authorization URL`))
+    let refusal = yield* begin
+    if (refusal && reused && !oauth?.client_id) {
+      // The stored registration is dead: register a fresh client once and ask again.
+      yield* Effect.logWarning("mcp oauth stored client rejected; registering again", { ...fields, code: refusal })
+      yield* dropReused
+      oauthProvider = makeProvider()
+      refusal = yield* begin
+    }
+    if (refusal) return yield* Effect.fail(new Error(withFailureCode(refusal, OAUTH_FAILURE_TEXT[refusal])))
+    const opened: URL | undefined = authorizationUrl
+    if (!opened) return yield* Effect.fail(new Error(`MCP server "${input.name}" did not provide an authorization URL`))
 
     const completed = yield* Deferred.make<Credential.OAuth, Error>()
     yield* Deferred.await(code).pipe(
@@ -686,7 +764,7 @@ export const authorize = (input: {
     )
 
     return {
-      url: authorizationUrl.toString(),
+      url: opened.toString(),
       instructions: `Authorize ${input.name} in your browser. This window will close automatically.`,
       mode: "auto" as const,
       callback: Deferred.await(completed),

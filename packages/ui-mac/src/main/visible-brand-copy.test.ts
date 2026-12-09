@@ -7,7 +7,8 @@ const copy = [
   ["packages/ui-mac/src/renderer/codepuppy-ui/Banner.tsx", "title=\"Code Puppy platform contract is incompatible\"", 1],
   ["packages/ui-mac/src/main/codepuppy-models.json", "\"name\": \"Code Puppy\",", 1],
   ["packages/ui-mac/src/main/data-clear-boot.ts", "\"Code Puppy 自有配置中指向已清除数据的悬空连接器/插件引用会一并清理。\\n\" +", 1],
-  ["packages/ui-mac/src/main/ext-ipc.ts", "message: \"此项目自带 Claude Code / .agents 生态内容,导入为本项目的 Code Puppy 扩展?\",", 1],
+  // #2000 退役了打开项目时弹出的导入对话框(导入只从 定制中心 → 添加 ▾ 进入),这句随之消失(0 次)。
+  ["packages/ui-mac/src/main/ext-ipc.ts", "message: \"此项目自带 Claude Code / .agents 生态内容,导入为本项目的 Code Puppy 扩展?\",", 0],
   ["packages/ui-mac/src/main/codepuppy-builtin-policy.ts", "v.push({ kind: \"agent\", name: n, reason: `受保护:${n} 是 Code Puppy 注入的功能载体(自动化等),禁用会使其静默失效,已拒绝` })", 1],
   ["packages/ui-mac/src/main/codepuppy-builtin-policy.ts", "v.push({ kind: \"agent\", name: n, reason: `受保护:${n} 是 Code Puppy 注入的功能载体,隐藏会使其入口消失,已拒绝` })", 1],
   ["packages/ui-mac/src/main/codepuppy-builtin-policy.ts", "const successor = n === \"customize-opencode\" ? `定制 Code Puppy 请改用 /customize-codepuppy(Code Puppy 自带的定制指南技能)。` : \"\"", 1],
@@ -39,6 +40,9 @@ const copy = [
   ["packages/ui-mac/src/main/codepuppy-workdir.ts", "return { status: \"unknown\", reason: \"project Code Puppy endpoint is a canonical alias\" }", 1],
   ["packages/ui-mac/src/main/codepuppy-workdir.ts", "return { status: \"unknown\", reason: \"project Code Puppy root identity cannot be confirmed\" }", 1],
   ["packages/ui-mac/src/main/ext-project-entry.ts", "return { ok: false, reason: \"fail closed: project Code Puppy root identity drifted\" }", 1],
+  // #2000 UX-12:导出的诊断日志是 Code Puppy 的名字(以前是 opencode-debug-…zip)。
+  ["packages/ui-mac/src/main/logging.ts", "const output = join(app.getPath(\"downloads\"), `opencode-debug-${stamp()}.zip`)", 0],
+  ["packages/ui-mac/src/main/logging.ts", "const output = join(app.getPath(\"downloads\"), `codepuppy-debug-${stamp()}.zip`)", 1],
 ] as const
 
 test.each(copy)("#1507 AC1:①-A 显示文案 %s / %s", async (file, value, count) => {

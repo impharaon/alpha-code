@@ -4,10 +4,12 @@ import { posix, join } from "node:path"
 import { readdir, lstat, readFile, readlink } from "node:fs/promises"
 import { gunzip } from "node:zlib"
 import { readMarketplace, convertPluginTree, convertMcpServerDefinition, PLUGIN_NPM_REGISTRY } from "@codepuppy/kernel"
-import type { Capture, CommandPluginSource, Json, LinkedNode, MarketplaceEntry, Source, TreeNode, PluginPackageV2, Text } from "@codepuppy/kernel"
+import type { Capture, CommandPluginSource, ConnectorSetup, Json, LinkedNode, MarketplaceEntry, Source, TreeNode, PluginPackageV2, Text } from "@codepuppy/kernel"
 import { canonicalJson, pluginRelativePath } from "@codepuppy/kernel"
+import { catalogPackageDigest } from "./catalog-package-digest"
 import type { CommandSourceBinding } from "../shared/installed-plugin-package"
-import { sourceCommandFailure } from "../shared/plugin-install"
+import { ONE_LOCAL_CONNECTOR_NEEDED, sourceCommandFailure, type ConnectorDeclarationV1, type CreatedPluginDraftV1, type InstallConnectsV1, type InstallSourceRefV1 } from "../shared/plugin-install"
+import type { PackageScope } from "./packages-store/packages"
 
 import type { PackageGraphAnnotationsV1 } from "../shared/plugin-install"
 
@@ -23,7 +25,28 @@ export type CandidateV1 = {
   sameAs?: string
   installed?: { packageId: string; enabled: boolean }
   publisher?: { kind: "github"; account: string } | { kind: "domain"; domain: string }
+  /** #2000: where it runs — on this Mac (`local`) or as a hosted service (`cloud`); absent when the source does not say. */
+  runs?: "local" | "cloud"
+  /** #2000: the user must sign in or enter a key or setting before it works. */
+  needsLogin?: boolean
+  /** #2000: the app, add-on and last user step a local connector in it needs, as its catalog entry declares (kernel revision 6). */
+  setup?: ConnectorSetup
+  /** #2000: the loopback ports on this Mac its local connector reaches (an app add-on's server), as the package declares. */
+  loopbackPorts?: number[]
   upstream: { repository?: string; commit?: string; path?: string; serverName?: string; version?: string; npm?: string }
+}
+/**
+ * #2000: `runs` / `needsLogin` read from the package install would produce, and the `setup` and `loopbackPorts` its local
+ * connector declares; a package with no entries says none of them.
+ */
+export function candidateRuntime(pkg: Pick<PluginPackageV2, "entries" | "secrets">): Pick<CandidateV1, "runs" | "needsLogin" | "setup" | "loopbackPorts"> {
+  if (!pkg.entries.length) return {}
+  const hosted = pkg.entries.some((entry) => entry.kind === "cloud" || (entry.kind === "mcp" && entry.transport !== "stdio"))
+  const login = pkg.secrets.length > 0 || pkg.entries.some((entry) => entry.kind === "mcp" && entry.transport !== "stdio" && !!entry.oauth && entry.oauth.required)
+  const local = pkg.entries.flatMap((entry) => (entry.kind === "mcp" && entry.transport === "stdio" ? [entry] : []))
+  const setup = local.find((entry) => entry.setup)?.setup
+  const ports = local.find((entry) => entry.loopbackPorts?.length)?.loopbackPorts
+  return { runs: hosted ? "cloud" : "local", needsLogin: login, ...(setup ? { setup } : {}), ...(ports ? { loopbackPorts: [...ports] } : {}) }
 }
 export type SourceSearchResultV1 = { searchId: string; query: string; sources: SourceStatusV1[]; candidates: CandidateV1[] }
 export const PLUGIN_SOURCE_ORDER: readonly PluginSourceIdV1[] = ["catalog", "claude-marketplace", "codex-marketplace", "opencode-npm", "mcp-registry"]
@@ -45,6 +68,12 @@ export function parseMarketplaceCoordinate(id: string): { ecosystem: "claude" | 
   return match ? { ecosystem: match[1] as "claude" | "codex", repository: match[2]!, plugin: match[3]! } : undefined
 }
 const MCP_REGISTRY = "https://registry.modelcontextprotocol.io/v0.1/servers"
+/**
+ * #2000: an index search candidate's ID names its exact source, so it still resolves after an app restart — a Registry server
+ * version, an npm package version, or the #1994 marketplace coordinate.
+ */
+const REGISTRY_COORDINATE = /^mcp-registry:([^\s@/]+\/[^\s@]+)@(\S+)$/
+const NPM_COORDINATE = /^npm:((?:@[^\s@/]+\/)?[^\s@/]+)@(\S+)$/
 // DESIGN-domestic-cloud-connectivity §4.7:市场清单经香港转发入口的那一次最多等这么久,之后改取原地址。
 const MARKETPLACE_RELAY_TIMEOUT_MS = 10_000
 const NPM_REGISTRY = PLUGIN_NPM_REGISTRY
@@ -76,6 +105,104 @@ export function pluginSourceIdentity(source: Source, publisher?: CandidateV1["pu
 
 type ConvertedCandidate = Awaited<ReturnType<typeof convertPluginTree>> & { ok: true; capture: Capture; runtimeIdentity: string | undefined; publisher?: CandidateV1["publisher"]; commandSource?: Omit<CommandSourceBinding, "identity"> }
 type CatalogContents = PluginPackageV2
+/**
+ * #2000(冻结稿 #hub-in-chat):助手发起安装时审批卡上的主题 —— 名称与来源,外加卡上「安装 <名称> 连接器？」的种类和
+ * 「内容 / 需要」两行。种类来自候选,内容与需要来自已验目录包;referenceDigest 同时绑住那份包的内容(审计 R2 #1)。
+ */
+export type InstallSubjectV1 = {
+  name: string
+  source: PluginSourceIdV1 | "created"
+  kind?: CandidateV1["kind"]
+  contents?: InstallSubjectContentsV1
+  needs?: InstallSubjectNeedV1[]
+  /** 目录包写明的出品方(`ownership.authored`:Code Puppy / 官方上游 / 第三方社区);没写或认不出 ⇒ 不写,卡上「来源」仍是定制中心。 */
+  publisher?: InstallSubjectPublisherV1
+  /** #2000:安装计划里每个会被放行连这台 Mac 上端口的本机连接器,卡上各一行(连哪个应用或连接器、哪些端口)。 */
+  connects?: InstallConnectsV1[]
+  /** #2000:这个候选或自制插件会按定制中心里同一个条目安装,端口只按该条目自己声明的给。 */
+  listed?: true
+}
+export type { InstallConnectsV1 }
+/** #2000: what an install call names — a main-issued, catalog or coordinate ID, or the user's own plugin draft. */
+export type InstallRefV1 = string | { kind: "created"; draft: CreatedPluginDraftV1 }
+/**
+ * #2000: what an assistant's install call (hub_install / hub_create) states besides its ref: a declaration for the package's one
+ * local connector, and where it installs. The hub's own installs pass none.
+ */
+export type InstallCallV1 = { connector?: ConnectorDeclarationV1; scope?: PackageScope }
+/** #2000: a source that commits a plan made before approval — a catalog package at its digest, or a planned candidate / own plugin. */
+export function installPlanned(source: ResolvedInstallSourceV1): boolean {
+  return source.kind === "catalog" ? source.packageDigest !== undefined : source.plan !== undefined && (source.plan.kind === "package" || source.plan.packageDigest !== undefined)
+}
+/** #2000: every (connector, port) an install would grant is on a line of the approved card. */
+export function shownCovers(shown: readonly InstallConnectsV1[], granted: readonly InstallConnectsV1[]): boolean {
+  return granted.every((line) => line.ports.every((port) => shown.some((seen) => seen.name === line.name && seen.ports.includes(port))))
+}
+/** #2000: an install source main can commit — a catalog ID, or a candidate / own plugin, planned or not. */
+export type ResolvedInstallSourceV1 = Exclude<InstallSourceRefV1, { kind: "folder" }>
+/**
+ * #2000 (owner 2026-12-08): every local connector of a package that is granted loopback ports — each line names the app its setup
+ * names, else the package when it is the package's only local connector, else the connector itself.
+ */
+export function packageConnects(pkg: Pick<PluginPackageV2, "entries">, name: string): InstallConnectsV1[] {
+  const local = pkg.entries.flatMap((entry) => (entry.kind === "mcp" && entry.transport === "stdio" ? [entry] : []))
+  return local.flatMap((entry) => (entry.loopbackPorts?.length ? [{ name: entry.setup?.app?.name ?? (local.length === 1 ? name : entry.sourceName), ports: [...entry.loopbackPorts] }] : []))
+}
+/**
+ * #2000: a declaration goes on the package's one local connector entry, so the installed launch — and only that launch — is granted
+ * its ports. Undefined when the package has no single local connector.
+ */
+export function declareConnector<T extends { package: PluginPackageV2 }>(converted: T, connector: ConnectorDeclarationV1): T | undefined {
+  const local = converted.package.entries.filter((entry) => entry.kind === "mcp" && entry.transport === "stdio")
+  if (local.length !== 1) return
+  const entries = converted.package.entries.map((entry) => entry !== local[0] ? entry : {
+    ...entry,
+    ...(connector.loopbackPorts ? { loopbackPorts: [...connector.loopbackPorts] } : {}),
+    ...(connector.setup ? { setup: connector.setup } : {}),
+  })
+  return { ...converted, package: { ...converted.package, entries } }
+}
+type PlannedPackage = { package: PluginPackageV2; capture: Capture; runtimeIdentity?: string; publisher?: CandidateV1["publisher"] }
+/** #2000: what an install plan reads besides the converted package: the catalog's run identities and the installed declaration. */
+export type InstallPlanReads<T extends PlannedPackage> = {
+  catalogComparisons(name: string, requestId?: string): Promise<readonly { catalogId: string; runtimeIdentity: string }[]>
+  /** The declaration the installed package this install replaces (same package, same scope) gives its one local connector. */
+  installed?(converted: T, scope: PackageScope): ConnectorDeclarationV1 | undefined
+}
+/**
+ * #2000: the one install plan of a candidate or the user's own plugin. A package whose run identity is a catalog listing's installs as
+ * that listing (which keeps its own declarations); otherwise its one local connector carries, per field, the installed package's
+ * declaration overridden by what the call states. A call that declares something for a package with no single local connector is
+ * refused. The card shows this plan, the approval binds it, and the commit installs it.
+ */
+export async function planConvertedInstall<T extends PlannedPackage>(reads: InstallPlanReads<T>, converted: T, connector: ConnectorDeclarationV1 | undefined, scope: PackageScope, requestId?: string):
+  Promise<{ kind: "catalog"; catalogId: string } | { kind: "package"; converted: T; connector?: ConnectorDeclarationV1; packageDigest: string } | { kind: "refused"; detail: string }> {
+  const listing = converted.runtimeIdentity ? (await reads.catalogComparisons(converted.package.name, requestId)).find((item) => item.runtimeIdentity === converted.runtimeIdentity)?.catalogId : undefined
+  if (listing) return { kind: "catalog", catalogId: listing }
+  const inherited = reads.installed?.(converted, scope)
+  const declaration = inherited || connector ? { ...inherited, ...connector } : undefined
+  const declared = declaration ? declareConnector(converted, declaration) : converted
+  if (declared) return { kind: "package", converted: declared, ...(declaration ? { connector: declaration } : {}), packageDigest: catalogPackageDigest(declared.package) }
+  // Only an inherited declaration and no single local connector to keep it on: the package installs as it is.
+  return connector ? { kind: "refused", detail: ONE_LOCAL_CONNECTOR_NEEDED } : { kind: "package", converted, packageDigest: catalogPackageDigest(converted.package) }
+}
+export type InstallSubjectPublisherV1 = "codepuppy" | "official" | "community"
+const INSTALL_SUBJECT_PUBLISHERS: readonly InstallSubjectPublisherV1[] = ["codepuppy", "official", "community"]
+export type InstallSubjectContentsV1 = { connectors?: number; skills?: number; agents?: number; commands?: number; tools?: number }
+export type InstallSubjectNeedV1 = "sign-in" | "key"
+/** 目录包里会装上的连接器 / 技能 / 助手 / 命令与它列出的工具数,装完要登录还是要填密钥,以及出品方;读不到包 ⇒ 不写。 */
+function catalogInstallFacts(pkg: CatalogContents | undefined): Pick<InstallSubjectV1, "contents" | "needs" | "publisher"> {
+  if (!pkg) return {}
+  const count = (kind: string) => pkg.entries.filter((entry) => entry.kind === kind).length
+  const counted: [keyof InstallSubjectContentsV1, number][] = [["connectors", count("mcp")], ["skills", count("skill")], ["agents", count("agent")], ["commands", count("command")], ["tools", pkg.presentation?.tools?.length ?? 0]]
+  const contents: InstallSubjectContentsV1 = Object.fromEntries(counted.filter(([, value]) => value > 0))
+  const needs: InstallSubjectNeedV1[] = [
+    ...(pkg.entries.some((entry) => entry.kind === "mcp" && entry.transport !== "stdio" && !!entry.oauth) ? ["sign-in" as const] : []),
+    ...(pkg.secrets.length > 0 ? ["key" as const] : []),
+  ]
+  const publisher = INSTALL_SUBJECT_PUBLISHERS.find((known) => known === pkg.ownership?.authored)
+  return { ...(Object.keys(contents).length > 0 ? { contents } : {}), ...(needs.length > 0 ? { needs } : {}), ...(publisher ? { publisher } : {}) }
+}
 type CatalogComparison = { catalogId: string; packageId: string; version: string; runtimeIdentity: string }
 
 /** One instance per main-process run; only this owner mints candidate IDs and retains fetched bytes. */
@@ -86,7 +213,7 @@ export type LocatedFiles = { listable(path: string): boolean; readFile(path: str
  * `locateCommand` runs a marketplace `source: command` entry's declared command once (main's fenced locator,
  * plugin-command-source.ts); its rejection message is the user-facing source error.
  */
-export function createPluginSources(deps: { locateCommand?: (source: CommandPluginSource) => Promise<string>; locatedFiles?: () => LocatedFiles; catalog: () => Promise<readonly CandidateV1[]>; catalogPackage?: (id: string, version?: string) => Promise<CatalogContents | undefined>; installed?: () => readonly { packageId: string; name: string; enabled: boolean; runtimeIdentity?: string }[]; fetch?: (url: string, init?: RequestInit) => Promise<Response> }) {
+export function createPluginSources(deps: { locateCommand?: (source: CommandPluginSource) => Promise<string>; locatedFiles?: () => LocatedFiles; catalog: () => Promise<readonly CandidateV1[]>; catalogPackage?: (id: string, version?: string) => Promise<CatalogContents | undefined>; installed?: () => readonly { packageId: string; name: string; enabled: boolean; runtimeIdentity?: string }[]; installedDeclaration?: InstallPlanReads<PlannedPackage>["installed"]; fetch?: (url: string, init?: RequestInit) => Promise<Response> }) {
   const searches = new Map<string, readonly SourceStatusV1[]>()
   const candidates = new Map<string, SourceCandidate>()
   const captures = new Map<string, Promise<Capture>>()
@@ -165,15 +292,54 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
     const known = candidates.get(identity)
     if (known && known.kind !== "captured") return known.candidate
     const repository = entry.source.kind === "git" ? githubRepository(entry.source.url)! : market.repository
+    const coordinate = `marketplace:${market.ecosystem}:${market.repository.slice("https://github.com/".length)}#${entry.name}`
+    const id = parseMarketplaceCoordinate(coordinate) ? coordinate : "cand_" + randomUUID()
+    // The marketplace changed this entry since it was issued: the coordinate now names the new declaration only.
+    for (const [key, issued] of candidates) if (issued.candidate.id === id) { candidates.delete(key); captures.delete(id); conversions.delete(id) }
     const candidate: CandidateV1 = {
-      id: "cand_" + randomUUID(), source: market.source, name: entry.name, displayName: entry.name, description: entry.description, kind: "plugin",
+      id, source: market.source, name: entry.name, displayName: entry.name, description: entry.description, kind: "plugin",
       upstream: { repository, ...(entry.source.kind === "path" ? { path: entry.source.path } : entry.source.kind === "git" ? { ...(entry.source.path === undefined ? {} : { path: entry.source.path }), ...(entry.source.commit ? { commit: entry.source.commit } : {}) } : entry.source.kind === "npm" ? { npm: entry.source.package, ...(entry.source.version ? { version: entry.source.version } : {}) } : {}) },
     }
     candidates.set(identity, { kind: "marketplace", entry, candidate, market })
     return candidate
   }
-  /** #1994:`marketplace:<claude|codex>:<owner>/<repository>#<plugin>` ⇒ 官方市场里的那个条目;只认两个官方市场,其他一律不认。 */
-  const resolveMarketplaceCoordinate = async (id: string): Promise<CandidateV1 | undefined> => {
+  /** One Registry server version, one candidate; search, the update check and a restart's coordinate share it. */
+  const registryCandidate = (record: ReturnType<typeof registryRecord>): CandidateV1 => {
+    const identity = "mcp-registry:" + record.server.name + "@" + record.server.version
+    const known = candidates.get(identity)
+    if (known && known.kind !== "captured") return known.candidate
+    const source: Source = { kind: "mcp-registry", locator: MCP_REGISTRY + "/" + encodeURIComponent(record.server.name) + "/versions/" + encodeURIComponent(record.server.version), serverName: record.server.name, version: record.server.version }
+    // A definition the converter cannot read says nothing about where it runs; the search goes on.
+    const runtime = (() => { try { return candidateRuntime(convertMcpServerDefinition(record.server, source, pluginSourceIdentity(source, record.publisher)).package) } catch { return {} } })()
+    const candidate: CandidateV1 = { id: identity, source: "mcp-registry", name: record.server.name, displayName: typeof record.server.title === "string" ? record.server.title : record.server.name,
+      description: typeof record.server.description === "string" ? record.server.description : "", kind: "mcp", publisher: record.publisher, ...runtime,
+      upstream: { serverName: record.server.name, version: record.server.version } }
+    candidates.set(identity, { kind: "mcp-registry", candidate, serverName: record.server.name, version: record.server.version })
+    return candidate
+  }
+  const npmCandidate = (pkg: { name: string; version: string; description: string }): CandidateV1 => {
+    const identity = "npm:" + pkg.name + "@" + pkg.version
+    const known = candidates.get(identity)
+    if (known && known.kind !== "captured") return known.candidate
+    const candidate: CandidateV1 = { id: identity, source: "opencode-npm", name: pkg.name, displayName: pkg.name, description: pkg.description, kind: "plugin", upstream: { npm: pkg.name, version: pkg.version } }
+    candidates.set(identity, { kind: "npm", candidate, name: pkg.name, version: pkg.version })
+    return candidate
+  }
+  /**
+   * #1994 / #2000: an ID that names its source resolves without this run's search — the official marketplaces' entry by name,
+   * the Registry's or npm's exact version. Anything else, and another marketplace, stays unknown.
+   */
+  const resolveCoordinate = async (id: string): Promise<CandidateV1 | undefined> => {
+    const registry = REGISTRY_COORDINATE.exec(id)
+    if (registry) {
+      const record = registryRecord(registryDocument(await get(MCP_REGISTRY + "/" + encodeURIComponent(registry[1]!) + "/versions/" + encodeURIComponent(registry[2]!))))
+      return record.server.name === registry[1] && record.server.version === registry[2] ? registryCandidate(record) : undefined
+    }
+    const npm = NPM_COORDINATE.exec(id)
+    if (npm) {
+      const metadata = registryDocument(await get(NPM_REGISTRY + "/" + encodeURIComponent(npm[1]!) + "/" + encodeURIComponent(npm[2]!)))
+      return metadata.name === npm[1] && metadata.version === npm[2] ? npmCandidate({ name: npm[1]!, version: npm[2]!, description: typeof metadata.description === "string" ? metadata.description : "" }) : undefined
+    }
     const coordinate = parseMarketplaceCoordinate(id)
     if (!coordinate) return
     const market = MARKETPLACES.find(item => item.ecosystem === coordinate.ecosystem && item.repository === "https://github.com/" + coordinate.repository)
@@ -181,6 +347,7 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
     const entry = (await loadIndex(market)).entries.find(item => item.name === coordinate.plugin)
     return entry ? marketplaceCandidate(market, entry) : undefined
   }
+  const isCoordinate = (id: string) => REGISTRY_COORDINATE.test(id) || NPM_COORDINATE.test(id) || !!parseMarketplaceCoordinate(id)
   const loadIndex = (market: typeof MARKETPLACES[number], signal?: AbortSignal) => {
     const known = indexes.get(market.source)
     if (known) return known
@@ -406,6 +573,76 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
     if (!result.ok) conversions.delete(candidateId)
     return result
   }
+  /**
+   * #2000: the install plan of one call and the card's subject read from it. A catalog ID is its catalog package: every local
+   * connector it grants ports (`packageConnects`), and its content digest. A candidate or the user's own plugin is converted and
+   * planned (`planConvertedInstall`): the listing it installs as, or its own connectors with the per-field declaration. The
+   * referenceDigest covers the subject and the whole plan, so the approval binds what the commit installs. A source that cannot be
+   * planned yet (a command source before its locator ran, a source or listing unreadable now) still names itself on the card with the
+   * ports the call itself states; its digest says so, and the plan made when it installs may grant nothing beyond those lines.
+   */
+  const installPlan = async (ref: InstallRefV1, call: InstallCallV1 = {}): Promise<{ ok: true; subject: InstallSubjectV1; referenceDigest: string; source: ResolvedInstallSourceV1; refused?: string } | { ok: false; code: "unknown_entry" | "unavailable" }> => {
+    const scope = call.scope ?? "global"
+    const connector = call.connector ? { connector: call.connector } : {}
+    const planned = (subject: InstallSubjectV1, source: ResolvedInstallSourceV1, unplanned?: string) => {
+      const { draft, ...target } = source as ResolvedInstallSourceV1 & { draft?: CreatedPluginDraftV1 }
+      const key = typeof ref === "string" ? ref : "created:" + createHash("sha256").update(canonicalJson(ref.draft)).digest("hex")
+      const referenceDigest = "sha256:" + createHash("sha256").update(canonicalJson([key, subject, target, unplanned ?? null])).digest("hex")
+      return { ok: true as const, subject, referenceDigest, source }
+    }
+    const listingOf = async (catalogId: string) => {
+      const row = catalogRows.get(catalogId) ?? (await deps.catalog()).find((item) => item.id === catalogId)
+      const pkg = row ? await deps.catalogPackage?.(row.id, row.upstream.version).catch(() => undefined) : undefined
+      return { row, pkg, packageDigest: pkg ? catalogPackageDigest(pkg) : undefined }
+    }
+    let facts: InstallSubjectV1
+    let raw: Extract<ResolvedInstallSourceV1, { kind: "candidate" | "created" }>
+    if (typeof ref !== "string") {
+      facts = { name: ref.draft.name, source: "created" }
+      raw = { kind: "created", draft: ref.draft, ...connector }
+    } else {
+      const issued = [...candidates.values()].find(entry => entry.candidate.id === ref)
+      let candidate = issued && issued.kind !== "captured" ? issued.candidate : undefined
+      if (!candidate) {
+        let catalog: readonly CandidateV1[]
+        try { catalog = catalogRows.has(ref) ? [catalogRows.get(ref)!] : await deps.catalog() } catch { return { ok: false, code: "unavailable" } }
+        const row = catalog.find(item => item.id === ref)
+        if (row) {
+          const { pkg, packageDigest } = await listingOf(row.id)
+          const connects = pkg ? packageConnects(pkg, row.displayName) : []
+          const subject: InstallSubjectV1 = { name: row.displayName, source: "catalog", kind: row.kind, ...catalogInstallFacts(pkg), ...(connects.length ? { connects } : {}) }
+          return planned(subject, { kind: "catalog", catalogId: row.id, ...(packageDigest ? { packageDigest } : {}) })
+        }
+        if (!isCoordinate(ref)) return { ok: false, code: "unknown_entry" }
+        try { candidate = await resolveCoordinate(ref) } catch { return { ok: false, code: "unavailable" } }
+        if (!candidate) return { ok: false, code: "unknown_entry" }
+      }
+      facts = { name: candidate.displayName, source: candidate.source, kind: candidate.kind }
+      raw = { kind: "candidate", candidateId: candidate.id, ...connector }
+    }
+    // Not planned yet: the card still names what the call itself states, so the plan made at install may grant exactly that.
+    const stated = call.connector?.loopbackPorts?.length ? [{ name: call.connector.setup?.app?.name ?? facts.name, ports: [...call.connector.loopbackPorts] }] : []
+    const unplanned = (why: string) => planned({ ...facts, ...(stated.length ? { connects: stated } : {}) }, raw, why)
+    // BR-27: a command source runs its locator only once the user has chosen it, never to draw the card that asks. Once it ran
+    // (an approved install captured it), the card that asks again is planned from that one capture.
+    if (raw.kind === "candidate" && isCommandCandidate(raw.candidateId) && !captures.has(raw.candidateId)) return unplanned("command")
+    try {
+      const converted = raw.kind === "candidate" ? await convertCandidate(raw.candidateId) : await (await import("./created-plugin")).convertCreatedPlugin(raw.draft)
+      if (!converted.ok) return unplanned(converted.code)
+      const plan = await planConvertedInstall({ catalogComparisons, installed: deps.installedDeclaration }, converted, call.connector, scope)
+      if (plan.kind === "refused") return { ...planned(facts, raw, "refused"), refused: plan.detail }
+      const { connector: _stated, ...target } = raw
+      if (plan.kind === "catalog") {
+        const { row, pkg, packageDigest } = await listingOf(plan.catalogId)
+        // A listing whose package cannot be read now has no ports to show; it is planned again when it installs.
+        if (!pkg || !row || !packageDigest) return unplanned("listing")
+        const connects = packageConnects(pkg, row.displayName)
+        return planned({ ...facts, listed: true, ...(connects.length ? { connects } : {}) }, { ...target, plan: { kind: "catalog", catalogId: plan.catalogId, packageDigest } })
+      }
+      const connects = packageConnects(plan.converted.package, facts.name)
+      return planned({ ...facts, ...(connects.length ? { connects } : {}) }, { ...target, ...(plan.connector ? { connector: plan.connector } : {}), plan: { kind: "package", packageDigest: plan.packageDigest } })
+    } catch { return { ok: false, code: "unavailable" } }
+  }
   const catalogComparisons = (name: string, requestId?: string): Promise<CatalogComparison[]> => {
     const requestKey = requestId ? JSON.stringify([requestId, name.toLowerCase()]) : undefined
     const known = requestKey ? catalogComparisonRequests.get(requestKey) : undefined
@@ -495,31 +732,41 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
       if (!converted.ok) throw Error(converted.detail)
       return { kind: "package", candidateId, displayName: converted.package.name }
     },
-    async resolveInstallSource(id: string): Promise<{ kind: "catalog"; catalogId: string } | { kind: "candidate"; candidateId: string } | undefined> {
-      if ([...candidates.values()].some((entry) => entry.candidate.id === id)) return { kind: "candidate", candidateId: id }
-      if (catalogRows.has(id) || (await deps.catalog()).some((row) => row.id === id)) return { kind: "catalog", catalogId: id }
-      const market = await resolveMarketplaceCoordinate(id).catch(() => undefined)
-      if (market) return { kind: "candidate", candidateId: market.id }
+    /**
+     * `shown` = 审批卡上那份主题的 referenceDigest(助手发起的安装才有)。#2000 审计 R2 #1:装之前再核一次 —— 对不上(等审批期间
+     * 目录包换了版本)⇒ `changed`,什么也不装;对得上的目录包带上卡上那份包的内容摘要,安装事务只认那一份。
+     * #2000:核的是整份安装计划(`installPlan`,同一次调用的声明与作用域);对得上 ⇒ 交回的就是那份计划,安装照它提交、不再重算。
+     * 没有卡(定制中心自己的安装)⇒ 只认出 ID;候选与自制插件带上这次调用的声明,由安装时做计划。
+     * #2000:助手的安装在批准时还没有计划(命令来源、当时读不到)⇒ 带上卡上列出的端口(`shown`);主题没画出来的助手安装
+     * (#1994 R-4,有 `call` 而没有 `shown`)卡上一个端口也没有。安装时做的计划不得放行这之外的端口。
+     */
+    async resolveInstallSource(ref: InstallRefV1, shown?: string, call?: InstallCallV1): Promise<ResolvedInstallSourceV1 | { kind: "changed" } | undefined> {
+      if (shown !== undefined) {
+        const bound = await installPlan(ref, call)
+        if (!bound.ok || bound.referenceDigest !== shown) return { kind: "changed" }
+        return installPlanned(bound.source) ? bound.source : { ...bound.source, shown: bound.subject.connects ?? [] }
+      }
+      const connector = call?.connector ? { connector: call.connector } : {}
+      const named = async (): Promise<ResolvedInstallSourceV1 | undefined> => {
+        if (typeof ref !== "string") return { kind: "created", draft: ref.draft, ...connector }
+        if ([...candidates.values()].some((entry) => entry.candidate.id === ref)) return { kind: "candidate", candidateId: ref, ...connector }
+        if (catalogRows.has(ref) || (await deps.catalog()).some((row) => row.id === ref)) return { kind: "catalog", catalogId: ref }
+        const resolved = await resolveCoordinate(ref).catch(() => undefined)
+        if (resolved) return { kind: "candidate", candidateId: resolved.id, ...connector }
+      }
+      const source = await named()
+      return source && call ? { ...source, shown: [] } : source
     },
+    /** #2000: the install plan of one call as the card reads it — what an approved install not planned then is planned by now. */
+    planInstall: (ref: InstallRefV1, call?: InstallCallV1) => installPlan(ref, call),
     /**
      * #1994 AC-01:main 核实的安装主题 —— 名字与来源来自已验 catalog、本 sidecar 发过的候选或官方市场坐标,
      * 不依赖搜索缓存。referenceDigest 绑定「这个 ID 解析到的那份主题」,审批卡与安装请求据此对得上。
+     * #2000:主题读自这次调用的安装计划(自制插件也经这里),卡上列出计划会放行的每个本机端口,摘要覆盖整份计划。
      */
-    async installSubjectFor(id: string): Promise<{ ok: true; subject: { name: string; source: PluginSourceIdV1 }; referenceDigest: string } | { ok: false; code: "unknown_entry" | "unavailable" }> {
-      const digest = (subject: { name: string; source: PluginSourceIdV1 }) => "sha256:" + createHash("sha256").update(JSON.stringify([id, subject.source, subject.name])).digest("hex")
-      const issued = [...candidates.values()].find(entry => entry.candidate.id === id)
-      if (issued && issued.kind !== "captured") { const subject = { name: issued.candidate.displayName, source: issued.candidate.source }; return { ok: true, subject, referenceDigest: digest(subject) } }
-      let catalog: readonly { id: string; displayName: string }[]
-      try { catalog = catalogRows.has(id) ? [catalogRows.get(id)!] : await deps.catalog() } catch { return { ok: false, code: "unavailable" } }
-      const row = catalog.find(item => item.id === id)
-      if (row) { const subject = { name: row.displayName, source: "catalog" as const }; return { ok: true, subject, referenceDigest: digest(subject) } }
-      if (!parseMarketplaceCoordinate(id)) return { ok: false, code: "unknown_entry" }
-      try {
-        const market = await resolveMarketplaceCoordinate(id)
-        if (!market) return { ok: false, code: "unknown_entry" }
-        const subject = { name: market.displayName, source: market.source }
-        return { ok: true, subject, referenceDigest: digest(subject) }
-      } catch { return { ok: false, code: "unavailable" } }
+    async installSubjectFor(ref: InstallRefV1, call?: InstallCallV1): Promise<{ ok: true; subject: InstallSubjectV1; referenceDigest: string } | { ok: false; code: "unknown_entry" | "unavailable" }> {
+      const result = await installPlan(ref, call)
+      return result.ok ? { ok: true, subject: result.subject, referenceDigest: result.referenceDigest } : result
     },
     captureFolder,
     /**
@@ -531,22 +778,11 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
         const metadata = registryDocument(await get(NPM_REGISTRY + "/" + encodeURIComponent(source.name) + "/latest"))
         if (metadata.name !== source.name || typeof metadata.version !== "string" || !metadata.version) throw new SourceError("format", "npm metadata is not readable")
         const version = metadata.version
-        const identity = "npm:" + source.name + "@" + version
-        const known = candidates.get(identity)
-        if (known && known.kind !== "captured") return { candidateId: known.candidate.id, version }
-        const candidate: CandidateV1 = { id: "cand_" + randomUUID(), source: "opencode-npm", name: source.name, displayName: source.name, description: typeof metadata.description === "string" ? metadata.description : "", kind: "plugin", upstream: { npm: source.name, version } }
-        candidates.set(identity, { kind: "npm", candidate, name: source.name, version })
-        return { candidateId: candidate.id, version }
+        return { candidateId: npmCandidate({ name: source.name, version, description: typeof metadata.description === "string" ? metadata.description : "" }).id, version }
       }
       const record = registryRecord(registryDocument(await get(MCP_REGISTRY + "/" + encodeURIComponent(source.serverName) + "/versions/latest")))
       if (record.server.name !== source.serverName) throw new SourceChanged()
-      const identity = "mcp-registry:" + record.server.name + "@" + record.server.version
-      const known = candidates.get(identity)
-      if (known && known.kind !== "captured") return { candidateId: known.candidate.id, version: record.server.version }
-      const candidate: CandidateV1 = { id: "cand_" + randomUUID(), source: "mcp-registry", name: record.server.name, displayName: typeof record.server.title === "string" ? record.server.title : record.server.name,
-        description: typeof record.server.description === "string" ? record.server.description : "", kind: "mcp", publisher: record.publisher, upstream: { serverName: record.server.name, version: record.server.version } }
-      candidates.set(identity, { kind: "mcp-registry", candidate, serverName: record.server.name, version: record.server.version })
-      return { candidateId: candidate.id, version: record.server.version }
+      return { candidateId: registryCandidate(record).id, version: record.server.version }
     },
     async captureGit(repository: string, revision: string, path = ""): Promise<Extract<Capture, { materialization: "copy" }>> {
       const canonical = githubRepository(repository)
@@ -649,30 +885,15 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
           })),
           Promise.allSettled([withinSource("mcp-registry", loadRegistry(query, controllers.get("mcp-registry")!.signal))]).then(results => {
             const registry = results[0]!
-            const found = registry.status === "fulfilled" ? registry.value.map((record) => {
-              const identity = "mcp-registry:" + record.server.name + "@" + record.server.version
-              const known = candidates.get(identity)
-              if (known && known.kind !== "captured") return known.candidate
-              const candidate: CandidateV1 = { id: "cand_" + randomUUID(), source: "mcp-registry", name: record.server.name, displayName: typeof record.server.title === "string" ? record.server.title : record.server.name,
-                description: typeof record.server.description === "string" ? record.server.description : "", kind: "mcp", publisher: record.publisher,
-                upstream: { serverName: record.server.name, version: record.server.version } }
-              candidates.set(identity, { kind: "mcp-registry", candidate, serverName: record.server.name, version: record.server.version })
-              return candidate
-            }) : []
+            // #2000: ranked like the other sources (the Registry answers in name order).
+            const found = registry.status === "fulfilled" ? rank(registry.value.map(registryCandidate), query) : []
             const failure = registry.status === "rejected" ? registry.reason instanceof SourceError ? registry.reason : new SourceError("network", "Registry is unavailable") : undefined
             const registryStatus: SourceStatusV1 = failure ? { source: "mcp-registry", status: "failed", reason: failure.reason, detail: failure.message } : { source: "mcp-registry", status: "ok", matched: found.length, skipped: 0 }
             publish({ status: registryStatus, candidates: found })
           }),
           Promise.allSettled([withinSource("opencode-npm", loadNpm(query, controllers.get("opencode-npm")!.signal))]).then(results => {
             const npm = results[0]!
-            const npmFound = npm.status === "fulfilled" ? npm.value.filter((pkg) => relevance(pkg.name, pkg.name, pkg.description, query) > 0).map((pkg) => {
-              const identity = "npm:" + pkg.name + "@" + pkg.version
-              const known = candidates.get(identity)
-              if (known && known.kind !== "captured") return known.candidate
-              const candidate: CandidateV1 = { id: "cand_" + randomUUID(), source: "opencode-npm", name: pkg.name, displayName: pkg.name, description: pkg.description, kind: "plugin", upstream: { npm: pkg.name, version: pkg.version } }
-              candidates.set(identity, { kind: "npm", candidate, name: pkg.name, version: pkg.version })
-              return candidate
-            }) : []
+            const npmFound = npm.status === "fulfilled" ? npm.value.filter((pkg) => relevance(pkg.name, pkg.name, pkg.description, query) > 0).map(npmCandidate) : []
             const npmFailure = npm.status === "rejected" ? npm.reason instanceof SourceError ? npm.reason : new SourceError("network", "npm is unavailable") : undefined
             const npmStatus: SourceStatusV1 = npmFailure ? { source: "opencode-npm", status: "failed", reason: npmFailure.reason, detail: npmFailure.message } : { source: "opencode-npm", status: "ok", matched: npmFound.length, skipped: 0 }
             publish({ status: npmStatus, candidates: rank(npmFound, query) })
@@ -827,8 +1048,12 @@ function rank(candidates: readonly CandidateV1[], query: string): CandidateV1[] 
 function relevance(name: string, display: string, description: string, query: string): number {
   const target = query.trim().toLowerCase()
   if (!target) return 1
-  if (name.toLowerCase() === target || display.toLowerCase() === target) return 3
-  if (name.toLowerCase().includes(target) || display.toLowerCase().includes(target)) return 2
+  const names = [name.toLowerCase(), display.toLowerCase()]
+  // A namespaced name (`io.github.owner/sketchpad`) matches exactly on its last segment.
+  if (names.some((value) => value === target || value.split("/").at(-1) === target)) return 4
+  // #2000: a whole word (`sketchpad-mcp`) before letters inside another word (`mysketchpad`).
+  if (names.some((value) => value.split(/[^\p{L}\p{N}]+/u).includes(target))) return 3
+  if (names.some((value) => value.includes(target))) return 2
   return description.toLowerCase().includes(target) ? 1 : 0
 }
 function githubRepository(value: string): string | undefined {

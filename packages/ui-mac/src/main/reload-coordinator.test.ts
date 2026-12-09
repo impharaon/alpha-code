@@ -244,6 +244,14 @@ test("each ready engine rebinds installed package MCP even without a pending rel
   expect(applied).toEqual([{ phase: "engine-ready" }, { phase: "engine-ready" }])
 })
 
+// #2000 F3:一个目录就绪只把连接器绑到这个目录(红在 08c18a2c30:收敛不带目录 ⇒ 全部活着的目录各收敛一遍)。
+test("a folder that becomes ready binds package connectors at that folder only", () => {
+  const applied: unknown[] = []
+  const coordinator = createReloadCoordinator({ log: () => {}, onChange: () => {}, applyPackageMcp: async convergence => { applied.push(convergence) } })
+  coordinator.locationReady("/project")
+  expect(applied).toEqual([{ phase: "engine-ready", directory: "/project" }])
+})
+
 // #1994 §2.2-C:没有条目的重载(模型目录、原生来源、凭据恢复)不是「所有包都变了」,不重连任何包的连接器。
 test("a reload without items reapplies no package connectors", () => {
   const applied: unknown[] = []

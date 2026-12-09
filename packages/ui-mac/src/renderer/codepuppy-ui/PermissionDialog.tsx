@@ -7,26 +7,29 @@ import type {
   ApprovalReceipt as PermissionV2DecisionReceipt,
   ApprovalRequest as PermissionV2Request,
 } from "../../shared/engine-types"
-import { createSignal, createUniqueId, For, type JSX, onCleanup, onMount, Show } from "solid-js"
+import { createSignal, For, type JSX, onCleanup, onMount, Show } from "solid-js"
 import { createStore } from "solid-js/store"
 import { Portal } from "solid-js/web"
 import { APPROVAL_SCOPE_KEY, parseApprovalScope, TOOL_POLICY_CHANGED_EVENT, type ApprovalScope, type ToolPolicyApi, type ToolPolicyChangedDetail } from "../../shared/tool-policy-wire"
 import { approvalToolOf, PROVENANCE_SOURCE_KEYS } from "./session-timeline/cards/tool-card-model"
 import { installSourceLabelKey } from "../extensions/ext-package-presentation"
+import { authoredLabelKey } from "../extensions/ext-inventory-present"
 import {
   ApprovalDockCard,
   ApprovalProvenance,
   ApprovalTarget,
   Button,
   InlineNotice,
+  KeyValueList,
   toast,
   type ApprovalDecision,
   type IconName,
   type RiskLevel,
 } from "../design-system"
 import { permissionRiskOf } from "./permission-risk"
+import { actionVerbKey } from "./permission-verbs"
 import type { RiskTagLevel } from "./RiskTag"
-import { t } from "../i18n"
+import { currentLocale, t } from "../i18n"
 import "./key-value-list.css"
 import "./permission-dialog.css"
 
@@ -166,13 +169,16 @@ export function PermissionDialog(props: {
     return state.failed?.decision === decision ? t("codepuppy.permission.retryDecision", { label: base }) : base
   }
   const waitingForFolder = () => !!directoryWrite && !directoryDescription()
-  // `#1314`:极高风险且属于数据外发时,正文第一行一句原因(只看卡面看不出为什么是红的)。
-  const reasonId = createUniqueId()
+  // #2000(冻结稿 #hub-in-chat):助手发起的安装,标题就是「安装 <名称> 连接器？」(种类认不出就不写),正文 来源 / 内容 / 需要;
+  // 审批卡不带说明段落。
+  const title = what.install
+    ? t(what.install.kind ? INSTALL_TITLE_KEYS[what.install.kind] : "codepuppy.permission.installTitle", { name: what.install.name })
+    : t("codepuppy.permission.title")
 
   return (
-    <PermissionPanel busy={!!state.busy} label={`${t("codepuppy.permission.title")} ${t(RISK_LABEL_KEYS[risk.level])}`} describedBy={risk.reason ? reasonId : undefined}>
+    <PermissionPanel busy={!!state.busy} label={`${title} ${t(RISK_LABEL_KEYS[risk.level])}`}>
       <ApprovalDockCard
-        title={t("codepuppy.permission.title")}
+        title={title}
         icon={ACTION_ICONS[facts.action ?? ""] ?? "shield"}
         risk={DS_RISK[risk.level]}
         riskLabel={t(RISK_LABEL_KEYS[risk.level])}
@@ -186,13 +192,6 @@ export function PermissionDialog(props: {
         decisionAttrs={(decision) => ({ "data-permission-decision": decision })}
         autofocus
       >
-        <Show when={risk.reason}>
-          {(reason) => (
-            <p id={reasonId} class="a-permission-panel-description">
-              {t(reason())}
-            </p>
-          )}
-        </Show>
         <div class="a-permission-what" data-permission-fact="action">
           <Show
             when={facts.action}
@@ -200,7 +199,11 @@ export function PermissionDialog(props: {
           >
             <Show
               when={approval.kind === "session" && !what.delegate}
-              fallback={<ApprovalTarget what={t(what.verb)}>{what.line?.title}</ApprovalTarget>}
+              fallback={
+                <Show when={what.install} fallback={<ApprovalTarget what={t(what.verb)}>{what.line?.title}</ApprovalTarget>}>
+                  {(install) => <KeyValueList items={installRows(install())} />}
+                </Show>
+              }
             >
               <div data-permission-fact="resources">
                 <Show
@@ -219,6 +222,7 @@ export function PermissionDialog(props: {
             </Show>
           </Show>
           <Show when={what.delegate && what.line?.detail}>{(detail) => <small>{detail()}</small>}</Show>
+          <For each={what.connects}>{(line) => <small data-permission-install-connects="">{line}</small>}</For>
         </div>
         <For each={directoryDescription()?.targets}>{(target) => <span hidden data-permission-real-directory>{target.realDirectory}</span>}</For>
         <Show when={directoryFailure()}>
@@ -292,8 +296,6 @@ function PermissionPanel(props: {
   busy?: boolean
   /** 对话框的可读名称 = 标题 + 风险档位(`#1314`:读屏先听到档位)。 */
   label: string
-  /** 原因句的 id(只有极高风险且外发时才有)。 */
-  describedBy?: string
   children: JSX.Element
 }) {
   const [anchor, setAnchor] = createSignal<PanelAnchor>()
@@ -365,7 +367,6 @@ function PermissionPanel(props: {
           class="a-permission-panel"
           role="dialog"
           aria-label={props.label}
-          aria-describedby={props.describedBy}
           aria-busy={props.busy ? "true" : undefined}
           tabIndex={-1}
           data-codepuppy-permission-panel=""
@@ -511,31 +512,6 @@ function savedResources(request: PermissionV2Request) {
   return Array.isArray(save) && save.every((resource) => typeof resource === "string") ? save : undefined
 }
 
-/**
- * 能力轴「要做什么」的人话(批准稿帧 A–D 的写法;稿里没有的动作用同一风格的短动词)。
- * 不在表里的动作一律「使用工具」—— 卡上不露原始动作名,原文只在开发者详情。
- */
-const ACTION_VERB_KEYS: Record<string, I18nKey> = {
-  bash: "codepuppy.permission.verbBash",
-  edit: "codepuppy.permission.verbEdit",
-  external_directory: "codepuppy.permission.verbExternalDirectory",
-  task: "codepuppy.permission.verbTask",
-  read: "codepuppy.permission.verbRead",
-  glob: "codepuppy.permission.verbGlob",
-  grep: "codepuppy.permission.verbGrep",
-  webfetch: "codepuppy.permission.verbWebfetch",
-  websearch: "codepuppy.permission.verbWebsearch",
-  todowrite: "codepuppy.permission.verbTodowrite",
-  lsp: "codepuppy.permission.verbLsp",
-  skill: "codepuppy.permission.verbSkill",
-  doom_loop: "codepuppy.permission.verbDoomLoop",
-  workflow_tool_approval: "codepuppy.permission.verbWorkflowTools",
-}
-
-/** 动作的人话动词(审批卡与设置里「已允许的文件夹与命令」同一套);认不出的一律「使用工具」。 */
-export function actionVerbKey(action: string): I18nKey {
-  return Object.hasOwn(ACTION_VERB_KEYS, action) ? ACTION_VERB_KEYS[action]! : "codepuppy.permission.verbTool"
-}
 
 /**
  * 卡上「要做什么」:一句人话动词,外加至多一行对象 ——
@@ -548,7 +524,7 @@ function requestWhat(
   request: PermissionV2Request,
   approval: ReturnType<typeof permissionApprovalOf>,
   facts: ReturnType<typeof permissionRequestFacts>,
-): { verb: I18nKey; line?: { title: string; detail?: string }; delegate: boolean; provenance: string; remote: boolean } {
+): { verb: I18nKey; line?: { title: string; detail?: string }; delegate: boolean; provenance: string; remote: boolean; install?: InstallSubjectView; connects?: string[] } {
   const local = { provenance: t("codepuppy.permission.local"), remote: false }
   if (approval.kind === "project" || approval.kind === "every-time") {
     const tool = approvalToolOf({
@@ -559,7 +535,8 @@ function requestWhat(
     })
     // BR-10:助手发起的安装 —— Code Puppy 随附的安装工具,卡上只写要装的名称与真实来源(不写工具、编号或组件清单)。
     const install = tool?.source === "builtin" ? installSubjectOf(request) : undefined
-    if (install) return { verb: "codepuppy.permission.verbInstall", line: { title: install.name, detail: t(install.sourceKey) }, delegate: false, provenance: t(install.sourceKey), remote: false }
+    if (install) return { verb: "codepuppy.permission.verbInstall", line: { title: install.name, detail: t(install.sourceKey) }, delegate: false, provenance: t(install.sourceKey), remote: false, install,
+      ...(install.connects.length ? { connects: install.connects.map((line) => t("codepuppy.permission.installConnects", { name: line.name, ports: line.ports.join(currentLocale() === "zh" || currentLocale() === "zht" ? "、" : ", ") })) } : {}) }
     const source = tool ? t(PROVENANCE_SOURCE_KEYS[tool.source]) : ""
     const remote = tool?.location.kind === "remote"
     const detail = tool ? (tool.location.kind === "remote" ? `${source} · ${tool.location.host}` : source) : ""
@@ -586,12 +563,65 @@ function requestWhat(
   }
 }
 
-/** 执行闸写进安装请求的名称与来源(`metadata.policy.install`,packages/ext/src/policy/gate.ts `confirm`);缺项或来源不认识 ⇒ 不画安装行。 */
-function installSubjectOf(request: PermissionV2Request) {
+type InstallKind = "mcp" | "skill" | "agent" | "plugin"
+type InstallSubjectView = { name: string; sourceKey: I18nKey; kind?: InstallKind; contents: string[]; needs: string[]; connects: { name: string; ports: number[] }[] }
+const INSTALL_TITLE_KEYS: Record<InstallKind, I18nKey> = {
+  mcp: "codepuppy.permission.installTitleMcp",
+  skill: "codepuppy.permission.installTitleSkill",
+  agent: "codepuppy.permission.installTitleAgent",
+  plugin: "codepuppy.permission.installTitlePlugin",
+}
+/** 「内容」一行的顺序与写法:1 个连接器 · 12 个工具。 */
+const INSTALL_CONTENT_KEYS = [
+  ["connectors", "codepuppy.permission.installConnectors"],
+  ["skills", "codepuppy.permission.installSkills"],
+  ["agents", "codepuppy.permission.installAgents"],
+  ["commands", "codepuppy.permission.installCommands"],
+  ["tools", "codepuppy.permission.installTools"],
+] as const satisfies readonly (readonly [string, I18nKey])[]
+/**
+ * 执行闸写进安装请求的主题(`metadata.policy.install`,packages/ext/src/policy/gate.ts `confirm`;main 核实,
+ * plugin-sources.ts `InstallSubjectV1`):名称与来源缺项或来源不认识 ⇒ 不画安装行;种类 / 内容 / 需要里认不出的项不写。
+ * #2000:安装会放行连这台 Mac 上端口的每个本机连接器(`connects`),卡上各一行写明连哪个应用或连接器、哪些端口;形状不对的那一行不写。
+ */
+function installSubjectOf(request: PermissionV2Request): InstallSubjectView | undefined {
   const install = errorRecord(errorRecord(request.metadata?.policy)?.install)
   const name = typeof install?.name === "string" && install.name.trim() ? install.name : undefined
   const sourceKey: I18nKey | undefined = installSourceLabelKey(install?.source)
-  return name && sourceKey ? { name, sourceKey } : undefined
+  if (!name || !sourceKey) return
+  const kind = Object.hasOwn(INSTALL_TITLE_KEYS, String(install?.kind)) ? (install?.kind as InstallKind) : undefined
+  const counts = errorRecord(install?.contents)
+  const contents = INSTALL_CONTENT_KEYS.flatMap(([field, key]) => {
+    const count = counts?.[field]
+    return Number.isSafeInteger(count) && (count as number) > 0 ? [t(key, { count: count as number })] : []
+  })
+  const listed = Array.isArray(install?.needs) ? install.needs : []
+  const needs = [
+    ...(listed.includes("sign-in") ? [t("codepuppy.permission.installNeedsSignIn", { name })] : []),
+    ...(listed.includes("key") ? [t("codepuppy.permission.installNeedsKey")] : []),
+  ]
+  // #2000:目录包写明了出品方 ⇒「来源」写出品方(Code Puppy / 官方上游 / 第三方社区);没写 ⇒ 仍是来源本身(定制中心等)。
+  const publisherKey = typeof install?.publisher === "string" && Object.hasOwn(INSTALL_PUBLISHER_KEYS, install.publisher) ? INSTALL_PUBLISHER_KEYS[install.publisher as keyof typeof INSTALL_PUBLISHER_KEYS] : undefined
+  const connects = (Array.isArray(install?.connects) ? install.connects : []).flatMap((value) => {
+    const line = errorRecord(value)
+    const target = typeof line?.name === "string" && line.name.trim() ? line.name : undefined
+    const ports = Array.isArray(line?.ports) && line.ports.length && line.ports.every((port) => Number.isSafeInteger(port) && port >= 1 && port <= 65535) ? (line.ports as number[]) : undefined
+    return target && ports ? [{ name: target, ports }] : []
+  })
+  return { name, sourceKey: publisherKey ?? sourceKey, ...(kind ? { kind } : {}), contents, needs, connects }
+}
+const INSTALL_PUBLISHER_KEYS = {
+  codepuppy: authoredLabelKey("codepuppy"),
+  official: authoredLabelKey("official"),
+  community: authoredLabelKey("community"),
+} as const satisfies Record<string, I18nKey>
+/** 冻结稿 #hub-in-chat 的 kvlist:来源 / 内容 / 需要;没有的那一行不画。 */
+function installRows(install: InstallSubjectView) {
+  return [
+    { label: t("codepuppy.ext.packageSource"), value: t(install.sourceKey) },
+    ...(install.contents.length ? [{ label: t("codepuppy.permission.installContents"), value: install.contents.join(" · ") }] : []),
+    ...(install.needs.length ? [{ label: t("codepuppy.permission.installNeeds"), value: install.needs.join(" · ") }] : []),
+  ]
 }
 
 /** 资源行:外部文件夹去掉末尾通配(与「将记住」同一写法),其余原样。 */

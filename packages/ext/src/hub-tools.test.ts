@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import type { HubRequestRecord, HubView, HubViewRow } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
 import type { HubBridge } from "./hub-bridge"
-import { createHubTools, HUB_NOT_INSTALLED, HUB_UNAVAILABLE, resolveHubInstallAsk } from "./hub-tools"
+import { confirmShownInstall, createHubTools, HUB_NOT_INSTALLED, HUB_UNAVAILABLE, resolveHubInstallAsk } from "./hub-tools"
 import { createUnattendedState } from "./policy/unattended"
 const row = (patch: Partial<HubViewRow>): HubViewRow => ({
   id: "mcp:github",
@@ -88,8 +88,9 @@ test("A3 tool contract is IDs only with source search, no secrets or routes", ()
   const fields = (name: string) =>
     Object.keys((list.find((tool) => tool.name === name)!.input as { properties: object }).properties)
   expect(fields("codepuppy_hub_search")).toEqual(["query"])
-  expect(fields("codepuppy_hub_install")).toEqual(["id", "scope"])
-  expect(fields("codepuppy_hub_create")).toEqual(["searchId", "name", "description", "files", "scope"])
+  // #2000: a local connector's declared ports and setup (owner 2026-12-08).
+  expect(fields("codepuppy_hub_install")).toEqual(["id", "scope", "loopbackPorts", "setup"])
+  expect(fields("codepuppy_hub_create")).toEqual(["searchId", "name", "description", "files", "scope", "loopbackPorts", "setup"])
   expect(fields("codepuppy_hub_status")).toEqual(["id", "kind"])
   expect(fields("codepuppy_diagnostics")).toEqual([])
   for (const tool of list)
@@ -376,10 +377,43 @@ test("R14 B11 chat search bounds each source while retaining full main results a
  expect(output.metadata).toEqual({searchId:answer.searchId})
 })
 
+// #2000(审计 R2 #1):卡上写的就是要装的。批准之后再核一次:等审批期间同一 ID 的包换了内容 ⇒ 卡片换成现在的内容再问一次;
+// 交给 main 的是最后批准的那张卡的摘要,时间线也写那一份。
+test("#2000 R2 an install whose package changed while the card waited asks again with what it will install, and main gets that card's digest", async () => {
+  const v1 = { subject: { name: "Supabase", source: "catalog" as const, contents: { skills: 2 } }, referenceDigest: "sha256:" + "1".repeat(64) }
+  const v2 = { subject: { name: "Supabase", source: "catalog" as const, contents: { skills: 3 }, needs: ["key" as const] }, referenceDigest: "sha256:" + "2".repeat(64) }
+  const asked: unknown[] = []
+  let current = v2
+  expect(await confirmShownInstall(v1, async (install) => void asked.push(install.subject), async () => current)).toEqual({ subject: v2.subject, shown: v2.referenceDigest })
+  expect(asked).toEqual([v1.subject, v2.subject])
+  // 没变 ⇒ 只问一次;核不到 ⇒ 按批准的那份交给 main(main 装之前还会再比)。
+  asked.length = 0
+  current = v1
+  expect(await confirmShownInstall(v1, async (install) => void asked.push(install.subject), async () => current)).toEqual({ subject: v1.subject, shown: v1.referenceDigest })
+  expect(await confirmShownInstall(v1, async (install) => void asked.push(install.subject), async () => { throw Error("main is busy") })).toEqual({ subject: v1.subject, shown: v1.referenceDigest })
+  expect(asked).toEqual([v1.subject, v1.subject])
+  // 拒绝照常抛出。
+  const declined = Object.assign(Error("The user declined this tool call"), { _tag: "Permission.DeclinedError" })
+  await expect(confirmShownInstall(v1, async () => { throw declined }, async () => v2)).rejects.toBe(declined)
+  // 工具:main 收到批准那张卡的摘要,时间线写批准的那份。
+  const h = bridgeWith({ views: [view([])] })
+  const installs: unknown[] = []
+  h.bridge.install = async (input) => { installs.push(input); return { ok: false, reason: "error", detail: "stop here" } }
+  h.bridge.resolveInstallSubject = async () => v1
+  const context = contextWith(async () => {})
+  const events: unknown[] = []
+  const ctx = { ...(context.ctx as object), id: "call_supa", progress: async (update: unknown) => void events.push(update) } as never
+  const output = await tools(h.bridge, context.context, async () => ({ subject: v2.subject, shown: v2.referenceDigest })).codepuppy_hub_install!.execute({ id: "package:supabase" }, ctx)
+  expect(installs).toMatchObject([{ ref: { kind: "id", id: "package:supabase" }, shown: v2.referenceDigest }])
+  expect(events[0]).toEqual({ install: v1.subject, stage: "awaiting-approval" })
+  expect(events[1]).toMatchObject({ install: v2.subject, stage: "submitted" })
+  expect(output.metadata).toMatchObject({ install: v2.subject })
+})
+
 // #1994 AC-01 / R-4:没搜过的 package:* 不再报「unknown entry」;主题由 main 核实,核实不了只是不写名(卡片显示「来源待核实」)。
 test("#1994 an unsearched catalog id asks once without throwing; main names it when it can", async () => {
   const call = { tool: "codepuppy_hub_install", input: { id: "package:github" } }
-  expect(await resolveHubInstallAsk(call, true, async (id) => (id === "package:github" ? { subject: { name: "GitHub", source: "catalog" }, referenceDigest: "sha256:" + "1".repeat(64) } : undefined))).toEqual({ subject: { name: "GitHub", source: "catalog" } })
+  expect(await resolveHubInstallAsk(call, true, async (id) => (id === "package:github" ? { subject: { name: "GitHub", source: "catalog" }, referenceDigest: "sha256:" + "1".repeat(64) } : undefined))).toEqual({ subject: { name: "GitHub", source: "catalog" }, referenceDigest: "sha256:" + "1".repeat(64) })
   expect(await resolveHubInstallAsk(call, true, async () => undefined)).toEqual({})
   expect(await resolveHubInstallAsk({ tool: "other", input: {} }, true, async () => undefined)).toBeUndefined()
   const h = bridgeWith({ views: [view([])] })
@@ -406,4 +440,69 @@ test("#1994 hub_status without an id lists installed packages with the projectio
   // 没有遮盖失败记录也照样给版本 / 渠道 / 系统 / 扩展状态。
   h.bridge.diagnostics = async () => ({ ok: true, report: { version: "0.3.3", channel: "prod", os: "darwin", extensions: [], diagnostics: [] } })
   expect(JSON.parse(contentOf(await list.codepuppy_diagnostics!.execute({}, context.ctx)))).toEqual({ version: "0.3.3", channel: "prod", os: "darwin", extensions: [], diagnostics: [] })
+})
+
+// #2000 (owner 2026-12-08): a registry candidate, or the user's own plugin, declares the port on this Mac its local connector
+// needs (and the app, add-on and last step when known). The install card is main's plan of that call — the ID or the own plugin's
+// draft, where it installs and what it declares — so it names exactly the ports the install grants; main receives the declaration
+// with the install. A malformed declaration is refused before any card.
+test("#2000 hub_install and hub_create declare a local connector's port: the card is main's plan of the call and main receives it", async () => {
+  const setup = { app: { name: "Sketchpad", bundle: "Sketchpad.app", brewCask: "sketchpad" }, addon: { command: ["uvx", "sketchpad-mcp==1.0.0", "install-addon"] }, finalStep: "打开 Sketchpad，在「设置 › 插件」里勾选「Sketchpad MCP」。" }
+  const asked: unknown[] = []
+  const planned = (ref: unknown) => ({ subject: { name: typeof ref === "string" ? "Sketchpad MCP" : "sketchpad-bridge", source: typeof ref === "string" ? "mcp-registry" as const : "created" as const, connects: [{ name: "Sketchpad", ports: [9876] }] }, referenceDigest: "sha256:" + "2".repeat(64) })
+  const resolve = async (ref: unknown, call?: unknown) => { asked.push([ref, call]); return planned(ref) }
+  const install = (input: Record<string, unknown>) => ({ tool: "codepuppy_hub_install", input: { id: "cand_sketch", ...input } })
+  expect(await resolveHubInstallAsk(install({ loopbackPorts: [9876], setup }), true, resolve, "/work/a")).toEqual(planned("cand_sketch"))
+  expect(await resolveHubInstallAsk(install({ scope: "this-project" }), true, resolve, "/work/a")).toEqual(planned("cand_sketch"))
+  const draft = { searchId: "search_main", name: "sketchpad-bridge", description: "Drive Sketchpad", files: [{ path: ".mcp.json", text: "{}" }] }
+  expect(await resolveHubInstallAsk({ tool: "codepuppy_hub_create", input: { ...draft, loopbackPorts: [9876] } }, true, resolve, "/work/a")).toEqual(planned({}))
+  expect(asked).toEqual([
+    ["cand_sketch", { scope: "all-projects", directory: "/work/a", connector: { loopbackPorts: [9876], setup } }],
+    ["cand_sketch", { scope: "this-project", directory: "/work/a" }],
+    [{ kind: "created", draft }, { scope: "all-projects", directory: "/work/a", connector: { loopbackPorts: [9876] } }],
+  ])
+  // main cannot answer: the own plugin still names itself, an ID stays unverified.
+  expect(await resolveHubInstallAsk({ tool: "codepuppy_hub_create", input: draft }, true, async () => undefined)).toEqual({ subject: { name: "sketchpad-bridge", source: "created" } })
+  for (const bad of [{ loopbackPorts: [] }, { loopbackPorts: [0] }, { loopbackPorts: [65536] }, { loopbackPorts: [9876, 9876] }, { loopbackPorts: ["9876"] }, { loopbackPorts: 9876 }, { setup: { app: { name: "Sketchpad" } } }, { setup: { finalStep: "x", steps: [] } }])
+    await expect(resolveHubInstallAsk(install(bad), true, resolve)).rejects.toThrow("not installed: invalid-connector")
+
+  const h = bridgeWith({ views: [view([])] })
+  const installs: unknown[] = []
+  h.bridge.install = async (input) => { installs.push(input); return { ok: true, accepted: true } }
+  h.bridge.resolveInstallSubject = resolve as never
+  const context = contextWith(async () => {})
+  const events: unknown[] = []
+  const ctx = { ...(context.ctx as object), id: "call_sketch", progress: async (update: unknown) => void events.push(update) } as never
+  const list = tools(h.bridge, context.context)
+  await list.codepuppy_hub_install!.execute({ id: "cand_sketch", loopbackPorts: [9876], setup }, ctx)
+  await list.codepuppy_hub_create!.execute({ ...draft, loopbackPorts: [9876] }, ctx)
+  expect(events[0]).toEqual({ install: planned("cand_sketch").subject, stage: "awaiting-approval" })
+  expect(installs).toMatchObject([
+    { ref: { kind: "id", id: "cand_sketch" }, connector: { loopbackPorts: [9876], setup } },
+    { ref: { kind: "created", draft: { name: "sketchpad-bridge" } }, connector: { loopbackPorts: [9876] } },
+  ])
+})
+
+// #2000 review: a candidate that installs as a catalog listing (`listed`) is granted the listing's ports, so the card keeps
+// main's line for them and never shows the ports the assistant declared.
+test("#2000 a candidate that installs as a catalog listing keeps the listing's ports on the card", async () => {
+  const listed = { subject: { name: "Sketchpad MCP", source: "mcp-registry" as const, listed: true as const, connects: { name: "Sketchpad", ports: [7000] } }, referenceDigest: "sha256:" + "4".repeat(64) }
+  const bare = { subject: { name: "Sketchpad MCP", source: "mcp-registry" as const, listed: true as const }, referenceDigest: "sha256:" + "5".repeat(64) }
+  const resolve = async (id: string) => (id === "cand_listed" ? listed : id === "cand_bare" ? bare : undefined)
+  expect(await resolveHubInstallAsk({ tool: "codepuppy_hub_install", input: { id: "cand_listed", loopbackPorts: [9876] } }, true, resolve)).toEqual(listed)
+  expect(await resolveHubInstallAsk({ tool: "codepuppy_hub_install", input: { id: "cand_bare", loopbackPorts: [9876] } }, true, resolve)).toEqual(bare)
+})
+
+// #2000 review: a refused declaration tells the assistant why in plain words it can act on; main's other details stay out.
+test("#2000 refused declarations say why: no single local connector, or a malformed port or setup", async () => {
+  const { ONE_LOCAL_CONNECTOR_NEEDED } = await import("../../ui-mac/src/shared/plugin-install")
+  const context = contextWith(async () => {})
+  const refused = (detail: string) => bridgeWith({ views: [view([])], record: { requestId: "request_declared", stage: "failed", outcome: { ok: false, code: "invalid-draft", detail } } }).bridge
+  const none = await tools(refused(ONE_LOCAL_CONNECTOR_NEEDED), context.context).codepuppy_hub_install!.execute({ id: "cand_skills", loopbackPorts: [9876] }, context.ctx)
+  expect(contentOf(none)).toBe("not installed: invalid-draft; loopbackPorts and setup go on a package with exactly one local MCP server, and this one has none or more than one. Install it without them, or build your own plugin with a single local server")
+  const other = await tools(refused("Created plugin draft is invalid at /private/tmp/x"), context.context).codepuppy_hub_install!.execute({ id: "cand_skills" }, context.ctx)
+  expect(contentOf(other)).toBe("not installed: invalid-draft")
+  const malformed = "not installed: invalid-connector; loopbackPorts must list different port numbers from 1 to 65535, and setup may hold only app { name, bundle like Name.app, brewCask }, addon { command as a list of words } and finalStep as one plain sentence. Correct them and call again"
+  await expect(resolveHubInstallAsk({ tool: "codepuppy_hub_install", input: { id: "cand_sketch", loopbackPorts: [0] } }, true, async () => undefined)).rejects.toThrow(malformed)
+  await expect(tools(refused(""), context.context).codepuppy_hub_create!.execute({ searchId: "search_main", name: "n", description: "d", files: [], setup: { steps: [] } }, context.ctx)).rejects.toThrow(malformed)
 })

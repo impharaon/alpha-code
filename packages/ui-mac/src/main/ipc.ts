@@ -12,6 +12,7 @@ import { registerMcpViewIpc } from "./mcp-app-ipc"
 import { cliInstaller } from "./cli-installer"
 import type { IpcMainEvent, IpcMainInvokeEvent } from "electron"
 import type { DesktopMenuAction } from "../shared/desktop-menu-contract"
+import type { InstalledEditor } from "../shared/editor-apps"
 
 import type {
   AuthMode,
@@ -78,8 +79,11 @@ type Deps = {
   parseMarkdown: (markdown: string) => Promise<string> | string
   checkAppExists: (appName: string) => Promise<boolean> | boolean
   resolveAppPath: (appName: string) => Promise<string | null>
+  /** 「打开文件用」可选的编辑器:本机装了的(#2000)。 */
+  installedEditors: () => Promise<InstalledEditor[]>
   updater: UpdaterController
-  showUpdater: () => Promise<void> | void
+  /** 用户要检查更新:交给窗口里的更新条就地反馈。 */
+  requestUpdateCheck: () => void
   setBackgroundColor: (color: string) => void
   exportDebugLogs: () => Promise<string>
   recordFatalRendererError: (error: FatalRendererError) => Promise<void> | void
@@ -179,6 +183,7 @@ export function registerIpcHandlers(deps: Deps) {
   ipcMain.handle("parse-markdown", (_event: IpcMainInvokeEvent, markdown: string) => deps.parseMarkdown(markdown))
   ipcMain.handle("check-app-exists", (_event: IpcMainInvokeEvent, appName: string) => deps.checkAppExists(appName))
   ipcMain.handle("resolve-app-path", (_event: IpcMainInvokeEvent, appName: string) => deps.resolveAppPath(appName))
+  ipcMain.handle("installed-editors", () => deps.installedEditors())
   ipcMain.handle("updater-subscribe", (event) => {
     const id = event.sender.id
     updaterSubscriptions.set(
@@ -447,7 +452,7 @@ export function registerIpcHandlers(deps: Deps) {
   })
   ipcMain.handle("run-desktop-menu-action", (event: IpcMainInvokeEvent, action: DesktopMenuAction) => {
     runDesktopMenuAction(BrowserWindow.fromWebContents(event.sender), action, {
-      checkForUpdates: () => void deps.showUpdater(),
+      checkForUpdates: deps.requestUpdateCheck,
       relaunch: deps.relaunch,
     })
   })

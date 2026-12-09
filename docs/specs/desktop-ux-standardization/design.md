@@ -141,6 +141,8 @@ type ActivityItem = {
   progress?: { done: number; total?: number; unit: "bytes" | "steps" }
   origin?: { directory: string; sessionID?: string }
   cancellable: boolean; startedAt: number; updatedAt: number; error?: string
+  // #2000:来源的连接器 / 本机组件名(MCP 服务名、运行环境 id);活动行据它挑设计系统已有的品牌标记,认不出用种类图标
+  source?: string
 }
 type ActivityService = {
   snapshot(): Promise<{ revision: number; items: ActivityItem[] }>
@@ -170,11 +172,20 @@ type MemoryService = {
 }
 
 // sessionInspector —— Slice 3C；上下文来源取 ext 注入库存与引擎会话，导出走 main 保存对话框
-type ContextSource = { kind: "instruction" | "skill" | "mcp" | "memory"; id: string; label: string; bytes: number }
+// tokens 是粗估，给人看大小；连接器的工具定义量不出大小，没有 tokens（#2000）
+type ContextSource = { kind: "instruction" | "skill" | "mcp" | "memory"; id: string; label: string; tokens?: number }
+// 已用分四类：规则与记忆、技能（本会话真带入的）、文件与工具结果、对话（其余）
+type ContextGroups = { rules: number; skills: number; files: number; conversation: number }
 type SessionRef = { directory: string; sessionID: string }
 type SessionInspectorService = {
+  // 输入框圆环的水位：切会话就读，只读到最近一次报了用量的回复（#2000 F6）
   contextBreakdown(ref: SessionRef): Promise<
-    | { ok: true; sources: ContextSource[]; usedTokens: number; windowTokens: number | null }
+    | { ok: true; usedTokens: number; windowTokens: number | null }
+    | { ok: false; code: "not-found" | "unavailable"; message: string }
+  >
+  // 上下文弹层的来源与分项：只在弹层打开时读（#2000）
+  contextDetail(ref: SessionRef): Promise<
+    | { ok: true; sources: ContextSource[]; groups: ContextGroups; usedTokens: number; windowTokens: number | null }
     | { ok: false; code: "not-found" | "unavailable"; message: string }
   >
   stats(ref: SessionRef): Promise<

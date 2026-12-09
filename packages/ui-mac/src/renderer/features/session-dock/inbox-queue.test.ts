@@ -106,6 +106,21 @@ describe("createInboxQueue", () => {
     expect(queue.items().map((item) => item.id)).toEqual(["q2"])
   })
 
+  // U07:打断失败时过去那一行一直挂着「正在插入」而什么都没发生。
+  test("立即发送:打断失败 ⇒ 这一条放回排队(不再显示正在插入),原错误交回调用方", async () => {
+    const { api, calls, queue, server } = await loaded([{ id: "q1", text: "一" }])
+    api.setDelivery = async (_s, id, delivery) => {
+      calls.push(`${delivery}:${id}`)
+      server.listed = [{ id, text: "一", delivery }]
+    }
+    api.interrupt = async () => {
+      throw new Error("interrupt failed")
+    }
+    await expect(queue.sendNow("q1")).rejects.toThrow("interrupt failed")
+    expect(calls).toEqual(["steer:q1", "queue:q1"])
+    expect(queue.items()).toEqual([{ id: "q1", text: "一", delivery: "queue", created: 1 }])
+  })
+
   test("退回编辑:取消完成之后才读草稿,等待期间新输入的字不丢,原文接在草稿后", async () => {
     const { api, queue } = await loaded([{ id: "q1", text: "原文" }])
     let finish!: () => void

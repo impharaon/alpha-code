@@ -1,7 +1,25 @@
-import type { EnvironmentForward, McpTimeouts } from "@codepuppy/kernel"
+import type { ConnectorSetup, EnvironmentForward, McpTimeouts } from "@codepuppy/kernel"
 export type EffectScopeV1 = { kind: "all-projects" } | { kind: "project"; directory: string }
 export type CreatedPluginDraftV1 = { searchId: string; name: string; description: string; files: { path: string; text: string }[] }
-export type InstallSourceRefV1 = { kind: "catalog"; catalogId: string } | { kind: "candidate"; candidateId: string } | { kind: "folder" } | { kind: "created"; draft: CreatedPluginDraftV1 }
+/** #2000: what the installer declares for the package's one local connector (a source candidate's or the user's own plugin's). */
+export type ConnectorDeclarationV1 = { loopbackPorts?: number[]; setup?: ConnectorSetup }
+/** #2000: main's refusal when a declaration has no single local connector to go on; the assistant receives it as written. */
+export const ONE_LOCAL_CONNECTOR_NEEDED = "loopbackPorts and setup go on a package with exactly one local MCP server, and this one has none or more than one. Install it without them, or build your own plugin with a single local server"
+/**
+ * #2000: main's install plan for a candidate or own plugin (plugin-sources `planConvertedInstall`) — the catalog listing it installs
+ * as, with that listing's package digest, or the package itself with `connector` applied (its content digest). The commit installs
+ * exactly this target and never plans again.
+ */
+export type InstallPlanTargetV1 = { kind: "catalog"; catalogId: string; packageDigest?: string } | { kind: "package"; packageDigest: string }
+/** #2000: one install-card line — a local connector the install grants loopback ports on this Mac, named by its app or itself. */
+export type InstallConnectsV1 = { name: string; ports: number[] }
+/**
+ * `packageDigest`(#2000 审计 R2 #1):助手发起的目录安装只装审批卡上那份包;别的入口不带。
+ * `plan`(#2000):审批卡上那份安装计划;没有 ⇒ 安装时由 main 现做一次计划再提交。
+ * `shown`(#2000):助手发起、批准时还没有计划的安装(命令来源、#1994 R-4 没有主题的卡、当时读不到的来源),批准的那张卡上列出的端口;
+ * 安装时做的计划只要放行任何一个卡上没有的(连接器,端口)就不装,交回 source-changed 再问一次。定制中心自己的安装不带。
+ */
+export type InstallSourceRefV1 = { kind: "catalog"; catalogId: string; packageDigest?: string; shown?: InstallConnectsV1[] } | { kind: "candidate"; candidateId: string; connector?: ConnectorDeclarationV1; plan?: InstallPlanTargetV1; shown?: InstallConnectsV1[] } | { kind: "folder" } | { kind: "created"; draft: CreatedPluginDraftV1; connector?: ConnectorDeclarationV1; plan?: InstallPlanTargetV1; shown?: InstallConnectsV1[] }
 export type InstallRequestV1 = { requestId: string; source: InstallSourceRefV1; effect: EffectScopeV1; via: "hub" | "chat" }
 export type NotRunningReasonV1 = "kind-not-supported-yet" | "needs-plugin-files" | "unresolved-app-id" | "native-js-plugin" | "invalid-definition" | "missing-entry" | "unavailable-trigger" | "unsupported-host-capability" | "unsupported-setting"
 export type PackageNotRunningV1 = { kind: string; sourceName: string; reason: NotRunningReasonV1 }
@@ -46,6 +64,19 @@ export type PackageUpdateCheckV1 =
 
 /** DESIGN-v033-plugins-preview-office §4.7: `not-listed` = the catalog no longer has it; `unreachable` = the catalog could not be read. */
 export type PackageUpdateUnknownReason = "unreachable" | "no-source" | "not-listed"
+
+/** #2000:远程连接器连的主机名(详情页头上那一截);只取主机名,读不出的地址不写。 */
+export function packageRemoteHosts(declarations: readonly PackageDeclarationV1[] | undefined): string[] {
+  const hosts = (declarations ?? []).flatMap((declaration) => {
+    if (declaration.mcp?.type !== "remote") return []
+    try {
+      return [new URL(declaration.mcp.url).hostname]
+    } catch {
+      return []
+    }
+  })
+  return [...new Set(hosts)]
+}
 
 const REASONS = new Set<string>(["kind-not-supported-yet", "needs-plugin-files", "unresolved-app-id", "native-js-plugin", "invalid-definition", "missing-entry", "unavailable-trigger", "unsupported-host-capability", "unsupported-setting"])
 

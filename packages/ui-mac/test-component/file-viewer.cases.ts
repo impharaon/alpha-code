@@ -267,8 +267,6 @@ describe("REQ-108 file viewer real Solid mount", () => {
     expect(host.querySelector("[data-codepuppy-fv-overlay-region]")).not.toBeNull()
     expect(harness.calls.overlayOpen).toHaveLength(1)
     expect(harness.calls.overlayOpen[0]!.kind).toBe("pdf")
-    // pdf 载体不画 html 的隔离状态行。
-    expect(host.querySelector(".a-fv-isobar")).toBeNull()
 
     host.querySelector<HTMLButtonElement>("[data-codepuppy-fv-back]")!.click()
     await flushTimers()
@@ -276,14 +274,17 @@ describe("REQ-108 file viewer real Solid mount", () => {
     expect(host.querySelector("[data-codepuppy-fv-overlay-region]")).toBeNull()
   })
 
-  test("html overlay shows the isolation bar and panel deactivation destroys the view (AC3/AC5)", async () => {
+  test("html overlay is the document alone (no isolation strip above it) and panel deactivation destroys the view (AC3/AC5)", async () => {
     const harness = runtime.createViewerHarness({ files: {} })
     const host = mount(harness.View)
     await flush()
     harness.viewer().open("page.html")
     await flushTimers()
     expect(host.querySelector("[data-codepuppy-fv-overlay='html']")).not.toBeNull()
-    expect(host.querySelector(".a-fv-isobar")!.textContent).toContain("隔离预览")
+    // 隔离照旧在 main 执行;预览上方不再有「隔离预览 · 无网络访问」条:叠放容器里只有内容区。
+    const overlay = host.querySelector("[data-codepuppy-fv-overlay='html']")!
+    expect([...overlay.children].map((child) => child.hasAttribute("data-codepuppy-fv-overlay-region"))).toEqual([true])
+    expect(overlay.textContent).not.toContain("隔离预览")
     expect(harness.calls.overlayOpen[0]!.kind).toBe("html")
 
     // 面板被切走 → 叠放销毁(destroy 不是 hide);切回 → 重新打开。
@@ -930,6 +931,7 @@ describe("#1926 #1994 native document zoom through the preview menu", () => {
     await choose(harness, "保存到…")
     await choose(harness, "用默认应用打开")
     expect(harness.calls.saveCopy).toEqual(["docs/arch.md"])
-    expect(harness.calls.openExternal).toEqual(["docs/arch.md"])
+    // #2000「打开文件用」:Markdown 是文本,交给设置里的编辑器(main 侧按设置决定,没设就是系统默认)。
+    expect(harness.calls.openExternal).toEqual(["docs/arch.md [text]"])
   })
 })

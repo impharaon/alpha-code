@@ -37,7 +37,7 @@ import { dirname, join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { getCACertificates, setDefaultCACertificates } from "node:tls"
 import type { Event } from "electron"
-import { app, BrowserWindow, dialog, ipcMain, powerMonitor } from "electron"
+import { app, BrowserWindow, dialog, ipcMain, powerMonitor, shell } from "electron"
 
 import { Deferred, Effect } from "effect"
 import contextMenu from "electron-context-menu"
@@ -75,7 +75,7 @@ import { applyDownloadedModelCatalog, registerModelsIpcHandlers } from "./models
 import { onDownloadedCatalogChanged, requestCatalogRefresh } from "./catalog-refresher"
 import { registerProviderIpcHandlers } from "./provider-ipc"
 import { setProviderLifecycleDeps } from "./provider-lifecycle"
-import { forwardInitializationFailure, initializationSettled } from "./initialization"
+import { forwardInitializationFailure, openWindowFirst } from "./initialization"
 import { exportDebugLogs, initCrashReporter, initLogging, serverLogRoots, startNetLog, write as writeLog } from "./logging"
 import { getStore } from "./store"
 import { CLOUD_AWAITING_ADMISSION_KEY, CLOUD_PENDING_RUNS_KEY } from "./store-keys"
@@ -90,7 +90,8 @@ import { registerMcpIpc } from "./mcp-ipc"
 import { createMcpAppServices, mcpAppBindingKey } from "./mcp-app-services"
 import { createElectronMcpAppCarrier } from "./mcp-app-host-electron"
 import { applyPlatformCredentialsHot } from "./codepuppy-secret-files"
-import { setupAutoUpdater, showUpdaterDialog } from "./updater"
+import { setupAutoUpdater } from "./updater"
+import { CHECK_FOR_UPDATES_COMMAND } from "../shared/desktop-menu-contract"
 import { revealWindow, windowClose } from "./window-close"
 import { createMainWindow, productWindows, isRecoveryWebContents, registerRendererProtocol, setRelaunchHandler, setBackgroundColor, setDockIcon, setEngineConnection, setWslEngineConnection } from "./windows"
 import { createWslServersController } from "./wsl/servers"
@@ -103,7 +104,8 @@ import { usableExportedPaths } from "./codepuppy-bootstrap-build"
 import { catalogRegistryChannel, initCodePuppyEnvironment, resolveAppEnvironment } from "./codepuppy-environment"
 
 
-import { registerSettingsIpcHandlers } from "./settings-ipc"
+import { readSettingsValue, registerSettingsIpcHandlers } from "./settings-ipc"
+import { installedEditors, openTextFile } from "./editor-apps"
 import { ensureCodePuppyLayoutDefault } from "./codepuppy-defaults"
 import { initialSelfHealState, noteSpawn, planSelfHeal } from "./sidecar-self-heal"
 import { ensureEngineScratchCwd } from "./engine-scratch-cwd"
@@ -145,7 +147,8 @@ import { mainCloudHttp, archiveFetch, archiveSend, catalogChannelFetch } from ".
 import { setMainOutboundFetch, electronMainOutboundFetch } from "./main-outbound"
 import { upstreamProxyDecision } from "./network-egress-upstream"
 import { SIDECAR_EGRESS_NO_PROXY } from "./sidecar-env"
-import { refreshConfiguredEgressDestinations, refreshSidecarProxyEnvironment } from "./server"
+import { SIDECAR_SERVICE_NAME, refreshConfiguredEgressDestinations, refreshSidecarProxyEnvironment } from "./server"
+import { startMemorySampler } from "./memory-sampler"
 import { setCatalogChannelDefaultFetch } from "./catalog-channels"
 import { initModerationKeywords, notifyModerationAuthChanged } from "./moderation-keywords"
 import { registerModerationIpcHandlers } from "./moderation-ipc"
@@ -776,6 +779,8 @@ const main = Effect.gen(function* () {
 
   yield* Effect.promise(() => app.whenReady())
   markStartupTimeline("main.app.ready")
+  // #2000: a memory sample a minute (main.memory.sample in the startup timeline).
+  app.once("will-quit", startMemorySampler({ metrics: () => app.getAppMetrics(), engineServiceName: SIDECAR_SERVICE_NAME, mark: markStartupTimeline }))
 
   const artifactQuotaEnvironment = yield* Effect.promise(() =>
     initializeArtifactQuotaEnvironment(app.getPath("userData")),
@@ -903,6 +908,13 @@ const main = Effect.gen(function* () {
     current: (sessionID, requestID) => server?.permissionRequest(sessionID, requestID) ?? Promise.resolve(undefined),
   })
   const updater = setupAutoUpdater(stopSidecars)
+  // UX-10:系统菜单与窗口菜单的「检查更新」交给窗口里的更新条 —— 中文、就地显示这次检查的结果,不弹系统英文对话框。
+  const requestUpdateCheck = () => {
+    const win = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null
+    if (!win) return void updater.check()
+    if (!win.isVisible()) win.show()
+    sendMenuCommand(win, CHECK_FOR_UPDATES_COMMAND)
+  }
   const networkEgress = process.platform === "darwin" ? createNetworkEgressApproval({
     available: true, activity: networkEgressActivity,
     store: createEgressSiteStore((line) => logger.warn(line)), log: (line) => logger.warn(line),
@@ -982,8 +994,10 @@ const main = Effect.gen(function* () {
     parseMarkdown: async (markdown) => parseMarkdown(markdown),
     checkAppExists: (appName) => checkAppExists(appName),
     resolveAppPath: async (appName) => resolveAppPath(appName),
+    installedEditors: () =>
+      installedEditors({ icon: async (appPath) => (await app.getFileIcon(appPath, { size: "small" })).toDataURL() }),
     updater,
-    showUpdater: () => showUpdaterDialog(updater, true),
+    requestUpdateCheck,
     setBackgroundColor: (color) => setBackgroundColor(color),
     exportDebugLogs: () => exportDebugLogs(),
     recordFatalRendererError: (error) => writeLog("renderer", "fatal renderer error", { ...error }, "error"),
@@ -1062,7 +1076,11 @@ const main = Effect.gen(function* () {
   registerHtmlPreviewIpcHandlers()
   // REQ-108(#244):右栏文件查看器 —— workspace 文件 descriptor/有界读取 + html/pdf 叠放载体。
   // Design §4.11 / S-02: a successful preview open reaches the same project's package language runtime in ext.
-  registerWorkspaceFileIpcHandlers((workspaceDir, file) => codepuppySidecar.openLanguageFile(workspaceDir, pathToFileURL(file).href))
+  registerWorkspaceFileIpcHandlers(
+    (workspaceDir, file) => codepuppySidecar.openLanguageFile(workspaceDir, pathToFileURL(file).href),
+    // #2000「打开文件用」:代码 / 文本文件交给设置里选的编辑器。
+    (file) => openTextFile(file, { editor: () => readSettingsValue()?.general.openFilesWith, openPath: (target) => shell.openPath(target) }),
+  )
   registerRailPreviewIpcHandlers()
   // #1964 design §4.12:PPTX 高保真预览 —— 就绪判据取 runtimes,Python 取本代 ext 收到的同一份,转换走 ext 的插件 RPC(围栏内)。
   configureRailPreviewHighFidelity({
@@ -1495,19 +1513,16 @@ const main = Effect.gen(function* () {
     }
   }).pipe(forwardInitializationFailure(serverReady), Effect.forkChild)
 
-  // A1 (window-first): open the window as soon as the sidecar has spawned (serverReady settles) rather
-  // than blocking on the health probe, which can lag many seconds under a slow sidecar / MCP
-  // storm. The renderer shows a splash and gates on this same serverReady via awaitInitialization;
-  // the boot generation terminal (ready/failed) runs on a detached promise chain armed at spawn
-  // time (armBootGenerationTerminal, #577) that survives this fiber tree ending — including a
-  // spawn that fails before health exists. Awaiting serverReady (not zero-wait) keeps the forked spawn alive to
-  // completion; we ignore its failure so the window still opens to surface the connection error,
-  // matching the prior behavior.
-  yield* initializationSettled(serverReady)
-
-  // Deep-link stream ownership is attached inside createMainWindow — for this window and for every
-  // one the `window.new` menu action creates — so no window can exist unwired. See deep-links.ts.
-  mainWindow = createMainWindow()
+  // A1 (window-first), #2000 F8: open the window now, while the engine starts — it used to wait for the engine's ready
+  // message (5–8 s). The renderer shows its starting splash and gates on this same serverReady via awaitInitialization;
+  // the boot generation terminal (ready/failed) runs on a detached promise chain armed at spawn time
+  // (armBootGenerationTerminal, #577). Boot then waits for serverReady to settle (not zero-wait), which keeps the forked
+  // spawn alive to completion and holds the steps below until the engine is up; a failure still leaves the window open
+  // to surface the connection error. Deep-link stream ownership is attached inside createMainWindow — for this window
+  // and for every one the `window.new` menu action creates — so no window can exist unwired. See deep-links.ts.
+  yield* openWindowFirst(serverReady, () => {
+    mainWindow = createMainWindow()
+  })
 
   // #1994 §4.2.1:启动时的一次性外部导入弹窗已退役;导入改为定制中心「添加 ▾ → 从本机其他工具导入」的显式入口。
 
@@ -1696,9 +1711,7 @@ const main = Effect.gen(function* () {
         const win = BrowserWindow.getFocusedWindow() ?? mainWindow
         if (win) sendMenuCommand(win, id)
       },
-      checkForUpdates: () => {
-        void showUpdaterDialog(updater, true)
-      },
+      checkForUpdates: requestUpdateCheck,
       relaunch: () => {
         relaunch()
       },

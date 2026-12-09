@@ -32,7 +32,7 @@ export function permLocksAgent(mode: PermMode): boolean {
  *  活稿 docs/design/current/composer/design.html §07 的默认选中项也是这一档。 */
 export const DEFAULT_PERM: PermMode = "allow"
 
-/** 菜单里的排列顺序(批准稿:只读、请求审批、自动、无沙盒)。 */
+/** 菜单里的排列顺序(批准稿:只读、请求审批、自动、全部批准)。 */
 export const PERM_MODES: readonly PermMode[] = ["readonly", "ask", "allow", "unsandboxed"]
 
 /** alpha 内部 agent —— 永不出现在任何用户可见选择列表(用户报障 2026-07-07:「为什么会出现这个」)。

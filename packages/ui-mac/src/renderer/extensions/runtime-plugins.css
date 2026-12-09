@@ -98,6 +98,13 @@
   margin: var(--a-space-3);
   flex: none;
 }
+.extension-problem-notices {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: var(--a-space-2);
+  margin: var(--a-space-3);
+}
 .runtime-quarantine-banner .runtime-plugin-more {
   flex: none;
 }

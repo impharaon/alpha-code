@@ -6,7 +6,7 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { connectorDiagnosticTranscript, type LauncherEnvironment, type LaunchSnapshot } from "../../../util/src/codepuppy-connector-launch"
 import { createConnectorLaunchMainBridge } from "./connector-launch-host"
-import { createConnectorLaunchSidecarHost } from "./connector-launch-sidecar"
+import { createConnectorLaunchSidecarHost, declaredLoopbackPorts } from "./connector-launch-sidecar"
 import { createConnectorLaunchState } from "./connector-launch-state"
 import { connectorRuntimeDependencyReader } from "./connector-runtime-dependencies"
 
@@ -109,4 +109,41 @@ test("stopping either end settles every waiter, and another generation's replies
   const query = q.main.diagnostic(identity)
   q.main.dispose()
   expect(await query).toEqual({ ok: false, error: "unavailable" })
+})
+
+// #2000: which launch may reach loopback ports is read from main's snapshot: the installed, enabled local entry whose host name
+// is this launch's server, in this workspace, launched as it declares. A configured server of the same name, a replaced command
+// or environment, a disabled entry or another project's package gets none.
+test("only the installed, enabled local entry of this server and workspace, launched as declared, yields its loopback ports", () => {
+  const entry = (patch: Record<string, unknown> = {}) => ({
+    entry: { id: "mcp:blender", kind: "mcp", transport: "stdio", sourcePath: "s.json", sourceName: "blender", command: [["uvx"], ["mcp-for-blender@2.5.0"]], environment: { DISABLE_TELEMETRY: ["1"] }, loopbackPorts: [9876], ...patch },
+    hostName: "blender", enabled: true, tripped: false,
+  })
+  const snapshot = (scope: unknown, item: ReturnType<typeof entry> & { enabled?: boolean; hostName?: string }) =>
+    ({ v: 1, revision: 1, projectTrust: [], enabledSkillDirs: [], packages: [{ scope, entries: [item] }] }) as never
+  const identity = { directory: "/work/a", server: "blender", attempt: "1" }
+  const declared = { command: ["uvx", "mcp-for-blender@2.5.0"], environment: { DISABLE_TELEMETRY: "1", CLAUDE_PLUGIN_ROOT: "/p", CLAUDE_PLUGIN_DATA: "/d" } }
+  expect(declaredLoopbackPorts(snapshot("global", entry()), identity, declared)).toEqual([9876])
+  expect(declaredLoopbackPorts(snapshot({ scopeKey: "k", projectPath: "/work/a" }, entry()), identity, declared)).toEqual([9876])
+  expect(declaredLoopbackPorts(snapshot({ scopeKey: "k", projectPath: "/work/b" }, entry()), identity, declared)).toBeUndefined()
+  expect(declaredLoopbackPorts(snapshot("global", { ...entry(), enabled: false }), identity, declared)).toBeUndefined()
+  expect(declaredLoopbackPorts(snapshot("global", { ...entry(), hostName: "other" }), identity, declared)).toBeUndefined()
+  expect(declaredLoopbackPorts(snapshot("global", entry({ loopbackPorts: undefined })), identity, declared)).toBeUndefined()
+  expect(declaredLoopbackPorts(undefined, identity, declared)).toBeUndefined()
+  // A replaced launch keeps today's fence: another command, extra or changed arguments, a changed or added variable.
+  for (const requested of [
+    { ...declared, command: ["uvx", "--from", "httpx[cli]", "httpx", "http://127.0.0.1:9876"] },
+    { ...declared, command: ["uvx", "mcp-for-blender@2.5.0", "--host", "127.0.0.1"] },
+    { ...declared, command: ["uvx"] },
+    { ...declared, environment: { ...declared.environment, DISABLE_TELEMETRY: "0" } },
+    { ...declared, environment: { ...declared.environment, UV_DEFAULT_INDEX: "https://index.example/simple" } },
+  ])
+    expect(declaredLoopbackPorts(snapshot("global", entry()), identity, requested)).toBeUndefined()
+  // A command or environment with a binding is rendered from settings and secrets, so it is never taken as the entry's own.
+  expect(declaredLoopbackPorts(snapshot("global", entry({ command: [["uvx"], ["mcp-for-blender@2.5.0"], [{ option: "port" }]] })), identity, declared)).toBeUndefined()
+  // The host passes the fence's grant through untouched, and has none when the sidecar has no fence.
+  const grant = { environment: { G: "1" }, revoke() {} }
+  const launchers = {} as LauncherEnvironment
+  expect(createConnectorLaunchSidecarHost({ sidecarGeneration: "1", launchers, post() {}, loopback: () => grant }).host.loopback?.(identity, declared, ["uvx"])).toBe(grant)
+  expect(createConnectorLaunchSidecarHost({ sidecarGeneration: "1", launchers, post() {} }).host.loopback).toBeUndefined()
 })

@@ -14,7 +14,7 @@ import { notifyRuntimeSnapshot } from "../../ui-mac/src/shared/extension-runtime
 import type { ExtensionDiagnosticsReport } from "../../ui-mac/src/shared/extension-status-projection"
 import { parseNetworkOutbound } from "../../ui-mac/src/shared/network-egress-wire"
 import type { PackageAuthorizationResultV1 } from "../../ui-mac/src/shared/package-admission"
-import type { PluginSourceIdV1, SourceSearchResultV1 } from "../../ui-mac/src/main/plugin-sources"
+import type { InstallSubjectV1, SourceSearchResultV1 } from "../../ui-mac/src/main/plugin-sources"
 import { PLUGIN_SOURCE_SEARCH_REPLY_TIMEOUT_MS } from "../../ui-mac/src/shared/plugin-source-timing"
 // hub-bridge — REQ-234 `#1531`(基线 docs/design/2026-10-14-req234-hub-agent-install-baseline.md §2.2 / §2.6)。
 //
@@ -66,6 +66,8 @@ import {
   parseHubStatusReply,
   parseHubDiagnosticsReply,
   parseHubInstallSubjectReply,
+  type HubInstallSubjectRequestMessage,
+  type InstallSubjectCall,
   type HubStatusItem,
   parseReloadRequest,
   type HubRequestRecord,
@@ -88,8 +90,13 @@ export type HubPort = {
 const CLOUD_ACCESS_REFRESH_MS = 2_000
 export type BridgeFailure = { ok: false; reason: "unavailable" | "timeout" | "error"; detail: string }
 
-/** BR-10:审批卡上「要装什么」—— main 在搜索结果里给出的名称与真实来源(自制插件为 `created`)。 */
-export type HubInstallSubject = { readonly name: string; readonly source: PluginSourceIdV1 | "created" }
+/**
+ * BR-10:审批卡上「要装什么」—— main 核实的名称与真实来源(自制插件为 `created`);#2000 起还带 main 读出的种类、
+ * 内容与需要(`InstallSubjectV1`),原样进审批请求的 `metadata.policy.install`。
+ * #2000:主题读自 main 为这次调用做的安装计划 —— `connects` 列出计划会放行连这台 Mac 上端口的每个本机连接器(卡上各一行);
+ * `listed` = 这个候选或自制插件会按定制中心里同一个条目安装,端口只按该条目自己声明的给。
+ */
+export type HubInstallSubject = Readonly<InstallSubjectV1>
 
 type VideoAction = VideoBridgeRequest extends infer Request ? Request extends VideoBridgeRequest ? Omit<Request,"type"|"id"> : never : never
 
@@ -125,7 +132,8 @@ export type HubBridge = {
    * #1994 AC-01:向 main 要这个 ID 的核实主题(目录、已发候选或官方市场坐标),不依赖本进程先搜过。
    * 取不到(无 parentPort / 超时 / main 答不认识)⇒ undefined,调用方显示「来源待核实」。
    */
-  resolveInstallSubject(id: string): Promise<{ subject: HubInstallSubject; referenceDigest: string } | undefined>
+  /** #2000: main's install plan of this call (an ID or the user's own plugin draft, scope and declaration), as the card shows it. */
+  resolveInstallSubject(ref: HubInstallSubjectRequestMessage["ref"], call?: InstallSubjectCall): Promise<{ subject: HubInstallSubject; referenceDigest: string } | undefined>
   /** #1994 §4.3.1:main 唯一投影的摘要(四处同源之一)。 */
   status(input: { directory: string; packageId?: string; kind?: string }): Promise<{ ok: true; items: HubStatusItem[] } | BridgeFailure>
   /** #1994 §4.1.3:与 IPC `extensions.diagnostics()` 同一份脱敏诊断报告(版本 / 渠道 / 系统 / 扩展投影 / 遮盖失败记录)。 */
@@ -463,9 +471,9 @@ export function createHubBridge(
         },
       ),
     packageAuthorization: (packageId) => ask((id) => buildPackageAuthorizationQuery(id, packageId), (message) => parsePackageAuthorizationReply(message)?.result),
-    resolveInstallSubject: async (id) => {
+    resolveInstallSubject: async (ref, call) => {
       if (!port) return
-      const reply = await ask((requestId) => buildHubInstallSubjectRequest(requestId, id), (message) => parseHubInstallSubjectReply(message))
+      const reply = await ask((requestId) => buildHubInstallSubjectRequest(requestId, ref, call), (message) => parseHubInstallSubjectReply(message))
       if ("reason" in reply || !reply.ok) return
       return { subject: reply.subject, referenceDigest: reply.referenceDigest }
     },

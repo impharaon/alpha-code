@@ -272,7 +272,7 @@ describe("hub-view 三档状态(§2.5)", () => {
     const w = await world("projection")
     const files = installedPackages().find((pkg) => pkg.entries.some((item) => item.hostName === "files"))!.manifest.id
     const of = async () => (await w.service.status({ directory: w.projectDir })).find((p) => p.packageId === files)!
-    expect(await of()).toMatchObject({ installed: true, enabled: true, observation: "current", display: { state: "enabled" }, readiness: { connection: { kind: "connected" } } })
+    expect(await of()).toMatchObject({ installed: true, enabled: true, observation: "current", display: { state: "enabled", actions: ["reconnect", "details"] }, readiness: { connection: { kind: "connected" } } })
     w.engine.mcp.files = { status: "failed", error: "boom" }
     expect(await of()).toMatchObject({ display: { state: "error", actions: ["reconnect", "details"] }, readiness: { connection: { kind: "disconnected", error: "boom" } } })
     w.engine.mcp.files = { status: "connected" }
@@ -281,6 +281,26 @@ describe("hub-view 三档状态(§2.5)", () => {
     const cold = (await down.status()).find((p) => p.packageId === files)!
     expect(cold).toMatchObject({ observation: "unavailable", operation: { kind: "idle" }, display: { state: "connecting" } })
     expect((await w.service.status({ kind: "agent", directory: w.projectDir })).every((p) => p.components.some((c) => c.kind === "agent"))).toBe(true)
+  })
+
+  // #2000:原因不在路上丢 —— 服务要求登录 = 待授权(工具连接等授权后);Git 连接器开在非 Git 文件夹 = 不适用(不是故障,没有重连)。
+  test("#2000 status carries the reason: a live needs_auth is needs_auth with no tool connection yet; workspace_not_git is inapplicable", async () => {
+    const w = await world("reasons")
+    const files = installedPackages().find((pkg) => pkg.entries.some((item) => item.hostName === "files"))!.manifest.id
+    const of = async () => (await w.service.status({ directory: w.projectDir })).find((p) => p.packageId === files)!
+    w.engine.mcp.files = { status: "needs_auth", error: "MCP server \"files\" needs authorization" }
+    expect(await of()).toMatchObject({ display: { state: "needs_auth", actions: ["authorize"] }, readiness: { auth: { kind: "needs_auth" }, connection: { kind: "not_applicable" } } })
+    w.engine.mcp.files = { status: "failed", error: "[codepuppy:workspace_not_git] workspace" }
+    expect(await of()).toMatchObject({ display: { state: "inapplicable", actions: ["details"] }, readiness: { connection: { kind: "inapplicable", reason: "not_git_repo" } } })
+    w.engine.mcp.files = { status: "failed", error: "[codepuppy:spawn_failed] workspace" }
+    expect((await of()).display.state).toBe("error")
+  })
+
+  test("#2000 a single-connector package is projected under its own display name, never the internal host name", async () => {
+    const w = await world("names")
+    await record(w.globalRoot, { id: "mcp:blender-bridg-a91fcb0990", name: "blender-bridg-a91fcb0990", kind: "mcp", presentation: { displayName: "Blender Bridge" } as never })
+    const blender = (await w.service.status({ directory: w.projectDir })).find((p) => p.packageId === "mcp:blender-bridg-a91fcb0990")
+    expect(blender?.displayName).toBe("Blender Bridge")
   })
 
   // #1994 R1 #2:包账本的图不含 opencode-plugin 节点;运行代码组件按 packageId + scopeKey 从 host-code 运行视图接回同一个包。
@@ -615,11 +635,12 @@ describe("#1994 AC-01:agent 的状态 / 诊断 / 安装主题经同一投影", (
     bare.receive({ type: "codepuppy.hub.diagnostics.request", id: 2 }, post)
     expect(posted.pop()).toEqual({ type: "codepuppy.hub.diagnostics.reply", id: 2, error: "unavailable" })
     const host = createCodePuppySidecarHost({ ...deps,
-      installSubject: async (ref) => (ref === "package:x" ? { ok: true as const, subject: { name: "X", source: "catalog" as const }, referenceDigest: "sha256:" + "b".repeat(64) } : { ok: false as const, code: "unknown_entry" as const }),
+      installSubject: async (ref, call) => (ref === "package:x" && call.scope === "this-project" && call.directory === "/work/a" && call.connector?.loopbackPorts?.[0] === 7000 ? { ok: true as const, subject: { name: "X", source: "catalog" as const }, referenceDigest: "sha256:" + "b".repeat(64) } : { ok: false as const, code: "unknown_entry" as const }),
       diagnostics: async (directory?: string) =>
         buildDiagnosticsReport({ version: "0.3.3", channel: "prod", os: "darwin", extensions: await w.service.status({ directory }), diagnostics: [{ at: 1, event: "secret-mask.failed" as const, phase: "read", errorCode: "EIO", sourceKind: "shell-capture", outcome: "call-hidden" }] }),
     })
-    host.receive({ type: "codepuppy.hub.install-subject.request", id: 3, ref: "package:x" }, post)
+    // #2000: main plans the call the card shows — where it installs and what it declares go with the ref.
+    host.receive({ type: "codepuppy.hub.install-subject.request", id: 3, ref: "package:x", scope: "this-project", directory: "/work/a", connector: { loopbackPorts: [7000] } }, post)
     await new Promise((resolve) => setTimeout(resolve, 20))
     expect(posted.pop()).toMatchObject({ id: 3, ok: true, subject: { name: "X", source: "catalog" } })
     host.receive({ type: "codepuppy.hub.diagnostics.request", id: 4, directory: w.projectDir }, post)

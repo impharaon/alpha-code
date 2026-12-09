@@ -16,7 +16,8 @@ import {
   type TerminalTabLabels,
 } from "../codepuppy-ui/session-rail/terminal/terminal-engine-adapter-core"
 import type { CodePuppyTerminalEngineChannel } from "../codepuppy-ui/session-rail/terminal/terminal-rail-core"
-import { createPtyClient, openPtyStream, type PtyEndpoint, type PtyInfo, type PtyStream } from "../services/pty-client"
+import { createPtyClient, openPtyStream, PtyRequestError, type PtyEndpoint, type PtyInfo, type PtyStream } from "../services/pty-client"
+import { pushToast } from "../codepuppy-ui/Toast"
 import { createTerminalView, type TerminalView } from "../services/terminal-renderer"
 import { matchKeybind, parseKeybind } from "./commands"
 
@@ -140,8 +141,14 @@ export function createTerminalSessions(options: TerminalSessionsOptions): Termin
     focusRequest,
     open: (id) => setActive(id),
     async close(id) {
-      remove(id)
-      await client.remove(id).catch(() => {})
+      // U05:先让引擎删掉,删成(或它本来就没了)才收起页签;删不掉 ⇒ 进程还在跑,页签留着并说明没关掉。
+      // 过去先收页签再删、失败吞掉:进程照跑,用户却再也看不到它。
+      const failure = await client.remove(id).then(
+        () => undefined,
+        (error: unknown) => (error instanceof PtyRequestError && error.status === 404 ? undefined : error),
+      )
+      if (!failure) return remove(id)
+      pushToast({ kind: "error", title: "没能关闭这个终端", detail: "它还在运行，请再试一次。" })
     },
     new(input) {
       const title = `Terminal ${nextTerminalNumber(ptys())}`

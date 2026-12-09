@@ -2,11 +2,12 @@
 import { Tabs as KTabs } from "@kobalte/core/tabs"
 import { ToggleGroup } from "@kobalte/core/toggle-group"
 import { For, Show, splitProps, type JSX } from "solid-js"
-import { Icon, type IconName } from "../icons"
+import { BrandIcon, Icon, type BrandName, type IconName } from "../icons"
 import { StatusIndicator } from "../cross-cutting"
 
 /** `count`:页签上的数字角标(0 或缺省不显示);`active`:页签里有东西在跑(运行状态点)。 */
-export type TabItem<V extends string> = { value: V; label: string; icon?: IconName; count?: number; active?: boolean; content: () => JSX.Element; onClose?: () => void }
+/** `brand`:真实品牌标记(Word / Excel / PPT / PDF 等),有它就不画线性图标。 */
+export type TabItem<V extends string> = { value: V; label: string; icon?: IconName; brand?: BrandName; count?: number; active?: boolean; content: () => JSX.Element; onClose?: () => void }
 
 const ARROWS = new Set(["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End"])
 
@@ -57,7 +58,9 @@ export function Tabs<V extends string>(props: {
       <For each={props.items}>
         {(item) => (
           <KTabs.Trigger value={item.value} class="ui-tab">
-            <Show when={item.icon}>{(icon) => <Icon name={icon()} size={14} />}</Show>
+            <Show when={item.brand} fallback={<Show when={item.icon}>{(icon) => <Icon name={icon()} size={14} />}</Show>}>
+              {(brand) => <BrandIcon name={brand()} size={16} />}
+            </Show>
             {item.label}
             <Show when={item.active}>
               <StatusIndicator status="running" variant="only" label="运行中" />

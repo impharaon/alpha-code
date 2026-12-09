@@ -8,16 +8,11 @@
 //   · 缺失 / 形状不认识 ⇒ unknown;
 //   · 分类器的兜底(没有规则命中或分类出错)是 `kind: "unknown"`,此时 `level` 恒为 `critical` —— 那是给引擎用的最保守档,
 //     对用户说的是「判断不了」,所以也画成 unknown,不画成红。
-import type { t } from "../i18n"
 import { readRiskClassification } from "../../../../ext/src/policy/risk"
 import type { RiskTagLevel } from "./RiskTag"
 
-type I18nKey = Parameters<typeof t>[0]
-
-export function permissionRiskOf(request: { metadata?: Record<string, unknown> }): { level: RiskTagLevel; reason?: I18nKey } {
+export function permissionRiskOf(request: { metadata?: Record<string, unknown> }): { level: RiskTagLevel } {
   const risk = readRiskClassification(request.metadata)
   if (!risk || risk.kind === "unknown") return { level: "unknown" }
-  // 说明句只给「数据外发」一类(今天极高风险只有这一类;将来出现别的类别时只显示标签)。
-  if (risk.level === "critical" && risk.kind === "exfiltration") return { level: "critical", reason: "codepuppy.permission.riskExfiltration" }
   return { level: risk.level }
 }

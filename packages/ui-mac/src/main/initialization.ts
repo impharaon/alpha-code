@@ -12,3 +12,12 @@ export function forwardInitializationFailure<A>(initialization: Deferred.Deferre
 export function initializationSettled<A>(initialization: Deferred.Deferred<A, unknown>) {
   return Deferred.await(initialization).pipe(Effect.catchCause(() => Effect.void))
 }
+
+/**
+ * #2000 F8: the window opens before the engine is ready. The renderer shows its starting splash and gates every action on
+ * this same initialization (awaitInitialization); boot still waits here until it settles, so the forked spawn lives to
+ * completion and the steps after it (menu, updater, sign-in renewal) still start only once the engine is up.
+ */
+export function openWindowFirst<A>(initialization: Deferred.Deferred<A, unknown>, open: () => void) {
+  return Effect.sync(open).pipe(Effect.andThen(initializationSettled(initialization)))
+}

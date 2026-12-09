@@ -168,15 +168,17 @@ const tracker = createCloudRunTracker({
     }),
   saveDeps: runSaveDeps,
   afterSave: afterRunSaved,
-  broadcast: (state) => {
+  broadcast: (state, note) => {
     broadcast("cloud-run-state", state)
     // 活动胶囊(spec BR-06):取消转发给既有的云任务取消口;服务端已不可取消的状态不给取消。
     activityHub.upsert(
-      cloudRunActivity(state),
+      cloudRunActivity(state, note),
       cloudRunCancellable(state)
         ? async () => {
             const result = await cancelCloudJob(state.runId)
-            return "error" in result ? { ok: false, code: "failed", message: result.error } : { ok: true }
+            // 取消没成功:原因码只进日志,活动面板说「没能取消，请稍后再试」。
+            if ("error" in result) getLogger().warn(`cloud cancel of ${state.runId} failed: ${result.error}`)
+            return "error" in result ? { ok: false, code: "failed" } : { ok: true }
           }
         : undefined,
     )
@@ -402,10 +404,11 @@ export function registerCloudIpcHandlers() {
   // 充值 / 会员页 / 余额扣费开关都进同一个应用内钱包窗口（门户页面，不是系统浏览器）。
   // 溢出开关在门户账户页，不在钱包充值 tab 上。
   ipcMain.handle("cloud-open-billing-page", (_event, page: unknown) => {
-    if (page !== "recharge" && page !== "overflow" && page !== "subscription") return
+    if (page !== "recharge" && page !== "overflow" && page !== "subscription" && page !== "account") return
     const web = resolveEndpoints().web
+    // 「管理账户」(#2000)与余额溢出处理是同一张网页账户页。
     const url =
-      page === "overflow"
+      page === "overflow" || page === "account"
         ? new URL("/account", web).href
         : new URL(`${CODEPUPPY_PATHS.wallet}?tab=${page === "subscription" ? "subscription" : "recharge"}`, web).href
     openWalletWindow(url)

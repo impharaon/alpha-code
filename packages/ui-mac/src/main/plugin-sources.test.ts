@@ -59,7 +59,7 @@ test("catalog miss continues to the pinned Claude context7 entry", async () => {
   const result = await sources.searchSources("context7")
   expect(result.sources.slice(0, 2)).toMatchObject([{ source: "catalog", status: "ok", matched: 0 }, { source: "claude-marketplace", status: "ok", matched: 1 }])
   expect(result.candidates).toMatchObject([{ source: "claude-marketplace", name: "context7", upstream: { repository: "https://github.com/anthropics/claude-plugins-official", path: "external_plugins/context7" } }])
-  expect(result.candidates[0]!.id).toMatch(/^cand_/)
+  expect(result.candidates[0]!.id).toBe("marketplace:claude:anthropics/claude-plugins-official#context7")
   expect(result.searchId).not.toBe("")
   const captured = await sources.captureCandidate(result.candidates[0]!.id)
   expect(captured.ok).toBe(true)
@@ -152,6 +152,54 @@ test("#1994 a marketplace coordinate resolves without a prior search, and main v
   expect(await sources.installSubjectFor("package:never-issued")).toEqual({ ok: false, code: "unknown_entry" })
   const catalogId = catalogCandidates()[0]!.id
   expect(await sources.installSubjectFor(catalogId)).toMatchObject({ ok: true, subject: { source: "catalog", name: catalogCandidates()[0]!.displayName } })
+})
+
+// #2000(冻结稿 #hub-in-chat):审批卡写「安装 <名称> 连接器？」和「内容 / 需要」两行 —— 这些由 main 从已验目录包读出
+// (连接器数、技能数、工具数、要登录还是要填密钥,以及包写明的出品方),搜索来源的候选只报它自己的种类。只作展示:referenceDigest 不变。
+test("#2000 the install subject carries the kind, what it contains and what it needs, read from the verified catalog package", async () => {
+  const manifests = new Map(catalogFixture().usable.map(({ manifest }) => [manifest.id, manifest]))
+  const row = (id: string, kind: "plugin" | "mcp") => ({ id, source: "catalog" as const, name: manifests.get(id)!.name, displayName: manifests.get(id)!.presentation?.displayName ?? manifests.get(id)!.name, description: "", kind, upstream: { version: manifests.get(id)!.version } })
+  const rows = [row("mcp:chrome-devtools", "mcp"), row("package:supabase", "plugin"), row("package:github", "mcp")]
+  const sources = (await sourcesModule()).createPluginSources({ catalog: async () => rows, catalogPackage: formalPackage, fetch: fixtureFetch })
+  const subject = async (id: string) => { const result = await sources.installSubjectFor(id); return result.ok ? result.subject : result }
+  expect(await subject("mcp:chrome-devtools")).toEqual({ name: "网页排查（Chrome DevTools）", source: "catalog", kind: "mcp", contents: { connectors: 1, tools: 6 }, publisher: "official" })
+  expect(await subject("package:supabase")).toEqual({ name: "supabase", source: "catalog", kind: "plugin", contents: { connectors: 1, skills: 2 }, needs: ["sign-in"], publisher: "community" })
+  expect(await subject("package:github")).toEqual({ name: "GitHub（官方，完整）", source: "catalog", kind: "mcp", contents: { connectors: 1 }, needs: ["key"], publisher: "community" })
+  // 市场条目只报种类(内容要等下载转换后才知道,卡上不写)。
+  expect(await subject("marketplace:claude:anthropics/claude-plugins-official#context7")).toEqual({ name: "context7", source: "claude-marketplace", kind: "plugin" })
+  // 目录包一时读不出来:名字与来源照给,只是不写内容。
+  const unreadable = (await sourcesModule()).createPluginSources({ catalog: async () => rows, catalogPackage: async () => { throw Error("controlled package read failure") }, fetch: fixtureFetch })
+  expect(await unreadable.installSubjectFor("package:supabase")).toMatchObject({ ok: true, subject: { name: "supabase", source: "catalog", kind: "plugin" } })
+  expect(((await unreadable.installSubjectFor("package:supabase")) as { subject: object }).subject).not.toHaveProperty("contents")
+  // 同一份包两次核实得到同一个 referenceDigest。
+  const digest = async (from: typeof sources) => { const result = await from.installSubjectFor("package:supabase"); return result.ok ? result.referenceDigest : undefined }
+  expect(await digest(sources)).toBe(await digest(sources))
+})
+
+// #2000(审计 R2 #1):卡上「内容 / 需要」读的那份包就是要装的那份。等审批期间同一 ID 的目录包换了版本(多了一个技能、多要一把密钥),
+// 卡上那份的摘要就对不上 ⇒ main 不装(changed);对得上 ⇒ 目录安装带上那份包的内容摘要,事务只认它。
+test("#2000 R2 an install approved on one catalog package never installs a different one that replaced it while the card waited", async () => {
+  const { catalogPackageDigest } = await import("./catalog-package-digest")
+  const base = catalogFixture().usable.find(({ manifest }) => manifest.id === "package:supabase")!.manifest
+  const v1 = { ...base, version: "1.0.0" }
+  const v2 = { ...base, version: "2.0.0", entries: [...base.entries, { ...base.entries.find((entry) => entry.kind === "skill")!, id: "skill-extra", sourceName: "extra" }], secrets: [{ id: "token", componentId: "$package", label: "Token" }] } as typeof base
+  let served = v1
+  const row = () => ({ id: base.id, source: "catalog" as const, name: base.name, displayName: base.presentation?.displayName ?? base.name, description: "", kind: "plugin" as const, upstream: { version: served.version } })
+  const sources = (await sourcesModule()).createPluginSources({ catalog: async () => [row()], catalogPackage: async (_id, version) => (version === served.version ? served : undefined), fetch: fixtureFetch })
+  const shown = await sources.installSubjectFor(base.id)
+  if (!shown.ok) throw Error("subject expected")
+  expect(shown.subject.contents).toEqual({ connectors: 1, skills: 2 })
+  // 卡片还在等:目录换成 v2。
+  served = v2
+  const now = await sources.installSubjectFor(base.id)
+  if (!now.ok) throw Error("subject expected")
+  expect(now.subject).toMatchObject({ contents: { connectors: 1, skills: 3 }, needs: ["sign-in", "key"] })
+  expect(now.referenceDigest).not.toBe(shown.referenceDigest)
+  expect(await sources.resolveInstallSource(base.id, shown.referenceDigest)).toEqual({ kind: "changed" })
+  // 批准的就是现在这份 ⇒ 装它,而且只装它。
+  expect(await sources.resolveInstallSource(base.id, now.referenceDigest)).toEqual({ kind: "catalog", catalogId: base.id, packageDigest: catalogPackageDigest(v2) })
+  // 定制中心自己的安装(没有审批卡)照旧。
+  expect(await sources.resolveInstallSource(base.id)).toEqual({ kind: "catalog", catalogId: base.id })
 })
 
 test("corrupt tar header is rejected before exposing a capture", async () => {
@@ -1090,4 +1138,108 @@ test.each([429, 503])("all marketplace relay failures fall back once to origin (
   expect(requested.filter(url => url === "https://alpha-github-hk.tidelabs.click/npmjs" + new URL(npm.tarballUrl).pathname)).toHaveLength(1)
   expect(requested.filter(url => url.startsWith("https://registry.npmjs.org/-/v1/search?"))).toHaveLength(1)
   expect(requested.filter(url => url.startsWith("https://registry.modelcontextprotocol.io/v0.1/servers?"))).toHaveLength(1)
+})
+
+// #2000: a real registry search for "blender" (recorded 2026-12-08). Whole-word matches come before names that only contain the
+// letters, and each candidate says where it runs and whether it needs the user's sign-in, key or setting first (from the definition
+// install would use: a usable remote is cloud, a stdio package is local, a definition with no expressible connection says neither).
+test("#2000 registry results are ranked like the other sources and carry where they run and whether they need sign-in", async () => {
+  const page = await Bun.file(join(fixtureRoot, "registry/blender-registry-search.json")).json()
+  const sources = (await sourcesModule()).createPluginSources({ catalog: async () => [], fetch: async (url) => url.startsWith("https://registry.modelcontextprotocol.io/v0.1/servers?") ? Response.json(page) : fixtureFetch(url) })
+  const result = await sources.searchSources("blender")
+  expect(result.sources.at(-1)).toEqual({ source: "mcp-registry", status: "ok", matched: 11, skipped: 0 })
+  expect(result.candidates.filter((entry) => entry.source === "mcp-registry").map(({ name, runs, needsLogin }) => [name, runs, needsLogin])).toEqual([
+    ["com.blenderbridge/blender-bridge", "cloud", false],
+    ["io.github.Ker102/vipermesh-blender", undefined, undefined],
+    ["io.github.ellmos-ai/ellmos-blender-use-mcp", "local", false],
+    ["io.github.emircbngl/blender-optics-simulator", "local", false],
+    ["io.github.khoap1220-hue/blender-mcp-suite", undefined, undefined],
+    ["io.github.mohakmalviya/frugal-blender-mcp", "local", false],
+    ["io.github.nirholas/blender-mcp", "local", true],
+    ["com.tollblenders/site", "cloud", false],
+    ["dev.willitblender/willitblender", "cloud", false],
+    ["io.github.mifsopo1/mifblender", "local", true],
+    ["io.github.pzalutski-pixel/blenderlens", "local", true],
+  ])
+})
+
+// #2000: a search made before an app restart stays installable after it — the candidate ID names its exact source.
+test("#2000 registry, npm and marketplace candidates from an earlier app run resolve, verify and capture after a restart", async () => {
+  const before = (await sourcesModule()).createPluginSources({ catalog: async () => [], fetch: fixtureFetch })
+  const issued = [
+    (await before.searchSources("io.github.github/github-mcp-server")).candidates.find((entry) => entry.source === "mcp-registry")!,
+    (await before.searchSources("skills")).candidates.find((entry) => entry.source === "opencode-npm" && entry.name === "opencode-skills-hub")!,
+    (await before.searchSources("context7")).candidates.find((entry) => entry.source === "claude-marketplace")!,
+  ]
+  const restarted = (await sourcesModule()).createPluginSources({ catalog: async () => [], fetch: fixtureFetch })
+  for (const candidate of issued) {
+    expect(await restarted.installSubjectFor(candidate.id)).toMatchObject({ ok: true, subject: { name: candidate.displayName, source: candidate.source } })
+    expect(await restarted.resolveInstallSource(candidate.id)).toEqual({ kind: "candidate", candidateId: candidate.id })
+    expect((await restarted.captureCandidate(candidate.id)).ok).toBe(true)
+  }
+  // Only the official indexes resolve; an ID that was never a coordinate stays unknown.
+  expect(await restarted.installSubjectFor("cand_invented")).toEqual({ ok: false, code: "unknown_entry" })
+})
+
+// #2000 (owner 2026-12-08): a catalog connector's candidate carries the `setup` its local entry declares, so the assistant can
+// install the app and add-on after installing it and tell the user the last step. Any app: the fixture is a made-up one.
+test("#2000 a candidate carries its local connector's setup; a package without one says none", async () => {
+  const { candidateRuntime } = await sourcesModule()
+  const setup = { app: { name: "Sketchpad", bundle: "Sketchpad.app", brewCask: "sketchpad" }, addon: { command: ["uvx", "sketchpad-mcp==1.0.0", "install-addon"] }, finalStep: "打开 Sketchpad，在「设置 › 插件」里勾选「Sketchpad MCP」。" }
+  const stdio = { id: "mcp:sketchpad", kind: "mcp", sourcePath: "s.json", sourceName: "sketchpad", transport: "stdio", command: [["uvx"], ["sketchpad-mcp==1.0.0"]], environment: {} } as const
+  expect(candidateRuntime({ entries: [{ ...stdio, setup }], secrets: [] } as never)).toEqual({ runs: "local", needsLogin: false, setup })
+  expect(candidateRuntime({ entries: [stdio], secrets: [] } as never)).toEqual({ runs: "local", needsLogin: false })
+})
+
+// #2000 (owner 2026-12-08): a catalog connector that reaches an app's server on this Mac says so on the install card — the app
+// its setup names (else the package, its only local connector) and the ports its package declares; an entry without ports adds
+// no line. The card reads the package the install commits, not the catalog row.
+test("#2000 a catalog connector's declared ports name the app and port on the install card", async () => {
+  const { candidateRuntime, createPluginSources } = await sourcesModule()
+  const setup = { app: { name: "Sketchpad", bundle: "Sketchpad.app", brewCask: "sketchpad" }, finalStep: "打开 Sketchpad，在「设置 › 插件」里勾选「Sketchpad MCP」。" }
+  const stdio = { id: "mcp:sketchpad", kind: "mcp", sourcePath: "s.json", sourceName: "sketchpad", transport: "stdio", command: [["uvx"], ["sketchpad-mcp==1.0.0"]], environment: {}, loopbackPorts: [9876] } as const
+  const runtime = candidateRuntime({ entries: [{ ...stdio, setup }], secrets: [] } as never)
+  expect(runtime).toEqual({ runs: "local", needsLogin: false, setup, loopbackPorts: [9876] })
+  const pkg = (id: string, entry: object) => ({ id, name: id, version: "1.0.0", entries: [entry], secrets: [] })
+  const packages: Record<string, object> = { "mcp:sketchpad": pkg("mcp:sketchpad", { ...stdio, setup }), "mcp:painter": pkg("mcp:painter", { ...stdio, sourceName: "painter", loopbackPorts: [7000, 7001] }), "mcp:notes": pkg("mcp:notes", { ...stdio, sourceName: "notes", loopbackPorts: undefined }) }
+  const row = (id: string, displayName: string) => ({ id, source: "catalog" as const, name: id, displayName, description: "", kind: "mcp" as const, upstream: { version: "1.0.0" } })
+  const sources = createPluginSources({ catalog: async () => [row("mcp:sketchpad", "Sketchpad MCP"), row("mcp:painter", "Painter"), row("mcp:notes", "Notes")], catalogPackage: async (id) => packages[id] as never, fetch: fixtureFetch })
+  expect((await sources.installSubjectFor("mcp:sketchpad"))).toMatchObject({ ok: true, subject: { name: "Sketchpad MCP", source: "catalog", connects: [{ name: "Sketchpad", ports: [9876] }] } })
+  expect((await sources.installSubjectFor("mcp:painter"))).toMatchObject({ ok: true, subject: { connects: [{ name: "Painter", ports: [7000, 7001] }] } })
+  const plain = await sources.installSubjectFor("mcp:notes")
+  expect(plain.ok && plain.subject).toEqual({ name: "Notes", source: "catalog", kind: "mcp", contents: { connectors: 1 } })
+})
+
+// #2000 review (finding 2): a catalog package with two local connectors grants each its own ports. The card lists every one of
+// them with its name — the app its setup names, else the connector itself — and no port the package does not grant.
+test("#2000 a catalog package with two local connectors lists both connectors' ports on the card", async () => {
+  const { candidateRuntime, createPluginSources } = await sourcesModule()
+  const base = catalogFixture().usable.find(({ manifest }) => manifest.id === "package:supabase")!.manifest
+  const stdio = (sourceName: string, ports: number[], extra: object = {}) => ({ id: "mcp:" + sourceName, kind: "mcp", sourcePath: sourceName + ".json", sourceName, transport: "stdio", command: [["uvx"], [sourceName + "-mcp==1.0.0"]], environment: {}, loopbackPorts: ports, ...extra })
+  const pair = { ...base, id: "package:studio", name: "studio", version: "1.0.0", secrets: [], entries: [stdio("sketch", [7000], { setup: { app: { name: "Sketchpad", bundle: "Sketchpad.app", brewCask: "sketchpad" } } }), stdio("paint", [8000])] } as unknown as typeof base
+  // The row is built as main builds catalog rows (ext-ipc `catalog`); the package is the one install commits.
+  const row = { id: pair.id, source: "catalog" as const, name: pair.name, displayName: "Studio", description: "", kind: "plugin" as const, ...candidateRuntime(pair), upstream: { version: "1.0.0" } }
+  const sources = createPluginSources({ catalog: async () => [row], catalogPackage: async (id) => (id === pair.id ? pair : undefined), fetch: fixtureFetch })
+  const card = await sources.installSubjectFor(pair.id)
+  if (!card.ok) throw Error("subject expected")
+  expect(card.subject.connects).toEqual([{ name: "Sketchpad", ports: [7000] }, { name: "paint", ports: [8000] }])
+  const granted = pair.entries.flatMap((entry) => (entry.kind === "mcp" && entry.transport === "stdio" ? entry.loopbackPorts ?? [] : []))
+  expect((card.subject.connects as { ports: number[] }[]).flatMap((line) => line.ports)).toEqual(granted)
+})
+
+test("#2000 the card for a command source names it without running its locator (BR-27)", async () => {
+  const document = JSON.parse(await marketplace()) as { plugins: { name: string; source: Record<string, unknown> }[] }
+  const xcode = document.plugins.find(entry => entry.name === "xcode")!
+  const index = JSON.stringify({ name: "recorded", plugins: [xcode] })
+  let located = 0
+  const sources = (await sourcesModule()).createPluginSources({
+    catalog: async () => [],
+    locateCommand: async () => { located++; throw Error("not chosen yet") },
+    fetch: async (url) => (String(url).includes("raw.githubusercontent.com/anthropics/") ? new Response(index) : fixtureFetch(url)),
+  })
+  const found = (await sources.searchSources("xcode")).candidates.find((candidate) => candidate.name === "xcode")
+  if (!found) throw Error("the command entry is expected among the results")
+  const card = await sources.installSubjectFor(found.id, { connector: { loopbackPorts: [7000] } })
+  expect(card).toMatchObject({ ok: true, subject: { name: found.displayName } })
+  expect(located).toBe(0)
 })

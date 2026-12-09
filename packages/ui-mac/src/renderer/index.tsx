@@ -36,6 +36,7 @@ import { createDeepLinkConsumer, createDeepLinkPublisher, deepLinkEvent, makeEve
 import { CODEPUPPY_THEME, CODEPUPPY_THEME_ID } from "./theme-codepuppy"
 import { Splash } from "./logo-codepuppy"
 import { markStartupTimeline } from "./startup-timeline"
+import { sessionSwitchStarted } from "./session-switch-timing"
 import { Button, EmptyState } from "./design-system"
 import "./styles.css"
 import "./sidebar/sidebar.css"
@@ -118,10 +119,6 @@ function createPlatform(): Platform {
     os,
     version: pkg.version,
     openLink: (url) => window.api.openLink(url),
-    restart: async () => {
-      await window.api.killSidecar().catch(() => undefined)
-      window.api.relaunch()
-    },
     notify: async (title, description, onClick) => {
       const focused = await window.api.getWindowFocused().catch(() => document.hasFocus())
       if (focused) return
@@ -217,7 +214,6 @@ render(() => {
               defaultThemeId={CODEPUPPY_THEME_ID}
               themes={[CODEPUPPY_THEME]}
               engine={engine}
-              restartEngine={() => platform.restart().then(() => true)}
               openSession={(serverKey, directory, sessionID) => openFromNotification?.(serverKey, directory, sessionID)}
             >
               {/* I-11 / BR-07 与 §4.9:路由起点按挂载时的活动服务器(换服务器的交接,或本页第一次挂载时重载前的位置)。 */}
@@ -291,6 +287,10 @@ function Window(props: { route: Accessor<Route>; engine: EngineServer }) {
     })
   })
 
+  // #2000 D2 / F5:窗口正在看的目录交给同步 store —— 看着的目录不被空闲回收,被回收过的目录再看到它时才重新引导。
+  createEffect(() => sync.view(workspaceDirectory()))
+  onCleanup(() => sync.view(undefined))
+
   /** 新对话:给了目录就落一个草稿;没给就回首页(首页输入框默认落默认对话目录,ADR-025)。草稿落在用户在浏览的服务器。 */
   const newChat = (directory?: string, prompt?: string) => {
     setShellMode("chat")
@@ -314,6 +314,7 @@ function Window(props: { route: Accessor<Route>; engine: EngineServer }) {
   }
   /** R2:左栏(与活动胶囊、系统通知)打开一段对话。键取列出或发出这段对话的那个数据源:左栏 = 用户在浏览的服务器,通知 = 发出它的服务器。 */
   const openSession = async (session: CodePuppySession, key: string = server.primaryKey) => {
+    sessionSwitchStarted(session.id) // #2000: click → first paint
     await recordWorkspaceOpen(key, session.directory)
     tabs.addSessionTab({ server: key, sessionId: session.id, directory: session.directory })
     navigate(hrefFor.session(key, session.id))
@@ -326,6 +327,7 @@ function Window(props: { route: Accessor<Route>; engine: EngineServer }) {
   onCleanup(() => (openFromNotification = undefined))
   /** R4:⌘K 搜索结果打开一段对话;打开后把焦点交给这段会话的输入框(请求绑定目标会话,旧会话的输入框拿不走,#1959)。 */
   const openSearchResult = async (session: CodePuppySession) => {
+    sessionSwitchStarted(session.id) // #2000: click → first paint
     const key = server.primaryKey
     await recordWorkspaceOpen(key, session.directory)
     tabs.addSessionTab({ server: key, sessionId: session.id, directory: session.directory })
@@ -477,7 +479,12 @@ function Window(props: { route: Accessor<Route>; engine: EngineServer }) {
       <CodePuppyBoundary name="ContractFailureBanner">
         <ContractFailureBanner />
       </CodePuppyBoundary>
-      <RuntimeRecoveryHost />
+      <RuntimeRecoveryHost
+        onHome={() => {
+          setShellMode("chat")
+          navigate(hrefFor.home())
+        }}
+      />
       <DevSurfaceMapInspector />
     </>
   )

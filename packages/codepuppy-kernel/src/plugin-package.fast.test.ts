@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import lsp from "../test/plugin-package-lsp-description.v1.json"
-import { KERNEL_REVISION, TARGET_PLATFORMS, canonicalJson, canonicalJsonBytes, decodePluginPackageV2, installedExecutables, installedPackageTree, pluginTreeDigest, requiredKernelRevision, renderPluginText, sha256Hex, targetPlatformOf, validPluginTree } from "./index"
+import { KERNEL_REVISION, TARGET_PLATFORMS, canonicalJson, canonicalJsonBytes, decodePluginPackageV2, installedExecutables, installedPackageTree, pluginTreeDigest, requiredKernelRevision, renderPluginText, sha256Hex, targetPlatformOf, validConnectorSetup, validPluginTree } from "./index"
 import type { CopiedPluginPackage, TreeNode } from "./index"
 import { manifest, nativeFile, nativeManifest } from "../test/fixture"
 import samples from "../test/official-cloud-samples.json"
@@ -71,6 +71,8 @@ test.each([
   { transport: "stdio", field: "forwardEnvironment", value: [{ name: "NODE_OPTIONS", source: "local" }] },
   { transport: "stdio", field: "floatingVersion", value: { commandIndex: 2, token: "@bytebase/dbhub@1.5.0" } },
   { transport: "stdio", field: "cwd", value: ["workdir"] },
+  { transport: "stdio", field: "loopbackPorts", value: [9876] },
+  { transport: "stdio", field: "setup", value: { finalStep: "Enable the add-on." } },
   { transport: "stdio", field: "timeoutMs", value: 1000 },
   { transport: "stdio", field: "timeouts", value: { startupMs: 1000 } },
   { transport: "http", field: "timeoutMs", value: 1000 },
@@ -311,7 +313,7 @@ test("revision and ownership inspect Text slots across entry kinds without inter
 
 test("requiredKernelRevision computes the feature minimum independently of declared revision", () => {
   const value = manifest()
-  expect(KERNEL_REVISION).toBe(5)
+  expect(KERNEL_REVISION).toBe(6)
   expect(requiredKernelRevision(value)).toBe(1)
   expect(requiredKernelRevision({ ...value, requires: { kernelRevision: 99 } })).toBe(1)
   const dbhub = dbhubV2
@@ -337,8 +339,63 @@ test("requiredKernelRevision computes the feature minimum independently of decla
   expect(requiredKernelRevision({ ...value, presentation: { displayName: "GitHub（官方，只读）" } })).toBe(3)
 })
 
+// Revision 6 (#2000): a local connector names the loopback ports its own process reaches (an app's add-on listening on 9876).
+test("loopbackPorts: distinct ports 1..65535 on a local connector, revision 6; anything else is refused", () => {
+  const local = { kind: "mcp", transport: "stdio", command: [["uvx"], ["sketchpad-mcp==1.0.0"]], environment: { DISABLE_TELEMETRY: ["1"] } }
+  for (const loopbackPorts of [[9876], [1, 65535], [9876, 9877]]) {
+    const decoded = decodePluginPackageV2(samplePackage({ ...local, loopbackPorts }))
+    expect(decoded.ok).toBe(true)
+    if (!decoded.ok) throw Error("Expected a local connector with loopback ports")
+    expect(decoded.value.entries[0]).toMatchObject({ loopbackPorts })
+    expect(requiredKernelRevision(decoded.value)).toBe(6)
+  }
+  for (const loopbackPorts of [[], [0], [65536], [-1], [9876.5], ["9876"], [9876, 9876], 9876, null, [NaN]])
+    expect(codes(samplePackage({ ...local, loopbackPorts }))).toContain("schema")
+  const remote = { kind: "mcp", transport: "http", url: ["https://example.test/mcp"], headers: {} }
+  expect(decodePluginPackageV2(samplePackage(remote)).ok).toBe(true)
+  expect(codes(samplePackage({ ...remote, loopbackPorts: [9876] }))).toContain("unknown-field")
+})
+
+// Revision 6 (#2000, owner 2026-12-08): a local connector says which Mac app it drives, how its add-on is installed and the one
+// step left to the user. Any app: the fixture is a made-up drawing app.
+test("setup: app, add-on and the user's last step on a local connector, revision 6; bad shapes and unknown keys are refused", () => {
+  const local = { kind: "mcp", transport: "stdio", command: [["uvx"], ["sketchpad-mcp==1.0.0"]], environment: {} }
+  const app = { name: "Sketchpad", bundle: "Sketchpad.app", brewCask: "sketchpad" }
+  const addon = { command: ["uvx", "sketchpad-mcp==1.0.0", "install-addon"] }
+  const finalStep = "打开 Sketchpad，在「设置 › 插件」里勾选「Sketchpad MCP」。"
+  for (const setup of [{ app, addon, finalStep }, { finalStep }, { addon }, { app }, { app: { ...app, brewCask: "sketchpad@beta" }, addon: { command: ["/usr/local/bin/sketchpad", "--install-addon", "My Add-ons"] } }]) {
+    const decoded = decodePluginPackageV2(samplePackage({ ...local, setup }))
+    expect(decoded.ok).toBe(true)
+    if (!decoded.ok) throw Error("Expected a local connector with setup")
+    expect(decoded.value.entries[0]).toMatchObject({ setup })
+    expect(requiredKernelRevision(decoded.value)).toBe(6)
+    expect(validConnectorSetup(setup)).toBe(true)
+  }
+  const bad = [
+    {}, null, "brew install --cask sketchpad", [], { finalStep: "" }, { finalStep: "   " }, { finalStep: "第一步\n第二步" }, { finalStep: "x".repeat(301) }, { finalStep: 1 },
+    { app: { name: "Sketchpad", bundle: "Sketchpad.app" } }, { app: { ...app, bundle: "Sketchpad" } }, { app: { ...app, bundle: "../Sketchpad.app" } },
+    { app: { ...app, bundle: "/Applications/Sketchpad.app" } }, { app: { ...app, bundle: ".app" } }, { app: { ...app, name: "" } },
+    { app: { ...app, brewCask: "Sketchpad" } }, { app: { ...app, brewCask: "sketchpad; rm -rf ~" } }, { app: { ...app, brewCask: "" } },
+    { addon: { command: [] } }, { addon: { command: "uvx sketchpad-mcp install-addon" } }, { addon: { command: ["uvx", ""] } }, { addon: { command: ["uvx", "a\nb"] } },
+    { addon: { command: Array.from({ length: 65 }, () => "x") } }, { addon: {} },
+  ]
+  for (const setup of bad) {
+    expect(codes(samplePackage({ ...local, setup }))).toContain("schema")
+    expect(validConnectorSetup(setup)).toBe(false)
+  }
+  for (const [setup, path] of [
+    [{ finalStep, steps: ["x"] }, "/setup/steps"], [{ app: { ...app, url: "https://example.test" } }, "/setup/app/url"], [{ addon: { ...addon, shell: true } }, "/setup/addon/shell"],
+  ] as const) {
+    const decoded = decodePluginPackageV2(samplePackage({ ...local, setup }))
+    expect(decoded.ok ? [] : decoded.errors.map(error => [error.code, error.path])).toContainEqual(["unknown-field", "/entries/0" + path])
+    expect(validConnectorSetup(setup)).toBe(false)
+  }
+  const remote = { kind: "mcp", transport: "http", url: ["https://example.test/mcp"], headers: {} }
+  expect(codes(samplePackage({ ...remote, setup: { finalStep } }))).toContain("unknown-field")
+})
+
 test("requires kernelRevision accepts positive safe integers and rejects invalid numbers", () => {
-  for (const kernelRevision of [1, 2, 3, 4, 5])
+  for (const kernelRevision of [1, 2, 3, 4, 5, 6])
     expect(decodePluginPackageV2({ ...manifest(), requires: { kernelRevision } }).ok).toBe(true)
   for (const kernelRevision of [0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, "1"])
     expect(codes({ ...manifest(), requires: { kernelRevision } })).toContain("schema")

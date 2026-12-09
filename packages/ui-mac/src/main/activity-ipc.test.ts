@@ -86,6 +86,24 @@ test("cloud run projection: the seven job states and delivery fold into the disp
   expect(cloudRunActivity({ ...base, job: { status: "running" }, delivery: { status: "pending" } }).origin).toEqual({ directory: "/p", sessionID: "ses_9" })
 })
 
+// #2000:过去标题是 run id、失败写平台原因码(dispatch_dead / sha256_mismatch …)。
+test("cloud run projection: the title names the task in plain words, never the run id; errors are plain sentences", () => {
+  const base = { directory: "/p", runId: "run_01JABCDEF", sessionID: null }
+  const item = (patch: Partial<Parameters<typeof cloudRunActivity>[0]>, kind?: string) =>
+    cloudRunActivity({ ...base, job: { status: "running" }, delivery: { status: "pending" }, ...patch }, kind ? { kind } : {})
+  expect(item({}).title).toBe("云端任务")
+  expect(item({}, "research").title).toBe("调研")
+  expect(item({}, "office-report").title).toBe("生成报告")
+  expect(item({}, "some-new-kind").title).toBe("云端任务")
+  expect(item({ job: { status: "failed", code: "dispatch_dead" } }).error).toBe("任务没能开始")
+  expect(item({ job: { status: "failed", code: "account_wallet_insufficient" } }).error).toBe("钱包余额不够")
+  expect(item({ job: { status: "failed", code: "worker_crashed_xyz" } }).error).toBe("任务没有完成")
+  expect(item({ job: { status: "failed" } }).error).toBe("任务没有完成")
+  expect(item({ job: { status: "completed" }, delivery: { status: "failed", failure: { scope: "verify", code: "sha256_mismatch" } } }).error).toBe("结果没能取回本机")
+  expect(item({ job: { status: "completed" }, delivery: { status: "pending", failure: { scope: "download", code: "http_503" } } }).error).toBe("取回结果没成功，正在重试")
+  expect(item({ job: { status: "running" } }).error).toBeUndefined()
+})
+
 test("MCP background tasks: in-flight snapshot, progress, origin, real cancel, and cleanup when the location closes", async () => {
   const hub = createActivityHub({ schedule: fakeTimers().schedule })
   let emit: (event: { type: string; directory?: string; task?: McpTaskView }) => void = () => {}
@@ -97,7 +115,8 @@ test("MCP background tasks: in-flight snapshot, progress, origin, real cancel, a
   })
   emit({ type: "mcp.task.changed", directory: "/p", task: task("working") })
   const [item] = hub.snapshot().items
-  expect(item).toMatchObject({ kind: "mcp-task", title: "同步议题", status: "running", progress: { done: 128, total: 300, unit: "steps" }, origin: { directory: "/p", sessionID: "ses_1" }, cancellable: true })
+  // #2000:来源写连接器名(活动行据它用连接器的品牌标记)。
+  expect(item).toMatchObject({ kind: "mcp-task", title: "同步议题", source: "github", status: "running", progress: { done: 128, total: 300, unit: "steps" }, origin: { directory: "/p", sessionID: "ses_1" }, cancellable: true })
   expect(await hub.cancel(item!.id)).toEqual({ ok: true })
   expect(requests).toEqual([{ op: "tasks.cancel", owner: task("working").owner }])
   emit({ type: "mcp.task.changed", directory: "/p", task: task("working", { cancelRequested: true }) })

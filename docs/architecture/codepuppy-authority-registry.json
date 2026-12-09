@@ -1771,7 +1771,7 @@
       "tests": [
         {
           "file": "packages/core/test/codepuppy-mcp-runtime.test.ts",
-          "name": "offered while starting; the third party is not; the listing replaces it once connected"
+          "name": "offered before it runs; the third party is not; the listing replaces it once connected"
         },
         {
           "file": "packages/core/test/codepuppy-mcp-runtime.test.ts",
@@ -3208,6 +3208,52 @@
         {
           "file": "packages/core/test/codepuppy-mcp-tasks.test.ts",
           "name": "cancel sends tasks/cancel and keeps the task running until the server reports the real terminal status"
+        }
+      ]
+    },
+    {
+      "id": "mcp-local-first-use-start",
+      "decision": "A local connector whose tools are known without running it (bundled declaration, or the listing it gave when it last ran) starts on its first use — a tool call, a resource or prompt read, an explicit connect — never because its folder opened; it reads as ready until a start fails. Owner 2026-12-08 (#2000 D1): 「这个使用到才启动。大部分的使用时不会使用 office 浏览器等工具吧。」",
+      "adr": [
+        "ADR-041"
+      ],
+      "lane": "#2000 F9",
+      "takeovers": [
+        "packages/core/src/mcp/index.ts"
+      ],
+      "mechanism": {
+        "file": "packages/core/src/mcp/codepuppy-first-use.ts",
+        "ladder": "L3: the re-taken packages/core/src/mcp/index.ts skips the boot/replacement start of such a server and starts it from its first use, at its codepuppy(#2000 F9) marks; the rule and the remembered listings live in the Code Puppy-owned file."
+      },
+      "tests": [
+        {
+          "file": "packages/core/test/codepuppy-mcp-first-use.test.ts",
+          "name": "opening the folder spawns nothing for it; it reads ready; the first call starts it and answers"
+        },
+        {
+          "file": "packages/core/test/codepuppy-mcp-first-use.test.ts",
+          "name": "seen before: the next folder spawns nothing for it until a tool is called"
+        }
+      ]
+    },
+    {
+      "id": "location-viewed-not-idle",
+      "decision": "A folder whose view is open in the desktop is never evicted for idleness — viewing counts as activity; a folder nobody shows may still be evicted after idle and is not booted again until it is shown. Owner decision D2, 2026-12-08 (#2000), relayed in the coordinator's lane brief.",
+      "adr": [
+        "ADR-029"
+      ],
+      "lane": "#2000 D2",
+      "takeovers": [
+        "packages/core/src/location-activity.ts"
+      ],
+      "mechanism": {
+        "file": "packages/util/src/codepuppy-location-view.ts",
+        "ladder": "L3: the taken-over packages/core/src/location-activity.ts keeps a Location whose desktop view lease is live, at its codepuppy(#2000 D2) mark; the lease lives in the Code Puppy-owned util file and is renewed through ext's RPC (packages/ext/src/location-view.ts) by the renderer's sync store while the folder is shown."
+      },
+      "tests": [
+        {
+          "file": "packages/core/test/codepuppy-location-view.test.ts",
+          "name": "#2000 D2: the idle sweep keeps the folder the desktop shows and evicts it once nobody shows it"
         }
       ]
     }

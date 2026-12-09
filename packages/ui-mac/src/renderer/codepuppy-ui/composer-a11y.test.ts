@@ -158,7 +158,7 @@ describe("composer accessibility behavior", () => {
     expect(menu.querySelector(".a-pop-label")!.textContent).toBe("会话权限")
     const items = [...menu.querySelectorAll<HTMLElement>("[role='menuitemradio']")]
     expect(items).toHaveLength(4)
-    for (const [index, label] of ["只读", "请求审批", "自动（项目内沙盒）", "全部批准 · 无沙盒"].entries())
+    for (const [index, label] of ["只读", "请求审批", "自动（项目内沙盒）", "全部批准"].entries())
       expect(items[index]!.textContent).toContain(label)
     for (const [mode, copy] of Object.entries(approved))
       expect(menu.querySelector(`[data-perm='${mode}'] .a-pop-desc`)!.textContent).toBe(copy)

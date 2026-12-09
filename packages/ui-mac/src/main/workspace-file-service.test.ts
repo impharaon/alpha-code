@@ -302,6 +302,32 @@ describe("IPC wiring validates arguments and scopes sessions to the sender", () 
   })
 })
 
+// #2000 样张 #shell-settings「打开文件用」:查看器说是代码 / 文本 ⇒ 交给设置里的编辑器(open -b);其余照旧系统默认。
+test("#2000 打开文件用: a text file opened from the viewer goes to the chosen editor; other files and refused paths do not", async () => {
+  const { openTextFile } = await import("./editor-apps")
+  const ran: string[][] = []
+  registerWorkspaceFileIpcHandlers(
+    () => {},
+    (file) =>
+      openTextFile(file, {
+        editor: () => "com.microsoft.VSCode",
+        openPath: async (target) => (shellCalls.openPath.push(target), ""),
+        platform: "darwin",
+        run: async (command, args) => (ran.push([command, ...args]), ""),
+      }),
+  )
+  const event = { sender: { id: 80, once: () => {} } }
+  const code = write("src/app.ts", "export {}\n")
+  const deck = write("deck.pptx", "x")
+  fs.symlinkSync(code, path.join(root, "link.ts"))
+  expect(await ipcHandlers.get("workspace-file-open-external")!(event, root, "src/app.ts", "text")).toEqual({ ok: true })
+  expect(await ipcHandlers.get("workspace-file-open-external")!(event, root, "deck.pptx")).toEqual({ ok: true })
+  expect(await ipcHandlers.get("workspace-file-open-external")!(event, root, "link.ts", "text")).toEqual({ ok: false, code: "symlink" })
+  await Promise.resolve()
+  expect(ran).toEqual([["/usr/bin/open", "-b", "com.microsoft.VSCode", code]])
+  expect(shellCalls.openPath).toEqual([deck])
+})
+
 test("a successful preview open notifies the package language runtime with only its project and file", async () => {
   const opened: Array<[string, string]> = []
   registerWorkspaceFileIpcHandlers((workspaceDir, file) => opened.push([workspaceDir, file]))

@@ -167,7 +167,11 @@ export function createInboxQueue(input: { api: InboxApi; sessionID: string; onCh
           if (!changed) return
           steer(id)
         }
-        await input.api.interrupt(input.sessionID)
+        // U07:打断失败 ⇒ 这一条放回排队(不再挂着「正在插入」),按引擎此刻的收件箱刷新后把原错误交回。
+        await input.api.interrupt(input.sessionID).catch(async (error: unknown) => {
+          await input.api.setDelivery(input.sessionID, id, "queue").catch(() => {})
+          return failed(error)
+        })
       }),
     remove: (id: string) => track(id, () => input.api.cancel(input.sessionID, id).catch(failed)),
     /**

@@ -1,5 +1,6 @@
-// 设置 · 账户与用量(spec BR-07 / AC-11,样张 #settings-account-usage)。余额与充值在一张卡里;5 小时 / 7 天额度条直接给百分比与
-// 重置时间;近 7 日 token 与花费按天看;账单是可排序的表格。没有自动充值。数据都经 services/account(令牌只在 main)。
+// 设置 · 账户与用量(spec BR-07 / AC-11,样张 #settings-account-usage)。账户卡(头像、名字、会员、管理账户);余额卡里是大号余额、
+// 充值与 5 小时 / 7 天额度条(百分比与重置时间);近 7 日花费按来源叠加,图例行给合计;账单是可排序、可导出的表格
+// (排序与导出用原值,表里显示格式化的字)。没有自动充值。数据都经 services/account(令牌只在 main)。
 //
 // #1934:摘要读共享现值(与头像菜单、模型选择器同一份,取值只经 `readAccountSummary`);账本与七日用量按账号身份
 // (`accountIdentityKey`)取 —— 未登录不取,登出 / 换号先清再取,旧账号迟到的回复丢掉。未登录整页只有一张登录引导卡。
@@ -7,25 +8,29 @@ import "./account.css"
 import { createEffect, createMemo, createResource, createSignal, on, onCleanup, Show } from "solid-js"
 import {
   AsyncBoundary,
+  Avatar,
+  Badge,
   Button,
   Chart,
+  compactNumber,
+  csvFileContent,
   DataTable,
   downloadCsvFile,
   EmptyState,
-  EntityDetailHeader,
   InlineNotice,
   QuotaMeter,
   SettingGroup,
+  SettingRow,
   settle,
   type AsyncState,
   type DataColumn,
 } from "../../design-system"
 import { subscribeAuthState } from "../../auth-recovery"
 import { accountIdentityKey, accountSummary, markAccountSummaryStale, readAccountSummary } from "../../account-summary"
-import { accountIdentity, accountService, type AccountResult, type AccountSummary, type AccountTransaction, type AuthState } from "../../services/account"
-import { LEDGER_KIND, compactTokens, ledgerAmount, ledgerTime, remainingCredits, resetText, yuan } from "./account-format"
+import { accountIdentity, accountService, type AccountResult, type AccountSummary, type AccountTransaction, type AuthState, type DailyUsageDay } from "../../services/account"
+import { SPEND_SOURCE_LABEL, SPEND_SOURCE_ORDER, accountInitial, accountName, ledgerRow, ledgerTime, remainingCredits, resetText, yuan } from "./account-format"
 
-type LedgerRow = { seq: number; time: string; createdAt: number; kind: string; domain: string; amount: string; raw: number }
+type LedgerRow = ReturnType<typeof ledgerRow>
 
 const SIGNED_OUT_TEXT = "登录后可以查看账户与用量"
 
@@ -106,21 +111,12 @@ export function AccountUsagePage(props: { now?: () => number }) {
   )
 
   const columns: DataColumn<LedgerRow>[] = [
-    { key: "time", label: "时间", sortable: true, dim: true },
-    { key: "kind", label: "类型", sortable: true },
-    { key: "domain", label: "账户", dim: true },
-    { key: "amount", label: "金额", align: "right", sortable: true, render: (row) => <span class="cp-num">{row.amount}</span> },
+    // 按记账时刻本身排序(同一分钟里的两笔也分得出先后);导出写到秒的完整时间;表里只显示月日时分。
+    { key: "createdAt", label: "时间", sortable: true, dim: true, render: (row) => <span class="cp-num">{ledgerTime(row.createdAt)}</span>, csv: (row) => row.at },
+    { key: "content", label: "内容" },
+    { key: "kind", label: "类型", dim: true },
+    { key: "amount", label: "金额", align: "right", sortable: true, render: (row) => <span class={row.positive ? "cp-num cp-account__in" : "cp-num"}>{row.amountText}</span> },
   ]
-  const rows = (transactions: AccountTransaction[]): LedgerRow[] =>
-    transactions.map((entry) => ({
-      seq: entry.seq,
-      createdAt: entry.createdAt,
-      time: ledgerTime(entry.createdAt),
-      kind: LEDGER_KIND[entry.kind] ?? entry.kind,
-      domain: entry.domain === "wallet" ? "余额" : "会员额度",
-      amount: ledgerAmount(entry),
-      raw: entry.amount,
-    }))
 
   return (
     <Show when={auth()} fallback={<AsyncBoundary state={{ phase: "loading" }}>{() => null}</AsyncBoundary>}>
@@ -139,79 +135,118 @@ export function AccountUsagePage(props: { now?: () => number }) {
         }
       >
         <AsyncBoundary state={summaryState()}>
-          {() => (
-            // 边界的 ready 分支只渲染一次;同一个账号的共享现值被别处(菜单打开、回到窗口)取新时,这里按新值重画。
-            <Show when={accountSummary()} keyed>
-              {(value) => (
-                <>
-                  <EntityDetailHeader
-                    title={auth()?.account?.email ?? "已登录"}
-                    badge={<span class="cp-account__plan">{value.plan.status === "active" ? value.plan.name : "未开通会员"}</span>}
-                    meta={<span class="cp-num">余额 {yuan(value.balanceFen)}</span>}
-                    actions={
-                      <>
-                        <Show when={value.plan.status === "none"}>
-                          <Button variant="secondary" icon="arrow-up-right" onClick={() => openBilling(accountIdentity.openPlans)}>
-                            查看套餐
-                          </Button>
-                        </Show>
-                        <Button variant="primary" icon="wallet" onClick={() => openBilling(accountIdentity.openRecharge)}>
-                          充值
+          {(value) => (
+            <>
+              <SettingGroup>
+                <SettingRow
+                  lead={
+                    <span class="cp-account__avatar">
+                      <Avatar initials={accountInitial(auth())} label={accountName(auth())} />
+                    </span>
+                  }
+                  title={accountName(auth())}
+                  badge={value.plan.status === "active" ? <Badge tone="ink">{value.plan.name}</Badge> : <Badge>未开通会员</Badge>}
+                  control={
+                    <>
+                      <Show when={value.plan.status !== "active"}>
+                        <Button variant="secondary" size="sm" icon="arrow-up-right" onClick={() => openBilling(accountIdentity.openPlans)}>
+                          查看套餐
                         </Button>
-                      </>
-                    }
-                  />
+                      </Show>
+                      <Button variant="secondary" size="sm" icon="external" onClick={() => void accountIdentity.openAccount()}>
+                        管理账户
+                      </Button>
+                    </>
+                  }
+                />
+              </SettingGroup>
+              <SettingGroup body="bare">
+                <div class="sg cp-account__wallet">
+                  <div class="cp-account__balance">
+                    <div class="ui-kpi">
+                      <span class="k">余额</span>
+                      <span class="v cp-account__amount">{yuan(value.balanceFen)}</span>
+                    </div>
+                    <span class="grow" />
+                    <Button variant="primary" size="sm" icon="plus" onClick={() => openBilling(accountIdentity.openRecharge)}>
+                      充值
+                    </Button>
+                  </div>
                   <Show when={value.plan.status === "active" ? value.plan : undefined}>
                     {(plan) => (
-                      <SettingGroup title="会员额度">
-                        <div class="cp-account__meters">
-                          <Show when={plan().window5h}>
-                            {(quota) => (
-                              <QuotaMeter label="5 小时额度" used={quota().usedCredits} total={quota().limitCredits} footStart={remainingCredits(quota())} footEnd={resetText(quota().resetsInMin, now())} />
-                            )}
-                          </Show>
-                          <QuotaMeter
-                            label="7 天额度"
-                            used={plan().window7d.usedCredits}
-                            total={plan().window7d.limitCredits}
-                            footStart={remainingCredits(plan().window7d)}
-                            footEnd={resetText(plan().window7d.resetsInMin, now())}
-                          />
-                        </div>
-                      </SettingGroup>
+                      <div class="cp-account__meters">
+                        <Show when={plan().window5h}>
+                          {(quota) => (
+                            <QuotaMeter label="5 小时额度" readout="percent" note={resetText(quota().resetsInMin, now())} used={quota().usedCredits} total={quota().limitCredits} footStart={remainingCredits(quota())} />
+                          )}
+                        </Show>
+                        <QuotaMeter
+                          label="7 天额度"
+                          readout="percent"
+                          note={resetText(plan().window7d.resetsInMin, now())}
+                          used={plan().window7d.usedCredits}
+                          total={plan().window7d.limitCredits}
+                          footStart={remainingCredits(plan().window7d)}
+                        />
+                      </div>
                     )}
                   </Show>
-                </>
-              )}
-            </Show>
+                </div>
+              </SettingGroup>
+            </>
           )}
         </AsyncBoundary>
-        <SettingGroup title="最近 7 日用量与花费">
+        <SettingGroup title="最近 7 日花费" body="padded">
           <AsyncBoundary state={asState(daily(), daily.loading, refetchDaily)}>
-            {(value: { days: Array<{ date: string; tokens: number; spendFen: number }> }) => (
-              <div class="cp-account__trend">
-                <Chart
-                  type="bar"
-                  title="Token 用量"
-                  unit="token"
-                  labels={value.days.map((day) => day.date.slice(5))}
-                  series={[{ name: "Token", values: value.days.map((day) => day.tokens) }]}
-                  height={160}
-                />
-                <div class="cp-account__totals cp-num">
-                  <span>合计 {compactTokens(value.days.reduce((sum, day) => sum + day.tokens, 0))} token</span>
-                  <span>花费 {yuan(value.days.reduce((sum, day) => sum + day.spendFen, 0))}</span>
-                </div>
-              </div>
-            )}
+            {(value: { days: DailyUsageDay[] }) => <SpendChart days={value.days} />}
           </AsyncBoundary>
         </SettingGroup>
         <AsyncBoundary state={asState(ledger(), ledger.loading, refetchLedger, (value) => value.transactions.length === 0)} empty={<InlineNotice tone="neutral">还没有账单记录</InlineNotice>}>
-          {(value: { transactions: AccountTransaction[] }) => (
-            <DataTable label="账单" title="账单" columns={columns} rows={rows(value.transactions)} rowKey={(row) => String(row.seq)} exportName="账单" onExportCsv={downloadCsvFile} />
-          )}
+          {(value: { transactions: AccountTransaction[] }) => {
+            const rows = value.transactions.map(ledgerRow)
+            return (
+              <SettingGroup
+                title="账单"
+                body="bare"
+                actions={
+                  <Button variant="ghost" size="xs" icon="download" onClick={() => downloadCsvFile(csvFileContent(columns, rows), "账单.csv")}>
+                    导出
+                  </Button>
+                }
+              >
+                <DataTable label="账单" dense columns={columns} rows={rows} rowKey={(row) => String(row.seq)} />
+              </SettingGroup>
+            )
+          }}
         </AsyncBoundary>
       </Show>
     </Show>
+  )
+}
+
+/** 近 7 日花费按来源叠加(元);只画花过钱的来源,一样都没花就画一条「花费」。最后一天写「今天」。 */
+function SpendChart(props: { days: DailyUsageDay[] }) {
+  const sources = () => SPEND_SOURCE_ORDER.filter((source) => props.days.some((day) => (day.spendBySource[source] ?? 0) > 0))
+  const series = () =>
+    sources().length > 0
+      ? sources().map((source) => ({ name: SPEND_SOURCE_LABEL[source], values: props.days.map((day) => (day.spendBySource[source] ?? 0) / 100) }))
+      : [{ name: "花费", values: props.days.map(() => 0) }]
+  const total = () => props.days.reduce((sum, day) => sum + day.spendFen, 0)
+  return (
+    <Chart
+      type="bar"
+      stacked
+      title="最近 7 日花费"
+      labels={props.days.map((day, index) => (index === props.days.length - 1 ? "今天" : day.date.slice(5)))}
+      series={series()}
+      format={(value) => yuan(Math.round(value * 100))}
+      tickFormat={(value) => `¥${compactNumber(value)}`}
+      legendEnd={
+        <span class="cp-account__total">
+          合计 <b class="cp-num">{yuan(total())}</b>
+        </span>
+      }
+      height={170}
+    />
   )
 }

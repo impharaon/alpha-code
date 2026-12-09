@@ -65,6 +65,7 @@ import { publishedConnectorLaunchHost } from "@opencode/util/codepuppy-connector
 import type { PinnedFilesCallPreparation } from "@opencode/util/codepuppy-connector-launch"
 import { LOCAL_RESTART_LIMIT, reconnectDelay, type StartFailure } from "./codepuppy-startup.js"
 import { recordStepUpScope, withStepUpScope } from "./codepuppy-step-up.js" // codepuppy(I-01)
+import { listedSkills, listingKey, rememberedListings, startsOnFirstUse, type RememberedListing } from "./codepuppy-first-use.js" // codepuppy(#2000 F9)
 import { packageRuntime, registerPackageMcpRuntime } from "@opencode/plugin/codepuppy-package-runtime" // codepuppy(S-07)
 import { SessionEvent } from "../session/event.js"
 import { effectiveName, normalizedName } from "../tool/runtime.js"
@@ -163,6 +164,10 @@ type ServerEntry = {
   reconnect?: Fiber.Fiber<void>
   // codepuppy(I-01): the scope a 403 insufficient_scope asked for; the next login requests it (codepuppy-step-up.ts).
   stepUpScope?: string
+  // codepuppy(#2000 F9): a local process that waits for its first use (codepuppy-first-use.ts); `demanded` once a use asked for it.
+  firstUse?: boolean
+  demanded?: boolean
+  remembered?: RememberedListing
 }
 
 // A client-hosted MCP server attached over a connection the client opened. Internal: never listed,
@@ -313,6 +318,9 @@ export const layer = (options?: Options) =>
       // connections closing with the Location publish nothing. Clients re-fetch on MCP events, which
       // would boot the Location straight back up.
       const callbacks = yield* FiberSet.makeRuntime<never, void, never>()
+      // codepuppy(#2000 F9): what each local server listed the last time it ran, shared by every Location of the engine.
+      const engineState = Option.getOrUndefined(yield* Effect.serviceOption(Global.Service))?.state
+      const listings = rememberedListings(engineState && path.join(engineState, "mcp-listings.json"))
 
       const entries = new Map<ServerName, ServerEntry>()
       const sessionConnections = new Map<string, Map<ServerName, { entry: ServerEntry; connection: McpConnection.Connection; failure?: McpConnection.Failure }>>()
@@ -427,6 +435,7 @@ export const layer = (options?: Options) =>
       })
       const connected = Effect.fnUntraced(function* (name: ServerName) {
         const entry = yield* requireServer(name)
+        yield* firstUse(name, entry) // codepuppy(#2000 F9)
         yield* entry.startup.await
         return { entry, client: entry.connection.client }
       })
@@ -761,10 +770,18 @@ export const layer = (options?: Options) =>
       })
       // codepuppy ── end
 
-      const makeEntry = (name: ServerName, config: Mcp.ServerConfig, started: number): ServerEntry => {
+      const makeEntry = (name: ServerName, source: Mcp.ServerConfig, started: number): ServerEntry => {
+        // codepuppy(#2000 F2): the entry owns its definition. A transform that edits after it returned (an async plugin
+        // callback) reaches only the rebuilt state, never the running server's copy, so the next rebuild does not read the
+        // running server as changed and restart it.
+        const config = cloneConfig(source) as Mcp.ServerConfig
         // codepuppy(#1565, #1760) ── one verified declaration feeds both the eager tool list and the trusted launch context.
         const bootstrap = tryCodePuppyBootstrap()
         const firstParty = declaredFirstPartyTools(name, config, bootstrap?.paths.officeMcpManifest, readFileSync, documentPythonEnvironmentFor(location), bootstrap?.launchers)
+        // codepuppy(#2000 F9): a third-party local server is offered from the listing it gave when it last ran here.
+        const listing = listingKey(name, config, location.directory)
+        const remembered = listings?.get(listing)
+        const declared = listedFirstPartyTools(firstParty) ?? remembered?.tools
         // Local servers run on this Location's execution plane, so only Locations on the host share them.
         const pooled =
           config.pool === true &&
@@ -815,12 +832,16 @@ export const layer = (options?: Options) =>
             callbacks(Effect.logWarning("failed to refresh subscribed MCP resource", { server: name, uri, error }))
           },
         })
+        const firstUse = startsOnFirstUse(config, declared) // codepuppy(#2000 F9)
         const entry: ServerEntry = {
           config,
-          declared: listedFirstPartyTools(firstParty), // codepuppy(#1565)
+          declared, // codepuppy(#1565, #2000 F9)
+          firstUse,
+          ...(firstUse && remembered ? { remembered } : {}),
           status: { status: "pending" },
           startup: Latch.makeUnsafe(),
-          attempt: { started, settled: Latch.makeUnsafe() },
+          // codepuppy(#2000 F9): a server waiting for its first use has no attempt, so no model call waits for it.
+          attempt: firstUse ? undefined : { started, settled: Latch.makeUnsafe() },
           resourceWatches,
           connection: (pooled ? share : McpConnection.make)({
             name,
@@ -861,6 +882,9 @@ export const layer = (options?: Options) =>
                 if (live) {
                   yield* Effect.tryPromise(() => entry.resourceWatches.attach(toWatchHubClient(live))).pipe(Effect.ignore)
                 }
+                // codepuppy(#2000 F9): remember what it serves so the next folder that opens offers it without starting the server
+                // (prompts are remembered when they load, at `changed`).
+                if (live && rememberable()) callbacks(rememberCatalogs(live))
                 yield* Effect.logInfo("mcp connected", { server: name, tools: entry.connection.tools?.length })
                 // Announce every list a consumer may read, since each reads them only on these events. A
                 // connection another Location already holds has loaded its prompts, and no later change
@@ -872,6 +896,7 @@ export const layer = (options?: Options) =>
               }),
               failed: (failure, _answered, cause) =>
                 Effect.gen(function* () {
+                  const offered = waitsForFirstUse(entry) // codepuppy(#2000 F9): it was offering what it listed last time
                   // codepuppy(#1564): the failed status carries the named cause the desktop reads back (parseFailureCode).
                   entry.status =
                     failure.status === "failed" && cause ? { ...failure, error: withFailureCode(cause.code, failure.error) } : failure
@@ -879,6 +904,7 @@ export const layer = (options?: Options) =>
                   entry.generation = (entry.generation ?? 0) + 1 // codepuppy(review R1 #6)
                   yield* Effect.logWarning("mcp connect failed", { server: name, status: entry.status, code: cause?.code })
                   yield* bus.publish(McpEvent.StatusChanged, { server: name })
+                  if (offered) yield* announceLists(name) // codepuppy(#2000 F9): those lists leave with its failed start
                   if (failure.status === "failed" && cause?.reconnect) yield* scheduleReconnect(name, entry) // codepuppy(#1563)
                 }),
               // Every start runs under the server lock, so the attempt read here is the one it began.
@@ -902,12 +928,64 @@ export const layer = (options?: Options) =>
                   yield* bus.publish(McpEvent.StatusChanged, { server: name })
                   if (entry.cause.reconnect) yield* scheduleReconnect(name, entry)
                 }),
-              changed: (kind) => bus.publish(changes[kind], { server: name }),
+              changed: (kind) =>
+                Effect.andThen(
+                  // codepuppy(#2000 F9): a refreshed list joins what is remembered of this server.
+                  Effect.suspend(() => {
+                    const live = entry.connection.client
+                    if (!live || !rememberable()) return Effect.void
+                    if (kind === "resources") return Effect.sync(() => callbacks(rememberCatalogs(live)))
+                    const listed = { tools: entry.connection.tools as never, ...(kind === "prompts" ? { prompts: entry.connection.prompts as never } : {}) }
+                    return Effect.sync(() => callbacks(remember(listed)))
+                  }),
+                  bus.publish(changes[kind], { server: name }),
+                ),
             },
           }),
         }
+        // codepuppy(#2000 F9): a third-party local server's listing is remembered once its tools are listed (none is a listing
+        // too): its tools, instructions, prompts, resources and resource templates, skills; a failed read keeps what was
+        // remembered of that part. The write waits for the cross-process lock, so it runs beside the event, not in it.
+        const rememberable = () => config.type === "local" && !firstParty && entry.connection.tools !== undefined
+        const remember = (listed: Partial<RememberedListing>) => Effect.promise(() => listings?.merge(listing, listed) ?? Promise.resolve())
+        const rememberCatalogs = (live: McpClient.Connection) =>
+          Effect.all(
+            {
+              catalog: entry.connection.catalog(live).pipe(Effect.orElseSucceed(() => undefined)),
+              skills: live.supportsSkills ? listedSkills(live).pipe(Effect.orElseSucceed(() => undefined)) : Effect.succeed([]),
+            },
+            { concurrency: "unbounded" },
+          ).pipe(
+            Effect.flatMap(({ catalog, skills }) =>
+              remember({
+                tools: entry.connection.tools as never,
+                instructions: live.instructions,
+                ...(catalog ? { resources: catalog.resources as never, templates: catalog.templates as never } : {}),
+                ...(skills ? { skills } : {}),
+              }),
+            ),
+          )
         return entry
       }
+
+      // codepuppy(#2000 F9): until a server waiting for its first use runs, what it served last time stands in for its lists.
+      const waiting = (entry: ServerEntry) => (!entry.connection.client && entry.status.status === "pending" ? entry.remembered : undefined)
+      // codepuppy(#2000 F9): such a server has no connection to announce its lists, and every reader (the tool registry, the prompt
+      // commands, resource catalogs, the desktop) reads them only on these events. A waiting server follows a started one's event
+      // lifecycle: its lists are announced when it is registered (with its status, as `connecting` announces a started one's) and
+      // again when it leaves without having started — disconnected, replaced, removed — as `stop` announces a running one's.
+      const waitsForFirstUse = (entry: ServerEntry) => entry.firstUse === true && !entry.connection.client && entry.status.status === "pending"
+      const announceLists = (name: ServerName) =>
+        Effect.all(
+          [
+            bus.publish(McpEvent.ToolsChanged, { server: name }),
+            bus.publish(McpEvent.ResourcesChanged, { server: name }),
+            bus.publish(PromptsChanged, { server: name }),
+          ],
+          { discard: true },
+        )
+      const announceWaiting = (name: ServerName) =>
+        Effect.andThen(announceLists(name), bus.publish(McpEvent.StatusChanged, { server: name }))
 
       // codepuppy(#1565) ── while a first-party server starts, its bundled declaration stands in for its listing.
       const declaredFor = (name: ServerName, entry: ServerEntry): ReadonlyArray<Tool> => {
@@ -945,6 +1023,12 @@ export const layer = (options?: Options) =>
         return entry.tagged.tools
       }
 
+      // codepuppy(#2000 F9): the resources and templates a server waiting for its first use served last time.
+      const rememberedCatalog = (name: ServerName, entry: ServerEntry) => {
+        const remembered = waiting(entry)
+        if (!remembered) return undefined
+        return toCatalog(name, { resources: (remembered.resources ?? []) as never, templates: (remembered.templates ?? []) as never })
+      }
       const toCatalog = (name: ServerName, catalog: McpConnection.Catalog) =>
         ResourceCatalog.make({
           resources: catalog.resources.map((resource) =>
@@ -978,11 +1062,29 @@ export const layer = (options?: Options) =>
         yield* serverClosed(entry)
       })
 
+      // codepuppy(#2000 F9) ── the first use of a server waiting for it starts it, in the same shape as the initial start;
+      // the caller then waits for that attempt (callTool on `attempt.settled`, other reads on `startup`).
+      const firstUse = Effect.fnUntraced(function* (name: ServerName, entry: ServerEntry) {
+        if (!entry.firstUse || entry.demanded || entries.get(name) !== entry) return
+        entry.demanded = true
+        const attempt = (entry.attempt ??= { started: yield* Clock.currentTimeMillis, settled: Latch.makeUnsafe() })
+        yield* Effect.logInfo("mcp.first-use", { server: name })
+        entry.starting = fork(
+          Effect.gen(function* () {
+            // connect() or disconnect() may have settled the server while this start waited for the lock.
+            if (entry.status.status !== "pending") return
+            yield* entry.connection.start
+          }).pipe(locks.withLock(name), Effect.ensuring(Effect.andThen(attempt.settled.open, entry.startup.open))),
+        )
+      })
+      // codepuppy ── end
+
       // codepuppy(#1963): DESIGN-v033 §4.9.2 —— release and register synchronously, handshake in the background in the same
       // shape as the initial start, so reconcile (and the plugin activation batch that awaits its notification) never
       // waits for one server's handshake. Returns whether a start was forked.
       const replaceServer = Effect.fnUntraced(function* (name: ServerName, serverConfig: Mcp.ServerConfig) {
         const previous = entries.get(name)
+        const previousWaited = previous !== undefined && waitsForFirstUse(previous) // codepuppy(#2000 F9)
         if (previous) yield* disposeServer(previous)
         const entry = makeEntry(name, serverConfig, yield* Clock.currentTimeMillis)
         entries.set(name, entry)
@@ -992,8 +1094,13 @@ export const layer = (options?: Options) =>
           if (serverConfig.disabled) {
             entry.status = { status: "disabled" }
             yield* bus.publish(McpEvent.StatusChanged, { server: name })
+            if (previousWaited) yield* announceLists(name) // codepuppy(#2000 F9): the lists it was offering leave with it
             return
           }
+          // codepuppy(#2000 F9): its first use starts it; readers then wait for that start, not for this replacement. Its known
+          // lists are announced now; a waiting one it replaces takes its lists with it.
+          if (entry.firstUse) return yield* announceWaiting(name)
+          if (previousWaited) yield* announceLists(name)
           entry.starting = fork(
             Effect.gen(function* () {
               // connect() or disconnect() may have settled the server while this start waited for the lock.
@@ -1004,16 +1111,19 @@ export const layer = (options?: Options) =>
           forked = true
         }).pipe(
           // Settle startup even when registration fails or replacement is interrupted, so readers cannot hang.
-          Effect.ensuring(Effect.suspend(() => (forked ? Effect.void : entry.startup.open))),
+          // codepuppy(#2000 F9): a server waiting for its first use settles it when that use starts it.
+          Effect.ensuring(Effect.suspend(() => (forked || entry.firstUse ? Effect.void : entry.startup.open))),
         )
         return forked
       })
 
       const removeServer = Effect.fnUntraced(function* (name: ServerName, entry: ServerEntry) {
+        const waited = waitsForFirstUse(entry) // codepuppy(#2000 F9)
         yield* disposeServer(entry)
         // Credentials are keyed by name + URL and intentionally survive removal for a later re-add.
         entries.delete(name)
         yield* bus.publish(McpEvent.StatusChanged, { server: name })
+        if (waited) yield* announceLists(name) // codepuppy(#2000 F9)
       })
 
       const toAttachedTools = (server: ServerName, tools: ReadonlyArray<McpClient.Tool>) =>
@@ -1137,11 +1247,16 @@ export const layer = (options?: Options) =>
 
           // Initial connections stay asynchronous so one slow server does not block Location startup.
           for (const [name, entry] of entries) {
-            yield* noteReconcile(name, "boot", inActivation, !entry.config.disabled)
+            yield* noteReconcile(name, "boot", inActivation, !entry.config.disabled && !entry.firstUse)
             if (entry.config.disabled) {
               entry.status = { status: "disabled" }
               entry.startup.openUnsafe()
               yield* bus.publish(McpEvent.StatusChanged, { server: name })
+              continue
+            }
+            // codepuppy(#2000 F9): its first use starts it; its known lists are announced now.
+            if (entry.firstUse) {
+              yield* announceWaiting(name)
               continue
             }
             entry.starting = fork( // codepuppy(#1690)
@@ -1271,6 +1386,13 @@ export const layer = (options?: Options) =>
             Array.from(entries),
             ([name, entry]) => {
               const client = entry.connection.client
+              // codepuppy(#2000 F9): a server waiting for its first use lists the skills it served last time.
+              const remembered = client ? undefined : waiting(entry)?.skills
+              if (remembered?.length)
+                return skillServerKey(entry).pipe(
+                  Effect.map((serverKey) => [{ server: name, serverKey, skills: [...remembered] }]),
+                  Effect.orElseSucceed(() => []),
+                )
               if (!client?.supportsSkills) return Effect.succeed([])
               return Effect.all({ skills: listSkills(client), serverKey: skillServerKey(entry) }).pipe(
                 Effect.map(({ skills, serverKey }) => [{ server: name, serverKey, skills }]),
@@ -1309,7 +1431,8 @@ export const layer = (options?: Options) =>
             .map(
               ([name, entry]): ServerInfo => ({
                 name,
-                status: entry.status,
+                // codepuppy(#2000 F9): a server waiting for (or starting on) its first use reads as ready until a start fails.
+                status: entry.firstUse && entry.status.status === "pending" ? { status: "connected" } : entry.status,
                 title: entry.connection.client?.title,
                 integrationID: entry.integrationID,
               }),
@@ -1317,6 +1440,8 @@ export const layer = (options?: Options) =>
         }),
         add: Effect.fn("MCP.add")(function* (server, config) {
           const name = ServerName.make(server)
+          // codepuppy(#2000 F3): the same definition again changes nothing, so it rebuilds nothing (the desktop re-adds on every convergence).
+          if (isDeepStrictEqual(overrides.get(name), config)) return
           overrides.set(name, config)
           yield* state.reload()
         }),
@@ -1331,6 +1456,7 @@ export const layer = (options?: Options) =>
           yield* transition(
             Effect.gen(function* () {
               const entry = yield* requireServer(name)
+              entry.demanded = true // codepuppy(#2000 F9): an explicit connect is a use
               entry.resourceWatches.detach()
               yield* releaseEntrySessions(entry)
               entry.exits = 0 // codepuppy(I-02): the user's reconnect renews the local restart allowance
@@ -1349,10 +1475,12 @@ export const layer = (options?: Options) =>
           yield* transition(
             Effect.gen(function* () {
               const entry = yield* requireServer(name)
+              const waited = waitsForFirstUse(entry) // codepuppy(#2000 F9)
               entry.resourceWatches.detach()
               yield* releaseEntrySessions(entry)
               yield* entry.connection.stop
               entry.status = { status: "disabled" }
+              if (waited) yield* announceLists(name) // codepuppy(#2000 F9): its known lists leave with it
               // codepuppy(I-01): explicit disconnect logs this MCP account out; ordinary transport teardown does not.
               entry.stepUpScope = undefined
               const credential = yield* selectCredential(entry)
@@ -1424,6 +1552,7 @@ export const layer = (options?: Options) =>
           // codepuppy(#1565): a call planned against the bundled declaration waits for this server's own attempt, and
           // runs only if the connection lists the declared definition; otherwise it fails and the declaration is dropped.
           const planned = entries.get(server)
+          if (planned) yield* firstUse(server, planned) // codepuppy(#2000 F9)
           const declared =
             planned && !planned.refuted && planned.status.status === "pending"
               ? planned.declared?.find((tool) => tool.name === input.name)
@@ -1495,7 +1624,7 @@ export const layer = (options?: Options) =>
         instructions: Effect.fn("MCP.instructions")(function* () {
           return Array.from(entries)
             .flatMap(([server, entry]) => {
-              const instructions = entry.connection.client?.instructions
+              const instructions = entry.connection.client?.instructions ?? waiting(entry)?.instructions // codepuppy(#2000 F9)
               if (!instructions) return []
               return [{ server, instructions }]
             })
@@ -1504,7 +1633,7 @@ export const layer = (options?: Options) =>
         prompts: Effect.fn("MCP.prompts")(function* () {
           return Array.from(entries)
             .flatMap(([server, entry]) =>
-              (entry.connection.prompts ?? []).map((prompt): Prompt => ({ ...prompt, server })),
+              (entry.connection.prompts ?? waiting(entry)?.prompts ?? []).map((prompt): Prompt => ({ ...(prompt as McpClient.Prompt), server })), // codepuppy(#2000 F9)
             )
             .toSorted((a, b) => a.server.localeCompare(b.server) || a.name.localeCompare(b.name))
         }),
@@ -1525,7 +1654,7 @@ export const layer = (options?: Options) =>
                     Effect.map((catalog) => toCatalog(name, catalog)),
                     Effect.orElseSucceed(() => empty),
                   )
-                : Effect.succeed(empty),
+                : Effect.succeed(rememberedCatalog(name, entry) ?? empty), // codepuppy(#2000 F9)
             { concurrency: "unbounded" },
           )
           return mergeCatalogs(catalogs)
@@ -1577,7 +1706,9 @@ export const layer = (options?: Options) =>
         serverByKey(serverKey).pipe(
           Effect.flatMap((found) => (found ? use(found.name) : Effect.fail(new Error("This MCP server is no longer connected.")))),
         )
-      const listedTool = (entry: ServerEntry, name: string) => entry.connection.tools?.find((tool) => tool.name === name)
+      // codepuppy(#2000 F9): before its first start, a waiting server's tools are the remembered or declared ones.
+      const knownTools = (entry: ServerEntry) => entry.connection.tools ?? (entry.declared as ReadonlyArray<McpClient.Tool> | undefined)
+      const listedTool = (entry: ServerEntry, name: string) => knownTools(entry)?.find((tool) => tool.name === name)
       const uiMeta = (meta: unknown) =>
         isRecord(meta) && isRecord(meta["ui"]) ? (meta["ui"] as { resourceUri?: unknown; visibility?: unknown; csp?: unknown }) : undefined
       // codepuppy(#1886) ── §4.5 `ui/update-model-context`: each view's latest context, per session. It is untrusted data for
@@ -1626,7 +1757,8 @@ export const layer = (options?: Options) =>
             ),
           toolIcons: (server) => {
             const icons: Record<string, readonly unknown[]> = {}
-            for (const tool of entries.get(ServerName.make(server))?.connection.tools ?? []) if (tool.icons?.length) icons[tool.name] = tool.icons
+            const entry = entries.get(ServerName.make(server))
+            for (const tool of (entry && knownTools(entry)) ?? []) if (tool.icons?.length) icons[tool.name] = tool.icons // codepuppy(#2000 F9)
             return Promise.resolve(icons)
           },
           resource: (serverKey, uri) =>

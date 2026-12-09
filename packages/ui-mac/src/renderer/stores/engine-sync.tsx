@@ -14,6 +14,7 @@ import { notifySseReconnected } from "../runtime-recovery"
 import { createApprovalEngine, createReceiptLedger, toPermissionRequest, toQuestion } from "../services/engine-approvals"
 import { authenticateMcp, createMcpControl, createMcpSignIns, toMcpElicitation } from "../services/engine-mcp-signin"
 import { SCOPE_ANCESTRY_MAX_DEPTH } from "./session-tree"
+import { LOCATION_VIEW_RENEW_MS, LOCATION_VIEW_RPC } from "../../../../util/src/codepuppy-location-view"
 
 export type DirectoryState = {
   status: "loading" | "ready" | "error"
@@ -157,6 +158,8 @@ type Child = {
   state: DirectoryState
   setState: SetStoreFunction<DirectoryState>
   loaded: Set<string>
+  /** #2000 F6:读过消息、此后事件流一直连着的会话 —— 切回来时 store 里的就是现值,不再整页重读、整份替换。重连时清空。 */
+  current: Set<string>
   settled: Set<string>
   asked: Map<string, { sessionID: string; id: string }>
   /** 停靠区登记过的会话(引用计数):引导时连它们的整棵子树一起读回(§4.1)。 */
@@ -168,6 +171,8 @@ type Child = {
   generation: number
   /** 引导期间到达的事件按到达顺序暂存,快照落下后立刻重放,免得旧快照盖掉新事件。 */
   buffer?: EngineEvent[]
+  /** #2000 F5:引擎关掉了这个目录(空闲回收等)而它当时没在看 —— 不立刻重新引导(那会把它重新起起来),再看它时才引导。 */
+  stale?: boolean
 }
 export type EngineSyncListener = (directory: string, event: EngineEvent) => void
 
@@ -181,6 +186,8 @@ export function createEngineSync(input: {
   onActivity?: () => void
   /** 测试可注入的退避等待,默认是随 signal 取消的 setTimeout。 */
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>
+  /** 测试可注入的周期定时器(看着的目录续租约,#2000 D2);默认 setInterval。 */
+  every?: (ms: number, run: () => void) => () => void
 }) {
   const { client } = input
   const wait =
@@ -210,7 +217,7 @@ export function createEngineSync(input: {
     const existing = children.get(directory)
     if (existing) return existing
     const [state, setState] = createStore(emptyDirectory())
-    const created: Child = { state, setState, loaded: new Set(), settled: new Set(), asked: new Map(), trees: new Map(), covered: new Set(), generation: 0 }
+    const created: Child = { state, setState, loaded: new Set(), current: new Set(), settled: new Set(), asked: new Map(), trees: new Map(), covered: new Set(), generation: 0 }
     children.set(directory, created)
     void bootstrap(directory)
     return created
@@ -219,6 +226,7 @@ export function createEngineSync(input: {
   async function bootstrap(directory: string) {
     const target = children.get(directory)
     if (!target) return
+    target.stale = false
     const generation = ++target.generation
     target.buffer ??= []
     target.settled = new Set()
@@ -351,10 +359,12 @@ export function createEngineSync(input: {
           if (page.diff) draft.session_diff[sessionID] = page.diff
         }),
       )
+      target.current.add(sessionID)
       setPaging(sessionID, { next: page.next, loading: false })
     } catch (error) {
       if (!isNotFound(error)) throw error
       target.loaded.delete(sessionID)
+      target.current.delete(sessionID)
       setGlobal("sessionNotFound", { directory, sessionID })
     }
   }
@@ -368,7 +378,11 @@ export function createEngineSync(input: {
 
   function reduceInto(directory: string, target: Child, event: EngineEvent) {
     target.setState(produce((draft) => reduceDirectory(draft, event)))
-    if (event.type === "server.instance.disposed") void bootstrap(directory)
+    // #2000 F5:正看着的目录立刻重新引导;没在看的只记下,不为它把刚关掉的目录又起起来 —— 再看它时(view)才引导。
+    if (event.type === "server.instance.disposed") {
+      if (directory === viewing) void bootstrap(directory)
+      else target.stale = true
+    }
     if (event.type === "mcp.status.changed") void mcpControl.list(directory).then((mcp) => target.setState("mcp", reconcile(mcp)), () => {})
     if (event.type === "vcs.branch.updated") void client.vcs.get(directory).then((vcs) => target.setState("vcs", vcs), () => {})
   }
@@ -379,6 +393,8 @@ export function createEngineSync(input: {
     const directory = known ?? (await client.directories.of(sessionID).catch((error) => (isNotFound(error) ? undefined : Promise.reject(error))))
     if (!directory) return setGlobal("sessionNotFound", { directory: "", sessionID })
     client.directories.remember(sessionID, directory)
+    // #2000 F6:切回一个读过、事件一直跟着的会话不重读(重试走 syncSession,照旧重读)。
+    if (children.get(directory)?.current.has(sessionID)) return
     await syncSession(directory, sessionID)
   }
 
@@ -413,9 +429,12 @@ export function createEngineSync(input: {
       // DESIGN-v033-core-reliability §4.1 规则 8:连上了 ⇒ 下次断开从 1 秒重新退避;不是第一次连上 ⇒ 告诉停跑的消费链传输已恢复。
       backoff = 1_000
       if (everConnected) notifySseReconnected()
+      // #2000 F6:断过线就可能漏了事件,读过的会话下次打开时重读。
+      if (everConnected) for (const target of children.values()) target.current.clear()
       everConnected = true
       void refreshProjects()
-      for (const known of children.keys()) void bootstrap(known)
+      // #2000 F5:引擎关掉过、还没再看的目录不在这里起它,再看它时才引导。
+      for (const [known, target] of children) if (!target.stale) void bootstrap(known)
     } else if (event.type === "project.updated") {
       setGlobal("projects", produce((list: Project[]) => upsert(list, event.properties)))
     }
@@ -428,6 +447,32 @@ export function createEngineSync(input: {
       else reduceInto(directory, target, event)
     }
     for (const listener of listeners) listener(directory, event)
+  }
+
+  /**
+   * #2000 D2 / F5:窗口正在看的目录(会话或新对话所在的目录;没有 = undefined)。看着的目录续租约 —— 引擎的空闲清理不收走它;
+   * 换到一个被关掉过的目录时才重新引导它。
+   */
+  let viewing: string | undefined
+  let stopRenewing: (() => void) | undefined
+  const every =
+    input.every ??
+    ((ms: number, run: () => void) => {
+      const timer = setInterval(run, ms)
+      return () => clearInterval(timer)
+    })
+  function view(directory: string | undefined) {
+    if (directory === viewing) return
+    viewing = directory
+    stopRenewing?.()
+    stopRenewing = undefined
+    if (!directory) return
+    const target = children.get(directory)
+    if (target?.stale) void bootstrap(directory)
+    const renew = () =>
+      void api.rpc.call({ rpcID: LOCATION_VIEW_RPC.id, method: LOCATION_VIEW_RPC.methods.viewing, location: { directory } }).catch(() => {})
+    renew()
+    stopRenewing = every(LOCATION_VIEW_RENEW_MS, renew)
   }
 
   async function refreshProjects() {
@@ -487,7 +532,8 @@ export function createEngineSync(input: {
     start,
     reconnect,
     trackTree,
-    dispose: () => (controller?.abort(), (controller = undefined)),
+    view,
+    dispose: () => (controller?.abort(), (controller = undefined), view(undefined)),
     on(listener: EngineSyncListener) {
       listeners.add(listener)
       return () => void listeners.delete(listener)
@@ -502,6 +548,11 @@ export function createEngineSync(input: {
       open: openSession,
       /** 会话所在目录(还不知道 = undefined)。 */
       directoryOf: (sessionID: string): string | undefined => located[sessionID],
+      /** 会话的运行态,只读已经打开的目录(不为它去引导别的目录;左栏的「正在回答」转圈用,#2000)。 */
+      status: (sessionID: string): SessionStatus | undefined => {
+        const directory = located[sessionID]
+        return directory ? children.get(directory)?.state.session_status[sessionID] : undefined
+      },
       /** 会话所在目录的 store(还不知道目录 = undefined)。 */
       state(sessionID: string): DirectoryState | undefined {
         const directory = located[sessionID]

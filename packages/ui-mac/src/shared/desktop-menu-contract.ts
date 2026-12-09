@@ -116,6 +116,9 @@ export type DesktopNativeKey = keyof typeof DESKTOP_NATIVE_ENGLISH
 
 export type DesktopMenuPlatform = "macos" | "windows"
 
+/** 窗口里「检查更新」的命令:系统菜单点了之后 main 发给窗口,由更新条就地给结果(UX-10)。 */
+export const CHECK_FOR_UPDATES_COMMAND = "app.checkForUpdates"
+
 export type DesktopMenuAction =
   | "app.checkForUpdates"
   | "app.relaunch"

@@ -173,7 +173,7 @@ const ptyInfo = (id: string, title: string, extra?: Partial<PtyInfo>): PtyInfo =
 })
 
 /** 假引擎 + PTY 路由:`ptys` 是引擎侧的 PTY 表(用例可改状态);新建的 id 按 `nextIDs` 依次给出。 */
-function ptyEngine(initial: PtyInfo[], nextIDs: string[] = ["pty_new"]) {
+function ptyEngine(initial: PtyInfo[], nextIDs: string[] = ["pty_new"], options: { deleteStatus?: number } = {}) {
   const ptys = new Map(initial.map((info) => [info.id, info]))
   let tickets = 0
   const engine = engineFixture.fakeEngine([
@@ -191,6 +191,7 @@ function ptyEngine(initial: PtyInfo[], nextIDs: string[] = ["pty_new"]) {
     }],
     ["PUT", /^\/api\/pty\/([^/]+)$/, (_, match) => Response.json({ data: ptys.get(match[1]!) })],
     ["DELETE", /^\/api\/pty\/([^/]+)$/, (_, match) => {
+      if (options.deleteStatus) return Response.json({ message: "busy" }, { status: options.deleteStatus })
       ptys.delete(match[1]!)
       return new Response(null, { status: 204 })
     }],
@@ -394,6 +395,28 @@ describe("ADR-056 terminal channel: PTY connect, resume, resize, replacement, ke
     expect(FakeTerminal.all[0]!.disposed).toBe(true)
     expect(calls("DELETE", /^\/api\/pty\/pty_1$/)).toHaveLength(1)
     expect(host.querySelector("[data-codepuppy-terminal-empty]")).not.toBeNull()
+  })
+
+  // U05:过去先收页签再删、删除失败被吞 ⇒ 进程还在跑,页签却没了,用户再也找不到它。
+  test("close failure: when the engine can't delete the PTY the tab, stream and emulator stay, and the user is told it didn't close", async () => {
+    const toast = await import("../src/renderer/codepuppy-ui/Toast")
+    const toasts = document.createElement("div")
+    document.body.append(toasts)
+    disposers.push(solidWeb.render(() => toast.ToastViewport(), toasts))
+    const { engine, calls } = ptyEngine([ptyInfo("pty_1", "Terminal 1")], ["pty_new"], { deleteStatus: 500 })
+    const { host } = mountTerminal(engine)
+    await settle()
+    const [socket] = socketsFor("pty_1")
+    socket!.connect()
+
+    host.querySelector<HTMLButtonElement>("[data-codepuppy-terminal-close='pty_1']")!.click()
+    await settle()
+    await sleep(50)
+    expect(calls("DELETE", /^\/api\/pty\/pty_1$/)).toHaveLength(1)
+    expect(host.querySelector("[data-codepuppy-terminal-tab='pty_1']")).not.toBeNull()
+    expect(socket!.closedWith).toBeUndefined()
+    expect(FakeTerminal.all[0]!.disposed).toBe(false)
+    expect(document.body.textContent).toContain("没能关闭这个终端")
   })
 
   test("foot and stage: the environment segment is the engine command's shell name; the emulator uses the always-dark stage palette (REQ-125 #576/#579)", async () => {

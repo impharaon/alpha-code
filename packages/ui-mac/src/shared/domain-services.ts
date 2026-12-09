@@ -18,13 +18,18 @@ export type ActivityItem = {
   startedAt: number
   updatedAt: number
   error?: string
+  /** 这一项来自哪个连接器 / 本机组件(MCP 服务名、运行环境 id);活动行据它挑现成的品牌标记,认不出就用种类图标。 */
+  source?: string
 }
 export type ActivitySnapshot = { revision: number; items: ActivityItem[] }
 export type ActivityDelta = { revision: number; upserts: ActivityItem[]; removed: string[] }
 export type ActivityCancelResult = { ok: true } | { ok: false; code: "not-found" | "not-cancellable" | "failed"; message?: string }
 
 // ── account ───────────────────────────────────────────────────────────────
-export type DailyUsageDay = { date: string; tokens: number; spendFen: number }
+/** 一笔花费花在哪类事上(由账本事实的 action_id 归类;平台账本不带模型名)。归不了类的记 `other`。 */
+export type SpendSource = "chat" | "web" | "vision" | "generate" | "decide" | "other"
+/** `spendBySource`:当日花费按来源拆开(分),各项之和 = `spendFen`;没花的来源不出现。 */
+export type DailyUsageDay = { date: string; tokens: number; spendFen: number; spendBySource: Partial<Record<SpendSource, number>> }
 
 // ── memory ────────────────────────────────────────────────────────────────
 export type MemoryScope = { kind: "project"; projectKey: string } | { kind: "user-private" } | { kind: "unassigned" }
@@ -44,10 +49,21 @@ export type MemoryItemResult = { ok: true; item: MemoryItem } | MemoryError
 export type MemoryDeleteResult = { ok: true; deleted: string[] } | MemoryError
 
 // ── sessionInspector ──────────────────────────────────────────────────────
-export type ContextSource = { kind: "instruction" | "skill" | "mcp" | "memory"; id: string; label: string; bytes: number }
+/** `tokens` 是粗估(shared/token-estimate.ts),给人看大小用;连接器(`mcp`)的工具定义量不出大小,没有 `tokens`。 */
+export type ContextSource = { kind: "instruction" | "skill" | "mcp" | "memory"; id: string; label: string; tokens?: number }
+/**
+ * 已用分四类:规则与记忆(注入的规则文件 + 长期记忆)、技能(这次会话真带进来的技能正文)、文件与工具结果(工具结果 + 附上的
+ * 文本文件,#2000)、对话(其余:消息、系统提示、工具定义)。
+ */
+export type ContextGroups = { rules: number; skills: number; files: number; conversation: number }
 export type SessionRef = { directory: string; sessionID: string }
+/** 输入框圆环的水位(#2000 F6):切会话时读,只读到最近一次报了用量的回复。 */
+export type ContextMeterResult =
+  | { ok: true; usedTokens: number; windowTokens: number | null }
+  | { ok: false; code: "not-found" | "unavailable"; message: string }
+/** 上下文弹层的分项(#2000):只在打开弹层时读。 */
 export type ContextBreakdownResult =
-  | { ok: true; sources: ContextSource[]; usedTokens: number; windowTokens: number | null }
+  | { ok: true; sources: ContextSource[]; groups: ContextGroups; usedTokens: number; windowTokens: number | null }
   | { ok: false; code: "not-found" | "unavailable"; message: string }
 export type SessionStatsResult =
   | {
@@ -66,6 +82,11 @@ export type SessionExportResult =
   | { ok: true; savedTo: string; savedInWorkspace?: { relPath: string } }
   | { ok: false; code: "cancelled" | "not-found" | "io"; message?: string }
 
+// ── storage usage ─────────────────────────────────────────────────────────
+/** 本机存储的四类:会话记录、扩展与组件、缓存、备份。只有聚合字节,没有路径。 */
+export type StorageUsageCategory = "sessions" | "extensions" | "cache" | "backups"
+export type StorageUsage = { total: number; categories: Array<{ id: StorageUsageCategory; bytes: number }> }
+
 // ── runtimes ──────────────────────────────────────────────────────────────
 export type RuntimeId = "libreoffice" | "sensevoice" | "cli" | "wsl"
 export type RuntimeAction = "install" | "update" | "repair" | "open-settings"
@@ -73,6 +94,8 @@ export type RuntimeStatus = {
   id: RuntimeId
   state: "ready" | "missing" | "installing" | "error" | "unsupported"
   version?: string
+  /** 组件包的大小(字节,来自钉版清单);没有钉版文件的组件(命令行工具、WSL)没有。 */
+  bytes?: number
   detail?: string
   progress?: { done: number; total?: number }
   actions: RuntimeAction[]

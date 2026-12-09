@@ -1,4 +1,4 @@
-import { For, Show, createMemo, createSignal } from "solid-js"
+import { For, Show, createMemo, createSignal, type JSX } from "solid-js"
 import {
   RECOVERY_ACTIONS,
   type RecoveryAction,
@@ -8,6 +8,7 @@ import {
 } from "../../shared/recovery"
 import "./recovery-surface.css"
 import { t } from "../i18n"
+import brandMark from "../brand/brand-mark.png"
 
 export function RecoverySurface(props: {
   incident?: RecoveryIncidentWire
@@ -16,6 +17,12 @@ export function RecoverySurface(props: {
   submit: (incident: string, action: RecoveryAction) => Promise<RecoveryActionResult>
   onApplied?: (result: RecoveryActionResult) => void
   presentation?: "boot" | "overlay"
+  /** 窗口内的恢复页:重新渲染出错的那一块(只有界面出错时有)。 */
+  onReload?: () => void
+  /** 窗口内的恢复页:收起并回到首页(出错的那一块多半是当前页面,离开它才能接着用)。 */
+  onHome?: () => void
+  /** 窗口内的恢复页:收起,回到应用(出错的那一块留着自己的提示)。 */
+  onClose?: () => void
 }) {
   const [submitting, setSubmitting] = createSignal<RecoveryAction>()
   const [status, setStatus] = createSignal<string>()
@@ -43,6 +50,14 @@ export function RecoverySurface(props: {
     props.onApplied?.(result)
   }
 
+  // 恢复页的每个动作按钮(平台给的恢复动作与窗口内的「重新加载此区域 / 关闭」)同一个样子:恢复页在设计系统外壳之外
+  // (启动期独立页面也用它),沿用本页自己的按钮样式。
+  const ActionButton = (button: { emphasis: "primary" | "secondary" | "danger"; action?: RecoveryAction; autofocus?: boolean; onClick: () => void; children: JSX.Element }) => (
+    <button type="button" data-action={button.action} data-emphasis={button.emphasis} disabled={!!submitting()} autofocus={button.autofocus} onClick={() => button.onClick()}>
+      {button.children}
+    </button>
+  )
+
   return (
     <section
       class="a-ui a-recovery"
@@ -53,9 +68,7 @@ export function RecoverySurface(props: {
     >
       <div class="a-recovery-shell">
         <header class="a-recovery-brand" aria-label={t("codepuppy.brand.product")}>
-          <span class="a-recovery-mark" aria-hidden="true">
-            α
-          </span>
+          <img class="a-recovery-mark" src={brandMark} alt="" />
           <span>{t("codepuppy.brand.product")}</span>
         </header>
         <main class="a-recovery-main">
@@ -83,25 +96,42 @@ export function RecoverySurface(props: {
                 <div class="a-recovery-actions">
                   <For each={props.incident?.plan.actions ?? []}>
                     {(action, index) => (
-                      <button
-                        type="button"
-                        data-action={action}
-                        data-emphasis={
-                          index() === 0
-                            ? "primary"
-                            : action === RECOVERY_ACTIONS.continueStartup
-                              ? "danger"
-                              : "secondary"
-                        }
-                        disabled={!!submitting()}
+                      <ActionButton
+                        action={action}
+                        emphasis={index() === 0 ? "primary" : action === RECOVERY_ACTIONS.continueStartup ? "danger" : "secondary"}
                         autofocus={index() === 0}
                         onClick={() => void submit(action)}
                       >
                         {actionLabel(action)}
-                      </button>
+                      </ActionButton>
                     )}
                   </For>
                 </div>
+              </Show>
+            </div>
+          </Show>
+          <Show when={props.onReload || props.onHome || props.onClose}>
+            <div class="a-recovery-actions" data-recovery-local>
+              <Show when={props.onReload}>
+                {(reload) => (
+                  <ActionButton emphasis={(props.incident?.plan.actions.length ?? 0) === 0 ? "primary" : "secondary"} onClick={() => reload()()}>
+                    {t("codepuppy.error.reloadRegion")}
+                  </ActionButton>
+                )}
+              </Show>
+              <Show when={props.onHome}>
+                {(home) => (
+                  <ActionButton emphasis="secondary" onClick={() => home()()}>
+                    {t("codepuppy.error.goHome")}
+                  </ActionButton>
+                )}
+              </Show>
+              <Show when={props.onClose}>
+                {(close) => (
+                  <ActionButton emphasis="secondary" onClick={() => close()()}>
+                    {t("codepuppy.common.close")}
+                  </ActionButton>
+                )}
               </Show>
             </div>
           </Show>

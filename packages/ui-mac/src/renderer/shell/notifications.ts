@@ -3,6 +3,8 @@
 // 点击通知回到那个对话。
 import type { CodePuppySettings } from "../../shared/settings-adapters"
 import type { EngineEvent } from "../../shared/engine-types"
+import { t } from "../i18n"
+import { actionVerbKey } from "../codepuppy-ui/permission-verbs"
 
 export type ShellNotification = { kind: "agent" | "permissions" | "errors"; sessionID: string; title: string; body?: string }
 
@@ -14,7 +16,10 @@ export function notificationFor(event: EngineEvent, settings: CodePuppySettings[
     case "session.error":
       return settings.errors ? { kind: "errors", sessionID: event.properties.sessionID, title: "对话出错了", body: event.properties.error.data.message } : undefined
     case "permission.asked":
-      return settings.permissions ? { kind: "permissions", sessionID: event.properties.sessionID, title: "有操作等待你批准", body: event.properties.permission } : undefined
+      // 正文说要做什么(与审批卡同一套人话动词),不露引擎里的动作名(UX-12)。
+      return settings.permissions
+        ? { kind: "permissions", sessionID: event.properties.sessionID, title: "有操作等待你批准", body: t(actionVerbKey(event.properties.permission)) }
+        : undefined
     default:
       return undefined
   }

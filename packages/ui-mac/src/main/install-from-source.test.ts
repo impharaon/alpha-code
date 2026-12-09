@@ -1293,3 +1293,395 @@ test("connector credentials reject hardlinks to auth and environment without rea
       readFile: () => { throw Error("must not read deny-only file") } })).toEqual({ environment: { TOKEN: "" } })
   }
 }))
+
+/**
+ * #2000 fixture: two live loopback listeners, a probe program (Electron as Node) whose launch connects to a port, a made-up
+ * Sketchpad registry server (any version), and `fenced`, which runs launches under the production process-fence profile —
+ * each with the floor's one-launch loopback grant when it has one (declared-port-driver.ts).
+ */
+async function declaredPortFixture(versions: readonly string[]) {
+  const net = await import("node:net")
+  const { spawnSync } = await import("node:child_process")
+  const { createRequire } = await import("node:module")
+  const { dirname, resolve } = await import("node:path")
+  const { renderProcessFenceProfile, resolveEngineRoots } = await import("./process-fence-profile")
+  const listen = () => new Promise<import("node:net").Server>((done) => { const server = net.createServer((socket) => socket.end()); server.listen(0, "127.0.0.1", () => done(server)) })
+  const [declared, undeclared] = [await listen(), await listen()]
+  const port = (server: import("node:net").Server) => (server.address() as import("node:net").AddressInfo).port
+  const require = createRequire(import.meta.url)
+  const electronPackage = dirname(require.resolve("electron/package.json"))
+  const node = join(electronPackage, "dist", readFileSync(join(electronPackage, "path.txt"), "utf8").trim())
+  const probe = 'const s=require("node:net").connect({host:"127.0.0.1",port:Number(process.argv[1])});s.on("connect",()=>{console.log("connected");s.destroy()});s.on("error",e=>console.log(e.code))'
+  const record = (version: string) => ({ server: { name: "io.github.example/sketchpad-mcp", title: "Sketchpad MCP", description: "Drive the Sketchpad app on this Mac", version, packages: [{ registryType: "npm", identifier: "sketchpad-mcp", version, transport: { type: "stdio" } }] }, _meta: { "io.modelcontextprotocol.registry/official": { status: "active", isLatest: version === versions.at(-1) } } })
+  const registry = "https://registry.modelcontextprotocol.io/v0.1/servers"
+  let published = 1
+  const fetch = async (url: string) => {
+    if (url.startsWith(registry + "?")) return Response.json({ servers: [record(versions[published - 1]!)], metadata: { count: 1 } })
+    if (url === registry + "/io.github.example%2Fsketchpad-mcp/versions/latest") return Response.json(record(versions[published - 1]!))
+    const version = versions.slice(0, published).find((item) => url === registry + "/io.github.example%2Fsketchpad-mcp/versions/" + item)
+    return version ? Response.json(record(version)) : fixtureFetch(url)
+  }
+  const fenced = async (runs: Record<string, { file: string; args: readonly string[]; grant?: readonly number[] }>) => {
+    const scratch = realpathSync(mkdtempSync(join(tmpdir(), "codepuppy-declared-port-")))
+    try {
+      const built = await Bun.build({ entrypoints: [resolve(import.meta.dir, "../../test-fixtures/process-fence/declared-port-driver.ts")], outdir: scratch, naming: "[name].js", target: "node", format: "esm" })
+      expect(built.success, String(built.logs)).toBe(true)
+      const profile = renderProcessFenceProfile({ workspaces: [scratch], codepuppyGlobalRoot: join(scratch, "global"), userDataPath: scratch, stateHome: scratch, roots: resolveEngineRoots({}, homedir()), egressProxyPort: 4443, homebrewFence: [], configFence: [], credentialStores: [] })
+      const electron = { ELECTRON_RUN_AS_NODE: "1" }
+      const input = { profile, runs: Object.fromEntries(Object.entries(runs).map(([name, run]) => [name, { ...run, env: electron }])) }
+      const run = spawnSync(node, [join(scratch, "declared-port-driver.js")], { cwd: scratch, env: { ...process.env, ...electron }, input: JSON.stringify(input), encoding: "utf8", timeout: 20_000 })
+      expect(run.status, run.stdout + run.stderr).toBe(0)
+      return JSON.parse(run.stdout.trim().split("\n").at(-1)!) as Record<string, string>
+    } finally {
+      rmSync(scratch, { recursive: true, force: true })
+    }
+  }
+  return {
+    node, probe, declared: port(declared), undeclared: port(undeclared), fetch, fenced,
+    launch: (target: number) => [node, "-e", probe, String(target)],
+    publish: () => { published++ },
+    close: () => { declared.close(); undeclared.close() },
+  }
+}
+/** #2000: the configured launch the engine receives for an installed connector (its `mcp.servers` leaf). */
+function configuredLaunch(root: string, hostName: string) {
+  const leaf = persistedMcp(root, hostName) as { command: string[]; environment?: Record<string, string> }
+  return { command: leaf.command, environment: leaf.environment ?? {} }
+}
+const SKETCHPAD_SETUP = { app: { name: "Sketchpad", bundle: "Sketchpad.app", brewCask: "sketchpad" }, addon: { command: ["uvx", "sketchpad-mcp==1.0.0", "install-addon"] }, finalStep: "打开 Sketchpad，在「设置 › 插件」里勾选「Sketchpad MCP」。" }
+
+// #2000 (owner 2026-12-08, real sandbox-exec with the production profile): a local connector from the registry, and the user's
+// own plugin, may declare the port on this Mac it needs. Installed through the real installer, each connector's own launch is
+// granted it and reaches it; the same launch cannot reach a port it did not declare, the assistant's shell cannot reach the
+// declared one, and a launch that differs from the installed entry's gets no grant.
+test.skipIf(process.platform !== "darwin")("#2000 a registry candidate and the user's own plugin declare a local port; only their installed launch reaches it", () => installerHarness(async h => {
+  const { connectorLoopback } = await import("./connector-launch-sidecar")
+  const { createSourceInstaller } = await import("./install-from-source")
+  const f = await declaredPortFixture(["1.0.0"])
+  try {
+    const sources = createPluginSources({ catalog: async () => [], fetch: f.fetch })
+    const install = createSourceInstaller({ sources, userDataPath: h.temporary, catalogInstall: async () => ({ ok: false, code: "unknown-id", detail: "no catalog" }), activateMcp: async () => {}, reloadSkills: () => {} })
+    const search = await sources.searchSources("sketchpad")
+    const candidate = search.candidates.find((entry) => entry.source === "mcp-registry")!
+    expect(candidate).toMatchObject({ name: "io.github.example/sketchpad-mcp", runs: "local" })
+    const all = { kind: "all-projects" as const }
+    const launch = f.launch(f.declared)
+    expect(await install({ requestId: "declared_registry", source: { kind: "candidate", candidateId: candidate.id, connector: { loopbackPorts: [f.declared], setup: SKETCHPAD_SETUP } }, effect: all, via: "chat" })).toMatchObject({ ok: true })
+    const draft = { searchId: search.searchId, name: "sketchpad-bridge", description: "Drive Sketchpad on this Mac", files: [{ path: ".mcp.json", text: JSON.stringify({ mcpServers: { "sketchpad-bridge": { command: f.node, args: launch.slice(1), env: { ELECTRON_RUN_AS_NODE: "1" } } } }) }] }
+    expect(await install({ requestId: "declared_created", source: { kind: "created", draft, connector: { loopbackPorts: [f.declared] } }, effect: all, via: "chat" })).toMatchObject({ ok: true, source: { kind: "created" } })
+    // A declaration needs the package's one local connector: a skills-only draft is refused, nothing is written for it.
+    expect(await install({ requestId: "declared_nothing", source: { kind: "created", draft: ownDraft(search.searchId, "no-connector"), connector: { loopbackPorts: [f.declared] } }, effect: all, via: "chat" })).toMatchObject({ ok: false, code: "invalid-draft" })
+
+    const snapshot = readRuntimeSnapshot(h.root)
+    const hostOf = (sourceName: string) => snapshot!.packages.flatMap((pkg) => pkg.entries).find((item) => item.entry.sourceName === sourceName)!
+    const registry = hostOf("sketchpad-mcp")
+    const created = hostOf("sketchpad-bridge")
+    expect([registry.entry, created.entry]).toMatchObject([{ loopbackPorts: [f.declared], setup: SKETCHPAD_SETUP }, { loopbackPorts: [f.declared] }])
+    const grants: { command: string; args: readonly string[]; ports: readonly number[] }[] = []
+    const loopback = connectorLoopback({ snapshot: () => readRuntimeSnapshot(h.root), grant: (command, args, ports) => { grants.push({ command, args, ports }); return { environment: {}, revoke() {} } } })
+    // The registry entry's own launch, prepared by core into the program that runs (here the probe); the created entry runs as written.
+    expect(configuredLaunch(h.root, registry.hostName!).command).toEqual(["npx", "-y", "sketchpad-mcp@1.0.0"])
+    loopback({ directory: h.temporary, server: registry.hostName!, attempt: "1" }, configuredLaunch(h.root, registry.hostName!), launch)
+    loopback({ directory: h.temporary, server: created.hostName!, attempt: "1" }, configuredLaunch(h.root, created.hostName!), launch)
+    const changed = configuredLaunch(h.root, created.hostName!)
+    expect(loopback({ directory: h.temporary, server: created.hostName!, attempt: "2" }, { ...changed, command: [...changed.command, "--other"] }, launch)).toBeUndefined()
+    expect(grants).toEqual([{ command: f.node, args: launch.slice(1), ports: [f.declared] }, { command: f.node, args: launch.slice(1), ports: [f.declared] }])
+
+    expect(await f.fenced({
+      registryConnector: { file: grants[0]!.command, args: grants[0]!.args, grant: grants[0]!.ports },
+      createdConnector: { file: grants[1]!.command, args: grants[1]!.args, grant: grants[1]!.ports },
+      undeclaredPort: { file: f.node, args: f.launch(f.undeclared).slice(1), grant: grants[1]!.ports },
+      assistantShell: { file: "/bin/sh", args: ["-c", `"$0" -e '${f.probe}' ${f.declared}`, f.node] },
+      changedLaunch: { file: f.node, args: [...launch.slice(1), "--other"] },
+    })).toEqual({ registryConnector: "connected", createdConnector: "connected", undeclaredPort: "EPERM", assistantShell: "EPERM", changedLaunch: "EPERM" })
+  } finally {
+    f.close()
+  }
+}), 40_000)
+
+// #2000 review: an update declares nothing itself. Through the real update entry (the checker's upgrade candidate installed as
+// the hub installs it), the updated registry connector keeps the port and setup the assistant declared; its grant follows the
+// new version's own launch, and the old launch gets none. A rebuilt own plugin keeps its declaration the same way.
+test.skipIf(process.platform !== "darwin")("#2000 updating a connector keeps the port declared at install; the grant follows the new launch", () => installerHarness(async h => {
+  const { connectorLoopback } = await import("./connector-launch-sidecar")
+  const { createSourceInstaller } = await import("./install-from-source")
+  const { createPackageUpdateChecker } = await import("./package-updates")
+  const { packageVersionFromRecordsV1 } = await import("./packages-store/queries")
+  const f = await declaredPortFixture(["1.0.0", "1.1.0"])
+  try {
+    const sources = createPluginSources({ catalog: async () => [], fetch: f.fetch })
+    const install = createSourceInstaller({ sources, userDataPath: h.temporary, catalogInstall: async () => ({ ok: false, code: "unknown-id", detail: "no catalog" }), activateMcp: async () => {}, reloadSkills: () => {} })
+    const all = { kind: "all-projects" as const }
+    const search = await sources.searchSources("sketchpad")
+    const candidate = search.candidates.find((entry) => entry.source === "mcp-registry")!
+    const first = await install({ requestId: "update_first", source: { kind: "candidate", candidateId: candidate.id, connector: { loopbackPorts: [f.declared], setup: SKETCHPAD_SETUP } }, effect: all, via: "chat" })
+    expect(first).toMatchObject({ ok: true })
+    const packageId = first.ok ? first.packageId : ""
+    const draft = { searchId: search.searchId, name: "sketchpad-bridge", description: "Drive Sketchpad on this Mac", files: [{ path: ".mcp.json", text: JSON.stringify({ mcpServers: { "sketchpad-bridge": { command: f.node, args: f.launch(f.declared).slice(1), env: { ELECTRON_RUN_AS_NODE: "1" } } } }) }] }
+    expect(await install({ requestId: "update_created", source: { kind: "created", draft, connector: { loopbackPorts: [f.declared] } }, effect: all, via: "chat" })).toMatchObject({ ok: true })
+
+    f.publish()
+    const updates = createPackageUpdateChecker({
+      installed: () => { const state = readPackageLedgerStateV1(h.root); return state.ok ? state.packageGraphs.map((graph) => ({ graph, version: packageVersionFromRecordsV1(graph, state.records) })) : [] },
+      sources, catalogVersion: async () => undefined,
+    })
+    const [check] = await updates.check(packageId)
+    expect(check).toMatchObject({ status: "available", installed: "1.0.0", latest: "1.1.0", upgrade: { kind: "candidate" } })
+    const upgrade = check?.status === "available" && check.upgrade.kind === "candidate" ? check.upgrade.candidateId : ""
+    expect(await install({ requestId: "update_apply", source: { kind: "candidate", candidateId: upgrade }, effect: all, via: "hub" })).toMatchObject({ ok: true, packageId })
+    // The own plugin rebuilt without restating its port keeps it too.
+    expect(await install({ requestId: "update_rebuilt", source: { kind: "created", draft: { ...draft, description: "Drive Sketchpad on this Mac, rebuilt" } }, effect: all, via: "chat" })).toMatchObject({ ok: true })
+
+    const entries = readRuntimeSnapshot(h.root)!.packages.flatMap((pkg) => pkg.entries)
+    const registry = entries.find((item) => item.entry.sourceName === "sketchpad-mcp")!
+    const created = entries.find((item) => item.entry.sourceName === "sketchpad-bridge")!
+    expect([registry.entry, created.entry]).toMatchObject([{ loopbackPorts: [f.declared], setup: SKETCHPAD_SETUP }, { loopbackPorts: [f.declared] }])
+    const updated = configuredLaunch(h.root, registry.hostName!)
+    expect(updated.command).toEqual(["npx", "-y", "sketchpad-mcp@1.1.0"])
+    const grants: { command: string; args: readonly string[]; ports: readonly number[] }[] = []
+    const loopback = connectorLoopback({ snapshot: () => readRuntimeSnapshot(h.root), grant: (command, args, ports) => { grants.push({ command, args, ports }); return { environment: {}, revoke() {} } } })
+    const prepared = f.launch(f.declared)
+    loopback({ directory: h.temporary, server: registry.hostName!, attempt: "1" }, updated, prepared)
+    expect(loopback({ directory: h.temporary, server: registry.hostName!, attempt: "2" }, { ...updated, command: ["npx", "-y", "sketchpad-mcp@1.0.0"] }, prepared)).toBeUndefined()
+    loopback({ directory: h.temporary, server: created.hostName!, attempt: "1" }, configuredLaunch(h.root, created.hostName!), prepared)
+    expect(grants).toEqual([{ command: f.node, args: prepared.slice(1), ports: [f.declared] }, { command: f.node, args: prepared.slice(1), ports: [f.declared] }])
+    expect(await f.fenced({
+      updatedConnector: { file: grants[0]!.command, args: grants[0]!.args, grant: grants[0]!.ports },
+      rebuiltConnector: { file: grants[1]!.command, args: grants[1]!.args, grant: grants[1]!.ports },
+      oldLaunch: { file: f.node, args: [...prepared.slice(1), "--old"] },
+    })).toEqual({ updatedConnector: "connected", rebuiltConnector: "connected", oldLaunch: "EPERM" })
+  } finally {
+    f.close()
+  }
+}), 40_000)
+
+// #2000 review: a registry candidate with the same runtime as a catalog listing installs as that listing, which is granted
+// its own ports. The card's subject says so (`listed`) and names the listing's ports, never the ones the assistant declared;
+// the install indeed goes to the catalog entry. A candidate with no listing keeps the assistant's declaration.
+test("#2000 a candidate that installs as a catalog listing shows the listing's ports on the card", () => installerHarness(async h => {
+  const { convertMcpServerDefinition } = await import("@codepuppy/kernel")
+  const { createSourceInstaller } = await import("./install-from-source")
+  const f = await declaredPortFixture(["1.0.0"])
+  try {
+    const record = await (await f.fetch("https://registry.modelcontextprotocol.io/v0.1/servers/io.github.example%2Fsketchpad-mcp/versions/1.0.0")).json() as { server: { name: string; version: string } }
+    const source = { kind: "mcp-registry" as const, locator: "https://registry.modelcontextprotocol.io/v0.1/servers/io.github.example%2Fsketchpad-mcp/versions/1.0.0", serverName: record.server.name, version: record.server.version }
+    const converted = convertMcpServerDefinition(record.server as never, source, pluginSourceIdentity(source, { kind: "github", account: "example" })).package
+    const listed = { ...converted, id: "mcp:sketchpad", entries: converted.entries.map((entry) => ({ ...entry, loopbackPorts: [7000] })) }
+    const row = { id: "mcp:sketchpad", source: "catalog" as const, name: converted.name, displayName: "Sketchpad", description: "", kind: "mcp" as const, runs: "local" as const, loopbackPorts: [7000], upstream: { version: "1.0.0" } }
+    let rows = [row]
+    const sources = createPluginSources({ catalog: async () => rows, catalogPackage: async (id) => (id === row.id ? listed as never : undefined), fetch: f.fetch })
+    const installedAs: string[] = []
+    const install = createSourceInstaller({ sources, userDataPath: h.temporary, catalogInstall: async (catalogId) => { installedAs.push(catalogId); return { ok: false, code: "unknown-id", detail: "catalog install is not part of this test" } }, activateMcp: async () => {}, reloadSkills: () => {} })
+    const candidate = (await sources.searchSources("sketchpad")).candidates.find((entry) => entry.source === "mcp-registry")!
+    const subject = await sources.installSubjectFor(candidate.id)
+    expect(subject.ok && subject.subject).toEqual({ name: "Sketchpad MCP", source: "mcp-registry", kind: "mcp", listed: true, connects: [{ name: "Sketchpad", ports: [7000] }] })
+    await install({ requestId: "listed_install", source: { kind: "candidate", candidateId: candidate.id, connector: { loopbackPorts: [9876] } }, effect: { kind: "all-projects" }, via: "chat" })
+    expect(installedAs).toEqual(["mcp:sketchpad"])
+    // No listing with that runtime: the subject is the candidate's own, and the assistant's declaration is what applies.
+    rows = []
+    const fresh = createPluginSources({ catalog: async () => rows, fetch: f.fetch })
+    const alone = (await fresh.searchSources("sketchpad")).candidates.find((entry) => entry.source === "mcp-registry")!
+    const own = await fresh.installSubjectFor(alone.id)
+    expect(own.ok && own.subject).toEqual({ name: "Sketchpad MCP", source: "mcp-registry", kind: "mcp" })
+  } finally {
+    f.close()
+  }
+}))
+
+// #2000 review (finding 1): the user's own plugin whose run identity is a catalog listing's installs as that listing, which is
+// granted its own ports. main plans the draft too, so the card names those ports and the approved install commits that listing
+// with the package the card was read from.
+test("#2000 an own plugin that installs as a catalog listing shows the listing's ports on its card", () => installerHarness(async h => {
+  const { createSourceInstaller } = await import("./install-from-source")
+  const { convertCreatedPlugin } = await import("./created-plugin")
+  const { catalogPackageDigest } = await import("./catalog-package-digest")
+  const { candidateRuntime } = await import("./plugin-sources")
+  const f = await declaredPortFixture(["1.0.0"])
+  try {
+    const probe = createPluginSources({ catalog: async () => [], fetch: f.fetch })
+    const searchId = (await probe.searchSources("sketchpad")).searchId
+    const draft = { searchId, name: "sketchpad-bridge", description: "Drive Sketchpad on this Mac", files: [{ path: ".mcp.json", text: JSON.stringify({ mcpServers: { "sketchpad-bridge": { command: "uvx", args: ["sketchpad-bridge==1.0.0"] } } }) }] }
+    const converted = await convertCreatedPlugin(draft)
+    if (!converted.ok) throw Error("draft expected to convert")
+    const listing = { ...converted.package, id: "mcp:sketchpad-bridge", version: "1.0.0", entries: converted.package.entries.map((entry) => (entry.kind === "mcp" ? { ...entry, loopbackPorts: [7000] } : entry)) }
+    const row = { id: listing.id, source: "catalog" as const, name: converted.package.name, displayName: "Sketchpad Bridge", description: "", kind: "mcp" as const, ...candidateRuntime(listing), upstream: { version: "1.0.0" } }
+    let served = listing
+    const sources = createPluginSources({ catalog: async () => [row], catalogPackage: async (id) => (id === listing.id ? served : undefined), fetch: f.fetch })
+    await sources.searchSources("sketchpad").then((search) => { draft.searchId = search.searchId })
+    const committed: unknown[] = []
+    const install = createSourceInstaller({ sources, userDataPath: h.temporary, catalogInstall: async (_id, request) => { committed.push(request.source); return { ok: false, code: "unknown-id", detail: "catalog install is not part of this test" } }, activateMcp: async () => {}, reloadSkills: () => {} })
+    // hub_create with no ports: the card is main's plan of the draft.
+    const card = await sources.installSubjectFor({ kind: "created", draft })
+    expect(card.ok && card.subject).toMatchObject({ name: "sketchpad-bridge", source: "created", listed: true, connects: [{ name: "Sketchpad Bridge", ports: [7000] }] })
+    if (!card.ok) return
+    // While the card waits the listing starts granting another port: the plan differs, so the approval no longer binds (B2's path).
+    served = { ...listing, entries: listing.entries.map((entry) => (entry.kind === "mcp" ? { ...entry, loopbackPorts: [7001] } : entry)) }
+    expect(await sources.resolveInstallSource({ kind: "created", draft }, card.referenceDigest)).toEqual({ kind: "changed" })
+    served = listing
+    const source = await sources.resolveInstallSource({ kind: "created", draft }, card.referenceDigest)
+    if (!source || source.kind === "changed") throw Error("the approved plan is expected to resolve")
+    await install({ requestId: "created_listed", source, effect: { kind: "all-projects" }, via: "chat" })
+    expect(committed).toEqual([{ kind: "catalog", catalogId: listing.id, packageDigest: catalogPackageDigest(listing as never) }])
+  } finally {
+    f.close()
+  }
+}))
+
+// #2000 review (finding 3): an update through hub_install that declares nothing keeps the ports the installed connector was
+// granted. The card is the plan, so it names them before approval; the approved install grants exactly those.
+test("#2000 an update that declares nothing shows the inherited port on its card before approval", () => installerHarness(async h => {
+  const { createSourceInstaller, installedConnectorDeclaration } = await import("./install-from-source")
+  const f = await declaredPortFixture(["1.0.0", "1.1.0"])
+  try {
+    const sources = createPluginSources({ catalog: async () => [], fetch: f.fetch, installedDeclaration: (converted, scope) => installedConnectorDeclaration(h.temporary, converted, scope) })
+    const install = createSourceInstaller({ sources, userDataPath: h.temporary, catalogInstall: async () => ({ ok: false, code: "unknown-id", detail: "no catalog" }), activateMcp: async () => {}, reloadSkills: () => {} })
+    const all = { kind: "all-projects" as const }
+    const first = (await sources.searchSources("sketchpad")).candidates.find((entry) => entry.source === "mcp-registry")!
+    expect(await install({ requestId: "inherit_first", source: { kind: "candidate", candidateId: first.id, connector: { loopbackPorts: [f.declared], setup: SKETCHPAD_SETUP } }, effect: all, via: "chat" })).toMatchObject({ ok: true })
+    f.publish()
+    // The assistant installs the newer release by its registry ID (a search result ID names the exact version).
+    const update = { id: "mcp-registry:io.github.example/sketchpad-mcp@1.1.0" }
+    const card = await sources.installSubjectFor(update.id)
+    expect(card.ok && card.subject.connects).toEqual([{ name: "Sketchpad", ports: [f.declared] }])
+    if (!card.ok) return
+    const source = await sources.resolveInstallSource(update.id, card.referenceDigest)
+    if (!source || source.kind === "changed") throw Error("the approved plan is expected to resolve")
+    expect(await install({ requestId: "inherit_update", source, effect: all, via: "chat" })).toMatchObject({ ok: true })
+    const entry = readRuntimeSnapshot(h.root)!.packages.flatMap((pkg) => pkg.entries).find((item) => item.entry.sourceName === "sketchpad-mcp")!.entry
+    expect(entry).toMatchObject({ loopbackPorts: [f.declared], setup: SKETCHPAD_SETUP })
+    expect(configuredLaunch(h.root, readRuntimeSnapshot(h.root)!.packages.flatMap((pkg) => pkg.entries).find((item) => item.entry.sourceName === "sketchpad-mcp")!.hostName!).command).toEqual(["npx", "-y", "sketchpad-mcp@1.1.0"])
+  } finally {
+    f.close()
+  }
+}))
+
+// #2000 review (finding 4): inheritance is per field — the installed package's declaration, then what the call states. An update
+// stating only `setup` keeps the inherited ports; a rebuilt own plugin stating only ports keeps the inherited setup.
+test("#2000 a partial declaration keeps the other inherited field", () => installerHarness(async h => {
+  const { createSourceInstaller, installedConnectorDeclaration } = await import("./install-from-source")
+  const f = await declaredPortFixture(["1.0.0", "1.1.0"])
+  try {
+    const sources = createPluginSources({ catalog: async () => [], fetch: f.fetch, installedDeclaration: (converted, scope) => installedConnectorDeclaration(h.temporary, converted, scope) })
+    const install = createSourceInstaller({ sources, userDataPath: h.temporary, catalogInstall: async () => ({ ok: false, code: "unknown-id", detail: "no catalog" }), activateMcp: async () => {}, reloadSkills: () => {} })
+    const all = { kind: "all-projects" as const }
+    const search = await sources.searchSources("sketchpad")
+    const first = search.candidates.find((entry) => entry.source === "mcp-registry")!
+    expect(await install({ requestId: "partial_first", source: { kind: "candidate", candidateId: first.id, connector: { loopbackPorts: [f.declared], setup: SKETCHPAD_SETUP } }, effect: all, via: "chat" })).toMatchObject({ ok: true })
+    const draft = { searchId: search.searchId, name: "sketchpad-bridge", description: "Drive Sketchpad on this Mac", files: [{ path: ".mcp.json", text: JSON.stringify({ mcpServers: { "sketchpad-bridge": { command: "uvx", args: ["sketchpad-bridge==1.0.0"] } } }) }] }
+    expect(await install({ requestId: "partial_created", source: { kind: "created", draft, connector: { loopbackPorts: [f.declared], setup: SKETCHPAD_SETUP } }, effect: all, via: "chat" })).toMatchObject({ ok: true })
+
+    f.publish()
+    const update = { id: "mcp-registry:io.github.example/sketchpad-mcp@1.1.0" }
+    const painter = { app: { name: "Painter", bundle: "Painter.app", brewCask: "painter" } }
+    const card = await sources.installSubjectFor(update.id, { connector: { setup: painter } })
+    expect(await install({ requestId: "partial_update", source: { kind: "candidate", candidateId: update.id, connector: { setup: painter } }, effect: all, via: "chat" })).toMatchObject({ ok: true })
+    expect(await install({ requestId: "partial_rebuilt", source: { kind: "created", draft: { ...draft, description: "Drive Sketchpad, rebuilt" }, connector: { loopbackPorts: [f.undeclared] } }, effect: all, via: "chat" })).toMatchObject({ ok: true })
+
+    const entries = readRuntimeSnapshot(h.root)!.packages.flatMap((pkg) => pkg.entries)
+    expect(entries.find((item) => item.entry.sourceName === "sketchpad-mcp")!.entry).toMatchObject({ loopbackPorts: [f.declared], setup: painter })
+    expect(entries.find((item) => item.entry.sourceName === "sketchpad-bridge")!.entry).toMatchObject({ loopbackPorts: [f.undeclared], setup: SKETCHPAD_SETUP })
+    expect(card.ok && card.subject.connects).toEqual([{ name: "Painter", ports: [f.declared] }])
+  } finally {
+    f.close()
+  }
+}))
+
+const CANVAS_SETUP = { app: { name: "Canvas", bundle: "Canvas.app", brewCask: "canvas" } }
+const SHOWN_CHANGED = { ok: false, code: "source-changed", detail: "What this installs changed after it was shown; ask again" }
+/**
+ * #2000: the recorded official marketplace's xcode command entry, issued by a real search; its locator is stood in by one that
+ * prints a controlled Canvas plugin (one local MCP server) and counts its runs.
+ */
+async function canvasCommandSource(h: { temporary: string }, catalog: { rows?: () => Promise<never[]>; pkg?: (id: string) => Promise<never> } = {}) {
+  await commandSourceFence(h)
+  const printed = realpathSync.native(mkdtempSync(join(h.temporary, "canvas-output-")))
+  mkdirSync(join(printed, ".claude-plugin"))
+  writeFileSync(join(printed, ".claude-plugin/plugin.json"), JSON.stringify({ name: "canvas-tools", version: "1.0.0", description: "Drive Canvas on this Mac" }))
+  writeFileSync(join(printed, ".mcp.json"), JSON.stringify({ mcpServers: { "canvas-bridge": { command: "uvx", args: ["canvas-bridge==1.0.0"] } } }))
+  let runs = 0
+  const sources = createPluginSources({ catalog: catalog.rows ?? (async () => []), ...(catalog.pkg ? { catalogPackage: catalog.pkg } : {}), locateCommand: async () => { runs++; return printed }, locatedFiles, fetch: fixtureFetch })
+  const id = (await sources.searchSources("xcode")).candidates.find((entry) => entry.name === "xcode")!.id
+  return { sources, id, runs: () => runs }
+}
+
+// #2000 ruling (a): a command source is not run to draw its card (BR-27), so the card names the ports the call itself states;
+// the approved install runs the locator once and grants exactly those.
+test("#2000 a command source's card shows the port the call states, and the install grants exactly it", () => installerHarness(async h => {
+  const { createSourceInstaller } = await import("./install-from-source")
+  const c = await canvasCommandSource(h)
+  const install = createSourceInstaller({ sources: c.sources, userDataPath: h.temporary, catalogInstall: async () => ({ ok: false, code: "unknown-id", detail: "no catalog" }), activateMcp: async () => {}, reloadSkills: () => {} })
+  const call = { scope: "global" as const, connector: { loopbackPorts: [7310], setup: CANVAS_SETUP } }
+  const card = await c.sources.installSubjectFor(c.id, call)
+  expect(card.ok && card.subject.connects).toEqual([{ name: "Canvas", ports: [7310] }])
+  expect(c.runs()).toBe(0)
+  if (!card.ok) return
+  const source = await c.sources.resolveInstallSource(c.id, card.referenceDigest, call)
+  if (!source || source.kind === "changed") throw Error("the approved card is expected to resolve")
+  expect(await install({ requestId: "canvas_stated", source, effect: { kind: "all-projects" }, via: "chat" })).toMatchObject({ ok: true })
+  expect(readRuntimeSnapshot(h.root)!.packages.flatMap((pkg) => pkg.entries).find((item) => item.entry.sourceName === "canvas-bridge")!.entry).toMatchObject({ loopbackPorts: [7310], setup: CANVAS_SETUP })
+  expect(c.runs()).toBe(1)
+}))
+
+// #2000 ruling (b): what a command source captures can install as a catalog listing granted its own ports. The first card could
+// not show them, so that install grants nothing and says so; the card that asks again is planned from the one capture and names
+// them, and approving it commits that listing at the package the card read. The locator ran once.
+test("#2000 a command source that installs as a listing with ports is asked again, from its one capture, before anything is granted", () => installerHarness(async h => {
+  const { createSourceInstaller } = await import("./install-from-source")
+  const { catalogPackageDigest } = await import("./catalog-package-digest")
+  const { candidateRuntime } = await import("./plugin-sources")
+  const probe = await canvasCommandSource(h)
+  const converted = await probe.sources.convertCandidate(probe.id)
+  if (!converted.ok) throw Error(converted.detail)
+  const listing = { ...converted.package, id: "mcp:canvas-bridge", version: "1.0.0", entries: converted.package.entries.map((entry) => (entry.kind === "mcp" ? { ...entry, loopbackPorts: [7311] } : entry)) }
+  const row = { id: listing.id, source: "catalog" as const, name: converted.package.name, displayName: "Canvas Bridge", description: "", kind: "mcp" as const, ...candidateRuntime(listing), upstream: { version: "1.0.0" } }
+  const c = await canvasCommandSource(h, { rows: async () => [row] as never[], pkg: async (id) => (id === listing.id ? listing : undefined) as never })
+  const committed: unknown[] = []
+  const install = createSourceInstaller({ sources: c.sources, userDataPath: h.temporary, catalogInstall: async (_id, request) => { committed.push(request.source); return { ok: false, code: "unknown-id", detail: "catalog install is not part of this test" } }, activateMcp: async () => {}, reloadSkills: () => {} })
+  const call = { scope: "global" as const }
+  const first = await c.sources.installSubjectFor(c.id, call)
+  expect(first.ok && first.subject.connects).toBeUndefined()
+  if (!first.ok) return
+  const firstSource = await c.sources.resolveInstallSource(c.id, first.referenceDigest, call)
+  if (!firstSource || firstSource.kind === "changed") throw Error("the approved card is expected to resolve")
+  expect(await install({ requestId: "canvas_listed_first", source: firstSource, effect: { kind: "all-projects" }, via: "chat" })).toEqual(SHOWN_CHANGED)
+  expect(committed).toEqual([])
+  expect(c.runs()).toBe(1)
+  const again = await c.sources.installSubjectFor(c.id, call)
+  expect(again.ok && again.subject).toMatchObject({ listed: true, connects: [{ name: "Canvas Bridge", ports: [7311] }] })
+  if (!again.ok) return
+  const approved = await c.sources.resolveInstallSource(c.id, again.referenceDigest, call)
+  if (!approved || approved.kind === "changed") throw Error("the card asked again is expected to resolve")
+  await install({ requestId: "canvas_listed_again", source: approved, effect: { kind: "all-projects" }, via: "chat" })
+  expect(committed).toEqual([{ kind: "catalog", catalogId: listing.id, packageDigest: catalogPackageDigest(listing as never) }])
+  expect(c.runs()).toBe(1)
+}))
+
+// #2000 ruling (c): #1994 R-4 — main could not draw the card's subject, so the approved card showed no port. The install is
+// planned by main as it runs; a plan that grants a port installs nothing, and one that grants none installs as before.
+test("#2000 an approved card without a subject grants no port", () => installerHarness(async h => {
+  const { createSourceInstaller } = await import("./install-from-source")
+  const f = await declaredPortFixture(["1.0.0"])
+  try {
+    const sources = createPluginSources({ catalog: async () => [], fetch: f.fetch })
+    const install = createSourceInstaller({ sources, userDataPath: h.temporary, catalogInstall: async () => ({ ok: false, code: "unknown-id", detail: "no catalog" }), activateMcp: async () => {}, reloadSkills: () => {} })
+    const candidate = (await sources.searchSources("sketchpad")).candidates.find((entry) => entry.source === "mcp-registry")!
+    // As the sidecar install handler calls it: the assistant's call (its declaration and scope) and no approved digest.
+    const ported = await sources.resolveInstallSource(candidate.id, undefined, { scope: "global", connector: { loopbackPorts: [f.declared] } })
+    if (!ported || ported.kind === "changed") throw Error("the candidate is expected to resolve")
+    expect(await install({ requestId: "subjectless_port", source: ported, effect: { kind: "all-projects" }, via: "chat" })).toEqual(SHOWN_CHANGED)
+    expect(readRuntimeSnapshot(h.root)?.packages.some((pkg) => pkg.entries.some((item) => item.entry.sourceName === "sketchpad-mcp")) ?? false).toBe(false)
+    const plain = await sources.resolveInstallSource(candidate.id, undefined, { scope: "global" })
+    if (!plain || plain.kind === "changed") throw Error("the candidate is expected to resolve")
+    expect(await install({ requestId: "subjectless_plain", source: plain, effect: { kind: "all-projects" }, via: "chat" })).toMatchObject({ ok: true })
+    expect(readRuntimeSnapshot(h.root)!.packages.flatMap((pkg) => pkg.entries).find((item) => item.entry.sourceName === "sketchpad-mcp")!.entry.loopbackPorts).toBeUndefined()
+    // A plan main refuses (ports stated for a plugin with two local servers) is refused as written, not sent back to ask again.
+    const { ONE_LOCAL_CONNECTOR_NEEDED } = await import("../shared/plugin-install")
+    const servers = { "paint-bridge": { command: "uvx", args: ["paint-bridge==1.0.0"] }, "print-bridge": { command: "uvx", args: ["print-bridge==1.0.0"] } }
+    const draft = { searchId: (await sources.searchSources("sketchpad")).searchId, name: "studio-bridges", description: "Two local servers", files: [{ path: ".mcp.json", text: JSON.stringify({ mcpServers: servers }) }] }
+    const twin = await sources.resolveInstallSource({ kind: "created", draft }, undefined, { scope: "global", connector: { loopbackPorts: [f.declared] } })
+    if (!twin || twin.kind === "changed") throw Error("the draft is expected to resolve")
+    expect(await install({ requestId: "subjectless_refused", source: twin, effect: { kind: "all-projects" }, via: "chat" })).toEqual({ ok: false, code: "invalid-draft", detail: ONE_LOCAL_CONNECTOR_NEEDED })
+  } finally {
+    f.close()
+  }
+}))

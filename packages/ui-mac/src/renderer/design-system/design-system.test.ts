@@ -38,6 +38,12 @@ describe("快捷键", () => {
     expect(comboFromEvent(key("k", { ctrlKey: true }), false)).toBe("Mod+K")
     expect(comboFromEvent(key("Shift", { shiftKey: true }), true)).toBeNull()
   })
+  test("#2000 ⌥ 组合录成物理键位:macOS 上 ⌥A 打出 å、⌥E 是死键,录下来是 Alt+A / Alt+E", () => {
+    expect(comboFromEvent({ ...key("å", { altKey: true }), code: "KeyA" }, true)).toBe("Alt+A")
+    expect(comboFromEvent({ ...key("Dead", { altKey: true }), code: "KeyE" }, true)).toBe("Alt+E")
+    expect(comboFromEvent({ ...key("≥", { altKey: true }), code: "Period" }, true)).toBe("Alt+.")
+    expect(comboFromEvent({ ...key("Enter", { metaKey: true }), code: "Enter" }, true)).toBe("Mod+Enter")
+  })
   test("显示按平台换键帽;冲突返回占用者名称", () => {
     expect(shortcutKeys("Shift+Mod+Enter", true)).toEqual(["⌘", "⇧", "↵"])
     expect(shortcutKeys("Mod+K", false)).toEqual(["Ctrl", "K"])

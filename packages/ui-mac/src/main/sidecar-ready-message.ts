@@ -19,6 +19,31 @@ export type SidecarReadyMessage = {
   /** #881:prewarm 的实测耗时。与 outcome 一起,才答得出「ready 早于真就绪多少、为什么」。 */
   prewarmMs: number
   prewarmStatus?: number
+  /** #2000: milliseconds each engine startup phase took, in order (startupPhaseClock); main spreads them into the timeline. */
+  phases?: Partial<Record<SidecarStartupPhase, number>>
+}
+
+export type SidecarStartupPhase = "fence" | "setup" | "engineImport" | "engineStart" | "prewarm" | "extCheck"
+
+/** #2000: times the sidecar's startup phases; each `end` closes the phase that began at the previous one. */
+export function startupPhaseClock(now: () => number = () => performance.now()) {
+  let last = now()
+  const phases: Partial<Record<SidecarStartupPhase, number>> = {}
+  return {
+    end(phase: SidecarStartupPhase) {
+      const at = now()
+      phases[phase] = Math.round(at - last)
+      last = at
+    },
+    phases: () => ({ ...phases }),
+  }
+}
+
+/** #2000: the ready message's phases as startup-timeline fields (`phaseEngineStartMs`, …). */
+export function phaseTimelineFields(phases: SidecarReadyMessage["phases"]) {
+  return Object.fromEntries(
+    Object.entries(phases ?? {}).map(([phase, ms]) => [`phase${phase[0]!.toUpperCase()}${phase.slice(1)}Ms`, ms]),
+  )
 }
 
 /**
@@ -30,12 +55,14 @@ export type SidecarReadyMessage = {
 export function buildReadyMessage(
   injection: CodePuppyConfigInjectionResult,
   prewarm: LocationPrewarmResult,
+  phases?: SidecarReadyMessage["phases"],
 ): SidecarReadyMessage {
   const message: SidecarReadyMessage = {
     type: "ready",
     prewarmOutcome: prewarm.outcome,
     prewarmMs: prewarm.durationMs,
     ...("status" in prewarm ? { prewarmStatus: prewarm.status } : {}),
+    ...(phases === undefined ? {} : { phases }),
   }
   if (injection.ok) return message
   return { ...message, injectionFailure: injection.error }

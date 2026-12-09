@@ -2013,6 +2013,32 @@ describe("REQ-125 C6 通用工具卡四态与分派", () => {
     expect(unrecognised.querySelector(".a-tc-error-body")!.textContent).toContain(raw)
   })
 
+  // #2000:本机出网策略拒绝的工具卡只说给用户的那一句(按原因);原文里附着的、写给模型的那句(「不要排查网络或绕开代理」)不进卡片。
+  test("#2000 工具卡:出网策略拒绝只显示按原因的一句,不显示原文与写给模型的话", async () => {
+    const host = mount()
+    const modelNote = "目标不是公网地址，Code Puppy 的联网保护按规则不连接，不是电脑网络故障；不要排查网络或绕开代理。"
+    runtime.setTimelineRows(
+      assistantFixture([
+        toolPartFixture("prt_e1", "webfetch", {
+          status: "error",
+          input: { url: "https://docs.example.test/page" },
+          error: `Forbidden: alpha egress policy: docs.example.test:443 denied (reason=unregistered) — the destination is not a public address\n\n${modelNote}`,
+          time: { start: 0, end: 1 },
+        }),
+      ]),
+    )
+    await flush()
+    await openProcess(host)
+    await openAll(host)
+    const card = host.querySelector("[data-codepuppy-tool-card][data-tool='webfetch'][data-status='error']")!
+    const line = card.querySelector("[data-codepuppy-egress-denied]")!
+    expect(line.getAttribute("data-codepuppy-egress-denied")).toBe("non-public")
+    expect(line.textContent).toBe(zhDict["codepuppy.network.deniedNonPublic"].replace("{{site}}", "docs.example.test:443"))
+    expect(card.querySelector(".a-tc-error-body")).toBeNull()
+    expect(card.textContent).not.toContain("不要排查网络")
+    expect(card.textContent).not.toContain("alpha egress policy")
+  })
+
   test("edit diff 视图:jsdiff 行渲染 ±行号与 +/− 行;write 显示预览与总行数;补丁卡出徽章行", async () => {
     const host = mount()
     runtime.setTimelineRows(
@@ -2976,32 +3002,47 @@ describe("#568 本回合改动汇总(S2)", () => {
     })
   }
 
-  test("汇总头(计数+徽标)默认折叠;展开出文件行,点击经 openFile 联动;intent 缺席行降级纯展示", async () => {
+  // #timeline-rich-blocks「本轮产出」:回合下面直接是一排文件卡(名字 + 增删行数),不用先展开;点一下在右栏预览里打开,
+  // 宿主没接预览时跳审查页签,两个都没有就只展示。v0.3.4:一条默认折叠的「本回合改动 · N 个文件」汇总条,展开才有文件行。
+  test("本轮产出:文件卡直接可见,点开走预览(没有预览走审查);入口缺席降级纯展示", async () => {
     const host = mount()
     runtime.setTimelineIntentsEnabled(true)
     runtime.setTimelineRows(diffsumRows())
     await flush()
 
-    const diffsum = host.querySelector("[data-codepuppy-timeline-row='diffsum']")!
-    const head = diffsum.querySelector<HTMLButtonElement>(".a-diffsum-head")!
-    expect(head.textContent).toContain("本回合改动 · 2 个文件")
-    expect(head.textContent).toContain("+104")
-    expect(head.textContent).toContain("−2")
-    expect(head.getAttribute("aria-expanded")).toBe("false")
-    expect(diffsum.querySelector(".a-diffsum-body")).toBeNull()
-
-    head.click()
-    await flush()
-    const rows = [...diffsum.querySelectorAll<HTMLButtonElement>("button.a-diffsum-row")]
-    expect(rows).toHaveLength(2)
-    expect(rows[1]!.textContent).toContain("button.css")
-    rows[0]!.click()
-    expect(runtime.getIntentLog().openFile).toEqual([{ path: "AGENTS.md" }])
+    const files = host.querySelector("[data-codepuppy-timeline-row='diffsum']")!
+    expect(files.querySelector(".turn-files-h")?.textContent).toBe("本轮产出")
+    const pills = [...files.querySelectorAll<HTMLButtonElement>("button.ui-filepill")]
+    expect(pills.map((pill) => pill.textContent)).toEqual(["AGENTS.md+96", "button.css+8−2"])
+    expect(pills[1]!.getAttribute("aria-label")).toBe("打开 codepuppy-ui/button.css")
+    pills[1]!.click()
+    expect(runtime.getIntentLog().openWorkspaceFile).toEqual([{ path: "codepuppy-ui/button.css" }])
+    expect(runtime.getIntentLog().openFile ?? []).toEqual([])
 
     runtime.setTimelineIntentsEnabled(false)
     await flush()
-    expect(diffsum.querySelector("button.a-diffsum-row")).toBeNull()
-    expect(diffsum.querySelectorAll("div.a-diffsum-row")).toHaveLength(2)
+    expect(files.querySelector("button.ui-filepill")).toBeNull()
+    expect(files.querySelectorAll("span.ui-filepill")).toHaveLength(2)
+  })
+
+  // 帧上每张卡写的是文件大小;文件已经不在(或查不到)的那张才退回增删行数。查回来之前那一格空着,不先闪一个增删数。
+  test("本轮产出:卡上写文件大小,文件已不在的那张退回增删行数;查回来之前不先显示增删数", async () => {
+    let release!: () => void
+    runtime.setTimelineFileSizes({ sizes: { "AGENTS.md": 6 * 1024 }, gate: new Promise<void>((resolve) => (release = resolve)) })
+    const host = mount()
+    runtime.setTimelineIntentsEnabled(true)
+    runtime.setTimelineRows(diffsumRows())
+    await flush()
+
+    const files = host.querySelector("[data-codepuppy-timeline-row='diffsum']")!
+    const pills = () => [...files.querySelectorAll<HTMLButtonElement>("button.ui-filepill")].map((pill) => pill.textContent)
+    expect(pills()).toEqual(["AGENTS.md", "button.css"])
+    expect(runtime.getStatCalls()).toEqual([["AGENTS.md", "codepuppy-ui/button.css"]])
+
+    release()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(pills()).toEqual(["AGENTS.md6 KB", "button.css+8−2"])
+    expect(files.querySelector(".ui-filepill .sz")?.textContent).toBe("6 KB")
   })
 })
 
@@ -3582,9 +3623,9 @@ describe("#591 富脚注:provider 图标 + 效率段", () => {
     expect(document.getElementById(efficiency.getAttribute("aria-describedby")!)!.textContent).toBe("缓存命中 75%")
     // `#1473`:用时移到工作过程摘要,脚注不再写。
     expect(footnote.textContent).not.toContain("秒")
-    // 词元数按界面语言写(中文不到「万」写整数,单位是中文「词元」),不再是英文「3.2k tokens」。
-    expect(footnote.textContent).toContain("3200词元")
-    expect(footnote.textContent).not.toMatch(/tokens/i)
+    // 用量按界面语言写(中文不到「万」写整数,到了写「万」),不写「词元」也不写英文「tokens」(#2000)。
+    expect(footnote.textContent).toContain("用量 3200")
+    expect(footnote.textContent).not.toMatch(/词元|tokens?/i)
 
     runtime.setTimelineRows(footnoteRows({ input: 1000, output: 2100, reasoning: 100, cache: { read: 0, write: 0 } }))
     await flush()
@@ -3806,10 +3847,7 @@ describe("#1474 进行中的工作过程:实时标题 / 最近两步 / 已等 / 
     const sum = processOf(host)!.querySelector(".a-tl-pf-sum")!
     expect(sum.getAttribute("aria-expanded")).toBe("false")
     expect(sum.querySelector("[data-codepuppy-process-title]")).toBeNull()
-    expect([...sum.querySelectorAll("[data-codepuppy-process-segment]")].map((el) => el.textContent).slice(0, 2)).toEqual([
-      "思考与操作",
-      "2 步",
-    ])
+    expect([...sum.querySelectorAll("[data-codepuppy-process-segment]")].map((el) => el.textContent).slice(0, 1)).toEqual(["已处理 2 步"])
     expect(sum.querySelector("[data-codepuppy-process-segment='elapsed']")!.textContent).toMatch(/^1:0[5-9]$/)
     expect(sum.querySelector(".a-tl-pf-pulse")).not.toBeNull()
     expect(host.querySelector("[data-codepuppy-timeline-row='markdown']")!.textContent).toContain("字段表")
@@ -4064,7 +4102,7 @@ describe("#1473 工作过程折叠(design ⑧ #process-fold)", () => {
     return host
   }
 
-  test("回答之前恰好一行工作过程:摘要 = 思考与操作 · 步数 · 琥珀色的不顺 · 整轮用时;回答完整在外面", async () => {
+  test("回答之前恰好一行工作过程:摘要 = 已处理 N 步 · 琥珀色的不顺 · 整轮用时(#timeline-rich-blocks);回答完整在外面", async () => {
     const host = await mountResearch()
     const kinds = [...host.querySelectorAll("[data-codepuppy-timeline-row]")].map((el) =>
       el.getAttribute("data-codepuppy-timeline-row"),
@@ -4074,9 +4112,9 @@ describe("#1473 工作过程折叠(design ⑧ #process-fold)", () => {
     const summary = host.querySelector<HTMLButtonElement>(".a-tl-pf-sum")!
     expect(summary.getAttribute("aria-expanded")).toBe("false")
     const segments = [...summary.querySelectorAll("[data-codepuppy-process-segment]")].map((el) => el.textContent)
-    expect(segments).toEqual(["思考与操作", "18 步", "2 步没成功", "3 分 27 秒"])
+    expect(segments).toEqual(["已处理 18 步", "2 步没成功", "3 分 27 秒"])
     expect(summary.querySelector(".a-tl-pf-warn")!.textContent).toBe("2 步没成功")
-    // 思考的段数 / 秒数不进摘要(标题「思考与操作」是固定文字);收起时一个步骤、一张卡、一个来源徽标都不在 DOM 里。
+    // 思考的段数 / 秒数不进摘要;收起时一个步骤、一张卡、一个来源徽标都不在 DOM 里。
     expect(summary.textContent).not.toMatch(/思考 \d/)
     expect(host.querySelector("[data-codepuppy-process-step]")).toBeNull()
     expect(host.querySelector("[data-codepuppy-tool-card]")).toBeNull()
@@ -5324,7 +5362,7 @@ describe("#1588 AC6 发送后:不在底部时自己发出的新消息出现 → 
 describe("#1649 对话小字", () => {
   for (const [agent, label] of [
     ["build", "自动"],
-    ["codepuppy-unsandboxed", "全部批准 · 无沙盒"],
+    ["codepuppy-unsandboxed", "全部批准"],
     ["codepuppy-ask", "请求审批"], ["alpha-ask", "请求审批"],
     ["codepuppy-readonly", "只读"], ["alpha-readonly", "只读"],
     ["plan", "计划"],
@@ -5367,7 +5405,9 @@ test("BC4 production timeline intent reaches the existing SDK OAuth adapter and 
  ]
  const previous=window.api
  const pack={packageId:"bc4-main-package",displayName:"Docs",rootComponentName:"docs",version:"recorded",origin:"local-import",source:{kind:"local-folder",path:"/Users/me/plugins/local"},desiredState:"enabled",installedGraphDigest:"digest",components:[]}
- Object.assign(window,{api:{...previous,openLink:(url:string)=>{opened.push(url)},ext:{hubRequest:async()=>null,installedPackages:async()=>({ok:true,packages:[pack]}),hubView:async()=>({directory:"/tmp/workspace",rows:[],warnings:[]}),packageAuthorization:async()=>({ok:true,packageId:pack.packageId,items:[{kind:"mcp-oauth",componentId:"mcp_docs",prerequisiteId:"oauth",serviceName:"docs",label:"Docs",authenticated,status:authenticated?"connected":"needs_auth"}]}),onHubViewChanged:()=>()=>{}}}})
+ // #2000:卡上的词与「去授权」只读 main 的状态投影(同一张词表);旧的定制中心视图与账户项读取已删。
+ const projection=()=>{const readiness={auth:{kind:authenticated?"authenticated":"needs_auth"},connection:{kind:authenticated?"connected":"not_applicable",...(authenticated?{toolCount:1}:{})},loaded:"loaded"};return {v:1,packageId:pack.packageId,scopeKey:"",revision:1,observedAt:0,installed:true,enabled:true,operation:{kind:"idle"},readiness,components:[{...readiness,componentId:"mcp_docs",kind:"mcp",name:"docs"}],observation:"current",display:{state:authenticated?"enabled":"needs_auth",actions:[]},displayName:"Docs"}}
+ Object.assign(window,{api:{...previous,openLink:(url:string)=>{opened.push(url)},ext:{hubRequest:async()=>null,installedPackages:async()=>({ok:true,packages:[pack]}),onHubViewChanged:()=>()=>{}},extensions:{status:async()=>[projection()],onStatusChanged:()=>()=>{}}}})
  bindingData.message[BINDING_SESSION_ID]=[
   {id:"bc4_u",sessionID:BINDING_SESSION_ID,role:"user",time:{created:1},agent:"build",model:{providerID:"test",modelID:"test"}},
   {id:"bc4_a",sessionID:BINDING_SESSION_ID,role:"assistant",parentID:"bc4_u",time:{created:2,completed:3},agent:"build",providerID:"test",modelID:"test",mode:"build",path:{cwd:"/tmp/workspace",root:"/tmp/workspace"},cost:0,tokens:{input:0,output:0,reasoning:0,cache:{read:0,write:0}}},
@@ -5378,9 +5418,9 @@ test("BC4 production timeline intent reaches the existing SDK OAuth adapter and 
  try{
   const {host,engine}=await mountWithEngine(()=>solid.createComponent(binding.CodePuppySessionTimeline,{}),{extra})
   const integration=()=>engine.calls.filter(call=>call.path.startsWith("/api/integration"))
-  for(const end=Date.now()+1000;!host.querySelector('[data-package-login-action]');await new Promise(resolve=>setTimeout(resolve,10)))if(Date.now()>end)break
-  const button=host.querySelector<HTMLButtonElement>('[data-package-login-action]')
-  expect(button?.textContent).toBe("登录 docs")
+  for(const end=Date.now()+1000;!host.querySelector('[data-install-action]');await new Promise(resolve=>setTimeout(resolve,10)))if(Date.now()>end)break
+  const button=host.querySelector<HTMLButtonElement>('[data-install-action]')
+  expect(button?.textContent).toBe("登录")
   button!.click()
   for(const end=Date.now()+5000;!authenticated;await new Promise(resolve=>setTimeout(resolve,20)))if(Date.now()>end)throw Error(`OAuth intent did not reach engine: ${engine.unrouted.join(", ")}`)
   await new Promise(resolve=>setTimeout(resolve,650))

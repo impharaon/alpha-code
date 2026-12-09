@@ -9,7 +9,7 @@ import { Avatar, Button, DropdownMenu, IconButton, type IconName, type MenuEntry
 import { subscribeAuthState } from "../auth-recovery"
 import { accountIdentityKey, accountSummary, markAccountSummaryStale, refreshAccountSummary } from "../account-summary"
 import { accountIdentity } from "../services/account"
-import { compactTokens, remainingCredits, resetText, yuan } from "../features/account"
+import { accountDisplayName, accountInitial, compactTokens, remainingCredits, resetText, yuan } from "../features/account"
 import { updaterSurfaceFor } from "../sidebar/updater-state-surface"
 import { t } from "../i18n"
 import { openSettingsSection } from "./mode"
@@ -42,17 +42,16 @@ const SCHEMES: ReadonlyArray<{ value: ColorScheme; label: string; icon: IconName
   { value: "system", label: "跟随系统", icon: "monitor" },
 ]
 
-/** 头像上的两个字:邮箱首字母;没有邮箱(含已登录没邮箱、未登录、尚未读到)显示「我」。 */
+/** 头像上的字:与设置「账户与用量」同一个(账户名的第一个字;没有名字 —— 含未登录、尚未读到 —— 写「我」)。 */
 export function avatarInitials(auth: AuthState | undefined): string {
-  const email = auth?.account?.email
-  return email ? email.slice(0, 1).toUpperCase() : "我"
+  return accountInitial(auth)
 }
 
-/** 账户段第一行与头像的读屏名:尚未读到 / 未登录 / 邮箱(已登录没邮箱写「已登录」,不当未登录)。 */
+/** 账户段第一行与头像的读屏名:尚未读到 / 未登录 / 账户名(邮箱或打码手机号,#2000;都没有写「已登录」,不当未登录)。 */
 function accountLabel(auth: AuthState | undefined): string {
   if (!auth) return "正在读取账户…"
   if (auth.status !== "logged-in") return "未登录"
-  return auth.account?.email ?? "已登录"
+  return accountDisplayName(auth) ?? "已登录"
 }
 
 export type AccountMenuActions = {
@@ -89,7 +88,7 @@ function summaryEntries(summary: AccountSummary, actions: AccountMenuActions, no
           ...(plan.window5h ? [{ kind: "label" as const, label: `5 小时 ${remainingCredits(plan.window5h)} · ${resetText(plan.window5h.resetsInMin, now)}` }] : []),
         ]
       : [{ label: "查看套餐", icon: "arrow-up-right", onSelect: actions.openPlans }]
-  return [...membership, { kind: "label", label: `余额 ${yuan(summary.balanceFen)}` }, { kind: "label", label: `今日 ${compactTokens(summary.usage.todayTokens)} token` }]
+  return [...membership, { kind: "label", label: `余额 ${yuan(summary.balanceFen)}` }, { kind: "label", label: `今日用量 ${compactTokens(summary.usage.todayTokens)}` }]
 }
 
 export function RailAccountMenu(props: {
@@ -152,11 +151,25 @@ export function RailAccountMenu(props: {
  * 更新状态条:「已就绪,重启安装」等后台到达的状态始终可见;「已是最新 / 检查失败」只在用户主动检查后出现。
  * 呈现由 `updaterSurfaceFor` 穷尽映射决定。
  */
-export function UpdaterPill(props: { api: RailMenuApi; solicited: () => boolean; setSolicited: (value: boolean) => void }) {
+export function UpdaterPill(props: {
+  api: RailMenuApi
+  solicited: () => boolean
+  setSolicited: (value: boolean) => void
+  /** 每一次状态到达(含订阅回放),外壳据此判断这是不是用户要的那次检查。 */
+  onStatus?: (status: UpdaterState["status"]) => void
+  /** 点「重启安装」:外壳把它记成用户要的那次 —— 重启恢复的更新安装前会先重验一次(检查 / 下载 / 失败都照实显示)。 */
+  onInstall: () => void
+  /** 失败后点「重试」:与「检查更新」同一个入口,这一条随即就地变成「正在检查更新…」再给结果。 */
+  onRetry: () => void
+}) {
   const [state, setState] = createSignal<UpdaterState>({ status: "disabled" })
   onMount(() => {
     let unsubscribe: (() => void) | undefined
-    void Promise.resolve(props.api.subscribeUpdater(setState)).then(
+    const receive = (next: UpdaterState) => {
+      props.onStatus?.(next.status)
+      setState(next)
+    }
+    void Promise.resolve(props.api.subscribeUpdater(receive)).then(
       (dispose) => (unsubscribe = typeof dispose === "function" ? dispose : undefined),
       () => undefined,
     )
@@ -168,14 +181,16 @@ export function UpdaterPill(props: { api: RailMenuApi; solicited: () => boolean;
       {(current) => (
         <div class="ui-updater-pill" role="status" data-status={state().status}>
           <span class="ellipsis">{t(current.textKey, current.params)}</span>
+          <Show when={current.action === "retry"}>
+            <Button size="xs" variant="secondary" onClick={() => props.onRetry()}>
+              {t("codepuppy.updater.retry")}
+            </Button>
+          </Show>
           <Show when={current.action === "install"}>
             <Button
               size="xs"
               variant="primary"
-              onClick={() => {
-                props.setSolicited(true)
-                props.api.installUpdate()
-              }}
+              onClick={() => props.onInstall()}
             >
               {t("codepuppy.updater.installNow")}
             </Button>

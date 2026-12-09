@@ -5,7 +5,7 @@ import { linkedPluginSourceGap } from "./plugin-package-config"
 import { networkEgressActivity, type NetworkInspection } from "./network-egress-activity"
 import type { PackageAuthorizationResultV1 } from "../shared/package-admission"
 import type { InstallOutcomeV1 } from "../shared/plugin-install"
-import type { PluginSourceIdV1, SourceSearchResultV1 } from "./plugin-sources"
+import type { InstallSubjectV1, SourceSearchResultV1 } from "./plugin-sources"
 import { unattendedRuns } from "./codepuppy-unattended"
 // REQ-234 `#1529`(基线 §2.2 / §2.5,不变量 I4)—— 「已安装 / 待重载 / 可用」的**唯一权威**。
 //
@@ -47,8 +47,9 @@ import type { NativeFileState } from "../../../schema/src/codepuppy-project-conf
 import { packageAppliesAt } from "./package-mcp-activation"
 import type { PackageGraphV1 } from "../shared/installed-package-view"
 import { installedPackages, packageNodeRecord } from "./packages-store/queries"
-import { buildPackageAuthorizationReply, buildPackageLanguageOpen, type PackageLanguageStatusMessage, AGENT_NOTE_DENIED, AGENT_NOTE_UNVERIFIED, buildHubRequestReply, buildSourcesSearchReply, buildHubInstallReply, type HubInstallRequest, buildHubViewReply, buildNativeFileSyncReply, type NativeFileSync, isCodePuppySidecarMessage, isHubRequestId, parseCodePuppySidecarInbound, type CodePuppySidecarOutbound, type HubRequestRecord, type HubStateReason, type HubView, type HubViewRow, buildHubStatusReply, buildHubDiagnosticsReply, buildHubInstallSubjectReply, type HubStatusItem, type HubDiagnosticEntry } from "./codepuppy-sidecar-messages"
+import { buildPackageAuthorizationReply, buildPackageLanguageOpen, type PackageLanguageStatusMessage, AGENT_NOTE_DENIED, AGENT_NOTE_UNVERIFIED, buildHubRequestReply, buildSourcesSearchReply, buildHubInstallReply, type HubInstallRequest, buildHubViewReply, buildNativeFileSyncReply, type NativeFileSync, isCodePuppySidecarMessage, isHubRequestId, parseCodePuppySidecarInbound, type CodePuppySidecarOutbound, type HubRequestRecord, type HubStateReason, type HubView, type HubViewRow, buildHubStatusReply, buildHubDiagnosticsReply, buildHubInstallSubjectReply, type HubStatusItem, type HubDiagnosticEntry, type HubInstallSubjectRequestMessage, type InstallSubjectCall } from "./codepuppy-sidecar-messages"
 import { CLOUD_SERVICE_ORIGIN } from "../../../schema/src/codepuppy-cloud-tools"
+import { parseFailureCode } from "../../../schema/src/codepuppy-net-failure"
 import { collectInventory, type InventoryCatalogInput, type InventoryRow } from "./ext-inventory"
 import { type McpVerification, verifyInstalledMcp } from "./ext-mcp-activation"
 
@@ -635,7 +636,12 @@ export function createHubViewService(deps: HubViewDeps): HubViewService {
       const server = listed.items.find((item) => item.name === node.name)
       const live = isRecord(server?.status) && typeof server.status.status === "string" ? server.status : undefined
       if (!live) return { readiness: { auth, connection: { kind: "connecting" }, loaded: "unknown" }, observed: true }
-      const liveAuth: ExtensionReadiness["auth"] = live.status === "needs_auth" && auth.kind !== "needs_api_key" && auth.kind !== "client_config_error" ? { kind: "needs_auth" } : auth
+      // 服务要求登录(远程服务回 401,不论包有没有声明账户前提):这是「待授权」,不是「未连接」;工具连接等授权后再说。
+      if (live.status === "needs_auth") {
+        const needs: ExtensionReadiness["auth"] = auth.kind === "needs_api_key" || auth.kind === "client_config_error" || auth.kind === "auth_expired" ? auth : { kind: "needs_auth" }
+        return { readiness: { auth: needs, connection: { kind: "not_applicable" }, loaded: "loaded" }, observed: true }
+      }
+      const liveAuth = auth
       if (live.status === "connected") {
         const inventory = await reads.toolInventory()
         const toolCount = inventory.ok
@@ -646,6 +652,9 @@ export function createHubViewService(deps: HubViewDeps): HubViewService {
       if (live.status === "pending") return { readiness: { auth: liveAuth, connection: { kind: "connecting" }, loaded: "unknown" }, observed: true }
       const dependency = deps.mcpDependencyError(directory, node.name)
       const error = dependency ?? (typeof live.error === "string" ? live.error : undefined)
+      // 引擎登记的原因原样带进状态:Git 连接器开在不是 Git 仓库的文件夹 = 在这里不适用,不是故障。
+      if (!dependency && error && parseFailureCode(error)?.code === "workspace_not_git")
+        return { readiness: { auth: liveAuth, connection: { kind: "inapplicable", reason: "not_git_repo" }, loaded: "loaded" }, observed: true }
       return { readiness: { auth: liveAuth, connection: { kind: "disconnected", ...(error ? { error } : {}), canReconnect: true }, loaded: "loaded" }, observed: true }
     }
     // §2.2-E:host-code 的换代 pending 不是本包的操作 —— 不转圈,沿用上次已知稳态。
@@ -808,8 +817,11 @@ export function createCodePuppySidecarHost(deps: {
   view: HubViewService
   requests: HubRequestStages
   installName(ref: HubInstallRequest["ref"]): string | undefined
-  /** #1994 AC-01:main 核实的安装主题(名字 + 来源),不依赖本 sidecar 先搜过;缺席(测试宿主)⇒ unavailable。 */
-  installSubject?(ref: string): Promise<{ ok: true; subject: { name: string; source: PluginSourceIdV1 }; referenceDigest: string } | { ok: false; code: "unknown_entry" | "unavailable" }>
+  /**
+   * #1994 AC-01:main 核实的安装主题(名字 + 来源),不依赖本 sidecar 先搜过;缺席(测试宿主)⇒ unavailable。
+   * #2000:读自这次调用的安装计划(ID 或自制插件草稿、作用域、声明)。
+   */
+  installSubject?(ref: HubInstallSubjectRequestMessage["ref"], call: InstallSubjectCall): Promise<{ ok: true; subject: InstallSubjectV1; referenceDigest: string } | { ok: false; code: "unknown_entry" | "unavailable" }>
   /** #1994 AC-01:密钥遮盖失败的有界诊断环(只含闭集字段);缺席 ⇒ 空。 */
   /** §4.1.3:与 IPC `extensions-diagnostics` 同一份报告(main 的同一个构造)。 */
   diagnostics?(directory?: string): Promise<ExtensionDiagnosticsReport>
@@ -934,7 +946,8 @@ export function createCodePuppySidecarHost(deps: {
       if (inbound.type === "codepuppy.hub.install-subject.request") {
         const resolve = deps.installSubject
         if (!resolve) { reply(post, buildHubInstallSubjectReply(inbound.id, { ok: false, code: "unavailable" })); return true }
-        resolve(inbound.ref).then(
+        const { type: _type, id: _id, ref, ...call } = inbound
+        resolve(ref, call).then(
           (result) => reply(post, buildHubInstallSubjectReply(inbound.id, result)),
           () => reply(post, buildHubInstallSubjectReply(inbound.id, { ok: false, code: "unavailable" })),
         )

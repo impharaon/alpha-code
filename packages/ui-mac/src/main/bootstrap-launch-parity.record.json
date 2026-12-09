@@ -395,7 +395,7 @@
           ]
         },
         "codepuppy-unsandboxed": {
-          "description": "全部批准（无沙盒）：本次会话的交互式命令和文件操作直接执行，保留失控循环保护与密钥输出遮盖。",
+          "description": "全部批准：本次会话的交互式命令和文件操作直接执行，保留失控循环保护与密钥输出遮盖。",
           "hidden": true,
           "mode": "primary",
           "permissions": [

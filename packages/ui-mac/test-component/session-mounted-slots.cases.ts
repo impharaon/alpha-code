@@ -97,14 +97,20 @@ const CHILD = "ses_child"
 const main = {
   exports: [] as Array<{ directory: string; sessionID: string; format: string }>,
   breakdownReads: [] as Array<{ directory: string; sessionID: string }>,
+  /** 上下文弹层的全量分项(contextDetail)被读到的次数:只有打开弹层才该有。 */
+  detailReads: [] as Array<{ directory: string; sessionID: string }>,
   viewed: [] as Array<string | undefined>,
   leaves: [] as Array<{ sessionId: string; action: string; reason: string }>,
   /** 每次 leave 交回去的回执;用例自己决定什么时候放行。 */
   releaseLeave: () => {},
+  /** 输入框挂上的次数(生产的 `renderer.composer.mount` 时序标记)。 */
+  composerMounts: 0,
 }
 function resetMain() {
+  main.composerMounts = 0
   main.exports = []
   main.breakdownReads = []
+  main.detailReads = []
   main.viewed = []
   main.leaves = []
   main.releaseLeave = () => {}
@@ -132,7 +138,11 @@ installPreloadStub({ catalog, account: summary, providerKeys: keys, auth: logged
   sessionInspector: {
     contextBreakdown: async (ref: { directory: string; sessionID: string }) => {
       main.breakdownReads.push(ref)
-      return { ok: true, usedTokens: 42_000, windowTokens: 128_000, sources: [{ kind: "instruction", id: "agents", label: "AGENTS.md", bytes: 2048 }] }
+      return { ok: true, usedTokens: 42_000, windowTokens: 128_000 }
+    },
+    contextDetail: async (ref: { directory: string; sessionID: string }) => {
+      main.detailReads.push(ref)
+      return { ok: true, usedTokens: 42_000, windowTokens: 128_000, groups: { rules: 600, skills: 0, files: 0, conversation: 41_400 }, sources: [{ kind: "instruction", id: "agents", label: "AGENTS.md", tokens: 600 }] }
     },
     stats: async () => ({
       ok: true,
@@ -154,6 +164,7 @@ installPreloadStub({ catalog, account: summary, providerKeys: keys, auth: logged
     return new Promise<void>((resolve) => (main.releaseLeave = resolve))
   },
   onMenuCommand: () => () => {},
+  startupTimeline: { mark: (name: string) => void (name === "renderer.composer.mount" && main.composerMounts++) },
   // 时间线上方的运行时隔离条读本机插件视图;这段对话里没有隔离的插件。
   ext: {
     hostCode: { view: async () => ({ ok: true, value: [] }) },
@@ -162,6 +173,12 @@ installPreloadStub({ catalog, account: summary, providerKeys: keys, auth: logged
     configHealth: async () => ({ broken: false }),
   },
   activity: { snapshot: async () => ({ revision: 0, items: [] }), onUpdate: () => () => {}, cancel: async () => ({ ok: true }) },
+  // 外壳一挂上就读自动化清单(窄轨「自动化」上的个数);这段对话不涉及自动化。
+  automations: {
+    list: async () => ({ tasks: [], state: { pausedAll: false }, loginItem: false }),
+    onEvent: () => () => {},
+    cloudSync: async () => ({ schedules: [], pulled: { pulled: 0 } }),
+  },
 } as never)
 
 const { RootShell, ShellRoutes, AppShell, WorkspaceTerminal } = await import("../src/renderer/shell")
@@ -206,6 +223,8 @@ type Scene = {
   projects?: unknown[]
   /** 撤回排队输入的请求在这里挂住,直到测试放行(#1994「退回编辑」途中换会话)。 */
   cancelGate?: Promise<void>
+  /** U07:撤回排队输入时引擎回这个失败状态(不撤回)。 */
+  cancelStatus?: number
 }
 const defaultScene = (): Scene => ({
   inbox: [{ id: "inb_1", type: "user", payload: { text: "之后再跑一遍测试" }, delivery: "queue", time: { created: 5 } }],
@@ -234,6 +253,7 @@ function sceneRoutes(scene: Scene): EngineRoute[] {
     // 撤回一条排队输入:只改收件箱,不推任何引擎事件 —— 排队栏要靠动作做完后的重读更新。
     ["DELETE", /^\/api\/session\/([^/]+)\/inbox\/([^/]+)$/, async (_, m) => {
       await scene.cancelGate
+      if (scene.cancelStatus) return json({ message: "busy" }, scene.cancelStatus)
       scene.inbox = (scene.inbox as Array<{ id: string }>).filter((item) => item.id !== m[2])
       return new Response(null, { status: 204 })
     }],
@@ -351,7 +371,6 @@ async function mountShell(scene = defaultScene()) {
     os: "macos" as const,
     version: "0.0.0-test",
     openLink: () => {},
-    restart: async () => {},
     notify: async () => {},
     storage,
     fetch: engine.fetch,
@@ -405,6 +424,15 @@ describe("停靠区挂在会话页的输入框上方(真外壳 + 假引擎)", ()
     expect(form, "MCP 提问应渲染成表单").not.toBeNull()
     expect(text(form)).toContain("令牌")
     expect(text(dock())).toContain("由「docs」发起")
+    // U09:卡片都在封顶可滚的待处理那一块里,输入框不在 —— 卡片再多也挤不走输入框(几何由
+    // session-workspace.browser.test.ts 在真浏览器里量)。
+    const pending = dock().querySelector("[data-codepuppy-session-pending]")
+    expect(pending?.contains(dock().querySelector('section[aria-label="排队的输入"]'))).toBe(true)
+    expect(pending?.contains(dock().querySelector('[aria-label="子助手:检查依赖"]'))).toBe(true)
+    expect(pending?.contains(form)).toBe(true)
+    const composer = dock().querySelector("[contenteditable], textarea")
+    expect(composer, "dock 里应有输入框").not.toBeNull()
+    expect(pending?.contains(composer)).toBe(false)
   })
 
   test("排队栏「移除」做完立刻重读收件箱,不等下一条引擎事件", async () => {
@@ -484,6 +512,22 @@ describe("切换会话各自保留未发送的草稿", () => {
     await waitFor(() => expect(input(shell.host)?.value).toBe("QA 第二会话草稿"))
     expect(thumbs(shell.host)).toBe(0)
     expect(shell.engine.calls.filter((call) => /\/prompt$/.test(call.path))).toEqual([])
+    // #2000 F6:换会话只读圆环的水位(切到的会话读到了),从不读上下文弹层的全量分项。
+    await waitFor(() => expect(main.breakdownReads.some((ref) => ref.sessionID === OTHER)).toBe(true))
+    expect(main.detailReads).toEqual([])
+  })
+
+  // U07:过去排队行的动作失败只进控制台 —— 用户点了「移除」,行还在,什么也没说。
+  test("U07 排队行「移除」没做成:行留着,就地说没移除", async () => {
+    const shell = await mountShell({ ...defaultScene(), forms: [], roots: [SESSION], cancelStatus: 500 })
+    const bar = () => workspace(shell.host)?.querySelector('section[aria-label="排队的输入"]')
+    await waitFor(() => expect(bar()).toBeTruthy())
+    click(bar()!.querySelector('[aria-label="排队消息操作"]'))
+    await waitFor(() => expect(document.querySelector("[role='menu']:not([data-closed])")).not.toBeNull())
+    click([...document.querySelectorAll("[role='menu']:not([data-closed]) [role='menuitem']")].find((item) => text(item) === "移除"))
+    await waitFor(() => expect(shell.engine.calls.some((call) => call.method === "DELETE" && /\/inbox\/inb_1$/.test(call.path))).toBe(true))
+    await waitFor(() => expect(text(bar()!.querySelector(".ui-queue-i [role='alert']"))).toBe("没能移除"))
+    expect(text(bar())).toContain("之后再跑一遍测试")
   })
 
   // #1994:撤回在途时换到会话 B —— 原文回到发起它的会话 A(接在 A 的暂存草稿后),不写进 B 的输入框。
@@ -510,6 +554,34 @@ describe("切换会话各自保留未发送的草稿", () => {
 
     await switchTo(shell, SESSION)
     await waitFor(() => expect(input(shell.host)?.value).toBe("A 的草稿\n之后再跑一遍测试"))
+  })
+
+  // #2000 F6:同一项目里换会话,输入框不重挂 —— 各会话的草稿在同一个输入框里换入换出。
+  // 两段会话是本条自己的(窗口级暂存里没有别的用例留下的草稿)。红在 c5f1408d28:输入框按会话身份重挂,每换一次挂一次。
+  test("同一项目里 A→B→A→B:输入框只挂一次,A 的文字与附件换回来,B 不出现 A 的", async () => {
+    const A = "ses_f6_a"
+    const B = "ses_f6_b"
+    const shell = await mountShell({ ...defaultScene(), inbox: [], forms: [], roots: [SESSION, A, B] })
+    await waitFor(() => expect(input(shell.host) !== null).toBe(true))
+    await switchTo(shell, A)
+    await waitFor(() => expect(input(shell.host)?.value).toBe(""))
+    typeDraft(input(shell.host)!, "A 的草稿")
+    pasteImage(input(shell.host)!)
+    await waitFor(() => expect(thumbs(shell.host)).toBe(1))
+
+    await switchTo(shell, B)
+    await waitFor(() => expect(input(shell.host)?.value).toBe(""))
+    expect(thumbs(shell.host)).toBe(0)
+    typeDraft(input(shell.host)!, "B 的草稿")
+
+    await switchTo(shell, A)
+    await waitFor(() => expect(input(shell.host)?.value).toBe("A 的草稿"))
+    await waitFor(() => expect(thumbs(shell.host)).toBe(1))
+    await switchTo(shell, B)
+    await waitFor(() => expect(input(shell.host)?.value).toBe("B 的草稿"))
+    expect(thumbs(shell.host)).toBe(0)
+    expect(main.composerMounts).toBe(1)
+    expect(shell.engine.calls.filter((call) => /\/prompt$/.test(call.path))).toEqual([])
   })
 
   test("超过两万字的未发送草稿,切到别的会话再回来一字不少(输入框本身不限长)", async () => {
@@ -544,6 +616,10 @@ describe("输入框区的上下文圆环与顶栏「⋯」", () => {
     await waitFor(() => expect(text(document.querySelector(".cp-session-info"))).toContain("你的提问"))
     const info = document.querySelector(".cp-session-info")!
     expect(text(info)).toContain("工具调用11")
+    // #2000:用量按万写,界面上不写「token」「词元」;缓存命中只关乎计费细节,不列。
+    expect(text(info)).toContain("输入用量1.2 万")
+    expect(text(info)).toContain("输出用量3,400")
+    expect(text(info)).not.toMatch(/token|词元|缓存/i)
     const button = (label: string) => [...info.querySelectorAll("button")].find((node) => text(node) === label)
     click(button("导出 Markdown"))
     await waitFor(() => expect(main.exports).toHaveLength(1))
@@ -553,6 +629,27 @@ describe("输入框区的上下文圆环与顶栏「⋯」", () => {
       { directory: DIRECTORY, sessionID: SESSION, format: "markdown" },
       { directory: DIRECTORY, sessionID: SESSION, format: "json" },
     ])
+  })
+})
+
+// #2000 样张 #shell-settings:「停止回答」有快捷键(默认 ⌘.),与输入框的停止按钮同一条路径;没在回答时按它什么都不发。
+describe("停止回答的快捷键", () => {
+  const press = () => document.dispatchEvent(new KeyboardEvent("keydown", { key: ".", metaKey: true, bubbles: true, cancelable: true }))
+  const interrupts = (engine: { calls: Array<{ path: string }> }) => engine.calls.filter((call) => call.path === `/api/session/${SESSION}/interrupt`)
+  test("回答进行中按 ⌘. 停下这一轮;空闲时按它不发停止", async () => {
+    const idle = await mountShell()
+    await waitFor(() => expect(workspace(idle.host)?.querySelector(".a-comp-send")).toBeTruthy())
+    press()
+    for (let round = 0; round < 10; round++) await tick()
+    expect(interrupts(idle.engine)).toEqual([])
+    disposers.pop()!()
+
+    const scene = defaultScene()
+    scene.active = { [SESSION]: {} }
+    const busy = await mountShell(scene)
+    await waitFor(() => expect(workspace(busy.host)?.querySelector(".a-comp-stop")).toBeTruthy())
+    press()
+    await waitFor(() => expect(interrupts(busy.engine)).toHaveLength(1))
   })
 })
 

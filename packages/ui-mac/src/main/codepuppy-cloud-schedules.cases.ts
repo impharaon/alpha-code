@@ -145,9 +145,9 @@ test("每租户上限(ap#329 之后带 code)⇒ 结构槽是裸的分类码,散�
 // [#969] 桌面自己的早返(平台侧刻意无码:请求根本发不出去)。它今天是一句硬编码中文,
 // 会原样出现在 16 个语种的界面上 —— 所以它也得带一个码,交给 renderer 的 i18n 那一层。
 // 驱动输入取**面板真的构造得出**的那一种:`{kind:"once"}` 在 shared/automation-types.ts 里
-// 写着「A1 UI 不产,实体预留」,automation-panel.tsx 的 fromForm 没有 once 分支 ⇒ 拿它当夹具
-// 等于锚在走我们自己的代码到不了的形状上。间隔输入框只有 min=5、没有上界,fromForm 也只判
-// 下界 ⇒ 90 分钟直达这条早返(scheduleToCron 对非整点超长间隔返回 null)。
+// 写着「A1 UI 不产,实体预留」,新建表单与设置页的「时间」一行也产不出 once ⇒ 拿它当夹具
+// 等于锚在走我们自己的代码到不了的形状上。一句话「每隔 90 分钟……」解析出的间隔原样留在「时间」一行
+// ⇒ 90 分钟直达这条早返(scheduleToCron 对非整点超长间隔返回 null)。
 test("云档发不出的周期(90 分钟间隔)⇒ 桌面自铸本地码,且一次网络请求都不发", async () => {
   wire.length = 0
   const r = await schedules.upsertCloudSchedule({ ...TASK, schedule: { kind: "interval", everyMinutes: 90 } })
@@ -166,8 +166,8 @@ test("删除的 404 容忍在咽喉切换后仍成立:schedule not found(无 cod
   expect(wire).toEqual([{ method: "DELETE", path: "/v1/cloud/schedules/sched_0001" }])
 })
 
-// [#969] 删除腿也带 code:`automations-save` 在「云档改本地」那一跳调它,失败原因落到面板
-// **同一行** `.codepuppy-auto-err`(automation-ipc.ts)。少这个槽,那条路径的用户就只剩裸码。
+// [#969] 删除腿也带 code:`automations-save` 在「云档改本地」那一跳调它,失败原因落到界面
+// **同一处**(automation-ipc.ts → 任务详情的设置行)。少这个槽,那条路径的用户就只剩裸码。
 // 夹具形状取自平台**今天真实产出**的那一条:schedule 面的 403 是 `{error:"forbidden"}`,
 // **无 code**(ap gateway routes/cloud-schedules.ts:53;lib/schedules.ts 抬头写明传输层
 // 401/403/404 有意无码)⇒ 咽喉铸 `http-403`。不要在夹具里编一个平台不产出的分类码:下一个

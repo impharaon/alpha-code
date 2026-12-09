@@ -50,6 +50,33 @@ export function createRuntimes(deps: {
       ? deps.manifest.files.find((file) => file.family === "libreoffice" && file.target === deps.launcherPlatform)
       : deps.manifest.files.find((file) => file.family === "speech-model" && file.id.startsWith("speech-model/any/sensevoice-"))
 
+  /** 一个路径在盘上实占多少字节(目录逐层累加,符号链接不跟);读不到 ⇒ 0。 */
+  const diskBytes = (target: string): number => {
+    let stat: fs.Stats
+    try {
+      stat = fs.lstatSync(target)
+    } catch {
+      return 0
+    }
+    if (!stat.isDirectory()) return stat.size
+    let names: string[] = []
+    try {
+      names = fs.readdirSync(target)
+    } catch {
+      return 0
+    }
+    return names.reduce((sum, name) => sum + diskBytes(join(target, name)), 0)
+  }
+  /** 核验过的解压目录不会再变:量一次就记住(LibreOffice 有上千个文件,设置页每次打开都重量不值得)。 */
+  const installedBytes = new Map<string, number>()
+  const installedDirBytes = (dir: string) => {
+    const known = installedBytes.get(dir)
+    if (known !== undefined) return known
+    const bytes = diskBytes(dir)
+    installedBytes.set(dir, bytes)
+    return bytes
+  }
+
   const cached = (pin: Pin) => {
     try {
       return fs.statSync(deps.files().targetPath(pin.id)).size === pin.bytes
@@ -59,7 +86,7 @@ export function createRuntimes(deps: {
   }
 
   /** 就绪判据的唯一实现;就绪时同时交出 soffice 与钉版(#1964 高保真预览用它定缓存名,钉版 id 含 `/`)。 */
-  function inspectLibreoffice(): { status: RuntimeStatus; ready?: { executable: string; pinSha256: string } } {
+  function inspectLibreoffice(): { status: RuntimeStatus; ready?: { executable: string; pinSha256: string }; installedDir?: string } {
     const pin = pinOf("libreoffice")
     if (!pin || !deps.launcherPlatform) return { status: { id: "libreoffice", state: "unsupported", detail: "这个平台没有发布文档转换组件", actions: [] } }
     const destination = join(documentRuntimeLocations(deps.userData).programs, deps.launcherPlatform)
@@ -89,8 +116,11 @@ export function createRuntimes(deps: {
       return {
         status: { id: "libreoffice", state: "ready", version: pin.version, actions: [] },
         ready: { executable: installed.executable, pinSha256: pin.sha256 },
+        installedDir: join(destination, installed.version!),
       }
-    if (cached(pin)) return { status: { id: "libreoffice", state: "missing", version: pin.version, detail: "已下载,首次生成文档时解压并核验", actions: [] } }
+    // 归档已下载且核过钉版:用户这边已经没有要做的事(首次生成文档时引擎自己解压核验),设置页说「就绪」。
+    // 高保真预览仍只认解压核验过的那一份(上面的 `ready` 字段,libreofficeReady)。
+    if (cached(pin)) return { status: { id: "libreoffice", state: "ready", version: pin.version, actions: [] } }
     if (installed) return { status: { id: "libreoffice", state: "missing", version: installed.version, detail: `可更新到 ${pin.version}`, actions: ["update"] } }
     return { status: { id: "libreoffice", state: "missing", version: pin.version, actions: ["install"] } }
   }
@@ -128,9 +158,19 @@ export function createRuntimes(deps: {
       return inspectLibreoffice().ready
     },
     status(): RuntimeStatus[] {
+      // #2000 运行环境:装好了写它在盘上实占的大小(下载的归档 + 解压核验过的目录);没装写要下载多大。
+      const sized = (status: RuntimeStatus, pin: Pin | undefined, onDisk: () => number): RuntimeStatus => {
+        if (!pin) return status
+        const bytes = status.state === "ready" ? onDisk() : 0
+        return { ...status, bytes: bytes || pin.bytes }
+      }
+      const lo = inspectLibreoffice()
+      const loPin = pinOf("libreoffice")
+      const voicePin = pinOf("sensevoice")
+      const archiveBytes = (pin: Pin | undefined) => (pin ? diskBytes(deps.files().targetPath(pin.id)) : 0)
       return [
-        libreoffice(),
-        sensevoice(),
+        sized(lo.status, loPin, () => archiveBytes(loPin) + (lo.installedDir ? installedDirBytes(lo.installedDir) : 0)),
+        sized(sensevoice(), voicePin, () => archiveBytes(voicePin)),
         cliStatus(),
         deps.osPlatform === "win32" ? { id: "wsl", state: "ready", actions: ["open-settings"] } : { id: "wsl", state: "unsupported", detail: "只在 Windows 上可用", actions: [] },
       ]
@@ -163,7 +203,7 @@ export function createRuntimes(deps: {
       const activityId = `runtime-download:${id}:${attempt}`
       const report = (status: "running" | "success" | "error" | "cancelled", error?: string) =>
         hub.upsert(
-          { id: activityId, kind: "runtime-download", title: LABEL[id], status, progress: { done: running.done, total: running.total, unit: "bytes" }, ...(error ? { error } : {}) },
+          { id: activityId, kind: "runtime-download", title: LABEL[id], source: id, status, progress: { done: running.done, total: running.total, unit: "bytes" }, ...(error ? { error } : {}) },
           () => {
             controller.abort()
             return { ok: true }
@@ -197,6 +237,13 @@ export function createRuntimes(deps: {
         changed()
       }
     },
+    /** 取消这个组件在途的下载(与活动胶囊的取消是同一个 AbortController);没有在途下载 ⇒ false。 */
+    cancel(id: RuntimeId): boolean {
+      const running = inflight.get(id)
+      if (!running) return false
+      running.controller.abort()
+      return true
+    },
     subscribe(listener: () => void) {
       listeners.add(listener)
       return () => listeners.delete(listener)
@@ -215,6 +262,9 @@ export function registerRuntimesIpc(input: { isAppRenderer: (id: number) => bool
     input.isAppRenderer(event.sender.id) && (id === "libreoffice" || id === "sensevoice" || id === "cli")
       ? runtimes.installOrUpdate(id)
       : ({ ok: false, code: "unsupported" } as const),
+  )
+  ipcMain.handle("runtimes-cancel", (event, id: unknown) =>
+    input.isAppRenderer(event.sender.id) && (id === "libreoffice" || id === "sensevoice") ? runtimes.cancel(id) : false,
   )
   return runtimes
 }

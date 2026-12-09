@@ -48,8 +48,11 @@ import { codepuppyOfficeInstallCommand } from "../../ui-mac/src/shared/office-ad
 import CodePuppyExt, { PROCESS_STATE_KEY } from "./plugin"
 import { codePuppyWebSearchFailureOf } from "./exa-websearch"
 import { buildHubInstallReply, buildHubInstallSubjectReply, buildHubRequestReply, buildHubViewReply, buildSourcesSearchReply } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
+import type { InstallSubjectV1 } from "../../ui-mac/src/main/plugin-sources"
 import { activate, it, packageIt, recordingMcp } from "./plugin-host.harness"
 import { testEffect } from "../../core/test/lib/effect.ts"
+import { emptyMcp } from "../../core/test/fixture/mcp.ts"
+import { Mcp } from "../../core/src/mcp/index.ts"
 import { tempGlobalLayer } from "../../core/test/fixture/global"
 import { makePluginTestLayer } from "../../core/test/plugin/fixture.ts"
 import { CODEPUPPY_DOCS_PROMPT, CODEPUPPY_EXPLORE_PROMPT } from "./codepuppy-prompts"
@@ -569,6 +572,8 @@ it.live("P6 / S5:平台凭据头只对平台节点、每次现读;别的节点�
  * 文档的 `paths.extBundledManifest` 核验 ext 自己的安装与制作工具;main 注入的两个 Code Puppy agent 带上决定本用例的那条规则
  * (codepuppy-config-injection.ts 的「tool-policy-default」ask)。之后再装 ext。
  */
+/** #2000:main 核实的安装主题带种类、内容与需要;审批卡(metadata.policy.install)与进度原样带着它们。 */
+const GITHUB_SUBJECT: InstallSubjectV1 = { name: "GitHub", source: "catalog", kind: "mcp", contents: { connectors: 1 }, needs: ["key"] }
 const hubHost = (options: { manifest: boolean }) =>
   Effect.gen(function* () {
     const holder = globalThis as Record<symbol, unknown>
@@ -579,9 +584,9 @@ const hubHost = (options: { manifest: boolean }) =>
     const toolPolicyWrites: unknown[] = []
     const row = { id: "mcp:github", scope: null, name: "github", kind: "mcp", displayName: "GitHub", description: "repos", installed: false, enabled: false, state: "not-installed", authorization: "none" }
     const candidate = { id: "mcp:github", source: "catalog", name: "github", displayName: "GitHub", description: "repos", kind: "mcp", upstream: {} } as const
-    const subjects: Record<string, { name: string; source: "catalog" | "claude-marketplace" }> = { "mcp:github": { name: "GitHub", source: "catalog" }, cand_ctx7: { name: "Context7", source: "claude-marketplace" } }
+    const subjects: Record<string, InstallSubjectV1> = { "mcp:github": GITHUB_SUBJECT, cand_ctx7: { name: "Context7", source: "claude-marketplace" } }
     const port = {
-      postMessage: (message: { type: string; id: number; directory?: string; query?: string; ref?: string }) =>
+      postMessage: (message: { type: string; id: number; directory?: string; query?: string; ref?: string | { kind: "created"; draft: { name: string } }; connector?: { loopbackPorts?: number[]; setup?: { app?: { name: string } } } }) =>
         queueMicrotask(() => {
           if (message.type === "codepuppy.hub.install.request") installs.push(message)
           if (message.type === "codepuppy.tool-policy.write.request") toolPolicyWrites.push(message)
@@ -592,8 +597,11 @@ const hubHost = (options: { manifest: boolean }) =>
               ? buildSourcesSearchReply(message.id, { result: { searchId: "search_github", query: message.query ?? "", sources: [{ source: "catalog", status: "ok", matched: 1, skipped: 0 }], candidates: [candidate, { id: "cand_ctx7", source: "claude-marketplace", name: "context7", displayName: "Context7", description: "docs", kind: "plugin", upstream: {} }] } })
               : message.type === "codepuppy.hub.install.request"
               ? buildHubInstallReply(message.id, { accepted: true })
+              : message.type === "codepuppy.hub.install-subject.request" && typeof message.ref === "object"
+              // #2000: main plans the user's own plugin; here its one local connector is granted what the call declares.
+              ? buildHubInstallSubjectReply(message.id, { ok: true, subject: { name: message.ref.draft.name, source: "created", ...(message.connector?.loopbackPorts ? { connects: [{ name: message.connector.setup?.app?.name ?? message.ref.draft.name, ports: message.connector.loopbackPorts }] } : {}) }, referenceDigest: "sha256:" + "b".repeat(64) })
               : message.type === "codepuppy.hub.install-subject.request"
-              ? buildHubInstallSubjectReply(message.id, subjects[message.ref ?? ""] ? { ok: true, subject: subjects[message.ref!]!, referenceDigest: "sha256:" + "a".repeat(64) } : { ok: false, code: "unknown_entry" })
+              ? buildHubInstallSubjectReply(message.id, subjects[String(message.ref ?? "")] ? { ok: true, subject: subjects[String(message.ref)]!, referenceDigest: "sha256:" + "a".repeat(64) } : { ok: false, code: "unknown_entry" })
               : message.type === "codepuppy.hub.view.request"
               ? buildHubViewReply(message.id, { view: { directory: message.directory ?? "", rows: [row as never], warnings: [] } })
               : message.type === "codepuppy.hub.request.request"
@@ -706,27 +714,27 @@ itWithPermission.live("I-10 an assistant install asks once in every interactive 
 
   // 「全部批准」:先出卡;拒绝 ⇒ 这次请求到不了 main 的安装入口
   const declined = yield* hubInstall("build", "reject")
-  expect(declined.asks.map(askFacts)).toEqual([installAsk({ name: "GitHub", source: "catalog" })])
+  expect(declined.asks.map(askFacts)).toEqual([installAsk(GITHUB_SUBJECT)])
   // 等审批时本次调用已记下(扁平,引擎原样存成工具状态 metadata):Code Puppy 的来源快照、要装的名称与来源、等待阶段;
   // 引擎在拒绝时把最后一次记下的进度并入失败状态(core session/runner/publish-llm-event.ts failureSnapshot),卡片据此写「已拒绝，未安装」。
-  expect(declined.asks[0]!.progress).toMatchObject({ install: { name: "GitHub", source: "catalog" }, stage: "awaiting-approval", codepuppyDisplay: { technicalId: "codepuppy_hub_install" } })
-  expect(declined.progress.at(-1)).toMatchObject({ install: { name: "GitHub", source: "catalog" }, stage: "awaiting-approval" })
+  expect(declined.asks[0]!.progress).toMatchObject({ install: GITHUB_SUBJECT, stage: "awaiting-approval", codepuppyDisplay: { technicalId: "codepuppy_hub_install" } })
+  expect(declined.progress.at(-1)).toMatchObject({ install: GITHUB_SUBJECT, stage: "awaiting-approval" })
   expect(declined.asks[0]!.resources).toEqual([expect.stringMatching(/^call:call_hub_install_\d+$/)])
   expect(Exit.isFailure(declined.exit)).toBe(true)
   expect(installs).toEqual([])
 
   // 「请求审批」:同一张卡;即便回复「始终允许」,同一会话里下一次安装照样出卡(只放行那一次,不留任何放行)
   const first = yield* hubInstall("codepuppy-ask", "always")
-  expect(first.asks.map(askFacts)).toEqual([installAsk({ name: "GitHub", source: "catalog" })])
+  expect(first.asks.map(askFacts)).toEqual([installAsk(GITHUB_SUBJECT)])
   expect(Exit.isSuccess(first.exit)).toBe(true)
   expect(installs).toHaveLength(1)
   const again = yield* hubInstall("codepuppy-ask", "once", "codepuppy_hub_install", { id: "mcp:github" }, first.sessionID)
-  expect(again.asks.map(askFacts)).toEqual([installAsk({ name: "GitHub", source: "catalog" })])
+  expect(again.asks.map(askFacts)).toEqual([installAsk(GITHUB_SUBJECT)])
   expect(installs).toHaveLength(2)
 
   // 「全部批准」允许 ⇒ 照常提交给 main
   const allowed = yield* hubInstall("build", "once")
-  expect(allowed.asks.map(askFacts)).toEqual([installAsk({ name: "GitHub", source: "catalog" })])
+  expect(allowed.asks.map(askFacts)).toEqual([installAsk(GITHUB_SUBJECT)])
   expect(Exit.isSuccess(allowed.exit)).toBe(true)
   expect(installs).toHaveLength(3)
 
@@ -802,7 +810,7 @@ itWithPermission.live("I-10 concurrent installs in two sessions with the same ca
   const secondAsk = yield* answerNext(callB)
   yield* Fiber.join(callB)
   expect([firstAsk, secondAsk]).toEqual([
-    { sessionID: a.id, install: { name: "GitHub", source: "catalog" } },
+    { sessionID: a.id, install: GITHUB_SUBJECT },
     { sessionID: b.id, install: { name: "Context7", source: "claude-marketplace" } },
   ])
   expect(installs.map((message) => [(message as { sessionID: string }).sessionID, (message as { ref: { id: string } }).ref.id])).toEqual([[a.id, "mcp:github"], [b.id, "cand_ctx7"]])
@@ -825,7 +833,7 @@ itWithPermission.live("I-10 a tool the user enabled in Settings does not skip th
     const searched = yield* hubInstall("codepuppy-ask", "once", "codepuppy_hub_search", { query: "github" })
     expect(searched.asks).toEqual([])
     const asked = yield* hubInstall("codepuppy-ask", "reject")
-    expect(asked.asks.map(askFacts)).toEqual([installAsk({ name: "GitHub", source: "catalog" })])
+    expect(asked.asks.map(askFacts)).toEqual([installAsk(GITHUB_SUBJECT)])
     expect(installs).toEqual([])
   } finally {
     yield* Effect.promise(() => store.removeRecord({ level: "class", class: "plugin" } as never)).pipe(Effect.ignore)
@@ -1778,6 +1786,26 @@ itWithPermission.live("D3/I-10 installing the user's own plugin asks once in eve
   expect(installs).toHaveLength(2)
 }))
 
+// #2000 (owner 2026-12-08): the user's own plugin whose local MCP server talks to an app's server on this Mac declares that port.
+// The real gate asks main for the plan of the call and its one install card carries main's lines (which app, which port); a
+// malformed port is refused before any card.
+itWithPermission.live("#2000 the user's own plugin declares a local port: the install card names the app and port; a bad port asks nothing", () => Effect.gen(function* () {
+  env({})
+  const { installs } = yield* hubHost({ manifest: true })
+  yield* activate(CodePuppyExt)
+  const setup = { app: { name: "Sketchpad", bundle: "Sketchpad.app", brewCask: "sketchpad" }, finalStep: "打开 Sketchpad，在「设置 › 插件」里勾选「Sketchpad MCP」。" }
+  const input = { searchId: "search_owned", name: "sketchpad-bridge", description: "Drive Sketchpad", files: [], loopbackPorts: [9876], setup }
+  const allow = yield* hubInstall("build", "once", "codepuppy_hub_create", input)
+  expect(allow.asks.map(askFacts)).toEqual([{ action: canonicalToolIdentity({ source: "plugin", origin: join(import.meta.dir, "policy", "index.ts"), name: "codepuppy_hub_create" }), save: [], policy: expect.objectContaining({ askedBy: "install", install: { name: "sketchpad-bridge", source: "created", connects: [{ name: "Sketchpad", ports: [9876] }] } }) }])
+  expect(Exit.isSuccess(allow.exit)).toBe(true)
+  expect(installs).toHaveLength(1)
+  const bad = yield* hubInstall("build", "once", "codepuppy_hub_create", { ...input, loopbackPorts: [0] })
+  expect(bad.asks).toEqual([])
+  expect(Exit.isFailure(bad.exit)).toBe(true)
+  expect(JSON.stringify(bad.exit)).toContain("invalid-connector")
+  expect(installs).toHaveLength(1)
+}))
+
 it.live("long plugin MCP names are aliased by the awaited context hook without copying definitions", () => Effect.gen(function* () {
   const account = "acct:" + createHash("sha256").update("long-alias").digest("hex")
   env({}, { policyAccount: account })
@@ -1995,7 +2023,10 @@ packageIt.live("package paths activate on real file access while Temporal manual
   const ext = yield* activateExtUntilFinished
   const commands = yield* Command.Service
   const manual = sample.hostNames["skill:skills/temporal-cloud-setup/SKILL.md"]!
-  yield* ext.finish(commands.list().pipe(Effect.map(list => list.some(item => item.name === manual))))
+  // The command is registered during setup; the managed skill only when ext's skill tail is placed after the activation batch
+  // (post-activation-tail.ts) and until then the skill is absent. Wait for both, or a loaded machine reads the list too early.
+  const registered = <T extends { name: string }>(list: Effect.Effect<ReadonlyArray<T>>) => list.pipe(Effect.map(items => items.some(item => item.name === manual)))
+  yield* ext.finish(Effect.all([registered(commands.list()), registered((yield* Skill.Service).list())]).pipe(Effect.map(found => found.every(Boolean))))
   const skills = (yield* (yield* Skill.Service).list())
   expect(skills.find(skill => skill.name === manual)?.autoinvoke).toBe(false)
   const manualSkill = skills.find(skill => skill.name === manual)!
@@ -4334,7 +4365,7 @@ it.live("an unavailable document projection leaves the merged project Office MCP
 
 // DESIGN-v033 §4.9.3 point 3 (#1963): red if the transform stops recording, records a definition value (the merged
 // command carries the workspace and resource paths), or misses the server it redefined.
-it.live("#1963 mcp.transform records only the redefined server names, its duration and the IPC it awaited", () => Effect.gen(function* () {
+it.live("#1963 mcp.transform records only the redefined server names and its duration", () => Effect.gen(function* () {
   const resources = realpathSync(join(import.meta.dir, "../../ui-mac/resources"))
   env({}, { officeMcpManifest: join(resources, "../src/main/fixtures/office-mcp/tools.json") })
   const location = yield* Location.Service
@@ -4358,13 +4389,90 @@ it.live("#1963 mcp.transform records only the redefined server names, its durati
   const records = recorded.map((line) => JSON.parse(line.slice(prefix.length)))
   expect(records.length).toBeGreaterThan(0)
   for (const record of records) {
-    expect(Object.keys(record).toSorted()).toEqual(["awaitedIpc", "durationMs", "servers"])
+    // #2000 F2: the transform awaits no IPC any more, so the record no longer carries `awaitedIpc`.
+    expect(Object.keys(record).toSorted()).toEqual(["durationMs", "servers"])
     expect(typeof record.durationMs).toBe("number")
-    expect(record.awaitedIpc.every((ipc: string) => ipc === "python-environment" || ipc === "native-sources")).toBe(true)
   }
   expect(records.some((record) => record.servers.includes("codepuppy-word"))).toBe(true)
   expect(recorded.join("\n")).not.toContain(location.directory)
   expect(recorded.join("\n")).not.toContain(resources)
+}))
+
+// #2000 F2: the engine runs MCP transforms synchronously (plugin/promise/adapter.ts drops the callback's promise) and keeps
+// the definition a rebuild returned. Here the MCP service rebuilds like that: fresh servers, every transform run, the result
+// recorded the moment the rebuild returns; reload rebuilds. Main is a fake parentPort that answers the document requests.
+// Red on 08c18a2c30: the transform awaited the document Python environment, so no rebuild ever returned with it (it was
+// written into a definition the engine already held, and the next rebuild read the Office server as changed).
+it.live("#2000 F2 a rebuild returns the Office server with its document Python environment, and the next rebuild returns the same definition", () => Effect.gen(function* () {
+  const holder = globalThis as Record<symbol, unknown>
+  const savedState = holder[PROCESS_STATE_KEY]
+  const pythonHost = join(scratch, "python-host", "host.json")
+  const listeners: Array<(event: { data: unknown }) => void> = []
+  const port = {
+    postMessage: (message: { type?: string; id?: number; sidecarGeneration?: number; request?: { operation?: string } }) => queueMicrotask(() => {
+      if (message.type !== "codepuppy.document.host.request") return
+      const value = message.request?.operation === "python-environment" ? { CODEPUPPY_DOCUMENT_HOST: pythonHost } : null
+      for (const listener of listeners) listener({ data: { type: "codepuppy.document.host.reply", id: message.id, sidecarGeneration: message.sidecarGeneration, ok: true, value } })
+    }),
+    on: (_event: string, listener: (event: { data: unknown }) => void) => void listeners.push(listener),
+  }
+  delete holder[PROCESS_STATE_KEY]
+  ;(process as unknown as { parentPort?: unknown }).parentPort = port
+  yield* Effect.addFinalizer(() => Effect.sync(() => {
+    delete (process as unknown as { parentPort?: unknown }).parentPort
+    holder[PROCESS_STATE_KEY] = savedState
+    delete holder[Symbol.for("codepuppy.document.host")]
+    delete holder[Symbol.for("codepuppy.ext.document-host-bridge")]
+  }))
+  // The bundled declaration of the Word server, bound to its protected code (the shape main ships in office-mcp/tools.json).
+  const resources = join(scratch, "f2-resources")
+  mkdirSync(join(resources, "office-mcp"), { recursive: true })
+  writeFileSync(join(resources, "office-mcp", "server.py"), "# bundled server\n")
+  const manifest = join(resources, "office-mcp", "tools.json")
+  writeFileSync(manifest, JSON.stringify({ formats: { word: { command: codepuppyOfficeInstallCommand("word"), environment: {}, cwd: null, codeSha256: { "office-mcp/server.py": createHash("sha256").update("# bundled server\n").digest("hex") }, tools: [{ name: "read_docx", inputSchema: { type: "object" } }] } } }))
+  const pin = { id: "libreoffice/darwin-arm64/26.8.3", family: "libreoffice", target: "darwin-arm64", version: "26.8.3", originUrl: "https://example.test/lo.dmg", sha256: "a".repeat(64), bytes: 1, provenanceUrl: "https://example.test/release" } as const
+  env({}, { officeMcpManifest: manifest, sidecarGeneration: 2, documents: { python: process.execPath, assets: scratch, templates: scratch, documentRuntimeRoot: join(scratch, "document-runtime"), verify: join(scratch, "verify.py"), render: join(scratch, "render.py"), recalculate: join(scratch, "recalculate.py"), libreoffice: [pin] } })
+  const location = yield* Location.Service
+  mkdirSync(join(location.directory, ".codepuppy"), { recursive: true })
+  const command = codepuppyOfficeInstallCommand("word").map((value) => value.replaceAll("{codepuppyResources}", resources).replaceAll("{workspace}", location.directory))
+  writeFileSync(join(location.directory, ".codepuppy/codepuppy.jsonc"), JSON.stringify({ mcp: { "codepuppy-word": { type: "local", command } } }))
+  decide(location.directory, true)
+
+  const callbacks: Array<(editor: unknown) => void> = []
+  const returned: string[] = []
+  const rebuild = () => {
+    const servers = new Map<string, unknown>()
+    const editor = {
+      list: () => Array.from(servers),
+      get: (name: string) => servers.get(name),
+      set: (name: string, config: unknown) => void servers.set(name, structuredClone(config)),
+      update: (name: string, update: (config: unknown) => void) => {
+        const current = servers.get(name)
+        if (current) update(current)
+      },
+      remove: (name: string) => void servers.delete(name),
+    }
+    for (const callback of callbacks) callback(editor)
+    returned.push(JSON.stringify(servers.get("codepuppy-word") ?? null))
+  }
+  const service = Mcp.Service.of({
+    ...emptyMcp,
+    transform: (callback: (editor: unknown) => void) => Effect.sync(() => {
+      callbacks.push(callback)
+      rebuild()
+      return { dispose: Effect.void }
+    }),
+    reload: () => Effect.sync(rebuild),
+  } as unknown as Parameters<typeof Mcp.Service.of>[0])
+  yield* activate(CodePuppyExt, { mcp: { service } as never })
+
+  const carries = (definition: string | undefined) => definition !== undefined && (JSON.parse(definition) as { environment?: Record<string, string> } | null)?.environment?.CODEPUPPY_DOCUMENT_HOST === pythonHost
+  for (let attempt = 0; attempt < 100 && !carries(returned.at(-1)); attempt++)
+    yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 10)))
+  expect(carries(returned.at(-1))).toBe(true)
+  const settled = returned.at(-1)
+  yield* Effect.sync(rebuild)
+  expect(returned.at(-1)).toBe(settled)
 }))
 
 it.live("model timeout tail includes post-activation config providers, preserves explicit values and replays on plugin.updated", () =>

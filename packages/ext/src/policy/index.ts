@@ -45,11 +45,13 @@ import {
 import type { PermissionRule } from "./managed"
 import { createToolPolicyStore, defaultPolicyBaseDir, type McpEntry, type ToolPolicyWriter } from "./resolver"
 import { classifyPermissionRequest, RISK_METADATA_KEY } from "./risk"
+import { isSoftwareInstall } from "./software-install"
+import type { ExecutionBinding } from "./execution"
 import { TOOL_POLICY_RPC_DEFINITION, toolPolicyHandlers } from "./rpc"
 import type { ToolDisplaySnapshotV1 } from "../../../schema/src/tool-identity"
 import { isCodePuppyPolicyRequest } from "../../../schema/src/codepuppy-tool-policy"
 import type { HubBridge, HubInstallSubject } from "../hub-bridge"
-import { denyHubMutationForAutomation, resolveHubInstallAsk } from "../hub-tools"
+import { confirmShownInstall, denyHubMutationForAutomation, resolveHubInstallAsk, type HubInstallApproval } from "../hub-tools"
 import { createExternalDirectoryRead } from "../external-directory-rule"
 import { createSecretMask } from "../secret-mask"
 import { createSessionStagedAttachments } from "../attachment-reader-hooks"
@@ -79,7 +81,7 @@ export interface PolicyRegistration {
    * card names it while the approval waits and after a decline). Resolves when allowed; a decline is rethrown as the
    * engine raised it. A call the gate did not prepare is refused (fail-closed).
    */
-  readonly askInstall: (call: InstallCall) => Promise<void>
+  readonly askInstall: (call: InstallCall) => Promise<HubInstallApproval | void>
 }
 
 /** One tool call: provider call IDs repeat across sessions and messages, so all three identify it. */
@@ -111,7 +113,7 @@ export function policyWorkspace(location: Plugin.Context["location"]): string {
  * `toolPolicy`: who writes the tool policy document (SPEC-engine-config-fence BR-03, DESIGN §4.5). The extension passes the hub bridge's
  * writer — main, over the parent port — whenever the process has one; absent (CLI, test hosts) the store writes directly.
  */
-export async function registerPolicy(context: Plugin.Context, unattended: UnattendedState, resolveInstallSubject: HubBridge["resolveInstallSubject"], toolPolicy?: ToolPolicyWriter, network?: HubBridge["network"], readWriteScope?: HubBridge["readWriteScope"], cloudHost?: () => string | undefined): Promise<PolicyRegistration> {
+export async function registerPolicy(context: Plugin.Context, unattended: UnattendedState, resolveInstallSubject: HubBridge["resolveInstallSubject"], toolPolicy?: ToolPolicyWriter, network?: HubBridge["network"], readWriteScope?: HubBridge["readWriteScope"], cloudHost?: () => string | undefined, executionBindings?: ReadonlyMap<string, ExecutionBinding>): Promise<PolicyRegistration> {
   const env = process.env
   const externalRead = createExternalDirectoryRead()
   const home = os.homedir()
@@ -150,7 +152,7 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
   const displays = new Map<string, ToolDisplaySnapshotV1>()
   // BR-10: install calls the gate prepared (keyed by session + message + call) — deferred to the tool's own ask, or already
   // asked here (same-named unverified tool).
-  const installAsks = new Map<string, { decision: GateDecision; call: GateCall; install: { subject?: HubInstallSubject } } | "asked">()
+  const installAsks = new Map<string, { decision: GateDecision; call: GateCall; install: { subject: HubInstallSubject; referenceDigest?: string } } | "asked">()
   const codeModeDenials = new Map<string, UnattendedDenial | undefined>()
   const profile = (sessionID: string, agent?: string) => unattended.unattendedProfile(sessionID, agent, async () => (await context.session.get({ sessionID })).agent ?? "")
   const denied = (callID: string | undefined, denial: UnattendedDenial) => {
@@ -485,7 +487,9 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
     externalRead.evaluate(event)
     // v7 BR-11: an after-the-fact card whose calls all stopped before the engine created the request is not shown.
     if (event.action === "external_directory" && event.source?.type === "tool" && withdrawnRefusedWrites.has(toolCallKey({ sessionID: event.sessionID, messageID: event.source.messageID, id: event.source.id }))) { event.effect = "deny"; return }
-    const directoryAsked = await evaluateDirectoryWrite(event, readWriteScope)
+    // #2000: a subagent's session takes the tier of the step that started it (execution.ts), as its fence decision does.
+    const tier = executionBindings?.get(event.sessionID)?.tier ?? event.agent
+    const directoryAsked = await evaluateDirectoryWrite(event, readWriteScope, tier)
     if (isCodePuppyPolicyRequest(event.metadata)) {
       // BR-10: an assistant-initiated install asks in every tier — no allow rule, saved approval or tier skips it.
       if (isInstallAsk(event.metadata) && event.effect !== "deny") event.effect = "ask"
@@ -508,6 +512,9 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
       else if (event.effect === "ask" && (packageCallAllows(canonicalToolIdentity(sourceFacts.identity), rules) || hook !== undefined)) event.effect = "allow"
     }
     await requestPackagePermission(event)
+    // #2000 (owner 2026-12-08): in 自动 a software install onto this Mac (software-install.ts) asks on the ordinary card, and a saved
+    // 「始终允许」 answers it just below like any other command grant. 全部批准 never asks; 请求审批 already asks; 只读 denies the shell.
+    if (event.action === "shell" && event.effect === "allow" && tier !== UNSANDBOXED_AGENT && isSoftwareInstall(event.resources)) event.effect = "ask"
     // #1994 (DESIGN §4.5.1): a folder / command / capability "always allow" the user saved answers an ask the engine made — in a Git
     // project the project's rules and the user-global ones, elsewhere the user-global ones. It never turns a deny into allow (managed and
     // configured denies stay), never reaches an every-time ask (a Code Puppy policy request, held above), never answers a folder write
@@ -597,7 +604,9 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
       const prepared = installAsks.get(key)
       if (!prepared) throw Error("not installed: this install has no prepared approval")
       installAsks.delete(key)
-      if (prepared !== "asked") await confirm(deps, prepared.decision, prepared.call, prepared.install)
+      if (prepared === "asked") return
+      // #2000 R2 #1:批准后主题变了 ⇒ 换成现在的内容再问;交回批准的那份,安装只装它。
+      return confirmShownInstall(prepared.install, (install) => confirm(deps, prepared.decision, prepared.call, install), () => resolveHubInstallAsk(prepared.call, true, resolveInstallSubject, context.location.directory))
     },
     seal: async () => {
       await context.shell.hook("create.before", (event) => secrets.command(event))
@@ -620,11 +629,11 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
           // refused before any ask (an unnamed draft) — still shows its tool and source.
           displays.set(event.id, displaySnapshot(decision.facts))
           // R-4: main verifies what an install names; an ID it cannot verify asks without a subject instead of refusing.
-          const install = facts.identity.source === "plugin" ? await resolveHubInstallAsk(event, facts.authority.kind === "codepuppy-bundled", resolveInstallSubject) : undefined
+          const install = facts.identity.source === "plugin" ? await resolveHubInstallAsk(event, facts.authority.kind === "codepuppy-bundled", resolveInstallSubject, context.location.directory) : undefined
           const preparedHook = packageHook(event, facts)
           calls.set(toolCallKey(event), event)
           // BR-10: the verified install tool asks from its own call (`askInstall`), once it has recorded what it installs.
-          if (install?.subject) installAsks.set(toolCallKey(event), { decision, call: { tool: event.tool, sessionID: event.sessionID, agent: event.agent, messageID: event.messageID, id: event.id, input: event.input }, install })
+          if (install?.subject) installAsks.set(toolCallKey(event), { decision, call: { tool: event.tool, sessionID: event.sessionID, agent: event.agent, messageID: event.messageID, id: event.id, input: event.input }, install: { subject: install.subject, ...(install.referenceDigest ? { referenceDigest: install.referenceDigest } : {}) } })
           else await confirm(deps, decision, event, install)
           if (install && !install.subject) installAsks.set(toolCallKey(event), "asked")
           const hook = preparedHook ?? packageHook(event, facts)
@@ -711,8 +720,8 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
 
 
 /** Returns `"ask"` when the fence still has to grant the folder (the card must be answered; no saved rule answers it). */
-export async function evaluateDirectoryWrite(event: { agent?: string; action: string; effect: "allow" | "ask" | "deny"; metadata?: unknown }, readWriteScope?: HubBridge["readWriteScope"]): Promise<"ask" | undefined> {
-  if (event.agent === UNSANDBOXED_AGENT) return
+export async function evaluateDirectoryWrite(event: { agent?: string; action: string; effect: "allow" | "ask" | "deny"; metadata?: unknown }, readWriteScope?: HubBridge["readWriteScope"], tier = event.agent): Promise<"ask" | undefined> {
+  if (tier === UNSANDBOXED_AGENT) return
   if (event.action !== "external_directory" || event.effect === "deny") return
   const request = directoryAccessMetadata(event.metadata)
   if (!request || request.access !== "write") return

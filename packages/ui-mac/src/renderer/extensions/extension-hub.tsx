@@ -35,7 +35,7 @@ import { PluginSourceResults, PluginSourceChoices } from "./plugin-source-result
 import { PrerequisiteBadges } from "./package-capabilities"
 import type { PreparedPluginSourceV1, PreparePluginSourceInputV1 } from "../../main/plugin-sources"
 import type { PackageUpdateCheckV1 } from "../../shared/plugin-install"
-import { BuiltinControlsPanel } from "./builtin-controls-panel"
+import { BUILTIN_COMMANDS, BuiltinControlsPanel } from "./builtin-controls-panel"
 import { catalog, catalogSource, entryVersion, refreshCatalog } from "./catalog-source"
 import { installableCatalogEntries, installableCatalogPackages } from "./catalog-installable-view"
 import { Dialog } from "../codepuppy-ui/Dialog"
@@ -79,7 +79,10 @@ import { catalogPackageSections, findManagedPackage, packageLabel, packageOwnerK
 import { sidebarCollapsed } from "../sidebar/sidebar-state"
 import { parseFailureCode } from "@opencode/schema/codepuppy-net-failure"
 import { extensionError, mcpFailureReason, catalogDescription, iconFor, iconForRow, MoreMenu, PackageLogo, typeLabel, Svg, HubIc, KitIc, lineIconFor, RowStatus, type MoreMenuItem } from "./ext-presentation"
-import { EXTENSION_STATE_COPY, EXTERNAL_IMPORT_COPY, packageCopy } from "./package-copy"
+import { EXTERNAL_IMPORT_COPY, packageCopy } from "./package-copy"
+import { ACTION_LABEL, extensionStatusWord, rowToneOf } from "./extension-status-word"
+import { Button as UiButton, Icon } from "../design-system"
+import { PackageApiKeyDialog, PackageOAuthDialog, packageKeyUrl } from "./package-account-dialog"
 import { ExternalImportSheet } from "./external-import-sheet"
 import { projectionFor } from "./extension-status-client"
 import { stageNextAction } from "./package-stage"
@@ -120,6 +123,7 @@ const TABS: { key: HubSection; labelKey: string; subKey: string; searchKey: stri
   { key: "connectors", labelKey: "codepuppy.ext.tabConnectors", subKey: "codepuppy.ext.connectorsSub", searchKey: "codepuppy.ext.searchConnectors" },
   { key: "skills", labelKey: "codepuppy.ext.tabSkills", subKey: "codepuppy.ext.skillsSub", searchKey: "codepuppy.ext.searchSkills" },
   { key: "agents", labelKey: "codepuppy.ext.tabAgents", subKey: "codepuppy.ext.agentsSub", searchKey: "codepuppy.ext.searchAgents" },
+  { key: "packages", labelKey: "codepuppy.ext.tabPackages", subKey: "codepuppy.ext.packagesSub", searchKey: "codepuppy.ext.searchPackages" },
 ]
 // Connector grouping order (catalog `category`). "other" catches anything unmapped.
 const CAT_ORDER = ["dev", "office", "research", "china-office", "design", "other"] as const
@@ -213,7 +217,7 @@ export function ExtensionHub(props: {
     () => extIpc.nativeSources(projectDir()),
   )
   onCleanup(extIpc.onHubViewChanged(() => { void refetchNative() }))
-  const NATIVE_PAGE: Record<HubSection, readonly NativeSourceRowV1["kind"][]> = { connectors: ["mcp", "plugin"], skills: ["skill", "command"], agents: ["agent"] }
+  const NATIVE_PAGE: Record<HubSection, readonly NativeSourceRowV1["kind"][]> = { connectors: ["mcp", "plugin"], skills: ["skill", "command"], agents: ["agent"], packages: [] }
   const nativeKey = (row: NativeSourceRowV1) => JSON.stringify([row.file, row.kind, row.entry, row.target ?? null])
   const nativeAll = () => {
     const state = nativeRows()
@@ -456,13 +460,26 @@ export function ExtensionHub(props: {
       else delete next[id]
       return next
     })
-  const setErrFor = (id: string, msg: string | null) =>
+  // #2000(样张 #hub-stage-install):目录卡只有图标、名称、一行说明与一个动作 —— 安装失败说一次(提示条),不钉在卡上;
+  // 详情页仍在原处说明。
+  const setErrFor = (id: string, msg: string | null) => {
+    if (msg && cardErr()[id] !== msg) pushToast({ kind: "error", title: msg })
     setCardErr((prev) => {
       const next = { ...prev }
       if (msg) next[id] = msg
       else delete next[id]
       return next
     })
+  }
+  /** 正在安装的那一张卡:按钮的位置换成「正在安装」,只有这一张。 */
+  const InstallingPill = (cp: { text: string }) => (
+    <span class="codepuppy-ext-act-status" data-installing="">
+      <span class="ui-status pill running">
+        <Icon name="loader" size={12} class="spin" />
+        <span class="lbl">{cp.text}</span>
+      </span>
+    </span>
+  )
   // REQ-019 T2:详情页目标(catalog 条目或引擎 agent)。非空 = 当前 tab 内下钻显示详情页。
   const [detail, setDetail] = createSignal<DetailTarget | null>(null)
   // 管理页的目标:包 id 加作用域(#1908:同一个包装在全局与本项目时两份分得清;只知道 id 的入口不带作用域)。
@@ -470,13 +487,17 @@ export function ExtensionHub(props: {
   const managedPackageId = () => managedTarget()?.packageId ?? null
   const setManagedPackageId = (packageId: string | null) => setManagedTarget(packageId === null ? null : { packageId })
   /** 从一行已装包打开它的管理页:带上这一份的作用域。 */
-  const managePackage = (pack: InstalledPackageV1) => setManagedTarget({ packageId: pack.packageId, scope: packageScopeOf(pack) })
+  const managePackage = (pack: InstalledPackageV1, stage?: "prompt_api_key" | "prompt_oauth") => {
+    setManagedTarget({ packageId: pack.packageId, scope: packageScopeOf(pack) })
+    if (stage) setStagePrompt({ packageId: pack.packageId, action: stage })
+  }
   // 管理页名称下的说明:与列表行同一来源(目录视图 → 目录条目 → 组成类型)。
   const managedDescription = (pack: InstalledPackageV1) => {
     const entry = installableEntries().find((candidate) => candidate.id === pack.packageId)
     return (
       packageCopy(catalog().packages?.find((view) => view.catalogId === pack.packageId)?.presentation)?.description ??
       (entry ? catalogDescription(entry) : undefined) ??
+      pack.description ??
       packageComponentEntries(pack.components).map((component) => typeLabel(component.kind as InstallReceipt["type"])).join(" · ")
     )
   }
@@ -539,6 +560,31 @@ export function ExtensionHub(props: {
   // #1994 §4.3.4:外部导入只在用户点「添加 ▾ → 从本机其他工具导入」时出现,启动不弹。
   const [externalImportOpen, setExternalImportOpen] = createSignal(false)
   const [stagePrompt, setStagePrompt] = createSignal<{ packageId: string; action: "prompt_api_key" | "prompt_oauth" }>()
+  // #2000(样张 #hub-stage-api-key / #hub-stage-oauth):装完缺密钥 / 缺授权,或在列表行上点「填写密钥 / 去授权」——
+  // 对话框就开在当前列表之上,不跳到管理页;取消即落在「待配置 / 待授权」,入口留在原处。下一步只读 main 的投影。
+  type HubStage =
+    | { kind: "api_key"; packageId: string; scopeKey: string; label: string; componentId?: string; keys: readonly { id: string; label: string }[]; chain: boolean }
+    | { kind: "oauth"; packageId: string; scopeKey: string; label: string; componentId?: string; serviceName: string; chain: boolean }
+  const [hubStage, setHubStage] = createSignal<HubStage | null>(null)
+  const stageOf = (item: ExtensionStatusProjectionV1, label: string, want: "prompt_api_key" | "prompt_oauth" | "any", chain: boolean): HubStage | undefined => {
+    const base = { packageId: item.packageId, scopeKey: item.scopeKey, label, chain }
+    const key = want !== "prompt_oauth" ? item.components.find((component) => component.auth.kind === "needs_api_key") : undefined
+    if (key?.auth.kind === "needs_api_key" && key.auth.missingKeys.length) return { ...base, kind: "api_key", componentId: key.componentId, keys: key.auth.missingKeys }
+    const account = want !== "prompt_api_key" ? item.components.find((component) => component.kind === "mcp" && component.name && (component.auth.kind === "needs_auth" || component.auth.kind === "auth_expired" || component.auth.kind === "client_config_error")) : undefined
+    if (account?.name) return { ...base, kind: "oauth", componentId: account.componentId, serviceName: account.name }
+    return undefined
+  }
+  /** 打开一个包的下一步(缺密钥先于缺授权);没有要做的就什么都不开。`scopeKey` 是那一行的安装范围("" = 所有项目):
+   *  同一个包装在全局又装在本项目时,问的是当前文件夹下的状态,取的是那一份(Codex 审查 #2000-2)。 */
+  const openHubStage = async (packageId: string, scopeKey: string, label: string, want: "prompt_api_key" | "prompt_oauth" | "any", chain: boolean) => {
+    const directory = projectDir()
+    const fresh = await extensionsIpc()?.status(directory ? { id: packageId, directory } : { id: packageId }).catch(() => undefined)
+    const same = (entry: ExtensionStatusProjectionV1) => entry.packageId === packageId && entry.scopeKey === scopeKey
+    const item = fresh?.find(same) ?? ext.store.projections?.find(same)
+    const next = item ? stageOf(item, label, want, chain) : undefined
+    if (next) setHubStage(next)
+    return next !== undefined
+  }
   const [cmType, setCmType] = createSignal<"local" | "remote">("local")
   const [cmName, setCmName] = createSignal("")
   const [cmCommand, setCmCommand] = createSignal("")
@@ -566,7 +612,16 @@ export function ExtensionHub(props: {
       else next.delete(packageId)
       return next
     })
-  const [packErr, setPackErr] = createSignal<Record<string, string>>({})
+  type HeldRowAction = { action: { label: string; kind: "authorize" | "configure" | "reconnect" | "retry" | "view" }; inFlight: boolean }
+  const [heldRowActions, setHeldRowActions] = createSignal<Record<string, HeldRowAction>>({})
+  const [packErr, setPackErrSignal] = createSignal<Record<string, string>>({})
+  // #2000:包操作的失败说一次(提示条),不再钉在卡上;详情页照旧在原处说明。
+  const setPackErr = (next: (current: Record<string, string>) => Record<string, string>) =>
+    setPackErrSignal((current) => {
+      const value = next(current)
+      for (const [id, text] of Object.entries(value)) if (text && current[id] !== text) pushToast({ kind: "error", title: text })
+      return value
+    })
   /** 上一次整包移除**留下了什么、为什么**。
    *
    *  它**不能**挂在包卡里:移除成功之后那张卡当场就没了(包图没了),挂在卡里的解释会跟着
@@ -599,6 +654,8 @@ export function ExtensionHub(props: {
     if (result.ok) {
       setHighlightPackage(result.packageId)
       await refetchPackages()
+      // #2000 UX-02:市场 / 来源装上的包走同一条分步流程 —— 缺密钥或要授权就当场打开对话框。
+      void openHubStage(result.packageId, "", result.displayName ?? result.packageId, "any", true)
     }
     return result
   }
@@ -644,9 +701,12 @@ export function ExtensionHub(props: {
   // 一键更新就是走既有安装通道装那个更新 —— 不另开写通道。检查结果只在这次打开期间有效,更新后重新检查才有新结果。
   const [updateChecks, setUpdateChecks] = createSignal<Record<string, PackageUpdateCheckV1>>({})
   const [checkingUpdates, setCheckingUpdates] = createSignal(false)
+  // #2000:单行「⋯ → 检查更新」在那一行上原地转圈,查完换成结果。
+  const [checkingPackage, setCheckingPackage] = createSignal<string>()
   const runCheckUpdates = async (packageId?: string) => {
     if (checkingUpdates()) return
     setCheckingUpdates(true)
+    setCheckingPackage(packageId)
     try {
       const rows = await extIpc.checkPackageUpdates(packageId)
       setUpdateChecks((current) => ({ ...current, ...Object.fromEntries(rows.map((row) => [row.packageId, row])) }))
@@ -668,6 +728,7 @@ export function ExtensionHub(props: {
       flash(t("codepuppy.ext.updatesCheckFailed"), "error")
     } finally {
       setCheckingUpdates(false)
+      setCheckingPackage(undefined)
     }
   }
   const runUpgradePackage = async (packageId: string) => {
@@ -788,9 +849,9 @@ export function ExtensionHub(props: {
         await refetchPackages()
         // #1994 §4.3.3:装完缺密钥 / 缺授权 ⇒ 立即打开对应的对话框(在它的管理页上);下一步只读 main 的投影。
         const installed = await extensionsIpc()?.status({ id: view.catalogId }).catch(() => undefined)
-        const next = stageNextAction(installed?.find((item) => item.packageId === view.catalogId))
-        if (next !== "none") setStagePrompt({ packageId: view.catalogId, action: next })
-        if (detail()?.kind === "package" || next !== "none") { setDetail(null); setManagedPackageId(view.catalogId) }
+        const next = stageNextAction(installed?.find((item) => item.packageId === view.catalogId && item.scopeKey === ""))
+        if (detail()?.kind === "package") { setDetail(null); setManagedPackageId(view.catalogId) }
+        if (next !== "none") void openHubStage(view.catalogId, "", packageCopy(view.presentation).displayName, next, true)
         flash(t("codepuppy.ext.packageAddedName", { name: packageCopy(view.presentation).displayName }), "success")
       }
       const latest = await extIpc.packageDetail(view.catalogId)
@@ -984,11 +1045,10 @@ export function ExtensionHub(props: {
     }
     return CAT_ORDER.filter((c) => map.has(c)).map((c) => ({ cat: c as string, items: map.get(c)! }))
   }
-  const connectorGroups = createMemo(() => groupByCategory([...browsable("mcp"), ...browsable("plugin")]))
   const packageIsInstalled = (view: CatalogPackageViewV1) => { const state = installedPackages(); return (state?.ok && state.packages.some((pack) => pack.packageId === view.catalogId)) || ext.isInstalled(view) }
   // #1992:可添加的扩展包按组件种类分到各页 —— 纯技能包在技能页、纯助手包在助手页,混合包出现在它组件落到的每一页。
   const browsableKitPackages = createMemo(() => installablePackages().filter((view) => !view.cloud && !packageIsInstalled(view) && matchesPackage(view)))
-  const browsablePackagesOn = (page: HubSection) => browsableKitPackages().filter((view) => catalogPackageSections(view).includes(page))
+  const browsablePackagesOn = (page: HubSection) => (page === "packages" ? browsableKitPackages() : browsableKitPackages().filter((view) => catalogPackageSections(view).includes(page)))
   const browsablePackages = createMemo(() => browsablePackagesOn("connectors"))
   const browsableAgentPackages = createMemo(() => browsablePackagesOn("agents"))
   // 技能页「推荐」:目录条目与扩展包按同一份目录分类成组,一个分类只出一个组头。
@@ -1200,6 +1260,8 @@ export function ExtensionHub(props: {
     try {
       for (const r of updatable().filter((r) => sectionOfType(r.type) === section()))
         if ((await runUpdateOne(r)) !== undefined) break
+      // #2000:「检查更新」查出有新版的包同样在这里更新 —— 两个按钮读同一份结果。
+      for (const pack of pageUpgradablePackages()) await runUpgradePackage(pack.packageId)
     } finally {
       setUpdFlight(false)
     }
@@ -1372,6 +1434,8 @@ export function ExtensionHub(props: {
       if (!result.ok) { setErrFor(entry.id, "message" in result && typeof result.message === "string" ? result.message : extensionError(result.reason, "codepuppy.ext.error.installPackage")); return }
       await refetchPackages()
       flash(t("codepuppy.ext.packageAddedName", { name: entry.displayName }), "success")
+      // #2000 UX-02:目录条目的「+」与扩展包同一条分步流程 —— 缺密钥或要授权就当场打开对话框。
+      void openHubStage(entry.id, "", entry.displayName, "any", true)
     } catch {
       setErrFor(entry.id, t("codepuppy.ext.error.installUnknown"))
     } finally {
@@ -1479,28 +1543,24 @@ export function ExtensionHub(props: {
     const cst = createMemo(() => statusOf(e.id))
     const archivedNow = () => isArchived(cst())
     const retiredNow = () => retiredCommunityOfficeFor({ id: e.id, name: e.name }) !== undefined
+    const installingNow = () => stage()[e.id] === "checking" || stage()[e.id] === "installing" || isBusy()
     return (
       <div
         class="codepuppy-ext-kit codepuppy-ext-card"
         data-clickable=""
         data-entry={e.id}
         data-dim={cp.dim ? "" : undefined}
+        data-busy={installingNow() ? "" : undefined}
         onClick={() => openEntryDetail(e)}
       >
         <span class="codepuppy-ext-kit-ic"><KitIc id={e.id} glyph={ic.glyph} /></span>
         <div class="codepuppy-ext-kit-body">
           <div class="codepuppy-ext-kit-ttl">
             <b title={e.name}>{e.displayName}</b>
-            <Show when={stage()[e.id] === "checking" || stage()[e.id] === "installing" || isBusy()}>
-              <RowStatus tone="progress" text={stage()[e.id] === "checking" ? t("codepuppy.ext.stageChecking") : t("codepuppy.ext.stageInstalling")} />
-            </Show>
           </div>
           <div class="codepuppy-ext-kit-desc">{catalogDescription(e)}</div>
-          {/* B11:失败行内,不裸 toast */}
-          <Show when={cardErr()[e.id]}>
-            <p class="codepuppy-ext-card-err">{cardErr()[e.id]}</p>
-          </Show>
         </div>
+        <Show when={!installingNow()} fallback={<InstallingPill text={stage()[e.id] === "checking" ? t("codepuppy.ext.stageChecking") : "正在安装"} />}>
         <Show
           when={!archivedNow() && !retiredNow()}
           fallback={
@@ -1528,13 +1588,21 @@ export function ExtensionHub(props: {
             <HubIc name="plus" />
           </button>
         </Show>
+        </Show>
       </div>
     )
   }
 
+  // #2000:连接器页上已装的目录条目原位显示它的已安装卡(见 placedPack / placedRow);其余是目录卡。
   const Grid = (cp: { items: CatalogEntry[]; group: string }) => (
     <div class="codepuppy-ext-grid" data-group={cp.group}>
-      <For each={cp.items}>{(e) => <EntryRow e={e} />}</For>
+      <For each={cp.items}>
+        {(e) => (
+          <Show when={placedPack(e.id)} keyed fallback={<Show when={placedRow(e.id)} keyed fallback={<EntryRow e={e} />}>{(row) => <InstalledRow row={row} />}</Show>}>
+            {(pack) => <InstalledPackageRow pack={pack} />}
+          </Show>
+        )}
+      </For>
     </div>
   )
 
@@ -1543,6 +1611,7 @@ export function ExtensionHub(props: {
     const view = () => currentPackageView(cp.view)
     const installed = () => ext.isInstalled(view())
     const needsSetup = () => view().action.kind === "resolve-prerequisite"
+    const installingNow = () => busy() === view().catalogId
     return (
       <div
         class="codepuppy-ext-kit"
@@ -1550,6 +1619,7 @@ export function ExtensionHub(props: {
         data-package-card={view().catalogId}
         data-prerequisite={view().prerequisites.status}
         data-dim={cp.dim ? "" : undefined}
+        data-busy={installingNow() ? "" : undefined}
         onClick={() => openPackageDetail(view())}
       >
         {/* `#1287`:发布者签名的 logo;缺就是首字母(底色一律是中性的 --a-monogram-bg,冻结稿 `#hub-connectors`)。 */}
@@ -1563,19 +1633,12 @@ export function ExtensionHub(props: {
             <b>{packageCopy(view().presentation).displayName}</b>
             <Show when={view().verdict === "update-required"}><small>{t("codepuppy.ext.packageVerdictUpdateRequired")}</small></Show>
           </div>
+          {/* #2000(样张 #hub-stage-install):卡上只说它是做什么的;前提、发布者与分类 · 许可在详情页。 */}
           <div class="codepuppy-ext-kit-desc" data-package-need={needsSetup() ? "" : undefined}>
             {packageCopy(view().presentation).description}
           </div>
-          {/* §4.5(`#1949`):说明下方列出全部前提,每项一个徽标,放不下就换行。 */}
-          <PrerequisiteBadges items={view().prerequisites.items.map((item) => ({ id: item.prerequisiteId, label: item.label, required: item.required }))} />
-          <Show when={view().ownership}>{(ownership) => <small>{ownership().authored} · {t(packageSupportTierKey(ownership().supportTier))}</small>}</Show>
-          <Show when={view().presentation.category || view().presentation.license || view().presentation.runtimeDep || view().presentation.tools?.length}>
-            <small>{[view().presentation.category, view().presentation.license, view().presentation.runtimeDep, view().presentation.tools?.join(", ")].filter(Boolean).join(" · ")}</small>
-          </Show>
-          <Show when={cardErr()[view().catalogId]}>
-            <p class="codepuppy-ext-card-err" role="alert">{cardErr()[view().catalogId]}</p>
-          </Show>
         </div>
+        <Show when={!installingNow()} fallback={<InstallingPill text="正在安装" />}>
         <button
           class="codepuppy-ext-add"
           data-iact=""
@@ -1588,6 +1651,7 @@ export function ExtensionHub(props: {
         >
           <Show when={view().action.kind === "update-codepuppy"} fallback={<HubIc name="plus" />}>{t("codepuppy.ext.packageActionUpdateCodePuppy")}</Show>
         </button>
+        </Show>
       </div>
     )
   }
@@ -1619,6 +1683,8 @@ export function ExtensionHub(props: {
     "codepuppy-workspace": "codepuppy.ext.factoryName.codepuppy-workspace",
     "cloud-capabilities": "codepuppy.ext.factoryName.cloud-capabilities",
     "office-docs": "codepuppy.ext.factoryName.office-docs",
+    "codepuppy-diagnostics": "codepuppy.ext.factoryName.codepuppy-diagnostics",
+    "skill-creator": "codepuppy.ext.factoryName.skill-creator",
   } as const
   const factoryDisplayName = (id: string) => (id in FACTORY_NAME_KEYS ? t(FACTORY_NAME_KEYS[id as keyof typeof FACTORY_NAME_KEYS]) : id)
   // 出厂内置技能(skill-creator 等):技能页「系统」分段。有目录条目的可进详情页。
@@ -1672,7 +1738,7 @@ export function ExtensionHub(props: {
     const top = highlightPackage()
     // 刚装完的排最前(裁决 B 之下,不这么做用户按完确认「什么都看不到」)。
     return s.packages
-      .filter((pack) => packageSections(pack).includes(section()) && (!q || packLabel(pack).toLowerCase().includes(q)))
+      .filter((pack) => (section() === "packages" || packageSections(pack).includes(section())) && (!q || packLabel(pack).toLowerCase().includes(q)))
       .sort((a, b) => (a.packageId === top ? -1 : b.packageId === top ? 1 : packLabel(a) < packLabel(b) ? -1 : 1))
   })
   const localSearchPackages = createMemo(() => {
@@ -1735,11 +1801,6 @@ export function ExtensionHub(props: {
     const pack = () => cp.pack
     const presentation = () => installedPackagePresentation(pack())
     const view = () => catalog().packages?.find((entry) => entry.catalogId === pack().packageId)
-    const [authorization, { refetch: refetchAuthorization }] = createResource(
-      () => `${pack().packageId}:${JSON.stringify(ext.store.mcp)}`,
-      () => extIpc.packageAuthorization(pack().packageId),
-    )
-    onCleanup(extIpc.onHubViewChanged(() => { void refetchAuthorization() }))
     const rootHub = () =>
       hubStateView(
         hubRowFor(
@@ -1748,35 +1809,21 @@ export function ExtensionHub(props: {
           "global",
         ),
       )
-    // 冻结稿 `#hub-connectors`:状态是名称旁的一个词(待登录 / 待填令牌 / 已关闭 / 未能启用),说明行只写原因或这个包是干什么的。
+    // 冻结稿 `#hub-connectors`:状态是名称旁的一个词(只读投影),说明行写这个包是干什么的。
     // Design v3.4 R-l: enabled packages also show each language server's latest runtime state on the same line.
     const languageServers = () => pack().desiredState === "enabled" ? presentation().languageServers : []
     const notRunning = () => [
       ...presentation().notRunning.map((item) => `${item.sourceName} · ${t(item.reasonKey)}`),
       ...languageServers().map((item) => `${item.sourceName} · ${t(item.reasonKey, { detail: item.detail })}`),
     ].join("；")
-    const showsFailure = () => status()?.kind === "error" || (status() === undefined && (presentation().notRunning.length > 0 || languageServers().some((item) => item.failed)))
-    // 冻结稿 `#hub-row-menu`:待登录 / 待填令牌时,菜单第一项就是那个动作 —— 登录直接发起,令牌进管理页的填写框。
+    // 冻结稿 `#hub-row-menu`:待授权 / 待配置时,菜单第一项就是那个动作 —— 与名称旁的状态词同一个投影(#2000)。
     const accountItem = (): MoreMenuItem[] => {
-      const auth = authorization()
-      if (!auth?.ok || pack().desiredState !== "enabled") return []
-      const name = packLabel(pack())
-      const login = auth.items.find((item) => item.kind === "mcp-oauth" && !item.authenticated)
-      if (login?.kind === "mcp-oauth")
-        return [
-          {
-            key: "login",
-            label: t("codepuppy.ext.packageLoginTitle", { name }),
-            separatorAfter: true,
-            onSelect: () =>
-              void ext.authenticateMcp(login.serviceName).then((result) => {
-                if (!result.ok)
-                  setPackErr((current) => ({ ...current, [pack().packageId]: extensionError(result.reason, "codepuppy.ext.mcpAuthFailed") }))
-              }),
-          },
-        ]
-      if (auth.items.some((item) => item.kind === "secret" && !item.saved))
-        return [{ key: "token", label: t("codepuppy.ext.packageFillToken"), separatorAfter: true, onSelect: () => managePackage(pack()) }]
+      const item = projection()
+      const problem = item ? extensionStatusWord(item)?.problem : undefined
+      if (problem?.action.kind === "authorize")
+        return [{ key: "login", label: problem.action.label, separatorAfter: true, onSelect: () => void openHubStage(pack().packageId, packScope(), packLabel(pack()), "prompt_oauth", false) }]
+      if (problem?.action.kind === "configure")
+        return [{ key: "token", label: problem.action.label, separatorAfter: true, onSelect: () => void openHubStage(pack().packageId, packScope(), packLabel(pack()), "prompt_api_key", false) }]
       return []
     }
     // 说明行只有一行;非目录来源(本地文件夹、我的插件、市场)把来源接在后面,同名的包才分得清。
@@ -1784,9 +1831,7 @@ export function ExtensionHub(props: {
       pack().source && presentation().sourceKey !== pluginSourceLabelKey("catalog") ? `${text} · ${t(presentation().sourceKey)}` : text
     const description = () => withSource(baseDescription())
     const baseDescription = () => {
-      const current = status()
-      if (current?.kind === "error") return current.reason
-      if (!current && (presentation().notRunning.length > 0 || languageServers().length > 0)) return notRunning()
+      if (presentation().notRunning.length > 0 || languageServers().length > 0) return notRunning()
       const state = rootHub()
       if (pack().components.some((component) => component.kind === "cloud") && state && state.state !== "available")
         return state.reasonKey ? `${t(state.textKey)} · ${t(state.reasonKey)}` : t(state.textKey)
@@ -1794,100 +1839,23 @@ export function ExtensionHub(props: {
       return (
         packageCopy(view()?.presentation)?.description ??
         (entry ? catalogDescription(entry) : undefined) ??
+        // #2000:目录里没有时用包自己写的那句说明。
+        pack().description ??
         pack()
           .components.map((component) => typeLabel(component.kind as InstallReceipt["type"]))
           .join(" · ")
       )
     }
-    // #1994 §2.2-D:行状态只读 main 的唯一投影;只有本包自己的操作在跑才转圈。
-    const projection = () =>
-      // 组件测试宿主可能只给部分 store;没有投影 = 回到既有推导。
-      ext.store.projections?.find((item) => item.packageId === pack().packageId && item.scopeKey === (pack().effect?.projectPathHash ?? ""))
-    const projectedStatus = (item: ExtensionStatusProjectionV1) => {
-      if (item.operation.kind !== "idle")
-        return { kind: "progress" as const, text: item.operation.kind === "installing" ? EXTENSION_STATE_COPY.installing : EXTENSION_STATE_COPY.applying }
-      switch (item.display.state) {
-        case "disabled":
-          return { kind: "off" as const, text: t("codepuppy.ext.packageOff") }
-        case "needs_config":
-          return { kind: "prerequisite" as const, text: EXTENSION_STATE_COPY.needs_config }
-        case "needs_auth":
-          return { kind: "prerequisite" as const, text: EXTENSION_STATE_COPY.needs_auth }
-        case "authorized_disconnected":
-          return { kind: "prerequisite" as const, text: EXTENSION_STATE_COPY.authorized_disconnected }
-        case "connecting":
-          // 静态状态,不转圈(§4.3.1)。
-          return { kind: "off" as const, text: EXTENSION_STATE_COPY.connecting }
-        case "startup_isolated":
-          return { kind: "error" as const, reason: EXTENSION_STATE_COPY.startup_isolated, raw: undefined }
-        case "error": {
-          const failure = item.components.find((component) => component.auth.kind === "client_config_error" || component.loaded === "failed" || component.connection.kind === "disconnected")
-          const raw = failure?.auth.kind === "client_config_error" ? failure.auth.message : failure?.connection.kind === "disconnected" ? failure.connection.error : undefined
-          return { kind: "error" as const, reason: failure?.auth.kind === "client_config_error" ? EXTENSION_STATE_COPY.error : mcpFailureReason(raw ? parseFailureCode(raw)?.code : undefined, raw), raw }
-        }
-        default:
-          return undefined
-      }
-    }
+    // #1994 §2.2-D / #2000:行状态只读 main 的唯一投影,词只取 `extension-status-word.ts` 那一张表;
+    // 只有本包自己的操作在跑才转圈。没有投影 = 不写状态,不按别的来源另推一遍。
+    const packScope = () => pack().effect?.projectPathHash ?? ""
+    const projection = () => projectionFor(ext.store.projections, pack().packageId, packScope())
     const status = () => {
-      if (packBusy(pack().packageId)) return { kind: "progress" as const, text: t("codepuppy.ext.packageApplying") }
-      const projected = projection()
-      if (projected) return projectedStatus(projected)
-      const failedReload = ext.store.hubRows.find(
-        (row) =>
-          row.scope === "global" &&
-          pack().components.some((component) => component.componentId === row.id) &&
-          row.stateReason?.code === "reload-failed",
-      )
-      // `#1724`:main 的重载失败原因是内部文本(可能带引擎登记码);行上只说本地化的短原因,原文进开发者详情。
-      if (failedReload) {
-        const raw = failedReload.stateReason?.detail
-        return {
-          kind: "error" as const,
-          reason: mcpFailureReason(raw ? parseFailureCode(raw)?.code : undefined, raw),
-          raw,
-        }
-      }
-      // `#1724`:开启时缺令牌 / 缺登录的连接器在引擎里本来就连不上,hub-view 会一直给 reload-pending ——
-      // 缺的前置项必须先说,不然行永远停在「正在生效」。
-      const auth = pack().desiredState === "enabled" ? authorization() : undefined
-      const missingSecret = auth?.ok ? auth.items.find((item) => item.kind === "secret" && !item.saved) : undefined
-      if (missingSecret)
-        return { kind: "prerequisite" as const, text: t(missingSecret.prerequisiteId === "mcp:dbhub-readonly#DSN" ? "codepuppy.ext.packagePendingSqliteAddress" : "codepuppy.ext.packagePendingToken") }
-      if (auth?.ok && auth.items.some((item) => item.kind === "mcp-oauth" && !item.authenticated))
-        return { kind: "prerequisite" as const, text: t("codepuppy.ext.packagePendingLogin") }
-      // `#1724`(BR-04):连接器在引擎里已经启动失败、又没有在途重载 ⇒ hub-view 的核验永远不过,「正在生效」不会收拢;
-      // 说出失败与本地化的短原因,引擎原文进开发者详情。
-      const live = pack().components.flatMap((component) =>
-        component.kind === "mcp" && ext.store.mcp[component.name] ? [ext.store.mcp[component.name]!] : [],
-      )
-      const failed = pack().desiredState === "enabled" ? live.find((item) => item.error && !item.needsAuth && !item.pending) : undefined
-      const reloading = ext.store.hubRows.some(
-        (row) =>
-          row.scope === "global" &&
-          pack().components.some((component) => component.componentId === row.id) &&
-          row.stateReason?.code === "reload-waiting",
-      )
-      if (failed && !reloading)
-        return { kind: "error" as const, reason: mcpFailureReason(failed.code, failed.error), raw: failed.error }
-      if (
-        ext.store.hubRows.some(
-          (row) =>
-            row.scope === "global" &&
-            pack().components.some((component) => component.componentId === row.id) &&
-            row.state === "reload-pending",
-        )
-      )
-        return { kind: "progress" as const, text: t("codepuppy.ext.packageApplying") }
-      if (pack().desiredState === "disabled") return { kind: "off" as const, text: t("codepuppy.ext.packageOff") }
-      if (live.some((item) => item.needsAuth))
-        return { kind: "prerequisite" as const, text: t("codepuppy.ext.packagePendingLogin") }
-      // #1994 §2.2-D:连接器自己在连(引擎级 pending)不是这个包的操作,不转圈。
-      return undefined
-    }
-    const failureDetail = () => {
-      const current = status()
-      return current && "raw" in current ? current.raw : undefined
+      if (checkingPackage() === pack().packageId) return { tone: "progress" as const, text: "正在检查更新", state: "checking" }
+      if (packBusy(pack().packageId)) return { tone: "progress" as const, text: t("codepuppy.ext.packageApplying"), state: "applying" }
+      const item = projection()
+      const word = item ? extensionStatusWord(item) : undefined
+      return word && !word.quiet ? { tone: rowToneOf(word), text: word.text, state: word.state } : undefined
     }
     const ic = () => iconForRow(undefined, "bundle", packLabel(pack()))
     const availableUpdate = () => {
@@ -1924,37 +1892,16 @@ export function ExtensionHub(props: {
             </Show>
             <Show when={status()}>
               {(current) => (
-                <Show when={current().kind !== "error"} fallback={<RowStatus tone="err" text={t("codepuppy.ext.statusFailed")} />}>
-                  <RowStatus
-                    tone={current().kind === "off" ? "off" : current().kind === "progress" ? "progress" : "warn"}
-                    text={(current() as { text: string }).text}
-                    attrs={{ "data-prerequisite": current().kind === "prerequisite" ? "required-action" : undefined }}
-                  />
-                </Show>
+                <RowStatus
+                  tone={current().tone}
+                  text={current().text}
+                  attrs={{ "data-status-word": current().state, "data-prerequisite": current().tone === "warn" ? "required-action" : undefined }}
+                />
               )}
             </Show>
-            <Show when={!status() && (presentation().notRunning.length > 0 || languageServers().some((item) => item.failed))}>
-              <RowStatus tone="err" text={t("codepuppy.ext.statusFailed")} />
-            </Show>
           </div>
-          <div class="codepuppy-ext-kit-desc" data-err={showsFailure() ? "" : undefined}>
-            {description()}
-          </div>
-          <Show when={failureDetail() ?? rootHub()?.detail}>
-            {(detail) => (
-              <details onClick={(event) => event.stopPropagation()}>
-                <summary>{t("codepuppy.settings.toolsDevDetails")}</summary>
-                {detail()}
-              </details>
-            )}
-          </Show>
-          <Show when={packErr()[pack().packageId]}>
-            {(error) => (
-              <p class="codepuppy-ext-card-err" data-package-error={pack().packageId} role="alert">
-                {error()}
-              </p>
-            )}
-          </Show>
+          {/* #2000(样张 #hub-stage-install):已安装卡只有名称、状态词与一行说明;原因与原文在详情页与问题入口里。 */}
+          <div class="codepuppy-ext-kit-desc">{description()}</div>
         </div>
         <Show when={availableUpdate()}>
           {(update) => (
@@ -1969,6 +1916,22 @@ export function ExtensionHub(props: {
             >
               {packBusy(pack().packageId) ? t("codepuppy.ext.adding") : t("codepuppy.ext.upgradeTo", { version: update().latest })}
             </button>
+          )}
+        </Show>
+        {/* #2000(样张 #hub-api-key-cancelled / #hub-oauth-cancelled):待配置 / 待授权时动作就在卡上,对话框开在列表之上。 */}
+        <Show when={(() => { const item = projection(); const kind = item ? extensionStatusWord(item)?.problem?.action : undefined; return kind && (kind.kind === "configure" || kind.kind === "authorize") ? kind : undefined })()}>
+          {(action) => (
+            <Button
+              size="sm"
+              variant="secondary"
+              data-package-stage-action={action().kind}
+              onClick={(event: MouseEvent) => {
+                event.stopPropagation()
+                void openHubStage(pack().packageId, packScope(), packLabel(pack()), action().kind === "configure" ? "prompt_api_key" : "prompt_oauth", false)
+              }}
+            >
+              {action().label}
+            </Button>
           )}
         </Show>
         <MoreMenu
@@ -2195,8 +2158,65 @@ export function ExtensionHub(props: {
       try { await runConnectorLaunchAction(snapshot, action.kind, (name) => ext.authenticateMcp(name)) }
       catch (error) { flash(error instanceof Error ? error.message : String(error), "error") }
     }
+    // #2000:归某个已装包(含原生单条连接器,如 Git)的连接器 —— 状态只读 main 的投影、词只取那一张表;
+    // 启动快照、引擎原文与三档状态都不再在行上另推一遍。
+    const managed = createMemo(() =>
+      row.type === "mcp"
+        ? ext.store.projections?.find(
+            (item) =>
+              (row.receipt.scope === "project" ? item.scopeKey !== "" : item.scopeKey === "") &&
+              item.components.some((component) => component.kind === "mcp" && component.name === row.name),
+          )
+        : undefined,
+    )
+    const managedWord = () => { const item = managed(); return item ? extensionStatusWord(item) : undefined }
+    // 点过的动作:请求在途或投影还在连接时一直留在原处转圈;两者都落定后才放下。记在定制中心这一层 ——
+    // 列表重读会重建这一行,点过的动作不能跟着丢。
+    const inFlight = () => heldRowActions()[rowKey]?.inFlight ?? false
+    const setInFlight = (value: boolean) => setHeldRowActions((current) => (current[rowKey] ? { ...current, [rowKey]: { ...current[rowKey]!, inFlight: value } } : current))
+    const heldAction = () => heldRowActions()[rowKey]?.action
+    const setHeldAction = (action: HeldRowAction["action"] | undefined) =>
+      setHeldRowActions((current) => {
+        const next = { ...current }
+        if (action) next[rowKey] = { action, inFlight: current[rowKey]?.inFlight ?? true }
+        else delete next[rowKey]
+        return next
+      })
+    const actionBusy = () => heldAction() !== undefined
+    // 没有详情可看的行(自己加的连接器)上,「查看」点了什么也不会发生:改给投影自己的「重试 / 重连」(Codex 审查 #2000-3)。
+    const rowAction = (): HeldRowAction["action"] | undefined => {
+      const action = managedWord()?.problem?.action
+      if (action?.kind !== "view" || row.entry || row.type === "agent") return action
+      const offered = managed()?.display.actions ?? []
+      const kind = offered.includes("retry") ? "retry" : offered.includes("reconnect") ? "reconnect" : undefined
+      return kind ? { label: ACTION_LABEL[kind], kind } : undefined
+    }
+    const shownAction = () => heldAction() ?? rowAction()
+    const managedSettling = () => { const item = managed(); return !!item && (item.operation.kind !== "idle" || item.display.state === "connecting") }
+    createEffect(() => { if (heldAction() && !inFlight() && !managedSettling()) setHeldAction(undefined) })
+    const runManagedAction = async (kind: "authorize" | "configure" | "reconnect" | "retry" | "view") => {
+      const item = managed()
+      if (!item || actionBusy()) return
+      if (kind === "view" || kind === "configure") return openRow()
+      // #2000 UX-03:「登录」打开与安装后同一个登录对话框(样张 #hub-stage-oauth),由它说进度、原因与重试。
+      if (kind === "authorize" && (await openHubStage(item.packageId, item.scopeKey, item.displayName ?? row.displayName, "prompt_oauth", false))) return
+      setHeldAction(shownAction())
+      try {
+        if (kind === "authorize") {
+          const result = await ext.authenticateMcp(row.name)
+          if (!result.ok) flash(t("codepuppy.ext.mcpAuthFailed"), "error")
+        } else {
+          const result = await extensionsIpc()?.reconnect({ packageId: item.packageId, scopeKey: item.scopeKey }).catch(() => undefined)
+          if (!result?.ok) flash(t("codepuppy.ext.reconnectFailed"), "error")
+        }
+      } finally {
+        // 连接还在进行时按钮留在原处转圈,投影落定后才放下(见上面的 effect)。
+        setInFlight(false)
+      }
+    }
     // 一行状态:取最要紧的那一件。
     const line = (): { text: string; err?: boolean; hub?: string; detail?: string } => {
+      if (managed()) return { text: row.entry ? catalogDescription(row.entry) : activationText() }
       const presentation = launchPresentation()
       if (presentation) return { text: launch()?.state.phase === "preparing" && presentation.detail ? `${presentation.reason} · ${presentation.detail}` : presentation.reason, err: presentation.problem, detail: presentation.detail }
       if (row.type === "mcp" && row.mcp?.error && !row.mcp.pending)
@@ -2223,6 +2243,7 @@ export function ExtensionHub(props: {
       return { text: hs ? t(hs.textKey) : activationText(), hub: hs?.state }
     }
     const attention = (): "auth" | "session" | "enable" | "reload" | "update" | undefined => {
+      if (managed()) return isUpdatable() ? "update" : undefined
       if (!launch() && row.type === "mcp" && row.mcp?.needsAuth) return "auth"
       if (row.type === "mcp" && row.receipt.scope !== "project" && rowSessionGrant()) return "session"
       if (hubState()?.reloadNow) return "reload"
@@ -2250,14 +2271,22 @@ export function ExtensionHub(props: {
         <span class="codepuppy-ext-kit-ic"><KitIc id={row.receipt.id} glyph={ic.glyph} /></span>
         <div class="codepuppy-ext-kit-body">
           <div class="codepuppy-ext-kit-ttl">
-            <b title={row.name}>{row.displayName}</b>
-            <Show when={!projectMcpView() && !launchPresentation() && line().err}>
-              <RowStatus tone="err" text={t("codepuppy.ext.statusFailed")} />
+            <b title={managed() ? undefined : row.name}>{managed()?.displayName ?? row.displayName}</b>
+            <Show when={managedWord()} fallback={
+              <Show when={!projectMcpView() && !launchPresentation() && line().err}>
+                <RowStatus tone="err" text={t("codepuppy.ext.statusFailed")} />
+              </Show>
+            }>
+              {(word) => (
+                <Show when={!word().quiet}>
+                  <RowStatus tone={actionBusy() ? "progress" : rowToneOf(word())} text={word().text} attrs={{ "data-status-word": word().state }} />
+                </Show>
+              )}
             </Show>
           </div>
           {/* REQ-136:项目行的状态只消费 main 给的项目范围判定(name-only 的全局实时状态不许串进来)。 */}
           <Show
-            when={!launchPresentation() && projectMcpView()}
+            when={!managed() && !launchPresentation() && projectMcpView()}
             fallback={
               <div class="codepuppy-ext-kit-desc" data-err={line().err ? "" : undefined} data-hub-state={line().hub} title={row.type === "cloud" ? undefined : line().detail}>
                 {line().text}
@@ -2270,7 +2299,7 @@ export function ExtensionHub(props: {
               </div>
             )}
           </Show>
-          <Show when={launch()?.state.phase === "failed"}>
+          <Show when={!managed() && launch()?.state.phase === "failed"}>
             <details class="codepuppy-ext-dprompt" onClick={(event) => event.stopPropagation()} onToggle={(event) => { if (event.currentTarget.open) void readLaunchDetails().catch(() => setLaunchDetails(t("codepuppy.connectorLaunch.detailsUnavailable"))) }}>
               <summary>{t("codepuppy.timeline.devDetails")}</summary>
               <pre>{launchDetails() ?? launchPresentation()?.detail}</pre>
@@ -2316,10 +2345,24 @@ export function ExtensionHub(props: {
             </div>
           </Show>
         </div>
-        <Show when={launchPresentation()?.action}>
+        {/* #2000:投影给出的那一个动作;点过之后在连接进行中留在原处转圈,落定后换成结果。 */}
+        <Show when={shownAction()}>
+          {(action) => (
+            <Button
+              size="sm"
+              variant="secondary"
+              loading={actionBusy()}
+              data-managed-action={action().kind}
+              onClick={(event: MouseEvent) => { event.stopPropagation(); void runManagedAction(action().kind) }}
+            >
+              {action().label}
+            </Button>
+          )}
+        </Show>
+        <Show when={!managed() && launchPresentation()?.action}>
           {(action) => <button class="codepuppy-ext-updbtn" onClick={(event) => { event.stopPropagation(); void launchAction() }}>{action().label}</button>}
         </Show>
-        <Show when={!launchPresentation()?.action && attention()}>
+        <Show when={(managed() || !launchPresentation()?.action) && attention()}>
           {(kind) => (
             <>
               {/* `#733`:MCP 走 OAuth 且当前没令牌 ⇒ 一颗能点的「去授权」,与状态「需要重新登录」是同一个事实的两半。 */}
@@ -2397,14 +2440,65 @@ export function ExtensionHub(props: {
   // ── 页 ───────────────────────────────────────────────────────────────────────────────────
   const currentTab = () => TABS.find((x) => x.key === section()) ?? TABS[0]!
   const installedPage = createMemo(() => installedFor(section()))
-  const pageHasUpdates = () => updatable().some((r) => sectionOfType(r.type) === section())
+  // #2000(样张 #hub-stage-install / #shell-hub):连接器页只有目录分组 —— 目录里列着的已装项留在目录里它原来的位置
+  // (名称、状态词、⋯),装上之后不挪走;目录里没有位置的(自己添加的、本机导入的、目录已不再提供的)才在「已安装」组里。
+  const placedPack = (catalogId: string) => (section() === "connectors" ? orderedPackages().find((pack) => pack.packageId === catalogId && !pack.effect) : undefined)
+  const placedRow = (catalogId: string) => (section() === "connectors" && !placedPack(catalogId) ? installedPage().global.find((row) => row.receipt.id === catalogId) : undefined)
+  const connectorPackageViews = createMemo(() =>
+    installablePackages().filter((view) => !view.cloud && matchesPackage(view) && catalogPackageSections(view).includes("connectors") && (!packageIsInstalled(view) || !!placedPack(view.catalogId))),
+  )
+  const connectorEntries = (type: CatalogEntry["type"]) => {
+    // 同一个 id 既是目录条目又是扩展包视图时,已装的那张只在扩展包视图的位置出现一次。
+    const viewIds = new Set(connectorPackageViews().map((view) => view.catalogId))
+    const items = byType(type).filter((e) => matches(e) && (viewIds.has(e.id) ? !placedPack(e.id) && !ext.isInstalled(e) : ext.isInstalled(e) ? !!placedPack(e.id) || !!placedRow(e.id) : true))
+    const split = splitBrowse(items, curationById())
+    return [...split.graded, ...split.ungraded]
+  }
+  const connectorGroups = createMemo(() => groupByCategory([...connectorEntries("mcp"), ...connectorEntries("plugin")]))
+  const placedIds = createMemo(() => new Set(section() === "connectors" ? [...connectorGroups().flatMap((group) => group.items.map((e) => e.id)), ...connectorPackageViews().map((view) => view.catalogId)] : []))
+  const unplacedPackages = () => orderedPackages().filter((pack) => !(placedIds().has(pack.packageId) && placedPack(pack.packageId) === pack))
+  const unplacedRows = () => installedPage().global.filter((row) => !(placedIds().has(row.receipt.id) && placedRow(row.receipt.id) === row))
+  const unplacedCount = () => unplacedPackages().length + unplacedRows().length + nativeGlobal().length
+  const pageUpgradablePackages = () => orderedPackages().filter((pack) => updateChecks()[pack.packageId]?.status === "available")
+  const pageHasUpdates = () => updatable().some((r) => sectionOfType(r.type) === section()) || pageUpgradablePackages().length > 0
   const ownAgentsUnreceipted = createMemo(() => {
     const q = query().trim().toLowerCase()
     return ownAgents().filter(
       (a) => !ext.store.receipts.some((r) => r.type === "agent" && r.name === a.name) && (!q || matchesAgent(a)),
     )
   })
-  const factorySkillNames = createMemo(() => ext.factorySkills().filter((name) => matchesAgent({ name })))
+  // 出厂技能按显示名也能搜到(UX-13/UX-01:中文名是用户看到的那个)。
+  const factorySkillNames = createMemo(() => ext.factorySkills().filter((name) => matchesAgent({ name: `${name} ${factoryDisplayName(name)}` })))
+  // #2000(Gemini UX-01,冻结稿 #shell-hub):搜索先列本页的 —— 已安装、目录里的、「系统」里应用自带的(技能、命令、助手);
+  // 别的页的本机 / 自建包与自建助手、各来源的搜索结果照旧接在下面(一个搜索框跨页找,不重复列同一行)。
+  const searchMatchesNative = (row: NativeSourceRowV1) => matchesAgent({ name: nativeName(row), description: nativeDescription(row) })
+  const pageSearchNative = () => [...nativeGlobal(), ...nativeProject()].filter(searchMatchesNative)
+  const pageSearchFactory = () => (section() === "skills" ? factorySkillNames() : [])
+  const pageSearchAgents = () => (section() === "agents" ? ownAgentsUnreceipted() : [])
+  const pageSearchCatalog = (): { entries: CatalogEntry[]; packages: CatalogPackageViewV1[] } => {
+    switch (section()) {
+      case "connectors":
+        return { entries: [...browsable("mcp"), ...browsable("plugin"), ...browsableCloud(), ...browsable("bundle")], packages: [...browsablePackages(), ...browsableCloudPackages()] }
+      case "skills":
+        return { entries: browsable("skill"), packages: browsablePackagesOn("skills") }
+      case "agents":
+        return { entries: browsable("agent"), packages: browsableAgentPackages() }
+      default:
+        return { entries: [], packages: browsablePackagesOn("packages") }
+    }
+  }
+  const searchMatchesBuiltin = (name: string) => name.toLowerCase().includes(query().trim().toLowerCase())
+  const pageSearchBuiltinCount = () =>
+    section() === "skills"
+      ? BUILTIN_COMMANDS.filter((name) => searchMatchesBuiltin(`/${name}`)).length
+      : section() === "agents"
+        ? ext.store.agents.filter((agent) => agent.native !== false && searchMatchesBuiltin(agent.name)).length
+        : 0
+  const pageSearchCount = () =>
+    orderedPackages().length + installedPage().global.length + installedPage().project.length + pageSearchNative().length + pageSearchFactory().length + pageSearchAgents().length +
+    pageSearchCatalog().entries.length + pageSearchCatalog().packages.length + pageSearchBuiltinCount()
+  const crossSearchPackages = () => localSearchPackages().filter((pack) => !orderedPackages().some((shown) => shown.packageId === pack.packageId))
+  const crossSearchAgents = () => (section() === "agents" ? [] : ownAgentsUnreceipted())
   // 「添加 ▾」(批准稿 `#hub-add`,取代「导入」页签):每一项打开的都是原来那个导入窗口,窗口本身不改。
   const addItems = (): MoreMenuItem[] => [
     { key: "folder", label: t("codepuppy.ext.importFolder"), disabled: importBusy(), onSelect: () => void runImportFolder() },
@@ -2430,19 +2524,20 @@ export function ExtensionHub(props: {
     { key: "agent", label: t("codepuppy.ext.importAgent"), disabled: agentBusy(), onSelect: () => void runPickAgentFile() },
     { key: "external", label: EXTERNAL_IMPORT_COPY.menu, onSelect: () => setExternalImportOpen(true) },
   ]
-  const InstalledGroup = (cp: { count: number; children: JSX.Element }) => (
+  // `pageActions = false`:连接器页把「检查更新」「全部更新」放在页头(#2000 裁决),这一组只列卡片。
+  const InstalledGroup = (cp: { count?: number; pageActions?: boolean; children: JSX.Element }) => (
     <Group
       id="installed"
       label={t("codepuppy.ext.tabInstalled")}
       count={cp.count}
       aside={
-        <Show when={orderedPackages().length > 0}>
+        <Show when={cp.pageActions !== false && orderedPackages().length > 0}>
           <button class="codepuppy-ext-link" data-check-updates="" disabled={checkingUpdates()} onClick={() => void runCheckUpdates()}>
             {checkingUpdates() ? t("codepuppy.ext.checkingUpdates") : t("codepuppy.ext.checkUpdates")}
           </button>
         </Show>
       }
-      actionLabel={pageHasUpdates() ? t("codepuppy.ext.updateAll") : undefined}
+      actionLabel={cp.pageActions !== false && pageHasUpdates() ? t("codepuppy.ext.updateAll") : undefined}
       onAction={() => void runUpdateAll()}
     >
       {cp.children}
@@ -2493,7 +2588,9 @@ export function ExtensionHub(props: {
         <div class="a-ui codepuppy-page codepuppy-ext-page" role="region" aria-label={t("codepuppy.ext.hub")} data-top-level-page="hub" tabindex="-1" ref={(element) => (hubAnchor = element)}>
           <div class="codepuppy-ext-scroll">
             <div class="codepuppy-ext-center">
-              {/* 共用页头(冻结稿 `.phd`):页签 + 本页搜索 +「添加 ▾」,列表页与管理页同一条。 */}
+              {/* 列表页页头(冻结稿 `.phd`):页签 + 本页搜索 +「添加 ▾」。#2000(样张 #hub-stage-status):详情 / 管理页
+                  不带这条工具条,只有面包屑回到列表。 */}
+              <Show when={!detail() && !managedPackageId() && !managedNative()}>
               <header class="codepuppy-ext-pagehd">
                 {/* #1908:侧栏展开时分类由左栏切换,主区不再给第二套入口;收起侧栏时页签回来。 */}
                 <Show when={sidebarCollapsed()}>
@@ -2518,7 +2615,7 @@ export function ExtensionHub(props: {
                   <HubIc name="search" size={14} />
                   <input
                     type="search"
-                    placeholder={t("codepuppy.ext.sourceSearchPlaceholder")}
+                    placeholder={t(currentTab().searchKey as never)}
                     value={query()}
                     onInput={(ev) => {
                       setQuery(ev.currentTarget.value)
@@ -2531,8 +2628,24 @@ export function ExtensionHub(props: {
                     }}
                   />
                 </label>
+                {/* #2000(裁决):连接器页的已装项在目录里原位,没有「已安装」组头 ——「检查更新」「全部更新」(AC5)放在页头。 */}
+                <Show when={section() === "connectors" && !searching() && (orderedPackages().length > 0 || pageHasUpdates())}>
+                  <span class="codepuppy-ext-pagehd-acts">
+                    <Show when={orderedPackages().length > 0}>
+                      <UiButton variant="ghost" size="sm" data-check-updates="" disabled={checkingUpdates()} onClick={() => void runCheckUpdates()}>
+                        {checkingUpdates() ? t("codepuppy.ext.checkingUpdates") : t("codepuppy.ext.checkUpdates")}
+                      </UiButton>
+                    </Show>
+                    <Show when={pageHasUpdates()}>
+                      <UiButton variant="ghost" size="sm" data-update-all="" onClick={() => void runUpdateAll()}>
+                        {t("codepuppy.ext.updateAll")}
+                      </UiButton>
+                    </Show>
+                  </span>
+                </Show>
                 <MoreMenu id="add" trigger={t("codepuppy.ext.add")} items={addItems()} />
               </header>
+              </Show>
               <Show when={ext.store.hubWarnings.length || governance()?.warnings.length || governance()?.error}>
                 <Banner kind="warning" title={t("codepuppy.ext.warning.incomplete")} />
               </Show>
@@ -2585,7 +2698,7 @@ export function ExtensionHub(props: {
                     sessionBusyFor={(id) => sessionBusy() === id}
                     onSessionToggle={runSessionToggle}
                   />}</Show>}>
-                    {(pack) => <><Show when={runtimePlugins.rows().find(item => item.packageId === pack().packageId && item.scopeKey === (pack().effect?.projectPathHash ?? ""))}>{item => <RuntimePluginRow item={item()} status={projectionFor(ext.store.projections, item().packageId, item().scopeKey)} changed={refreshRuntimePlugins} />}</Show><InstalledPackageDetail pack={pack()} label={packLabel(pack())} crumb={sectionLabel()} cloudReady={cloudReady()} cloudRecovering={cloudRecovering()} description={managedDescription(pack())} ext={ext} directory={projectDir()} menu={<MoreMenu id={`manage:${pack().packageId}`} label={t("codepuppy.ext.packageManageName", { name: packLabel(pack()) })} items={packageMenu(pack())} />} error={packErr()[pack().packageId]} stagePrompt={stagePrompt()?.packageId === pack().packageId ? stagePrompt()!.action : undefined} onStagePromptConsumed={() => setStagePrompt(undefined)} onBack={() => setManagedPackageId(null)} /></>}
+                    {(pack) => <><Show when={runtimePlugins.rows().find(item => item.packageId === pack().packageId && item.scopeKey === (pack().effect?.projectPathHash ?? ""))}>{item => <RuntimePluginRow item={item()} status={projectionFor(ext.store.projections, item().packageId, item().scopeKey)} changed={refreshRuntimePlugins} />}</Show><InstalledPackageDetail pack={pack()} label={packLabel(pack())} crumb={sectionLabel()} cloudReady={cloudReady()} cloudRecovering={cloudRecovering()} description={managedDescription(pack())} ext={ext} directory={projectDir()} menu={<MoreMenu id={`manage:${pack().packageId}`} label={t("codepuppy.ext.packageManageName", { name: packLabel(pack()) })} items={packageMenu(pack())} />} error={packErr()[pack().packageId]} stagePrompt={stagePrompt()?.packageId === pack().packageId ? stagePrompt()!.action : undefined} onStagePromptConsumed={() => setStagePrompt(undefined)} onBack={() => setManagedPackageId(null)} engine={() => props.server()?.client.api} /></>}
                   </Show>
                   </Show>
                 }
@@ -2609,13 +2722,11 @@ export function ExtensionHub(props: {
                   <Show when={runtimePlugins.error()}><p role="alert" class="codepuppy-ext-import-err">无法读取运行代码插件的状态，请重新打开定制中心。</p></Show>
                   <For each={runtimePlugins.rows().filter(item => !orderedPackages().some(pack => pack.packageId === item.packageId && (pack.effect?.projectPathHash ?? "") === item.scopeKey) && (!query().trim() || item.name.toLowerCase().includes(query().trim().toLowerCase())))}>{item => <RuntimePluginRow item={item} status={projectionFor(ext.store.projections, item.packageId, item.scopeKey)} changed={refreshRuntimePlugins} />}</For>
                   <Skeleton />
-                  <Show when={orderedPackages().length + installedPage().global.length + nativeGlobal().length > 0}>
-                  <InstalledGroup
-                    count={orderedPackages().length + installedPage().global.length + nativeGlobal().length}
-                  >
+                  <Show when={unplacedCount() > 0}>
+                  <InstalledGroup count={unplacedCount()} pageActions={false}>
                     <div class="codepuppy-ext-grid" data-group="installed">
-                      <For each={orderedPackages()}>{(pack) => <InstalledPackageRow pack={pack} />}</For>
-                      <For each={installedPage().global}>{(row) => <InstalledRow row={row} />}</For>
+                      <For each={unplacedPackages()}>{(pack) => <InstalledPackageRow pack={pack} />}</For>
+                      <For each={unplacedRows()}>{(row) => <InstalledRow row={row} />}</For>
                       <For each={nativeGlobal()}>{(row) => <NativeRow row={row} />}</For>
                     </div>
                   </InstalledGroup>
@@ -2644,10 +2755,16 @@ export function ExtensionHub(props: {
                       </Group>
                     )}
                   </For>
-                  <Show when={browsablePackages().length > 0}>
-                    <Group id="packages" label={t("codepuppy.ext.packageType")} count={browsablePackages().length}>
+                  <Show when={connectorPackageViews().length > 0}>
+                    <Group id="packages" label={t("codepuppy.ext.packageType")} count={connectorPackageViews().length}>
                       <div class="codepuppy-ext-grid" data-group="packages">
-                        <For each={browsablePackages()}>{(view) => <PackageRow view={view} />}</For>
+                        <For each={connectorPackageViews()}>
+                          {(view) => (
+                            <Show when={placedPack(view.catalogId)} keyed fallback={<PackageRow view={view} />}>
+                              {(pack) => <InstalledPackageRow pack={pack} />}
+                            </Show>
+                          )}
+                        </For>
                       </div>
                     </Group>
                   </Show>
@@ -2687,7 +2804,7 @@ export function ExtensionHub(props: {
                       installedPage().project.length === 0 &&
                       orderedPackages().length === 0 &&
                       connectorGroups().length === 0 &&
-                      browsablePackages().length === 0 &&
+                      connectorPackageViews().length === 0 &&
                       browsableCloud().length === 0 &&
                       browsableCloudPackages().length === 0 &&
                       browsable("bundle").length === 0
@@ -2749,6 +2866,25 @@ export function ExtensionHub(props: {
                 </Show>
 
                 {/* ░░ 助手 ░░(REQ-018 T7 / ADR-014 O2:Agent 作一等原语) */}
+                {/* ░░ 扩展包(#2000,样张 #shell-hub 第四类)░░ 已装的包在上,可添加的包在下;行与其它页同一种。 */}
+                <Show when={section() === "packages"}>
+                  <PackageFeedback />
+                  <Show when={orderedPackages().length > 0}>
+                    <InstalledGroup count={orderedPackages().length}>
+                      <div class="codepuppy-ext-grid" data-group="installed">
+                        <For each={orderedPackages()}>{(pack) => <InstalledPackageRow pack={pack} />}</For>
+                      </div>
+                    </InstalledGroup>
+                  </Show>
+                  <Show when={browsablePackagesOn("packages").length > 0}>
+                    <div class="codepuppy-ext-grid" data-group="recommended">
+                      <For each={browsablePackagesOn("packages")}>{(view) => <PackageRow view={view} />}</For>
+                    </div>
+                  </Show>
+                  <Show when={ext.store.ready && !searching() && orderedPackages().length === 0 && browsablePackagesOn("packages").length === 0}>
+                    <p class="codepuppy-ext-man-empty">{t("codepuppy.ext.empty")}</p>
+                  </Show>
+                </Show>
                 <Show when={section() === "agents"}>
                   <Skeleton />
                   <Show
@@ -2801,15 +2937,38 @@ export function ExtensionHub(props: {
                   </Show>
                 </Show>
                 </>}>
-                  <Show when={localSearchPackages().length || ownAgentsUnreceipted().length}>
+                  <Show when={pageSearchCount() > 0}>
+                    <div class="codepuppy-ext-grid" data-page-search-results={section()}>
+                      <For each={orderedPackages()}>{(pack) => <InstalledPackageRow pack={pack} />}</For>
+                      <For each={installedPage().global}>{(row) => <InstalledRow row={row} />}</For>
+                      <For each={installedPage().project}>{(row) => <InstalledRow row={row} />}</For>
+                      <For each={pageSearchNative()}>{(row) => <NativeRow row={row} />}</For>
+                      <For each={pageSearchAgents()}>{(agent) => <AgentRow a={agent} />}</For>
+                      <For each={pageSearchCatalog().entries}>{(e) => <EntryRow e={e} dim={e.type === "cloud" && !cloudReady()} />}</For>
+                      <For each={pageSearchCatalog().packages}>{(view) => <PackageRow view={view} dim={view.cloud && !cloudReady()} />}</For>
+                      <For each={pageSearchFactory()}>{(name) => <FactorySkillRow name={name} />}</For>
+                    </div>
+                  </Show>
+                  <Show when={section() === "skills" || section() === "agents"}>
+                    <BuiltinControlsPanel
+                      part={section() === "skills" ? "commands" : "agents"}
+                      query={query()}
+                      agents={ext.store.agents}
+                      requestReload={() => ext.requestEngineReload("built-in policy changed")}
+                      reloadAgents={ext.reloadAgents}
+                      flash={flash}
+                    />
+                  </Show>
+                  <Show when={crossSearchPackages().length || crossSearchAgents().length}>
                     <div class="codepuppy-ext-grid" data-local-search-results="">
-                      <For each={localSearchPackages()}>{pack => <InstalledPackageRow pack={pack} />}</For>
-                      <For each={ownAgentsUnreceipted()}>{agent => <AgentRow a={agent} />}</For>
+                      <For each={crossSearchPackages()}>{pack => <InstalledPackageRow pack={pack} />}</For>
+                      <For each={crossSearchAgents()}>{agent => <AgentRow a={agent} />}</For>
                     </div>
                   </Show>
                   <PluginSourceResults query={query().trim()}
                     localPackageIds={localSearchPackages().map(pack => pack.packageId)}
-                    localMatchCount={localSearchPackages().length + ownAgentsUnreceipted().length} search={(value, progress) => {
+                    shownIds={pageSearchCatalog().packages.map((view) => view.catalogId)}
+                    localMatchCount={pageSearchCount() + crossSearchPackages().length + crossSearchAgents().length} search={(value, progress) => {
                     const requestId = crypto.randomUUID()
                     const off = extIpc.onSourcesSearchProgress((id, result) => { if (id === requestId) progress?.(result) })
                     return extIpc.sourcesSearch(value, requestId).finally(off)
@@ -3019,6 +3178,43 @@ export function ExtensionHub(props: {
           </Show>
         </Dialog>
         <HostCodeConsentDialog />
+        {/* keyed:关掉之后不再回读这一次的值(非 keyed 访问器在 Show 落下后再读会抛 stale read)。 */}
+        <Show when={hubStage()?.kind === "api_key" ? (hubStage() as Extract<HubStage, { kind: "api_key" }>) : undefined} keyed>
+          {(current) => { const stage = () => current; return (
+            <PackageApiKeyDialog
+              open
+              packageId={stage().packageId}
+              scopeKey={stage().scopeKey}
+              componentId={stage().componentId}
+              label={stage().label}
+              keys={stage().keys}
+              getKeyUrl={packageKeyUrl(stage().packageId, undefined, [])}
+              prerequisite
+              onClose={() => setHubStage(null)}
+              onSaved={() => {
+                const done = stage()
+                setHubStage(null)
+                // 一串里还缺授权就接着问(用户取消即停)。
+                if (done.chain) void openHubStage(done.packageId, done.scopeKey, done.label, "prompt_oauth", true)
+              }}
+            />
+          )}}
+        </Show>
+        <Show when={hubStage()?.kind === "oauth" ? (hubStage() as Extract<HubStage, { kind: "oauth" }>) : undefined} keyed>
+          {(current) => { const stage = () => current; return (
+            <PackageOAuthDialog
+              open
+              packageId={stage().packageId}
+              scopeKey={stage().scopeKey}
+              componentId={stage().componentId}
+              label={stage().label}
+              serviceName={stage().serviceName}
+              authorize={ext.authorizeMcp}
+              onClose={() => setHubStage(null)}
+              onAuthorized={() => setHubStage(null)}
+            />
+          )}}
+        </Show>
         <ExternalImportSheet
           open={externalImportOpen()}
           onOpenChange={setExternalImportOpen}

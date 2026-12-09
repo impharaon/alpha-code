@@ -1,5 +1,6 @@
 import { desktopOS } from "../desktop-os"
 import { ContextMeter } from "../features/memory"
+import { settingsStore } from "../features/settings"
 import { Dialog } from "./Dialog"
 import { setSessionNetworkTier } from "./network-egress"
 // CodePuppyComposer — REQ-055/REQ-125 C7:alpha 唯一的 composer 组件(用户拍板 2026-07-07:「一个 CSS
@@ -66,6 +67,7 @@ import { stageImageSend } from "./pending-image-sends"
 import type { CodePuppyProjectsApi } from "../sidebar/use-projects"
 import { promptSubmission, type PromptSubmission } from "../services/engine-client"
 import type { AuthState } from "../../preload/types"
+import type { ComposerDraftSnapshot } from "./new-session-draft-stash"
 import {
   adoptComposerAgentScope,
   adoptComposerPermScope,
@@ -109,6 +111,7 @@ import {
   checkSelectedModel,
   preflightBlockReason,
   resolveDefaultModel,
+  preferredModelRef,
   type EngineModelRef,
 } from "./model-default-core"
 import { ModelPickPop } from "./codepuppy-composer-model"
@@ -126,7 +129,7 @@ import { t } from "../i18n"
 import { markStartupTimeline } from "../startup-timeline"
 import { subscribeRuntimeRecovery, subscribeSseReconnected } from "../runtime-recovery"
 import { reconcileAuthSnapshot, subscribeAuthState } from "../auth-recovery"
-import { accountSummary, readAccountSummary } from "../account-summary"
+import { accountSummary, currentAccountSummary, readAccountSummary } from "../account-summary"
 import { catalogFailureReason, createCatalogRefreshHealth, retryCatalogRefresh } from "./catalog-refresh-health"
 import "./codepuppy-composer.css"
 
@@ -478,8 +481,9 @@ const PERM_TEXT: Record<PermMode, { label: DictKey; hint: DictKey }> = {
   readonly: { label: "codepuppy.composer.permReadonly", hint: "codepuppy.composer.permReadonlyHint" },
   unsandboxed: { label: "codepuppy.composer.permUnsandboxed", hint: "codepuppy.composer.permUnsandboxedHint" },
 }
-const UnsandboxedWarning = () => <svg class="a-ic a-ic-sm" viewBox={ico} aria-hidden="true" data-perm-warning=""><path d="m12 3 10 18H2Z"/><path d="M12 9v5m0 3v.1"/></svg>
-const PERM_ICON: Record<PermMode, () => JSX.Element> = { allow: ShieldOpen, ask: ShieldAsk, readonly: ShieldEye, unsandboxed: UnsandboxedWarning }
+/* 「全部批准」(#2000 owner:不要吓人、不要吸睛):与其它档同样的线性小图标(双勾),不用警告三角。 */
+const ApproveAll = () => <svg class="a-ic a-ic-sm" viewBox={ico} aria-hidden="true" data-perm-icon="approve-all"><path d="M18 6 7 17l-5-5"/><path d="m22 10-7.5 7.5L13 16"/></svg>
+const PERM_ICON: Record<PermMode, () => JSX.Element> = { allow: ShieldOpen, ask: ShieldAsk, readonly: ShieldEye, unsandboxed: ApproveAll }
 const permLabel = (mode: PermMode) => t(PERM_TEXT[mode].label)
 
 type CommandApi = ReturnType<typeof useCommand>
@@ -536,7 +540,7 @@ export function PermConfirmDialog(props: { picker: PermPicker }) {
     <Dialog open={props.picker.confirming()} onClose={props.picker.cancel} title={t("codepuppy.composer.permUnsandboxedConfirm")}
       description={t(props.picker.mac() ? "codepuppy.composer.permUnsandboxedBody" : "codepuppy.composer.permUnsandboxedBodyOther")}
       restoreFocus={props.picker.returnFocus}
-      footer={<><button class="a-btn" type="button" autofocus onClick={props.picker.cancel}>{t("codepuppy.composer.permCancel")}</button><button class="a-btn a-perm-confirm" type="button" onClick={props.picker.enable}>{t("codepuppy.composer.permUnsandboxedEnable")}</button></>}
+      footer={<><button class="a-btn" type="button" autofocus onClick={props.picker.cancel}>{t("codepuppy.composer.permCancel")}</button><button class="a-btn" data-variant="primary" type="button" onClick={props.picker.enable}>{t("codepuppy.composer.permUnsandboxedEnable")}</button></>}
     />
   )
 }
@@ -926,6 +930,10 @@ export type ComposerSessionDockApi = {
  *  身份不成立时宁可什么都不做,也不要拿一个猜出来的 server 当落点。 */
 export type ComposerSubmission = { serverKey: string | undefined; directory: string }
 
+/** #2000 F6:换草稿口 —— 交出输入框眼下这份草稿、装上 `next`(缺席 = 空草稿),输入框本身不重挂。
+ *  交出 undefined = 眼下这份正是在途、没改过的那次提交(与卸载时同一判据:不暂存,免得回来时已发的文字又复活)。 */
+export type ComposerDraftSwap = (next: ComposerDraftSnapshot | undefined) => ComposerDraftSnapshot | undefined
+
 export type CodePuppyComposerProps = {
   mode: "home" | "session"
   projects: CodePuppyProjectsApi
@@ -976,6 +984,8 @@ export type CodePuppyComposerProps = {
    *  **拦住**会导致重挂的操作(切目录)并明确提示,而不是让用户对着一个暂时空着的附件区发愣。
    *  (#663 起内容本身不会因重挂而丢:在途工单随草稿快照移交,见 `initialPendingReads`。) */
   onAttachmentReadPending?: (pending: boolean) => void
+  /** #2000 F6:会话页切会话不重挂输入框,宿主经这个口换草稿(见 `ComposerDraftSwap`)。缺席 = 草稿只随挂载 / 卸载进出。 */
+  registerDraftSwap?: (swap: ComposerDraftSwap) => void
   /** 界面优化 BR-04:托盘里的项目选择器(首页 / 新对话页的 `CodePuppyWorkspaceChip`)。缺席 = 项目固定
    *  (对话页),托盘里只写项目名,不带箭头。 */
   workspaceChip?: JSX.Element
@@ -1035,6 +1045,8 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
     })
   // #663:本实例是否已卸载。异步读盘 settle 时据此让位 —— 已卸载的实例不写暂存、不弹 toast。
   let disposed = false
+  // #2000 F6:输入框里这份草稿的代号;换草稿就前进。在途的发送落定时据此判断草稿还是不是它的。
+  let draftEpoch = 0
   const [text, setText] = createSignal(props.initialText ?? "")
   const [sending, setSending] = createSignal(false)
   // REQ-160 AC2(`#1353`):本机词表命中、因而没有发给引擎的那一段正文。
@@ -1137,6 +1149,8 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
     for (const id of durationPending)
       if (!present.has(id)) {
         durationPending.delete(id)
+        // #2000 F6:附件随草稿换走又换回来时再问一次。
+        durationRequested.delete(id)
         window.api.attachments.cancelMediaDuration(id)
       }
   })
@@ -1215,7 +1229,8 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
     setAttachmentReads((n) => n + 1)
     inflightReads.add(read)
     void read.then((result) => {
-      inflightReads.delete(read)
+      // #2000 F6:换草稿时工单随草稿交出去了 —— 由草稿回来时重新认领的那一次并入。
+      if (!inflightReads.delete(read)) return
       setAttachmentReads((n) => n - 1)
       if (disposed) return
       const merged = mergeAttachments(attachments(), result.accepted)
@@ -1244,6 +1259,32 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
   // #663:接手上一实例交下来的在途工单(离开 draft 时随草稿快照移交)。已经 settle 的照接 ——
   // promise 记着结果,接手即并入;「读完时正好没人活着」因此不再是丢失,只是晚一点并进来。
   props.initialPendingReads?.forEach(trackRead)
+  const swapDraft: ComposerDraftSwap = (next) => {
+    const outgoing =
+      sending() && text() === submittedText
+        ? undefined
+        : { text: text(), mentions: mentions(), attachments: attachments(), pendingReads: [...inflightReads] }
+    draftEpoch++
+    inflightReads.clear()
+    submittedText = undefined
+    pendingSubmission = undefined
+    pasteSeq = 0
+    const value = next?.text ?? ""
+    // 先让 textarea 的值与光标落到新草稿末尾(补全菜单按光标判触发词),与新挂上的输入框同一起点。
+    if (taRef) {
+      taRef.value = value
+      taRef.setSelectionRange(value.length, value.length)
+    }
+    setAttachmentReads(0)
+    setSending(false)
+    setBlockedSend(undefined)
+    setText(value)
+    setMentions([...(next?.mentions ?? [])])
+    setAttachments([...(next?.attachments ?? [])])
+    next?.pendingReads.forEach(trackRead)
+    return outgoing
+  }
+  props.registerDraftSwap?.(swapDraft)
   const removeAttachment = (id: string) => setAttachments((xs) => xs.filter((a) => a.id !== id))
   /** 失败卡的「重试」:拿留着的原文件重走一遍读盘 / 暂存(仍是用户这一次点击发起的)。 */
   const retryAttachment = (id: string) => {
@@ -1266,8 +1307,8 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
      **跟着人跑**:在会话 A 开「计划」、点侧栏进会话 B,B 的 chip 照样显示「计划」,B 的下一条
      消息也真的以 agent=plan 发出。这里把作用域接上:进一个会话就接管它自己的档位(没开过 =
      默认 build),离开就把当前档位交还给它。home 按 draftId 登记;无草稿身份才回默认。
-     用 createEffect 而不是 onMount:生产的会话 composer 由 SessionComposerMount 按身份 keyed
-     重挂,但同一实例内 sessionID 换代(模型链已按此换代)也必须换档位 —— 两种都盖住。
+     用 createEffect 而不是 onMount:生产的会话 composer 在同一服务器上切会话不重挂(#2000 F6),
+     同一实例内 sessionID 换代(模型链已按此换代)就必须换档位;换服务器时重挂,两种都盖住。
 
      #884:已建会话的只读档(perm)走**同一把钥匙、同一处 adopt/release**。它不跟上就等于上面白改 ——
      `buildPromptRequest` 里 readonly 强制 codepuppy-readonly 并压过手选档位,只读档跨会话粘连时
@@ -1345,6 +1386,13 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
     const sessionID = props.sessionID?.()
     return props.mode === "session" && directory && sessionID ? { directory, sessionID } : undefined
   })
+  /** 上下文弹层「压缩对话」(#2000):引擎把前面的对话换成摘要。 */
+  const compactSession = async () => {
+    const c = props.projects.sdk()
+    const sid = contextSession()?.sessionID
+    if (!c || !sid) throw new Error("no session to compact")
+    await c.session.summarize(sid)
+  }
   // `#1318` AC3:把「聚焦输入框」登记给会话页的焦点通道(时间线空回合行「修改后再试」消费)。
   onMount(() => {
     if (props.mode !== "session") return
@@ -1699,8 +1747,9 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
           let recovering = false
           const classify = (summary: Awaited<ReturnType<typeof readSummary>>) =>
             summary.status === "error" ? ("recovering" as const) : accountResultState(summary.data)
-          function readSummary() {
-            return readState(readAccountSummary())
+          // #2000 F6:第一次读用共享现值(挂上、切会话都会把这条链走一遍,不为它再取);重试一定重新取。
+          function readSummary(attempt: number) {
+            return readState(attempt === 1 ? currentAccountSummary() : readAccountSummary())
           }
           const resolved = await resolveAccountWithRetry({
             read: async (attempt) => {
@@ -1710,7 +1759,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
                 homeAccountMarkCount++
                 markStartupTimeline("renderer.home.account_summary.start", { attempt, chain: seq })
               }
-              const summary = await readSummary()
+              const summary = await readSummary(attempt)
               if (markAccount)
                 markStartupTimeline("renderer.home.account_summary.end", {
                   attempt,
@@ -1817,7 +1866,11 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
         if (!verdict.ok) suspendComposerModel(verdict.reason)
         return
       }
-      const resolved = resolveDefaultModel(baseCtx)
+      // #2000 新对话默认模型:设置读到了才解析(还没读到就先读一次),免得先落到自动默认上、设置回来也改不动了。
+      const settings = settingsStore()
+      if (!settings.value()) await settings.load()
+      if (chainDisposed || seq !== chainSeq) return
+      const resolved = resolveDefaultModel({ ...baseCtx, preferred: preferredModelRef(settings.value()?.models.newChat), accountVerified })
       if (resolved.kind !== "model") return
       if (sessionID) {
         const switched = await readState(modelContract.switch(sessionID, modelRefOf(resolved.model)))
@@ -2024,6 +2077,11 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
       props.onNeedWorkspace?.()
       return
     }
+    // #2000 F6:会话页输入框跨会话不重挂 —— 这次发送属于按下发送这一刻的会话,在途换了会话也不改投;落定后清草稿、
+    // 复位发送态只对这一份草稿做,换走了就不碰换上来的那份。
+    const submittedSessionID = props.sessionID?.()
+    const epoch = draftEpoch
+    const ownDraft = () => epoch === draftEpoch
     if (runtimeUnavailable()) {
       pushToast({ kind: "info", title: t("codepuppy.composer.modelStateReading"), detail: t("codepuppy.composer.modelStateDetail") })
       return
@@ -2149,7 +2207,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
       if (interrupted()) return
       const sentComments = matchedCommand ? undefined : commentBlock
       if (await window.api.moderation.check(sentComments ? `${body}\n${sentComments}` : body)) {
-        setBlockedSend({ body, comments: sentComments })
+        if (ownDraft()) setBlockedSend({ body, comments: sentComments })
         return
       }
       await whenSettled(submittedServerKey, dir)
@@ -2218,7 +2276,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
       }
       // session 模式
       const c = props.projects.sdk()
-      const sid = props.sessionID?.()
+      const sid = submittedSessionID
       if (!c || !sid) {
         pushToast({ kind: "error", title: t("codepuppy.composer.sessionPending") })
         return
@@ -2252,8 +2310,10 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
             ...(typeof assistantMessageID === "string" && assistantMessageID ? { assistantMessageID } : {}),
             ...(slashSource ? { source: slashSource } : {}),
           })
-          setText("")
-          setMentions([])
+          if (ownDraft()) {
+            setText("")
+            setMentions([])
+          }
           return
         }
       }
@@ -2273,8 +2333,10 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
       // 随 v2 发送一起退役 —— 留着它只会在每次发送前多两次网络往返,并把「读不到会话档」
       // 变成一个新的发送拦截点。
       //
-      // `#1932`(§4.7):普通发送恒为 queue —— 忙时排在上一回合的终稿之后,空闲时引擎在空闲边界立即取走;
-      // steer 只来自停靠区的「立即发送」。`#1918`:草稿只在引擎确认受理(含歧义失败后的只读对账确认)之后清除。
+      // `#1932`(§4.7)/ #2000:投递方式取设置「回答进行中继续发送」—— 排队(默认)= 忙时排在上一回合的终稿之后,
+      // 插入 = 下一步边界就带进正在进行的回答。客户端不按自己猜的忙闲改投递:空闲时两种都由引擎在空闲边界立即取走
+      // (引擎的判据,core session.prompt 受理后 wake,空闲边界先取 steer 再取 queue)。
+      // `#1918`:草稿只在引擎确认受理(含歧义失败后的只读对账确认)之后清除。
       const submission = (pendingSubmission = promptSubmission(pendingSubmission, {
         directory: dir,
         sessionID: sid,
@@ -2283,7 +2345,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
       const undo = stageImageSend(sid, req.parts, { agent: req.agent, model: req.model })
       const sent = await c.session.promptAsync(sid, {
         messageID: submission.messageID,
-        delivery: "queue",
+        delivery: settingsStore().value()?.general.followup ?? "queue",
         parts: req.parts as never,
         ...(req.agent ? { agent: req.agent } : {}),
         ...v1PromptModelFields(submittedExplicitModel),
@@ -2293,10 +2355,11 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
         if (!interrupted()) pushToast({ kind: "error", title: t("codepuppy.composer.sendFailed") })
         return
       }
-      // 引擎已确认受理:换血打断也照常清草稿(受理是事实;留着草稿,再按一次就是重复发送)。
-      pendingSubmission = undefined
       // `#1958`:只清发送那一刻拍下、且此后没被改过的评论;失败或中断走不到这里,评论保留可再发。
       if (commentsKey) sessionReviewComments.consume(commentsKey, claim)
+      if (!ownDraft()) return
+      // 引擎已确认受理:换血打断也照常清草稿(受理是事实;留着草稿,再按一次就是重复发送)。
+      pendingSubmission = undefined
       setBlockedSend(undefined)
       setText("")
       setMentions([])
@@ -2305,8 +2368,10 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
     } catch {
       if (!interrupted()) pushToast({ kind: "error", title: t("codepuppy.composer.sendFailed") })
     } finally {
-      setSending(false)
-      submittedText = undefined // 落定后复位:成功已清空、失败保留,此后一律按草稿捕获
+      if (ownDraft()) {
+        setSending(false)
+        submittedText = undefined // 落定后复位:成功已清空、失败保留,此后一律按草稿捕获
+      }
     }
   }
 
@@ -2518,7 +2583,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
         />
         <div class="a-comp-grow" />
         {/* 上下文圆环 + 本次带入了什么(AC-12;features/memory 的 ContextMeter,数据来自 main 读引擎会话)。首页无会话,不渲染。 */}
-        <ContextMeter session={contextSession()} refreshKey={running()} />
+        <ContextMeter session={contextSession()} refreshKey={running()} onCompact={compactSession} />
         <ModelChip
           contract={modelContract}
           directory={props.directory}

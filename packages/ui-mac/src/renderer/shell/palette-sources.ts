@@ -9,7 +9,7 @@ import type { InstalledEntry } from "../features/extensions"
 import { SETTINGS_SECTIONS, keybindToCombo, type SettingsSectionId } from "../features/settings"
 import { shortcutKeys } from "../design-system"
 
-const HUB_LABEL: Record<InstalledEntry["sections"][number], string> = { connectors: "连接器", skills: "技能", agents: "助手" }
+const HUB_LABEL: Record<InstalledEntry["sections"][number], string> = { connectors: "连接器", skills: "技能", agents: "助手", packages: "扩展包" }
 
 /** 行尾的时间:今天显示时分,昨天显示「昨天」,更早显示月-日。 */
 export function relativeDay(timestamp: number, now = Date.now()): string {

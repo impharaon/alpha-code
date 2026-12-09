@@ -4,7 +4,7 @@
 export * from "./contracts"
 export * from "./cross-cutting"
 export * from "./icons"
-export { comboFromEvent, findConflict, isMacPlatform, shortcutKeys, type KeyEventLike } from "./shortcut"
+export { comboFromEvent, findConflict, isMacPlatform, shortcutKeys, shortcutMainKey, type KeyEventLike } from "./shortcut"
 export { initialValues, parseFormSchema, submittedValues, validateForm, type FieldSpec, type FormValue, type FormValues, type ParsedSchema, type SubmittedValue } from "./schema-form"
 
 // Tier 1 原子
@@ -38,7 +38,7 @@ export * from "./patterns/approval"
 export * from "./rich/data-table"
 export { compareCells, csvFileContent, downloadCsvFile, nextSort, sortRows, toCsv, type Cell, type Row, type SortDir, type SortState } from "./rich/table"
 export * from "./rich/chart"
-export { chartColor, niceScale } from "./rich/chart-geometry"
+export { chartColor, compactNumber, niceScale } from "./rich/chart-geometry"
 export * from "./rich/code"
 export { parseUnifiedDiff, tokenize, type DiffLine, type Token, type TokenClass } from "./rich/code-tokens"
 export * from "./rich/frames"

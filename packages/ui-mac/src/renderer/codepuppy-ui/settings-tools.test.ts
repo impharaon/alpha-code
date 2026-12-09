@@ -2,12 +2,12 @@ import { createNetworkEgressActivity } from "../../main/network-egress-activity"
 import { createNetworkEgressApproval } from "../../main/network-egress-approval"
 // REQ-131 / #1130 —— Settings「工具」节的行为闸(真 Solid 渲染,happy-dom;vite 运行时构建模式,挂生产
 // CodePuppySettingsTools —— features/settings 的「工具」节挂的就是它)。判据来自已批设计稿 docs/design/2026-08-25-req131-settings-tool-policy §3/§4:
-//   · 四来源分组、服务展开到工具、每行「生效:状态 · 原因」用 9 型 reason 逐型文案;
-//   · 收紧畅通(询问/停用一点即存,不带 digest)、放宽有闸(class/service 启用先弹确认;service/tool
+//   · 四来源分组、服务展开到工具;一个工具一行、一个选择框(#1994 #perm-settings),触发器写生效值,
+//     展开后勾在用户 override 上(没有就勾「跟随整类」),选「跟随整类」= 删掉 override;被锁住的行说原因;
+//   · 收紧畅通(询问/停用一选即存,不带 digest)、放宽有闸(class/service 启用先弹确认;service/tool
 //     启用写入必须携带 inventory 给出的当前 bindingDigest,class 层必须不带);
-//   · 三态控件 = 用户 override(无记录 = 无选中),徽标 = resolver 终值,二者可不一致;
-//   · 写失败回退到权威值 + role=alert + 重试;quarantine 整节横幅 + 全部只读 + reset;
-//   · 读取失败 fail-closed 文案;没有项目目录时不向引擎发请求。
+//   · 写失败回退到权威值 + 行上标红 + 重试;quarantine 整节横幅 + 全部只读 + reset;
+//   · 读取失败 fail-closed 文案;没有打开项目时经默认对话目录读写全局。
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
 import solidPlugin from "vite-plugin-solid"
@@ -18,7 +18,7 @@ import { pathToFileURL } from "node:url"
 import { build } from "vite"
 import type { createComponent, createSignal } from "solid-js"
 import type { render } from "solid-js/web"
-import type { CodePuppySettingsTools } from "./settings-tools"
+import type { CodePuppySettingsTools, ToolsHeader, createToolsView } from "./settings-tools"
 import type { SettingsNetworkEgress } from "./settings-network-egress"
 import type { SettingsSurfaceApi } from "./settings-authority-client"
 import { CODEPUPPY_SETTINGS_DEFAULTS } from "../../shared/settings-adapters"
@@ -37,6 +37,8 @@ type TestRuntime = {
   createSignal: typeof createSignal
   render: typeof render
   CodePuppySettingsTools: typeof CodePuppySettingsTools
+  ToolsHeader: typeof ToolsHeader
+  createToolsView: typeof createToolsView
   SettingsNetworkEgress: typeof SettingsNetworkEgress
 }
 
@@ -51,7 +53,7 @@ const entry = join(entryDirectory, "runtime.ts")
 writeFileSync(entry, [
   `export { createComponent, createSignal } from "solid-js"`,
   `export { render } from "solid-js/web"`,
-  `export { CodePuppySettingsTools } from ${JSON.stringify(join(import.meta.dir, "settings-tools"))}`,
+  `export { CodePuppySettingsTools, ToolsHeader, createToolsView } from ${JSON.stringify(join(import.meta.dir, "settings-tools"))}`,
   `export { SettingsNetworkEgress } from ${JSON.stringify(join(import.meta.dir, "settings-network-egress"))}`,
 ].join("\n"))
 await build({
@@ -257,16 +259,21 @@ function api(overrides: Partial<SettingsSurfaceApi["toolPolicy"]> = {}, inv: Too
 function mount(surfaceApi: SettingsSurfaceApi, directory: string | null = DIRECTORY, scoped = false) {
   const host = document.createElement("div")
   document.getElementById("root")!.append(host)
+  // 设置页里(scoped)页头的范围切换与搜索由设置页画,与清单共用一个 ToolsView;这里照样一起挂。
+  const view = runtime.createToolsView()
   disposers.push(
     runtime.render(
-      () =>
+      () => [
+        scoped ? runtime.createComponent(runtime.ToolsHeader, { view, directory: directory ?? undefined }) : null,
         runtime.createComponent(runtime.CodePuppySettingsTools, {
           open: true,
           active: true,
           api: surfaceApi.toolPolicy,
           directory: directory ?? undefined,
           scoped,
+          view,
         }),
+      ],
       host,
     ),
   )
@@ -280,14 +287,40 @@ async function openTools(surfaceApi: SettingsSurfaceApi, directory: string | nul
 
 const q = <E extends Element = HTMLElement>(selector: string) => document.querySelector<E>(selector)
 const row = (canonical: string) => q(`[data-tools-row="${canonical}"]`)!
-const radio = (scope: Element, state: "enabled" | "ask" | "disabled") =>
-  scope.querySelector<HTMLButtonElement>(`[data-tools-radio="${state}"]`)!
+const service = (id: string) => q(`[data-tools-service="${id}"]`)!
+const classRow = (cls: string) => q(`[data-tools-class-row="${cls}"]`)!
 const text = (element: Element | null | undefined) => element?.textContent ?? ""
+const trigger = (scope: Element) => scope.querySelector<HTMLButtonElement>(".ui-select")!
+/** 触发器上写的字 = 生效值。 */
+const shown = (scope: Element) => text(trigger(scope).querySelector(".grow")).trim()
+/** 打开这一行的选择框,返回它自己的那些选项(经触发器的 aria-controls 找到它的列表)。 */
+async function openChoices(scope: Element) {
+  const button = trigger(scope)
+  button.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }))
+  await flush()
+  const listbox = document.getElementById(button.getAttribute("aria-controls") ?? "")
+  if (!listbox) throw new Error("选择框没有打开")
+  return [...listbox.querySelectorAll<HTMLElement>("[role='option']")]
+}
+/** 展开后勾着的那一项 = 用户 override(没有就是「跟随…」);读完按 Esc 收起。 */
+async function checked(scope: Element) {
+  const options = await openChoices(scope)
+  const selected = options.find((option) => option.getAttribute("aria-selected") === "true")
+  document.activeElement?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))
+  await flush()
+  return text(selected).trim()
+}
+async function choose(scope: Element, label: string) {
+  const option = (await openChoices(scope)).find((candidate) => text(candidate).trim() === label)
+  if (!option) throw new Error(`没有「${label}」这一项`)
+  option.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }))
+  await flush(8)
+}
 const zhFill = (key: keyof typeof zh, params: Record<string, string | number>) =>
   Object.entries(params).reduce((value, [name, param]) => value.replaceAll(`{{${name}}}`, String(param)), zh[key])
 
 describe("Alpha Settings 「工具」节", () => {
-  test("T1 lists four source groups from the live inventory with effective state and reason copy per row", async () => {
+  test("T1 一个工具一行:可读名 + 一个选择框(写生效值);只有被锁住的行说原因;没有状态点、↺、组说明、页内标题与页脚", async () => {
     const surfaceApi = api()
     await openTools(surfaceApi)
 
@@ -296,60 +329,55 @@ describe("Alpha Settings 「工具」节", () => {
     for (const cls of ["builtin", "codepuppy-cloud", "third-party-mcp", "plugin"]) {
       expect(q(`[data-tools-class='${cls}']`)).not.toBeNull()
     }
-    // 本地工具:默认 enabled 的原因文案;用户 tool 层 ask 的行 radiogroup 选中「询问」+ ↺。
-    expect(text(row("builtin::read"))).toContain(
-      zhFill("codepuppy.settings.toolsEffective", {
-        state: zh["codepuppy.settings.toolsEffectiveEnabled"],
-        reason: zh["codepuppy.settings.toolsReasonDefaultBuiltin"],
-      }),
-    )
-    expect(radio(row("builtin::read"), "enabled").getAttribute("aria-checked")).toBe("false")
-    expect(radio(row("builtin::bash"), "ask").getAttribute("aria-checked")).toBe("true")
-    expect(row("builtin::bash").querySelector("[data-tools-clear]")).not.toBeNull()
-    expect(row("builtin::read").querySelector("[data-tools-clear]")).toBeNull()
-    // Alpha Cloud:已核验徽标、计费徽标、套餐锁定行不可点。
-    expect(text(q("[data-tools-class='codepuppy-cloud']"))).toContain(zh["codepuppy.settings.toolsVerified"])
+    // 本地工具:可读名;默认启用的行触发器写「启用」,展开勾在「跟随整类(当前:启用)」;用户设成询问的行勾在「询问」。
+    expect(text(row("builtin::read").querySelector(".t"))).toBe("读取文件")
+    expect(text(row("builtin::bash").querySelector(".t"))).toBe("运行命令")
+    expect(shown(row("builtin::read"))).toBe("启用")
+    expect(await checked(row("builtin::read"))).toBe("跟随整类（当前：启用）")
+    expect(shown(row("builtin::bash"))).toBe("询问")
+    expect(await checked(row("builtin::bash"))).toBe("询问")
+    // 一行只有一个控件;没有生效小字、状态点、↺。
+    expect(row("builtin::read").querySelectorAll(".ui-select")).toHaveLength(1)
+    expect(text(row("builtin::read"))).not.toContain("生效")
+    expect(q(".codepuppy-tools-eff")).toBeNull()
+    expect(q("[data-tools-clear]")).toBeNull()
+    expect(text(q("#root"))).not.toContain("↺")
+    // 组说明、页内「工具」标题与副标题、页脚说明都没有了。
+    expect(text(q("#root"))).not.toContain("整类开关作用于本组全部工具")
+    expect(text(q("#root"))).not.toContain("决定各来源的工具能否被模型调用")
+    expect(text(q("#root"))).not.toContain("不会改动这里的长期设置")
+    expect(q("h2")).toBeNull()
+    // 云端:已核验、按次计费;套餐不含的行锁住并说原因。
+    expect(text(q("[data-tools-class='codepuppy-cloud'] .sg-title"))).toContain(zh["codepuppy.settings.toolsVerified"])
+    expect(text(q("[data-tools-class='codepuppy-cloud'] [data-tools-billing]"))).toBe("按次计费")
     expect(text(row("mcp:alpha-cloud:websearch"))).toContain(zhFill("codepuppy.settings.toolsBilling", { value: "metered" }))
     expect(text(row("mcp:alpha-cloud:docgen"))).toContain(zh["codepuppy.settings.toolsReasonEntitlement"])
-    expect(radio(row("mcp:alpha-cloud:docgen"), "disabled").disabled).toBe(true)
-    expect(row("mcp:alpha-cloud:docgen").querySelector("[role='radiogroup']")?.getAttribute("aria-disabled")).toBe("true")
-    // 第三方 MCP:服务行可展开,新发现徽标,tool 层 enabled 记录选中「启用」。
-    const service = q("[data-tools-service='mcp:context7']")!
-    expect(service.querySelector("[data-tools-expand]")?.getAttribute("aria-expanded")).toBe("true")
+    expect(trigger(row("mcp:alpha-cloud:docgen")).disabled).toBe(true)
+    // 第三方 MCP:服务行可展开,新发现徽标,tool 层 enabled 记录。
+    expect(service("mcp:context7").querySelector("[data-tools-expand]")?.getAttribute("aria-expanded")).toBe("true")
     expect(text(row("mcp:context7:resolve-library-id"))).toContain(zh["codepuppy.settings.toolsNew"])
-    expect(radio(row("mcp:context7:get-library-docs"), "enabled").getAttribute("aria-checked")).toBe("true")
-    // 插件:管理策略锁定。
+    expect(shown(row("mcp:context7:get-library-docs"))).toBe("启用")
+    expect(await checked(row("mcp:context7:get-library-docs"))).toBe("启用")
+    // 插件:管理策略锁定,说原因。
     expect(text(row("plugin:team-scripts:deploy"))).toContain(zh["codepuppy.settings.toolsReasonManaged"])
     // 精确 canonical 只在开发者详情里。
-    expect(q("details[data-tools-dev]")).not.toBeNull()
     expect(text(q("details[data-tools-dev]"))).toContain("builtin::read")
   })
 
-  test("#1638 AC4 / #1593 AC5 默认工具说明按档位执行,云端保留计费说明;无计费数据不挂徽标", async () => {
+  test("#1593 AC5 计费:只有真有计费数据的工具挂徽标;云端一类在组标题上标「按次计费」", async () => {
     await openTools(api())
-
-    // docgen(alpha-cloud)与 context7 的工具都没有 billing:行上与服务摘要里都不出现「计费:」。
     const billingPrefix = zh["codepuppy.settings.toolsBilling"].split("{{")[0]!
     expect(text(row("mcp:alpha-cloud:docgen"))).not.toContain(billingPrefix)
     expect(text(row("mcp:context7:resolve-library-id"))).not.toContain(billingPrefix)
-    expect(text(q("[data-tools-service='mcp:context7']"))).not.toContain(billingPrefix)
-    // 对照:websearch 带真实计费数据,徽标还在(证明上面不是整个徽标被删掉)。
+    expect(text(service("mcp:context7"))).not.toContain(billingPrefix)
     expect(text(row("mcp:alpha-cloud:websearch"))).toContain(zhFill("codepuppy.settings.toolsBilling", { value: "metered" }))
-    expect(text(q("[data-tools-class='third-party-mcp']"))).toContain("全部批准下直接执行，其它档询问 · 是否收费由服务方决定")
-    expect(text(q("[data-tools-class='codepuppy-cloud']"))).toContain("全部批准下直接执行，其它档询问 · 云端调用可能计费；不能越过套餐限制")
-    expect(text(q("[data-tools-class='plugin']"))).toContain("全部批准下直接执行，其它档询问")
-    expect(text(row("mcp:context7:resolve-library-id"))).toContain("默认，全部批准下直接执行，其它档询问")
-    expect(text(q("[data-tools-service='mcp:context7']"))).toContain("继承：默认，全部批准下直接执行，其它档询问")
+    expect(q("[data-tools-class='third-party-mcp'] [data-tools-billing]")).toBeNull()
     expect(zh["codepuppy.settings.toolsEffectiveAsk"]).toBe("询问")
     expect(en["codepuppy.settings.toolsEffectiveAsk"]).toBe("Ask")
-    for (const key of ["toolsCapBundled", "toolsCapCloud", "toolsCapMcp", "toolsCapPlugin", "toolsReasonDefault", "toolsInheritedDefaultAsk"] as const)
-      expect(en[`codepuppy.settings.${key}`].toLowerCase()).toContain("runs directly in approve all; asks in other modes")
-    expect(en["codepuppy.settings.toolsCapCloud"]).toContain("cloud calls may be billed")
   })
 
-  // #1578 AC3:引擎把核验成立的随包文档工具分成 class=codepuppy-bundled(引擎侧判据在 codepuppy-tool-policy.test.ts / codepuppy-tool-identity.test.ts)。
-  // 设置页单列「Code Puppy 文档工具」一组,组 / 服务 / 工具三层各写自己的 selector。删掉 CLASS_ORDER 里的这一类 ⇒ 组不存在、
-  // 这些工具从设置页消失,当场红。
+  // #1578 AC3:引擎把核验成立的随包文档工具分成 class=codepuppy-bundled。设置页单列「Code Puppy 文档工具」一组,
+  // 整类 / 服务 / 工具三层各写自己的 selector。删掉 CLASS_ORDER 里的这一类 ⇒ 组不存在,当场红。
   test("#1578 AC3 lists a Code Puppy document tools group settable per group, per service and per tool", async () => {
     const inv = inventory()
     inv.services.push({
@@ -374,33 +402,23 @@ describe("Alpha Settings 「工具」节", () => {
     await openTools(surfaceApi)
 
     const group = q("[data-tools-class='codepuppy-bundled']")!
-    expect(group).not.toBeNull()
-    expect(text(group.querySelector("h3"))).toBe("Code Puppy 文档工具")
-    expect(text(group)).toContain("全部批准下直接执行，其它档询问")
-    expect(text(row("mcp:codepuppy-word:read_docx"))).toContain(
-      zhFill("codepuppy.settings.toolsEffective", {
-        state: zh["codepuppy.settings.toolsEffectiveAsk"],
-        reason: zh["codepuppy.settings.toolsReasonDefault"],
-      }),
-    )
-    // 文档工具不是云端:不挂「已核验」云徽标。
+    expect(text(group.querySelector("h3")).startsWith("Code Puppy 文档工具")).toBe(true)
+    expect(shown(row("mcp:codepuppy-word:read_docx"))).toBe("询问")
+    // 文档工具不是云端:不挂「已核验」。
     expect(text(group)).not.toContain(zh["codepuppy.settings.toolsVerified"])
 
-    group.querySelector<HTMLButtonElement>("[data-tools-class-radio='disabled']")!.click()
-    await flush(8)
+    await choose(classRow("codepuppy-bundled"), "停用")
     expect(surfaceApi.toolPolicy.setRecord).toHaveBeenLastCalledWith({
       directory: DIRECTORY,
       record: { selector: { level: "class", class: "codepuppy-bundled" }, state: "disabled" },
     })
     // 每次写完重读 inventory、整组重渲染:重新取节点。
-    radio(q("[data-tools-class='codepuppy-bundled'] [data-tools-service='mcp:codepuppy-word']")!, "ask").click()
-    await flush(8)
+    await choose(service("mcp:codepuppy-word"), "询问")
     expect(surfaceApi.toolPolicy.setRecord).toHaveBeenLastCalledWith({
       directory: DIRECTORY,
       record: { selector: { level: "service", source: "mcp", origin: "codepuppy-word" }, state: "ask" },
     })
-    radio(row("mcp:codepuppy-word:read_docx"), "enabled").click()
-    await flush(8)
+    await choose(row("mcp:codepuppy-word:read_docx"), "启用")
     expect(surfaceApi.toolPolicy.setRecord).toHaveBeenLastCalledWith({
       directory: DIRECTORY,
       record: { selector: { level: "tool", canonical: "mcp:codepuppy-word:read_docx" }, state: "enabled", bindingDigest: DIGEST_B },
@@ -423,8 +441,7 @@ describe("Alpha Settings 「工具」节", () => {
     })
     await openTools(surfaceApi)
 
-    radio(row("builtin::read"), "disabled").click()
-    await flush(8)
+    await choose(row("builtin::read"), "停用")
 
     expect(calls).toEqual([{ selector: { level: "tool", canonical: "builtin::read" }, state: "disabled" }])
     expect(surfaceApi.toolPolicy.setRecord).toHaveBeenCalledWith({
@@ -432,8 +449,8 @@ describe("Alpha Settings 「工具」节", () => {
       record: { selector: { level: "tool", canonical: "builtin::read" }, state: "disabled" },
     })
     expect(surfaceApi.toolPolicy.inventory).toHaveBeenCalledTimes(2)
-    expect(radio(row("builtin::read"), "disabled").getAttribute("aria-checked")).toBe("true")
-    expect(text(row("builtin::read"))).toContain(zh["codepuppy.settings.toolsEffectiveDisabled"])
+    expect(shown(row("builtin::read"))).toBe("停用")
+    expect(await checked(row("builtin::read"))).toBe("停用")
     expect(text(q("[data-tools-live]"))).toContain(zh["codepuppy.settings.toolsSaved"])
   })
 
@@ -441,9 +458,7 @@ describe("Alpha Settings 「工具」节", () => {
     const surfaceApi = api()
     await openTools(surfaceApi)
 
-    const service = q("[data-tools-service='mcp:context7']")!
-    radio(service, "enabled").click()
-    await flush()
+    await choose(service("mcp:context7"), "启用")
     expect(surfaceApi.toolPolicy.setRecord).not.toHaveBeenCalled()
     const confirm = q("[role='alertdialog'][data-tools-confirm]")!
     expect(text(confirm)).toContain(zh["codepuppy.settings.toolsConfirmServiceTitle"])
@@ -453,8 +468,7 @@ describe("Alpha Settings 「工具」节", () => {
     expect(q("[data-tools-confirm]")).toBeNull()
     expect(surfaceApi.toolPolicy.setRecord).not.toHaveBeenCalled()
 
-    radio(service, "enabled").click()
-    await flush()
+    await choose(service("mcp:context7"), "启用")
     q("[data-tools-confirm] [data-tools-confirm-accept]")!.click()
     await flush(8)
     expect(surfaceApi.toolPolicy.setRecord).toHaveBeenCalledWith({
@@ -467,9 +481,9 @@ describe("Alpha Settings 「工具」节", () => {
     const surfaceApi = api()
     await openTools(surfaceApi)
 
-    const group = q("[data-tools-class='third-party-mcp']")!
-    group.querySelector<HTMLButtonElement>("[data-tools-class-radio='enabled']")!.click()
-    await flush()
+    expect(shown(classRow("third-party-mcp"))).toBe("询问")
+    expect(await checked(classRow("third-party-mcp"))).toBe("默认（当前：询问）")
+    await choose(classRow("third-party-mcp"), "启用")
     expect(text(q("[data-tools-confirm]"))).toContain(zh["codepuppy.settings.toolsConfirmClassTitle"])
     q("[data-tools-confirm] [data-tools-confirm-accept]")!.click()
     await flush(8)
@@ -478,8 +492,7 @@ describe("Alpha Settings 「工具」节", () => {
       record: { selector: { level: "class", class: "third-party-mcp" }, state: "enabled" },
     })
 
-    radio(row("mcp:context7:resolve-library-id"), "enabled").click()
-    await flush(8)
+    await choose(row("mcp:context7:resolve-library-id"), "启用")
     expect(q("[data-tools-confirm]")).toBeNull()
     expect(surfaceApi.toolPolicy.setRecord).toHaveBeenLastCalledWith({
       directory: DIRECTORY,
@@ -491,33 +504,32 @@ describe("Alpha Settings 「工具」节", () => {
     })
   })
 
-  test("T5 a failed write keeps the authoritative control, raises a row alert, and retries the same record", async () => {
+  test("T5 a failed write keeps the authoritative value, marks the row, and retries the same record", async () => {
     const setRecord = mock()
     setRecord.mockImplementationOnce(async () => ({ ok: false, code: "write-failed" }) as const)
     setRecord.mockImplementation(async () => ({ ok: true }) as const)
     const surfaceApi = api({ setRecord: setRecord as SettingsSurfaceApi["toolPolicy"]["setRecord"] })
     await openTools(surfaceApi)
 
-    radio(row("builtin::read"), "ask").click()
-    await flush(8)
+    await choose(row("builtin::read"), "询问")
     expect(setRecord).toHaveBeenCalledTimes(1)
-    // 权威值:inventory 没变 ⇒ 控件仍无选中,徽标仍是启用。
-    expect(radio(row("builtin::read"), "ask").getAttribute("aria-checked")).toBe("false")
-    const alert = row("builtin::read").parentElement!.querySelector("[role='alert'][data-tools-row-alert]")!
-    expect(text(alert)).toContain(zh["codepuppy.settings.toolsSaveFailed"])
-    expect(document.activeElement).toBe(alert)
+    // 权威值:inventory 没变 ⇒ 触发器仍写「启用」,仍勾在「跟随整类」。
+    expect(shown(row("builtin::read"))).toBe("启用")
+    expect(row("builtin::read").querySelector(".sr-row")!.classList.contains("is-error")).toBe(true)
+    expect(text(row("builtin::read"))).toContain(zh["codepuppy.settings.toolsSaveFailed"])
 
-    alert.querySelector<HTMLButtonElement>("[data-tools-retry]")!.click()
+    const retry = [...row("builtin::read").querySelectorAll<HTMLButtonElement>("button")].find((button) => text(button).includes("重试"))!
+    retry.click()
     await flush(8)
     expect(setRecord).toHaveBeenCalledTimes(2)
     expect(setRecord.mock.calls[1]![0]).toEqual(setRecord.mock.calls[0]![0])
-    expect(q("[data-tools-row-alert]")).toBeNull()
+    expect(row("builtin::read").querySelector(".sr-row.is-error")).toBeNull()
   })
 
   test("T6 quarantine: section alert takes focus, every control is read-only, reset backs up then re-reads", async () => {
     let current = inventory({ user: { status: "quarantined", reason: "bad json" } })
-    for (const service of current.services)
-      for (const item of service.tools)
+    for (const entry of current.services)
+      for (const item of entry.tools)
         item.effective = { state: "disabled", action: "deny", reason: { kind: "quarantine", detail: "bad json" } }
     const surfaceApi = api({
       inventory: mock(async () => ({ ok: true, inventory: structuredClone(current), capabilities: [] }) as const),
@@ -534,9 +546,9 @@ describe("Alpha Settings 「工具」节", () => {
     expect(text(banner)).toContain(zh["codepuppy.settings.toolsResetNote"])
     expect(document.activeElement).toBe(banner)
     expect(text(row("builtin::read"))).toContain(zh["codepuppy.settings.toolsReasonQuarantine"])
-    const radios = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-tools-radio], [data-tools-class-radio]"))
-    expect(radios.length).toBeGreaterThan(0)
-    expect(radios.every((button) => button.disabled)).toBe(true)
+    const selects = [...document.querySelectorAll<HTMLButtonElement>("[data-tools-state='ready'] .ui-select")]
+    expect(selects.length).toBeGreaterThan(0)
+    expect(selects.every((button) => button.disabled)).toBe(true)
     // 整节只读靠 inert(整棵子树不可聚焦、不宣告),不是 aria-hidden(藏起来却仍可 Tab 到展开钮 / summary)。
     const dimmed = q(".codepuppy-tools-dim")!
     expect(dimmed.hasAttribute("inert")).toBe(true)
@@ -548,10 +560,10 @@ describe("Alpha Settings 「工具」节", () => {
     expect(surfaceApi.toolPolicy.reset).toHaveBeenCalledWith({ directory: DIRECTORY })
     expect(surfaceApi.toolPolicy.inventory).toHaveBeenCalledTimes(2)
     expect(q("[data-tools-banner='quarantine']")).toBeNull()
-    expect(radio(row("builtin::read"), "ask").disabled).toBe(false)
+    expect(trigger(row("builtin::read")).disabled).toBe(false)
   })
 
-  test("T7 read failure is fail-closed copy with retry; no project directory never calls the engine", async () => {
+  test("T7 read failure is fail-closed copy with retry", async () => {
     const inventoryMock = mock()
     inventoryMock.mockImplementationOnce(async () => ({ ok: false, code: "request-failed" }) as const)
     inventoryMock.mockImplementation(async () => ({ ok: true, inventory: inventory(), capabilities: [] }) as const)
@@ -565,19 +577,36 @@ describe("Alpha Settings 「工具」节", () => {
     await flush(8)
     expect(inventoryMock).toHaveBeenCalledTimes(2)
     expect(q("[data-tools-state='ready']")).not.toBeNull()
-
-    document.body.replaceChildren()
-    const root = document.createElement("div")
-    root.id = "root"
-    document.body.append(root)
-    const noProject = api()
-    await openTools(noProject, null)
-    expect(noProject.toolPolicy.inventory).not.toHaveBeenCalled()
-    expect(q("[data-tools-state='no-project']")).not.toBeNull()
-    expect(text(q("#root"))).toContain(zh["codepuppy.settings.toolsNoProject"])
   })
 
-  test("T8 binding change: the row offers Enable again (rewrites enabled with the CURRENT digest) and Restore inherited", async () => {
+  // UX-04:从首页(没有打开项目)进「工具与网络」以前停在「先打开一个项目」,全局也改不了、已允许的文件夹与命令也看不到。
+  // 现在经默认对话目录把请求路由到引擎,读写用户全局分区。
+  test("T7b 没有打开项目:照样读写全局,已允许的文件夹与命令照常列出", async () => {
+    const previous = Object.getOwnPropertyDescriptor(window, "api")
+    Object.defineProperty(window, "api", { configurable: true, value: { workspaceDefaultDir: async () => "/Users/kai/Code Puppy" } })
+    try {
+      const surfaceApi = api()
+      await openTools(surfaceApi, null, true)
+      await flush(8)
+      expect(surfaceApi.toolPolicy.inventory).toHaveBeenCalledWith({ directory: "/Users/kai/Code Puppy", scope: { kind: "user" } })
+      expect(q("[data-tools-state='ready']")).not.toBeNull()
+      expect(q("[data-tools-capabilities]")).not.toBeNull()
+      expect(text(q("#root"))).not.toContain("先打开一个项目")
+      // 没有项目就没有「全局 | 项目」切换,只有全局一档。
+      expect(q("[aria-label='" + zh["codepuppy.settings.scopeLabel"] + "']")).toBeNull()
+      await choose(row("builtin::read"), "停用")
+      expect(surfaceApi.toolPolicy.setRecord).toHaveBeenCalledWith({
+        directory: "/Users/kai/Code Puppy",
+        scope: { kind: "user" },
+        record: { selector: { level: "tool", canonical: "builtin::read" }, state: "disabled" },
+      })
+    } finally {
+      if (previous) Object.defineProperty(window, "api", previous)
+      else Reflect.deleteProperty(window, "api")
+    }
+  })
+
+  test("T8 binding change: the row says why, offers Enable again (CURRENT digest), and 跟随上级 removes the stale record", async () => {
     const inv = inventory()
     const docs = inv.services[2]!.tools[1]!
     docs.effective = { state: "ask", action: "ask", reason: { kind: "binding-changed", level: "tool" } }
@@ -588,7 +617,6 @@ describe("Alpha Settings 「工具」节", () => {
 
     const target = row("mcp:context7:get-library-docs")
     expect(text(target)).toContain(zh["codepuppy.settings.toolsReasonBindingChanged"])
-    expect(target.querySelector("[role='radiogroup']")).toBeNull()
     target.querySelector<HTMLButtonElement>("[data-tools-reenable]")!.click()
     await flush(8)
     expect(surfaceApi.toolPolicy.setRecord).toHaveBeenCalledWith({
@@ -596,49 +624,31 @@ describe("Alpha Settings 「工具」节", () => {
       record: { selector: { level: "tool", canonical: "mcp:context7:get-library-docs" }, state: "enabled", bindingDigest: DIGEST_A },
     })
 
-    // 写成功 ⇒ 重读 inventory ⇒ 行重新渲染,旧节点已脱离文档;按权威值重新取行。
-    row("mcp:context7:get-library-docs").querySelector<HTMLButtonElement>("[data-tools-clear]")!.click()
-    await flush(8)
+    // 写成功 ⇒ 重读 inventory ⇒ 行重新渲染;按权威值重新取行。工具在服务下面,「跟随」写的是那个服务。
+    await choose(row("mcp:context7:get-library-docs"), "跟随 context7（当前：询问）")
     const selector: ToolPolicySelector = { level: "tool", canonical: "mcp:context7:get-library-docs" }
     expect(surfaceApi.toolPolicy.removeRecord).toHaveBeenCalledWith({ directory: DIRECTORY, selector })
   })
 
-  test("T9 keyboard (approved frame): Tab lands once; arrows only move focus and never write; Space/Enter commits", async () => {
-    const surfaceApi = api()
+  // owner:「不要那个撤销的icon」。撤销 override 就是在同一个选择框里选「跟随整类」。
+  test("T9 选「跟随整类」删掉这一层的设置;本来就跟随时不写;没有可核验指纹时「启用」不可选", async () => {
+    const inv = inventory()
+    inv.services[0]!.tools.push(
+      tool({ canonical: "builtin::webfetch", name: "webfetch", source: "builtin", origin: "", bindingDigest: undefined, effective: { state: "ask", action: "ask", reason: { kind: "user", level: "class" } } }),
+    )
+    const surfaceApi = api({}, inv)
     await openTools(surfaceApi)
-    const target = row("builtin::read")
-    // 无记录 ⇒ 组内 Tab 落点是第一个可选项,且整组只有一个落点。
-    expect(Array.from(target.querySelectorAll("[data-tools-radio][tabindex='0']")).length).toBe(1)
-    expect(radio(target, "enabled").tabIndex).toBe(0)
-    // 有记录 ⇒ 落点在选中项。
-    expect(radio(row("builtin::bash"), "ask").tabIndex).toBe(0)
-    expect(radio(row("builtin::bash"), "enabled").tabIndex).toBe(-1)
 
-    const first = radio(target, "enabled")
-    first.focus()
-    // 带修饰键的方向键归系统 / 读屏(VoiceOver 光标),组不吞。
-    first.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", metaKey: true, bubbles: true, cancelable: true }))
-    expect(document.activeElement).toBe(first)
-    // → 只移动焦点:到「询问」,再 → 到「停用」(相对此刻聚焦项移动,不是相对记录值);全程零写入。
-    first.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }))
-    expect(document.activeElement).toBe(radio(target, "ask"))
-    radio(target, "ask").dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }))
-    expect(document.activeElement).toBe(radio(target, "disabled"))
-    // ← 回到「询问」。
-    radio(target, "disabled").dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true, cancelable: true }))
-    expect(document.activeElement).toBe(radio(target, "ask"))
-    await flush(8)
+    await choose(row("builtin::bash"), "跟随整类（当前：启用）")
+    expect(surfaceApi.toolPolicy.removeRecord).toHaveBeenCalledWith({ directory: DIRECTORY, selector: { level: "tool", canonical: "builtin::bash" } })
+
+    await choose(row("builtin::read"), "跟随整类（当前：启用）")
+    expect(surfaceApi.toolPolicy.removeRecord).toHaveBeenCalledTimes(1)
     expect(surfaceApi.toolPolicy.setRecord).not.toHaveBeenCalled()
-    expect(radio(target, "ask").getAttribute("aria-checked")).toBe("false")
-    // 空格 / 回车落在原生 <button> 上 = click ⇒ 才提交(收紧即存)。
-    radio(target, "ask").click()
-    await flush(8)
-    expect(surfaceApi.toolPolicy.setRecord).toHaveBeenCalledTimes(1)
-    expect(surfaceApi.toolPolicy.setRecord).toHaveBeenCalledWith({
-      directory: DIRECTORY,
-      record: { selector: { level: "tool", canonical: "builtin::read" }, state: "ask" },
-    })
-    expect(text(q(".codepuppy-settings-section-head h2"))).toContain(zh["codepuppy.settings.tools"])
+
+    expect(text(row("builtin::webfetch").querySelector(".t"))).toBe("读取网页")
+    const enable = (await openChoices(row("builtin::webfetch"))).find((option) => text(option).trim() === "启用")!
+    expect(enable.getAttribute("aria-disabled")).toBe("true")
   })
 
   test("T10 a 409 on write re-reads the inventory so the quarantine banner and its reset button appear", async () => {
@@ -655,20 +665,19 @@ describe("Alpha Settings 「工具」节", () => {
     await openTools(surfaceApi)
     expect(q("[data-tools-banner='quarantine']")).toBeNull()
 
-    radio(row("builtin::read"), "ask").click()
-    await flush(8)
+    await choose(row("builtin::read"), "询问")
     expect(setRecord).toHaveBeenCalledTimes(1)
     expect(surfaceApi.toolPolicy.inventory).toHaveBeenCalledTimes(2)
     // 横幅与「重置」真的出现了 —— 「先在上方重置」这句提示才有落点,重试不再是 409 死胡同。
     const banner = q("[data-tools-banner='quarantine']")!
     expect(banner.querySelector("[data-tools-reset]")).not.toBeNull()
-    expect(text(q("[data-tools-row-alert]"))).toContain(zh["codepuppy.settings.toolsSaveFailedQuarantined"])
+    expect(text(row("builtin::read"))).toContain(zh["codepuppy.settings.toolsSaveFailedQuarantined"])
   })
 })
 
 
 // ═══ #1994(DESIGN §4.5.1,orchestrator ruling r1):设置「工具与网络」—— 全局 / 当前项目,与「已允许的文件夹与命令」 ═══
-describe("#1994 工具与网络:作用域切换与已允许的文件夹与命令", () => {
+describe("#1994 工具与网络:作用域切换、搜索与已允许的文件夹与命令", () => {
   const PROJECT_SCOPE = { kind: "project", projectID: "prj_1", workspaceKey: "prj_1" } as const
   const USER_SCOPE = { kind: "user", workspaceKey: "user-global" } as const
   const scopedApi = (capabilities: unknown[], inv = inventory()) => {
@@ -678,8 +687,14 @@ describe("#1994 工具与网络:作用域切换与已允许的文件夹与命令
   }
   const capabilityRows = () =>
     [...document.querySelectorAll<HTMLElement>("[data-tools-capabilities] tbody tr")].map((tr) => [...tr.querySelectorAll("td")].slice(0, 3).map((td) => td.textContent?.trim()))
+  const search = async (value: string) => {
+    const input = q<HTMLInputElement>("input[type='search']")!
+    input.value = value
+    input.dispatchEvent(new InputEvent("input", { bubbles: true }))
+    await flush()
+  }
 
-  test("git 项目里有「全局 / 当前项目」切换;切到全局后读写都带 scope user", async () => {
+  test("git 项目里页头有「全局 / 当前项目」切换;切到全局后读写都带 scope user", async () => {
     const { surfaceApi, inventoryMock } = scopedApi([])
     await openTools(surfaceApi, DIRECTORY, true)
     const segment = q("[aria-label='" + zh["codepuppy.settings.scopeLabel"] + "']")!
@@ -690,8 +705,7 @@ describe("#1994 工具与网络:作用域切换与已允许的文件夹与命令
     await flush()
     await flush()
     expect(inventoryMock.mock.calls.map(([input]) => input.scope)).toEqual([undefined, { kind: "user" }])
-    radio(row("builtin::read"), "disabled").click()
-    await flush()
+    await choose(row("builtin::read"), "停用")
     expect((surfaceApi.toolPolicy.setRecord as ReturnType<typeof mock>).mock.calls.map(([input]) => (input as { scope?: unknown }).scope)).toEqual([{ kind: "user" }])
   })
 
@@ -706,6 +720,23 @@ describe("#1994 工具与网络:作用域切换与已允许的文件夹与命令
     await openTools(scopedApi([]).surfaceApi)
     expect(q("[aria-label='" + zh["codepuppy.settings.scopeLabel"] + "']")).toBeNull()
     expect(q("[data-tools-capabilities]")).toBeNull()
+  })
+
+  test("搜索:按可读名、原名与服务名筛;没有命中的组整组不显示;都没命中时说一句", async () => {
+    await openTools(scopedApi([]).surfaceApi, DIRECTORY, true)
+    await search("命令")
+    expect([...document.querySelectorAll("[data-tools-row]")].map((element) => element.getAttribute("data-tools-row"))).toEqual(["builtin::bash"])
+    expect(q("[data-tools-class='third-party-mcp']")).toBeNull()
+    await search("context7")
+    expect([...document.querySelectorAll("[data-tools-row]")].map((element) => element.getAttribute("data-tools-row"))).toEqual([
+      "mcp:context7:resolve-library-id",
+      "mcp:context7:get-library-docs",
+    ])
+    await search("不存在的工具")
+    expect(q("[data-tools-row]")).toBeNull()
+    expect(text(q("[data-tools-none]"))).toBe("没有找到「不存在的工具」相关的工具")
+    await search("")
+    expect(q("[data-tools-row='builtin::read']")).not.toBeNull()
   })
 
   test("已允许的文件夹与命令:类型、内容(不露通配与原始动作名)、范围;移除写回同一作用域的同一条规则", async () => {
@@ -749,9 +780,7 @@ describe("#1994 工具与网络:作用域切换与已允许的文件夹与命令
       window.dispatchEvent(new CustomEvent(TOOL_POLICY_CHANGED_EVENT, { detail: { origin: "approval" } }))
       await flush()
       expect(inventoryMock.mock.calls.length).toBe(2)
-      radio(row("builtin::read"), "disabled").click()
-      await flush()
-      await flush()
+      await choose(row("builtin::read"), "停用")
       // 写入成功:自己重读一次(3),发出的通知不再触发第四次。
       expect(inventoryMock.mock.calls.length).toBe(3)
       expect(changed.filter((detail) => (detail as { origin: string }).origin !== "approval").length).toBe(1)

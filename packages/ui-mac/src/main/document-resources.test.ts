@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, spyOn, test } from "bun:test"
+import * as fs from "node:fs"
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
@@ -51,6 +52,32 @@ describe("document resources", () => {
       writeFileSync(join(assets, "assets.json"), JSON.stringify({ ...manifest, files: manifest.files.filter((file) => file.path !== removed) }))
     }
     expect(() => documentResources(input)).toThrow()
+  })
+
+  // #2000 F7: red on 08c18a2c30 — every projection (each Python projection, each verify) read and hashed all asset
+  // files again (593 files, 82 MB in the shipped app). An edited file, even one of the same size, is still refused.
+  test("a second projection hashes no unchanged asset again; a same-size edit is still refused", () => {
+    const input = fixture(true)
+    const assets = join(input.resourcesRoot, "document-assets")
+    const template = join(assets, readDocumentAssets(assets).templates.docx.path)
+    const real = fs.readFileSync
+    const reads: string[] = []
+    const spy = spyOn(fs, "readFileSync").mockImplementation(((file: fs.PathOrFileDescriptor, options?: never) => {
+      reads.push(String(file))
+      return real(file, options)
+    }) as typeof fs.readFileSync)
+    try {
+      readDocumentAssets(assets)
+      readDocumentAssets(assets)
+      expect(reads.filter((file) => file === template)).toHaveLength(1)
+      const bytes = real(template)
+      bytes[bytes.length - 1] ^= 0xff
+      writeFileSync(template, bytes)
+      expect(() => readDocumentAssets(assets)).toThrow("document asset digest mismatch")
+      expect(reads.filter((file) => file === template)).toHaveLength(2)
+    } finally {
+      spy.mockRestore()
+    }
   })
 
   test("production asset FileSets survive the real electron-builder copier including root node_modules", async () => {

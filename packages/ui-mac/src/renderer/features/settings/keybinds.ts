@@ -40,14 +40,16 @@ export type ShortcutDefinition = { id: string; label: string; group: ShortcutGro
 
 /**
  * 设置页「快捷键」与外壳命令注册共用的表。默认值:壳级四条来自 `SHELL_KEYBINDS`;命令面板 `mod+k`;
- * 四个模式 `mod+1..3` 与 `mod+comma`(设置与「打开设置」同一条命令)。
+ * 四个模式 `mod+1..3` 与 `mod+comma`(设置与「打开设置」同一条命令)。停止回答由会话页登记,右栏开合由外壳登记(#2000)。
  */
 export const SHORTCUTS: readonly ShortcutDefinition[] = [
   { id: "session.new", label: "新建对话", group: "对话", defaultKeybind: SHELL_KEYBINDS["session.new"] },
   { id: "command.palette", label: "搜索与命令", group: "对话", defaultKeybind: "mod+k" },
+  { id: "session.stop", label: "停止回答", group: "对话", defaultKeybind: "mod+period" },
   { id: "project.open", label: "打开项目", group: "窗口", defaultKeybind: SHELL_KEYBINDS["project.open"] },
   { id: "settings.open", label: "打开设置", group: "窗口", defaultKeybind: SHELL_KEYBINDS["settings.open"] },
   { id: "sidebar.toggle", label: "显示或隐藏左栏", group: "窗口", defaultKeybind: SHELL_KEYBINDS["sidebar.toggle"] },
+  { id: "rail.toggle", label: "显示或隐藏右栏", group: "窗口", defaultKeybind: "mod+shift+b" },
   { id: "mode.chat", label: "切到对话", group: "导航", defaultKeybind: "mod+1" },
   { id: "mode.extensions", label: "切到定制中心", group: "导航", defaultKeybind: "mod+2" },
   { id: "mode.automations", label: "切到自动化", group: "导航", defaultKeybind: "mod+3" },

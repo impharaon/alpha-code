@@ -23,9 +23,10 @@ import { authenticateMcp, createMcpControl, createMcpSignIns } from "../services
 import type { ServerInfo } from "../sidebar/use-projects"
 import { isConnected, isDisabled, isPending, needsAuth } from "../extensions/use-extensions"
 import { catalog } from "../extensions/catalog-source"
-import { installedRowKey, openExtHubAt, openPackageManagement } from "../extensions/ext-hub-state"
-import { extIpc, extensionsIpc } from "../extensions/ext-ipc"
-import { EXTENSION_PROBLEM_COPY } from "../extensions/package-copy"
+import { installedRowKey, openExtHubAt } from "../extensions/ext-hub-state"
+import { extensionsIpc } from "../extensions/ext-ipc"
+import { runExtensionProblemAction } from "../extensions/extension-problem-action"
+import { extensionStatusWord, type ExtensionProblemAction } from "../extensions/extension-status-word"
 import type { ExtensionStatusProjectionV1 } from "../../shared/extension-status-projection"
 import { subscribeRuntimeRecovery } from "../runtime-recovery"
 import { t } from "../i18n"
@@ -48,31 +49,21 @@ function viewConnector(name: string) {
   openExtHubAt("connectors", installedRowKey("mcp", name))
 }
 
-/** #1994 §4.3.3:扩展包在入口里的那一条 —— 只读 main 的状态投影;已启用 / 正在连 / 停用都不是问题。 */
-export function extensionProblemOf(item: ExtensionStatusProjectionV1): { title: string; attention: boolean; action: { label: string; kind: "authorize" | "configure" | "reconnect" | "retry" | "view" } } | undefined {
-  const name = item.displayName ?? item.packageId
-  switch (item.display.state) {
-    case "needs_auth":
-      return { title: EXTENSION_PROBLEM_COPY.needs_auth(name), attention: true, action: { label: EXTENSION_PROBLEM_COPY.authorize, kind: "authorize" } }
-    case "needs_config":
-      return { title: EXTENSION_PROBLEM_COPY.needs_config(name), attention: true, action: { label: EXTENSION_PROBLEM_COPY.fillKey, kind: "configure" } }
-    case "authorized_disconnected":
-      return { title: EXTENSION_PROBLEM_COPY.authorized_disconnected(name), attention: false, action: { label: EXTENSION_PROBLEM_COPY.reconnect, kind: "reconnect" } }
-    case "startup_isolated":
-      return { title: EXTENSION_PROBLEM_COPY.startup_isolated(name), attention: false, action: { label: EXTENSION_PROBLEM_COPY.retry, kind: "retry" } }
-    case "error":
-      return item.components.some((component) => component.auth.kind === "client_config_error")
-        ? { title: EXTENSION_PROBLEM_COPY.auth_failed(name), attention: true, action: { label: EXTENSION_PROBLEM_COPY.authorize, kind: "authorize" } }
-        : { title: EXTENSION_PROBLEM_COPY.failed(name), attention: false, action: { label: EXTENSION_PROBLEM_COPY.view, kind: "view" } }
-    default:
-      return undefined
-  }
+/** #1994 §4.3.3 / #2000:扩展包在入口里的那一条 —— 与列表、左栏、详情同一张词表(`extension-status-word.ts`);
+ *  已启用 / 正在连 / 已关闭 / 在这个文件夹里不适用都不是问题。 */
+export function extensionProblemOf(item: ExtensionStatusProjectionV1): { title: string; attention: boolean; action: { label: string; kind: ExtensionProblemAction } } | undefined {
+  const problem = extensionStatusWord(item)?.problem
+  if (!problem) return undefined
+  return { title: problem.title(item.displayName ?? item.packageId), attention: problem.attention, action: problem.action }
 }
 
 const packageKeyOf = (item: ExtensionStatusProjectionV1) => `package\0${item.packageId}\0${item.scopeKey}`
 
 export function BackgroundProblemWatcher(props: { server: Accessor<ServerInfo | undefined> }) {
-  const [status, setStatus] = createSignal<{ data: Record<string, unknown> }>({ data: {} })
+  /** 连接器状态表与读出它的目录(登录要在同一个目录里做:只在项目里配置的连接器,别的目录没有它)。 */
+  const [status, setStatus] = createSignal<{ data: Record<string, unknown>; directory?: string }>({ data: {} })
+  /** 上一次「登录」没有完成的连接器:它的条目原地带上失败说明,直到下一次点登录。 */
+  const [signInFailed, setSignInFailed] = createSignal<ReadonlySet<string>>(new Set())
   const [watching, setWatching] = createSignal(false)
   const [defaultDirectory] = createResource(watching, loadDefaultWorkspaceDir)
   const launch = useConnectorLaunchSnapshots(() => watching() ? activeSessionIdentity()?.directory ?? defaultDirectory() : undefined, props.server)
@@ -103,47 +94,27 @@ export function BackgroundProblemWatcher(props: { server: Accessor<ServerInfo | 
     }
   }
 
-  function runPackageAction(item: ExtensionStatusProjectionV1, kind: "authorize" | "configure" | "reconnect" | "retry" | "view") {
-    const key = { packageId: item.packageId, scopeKey: item.scopeKey }
-    // 原生单条连接器没有包管理页:授权走窗口的同一份登录登记,其余定位到连接器页的那一行。
-    const connector = item.surface === "native" ? item.components.find((component) => component.kind === "mcp" && component.name)?.name : undefined
-    if (connector && kind === "authorize" && client) {
-      const c = client
-      return void authenticate(c, connector, watchedDirectory()).catch(() => undefined).then(() => Promise.all([readStatus(), readPackages()]))
-    }
-    if (connector && (kind === "authorize" || kind === "configure" || kind === "view")) return viewConnector(connector)
-    if (item.surface === "native" && kind === "view") return openExtHubAt("connectors")
-    if (kind === "authorize") return openPackageManagement(item.packageId, "connectors", undefined, "prompt_oauth")
-    if (kind === "configure") return openPackageManagement(item.packageId, "connectors", undefined, "prompt_api_key")
-    if (kind === "view") return openPackageManagement(item.packageId)
-    const recover =
-      kind === "retry" && item.components.some((component) => component.loaded === "tripped")
-        ? extIpc.hostCode.recover({ ...key, action: "retry" }).then((result) => result.ok)
-        : (extensionsIpc()?.reconnect(key).then((result) => result.ok) ?? Promise.resolve(false))
-    // 要重新授权 / 允许时(重试被拒),带到管理页由用户确认,不在后台替他放行。
-    void recover
-      .catch(() => false)
-      .then((ok) => {
-        if (ok) return
-        if (connector) viewConnector(connector)
-        else if (item.surface === "native") openExtHubAt("connectors")
-        else openPackageManagement(item.packageId)
-      })
-      .then(() => readPackages())
+  function runPackageAction(item: ExtensionStatusProjectionV1, kind: ExtensionProblemAction) {
+    const c = client
+    void runExtensionProblemAction(item, kind, c ? { authenticate: (connector) => authenticate(c, connector, watchedDirectory()) } : {}).then(() =>
+      Promise.all([readStatus(), readPackages()]),
+    )
   }
 
   async function readStatus() {
     const c = client
     const gen = generation
-    if (!c) return
+    // #2000 F1:按用户正在看的那个目录读;不带目录的读会让引擎为它的临时目录另起一个实例(连同全部连接器)。
+    const directory = watchedDirectory()
+    if (!c || !directory) return
     let data: Record<string, unknown> | undefined
     try {
-      data = await createMcpControl(c.api).list()
+      data = await createMcpControl(c.api).list(directory)
     } catch {
       return
     }
-    if (disposed || gen !== generation) return
-    setStatus({ data })
+    if (disposed || gen !== generation || directory !== watchedDirectory()) return
+    setStatus({ data, directory })
   }
 
   /** 授权走窗口的同一份登录登记(壳层给了就用它,登录对话框据此显示)。 */
@@ -152,6 +123,27 @@ export function BackgroundProblemWatcher(props: { server: Accessor<ServerInfo | 
     return shared
       ? shared.mcp.authenticate(directory, name)
       : authenticateMcp(c.api, { name, directory, openLink: (url) => window.api.openLink(url), track: createMcpSignIns().track })
+  }
+
+  /** 条目上的「登录」:在读出状态的那个目录里登录;没完成(用户自己取消除外)就让条目带着失败说明回到原处。 */
+  function signIn(c: Client, name: string, directory: string | undefined) {
+    const mark = (failed: boolean) =>
+      setSignInFailed((names) => {
+        const next = new Set(names)
+        if (failed) next.add(name)
+        else next.delete(name)
+        return next
+      })
+    mark(false)
+    void authenticate(c, name, directory)
+      .then(
+        (result) => result.status === "connected" || result.status === "disabled" || result.code === "cancelled",
+        () => false,
+      )
+      .then((done) => {
+        if (!done) mark(true)
+        return readStatus()
+      })
   }
 
   createEffect(() => {
@@ -163,6 +155,8 @@ export function BackgroundProblemWatcher(props: { server: Accessor<ServerInfo | 
     const names = new Set([...Object.keys(current.data), ...snapshots.map((snapshot) => snapshot.identity.server)])
     for (const name of names) {
       const info = current.data[name]
+      // 已装包里的连接器(含原生单条连接器):它的状态只由下面的包投影说 —— 启动快照与 `mcp.list` 都不再另推一遍(#2000)。
+      if (managedNames().has(name)) continue
       const snapshot = snapshots.find((value) => value.identity.server === name)
       if (snapshot) {
         const presentation = connectorLaunchPresentation(snapshot.state)
@@ -174,8 +168,6 @@ export function BackgroundProblemWatcher(props: { server: Accessor<ServerInfo | 
         })
         continue
       }
-      // 已装包里的连接器:它的状态由下面的包投影说,这里不再按 `mcp.list` 推导第二遍。
-      if (managedNames().has(name)) continue
       if (isConnected(info) || isDisabled(info) || isPending(info)) continue
       next.add(keyOf(name))
       const title = displayName(name)
@@ -183,10 +175,8 @@ export function BackgroundProblemWatcher(props: { server: Accessor<ServerInfo | 
         putProblem({
           key: keyOf(name),
           title: t("codepuppy.problems.connectorNeedsAuth", { name: title }),
-          action: {
-            label: t("codepuppy.ext.mcpAuthorize"),
-            run: () => void authenticate(c, name).catch(() => undefined).then(() => readStatus()),
-          },
+          ...(signInFailed().has(name) ? { detail: t("codepuppy.ext.mcpAuthFailed") } : {}),
+          action: { label: t("codepuppy.ext.mcpAuthorize"), run: () => signIn(c, name, current.directory) },
           attention: true,
         })
         continue
@@ -233,10 +223,12 @@ export function BackgroundProblemWatcher(props: { server: Accessor<ServerInfo | 
       }
     }),
   )
-  // 换了当前会话的工作目录:按新目录重读包状态(项目作用域的包随之出现 / 消失)。
+  // 换了当前会话的工作目录:按新目录重读包状态(项目作用域的包随之出现 / 消失)与连接器状态。
   createEffect(
     on(watchedDirectory, () => {
-      if (watching()) void readPackages()
+      if (!watching()) return
+      void readStatus()
+      void readPackages()
     }, { defer: true }),
   )
   onCleanup(() => {

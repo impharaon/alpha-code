@@ -2,7 +2,7 @@
 import { CODEPUPPY_OFFICE_PYTHON_SLOT, officeRuntimePython, type DocumentPythonEnvironment } from "@opencode/util/codepuppy-document"
 import type { BundledFirstPartyDeclaration, DeclaredFirstParty, LauncherEnvironment } from "@opencode/util/codepuppy-connector-launch"
 import { canonicalJsonDigest } from "@opencode/util/codepuppy-hash"
-import { createHash } from "node:crypto"
+import { fileSha256 } from "@opencode/util/codepuppy-file-digest"
 import path from "node:path"
 
 const RESOURCES_SLOT = "{codepuppyResources}"
@@ -93,7 +93,8 @@ export function declaredFirstPartyBinding(
       const office = declaration.command.includes(`${RESOURCES_SLOT}/office-mcp/server.py`)
       const expectedEnvironment = { ...declaration.environment, ...(office && entry.disabled !== true ? pythonEnvironment : undefined) }
       if (canonicalJsonDigest(entry.environment ?? {}) !== canonicalJsonDigest(expectedEnvironment) || (entry.cwd ?? null) !== declaration.cwd) continue
-      if (!Object.entries(declaration.codeSha256).every(([file, digest]) => createHash("sha256").update(readFile(path.join(resources, file))).digest("hex") === digest)) continue
+      // codepuppy(#2000 F7): each protected file is hashed once per version, not on every config rebuild.
+      if (!Object.entries(declaration.codeSha256).every(([file, digest]) => fileSha256(path.join(resources, file), readFile) === digest)) continue
       const recipeSha256 = pinnedRecipeSha256(declaration.recipe)
       const declarationSha256 = canonicalJsonDigest({ kind: "codepuppy-bundled-mcp-declaration", command: declaration.command, environment: declaration.environment, cwd: declaration.cwd, codeSha256: declaration.codeSha256, tools: declaration.tools, recipeSha256 }).slice("sha256:".length)
       const declared: DeclaredFirstParty = { tools: declaration.tools, ...(declaration.recipe === undefined ? {} : { recipe: declaration.recipe }), declarationSha256, recipeSha256 }

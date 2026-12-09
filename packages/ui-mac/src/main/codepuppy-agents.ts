@@ -48,7 +48,7 @@ export const CODEPUPPY_AGENT_TEXT = {
   },
   //   2d. `#1413`:交互「请求审批」agent(composer 权限档「请求审批」的真载体)。无 prompt,见抬头。
   "codepuppy-unsandboxed": {
-    description: "全部批准（无沙盒）：本次会话的交互式命令和文件操作直接执行，保留失控循环保护与密钥输出遮盖。",
+    description: "全部批准：本次会话的交互式命令和文件操作直接执行，保留失控循环保护与密钥输出遮盖。",
   },
   "codepuppy-ask": {
     description: "请求审批:与默认档相同,但修改文件、执行命令前先逐次征求用户批准(composer 权限档「请求审批」)",

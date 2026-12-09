@@ -116,27 +116,6 @@
   text-align: center;
 }
 
-/* 页签下的一句说明(#settings `.ph-desc`);小节标题已是页签,h1/h2 只留给读屏。 */
-.codepuppy-settings-section-head {
-  margin: 14px auto 4px;
-}
-
-.codepuppy-settings-section-head h2 {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  margin: -1px;
-  overflow: hidden;
-  clip: rect(0 0 0 0);
-  white-space: nowrap;
-}
-
-.codepuppy-settings-section-head p {
-  margin: 0;
-  color: var(--a-text-tertiary);
-  font-size: var(--a-text-sm);
-}
-
 /* 分组:发丝线分隔的行,不再一组一个灰头方框(#settings `.kv-sec`)。
    定制中心「管理」页的名称—值行共用这几个类,所以两页是同一套节奏。 */
 .codepuppy-settings-group {
@@ -455,15 +434,6 @@
     max-width: 150px;
   }
 
-  .codepuppy-settings-section-head {
-    align-items: stretch;
-    flex-direction: column;
-  }
-
-  .codepuppy-settings-section-head .a-btn {
-    align-self: flex-start;
-  }
-
   .codepuppy-settings-shortcut-row {
     align-items: stretch;
     flex-direction: column;
@@ -476,7 +446,7 @@
 }
 
 /* ── 「工具」节(REQ-131 / #1130)——────────────────────────────────────────────────
-   帧:docs/design/2026-08-25-req131-settings-tool-policy/frame.html(approved),活稿锚 #set-tools。
+   帧:docs/design/2026-12-07-1994-ux-convergence/frames.html#perm-settings;行与选择框来自设计系统,这里只剩横幅、确认条与开发者详情。
    只取 --a-* token,浅 / 深两色由 tokens.css 决定;状态点从不单独承担信号,总伴随文字。 */
 .codepuppy-tools-live {
   position: absolute;
@@ -491,240 +461,8 @@
   margin-bottom: var(--a-space-6);
 }
 
-.codepuppy-tools-group-head {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  margin-bottom: 7px;
-  padding: 0 2px;
-}
-
-.codepuppy-tools-group-head h3 {
-  margin: 0;
-  font-size: var(--a-text-md);
-}
-
-.codepuppy-tools-n {
-  color: var(--a-text-tertiary);
-  font-size: var(--a-text-xs);
-}
-
 .codepuppy-tools-sp {
   flex: 1;
-}
-
-.codepuppy-tools-group-cap {
-  margin: 0 2px 8px;
-  color: var(--a-text-tertiary);
-  font-size: var(--a-text-2xs);
-}
-
-.codepuppy-tools-card {
-  overflow: hidden;
-  border: 1px solid var(--a-border);
-  border-radius: var(--a-radius-lg);
-  background: var(--a-surface);
-  box-shadow: var(--a-shadow-xs);
-}
-
-.codepuppy-tools-row {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 10px 14px;
-  border-bottom: 1px solid var(--a-border-faint);
-}
-
-.codepuppy-tools-card > :last-child,
-.codepuppy-tools-svc-tools > :last-child {
-  border-bottom: 0;
-}
-
-.codepuppy-tools-meta {
-  min-width: 0;
-  flex: 1;
-}
-
-.codepuppy-tools-name {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 7px;
-}
-
-.codepuppy-tools-name b {
-  font-size: var(--a-text-sm);
-  font-weight: var(--a-weight-medium);
-  overflow-wrap: anywhere;
-}
-
-.codepuppy-tools-meta small {
-  display: block;
-  margin-top: 2px;
-  color: var(--a-text-tertiary);
-  font-size: var(--a-text-2xs);
-  line-height: 1.5;
-}
-
-.codepuppy-tools-exp {
-  display: grid;
-  width: 22px;
-  height: 22px;
-  flex: none;
-  place-items: center;
-  border: 0;
-  border-radius: var(--a-radius-sm);
-  background: none;
-  color: var(--a-text-tertiary);
-  cursor: pointer;
-}
-
-.codepuppy-tools-exp:hover {
-  background: var(--a-bg-muted);
-  color: var(--a-text);
-}
-
-.codepuppy-tools-svc-tools {
-  background: var(--a-bg-subtle);
-}
-
-.codepuppy-tools-svc-tools .codepuppy-tools-row,
-.codepuppy-tools-svc-tools .codepuppy-tools-alert {
-  padding-left: 34px;
-}
-
-.codepuppy-tools-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 7px;
-  border-radius: var(--a-radius-full);
-  background: var(--a-bg-muted);
-  color: var(--a-text-secondary);
-  font-size: 10px;
-  font-weight: 600;
-  white-space: nowrap;
-}
-
-.codepuppy-tools-badge.cloud,
-.codepuppy-tools-badge.new {
-  background: var(--a-accent-subtle);
-  color: var(--a-accent);
-}
-
-.codepuppy-tools-badge.warn {
-  background: var(--a-warning-subtle);
-  color: var(--a-warning);
-}
-
-.codepuppy-tools-eff {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: 5px;
-  font-size: var(--a-text-xs);
-  white-space: nowrap;
-}
-
-.codepuppy-tools-eff i {
-  width: 6px;
-  height: 6px;
-  border-radius: 99px;
-  background: currentcolor;
-}
-
-.codepuppy-tools-eff.enabled {
-  color: var(--a-success);
-}
-
-.codepuppy-tools-eff.ask {
-  color: var(--a-info);
-}
-
-.codepuppy-tools-eff.disabled {
-  color: var(--a-text-tertiary);
-}
-
-.codepuppy-tools-lock {
-  flex: none;
-  color: var(--a-text-tertiary);
-}
-
-.codepuppy-tools-lock svg {
-  width: 13px;
-  height: 13px;
-  fill: none;
-  stroke: currentcolor;
-  stroke-width: 1.8;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-
-.codepuppy-tools-seg {
-  display: inline-flex;
-  flex: none;
-  gap: 2px;
-  padding: 2px;
-  border: 1px solid var(--a-border);
-  border-radius: var(--a-radius-md);
-  background: var(--a-bg-subtle);
-}
-
-.codepuppy-tools-seg button {
-  border: 0;
-  border-radius: calc(var(--a-radius-md) - 3px);
-  padding: 4px 9px;
-  background: none;
-  color: var(--a-text-tertiary);
-  font-size: var(--a-text-2xs);
-  font-weight: var(--a-weight-medium);
-  cursor: pointer;
-}
-
-.codepuppy-tools-seg button:hover:not(:disabled) {
-  color: var(--a-text);
-}
-
-.codepuppy-tools-seg button:focus-visible {
-  outline: 2px solid var(--a-accent);
-  outline-offset: 1px;
-}
-
-.codepuppy-tools-seg button[aria-checked="true"] {
-  background: var(--a-surface-raised);
-  color: var(--a-text);
-  box-shadow: var(--a-shadow-xs);
-}
-
-.codepuppy-tools-seg button:disabled {
-  cursor: not-allowed;
-}
-
-.codepuppy-tools-seg[aria-disabled="true"] {
-  opacity: 0.45;
-}
-
-.codepuppy-tools-seg[aria-busy="true"] {
-  opacity: 0.6;
-}
-
-.codepuppy-tools-clear {
-  display: grid;
-  width: 24px;
-  height: 24px;
-  flex: none;
-  place-items: center;
-  border: 0;
-  border-radius: var(--a-radius-sm);
-  background: none;
-  color: var(--a-text-tertiary);
-  font-size: 13px;
-  cursor: pointer;
-}
-
-.codepuppy-tools-clear:hover:not(:disabled) {
-  background: var(--a-bg-muted);
-  color: var(--a-text);
 }
 
 .codepuppy-tools-confirm {
@@ -740,33 +478,8 @@
   font-size: var(--a-text-xs);
 }
 
-.codepuppy-tools-card .codepuppy-tools-confirm {
-  margin: 0;
-  border-width: 0 0 1px;
-  border-radius: 0;
-  border-bottom: 1px solid var(--a-border-faint);
-  padding-left: 34px;
-}
 
 .codepuppy-tools-confirm b {
-  color: var(--a-text);
-}
-
-.codepuppy-tools-alert {
-  display: flex;
-  align-items: flex-start;
-  gap: 9px;
-  margin: 0 14px 10px;
-  padding: 9px 12px;
-  border: 1px solid color-mix(in srgb, var(--a-error) 30%, var(--a-border));
-  border-radius: var(--a-radius-md);
-  background: var(--a-error-subtle);
-  color: var(--a-text-secondary);
-  font-size: var(--a-text-xs);
-}
-
-.codepuppy-tools-alert b {
-  display: block;
   color: var(--a-text);
 }
 
@@ -830,7 +543,7 @@
 }
 
 .codepuppy-tools-banner:focus-visible,
-.codepuppy-tools-alert:focus-visible {
+.codepuppy-tools-act:focus-visible {
   outline: 2px solid var(--a-accent);
   outline-offset: 2px;
 }
@@ -858,11 +571,6 @@ details.codepuppy-tools-dev > div {
   overflow-wrap: anywhere;
 }
 
-.codepuppy-tools-svc-tools details.codepuppy-tools-dev summary,
-.codepuppy-tools-svc-tools details.codepuppy-tools-dev > div {
-  padding-left: 34px;
-}
-
 .codepuppy-tools-degraded {
   display: flex;
   flex-wrap: wrap;
@@ -886,29 +594,37 @@ details.codepuppy-tools-dev > div {
   padding-left: 0;
 }
 
-.codepuppy-tools-foot {
-  margin: 4px 2px 0;
+/* 行各自包了一层(带 data-tools-row 等定位属性),发丝分隔线照设计系统的 `.sr-row + .sr-row` 补上。 */
+.codepuppy-tools-group .sg > * + * > .sr-row {
+  box-shadow: inset 0 1px 0 var(--a-border-faint);
+}
+
+/* 被锁住 / 需重新启用的行:原因一行小字,锁在字前。 */
+.codepuppy-tools-why {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* 行内确认(整类 / 整个服务的「启用」)落在卡里那一行下面。 */
+.sg > .codepuppy-tools-confirm {
+  margin: 0;
+  border-width: 1px 0 0;
+  border-radius: 0;
+}
+
+.codepuppy-tools-skeleton {
+  padding: 14px 16px;
+}
+
+.codepuppy-tools-search {
+  width: 180px;
+}
+
+.codepuppy-tools-none {
+  margin: 0 0 var(--a-space-6);
   color: var(--a-text-tertiary);
-  font-size: var(--a-text-2xs);
-}
-
-.codepuppy-tools-skel {
-  height: 13px;
-  border-radius: 6px;
-  background: var(--a-bg-muted);
-  animation: codepuppy-tools-pulse 1.4s ease-in-out infinite;
-}
-
-@keyframes codepuppy-tools-pulse {
-  50% {
-    opacity: 0.45;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .codepuppy-tools-skel {
-    animation: none;
-  }
+  font-size: var(--a-text-sm);
 }
 
 .codepuppy-tools-dim {
@@ -916,12 +632,3 @@ details.codepuppy-tools-dev > div {
   pointer-events: none;
 }
 
-@media (max-width: 720px) {
-  .codepuppy-tools-row {
-    flex-wrap: wrap;
-  }
-
-  .codepuppy-tools-meta {
-    flex-basis: 100%;
-  }
-}

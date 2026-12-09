@@ -79,9 +79,17 @@ const externalDiscovers: unknown[] = []
 const credentialSaves: unknown[] = []
 let projectionsAfterSave: unknown[] | undefined
 let secretFailure: string | undefined
+/** #2000 UX-03:main 的凭据写口这一次失败(码同 `PackageActionResult`)。 */
+let credentialFailure: "io" | "invalid_input" | undefined
 let stateFailure: string | undefined
 let leaveApplying = false
 let remoteCatalog: unknown = { source: "none" }
+const reconnects: unknown[] = []
+let installPending: Promise<void> | undefined
+let reconnectPending: Promise<void> | undefined
+let reconnectOk = true
+/** 内置治理:main 要求先确认的助手(生产里是 build)。 */
+let builtinConfirm: string[] = []
 // D6 片 6b:本机文件条目走 main 的真实实现(createNativeSources + 临时账本),只替换引擎列表、项目同意与重载出口。
 type NativeMain = ReturnType<(typeof import("../src/main/native-sources"))["createNativeSources"]>
 let nativeMain: NativeMain | undefined
@@ -92,6 +100,8 @@ const calls = {
   setInstallState: [] as Array<Record<string, unknown>>,
   uninstall: [] as Array<Record<string, unknown>>,
   builtinApply: [] as unknown[],
+  builtinConfirmed: [] as boolean[],
+  builtinReset: 0,
   installPackage: [] as string[],
   packageState: [] as Array<{ packageId: string; state: string }>,
   packageSecrets: [] as Array<{ packageId: string; secrets: Record<string, string> }>,
@@ -109,9 +119,21 @@ const agentInfo = (id: string, mode: "primary" | "subagent", description?: strin
 })
 const { fakeEngine } = await import("./fake-engine.fixture")
 const { serverInfoFor } = await import("./server-info.fixture")
+// 对话列表照引擎真实形状按 `directory` 过滤(SessionTable.directory)、按最后更新时间从新到旧;某段对话的消息可以先挂住
+// (`messageGates`),看离开页签后还读不读。
+const messageGates: Record<string, Promise<void>> = {}
 const engine = fakeEngine([
+  ["GET", /^\/api\/session$/, (call) => {
+    const directory = call.query.get("directory")
+    const sessions = engine.state.sessions as { location?: { directory?: string }; time?: { updated?: number } }[]
+    return Response.json({ data: sessions.filter((item) => !directory || item.location?.directory === directory).sort((a, b) => (b.time?.updated ?? 0) - (a.time?.updated ?? 0)), cursor: {} })
+  }],
+  ["GET", /^\/api\/session\/([^/]+)\/message$/, async (_, m) => {
+    await messageGates[m[1]!]
+    return Response.json({ data: [...(engine.state.messages[m[1]!] ?? [])].reverse(), cursor: {} })
+  }],
   ["GET", /^\/api\/mcp$/, () => Response.json({ data: Object.entries(mcpStates).map(([name, status]) => ({ name, status })) })],
-  ["GET", /^\/api\/agent$/, () => Response.json({ data: [agentInfo("build", "primary"), agentInfo("docs-writer", "subagent", "写文档:报告、规范、设计说明。")] })],
+  ["GET", /^\/api\/agent$/, () => Response.json({ data: [agentInfo("build", "primary"), { ...agentInfo("docs-writer", "subagent", "写文档:报告、规范、设计说明。"), permissions: [{ action: "edit", resource: "*", effect: "ask" }] }] })],
   ["POST", /^\/api\/experimental\/mcp\/[^/]+\/(connect|disconnect)$/, () => new Response(null, { status: 204 })],
 ])
 const windowAuth = {
@@ -143,15 +165,26 @@ Object.defineProperty(window, "api", {
     get extensions() {
       if (projections === undefined && externalCandidates === undefined) return undefined
       return {
-        status: async () => projections ?? [],
+        // main 的读面:不带文件夹只回所有项目那一份;带文件夹连同这个文件夹的那一份一起回。
+        status: async (query?: { id?: string; directory?: string }) => (projections ?? []).filter((item) => {
+          const row = item as { packageId: string; scopeKey: string }
+          return (!query?.id || row.packageId === query.id) && (row.scopeKey === "" || !!query?.directory)
+        }),
         onStatusChanged: () => () => {},
         saveCredentials: async (input: { packageId: string; scopeKey: string }) => {
           credentialSaves.push(input)
+          if (credentialFailure) return { ok: false as const, code: credentialFailure }
           if (projectionsAfterSave) projections = projectionsAfterSave
           const status = (projections ?? []).find((item) => (item as { packageId: string }).packageId === input.packageId)
           return { ok: true as const, status }
         },
         cancelPrerequisite: async () => ({ ok: false as const, code: "not_found" as const }),
+        // #2000:重连 —— 用例自己决定什么时候落定(reconnectPending)。
+        reconnect: async (input: unknown) => {
+          reconnects.push(input)
+          await reconnectPending
+          return reconnectOk ? { ok: true as const } : { ok: false as const, code: "not_found" as const }
+        },
         discoverExternalCandidates: async (input: { source: "claude" | "codex" }) => {
           externalDiscovers.push(input)
           return (externalCandidates ?? []).filter((item) => item.source === input.source)
@@ -189,7 +222,7 @@ Object.defineProperty(window, "api", {
           components: pack.components.flatMap((component) => component.kind === "bundle" ? [] : [{ componentId: component.componentId, kind: component.kind, name: component.name }]), cloudEntries: [], secretNeeds: [] } : null
       },
       packageDetail: async (catalogId: string) => (remoteCatalog as { catalog?: { packages?: CatalogPackageViewV1[] } } | undefined)?.catalog?.packages?.find((view) => view.catalogId === catalogId) ?? null,
-      installPackage: async (id: string) => { calls.installPackage.push(id); return { ok: true } },
+      installPackage: async (id: string) => { calls.installPackage.push(id); await installPending; return { ok: true } },
       setPackageState: async (intent: { packageId: string; state: "enabled" | "disabled" }) => {
         calls.packageState.push(intent)
         if (stateFailure) return { ok: false, reason: stateFailure }
@@ -227,10 +260,15 @@ Object.defineProperty(window, "api", {
       onHubViewChanged: (listener: () => void) => { hubListeners.add(listener); return () => { hubListeners.delete(listener) } },
       builtinRead: async () => ({
         gov: structuredClone(DEFAULT_BUILTIN_POLICY),
-        protection: { hard: [], codepuppyInjected: [], confirm: [] },
+        protection: { hard: [], codepuppyInjected: [], confirm: builtinConfirm },
       }),
-      builtinApply: async (next: unknown) => {
+      builtinApply: async (next: unknown, _visible: unknown, confirmBuild?: boolean) => {
         calls.builtinApply.push(next)
+        calls.builtinConfirmed.push(!!confirmBuild)
+        return { ok: true as const }
+      },
+      builtinReset: async () => {
+        calls.builtinReset++
         return { ok: true as const }
       },
       curationBlob: async () => undefined,
@@ -334,19 +372,18 @@ test("installed package management keeps token entry available after closing its
   click(q('[data-installed-package="package:github"] [data-more]'))
   await waitFor(() => expect(q('[data-menu-item="manage"]')).toBeInstanceOf(HTMLElement))
   click(q('[data-menu-item="manage"]'))
-  await waitFor(() => expect(q(".codepuppy-ext-detail")?.textContent).toContain("权限"))
-  expect(q(".codepuppy-ext-detail")?.textContent).toContain("权限")
+  await openSettingsTab()
   expect(q(".codepuppy-ext-detail")?.textContent).toContain("关于")
   const openToken = () => click(q(".codepuppy-ext-detail [data-package-secret]"))
   // 账户段在读到账户项之后才画。
   await waitFor(() => expect(q(".codepuppy-ext-detail [data-package-secret]")).toBeInstanceOf(HTMLElement))
   openToken()
-  await waitFor(() => expect(q('input[type="password"]')).toBeInstanceOf(HTMLInputElement))
-  expect(q('[role="dialog"]')?.textContent).not.toContain("GITHUB_PERSONAL_ACCESS_TOKEN")
-  click(q('[role="dialog"] .a-dialog-close'))
-  await waitFor(() => expect(q('input[type="password"]')).toBeNull())
+  await waitFor(() => expect(q('[data-stage-api-key] input[type="password"]')).toBeInstanceOf(HTMLInputElement))
+  expect(q(".ui-dialog")?.textContent).not.toContain("GITHUB_PERSONAL_ACCESS_TOKEN")
+  click(q('.ui-dialog .ui-dialog-h button[aria-label="关闭"]'))
+  await waitFor(() => expect(q('[data-stage-api-key]')).toBeNull())
   openToken()
-  await waitFor(() => expect(q('input[type="password"]')).toBeInstanceOf(HTMLInputElement))
+  await waitFor(() => expect(q('[data-stage-api-key] input[type="password"]')).toBeInstanceOf(HTMLInputElement))
 })
 const q = <T extends Element = HTMLElement>(selector: string, root: ParentNode = document) => root.querySelector<T>(selector)
 const qa = (selector: string, root: ParentNode = document) => Array.from(root.querySelectorAll<HTMLElement>(selector))
@@ -381,6 +418,16 @@ function mount(section: "connectors" | "skills" | "agents" = "connectors") {
     ),
   )
 }
+/** #2000:main 的唯一投影(形状 = `ExtensionStatusProjectionV1`);行、左栏、详情只读它。 */
+function statusOf(packageId: string, state: string, options: { operation?: string; components?: unknown[]; actions?: string[] } = {}) {
+  return {
+    v: 1, packageId, scopeKey: "", installed: true, enabled: state !== "disabled", revision: 1, observedAt: 0,
+    operation: options.operation ? { kind: options.operation, operationId: "op_1", startedAt: 0 } : { kind: "idle" },
+    readiness: { auth: { kind: "not_required" }, connection: { kind: "not_applicable" }, loaded: "loaded" },
+    components: options.components ?? [], observation: "current", display: { state, actions: options.actions ?? [] },
+  }
+}
+const refreshHub = () => { for (const listener of hubListeners) listener() }
 function reset() {
   projections = undefined
   externalCandidates = undefined
@@ -391,6 +438,7 @@ function reset() {
   setSidebarCollapsed(true)
   authStateForCase = LOGGED_OUT
   secretFailure = undefined
+  credentialFailure = undefined
   projectReceipts = []
   pathname = "/"
   removalPending = undefined
@@ -408,10 +456,16 @@ function reset() {
   authOutcome = "connected"
   authPending = undefined
   stateFailure = undefined
+  reconnects.splice(0)
+  reconnectPending = undefined
+  reconnectOk = true
+  builtinConfirm = []
+  calls.builtinReset = 0
+  installPending = undefined
   leaveApplying = false
   calls.importSkillFolder = 0
   nativeMain = undefined
-  for (const list of [calls.filePicker, calls.installCatalog, calls.setInstallState, calls.uninstall, calls.builtinApply, calls.installPackage, calls.packageState, calls.packageSecrets, calls.packageRemove, calls.reloadRequest, calls.auth, calls.links]) list.length = 0
+  for (const list of [calls.filePicker, calls.installCatalog, calls.setInstallState, calls.uninstall, calls.builtinApply, calls.builtinConfirmed, calls.installPackage, calls.packageState, calls.packageSecrets, calls.packageRemove, calls.reloadRequest, calls.auth, calls.links]) list.length = 0
 }
 afterAll(async () => {
   reset()
@@ -451,14 +505,16 @@ const hubRow = (id: string, name: string, kind: string, state: string, code?: st
 
 // ═══════════════════════════════════════════════════════════════════════════════════════
 
-test("AC1 定制中心顶层只有「连接器」「技能」「助手」三个页签,点哪页显示哪页", async () => {
+test("AC1 定制中心顶层是「连接器」「技能」「助手」「扩展包」四个页签,点哪页显示哪页", async () => {
   reset()
   mount()
-  await waitFor(() => expect(qa(".codepuppy-ext-tab").length).toBe(3))
+  // #2000(样张 #shell-hub):第四类「扩展包」。
+  await waitFor(() => expect(qa(".codepuppy-ext-tab").length).toBe(4))
   expect(qa(".codepuppy-ext-tab").map((tab) => tab.textContent)).toEqual([
     zh["codepuppy.ext.tabConnectors"],
     zh["codepuppy.ext.tabSkills"],
     zh["codepuppy.ext.tabAgents"],
+    zh["codepuppy.ext.tabPackages"],
   ])
   // 原推荐 / 插件 / 套件 / 已安装 / 导入 / 云能力不再是页签。
   for (const gone of ["codepuppy.ext.tabFeatured", "codepuppy.ext.tabPlugins", "codepuppy.ext.tabBundles", "codepuppy.ext.tabInstalled", "codepuppy.ext.tabCreate", "codepuppy.ext.tabCloud"] as const)
@@ -488,7 +544,8 @@ test("AC2 每页只有标题、一行副标题、搜索框和「添加 ▾」;�
     click(q(`[data-tab="${key}"]`))
     await waitFor(() => expect(q(".codepuppy-ext-ph-desc")?.textContent).toBe(zh[sub]))
     const head = q(".codepuppy-ext-pagehd")!
-    expect(q<HTMLInputElement>("input[type='search']", head)?.placeholder).toBe(zh["codepuppy.ext.sourceSearchPlaceholder"])
+    // #2000(冻结稿 2026-12-04 #shell-hub):搜索框写这一页的名字。
+    expect(q<HTMLInputElement>("input[type='search']", head)?.placeholder).toBe(zh[placeholder])
     expect(q("[data-more='add']", head)?.textContent).toBe(zh["codepuppy.ext.add"])
     // 页上不再有筛选条、说明框;技能页「推荐 / 系统」两个分段都看一遍。
     for (const segment of key === "connectors" ? [null] : ["recommended", "system"]) {
@@ -585,7 +642,9 @@ test("#1994 从本机其他工具导入:抽屉打开时一项都不勾,已安装
   const count = () => q("[data-import-count]")?.textContent
   const submit = () => qa("[data-external-import-footer] button").find((node) => node.textContent?.includes("导入所选"))!
   expect(count()).toBe("已选 0 项 · 0 个组件")
-  expect(submit().getAttribute("aria-disabled") === "true" || (submit() as HTMLButtonElement).disabled).toBe(true)
+  expect(submit().getAttribute("aria-disabled")).toBe("true")
+  // 不可点时说为什么(UX-15):读屏与悬停读到同一句。
+  expect(document.getElementById(submit().getAttribute("aria-describedby") ?? "")?.textContent).toBe("先勾选要导入的项")
   expect(qa("[data-import-pick] input").filter((input) => (input as HTMLInputElement).checked)).toHaveLength(0)
   // 已安装那一行的勾选框不能点。
   const installedPick = q("[data-import-pick='claude:github'] input") as HTMLInputElement
@@ -638,7 +697,9 @@ test("AC5 每页顶部「已安装」一组,已装行的「…」含停用 / 移
   await waitFor(() => expect(qa("[data-builtin-command]").map((n) => n.getAttribute("data-builtin-command"))).toEqual(["init", "review"]))
   expect(await openMenu(q("[data-builtin-command='init'] [data-more]"))).toEqual(["override"])
   click(q("[data-menu-item='override']"))
-  await waitFor(() => expect(q(".codepuppy-gov-editor")).toBeInstanceOf(HTMLElement))
+  await waitFor(() => expect(q('.ui-dialog textarea')).toBeInstanceOf(HTMLElement))
+  click(q('.ui-dialog [aria-label="关闭"]'))
+  await waitFor(() => expect(q('.ui-dialog')).toBeNull())
 
   // 助手页「系统」:应用自带的助手,「…」= 隐藏 / 停用 / 自定义,点下去真的写治理。
   click(q("[data-tab='agents']"))
@@ -676,8 +737,8 @@ test("AC6 需要令牌的扩展包仍可直接添加,安装与令牌填写分开
   const row = q("[data-package-card='package:github-official']")!
   expect(q(".codepuppy-ext-kit-desc", row)?.textContent).toBe(sample.description ?? "")
   expect(qa("button", row).map((button) => [button.hasAttribute("data-iact"), button.getAttribute("aria-label")?.startsWith("安装")])).toEqual([[true, true]])
-  // §4.5(`#1949`):卡片在说明下方列出前提,每项一个徽标。
-  expect(qa("[data-prerequisite-badge]", row).map((badge) => badge.textContent)).toEqual(["GITHUB_PERSONAL_ACCESS_TOKEN · 必需"])
+  // #2000(样张 #hub-stage-install):卡上只有图标、名称、一行说明与一个动作;前提徽标在详情页。
+  expect(qa("[data-prerequisite-badge]", row)).toEqual([])
   expect(document.body.textContent).not.toContain("需要先处理")
   expect(document.body.textContent).not.toContain("处理前置条件")
   // 「设置」= 原来的「处理前置条件」那一趟:同一条安装意图出站(随后由 main 的 authorize 臂打开填令牌的确认屏)。
@@ -763,8 +824,12 @@ test("AC5 每页「已安装」组上的「全部更新」只更新这一页的�
   ]
   mount("connectors")
   await waitFor(() => expect(q("[data-installed-row='mcp:fetch'] [data-update-row]")).toBeInstanceOf(HTMLElement))
+  // #2000(裁决):连接器页的已装项在目录里原位,「全部更新」在页头,不另起一行「已安装」。
   const updateAll = () => qa(".codepuppy-ext-grp-h .codepuppy-ext-link").find((node) => node.textContent === zh["codepuppy.ext.updateAll"]) ?? null
-  click(updateAll())
+  const headerUpdateAll = () => q(".codepuppy-ext-pagehd [data-update-all]")
+  expect(headerUpdateAll()?.textContent).toBe(zh["codepuppy.ext.updateAll"])
+  expect(q("[data-group-id='installed']")).toBeNull()
+  click(headerUpdateAll())
   // 连接器的更新走确认框重装(既有行为);技能一条都不许被碰。
   await waitFor(() => expect(q("[role='dialog']")).toBeInstanceOf(HTMLElement))
   expect(calls.installCatalog).toEqual([])
@@ -841,14 +906,9 @@ test("#1658 AC3 cloud verification identifies connection, tools or policy; raw d
     mount()
     await waitFor(() => expect(q("[data-installed-package='package:cloud-image'] .codepuppy-ext-kit-desc")?.textContent).toBe(`已安装 · ${text}`))
     const row = q("[data-installed-package='package:cloud-image']")!
-    const details = q<HTMLDetailsElement>("details", row)!
-    expect(details.open).toBe(false)
-    expect(details.textContent).toContain(detail)
-    expect(q("summary", details)?.textContent).toBe("开发者详情")
-    const visible = document.createElement("div")
-    visible.append(row.cloneNode(true))
-    visible.querySelectorAll("details").forEach((node) => node.remove())
-    expect(visible.textContent).not.toContain(detail)
+    // #2000(样张 #hub-stage-install):已安装卡不带开发者详情,原文不在卡上。
+    expect(q("details", row)).toBeNull()
+    expect(row.textContent).not.toContain(detail)
     expect(q(".codepuppy-ext-kit-desc", row)?.getAttribute("title")).toBeNull()
   }
 })
@@ -917,7 +977,7 @@ test("#1691 AC-02 查看指向的连接器已不在:页面照常打开、不报�
   mount()
   await waitFor(() => expect(q("[data-installed-row='mcp:notes-mcp']")).toBeInstanceOf(HTMLElement))
   await flush()
-  expect(qa(".codepuppy-ext-tab").length).toBe(3)
+  expect(qa(".codepuppy-ext-tab").length).toBe(4)
   expect(locatedRows()).toEqual([])
   expect(scrolled).toEqual([])
   expect(qa("[role='alert']").map((node) => node.textContent)).toEqual([])
@@ -941,16 +1001,33 @@ async function managePackage(packageId: string) {
   click(q(`[data-installed-package="${packageId}"] [data-more]`))
   await waitFor(() => expect(q('[data-menu-item="manage"]')).toBeInstanceOf(HTMLElement))
   click(q('[data-menu-item="manage"]'))
-  await waitFor(() => expect(q('[data-package-detail]')?.textContent).toContain(zh["codepuppy.ext.packagePermissions"]))
+  // #2000:管理页是「工具 / 设置」两页(样张 #hub-stage-status)。
+  await waitFor(() => expect(q('[data-package-detail] [data-detail-tab]')).toBeInstanceOf(HTMLElement))
+  await openSettingsTab()
 }
+/** #2000:管理页的账户、能力与「关于」在「设置」页(样张 #hub-stage-status)。 */
+async function openDetailTab(label: "工具" | "设置") {
+  const tab = Array.from(document.querySelectorAll<HTMLElement>('[data-package-detail] [role="tab"]')).find((node) => node.textContent === label)!
+  for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) tab.dispatchEvent(new MouseEvent(type, { bubbles: true, button: 0 }))
+  await waitFor(() => expect(document.querySelector(`[data-package-detail] [data-detail-tab="${label === "工具" ? "tools" : "settings"}"]`)).toBeInstanceOf(HTMLElement))
+}
+async function openSettingsTab() {
+  await waitFor(() => expect(document.querySelector('[data-package-detail] [data-detail-tab]')).toBeInstanceOf(HTMLElement))
+  // 没有工具的包(只有技能、助手)没有页签,直接是设置。
+  const tab = Array.from(document.querySelectorAll<HTMLElement>('[data-package-detail] [role="tab"]')).find((node) => node.textContent === "设置")
+  if (tab) for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) tab.dispatchEvent(new MouseEvent(type, { bubbles: true, button: 0 }))
+  await waitFor(() => expect(document.querySelector('[data-package-detail] [data-detail-tab="settings"]')).toBeInstanceOf(HTMLElement))
+}
+
 
 test("package idle switch converges from applying to off on the existing event and can turn on again", async () => {
   reset()
   const entry = await realInstalledPackage(0)
   packageAuthorizationItems = [{ kind: "secret", componentId: entry.entries[0]!.id, prerequisiteId: "GITHUB_PERSONAL_ACCESS_TOKEN", serviceName: "github", label: "GITHUB_PERSONAL_ACCESS_TOKEN", saved: false }]
   mcpStates.github = { status: "connected" }
+  projections = [statusOf(entry.id, "needs_config")]
   mount()
-  await waitFor(() => expect(q('[data-installed-package]')?.textContent).toContain("待填令牌"))
+  await waitFor(() => expect(q('[data-installed-package]')?.textContent).toContain("待配置"))
   leaveApplying = true
   click(q('[data-installed-package] [data-more]'))
   click(q('[role="switch"]'))
@@ -960,13 +1037,15 @@ test("package idle switch converges from applying to off on the existing event a
   expect(q('[data-hub-reload-now]')).toBeNull()
   mcpStates.github = { status: "disabled" }
   hubRows = [hubRow(entry.entries[0]!.id, "github", "mcp", "installed")]
-  for (const listener of hubListeners) listener()
+  projections = [statusOf(entry.id, "disabled")]
+  refreshHub()
   await waitFor(() => expect(q('[data-installed-package]')?.textContent).toContain("已关闭"))
   leaveApplying = false
+  projections = [statusOf(entry.id, "needs_config")]
   click(q('[data-installed-package] [data-more]'))
   click(q('[role="switch"]'))
   await waitFor(() => expect(calls.packageState).toHaveLength(2))
-  await waitFor(() => expect(q('[data-installed-package]')?.textContent).toContain("待填令牌"))
+  await waitFor(() => expect(q('[data-installed-package]')?.textContent).toContain("待配置"))
   expect(q('[data-installed-row="mcp:github"]')).toBeNull()
 })
 
@@ -978,8 +1057,10 @@ test("enabled package missing its token shows the prerequisite even while its co
   packageAuthorizationItems = [{ kind: "secret", componentId: entry.entries[0]!.id, prerequisiteId: "GITHUB_PERSONAL_ACCESS_TOKEN", serviceName: "github", label: "GITHUB_PERSONAL_ACCESS_TOKEN", saved: false }]
   mcpStates.github = { status: "failed", error: "MCP failed" }
   hubRows = [hubRow(entry.entries[0]!.id, "github", "mcp", "reload-pending", "not-loaded"), hubRow(entry.id, "github", "package", "reload-pending", "not-loaded")]
+  // #2000:缺什么由 main 的投影说(needs_config ⇒「待配置」),行不再按授权清单 / 三档状态另推。
+  projections = [statusOf(entry.id, "needs_config")]
   mount()
-  await waitFor(() => expect(q('[data-installed-package] [data-prerequisite]')?.textContent).toBe("待填令牌"))
+  await waitFor(() => expect(q('[data-installed-package] [data-prerequisite]')?.textContent).toBe("待配置"))
   expect(q('[data-installed-package]')?.textContent).not.toContain("正在生效")
 })
 
@@ -992,11 +1073,13 @@ test("enabled package whose local connector failed to start shows a localized fa
   packageAuthorizationItems = [{ kind: "secret", componentId: entry.entries[0]!.id, prerequisiteId: "GITHUB_PERSONAL_ACCESS_TOKEN", serviceName: "github", label: "GITHUB_PERSONAL_ACCESS_TOKEN", saved: true }]
   mcpStates.github = { status: "failed", error: "[codepuppy:handshake_timeout] Request timed out (handshake_timeout)" }
   hubRows = [hubRow(entry.entries[0]!.id, "github", "mcp", "reload-pending", "not-loaded"), hubRow(entry.id, "github", "package", "reload-pending", "not-loaded")]
+  // #2000:状态词只读投影;卡上只有名称、状态词与一行说明 —— 原因在详情页与问题入口。
+  projections = [statusOf(entry.id, "error", { components: [{ componentId: entry.entries[0]!.id, kind: "mcp", name: "github", auth: { kind: "not_required" }, connection: { kind: "disconnected", error: mcpStates.github.error, canReconnect: true }, loaded: "loaded" }] })]
   mount()
-  await waitFor(() => expect(q('[data-installed-package] .codepuppy-ext-kit-desc[data-err]')?.textContent).toBe("启动超时"))
-  expect(q('[data-installed-package] [data-row-status]')?.textContent).toBe("未能启用")
+  await waitFor(() => expect(q('[data-installed-package] [data-row-status]')?.textContent).toBe("未能启用"))
   expect(q('[data-installed-package]')?.textContent).not.toContain("正在生效")
-  expect(q('[data-installed-package] .codepuppy-ext-kit-desc')?.textContent).not.toContain("Request timed out")
+  expect(q('[data-installed-package]')?.textContent).not.toContain("Request timed out")
+  expect(q('[data-installed-package] details')).toBeNull()
 })
 
 test("catalog connector row with a start failure shows the localized short reason, never the engine's English text", async () => {
@@ -1017,21 +1100,29 @@ test("package whose last reload failed shows a localized short reason and keeps 
   packageAuthorizationItems = [{ kind: "secret", componentId: entry.entries[0]!.id, prerequisiteId: "GITHUB_PERSONAL_ACCESS_TOKEN", serviceName: "github", label: "GITHUB_PERSONAL_ACCESS_TOKEN", saved: true }]
   const raw = "official-connector-needs-reentry: runtime refresh failed"
   hubRows = [{ ...hubRow(entry.entries[0]!.id, "github", "mcp", "reload-pending"), stateReason: { code: "reload-failed", detail: raw } }]
+  projections = [statusOf(entry.id, "error")]
   mount()
-  await waitFor(() => expect(q('[data-installed-package] .codepuppy-ext-kit-desc[data-err]')?.textContent).toBe("上次未能生效"))
-  expect(q('[data-installed-package] [data-row-status]')?.textContent).toBe("未能启用")
-  expect(q('[data-installed-package] details')?.textContent).toContain(raw)
+  await waitFor(() => expect(q('[data-installed-package] [data-row-status]')?.textContent).toBe("未能启用"))
+  // #2000:main 的原文不上卡(没有开发者详情),三档状态的「上次未能生效」也不再是第二个说法。
+  expect(q('[data-installed-package]')?.textContent).not.toContain(raw)
+  expect(q('[data-installed-package]')?.textContent).not.toContain("上次未能生效")
+  expect(q('[data-installed-package] details')).toBeNull()
 })
 
 test("package switch reflects failed and completed main results without a second apply action", async () => {
   reset()
-  await realInstalledPackage(0, "disabled")
+  const entry = await realInstalledPackage(0, "disabled")
   stateFailure = "fixture: package write failed"
+  projections = [statusOf(entry.id, "disabled")]
+  mountToasts()
   mount()
   await waitFor(() => expect(q('[data-installed-package]')?.textContent).toContain("已关闭"))
+  expect(q('.a-toast[data-kind="error"]')).toBeNull()
   click(q('[data-installed-package] [data-more]'))
   click(q('[role="switch"]'))
-  await waitFor(() => expect(q('[data-package-error]')).toBeInstanceOf(HTMLElement))
+  // #2000:操作失败说一次(提示条),不钉在卡上。
+  await waitFor(() => expect(q('.a-toast[data-kind="error"]')).toBeInstanceOf(HTMLElement))
+  expect(q('[data-package-error]')).toBeNull()
   click(q('[data-installed-package] [data-more]'))
   expect(q('[role="switch"]')?.getAttribute("aria-checked")).toBe("false")
   stateFailure = undefined
@@ -1042,72 +1133,92 @@ test("package switch reflects failed and completed main results without a second
   expect(document.body.textContent).not.toContain("这轮回答结束后生效")
 })
 
-test("package token dialog explains purpose and real retrieval, clears cancelled input and saves to its package only", async () => {
+// #2000 UX-03:管理页「填写 / 更换」「配置」「登录」与安装后、列表行上的是同一组对话框(样张 #hub-stage-api-key /
+// #hub-stage-oauth):密钥框经 main 的 `extensions.saveCredentials` 存进这个包的这一份;旧账户对话框已删。
+test("#2000 detail 填写 opens the one key dialog for this copy, links to where the token is issued, and saves through main's credential write", async () => {
   reset()
   const entry = await realInstalledPackage(0, "disabled")
   const prerequisiteId = "GITHUB_PERSONAL_ACCESS_TOKEN"
   packageAuthorizationItems = [{ kind: "secret", componentId: entry.entries[0]!.id, prerequisiteId, serviceName: "github", label: "GITHUB_PERSONAL_ACCESS_TOKEN", saved: false }]
+  projections = [statusOf(entry.id, "disabled")]
   mount()
   await managePackage(entry.id)
   expect(q('[data-package-detail]')?.textContent).toContain("定制中心")
   expect(q('[data-package-detail]')?.textContent).toContain(entry.version)
   click(q('[data-package-secret]'))
-  await waitFor(() => expect(q('input[type="password"]')).toBeInstanceOf(HTMLInputElement))
-  expect(q('[role="dialog"]')?.textContent).toContain("连接 " + entry.presentation!.displayName!)
-  expect(q('input[type="password"]')?.getAttribute("placeholder")).toBe("粘贴令牌")
-  expect(q('[role="dialog"]')?.textContent).toContain("助手用它访问你的 GitHub（官方，完整），保存在这台电脑的专用密钥存储中。")
-  expect(q('[role="dialog"]')?.textContent).toContain("专用密钥存储")
-  click(q('[role="dialog"] .codepuppy-ext-link'))
+  await waitFor(() => expect(q(`[data-stage-api-key="${entry.id}"]`)).toBeInstanceOf(HTMLElement))
+  expect(q(".ui-dialog")?.textContent).toContain("配置 " + entry.presentation!.displayName! + " 密钥")
+  expect(q(".ui-dialog")?.textContent).not.toContain("GITHUB_PERSONAL_ACCESS_TOKEN")
+  click(q("[data-get-api-key]"))
   expect(calls.links).toEqual(["https://github.com/settings/personal-access-tokens/new"])
-  const input = q<HTMLInputElement>('input[type="password"]')!
-  input.value = "invalid-hub-token-canary-r2"
-  input.dispatchEvent(new Event("input", { bubbles: true }))
-  click(q('[role="dialog"] .a-dialog-close'))
-  expect(calls.packageSecrets).toEqual([])
+  const input = () => q<HTMLInputElement>(`[data-stage-api-key="${entry.id}"] input`)!
+  expect(input().type).toBe("password")
+  input().value = "invalid-hub-token-canary-r2"
+  input().dispatchEvent(new Event("input", { bubbles: true }))
+  click(q("[data-stage-cancel]"))
+  await waitFor(() => expect(q("[data-stage-api-key]")).toBeNull())
+  expect(credentialSaves).toEqual([])
   click(q('[data-package-secret]'))
-  await waitFor(() => expect(q<HTMLInputElement>('input[type="password"]')?.value).toBe(""))
-  const fresh = q<HTMLInputElement>('input[type="password"]')!
-  fresh.value = "invalid-hub-token-canary-r2"
-  fresh.dispatchEvent(new Event("input", { bubbles: true }))
-  click(q('[role="dialog"] .a-dialog-footer button'))
-  await waitFor(() => expect(calls.packageSecrets).toEqual([{ packageId: entry.id, secrets: { [prerequisiteId]: "invalid-hub-token-canary-r2" } }]))
-  await waitFor(() => expect(q('input[type="password"]')).toBeNull())
+  await waitFor(() => expect(input()?.value).toBe(""))
+  input().value = "invalid-hub-token-canary-r2"
+  input().dispatchEvent(new Event("input", { bubbles: true }))
+  await flush()
+  click(q("[data-stage-save]"))
+  await waitFor(() => expect(credentialSaves).toEqual([{ packageId: entry.id, scopeKey: "", componentId: entry.entries[0]!.id, values: { [prerequisiteId]: "invalid-hub-token-canary-r2" } }]))
+  await waitFor(() => expect(q("[data-stage-api-key]")).toBeNull())
+  expect(calls.packageSecrets).toEqual([])
   expect(document.body.textContent).not.toContain("invalid-hub-token-canary-r2")
-  expect(document.body.textContent).not.toContain("GITHUB_PERSONAL_ACCESS_TOKEN")
   expect(installedPackages[0]?.desiredState).toBe("disabled")
   expect(calls.installPackage).toEqual([])
 })
 
-test("package login cancellation and failure keep the same installed package; disabled login can complete", async () => {
+test("#2000 detail 配置 edits the package's settings and connector versions in the same dialog and the same main write", async () => {
+  reset()
+  const entry = await realInstalledPackage(0, "disabled")
+  packageAuthorizationItems = [
+    { kind: "option", componentId: "bundle:github", prerequisiteId: "github#option:url", serviceName: "github", label: "Server URL", key: "url", type: "string", description: "Where your server runs", required: false, sensitive: false, configured: true, value: "http://localhost:3000" },
+    { kind: "mcp-version", componentId: entry.entries[0]!.id, prerequisiteId: "github#version", serviceName: "github", label: "github", key: entry.entries[0]!.id, token: "github-mcp@latest", value: "1.2.0" },
+  ]
+  projections = [statusOf(entry.id, "disabled")]
+  mount()
+  await managePackage(entry.id)
+  const configure = () => qa("[data-package-detail] .codepuppy-ext-kv-row button").find((button) => button.textContent === "配置")
+  await waitFor(() => expect(configure()).toBeInstanceOf(HTMLElement))
+  click(configure()!)
+  await waitFor(() => expect(q(`[data-stage-api-key="${entry.id}"]`)).toBeInstanceOf(HTMLElement))
+  expect(q(".ui-dialog")?.textContent).toContain(entry.presentation!.displayName! + " 设置")
+  expect(q(".ui-dialog")?.textContent).toContain("Where your server runs")
+  expect(q(".ui-dialog")?.textContent).toContain("留空使用原命令：github-mcp@latest")
+  const url = qa(`[data-stage-api-key="${entry.id}"] input[type="text"]`)[0] as HTMLInputElement
+  expect(url.value).toBe("http://localhost:3000")
+  url.value = "http://localhost:4000"
+  url.dispatchEvent(new Event("input", { bubbles: true }))
+  await flush()
+  click(q("[data-stage-save]"))
+  await waitFor(() => expect(credentialSaves).toEqual([{ packageId: entry.id, scopeKey: "", values: { "github#option:url": "http://localhost:4000", "github#version": "1.2.0" } }]))
+  expect(calls.packageSecrets).toEqual([])
+})
+
+test("#2000 detail 登录 opens the one sign-in dialog; a sign-in that cannot finish says why and offers 重试", async () => {
   reset()
   const entry = await realInstalledPackage(1, "disabled")
   packageAuthorizationItems = [{ kind: "mcp-oauth", componentId: "mcp:supabase", prerequisiteId: "mcp:supabase#oauth", serviceName: "supabase", label: "Supabase", authenticated: false, status: "disabled" }]
   mcpStates.supabase = { status: "disabled" }
-  authOutcome = "failed"
+  projections = [statusOf(entry.id, "disabled")]
   mount()
   await managePackage(entry.id)
-  let finishAuth: () => void = () => {}
-  authPending = new Promise<void>((resolve) => { finishAuth = resolve })
   click(q('[data-package-login]'))
-  await waitFor(() => expect(calls.auth).toEqual(["supabase"]))
-  expect(q('[role="dialog"]')?.textContent).toContain("登录后，助手就能使用")
-  expect(q('input[type="password"]')).toBeNull()
-  click(q('[role="dialog"] .a-dialog-close'))
-  finishAuth()
-  authPending = undefined
-  await flush()
+  await waitFor(() => expect(q(`[data-stage-oauth="${entry.id}"]`)?.getAttribute("data-stage-phase")).toBe("intro"))
+  expect(q(".ui-dialog")?.textContent).toContain("将在浏览器中完成登录")
+  expect(calls.auth).toEqual([])
+  // 这台替身引擎没有登录服务:登录连不上 ⇒ 框里说原因,给「重试」,不是「重置登录配置」。
+  click(q("[data-stage-authorize]"))
+  await waitFor(() => expect(q(`[data-stage-oauth="${entry.id}"]`)?.getAttribute("data-stage-phase")).toBe("failed"))
+  expect(q("[data-stage-failure]")?.textContent).toBe("连不上登录服务，请检查网络后重试")
+  expect(q("[data-stage-retry]")?.textContent).toBe("重试")
+  expect(q("[data-stage-reset-auth]")).toBeNull()
   expect(installedPackages[0]?.packageId).toBe(entry.id)
-  click(q('[data-package-login]'))
-  await waitFor(() => expect(q('[role="dialog"] [role="alert"]')).toBeInstanceOf(HTMLElement))
-  click(q('[role="dialog"] .a-dialog-close'))
-  authOutcome = "disabled"
-  click(q('[data-package-login]'))
-  await waitFor(() => expect(q('[role="dialog"]')).toBeNull())
-  await waitFor(() => expect(q('[data-package-detail]')?.textContent).toContain("已登录"))
-  expect(q('[data-package-login]')?.textContent).toBe("重新登录")
-  expect(calls.auth).toEqual(["supabase", "supabase", "supabase"])
   expect(calls.installPackage).toEqual([])
-  expect(installedPackages[0]?.desiredState).toBe("disabled")
 })
 
 test("package management uses the existing permission editor and removes once without component remnants", async () => {
@@ -1118,10 +1229,12 @@ test("package management uses the existing permission editor and removes once wi
   // `#1724`:按类型列出名字,不是计数。
   await waitFor(() => expect(componentNames("skill")).toEqual(entry.entries.filter((component) => component.kind === "skill").map((component) => component.sourceName)))
   expect(componentNames("mcp")).toEqual(entry.entries.filter((component) => component.kind === "mcp").map((component) => component.sourceName))
-  const permissionButton = qa('.codepuppy-ext-kv-sec button').find((button) => button.textContent === "更改")!
-  click(permissionButton)
-  expect(q('[data-tools-live]')).toBeInstanceOf(HTMLElement)
-  expect(q('[data-tools-state="no-project"]')).toBeInstanceOf(HTMLElement)
+  // #2000:权限在「工具」页里就是现成的工具设置,只列这个包自己的服务,没有整页的标题与说明。
+  await openDetailTab("工具")
+  expect(q('[data-detail-tab="tools"] [data-tools-live]')).toBeInstanceOf(HTMLElement)
+  // 没有打开项目时权限编辑器经默认对话目录读全局(#2000 UX-04),不再停在「先打开一个项目」。
+  expect(q('[data-detail-tab="tools"] [data-tools-state="no-project"]')).toBeNull()
+  expect(q('[data-detail-tab="tools"] .codepuppy-settings-section-head')).toBeNull()
   click(q('[data-package-detail] [data-more]'))
   const remove = q('[data-menu-item="remove-package"]')!
   let finishRemoval: () => void = () => {}
@@ -1163,7 +1276,8 @@ test("graph marketplace source and notRunning facts reach the installed row and 
     mount()
     const source = ecosystem === "claude" ? "Claude 插件市场" : "Codex 插件市场"
     await waitFor(() => expect(q('[data-installed-package]')?.textContent).toContain(source))
-    expect(q('[data-installed-package] [data-row-status]')?.textContent).toBe("未能启用")
+    // #2000:状态词只读投影(这里没有投影 ⇒ 不写状态);没在运行的部分照旧是说明行的事实。
+    expect(q('[data-installed-package] [data-row-status]')).toBeNull()
     expect(q('[data-installed-package]')?.textContent).toContain("Code Puppy 不在引擎里运行第三方插件代码")
     await managePackage(entry.id)
     expect(q('[data-package-detail]')?.textContent).toContain(source)
@@ -1187,7 +1301,9 @@ test("language server runtime states reach the enabled installed row on its reas
     Object.assign(installedPackages[0]!, { desiredState: "enabled", languageServers: [{ sourceName: "pyright", state, ...(detail ? { detail } : {}) }] })
     mount()
     await waitFor(() => expect(q('[data-installed-package]')?.textContent).toContain(text))
-    expect(q('[data-installed-package] [data-row-status]')?.textContent === "未能启用").toBe(failed)
+    // #2000:说明行写语言服务的状态;名称旁的状态词只读投影,不按说明行另推「未能启用」。
+    expect(q('[data-installed-package] [data-row-status]')).toBeNull()
+    void failed
   }
   reset()
   await realInstalledPackage(0)
@@ -1211,10 +1327,13 @@ test("openPackageManagement opens the requested installed identity from another 
   openPackageManagement(github.packageId)
   await waitFor(() => expect(q('[data-package-detail]')?.getAttribute("data-package-detail")).toBe(github.packageId))
   expect(extHubOpen()).toBe(true)
-  expect(q('[data-tab="connectors"]')?.hasAttribute("data-active")).toBe(true)
+  // #2000:管理页不带定制中心的页头与页签(样张 #hub-stage-status),分类仍是这个包所在的那一类。
+  expect(hubSection()).toBe("connectors")
+  expect(q(".codepuppy-ext-pagehd")).toBeNull()
   expect(q('[data-package-detail="package:supabase"]')).toBeNull()
   openPackageManagement(supabase.packageId)
   await waitFor(() => expect(q('[data-package-detail]')?.getAttribute("data-package-detail")).toBe(supabase.packageId))
+  await openSettingsTab()
   await waitFor(() => expect(componentNames("skill")).toEqual(supabase.components.filter((component) => component.kind === "skill").map((component) => component.name)))
   expect(componentNames("mcp")).toEqual(supabase.components.filter((component) => component.kind === "mcp").map((component) => component.name))
   expect(calls.installPackage).toEqual([])
@@ -1235,9 +1354,9 @@ test("#1994 package management shows the two stage rows from the projection and 
   await waitFor(() => expect(q(`[data-installed-package="${entry.id}"]`)).toBeInstanceOf(HTMLElement))
   openPackageManagement(entry.id, "connectors", undefined, "prompt_oauth")
   await waitFor(() => expect(q("[data-stage-status]")).toBeInstanceOf(HTMLElement))
-  expect(q('[data-stage-row="account"]')?.textContent).toContain("未授权")
-  expect(q('[data-stage-row="account"] [data-stage-action="authorize"]')?.textContent).toBe("去授权")
-  expect(q('[data-stage-row="tools"]')?.textContent).toContain("授权后自动连接")
+  expect(q('[data-stage-row="account"]')?.textContent).toContain("需要登录")
+  expect(q('[data-stage-row="account"] [data-stage-action="authorize"]')?.textContent).toBe("登录")
+  expect(q('[data-stage-row="tools"]')?.textContent).toContain("登录后自动连接")
   expect(q("[data-package-login]")).toBeNull()
   await waitFor(() => expect(q("[data-stage-oauth]")).toBeInstanceOf(HTMLElement))
   expect(q("[data-stage-oauth]")?.getAttribute("data-stage-phase")).toBe("intro")
@@ -1308,14 +1427,14 @@ test("package management navigation survives a closed hub and a later reopen", a
 test("#1908 主区页签只在侧栏收起时出现;侧栏展开时由左栏分类切换", async () => {
   reset()
   mount()
-  await waitFor(() => expect(qa(".codepuppy-ext-tab")).toHaveLength(3))
+  await waitFor(() => expect(qa(".codepuppy-ext-tab")).toHaveLength(4))
   setSidebarCollapsed(false)
   await waitFor(() => expect(html(q(".codepuppy-ext-tabs"))).toBeNull())
   expect(qa(".codepuppy-ext-tab")).toHaveLength(0)
   // 页面本身还在:分组照常渲染,只是没有第二套分类入口。
   expect(q("[data-group='bundles']")).toBeInstanceOf(HTMLElement)
   setSidebarCollapsed(true)
-  await waitFor(() => expect(qa(".codepuppy-ext-tab")).toHaveLength(3))
+  await waitFor(() => expect(qa(".codepuppy-ext-tab")).toHaveLength(4))
 })
 
 test("#1908 F03 每一次进入或切换分类都离开旧的管理页:换分类回到列表,再次指向某个包就停在那个包与指定分类", async () => {
@@ -1329,7 +1448,8 @@ test("#1908 F03 每一次进入或切换分类都离开旧的管理页:换分类
   expect(q('[data-tab="skills"]')?.hasAttribute("data-active")).toBe(true)
   openPackageManagement(entry.id, "skills")
   await waitFor(() => expect(q("[data-package-detail]")?.getAttribute("data-package-detail")).toBe(entry.id))
-  expect(q('[data-tab="skills"]')?.hasAttribute("data-active")).toBe(true)
+  // #2000:管理页没有页签条,分类读状态本身。
+  expect(hubSection()).toBe("skills")
   openExtHubAt("agents")
   await waitFor(() => expect(html(q("[data-package-detail]"))).toBeNull())
   expect(q('[data-tab="agents"]')?.hasAttribute("data-active")).toBe(true)
@@ -1514,7 +1634,7 @@ test("#1908 指向的包已不在:不停在管理页;之后从列表里点开别
   expect((document.activeElement as HTMLElement | null)?.hasAttribute("data-manage-heading") ?? false).toBe(false)
 })
 
-test("official credential dialogs reuse DSN and PAT help and report credential save failures", async () => {
+test("official credential dialogs reuse DSN and PAT help and report credential save failures with 重试", async () => {
   for (const [name, variable, help] of [["dbhub-readonly", "DSN", "codepuppy.ext.officialSqliteDsn"], ["github-official", "GITHUB_PERSONAL_ACCESS_TOKEN", "codepuppy.ext.officialGithubPat"]] as const) {
     reset()
     const entry = catalogFixture().usable.find(item => item.manifest.id === `package:${name}`)!.manifest
@@ -1522,20 +1642,24 @@ test("official credential dialogs reuse DSN and PAT help and report credential s
     installedPackages = [{ packageId: entry.id, installedGraphDigest: "sha256:" + "a".repeat(64), displayName: entry.presentation!.displayName!, rootComponentName: name, version: entry.version ?? null, origin: "catalog", desiredState: "enabled", components: entry.entries.map((component) => ({ componentId: component.id, kind: "mcp", name, required: true, desiredState: "enabled" })) }]
     receipts = [receipt(entry.entries[0]!.id, name, "mcp")]
     packageAuthorizationItems = [{ kind: "secret", componentId: entry.entries[0]!.id, prerequisiteId: variable, serviceName: name, label: variable, saved: false }]
-    secretFailure = "package credentials could not be saved"
+    credentialFailure = "io"
+    // 投影说缺这一把密钥:管理页顶上的「密钥 未填写」那一行给「填写密钥」,打开的是同一个密钥框。
+    const missing = { auth: { kind: "needs_api_key", missingKeys: [{ id: variable, label: variable }] }, connection: { kind: "not_applicable" }, loaded: "loaded" }
+    projections = [{ ...statusOf(entry.id, "needs_config", { actions: ["configure"], components: [{ ...missing, componentId: entry.entries[0]!.id, kind: "mcp", name }] }), readiness: missing }]
     mount()
     await managePackage(entry.id)
-    click(q('[data-package-secret]'))
-    await waitFor(() => expect(q('input[type="password"]')).toBeInstanceOf(HTMLInputElement))
-    expect(q('[role="dialog"]')?.textContent).toContain(zh[help])
-    const input = q<HTMLInputElement>('input[type="password"]')!
-    expect(input.placeholder).toBe(zh[help])
-    expect(input.required).toBe(false)
+    click(q('[data-stage-row="key"] [data-stage-action="configure"]'))
+    await waitFor(() => expect(q('[data-stage-api-key] input[type="password"]')).toBeInstanceOf(HTMLInputElement))
+    expect(q(".ui-dialog")?.textContent).toContain(zh[help])
+    const input = q<HTMLInputElement>('[data-stage-api-key] input[type="password"]')!
     input.value = "invalid-local-credential-r4"
     input.dispatchEvent(new Event("input", { bubbles: true }))
-    click(q('[role="dialog"] .a-dialog-footer button'))
-    await waitFor(() => expect(q('[role="dialog"] [role="alert"]')?.textContent).toBe("凭据未能保存，请检查填写内容后重试。"))
-    expect(q('[role="dialog"]')?.textContent).not.toContain(zh["codepuppy.ext.mcpAuthFailed"])
+    await flush()
+    click(q("[data-stage-save]"))
+    await waitFor(() => expect(q('[data-stage-api-key] [role="alert"]')?.textContent).toContain("没有保存成功，请重试。"))
+    expect(q("[data-stage-retry]")?.textContent).toBe("重试")
+    expect(q(".ui-dialog")?.textContent).not.toContain(zh["codepuppy.ext.mcpAuthFailed"])
+    expect(document.body.innerHTML).not.toContain("invalid-local-credential-r4")
     expect(installedPackages[0]?.packageId).toBe(entry.id)
   }
 })
@@ -1607,7 +1731,7 @@ test("BC1 the one Hub search input reaches sources and its plus reaches the sing
  const calls:unknown[]=[]
  Object.assign(window.api.ext,{sourcesSearch:async(query:string)=>{calls.push(["search",query]);return answer},installFromSource:async(request:unknown)=>{calls.push(["install",request]);return {ok:true,packageId:"claude:context7",displayName:"context7",source:{kind:"marketplace",ecosystem:"claude",repository:"anthropics/claude-plugins-official",commit:"b5b01ac4",path:"external_plugins/context7",entryName:"context7"},installed:[],notRunning:[]}}})
  const input=q<HTMLInputElement>('input[type="search"]')!
- expect(input.placeholder).toBe("搜索插件、技能或 MCP")
+ expect(input.placeholder).toBe("搜索连接器")
  input.value="context7";input.dispatchEvent(new Event("input",{bubbles:true}))
  await waitFor(()=>expect(q("[data-source-candidate]" )).not.toBeNull())
  expect(qa('input[type="search"]')).toHaveLength(1)
@@ -1723,6 +1847,45 @@ test("review B7 one search finds own agents and local/created/Git packages acros
   } finally { Object.assign(window.api.ext, { sourcesSearch: previous }) }
 })
 
+// #2000(Gemini UX-14):「检查更新」与「全部更新」读同一份结果 —— 查出有新版的包让「全部更新」出现并更新它;
+// 单行「⋯ → 检查更新」在那一行上原地写「正在检查更新」,查完换成结果。
+test("#2000 a package found behind by 检查更新 shows 全部更新, which updates it; a row's own check shows progress in place", async () => {
+  reset()
+  await realInstalledPackage(0)
+  const original = installedPackages[0]!
+  installedPackages = [{ ...original, packageId: "local:github", origin: "imported", source: { kind: "git", repository: "https://github.com/acme/plug", commit: "a".repeat(40), path: "" } }]
+  const previous = { check: window.api.ext.checkPackageUpdates, install: window.api.ext.installFromSource, preflight: window.api.ext.preflightPackageSource }
+  const wire: unknown[] = []
+  let answer!: () => void
+  Object.assign(window.api.ext, {
+    preflightPackageSource: async () => [],
+    checkPackageUpdates: async () => {
+      await new Promise<void>((resolve) => (answer = resolve))
+      return [{ packageId: "local:github", status: "available", installed: "aaaaaaaaaaaa", latest: "bbbbbbbbbbbb", upgrade: { kind: "candidate", candidateId: "cand_newer" } }]
+    },
+    installFromSource: async (input: unknown) => { wire.push(input); return { ok: true, packageId: "local:github", displayName: "github", source: { kind: "local-folder", path: "/Users/me/plugins/local" }, installed: [], notRunning: [] } },
+  })
+  const updateAll = () => q(".codepuppy-ext-pagehd [data-update-all]")
+  try {
+    mount()
+    const row = () => q('[data-installed-package="local:github"]')
+    await waitFor(() => expect(row()).toBeTruthy())
+    expect(updateAll()).toBeNull()
+    click(q("[data-more]", row()!))
+    await waitFor(() => expect(q('[data-menu-item="check-update"]')).toBeInstanceOf(HTMLElement))
+    click(q('[data-menu-item="check-update"]'))
+    await waitFor(() => expect(q("[data-status-word]", row()!)?.textContent).toBe("正在检查更新"))
+    answer()
+    await waitFor(() => expect(q('[data-package-upgrade="local:github"]')).toBeInstanceOf(HTMLElement))
+    expect(q("[data-status-word]", row()!)?.textContent).not.toBe("正在检查更新")
+    await waitFor(() => expect(updateAll()).toBeInstanceOf(HTMLElement))
+    click(updateAll())
+    await waitFor(() => expect(wire).toHaveLength(1))
+    expect(wire[0]).toMatchObject({ source: { kind: "candidate", candidateId: "cand_newer" } })
+    await waitFor(() => expect(updateAll()).toBeNull())
+  } finally { Object.assign(window.api.ext, { checkPackageUpdates: previous.check, installFromSource: previous.install, preflightPackageSource: previous.preflight }) }
+})
+
 test("I-07 checking for updates marks the package that is behind, and its one-click update installs the newer source", async () => {
   reset()
   await realInstalledPackage(0)
@@ -1809,9 +1972,11 @@ test("an installed catalog package shows its upstream origin on its own row; a p
   await waitFor(() => expect(qa("[data-installed-package]")).toHaveLength(2))
   openPackageManagement("package:upstream")
   await waitFor(() => expect(q('[data-package-detail]')?.getAttribute("data-package-detail")).toBe("package:upstream"))
+  await openSettingsTab()
   await waitFor(() => expect(q("[data-package-upstream]")?.textContent).toContain("anthropics/claude-plugins-official · b5b01ac4 · external_plugins/github"))
   openPackageManagement("package:plain")
   await waitFor(() => expect(q('[data-package-detail]')?.getAttribute("data-package-detail")).toBe("package:plain"))
+  await openSettingsTab()
   expect(q("[data-package-upstream]")).toBeNull()
 })
 
@@ -1986,7 +2151,7 @@ for (const source of ["hub", "inventory"] as const) test(`degraded ${source} rec
   if (source === "inventory") inventoryError = { code: "integrity", message: "扩展记录无法读取" }
   mount()
   await waitFor(() => expect(q(".a-banner.warning")?.textContent).toContain("当前列表可能不完整"))
-  expect(qa(".codepuppy-ext-tab")).toHaveLength(3)
+  expect(qa(".codepuppy-ext-tab")).toHaveLength(4)
   if (source === "hub") {
     hubWarnings = []
     for (const listener of hubListeners) listener()
@@ -1997,7 +2162,7 @@ for (const source of ["hub", "inventory"] as const) test(`degraded ${source} rec
 test("healthy extension records do not show a degraded-store warning", async () => {
   reset()
   mount()
-  await waitFor(() => expect(qa(".codepuppy-ext-tab")).toHaveLength(3))
+  await waitFor(() => expect(qa(".codepuppy-ext-tab")).toHaveLength(4))
   await flush()
   expect(q(".a-banner.warning")).toBeNull()
 })
@@ -2025,8 +2190,631 @@ test("#1994 a bystander package never spins; connecting is static and authorized
   expect(q(`[data-installed-package="${entry.id}"] [data-tone="progress"]`)).toBeNull()
   projections = [projection("authorized_disconnected")]
   for (const listener of hubListeners) listener()
-  await waitFor(() => expect(q(`[data-installed-package="${entry.id}"]`)?.textContent).toContain("已授权 · 工具未连接"))
+  await waitFor(() => expect(q(`[data-installed-package="${entry.id}"]`)?.textContent).toContain("工具未连接"))
   projections = [projection("enabled", "installing")]
   for (const listener of hubListeners) listener()
   await waitFor(() => expect(q(`[data-installed-package="${entry.id}"]`)?.textContent).toContain("正在安装"))
+})
+
+
+// ── #2000:一个包在一个文件夹里只有一个状态 —— 原生单条连接器(如 Git)的行也只读投影 ─────────────────────────────
+const mcpComponent = (name: string, readiness: Record<string, unknown>) => ({ componentId: `mcp:${name}`, kind: "mcp", name, ...readiness })
+
+test("#2000 Git connector in a folder that is not a Git repository: the row says so, no red 未能启用 and no 重连", async () => {
+  reset()
+  receipts = [receipt("mcp:git", "git", "mcp")]
+  // 引擎真实形状:带登记码的失败原文(`[codepuppy:workspace_not_git]`)。
+  mcpStates.git = { status: "failed", error: "[codepuppy:workspace_not_git] workspace is not a git repository" }
+  const readiness = { auth: { kind: "not_required" }, connection: { kind: "inapplicable", reason: "not_git_repo" }, loaded: "loaded" }
+  projections = [{ ...statusOf("mcp:git", "inapplicable", { actions: ["details"], components: [mcpComponent("git", readiness)] }), readiness, displayName: "Git", surface: "native" }]
+  mount()
+  const row = () => q("[data-installed-row='mcp:git']")
+  await waitFor(() => expect(q("[data-status-word]", row()!)?.textContent).toBe("这个文件夹不是 Git 仓库"))
+  expect(row()?.textContent).not.toContain("未能启用")
+  expect(q("[data-tone='err']", row()!)).toBeNull()
+  expect(q("[data-managed-action]", row()!)).toBeNull()
+  expect(row()?.textContent).not.toContain("重连")
+})
+
+test("#2000 a connector that needs sign-in shows its display name, one 需要登录 word and one 登录 action", async () => {
+  reset()
+  receipts = [receipt("mcp:blender-bridg-a91fcb0990", "blender-bridg-a91fcb0990", "mcp")]
+  mcpStates["blender-bridg-a91fcb0990"] = { status: "needs_auth" }
+  const readiness = { auth: { kind: "needs_auth" }, connection: { kind: "not_applicable" }, loaded: "loaded" }
+  projections = [{ ...statusOf("mcp:blender-bridg-a91fcb0990", "needs_auth", { actions: ["authorize"], components: [mcpComponent("blender-bridg-a91fcb0990", readiness)] }), readiness, displayName: "Blender Bridge", surface: "native" }]
+  mount()
+  const row = () => q("[data-installed-row='mcp:blender-bridg-a91fcb0990']")
+  await waitFor(() => expect(q("[data-status-word]", row()!)?.textContent).toBe("需要登录"))
+  expect(q("b", row()!)?.textContent).toBe("Blender Bridge")
+  expect(row()?.textContent).not.toContain("blender-bridg-a91fcb0990")
+  expect(qa("[data-managed-action]", row()!).map((node) => node.textContent)).toEqual(["登录"])
+  expect(q("[data-mcp-authorize]", row()!)).toBeNull()
+  // #2000 UX-03:行上的「登录」打开同一个登录对话框(样张 #hub-stage-oauth),不在背后直接开浏览器。
+  click(q("[data-managed-action='authorize']", row()!))
+  await waitFor(() => expect(q('[data-stage-oauth="mcp:blender-bridg-a91fcb0990"]')?.getAttribute("data-stage-phase")).toBe("intro"))
+  expect(q(".ui-dialog")?.textContent).toContain("连接 Blender Bridge 账户")
+  expect(calls.auth).toEqual([])
+})
+
+test("#2000 a clicked 重连 stays in place, busy, while the tools connect; then the row shows the result", async () => {
+  reset()
+  receipts = [receipt("mcp:files", "files", "mcp")]
+  mcpStates.files = { status: "failed", error: "[codepuppy:transport_closed] closed" }
+  const disconnected = { auth: { kind: "authenticated" }, connection: { kind: "disconnected", canReconnect: true }, loaded: "loaded" }
+  const native = (state: string, readiness: Record<string, unknown>, operation?: string) => ({ ...statusOf("mcp:files", state, { operation, actions: state === "authorized_disconnected" ? ["reconnect", "reauthorize"] : ["details"], components: [mcpComponent("files", readiness)] }), readiness, displayName: "Files", surface: "native" })
+  projections = [native("authorized_disconnected", disconnected)]
+  let settle!: () => void
+  reconnectPending = new Promise((resolve) => (settle = resolve))
+  mount()
+  const row = () => q("[data-installed-row='mcp:files']")!
+  const button = () => q<HTMLButtonElement>("[data-managed-action]", row())
+  await waitFor(() => expect(button()?.textContent).toBe("重连"))
+  click(button())
+  await waitFor(() => expect(reconnects).toHaveLength(1))
+  // main 把它投影成「正在连接」:投影里已没有「重连」,被点的按钮仍在原处转圈。
+  projections = [native("connecting", { ...disconnected, connection: { kind: "connecting" } }, "reconnecting")]
+  refreshHub()
+  await waitFor(() => expect(q("[data-status-word]", row())?.textContent).toBe("正在连接工具"))
+  expect(button()?.textContent).toBe("重连")
+  expect(button()?.getAttribute("aria-busy")).toBe("true")
+  settle()
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  expect(button()?.getAttribute("aria-busy")).toBe("true")
+  // 落定:已启用 ⇒ 只剩名称与说明,按钮放下。
+  projections = [native("enabled", { ...disconnected, connection: { kind: "connected", toolCount: 3 } })]
+  refreshHub()
+  await waitFor(() => expect(button()).toBeNull())
+  expect(q("[data-status-word]", row())).toBeNull()
+})
+
+test("#2000 the detail's 重连 stays in its row, busy, while the tools connect, then the row shows the result", async () => {
+  reset()
+  const entry = await realInstalledPackage(0)
+  const componentId = entry.entries[0]!.id
+  const at = (state: string, connection: Record<string, unknown>, operation?: string) => {
+    const readiness = { auth: { kind: "authenticated" }, connection, loaded: "loaded" }
+    return { ...statusOf(entry.id, state, { operation, actions: state === "authorized_disconnected" ? ["reconnect", "reauthorize"] : state === "enabled" ? ["reconnect", "reauthorize", "details"] : ["details"], components: [mcpComponent("github", readiness)] }), readiness, displayName: "GitHub" }
+  }
+  void componentId
+  projections = [at("authorized_disconnected", { kind: "disconnected", canReconnect: true })]
+  let settle!: () => void
+  reconnectPending = new Promise((resolve) => (settle = resolve))
+  mount()
+  await managePackage(entry.id)
+  const reconnect = () => q<HTMLButtonElement>('[data-stage-row="tools"] [data-stage-action="reconnect"]')
+  await waitFor(() => expect(reconnect()?.textContent).toBe("重连"))
+  click(reconnect())
+  await waitFor(() => expect(reconnects).toHaveLength(1))
+  projections = [at("connecting", { kind: "connecting" }, "reconnecting")]
+  refreshHub()
+  await waitFor(() => expect(q('[data-stage-row="tools"]')?.textContent).toContain("正在连接"))
+  expect(reconnect()?.getAttribute("aria-busy")).toBe("true")
+  settle()
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  expect(reconnect()?.getAttribute("aria-busy")).toBe("true")
+  projections = [at("enabled", { kind: "connected", toolCount: 4 })]
+  refreshHub()
+  await waitFor(() => expect(q('[data-stage-row="tools"]')?.textContent).toContain("4 个工具可用"))
+  expect(q('[data-stage-action][aria-busy="true"]')).toBeNull()
+})
+
+// #2000(样张 #hub-stage-status):管理页没有定制中心的页头;页头 = 名称 + 状态词、主机与来源、「测试连接」与「⋯」;
+// 下面「工具 / 设置」两页,「工具」只列这个包自己的服务。点过的「测试连接」在连接落定之前一直转圈。
+test("#2000 the management page header carries the word, host, source and a 测试连接 that stays busy; 工具 lists only this package's tools", async () => {
+  reset()
+  const entry = await realInstalledPackage(0)
+  installedPackages[0] = { ...installedPackages[0]!, remoteHosts: ["api.githubcopilot.com"] }
+  const at = (state: string, connection: Record<string, unknown>, operation?: string) => {
+    const readiness = { auth: { kind: "authenticated" }, connection, loaded: "loaded" }
+    return { ...statusOf(entry.id, state, { operation, actions: state === "enabled" ? ["reconnect", "reauthorize", "details"] : ["details"], components: [mcpComponent("github", readiness)] }), readiness, displayName: "GitHub" }
+  }
+  projections = [at("enabled", { kind: "connected", toolCount: 2 })]
+  pathname = hrefFor.directory("/tmp/hub-project-control")
+  const service = (origin: string, names: string[]) => ({
+    source: "mcp", origin, class: "third-party-mcp", authority: { kind: "not-asserted" }, bindingDigest: "sha256:" + "a".repeat(64),
+    tools: names.map((name) => ({ identity: { source: "mcp", origin, name }, technicalId: name, canonical: `mcp:${origin}:${name}`, authority: { kind: "not-asserted" }, bindingDigest: "sha256:" + "a".repeat(64), effective: { state: "ask", action: "ask", reason: { kind: "default", class: "third-party-mcp" } }, newlyDiscovered: false })),
+  })
+  const inventory = { version: 1, partition: { account: "anonymous", workspace: "prj_1" }, user: { status: "ok" }, managed: { status: "ok" }, classRecords: [], services: [service("github", ["list_repos", "create_issue"]), service("context7", ["get-library-docs"])], invalid: { count: 0, entries: [] } }
+  const api = window.api as unknown as { toolPolicy: unknown }
+  const previous = api.toolPolicy
+  api.toolPolicy = { inventory: async () => ({ ok: true as const, inventory: structuredClone(inventory), capabilities: [] }), setRecord: async () => ({ ok: true }), removeRecord: async () => ({ ok: true }), reset: async () => ({ ok: true }) }
+  let settle!: () => void
+  reconnectPending = new Promise((resolve) => (settle = resolve))
+  const engineCallsBefore = engine.calls.length
+  try {
+    mount()
+    openPackageManagement(entry.id)
+    await waitFor(() => expect(q("[data-package-detail]")?.getAttribute("data-package-detail")).toBe(entry.id))
+    expect(q(".codepuppy-ext-pagehd")).toBeNull()
+    expect(q("[data-detail-search], .codepuppy-ext-search")).toBeNull()
+    await waitFor(() => expect(q("[data-detail-status]")?.textContent).toBe("已启用"))
+    expect(q("[data-detail-host]")?.textContent).toBe("api.githubcopilot.com")
+    expect(q("[data-detail-sub]")?.textContent).toContain("定制中心")
+    expect(qa('[data-package-detail] [role="tab"]').map((node) => node.textContent)).toEqual(["工具", "设置", "调用记录"])
+    await waitFor(() => expect(q('[data-detail-tab="tools"] [data-tools-row="mcp:github:list_repos"]')).toBeInstanceOf(HTMLElement))
+    expect(q('[data-detail-tab="tools"] [data-tools-row="mcp:github:create_issue"]')).toBeInstanceOf(HTMLElement)
+    expect(q('[data-detail-tab="tools"] [data-tools-row="mcp:context7:get-library-docs"]')).toBeNull()
+    // 没有调用记录:本周调用(连同七天走势)/ 平均用时 / 最近使用都不显示,工具表也没有「本周调用」一列(不拿 0 或「—」占位);
+    // 工具数照清单显示。
+    await waitFor(() => expect(engine.calls.slice(engineCallsBefore).some((item) => item.path === "/api/session")).toBe(true))
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(qa("[data-detail-figures] dt").map((node) => node.textContent)).toEqual(["工具"])
+    expect(q('[data-detail-figure="tools"]')?.textContent).toBe("2")
+    expect(q("[data-detail-figures] .ui-spark")).toBeNull()
+    expect(qa('[data-detail-tab="tools"] th').map((node) => node.textContent)).toEqual(["工具", "风险", "权限"])
+    // 已启用时工具连接一行只读,「测试连接」在页头。
+    expect(q('[data-stage-row="tools"] [data-stage-action="reconnect"]')).toBeNull()
+    const test = () => q<HTMLButtonElement>("[data-detail-test-connection]")
+    expect(test()?.textContent).toBe("测试连接")
+    click(test())
+    await waitFor(() => expect(reconnects).toHaveLength(1))
+    expect(test()?.getAttribute("aria-busy")).toBe("true")
+    projections = [at("connecting", { kind: "connecting" }, "reconnecting")]
+    refreshHub()
+    await waitFor(() => expect(q("[data-detail-status]")?.textContent).toBe("正在连接工具"))
+    expect(test()?.getAttribute("aria-busy")).toBe("true")
+    settle()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(test()?.getAttribute("aria-busy")).toBe("true")
+    projections = [at("enabled", { kind: "connected", toolCount: 2 })]
+    refreshHub()
+    await waitFor(() => expect(q("[data-detail-status]")?.textContent).toBe("已启用"))
+    await waitFor(() => expect(test()?.getAttribute("aria-busy")).not.toBe("true"))
+  } finally {
+    api.toolPolicy = previous
+  }
+})
+
+// #2000(样张 #hub-stage-enabled):「工具」页是一张表 —— 工具 / 风险 / 权限,上面搜索工具与「全部工具」,下面「n / m 项」;
+// 风险只看服务端给工具的只读 / 破坏性提示,没给就不标。「调用记录」页列这个连接器在各对话里的调用,最新的在上:时间 · 工具 · 结果 · 用时。
+// 页签上面是工具数、本周调用(旁边七天走势)/ 平均用时 / 最近使用,工具表有「本周调用」一列 —— 调用的数都从同一份调用记录算,
+// 本周 = 今天和之前六天;工具名用服务端给的 title。
+test("#2000 the connector's 工具 page is a table with 风险 from the server's hints and a 权限 per tool; 调用记录 lists its calls newest first", async () => {
+  reset()
+  const entry = await realInstalledPackage(0)
+  const readiness = { auth: { kind: "authenticated" }, connection: { kind: "connected", toolCount: 4 }, loaded: "loaded" }
+  projections = [{ ...statusOf(entry.id, "enabled", { actions: ["reconnect", "details"], components: [mcpComponent("github", readiness)] }), readiness, displayName: "GitHub" }]
+  pathname = hrefFor.directory("/tmp/hub-project-control")
+  const digest = "sha256:" + "a".repeat(64)
+  const tool = (origin: string, name: string, annotations?: Record<string, boolean>, title?: string) => ({ identity: { source: "mcp", origin, name }, technicalId: `${origin}_${name}`, canonical: `mcp:${origin}:${name}`, authority: { kind: "not-asserted" }, bindingDigest: digest, effective: { state: "ask", action: "ask", reason: { kind: "default", class: "third-party-mcp" } }, newlyDiscovered: false, ...(annotations ? { annotations } : {}), ...(title ? { title } : {}) })
+  const service = (origin: string, tools: unknown[]) => ({ source: "mcp", origin, class: "third-party-mcp", authority: { kind: "not-asserted" }, bindingDigest: digest, tools })
+  const inventory = { version: 1, partition: { account: "anonymous", workspace: "prj_1" }, user: { status: "ok" }, managed: { status: "ok" }, classRecords: [], invalid: { count: 0, entries: [] }, services: [
+    service("github", [tool("github", "create_issue", { readOnlyHint: false, destructiveHint: false }), tool("github", "delete_repo", { destructiveHint: true }), tool("github", "get_me"), tool("github", "list_repos", { readOnlyHint: true }, "列出仓库")]),
+    service("context7", [tool("context7", "get-library-docs", { readOnlyHint: true })]),
+  ] }
+  const writes: unknown[] = []
+  const api = window.api as unknown as { toolPolicy: unknown }
+  const previous = api.toolPolicy
+  api.toolPolicy = { inventory: async () => ({ ok: true as const, inventory: structuredClone(inventory), capabilities: [] }), setRecord: async (input: { record: unknown }) => { writes.push(input.record); return { ok: true } }, removeRecord: async () => ({ ok: true }), reset: async () => ({ ok: true }) }
+  // 引擎里存着的调用:两段对话,夹着别的连接器与内置工具的调用(不该出现)。新的那段在昨天和三天前的中午,旧的那段在八天前
+  // (不在本周)。时刻都按本地日期定,七天走势每格是几次就是确定的。
+  const now = Date.now()
+  const today = new Date(now)
+  const day = (daysAgo: number, hour: number, minute = 0, second = 0) => new Date(today.getFullYear(), today.getMonth(), today.getDate() - daysAgo, hour, minute, second).getTime()
+  const old = day(8, 12)
+  const display = (origin: string, name: string) => ({ codepuppyDisplay: { identity: { source: "mcp", origin, name }, technicalId: `${origin}_${name}`, authority: { kind: "not-asserted" } } })
+  const call = (id: string, origin: string, name: string, status: "completed" | "error" | "running", at: number, ms?: number) => ({
+    type: "tool", id, name: `${origin}_${name}`,
+    state: status === "completed" ? { status, input: {}, content: [{ type: "text", text: "ok" }], metadata: display(origin, name) } : status === "error" ? { status, input: {}, error: { type: "unknown", message: "boom" }, metadata: display(origin, name) } : { status, input: {}, metadata: display(origin, name) },
+    time: { created: at - 50, ran: at, ...(ms === undefined ? {} : { completed: at + ms }) },
+  })
+  const assistant = (id: string, at: number, content: unknown[]) => ({ id, type: "assistant", time: { created: at }, agent: "build", model: { id: "m", providerID: "p" }, content })
+  engine.state.sessions = [
+    { id: "ses_old", time: { created: old - 86_400_000, updated: old + 3_600_000 }, location: { directory: "/tmp/hub-project-control" } },
+    { id: "ses_new", time: { created: day(3, 11), updated: day(1, 12, 1) }, location: { directory: "/tmp/hub-project-control" } },
+  ]
+  engine.state.messages = {
+    ses_old: [assistant("msg_o1", old, [call("c_o1", "github", "list_repos", "completed", old, 65_000), call("c_o2", "context7", "get-library-docs", "completed", old + 5_000, 300)])],
+    ses_new: [
+      assistant("msg_n1", day(3, 12), [call("c_n1", "github", "list_repos", "completed", day(3, 12), 900), { type: "tool", id: "c_n2", name: "read", state: { status: "completed", input: {}, content: [{ type: "text", text: "x" }] }, time: { created: day(3, 12, 1), completed: day(3, 12, 2) } }]),
+      assistant("msg_n2", day(1, 12), [call("c_n3", "github", "create_issue", "error", day(1, 12), 2_500), call("c_n4", "github", "get_me", "running", day(1, 12, 0, 30))]),
+    ],
+  }
+  try {
+    mount()
+    openPackageManagement(entry.id)
+    await waitFor(() => expect(q("[data-package-detail]")?.getAttribute("data-package-detail")).toBe(entry.id))
+    expect(qa('[data-package-detail] [role="tab"]').map((node) => node.textContent)).toEqual(["工具", "设置", "调用记录"])
+    // 工具:一张表,只列这个连接器自己的工具;风险按提示,没提示的不标。
+    await waitFor(() => expect(qa('[data-detail-tab="tools"] table.ui-table [data-tools-row]').map((node) => node.textContent)).toEqual(["create_issue", "delete_repo", "get_me", "列出仓库"]))
+    // 工具数(这个连接器自己的四个)/ 本周调用与七天走势(最早的在前,今天在最后)/ 平均用时(本周做完的那几次)/ 最近使用;
+    // 工具表多一列本周调用(八天前那次不算)。
+    await waitFor(() => expect(qa("[data-detail-figures] dt").map((node) => node.textContent)).toEqual(["工具", "本周调用", "平均用时", "最近使用"]))
+    expect(q('[data-detail-figure="tools"]')?.textContent).toBe("4")
+    expect(q('[data-detail-figure="week"]')?.textContent).toBe("3")
+    expect(q("[data-detail-figures] .ui-spark")?.getAttribute("aria-label")).toBe("最近 7 天每天的调用次数：0 · 0 · 0 · 1 · 0 · 2 · 0")
+    expect(q('[data-detail-figure="average"]')?.textContent).toBe("1.7 秒")
+    expect(q('[data-detail-figure="latest"]')?.textContent).toBe("昨天 12:00")
+    expect(qa('[data-detail-tab="tools"] th').map((node) => node.textContent)).toEqual(["工具", "风险", "本周调用", "权限"])
+    expect(qa('[data-detail-tab="tools"] [data-tools-calls]').map((node) => node.textContent)).toEqual(["1", "0", "1", "1"])
+    const row = (name: string) => q(`[data-tools-row="mcp:github:${name}"]`)!.closest("tr")!
+    expect(["create_issue", "delete_repo", "get_me", "list_repos"].map((name) => row(name).querySelector(".ui-risk")?.textContent ?? "")).toEqual(["中", "高", "", "低"])
+    expect(row("delete_repo").querySelector(".ui-select")?.textContent).toContain("询问")
+    expect(q('[data-detail-tab="tools"] .ui-table-bar')?.textContent).toContain("全部工具")
+    expect(q('[data-detail-tab="tools"] .ui-table-foot')?.textContent).toBe("4 / 4 项")
+    // 权限:改一行就写这一个工具的设置。
+    row("delete_repo").querySelector(".ui-select")!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }))
+    await waitFor(() => expect(qa("[role='option']").map((node) => node.textContent)).toEqual(["启用", "询问", "停用"]))
+    click(qa("[role='option']").find((node) => node.textContent === "停用") ?? null)
+    await waitFor(() => expect(writes).toEqual([{ selector: { level: "tool", canonical: "mcp:github:delete_repo" }, state: "disabled" }]))
+    // 搜索工具。
+    const search = q<HTMLInputElement>('[data-detail-tab="tools"] .ui-table-bar input[type="search"]')!
+    search.value = "repo"
+    search.dispatchEvent(new Event("input", { bubbles: true }))
+    await waitFor(() => expect(qa('[data-detail-tab="tools"] [data-tools-row]').map((node) => node.textContent)).toEqual(["delete_repo", "列出仓库"]))
+    expect(q('[data-detail-tab="tools"] .ui-table-foot')?.textContent).toBe("2 / 4 项")
+    // 调用记录:只有 GitHub 的调用,最新的在上。
+    const tab = qa('[data-package-detail] [role="tab"]').find((node) => node.textContent === "调用记录")!
+    for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) tab.dispatchEvent(new MouseEvent(type, { bubbles: true, button: 0 }))
+    await waitFor(() => expect(qa('[data-detail-tab="calls"] [data-call-tool]').map((node) => node.textContent)).toEqual(["get_me", "create_issue", "列出仓库", "列出仓库"]))
+    expect(qa('[data-detail-tab="calls"] [data-call-result]').map((node) => node.textContent)).toEqual(["进行中", "失败", "成功", "成功"])
+    expect(qa('[data-detail-tab="calls"] [data-call-duration]').map((node) => node.textContent)).toEqual(["", "2.5 秒", "0.9 秒", "1 分 5 秒"])
+    const times = qa('[data-detail-tab="calls"] [data-call-time]').map((node) => node.textContent ?? "")
+    expect(times[0]).toMatch(/^(今天|昨天) \d\d:\d\d$/)
+    expect(times[3]).toMatch(/^(昨天|\d\d-\d\d) \d\d:\d\d$/)
+  } finally {
+    api.toolPolicy = previous
+    engine.state.sessions = []
+    engine.state.messages = {}
+  }
+})
+
+// 审计 R2 #2/#3:「调用记录」只读详情所在项目里的对话 —— 别的项目装了同名连接器、指向别的服务,它的调用不算这个;
+// 离开这一页,正在读的那一次就停,不再往下读别的对话。
+test("#2000 R2 调用记录 reads only this project's conversations, and leaving the tab stops the read", async () => {
+  reset()
+  const entry = await realInstalledPackage(0)
+  const readiness = { auth: { kind: "authenticated" }, connection: { kind: "connected", toolCount: 1 }, loaded: "loaded" }
+  projections = [{ ...statusOf(entry.id, "enabled", { actions: ["reconnect", "details"], components: [mcpComponent("github", readiness)] }), readiness, displayName: "GitHub" }]
+  pathname = hrefFor.directory("/tmp/hub-project-control")
+  const api = window.api as unknown as { toolPolicy: unknown }
+  const previous = api.toolPolicy
+  const inventory = { version: 1, partition: { account: "anonymous", workspace: "prj_1" }, user: { status: "ok" }, managed: { status: "ok" }, classRecords: [], invalid: { count: 0, entries: [] }, services: [] }
+  api.toolPolicy = { inventory: async () => ({ ok: true as const, inventory: structuredClone(inventory), capabilities: [] }), setRecord: async () => ({ ok: true }), removeRecord: async () => ({ ok: true }), reset: async () => ({ ok: true }) }
+  const now = Date.now()
+  const call = (id: string, at: number) => ({ type: "tool", id, name: "github_list_repos", state: { status: "completed", input: {}, content: [{ type: "text", text: "ok" }], metadata: { codepuppyDisplay: { identity: { source: "mcp", origin: "github", name: "list_repos" }, technicalId: "github_list_repos", authority: { kind: "not-asserted" } } } }, time: { created: at - 10, ran: at, completed: at + 100 } })
+  const assistant = (id: string, at: number, content: unknown[]) => ({ id, type: "assistant", time: { created: at }, agent: "build", model: { id: "m", providerID: "p" }, content })
+  const session = (id: string, directory: string, updated: number) => ({ id, time: { created: updated - 1_000, updated }, location: { directory } })
+  const messageReads = () => engine.calls.filter((item) => /^\/api\/session\/[^/]+\/message$/.test(item.path)).map((item) => item.path.split("/")[3])
+  const sessionLists = () => engine.calls.filter((item) => item.path === "/api/session")
+  const tab = (label: string) => {
+    const node = qa('[data-package-detail] [role="tab"]').find((item) => item.textContent === label)!
+    for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) node.dispatchEvent(new MouseEvent(type, { bubbles: true, button: 0 }))
+  }
+  engine.state.sessions = [session("ses_other", "/tmp/other-project", now - 1_000), session("ses_here", "/tmp/hub-project-control", now - 5_000)]
+  engine.state.messages = { ses_other: [assistant("m_other", now - 2_000, [call("c_other", now - 2_000)])], ses_here: [assistant("m_here", now - 6_000, [call("c_here", now - 6_000)])] }
+  try {
+    mount()
+    openPackageManagement(entry.id)
+    await waitFor(() => expect(q("[data-package-detail]")?.getAttribute("data-package-detail")).toBe(entry.id))
+    const listsBefore = sessionLists().length
+    tab("调用记录")
+    await waitFor(() => expect(qa('[data-detail-tab="calls"] [data-call-tool]').map((node) => node.textContent)).toEqual(["list_repos"]))
+    expect(qa('[data-detail-tab="calls"] [data-call-time]')).toHaveLength(1)
+    // 清单里还没有这个连接器的服务:工具数不知道就不显示。
+    await waitFor(() => expect(qa("[data-detail-figures] dt").map((node) => node.textContent)).toContain("本周调用"))
+    expect(qa("[data-detail-figures] dt").map((node) => node.textContent)).not.toContain("工具")
+    expect(sessionLists().slice(listsBefore).map((item) => item.query.get("directory"))).toEqual(["/tmp/hub-project-control"])
+    expect(messageReads()).not.toContain("ses_other")
+    // 离开这一页:挂住的那段读完之后,不再往下读别的对话。
+    let release!: () => void
+    messageGates.ses_a = new Promise<void>((resolve) => (release = resolve))
+    engine.state.sessions = [session("ses_a", "/tmp/hub-project-control", now - 1_000), session("ses_b", "/tmp/hub-project-control", now - 3_000), session("ses_c", "/tmp/hub-project-control", now - 4_000)]
+    engine.state.messages = { ses_a: [assistant("m_a", now - 1_500, [call("c_a", now - 1_500)])], ses_b: [assistant("m_b", now - 3_500, [call("c_b", now - 3_500)])], ses_c: [assistant("m_c", now - 4_500, [call("c_c", now - 4_500)])] }
+    tab("工具")
+    tab("调用记录")
+    await waitFor(() => expect(messageReads()).toContain("ses_a"))
+    tab("工具")
+    release()
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(messageReads().filter((id) => id === "ses_b" || id === "ses_c")).toEqual([])
+  } finally {
+    api.toolPolicy = previous
+    delete messageGates.ses_a
+    engine.state.sessions = []
+    engine.state.messages = {}
+  }
+})
+
+test("#2000 left rail: four categories, an installed count, brand icons, and each item's tail read from the projection", async () => {
+  reset()
+  receipts = [receipt("mcp:git", "git", "mcp"), receipt("mcp:github", "github", "mcp"), receipt("mcp:blender-bridg-a91fcb0990", "blender-bridg-a91fcb0990", "mcp"), receipt("mcp:files", "files", "mcp")]
+  const ready = { auth: { kind: "not_required" }, connection: { kind: "connected", toolCount: 3 }, loaded: "loaded" }
+  const native = (name: string, displayName: string, state: string, operation?: string) => ({ ...statusOf(`mcp:${name}`, state, { operation, components: [mcpComponent(name, ready)] }), displayName, surface: "native" })
+  projections = [native("git", "Git", "inapplicable"), native("github", "GitHub", "enabled"), native("blender-bridg-a91fcb0990", "Blender Bridge", "needs_auth"), native("files", "Files", "enabled", "reconnecting")]
+  mount("connectors")
+  const { ExtensionsSidebar } = await import("../src/renderer/features/extensions/index")
+  const side = document.createElement("div")
+  side.id = "sidebar-host"
+  document.body.append(side)
+  disposals.push(render(() => createComponent(ExtensionsSidebar, { projectDir: "/work/app", onSearch: () => {} }), side))
+  const item = (label: string) => qa('#sidebar-host section[aria-label="已安装"] .cs-item').find((row) => row.querySelector(".lbl")?.textContent === label)
+  await waitFor(() => expect(item("Blender Bridge")?.querySelector("[data-rail-status]")?.textContent).toBe("需要登录"))
+  // 四类货架(样张 #shell-hub):连接器 / 技能 / 助手 / 扩展包,分类上不挂数字;已安装段头带数量。
+  expect(qa("#sidebar-host .cs-item .lbl").slice(0, 4).map((node) => node.textContent)).toEqual(["连接器", "技能", "助手", "扩展包"])
+  expect(q('#sidebar-host [data-installed-count]')?.textContent).toBe("4")
+  // 内部服务名不出现;已启用只有绿点(不写字);只有正在被操作的那一条转圈。
+  expect(q("#sidebar-host")?.textContent).not.toContain("blender-bridg-a91fcb0990")
+  expect(item("GitHub")?.querySelector("[data-rail-status='enabled'] .ui-status.only")).toBeInstanceOf(Element)
+  expect(item("GitHub")?.querySelector("svg.brand, [data-brand], .ui-brand, svg")).toBeInstanceOf(Element)
+  expect(item("Git")?.querySelector("[data-rail-status]")?.textContent).toBe("这个文件夹不是 Git 仓库")
+  expect(qa("#sidebar-host .spin").length).toBe(1)
+  expect(item("Files")?.querySelector(".spin")).toBeInstanceOf(Element)
+  // 读不到已安装列表 ⇒ 原地给「重试」。
+  const previous = window.api.ext.listInstalls
+  let attempts = 0
+  Object.assign(window.api.ext, { listInstalls: async () => { attempts++; if (attempts === 1) throw new Error("fixture: unreadable"); return { global: receipts, project: projectReceipts, warnings: [] } } })
+  try {
+    const failing = document.createElement("div")
+    failing.id = "sidebar-failing"
+    document.body.append(failing)
+    disposals.push(render(() => createComponent(ExtensionsSidebar, { projectDir: "/work/app", onSearch: () => {} }), failing))
+    await waitFor(() => expect(q("#sidebar-failing")?.textContent).toContain("读不到已安装列表"))
+    const retry = qa("#sidebar-failing button").find((node) => node.textContent === "重试")
+    expect(retry).toBeInstanceOf(HTMLButtonElement)
+    click(retry!)
+    await waitFor(() => expect(q("#sidebar-failing")?.textContent).not.toContain("读不到已安装列表"))
+  } finally {
+    Object.assign(window.api.ext, { listInstalls: previous })
+  }
+})
+
+
+test("#2000 install: only the clicked card shades with 正在安装; a missing key opens the key dialog over the catalog; cancel leaves 待配置 + 填写密钥", async () => {
+  reset()
+  const sample = catalogFixture().usable.find(item => item.manifest.id === "package:github-official")!.manifest
+  const viewOf = (catalogId: string, displayName: string): CatalogPackageViewV1 => ({
+    catalogId,
+    verdict: "compatible",
+    action: packageActionForReason("package-prerequisite-required"),
+    components: [{ componentId: catalogId.replace("package:", "mcp:"), role: "root", required: true, included: true, skipReasonCode: null }],
+    prerequisites: { status: "required-action", items: [{ prerequisiteId: `${catalogId.replace("package:", "mcp:")}#TOKEN`, label: "TOKEN", required: true }] },
+    presentation: { ...sample.presentation, displayName, description: sample.description ?? "", version: sample.version! },
+  })
+  remoteCatalog = { source: "remote", catalog: { version: (bundledCatalog as { version: string }).version, entries: (bundledCatalog as { entries: unknown[] }).entries, packages: [viewOf("package:github-official", "GitHub"), viewOf("package:other-tool", "Other Tool")] } }
+  projections = []
+  let release!: () => void
+  installPending = new Promise((resolve) => (release = resolve))
+  mount("connectors")
+  const card = (id: string) => q(`[data-package-card='${id}']`)
+  await waitFor(() => expect(card("package:other-tool")).toBeInstanceOf(HTMLElement))
+  // 样张 #hub-stage-install:装上的那一张留在目录里它原来的位置,不挪去别的组。
+  const placeOf = (id: string) => { const node = q(`[data-package-card='${id}'], [data-installed-package='${id}']`)!; return [node.closest("[data-group]")?.getAttribute("data-group"), [...node.parentElement!.children].indexOf(node)] }
+  const before = placeOf("package:github-official")
+  click(q("button[data-iact]", card("package:github-official")!))
+  await waitFor(() => expect(calls.installPackage).toEqual(["package:github-official"]))
+  // 只有被点的那一张进入安装:加深底色,按钮的位置是「正在安装」。
+  await waitFor(() => expect(card("package:github-official")?.hasAttribute("data-busy")).toBe(true))
+  expect(q("[data-installing]", card("package:github-official")!)?.textContent).toBe("正在安装")
+  expect(card("package:other-tool")?.hasAttribute("data-busy")).toBe(false)
+  expect(q("[data-installing]", card("package:other-tool")!)).toBeNull()
+  expect(q("button[data-iact]", card("package:other-tool")!)).toBeInstanceOf(HTMLButtonElement)
+  // main 装好:缺密钥(投影 needs_config)。
+  installedPackages = [{ packageId: "package:github-official", installedGraphDigest: "sha256:" + "d".repeat(64), displayName: "GitHub", rootComponentName: "github", version: "1.0.0", origin: "catalog", desiredState: "enabled", components: [{ componentId: "mcp:github-official", kind: "mcp", name: "github", required: true, desiredState: "enabled" }] }]
+  const missing = { auth: { kind: "needs_api_key", missingKeys: [{ id: "mcp:github-official#TOKEN", label: "TOKEN" }] }, connection: { kind: "not_applicable" }, loaded: "loaded" }
+  projections = [{ ...statusOf("package:github-official", "needs_config", { actions: ["configure", "get_api_key"], components: [mcpComponent("github", missing)] }), readiness: missing, displayName: "GitHub" }]
+  release()
+  // 密钥框开在目录之上:不跳到管理页。
+  await waitFor(() => expect(q("[data-stage-api-key='package:github-official']")).toBeInstanceOf(HTMLElement))
+  expect(document.body.textContent).toContain("配置 GitHub 密钥")
+  expect(q("[data-stage-api-key] input[type='password']")).toBeInstanceOf(HTMLInputElement)
+  expect(q("[data-package-detail]")).toBeNull()
+  expect(card("package:other-tool")).toBeInstanceOf(HTMLElement)
+  // 取消:落到「待配置」,「填写密钥」就在卡上。
+  click(q("[data-stage-cancel]"))
+  await waitFor(() => expect(q("[data-stage-api-key]")).toBeNull())
+  const row = () => q("[data-installed-package='package:github-official']")
+  await waitFor(() => expect(q("[data-status-word]", row()!)?.textContent).toBe("待配置"))
+  expect(q("[data-package-stage-action='configure']", row()!)?.textContent).toBe("填写密钥")
+  expect(placeOf("package:github-official")).toEqual(before)
+  expect(q("[data-group='installed']")).toBeNull()
+  click(q("[data-package-stage-action='configure']", row()!))
+  await waitFor(() => expect(q("[data-stage-api-key='package:github-official']")).toBeInstanceOf(HTMLElement))
+  expect(q("[data-package-detail]")).toBeNull()
+})
+
+// 样张 #shell-hub / #hub-stage-install:连接器页只有目录分组;目录里列着的已装项在它的分类里原位显示(名称、状态与 ⋯),
+// 目录里没有位置的(自己添加的)才在「已安装」组里。
+test("#2000 an installed catalog connector stays in its catalog group; only what the catalog does not list sits under 已安装", async () => {
+  reset()
+  receipts = twoConnectors()
+  mount("connectors")
+  const groupOf = (selector: string) => q(selector)?.closest("[data-group]")?.getAttribute("data-group")
+  await waitFor(() => expect(q("[data-installed-row='mcp:markitdown']")).toBeInstanceOf(HTMLElement))
+  expect(groupOf("[data-installed-row='mcp:markitdown']")).toBe("office")
+  expect(q("[data-entry='mcp:markitdown']")).toBeNull()
+  expect(q("[data-installed-row='mcp:markitdown'] [data-more]")).toBeInstanceOf(HTMLElement)
+  expect(groupOf("[data-installed-row='mcp:notes-mcp']")).toBe("installed")
+  expect(qa("[data-group='installed'] [data-installed-row]").map((node) => node.getAttribute("data-installed-row"))).toEqual(["mcp:notes-mcp"])
+})
+
+// #2000 UX-13:「系统」里的确认与编辑都在应用内的对话框里,不弹系统框;出厂技能都显示中文名。
+test("#2000 built-ins: disabling build and restoring defaults ask in an in-app dialog, overrides edit in a dialog, factory skills have plain names", async () => {
+  reset()
+  factorySkillIds = ["skill-creator", "codepuppy-diagnostics"]
+  builtinConfirm = ["build"]
+  const nativeConfirms: unknown[] = []
+  const originalConfirm = window.confirm
+  window.confirm = ((message?: string) => {
+    nativeConfirms.push(message)
+    return true
+  }) as typeof window.confirm
+  try {
+    mount("skills")
+    click(q("[data-segment='system']"))
+    await waitFor(() => expect(q("[data-factory-skill='codepuppy-diagnostics']")).toBeInstanceOf(HTMLElement))
+    expect(q("[data-factory-skill='codepuppy-diagnostics'] b")!.textContent).toBe("故障诊断")
+    expect(q("[data-factory-skill='skill-creator'] b")!.textContent).toBe("技能创建助手")
+
+    // 命令「自定义」:对话框里写模板,保存才写治理。
+    await waitFor(() => expect(q("[data-builtin-command='init']")).toBeInstanceOf(HTMLElement))
+    await openMenu(q("[data-builtin-command='init'] [data-more]"))
+    click(q("[data-menu-item='override']"))
+    await waitFor(() => expect(q('.ui-dialog textarea')).toBeInstanceOf(HTMLElement))
+    expect(q('.ui-dialog')!.textContent).toContain("自定义 /init")
+    const area = q<HTMLTextAreaElement>('.ui-dialog textarea')!
+    area.value = "整理这个项目的说明"
+    area.dispatchEvent(new Event("input", { bubbles: true }))
+    click(q('.ui-dialog [data-gov-save]'))
+    await waitFor(() => expect(calls.builtinApply).toHaveLength(1))
+    expect((calls.builtinApply[0] as { commands: { override: Record<string, unknown> } }).commands.override.init).toEqual({ template: "整理这个项目的说明" })
+    await waitFor(() => expect(q('.ui-dialog')).toBeNull())
+
+    // 停用 build:先在应用内问,点「禁用」才写治理(并带上已确认)。
+    click(q("[data-tab='agents']"))
+    click(q("[data-segment='system']"))
+    await waitFor(() => expect(q("[data-builtin-agent='build']")).toBeInstanceOf(HTMLElement))
+    await openMenu(q("[data-builtin-agent='build'] [data-more]"))
+    click(q("[data-menu-item='disable']"))
+    await waitFor(() => expect(q('.ui-dialog')).toBeInstanceOf(HTMLElement))
+    expect(q('.ui-dialog')!.textContent).toContain("禁用 build？")
+    expect(calls.builtinApply).toHaveLength(1)
+    const confirmIn = () => [...document.querySelectorAll<HTMLButtonElement>('.ui-dialog button')].find((button) => button.textContent === "禁用" || button.textContent === "恢复默认设置")
+    click(confirmIn()!)
+    await waitFor(() => expect(calls.builtinApply).toHaveLength(2))
+    expect((calls.builtinApply[1] as { agents: { disable: string[] } }).agents.disable).toEqual(["build"])
+    expect(calls.builtinConfirmed[1]).toBe(true)
+    await waitFor(() => expect(q('.ui-dialog')).toBeNull())
+
+    // 恢复默认:同样在应用内问。
+    click([...document.querySelectorAll<HTMLButtonElement>(".codepuppy-gov-bar button")].find((button) => button.textContent === "恢复默认设置")!)
+    await waitFor(() => expect(q('.ui-dialog')!.textContent).toContain("恢复全部内置功能的默认设置？"))
+    expect(calls.builtinReset).toBe(0)
+    click(confirmIn()!)
+    await waitFor(() => expect(calls.builtinReset).toBe(1))
+    expect(nativeConfirms).toEqual([])
+  } finally {
+    window.confirm = originalConfirm
+  }
+})
+
+// #2000 UX-13:管理页上重连没成说「没有连上」,不说成授权失败;「复制诊断码」复制后在按钮上回一句;助手详情不露英文枚举。
+test("#2000 detail: a failed 重连 says it could not connect, 复制诊断码 confirms on the button, agent facts are plain words", async () => {
+  reset()
+  const entry = await realInstalledPackage(0)
+  const disconnected = { auth: { kind: "authenticated" }, connection: { kind: "disconnected", canReconnect: true }, loaded: "loaded" }
+  projections = [{ ...statusOf(entry.id, "authorized_disconnected", { actions: ["reconnect", "reauthorize"], components: [mcpComponent("github", disconnected)] }), readiness: disconnected, displayName: "GitHub" }]
+  reconnectOk = false
+  const copiedTexts: string[] = []
+  const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard")
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (text: string) => void copiedTexts.push(text) } })
+  try {
+    mount()
+    await managePackage(entry.id)
+    const reconnect = () => q<HTMLButtonElement>('[data-stage-row="tools"] [data-stage-action="reconnect"]')
+    await waitFor(() => expect(reconnect()).toBeInstanceOf(HTMLButtonElement))
+    click(reconnect())
+    await waitFor(() => expect(q("[data-stage-error]")?.textContent).toBe("没有连上，请稍后再试"))
+    expect(document.body.textContent).not.toContain("登录没有完成")
+
+    const rejected = { auth: { kind: "client_config_error", code: "unrecognized_client_id", message: "client not registered" }, connection: { kind: "not_applicable" }, loaded: "loaded" }
+    projections = [{ ...statusOf(entry.id, "error", { actions: ["reset_auth", "retry", "copy_diagnostic"], components: [mcpComponent("github", rejected)] }), readiness: rejected, displayName: "GitHub" }]
+    refreshHub()
+    const copy = () => q<HTMLButtonElement>('[data-stage-action="copy_diagnostic"]')
+    await waitFor(() => expect(copy()?.textContent).toBe("复制诊断码"))
+    click(copy())
+    await waitFor(() => expect(copy()?.textContent).toBe("诊断码已复制"))
+    expect(copiedTexts).toEqual(["unrecognized_client_id: client not registered"])
+  } finally {
+    if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard)
+    else delete (navigator as { clipboard?: unknown }).clipboard
+  }
+
+  // 助手详情:模式与权限动作是中文词。
+  reset()
+  mount("agents")
+  await waitFor(() => expect(q("[data-own-agent='docs-writer']")).toBeInstanceOf(HTMLElement))
+  click(q("[data-own-agent='docs-writer']"))
+  await waitFor(() => expect(document.body.textContent).toContain("由其它助手调用"))
+  expect(document.body.textContent).not.toContain("subagent")
+  expect(document.body.textContent).toContain("每次使用前问你")
+  expect([...document.querySelectorAll("[data-action]")].map((node) => node.textContent)).not.toContain("ask")
+})
+
+// #2000(Gemini UX-01):在技能 / 助手页搜索,本页已装的条目和「系统」里的出厂技能(按中文名)仍能搜到;跨页结果照旧接在下面。
+test("#2000 search lists this page's installed, catalog and built-in matches first, by their shown names; other pages and sources follow", async () => {
+  reset()
+  receipts = [receipt("skill:conventional-commits", "conventional-commits", "skill")]
+  inventoryRows = [inventoryRow("skill:conventional-commits", "conventional-commits", "skill", "enabled")]
+  factorySkillIds = ["skill-creator", "codepuppy-diagnostics"]
+  const previous = window.api.ext.sourcesSearch
+  Object.assign(window.api.ext, { sourcesSearch: async (query: string) => ({ searchId: "page-search", query, sources: [], candidates: [] }) })
+  try {
+    mount("skills")
+    await waitFor(() => expect(q("[data-installed-row='skill:conventional-commits']")).toBeInstanceOf(HTMLElement))
+    const input = q<HTMLInputElement>('input[type="search"]')!
+    expect(input.placeholder).toBe("搜索技能")
+    const search = (query: string) => { input.value = query; input.dispatchEvent(new Event("input", { bubbles: true })) }
+    search("conventional")
+    await waitFor(() => expect(q("[data-page-search-results='skills'] [data-installed-row='skill:conventional-commits']")).toBeInstanceOf(HTMLElement))
+    // 本页的结果排在各来源的结果之前。
+    await waitFor(() => expect(q("[data-source-results]")).toBeInstanceOf(HTMLElement))
+    expect(q("[data-page-search-results]")!.compareDocumentPosition(q("[data-source-results]")!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    // 目录里这一页的条目。
+    const catalogSkill = (bundledCatalog as { entries: { id: string; type: string; name: string; displayName: string }[] }).entries.find((entry) => entry.type === "skill" && entry.id !== "skill:conventional-commits" && !factorySkillIds.includes(entry.name))!
+    search(catalogSkill.displayName)
+    await waitFor(() => expect(q(`[data-page-search-results='skills'] [data-entry='${catalogSkill.id}']`)).toBeInstanceOf(HTMLElement))
+    // 「系统」里应用自带的命令。
+    search("init")
+    await waitFor(() => expect(q("[data-builtin-search] [data-builtin-command='init']")).toBeInstanceOf(HTMLElement))
+    expect(q("[data-builtin-command='review']")).toBeNull()
+    expect(q(".codepuppy-gov-bar")).toBeNull()
+    search("故障")
+    await waitFor(() => expect(q("[data-page-search-results='skills'] [data-factory-skill='codepuppy-diagnostics'] b")?.textContent).toBe("故障诊断"))
+    expect(q("[data-installed-row='skill:conventional-commits']")).toBeNull()
+    await Bun.sleep(300) // the source query is debounced by 250 ms; a page match is a match, not 「没有匹配」.
+    expect(document.body.textContent).not.toContain(zh["codepuppy.ext.sourceNoMatches"])
+    // 助手页:自建助手在本页的结果里,只列一次。
+    click(q("[data-tab='agents']"))
+    search("docs")
+    await waitFor(() => expect(qa("[data-own-agent='docs-writer']")).toHaveLength(1))
+    expect(q("[data-page-search-results='agents'] [data-own-agent='docs-writer']")).toBeInstanceOf(HTMLElement)
+    expect(input.placeholder).toBe("搜索助手")
+    // 「系统」里应用自带的助手。
+    search("build")
+    await waitFor(() => expect(q("[data-builtin-search] [data-builtin-agent='build']")).toBeInstanceOf(HTMLElement))
+  } finally { Object.assign(window.api.ext, { sourcesSearch: previous }) }
+})
+
+// Codex 审查 #2000-2:同一个包装在所有项目(已就绪)与当前项目(缺密钥)—— 点项目那一行的「填写密钥」,对话框为项目那一份打开,存进那一份。
+test("#2000 填写密钥 on the current project's copy opens the key dialog for that copy, not the ready all-projects copy", async () => {
+  reset()
+  pathname = hrefFor.directory("/work/app")
+  const hash = "a".repeat(64)
+  const base = { installedGraphDigest: "sha256:" + "d".repeat(64), displayName: "GitHub", rootComponentName: "github", version: "1.0.0", origin: "catalog" as const, desiredState: "enabled" as const, components: [{ componentId: "mcp:github-official", kind: "mcp" as const, name: "github", required: true, desiredState: "enabled" as const }] }
+  installedPackages = [{ ...base, packageId: "package:github-official" }, { ...base, packageId: "package:github-official", effect: { kind: "project", projectPath: "/work/app", projectPathHash: hash } }]
+  const ready = { auth: { kind: "not_required" }, connection: { kind: "connected", toolCount: 3 }, loaded: "loaded" }
+  const missing = { auth: { kind: "needs_api_key", missingKeys: [{ id: "mcp:github-official#TOKEN", label: "TOKEN" }] }, connection: { kind: "not_applicable" }, loaded: "loaded" }
+  projections = [
+    { ...statusOf("package:github-official", "enabled", { actions: ["reconnect", "details"], components: [mcpComponent("github", ready)] }), readiness: ready, displayName: "GitHub" },
+    { ...statusOf("package:github-official", "needs_config", { actions: ["configure", "get_api_key"], components: [mcpComponent("github", missing)] }), scopeKey: hash, readiness: missing, displayName: "GitHub" },
+  ]
+  mount("connectors")
+  const configure = () => q<HTMLButtonElement>("[data-installed-package='package:github-official'] [data-package-stage-action='configure']")
+  await waitFor(() => expect(configure()).toBeInstanceOf(HTMLButtonElement))
+  click(configure())
+  await waitFor(() => expect(q("[data-stage-api-key='package:github-official']")).toBeInstanceOf(HTMLElement))
+  const input = q<HTMLInputElement>("[data-stage-api-key] input")!
+  input.value = "tok-project"
+  input.dispatchEvent(new Event("input", { bubbles: true }))
+  await waitFor(() => expect(q<HTMLButtonElement>("[data-stage-save]")?.disabled).toBe(false))
+  q<HTMLButtonElement>("[data-stage-save]")!.click()
+  await waitFor(() => expect(credentialSaves).toHaveLength(1))
+  expect(credentialSaves[0]).toMatchObject({ packageId: "package:github-official", scopeKey: hash })
+})
+
+// Codex 审查 #2000-3:自己加的连接器(目录里没有)启动失败 —— 行上不能是点了没反应的「查看」,而是投影给的「重试」,点了真的重启。
+test("#2000 a connector the user added (not in the catalog) that failed to start offers 重试, which restarts it", async () => {
+  reset()
+  receipts = [receipt("mcp:my-server", "my-server", "mcp")]
+  mcpStates["my-server"] = { status: "failed", error: "[codepuppy:spawn_failed] exited" }
+  const failed = { auth: { kind: "not_required" }, connection: { kind: "not_applicable" }, loaded: "failed" }
+  projections = [{ ...statusOf("mcp:my-server", "error", { actions: ["details", "retry"], components: [mcpComponent("my-server", failed)] }), readiness: failed, displayName: "my-server", surface: "native" }]
+  mount()
+  const row = () => q("[data-installed-row='mcp:my-server']")!
+  const button = () => q<HTMLButtonElement>("[data-managed-action]", row())
+  await waitFor(() => expect(button()?.textContent).toBe("重试"))
+  expect(q("[data-status-word]", row())?.textContent).toBe("未能启用")
+  click(button())
+  await waitFor(() => expect(reconnects).toEqual([{ packageId: "mcp:my-server", scopeKey: "" }]))
 })

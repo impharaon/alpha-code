@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto"
+import { fileSha256 } from "@opencode/util/codepuppy-file-digest"
 import { accessSync, constants, readFileSync, realpathSync } from "node:fs"
 import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import { DOCUMENT_ASSET_BUILD_DIR, OFFICE_RUNTIME_BUILD_DIR, officePythonPath } from "./document-build-paths"
@@ -25,7 +25,8 @@ export function readDocumentAssets(root: string): DocumentAssets {
     const inside = relative(canonical, actual)
     if (isAbsolute(inside) || inside === ".." || inside.startsWith(`..${sep}`))
       throw new Error(`document asset escaped resources: ${file.path}`)
-    if (createHash("sha256").update(readFileSync(actual)).digest("hex") !== file.sha256)
+    // #2000 F7: hashed once per file version, not on every projection (593 files, 82 MB).
+    if (fileSha256(actual) !== file.sha256)
       throw new Error(`document asset digest mismatch: ${file.path}`)
   }
   for (const required of [

@@ -209,6 +209,33 @@ describe("Settings typed adapter", () => {
     ).toEqual({ ok: true })
   })
 
+  test("#2000 models.newChat: empty (auto) or provider/model; anything else is refused", () => {
+    const adapter = createSettingsAdapter(file)
+    for (const newChat of ["", "codepuppy/claude-fable-5", "openrouter-byok/anthropic/claude"])
+      expect(adapter.validate({ ...settings(), models: { newChat } }), newChat).toEqual({ ok: true })
+    for (const newChat of ["claude", "/claude", "codepuppy/", "code puppy/x", 3])
+      expect(adapter.validate({ ...settings(), models: { newChat } }), String(newChat)).toEqual({ ok: false, code: "invalid-input" })
+    expect(adapter.validate({ ...settings(), models: { newChat: "", extra: true } })).toEqual({ ok: false, code: "invalid-input" })
+  })
+
+  test("#2000 general.openFilesWith: empty (系统默认) or a known editor's bundle id; anything else is refused", () => {
+    const adapter = createSettingsAdapter(file)
+    expect(settings().general.openFilesWith).toBe("")
+    for (const openFilesWith of ["", "com.microsoft.VSCode", "dev.zed.Zed"])
+      expect(adapter.validate({ ...settings(), general: { ...settings().general, openFilesWith } }), openFilesWith).toEqual({ ok: true })
+    for (const openFilesWith of ["com.apple.Terminal", "Visual Studio Code", 1])
+      expect(adapter.validate({ ...settings(), general: { ...settings().general, openFilesWith } }), String(openFilesWith)).toEqual({ ok: false, code: "invalid-input" })
+  })
+
+  test("#2000 memory.maxItems: a whole number from 1 to 40 (default 5); anything else is refused", () => {
+    const adapter = createSettingsAdapter(file)
+    expect(settings().memory.maxItems).toBe(5)
+    for (const maxItems of [1, 5, 40])
+      expect(adapter.validate({ ...settings(), memory: { inject: true, maxItems } }), String(maxItems)).toEqual({ ok: true })
+    for (const maxItems of [0, 41, 2.5, "5", null])
+      expect(adapter.validate({ ...settings(), memory: { inject: true, maxItems } }), String(maxItems)).toEqual({ ok: false, code: "invalid-input" })
+  })
+
   test("save is durable before success and a child process reopens the authoritative value", () => {
     writeAuthority(file, undefined, { unrelated: { preserved: true } })
     const first = createSettingsAdapter(file)

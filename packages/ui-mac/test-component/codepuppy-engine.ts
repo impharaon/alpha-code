@@ -288,6 +288,11 @@ export type Running = {
   /** main 在 `onBeforeSendHeaders` 里给 renderer 发往引擎源的请求补的那个 `Authorization` 值。 */
   authorization: string
   close: () => Promise<void>
+  /**
+   * #2000:本台引擎的连接器收敛 —— 与生产 main 一样整台只有这一份(ext-ipc.ts 的 runManagedMcp),同名的轮次在它里面一轮接一轮;
+   * 用例的启用 / 停用 / 重连都经它,不另起一份(另起的两份各自排队,旧的一轮会在新的一轮之后落地)。没有托管连接器的宿主没有它。
+   */
+  converge?: (names: readonly string[], directory?: string, options?: { restart?: boolean }) => Promise<unknown[]>
 }
 
 /** 准备一台 Code Puppy 的嵌入式引擎;`start()` 可以在同一个库与配置上起多次(停掉之后再起 = 重启)。 */
@@ -434,6 +439,7 @@ export function codepuppyEngine(options: HostOptions) {
     // 见 locationReadyListeners:引擎接上时与之后每个 Location 就绪时,收敛本台装的连接器,不等结果(生产 main 也不等)。进程里同一时刻只有
     // 一份包账本;它不是本台的(多台宿主的用例换过账本)就不收敛 —— main 只收敛自己的账本。
     let onLocationReady: (() => void) | undefined
+    let converged: Running["converge"]
     const managed = Object.keys(definitions)
     if (managed.length) {
       const { createManagedMcpConvergence } = await import("../src/main/package-mcp-activation")
@@ -444,6 +450,7 @@ export function codepuppyEngine(options: HostOptions) {
         userDataPath: () => userData,
         credentialsPublished: async () => {},
       })
+      converged = converge
       onLocationReady = () => {
         try { packagesStore(userData) } catch { return }
         void converge(managed).catch(() => undefined)
@@ -460,6 +467,7 @@ export function codepuppyEngine(options: HostOptions) {
         if (onLocationReady) locationReadyListeners.delete(onLocationReady)
         return engine.close()
       },
+      ...(converged ? { converge: converged } : {}),
     }
   }
   return { start, reinject, slot, projectDirectory: slot.projectDirectory, userData, injection, explicit, content }

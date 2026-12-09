@@ -2,6 +2,7 @@
 import { describe, expect, test } from "bun:test"
 import {
   checkSelectedModel,
+  preferredModelRef,
   preflightBlockReason,
   resolveDefaultModel,
   type ModelResolveCtx,
@@ -309,4 +310,40 @@ describe("preflightBlockReason(发送前最后一道)", () => {
   test("catalog 未知(platformProviderId null)→ 平台判定不误伤", () => {
     expect(preflightBlockReason(proxyModel, pctx({ platformProviderId: null, hasConfiguredByok: true }))).toBeNull()
   })
+})
+
+describe("#2000 新对话默认模型(设置 models.newChat):自动默认之前先看它", () => {
+  const usable = { loggedIn: true, accountUsable: true, engineModels: [...engineWithProxy, ...engineWithDs], configuredProviders: ["deepseek"] }
+  test("设了平台模型且能用 → 用它,不用目录声明的默认", () => {
+    expect(resolveDefaultModel(ctx({ ...usable, preferred: { providerID: PLATFORM, id: "claude-fable-5" } }))).toEqual({
+      kind: "model",
+      model: { providerID: PLATFORM, id: "claude-fable-5", name: "Claude Fable 5", variants: ["高"] },
+    })
+  })
+  test("设了自带密钥的模型且引擎已注册 → 用它", () => {
+    expect(resolveDefaultModel(ctx({ ...usable, preferred: dsModel }))).toEqual({
+      kind: "model",
+      model: { providerID: "deepseek", id: "deepseek-chat", name: "deepseek-chat", variants: [] },
+    })
+  })
+  test("没设 → 与原来一样落到目录声明的平台默认", () => {
+    expect(resolveDefaultModel(ctx({ ...usable, preferred: null }))).toMatchObject({ kind: "model", model: { id: "deepseek-v4-flash" } })
+    expect(resolveDefaultModel(ctx({ ...usable }))).toMatchObject({ kind: "model", model: { id: "deepseek-v4-flash" } })
+  })
+  test("设的模型此刻用不了(没注册 / 没登录 / 账户确定不可用)→ 照原来的链降级", () => {
+    expect(resolveDefaultModel(ctx({ ...usable, preferred: { providerID: "gone", id: "x" } }))).toMatchObject({ model: { id: "deepseek-v4-flash" } })
+    const platform = { providerID: PLATFORM, id: "claude-fable-5" }
+    expect(resolveDefaultModel(ctx({ ...usable, loggedIn: false, preferred: platform }))).toMatchObject({ model: { id: "deepseek-chat" } })
+    expect(resolveDefaultModel(ctx({ ...usable, accountUsable: false, accountVerified: true, preferred: platform }))).toMatchObject({ model: { id: "deepseek-chat" } })
+  })
+  test("设的是平台模型而账户现值还没回来 → 先等,不抢先落到自带密钥的默认", () => {
+    const platform = { providerID: PLATFORM, id: "claude-fable-5" }
+    expect(resolveDefaultModel(ctx({ ...usable, accountUsable: false, accountVerified: false, preferred: platform }))).toEqual({ kind: "wait" })
+  })
+})
+
+test("#2000 设置里的写法 → 模型引用;空串或写法不对 = 没设", () => {
+  expect(preferredModelRef("codepuppy/claude-fable-5")).toEqual({ providerID: "codepuppy", id: "claude-fable-5" })
+  expect(preferredModelRef("openrouter-byok/anthropic/claude")).toEqual({ providerID: "openrouter-byok", id: "anthropic/claude" })
+  for (const value of ["", undefined, "/x", "x/"]) expect(preferredModelRef(value)).toBeNull()
 })

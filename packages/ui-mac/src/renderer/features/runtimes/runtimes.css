@@ -2,3 +2,5 @@
 .cp-runtime__desc { display: flex; flex-direction: column; gap: var(--a-space-1); }
 .cp-num { font-variant-numeric: tabular-nums; }
 .cp-dim { color: var(--a-text-tertiary); }
+.cp-runtime__version { display: flex; align-items: flex-start; gap: var(--a-space-3); padding: 14px 16px; }
+.cp-runtime__version .ui-kvlist { flex: 1; }

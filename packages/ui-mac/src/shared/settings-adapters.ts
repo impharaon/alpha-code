@@ -14,6 +14,8 @@ export type CodePuppySettings = {
     editToolPartsExpanded: boolean
     showSessionProgressBar?: boolean
     showCustomAgents: boolean
+    /** 打开代码 / 文本文件用的编辑器 bundle id(`shared/editor-apps.ts`);空串 = 系统默认。 */
+    openFilesWith: string
     mobileTitlebarPosition: "top" | "bottom"
     newLayoutDesigns?: boolean
     layoutTransitionEligible?: boolean
@@ -35,6 +37,16 @@ export type CodePuppySettings = {
     permissions: boolean
     errors: boolean
   }
+  /** #2000 样张 #settings-memory-storage:长期记忆带不带进对话(关了 main 把带入的那份写空)。 */
+  memory: {
+    inject: boolean
+    /** 每次对话最多带入几条(1–40);main 写进渲染目录的 limit.json,ext 读时按它截。 */
+    maxItems: number
+  }
+  /** #2000 样张 #settings-models-byok:新对话默认模型,`服务商 id/模型 id`;空 = 自动(平台声明的默认)。 */
+  models: {
+    newChat: string
+  }
   sounds: {
     agentEnabled: boolean
     agent: string
@@ -49,7 +61,8 @@ export const CODEPUPPY_SETTINGS_DEFAULTS: CodePuppySettings = {
   general: {
     autoSave: true,
     releaseNotes: true,
-    followup: "steer",
+    // #2000 样张 #shell-settings:「回答进行中继续发送」默认排队。
+    followup: "queue",
     showFileTree: false,
     showNavigation: false,
     showSearch: false,
@@ -60,6 +73,7 @@ export const CODEPUPPY_SETTINGS_DEFAULTS: CodePuppySettings = {
     editToolPartsExpanded: false,
     showSessionProgressBar: true,
     showCustomAgents: false,
+    openFilesWith: "",
     mobileTitlebarPosition: "top",
     // #1476:上游「Introducing tabs」推广卡不显示(主进程设置适配器同样把它钉为 false)。
     shouldDisplayTabsToast: false,
@@ -74,6 +88,14 @@ export const CODEPUPPY_SETTINGS_DEFAULTS: CodePuppySettings = {
   permissions: {
     autoApprove: false,
   },
+  memory: {
+    inject: true,
+    maxItems: 5,
+  },
+  models: {
+    newChat: "",
+  },
+
   notifications: {
     agent: true,
     permissions: true,

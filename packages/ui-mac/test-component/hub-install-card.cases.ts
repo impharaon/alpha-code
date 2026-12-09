@@ -3,9 +3,8 @@ import { transformAsync } from "@babel/core"
 import presetTypescript from "@babel/preset-typescript"
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import presetSolid from "babel-preset-solid"
-import type { HubRequestRecord, HubView } from "../src/main/codepuppy-sidecar-messages"
+import type { HubRequestRecord } from "../src/main/codepuppy-sidecar-messages"
 import type { InstalledPackageV1 } from "../src/preload/types"
-import type { PackageAuthorizationItemV1 } from "../src/shared/package-admission"
 
 GlobalRegistrator.register()
 const solid = await import("solid-js/dist/solid.js")
@@ -30,7 +29,7 @@ Bun.plugin({
 const { setLocale } = await import("../src/renderer/i18n")
 const { HubInstallCard } = await import("../src/renderer/codepuppy-ui/session-timeline/cards/hub-install-card")
 const { TimelineIntentsContext } = await import("../src/renderer/codepuppy-ui/session-timeline/cards/timeline-intents")
-const { takePackageManagementTarget, setExtHubOpen, extHubOpen, hubSection, setHubSection } = await import(
+const { takePackageManagementRequest, takePackageManagementTarget, setExtHubOpen, extHubOpen, hubSection, setHubSection } = await import(
   "../src/renderer/extensions/ext-hub-state"
 )
 setLocale("zh")
@@ -44,8 +43,9 @@ afterEach(() => {
 const flush = async () => {
   for (let n = 0; n < 8; n++) await new Promise((resolve) => setTimeout(resolve, 0))
 }
+const PACKAGE_ID = "main-context7-package"
 const pack = (): InstalledPackageV1 => ({
-  packageId: "main-context7-package",
+  packageId: PACKAGE_ID,
   desiredState: "enabled",
   installedGraphDigest: "digest",
   displayName: "context7",
@@ -60,7 +60,7 @@ const pack = (): InstalledPackageV1 => ({
     path: "external_plugins/context7",
     entryName: "context7",
   },
-  components: [],
+  components: [{ componentId: `${PACKAGE_ID}/mcp:context7`, kind: "mcp", name: "context7", required: true, desiredState: "enabled" }],
 })
 const row = (over: Partial<Row["install"]> = {}): Row => ({
   kind: "hubInstall",
@@ -75,11 +75,21 @@ const row = (over: Partial<Row["install"]> = {}): Row => ({
     ...over,
   },
 })
+const mcp = (name: string, auth: Record<string, unknown>, connection: Record<string, unknown>) => ({ componentId: `${PACKAGE_ID}/mcp:${name}`, kind: "mcp", name, auth, connection, loaded: "loaded" })
+/** #2000:main 的唯一投影(形状 = `ExtensionStatusProjectionV1`);卡上的词只从它来。 */
+function status(state: string, options: { operation?: string; displayName?: string; components?: unknown[] } = {}) {
+  return {
+    v: 1, packageId: PACKAGE_ID, scopeKey: "", revision: 1, observedAt: 0, installed: true, enabled: state !== "disabled",
+    operation: options.operation ? { kind: options.operation, operationId: "op_1", startedAt: 0 } : { kind: "idle" },
+    readiness: { auth: { kind: "not_required" }, connection: { kind: "not_applicable" }, loaded: "loaded" },
+    components: options.components ?? [], observation: "current", display: { state, actions: [] }, displayName: options.displayName ?? "context7",
+  }
+}
+const connected = (tools: number) => [mcp("context7", { kind: "not_required" }, { kind: "connected", toolCount: tools })]
+// 卡只读请求记录、包账本与状态投影;旧的定制中心视图与账户项读取已删,宿主里没有它们 —— 再读就会直接报错。
 function harness(initial: HubRequestRecord | null, packages = [pack()]) {
   let record = initial
-  let state: HubView["rows"][number]["state"] = "reload-pending"
-  let reason = "session busy"
-  let authorization: PackageAuthorizationItemV1[] = []
+  let projections: unknown[] = []
   const listeners = new Set<() => void>()
   const reads: unknown[] = []
   const installs: unknown[] = []
@@ -96,31 +106,17 @@ function harness(initial: HubRequestRecord | null, packages = [pack()]) {
           reads.push(["packages"])
           return { ok: true, packages }
         },
-        hubView: async (directory: string) => {
-          reads.push(["view", directory])
-          return {
-            directory,
-            warnings: [],
-            rows: packages.map((p) => ({
-              id: p.packageId,
-              name: p.packageId,
-              displayName: p.displayName!,
-              description: "",
-              kind: "package",
-              scope: "global",
-              installed: true,
-              enabled: p.desiredState === "enabled",
-              state,
-              authorization: "none",
-              ...(state === "available" ? {} : { stateReason: { code: "reload-waiting", detail: reason } }),
-            })),
-          }
-        },
-        packageAuthorization: async (id: string) => {
-          reads.push(["authorization", id])
-          return { ok: true, packageId: id, items: authorization }
-        },
         onHubViewChanged: (listener: () => void) => {
+          listeners.add(listener)
+          return () => listeners.delete(listener)
+        },
+      },
+      extensions: {
+        status: async (input?: { directory?: string }) => {
+          reads.push(["status", input?.directory])
+          return projections
+        },
+        onStatusChanged: (listener: () => void) => {
           listeners.add(listener)
           return () => listeners.delete(listener)
         },
@@ -132,19 +128,9 @@ function harness(initial: HubRequestRecord | null, packages = [pack()]) {
     installs,
     listeners,
     packages,
-    change(
-      next: {
-        record?: HubRequestRecord | null
-        state?: typeof state
-        reason?: string
-        authorization?: PackageAuthorizationItemV1[]
-      },
-      notify = true,
-    ) {
+    change(next: { record?: HubRequestRecord | null; projections?: unknown[] }, notify = true) {
       if (Object.hasOwn(next, "record")) record = next.record ?? null
-      state = next.state ?? state
-      reason = next.reason ?? reason
-      authorization = next.authorization ?? authorization
+      projections = next.projections ?? projections
       if (notify) for (const listener of listeners) listener()
     },
   }
@@ -170,32 +156,33 @@ const committed = (): HubRequestRecord => ({
   requestId: "request_context7",
   stage: "committed",
   displayName: "context7",
-  packageId: "main-context7-package",
+  packageId: PACKAGE_ID,
 })
+const word = (host: HTMLElement) => host.querySelector("[data-install-word]")?.textContent
+const buttons = (host: HTMLElement) => Array.from(host.querySelectorAll<HTMLButtonElement>("button")).map((button) => button.textContent)
 
-test("A4 submitted -> committed pending -> engine available, with real source and H management seam", async () => {
+// #2000(冻结稿 #hub-in-chat):安装中 → 正在生效 → 已启用;头一行「安装扩展 <名称>」+「本地 · 来源」,下面「连接器 · N 个工具」+ 一个词 +「在定制中心查看」。
+test("A4 submitted -> committed -> the projection's word, with the real source, tool count and one 在定制中心查看", async () => {
   const h = harness({ requestId: "request_context7", stage: "submitted" })
   const host = mount(row({ result: "installed; available" }))
   await flush()
-  expect(host.textContent).toContain("正在安装")
-  expect(host.textContent).not.toContain("已可用")
-  h.change({ record: committed() })
+  expect(word(host)).toBe("正在安装")
+  expect(host.querySelector(".ui-tool-h .nm")?.textContent).toBe("安装扩展")
+  h.change({ record: committed(), projections: [status("connecting", { operation: "activating" })] })
   await flush()
-  expect(host.textContent).toContain("已添加『context7』")
-  expect(host.textContent).toContain("正在生效")
-  expect(host.textContent).toContain("session busy")
-  expect(host.textContent).toContain("Claude 插件市场")
-  expect(host.querySelectorAll("button")).toHaveLength(0)
-  h.change({ state: "available" })
+  expect(word(host)).toBe("正在生效")
+  expect(host.textContent).toContain("本地 · Claude 插件市场")
+  expect(buttons(host)).toEqual(["在定制中心查看"])
+  h.change({ projections: [status("enabled", { components: connected(12) })] })
   await flush()
-  expect(host.textContent).toContain("context7 已可用，可在定制中心管理。")
-  expect(h.reads).toContainEqual(["view", "/requesting-directory"])
-  const manage = host.querySelector<HTMLButtonElement>("button")!
-  expect(manage.textContent).toBe("管理")
-  manage.click()
+  expect(word(host)).toBe("已启用")
+  expect(host.querySelector(".ui-tool-h .arg")?.textContent).toBe("context7")
+  expect(host.querySelector(".a-tl-install-tx")?.textContent).toBe("context7 连接器 · 12 个工具")
+  expect(h.reads).toContainEqual(["status", "/requesting-directory"])
+  expect(buttons(host)).toEqual(["在定制中心查看"])
+  host.querySelector<HTMLButtonElement>("[data-install-view]")!.click()
   expect(extHubOpen()).toBe(true)
-  expect(takePackageManagementTarget()).toBe("main-context7-package")
-  expect(host.querySelectorAll("button")).toHaveLength(1)
+  expect(takePackageManagementTarget()).toBe(PACKAGE_ID)
 })
 
 test("A4 evicted stage remount reads metadata packageId and catalog provenance without reinstall", async () => {
@@ -204,17 +191,18 @@ test("A4 evicted stage remount reads metadata packageId and catalog provenance w
   p.origin = "catalog"
   p.displayName = "Playwright"
   const h = harness(null, [p])
-  h.change({ state: "available" })
+  h.change({ projections: [status("enabled", { displayName: "Playwright", components: connected(3) })] })
   const host = mount(row({ phase: "completed", packageId: p.packageId, result: "submitted; result pending" }))
   await flush()
-  expect(host.textContent).toContain("Playwright 已可用")
-  expect(host.textContent).toContain("定制中心")
+  expect(word(host)).toBe("已启用")
+  expect(host.textContent).toContain("本地 · 定制中心")
   expect(host.textContent).not.toContain("Claude 插件市场")
   disposers.pop()!()
   expect(h.listeners.size).toBe(0)
   const again = mount(row({ phase: "completed", packageId: p.packageId }))
   await flush()
-  expect(again.textContent).toContain("Playwright 已可用")
+  expect(word(again)).toBe("已启用")
+  expect(h.installs).toEqual([])
 })
 
 // 管理页停在包所在的那一页:纯技能包(生产形状 —— 包根 kind bundle 在前)是技能页,返回时落在列着它的那页。
@@ -225,35 +213,35 @@ test("A4 management of an installed pure-skill package opens on the skills page"
     { componentId: `${p.packageId}/skill:context7`, kind: "skill", name: "context7", required: true, desiredState: "enabled" },
   ]
   const h = harness(null, [p])
-  h.change({ state: "available" })
+  h.change({ projections: [status("enabled")] })
   setHubSection("connectors")
   const host = mount(row({ phase: "completed", packageId: p.packageId }))
   await flush()
-  const manage = Array.from(host.querySelectorAll<HTMLButtonElement>("button")).find((button) => button.textContent === "管理")!
-  manage.click()
+  expect(host.querySelector(".a-tl-install-tx")?.textContent).toBe("context7 技能")
+  host.querySelector<HTMLButtonElement>("[data-install-view]")!.click()
   expect(extHubOpen()).toBe(true)
   expect(hubSection()).toBe("skills")
   expect(takePackageManagementTarget()).toBe(p.packageId)
 })
 
-test("A4 notRunning and real engine failure never become available and preserve management", async () => {
+test("A4 notRunning parts are named and an engine failure reads 未能启用 with 查看, never 已启用", async () => {
   const h = harness(committed())
   h.packages[0]!.notRunning = [{ kind: "plugin", sourceName: "native-hook", reason: "native-js-plugin" }]
-  h.change({ state: "available" })
+  h.change({ projections: [status("error", { components: [mcp("context7", { kind: "not_required" }, { kind: "failed", reason: "spawn_failed" })] })] })
   const host = mount(row())
   await flush()
-  expect(host.textContent).toContain("未能启用")
+  expect(word(host)).toBe("未能启用")
   expect(host.textContent).toContain("native-hook")
-  expect(host.textContent).not.toContain("已可用")
-  h.packages[0]!.notRunning = []
-  h.change({ state: "installed", reason: "spawn_failed" })
+  expect(host.textContent).not.toContain("已启用")
+  expect(buttons(host)).toEqual(["查看", "在定制中心查看"])
+  host.querySelector<HTMLButtonElement>("[data-install-action]")!.click()
   await flush()
-  expect(host.textContent).toContain("spawn_failed")
-  expect(host.textContent).not.toContain("已可用")
-  expect(host.querySelector("button")?.textContent).toBe("管理")
+  expect(extHubOpen()).toBe(true)
+  expect(takePackageManagementTarget()).toBe(PACKAGE_ID)
 })
 
-test("A4 failed main outcome is shown without manage or install confirmation", async () => {
+// #2000:「未能安装 该条目已不可用，请重新搜索。」换成一句原因 + 一个有用的动作。
+test("A4 a failed install names the reason plainly and offers to find it again", async () => {
   harness({
     requestId: "request_context7",
     stage: "failed",
@@ -261,11 +249,15 @@ test("A4 failed main outcome is shown without manage or install confirmation", a
   })
   const host = mount(row())
   await flush()
-  expect(host.textContent).toContain("未能安装")
-  expect(host.textContent).toContain("该条目已不可用，请重新搜索。")
+  expect(word(host)).toBe("未能安装")
+  expect(host.querySelector("[data-install-line]")?.textContent).toBe("目录里已没有这一项")
+  expect(host.textContent).not.toContain("请重新搜索")
   expect(host.textContent).not.toContain("Main candidate no longer exists")
   expect(host.textContent).not.toContain("未能启用")
-  expect(host.querySelector("button")).toBeNull()
+  expect(buttons(host)).toEqual(["在定制中心查找"])
+  host.querySelector<HTMLButtonElement>("[data-install-action]")!.click()
+  expect(extHubOpen()).toBe(true)
+  expect(hubSection()).toBe("connectors")
 })
 
 test("a failed marketplace source command shows the command and its actual error on the card", async () => {
@@ -298,132 +290,87 @@ test("A4 missing both identities only shows tool result; running search reports 
   expect(h.reads).toHaveLength(0)
 })
 
-test("BC4 existing account truth supplies login/token states and a token action", async () => {
-  const h = harness(committed())
-  h.change({
-    authorization: [
-      {
-        kind: "mcp-oauth",
-        componentId: "mcp",
-        prerequisiteId: "oauth",
-        serviceName: "Docs",
-        label: "Docs",
-        authenticated: false,
-        status: "needs_auth",
-      },
-    ],
-  })
+// #2000:要登录的远程连接器(blender-bridge)—— 写显示名,一个「待授权」,一个「去授权」打开定制中心里那一个授权对话框;
+// 缺密钥同理是「待配置」+「填写密钥」。内部服务名(`blender-bridg-a91fcb0990`)从不出现。
+test("#2000 a connector that needs sign-in shows its display name, 需要登录 and one 登录 that opens the one sign-in dialog", async () => {
+  const p = pack()
+  p.displayName = "blender-bridge"
+  p.components = [{ componentId: `${PACKAGE_ID}/mcp:blender-bridg-a91fcb0990`, kind: "mcp", name: "blender-bridg-a91fcb0990", required: true, desiredState: "enabled" }]
+  const h = harness(committed(), [p])
+  h.change({ projections: [status("needs_auth", { displayName: "Blender Bridge", components: [mcp("blender-bridg-a91fcb0990", { kind: "needs_auth" }, { kind: "not_applicable" })] })] })
   const host = mount(row())
   await flush()
-  expect(host.textContent).toContain("待登录")
-  expect(host.textContent).toContain("登录后，助手就能使用 Docs。")
-  expect(host.querySelector("button")).toBeNull()
-  h.change({
-    authorization: [
-      {
-        kind: "secret",
-        componentId: "mcp",
-        prerequisiteId: "TOKEN",
-        serviceName: "Docs",
-        label: "Token",
-        saved: false,
-      },
-    ],
-  })
+  expect(word(host)).toBe("需要登录")
+  expect(host.querySelector(".ui-tool-h .arg")?.textContent).toBe("Blender Bridge")
+  expect(host.textContent).not.toContain("blender-bridg-a91fcb0990")
+  expect(buttons(host)).toEqual(["登录", "在定制中心查看"])
+  host.querySelector<HTMLButtonElement>("[data-install-action]")!.click()
   await flush()
-  expect(host.textContent).toContain("待填令牌")
-  expect(host.querySelector("input")).toBeNull()
-  expect(host.querySelector("[data-package-token-action]")?.textContent).toBe("连接 Docs")
+  expect(extHubOpen()).toBe(true)
+  expect(takePackageManagementRequest()).toMatchObject({ packageId: PACKAGE_ID, stage: "prompt_oauth" })
+  h.change({ projections: [status("needs_config", { displayName: "Blender Bridge", components: [mcp("blender-bridg-a91fcb0990", { kind: "needs_api_key", missingKeys: [{ id: "TOKEN", label: "Token" }] }, { kind: "not_applicable" })] })] })
+  await flush()
+  expect(word(host)).toBe("待配置")
+  host.querySelector<HTMLButtonElement>("[data-install-action]")!.click()
+  await flush()
+  expect(takePackageManagementRequest()).toMatchObject({ packageId: PACKAGE_ID, stage: "prompt_api_key" })
+  expect(document.querySelector('[role="dialog"]')).toBeNull()
+  expect(h.installs).toEqual([])
 })
 
-test("A4 pending engine state is reread without a Location reload notification", async () => {
+// 对话里有当前文件夹的登录入口时,「去授权」一次点击就走那一份登录(不再另弹确认、不离开对话);在跑时原地转圈,没完成就说一句。
+test("BC4 登录 on the card signs in once in place through the current directory's auth intent", async () => {
   const h = harness(committed())
+  const needs = [status("needs_auth", { displayName: "Docs", components: [mcp("docs", { kind: "needs_auth" }, { kind: "not_applicable" })] })]
+  h.change({ projections: needs })
+  const calls: string[] = []
+  let finish!: (ok: boolean) => void
+  const host = mount(row(), {
+    authenticateMcp: (name: string) => {
+      calls.push(name)
+      return new Promise((resolve) => (finish = (ok) => resolve(ok ? { ok: true } : { ok: false, reason: "auth-failed" })))
+    },
+  })
+  await flush()
+  const button = () => host.querySelector<HTMLButtonElement>("[data-install-action]")!
+  expect(button().textContent).toBe("登录")
+  button().click()
+  button().click()
+  await flush()
+  expect(calls).toEqual(["docs"])
+  expect(button().getAttribute("aria-busy")).toBe("true")
+  expect(document.querySelector('[role="dialog"]')).toBeNull()
+  finish(false)
+  await flush()
+  expect(host.querySelector('[role="alert"]')?.textContent).toBe("登录没有完成，请再试一次")
+  expect(button().getAttribute("aria-busy")).toBeNull()
+  button().click()
+  await flush()
+  h.change({ projections: [status("enabled", { displayName: "Docs", components: connected(4) })] }, false)
+  finish(true)
+  await flush()
+  expect(calls).toEqual(["docs", "docs"])
+  expect(word(host)).toBe("已启用")
+  expect(host.querySelector('[role="alert"]')).toBeNull()
+  expect(h.installs).toEqual([])
+})
+
+test("A4 a projection that is still applying is reread without a notification", async () => {
+  const h = harness(committed())
+  h.change({ projections: [status("connecting", { operation: "activating" })] })
   const host = mount(row())
   await flush()
-  expect(host.textContent).toContain("正在生效")
-  h.change({ state: "available" }, false)
+  expect(word(host)).toBe("正在生效")
+  h.change({ projections: [status("enabled", { components: connected(2) })] }, false)
   await new Promise((resolve) => setTimeout(resolve, 1100))
   await flush()
-  expect(host.textContent).toContain("context7 已可用")
-})
-
-
-test("BC4 timeline login invokes the current directory auth intent once without another confirmation",async()=>{
- const h=harness(committed())
- const account={kind:"mcp-oauth" as const,componentId:"mcp",prerequisiteId:"oauth",serviceName:"Docs",label:"Docs",authenticated:false,status:"needs_auth"}
- h.change({authorization:[account]})
- const calls:string[]=[]
- let finish!:()=>void
- const pending=new Promise<void>(resolve=>{finish=resolve})
- const host=mount(row(),{authenticateMcp:async(name:string)=>{calls.push(name);await pending;h.change({state:"available",authorization:[{...account,authenticated:true,status:"connected"}]});return {ok:true}}})
- await flush()
- const button=host.querySelector<HTMLButtonElement>('[data-package-login-action]')
- expect(button?.textContent).toBe("登录 Docs")
- button!.click();button!.click()
- await flush()
- expect(calls).toEqual(["Docs"])
- expect(document.querySelector('[role="dialog"]')).toBeNull()
- finish();await flush()
- expect(host.textContent).toContain("context7 已可用")
- expect(h.installs).toEqual([])
-})
-
-test("BC4 timeline token input cancels and reopens empty, saves only to the same package channel, and keeps management identity",async()=>{
- const h=harness(committed())
- const account={kind:"secret" as const,componentId:"mcp",prerequisiteId:"TOKEN",serviceName:"Docs",label:"Token",saved:false}
- h.change({authorization:[account]})
- const saves:unknown[]=[]
- const canary="BC4_TIMELINE_PASSWORD_CANARY_1949"
- Object.assign(window.api.ext,{savePackageSecrets:async(input:unknown)=>{saves.push(input);h.change({state:"available",authorization:[{...account,saved:true}]});return {ok:true}}})
- const host=mount(row())
- await flush()
- const open=()=>host.querySelector<HTMLButtonElement>('[data-package-token-action]')!.click()
- open();await flush()
- const field=document.querySelector<HTMLInputElement>('[role="dialog"] input[type="password"]')!
- expect(field).not.toBeNull();expect(field.required).toBe(false);expect(field.autocomplete).toBe("off")
- field.value=canary;field.dispatchEvent(new Event("input",{bubbles:true}))
- expect(document.body.innerHTML).not.toContain(canary)
- document.querySelector<HTMLButtonElement>('[role="dialog"] .a-dialog-close')?.click()
- document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true}))
- await flush()
- expect(document.querySelector('[role="dialog"]')).toBeNull();expect(saves).toEqual([])
- expect(host.textContent).toContain("待填令牌");expect(h.installs).toEqual([])
- open();await flush()
- const reopened=document.querySelector<HTMLInputElement>('[role="dialog"] input[type="password"]')!
- expect(reopened.value).toBe("")
- reopened.value=canary;reopened.dispatchEvent(new Event("input",{bubbles:true}))
- document.querySelector<HTMLButtonElement>('[role="dialog"] .a-dialog-footer button')!.click();await flush()
- expect(saves).toEqual([{packageId:pack().packageId,secrets:{TOKEN:canary}}])
- expect(document.querySelector('[role="dialog"]')).toBeNull()
- expect(host.textContent).toContain("context7 已可用")
- expect(JSON.stringify(h.reads)).not.toContain(canary)
- expect(document.body.innerHTML).not.toContain(canary)
- host.querySelector<HTMLButtonElement>('.a-tc-open')!.click()
- expect(takePackageManagementTarget()).toBe(pack().packageId)
-})
-
-test("BC4 canceled timeline login keeps the installed package and the same action available for retry",async()=>{
- const h=harness(committed())
- h.change({authorization:[{kind:"mcp-oauth",componentId:"mcp",prerequisiteId:"oauth",serviceName:"Docs",label:"Docs",authenticated:false,status:"needs_auth"}]})
- let calls=0
- const host=mount(row(),{authenticateMcp:async()=>{calls++;return {ok:false,reason:"auth-failed"}}})
- await flush()
- const button=()=>host.querySelector<HTMLButtonElement>('[data-package-login-action]')!
- button().click();await flush()
- expect(calls).toBe(1)
- expect(host.textContent).toContain("待登录")
- expect(host.querySelector('[role="alert"]')?.textContent).toContain("授权没有完成")
- expect(h.installs).toEqual([])
- expect(button().disabled).toBe(false)
- button().click();await flush()
- expect(calls).toBe(2)
- expect(document.querySelector('[role="dialog"]')).toBeNull()
+  expect(word(host)).toBe("已启用")
 })
 
 test("R12 B2 settled installs with neither package nor live stage show their tool result and stop polling", async () => {
   for (const removed of [false, true]) {
     const h = harness(removed ? committed() : null, [])
-    const host = mount(row({ phase: "completed", packageId: removed ? pack().packageId : undefined, result: removed ? "Package was removed" : "not installed: source-unreachable" }))
+    const host = mount(row({ phase: "completed", packageId: removed ? PACKAGE_ID : undefined, result: removed ? "Package was removed" : "not installed: source-unreachable" }))
     await flush()
     expect(host.textContent).toContain(removed ? "Package was removed" : "not installed: source-unreachable")
     expect(host.textContent).not.toContain("正在安装")
@@ -458,8 +405,8 @@ test("安装卡 #install-card:等待允许与已拒绝都写名称与真实来�
   )
   await flush()
   expect(waiting.textContent).toContain("等待你允许安装『Supabase』")
-  expect(waiting.textContent).toContain("来源：Claude 插件市场")
-  expect(waiting.querySelector(".a-tl-hcard-mark")?.textContent).toBe("S")
+  expect(waiting.textContent).toContain("本地 · Claude 插件市场")
+  expect(waiting.querySelector(".a-tl-install-mark")?.textContent).toBe("S")
   expect(waiting.querySelector("[data-install-state]")?.getAttribute("data-install-state")).toBe("awaiting")
   expect(waiting.querySelector("button")).toBeNull()
 
@@ -468,8 +415,8 @@ test("安装卡 #install-card:等待允许与已拒绝都写名称与真实来�
   )
   await flush()
   expect(declined.textContent).toContain("已拒绝，未安装『Figma 读取』")
-  expect(declined.textContent).toContain("来源：Claude 插件市场")
-  expect(declined.querySelector(".a-tl-hcard-mark svg")).not.toBeNull()
+  expect(declined.textContent).toContain("本地 · Claude 插件市场")
+  expect(declined.querySelector(".a-tl-install-mark svg")).not.toBeNull()
   expect(declined.querySelector("button")).toBeNull()
   expect(h.reads).toHaveLength(0)
 })
@@ -479,6 +426,44 @@ test("安装卡:来源是不认识的值时不写来源行(不把原值露给用
   const host = mount(row({ requestId: undefined, name: "Supabase", approval: "waiting", source: "constructor" }))
   await flush()
   expect(host.textContent).toContain("等待你允许安装『Supabase』")
-  expect(host.textContent).not.toContain("来源")
+  expect(host.querySelector(".ui-prov")).toBeNull()
   expect(host.textContent).not.toContain("constructor")
+})
+
+// Codex 审查 #2000-4:对话里的安装卡上点「重连」—— 投影进入「正在连接」后状态词里已没有这个动作,按钮也不能消失;
+// 一直在原处转圈,落定后换成真实结果,没连上就在卡上说一句。
+test("#2000 重连 on the card stays in place and busy while the tools connect, then shows the real result in place", async () => {
+  const h = harness(committed())
+  const disconnected = (operation?: string) => status(operation ? "connecting" : "authorized_disconnected", { operation, displayName: "Docs", components: [mcp("docs", { kind: "authenticated" }, operation ? { kind: "connecting" } : { kind: "disconnected", canReconnect: true })] })
+  h.change({ projections: [disconnected()] })
+  const reconnects: unknown[] = []
+  let settle!: (ok: boolean) => void
+  Object.assign((window as unknown as { api: { extensions: Record<string, unknown> } }).api.extensions, {
+    reconnect: (input: unknown) => {
+      reconnects.push(input)
+      return new Promise((resolve) => (settle = (ok) => resolve(ok ? { ok: true } : { ok: false, code: "not_found" })))
+    },
+  })
+  const host = mount(row())
+  await flush()
+  const button = () => host.querySelector<HTMLButtonElement>("[data-install-action]")
+  expect(button()?.textContent).toBe("重连")
+  button()!.click()
+  await flush()
+  expect(reconnects).toEqual([{ packageId: PACKAGE_ID, scopeKey: "" }])
+  // main 把它投影成「正在连接」:状态词里没有动作了,被点的按钮仍在原处转圈。
+  h.change({ projections: [disconnected("reconnecting")] })
+  await flush()
+  expect(word(host)).toBe("正在连接工具")
+  expect(button()?.textContent).toBe("重连")
+  expect(button()?.getAttribute("aria-busy")).toBe("true")
+  // 没连上:投影回到「工具未连接」,按钮放下,卡上说一句。
+  h.change({ projections: [disconnected()] }, false)
+  settle(false)
+  await flush()
+  await flush()
+  expect(word(host)).toBe("工具未连接")
+  expect(button()?.getAttribute("aria-busy")).toBeNull()
+  expect(host.querySelector('[role="alert"]')?.textContent).toBe("没有连上，请稍后再试")
+  expect(document.querySelector("[data-top-level-page='hub']")).toBeNull()
 })

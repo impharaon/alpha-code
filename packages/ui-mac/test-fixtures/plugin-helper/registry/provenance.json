@@ -41,6 +41,13 @@
       "fetchedAt": "2026-11-16",
       "bytes": 38,
       "sha256": "bd77acb780201187e66256677f13e4145d6839a056c477181355b19589b40f23"
+    },
+    {
+      "path": "blender-registry-search.json",
+      "url": "https://registry.modelcontextprotocol.io/v0.1/servers?search=blender&version=latest",
+      "fetchedAt": "2026-12-08",
+      "bytes": 17253,
+      "sha256": "dcc23927cb83650fcfaca5395a9b997db3911578d4caee81c0fbc71565898d04"
     }
   ]
 }

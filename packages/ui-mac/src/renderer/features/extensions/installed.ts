@@ -8,7 +8,7 @@ import type { HubSection, PackageManagementTarget, PackageScopeRef } from "../..
 type Scope = "global" | "project"
 
 export type InstalledEntry =
-  | { kind: "package"; key: `package:${Scope}:${string}`; packageId: string; name: string; sections: readonly HubSection[]; scope: Scope; packageScope: PackageScopeRef }
+  | { kind: "package"; key: `package:${Scope}:${string}`; packageId: string; name: string; sections: readonly HubSection[]; scope: Scope; packageScope: PackageScopeRef; scopeKey: string }
   | { kind: "item"; key: string; name: string; type: InstallReceiptType; sections: readonly [HubSection]; scope: Scope }
 
 const HUB_ORDER: readonly HubSection[] = ["connectors", "skills", "agents"]
@@ -90,7 +90,7 @@ export function installedEntries(packages: InstalledPackagesResultV1, ledger: In
   for (const pack of packages.packages) {
     if (!visible(pack, projectDir)) continue
     const scope = scopeOf(pack)
-    entries.push({ kind: "package", key: `package:${scope}:${pack.packageId}`, packageId: pack.packageId, name: packageLabel(pack), sections: packageSections(pack), scope, packageScope: packageScopeOf(pack) })
+    entries.push({ kind: "package", key: `package:${scope}:${pack.packageId}`, packageId: pack.packageId, name: packageLabel(pack), sections: packageSections(pack), scope, packageScope: packageScopeOf(pack), scopeKey: pack.effect?.projectPathHash ?? "" })
   }
   const owners = packageOwners(packages.packages, projectDir)
   const items = new Map<string, InstalledEntry>()

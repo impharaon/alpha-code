@@ -177,21 +177,21 @@ export function useCodePuppyProjects(
   const worktreeIndex = (worktree: string) => store.projects.findIndex((p) => p.worktree === worktree)
 
   // --- data loads (need a client) ------------------------------------------------------------
-  async function loadSessions(worktree: string) {
+  async function loadSessions(projectID: string) {
     const c = client
     if (!c) return
     const gen = generation
     try {
-      // scope:"project" returns the project's sessions across all its directories (worktree +
-      // sandboxes), so new chats created in any of them show up. throwOnError defaults false →
-      // a non-2xx resolves with { error, data: undefined }; guard so a transient failure keeps
-      // the prior sessions.
+      // By project id: the project's sessions across all its directories (worktree + sandboxes), so new
+      // chats created in any of them show up. The engine answers it from its database; a directory-scoped
+      // read would first open that folder (an engine instance and every connector of it) just to learn the
+      // id the project list already gave us (#2000 F1).
       // roots:true → server returns only top-level conversations (we discard children client-side
       // anyway), shrinking the payload for projects with many sub-agent sessions (A3).
-      const data = await c.session.list({ directory: worktree, scope: "project", roots: true })
+      const data = await c.session.list({ project: projectID, roots: true })
       if (gen !== generation) return
       const sessions = sortSessions(data.map(toSession).filter(Boolean) as CodePuppySession[])
-      const i = worktreeIndex(worktree)
+      const i = indexByProjectID(projectID)
       if (i < 0) return
       setStore(
         "projects",
@@ -221,12 +221,14 @@ export function useCodePuppyProjects(
     const gen = generation
     const sessions: CodePuppySession[] = []
     try {
-      // 不带目录 = 引擎按库分页列全部(不建 `/` 实例);只留这个内部项目的。
-      const listed = await c.session.list({ roots: true })
+      // 不带目录 = 引擎按库分页列全部(不建 `/` 实例);只留这个内部项目的。Code Puppy 自己的目录(引擎的临时工作目录)
+      // 不是用户的项目,它上面的会话不进左栏(#2000 F1)。
+      const [listed, internal] = await Promise.all([c.session.list({ roots: true }), c.internalDirectories().catch(() => undefined)])
       if (gen !== generation) return
       for (const raw of listed) {
         if (raw.projectID !== projectID) continue
         if (hiddenLooseDirectory(raw.directory)) continue
+        if (internal?.scratch.includes(raw.directory)) continue
         const session = toSession(raw)
         if (session) sessions.push(session)
       }
@@ -291,7 +293,7 @@ export function useCodePuppyProjects(
       // 普通项目沿用 project scope;全局哨兵只查数据库级全局索引,绝不实例化根目录 `/`。
       await Promise.all(
         incoming.map((raw) =>
-          raw.worktree === GLOBAL_WORKTREE ? loadGlobalSessions(raw.id) : loadSessions(raw.worktree),
+          raw.worktree === GLOBAL_WORKTREE ? loadGlobalSessions(raw.id) : loadSessions(raw.id),
         ),
       )
     } catch {
@@ -308,12 +310,12 @@ export function useCodePuppyProjects(
     if (i >= 0) {
       const project = store.projects[i]
       if (project.worktree === GLOBAL_WORKTREE && hiddenLooseDirectory(directory)) return
-      return project.worktree === GLOBAL_WORKTREE ? loadGlobalSessions(project.id) : loadSessions(project.worktree)
+      return project.worktree === GLOBAL_WORKTREE ? loadGlobalSessions(project.id) : loadSessions(project.id)
     }
     const j = indexByDirectory(directory)
     if (j >= 0) {
       const project = store.projects[j]
-      return project.worktree === GLOBAL_WORKTREE ? loadGlobalSessions(project.id) : loadSessions(project.worktree)
+      return project.worktree === GLOBAL_WORKTREE ? loadGlobalSessions(project.id) : loadSessions(project.id)
     }
     // B4:被剔除(垃圾/hidden)项目的会话事件不得触发 loadProjects —— load 会再次剔除,否则每个
     // 事件都白打一次 project.list(循环)。

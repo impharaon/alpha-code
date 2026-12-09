@@ -9,6 +9,7 @@ import type { CodePuppyProjectsApi } from "../../sidebar/use-projects"
 import { abortUserTurn } from "./user-stopped-turns"
 import { pushToast } from "../Toast"
 import { createPreviewStore, pendingPreview, takePreview, type PreviewSource } from "../../features/preview"
+import { effectiveKeybind, settingsStore } from "../../features/settings"
 import { setRightPanelOpen } from "./right-panel-state"
 import { TimelineRichProvider } from "../session-timeline/timeline-markdown"
 import { reviewChangeCount } from "../session-rail/review/review-core"
@@ -16,10 +17,11 @@ import { turnDiffsOf } from "../session-rail/review/review-turn-diffs"
 import { SessionRailReviewPanel, type ReviewFocusRequest } from "../session-rail/review/review-panel"
 import { sessionReviewComments, type ReviewLineComment } from "../../stores/session-review-comments"
 import { useCodePuppyTerminalEngineChannel } from "../session-rail/terminal/terminal-engine-adapter"
-import { RuntimeQuarantineBanner } from "../../extensions/runtime-plugins"
+import { ExtensionProblemNotices, RuntimeQuarantineBanner } from "../../extensions/runtime-plugins"
 import { CodePuppySessionTimeline } from "../session-timeline/session-timeline"
 import type { TimelineTurnWait } from "../session-timeline/timeline-model"
 import { publishActiveSessionIdentity } from "../active-session-directory"
+import { sessionSwitchShown } from "../../session-switch-timing"
 import { sandboxApplied } from "../sandbox-state"
 import { SurfaceBoundary } from "../surface-boundary"
 import { useWorkspaceWritable } from "../workspace-writable"
@@ -78,6 +80,23 @@ export function CodePuppySessionWorkspace(props: { projects: CodePuppyProjectsAp
     current,
     accepts: (identity) => sameSessionIdentity(identity, current()?.identity),
   }
+  // #2000:「停止回答」快捷键(设置 → 快捷键可改)—— 与输入框的停止按钮同一条路径,只在回答进行中可用。
+  const stopAnswer = () => {
+    const identity = current()?.identity
+    if (!identity) return
+    const id = identity.sessionID
+    abortUserTurn(sessionState(id)?.message[id], () => client().session.abort(id)).catch(() => pushToast({ kind: "error", title: t("codepuppy.composer.abortFailed") }))
+  }
+  command.register("codepuppy.session", () => [
+    {
+      id: "session.stop",
+      title: "停止回答",
+      keybind: effectiveKeybind("session.stop", settingsStore().value()?.keybinds),
+      hidden: current()?.activity !== "running",
+      disabled: current()?.activity !== "running",
+      onSelect: stopAnswer,
+    },
+  ])
   const [editRequest, setEditRequest] = createSignal<SessionComposerEditRequest | undefined>(undefined)
   // `#1399`:活跃回合「在等你」(审批 / 提问)—— dock 发布(它是审批 feed 与 question 投影的唯一真相源),
   // 时间线的回合脚行消费。审批卡本身仍只在独立 Permission surface(2026-07-26 裁决),这里传的只是一个词。
@@ -120,6 +139,8 @@ export function CodePuppySessionWorkspace(props: { projects: CodePuppyProjectsAp
       revision: ++composerRequestRevision,
       text: t("codepuppy.attach.readRequest", { name: staged.name }),
       attachments: [stagedComposerAttachment(staged, identity.directory)],
+      // U04:接在还没发的草稿后面,不把它换掉。
+      keepDraft: true,
     })
   }
   // `#1958`:输入框评论标签的跳回 —— 展开右栏、选中审查页签,把审查面带到那一行(过期评论只到文件卡)。
@@ -179,8 +200,8 @@ export function CodePuppySessionWorkspace(props: { projects: CodePuppyProjectsAp
     const route = parseRoute(location.pathname, location.search)
     if (route.kind !== "session" || !route.id) return
     const id = route.id
-    if (untrack(() => sync.session.loaded(id))) return
-    void sync.session.open(id).catch((error) => console.error("[session] open failed", id, error))
+    if (untrack(() => sync.session.loaded(id))) return sessionSwitchShown(id, true)
+    void sync.session.open(id).then(() => sessionSwitchShown(id, false), (error) => console.error("[session] open failed", id, error))
   })
   // `#1361`:把此刻解出的身份登记到壳层活会话通道。设置页「工具」节挂在 `AppInterface` 的 children 上,
   // 在 `ServerSyncProvider` **之外** —— 它读不到上面这份 session info,只能读被 worktree-filter 过滤过的
@@ -205,6 +226,7 @@ export function CodePuppySessionWorkspace(props: { projects: CodePuppyProjectsAp
             }}
           >
             <RuntimeQuarantineBanner directory={current()?.identity.directory} />
+            <ExtensionProblemNotices directory={current()?.identity.directory} />
             <CodePuppySessionTimeline
               rail={rail}
               slashOriginsFor={sessionSlashOriginsFor}

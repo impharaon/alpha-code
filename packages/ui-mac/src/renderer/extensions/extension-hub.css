@@ -113,6 +113,12 @@
   border-radius: 2px;
   background: var(--a-text);
 }
+.codepuppy-ext-pagehd-acts {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-bottom: 5px;
+}
 .codepuppy-ext-pagehd .codepuppy-ext-search {
   display: flex;
   align-items: center;
@@ -400,6 +406,13 @@
 }
 .codepuppy-ext-kit:hover {
   background: var(--a-overlay-hover);
+}
+/* #2000(样张 #hub-stage-install):正在安装的那一张卡底色加深,按钮的位置是「正在安装」。 */
+.codepuppy-ext-kit[data-busy] {
+  background: var(--a-overlay-active);
+}
+.codepuppy-ext-act-status {
+  flex: none;
 }
 /* `#1691`:「查看」定位到的行 —— 淡灰底闪一下,经上面的过渡消退。 */
 .codepuppy-ext-kit[data-located] {
@@ -1452,8 +1465,7 @@
   gap: 4px;
   margin-left: 10px;
 }
-.codepuppy-gov .codepuppy-gov-mode button,
-.codepuppy-gov .codepuppy-gov-acts button {
+.codepuppy-gov .codepuppy-gov-mode button {
   border: 1px solid var(--a-border);
   background: var(--a-surface);
   border-radius: var(--a-radius-md);
@@ -1461,15 +1473,9 @@
   font-size: var(--a-text-xs);
   color: var(--a-text-secondary);
 }
-.codepuppy-gov .codepuppy-gov-mode button[data-on],
-.codepuppy-gov .codepuppy-gov-acts button:hover {
+.codepuppy-gov .codepuppy-gov-mode button[data-on] {
   border-color: var(--a-accent);
   color: var(--a-accent);
-}
-.codepuppy-gov .codepuppy-gov-acts {
-  display: inline-flex;
-  gap: 6px;
-  margin-left: auto;
 }
 .codepuppy-gov [data-gov-dim] .codepuppy-ext-man-name {
   opacity: 0.55;
@@ -1483,18 +1489,6 @@
 .codepuppy-gov .codepuppy-ext-chip[data-warn] {
   color: var(--a-warning);
   border-color: var(--a-warning);
-}
-.codepuppy-gov .codepuppy-gov-editor {
-  margin-top: 10px;
-  padding: 12px;
-  border: 1px solid var(--a-border);
-  border-radius: var(--a-radius-lg);
-  background: var(--a-surface);
-}
-.codepuppy-gov .codepuppy-gov-editor textarea {
-  min-height: 120px;
-  width: 100%;
-  margin: 8px 0;
 }
 
 /* ── #348:能力授权确认视图 .codepuppy-ext-authz(stage="authorize";设计稿
@@ -1906,7 +1900,6 @@
 .codepuppy-gov .codepuppy-gov-bar .codepuppy-gov-mode {
   margin-left: 0;
 }
-.codepuppy-gov .codepuppy-ext-grid + .codepuppy-gov-editor,
 .codepuppy-ext-grid + .codepuppy-gov {
   margin-top: 12px;
 }

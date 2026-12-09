@@ -350,7 +350,7 @@ export type TurnPhase =
 | --- | --- | --- |
 | `mcp.reconcile` | core（`mcp/index.ts` 收敛内） | `{ server, change: "boot" \| "changed" \| "added" \| "removed", inActivation: boolean, startForked: boolean }` |
 | `plugin.activation` | core（`plugin.ts` 激活 hold 的获取与释放） | `{ phase: "held" \| "released", heldMs }` |
-| `mcp.transform` | ext（`plugin.ts:470-505`） | `{ servers: string[] /* 本次改了定义的服务器名 */, durationMs, awaitedIpc: ("python-environment" \| "native-sources")[] }` |
+| `mcp.transform` | ext（`plugin.ts:470-505`） | `{ servers: string[] /* 本次改了定义的服务器名 */, durationMs }`（`#2000` F2 起 transform 不再等任何 IPC，`awaitedIpc` 字段已删） |
 | `plugin.awaitActivation` | core（`plugin.ts:266` 的 `awaitActivation`，即 `prompt.ts:40` 与 `runner/llm.ts:78`、`:225` 的等待点） | `{ caller: "prompt" \| "runner" \| "other", waitedMs, sinceActivationStartMs }`，以该 Location 首次激活开始（≈ Location 创建、含 `Config.load` 之后）为零点 |
 
 停止条件：一次冷启动中 `plugin.awaitActivation` 的 `waitedMs` 小于 1 秒、且无 `change: "changed"｜"added"` 落在 `inActivation: true` 的握手上 ⇒ 修法已覆盖；否则按日志定位的那一跳返回本节修订。服务器名是用户配置键，不属于秘密。

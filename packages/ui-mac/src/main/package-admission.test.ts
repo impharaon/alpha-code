@@ -48,6 +48,18 @@ test("a package still waiting for a secret installs off and says so", async () =
   expect(installedPackages()[0]!.entries.every(item => !item.enabled)).toBe(true)
 })
 
+// #2000(审计 R2 #1):助手发起的目录安装只装审批卡上那份包。目录在这期间换了版本 ⇒ source-changed,账本里什么也不写。
+test("#2000 R2 a catalog install bound to the package it showed refuses a catalog that changed, and writes nothing", async () => {
+  const { catalogPackageDigest } = await import("./catalog-package-digest")
+  const manifest = catalog().usable.find(item => item.manifest.id === "package:supabase")!.manifest
+  const serving = (version: string) => ({ ...deps(), loadVerifiedCatalog: async () => ({ source: "remote" as const, catalog: catalogWithPackages({ ...manifest, version }), snapshotDigest: "a".repeat(64) }), fetchAsset: producerArchive })
+  const shown = catalogPackageDigest(catalogWithPackages({ ...manifest, version: "1.0.0" }).usable.find(item => item.manifest.id === manifest.id)!.manifest)
+  expect(await installDesktopPackageV1(manifest.id, serving("2.0.0"), "global", shown)).toMatchObject({ ok: false, code: "source-changed" })
+  expect(installedPackages()).toEqual([])
+  expect(await installDesktopPackageV1(manifest.id, serving("1.0.0"), "global", shown)).toMatchObject({ ok: true })
+  expect(installedPackages().map(pkg => pkg.manifest.version)).toEqual(["1.0.0"])
+})
+
 // AC-04 (manual update path): a newer catalog version keeps the package switch and every component switch.
 test("installing a newer catalog version over an installed package keeps the user's switches", async () => {
   const manifest = catalog().usable.find(item => item.manifest.id === "package:supabase")!.manifest
@@ -273,7 +285,21 @@ test("credential values split into declared secrets and typed plugin options", (
   expect(splitPackageCredentialValues({ "pkg#option:token": "t0k", "pkg#option:port": "8080", "pkg#option:verbose": "true", "api-key": "k" }, items)).toEqual({
     secrets: { "api-key": "k" },
     options: { token: "t0k", port: 8080, verbose: true },
+    mcpVersions: {},
   })
   expect(splitPackageCredentialValues({ "pkg#option:port": "eighty" }, items)).toBeUndefined()
   expect(splitPackageCredentialValues({ "pkg#option:verbose": "yes" }, items)).toBeUndefined()
+})
+
+// #2000 UX-03:管理页的「配置」也走同一个写口 —— 连接器版本进 mcpVersions[key];文字设置与版本可以留空
+// (留空 = 用原命令),只有密钥不能是空的。
+test("#2000 the one credential write also carries connector versions; only a key may not be empty", () => {
+  const items = [
+    { kind: "option" as const, componentId: "c", prerequisiteId: "pkg#option:user", serviceName: "s", label: "user", key: "user", type: "string" as const, description: "", required: false, sensitive: false, configured: false },
+    { kind: "mcp-version" as const, componentId: "mcp:x", prerequisiteId: "pkg#version", serviceName: "x", label: "x", key: "mcp:x", token: "x@latest", value: "1.0.0" },
+    { kind: "secret" as const, componentId: "c", prerequisiteId: "api-key", serviceName: "s", label: "API Key", saved: false },
+  ]
+  expect(splitPackageCredentialValues({ "pkg#option:user": "", "pkg#version": "" }, items)).toEqual({ secrets: {}, options: { user: "" }, mcpVersions: { "mcp:x": "" } })
+  expect(splitPackageCredentialValues({ "pkg#version": "2.0.0", "api-key": "k" }, items)).toEqual({ secrets: { "api-key": "k" }, options: {}, mcpVersions: { "mcp:x": "2.0.0" } })
+  expect(splitPackageCredentialValues({ "api-key": "  " }, items)).toBeUndefined()
 })

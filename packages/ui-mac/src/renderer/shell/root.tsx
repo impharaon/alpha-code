@@ -17,7 +17,9 @@ import { EngineServerProvider, ServerConnection, useServer, type EngineServer } 
 import { useServerSync } from "../stores/engine-sync"
 import { useTabs } from "../stores/tabs"
 import { TerminalChannelProvider } from "../stores/terminal-channel"
-import { Banner, Button, EmptyState, Toaster } from "../design-system"
+import { Banner, Button, EmptyState, toast, Toaster } from "../design-system"
+import { t } from "../i18n"
+import type { AuthErrorCode } from "../../preload/types"
 import { settingsStore } from "../features/settings"
 import { registerAutomationRunOpener } from "../automations/automation-state"
 import { handOffRoute } from "../reload-place"
@@ -33,8 +35,6 @@ export type RootShellProps = {
   defaultThemeId: string
   themes?: readonly DesktopTheme[]
   engine: EngineServer
-  /** 连接门里的「重启本地引擎」。 */
-  restartEngine?: () => Promise<boolean>
   /** 主进程菜单命令(id)的来源;缺省读 `window.api.onMenuCommand`。 */
   onMenuCommand?: (listener: (id: string) => void) => () => void
   /** 点系统通知时回到那个对话:按发出通知的那台服务器的键打开(DESIGN-v033-plugins-preview-office §4.9)。 */
@@ -52,9 +52,10 @@ export function RootShell(props: RootShellProps) {
             <TabsProvider storage={props.platform.storage(TABS_STORAGE.bucket)}>
               <LayoutProvider storage={storage}>
                 <EngineServerProvider server={props.engine}>
-                  <EngineGate engine={props.engine} restartEngine={props.restartEngine}>
+                  <EngineGate engine={props.engine}>
                     <MenuCommandBridge subscribe={props.onMenuCommand} />
                     <TurnNotifications platform={props.platform} openSession={props.openSession} />
+                    <AuthErrorNotice />
                     {props.children}
                   </EngineGate>
                 </EngineServerProvider>
@@ -72,17 +73,35 @@ export function RootShell(props: RootShellProps) {
  * 引擎连接门(DESIGN-v033-core-reliability §4.1):首次就绪前显示启动屏;从未就绪且连不上给重试、重启本地引擎,有别的服务器时可以换过去。
  * I-A1:某服务器首次就绪之后,探活或事件流出状况都**不再卸载**工作台(路由、首页选择、草稿、终端都留着),只在上方显示非阻断横幅,
  * 文案与动作同上。只有切服务器与引擎换代的整页重载会重建工作台。
+ * UX-06:「重启本地引擎」只重启引擎进程(main 的 retry-engine,与设置页、输入框状态行同一条路),不退出重开整个应用 ——
+ * 横幅之所以不卸载工作台,就是为了草稿与终端留着;只在看的是本机内置引擎时给(看后台自动化会话时不给 —— 那台
+ * 引擎不归这个按钮管)。点了的按钮原地转圈,结果回来再恢复。
  */
-export function EngineGate(props: { engine: EngineServer; restartEngine?: () => Promise<boolean>; children: JSX.Element }) {
+export function EngineGate(props: {
+  engine: EngineServer
+  /** 只重启本机引擎进程;缺省走 main 的 retry-engine。 */
+  restartEngine?: () => Promise<boolean>
+  children: JSX.Element
+}) {
   const [restarting, setRestarting] = createSignal(false)
+  const [checking, setChecking] = createSignal(false)
   onMount(() => onCleanup(props.engine.pollHealth()))
   const connection = () => props.engine.connection()
   const others = () => props.engine.list.filter((conn) => ServerConnection.key(conn) !== props.engine.key)
+  const retry = async () => {
+    setChecking(true)
+    try {
+      await props.engine.checkHealth()
+    } finally {
+      setChecking(false)
+    }
+  }
   const restart = async () => {
-    if (!props.restartEngine) return
     setRestarting(true)
     try {
-      await props.restartEngine()
+      const restartEngine = props.restartEngine ?? (() => window.api.recovery.retryEngine())
+      const restarted = await restartEngine().catch(() => false)
+      if (!restarted) toast.error("没能重启本地引擎", "请再试一次。")
       await props.engine.checkHealth()
     } finally {
       setRestarting(false)
@@ -90,10 +109,11 @@ export function EngineGate(props: { engine: EngineServer; restartEngine?: () => 
   }
   const actions = () => (
     <>
-      <Button variant="secondary" icon="refresh" onClick={() => void props.engine.checkHealth()}>
+      <Button variant="secondary" icon="refresh" loading={checking()} onClick={() => void retry()}>
         重试
       </Button>
-      <Show when={props.restartEngine}>
+      {/* 只有本机内置引擎能被重启(retry-engine 重启的就是它);后台自动化引擎也走本机回环地址,但那不是它。 */}
+      <Show when={props.engine.current && ServerConnection.builtin(props.engine.current)}>
         <Button variant="primary" loading={restarting()} onClick={() => void restart()}>
           重启本地引擎
         </Button>
@@ -128,6 +148,31 @@ export function EngineGate(props: { engine: EngineServer; restartEngine?: () => 
       {props.children}
     </Show>
   )
+}
+
+const AUTH_ERROR_COPY = {
+  provider_error: "codepuppy.auth.errProvider",
+  invalid_callback: "codepuppy.auth.errCallback",
+  state_mismatch: "codepuppy.auth.errState",
+  exchange_failed: "codepuppy.auth.errExchange",
+  contract_incompatible: "codepuppy.auth.errContract",
+} as const satisfies Record<AuthErrorCode, string>
+
+/**
+ * U03:浏览器里登录回来却没成(取消、过期、网络、版本不兼容)时说清楚,并给「重新登录」。
+ * main 一直广播 `auth-error`,但没有任何界面接它 —— 用户点完登录,应用毫无反应。版本不兼容时再登一次也不会成,不给重试。
+ */
+export function AuthErrorNotice(props: { subscribe?: (listener: (e: { code: AuthErrorCode }) => void) => () => void; signIn?: () => void }) {
+  const subscribe = props.subscribe ?? ((listener: (e: { code: AuthErrorCode }) => void) => window.api.auth.onError(listener))
+  const signIn = () => (props.signIn ?? (() => void window.api.auth.start()))()
+  onCleanup(
+    subscribe((event) => {
+      const detail = t(AUTH_ERROR_COPY[event.code] ?? "codepuppy.auth.errCallback")
+      if (event.code === "contract_incompatible") return void toast.error(t("codepuppy.auth.failed"), detail)
+      toast.error(t("codepuppy.auth.failed"), detail, { label: t("codepuppy.auth.retry"), onClick: signIn })
+    }),
+  )
+  return null
 }
 
 /** 主进程菜单(新建对话、打开设置、侧栏开关、前进后退…)派发到同一个命令服务。 */

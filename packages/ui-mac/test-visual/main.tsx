@@ -111,7 +111,7 @@ installPreloadStub(
   { catalog, account: summary, providerKeys: keys, auth: { status: "logged-in", mode: "platform" } as never },
   {},
   scene.startsWith("composer-")
-    ? { sessionInspector: { contextBreakdown: async () => ({ ok: true, sources: [], usedTokens: 24_000, windowTokens: 128_000 }) } }
+    ? { sessionInspector: { contextBreakdown: async () => ({ ok: true, usedTokens: 24_000, windowTokens: 128_000 }) } }
     : {},
 )
 

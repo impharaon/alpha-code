@@ -43,6 +43,9 @@ export type CloudRunState = {
   delivery: { status: "pending" | "downloading" | "saved" | "failed"; failure?: CloudRunDeliveryFailure }
 }
 
+/** 广播之外给宿主的附注(不进冻结的 `cloud-run-state` 载荷):平台回报的任务种类(如 research),还没拿到过状态回包时缺席。 */
+export type CloudRunNote = { kind?: string }
+
 /** 待取清单的一条:哪个项目里的哪个 run,由哪个账户发起(resume 只接着取当前账户的)。 */
 export type PendingCloudRun = { directory: string; runId: string; account: string }
 /** 待会话受理清单的一条 = 交给 sidecar 的那份回流载荷(产物已核验落盘)。 */
@@ -70,7 +73,7 @@ export type CloudRunTrackerDeps = {
   ) => Pick<SaveRunDeps, "download" | "register" | "artifactNameOwner">
   /** saveCloudRun 落定之后(镜像 Outputs、通知产物面板重读)。 */
   afterSave: (directory: string, runId: string, saved: CloudRunManifest) => void
-  broadcast: (state: CloudRunState) => void
+  broadcast: (state: CloudRunState, note: CloudRunNote) => void
   /** 第 attempt 次瞬态失败之后的退避。 */
   wait: (attempt: number) => Promise<void>
   log: (message: string) => void
@@ -106,6 +109,7 @@ type Task = {
 export function createCloudRunTracker(deps: CloudRunTrackerDeps) {
   const inflight = new Map<string, Task>()
   const states = new Map<string, CloudRunState>()
+  const kinds = new Map<string, string>()
   // 上一次成功的产物列表里的描述符 id —— 「完整集合」只认平台列过的,不认本地 manifest 里碰巧有的。
   const listed = new Map<string, string[]>()
   const keyOf = (directory: string, runId: string) => `${directory}\0${runId}`
@@ -161,9 +165,11 @@ export function createCloudRunTracker(deps: CloudRunTrackerDeps) {
     deps.ready(run)
   }
 
-  function publish(directory: string, runId: string, patch: { job?: CloudRunState["job"]; delivery: CloudRunState["delivery"] }) {
+  function publish(directory: string, runId: string, patch: { job?: CloudRunState["job"]; delivery: CloudRunState["delivery"]; kind?: string }) {
     const key = keyOf(directory, runId)
     const read = readArtifactManifest(directory, runId)
+    const kind = patch.kind ?? kinds.get(key)
+    if (kind) kinds.set(key, kind)
     const state: CloudRunState = {
       directory,
       runId,
@@ -172,7 +178,7 @@ export function createCloudRunTracker(deps: CloudRunTrackerDeps) {
       delivery: patch.delivery,
     }
     states.set(key, state)
-    deps.broadcast(state)
+    deps.broadcast(state, kind ? { kind } : {})
   }
 
   function start(directory: string, runId: string) {
@@ -236,7 +242,7 @@ export function createCloudRunTracker(deps: CloudRunTrackerDeps) {
     if (!alive(task)) return undefined
     if (!("job_id" in status)) return { scope: "status", code: status.error }
     while (!TERMINAL_STATUSES.has(status.status)) {
-      publish(task.directory, task.runId, { job: jobOf(status), delivery: { status: "pending" } })
+      publish(task.directory, task.runId, { job: jobOf(status), kind: status.kind, delivery: { status: "pending" } })
       const ended = await untilTerminal(task)
       if (!alive(task)) return undefined
       if (ended.code) return { scope: "status", code: ended.code }
@@ -247,7 +253,7 @@ export function createCloudRunTracker(deps: CloudRunTrackerDeps) {
       if (!ended.woken) break
     }
     const settled = status
-    publish(task.directory, task.runId, { job: jobOf(settled), delivery: { status: "downloading" } })
+    publish(task.directory, task.runId, { job: jobOf(settled), kind: settled.kind, delivery: { status: "downloading" } })
 
     const list = await deps.artifacts(task.runId)
     if (!alive(task)) return undefined

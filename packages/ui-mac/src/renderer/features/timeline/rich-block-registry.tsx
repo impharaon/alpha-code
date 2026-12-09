@@ -7,7 +7,7 @@
 import { marked } from "marked"
 import type { JSX } from "solid-js"
 import { render } from "solid-js/web"
-import { Chart, DataTable, DiagramFrame, downloadCsvFile, Icon, IconButton, InlineNotice, type DataColumn, type IconName } from "../../design-system"
+import { Chart, csvFileContent, DataTable, DiagramFrame, downloadCsvFile, Icon, IconButton, InlineNotice, type DataColumn, type IconName } from "../../design-system"
 import { parseRichFence, type CalloutTone, type RichBlockKind, type RichBlockResult, type TableCell } from "../../../shared/rich-block-manifest"
 import { sanitizeMarkdownHtml } from "../../services/markdown-stream"
 import type { PreviewSource, WorkspaceIdentity } from "../preview"
@@ -171,12 +171,28 @@ const KIND_LABEL: Record<RichBlockKind, string> = { mermaid: "流程图", chart:
 function RichBlockView(props: { result: Extract<RichBlockResult, { ok: true }>; source: string; onExpand?: () => void; options: RichBlockRegistryOptions }) {
   const value = props.result
   switch (value.kind) {
-    case "chart":
+    case "chart": {
+      // #timeline-rich-blocks:图表带关键数字(各系列最新值与涨跌),标题栏可以把图背后的数据下载成表格。
+      const title = value.spec.title ?? "图表"
+      const downloadData = () => {
+        const columns = [{ key: "label", label: "项目" }, ...value.spec.series.map((series, i) => ({ key: `s${i}`, label: series.name }))]
+        const rows = value.spec.labels.map((label, row) => Object.fromEntries([["label", label], ...value.spec.series.map((series, i) => [`s${i}`, series.values[row] ?? null])]))
+        ;(props.options.onExportCsv ?? downloadCsvFile)(csvFileContent(columns, rows), `${title}.csv`)
+      }
       return (
-        <DiagramFrame title={value.spec.title ?? "图表"} source={props.source} onExpand={props.onExpand} onCopyError={props.options.onCopyError}>
-          <Chart type={value.spec.type} labels={value.spec.labels} series={value.spec.series} title={value.spec.title} unit={value.spec.unit} max={value.spec.max} />
+        <DiagramFrame
+          title={title}
+          icon="chart"
+          fill
+          source={props.source}
+          onExpand={props.onExpand}
+          onCopyError={props.options.onCopyError}
+          actions={<IconButton icon="download" label="下载数据" size="sm" onClick={downloadData} />}
+        >
+          <Chart type={value.spec.type} labels={value.spec.labels} series={value.spec.series} title={value.spec.title} unit={value.spec.unit} max={value.spec.max} summary />
         </DiagramFrame>
       )
+    }
     case "datatable": {
       const columns: DataColumn<Record<string, TableCell>>[] = value.spec.columns.map((column) => ({
         key: column.key,

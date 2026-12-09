@@ -11,7 +11,7 @@ import { configureUserDataPath } from "./user-data-path"
 //
 // mock.module 是进程级的,会污染同进程其它测试文件 ⇒ 由 subprocess-cases.test.ts 起子进程跑。
 
-import { expect, mock, test } from "bun:test"
+import { expect, jest, mock, setSystemTime, test } from "bun:test"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import { join } from "node:path"
@@ -22,7 +22,15 @@ configureUserDataPath(ROOT)
 const PROJECT = fs.mkdtempSync(join(os.tmpdir(), "codepuppy-1353-project-"))
 
 /** 引擎侧被调用过什么。断言的核心是它**空着**。 */
-const engine: { created: unknown[]; prompted: unknown[]; down: boolean } = { created: [], prompted: [], down: false }
+const engine: {
+  created: unknown[]
+  prompted: unknown[]
+  interrupted: unknown[]
+  down: boolean
+  onPrompt?: () => void
+  /** 给了就由它决定「等这一轮跑完」什么时候回来(停止本次的用例让它一直等到被中断)。 */
+  onWait?: (signal: AbortSignal | undefined) => Promise<unknown>
+} = { created: [], prompted: [], interrupted: [], down: false }
 /** 落盘的 run 文件:`status.json` 的内容就是本票在自动化侧的用户可观察面。 */
 const runFiles: Array<{ runId: string; files: Record<string, string> }> = []
 
@@ -69,12 +77,16 @@ mock.module("./engine-client", () => ({
       },
       prompt: async (args: unknown) => {
         engine.prompted.push(args)
+        engine.onPrompt?.()
         return {}
       },
-      interrupt: async () => ({ interrupted: true }),
+      interrupt: async (args: unknown) => {
+        engine.interrupted.push(args)
+        return { interrupted: true }
+      },
       remove: async () => undefined,
     },
-    experimental: { session: { wait: async () => undefined } },
+    experimental: { session: { wait: async (_args: unknown, options?: { signal?: AbortSignal }) => engine.onWait?.(options?.signal) } },
     message: {
       list: async () => ({
         data: [
@@ -90,15 +102,16 @@ const { initModerationKeywords, resetModerationKeywordsForTests, MODERATION_BLOC
   "./moderation-keywords"
 )
 const { saveAutomation, getAutomation, readAutomationState, writeAutomationState } = await import("./codepuppy-automations")
-const { startAutomationScheduler, runAutomationNow, rearmAutomations } = await import("./automation-scheduler")
+const { startAutomationScheduler, runAutomationNow, rearmAutomations, automationRunningSince, stopAutomationRun } = await import("./automation-scheduler")
 const { initAutomationLlm, llmParseAutomation } = await import("./automation-llm")
 const { unattendedRuns } = await import("./codepuppy-unattended")
 const { buildUnattendedAck } = await import("./codepuppy-sidecar-messages")
 unattendedRuns.attach((message) => unattendedRuns.acknowledge(buildUnattendedAck(message.seq, message.nonce)))
 
-startAutomationScheduler({
-  awaitServer: async () => ({ url: "http://127.0.0.1:1/", username: null, password: null }),
-})
+const readyServer = async () => ({ url: "http://127.0.0.1:1/", username: null, password: null })
+/** 等引擎就绪的那一步;停止本次的用例把它换成一直不就绪。 */
+let serverWait: () => Promise<{ url: string; username: string | null; password: string | null }> = readyServer
+startAutomationScheduler({ awaitServer: () => serverWait() })
 
 /** 真词表 store,由一个假 fetch 喂一条真形状的响应 —— 匹配语义走生产的 shared/moderation-keywords。 */
 async function armKeywords(...words: string[]) {
@@ -189,6 +202,122 @@ test("#1951 本机运行的记录写 target(local-session、自动化引擎、�
   expect(record && "sessionID" in record).toBe(false)
   expect(record && "enginePurpose" in record).toBe(false)
   expect(getAutomation("target-1")?.history?.[0]).toEqual(record)
+})
+
+// #shell-automations:左栏任务行在运行时写「运行中 · 已用时」—— main 的清单要带上这一次从何时开始,跑完即清掉。
+test("运行中的那一次带开始时刻;没在跑的任务与跑完之后都没有", async () => {
+  await armKeywords("赌博")
+  expect(saveAutomation(makeTask("since-1", "每天把测试跑一遍并写个小结")).ok).toBe(true)
+  // 冻住时钟(#1300 默认动作):开始时刻就是这次运行开始时读到的那一刻,与机器闲忙无关。
+  const startedAt = Date.parse("2026-12-08T09:00:00.000Z")
+  let during: number | null | undefined
+  let other: number | null | undefined
+  engine.onPrompt = () => {
+    during = automationRunningSince("since-1")
+    other = automationRunningSince("clean-1")
+  }
+  setSystemTime(startedAt)
+  try {
+    expect(await runAutomationNow("since-1")).toEqual({ ok: true })
+  } finally {
+    setSystemTime()
+    engine.onPrompt = undefined
+  }
+  expect(during).toBe(startedAt)
+  expect(other).toBeNull()
+  expect(automationRunningSince("since-1")).toBeNull()
+})
+
+// #shell-automations 任务详情的「停止本次」:中断引擎那一轮,这一次记为「已停止」(不是失败、不计入连败熔断);
+// 没在跑的任务停不了,说清楚原因码。
+test("停止本次:正在跑的那一轮被中断,这一次记为 stopped;没在跑的任务返回 automation-stop-not-running", async () => {
+  await armKeywords("赌博")
+  expect(saveAutomation(makeTask("stop-1", "每天把测试跑一遍并写个小结")).ok).toBe(true)
+  expect(stopAutomationRun("stop-1")).toEqual({ ok: false, code: "automation-stop-not-running", reason: "task is not running" })
+  engine.interrupted.length = 0
+  let waiting!: () => void
+  const waitingStarted = new Promise<void>((resolve) => (waiting = resolve))
+  engine.onWait = (signal) =>
+    new Promise((_resolve, reject) => {
+      waiting()
+      signal?.addEventListener("abort", () => reject(signal.reason))
+    })
+  try {
+    const run = runAutomationNow("stop-1")
+    await waitingStarted
+    expect(automationRunningSince("stop-1")).not.toBeNull()
+    expect(stopAutomationRun("stop-1")).toEqual({ ok: true })
+    expect(await run).toEqual({ ok: true })
+  } finally {
+    engine.onWait = undefined
+  }
+  const record = getAutomation("stop-1")?.lastRun
+  expect(record?.status).toBe("stopped")
+  expect(record?.summary).toBe("已手动停止")
+  expect(engine.interrupted).toEqual([{ sessionID: `sess-${engine.created.length}` }])
+  expect(automationRunningSince("stop-1")).toBeNull()
+  expect(stopAutomationRun("stop-1").ok).toBe(false)
+})
+
+// 复审 2-3:引擎进程活着但一直不就绪(就绪等待没有尽头)时点「停止本次」,过去返回成功、这次却一直「运行中」,
+// 之后的运行全被「另一个任务在运行」挡住。停止要结束这段等待、让出运行位,这次记为「已停止」。
+test("停止本次:等引擎就绪时停止 ⇒ 这次立刻记为 stopped,运行位让出,下一次照常能跑", async () => {
+  expect(saveAutomation(makeTask("stop-2", "每天把测试跑一遍并写个小结")).ok).toBe(true)
+  let waiting!: () => void
+  const waitingStarted = new Promise<void>((resolve) => (waiting = resolve))
+  serverWait = () => {
+    waiting()
+    return new Promise(() => {})
+  }
+  try {
+    const run = runAutomationNow("stop-2")
+    await waitingStarted
+    expect(automationRunningSince("stop-2")).not.toBeNull()
+    expect(stopAutomationRun("stop-2")).toEqual({ ok: true })
+    const settled = await Promise.race([run, new Promise((resolve) => setTimeout(() => resolve("still running"), 1000))])
+    expect(settled).toEqual({ ok: true })
+  } finally {
+    serverWait = readyServer
+  }
+  const record = getAutomation("stop-2")?.lastRun
+  expect(record?.status).toBe("stopped")
+  expect(record?.summary).toBe("已手动停止")
+  expect(automationRunningSince("stop-2")).toBeNull()
+  // 运行位已经让出:再跑一次不会被「另一个任务在运行」挡回。
+  expect(await runAutomationNow("stop-2")).toEqual({ ok: true })
+  expect(getAutomation("stop-2")?.lastRun?.status).not.toBe("stopped")
+})
+
+// 复审 2-3 续:引擎一直不就绪时,没人点停止的定时运行过去会一直占着运行位。单次最长运行时间从这次开始就算,
+// 等就绪也在里面:到点了这次记为失败(人话原因「应用未就绪」),运行位让出。
+test("引擎一直不就绪:到了单次最长运行时间,这次记为失败(应用未就绪)并让出运行位,不用手动停止", async () => {
+  expect(saveAutomation(makeTask("ready-timeout", "每天把测试跑一遍并写个小结")).ok).toBe(true)
+  let waiting!: () => void
+  const waitingStarted = new Promise<void>((resolve) => (waiting = resolve))
+  serverWait = () => {
+    waiting()
+    return new Promise(() => {})
+  }
+  jest.useFakeTimers()
+  let run: Promise<unknown>
+  try {
+    run = runAutomationNow("ready-timeout")
+    await waitingStarted
+    jest.advanceTimersByTime(4 * 60_000)
+    await Promise.resolve()
+    expect(automationRunningSince("ready-timeout"), "还没到单次最长运行时间就结束了").not.toBeNull()
+    jest.advanceTimersByTime(60_000)
+  } finally {
+    jest.useRealTimers()
+    serverWait = readyServer
+  }
+  const settled = await Promise.race([run!, new Promise((resolve) => setTimeout(() => resolve("still running"), 1000))])
+  expect(settled).toEqual({ ok: true })
+  const record = getAutomation("ready-timeout")?.lastRun
+  expect(record?.status).toBe("failed")
+  expect(record?.reasonCode).toBe("automation-run-not-ready")
+  expect(automationRunningSince("ready-timeout")).toBeNull()
+  expect(await runAutomationNow("ready-timeout")).toEqual({ ok: true })
 })
 
 test("词表读不到时不拦 —— 定时任务照跑(没做过的检查不摆出一个做过的样子)", async () => {

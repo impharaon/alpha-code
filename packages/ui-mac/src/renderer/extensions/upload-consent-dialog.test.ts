@@ -548,11 +548,22 @@ test("package authorization and the installed card display skills without a bund
     packageDetail: async () => null,
     installedCapabilities: async () => ({ packageId: "claude:package", scope: "global", presentation: { displayName: "Package", version: "1.0.0" },
       components: [{ componentId: "skill:source-skill", kind: "skill", name: "source-skill" }], cloudEntries: [], secretNeeds: [] }),
+    // #2000:详情页订阅 main 推来的定制中心变化(设置与版本建议跟着刷新)。
+    onHubViewChanged: () => () => {},
   } } })
   const host = document.createElement("div")
   document.body.append(host)
+  // #2000:只有从目录装的包,目录里没有它时才说「目录里已没有这个包的说明」;从别处装的包说它自己的那句说明。
   disposers.push(runtime.render(() => runtime.createComponent(runtime.InstalledPackageDetail, {
     pack: { packageId: "claude:package", desiredState: "enabled", installedGraphDigest: "sha256:" + "1".repeat(64), displayName: "Package", rootComponentName: "package-root", version: "1.0.0", origin: "imported-claude", components },
+    label: "Package", description: "Package 自己写的说明", ext: { store: { mcp: {}, receipts: [] } } as unknown as Parameters<typeof InstalledPackageDetail>[0]["ext"], menu: undefined, onBack: () => {},
+  }), host))
+  await flush()
+  expect(host.querySelector("[data-package-catalog-gone]")).toBeNull()
+  expect(host.textContent).toContain("Package 自己写的说明")
+  host.replaceChildren()
+  disposers.push(runtime.render(() => runtime.createComponent(runtime.InstalledPackageDetail, {
+    pack: { packageId: "claude:package", desiredState: "enabled", installedGraphDigest: "sha256:" + "1".repeat(64), displayName: "Package", rootComponentName: "package-root", version: "1.0.0", origin: "catalog", source: { kind: "catalog" }, components },
     label: "Package", ext: { store: { mcp: {}, receipts: [] } } as unknown as Parameters<typeof InstalledPackageDetail>[0]["ext"], menu: undefined, onBack: () => {},
   }), host))
   await flush()

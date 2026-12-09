@@ -100,6 +100,17 @@ export function clearAccountSummary() {
   setShared(null)
 }
 
+/**
+ * #2000 F6:输入框的模型链每走一遍(挂上、切会话)都要账户状态。有共享现值就用它 —— 什么时候取新归本模块(回到窗口、
+ * 打开头像菜单 / 「账户与用量」、一轮对话结束),输入框不为自己再问一次;还没有才取。
+ * 从应用打开过订阅 / 充值页面之后不复用(付款可能刚改了余额)。
+ */
+export function currentAccountSummary(): ReturnType<typeof readAccountSummary> {
+  const value = shared()
+  if (value && !walletPageOpened) return Promise.resolve(value)
+  return readAccountSummary()
+}
+
 /** 打开头像菜单 / 「账户与用量」、一轮对话结束:现在就取。失败静默(保留已显示的内容)。 */
 export function refreshAccountSummary() {
   void readAccountSummary().catch(() => {})

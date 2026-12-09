@@ -14,6 +14,8 @@ export type BuildIdentity = {
   /** 系统名与版本,如 "macOS 15.3.1";取不到为空串。 */
   os: string
   arch: string
+  /** 随包引擎(内核)的版本,如 "2.2.5";取不到为空串。只在「版本」卡上单列一行,不进复制的那一行(BR-02 的格式不变)。 */
+  engine: string
 }
 
 const UNKNOWN = "未知"

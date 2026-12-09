@@ -186,6 +186,14 @@ describe("alpha 桌面菜单只发布接得住的命令", () => {
   })
 })
 
+// UX-10:系统菜单的「检查更新」交给窗口里的中文更新条;菜单项本身过去仍是英文「Check for Updates...」。
+test("UX-10 macOS App 菜单的「检查更新…」写中文", () => {
+  const { template } = buildFor("macos")
+  const labels = (template[0]!.submenu ?? []).map((item) => item.label)
+  expect(labels).toContain("检查更新…")
+  expect(labels).not.toContain("Check for Updates...")
+})
+
 // REQ-139(#1178):App 菜单的 About / Hide / Quit 文案 —— 显示名,不是身份名。
 //
 // 保证(删掉本块会失去什么):`menu.ts` 里那三条显式 label 被删掉/写错时,菜单会静默回落成

@@ -1,17 +1,29 @@
 // DiagramFrame(图示:缩放、复制源码、展开到预览)与 DocumentPreviewFrame(唯一预览页签里铺满的正文外框)。
 import { createSignal, Show, type JSX } from "solid-js"
-import { Icon } from "../icons"
+import { Icon, type IconName } from "../icons"
 import { IconButton } from "../primitives/button"
 import { CopyButton } from "./code"
 import { clampZoom, ZOOM_MAX, ZOOM_MIN, ZOOM_STEP, zoomText } from "./zoom"
 
-export function DiagramFrame(props: { title: string; source: string; children: JSX.Element; onExpand?: () => void; onCopyError?: (message: string) => void }) {
+export function DiagramFrame(props: {
+  title: string
+  source: string
+  children: JSX.Element
+  onExpand?: () => void
+  onCopyError?: (message: string) => void
+  /** 标题前的图标;缺省是流程图。 */
+  icon?: IconName
+  /** 放在复制源码之前的额外动作(例如图表的「下载数据」)。 */
+  actions?: JSX.Element
+  /** 内容铺满外框宽度(图表);缺省按内容自身大小(流程图)。 */
+  fill?: boolean
+}) {
   const [zoom, setZoom] = createSignal(1)
   return (
     <figure class="ui-frame ui-diagram" aria-label={props.title}>
       <div class="ui-frame-bar">
         <span class="nm">
-          <Icon name="workflow" size={14} />
+          <Icon name={props.icon ?? "workflow"} size={14} />
           {props.title}
         </span>
         <span class="acts">
@@ -20,12 +32,13 @@ export function DiagramFrame(props: { title: string; source: string; children: J
             {zoomText(zoom())}
           </button>
           <IconButton icon="zoom-in" label="放大" size="sm" disabled={zoom() >= ZOOM_MAX} onClick={() => setZoom((z) => clampZoom(z + ZOOM_STEP))} />
+          {props.actions}
           <CopyButton text={() => props.source} label="复制源码" onError={props.onCopyError} />
           <Show when={props.onExpand}>{(expand) => <IconButton icon="maximize" label="在预览中打开" size="sm" onClick={() => expand()()} />}</Show>
         </span>
       </div>
       <div class="ui-frame-body ui-diagram-body">
-        <div class="ui-zoom" style={{ transform: `scale(${zoom()})` }}>
+        <div class={props.fill ? "ui-zoom fill" : "ui-zoom"} style={{ transform: `scale(${zoom()})` }}>
           {props.children}
         </div>
       </div>

@@ -87,6 +87,12 @@ export function packageMcpNamesFor(graphs: readonly GraphNodes[], convergence: E
   return [...new Set(names)]
 }
 
+/** #2000 F3:一轮收敛到哪些目录 —— 全部活着的目录(装 / 删 / 改包、引擎就绪),或只是刚就绪的那几个目录。 */
+type ConvergenceScope = ReadonlySet<string> | "all"
+const widenScope = (a: ConvergenceScope | undefined, b: ConvergenceScope): ConvergenceScope =>
+  a === "all" || b === "all" ? "all" : new Set([...(a ?? []), ...b])
+const coversScope = (outer: ConvergenceScope, inner: ConvergenceScope) => outer === "all" || (inner !== "all" && [...inner].every((directory) => outer.has(directory)))
+
 /**
  * design v9 §4.4「运行时收敛」: the only main entry for runtime operations on managed global MCP. Same name runs
  * serially; a request during a run schedules exactly one rerun (coalesced); different names never wait for each
@@ -99,22 +105,43 @@ export function createManagedMcpConvergence(deps: ManagedMcpConvergenceDeps) {
   const tails = new Map<string, Promise<unknown>>()
   const queued = new Map<string, Promise<PackageMcpActivationV1[]>>()
   const running = new Map<string, (rerun: Promise<PackageMcpActivationV1[]>) => void>()
-  const request = (name: string): Promise<PackageMcpActivationV1[]> => {
+  const scopes = new Map<string, ConvergenceScope>()
+  const runningScopes = new Map<string, ConvergenceScope>()
+  const restarts = new Set<string>() // #2000: names whose next round carries the user's 重连 (restart every connector it reaches)
+  const request = (name: string, only: string | undefined, restart: boolean): Promise<PackageMcpActivationV1[]> => {
+    const asked: ConvergenceScope = only ? new Set([only]) : "all"
     const waiting = queued.get(name)
-    if (waiting) return waiting
+    if (restart) restarts.add(name)
+    if (waiting) {
+      scopes.set(name, widenScope(scopes.get(name), asked))
+      return waiting
+    }
+    scopes.set(name, asked)
     // Boxed: resolving with the rerun's promise itself would adopt it and wait for this very round.
     const superseded = Promise.withResolvers<{ rerun: Promise<PackageMcpActivationV1[]> }>()
     const supersede = (rerun: Promise<PackageMcpActivationV1[]>) => superseded.resolve({ rerun })
     const round = (tails.get(name) ?? Promise.resolve()).then(() => {
       queued.delete(name)
+      const scope = scopes.get(name) ?? "all"
+      scopes.delete(name)
+      const restarting = restarts.delete(name)
       running.set(name, supersede)
-      return converge(name, deps, superseded.promise.then(() => undefined))
+      runningScopes.set(name, scope)
+      // A superseded round applied nothing: its 重连 passes to the round that took its place, which runs it once if still enabled.
+      return converge(name, deps, superseded.promise.then(() => undefined), scope, restarting).then((results) => {
+        if (!results && restarting) restarts.add(name)
+        return results
+      })
     }).finally(() => {
-      if (running.get(name) === supersede) running.delete(name)
+      if (running.get(name) !== supersede) return
+      running.delete(name)
+      runningScopes.delete(name)
     })
     const run = round.then((results) => results ?? superseded.promise.then((next) => next.rerun))
     queued.set(name, run)
-    running.get(name)?.(run)
+    // Only a round that reaches every directory the running one would may take its place; a narrower one runs after it.
+    const current = runningScopes.get(name)
+    if (current && coversScope(asked, current)) running.get(name)?.(run)
     const tail = round.catch(() => undefined)
     tails.set(name, tail)
     void tail.then(() => {
@@ -122,8 +149,9 @@ export function createManagedMcpConvergence(deps: ManagedMcpConvergenceDeps) {
     })
     return run
   }
-  return async function convergeManagedMcp(names: readonly string[]): Promise<PackageMcpActivationV1[]> {
-    return (await Promise.all([...new Set(names)].map(request))).flat()
+  /** `directory`:只收敛到这一个刚就绪的目录(#2000 F3);缺省 = 全部活着的目录。`restart`:用户点的「重连」,够到的启用连接器都重新启动。 */
+  return async function convergeManagedMcp(names: readonly string[], directory?: string, options: { restart?: boolean } = {}): Promise<PackageMcpActivationV1[]> {
+    return (await Promise.all([...new Set(names)].map((name) => request(name, directory, options.restart === true)))).flat()
   }
 }
 
@@ -185,7 +213,7 @@ function roundInputs(name: string, enabled: boolean, graph: PackageGraphV1 | und
   }
 }
 
-async function converge(name: string, deps: ManagedMcpConvergenceDeps, superseded: Promise<void>): Promise<PackageMcpActivationV1[] | undefined> {
+async function converge(name: string, deps: ManagedMcpConvergenceDeps, superseded: Promise<void>, scope: ConvergenceScope, restart: boolean): Promise<PackageMcpActivationV1[] | undefined> {
   let abandoned = false
   void superseded.then(() => { abandoned = true })
   const directory = deps.directory()
@@ -213,10 +241,10 @@ async function converge(name: string, deps: ManagedMcpConvergenceDeps, supersede
   let results: PackageMcpActivationV1[]
   try {
     const client = engineClient(await deps.awaitServer())
-    const directories = [...new Set([directory, ...(await client.debug.location.list()).map(location => location.directory)])]
+    const directories = scope === "all" ? [...new Set([directory, ...(await client.debug.location.list()).map(location => location.directory)])] : [...scope]
     results = await Promise.all(directories.map(target => {
       const selected = inputs.find(item => item.graph?.effect && packageAppliesAt(item.graph, target) && item.record.desiredState === "enabled") ?? inputs.find(item => item.graph?.effect && packageAppliesAt(item.graph, target)) ?? inputs.find(item => !item.graph?.effect && item.record.desiredState === "enabled") ?? inputs.find(item => !item.graph?.effect)
-      return applyAt(client, target, name, selected?.record, selected?.graph, selected?.inputs ?? missing)
+      return applyAt(client, target, name, selected?.record, selected?.graph, selected?.inputs ?? missing, restart)
     }))
   } catch { results = [{ directory, name, status: "unavailable", detail: "Engine is unavailable; installed content is retained" }] }
   for (const { record, graph } of candidates) {
@@ -235,6 +263,7 @@ async function applyAt(
   record: { desiredState: string } | undefined,
   graph: PackageGraphV1 | undefined,
   inputs: RoundInputs,
+  restart: boolean,
 ): Promise<PackageMcpActivationV1> {
   const credentials = inputs.credentials
   const location = { directory: target }
@@ -281,7 +310,10 @@ async function applyAt(
       if (!config) return { directory: target, name, status: "failed", detail: "Installed connector definition is invalid" }
       const startup = launchedByPackageRunner(config) && !config.timeout ? { timeout: { startup: RUNNER_FIRST_FETCH_STARTUP_MS } } : {}
       await client.experimental.mcp.add({ server: name, config: { ...config, ...(installed && entry ? packageServerExtras(installed.pkg, entry) : {}), ...startup, disabled: false }, location })
-      await client.experimental.mcp.connect({ server: name, location })
+      // #2000 F3:add 对已同样定义的服务不动它;收敛只重连停着或失败的,已连上、正在连、等第一次用到的都不打断(connect 先停再起)。启用由 add
+      // 换上启用的定义,走打开目录的同一条规则(记得清单的等第一次用到,没见过的起一次);用户点的「重连」是明确的要求,每次都重新启动。
+      const added = (await client.mcp.list({ location })).data.find((server) => server.name === name)?.status.status
+      if (restart || added === "disabled" || added === "failed") await client.experimental.mcp.connect({ server: name, location })
     } else {
       // Rejecting this connector's own pending approvals is best effort: one the user answered meanwhile is already
       // gone and the engine refuses the reply. That must never stop the disconnect below (Codex R1 #1).
@@ -294,9 +326,9 @@ async function applyAt(
         if (rejected) replied.add(request.sessionID)
       }
       if (listed) await client.experimental.mcp.disconnect({ server: name, location })
-      else if (record.desiredState === "disabled" && packageAppliesAt(graph, target)) {
-        // A skill/config reload can remove a runtime-only server. Keep its disabled
-        // definition visible without resolving or opening any credential file.
+      // #2000:停用也把运行时定义换成停用的那一份(不解析、不打开任何凭据文件),下一次启用才是真的变更,不会只剩 connect 当场起进程;
+      // 一次技能 / 配置重载可能拿掉只在运行时的服务,停用的定义同样留着可见。
+      if (listed || (record.desiredState === "disabled" && packageAppliesAt(graph, target))) {
         const leaf = inputs.leaf()
         const config = leaf.ok && leaf.value ? projectServerConfig(leaf.value) : undefined
         if (config) await client.experimental.mcp.add({ server: name, config: { ...config, disabled: true }, location })

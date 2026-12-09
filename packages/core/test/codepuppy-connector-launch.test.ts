@@ -674,6 +674,7 @@ function launchConnection(input: {
     const scope = yield* Effect.scope
     const closed = yield* Deferred.make<void>()
     const failures: McpConnection.Failure[] = []
+    const causes: (string | undefined)[] = []
     const unused = async (): Promise<never> => {
       throw Error("unused host port")
     }
@@ -723,9 +724,10 @@ function launchConnection(input: {
         connected: Effect.void,
         settled: Effect.void,
         changed: () => Effect.void,
-        failed: (failure) =>
+        failed: (failure, _answered, cause) =>
           Effect.sync(() => {
             failures.push(failure)
+            causes.push(cause?.code)
           }),
         closed: () => connection.stop.pipe(Effect.andThen(Deferred.succeed(closed, undefined))),
       },
@@ -738,7 +740,7 @@ function launchConnection(input: {
         firstParty: input.firstParty,
       },
     })
-    return { connection, closed, failures }
+    return { connection, closed, failures, causes }
   })
 }
 /** The attempt's persisted diagnostic, at the one derivation main and the sidecar read (§4.6); no connection API exposes it. */
@@ -985,6 +987,20 @@ test("first-party Node refuses an asset result from a different trusted descript
       }),
     ).pipe(Effect.provide(hostEnvironmentLayer)),
   )
+})
+
+// #2000:非 Git 文件夹是它自己的原因,不压成笼统的 spawn_failed(桌面据此说「这个文件夹不是 Git 仓库」,不进问题入口)。
+test("a folder that is not a Git repository fails with its own registered code, not spawn_failed", async () => {
+  const root = connectionRoot()
+  const snapshots: LaunchSnapshot[] = []
+  const spawns: ChildProcess.Command[] = []
+  await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+    const current = yield* launchConnection({ root, snapshots, spawns, prepare: () => Effect.fail({ kind: "workspace", reason: "not-git" } as const) })
+    yield* current.connection.start
+    expect(spawns).toHaveLength(0)
+    expect(current.causes).toEqual(["workspace_not_git"])
+    expect(snapshots.at(-1)?.state).toMatchObject({ phase: "failed", failure: { kind: "workspace", reason: "not-git" } })
+  })).pipe(Effect.provide(hostEnvironmentLayer)))
 })
 
 test("connector missing workspace is reported before package preparation or service spawn", async () => {
@@ -1896,8 +1912,14 @@ async function preparationTransaction(scenario: string) {
   const child = Bun.spawn([process.execPath, new URL("./fixture/connector-preparation.ts", import.meta.url).pathname, JSON.stringify({ root: input.root, scenario, launchers: input.launchers, version: input.version, source: path.join(input.prefix, "node_modules/semver") })], { stdout: "pipe", stderr: "pipe" })
   const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()])
   expect({ code, stderr }).toEqual({ code: 0, stderr: "" })
-  return JSON.parse(stdout) as { cached?: boolean; merged?: boolean; cancelled?: boolean; recovered?: boolean; installCount: number; downloads: number; pythonInstalls: number; failure?: { kind: string; host?: string; port?: number }; progress: Record<string, number>; begun: string[]; ended: string[] }
+  return JSON.parse(stdout) as { loopback?: boolean; cached?: boolean; merged?: boolean; cancelled?: boolean; recovered?: boolean; installCount: number; downloads: number; pythonInstalls: number; environmentReads: number; failure?: { kind: string; host?: string; port?: number }; progress: Record<string, number>; begun: string[]; ended: string[] }
 }
+
+// #2000 F4: a connector started again in the same engine (another attempt, another folder of the same launch shape) does
+// not re-measure what its first preparation measured. Red on 08c18a2c30: every preparation spawns the environment probe again.
+test("a second preparation in the same engine reads the Location environment only once", async () => {
+  expect(await preparationTransaction("plain")).toMatchObject({ cached: true, environmentReads: 1 })
+})
 
 test("connector preparation repairs missing Python and a damaged standard library", async () => {
   for (const scenario of ["damaged-python", "damaged-stdlib"]) {
@@ -2004,6 +2026,11 @@ test("connector preparation names egress only for the current attempt directory 
   // The configured registry is masked in the displayed stderr; attribution keeps the de-credentialed host and port.
   expect(await preparationTransaction("egress-masked")).toMatchObject({ installCount: 1, failure: { kind: "egress", host: "registry.invalid", port: 443 } })
   for (const field of ["attempt", "directory", "server", "host", "port"]) expect(await preparationTransaction("egress-other-" + field)).toMatchObject({ installCount: 2, failure: { kind: "download" } })
+})
+
+// #2000: an entry that declares loopback ports gets the host's grant for its exact launch command, once per attempt.
+test("connector preparation carries the host's loopback grant for the exact launch and ends it with the attempt", async () => {
+  expect(await preparationTransaction("loopback")).toMatchObject({ loopback: true, installCount: 1 })
 })
 
 test("connector preparation replaces incomplete readiness and succeeds on a later retry", async () => {

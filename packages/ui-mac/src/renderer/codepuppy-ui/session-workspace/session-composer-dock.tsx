@@ -64,8 +64,8 @@ export function SessionComposerDock(props: {
   const navigate = useNavigate()
   const identity = () => props.live.current()?.identity
   const running = () => props.live.current()?.activity === "running"
-  // per-identity 草稿暂存(I8):composer 卸载(child-session 门翻转、切会话、整个工作区重挂)时按身份捕获草稿,
-  // 回到同一身份时注入。暂存在窗口级 store 里,不随本组件重挂丢失(#1957)。
+  // per-identity 草稿暂存(I8):切会话时草稿换出(#2000 F6,输入框不重挂)、composer 卸载(child-session 门翻转、
+  // 整个工作区重挂)时按身份捕获,回到同一身份时取回。暂存在窗口级 store 里,不随本组件重挂丢失(#1957)。
   const draftStash = sessionDraftStash
   /** 当前身份所在目录的同步 store(审批、提问、MCP 输入、待办、消息都在这里,按会话 id 取)。 */
   const state = () => {
@@ -184,6 +184,8 @@ export function SessionComposerDock(props: {
      本会话的状态/消息变化时再重读一次对账(在途只读一份)。 */
   const [queued, setQueued] = createSignal<readonly QueuedItem[]>([])
   const [queuedPending, setQueuedPending] = createSignal<ReadonlySet<string>>(new Set())
+  /** U07:排队行动作没做成的原因(行 id → 一句话;`""` = 清空),就地显示在那一行;行离开排队即作废。 */
+  const [queuedErrors, setQueuedErrors] = createSignal<ReadonlyMap<string, string>>(new Map())
   const [inbox, setInbox] = createSignal<InboxQueue>()
   /** 当前会话收件箱的重读(在途只读一份);换会话随之换掉。 */
   let refreshQueued: (() => Promise<void>) | undefined
@@ -193,6 +195,7 @@ export function SessionComposerDock(props: {
       (sessionID) => {
         setQueued([])
         setQueuedPending(new Set<string>())
+        setQueuedErrors(new Map())
         setInbox(undefined)
         if (!sessionID) return
         const queue = createInboxQueue({ api: inboxApiOf(sync.client.api), sessionID, onChange: setQueued })
@@ -232,47 +235,67 @@ export function SessionComposerDock(props: {
   let composerDraft: { read: () => string; write: (text: string) => void } | undefined
   let composerFocus: (() => void) | undefined
   /** 排队栏的动作(立即发送 / 退回编辑 / 移除 / 清空):做完立刻重读收件箱,排队栏不等下一条引擎事件才更新。 */
-  const queuedAction = (run: (queue: InboxQueue) => Promise<unknown>) => {
+  const queuedAction = (run: (queue: InboxQueue) => Promise<unknown>, failure: { id: string; message: string }) => {
     const queue = inbox()
     const refresh = refreshQueued
-    if (queue)
-      void run(queue)
-        .catch((error) => console.warn("[session] inbox action failed", error))
-        .then(() => (inbox() === queue ? refresh?.() : undefined))
+    const noteError = (message: string | undefined) =>
+      setQueuedErrors((errors) => {
+        const next = new Map(errors)
+        if (message) next.set(failure.id, message)
+        else next.delete(failure.id)
+        return next
+      })
+    if (!queue) return
+    // U07:过去失败只进控制台,用户点了没反应;现在就地说没做成(下次再点先清掉上次的说明)。
+    noteError(undefined)
+    void run(queue)
+      .catch((error) => {
+        console.warn("[session] inbox action failed", error)
+        if (inbox() === queue) noteError(failure.message)
+      })
+      .then(() => (inbox() === queue ? refresh?.() : undefined))
   }
+  /** 行离开排队(送达 / 撤回)时,它那条说明随之作废。 */
+  const visibleQueuedErrors = createMemo(() => {
+    const ids = new Set(queued().map((item) => item.id))
+    return new Map([...queuedErrors()].filter(([id]) => id === "" || ids.has(id)))
+  })
 
   /**
-   * 退回编辑(#1994):结果只回到发起它的那个会话。撤回在途时用户换到别的会话 —— 原会话的输入框已卸载、草稿进了窗口级暂存
+   * 退回编辑(#1994):结果只回到发起它的那个会话。撤回在途时用户换到别的会话 —— 原会话的草稿已换出、进了窗口级暂存
    * (`sessionDraftStash`,键 = 会话身份三元组),原文就接在那份暂存草稿后面,回到原会话时随草稿出现;不写进眼前这个会话的输入框,
    * 也不抢它的焦点。
    */
   const takeBack = (id: string) =>
-    queuedAction(async (queue) => {
-      const origin = identity()
-      const originKey = origin ? identityKey(origin) : undefined
-      if (!originKey) return
-      const current = () => {
-        const bound = identity()
-        return bound !== undefined && identityKey(bound) === originKey
-      }
-      if (!composerDraft && !props.requestEdit) return
-      let stashed: ComposerDraftSnapshot | undefined
-      const merged = await queue.takeBack(id, () => {
-        if (current() && composerDraft) return composerDraft.read()
-        stashed = draftStash.restore(originKey)
-        return stashed?.text ?? ""
-      })
-      if (merged === undefined) return
-      if (current()) {
-        if (composerDraft) {
-          composerDraft.write(merged)
-          composerFocus?.()
-          return
+    queuedAction(
+      async (queue) => {
+        const origin = identity()
+        const originKey = origin ? identityKey(origin) : undefined
+        if (!originKey) return
+        const current = () => {
+          const bound = identity()
+          return bound !== undefined && identityKey(bound) === originKey
         }
-        if (!stashed) return props.requestEdit?.(merged)
-      }
-      draftStash.capture(originKey, { mentions: [], attachments: [], pendingReads: [], ...stashed, text: merged })
-    })
+        if (!composerDraft && !props.requestEdit) return
+        let stashed: ComposerDraftSnapshot | undefined
+        const merged = await queue.takeBack(id, () => {
+          if (current() && composerDraft) return composerDraft.read()
+          stashed = draftStash.restore(originKey)
+          return stashed?.text ?? ""
+        })
+        if (merged === undefined) return
+        if (current()) {
+          if (composerDraft) {
+            composerDraft.write(merged)
+            composerFocus?.()
+            return
+          }
+          if (!stashed) return props.requestEdit?.(merged)
+        }
+        draftStash.capture(originKey, { mentions: [], attachments: [], pendingReads: [], ...stashed, text: merged })
+      },
+      { id, message: "没能退回编辑" },
+    )
 
   // `#1399`:两个投影都已按当前身份收窄(feed 随身份重建、question 按 sessionID 读),发布值天然 I8;
   // 卸载时收回 —— 不让上一个 dock 的「在等你」挂在下一个时间线上。
@@ -342,47 +365,55 @@ export function SessionComposerDock(props: {
 
   return (
     <div class="a-swk-dock" data-codepuppy-session-dock>
-      <SessionNetworkEgressCards
-        identity={identity}
-        visible={() => shellMode() === "chat"}
-        descendants={(sessionID) => pending.descendants(sessionID)}
-      />
-      <Show when={question()} keyed>
-        {(request) => (
-          <SessionQuestionCard
-            request={request}
-            identity={identity}
-            accepts={props.live.accepts}
-            client={() => sync.client}
-            within={pending.within}
-            source={sourceOf(request.sessionID)}
-          />
-        )}
-      </Show>
-      <SessionDock
-        subagents={subagents()}
-        elicitations={elicitation() ? [elicitation()!] : []}
-        onElicitationReply={(request, reply) => replyElicitation(request)(reply)}
-        forms={form() ? [form()!] : []}
-        onFormReply={answerForm}
-        onFormCancel={dismissForm}
-        sourceOf={sourceOf}
-        queued={queued()}
-        queuedPending={queuedPending()}
-        onQueuedAction={(id, action) =>
-          action === "take-back" ? takeBack(id) : queuedAction((queue) => (action === "send-now" ? queue.sendNow(id) : queue.remove(id)))
-        }
-        onQueuedClear={() => queuedAction((queue) => queue.clear())}
-      />
-      <Show when={todoDockVisible({ todos: todos(), running: running() })}>
-        <SessionTodoCard todos={todos()} />
-      </Show>
-      <Show when={revert()} keyed>
-        {(facts) => <SessionRevertCard facts={facts} />}
-      </Show>
+      {/* 待处理卡片自成一块、封顶可滚(U09):卡片再多也只在这一块里滚,输入框和它的按钮始终在视口里。 */}
+      <div class="a-swk-dock-pending" data-codepuppy-session-pending>
+        <SessionNetworkEgressCards
+          identity={identity}
+          visible={() => shellMode() === "chat"}
+          descendants={(sessionID) => pending.descendants(sessionID)}
+        />
+        <Show when={question()} keyed>
+          {(request) => (
+            <SessionQuestionCard
+              request={request}
+              identity={identity}
+              accepts={props.live.accepts}
+              client={() => sync.client}
+              within={pending.within}
+              source={sourceOf(request.sessionID)}
+            />
+          )}
+        </Show>
+        <SessionDock
+          subagents={subagents()}
+          elicitations={elicitation() ? [elicitation()!] : []}
+          onElicitationReply={(request, reply) => replyElicitation(request)(reply)}
+          forms={form() ? [form()!] : []}
+          onFormReply={answerForm}
+          onFormCancel={dismissForm}
+          sourceOf={sourceOf}
+          queued={queued()}
+          queuedPending={queuedPending()}
+          queuedErrors={visibleQueuedErrors()}
+          onQueuedAction={(id, action) =>
+            action === "take-back"
+              ? takeBack(id)
+              : action === "send-now"
+                ? queuedAction((queue) => queue.sendNow(id), { id, message: "没能立即发送" })
+                : queuedAction((queue) => queue.remove(id), { id, message: "没能移除" })
+          }
+          onQueuedClear={() => queuedAction((queue) => queue.clear(), { id: "", message: "有消息没能移除" })}
+        />
+        <Show when={todoDockVisible({ todos: todos(), running: running() })}>
+          <SessionTodoCard todos={todos()} />
+        </Show>
+        <Show when={revert()} keyed>
+          {(facts) => <SessionRevertCard facts={facts} />}
+        </Show>
+      </div>
       {/* 子会话与可发送 composer 互斥(对齐上游子会话语义):子会话(有 parentID)只呈现
           子会话条(运行指示 + 返回父会话入口)为主体,**不挂** composer——子会话零可发送路径,
-          新输入只能回到父会话。非子会话才经 SessionComposerMount 挂 composer(按身份 keyed)。 */}
+          新输入只能回到父会话。非子会话才经 SessionComposerMount 挂 composer(同一服务器挂一次,草稿按会话换入换出)。 */}
       <Show
         when={childSession()}
         keyed

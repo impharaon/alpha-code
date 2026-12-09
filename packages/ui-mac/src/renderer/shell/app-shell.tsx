@@ -6,6 +6,8 @@
 import { createMemo, createSignal, onCleanup, onMount, Show, type Accessor, type JSX } from "solid-js"
 import type { DesktopMode } from "../../shared/native-view"
 import type { WslServersPlatform } from "../../shared/wsl-types"
+import type { UpdaterState } from "../../shared/updater-types"
+import { CHECK_FOR_UPDATES_COMMAND } from "../../shared/desktop-menu-contract"
 import { AppShell as Frame, type ShellModule } from "../design-system"
 import {
   commitSidebarWidth,
@@ -24,14 +26,14 @@ import { useCommand } from "../stores/commands"
 import { useTheme } from "../stores/theme"
 import { CommandPalette } from "../features/command-palette"
 import { ExtensionsPage, ExtensionsSidebar, installedEntries, type InstalledEntry } from "../features/extensions"
-import { AutomationsPage, AutomationsSidebar } from "../features/automations"
+import { automationAttentionCount, AutomationsPage, AutomationsSidebar, watchAutomations } from "../features/automations"
 import { effectiveKeybind, keybindToCombo, registerSettingsSlot, SettingsPage, SettingsSidebar, settingsSection, settingsStore } from "../features/settings"
 import { ActivityPill, type ActivityOrigin } from "../features/activity"
 import { AccountUsagePage } from "../features/account"
 import { ModelsProvidersPage } from "../features/models"
 import { MemoryStoragePage } from "../features/memory"
 import { RuntimesSettings } from "../features/runtimes"
-import { openSettingsSection, setShellMode, settingsSectionNow, shellMode } from "./mode"
+import { leaveSettings, openSettingsSection, setShellMode, settingsSectionNow, shellMode } from "./mode"
 import { ChatSidebar } from "./chat-sidebar"
 import { commandItems, extensionItems, fileSource, sessionItems, settingsItems } from "./palette-sources"
 import { problemItems } from "./palette-problems"
@@ -39,6 +41,7 @@ import { takeProblemAction, unresolvedProblems } from "../codepuppy-ui/problems"
 import { RailAccountMenu, UpdaterPill, windowRailMenuApi, type RailMenuApi } from "./rail-menu"
 import { TopbarRight } from "./topbar"
 import { setTopbarTitleHost } from "../codepuppy-ui/shell-chrome-state"
+import { toggleRightPanel } from "../codepuppy-ui/session-workspace/right-panel-state"
 import { WindowNetworkEgressHost } from "../codepuppy-ui/network-egress-card"
 import { visibleProjectGroups } from "./chat-sidebar"
 import { hiddenProjects } from "../sidebar/sidebar-state"
@@ -49,7 +52,8 @@ export const SHELL_MODULES: ReadonlyArray<ShellModule<DesktopMode>> = [
   { id: "chat", label: "对话", icon: "message", shortcut: "Mod+1" },
   { id: "extensions", label: "定制中心", icon: "blocks", shortcut: "Mod+2" },
   { id: "automations", label: "自动化", icon: "clock", shortcut: "Mod+3" },
-  { id: "settings", label: "设置", icon: "settings", shortcut: "Mod+," },
+  // 设置在窄轨底部、头像上方(#shell-chat 窄轨)。
+  { id: "settings", label: "设置", icon: "settings", shortcut: "Mod+,", placement: "end" },
 ]
 
 const MODE_TITLE: Record<DesktopMode, string> = { chat: "对话", extensions: "定制中心", automations: "自动化", settings: "设置" }
@@ -101,6 +105,27 @@ export function AppShell(props: AppShellProps) {
   const [paletteOpen, setPaletteOpen] = createSignal(false)
   const [installed, setInstalled] = createSignal<readonly InstalledEntry[]>([])
   const [solicited, setSolicited] = createSignal(false)
+  // UX-10:「已是最新 / 检查失败」只回应用户这一次的检查。点「检查更新」(头像菜单或系统菜单)记下一次请求;
+  // 下一次「正在检查」接住它(检查早已在跑时由那次结果接住),用完即清 —— 之后后台定时检查的结果不再冒出来。
+  let checkRequested = false
+  const checkUpdates = () => {
+    checkRequested = true
+    setSolicited(true)
+    rail().checkUpdates()
+  }
+  // 重启恢复的「已就绪」安装前要先重验一次(main 的 install 先走检查 / 下载):那次检查是用户点「重启安装」要的,
+  // 它的「正在检查」与失败都要显示,不能被当成后台检查藏起来。
+  const installUpdate = () => {
+    checkRequested = true
+    setSolicited(true)
+    rail().installUpdate()
+  }
+  const updaterStatus = (status: UpdaterState["status"]) => {
+    if (status === "checking") {
+      setSolicited(checkRequested)
+      checkRequested = false
+    } else if (status !== "downloading" && status !== "installing") checkRequested = false
+  }
   const rail = () => props.railApi ?? windowRailMenuApi()
   const mac = () => props.mac ?? /mac/i.test(navigator.platform)
 
@@ -139,11 +164,14 @@ export function AppShell(props: AppShellProps) {
     { id: "project.open", title: "打开项目", keybind: keybind("project.open"), onSelect: () => props.onOpenProject() },
     { id: "settings.open", title: "打开设置", keybind: keybind("settings.open"), onSelect: () => setShellMode("settings") },
     { id: "sidebar.toggle", title: "显示或隐藏左栏", keybind: keybind("sidebar.toggle"), onSelect: toggleSidebar },
+    // 右栏只在对话里有;别的模式下按它不悄悄改一个看不见的开关。
+    { id: "rail.toggle", title: "显示或隐藏右栏", keybind: keybind("rail.toggle"), disabled: shellMode() !== "chat", onSelect: toggleRightPanel },
     { id: "mode.chat", title: "切到对话", keybind: keybind("mode.chat"), onSelect: () => setShellMode("chat") },
     { id: "mode.extensions", title: "切到定制中心", keybind: keybind("mode.extensions"), onSelect: () => setShellMode("extensions") },
     { id: "mode.automations", title: "切到自动化", keybind: keybind("mode.automations"), onSelect: () => setShellMode("automations") },
     { id: "common.goBack", title: "后退", hidden: !props.onGoBack, onSelect: () => props.onGoBack?.() },
     { id: "common.goForward", title: "前进", hidden: !props.onGoForward, onSelect: () => props.onGoForward?.() },
+    { id: CHECK_FOR_UPDATES_COMMAND, title: "检查更新", hidden: true, onSelect: checkUpdates },
   ])
 
   const openSession = (session: CodePuppySession) => {
@@ -213,9 +241,28 @@ export function AppShell(props: AppShellProps) {
       case "automations":
         return <AutomationsSidebar onSearch={openPalette} searchShortcut={searchShortcut()} />
       case "settings":
-        return <SettingsSidebar section={settingsSectionNow()} onSelect={openSettingsSection} onSearch={openPalette} searchShortcut={searchShortcut()} />
+        return (
+          <SettingsSidebar
+            section={settingsSectionNow()}
+            onSelect={openSettingsSection}
+            onSearch={openPalette}
+            searchShortcut={searchShortcut()}
+            onBack={leaveSettings}
+            problems={unresolvedProblems().length}
+          />
+        )
     }
   }
+
+  // 窄轨「自动化」上的红色个数 = 上次运行失败的任务数;在哪个模式都跟着清单走。只换自动化那一项,其余按钮不重建。
+  onMount(() => onCleanup(watchAutomations()))
+  const attention = createMemo(automationAttentionCount)
+  const automationsModule = createMemo(() => {
+    const count = attention()
+    const base = SHELL_MODULES.find((module) => module.id === "automations")!
+    return count > 0 ? { ...base, badge: count, badgeLabel: `${count} 个任务上次运行失败` } : base
+  })
+  const modules = createMemo(() => SHELL_MODULES.map((module) => (module.id === "automations" ? automationsModule() : module)))
 
   // 对话页的会话面包屑渲染进外框顶栏唯一的标题位(单一顶栏,#574):工作区经 topbarTitleHost 挂进来。
   onCleanup(() => setTopbarTitleHost(undefined))
@@ -231,7 +278,7 @@ export function AppShell(props: AppShellProps) {
   return (
     <>
       <Frame<DesktopMode>
-        modules={SHELL_MODULES}
+        modules={modules()}
         mode={shellMode()}
         onModeChange={setShellMode}
         keepAlive={["chat"]}
@@ -246,7 +293,7 @@ export function AppShell(props: AppShellProps) {
         }
         topbarRight={
           <>
-            <UpdaterPill api={rail()} solicited={solicited} setSolicited={setSolicited} />
+            <UpdaterPill api={rail()} solicited={solicited} setSolicited={setSolicited} onStatus={updaterStatus} onInstall={installUpdate} onRetry={checkUpdates} />
             <TopbarRight chat={shellMode() === "chat"} activity={activity} sessionMenu={props.sessionMenu} />
           </>
         }
@@ -256,7 +303,7 @@ export function AppShell(props: AppShellProps) {
         rightRail={shellMode() === "chat" ? props.rightRail?.() : undefined}
         railFooter={
           <RailAccountMenu
-            api={{ ...rail(), checkUpdates: () => (setSolicited(true), rail().checkUpdates()) }}
+            api={{ ...rail(), checkUpdates }}
             colorScheme={theme.colorScheme}
             setColorScheme={theme.setColorScheme}
             onOpenSettings={() => setShellMode("settings")}

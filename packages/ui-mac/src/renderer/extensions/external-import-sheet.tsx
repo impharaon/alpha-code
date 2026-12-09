@@ -166,7 +166,7 @@ export function ExternalImportSheet(props: {
             <Button variant="secondary" disabled={busy()} onClick={() => props.onOpenChange(false)}>
               {EXTERNAL_IMPORT_COPY.cancel}
             </Button>
-            <Button variant="primary" loading={busy()} disabled={summary().items === 0} onClick={() => void submit()}>
+            <Button variant="primary" loading={busy()} disabledReason={summary().items === 0 ? { message: EXTERNAL_IMPORT_COPY.pickFirst } : undefined} onClick={() => void submit()}>
               {EXTERNAL_IMPORT_COPY.submit}
             </Button>
           </div>

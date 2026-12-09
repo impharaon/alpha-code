@@ -8,8 +8,8 @@ import { Dialog as KDialog } from "@kobalte/core/dialog"
 import { TextField } from "@kobalte/core/text-field"
 import { createEffect, createMemo, createSignal, createUniqueId, For, onCleanup, Show } from "solid-js"
 import { enterModal } from "../../codepuppy-ui/modal-presence"
-import { EmptyState, Icon, Kbd } from "../../design-system"
-import { highlight, moveActive, rankItems, type PaletteItem, type PaletteSource } from "./search"
+import { Button, EmptyState, Icon, Kbd } from "../../design-system"
+import { highlight, moveActive, rankItems, type PaletteGroup, type PaletteItem, type PaletteSource } from "./search"
 import "./command-palette.css"
 
 /** 输入停稳多久后才查异步来源(项目文件)。 */
@@ -25,6 +25,12 @@ export function CommandPalette(props: {
 }) {
   const [query, setQuery] = createSignal("")
   const [remote, setRemote] = createSignal<readonly PaletteItem[]>([])
+  /** 异步来源这一轮还没回来(含等输入停稳);没回来之前不说「没有找到」(U11)。 */
+  const [searching, setSearching] = createSignal(false)
+  /** 这一次查询里出错的异步来源;全空时如实说没搜成、给「重试」,不冒充「没有找到」。 */
+  const [failed, setFailed] = createSignal<readonly PaletteGroup[]>([])
+  const [attempt, setAttempt] = createSignal(0)
+  let searched = ""
   const [active, setActive] = createSignal(0)
   const listId = createUniqueId()
   /** 打开面板前焦点所在的元素(面板外);关闭时还给它。 */
@@ -44,6 +50,7 @@ export function CommandPalette(props: {
     claimed = false
     setQuery("")
     setRemote([])
+    setFailed([])
     setActive(0)
     onCleanup(enterModal())
     onCleanup(() => (restorePending = true))
@@ -52,15 +59,31 @@ export function CommandPalette(props: {
   // 异步来源:输入停稳后查询;新输入作废上一次。
   createEffect(() => {
     const q = query().trim()
+    attempt()
     const searchers = props.sources.filter((source) => source.search)
     if (!props.open || !q || searchers.length === 0) {
       setRemote([])
+      setSearching(false)
+      setFailed([])
       return
     }
+    // 换了查询才清掉上一次的失败;同一查询点「重试」时失败提示与按钮留在原地转圈。
+    if (q !== searched) setFailed([])
+    searched = q
+    setSearching(true)
     const controller = new AbortController()
     const timer = setTimeout(() => {
-      void Promise.all(searchers.map((source) => source.search!(q, controller.signal).catch(() => [] as readonly PaletteItem[]))).then((lists) => {
-        if (!controller.signal.aborted) setRemote(lists.flat())
+      const runs = searchers.map((source) =>
+        source.search!(q, controller.signal).then(
+          (items) => ({ items, failed: undefined }),
+          () => ({ items: [] as readonly PaletteItem[], failed: source.group }),
+        ),
+      )
+      void Promise.all(runs).then((results) => {
+        if (controller.signal.aborted) return
+        setRemote(results.flatMap((result) => result.items))
+        setFailed(results.flatMap((result) => (result.failed ? [result.failed] : [])))
+        setSearching(false)
       })
     }, props.debounceMs ?? REMOTE_DEBOUNCE_MS)
     onCleanup(() => {
@@ -132,7 +155,27 @@ export function CommandPalette(props: {
               <Kbd>esc</Kbd>
             </TextField>
             <div class="ui-cmdk-body" role="listbox" id={listId} aria-label="结果">
-              <Show when={flat().length > 0} fallback={<EmptyState icon="search" title={query().trim() ? "没有找到匹配的内容" : "输入以搜索"} />}>
+              <Show
+                when={flat().length > 0}
+                fallback={
+                  <Show when={query().trim()} fallback={<EmptyState icon="search" title="输入以搜索" />}>
+                    <Show
+                      when={failed().length > 0}
+                      fallback={<EmptyState icon="search" title={searching() ? "正在搜索…" : "没有找到匹配的内容"} />}
+                    >
+                      <EmptyState
+                        icon="search"
+                        title={`没能搜索${failed().join("、")}`}
+                        actions={
+                          <Button size="sm" loading={searching()} onClick={() => setAttempt((n) => n + 1)}>
+                            重试
+                          </Button>
+                        }
+                      />
+                    </Show>
+                  </Show>
+                }
+              >
                 <For each={groups()}>
                   {(group) => (
                     <div role="group" aria-label={group.group}>

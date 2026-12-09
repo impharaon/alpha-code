@@ -55,6 +55,29 @@ const mount = (view: () => unknown) => {
   dispose = render(view as () => Element, host)
 }
 const text = (node: Element | null | undefined) => node?.textContent?.replace(/\s+/g, " ").trim() ?? ""
+/** 一条完整的本机自动化任务(main 清单的形状)。 */
+const SHELL_TASK = {
+  nlText: "",
+  schedule: { kind: "cron", expr: "0 9 * * *" },
+  target: { projectDir: "/Users/me/app", agent: "codepuppy-automation" },
+  prompt: "检查 TODO",
+  execution: "local",
+  permissionProfile: "readonly",
+  budget: { maxDurationMin: 15 },
+  overlapPolicy: "skip",
+  catchUpPolicy: "skip",
+  notify: { system: true },
+  enabled: true,
+  createdAt: "2026-11-01T00:00:00.000Z",
+  nextFireAt: null,
+  running: false,
+}
+/** 外壳一挂上就读自动化清单(窄轨「自动化」上的个数);不关心自动化的格子给一份空清单。 */
+const NO_AUTOMATIONS = {
+  list: async () => ({ tasks: [], state: { pausedAll: false }, loginItem: false }),
+  onEvent: () => () => {},
+  cloudSync: async () => ({ schedules: [], pulled: { pulled: 0 } }),
+}
 const click = (node: Element | null | undefined) => (node as HTMLElement).dispatchEvent(new MouseEvent("click", { bubbles: true }))
 const key = (node: Element | null | undefined, name: string) =>
   (node as HTMLElement).dispatchEvent(new KeyboardEvent("keydown", { key: name, bubbles: true, cancelable: true }))
@@ -169,6 +192,93 @@ describe("设置页自动保存", () => {
     expect(text(host)).not.toContain("本地设置已损坏")
   })
 
+  // #2000 样张 #shell-settings:常规 = 行为 + 界面(语言);选了语言界面立刻换、记到 initI18n 读的那个键,行尾说已保存。
+  test("常规:行为两行与语言;选 English 立刻换并记下", async () => {
+    const stored: unknown[] = []
+    ;(window as unknown as { api: unknown }).api = { storeSet: async (...args: unknown[]) => void stored.push(args) }
+    const i18n = await import("../src/renderer/i18n")
+    i18n.setLocale("zh")
+    const fake = fakeApi({ ok: true, value: CODEPUPPY_SETTINGS_DEFAULTS, revision: "r" })
+    const store = createRoot(() => settings.createSettingsStore(fake.api))
+    mount(() => settings.SettingsPage({ section: "general", store }))
+    await flush(5)
+    expect([...host.querySelectorAll(".sr-row .t")].map(text)).toEqual(["回答进行中继续发送", "自动批准权限", "显示自定义助手", "更新后显示版本说明", "语言", "字号", "打开文件用"])
+    const language = rowOf("语言")!
+    expect(text(language.querySelector(".ui-select"))).toBe("简体中文")
+    language.querySelector(".ui-select")!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }))
+    await flush()
+    click([...document.querySelectorAll("[role='option']")].find((node) => text(node) === "English"))
+    await flush(5)
+    expect(i18n.currentLocale()).toBe("en")
+    expect(stored).toEqual([["opencode.global.dat", "language", "en"]])
+    expect(text(rowOf("语言"))).toContain("已保存")
+    i18n.setLocale("zh")
+  })
+
+  test("#2000 常规「回答进行中继续发送」:默认排队;点插入即保存为 steer", async () => {
+    const fake = fakeApi({ ok: true, value: CODEPUPPY_SETTINGS_DEFAULTS, revision: "r" })
+    const store = createRoot(() => settings.createSettingsStore(fake.api))
+    mount(() => settings.SettingsPage({ section: "general", store }))
+    await flush(5)
+    const row = rowOf("回答进行中继续发送")!
+    const items = [...row.querySelectorAll<HTMLElement>(".ui-seg [role='radio'], .ui-seg button")]
+    expect(items.map((item) => [text(item), item.getAttribute("aria-checked") ?? String(item.hasAttribute("data-pressed"))])).toEqual([
+      ["排队", "true"],
+      ["插入", "false"],
+    ])
+    click(items[1])
+    await flush(5)
+    expect(fake.calls).toEqual(["update"])
+    expect(fake.current().general.followup).toBe("steer")
+    expect(text(rowOf("回答进行中继续发送"))).toContain("已保存")
+  })
+
+  // #2000 样张 #shell-settings 常规 › 界面「打开文件用」:系统默认 + 本机装了的编辑器(带它自己的图标);选了即保存 bundle id。
+  test("#2000 常规「打开文件用」:系统默认与本机编辑器;选 Visual Studio Code 即保存,触发器带它的图标", async () => {
+    ;(window as unknown as { api: unknown }).api = {
+      installedEditors: async () => [
+        { bundleId: "com.microsoft.VSCode", name: "Visual Studio Code", icon: "data:image/png;base64,AAAA" },
+        { bundleId: "com.apple.dt.Xcode", name: "Xcode" },
+      ],
+    }
+    const fake = fakeApi({ ok: true, value: CODEPUPPY_SETTINGS_DEFAULTS, revision: "r" })
+    const store = createRoot(() => settings.createSettingsStore(fake.api))
+    mount(() => settings.SettingsPage({ section: "general", store }))
+    await flush(5)
+    const trigger = () => rowOf("打开文件用")!.querySelector(".ui-select")!
+    expect(text(trigger())).toBe("系统默认")
+    trigger().dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }))
+    await flush()
+    const options = [...document.querySelectorAll("[role='option']")]
+    expect(options.map(text)).toEqual(["系统默认", "Visual Studio Code", "Xcode"])
+    expect(options[1]!.querySelector("img")?.getAttribute("src")).toBe("data:image/png;base64,AAAA")
+    click(options[1])
+    await flush(5)
+    expect(fake.calls).toEqual(["update"])
+    expect(fake.current().general.openFilesWith).toBe("com.microsoft.VSCode")
+    expect(text(trigger())).toBe("Visual Studio Code")
+    expect(trigger().querySelector("img")?.getAttribute("src")).toBe("data:image/png;base64,AAAA")
+  })
+
+  // #2000 样张 #shell-settings:「自动批准权限」「字号」只在常规里(行为 / 界面),外观只剩浅色与深色;常规里改了即保存。
+  test("#2000 常规里的「自动批准权限」与「字号」即改即存;外观不再重复字号", async () => {
+    const fake = fakeApi({ ok: true, value: CODEPUPPY_SETTINGS_DEFAULTS, revision: "r" })
+    const store = createRoot(() => settings.createSettingsStore(fake.api))
+    mount(() => settings.SettingsPage({ section: "general", store }))
+    await flush(5)
+    click(switchIn(rowOf("自动批准权限")))
+    await flush(5)
+    expect(fake.current().permissions.autoApprove).toBe(true)
+    click(rowOf("字号")!.querySelector('[aria-label="增加 字号"]'))
+    await flush(5)
+    expect(fake.current().appearance.fontSize).toBe(CODEPUPPY_SETTINGS_DEFAULTS.appearance.fontSize + 1)
+    expect(fake.calls).toEqual(["update", "update"])
+    dispose?.()
+    mount(() => settings.SettingsPage({ section: "appearance", store, theme: { colorScheme: () => "light", setColorScheme: () => {} } }))
+    await flush(5)
+    expect([...host.querySelectorAll(".sr-row .t")].map(text)).toEqual(["浅色与深色"])
+  })
+
   test("失败文案按结果码给出可读原因", () => {
     expect(settings.failureText(new Error("x: revision-conflict"))).toBe("设置刚被别处改过,请重试")
     expect(settings.failureText(new Error("boom"))).toBe("保存失败")
@@ -264,6 +374,37 @@ describe("⌘K 搜索与命令", () => {
     key(input(), "Escape")
     await flush()
     expect(open()).toBe(false)
+  })
+
+  // U11:过去文件搜索还没回来、或者搜索出错,面板都说「没有找到匹配的内容」—— 用户以为真没有。
+  test("U11 文件搜索没回来时说正在搜索;出错时说没能搜索项目文件并给「重试」,重试按钮留在原地转圈,搜到了就出结果", async () => {
+    const [open, setOpen] = createSignal(true)
+    const pending: Array<{ resolve: (items: readonly { id: string; group: "项目文件"; label: string; run: () => void }[]) => void; reject: (error: Error) => void }> = []
+    const items = [
+      { group: "项目文件" as const, search: () => new Promise<readonly { id: string; group: "项目文件"; label: string; run: () => void }[]>((resolve, reject) => pending.push({ resolve, reject })) },
+    ]
+    const body = () => text(document.querySelector("[data-command-palette]"))
+    const retry = () => [...document.querySelectorAll("[data-command-palette] button")].find((button) => text(button) === "重试")
+    mount(() => palette.CommandPalette({ get open() { return open() }, onOpenChange: setOpen, sources: items, debounceMs: 5 }))
+    await flush()
+    typeInto(input(), "pricing")
+    await flush(20)
+    expect(pending).toHaveLength(1)
+    expect(body()).toContain("正在搜索")
+    expect(body()).not.toContain("没有找到匹配的内容")
+    pending[0]!.reject(new Error("ECONNRESET"))
+    await flush(5)
+    expect(body()).toContain("没能搜索项目文件")
+    expect(body()).not.toContain("没有找到匹配的内容")
+    expect(body()).not.toContain("ECONNRESET")
+    click(retry())
+    await flush(20)
+    expect(pending).toHaveLength(2)
+    expect(retry()?.getAttribute("aria-busy")).toBe("true")
+    pending[1]!.resolve([{ id: "file:pricing", group: "项目文件", label: "pricing.ts", run: () => {} }])
+    await flush(5)
+    expect(ids()).toEqual(["file:pricing"])
+    expect(retry()).toBeUndefined()
   })
 
   /**
@@ -419,6 +560,7 @@ describe("外壳", () => {
   test("窄栏切模式:对话工作区离开时隐藏不卸载;设置页标题随分区;左栏「搜索」打开 ⌘K 且能搜到设置项", async () => {
     // 外壳挂载时读的窗口能力:账户状态、设置权威、已装扩展。只给到这条路径用得到的部分。
     ;(window as unknown as { api: unknown }).api = {
+      automations: NO_AUTOMATIONS,
       auth: { subscribe: () => () => {}, getState: async () => ({ signedIn: false }) },
       settings: { read: async () => ({ ok: true, value: CODEPUPPY_SETTINGS_DEFAULTS, revision: "0" }) },
       ext: { listInstalls: async () => ({ global: [], project: [] }) },
@@ -910,7 +1052,7 @@ describe("对话左栏", () => {
     const scrolled: string[] = []
     const original = HTMLElement.prototype.scrollIntoView
     HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
-      scrolled.push(text(this))
+      scrolled.push(text(this.querySelector(".lbl") ?? this))
     }
     try {
       mount(() =>
@@ -921,7 +1063,7 @@ describe("对话左栏", () => {
       expect(titleOf("app")!.getAttribute("aria-expanded")).toBe("true")
       expect(titleOf("app")!.querySelector("[aria-label='app 的操作']")).toBeNull()
       expect(host.querySelector("[aria-label='app 的操作']")).not.toBeNull()
-      const row = (label: string) => [...host.querySelectorAll(".cs-item")].find((item) => text(item) === label)
+      const row = (label: string) => [...host.querySelectorAll(".cs-item")].find((item) => text(item.querySelector(".lbl")) === label)
       expect(row("修复登录")!.classList.contains("sub")).toBe(true)
 
       click(titleOf("app"))
@@ -951,7 +1093,7 @@ describe("对话左栏", () => {
     const scrolled: string[] = []
     const original = HTMLElement.prototype.scrollIntoView
     HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
-      scrolled.push(text(this))
+      scrolled.push(text(this.querySelector(".lbl") ?? this))
     }
     try {
       mount(() =>
@@ -996,11 +1138,65 @@ describe("对话左栏", () => {
       "docs",
     ])
   })
+
+  // #2000 样张 #shell-chat:品牌标与「Code Puppy」;「项目」一组(+ 添加项目)与默认工作区的「对话」一组;行尾多久以前 / 转圈;
+  // 超过 5 个收成「显示另外 N 个」。
+  test("#2000 左栏:品牌头;项目与对话分组;行尾时间与正在回答的转圈;「显示另外 N 个」", async () => {
+    const shell = await import("../src/renderer/shell/index")
+    const { EngineSyncProvider } = await import("../src/renderer/stores/engine-sync")
+    const { createComponent } = solid
+    ;(window as unknown as { api: Record<string, unknown> }).api = { ...((window as unknown as { api?: Record<string, unknown> }).api ?? {}), workspaceDefaultDir: async () => "/Users/me/Code Puppy" }
+    const now = Date.now()
+    const at = (minutes: number) => now - minutes * 60_000
+    const many = Array.from({ length: 8 }, (_, index) => ({ ...session(`p${index}`, `第 ${index + 1} 个`, "/work/app"), updated: at(12 + index) }))
+    const fake = fakeProjects([project("/work/app", many), project("/Users/me/Code Puppy", [{ ...session("c1", "周末旅行计划", "/Users/me/Code Puppy"), updated: at(30) }])])
+    const opened: string[] = []
+    const [active, setActive] = createSignal<string | undefined>()
+    const sync = { start() {}, session: { status: (id: string) => (id === "p1" ? { type: "busy" } : undefined) } }
+    mount(() =>
+      createComponent(EngineSyncProvider, {
+        sync: sync as never,
+        get children() {
+          return shell.ChatSidebar({ projects: fake.api, activeSessionId: active, onOpenSession: () => {}, onNewChat: () => {}, onOpenProject: () => opened.push("project"), onSearch: () => {} })
+        },
+      }),
+    )
+    await flush(10)
+    const head = host.querySelector(".cs-h")!
+    expect(text(head.querySelector("b"))).toBe("Code Puppy")
+    expect(head.querySelector("svg.mark[data-component='logo-mark']")).not.toBeNull()
+    expect(head.querySelector("[aria-label='新建对话']")).not.toBeNull()
+    expect([...host.querySelectorAll("section")].map((section) => section.getAttribute("aria-label"))).toEqual(["项目", "app", "对话"])
+    click(host.querySelector("[aria-label='添加项目']"))
+    expect(opened).toEqual(["project"])
+
+    const rows = () => [...host.querySelectorAll("section[aria-label='app'] .cs-item")].map((item) => [text(item.querySelector(".lbl")), text(item.querySelector(".meta"))])
+    expect(rows()).toEqual([["第 1 个", "12 分钟"], ["第 2 个", ""], ["第 3 个", "14 分钟"], ["第 4 个", "15 分钟"], ["第 5 个", "16 分钟"], ["显示另外 3 个", ""]])
+    expect(host.querySelector("section[aria-label='app'] [data-session-running]")!.getAttribute("aria-label")).toBe("正在回答")
+    const chat = host.querySelector("section[aria-label='对话'] .cs-item")!
+    expect([text(chat.querySelector(".lbl")), text(chat.querySelector(".meta")), chat.classList.contains("sub"), chat.querySelector("svg") !== null]).toEqual(["周末旅行计划", "30 分钟", false, true])
+
+    // 打开收在里面的那个:整组展开,那一行看得见。
+    setActive("p7")
+    await flush(10)
+    expect(rows().map((row) => row[0])).toEqual(["第 1 个", "第 2 个", "第 3 个", "第 4 个", "第 5 个", "第 6 个", "第 7 个", "第 8 个"])
+  })
+
+  test("#2000 多久以前:刚刚 / 分钟 / 小时 / 昨天 / 天 / 月-日 / 跨年", async () => {
+    const { sessionAge } = await import("../src/renderer/shell/chat-sidebar")
+    const now = new Date(2026, 11, 4, 15, 0).getTime()
+    expect(
+      [new Date(2026, 11, 4, 14, 59, 30), new Date(2026, 11, 4, 14, 48), new Date(2026, 11, 4, 13, 0), new Date(2026, 11, 3, 23, 0), new Date(2026, 11, 1, 9, 0), new Date(2026, 10, 30, 9, 0), new Date(2026, 10, 28, 9, 0), new Date(2025, 11, 30, 9, 0)].map((date) =>
+        sessionAge(date.getTime(), now),
+      ),
+    ).toEqual(["刚刚", "12 分钟", "2 小时", "昨天", "3 天", "11-30", "11-28", "2025-12-30"])
+  })
 })
 
 describe("左栏宽度(#1927)", () => {
   test("拖分隔条实时改根上的 --ui-sidebar-w,松手才写 codepuppy.sidebar.width;键盘每步 16;四个模式共用;收起时为 0 且没有分隔条", async () => {
     ;(window as unknown as { api: unknown }).api = {
+      automations: NO_AUTOMATIONS,
       auth: { subscribe: () => () => {}, getState: async () => ({ signedIn: false }) },
       settings: { read: async () => ({ ok: true, value: CODEPUPPY_SETTINGS_DEFAULTS, revision: "0" }) },
       ext: { listInstalls: async () => ({ global: [], project: [] }) },
@@ -1099,7 +1295,15 @@ describe("单一顶栏与顶栏右侧", () => {
       ext: { listInstalls: async () => ({ global: [], project: [] }) },
       activity: { snapshot: async () => ({ revision: 1, items: [item] }), onUpdate: () => () => {}, cancel: async () => ({ ok: true }) },
       automations: {
-        list: async () => ({ tasks: [], state: { pausedAll: false }, loginItem: false }),
+        // 一条上次失败、一条好好的:窄轨「自动化」上只数失败的那条。
+        list: async () => ({
+          tasks: [
+            { ...SHELL_TASK, id: "t_fail", name: "月度账单对账", lastRun: { at: "2026-12-01T02:00:00", status: "failed" } },
+            { ...SHELL_TASK, id: "t_ok", name: "每日站会摘要", lastRun: { at: "2026-12-01T09:00:00", status: "ok" } },
+          ],
+          state: { pausedAll: false },
+          loginItem: false,
+        }),
         onEvent: () => () => {},
         loginItem: async () => ({ openAtLogin: false }),
         cloudSync: async () => ({ schedules: [], pulled: { pulled: 0 } }),
@@ -1163,8 +1367,21 @@ describe("单一顶栏与顶栏右侧", () => {
     expect(host.querySelector("[data-codepuppy-session-rail-host]")).not.toBeNull()
     rightPanel.setRightPanelOpen(false)
 
-    // 问题与后台活动:四个模式都在;会话菜单与右栏开关只在对话模式。
+    // 窄轨(#shell-chat):对话 / 定制中心 / 自动化在上,设置在底部头像上方;「自动化」上的红色个数 = 上次运行失败的任务数,
+    // 不用先进自动化页。
+    const rail = host.querySelector(".rail")!
+    const railOrder = [...rail.children].map((node) => (node.classList.contains("rail-grow") ? "—" : (node.querySelector("[aria-label]") ?? node).getAttribute("aria-label")))
+    expect(railOrder.slice(0, 5)).toEqual(["对话", "定制中心", "自动化", "—", "设置"])
+    expect(railOrder.length, "设置下面应该紧跟头像菜单").toBe(6)
+    expect(text(rail.querySelector('[aria-label="自动化"] .ui-badge'))).toBe("1")
+    expect(rail.querySelector('[aria-label="对话"] .ui-badge')).toBeNull()
+
+    // 问题与后台活动:四个模式都在;会话菜单与右栏开关只在对话模式。「问题 N」是警示色徽标(#topbar-activity)。
     problems.putProblem({ key: "p1", title: "连接器断开", attention: true })
+    await flush(5)
+    const problemsTrigger = host.querySelector(".tb-right [aria-label='1 个未恢复问题']")!
+    expect([...problemsTrigger.classList]).toEqual(expect.arrayContaining(["ui-badge", "warning"]))
+    expect(problemsTrigger.classList.contains("ui-btn")).toBe(false)
     for (const mode of ["extensions", "automations", "settings", "chat"] as const) {
       shell.setShellMode(mode)
       await flush(20)
@@ -1172,6 +1389,34 @@ describe("单一顶栏与顶栏右侧", () => {
       expect(text(host.querySelector(".tb-right"))).toContain("问题 1")
       expect(toggle() === null).toBe(mode !== "chat")
     }
+
+    // #2000 样张 #shell-settings:设置左栏四组;诊断与恢复带未恢复问题数;「←」回到进设置之前的模式。
+    shell.setShellMode("automations")
+    await flush(5)
+    shell.setShellMode("settings")
+    await flush(10)
+    const side = host.querySelector("aside.cs")!
+    expect([...side.querySelectorAll(".cs-sec")].map(text)).toEqual(["通用", "账户", "安全", "数据"])
+    // 同一样张的左栏:数据组第一项叫「存储与记忆」;「自动批准权限」已在常规里,安全组不再单列一个只有它的「运行权限」。
+    expect([...side.querySelectorAll(".cs-item .lbl")].map(text)).toEqual([
+      "常规", "外观", "通知", "快捷键", "账户与用量", "模型与服务商", "工具与网络", "存储与记忆", "运行环境", "诊断与恢复",
+    ])
+    const diagnostics = [...side.querySelectorAll(".cs-item")].find((row) => text(row.querySelector(".lbl")) === "诊断与恢复")!
+    expect(text(diagnostics.querySelector("[data-settings-problems]"))).toBe("1")
+    click(side.querySelector('[aria-label="返回"]'))
+    await flush(5)
+    expect(shell.shellMode()).toBe("automations")
+    // 「显示或隐藏右栏」(默认 ⌘⇧B):对话里开合右栏;别的模式下不动它。
+    const railKey = () => document.dispatchEvent(new KeyboardEvent("keydown", { key: "B", metaKey: true, shiftKey: true, bubbles: true, cancelable: true }))
+    railKey()
+    await flush(5)
+    expect(rightPanel.rightPanelOpen()).toBe(false)
+    shell.setShellMode("chat")
+    await flush(5)
+    railKey()
+    await flush(5)
+    expect(rightPanel.rightPanelOpen()).toBe(true)
+    rightPanel.setRightPanelOpen(false)
 
     // 「回到对话」:来源会话不在侧栏清单里(归档项目)也直接打开它,不退回开新对话。
     shell.setShellMode("settings")
@@ -1282,18 +1527,21 @@ describe("窄栏更新状态条(REQ-147)", () => {
     const calls = { check: 0, install: 0 }
     let push: ((state: UpdaterState) => void) | undefined
     ;(window as unknown as { api: unknown }).api = {
+      automations: NO_AUTOMATIONS,
       auth: { subscribe: () => () => {}, getState: async () => ({ status: "logged-out", mode: "byok" }) },
       activity: { snapshot: async () => ({ revision: 0, items: [] }), onUpdate: () => () => {}, cancel: async () => ({ ok: true }) },
     }
-    const { CommandProvider } = await import("../src/renderer/stores/commands")
+    const { CommandProvider, useCommand } = await import("../src/renderer/stores/commands")
     const { ThemeProvider } = await import("../src/renderer/stores/theme")
     const shell = await import("../src/renderer/shell/index")
     shell.setShellMode("chat")
     const projects = { store: { projects: [], ready: true, error: false }, reload: async () => {} } as never
+    let commands: ReturnType<typeof useCommand> | undefined
     mount(() =>
       CommandProvider({
         mac: true,
         get children() {
+          commands = useCommand()
           return ThemeProvider({
             defaultThemeId: "codepuppy",
             get children() {
@@ -1326,6 +1574,11 @@ describe("窄栏更新状态条(REQ-147)", () => {
     await flush(5)
     return {
       calls,
+      /** 系统菜单的命令经 MenuCommandBridge 进来,就是 trigger(id, "menu")。 */
+      menu: async (id: string) => {
+        commands!.trigger(id, "menu")
+        await flush(5)
+      },
       push: async (state: UpdaterState) => {
         expect(push, "窄栏应已订阅更新状态").toBeDefined()
         push!(state)
@@ -1335,7 +1588,7 @@ describe("窄栏更新状态条(REQ-147)", () => {
   }
   const pill = () => document.querySelector(".ui-updater-pill")
 
-  test("AC1:头像菜单点「检查更新」后,五个状态各有可见文案且互不相同(载荷哨兵逐字出现)", async () => {
+  test("AC1:头像菜单点「检查更新」后,五个状态各有可见文案且互不相同(版本号逐字出现,失败不露原话)", async () => {
     const shell = await mountShell()
     expect(pill(), "初始(disabled)不画更新条").toBeNull()
     const trigger = host.querySelector('.rail [aria-label="账户与偏好"]') ?? host.querySelector(".rail-btn[aria-haspopup]")
@@ -1371,7 +1624,8 @@ describe("窄栏更新状态条(REQ-147)", () => {
     expect(new Set(copies).size, copies.join(" | ")).toBe(states.length)
     expect(copies[1]).toContain(VERSION_SENTINEL)
     expect(copies[2]).toContain(VERSION_SENTINEL)
-    expect(copies[4]).toContain(MESSAGE_SENTINEL)
+    // UX-10:失败只写人话,下载器的原话不上条。
+    expect(copies[4]).not.toContain(MESSAGE_SENTINEL)
   })
 
   test("AC2:订阅回放 ready(重启恢复投影)→ 零交互即可见安装入口,点它调 install", async () => {
@@ -1388,6 +1642,67 @@ describe("窄栏更新状态条(REQ-147)", () => {
 
   test("反例:未主动检查时 up-to-date 不显示(可见性由映射门控,不是常亮)", async () => {
     await mountShell({ status: "up-to-date" })
+    expect(pill()).toBeNull()
+  })
+
+  // UX-10:过去系统菜单「检查更新」弹的是系统英文对话框(No Updates / Update Ready);头像菜单点过一次之后,
+  // 「主动检查过」永远为真,后台每十分钟一次的检查结果也冒出来。
+  test("UX-10 系统菜单「检查更新」:窗口里的更新条就地给中文结果;之后后台检查的结果不再冒出来", async () => {
+    const shell = await mountShell()
+    await shell.menu("app.checkForUpdates")
+    expect(shell.calls.check, "系统菜单的「检查更新」没交给窗口").toBe(1)
+    await shell.push({ status: "checking" })
+    expect(text(pill())).toBe("正在检查更新…")
+    await shell.push({ status: "up-to-date" })
+    expect(text(pill())).toBe("已是最新版本")
+    await shell.push({ status: "checking" })
+    expect(pill(), "后台检查不该显示").toBeNull()
+    await shell.push({ status: "up-to-date" })
+    expect(pill(), "后台检查的「已是最新」不该显示").toBeNull()
+  })
+
+  // 复审 6:重启恢复的「已就绪」点「重启安装」,main 先重验一次(检查 → 失败或下载)。那次检查是用户点出来的:
+  // 「正在检查」与离线失败都要显示,不能当成后台检查藏起来、让按钮点了像没反应。
+  test("UX-10 重启恢复的更新点「重启安装」:安装前那次重验的「正在检查」与失败照样显示", async () => {
+    const shell = await mountShell({ status: "ready", version: VERSION_SENTINEL })
+    const install = [...pill()!.querySelectorAll("button")].find((button) => !button.getAttribute("aria-label"))
+    click(install)
+    await flush(5)
+    expect(shell.calls.install).toBe(1)
+    await shell.push({ status: "checking" })
+    expect(text(pill()), "安装前的重验应显示「正在检查」").toBe("正在检查更新…")
+    await shell.push({ status: "error", message: "网络断开" })
+    expect(text(pill()), "重验失败应说出来").toContain("更新没成功")
+  })
+
+  // UX-10:失败过去写「检查更新失败：<下载器原话>」(英文 / 网络错误码),也没有再试一次的地方。
+  test("UX-10 更新失败:一句人话 + 「重试」;点重试走同一个检查入口,这一条就地变成「正在检查」再给结果", async () => {
+    const shell = await mountShell()
+    await shell.menu("app.checkForUpdates")
+    await shell.push({ status: "checking" })
+    await shell.push({ status: "error", message: "net::ERR_INTERNET_DISCONNECTED" })
+    const failed = pill()!
+    expect(text(failed.querySelector(".ellipsis"))).toBe("更新没成功")
+    expect(text(failed)).not.toContain("ERR_INTERNET_DISCONNECTED")
+    const retry = [...failed.querySelectorAll("button")].find((button) => text(button) === "重试")
+    expect(retry, "失败的更新条上没有「重试」").toBeDefined()
+    click(retry)
+    await flush(5)
+    expect(shell.calls.check, "「重试」没有再检查一次").toBe(2)
+    await shell.push({ status: "checking" })
+    expect(text(pill()), "重试的那次检查应就地显示").toBe("正在检查更新…")
+    await shell.push({ status: "up-to-date" })
+    expect(text(pill())).toBe("已是最新版本")
+  })
+
+  test("UX-10 检查早已在跑时点「检查更新」:那次的结果照样显示;再往后的后台检查不显示", async () => {
+    const shell = await mountShell({ status: "checking" })
+    expect(pill()).toBeNull()
+    await shell.menu("app.checkForUpdates")
+    await shell.push({ status: "error", message: "网络断开" })
+    expect(text(pill())).toContain("更新没成功")
+    await shell.push({ status: "checking" })
+    await shell.push({ status: "error", message: "网络断开" })
     expect(pill()).toBeNull()
   })
 })
@@ -1417,6 +1732,7 @@ describe("头像菜单的账户段(#1934)", () => {
     let releaseFirst: ((state: AuthState) => void) | undefined
     const seen = { summary: 0, billing: [] as string[], login: 0, logout: 0 }
     ;(window as unknown as { api: unknown }).api = {
+      automations: NO_AUTOMATIONS,
       auth: {
         getState: () => (current ? Promise.resolve(current) : new Promise<AuthState>((resolve) => (releaseFirst = resolve))),
         subscribe: (callback: (state: AuthState) => void) => ((push = callback), () => {}),
@@ -1517,7 +1833,9 @@ describe("头像菜单的账户段(#1934)", () => {
     expect(lines.some((line) => line.startsWith("专业版 · 7 天 剩余 62 额度 · ") && line.endsWith("重置"))).toBe(true)
     expect(lines.some((line) => line.startsWith("5 小时 剩余 38 额度 · ") && line.endsWith("重置"))).toBe(true)
     expect(lines).toContain("余额 ¥1,284.50")
-    expect(lines).toContain("今日 1.2 万 token")
+    // #2000:界面上不写「token」,用量按万写。
+    expect(lines).toContain("今日用量 1.2 万")
+    expect(lines.join("\n")).not.toMatch(/token|词元/i)
     expect(lines).not.toContain("查看套餐")
 
     await chooseItem("账户与用量")
@@ -1570,6 +1888,20 @@ describe("头像菜单的账户段(#1934)", () => {
     expect(main.seen.logout).toBe(1)
   })
 
+  // #2000:手机号登录没有邮箱 ⇒ 名字写打码手机号、头像写它的第一个字(与设置「账户与用量」同一个写法)。
+  // 已登录的旧会话是续期时才拿到手机号的:那一次推送必须送达菜单,否则要重新登录才看得到。
+  test("#2000 手机号登录没有邮箱:续期带来打码手机号后,头像与账户段写它", async () => {
+    const main = accountMain(signedIn)
+    await mountMenu(main.seen)
+    expect(host.querySelector('[role="img"]')?.getAttribute("aria-label")).toBe("已登录")
+
+    await main.set({ ...signedIn, account: { phone: "138****0002" } })
+    expect(host.querySelector('[role="img"]')?.getAttribute("aria-label")).toBe("138****0002")
+    expect(text(host.querySelector('[role="img"]'))).toBe("1")
+    await openMenu()
+    expect(menuLines()[0]).toBe("138****0002")
+  })
+
   test("换号、登出之后菜单不再显示上一个账号的数", async () => {
     const accountA: AuthState = { ...signedIn, account: { email: "a@example.com" } }
     const main = accountMain(accountA)
@@ -1593,20 +1925,22 @@ describe("头像菜单的账户段(#1934)", () => {
 // 沿用现有文案与动作。反向验证:门改回 `<Show when={healthy() === true}>` ⇒「重连期间工作台不卸载」这一条转红。
 describe("引擎连接门", () => {
   type Phase = "cold-booting" | "unreachable" | "ready" | "reconnecting"
-  function gateEngine() {
+  const LOCAL_ENGINE = { type: "sidecar", variant: "base", http: { url: "http://127.0.0.1:4096" }, displayName: "本机" }
+  function gateEngine(options: { local?: boolean; check?: () => Promise<boolean>; current?: object } = {}) {
     const [connection, setConnection] = createSignal({ phase: "cold-booting" as Phase, since: 0, quietProbeFailures: 0, everReady: false })
     const calls = { checks: 0, switched: [] as string[], chosen: [] as string[] }
     const engine = {
       connection: () => connection(),
       healthy: () => connection().phase === "ready",
       pollHealth: () => () => {},
-      checkHealth: async () => (calls.checks++, false),
+      checkHealth: async () => (calls.checks++, (await options.check?.()) ?? false),
+      isLocal: () => options.local ?? true,
       list: [
         { type: "sidecar", variant: "base", http: { url: "http://127.0.0.1:4096" }, displayName: "本机" },
         { type: "http", http: { url: "http://10.0.0.2:4096" }, displayName: "工作站" },
       ],
       key: "sidecar",
-      current: { type: "sidecar", variant: "base", http: { url: "http://127.0.0.1:4096" }, displayName: "本机" },
+      current: options.current ?? (options.local === false ? { type: "http", http: { url: "http://10.0.0.2:4096" }, displayName: "工作站" } : LOCAL_ENGINE),
       setActive: (key: string) => void calls.switched.push(key),
       choose: (key: string) => void calls.chosen.push(key),
     }
@@ -1683,5 +2017,128 @@ describe("引擎连接门", () => {
     expect(host.querySelector(".ui-banner")).toBeNull()
     expect(host.querySelector("[data-test-workbench]")).toBe(workbench)
     expect([built, released]).toEqual([1, 0])
+  })
+
+// UX-06:过去「重启本地引擎」走 platform.restart —— 杀掉引擎再把整个应用退出重开,横幅答应留着的草稿与终端跟着没了;
+// 看的是别的服务器时也给这个按钮;「重试」点了没有任何动静。
+describe("连接门的动作(UX-06)", () => {
+  const shellGate = async (gate: ReturnType<typeof gateEngine>, restartEngine?: () => Promise<boolean>) => {
+    const shell = await import("../src/renderer/shell/index")
+    mount(() => shell.EngineGate({ engine: gate.engine, restartEngine, children: document.createElement("div") }))
+    gate.set("unreachable", false)
+    await flush()
+  }
+  const button = (label: string) => [...host.querySelectorAll("button")].find((node) => text(node) === label)
+  const win = window as unknown as { api?: Record<string, unknown> }
+  let saved: Record<string, unknown> | undefined
+  /** 本组用例的 window.api:在原有桩上换掉恢复与重开应用这几个口子,用完放回。 */
+  const stubApi = (overrides: Record<string, unknown>) => (win.api = { ...(saved ?? {}), ...overrides })
+  beforeEach(() => {
+    saved = win.api
+  })
+  afterEach(() => {
+    win.api = saved
+  })
+
+  test("「重启本地引擎」只重启引擎进程:不杀引擎、不退出重开应用;按钮原地转圈到结果回来", async () => {
+    const calls = { retry: 0, relaunch: 0, kill: 0 }
+    let finish: ((ok: boolean) => void) | undefined
+    stubApi({
+      recovery: { retryEngine: () => (calls.retry++, new Promise<boolean>((resolve) => (finish = resolve))) },
+      relaunch: () => void calls.relaunch++,
+      killSidecar: async () => void calls.kill++,
+    })
+    const gate = gateEngine()
+    await shellGate(gate)
+    click(button("重启本地引擎"))
+    await flush()
+    expect(calls).toEqual({ retry: 1, relaunch: 0, kill: 0 })
+    expect(button("重启本地引擎")?.getAttribute("aria-busy")).toBe("true")
+    finish!(true)
+    await flush()
+    expect(button("重启本地引擎")?.getAttribute("aria-busy")).toBeNull()
+    expect(gate.calls.checks).toBe(1)
+  })
+
+  test("引擎没能重启:按钮恢复,并说没能重启", async () => {
+    const ds = await import("../src/renderer/design-system/index")
+    stubApi({ recovery: { retryEngine: async () => false } })
+    const gate = gateEngine()
+    const shell = await import("../src/renderer/shell/index")
+    mount(() => [ds.Toaster(), shell.EngineGate({ engine: gate.engine, children: document.createElement("div") })])
+    gate.set("unreachable", false)
+    await flush()
+    click(button("重启本地引擎"))
+    await flush(50)
+    expect(text(document.body)).toContain("没能重启本地引擎")
+    expect(button("重启本地引擎")?.getAttribute("aria-busy")).toBeNull()
+  })
+
+  test("看的是别的服务器:不给「重启本地引擎」,只给重试", async () => {
+    const gate = gateEngine({ local: false })
+    await shellGate(gate, async () => true)
+    expect(button("重试")).toBeDefined()
+    expect(button("重启本地引擎")).toBeUndefined()
+  })
+
+  // 复审 7:后台自动化引擎也在本机回环地址上(isLocal 为真),但 retry-engine 重启的是内置引擎 —— 看自动化会话时
+  // 给这个按钮,点了重启的是另一台。
+  test("看的是后台自动化引擎的会话:不给「重启本地引擎」", async () => {
+    const gate = gateEngine({ current: { type: "http", http: { url: "http://127.0.0.1:52011" }, displayName: "自动化" } })
+    await shellGate(gate, async () => true)
+    expect(button("重试")).toBeDefined()
+    expect(button("重启本地引擎")).toBeUndefined()
+  })
+
+  test("「重试」点了原地转圈,探活回来再恢复", async () => {
+    let answer: ((ok: boolean) => void) | undefined
+    const gate = gateEngine({ check: () => new Promise<boolean>((resolve) => (answer = resolve)) })
+    await shellGate(gate)
+    click(button("重试"))
+    await flush()
+    expect(gate.calls.checks).toBe(1)
+    expect(button("重试")?.getAttribute("aria-busy")).toBe("true")
+    answer!(false)
+    await flush()
+    expect(button("重试")?.getAttribute("aria-busy")).toBeNull()
+  })
+})
+})
+
+// U03:main 广播登录失败(auth-error),过去没有任何界面接它 —— 浏览器里点完登录回来,应用毫无反应。
+// 反向验证:根外壳不挂 AuthErrorNotice(或它不订阅)⇒ 两条都红(没有提示、没有「重新登录」)。
+describe("登录失败的提示", () => {
+  test("登录回调失败 ⇒ 说清楚并给「重新登录」,点它重新发起登录;提示等用户处理不自己消失", async () => {
+    const shell = await import("../src/renderer/shell/index")
+    const ds = await import("../src/renderer/design-system/index")
+    let emit: ((e: { code: "exchange_failed" | "contract_incompatible" }) => void) | undefined
+    let signIns = 0
+    mount(() => [
+      ds.Toaster(),
+      shell.AuthErrorNotice({ subscribe: (listener) => ((emit = listener as never), () => (emit = undefined)), signIn: () => void signIns++ }),
+    ])
+    await flush()
+    expect(emit, "根外壳没订阅登录失败").toBeDefined()
+    emit!({ code: "exchange_failed" })
+    await flush(50)
+    expect(text(document.body)).toContain("登录没有完成")
+    expect(text(document.body)).toContain("没能连上服务，请检查网络后再试一次。")
+    const retry = [...document.querySelectorAll("button")].find((button) => text(button) === "重新登录")
+    expect(retry, "没有「重新登录」").toBeDefined()
+    click(retry)
+    await flush()
+    expect(signIns).toBe(1)
+  })
+
+  test("版本不兼容 ⇒ 说要更新,不给一个注定再失败的「重新登录」", async () => {
+    const shell = await import("../src/renderer/shell/index")
+    const ds = await import("../src/renderer/design-system/index")
+    let emit: ((e: { code: "contract_incompatible" }) => void) | undefined
+    mount(() => [ds.Toaster(), shell.AuthErrorNotice({ subscribe: (listener) => ((emit = listener as never), () => {}), signIn: () => {} })])
+    await flush()
+    emit!({ code: "contract_incompatible" })
+    await flush(50)
+    expect(text(document.body)).toContain("当前版本需要更新后才能登录。")
+    expect([...document.querySelectorAll("button")].some((button) => text(button) === "重新登录")).toBe(false)
   })
 })

@@ -4,6 +4,7 @@ import type { HostCodePreviewRequest, HostCodePreview, HostCodeResult, HostCodeR
 import type { ConnectorLaunchApi } from "../../../util/src/codepuppy-connector-launch"
 import type { DirectoryAccessDescriptionInput, DirectoryAccessDescription, DirectoryWriteApproval, DirectoryWriteApprovalResult } from "../shared/directory-write-approval"
 import type { NetworkEgressApi } from "../shared/network-egress-wire"
+import type { InstalledEditor } from "../shared/editor-apps"
 import type { SourceSearchResultV1, PreparePluginSourceInputV1, PreparePluginSourceResultV1 } from "../main/plugin-sources"
 import type { InstallRequestV1, InstallOutcomeV1, PackageUpdateCheckV1 } from "../shared/plugin-install"
 import type { DesktopMenuAction } from "../shared/desktop-menu-contract"
@@ -62,8 +63,10 @@ import type {
   AutomationGlobalState,
   AutomationParseErrorCode,
   AutomationRunNowErrorCode,
+  AutomationStopErrorCode,
   AutomationTask,
   AutomationSchedule,
+  AutomationEdit,
 } from "../shared/automation-types"
 import type {
   CodePuppyModelCatalog,
@@ -78,6 +81,7 @@ import type {
   ProviderResult,
   ProviderTestInput,
   ProviderTestResult,
+  CustomProviderSummary,
 } from "../shared/codepuppy-model-types"
 export type { CatalogRefreshFailure, CatalogRefreshHealth } from "../shared/codepuppy-model-types"
 export type {
@@ -166,6 +170,8 @@ export const RENDERER_STARTUP_MARK_NAMES = [
   "renderer.sse.reconnected",
   "renderer.retry_backoff.cancel",
   "renderer.generation.interruption",
+  // #2000:点开一段对话 → 画出它的第一帧(session-switch-timing.ts)。
+  "renderer.session_switch.painted",
 ] as const
 export type RendererStartupMarkName = (typeof RENDERER_STARTUP_MARK_NAMES)[number]
 export type StartupTimelineValue = string | number | boolean | null
@@ -221,7 +227,8 @@ export type AuthStatus = "logged-out" | "logged-in"
 export type AuthState = {
   status: AuthStatus
   mode: AuthMode
-  account?: { email?: string; plan?: string }
+  /** `phone`:打码手机号(`138****1234`),手机号登录没有邮箱时当账户名(#2000)。 */
+  account?: { email?: string; plan?: string; phone?: string }
   expiresAt?: number
   /** 登录态的平台代理凭证是否已经验证可用；过期续期与瞬态恢复窗口必须保持 recovering。 */
   platformStatus?: "ready" | "recovering"
@@ -281,6 +288,8 @@ export type AccountTransaction = {
   windowId?: string
   externalRef?: string
   createdAt: number
+  /** main 从本页事实推出的花费来源(事实自己的 action_id,或同一笔预扣的 reservation_created 上的 action_id);推不出不给。 */
+  source?: SpendSource
 }
 /** Result envelope: the payload, or an error code (not-authenticated / unauthorized / http-NNN / network).
  *  [#965] HTTP 拒绝额外带 `status`(**结构槽**):`error` 是**呈现槽**(经 platform-error-code 咽喉的
@@ -296,6 +305,7 @@ import type {
   ActivityDelta,
   ActivitySnapshot,
   ContextBreakdownResult,
+  ContextMeterResult,
   DailyUsageDay,
   MemoryDeleteResult,
   MemoryItem,
@@ -309,6 +319,8 @@ import type {
   SessionExportResult,
   SessionRef,
   SessionStatsResult,
+  SpendSource,
+  StorageUsage,
 } from "../shared/domain-services"
 
 // Extension-hub install receipts (REQ-018): alpha's record of installed items and the files/config
@@ -627,6 +639,10 @@ export type InstalledPackageV1 = {
    *  **只管显示**:不是 provenance(那是 child record 的 `origin`)、不是身份(那是 `packageId`),
    *  也不是任何判定的输入。 */
   displayName: string | null
+  /** #2000:包自己写的一句说明(目录里没有这个包时用它)。 */
+  description?: string
+  /** #2000:远程连接器连的主机名(只有主机名,不含路径与参数),详情页头上写出来。 */
+  remoteHosts?: string[]
   /** 回退名。它**是**包里某个技能的名字,不是包名 —— 只在 `displayName` 缺席时才用。 */
   rootComponentName: string
   version: string | null
@@ -753,6 +769,8 @@ export type ElectronAPI = {
   parseMarkdownCommand: (markdown: string) => Promise<string>
   checkAppExists: (appName: string) => Promise<boolean>
   resolveAppPath: (appName: string) => Promise<string | null>
+  /** 「打开文件用」可选的、本机装了的编辑器(#2000;非 macOS 恒空)。 */
+  installedEditors: () => Promise<InstalledEditor[]>
   storeGet: (name: string, key: string) => Promise<string | null>
   storeSet: (name: string, key: string, value: string) => Promise<void>
   storeDelete: (name: string, key: string) => Promise<void>
@@ -1135,16 +1153,6 @@ export type ElectronAPI = {
     ) => Promise<{ ok: true; previous: string | null } | { ok: false; reason: string }>
     /** REQ-060 信任门:项目含可执行扩展且未决策 → main 弹 per-project 确认;granted 后调用方 dispose 生效。 */
     trustCheck: (directory: string) => Promise<{ prompted: boolean; granted: boolean; persistError?: string; incomplete?: boolean }>
-    /** REQ-063 外部生态导入门:项目含 .claude/.agents skills / CLAUDE.md 且未决策 → main 弹确认;
-     *  「导入」= 转换落项目 .codepuppy(imported 后调用方 dispose 生效)。 */
-    externalCheck: (directory: string) => Promise<{
-      prompted: boolean
-      imported: boolean
-      importedSkills: string[]
-      skipped: Array<{ name: string; reason: string }>
-      claudeMd: "agents-md-created" | "agents-md-exists" | "none"
-      persistError?: string
-    }>
     /** ADR-030(#372):收回的 project 受管安装 —— 残留只读检测(项目打开位点另有 loud 日志)。
      *  unknown 店 / orphan agent 面 = 只报告;cleanBlockers = 账本失据,清理会整单拒。 */
     projectResidualsCheck: (projectDir: string) => Promise<
@@ -1283,21 +1291,28 @@ export type ElectronAPI = {
   }
   /** design §4.6 SessionInspectorService:上下文来源与水位、会话统计与导出。 */
   sessionInspector: {
-    contextBreakdown: (ref: SessionRef) => Promise<ContextBreakdownResult>
+    /** 输入框圆环的水位(切会话就读,只读最新一页)。 */
+    contextBreakdown: (ref: SessionRef) => Promise<ContextMeterResult>
+    /** 上下文弹层的来源与分项(只在打开弹层时读)。 */
+    contextDetail: (ref: SessionRef) => Promise<ContextBreakdownResult>
     stats: (ref: SessionRef) => Promise<SessionStatsResult>
     exportSession: (ref: SessionRef & { format: SessionExportFormat }) => Promise<SessionExportResult>
   }
+  /** #2000:本机存储按类的占用(只有聚合字节)。 */
+  storageUsage: () => Promise<StorageUsage>
   /** design §4.6 RuntimesService:本机组件就绪状态与安装/更新。 */
   runtimes: {
     status: () => Promise<RuntimeStatus[]>
     installOrUpdate: (id: Exclude<RuntimeId, "wsl">) => Promise<RuntimeInstallResult>
+    /** 取消在途下载;没有在途下载 ⇒ false。 */
+    cancel: (id: Exclude<RuntimeId, "wsl" | "cli">) => Promise<boolean>
     onChange: (cb: () => void) => () => void
   }
   // alpha cloud jobs (ADR-016): dispatch a cloud job + poll status, via the main-held JWT (bearer never
   // reaches the renderer). The MCP facade path (agent-triggered cloud.* tools) is wired separately via
   // sidecar.ts mcp.servers.cloud; this HTTP surface is for app-driven dispatch/status.
   cloud: {
-    openBillingPage: (page: "recharge" | "overflow" | "subscription") => Promise<void>
+    openBillingPage: (page: "recharge" | "overflow" | "subscription" | "account") => Promise<void>
     /** Grandfathered input.diff/code-review dispatch. Explicit files use upload below.
      *  #1897:`directory` = 结果目录;受理即由主进程跟踪到产物落盘,界面经 `onRunState` 读交付态。 */
     dispatch: (envelope: CloudJobEnvelope, directory?: string) => Promise<CloudResult<CloudDispatchResult>>
@@ -1396,7 +1411,8 @@ export type ElectronAPI = {
     openRead: (directory: string, relPath: string) => Promise<WorkspaceFileOpenResult>
     readChunk: (readId: string, offset: number, length: number) => Promise<WorkspaceFileChunkResult>
     closeRead: (readId: string) => Promise<void>
-    openExternal: (directory: string, relPath: string) => Promise<WorkspaceFileActionResult>
+    /** `kind: "text"`:代码 / 文本文件,按「打开文件用」交给编辑器;缺省 ⇒ 系统默认程序。 */
+    openExternal: (directory: string, relPath: string, kind?: "text") => Promise<WorkspaceFileActionResult>
     reveal: (directory: string, relPath: string) => Promise<WorkspaceFileActionResult>
     saveCopy: (directory: string, relPath: string) => Promise<WorkspaceFileActionResult>
     /** 批量只查状态(与查看器打开同一个守卫;不读内容)。与入参同序同长。 */
@@ -1436,7 +1452,7 @@ export type ElectronAPI = {
   automations: {
     connection: () => Promise<{ serverKey: string; url: string }>
     list: () => Promise<{
-      tasks: (AutomationTask & { nextFireAt: number | null; running: boolean })[]
+      tasks: (AutomationTask & { nextFireAt: number | null; running: boolean; runningSince?: number | null })[]
       state: AutomationGlobalState
       loginItem: boolean
     }>
@@ -1446,14 +1462,20 @@ export type ElectronAPI = {
      * 据 `code` 选人话文案,`reason` 只是 main 拼的日志串,不许被解析。
      */
     save: (task: AutomationTask) => Promise<{ ok: true } | { ok: false; reason: string; code?: string; netLayer?: NetFailureLayer }>
+    /** 任务详情一行的改动:main 叠到写盘这一刻的那条任务上再保存(返回同 save)。 */
+    edit: (id: string, edit: AutomationEdit) => Promise<{ ok: true } | { ok: false; reason: string; code?: string; netLayer?: NetFailureLayer }>
     /** [#994] 云端删不掉 / 停不掉时带 `code`(同 save 的结构槽);本地失败一类没有。
      *  `#1572`:`code === "network"` 且认得出卡在哪一层时另带 `netLayer`。 */
     remove: (id: string) => Promise<{ ok: true } | { ok: false; reason: string; code?: string; netLayer?: NetFailureLayer }>
     toggle: (id: string, enabled: boolean) => Promise<{ ok: true } | { ok: false; reason: string; code?: string; netLayer?: NetFailureLayer }>
-    pauseAll: (paused: boolean) => Promise<{ ok: true }>
+    /** U01:暂停 / 恢复同时推到云端定时任务;云端没改成时带 `code`(同 toggle),本机暂停态不变。
+     *  `uncompensated`:已改了、却没能改回原状态的那几条云端定时任务(它们的真实开 / 停由清单回读显示)。 */
+    pauseAll: (paused: boolean) => Promise<{ ok: true } | { ok: false; reason: string; code?: string; netLayer?: NetFailureLayer; uncompensated?: string[] }>
     /** A2:立即运行(不改 next-fire;占并发位;计日 cap)。 */
     /** [#1592] 被拒时带本地结构码 `code`(界面按它出文案);`reason` 只是日志串。 */
     runNow: (id: string) => Promise<{ ok: true } | { ok: false; code: AutomationRunNowErrorCode; reason: string }>
+    /** 「停止本次」:停这条任务此刻在本机的那一次运行;没在跑时带 `code`。 */
+    stop: (id: string) => Promise<{ ok: true } | { ok: false; code: AutomationStopErrorCode; reason: string }>
     /** A2:LLM 辅助解析(规则失败时用户显式触发;临时会话一次抽取即删)。 */
     nlLlm: (
       text: string,
@@ -1488,6 +1510,10 @@ export type ElectronAPI = {
   providers: {
     add: (input: ProviderInput) => Promise<ProviderResult>
     test: (input: ProviderTestInput) => Promise<ProviderTestResult>
+    /** Probe a SAVED provider: main resolves its address and stored key by id (the renderer never supplies either). */
+    testSaved: (id: string, model: string) => Promise<ProviderTestResult>
+    /** User-added custom providers (definition only, never a key). */
+    listCustom: () => Promise<CustomProviderSummary[]>
     /** Read-only BYOK key state per provider id (drives the picker's 需 Key / 已配置 gating). */
     keyStatus: () => Promise<ProviderKeyStatus>
     /** Store a catalog BYOK provider's key in alpha's encrypted keychain (codepuppy-byok-keys). */

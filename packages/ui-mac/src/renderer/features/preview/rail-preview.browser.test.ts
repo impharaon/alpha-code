@@ -18,6 +18,11 @@ const HARNESS = [
   resolve(import.meta.dir, "../../codepuppy-ui/session-rail/files/file-viewer-view.css"),
   resolve(import.meta.dir, "./preview.css"),
   resolve(import.meta.dir, "../../codepuppy-ui/session-workspace/session-workspace.css"),
+  // `?scene=terminal`:终端页签的外框、输出宿主与真终端视图。
+  resolve(import.meta.dir, "../../codepuppy-ui/session-rail/terminal/terminal-rail.css"),
+  resolve(import.meta.dir, "../../codepuppy-ui/session-rail/terminal/terminal-rail-panel.tsx"),
+  resolve(import.meta.dir, "../../stores/terminal-channel.tsx"),
+  resolve(import.meta.dir, "../../services/terminal-renderer.ts"),
 ]
 const GRIP = 6
 let browser: Browser
@@ -161,6 +166,62 @@ test("预览页签用文件类型标记,不用眼睛:Office / PDF 是品牌标,�
     expect(mark.brand).toBe(false)
     expect(mark.paths).toBe(await serialized(ICON_PATHS.image))
     expect(mark.paths).not.toBe(await serialized(ICON_PATHS.eye))
+  } finally {
+    await page.close()
+  }
+})
+
+// owner 0.3.5 实机:「终端打开，中间怎么又一个白条，看不懂怎么回事」—— 黑色输出区半高处横着一条白 / 灰线,上面是提示符,下面全黑。
+// 终端是一整块:点进去之后,画面铺满输出区(到脚条为止),输出区里除了文字没有别的亮线。用真 Ghostty 画布量,happy-dom 没有布局与画面。
+test("终端:点进去后画布铺满输出区,提示符下面是一整块深底,没有横线", async () => {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, locale: "zh-CN" })
+  try {
+    await page.goto(`${base}rail-preview.html?scene=terminal`, { waitUntil: "networkidle" })
+    await page.waitForFunction(() => (window as unknown as { __harnessReady?: boolean }).__harnessReady === true)
+    await page.getByRole("tab", { name: /终端/ }).click()
+    const canvas = page.locator("[data-codepuppy-terminal-output] canvas")
+    await canvas.waitFor()
+    await canvas.click({ position: { x: 40, y: 10 } })
+    // 尺寸变化 100ms 合并、画布下一帧重画:等它停下来。
+    await page.waitForTimeout(600)
+    const box = await page.evaluate(() => {
+      const rect = (el: Element) => {
+        const r = el.getBoundingClientRect()
+        return { top: r.top, bottom: r.bottom, left: r.left, right: r.right }
+      }
+      const output = document.querySelector("[data-codepuppy-terminal-output]")!
+      return { output: rect(output), canvas: rect(output.querySelector("canvas")!), focused: output.contains(document.activeElement) }
+    })
+    expect(box.focused, "没点进终端 —— 本次测量作废").toBe(true)
+    expect(box.output.bottom - box.output.top, "输出区太矮 —— 本次测量作废").toBeGreaterThan(500)
+    // 画布按整行取高,最多比输出区短一行(不到 20px)。
+    expect(box.output.bottom - box.canvas.bottom, `终端只画到 ${Math.round(box.canvas.bottom)},输出区到 ${Math.round(box.output.bottom)}`).toBeLessThan(20)
+    // 提示符两行以下到输出区底边:逐行取最亮的像素,不该有比深底亮得多的一行。
+    const clip = { x: box.output.left + 1, y: box.canvas.top + 60, width: box.output.right - box.output.left - 2, height: box.output.bottom - box.canvas.top - 61 }
+    const shot = (await page.screenshot({ clip })).toString("base64")
+    const rows = await page.evaluate(async (src) => {
+      const image = new Image()
+      image.src = `data:image/png;base64,${src}`
+      await image.decode()
+      const canvas = document.createElement("canvas")
+      canvas.width = image.width
+      canvas.height = image.height
+      const context = canvas.getContext("2d")!
+      context.drawImage(image, 0, 0)
+      const { data } = context.getImageData(0, 0, image.width, image.height)
+      const bright: Array<{ y: number; max: number }> = []
+      for (let y = 0; y < image.height; y++) {
+        let max = 0
+        for (let x = 0; x < image.width; x++) {
+          const i = (y * image.width + x) * 4
+          max = Math.max(max, 0.2126 * data[i]! + 0.7152 * data[i + 1]! + 0.0722 * data[i + 2]!)
+        }
+        if (max > 60) bright.push({ y, max: Math.round(max) })
+      }
+      return { height: image.height, bright }
+    }, shot)
+    expect(rows.height, "量的这一块太小 —— 本次测量作废").toBeGreaterThan(300)
+    expect(rows.bright, "输出区里有亮线").toEqual([])
   } finally {
     await page.close()
   }

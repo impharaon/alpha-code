@@ -258,7 +258,7 @@ export const CodePuppyExt: Plugin.Plugin = {
           editor.add(tool)
         for (const tool of createHubTools(hubBridge, context, policy.askInstall)) editor.add(tool)
         // #1897(ADR-055):原生云工具;识图由识图钩子提供(用本会话的图片登记簿),视频理解见下方的视频变换。
-        for (const tool of createCloudTools(hubBridge, context)) editor.add(tool)
+        for (const tool of createCloudTools(hubBridge, context, vision.imageGenerated)) editor.add(tool)
         editor.add(vision.tool())
         editor.add(cloudVideo.tool)
         for (const tool of editor.list()) {
@@ -648,6 +648,12 @@ export const CodePuppyExt: Plugin.Plugin = {
         for await (const event of context.event.subscribe({ types: ["filesystem.changed"], signal: events.signal })) await languages.refresh(event.data.file)
       })().catch((cause) => {
         if (!events.signal.aborted) error(`[@codepuppy/ext] file change subscription ended: ${describe(cause)}`)
+      })
+      // 会话删掉 ⇒ 识图登记簿与本会话的生图记录一起清掉(导入可以复用已删会话的 id,不能继承它的记录)。
+      void (async () => {
+        for await (const event of context.event.subscribe({ types: ["session.deleted"], signal: events.signal })) vision.sessionDeleted(event.data.sessionID)
+      })().catch((cause) => {
+        if (!events.signal.aborted) error(`[@codepuppy/ext] session deletion subscription ended: ${describe(cause)}`)
       })
       void (async () => {
         for await (const event of context.event.subscribe({ types: [...RELOAD_POKE_EVENTS], signal: events.signal })) {

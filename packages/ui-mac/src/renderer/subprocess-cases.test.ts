@@ -11,7 +11,7 @@ const UI_MAC = join(import.meta.dir, "../..")
 type Host = { title: string; cases: string; pass: number; args?: string[]; cwd?: string; timeout: number }
 
 const HOSTS: Host[] = [
-  { title: "#1553 附件卡:读取路径标签随引擎能力与登录状态变化、发送前拒绝、读取结果与重新读取(真组件用例)", cases: "test-component/attachment-cards.cases.ts", pass: 16, timeout: 60_000 },
+  { title: "#1553 附件卡:读取路径标签随引擎能力与登录状态变化、发送前拒绝、读取结果与重新读取、两处缩略图打开看大图对话框(真组件用例)", cases: "test-component/attachment-cards.cases.ts", pass: 6, timeout: 60_000 },
   { title: "#1911 3A 外壳切模式与对话保活、自动化与定制中心挂进新外壳、设置页自动保存(正在保存 / 已保存 / 失败保留选择并重试 / 本地设置损坏重基与恢复)与 ⌘K(分组过滤、按最佳匹配排组、高亮、异步文件、上下回绕、回车执行、Esc 关闭、关闭后焦点回到原处、关了马上又开不丢原处、打开会话的结果自己接管焦点);窗口级输入框通道(只交给目标会话、离开对话即丢弃、不在对话时到的请求不排队);窄栏更新状态条五态互异、ready 回放可安装、未主动检查不显示已是最新;单一顶栏(会话面包屑进外框标题位)、右栏开关、问题与后台活动四个模式都在、归档项目的来源会话照样打开;对话左栏调宽(实时改、松手写、四模式共用、收起为 0)、项目可收起与同名消歧(#1927);头像菜单账户段:尚未读到不当未登录、已登录无邮箱、摘要三类、查看套餐标记过期、换号登出不留旧账号的数、菜单开着时账户现值回来不拆掉键盘焦点所在的条目", cases: "test-component/app-shell.cases.ts", pass: 57, timeout: 120_000 },
   { title: "#1557 模型目录刷新失败不在全局层(真组件用例)", cases: "test-component/catalog-failure-banner.cases.ts", pass: 3, timeout: 60_000 },
   { title: "#1909 设计系统真组件:七态状态、四态边界、禁用原因、设置行保存态、SchemaForm 校验与多选、DataTable 排序与 CSV、Chart、排队栏与审批卡、Slider 受控按键、RadioGroup 禁用原因项、Tabs 键盘契约(↑↓ 与带修饰键的方向键原样交还)、Tabs.fill 撑满高度(#1929)、Tree 刷新后 Tab 入口不丢(#1994)、左栏受控分隔条与可收起的项目标题(#1927)、附件标签可选中(#1958)、开关的名字与说明落在 input 上(设置行兜底引用标题)", cases: "test-component/design-system.cases.ts", pass: 32, timeout: 120_000 },

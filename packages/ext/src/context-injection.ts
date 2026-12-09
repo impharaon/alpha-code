@@ -334,7 +334,7 @@ export const TOOL_TEXT = {
   cloud_vision: {
     readable: "codepuppy:cloud_vision",
     description: "Code Puppy cloud image understanding (billed per call). Returns what an image in this session shows and its key text, or answers a question about it. Use for pictures the current model cannot read.",
-    args: { image: "An attachment number (e.g. 1), a file name, a path already read with Read, or a video frameId", question: "Optional question about the image (up to 2000 characters)" },
+    args: { image: "An attachment number (e.g. 1), a file name, a path already read with Read or saved by cloud_image_generate, or a video frameId", question: "Optional question about the image (up to 2000 characters)" },
   },
   cloud_decide: {
     readable: "codepuppy:cloud_decide",

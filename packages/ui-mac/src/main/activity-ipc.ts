@@ -180,6 +180,8 @@ export function mcpTaskActivity(directory: string, task: McpTaskView): Omit<Acti
     ...(progress ? { progress: { done: progress.completed, total: progress.total, unit: "steps" as const } } : {}),
     origin: { directory, sessionID: task.owner.sessionID },
     ...(task.status === "failed" && task.statusMessage ? { error: task.statusMessage } : {}),
+    // #2000 item 29:进行中(含等用户输入)时带上任务自己报的当前状态。
+    ...((task.status === "working" || task.status === "input_required") && task.statusMessage ? { detail: task.statusMessage } : {}),
   }
 }
 

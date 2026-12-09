@@ -13,6 +13,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/socket.h>
+#include <arpa/inet.h>
 #include "package_manager_ipc.h"
 
 typedef struct pm_request {
@@ -256,12 +258,105 @@ static napi_value bound_descendant(napi_env env,napi_callback_info info) {
   valid=valid && process_start(root,&birth) && birth==bound;
   napi_get_boolean(env,valid,&result); return result;
 }
+// DESIGN-connector-local-reach §4.4 C4: one atomic read of this user's processes that hold a listening socket — a loopback or
+// wildcard TCP port, or a local socket with a path — with each process's identity, executable and whether it is Code Puppy's
+// own (main itself, a process whose parent chain reaches main, or one in main's resource coalition: a double-forked child of
+// a fenced command is reparented to launchd but stays in the coalition it was born in). No child process is started.
+#define CP_PROC_PIDCOALITIONINFO 20
+typedef struct { uint64_t coalition_id[2]; uint64_t reserved1,reserved2,reserved3; } cp_coalition_info;
+static int resource_coalition(pid_t pid,uint64_t *id) {
+  cp_coalition_info info;
+  if(proc_pidinfo(pid,CP_PROC_PIDCOALITIONINFO,0,&info,sizeof info)!=sizeof info || info.coalition_id[0]==0) return 0;
+  *id=info.coalition_id[0]; return 1;
+}
+static int descends_from(pid_t pid,pid_t host,uint64_t host_birth,uint64_t host_coalition,int has_coalition) {
+  uint64_t coalition=0,birth=0;
+  if(has_coalition && resource_coalition(pid,&coalition) && coalition==host_coalition) return 1;
+  // Bounded walk (robustness: a parent loop read mid-change must not spin); launchd ends every real chain far earlier.
+  for(int hop=0;hop<256;hop++) {
+    if(pid==host) return process_start(host,&birth) && birth==host_birth;
+    struct proc_bsdinfo process;
+    if(proc_pidinfo(pid,PROC_PIDTBSDINFO,0,&process,sizeof process)!=sizeof process || process.pbi_ppid<=1) return 0;
+    pid=(pid_t)process.pbi_ppid;
+  }
+  return 0;
+}
+static int loopback_or_wildcard(const struct in_sockinfo *in) {
+  if(in->insi_vflag & INI_IPV4) {
+    uint32_t address=ntohl(in->insi_laddr.ina_46.i46a_addr4.s_addr);
+    return address==0 || (address>>24)==127;
+  }
+  if(in->insi_vflag & INI_IPV6) {
+    const struct in6_addr *address=&in->insi_laddr.ina_6;
+    return IN6_IS_ADDR_UNSPECIFIED(address) || IN6_IS_ADDR_LOOPBACK(address) ||
+      (IN6_IS_ADDR_V4MAPPED(address) && (address->s6_addr[12]==127 || (address->s6_addr[12]|address->s6_addr[13]|address->s6_addr[14]|address->s6_addr[15])==0));
+  }
+  return 0;
+}
+static napi_value listening_processes(napi_env env,napi_callback_info info) {
+  (void)info;
+  napi_value result; napi_create_array(env,&result); uint32_t count=0;
+  pid_t host=getpid(); uint64_t host_birth=0,host_coalition=0;
+  if(!process_start(host,&host_birth)) return fail(env,"listening processes: no identity for this process");
+  int has_coalition=resource_coalition(host,&host_coalition);
+  int bytes=proc_listpids(PROC_UID_ONLY,getuid(),NULL,0);
+  if(bytes<=0) return fail(env,"listening processes: cannot list processes");
+  bytes+=64*sizeof(pid_t);
+  pid_t *pids=calloc(1,(size_t)bytes);
+  if(!pids) return fail(env,"listening processes: out of memory");
+  int listed=proc_listpids(PROC_UID_ONLY,getuid(),pids,bytes);
+  for(int index=0;listed>0 && index<listed/(int)sizeof(pid_t);index++) {
+    pid_t pid=pids[index];
+    if(pid<=0) continue;
+    int fd_bytes=proc_pidinfo(pid,PROC_PIDLISTFDS,0,NULL,0);
+    if(fd_bytes<=0) continue;
+    fd_bytes+=32*sizeof(struct proc_fdinfo);
+    struct proc_fdinfo *fds=calloc(1,(size_t)fd_bytes);
+    if(!fds) continue;
+    int fd_count=proc_pidinfo(pid,PROC_PIDLISTFDS,0,fds,fd_bytes)/(int)sizeof(struct proc_fdinfo);
+    napi_value ports=NULL,paths=NULL; uint32_t port_count=0,path_count=0;
+    for(int fd=0;fd<fd_count;fd++) {
+      if(fds[fd].proc_fdtype!=PROX_FDTYPE_SOCKET) continue;
+      struct socket_fdinfo socket;
+      if(proc_pidfdinfo(pid,fds[fd].proc_fd,PROC_PIDFDSOCKETINFO,&socket,sizeof socket)!=sizeof socket) continue;
+      if(socket.psi.soi_kind==SOCKINFO_TCP && socket.psi.soi_proto.pri_tcp.tcpsi_state==TSI_S_LISTEN && loopback_or_wildcard(&socket.psi.soi_proto.pri_tcp.tcpsi_ini)) {
+        if(!ports) napi_create_array(env,&ports);
+        napi_value port; napi_create_uint32(env,ntohs((uint16_t)socket.psi.soi_proto.pri_tcp.tcpsi_ini.insi_lport),&port);
+        napi_set_element(env,ports,port_count++,port);
+      } else if(socket.psi.soi_kind==SOCKINFO_UN && (socket.psi.soi_options & SO_ACCEPTCONN)) {
+        const struct sockaddr_un *address=&socket.psi.soi_proto.pri_un.unsi_addr.ua_sun;
+        size_t limit=sizeof address->sun_path, length=strnlen(address->sun_path,limit);
+        if(length==0 || length==limit) continue;
+        if(!paths) napi_create_array(env,&paths);
+        napi_value path; napi_create_string_utf8(env,address->sun_path,length,&path);
+        napi_set_element(env,paths,path_count++,path);
+      }
+    }
+    free(fds);
+    if(!port_count && !path_count) continue;
+    uint64_t birth=0; char executable[PROC_PIDPATHINFO_MAXSIZE];
+    if(!process_start(pid,&birth) || proc_pidpath(pid,executable,sizeof executable)<=0) continue;
+    napi_value entry,value; napi_create_object(env,&entry);
+    set_number(env,entry,"pid",(uint32_t)pid);
+    napi_create_bigint_uint64(env,birth,&value); napi_set_named_property(env,entry,"startAbstime",value);
+    set_text(env,entry,"executable",executable);
+    napi_get_boolean(env,descends_from(pid,host,host_birth,host_coalition,has_coalition),&value); napi_set_named_property(env,entry,"descendsFromHost",value);
+    if(!ports) napi_create_array(env,&ports);
+    if(!paths) napi_create_array(env,&paths);
+    napi_set_named_property(env,entry,"tcpPorts",ports);
+    napi_set_named_property(env,entry,"unixPaths",paths);
+    napi_set_element(env,result,count++,entry);
+  }
+  free(pids);
+  return result;
+}
 napi_value register_package_manager_exports(napi_env env,napi_value exports) {
   napi_property_descriptor properties[]={
     {"startPackageManagerService",NULL,start_service,NULL,NULL,NULL,napi_default,NULL},
     {"closePackageManagerService",NULL,close_service,NULL,NULL,NULL,napi_default,NULL},
     {"packageManagerProcessIdentity",NULL,process_identity,NULL,NULL,NULL,napi_default,NULL},
     {"packageManagerBoundDescendant",NULL,bound_descendant,NULL,NULL,NULL,napi_default,NULL},
+    {"listeningProcesses",NULL,listening_processes,NULL,NULL,NULL,napi_default,NULL},
   };
   napi_define_properties(env,exports,sizeof properties/sizeof properties[0],properties);
   return exports;

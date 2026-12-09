@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs"
-import { isLaunchSnapshot, type ConnectorLaunchMainMessage, type LaunchIdentity } from "../../../util/src/codepuppy-connector-launch"
+import { isLaunchSnapshot, type AppEndpointsV1, type ConnectorAppRef, type ConnectorLaunchMainMessage, type ContainerStartV1, type ContainerStartedV1, type LaunchIdentity } from "../../../util/src/codepuppy-connector-launch"
 import { connectorSecretNeed } from "./connector-secret-needs"
 import { beginConnectorEgressAttempt, endConnectorEgressAttempt } from "./connector-egress-attribution"
 import type { PinnedFiles } from "../../../util/src/codepuppy-pinned-files"
@@ -76,9 +76,18 @@ export function openConnectorLaunchMain(input: {
   proxyPort: number | undefined
   /** Main's package/secret facts for a server (connectorSecretNeed); they refine only an unclassified failure. */
   secretNeed?: (server: string) => { fields: string[]; packageId?: string } | undefined
-  post: (message: ConnectorLaunchMainMessage) => void
+  /** DESIGN-connector-local-reach §4.4: an app's open endpoints now (app-endpoints.ts). */
+  appEndpoints?: (app: ConnectorAppRef) => Promise<AppEndpointsV1>
+  /** §4.4 C11: main's container owner (container-connectors.ts). */
+  containers?: {
+    startContainer(identity: LaunchIdentity, start: ContainerStartV1, proxyEnvironment: Record<string, string>): Promise<{ started: ContainerStartedV1; port: unknown }>
+    release(identity: LaunchIdentity): void
+  }
+  post: (message: ConnectorLaunchMainMessage, transfer?: unknown[]) => void
 }) {
   const attributed = new Map<string, LaunchIdentity>()
+  /** The proxy variables each attempt's attribution began with; a container's relay points them at the same proxy and mark. */
+  const proxies = new Map<string, Record<string, string>>()
   const key = (identity: LaunchIdentity) => JSON.stringify([identity.directory, identity.server, identity.attempt])
   const bridge: ReturnType<typeof createConnectorLaunchMainBridge> = createConnectorLaunchMainBridge({
     sidecarGeneration: input.sidecarGeneration,
@@ -93,20 +102,34 @@ export function openConnectorLaunchMain(input: {
     beginEgress: async (identity) => {
       if (input.proxyPort === undefined) return { proxyEnvironment: {} }
       attributed.set(key(identity), identity)
-      return beginConnectorEgressAttempt({ identity, proxyPort: input.proxyPort, report: (evidence) => bridge.evidence(evidence) })
+      const begun = beginConnectorEgressAttempt({ identity, proxyPort: input.proxyPort, report: (evidence) => bridge.evidence(evidence) })
+      proxies.set(key(identity), begun.proxyEnvironment)
+      return begun
     },
     endEgress: (identity) => {
       attributed.delete(key(identity))
+      proxies.delete(key(identity))
       endConnectorEgressAttempt(identity)
     },
+    ...(input.appEndpoints ? { appEndpoints: (_identity: LaunchIdentity, app: ConnectorAppRef) => input.appEndpoints!(app) } : {}),
+    ...(input.containers
+      ? {
+          containerStart: (identity: LaunchIdentity, start: ContainerStartV1) => input.containers!.startContainer(identity, start, proxies.get(key(identity)) ?? {}),
+          containerRelease: (identity: LaunchIdentity) => input.containers!.release(identity),
+        }
+      : {}),
     post: input.post,
   })
   return {
     ...bridge,
     // A stopped generation's marks stop attributing at once; a late CONNECT from its processes is no one's evidence.
     dispose() {
-      for (const identity of attributed.values()) endConnectorEgressAttempt(identity)
+      for (const identity of attributed.values()) {
+        endConnectorEgressAttempt(identity)
+        input.containers?.release(identity)
+      }
       attributed.clear()
+      proxies.clear()
       bridge.dispose()
     },
   }

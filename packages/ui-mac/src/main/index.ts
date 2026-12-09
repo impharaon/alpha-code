@@ -147,7 +147,7 @@ import { mainCloudHttp, archiveFetch, archiveSend, catalogChannelFetch } from ".
 import { setMainOutboundFetch, electronMainOutboundFetch } from "./main-outbound"
 import { upstreamProxyDecision } from "./network-egress-upstream"
 import { SIDECAR_EGRESS_NO_PROXY } from "./sidecar-env"
-import { SIDECAR_SERVICE_NAME, refreshConfiguredEgressDestinations, refreshSidecarProxyEnvironment } from "./server"
+import { SIDECAR_SERVICE_NAME, refreshConfiguredEgressDestinations, refreshSidecarProxyEnvironment, releaseOwnedContainers } from "./server"
 import { startMemorySampler } from "./memory-sampler"
 import { setCatalogChannelDefaultFetch } from "./catalog-channels"
 import { initModerationKeywords, notifyModerationAuthChanged } from "./moderation-keywords"
@@ -741,7 +741,8 @@ const main = Effect.gen(function* () {
     if (selfHealTimer) clearTimeout(selfHealTimer)
     if (quitReady) return
     event.preventDefault()
-    quitCleanup ??= stopSidecars().then(() => { quitReady = true; app.quit() }, (error) => {
+    // DESIGN-connector-local-reach §4.4: connector containers this main started go with it (bounded; leftovers are swept next start).
+    quitCleanup ??= stopSidecars().then(releaseOwnedContainers).then(() => { quitReady = true; app.quit() }, (error) => {
       writeLog("utility", "application child cleanup failed", { error: String(error) }, "error")
       quitCleanup = undefined
     })

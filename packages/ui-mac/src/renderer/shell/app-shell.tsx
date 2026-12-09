@@ -237,7 +237,7 @@ export function AppShell(props: AppShellProps) {
           />
         )
       case "extensions":
-        return <ExtensionsSidebar projectDir={props.directory()} onSearch={openPalette} searchShortcut={searchShortcut()} />
+        return <ExtensionsSidebar projectDir={props.directory()} server={props.server} onSearch={openPalette} searchShortcut={searchShortcut()} />
       case "automations":
         return <AutomationsSidebar onSearch={openPalette} searchShortcut={searchShortcut()} />
       case "settings":

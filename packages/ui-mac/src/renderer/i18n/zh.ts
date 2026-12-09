@@ -51,6 +51,7 @@ export const dict = {
   "codepuppy.connectorLaunch.workspaceAction": "换文件夹",
   "codepuppy.connectorLaunch.dependency": "需要先安装 {{program}}",
   "codepuppy.connectorLaunch.dependencyAction": "让助手处理",
+  "codepuppy.connectorLaunch.dockerNotRunning": "需要先打开 Docker",
   "codepuppy.connectorLaunch.failed": "启动失败",
   "codepuppy.connectorLaunch.assistant": "让助手排查",
 

@@ -8,7 +8,7 @@ import { exactComponentNames, installPackage, setPackageState } from "./packages
 import { nativePackageFixture } from "../../test-fixtures/catalog-v2/fixture"
 import { canonicalJsonBytes, installedExecutables, installedPackageTree, pluginTreeDigest, requiredKernelRevision, sha256Hex, type CopiedPluginPackage, type PluginPackageV2 } from "@codepuppy/kernel"
 import { createManagedMcpConvergence, extensionTargetsOf, packageAppliesAt, packageMcpNamesFor } from "./package-mcp-activation"
-import { connectorLoopback, createConnectorLaunchSidecarHost } from "./connector-launch-sidecar"
+import { createConnectorLaunchSidecarHost } from "./connector-launch-sidecar"
 import { readRuntimeSnapshot } from "../shared/extension-runtime-snapshot-read"
 import type { LauncherEnvironment } from "../../../util/src/codepuppy-connector-launch"
 
@@ -176,12 +176,12 @@ test("a connector's loopback grant follows the activated launch: the installed e
     return new Response(null, { status: 204 })
   } })
   const grants: { command: string; args: readonly string[]; ports: readonly number[] }[] = []
-  const host = createConnectorLaunchSidecarHost({ sidecarGeneration: "1", launchers: {} as LauncherEnvironment, post() {}, loopback: connectorLoopback({
+  const host = createConnectorLaunchSidecarHost({ sidecarGeneration: "1", launchers: {} as LauncherEnvironment, post() {},
     snapshot: () => readRuntimeSnapshot(fixture.paths.engine),
-    grant: (command, args, ports) => { grants.push({ command, args, ports }); return { environment: { GRANT: "1" }, revoke() {} } },
-  }) }).host
+    floor: (command, args, reach) => { grants.push({ command, args, ports: reach.loopbackPorts }); return { environment: { GRANT: "1" }, revoke() {} } },
+  }).host
   const prepared = ["/prepared/uv/tools/mcp-for-blender/bin/python", "/prepared/uv/tools/mcp-for-blender/bin/mcp-for-blender"] as const
-  const launch = (config: { command: string[]; environment?: Record<string, string> }) => host.loopback?.({ directory: base, server: "blender", attempt: String(definitions.length) }, { command: config.command, environment: config.environment ?? {} }, prepared)
+  const launch = (config: { command: string[]; environment?: Record<string, string> }) => host.reach?.({ directory: base, server: "blender", attempt: String(definitions.length) }, { command: config.command, environment: config.environment ?? {} }, prepared)
   try {
     expect(manifest.requires.kernelRevision).toBe(6)
     await installPackage(fixture.store, base, { manifest, scope: "global", readFile: async () => bytes, componentNames: exactComponentNames(manifest), desiredState: "enabled" })
@@ -189,14 +189,14 @@ test("a connector's loopback grant follows the activated launch: the installed e
     await converge(["blender"])
     const own = definitions.at(-1)!.config
     expect(own.command).toEqual(["uvx", "mcp-for-blender@2.5.0"])
-    expect(launch(own)).toEqual({ environment: { GRANT: "1" }, revoke: expect.any(Function) })
+    expect(await launch(own)).toEqual({ environment: { GRANT: "1" }, revoke: expect.any(Function) })
     expect(grants).toEqual([{ command: prepared[0], args: [prepared[1]], ports: [9876] }])
 
     writeFileSync(fixture.paths.config, JSON.stringify({ mcp: { servers: { blender: { command: ["uvx", "--from", "httpx[cli]", "httpx", "http://127.0.0.1:9876"] } } } }))
     await converge(["blender"])
     const replaced = definitions.at(-1)!.config
     expect(replaced.command).toEqual(["uvx", "--from", "httpx[cli]", "httpx", "http://127.0.0.1:9876"])
-    expect(launch(replaced)).toBeUndefined()
+    expect(await launch(replaced)).toBeUndefined()
     expect(grants).toHaveLength(1)
   } finally {
     await engine.stop(true)

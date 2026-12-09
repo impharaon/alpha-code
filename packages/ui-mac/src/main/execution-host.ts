@@ -208,8 +208,8 @@ export async function installExecutionHost(input: {
       return applied
     },
     probe,
-    /** #2000: one exact connector launch stays fenced but may reach its declared loopback ports (execution-spawn-floor). */
-    loopback: floor.loopback,
+    /** One exact connector launch stays fenced but may reach its local reach (execution-spawn-floor `withLocalReach`). */
+    reach: floor.reach,
     async close() {
       pending.forEach((settle) => settle(false))
       worker.close()

@@ -5,6 +5,7 @@ import { promisify } from "node:util"
 import { existsSync } from "node:fs"
 import { join } from "node:path"
 import { ProcessFenceError } from "./process-fence-apply"
+import { assertSeatbeltSafePath } from "./process-fence-profile"
 
 const SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 const GRANT = "CODEPUPPY_EXEC_GRANT"
@@ -12,8 +13,8 @@ const RUN_AS_NODE = "ELECTRON_RUN_AS_NODE"
 type SpawnOptions = { env?: NodeJS.ProcessEnv; shell?: boolean | string; argv0?: string }
 type Grant =
   | { command: string; argsHash: string; rootSessionID: string; callID: string }
-  /** #2000: a connector launch that stays fenced but may reach its entry's declared loopback ports. */
-  | { command: string; argsHash: string; loopbackPorts: readonly number[] }
+  /** A connector launch that stays fenced but may reach its local reach (DESIGN-connector-local-reach §4.3). */
+  | { command: string; argsHash: string; reach: LocalReach }
 type Pty = { spawn: (file: string, args: string[], options: SpawnOptions) => unknown }
 
 /**
@@ -27,14 +28,29 @@ export function fileWorkerLaunch(workerFile: string, nodeExecutable: string | un
   return { workerFile: unpacked, nodeExecutable }
 }
 
+/** What one authorized connector launch may reach on this Mac besides the policy proxy: loopback ports and local sockets (real paths). */
+export type LocalReach = { loopbackPorts: readonly number[]; unixSockets: readonly string[] }
+
 /**
- * #2000: the fence profile plus outbound access to these loopback ports (an app's local add-on server), for one connector
- * process and its children only. Every other rule of the profile is unchanged.
+ * The fence profile plus outbound access to this reach (an app's open ports and sockets, a connector's declared ports), for one
+ * connector process and its children only. Only allow lines are appended; every other rule of the profile is unchanged.
  */
-export function withLoopbackPorts(profile: string, ports: readonly number[]) {
-  if (!ports.length || ports.some((port) => !Number.isSafeInteger(port) || port < 1 || port > 65535))
+export function withLocalReach(profile: string, reach: LocalReach) {
+  if (!reach.loopbackPorts.length && !reach.unixSockets.length) throw new ProcessFenceError("a local reach grant names nothing")
+  if (reach.loopbackPorts.some((port) => !Number.isSafeInteger(port) || port < 1 || port > 65535))
     throw new ProcessFenceError("loopback ports must be integers 1..65535")
-  return [profile, ...ports.map((port) => `(allow network-outbound (remote ip "localhost:${port}"))`)].join("\n")
+  const sockets = reach.unixSockets.map((path) => {
+    try {
+      return assertSeatbeltSafePath(path, "local socket")
+    } catch (error) {
+      throw new ProcessFenceError(error instanceof Error ? error.message : String(error))
+    }
+  })
+  return [
+    profile,
+    ...reach.loopbackPorts.map((port) => `(allow network-outbound (remote ip "localhost:${port}"))`),
+    ...sockets.map((path) => `(allow network-outbound (remote unix-socket (path-literal "${path}")))`),
+  ].join("\n")
 }
 
 /**
@@ -65,13 +81,13 @@ export function installExecutionSpawnFloor(initialProfile: string, options: { no
     const grant = token && grants.get(token)
     if (token) grants.delete(token)
     const granted = !terminal && grant && grant.command === file && grant.argsHash === hash(args) ? grant : undefined
-    if (granted && !("loopbackPorts" in granted)) return { file, args, options: { ...options, env } }
+    if (granted && !("reach" in granted)) return { file, args, options: { ...options, env } }
     if (token && !granted) console.warn("execution fence: invalid or consumed spawn grant; using sandbox")
     if (options.argv0 !== undefined) console.warn("execution fence: sandbox wrapper uses target path as argv[0]")
     const target = options.shell
       ? [typeof options.shell === "string" ? options.shell : "/bin/sh", "-c", [file, ...args].join(" ")]
       : [file, ...args]
-    const applied = granted ? withLoopbackPorts(profile, granted.loopbackPorts) : profile
+    const applied = granted ? withLocalReach(profile, granted.reach) : profile
     return { file: SANDBOX_EXEC, args: ["-p", applied, "--", ...target], options: { ...options, env, shell: false } }
   }
 
@@ -241,11 +257,11 @@ export function installExecutionSpawnFloor(initialProfile: string, options: { no
         },
       }
     },
-    /** #2000: this exact command, spawned once, runs fenced plus `ports` on loopback (see `withLoopbackPorts`). */
-    loopback(command: string, args: readonly string[], ports: readonly number[]) {
-      withLoopbackPorts(profile, ports)
+    /** This exact command, spawned once, runs fenced plus `reach` (see `withLocalReach`). */
+    reach(command: string, args: readonly string[], reach: LocalReach) {
+      withLocalReach(profile, reach)
       const token = randomBytes(32).toString("hex")
-      grants.set(token, { command, argsHash: hash(args), loopbackPorts: [...ports] })
+      grants.set(token, { command, argsHash: hash(args), reach: { loopbackPorts: [...reach.loopbackPorts], unixSockets: [...reach.unixSockets] } })
       return {
         environment: { [GRANT]: token },
         revoke: () => {

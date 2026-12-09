@@ -1,7 +1,7 @@
 import { realpathSync } from "node:fs"
 import type { PinnedFileId } from "../../../util/src/codepuppy-pinned-files"
 import { isDeepStrictEqual } from "node:util"
-import { connectorDiagnosticTranscript, isManagedFirstPartyBinding, parseConnectorLaunchSidecarMessage, type ConnectorEgressEvidence, type ConnectorLaunchApi, type ConnectorLaunchMainMessage, type LauncherEnvironment, type LaunchIdentity, type ManagedFirstPartyBinding, type PinnedFileDelivery, type PinnedPreparationProgress, type PinnedFileProgress, type PinnedFileReply, type RuntimeDependencyFacts } from "../../../util/src/codepuppy-connector-launch"
+import { connectorDiagnosticTranscript, isConnectorLaunchFailure, isManagedFirstPartyBinding, parseConnectorLaunchSidecarMessage, type AppEndpointsV1, type ConnectorAppRef, type ContainerStartV1, type ContainerStartedV1, type ConnectorEgressEvidence, type ConnectorLaunchApi, type ConnectorLaunchMainMessage, type LauncherEnvironment, type LaunchIdentity, type ManagedFirstPartyBinding, type PinnedFileDelivery, type PinnedPreparationProgress, type PinnedFileProgress, type PinnedFileReply, type RuntimeDependencyFacts } from "../../../util/src/codepuppy-connector-launch"
 import { createPinnedFileAuthority, readPinnedFiles } from "./pinned-files"
 import { sanitizeTransportError } from "./codepuppy-artifact-download"
 
@@ -78,15 +78,22 @@ export function createConnectorLaunchMainBridge(input: {
   runtimeDependencies: (identity: LaunchIdentity) => Promise<RuntimeDependencyFacts>
   beginEgress: (identity: LaunchIdentity) => Promise<{ proxyEnvironment: Record<string, string> }>
   endEgress: (identity: LaunchIdentity) => void
-  post: (message: ConnectorLaunchMainMessage) => void
+  /** DESIGN-connector-local-reach §4.4 (app-endpoints.ts): the app's open local endpoints now. Absent: none are granted. */
+  appEndpoints?: (identity: LaunchIdentity, app: ConnectorAppRef) => Promise<AppEndpointsV1>
+  /** §4.4 (container-connectors.ts): starts this attempt's container; `port` is the sidecar's end of its channel. */
+  containerStart?: (identity: LaunchIdentity, start: ContainerStartV1) => Promise<{ started: ContainerStartedV1; port: unknown }>
+  containerRelease?: (identity: LaunchIdentity) => void
+  /** `transfer` carries a container's channel port with its reply (utilityProcess.postMessage). */
+  post: (message: ConnectorLaunchMainMessage, transfer?: unknown[]) => void
 }) {
   const diagnostics = new Map<number, { identity: LaunchIdentity; settle: (result: Awaited<ReturnType<ConnectorLaunchApi["diagnostic"]>>) => void }>()
   let next = 0
   let stopped = false
-  const send = (message: ConnectorLaunchMainMessage) => {
+  const send = (message: ConnectorLaunchMainMessage, transfer?: unknown[]) => {
     if (stopped) return
     try {
-      input.post(message)
+      if (transfer) input.post(message, transfer)
+      else input.post(message)
     } catch {
       /* The sidecar may have exited while main was answering. */
     }
@@ -106,6 +113,10 @@ export function createConnectorLaunchMainBridge(input: {
         input.endEgress(message.identity)
         return true
       }
+      if (message.type === "codepuppy.connector-launch.container-release") {
+        input.containerRelease?.(message.identity)
+        return true
+      }
       if (message.type === "codepuppy.connector-launch.diagnostic.result") {
         const waiter = diagnostics.get(message.id)
         if (!waiter) return true
@@ -116,12 +127,26 @@ export function createConnectorLaunchMainBridge(input: {
         return true
       }
       const request = message.request
+      const reply = { type: "codepuppy.connector-launch.reply" as const, id: message.id, sidecarGeneration: input.sidecarGeneration }
+      if (request.operation === "container-start") {
+        const start = input.containerStart
+        void (start ? start(request.identity, request.start) : Promise.reject(new Error("containers are unavailable"))).then(
+          ({ started, port }) => (stopped ? (port as { close?: () => void }).close?.() : send({ ...reply, ok: true, value: started }, [port])),
+          // A structured failure crosses as its JSON so the engine can tell Docker missing from Docker not running.
+          (error) => send({ ...reply, ok: false, detail: isConnectorLaunchFailure(error)
+            ? JSON.stringify("detail" in error && typeof error.detail === "string" ? { ...error, detail: sanitizeTransportError(error.detail) } : error)
+            : sanitizeTransportError(error instanceof Error ? error.message : String(error)) }),
+        )
+        return true
+      }
       const answer =
         request.operation === "resolve-assets"
           ? input.resolveAssets()
           : request.operation === "runtime-dependencies"
             ? input.runtimeDependencies(request.identity)
-            : input.beginEgress(request.identity)
+            : request.operation === "app-endpoints"
+              ? input.appEndpoints?.(request.identity, request.app) ?? Promise.reject(new Error("app endpoints are unavailable"))
+              : input.beginEgress(request.identity)
       void answer.then(
         (result) => send({ type: "codepuppy.connector-launch.reply", id: message.id, sidecarGeneration: input.sidecarGeneration, ok: true, value: result }),
         (error) => send({ type: "codepuppy.connector-launch.reply", id: message.id, sidecarGeneration: input.sidecarGeneration, ok: false, detail: sanitizeTransportError(error instanceof Error ? error.message : String(error)) }),

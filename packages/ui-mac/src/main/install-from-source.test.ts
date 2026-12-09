@@ -1355,7 +1355,7 @@ const SKETCHPAD_SETUP = { app: { name: "Sketchpad", bundle: "Sketchpad.app", bre
 // granted it and reaches it; the same launch cannot reach a port it did not declare, the assistant's shell cannot reach the
 // declared one, and a launch that differs from the installed entry's gets no grant.
 test.skipIf(process.platform !== "darwin")("#2000 a registry candidate and the user's own plugin declare a local port; only their installed launch reaches it", () => installerHarness(async h => {
-  const { connectorLoopback } = await import("./connector-launch-sidecar")
+  const { createConnectorLaunchSidecarHost } = await import("./connector-launch-sidecar")
   const { createSourceInstaller } = await import("./install-from-source")
   const f = await declaredPortFixture(["1.0.0"])
   try {
@@ -1378,13 +1378,13 @@ test.skipIf(process.platform !== "darwin")("#2000 a registry candidate and the u
     const created = hostOf("sketchpad-bridge")
     expect([registry.entry, created.entry]).toMatchObject([{ loopbackPorts: [f.declared], setup: SKETCHPAD_SETUP }, { loopbackPorts: [f.declared] }])
     const grants: { command: string; args: readonly string[]; ports: readonly number[] }[] = []
-    const loopback = connectorLoopback({ snapshot: () => readRuntimeSnapshot(h.root), grant: (command, args, ports) => { grants.push({ command, args, ports }); return { environment: {}, revoke() {} } } })
+    const loopback = createConnectorLaunchSidecarHost({ sidecarGeneration: "1", launchers: {} as never, post() {}, snapshot: () => readRuntimeSnapshot(h.root), floor: (command, args, reach) => { grants.push({ command, args, ports: reach.loopbackPorts }); return { environment: {}, revoke() {} } } }).host.reach!
     // The registry entry's own launch, prepared by core into the program that runs (here the probe); the created entry runs as written.
     expect(configuredLaunch(h.root, registry.hostName!).command).toEqual(["npx", "-y", "sketchpad-mcp@1.0.0"])
-    loopback({ directory: h.temporary, server: registry.hostName!, attempt: "1" }, configuredLaunch(h.root, registry.hostName!), launch)
-    loopback({ directory: h.temporary, server: created.hostName!, attempt: "1" }, configuredLaunch(h.root, created.hostName!), launch)
+    await loopback({ directory: h.temporary, server: registry.hostName!, attempt: "1" }, configuredLaunch(h.root, registry.hostName!), launch)
+    await loopback({ directory: h.temporary, server: created.hostName!, attempt: "1" }, configuredLaunch(h.root, created.hostName!), launch)
     const changed = configuredLaunch(h.root, created.hostName!)
-    expect(loopback({ directory: h.temporary, server: created.hostName!, attempt: "2" }, { ...changed, command: [...changed.command, "--other"] }, launch)).toBeUndefined()
+    expect(await loopback({ directory: h.temporary, server: created.hostName!, attempt: "2" }, { ...changed, command: [...changed.command, "--other"] }, launch)).toBeUndefined()
     expect(grants).toEqual([{ command: f.node, args: launch.slice(1), ports: [f.declared] }, { command: f.node, args: launch.slice(1), ports: [f.declared] }])
 
     expect(await f.fenced({
@@ -1403,7 +1403,7 @@ test.skipIf(process.platform !== "darwin")("#2000 a registry candidate and the u
 // the hub installs it), the updated registry connector keeps the port and setup the assistant declared; its grant follows the
 // new version's own launch, and the old launch gets none. A rebuilt own plugin keeps its declaration the same way.
 test.skipIf(process.platform !== "darwin")("#2000 updating a connector keeps the port declared at install; the grant follows the new launch", () => installerHarness(async h => {
-  const { connectorLoopback } = await import("./connector-launch-sidecar")
+  const { createConnectorLaunchSidecarHost } = await import("./connector-launch-sidecar")
   const { createSourceInstaller } = await import("./install-from-source")
   const { createPackageUpdateChecker } = await import("./package-updates")
   const { packageVersionFromRecordsV1 } = await import("./packages-store/queries")
@@ -1439,11 +1439,11 @@ test.skipIf(process.platform !== "darwin")("#2000 updating a connector keeps the
     const updated = configuredLaunch(h.root, registry.hostName!)
     expect(updated.command).toEqual(["npx", "-y", "sketchpad-mcp@1.1.0"])
     const grants: { command: string; args: readonly string[]; ports: readonly number[] }[] = []
-    const loopback = connectorLoopback({ snapshot: () => readRuntimeSnapshot(h.root), grant: (command, args, ports) => { grants.push({ command, args, ports }); return { environment: {}, revoke() {} } } })
+    const loopback = createConnectorLaunchSidecarHost({ sidecarGeneration: "1", launchers: {} as never, post() {}, snapshot: () => readRuntimeSnapshot(h.root), floor: (command, args, reach) => { grants.push({ command, args, ports: reach.loopbackPorts }); return { environment: {}, revoke() {} } } }).host.reach!
     const prepared = f.launch(f.declared)
-    loopback({ directory: h.temporary, server: registry.hostName!, attempt: "1" }, updated, prepared)
-    expect(loopback({ directory: h.temporary, server: registry.hostName!, attempt: "2" }, { ...updated, command: ["npx", "-y", "sketchpad-mcp@1.0.0"] }, prepared)).toBeUndefined()
-    loopback({ directory: h.temporary, server: created.hostName!, attempt: "1" }, configuredLaunch(h.root, created.hostName!), prepared)
+    await loopback({ directory: h.temporary, server: registry.hostName!, attempt: "1" }, updated, prepared)
+    expect(await loopback({ directory: h.temporary, server: registry.hostName!, attempt: "2" }, { ...updated, command: ["npx", "-y", "sketchpad-mcp@1.0.0"] }, prepared)).toBeUndefined()
+    await loopback({ directory: h.temporary, server: created.hostName!, attempt: "1" }, configuredLaunch(h.root, created.hostName!), prepared)
     expect(grants).toEqual([{ command: f.node, args: prepared.slice(1), ports: [f.declared] }, { command: f.node, args: prepared.slice(1), ports: [f.declared] }])
     expect(await f.fenced({
       updatedConnector: { file: grants[0]!.command, args: grants[0]!.args, grant: grants[0]!.ports },

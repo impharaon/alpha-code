@@ -76,6 +76,13 @@ export function connectorLaunchPresentation(state: ConnectorLaunchState): {
       action: { kind: "assistant", label: t("codepuppy.connectorLaunch.dependencyAction") },
       problem: true,
     }
+  // DESIGN-connector-local-reach C-1/C-2: a container connector needs Docker installed, and running (the app opens it itself first).
+  if (failure.kind === "docker")
+    return {
+      reason: failure.state === "not-installed" ? t("codepuppy.connectorLaunch.dependency", { program: "Docker" }) : t("codepuppy.connectorLaunch.dockerNotRunning"),
+      action: { kind: "assistant", label: t("codepuppy.connectorLaunch.dependencyAction") },
+      problem: true,
+    }
   return {
     reason: t("codepuppy.connectorLaunch.failed"),
     detail: failure.detail,

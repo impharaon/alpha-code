@@ -51,6 +51,7 @@ export const dict = {
   "codepuppy.connectorLaunch.workspaceAction": "Choose folder",
   "codepuppy.connectorLaunch.dependency": "Install {{program}} first",
   "codepuppy.connectorLaunch.dependencyAction": "Ask assistant",
+  "codepuppy.connectorLaunch.dockerNotRunning": "Open Docker first",
   "codepuppy.connectorLaunch.failed": "Launch failed",
   "codepuppy.connectorLaunch.assistant": "Ask assistant to investigate",
 

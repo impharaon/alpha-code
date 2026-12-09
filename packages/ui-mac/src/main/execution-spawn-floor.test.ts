@@ -16,7 +16,7 @@ import {
 } from "node:fs"
 import { packageManagerScannerCode } from "../../scripts/package-manager-build"
 import { CONNECTOR_LAUNCHER_BUILD_DIR } from "../shared/connector-launchers-manifest"
-import { fileWorkerLaunch } from "./execution-spawn-floor"
+import { fileWorkerLaunch, withLocalReach } from "./execution-spawn-floor"
 import { ProcessFenceError } from "./process-fence-apply"
 import { renderProcessFenceProfile, resolveEngineRoots } from "./process-fence-profile"
 
@@ -95,18 +95,19 @@ test.skipIf(process.platform !== "darwin")(
   },
 )
 
-// #2000 (real sandbox-exec, the rendered production profile): a connector launch granted its declared loopback port reaches
-// it, and so do the processes it starts; the same launch cannot reach another port, and an ordinary command spawned by the
-// same engine — without the grant, with a consumed one, or with one issued for another command — cannot reach either.
+// #2000, DESIGN-connector-local-reach §4.3 (real sandbox-exec, the rendered production profile): a connector launch granted
+// its reach — a loopback port and a local socket — reaches them, and so do the processes it starts; the same launch cannot
+// reach another port or socket, and an ordinary command spawned by the same engine — without the grant, with a consumed one,
+// or with one issued for another command — cannot reach either. Docker's socket, when this Mac has one, stays refused to both.
 test.skipIf(process.platform !== "darwin")(
-  "a connector's loopback grant opens its declared port to that launch only",
+  "a connector's reach grant opens its port and socket to that launch only",
   async () => {
-    const scratch = realpathSync(mkdtempSync(join(tmpdir(), "codepuppy-loopback-")))
+    const scratch = realpathSync(mkdtempSync(join(tmpdir(), "cp-reach-")))
     const require = createRequire(import.meta.url)
     const pkg = dirname(require.resolve("electron/package.json"))
     const electron = join(pkg, "dist", readFileSync(join(pkg, "path.txt"), "utf8").trim())
     const built = await Bun.build({
-      entrypoints: [resolve(import.meta.dir, "../../test-fixtures/process-fence/loopback-driver.ts")],
+      entrypoints: [resolve(import.meta.dir, "../../test-fixtures/process-fence/local-reach-driver.ts")],
       outdir: scratch,
       naming: "[name].js",
       target: "node",
@@ -124,24 +125,31 @@ test.skipIf(process.platform !== "darwin")(
       configFence: [],
       credentialStores: [],
     })
+    const docker = [join(homedir(), ".docker/run/docker.sock")].find((path) => existsSync(path))
     try {
-      const run = spawnSync(electron, [join(scratch, "loopback-driver.js")], {
+      const run = spawnSync(electron, [join(scratch, "local-reach-driver.js")], {
         cwd: scratch,
         env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-        input: JSON.stringify({ profile }),
+        input: JSON.stringify({ profile, scratch, ...(docker ? { docker } : {}) }),
         encoding: "utf8",
         timeout: 20_000,
       })
       expect(run.status, run.stdout + run.stderr).toBe(0)
-      expect(JSON.parse(run.stdout.trim().split("\n").at(-1)!)).toEqual({
-        listening: ["connected", "connected"],
+      const seen = JSON.parse(run.stdout.trim().split("\n").at(-1)!)
+      expect({ ...seen, dockerUnfenced: undefined, dockerFromCommand: undefined, dockerFromConnector: undefined }).toEqual({
+        listening: ["connected", "connected", "connected", "connected"],
         connector: "connected",
         connectorChild: "connected",
         connectorOtherPort: "EPERM",
+        connectorSocket: "connected",
+        connectorOtherSocket: "EPERM",
         command: "EPERM",
+        commandSocket: "EPERM",
         replayed: "EPERM",
         otherCommand: "EPERM",
       })
+      // The assistant's shell and a connector granted another socket: Docker's socket is refused although it answers unfenced.
+      if (docker && seen.dockerUnfenced === "connected") expect([seen.dockerFromCommand, seen.dockerFromConnector]).toEqual(["EPERM", "EPERM"])
     } finally {
       rmSync(scratch, { recursive: true, force: true })
     }
@@ -353,4 +361,23 @@ test("a worker inside app.asar runs from app.asar.unpacked on the bundled Node, 
     workerFile: "/repo/packages/ui-mac/out/main/execution-file-worker.js",
     nodeExecutable: undefined,
   })
+})
+
+// DESIGN-connector-local-reach §4.3: the rendered allow lines are exactly the reach (P-13's socket form), and a reach the caller
+// should never have issued is refused rather than rendered.
+test("withLocalReach appends one allow line per port and socket, and refuses an empty or malformed reach", () => {
+  expect(withLocalReach("(version 1)", { loopbackPorts: [63125], unixSockets: ["/private/tmp/app.sock"] }).split("\n")).toEqual([
+    "(version 1)",
+    '(allow network-outbound (remote ip "localhost:63125"))',
+    '(allow network-outbound (remote unix-socket (path-literal "/private/tmp/app.sock")))',
+  ])
+  for (const reach of [
+    { loopbackPorts: [], unixSockets: [] },
+    { loopbackPorts: [0], unixSockets: [] },
+    { loopbackPorts: [65536], unixSockets: [] },
+    { loopbackPorts: [], unixSockets: ["relative.sock"] },
+    { loopbackPorts: [], unixSockets: ['/tmp/a")) (allow default) ((x "'] },
+    { loopbackPorts: [], unixSockets: ["/tmp/a\nb"] },
+  ])
+    expect(() => withLocalReach("(version 1)", reach), JSON.stringify(reach)).toThrow(ProcessFenceError)
 })

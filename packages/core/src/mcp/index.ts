@@ -168,6 +168,9 @@ type ServerEntry = {
   firstUse?: boolean
   demanded?: boolean
   remembered?: RememberedListing
+  // codepuppy(DESIGN-connector-local-reach §4.4): whether the app endpoints this local server was last launched with are still the
+  // app's endpoints now (the sidecar host's `bridgeCurrent`); absent without a launch host.
+  bridgeCurrent?: () => Promise<boolean>
 }
 
 // A client-hosted MCP server attached over a connection the client opened. Internal: never listed,
@@ -433,9 +436,32 @@ export const layer = (options?: Options) =>
         if (!entry) return yield* new NotFoundError({ server: name })
         return entry
       })
+      // codepuppy(DESIGN-connector-local-reach §4.4) ── an app bridge that changed (the app reopened, the bridge restarted, the app
+      // opened after the connector started) restarts its connector in place, under the server lock and with the same steps as
+      // a credential switch; never through replaceServer, which takes that lock itself. Concurrent uses restart it once.
+      const bridgeChanged = (entry: ServerEntry) =>
+        entry.bridgeCurrent
+          ? Effect.tryPromise(entry.bridgeCurrent).pipe(Effect.map((current) => !current), Effect.orElseSucceed(() => false))
+          : Effect.succeed(false)
+      const refreshBridge = Effect.fnUntraced(function* (name: ServerName, entry: ServerEntry) {
+        yield* interruptReconnect(entry)
+        if (entry.starting) yield* Fiber.interrupt(entry.starting)
+        yield* Effect.gen(function* () {
+          if (entries.get(name) !== entry || entry.status.status === "disabled") return
+          if (!(yield* bridgeChanged(entry))) return
+          yield* Effect.logInfo("mcp.bridge-changed", { server: name })
+          entry.resourceWatches.detach()
+          yield* releaseEntrySessions(entry)
+          entry.exits = 0 // not the connector's own exit
+          yield* entry.connection.stop
+          yield* entry.connection.start
+        }).pipe(locks.withLock(name))
+      })
+      // codepuppy ── end
       const connected = Effect.fnUntraced(function* (name: ServerName) {
         const entry = yield* requireServer(name)
         yield* firstUse(name, entry) // codepuppy(#2000 F9)
+        if (!waitsForFirstUse(entry) && (yield* bridgeChanged(entry))) yield* refreshBridge(name, entry) // codepuppy(DESIGN-connector-local-reach §4.4)
         yield* entry.startup.await
         return { entry, client: entry.connection.client }
       })
@@ -833,7 +859,10 @@ export const layer = (options?: Options) =>
           },
         })
         const firstUse = startsOnFirstUse(config, declared) // codepuppy(#2000 F9)
+        const localLaunch = connectorLocalLaunch({ config, directory: location.directory, bootstrap, declared: firstParty, host: publishedConnectorLaunchHost }) // codepuppy(#1760)
+        const bridgeCurrent = localLaunch?.host.bridgeCurrent?.bind(localLaunch.host)
         const entry: ServerEntry = {
+          ...(bridgeCurrent ? { bridgeCurrent: () => bridgeCurrent({ directory: location.directory, server: name }) } : {}), // codepuppy(DESIGN-connector-local-reach §4.4)
           config,
           declared, // codepuppy(#1565, #2000 F9)
           firstUse,
@@ -859,7 +888,7 @@ export const layer = (options?: Options) =>
             lock: locks.withLock(name),
             callbacks,
             fork,
-            localLaunch: connectorLocalLaunch({ config, directory: location.directory, bootstrap, declared: firstParty, host: publishedConnectorLaunchHost }), // codepuppy(#1760)
+            localLaunch, // codepuppy(#1760)
             events: {
               connecting: Effect.gen(function* () {
                 // A server still pending from creation keeps the window that started with its entry.
@@ -1506,6 +1535,13 @@ export const layer = (options?: Options) =>
         }),
         // Reads report what is connected now; servers still starting contribute once they publish a change.
         tools: Effect.fn("MCP.tools")(function* () {
+          // codepuppy(DESIGN-connector-local-reach §4.4): a failed local connector whose app bridge has since changed (opened after
+          // the connector failed) restarts in the background; its tools arrive with the change it publishes.
+          for (const [name, entry] of entries)
+            if (entry.status.status === "failed" && entry.bridgeCurrent)
+              fork(Effect.gen(function* () {
+                if (yield* bridgeChanged(entry)) yield* refreshBridge(name, entry)
+              }))
           const clients = Array.from(attached.values()).flatMap((stack) => stack.at(-1)?.tools ?? [])
           // Match callTool: an attached client's tool shadows a configured server's tool of the same name.
           const shadowed = new Set(clients.map((tool) => `${tool.server}\0${tool.name}`))

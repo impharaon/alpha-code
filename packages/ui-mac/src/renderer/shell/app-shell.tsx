@@ -138,7 +138,7 @@ export function AppShell(props: AppShellProps) {
     registerSettingsSlot("account", () => <AccountUsagePage />),
     registerSettingsSlot("models", () => <ModelsProvidersPage />),
     registerSettingsSlot("memory", (context) => <MemoryStoragePage projectDirectory={context.directory} />),
-    registerSettingsSlot("runtimes", () => <RuntimesSettings wsl={props.wsl} />),
+    registerSettingsSlot("runtimes", () => <RuntimesSettings wsl={props.wsl} onCheckUpdates={checkUpdates} />),
   ]
   onCleanup(() => unregister.forEach((off) => off()))
 
@@ -237,7 +237,7 @@ export function AppShell(props: AppShellProps) {
           />
         )
       case "extensions":
-        return <ExtensionsSidebar projectDir={props.directory()} onSearch={openPalette} searchShortcut={searchShortcut()} />
+        return <ExtensionsSidebar projectDir={props.directory()} server={props.server} onSearch={openPalette} searchShortcut={searchShortcut()} />
       case "automations":
         return <AutomationsSidebar onSearch={openPalette} searchShortcut={searchShortcut()} />
       case "settings":

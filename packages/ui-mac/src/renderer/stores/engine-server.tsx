@@ -69,7 +69,7 @@ export function createEngineServer(input: {
     const resolved = ServerConnection.key(conn)
     const cached = clients.get(resolved)
     if (cached?.identity === identity(conn)) return cached
-    cached?.sync.dispose()
+    cached?.sync.end()
     const client = createEngineClient(conn, input.client)
     const created = { identity: identity(conn), client, sync: createEngineSync({ client, openLink: input.openLink, onActivity: () => activity(resolved), sleep: input.sleep }) }
     clients.set(resolved, created)
@@ -179,7 +179,7 @@ export function createEngineServer(input: {
       return () => clearInterval(timer)
     },
     dispose() {
-      for (const cached of clients.values()) cached.sync.dispose()
+      for (const cached of clients.values()) cached.sync.end()
       clients.clear()
     },
   }

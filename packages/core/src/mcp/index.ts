@@ -434,8 +434,9 @@ export const layer = (options?: Options) =>
         return entry
       })
       const connected = Effect.fnUntraced(function* (name: ServerName) {
-        const entry = yield* requireServer(name)
-        yield* firstUse(name, entry) // codepuppy(#2000 F9)
+        yield* requireServer(name)
+        const entry = yield* claim(name) // codepuppy(#2000 F9, item 21)
+        if (!entry) return yield* new NotFoundError({ server: name })
         yield* entry.startup.await
         return { entry, client: entry.connection.client }
       })
@@ -947,7 +948,15 @@ export const layer = (options?: Options) =>
         // too): its tools, instructions, prompts, resources and resource templates, skills; a failed read keeps what was
         // remembered of that part. The write waits for the cross-process lock, so it runs beside the event, not in it.
         const rememberable = () => config.type === "local" && !firstParty && entry.connection.tools !== undefined
-        const remember = (listed: Partial<RememberedListing>) => Effect.promise(() => listings?.merge(listing, listed) ?? Promise.resolve())
+        const remember = (listed: Partial<RememberedListing>) =>
+          Effect.promise(() => listings?.merge(listing, listed) ?? Promise.resolve()).pipe(Effect.andThen(learned))
+        // codepuppy(#2000 item 21): a server never seen running started only so its listing becomes known. Once that listing is
+        // saved whole and nothing has used it, it stops and waits for its first use like any learned server.
+        const learned = Effect.suspend(() =>
+          entry.firstUse || entry.demanded || entries.get(name) !== entry || entry.status.status !== "connected" || !listings?.get(listing)
+            ? Effect.void
+            : retireLearned(name, entry),
+        )
         const rememberCatalogs = (live: McpClient.Connection) =>
           Effect.all(
             {
@@ -1076,6 +1085,22 @@ export const layer = (options?: Options) =>
             yield* entry.connection.start
           }).pipe(locks.withLock(name), Effect.ensuring(Effect.andThen(attempt.settled.open, entry.startup.open))),
         )
+      })
+      // codepuppy(#2000 item 21): a use claims its server. One that started on its own (to learn its listing) and is not used yet is
+      // re-read and marked used under its lock — the lock a retirement holds until its waiting replacement is registered — so a use
+      // and a retirement exclude each other: the use either keeps the running server or starts its replacement.
+      const claim = Effect.fnUntraced(function* (name: ServerName) {
+        const seen = entries.get(name)
+        const entry =
+          !seen || seen.firstUse || seen.demanded
+            ? seen
+            : yield* Effect.sync(() => {
+                const current = entries.get(name)
+                if (current && !current.firstUse) current.demanded = true
+                return current
+              }).pipe(locks.withLock(name))
+        if (entry) yield* firstUse(name, entry)
+        return entry
       })
       // codepuppy ── end
 
@@ -1225,6 +1250,17 @@ export const layer = (options?: Options) =>
       let booted = false
       const overrides = new Map<ServerName, Mcp.ServerConfig | false>()
       const reconcileLock = Semaphore.makeUnsafe(1)
+      // codepuppy(#2000 item 21): the learned server's process stops and a server waiting for its first use takes its place, built
+      // from the listing just saved. Same locks, in the same order, as a reconcile replacement; a use, a reconnect or a replacement
+      // that came first keeps it.
+      const retireLearned = (name: ServerName, entry: ServerEntry) =>
+        reconcileLock.withPermit(
+          Effect.gen(function* () {
+            if (entries.get(name) !== entry || entry.demanded || entry.firstUse || entry.status.status !== "connected") return
+            yield* Effect.logInfo("mcp.first-use.learned", { server: name })
+            yield* replaceServer(name, entry.config)
+          }).pipe(locks.withLock(name)),
+        )
       // codepuppy(#1963): DESIGN-v033 §4.9.3 —— which server changed and whether its start was forked; names only.
       const noteReconcile = (server: ServerName, change: "boot" | "changed" | "added" | "removed", inActivation: boolean, startForked: boolean) =>
         Effect.logInfo("mcp.reconcile", { server, change, inActivation, startForked })
@@ -1551,8 +1587,7 @@ export const layer = (options?: Options) =>
             )
           // codepuppy(#1565): a call planned against the bundled declaration waits for this server's own attempt, and
           // runs only if the connection lists the declared definition; otherwise it fails and the declaration is dropped.
-          const planned = entries.get(server)
-          if (planned) yield* firstUse(server, planned) // codepuppy(#2000 F9)
+          const planned = yield* claim(server) // codepuppy(#2000 F9, item 21)
           const declared =
             planned && !planned.refuted && planned.status.status === "pending"
               ? planned.declared?.find((tool) => tool.name === input.name)

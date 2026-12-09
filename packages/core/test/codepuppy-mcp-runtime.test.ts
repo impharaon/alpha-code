@@ -1419,11 +1419,14 @@ testEffect(PluginTestLayer).live("a real session owns matching remote MCP transp
     expect(counts.opened).toBe(2)
     expect(counts.closed).toBe(0)
     yield* mcp.callTool({ server: "local", name: "echo", sessionID: session.id })
+    // #2000 item 21: a local server never seen running may already have stopped once its listing was saved, and this first use
+    // started it again; from its first use on it stays running.
+    const startsAfterUse = fs.readFileSync(starts, "utf8").split("+").length - 1
     yield* Effect.promise(() => runtime.releasePackageSessionMcp({ directory: ROOT }, session.id))
     expect(counts.closed).toBe(1)
     expect(transports.size).toBe(1)
     yield* mcp.callTool({ server: "local", name: "echo", sessionID: session.id })
-    expect(fs.readFileSync(starts, "utf8").split("+").length - 1).toBe(1)
+    expect(fs.readFileSync(starts, "utf8").split("+").length - 1).toBe(startsAfterUse)
     yield* mcp.callTool({ server: "remote", name: "probe", sessionID: session.id })
     expect(counts.opened).toBe(3)
     yield* sessions.remove(session.id)

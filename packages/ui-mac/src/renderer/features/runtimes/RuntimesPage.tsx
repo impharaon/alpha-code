@@ -138,8 +138,9 @@ export function RuntimesPage(props: { onOpenSettings?: (id: RuntimeId) => void }
 
 const CHANNEL: Record<string, string> = { prod: "正式版", dev: "开发版" }
 
-/** 「版本」卡:版本与渠道、构建日期与系统、内核(随包引擎)版本;「复制」给出完整的一行(报问题时贴它)。 */
-export function VersionCard() {
+/** 「版本」卡:版本与渠道、构建日期与系统、内核(随包引擎)版本;「复制」给出完整的一行(报问题时贴它)。
+ *  「检查更新」走外壳的同一个检查入口(头像菜单、系统菜单也是它),结果在窗口的更新条里给出(#2000 31c)。 */
+export function VersionCard(props: { onCheckUpdates?: () => void }) {
   const [identity] = createResource(async () => {
     try {
       return await runtimesService.buildIdentity()
@@ -168,6 +169,13 @@ export function VersionCard() {
                 { label: "内核", value: value().engine || "未知" },
               ]}
             />
+            <Show when={props.onCheckUpdates}>
+              {(check) => (
+                <Button variant="ghost" size="sm" icon="refresh" onClick={() => check()()}>
+                  检查更新
+                </Button>
+              )}
+            </Show>
             <Button variant="ghost" size="sm" icon={copied() ? "check" : "copy"} onClick={() => copy(value())}>
               {copied() ? "已复制" : "复制"}
             </Button>
@@ -179,12 +187,12 @@ export function VersionCard() {
 }
 
 /** 运行环境一节:组件列表、版本卡 + WSL 的设置对话框(只在 Windows、有 WSL 管理器时有「打开设置」)。 */
-export function RuntimesSettings(props: { wsl?: WslServersPlatform }) {
+export function RuntimesSettings(props: { wsl?: WslServersPlatform; onCheckUpdates?: () => void }) {
   const [open, setOpen] = createSignal(false)
   return (
     <>
       <RuntimesPage onOpenSettings={props.wsl ? (id) => id === "wsl" && setOpen(true) : undefined} />
-      <VersionCard />
+      <VersionCard onCheckUpdates={props.onCheckUpdates} />
       <Show when={open() && props.wsl}>{(api) => <WslSettingsDialog open onOpenChange={setOpen} api={api()} />}</Show>
     </>
   )

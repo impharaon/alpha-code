@@ -1409,11 +1409,13 @@ test("package management navigation survives a closed hub and a later reopen", a
   expect(q('[data-package-detail]')).toBeNull()
   openPackageManagement(entry.id)
   await waitFor(() => expect(q('[data-package-detail]')?.getAttribute("data-package-detail")).toBe(entry.id))
-  // 顶级页面没有关闭按钮(冻结稿):Esc 先退出管理页、再离开定制中心(侧栏入口同样关闭)。
+  // Esc 只退一层:先退出管理页;到了定制中心顶层再按 Esc 也不退回对话(离开走窄栏入口)。
   document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }))
   await waitFor(() => expect(q('[data-package-detail]')).toBeNull())
   document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }))
-  await waitFor(() => expect(extHubOpen()).toBe(false))
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  expect(extHubOpen(), "顶层 Esc 把定制中心关回了对话").toBe(true)
+  setExtHubOpen(false)
   expect(q('[data-package-detail]')).toBeNull()
   openPackageManagement(entry.id)
   await waitFor(() => expect(q('[data-package-detail]')?.getAttribute("data-package-detail")).toBe(entry.id))
@@ -2559,6 +2561,30 @@ test("#2000 left rail: four categories, an installed count, brand icons, and eac
   }
 })
 
+test("#2000 left rail follows the engine like the list: a package's tail appears once the engine reports its state, without a hub refresh from main", async () => {
+  reset()
+  const entry = await realInstalledPackage(0)
+  // 刚打开定制中心时引擎还没给出结论(投影 unknown):列表与左栏都不写状态。
+  projections = [{ ...statusOf(entry.id, "unknown"), displayName: entry.presentation!.displayName! }]
+  const server = serverInfoFor({ baseUrl: "http://127.0.0.1:4096", fetch: engine.fetch, auth: windowAuth })
+  mount("connectors")
+  const { ExtensionsSidebar } = await import("../src/renderer/features/extensions/index")
+  const side = document.createElement("div")
+  side.id = "sidebar-host"
+  document.body.append(side)
+  disposals.push(render(() => createComponent(ExtensionsSidebar, { server: () => server, onSearch: () => {} }), side))
+  const railItem = () => qa('#sidebar-host section[aria-label="已安装"] .cs-item').find((row) => row.querySelector(".lbl")?.textContent === entry.presentation!.displayName!)
+  await waitFor(() => expect(railItem()).toBeInstanceOf(HTMLElement))
+  await waitFor(() => expect(q(`[data-installed-package="${entry.id}"]`)).toBeInstanceOf(HTMLElement))
+  // 让两边的引擎事件流都接上。
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  expect(railItem()!.querySelector("[data-rail-status]")).toBeNull()
+  // 引擎报告连接器要登录(只走引擎事件流,main 没有另发 hub 变更):列表跟着重读,左栏也必须是同一个词。
+  projections = [{ ...statusOf(entry.id, "needs_auth"), displayName: entry.presentation!.displayName! }]
+  engine.push({ type: "mcp.status.changed", location: { directory: "/work/app" }, data: { server: entry.entries[0]!.sourceName } })
+  await waitFor(() => expect(q(`[data-installed-package="${entry.id}"] [data-status-word]`)?.textContent).toBe("需要登录"))
+  await waitFor(() => expect(railItem()?.querySelector("[data-rail-status]")?.textContent, "左栏没跟着引擎的状态变化").toBe("需要登录"))
+})
 
 test("#2000 install: only the clicked card shades with 正在安装; a missing key opens the key dialog over the catalog; cancel leaves 待配置 + 填写密钥", async () => {
   reset()

@@ -293,6 +293,10 @@ export function CodePuppySessionTimeline(props: CodePuppySessionTimelineProps = 
       }
     },
     authenticateMcp: (name) => authenticatePackageMcp(sync, live.current()?.identity.directory, name),
+    connectorNeedsSignIn: (server) => {
+      const directory = live.current()?.identity.directory
+      return !!directory && sync.directory(directory).state.mcp[server]?.status === "needs_auth"
+    },
     // 子任务卡「打开子会话」:route-manifest 构 href 失败即放弃(fail-closed,不裸拼路径)。
     openSession: (childSessionID) => {
       const identity = live.current()?.identity

@@ -10,7 +10,9 @@ import { publishDocumentPythonEnvironment } from "../../util/src/codepuppy-docum
 // `#1665`:ext 在 OpenCode 2 真插件宿主里(plugin-host.harness.ts)—— 每条用例装的是生产的默认导出 `CodePuppyExt`,
 // 经上游真的钩子链 / 工具注册表 / transform 服务判结果。「权威保持」类用例都带反向臂:同一个输入在**不装 ext** 的宿主里
 // 走上游默认,结论必须相反 —— 去掉我们的钩子 ⇒ 这条用例红。
-import { publishTestBootstrap, unpublishTestBootstrap, type TestBootstrapInput } from "../../ui-mac/test-component/codepuppy-bootstrap-fixture"
+import { publishTestBootstrap, testLaunchers, unpublishTestBootstrap, type TestBootstrapInput } from "../../ui-mac/test-component/codepuppy-bootstrap-fixture"
+import { declaredFirstPartyTools, listedFirstPartyTools } from "../../core/src/mcp/codepuppy-first-party-mcp"
+import { startsOnFirstUse } from "../../core/src/mcp/codepuppy-first-use"
 import { allInstalledPluginSkills } from "./plugin-package-skills"
 import { skillGenerationLiveDirs } from "./gen-skill-paths"
 import { convertPluginTree } from "@codepuppy/kernel"
@@ -4473,6 +4475,99 @@ it.live("#2000 F2 a rebuild returns the Office server with its document Python e
   const settled = returned.at(-1)
   yield* Effect.sync(rebuild)
   expect(returned.at(-1)).toBe(settled)
+}))
+
+// #2000 item 21: the document Python setting belongs to the Office servers only. The engine reads the bundled video server as its
+// own (declared tools, not started at boot) only when its definition is exactly the bundled one; a per-run document path on it
+// made it an unknown server that started in every folder on every boot (0.3.5 window log: codepuppy-video connected at each boot,
+// right after the transform redefined it). Red on 6a7c948ce5: the transform added CODEPUPPY_DOCUMENT_HOST to the video server too.
+it.live("#2000 the bundled video server keeps its bundled definition beside the Office server, so the engine knows it and does not start it at boot", () => Effect.gen(function* () {
+  const holder = globalThis as Record<symbol, unknown>
+  const savedState = holder[PROCESS_STATE_KEY]
+  const pythonHost = join(scratch, "python-host-video", "host.json")
+  const listeners: Array<(event: { data: unknown }) => void> = []
+  const port = {
+    postMessage: (message: { type?: string; id?: number; sidecarGeneration?: number; request?: { operation?: string } }) => queueMicrotask(() => {
+      if (message.type !== "codepuppy.document.host.request") return
+      const value = message.request?.operation === "python-environment" ? { CODEPUPPY_DOCUMENT_HOST: pythonHost } : null
+      for (const listener of listeners) listener({ data: { type: "codepuppy.document.host.reply", id: message.id, sidecarGeneration: message.sidecarGeneration, ok: true, value } })
+    }),
+    on: (_event: string, listener: (event: { data: unknown }) => void) => void listeners.push(listener),
+  }
+  delete holder[PROCESS_STATE_KEY]
+  ;(process as unknown as { parentPort?: unknown }).parentPort = port
+  yield* Effect.addFinalizer(() => Effect.sync(() => {
+    delete (process as unknown as { parentPort?: unknown }).parentPort
+    holder[PROCESS_STATE_KEY] = savedState
+    delete holder[Symbol.for("codepuppy.document.host")]
+    delete holder[Symbol.for("codepuppy.ext.document-host-bridge")]
+  }))
+  // The bundled declarations in the shape main ships in office-mcp/tools.json: the Word server and the video server (bundled Node,
+  // its own cache root), each bound to its protected code.
+  const resources = join(scratch, "video-resources")
+  mkdirSync(join(resources, "office-mcp"), { recursive: true })
+  mkdirSync(join(resources, "video-mcp"), { recursive: true })
+  writeFileSync(join(resources, "office-mcp", "server.py"), "# bundled server\n")
+  writeFileSync(join(resources, "video-mcp", "server.js"), "// bundled video server\n")
+  const digest = (text: string) => createHash("sha256").update(text).digest("hex")
+  const manifest = join(resources, "office-mcp", "tools.json")
+  const videoCommand = ["{codepuppyNode}", "{codepuppyResources}/video-mcp/server.js", "{workspace}", "--cache-root", "{codepuppyCacheRoot}"]
+  writeFileSync(manifest, JSON.stringify({ formats: {
+    word: { command: codepuppyOfficeInstallCommand("word"), environment: {}, cwd: null, codeSha256: { "office-mcp/server.py": digest("# bundled server\n") }, tools: [{ name: "read_docx", inputSchema: { type: "object" } }] },
+    video: { command: videoCommand, environment: {}, cwd: null, codeSha256: { "video-mcp/server.js": digest("// bundled video server\n") }, tools: [{ name: "understand_video", inputSchema: { type: "object" } }] },
+  } }))
+  const launchers = { ...testLaunchers(scratch, process.execPath), firstPartyCacheRoots: { video: join(scratch, "video-cache") } }
+  const pin = { id: "libreoffice/darwin-arm64/26.8.3", family: "libreoffice", target: "darwin-arm64", version: "26.8.3", originUrl: "https://example.test/lo.dmg", sha256: "a".repeat(64), bytes: 1, provenanceUrl: "https://example.test/release" } as const
+  env({}, { officeMcpManifest: manifest, launchers, sidecarGeneration: 2, documents: { python: process.execPath, assets: scratch, templates: scratch, documentRuntimeRoot: join(scratch, "document-runtime"), verify: join(scratch, "verify.py"), render: join(scratch, "render.py"), recalculate: join(scratch, "recalculate.py"), libreoffice: [pin] } })
+  const location = yield* Location.Service
+  mkdirSync(join(location.directory, ".codepuppy"), { recursive: true })
+  const word = codepuppyOfficeInstallCommand("word").map((value) => value.replaceAll("{codepuppyResources}", resources).replaceAll("{workspace}", location.directory))
+  writeFileSync(join(location.directory, ".codepuppy/codepuppy.jsonc"), JSON.stringify({ mcp: { "codepuppy-word": { type: "local", command: word } } }))
+  decide(location.directory, true)
+  // The video server comes from the engine's own configuration (main injects it), as the bundled command expands.
+  const video = { type: "local", command: [process.execPath, join(resources, "video-mcp", "server.js"), "{workspace}", "--cache-root", join(scratch, "video-cache")] }
+
+  const callbacks: Array<(editor: unknown) => void> = []
+  const returned: Array<Record<string, { environment?: Record<string, string> } & Record<string, unknown>>> = []
+  const rebuild = () => {
+    const servers = new Map<string, unknown>([["codepuppy-video", structuredClone(video)]])
+    const editor = {
+      list: () => Array.from(servers),
+      get: (name: string) => servers.get(name),
+      set: (name: string, config: unknown) => void servers.set(name, structuredClone(config)),
+      update: (name: string, update: (config: unknown) => void) => {
+        const current = servers.get(name)
+        if (current) update(current)
+      },
+      remove: (name: string) => void servers.delete(name),
+    }
+    for (const callback of callbacks) callback(editor)
+    returned.push(structuredClone(Object.fromEntries(servers)) as never)
+  }
+  const service = Mcp.Service.of({
+    ...emptyMcp,
+    transform: (callback: (editor: unknown) => void) => Effect.sync(() => {
+      callbacks.push(callback)
+      rebuild()
+      return { dispose: Effect.void }
+    }),
+    reload: () => Effect.sync(rebuild),
+  } as unknown as Parameters<typeof Mcp.Service.of>[0])
+  yield* activate(CodePuppyExt, { mcp: { service } as never })
+
+  // Settled: the Office server carries this run's document Python environment.
+  for (let attempt = 0; attempt < 100 && returned.at(-1)?.["codepuppy-word"]?.environment?.CODEPUPPY_DOCUMENT_HOST !== pythonHost; attempt++)
+    yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 10)))
+  const settled = returned.at(-1)!
+  expect(settled["codepuppy-word"]?.environment?.CODEPUPPY_DOCUMENT_HOST).toBe(pythonHost)
+  expect(settled["codepuppy-video"]?.environment?.CODEPUPPY_DOCUMENT_HOST, "the video server got the Office document setting").toBeUndefined()
+  // What the engine decides with the definition the rebuild returned (makeEntry: the declaration, then startsOnFirstUse).
+  const documentEnvironment = { CODEPUPPY_DOCUMENT_HOST: pythonHost }
+  const declared = declaredFirstPartyTools("codepuppy-video", settled["codepuppy-video"], manifest, readFileSync, documentEnvironment, launchers)
+  expect(declared?.tools.map((tool) => tool.name), "the engine no longer recognises the video server as bundled").toEqual(["understand_video"])
+  expect(startsOnFirstUse(settled["codepuppy-video"] as { type: string }, listedFirstPartyTools(declared))).toBe(true)
+  // The Office server is still recognised with its document environment.
+  expect(declaredFirstPartyTools("codepuppy-word", settled["codepuppy-word"], manifest, readFileSync, documentEnvironment, launchers)?.tools.map((tool) => tool.name)).toEqual(["read_docx"])
 }))
 
 it.live("model timeout tail includes post-activation config providers, preserves explicit values and replays on plugin.updated", () =>

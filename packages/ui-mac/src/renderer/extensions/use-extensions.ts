@@ -17,7 +17,7 @@ import { createStore, reconcile } from "solid-js/store"
 import { createEffect, createMemo, createSignal, on, onCleanup, untrack, type Accessor } from "solid-js"
 // CLIENT subpath only — the v2 barrel pulls Node-only deps that break the renderer (see ADR-008).
 import { type EngineClient } from "../services/engine-client"
-import { authenticateMcp as authenticateEngineMcp, createMcpControl, createMcpSignIns } from "../services/engine-mcp-signin"
+import { authenticateMcp as authenticateEngineMcp, createMcpControl } from "../services/engine-mcp-signin"
 import type { ServerInfo } from "../sidebar/use-projects"
 import type { CatalogEntry, InstalledState, McpConfig, McpInstallSpec, RuntimeCheck } from "./catalog-types"
 import type { CatalogPackageViewV1 } from "../../shared/catalog-package-view"
@@ -753,7 +753,7 @@ export function useExtensions(
       (client && {
         mcp: {
           authenticate: (directory: string | undefined, mcpName: string) =>
-            authenticateEngineMcp(client!.api, { name: mcpName, directory, openLink: (url) => window.api.openLink(url), track: createMcpSignIns().track }),
+            authenticateEngineMcp(client!.api, { name: mcpName, directory, openLink: (url) => window.api.openLink(url), track: () => () => {} }),
         },
       })
     const result = await authenticatePackageMcp(auth || undefined, projectDir?.(), name)

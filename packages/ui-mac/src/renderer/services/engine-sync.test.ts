@@ -4,7 +4,7 @@ import { describe, expect, test } from "bun:test"
 import { withFailureCode } from "@opencode/schema/codepuppy-net-failure"
 import type { EngineEvent, ServerConnection as Conn } from "../../shared/engine-types"
 import { createEngineClient, mintMessageID, promptSubmission } from "./engine-client"
-import { ELICITATION_DECLINED, mcpStatus } from "./engine-mcp-signin"
+import { ELICITATION_DECLINED, mcpStatus, windowMcpSignIns } from "./engine-mcp-signin"
 import { errorData, toMessages } from "./engine-shapes"
 import { createEngineSync, emptyDirectory, reduceDirectory } from "../stores/engine-sync"
 import { createApprovalFeed } from "../stores/engine-permissions"
@@ -1038,6 +1038,95 @@ describe("MCP failure codes, project filtering, server switching", () => {
     expect(await server.checkHealth()).toBe(true)
     expect(server.healthy()).toBe(true)
   })
+
+  // #2000 20c, Codex review of b96a0c3cd6 (Major): a window sign-in belongs to the sync that filed it. When that server's connection
+  // identity changes, the old sync is replaced; its sign-in ends as cancelled and leaves the window's registry instead of keeping the
+  // old client and holding the head of the queue. Red on b96a0c3cd6: the request stayed registered and the call never ended.
+  test("#2000 a sign-in filed by a sync whose connection was replaced ends as cancelled and leaves the window", async () => {
+    let servers: Conn.Any[] = [SIDECAR]
+    const engine = fakeEngine()
+    const server = createEngineServer({ defaultServer: "sidecar" as Conn.Key, servers: () => servers, client: { fetch: engine.fetch } })
+    const first = server.sync()!
+    let settled: unknown
+    void first.mcp.authenticate(D, "github").then((status) => void (settled = status))
+    expect(windowMcpSignIns.registry.list().map((request) => request.name)).toEqual(["github"])
+    servers = [{ ...SIDECAR, http: { ...SIDECAR.http, password: "changed" } }]
+    expect(server.sync()).not.toBe(first)
+    await waitFor(() => settled !== undefined, "the replaced sync's sign-in never ended")
+    expect(settled).toMatchObject({ status: "failed", code: "cancelled" })
+    expect(windowMcpSignIns.registry.list(), "the replaced sync's sign-in still holds the window").toEqual([])
+  })
+
+  // #2000 20c, Codex review round 2 (Major): cancelling a sign-in must stop the attempt already running, not only unregister it.
+  // The engine answers the 2.x integration OAuth routes (packages/protocol/src/groups/integration.ts); the rest is the fake engine.
+  function oauthEngine(options: { connectGate?: Promise<void>; attemptStatus: string }) {
+    const engine = fakeEngine()
+    const attempt = { attemptID: "att_1", url: "https://auth.example/authorize", instructions: "Authorize github in your browser.", mode: "auto", paste: true, time: { created: 0, expires: Date.now() + 600_000 } }
+    const routes: Array<[string, RegExp, () => Response | Promise<Response>]> = [
+      ["GET", /^\/api\/integration$/, () => Response.json({ data: [{ id: "int_github", name: "github", metadata: { source: "mcp" } }] })],
+      ["GET", /^\/api\/integration\/int_github$/, () => Response.json({ data: { methods: [{ type: "oauth", id: "oauth" }] } })],
+      ["POST", /^\/api\/integration\/int_github\/connect\/oauth$/, async () => (await options.connectGate, Response.json({ data: attempt }))],
+      ["GET", /^\/api\/integration\/int_github\/connect\/oauth\/att_1$/, () => Response.json({ data: { status: options.attemptStatus } })],
+      ["DELETE", /^\/api\/integration\/int_github\/connect\/oauth\/att_1$/, () => new Response(null, { status: 204 })],
+    ]
+    const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      // A real request answers on a later turn of the event loop (a reply made of microtasks alone would starve the timers).
+      await new Promise((resolve) => setTimeout(resolve, 1))
+      const url = new URL(String(input))
+      const method = init?.method ?? "GET"
+      const route = routes.find(([verb, pattern]) => verb === method && pattern.test(url.pathname))
+      if (!route) return engine.fetch(input, init)
+      engine.calls.push({ method, path: url.pathname, query: url.searchParams, headers: new Headers(init?.headers), body: undefined })
+      return route[2]()
+    }) as typeof globalThis.fetch
+    return { engine, fetch }
+  }
+  /** The sync files the sign-in; the window runs its attempt (as McpSignInHost does); then the connection is replaced. */
+  function startSignIn(fetch: typeof globalThis.fetch, opened: string[] = []) {
+    let servers: Conn.Any[] = [SIDECAR]
+    const server = createEngineServer({ defaultServer: "sidecar" as Conn.Key, servers: () => servers, client: { fetch }, openLink: (url) => void opened.push(url) })
+    const first = server.sync()!
+    void first.mcp.authenticate(D, "github")
+    const [request] = windowMcpSignIns.registry.list()
+    const shown: string[] = []
+    const run = { ended: false }
+    void request!.attempt({ signal: new AbortController().signal, onSignIn: (entry) => void shown.push(entry.url) }).catch(() => undefined).finally(() => (run.ended = true))
+    const replace = () => {
+      servers = [{ ...SIDECAR, http: { ...SIDECAR.http, password: "changed" } }]
+      expect(server.sync()).not.toBe(first)
+    }
+    return { run, shown, replace }
+  }
+
+  // Red on 045d7f75d7: the late attempt was handed to the window and the old authorize URL opened in the browser.
+  test("#2000 a sign-in cancelled while its attempt is being created never opens the browser and withdraws the attempt", async () => {
+    let release!: () => void
+    const { engine, fetch } = oauthEngine({ connectGate: new Promise<void>((resolve) => (release = resolve)), attemptStatus: "pending" })
+    const opened: string[] = []
+    const { run, shown, replace } = startSignIn(fetch, opened)
+    await waitFor(() => engine.calls.some((call) => call.method === "POST" && call.path === "/api/integration/int_github/connect/oauth"), "the attempt to be requested")
+    replace()
+    release()
+    await waitFor(() => run.ended, "the cancelled attempt to end")
+    expect(opened, "a cancelled sign-in opened the old authorize URL").toEqual([])
+    expect(shown).toEqual([])
+    expect(engine.calls.filter((call) => call.method === "DELETE").map((call) => call.path)).toEqual(["/api/integration/int_github/connect/oauth/att_1"])
+  })
+
+  // Red on 045d7f75d7: after the cancel the reconnect wait kept reading the old engine's MCP status with no delay.
+  test("#2000 a sign-in cancelled while the connector reconnects stops reading the old engine", async () => {
+    const { engine, fetch } = oauthEngine({ attemptStatus: "complete" })
+    engine.state.mcp = [{ name: "github", status: { status: "pending" } }]
+    const { run, replace } = startSignIn(fetch)
+    const reads = () => engine.calls.filter((call) => call.path === "/api/mcp").length
+    for (const deadline = Date.now() + 5_000; reads() === 0; await new Promise((resolve) => setTimeout(resolve, 10)))
+      if (Date.now() > deadline) throw new Error("the reconnect wait never started")
+    replace()
+    const atCancel = reads()
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    expect(reads() - atCancel, "status reads after the cancel").toBe(0)
+    await waitFor(() => run.ended, "the cancelled attempt to end")
+  }, 10_000)
 
   // DESIGN-v033-plugins-preview-office §4.9(`#1951`):「用户在浏览的服务器」与「活动服务器」分开。打开一段自动化会话要把活动服务器
   // 换到后台自动化引擎,但左栏、⌘K「对话」、首页仍列用户自己那台;只有用户明确选服务器(choose)才改它。

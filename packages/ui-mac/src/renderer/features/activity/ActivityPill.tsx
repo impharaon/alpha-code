@@ -61,6 +61,7 @@ export function ActivityPill(props: { onOpenOrigin?: (origin: ActivityOrigin) =>
           </Show>
           <span class="cp-activity__num">
             {[
+              row.finished ? undefined : row.item.detail,
               originText(row.item),
               progressText(row.item),
               row.finished ? undefined : remainingText(row.item, now()),

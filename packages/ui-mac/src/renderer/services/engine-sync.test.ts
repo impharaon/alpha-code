@@ -4,7 +4,7 @@ import { describe, expect, test } from "bun:test"
 import { withFailureCode } from "@opencode/schema/codepuppy-net-failure"
 import type { EngineEvent, ServerConnection as Conn } from "../../shared/engine-types"
 import { createEngineClient, mintMessageID, promptSubmission } from "./engine-client"
-import { ELICITATION_DECLINED, mcpStatus } from "./engine-mcp-signin"
+import { ELICITATION_DECLINED, mcpStatus, windowMcpSignIns } from "./engine-mcp-signin"
 import { errorData, toMessages } from "./engine-shapes"
 import { createEngineSync, emptyDirectory, reduceDirectory } from "../stores/engine-sync"
 import { createApprovalFeed } from "../stores/engine-permissions"
@@ -1037,6 +1037,24 @@ describe("MCP failure codes, project filtering, server switching", () => {
     expect(server.client()).not.toBe(first)
     expect(await server.checkHealth()).toBe(true)
     expect(server.healthy()).toBe(true)
+  })
+
+  // #2000 20c, Codex review of b96a0c3cd6 (Major): a window sign-in belongs to the sync that filed it. When that server's connection
+  // identity changes, the old sync is replaced; its sign-in ends as cancelled and leaves the window's registry instead of keeping the
+  // old client and holding the head of the queue. Red on b96a0c3cd6: the request stayed registered and the call never ended.
+  test("#2000 a sign-in filed by a sync whose connection was replaced ends as cancelled and leaves the window", async () => {
+    let servers: Conn.Any[] = [SIDECAR]
+    const engine = fakeEngine()
+    const server = createEngineServer({ defaultServer: "sidecar" as Conn.Key, servers: () => servers, client: { fetch: engine.fetch } })
+    const first = server.sync()!
+    let settled: unknown
+    void first.mcp.authenticate(D, "github").then((status) => void (settled = status))
+    expect(windowMcpSignIns.registry.list().map((request) => request.name)).toEqual(["github"])
+    servers = [{ ...SIDECAR, http: { ...SIDECAR.http, password: "changed" } }]
+    expect(server.sync()).not.toBe(first)
+    await waitFor(() => settled !== undefined, "the replaced sync's sign-in never ended")
+    expect(settled).toMatchObject({ status: "failed", code: "cancelled" })
+    expect(windowMcpSignIns.registry.list(), "the replaced sync's sign-in still holds the window").toEqual([])
   })
 
   // DESIGN-v033-plugins-preview-office §4.9(`#1951`):「用户在浏览的服务器」与「活动服务器」分开。打开一段自动化会话要把活动服务器

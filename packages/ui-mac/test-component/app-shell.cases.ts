@@ -1389,7 +1389,7 @@ describe("窄窗口里对话列留够宽度", () => {
     }
   })
 
-  test("亲手开的右栏:变宽有地方左栏就回来,变宽不会把它收掉;切去设置再回来它还开着,设置与定制中心的左栏不被收", async () => {
+  test("亲手开的右栏:变宽有地方左栏就回来,变宽不会把它收掉;切去设置再回来它还开着,设置的左栏不被收", async () => {
     const { shell, rightPanel, sidebar, layout, toggleRail, restore } = await mountWide()
     try {
       // 1000 宽亲手开右栏,左栏让位;拉到 1440 两栏都放得下:左栏回来,右栏还开着。
@@ -1417,10 +1417,10 @@ describe("窄窗口里对话列留够宽度", () => {
       await flush(5)
       expect(layout()).toEqual({ sidebar: "0px", rail: "true" })
 
-      // 停在定制中心时,对话那边要求打开右栏(例如连接器视图):定制中心的左栏不收;回到对话,右栏开着、左栏让位。
+      // 停在设置里时,对话那边要求打开右栏(例如连接器视图):设置的左栏不收;回到对话,右栏开着、左栏让位。
       await toggleRail()
       expect(layout()).toEqual({ sidebar: "248px", rail: "false" })
-      shell.setShellMode("extensions")
+      shell.setShellMode("settings")
       await flush(5)
       rightPanel.setRightPanelOpen(true)
       await flush(5)

@@ -131,6 +131,7 @@ Bun.plugin({
 const runtime = await import("../src/renderer/codepuppy-ui/session-timeline/session-timeline-test-runtime")
 const model = await import("../src/renderer/codepuppy-ui/session-timeline/timeline-model")
 const binding = await import("../src/renderer/codepuppy-ui/session-timeline/session-timeline")
+const signInWindow = await import("../src/renderer/codepuppy-ui/mcp-sign-in-dialog")
 const composer = await import("../src/renderer/codepuppy-ui/composer-state")
 const previewFixture = await import("./inline-preview.fixture")
 const previewShell = await import("../src/renderer/codepuppy-ui/session-workspace/session-workspace-shell")
@@ -5417,15 +5418,18 @@ test("BC4 production timeline intent reaches the existing SDK OAuth adapter and 
  delete bindingData.session_status[BINDING_SESSION_ID]
  try{
   const {host,engine}=await mountWithEngine(()=>solid.createComponent(binding.CodePuppySessionTimeline,{}),{extra})
+  // #2000 20c:对话里发起的登录在窗口里唯一的登录窗口里办(生产的 renderer/index.tsx 挂着它);打开就开始,一次点击即拉起浏览器。
+  const windowHost=document.createElement("div");document.body.append(windowHost)
+  disposers.push(solidWeb.render(()=>solid.createComponent(signInWindow.McpSignInHost,{}),windowHost),()=>windowHost.remove())
   const integration=()=>engine.calls.filter(call=>call.path.startsWith("/api/integration"))
   for(const end=Date.now()+1000;!host.querySelector('[data-install-action]');await new Promise(resolve=>setTimeout(resolve,10)))if(Date.now()>end)break
   const button=host.querySelector<HTMLButtonElement>('[data-install-action]')
   expect(button?.textContent).toBe("登录")
   button!.click()
   for(const end=Date.now()+5000;!authenticated;await new Promise(resolve=>setTimeout(resolve,20)))if(Date.now()>end)throw Error(`OAuth intent did not reach engine: ${engine.unrouted.join(", ")}`)
-  await new Promise(resolve=>setTimeout(resolve,650))
+  // 连上之后登录窗口自己关上。
+  for(const end=Date.now()+5000;document.querySelector("[data-stage-oauth]");await new Promise(resolve=>setTimeout(resolve,20)))if(Date.now()>end)throw Error("the sign-in window stayed after the connector was signed in")
   expect(opened).toEqual(["https://auth.example/authorize"])
-  expect(document.querySelector('[role="dialog"]')).toBeNull()
   expect(integration().filter(call=>call.path==="/api/integration/mcp_docs/connect/oauth")).toHaveLength(1)
   expect(integration().every(call=>call.query.get("location[directory]")==="/tmp/workspace")).toBe(true)
  }finally{Object.assign(window,{api:previous})}

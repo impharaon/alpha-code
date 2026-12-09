@@ -160,19 +160,13 @@ export async function authenticateMcp(
     throw error
   }
   const target = { ...at(directory), integrationID: integration.id, attemptID: attempt.data.attemptID }
-  input.onAttempt?.({ integrationID: integration.id, attemptID: attempt.data.attemptID })
   const cancelled = new AbortController()
-  const untrack = input.track({
-    id: attempt.data.attemptID,
-    name,
-    url: attempt.data.url,
-    paste: attempt.data.paste === true,
-    expires: attempt.data.time.expires,
-    complete: async (url) => void (await api.integration.oauth.complete({ ...target, code: url })),
-    cancel: () => cancelled.abort(),
-  })
-  input.openLink(attempt.data.url)
   const stopped = () => cancelled.signal.aborted || signal.aborted
+  /** 取消到了:调用方中止的照它的原因抛出,界面里点的「取消」回 cancelled。 */
+  const cancel = () => {
+    signal.throwIfAborted()
+    return MCP_SIGN_IN_CANCELLED
+  }
   const poll = () =>
     new Promise<void>((resolve) => {
       if (stopped()) return resolve()
@@ -189,13 +183,24 @@ export async function authenticateMcp(
   let outcome = "pending"
   let terminal: { status: string; message?: string } = { status: "pending" }
   let settled = false
+  let untrack = () => {}
   try {
+    // #2000(Codex 复审第 2 轮):建尝试时取消已经到了(迟到的应答)—— 不交给界面、不开浏览器,在引擎那边撤掉这次尝试。
+    if (stopped()) return cancel()
+    input.onAttempt?.({ integrationID: integration.id, attemptID: attempt.data.attemptID })
+    untrack = input.track({
+      id: attempt.data.attemptID,
+      name,
+      url: attempt.data.url,
+      paste: attempt.data.paste === true,
+      expires: attempt.data.time.expires,
+      complete: async (url) => void (await api.integration.oauth.complete({ ...target, code: url })),
+      cancel: () => cancelled.abort(),
+    })
+    input.openLink(attempt.data.url)
     while (outcome === "pending") {
       await poll()
-      if (stopped()) {
-        signal.throwIfAborted()
-        return MCP_SIGN_IN_CANCELLED
-      }
+      if (stopped()) return cancel()
       terminal = (await api.integration.oauth.status(target)).data as { status: string; message?: string }
       outcome = terminal.status
     }
@@ -208,7 +213,11 @@ export async function authenticateMcp(
   const failure = connectorAuthFailureOf(terminal)
   if (failure) return { status: "failed", error: failure.message, code: failure.code } as McpStatus
   for (;;) {
-    if (outcome === "complete") await poll()
+    // 登录已成、等连接器重连时取消到了:不再读这台引擎(`poll` 在取消后立即返回,不查就会连续不停地读)。
+    if (outcome === "complete") {
+      await poll()
+      if (stopped()) return cancel()
+    }
     const server = (await api.mcp.list(at(directory))).data.find((item) => item.name === name)
     if (outcome !== "complete" && server?.status.status === "disabled") return { status: "failed", error: outcome } as McpStatus
     if (outcome !== "complete" || server?.status.status !== "pending") return server ? mcpStatus(server.status) : ({ status: "failed", error: outcome } as McpStatus)

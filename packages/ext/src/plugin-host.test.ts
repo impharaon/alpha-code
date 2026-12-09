@@ -2023,7 +2023,10 @@ packageIt.live("package paths activate on real file access while Temporal manual
   const ext = yield* activateExtUntilFinished
   const commands = yield* Command.Service
   const manual = sample.hostNames["skill:skills/temporal-cloud-setup/SKILL.md"]!
-  yield* ext.finish(commands.list().pipe(Effect.map(list => list.some(item => item.name === manual))))
+  // The command is registered during setup; the managed skill only when ext's skill tail is placed after the activation batch
+  // (post-activation-tail.ts) and until then the skill is absent. Wait for both, or a loaded machine reads the list too early.
+  const registered = <T extends { name: string }>(list: Effect.Effect<ReadonlyArray<T>>) => list.pipe(Effect.map(items => items.some(item => item.name === manual)))
+  yield* ext.finish(Effect.all([registered(commands.list()), registered((yield* Skill.Service).list())]).pipe(Effect.map(found => found.every(Boolean))))
   const skills = (yield* (yield* Skill.Service).list())
   expect(skills.find(skill => skill.name === manual)?.autoinvoke).toBe(false)
   const manualSkill = skills.find(skill => skill.name === manual)!

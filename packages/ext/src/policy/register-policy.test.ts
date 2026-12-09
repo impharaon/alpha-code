@@ -2969,6 +2969,30 @@ describe("#2000 software installs ask once in 自动; a saved grant answers them
       fs.rmSync(rulesFile(), { force: true })
     }),
   )
+
+  // Item 26 (0.3.5 window, 21:16:19): the assistant's own shell call `brew install --cask blender 2>&1 | tail -20`, in the
+  // background, ran in 自动 with no card. Through the real ShellTool: the card comes before brew starts, in the
+  // foreground and in the background. `brew` here is a stand-in first on PATH that leaves a mark when it runs.
+  it.live("the assistant's shell call installing with brew asks before brew runs, in the foreground and in the background", () =>
+    Effect.gen(function* () {
+      fs.rmSync(rulesFile(), { force: true })
+      const bin = fs.mkdtempSync(path.join(os.tmpdir(), "cp-brew-"))
+      const mark = path.join(bin, "ran")
+      fs.writeFileSync(path.join(bin, "brew"), `#!/bin/sh\necho "$@" >> "${mark}"\n`, { mode: 0o755 })
+      const { session } = yield* setup({ internal: [ShellTool.Plugin], records: NEUTRAL, after: promisePlugin("stand-in-brew", async (ctx: any) => {
+        await ctx.shell.hook("create.before", (event: { env: Record<string, string> }) => { event.env.PATH = `${bin}:${event.env.PATH ?? "/usr/bin:/bin"}` })
+      }) })
+      for (const background of [false, true]) {
+        const fiber = yield* Effect.forkChild(call(session.id, "shell", { command: "brew install --cask blender 2>&1 | tail -20", description: "install", ...(background ? { background } : {}) }))
+        const [request] = yield* pending
+        expect(request).toMatchObject({ sessionID: session.id, action: "shell", resources: ["brew install --cask blender 2>&1", "tail -20"] })
+        expect(fs.existsSync(mark)).toBe(false)
+        yield* (yield* Permission.Service).reply({ requestID: request!.id, reply: "reject" })
+        expect(Exit.isFailure(yield* E.Fiber.join(fiber))).toBe(true)
+        expect(fs.existsSync(mark)).toBe(false)
+      }
+    }),
+  )
 })
 
 // #2000: a subagent runs in the tier of the session that started it — execution.ts binds the child on the subagent call's

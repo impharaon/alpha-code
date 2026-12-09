@@ -416,6 +416,17 @@ describe("身份轴:模型发出的真工具调用经 ext 的执行闸(R10 第�
     expect(installs()).toBe(before)
   }, 60_000)
 
+  // #2000 item 26 (0.3.5 window, 21:16:19): in 自动 (build) the assistant's own shell call `brew install --cask blender 2>&1 | tail -20`,
+  // run in the background, started brew with no card. The model stub sends that real shell call; the card must come first, in the
+  // foreground and in the background. The brew path does not exist, so an unasked call fails instead of installing anything.
+  test("#2000 item 26 自动档助手自己的 shell 装软件:先弹卡再运行(前台与后台)", async () => {
+    for (const background of [false, true]) {
+      const command = "/nonexistent-cp/brew install --cask blender 2>&1 | tail -20"
+      const turn = await toolTurn(BUILD, "shell", { command, description: "install", ...(background ? { background } : {}) })
+      expect([background, turn.asked.map((request) => [request.action, request.resources])]).toEqual([background, [["shell", ["/nonexistent-cp/brew install --cask blender 2>&1", "tail -20"]]]])
+    }
+  }, 60_000)
+
   // 0.2.5 实包(请求审批)里状态工具仍弹卡:真用户的策略文档里留着旧版本「在此项目中始终允许」写下的工具级 enabled 记录,换版后
   // 绑定摘要不同 ⇒ 解析成 binding-changed 的 ask,档位的免审批只认 default 原因。所以这一格跑两遍:空文档一遍(三档),带着上一版
   // 留下的记录(绑定摘要已过期)再一遍(三档)—— 两遍都只有安装那一张卡。这里的 ext 没经随包清单核验(来源为空、当前摘要缺席),

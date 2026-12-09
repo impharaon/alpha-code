@@ -40,8 +40,8 @@ export function createAppEndpoints(deps: {
   listeningProcesses: () => ListeningProcessV1[]
   /** The bundle identifier a bundle's own Info.plist declares (app-bundles.ts). */
   bundleId: (appPath: string) => Promise<string | undefined>
-  /** Whether this generation's fence can write the path (processFenceRulesCover over the generation's write rules). */
-  fenceWritable: (path: string) => boolean
+  /** Whether this generation's fence reaches the bundle — it, an ancestor or anything inside (processFenceRulesReachBundle). */
+  fenceWritable: (bundle: string) => boolean
   stateHome: string
   /** The real path of a listening socket: its directory resolved, the socket itself (not a link to one); throws otherwise. */
   socketPath?: (path: string) => string

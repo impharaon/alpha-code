@@ -13,7 +13,7 @@ import { homedir } from "node:os"
 import { basename, dirname, join, resolve } from "node:path"
 import type { Duplex } from "node:stream"
 import { parseImageReference } from "@codepuppy/kernel"
-import type { ConnectorLaunchFailure, ContainerStartV1, ContainerStartedV1, LaunchIdentity } from "../../../util/src/codepuppy-connector-launch"
+import { isConnectorLaunchFailure, type ConnectorLaunchFailure, type ContainerStartV1, type ContainerStartedV1, type LaunchIdentity } from "../../../util/src/codepuppy-connector-launch"
 
 export const RELAY_IMAGE = "docker.io/library/alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2"
 export const RELAY_PORT = 3128
@@ -58,8 +58,11 @@ export type ContainerConnectorsDeps = {
   channel: () => { local: LocalChannelPort; remote: unknown }
   /** This main's identity for the owner label (pid and kernel birth). */
   owner: { pid: number; birth: string }
-  /** A live process's kernel birth, for the startup sweep; undefined when the process is gone. */
-  processBirth: (pid: number) => string | undefined
+  /**
+   * A live process's kernel birth, for the leftover sweep; undefined when the process is gone. Absent when this main cannot
+   * read process identity: a live owner cannot be told from a reused pid then, so nothing is swept.
+   */
+  processBirth?: (pid: number) => string | undefined
   /** A fetch whose connections go only to the admitted hosts through a dedicated policy-proxy listener (§4.2 pinImage). */
   openPinFetch: (admits: (host: string, port: number) => boolean) => Promise<{ fetch: typeof fetch; close(): Promise<void> }>
   home?: string
@@ -115,6 +118,29 @@ function engineReference(image: string): { name: string; fromImage: string; dige
   return { name: `${fromImage}@${parsed.digest}`, fromImage, digest: parsed.digest }
 }
 
+/** The policy-proxy listener a pin opens (network-egress-proxy `startEgressPolicyProxy` with `declared`). */
+export type PinProxy = { host: string; port: number; close(): Promise<void> }
+/**
+ * §4.2 (production `openPinFetch`): a dedicated policy-proxy listener admitting only `admits`, and a throwaway Electron session
+ * proxied to it; closing drops both. Every request of the pin — the manifest, the token realm — is that session's own fetch,
+ * so each goes to the listener (loopback too: `<-loopback>` lifts Chromium's implicit bypass), where BR-05 refuses loopback and
+ * private addresses. A redirect is an error (Codex round 1, 1: the default session's `net.fetch` went around the listener).
+ */
+export function electronPinFetch(electron: Pick<typeof import("electron"), "session">, startProxy: (admits: (host: string, port: number) => boolean) => Promise<PinProxy>): ContainerConnectorsDeps["openPinFetch"] {
+  return async (admits) => {
+    const proxy = await startProxy(admits)
+    const partition = electron.session.fromPartition(`container-pin-${randomUUID()}`, { cache: false })
+    await partition.setProxy({ mode: "fixed_servers", proxyRules: `http://${proxy.host}:${proxy.port}`, proxyBypassRules: "<-loopback>" })
+    return {
+      fetch: ((input: string | URL | Request, init?: RequestInit) => partition.fetch(input instanceof URL ? input.href : input, { ...init, credentials: "omit" })) as typeof fetch,
+      close: async () => {
+        await partition.closeAllConnections().catch(() => {})
+        await proxy.close()
+      },
+    }
+  }
+}
+
 export function createContainerConnectors(deps: ContainerConnectorsDeps) {
   const home = deps.home ?? homedir()
   const candidates = deps.sockets ?? dockerSocketCandidates(home)
@@ -127,6 +153,11 @@ export function createContainerConnectors(deps: ContainerConnectorsDeps) {
   let opening: Promise<string> | undefined
   const attempts = new Map<string, string>()
   const releases = new Map<string, Promise<void>>()
+  /** Attempts whose creation is in flight; a release marks them and their launch removes what it made once it settles. */
+  const launching = new Map<string, { released: boolean }>()
+  /** C-7: the leftover sweep runs the first time Docker answers in this run, and counts only once it completed. */
+  let swept = false
+  let sweeping: Promise<boolean> | undefined
   const identityKey = (identity: LaunchIdentity) => JSON.stringify([identity.directory, identity.server, identity.attempt])
 
   function socket(): string | undefined {
@@ -143,8 +174,13 @@ export function createContainerConnectors(deps: ContainerConnectorsDeps) {
       return false
     }
   }
-  /** Search and start share it: ready, installed but not running, or not installed. */
+  /** Search and start share it: ready, installed but not running, or not installed. Ready Docker gets the leftover sweep. */
   async function dockerState(): Promise<{ state: DockerStateV1; socket?: string }> {
+    const answered = await readDockerState()
+    if (answered.state === "ready") void sweepAt(answered.socket!)
+    return answered
+  }
+  async function readDockerState(): Promise<{ state: DockerStateV1; socket?: string }> {
     const found = socket()
     if (found && (await ping(found))) return { state: "ready", socket: found }
     const present = found !== undefined || candidates.some((candidate) => { try { lstatSync(candidate); return true } catch { return false } })
@@ -289,19 +325,31 @@ export function createContainerConnectors(deps: ContainerConnectorsDeps) {
     stream.resume()
   }
 
-  /** One attempt's container, started to the fixed spec, its channel's remote end returned for the sidecar. */
+  /**
+   * One attempt's container, started to the fixed spec, its channel's remote end returned for the sidecar. A release that
+   * arrives while it is being created (Codex round 1, 2) stops it at the next engine answer; the launch then removes everything
+   * the attempt made — no cleanup runs while one of its creation requests is still in flight.
+   */
   async function startContainer(identity: LaunchIdentity, start: ContainerStartV1, proxyEnvironment: Record<string, string>): Promise<{ started: ContainerStartedV1; port: unknown }> {
-    const path = await readySocket()
-    const engine = engineAt(path)
-    const image = await ensureImage(engine, start.image)
-    const proxyUrl = proxyEnvironment.HTTPS_PROXY ? new URL(proxyEnvironment.HTTPS_PROXY) : undefined
-    const relayImage = proxyUrl ? await ensureImage(engine, RELAY_IMAGE) : undefined
     const attempt = randomUUID()
+    const launch = { released: false }
     attempts.set(identityKey(identity), attempt)
-    const network = `codepuppy-${attempt}`
+    launching.set(attempt, launch)
+    const live = () => {
+      if (launch.released) throw new Error("released while it was being created")
+    }
+    let path: string | undefined
     try {
+      path = await readySocket()
+      const engine = engineAt(path)
+      const image = await ensureImage(engine, start.image)
+      const proxyUrl = proxyEnvironment.HTTPS_PROXY ? new URL(proxyEnvironment.HTTPS_PROXY) : undefined
+      const relayImage = proxyUrl ? await ensureImage(engine, RELAY_IMAGE) : undefined
+      live()
+      const network = `codepuppy-${attempt}`
       const created = await engine("POST", "/networks/create", { Name: network, Internal: true, Labels: labels(attempt, "connector") })
       if (created.status !== 201) throw engineError("network create", created)
+      live()
       const relayProxy: string[] = []
       if (proxyUrl && relayImage) {
         const relay = await engine("POST", "/containers/create", {
@@ -311,11 +359,14 @@ export function createContainerConnectors(deps: ContainerConnectorsDeps) {
           HostConfig: { Init: true, NetworkMode: "bridge" },
         })
         if (relay.status !== 201) throw engineError("relay create", relay)
+        live()
         const relayId = (JSON.parse(relay.body.toString("utf8")) as { Id: string }).Id
         const joined = await engine("POST", `/networks/${network}/connect`, { Container: relayId, EndpointConfig: { Aliases: [RELAY_ALIAS] } })
         if (joined.status !== 200) throw engineError("relay connect", joined)
+        live()
         const started = await engine("POST", `/containers/${relayId}/start`)
         if (started.status !== 204) throw engineError("relay start", started)
+        live()
         const relayed = new URL(proxyUrl.href)
         relayed.hostname = RELAY_ALIAS
         relayed.port = String(RELAY_PORT)
@@ -331,18 +382,27 @@ export function createContainerConnectors(deps: ContainerConnectorsDeps) {
         HostConfig: { Init: true, NetworkMode: network, AutoRemove: false },
       })
       if (connector.status !== 201) throw engineError("container create", connector)
+      live()
       const id = (JSON.parse(connector.body.toString("utf8")) as { Id: string }).Id
       const stream = await attach(path, id)
-      const begun = await engine("POST", `/containers/${id}/start`)
-      if (begun.status !== 204) {
+      const begun = await engine("POST", `/containers/${id}/start`).catch((error: unknown) => {
         stream.destroy()
+        throw error
+      })
+      if (begun.status !== 204 || launch.released) {
+        stream.destroy()
+        live()
         throw engineError("container start", begun)
       }
+      launching.delete(attempt)
       const { local, remote } = deps.channel()
       proxy(path, attempt, id, stream, local)
       return { started: { key: `container:${start.image}` }, port: remote }
     } catch (error) {
-      await releaseAttempt(path, attempt)
+      launching.delete(attempt)
+      // Every creation request of this attempt has settled: this cleanup is final.
+      if (path) await releaseAttempt(path, attempt)
+      if (isConnectorLaunchFailure(error)) throw error
       throw { kind: "unknown", detail: error instanceof Error ? error.message : String(error) } satisfies ConnectorLaunchFailure
     }
   }
@@ -352,6 +412,9 @@ export function createContainerConnectors(deps: ContainerConnectorsDeps) {
     const attempt = attempts.get(identityKey(identity))
     if (!attempt) return
     attempts.delete(identityKey(identity))
+    const launch = launching.get(attempt)
+    // Still being created: the launch stops at its next engine answer and removes what it made.
+    if (launch) return void (launch.released = true)
     const path = socket()
     if (path) void releaseAttempt(path, attempt)
   }
@@ -363,26 +426,46 @@ export function createContainerConnectors(deps: ContainerConnectorsDeps) {
     await Promise.race([removeLabelled(engineAt(path), `${CONTAINER_LABELS.owner}=${ownerLabel}`).catch(() => {}), sleep(timing.quitMs)])
   }
 
-  /** App start: resources whose owner main is gone (its pid ended, or the pid now names another process) are removed. */
-  async function sweep() {
+  /**
+   * C-7, once per run: resources whose owner main is gone (its pid ended, or the pid now names another process) are removed.
+   * Runs when Docker first answers (at boot, on a search, or once main opened it); a sweep that could not run or did not finish
+   * leaves it for the next answer. Returns whether a sweep has completed.
+   */
+  async function sweep(): Promise<boolean> {
+    if (swept) return true
     const path = socket()
-    if (!path || !(await ping(path))) return
-    const engine = engineAt(path)
-    const stale = (owner: string | undefined) => {
-      const [pid, birth] = (owner ?? "").split(".")
-      const number = Number(pid)
-      if (!Number.isSafeInteger(number) || number <= 0) return true
-      const live = deps.processBirth(number)
-      return live === undefined || live !== birth
-    }
-    const listed = await engine("GET", `/containers/json?all=1&filters=${labelFilter(CONTAINER_LABELS.owner)}`)
-    if (listed.status === 200)
+    if (!path || !(await ping(path))) return false
+    return sweepAt(path)
+  }
+  function sweepAt(path: string): Promise<boolean> {
+    const birth = deps.processBirth
+    if (swept || !birth) return Promise.resolve(swept)
+    sweeping ??= (async () => {
+      const engine = engineAt(path)
+      const stale = (owner: string | undefined) => {
+        const [pid, born] = (owner ?? "").split(".")
+        const number = Number(pid)
+        if (!Number.isSafeInteger(number) || number <= 0) return true
+        const live = birth(number)
+        return live === undefined || live !== born
+      }
+      const listed = await engine("GET", `/containers/json?all=1&filters=${labelFilter(CONTAINER_LABELS.owner)}`)
+      if (listed.status !== 200) throw engineError("container list", listed)
       for (const container of JSON.parse(listed.body.toString("utf8")) as { Id: string; Labels?: Record<string, string> }[])
         if (stale(container.Labels?.[CONTAINER_LABELS.owner])) await engine("DELETE", `/containers/${container.Id}?force=1&v=1`)
-    const networks = await engine("GET", `/networks?filters=${labelFilter(CONTAINER_LABELS.owner)}`)
-    if (networks.status === 200)
+      const networks = await engine("GET", `/networks?filters=${labelFilter(CONTAINER_LABELS.owner)}`)
+      if (networks.status !== 200) throw engineError("network list", networks)
       for (const network of JSON.parse(networks.body.toString("utf8")) as { Id: string; Labels?: Record<string, string> }[])
         if (stale(network.Labels?.[CONTAINER_LABELS.owner])) await engine("DELETE", `/networks/${network.Id}`)
+      swept = true
+      return true
+    })()
+      .catch((error: unknown) => {
+        log(`container: leftover sweep failed: ${error instanceof Error ? error.message : String(error)}`)
+        return false
+      })
+      .finally(() => { sweeping = undefined })
+    return sweeping
   }
 
   /**

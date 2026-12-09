@@ -30,7 +30,7 @@ const connectors = createContainerConnectors({
     return { local, remote: pair.port2 }
   },
   owner,
-  processBirth: () => undefined,
+  // No process identity reader: this test never sweeps the machine's Docker (another run's or the app's containers stay).
   openPinFetch: async () => { throw new Error("unused") },
   openDocker: async () => { throw new Error("this test never opens Docker") },
 })

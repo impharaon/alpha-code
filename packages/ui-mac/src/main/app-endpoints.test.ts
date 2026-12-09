@@ -11,7 +11,7 @@ import { join, resolve } from "node:path"
 import { buildFenceAddon } from "../../scripts/build-fence-addon"
 import { createAppBundles, outermostAppBundle, run } from "./app-bundles"
 import { createAppEndpoints, loadListeningProcesses, mainStateHome } from "./app-endpoints"
-import { processFenceRulesCover } from "./process-fence-profile"
+import { processFenceRulesCover, processFenceRulesReachBundle } from "./process-fence-profile"
 
 const darwin = process.platform === "darwin"
 // Short root: a local socket path must fit sockaddr_un.
@@ -59,6 +59,13 @@ test("the outermost app bundle of an executable", () => {
   expect(outermostAppBundle("/usr/local/bin/node")).toBeUndefined()
   expect(mainStateHome({}, "/Users/u")).toBe("/Users/u/.local/state")
   expect(mainStateHome({ XDG_STATE_HOME: "/Users/u/state" }, "/Users/u")).toBe("/Users/u/state")
+  // The fence reaches a bundle through a rule inside it, a regex whose matches can lead into it, or an ancestor not denied.
+  const reach = (allow: { kind: "subpath" | "literal" | "regex"; value: string }[], deny: { kind: "subpath" | "literal" | "regex"; value: string }[] = []) => processFenceRulesReachBundle({ allow, deny }, "/Applications/Blender.app")
+  expect(reach([{ kind: "regex", value: "^/Applications/Blender\\.app/Contents/MacOS/[^/]+$" }])).toBe(true)
+  expect(reach([{ kind: "literal", value: "/Applications/Blender.app/Contents/Info.plist" }])).toBe(true)
+  expect(reach([{ kind: "subpath", value: "/Applications" }])).toBe(true)
+  expect(reach([{ kind: "regex", value: "^/Users/u/\\.nvm/versions/node/[^/]+/bin(/.*)?$" }, { kind: "subpath", value: "/Applications/Blender.app.old" }])).toBe(false)
+  expect(reach([{ kind: "subpath", value: "/Applications" }, { kind: "literal", value: "/Applications/Blender.app/Contents/Info.plist" }], [{ kind: "subpath", value: "/Applications/Blender.app" }])).toBe(false)
 })
 
 test.skipIf(!darwin)("an app's endpoints are its own bundle's listeners: never Code Puppy's tree, never a fence-writable copy", async () => {
@@ -95,6 +102,10 @@ test.skipIf(!darwin)("an app's endpoints are its own bundle's listeners: never C
   // Control arm: without the fence check the planted copy's port would be granted; without the tree check, the child's.
   const unchecked = createAppEndpoints({ listeningProcesses: () => listening().map((item) => ({ ...item, descendsFromHost: false })), bundleId: (path) => bundles.bundleId(path), fenceWritable: () => false, stateHome: "/s" })
   expect((await unchecked({ bundleId: BUNDLE_ID })).loopbackPorts).toEqual([fromChild.port, fromApp.port, fromPlanted.port].sort((a, b) => a - b))
+  // Codex round 1 (3): a fence write rule inside the bundle (its Contents: Info.plist, the executable) is as good as owning it —
+  // no grant. Red if only the bundle root were checked.
+  const contents = createAppEndpoints({ listeningProcesses: listening, bundleId: (path) => bundles.bundleId(path), fenceWritable: (path) => processFenceRulesReachBundle({ allow: [{ kind: "subpath", value: writable }, { kind: "subpath", value: join(app, "Contents") }], deny: [] }, path), stateHome: "/s" })
+  expect(await contents({ bundleId: BUNDLE_ID })).toEqual({ loopbackPorts: [], unixSockets: [], stateHome: "/s" })
   // Another identifier, or the app not running: nothing.
   expect(await endpoints({ bundleId: "app.codepuppy.test.other" })).toEqual({ loopbackPorts: [], unixSockets: [], stateHome: "/Users/u/.local/state" })
 
@@ -106,5 +117,7 @@ test.skipIf(!darwin)("an app's endpoints are its own bundle's listeners: never C
   const offline = createAppBundles({ home, run: (command, args) => (command === "/usr/bin/mdfind" ? Promise.resolve("") : run(command, args)) })
   expect(await offline.appName(BUNDLE_ID, () => false)).toBe("Bridge Test")
   expect(await offline.appName(BUNDLE_ID, (path) => path.startsWith(home))).toBeUndefined()
+  // …and a copy whose Contents the fence can write names nothing either.
+  expect(await offline.appName(BUNDLE_ID, (path) => processFenceRulesReachBundle({ allow: [{ kind: "literal", value: join(home, "Applications", `${guess}.app`, "Contents", "Info.plist") }], deny: [] }, path))).toBeUndefined()
   child.kill("SIGKILL")
 }, 60_000)

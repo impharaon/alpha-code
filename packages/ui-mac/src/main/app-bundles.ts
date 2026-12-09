@@ -67,7 +67,10 @@ export function createAppBundles(deps: AppBundlesDeps = {}) {
     return found
   }
 
-  /** The display name of the first installed copy the fence cannot write (a copy written inside the fence never names it). */
+  /**
+   * The display name of the first installed copy the fence does not reach (`fenceWritable`: the bundle, an ancestor or anything
+   * inside it — processFenceRulesReachBundle); a copy the fence could write never names it.
+   */
   async function appName(id: string, fenceWritable: (path: string) => boolean): Promise<string | undefined> {
     const guess = id.split(".").at(-1)
     for (const path of await installedApps(id, guess ? [guess] : [])) {

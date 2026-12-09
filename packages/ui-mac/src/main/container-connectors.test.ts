@@ -2,9 +2,10 @@
 // Docker Engine API on a local socket (raw HTTP, the attach stream hijacked like Docker's). The real engine is exercised in
 // container-connectors.docker.test.ts. Each case says what turns it red.
 import { afterEach, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs"
+import { createRequire } from "node:module"
 import net from "node:net"
-import { join } from "node:path"
+import { dirname, join, resolve } from "node:path"
 import { MessageChannel, type MessagePort } from "node:worker_threads"
 import { CONTAINER_LABELS, RELAY_IMAGE, createContainerConnectors, type LocalChannelPort } from "./container-connectors"
 import { startEgressPolicyProxy } from "./network-egress-proxy"
@@ -24,7 +25,7 @@ const proxyEnvironment = (port: number) => {
 
 type Created = { Id: string; body: Record<string, any>; running: boolean; Labels: Record<string, string>; socket?: net.Socket }
 /** A fake Docker Engine: just the endpoints container-connectors calls, with a request log. */
-function fakeEngine(path: string, options: { images?: Set<string>; failCreate?: boolean; pullError?: string } = {}) {
+function fakeEngine(path: string, options: { images?: Set<string>; failCreate?: boolean; pullError?: string; hold?: { route: string; reached: () => void; until: Promise<void> } } = {}) {
   const images = options.images ?? new Set([RELAY_IMAGE.replace(/:3\.23@/, "@"), IMAGE.replace(/:0\.1\.0@/, "@")])
   const containers = new Map<string, Created>()
   const networks = new Map<string, { Id: string; Name: string; Labels: Record<string, string>; Internal: boolean }>()
@@ -46,6 +47,16 @@ function fakeEngine(path: string, options: { images?: Set<string>; failCreate?: 
       const url = new URL(target, "http://docker")
       const route = url.pathname.replace(/^\/v1\.44/, "")
       log.push(`${method} ${route}`)
+      // A held request answers (and takes effect) only once `until` settles: an engine call still in flight.
+      if (options.hold?.route === route) {
+        const hold = options.hold
+        options.hold = undefined
+        hold.reached()
+        return void hold.until.then(() => answer(method, route, url, body))
+      }
+      answer(method, route, url, body)
+    })
+    const answer = (method: string, route: string, url: URL, body: any) => {
       const reply = (status: number, value?: unknown, raw?: string) => {
         const text = raw ?? (value === undefined ? "" : JSON.stringify(value))
         socket.end(`HTTP/1.1 ${status} X\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(text)}\r\nConnection: close\r\n\r\n${text}`)
@@ -110,7 +121,7 @@ function fakeEngine(path: string, options: { images?: Set<string>; failCreate?: 
         }
       })
       socket.on("end", () => { found.running = false; socket.end() })
-    })
+    }
   })
   server.listen(path)
   servers.push(server)
@@ -132,7 +143,7 @@ function setup(extra: Partial<Parameters<typeof createContainerConnectors>[0]> =
       return { local, remote: pair.port2 }
     },
     owner: { pid: process.pid, birth: "1000" },
-    processBirth: () => undefined,
+    processBirth: (pid) => (pid === process.pid ? "1000" : undefined),
     openPinFetch: async () => { throw new Error("unused") },
     sockets: [socket],
     openDocker: async () => { throw new Error("must not open Docker") },
@@ -307,6 +318,49 @@ test("quit removes everything this main owns; the startup sweep removes only wha
   expect([...engine.networks.keys()]).toEqual(["n-4242.77"])
 })
 
+// Codex round 1 (2): red if a release arriving while the attempt's network is still being created were taken as final — the
+// creation would go on and leave the relay, the connector container or the network behind.
+test("a release while its attempt is still being created waits for the creation and removes everything it made", async () => {
+  const s = setup()
+  let reached!: () => void
+  const atNetwork = new Promise<void>((resolve) => { reached = resolve })
+  let respond!: () => void
+  const held = new Promise<void>((resolve) => { respond = resolve })
+  const engine = fakeEngine(s.socket, { hold: { route: "/networks/create", reached, until: held } })
+  await engine.ready
+  const starting = s.connectors.startContainer(identity, { image: IMAGE, args: [], environment: {} }, proxyEnvironment(4433)).then(() => "started", (error: unknown) => error)
+  await atNetwork
+  s.connectors.release(identity)
+  respond()
+  expect(await starting).toMatchObject({ kind: "unknown" })
+  await until(() => engine.containers.size === 0 && engine.networks.size === 0, "nothing left")
+  await Bun.sleep(100)
+  expect([engine.containers.size, engine.networks.size]).toEqual([0, 0])
+  expect(engine.log.filter((line) => line === "POST /containers/create")).toEqual([])
+})
+
+// Codex round 1 (4): red if a startup sweep that found Docker not running used up the only sweep — once main opens Docker,
+// what a gone main left would stay. The sweep runs the first time Docker answers and counts only once it completed.
+test("the leftover sweep runs the first time Docker answers, after main opened it too", async () => {
+  let engine: ReturnType<typeof fakeEngine> | undefined
+  const leftover = (into: ReturnType<typeof fakeEngine>, owner: string) => {
+    into.containers.set(`left-${owner}`, { Id: `left-${owner}`, body: {}, running: true, Labels: { [CONTAINER_LABELS.owner]: owner } })
+    into.networks.set(`n-${owner}`, { Id: `n-${owner}`, Name: `n-${owner}`, Labels: { [CONTAINER_LABELS.owner]: owner }, Internal: true })
+  }
+  const s = setup({
+    installedApps: async () => ["/Applications/Docker.app"],
+    processBirth: (pid) => (pid === process.pid ? "1000" : undefined),
+    openDocker: async () => { setTimeout(() => { engine = fakeEngine(s.socket); leftover(engine, "999999.5") }, 50) },
+  })
+  expect(await s.connectors.sweep()).toBe(false)
+  const { port } = await s.connectors.startContainer(identity, { image: IMAGE, args: [], environment: {} }, {})
+  await until(() => !engine!.containers.has("left-999999.5") && !engine!.networks.has("n-999999.5"), "gone main's leftovers swept")
+  expect([...engine!.containers.values()].map((item) => item.Labels[CONTAINER_LABELS.owner])).toEqual([`${process.pid}.1000`])
+  ;(port as MessagePort).close()
+  s.connectors.release(identity)
+  await until(() => engine!.containers.size === 0, "released")
+})
+
 // §4.2: the digest is read from the registry (anonymous token from the realm the registry names), never from Docker's
 // credentials; the realm host is admitted only after the registry names it.
 test("pinning reads the manifest digest through the admitted hosts only, and names each failure", async () => {
@@ -363,3 +417,32 @@ test("a token realm on a private address is refused by the dedicated policy-prox
     realmServer.stop(true)
   }
 })
+
+// Codex round 1 (1): every request of a pin goes through the dedicated session and so the policy proxy. Real Electron main, the
+// real `session` / `net` and the real proxy listener; the registry is a listener on this Mac's loopback address. Red if any pin
+// request left through the default session (the registry would see a connection and the proxy none).
+test.skipIf(process.platform !== "darwin")("a pin's requests leave only through its dedicated session's policy proxy, loopback registries included", async () => {
+  const root = realpathSync(mkdtempSync("/tmp/cp-pin-"))
+  roots.push(root)
+  // The proxy module's import graph names the build-time shell scanner; a pin never runs it.
+  const scanner = { name: "shell-scan", setup(build: import("bun").PluginBuilder) {
+    build.onResolve({ filter: /^virtual:codepuppy-shell-scan$/ }, () => ({ path: "scanner", namespace: "scanner" }))
+    build.onLoad({ filter: /.*/, namespace: "scanner" }, () => ({ contents: "const unused = () => { throw new Error(\"unused in the pin probe\") }\nexport const shellName = unused, shellPs = unused, scanPackageManagerSource = unused, resolvePackageManagerWord = unused", loader: "js" }))
+  } }
+  const built = await Bun.build({ entrypoints: [resolve(import.meta.dir, "../../test-fixtures/container-pin/pin-driver.ts")], outdir: root, naming: "[name].mjs", target: "node", format: "esm", external: ["electron"], plugins: [scanner] })
+  expect(built.success, String(built.logs)).toBe(true)
+  const electronPackage = dirname(createRequire(import.meta.url).resolve("electron/package.json"))
+  const electron = join(electronPackage, "dist", readFileSync(join(electronPackage, "path.txt"), "utf8").trim())
+  const userData = join(root, "userData")
+  mkdirSync(userData)
+  const { ELECTRON_RUN_AS_NODE: _node, ...env } = process.env
+  const run = Bun.spawnSync([electron, join(root, "pin-driver.mjs"), userData], { env: { ...env, HOME: root }, stdout: "pipe", stderr: "pipe", timeout: 30_000 })
+  const out = run.stdout.toString()
+  const last = out.trim().split("\n").at(-1) ?? ""
+  expect(last.startsWith("{"), `exit ${run.exitCode} ${run.signalCode ?? ""}\n${out}\n${run.stderr.toString()}`).toBe(true)
+  const seen = JSON.parse(last) as { outcome?: { code?: string }; connections?: number; records?: { event?: string; host?: string; verdict?: string }[] }
+  expect(seen.connections, out + run.stderr.toString()).toBe(0)
+  expect(seen.outcome?.code).toBe("registry-unreachable")
+  // The request reached the pin's own listener as a CONNECT, which refused the loopback address.
+  expect(seen.records?.filter((record) => record.event === "egress.connect" && record.host === "127.0.0.1").map((record) => record.verdict), JSON.stringify(seen)).toEqual(["deny"])
+}, 60_000)

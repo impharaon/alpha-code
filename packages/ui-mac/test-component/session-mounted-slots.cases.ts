@@ -862,4 +862,15 @@ describe("时间线上的模型名跟着引擎的模型清单走", () => {
     window.dispatchEvent(new CustomEvent(RUNTIME_RECOVERY_EVENT, { detail: { generation: 2, status: "ready", reason: "structural" } }))
     await waitFor(() => expect(footnote()).toContain("我的模型(新)"))
   })
+  // 引擎为这个目录重新登记了模型(改了项目配置、插件登记了服务商、换了凭据 —— 引擎不换代),引擎发 `model.updated`。
+  test("引擎为这个目录重新登记模型(model.updated):原地换成新的模型名", async () => {
+    const scene = defaultScene()
+    scene.models = true
+    const { host, engine } = await mountShell(scene)
+    const footnote = () => text(host.querySelector("[data-codepuppy-timeline-row='user'] .a-tl-user-meta")).split(" · ")
+    await waitFor(() => expect(footnote()).toContain("m"))
+    scene.custom = { provider: "p", model: "m", name: "项目里配的模型" }
+    engine.push({ type: "model.updated", location: { directory: DIRECTORY }, data: {} })
+    await waitFor(() => expect(footnote()).toContain("项目里配的模型"))
+  })
 })

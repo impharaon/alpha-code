@@ -20,7 +20,8 @@ import { CodePuppyComposerRuntime } from "../src/renderer/codepuppy-ui/codepuppy
 import { CodePuppyWorkspaceChip } from "../src/renderer/codepuppy-ui/workspace-chip"
 import { pushToast, ToastViewport } from "../src/renderer/codepuppy-ui/Toast"
 import type { ModelContract } from "../src/renderer/codepuppy-ui/model-contract"
-// 与生产 index.tsx 同口径:home.css(.a-pop / .a-ic / .a-chip 通用原语)与 composer-reskin 全局在场。
+// 与生产 index.tsx 同口径:设计系统组件样式(生产由外壳在根部导入一次)、home.css(.a-pop / .a-ic / .a-chip 通用原语)与 composer-reskin 全局在场。
+import "../src/renderer/design-system/components.css"
 import "../src/renderer/codepuppy-ui/base.css"
 import "../src/renderer/codepuppy-ui/home.css"
 import "../src/renderer/codepuppy-ui/composer-reskin.css"
@@ -107,11 +108,27 @@ const summary: AccountSummary = {
   usageSeries: [],
 } as AccountSummary
 // 输入框场景的会话页带上下文圆环(工具条里的每个控件同高,#1928):给一份已读到的上下文用量。
+// 弹层的分项是 owner 0.3.5 实机截图里那一份(已用 14.7 万 / 共 105 万,两份规则 240 / 885,一个连接器)。
 installPreloadStub(
   { catalog, account: summary, providerKeys: keys, auth: { status: "logged-in", mode: "platform" } as never },
   {},
   scene.startsWith("composer-")
-    ? { sessionInspector: { contextBreakdown: async () => ({ ok: true, usedTokens: 24_000, windowTokens: 128_000 }) } }
+    ? {
+        sessionInspector: {
+          contextBreakdown: async () => ({ ok: true, usedTokens: 24_000, windowTokens: 128_000 }),
+          contextDetail: async () => ({
+            ok: true,
+            usedTokens: 147_000,
+            windowTokens: 1_050_000,
+            groups: { rules: 1_125, skills: 0, conversation: 122_000, files: 25_000 },
+            sources: [
+              { kind: "instruction", id: "identity", label: "Code Puppy 身份", tokens: 240 },
+              { kind: "instruction", id: "behavior", label: "Code Puppy 行为规则", tokens: 885 },
+              { kind: "mcp", id: "blender", label: "Blender" },
+            ],
+          }),
+        },
+      }
     : {},
 )
 

@@ -3,7 +3,7 @@
 // 48px 窄栏只放四个模式与头像菜单;每个模式一条 248px 上下文左栏,顶部都是可见的「搜索… ⌘K」。对话工作区访问过
 // 就一直挂着,离开时 display:none(草稿、阅读位置、终端不断);模式由 shell/mode 写进既有开合信号,原生视图放置读
 // 同一个事实让位。时间线、输入框、右栏与活动胶囊是 3B / 3C / 3D 的内容,经 props 挂进来,外壳不读它们的状态。
-import { createMemo, createSignal, onCleanup, onMount, Show, type Accessor, type JSX } from "solid-js"
+import { createEffect, createMemo, createSignal, on, onCleanup, onMount, Show, type Accessor, type JSX } from "solid-js"
 import type { DesktopMode } from "../../shared/native-view"
 import type { WslServersPlatform } from "../../shared/wsl-types"
 import type { UpdaterState } from "../../shared/updater-types"
@@ -17,6 +17,7 @@ import {
   sidebarMaxWidth,
   sidebarWidth,
   toggleSidebar,
+  viewportWidth,
 } from "../sidebar/sidebar-state"
 import type { CodePuppyProjectsApi, CodePuppySession, ServerInfo } from "../sidebar/use-projects"
 import { openExtHubAt, openPackageManagement } from "../extensions/ext-hub-state"
@@ -41,7 +42,7 @@ import { takeProblemAction, unresolvedProblems } from "../codepuppy-ui/problems"
 import { RailAccountMenu, UpdaterPill, windowRailMenuApi, type RailMenuApi } from "./rail-menu"
 import { TopbarRight } from "./topbar"
 import { setTopbarTitleHost } from "../codepuppy-ui/shell-chrome-state"
-import { toggleRightPanel } from "../codepuppy-ui/session-workspace/right-panel-state"
+import { fitColumnsToWindow, sidebarToggledByHand, toggleRightPanel } from "../codepuppy-ui/session-workspace/right-panel-state"
 import { WindowNetworkEgressHost } from "../codepuppy-ui/network-egress-card"
 import { visibleProjectGroups } from "./chat-sidebar"
 import { hiddenProjects } from "../sidebar/sidebar-state"
@@ -163,7 +164,7 @@ export function AppShell(props: AppShellProps) {
     { id: "session.new", title: "新建对话", keybind: keybind("session.new"), onSelect: () => props.onNewChat(props.directory()) },
     { id: "project.open", title: "打开项目", keybind: keybind("project.open"), onSelect: () => props.onOpenProject() },
     { id: "settings.open", title: "打开设置", keybind: keybind("settings.open"), onSelect: () => setShellMode("settings") },
-    { id: "sidebar.toggle", title: "显示或隐藏左栏", keybind: keybind("sidebar.toggle"), onSelect: toggleSidebar },
+    { id: "sidebar.toggle", title: "显示或隐藏左栏", keybind: keybind("sidebar.toggle"), onSelect: toggleSidebarByHand },
     // 右栏只在对话里有;别的模式下按它不悄悄改一个看不见的开关。
     { id: "rail.toggle", title: "显示或隐藏右栏", keybind: keybind("rail.toggle"), disabled: shellMode() !== "chat", onSelect: toggleRightPanel },
     { id: "mode.chat", title: "切到对话", keybind: keybind("mode.chat"), onSelect: () => setShellMode("chat") },
@@ -220,8 +221,16 @@ export function AppShell(props: AppShellProps) {
     { group: "快捷操作" as const, items: () => [...problemItems(unresolvedProblems(), takeProblemAction, () => setShellMode("chat")), ...commandItems(command.options(), mac())] },
   ])
 
+  /** 用户亲手开合左栏:在对话里,右栏随之让位或回来(#2000:最近一次亲手的操作说了算)。 */
+  function toggleSidebarByHand() {
+    const chat = shellMode() === "chat"
+    toggleSidebar(chat)
+    if (chat) sidebarToggledByHand(!sidebarCollapsed())
+  }
+  /** 左栏此刻收着没有:对话模式里算上按窗口宽度的临时收起,别的模式只看用户的选择(#2000)。 */
+  const sidebarHidden = () => sidebarCollapsed(shellMode() === "chat")
   const sidebar = (): JSX.Element => {
-    if (sidebarCollapsed()) return undefined
+    if (sidebarHidden()) return undefined
     switch (shellMode()) {
       case "chat":
         return (
@@ -253,6 +262,11 @@ export function AppShell(props: AppShellProps) {
         )
     }
   }
+
+  // #2000(owner 0.3.5:窄窗口里对话列被挤到约 100px):对话列留够最小宽度。窗口宽度每变一次,两侧栏按地方重排
+  // (变窄先收右栏、再收左栏,有地方就回来;规则在 right-panel-state)。左栏的临时收起只在对话模式里生效 ——
+  // 设置、定制中心靠它导航;切模式不重排,回到对话一切照旧。
+  createEffect(on(viewportWidth, fitColumnsToWindow))
 
   // 窄轨「自动化」上的红色个数 = 上次运行失败的任务数;在哪个模式都跟着清单走。只换自动化那一项,其余按钮不重建。
   onMount(() => onCleanup(watchAutomations()))
@@ -298,7 +312,7 @@ export function AppShell(props: AppShellProps) {
           </>
         }
         sidebar={sidebar()}
-        sidebarWidth={sidebarCollapsed() ? 0 : sidebarWidth()}
+        sidebarWidth={sidebarHidden() ? 0 : sidebarWidth()}
         sidebarResize={{ min: SIDEBAR_MIN_WIDTH, max: () => sidebarMaxWidth(), onMove: setSidebarWidth, onCommit: commitSidebarWidth }}
         rightRail={shellMode() === "chat" ? props.rightRail?.() : undefined}
         railFooter={

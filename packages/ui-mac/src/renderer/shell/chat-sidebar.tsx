@@ -1,6 +1,7 @@
 // 对话模式的上下文左栏:项目与会话树(#1911 3A,AC-02,已批样张 #shell-chat;spec 能力保留表「项目与会话管理」)。
 // #2000(样张 #shell-chat):顶上是品牌标与「Code Puppy」;「项目」一组(标题旁 + 添加项目)下是各项目与它的对话,
-// 默认工作区里的对话单独一组「对话」;每行行尾是多久以前,正在回答的是转圈;一个项目超过 5 个对话时收成「显示另外 N 个」。
+// 默认工作区(磁盘上是 ~/code-puppy)也是其中一个项目「Code Puppy」,它的对话在它下面(owner 0.3.5 实机:不另起一组光秃秃的对话);
+// 每行行尾是多久以前,正在回答的是转圈;一个项目超过 5 个对话时收成「显示另外 N 个」。
 // 会话改名 / 复制内容 / 删除,项目新建对话 / 归档,以及「已归档 N 个项目」逐个或全部恢复 —— 都走既有项目 store
 // (`use-projects`)与既有归档记录(`sidebar-state`),这里只换成设计系统的左栏与菜单。
 import { createEffect, createMemo, createResource, createSignal, For, on, onCleanup, Show, untrack } from "solid-js"
@@ -9,7 +10,7 @@ import { disambiguateProjectNames, projectSidebarGroups } from "../sidebar/proje
 import { projectLabel } from "../sidebar/route"
 import type { CodePuppyProject, CodePuppyProjectsApi, CodePuppySession } from "../sidebar/use-projects"
 import { sessionDisplayTitle } from "../codepuppy-ui/session-title"
-import { isDefaultWorkspaceDir, loadDefaultWorkspaceDir } from "../codepuppy-ui/default-workspace"
+import { loadDefaultWorkspaceDir, workspaceDisplayName } from "../codepuppy-ui/default-workspace"
 import { useServerSyncIfMounted } from "../stores/engine-sync"
 import { Mark } from "../logo-codepuppy"
 import {
@@ -81,11 +82,13 @@ export type ChatSidebarProps = {
 export function ChatSidebar(props: ChatSidebarProps) {
   const store = () => props.projects.store
   const groups = createMemo(() => visibleProjectGroups(store().projects, hiddenProjects()))
-  // 默认工作区(没选项目时对话落的地方)里的对话单独成「对话」一组,其余是项目。
+  // 默认工作区的名字只有一个出处(workspaceDisplayName:「Code Puppy」);先读到默认目录才认得出它,项目 store 里记的可能还是目录名。
   const [defaultDir] = createResource(loadDefaultWorkspaceDir)
-  const projects = createMemo(() => (defaultDir(), groups().filter((project) => !isDefaultWorkspaceDir(project.worktree))))
-  const chats = createMemo(() => (defaultDir(), groups().filter((project) => isDefaultWorkspaceDir(project.worktree)).flatMap((project) => project.sessions)))
-  const names = createMemo(() => new Map(disambiguateProjectNames(projects()).map((entry) => [entry.worktree, entry.name])))
+  const names = createMemo(() => {
+    defaultDir()
+    const labelled = groups().map((project) => ({ worktree: project.worktree, name: workspaceDisplayName(project.worktree, project.name) }))
+    return new Map(disambiguateProjectNames(labelled).map((entry) => [entry.worktree, entry.name]))
+  })
   // 正在回答:只读已经打开的目录的运行态(不在引擎同步里挂着 = 不画转圈)。
   const sync = useServerSyncIfMounted()
   const running = (id: string) => ["busy", "retry"].includes(sync?.session.status(id)?.type ?? "idle")
@@ -93,7 +96,7 @@ export function ChatSidebar(props: ChatSidebarProps) {
   const [now, setNow] = createSignal(Date.now())
   const tick = setInterval(() => setNow(Date.now()), 60_000)
   onCleanup(() => clearInterval(tick))
-  // 展开了「显示另外 N 个」的分组(项目目录;默认工作区那组记作 "")。
+  // 展开了「显示另外 N 个」的项目(按目录)。
   const [expanded, setExpanded] = createSignal<ReadonlySet<string>>(new Set())
   const expand = (key: string) => setExpanded((current) => new Set([...current, key]))
   const shown = (key: string, sessions: CodePuppySession[]) => (expanded().has(key) ? sessions : sessions.slice(0, SESSIONS_SHOWN))
@@ -113,7 +116,7 @@ export function ChatSidebar(props: ChatSidebarProps) {
     untrack(() => {
       if (isProjectCollapsed(owner.worktree)) setProjectCollapsed(owner.worktree, false)
       // 收在「显示另外 N 个」里的也展开,那一行才看得见。
-      if (owner.sessions.findIndex((session) => session.id === id) >= SESSIONS_SHOWN) expand(isDefaultWorkspaceDir(owner.worktree) ? "" : owner.worktree)
+      if (owner.sessions.findIndex((session) => session.id === id) >= SESSIONS_SHOWN) expand(owner.worktree)
     })
     queueMicrotask(() => tree?.querySelector<HTMLElement>('.cs-item .cs-hit[aria-current="page"]')?.closest<HTMLElement>(".cs-item")?.scrollIntoView({ block: "nearest" }))
   })
@@ -146,11 +149,10 @@ export function ChatSidebar(props: ChatSidebarProps) {
     ...(archived().length > 1 ? [{ kind: "separator" } as const, { label: "全部恢复", icon: "undo", onSelect: restoreAll } as const] : []),
   ]
 
-  const sessionRow = (session: CodePuppySession, inProject: boolean) => (
+  const sessionRow = (session: CodePuppySession) => (
     <SidebarItem
       label={sessionDisplayTitle(session.title)}
-      sub={inProject}
-      icon={inProject ? undefined : "message"}
+      sub
       active={props.activeSessionId?.() === session.id}
       onSelect={() => props.onOpenSession(session)}
       meta={
@@ -215,7 +217,7 @@ export function ChatSidebar(props: ChatSidebarProps) {
             >
               <div ref={tree}>
                 <SidebarSection title="项目" actions={<IconButton icon="plus" label="添加项目" size="sm" onClick={() => props.onOpenProject()} />}>
-                  <For each={projects()}>
+                  <For each={groups()}>
                     {(project) => (
                       <SidebarSection
                         title={names().get(project.worktree) ?? project.name}
@@ -234,18 +236,12 @@ export function ChatSidebar(props: ChatSidebarProps) {
                           />
                         }
                       >
-                        <For each={shown(project.worktree, project.sessions)}>{(session) => sessionRow(session, true)}</For>
+                        <For each={shown(project.worktree, project.sessions)}>{(session) => sessionRow(session)}</For>
                         <MoreRow total={project.sessions.length} expanded={expanded().has(project.worktree)} onExpand={() => expand(project.worktree)} />
                       </SidebarSection>
                     )}
                   </For>
                 </SidebarSection>
-                <Show when={chats().length > 0}>
-                  <SidebarSection title="对话">
-                    <For each={shown("", chats())}>{(session) => sessionRow(session, false)}</For>
-                    <MoreRow total={chats().length} expanded={expanded().has("")} onExpand={() => expand("")} />
-                  </SidebarSection>
-                </Show>
               </div>
             </Show>
           </Show>

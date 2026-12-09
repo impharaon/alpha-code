@@ -4,7 +4,7 @@
 // module-level singletons are the simplest correct model (each renderer process is one window).
 
 import { createSignal } from "solid-js"
-import { SESSION_MIN_WIDTH } from "../codepuppy-ui/session-workspace/rail-width"
+import { RAIL_MIN_WIDTH, SESSION_MIN_WIDTH } from "../codepuppy-ui/session-workspace/rail-width"
 
 const COLLAPSED_KEY = "codepuppy.sidebar.collapsed"
 // Only the #1569 legacy migration below names this key; nothing reads it (#1927 replaced the
@@ -99,9 +99,14 @@ const [hidden, setHiddenSignal] = createSignal(readSet(HIDDEN_KEY))
 const [viewed, setViewedSignal] = createSignal<Record<string, number>>(readMap(VIEWED_KEY))
 
 // Effective visibility: hidden if the user collapsed it OR the responsive override is active.
-export function sidebarCollapsed() {
-  return userCollapsed() || autoCollapsed()
+// `fold = false` reads the user's preference alone: the override folds the sidebar beside the chat mode's
+// session column only (#2000); settings and the hub navigate by their sidebar.
+export function sidebarCollapsed(fold = true) {
+  return userCollapsed() || (fold && autoCollapsed())
 }
+
+/** Whether the transient width-driven override is folding the sidebar now. */
+export const sidebarAutoCollapsed = () => autoCollapsed()
 
 // Manual collapse/expand (persisted). Clears the transient override so a deliberate choice wins.
 export function setSidebarCollapsed(value: boolean) {
@@ -110,8 +115,9 @@ export function setSidebarCollapsed(value: boolean) {
   write(COLLAPSED_KEY, value ? "1" : "0")
 }
 
-export function toggleSidebar() {
-  setSidebarCollapsed(!sidebarCollapsed())
+/** Flips what the user sees: `fold` as in `sidebarCollapsed`. */
+export function toggleSidebar(fold = true) {
+  setSidebarCollapsed(!sidebarCollapsed(fold))
 }
 
 // Width-driven override (transient, never persisted): set true to fold on a narrow window, false to
@@ -145,19 +151,36 @@ const [storedWidth, setStoredWidth] = createSignal(readWidth())
 const [windowWidth, setWindowWidth] = createSignal(typeof window === "undefined" ? Number.POSITIVE_INFINITY : window.innerWidth)
 if (typeof window !== "undefined") window.addEventListener("resize", () => setWindowWidth(window.innerWidth))
 
+/** This window's width (updated on resize). */
+export const viewportWidth = () => windowWidth()
+
 /** The widest the sidebar may display in a window this wide: the session column keeps its minimum. */
 export function sidebarMaxWidth(viewport: number = windowWidth()): number {
   return Math.max(SIDEBAR_MIN_WIDTH, viewport - NARROW_RAIL_WIDTH - SESSION_MIN_WIDTH)
 }
 
 /** The displayed width: the user's width, converged onto this window's ceiling. */
-export function sidebarWidth(): number {
-  return Math.min(storedWidth(), sidebarMaxWidth())
+export function sidebarWidth(viewport: number = windowWidth()): number {
+  return Math.min(storedWidth(), sidebarMaxWidth(viewport))
 }
 
 /** Live (while dragging): this window only, not written to storage. */
 export function setSidebarWidth(width: number) {
   setStoredWidth(Math.max(SIDEBAR_MIN_WIDTH, Math.round(width)))
+}
+
+// ── Room for the columns (#2000) ─────────────────────────────────────────────────────────────────
+// The session column keeps SESSION_MIN_WIDTH. right-panel-state folds and unfolds the right rail and the
+// sidebar against these two measures (both through their transient overrides).
+
+/** The sidebar fits: the window minus the narrow rail and the session column's minimum leaves its minimum width. */
+export function sidebarFits(viewport: number = windowWidth()): boolean {
+  return viewport - NARROW_RAIL_WIDTH - SESSION_MIN_WIDTH >= SIDEBAR_MIN_WIDTH
+}
+
+/** The right rail fits: the window minus the narrow rail, the sidebar (when `withSidebar`) and the session column's minimum leaves its minimum width. */
+export function railFits(withSidebar: boolean = !sidebarCollapsed(), viewport: number = windowWidth()): boolean {
+  return viewport - NARROW_RAIL_WIDTH - (withSidebar ? sidebarWidth(viewport) : 0) - SESSION_MIN_WIDTH >= RAIL_MIN_WIDTH
 }
 
 /** On release / per key: also the seed for new windows and relaunches. */

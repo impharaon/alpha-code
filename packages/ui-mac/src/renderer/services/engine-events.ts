@@ -261,7 +261,8 @@ export function createProjector(
 
     if (PASS_THROUGH.has(type)) return emit(directory, { type, properties: data } as EngineEvent)
     if (type === "location.shutdown") return emit(directory, { type: "server.instance.disposed", properties: { directory } })
-    if (type === "agent.updated" || type === "command.updated" || type === "skill.updated") return emit(directory, { type: "catalog.updated", properties: {} })
+    // `model.updated`:引擎为这个目录重新登记了模型(改项目配置、插件登记服务商、换凭据,不换代)。
+    if (type === "agent.updated" || type === "command.updated" || type === "skill.updated" || type === "model.updated") return emit(directory, { type: "catalog.updated", properties: {} })
     if (event.type === "project.updated") {
       if (!(await isListedProject(api, event.data, await internalDirectories(), signal))) return
       return emit(directory, { type: "project.updated", properties: toProject(event.data) })

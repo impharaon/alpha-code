@@ -33,8 +33,12 @@ export function SessionComposerMount(props: {
   drafts: ReturnType<typeof createComposerDraftStash>
   editRequest?: () => SessionComposerEditRequest | undefined
 }) {
-  const serverKey = createMemo(() => props.identity()?.serverKey)
   // current() 会随会话 activity/title 刷新并重建 identity 对象;键没变就什么都不换。
+  // 交给输入框的三段也各自按值收成 memo:输入框按目录 / 会话重读模型、重读上下文水位,回合每换一个阶段、标题每改一次
+  // 都不是换会话 —— 直接透传 identity() 会让它每次都重读,模型芯片闪成「正在读取模型…」、冒出转圈行(owner 0.3.5)。
+  const serverKey = createMemo(() => props.identity()?.serverKey)
+  const directory = createMemo(() => props.identity()?.directory)
+  const sessionID = createMemo(() => props.identity()?.sessionID)
   const key = createMemo(() => identityKey(props.identity()))
   return (
     <Show when={serverKey()} keyed fallback={<div class="a-swk-composer-pending" aria-hidden="true" />}>
@@ -47,10 +51,10 @@ export function SessionComposerMount(props: {
           <CodePuppyComposer
             mode="session"
             projects={props.projects}
-            directory={() => props.identity()?.directory}
-            sessionID={() => props.identity()?.sessionID}
+            directory={directory}
+            sessionID={sessionID}
             // #891:composer 的档位/只读档作用域按 canonical 身份键持有,身份的第三段在这里交给它。
-            serverKey={() => props.identity()?.serverKey}
+            serverKey={serverKey}
             sessionDock={props.dock}
             registerDraftSwap={(port) => (swap = port)}
             onDraftSnapshot={(draft) => props.drafts.capture(draftKey, draft)}

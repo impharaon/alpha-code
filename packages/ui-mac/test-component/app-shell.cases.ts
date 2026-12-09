@@ -1138,17 +1138,19 @@ describe("对话左栏", () => {
     ])
   })
 
-  // #2000 样张 #shell-chat:品牌标与「Code Puppy」;「项目」一组(+ 添加项目)与默认工作区的「对话」一组;行尾多久以前 / 转圈;
-  // 超过 5 个收成「显示另外 N 个」。
-  test("#2000 左栏:品牌头;项目与对话分组;行尾时间与正在回答的转圈;「显示另外 N 个」", async () => {
+  // #2000 样张 #shell-chat:品牌标与「Code Puppy」;「项目」一组(+ 添加项目);行尾多久以前 / 转圈;超过 5 个收成「显示另外 N 个」。
+  // owner 0.3.5 实机:「Code Puppy 这个项目在左边栏怎么没有了呢。很多session 都是裸着的没有落在项目中。」—— 默认工作区
+  // (磁盘上是 ~/code-puppy)是「项目」里的「Code Puppy」,它的对话缩进在它下面,不另起一组光秃秃的「对话」。
+  test("#2000 左栏:品牌头;默认工作区是「项目」里的「Code Puppy」,对话在它下面;行尾时间与正在回答的转圈;「显示另外 N 个」", async () => {
     const shell = await import("../src/renderer/shell/index")
     const { EngineSyncProvider } = await import("../src/renderer/stores/engine-sync")
     const { createComponent } = solid
-    ;(window as unknown as { api: Record<string, unknown> }).api = { ...((window as unknown as { api?: Record<string, unknown> }).api ?? {}), workspaceDefaultDir: async () => "/Users/me/Code Puppy" }
+    ;(window as unknown as { api: Record<string, unknown> }).api = { ...((window as unknown as { api?: Record<string, unknown> }).api ?? {}), workspaceDefaultDir: async () => "/Users/me/code-puppy" }
     const now = Date.now()
     const at = (minutes: number) => now - minutes * 60_000
     const many = Array.from({ length: 8 }, (_, index) => ({ ...session(`p${index}`, `第 ${index + 1} 个`, "/work/app"), updated: at(12 + index) }))
-    const fake = fakeProjects([project("/work/app", many), project("/Users/me/Code Puppy", [{ ...session("c1", "周末旅行计划", "/Users/me/Code Puppy"), updated: at(30) }])])
+    const listed = [project("/work/app", many), project("/Users/me/code-puppy", [{ ...session("c1", "周末旅行计划", "/Users/me/code-puppy"), updated: at(30) }])]
+    const fake = fakeProjects(listed)
     const opened: string[] = []
     const [active, setActive] = createSignal<string | undefined>()
     const sync = { start() {}, session: { status: (id: string) => (id === "p1" ? { type: "busy" } : undefined) } }
@@ -1165,15 +1167,17 @@ describe("对话左栏", () => {
     expect(text(head.querySelector("b"))).toBe("Code Puppy")
     expect(head.querySelector("svg.mark[data-component='logo-mark']")).not.toBeNull()
     expect(head.querySelector("[aria-label='新建对话']")).not.toBeNull()
-    expect([...host.querySelectorAll("section")].map((section) => section.getAttribute("aria-label"))).toEqual(["项目", "app", "对话"])
+    expect([...host.querySelectorAll("section")].map((section) => section.getAttribute("aria-label"))).toEqual(["项目", "app", "Code Puppy"])
     click(host.querySelector("[aria-label='添加项目']"))
     expect(opened).toEqual(["project"])
 
     const rows = () => [...host.querySelectorAll("section[aria-label='app'] .cs-item")].map((item) => [text(item.querySelector(".lbl")), text(item.querySelector(".meta"))])
     expect(rows()).toEqual([["第 1 个", "12 分钟"], ["第 2 个", ""], ["第 3 个", "14 分钟"], ["第 4 个", "15 分钟"], ["第 5 个", "16 分钟"], ["显示另外 3 个", ""]])
     expect(host.querySelector("section[aria-label='app'] [data-session-running]")!.getAttribute("aria-label")).toBe("正在回答")
-    const chat = host.querySelector("section[aria-label='对话'] .cs-item")!
-    expect([text(chat.querySelector(".lbl")), text(chat.querySelector(".meta")), chat.classList.contains("sub"), chat.querySelector("svg") !== null]).toEqual(["周末旅行计划", "30 分钟", false, true])
+    const puppy = [...host.querySelectorAll("section[aria-label='Code Puppy'] .cs-item")].map((item) => [text(item.querySelector(".lbl")), text(item.querySelector(".meta")), item.classList.contains("sub")])
+    expect(puppy).toEqual([["周末旅行计划", "30 分钟", true]])
+    // ⌘K「对话」一组:行下的小字是它所在的项目,同一个名字。
+    expect(shell.sessionItems(listed as never, () => {}).find((item) => item.label === "周末旅行计划")?.sub).toBe("Code Puppy")
 
     // 打开收在里面的那个:整组展开,那一行看得见。
     setActive("p7")
@@ -1267,6 +1271,208 @@ describe("左栏宽度(#1927)", () => {
       sidebarState.setSidebarCollapsed(false)
       sidebarState.setSidebarWidth(248)
       localStorage.removeItem("codepuppy.sidebar.width")
+    }
+  })
+})
+
+// owner 0.3.5 实机(窗口约 680 宽,左栏与右栏都开着):对话列被挤到约 100px,字一行一两个。
+// 对话列要留够最小宽度(480):窗口变窄时先把右栏收起来,还不够再收左栏;窗口变宽它们自己回来。收起是临时的 ——
+// 用户的左栏偏好不改写;用户自己点开的那一栏照开,另一栏让位。
+describe("窄窗口里对话列留够宽度", () => {
+  const resize = async (width: number) => {
+    Object.defineProperty(window, "innerWidth", { value: width, configurable: true })
+    window.dispatchEvent(new Event("resize"))
+    await flush(5)
+  }
+  /** 生产外壳(对话模式,左栏 248 开着,右栏收着),挂在路由里(定制中心要它),从 1440 宽起步;返回读布局的几样东西与收尾。 */
+  async function mountWide() {
+    // 四个模式都要挂得上:没列出的窗口能力给「空回答」(与「单一顶栏」那条同一做法)。
+    const permissive = (name: string): unknown =>
+      new Proxy(function () {}, {
+        get: (_target, prop) => (prop === "then" ? undefined : permissive(String(prop))),
+        apply: () => (/^(subscribe|on[A-Z])/.test(name) ? () => {} : Promise.resolve(undefined)),
+      })
+    const stub = (explicit: Record<string, unknown>): unknown =>
+      new Proxy(explicit, {
+        get: (target, prop) => {
+          const value = target[String(prop)]
+          if (value === undefined) return prop === "then" ? undefined : permissive(String(prop))
+          return value && typeof value === "object" && !Array.isArray(value) ? stub(value as Record<string, unknown>) : value
+        },
+      })
+    ;(window as unknown as { api: unknown }).api = stub({
+      automations: NO_AUTOMATIONS,
+      auth: { subscribe: () => () => {}, getState: async () => ({ signedIn: false }) },
+      settings: { read: async () => ({ ok: true, value: CODEPUPPY_SETTINGS_DEFAULTS, revision: "0" }) },
+      ext: { listInstalls: async () => ({ global: [], project: [] }) },
+      activity: { snapshot: async () => ({ revision: 0, items: [] }), onUpdate: () => () => {}, cancel: async () => ({ ok: true }) },
+    })
+    const startWidth = window.innerWidth
+    await resize(1440)
+    const sidebarState = await import("../src/renderer/sidebar/sidebar-state")
+    const rightPanel = await import("../src/renderer/codepuppy-ui/session-workspace/right-panel-state")
+    localStorage.removeItem("codepuppy.sidebar.width")
+    sidebarState.setSidebarWidth(248)
+    sidebarState.setSidebarCollapsed(false)
+    rightPanel.setRightPanelOpen(false)
+    const { CommandProvider } = await import("../src/renderer/stores/commands")
+    const { ThemeProvider } = await import("../src/renderer/stores/theme")
+    const shell = await import("../src/renderer/shell/index")
+    shell.setShellMode("chat")
+    const projects = { store: { projects: [], ready: true, error: false }, reload: async () => {} } as never
+    const { MemoryRouter, Route } = await import("@solidjs/router")
+    const view = () =>
+      CommandProvider({
+        mac: true,
+        get children() {
+          return ThemeProvider({
+            defaultThemeId: "codepuppy",
+            get children() {
+              return shell.AppShell({
+                projects,
+                server: () => undefined,
+                directory: () => "/work/app",
+                chat: () => "对话正文",
+                onOpenSession: () => {},
+                onNewChat: () => {},
+                onOpenProject: () => {},
+                railApi: { login() {}, logout() {}, openLink() {}, checkUpdates() {}, installUpdate() {}, subscribeUpdater: () => () => {} },
+              })
+            },
+          })
+        },
+      })
+    mount(() => MemoryRouter({ get children() { return Route({ path: "*", component: view }) } }))
+    await flush(5)
+    const sidebar = () => host.querySelector<HTMLElement>(".ui-app-shell")!.style.getPropertyValue("--ui-sidebar-w")
+    const railToggle = () => host.querySelector<HTMLButtonElement>(".tb-right [data-codepuppy-right-rail-toggle]")!
+    const layout = () => ({ sidebar: sidebar(), rail: railToggle().getAttribute("aria-expanded") })
+    const toggleRail = async () => {
+      click(railToggle())
+      await flush(5)
+    }
+    /** ⌘B:用户亲手开合左栏(菜单与 ⌘K 走同一条命令)。 */
+    const toggleSidebarByHand = async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "b", metaKey: true, bubbles: true, cancelable: true }))
+      await flush(5)
+    }
+    /** 定制中心主区页头的分类页签(左栏收起时才有,作为第二套入口)。 */
+    const hubTabs = () => host.querySelector(".codepuppy-ext-tabs")
+    const restore = async () => {
+      shell.setShellMode("chat")
+      await resize(startWidth)
+      sidebarState.setSidebarCollapsed(false)
+      sidebarState.setSidebarWidth(248)
+      rightPanel.setRightPanelOpen(false)
+      localStorage.removeItem("codepuppy.sidebar.width")
+      localStorage.removeItem("codepuppy.sidebar.collapsed")
+    }
+    return { shell, sidebarState, rightPanel, sidebar, layout, toggleRail, toggleSidebarByHand, hubTabs, restore }
+  }
+
+  test("变窄先收右栏、再收左栏,变宽都回来;窄窗口里点开哪栏就开哪栏、另一栏让位;不改写左栏偏好", async () => {
+    const { sidebarState, layout, toggleRail, restore } = await mountWide()
+    try {
+      await toggleRail()
+      expect(layout(), "宽窗口:左栏与右栏都开着").toEqual({ sidebar: "248px", rail: "true" })
+
+      // 1000 宽:左栏 248 + 右栏 320 之后对话列不到 480 —— 先收右栏,左栏留着。
+      await resize(1000)
+      expect(layout()).toEqual({ sidebar: "248px", rail: "false" })
+      // 680 宽:再收左栏。
+      await resize(680)
+      expect(layout()).toEqual({ sidebar: "0px", rail: "false" })
+      expect(localStorage.getItem("codepuppy.sidebar.collapsed"), "左栏偏好不被改写").toBe("0")
+
+      // 变宽:左栏先回来,够宽右栏也回来(用户没关过它)。
+      await resize(1000)
+      expect(layout()).toEqual({ sidebar: "248px", rail: "false" })
+      await resize(1440)
+      expect(layout()).toEqual({ sidebar: "248px", rail: "true" })
+
+      // 1000 宽窗口里亲手点开右栏:右栏开,左栏让位;关上右栏,左栏回来。
+      await resize(1000)
+      expect(layout()).toEqual({ sidebar: "248px", rail: "false" })
+      await toggleRail()
+      expect(layout()).toEqual({ sidebar: "0px", rail: "true" })
+      await toggleRail()
+      expect(layout()).toEqual({ sidebar: "248px", rail: "false" })
+
+      // 680 宽窗口里亲手打开左栏:左栏开(右栏开着就让位)。
+      await toggleRail()
+      await resize(680)
+      expect(layout()).toEqual({ sidebar: "0px", rail: "false" })
+      sidebarState.toggleSidebar()
+      await flush(5)
+      expect(layout()).toEqual({ sidebar: "200px", rail: "false" })
+    } finally {
+      await restore()
+    }
+  })
+
+  test("最近一次亲手的操作说了算:1000 宽里开着右栏时按 ⌘B 打开左栏,右栏让位;再亲手开右栏,左栏让位;变宽两栏都回来", async () => {
+    const { layout, toggleRail, toggleSidebarByHand, restore } = await mountWide()
+    try {
+      await resize(1000)
+      await toggleRail()
+      expect(layout(), "亲手开右栏:左栏让位").toEqual({ sidebar: "0px", rail: "true" })
+      await toggleSidebarByHand()
+      expect(layout(), "亲手开左栏:右栏让位,对话列不被挤到 480 以下").toEqual({ sidebar: "248px", rail: "false" })
+      await toggleRail()
+      expect(layout(), "再亲手开右栏:左栏让位").toEqual({ sidebar: "0px", rail: "true" })
+      await toggleSidebarByHand()
+      expect(layout()).toEqual({ sidebar: "248px", rail: "false" })
+      await resize(1440)
+      expect(layout(), "两栏都放得下:都在").toEqual({ sidebar: "248px", rail: "true" })
+    } finally {
+      await restore()
+    }
+  })
+
+  test("亲手开的右栏:变宽有地方左栏就回来,变宽不会把它收掉;切去设置再回来它还开着;设置与定制中心的左栏不被收,定制中心不出第二套分类页签", async () => {
+    const { shell, rightPanel, sidebar, layout, toggleRail, hubTabs, restore } = await mountWide()
+    try {
+      // 1000 宽亲手开右栏,左栏让位;拉到 1440 两栏都放得下:左栏回来,右栏还开着。
+      await resize(1000)
+      await toggleRail()
+      expect(layout()).toEqual({ sidebar: "0px", rail: "true" })
+      await resize(1440)
+      expect(layout()).toEqual({ sidebar: "248px", rail: "true" })
+
+      // 680 宽亲手开右栏;拉到 760 —— 地方变大了,右栏不收;两栏还放不下,左栏继续让位。
+      await toggleRail()
+      await resize(680)
+      await toggleRail()
+      expect(layout()).toEqual({ sidebar: "0px", rail: "true" })
+      await resize(760)
+      expect(layout()).toEqual({ sidebar: "0px", rail: "true" })
+
+      // 1000 宽开着右栏切去设置:设置的左栏照常在;回到对话,右栏还开着,左栏照旧让位。
+      await resize(1000)
+      expect(layout()).toEqual({ sidebar: "0px", rail: "true" })
+      shell.setShellMode("settings")
+      await flush(5)
+      expect(sidebar()).toBe("248px")
+      shell.setShellMode("chat")
+      await flush(5)
+      expect(layout()).toEqual({ sidebar: "0px", rail: "true" })
+
+      // 停在定制中心时,对话那边要求打开右栏(例如连接器视图):定制中心的左栏不收,主区也不因此多出一套分类页签;
+      // 回到对话,右栏开着、左栏让位。
+      await toggleRail()
+      expect(layout()).toEqual({ sidebar: "248px", rail: "false" })
+      shell.setShellMode("extensions")
+      await flush(10)
+      expect(hubTabs(), "左栏开着时分类只在左栏").toBeNull()
+      rightPanel.setRightPanelOpen(true)
+      await flush(5)
+      expect(sidebar()).toBe("248px")
+      expect(hubTabs(), "左栏开着时分类只在左栏").toBeNull()
+      shell.setShellMode("chat")
+      await flush(5)
+      expect(layout()).toEqual({ sidebar: "0px", rail: "true" })
+    } finally {
+      await restore()
     }
   })
 })

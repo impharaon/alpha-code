@@ -1,6 +1,7 @@
 import { hostCodeSupervisor } from "./host-code-supervisor"
 import { HOST_CODE_TIMING, type HostCodeBeginRequest, type HostCodeSettle } from "../shared/host-code"
 import { readRuntimeSnapshot } from "../shared/extension-runtime-snapshot-read"
+import { declaredAddonCommands } from "../shared/extension-runtime-snapshot"
 import { parseUnattendedAck } from "./codepuppy-sidecar-messages"
 import type { EnginePurpose } from "../shared/host-code"
 import { unattendedRuns } from "./codepuppy-unattended"
@@ -959,7 +960,12 @@ export async function spawnLocalServer(
       const { openPackageManagerGeneration } = await import("./package-manager-execution")
       // A generation can exit while its first authorization is awaiting a Go query/import.
       if (exited) return { ok: false, error: "unavailable" }
-      packageManagers ??= openPackageManagerGeneration({ env: packageManagerEnvironment, installations: fence.homebrewInstallations ?? [], port: egressProxyPort, addon: fence.addonPath })
+      packageManagers ??= openPackageManagerGeneration({
+        env: packageManagerEnvironment, installations: fence.homebrewInstallations ?? [], port: egressProxyPort, addon: fence.addonPath,
+        // #2000 U-53: installed connectors' declared add-on commands, run on the same bundled runners as the connectors.
+        addons: () => declaredAddonCommands(readRuntimeSnapshot(codepuppyGlobalRoot())),
+        runners: () => (launcher ? launcher.resolveAssets() : Promise.reject(new Error("this build has no bundled connector launchers"))),
+      })
     }
     return packageManagers.control(request)
   }

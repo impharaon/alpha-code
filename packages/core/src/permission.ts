@@ -243,10 +243,11 @@ const layer = Layer.effect(
         metadata: input.metadata,
         source: input.source,
         effect,
+        save: input.save, // codepuppy(#2000 U-53): a hook may narrow what "always allow" saves
       })
       const unattended = yield* Unattended
       if (event.effect !== "ask" || unattended === undefined)
-        return { effect: event.effect, message: event.message, rules: all }
+        return { effect: event.effect, message: event.message, rules: all, save: event.save }
       const settled = [...all, ...unattended]
       const allowed = input.resources.every((resource) => evaluate(input.action, resource, settled).effect === "allow")
       if (allowed) return { effect: "allow" as const, rules: all }
@@ -296,7 +297,7 @@ const layer = Layer.effect(
     const ask = Effect.fn("Permission.ask")(function* (input: AssertInput) {
       if (closed) return { id: input.id ?? ID.create(), effect: "deny" as const }
       const result = yield* evaluateInput(input)
-      const value = request(input, result.message)
+      const value = request({ ...input, save: "save" in result ? result.save : input.save }, result.message)
       if (result.effect === "ask") yield* create(value, input.agent)
       return { id: value.id, effect: result.effect }
     })
@@ -316,7 +317,7 @@ const layer = Layer.effect(
               })
             }
             if (result.effect === "allow") return
-            const item = yield* create(request(input, result.message), input.agent)
+            const item = yield* create(request({ ...input, save: "save" in result ? result.save : input.save }, result.message), input.agent)
             // codepuppy(ADR-038): bounded wait; at the deadline only this request ends (no cascade), its card is
             // retracted with a replied event, and the call fails by name.
             const timeoutMs = codepuppyEngineSettings().askTimeoutMs

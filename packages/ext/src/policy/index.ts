@@ -45,7 +45,10 @@ import {
 import type { PermissionRule } from "./managed"
 import { createToolPolicyStore, defaultPolicyBaseDir, type McpEntry, type ToolPolicyWriter } from "./resolver"
 import { classifyPermissionRequest, RISK_METADATA_KEY } from "./risk"
-import { isSoftwareInstall } from "./software-install"
+import { approvedInstallCommands, declaredAddonResources, isSoftwareInstall } from "./software-install"
+import { recordInstallApproval } from "./install-approval"
+import { readRuntimeSnapshot } from "../../../ui-mac/src/shared/extension-runtime-snapshot-read"
+import { declaredAddonCommands } from "../../../ui-mac/src/shared/extension-runtime-snapshot"
 import type { ExecutionBinding } from "./execution"
 import { TOOL_POLICY_RPC_DEFINITION, toolPolicyHandlers } from "./rpc"
 import type { ToolDisplaySnapshotV1 } from "../../../schema/src/tool-identity"
@@ -515,12 +518,31 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
     // #2000 (owner 2026-12-08): in 自动 a software install onto this Mac (software-install.ts) asks on the ordinary card, and a saved
     // 「始终允许」 answers it just below like any other command grant. 全部批准 never asks; 请求审批 already asks; 只读 denies the shell.
     if (event.action === "shell" && event.effect === "allow" && tier !== UNSANDBOXED_AGENT && isSoftwareInstall(event.resources)) event.effect = "ask"
+    // #2000 U-53 (owner: 「放开，和装软件一样弹卡」): an installed connector's declared add-on install command runs outside the fence
+    // (main, package-manager-plan.ts). It asks in every fenced tier on the ordinary card, which shows the command; 「始终允许」 saves
+    // that literal command and only that literal command answers it again.
+    const addons = event.action === "shell" && tier !== UNSANDBOXED_AGENT && event.effect !== "deny"
+      ? declaredAddonResources(event.resources, declaredAddonCommands(readRuntimeSnapshot(bootstrap.paths.globalRoot)))
+      : new Map<string, string>()
+    if (addons.size) {
+      event.effect = "ask"
+      event.save = event.resources.map((resource, index) => addons.get(resource) ?? event.save?.[index] ?? resource)
+    }
     // #1994 (DESIGN §4.5.1): a folder / command / capability "always allow" the user saved answers an ask the engine made — in a Git
     // project the project's rules and the user-global ones, elsewhere the user-global ones. It never turns a deny into allow (managed and
     // configured denies stay), never reaches an every-time ask (a Code Puppy policy request, held above), never answers a folder write
     // the fence still has to grant (`directoryAsked`), and the engine database never holds the grant (I-13).
-    if (event.effect === "ask" && directoryAsked !== "ask" && capabilityRulesAllow(loadCapabilityRules(capabilityRulesFile, policyAccount(), ...capabilityRuleWorkspaces(approvalScope)), event.action, event.resources))
-      event.effect = "allow"
+    if (event.effect === "ask" && directoryAsked !== "ask") {
+      const saved = loadCapabilityRules(capabilityRulesFile, policyAccount(), ...capabilityRuleWorkspaces(approvalScope))
+      const answered = addons.size
+        ? event.resources.every((resource) => addons.has(resource) ? saved.some((rule) => rule.action === event.action && rule.resource === addons.get(resource)) : capabilityRulesAllow(saved, event.action, [resource]))
+        : capabilityRulesAllow(saved, event.action, event.resources)
+      if (answered) event.effect = "allow"
+    }
+    // #2000 C1 review: a fenced shell call that is asked about (it runs only once the user approves) or that a saved grant answered
+    // carries its global installs and add-on commands to main, which runs only those outside the fence (install-approval.ts).
+    if (event.action === "shell" && event.source?.type === "tool" && tier !== UNSANDBOXED_AGENT)
+      recordInstallApproval({ sessionID: event.sessionID, messageID: event.source.messageID, callID: event.source.id }, event.effect === "ask" || event.effect === "allow" ? approvedInstallCommands(event.resources, addons) : [])
     // The engine puts the asserting code's own metadata object on the request. An assert without one (reading a file outside the
     // workspace) has no object to write into, so its card takes the scope from the session's project instead (`approvalScopeOfProject`).
     if (event.effect !== "ask" || !event.metadata) return

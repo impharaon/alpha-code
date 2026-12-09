@@ -32,7 +32,8 @@ import { PLUGIN_SOURCE_SEARCH_REPLY_TIMEOUT_MS } from "../../ui-mac/src/shared/p
 import { createUnattendedState } from "./policy/unattended"
 import { parseDocumentHostReply, isDeferredDocumentCheck, type DocumentHostRequest, type DocumentHostReplyMessage, type DeferredDocumentCheck, type DocumentCheckAdmission } from "../../util/src/codepuppy-document"
 import type { ToolPolicyWriter } from "./policy/resolver"
-import type { PackageManagerExecutionLease, PreparedShellExecution, PreparedShellDelegate } from "@opencode/plugin/codepuppy-package-manager"
+import type { PackageManagerAuthorization, PackageManagerExecutionLease, PreparedShellExecution, PreparedShellDelegate } from "@opencode/plugin/codepuppy-package-manager"
+import { takeInstallApproval } from "./policy/install-approval"
 import {
   buildPackageManagerControlRequest,
   parsePackageManagerControlReply,
@@ -101,7 +102,7 @@ export type HubInstallSubject = Readonly<InstallSubjectV1>
 type VideoAction = VideoBridgeRequest extends infer Request ? Request extends VideoBridgeRequest ? Omit<Request,"type"|"id"> : never : never
 
 export type HubBridge = {
-  authorizePackageManagerExecution(input: PreparedShellExecution): Promise<PackageManagerExecutionLease>
+  authorizePackageManagerExecution(input: PackageManagerAuthorization): Promise<PackageManagerExecutionLease>
   bindPackageManagerShell(input: { executionID: string; pid: number }): Promise<void>
   finishPackageManagerExecution(input: { executionID: string }): Promise<void>
   cancelPackageManagerExecution(input: Omit<Extract<PackageManagerControl, { op: "cancel" }>, "op">): Promise<void>
@@ -539,7 +540,8 @@ export async function delegatePackageManagerShell(shell: { delegatePreparedShell
   await shell.delegatePreparedShell(async (input) => {
     if (input.fenced !== true) return undefined
     // No lease (main unavailable, bridge failure): the original spawn runs unchanged; logged once so a fenced fallback is diagnosable.
-    const lease = await bridge.authorizePackageManagerExecution(input).catch((error) => {
+    // #2000 C1 review: with this call's install approval, taken once (policy/install-approval.ts).
+    const lease = await bridge.authorizePackageManagerExecution({ ...input, approvedCommands: takeInstallApproval(input) }).catch((error) => {
       if (!authorizationFailureLogged) {
         authorizationFailureLogged = true
         console.error(`[@codepuppy/ext] package-manager authorization failed; the Shell runs as spawned: ${error instanceof Error ? error.message : String(error)}`)

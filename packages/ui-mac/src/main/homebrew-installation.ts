@@ -9,6 +9,11 @@ export type HomebrewInstallation = {
   launcher: HomebrewNode
   repository: HomebrewNode
   library: HomebrewNode
+  /**
+   * #2000 C1: `<prefix>/Cellar` and `<prefix>/opt`, where formulae (and the installers among them: pipx, gem's Ruby, mas …) and the
+   * code they load live. Protected like brew's own nodes, so main may run an approved global install with an installer found there.
+   */
+  kegs: readonly HomebrewNode[]
 }
 
 /** Main calls this only for its platform discovery prefixes, before installing the fence. */
@@ -21,7 +26,13 @@ export function readHomebrewInstallations(prefixes: readonly string[], writable:
       const library = homebrewNode(join(repository.realPath, "Library", "Homebrew"))
       if (!statSync(library.realPath).isDirectory() || !statSync(join(library.realPath, "brew.sh")).isFile()) return []
       if ([repository, library, launcher].some((node) => processFenceRulesCover({ allow: [...writable], deny: [] }, node.realPath, "file"))) return []
-      return [{ prefix: resolve(prefix), prefixIdentity: homebrewNode(prefix), launcher, repository, library }]
+      const kegs = ["Cellar", "opt"].flatMap((name) => {
+        try {
+          const node = homebrewNode(join(prefix, name))
+          return statSync(node.realPath).isDirectory() && !processFenceRulesCover({ allow: [...writable], deny: [] }, node.realPath, "file") ? [node] : []
+        } catch { return [] }
+      })
+      return [{ prefix: resolve(prefix), prefixIdentity: homebrewNode(prefix), launcher, repository, library, kegs }]
     } catch { return [] }
   })
 }
@@ -30,7 +41,7 @@ export function homebrewFenceLocations(installations: readonly HomebrewInstallat
   return installations.flatMap((installation) => [
     { kind: "literal" as const, path: join(installation.prefix, "bin", "brew") },
     ...[installation.prefixIdentity, installation.launcher, installation.repository].flatMap((node) => [node.path, node.realPath].map((path) => ({ kind: "literal" as const, path }))),
-    ...[installation.library.path, installation.library.realPath].map((path) => ({ kind: "subpath" as const, path })),
+    ...[installation.library, ...installation.kegs].flatMap((node) => [node.path, node.realPath].map((path) => ({ kind: "subpath" as const, path }))),
   ])
 }
 

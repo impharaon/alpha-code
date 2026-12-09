@@ -643,6 +643,8 @@ export type InstalledPackageV1 = {
   description?: string
   /** #2000:远程连接器连的主机名(只有主机名,不含路径与参数),详情页头上写出来。 */
   remoteHosts?: string[]
+  /** #2000:它在哪里运行 —— 与搜索结果同一事实(`candidateRuntime`);读不到包内容(本机原生来源)时不写。 */
+  runs?: "local" | "cloud"
   /** 回退名。它**是**包里某个技能的名字,不是包名 —— 只在 `displayName` 缺席时才用。 */
   rootComponentName: string
   version: string | null

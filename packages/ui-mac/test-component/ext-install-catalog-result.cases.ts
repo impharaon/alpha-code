@@ -264,7 +264,9 @@ for (const boundary of ["capture", "runtime"] as const) test("R12 A1 " + boundar
 
 test("真实 ext-install-catalog 返回值只含公开状态且不回显 canary", async () => {
   const result = await handlers.get("ext-install-catalog")!({ sender: { id: 1 } }, { catalogId: entry.id, scope: { scope: "global" } })
-  expect(result).toMatchObject({ ok: true, installedDisabled: true })
+  // U-27: a first install is on even while its DSN is still to save (待配置).
+  expect(result).toMatchObject({ ok: true })
+  expect(result).not.toHaveProperty("installedDisabled")
   const allowed = new Set(["ok", "kind", "name", "manifestDigest", "installedDisabled", "warning"])
   expect(Object.keys(result as object).every(key => allowed.has(key))).toBe(true)
   expect(JSON.stringify(result)).not.toContain(canary)
@@ -303,10 +305,10 @@ test("REQ-128:browse 通道的数据源是真的 refreshRemoteCatalog", async ()
   expect(browse?.version).toBe(defaultCatalog.version)
 })
 
-// 这一条守的是 `ext-ipc.ts` 里 `installedDisabled` 的**提前返回**分支 —— 真实 catalog 里
-// 每一次首装走的都是它(8 条 MCP 全非 alpha 源)。上一条用例改了 source 才够得着另一条分支,
-// 所以两条缺一不可。
-test("默认关的真实 catalog MCP:提前返回分支同样只含公开状态且不回显 canary", async () => {
+// 这一条守的是 `ext-ipc.ts` 里带 `installedDisabled` 的返回形状 —— U-27 起首装总是开着的,只有重装用户关掉的包才回它。
+test("重装用户关掉的真实 catalog MCP:installedDisabled 那条返回同样只含公开状态且不回显 canary", async () => {
+  expect(await handlers.get("ext-install-catalog")!({ sender: { id: 1 } }, { catalogId: disabledEntry.id, scope: { scope: "global" } })).not.toHaveProperty("installedDisabled")
+  expect(await handlers.get("ext-set-package-state")!({ sender: { id: 1 } }, { packageId: disabledEntry.id, state: "disabled" })).toMatchObject({ ok: true })
   const result = await handlers.get("ext-install-catalog")!({ sender: { id: 1 } }, { catalogId: disabledEntry.id, scope: { scope: "global" } })
   expect(result).toMatchObject({ ok: true, installedDisabled: true })
   const allowed = new Set(["ok", "kind", "name", "manifestDigest", "installedDisabled", "warning"])
@@ -335,7 +337,7 @@ test("#1529 I4:同一目录,定制中心(IPC)与 agent(parentPort)读到逐行�
   const strip = (rows: Array<Record<string, unknown>>) => rows.map(({ agentNote: _note, ...rest }) => rest)
   expect(strip(reply.view!.rows)).toEqual(strip(fromHub.rows))
   const installed = fromHub.rows.find((row) => row.id === entry.id && row.scope === "global")
-  expect(installed).toMatchObject({ installed: true, enabled: false, state: "installed" })
+  expect(installed).toMatchObject({ installed: true, enabled: true, authorization: "secret:DSN" })
   expect(fromHub.rows.find((row) => row.id === disabledEntry.id && row.scope === "global")).toMatchObject({
     installed: true,
     enabled: false,
@@ -365,8 +367,8 @@ test("A3 sidecar installs a main-known catalog ID and renderer can only read its
 /** 两段式安装(授权暂停 → 带全部需确认项重驱),与 Hub / 确认框守望者同一出站形状。 */
 async function installTwice(intent: { catalogId: string; scope: { scope: string; projectDir?: string }; grants?: { secrets?: Record<string, string> } }) {
   const result = await handlers.get("ext-install-catalog")!({ sender: { id: 1 } }, { catalogId: intent.catalogId, scope: intent.scope }) as Record<string, unknown>
-  // Off only while a declared secret is still missing; a package needing nothing more is on at once.
-  expect("installedDisabled" in result).toBe(!!intent.grants?.secrets)
+  // U-27: on at once, also while a declared secret is still missing (待配置).
+  expect("installedDisabled" in result).toBe(false)
   expect(result).toMatchObject({ ok: true })
   if (intent.grants?.secrets) expect(await handlers.get("ext-save-package-secrets")!({ sender: { id: 1 } }, { packageId: intent.catalogId, secrets: intent.grants.secrets })).toMatchObject({ ok: true })
   expect(await handlers.get("ext-set-package-state")!({ sender: { id: 1 } }, { packageId: intent.catalogId, state: "enabled", ...(intent.scope.projectDir ? { projectDir: intent.scope.projectDir } : {}) })).toMatchObject({ ok: true })
@@ -476,6 +478,8 @@ test("BC1 real formal GitHub identity wins for both chat and source plus without
   if(!state.ok)throw Error(state.reason)
   expect(state.packages.filter(pack=>pack.packageId==="package:github")).toHaveLength(1)
   expect(state.packages.find(pack=>pack.packageId==="package:github")?.version).toBe(formal.usable.find(item=>item.manifest.id==="package:github")!.manifest.version)
+  // #2000: GitHub's connector is a hosted server, so the install card's badge reads 云端 (same fact as the search result).
+  expect(state.packages.find(pack=>pack.packageId==="package:github")?.runs).toBe("cloud")
   expect(state.packages.some(pack=>pack.source?.kind==="marketplace"&&pack.source.entryName==="github")).toBe(false)
  } finally {catalogOverride=undefined;fetchSpy.mockRestore()}
 })

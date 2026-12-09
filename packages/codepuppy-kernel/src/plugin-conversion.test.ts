@@ -6,6 +6,7 @@ import type { Json, PluginIdentity, Capture, PluginPackageV2 } from "./index"
 import { manifest } from "../test/fixture"
 import githubRegistry from "../../ui-mac/test-fixtures/plugin-helper/registry/github-registry-version.json"
 import pypiRegistry from "../../ui-mac/test-fixtures/plugin-helper/registry/pypi-registry-version.json"
+import figmaContextRegistry from "../../ui-mac/test-fixtures/plugin-helper/registry/figma-context-registry-version.json"
 import { parseMarkdown } from "./markdown"
 import { ConfigMarkdown } from "../../core/src/config/markdown"
 import parity from "../test/converter-v1-parity.json"
@@ -92,6 +93,19 @@ test("registry secret pointers resolve in the exact sanitized materialized defin
     expect(decodePluginPackageV2(converted.package)).toMatchObject({ ok: true })
     expect(server).toEqual(original)
   }
+})
+
+// #2000 C9: a local stdio connector that needs a cloud key (the real Registry record of figma-developer-mcp). Its package arguments
+// (`--stdio`) follow the package, or the server starts in its HTTP mode and the connector never answers; the secret environment
+// variable becomes a key the user enters, never a value in the definition.
+test("registry stdio package keeps its package arguments after the package and asks for its secret variable", () => {
+  const record = figmaContextRegistry.server
+  const converted = convertMcpServerDefinition(structuredClone(record), { kind: "mcp-registry", locator: "https://registry.modelcontextprotocol.io" }, identity)
+  const [entry] = converted.package.entries
+  expect(entry).toMatchObject({ kind: "mcp", transport: "stdio", command: [["npx"], ["-y"], ["figma-developer-mcp@0.13.2"], ["--stdio"]] })
+  expect(converted.package.secrets).toMatchObject([{ label: "FIGMA_API_KEY" }])
+  expect(entry!.kind === "mcp" && entry!.transport === "stdio" && entry!.environment.FIGMA_API_KEY).toEqual([{ secret: converted.package.secrets[0]!.id }])
+  expect(decodePluginPackageV2(converted.package)).toMatchObject({ ok: true })
 })
 
 test("nested source command names remain raw and round-trip through V2", async () => {

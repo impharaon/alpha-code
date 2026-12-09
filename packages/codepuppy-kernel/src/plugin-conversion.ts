@@ -506,22 +506,27 @@ export function convertMcpServerDefinition(input: Json, source: Source, identity
         const value = fieldText(header, "/remotes/" + index + "/headers/" + headerIndex + "/value", String(header.name))
         return [header.name, bearer ? ["Bearer ", ...value] : value]
       }))
+      // #2000 C5: an app's own server on this Mac's loopback address has no account to sign in to.
+      const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(new URL(remote.url).hostname)
       entries.push({ kind: "mcp", id, sourcePath: "server.json", sourceName, transport: remote.type === "sse" ? "sse" : "http", url: [remote.url], headers,
-        ...(!Object.keys(headers).some((key) => /authorization|token|secret|api[_-]?key|cookie/i.test(key)) && needs.size === 0 ? { oauth: mcpLogin(id, sourceName, remote.url) } : {}) })
+        ...(!loopback && !Object.keys(headers).some((key) => /authorization|token|secret|api[_-]?key|cookie/i.test(key)) && needs.size === 0 ? { oauth: mcpLogin(id, sourceName, remote.url) } : {}) })
       break
     }
     if (!entries.length) for (const [index, pkg] of (Array.isArray(server.packages) ? server.packages : []).entries()) {
       if (!object(pkg) || !["npm", "pypi", "oci"].includes(String(pkg.registryType)) || typeof pkg.identifier !== "string" || !pkg.identifier) continue
       if (!object(pkg.transport) || pkg.transport.type !== "stdio") continue
       if (pkg.registryType !== "oci" && typeof pkg.version !== "string") continue
-      if (pkg.runtimeArguments !== undefined && (!Array.isArray(pkg.runtimeArguments) || pkg.runtimeArguments.some((arg) => !object(arg)))) continue
+      const listed = (field: "runtimeArguments" | "packageArguments") => pkg[field] === undefined || Array.isArray(pkg[field]) && pkg[field].every((arg) => object(arg))
+      if (!listed("runtimeArguments") || !listed("packageArguments")) continue
       if (pkg.environmentVariables !== undefined && (!Array.isArray(pkg.environmentVariables) || pkg.environmentVariables.some((env) => !object(env) || typeof env.name !== "string"))) continue
-      const args = (Array.isArray(pkg.runtimeArguments) ? pkg.runtimeArguments as Record<string, Json>[] : []).flatMap((arg, argIndex): Text[] => [
+      // The runner's arguments go before the package, the package's own (e.g. `--stdio`) after it, as the Registry schema defines.
+      const argumentsOf = (field: "runtimeArguments" | "packageArguments") => (Array.isArray(pkg[field]) ? pkg[field] as Record<string, Json>[] : []).flatMap((arg, argIndex): Text[] => [
         ...(arg.type === "named" && typeof arg.name === "string" ? [[arg.name]] : []),
-        ...(arg.value !== undefined || object(arg.variables) ? [fieldText(arg, "/packages/" + index + "/runtimeArguments/" + argIndex + "/value", string(arg.name) ?? "argument")] : []),
+        ...(arg.value !== undefined || object(arg.variables) ? [fieldText(arg, "/packages/" + index + "/" + field + "/" + argIndex + "/value", string(arg.name) ?? "argument")] : []),
       ])
-      const command: Text[] = pkg.registryType === "oci" ? [["docker"], ["run"], ["-i"], ["--rm"], ...args, [pkg.identifier]]
-        : pkg.registryType === "npm" ? [["npx"], ["-y"], ...args, [pkg.identifier + "@" + pkg.version]] : [["uvx"], ...args, [pkg.identifier + "==" + pkg.version]]
+      const args = argumentsOf("runtimeArguments"), own = argumentsOf("packageArguments")
+      const command: Text[] = pkg.registryType === "oci" ? [["docker"], ["run"], ["-i"], ["--rm"], ...args, [pkg.identifier], ...own]
+        : pkg.registryType === "npm" ? [["npx"], ["-y"], ...args, [pkg.identifier + "@" + pkg.version], ...own] : [["uvx"], ...args, [pkg.identifier + "==" + pkg.version], ...own]
       const environment = Object.fromEntries((Array.isArray(pkg.environmentVariables) ? pkg.environmentVariables as Record<string, Json>[] : []).map((env, envIndex) => [env.name, fieldText(env, "/packages/" + index + "/environmentVariables/" + envIndex + "/value", String(env.name))]))
       entries.push({ kind: "mcp", id, sourcePath: "server.json", sourceName, transport: "stdio", command, environment })
       break

@@ -15,7 +15,7 @@ import { HUB_SUBJECT_UNVERIFIED } from "../../../extensions/package-copy"
 import { extensionStatusWord, type ExtensionProblemAction, type ExtensionStatusWord } from "../../../extensions/extension-status-word"
 import { runExtensionProblemAction } from "../../../extensions/extension-problem-action"
 import { brandOf } from "../../../extensions/brand-of"
-import { BrandIcon, Button, Icon, ProvenanceBadge, StatusIndicator, type Status } from "../../../design-system"
+import { BrandIcon, Button, Icon, ProvenanceBadge, StatusIndicator, type Provenance, type Status } from "../../../design-system"
 import type { TimelineRow } from "../timeline-model"
 import { useTimelineIntents } from "./timeline-intents"
 import { redactText } from "./tool-redactor"
@@ -40,6 +40,8 @@ type Card = {
   pill?: { tone: Status; text: string }
   lines: string[]
   source?: string
+  /** #2000:装好的包在哪里运行(main 给的同一事实);还没装上时不知道,不写。 */
+  runs?: "local" | "cloud"
   declined?: boolean
   unverified?: boolean
   action?: { label: string; run: () => void }
@@ -73,6 +75,11 @@ const settling = (item: ExtensionStatusProjectionV1 | undefined) => !!item && (i
 
 /** 来源不在可装列表里时最有用的一步:去定制中心再找一次。 */
 const FIND_AGAIN = new Set(["unknown-id", "source-changed", "not-searched"])
+
+/** 头一行的来源标:写它在哪里运行(本地 / 云端)和来源;还不知道在哪里运行就只写来源,不猜。 */
+function provenanceOf(runs: Card["runs"], source: string): Provenance {
+  return runs ? { kind: runs, label: `${runs === "cloud" ? "云端" : "本地"} · ${source}` } : { kind: "unknown", label: source }
+}
 
 export function HubInstallCard(props: { row: HubInstallRow }) {
   const intents = useTimelineIntents()
@@ -194,6 +201,7 @@ export function HubInstallCard(props: { row: HubInstallRow }) {
       pill: word ? { tone: word.tone, text: word.text } : undefined,
       lines: presentation.notRunning.map((item) => `${safeText(item.sourceName)}：${t(item.reasonKey)}`),
       source: t(presentation.sourceKey),
+      ...(pack.runs ? { runs: pack.runs } : {}),
       action: projection && (held() ?? problem?.action) ? { label: (held() ?? problem!.action).label, run: () => runAction(projection, (held() ?? problem!.action).kind, section) } : undefined,
       view: () => openPackageManagement(pack.packageId, section),
     }
@@ -251,7 +259,7 @@ export function HubInstallCard(props: { row: HubInstallRow }) {
           <span class="nm">{card().state === "search" ? "查找扩展" : "安装扩展"}</span>
           <span class="arg">{card().name}</span>
           <span class="acts">
-            <Show when={card().source}>{(source) => <ProvenanceBadge provenance={{ kind: "local", label: `本地 · ${source()}` }} />}</Show>
+            <Show when={card().source}>{(source) => <ProvenanceBadge provenance={provenanceOf(card().runs, source())} />}</Show>
             <StatusIndicator status={card().tone} variant="only" />
           </span>
         </div>

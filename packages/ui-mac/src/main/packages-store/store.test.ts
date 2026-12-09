@@ -727,20 +727,16 @@ test("an update of a package the user turned off keeps it off, including compone
   await expect(upgradePreservingPreferences(f.store, f.root, { ...skillPackage("package:absent", "1.0.0", ["alpha"]), scope: "global" })).rejects.toThrow("not installed")
 })
 
-test("a package is ready to turn on only without host code, missing secrets or a required login", () => {
+// U-27: only host code waits for its own consent; a key or an account still needed shows 待配置 / 需要登录 on a package that is on.
+test("a package is ready to turn on unless it runs host code; a missing key or a required login does not keep it off", () => {
   const { manifest } = skillPackage("package:ready", "1.0.0", ["alpha"])
   const need = { id: "TOKEN", componentId: "skill:alpha", label: "Token", targets: [] }
   const login = { id: "login", componentId: "mcp:remote", kind: "mcp-oauth" as const, required: true, serviceId: "remote", serverUrl: "https://remote.example/mcp" }
   const remote = (oauth: false | typeof login | undefined): EntryV2 => ({ id: "mcp:remote", kind: "mcp", sourceName: "remote", sourcePath: "remote.json", transport: "http", url: pluginText("https://remote.example/mcp"), headers: {}, ...(oauth === undefined ? {} : { oauth }) })
   expect(isPackageReadyToEnable(manifest)).toBe(true)
   expect(isPackageReadyToEnable({ ...manifest, risk: { hostCode: true } })).toBe(false)
-  const secret = { ...manifest, secrets: [need] }
-  expect(isPackageReadyToEnable(secret)).toBe(false)
-  expect(isPackageReadyToEnable(secret, new Map([["TOKEN", ""]]))).toBe(false)
-  expect(isPackageReadyToEnable(secret, new Map([["TOKEN", "value"]]))).toBe(true)
-  expect(isPackageReadyToEnable(secret, undefined, new Set(["TOKEN"]))).toBe(true)
-  expect(isPackageReadyToEnable({ ...manifest, entries: [...manifest.entries, remote(login)] })).toBe(false)
-  for (const oauth of [false, undefined, { ...login, required: false }] as const)
+  expect(isPackageReadyToEnable({ ...manifest, secrets: [need] })).toBe(true)
+  for (const oauth of [login, false, undefined, { ...login, required: false }] as const)
     expect(isPackageReadyToEnable({ ...manifest, entries: [...manifest.entries, remote(oauth)] })).toBe(true)
 })
 

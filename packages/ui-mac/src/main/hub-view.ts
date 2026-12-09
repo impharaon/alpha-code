@@ -3,7 +3,7 @@ import type { VideoBridgeRequest, VideoBridgeReply } from "../shared/video-under
 import type { CloudAccessStateV1, CloudCallReply, CloudCallRequest, CloudRunReady } from "../shared/cloud-native-bridge"
 import { linkedPluginSourceGap } from "./plugin-package-config"
 import { networkEgressActivity, type NetworkInspection } from "./network-egress-activity"
-import type { PackageAuthorizationResultV1 } from "../shared/package-admission"
+import { accountSignInNeeded, type PackageAuthorizationResultV1 } from "../shared/package-admission"
 import type { InstallOutcomeV1 } from "../shared/plugin-install"
 import type { InstallSubjectV1, SourceSearchResultV1 } from "./plugin-sources"
 import { unattendedRuns } from "./codepuppy-unattended"
@@ -624,9 +624,9 @@ export function createHubViewService(deps: HubViewDeps): HubViewService {
       : failure && (failure.code === "invalid_client" || failure.code === "unrecognized_client_id")
         ? { kind: "client_config_error", code: failure.code, message: failure.message }
         : oauth?.kind === "mcp-oauth"
-          ? oauth.status === "needs_auth" || !oauth.authenticated
+          ? accountSignInNeeded(oauth)
             ? failure?.code === "expired" ? { kind: "auth_expired" } : { kind: "needs_auth" }
-            : { kind: "authenticated" }
+            : oauth.authenticated ? { kind: "authenticated" } : { kind: "not_required" }
           : { kind: "not_required" }
     if (node.kind === "mcp") {
       const listed = await reads.mcp()

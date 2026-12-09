@@ -44,14 +44,14 @@ test("real signed V2 producer verifies 20 packages and installs GitHub and Supab
   expect(result.catalog.usable.length).toBe(20)
   expect(result.catalog.usable.filter(item => item.manifest.source.kind !== "bundled" || item.manifest.source.locator === "office-mcp").length).toBe(17)
   const gate = makeAdvisoryGate(directory, deps())
-  // GitHub still needs its token; Supabase's login is optional, so it is on as soon as it lands.
-  for (const [id, waiting] of [["package:github", true], ["package:supabase", false]] as const) {
+  // U-27: both are on as soon as they land; GitHub's missing token shows 待配置 on the package, not 已停用.
+  for (const [id, waiting] of [["package:github", false], ["package:supabase", false]] as const) {
     expect(gate({ catalogId: id, provenance: "remote" })).toEqual({ allowed: true })
     const installed = await installDesktopPackageV1(id, { root: () => ledger.paths.engine, userDataPath: directory, loadVerifiedCatalog: async () => ({ source: "remote", catalog: result.catalog, snapshotDigest: result.snapshotDigest }), advisoryGate: gate, fetchAsset: producerArchive })
     expect(installed).toMatchObject({ ok: true })
     expect("installedDisabled" in installed).toBe(waiting)
   }
-  expect(installedPackages().map(pkg => [pkg.manifest.id, pkg.enabled])).toEqual([["package:github", false], ["package:supabase", true]])
+  expect(installedPackages().map(pkg => [pkg.manifest.id, pkg.enabled])).toEqual([["package:github", true], ["package:supabase", true]])
   const before = installedPackages().map(pkg => [pkg.manifest.id, pkg.enabled])
   await refreshRemoteCatalog(directory, "stable", { ...deps(), fetchImpl: (async () => new Response("offline", { status: 503 })) as typeof fetch })
   expect(installedPackages().map(pkg => [pkg.manifest.id, pkg.enabled])).toEqual(before)

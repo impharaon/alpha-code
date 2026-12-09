@@ -138,8 +138,14 @@ describe("package manager locations", () => {
       writeFileSync(join(repository, "bin/brew"), "launcher marker")
       writeFileSync(join(repository, "Library/Homebrew/brew.sh"), "library marker")
       symlinkSync(join(repository, "bin/brew"), join(prefix, "bin/brew"))
+      // #2000 C1: the kegs, where installers that may run outside the fence (pipx, gem's Ruby …) and their code live.
+      mkdirSync(join(prefix, "Cellar/pipx/1.0/bin"), { recursive: true })
+      mkdirSync(join(prefix, "opt"))
+      writeFileSync(join(prefix, "Cellar/pipx/1.0/bin/pipx"), "keg marker")
       const installs = readHomebrewInstallations([prefix], [])
       expect(installs).toHaveLength(1)
+      expect(installs[0]!.kegs.map((keg) => keg.path)).toEqual([join(prefix, "Cellar"), join(prefix, "opt")])
+      expect(readHomebrewInstallations([prefix], [{ kind: "subpath", value: join(prefix, "Cellar") }])[0]!.kegs.map((keg) => keg.path)).toEqual([join(prefix, "opt")])
       expect(installs[0]!.launcher.realPath).toBe(join(repository, "bin/brew"))
       expect(readHomebrewInstallations([prefix], [{ kind: "subpath", value: root }])).toEqual([])
       chmodSync(join(repository, "bin/brew"), 0o755)
@@ -153,13 +159,13 @@ describe("package manager locations", () => {
       writeFileSync(join(repository, "bin/brew"), "updated launcher", { mode: 0o755 })
       expect(selected()).toBe(join(repository, "bin/brew"))
       const deny = planProtectedLocations(homebrewFenceLocations(installs), undefined, { realpath: realpathSync.native }).configFence
-      const profile = renderProcessFenceProfile({ ...base, workspaces: [], homebrewFence: deny.filter((rule) => rule.kind !== "dat-files"), userWritableLocations: [{ kind: "subpath", value: join(prefix, "bin") }, { kind: "subpath", value: join(repository, "Library") }] })
+      const profile = renderProcessFenceProfile({ ...base, workspaces: [], homebrewFence: deny.filter((rule) => rule.kind !== "dat-files"), userWritableLocations: [{ kind: "subpath", value: join(prefix, "bin") }, { kind: "subpath", value: join(repository, "Library") }, { kind: "subpath", value: join(prefix, "Cellar") }] })
       const rules = processFenceWriteRules(profile)
       expect(processFenceRulesCover(rules, join(prefix, "bin/npm-probe"), "file")).toBe(true)
       if (process.platform === "darwin") {
-        const result = spawnSync("/usr/bin/sandbox-exec", ["-p", profile, "/usr/bin/python3", "-c", `import json, pathlib\nresult=[]\nfor p in ${JSON.stringify([join(repository, "bin/brew"), join(repository, "Library/Homebrew/brew.sh"), join(prefix, "bin/npm-probe")])}:\n try: pathlib.Path(p).write_text('probe'); result.append(True)\n except PermissionError: result.append(False)\nprint(json.dumps(result))`], { encoding: "utf8" })
+        const result = spawnSync("/usr/bin/sandbox-exec", ["-p", profile, "/usr/bin/python3", "-c", `import json, pathlib\nresult=[]\nfor p in ${JSON.stringify([join(repository, "bin/brew"), join(repository, "Library/Homebrew/brew.sh"), join(prefix, "bin/npm-probe"), join(prefix, "Cellar/pipx/1.0/bin/pipx")])}:\n try: pathlib.Path(p).write_text('probe'); result.append(True)\n except PermissionError: result.append(False)\nprint(json.dumps(result))`], { encoding: "utf8" })
         expect(result.status, result.stderr).toBe(0)
-        expect(JSON.parse(result.stdout)).toEqual([false, false, true])
+        expect(JSON.parse(result.stdout)).toEqual([false, false, true, false])
       }
       for (const path of [join(repository, "bin/brew"), join(repository, "Library/Homebrew/brew.sh"), repository]) expect(processFenceRulesCover(rules, path, "file"), path).toBe(false)
     } finally { rmSync(root, { recursive: true, force: true }) }

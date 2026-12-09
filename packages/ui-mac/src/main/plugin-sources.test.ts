@@ -155,7 +155,7 @@ test("#1994 a marketplace coordinate resolves without a prior search, and main v
 })
 
 // #2000(冻结稿 #hub-in-chat):审批卡写「安装 <名称> 连接器？」和「内容 / 需要」两行 —— 这些由 main 从已验目录包读出
-// (连接器数、技能数、工具数、要登录还是要填密钥,以及包写明的出品方),搜索来源的候选只报它自己的种类。只作展示:referenceDigest 不变。
+// (连接器数、技能数、工具数、要登录还是要填密钥,以及包写明的出品方);搜索来源的候选从安装计划转换出的包读出同样几项。只作展示:referenceDigest 不变。
 test("#2000 the install subject carries the kind, what it contains and what it needs, read from the verified catalog package", async () => {
   const manifests = new Map(catalogFixture().usable.map(({ manifest }) => [manifest.id, manifest]))
   const row = (id: string, kind: "plugin" | "mcp") => ({ id, source: "catalog" as const, name: manifests.get(id)!.name, displayName: manifests.get(id)!.presentation?.displayName ?? manifests.get(id)!.name, description: "", kind, upstream: { version: manifests.get(id)!.version } })
@@ -163,10 +163,11 @@ test("#2000 the install subject carries the kind, what it contains and what it n
   const sources = (await sourcesModule()).createPluginSources({ catalog: async () => rows, catalogPackage: formalPackage, fetch: fixtureFetch })
   const subject = async (id: string) => { const result = await sources.installSubjectFor(id); return result.ok ? result.subject : result }
   expect(await subject("mcp:chrome-devtools")).toEqual({ name: "网页排查（Chrome DevTools）", source: "catalog", kind: "mcp", contents: { connectors: 1, tools: 6 }, publisher: "official" })
-  expect(await subject("package:supabase")).toEqual({ name: "supabase", source: "catalog", kind: "plugin", contents: { connectors: 1, skills: 2 }, needs: ["sign-in"], publisher: "community" })
+  // U-27: an account the package only offers (`required: false`) is not a need; the status after install says so if the service asks.
+  expect(await subject("package:supabase")).toEqual({ name: "supabase", source: "catalog", kind: "plugin", contents: { connectors: 1, skills: 2 }, publisher: "community" })
   expect(await subject("package:github")).toEqual({ name: "GitHub（官方，完整）", source: "catalog", kind: "mcp", contents: { connectors: 1 }, needs: ["key"], publisher: "community" })
-  // 市场条目只报种类(内容要等下载转换后才知道,卡上不写)。
-  expect(await subject("marketplace:claude:anthropics/claude-plugins-official#context7")).toEqual({ name: "context7", source: "claude-marketplace", kind: "plugin" })
+  // #2000 C8/C9: 市场条目的内容与「需要」由安装计划转换出的那份包读出,与目录卡同一套。
+  expect(await subject("marketplace:claude:anthropics/claude-plugins-official#context7")).toEqual({ name: "context7", source: "claude-marketplace", kind: "plugin", contents: { connectors: 1 } })
   // 目录包一时读不出来:名字与来源照给,只是不写内容。
   const unreadable = (await sourcesModule()).createPluginSources({ catalog: async () => rows, catalogPackage: async () => { throw Error("controlled package read failure") }, fetch: fixtureFetch })
   expect(await unreadable.installSubjectFor("package:supabase")).toMatchObject({ ok: true, subject: { name: "supabase", source: "catalog", kind: "plugin" } })
@@ -174,6 +175,29 @@ test("#2000 the install subject carries the kind, what it contains and what it n
   // 同一份包两次核实得到同一个 referenceDigest。
   const digest = async (from: typeof sources) => { const result = await from.installSubjectFor("package:supabase"); return result.ok ? result.referenceDigest : undefined }
   expect(await digest(sources)).toBe(await digest(sources))
+})
+
+// U-27 (owner: 要填密钥、要登录的连接器走同一个标准流程): the search result and the install card read one fact — a key the package
+// declares, or an account it declares required. An account the service only offers is neither, so neither says 「需要登录」.
+test("U-27 a candidate's needsLogin and its install card's needs come from the same fact", async () => {
+  const { candidateRuntime, createPluginSources } = await sourcesModule()
+  const supabase = catalogFixture().usable.find(({ manifest }) => manifest.id === "package:supabase")!.manifest
+  const github = catalogFixture().usable.find(({ manifest }) => manifest.id === "package:github")!.manifest
+  const offered = supabase.entries.find((entry) => entry.kind === "mcp" && entry.transport !== "stdio" && entry.oauth)
+  expect(offered && offered.kind === "mcp" && offered.transport !== "stdio" && offered.oauth && offered.oauth.required).toBe(false)
+  const required = { ...supabase, id: "package:supabase-required", entries: supabase.entries.map((entry) => (entry.kind === "mcp" && entry.transport !== "stdio" && entry.oauth ? { ...entry, oauth: { ...entry.oauth, required: true } } : entry)) } as typeof supabase
+  const manifests = [supabase, required, github]
+  const rows = manifests.map((manifest) => ({ id: manifest.id, source: "catalog" as const, name: manifest.name, displayName: manifest.name, description: "", kind: "plugin" as const, upstream: { version: manifest.version } }))
+  const sources = createPluginSources({ catalog: async () => rows, catalogPackage: async (id) => manifests.find((manifest) => manifest.id === id), fetch: fixtureFetch })
+  const facts = await Promise.all(manifests.map(async (manifest) => {
+    const card = await sources.installSubjectFor(manifest.id)
+    return [manifest.id, card.ok ? card.subject.needs ?? [] : card, candidateRuntime(manifest).needsLogin]
+  }))
+  expect(facts).toEqual([
+    ["package:supabase", [], false],
+    ["package:supabase-required", ["sign-in"], true],
+    ["package:github", ["key"], true],
+  ])
 })
 
 // #2000(审计 R2 #1):卡上「内容 / 需要」读的那份包就是要装的那份。等审批期间同一 ID 的目录包换了版本(多了一个技能、多要一把密钥),
@@ -193,7 +217,7 @@ test("#2000 R2 an install approved on one catalog package never installs a diffe
   served = v2
   const now = await sources.installSubjectFor(base.id)
   if (!now.ok) throw Error("subject expected")
-  expect(now.subject).toMatchObject({ contents: { connectors: 1, skills: 3 }, needs: ["sign-in", "key"] })
+  expect(now.subject).toMatchObject({ contents: { connectors: 1, skills: 3 }, needs: ["key"] })
   expect(now.referenceDigest).not.toBe(shown.referenceDigest)
   expect(await sources.resolveInstallSource(base.id, shown.referenceDigest)).toEqual({ kind: "changed" })
   // 批准的就是现在这份 ⇒ 装它,而且只装它。
@@ -1225,6 +1249,49 @@ test("#2000 a catalog package with two local connectors lists both connectors' p
   expect(card.subject.connects).toEqual([{ name: "Sketchpad", ports: [7000] }, { name: "paint", ports: [8000] }])
   const granted = pair.entries.flatMap((entry) => (entry.kind === "mcp" && entry.transport === "stdio" ? entry.loopbackPorts ?? [] : []))
   expect((card.subject.connects as { ports: number[] }[]).flatMap((line) => line.ports)).toEqual(granted)
+})
+
+// #2000 C9 (owner 2026-12-09: 「要填密钥的云服务 … 卡片不写「需要填写密钥」……应该有标准通用的流程」): a candidate from any source
+// that needs a key or a sign-in says so on its install card, read from the package its install plan converts — the same facts
+// a catalog card shows. The fixture is the real Registry record of a local stdio connector with a cloud key (Figma personal token).
+test("#2000 C9 a registry candidate that needs a key says so on its install card, read from the package the plan installs", async () => {
+  const version = "https://registry.modelcontextprotocol.io/v0.1/servers/io.github.GLips%2FFigma-Context-MCP/versions/0.13.2"
+  const record = await Bun.file(join(fixtureRoot, "registry/figma-context-registry-version.json")).bytes()
+  const sources = (await sourcesModule()).createPluginSources({ catalog: async () => [], fetch: async (url) => (url === version ? new Response(record) : fixtureFetch(url)) })
+  const card = await sources.installSubjectFor("mcp-registry:io.github.GLips/Figma-Context-MCP@0.13.2")
+  expect(card.ok && card.subject).toEqual({ name: "io.github.GLips/Figma-Context-MCP", source: "mcp-registry", kind: "mcp", contents: { connectors: 1 }, needs: ["key"] })
+})
+
+// #2000 C5: an app's own local MCP server (an http / sse connector at this Mac's loopback address, e.g. a desktop app's built-in
+// server) runs on this Mac, not in the cloud, and the install card names the port it reaches. The fixture is the real Registry
+// record of Figma's MCP server, pointed at the desktop app's local address; the real hosted address stays a cloud connector.
+test("#2000 C5 a connector at this Mac's loopback address runs local and its port is on the install card", async () => {
+  const { candidateRuntime, createPluginSources, pluginSourceIdentity } = await sourcesModule()
+  const { convertMcpServerDefinition } = await import("@codepuppy/kernel")
+  const hosted = (await Bun.file(join(fixtureRoot, "registry/figma-registry-version.json")).json()) as { server: { remotes: { type: string; url: string }[] } }
+  const local = structuredClone(hosted)
+  local.server.remotes[0]!.url = "http://127.0.0.1:3845/mcp"
+  const source = { kind: "mcp-registry" as const, locator: "https://registry.modelcontextprotocol.io" }
+  const runtime = (record: typeof hosted) => candidateRuntime(convertMcpServerDefinition(structuredClone(record.server) as never, source, pluginSourceIdentity(source)).package)
+  expect(runtime(local)).toEqual({ runs: "local", needsLogin: false, loopbackPorts: [3845] })
+  expect(runtime(hosted)).toEqual({ runs: "cloud", needsLogin: false })
+  for (const address of ["http://localhost:3845/sse", "http://[::1]:3845/mcp"]) {
+    const other = structuredClone(local)
+    other.server.remotes[0]!.url = address
+    expect(runtime(other).runs).toBe("local")
+  }
+  for (const address of ["http://127.0.0.1.example.com:3845/mcp", "http://user@127.0.0.1:3845/mcp"]) {
+    const other = structuredClone(local)
+    other.server.remotes[0]!.url = address
+    expect(runtime(other).runs).toBe("cloud")
+  }
+  const version = "https://registry.modelcontextprotocol.io/v0.1/servers/com.figma.mcp%2Fmcp/versions/1.0.3"
+  const serve = (record: typeof hosted) => createPluginSources({ catalog: async () => [], fetch: async (url) => (url === version ? Response.json(record) : fixtureFetch(url)) })
+  const card = await serve(local).installSubjectFor("mcp-registry:com.figma.mcp/mcp@1.0.3")
+  expect(card.ok && card.subject).toEqual({ name: "Figma MCP Server", source: "mcp-registry", kind: "mcp", contents: { connectors: 1 }, connects: [{ name: "Figma MCP Server", ports: [3845] }] })
+  const cloud = await serve(hosted).installSubjectFor("mcp-registry:com.figma.mcp/mcp@1.0.3")
+  // U-27: the hosted server only offers an account in its record, so the card does not claim one; the status after install does if it asks.
+  expect(cloud.ok && cloud.subject).toEqual({ name: "Figma MCP Server", source: "mcp-registry", kind: "mcp", contents: { connectors: 1 } })
 })
 
 test("#2000 the card for a command source names it without running its locator (BR-27)", async () => {

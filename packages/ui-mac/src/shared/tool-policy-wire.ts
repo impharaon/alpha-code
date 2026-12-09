@@ -75,16 +75,21 @@ export function parseApprovalScope(value: unknown): ApprovalScope | undefined {
   return undefined
 }
 
-/** Permission V2 形状的持久放行规则;`resource` 是请求 `save` 里的一项(可带 `*`)。 */
-export type CapabilityRule = { action: string; resource: string; effect: "allow" }
+/**
+ * Permission V2 形状的持久放行规则;`resource` 是请求 `save` 里的一项(可带 `*`)。`match: "exact"`:只放行与 `resource` 一字不差的那一条
+ * (#2000:连接器声明的附加组件安装命令,main 保存时标上;`*`、`?` 都按原字符读)。
+ */
+export type CapabilityRule = { action: string; resource: string; effect: "allow"; match?: "exact" }
 export type CapabilityRuleEntry = CapabilityRule & { at: string }
 
 export function parseCapabilityRule(value: unknown): CapabilityRule | undefined {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined
   const record = value as Record<string, unknown>
-  if (Object.keys(record).sort().join(",") !== "action,effect,resource") return undefined
+  const keys = Object.keys(record).sort().join(",")
+  if (keys !== "action,effect,resource" && keys !== "action,effect,match,resource") return undefined
   if (typeof record.action !== "string" || !record.action || typeof record.resource !== "string" || !record.resource || record.effect !== "allow") return undefined
-  return { action: record.action, resource: record.resource, effect: "allow" }
+  if (record.match !== undefined && record.match !== "exact") return undefined
+  return { action: record.action, resource: record.resource, effect: "allow", ...(record.match === "exact" ? { match: "exact" as const } : {}) }
 }
 
 export function parseCapabilityRuleEntry(value: unknown): CapabilityRuleEntry | undefined {

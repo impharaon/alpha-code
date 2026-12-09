@@ -9,40 +9,21 @@
 // with a pipeline's stages and a substitution's inner command as separate resources. A script handed to a shell as text
 // (`bash -c "…"`, `eval "…"`) is scanned the same way and judged by the same rules.
 import { ShellScan } from "../../../core/src/shell/scan"
+import { addonCommandText } from "../../../ui-mac/src/shared/extension-runtime-snapshot"
+import { isGlobalPackageInstall, programIndex, staticWord } from "../../../ui-mac/src/shared/software-install-command"
 
 type Command = { resource: string; words: string[] }
 
-const WRAPPERS = new Set(["sudo", "env", "command", "nohup"])
 const SHELLS = new Set(["sh", "bash", "zsh", "dash"])
 const DOWNLOADERS = new Set(["curl", "wget"])
-const NPM_INSTALL = new Set(["install", "i", "in", "ins", "inst", "insta", "instal", "isnt", "isnta", "isntal", "isntall", "add"])
-/**
- * Each manager's single-letter flags. A single-dash word expands into flags only when every letter is one of them (npm's own
- * rule): `-gD` is `-g -D`, while `-loglevel`, `-progress` and `-registry` are long options.
- */
-const SHORT_FLAGS: Record<string, string> = { npm: "adqsncfgLlmpCSBDEOPHhvwy", pnpm: "gDPOErwsCFhvy", bun: "gdDEyfphc" }
-/** Options that take the next word as their value, so that word is not the subcommand (`npm --location global install`). */
-const VALUE_OPTIONS: Record<string, ReadonlySet<string>> = {
-  npm: new Set(["--location", "-L", "--prefix", "-C", "--registry", "-reg", "--cache", "--userconfig", "--globalconfig", "--workspace", "-w", "--loglevel", "--tag", "--omit", "--include", "--install-strategy"]),
-  pnpm: new Set(["--dir", "-C", "--filter", "-F", "--registry", "--store-dir", "--config-dir", "--loglevel", "--reporter"]),
-  bun: new Set(["--cwd", "--registry", "--cache-dir", "--config", "-c", "--backend"]),
-  yarn: new Set(["--cwd", "--registry", "--cache-folder", "--modules-folder", "--global-folder", "--prefix"]),
-  uv: new Set(["--directory", "--project", "--cache-dir", "--python", "-p", "--config-file", "--color"]),
-  pip: new Set(["--proxy", "--cert", "--client-cert", "--cache-dir", "--log", "--timeout", "--retries", "--exists-action", "--python"]),
-}
-
 const SUBSTITUTION = /^(?:\$\(|`|<\()/
 /** A program's name without its directory; a substitution word (`$(curl …/x)`) stays whole. */
 const program = (word: string | undefined) => (SUBSTITUTION.test(word ?? "") ? word! : (word?.split("/").at(-1) ?? ""))
 const fileName = (path: string) => path.split("/").at(-1) ?? ""
 
-/** The words from the program on: wrappers (`sudo`, `env A=b`) and the program's directory dropped. */
+/** The words from the program on: precommands (`sudo`, `env A=b`, `time` …; one decoder with main's planner) and the program's directory dropped. */
 function programWords(words: readonly string[]): string[] {
-  let index = 0
-  while (index < words.length && WRAPPERS.has(program(words[index]))) {
-    index += 1
-    while (index < words.length && (words[index]!.startsWith("-") || /^[A-Za-z_]\w*=/.test(words[index]!))) index += 1
-  }
+  const index = programIndex(words)
   return index < words.length ? [program(words[index]), ...words.slice(index + 1)] : []
 }
 
@@ -54,63 +35,6 @@ function scriptCommands(script: string): Command[] {
 
 function resourceCommand(resource: string): Command {
   return { resource, words: scriptCommands(resource)[0]?.words ?? [] }
-}
-
-/** The arguments that are not options or option values. */
-function positionals(manager: string, args: readonly string[]): string[] {
-  const values = VALUE_OPTIONS[manager]
-  const out: string[] = []
-  for (let index = 0; index < args.length; index++) {
-    const arg = args[index]!
-    if (arg === "--") return [...out, ...args.slice(index + 1)]
-    if (arg.startsWith("-") || (manager === "cargo" && arg.startsWith("+"))) {
-      if (values?.has(arg)) index += 1
-      continue
-    }
-    out.push(arg)
-  }
-  return out
-}
-
-function globalPackageInstall([name = "", ...args]: string[]): boolean {
-  const manager = name === "pip3" ? "pip" : name
-  const [verb, next] = positionals(manager, args)
-  // `-g`, also inside a cluster of the manager's single-letter flags (`-gD`); `--location global` in either spelling.
-  const short = SHORT_FLAGS[manager] ?? "g"
-  const global = args.some(
-    (arg, index) =>
-      arg === "--global" ||
-      (/^-[A-Za-z]+$/.test(arg) && arg.includes("g") && [...arg.slice(1)].every((letter) => short.includes(letter))) ||
-      arg === "--location=global" ||
-      ((arg === "--location" || arg === "-L") && args[index + 1] === "global"),
-  )
-  switch (manager) {
-    case "brew":
-      return verb === "install" || verb === "instal" || verb === "reinstall"
-    case "npm":
-      return NPM_INSTALL.has(verb ?? "") && global
-    case "pnpm":
-    case "bun":
-      return (verb === "add" || verb === "install" || verb === "i") && global
-    case "yarn":
-      return verb === "global" && next === "add"
-    case "uv":
-      return verb === "tool" && next === "install"
-    case "pip":
-      return verb === "install" && args.includes("--user")
-    case "python":
-    case "python3":
-      return args[0] === "-m" && args[1] === "pip" && globalPackageInstall(["pip", ...args.slice(2)])
-    case "pipx":
-    case "go":
-    case "cargo":
-    case "gem":
-    case "port":
-    case "mas":
-      return verb === "install"
-    default:
-      return false
-  }
 }
 
 /** Files the command's standard output is redirected to (`> f`, `>> f`, `1> f`, `>| f`, `&> f`), quotes removed. */
@@ -181,7 +105,7 @@ function shellScript([name = "", ...args]: string[]): { stdin: true } | { text: 
  * its own downloads: an unrelated download outside `sh -c "…"` is never what a shell inside it reads.
  */
 function installs(commands: readonly Command[], fetchedBefore: ReadonlySet<string>, depth: number): boolean {
-  if (commands.some(({ words }) => globalPackageInstall(words))) return true
+  if (commands.some(({ words }) => isGlobalPackageInstall(words))) return true
   const downloads = commands.filter(({ words }) => DOWNLOADERS.has(words[0] ?? ""))
   const scope = { downloads: downloads.length, fetched: new Set([...fetchedBefore, ...downloads.flatMap(downloadedFiles)]) }
   return commands.some(({ words }) => {
@@ -198,4 +122,36 @@ function installs(commands: readonly Command[], fetchedBefore: ReadonlySet<strin
 /** True when this shell request installs software onto the Mac (see the header for the split). */
 export function isSoftwareInstall(resources: readonly string[]): boolean {
   return installs(resources.map(resourceCommand), new Set(), 0)
+}
+
+/**
+ * #2000 C1 review: the request's global installs and declared add-on commands (`addons`, from `declaredAddonResources`) as their
+ * static words — what an approval of this request covers, and so what main may run outside the fence. A command whose words the
+ * shell would still expand is not listed (main's planner does not run it outside the fence either).
+ */
+export function approvedInstallCommands(resources: readonly string[], addons: ReadonlyMap<string, string>): string[][] {
+  return resources.flatMap((resource) => {
+    if (!addons.has(resource) && !isSoftwareInstall([resource])) return []
+    const scanned = ShellScan.scan(resource, "bash")
+    const words = scanned.kind === "scanned" && scanned.commands.length === 1 ? scanned.commands[0]!.rawWords.map(staticWord) : undefined
+    return words?.every((word): word is string => word !== undefined) && words.length ? [words] : []
+  })
+}
+
+/**
+ * #2000 U-53: the request's commands that are an installed connector's declared add-on install command (`declared`, each a literal
+ * argument list), word for word as written, mapped to the command's text. Main runs exactly these outside the fence.
+ */
+export function declaredAddonResources(resources: readonly string[], declared: readonly (readonly string[])[]): Map<string, string> {
+  const found = new Map<string, string>()
+  if (!declared.length) return found
+  for (const resource of resources) {
+    const scanned = ShellScan.scan(resource, "bash")
+    const command = scanned.kind === "scanned" && scanned.commands.length === 1 ? scanned.commands[0]! : undefined
+    const words = command?.rawWords.map(staticWord)
+    if (!words?.every((word) => word !== undefined)) continue
+    const match = declared.find((declaredWords) => declaredWords.length === words.length && declaredWords.every((word, at) => word === words[at]))
+    if (match) found.set(resource, addonCommandText(match))
+  }
+  return found
 }

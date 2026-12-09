@@ -5,8 +5,8 @@ import { createHash } from "node:crypto"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { capabilityRulesFile, createCapabilityPolicyStore, policyAccountPartition } from "./capability-policy-store"
-import { loadCapabilityRules } from "../../../ext/src/policy/store"
+import { capabilityRulesFile, createCapabilityPolicyStore, declaredAddonRule, policyAccountPartition } from "./capability-policy-store"
+import { capabilityRulesAllow, loadCapabilityRules } from "../../../ext/src/policy/store"
 
 const roots: string[] = []
 afterEach(() => roots.splice(0).forEach((root) => fs.rmSync(root, { recursive: true, force: true })))
@@ -40,6 +40,23 @@ describe("capability policy store (main)", () => {
     expect(store.read(PROJECT)).toEqual([{ ...EDIT, at: "2026-12-07T00:00:00.000Z" }])
     expect(await store.clear(PROJECT)).toEqual({ ok: true })
     expect(store.read(PROJECT)).toEqual([])
+  })
+
+  // #2000 C1 review round 1: the 「始终允许」 of a connector's declared add-on install command is saved exact — what the card saves is the
+  // command's own text — so the extension's lookup answers that command only, never another one its text matches as a wildcard.
+  test("a declared add-on command's grant is saved exact; the extension answers only that command with it", async () => {
+    const file = capabilityRulesFile(userData())
+    const declared = [["pipx", "install", "https://host.example/addon.whl?x=1"]]
+    const store = createCapabilityPolicyStore({ file, account: () => "acct:a", now: () => Date.parse("2026-12-09T00:00:00.000Z"), exact: declaredAddonRule(declared) })
+    const addon = { action: "shell", resource: "pipx install 'https://host.example/addon.whl?x=1'", effect: "allow" } as const
+    await store.add(USER, [addon, { action: "shell", resource: "pipx install *", effect: "allow" }, { action: "edit", resource: addon.resource, effect: "allow" }])
+    expect(store.read(USER)).toEqual([
+      { ...addon, match: "exact", at: "2026-12-09T00:00:00.000Z" },
+      { action: "shell", resource: "pipx install *", effect: "allow", at: "2026-12-09T00:00:00.000Z" },
+      { action: "edit", resource: addon.resource, effect: "allow", at: "2026-12-09T00:00:00.000Z" },
+    ])
+    const exactOnly = loadCapabilityRules(file, "acct:a", "user-global").filter((rule) => rule.action === "shell" && rule.resource === addon.resource)
+    expect([addon.resource, "pipx install 'https://host.example/addon.whl/x=1'"].map((resource) => capabilityRulesAllow(exactOnly, "shell", [resource]))).toEqual([true, false])
   })
 
   test("partitions are isolated per account and per scope; the extension reads exactly the partition main wrote", async () => {

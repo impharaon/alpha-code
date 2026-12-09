@@ -259,7 +259,9 @@ function regexLiteral(p: string): string {
   return p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
 }
 
-export type PackageManager = "bun" | "pnpm" | "yarn" | "npm" | "pip" | "uv" | "go" | "cargo"
+/** The package managers whose install, cache and configuration locations the fence makes writable (they install inside it). */
+export const PACKAGE_MANAGERS = ["bun", "pnpm", "yarn", "npm", "pip", "uv", "go", "cargo"] as const
+export type PackageManager = (typeof PACKAGE_MANAGERS)[number]
 export const PACKAGE_MANAGERS_DIRNAME = "package-managers"
 export type PackageManagerPlatform = "darwin" | "linux" | "win32"
 export type PackageManagerLocationInput = {

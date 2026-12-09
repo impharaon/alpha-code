@@ -39,13 +39,14 @@ test("real producer ZIP installs its exact manifest and file tree, on at once", 
   expect(installed.metadata.installChannel).toEqual({ kind: "catalog", catalogId: packageId() })
 })
 
-test("a package still waiting for a secret installs off and says so", async () => {
+// U-27: the same as a source install — on, with the key still to save (待配置), never 已停用.
+test("a package still waiting for a secret installs on, with the secret unsaved", async () => {
   const manifest = catalog().usable.find(item => item.manifest.id === "package:github")!.manifest
   expect(manifest.secrets.length).toBeGreaterThan(0)
   const install = { ...deps(), loadVerifiedCatalog: async () => ({ source: "remote" as const, catalog: catalogWithPackages(manifest), snapshotDigest: "a".repeat(64) }), fetchAsset: producerArchive }
-  expect(await installDesktopPackageV1(manifest.id, install)).toMatchObject({ ok: true, installedDisabled: true })
-  expect(installedPackages()[0]!.enabled).toBe(false)
-  expect(installedPackages()[0]!.entries.every(item => !item.enabled)).toBe(true)
+  expect(await installDesktopPackageV1(manifest.id, install)).not.toHaveProperty("installedDisabled")
+  expect(installedPackages()[0]!.enabled).toBe(true)
+  expect(installedPackages()[0]!.entries.every(item => item.enabled)).toBe(true)
 })
 
 // #2000(审计 R2 #1):助手发起的目录安装只装审批卡上那份包。目录在这期间换了版本 ⇒ source-changed,账本里什么也不写。

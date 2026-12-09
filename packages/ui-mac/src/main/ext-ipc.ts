@@ -109,6 +109,7 @@ import type { NativeSourceRowsResultV1 } from "../shared/native-source-view"
 import { getLogger } from "./logging"
 
 import { readPackageAuthorizationV1, savePackageSecretsV1, splitPackageCredentialValues, type PackageAdmissionDeps } from "./package-admission"
+import { accountSignInNeeded } from "../shared/package-admission"
 
 import { createPackageUpdateChecker } from "./package-updates"
 import { missingPackagePrograms } from "./package-preflight"
@@ -437,6 +438,13 @@ ipcMain.handle(LOCAL_PACKAGE_READ_CHANNELS.listInstalledPackages, async (): Prom
       const hosts = packageRemoteHosts(graph.declarations)
       return hosts.length ? { remoteHosts: hosts } : {}
     }
+    // #2000:在哪里运行,与搜索结果同一事实(安装卡头一行「本地 / 云端 · 来源」读它)。
+    const manifests = installedPackages()
+    const runsOf = (graph: (typeof state.packageGraphs)[number]) => {
+      const manifest = manifests.find((pkg) => pkg.manifest.id === graph.packageId && pkg.scopeKey === (graph.effect?.projectPathHash ?? ""))?.manifest
+      const runs = manifest ? candidateRuntime(manifest).runs : undefined
+      return runs ? { runs } : {}
+    }
     return {
       ok: true as const,
       packages: state.packageGraphs.filter(graph => graph.root.kind !== "mcp" || graph.children.length > 0).map((graph) => ({
@@ -448,6 +456,7 @@ ipcMain.handle(LOCAL_PACKAGE_READ_CHANNELS.listInstalledPackages, async (): Prom
         displayName: graph.displayName ?? null,
         ...(graph.description ? { description: graph.description } : {}),
         ...remoteHostsOf(graph),
+        ...runsOf(graph),
         // 回退用的 root 组件名。它**是**一个技能的名字,不是包名 —— 只在没有显示名时才用。
         rootComponentName: graph.root.name,
         version: packageVersionFromRecordsV1(graph, state.records),
@@ -1198,7 +1207,7 @@ const installResultOf = async (outcome: unknown, operationId: string): Promise<I
   const authorization = await readPackageAuthorizationV1(outcome.packageId, packageAdmissionDeps).catch(() => undefined)
   const items = authorization?.ok ? authorization.items : []
   const needsKey = items.some((item) => (item.kind === "secret" && !item.saved) || (item.kind === "option" && item.required && !item.configured))
-  const needsLogin = items.some((item) => item.kind === "mcp-oauth" && !item.authenticated)
+  const needsLogin = items.some((item) => item.kind === "mcp-oauth" && accountSignInNeeded(item))
   return { status: "installed", packageId: outcome.packageId, scopeKey: installed?.effect?.projectPathHash ?? "", operationId, nextAction: needsKey ? "prompt_api_key" : needsLogin ? "prompt_oauth" : "none" }
 }
 

@@ -229,6 +229,23 @@ describe("ActivityPill", () => {
     expect(row("dl").querySelector("[role='progressbar']")?.getAttribute("aria-valuenow")).toBe("41")
   })
 
+  // #2000 item 29(owner 2026-12-09「显示任务自己报的当前状态（推荐）」;样张 #topbar-activity 的「正在分析来源 · 已用 …」):
+  // 进行中的行在说明最前面写任务自己报的当前状态,后面是完成数 / 总数。
+  test("进行中的连接器任务:说明先写任务自己报的当前状态,再写完成数 / 总数", async () => {
+    const now = 600_000
+    const feed = activityApi({
+      revision: 1,
+      items: [item("gh", "running", { title: "同步 GitHub 议题", kind: "mcp-task", startedAt: now - 30_000, detail: "正在拉取第 3 页", progress: { done: 128, total: 300, unit: "steps" } })],
+    })
+    mount(() => ActivityPill({ now: () => now }))
+    feed.release()
+    await flush(10)
+    click(host.querySelector(".cp-activity__trigger")!)
+    await flush(20)
+    const meta = text(document.body.querySelector('[data-activity-id="gh"] .cp-activity__meta'))
+    expect(meta, "进行中的行没有写任务自己报的状态").toMatch(/^正在拉取第 3 页 · 128 \/ 300 · /)
+  })
+
   // #2000:行首对得上品牌的用设计系统现成的品牌标记(下载的 Word / Excel / PPT / PDF 文件、连接器、本机组件),其余仍是种类图标。
   test("下载的文件按类型、连接器与本机组件按来源用品牌标记;认不出的仍是通用图标", async () => {
     const feed = activityApi({

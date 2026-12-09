@@ -229,7 +229,7 @@ describe("看着自动化会话时,用户在浏览的服务器照样连着", () 
     automationRunOpener()!({ serverKey: AUTOMATION_URL, url: AUTOMATION_URL }, "ses_run")
     await waitFor(() => expect(where()).toEqual({ kind: "session", serverKey: AUTOMATION_URL, id: "ses_run" }))
     const stop = new AbortController()
-    const signIn = server.sync(AUTOMATION_URL)!.mcp.authenticate(undefined, "github", stop.signal).catch(() => undefined)
+    const signIn = server.sync(AUTOMATION_URL as never)!.mcp.authenticate(undefined, "github", stop.signal).catch(() => undefined)
     await waitFor(() => expect(signInWindow()?.textContent ?? "", "the automation engine's sign-in never reached the window").toContain("github"))
     stop.abort()
     await signIn

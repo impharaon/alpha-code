@@ -44,6 +44,7 @@ import {
 import { diffViewOf } from "./tool-diff"
 import { formatBytes } from "../../../features/activity/format"
 import { useTimelineIntents } from "./timeline-intents"
+import { ACTION_LABEL } from "../../../extensions/extension-status-word"
 import { McpTaskStatus } from "../../mcp/mcp-task-status"
 import "./cards.css"
 
@@ -672,6 +673,37 @@ export function McpToolExtras(props: { part: ToolPart }) {
   )
 }
 
+/**
+ * owner 2026-12-09:助手用到一个要登录的连接器、这一步没成,它的结果上带「登录」,打开窗口里唯一的登录窗口
+ * (会话顶上不再挂这句提醒)。登好了(引擎报的状态不再是要登录)它自己消失;登录没成由那个窗口自己说。
+ */
+function ConnectorSignIn(props: { part: ToolPart }) {
+  const intents = useTimelineIntents()
+  const [busy, setBusy] = createSignal(false)
+  const server = createMemo(() => {
+    const needsSignIn = intents.connectorNeedsSignIn
+    const call = props.part.state.status === "error" && intents.authenticateMcp ? mcpToolOf(props.part) : undefined
+    return call && needsSignIn?.(call.server) ? call.server : undefined
+  })
+  const signIn = (name: string) => {
+    const authenticate = intents.authenticateMcp
+    if (busy() || !authenticate) return
+    setBusy(true)
+    void authenticate(name).finally(() => setBusy(false))
+  }
+  return (
+    <Show when={server()}>
+      {(name) => (
+        <div class="a-tc-actions">
+          <Button size="xs" variant="secondary" data-codepuppy-connector-sign-in="" loading={busy()} onClick={() => signIn(name())}>
+            {ACTION_LABEL.authorize}
+          </Button>
+        </div>
+      )}
+    </Show>
+  )
+}
+
 export function ToolStepDetail(props: { part: ToolPart }) {
   const head = createMemo(() => toolCardHeadOf(props.part))
   const video = createMemo(() => videoProgressLineOf(props.part))
@@ -815,6 +847,7 @@ export function ToolStepDetail(props: { part: ToolPart }) {
           </div>
         )}
       </Show>
+      <ConnectorSignIn part={props.part} />
       <Show when={diag().rows.length > 0}>
         <div class="a-tc-diag" data-codepuppy-tool-diagnostics>
           <For each={diag().rows}>

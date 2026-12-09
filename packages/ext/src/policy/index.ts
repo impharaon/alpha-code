@@ -47,6 +47,7 @@ import { createToolPolicyStore, defaultPolicyBaseDir, type McpEntry, type ToolPo
 import { classifyPermissionRequest, RISK_METADATA_KEY } from "./risk"
 import { approvedInstallCommands, declaredAddonResources, isSoftwareInstall } from "./software-install"
 import { recordInstallApproval } from "./install-approval"
+import type { PermissionEvaluationSave } from "@opencode/plugin/codepuppy-permission"
 import { readRuntimeSnapshot } from "../../../ui-mac/src/shared/extension-runtime-snapshot-read"
 import { declaredAddonCommands } from "../../../ui-mac/src/shared/extension-runtime-snapshot"
 import type { ExecutionBinding } from "./execution"
@@ -526,7 +527,8 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
       : new Map<string, string>()
     if (addons.size) {
       event.effect = "ask"
-      event.save = event.resources.map((resource, index) => addons.get(resource) ?? event.save?.[index] ?? resource)
+      const saving: typeof event & PermissionEvaluationSave = event
+      saving.save = event.resources.map((resource, index) => addons.get(resource) ?? saving.save?.[index] ?? resource)
     }
     // #1994 (DESIGN §4.5.1): a folder / command / capability "always allow" the user saved answers an ask the engine made — in a Git
     // project the project's rules and the user-global ones, elsewhere the user-global ones. It never turns a deny into allow (managed and

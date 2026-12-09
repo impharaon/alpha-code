@@ -17,6 +17,8 @@ import { PluginHooks } from "./plugin/hooks.js"
 import { QuestionTool } from "./tool/plugin/question.js"
 import { isCodePuppyPolicyRequest } from "@opencode/schema/codepuppy-tool-policy" // codepuppy(I-05)
 import { codepuppyEngineSettings } from "@opencode/util/codepuppy-bootstrap" // codepuppy(ADR-038, #1698)
+import type { PermissionEvaluation } from "@opencode/plugin/effect/permission" // codepuppy(#2000 U-53)
+import type { PermissionEvaluationSave } from "@opencode/plugin/codepuppy-permission" // codepuppy(#2000 U-53)
 
 const PermissionEffect = Permission.Effect
 export { PermissionEffect as Effect }
@@ -235,7 +237,8 @@ const layer = Layer.effect(
       const all = [...rules, ...(sessionGrants.get(input.sessionID) ?? [])] // codepuppy(I-05, I-13 L1)
       const effects = input.resources.map((resource) => evaluate(input.action, resource, all).effect)
       const effect: Permission.Effect = effects.includes("ask") ? "ask" : "allow"
-      const event = yield* hooks.trigger("permission", "evaluate", {
+      // codepuppy(#2000 U-53): the event also carries what "always allow" saves; a hook may narrow it on this same object.
+      const evaluation: PermissionEvaluation & PermissionEvaluationSave = {
         sessionID: input.sessionID,
         agent: input.agent,
         action: input.action,
@@ -243,11 +246,12 @@ const layer = Layer.effect(
         metadata: input.metadata,
         source: input.source,
         effect,
-        save: input.save, // codepuppy(#2000 U-53): a hook may narrow what "always allow" saves
-      })
+        save: input.save,
+      }
+      const event = yield* hooks.trigger("permission", "evaluate", evaluation)
       const unattended = yield* Unattended
       if (event.effect !== "ask" || unattended === undefined)
-        return { effect: event.effect, message: event.message, rules: all, save: event.save }
+        return { effect: event.effect, message: event.message, rules: all, save: evaluation.save }
       const settled = [...all, ...unattended]
       const allowed = input.resources.every((resource) => evaluate(input.action, resource, settled).effect === "allow")
       if (allowed) return { effect: "allow" as const, rules: all }

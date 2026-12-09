@@ -1,5 +1,5 @@
 // 设置 · 账户与用量(spec BR-07 / AC-11,样张 #settings-account-usage)。账户卡(头像、名字、会员、管理账户);余额卡里是大号余额、
-// 充值与 5 小时 / 7 天额度条(百分比与重置时间);近 7 日花费按来源叠加,图例行给合计;账单是可排序、可导出的表格
+// 充值与 7 天额度条(百分比与重置时间;平台仍给的 5 小时窗不显示,I-24);近 7 日花费按来源叠加,图例行给合计;账单是可排序、可导出的表格
 // (排序与导出用原值,表里显示格式化的字)。没有自动充值。数据都经 services/account(令牌只在 main)。
 //
 // #1934:摘要读共享现值(与头像菜单、模型选择器同一份,取值只经 `readAccountSummary`);账本与七日用量按账号身份
@@ -175,11 +175,6 @@ export function AccountUsagePage(props: { now?: () => number }) {
                   <Show when={value.plan.status === "active" ? value.plan : undefined}>
                     {(plan) => (
                       <div class="cp-account__meters">
-                        <Show when={plan().window5h}>
-                          {(quota) => (
-                            <QuotaMeter label="5 小时额度" readout="percent" note={resetText(quota().resetsInMin, now())} used={quota().usedCredits} total={quota().limitCredits} footStart={remainingCredits(quota())} />
-                          )}
-                        </Show>
                         <QuotaMeter
                           label="7 天额度"
                           readout="percent"

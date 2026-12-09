@@ -2,7 +2,7 @@
 .cp-account__avatar .avatar { width: 36px; height: 36px; font-size: var(--a-text-sm); }
 .cp-account__balance { display: flex; align-items: center; gap: var(--a-space-4); padding: 16px; }
 .cp-account__amount { font-size: var(--a-text-2xl); }
-.cp-account__meters { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; padding: 14px 16px 16px; box-shadow: inset 0 1px 0 var(--a-border-faint); }
+.cp-account__meters { display: grid; grid-template-columns: 1fr; gap: 24px; padding: 14px 16px 16px; box-shadow: inset 0 1px 0 var(--a-border-faint); }
 .cp-account__total { color: var(--a-text-secondary); }
 .cp-account__total b { color: var(--a-text); font-weight: var(--a-weight-semibold); }
 .cp-account__in { color: var(--a-success-on-subtle); }

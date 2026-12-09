@@ -172,7 +172,6 @@ function accountRows(body: CloudAccountStatus): KeyValueRow[] {
     `${w.remaining_credits.toLocaleString()} / ${w.limit_credits.toLocaleString()}`
   return [
     { label: t("codepuppy.sidebar.balance"), value: `¥${yuan(wallet.available_fen)}` },
-    ...(plan.status === "active" && plan.window5h ? [{ label: t("codepuppy.sidebar.fiveHour"), value: credits(plan.window5h) }] : []),
     ...(plan.status === "active" && plan.window7d ? [{ label: t("codepuppy.sidebar.sevenDay"), value: credits(plan.window7d) }] : []),
     {
       label: t("codepuppy.ext.preflightOverflow"),
@@ -183,7 +182,6 @@ function accountRows(body: CloudAccountStatus): KeyValueRow[] {
 
 const PENDING_ROWS = (): KeyValueRow[] => [
   { label: t("codepuppy.sidebar.balance"), state: "pending" },
-  { label: t("codepuppy.sidebar.fiveHour"), state: "pending" },
   { label: t("codepuppy.sidebar.sevenDay"), state: "pending" },
   { label: t("codepuppy.ext.preflightOverflow"), state: "pending" },
 ]

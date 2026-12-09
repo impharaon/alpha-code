@@ -225,7 +225,6 @@ const FULL_CARD = [
 ]
 const PENDING_CARD = [
   ["可用余额", "…"],
-  ["5 小时额度", "…"],
   ["7 日额度", "…"],
   ["额度用完后用余额付", "…"],
 ]
@@ -233,7 +232,7 @@ const PENDING_CARD = [
 const BOXES: Box[] = ["form", "legacy", "code-review"]
 
 describe.each(BOXES)("alpha-code#1686 preflight in the %s send box", (box) => {
-  test("loading: asks once with this task and no format; four … rows, no verdict; submit is enabled and does not wait", async () => {
+  test("loading: asks once with this task and no format; three … rows, no verdict; submit is enabled and does not wait", async () => {
     const view = mount(box, { reply: () => new Promise(() => {}) })
     await flush()
     expect(view.calls).toEqual([TASK[box]])
@@ -260,6 +259,13 @@ describe.each(BOXES)("alpha-code#1686 preflight in the %s send box", (box) => {
     expect(b.details).toEqual([HOLD("4.75")])
     expect(b.action).toBeNull()
     if (box === "form") expect(holdLine()).toBeNull()
+  })
+
+  // I-24:平台仍给 Lite / Max 的 window5h,卡片不再写 5 小时额度。
+  test("a plan that still carries a 5-hour window shows no 5-hour row", async () => {
+    mount(box, { reply: async () => variant((value) => (value.account.plan.window5h = { remaining_credits: 180, limit_credits: 1000, resets_in_min: 120 })) })
+    await flush()
+    expect(card()).toEqual(FULL_CARD)
   })
 
   test("a first step without a reserve gets no reserve sentence", async () => {

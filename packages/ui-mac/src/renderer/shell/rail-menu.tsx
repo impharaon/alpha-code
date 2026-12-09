@@ -83,10 +83,7 @@ function summaryEntries(summary: AccountSummary, actions: AccountMenuActions, no
   const plan = summary.plan
   const membership: MenuEntry[] =
     plan.status === "active"
-      ? [
-          { kind: "label", label: `${plan.name} · 7 天 ${remainingCredits(plan.window7d)} · ${resetText(plan.window7d.resetsInMin, now)}` },
-          ...(plan.window5h ? [{ kind: "label" as const, label: `5 小时 ${remainingCredits(plan.window5h)} · ${resetText(plan.window5h.resetsInMin, now)}` }] : []),
-        ]
+      ? [{ kind: "label", label: `${plan.name} · 7 天 ${remainingCredits(plan.window7d)} · ${resetText(plan.window7d.resetsInMin, now)}` }]
       : [{ label: "查看套餐", icon: "arrow-up-right", onSelect: actions.openPlans }]
   return [...membership, { kind: "label", label: `余额 ${yuan(summary.balanceFen)}` }, { kind: "label", label: `今日用量 ${compactTokens(summary.usage.todayTokens)}` }]
 }

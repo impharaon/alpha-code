@@ -352,7 +352,8 @@ describe("AccountUsagePage", () => {
     accountState.resetAccountSummaryForTests()
   })
 
-  test("余额、5h / 7d 额度(标题只写一次,标题行是百分比与重置时间,脚注是剩余额度)、近 7 日花费、账单;没有自动充值;摘要就是共享现值", async () => {
+  // I-24:平台仍给 window5h(Lite / Max),页面不再显示 5 小时额度。
+  test("余额、7 天额度(标题只写一次,标题行是百分比与重置时间,脚注是剩余额度)、没有 5 小时额度、近 7 日花费、账单;没有自动充值;摘要就是共享现值", async () => {
     let balance = 128450
     const main = accountApi(accountA, { summary: () => activeSummary(balance) })
     mount(() => AccountUsagePage({ now: () => Date.UTC(2026, 11, 4) }))
@@ -361,15 +362,13 @@ describe("AccountUsagePage", () => {
     expect(page).toContain("a@example.com")
     expect(page).toContain("专业版")
     expect(page).toContain("¥1,284.50")
-    const meter5h = host.querySelector('[role="meter"][aria-label="5 小时额度"]')!
     const meter7d = host.querySelector('[role="meter"][aria-label="7 天额度"]')!
-    expect(meter5h.getAttribute("aria-valuenow")).toBe("62")
+    expect(host.querySelectorAll('[role="meter"]').length).toBe(1)
+    expect(page).not.toMatch(/5 ?小时/)
     expect(meter7d.getAttribute("aria-valuenow")).toBe("38")
-    expect(text(meter5h).split("5 小时额度").length - 1).toBe(1)
     expect(text(meter7d).split("7 天额度").length - 1).toBe(1)
-    expect(text(meter5h.querySelector(".ui-meter-f"))).toContain("剩余 38 额度")
     expect(text(meter7d.querySelector(".ui-meter-f"))).toContain("剩余 62 额度")
-    expect(text(meter5h.querySelector(".ui-meter-h .v"))).toMatch(/^62% · \d\d:\d\d 重置$/)
+    expect(text(meter7d.querySelector(".ui-meter-h .v"))).toMatch(/^38% · \d+ 月 \d+ 日重置$/)
     expect(page).toContain("合计 ¥7.00")
     expect(page).toContain("用量结算")
     expect(page).toContain("−¥2.84")
@@ -507,7 +506,7 @@ describe("AccountUsagePage", () => {
     const wallet = host.querySelector(".cp-account__wallet")!
     expect(text(wallet.querySelector(".ui-kpi"))).toBe("余额¥1,284.50")
     expect(byText(wallet, "button", "充值")).toBeDefined()
-    expect(wallet.querySelectorAll('[role="meter"]').length).toBe(2)
+    expect(wallet.querySelectorAll('[role="meter"]').length).toBe(1)
   })
 
   test("#2000 手机号登录没有邮箱:账户卡的名字写打码手机号,头像写它的第一个字;有邮箱仍写邮箱", async () => {

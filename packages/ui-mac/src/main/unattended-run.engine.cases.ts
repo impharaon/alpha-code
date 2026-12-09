@@ -263,6 +263,8 @@ test("AC-03 只读拒绝后模型正常收尾,运行仍记失败且保留报告"
   const record = getAutomation(job.id)!.lastRun!
   expect(record.status).toBe("failed")
   expect(record.summary).toBe("这个任务是只读档,不能使用「echo」。")
+  // #2000:运行表那一行据结构化的原因出同一句话,不读 summary 日志串。
+  expect(record.blocked).toEqual({ kind: "denied", reason: "readonly", tool: "echo" })
   expect(JSON.parse(readFileSync(join(record.runDir!, "status.json"), "utf8")).error).toBe(record.summary)
   expect(readFileSync(join(record.runDir!, "report.md"), "utf8")).toContain("done")
 }, 60_000)
@@ -481,6 +483,7 @@ test("AC-03 回合失败仍投影先前拒绝,优先于模型错误", async () =
   const record = getAutomation(job.id)!.lastRun!
   expect(record.status).toBe("failed")
   expect(record.summary).toBe("这个任务是只读档,不能使用「echo」。")
+  expect(record.blocked).toEqual({ kind: "denied", reason: "readonly", tool: "echo" })
   expect(JSON.parse(readFileSync(join(record.runDir!, "status.json"), "utf8")).error).toBe(record.summary)
 }, 60_000)
 
@@ -530,6 +533,7 @@ test("AC-05 取消后回合失败时用连接器名写运行原因", async () =>
   const record = getAutomation(job.id)!.lastRun!
   expect(record.status).toBe("failed")
   expect(record.summary).toBe("「elicitor」要补充信息,运行时没人能填。")
+  expect(record.blocked).toEqual({ kind: "elicitation", connector: "elicitor" })
   expect(JSON.parse(readFileSync(join(record.runDir!, "status.json"), "utf8")).error).toBe(record.summary)
 }, 60_000)
 

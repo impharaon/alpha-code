@@ -929,6 +929,34 @@ describe("#1592 AC6:立即运行与 AI 解析的失败按结构码出文案,原�
     expect(runtime.runNowCalls()).toEqual(["auto-fail"])
   })
 
+  // alpha-code#2000(0.3.5 实机):只读档的「每日站会摘要」被拒在「list_allowed_directories」上,运行记录里只写了「没能完成」。
+  // SPEC-unattended-run-permissions BR-06 / 设计 §4.4:失败的那一步要写明工具名(补充信息写连接器名),文案是规格那一句。
+  // 记录的形状照调度器写的(unattended-run.engine.cases.ts 的 AC-03 / AC-05 断言同一个 `blocked`)。
+  test("#2000 只读档拒绝 / 连接器要补充信息 ⇒ 结果一栏写明是哪一步,不是「没能完成」", async () => {
+    const history = [
+      {
+        at: "2026-12-09T04:13:45.566Z",
+        status: "failed" as const,
+        durationMs: 123548,
+        summary: "这个任务是只读档,不能使用「list_allowed_directories」。",
+        blocked: { kind: "denied" as const, reason: "readonly" as const, tool: "list_allowed_directories" },
+      },
+      {
+        at: "2026-12-08T04:13:45.566Z",
+        status: "failed" as const,
+        summary: "「elicitor」要补充信息,运行时没人能填。",
+        blocked: { kind: "elicitation" as const, connector: "elicitor" },
+      },
+    ]
+    await openTask([{ ...localTask("auto-blocked"), lastRun: history[0], history }], "auto-blocked")
+    const rows = [...document.querySelectorAll(".cp-auto-page tbody tr")]
+    expect(rows).toHaveLength(2)
+    const result = (row: Element) => text(row.querySelectorAll("td")[3])
+    // 结果一栏里还有失败行的「重试」。
+    expect(result(rows[0]!)).toBe("这个任务是只读档,不能使用「list_allowed_directories」。重试")
+    expect(result(rows[1]!)).toBe("「elicitor」要补充信息,运行时没人能填。重试")
+  })
+
   test("每个本地动作码在 en 下是英文人话(不含中文),不认识的码回落 undefined", () => {
     const codes = [
       "automation-run-not-found",

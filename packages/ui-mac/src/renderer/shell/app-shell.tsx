@@ -42,7 +42,7 @@ import { takeProblemAction, unresolvedProblems } from "../codepuppy-ui/problems"
 import { RailAccountMenu, UpdaterPill, windowRailMenuApi, type RailMenuApi } from "./rail-menu"
 import { TopbarRight } from "./topbar"
 import { setTopbarTitleHost } from "../codepuppy-ui/shell-chrome-state"
-import { fitColumnsToWindow, toggleRightPanel } from "../codepuppy-ui/session-workspace/right-panel-state"
+import { fitColumnsToWindow, sidebarToggledByHand, toggleRightPanel } from "../codepuppy-ui/session-workspace/right-panel-state"
 import { WindowNetworkEgressHost } from "../codepuppy-ui/network-egress-card"
 import { visibleProjectGroups } from "./chat-sidebar"
 import { hiddenProjects } from "../sidebar/sidebar-state"
@@ -164,7 +164,7 @@ export function AppShell(props: AppShellProps) {
     { id: "session.new", title: "新建对话", keybind: keybind("session.new"), onSelect: () => props.onNewChat(props.directory()) },
     { id: "project.open", title: "打开项目", keybind: keybind("project.open"), onSelect: () => props.onOpenProject() },
     { id: "settings.open", title: "打开设置", keybind: keybind("settings.open"), onSelect: () => setShellMode("settings") },
-    { id: "sidebar.toggle", title: "显示或隐藏左栏", keybind: keybind("sidebar.toggle"), onSelect: () => toggleSidebar(shellMode() === "chat") },
+    { id: "sidebar.toggle", title: "显示或隐藏左栏", keybind: keybind("sidebar.toggle"), onSelect: toggleSidebarByHand },
     // 右栏只在对话里有;别的模式下按它不悄悄改一个看不见的开关。
     { id: "rail.toggle", title: "显示或隐藏右栏", keybind: keybind("rail.toggle"), disabled: shellMode() !== "chat", onSelect: toggleRightPanel },
     { id: "mode.chat", title: "切到对话", keybind: keybind("mode.chat"), onSelect: () => setShellMode("chat") },
@@ -221,6 +221,12 @@ export function AppShell(props: AppShellProps) {
     { group: "快捷操作" as const, items: () => [...problemItems(unresolvedProblems(), takeProblemAction, () => setShellMode("chat")), ...commandItems(command.options(), mac())] },
   ])
 
+  /** 用户亲手开合左栏:在对话里,右栏随之让位或回来(#2000:最近一次亲手的操作说了算)。 */
+  function toggleSidebarByHand() {
+    const chat = shellMode() === "chat"
+    toggleSidebar(chat)
+    if (chat) sidebarToggledByHand(!sidebarCollapsed())
+  }
   /** 左栏此刻收着没有:对话模式里算上按窗口宽度的临时收起,别的模式只看用户的选择(#2000)。 */
   const sidebarHidden = () => sidebarCollapsed(shellMode() === "chat")
   const sidebar = (): JSX.Element => {

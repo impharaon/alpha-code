@@ -32,6 +32,15 @@ export function toggleRightPanel(): void {
 }
 
 /**
+ * 用户在对话里亲手开合了左栏(⌘B、菜单、⌘K 都走外壳的同一条命令)—— 最近一次亲手的操作说了算:
+ * 打开左栏而两栏放不下,右栏临时让位;收起左栏而右栏是为它让的位、现在放得下,右栏回来。
+ */
+export function sidebarToggledByHand(shown: boolean): void {
+  if (shown && rightPanelOpen() && !railFits(true)) setAutoHidden(true)
+  if (!shown && autoHidden() && open() && railFits(false)) setAutoHidden(false)
+}
+
+/**
  * 窗口宽度从 `previous` 变成 `width`(挂上时 `previous` 缺席)。
  * - 变窄:哪一栏的地方**刚好跨过**界线就收哪一栏,两栏都开着时右栏先收。用户在放不下的窗口里亲手开的栏,
  *   只有地方再变小跨过界线时才收 —— 变宽、或在界线以下小幅变化都不动它。

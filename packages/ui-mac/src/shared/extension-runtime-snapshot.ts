@@ -36,3 +36,22 @@ export type ExtensionRuntimeSnapshotV1 = {
     grants: string[]
   }>
 }
+
+/**
+ * #2000 U-53: the add-on install commands (`setup.addon.command`, word for word) of the installed, enabled local connectors. A
+ * package is installed only after the user approved its install plan on the card, so these are the approved commands. The
+ * shell request that runs one exactly as declared asks once like a software install (ext policy), and main runs that command
+ * outside the fence (package-manager-plan.ts); any other command keeps the fence.
+ */
+export function declaredAddonCommands(snapshot: Pick<ExtensionRuntimeSnapshotV1, "packages"> | undefined): readonly (readonly string[])[] {
+  return (snapshot?.packages ?? []).flatMap((pkg) =>
+    pkg.entries.flatMap(({ entry, enabled, tripped }) =>
+      enabled && !tripped && entry.kind === "mcp" && entry.transport === "stdio" && entry.setup?.addon?.command.length ? [entry.setup.addon.command] : [],
+    ),
+  )
+}
+
+/** The add-on command as the card shows it and 「始终允许」 saves it: its words, quoted only where the shell would split them. */
+export function addonCommandText(command: readonly string[]): string {
+  return command.map((word) => (/^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replaceAll("'", `'\\''`)}'`)).join(" ")
+}

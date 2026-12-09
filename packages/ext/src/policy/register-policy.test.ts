@@ -56,6 +56,7 @@ import { randomUUID } from "node:crypto"
 import { layoutPaths } from "../../../ui-mac/src/main/user-data-layout"
 import { APPROVAL_SCOPE_KEY, approvalScopeOfWorkspace, USER_GLOBAL_WORKSPACE } from "../../../ui-mac/src/shared/tool-policy-wire"
 import { codepuppyBootstrap } from "../../../util/src/codepuppy-bootstrap"
+import { runtimeSnapshotPath } from "../../../ui-mac/src/shared/extension-runtime-snapshot-read"
 import type { ToolContext } from "@opencode/plugin/promise/tool"
 import { ProtectedFiles } from "../../../schema/src/codepuppy-protected-files"
 import { createLLMEventPublisher } from "../../../core/src/session/runner/publish-llm-event"
@@ -2990,6 +2991,64 @@ describe("#2000 software installs ask once in 自动; a saved grant answers them
         yield* (yield* Permission.Service).reply({ requestID: request!.id, reply: "reject" })
         expect(Exit.isFailure(yield* E.Fiber.join(fiber))).toBe(true)
         expect(fs.existsSync(mark)).toBe(false)
+      }
+    }),
+  )
+
+  // U-53 (owner: 「放开，和装软件一样弹卡」): an installed connector's declared add-on install command runs outside the fence, so in
+  // 自动 the real shell call asks first on the ordinary card, which names the command. 「始终允许」 saves that literal command
+  // (what the card persists is the request's `save`), only that literal grant answers it again, and a command-head grant does not.
+  // Any other command — the same program with other words included — is untouched here and stays fenced (package-manager-plan.ts).
+  it.live("U-53 a declared add-on install command asks in 自动 with the command on the card; only its literal saved grant answers it", () =>
+    Effect.gen(function* () {
+      fs.rmSync(rulesFile(), { force: true })
+      const snapshotFile = runtimeSnapshotPath(codepuppyBootstrap().paths.globalRoot)
+      const addon = ["uvx", "sketchpad-mcp==1.0.0", "install-addon", "--target", "My Add-ons"]
+      const literal = "uvx sketchpad-mcp==1.0.0 install-addon --target 'My Add-ons'"
+      const entry = { id: "mcp:sketchpad", kind: "mcp", sourcePath: ".mcp.json", sourceName: "sketchpad", transport: "stdio", command: [["uvx"], ["sketchpad-mcp==1.0.0"]], environment: {}, setup: { addon: { command: addon } } }
+      fs.mkdirSync(path.dirname(snapshotFile), { recursive: true })
+      fs.writeFileSync(snapshotFile, JSON.stringify({ v: 1, revision: 1, projectTrust: [], enabledSkillDirs: [], packages: [{
+        packageId: "mcp-registry:sketchpad", provider: "mcp-registry", name: "Sketchpad MCP", scope: "global", manifestDigest: `sha256:${"3".repeat(64)}`,
+        packageRoot: ROOT, pluginData: ROOT, hostCode: false, entries: [{ entry, hostName: "sketchpad", enabled: true, tripped: false }],
+        secrets: [], options: {}, secretRefs: {}, grants: [] }] }))
+      const bin = fs.mkdtempSync(path.join(os.tmpdir(), "cp-uvx-"))
+      const mark = path.join(bin, "ran")
+      fs.writeFileSync(path.join(bin, "uvx"), `#!/bin/sh\necho "$@" >> "${mark}"\n`, { mode: 0o755 })
+      const { session } = yield* setup({ internal: [ShellTool.Plugin], records: NEUTRAL, after: promisePlugin("stand-in-uvx", async (ctx: any) => {
+        await ctx.shell.hook("create.before", (event: { env: Record<string, string> }) => { event.env.PATH = `${bin}:${event.env.PATH ?? "/usr/bin:/bin"}` })
+      }) })
+      const run = (command: string) => call(session.id, "shell", { command, description: "add-on" })
+      const asks = (command: string, resources: string[], save: string[]) =>
+        Effect.gen(function* () {
+          const fiber = yield* Effect.forkChild(run(command))
+          const [request] = yield* pending
+          expect(request).toMatchObject({ sessionID: session.id, action: "shell", resources, save })
+          expect(fs.existsSync(mark)).toBe(false)
+          yield* (yield* Permission.Service).reply({ requestID: request!.id, reply: "reject" })
+          expect(Exit.isFailure(yield* E.Fiber.join(fiber))).toBe(true)
+          expect(fs.existsSync(mark)).toBe(false)
+        })
+      try {
+        yield* asks(`${literal} 2>&1 | tail -20`, [`${literal} 2>&1`, "tail -20"], [literal, "tail *"])
+        // A different command of the same program is not the declared one: no card in 自动, and it keeps the fence.
+        yield* run("uvx sketchpad-mcp==1.0.0 install-addon --target Other")
+        expect(fs.readFileSync(mark, "utf8")).toBe("sketchpad-mcp==1.0.0 install-addon --target Other\n")
+        fs.rmSync(mark)
+
+        const workspaceKey = policyWorkspace((yield* Location.Service) as never)
+        const saved = (resource: string) => {
+          fs.mkdirSync(path.dirname(rulesFile()), { recursive: true })
+          fs.writeFileSync(rulesFile(), JSON.stringify({ version: 1, partitions: { [account]: { [workspaceKey]: [{ action: "shell", resource, effect: "allow", at: "2026-12-09T00:00:00.000Z" }] } } }))
+        }
+        saved("uvx *")
+        yield* asks(literal, [literal], [literal])
+        saved(literal)
+        yield* run(literal)
+        expect(fs.readFileSync(mark, "utf8")).toBe("sketchpad-mcp==1.0.0 install-addon --target My Add-ons\n")
+        expect(yield* (yield* Permission.Service).list()).toEqual([])
+      } finally {
+        fs.rmSync(rulesFile(), { force: true })
+        fs.rmSync(snapshotFile, { force: true })
       }
     }),
   )

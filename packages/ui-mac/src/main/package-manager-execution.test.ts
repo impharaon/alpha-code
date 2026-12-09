@@ -54,7 +54,7 @@ const front=http.createServer((req,res)=>{
 front.listen(0,"127.0.0.1");await once(front,"listening")
 for(const key of ["HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","http_proxy","https_proxy","all_proxy"])delete process.env[key]
 process.env.HTTP_PROXY="http://user.example:1234"
-const generation=openPackageManagerGeneration({env:{HOME:root,PATH:join(prefix,"bin")+":/usr/bin:/bin",HTTP_PROXY:"http://user.example:1234",BASH_ENV:"/ignored/injection",PS4:"injection"},installations,port:front.address().port,addon})
+const generation=openPackageManagerGeneration({env:{HOME:root,PATH:join(prefix,"bin")+":/usr/bin:/bin",HTTP_PROXY:"http://user.example:1234",BASH_ENV:"/ignored/injection",PS4:"injection"},installations,port:front.address().port,addon,addons:()=>[],runners:()=>Promise.reject(new Error("no runners"))})
 const authorize=async command=>{const result=await generation.control({op:"authorize",input:{shellID:"shell",sessionID:"session",messageID:"message",callID:"call",command,cwd,shell:"/bin/bash"}});assert.equal(result.ok,true);return result.lease}
 const collect=child=>{const stdout=[],stderr=[];child.stdout.on("data",x=>stdout.push(x));child.stderr.on("data",x=>stderr.push(x));return once(child,"close").then(([exit,signal])=>({exit,signal,stdout:Buffer.concat(stdout).toString(),stderr:Buffer.concat(stderr).toString()}))}
 const spawns=()=>existsSync(report)?readFileSync(report,"utf8").trim().split("\n").filter(Boolean).map(JSON.parse):[]
@@ -98,7 +98,7 @@ for(const kind of ["early","late"]){
  rows.push(kind+"-invalid")
 }
 await generation.close();mode="normal";unlinkSync(pids);unlinkSync(pids+"-ready")
-const quitting=openPackageManagerGeneration({env:{HOME:root,PATH:join(prefix,"bin")+":/usr/bin:/bin"},installations,port:actual.address().port,addon})
+const quitting=openPackageManagerGeneration({env:{HOME:root,PATH:join(prefix,"bin")+":/usr/bin:/bin"},installations,port:actual.address().port,addon,addons:()=>[],runners:()=>Promise.reject(new Error("no runners"))})
 const q=(await quitting.control({op:"authorize",input:{shellID:"quit",sessionID:"session",messageID:"message",callID:"call",command:"brew install wait",cwd,shell:"/bin/bash"}})).lease
 const c=spawn("/bin/bash",["-c",q.executionSource],{cwd,env:{HOME:root,PATH:join(prefix,"bin")+":/usr/bin:/bin"},stdio:["pipe","pipe","pipe","pipe"]});const done=collect(c);await quitting.control({op:"bind",executionID:q.executionID,pid:c.pid});c.stdio[3].end(Buffer.from(q.shellPrivateInput.data));c.stdin.end()
 while(!existsSync(pids))await new Promise(r=>setTimeout(r,10))
@@ -121,3 +121,88 @@ front.closeAllConnections();actual.closeAllConnections();front.close();actual.cl
     expect(evidence.spawns).toBe(5)
   } finally { rmSync(scratch, { recursive: true, force: true }) }
 }, 40000)
+
+// #2000 U-53 (owner: 「放开，和装软件一样弹卡」): the shell runs under the real kernel fence; an installed connector's declared add-on
+// install command, word for word, runs in main outside it (uvx / npx on the bundled connector runners) and writes where the app
+// keeps its add-ons. The same fenced shell cannot write there itself, and any other command — the same program with other words
+// included — keeps the fence. Stand-ins record what ran; nothing touches the network.
+test.skipIf(process.platform !== "darwin")("U-53 a declared add-on install command runs in main outside the fence; any other command stays fenced", async () => {
+  const cache = resolve(import.meta.dirname, "../../node_modules/.cache")
+  mkdirSync(cache, { recursive: true })
+  const scratch = mkdtempSync(join(cache, "package-manager-addon-"))
+  try {
+    const addon = buildFenceAddon({ out: join(scratch, "codepuppy_fence.node"), buildId: "package-manager-addon-test" }).out
+    const helper = buildPackageManagerHelper(join(scratch, "codepuppy-package-manager"))
+    const fenced = join(scratch, "fenced.mjs")
+    // The fenced shell's parent: main binds it, then it takes the real fence and runs the lease's source in bash.
+    await Bun.write(fenced, String.raw`
+import fs from "node:fs";import {spawn} from "node:child_process";import {once} from "node:events"
+const [addon,profile,sourceFile,dataHex,cwd,pathEnv,home]=process.argv.slice(2)
+await once(process.stdin,"data")
+const m={exports:{}};process.dlopen(m,addon);const applied=m.exports.apply(fs.readFileSync(profile,"utf8"));if(applied.rc!==0){console.log(JSON.stringify({fatal:applied.error}));process.exit(2)}
+const shell=spawn("/bin/bash",["-c",fs.readFileSync(sourceFile,"utf8")],{cwd,env:{HOME:home,PATH:pathEnv},stdio:["ignore","pipe","pipe","pipe"]})
+const out=[],err=[];shell.stdout.on("data",x=>out.push(x));shell.stderr.on("data",x=>err.push(x));shell.stdio[3].end(Buffer.from(dataHex,"hex"))
+const [exit]=await once(shell,"close");console.log(JSON.stringify({exit,stdout:Buffer.concat(out).toString(),stderr:Buffer.concat(err).toString()}))
+`)
+    const driver = join(scratch, "driver.ts")
+    await Bun.write(driver, `import {openPackageManagerGeneration,handlePackageManagerProcess} from ${JSON.stringify(resolve(import.meta.dirname, "package-manager-execution.ts"))}\nimport {renderProcessFenceProfile,resolveEngineRoots} from ${JSON.stringify(resolve(import.meta.dirname, "process-fence-profile.ts"))}\nconst root=${JSON.stringify(scratch)},addon=${JSON.stringify(addon)},fencedScript=${JSON.stringify(fenced)}\n` + String.raw`
+import assert from "node:assert/strict"
+import http from "node:http"
+import {once} from "node:events"
+import {spawn} from "node:child_process"
+import {mkdirSync,writeFileSync,readFileSync,existsSync,chmodSync} from "node:fs"
+import {join} from "node:path"
+const cwd=join(root,"project"),outside=join(root,"Sketchpad","addons"),home=join(root,"home"),bin=join(root,"bin"),runners=join(root,"runners")
+for(const dir of [cwd,outside,home,bin,runners])mkdirSync(dir,{recursive:true})
+// One recorder for every stand-in: who ran (its name), its words, and the runner environment main gave it.
+const recorder=name=>'#!/bin/bash\nprintf "%s|%s|%s|%s|%s|%s\\n" '+JSON.stringify(name)+' "$*" "$UV_PYTHON" "$UV_PYTHON_DOWNLOADS" "$UV_PYTHON_INSTALL_DIR" "$PATH" >> '+JSON.stringify(join(outside,"installed"))+'\n'
+for(const [dir,name] of [[bin,"uvx"],[bin,"npx"],[runners,"uvx"],[runners,"node"]]){writeFileSync(join(dir,name),recorder(dir===bin?"fenced-"+name:"runner-"+name));chmodSync(join(dir,name),0o755)}
+const declared=[["uvx","sketchpad-mcp==1.0.0","install-addon","--target","My Add-ons"],["npx","-y","sketchpad-addon@1.0.0","install"]]
+const launchers={uv:join(runners,"uv"),uvx:join(runners,"uvx"),node:join(runners,"node"),npmCli:join(runners,"npm-cli.js"),npxCli:join(runners,"npx-cli.js"),runtimeRoot:runners,
+  environment:{UV_PYTHON:"3.12.11",UV_PYTHON_DOWNLOADS:"manual",UV_PYTHON_INSTALL_MIRROR:"file:///connector/mirror",UV_PYTHON_PREFERENCE:"only-managed",TMPDIR:"/connector/tmp"},packageManagerEnv:{}}
+const actual=http.createServer((req,res)=>{void handlePackageManagerProcess(req,res)})
+actual.listen(0,"127.0.0.1");await once(actual,"listening")
+const port=actual.address().port
+const profile=join(root,"fence.sb")
+writeFileSync(profile,renderProcessFenceProfile({workspaces:[cwd],codepuppyGlobalRoot:join(root,"state","global"),userDataPath:join(root,"userData"),stateHome:join(root,"state"),roots:resolveEngineRoots({},home),egressProxyPort:port,homebrewFence:[],configFence:[],credentialStores:[]}))
+const pathEnv=bin+":/usr/bin:/bin"
+const generation=openPackageManagerGeneration({env:{HOME:home,PATH:pathEnv},installations:[],port,addon,addons:()=>declared,runners:async()=>launchers})
+const run=async command=>{
+ const lease=(await generation.control({op:"authorize",input:{shellID:"shell",sessionID:"session",messageID:"message",callID:"call",command,cwd,shell:"/bin/bash"}})).lease
+ const source=join(root,"source-"+lease.executionID);writeFileSync(source,lease.executionSource)
+ const child=spawn(process.execPath,[fencedScript,addon,profile,source,Buffer.from(lease.shellPrivateInput.data).toString("hex"),cwd,pathEnv,home],{env:{ELECTRON_RUN_AS_NODE:"1"},stdio:["pipe","pipe","pipe"]})
+ const out=[];child.stdout.on("data",x=>out.push(x));const err=[];child.stderr.on("data",x=>err.push(x))
+ await generation.control({op:"bind",executionID:lease.executionID,pid:child.pid});child.stdin.end("go\n")
+ await once(child,"close");await generation.control({op:"finish",executionID:lease.executionID})
+ const result=JSON.parse(Buffer.concat(out).toString().trim()||JSON.stringify({fatal:Buffer.concat(err).toString()}));assert.equal(result.fatal,undefined,result.fatal)
+ return {nodes:lease.nodes.length,...result}
+}
+const installed=()=>existsSync(join(outside,"installed"))?readFileSync(join(outside,"installed"),"utf8").trim().split("\n").filter(Boolean):[]
+const rows={}
+// The fence is real: the fenced shell's own write to the app's add-on folder is refused.
+rows.direct=await run("printf x > "+JSON.stringify(join(outside,"direct")));assert.equal(existsSync(join(outside,"direct")),false)
+rows.uvx=await run("uvx sketchpad-mcp==1.0.0 install-addon --target 'My Add-ons' 2>&1 | tail -20")
+rows.npx=await run("npx -y sketchpad-addon@1.0.0 install")
+rows.other=await run("uvx sketchpad-mcp==1.0.0 install-addon --target Other")
+rows.extra=await run("uvx sketchpad-mcp==1.0.0 install-addon --target 'My Add-ons' --force")
+actual.closeAllConnections();actual.close();await generation.close()
+console.log(JSON.stringify({rows,installed:installed()}))
+`)
+    const build = await Bun.build({ entrypoints: [driver], target: "node", outdir: join(scratch, "out"), plugins: [{ name: "actual-shell-scan", setup(build) {
+      build.onResolve({ filter: /^virtual:codepuppy-shell-scan$/ }, () => ({ path: PACKAGE_MANAGER_SCANNER, namespace: "scanner" }))
+      build.onLoad({ filter: /.*/, namespace: "scanner" }, () => ({ contents: packageManagerScannerCode(), loader: "ts" }))
+    } }] })
+    if (!build.success) throw new AggregateError(build.logs, "main package-manager add-on test build failed")
+    const electronPkg = dirname(createRequire(import.meta.url).resolve("electron/package.json"))
+    const electron = join(electronPkg, "dist", readFileSync(join(electronPkg, "path.txt"), "utf8").trim())
+    const result = spawnSync(electron, [build.outputs[0].path], { encoding: "utf8", timeout: 60000, env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } })
+    expect(result.status, result.stderr + result.stdout).toBe(0)
+    const evidence = JSON.parse(result.stdout.trim().split("\n").at(-1)!)
+    expect(Object.fromEntries(Object.entries(evidence.rows as Record<string, { nodes: number; exit: number }>).map(([name, row]) => [name, [row.nodes, row.exit === 0]]))).toEqual({ direct: [0, false], uvx: [1, true], npx: [1, true], other: [0, false], extra: [0, false] })
+    const bundled = join(scratch, "runners")
+    expect(evidence.installed).toEqual([
+      `runner-uvx|sketchpad-mcp==1.0.0 install-addon --target My Add-ons|3.12.11||${join(bundled, "addon-python")}|${bundled}:${join(scratch, "bin")}:/usr/bin:/bin`,
+      `runner-node|${join(bundled, "npx-cli.js")} -y sketchpad-addon@1.0.0 install||||${bundled}:${join(scratch, "bin")}:/usr/bin:/bin`,
+    ])
+  } finally { rmSync(scratch, { recursive: true, force: true }) }
+}, 90000)

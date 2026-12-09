@@ -9,6 +9,7 @@
 // with a pipeline's stages and a substitution's inner command as separate resources. A script handed to a shell as text
 // (`bash -c "…"`, `eval "…"`) is scanned the same way and judged by the same rules.
 import { ShellScan } from "../../../core/src/shell/scan"
+import { addonCommandText } from "../../../ui-mac/src/shared/extension-runtime-snapshot"
 
 type Command = { resource: string; words: string[] }
 
@@ -198,4 +199,24 @@ function installs(commands: readonly Command[], fetchedBefore: ReadonlySet<strin
 /** True when this shell request installs software onto the Mac (see the header for the split). */
 export function isSoftwareInstall(resources: readonly string[]): boolean {
   return installs(resources.map(resourceCommand), new Set(), 0)
+}
+
+/** A word that is its own value: plain characters, or one single-quoted string (as main's planner reads it). */
+const LITERAL_WORD = /^(?:[\w@%+=:,./-]+|'[^']*')$/
+
+/**
+ * #2000 U-53: the request's commands that are an installed connector's declared add-on install command (`declared`, each a literal
+ * argument list), word for word as written, mapped to the command's text. Main runs exactly these outside the fence.
+ */
+export function declaredAddonResources(resources: readonly string[], declared: readonly (readonly string[])[]): Map<string, string> {
+  const found = new Map<string, string>()
+  if (!declared.length) return found
+  for (const resource of resources) {
+    const scanned = ShellScan.scan(resource, "bash")
+    const command = scanned.kind === "scanned" && scanned.commands.length === 1 ? scanned.commands[0]! : undefined
+    if (!command || !command.rawWords.every((word) => LITERAL_WORD.test(word))) continue
+    const match = declared.find((words) => words.length === command.words.length && words.every((word, at) => word === command.words[at]))
+    if (match) found.set(resource, addonCommandText(match))
+  }
+  return found
 }

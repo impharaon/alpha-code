@@ -80,6 +80,20 @@ const modelProxy = Bun.serve({
         { error: { message: "fixture refused after cancellation", type: "invalid_request_error" } },
         { status: 400 },
       )
+    // 供应商的内容安全审核:流里先给半句再以 finish_reason=content_filter 收尾,或整个请求被拒(错误码 content_filter,Azure 的形状)。
+    const lastUser = textOf(body.messages.filter((message) => message.role === "user").at(-1)?.content)
+    if (lastUser.includes("CP-CONTENT-FILTER-HTTP"))
+      return Response.json(
+        { error: { message: "The response was filtered due to the prompt triggering content management policy.", type: null, code: "content_filter" } },
+        { status: 400 },
+      )
+    if (lastUser.includes("CP-CONTENT-FILTER-STREAM")) {
+      const chunk = (delta: Record<string, unknown>, finish: string | null = null) =>
+        `data: ${JSON.stringify({ id: "chatcmpl-cp-filter", object: "chat.completion.chunk", created: 1, model: "m", choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`
+      return new Response(chunk({ role: "assistant", content: "部分回复" }) + chunk({}, "content_filter") + "data: [DONE]\n\n", {
+        headers: { "content-type": "text/event-stream" },
+      })
+    }
     return fetch(`${model.baseURL}/chat/completions`, {
       method: "POST",
       headers: request.headers,
@@ -543,6 +557,26 @@ test("AC-05 取消后回合失败时用连接器名写运行原因", async () =>
   expect(record.summary).toBe("「elicitor」要补充信息,运行时没人能填。")
   expect(record.blocked).toEqual({ kind: "elicitation", connector: "elicitor" })
   expect(JSON.parse(readFileSync(join(record.runDir!, "status.json"), "utf8")).error).toBe(record.summary)
+}, 60_000)
+
+// Codex 审查 R1(`#2000`):供应商在运行中途拦下 ⇒ 引擎记 `provider.content-filter`;运行记录写明没通过内容安全审核,
+// 不是「没能完成」,说法与发出前的关键词命中一致、只是说清停在中途。
+test("U-4 运行中途被供应商的内容安全审核拦下 ⇒ 运行记录写明没通过审核", async () => {
+  for (const mode of ["STREAM", "HTTP"]) {
+    const job = task(`unattended-content-filter-${mode.toLowerCase()}`)
+    job.prompt = `CP-CONTENT-FILTER-${mode}`
+    expect(saveAutomation(job).ok).toBe(true)
+    await withoutApproval(() => runAutomationNow(job.id))
+    const record = getAutomation(job.id)!.lastRun!
+    const page = await client.message.list({ sessionID: runSession(record), order: "desc", limit: 50 })
+    const idle = page.data.flatMap((message) => (message.type === "idle" ? [message] : []))[0]
+    // 夹具真的走到了引擎的审核类型(否则下面的断言测的是别的失败)。
+    expect([mode, idle?.error?.type]).toEqual([mode, "provider.content-filter"])
+    expect([mode, record.status]).toEqual([mode, "failed"])
+    expect(record.blocked).toEqual({ kind: "moderation", stage: "run" })
+    expect(record.summary).toBe("运行到一半没有通过内容安全审核,任务停下了。修改任务内容后可以重新运行。")
+    expect(JSON.parse(readFileSync(join(record.runDir!, "status.json"), "utf8")).error).toBe(record.summary)
+  }
 }, 60_000)
 
 test("无通道时不发 prompt,删空会话并记未就绪,每日计数照旧", async () => {

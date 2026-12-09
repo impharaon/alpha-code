@@ -894,7 +894,7 @@ describe("#1592 AC6:立即运行与 AI 解析的失败按结构码出文案,原�
   // SPEC-unattended-run-permissions BR-06 / 设计 §4.4:失败的那一步要写明工具名(补充信息写连接器名),文案是规格那一句;
   // 内容安全审核拦下的运行写明没通过审核。记录的形状照调度器写的(unattended-run.engine.cases.ts 的 AC-04 / AC-05、
   // moderation-automation.cases.ts 断言同一个 `blocked`)。
-  test("#2000 被拒 / 连接器要补充信息 / 没通过内容安全审核 ⇒ 结果一栏写明是哪一步,不是「没能完成」", async () => {
+  test("#2000 被拒 / 连接器要补充信息 / 发出前或运行中没通过内容安全审核 ⇒ 结果一栏写明是哪一步,不是「没能完成」", async () => {
     const history = [
       {
         at: "2026-12-09T04:13:45.566Z",
@@ -913,17 +913,24 @@ describe("#1592 AC6:立即运行与 AI 解析的失败按结构码出文案,原�
         at: "2026-12-07T04:13:45.566Z",
         status: "failed" as const,
         summary: "这条任务没有发出去:没有通过内容安全审核。修改任务内容后可以重新运行。",
-        blocked: { kind: "moderation" as const },
+        blocked: { kind: "moderation" as const, stage: "send" as const },
+      },
+      {
+        at: "2026-12-06T04:13:45.566Z",
+        status: "failed" as const,
+        summary: "运行到一半没有通过内容安全审核,任务停下了。修改任务内容后可以重新运行。",
+        blocked: { kind: "moderation" as const, stage: "run" as const },
       },
     ]
     await openTask([{ ...localTask("auto-blocked"), lastRun: history[0], history }], "auto-blocked")
     const rows = [...document.querySelectorAll(".cp-auto-page tbody tr")]
-    expect(rows).toHaveLength(3)
+    expect(rows).toHaveLength(4)
     const result = (row: Element) => text(row.querySelectorAll("td")[3])
     // 结果一栏里还有失败行的「重试」。
     expect(result(rows[0]!)).toBe("自动化任务不能使用「read」做这一步。重试")
     expect(result(rows[1]!)).toBe("「elicitor」要补充信息,运行时没人能填。重试")
     expect(result(rows[2]!)).toBe("这条任务没有发出去:没有通过内容安全审核。修改任务内容后可以重新运行。重试")
+    expect(result(rows[3]!)).toBe("运行到一半没有通过内容安全审核,任务停下了。修改任务内容后可以重新运行。重试")
   })
 
   test("每个本地动作码在 en 下是英文人话(不含中文),不认识的码回落 undefined", () => {

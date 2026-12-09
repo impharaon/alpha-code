@@ -16,7 +16,7 @@ import { join } from "node:path"
 import { BrowserWindow, Notification, powerMonitor } from "electron"
 // CLIENT subpath(纯 fetch,main 的 Node 环境同样适用;v2 barrel 的 Node-only 依赖问题是 renderer 限定)
 import { engineClient } from "./engine-client"
-import { promptAndWait } from "./engine-session-turn"
+import { EngineTurnError, promptAndWait } from "./engine-session-turn"
 import type { AutomationEvent, AutomationRunBlock, AutomationRunNowErrorCode, AutomationRunRecord, AutomationStopErrorCode, AutomationTask } from "../shared/automation-types"
 import { AUTOMATION_DEFAULTS, automationRunBlockCopy } from "../shared/automation-types"
 import { rescheduleAfterGap, shouldTripBreaker } from "../shared/automation-schedule"
@@ -325,7 +325,7 @@ async function executeTask(task: AutomationTask): Promise<AutomationRunRecord> {
     // 与界面上同一句人话。查在 `session.create` 之前:拦下的这次不该留下一个空会话。
     if (moderationBlocks(task.prompt)) {
       moderated = true
-      throw new Error(automationRunBlockCopy({ kind: "moderation" }))
+      throw new Error(automationRunBlockCopy({ kind: "moderation", stage: "send" }))
     }
     // 2.x 的 agent / 模型挂在会话上(prompt 的载荷里没有这两格),建会话时一并给。
     const model = parseModel(task.target.model)
@@ -380,13 +380,17 @@ async function executeTask(task: AutomationTask): Promise<AutomationRunRecord> {
     await elicitation?.stop()
     const denial = !timedOut && !stopped && sessionID ? await readAutomationDenial(engine, sessionID, profile, controller.signal) : undefined
     const status = timedOut ? "timeout" : stopped ? "stopped" : "failed"
+    // 供应商在运行中途的内容安全审核:引擎把这一轮记成 `provider.content-filter`(经 EngineTurnError 带出来)。
+    const filtered = !timedOut && !stopped && error instanceof EngineTurnError && error.errorType === "provider.content-filter"
     const blocked: AutomationRunBlock | undefined = moderated
-      ? { kind: "moderation" }
+      ? { kind: "moderation", stage: "send" }
       : denial
         ? { kind: "denied", reason: denial.reason, tool: denial.tool }
-        : !timedOut && !stopped && elicitation?.connector
-          ? { kind: "elicitation", connector: elicitation.connector }
-          : undefined
+        : filtered
+          ? { kind: "moderation", stage: "run" }
+          : !timedOut && !stopped && elicitation?.connector
+            ? { kind: "elicitation", connector: elicitation.connector }
+            : undefined
     const summary = timedOut
       ? `超过 ${task.budget.maxDurationMin} 分钟,已中断`
       : stopped

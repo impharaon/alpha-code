@@ -246,7 +246,7 @@ function unattendedGateVerdict(profile: UnattendedProfile, s: GateSubject): Gate
 - 调度器每次本机运行都以 `AUTOMATION_DEFAULTS.agentStandard` 建会话、登记在册,`profile` 恒为 standard;任务不再有 `target.agent` 与 `permissionProfile`,文件里存过的值不读,存储层也不校验。
 - 新建与任务详情不再有「权限」一行与改成「自动」前的确认;`AutomationEdit` 没有 `permission`。
 - T1 的 readonly 一行与文案二只对只读载体成立,自动化运行不再走到;只读载体仍在注入与 `AUTOMATION_PROFILES` 里,删不删另议。O-2 随之关闭。
-- 内容安全审核在发出前拦下的那次运行,记录带 `blocked: { kind: "moderation" }`,运行表与 summary 同一句话。
+- 没通过内容安全审核的运行,记录带 `blocked: { kind: "moderation", stage }`:`send` = 本机词表在发出前拦下;`run` = 供应商在运行中途拦下,引擎把这一轮记成 `provider.content-filter`,`promptAndWait` 以 `EngineTurnError.errorType` 带出。运行表与 summary 同一句话。云端任务在平台上运行,不在此列。
 
 ### API
 

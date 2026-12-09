@@ -31,18 +31,20 @@ export type AutomationRunTarget =
 
 /**
  * 这次运行停在哪一步(SPEC-unattended-run-permissions BR-06,设计 §4.4):调度器从运行会话投影出的结构化原因;
- * 内容安全审核在发出之前拦下的那次是 `moderation`。summary 与运行表那一行都用 `automationRunBlockCopy` 的同一句话
+ * 没通过内容安全审核是 `moderation`:`send` = 本机词表在发出之前拦下,`run` = 供应商在运行中途拦下
+ * (引擎记 `provider.content-filter`)。summary 与运行表那一行都用 `automationRunBlockCopy` 的同一句话
  * (拒绝与补充信息的文案唯一出处在 schema);界面不读 summary。
  */
 export type AutomationRunBlock =
   | { kind: "denied"; reason: UnattendedDenial["reason"]; tool: string }
   | { kind: "elicitation"; connector: string }
-  | { kind: "moderation" }
+  | { kind: "moderation"; stage: "send" | "run" }
 
 export function automationRunBlockCopy(block: AutomationRunBlock): string {
   if (block.kind === "denied") return unattendedDenialCopy(block.reason, block.tool)
   if (block.kind === "elicitation") return elicitationCopy(block.connector)
-  return `这条任务没有发出去:${MODERATION_BLOCKED_REASON}。修改任务内容后可以重新运行。`
+  if (block.stage === "send") return `这条任务没有发出去:${MODERATION_BLOCKED_REASON}。修改任务内容后可以重新运行。`
+  return `运行到一半${MODERATION_BLOCKED_REASON},任务停下了。修改任务内容后可以重新运行。`
 }
 
 export interface AutomationRunRecord {

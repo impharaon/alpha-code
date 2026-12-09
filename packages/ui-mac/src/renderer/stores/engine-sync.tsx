@@ -202,6 +202,9 @@ export function createEngineSync(input: {
   const ledger = createReceiptLedger(createApprovalEngine(api))
   const mcpControl = createMcpControl(api)
   const signIns = windowMcpSignIns
+  /** 这份同步(这一个连接身份)的寿命:连接身份换掉、服务器整体卸下时结束;它发起的登录随之以「已取消」结束、撤出登录窗口。
+   *  只是停流(活动服务器换走)不算结束 —— 那时登录照样进行。 */
+  const lifetime = new AbortController()
   const children = new Map<string, Child>()
   const listeners = new Set<EngineSyncListener>()
   const [global, setGlobal] = createStore({ connected: false, projects: [] as Project[], sessionNotFound: undefined as { directory: string; sessionID: string } | undefined })
@@ -528,7 +531,7 @@ export function createEngineSync(input: {
       authenticate: (directory: string | undefined, name: string, signal?: AbortSignal) =>
         signIns.request({
           name,
-          signal,
+          signal: signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal,
           attempt: (hooks) =>
             authenticateMcp(api, {
               name,
@@ -546,6 +549,8 @@ export function createEngineSync(input: {
     trackTree,
     view,
     dispose: () => (controller?.abort(), (controller = undefined), view(undefined)),
+    /** 这份同步不再用了(连接身份换掉、服务器卸下):停流,并结束它发起的登录。 */
+    end: () => (lifetime.abort(), controller?.abort(), (controller = undefined), view(undefined)),
     on(listener: EngineSyncListener) {
       listeners.add(listener)
       return () => void listeners.delete(listener)

@@ -2,11 +2,15 @@ import { basename, resolve } from "node:path"
 import { scanPackageManagerSource, resolvePackageManagerWord, shellName, shellPs } from "virtual:codepuppy-shell-scan"
 import type { ShellPrivateInput } from "@opencode/plugin/codepuppy-package-manager"
 import type { PackageManagerSyntax } from "../src/shared/package-manager-syntax"
+import { isGlobalPackageInstall } from "../src/shared/software-install-command"
 
 export type PackageManagerAssignment = { name: string; value: string; origin: "prefix" | "export"; start: number; end: number }
 export type PackageManagerCommand = {
-  /** `homebrew`: brew doing package-manager work; `addon`: an installed connector's declared add-on install command (U-53). */
-  kind: "homebrew" | "addon"
+  /**
+   * `homebrew`: brew doing package-manager work; `addon`: an installed connector's declared add-on install command (U-53);
+   * `install`: another manager's global install (pipx, npm -g, gem, cargo, uv tool …), run with the user's own tool (C1).
+   */
+  kind: "homebrew" | "addon" | "install"
   nodeID: string; start: number; end: number; program: string; argv: readonly string[]; cwd: string
   assignments: readonly PackageManagerAssignment[]
   /** Names main deletes from the snapshot before applying `assignments` (design §10 C-2): `unset NAME` and names the shell drops at startup. */
@@ -163,17 +167,21 @@ export function planPackageManagerExecution(input: {
         wrapper: leaf.words.slice(leaf.command, leaf.builtin).filter((raw) => raw.value === "time" || raw.value === "coproc").map((raw) => raw.raw).join(" "),
       })
     }
-    // #2000 U-53: a declared add-on install command, word for word as written: plain words only (no expansion, no glob), no
-    // prefix assignment, wrapper or precommand, and no variable the command itself exported. Anything else stays fenced.
+    // #2000 U-53 / C1: a declared add-on install command, or another manager's global install (one rule with the approval card,
+    // shared/software-install-command.ts; brew keeps its own block above), word for word as written: plain words only (no
+    // expansion, no glob), no prefix assignment, wrapper or precommand, and no variable the command itself exported. What runs
+    // is exactly what the card showed. Anything else stays fenced.
     const literal = leaf.words.map((raw) => literalWord(raw.raw))
     if (leaf.command === 0 && leaf.builtin === 0 && literal.every((word) => word !== undefined) && node.cwd && plans.at(-1)?.nodeID !== `node-${leaf.words[0]?.start}`
-      && node.assignments.every(({ name }) => name === "PWD" || name === "OLDPWD")
-      && input.addons?.some((declared) => declared.length === literal.length && declared.every((word, at) => word === literal[at]))) {
+      && node.assignments.every(({ name }) => name === "PWD" || name === "OLDPWD")) {
+      const words = literal as string[]
+      const kind = input.addons?.some((declared) => declared.length === words.length && declared.every((word, at) => word === words[at])) ? "addon"
+        : basename(words[0]!) !== "brew" && isGlobalPackageInstall([basename(words[0]!), ...words.slice(1)]) ? "install" : undefined
       const first = Math.min(leaf.words[0].start, ...leaf.redirects.map((redir) => redir.start))
       const last = Math.max(...leaf.words.map((raw) => raw.end), ...leaf.redirects.map((redir) => redir.end))
-      plans.push({
-        kind: "addon", nodeID: `node-${leaf.words[0].start}`, start: leaf.words[0].start, end: leaf.words[0].end,
-        program: literal[0]!, argv: literal.slice(1) as string[], cwd: node.cwd, assignments: [], unset: [...node.unset],
+      if (kind) plans.push({
+        kind, nodeID: `node-${leaf.words[0].start}`, start: leaf.words[0].start, end: leaf.words[0].end,
+        program: words[0]!, argv: words.slice(1), cwd: node.cwd, assignments: [], unset: [...node.unset],
         leafStart: first, leafEnd: last, redirects: leaf.redirects, prefix: "", exec: false, wrapper: "",
       })
     }

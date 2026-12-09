@@ -10,28 +10,13 @@
 // (`bash -c "…"`, `eval "…"`) is scanned the same way and judged by the same rules.
 import { ShellScan } from "../../../core/src/shell/scan"
 import { addonCommandText } from "../../../ui-mac/src/shared/extension-runtime-snapshot"
+import { isGlobalPackageInstall } from "../../../ui-mac/src/shared/software-install-command"
 
 type Command = { resource: string; words: string[] }
 
 const WRAPPERS = new Set(["sudo", "env", "command", "nohup"])
 const SHELLS = new Set(["sh", "bash", "zsh", "dash"])
 const DOWNLOADERS = new Set(["curl", "wget"])
-const NPM_INSTALL = new Set(["install", "i", "in", "ins", "inst", "insta", "instal", "isnt", "isnta", "isntal", "isntall", "add"])
-/**
- * Each manager's single-letter flags. A single-dash word expands into flags only when every letter is one of them (npm's own
- * rule): `-gD` is `-g -D`, while `-loglevel`, `-progress` and `-registry` are long options.
- */
-const SHORT_FLAGS: Record<string, string> = { npm: "adqsncfgLlmpCSBDEOPHhvwy", pnpm: "gDPOErwsCFhvy", bun: "gdDEyfphc" }
-/** Options that take the next word as their value, so that word is not the subcommand (`npm --location global install`). */
-const VALUE_OPTIONS: Record<string, ReadonlySet<string>> = {
-  npm: new Set(["--location", "-L", "--prefix", "-C", "--registry", "-reg", "--cache", "--userconfig", "--globalconfig", "--workspace", "-w", "--loglevel", "--tag", "--omit", "--include", "--install-strategy"]),
-  pnpm: new Set(["--dir", "-C", "--filter", "-F", "--registry", "--store-dir", "--config-dir", "--loglevel", "--reporter"]),
-  bun: new Set(["--cwd", "--registry", "--cache-dir", "--config", "-c", "--backend"]),
-  yarn: new Set(["--cwd", "--registry", "--cache-folder", "--modules-folder", "--global-folder", "--prefix"]),
-  uv: new Set(["--directory", "--project", "--cache-dir", "--python", "-p", "--config-file", "--color"]),
-  pip: new Set(["--proxy", "--cert", "--client-cert", "--cache-dir", "--log", "--timeout", "--retries", "--exists-action", "--python"]),
-}
-
 const SUBSTITUTION = /^(?:\$\(|`|<\()/
 /** A program's name without its directory; a substitution word (`$(curl …/x)`) stays whole. */
 const program = (word: string | undefined) => (SUBSTITUTION.test(word ?? "") ? word! : (word?.split("/").at(-1) ?? ""))
@@ -55,63 +40,6 @@ function scriptCommands(script: string): Command[] {
 
 function resourceCommand(resource: string): Command {
   return { resource, words: scriptCommands(resource)[0]?.words ?? [] }
-}
-
-/** The arguments that are not options or option values. */
-function positionals(manager: string, args: readonly string[]): string[] {
-  const values = VALUE_OPTIONS[manager]
-  const out: string[] = []
-  for (let index = 0; index < args.length; index++) {
-    const arg = args[index]!
-    if (arg === "--") return [...out, ...args.slice(index + 1)]
-    if (arg.startsWith("-") || (manager === "cargo" && arg.startsWith("+"))) {
-      if (values?.has(arg)) index += 1
-      continue
-    }
-    out.push(arg)
-  }
-  return out
-}
-
-function globalPackageInstall([name = "", ...args]: string[]): boolean {
-  const manager = name === "pip3" ? "pip" : name
-  const [verb, next] = positionals(manager, args)
-  // `-g`, also inside a cluster of the manager's single-letter flags (`-gD`); `--location global` in either spelling.
-  const short = SHORT_FLAGS[manager] ?? "g"
-  const global = args.some(
-    (arg, index) =>
-      arg === "--global" ||
-      (/^-[A-Za-z]+$/.test(arg) && arg.includes("g") && [...arg.slice(1)].every((letter) => short.includes(letter))) ||
-      arg === "--location=global" ||
-      ((arg === "--location" || arg === "-L") && args[index + 1] === "global"),
-  )
-  switch (manager) {
-    case "brew":
-      return verb === "install" || verb === "instal" || verb === "reinstall"
-    case "npm":
-      return NPM_INSTALL.has(verb ?? "") && global
-    case "pnpm":
-    case "bun":
-      return (verb === "add" || verb === "install" || verb === "i") && global
-    case "yarn":
-      return verb === "global" && next === "add"
-    case "uv":
-      return verb === "tool" && next === "install"
-    case "pip":
-      return verb === "install" && args.includes("--user")
-    case "python":
-    case "python3":
-      return args[0] === "-m" && args[1] === "pip" && globalPackageInstall(["pip", ...args.slice(2)])
-    case "pipx":
-    case "go":
-    case "cargo":
-    case "gem":
-    case "port":
-    case "mas":
-      return verb === "install"
-    default:
-      return false
-  }
 }
 
 /** Files the command's standard output is redirected to (`> f`, `>> f`, `1> f`, `>| f`, `&> f`), quotes removed. */
@@ -182,7 +110,7 @@ function shellScript([name = "", ...args]: string[]): { stdin: true } | { text: 
  * its own downloads: an unrelated download outside `sh -c "…"` is never what a shell inside it reads.
  */
 function installs(commands: readonly Command[], fetchedBefore: ReadonlySet<string>, depth: number): boolean {
-  if (commands.some(({ words }) => globalPackageInstall(words))) return true
+  if (commands.some(({ words }) => isGlobalPackageInstall(words))) return true
   const downloads = commands.filter(({ words }) => DOWNLOADERS.has(words[0] ?? ""))
   const scope = { downloads: downloads.length, fetched: new Set([...fetchedBefore, ...downloads.flatMap(downloadedFiles)]) }
   return commands.some(({ words }) => {

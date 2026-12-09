@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { mkdtempSync, mkdirSync, readFileSync, rmSync } from "node:fs"
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync } from "node:fs"
 import { createRequire } from "node:module"
 import { dirname, resolve, join } from "node:path"
 import { spawnSync } from "node:child_process"
@@ -204,5 +204,86 @@ console.log(JSON.stringify({rows,installed:installed()}))
       `runner-uvx|sketchpad-mcp==1.0.0 install-addon --target My Add-ons|3.12.11||${join(bundled, "addon-python")}|${bundled}:${join(scratch, "bin")}:/usr/bin:/bin`,
       `runner-node|${join(bundled, "npx-cli.js")} -y sketchpad-addon@1.0.0 install||||${bundled}:${join(scratch, "bin")}:/usr/bin:/bin`,
     ])
+  } finally { rmSync(scratch, { recursive: true, force: true }) }
+}, 90000)
+
+// #2000 C1 (owner 2026-12-09: 「和 brew 一样，批准后在沙箱外装（推荐）」): the fenced shell cannot install pipx's packages — pipx
+// writes ~/Library/Logs/pipx and ~/.local/pipx first, which the production fence's writable locations leave out (measured with real
+// pipx 1.7.1). A global install command the user approved runs in main outside the fence, the same path as brew, word for word with
+// the user's own tool on their PATH. Anything else keeps the fence: a write of its own, the same tool doing something else, and an
+// install whose words the shell would still expand. Stand-ins do pipx's first writes and record what ran; nothing touches the network.
+test.skipIf(process.platform !== "darwin")("C1 an approved global install runs in main outside the fence; any other command stays fenced", async () => {
+  const cache = resolve(import.meta.dirname, "../../node_modules/.cache")
+  mkdirSync(cache, { recursive: true })
+  const scratch = realpathSync(mkdtempSync(join(cache, "package-manager-install-")))
+  try {
+    const addon = buildFenceAddon({ out: join(scratch, "codepuppy_fence.node"), buildId: "package-manager-install-test" }).out
+    buildPackageManagerHelper(join(scratch, "codepuppy-package-manager"))
+    const fenced = join(scratch, "fenced.mjs")
+    await Bun.write(fenced, String.raw`
+import fs from "node:fs";import {spawn} from "node:child_process";import {once} from "node:events"
+const [addon,profile,sourceFile,dataHex,cwd,pathEnv,home]=process.argv.slice(2)
+await once(process.stdin,"data")
+const m={exports:{}};process.dlopen(m,addon);const applied=m.exports.apply(fs.readFileSync(profile,"utf8"));if(applied.rc!==0){console.log(JSON.stringify({fatal:applied.error}));process.exit(2)}
+const shell=spawn("/bin/bash",["-c",fs.readFileSync(sourceFile,"utf8")],{cwd,env:{HOME:home,PATH:pathEnv,NAME:"cowsay"},stdio:["ignore","pipe","pipe","pipe"]})
+const out=[],err=[];shell.stdout.on("data",x=>out.push(x));shell.stderr.on("data",x=>err.push(x));shell.stdio[3].end(Buffer.from(dataHex,"hex"))
+const [exit]=await once(shell,"close");console.log(JSON.stringify({exit,stdout:Buffer.concat(out).toString(),stderr:Buffer.concat(err).toString()}))
+`)
+    const driver = join(scratch, "driver.ts")
+    const main = (file: string) => JSON.stringify(resolve(import.meta.dirname, file))
+    await Bun.write(driver, `import {openPackageManagerGeneration,handlePackageManagerProcess} from ${main("package-manager-execution.ts")}\nimport {renderProcessFenceProfile,resolveEngineRoots} from ${main("process-fence-profile.ts")}\nimport {planPackageManagerCaches,planUserWritableLocations} from ${main("process-fence-plan.ts")}\nimport {layoutPaths} from ${main("user-data-layout.ts")}\nconst root=${JSON.stringify(scratch)},addon=${JSON.stringify(addon)},fencedScript=${JSON.stringify(fenced)}\n` + String.raw`
+import assert from "node:assert/strict"
+import http from "node:http"
+import {once} from "node:events"
+import {spawn} from "node:child_process"
+import {mkdirSync,writeFileSync,readFileSync,existsSync,chmodSync,realpathSync,statSync} from "node:fs"
+import {join} from "node:path"
+const cwd=join(root,"project"),home=join(root,"home"),bin=join(root,"bin"),userData=join(root,"userData")
+for(const dir of [cwd,home,bin,userData,join(home,"Library","Logs"),join(home,"Library","Application Support"),join(home,"Library","Caches")])mkdirSync(dir,{recursive:true})
+// pipx's first writes, then a record of what ran; gem's own home. Each fails under the fence, so a refused run records nothing.
+const tool=(name,dirs)=>'#!/bin/bash\nset -e\n'+dirs.map(dir=>'mkdir -p "$HOME/'+dir+'"\n').join("")+'printf "%s|%s\\n" '+JSON.stringify(name)+' "$*" >> "$HOME/'+dirs.at(-1)+'/installed"\n'
+writeFileSync(join(bin,"pipx"),tool("pipx",["Library/Logs/pipx",".local/pipx"]));writeFileSync(join(bin,"gem"),tool("gem",[".gem"]))
+for(const name of ["pipx","gem"])chmodSync(join(bin,name),0o755)
+const eligibility={homeDir:home,appStateRoot:join(root,"appState"),configFenceRoots:()=>[],realpath:realpathSync.native,isDirectory:p=>statSync(p).isDirectory()}
+const locations={platform:"darwin",goInstallBin:null,xdgCacheHome:null,bunInstall:null,home,userDataPath:userData,configHome:join(home,".config"),appData:join(home,"Library","Application Support"),localAppData:join(home,"Library","Caches"),truthPath:layoutPaths(userData).writeLocations,eligibility}
+const actual=http.createServer((req,res)=>{void handlePackageManagerProcess(req,res)})
+actual.listen(0,"127.0.0.1");await once(actual,"listening")
+const port=actual.address().port
+const profile=join(root,"fence.sb")
+writeFileSync(profile,renderProcessFenceProfile({workspaces:[cwd],codepuppyGlobalRoot:join(root,"state","global"),userDataPath:userData,stateHome:join(root,"state"),roots:resolveEngineRoots({},home),egressProxyPort:port,homebrewFence:[],configFence:[],credentialStores:[],userWritableLocations:planUserWritableLocations(locations).rules,packageManagerCaches:planPackageManagerCaches(locations).rules}))
+const pathEnv=bin+":/usr/bin:/bin"
+const generation=openPackageManagerGeneration({env:{HOME:home,PATH:pathEnv},installations:[],port,addon,addons:()=>[],runners:()=>Promise.reject(new Error("no runners"))})
+const run=async command=>{
+ const lease=(await generation.control({op:"authorize",input:{shellID:"shell",sessionID:"session",messageID:"message",callID:"call",command,cwd,shell:"/bin/bash"}})).lease
+ const source=join(root,"source-"+lease.executionID);writeFileSync(source,lease.executionSource)
+ const child=spawn(process.execPath,[fencedScript,addon,profile,source,Buffer.from(lease.shellPrivateInput.data).toString("hex"),cwd,pathEnv,home],{env:{ELECTRON_RUN_AS_NODE:"1"},stdio:["pipe","pipe","pipe"]})
+ const out=[];child.stdout.on("data",x=>out.push(x));const err=[];child.stderr.on("data",x=>err.push(x))
+ await generation.control({op:"bind",executionID:lease.executionID,pid:child.pid});child.stdin.end("go\n")
+ await once(child,"close");await generation.control({op:"finish",executionID:lease.executionID})
+ const result=JSON.parse(Buffer.concat(out).toString().trim()||JSON.stringify({fatal:Buffer.concat(err).toString()}));assert.equal(result.fatal,undefined,result.fatal)
+ return {nodes:lease.nodes.length,...result}
+}
+const recorded=dir=>existsSync(join(home,dir,"installed"))?readFileSync(join(home,dir,"installed"),"utf8").trim().split("\n").filter(Boolean):[]
+const rows={}
+rows.direct=await run("mkdir -p \"$HOME/.local/pipx/venvs\"");assert.equal(existsSync(join(home,".local/pipx")),false)
+rows.pipx=await run("pipx install cowsay==6.1")
+rows.gem=await run("gem install --user-install rake")
+rows.run=await run("pipx run cowsay==6.1")
+rows.expanded=await run("pipx install $NAME")
+actual.closeAllConnections();actual.close();await generation.close()
+console.log(JSON.stringify({rows,pipx:recorded(".local/pipx"),gem:recorded(".gem")}))
+`)
+    const build = await Bun.build({ entrypoints: [driver], target: "node", outdir: join(scratch, "out"), plugins: [{ name: "actual-shell-scan", setup(build) {
+      build.onResolve({ filter: /^virtual:codepuppy-shell-scan$/ }, () => ({ path: PACKAGE_MANAGER_SCANNER, namespace: "scanner" }))
+      build.onLoad({ filter: /.*/, namespace: "scanner" }, () => ({ contents: packageManagerScannerCode(), loader: "ts" }))
+    } }] })
+    if (!build.success) throw new AggregateError(build.logs, "main package-manager install test build failed")
+    const electronPkg = dirname(createRequire(import.meta.url).resolve("electron/package.json"))
+    const electron = join(electronPkg, "dist", readFileSync(join(electronPkg, "path.txt"), "utf8").trim())
+    const result = spawnSync(electron, [build.outputs[0].path], { encoding: "utf8", timeout: 60000, env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } })
+    expect(result.status, result.stderr + result.stdout).toBe(0)
+    const evidence = JSON.parse(result.stdout.trim().split("\n").at(-1)!)
+    expect(Object.fromEntries(Object.entries(evidence.rows as Record<string, { nodes: number; exit: number }>).map(([name, row]) => [name, [row.nodes, row.exit === 0]]))).toEqual({ direct: [0, false], pipx: [1, true], gem: [1, true], run: [0, false], expanded: [0, false] })
+    expect([evidence.pipx, evidence.gem]).toEqual([["pipx|install cowsay==6.1"], ["gem|install --user-install rake"]])
   } finally { rmSync(scratch, { recursive: true, force: true }) }
 }, 90000)

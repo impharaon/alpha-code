@@ -2,8 +2,8 @@ import { egressProxyEnvFor } from "./network-egress-upstream"
 import { withEgressProxyEnv } from "./sidecar-env"
 import { randomBytes, randomUUID, createHash, timingSafeEqual } from "node:crypto"
 import { spawn, type ChildProcess } from "node:child_process"
-import { realpathSync } from "node:fs"
-import { dirname, join } from "node:path"
+import { accessSync, constants, realpathSync, statSync } from "node:fs"
+import { dirname, isAbsolute, join } from "node:path"
 import type { IncomingMessage, ServerResponse } from "node:http"
 import { planPackageManagerExecution, packageManagerExecutionSource, type PackageManagerCommand } from "../../engine/package-manager-plan"
 import type { PackageManagerExecutionLease, PreparedShellExecution } from "@opencode/plugin/codepuppy-package-manager"
@@ -83,7 +83,7 @@ function authorizePackageManagerExecution(input: PreparedShellExecution, generat
   const executionID = randomUUID()
   const env = Object.freeze({ ...generation.env })
   // The shell starts with its physical working directory as PWD (design §10 C-2).
-  const nodes = planPackageManagerExecution({ manager: "homebrew", ...input, cwd: physicalDirectory(input.cwd), env, addons: generation.addons() }).filter((plan) => plan.kind === "addon" || resolveHomebrewExecutable({ ...plan, env: nodeEnvironment(generation.env, plan), installations: generation.installations }))
+  const nodes = planPackageManagerExecution({ manager: "homebrew", ...input, cwd: physicalDirectory(input.cwd), env, addons: generation.addons() }).filter((plan) => runnable(plan, nodeEnvironment(generation.env, plan), generation.installations))
   if (nodes.length && generation.service === undefined) generation.service = generation.native.startPackageManagerService(generation.serviceName, generation.helper, (claim, peer, reply) => {
     claimPackageManagerNode(claim, peer, generation).then(reply, () => reply({ kind: "error", error: "unauthorized" }))
   })
@@ -110,7 +110,7 @@ async function claimPackageManagerNode(claim: PackageManagerNodeClaim, peer: Nat
   if (node.state !== "pending") return { kind: "error", error: "node-consumed" }
   if (!execution.root || !generation.native.packageManagerBoundDescendant(peer.pid, peer.pidversion, execution.root)) return { kind: "error", error: "unauthorized" }
   node.proof.fill(0); node.proof = undefined
-  if (node.plan.kind === "homebrew" && !resolveHomebrewExecutable({ ...node.plan, env: nodeEnvironment(execution.env, node.plan), installations: generation.installations })) { terminal(node); return { kind: "fenced" } }
+  if (node.plan.kind !== "addon" && !runnable(node.plan, nodeEnvironment(execution.env, node.plan), generation.installations)) { terminal(node); return { kind: "fenced" } }
   const authorization = randomBytes(32).toString("hex")
   node.state = "claimed"
   authorizations.set(digest(authorization), { generation, executionID: claim.executionID, nodeID: claim.nodeID })
@@ -118,6 +118,31 @@ async function claimPackageManagerNode(claim: PackageManagerNodeClaim, peer: Nat
 }
 
 type Launch = { executable: string; args: string[]; env: Record<string, string> }
+
+/** A planned node main can run: brew resolves to a known installation; a global install's tool is on the user's PATH; an add-on always plans. */
+function runnable(plan: PackageManagerCommand, env: Record<string, string>, installations: readonly HomebrewInstallation[]): boolean {
+  if (plan.kind === "addon") return true
+  if (plan.kind === "install") return userExecutable(plan.program, env) !== undefined
+  return !!resolveHomebrewExecutable({ ...plan, env, installations })
+}
+
+/**
+ * #2000 C1 (owner 2026-12-09: 「和 brew 一样，批准后在沙箱外装（推荐）」): an approved global install runs the user's own tool — the one
+ * the fenced shell would have run, found on the same PATH — with the user's inherited environment, so it installs where that tool
+ * always does (pipx under ~/.local/pipx, gem under ~/.gem, …). A tool that is not there keeps the command fenced.
+ */
+function installLaunch(plan: PackageManagerCommand, env: Record<string, string>): Launch | undefined {
+  const executable = userExecutable(plan.program, env)
+  return executable === undefined ? undefined : { executable, args: [...plan.argv], env }
+}
+function userExecutable(program: string, env: Record<string, string>): string | undefined {
+  const candidates = program.includes("/") ? (isAbsolute(program) ? [program] : []) : (env.PATH ?? "").split(":").filter((dir) => isAbsolute(dir)).map((dir) => join(dir, program))
+  return candidates.find((file) => {
+    try { accessSync(file, constants.X_OK); return statSync(file).isFile() } catch { return false }
+  })
+}
+/** Where a global install fetches from, for the user's proxy route (PAC answers per origin). */
+const INSTALL_ORIGINS = ["https://pypi.org", "https://files.pythonhosted.org", "https://registry.npmjs.org", "https://rubygems.org", "https://index.crates.io", "https://proxy.golang.org", "https://github.com"]
 
 function brewLaunch(plan: PackageManagerCommand, env: Record<string, string>, installations: readonly HomebrewInstallation[]): Launch | undefined {
   const selected = resolveHomebrewExecutable({ ...plan, env, installations })
@@ -230,9 +255,10 @@ export async function handlePackageManagerProcess(req: IncomingMessage, res: Ser
             bufferedEof = value.type === "stdin-eof"
           }
           first = false
-          const base = nodeEnvironment(withEgressProxyEnv(execution.env, await egressProxyEnvFor(node.plan.kind === "addon" ? ["https://pypi.org", "https://registry.npmjs.org", "https://github.com"] : ["https://github.com", "https://registry.npmjs.org"])), node.plan)
+          const base = nodeEnvironment(withEgressProxyEnv(execution.env, await egressProxyEnvFor(node.plan.kind === "addon" ? ["https://pypi.org", "https://registry.npmjs.org", "https://github.com"] : node.plan.kind === "install" ? INSTALL_ORIGINS : ["https://github.com", "https://registry.npmjs.org"])), node.plan)
           const selected = node.plan.kind === "addon"
             ? addonLaunch(node.plan, base, await execution.generation.runners().catch(() => undefined))
+            : node.plan.kind === "install" ? installLaunch(node.plan, base)
             : brewLaunch(node.plan, base, execution.generation.installations)
           res.writeHead(200, { "Content-Type": "application/x-ndjson", "Cache-Control": "no-store", Connection: "close" })
           if (!selected) { terminal(node); ended = true; emit({ type: "fenced" }); res.end(); return }

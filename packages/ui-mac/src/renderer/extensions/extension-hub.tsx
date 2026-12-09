@@ -2592,8 +2592,9 @@ export function ExtensionHub(props: {
                   不带这条工具条,只有面包屑回到列表。 */}
               <Show when={!detail() && !managedPackageId() && !managedNative()}>
               <header class="codepuppy-ext-pagehd">
-                {/* #1908:侧栏展开时分类由左栏切换,主区不再给第二套入口;收起侧栏时页签回来。 */}
-                <Show when={sidebarCollapsed()}>
+                {/* #1908:侧栏展开时分类由左栏切换,主区不再给第二套入口;收起侧栏时页签回来。按宽度的临时收起只在对话模式里
+                    生效(#2000),定制中心的左栏只看用户自己收没收。 */}
+                <Show when={sidebarCollapsed(false)}>
                   <nav class="codepuppy-ext-tabs" role="tablist">
                     <For each={TABS}>
                       {(item) => (

@@ -1204,8 +1204,8 @@ test("#2000 a catalog connector's declared ports name the app and port on the in
   const packages: Record<string, object> = { "mcp:sketchpad": pkg("mcp:sketchpad", { ...stdio, setup }), "mcp:painter": pkg("mcp:painter", { ...stdio, sourceName: "painter", loopbackPorts: [7000, 7001] }), "mcp:notes": pkg("mcp:notes", { ...stdio, sourceName: "notes", loopbackPorts: undefined }) }
   const row = (id: string, displayName: string) => ({ id, source: "catalog" as const, name: id, displayName, description: "", kind: "mcp" as const, upstream: { version: "1.0.0" } })
   const sources = createPluginSources({ catalog: async () => [row("mcp:sketchpad", "Sketchpad MCP"), row("mcp:painter", "Painter"), row("mcp:notes", "Notes")], catalogPackage: async (id) => packages[id] as never, fetch: fixtureFetch })
-  expect((await sources.installSubjectFor("mcp:sketchpad"))).toMatchObject({ ok: true, subject: { name: "Sketchpad MCP", source: "catalog", connects: [{ name: "Sketchpad", ports: [9876] }] } })
-  expect((await sources.installSubjectFor("mcp:painter"))).toMatchObject({ ok: true, subject: { connects: [{ name: "Painter", ports: [7000, 7001] }] } })
+  expect((await sources.installSubjectFor("mcp:sketchpad"))).toMatchObject({ ok: true, subject: { name: "Sketchpad MCP", source: "catalog", connects: [{ kind: "ports", name: "Sketchpad", ports: [9876] }] } })
+  expect((await sources.installSubjectFor("mcp:painter"))).toMatchObject({ ok: true, subject: { connects: [{ kind: "ports", name: "Painter", ports: [7000, 7001] }] } })
   const plain = await sources.installSubjectFor("mcp:notes")
   expect(plain.ok && plain.subject).toEqual({ name: "Notes", source: "catalog", kind: "mcp", contents: { connectors: 1 } })
 })
@@ -1222,7 +1222,7 @@ test("#2000 a catalog package with two local connectors lists both connectors' p
   const sources = createPluginSources({ catalog: async () => [row], catalogPackage: async (id) => (id === pair.id ? pair : undefined), fetch: fixtureFetch })
   const card = await sources.installSubjectFor(pair.id)
   if (!card.ok) throw Error("subject expected")
-  expect(card.subject.connects).toEqual([{ name: "Sketchpad", ports: [7000] }, { name: "paint", ports: [8000] }])
+  expect(card.subject.connects).toEqual([{ kind: "ports", name: "Sketchpad", ports: [7000] }, { kind: "ports", name: "paint", ports: [8000] }])
   const granted = pair.entries.flatMap((entry) => (entry.kind === "mcp" && entry.transport === "stdio" ? entry.loopbackPorts ?? [] : []))
   expect((card.subject.connects as { ports: number[] }[]).flatMap((line) => line.ports)).toEqual(granted)
 })
@@ -1242,4 +1242,40 @@ test("#2000 the card for a command source names it without running its locator (
   const card = await sources.installSubjectFor(found.id, { connector: { loopbackPorts: [7000] } })
   expect(card).toMatchObject({ ok: true, subject: { name: found.displayName } })
   expect(located).toBe(0)
+})
+
+// DESIGN-connector-local-reach §4.2: an approved card covers what an install grants only with a line of the same kind — ports
+// per (connector, port), an app by bundle ID (its displayed name does not count), a container image exactly.
+test("DESIGN-connector-local-reach: card coverage is per kind", async () => {
+  const { shownCovers } = await sourcesModule()
+  const image = `docker.io/aliengiraffe/spotdb:0.1.0@sha256:${"a".repeat(64)}`
+  const shown = [{ kind: "ports" as const, name: "Sketchpad", ports: [7000] }, { kind: "app" as const, bundleId: "org.blenderfoundation.blender", name: "Blender" }, { kind: "container" as const, image }]
+  expect(shownCovers(shown, [{ kind: "app", bundleId: "org.blenderfoundation.blender", name: "org.blenderfoundation.blender" }, { kind: "container", image }, { kind: "ports", name: "Sketchpad", ports: [7000] }])).toBe(true)
+  expect(shownCovers(shown, [{ kind: "container", image: image.replace(/a{64}$/, "b".repeat(64)) }])).toBe(false)
+  expect(shownCovers(shown, [{ kind: "app", bundleId: "com.example.other", name: "Blender" }])).toBe(false)
+  expect(shownCovers(shown, [{ kind: "ports", name: "Blender", ports: [7000] }])).toBe(false)
+  expect(shownCovers([{ kind: "app", bundleId: "org.blenderfoundation.blender", name: "Sketchpad" }], [{ kind: "ports", name: "Sketchpad", ports: [7000] }])).toBe(false)
+})
+
+// C-3: an image that cannot be pinned leaves the candidate unavailable (no card), and search reports Docker's state only when a
+// candidate runs in a container.
+test("DESIGN-connector-local-reach: an unpinnable image draws no card; Docker's state comes with container candidates only", async () => {
+  const { createPluginSources } = await sourcesModule()
+  const { fixtureFetch } = await import("../../test-fixtures/plugin-helper/source-fetch")
+  const spotdb = JSON.parse(readFileSync(join(import.meta.dir, "../../test-fixtures/plugin-helper/registry/spotdb-registry-version.json"), "utf8")) as { server: { name: string } }
+  const registry = "https://registry.modelcontextprotocol.io/v0.1/servers"
+  const fetch = async (url: string) =>
+    url.startsWith(registry + "?search=spotdb") ? Response.json({ servers: [spotdb], metadata: { count: 1 } })
+      : url.startsWith(registry + "/" + encodeURIComponent(spotdb.server.name) + "/versions/") ? Response.json(spotdb)
+        : fixtureFetch(url)
+  let states = 0
+  const sources = createPluginSources({ catalog: async () => [], fetch, pinImage: async () => { throw Object.assign(new Error("manifest 404"), { code: "image-not-found" }) }, dockerState: async () => { states++; return "not-installed" } })
+  const found = await sources.searchSources("spotdb")
+  expect(found.docker).toBe("not-installed")
+  const candidate = found.candidates.find((entry) => entry.source === "mcp-registry")!
+  expect(await sources.installSubjectFor(candidate.id)).toEqual({ ok: false, code: "unavailable" })
+  const none = await sources.searchSources("zzzz-no-such-capability")
+  expect(none.candidates.some((entry) => entry.container)).toBe(false)
+  expect(none.docker).toBeUndefined()
+  expect(states).toBe(1)
 })

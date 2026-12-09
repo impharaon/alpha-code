@@ -1366,6 +1366,8 @@ export const dict = {
   "codepuppy.permission.verbTool": "使用工具",
   "codepuppy.permission.verbInstall": "安装",
   "codepuppy.permission.installConnects": "它会连接本机的 {{name}}（端口 {{ports}}）",
+  "codepuppy.permission.installConnectsApp": "它会连接本机正在运行的 {{name}}",
+  "codepuppy.permission.installRunsContainer": "它会用 Docker 运行 {{image}}",
   "codepuppy.permission.verbBash": "运行命令",
   "codepuppy.permission.verbEdit": "改文件",
   "codepuppy.permission.verbExternalDirectory": "访问项目以外的文件夹",

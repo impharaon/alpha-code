@@ -1474,7 +1474,7 @@ test("#2000 a candidate that installs as a catalog listing shows the listing's p
     const install = createSourceInstaller({ sources, userDataPath: h.temporary, catalogInstall: async (catalogId) => { installedAs.push(catalogId); return { ok: false, code: "unknown-id", detail: "catalog install is not part of this test" } }, activateMcp: async () => {}, reloadSkills: () => {} })
     const candidate = (await sources.searchSources("sketchpad")).candidates.find((entry) => entry.source === "mcp-registry")!
     const subject = await sources.installSubjectFor(candidate.id)
-    expect(subject.ok && subject.subject).toEqual({ name: "Sketchpad MCP", source: "mcp-registry", kind: "mcp", listed: true, connects: [{ name: "Sketchpad", ports: [7000] }] })
+    expect(subject.ok && subject.subject).toEqual({ name: "Sketchpad MCP", source: "mcp-registry", kind: "mcp", listed: true, connects: [{ kind: "ports", name: "Sketchpad", ports: [7000] }] })
     await install({ requestId: "listed_install", source: { kind: "candidate", candidateId: candidate.id, connector: { loopbackPorts: [9876] } }, effect: { kind: "all-projects" }, via: "chat" })
     expect(installedAs).toEqual(["mcp:sketchpad"])
     // No listing with that runtime: the subject is the candidate's own, and the assistant's declaration is what applies.
@@ -1512,7 +1512,7 @@ test("#2000 an own plugin that installs as a catalog listing shows the listing's
     const install = createSourceInstaller({ sources, userDataPath: h.temporary, catalogInstall: async (_id, request) => { committed.push(request.source); return { ok: false, code: "unknown-id", detail: "catalog install is not part of this test" } }, activateMcp: async () => {}, reloadSkills: () => {} })
     // hub_create with no ports: the card is main's plan of the draft.
     const card = await sources.installSubjectFor({ kind: "created", draft })
-    expect(card.ok && card.subject).toMatchObject({ name: "sketchpad-bridge", source: "created", listed: true, connects: [{ name: "Sketchpad Bridge", ports: [7000] }] })
+    expect(card.ok && card.subject).toMatchObject({ name: "sketchpad-bridge", source: "created", listed: true, connects: [{ kind: "ports", name: "Sketchpad Bridge", ports: [7000] }] })
     if (!card.ok) return
     // While the card waits the listing starts granting another port: the plan differs, so the approval no longer binds (B2's path).
     served = { ...listing, entries: listing.entries.map((entry) => (entry.kind === "mcp" ? { ...entry, loopbackPorts: [7001] } : entry)) }
@@ -1542,7 +1542,7 @@ test("#2000 an update that declares nothing shows the inherited port on its card
     // The assistant installs the newer release by its registry ID (a search result ID names the exact version).
     const update = { id: "mcp-registry:io.github.example/sketchpad-mcp@1.1.0" }
     const card = await sources.installSubjectFor(update.id)
-    expect(card.ok && card.subject.connects).toEqual([{ name: "Sketchpad", ports: [f.declared] }])
+    expect(card.ok && card.subject.connects).toEqual([{ kind: "ports", name: "Sketchpad", ports: [f.declared] }])
     if (!card.ok) return
     const source = await sources.resolveInstallSource(update.id, card.referenceDigest)
     if (!source || source.kind === "changed") throw Error("the approved plan is expected to resolve")
@@ -1580,7 +1580,7 @@ test("#2000 a partial declaration keeps the other inherited field", () => instal
     const entries = readRuntimeSnapshot(h.root)!.packages.flatMap((pkg) => pkg.entries)
     expect(entries.find((item) => item.entry.sourceName === "sketchpad-mcp")!.entry).toMatchObject({ loopbackPorts: [f.declared], setup: painter })
     expect(entries.find((item) => item.entry.sourceName === "sketchpad-bridge")!.entry).toMatchObject({ loopbackPorts: [f.undeclared], setup: SKETCHPAD_SETUP })
-    expect(card.ok && card.subject.connects).toEqual([{ name: "Painter", ports: [f.declared] }])
+    expect(card.ok && card.subject.connects).toEqual([{ kind: "ports", name: "Painter", ports: [f.declared] }])
   } finally {
     f.close()
   }
@@ -1612,7 +1612,7 @@ test("#2000 a command source's card shows the port the call states, and the inst
   const install = createSourceInstaller({ sources: c.sources, userDataPath: h.temporary, catalogInstall: async () => ({ ok: false, code: "unknown-id", detail: "no catalog" }), activateMcp: async () => {}, reloadSkills: () => {} })
   const call = { scope: "global" as const, connector: { loopbackPorts: [7310], setup: CANVAS_SETUP } }
   const card = await c.sources.installSubjectFor(c.id, call)
-  expect(card.ok && card.subject.connects).toEqual([{ name: "Canvas", ports: [7310] }])
+  expect(card.ok && card.subject.connects).toEqual([{ kind: "ports", name: "Canvas", ports: [7310] }])
   expect(c.runs()).toBe(0)
   if (!card.ok) return
   const source = await c.sources.resolveInstallSource(c.id, card.referenceDigest, call)
@@ -1647,7 +1647,7 @@ test("#2000 a command source that installs as a listing with ports is asked agai
   expect(committed).toEqual([])
   expect(c.runs()).toBe(1)
   const again = await c.sources.installSubjectFor(c.id, call)
-  expect(again.ok && again.subject).toMatchObject({ listed: true, connects: [{ name: "Canvas Bridge", ports: [7311] }] })
+  expect(again.ok && again.subject).toMatchObject({ listed: true, connects: [{ kind: "ports", name: "Canvas Bridge", ports: [7311] }] })
   if (!again.ok) return
   const approved = await c.sources.resolveInstallSource(c.id, again.referenceDigest, call)
   if (!approved || approved.kind === "changed") throw Error("the card asked again is expected to resolve")
@@ -1681,6 +1681,96 @@ test("#2000 an approved card without a subject grants no port", () => installerH
     const twin = await sources.resolveInstallSource({ kind: "created", draft }, undefined, { scope: "global", connector: { loopbackPorts: [f.declared] } })
     if (!twin || twin.kind === "changed") throw Error("the draft is expected to resolve")
     expect(await install({ requestId: "subjectless_refused", source: twin, effect: { kind: "all-projects" }, via: "chat" })).toEqual({ ok: false, code: "invalid-draft", detail: ONE_LOCAL_CONNECTOR_NEEDED })
+  } finally {
+    f.close()
+  }
+}))
+
+// DESIGN-connector-local-reach §4.2 / C-4 (the real spotdb server.json, an `oci` package): the plan pins the image, the card
+// shows the pinned image, and after the tag moves the approved install commits the very package the card showed (one pin
+// query). Control arm: once the held plan is gone, the same approval installs nothing and asks again; a plan naming another
+// package digest never commits.
+test("DESIGN-connector-local-reach: a container candidate's approved install commits the pinned package its card showed", () => installerHarness(async h => {
+  const { createSourceInstaller } = await import("./install-from-source")
+  const spotdb = JSON.parse(readFileSync(join(import.meta.dir, "../../test-fixtures/plugin-helper/registry/spotdb-registry-version.json"), "utf8")) as { server: { name: string } }
+  const registry = "https://registry.modelcontextprotocol.io/v0.1/servers"
+  const fetch = async (url: string) =>
+    url.startsWith(registry + "?") ? Response.json({ servers: [spotdb], metadata: { count: 1 } })
+      : url.startsWith(registry + "/" + encodeURIComponent(spotdb.server.name) + "/versions/") ? Response.json(spotdb)
+        : fixtureFetch(url)
+  const digest = (fill: string) => `sha256:${fill.repeat(64)}` as const
+  const setup = () => {
+    let current = digest("a")
+    const asked: string[] = []
+    const sources = createPluginSources({ catalog: async () => [], fetch, pinImage: async (reference) => { asked.push(reference); return current }, dockerState: async () => "not-running" })
+    const install = createSourceInstaller({ sources, userDataPath: h.temporary, catalogInstall: async () => ({ ok: false, code: "unknown-id", detail: "no catalog" }), activateMcp: async () => {}, reloadSkills: () => {} })
+    return { sources, install, asked, moveTag: () => { current = digest("b") } }
+  }
+  const all = { kind: "all-projects" as const }
+  const image = "docker.io/aliengiraffe/spotdb:0.1.0"
+  const installedImage = () => readRuntimeSnapshot(h.root)?.packages.flatMap((pkg) => pkg.entries).find((item) => item.entry.kind === "mcp" && item.entry.transport === "stdio" && !!item.entry.container)?.entry
+
+  // Control arm: the held plan is dropped (as after a restart) ⇒ the approval installs nothing and is asked again.
+  const control = setup()
+  const controlSearch = await control.sources.searchSources("spotdb")
+  expect(controlSearch.docker).toBe("not-running")
+  const controlCandidate = controlSearch.candidates.find((entry) => entry.source === "mcp-registry")!
+  expect(controlCandidate.container).toEqual({ image })
+  const controlCard = await control.sources.installSubjectFor(controlCandidate.id)
+  if (!controlCard.ok) throw Error("the card is expected")
+  const controlSource = await control.sources.resolveInstallSource(controlCandidate.id, controlCard.referenceDigest)
+  if (!controlSource || controlSource.kind === "changed") throw Error("the approved card is expected to resolve")
+  control.sources.release(controlCandidate.id)
+  expect(await control.install({ requestId: "pinned_control", source: controlSource, effect: all, via: "chat" })).toEqual(SHOWN_CHANGED)
+  expect(installedImage()).toBeUndefined()
+
+  const run = setup()
+  const candidate = (await run.sources.searchSources("spotdb")).candidates.find((entry) => entry.source === "mcp-registry")!
+  const card = await run.sources.installSubjectFor(candidate.id)
+  expect(card.ok && card.subject.connects).toEqual([{ kind: "container", image: `${image}@${digest("a")}` }])
+  if (!card.ok) return
+  run.moveTag()
+  const source = await run.sources.resolveInstallSource(candidate.id, card.referenceDigest)
+  if (!source || source.kind === "changed" || source.kind === "folder" || source.kind === "catalog" || source.plan?.kind !== "package") throw Error("the approved plan is expected to resolve")
+  // A commit naming another package digest than the plan held installs nothing.
+  expect(await run.install({ requestId: "pinned_other", source: { ...source, plan: { kind: "package", packageDigest: digest("c") } }, effect: all, via: "chat" })).toEqual(SHOWN_CHANGED)
+  expect(await run.install({ requestId: "pinned_install", source, effect: all, via: "chat" })).toMatchObject({ ok: true })
+  expect(installedImage()).toMatchObject({ container: { image: `${image}@${digest("a")}` }, command: [["docker"], [`${image}@${digest("a")}`]] })
+  expect(run.asked).toEqual([image])
+}))
+
+// DESIGN-connector-local-reach §4.2: the assistant declares the app a connector reaches by bundle ID. The card names it as main
+// read it from the installed bundle; the install carries it on the connector; an update that declares nothing inherits it.
+test("DESIGN-connector-local-reach: appEndpoints is shown by the app's own name, installed, and inherited by an update", () => installerHarness(async h => {
+  const { createSourceInstaller, installedConnectorDeclaration } = await import("./install-from-source")
+  const f = await declaredPortFixture(["1.0.0", "1.1.0"])
+  try {
+    const names: string[] = []
+    const sources = createPluginSources({ catalog: async () => [], fetch: f.fetch, installedDeclaration: (converted, scope) => installedConnectorDeclaration(h.temporary, converted, scope), appName: async (bundleId) => { names.push(bundleId); return bundleId === "org.blenderfoundation.blender" ? "Blender" : undefined } })
+    const install = createSourceInstaller({ sources, userDataPath: h.temporary, catalogInstall: async () => ({ ok: false, code: "unknown-id", detail: "no catalog" }), activateMcp: async () => {}, reloadSkills: () => {} })
+    const all = { kind: "all-projects" as const }
+    const first = (await sources.searchSources("sketchpad")).candidates.find((entry) => entry.source === "mcp-registry")!
+    const call = { scope: "global" as const, connector: { appEndpoints: { bundleId: "org.blenderfoundation.blender" } } }
+    const card = await sources.installSubjectFor(first.id, call)
+    expect(card.ok && card.subject.connects).toEqual([{ kind: "app", bundleId: "org.blenderfoundation.blender", name: "Blender" }])
+    // An app this Mac does not have is named by its bundle ID.
+    const unknown = await sources.installSubjectFor(first.id, { scope: "global", connector: { appEndpoints: { bundleId: "com.example.absent" } } })
+    expect(unknown.ok && unknown.subject.connects).toEqual([{ kind: "app", bundleId: "com.example.absent", name: "com.example.absent" }])
+    if (!card.ok) return
+    const source = await sources.resolveInstallSource(first.id, card.referenceDigest, call)
+    if (!source || source.kind === "changed") throw Error("the approved plan is expected to resolve")
+    expect(await install({ requestId: "app_first", source, effect: all, via: "chat" })).toMatchObject({ ok: true })
+    const entryOf = () => readRuntimeSnapshot(h.root)!.packages.flatMap((pkg) => pkg.entries).find((item) => item.entry.sourceName === "sketchpad-mcp")!.entry
+    expect(entryOf()).toMatchObject({ appEndpoints: { bundleId: "org.blenderfoundation.blender" } })
+    f.publish()
+    const update = "mcp-registry:io.github.example/sketchpad-mcp@1.1.0"
+    const updateCard = await sources.installSubjectFor(update)
+    expect(updateCard.ok && updateCard.subject.connects).toEqual([{ kind: "app", bundleId: "org.blenderfoundation.blender", name: "Blender" }])
+    if (!updateCard.ok) return
+    const updateSource = await sources.resolveInstallSource(update, updateCard.referenceDigest)
+    if (!updateSource || updateSource.kind === "changed") throw Error("the approved plan is expected to resolve")
+    expect(await install({ requestId: "app_update", source: updateSource, effect: all, via: "chat" })).toMatchObject({ ok: true })
+    expect(entryOf()).toMatchObject({ appEndpoints: { bundleId: "org.blenderfoundation.blender" } })
   } finally {
     f.close()
   }

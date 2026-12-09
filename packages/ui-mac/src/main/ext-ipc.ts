@@ -676,6 +676,11 @@ const pluginSources = createPluginSources({
     locatedFiles,
     // #2000: an update or rebuilt own plugin inherits, per field, what its installed package declared (the install plan).
     installedDeclaration: (converted, scope) => installedConnectorDeclaration(userDataPath, converted, scope),
+    // DESIGN-connector-local-reach §4.2: container images pinned through the policy proxy, app names read from installed bundles,
+    // and Docker's state for container candidates — all main's one owner of each (server.ts).
+    pinImage: async (reference) => (await import("./server")).containerConnectors().pinImage(reference),
+    appName: async (bundleId) => (await import("./server")).installedAppName(bundleId),
+    dockerState: async () => (await import("./server")).containerConnectors().dockerState(),
     installed: () => {
       const state = readPackageLedgerStateV1(codepuppyGlobalRoot(), { sideEffectFree: true })
       if (!state.ok) return []

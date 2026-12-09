@@ -28,7 +28,7 @@ Bun.plugin({
 })
 const { ExtensionProblemNotices, HostCodeConsentDialog, RuntimePluginRow, RuntimeQuarantineBanner, requestHostCodeConsent, runtimePluginState, useRuntimePlugins } =
   await import("../src/renderer/extensions/runtime-plugins")
-const { extHubOpen, setExtHubOpen, hubSection, takePackageManagementRequest } = await import("../src/renderer/extensions/ext-hub-state")
+const { extHubOpen, setExtHubOpen, hubSection } = await import("../src/renderer/extensions/ext-hub-state")
 const cleanup: (() => void)[] = []
 afterEach(() => {
   cleanup
@@ -345,7 +345,9 @@ test("unavailable consent transport returns a visible domain failure without lea
 
 // #2000(冻结稿 #hub-stage-status 的「对话 · 问题提醒」一列):会话里每个要处理的连接器一条一句话 + 一个动作,
 // 词只取那一张表;在这个文件夹里不适用的 Git、已启用的、已隔离的(由隔离横幅说)都不出现。点过的动作在跑完前一直转圈。
-test("the conversation lists each connector that needs attention once, with the word table's sentence and action", async () => {
+// owner 2026-12-09「这样改（推荐）」:需要登录的提醒不挂在每个会话顶上(定制中心与顶栏「问题」照旧;助手真用到它时那一步上有「登录」)。
+// Red on 169c8671c8: the session top showed 「Supabase 需要登录 登录」.
+test("the conversation lists each connector that needs attention once, with the word table's sentence and action; sign-in reminders stay out", async () => {
   const projection = (packageId: string, displayName: string, state: string, components: unknown[], surface?: "native") => ({
     v: 1, packageId, scopeKey: "", revision: 1, observedAt: 0, installed: true, enabled: true, operation: { kind: "idle" },
     readiness: { auth: { kind: "not_required" }, connection: { kind: "not_applicable" }, loaded: "loaded" },
@@ -379,9 +381,9 @@ test("the conversation lists each connector that needs attention once, with the 
   const node = mount(() => solid.createComponent(ExtensionProblemNotices, { directory: "/work/app" }))
   await flush()
   const notices = [...node.querySelectorAll("[data-extension-problem]")]
-  expect(notices.map((notice) => notice.textContent)).toEqual(["Supabase 需要登录登录", "Files 工具未连接重连"])
+  expect(notices.map((notice) => notice.textContent), "需要登录的提醒仍挂在会话顶上").toEqual(["Files 工具未连接重连"])
   expect(node.textContent).not.toContain("Git")
-  expect(node.querySelector('[data-extension-problem="needs_auth"] .ui-notice.warning')).not.toBeNull()
+  expect(node.querySelector('[data-problem-action="authorize"]')).toBeNull()
   const reconnect = node.querySelector<HTMLButtonElement>('[data-problem-action="reconnect"]')!
   reconnect.click()
   await flush()
@@ -390,8 +392,4 @@ test("the conversation lists each connector that needs attention once, with the 
   settle()
   await flush()
   expect(node.querySelector('[data-problem-action="reconnect"]')?.getAttribute("aria-busy")).toBeNull()
-  node.querySelector<HTMLButtonElement>('[data-problem-action="authorize"]')!.click()
-  await flush()
-  expect(extHubOpen()).toBe(true)
-  expect(takePackageManagementRequest()).toMatchObject({ packageId: "package:supabase", stage: "prompt_oauth" })
 })

@@ -5436,6 +5436,62 @@ test("BC4 production timeline intent reaches the existing SDK OAuth adapter and 
 },15000)
 
 
+// owner 2026-12-09「这样改（推荐）」:连接器的「需要登录」不再挂在每个会话顶上;助手真用到它时,那一步的结果上带一个「登录」,
+// 打开窗口里唯一的登录窗口。失败原文是引擎对未登录连接器的原话(core mcp `unavailable`)。Red on 169c8671c8: no 「登录」 on the step.
+test("#2000 a connector step that failed because the connector needs sign-in carries 登录, which opens the one sign-in window", async () => {
+  const attempt = { attemptID: "attempt", url: "https://auth.example/authorize", instructions: "Authorize docs in your browser.", mode: "auto", paste: true, time: { created: 1796315932675, expires: 1796316532675 } }
+  const opened: string[] = []
+  let authenticated = false
+  const extra: EngineRoute[] = [
+    ["GET", /^\/api\/integration$/, () => Response.json({ data: [{ id: "mcp_docs", name: "docs", metadata: { source: "mcp" } }] })],
+    ["GET", /^\/api\/integration\/mcp_docs$/, () => Response.json({ data: { methods: [{ type: "oauth", id: "oauth" }] } })],
+    ["POST", /^\/api\/integration\/mcp_docs\/connect\/oauth$/, () => Response.json({ data: attempt })],
+    ["GET", /^\/api\/integration\/mcp_docs\/connect\/oauth\/attempt$/, () => { authenticated = true; return Response.json({ data: { status: "complete" } }) }],
+    ["GET", /^\/api\/mcp$/, () => Response.json({ data: [{ name: "docs", status: authenticated ? { status: "connected" } : { status: "needs_auth", error: "Sign in required" } }, { name: "files", status: { status: "failed", error: "spawn ENOENT" } }] })],
+  ]
+  const previous = window.api
+  Object.assign(window, { api: { ...previous, openLink: (url: string) => { opened.push(url) } } })
+  const connectorStep = (id: string, server: string, error: string) => ({
+    id, sessionID: BINDING_SESSION_ID, messageID: "si_a", type: "tool", callID: `${id}_call`, tool: `${server}_search`,
+    display: { identity: { source: "mcp", origin: server, name: "search" }, technicalId: `${server}_search`, authority: { kind: "not-asserted" } },
+    state: { status: "error", input: { q: "x" }, error, time: { start: 2, end: 3 } },
+  })
+  bindingData.message[BINDING_SESSION_ID] = [
+    { id: "si_u", sessionID: BINDING_SESSION_ID, role: "user", time: { created: 1 }, agent: "build", model: { providerID: "test", modelID: "test" } },
+    { id: "si_a", sessionID: BINDING_SESSION_ID, role: "assistant", parentID: "si_u", time: { created: 2, completed: 3 }, agent: "build", providerID: "test", modelID: "test", mode: "build", path: { cwd: BINDING_DIRECTORY, root: BINDING_DIRECTORY }, cost: 0, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } },
+  ]
+  bindingData.part.si_u = [{ id: "si_text", sessionID: BINDING_SESSION_ID, messageID: "si_u", type: "text", text: "search the docs" }]
+  bindingData.part.si_a = [
+    connectorStep("si_docs", "docs", 'MCP server "docs" needs authentication: Sign in required. Sign in from /mcps.'),
+    connectorStep("si_files", "files", 'MCP server "files" is not connected: spawn ENOENT. Reconnect it from /mcps.'),
+  ]
+  delete bindingData.session_status[BINDING_SESSION_ID]
+  try {
+    const { host, engine, sync } = await mountWithEngine(() => solid.createComponent(binding.CodePuppySessionTimeline, {}), { extra })
+    const windowHost = document.createElement("div")
+    document.body.append(windowHost)
+    disposers.push(solidWeb.render(() => solid.createComponent(signInWindow.McpSignInHost, {}), windowHost), () => windowHost.remove())
+    await openAll(host)
+    // 第三方连接器的一步只陈列安全说明(不显示收发内容);「登录」也要在这里。
+    expect(host.querySelector("[data-codepuppy-tool-card][data-tool='docs_search'][data-status='error'] [data-codepuppy-safe-card]")).not.toBeNull()
+    const signIn = () => host.querySelector<HTMLButtonElement>("[data-codepuppy-tool-card][data-tool='docs_search'] [data-codepuppy-connector-sign-in]")
+    for (const end = Date.now() + 1000; !signIn(); await new Promise((resolve) => setTimeout(resolve, 10))) if (Date.now() > end) break
+    expect(signIn()?.textContent, "the failed step of a connector that needs sign-in has no 登录").toBe("登录")
+    // 不是登录问题的失败(连不上)不出「登录」。
+    expect(host.querySelector("[data-codepuppy-tool-card][data-tool='files_search'] [data-codepuppy-connector-sign-in]")).toBeNull()
+    signIn()!.click()
+    for (const end = Date.now() + 5000; !authenticated; await new Promise((resolve) => setTimeout(resolve, 20))) if (Date.now() > end) throw Error(`sign-in did not reach the engine: ${engine.unrouted.join(", ")}`)
+    for (const end = Date.now() + 5000; document.querySelector("[data-stage-oauth]"); await new Promise((resolve) => setTimeout(resolve, 20))) if (Date.now() > end) throw Error("the sign-in window stayed after the connector was signed in")
+    expect(opened).toEqual(["https://auth.example/authorize"])
+    expect(engine.calls.filter((call) => call.path === "/api/integration/mcp_docs/connect/oauth")).toHaveLength(1)
+    // 登好之后(引擎报状态变了)那一步不再要登录。
+    sync.apply(BINDING_DIRECTORY, { type: "mcp.status.changed", properties: { server: "docs" } } as never)
+    for (const end = Date.now() + 2000; signIn(); await new Promise((resolve) => setTimeout(resolve, 20))) if (Date.now() > end) throw Error("登录 stayed after the connector was signed in")
+  } finally {
+    Object.assign(window, { api: previous })
+  }
+}, 15000)
+
 test("video progress updates the existing card with actual coverage and unknown-total bytes", async () => {
   const host = mount()
   const [state, setState] = solidStore.createStore<ToolStateStore>({ status: "running", input: {}, time: { start: 1 }, metadata: { "codepuppy.video.progress": { phase: "transcribing", completed: 60000, total: 3600000, unit: "ms" } } })

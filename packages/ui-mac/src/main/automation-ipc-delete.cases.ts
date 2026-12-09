@@ -33,7 +33,7 @@ import { expect, mock, test } from "bun:test"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import { join } from "node:path"
-import { AUTOMATION_DEFAULTS, type AutomationTask } from "../shared/automation-types"
+import type { AutomationTask } from "../shared/automation-types"
 
 const BASE = "https://cloud.invalid"
 const ROOT = fs.mkdtempSync(join(os.tmpdir(), "codepuppy-963-"))
@@ -521,19 +521,11 @@ test("[复审 2-1] 改名还在等平台时又改了时间 ⇒ 两次都成功,�
   expect(sent.map((x) => (x.body as { name: string }).name)).toEqual(["Renamed", "Renamed"])
 })
 
-test("[复审 2-1] 一行的改动只动那一行:权限改成自动连带换成可写的助手;通知开关不碰权限;任务已删除 ⇒ 不落盘", async () => {
+test("[复审 2-1] 一行的改动只动那一行:通知开关只改通知;任务已删除 ⇒ 不落盘", async () => {
   clearTasks()
   expect(auto.saveAutomation(taskOf("auto-e2", { execution: "local" })).ok).toBe(true)
   expect(await invoke("automations-edit", "auto-e2", { notify: false })).toEqual({ ok: true })
-  let stored = auto.getAutomation("auto-e2")!
-  expect(stored.notify.system).toBe(false)
-  expect(stored.permissionProfile).toBe("readonly")
-  expect(stored.target.agent).toBe(AUTOMATION_DEFAULTS.agent)
-  expect(await invoke("automations-edit", "auto-e2", { permission: "standard" })).toEqual({ ok: true })
-  stored = auto.getAutomation("auto-e2")!
-  expect(stored.permissionProfile).toBe("standard")
-  expect(stored.target).toEqual({ projectDir: ROOT, agent: AUTOMATION_DEFAULTS.agentStandard })
-  expect(stored.notify.system).toBe(false)
+  expect(auto.getAutomation("auto-e2")).toEqual({ ...taskOf("auto-e2", { execution: "local" }), notify: { system: false } })
   expect(((await invoke("automations-edit", "auto-gone", { name: "x" })) as { ok: boolean }).ok).toBe(false)
   expect(onDisk("auto-gone")).toBe(false)
 })

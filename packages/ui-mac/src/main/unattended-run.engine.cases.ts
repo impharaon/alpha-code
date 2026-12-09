@@ -5,7 +5,7 @@ import { parseUnattendedAck } from "./codepuppy-sidecar-messages"
 import { canonicalJsonDigest } from "../../../ext/src/policy/store"
 import { mcpBindingEvidence } from "../../../ext/src/policy/resolver"
 import { afterAll, beforeAll, expect, mock, test } from "bun:test"
-import { readFileSync, readdirSync, writeFileSync } from "node:fs"
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs"
 import { createHash } from "node:crypto"
 import { join } from "node:path"
 import { assertEngineSandboxed, engineSandbox } from "../../test-component/engine-sandbox"
@@ -47,7 +47,7 @@ mock.module("./codepuppy-user-workspace", () => ({ ...userWorkspace, saveVisible
 const { createCodePuppySidecarHost, createHubRequestStages } = await import("./hub-view")
 const { createReloadCoordinator } = await import("./reload-coordinator")
 const { engineClient } = await import("./engine-client")
-const { saveAutomation, getAutomation, readAutomationState } = await import("./codepuppy-automations")
+const { saveAutomation, getAutomation, readAutomationState, automationsRoot } = await import("./codepuppy-automations")
 const { startAutomationScheduler, runAutomationNow } = await import("./automation-scheduler")
 const { initAutomationLlm, llmParseAutomation } = await import("./automation-llm")
 const listeners: Array<(event: { data: unknown }) => void> = []
@@ -253,20 +253,26 @@ test("AC-07 一句话解析需要批准时立即拒绝且明确返回,零 Asked"
   expect(typeof result.ok).toBe("boolean")
 }, 60_000)
 
-test("AC-03 只读拒绝后模型正常收尾,运行仍记失败且保留报告", async () => {
+// owner 2026-12-09「定时任务全部按照 自动 档。」:任务文件里存着的只读 / 请求审批档不再被读取,照自动档运行(`#2000`)。
+test("AC-03 存着只读或请求审批档的任务照自动档运行:默认询问的连接器直接执行,运行成功,零 Asked", async () => {
   await store.removeRecord({ level: "tool", canonical: "mcp:probe:echo" })
-  const job = task("unattended-readonly")
-  job.target.agent = "codepuppy-automation"
-  job.permissionProfile = "readonly"
-  expect(saveAutomation(job).ok).toBe(true)
-  await withoutApproval(() => runAutomationNow(job.id))
-  const record = getAutomation(job.id)!.lastRun!
-  expect(record.status).toBe("failed")
-  expect(record.summary).toBe("这个任务是只读档,不能使用「echo」。")
-  // #2000:运行表那一行据结构化的原因出同一句话,不读 summary 日志串。
-  expect(record.blocked).toEqual({ kind: "denied", reason: "readonly", tool: "echo" })
-  expect(JSON.parse(readFileSync(join(record.runDir!, "status.json"), "utf8")).error).toBe(record.summary)
-  expect(readFileSync(join(record.runDir!, "report.md"), "utf8")).toContain("done")
+  const stored = [
+    { id: "unattended-stored-readonly", agent: "codepuppy-automation", permissionProfile: "readonly" },
+    { id: "unattended-stored-ask", agent: "codepuppy-ask", permissionProfile: "ask" },
+  ]
+  for (const item of stored) {
+    // 照升级前的样子落盘:档位字段原样留在任务文件里,不经保存入口改写。
+    const job = task(item.id)
+    mkdirSync(automationsRoot(), { recursive: true })
+    writeFileSync(join(automationsRoot(), `${item.id}.json`), JSON.stringify({ ...job, target: { ...job.target, agent: item.agent }, permissionProfile: item.permissionProfile }))
+    const before = readFileSync(callLog, "utf8")
+    await withoutApproval(() => runAutomationNow(item.id))
+    const record = getAutomation(item.id)?.lastRun
+    expect([item.id, record?.status]).toEqual([item.id, "ok"])
+    expect(record!.blocked).toBeUndefined()
+    expect(readFileSync(callLog, "utf8")).toBe(`${before}echo\n`)
+    expect((await client.session.get({ sessionID: runSession(record!) })).agent).toBe("codepuppy-automation-standard")
+  }
 }, 60_000)
 
 test("AC-08 来源变化拒绝经过 Code Mode 外层成功终态进入运行记录", async () => {
@@ -472,41 +478,44 @@ for (const outside of ["prompt", "shell"] as const) {
   }, 60_000)
 }
 
-test("AC-03 回合失败仍投影先前拒绝,优先于模型错误", async () => {
-  await store.removeRecord({ level: "tool", canonical: "mcp:probe:echo" })
-  const job = task("unattended-readonly-failed")
-  job.target.agent = "codepuppy-automation"
-  job.permissionProfile = "readonly"
-  job.prompt = `CP-FAIL-AFTER-TOOL ${echo}`
+test("AC-04 回合失败仍投影先前拒绝,优先于模型错误", async () => {
+  writeFileSync(join(directory, ".env"), "TEST_SENTINEL=not-a-secret\n")
+  const job = task("unattended-refused-failed")
+  job.prompt = `CP-FAIL-AFTER-TOOL CP-CALL ${JSON.stringify({ name: "read", args: { path: ".env" } })}`
   expect(saveAutomation(job).ok).toBe(true)
   await withoutApproval(() => runAutomationNow(job.id))
   const record = getAutomation(job.id)!.lastRun!
   expect(record.status).toBe("failed")
-  expect(record.summary).toBe("这个任务是只读档,不能使用「echo」。")
-  expect(record.blocked).toEqual({ kind: "denied", reason: "readonly", tool: "echo" })
+  expect(record.summary).toBe("自动化任务不能使用「read」做这一步。")
+  expect(record.blocked).toEqual({ kind: "denied", reason: "refused", tool: "read" })
   expect(JSON.parse(readFileSync(join(record.runDir!, "status.json"), "utf8")).error).toBe(record.summary)
 }, 60_000)
 
 test("U-3 直接工具的 Tool.Error metadata 落到消息并投影", async () => {
-  const job = task("unattended-direct")
-  job.target.agent = "codepuppy-automation"
-  job.permissionProfile = "readonly"
-  job.prompt = `CP-CALL ${JSON.stringify({ name: "cp_probe", args: {} })}`
-  const before = probe().runs.cp_probe
-  expect(saveAutomation(job).ok).toBe(true)
-  await withoutApproval(() => runAutomationNow(job.id))
-  const record = getAutomation(job.id)!.lastRun!
-  expect(record.status).toBe("failed")
-  expect(record.summary).toBe("这个任务是只读档,不能使用「cp_probe」。")
-  expect(probe().runs.cp_probe).toBe(before)
-  const page = await client.message.list({ sessionID: runSession(record), order: "asc" })
-  const tools = page.data.flatMap((message) =>
-    message.type === "assistant" ? message.content.filter((part) => part.type === "tool") : [],
-  )
-  expect(tools[0]?.state).toMatchObject({
-    status: "error",
-    metadata: { codepuppyUnattendedDenial: { reason: "readonly", tool: "cp_probe" } },
-  })
+  // 自动档放行默认询问的工具;用户在设置里停用的直接工具仍在闸上拒绝(BR-03),拒绝原因随 Tool.Error 的 metadata 落进消息。
+  await store.setRecord({ selector: { level: "tool", canonical: "plugin::cp_probe" }, state: "disabled" } as never)
+  try {
+    const job = task("unattended-direct")
+    job.prompt = `CP-CALL ${JSON.stringify({ name: "cp_probe", args: {} })}`
+    const before = probe().runs.cp_probe
+    expect(saveAutomation(job).ok).toBe(true)
+    await withoutApproval(() => runAutomationNow(job.id))
+    const record = getAutomation(job.id)!.lastRun!
+    expect(record.status).toBe("failed")
+    expect(record.summary).toContain("「cp_probe」需要你先确认")
+    expect(record.blocked).toEqual({ kind: "denied", reason: "needs-confirmation", tool: "cp_probe" })
+    expect(probe().runs.cp_probe).toBe(before)
+    const page = await client.message.list({ sessionID: runSession(record), order: "asc" })
+    const tools = page.data.flatMap((message) =>
+      message.type === "assistant" ? message.content.filter((part) => part.type === "tool") : [],
+    )
+    expect(tools[0]?.state).toMatchObject({
+      status: "error",
+      metadata: { codepuppyUnattendedDenial: { reason: "needs-confirmation", tool: "cp_probe" } },
+    })
+  } finally {
+    await store.removeRecord({ level: "tool", canonical: "plugin::cp_probe" })
+  }
 }, 60_000)
 
 test("AC-05 项目 MCP form 和 URL 补充信息均收到真实 cancel,任务继续", async () => {
@@ -570,7 +579,8 @@ test("无通道时不发 prompt,删空会话并记未就绪,每日计数照旧",
 
 test("投影夹具从上述真实运行消息导出,标注生产源码摘要", async () => {
   const examples = []
-  for (const scenario of ["default", "ask", "readonly", "binding", "env", "subagent", "outside", "direct"]) {
+  // 自动化不再跑只读档(owner 2026-12-09),仓内夹具里的 readonly 样本是那之前的真实捕获。
+  for (const scenario of ["default", "ask", "binding", "env", "subagent", "outside", "direct"]) {
     const record = getAutomation(`unattended-${scenario}`)?.lastRun
     if (!record) continue
     const messages = await client.message.list({ sessionID: runSession(record), order: "asc", limit: 200 })
@@ -601,6 +611,6 @@ test("投影夹具从上述真实运行消息导出,标注生产源码摘要", a
   console.info(
     `1699_MESSAGE_FIXTURE=${JSON.stringify({ provenance: { command: "cd packages/ui-mac && bun test ./src/main/unattended-run.engine.cases.ts", selection: "真实消息中的 assistant 与 idle;真实 form.created 表单", sourceHashes }, examples, forms: capturedForms })}`,
   )
-  expect(examples).toHaveLength(8)
+  expect(examples).toHaveLength(7)
   expect(capturedForms.length).toBeGreaterThanOrEqual(3)
 })

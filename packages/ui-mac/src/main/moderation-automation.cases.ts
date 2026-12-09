@@ -174,6 +174,8 @@ test("定时任务命中:不建会话、不发 prompt,失败摘要落进那次�
   const record = getAutomation("blocked-1")?.lastRun
   expect(record?.status).toBe("failed")
   expect(record?.summary).toContain(MODERATION_BLOCKED_REASON)
+  // `#2000`:运行表那一行据这个结构化原因写「没有通过内容安全审核」,不落到「没能完成」。
+  expect(record?.blocked).toEqual({ kind: "moderation" })
 })
 
 test("反向:未命中的定时任务照常建会话、照常发 prompt", async () => {

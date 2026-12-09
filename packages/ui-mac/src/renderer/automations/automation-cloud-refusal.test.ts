@@ -769,7 +769,7 @@ describe("#1592 AC2:云端任务的手动运行如实标为「在本机试跑」
 })
 
 describe("#1592 AC3:选「云端」时收起云端不看的两项,运行位置下说清云端的运行条件", () => {
-  test("云端 ⇒ 权限 / 完成后通知我不显示,四条条件出现;切回本机 ⇒ 两项连同原值回来", async () => {
+  test("云端 ⇒ 完成后通知我不显示,四条条件出现;切回本机 ⇒ 它连同原值回来", async () => {
     await openCreateForm()
     click(settingRow("完成后通知我").querySelector("input")!)
     await flush()
@@ -785,7 +785,6 @@ describe("#1592 AC3:选「云端」时收起云端不看的两项,运行位置�
     click(segment(zh["codepuppy.auto.execLocal"]))
     await flush()
     expect(text(settingRow("运行位置").querySelector(".s"))).not.toContain("应用关着也按时运行")
-    expect(text(settingRow("权限").querySelector(".ui-select"))).toBe("只读")
     expect(settingRow("完成后通知我").querySelector<HTMLInputElement>("input")!.checked).toBe(false)
   })
 })
@@ -815,8 +814,9 @@ describe("#1592 AC4:云端按 Code Puppy 账户登录状态说明,不按认证�
   })
 })
 
-describe("#1592 AC5:改成「自动」(可改文件)的确认就地完成,不弹系统原生确认框", () => {
-  test("新建:权限选「自动」后点创建 ⇒ 表单内出现确认、还没保存;点「确定」才保存为自动;全程不调 window.confirm", async () => {
+// owner 2026-12-09「定时任务全部按照 自动 档。」:新建与设置都不再选权限,存下的任务不带档位,也没有改成「自动」前的确认。
+describe("#2000 定时任务一律按自动档", () => {
+  test("新建:没有「权限」一行;选「每日总结」模板点创建就直接保存,不出确认,存下的任务不带档位;全程不调 window.confirm", async () => {
     const confirmCalls: string[] = []
     const original = window.confirm
     window.confirm = ((message?: string) => {
@@ -824,67 +824,29 @@ describe("#1592 AC5:改成「自动」(可改文件)的确认就地完成,不弹
       return true
     }) as typeof window.confirm
     try {
-      await openCreateForm()
-      await choose(settingRow("权限"), "自动")
+      await mountAutomations()
+      click(buttonIn(query(".cp-auto-templates"), zh["codepuppy.auto.tplDailyName"]))
+      await flush()
+      expect(findRow("运行位置"), "新建表单没出来").toBeDefined()
+      expect(findRow("权限")?.textContent, "还有「权限」一行").toBeUndefined()
       click(buttonIn(query(".cp-auto-actions"), "创建"))
       await flush()
-
-      const row = query("[data-automation-standard-confirm]")
-      expect(text(row)).toContain("无人值守时可改文件、运行命令")
-      expect(runtime.saveCalls()).toHaveLength(0)
-
-      click(buttonIn(row, "确定"))
       await flush()
+      expect(document.querySelector("[data-automation-standard-confirm]")).toBeNull()
       expect(runtime.saveCalls()).toHaveLength(1)
-      expect(runtime.saveCalls()[0]!.permissionProfile).toBe("standard")
+      const saved = runtime.saveCalls()[0]!
+      expect(saved).not.toHaveProperty("permissionProfile")
+      expect(saved.target).not.toHaveProperty("agent")
       expect(confirmCalls).toEqual([])
     } finally {
       window.confirm = original
     }
   })
 
-  test("新建:点「改回只读」⇒ 权限回到只读,确认收起,不保存", async () => {
-    await openCreateForm()
-    await choose(settingRow("权限"), "自动")
-    click(buttonIn(query(".cp-auto-actions"), "创建"))
-    await flush()
-
-    click(buttonIn(query("[data-automation-standard-confirm]"), "改回只读"))
-    await flush()
-    expect(document.querySelector("[data-automation-standard-confirm]")).toBeNull()
-    expect(text(settingRow("权限").querySelector(".ui-select"))).toBe("只读")
-    expect(runtime.saveCalls()).toHaveLength(0)
-  })
-
-  test("任务详情「设置」:权限改成「自动」⇒ 先就地确认、不保存;「确定」才保存这一项", async () => {
-    await openTask([localTask("auto-perm")], "auto-perm", "设置")
-    await choose(settingRow("权限"), "自动")
-    expect(query("[data-automation-standard-confirm]")).not.toBeNull()
-    expect(runtime.editCalls()).toHaveLength(0)
-    click(buttonIn(query("[data-automation-standard-confirm]"), "确定"))
-    await flush()
-    expect(runtime.editCalls()).toEqual([["auto-perm", { permission: "standard" }]])
-  })
-
-  // 复审 2-2:过去别的行保存时把整份草稿写回 ⇒ 选了「自动」还没确认、去点「完成后通知我」,就把「自动」和可写的助手存进去了,
-  // 确认还在屏幕上。
-  test("任务详情「设置」:选了「自动」还没确认时改别的行 ⇒ 只存那一行,权限不动,确认仍在、权限仍显示「自动」", async () => {
-    await openTask([localTask("auto-perm-draft")], "auto-perm-draft", "设置")
-    await choose(settingRow("权限"), "自动")
-    expect(query("[data-automation-standard-confirm]")).not.toBeNull()
-    click(settingRow("完成后通知我").querySelector("input")!)
-    await flush()
-    await flush()
-    expect(runtime.editCalls()).toEqual([["auto-perm-draft", { notify: false }]])
-    const listed = runtime.listedTask("auto-perm-draft")!
-    expect(listed.permissionProfile).toBe("readonly")
-    expect(listed.target.agent).toBe("codepuppy-automation")
-    expect(query("[data-automation-standard-confirm]"), "确认被别的行的保存收掉了").not.toBeNull()
-    expect(text(settingRow("权限").querySelector(".ui-select"))).toBe("自动")
-    click(buttonIn(query("[data-automation-standard-confirm]"), "确定"))
-    await flush()
-    await flush()
-    expect(runtime.editCalls().at(-1)).toEqual(["auto-perm-draft", { permission: "standard" }])
+  test("任务详情「设置」:没有「权限」一行", async () => {
+    await openTask([localTask("auto-tier")], "auto-tier", "设置")
+    expect(findRow("完成后通知我"), "设置页没出来").toBeDefined()
+    expect(findRow("权限")?.textContent, "还有「权限」一行").toBeUndefined()
   })
 })
 
@@ -929,17 +891,18 @@ describe("#1592 AC6:立即运行与 AI 解析的失败按结构码出文案,原�
     expect(runtime.runNowCalls()).toEqual(["auto-fail"])
   })
 
-  // alpha-code#2000(0.3.5 实机):只读档的「每日站会摘要」被拒在「list_allowed_directories」上,运行记录里只写了「没能完成」。
-  // SPEC-unattended-run-permissions BR-06 / 设计 §4.4:失败的那一步要写明工具名(补充信息写连接器名),文案是规格那一句。
-  // 记录的形状照调度器写的(unattended-run.engine.cases.ts 的 AC-03 / AC-05 断言同一个 `blocked`)。
-  test("#2000 只读档拒绝 / 连接器要补充信息 ⇒ 结果一栏写明是哪一步,不是「没能完成」", async () => {
+  // alpha-code#2000(0.3.5 实机):「每日站会摘要」被拒在「list_allowed_directories」上,运行记录里只写了「没能完成」。
+  // SPEC-unattended-run-permissions BR-06 / 设计 §4.4:失败的那一步要写明工具名(补充信息写连接器名),文案是规格那一句;
+  // 内容安全审核拦下的运行写明没通过审核。记录的形状照调度器写的(unattended-run.engine.cases.ts 的 AC-04 / AC-05、
+  // moderation-automation.cases.ts 断言同一个 `blocked`)。
+  test("#2000 被拒 / 连接器要补充信息 / 没通过内容安全审核 ⇒ 结果一栏写明是哪一步,不是「没能完成」", async () => {
     const history = [
       {
         at: "2026-12-09T04:13:45.566Z",
         status: "failed" as const,
         durationMs: 123548,
-        summary: "这个任务是只读档,不能使用「list_allowed_directories」。",
-        blocked: { kind: "denied" as const, reason: "readonly" as const, tool: "list_allowed_directories" },
+        summary: "自动化任务不能使用「read」做这一步。",
+        blocked: { kind: "denied" as const, reason: "refused" as const, tool: "read" },
       },
       {
         at: "2026-12-08T04:13:45.566Z",
@@ -947,14 +910,21 @@ describe("#1592 AC6:立即运行与 AI 解析的失败按结构码出文案,原�
         summary: "「elicitor」要补充信息,运行时没人能填。",
         blocked: { kind: "elicitation" as const, connector: "elicitor" },
       },
+      {
+        at: "2026-12-07T04:13:45.566Z",
+        status: "failed" as const,
+        summary: "这条任务没有发出去:没有通过内容安全审核。修改任务内容后可以重新运行。",
+        blocked: { kind: "moderation" as const },
+      },
     ]
     await openTask([{ ...localTask("auto-blocked"), lastRun: history[0], history }], "auto-blocked")
     const rows = [...document.querySelectorAll(".cp-auto-page tbody tr")]
-    expect(rows).toHaveLength(2)
+    expect(rows).toHaveLength(3)
     const result = (row: Element) => text(row.querySelectorAll("td")[3])
     // 结果一栏里还有失败行的「重试」。
-    expect(result(rows[0]!)).toBe("这个任务是只读档,不能使用「list_allowed_directories」。重试")
+    expect(result(rows[0]!)).toBe("自动化任务不能使用「read」做这一步。重试")
     expect(result(rows[1]!)).toBe("「elicitor」要补充信息,运行时没人能填。重试")
+    expect(result(rows[2]!)).toBe("这条任务没有发出去:没有通过内容安全审核。修改任务内容后可以重新运行。重试")
   })
 
   test("每个本地动作码在 en 下是英文人话(不含中文),不认识的码回落 undefined", () => {
@@ -993,14 +963,7 @@ describe("#1592 AC7:其余文字与批准稿文案对照表(自动化部分)一�
       "codepuppy.auto.kind.cron": "自定义",
       "codepuppy.auto.cronFormat": "格式：分 时 日 月 周",
       "codepuppy.auto.fPrompt": "执行内容",
-      "codepuppy.auto.fPermission": "权限",
-      "codepuppy.auto.permStandard": "自动",
       "codepuppy.auto.execLocal": "本机",
-      "codepuppy.auto.permNote": "只读：不改文件、不运行命令",
-      "codepuppy.auto.permStandardNote": "可改文件、运行命令，拦截危险命令",
-      "codepuppy.auto.standardConfirm": "无人值守时可改文件、运行命令",
-      "codepuppy.auto.standardConfirmOk": "确定",
-      "codepuppy.auto.standardConfirmRevert": "改回只读",
       "codepuppy.auto.cloudRunTitle": "云端运行",
       "codepuppy.auto.cloudNeedsLogin": "需登录 Code Puppy 账户",
       "codepuppy.auto.runNow": "立即运行",
@@ -1185,13 +1148,15 @@ describe("#1951 运行记录按 target 给入口", () => {
 const OK_RUN = (at: string, durationMs: number, summary = "没有发现问题") => ({ at, status: "ok" as const, durationMs, summary })
 
 describe("#shell-automations 任务详情", () => {
-  test("页头 = 名称 + 周期 · 位置 · 项目 · 权限,右侧启用 / 立即运行 / 更多;三个关键数字;页签 运行记录 / 任务内容 / 设置", async () => {
+  test("页头 = 名称 + 周期 · 位置 · 项目(不写档位),右侧启用 / 立即运行 / 更多;三个关键数字;页签 运行记录 / 任务内容 / 设置", async () => {
     const history = [OK_RUN("2026-12-02T02:00:00", 149_000), { at: "2026-12-01T02:00:00", status: "failed" as const, durationMs: 41_000 }, OK_RUN("2026-11-30T02:00:00", 153_000, "2 个依赖可升级")]
     const task = { ...localTask("auto-dep"), name: "依赖安全巡检", schedule: { kind: "cron" as const, expr: "0 2 * * *" }, history, lastRun: history[0] }
     await openTask([task], "auto-dep")
     const header = query(".cp-auto-page .ui-entity")
     expect(text(header.querySelector("h2"))).toBe("依赖安全巡检")
-    expect(text(header.querySelector(".sub"))).toMatch(/每天.*02:00.*本机.*proj-a.*只读/)
+    expect(text(header.querySelector(".sub"))).toMatch(/每天.*02:00.*本机.*proj-a/)
+    // 定时任务一律按自动档(owner 2026-12-09),页头不再写「只读」「自动」。
+    expect(text(header.querySelector(".sub"))).not.toMatch(/只读|自动/)
     expect(header.querySelector("input[aria-label='启用']")).not.toBeNull()
     expect(text(header.querySelector("[data-automation-run-now]"))).toBe("立即运行")
     expect(header.querySelector("[data-automation-stop]")).toBeNull()
@@ -1359,7 +1324,7 @@ describe("#shell-automations 新建表单", () => {
 })
 
 // [#1908] 自动化页在外壳主区的文档流里:⌘K、结果抽屉这类叠在页上的对话框用 Esc 关闭时,不能连带退出
-// 自动化页;页面自己的内嵌确认(role="alertdialog")由 Esc 只收起确认;新建表单再按一次 Esc 才回到之前看的任务。
+// 自动化页。
 describe("自动化页的 Esc", () => {
   const page = () => document.querySelector('[data-top-level-page="automation"]')
   const escape = (target: EventTarget = document) => {
@@ -1397,28 +1362,17 @@ describe("自动化页的 Esc", () => {
     expect(page()).not.toBeNull()
   })
 
-  test("页面自己的内嵌确认在场时,Esc 只收起确认,没创建的那句话原样留着;再按一次才回到之前看的任务", async () => {
+  test("新建表单里按 Esc 回到之前看的任务,自动化页留着", async () => {
     await openTask([localTask("auto-esc")], "auto-esc")
     click(query("aside[aria-label='自动化'] button[aria-label='新建自动化']"))
     await flush()
     await typeSentence("每天 9 点整理笔记(未创建)")
-    await choose(settingRow("权限"), "自动")
-    click(buttonIn(query(".cp-auto-actions"), "创建"))
-    await flush()
-    expect(document.querySelector("[data-automation-standard-confirm]"), "自动档的内嵌确认没出现").not.toBeNull()
-
-    escape()
-    await flush()
-    expect(document.querySelector("[data-automation-standard-confirm]")).toBeNull()
-    expect(query<HTMLTextAreaElement>(".cp-auto-page textarea").value).toBe("每天 9 点整理笔记(未创建)")
-    expect(text(settingRow("权限").querySelector(".ui-select")), "自动的选择被改回了").toBe("自动")
-    expect(runtime.saveCalls()).toHaveLength(0)
-
     escape()
     await flush()
     expect(document.querySelector(".cp-auto-page textarea")).toBeNull()
     expect(document.querySelector("[data-automation-detail='auto-esc']"), "没有回到之前看的任务").not.toBeNull()
     expect(page()).not.toBeNull()
+    expect(runtime.saveCalls()).toHaveLength(0)
   })
 })
 

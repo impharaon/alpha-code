@@ -40,7 +40,7 @@ import {
   installPackageManagerEnvironment,
 } from "../shared/package-manager-environment"
 import { publishConnectorLaunchHost } from "../../../util/src/codepuppy-connector-launch"
-import { connectorLoopback, createConnectorLaunchSidecarHost } from "./connector-launch-sidecar"
+import { createConnectorLaunchSidecarHost } from "./connector-launch-sidecar"
 // MCP 2026 §4.3:远端技能的同意由 main 持有;引擎只经这一个端口上报观察、读取决定(SkillConsentHost)。
 import { publishSkillConsentHost } from "@opencode/util/codepuppy-skill-consent"
 import { createSkillConsentRequester } from "./skill-consent-message"
@@ -95,7 +95,7 @@ type NodeTlsWithSystemCertificates = typeof tls & {
 
 type ParentPort = {
   postMessage(message: SidecarMessage): void
-  on(event: "message", listener: (event: { data: unknown }) => void): void
+  on(event: "message", listener: (event: { data: unknown; ports: unknown[] }) => void): void
 }
 
 const parentPort = getParentPort()
@@ -111,7 +111,7 @@ const mcpRuntime = serveMcpRuntime({ runtimes: mcpRuntimes, subscribe: onMcpRunt
 parentPort.on("message", (event) => {
   if (execution?.receive(event.data)) return
   if (packageManagerRequester?.receive(event.data)) return
-  if (connectorLaunch?.receive(event.data)) return
+  if (connectorLaunch?.receive(event.data, event.ports)) return // DESIGN-connector-local-reach §4.4: a container start transfers its channel port
   if (skillConsent.receive(event.data)) return
   if (mcpRuntime.receive(event.data)) return
   const parsed = parseSidecarCommand(event.data)
@@ -240,11 +240,10 @@ async function start(command: StartCommand) {
         sidecarGeneration: String(bootstrap.sidecarGeneration),
         launchers: bootstrap.launchers,
         post: (message) => parentPort.postMessage(message),
-        // #2000: only a launch of the installed entry that declares the ports reaches them; every other spawn keeps the fence.
-        loopback: connectorLoopback({
-          snapshot: () => readRuntimeSnapshot(bootstrap.paths.globalRoot),
-          grant: (command, args, ports) => execution?.loopback(command, args, ports),
-        }),
+        // DESIGN-connector-local-reach §4.4: only a launch of the installed entry, as declared, reaches its ports and its app's
+        // endpoints; container entries are run by main. Every other spawn keeps the fence.
+        snapshot: () => readRuntimeSnapshot(bootstrap.paths.globalRoot),
+        floor: (command, args, reach) => execution?.reach(command, args, reach),
       })
       publishConnectorLaunchHost(connectorLaunch.host)
     }

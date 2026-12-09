@@ -1,12 +1,14 @@
 import { expect, test } from "bun:test"
 import { join } from "node:path"
 import { captureFixture, captureStandardFixture, fixtureRoot } from "../../ui-mac/test-fixtures/plugin-helper/fixture"
-import { canonicalJson, convertPluginTree, convertMcpServerDefinition, convertBundledPlugin, decodePluginPackageV2, pluginInstructionDefinition, sha256Hex } from "./index"
+import { canonicalJson, convertPluginTree, convertMcpServerDefinition, convertBundledPlugin, decodePluginPackageV2, pinContainerImages, pluginInstructionDefinition, requiredKernelRevision, sha256Hex } from "./index"
 import type { Json, PluginIdentity, Capture, PluginPackageV2 } from "./index"
 import { manifest } from "../test/fixture"
 import githubRegistry from "../../ui-mac/test-fixtures/plugin-helper/registry/github-registry-version.json"
 import pypiRegistry from "../../ui-mac/test-fixtures/plugin-helper/registry/pypi-registry-version.json"
 import figmaContextRegistry from "../../ui-mac/test-fixtures/plugin-helper/registry/figma-context-registry-version.json"
+import spotdbRegistry from "../../ui-mac/test-fixtures/plugin-helper/registry/spotdb-registry-version.json"
+import apithresholdRegistry from "../../ui-mac/test-fixtures/plugin-helper/registry/apithreshold-registry-version.json"
 import { parseMarkdown } from "./markdown"
 import { ConfigMarkdown } from "../../core/src/config/markdown"
 import parity from "../test/converter-v1-parity.json"
@@ -73,8 +75,9 @@ test("registry secret pointers resolve in the exact sanitized materialized defin
   const local = { ...pypiRegistry.server, packages: pypiRegistry.server.packages.map(pkg => ({ ...pkg,
     environmentVariables: pkg.environmentVariables.map(env => ({ ...env, isSecret: true, value: literal })),
   })) }
+  // The container's variables (`-e NAME=VALUE`, its `-p` dropped so the package is expressible) hold the literal as a secret value.
   const command = { ...githubRegistry.server, remotes: [], packages: githubRegistry.server.packages.map(pkg => ({ ...pkg,
-    runtimeArguments: pkg.runtimeArguments.map(arg => ({ ...arg, isSecret: true, value: literal, variables: {} })),
+    runtimeArguments: pkg.runtimeArguments.filter(arg => arg.name === "-e").map(arg => ({ ...arg, isSecret: true, value: arg.value.split("=")[0] + "=" + literal, variables: {} })),
   })) }
   for (const server of [githubRegistry.server, remote, defaults, variables, local, command]) {
     const original = structuredClone(server)
@@ -90,7 +93,9 @@ test("registry secret pointers resolve in the exact sanitized materialized defin
       expect(value).toContain("{secret:" + need.id + "}")
     }
     expect(converted.package.materialization === "copy" && converted.package.tree[0]).toMatchObject({ bytes: bytes.length, digest: "sha256:" + sha256Hex(bytes) })
-    expect(decodePluginPackageV2(converted.package)).toMatchObject({ ok: true })
+    // A container entry decodes once the install plan pinned its image (any digest here).
+    const images = converted.package.entries.flatMap(entry => entry.kind === "mcp" && entry.transport === "stdio" && entry.container ? [[entry.container.image, "sha256:" + "0".repeat(64)] as const] : [])
+    expect(decodePluginPackageV2(pinContainerImages(converted.package, new Map(images)))).toMatchObject({ ok: true })
     expect(server).toEqual(original)
   }
 })
@@ -106,6 +111,57 @@ test("registry stdio package keeps its package arguments after the package and a
   expect(converted.package.secrets).toMatchObject([{ label: "FIGMA_API_KEY" }])
   expect(entry!.kind === "mcp" && entry!.transport === "stdio" && entry!.environment.FIGMA_API_KEY).toEqual([{ secret: converted.package.secrets[0]!.id }])
   expect(decodePluginPackageV2(converted.package)).toMatchObject({ ok: true })
+})
+
+// DESIGN-connector-local-reach §4.1. Recorded registry records (provenance.json): spotdb 0.1.0 (`environmentVariables` secret),
+// apithreshold 0.1.0 (positional `packageArguments`), GitHub 2.1.0 (an oci package with `-p` and two `-e`); the other shapes are
+// controlled variants of those records (old `pkg.version`, `-v`, `--rm`/`-i`, a named argument with no value).
+test("registry oci packages convert to unpinned container entries that decode once pinned", () => {
+  const source = { kind: "mcp-registry" as const, locator: "https://registry.modelcontextprotocol.io" }
+  const digest = "sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2" as const
+  const convert = (server: unknown) => convertMcpServerDefinition(structuredClone(server) as Json, source, identity)
+  const spotdb = convert(spotdbRegistry.server)
+  const image = "docker.io/aliengiraffe/spotdb:0.1.0"
+  expect(spotdb.package.entries).toEqual([expect.objectContaining({ transport: "stdio", container: { image }, command: [["docker"], [image]], environment: { "X-API-Key": [{ secret: spotdb.package.secrets[0]!.id }] } })])
+  // Unpinned, only a search candidate reads it; the install plan pins it.
+  expect(decodePluginPackageV2(spotdb.package)).toMatchObject({ ok: false })
+  const pinned = pinContainerImages(spotdb.package, new Map([[image, digest]]))
+  expect(decodePluginPackageV2(pinned)).toMatchObject({ ok: true })
+  expect(requiredKernelRevision(pinned)).toBe(7)
+
+  const apithreshold = convert(apithresholdRegistry.server)
+  const api = "ghcr.io/apithreshold/apithreshold:0.1.0"
+  expect(apithreshold.package.entries[0]).toMatchObject({ container: { image: api }, command: [["docker"], [api], ["serve"], ["--transport"], ["stdio"]] })
+  expect(Object.keys((apithreshold.package.entries[0] as { environment: object }).environment)).toEqual(["APITHRESHOLD_LLM_PROVIDER", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "APITHRESHOLD_LICENSE"])
+  expect(decodePluginPackageV2(pinContainerImages(apithreshold.package, new Map([[api, digest]])))).toMatchObject({ ok: true })
+
+  // `-p` (and `-v`) cannot be expressed: no container entry, no secret need from its `{token}`, server.json bytes unchanged.
+  const githubLocal = { ...githubRegistry.server, remotes: [] }
+  const volume = { ...githubLocal, packages: githubLocal.packages.map(pkg => ({ ...pkg, runtimeArguments: pkg.runtimeArguments.map(arg => arg.name === "-p" ? { ...arg, name: "-v", value: "/:/host" } : arg) })) }
+  for (const server of [githubLocal, volume]) {
+    const skipped = convert(server)
+    expect(skipped.package.entries).toEqual([])
+    expect(skipped.package.secrets).toEqual([])
+    expect(skipped.package.diagnostics).toContainEqual(expect.objectContaining({ code: "invalid-definition", message: "Registry definition has no expressible MCP connection" }))
+    expect(new TextDecoder().decode(skipped.replacements.get("server.json")!)).toBe(JSON.stringify(server))
+  }
+  // Without `-p`: each `-e NAME=VALUE` is a container variable; a secret covers only the value and server.json keeps `NAME=`.
+  const variables = convert({ ...githubLocal, packages: githubLocal.packages.map(pkg => ({ ...pkg, runtimeArguments: pkg.runtimeArguments.filter(arg => arg.name !== "-p") })) })
+  const token = variables.package.secrets.find(need => need.label === "token")!
+  expect(variables.package.entries[0]).toMatchObject({ command: [["docker"], ["ghcr.io/github/github-mcp-server:2.1.0"]], environment: { GITHUB_OAUTH_CALLBACK_PORT: ["8085"], GITHUB_PERSONAL_ACCESS_TOKEN: [{ secret: token.id }] } })
+  const materialized = JSON.parse(new TextDecoder().decode(variables.replacements.get("server.json")!))
+  expect(materialized.packages[0].runtimeArguments.map((arg: { value: string }) => arg.value)).toEqual(["GITHUB_OAUTH_CALLBACK_PORT=8085", "GITHUB_PERSONAL_ACCESS_TOKEN={secret:" + token.id + "}"])
+  expect(token.targets).toEqual([{ file: "server.json", pointer: "/packages/0/runtimeArguments/1/value" }])
+
+  // An old record names the version beside an untagged identifier; `-i`/`--rm` repeat the fixed spec; `--stdio` keeps its name.
+  const old = convert({ ...spotdbRegistry.server, packages: spotdbRegistry.server.packages.map(pkg => ({ ...pkg, identifier: "docker.io/aliengiraffe/spotdb", version: "0.1.0",
+    runtimeArguments: [{ type: "named", name: "-i" }, { type: "named", name: "--rm" }], packageArguments: [{ type: "named", name: "--stdio" }, { type: "named", name: "--port", default: "9001" }] })) })
+  expect(old.package.entries[0]).toMatchObject({ container: { image }, command: [["docker"], [image], ["--stdio"], ["--port"], ["9001"]] })
+  for (const runtimeArguments of [[{ type: "positional", value: "--privileged" }], [{ type: "named", name: "--network", value: "host" }], [{ type: "named", name: "--rm", value: "true" }], [{ type: "named", name: "-e", value: "{name}=x", variables: { name: {} } }]]) {
+    const refused = convert({ ...spotdbRegistry.server, packages: spotdbRegistry.server.packages.map(pkg => ({ ...pkg, runtimeArguments })) })
+    expect(refused.package.entries, JSON.stringify(runtimeArguments)).toEqual([])
+    expect(refused.package.secrets).toEqual([])
+  }
 })
 
 test("nested source command names remain raw and round-trip through V2", async () => {

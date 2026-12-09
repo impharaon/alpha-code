@@ -147,7 +147,7 @@ import { mainCloudHttp, archiveFetch, archiveSend, catalogChannelFetch } from ".
 import { setMainOutboundFetch, electronMainOutboundFetch } from "./main-outbound"
 import { upstreamProxyDecision } from "./network-egress-upstream"
 import { SIDECAR_EGRESS_NO_PROXY } from "./sidecar-env"
-import { SIDECAR_SERVICE_NAME, refreshConfiguredEgressDestinations, refreshSidecarProxyEnvironment } from "./server"
+import { SIDECAR_SERVICE_NAME, refreshConfiguredEgressDestinations, refreshSidecarProxyEnvironment, releaseOwnedContainers, sweepLeftoverContainers } from "./server"
 import { startMemorySampler } from "./memory-sampler"
 import { setCatalogChannelDefaultFetch } from "./catalog-channels"
 import { initModerationKeywords, notifyModerationAuthChanged } from "./moderation-keywords"
@@ -741,7 +741,8 @@ const main = Effect.gen(function* () {
     if (selfHealTimer) clearTimeout(selfHealTimer)
     if (quitReady) return
     event.preventDefault()
-    quitCleanup ??= stopSidecars().then(() => { quitReady = true; app.quit() }, (error) => {
+    // DESIGN-connector-local-reach §4.4: connector containers this main started go with it (bounded; leftovers are swept next start).
+    quitCleanup ??= stopSidecars().then(releaseOwnedContainers).then(() => { quitReady = true; app.quit() }, (error) => {
       writeLog("utility", "application child cleanup failed", { error: String(error) }, "error")
       quitCleanup = undefined
     })
@@ -1460,6 +1461,8 @@ const main = Effect.gen(function* () {
         connectorWorkspace,
         fenceRun: fenceWorkspaces, // INT-safety R3: this run's writable history carries into the next generation
       })
+      // DESIGN-connector-local-reach C-7: connector containers a crashed run left behind go once the boot generation is up.
+      void spawning.then(() => sweepLeftoverContainers()).catch((error: unknown) => logger.warn(`container: startup sweep failed: ${String(error)}`))
       void spawning.then(
         () =>
           markStartupTimeline("main.sidecar.boot.fork.end", {

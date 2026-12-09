@@ -536,7 +536,7 @@ function requestWhat(
     // BR-10:助手发起的安装 —— Code Puppy 随附的安装工具,卡上只写要装的名称与真实来源(不写工具、编号或组件清单)。
     const install = tool?.source === "builtin" ? installSubjectOf(request) : undefined
     if (install) return { verb: "codepuppy.permission.verbInstall", line: { title: install.name, detail: t(install.sourceKey) }, delegate: false, provenance: t(install.sourceKey), remote: false, install,
-      ...(install.connects.length ? { connects: install.connects.map((line) => t("codepuppy.permission.installConnects", { name: line.name, ports: line.ports.join(currentLocale() === "zh" || currentLocale() === "zht" ? "、" : ", ") })) } : {}) }
+      ...(install.connects.length ? { connects: install.connects.map(installConnectsLine) } : {}) }
     const source = tool ? t(PROVENANCE_SOURCE_KEYS[tool.source]) : ""
     const remote = tool?.location.kind === "remote"
     const detail = tool ? (tool.location.kind === "remote" ? `${source} · ${tool.location.host}` : source) : ""
@@ -564,7 +564,14 @@ function requestWhat(
 }
 
 type InstallKind = "mcp" | "skill" | "agent" | "plugin"
-type InstallSubjectView = { name: string; sourceKey: I18nKey; kind?: InstallKind; contents: string[]; needs: string[]; connects: { name: string; ports: number[] }[] }
+type InstallConnectsView = { kind: "ports"; name: string; ports: number[] } | { kind: "app"; name: string } | { kind: "container"; image: string }
+type InstallSubjectView = { name: string; sourceKey: I18nKey; kind?: InstallKind; contents: string[]; needs: string[]; connects: InstallConnectsView[] }
+/** One card line per kind (DESIGN-connector-local-reach §4.2); a container image is shown without its digest. */
+function installConnectsLine(line: InstallConnectsView): string {
+  if (line.kind === "app") return t("codepuppy.permission.installConnectsApp", { name: line.name })
+  if (line.kind === "container") return t("codepuppy.permission.installRunsContainer", { image: line.image.replace(/@sha256:[0-9a-f]+$/, "") })
+  return t("codepuppy.permission.installConnects", { name: line.name, ports: line.ports.join(currentLocale() === "zh" || currentLocale() === "zht" ? "、" : ", ") })
+}
 const INSTALL_TITLE_KEYS: Record<InstallKind, I18nKey> = {
   mcp: "codepuppy.permission.installTitleMcp",
   skill: "codepuppy.permission.installTitleSkill",
@@ -602,11 +609,13 @@ function installSubjectOf(request: PermissionV2Request): InstallSubjectView | un
   ]
   // #2000:目录包写明了出品方 ⇒「来源」写出品方(Code Puppy / 官方上游 / 第三方社区);没写 ⇒ 仍是来源本身(定制中心等)。
   const publisherKey = typeof install?.publisher === "string" && Object.hasOwn(INSTALL_PUBLISHER_KEYS, install.publisher) ? INSTALL_PUBLISHER_KEYS[install.publisher as keyof typeof INSTALL_PUBLISHER_KEYS] : undefined
-  const connects = (Array.isArray(install?.connects) ? install.connects : []).flatMap((value) => {
+  const connects = (Array.isArray(install?.connects) ? install.connects : []).flatMap((value): InstallConnectsView[] => {
     const line = errorRecord(value)
     const target = typeof line?.name === "string" && line.name.trim() ? line.name : undefined
+    if (line?.kind === "app") return target ? [{ kind: "app", name: target }] : []
+    if (line?.kind === "container") return typeof line.image === "string" && line.image.trim() ? [{ kind: "container", image: line.image }] : []
     const ports = Array.isArray(line?.ports) && line.ports.length && line.ports.every((port) => Number.isSafeInteger(port) && port >= 1 && port <= 65535) ? (line.ports as number[]) : undefined
-    return target && ports ? [{ name: target, ports }] : []
+    return line?.kind === "ports" && target && ports ? [{ kind: "ports", name: target, ports }] : []
   })
   return { name, sourceKey: publisherKey ?? sourceKey, ...(kind ? { kind } : {}), contents, needs, connects }
 }

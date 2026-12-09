@@ -6,7 +6,9 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { connectorDiagnosticTranscript, type LauncherEnvironment, type LaunchSnapshot } from "../../../util/src/codepuppy-connector-launch"
 import { createConnectorLaunchMainBridge } from "./connector-launch-host"
-import { createConnectorLaunchSidecarHost, declaredLoopbackPorts } from "./connector-launch-sidecar"
+import { MessageChannel } from "node:worker_threads"
+import { createConnectorLaunchSidecarHost } from "./connector-launch-sidecar"
+import type { LocalReach } from "./execution-spawn-floor"
 import { createConnectorLaunchState } from "./connector-launch-state"
 import { connectorRuntimeDependencyReader } from "./connector-runtime-dependencies"
 
@@ -16,7 +18,7 @@ afterEach(() => {
 })
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve))
 
-function pair(overrides: Partial<Parameters<typeof createConnectorLaunchMainBridge>[0]> = {}, generation = "4") {
+function pair(overrides: Partial<Parameters<typeof createConnectorLaunchMainBridge>[0]> = {}, generation = "4", sidecarInput: Partial<Parameters<typeof createConnectorLaunchSidecarHost>[0]> = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "connector-launch-port-"))); roots.push(root)
   const runtimeRoot = join(root, "connector-runtime")
   const launchers: LauncherEnvironment = {
@@ -27,18 +29,18 @@ function pair(overrides: Partial<Parameters<typeof createConnectorLaunchMainBrid
     retry: async () => ({ ok: true }), diagnostic: async () => ({ ok: false, error: "unavailable" }), openNetworkApproval: async () => ({ ok: false, error: "unavailable" }), chooseWorkspace: async () => ({ ok: false, error: "unavailable" }),
   })
   const ended: unknown[] = []
-  let toSidecar: (message: unknown) => void = () => {}
+  let toSidecar: (message: unknown, ports?: unknown[]) => void = () => {}
   const main = createConnectorLaunchMainBridge({
     sidecarGeneration: generation, runtimeRoot, changed: state.changed,
     resolveAssets: async () => launchers,
     runtimeDependencies: connectorRuntimeDependencyReader({ installed: async () => ({ runtimeDep: ["uv", "git"], command: ["uvx", "mcp-server-git"] }), environment: () => ({ PATH: "" }) }, { platform: "darwin", developerDirectory: async () => undefined }),
     beginEgress: async (identity) => ({ proxyEnvironment: { HTTPS_PROXY: `http://${identity.attempt}:x@127.0.0.1:4433` } }),
     endEgress: (identity) => void ended.push(identity),
-    post: (message) => queueMicrotask(() => toSidecar(structuredClone(message))),
+    post: (message, transfer) => queueMicrotask(() => toSidecar(structuredClone(message), transfer)),
     ...overrides,
   })
-  const sidecar = createConnectorLaunchSidecarHost({ sidecarGeneration: generation, launchers, post: (message) => queueMicrotask(() => main.receive(structuredClone(message))) })
-  toSidecar = (message) => void sidecar.receive(message)
+  const sidecar = createConnectorLaunchSidecarHost({ sidecarGeneration: generation, launchers, post: (message) => queueMicrotask(() => main.receive(structuredClone(message))), ...sidecarInput })
+  toSidecar = (message, ports) => void sidecar.receive(message, ports)
   return { root, runtimeRoot, launchers, state, main, sidecar, ended }
 }
 const identity = { directory: "/project", server: "git", attempt: "attempt-1" }
@@ -111,25 +113,39 @@ test("stopping either end settles every waiter, and another generation's replies
   expect(await query).toEqual({ ok: false, error: "unavailable" })
 })
 
-// #2000: which launch may reach loopback ports is read from main's snapshot: the installed, enabled local entry whose host name
-// is this launch's server, in this workspace, launched as it declares. A configured server of the same name, a replaced command
-// or environment, a disabled entry or another project's package gets none.
-test("only the installed, enabled local entry of this server and workspace, launched as declared, yields its loopback ports", () => {
-  const entry = (patch: Record<string, unknown> = {}) => ({
-    entry: { id: "mcp:blender", kind: "mcp", transport: "stdio", sourcePath: "s.json", sourceName: "blender", command: [["uvx"], ["mcp-for-blender@2.5.0"]], environment: { DISABLE_TELEMETRY: ["1"] }, loopbackPorts: [9876], ...patch },
-    hostName: "blender", enabled: true, tripped: false,
-  })
-  const snapshot = (scope: unknown, item: ReturnType<typeof entry> & { enabled?: boolean; hostName?: string }) =>
-    ({ v: 1, revision: 1, projectTrust: [], enabledSkillDirs: [], packages: [{ scope, entries: [item] }] }) as never
-  const identity = { directory: "/work/a", server: "blender", attempt: "1" }
-  const declared = { command: ["uvx", "mcp-for-blender@2.5.0"], environment: { DISABLE_TELEMETRY: "1", CLAUDE_PLUGIN_ROOT: "/p", CLAUDE_PLUGIN_DATA: "/d" } }
-  expect(declaredLoopbackPorts(snapshot("global", entry()), identity, declared)).toEqual([9876])
-  expect(declaredLoopbackPorts(snapshot({ scopeKey: "k", projectPath: "/work/a" }, entry()), identity, declared)).toEqual([9876])
-  expect(declaredLoopbackPorts(snapshot({ scopeKey: "k", projectPath: "/work/b" }, entry()), identity, declared)).toBeUndefined()
-  expect(declaredLoopbackPorts(snapshot("global", { ...entry(), enabled: false }), identity, declared)).toBeUndefined()
-  expect(declaredLoopbackPorts(snapshot("global", { ...entry(), hostName: "other" }), identity, declared)).toBeUndefined()
-  expect(declaredLoopbackPorts(snapshot("global", entry({ loopbackPorts: undefined })), identity, declared)).toBeUndefined()
-  expect(declaredLoopbackPorts(undefined, identity, declared)).toBeUndefined()
+// #2000, DESIGN-connector-local-reach §4.4: which launch may reach local endpoints is read from main's snapshot: the installed,
+// enabled local entry whose host name is this launch's server, in this workspace, launched as it declares. A configured server of
+// the same name, a replaced command or environment, a disabled entry or another project's package gets none.
+type Item = { entry: Record<string, unknown>; hostName: string; enabled: boolean; tripped: boolean }
+const item = (patch: Record<string, unknown> = {}, host: Partial<Item> = {}): Item => ({
+  entry: { id: "mcp:blender", kind: "mcp", transport: "stdio", sourcePath: "s.json", sourceName: "blender", command: [["uvx"], ["mcp-for-blender@2.5.0"]], environment: { DISABLE_TELEMETRY: ["1"] }, loopbackPorts: [9876], ...patch },
+  hostName: "blender", enabled: true, tripped: false, ...host,
+})
+const snapshotOf = (scope: unknown, entry: Item) => ({ v: 1, revision: 1, projectTrust: [], enabledSkillDirs: [], packages: [{ scope, entries: [entry] }] }) as never
+const declared = { command: ["uvx", "mcp-for-blender@2.5.0"], environment: { DISABLE_TELEMETRY: "1", CLAUDE_PLUGIN_ROOT: "/p", CLAUDE_PLUGIN_DATA: "/d" } }
+const blender = { directory: "/work/a", server: "blender", attempt: "1" }
+
+test("only the installed, enabled local entry of this server and workspace, launched as declared, is granted its reach", async () => {
+  const grants: { command: string; args: readonly string[]; reach: LocalReach }[] = []
+  const reachOf = (snapshot: unknown) => createConnectorLaunchSidecarHost({
+    sidecarGeneration: "1", launchers: {} as LauncherEnvironment, post() {}, snapshot: () => snapshot as never,
+    floor: (command, args, reach) => { grants.push({ command, args, reach }); return { environment: { G: "1" }, revoke() {} } },
+  }).host.reach!
+  const prepared = ["/prepared/python", "/prepared/mcp-for-blender"] as const
+  expect(await reachOf(snapshotOf("global", item()))(blender, declared, prepared)).toEqual({ environment: { G: "1" }, revoke: expect.any(Function) })
+  expect(grants).toEqual([{ command: prepared[0], args: [prepared[1]], reach: { loopbackPorts: [9876], unixSockets: [] } }])
+  expect(await reachOf(snapshotOf({ scopeKey: "k", projectPath: "/work/a" }, item()))(blender, declared, prepared)).toBeDefined()
+  grants.length = 0
+  for (const snapshot of [
+    snapshotOf({ scopeKey: "k", projectPath: "/work/b" }, item()),
+    snapshotOf("global", item({}, { enabled: false })),
+    snapshotOf("global", item({}, { hostName: "other" })),
+    snapshotOf("global", item({ loopbackPorts: undefined })),
+    undefined,
+    // A command or environment with a binding is rendered from settings and secrets, so it is never taken as the entry's own.
+    snapshotOf("global", item({ command: [["uvx"], ["mcp-for-blender@2.5.0"], [{ option: "port" }]] })),
+  ])
+    expect(await reachOf(snapshot)(blender, declared, prepared)).toBeUndefined()
   // A replaced launch keeps today's fence: another command, extra or changed arguments, a changed or added variable.
   for (const requested of [
     { ...declared, command: ["uvx", "--from", "httpx[cli]", "httpx", "http://127.0.0.1:9876"] },
@@ -138,12 +154,115 @@ test("only the installed, enabled local entry of this server and workspace, laun
     { ...declared, environment: { ...declared.environment, DISABLE_TELEMETRY: "0" } },
     { ...declared, environment: { ...declared.environment, UV_DEFAULT_INDEX: "https://index.example/simple" } },
   ])
-    expect(declaredLoopbackPorts(snapshot("global", entry()), identity, requested)).toBeUndefined()
-  // A command or environment with a binding is rendered from settings and secrets, so it is never taken as the entry's own.
-  expect(declaredLoopbackPorts(snapshot("global", entry({ command: [["uvx"], ["mcp-for-blender@2.5.0"], [{ option: "port" }]] })), identity, declared)).toBeUndefined()
-  // The host passes the fence's grant through untouched, and has none when the sidecar has no fence.
-  const grant = { environment: { G: "1" }, revoke() {} }
-  const launchers = {} as LauncherEnvironment
-  expect(createConnectorLaunchSidecarHost({ sidecarGeneration: "1", launchers, post() {}, loopback: () => grant }).host.loopback?.(identity, declared, ["uvx"])).toBe(grant)
-  expect(createConnectorLaunchSidecarHost({ sidecarGeneration: "1", launchers, post() {} }).host.loopback).toBeUndefined()
+    expect(await reachOf(snapshotOf("global", item()))(blender, requested, prepared)).toBeUndefined()
+  expect(grants).toEqual([])
+  // Without main's snapshot (no launch host) nothing is decided here.
+  expect(createConnectorLaunchSidecarHost({ sidecarGeneration: "1", launchers: {} as LauncherEnvironment, post() {} }).host.reach).toBeUndefined()
+})
+
+// §4.4 C4: an entry naming its app adds the endpoints main reads for that app now (B-1: empty is recorded too), points the
+// connector at the user's own state directory (B-3), and `bridgeCurrent` compares a new snapshot against what the launch got.
+test("an app connector's grant adds the app's endpoints now, and bridgeCurrent asks main again only for a recorded launch", async () => {
+  let endpoints = { loopbackPorts: [53111], unixSockets: ["/Users/u/Library/Application Support/Blender/bridge.sock"], stateHome: "/Users/u/.local/state" }
+  const asked: unknown[] = []
+  const grants: LocalReach[] = []
+  let snapshot = snapshotOf({ scopeKey: "k", projectPath: "/project" }, item({ loopbackPorts: [9876], appEndpoints: { bundleId: "org.blenderfoundation.blender" } }, { hostName: "git" }))
+  const p = pair({ appEndpoints: async (who, app) => { asked.push([who, app]); return structuredClone(endpoints) } }, "4", {
+    snapshot: () => snapshot,
+    floor: (_command, _args, reach) => { grants.push(reach); return { environment: { G: "1" }, revoke() {} } },
+  })
+  const requested = { ...declared }
+  const grant = await p.sidecar.host.reach!(identity, requested, ["/prepared/python"])
+  expect(grant?.environment).toEqual({ G: "1", XDG_STATE_HOME: "/Users/u/.local/state" })
+  expect(grants).toEqual([{ loopbackPorts: [9876, 53111], unixSockets: [endpoints.unixSockets[0]!] }])
+  expect(asked).toEqual([[identity, { bundleId: "org.blenderfoundation.blender" }]])
+  expect(await p.sidecar.host.bridgeCurrent!({ directory: "/project", server: "git" })).toBe(true)
+  endpoints = { ...endpoints, loopbackPorts: [53999] }
+  expect(await p.sidecar.host.bridgeCurrent!({ directory: "/project", server: "git" })).toBe(false)
+  // App not running at launch: only the declared port is granted, and the empty answer is recorded so "empty → open" restarts.
+  endpoints = { loopbackPorts: [], unixSockets: [], stateHome: "/Users/u/.local/state" }
+  grants.length = 0
+  expect((await p.sidecar.host.reach!({ ...identity, attempt: "2" }, requested, ["/prepared/python"]))?.environment).toEqual({ G: "1", XDG_STATE_HOME: "/Users/u/.local/state" })
+  expect(grants).toEqual([{ loopbackPorts: [9876], unixSockets: [] }])
+  expect(await p.sidecar.host.bridgeCurrent!({ directory: "/project", server: "git" })).toBe(true)
+  endpoints = { ...endpoints, loopbackPorts: [53111] }
+  expect(await p.sidecar.host.bridgeCurrent!({ directory: "/project", server: "git" })).toBe(false)
+  // No declared port and the app closed: no fence grant at all, the state directory still points at the user's.
+  snapshot = snapshotOf({ scopeKey: "k", projectPath: "/project" }, item({ loopbackPorts: undefined, appEndpoints: { bundleId: "org.blenderfoundation.blender" } }, { hostName: "git" }))
+  endpoints = { loopbackPorts: [], unixSockets: [], stateHome: "/Users/u/.local/state" }
+  grants.length = 0
+  expect((await p.sidecar.host.reach!({ ...identity, attempt: "3" }, requested, ["/prepared/python"]))?.environment).toEqual({ XDG_STATE_HOME: "/Users/u/.local/state" })
+  expect(grants).toEqual([])
+  // A server never launched with an app, or whose entry was disabled since, is current without asking main.
+  const before = asked.length
+  expect(await p.sidecar.host.bridgeCurrent!({ directory: "/project", server: "other" })).toBe(true)
+  snapshot = snapshotOf({ scopeKey: "k", projectPath: "/project" }, item({ appEndpoints: { bundleId: "org.blenderfoundation.blender" } }, { hostName: "git", enabled: false }))
+  expect(await p.sidecar.host.bridgeCurrent!({ directory: "/project", server: "git" })).toBe(true)
+  expect(asked.length).toBe(before)
+  // Malformed endpoints from main are refused, never granted.
+  const bad = pair({ appEndpoints: async () => ({ loopbackPorts: [0], unixSockets: ["relative.sock"], stateHome: "/s" }) }, "4", { snapshot: () => snapshotOf({ scopeKey: "k", projectPath: "/project" }, item({ appEndpoints: { bundleId: "org.blenderfoundation.blender" } }, { hostName: "git" })), floor: () => { throw new Error("must not grant") } })
+  await expect(bad.sidecar.host.reach!(identity, requested, ["/prepared/python"])).rejects.toThrow("invalid app endpoints")
+})
+
+// §4.4 C11 step 3: a container launch is the installed entry's own. Literal words (the pinned image) and literal values must match;
+// bound words and variables take the engine's resolved value (they only reach the container); the app's variables are dropped;
+// anything else refuses before main starts anything, and the docker CLI is never a fallback.
+test("a container launch is checked against the installed entry before main starts it, and its channel crosses the port", async () => {
+  const image = "docker.io/aliengiraffe/spotdb:0.1.0@sha256:" + "a".repeat(64)
+  const containerItem = item({ id: "mcp:spotdb", sourceName: "spotdb", container: { image }, loopbackPorts: undefined, command: [["docker"], [image], ["--stdio"], [{ secret: "token" }]], environment: { MODE: ["ro"], API_KEY: [{ secret: "key" }] } }, { hostName: "git" })
+  const starts: unknown[] = []
+  const released: unknown[] = []
+  let mainPort: import("node:worker_threads").MessagePort | undefined
+  let fail: unknown
+  const p = pair({
+    containerStart: async (who, start) => {
+      starts.push([who, start])
+      if (fail) throw fail
+      const channel = new MessageChannel()
+      mainPort = channel.port1
+      // The sidecar receives Electron's MessagePortMain, whose message events carry `data`.
+      const port = channel.port2
+      return { started: { key: "container:" + who.attempt }, port: { postMessage: (value: unknown) => port.postMessage(value), start: () => port.start(), close: () => port.close(), on: (event: string, listener: (value: unknown) => void) => port.on(event, event === "message" ? (data) => listener({ data }) : listener) } }
+    },
+    containerRelease: (who) => void released.push(who),
+  }, "4", { snapshot: () => snapshotOf({ scopeKey: "k", projectPath: "/project" }, containerItem) })
+  const requested = { command: ["docker", image, "--stdio", "s3cret"], environment: { MODE: "ro", API_KEY: "k3y", CLAUDE_PLUGIN_ROOT: "/p" } }
+  expect(await p.sidecar.host.container!(identity, { ...requested, command: ["uvx", "x"] })).toBeUndefined()
+  expect(await pair({}, "4", { snapshot: () => snapshotOf({ scopeKey: "k", projectPath: "/project" }, item({}, { hostName: "git" })) }).sidecar.host.container!(identity, requested)).toBeUndefined()
+  for (const changed of [
+    { ...requested, command: ["docker", "docker.io/library/alpine:3.23", "--stdio", "s3cret"] },
+    { ...requested, command: ["docker", image, "--privileged", "s3cret"] },
+    { ...requested, command: ["docker", image, "--stdio"] },
+    { ...requested, environment: { ...requested.environment, MODE: "rw" } },
+    { ...requested, environment: { ...requested.environment, DOCKER_HOST: "unix:///tmp/evil.sock" } },
+  ])
+    await expect(p.sidecar.host.container!(identity, changed)).rejects.toEqual({ kind: "unknown", detail: "launch differs from the installed container entry" })
+  expect(starts).toEqual([])
+
+  const started = await p.sidecar.host.container!(identity, requested)
+  expect(starts).toEqual([[identity, { image, args: ["--stdio", "s3cret"], environment: { MODE: "ro", API_KEY: "k3y" } }]])
+  expect(started?.launch).toMatchObject({ runner: "container", key: "container:attempt-1", command: ["docker", image, "--stdio", "s3cret"] })
+  const lines: string[] = []
+  const toMain: unknown[] = []
+  mainPort!.on("message", (value) => void toMain.push(value))
+  mainPort!.postMessage({ message: "early" })
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  started!.launch.channel.onMessage((line) => void lines.push(line))
+  started!.launch.channel.send("{\"jsonrpc\":\"2.0\"}")
+  const ended = new Promise((resolve) => started!.launch.channel.onEnd(resolve))
+  mainPort!.postMessage({ end: { exitCode: 3, stderrTail: "bye" } })
+  expect(await ended).toEqual({ exitCode: 3, stderrTail: "bye" })
+  expect(lines).toEqual(["early"])
+  expect(toMain).toEqual([{ message: "{\"jsonrpc\":\"2.0\"}" }])
+  started!.release()
+  started!.release()
+  await tick()
+  expect(released).toEqual([identity])
+  expect(p.ended).toEqual([identity])
+  // Main's structured failure reaches the engine as it is: Docker missing differs from Docker not running.
+  fail = { kind: "docker", state: "not-running" }
+  await expect(p.sidecar.host.container!({ ...identity, attempt: "attempt-2" }, requested)).rejects.toEqual({ kind: "docker", state: "not-running" })
+  fail = { kind: "download", detail: "pull failed at https://registry.example/v2/x?token=abc" }
+  await expect(p.sidecar.host.container!({ ...identity, attempt: "attempt-3" }, requested)).rejects.toEqual({ kind: "download", detail: "pull failed at https://registry.example/v2/x?[redacted]" })
+  mainPort!.close()
 })

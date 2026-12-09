@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import lsp from "../test/plugin-package-lsp-description.v1.json"
-import { KERNEL_REVISION, TARGET_PLATFORMS, canonicalJson, canonicalJsonBytes, decodePluginPackageV2, installedExecutables, installedPackageTree, pluginTreeDigest, requiredKernelRevision, renderPluginText, sha256Hex, targetPlatformOf, validConnectorSetup, validPluginTree } from "./index"
+import { KERNEL_REVISION, TARGET_PLATFORMS, canonicalJson, canonicalJsonBytes, containerCommand, decodePluginPackageV2, installedExecutables, installedPackageTree, parseImageReference, pinContainerImages, pluginTreeDigest, requiredKernelRevision, renderPluginText, sha256Hex, targetPlatformOf, validConnectorApp, validConnectorSetup, validPluginTree } from "./index"
 import type { CopiedPluginPackage, TreeNode } from "./index"
 import { manifest, nativeFile, nativeManifest } from "../test/fixture"
 import samples from "../test/official-cloud-samples.json"
@@ -73,6 +73,7 @@ test.each([
   { transport: "stdio", field: "cwd", value: ["workdir"] },
   { transport: "stdio", field: "loopbackPorts", value: [9876] },
   { transport: "stdio", field: "setup", value: { finalStep: "Enable the add-on." } },
+  { transport: "stdio", field: "appEndpoints", value: { bundleId: "org.blenderfoundation.blender" } },
   { transport: "stdio", field: "timeoutMs", value: 1000 },
   { transport: "stdio", field: "timeouts", value: { startupMs: 1000 } },
   { transport: "http", field: "timeoutMs", value: 1000 },
@@ -313,7 +314,7 @@ test("revision and ownership inspect Text slots across entry kinds without inter
 
 test("requiredKernelRevision computes the feature minimum independently of declared revision", () => {
   const value = manifest()
-  expect(KERNEL_REVISION).toBe(6)
+  expect(KERNEL_REVISION).toBe(7)
   expect(requiredKernelRevision(value)).toBe(1)
   expect(requiredKernelRevision({ ...value, requires: { kernelRevision: 99 } })).toBe(1)
   const dbhub = dbhubV2
@@ -394,8 +395,85 @@ test("setup: app, add-on and the user's last step on a local connector, revision
   expect(codes(samplePackage({ ...remote, setup: { finalStep } }))).toContain("unknown-field")
 })
 
+// Revision 7 (DESIGN-connector-local-reach §4.1): a local connector names the Mac app whose open endpoints it reaches, by bundle
+// identifier only. The real sample is Blender's (P-27); a package carries no app name.
+test("appEndpoints: one bundle identifier on a local connector, revision 7; names, paths and unknown keys are refused", () => {
+  const local = { kind: "mcp", transport: "stdio", command: [["uvx"], ["frugal-blender-mcp==0.1.0"]], environment: {} }
+  for (const appEndpoints of [{ bundleId: "org.blenderfoundation.blender" }, { bundleId: "com.google.Chrome" }, { bundleId: "com.example.my-app" }]) {
+    const decoded = decodePluginPackageV2(samplePackage({ ...local, appEndpoints, loopbackPorts: [9876], setup: { finalStep: "Click Start bridge in Blender." } }))
+    expect(decoded.ok).toBe(true)
+    if (!decoded.ok) throw Error("Expected a local connector with appEndpoints")
+    expect(decoded.value.entries[0]).toMatchObject({ appEndpoints })
+    expect(requiredKernelRevision(decoded.value)).toBe(7)
+    expect(validConnectorApp(appEndpoints)).toBe(true)
+  }
+  for (const appEndpoints of [{}, null, "org.blenderfoundation.blender", { bundleId: "Blender" }, { bundleId: "/Applications/Blender.app" }, { bundleId: "org..blender" },
+    { bundleId: "org.blender foundation.blender" }, { bundleId: "org.blender." }, { bundleId: "a." + "b".repeat(254) }, { bundleId: 1 }]) {
+    expect(codes(samplePackage({ ...local, appEndpoints }))).toContain("schema")
+    expect(validConnectorApp(appEndpoints)).toBe(false)
+  }
+  const named = decodePluginPackageV2(samplePackage({ ...local, appEndpoints: { bundleId: "org.blenderfoundation.blender", name: "Blender" } }))
+  expect(named.ok ? [] : named.errors.map(error => [error.code, error.path])).toContainEqual(["unknown-field", "/entries/0/appEndpoints/name"])
+  expect(validConnectorApp({ bundleId: "org.blenderfoundation.blender", name: "Blender" })).toBe(false)
+  const remote = { kind: "mcp", transport: "http", url: ["https://example.test/mcp"], headers: {} }
+  expect(codes(samplePackage({ ...remote, appEndpoints: { bundleId: "org.blenderfoundation.blender" } }))).toContain("unknown-field")
+})
+
+// Revision 7 (§4.1): a container connector is one digest-pinned image; its command is `docker`, that image, then image arguments.
+// Image from the registry record ai.aliengiraffe/spotdb 0.1.0 (P-10); the digest is the one Docker pulled for alpine:3.23 (P-21).
+test("container: a pinned image, docker and the image as its first words, image arguments after them, revision 7", () => {
+  const digest = "sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2"
+  const image = "docker.io/aliengiraffe/spotdb:0.1.0@" + digest
+  const container = { kind: "mcp", transport: "stdio", container: { image }, command: containerCommand({ image }, [["serve"], ["--transport"], [{ option: "transport" }]]),
+    environment: { "X-API-Key": [{ secret: "X-API-Key" }], DOCKER_HOST: ["unix:///elsewhere.sock"] } }
+  const decoded = decodePluginPackageV2(samplePackage(container, "X-API-Key"))
+  expect(decoded.ok).toBe(true)
+  if (!decoded.ok) throw Error("Expected a container connector")
+  expect(decoded.value.entries[0]).toMatchObject({ container: { image }, command: [["docker"], [image], ["serve"], ["--transport"], [{ option: "transport" }]] })
+  expect(requiredKernelRevision(decoded.value)).toBe(7)
+  for (const entry of [
+    { ...container, container: { image: "docker.io/aliengiraffe/spotdb:0.1.0" }, command: containerCommand({ image: "docker.io/aliengiraffe/spotdb:0.1.0" }, []) },
+    { ...container, container: { image: "--privileged" }, command: containerCommand({ image: "--privileged" }, []) },
+    { ...container, container: { image: "-v=/:/host@" + digest }, command: containerCommand({ image: "-v=/:/host@" + digest }, []) },
+    { ...container, command: [["docker"], ["docker.io/other/image:1@" + digest]] },
+    { ...container, command: [["podman"], [image]] },
+    { ...container, command: [["docker"]] },
+    { ...container, command: [["docker"], [{ option: "image" }]] },
+    { ...container, environment: { "A=B": ["x"] } },
+    { ...container, environment: { "HAS SPACE": ["x"] } },
+    ...[["loopbackPorts", [9876]], ["appEndpoints", { bundleId: "com.docker.docker" }], ["setup", { finalStep: "Open Docker." }], ["cwd", ["/"]],
+      ["floatingVersion", { commandIndex: 1, token: "0.1.0" }], ["forwardEnvironment", [{ name: "PATH", source: "local" }]]].map(([key, value]) => ({ ...container, [key as string]: value })),
+  ]) expect(codes(samplePackage(entry, "X-API-Key")), JSON.stringify(entry.command)).toContain("schema")
+  const extra = decodePluginPackageV2(samplePackage({ ...container, container: { image, platform: "linux/amd64" } }, "X-API-Key"))
+  expect(extra.ok ? [] : extra.errors.map(error => [error.code, error.path])).toContainEqual(["unknown-field", "/entries/0/container/platform"])
+})
+
+test("parseImageReference reads the distribution grammar and completes Docker Hub short names", () => {
+  const digest = "sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2"
+  expect(parseImageReference("docker.io/aliengiraffe/spotdb:0.1.0")).toEqual({ registry: "docker.io", repository: "aliengiraffe/spotdb", tag: "0.1.0" })
+  expect(parseImageReference("ghcr.io/apithreshold/apithreshold:0.1.0")).toEqual({ registry: "ghcr.io", repository: "apithreshold/apithreshold", tag: "0.1.0" })
+  expect(parseImageReference("alpine:3.23@" + digest)).toEqual({ registry: "docker.io", repository: "library/alpine", tag: "3.23", digest })
+  expect(parseImageReference("docker.io/library/alpine@" + digest)).toEqual({ registry: "docker.io", repository: "library/alpine", digest })
+  expect(parseImageReference("aliengiraffe/spotdb")).toEqual({ registry: "docker.io", repository: "aliengiraffe/spotdb" })
+  expect(parseImageReference("localhost:5000/team/tool:v1")).toEqual({ registry: "localhost:5000", repository: "team/tool", tag: "v1" })
+  for (const bad of ["", "--privileged", "-v", "Alpine", "alpine:", "alpine@sha256:short", "alpine@md5:" + "a".repeat(64), "alpine:tag with space", "docker.io/", "a//b", "a/b/", "x".repeat(600)])
+    expect(parseImageReference(bad), bad).toBeUndefined()
+})
+
+test("pinContainerImages pins each unpinned container image and its command word, and refuses an image it has no digest for", () => {
+  const digest = "sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2"
+  const image = "docker.io/aliengiraffe/spotdb:0.1.0"
+  const entry = { id: "sample", sourceName: "sample", sourcePath: "server.json", kind: "mcp" as const, transport: "stdio" as const, container: { image }, command: containerCommand({ image }, [["serve"]]), environment: {} }
+  const pkg = { ...manifest(), entries: [entry] } as Parameters<typeof pinContainerImages>[0]
+  const pinned = pinContainerImages(pkg, new Map([[image, digest]]))
+  expect(pinned.entries[0]).toMatchObject({ container: { image: image + "@" + digest }, command: [["docker"], [image + "@" + digest], ["serve"]] })
+  expect(pkg.entries[0]).toMatchObject({ container: { image } })
+  expect(pinContainerImages(pinned, new Map())).toEqual(pinned)
+  expect(() => pinContainerImages(pkg, new Map())).toThrow("container image not pinned")
+})
+
 test("requires kernelRevision accepts positive safe integers and rejects invalid numbers", () => {
-  for (const kernelRevision of [1, 2, 3, 4, 5, 6])
+  for (const kernelRevision of [1, 2, 3, 4, 5, 6, 7])
     expect(decodePluginPackageV2({ ...manifest(), requires: { kernelRevision } }).ok).toBe(true)
   for (const kernelRevision of [0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, "1"])
     expect(codes({ ...manifest(), requires: { kernelRevision } })).toContain("schema")

@@ -3,20 +3,26 @@ import { isDeepStrictEqual } from "node:util"
 import {
   connectorDiagnosticTranscript,
   createPinnedFileRequester,
+  isAppEndpoints,
   isConnectorLaunchDiagnostic,
   isRuntimeDependencyFacts,
   parseConnectorLaunchMainMessage,
+  type AppEndpointsV1,
+  type ConnectorChannel,
   type ConnectorEgressEvidence,
   type ConnectorLaunchApi,
+  type ConnectorLaunchFailure,
   type ConnectorLaunchHost,
   type ConnectorLaunchHostRequest,
   type ConnectorLaunchRequest,
   type ConnectorLaunchSidecarMessage,
   type LauncherEnvironment,
   type LaunchIdentity,
+  type LocalReachGrant,
   type PinnedFileCancel,
   type PinnedFileRequest,
 } from "../../../util/src/codepuppy-connector-launch"
+import type { LocalReach } from "./execution-spawn-floor"
 import type { EntryV2, Text } from "@codepuppy/kernel"
 import type { ExtensionRuntimeSnapshotV1 } from "../shared/extension-runtime-snapshot"
 
@@ -42,33 +48,69 @@ function launchesAsDeclared(entry: StdioEntry, requested: ConnectorLaunchRequest
 }
 
 /**
- * #2000: the loopback ports an installed, enabled local connector entry declares for this launch's server (its host name in
- * this workspace), when the configured launch is that entry's own; otherwise undefined. A same-named configured server, a
- * replaced command or environment, a disabled entry: none get them.
+ * The installed, enabled local connector entry of this launch's server (its host name in this workspace), from main's current
+ * snapshot; undefined for a configured server of the same name, a disabled entry or another project's package.
  */
-export function declaredLoopbackPorts(
-  snapshot: ExtensionRuntimeSnapshotV1 | undefined,
-  identity: LaunchIdentity,
-  requested: ConnectorLaunchRequest,
-): readonly number[] | undefined {
+export function installedLocalEntry(snapshot: ExtensionRuntimeSnapshotV1 | undefined, server: { directory: string; server: string }): StdioEntry | undefined {
   for (const pkg of snapshot?.packages ?? []) {
-    if (pkg.scope !== "global" && pkg.scope.projectPath !== identity.directory) continue
+    if (pkg.scope !== "global" && pkg.scope.projectPath !== server.directory) continue
     for (const item of pkg.entries) {
       const entry = item.entry
-      if (item.hostName !== identity.server || !item.enabled || entry.kind !== "mcp" || entry.transport !== "stdio" || !entry.loopbackPorts?.length) continue
-      return launchesAsDeclared(entry, requested) ? entry.loopbackPorts : undefined
+      if (item.hostName === server.server && item.enabled && entry.kind === "mcp" && entry.transport === "stdio") return entry
     }
   }
 }
 
-/** #2000: the sidecar's `loopback` answer: main's current snapshot decides, the process fence issues the one-launch grant. */
-export function connectorLoopback(input: {
-  snapshot: () => ExtensionRuntimeSnapshotV1 | undefined
-  grant: (command: string, args: readonly string[], ports: readonly number[]) => { environment: Record<string, string>; revoke(): void } | undefined
-}): NonNullable<ConnectorLaunchHost["loopback"]> {
-  return (identity, requested, launch) => {
-    const ports = declaredLoopbackPorts(input.snapshot(), identity, requested)
-    return ports ? input.grant(launch[0], launch.slice(1), ports) : undefined
+/**
+ * DESIGN-connector-local-reach §4.4: a container launch is the installed container entry's own — same length, every literal word
+ * and literal variable value as installed (so the image is the installed pinned one). A bound word or variable (a secret or
+ * option) takes the engine's resolved value: it only reaches the container's Cmd/Env, never a host process. The app's own
+ * variables are dropped; any other variable makes it another launch. Returns the image arguments and variables, else undefined.
+ */
+function containerLaunchAsInstalled(entry: StdioEntry, requested: ConnectorLaunchRequest): { args: string[]; environment: Record<string, string> } | undefined {
+  if (!entry.container || entry.command.length !== requested.command.length) return
+  if (entry.command.some((word, index) => literal(word) !== undefined && literal(word) !== requested.command[index])) return
+  if (Object.entries(entry.environment).some(([key, value]) => literal(value) !== undefined && requested.environment[key] !== literal(value))) return
+  if (Object.keys(requested.environment).some((key) => !Object.hasOwn(entry.environment, key) && !APP_VARIABLE.test(key))) return
+  const environment = Object.fromEntries(Object.keys(entry.environment).flatMap((key) => (requested.environment[key] === undefined ? [] : [[key, requested.environment[key]!]])))
+  return { args: requested.command.slice(2), environment }
+}
+
+/** The container's channel over the MessagePort main transferred: JSON-RPC lines out, lines and the end in; early lines wait for a listener. */
+type ChannelPort = { postMessage(message: unknown): void; on(event: "message", listener: (event: { data: unknown }) => void): void; on(event: "close", listener: () => void): void; start(): void; close(): void }
+function portChannel(port: ChannelPort): ConnectorChannel {
+  const early: string[] = []
+  const messages: ((message: string) => void)[] = []
+  const ends: ((end: { exitCode?: number; stderrTail: string }) => void)[] = []
+  let ended: { exitCode?: number; stderrTail: string } | undefined
+  let closed = false
+  const finish = (end: { exitCode?: number; stderrTail: string }) => {
+    if (ended) return
+    ended = end
+    for (const listener of ends) listener(end)
+    port.close()
+  }
+  port.on("message", (event) => {
+    const data = event.data as { message?: unknown; end?: { exitCode?: unknown; stderrTail?: unknown } } | undefined
+    if (typeof data?.message === "string") {
+      if (messages.length) for (const listener of messages) listener(data.message)
+      else early.push(data.message)
+    } else if (data?.end) finish({ ...(Number.isInteger(data.end.exitCode) ? { exitCode: Number(data.end.exitCode) } : {}), stderrTail: typeof data.end.stderrTail === "string" ? data.end.stderrTail : "" })
+  })
+  port.on("close", () => finish({ stderrTail: "" }))
+  port.start()
+  return {
+    send: (message) => { if (!closed && !ended) port.postMessage({ message }) },
+    close: () => {
+      if (closed) return
+      closed = true
+      if (!ended) port.postMessage({ close: true })
+    },
+    onMessage: (listener) => {
+      messages.push(listener)
+      for (const message of early.splice(0)) listener(message)
+    },
+    onEnd: (listener) => (ended ? listener(ended) : void ends.push(listener)),
   }
 }
 
@@ -81,11 +123,16 @@ export function createConnectorLaunchSidecarHost(input: {
   /** This generation's bootstrap descriptor; resolveAssets must return exactly it. */
   launchers: LauncherEnvironment
   post: (message: ConnectorLaunchSidecarMessage | PinnedFileRequest | PinnedFileCancel) => void
-  /** #2000: the process fence's grant for a declaring connector's launch (absent: no fence on this host). */
-  loopback?: ConnectorLaunchHost["loopback"]
+  /** Main's current extension snapshot: which installed entry a launch is (absent: no local reach and no container launches). */
+  snapshot?: () => ExtensionRuntimeSnapshotV1 | undefined
+  /** The process fence's one-launch grant (absent: no fence on this host). */
+  floor?: (command: string, args: readonly string[], reach: LocalReach) => LocalReachGrant | undefined
 }) {
   const files = createPinnedFileRequester(input.post, input.sidecarGeneration)
-  const pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>()
+  const pending = new Map<number, { resolve: (value: unknown, ports?: readonly unknown[]) => void; reject: (error: Error) => void }>()
+  /** The app endpoints each server was last launched with (empty too), by workspace and server; what `bridgeCurrent` compares. */
+  const bridges = new Map<string, { identity: LaunchIdentity; bundleId: string; endpoints: AppEndpointsV1 }>()
+  const serverKey = (server: { directory: string; server: string }) => JSON.stringify([server.directory, server.server])
   const evidence = new Map<string, ConnectorEgressEvidence[]>()
   let next = 0
   let closed = false
@@ -98,11 +145,12 @@ export function createConnectorLaunchSidecarHost(input: {
       /* A stopped parent cannot receive notifications. */
     }
   }
-  const request = (value: ConnectorLaunchHostRequest) =>
-    new Promise<unknown>((resolve, reject) => {
+  const request = (value: ConnectorLaunchHostRequest) => requestWithPorts(value).then(([result]) => result)
+  const requestWithPorts = (value: ConnectorLaunchHostRequest) =>
+    new Promise<[unknown, readonly unknown[]]>((resolve, reject) => {
       if (closed) return reject(new Error("connector launch host closed"))
       const id = ++next
-      pending.set(id, { resolve, reject })
+      pending.set(id, { resolve: (result, ports) => resolve([result, ports ?? []]), reject })
       try {
         input.post({ type: "codepuppy.connector-launch.request", id, sidecarGeneration: input.sidecarGeneration, request: value })
       } catch (error) {
@@ -110,6 +158,15 @@ export function createConnectorLaunchSidecarHost(input: {
         reject(error instanceof Error ? error : new Error(String(error)))
       }
     })
+  const appEndpoints = async (identity: LaunchIdentity, bundleId: string) => {
+    const value = await request({ operation: "app-endpoints", identity, app: { bundleId } })
+    if (!isAppEndpoints(value)) throw new Error("invalid app endpoints")
+    return value
+  }
+  const sameEndpoints = (left: AppEndpointsV1, right: AppEndpointsV1) =>
+    isDeepStrictEqual([...left.loopbackPorts].sort(), [...right.loopbackPorts].sort()) && isDeepStrictEqual([...left.unixSockets].sort(), [...right.unixSockets].sort())
+  const snapshot = input.snapshot
+  const floor = input.floor
   const host: ConnectorLaunchHost = {
     ensureFile: files.ensureFile,
     prepareFiles: files.prepareFiles,
@@ -139,11 +196,69 @@ export function createConnectorLaunchSidecarHost(input: {
       if (!isDeepStrictEqual(assets, input.launchers)) throw new Error("bundled launchers differ from this generation's descriptor")
       return input.launchers
     },
-    ...(input.loopback ? { loopback: input.loopback } : {}),
+    ...(snapshot
+      ? {
+          /** §4.4: the declared ports plus the app's open endpoints now, for exactly this launch; the endpoints are recorded. */
+          async reach(identity, requested, launch) {
+            const entry = installedLocalEntry(snapshot(), identity)
+            if (!entry || entry.container || !launchesAsDeclared(entry, requested)) return undefined
+            const endpoints = entry.appEndpoints ? await appEndpoints(identity, entry.appEndpoints.bundleId) : undefined
+            if (entry.appEndpoints && endpoints) bridges.set(serverKey(identity), { identity, bundleId: entry.appEndpoints.bundleId, endpoints })
+            else bridges.delete(serverKey(identity))
+            const loopbackPorts = [...new Set([...(entry.loopbackPorts ?? []), ...(endpoints?.loopbackPorts ?? [])])].sort((a, b) => a - b)
+            const unixSockets = [...new Set(endpoints?.unixSockets ?? [])]
+            const grant = loopbackPorts.length || unixSockets.length ? floor?.(launch[0], launch.slice(1), { loopbackPorts, unixSockets }) : undefined
+            // B-3: a bridge connector finds the app's connection file under the user's own state directory, not the app's.
+            if (!endpoints) return grant
+            return { environment: { ...grant?.environment, XDG_STATE_HOME: endpoints.stateHome }, revoke: () => grant?.revoke() }
+          },
+          async bridgeCurrent(server) {
+            const recorded = bridges.get(serverKey(server))
+            if (!recorded) return true
+            const entry = installedLocalEntry(snapshot(), server)
+            if (entry?.appEndpoints?.bundleId !== recorded.bundleId) {
+              bridges.delete(serverKey(server))
+              return true
+            }
+            return sameEndpoints(recorded.endpoints, await appEndpoints(recorded.identity, recorded.bundleId))
+          },
+          /** §4.4: main runs the installed container entry; this side only checks the launch and wraps main's channel. */
+          async container(identity, requested) {
+            if (requested.command[0] !== "docker") return undefined
+            const entry = installedLocalEntry(snapshot(), identity)
+            if (!entry?.container) return undefined
+            const checked = containerLaunchAsInstalled(entry, requested)
+            if (!checked) throw { kind: "unknown", detail: "launch differs from the installed container entry" } satisfies ConnectorLaunchFailure
+            await host.beginEgress(identity)
+            const [started, ports] = await requestWithPorts({ operation: "container-start", identity, start: { image: entry.container.image, ...checked } }).catch((error: unknown) => {
+              host.endEgress(identity)
+              throw containerFailure(error)
+            })
+            const port = ports[0] as ChannelPort | undefined
+            const key = started && typeof started === "object" && "key" in started && typeof started.key === "string" ? started.key : undefined
+            if (!port || !key) {
+              host.endEgress(identity)
+              throw { kind: "unknown", detail: "container start returned no channel" } satisfies ConnectorLaunchFailure
+            }
+            const channel = portChannel(port)
+            let released = false
+            return {
+              launch: { runner: "container" as const, key, command: ["docker", entry.container.image, ...checked.args] as [string, ...string[]], channel },
+              release: () => {
+                if (released) return
+                released = true
+                channel.close()
+                host.endEgress(identity)
+                notify({ type: "codepuppy.connector-launch.container-release", sidecarGeneration: input.sidecarGeneration, identity })
+              },
+            }
+          },
+        } satisfies Pick<ConnectorLaunchHost, "reach" | "bridgeCurrent" | "container">
+      : {}),
   }
   return {
     host,
-    receive(value: unknown): boolean {
+    receive(value: unknown, ports?: readonly unknown[]): boolean {
       if (files.receive(value)) return true
       const message = parseConnectorLaunchMainMessage(value)
       if (!message) return false
@@ -151,7 +266,7 @@ export function createConnectorLaunchSidecarHost(input: {
       if (message.type === "codepuppy.connector-launch.reply") {
         const waiter = pending.get(message.id)
         pending.delete(message.id)
-        if (message.ok) waiter?.resolve(message.value)
+        if (message.ok) waiter?.resolve(message.value, ports)
         else waiter?.reject(new Error(message.detail))
         return true
       }
@@ -171,8 +286,19 @@ export function createConnectorLaunchSidecarHost(input: {
       for (const waiter of pending.values()) waiter.reject(new Error("connector launch host closed"))
       pending.clear()
       evidence.clear()
+      bridges.clear()
     },
   }
+}
+
+/** Main answers a failed container start with the failure's JSON as the detail; anything else is an unknown failure. */
+function containerFailure(error: unknown): ConnectorLaunchFailure {
+  const detail = error instanceof Error ? error.message : String(error)
+  try {
+    const parsed: unknown = JSON.parse(detail)
+    if (parsed && typeof parsed === "object" && "kind" in parsed && (parsed.kind === "docker" || parsed.kind === "download" || parsed.kind === "unknown")) return parsed as ConnectorLaunchFailure
+  } catch { /* not a structured failure */ }
+  return { kind: "unknown", detail }
 }
 
 /** Only the file derived from this identity's attempt, and only if it is that attempt's own diagnostic. */

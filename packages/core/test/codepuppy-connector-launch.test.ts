@@ -36,7 +36,7 @@ import type {
   ConnectorLaunchHost,
   LaunchSnapshot,
   LauncherEnvironment,
-  PreparedLaunch,
+  PackageLaunch,
 } from "@opencode/util/codepuppy-connector-launch"
 import { connectorDiagnosticTranscript, isConnectorLaunchFailure } from "@opencode/util/codepuppy-connector-launch"
 import { Environment } from "@opencode/core/environment/index"
@@ -65,7 +65,7 @@ test("prepared MCP launch directly executes the entry with current argv cwd and 
   roots.push(root)
   const launchFile = path.join(root, "launch.json")
   const commands: ChildProcess.Command[] = []
-  const prepared: PreparedLaunch = {
+  const prepared: PackageLaunch = {
     runner: "npm-exec",
     key: "a".repeat(64),
     command: [
@@ -854,7 +854,7 @@ test("connector cancellation during preparation prevents a late result from spaw
     Effect.scoped(
       Effect.gen(function* () {
         const preparing = yield* Deferred.make<void>()
-        const pending = Promise.withResolvers<PreparedLaunch>()
+        const pending = Promise.withResolvers<PackageLaunch>()
         const current = yield* launchConnection({
           root,
           snapshots,
@@ -2028,9 +2028,9 @@ test("connector preparation names egress only for the current attempt directory 
   for (const field of ["attempt", "directory", "server", "host", "port"]) expect(await preparationTransaction("egress-other-" + field)).toMatchObject({ installCount: 2, failure: { kind: "download" } })
 })
 
-// #2000: an entry that declares loopback ports gets the host's grant for its exact launch command, once per attempt.
-test("connector preparation carries the host's loopback grant for the exact launch and ends it with the attempt", async () => {
-  expect(await preparationTransaction("loopback")).toMatchObject({ loopback: true, installCount: 1 })
+// DESIGN-connector-local-reach §4.4: the reach grant moved to the connection's one grant site; preparation issues none.
+test("connector preparation issues no reach grant: the connection signs the launch it starts", async () => {
+  expect(await preparationTransaction("reach")).toMatchObject({ loopback: false, installCount: 1 })
 })
 
 test("connector preparation replaces incomplete readiness and succeeds on a later retry", async () => {

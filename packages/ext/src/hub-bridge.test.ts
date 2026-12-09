@@ -247,24 +247,27 @@ test("#2000 a declared local connector crosses the port with the install; the ca
   void bridge.install(request)
   const sent = wire.sent[0] as Record<string, unknown>
   expect(parseCodePuppySidecarInbound(sent)).toEqual({ type: "codepuppy.hub.install.request", id: 1, ...request })
-  for (const connector of [{ loopbackPorts: [0] }, { loopbackPorts: [9876, 9876] }, { setup: { app: setup.app, steps: [] } }, { loopbackPorts: [9876], shell: "x" }, "9876"])
+  for (const connector of [{ loopbackPorts: [0] }, { loopbackPorts: [9876, 9876] }, { setup: { app: setup.app, steps: [] } }, { loopbackPorts: [9876], shell: "x" }, "9876", { appEndpoints: { bundleId: "-x" } }, { appEndpoints: { bundleId: "org.blender", name: "Blender" } }])
     expect(parseCodePuppySidecarInbound({ ...sent, connector })).toBeUndefined()
+  expect(parseCodePuppySidecarInbound({ ...sent, connector: { appEndpoints: { bundleId: "org.blenderfoundation.blender" } } })).toEqual({ type: "codepuppy.hub.install.request", id: 1, ...request, connector: { appEndpoints: { bundleId: "org.blenderfoundation.blender" } } })
   const digest = "sha256:" + "c".repeat(64)
   const lastId = () => (wire.sent.at(-1) as { id: number }).id
-  const subject = { name: "Sketchpad MCP", source: "mcp-registry" as const, connects: [{ name: "Sketchpad", ports: [9876] }, { name: "paint", ports: [8000] }] }
+  const image = `docker.io/aliengiraffe/spotdb:0.1.0@sha256:${"a".repeat(64)}`
+  const subject = { name: "Sketchpad MCP", source: "mcp-registry" as const, connects: [{ kind: "ports" as const, name: "Sketchpad", ports: [9876] }, { kind: "ports" as const, name: "paint", ports: [8000] }, { kind: "app" as const, bundleId: "org.blenderfoundation.blender", name: "Blender" }, { kind: "container" as const, image }] }
   const call = { scope: "this-project" as const, directory: "/work/a", connector: { loopbackPorts: [9876] } }
   const named = bridge.resolveInstallSubject("cand_sketch", call)
   expect(parseCodePuppySidecarInbound(wire.sent.at(-1))).toEqual({ type: "codepuppy.hub.install-subject.request", id: lastId(), ref: "cand_sketch", ...call })
   wire.deliver(buildHubInstallSubjectReply(lastId(), { ok: true, subject, referenceDigest: digest }))
   expect(await named).toEqual({ subject, referenceDigest: digest })
-  for (const connects of [[{ name: "Sketchpad", ports: [70000] }], [{ name: "", ports: [9876] }], [{ name: "Sketchpad", ports: [9876], host: "0.0.0.0" }], { name: "Sketchpad", ports: [9876] }, []] as const) {
+  for (const connects of [[{ kind: "ports", name: "Sketchpad", ports: [70000] }], [{ kind: "ports", name: "", ports: [9876] }], [{ kind: "ports", name: "Sketchpad", ports: [9876], host: "0.0.0.0" }], { kind: "ports", name: "Sketchpad", ports: [9876] }, [], [{ name: "Sketchpad", ports: [9876] }],
+    [{ kind: "app", bundleId: "--help", name: "Blender" }], [{ kind: "container", image: "docker.io/aliengiraffe/spotdb:0.1.0" }], [{ kind: "container", image, args: ["--privileged"] }]] as const) {
     const forged = bridge.resolveInstallSubject("cand_sketch")
     wire.deliver(buildHubInstallSubjectReply(lastId(), { ok: true, subject: { ...subject, connects } as never, referenceDigest: digest }))
     expect(await forged).toBeUndefined()
   }
   // #2000 review: the user's own plugin is planned by main as well; its subject is `created`. A malformed draft is not sent on.
   const draft = { searchId: "search_main", name: "sketchpad-bridge", description: "Drive Sketchpad", files: [{ path: ".mcp.json", text: "{}" }] }
-  const own = { name: "sketchpad-bridge", source: "created" as const, listed: true as const, connects: [{ name: "Sketchpad", ports: [7000] }] }
+  const own = { name: "sketchpad-bridge", source: "created" as const, listed: true as const, connects: [{ kind: "ports" as const, name: "Sketchpad", ports: [7000] }] }
   const planned = bridge.resolveInstallSubject({ kind: "created", draft })
   expect(parseCodePuppySidecarInbound(wire.sent.at(-1))).toEqual({ type: "codepuppy.hub.install-subject.request", id: lastId(), ref: { kind: "created", draft } })
   wire.deliver(buildHubInstallSubjectReply(lastId(), { ok: true, subject: own, referenceDigest: digest }))
@@ -290,6 +293,16 @@ test("#2000 a declared local connector crosses the port with the install; the ca
   const forgedPorts = bridge.search({ directory: "/work/a", query: "sketchpad" })
   wire.deliver(buildSourcesSearchReply(lastId(), { result: { ...result, candidates: [{ ...listed, loopbackPorts: [-1] }] } }))
   expect(await forgedPorts).toMatchObject({ ok: false, reason: "error" })
+  // DESIGN-connector-local-reach: an app or container candidate and Docker's state cross; malformed ones do not.
+  const contained = { ...listed, id: "cand_spotdb", source: "mcp-registry" as const, appEndpoints: { bundleId: "org.blenderfoundation.blender" }, container: { image: "docker.io/aliengiraffe/spotdb:0.1.0" } }
+  const withDocker = bridge.search({ directory: "/work/a", query: "spotdb" })
+  wire.deliver(buildSourcesSearchReply(lastId(), { result: { ...result, candidates: [contained], docker: "not-running" } }))
+  expect(await withDocker).toEqual({ ok: true, result: { ...result, candidates: [contained], docker: "not-running" } })
+  for (const forged of [{ candidates: [{ ...contained, container: { image: "-v" } }] }, { candidates: [{ ...contained, appEndpoints: { bundleId: "x" } }] }, { candidates: [contained], docker: "maybe" }]) {
+    const answer = bridge.search({ directory: "/work/a", query: "spotdb" })
+    wire.deliver(buildSourcesSearchReply(lastId(), { result: { ...result, ...forged } as never }))
+    expect(await answer).toMatchObject({ ok: false, reason: "error" })
+  }
 })
 
 test("R12 B5 source search has its own reply budget while ordinary reads keep 20 seconds",async()=>{

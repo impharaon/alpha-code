@@ -639,6 +639,48 @@ export function processFenceRulesCover(rules: ProcessFenceWriteRules, directory:
   return !rules.deny.some((rule) => (rule.kind === "literal" ? hits(rule, chain[0]!) : chain.some((path) => hits(rule, path))))
 }
 
+/**
+ * DESIGN-connector-local-reach C4 (B-6): whether the fence's write rules reach an app bundle — what decides that neither the
+ * app's endpoints nor its card name come from it. A rule reaches it when it covers the bundle or an ancestor (which could
+ * replace it), or any path inside it (its Info.plist, its executable; Codex round 1, 3). A regex rule reaches it when the
+ * literal prefix every match starts with could lead into the bundle.
+ */
+export function processFenceRulesReachBundle(rules: ProcessFenceWriteRules, bundle: string): boolean {
+  if (processFenceRulesCover(rules, bundle)) return true
+  const inside = fenceNameKey(resolve(bundle)) + "/"
+  return rules.allow.some((rule) => {
+    if (rule.kind === "regex") {
+      const prefix = fenceNameKey(regexLiteralPrefix(rule.value))
+      return prefix.startsWith(inside) || inside.startsWith(prefix)
+    }
+    const target = resolve(rule.value)
+    return fenceNameKey(target).startsWith(inside) && processFenceRulesCover(rules, target, rule.kind === "literal" ? "file" : "directory")
+  })
+}
+/** The literal text every match of an anchored rule regex starts with (`^/a/\\.b/[^/]+` → `/a/.b/`); unanchored ⇒ "" (anything). */
+function regexLiteralPrefix(pattern: string): string {
+  if (!pattern.startsWith("^")) return ""
+  let prefix = ""
+  let at = 1
+  while (at < pattern.length) {
+    const char = pattern[at]!
+    if (char === "\\") {
+      const next = pattern[at + 1]
+      // `\d`, `\w`, … are classes, not literals.
+      if (next === undefined || /[A-Za-z0-9]/.test(next)) break
+      prefix += next
+      at += 2
+      continue
+    }
+    if (".*+?()[]{}|$^".includes(char)) break
+    prefix += char
+    at += 1
+  }
+  // A `*`, `?` or `{0,…}` after the last literal makes that character optional.
+  const after = pattern[at]
+  return after !== undefined && "*?{".includes(after) ? prefix.slice(0, -1) : prefix
+}
+
 // ── W1:启动时并集 ────────────────────────────────────────────────────────────────
 //
 // U2 裁决(`#1317`)定了「取并集、封顶、按最近使用序」,把 K 与排序留给了本票。这里定的规则:

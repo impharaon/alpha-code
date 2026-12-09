@@ -53,6 +53,13 @@ export type ConnectorSetup = {
   /** The one step left to the user, as one plain sentence in the user's language. */
   finalStep?: string
 }
+/**
+ * Revision 7: an app on this Mac, known only by its bundle identifier (CFBundleIdentifier). The name on the install card is read
+ * by the host from the installed bundle; a package carries no name for it.
+ */
+export type ConnectorApp = { bundleId: string }
+/** Revision 7: this connector is this one container image. `image` is a digest-pinned OCI reference `<repository>[:<tag>]@sha256:<64 hex>`. */
+export type ConnectorContainer = { image: string }
 export type PackageTextBindings = { pluginRoot: string; skillDir?: string; projectDir: string; pluginData: string; bundledNode?: string; bundledOfficePython?: string; appResources?: string; firstPartyCacheRoot?: string; resolveOption(key: string): string | number | boolean | undefined; resolveEnvironment(name: string): string | undefined; resolveSecret(id: string): string | undefined; resolveExecutable?(name: string): string | undefined }
 export type ToolRule = { tool: string; pattern?: string }
 export type ModelHint = { alias: string } | { providerID: string; modelID: string }
@@ -162,6 +169,13 @@ export type Entry = EntryBase &
         loopbackPorts?: number[]
         /** Revision 6: the app, add-on and last user step this connector needs (see `ConnectorSetup`). */
         setup?: ConnectorSetup
+        /**
+         * Revision 7: the connector's own process may reach the loopback ports and local sockets this app has open right now
+         * (read when it starts and again before each use).
+         */
+        appEndpoints?: ConnectorApp
+        /** Revision 7: see `ConnectorContainer`. With it, command = containerCommand(container, image arguments) and is never executed. */
+        container?: ConnectorContainer
       }
     | {
         kind: "mcp"
@@ -187,7 +201,7 @@ export type Diagnostic = {
   sourceName?: string
   message: string
 }
-export const KERNEL_REVISION = 6
+export const KERNEL_REVISION = 7
 /** Desktop targets for native code (I-37: no darwin-x64). */
 export const TARGET_PLATFORMS = ["darwin-arm64", "win32-x64", "win32-arm64"] as const
 export type TargetPlatform = (typeof TARGET_PLATFORMS)[number]
@@ -268,6 +282,7 @@ export type PluginPackageV2 = {
 )
 /** Minimum grammar revision used by this package, independent of its declared requirement. */
 export function requiredKernelRevision(pkg: PluginPackageV2): number {
+  if (pkg.entries.some(entry => entry.kind === "mcp" && entry.transport === "stdio" && (entry.appEndpoints !== undefined || entry.container !== undefined))) return 7
   if (pkg.entries.some(entry => entry.kind === "mcp" && entry.transport === "stdio" && (entry.loopbackPorts !== undefined || entry.setup !== undefined))) return 6
   // `{ executable }` is valid only beside platformTrees, so platformTrees is the sole trigger.
   if (pkg.materialization === "copy" && pkg.platformTrees !== undefined) return 5
@@ -429,7 +444,7 @@ function validEntryShape(value: unknown): value is EntryV2 {
       return false
     if (value.transport === "stdio")
       return (
-        keys(value, [...base, "transport", "officialRecipe", "command", "environment", "cwd", "timeoutMs", "floatingVersion", "forwardEnvironment", "timeouts", "loopbackPorts", "setup"]) &&
+        keys(value, [...base, "transport", "officialRecipe", "command", "environment", "cwd", "timeoutMs", "floatingVersion", "forwardEnvironment", "timeouts", "loopbackPorts", "setup", "appEndpoints", "container"]) &&
         Array.isArray(value.command) &&
         value.command.every(text) &&
         textMap(value.environment) &&
@@ -446,6 +461,8 @@ function validEntryShape(value: unknown): value is EntryV2 {
             value.loopbackPorts.every(port => Number.isSafeInteger(port) && Number(port) >= 1 && Number(port) <= 65535) &&
             new Set(value.loopbackPorts).size === value.loopbackPorts.length)) &&
         (value.setup === undefined || connectorSetup(value.setup)) &&
+        (value.appEndpoints === undefined || connectorApp(value.appEndpoints)) &&
+        (value.container === undefined || containerEntry(value)) &&
         officialMcpRecipe(value)
       )
     return (
@@ -515,7 +532,7 @@ function officialMcpRecipe(value: Record<string, unknown>): boolean {
   if (value.officialRecipe === undefined) return true
   if (value.timeoutMs !== undefined || value.timeouts !== undefined) return false
   if (value.transport === "stdio") {
-    if (!["forwardEnvironment", "floatingVersion", "cwd", "loopbackPorts", "setup"].every(key => value[key] === undefined) ||
+    if (!["forwardEnvironment", "floatingVersion", "cwd", "loopbackPorts", "setup", "appEndpoints", "container"].every(key => value[key] === undefined) ||
       !object(value.environment) || Object.keys(value.environment).length !== 0 || !Array.isArray(value.command)) return false
     if (value.officialRecipe === "dbhub-readonly-v1") return value.command.length === 5 &&
       value.command.every((part, index) => literalText(part, ["npx", "-y", "@bytebase/dbhub@1.5.0", "--transport", "stdio"][index]!))
@@ -670,6 +687,70 @@ function connectorSetup(value: unknown): value is ConnectorSetup {
   if (addon !== undefined && !(object(addon) && keys(addon, ["command"]) && Array.isArray(addon.command) &&
     addon.command.length > 0 && addon.command.length <= 64 && addon.command.every(word => plainLine(word, 4096)))) return false
   return value.finalStep === undefined || plainLine(value.finalStep, 300)
+}
+function connectorApp(value: unknown): value is ConnectorApp {
+  return object(value) && keys(value, ["bundleId"]) && typeof value.bundleId === "string" && value.bundleId.length <= 255 &&
+    /^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$/.test(value.bundleId)
+}
+/** Revision 7 `appEndpoints` of a local connector, for readers outside a package decode (hub declarations, search candidates); never throws. */
+export function validConnectorApp(value: unknown): value is ConnectorApp {
+  try {
+    return connectorApp(value)
+  } catch {
+    return false
+  }
+}
+/**
+ * A container entry: a pinned image, `docker` and that image as the first two literal words, image arguments after them, environment
+ * names a container accepts, and none of the fields that describe a host process.
+ */
+function containerEntry(value: Record<string, unknown>): boolean {
+  const container = value.container
+  if (!object(container) || !keys(container, ["image"]) || typeof container.image !== "string" || !parseImageReference(container.image)?.digest) return false
+  const command = value.command as unknown[]
+  return command.length >= 2 && literalText(command[0], "docker") && literalText(command[1], container.image) &&
+    Object.keys(value.environment as object).every(name => /^[^=\s\u0000-\u001f]{1,256}$/.test(name)) &&
+    ["loopbackPorts", "appEndpoints", "setup", "cwd", "floatingVersion", "forwardEnvironment", "officialRecipe"].every(key => value[key] === undefined)
+}
+/** The only command a container entry has: `["docker"], [image], ...args`. Never executed; it carries the image arguments to launch and names the connector. */
+export function containerCommand(container: ConnectorContainer, args: readonly Text[]): Text[] {
+  return [["docker"], [container.image], ...args]
+}
+/**
+ * The OCI reference grammar (distribution reference). Undefined when it does not parse or names a digest other than sha256. A short
+ * Docker Hub name gains `docker.io` and, with one path component, `library/`.
+ */
+export function parseImageReference(reference: string):
+  | { registry: string; repository: string; tag?: string; digest?: Sha256 }
+  | undefined {
+  if (typeof reference !== "string" || reference.length > 512) return
+  const match = /^([^@]+?)(?::([\w][\w.-]{0,127}))?(?:@(sha256:[a-f0-9]{64}))?$/.exec(reference)
+  if (!match) return
+  const [, name, tag, digest] = match
+  const slash = name!.indexOf("/")
+  const first = slash < 0 ? "" : name!.slice(0, slash)
+  const domain = slash >= 0 && (first.includes(".") || first.includes(":") || first === "localhost")
+  const registry = domain ? first : "docker.io"
+  const path = domain ? name!.slice(slash + 1) : name!
+  const component = "[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
+  if (!new RegExp("^" + component + "(?:/" + component + ")*$").test(path) || registry.length + path.length > 255) return
+  if (domain && !/^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)*(?::[0-9]+)?$/.test(registry)) return
+  const repository = registry === "docker.io" && !path.includes("/") ? "library/" + path : path
+  return { registry, repository, ...(tag !== undefined ? { tag } : {}), ...(digest !== undefined ? { digest: digest as Sha256 } : {}) }
+}
+/**
+ * Each container entry whose image has no digest takes the digest `pins` gives for it (keyed by the image as written), and its
+ * command's second word follows. Pure; an image `pins` lacks throws.
+ */
+export function pinContainerImages(pkg: PluginPackageV2, pins: ReadonlyMap<string, Sha256>): PluginPackageV2 {
+  const entries = pkg.entries.map((entry) => {
+    if (entry.kind !== "mcp" || entry.transport !== "stdio" || !entry.container || parseImageReference(entry.container.image)?.digest) return entry
+    const digest = pins.get(entry.container.image)
+    if (!digest) throw new Error("container image not pinned")
+    const image = entry.container.image + "@" + digest
+    return { ...entry, container: { image }, command: containerCommand({ image }, entry.command.slice(2)) }
+  })
+  return { ...pkg, entries }
 }
 /** Revision 6 `setup` of a local connector, for readers outside a package decode (search candidates); never throws. */
 export function validConnectorSetup(value: unknown): value is ConnectorSetup {

@@ -8,7 +8,7 @@ import type {
   LauncherEnvironment,
   ConnectorLaunchFailure,
   PackageRunner,
-  PreparedLaunch,
+  PackageLaunch,
   LaunchIdentity,
   RuntimeDependencyFacts,
 } from "@opencode/util/codepuppy-connector-launch"
@@ -40,7 +40,7 @@ export function prepareConnectorLaunch(input: {
   cwd: string
   environment: Record<string, string>
   runtimeDep: RuntimeDependencyFacts
-}): Effect.Effect<PreparedLaunch, ConnectorLaunchFailure, Environment.Service | Scope.Scope> {
+}): Effect.Effect<PackageLaunch, ConnectorLaunchFailure, Environment.Service | Scope.Scope> {
   return Effect.gen(function* () {
     if (input.runtimeDep.missing[0]) return yield* Effect.fail({ kind: "dependency", program: input.runtimeDep.missing[0] } as const)
     const location = yield* Environment.Service
@@ -205,11 +205,8 @@ export function prepareConnectorLaunch(input: {
         return value
       }).pipe(Effect.scoped, preparationLocks.withLock(prefix)), () => Effect.sync(() => { shared = undefined; const listeners = preparationListeners.get(prefix); listeners?.delete(report); if (!listeners?.size) preparationListeners.delete(prefix) }))
       const binding = normalized.runner === "uv-tool" ? yield* bindUvConnectorSources({ ...current, preparation: prepared, sources: normalized.value.sourceBindings, installArguments: normalized.value.installArguments }) : prepared
-      const launch = yield* bindConnectorLaunch({ ...current, preparation: binding, source: declaration }).pipe(Effect.ensuring(location.files.remove(temporary).pipe(Effect.ignore)))
-      // #2000: an entry that declares loopback ports gets them for this exact launch only, when the configured launch is the
-      // entry's own; the grant ends with the attempt.
-      const loopback = yield* Effect.acquireRelease(Effect.sync(() => host.loopback?.(input.identity, { command: input.command, environment: input.environment }, launch.command)), (grant) => Effect.sync(() => grant?.revoke()))
-      return loopback ? { ...launch, environment: { ...launch.environment, ...loopback.environment } } : launch
+      // The launch's local reach grant is issued once, for any local launch, where the connection starts it (connection.ts).
+      return yield* bindConnectorLaunch({ ...current, preparation: binding, source: declaration }).pipe(Effect.ensuring(location.files.remove(temporary).pipe(Effect.ignore)))
     }).pipe(Effect.provideService(Environment.Service, { ...location, spawner }), Effect.ensuring(Effect.sync(() => { active = false })))
   }).pipe(Effect.mapError(launchFailure))
 }
@@ -652,7 +649,7 @@ export function bindConnectorLaunch(input: {
   source:
     | { runner: "npm-exec"; syntax: "npx" | "npm-exec"; arguments: readonly string[]; declaration: Effect.Success<ReturnType<typeof readNpmLaunchDeclaration>> }
     | { runner: "uv-tool"; syntax: "uvx" | "uv"; arguments: readonly string[]; declaration: ReturnType<typeof parseUvToolSettings> & { commandName: string | null } }
-}): Effect.Effect<PreparedLaunch, ConnectorLaunchFailure, Environment.Service | Scope.Scope> {
+}): Effect.Effect<PackageLaunch, ConnectorLaunchFailure, Environment.Service | Scope.Scope> {
   return Effect.gen(function* () {
     const paths = input.launchers.platform === "win32-x64" ? path.win32 : path.posix
     const packageBins = [...new Set([
@@ -684,7 +681,7 @@ export function bindConnectorLaunch(input: {
         runner: source.runner, key: input.preparation.key, cwd: execution.cwd,
         command: [input.launchers.node, "--input-type=commonjs", "-e", connectorShellProgram],
         environment: { ...environment, [connectorShellInput]: JSON.stringify({ npmCli: input.launchers.npmCli, command: script, arguments: [], shell: source.declaration.scriptShell || true }) },
-      } satisfies PreparedLaunch
+      } satisfies PackageLaunch
     }
     if (!head) return yield* Effect.fail({ kind: "unknown", detail: "No connector executable was declared" } as const)
     const selected = source.runner === "npm-exec"
@@ -696,10 +693,10 @@ export function bindConnectorLaunch(input: {
       return { runner: source.runner, key: input.preparation.key, cwd: execution.cwd,
         command: [input.launchers.node, "--input-type=commonjs", "-e", connectorShellProgram],
         environment: { ...environment, [connectorShellInput]: JSON.stringify({ npmCli: input.launchers.npmCli, command: entry, arguments: args, shell: true }) },
-      } satisfies PreparedLaunch
+      } satisfies PackageLaunch
     if (input.launchers.platform === "win32-x64" && /\.ps1$/i.test(entry)) {
       const interpreter = yield* resolveConnectorExecutable({ head: "powershell.exe", cwd: execution.cwd, environment, launchers: input.launchers })
-      return { runner: source.runner, key: input.preparation.key, cwd: execution.cwd, environment, command: [interpreter, "-File", entry, ...args] } satisfies PreparedLaunch
+      return { runner: source.runner, key: input.preparation.key, cwd: execution.cwd, environment, command: [interpreter, "-File", entry, ...args] } satisfies PackageLaunch
     }
     const files = yield* Environment.Service
     const prefix = yield* files.files.read(entry, { offset: 0, length: 256 })
@@ -708,10 +705,10 @@ export function bindConnectorLaunch(input: {
       const cfg = input.preparation.required.find(file => paths.basename(file) === "pyvenv.cfg" && entry.startsWith(paths.dirname(file) + paths.sep))
       if (cfg) {
         const interpreter = paths.join(paths.dirname(cfg), input.launchers.platform === "win32-x64" ? "Scripts" : "bin", input.launchers.platform === "win32-x64" ? /\.pyw$/i.test(entry) ? "pythonw.exe" : "python.exe" : "python")
-        return { runner: source.runner, key: input.preparation.key, cwd: execution.cwd, environment, command: [interpreter, entry, ...args] } satisfies PreparedLaunch
+        return { runner: source.runner, key: input.preparation.key, cwd: execution.cwd, environment, command: [interpreter, entry, ...args] } satisfies PackageLaunch
       }
     }
-    return { runner: source.runner, key: input.preparation.key, cwd: execution.cwd, environment, command: node ? [input.launchers.node, entry, ...args] : [entry, ...args] } satisfies PreparedLaunch
+    return { runner: source.runner, key: input.preparation.key, cwd: execution.cwd, environment, command: node ? [input.launchers.node, entry, ...args] : [entry, ...args] } satisfies PackageLaunch
   }).pipe(Effect.mapError(launchFailure))
 }
 

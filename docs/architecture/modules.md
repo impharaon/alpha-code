@@ -81,6 +81,12 @@ review_after: 2027-05-09
 
 本机 MCP 的私有网络绑定由 `packages/ui-mac/src/main/plugin-mcp-proxy.ts` 持有，已安装定义经主进程运行收敛铸造后，只走受控 sidecar 内存消息。既有 `network-egress-proxy.ts` 对绑定端点提供鉴权 HTTP pipe/CONNECT；各绑定单独跟踪和撤销流，不进入通用 host:port 表。显式 SSE 的 SDK POST 经实例私有代理头登记实际 URL；main 校验该代的已声明流、同源与源传输，先登记精确 POST 地址再转发，控制头不送服务端，流关闭/绑定撤销同步清除端点。私有代理拒连沿原 dial-failed 状态和登记前缀保留 TCP 层，桌面显示本机服务未运行；真实远端 HTTP 错误仍是 HTTP。`packages/util/src/codepuppy-plugin-mcp.ts` 在单个 MCP 实例提供 per-fetch 代理，保留 `NO_PROXY` 和普通出网权威。精确的 engine Fetch 组合点及会变红的证据见 `codepuppy-authority-registry.json` 的 `plugin-local-mcp`。
 
+本机连接器在这台 Mac 上可连的东西（[DESIGN-connector-local-reach](../specs/connector-local-reach/design.md)）由 main 的三个模块回答，各自是唯一实现：
+
+- [`app-bundles.ts`](../../packages/ui-mac/src/main/app-bundles.ts)：一个 bundle 的标识、显示名与按标识找到的已装位置，C4 与编辑器选择共用。
+- [`app-endpoints.ts`](../../packages/ui-mac/src/main/app-endpoints.ts)：一个应用此刻开着的本机端口与套接字；只认不在 Code Puppy 进程树里、可执行文件位于围栏不可写且标识相符的 bundle 内的监听进程（原生 `listeningProcesses()` 一次读完）。
+- [`container-connectors.ts`](../../packages/ui-mac/src/main/container-connectors.ts)：Docker Engine API 的唯一调用者，负责 Docker 状态、经策略代理钉镜像摘要、一次尝试的网络与中继与容器、stdio 代理、释放、退出清理和启动清扫；不运行 docker CLI，不读 `~/.docker`。
+
 同根同时包含 plugin 与 marketplace 清单时，直接来源准备返回市场，原 `./` 根条目可选；未列出根插件时追加同一 capture 的根候选，不增加选择流程。
 
 `plugin-package-config.ts` 的同一设置/DATA preparation 同时服务直接来源和签名 profile 的现有 admission。可选 MCP 版本沿声明的 floating token 位置绑定；清空恢复源 argv，建议由现有来源模块读取 metadata，缺席先返回、完成后由 hub 事件刷新，不阻塞授权读取。未绑定定义保留源文本；MCP 调用期复用严格 process renderer，缺环境变量只失败该 connector。非本机 plain-HTTP 地址同样保留在包定义中，运行收敛按原地址判据返回该 connector 的错误。模型别名映射同时交回 ext 的唯一 policy facts 查询，原 canonical identity 的停用/询问规则继续生效。

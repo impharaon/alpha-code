@@ -6,13 +6,34 @@ import type { Tool } from "../../schema/src/tool.js"
 
 export type LauncherPlatform = "darwin-arm64" | "win32-x64"
 export type PackageRunner = "uv-tool" | "npm-exec"
-export type PreparedLaunch = {
+export type PackageLaunch = {
   runner: PackageRunner
   key: string
   command: [string, ...string[]]
   cwd: string
   environment: Record<string, string>
 }
+/** A running connector container's message channel to the engine; each message is one JSON-RPC line without its newline. */
+export interface ConnectorChannel {
+  send(message: string): void
+  /** Ends the connector's stdin; main then force-removes this attempt's containers. Idempotent. */
+  close(): void
+  onMessage(listener: (message: string) => void): void
+  /** The channel ended (the container exited, or main released it); fires once. */
+  onEnd(listener: (end: { exitCode?: number; stderrTail: string }) => void): void
+}
+/** DESIGN-connector-local-reach §4.4: a container connector main runs; `command` only names it in diagnostics. */
+export type ContainerLaunch = { runner: "container"; key: string; command: [string, ...string[]]; channel: ConnectorChannel }
+export type PreparedLaunch = PackageLaunch | ContainerLaunch
+/** A one-launch grant: environment for exactly that spawn, revoked when the attempt ends. */
+export type LocalReachGrant = { environment: Record<string, string>; revoke(): void }
+/** A Mac app known by its bundle identifier (kernel revision 7 `ConnectorApp`). */
+export type ConnectorAppRef = { bundleId: string }
+/** Main's answer to `app-endpoints`: the app's open loopback ports and local sockets now (both empty when it is not running). */
+export type AppEndpointsV1 = { loopbackPorts: number[]; unixSockets: string[]; stateHome: string }
+/** A container launch the sidecar checked against the installed entry: its pinned image, image arguments and variables. */
+export type ContainerStartV1 = { image: string; args: string[]; environment: Record<string, string> }
+export type ContainerStartedV1 = { key: string }
 export type LauncherEnvironment = {
   platform: LauncherPlatform
   pinSet: string
@@ -92,12 +113,20 @@ export type ConnectorLaunchHost = {
   resolveAssets(): Promise<LauncherEnvironment>
   prepareFiles(input: { binding: ManagedFirstPartyBinding; ids: readonly PinnedFileId[] }, signal: AbortSignal, progress: (update: PinnedPreparationProgress) => void): Promise<ManagedPinnedFilesResult>
   /**
-   * #2000: environment that lets exactly the prepared `launch` command, spawned once, reach the loopback ports its installed
-   * entry declares (`loopbackPorts`). `requested` is the server's configured command and environment as the engine received
-   * them: a definition that replaced the entry's own launch gets nothing. Undefined also when the entry declares no ports or
-   * this host has no process fence.
+   * DESIGN-connector-local-reach §4.4: the grant for this launch (`launch`, the exact argv about to be spawned, used once): the
+   * entry's declared loopbackPorts plus the open endpoints, in one snapshot, of the app its appEndpoints names. Decided as
+   * `launchesAsDeclared` (a definition that replaced the entry's own launch gets nothing). Undefined when nothing is granted or
+   * this host has no process fence. With appEndpoints the environment also sets XDG_STATE_HOME to main's, and the endpoints it
+   * read are recorded for `bridgeCurrent`.
    */
-  loopback?(identity: LaunchIdentity, requested: ConnectorLaunchRequest, launch: readonly [string, ...string[]]): { environment: Record<string, string>; revoke(): void } | undefined
+  reach?(identity: LaunchIdentity, requested: ConnectorLaunchRequest, launch: readonly [string, ...string[]]): Promise<LocalReachGrant | undefined>
+  /** False when the app endpoints recorded at this server's last launch differ from the app's now (one new snapshot). No record ⇒ true. */
+  bridgeCurrent?(server: { directory: string; server: string }): Promise<boolean>
+  /**
+   * The launch of an installed, enabled container entry; undefined when this server is not one (or `requested.command[0]` is not
+   * `docker`). A container entry that cannot start throws a ConnectorLaunchFailure.
+   */
+  container?(identity: LaunchIdentity, requested: ConnectorLaunchRequest): Promise<{ launch: ContainerLaunch; release(): void } | undefined>
 }
 /** #2000: a local server's configured launch, before preparation rewrites it to the prepared executable. */
 export type ConnectorLaunchRequest = { command: readonly string[]; environment: Readonly<Record<string, string>> }
@@ -130,6 +159,8 @@ export type ConnectorLaunchFailure =
   | { kind: "auth"; service: string }
   | { kind: "workspace"; reason: "missing" | "not-git" }
   | { kind: "dependency"; program: string }
+  /** A container connector on a Mac without Docker, or with Docker installed but its engine not running. */
+  | { kind: "docker"; state: "not-installed" | "not-running" }
   | { kind: "unknown"; detail: string }
 
 export function isConnectorLaunchFailure(value: unknown): value is ConnectorLaunchFailure {
@@ -139,6 +170,7 @@ export function isConnectorLaunchFailure(value: unknown): value is ConnectorLaun
   if (value.kind === "secret") return "fields" in value && Array.isArray(value.fields) && value.fields.every((field) => typeof field === "string") && (!("packageId" in value) || typeof value.packageId === "string")
   if (value.kind === "auth") return "service" in value && typeof value.service === "string"
   if (value.kind === "workspace") return "reason" in value && (value.reason === "missing" || value.reason === "not-git")
+  if (value.kind === "docker") return "state" in value && (value.state === "not-installed" || value.state === "not-running")
   return value.kind === "dependency" && "program" in value && typeof value.program === "string"
 }
 
@@ -474,10 +506,14 @@ export type ConnectorLaunchHostRequest =
   | { operation: "resolve-assets" }
   | { operation: "runtime-dependencies"; identity: LaunchIdentity }
   | { operation: "begin-egress"; identity: LaunchIdentity }
+  | { operation: "app-endpoints"; identity: LaunchIdentity; app: ConnectorAppRef }
+  /** Answered with ContainerStartedV1 and one transferred MessagePort, the container's channel. */
+  | { operation: "container-start"; identity: LaunchIdentity; start: ContainerStartV1 }
 export type ConnectorLaunchSidecarMessage =
   | { type: "codepuppy.connector-launch.changed"; snapshot: LaunchSnapshot }
   | { type: "codepuppy.connector-launch.request"; id: number; sidecarGeneration: string; request: ConnectorLaunchHostRequest }
   | { type: "codepuppy.connector-launch.end-egress"; sidecarGeneration: string; identity: LaunchIdentity }
+  | { type: "codepuppy.connector-launch.container-release"; sidecarGeneration: string; identity: LaunchIdentity }
   | { type: "codepuppy.connector-launch.diagnostic.result"; id: number; sidecarGeneration: string; result: Awaited<ReturnType<ConnectorLaunchApi["diagnostic"]>> }
 export type ConnectorLaunchMainMessage =
   | { type: "codepuppy.connector-launch.reply"; id: number; sidecarGeneration: string; ok: true; value: unknown }
@@ -493,7 +529,7 @@ export function parseConnectorLaunchSidecarMessage(value: unknown): ConnectorLau
   if (!record(value) || typeof value.type !== "string" || !value.type.startsWith("codepuppy.connector-launch.")) return undefined
   if (value.type === "codepuppy.connector-launch.changed") return isLaunchSnapshot(value.snapshot) ? { type: value.type, snapshot: value.snapshot } : undefined
   if (typeof value.sidecarGeneration !== "string") return undefined
-  if (value.type === "codepuppy.connector-launch.end-egress")
+  if (value.type === "codepuppy.connector-launch.end-egress" || value.type === "codepuppy.connector-launch.container-release")
     return isLaunchIdentity(value.identity) ? { type: value.type, sidecarGeneration: value.sidecarGeneration, identity: value.identity } : undefined
   if (!requestId(value.id)) return undefined
   if (value.type === "codepuppy.connector-launch.request") {
@@ -503,6 +539,11 @@ export function parseConnectorLaunchSidecarMessage(value: unknown): ConnectorLau
       return { type: value.type, id: value.id, sidecarGeneration: value.sidecarGeneration, request: { operation: "resolve-assets" } }
     if ((request.operation === "runtime-dependencies" || request.operation === "begin-egress") && Object.keys(request).length === 2 && isLaunchIdentity(request.identity))
       return { type: value.type, id: value.id, sidecarGeneration: value.sidecarGeneration, request: { operation: request.operation, identity: request.identity } }
+    if (request.operation === "app-endpoints" && Object.keys(request).length === 3 && isLaunchIdentity(request.identity) &&
+      record(request.app) && Object.keys(request.app).length === 1 && typeof request.app.bundleId === "string")
+      return { type: value.type, id: value.id, sidecarGeneration: value.sidecarGeneration, request: { operation: "app-endpoints", identity: request.identity, app: { bundleId: request.app.bundleId } } }
+    if (request.operation === "container-start" && Object.keys(request).length === 3 && isLaunchIdentity(request.identity) && isContainerStart(request.start))
+      return { type: value.type, id: value.id, sidecarGeneration: value.sidecarGeneration, request: { operation: "container-start", identity: request.identity, start: request.start } }
     return undefined
   }
   if (value.type === "codepuppy.connector-launch.diagnostic.result" && record(value.result)) {
@@ -535,6 +576,16 @@ export function isConnectorLaunchDiagnostic(value: unknown): value is ConnectorL
   return record(value) && isLaunchIdentity(value.identity) && strings(value.requestedCommand) && strings(value.effectiveCommand) && typeof value.cwd === "string" &&
     (value.exitCode === null || Number.isInteger(value.exitCode)) && (value.signal === null || typeof value.signal === "string") && typeof value.stderr === "string" &&
     ["launcher", "python", "packages", "handshake", "running"].includes(String(value.stage)) && typeof value.transcriptFile === "string" && path.isAbsolute(value.transcriptFile)
+}
+
+export function isContainerStart(value: unknown): value is ContainerStartV1 {
+  return record(value) && Object.keys(value).length === 3 && typeof value.image === "string" && strings(value.args) &&
+    record(value.environment) && Object.values(value.environment).every((item) => typeof item === "string")
+}
+
+export function isAppEndpoints(value: unknown): value is AppEndpointsV1 {
+  return record(value) && Array.isArray(value.loopbackPorts) && value.loopbackPorts.every((port) => Number.isSafeInteger(port) && port >= 1 && port <= 65535) &&
+    strings(value.unixSockets) && (value.unixSockets as string[]).every((item) => path.isAbsolute(item)) && typeof value.stateHome === "string" && path.isAbsolute(value.stateHome)
 }
 
 export function isRuntimeDependencyFacts(value: unknown): value is RuntimeDependencyFacts {

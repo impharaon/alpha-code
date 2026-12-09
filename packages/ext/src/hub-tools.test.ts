@@ -89,8 +89,8 @@ test("A3 tool contract is IDs only with source search, no secrets or routes", ()
     Object.keys((list.find((tool) => tool.name === name)!.input as { properties: object }).properties)
   expect(fields("codepuppy_hub_search")).toEqual(["query"])
   // #2000: a local connector's declared ports and setup (owner 2026-12-08).
-  expect(fields("codepuppy_hub_install")).toEqual(["id", "scope", "loopbackPorts", "setup"])
-  expect(fields("codepuppy_hub_create")).toEqual(["searchId", "name", "description", "files", "scope", "loopbackPorts", "setup"])
+  expect(fields("codepuppy_hub_install")).toEqual(["id", "scope", "appEndpoints", "loopbackPorts", "setup"])
+  expect(fields("codepuppy_hub_create")).toEqual(["searchId", "name", "description", "files", "scope", "appEndpoints", "loopbackPorts", "setup"])
   expect(fields("codepuppy_hub_status")).toEqual(["id", "kind"])
   expect(fields("codepuppy_diagnostics")).toEqual([])
   for (const tool of list)
@@ -449,21 +449,24 @@ test("#1994 hub_status without an id lists installed packages with the projectio
 test("#2000 hub_install and hub_create declare a local connector's port: the card is main's plan of the call and main receives it", async () => {
   const setup = { app: { name: "Sketchpad", bundle: "Sketchpad.app", brewCask: "sketchpad" }, addon: { command: ["uvx", "sketchpad-mcp==1.0.0", "install-addon"] }, finalStep: "打开 Sketchpad，在「设置 › 插件」里勾选「Sketchpad MCP」。" }
   const asked: unknown[] = []
-  const planned = (ref: unknown) => ({ subject: { name: typeof ref === "string" ? "Sketchpad MCP" : "sketchpad-bridge", source: typeof ref === "string" ? "mcp-registry" as const : "created" as const, connects: [{ name: "Sketchpad", ports: [9876] }] }, referenceDigest: "sha256:" + "2".repeat(64) })
+  const planned = (ref: unknown) => ({ subject: { name: typeof ref === "string" ? "Sketchpad MCP" : "sketchpad-bridge", source: typeof ref === "string" ? "mcp-registry" as const : "created" as const, connects: [{ kind: "ports" as const, name: "Sketchpad", ports: [9876] }] }, referenceDigest: "sha256:" + "2".repeat(64) })
   const resolve = async (ref: unknown, call?: unknown) => { asked.push([ref, call]); return planned(ref) }
   const install = (input: Record<string, unknown>) => ({ tool: "codepuppy_hub_install", input: { id: "cand_sketch", ...input } })
   expect(await resolveHubInstallAsk(install({ loopbackPorts: [9876], setup }), true, resolve, "/work/a")).toEqual(planned("cand_sketch"))
   expect(await resolveHubInstallAsk(install({ scope: "this-project" }), true, resolve, "/work/a")).toEqual(planned("cand_sketch"))
+  // DESIGN-connector-local-reach rev 7: the app a connector reaches, by bundle ID.
+  expect(await resolveHubInstallAsk(install({ appEndpoints: { bundleId: "org.blenderfoundation.blender" } }), true, resolve, "/work/a")).toEqual(planned("cand_sketch"))
   const draft = { searchId: "search_main", name: "sketchpad-bridge", description: "Drive Sketchpad", files: [{ path: ".mcp.json", text: "{}" }] }
   expect(await resolveHubInstallAsk({ tool: "codepuppy_hub_create", input: { ...draft, loopbackPorts: [9876] } }, true, resolve, "/work/a")).toEqual(planned({}))
   expect(asked).toEqual([
     ["cand_sketch", { scope: "all-projects", directory: "/work/a", connector: { loopbackPorts: [9876], setup } }],
     ["cand_sketch", { scope: "this-project", directory: "/work/a" }],
+    ["cand_sketch", { scope: "all-projects", directory: "/work/a", connector: { appEndpoints: { bundleId: "org.blenderfoundation.blender" } } }],
     [{ kind: "created", draft }, { scope: "all-projects", directory: "/work/a", connector: { loopbackPorts: [9876] } }],
   ])
   // main cannot answer: the own plugin still names itself, an ID stays unverified.
   expect(await resolveHubInstallAsk({ tool: "codepuppy_hub_create", input: draft }, true, async () => undefined)).toEqual({ subject: { name: "sketchpad-bridge", source: "created" } })
-  for (const bad of [{ loopbackPorts: [] }, { loopbackPorts: [0] }, { loopbackPorts: [65536] }, { loopbackPorts: [9876, 9876] }, { loopbackPorts: ["9876"] }, { loopbackPorts: 9876 }, { setup: { app: { name: "Sketchpad" } } }, { setup: { finalStep: "x", steps: [] } }])
+  for (const bad of [{ loopbackPorts: [] }, { loopbackPorts: [0] }, { loopbackPorts: [65536] }, { loopbackPorts: [9876, 9876] }, { loopbackPorts: ["9876"] }, { loopbackPorts: 9876 }, { setup: { app: { name: "Sketchpad" } } }, { setup: { finalStep: "x", steps: [] } }, { appEndpoints: { bundleId: "--help" } }, { appEndpoints: { bundleId: "org.blender", name: "Blender" } }, { appEndpoints: "org.blender" }])
     await expect(resolveHubInstallAsk(install(bad), true, resolve)).rejects.toThrow("not installed: invalid-connector")
 
   const h = bridgeWith({ views: [view([])] })
@@ -499,10 +502,10 @@ test("#2000 refused declarations say why: no single local connector, or a malfor
   const context = contextWith(async () => {})
   const refused = (detail: string) => bridgeWith({ views: [view([])], record: { requestId: "request_declared", stage: "failed", outcome: { ok: false, code: "invalid-draft", detail } } }).bridge
   const none = await tools(refused(ONE_LOCAL_CONNECTOR_NEEDED), context.context).codepuppy_hub_install!.execute({ id: "cand_skills", loopbackPorts: [9876] }, context.ctx)
-  expect(contentOf(none)).toBe("not installed: invalid-draft; loopbackPorts and setup go on a package with exactly one local MCP server, and this one has none or more than one. Install it without them, or build your own plugin with a single local server")
+  expect(contentOf(none)).toBe("not installed: invalid-draft; loopbackPorts, appEndpoints and setup go on a package with exactly one local MCP server, and this one has none or more than one. Install it without them, or build your own plugin with a single local server")
   const other = await tools(refused("Created plugin draft is invalid at /private/tmp/x"), context.context).codepuppy_hub_install!.execute({ id: "cand_skills" }, context.ctx)
   expect(contentOf(other)).toBe("not installed: invalid-draft")
-  const malformed = "not installed: invalid-connector; loopbackPorts must list different port numbers from 1 to 65535, and setup may hold only app { name, bundle like Name.app, brewCask }, addon { command as a list of words } and finalStep as one plain sentence. Correct them and call again"
+  const malformed = "not installed: invalid-connector; loopbackPorts must list different port numbers from 1 to 65535, appEndpoints may hold only bundleId (the app's bundle identifier, like org.blenderfoundation.blender), and setup may hold only app { name, bundle like Name.app, brewCask }, addon { command as a list of words } and finalStep as one plain sentence. Correct them and call again"
   await expect(resolveHubInstallAsk({ tool: "codepuppy_hub_install", input: { id: "cand_sketch", loopbackPorts: [0] } }, true, async () => undefined)).rejects.toThrow(malformed)
   await expect(tools(refused(""), context.context).codepuppy_hub_create!.execute({ searchId: "search_main", name: "n", description: "d", files: [], setup: { steps: [] } }, context.ctx)).rejects.toThrow(malformed)
 })

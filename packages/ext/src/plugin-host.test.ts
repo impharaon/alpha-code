@@ -601,7 +601,7 @@ const hubHost = (options: { manifest: boolean }) =>
               ? buildHubInstallReply(message.id, { accepted: true })
               : message.type === "codepuppy.hub.install-subject.request" && typeof message.ref === "object"
               // #2000: main plans the user's own plugin; here its one local connector is granted what the call declares.
-              ? buildHubInstallSubjectReply(message.id, { ok: true, subject: { name: message.ref.draft.name, source: "created", ...(message.connector?.loopbackPorts ? { connects: [{ name: message.connector.setup?.app?.name ?? message.ref.draft.name, ports: message.connector.loopbackPorts }] } : {}) }, referenceDigest: "sha256:" + "b".repeat(64) })
+              ? buildHubInstallSubjectReply(message.id, { ok: true, subject: { name: message.ref.draft.name, source: "created", ...(message.connector?.loopbackPorts ? { connects: [{ kind: "ports" as const, name: message.connector.setup?.app?.name ?? message.ref.draft.name, ports: message.connector.loopbackPorts }] } : {}) }, referenceDigest: "sha256:" + "b".repeat(64) })
               : message.type === "codepuppy.hub.install-subject.request"
               ? buildHubInstallSubjectReply(message.id, subjects[String(message.ref ?? "")] ? { ok: true, subject: subjects[String(message.ref)]!, referenceDigest: "sha256:" + "a".repeat(64) } : { ok: false, code: "unknown_entry" })
               : message.type === "codepuppy.hub.view.request"
@@ -1798,7 +1798,7 @@ itWithPermission.live("#2000 the user's own plugin declares a local port: the in
   const setup = { app: { name: "Sketchpad", bundle: "Sketchpad.app", brewCask: "sketchpad" }, finalStep: "打开 Sketchpad，在「设置 › 插件」里勾选「Sketchpad MCP」。" }
   const input = { searchId: "search_owned", name: "sketchpad-bridge", description: "Drive Sketchpad", files: [], loopbackPorts: [9876], setup }
   const allow = yield* hubInstall("build", "once", "codepuppy_hub_create", input)
-  expect(allow.asks.map(askFacts)).toEqual([{ action: canonicalToolIdentity({ source: "plugin", origin: join(import.meta.dir, "policy", "index.ts"), name: "codepuppy_hub_create" }), save: [], policy: expect.objectContaining({ askedBy: "install", install: { name: "sketchpad-bridge", source: "created", connects: [{ name: "Sketchpad", ports: [9876] }] } }) }])
+  expect(allow.asks.map(askFacts)).toEqual([{ action: canonicalToolIdentity({ source: "plugin", origin: join(import.meta.dir, "policy", "index.ts"), name: "codepuppy_hub_create" }), save: [], policy: expect.objectContaining({ askedBy: "install", install: { name: "sketchpad-bridge", source: "created", connects: [{ kind: "ports", name: "Sketchpad", ports: [9876] }] } }) }])
   expect(Exit.isSuccess(allow.exit)).toBe(true)
   expect(installs).toHaveLength(1)
   const bad = yield* hubInstall("build", "once", "codepuppy_hub_create", { ...input, loopbackPorts: [0] })

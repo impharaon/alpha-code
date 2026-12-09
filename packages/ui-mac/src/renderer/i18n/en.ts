@@ -51,6 +51,7 @@ export const dict = {
   "codepuppy.connectorLaunch.workspaceAction": "Choose folder",
   "codepuppy.connectorLaunch.dependency": "Install {{program}} first",
   "codepuppy.connectorLaunch.dependencyAction": "Ask assistant",
+  "codepuppy.connectorLaunch.dockerNotRunning": "Open Docker first",
   "codepuppy.connectorLaunch.failed": "Launch failed",
   "codepuppy.connectorLaunch.assistant": "Ask assistant to investigate",
 
@@ -1379,6 +1380,8 @@ export const dict = {
   "codepuppy.permission.verbTool": "Use a tool",
   "codepuppy.permission.verbInstall": "Install",
   "codepuppy.permission.installConnects": "It will connect to {{name}} on this Mac (port {{ports}})",
+  "codepuppy.permission.installConnectsApp": "It will connect to {{name}} while it runs on this Mac",
+  "codepuppy.permission.installRunsContainer": "It will run {{image}} in Docker",
   "codepuppy.permission.verbBash": "Run a command",
   "codepuppy.permission.verbEdit": "Edit files",
   "codepuppy.permission.verbExternalDirectory": "Access folders outside the project",

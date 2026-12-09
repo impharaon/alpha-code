@@ -33,6 +33,9 @@ if (env.CODEPUPPY_MCP_LAUNCH_FILE)
       cwd: process.cwd(),
       key: env.CONNECTOR_CURRENT_KEY,
       homePresent: env.HOME !== undefined,
+      // DESIGN-connector-local-reach: the launch's reach grant and the state directory a bridge connector reads.
+      grant: env.CODEPUPPY_EXEC_GRANT,
+      stateHome: env.XDG_STATE_HOME,
     }),
   )
 const mark = (value: string) => {
@@ -42,6 +45,11 @@ const mark = (value: string) => {
 mark("+")
 if (env.CODEPUPPY_MCP_EXIT_STDERR) {
   process.stderr.write(`${env.CODEPUPPY_MCP_EXIT_STDERR}\n`)
+  process.exit(3)
+}
+// DESIGN-connector-local-reach B-1: a bridge connector whose app is not open yet fails to start.
+if (env.CODEPUPPY_MCP_EXIT_UNLESS_FILE && !existsSync(env.CODEPUPPY_MCP_EXIT_UNLESS_FILE)) {
+  process.stderr.write("bridge not open\n")
   process.exit(3)
 }
 if (env.CODEPUPPY_MCP_PID_FILE) writeFileSync(env.CODEPUPPY_MCP_PID_FILE, String(process.pid))

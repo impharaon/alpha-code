@@ -828,11 +828,15 @@ describe("#1994 三键卡:始终允许按请求种类写进设置", () => {
       authority: { kind: "codepuppy-bundled", bindingId: "plugin:codepuppy-ext", evidenceDigest: `sha256:${"a".repeat(64)}` },
     }
     const cases = [
-      { install: { name: "Sketchpad MCP", source: "mcp-registry", connects: [{ name: "Sketchpad", ports: [9876] }] }, lines: ["它会连接本机的 Sketchpad（端口 9876）"] },
-      { install: { name: "sketchpad-bridge", source: "created", connects: [{ name: "sketchpad-bridge", ports: [9876, 9877] }] }, lines: ["它会连接本机的 sketchpad-bridge（端口 9876、9877）"] },
-      { install: { name: "Studio", source: "catalog", connects: [{ name: "Sketchpad", ports: [7000] }, { name: "paint", ports: [8000] }] }, lines: ["它会连接本机的 Sketchpad（端口 7000）", "它会连接本机的 paint（端口 8000）"] },
-      { install: { name: "Studio", source: "catalog", connects: [{ name: "Sketchpad", ports: [0] }, { name: "paint", ports: [8000] }] }, lines: ["它会连接本机的 paint（端口 8000）"] },
-      { install: { name: "Sketchpad MCP", source: "mcp-registry", connects: [{ name: " ", ports: [9876] }] }, lines: [] },
+      { install: { name: "Sketchpad MCP", source: "mcp-registry", connects: [{ kind: "ports", name: "Sketchpad", ports: [9876] }] }, lines: ["它会连接本机的 Sketchpad（端口 9876）"] },
+      { install: { name: "sketchpad-bridge", source: "created", connects: [{ kind: "ports", name: "sketchpad-bridge", ports: [9876, 9877] }] }, lines: ["它会连接本机的 sketchpad-bridge（端口 9876、9877）"] },
+      { install: { name: "Studio", source: "catalog", connects: [{ kind: "ports", name: "Sketchpad", ports: [7000] }, { kind: "ports", name: "paint", ports: [8000] }] }, lines: ["它会连接本机的 Sketchpad（端口 7000）", "它会连接本机的 paint（端口 8000）"] },
+      { install: { name: "Studio", source: "catalog", connects: [{ kind: "ports", name: "Sketchpad", ports: [0] }, { kind: "ports", name: "paint", ports: [8000] }] }, lines: ["它会连接本机的 paint（端口 8000）"] },
+      { install: { name: "Sketchpad MCP", source: "mcp-registry", connects: [{ kind: "ports", name: " ", ports: [9876] }] }, lines: [] },
+      // DESIGN-connector-local-reach §4.2: a running app by the name main read from its bundle; a container image without its digest.
+      { install: { name: "Blender MCP", source: "mcp-registry", connects: [{ kind: "app", bundleId: "org.blenderfoundation.blender", name: "Blender" }] }, lines: ["它会连接本机正在运行的 Blender"] },
+      { install: { name: "spotdb", source: "mcp-registry", connects: [{ kind: "container", image: `docker.io/spotdb/mcp:1.2@sha256:${"a".repeat(64)}` }] }, lines: ["它会用 Docker 运行 docker.io/spotdb/mcp:1.2"] },
+      { install: { name: "Sketchpad MCP", source: "mcp-registry", connects: [{ name: "Sketchpad", ports: [9876] }] }, lines: [] },
       { install: { name: "Sketchpad MCP", source: "mcp-registry", connects: { name: "Sketchpad", ports: [9876] } }, lines: [] },
       { install: { name: "Context7", source: "claude-marketplace" }, lines: [] },
     ]

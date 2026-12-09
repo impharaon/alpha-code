@@ -237,7 +237,9 @@ export function PackageApiKeyDialog(props: {
   )
 }
 
-type OAuthPhase = { kind: "intro" } | { kind: "waiting" } | { kind: "failed"; failure: ConnectorAuthFailure }
+/** 登录没成的原因:协议给的登记码,或浏览器那边完成了、连接器却仍要求登录(`needs_auth`,#2000)。 */
+type OAuthFailure = { code: ConnectorAuthFailure["code"] | "needs_auth"; message: string }
+type OAuthPhase = { kind: "intro" } | { kind: "waiting" } | { kind: "failed"; failure: OAuthFailure }
 
 const AUTH_FAILURE_CODES: ReadonlySet<string> = new Set<ConnectorAuthFailure["code"]>(["invalid_client", "unrecognized_client_id", "access_denied", "expired", "cancelled", "transport"])
 /** 服务方不认这个连接器的授权客户端:只有重置登录配置(重新注册客户端)才可能好。 */
@@ -313,9 +315,12 @@ export function PackageOAuthDialog(props: {
       })
       if (attempt !== controller) return
       attempt = undefined
-      const failure = oauthFailureOf(status)
-      if (failure?.code === "cancelled") return
+      const refused = oauthFailureOf(status)
+      if (refused?.code === "cancelled") return
       props.onOutcome?.(status)
+      // 只有连上(或连接器本来就关着)才算登录成了;浏览器那边完成了、连接器却仍要求登录也是没成,说出来、给「重试」(#2000)。
+      const signedIn = status.status === "connected" || status.status === "disabled"
+      const failure: OAuthFailure | undefined = refused ?? (signedIn ? undefined : { code: "needs_auth", message: "error" in status && typeof status.error === "string" ? status.error : "" })
       // R1 #13:还没建出尝试就被拒(main 读不到尝试状态)—— 把码报给 main,投影同样显示「授权配置错误」。
       const pack = key()
       if (pack && failure && !attempted && (failure.code === "invalid_client" || failure.code === "unrecognized_client_id"))
@@ -361,7 +366,7 @@ export function PackageOAuthDialog(props: {
       setResetting(false)
     }
   }
-  const copyDiagnostic = async (failure: ConnectorAuthFailure) => {
+  const copyDiagnostic = async (failure: OAuthFailure) => {
     try {
       await navigator.clipboard.writeText(`${failure.code}${failure.message ? `: ${failure.message}` : ""}`)
       setCopied(true)
@@ -388,7 +393,7 @@ export function PackageOAuthDialog(props: {
               {EXTENSION_STAGE_COPY.reopenBrowser}
             </UiButton>
           </Match>
-          <Match when={phase().kind === "failed" ? (phase() as { failure: ConnectorAuthFailure }).failure : undefined}>
+          <Match when={phase().kind === "failed" ? (phase() as { failure: OAuthFailure }).failure : undefined}>
             {(failure) => (
               <>
                 <UiButton variant="secondary" icon="copy" data-stage-copy-diagnostic="" onClick={() => void copyDiagnostic(failure())}>
@@ -425,7 +430,7 @@ export function PackageOAuthDialog(props: {
               />
             </CollapsibleGroup>
           </Match>
-          <Match when={phase().kind === "failed" ? (phase() as { failure: ConnectorAuthFailure }).failure : undefined}>
+          <Match when={phase().kind === "failed" ? (phase() as { failure: OAuthFailure }).failure : undefined}>
             {(failure) => (
               <InlineNotice tone="error" title={EXTENSION_STAGE_COPY.authFailedTitle(props.label)}>
                 <span data-stage-failure={failure().code}>{CONNECTOR_AUTH_FAILURE_COPY[failure().code] ?? failure().message}</span>

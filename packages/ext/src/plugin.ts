@@ -258,7 +258,7 @@ export const CodePuppyExt: Plugin.Plugin = {
           editor.add(tool)
         for (const tool of createHubTools(hubBridge, context, policy.askInstall)) editor.add(tool)
         // #1897(ADR-055):原生云工具;识图由识图钩子提供(用本会话的图片登记簿),视频理解见下方的视频变换。
-        for (const tool of createCloudTools(hubBridge, context)) editor.add(tool)
+        for (const tool of createCloudTools(hubBridge, context, vision.imageGenerated)) editor.add(tool)
         editor.add(vision.tool())
         editor.add(cloudVideo.tool)
         for (const tool of editor.list()) {

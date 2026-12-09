@@ -316,6 +316,15 @@ export class VisionSession {
     return entry
   }
 
+  /**
+   * 撤下一张图的登记(生图写下的文件之后被改过,钩子在追问时核出来):移出登记簿,其余图的编号不动;不记进 evicted ——
+   * 同一内容日后经历史再出现(例如重新 Read)照常登记。
+   */
+  forget(hash: string): void {
+    const index = this.entries.findIndex((e) => e.hash === hash)
+    if (index >= 0) this.entries.splice(index, 1)
+  }
+
   /** 本会话登记过的图(编号升序)。 */
   list(): readonly VisionImageEntry[] {
     return this.entries

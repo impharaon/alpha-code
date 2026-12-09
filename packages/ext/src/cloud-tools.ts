@@ -146,8 +146,14 @@ const dispatchInput = objectInput(
 /**
  * 8 个经 main 直接执行的云工具(识图、视频理解见文件头)。`directory` 取本 Location —— 2.x 的工具上下文没有 directory,
  * 插件 setup 按 Location 跑(codepuppy-tools.ts 同一做法);生图落盘与派发的回流都以它为项目根。
+ * `imageGenerated`:生图落盘后把本会话、这次写下的路径与 sha256 报给识图登记簿(cloud-vision-hooks.ts)—— 它只认这份记录,
+ * 不认历史里的生图结果本身。
  */
-export function createCloudTools(bridge: Pick<HubBridge, "cloudAccess" | "cloudCall">, context: Pick<Plugin.Context, "location">): ToolInfo[] {
+export function createCloudTools(
+  bridge: Pick<HubBridge, "cloudAccess" | "cloudCall">,
+  context: Pick<Plugin.Context, "location">,
+  imageGenerated?: (sessionID: string, image: { saved_path: string; sha256: string }) => Promise<void>,
+): ToolInfo[] {
   const directory = context.location.directory
   const tool = (
     name: Exclude<CloudCallTool, "cloud_vision">,
@@ -159,6 +165,9 @@ export function createCloudTools(bridge: Pick<HubBridge, "cloudAccess" | "cloudC
     options: { codemode: false },
     async execute(args: unknown, ctx: ToolContext) {
       const output = await callCloud(bridge, { tool: name, args, directory, ctx, timeoutMs: BRIDGE_TIMEOUT_MS[name] })
+      const saved = output as { saved_path?: unknown; sha256?: unknown } | null
+      if (name === "cloud_image_generate" && imageGenerated && typeof saved?.saved_path === "string" && saved.saved_path && typeof saved.sha256 === "string")
+        await imageGenerated(ctx.sessionID, { saved_path: saved.saved_path, sha256: saved.sha256 })
       return { content: JSON.stringify(output), metadata: {} }
     },
   })

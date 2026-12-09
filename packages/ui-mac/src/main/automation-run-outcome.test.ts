@@ -19,16 +19,19 @@ const sample = (scenario: string) => samples.find((item) => item.scenario === sc
 test("真实直接拒绝与 Code Mode completed 的拒绝都能投影,正常成功不误报", () => {
   expect(firstAutomationDenial(sample("default").messages, "standard")).toBeUndefined()
   expect(firstAutomationDenial(sample("ask").messages, "standard")).toBeUndefined()
-  expect(firstAutomationDenial(sample("readonly").messages, "readonly")).toBe("这个任务是只读档,不能使用「echo」。")
-  expect(firstAutomationDenial(sample("binding").messages, "standard")).toContain("到 设置 → 工具 处理后")
+  expect(firstAutomationDenial(sample("readonly").messages, "readonly")).toMatchObject({ reason: "readonly", tool: "echo", message: "这个任务是只读档,不能使用「echo」。" })
+  expect(firstAutomationDenial(sample("binding").messages, "standard")?.message).toContain("到 设置 → 工具 处理后")
   for (const scenario of ["env", "subagent", "outside"])
-    expect(firstAutomationDenial(sample(scenario).messages, "standard")).toBe(
-      `自动化任务不能使用「${scenario === "subagent" ? "subagent" : "read"}」做这一步。`,
-    )
+    expect(firstAutomationDenial(sample(scenario).messages, "standard")).toEqual({
+      version: 1,
+      reason: "refused",
+      tool: scenario === "subagent" ? "subagent" : "read",
+      message: `自动化任务不能使用「${scenario === "subagent" ? "subagent" : "read"}」做这一步。`,
+    })
 })
 
 test("按调用时间取第一条,坏 metadata 和非终态不会冒充拒绝", () => {
-  expect(firstAutomationDenial([...sample("binding").messages, ...sample("readonly").messages], "standard")).toBe(
+  expect(firstAutomationDenial([...sample("binding").messages, ...sample("readonly").messages], "standard")?.message).toBe(
     "这个任务是只读档,不能使用「echo」。",
   )
   const messages = structuredClone(sample("readonly").messages)
@@ -55,7 +58,7 @@ test("全量读取跟随真实游标,第二页不带 order,早期拒绝不会被
       return Response.json({ message: "Cursor cannot be combined with order" }, { status: 400 })
     return Response.json(pages[queries.length - 1])
   }) as typeof fetch)
-  expect(await readAutomationDenial(client, "ses_fixture", "standard")).toContain("「echo」需要你先确认")
+  expect((await readAutomationDenial(client, "ses_fixture", "standard"))?.message).toContain("「echo」需要你先确认")
   expect(queries).toHaveLength(3)
   expect(queries[0]!.get("order")).toBe("asc")
   expect(queries[1]!.get("cursor")).toBe(sample("default").cursor.next)

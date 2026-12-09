@@ -11,7 +11,7 @@ review:
   reviewed_sha: "c815d4c620"
   verdict: "R3 BLOCK; F3、F4 采纳并修正(b38e78ba70),F1、F2 经 owner 裁决划在防护边界之外(2026-11-13 U-02,另由 alpha-code#1708 收口);编排器核对后冻结,未再送审"
 owners: [owner]
-last_reviewed: 2026-11-14
+last_reviewed: 2026-12-09
 review_after: 2027-05-13
 ---
 
@@ -117,7 +117,7 @@ type LiveUnattended = Map<string /* sessionID */, {
 
 | 唯一写入口 | 登记(发 prompt 之前) | 注销 |
 | --- | --- | --- |
-| 本地运行 `executeTask` | `session.create` 返回后生成 `promptID = SessionMessage.ID.create()`,`set(sessionID, { agent: task.target.agent, promptID })`,推送并等回执(下);随后以 `id: promptID` 发 prompt | `finally`,推送新名单,不等回执 |
+| 本地运行 `executeTask` | `session.create` 返回后生成 `promptID = SessionMessage.ID.create()`,`set(sessionID, { agent: AUTOMATION_DEFAULTS.agentStandard, promptID })`(§4.6),推送并等回执(下);随后以 `id: promptID` 发 prompt | `finally`,推送新名单,不等回执 |
 | 一句话解析 `llmParseAutomation` | 同上,`set(sessionID, { promptID })`(不带 agent ⇒ 档位 none);建会话时另带会话规则 `permissions: [{ action: "subagent", resource: "*", effect: "deny" }]`,不产生子会话 | `finally`(既有删会话之前) |
 
 **窄消息**(加入 `codepuppy-sidecar-messages.ts` 的穷举族,build/parse 成对、parse 失败即丢):
@@ -226,7 +226,7 @@ function unattendedGateVerdict(profile: UnattendedProfile, s: GateSubject): Gate
 **调度器投影(规则冻结):** 输入是这次运行会话的全部消息(会话为本次新建;回合成功、失败、中断都读)。按时间顺序取第一个满足下列之一的工具调用:
 
 - (a) 任意终态,`Schema.decodeUnknownOption(UnattendedDenial)(part.state.metadata?.[UNATTENDED_DENIAL_KEY])` 为 Some ⇒ 原因 = `denial.message`(T1 直接调用、Code Mode 外层);
-- (b) `part.state.status === "error" && part.state.error.type === "permission.rejected"` ⇒ 原因 = `unattendedDenialCopy(profile === "readonly" ? "readonly" : "refused", part.name)`。`profile = AUTOMATION_PROFILES[task.target.agent]`。覆盖已配置的 deny(读 `.env`、派子任务、项目外目录、只读档的写入与命令、标准档的破坏类命令)与 T2 的直接调用拒绝(P-18)。今天记下的类型已能区分,不加新标记。
+- (b) `part.state.status === "error" && part.state.error.type === "permission.rejected"` ⇒ 原因 = `unattendedDenialCopy(profile === "readonly" ? "readonly" : "refused", part.name)`。`profile = AUTOMATION_PROFILES[AUTOMATION_DEFAULTS.agentStandard]`(§4.6)。覆盖已配置的 deny(读 `.env`、派子任务、项目外目录、只读档的写入与命令、标准档的破坏类命令)与 T2 的直接调用拒绝(P-18)。今天记下的类型已能区分,不加新标记。
 
 命中且不是这次运行的超时 ⇒ 运行记录 `status: "failed"`、`summary: <原因>`;`status.json` 的 `status: "failed"`、`error: <原因>`;回合成功时 `report.md` 照写。未命中,且本次运行取消过补充信息表单(§4.5),且回合没有成功 ⇒ 同上,原因 = `elicitationCopy(表单 metadata.server)`(规格 v2)。其余与今天完全相同;超时照旧记 `timeout`。
 
@@ -240,6 +240,13 @@ function unattendedGateVerdict(profile: UnattendedProfile, s: GateSubject): Gate
 - 时限:表单出现起 1 s 内。发现方式(引擎事件流或轮询表单列表)由 plan 定。
 - 错误:已结束/不存在忽略;其它错误记日志,不改变运行结局。
 - 归属:本引擎没有任何补充信息带会话归属(P-20),真实连接器全部落在这一种;按项目取消是能做到的最小归属。同一项目里有人在场会话的同类表单也会被取消,但正式版没有任何界面能显示或回答它们,也没有别的客户端连得上(P-20)。编排器对 R1 F5 的裁决:不采纳收窄(§10)。
+
+### 4.6 定时任务一律自动档(spec v4,owner 2026-12-09「定时任务全部按照 自动 档。」)
+
+- 调度器每次本机运行都以 `AUTOMATION_DEFAULTS.agentStandard` 建会话、登记在册,`profile` 恒为 standard;任务不再有 `target.agent` 与 `permissionProfile`,文件里存过的值不读,存储层也不校验。
+- 新建与任务详情不再有「权限」一行与改成「自动」前的确认;`AutomationEdit` 没有 `permission`。
+- T1 的 readonly 一行与文案二只对只读载体成立,自动化运行不再走到;只读载体仍在注入与 `AUTOMATION_PROFILES` 里,删不删另议。O-2 随之关闭。
+- 没通过内容安全审核的运行,记录带 `blocked: { kind: "moderation", stage }`:`send` = 本机词表在发出前拦下;`run` = 供应商在运行中途拦下,引擎把这一轮记成 `provider.content-filter`,`promptAndWait` 以 `EngineTurnError.errorType` 带出。运行表与 summary 同一句话。云端任务在平台上运行,不在此列。
 
 ### API
 
@@ -263,7 +270,7 @@ function unattendedGateVerdict(profile: UnattendedProfile, s: GateSubject): Gate
 | --- | --- |
 | AC-01 | 已启用 ⇒ 今天就不问;类别默认询问 ⇒ T1 standard 放行,不调 assert,无请求 |
 | AC-02 | 每次询问 ⇒ T1 standard 放行 |
-| AC-03 | T1 readonly ⇒ 文案二 + 4.4 (a);Code Mode 里同样经外层 metadata |
+| AC-03 | §4.6:存着只读 / 请求审批档的任务以自动档载体运行,T1 standard 放行 |
 | AC-04 | 已配置的 deny 先于钩子(P-02),拒绝本身不改;记录经 4.4 (b),文案三 |
 | AC-05 | 4.5(带项目目录) |
 | AC-06 | §6 I-4:不在册的会话不进入任何新分支,判定不依赖任何进程间往返;`permission.ts` 不改 |
@@ -381,7 +388,7 @@ R3-F3 时序在改后文本上的走查:A 的标准档运行结束,main 的 `fin
 | G-1、G-3(原规格缺口)补充信息与固定拒绝的两句文案 | 已按 owner U-17 写入规格 v2(`8573c17dd8`),§4.1 取用 | 已关闭 | — |
 | G-2(备用收窄) | 编排器裁决不采纳 F5,不需要 | 已关闭 | 出现正式版里由人作答补充信息的界面 |
 | O-1 AC-08 的「已停用」一支:已停用的工具不出现在模型的工具清单里(`catalog.ts:1-17`,F6 既有),常见情形是模型根本不调用、回合可能成功、记录没有失败行 | 只有调用真的到达闸时(按名调用、清单与停用之间的竞态)才出文案一 | 让模型看见停用工具会推翻 F6 裁决,超出规格(BR-03「本规格不改」) | owner 要求「任务需要已停用的工具时也写原因」 |
-| O-2 AC-03 的「写入类连接器工具」:系统没有连接器工具的读写分类(`risk.ts` 无 MCP 写入规则);用户在设置里启用过的连接器工具,只读档今天就直接执行(载体规则无 `mcp:*`,P-04;R1 核对一致) | AC-03 对未启用(默认询问/每次询问)的连接器工具成立;已启用的照旧执行 | BR-04「只读档不变」 | owner 要求只读档拒绝一切连接器工具 |
+| O-2(spec v4 起关闭,见 §4.6)AC-03 的「写入类连接器工具」:系统没有连接器工具的读写分类(`risk.ts` 无 MCP 写入规则);用户在设置里启用过的连接器工具,只读档今天就直接执行(载体规则无 `mcp:*`,P-04;R1 核对一致) | AC-03 对未启用(默认询问/每次询问)的连接器工具成立;已启用的照旧执行 | BR-04「只读档不变」 | owner 要求只读档拒绝一切连接器工具 |
 | O-3 项目文档可在后加载的层给载体 agent 追加规则(`config/plugin/agent.ts:74-103`),加载先后未核实 | 可能放宽载体的静态规则;本设计不读规则定档位,放行只作用于询问,不碰已配置的 deny | 既有面,与本规格无关 | 另有证据表明项目层排在注入层之后 |
 | O-4 `hub-tools.ts:47` 按前缀判自动化载体 | K1/K2 的又一份载体知识 | 不在本 AC 内;在册时 T2 已兜住 | 下一次改载体名单 |
 | O-5(R3 后)用户往正在跑的自动化会话里插话,插话之后的部分走有人在场的路径:出卡,没人点则走既有 300 s,运行可能因此超时 | 有人在场就给卡片,与规格「有人在场的对话保持现状」一致 | 这是 R3-F3 修法的直接后果 | 出现真实反馈 |

@@ -96,15 +96,15 @@ installPreloadStub({
 })
 
 const fixtureTasks = [
-  { id: "a1", name: "检查未处理的 TODO", nlText: "", schedule: { kind: "cron", expr: "0 9 * * *" }, target: { projectDir: "/Users/me/orbit-web", agent: "codepuppy-automation" }, prompt: "检查 TODO", execution: "local", permissionProfile: "readonly", budget: { maxDurationMin: 15 }, overlapPolicy: "skip", catchUpPolicy: "skip", notify: { system: true }, enabled: true, createdAt: "2026-11-01T00:00:00.000Z", nextFireAt: Date.now() + 86_400_000, running: false, lastRun: { at: new Date().toISOString(), status: "ok", summary: "完成" },
+  { id: "a1", name: "检查未处理的 TODO", nlText: "", schedule: { kind: "cron", expr: "0 9 * * *" }, target: { projectDir: "/Users/me/orbit-web" }, prompt: "检查 TODO", execution: "local", budget: { maxDurationMin: 15 }, overlapPolicy: "skip", catchUpPolicy: "skip", notify: { system: true }, enabled: true, createdAt: "2026-11-01T00:00:00.000Z", nextFireAt: Date.now() + 86_400_000, running: false, lastRun: { at: new Date().toISOString(), status: "ok", summary: "完成" },
     // 任务详情的运行表:成功(回复首行)、失败(带重试)、手动停止各一行,会话可打开。
     history: [
       { at: new Date().toISOString(), status: "ok", durationMs: 149_000, summary: "找到 3 处未处理的 TODO，已列成清单", target: { kind: "local-session", engine: "automation", sessionID: "ses_a1" } },
       { at: new Date(Date.now() - 86_400_000).toISOString(), status: "failed", durationMs: 41_000, summary: "x", reasonCode: "automation-run-not-ready" },
       { at: new Date(Date.now() - 2 * 86_400_000).toISOString(), status: "stopped", durationMs: 63_000, summary: "已手动停止" },
     ] },
-  { id: "a2", name: "汇总上周提交写成周报", nlText: "", schedule: { kind: "cron", expr: "0 10 * * 1" }, target: { projectDir: "/Users/me/weekly-report", agent: "codepuppy-automation-standard" }, prompt: "周报", execution: "local", permissionProfile: "standard", budget: { maxDurationMin: 15 }, overlapPolicy: "skip", catchUpPolicy: "skip", notify: { system: true }, enabled: true, createdAt: "2026-11-01T00:00:00.000Z", nextFireAt: Date.now() + 5 * 86_400_000, running: false, lastRun: { at: "2026-11-11T09:00:00.000Z", status: "failed", summary: "x" } },
-  { id: "a3", name: "清理过期的预览分支", nlText: "", schedule: { kind: "cron", expr: "0 3 1 * *" }, target: { projectDir: "/Users/me/orbit-web", agent: "codepuppy-automation-standard" }, prompt: "清理", execution: "local", permissionProfile: "standard", budget: { maxDurationMin: 15 }, overlapPolicy: "skip", catchUpPolicy: "skip", notify: { system: true }, enabled: false, createdAt: "2026-11-01T00:00:00.000Z", nextFireAt: null, running: false },
+  { id: "a2", name: "汇总上周提交写成周报", nlText: "", schedule: { kind: "cron", expr: "0 10 * * 1" }, target: { projectDir: "/Users/me/weekly-report" }, prompt: "周报", execution: "local", budget: { maxDurationMin: 15 }, overlapPolicy: "skip", catchUpPolicy: "skip", notify: { system: true }, enabled: true, createdAt: "2026-11-01T00:00:00.000Z", nextFireAt: Date.now() + 5 * 86_400_000, running: false, lastRun: { at: "2026-11-11T09:00:00.000Z", status: "failed", summary: "x" } },
+  { id: "a3", name: "清理过期的预览分支", nlText: "", schedule: { kind: "cron", expr: "0 3 1 * *" }, target: { projectDir: "/Users/me/orbit-web" }, prompt: "清理", execution: "local", budget: { maxDurationMin: 15 }, overlapPolicy: "skip", catchUpPolicy: "skip", notify: { system: true }, enabled: false, createdAt: "2026-11-01T00:00:00.000Z", nextFireAt: null, running: false },
 ]
 // #shell-automations 左栏:再加一条正在跑的(两分钟前开始)与一条云端任务,四种第二行都出现。
 const sidebarTasks = [

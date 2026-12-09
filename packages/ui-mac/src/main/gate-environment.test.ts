@@ -79,3 +79,29 @@ test(
     expect(multi.output).toMatch(/3 条断言真的执行了/)
   },
 )
+
+// ── happy-dom 的观察者回调(scripts/test-preload.ts ⑤)────────────────────────────────
+// happy-dom 在目标节点上只用 WeakRef 指着 MutationObserver 的回调,别处没有强引用 ⇒ 一次 GC 之后观察者静默停报。
+// 预载在 observe() 到 disconnect() 之间拿住回调;去掉那一段,本条在 `Bun.gc(true)` 之后读不到任何回报。
+test("happy-dom MutationObserver 在强制 GC 之后仍然回报,disconnect 之后不再回报", async () => {
+  const { GlobalRegistrator } = await import("@happy-dom/global-registrator")
+  GlobalRegistrator.register()
+  try {
+    const turn = () => new Promise((resolve) => setTimeout(resolve, 0))
+    const seen: number[] = []
+    const observer = new MutationObserver((records) => seen.push(records.length))
+    observer.observe(document.body, { childList: true })
+    // WeakRef 的目标只在创建它的那一轮任务里保活;先离开这一轮,GC 才收得走没人拿住的回调。
+    await turn()
+    Bun.gc(true)
+    document.body.append(document.createElement("div"))
+    await turn()
+    expect(seen, "GC 之后观察者不再回报 —— 回调只被 happy-dom 的 WeakRef 指着").toEqual([1])
+    observer.disconnect()
+    document.body.append(document.createElement("div"))
+    await turn()
+    expect(seen, "disconnect 之后仍在回报").toEqual([1])
+  } finally {
+    await GlobalRegistrator.unregister()
+  }
+})

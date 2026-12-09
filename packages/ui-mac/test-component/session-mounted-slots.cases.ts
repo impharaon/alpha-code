@@ -343,24 +343,6 @@ async function waitFor(assertion: () => void, deadlineMs = 4_000) {
   throw failure
 }
 const text = (node: Element | null | undefined) => node?.textContent?.replace(/\s+/g, " ").trim() ?? ""
-/** 观察期间拿住的 MutationObserver 回调(见 observeHeld)。 */
-const heldObservers: unknown[] = []
-/**
- * 开始观察,并在 disconnect 前拿住回调。happy-dom 只用 WeakRef 指着观察者的回调,负载下一次 GC 就会把它收走,观察者从此
- * 不再回报(`Bun.gc(true)` 即可复现:后面的变化全记不到)。拿不到就直接失败,不让「没观察到」冒充「没变化」。
- */
-function observeHeld(observer: MutationObserver, target: Node, options: MutationObserverInit) {
-  observer.observe(target, options)
-  const key = Object.getOwnPropertySymbols(target).find((symbol) => symbol.description === "mutationListeners")
-  const listeners = key ? (target as unknown as Record<symbol, Array<{ callback?: WeakRef<object> }>>)[key] : undefined
-  const callbacks = (listeners ?? []).map((listener) => listener.callback?.deref()).filter(Boolean)
-  expect(callbacks.length, "拿不住观察者回调:happy-dom 的内部结构变了").toBeGreaterThan(0)
-  heldObservers.push(...callbacks)
-  return () => {
-    observer.disconnect()
-    heldObservers.length = 0
-  }
-}
 const click = (node: Element | null | undefined) => {
   node?.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" }))
   node?.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, button: 0, pointerType: "mouse" }))
@@ -830,7 +812,9 @@ describe("回答进行中与答完,输入框的模型区不闪", () => {
       if (seen.at(-1) !== entry) seen.push(entry)
     }
     note()
-    const stopObserving = observeHeld(new MutationObserver(note), host, { subtree: true, childList: true, characterData: true, attributes: true })
+    // happy-dom 只用 WeakRef 指着观察者回调;拿住它直到 disconnect 的是本包测试预载(scripts/test-preload.ts ⑤)。
+    const observer = new MutationObserver(note)
+    observer.observe(host, { subtree: true, childList: true, characterData: true, attributes: true })
     const frame = (type: string, data: Record<string, unknown> = {}) => engine.push({ type, location: { directory: DIRECTORY }, data: { sessionID: SESSION, ...data } })
     // 负载下渲染慢:按状态等,不按固定的拍数;期限放宽。
     const SLOW = 15_000
@@ -861,7 +845,7 @@ describe("回答进行中与答完,输入框的模型区不闪", () => {
         expect(Date.now() - quiet.since).toBeGreaterThanOrEqual(300)
       }, SLOW)
     } finally {
-      stopObserving()
+      observer.disconnect()
     }
     expect(seen).toEqual([`${name} | - | 发送`, `${name} | - | 停止`, `${name} | - | 发送`])
     expect(modelReads(), "回合里不该重读引擎模型清单").toBe(readsBefore)

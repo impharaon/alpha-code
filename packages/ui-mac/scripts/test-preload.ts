@@ -77,3 +77,41 @@ if (buildOutputs !== "0" && buildOutputs !== "1")
   throw new Error(`[codepuppy-test-env] CODEPUPPY_TEST_BUILD_OUTPUTS must be 0 or 1, got ${JSON.stringify(buildOutputs)}`)
 if (buildOutputs === "1")
   console.log("[codepuppy-test-env] CODEPUPPY_TEST_BUILD_OUTPUTS=1: this run reads the assembled out/generated-resources/ tree")
+
+// ── ⑤ happy-dom 的 MutationObserver:从 observe() 到 disconnect() 强引用拿住回调 ─────────────
+// happy-dom 20 在目标节点上只留一个 WeakRef 指向观察者的回调闭包(MutationObserverListener 里
+// `callback: new WeakRef((record) => this.report(record))`),此外没有任何强引用 ⇒ 任意一次 GC 之后观察者静默停报,
+// 后面的变化一条都记不到。负载下(整门并行)这就是「偶发红」:用例等的那条变化永远不来(session-mounted-slots
+// 「模型区不闪」一例;`Bun.gc(true)` 每次复现,不强制 GC 时单跑约三次一次)。修在这里一次,对本包每个用 happy-dom
+// 的测试都生效:observe() 之后把这次新挂到目标上的回调收在该观察者名下,disconnect() 时放掉。
+// 只改测试进程里 happy-dom 的原型,生产代码不受影响。判据:src/main/gate-environment.test.ts 的 happy-dom 一条。
+{
+  const { dirname } = await import("node:path")
+  // happy-dom 不是本包的直接依赖,沿 @happy-dom/global-registrator 解析 —— 与各测试 register() 用的是同一份模块。
+  const happyDom = (path: string) =>
+    Bun.resolveSync(`happy-dom/lib/${path}`, dirname(Bun.resolveSync("@happy-dom/global-registrator", import.meta.dir)))
+  const { mutationListeners } = (await import(happyDom("PropertySymbol.js"))) as { mutationListeners?: symbol }
+  const { default: HappyMutationObserver } = (await import(happyDom("mutation-observer/MutationObserver.js"))) as {
+    default: { prototype: MutationObserver }
+  }
+  if (typeof mutationListeners !== "symbol")
+    throw new Error("[codepuppy-test-env] happy-dom 不再导出 PropertySymbol.mutationListeners —— 观察者回调的保活失效,先改这里")
+  type Listener = { callback: WeakRef<object> }
+  const listenersOf = (target: Node | null | undefined) =>
+    (target as unknown as Record<symbol, Listener[] | undefined> | null | undefined)?.[mutationListeners]
+  const held = new WeakMap<MutationObserver, object[]>()
+  const { observe, disconnect } = HappyMutationObserver.prototype
+  HappyMutationObserver.prototype.observe = function (this: MutationObserver, target: Node, options?: MutationObserverInit) {
+    const before = new Set(listenersOf(target) ?? [])
+    observe.call(this, target, options)
+    const after = listenersOf(target)
+    if (!Array.isArray(after))
+      throw new Error("[codepuppy-test-env] happy-dom 的观察目标上找不到 mutationListeners —— 观察者回调的保活失效,先改 scripts/test-preload.ts ⑤")
+    const added = after.filter((listener) => !before.has(listener)).flatMap((listener) => listener.callback.deref() ?? [])
+    held.set(this, [...(held.get(this) ?? []), ...added])
+  }
+  HappyMutationObserver.prototype.disconnect = function (this: MutationObserver) {
+    disconnect.call(this)
+    held.delete(this)
+  }
+}

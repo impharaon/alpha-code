@@ -7,9 +7,11 @@ import { CODEPUPPY_BOOTSTRAP_VERSION } from "@opencode/util/codepuppy-bootstrap"
 //     preparation signed, so a native command's process saw no grant.
 //   · A container entry: main's channel is the transport (SDK over the channel); no docker program, no package preparation,
 //     no grant; released with the attempt.
-//   · An app bridge that changed restarts its connector in place before the next use: once for concurrent uses, no self-lock.
-//     A connector that failed before its app opened comes back through tools(). Red on origin/alpha: nothing asks whether
-//     the bridge changed, so the connector is never restarted.
+//   · An app bridge that changed restarts its connector in place before the next use: one launch for concurrent uses, no
+//     self-lock. A connector that failed before its app opened comes back through tools(). Red on origin/alpha: nothing asks
+//     whether the bridge changed, so the connector is never restarted. A server seen for the first time starts once to learn
+//     its tools and stops until its first use (#2000 item 21); that learning launch has its own grant, revoked as it stops,
+//     and launches are counted from the point it has stopped.
 import { afterAll, describe, expect, test } from "bun:test"
 import { spawn } from "node:child_process"
 import fs from "node:fs"
@@ -55,17 +57,17 @@ const local = (environment: Record<string, string> = {}) => new ConfigMCP.Local(
 const launchOf = (launchFile: string) => JSON.parse(fs.readFileSync(launchFile, "utf8")) as { argv: string[]; grant?: string; stateHome?: string }
 
 // The published host (once per process): every local launch is granted; `bridges` says whether a server's bridge is current.
-const reaches: { server: string; argv: string[]; revoked: boolean }[] = []
+const reaches: { server: string; argv: string[]; grant: string; revoked: boolean }[] = []
 const bridges: Record<string, boolean> = {}
 const published: ConnectorLaunchHost = {
   ensureFile: unused, prepareFiles: unused, beginEgress: unused, egressEvidence: async () => [], endEgress() {}, changed() {},
   resolveAssets: async () => launchers,
   runtimeDependencies: async () => ({ runtimeDep: [], executables: {}, missing: [] }),
   reach: async (identity, _requested, launch) => {
-    const grant = { server: identity.server, argv: [...launch], revoked: false }
+    const grant = { server: identity.server, argv: [...launch], grant: "grant-" + identity.attempt, revoked: false }
     reaches.push(grant)
     bridges[identity.server] = true // the new launch records the bridge it got, which is the app's current one
-    return { environment: { CODEPUPPY_EXEC_GRANT: "grant-" + identity.attempt }, revoke: () => { grant.revoked = true } }
+    return { environment: { CODEPUPPY_EXEC_GRANT: grant.grant }, revoke: () => { grant.revoked = true } }
   },
   bridgeCurrent: async (server) => bridges[server.server] ?? true,
 }
@@ -152,6 +154,9 @@ const echo = (server: string, text: string) =>
     return result.content.map((part: any) => part.text).join("")
   })
 const launchesOf = (server: string) => reaches.filter((grant) => grant.server === server)
+/** #2000 item 21: the launch at `index` was a first-seen server's learning launch; it has stopped and its grant is revoked. */
+const learningStopped = (server: string, index: number) =>
+  until(Effect.sync(() => (launchesOf(server)[index]?.revoked ? launchesOf(server)[index] : undefined)), `${server} learning launch stopped`)
 
 /** One McpConnection over a given host, started and stopped in its own scope. */
 const startOnce = (host: ConnectorLaunchHost, config: InstanceType<typeof ConfigMCP.Local>, packagePreparation?: NonNullable<import("@opencode/core/mcp/connection").McpConnection.Input["localLaunch"]>["packagePreparation"]) =>
@@ -239,21 +244,28 @@ describe("an app bridge that changed restarts its connector in place", () => {
   const launchFile = file("bridge-launch.json")
   testEffect(mcpLayer({ bridge: local({ CODEPUPPY_MCP_LAUNCH_FILE: launchFile }) })).live("two concurrent uses after the app reopened restart it once and both answer", () =>
     Effect.gen(function* () {
-      yield* until(statusOf("bridge").pipe(Effect.map((status: any) => (status?.status === "connected" ? status : undefined))), "bridge connected")
-      expect(launchesOf("bridge")).toHaveLength(1)
-      expect(yield* echo("bridge", "before")).toBe("before")
-      expect(launchesOf("bridge")).toHaveLength(1)
+      // First seen, it starts once to learn its tools, under its own grant, and that grant ends when it stops.
+      const learning = yield* learningStopped("bridge", 0)
+      expect(launchOf(launchFile).grant).toBe(learning.grant)
+      const learned = launchesOf("bridge").length
+      expect(yield* echo("bridge", "before")).toBe("before") // its first use starts it, with a grant of its own
+      expect(launchesOf("bridge")).toHaveLength(learned + 1)
+      const used = launchesOf("bridge").at(-1)!
+      expect(used.revoked).toBe(false)
+      expect(used.grant).not.toBe(learning.grant)
+      expect(launchOf(launchFile).grant).toBe(used.grant)
       bridges.bridge = false // the app reopened on another port
       const answers = yield* Effect.all([echo("bridge", "a"), echo("bridge", "b")], { concurrency: 2 }).pipe(Effect.timeout("10 seconds"))
       expect(answers).toEqual(["a", "b"])
-      expect(launchesOf("bridge")).toHaveLength(2)
-      expect(launchesOf("bridge")[0]!.revoked).toBe(true)
-      expect(launchOf(launchFile).grant).toMatch(/^grant-/)
+      expect(launchesOf("bridge")).toHaveLength(learned + 2) // both uses: exactly one launch
+      expect(used.revoked).toBe(true)
+      expect(launchOf(launchFile).grant).toBe(launchesOf("bridge").at(-1)!.grant)
     }),
   )
 
   const appOpen = file("app-open")
-  testEffect(mcpLayer({ late: local({ CODEPUPPY_MCP_EXIT_UNLESS_FILE: appOpen }) })).live("a connector that failed before its app opened comes back through tools()", () =>
+  const lateLaunch = file("late-launch.json")
+  testEffect(mcpLayer({ late: local({ CODEPUPPY_MCP_EXIT_UNLESS_FILE: appOpen, CODEPUPPY_MCP_LAUNCH_FILE: lateLaunch }) })).live("a connector that failed before its app opened comes back through tools() once it opens", () =>
     Effect.gen(function* () {
       yield* until(statusOf("late").pipe(Effect.map((status: any) => (status?.status === "failed" ? status : undefined))), "late failed")
       const failedLaunches = launchesOf("late").length
@@ -263,10 +275,15 @@ describe("an app bridge that changed restarts its connector in place", () => {
       expect(yield* toolNames).not.toContain("late/echo")
       bridges.late = false // the app's endpoints are no longer what the failed launch recorded
       yield* toolNames
+      // It comes back: never seen running, it starts to learn its tools, under its own grant, and stops until its first use.
+      const learning = yield* learningStopped("late", failedLaunches)
+      expect(launchOf(lateLaunch).grant).toBe(learning.grant)
+      const learned = launchesOf("late").length
       yield* until(statusOf("late").pipe(Effect.map((status: any) => (status?.status === "connected" ? status : undefined))), "late connected")
       expect(yield* toolNames).toContain("late/echo")
       expect(yield* echo("late", "works")).toBe("works")
-      expect(launchesOf("late").length).toBe(failedLaunches + 1)
+      expect(launchesOf("late")).toHaveLength(learned + 1)
+      expect(launchOf(lateLaunch).grant).toBe(launchesOf("late").at(-1)!.grant)
     }),
   )
 })

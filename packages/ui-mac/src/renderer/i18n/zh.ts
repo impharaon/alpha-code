@@ -1484,7 +1484,7 @@ export const dict = {
   "codepuppy.model.serverUnreachable": "连不上服务器，正在自动重试",
   "codepuppy.model.pricingPair": "输入 {{input}}× · 输出 {{output}}×",
   "codepuppy.model.pricingUnavailable": "计价信息暂不可用",
-  "codepuppy.model.pricingBasisNote": "价格倍数以 {{model}} 为 1×",
+  "codepuppy.model.pricingBasisNote": "价格倍数以 {{model}} 为基准",
   "codepuppy.provider.customEndpoint": "接入其它服务",
   "codepuppy.provider.addTitle": "添加供应商 / 接入其它服务",
   "codepuppy.provider.testIncomplete": "先填服务地址 / API 密钥 / 模型名",

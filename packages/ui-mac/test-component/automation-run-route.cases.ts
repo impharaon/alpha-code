@@ -210,4 +210,50 @@ describe("看着自动化会话时,用户在浏览的服务器照样连着", () 
     await signIn
     await waitFor(() => expect(document.querySelector('[role="dialog"]')).toBeNull())
   })
+
+  // #2000 20c:对话、问题入口、连接器启动发起的登录与定制中心是同一个登录窗口(样张 #hub-stage-oauth 的等待 / 失败两态):
+  // 登录没成不突然消失,说出原因并给「重试」;重试成功才关,发起方拿到的是最后的结果。
+  test("a sign-in that fails stays in the one sign-in window with the reason and 重试; retrying finishes it", async () => {
+    let connects = 0
+    let outcome: { status: string; message?: string } = { status: "pending" }
+    const { server, primary } = mountRoutes([
+      ["GET", /^\/api\/integration$/, () => Response.json({ data: [{ id: "int_gh", name: "github", metadata: { source: "mcp" } }] })],
+      ["GET", /^\/api\/integration\/int_gh$/, () => Response.json({ data: { methods: [{ type: "oauth", id: "oauth" }] } })],
+      ["POST", /^\/api\/integration\/int_gh\/connect\/oauth$/, () => {
+        connects++
+        return Response.json({ data: { attemptID: `att_${connects}`, url: "https://auth.example/authorize", paste: false, time: { expires: Date.now() + 600_000 } } })
+      }],
+      ["GET", /^\/api\/integration\/int_gh\/connect\/oauth\/att_\d+$/, () => Response.json({ data: outcome })],
+      ["DELETE", /^\/api\/integration\/int_gh\/connect\/oauth\/att_\d+$/, () => new Response(null, { status: 204 })],
+    ], true)
+    const until = async (check: () => void, ms = 6_000) => {
+      const end = Date.now() + ms
+      for (;;) {
+        try {
+          return check()
+        } catch (error) {
+          if (Date.now() > end) throw error
+          await new Promise((resolve) => setTimeout(resolve, 20))
+        }
+      }
+    }
+    await until(() => expect(server.sync(server.primaryKey)).toBeDefined())
+    let settled: { status: string } | undefined
+    void server.sync(server.primaryKey)!.mcp.authenticate(undefined, "github").then((status) => void (settled = status))
+    const signInWindow = () => document.querySelector<HTMLElement>("[data-stage-oauth]")
+    await until(() => expect(document.querySelector('[role="dialog"]')?.textContent ?? "").toContain("github"))
+    // 浏览器那边过期了:窗口留着,说原因,给「重试」;发起方还没拿到结果。
+    outcome = { status: "expired" }
+    await until(() => expect(signInWindow()?.getAttribute("data-stage-phase"), "登录没成,窗口突然消失了").toBe("failed"))
+    expect(document.querySelector("[data-stage-failure]")?.textContent).toBe("登录已过期，请重新登录")
+    expect(settled).toBeUndefined()
+    outcome = { status: "pending" }
+    ;(document.querySelector("[data-stage-retry]") as HTMLButtonElement).click()
+    await until(() => expect(connects).toBe(2))
+    await until(() => expect(signInWindow()?.getAttribute("data-stage-phase")).toBe("waiting"))
+    primary.state.mcp = [{ name: "github", status: { status: "connected" } }]
+    outcome = { status: "complete" }
+    await until(() => expect(settled?.status).toBe("connected"))
+    expect(document.querySelector('[role="dialog"]')).toBeNull()
+  }, 20_000)
 })

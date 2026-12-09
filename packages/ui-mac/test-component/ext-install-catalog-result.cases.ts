@@ -478,6 +478,8 @@ test("BC1 real formal GitHub identity wins for both chat and source plus without
   if(!state.ok)throw Error(state.reason)
   expect(state.packages.filter(pack=>pack.packageId==="package:github")).toHaveLength(1)
   expect(state.packages.find(pack=>pack.packageId==="package:github")?.version).toBe(formal.usable.find(item=>item.manifest.id==="package:github")!.manifest.version)
+  // #2000: GitHub's connector is a hosted server, so the install card's badge reads 云端 (same fact as the search result).
+  expect(state.packages.find(pack=>pack.packageId==="package:github")?.runs).toBe("cloud")
   expect(state.packages.some(pack=>pack.source?.kind==="marketplace"&&pack.source.entryName==="github")).toBe(false)
  } finally {catalogOverride=undefined;fetchSpy.mockRestore()}
 })

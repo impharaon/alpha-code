@@ -438,6 +438,13 @@ ipcMain.handle(LOCAL_PACKAGE_READ_CHANNELS.listInstalledPackages, async (): Prom
       const hosts = packageRemoteHosts(graph.declarations)
       return hosts.length ? { remoteHosts: hosts } : {}
     }
+    // #2000:在哪里运行,与搜索结果同一事实(安装卡头一行「本地 / 云端 · 来源」读它)。
+    const manifests = installedPackages()
+    const runsOf = (graph: (typeof state.packageGraphs)[number]) => {
+      const manifest = manifests.find((pkg) => pkg.manifest.id === graph.packageId && pkg.scopeKey === (graph.effect?.projectPathHash ?? ""))?.manifest
+      const runs = manifest ? candidateRuntime(manifest).runs : undefined
+      return runs ? { runs } : {}
+    }
     return {
       ok: true as const,
       packages: state.packageGraphs.filter(graph => graph.root.kind !== "mcp" || graph.children.length > 0).map((graph) => ({
@@ -449,6 +456,7 @@ ipcMain.handle(LOCAL_PACKAGE_READ_CHANNELS.listInstalledPackages, async (): Prom
         displayName: graph.displayName ?? null,
         ...(graph.description ? { description: graph.description } : {}),
         ...remoteHostsOf(graph),
+        ...runsOf(graph),
         // 回退用的 root 组件名。它**是**一个技能的名字,不是包名 —— 只在没有显示名时才用。
         rootComponentName: graph.root.name,
         version: packageVersionFromRecordsV1(graph, state.records),

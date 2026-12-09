@@ -61,6 +61,7 @@ const pack = (): InstalledPackageV1 => ({
     entryName: "context7",
   },
   components: [{ componentId: `${PACKAGE_ID}/mcp:context7`, kind: "mcp", name: "context7", required: true, desiredState: "enabled" }],
+  runs: "cloud",
 })
 const row = (over: Partial<Row["install"]> = {}): Row => ({
   kind: "hubInstall",
@@ -161,7 +162,7 @@ const committed = (): HubRequestRecord => ({
 const word = (host: HTMLElement) => host.querySelector("[data-install-word]")?.textContent
 const buttons = (host: HTMLElement) => Array.from(host.querySelectorAll<HTMLButtonElement>("button")).map((button) => button.textContent)
 
-// #2000(冻结稿 #hub-in-chat):安装中 → 正在生效 → 已启用;头一行「安装扩展 <名称>」+「本地 · 来源」,下面「连接器 · N 个工具」+ 一个词 +「在定制中心查看」。
+// #2000(冻结稿 #hub-in-chat):安装中 → 正在生效 → 已启用;头一行「安装扩展 <名称>」+「本地 / 云端 · 来源」,下面「连接器 · N 个工具」+ 一个词 +「在定制中心查看」。
 test("A4 submitted -> committed -> the projection's word, with the real source, tool count and one 在定制中心查看", async () => {
   const h = harness({ requestId: "request_context7", stage: "submitted" })
   const host = mount(row({ result: "installed; available" }))
@@ -171,7 +172,7 @@ test("A4 submitted -> committed -> the projection's word, with the real source, 
   h.change({ record: committed(), projections: [status("connecting", { operation: "activating" })] })
   await flush()
   expect(word(host)).toBe("正在生效")
-  expect(host.textContent).toContain("本地 · Claude 插件市场")
+  expect(host.textContent).toContain("云端 · Claude 插件市场")
   expect(buttons(host)).toEqual(["在定制中心查看"])
   h.change({ projections: [status("enabled", { components: connected(12) })] })
   await flush()
@@ -190,6 +191,7 @@ test("A4 evicted stage remount reads metadata packageId and catalog provenance w
   p.source = { kind: "catalog" }
   p.origin = "catalog"
   p.displayName = "Playwright"
+  p.runs = "local"
   const h = harness(null, [p])
   h.change({ projections: [status("enabled", { displayName: "Playwright", components: connected(3) })] })
   const host = mount(row({ phase: "completed", packageId: p.packageId, result: "submitted; result pending" }))
@@ -405,7 +407,9 @@ test("安装卡 #install-card:等待允许与已拒绝都写名称与真实来�
   )
   await flush()
   expect(waiting.textContent).toContain("等待你允许安装『Supabase』")
-  expect(waiting.textContent).toContain("本地 · Claude 插件市场")
+  // Where it will run is not known before it is installed: the badge names the source and claims no place.
+  expect(waiting.querySelector(".ui-prov")?.textContent).toBe("Claude 插件市场")
+  expect(waiting.querySelector(".ui-prov")?.getAttribute("data-kind")).toBe("unknown")
   expect(waiting.querySelector(".a-tl-install-mark")?.textContent).toBe("S")
   expect(waiting.querySelector("[data-install-state]")?.getAttribute("data-install-state")).toBe("awaiting")
   expect(waiting.querySelector("button")).toBeNull()
@@ -415,10 +419,24 @@ test("安装卡 #install-card:等待允许与已拒绝都写名称与真实来�
   )
   await flush()
   expect(declined.textContent).toContain("已拒绝，未安装『Figma 读取』")
-  expect(declined.textContent).toContain("本地 · Claude 插件市场")
+  expect(declined.querySelector(".ui-prov")?.textContent).toBe("Claude 插件市场")
   expect(declined.querySelector(".a-tl-install-mark svg")).not.toBeNull()
   expect(declined.querySelector("button")).toBeNull()
   expect(h.reads).toHaveLength(0)
+})
+
+// #2000 (owner's 0.3.5, 2026-12-09: registry connector blender-bridge, a server at mcp.blenderbridge.com, showed 「本地 · 官方 MCP」):
+// the badge says where the installed package runs, from the same fact as the search result — 本地 for this Mac, 云端 for a hosted service.
+test("安装卡:装好的包在哪里运行就写哪里 —— 云端服务写「云端」,本机的写「本地」", async () => {
+  for (const [runs, word, kind] of [["cloud", "云端", "cloud"], ["local", "本地", "local"]] as const) {
+    const p = { ...pack(), runs }
+    harness(null, [p]).change({ projections: [status("needs_auth", { displayName: "context7" })] })
+    const host = mount(row({ phase: "completed", packageId: p.packageId, result: "installed" }))
+    await flush()
+    expect(host.querySelector(".ui-prov")?.textContent).toBe(`${word} · Claude 插件市场`)
+    expect(host.querySelector(".ui-prov")?.getAttribute("data-kind")).toBe(kind)
+    disposers.pop()!()
+  }
 })
 
 test("安装卡:来源是不认识的值时不写来源行(不把原值露给用户)", async () => {

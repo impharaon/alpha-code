@@ -317,6 +317,28 @@ describe("hub-view 三档状态(§2.5)", () => {
     expect(await of()).toMatchObject({ display: { state: "enabled" }, readiness: { auth: { kind: "authenticated" } } })
   })
 
+  // U-27: a connector that needs a key installs the same way from any source — on and shown 待配置 with 「连接」 until the key is
+  // saved. A catalog install used to land 已停用, so the user had to turn the switch on as well before 「连接」 appeared.
+  test("U-27 a catalog package that needs a key installs on and shows 待配置 until the key is saved", async () => {
+    const { catalogFixture, catalogWithPackages, producerArchive } = await import("../../test-fixtures/catalog-v2/fixture")
+    const { prepareCatalogPackage, commitCatalogPackage } = await import("./packages-store/catalog")
+    const { readPackageAuthorizationV1 } = await import("./package-admission")
+    const { savePackageConfiguration } = await import("./packages-store/configuration")
+    const manifest = catalogFixture().usable.find((item) => item.manifest.id === "package:github")!.manifest
+    expect(manifest.secrets.length).toBeGreaterThan(0)
+    let globalRoot = ""
+    const w = await world("needs-key", { packageAuthorization: (packageId) => readPackageAuthorizationV1(packageId, { root: () => globalRoot, userDataPath: userData, loadVerifiedCatalog: async () => ({ source: "none" }), advisoryGate: () => ({ allowed: true }) } as never) })
+    globalRoot = w.globalRoot
+    const prepared = await prepareCatalogPackage({ catalog: catalogWithPackages(manifest), packageId: manifest.id, fetchAsset: producerArchive })
+    expect(await commitCatalogPackage(userData, prepared, "global", "manual")).toMatchObject({ enabled: true })
+    const status = async () => (await w.service.status({ directory: w.projectDir })).find((p) => p.packageId === manifest.id)!
+    expect(await status()).toMatchObject({ enabled: true, display: { state: "needs_config", actions: ["configure", "get_api_key"] } })
+    expect(installedPackages().find((pkg) => pkg.manifest.id === manifest.id)!.entries.every((item) => item.enabled)).toBe(true)
+    await savePackageConfiguration(userData, { packageId: manifest.id, scope: "global", secrets: Object.fromEntries(manifest.secrets.map((need) => [need.id, "test-value"])) })
+    expect(await status()).toMatchObject({ enabled: true, readiness: { auth: { kind: "not_required" } } })
+    expect((await status()).display.state).not.toBe("needs_config")
+  })
+
   test("#2000 a single-connector package is projected under its own display name, never the internal host name", async () => {
     const w = await world("names")
     await record(w.globalRoot, { id: "mcp:blender-bridg-a91fcb0990", name: "blender-bridg-a91fcb0990", kind: "mcp", presentation: { displayName: "Blender Bridge" } as never })

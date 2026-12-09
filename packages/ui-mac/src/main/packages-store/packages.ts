@@ -347,21 +347,12 @@ export function exactComponentNames(manifest: PluginPackageV2): ReadonlyMap<stri
 }
 
 /**
- * Nothing is left for the user to supply: no host code, every secret provided or already stored,
- * and no required MCP login. The ledger keeps no OAuth grant, so a required login is never ready here.
+ * U-27: a package is on once installed unless it runs host code, which waits for its own consent. A key or an account it still
+ * needs does not keep it off: its connector stays out of the engine until the key is saved (`awaits missing-config`) and the
+ * status says 待配置 / 需要登录 — the same for every source.
  */
-export function isPackageReadyToEnable(
-  manifest: PluginPackageV2,
-  providedSecrets?: ReadonlyMap<string, string>,
-  storedSecretIds: ReadonlySet<string> = new Set(),
-) {
-  return (
-    !manifest.risk.hostCode &&
-    manifest.secrets.every((need) => !!providedSecrets?.get(need.id) || storedSecretIds.has(need.id)) &&
-    !manifest.entries.some(
-      (entry) => entry.kind === "mcp" && entry.transport !== "stdio" && !!entry.oauth && entry.oauth.required,
-    )
-  )
+export function isPackageReadyToEnable(manifest: PluginPackageV2) {
+  return !manifest.risk.hostCode
 }
 
 export type PackageUpgrade = Pick<PackageInstall, "manifest" | "scope" | "readFile" | "secrets" | "grants" | "preinstalled" | "installMetadata" | "platform"> & {
@@ -396,8 +387,7 @@ export async function upgradePreservingPreferences(store: PackagesStore, userDat
         db.prepare("SELECT entry_id, kind, enabled FROM components WHERE pkg = ?").all(row.pkg as number)
           .map((component) => [String(component.entry_id), { kind: String(component.kind), enabled: component.enabled === 1 }]),
       )
-      const secretIds = new Set(db.prepare("SELECT secret_id FROM package_secrets WHERE pkg = ?").all(row.pkg as number).map((secret) => String(secret.secret_id)))
-      const added = row.desired_state === "enabled" && isPackageReadyToEnable(manifest, candidate.secrets, secretIds)
+      const added = row.desired_state === "enabled" && isPackageReadyToEnable(manifest)
       return {
         componentStates: new Map(manifest.entries.map((entry) => {
           const old = components.get(entry.id)

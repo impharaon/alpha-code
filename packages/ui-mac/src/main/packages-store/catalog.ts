@@ -68,8 +68,8 @@ export async function prepareCatalogPackage(input: { catalog: DecodedCatalog; pa
 }
 
 /**
- * A first install is on as soon as nothing is left to supply; an update keeps the user's switches.
- * `enabled` is the package switch after the commit.
+ * A first install is on (U-27: a key or account it still needs shows 待配置 / 需要登录, not 已停用); an update keeps the user's
+ * switches. `enabled` is the package switch after the commit.
  */
 export async function commitCatalogPackage(userDataPath: string, prepared: Awaited<ReturnType<typeof prepareCatalogPackage>>, scope: PackageScope, activation: "automatic" | "manual", secrets?: ReadonlyMap<string, string>, grants?: readonly string[]) {
   if (prepared.manifest.risk.hostCode) throw Error("consent-required")
@@ -86,7 +86,7 @@ export async function commitCatalogPackage(userDataPath: string, prepared: Await
   if (result.skipped) throw Error("Package update was not applied")
     return { ...result, enabled: prior.desired_state === "enabled" }
   }
-  const ready = isPackageReadyToEnable(prepared.manifest, secrets)
+  const ready = isPackageReadyToEnable(prepared.manifest)
   const result = await installPackage(store, userDataPath, { manifest: prepared.manifest, platform: prepared.platform, componentStates: new Map(prepared.manifest.entries.map(entry => [entry.id, ready])), scope, componentNames: exactComponentNames(prepared.manifest), readFile, secrets, grants, preinstalled, installMetadata, desiredState: ready ? "enabled" : "disabled" })
   return { ...result, enabled: ready }
 }

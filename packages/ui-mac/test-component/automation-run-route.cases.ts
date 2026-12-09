@@ -238,48 +238,71 @@ describe("看着自动化会话时,用户在浏览的服务器照样连着", () 
 
   // #2000 20c:对话、问题入口、连接器启动发起的登录与定制中心是同一个登录窗口(样张 #hub-stage-oauth 的等待 / 失败两态):
   // 登录没成不突然消失,说出原因并给「重试」;重试成功才关,发起方拿到的是最后的结果。
-  test("a sign-in that fails stays in the one sign-in window with the reason and 重试; retrying finishes it", async () => {
-    let connects = 0
-    let outcome: { status: string; message?: string } = { status: "pending" }
-    const { server, primary } = mountRoutes([
+  /** 用户在浏览的那台引擎上的 github 登录:每次「重试」是一次新的尝试;浏览器那边的结果由 `browser.outcome` 决定。 */
+  function oauthEngine() {
+    const browser = { connects: 0, outcome: { status: "pending" } as { status: string; message?: string } }
+    const mounted = mountRoutes([
       ["GET", /^\/api\/integration$/, () => Response.json({ data: [{ id: "int_gh", name: "github", metadata: { source: "mcp" } }] })],
       ["GET", /^\/api\/integration\/int_gh$/, () => Response.json({ data: { methods: [{ type: "oauth", id: "oauth" }] } })],
       ["POST", /^\/api\/integration\/int_gh\/connect\/oauth$/, () => {
-        connects++
-        return Response.json({ data: { attemptID: `att_${connects}`, url: "https://auth.example/authorize", paste: false, time: { expires: Date.now() + 600_000 } } })
+        browser.connects++
+        return Response.json({ data: { attemptID: `att_${browser.connects}`, url: "https://auth.example/authorize", paste: false, time: { expires: Date.now() + 600_000 } } })
       }],
-      ["GET", /^\/api\/integration\/int_gh\/connect\/oauth\/att_\d+$/, () => Response.json({ data: outcome })],
+      ["GET", /^\/api\/integration\/int_gh\/connect\/oauth\/att_\d+$/, () => Response.json({ data: browser.outcome })],
       ["DELETE", /^\/api\/integration\/int_gh\/connect\/oauth\/att_\d+$/, () => new Response(null, { status: 204 })],
     ], true)
-    const until = async (check: () => void, ms = 6_000) => {
-      const end = Date.now() + ms
-      for (;;) {
-        try {
-          return check()
-        } catch (error) {
-          if (Date.now() > end) throw error
-          await new Promise((resolve) => setTimeout(resolve, 20))
-        }
+    return { ...mounted, browser }
+  }
+  const until = async (check: () => void, ms = 6_000) => {
+    const end = Date.now() + ms
+    for (;;) {
+      try {
+        return check()
+      } catch (error) {
+        if (Date.now() > end) throw error
+        await new Promise((resolve) => setTimeout(resolve, 20))
       }
     }
+  }
+  const phase = () => document.querySelector("[data-stage-oauth]")?.getAttribute("data-stage-phase")
+  /** 经用户在浏览的那台引擎发起一次登录;`settled()` 是发起方拿到的结果(窗口关上之前没有)。 */
+  async function startSignIn(server: ReturnType<typeof mountRoutes>["server"]) {
     await until(() => expect(server.sync(server.primaryKey)).toBeDefined())
-    let settled: { status: string } | undefined
-    void server.sync(server.primaryKey)!.mcp.authenticate(undefined, "github").then((status) => void (settled = status))
-    const phase = () => document.querySelector("[data-stage-oauth]")?.getAttribute("data-stage-phase")
+    let settled: { status: string; code?: string } | undefined
+    void server.sync(server.primaryKey)!.mcp.authenticate(undefined, "github").then((status) => void (settled = status as never))
     await until(() => expect(signInWindow()?.textContent ?? "").toContain("github"))
     expect(phase()).toBe("waiting")
+    return () => settled
+  }
+
+  test("a sign-in that fails stays in the one sign-in window with the reason and 重试; retrying finishes it", async () => {
+    const { server, primary, browser } = oauthEngine()
+    const settled = await startSignIn(server)
     // 浏览器那边过期了:窗口留着,说原因,给「重试」;发起方还没拿到结果。
-    outcome = { status: "expired" }
+    browser.outcome = { status: "expired" }
     await until(() => expect(phase(), "登录没成,窗口突然消失了").toBe("failed"))
     expect(document.querySelector("[data-stage-failure]")?.textContent).toBe("登录已过期，请重新登录")
-    expect(settled).toBeUndefined()
-    outcome = { status: "pending" }
+    expect(settled()).toBeUndefined()
+    browser.outcome = { status: "pending" }
     ;(document.querySelector("[data-stage-retry]") as HTMLButtonElement).click()
-    await until(() => expect(connects).toBe(2))
+    await until(() => expect(browser.connects).toBe(2))
     await until(() => expect(phase()).toBe("waiting"))
     primary.state.mcp = [{ name: "github", status: { status: "connected" } }]
-    outcome = { status: "complete" }
-    await until(() => expect(settled?.status).toBe("connected"))
+    browser.outcome = { status: "complete" }
+    await until(() => expect(settled()?.status).toBe("connected"))
     expect(signInWindow()).toBeNull()
+  }, 20_000)
+
+  // Codex review of b96a0c3cd6 (Major): the browser finished, but the connector still asks to sign in. That is not a success: the
+  // window stays, says so and offers 重试; the caller has no result yet. Red on b96a0c3cd6: the window closed with no reason.
+  test("browser sign-in finished but the connector still asks to sign in: the window stays with the reason and 重试", async () => {
+    const { server, primary, browser } = oauthEngine()
+    const settled = await startSignIn(server)
+    primary.state.mcp = [{ name: "github", status: { status: "needs_auth" } }]
+    browser.outcome = { status: "complete" }
+    await until(() => expect(phase(), "登录没生效,窗口却关了").toBe("failed"), 8_000)
+    expect(document.querySelector("[data-stage-failure]")?.textContent).toBe("登录没有生效，连接器仍要求登录")
+    expect(document.querySelector("[data-stage-retry]")).toBeInstanceOf(HTMLButtonElement)
+    expect(settled()).toBeUndefined()
   }, 20_000)
 })

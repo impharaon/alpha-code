@@ -548,6 +548,8 @@ test("package authorization and the installed card display skills without a bund
     packageDetail: async () => null,
     installedCapabilities: async () => ({ packageId: "claude:package", scope: "global", presentation: { displayName: "Package", version: "1.0.0" },
       components: [{ componentId: "skill:source-skill", kind: "skill", name: "source-skill" }], cloudEntries: [], secretNeeds: [] }),
+    // #2000:详情页订阅 main 推来的定制中心变化(设置与版本建议跟着刷新)。
+    onHubViewChanged: () => () => {},
   } } })
   const host = document.createElement("div")
   document.body.append(host)

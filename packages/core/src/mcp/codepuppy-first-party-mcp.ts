@@ -100,6 +100,8 @@ export function declaredFirstPartyBinding(
       const declared: DeclaredFirstParty = { tools: declaration.tools, ...(declaration.recipe === undefined ? {} : { recipe: declaration.recipe }), declarationSha256, recipeSha256 }
       return {
         declaration: declared,
+        // codepuppy(#2000): the one declaration that receives the per-Location document Python setting.
+        office,
         // Only tokens actually present in this verified template are stable host positions.
         // Workspace/resource/literal arguments keep their current binding semantics.
         binding: declaration.command.some((token) => token === NODE_SLOT || token === CACHE_SLOT) ? {

@@ -7,7 +7,7 @@ import { createPackageLanguageServices, languageResultText, type LanguageFileRes
 import { registerPackageStyles } from "./plugin-package-styles"
 import { aliasPluginMcpTools } from "./plugin-package-tools"
 import { DOCUMENT_PYTHON_HOST, documentHost, documentPythonEnvironmentFor } from "../../util/src/codepuppy-document"
-import { declaredFirstPartyTools } from "../../core/src/mcp/codepuppy-first-party-mcp"
+import { declaredFirstPartyBinding } from "../../core/src/mcp/codepuppy-first-party-mcp"
 import { checkCodePuppyOfficeMcpSafety } from "../../ui-mac/src/shared/office-advisories"
 import { createCloudVideoTool } from "./video-understanding"
 import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs"
@@ -552,7 +552,9 @@ export const CodePuppyExt: Plugin.Plugin = {
           for (const [name, config] of editor.list()) {
             if (config.type !== "local" || config.disabled === true || !bootstrap.paths.officeMcpManifest) continue
             const previous = config.environment?.[DOCUMENT_PYTHON_HOST] ? documentPythonEnvironmentFor(context.location) : undefined
-            if (!declaredFirstPartyTools(name, config, bootstrap.paths.officeMcpManifest, readFileSync, previous, bootstrap.launchers)) continue
+            // #2000: only the Office servers take the document Python setting; any other bundled server (video) keeps its bundled
+            // definition, or the engine no longer knows it and starts it in every folder.
+            if (declaredFirstPartyBinding(name, config, bootstrap.paths.officeMcpManifest, readFileSync, previous, bootstrap.launchers)?.office !== true) continue
             const resources = dirname(dirname(bootstrap.paths.officeMcpManifest))
             if (!checkCodePuppyOfficeMcpSafety(name, config as unknown as Record<string, unknown>, context.location.directory, resources, previous).ok) continue
             const environment = documentPythonEnvironmentFor(context.location)

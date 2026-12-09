@@ -947,7 +947,15 @@ export const layer = (options?: Options) =>
         // too): its tools, instructions, prompts, resources and resource templates, skills; a failed read keeps what was
         // remembered of that part. The write waits for the cross-process lock, so it runs beside the event, not in it.
         const rememberable = () => config.type === "local" && !firstParty && entry.connection.tools !== undefined
-        const remember = (listed: Partial<RememberedListing>) => Effect.promise(() => listings?.merge(listing, listed) ?? Promise.resolve())
+        const remember = (listed: Partial<RememberedListing>) =>
+          Effect.promise(() => listings?.merge(listing, listed) ?? Promise.resolve()).pipe(Effect.andThen(learned))
+        // codepuppy(#2000 item 21): a server never seen running started only so its listing becomes known. Once that listing is
+        // saved whole and nothing has used it, it stops and waits for its first use like any learned server.
+        const learned = Effect.suspend(() =>
+          entry.firstUse || entry.demanded || entries.get(name) !== entry || entry.status.status !== "connected" || !listings?.get(listing)
+            ? Effect.void
+            : retireLearned(name, entry),
+        )
         const rememberCatalogs = (live: McpClient.Connection) =>
           Effect.all(
             {
@@ -1065,7 +1073,10 @@ export const layer = (options?: Options) =>
       // codepuppy(#2000 F9) ── the first use of a server waiting for it starts it, in the same shape as the initial start;
       // the caller then waits for that attempt (callTool on `attempt.settled`, other reads on `startup`).
       const firstUse = Effect.fnUntraced(function* (name: ServerName, entry: ServerEntry) {
-        if (!entry.firstUse || entry.demanded || entries.get(name) !== entry) return
+        if (entries.get(name) !== entry) return
+        // A use of a server that started on its own (to learn its listing) keeps it running.
+        if (!entry.firstUse) return void (entry.demanded = true)
+        if (entry.demanded) return
         entry.demanded = true
         const attempt = (entry.attempt ??= { started: yield* Clock.currentTimeMillis, settled: Latch.makeUnsafe() })
         yield* Effect.logInfo("mcp.first-use", { server: name })
@@ -1225,6 +1236,17 @@ export const layer = (options?: Options) =>
       let booted = false
       const overrides = new Map<ServerName, Mcp.ServerConfig | false>()
       const reconcileLock = Semaphore.makeUnsafe(1)
+      // codepuppy(#2000 item 21): the learned server's process stops and a server waiting for its first use takes its place, built
+      // from the listing just saved. Same locks, in the same order, as a reconcile replacement; a use, a reconnect or a replacement
+      // that came first keeps it.
+      const retireLearned = (name: ServerName, entry: ServerEntry) =>
+        reconcileLock.withPermit(
+          Effect.gen(function* () {
+            if (entries.get(name) !== entry || entry.demanded || entry.firstUse || entry.status.status !== "connected") return
+            yield* Effect.logInfo("mcp.first-use.learned", { server: name })
+            yield* replaceServer(name, entry.config)
+          }).pipe(locks.withLock(name)),
+        )
       // codepuppy(#1963): DESIGN-v033 §4.9.3 —— which server changed and whether its start was forked; names only.
       const noteReconcile = (server: ServerName, change: "boot" | "changed" | "added" | "removed", inActivation: boolean, startForked: boolean) =>
         Effect.logInfo("mcp.reconcile", { server, change, inActivation, startForked })

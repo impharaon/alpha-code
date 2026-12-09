@@ -11,7 +11,7 @@ import { configureUserDataPath } from "./user-data-path"
 //
 // mock.module 是进程级的,会污染同进程其它测试文件 ⇒ 由 subprocess-cases.test.ts 起子进程跑。
 
-import { expect, jest, mock, test } from "bun:test"
+import { expect, jest, mock, setSystemTime, test } from "bun:test"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import { join } from "node:path"
@@ -208,20 +208,22 @@ test("#1951 本机运行的记录写 target(local-session、自动化引擎、�
 test("运行中的那一次带开始时刻;没在跑的任务与跑完之后都没有", async () => {
   await armKeywords("赌博")
   expect(saveAutomation(makeTask("since-1", "每天把测试跑一遍并写个小结")).ok).toBe(true)
-  const before = Date.now()
+  // 冻住时钟(#1300 默认动作):开始时刻就是这次运行开始时读到的那一刻,与机器闲忙无关。
+  const startedAt = Date.parse("2026-12-08T09:00:00.000Z")
   let during: number | null | undefined
   let other: number | null | undefined
   engine.onPrompt = () => {
     during = automationRunningSince("since-1")
     other = automationRunningSince("clean-1")
   }
+  setSystemTime(startedAt)
   try {
     expect(await runAutomationNow("since-1")).toEqual({ ok: true })
   } finally {
+    setSystemTime()
     engine.onPrompt = undefined
   }
-  expect(during).toBeGreaterThanOrEqual(before)
-  expect(during).toBeLessThanOrEqual(Date.now())
+  expect(during).toBe(startedAt)
   expect(other).toBeNull()
   expect(automationRunningSince("since-1")).toBeNull()
 })

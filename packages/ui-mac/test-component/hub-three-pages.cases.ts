@@ -1409,11 +1409,13 @@ test("package management navigation survives a closed hub and a later reopen", a
   expect(q('[data-package-detail]')).toBeNull()
   openPackageManagement(entry.id)
   await waitFor(() => expect(q('[data-package-detail]')?.getAttribute("data-package-detail")).toBe(entry.id))
-  // 顶级页面没有关闭按钮(冻结稿):Esc 先退出管理页、再离开定制中心(侧栏入口同样关闭)。
+  // Esc 只退一层:先退出管理页;到了定制中心顶层再按 Esc 也不退回对话(离开走窄栏入口)。
   document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }))
   await waitFor(() => expect(q('[data-package-detail]')).toBeNull())
   document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }))
-  await waitFor(() => expect(extHubOpen()).toBe(false))
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  expect(extHubOpen(), "顶层 Esc 把定制中心关回了对话").toBe(true)
+  setExtHubOpen(false)
   expect(q('[data-package-detail]')).toBeNull()
   openPackageManagement(entry.id)
   await waitFor(() => expect(q('[data-package-detail]')?.getAttribute("data-package-detail")).toBe(entry.id))

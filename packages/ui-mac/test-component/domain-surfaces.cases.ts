@@ -365,6 +365,7 @@ describe("AccountUsagePage", () => {
     const meter7d = host.querySelector('[role="meter"][aria-label="7 天额度"]')!
     expect(host.querySelectorAll('[role="meter"]').length).toBe(1)
     expect(page).not.toMatch(/5 ?小时/)
+    expect(page).not.toContain("免费额度")
     expect(meter7d.getAttribute("aria-valuenow")).toBe("38")
     expect(text(meter7d).split("7 天额度").length - 1).toBe(1)
     expect(text(meter7d.querySelector(".ui-meter-f"))).toContain("剩余 62 额度")
@@ -416,6 +417,10 @@ describe("AccountUsagePage", () => {
     await flush(30)
     expect(text(host)).toContain("未开通会员")
     expect(host.querySelector('[role="meter"]')).toBeNull()
+    // I-24:免费用户只说明每月有免费额度,不写数额(平台还没有这个字段)。
+    const freeLine = text(host.querySelector(".sr-row .s"))
+    expect(freeLine).toBe("免费用户每月有免费额度")
+    expect(freeLine).not.toMatch(/\d/)
     expect(byText(host, "button", "充值")).toBeDefined()
     click(byText(host, "button", "查看套餐"))
     await flush()

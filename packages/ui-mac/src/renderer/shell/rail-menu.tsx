@@ -9,7 +9,7 @@ import { Avatar, Button, DropdownMenu, IconButton, type IconName, type MenuEntry
 import { subscribeAuthState } from "../auth-recovery"
 import { accountIdentityKey, accountSummary, markAccountSummaryStale, refreshAccountSummary } from "../account-summary"
 import { accountIdentity } from "../services/account"
-import { accountDisplayName, accountInitial, compactTokens, remainingCredits, resetText, yuan } from "../features/account"
+import { FREE_ALLOWANCE_TEXT, accountDisplayName, accountInitial, compactTokens, remainingCredits, resetText, yuan } from "../features/account"
 import { updaterSurfaceFor } from "../sidebar/updater-state-surface"
 import { t } from "../i18n"
 import { openSettingsSection } from "./mode"
@@ -84,7 +84,7 @@ function summaryEntries(summary: AccountSummary, actions: AccountMenuActions, no
   const membership: MenuEntry[] =
     plan.status === "active"
       ? [{ kind: "label", label: `${plan.name} · 7 天 ${remainingCredits(plan.window7d)} · ${resetText(plan.window7d.resetsInMin, now)}` }]
-      : [{ label: "查看套餐", icon: "arrow-up-right", onSelect: actions.openPlans }]
+      : [{ kind: "label", label: FREE_ALLOWANCE_TEXT }, { label: "查看套餐", icon: "arrow-up-right", onSelect: actions.openPlans }]
   return [...membership, { kind: "label", label: `余额 ${yuan(summary.balanceFen)}` }, { kind: "label", label: `今日用量 ${compactTokens(summary.usage.todayTokens)}` }]
 }
 

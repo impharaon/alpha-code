@@ -28,7 +28,7 @@ import {
 import { subscribeAuthState } from "../../auth-recovery"
 import { accountIdentityKey, accountSummary, markAccountSummaryStale, readAccountSummary } from "../../account-summary"
 import { accountIdentity, accountService, type AccountResult, type AccountSummary, type AccountTransaction, type AuthState, type DailyUsageDay } from "../../services/account"
-import { SPEND_SOURCE_LABEL, SPEND_SOURCE_ORDER, accountInitial, accountName, ledgerRow, ledgerTime, remainingCredits, resetText, yuan } from "./account-format"
+import { FREE_ALLOWANCE_TEXT, SPEND_SOURCE_LABEL, SPEND_SOURCE_ORDER, accountInitial, accountName, ledgerRow, ledgerTime, remainingCredits, resetText, yuan } from "./account-format"
 
 type LedgerRow = ReturnType<typeof ledgerRow>
 
@@ -146,6 +146,7 @@ export function AccountUsagePage(props: { now?: () => number }) {
                   }
                   title={accountName(auth())}
                   badge={value.plan.status === "active" ? <Badge tone="ink">{value.plan.name}</Badge> : <Badge>未开通会员</Badge>}
+                  description={value.plan.status === "active" ? undefined : FREE_ALLOWANCE_TEXT}
                   control={
                     <>
                       <Show when={value.plan.status !== "active"}>

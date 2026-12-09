@@ -1833,6 +1833,7 @@ describe("头像菜单的账户段(#1934)", () => {
     expect(lines.some((line) => line.startsWith("专业版 · 7 天 剩余 62 额度 · ") && line.endsWith("重置"))).toBe(true)
     // I-24:平台仍给 window5h,菜单不再写 5 小时额度。
     expect(lines.join("\n")).not.toMatch(/5 ?小时/)
+    expect(lines.join("\n")).not.toContain("免费额度")
     expect(lines).toContain("余额 ¥1,284.50")
     // #2000:界面上不写「token」,用量按万写。
     expect(lines).toContain("今日用量 1.2 万")
@@ -1850,6 +1851,10 @@ describe("头像菜单的账户段(#1934)", () => {
     await mountMenu(main.seen)
     await openMenu()
     expect(menuLines()).toContain("余额 ¥1,284.50")
+    // I-24:免费用户只说明每月有免费额度,不写数额;紧挨着「查看套餐」。
+    const lines = menuLines()
+    expect(lines[lines.indexOf("查看套餐") - 1]).toBe("免费用户每月有免费额度")
+    expect(lines.filter((line) => line.includes("免费额度") && /\d/.test(line))).toEqual([])
     await chooseItem("查看套餐")
     expect(main.seen.billing).toEqual(["subscription"])
     const beforeFocus = main.seen.summary

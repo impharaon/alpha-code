@@ -12,6 +12,12 @@ export function compactTokens(tokens: number) {
   return tokens.toLocaleString("zh-CN")
 }
 
+/**
+ * 没开会员时头像菜单与「账户与用量」同一句(INT-web-ux-greenfield I-24,与官网同一说法):只说有,不写数额 ——
+ * 平台账户摘要还没有免费额度字段。
+ */
+export const FREE_ALLOWANCE_TEXT = "免费用户每月有免费额度"
+
 /** 额度窗口还剩多少(#1934:头像菜单与「账户与用量」同一句);用超了写 0,不写负数。 */
 export function remainingCredits(quota: AccountWindow) {
   return `剩余 ${Math.max(0, quota.limitCredits - quota.usedCredits).toLocaleString("zh-CN")} 额度`

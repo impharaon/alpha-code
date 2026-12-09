@@ -761,7 +761,7 @@
   <!-- ═══════════ 8 · 账户与用量 ═══════════ -->
   <section class="fx-sec" id="settings-account-usage">
     <h2>设置 · 账户与用量 <code>#settings-account-usage</code></h2>
-    <p class="fx-note">余额与充值在一张卡里；额度用量条直接给出百分比与重置时间；花费按天、按来源叠加；账单是可排序的表格。</p>
+    <p class="fx-note">余额与充值在一张卡里；额度用量条直接给出百分比与重置时间（只有 7 天额度，2026-12-09 起不显示 5 小时额度）；没开会员时账户行写「未开通会员」与一行「免费用户每月有免费额度」，不写数额；花费按天、按来源叠加；账单是可排序的表格。</p>
 
     <div class="fx-frame" data-shot="settings-account-usage">
       <div class="fr" data-mode="settings" data-active="账户与用量">
@@ -776,8 +776,7 @@
               <span class="grow"></span>
               <button class="ui-btn ui-btn--primary ui-btn--sm"><i data-i="plus" class="s14"></i>充值</button>
             </div>
-            <div style="display:grid;grid-template-columns:1fr 1fr;gap:24px;padding:14px 16px 16px;box-shadow:inset 0 1px 0 var(--a-border-faint)">
-              <div class="ui-meter"><div class="ui-meter-h"><b>5 小时额度</b><span class="v">62%<small> · 16:40 重置</small></span></div><div class="ui-meter-bar"><i style="width:62%"></i></div></div>
+            <div style="display:grid;grid-template-columns:1fr;gap:24px;padding:14px 16px 16px;box-shadow:inset 0 1px 0 var(--a-border-faint)">
               <div class="ui-meter"><div class="ui-meter-h"><b>7 天额度</b><span class="v">38%<small> · 12 月 8 日重置</small></span></div><div class="ui-meter-bar"><i style="width:38%"></i></div></div>
             </div>
           </div>

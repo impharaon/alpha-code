@@ -3,7 +3,7 @@ export const dict = {
   "codepuppy.ext.cloudErrWallet": "錢包餘額不夠這次任務要預留的金額。請先儲值,或等進行中的任務結算後再試。",
   "codepuppy.ext.cloudErrSuspended": "帳戶已被停用,請聯絡我們。",
   "codepuppy.ext.cloudErrRequirementsChanged": "這項雲端能力的要求已更新,請重新整理定製中心或更新 Code Puppy。",
-  "codepuppy.ext.cloudHold": "預留 US${{usd}},按實際用量結算;失敗時已產生的費用仍會結算。",
+  "codepuppy.ext.cloudHold": "按實際用量結算;失敗時已產生的費用仍會結算。",
   "codepuppy.ext.cloudGoLogin": "去登入",
   "codepuppy.ext.cloudGoRecharge": "去儲值",
   "codepuppy.ext.cloudOpenOverflow": "開啟餘額支付",

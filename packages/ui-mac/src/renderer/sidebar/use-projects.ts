@@ -585,7 +585,7 @@ export function useCodePuppyProjects(
         break
       case "session.idle":
         void reloadForSession(undefined, directory)
-        // #1739:一轮对话结束,余额与 5 小时 / 7 日用量已变 —— 取一次账户现值。
+        // #1739:一轮对话结束,余额与 7 日用量已变 —— 取一次账户现值。
         refreshAccountSummary()
         break
       case "project.updated":

@@ -5079,7 +5079,7 @@ describe("#1588 AC3 回合错误卡:五类按错误名与状态码认,标题与�
   test("account_allowance_exhausted shows the same reset and actions on the OpenAI and Anthropic wires", async () => {
     const host = mount()
     runtime.setTimelineIntentsEnabled(true)
-    const title = `本周会员额度已用完，将于 ${localStamp(allowance.reset_at)} 恢复`
+    const title = `7 天会员额度已用完，将于 ${localStamp(allowance.reset_at)} 恢复`
     const carriers = [
       { message: "Payment Required", responseBody: openaiAllowance },
       { message: "Payment Required", responseBody: anthropicAllowance },
@@ -5116,19 +5116,23 @@ describe("#1588 AC3 回合错误卡:五类按错误名与状态码认,标题与�
     }
   })
 
-  test("a 5-hour window and its overflow action stay on the allowance card for both wires", async () => {
+  // I-24:产品取消了 5 小时额度,平台改完之前仍可能按 5 小时窗拒绝 —— 卡片写通用的会员额度句,恢复时刻照用平台给的。
+  test("a 5-hour rejection reads as the plain membership allowance with the platform's reset time, overflow action kept, on both wires", async () => {
     const host = mount()
     runtime.setTimelineIntentsEnabled(true)
-    const five = { ...allowance, windows: ["5h"] }
-    const title = `5 小时会员额度已用完，将于 ${localStamp(five.reset_at)} 恢复`
-    for (const responseBody of [
-      JSON.stringify({ error: { message: "Payment Required", code: "account_allowance_exhausted", allowance: five } }),
-      JSON.stringify({ type: "error", error: { type: "insufficient_quota", message: "预授权拒绝 [failure_code=account_allowance_exhausted]", allowance: five } }),
-    ]) {
-      runtime.setTimelineRows(causeRows({ name: "APIError", data: { message: "Payment Required", responseBody, statusCode: 402, isRetryable: false } }))
-      await flush()
-      expect(card(host).querySelector("b")!.textContent).toBe(title)
-      expect(buttons(host).map((button) => button.textContent)).toEqual(["开启余额扣费"])
+    const title = `会员额度已用完，将于 ${localStamp(allowance.reset_at)} 恢复`
+    for (const windows of [["5h"], ["5h", "7d"]]) {
+      const rejected = { ...allowance, windows }
+      for (const responseBody of [
+        JSON.stringify({ error: { message: "Payment Required", code: "account_allowance_exhausted", allowance: rejected } }),
+        JSON.stringify({ type: "error", error: { type: "insufficient_quota", message: "预授权拒绝 [failure_code=account_allowance_exhausted]", allowance: rejected } }),
+      ]) {
+        runtime.setTimelineRows(causeRows({ name: "APIError", data: { message: "Payment Required", responseBody, statusCode: 402, isRetryable: false } }))
+        await flush()
+        expect(card(host).querySelector("b")!.textContent).toBe(title)
+        expect(visibleText(host)).not.toMatch(/5 ?小时/)
+        expect(buttons(host).map((button) => button.textContent)).toEqual(["开启余额扣费"])
+      }
     }
   })
 

@@ -437,7 +437,7 @@ describe("hub-view 三档状态(§2.5)", () => {
     await record(w.globalRoot, { id: "cloud:html", kind: "cloud", name: "html" })
     for (const view of [await w.service.view(w.projectDir), await w.service.viewForAgent({ directory: w.projectDir })]) {
       for (const id of ["package:cloud-html", "cloud:html"])
-        expect(row(view.rows, id).priceNote).toBe("预留 US$1.00,按实际用量结算;失败时已产生的费用仍会结算。")
+        expect(row(view.rows, id).priceNote).toBe("按实际用量结算;失败时已产生的费用仍会结算。")
       expect(row(view.rows, "cloud:docs")).not.toHaveProperty("priceNote")
     }
   })

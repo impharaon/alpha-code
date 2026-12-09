@@ -202,7 +202,7 @@ describe("REQ-235 cloud form rendered from the catalog description", () => {
     expect(document.querySelector('[data-cloud-field="format"]')).toBeNull()
     expect(Array.from(document.querySelectorAll<HTMLInputElement>("input, textarea"), (node) => node.value)).not.toContain("html")
     expect(document.querySelector("[data-cloud-upstream]")?.textContent).toBe("Sends the request, title and style you enter.")
-    expect(document.querySelector("[data-cloud-hold]")?.textContent).toBe(zh["codepuppy.ext.cloudHold"].replace("{{usd}}", "1.00"))
+    expect(document.querySelector("[data-cloud-hold]")?.textContent).toBe("按实际用量结算；失败时已产生的费用仍会结算。")
   })
 
   test("gating follows required, trimmed minChars, a required select without default, and readiness", () => {

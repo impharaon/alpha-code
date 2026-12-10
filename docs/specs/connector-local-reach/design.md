@@ -102,7 +102,7 @@ last_reviewed: 2026-12-09
 | 编号 | 事实 | 证据 |
 | --- | --- | --- |
 | P-01 | 端口授权按一次启动签发：令牌绑定确切命令与参数哈希，只用一次；profile 上加 `(allow network-outbound (remote ip "localhost:<port>"))`，其余规则不变。 | `packages/ui-mac/src/main/execution-spawn-floor.ts:13-16,34-38,61-76,245-255` |
-| P-02 | 授权只给已安装、已启用、按条目字面原样启动的条目：命令逐词、环境变量值逐字相等，多出的变量只能是转发名或应用变量；条目的 command 或 environment 含绑定（密钥、选项）时不给。**编排者 2026-12-09 根因裁决 S4 修订：** 绑定的词与变量（条目自己的密钥、选项）取引擎解析出的值，与容器启动（§4.4 C11 第 3 步）同法；词数相同，字面词逐词、字面值逐字核对，多出的变量仍只能是转发名或应用变量。否则既要密钥又要连应用的连接器（C3/C4 ∩ C9）拿不到任何授权。 | `connector-launch-sidecar.ts:25-43` |
+| P-02 | 授权只给已安装、已启用、按条目字面原样启动的条目：命令逐词、环境变量值逐字相等，多出的变量只能是转发名或应用变量；条目的 command 或 environment 含绑定（密钥、选项）时不给。**编排者 2026-12-09 根因裁决 S4 修订：** 绑定的词与变量（条目自己的密钥、选项）取引擎解析出的值，与容器启动（§4.4 C11 第 3 步）同法；词数相同，字面词逐词、字面值逐字核对，多出的变量仍只能是转发名或应用变量。否则既要密钥又要连应用的连接器（C3/C4 ∩ C9）拿不到任何授权。**审查第 1 轮修订：** 只有条目自己的密钥、选项的值放开；路径与可执行文件绑定（`pluginRoot`、`pluginData`、`executable`、应用路径、项目目录）按安装快照展开后逐字核对——比对对象就是 main 写给引擎的那份定义（`packageMcpDefinition`，密钥、选项处留空），同名配置把 `node ${pluginRoot}/server.mjs` 换成别的脚本不给。 | `connector-launch-sidecar.ts` `launchesAsDeclared` |
 | P-03 | 授权只在包运行器（npx/uvx）的准备路径里签发（`codepuppy-connector-launch.ts:211`）。原生命令不经准备、拿不到授权，`hub_create` 建的 `node` / `python` 自有连接器即使声明了 `loopbackPorts` 也拿不到。 | `packages/core/src/mcp/codepuppy-connector-launch.ts:209-212`；`codepuppy-local-launch.ts:28-52`；`connection.ts:259-268` |
 | P-04 | 围栏 `(allow default)`，读文件不拦，只拦应用自己的凭据存放点；`(deny network*)` 连本机套接字的连接也一起拦。 | `process-fence-profile.ts:404-436,509-516`；`:30-32` |
 | P-05 | 安装计划把转换后的包、声明、摘要绑在一起；卡片主题 `connects` 由 `packageConnects` 算出；`shownCovers` 拒绝任何卡上没写的放行。 | `plugin-sources.ts:138-163,178-187,584-646`；`shared/plugin-install.ts:5-21` |

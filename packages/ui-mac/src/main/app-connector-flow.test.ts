@@ -7,9 +7,10 @@
 //      it lands in the app's add-on folder, which the same shell cannot write;
 //   3. the app, started through LaunchServices outside Code Puppy's tree, opens a random loopback port and writes it to its
 //      connection file under the user's state directory, $HOME/.local/state/<dir>/connection.json;
-//   4. the connector, launched under the production spawn floor by a sidecar whose own XDG_STATE_HOME is the engine's redirect,
-//      gets its environment and grant from the sidecar host (main's descriptor, main's answer for the app's endpoints), reads the
-//      connection file and answers a real MCP tools/call through the app's bridge.
+//   4. the connector, started by the engine's production MCP connection (core mcp/connection.ts) under the production spawn floor
+//      in a sidecar whose own XDG_STATE_HOME is the engine's redirect, gets its environment and grant from the sidecar host (main's
+//      descriptor, main's answer for the app's endpoints), reads the connection file and answers a real MCP tools/call through the
+//      app's bridge. Only the npm download is stood in (flow-connector-driver.ts).
 // Known-bad arms: the same kind of connector installed without appEndpoints finds the file and is refused the port (EPERM); with
 // the connector's state directory as at 67bc166acd — the sidecar's redirect — the connection file is not found.
 import { expect, test } from "bun:test"
@@ -139,6 +140,8 @@ test.skipIf(process.platform !== "darwin")("a registry app connector: installed 
       plugins: [{ name: "actual-shell-scan", setup(build) {
         build.onResolve({ filter: /^virtual:codepuppy-shell-scan$/ }, () => ({ path: PACKAGE_MANAGER_SCANNER, namespace: "scanner" }))
         build.onLoad({ filter: /.*/, namespace: "scanner" }, () => ({ contents: packageManagerScannerCode(), loader: "ts" }))
+        // The engine's build takes jsonc-parser's ES module; its `main` is a UMD loader that requires sibling files at run time.
+        build.onResolve({ filter: /^jsonc-parser$/ }, () => ({ path: join(dirname(createRequire(import.meta.url).resolve("jsonc-parser")), "../esm/main.js") }))
       } }],
     })
     expect(built.success, String(built.logs)).toBe(true)

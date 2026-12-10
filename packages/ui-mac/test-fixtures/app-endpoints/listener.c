@@ -1,6 +1,8 @@
 // DESIGN-connector-local-reach §5: an app's bundled program that opens a bridge — one loopback TCP port and one local socket —
-// then reports "<pid> <port>" to argv[1] and waits to be killed. app-endpoints.test.ts builds it into a test .app bundle and
-// runs it two ways: as Code Puppy's child (the assistant running the app's bundled binary) and through LaunchServices.
+// then writes its connection file, {"pid":<pid>,"port":<port>}, to argv[1] and answers every connection on the port with
+// "bridge <pid>" until it is killed. app-endpoints.test.ts builds it into a test .app bundle and runs it two ways: as Code
+// Puppy's child (the assistant running the app's bundled binary) and through LaunchServices; app-connector-flow.test.ts has a
+// connector find the port through the connection file.
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <stdio.h>
@@ -28,8 +30,13 @@ int main(int argc, char **argv) {
   snprintf(pending, sizeof pending, "%s.pending", argv[1]);
   FILE *report = fopen(pending, "w");
   if (!report) return 6;
-  fprintf(report, "%d %d\n", (int)getpid(), (int)ntohs(address.sin_port));
+  fprintf(report, "{\"pid\":%d,\"port\":%d}\n", (int)getpid(), (int)ntohs(address.sin_port));
   fclose(report);
   rename(pending, argv[1]);
-  for (;;) pause();
+  for (;;) {
+    int peer = accept(tcp, NULL, NULL);
+    if (peer < 0) continue;
+    dprintf(peer, "bridge %d\n", (int)getpid());
+    close(peer);
+  }
 }

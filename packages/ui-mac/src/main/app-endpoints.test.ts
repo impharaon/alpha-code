@@ -47,9 +47,9 @@ async function reported(file: string) {
     if (Date.now() > deadline) throw new Error(`no report at ${file}`)
     await Bun.sleep(50)
   }
-  const [pid, port] = readFileSync(file, "utf8").trim().split(" ").map(Number)
-  pids.push(pid!)
-  return { pid: pid!, port: port! }
+  const { pid, port } = JSON.parse(readFileSync(file, "utf8")) as { pid: number; port: number }
+  pids.push(pid)
+  return { pid, port }
 }
 
 test("the outermost app bundle of an executable", () => {

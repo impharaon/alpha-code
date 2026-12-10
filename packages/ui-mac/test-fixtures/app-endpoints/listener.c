@@ -2,7 +2,7 @@
 // then writes its connection file, {"pid":<pid>,"port":<port>}, to argv[1] and answers every connection on the port with
 // "bridge <pid>" until it is killed. app-endpoints.test.ts builds it into a test .app bundle and runs it two ways: as Code
 // Puppy's child (the assistant running the app's bundled binary) and through LaunchServices; app-connector-flow.test.ts has a
-// connector find the port through the connection file.
+// connector find the port through the connection file, the app opened by the assistant's fenced shell.
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <stdio.h>
@@ -12,6 +12,14 @@
 #include <unistd.h>
 
 int main(int argc, char **argv) {
+#if defined(CONNECTION_FILE) && defined(BRIDGE_SOCKET)
+  // LaunchServices passes no arguments to an app a fenced caller opens: a build given both paths uses them then.
+  char *given[] = {argv[0], CONNECTION_FILE, BRIDGE_SOCKET, NULL};
+  if (argc == 1) {
+    argc = 3;
+    argv = given;
+  }
+#endif
   if (argc != 3) return 2;
   int tcp = socket(AF_INET, SOCK_STREAM, 0);
   struct sockaddr_in address = {0};

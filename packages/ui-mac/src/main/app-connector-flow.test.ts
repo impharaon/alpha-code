@@ -5,8 +5,10 @@
 //      (setup.addon); the card names the app, read from the installed bundle;
 //   2. the assistant's fenced shell runs that add-on command with the card's approval: main runs it outside the fence (U-53) and
 //      it lands in the app's add-on folder, which the same shell cannot write;
-//   3. the app, started through LaunchServices outside Code Puppy's tree, opens a random loopback port and writes it to its
-//      connection file under the user's state directory, $HOME/.local/state/<dir>/connection.json;
+//   3. the assistant's fenced shell starts the app through LaunchServices (`open -a` by path, `open -b` by bundle identifier): it
+//      runs outside Code Puppy's tree and outside the fence, opens a random loopback port and writes it to its connection file
+//      under the user's state directory, $HOME/.local/state/<dir>/connection.json, which the shell cannot write; the same shell
+//      running the app's binary directly stays fenced (item 7: the plugin-helper rule opens apps this way);
 //   4. the connector, started by the engine's production MCP connection (core mcp/connection.ts) under the production spawn floor
 //      in a sidecar whose own XDG_STATE_HOME is the engine's redirect, gets its environment and grant from the sidecar host (main's
 //      descriptor, main's answer for the app's endpoints), reads the connection file and answers a real MCP tools/call through the
@@ -30,7 +32,7 @@ import { addonCommandText } from "../shared/extension-runtime-snapshot"
 import { readRuntimeSnapshot } from "../shared/extension-runtime-snapshot-read"
 import { packageMcpDefinition } from "../shared/plugin-mcp-config"
 import { createAppBundles, run } from "./app-bundles"
-import { mainStateHome } from "./app-endpoints"
+import { loadListeningProcesses, mainStateHome } from "./app-endpoints"
 import { describeLauncherEnvironment } from "./connector-launchers"
 import { resolveEngineStoragePaths } from "./engine-paths"
 import { closePackagesStore, initializePackagesStore, packagesStore } from "./packages-store/service"
@@ -39,6 +41,7 @@ import { processFenceRulesReachBundle, processFenceWriteRules, renderProcessFenc
 import { layoutPaths } from "./user-data-layout"
 
 const BUNDLE_ID = `app.codepuppy.test.flow${process.pid}`
+const LSREGISTER = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 const APP_NAME = "Bridge Test"
 const STATE_DIRECTORY = "bridge-test"
 const ADDON = ["uvx", "bridge-test-mcp==1.0.0", "install-addon"]
@@ -70,6 +73,7 @@ test.skipIf(process.platform !== "darwin")("a registry app connector: installed 
   mkdirSync(cache, { recursive: true })
   const scratch = realpathSync(mkdtempSync(join(cache, "app-connector-flow-")))
   const socket = `/tmp/cp-flow-${process.pid}.sock`
+  let registered: string | undefined
   const userData = join(scratch, "u")
   const home = join(scratch, "home")
   const cwd = join(scratch, "project")
@@ -91,7 +95,8 @@ test.skipIf(process.platform !== "darwin")("a registry app connector: installed 
 
     // The app, installed in the test HOME: the listener built into a bundle.
     const binary = join(scratch, "listener")
-    const compiled = spawnSync("/usr/bin/cc", ["-O0", "-o", binary, resolve(import.meta.dir, "../../test-fixtures/app-endpoints/listener.c")], { encoding: "utf8" })
+    // LaunchServices passes no arguments to an app a fenced caller opens: this build carries its connection file and socket.
+    const compiled = spawnSync("/usr/bin/cc", ["-O0", `-DCONNECTION_FILE=${JSON.stringify(connectionFile)}`, `-DBRIDGE_SOCKET=${JSON.stringify(socket)}`, "-o", binary, resolve(import.meta.dir, "../../test-fixtures/app-endpoints/listener.c")], { encoding: "utf8" })
     expect(compiled.status, compiled.stderr).toBe(0)
     writeFileSync(join(app, "Contents", "Info.plist"), plist)
     copyFileSync(binary, join(app, "Contents", "MacOS", "listener"))
@@ -166,11 +171,43 @@ test.skipIf(process.platform !== "darwin")("a registry app connector: installed 
     expect(existsSync(join(addonDirectory, "direct"))).toBe(false)
     expect(readFileSync(join(addonDirectory, "bridge-addon"), "utf8")).toBe(ADDON.slice(1).join(" ") + "\n")
 
-    // 3. The user's app, through LaunchServices: outside Code Puppy's tree, it writes its connection file in the user's state directory.
-    expect(spawnSync("/usr/bin/open", ["-n", "-g", "-a", app, "--args", connectionFile, socket]).status).toBe(0)
-    const deadline = Date.now() + 15_000
-    while (!existsSync(connectionFile) && Date.now() < deadline) await Bun.sleep(50)
-    const bridge = JSON.parse(readFileSync(connectionFile, "utf8")) as { pid: number; port: number }
+    // 3. The user's app, opened by the assistant's shell under the production profile (flow-fenced-shell.mjs, no lease input).
+    const profileFile = join(scratch, "fence.sb")
+    writeFileSync(profileFile, profile)
+    let shells = 0
+    const fencedShell = (command: string) => {
+      const source = join(scratch, `shell-${++shells}.sh`)
+      writeFileSync(source, command)
+      const result = spawnSync(electron, [join(fixtures, "flow-fenced-shell.mjs"), addon, profileFile, source, "", cwd, "/usr/bin:/bin", home], { input: "go\n", encoding: "utf8", timeout: 30_000, env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } })
+      expect(result.status, result.stdout + result.stderr).toBe(0)
+      return JSON.parse(result.stdout.trim().split("\n").at(-1)!) as { exit: number; stdout: string; stderr: string }
+    }
+    const listening = loadListeningProcesses(addon)
+    const opened = async () => {
+      const deadline = Date.now() + 15_000
+      while (!existsSync(connectionFile) && Date.now() < deadline) await Bun.sleep(50)
+      const written = JSON.parse(readFileSync(connectionFile, "utf8")) as { pid: number; port: number }
+      return { written, listener: listening().find((item) => item.pid === written.pid) }
+    }
+    // The app's binary run by the shell itself is the shell's child and keeps the fence: its bridge socket is refused (`deny
+    // network*`, listener.c exit 5) and it writes no connection file.
+    const listenerBinary = join(app, "Contents", "MacOS", "listener")
+    const direct = fencedShell(`${JSON.stringify(listenerBinary)} & p=$!; for i in $(seq 50); do kill -0 $p 2>/dev/null || break; sleep 0.1; done; kill -9 $p 2>/dev/null; wait $p; echo "exit=$?"`)
+    expect(direct.stdout.trim()).toBe("exit=5")
+    expect(existsSync(connectionFile)).toBe(false)
+    // `open -a` by path: outside the tree, it writes its state.
+    expect(fencedShell(`/usr/bin/open -n -g -a ${JSON.stringify(app)}`).exit).toBe(0)
+    const byPath = await opened()
+    expect(byPath.listener).toMatchObject({ pid: byPath.written.pid, descendsFromHost: false, tcpPorts: [byPath.written.port] })
+    process.kill(byPath.written.pid, "SIGKILL")
+    rmSync(connectionFile)
+    // `open -b` by bundle identifier, once LaunchServices knows the bundle (as an installed app is known): the bridge used below.
+    expect(spawnSync(LSREGISTER, ["-f", app]).status).toBe(0)
+    registered = app
+    expect(fencedShell(`/usr/bin/open -n -g -b ${BUNDLE_ID}`).exit).toBe(0)
+    const byIdentifier = await opened()
+    expect(byIdentifier.listener).toMatchObject({ pid: byIdentifier.written.pid, descendsFromHost: false, tcpPorts: [byIdentifier.written.port] })
+    const bridge = byIdentifier.written
 
     // 4. The connector, each arm its own launch.
     const seen = driver("flow-connector-driver", {
@@ -187,6 +224,7 @@ test.skipIf(process.platform !== "darwin")("a registry app connector: installed 
       redirected: { content: [{ type: "text", text: `connection file not found: ${join(engineStateHome, STATE_DIRECTORY, "connection.json")}` }], isError: true },
     })
   } finally {
+    if (registered) spawnSync(LSREGISTER, ["-u", registered])
     if (existsSync(connectionFile)) try { process.kill((JSON.parse(readFileSync(connectionFile, "utf8")) as { pid: number }).pid, "SIGKILL") } catch { /* already gone */ }
     await packagesStore().mutate("uninstall", async () => {}, (db) => { db.prepare("DELETE FROM packages").run(); return { value: undefined, afterCommit: [{ kind: "gc" }] } })
     await closePackagesStore()

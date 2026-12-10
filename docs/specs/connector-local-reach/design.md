@@ -576,7 +576,7 @@ type ListeningProcessV1 = {
 | 先装连接器、后打开测试桥接应用；连接器已失败 | 真引擎 `tools()` 与下一次调用 | 工具出现，调用成功。对照臂去掉 `tools()` 那一步，工具一直不出现 |
 | 两个并发使用同时发现桥接变了 | 真引擎 `connected()` | 只重启一次，两个调用都在超时内完成，不自锁 |
 | 桥接连接器在侧车改过的 `XDG_STATE_HOME` 下启动 | 真启动 | 找不到连接文件；修正后能找到 |
-| 跨缝检查（根因裁决 S7）：注册表形状的连接器经安装计划带 `appEndpoints` 与 `setup.addon` 装好；卡片写出应用名；助手的围栏 shell 跑插件命令，经 U-53 在围栏外装进应用的插件目录；测试应用经 LaunchServices 在进程树外启动、把随机端口写进测试 HOME 的 `.local/state/<dir>/connection.json`；围栏内的连接器在侧车改道的环境下由引擎的生产连接（`McpConnection`，core `mcp/connection.ts`）启动，侧车宿主给环境与授权；只替身 npm 下载 | `app-connector-flow.test.ts`，真围栏、真原生快照、真 MCP `tools/call` | 调用经应用桥接成功。对照臂：不带 `appEndpoints` 装的连接器找得到文件、连端口 `EPERM`；状态目录按 67bc166acd（侧车改道）⇒ 找不到连接文件。`connection.ts` 去掉 reach 调用或不合并授权环境 ⇒ 本测试红 |
+| 跨缝检查（根因裁决 S7）：注册表形状的连接器经安装计划带 `appEndpoints` 与 `setup.addon` 装好；卡片写出应用名；助手的围栏 shell 跑插件命令，经 U-53 在围栏外装进应用的插件目录；测试应用由助手的围栏 shell（生产 profile）经 LaunchServices（`open -a` 按路径、`open -b` 按包标识）在进程树外、围栏外启动，把随机端口写进测试 HOME 的 `.local/state/<dir>/connection.json`（该 shell 写不进）；同一 shell 直接跑应用二进制仍在围栏内（桥接 socket 被拒、不写连接文件）；围栏内的连接器在侧车改道的环境下由引擎的生产连接（`McpConnection`，core `mcp/connection.ts`）启动，侧车宿主给环境与授权；只替身 npm 下载 | `app-connector-flow.test.ts`，真围栏、真原生快照、真 MCP `tools/call` | 调用经应用桥接成功。对照臂：不带 `appEndpoints` 装的连接器找得到文件、连端口 `EPERM`；状态目录按 67bc166acd（侧车改道）⇒ 找不到连接文件。`connection.ts` 去掉 reach 调用或不合并授权环境 ⇒ 本测试红 |
 | `hub_create` 的 `node server.js` 声明了 `loopbackPorts` | 真启动 | 拿到授权，能连 P。对照臂（0.3.5 行为）连不上 |
 
 **验收（owner 本机）：**

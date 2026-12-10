@@ -505,9 +505,8 @@ test("#2000 refused declarations say why: no single local connector, or a malfor
   expect(contentOf(none)).toBe("not installed: invalid-draft; loopbackPorts, appEndpoints and setup go on a package with exactly one local MCP server, and this one has none or more than one. Install it without them, or build your own plugin with a single local server")
   const other = await tools(refused("Created plugin draft is invalid at /private/tmp/x"), context.context).codepuppy_hub_install!.execute({ id: "cand_skills" }, context.ctx)
   expect(contentOf(other)).toBe("not installed: invalid-draft")
-  const malformed = "not installed: invalid-connector; loopbackPorts must list different port numbers from 1 to 65535, appEndpoints may hold only bundleId (the app's bundle identifier, like org.blenderfoundation.blender), and setup may hold only app { name, bundle like Name.app, brewCask }, addon { command as a list of words } and finalStep as one plain sentence. Correct them and call again"
-  await expect(resolveHubInstallAsk({ tool: "codepuppy_hub_install", input: { id: "cand_sketch", loopbackPorts: [0] } }, true, async () => undefined)).rejects.toThrow(malformed)
-  await expect(tools(refused(""), context.context).codepuppy_hub_create!.execute({ searchId: "search_main", name: "n", description: "d", files: [], setup: { steps: [] } }, context.ctx)).rejects.toThrow(malformed)
+  await expect(resolveHubInstallAsk({ tool: "codepuppy_hub_install", input: { id: "cand_sketch", loopbackPorts: [0] } }, true, async () => undefined)).rejects.toThrow("not installed: invalid-connector; loopbackPorts must list different port numbers from 1 to 65535. Correct it and call again")
+  await expect(tools(refused(""), context.context).codepuppy_hub_create!.execute({ searchId: "search_main", name: "n", description: "d", files: [], setup: { steps: [] } }, context.ctx)).rejects.toThrow("not installed: invalid-connector; setup holds only app, addon and finalStep. Correct it and call again")
 })
 
 // 0.3.6 window: the assistant's own plugin was refused because `setup.app.bundle` held the app's bundle identifier instead of

@@ -171,7 +171,7 @@ test.skipIf(process.platform !== "darwin")("a registry app connector: installed 
 
     // 4. The connector, each arm its own launch.
     const seen = driver("flow-connector-driver", {
-      addon, profile, globalRoot, connector: join(fixtures, "bridge-connector.mjs"), stateDirectory: STATE_DIRECTORY, userStateHome: mainStateHome({}, home),
+      addon, profile, globalRoot, connector: join(fixtures, "bridge-connector.mjs"), stateDirectory: STATE_DIRECTORY,
       arms: {
         app: { ...withApp, launchers },
         bare: { ...bare, launchers },

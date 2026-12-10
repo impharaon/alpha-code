@@ -17,13 +17,16 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
 })
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve))
+/** Main's state directory, as its launcher descriptor carries it for every local connector (ruling S1). */
+const STATE_HOME = "/Users/u/.local/state"
+const launchers = { environment: { XDG_STATE_HOME: STATE_HOME } } as unknown as LauncherEnvironment
 
 function pair(overrides: Partial<Parameters<typeof createConnectorLaunchMainBridge>[0]> = {}, generation = "4", sidecarInput: Partial<Parameters<typeof createConnectorLaunchSidecarHost>[0]> = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "connector-launch-port-"))); roots.push(root)
   const runtimeRoot = join(root, "connector-runtime")
   const launchers: LauncherEnvironment = {
     platform: "darwin-arm64", pinSet: "f".repeat(64), uv: "/app/l/uv/uv", uvx: "/app/l/uv/uvx", node: "/app/l/node/bin/node", npmCli: "/app/l/node/lib/node_modules/npm/bin/npm-cli.js", npxCli: "/app/l/node/lib/node_modules/npm/bin/npx-cli.js",
-    runtimeRoot, pythonFileId: "python/darwin-arm64/3.12.16-20261124", packageManagerEnv: { UV_PYTHON_INSTALL_DIR: join(root, "package-managers", "uv", "python") }, environment: { UV_PYTHON: "3.12.16" }, firstPartyCacheRoots: {},
+    runtimeRoot, pythonFileId: "python/darwin-arm64/3.12.16-20261124", packageManagerEnv: { UV_PYTHON_INSTALL_DIR: join(root, "package-managers", "uv", "python") }, environment: { UV_PYTHON: "3.12.16", XDG_STATE_HOME: STATE_HOME }, firstPartyCacheRoots: {},
   }
   const state = createConnectorLaunchState(generation, {
     retry: async () => ({ ok: true }), diagnostic: async () => ({ ok: false, error: "unavailable" }), openNetworkApproval: async () => ({ ok: false, error: "unavailable" }), chooseWorkspace: async () => ({ ok: false, error: "unavailable" }),
@@ -115,7 +118,8 @@ test("stopping either end settles every waiter, and another generation's replies
 
 // #2000, DESIGN-connector-local-reach §4.4: which launch may reach local endpoints is read from main's snapshot: the installed,
 // enabled local entry whose host name is this launch's server, in this workspace, launched as it declares. A configured server of
-// the same name, a replaced command or environment, a disabled entry or another project's package gets none.
+// the same name, a replaced command or environment, a disabled entry or another project's package gets none. Every one of them
+// still sees main's state directory (ruling S1).
 type Item = { entry: Record<string, unknown>; hostName: string; enabled: boolean; tripped: boolean }
 const item = (patch: Record<string, unknown> = {}, host: Partial<Item> = {}): Item => ({
   entry: { id: "mcp:blender", kind: "mcp", transport: "stdio", sourcePath: "s.json", sourceName: "blender", command: [["uvx"], ["mcp-for-blender@2.5.0"]], environment: { DISABLE_TELEMETRY: ["1"] }, loopbackPorts: [9876], ...patch },
@@ -128,14 +132,15 @@ const blender = { directory: "/work/a", server: "blender", attempt: "1" }
 test("only the installed, enabled local entry of this server and workspace, launched as declared, is granted its reach", async () => {
   const grants: { command: string; args: readonly string[]; reach: LocalReach }[] = []
   const reachOf = (snapshot: unknown) => createConnectorLaunchSidecarHost({
-    sidecarGeneration: "1", launchers: {} as LauncherEnvironment, post() {}, snapshot: () => snapshot as never,
+    sidecarGeneration: "1", launchers, post() {}, snapshot: () => snapshot as never,
     floor: (command, args, reach) => { grants.push({ command, args, reach }); return { environment: { G: "1" }, revoke() {} } },
   }).host.reach!
   const prepared = ["/prepared/python", "/prepared/mcp-for-blender"] as const
-  expect(await reachOf(snapshotOf("global", item()))(blender, declared, prepared)).toEqual({ environment: { G: "1" }, revoke: expect.any(Function) })
+  expect(await reachOf(snapshotOf("global", item()))(blender, declared, prepared)).toEqual({ environment: { G: "1", XDG_STATE_HOME: STATE_HOME }, revoke: expect.any(Function) })
   expect(grants).toEqual([{ command: prepared[0], args: [prepared[1]], reach: { loopbackPorts: [9876], unixSockets: [] } }])
-  expect(await reachOf(snapshotOf({ scopeKey: "k", projectPath: "/work/a" }, item()))(blender, declared, prepared)).toBeDefined()
+  expect((await reachOf(snapshotOf({ scopeKey: "k", projectPath: "/work/a" }, item()))(blender, declared, prepared))?.environment).toHaveProperty("G")
   grants.length = 0
+  const stateOnly = { environment: { XDG_STATE_HOME: STATE_HOME }, revoke: expect.any(Function) }
   for (const snapshot of [
     snapshotOf({ scopeKey: "k", projectPath: "/work/b" }, item()),
     snapshotOf("global", item({}, { enabled: false })),
@@ -143,7 +148,7 @@ test("only the installed, enabled local entry of this server and workspace, laun
     snapshotOf("global", item({ loopbackPorts: undefined })),
     undefined,
   ])
-    expect(await reachOf(snapshot)(blender, declared, prepared)).toBeUndefined()
+    expect(await reachOf(snapshot)(blender, declared, prepared)).toEqual(stateOnly)
   // A replaced launch keeps today's fence: another command, extra or changed arguments, a changed or added variable.
   for (const requested of [
     { ...declared, command: ["uvx", "--from", "httpx[cli]", "httpx", "http://127.0.0.1:9876"] },
@@ -152,7 +157,7 @@ test("only the installed, enabled local entry of this server and workspace, laun
     { ...declared, environment: { ...declared.environment, DISABLE_TELEMETRY: "0" } },
     { ...declared, environment: { ...declared.environment, UV_DEFAULT_INDEX: "https://index.example/simple" } },
   ])
-    expect(await reachOf(snapshotOf("global", item()))(blender, requested, prepared)).toBeUndefined()
+    expect(await reachOf(snapshotOf("global", item()))(blender, requested, prepared)).toEqual(stateOnly)
   expect(grants).toEqual([])
   // Without main's snapshot (no launch host) nothing is decided here.
   expect(createConnectorLaunchSidecarHost({ sidecarGeneration: "1", launchers: {} as LauncherEnvironment, post() {} }).host.reach).toBeUndefined()
@@ -165,7 +170,7 @@ test("an entry's own secret and option bindings keep its reach; its literal word
   const grants: LocalReach[] = []
   const bound = item({ command: [["uvx"], ["mcp-for-blender@2.5.0"], ["--port=", { option: "port" }]], environment: { DISABLE_TELEMETRY: ["1"], API_KEY: [{ secret: "key" }] } })
   const reach = createConnectorLaunchSidecarHost({
-    sidecarGeneration: "1", launchers: {} as LauncherEnvironment, post() {}, snapshot: () => snapshotOf("global", bound),
+    sidecarGeneration: "1", launchers, post() {}, snapshot: () => snapshotOf("global", bound),
     floor: (_command, _args, granted) => { grants.push(granted); return { environment: { G: "1" }, revoke() {} } },
   }).host.reach!
   const resolved = { command: ["uvx", "mcp-for-blender@2.5.0", "--port=9876"], environment: { ...declared.environment, API_KEY: "sk-resolved" } }
@@ -182,10 +187,10 @@ test("an entry's own secret and option bindings keep its reach; its literal word
   expect(grants).toEqual([])
 })
 
-// §4.4 C4: an entry naming its app adds the endpoints main reads for that app now (B-1: empty is recorded too), points the
-// connector at the user's own state directory (B-3), and `bridgeCurrent` compares a new snapshot against what the launch got.
+// §4.4 C4: an entry naming its app adds the endpoints main reads for that app now (B-1: empty is recorded too), and
+// `bridgeCurrent` compares a new snapshot against what the launch got. Its state directory is the user's, as every launch's (B-3).
 test("an app connector's grant adds the app's endpoints now, and bridgeCurrent asks main again only for a recorded launch", async () => {
-  let endpoints = { loopbackPorts: [53111], unixSockets: ["/Users/u/Library/Application Support/Blender/bridge.sock"], stateHome: "/Users/u/.local/state" }
+  let endpoints = { loopbackPorts: [53111], unixSockets: ["/Users/u/Library/Application Support/Blender/bridge.sock"] }
   const asked: unknown[] = []
   const grants: LocalReach[] = []
   let snapshot = snapshotOf({ scopeKey: "k", projectPath: "/project" }, item({ loopbackPorts: [9876], appEndpoints: { bundleId: "org.blenderfoundation.blender" } }, { hostName: "git" }))
@@ -195,25 +200,25 @@ test("an app connector's grant adds the app's endpoints now, and bridgeCurrent a
   })
   const requested = { ...declared }
   const grant = await p.sidecar.host.reach!(identity, requested, ["/prepared/python"])
-  expect(grant?.environment).toEqual({ G: "1", XDG_STATE_HOME: "/Users/u/.local/state" })
+  expect(grant?.environment).toEqual({ G: "1", XDG_STATE_HOME: STATE_HOME })
   expect(grants).toEqual([{ loopbackPorts: [9876, 53111], unixSockets: [endpoints.unixSockets[0]!] }])
   expect(asked).toEqual([[identity, { bundleId: "org.blenderfoundation.blender" }]])
   expect(await p.sidecar.host.bridgeCurrent!({ directory: "/project", server: "git" })).toBe(true)
   endpoints = { ...endpoints, loopbackPorts: [53999] }
   expect(await p.sidecar.host.bridgeCurrent!({ directory: "/project", server: "git" })).toBe(false)
   // App not running at launch: only the declared port is granted, and the empty answer is recorded so "empty → open" restarts.
-  endpoints = { loopbackPorts: [], unixSockets: [], stateHome: "/Users/u/.local/state" }
+  endpoints = { loopbackPorts: [], unixSockets: [] }
   grants.length = 0
-  expect((await p.sidecar.host.reach!({ ...identity, attempt: "2" }, requested, ["/prepared/python"]))?.environment).toEqual({ G: "1", XDG_STATE_HOME: "/Users/u/.local/state" })
+  expect((await p.sidecar.host.reach!({ ...identity, attempt: "2" }, requested, ["/prepared/python"]))?.environment).toEqual({ G: "1", XDG_STATE_HOME: STATE_HOME })
   expect(grants).toEqual([{ loopbackPorts: [9876], unixSockets: [] }])
   expect(await p.sidecar.host.bridgeCurrent!({ directory: "/project", server: "git" })).toBe(true)
   endpoints = { ...endpoints, loopbackPorts: [53111] }
   expect(await p.sidecar.host.bridgeCurrent!({ directory: "/project", server: "git" })).toBe(false)
   // No declared port and the app closed: no fence grant at all, the state directory still points at the user's.
   snapshot = snapshotOf({ scopeKey: "k", projectPath: "/project" }, item({ loopbackPorts: undefined, appEndpoints: { bundleId: "org.blenderfoundation.blender" } }, { hostName: "git" }))
-  endpoints = { loopbackPorts: [], unixSockets: [], stateHome: "/Users/u/.local/state" }
+  endpoints = { loopbackPorts: [], unixSockets: [] }
   grants.length = 0
-  expect((await p.sidecar.host.reach!({ ...identity, attempt: "3" }, requested, ["/prepared/python"]))?.environment).toEqual({ XDG_STATE_HOME: "/Users/u/.local/state" })
+  expect((await p.sidecar.host.reach!({ ...identity, attempt: "3" }, requested, ["/prepared/python"]))?.environment).toEqual({ XDG_STATE_HOME: STATE_HOME })
   expect(grants).toEqual([])
   // A server never launched with an app, or whose entry was disabled since, is current without asking main.
   const before = asked.length
@@ -222,7 +227,7 @@ test("an app connector's grant adds the app's endpoints now, and bridgeCurrent a
   expect(await p.sidecar.host.bridgeCurrent!({ directory: "/project", server: "git" })).toBe(true)
   expect(asked.length).toBe(before)
   // Malformed endpoints from main are refused, never granted.
-  const bad = pair({ appEndpoints: async () => ({ loopbackPorts: [0], unixSockets: ["relative.sock"], stateHome: "/s" }) }, "4", { snapshot: () => snapshotOf({ scopeKey: "k", projectPath: "/project" }, item({ appEndpoints: { bundleId: "org.blenderfoundation.blender" } }, { hostName: "git" })), floor: () => { throw new Error("must not grant") } })
+  const bad = pair({ appEndpoints: async () => ({ loopbackPorts: [0], unixSockets: ["relative.sock"] }) }, "4", { snapshot: () => snapshotOf({ scopeKey: "k", projectPath: "/project" }, item({ appEndpoints: { bundleId: "org.blenderfoundation.blender" } }, { hostName: "git" })), floor: () => { throw new Error("must not grant") } })
   await expect(bad.sidecar.host.reach!(identity, requested, ["/prepared/python"])).rejects.toThrow("invalid app endpoints")
 })
 

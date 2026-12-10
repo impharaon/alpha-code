@@ -31,7 +31,7 @@ export function loadListeningProcesses(addonPath: string): () => ListeningProces
   return () => native.listeningProcesses!()
 }
 
-/** Main's own state directory, where a bridge connector finds the connection file its app wrote (B-3). */
+/** Main's own state directory, every local connector's XDG_STATE_HOME: where a bridge connector finds its app's connection file (B-3). */
 export function mainStateHome(env: NodeJS.ProcessEnv = process.env, home = homedir()): string {
   return env.XDG_STATE_HOME || join(home, ".local", "state")
 }
@@ -42,7 +42,6 @@ export function createAppEndpoints(deps: {
   bundleId: (appPath: string) => Promise<string | undefined>
   /** Whether this generation's fence reaches the bundle — it, an ancestor or anything inside (processFenceRulesReachBundle). */
   fenceWritable: (bundle: string) => boolean
-  stateHome: string
   /** The real path of a listening socket: its directory resolved, the socket itself (not a link to one); throws otherwise. */
   socketPath?: (path: string) => string
 }) {
@@ -66,7 +65,7 @@ export function createAppEndpoints(deps: {
         }
       }
     }
-    return { loopbackPorts: [...ports].sort((a, b) => a - b), unixSockets: [...sockets].sort(), stateHome: deps.stateHome }
+    return { loopbackPorts: [...ports].sort((a, b) => a - b), unixSockets: [...sockets].sort() }
   }
 }
 

@@ -16,7 +16,7 @@ import { processFenceRulesReachBundle, processFenceWriteRules } from "../../src/
 import { readRuntimeSnapshot } from "../../src/shared/extension-runtime-snapshot-read"
 
 type Arm = { identity: LaunchIdentity; requested: { command: string[]; environment: Record<string, string> }; launchers: LauncherEnvironment }
-const input = JSON.parse(readFileSync(0, "utf8")) as { addon: string; profile: string; globalRoot: string; connector: string; stateDirectory: string; userStateHome: string; arms: Record<string, Arm> }
+const input = JSON.parse(readFileSync(0, "utf8")) as { addon: string; profile: string; globalRoot: string; connector: string; stateDirectory: string; arms: Record<string, Arm> }
 const floor = installExecutionSpawnFloor(input.profile)
 const bundles = createAppBundles()
 const rules = processFenceWriteRules(input.profile)
@@ -24,7 +24,6 @@ const endpointsInput = {
   listeningProcesses: loadListeningProcesses(input.addon),
   bundleId: async (path: string) => (await bundles.bundleInfo(path))?.bundleId,
   fenceWritable: (bundle: string) => processFenceRulesReachBundle(rules, bundle),
-  stateHome: input.userStateHome,
 }
 const appEndpoints = createAppEndpoints(endpointsInput)
 

@@ -26,6 +26,8 @@ export async function forkLauncherAuthority(input: {
   pins: PinnedFiles
   /** The location binding #1759's planner returned for this fork (its R2 cache projection); the fence code decides it. */
   packageManagerEnv: Readonly<Record<string, string>>
+  /** Main's own state directory (`mainStateHome`), the connectors' XDG_STATE_HOME (ruling S1). */
+  stateHome: string
   log: (line: string) => void
 }) {
   const platform = hostLauncherPlatform()
@@ -41,7 +43,7 @@ export async function forkLauncherAuthority(input: {
     return undefined
   }
   const authority = createLauncherAssetAuthority({
-    bundleDirectory, userData: input.userData, platform, bundle, pins: input.pins, packageManagerEnv: input.packageManagerEnv,
+    bundleDirectory, userData: input.userData, platform, bundle, pins: input.pins, packageManagerEnv: input.packageManagerEnv, stateHome: input.stateHome,
     declarations: readOfficeDeclarations(input.resources.officeMcpManifest, input.required, input.log),
   })
   try {

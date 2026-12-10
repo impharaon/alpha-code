@@ -200,19 +200,22 @@ export function createConnectorLaunchSidecarHost(input: {
     },
     ...(snapshot
       ? {
-          /** §4.4: the declared ports plus the app's open endpoints now, for exactly this launch; the endpoints are recorded. */
+          /**
+           * §4.4: main's state directory for every local launch (ruling S1: an app's connection file is found whether or not
+           * the entry declares the app); for the installed entry's own launch, also the declared ports plus the app's open
+           * endpoints now, for exactly this launch. The endpoints are recorded.
+           */
           async reach(identity, requested, launch) {
+            const environment = { XDG_STATE_HOME: input.launchers.environment.XDG_STATE_HOME! }
             const entry = installedLocalEntry(snapshot(), identity)
-            if (!entry || entry.container || !launchesAsDeclared(entry, requested)) return undefined
+            if (!entry || entry.container || !launchesAsDeclared(entry, requested)) return { environment, revoke() {} }
             const endpoints = entry.appEndpoints ? await appEndpoints(identity, entry.appEndpoints.bundleId) : undefined
             if (entry.appEndpoints && endpoints) bridges.set(serverKey(identity), { identity, bundleId: entry.appEndpoints.bundleId, endpoints })
             else bridges.delete(serverKey(identity))
             const loopbackPorts = [...new Set([...(entry.loopbackPorts ?? []), ...(endpoints?.loopbackPorts ?? [])])].sort((a, b) => a - b)
             const unixSockets = [...new Set(endpoints?.unixSockets ?? [])]
             const grant = loopbackPorts.length || unixSockets.length ? floor?.(launch[0], launch.slice(1), { loopbackPorts, unixSockets }) : undefined
-            // B-3: a bridge connector finds the app's connection file under the user's own state directory, not the app's.
-            if (!endpoints) return grant
-            return { environment: { ...grant?.environment, XDG_STATE_HOME: endpoints.stateHome }, revoke: () => grant?.revoke() }
+            return { environment: { ...grant?.environment, ...environment }, revoke: () => grant?.revoke() }
           },
           async bridgeCurrent(server) {
             const recorded = bridges.get(serverKey(server))

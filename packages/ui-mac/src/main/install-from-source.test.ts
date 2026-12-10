@@ -1403,13 +1403,13 @@ test.skipIf(process.platform !== "darwin")("#2000 a registry candidate and the u
     const created = hostOf("sketchpad-bridge")
     expect([registry.entry, created.entry]).toMatchObject([{ loopbackPorts: [f.declared], setup: SKETCHPAD_SETUP }, { loopbackPorts: [f.declared] }])
     const grants: { command: string; args: readonly string[]; ports: readonly number[] }[] = []
-    const loopback = createConnectorLaunchSidecarHost({ sidecarGeneration: "1", launchers: {} as never, post() {}, snapshot: () => readRuntimeSnapshot(h.root), floor: (command, args, reach) => { grants.push({ command, args, ports: reach.loopbackPorts }); return { environment: {}, revoke() {} } } }).host.reach!
+    const loopback = createConnectorLaunchSidecarHost({ sidecarGeneration: "1", launchers: { environment: { XDG_STATE_HOME: "/state" } } as never, post() {}, snapshot: () => readRuntimeSnapshot(h.root), floor: (command, args, reach) => { grants.push({ command, args, ports: reach.loopbackPorts }); return { environment: {}, revoke() {} } } }).host.reach!
     // The registry entry's own launch, prepared by core into the program that runs (here the probe); the created entry runs as written.
     expect(configuredLaunch(h.root, registry.hostName!).command).toEqual(["npx", "-y", "sketchpad-mcp@1.0.0"])
     await loopback({ directory: h.temporary, server: registry.hostName!, attempt: "1" }, configuredLaunch(h.root, registry.hostName!), launch)
     await loopback({ directory: h.temporary, server: created.hostName!, attempt: "1" }, configuredLaunch(h.root, created.hostName!), launch)
     const changed = configuredLaunch(h.root, created.hostName!)
-    expect(await loopback({ directory: h.temporary, server: created.hostName!, attempt: "2" }, { ...changed, command: [...changed.command, "--other"] }, launch)).toBeUndefined()
+    expect(await loopback({ directory: h.temporary, server: created.hostName!, attempt: "2" }, { ...changed, command: [...changed.command, "--other"] }, launch)).toEqual({ environment: { XDG_STATE_HOME: "/state" }, revoke: expect.any(Function) })
     expect(grants).toEqual([{ command: f.node, args: launch.slice(1), ports: [f.declared] }, { command: f.node, args: launch.slice(1), ports: [f.declared] }])
 
     expect(await f.fenced({
@@ -1464,10 +1464,10 @@ test.skipIf(process.platform !== "darwin")("#2000 updating a connector keeps the
     const updated = configuredLaunch(h.root, registry.hostName!)
     expect(updated.command).toEqual(["npx", "-y", "sketchpad-mcp@1.1.0"])
     const grants: { command: string; args: readonly string[]; ports: readonly number[] }[] = []
-    const loopback = createConnectorLaunchSidecarHost({ sidecarGeneration: "1", launchers: {} as never, post() {}, snapshot: () => readRuntimeSnapshot(h.root), floor: (command, args, reach) => { grants.push({ command, args, ports: reach.loopbackPorts }); return { environment: {}, revoke() {} } } }).host.reach!
+    const loopback = createConnectorLaunchSidecarHost({ sidecarGeneration: "1", launchers: { environment: { XDG_STATE_HOME: "/state" } } as never, post() {}, snapshot: () => readRuntimeSnapshot(h.root), floor: (command, args, reach) => { grants.push({ command, args, ports: reach.loopbackPorts }); return { environment: {}, revoke() {} } } }).host.reach!
     const prepared = f.launch(f.declared)
     await loopback({ directory: h.temporary, server: registry.hostName!, attempt: "1" }, updated, prepared)
-    expect(await loopback({ directory: h.temporary, server: registry.hostName!, attempt: "2" }, { ...updated, command: ["npx", "-y", "sketchpad-mcp@1.0.0"] }, prepared)).toBeUndefined()
+    expect(await loopback({ directory: h.temporary, server: registry.hostName!, attempt: "2" }, { ...updated, command: ["npx", "-y", "sketchpad-mcp@1.0.0"] }, prepared)).toEqual({ environment: { XDG_STATE_HOME: "/state" }, revoke: expect.any(Function) })
     await loopback({ directory: h.temporary, server: created.hostName!, attempt: "1" }, configuredLaunch(h.root, created.hostName!), prepared)
     expect(grants).toEqual([{ command: f.node, args: prepared.slice(1), ports: [f.declared] }, { command: f.node, args: prepared.slice(1), ports: [f.declared] }])
     expect(await f.fenced({

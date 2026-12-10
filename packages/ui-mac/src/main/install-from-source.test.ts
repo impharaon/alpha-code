@@ -1811,8 +1811,9 @@ test("DESIGN-connector-local-reach: appEndpoints is shown by the app's own name,
   }
 }))
 
-// hub_install's text: a connector installed without its declaration is corrected by installing the same ID again with it.
-// The 0.3.6 window's connector found its app through a connection file and was installed with nothing declared.
+// hub_install's text, the recovery path only (the declaration belongs in the first install): a connector installed without its
+// declaration is repaired by installing the same ID again with it. The 0.3.6 window's connector found its app through a
+// connection file and was installed with nothing declared.
 test("DESIGN-connector-local-reach: installing the same ID again with appEndpoints adds it to the installed connector", () => installerHarness(async h => {
   const { createSourceInstaller, installedConnectorDeclaration } = await import("./install-from-source")
   const f = await declaredPortFixture(["1.0.0"])

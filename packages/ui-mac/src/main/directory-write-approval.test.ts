@@ -24,9 +24,11 @@ async function fixture(root: string) {
   const issued: [string, string | undefined][] = []
   let fail = false
   let scope: "protected" | "needs-approval" = "needs-approval"
+  /** Runs while the sidecar is still resolving the write scope (the engine may cancel or time out the request meanwhile). */
+  let whileScoping: (() => void) | undefined
   // R6 stand-in: a target under a granted location reads as writable, as main's own ledger answers.
   const covered = (path: string) => [...granted].some((root) => path === root || path.startsWith(`${root}/`))
-  const sidecar: SidecarListener = { fenced: true, generationWrites: (path) => covered(path), grantWrite: async (path, kind) => { issued.push([path, kind]); if (fail) return { outcome: "failed", detail: "consume failed" }; granted.add(path); return { outcome: "granted" } }, probeWrite: async () => ({ outcome: "unknown" }), projectConfigView: async () => undefined, permissionRequest: async () => undefined, readWriteScope: async (input) => ({ revision: 1, targets: input.targets.map((target) => ({ absolute: target.absolute, outcome: scope === "needs-approval" && covered(target.absolute) ? "writable" as const : scope, realDirectory: target.directory, kind: "directory" as const })) }), stop: async () => {}, kill: () => {} }
+  const sidecar: SidecarListener = { fenced: true, generationWrites: (path) => covered(path), grantWrite: async (path, kind) => { issued.push([path, kind]); if (fail) return { outcome: "failed", detail: "consume failed" }; granted.add(path); return { outcome: "granted" } }, probeWrite: async () => ({ outcome: "unknown" }), projectConfigView: async () => undefined, permissionRequest: async () => undefined, readWriteScope: async (input) => (whileScoping?.(), { revision: 1, targets: input.targets.map((target) => ({ absolute: target.absolute, outcome: scope === "needs-approval" && covered(target.absolute) ? "writable" as const : scope, realDirectory: target.directory, kind: "directory" as const })) }), stop: async () => {}, kill: () => {} }
   let generation: SidecarListener | null = sidecar
   // Real engine sample, projected by production translator. Only this feature's own id/action/targets are substituted.
   const requests = new Map<string, ReturnType<typeof toPermissionRequest>>()
@@ -38,7 +40,7 @@ async function fixture(root: string) {
     requests.set(request.id, request)
     return { server: "sidecar", requestID: request.id, sessionID: request.sessionID, requestFingerprint: await requestFingerprint(request), targets: request.metadata.directoryAccess.targets }
   }
-  return { root, home, state, outside, protectedRoot, tracker, manager, granted, issued, describe, calls: () => issued.length, scope: (value: typeof scope) => { scope = value }, fail: (value: boolean) => { fail = value }, expire: () => { requests.clear() }, change: () => { request!.metadata.changed = true }, generation: () => { generation = { ...sidecar } } }
+  return { root, home, state, outside, protectedRoot, tracker, manager, granted, issued, describe, calls: () => issued.length, scope: (value: typeof scope) => { scope = value }, fail: (value: boolean) => { fail = value }, expire: () => { requests.clear() }, change: () => { request!.metadata.changed = true }, generation: () => { generation = { ...sidecar } }, whileScoping: (run: (() => void) | undefined) => { whileScoping = run } }
 }
 
 test("directory approval binds the displayed real directory and prepares only the missing target", async () => disk(async (f) => {
@@ -80,6 +82,21 @@ test("directory approval rejects re-pointing, replaced identities, stale request
   const expired = await f.manager.describeDirectoryAccess(fresh, 7);f.expire()
   expect(await f.manager.approveDirectoryWrite({ ...fresh, snapshotID: expired.snapshotID, decision: "once", decisionID: "expired" }, 7)).toEqual({ outcome: "expired" })
   expect(f.calls()).toBe(0);expect(f.tracker.carriedWorkspaces()).toEqual([])
+}))
+
+// Codex review round 1, finding 2 (S2): the request can be cancelled or time out, or change, while the sidecar resolves the write
+// scope. Nothing is prepared, registered or granted for a request that is no longer the one the user approved.
+test("a request cancelled or changed while the write scope is resolved gets no folder, registration or grant", async () => disk(async (f) => {
+  for (const [name, during, outcome] of [["cancelled", () => f.expire(), "expired"], ["changed", () => f.change(), "conflict"]] as const) {
+    const directory = join(f.root, `${name}/child`)
+    const input = await f.describe(directory), shown = await f.manager.describeDirectoryAccess(input, 7)
+    f.whileScoping(during)
+    expect(await f.manager.approveDirectoryWrite({ ...input, snapshotID: shown.snapshotID, decisionID: name, decision: "once" }, 7)).toEqual({ outcome })
+    f.whileScoping(undefined)
+    expect(existsSync(directory)).toBe(false)
+  }
+  expect(f.calls()).toBe(0)
+  expect(f.tracker.carriedWorkspaces()).toEqual([])
 }))
 
 test("directory approval keeps protected locations closed and retries a native failure without replying allow", async () => disk(async (f) => {

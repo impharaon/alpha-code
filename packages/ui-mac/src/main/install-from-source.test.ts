@@ -1800,3 +1800,31 @@ test("DESIGN-connector-local-reach: appEndpoints is shown by the app's own name,
     f.close()
   }
 }))
+
+// hub_install's text: a connector installed without its declaration is corrected by installing the same ID again with it.
+// The 0.3.6 window's connector found its app through a connection file and was installed with nothing declared.
+test("DESIGN-connector-local-reach: installing the same ID again with appEndpoints adds it to the installed connector", () => installerHarness(async h => {
+  const { createSourceInstaller, installedConnectorDeclaration } = await import("./install-from-source")
+  const f = await declaredPortFixture(["1.0.0"])
+  try {
+    const sources = createPluginSources({ catalog: async () => [], fetch: f.fetch, installedDeclaration: (converted, scope) => installedConnectorDeclaration(h.temporary, converted, scope), appName: async (bundleId) => bundleId === "com.example.sketchpad" ? "Sketchpad" : undefined })
+    const install = createSourceInstaller({ sources, userDataPath: h.temporary, catalogInstall: async () => ({ ok: false, code: "unknown-id", detail: "no catalog" }), activateMcp: async () => {}, reloadSkills: () => {} })
+    const all = { kind: "all-projects" as const }
+    const id = (await sources.searchSources("sketchpad")).candidates.find((entry) => entry.source === "mcp-registry")!.id
+    expect(await install({ requestId: "bare_first", source: { kind: "candidate", candidateId: id }, effect: all, via: "chat" })).toMatchObject({ ok: true })
+    const entryOf = () => readRuntimeSnapshot(h.root)!.packages.flatMap((pkg) => pkg.entries).filter((item) => item.entry.sourceName === "sketchpad-mcp")
+    expect(entryOf()).toHaveLength(1)
+    expect(entryOf()[0]!.entry).not.toHaveProperty("appEndpoints")
+    const call = { scope: "global" as const, connector: { appEndpoints: { bundleId: "com.example.sketchpad" } } }
+    const card = await sources.installSubjectFor(id, call)
+    expect(card.ok && card.subject.connects).toEqual([{ kind: "app", bundleId: "com.example.sketchpad", name: "Sketchpad" }])
+    if (!card.ok) return
+    const source = await sources.resolveInstallSource(id, card.referenceDigest, call)
+    if (!source || source.kind === "changed") throw Error("the approved plan is expected to resolve")
+    expect(await install({ requestId: "declared_again", source, effect: all, via: "chat" })).toMatchObject({ ok: true })
+    expect(entryOf()).toHaveLength(1)
+    expect(entryOf()[0]!.entry).toMatchObject({ appEndpoints: { bundleId: "com.example.sketchpad" } })
+  } finally {
+    f.close()
+  }
+}))

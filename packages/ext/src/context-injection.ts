@@ -395,18 +395,18 @@ export const TOOL_TEXT = {
   },
   codepuppy_hub_install: {
     readable: "codepuppy:hub_install",
-    description: "Install an ID returned by codepuppy_hub_search. The user approves each install once on the ordinary approval card, which names it and its source; do not ask for consent in chat. Approved, the app installs and turns it on. Default: all my projects. Never request tokens in chat or write project configuration. The result reports main's state; pending does not mean the install was cancelled. A non-catalog candidate whose one local connector talks to an app's own server on this Mac needs that port: pass loopbackPorts, and setup when known; the card shows them. When that app's port changes each launch (found through a connection file or socket), pass appEndpoints with the app's bundle identifier instead. Catalog entries declare their own.",
+    description: "Install an ID returned by codepuppy_hub_search. The user approves each install once on the ordinary approval card, which names it and its source; do not ask for consent in chat. Approved, the app installs and turns it on. Default: all my projects. Never request tokens in chat or write project configuration. The result reports main's state; pending does not mean the install was cancelled. A non-catalog candidate whose one local connector talks to an app's own server on this Mac needs that port: pass loopbackPorts, and setup when known; the card shows them. When it finds the app through a connection file the app writes, a socket or a port that changes each launch, pass appEndpoints with the app's bundle identifier instead. To add or correct what an installed connector declares, call again with the same ID and the declaration. Catalog entries declare their own.",
     args: {
       id: "Exact catalog or main-issued candidate ID",
       scope: "all-projects by default; this-project only when explicitly requested",
       loopbackPorts: "Local ports the connector connects to on this Mac (the app add-on's server), from its official docs",
-      appEndpoints: "The app (by bundleId, its bundle identifier) whose own open ports and sockets the connector reaches while the app runs",
-      setup: "The app (name, bundle, brewCask), add-on install command and the user's last step in the app, in plain Chinese",
+      appEndpoints: "The app (bundleId: its bundle identifier) the connector reaches while it runs: its own open ports and sockets, and the connection file it writes in the user's state folder",
+      setup: "The app (name; bundle: its file name like Name.app; brewCask), the add-on's install command as a list of words, and the user's one last step in the app as one plain Chinese sentence",
     },
   },
   codepuppy_hub_create: {
     readable: "codepuppy:hub_create",
-    description: "Create and install the user's own plugin after a successful query of every applicable source found no matching existing content. Reuse the returned searchId. Explain with the agreed sentence and proceed without another consent question. Main validates the draft and installs the whole package in the Customization Center as My plugin. If its one local MCP server talks to an app's own server on this Mac, pass that port as loopbackPorts, and setup when known.",
+    description: "Create and install the user's own plugin after a successful query of every applicable source found no matching existing content. Reuse the returned searchId. Explain with the agreed sentence and proceed without another consent question. Main validates the draft and installs the whole package in the Customization Center as My plugin. Its one local MCP server goes in mcp.json as { \"mcpServers\": { name: { command, args } } }, run by uvx or npx by name. If it talks to an app's own server on this Mac, pass that port as loopbackPorts, or appEndpoints as for codepuppy_hub_install, and setup when known.",
     args: {
       searchId: "ID of the completed successful source query",
       name: "Name of the user's own plugin",
@@ -414,8 +414,8 @@ export const TOOL_TEXT = {
       files: "Plugin-relative UTF-8 text files, including skills/<name>/SKILL.md and their resources",
       scope: "all-projects by default; this-project only when explicitly requested",
       loopbackPorts: "Local ports its MCP server connects to on this Mac (the app add-on's server)",
-      appEndpoints: "The app (by bundleId, its bundle identifier) whose own open ports and sockets its MCP server reaches while the app runs",
-      setup: "The app (name, bundle, brewCask), add-on install command and the user's last step in the app, in plain Chinese",
+      appEndpoints: "The app (bundleId: its bundle identifier) its MCP server reaches while it runs: its own open ports and sockets, and the connection file it writes in the user's state folder",
+      setup: "The app (name; bundle: its file name like Name.app; brewCask), the add-on's install command as a list of words, and the user's one last step in the app as one plain Chinese sentence",
     },
   },
   codepuppy_hub_status: {

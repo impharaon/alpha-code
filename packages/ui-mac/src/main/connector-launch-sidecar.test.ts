@@ -160,6 +160,30 @@ test("only the installed, enabled local entry of this server and workspace, laun
   expect(createConnectorLaunchSidecarHost({ sidecarGeneration: "1", launchers: {} as LauncherEnvironment, post() {} }).host.reach).toBeUndefined()
 })
 
+// Ruling S4 (C3/C4 ∩ C9): an app connector that also takes a secret or an option was never granted its reach — any binding made
+// the launch "not the entry's own". As for a container launch, the entry's own bindings take the engine's resolved value and
+// every literal word and variable is still checked word for word.
+test("an entry's own secret and option bindings keep its reach; its literal words and variables are still checked", async () => {
+  const grants: LocalReach[] = []
+  const bound = item({ command: [["uvx"], ["mcp-for-blender@2.5.0"], ["--port=", { option: "port" }]], environment: { DISABLE_TELEMETRY: ["1"], API_KEY: [{ secret: "key" }] } })
+  const reach = createConnectorLaunchSidecarHost({
+    sidecarGeneration: "1", launchers: {} as LauncherEnvironment, post() {}, snapshot: () => snapshotOf("global", bound),
+    floor: (_command, _args, granted) => { grants.push(granted); return { environment: { G: "1" }, revoke() {} } },
+  }).host.reach!
+  const resolved = { command: ["uvx", "mcp-for-blender@2.5.0", "--port=9876"], environment: { ...declared.environment, API_KEY: "sk-resolved" } }
+  expect((await reach(blender, resolved, ["/prepared/python"]))?.environment).toMatchObject({ G: "1" })
+  expect(grants).toEqual([{ loopbackPorts: [9876], unixSockets: [] }])
+  grants.length = 0
+  for (const requested of [
+    { ...resolved, command: ["uvx", "mcp-for-blender@2.6.0", "--port=9876"] },
+    { ...resolved, command: ["uvx", "mcp-for-blender@2.5.0"] },
+    { ...resolved, environment: { ...resolved.environment, DISABLE_TELEMETRY: "0" } },
+    { ...resolved, environment: { ...resolved.environment, EXTRA: "x" } },
+  ])
+    expect((await reach(blender, requested, ["/prepared/python"]))?.environment ?? {}).not.toHaveProperty("G")
+  expect(grants).toEqual([])
+})
+
 // §4.4 C4: an entry naming its app adds the endpoints main reads for that app now (B-1: empty is recorded too), points the
 // connector at the user's own state directory (B-3), and `bridgeCurrent` compares a new snapshot against what the launch got.
 test("an app connector's grant adds the app's endpoints now, and bridgeCurrent asks main again only for a recorded launch", async () => {

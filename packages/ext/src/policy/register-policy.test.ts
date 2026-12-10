@@ -3083,6 +3083,12 @@ describe("#2000 software installs ask once in 自动; a saved grant answers them
         // Words the shell would still expand are not an approval of any one command.
         expect(Exit.isSuccess(yield* assertShell(session.id, "call_expanded", ["pipx install $NAME"], ["pipx install *"]))).toBe(true)
         expect(approval(session.id, "call_expanded")).toEqual([])
+        // #2004 item 14: `pipx ensurepath` (puts what pipx installs on PATH) counts with the install, so the grant that answers it
+        // also hands it to main; without that it stays fenced, where pipx cannot write its own log directory.
+        fs.writeFileSync(rulesFile(), JSON.stringify({ version: 1, partitions: { [account]: { [workspaceKey]: [{ action: "shell", resource: "pipx install *", effect: "allow", at: "2026-12-09T00:00:00.000Z" }, { action: "shell", resource: "pipx ensurepath", effect: "allow", at: "2026-12-09T00:00:00.000Z" }] } } }))
+        expect(Exit.isSuccess(yield* assertShell(session.id, "call_ensurepath", ["pipx ensurepath"], ["pipx ensurepath"]))).toBe(true)
+        expect(yield* (yield* Permission.Service).list()).toEqual([])
+        expect(approval(session.id, "call_ensurepath")).toEqual([["pipx", "ensurepath"]])
 
         const automated = yield* (yield* Session.Service).create({ location: { directory: (yield* Location.Service).directory }, agent: "build" } as never)
         unattended.install(buildUnattendedLive({ seq: 1, nonce: "fixture", sessions: [{ sessionID: automated.id, promptID: "msg_automation", agent: "build" }] }))

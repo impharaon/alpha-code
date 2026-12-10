@@ -8,6 +8,7 @@
 //   · error     — a `Tool.Error`'s `metadata` (a denied call's error, or `execute.after` replacing `error`), merged
 //                 with the last progress snapshot by the session publisher.
 // The snapshot is written once per call from the facts at decision time and never overwritten (ADR-041 §4).
+import fs from "node:fs/promises"
 import { codepuppyBootstrap } from "../../../util/src/codepuppy-bootstrap"
 import { UNATTENDED_DENIAL_KEY, type UnattendedDenial } from "../../../schema/src/codepuppy-unattended"
 import { Error as ToolError } from "@opencode/plugin/promise/tool"
@@ -147,19 +148,32 @@ const REFUSED_LINE_FORMS: readonly RegExp[] = [
   /: (\/.*?): operation not permitted$/i,
 ]
 
+/** bash names a connection it was refused by its `/dev/tcp|udp/<host>/<port>` pseudo-path: a network denial, not a folder. */
+const NETWORK_PSEUDO_PATH = /^\/dev\/(?:tcp|udp)\//
+
 /**
  * AB1: the absolute paths a command's own error output names as refused writes ("operation not permitted" only; EACCES
- * and ENOENT are other causes). Raw text, no normalisation — `..` and symlinks are resolved by main on disk (R6) — in
- * first-seen order, each once. Pure: no filesystem, no messages.
+ * and ENOENT are other causes; bash's refused `/dev/tcp` connection is not a write). Raw text, no normalisation — `..` and
+ * symlinks are resolved by main on disk (R6) — in first-seen order, each once. Pure: no filesystem, no messages.
  */
 export function refusedWritePaths(output: string): readonly string[] {
   const paths = new Set<string>()
   for (const line of output.split(/\r?\n/)) {
     if (!/operation not permitted/i.test(line)) continue
     const match = REFUSED_LINE_FORMS.map((form) => form.exec(line)).find((found) => found !== null)
-    for (const path of match?.slice(1) ?? []) if (path) paths.add(path)
+    for (const path of match?.slice(1) ?? []) if (path && !NETWORK_PSEUDO_PATH.test(path)) paths.add(path)
   }
   return [...paths]
+}
+
+/**
+ * Seatbelt never lets a fenced command run a set-id program, and the shell reports that as `<shell>: <program>: Operation
+ * not permitted` — the same form as a refused redirection. A named path that is a set-id program is that refusal to run, not
+ * a write; opening its folder could not make it run (ruling S3, 0.3.6 window: `/bin/ps` became a /bin card).
+ */
+export async function refusedToRun(path: string): Promise<boolean> {
+  const stat = await fs.stat(path).catch(() => undefined)
+  return stat?.isFile() === true && (stat.mode & 0o6000) !== 0
 }
 
 type GroundingEvent =

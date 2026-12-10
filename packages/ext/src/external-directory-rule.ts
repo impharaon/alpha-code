@@ -8,7 +8,8 @@
 // 之后的用户规则(任何一层、v1 或 2.x 写法)按「最后命中」胜出;只读档自己的 `external_directory: deny` 在它的 agent 规则里,仍在最后。
 //
 // 白名单与 v1 对应:引擎自己的工具输出目录(core `ToolOutput.DIRECTORY`,在引擎数据目录下)、引擎临时目录(解析过符号链接)、
-// 出厂与已启用技能目录(变换每次重跑时现算,技能翻代后不必重新注入)。
+// 出厂与已启用技能目录(变换每次重跑时现算,技能翻代后不必重新注入)。另加围栏自己无条件可写的临时根(W11/W12,裁决 S3):
+// 引擎按命令里的写法(`/tmp`、`$TMPDIR` 的 `/var/folders/…`)成资源,不解析符号链接,所以真实路径与 macOS 上 `/private` 外的写法都列。
 import { realpathSync } from "node:fs"
 import path from "node:path"
 import { AUTOMATION_PROFILES } from "../../schema/src/codepuppy-unattended"
@@ -18,6 +19,7 @@ import { toolCallKey } from "./policy/identity"
 import type { PermissionEvaluation } from "../../plugin/src/effect/permission"
 import { Agent } from "../../schema/src/agent"
 import { Path } from "../../util/src/global"
+import { FENCE_TEMP_ROOTS } from "../../util/src/codepuppy-fence-temp-roots"
 import { factorySkillPaths } from "./factory-paths"
 import { skillGenerationLiveDirs } from "./gen-skill-paths"
 
@@ -40,6 +42,8 @@ export function externalDirectoryRules(globalRoot: string | undefined, factorySk
   const allowed = [
     path.join(Path.data, "tool-output"),
     path.join(real(Path.tmp)),
+    // `/tmp` and `/var` are macOS links into `/private`; a command names either form.
+    ...Object.values(FENCE_TEMP_ROOTS).flatMap((root) => [root, root.replace(/^\/private(?=\/)/, "")]),
     ...factorySkillPaths(factorySkillDirs),
     ...(globalRoot ? skillGenerationLiveDirs(real(globalRoot)) : []),
   ].filter((dir) => path.isAbsolute(dir))

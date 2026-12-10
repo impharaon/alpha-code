@@ -142,8 +142,6 @@ test("only the installed, enabled local entry of this server and workspace, laun
     snapshotOf("global", item({}, { hostName: "other" })),
     snapshotOf("global", item({ loopbackPorts: undefined })),
     undefined,
-    // A command or environment with a binding is rendered from settings and secrets, so it is never taken as the entry's own.
-    snapshotOf("global", item({ command: [["uvx"], ["mcp-for-blender@2.5.0"], [{ option: "port" }]] })),
   ])
     expect(await reachOf(snapshot)(blender, declared, prepared)).toBeUndefined()
   // A replaced launch keeps today's fence: another command, extra or changed arguments, a changed or added variable.

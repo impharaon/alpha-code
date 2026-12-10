@@ -33,16 +33,18 @@ const literal = (text: Text) => (text.every((part) => typeof part === "string") 
 const APP_VARIABLE = /^CLAUDE_(?:PLUGIN_ROOT|PLUGIN_DATA|SKILL_DIR|PLUGIN_OPTION_.+)$/
 
 /**
- * #2000: the configured launch is the entry's own — its literal command word for word, its literal environment values, and no
- * variable beyond those, the forwarded ones and the app's. A same-named definition that replaced the command or environment
- * (a user's or project's `mcp.servers` leaf) is not; neither is an entry whose command or environment has a binding.
+ * #2000: the configured launch is the entry's own — same length, its literal command words word for word, its literal
+ * environment values, and no variable beyond its own, the forwarded ones and the app's. A word or variable bound to the entry's
+ * own secret or option takes the engine's resolved value, as for a container launch (ruling S4: an app connector that also
+ * needs a key keeps its reach). A same-named definition that replaced the command or environment (a user's or project's
+ * `mcp.servers` leaf) is not the entry's own.
  */
 function launchesAsDeclared(entry: StdioEntry, requested: ConnectorLaunchRequest): boolean {
-  const command = entry.command.map(literal)
-  if (command.length !== requested.command.length || command.some((word, index) => word === undefined || word !== requested.command[index])) return false
+  if (entry.command.length !== requested.command.length) return false
+  if (entry.command.some((word, index) => literal(word) !== undefined && literal(word) !== requested.command[index])) return false
   const forwarded = new Set((entry.forwardEnvironment ?? []).map((variable) => variable.name))
   return (
-    Object.entries(entry.environment).every(([key, value]) => literal(value) !== undefined && requested.environment[key] === literal(value)) &&
+    Object.entries(entry.environment).every(([key, value]) => literal(value) === undefined || requested.environment[key] === literal(value)) &&
     Object.keys(requested.environment).every((key) => Object.hasOwn(entry.environment, key) || forwarded.has(key) || APP_VARIABLE.test(key))
   )
 }

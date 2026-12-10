@@ -150,6 +150,14 @@ const REFUSED_LINE_FORMS: readonly RegExp[] = [
 
 /** bash names a connection it was refused by its `/dev/tcp|udp/<host>/<port>` pseudo-path: a network denial, not a folder. */
 const NETWORK_PSEUDO_PATH = /^\/dev\/(?:tcp|udp)\//
+/** A script the fence refused to run: `<shell>: <P>: <interpreter>: bad interpreter: Operation not permitted`, not a write. */
+const REFUSED_INTERPRETER = /: bad interpreter: operation not permitted$/i
+/**
+ * The shell's own refusal line: `<shell>: [line N: ]<P>: Operation not permitted`, zsh `zsh:N: operation not permitted: <P>`.
+ * Measured under the production profile, it is the same line whether the shell could not open P for a redirection or could
+ * not run P (`/bin/bash: /bin/ps: …` for `ps`). Every other form is a program's own write (touch, cp, mkdir, Node, …).
+ */
+const SHELL_OWN_LINE = /^(?:\/\S*\/)?(?:ba|z|k|da)?sh(?::\d+|: line \d+)?: /
 
 /**
  * AB1: the absolute paths a command's own error output names as refused writes ("operation not permitted" only; EACCES
@@ -159,7 +167,7 @@ const NETWORK_PSEUDO_PATH = /^\/dev\/(?:tcp|udp)\//
 export function refusedWritePaths(output: string): readonly string[] {
   const paths = new Set<string>()
   for (const line of output.split(/\r?\n/)) {
-    if (!/operation not permitted/i.test(line)) continue
+    if (!/operation not permitted/i.test(line) || REFUSED_INTERPRETER.test(line)) continue
     const match = REFUSED_LINE_FORMS.map((form) => form.exec(line)).find((found) => found !== null)
     for (const path of match?.slice(1) ?? []) if (path && !NETWORK_PSEUDO_PATH.test(path)) paths.add(path)
   }
@@ -167,13 +175,20 @@ export function refusedWritePaths(output: string): readonly string[] {
 }
 
 /**
- * Seatbelt never lets a fenced command run a set-id program, and the shell reports that as `<shell>: <program>: Operation
- * not permitted` — the same form as a refused redirection. A named path that is a set-id program is that refusal to run, not
- * a write; opening its folder could not make it run (ruling S3, 0.3.6 window: `/bin/ps` became a /bin card).
+ * The refused writes a command's output names, for the folder card. Seatbelt never lets a fenced command run a set-id program,
+ * and the shell reports that in its own refusal line — the line it also prints for a refused redirection (ruling S3, 0.3.6
+ * window: `/bin/ps` became a /bin card). A path only the shell's own line names, that is a set-id program (set-id and
+ * executable: nothing else can be refused a run), is that refusal to run. A path a program's write line names (`touch`, `cp`,
+ * …) is a write whatever its mode.
  */
-export async function refusedToRun(path: string): Promise<boolean> {
-  const stat = await fs.stat(path).catch(() => undefined)
-  return stat?.isFile() === true && (stat.mode & 0o6000) !== 0
+export async function refusedWriteTargets(output: string): Promise<readonly string[]> {
+  const written = new Set(output.split(/\r?\n/).filter((line) => !SHELL_OWN_LINE.test(line)).flatMap((line) => refusedWritePaths(line)))
+  const run = async (path: string) => {
+    if (written.has(path)) return false
+    const stat = await fs.stat(path).catch(() => undefined)
+    return stat?.isFile() === true && (stat.mode & 0o6000) !== 0 && (stat.mode & 0o111) !== 0
+  }
+  return (await Promise.all(refusedWritePaths(output).map(async (path) => ((await run(path)) ? [] : [path])))).flat()
 }
 
 type GroundingEvent =

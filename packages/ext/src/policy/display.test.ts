@@ -1,7 +1,10 @@
 import { expect, test } from "bun:test"
+import { chmodSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { Tool } from "../../../schema/src/tool"
 import { ToolFailure } from "../../../ai/src/schema/errors"
-import { attachFailureGrounding, attachNetFailure, attachTerminal, attachUnattendedDenial, attachWriteDenied, refusedWritePaths, refusedWriteNote } from "./display"
+import { attachFailureGrounding, attachNetFailure, attachTerminal, attachUnattendedDenial, attachWriteDenied, refusedWritePaths, refusedWriteNote, refusedWriteTargets } from "./display"
 import { CONTEXT_INJECTIONS, NOTHING_PRODUCED_ID, NOTHING_PRODUCED_NOTE, WRITE_APPROVED_RETRY_ID, WRITE_APPROVED_RETRY_NOTE, WRITE_REFUSED_NOTE, explainToolFailure } from "../context-injection"
 import type { ToolFacts } from "./identity"
 
@@ -130,6 +133,29 @@ test("AB1: other errors, relative paths, unnamed refusals and an undelimitable r
     "mv: rename /Users/me/a b.txt to /Users/me/out/c.txt: Operation not permitted",
     "touch: /Users/me/a.txt: operation not permitted (but not an error line form)",
   ]) expect({ output, paths: refusedWritePaths(output) }).toEqual({ output, paths: [] })
+})
+
+// Ruling S3, Codex review round 1 finding 4: the shell prints the same line for a refused run and a refused redirection (measured
+// under the production profile), so only a path that line alone names and that is a set-id program is a refused run. A program's
+// write line, a set-id data file and a script's `bad interpreter` line are decided by their form.
+test("S3: only a set-id program named by the shell's own line is a refused run; writes keep their path whatever the mode", async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "refused-run-")))
+  try {
+    const file = (name: string, mode: number) => { const at = join(dir, name); writeFileSync(at, "#!/bin/sh\n"); chmodSync(at, mode); return at }
+    const program = file("program", 0o4755), touched = file("touched", 0o4755), data = file("data", 0o2644), plain = file("plain", 0o755)
+    const output = [
+      `/bin/bash: ${program}: Operation not permitted`,
+      `zsh:1: operation not permitted: ${program}`,
+      `/bin/bash: line 1: ${data}: Operation not permitted`,
+      `/bin/sh: ${plain}: Operation not permitted`,
+      `touch: ${touched}: Operation not permitted`,
+      `/bin/bash: ${touched}: Operation not permitted`,
+      `/bin/bash: ${program}: /bin/sh: bad interpreter: Operation not permitted`,
+    ].join("\n")
+    expect(await refusedWriteTargets(output)).toEqual([data, plain, touched])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test("AB4: an approved refusal gets the retry instruction instead of the stop instruction; one selector decides", () => {

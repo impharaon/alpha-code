@@ -7,4 +7,3 @@ export { PermissionWatcher } from "./permission-watcher"
 export { EngineSyncProvider } from "../stores/engine-sync"
 export { createReceiptLedger } from "../services/engine-approvals"
 
-export { approveDirectoryBeforeReply } from "../../shared/permission-fingerprint"

@@ -27,7 +27,6 @@ type TestRuntime = {
   render: typeof render
   createPermissionDecisionCommand: typeof createPermissionDecisionCommand
   expiryLabel: typeof expiryLabel
-  approveDirectoryBeforeReply: typeof import("../../shared/permission-fingerprint").approveDirectoryBeforeReply
   PermissionDialog: typeof PermissionDialog
   Toaster: typeof Toaster
   PermissionWatcher: typeof import("./permission-watcher").PermissionWatcher
@@ -122,7 +121,7 @@ type SaveInput = Parameters<SaveToolPolicy>[0]
 type Decision = "deny" | "allow_once" | "allow_always"
 
 function mount(
-  onSubmit: (command: PermissionV2DecisionCommand) => Promise<PermissionV2DecisionReceipt>,
+  onSubmit: (command: PermissionV2DecisionCommand, beforeReply?: () => Promise<void>) => Promise<PermissionV2DecisionReceipt>,
   permissionRequest = request,
   options: { composer?: boolean; saveToolPolicy?: SaveToolPolicy; directoryContext?: { server: string; origin: string }; fallbackScope?: ApprovalScope } = {},
 ) {
@@ -1113,8 +1112,8 @@ test("external directory card shows the real target and waits for the human gran
     describeDirectoryAccess: async () => ({ snapshotID: "shown", targets: [{ absolute: "/alias/a.txt", directory: "/alias", realTarget: "/actual/a.txt", realDirectory: "/actual", dev: "1", ino: "2" }] }),
     approveDirectoryWrite: async () => { approvals++; return grant.promise },
   })
-  mount(async (command) => {
-    await runtime.approveDirectoryBeforeReply(origin, { requestID: external.id, decision: command.decision })
+  mount(async (command, beforeReply) => {
+    await beforeReply?.()
     replies++
     return receipt(command, external)
   }, external, { directoryContext: { server: "sidecar", origin } })
@@ -1197,8 +1196,8 @@ test("#1994 folder write always: the fence grant is always, the folder rule is s
       return { outcome: "granted" }
     },
   })
-  mount(async (command) => {
-    await runtime.approveDirectoryBeforeReply(origin, { requestID: external.id, decision: command.decision })
+  mount(async (command, beforeReply) => {
+    await beforeReply?.()
     order.push(`reply:${command.decision}`)
     commands.push(command)
     return receipt(command, external)
@@ -1243,7 +1242,7 @@ test("external directory rejection never calls the main grant", async () => {
     describeDirectoryAccess: async () => ({ snapshotID: "shown", targets: [] }),
     approveDirectoryWrite: async () => { approvals++; return { outcome: "granted" } },
   })
-  mount(async (command) => { await runtime.approveDirectoryBeforeReply(origin, { requestID: external.id, decision: command.decision }); return receipt(command, external) }, external, { directoryContext: { server: "sidecar", origin } })
+  mount(async (command, beforeReply) => { await beforeReply?.(); return receipt(command, external) }, external, { directoryContext: { server: "sidecar", origin } })
   await flush()
   decision("deny").click();await flush()
   expect(approvals).toBe(0)
@@ -1255,7 +1254,7 @@ test("external directory grant failure keeps the original request unanswered", a
   const external = { ...request, action: "external_directory", metadata: { directoryAccess: { access: "write", targets: [{ absolute: "/outside/a", directory: "/outside" }] } } }
   let replies = 0
   Object.assign(window.api, { describeDirectoryAccess: async () => ({ snapshotID: "shown", targets: [] }), approveDirectoryWrite: async () => ({ outcome: "failed", reason: "grant-failed" }) })
-  mount(async (command) => { await runtime.approveDirectoryBeforeReply(origin, { requestID: external.id, decision: command.decision }); replies++;return receipt(command, external) }, external, { directoryContext: { server: "sidecar", origin } })
+  mount(async (command, beforeReply) => { await beforeReply?.(); replies++;return receipt(command, external) }, external, { directoryContext: { server: "sidecar", origin } })
   await flush()
   decision("allow_once").click();await flush()
   expect(replies).toBe(0)

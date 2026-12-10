@@ -46,7 +46,8 @@ export function reconcilePermissionRequests(
 
 export type PermissionFeedClient = {
   list: () => Promise<PermissionV2Request[]>
-  reply: (requestID: string, command: PermissionV2DecisionCommand) => Promise<PermissionV2DecisionReceipt>
+  /** `beforeReply`: the card's folder-write grant, run after the request is re-checked and before the engine reply. */
+  reply: (requestID: string, command: PermissionV2DecisionCommand, beforeReply?: () => Promise<void>) => Promise<PermissionV2DecisionReceipt>
 }
 
 export type PermissionFeedState = {
@@ -68,7 +69,7 @@ export type PermissionV2Feed = {
    * 决定提交。仅接受 ready 快照中仍挂起的 requestID;stale(已决/未知/feed 未就绪)直接
    * reject,不发网络请求。成功收据在本地立即 resolve 对应请求。
    */
-  reply: (requestID: string, command: PermissionV2DecisionCommand) => Promise<PermissionV2DecisionReceipt>
+  reply: (requestID: string, command: PermissionV2DecisionCommand, beforeReply?: () => Promise<void>) => Promise<PermissionV2DecisionReceipt>
   dispose: () => void
 }
 
@@ -140,13 +141,13 @@ export function createPermissionV2Feed(client: PermissionFeedClient, options?: {
     )
   }
 
-  const reply = (requestID: string, command: PermissionV2DecisionCommand) => {
+  const reply = (requestID: string, command: PermissionV2DecisionCommand, beforeReply?: () => Promise<void>) => {
     if (disposed) return Promise.reject(new Error("permission feed is disposed"))
     if (!state.ready) return Promise.reject(new Error("permission feed is not ready"))
     if (resolved.has(requestID) || !state.requests.some((request) => request.id === requestID)) {
       return Promise.reject(new Error(`stale permission reply rejected: ${requestID}`))
     }
-    return client.reply(requestID, command).then((receipt) => {
+    return client.reply(requestID, command, beforeReply).then((receipt) => {
       apply({ type: "replied", receipt })
       return receipt
     })

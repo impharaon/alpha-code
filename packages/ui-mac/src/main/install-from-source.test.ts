@@ -469,6 +469,16 @@ test("D3 completed real source search admits an own package despite unrelated ca
   expect(after.ok && after.packageGraphs).toHaveLength(2)
 }))
 
+// Ruling minor (0.3.6 window): the package name is an ASCII slug of the plugin's name, so a Chinese name became "Blender-----"
+// in the hub and in hub_create's answer. The user's own plugin keeps the name it was given wherever it is shown.
+test("an own plugin keeps the name it was given in the hub and in the install answer", () => installerHarness(async (h) => {
+  const search = await h.sources.searchSources("frontend-design")
+  const result = await h.install({ ...h.request("unused", "create_named"), source: { kind: "created", draft: ownDraft(search.searchId, "Blender 助手") } })
+  expect(result).toMatchObject({ ok: true, displayName: "Blender 助手" })
+  const state = readPackageLedgerStateV1(h.root)
+  expect(state.ok && state.packageGraphs.map((graph) => graph.displayName)).toEqual(["Blender 助手"])
+}))
+
 test("D3 unknown, incomplete and failed search records deny creation without ledger or generation writes", () => installerHarness(async (h) => {
   const snapshot = (directory: string): unknown => readdirSync(directory, { withFileTypes: true }).sort((a,b) => a.name.localeCompare(b.name)).map(entry => entry.isDirectory() ? [entry.name, snapshot(join(directory, entry.name))] : [entry.name, sha256Hex(readFileSync(join(directory, entry.name)))])
   const before = snapshot(h.temporary)

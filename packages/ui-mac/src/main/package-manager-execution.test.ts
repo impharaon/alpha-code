@@ -249,9 +249,13 @@ const cwd=join(root,"project"),home=join(root,"home"),userData=join(root,"userDa
 for(const dir of [cwd,home,userData,join(home,"Library","Logs"),join(home,"Library","Application Support"),join(home,"Library","Caches"),join(prefix,"bin"),join(prefix,"Library/Homebrew"),join(prefix,"opt")])mkdirSync(dir,{recursive:true})
 writeFileSync(join(prefix,"Library/Homebrew/brew.sh"),"owned test fixture")
 writeFileSync(join(prefix,"bin/brew"),'#!/bin/bash\nset -e\nmkdir -p "$HOME/.homebrew-probe"\nprintf "%s\\n" "$*" >> "$HOME/.homebrew-probe/ran"\n',{mode:0o755})
+// #2004 item 14: what main runs packages with carries the locations the app points at itself — the engine's storage roots
+// (server.ts, engine-paths.ts) and the fence's package-manager caches (process-fence-plan.ts); a stand-in records any it sees.
+const appLocations={XDG_DATA_HOME:join(home,".local/share/codepuppy/prod"),XDG_CACHE_HOME:join(home,".cache/codepuppy/prod"),XDG_STATE_HOME:join(home,".local/state/codepuppy/prod"),OPENCODE_CONFIG_DIR:join(userData,"engine-global"),PIP_CACHE_DIR:join(userData,"package-managers/pip/cache")}
+const APP_OWNED=Object.keys(appLocations)
 // Formulae in the keg, linked into the fence-writable <prefix>/bin: pipx's first writes then a record of what ran; gem's own home;
 // npm writing its global folder. Each fails under the fence, so a refused run records nothing.
-const tool=(name,dirs)=>'#!/bin/bash\nset -e\n'+dirs.map(dir=>'mkdir -p "$HOME/'+dir+'"\n').join("")+'printf "%s|%s|%s|%s%s\\n" '+JSON.stringify(name)+' "$*" "$PATH" "$PIP_CONFIG_FILE" "$PYTHONNOUSERSITE" >> "$HOME/'+dirs.at(-1)+'/installed"\n'
+const tool=(name,dirs)=>'#!/bin/bash\nset -e\n'+dirs.map(dir=>'mkdir -p "$HOME/'+dir+'"\n').join("")+'printf "%s|%s|%s|%s%s|%s\\n" '+JSON.stringify(name)+' "$*" "$PATH" "$PIP_CONFIG_FILE" "$PYTHONNOUSERSITE" "'+APP_OWNED.map(key=>'$'+key).join("")+'" >> "$HOME/'+dirs.at(-1)+'/installed"\n'
 // gem is Ruby's (its own keg is ruby's); python is another formula whose keg holds an interpreter.
 for(const [name,formula,dirs] of [["pipx","pipx",["Library/Logs/pipx",".local/pipx"]],["gem","ruby",[".gem"]],["npm","node",[".npm-global"]],["python3","python",[".local/pipx"]]]){
  const keg=join(prefix,"Cellar",formula,"1.0","bin");mkdirSync(keg,{recursive:true});writeFileSync(join(keg,name),tool(name,dirs),{mode:0o755})
@@ -271,7 +275,8 @@ const homebrewFence=planProtectedLocations(homebrewFenceLocations(installations)
 const profile=join(root,"fence.sb")
 writeFileSync(profile,renderProcessFenceProfile({...base,homebrewFence,userWritableLocations:writable}))
 const pathEnv=join(prefix,"bin")+":/usr/bin:/bin"
-const generation=openPackageManagerGeneration({env:{HOME:home,PATH:pathEnv},installations,port,addon,addons:()=>[],runners:()=>Promise.reject(new Error("no runners"))})
+// As server.ts opens it: brew and add-ons run with what the engine runs with; an installer with the user's own environment.
+const generation=openPackageManagerGeneration({env:{HOME:home,PATH:pathEnv,...appLocations,...planPackageManagerCaches(locations).cacheEnv},userEnv:{HOME:home,PATH:pathEnv},installations,port,addon,addons:()=>[],runners:()=>Promise.reject(new Error("no runners"))})
 const run=async (command,approvedCommands=[])=>{
  const lease=(await generation.control({op:"authorize",input:{shellID:"shell",sessionID:"session",messageID:"message",callID:"call",command,cwd,shell:"/bin/bash",approvedCommands}})).lease
  const source=join(root,"source-"+lease.executionID);writeFileSync(source,lease.executionSource)
@@ -289,6 +294,9 @@ rows.keg=await run("printf x >> "+JSON.stringify(join(prefix,"Cellar/pipx/1.0/bi
 rows.unapproved=await run("pipx install cowsay==6.1")
 rows.pipx=await run("pipx install cowsay==6.1",[["pipx","install","cowsay==6.1"]])
 rows.quoted=await run("pipx install \"black\"",[["pipx","install","black"]])
+// #2004 item 14: pipx ensurepath goes with the install (the same grant covers it); without one it keeps the fence.
+rows.ensurepathUnapproved=await run("pipx ensurepath")
+rows.ensurepath=await run("pipx ensurepath",[["pipx","ensurepath"]])
 rows.gem=await run("gem install --user-install rake",[["gem","install","--user-install","rake"]])
 rows.npm=await run("npm install -g typescript",[["npm","install","-g","typescript"]])
 // brew the same way (coordinator, 2026-12-09: automations run in 自动, where nobody answers a card): an install leaves the fence only
@@ -331,14 +339,15 @@ console.log(JSON.stringify({rows,pipx:recorded(".local/pipx"),gem:recorded(".gem
     expect(result.status, result.stderr + result.stdout).toBe(0)
     const evidence = JSON.parse(result.stdout.trim().split("\n").at(-1)!)
     expect(Object.fromEntries(Object.entries(evidence.rows as Record<string, { nodes: number; exit: number }>).map(([name, row]) => [name, [row.nodes, row.exit === 0]]))).toEqual({
-      direct: [0, false], keg: [0, false], unapproved: [0, false], pipx: [1, true], quoted: [1, true], gem: [1, true], npm: [0, false],
+      direct: [0, false], keg: [0, false], unapproved: [0, false], pipx: [1, true], quoted: [1, true], ensurepathUnapproved: [0, false], ensurepath: [1, true], gem: [1, true], npm: [0, false],
       brewUnapproved: [0, false], brew: [1, true], brewOther: [0, false], brewQuery: [1, true], brewTime: [1, true],
       linkBash: [0, true], viaBash: [0, false], linkKeg: [0, true], viaKeg: [0, false], relink: [0, true], again: [1, true],
       other: [0, false], run: [0, false], expanded: [0, false], plant: [0, true], planted: [0, false],
     })
     expect(evidence.brew).toEqual(["install wget", "--prefix", "install wget"])
     // Outside the fence the installer's PATH keeps only directories the fenced shell cannot change, and Python reads neither the
-    // pip configuration files nor the user site-packages, both writable inside the fence.
-    expect([evidence.pipx, evidence.gem, evidence.npm]).toEqual([["pipx|install cowsay==6.1|/usr/bin:/bin|/dev/null1", "pipx|install black|/usr/bin:/bin|/dev/null1", "pipx|install cowsay==6.1|/usr/bin:/bin|/dev/null1"], ["gem|install --user-install rake|/usr/bin:/bin|/dev/null1"], []])
+    // pip configuration files nor the user site-packages, both writable inside the fence. #2004 item 14: it installs where the
+    // user's own shell would — none of the app's locations (with them, pipx made its home and venvs under the app's data).
+    expect([evidence.pipx, evidence.gem, evidence.npm]).toEqual([["pipx|install cowsay==6.1|/usr/bin:/bin|/dev/null1|", "pipx|install black|/usr/bin:/bin|/dev/null1|", "pipx|ensurepath|/usr/bin:/bin|/dev/null1|", "pipx|install cowsay==6.1|/usr/bin:/bin|/dev/null1|"], ["gem|install --user-install rake|/usr/bin:/bin|/dev/null1|"], []])
   } finally { rmSync(scratch, { recursive: true, force: true }) }
 }, 90000)

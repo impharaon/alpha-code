@@ -73,10 +73,16 @@ export function createDirectoryWriteApproval(deps: {
         if (input.decision === "always" && !facts.request.always.length) return { outcome: "conflict" }
         if (facts.fingerprint !== snapshot.fingerprint || generation !== snapshot.generation || generation !== deps.sidecar()) return { outcome: "conflict" }
         if (!generation.fenced) return { outcome: "no-fence" }
+        // The engine can cancel or time out the request, or the sidecar can be replaced, while anything here waits: each folder is
+        // prepared, registered and granted only while the request is still the one approved, on this generation.
+        const stale = async (): Promise<DirectoryWriteApprovalResult | undefined> => {
+          const again = await current(input)
+          if (!again) return { outcome: "expired" }
+          if (again.fingerprint !== snapshot.fingerprint || generation !== deps.sidecar()) return { outcome: "conflict" }
+        }
         const scope = await generation.readWriteScope({ access: "write", targets: snapshot.input.targets })
         if ("error" in scope) return { outcome: "failed", reason: "grant-failed" }
         if (scope.targets.some((target) => target.outcome === "protected")) return { outcome: "failed", reason: "protected-config" }
-        if (generation !== deps.sidecar()) return { outcome: "conflict" }
         // Writable now (another card granted it meanwhile): nothing to compare or grant (design v7 NP3 step 2, §5 concurrency).
         const open = snapshot.input.targets.flatMap((target, index) => (scope.targets[index]?.outcome === "writable" || scope.targets[index]?.outcome === "fixed" ? [] : [index]))
         const prepared = open.map((index) => {
@@ -90,9 +96,10 @@ export function createDirectoryWriteApproval(deps: {
         for (const item of prepared) {
           const location = item.shown.planned.target
           if (generation.generationWrites(location)) continue
+          const ended = await stale()
+          if (ended) return ended
           if (item.kind === "new-path") {
             // Issued as itself: never created first, never registered as an opened folder (BR-08 v8).
-            if (generation !== deps.sidecar()) return { outcome: "conflict" }
             const result = await deps.tracker.grantNewPath({ server: input.server, path: location }, generation)
             if (result.grant !== "granted") return refused(result.reason)
             continue
@@ -100,11 +107,10 @@ export function createDirectoryWriteApproval(deps: {
           mkdirSync(location, { recursive: true })
           const registered = deps.tracker.userOpened.register({ server: input.server, directory: location })
           if (!registered.eligible) return refused(registered.reason)
-          if (generation !== deps.sidecar()) return { outcome: "conflict" }
           const result = await deps.tracker.grantWrite({ server: input.server, directory: registered.directory }, generation)
           if (result.grant !== "granted") return refused(result.reason)
         }
-        return generation === deps.sidecar() ? { outcome: "granted" } : { outcome: "conflict" }
+        return (await stale()) ?? { outcome: "granted" }
       })().catch((error): DirectoryWriteApprovalResult => error instanceof Error && error.message === "conflict" ? { outcome: "conflict" } : { outcome: "failed", reason: "grant-failed" })
       decisions.set(input.decisionID, { identity, generation: deps.sidecar(), pending })
       // A native failure remains retryable with the same human decision; successful OS grants cannot be undone.

@@ -47,22 +47,3 @@ export async function requestFingerprint(request: PermissionFingerprintFacts) {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(canonicalJson(facts)))
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("")
 }
-
-/** 一个引擎源一张:只有审批卡上真实点下的那次「写这个目录」才登记授权动作,普通回复没有。 */
-const directoryApprovals = new Map<string, { decision: PermissionDecision; approve: () => Promise<void> }>()
-
-/** 审批卡点击时登记;返回撤销函数(只撤销自己仍持有的那一条)。 */
-export function prepareDirectoryWriteApproval(origin: string, requestID: string, decision: PermissionDecision, approve: () => Promise<void>) {
-  const key = JSON.stringify([new URL(origin).origin, requestID])
-  const entry = { decision, approve }
-  directoryApprovals.set(key, entry)
-  return () => {
-    if (directoryApprovals.get(key) === entry) directoryApprovals.delete(key)
-  }
-}
-
-/** 回复前执行登记过的授权:同源同请求、决定一致且不是拒绝才执行。 */
-export async function approveDirectoryBeforeReply(origin: string, input: { requestID: string; decision: PermissionDecision }) {
-  const entry = directoryApprovals.get(JSON.stringify([new URL(origin).origin, input.requestID]))
-  if (input.decision !== "reject" && entry?.decision === input.decision) await entry.approve()
-}

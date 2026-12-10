@@ -31,7 +31,7 @@ import os from "node:os"
 import path from "node:path"
 import type { Plugin } from "@opencode/plugin"
 import { createCatalog } from "./catalog"
-import { attachDirectoryDisplay, attachFailureGrounding, attachUnattendedDenial, attachNetFailure, attachTerminal, displaySnapshot, groundRefusal, refusedWriteNote, refusedWritePaths, withDisplay, wrapForDisplay } from "./display"
+import { attachDirectoryDisplay, attachFailureGrounding, attachUnattendedDenial, attachNetFailure, attachTerminal, displaySnapshot, groundRefusal, refusedWriteNote, refusedWriteTargets, withDisplay, wrapForDisplay } from "./display"
 import { PACKAGE_INVOCATION_ALLOW, PACKAGE_HOOK_DECISION, packageCallAllows, confirm, decide, effectiveFor, gateWithoutToolCall, holdAsk, holdUnattendedDeny, isInstallAsk, deepFreeze, pin, type GateCall, type GateDecision, type GateDeps } from "./gate"
 import {
   codeModeFacts,
@@ -298,7 +298,7 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
   }
   /** AB3: offer the card for the folders `output` names; resolves "approved" once main reads every one as writable. */
   const approveRefusedWrites = async (call: RefusedWriteCall, output: string, signal?: AbortSignal): Promise<"approved" | "not-offered"> => {
-    const paths = refusedWritePaths(output)
+    const paths = await refusedWriteTargets(output)
     if (!paths.length || !readWriteScope) return "not-offered"
     // Nobody can click a card in an unattended run: its result and note stay as they are.
     if (await profile(call.sessionID, call.agent) !== undefined) return "not-offered"

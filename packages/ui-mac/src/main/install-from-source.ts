@@ -326,7 +326,7 @@ export async function installCapturedPlugin(
   return {
     ok: true,
     packageId,
-    displayName: manifest.name,
+    displayName: manifest.presentation?.displayName ?? manifest.name,
     source,
     installed,
     notRunning: diagnosticNotRunning(manifest.diagnostics),

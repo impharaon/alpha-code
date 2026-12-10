@@ -91,12 +91,37 @@ export async function confirmShownInstall(
     shown = { subject: now.subject, referenceDigest: now.referenceDigest }
   }
 }
-const INVALID_CONNECTOR = "not installed: invalid-connector; loopbackPorts must list different port numbers from 1 to 65535, appEndpoints may hold only bundleId (the app's bundle identifier, like org.blenderfoundation.blender), and setup may hold only app { name, bundle like Name.app, brewCask }, addon { command as a list of words } and finalStep as one plain sentence. Correct them and call again"
-/** #2000: what the call declares for the package's one local connector; malformed ⇒ refused before the card. */
+/** #2000: what each part of a local connector's declaration holds, said back for the parts that are malformed. */
+const CONNECTOR_PART_RULES = {
+  loopbackPorts: "loopbackPorts must list different port numbers from 1 to 65535",
+  appEndpoints: "appEndpoints holds only bundleId, the app's bundle identifier (like com.example.app)",
+  setup: "setup holds only app, addon and finalStep",
+  "setup.app": "setup.app holds name, bundle (the app's file name, like Name.app, not its bundle identifier) and brewCask (its Homebrew cask)",
+  "setup.addon": "setup.addon holds only command, the add-on's install command as a list of words",
+  "setup.finalStep": "setup.finalStep is the user's one last step in the app, one plain sentence of at most 300 characters",
+} as const
+type ConnectorPart = keyof typeof CONNECTOR_PART_RULES
+const SETUP_PARTS = ["app", "addon", "finalStep"] as const
+/** The parts of a malformed declaration that are wrong on their own, each checked by the same grammar as the whole. */
+function malformedParts(input: { loopbackPorts?: unknown; setup?: unknown; appEndpoints?: unknown }): ConnectorPart[] {
+  const wrong = (part: Parameters<typeof connectorDeclarationOf>[0]) => connectorDeclarationOf(part) === false
+  const parts: ConnectorPart[] = []
+  if (input.loopbackPorts !== undefined && wrong({ loopbackPorts: input.loopbackPorts })) parts.push("loopbackPorts")
+  if (input.appEndpoints !== undefined && wrong({ appEndpoints: input.appEndpoints })) parts.push("appEndpoints")
+  const setup = input.setup
+  if (setup !== undefined) {
+    const record = typeof setup === "object" && setup !== null && !Array.isArray(setup) ? setup as Record<string, unknown> : undefined
+    if (!record || !Object.keys(record).length || Object.keys(record).some((key) => !(SETUP_PARTS as readonly string[]).includes(key))) parts.push("setup")
+    else for (const key of SETUP_PARTS) if (record[key] !== undefined && wrong({ setup: { [key]: record[key] } })) parts.push(`setup.${key}`)
+  }
+  return parts.length ? parts : (Object.keys(CONNECTOR_PART_RULES) as ConnectorPart[])
+}
+/** #2000: what the call declares for the package's one local connector; malformed ⇒ refused before the card, naming the wrong parts. */
 function connectorOf(input: { loopbackPorts?: unknown; setup?: unknown; appEndpoints?: unknown } | undefined): ConnectorDeclaration | undefined {
   const declared = connectorDeclarationOf(input ?? {})
-  if (declared === false) throw Error(INVALID_CONNECTOR)
-  return declared
+  if (declared !== false) return declared
+  const parts = malformedParts(input ?? {})
+  throw Error(`not installed: invalid-connector; ${parts.map((part) => CONNECTOR_PART_RULES[part]).join("; ")}. Correct ${parts.length > 1 ? "them" : "it"} and call again`)
 }
 export const HUB_INSTALL_OUTCOME = {
   available: "installed; available",

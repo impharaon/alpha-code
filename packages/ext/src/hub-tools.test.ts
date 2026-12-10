@@ -93,6 +93,13 @@ test("A3 tool contract is IDs only with source search, no secrets or routes", ()
   expect(fields("codepuppy_hub_create")).toEqual(["searchId", "name", "description", "files", "scope", "appEndpoints", "loopbackPorts", "setup"])
   expect(fields("codepuppy_hub_status")).toEqual(["id", "kind"])
   expect(fields("codepuppy_diagnostics")).toEqual([])
+  // Ruling S1: every local connector reads the user's state folder; appEndpoints is only the app's changing ports and sockets.
+  // A connection file the app writes stays the sign to declare it (it means the port changes).
+  for (const name of ["codepuppy_hub_install", "codepuppy_hub_create"]) {
+    const described = ((list.find((tool) => tool.name === name)!.input as { properties: Record<string, { description: string }> }).properties.appEndpoints!).description
+    expect(described).toContain("connection file the app writes")
+    expect(described).not.toMatch(/state folder/)
+  }
   for (const tool of list)
     for (const key of fields(tool.name)) expect(key).not.toMatch(/secret|token|password|url|path|route|grant/i)
 })
@@ -505,7 +512,40 @@ test("#2000 refused declarations say why: no single local connector, or a malfor
   expect(contentOf(none)).toBe("not installed: invalid-draft; loopbackPorts, appEndpoints and setup go on a package with exactly one local MCP server, and this one has none or more than one. Install it without them, or build your own plugin with a single local server")
   const other = await tools(refused("Created plugin draft is invalid at /private/tmp/x"), context.context).codepuppy_hub_install!.execute({ id: "cand_skills" }, context.ctx)
   expect(contentOf(other)).toBe("not installed: invalid-draft")
-  const malformed = "not installed: invalid-connector; loopbackPorts must list different port numbers from 1 to 65535, appEndpoints may hold only bundleId (the app's bundle identifier, like org.blenderfoundation.blender), and setup may hold only app { name, bundle like Name.app, brewCask }, addon { command as a list of words } and finalStep as one plain sentence. Correct them and call again"
-  await expect(resolveHubInstallAsk({ tool: "codepuppy_hub_install", input: { id: "cand_sketch", loopbackPorts: [0] } }, true, async () => undefined)).rejects.toThrow(malformed)
-  await expect(tools(refused(""), context.context).codepuppy_hub_create!.execute({ searchId: "search_main", name: "n", description: "d", files: [], setup: { steps: [] } }, context.ctx)).rejects.toThrow(malformed)
+  await expect(resolveHubInstallAsk({ tool: "codepuppy_hub_install", input: { id: "cand_sketch", loopbackPorts: [0] } }, true, async () => undefined)).rejects.toThrow("not installed: invalid-connector; loopbackPorts must list different port numbers from 1 to 65535. Correct it and call again")
+  await expect(tools(refused(""), context.context).codepuppy_hub_create!.execute({ searchId: "search_main", name: "n", description: "d", files: [], setup: { steps: [] } }, context.ctx)).rejects.toThrow("not installed: invalid-connector; setup holds only app, addon and finalStep. Correct it and call again")
+})
+
+// 0.3.6 window: the assistant's own plugin was refused because `setup.app.bundle` held the app's bundle identifier instead of
+// its file name; the refusal listed every rule of every field, so it could not tell which part to correct. The refusal names
+// only the part that is wrong. The call is the window's, verbatim apart from the files.
+test("a refused connector declaration names only the part that is wrong", async () => {
+  const context = contextWith(async () => {})
+  const list = tools(bridgeWith({ views: [view([])] }).bridge, context.context)
+  const windowCall = {
+    searchId: "search_eb3bc45d-f478-48af-9b38-dc5ee1ebcbef", name: "Blender 场景操作", description: "连接本机打开的 Blender，用它建模型、改材质、做动画、渲染图片。",
+    files: [{ path: "mcp.json", text: JSON.stringify({ mcpServers: { blender: { command: "uvx", args: ["frugal-blender-mcp"] } } }) }],
+    appEndpoints: { bundleId: "org.blenderfoundation.blender" },
+    setup: { app: { name: "Blender", bundle: "org.blenderfoundation.blender", brewCask: "blender" }, finalStep: "在 Blender 的 3D 视图按 N 打开侧栏，切到 Frugal MCP 面板，点 Start bridge。" },
+  }
+  const refusal = async (input: Record<string, unknown>) => {
+    try {
+      await list.codepuppy_hub_create!.execute(input, context.ctx)
+    } catch (error) {
+      return (error as Error).message
+    }
+    throw Error("expected a refusal")
+  }
+  const wrongBundle = await refusal(windowCall)
+  expect(wrongBundle).toStartWith("not installed: invalid-connector; setup.app ")
+  expect(wrongBundle).toContain("Name.app")
+  for (const fine of ["appEndpoints", "loopbackPorts", "addon", "finalStep"]) expect(wrongBundle).not.toContain(fine)
+  // Each other part, wrong on its own, is named on its own.
+  expect(await refusal({ ...windowCall, setup: { finalStep: "x".repeat(301) } })).toStartWith("not installed: invalid-connector; setup.finalStep ")
+  expect(await refusal({ ...windowCall, setup: { addon: { command: "uvx tool install-addon" } } })).toStartWith("not installed: invalid-connector; setup.addon ")
+  expect(await refusal({ ...windowCall, setup: { steps: [] } })).toStartWith("not installed: invalid-connector; setup ")
+  expect(await refusal({ ...windowCall, setup: undefined, appEndpoints: { bundleId: "/Applications/Blender.app" } })).toStartWith("not installed: invalid-connector; appEndpoints ")
+  const both = await refusal({ ...windowCall, setup: undefined, appEndpoints: undefined, loopbackPorts: [0] })
+  expect(both).toStartWith("not installed: invalid-connector; loopbackPorts ")
+  expect(both).not.toContain("appEndpoints")
 })

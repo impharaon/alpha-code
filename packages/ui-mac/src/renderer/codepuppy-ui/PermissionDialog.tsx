@@ -1,6 +1,5 @@
 import { workspaceReadonlyMessage } from "./workspace-writable"
 import { directoryAccessMetadata, type DirectoryAccessDescription } from "../../shared/directory-write-approval"
-import { prepareDirectoryWriteApproval } from "../../shared/permission-fingerprint"
 import type {
   PermissionDecision as PermissionV2Decision,
   ApprovalCommand as PermissionV2DecisionCommand,
@@ -53,7 +52,8 @@ export function PermissionDialog(props: {
   request: PermissionV2Request
   directoryContext?: { server: string; origin: string }
   onConflict?: () => void
-  onSubmit: (command: PermissionV2DecisionCommand) => Promise<PermissionV2DecisionReceipt>
+  /** `beforeReply`: the folder-write grant, run by the receipt ledger after its fingerprint check and before the engine reply. */
+  onSubmit: (command: PermissionV2DecisionCommand, beforeReply?: () => Promise<void>) => Promise<PermissionV2DecisionReceipt>
   onResolved?: (receipt: PermissionV2DecisionReceipt) => void
   /**
    * 「始终允许」写进设置的那一口(生产 = preload `toolPolicy.setRecord`):身份轴写工具级「启用」(分区由请求的真实位置决定),
@@ -110,28 +110,27 @@ export function PermissionDialog(props: {
 
   const submit = async (decision: ApprovalDecision, command: PermissionV2DecisionCommand) => {
     setState({ busy: decision, failed: undefined })
-    let forget: (() => void) | undefined
     try {
-      if (command.decision !== "reject" && directoryWrite) {
-        const shown = directoryDescription()
-        if (!shown) throw new Error(t("codepuppy.permission.cannotVerify"))
-        // The folder grant the fence keeps follows the user's choice; the engine reply is a plain once (DESIGN §4.5.1).
-        const native = decision === "allow_always" ? "always" : "once"
-        forget = prepareDirectoryWriteApproval(directoryWrite.origin, props.request.id, command.decision, async () => {
-          const result = await window.api.approveDirectoryWrite({ server: directoryWrite.server, sessionID: props.request.sessionID, requestID: props.request.id, requestFingerprint: props.request.fingerprint, decisionID: command.decisionID, decision: native, snapshotID: shown.snapshotID })
-          if (result.outcome === "granted" || result.outcome === "no-fence") return
-          if (result.outcome === "failed") throw new Error(workspaceReadonlyMessage(result.reason) ?? t("codepuppy.permission.failedFallback"))
-          props.onConflict?.()
-          throw { status: 409, message: t("codepuppy.permission.conflictFallback") }
-        })
-      }
-      const receipt = await props.onSubmit(command)
+      const receipt = await props.onSubmit(command, command.decision !== "reject" && directoryWrite ? folderGrant(directoryWrite.server, decision, command) : undefined)
       setState("busy", undefined)
       props.onResolved?.(receipt)
     } catch (error) {
       setState({ busy: undefined, failed: { decision, command, error: permissionDecisionSubmitError(error) } })
       queueMicrotask(() => errorSummary?.focus())
-    } finally { forget?.() }
+    }
+  }
+
+  /** The folder grant the fence keeps follows the user's choice; the engine reply is a plain once (DESIGN §4.5.1). */
+  const folderGrant = (server: string, decision: ApprovalDecision, command: PermissionV2DecisionCommand) => {
+    const shown = directoryDescription()
+    if (!shown) throw new Error(t("codepuppy.permission.cannotVerify"))
+    return async () => {
+      const result = await window.api.approveDirectoryWrite({ server, sessionID: props.request.sessionID, requestID: props.request.id, requestFingerprint: props.request.fingerprint, decisionID: command.decisionID, decision: decision === "allow_always" ? "always" : "once", snapshotID: shown.snapshotID })
+      if (result.outcome === "granted" || result.outcome === "no-fence") return
+      if (result.outcome === "failed") throw new Error(workspaceReadonlyMessage(result.reason) ?? t("codepuppy.permission.failedFallback"))
+      props.onConflict?.()
+      throw { status: 409, message: t("codepuppy.permission.conflictFallback") }
+    }
   }
 
   // DESIGN §4.5.1:「始终允许」先持久化,再以普通一次放行结束待答。持久化失败仍放行这一次,并如实说没记住。

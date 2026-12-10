@@ -102,12 +102,12 @@ last_reviewed: 2026-12-09
 | 编号 | 事实 | 证据 |
 | --- | --- | --- |
 | P-01 | 端口授权按一次启动签发：令牌绑定确切命令与参数哈希，只用一次；profile 上加 `(allow network-outbound (remote ip "localhost:<port>"))`，其余规则不变。 | `packages/ui-mac/src/main/execution-spawn-floor.ts:13-16,34-38,61-76,245-255` |
-| P-02 | 授权只给已安装、已启用、按条目字面原样启动的条目：命令逐词、环境变量值逐字相等，多出的变量只能是转发名或应用变量；条目的 command 或 environment 含绑定（密钥、选项）时不给。 | `connector-launch-sidecar.ts:25-43` |
+| P-02 | 授权只给已安装、已启用、按条目字面原样启动的条目：命令逐词、环境变量值逐字相等，多出的变量只能是转发名或应用变量；条目的 command 或 environment 含绑定（密钥、选项）时不给。**编排者 2026-12-09 根因裁决 S4 修订：** 绑定的词与变量（条目自己的密钥、选项）取引擎解析出的值，与容器启动（§4.4 C11 第 3 步）同法；词数相同，字面词逐词、字面值逐字核对，多出的变量仍只能是转发名或应用变量。否则既要密钥又要连应用的连接器（C3/C4 ∩ C9）拿不到任何授权。**审查第 1 轮修订：** 只有条目自己的密钥、选项的值放开；路径与可执行文件绑定（`pluginRoot`、`pluginData`、`executable`、应用路径、项目目录）按安装快照展开后逐字核对——比对对象就是 main 写给引擎的那份定义（`packageMcpDefinition`，密钥、选项处留空），同名配置把 `node ${pluginRoot}/server.mjs` 换成别的脚本不给。 | `connector-launch-sidecar.ts` `launchesAsDeclared` |
 | P-03 | 授权只在包运行器（npx/uvx）的准备路径里签发（`codepuppy-connector-launch.ts:211`）。原生命令不经准备、拿不到授权，`hub_create` 建的 `node` / `python` 自有连接器即使声明了 `loopbackPorts` 也拿不到。 | `packages/core/src/mcp/codepuppy-connector-launch.ts:209-212`；`codepuppy-local-launch.ts:28-52`；`connection.ts:259-268` |
 | P-04 | 围栏 `(allow default)`，读文件不拦，只拦应用自己的凭据存放点；`(deny network*)` 连本机套接字的连接也一起拦。 | `process-fence-profile.ts:404-436,509-516`；`:30-32` |
 | P-05 | 安装计划把转换后的包、声明、摘要绑在一起；卡片主题 `connects` 由 `packageConnects` 算出；`shownCovers` 拒绝任何卡上没写的放行。 | `plugin-sources.ts:138-163,178-187,584-646`；`shared/plugin-install.ts:5-21` |
 | P-06 | 注册表 `oci` 转换为 `docker run -i --rm <runtimeArguments 原样> <identifier>`，镜像用标签不钉摘要；`environmentVariables` 只设在 docker CLI 进程上，不进容器；`packageArguments` 被丢掉。`fieldText` 边转换边把密钥登记进 `needs`、边改写 server.json（脱敏），所以「先转换、后判不可表达」会留下孤儿密钥需求或只改了一半的字节。 | `packages/codepuppy-kernel/src/plugin-conversion.ts:456-500,509-525` |
-| P-07 | 侧车进程把自己的 `XDG_DATA_HOME`、`XDG_CACHE_HOME`、`XDG_STATE_HOME` 改成应用目录，引擎派生的子进程都继承；连接器启动器再把前两个改到运行根，`XDG_STATE_HOME` 仍是应用目录。正式版 main 不改自己的 `XDG_STATE_HOME`（只有测试构建为隔离改道）。 | `sidecar.ts:351-358`；`connector-launchers.ts:131`；`engine-paths.ts:46`；main `index.ts:489-493`（测试态） |
+| P-07 | 侧车进程把自己的 `XDG_DATA_HOME`、`XDG_CACHE_HOME`、`XDG_STATE_HOME` 改成应用目录，引擎派生的子进程都继承；连接器启动器再把前两个改到运行根，`XDG_STATE_HOME` 仍是应用目录。正式版 main 不改自己的 `XDG_STATE_HOME`（只有测试构建为隔离改道）。**编排者 2026-12-09 根因裁决 S1 修订：** 每个本机连接器都看到 main 的 `XDG_STATE_HOME`，不论是否声明 `appEndpoints`；`XDG_DATA_HOME`、`XDG_CACHE_HOME` 仍是运行根；`appEndpoints` 只管网络可达。main 把自己的状态目录写进启动器描述的 `environment`（与运行根的两项并列），侧车的 `reach` 给每次本机启动都带上它（原生命令不经启动器描述，也覆盖到）。不在改道处（侧车 `prepareSidecarEnv`）修：引擎的根目录在导入时已算好，导入后恢复不影响它们，但围栏内 shell 的每个子进程也会改拿用户的状态目录，而围栏只放行引擎自己的那一处（W3），影响超出连接器。 | `sidecar.ts:351-358`；`connector-launchers.ts:131`；`engine-paths.ts:46`；main `index.ts:489-493`（测试态） |
 | P-08 | frugal-blender-mcp 的插件在 Blender 自己的进程里监听 `127.0.0.1:0`，把端口写进 `connection-<Blender pid>.json`，放在 `$LOCALAPPDATA`、`$XDG_STATE_HOME` 或 `~/.local/state` 下的 `blender-compact-mcp/`，取第一个有值的。**推断**：连接器一端同一查找规则（连接器源码不在本机缓存，未读）。在 P-07 下它会去应用目录找，找不到。 | `~/Library/Application Support/Blender/5.3/scripts/addons/compact_blender/transport.py:18-27,37-57`；0.3.5 实机窗口端口 63125 |
 | P-09 | W21 允许围栏内命令写 `/opt/homebrew/bin`、`/usr/local/bin` 等全局安装目录。「这个路径围栏能不能写」的现成权威是 `processFenceRulesCover`，Homebrew 已在用。 | `process-fence-profile.ts:335-346,625-640`；`homebrew-installation.ts:15-25` |
 | P-10 | **实测** 官方 MCP 注册表（`registry.modelcontextprotocol.io/v0.1/servers`，2026-12-08），分页读到 200 页上限，**未扫完**：前 20,000 条版本记录里 191 条带 `oci` 包；只有 `oci`、stdio、**无远端**的 35 条，属于 7 个连接器。样本：`ai.aliengiraffe/spotdb`（`docker.io/aliengiraffe/spotdb:0.1.0`，环境变量 `X-API-Key` 为密钥）；`ai.apithreshold/apithreshold`（`ghcr.io/apithreshold/apithreshold:0.1.0`，`packageArguments` = `serve --transport stdio`，三个密钥变量）；`ai.haymon/database`、`ai.dinglebear/soma`。这 35 条的 `runtimeArguments` 只出现过 `--env`（2 次）和重复写的 `-i`、`--rm`（各 1 次）。<br>**更正 v1：** 带 `-p` 的真实样本是 oci + stdio，不是 v1 说的 streamable-http。仓内 fixture `github-registry-version.json`（`io.github.github/github-mcp-server` 2.1.0）的 oci 包带 `-p 127.0.0.1:8085:8085`、`-e GITHUB_OAUTH_CALLBACK_PORT=8085`、`-e GITHUB_PERSONAL_ACCESS_TOKEN={token}`（`token` 为密钥）。该记录同时有 streamable-http 远端，转换先取远端（`plugin-conversion.ts:509-519` 先于包循环），所以它的 oci 包今天不会被用到。<br>**审查方引用（Gemini 9，未复测）：** 旧记录把版本放在 `pkg.version`、`identifier` 不带标签；有不带值的 named `packageArguments`（如 `--stdio`）。 | 本次查询；`packages/ui-mac/test-fixtures/plugin-helper/registry/github-registry-version.json`；`plugin-conversion.test.ts:75-94` |
@@ -319,9 +319,9 @@ export type ConnectorLaunchFailure =
 
 // ConnectorLaunchHost 新增（取代 loopback）：
 /**
- * 这次启动 `launch`（即将 spawn 的确切 argv，只用一次）的授权：条目声明的 loopbackPorts，加上 appEndpoints 那个应用
- * 在一次快照里开着的端点。判定沿用 launchesAsDeclared（P-02）。没有可放行的 ⇒ undefined。
- * 带 appEndpoints 时：environment 同时给 XDG_STATE_HOME = main 回答里的 stateHome（B-3）；并按 {directory, server}
+ * 这次启动 `launch`（即将 spawn 的确切 argv，只用一次）的环境与授权。environment 对每次本机启动都给
+ * XDG_STATE_HOME = 启动器描述里 main 的状态目录（B-3，根因裁决 S1）。授权是条目声明的 loopbackPorts，加上 appEndpoints
+ * 那个应用在一次快照里开着的端点，判定沿用 launchesAsDeclared（P-02）；带 appEndpoints 时按 {directory, server}
  * 记下这次拿到的应用端点（空也记），供 bridgeCurrent 比对。
  */
 reach?(identity: LaunchIdentity, requested: ConnectorLaunchRequest, launch: readonly [string, ...string[]]): Promise<LocalReachGrant | undefined>
@@ -340,7 +340,7 @@ export type ConnectorLaunchHostRequest =
 // ConnectorLaunchSidecarMessage 新增：{ type: "codepuppy.connector-launch.container-release"; sidecarGeneration: string; identity: LaunchIdentity }
 
 /** main 的回答。应用没在运行 ⇒ 两个空数组。 */
-export type AppEndpointsV1 = { loopbackPorts: number[]; unixSockets: string[]; stateHome: string }
+export type AppEndpointsV1 = { loopbackPorts: number[]; unixSockets: string[] }
 /** 侧车交给 main 的、已按已安装条目核对过的容器启动值。 */
 export type ContainerStartV1 = { image: string; args: string[]; environment: Record<string, string> }
 export type ContainerStartedV1 = { key: string }
@@ -464,14 +464,14 @@ type ListeningProcessV1 = {
      - 该 `.app` 目录不被 `processFenceRulesCover` 判为围栏可写，所以围栏内写出来的同标识假 bundle 不算；
      - `descendsFromHost` 为 false。所有受围栏的命令都在 Code Puppy 的进程树里，于是助手用 Blender 自带 Python 开的监听、Code Puppy 自己的引擎与代理端口，都被排除（Codex blocker、Gemini 3）。
   3. 端口去重排序。套接字取实路径，实路径取不到或过不了 `assertSeatbeltSafePath` 的跳过，去重（Gemini 14）。
-  4. `stateHome` = main 自己的 `XDG_STATE_HOME`，没有则 `<HOME>/.local/state`（P-07：正式版 main 不改它，不需要在侧车里另存一份；Gemini 12）。
+  4. 回答里不带状态目录（根因裁决 S1）：main 的状态目录（自己的 `XDG_STATE_HOME`，没有则 `<HOME>/.local/state`；P-07：正式版 main 不改它；Gemini 12）由启动器描述交给每个连接器。
 
 **侧车一侧**（取代 `connectorLoopback` / `declaredLoopbackPorts`，同一处快照判定）：
 
-- **`reach`：** 按快照找到条目，`launchesAsDeclared` 通过后：
+- **`reach`：** 环境总是带启动器描述里的 `XDG_STATE_HOME`（根因裁决 S1，不论条目是否声明应用、判定是否通过）。按快照找到条目，`launchesAsDeclared` 通过后再：
   1. 有 `appEndpoints` 时，问 main 要 `app-endpoints`，并按 `{directory, server}` 记下结果（空也记）；
   2. 与 `loopbackPorts` 合并成 `LocalReach`；
-  3. 非空时 `floor.reach(launch[0], launch.slice(1), reach)`，环境再加 `XDG_STATE_HOME`。
+  3. 非空时 `floor.reach(launch[0], launch.slice(1), reach)`。
 - **`bridgeCurrent({directory, server})`：** 没有记录 ⇒ true。有记录 ⇒ 问 main 要一次新快照，端口集合与套接字集合都相等 ⇒ true。条目从快照里消失或被停用时，记录作废。
 - **每次连接都重新核对（裁决 5 的「each connect」）：** 每次启动签发时取一次快照，引擎每次使用前（`connected()`）、以及失败条目每次汇总工具时（下文）再各取一次。
 
@@ -534,7 +534,7 @@ type ListeningProcessV1 = {
 | --- | --- | --- |
 | B-1 | 应用没开，或桥接没开，首次使用 | 快照为空并记下。只有 `loopbackPorts` 时照常签；都空就不签，照常在围栏里启动。连接器自己的错误交给助手，助手照 `setup.finalStep` 只说最后一步。用户点开后：连接器还在跑，下一次使用时重启；已经失败的，在下一次汇总工具时重启。 |
 | B-2 | 应用重开或桥接重开，换了端口 | 下一次使用前重启。两次使用之间旧端口被别的进程占用，见 §4.4 残余风险。 |
-| B-3 | 连接文件在用户自己的状态目录（P-07、P-08） | 带 `appEndpoints` 的启动，`XDG_STATE_HOME` 用 main 的值。`XDG_DATA_HOME`、`XDG_CACHE_HOME` 不动，因为启动器有意改道，供连接器写入。 |
+| B-3 | 连接文件在用户自己的状态目录（P-07、P-08） | 每个本机连接器的启动，`XDG_STATE_HOME` 都用 main 的值，不论是否带 `appEndpoints`（编排者 2026-12-09 根因裁决 S1：原先只有带 `appEndpoints` 的启动才用，没声明的连接器去应用目录找，报出「先开桥接」这类假的应用层错误，掩盖了真正的缺口）。`appEndpoints` 只管网络可达。`XDG_DATA_HOME`、`XDG_CACHE_HOME` 不动，因为启动器有意改道，供连接器写入。 |
 | B-4 | 应用的监听在 bundle 之外的进程上 | 不算这个应用的端点。已知样本（Blender 插件）在应用进程里；零样本的情形不另设计。 |
 | B-5 | 监听进程的可执行文件在 bundle 里，但由 Code Puppy 启动（助手的命令） | 排除（`descendsFromHost`）。 |
 | B-6 | 同标识的 bundle 放在围栏可写的位置 | 排除，也不用它的名字上卡。 |
@@ -576,6 +576,7 @@ type ListeningProcessV1 = {
 | 先装连接器、后打开测试桥接应用；连接器已失败 | 真引擎 `tools()` 与下一次调用 | 工具出现，调用成功。对照臂去掉 `tools()` 那一步，工具一直不出现 |
 | 两个并发使用同时发现桥接变了 | 真引擎 `connected()` | 只重启一次，两个调用都在超时内完成，不自锁 |
 | 桥接连接器在侧车改过的 `XDG_STATE_HOME` 下启动 | 真启动 | 找不到连接文件；修正后能找到 |
+| 跨缝检查（根因裁决 S7）：注册表形状的连接器经安装计划带 `appEndpoints` 与 `setup.addon` 装好；卡片写出应用名；助手的围栏 shell 跑插件命令，经 U-53 在围栏外装进应用的插件目录；测试应用由助手的围栏 shell（生产 profile）经 LaunchServices（`open -a` 按路径、`open -b` 按包标识）在进程树外、围栏外启动，把随机端口写进测试 HOME 的 `.local/state/<dir>/connection.json`（该 shell 写不进）；同一 shell 直接跑应用二进制仍在围栏内（桥接 socket 被拒、不写连接文件）；围栏内的连接器在侧车改道的环境下由引擎的生产连接（`McpConnection`，core `mcp/connection.ts`）启动，侧车宿主给环境与授权；只替身 npm 下载 | `app-connector-flow.test.ts`，真围栏、真原生快照、真 MCP `tools/call` | 调用经应用桥接成功。对照臂：不带 `appEndpoints` 装的连接器找得到文件、连端口 `EPERM`；状态目录按 67bc166acd（侧车改道）⇒ 找不到连接文件。`connection.ts` 去掉 reach 调用或不合并授权环境 ⇒ 本测试红 |
 | `hub_create` 的 `node server.js` 声明了 `loopbackPorts` | 真启动 | 拿到授权，能连 P。对照臂（0.3.5 行为）连不上 |
 
 **验收（owner 本机）：**
@@ -653,7 +654,7 @@ type ListeningProcessV1 = {
 | 送审前裁决（v1，`0d2a9c97bc`） | 现状 |
 | --- | --- |
 | C4 的授权 = 卡上那个应用此刻开着的本机端点，每次启动现查，每次使用前核对，不一致就重启 | 保留；应用改按 bundle identifier 认，排除 Code Puppy 进程树，核对改为原子快照，重启改为原地重启（编排者裁决 5、6） |
-| C4 不需要连接文件的读授权 | 保留（P-04）；`XDG_STATE_HOME` 改用 main 的值（P-07） |
+| C4 不需要连接文件的读授权 | 保留（P-04）；`XDG_STATE_HOME` 改用 main 的值（P-07）；根因裁决 S1 起对每个本机连接器都如此 |
 | C11 的授权 = Docker 套接字，只给可信 CLI 的一次固定参数启动 | **作废**：不运行 CLI，main 经 Engine API 按固定规格建容器（编排者裁决 1） |
 | 容器出网走中继到既有策略代理 | 保留并冻结为 alpine busybox `nc`，已实测（编排者裁决 4，P-21） |
 | 只给包运行器签授权的路径扩到容器启动 | **改为**：授权在 `connection.ts` 一处签发，包运行器与原生命令都覆盖；容器不经这条路（Gemini 11.4） |
@@ -675,6 +676,8 @@ type ListeningProcessV1 = {
 | --- | --- | --- | --- | --- |
 | R1 / `0d2a9c97bc` 全文 | Codex gpt-6.1-sol（只读），BLOCK | blocker 地址快照证明不了归属（助手可用 Blender 自带 python 监听、查询与启动之间被抢占）→ 裁决 5 修；major 卡片名与 bundle 不符 → 裁决 5 消解（无名字字段）；major 容器授权丢字面环境核对、变量盖 CLI 环境 → 裁决 1 消解，字面核对保留；major 钉住的镜像不进提交 → 裁决 2 修；major 释放不删容器 → 裁决 3 修；minor 错误契约分不清「没开」→ 修；RESTRICTION-PROPOSAL：64 项 / 4096 字符上限删除，带变量参数改为支持，「只要公开镜像」不再作为规则，「Docker 没开默认换候选」改为中立三选 | §4.1–§4.4、§5；P-18–P-22 实测 | 限制类提议的去向见交回报告的「待 owner 事项」，不进本设计 |
 | R1 / `0d2a9c97bc` 全文 | Gemini 4 Carbon（只读），BLOCK | 1、2、7 → 裁决 1 消解（§4.4 表）；3 → 裁决 5 修；4 → 裁决 2 修；5 → 裁决 6 修；6 → 裁决 3 修（`Init`、尝试标签、强删、退出清理）；8 → 裁决 2 修；9 → 裁决 7 修；10 → 裁决 4 冻结（未用 `host-gateway`，见 C-12）；11 → 四处都修；12 → 修（main 的值，侧车不另存）；13、14 → 修；ARCH-NOTE 原子快照 → 采纳 libproc；ARCH-NOTE 转换器写死 `KERNEL_REVISION` → 不改 | 同上；P-10 更正 | 转换器修订号：客户端转换出的包由同一版本读，alpha-web 在出现 rev 7 条目前不换 tarball（§8），不需要为旧客户端改写法 |
+
+**实现期修订（编排者 2026-12-09 根因裁决，0.3.6 重出包）：** 两份只读根因分析单次吸收后的裁决。S1 改 P-07、B-3、§4.4 的 `reach` 与 main 一侧第 4 步、`AppEndpointsV1`（去掉 `stateHome`）；S4 改 P-02；S7 补 §5 一行证据。C4 已批的能力（随机端口、连接文件、`appEndpoints`）不变。
 
 **留档**
 

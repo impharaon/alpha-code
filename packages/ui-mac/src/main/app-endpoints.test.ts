@@ -47,9 +47,9 @@ async function reported(file: string) {
     if (Date.now() > deadline) throw new Error(`no report at ${file}`)
     await Bun.sleep(50)
   }
-  const [pid, port] = readFileSync(file, "utf8").trim().split(" ").map(Number)
-  pids.push(pid!)
-  return { pid: pid!, port: port! }
+  const { pid, port } = JSON.parse(readFileSync(file, "utf8")) as { pid: number; port: number }
+  pids.push(pid)
+  return { pid, port }
 }
 
 test("the outermost app bundle of an executable", () => {
@@ -97,17 +97,17 @@ test.skipIf(!darwin)("an app's endpoints are its own bundle's listeners: never C
   expect(own(fromApp.pid)).toMatchObject({ descendsFromHost: false, tcpPorts: [fromApp.port], unixPaths: [join(root, "a.sock")] })
   expect(own(fromPlanted.pid)?.descendsFromHost).toBe(false)
 
-  const endpoints = createAppEndpoints({ listeningProcesses: listening, bundleId: (path) => bundles.bundleId(path), fenceWritable, stateHome: "/Users/u/.local/state" })
-  expect(await endpoints({ bundleId: BUNDLE_ID })).toEqual({ loopbackPorts: [fromApp.port], unixSockets: [join(root, "a.sock")], stateHome: "/Users/u/.local/state" })
+  const endpoints = createAppEndpoints({ listeningProcesses: listening, bundleId: (path) => bundles.bundleId(path), fenceWritable })
+  expect(await endpoints({ bundleId: BUNDLE_ID })).toEqual({ loopbackPorts: [fromApp.port], unixSockets: [join(root, "a.sock")] })
   // Control arm: without the fence check the planted copy's port would be granted; without the tree check, the child's.
-  const unchecked = createAppEndpoints({ listeningProcesses: () => listening().map((item) => ({ ...item, descendsFromHost: false })), bundleId: (path) => bundles.bundleId(path), fenceWritable: () => false, stateHome: "/s" })
+  const unchecked = createAppEndpoints({ listeningProcesses: () => listening().map((item) => ({ ...item, descendsFromHost: false })), bundleId: (path) => bundles.bundleId(path), fenceWritable: () => false })
   expect((await unchecked({ bundleId: BUNDLE_ID })).loopbackPorts).toEqual([fromChild.port, fromApp.port, fromPlanted.port].sort((a, b) => a - b))
   // Codex round 1 (3): a fence write rule inside the bundle (its Contents: Info.plist, the executable) is as good as owning it —
   // no grant. Red if only the bundle root were checked.
-  const contents = createAppEndpoints({ listeningProcesses: listening, bundleId: (path) => bundles.bundleId(path), fenceWritable: (path) => processFenceRulesReachBundle({ allow: [{ kind: "subpath", value: writable }, { kind: "subpath", value: join(app, "Contents") }], deny: [] }, path), stateHome: "/s" })
-  expect(await contents({ bundleId: BUNDLE_ID })).toEqual({ loopbackPorts: [], unixSockets: [], stateHome: "/s" })
+  const contents = createAppEndpoints({ listeningProcesses: listening, bundleId: (path) => bundles.bundleId(path), fenceWritable: (path) => processFenceRulesReachBundle({ allow: [{ kind: "subpath", value: writable }, { kind: "subpath", value: join(app, "Contents") }], deny: [] }, path) })
+  expect(await contents({ bundleId: BUNDLE_ID })).toEqual({ loopbackPorts: [], unixSockets: [] })
   // Another identifier, or the app not running: nothing.
-  expect(await endpoints({ bundleId: "app.codepuppy.test.other" })).toEqual({ loopbackPorts: [], unixSockets: [], stateHome: "/Users/u/.local/state" })
+  expect(await endpoints({ bundleId: "app.codepuppy.test.other" })).toEqual({ loopbackPorts: [], unixSockets: [] })
 
   // The card names the app from a copy the fence cannot write; a planted copy alone names nothing.
   const home = join(root, "home")

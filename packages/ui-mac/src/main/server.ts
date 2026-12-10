@@ -923,6 +923,9 @@ export async function spawnLocalServer(
   if (sidecarEnv.HOME !== undefined && sidecarEnv.HOME !== exported.home) sidecarEnv.HOME = exported.home
   const engineStorage = resolveEngineStoragePaths({ purpose, packaged: electronNs.app.isPackaged, env: exported.env, home: exported.home, channel: CHANNEL, userDataPath: options.userDataPath })
   const databasePath = engineStorage.database
+  // #2004 item 14: the user's own environment, before the engine's storage (here) and the fence's caches (planProductionFence) point
+  // at the app — what an approved installer runs with outside the fence (package-manager-execution.ts).
+  const userEnvironment = { ...sidecarEnv }
   Object.assign(sidecarEnv, { XDG_DATA_HOME: engineStorage.dataHome, XDG_CACHE_HOME: engineStorage.cacheHome, XDG_STATE_HOME: engineStorage.stateHome, OPENCODE_CONFIG_DIR: engineStorage.config })
   const refusal = await legacyCredentialImportRefusal({ dataDir: engineStorage.data, databasePath })
   if (refusal) throw new Error(refusal)
@@ -971,6 +974,7 @@ export async function spawnLocalServer(
     required: desktopResourcesRequired(resourceSource),
     pins: readPinnedFiles(),
     packageManagerEnv: fence?.cacheEnv ?? {},
+    stateHome: mainStateHome(),
     log: (line) => getLogger()?.warn(line),
   })
   const bootstrap = buildCodePuppyBootstrap({
@@ -1020,7 +1024,7 @@ export async function spawnLocalServer(
       // A generation can exit while its first authorization is awaiting a Go query/import.
       if (exited) return { ok: false, error: "unavailable" }
       packageManagers ??= openPackageManagerGeneration({
-        env: packageManagerEnvironment, installations: fence.homebrewInstallations ?? [], port: egressProxyPort, addon: fence.addonPath,
+        env: packageManagerEnvironment, userEnv: userEnvironment, installations: fence.homebrewInstallations ?? [], port: egressProxyPort, addon: fence.addonPath,
         // #2000 U-53: installed connectors' declared add-on commands, run on the same bundled runners as the connectors.
         addons: () => declaredAddonCommands(readRuntimeSnapshot(codepuppyGlobalRoot())),
         runners: () => (launcher ? launcher.resolveAssets() : Promise.reject(new Error("this build has no bundled connector launchers"))),
@@ -1264,8 +1268,8 @@ export async function spawnLocalServer(
     }
   })()
   const appEndpoints = listening
-    ? createAppEndpoints({ listeningProcesses: listening, bundleId: async (path) => (await appBundles.bundleInfo(path))?.bundleId, fenceWritable: bundleWrites, stateHome: mainStateHome() })
-    : async () => ({ loopbackPorts: [], unixSockets: [], stateHome: mainStateHome() })
+    ? createAppEndpoints({ listeningProcesses: listening, bundleId: async (path) => (await appBundles.bundleInfo(path))?.bundleId, fenceWritable: bundleWrites })
+    : async () => ({ loopbackPorts: [], unixSockets: [] })
   const connectorMain = launcher
     ? openConnectorLaunchMain({
         sidecarGeneration: String(options.generation ?? 0),

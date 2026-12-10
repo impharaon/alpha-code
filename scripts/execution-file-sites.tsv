@@ -108,6 +108,7 @@ packages/ext/src/plugin.ts	readFileSync	join(root, "codepuppy.jsonc")	engine-fix
 packages/ext/src/plugin.ts	statSync	path	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
 packages/ext/src/plugin.ts	realpathSync	root	metadata	技能来源判定（#1994 §4.1.1）：只取项目 .codepuppy/skills、出厂技能目录与已登记技能路径的规范身份，不读取文件字节
 packages/ext/src/plugin.ts	realpathSync	path	metadata	技能来源判定（#1994 §4.1.1）：只取项目 .codepuppy/skills、出厂技能目录与已登记技能路径的规范身份，不读取文件字节
+packages/ext/src/policy/display.ts	stat	path	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
 packages/ext/src/policy/managed.ts	existsSync	source	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
 packages/ext/src/policy/managed.ts	existsSync	systemDir	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
 packages/ext/src/policy/managed.ts	readFileSync	source	engine-fixed	固定的系统托管策略与 CF 保护的全局策略文件

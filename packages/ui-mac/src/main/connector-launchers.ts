@@ -110,8 +110,12 @@ export async function writeLauncherInventory(directory: string, platform: Launch
 }
 
 
-/** This descriptor consumes #1759's already computed env; it never computes package-manager locations. */
-export function describeLauncherEnvironment(input: { bundleDirectory: string; userData: string; platform: LauncherPlatform; bundle: LauncherBundle; pins: PinnedFiles; packageManagerEnv: LauncherEnvironment["packageManagerEnv"]; declarations: Record<string, { command: readonly string[]; recipe?: readonly PinnedEntryRecipe[] }> }): LauncherEnvironment {
+/**
+ * This descriptor consumes #1759's already computed env; it never computes package-manager locations. `stateHome` is main's own
+ * state directory (app-endpoints.ts `mainStateHome`): every local connector sees it as XDG_STATE_HOME, where an app's bridge
+ * leaves its connection file, while its data and cache stay in the runner's own directories (ruling S1, design P-07).
+ */
+export function describeLauncherEnvironment(input: { bundleDirectory: string; userData: string; platform: LauncherPlatform; bundle: LauncherBundle; pins: PinnedFiles; packageManagerEnv: LauncherEnvironment["packageManagerEnv"]; declarations: Record<string, { command: readonly string[]; recipe?: readonly PinnedEntryRecipe[] }>; stateHome: string }): LauncherEnvironment {
   if (input.bundle.platform !== input.platform || input.bundle.pinSet !== launcherPinSet) throw Error("launcher descriptor differs from bundle")
   const userData = realpathSync(input.userData)
   const runtimeRoot = layoutPaths(userData).connectorRuntime
@@ -128,7 +132,7 @@ export function describeLauncherEnvironment(input: { bundleDirectory: string; us
   return {
     platform: input.platform, pinSet: launcherPinSet, ...Object.fromEntries(Object.entries(entries).map(([name, file]) => [name, join(root, file)])) as typeof entries,
     runtimeRoot, pythonFileId: pin.id, packageManagerEnv: input.packageManagerEnv, firstPartyCacheRoots,
-    environment: { UV_PYTHON: pin.version, UV_PYTHON_CPYTHON_BUILD: build, UV_PYTHON_PREFERENCE: "only-managed", UV_PYTHON_DOWNLOADS: "manual", UV_PYTHON_INSTALL_BIN: "false", UV_PYTHON_BIN_DIR: join(runtimeRoot, "uv", "python-bin"), UV_PYTHON_INSTALL_MIRROR: pathToFileURL(join(runtimeRoot, "python-mirror")).href, TMPDIR: join(runtimeRoot, "tmp"), TMP: join(runtimeRoot, "tmp"), TEMP: join(runtimeRoot, "tmp"), XDG_CACHE_HOME: join(runtimeRoot, "cache"), XDG_DATA_HOME: join(runtimeRoot, "data") },
+    environment: { UV_PYTHON: pin.version, UV_PYTHON_CPYTHON_BUILD: build, UV_PYTHON_PREFERENCE: "only-managed", UV_PYTHON_DOWNLOADS: "manual", UV_PYTHON_INSTALL_BIN: "false", UV_PYTHON_BIN_DIR: join(runtimeRoot, "uv", "python-bin"), UV_PYTHON_INSTALL_MIRROR: pathToFileURL(join(runtimeRoot, "python-mirror")).href, TMPDIR: join(runtimeRoot, "tmp"), TMP: join(runtimeRoot, "tmp"), TEMP: join(runtimeRoot, "tmp"), XDG_CACHE_HOME: join(runtimeRoot, "cache"), XDG_DATA_HOME: join(runtimeRoot, "data"), XDG_STATE_HOME: input.stateHome },
   }
 }
 

@@ -25,6 +25,7 @@ describe("#2000 software install onto this Mac (owner 2026-12-08 split)", () => 
     "bun install --global cowsay",
     "yarn global add http-server",
     "pipx install poetry",
+    "pipx ensurepath",
     "uv tool install ruff",
     "go install golang.org/x/tools/gopls@latest",
     "cargo install ripgrep",

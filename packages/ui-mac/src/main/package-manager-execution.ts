@@ -25,6 +25,7 @@ type Execution = {
   generation: Generation
   nodes: Map<string, Node>
   env: Readonly<Record<string, string>>
+  userEnv: Readonly<Record<string, string>>
   root?: BoundShellProcess
   bound: Promise<void>
   resolveBound(): void
@@ -33,6 +34,12 @@ type Authorization = { generation: Generation; executionID: string; nodeID: stri
 type Generation = {
   active: boolean
   env: Readonly<Record<string, string>>
+  /**
+   * #2004 item 14: the user's own environment, before the app pointed the engine's storage and the fence's caches at itself. An
+   * installer (pipx, gem …) runs with it, so it installs where the user's shell would: with the app's XDG roots pipx made its home
+   * under the app's data. brew and the add-on runners keep `env`.
+   */
+  userEnv: Readonly<Record<string, string>>
   installations: readonly HomebrewInstallation[]
   port: number
   helper: string
@@ -51,11 +58,11 @@ const authorizations = new Map<string, Authorization>()
 const generations = new Set<Generation>()
 
 export function openPackageManagerGeneration(input: {
-  env: Readonly<Record<string, string>>; installations: readonly HomebrewInstallation[]; port: number; addon: string
+  env: Readonly<Record<string, string>>; userEnv: Readonly<Record<string, string>>; installations: readonly HomebrewInstallation[]; port: number; addon: string
   addons: Generation["addons"]; runners: Generation["runners"]
 }): { control: PackageManagerControlHandler; close(): Promise<void> } {
   if (quitting) throw new Error("package-manager: app-quitting")
-  const generation: Generation = { active: true, env: input.env, installations: input.installations, port: input.port, helper: packageManagerHelperPath(input.addon), native: loadPackageManagerNative(input.addon), serviceName: `app.codepuppy.pm.${process.pid}.${randomUUID()}`, jobs: new Set(), addons: input.addons, runners: input.runners }
+  const generation: Generation = { active: true, env: input.env, userEnv: input.userEnv, installations: input.installations, port: input.port, helper: packageManagerHelperPath(input.addon), native: loadPackageManagerNative(input.addon), serviceName: `app.codepuppy.pm.${process.pid}.${randomUUID()}`, jobs: new Set(), addons: input.addons, runners: input.runners }
   generations.add(generation)
   const owned = (executionID: string) => {
     const execution = executions.get(executionID)
@@ -84,12 +91,13 @@ export function openPackageManagerGeneration(input: {
 function authorizePackageManagerExecution(input: PackageManagerAuthorization, generation: Generation): PackageManagerExecutionLease {
   const executionID = randomUUID()
   const env = Object.freeze({ ...generation.env })
+  const userEnv = Object.freeze({ ...generation.userEnv })
   // #2000 C1 review: a software install — brew's included — or a declared add-on command leaves the fence only when this call's
   // approval (the card, or a saved 「始终允许」) covers it word for word; with none — an unattended run (automations run in 自动, where
   // nobody answers a card), a tier that never asks — it keeps the fence. brew's other package work asks no card and is delegated as before.
   const approved = (plan: PackageManagerCommand) => (plan.kind === "homebrew" && !isGlobalPackageInstall(["brew", ...plan.argv])) || input.approvedCommands.some((words) => approvesCommand(words, [plan.program, ...plan.argv]))
   // The shell starts with its physical working directory as PWD (design §10 C-2).
-  const nodes = planPackageManagerExecution({ manager: "homebrew", ...input, cwd: physicalDirectory(input.cwd), env, addons: generation.addons() }).filter((plan) => approved(plan) && runnable(plan, nodeEnvironment(generation.env, plan), generation.installations))
+  const nodes = planPackageManagerExecution({ manager: "homebrew", ...input, cwd: physicalDirectory(input.cwd), env, addons: generation.addons() }).filter((plan) => approved(plan) && runnable(plan, nodeEnvironment(baseEnvironment({ env, userEnv }, plan), plan), generation.installations))
   if (nodes.length && generation.service === undefined) generation.service = generation.native.startPackageManagerService(generation.serviceName, generation.helper, (claim, peer, reply) => {
     claimPackageManagerNode(claim, peer, generation).then(reply, () => reply({ kind: "error", error: "unauthorized" }))
   })
@@ -98,7 +106,7 @@ function authorizePackageManagerExecution(input: PackageManagerAuthorization, ge
   const lease = { executionID, nodes: nodes.map((node) => ({ nodeID: node.nodeID })), helperService: generation.serviceName, executionSource: nodes.length ? packageManagerExecutionSource({ ...input, nodes, executionID, helperService: generation.serviceName, helper: generation.helper, privateInput }) : input.command, shellPrivateInput: privateInput }
   if (nodes.length) {
     const bound = Promise.withResolvers<void>()
-    executions.set(executionID, { generation, env, nodes: new Map(nodes.map((plan, index) => [plan.nodeID, { plan, state: "pending", proof: proofs[index] }])), bound: bound.promise, resolveBound: () => bound.resolve() })
+    executions.set(executionID, { generation, env, userEnv, nodes: new Map(nodes.map((plan, index) => [plan.nodeID, { plan, state: "pending", proof: proofs[index] }])), bound: bound.promise, resolveBound: () => bound.resolve() })
   }
   return lease
 }
@@ -116,7 +124,7 @@ async function claimPackageManagerNode(claim: PackageManagerNodeClaim, peer: Nat
   if (node.state !== "pending") return { kind: "error", error: "node-consumed" }
   if (!execution.root || !generation.native.packageManagerBoundDescendant(peer.pid, peer.pidversion, execution.root)) return { kind: "error", error: "unauthorized" }
   node.proof.fill(0); node.proof = undefined
-  if (node.plan.kind !== "addon" && !runnable(node.plan, nodeEnvironment(execution.env, node.plan), generation.installations)) { terminal(node); return { kind: "fenced" } }
+  if (node.plan.kind !== "addon" && !runnable(node.plan, nodeEnvironment(baseEnvironment(execution, node.plan), node.plan), generation.installations)) { terminal(node); return { kind: "fenced" } }
   const authorization = randomBytes(32).toString("hex")
   node.state = "claimed"
   authorizations.set(digest(authorization), { generation, executionID: claim.executionID, nodeID: claim.nodeID })
@@ -161,6 +169,11 @@ function addonLaunch(plan: PackageManagerCommand, env: Record<string, string>, r
   if (program === "npx") return { executable: runners.node, args: [runners.npxCli, ...plan.argv], env: { ...env, PATH: path } }
   const python = { UV_PYTHON: runners.environment.UV_PYTHON, UV_PYTHON_PREFERENCE: "only-managed", UV_PYTHON_INSTALL_BIN: "false", UV_PYTHON_INSTALL_DIR: join(runners.runtimeRoot, "addon-python") }
   return { executable: runners.uvx, args: [...plan.argv], env: { ...env, ...Object.fromEntries(Object.entries(python).filter((entry): entry is [string, string] => typeof entry[1] === "string")), PATH: path } }
+}
+
+/** The environment a node starts from: an installer's is the user's own (Generation.userEnv). */
+function baseEnvironment(source: { env: Readonly<Record<string, string>>; userEnv: Readonly<Record<string, string>> }, plan: PackageManagerCommand) {
+  return plan.kind === "install" ? source.userEnv : source.env
 }
 
 function nodeEnvironment(base: Readonly<Record<string, string>>, plan: PackageManagerCommand) {
@@ -253,7 +266,7 @@ export async function handlePackageManagerProcess(req: IncomingMessage, res: Ser
             bufferedEof = value.type === "stdin-eof"
           }
           first = false
-          const base = nodeEnvironment(withEgressProxyEnv(execution.env, await egressProxyEnvFor(node.plan.kind === "addon" ? ["https://pypi.org", "https://registry.npmjs.org", "https://github.com"] : node.plan.kind === "install" ? INSTALL_ORIGINS : ["https://github.com", "https://registry.npmjs.org"])), node.plan)
+          const base = nodeEnvironment(withEgressProxyEnv(baseEnvironment(execution, node.plan), await egressProxyEnvFor(node.plan.kind === "addon" ? ["https://pypi.org", "https://registry.npmjs.org", "https://github.com"] : node.plan.kind === "install" ? INSTALL_ORIGINS : ["https://github.com", "https://registry.npmjs.org"])), node.plan)
           const selected = node.plan.kind === "addon"
             ? addonLaunch(node.plan, base, await execution.generation.runners().catch(() => undefined))
             : node.plan.kind === "install" ? installLaunch(node.plan, base, execution.generation.installations)

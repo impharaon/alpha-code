@@ -1,6 +1,8 @@
 // DESIGN-connector-local-reach §5: an app's bundled program that opens a bridge — one loopback TCP port and one local socket —
-// then reports "<pid> <port>" to argv[1] and waits to be killed. app-endpoints.test.ts builds it into a test .app bundle and
-// runs it two ways: as Code Puppy's child (the assistant running the app's bundled binary) and through LaunchServices.
+// then writes its connection file, {"pid":<pid>,"port":<port>}, to argv[1] and answers every connection on the port with
+// "bridge <pid>" until it is killed. app-endpoints.test.ts builds it into a test .app bundle and runs it two ways: as Code
+// Puppy's child (the assistant running the app's bundled binary) and through LaunchServices; app-connector-flow.test.ts has a
+// connector find the port through the connection file, the app opened by the assistant's fenced shell.
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <stdio.h>
@@ -10,6 +12,14 @@
 #include <unistd.h>
 
 int main(int argc, char **argv) {
+#if defined(CONNECTION_FILE) && defined(BRIDGE_SOCKET)
+  // LaunchServices passes no arguments to an app a fenced caller opens: a build given both paths uses them then.
+  char *given[] = {argv[0], CONNECTION_FILE, BRIDGE_SOCKET, NULL};
+  if (argc == 1) {
+    argc = 3;
+    argv = given;
+  }
+#endif
   if (argc != 3) return 2;
   int tcp = socket(AF_INET, SOCK_STREAM, 0);
   struct sockaddr_in address = {0};
@@ -28,8 +38,13 @@ int main(int argc, char **argv) {
   snprintf(pending, sizeof pending, "%s.pending", argv[1]);
   FILE *report = fopen(pending, "w");
   if (!report) return 6;
-  fprintf(report, "%d %d\n", (int)getpid(), (int)ntohs(address.sin_port));
+  fprintf(report, "{\"pid\":%d,\"port\":%d}\n", (int)getpid(), (int)ntohs(address.sin_port));
   fclose(report);
   rename(pending, argv[1]);
-  for (;;) pause();
+  for (;;) {
+    int peer = accept(tcp, NULL, NULL);
+    if (peer < 0) continue;
+    dprintf(peer, "bridge %d\n", (int)getpid());
+    close(peer);
+  }
 }

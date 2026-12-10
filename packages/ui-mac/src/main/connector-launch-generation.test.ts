@@ -45,7 +45,7 @@ async function fixture() {
   const userData = join(root, "user-data"); mkdirSync(userData)
   const binding = { UV_PYTHON_INSTALL_DIR: join(userData, "package-managers/uv/python"), UV_CACHE_DIR: join(userData, "package-managers/uv/cache"), npm_config_cache: join(userData, "package-managers/npm/cache") }
   const desktopResources = resolveDesktopResources({ source: { kind: "fixture", resourcesRoot: resources }, target: { platform: "darwin", arch: "arm64" } })
-  const input = { userData, resources: desktopResources, required: true, pins: pins as PinnedFiles, packageManagerEnv: binding, log: () => {} }
+  const input = { userData, resources: desktopResources, required: true, pins: pins as PinnedFiles, packageManagerEnv: binding, stateHome: "/Users/u/.local/state", log: () => {} }
   return { root, resources, userData, binding, input }
 }
 

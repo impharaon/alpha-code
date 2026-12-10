@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 import type { PermissionEvaluation } from "../../plugin/src/effect/permission"
-import { createExternalDirectoryRead } from "./external-directory-rule"
+import { Permission } from "../../core/src/permission.ts"
+import { createExternalDirectoryRead, externalDirectoryRules } from "./external-directory-rule"
 import type { ToolFacts } from "./policy/identity"
 
 const call = { sessionID: "session", messageID: "message", id: "read", agent: "build" }
@@ -37,4 +38,15 @@ test("external read exception uses the complete verified root call", () => {
   reads.end(call)
   reads.begin(call, facts)
   const released = event(); reads.evaluate(released); expect(released.effect).toBe("ask")
+})
+
+// 0.3.6 window (ruling S3): `cd /tmp` raised five folder cards for a place the fence itself lets every command write (W11/W12).
+// The engine's own evaluation of the inserted rules, for the resources its shell forms (lexical `/tmp`, `/var/folders`, and
+// their real paths): the fence's temp roots are allowed; a folder outside them is still asked.
+test("the fence's writable temp roots are not asked about; a folder outside them still is", () => {
+  const rules = externalDirectoryRules(undefined, [])
+  const effect = (resource: string) => Permission.evaluate("external_directory", resource, rules).effect
+  for (const resource of ["/tmp/*", "/tmp/work/*", "/private/tmp/*", "/var/folders/xy/abc/T/*", "/private/var/folders/xy/abc/T/*"])
+    expect({ resource, effect: effect(resource) }).toEqual({ resource, effect: "allow" })
+  for (const resource of ["/outside/*", "/private/*", "/var/*", "/Users/me/*", "/tmpx/*"]) expect({ resource, effect: effect(resource) }).toEqual({ resource, effect: "ask" })
 })

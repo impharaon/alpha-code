@@ -27,7 +27,7 @@ async function fixture(platform: LauncherPlatform = "darwin-arm64") {
   const canonical = await realpath(root)
   const resources = join(canonical, "resources")
   const { directory, entries, bundle } = await writeLauncherFixture(resources, platform)
-  const input = { bundleDirectory: directory, userData: canonical, platform, bundle, pins: pins as PinnedFiles, packageManagerEnv: { npm_config_cache: join(canonical, "r1-cache") }, declarations: { video: { command: ["{codepuppyNode}", "server.js", "--cache-root", "{codepuppyCacheRoot}"] } } }
+  const input = { bundleDirectory: directory, userData: canonical, platform, bundle, pins: pins as PinnedFiles, packageManagerEnv: { npm_config_cache: join(canonical, "r1-cache") }, declarations: { video: { command: ["{codepuppyNode}", "server.js", "--cache-root", "{codepuppyCacheRoot}"] } }, stateHome: "/Users/u/.local/state" }
   return { root: canonical, resources, directory, entries, bundle, input }
 }
 
@@ -42,6 +42,8 @@ test("one descriptor owns Node/uv/npm and stable per-declaration cache roots bef
   expect(value.environment.UV_PYTHON_DOWNLOADS).toBe("manual")
   expect(value.environment).not.toHaveProperty("UV_CACHE_DIR")
   expect(value.environment).not.toHaveProperty("XDG_CONFIG_HOME")
+  // Ruling S1: a connector's data and cache stay the runner's; its state directory is main's own.
+  expect(value.environment).toMatchObject({ XDG_DATA_HOME: join(f.root, "runtimes/connector-runtime/data"), XDG_CACHE_HOME: join(f.root, "runtimes/connector-runtime/cache"), XDG_STATE_HOME: "/Users/u/.local/state" })
   expect(value.firstPartyCacheRoots).toEqual({ video: join(f.root, "runtimes/connector-runtime/first-party-cache/video") })
   const archive = describeLauncherEnvironment({ ...f.input, bundle: { ...f.bundle, form: "archives" } })
   expect(archive.node).toBe(join(f.root, "runtimes", "connector-launchers", launcherPinSet, f.input.platform, f.entries.node))

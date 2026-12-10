@@ -3,7 +3,7 @@
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { DESKTOP_MENU, DESKTOP_NATIVE_ENGLISH, DESKTOP_NATIVE_LOCALES, desktopMenuVisible, type DesktopMenuEntry } from "../../shared/desktop-menu-contract"
-import { approveDirectoryBeforeReply, canonicalJson, prepareDirectoryWriteApproval, requestFingerprint } from "../../shared/permission-fingerprint"
+import { canonicalJson, requestFingerprint } from "../../shared/permission-fingerprint"
 import { resolveColorMode, resolveThemeVariant, type DesktopTheme } from "../../shared/theme-contract"
 import type { WslServersEvent, WslServersPlatform, WslServersState } from "../../shared/wsl-types"
 import { CODEPUPPY_THEME } from "../theme-codepuppy"
@@ -59,20 +59,6 @@ describe("permission fingerprint (shared, ADR-033 receipt snapshot)", () => {
     expect(await requestFingerprint(request)).toBe("0913922fd0537981667df97374cffe7e7feba65c602620517c81bb846d883465")
     expect(await requestFingerprint({ ...request, tool: undefined })).toBe("44a291f287376488cc1fb1d646da4b9ad38ab803afd25b48b4c469ac30acf246")
     expect(await requestFingerprint({ ...request, patterns: ["/tmp/b/*"] })).not.toBe(await requestFingerprint(request))
-  })
-
-  test("directory approval runs only for the clicked decision, same origin, until withdrawn", async () => {
-    const runs: string[] = []
-    const withdraw = prepareDirectoryWriteApproval("http://127.0.0.1:4096/api", "per_9", "once", async () => void runs.push("approve"))
-    await approveDirectoryBeforeReply("http://127.0.0.1:4096", { requestID: "per_9", decision: "reject" })
-    await approveDirectoryBeforeReply("http://127.0.0.1:4096", { requestID: "per_9", decision: "always" })
-    await approveDirectoryBeforeReply("http://127.0.0.1:5000", { requestID: "per_9", decision: "once" })
-    expect(runs).toEqual([])
-    await approveDirectoryBeforeReply("http://127.0.0.1:4096/other", { requestID: "per_9", decision: "once" })
-    expect(runs).toEqual(["approve"])
-    withdraw()
-    await approveDirectoryBeforeReply("http://127.0.0.1:4096", { requestID: "per_9", decision: "once" })
-    expect(runs).toEqual(["approve"])
   })
 })
 

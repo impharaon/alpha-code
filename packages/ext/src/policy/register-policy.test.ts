@@ -2606,6 +2606,39 @@ describe("v7 BR-11: after-the-fact approval of a write refused mid-command", () 
     expect(texts(exit).join("\n")).toContain("touch: /outside-a/b.txt: Operation not permitted")
   }))
 
+  // 0.3.6 window (ruling S3): the fence refusing to run a set-id program (`/bin/bash: /bin/ps: Operation not permitted`) and
+  // bash's refused `/dev/tcp` connection were offered as folder writes (/bin, /dev/tcp/127.0.0.1). Both lines are the exact
+  // forms bash prints under the production profile; the program is a set-id file of the test's own. A real write refusal in
+  // the same output still gets its card, and only that folder.
+  it.live("an exec-refused set-id program or script and a refused /dev/tcp connection get no folder card; real write refusals still do, set-id or not", () => Effect.gen(function* () {
+    const bin = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "setid-")))
+    const program = path.join(bin, "prog")
+    fs.writeFileSync(program, "#!/bin/sh\n")
+    fs.chmodSync(program, 0o4755)
+    // Codex review round 1, finding 4: a set-id bit does not make a refusal a run. `touch` and the shell's redirection into an
+    // existing set-gid data file (2644, not executable) are writes and keep their card; a script the fence refused to run is
+    // named by its `bad interpreter` line, which is no path at all.
+    const data = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "setid-data-")))
+    const stamped = path.join(data, "stamped.txt")
+    fs.writeFileSync(stamped, "x")
+    fs.chmodSync(stamped, 0o2644)
+    const script = path.join(bin, "script")
+    fs.writeFileSync(script, "#!/bin/sh\n")
+    fs.chmodSync(script, 0o4755)
+    const r6 = fakeWriteScope()
+    const { session } = yield* setup({ internal: [ShellTool.Plugin], records: NEUTRAL, readWriteScope: r6.scope })
+    const lines = [`/bin/bash: ${program}: Operation not permitted`, "/bin/bash: connect: Operation not permitted", "/bin/bash: /dev/tcp/127.0.0.1/9: Operation not permitted", `/bin/bash: ${script}: /bin/sh: bad interpreter: Operation not permitted`, "touch: /outside-x/b.txt: Operation not permitted", `touch: ${stamped}: Operation not permitted`, `/bin/bash: ${stamped}: Operation not permitted`]
+    const fiber = yield* Effect.forkChild(shellCall(session.id, { command: lines.map((line) => `echo "${line}" >&2`).join("; ") + "; exit 1" }, "call_x"))
+    const [request] = yield* pending
+    expect(request).toMatchObject({ action: "external_directory", resources: ["/outside-x/*", `${data}/*`] })
+    expect(request!.metadata?.directoryAccess).toEqual({ access: "write", targets: [{ absolute: "/outside-x/b.txt", directory: "/outside-x" }, { absolute: stamped, directory: data }] })
+    r6.granted.add("/outside-x")
+    r6.granted.add(data)
+    yield* (yield* Permission.Service).reply({ requestID: request!.id, reply: "once" })
+    expect(texts(yield* E.Fiber.join(fiber)).at(-1)).toBe(WRITE_APPROVED_RETRY_NOTE)
+    for (const directory of [bin, data]) fs.rmSync(directory, { recursive: true, force: true })
+  }))
+
   // DESIGN-v033 §4.12 (#1961), §10 R27: a command that fails without naming a refused write goes back with the
   // nothing-produced sentence after its own output, once; a command that succeeds does not get it.
   it.live("#1961 a non-zero exit is told nothing was produced; a zero exit is not", () => Effect.gen(function* () {

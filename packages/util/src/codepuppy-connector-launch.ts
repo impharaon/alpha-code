@@ -30,7 +30,7 @@ export type LocalReachGrant = { environment: Record<string, string>; revoke(): v
 /** A Mac app known by its bundle identifier (kernel revision 7 `ConnectorApp`). */
 export type ConnectorAppRef = { bundleId: string }
 /** Main's answer to `app-endpoints`: the app's open loopback ports and local sockets now (both empty when it is not running). */
-export type AppEndpointsV1 = { loopbackPorts: number[]; unixSockets: string[]; stateHome: string }
+export type AppEndpointsV1 = { loopbackPorts: number[]; unixSockets: string[] }
 /** A container launch the sidecar checked against the installed entry: its pinned image, image arguments and variables. */
 export type ContainerStartV1 = { image: string; args: string[]; environment: Record<string, string> }
 export type ContainerStartedV1 = { key: string }
@@ -113,11 +113,11 @@ export type ConnectorLaunchHost = {
   resolveAssets(): Promise<LauncherEnvironment>
   prepareFiles(input: { binding: ManagedFirstPartyBinding; ids: readonly PinnedFileId[] }, signal: AbortSignal, progress: (update: PinnedPreparationProgress) => void): Promise<ManagedPinnedFilesResult>
   /**
-   * DESIGN-connector-local-reach §4.4: the grant for this launch (`launch`, the exact argv about to be spawned, used once): the
-   * entry's declared loopbackPorts plus the open endpoints, in one snapshot, of the app its appEndpoints names. Decided as
-   * `launchesAsDeclared` (a definition that replaced the entry's own launch gets nothing). Undefined when nothing is granted or
-   * this host has no process fence. With appEndpoints the environment also sets XDG_STATE_HOME to main's, and the endpoints it
-   * read are recorded for `bridgeCurrent`.
+   * DESIGN-connector-local-reach §4.4: this launch's environment and grant (`launch`, the exact argv about to be spawned, used
+   * once). Every local launch's environment sets XDG_STATE_HOME to main's state directory (the descriptor's), whatever it
+   * declares (ruling S1). The grant is the entry's declared loopbackPorts plus the open endpoints, in one snapshot, of the app
+   * its appEndpoints names, decided as `launchesAsDeclared` (a definition that replaced the entry's own launch gets none); none
+   * when this host has no process fence. The endpoints it read are recorded for `bridgeCurrent`.
    */
   reach?(identity: LaunchIdentity, requested: ConnectorLaunchRequest, launch: readonly [string, ...string[]]): Promise<LocalReachGrant | undefined>
   /** False when the app endpoints recorded at this server's last launch differ from the app's now (one new snapshot). No record ⇒ true. */
@@ -585,7 +585,7 @@ export function isContainerStart(value: unknown): value is ContainerStartV1 {
 
 export function isAppEndpoints(value: unknown): value is AppEndpointsV1 {
   return record(value) && Array.isArray(value.loopbackPorts) && value.loopbackPorts.every((port) => Number.isSafeInteger(port) && port >= 1 && port <= 65535) &&
-    strings(value.unixSockets) && (value.unixSockets as string[]).every((item) => path.isAbsolute(item)) && typeof value.stateHome === "string" && path.isAbsolute(value.stateHome)
+    strings(value.unixSockets) && (value.unixSockets as string[]).every((item) => path.isAbsolute(item))
 }
 
 export function isRuntimeDependencyFacts(value: unknown): value is RuntimeDependencyFacts {

@@ -44,8 +44,8 @@ export function PermissionWatcher(props: {
       if (target.state.status !== "ready") throw new Error("permission requests are not loaded")
       return Promise.all(Object.values(target.state.permission).flat().map(approval))
     },
-    reply: async (requestID, command) => {
-      const outcome = await sync.ledger.decide({ requestID, ...command })
+    reply: async (requestID, command, beforeReply) => {
+      const outcome = await sync.ledger.decide({ requestID, ...command, beforeReply })
       if (outcome.type === "receipt") return outcome.receipt
       throw Object.assign(new Error(outcome.type), { kind: "conflict" })
     },
@@ -111,7 +111,7 @@ export function PermissionWatcher(props: {
             fallbackScope={fallbackScopeOf(raw)}
             directoryContext={props.directoryContext}
             onConflict={() => void feed.load()}
-            onSubmit={(command) => feed.reply(raw.id, command)}
+            onSubmit={(command, beforeReply) => feed.reply(raw.id, command, beforeReply)}
             onResolved={(receipt) => feed.apply({ type: "replied", receipt })}
             saveToolPolicy={(input) => window.api.toolPolicy.setRecord(input)}
           />

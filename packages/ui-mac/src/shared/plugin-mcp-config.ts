@@ -177,7 +177,11 @@ export function bindPluginMcp(input: PluginProcessSource & { entry: Extract<Entr
   return { ...config, environment: { ...process.environment(), ...config.environment } }
 }
 
-export function packageMcpDefinition(userDataPath: string, pkg: ExtensionRuntimeSnapshotV1["packages"][number], entry: Extract<import("@codepuppy/kernel").EntryV2, { kind: "mcp" }>, server: string, projectDir: string, bootstrap: CodePuppyBootstrap | undefined = generationBootstrap()) {
+/**
+ * The installed entry's MCP definition as the engine receives it. `values` replaces how its secret and option parts render (the
+ * connector launch host leaves them open to compare a launch with the installed one); every path and executable is the package's.
+ */
+export function packageMcpDefinition(userDataPath: string, pkg: ExtensionRuntimeSnapshotV1["packages"][number], entry: Extract<import("@codepuppy/kernel").EntryV2, { kind: "mcp" }>, server: string, projectDir: string, bootstrap: CodePuppyBootstrap | undefined = generationBootstrap(), values?: Pick<PackageTextBindings, "resolveSecret" | "resolveOption">) {
   // A global bundled connector follows the session's workspace, as core's verified first-party template does.
   const workspace = pkg.provider === "bundled" && pkg.scope === "global" ? WORKSPACE_SLOT : projectDir
   const config = pluginMcpConfig(entry, { ...appPathBindings(pkg.provider, entry.sourceName, bootstrap), pluginRoot: pkg.packageRoot, projectDir: workspace, pluginData: pluginDataDirectory(pkg.pluginData, pkg.packageId),
@@ -187,6 +191,7 @@ export function packageMcpDefinition(userDataPath: string, pkg: ExtensionRuntime
       const value = pkg.options[key] ?? pkg.optionDefs?.[key]?.default
       return typeof value === "object" ? consumerSecretReference(userDataPath, pkg, server, value.secret) : value
     },
+    ...values,
   })
   selectMcpVersion(config, entry, pkg.mcpVersions?.[entry.id])
   return config

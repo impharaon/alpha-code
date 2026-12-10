@@ -21,7 +21,10 @@ export async function convertCreatedPlugin(draft: CreatedPluginDraftV1) {
       },
     }
     const converted = await convertPluginTree(capture, pluginSourceIdentity(capture.source))
-    return { ok: true as const, capture, ...converted, runtimeIdentity: pluginRuntimeIdentity(converted.package) }
+    // The package name is an ASCII slug of the draft's name; the name the user gave stays the one shown (ruling, minor item).
+    const displayName = draft.name.trim().slice(0, 256)
+    const named = displayName && displayName !== converted.package.name ? { ...converted, package: { ...converted.package, presentation: { ...converted.package.presentation, displayName } } } : converted
+    return { ok: true as const, capture, ...named, runtimeIdentity: pluginRuntimeIdentity(named.package) }
   } catch {
     return { ok: false as const, code: "invalid-draft" as const, detail: "Created plugin draft is invalid" }
   }

@@ -25,38 +25,63 @@ import {
 import type { LocalReach } from "./execution-spawn-floor"
 import type { EntryV2, Text } from "@codepuppy/kernel"
 import type { ExtensionRuntimeSnapshotV1 } from "../shared/extension-runtime-snapshot"
+import { packageMcpDefinition } from "../shared/plugin-mcp-config"
+import type { McpConfigLeafV1 } from "../shared/plugin-install"
+import { generationBootstrap } from "./fork-bootstrap"
 
 type StdioEntry = Extract<EntryV2, { kind: "mcp"; transport: "stdio" }>
+type InstalledPackage = ExtensionRuntimeSnapshotV1["packages"][number]
 /** A declared text made only of literal parts; undefined when it has a binding (its value depends on settings and secrets). */
 const literal = (text: Text) => (text.every((part) => typeof part === "string") ? text.join("") : undefined)
 /** Variables the app adds to a package connector's environment: plugin root and data, option values, skill directory. */
 const APP_VARIABLE = /^CLAUDE_(?:PLUGIN_ROOT|PLUGIN_DATA|SKILL_DIR|PLUGIN_OPTION_.+)$/
+/** Where the entry's own secret or option value goes in its rendered launch; an exec argument or variable never holds NUL. */
+const OPEN = "\0"
+const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+/** The requested value is the declared one, each open part standing for any resolved value. */
+const fits = (declared: string, requested: string | undefined) =>
+  requested !== undefined && new RegExp("^" + declared.split(OPEN).map(escapeRegExp).join("[\\s\\S]*") + "$").test(requested)
 
 /**
- * #2000: the configured launch is the entry's own — its literal command word for word, its literal environment values, and no
- * variable beyond those, the forwarded ones and the app's. A same-named definition that replaced the command or environment
- * (a user's or project's `mcp.servers` leaf) is not; neither is an entry whose command or environment has a binding.
+ * #2000: the configured launch is the installed entry's own — its definition as main renders it for the engine, word for word and
+ * variable for variable, and no variable beyond its own, the forwarded ones and the app's. Every literal, path and executable is
+ * the installed package's (a `${pluginRoot}` script is that package's file); only the entry's own secret and option values take
+ * the engine's resolved value (ruling S4: an app connector that also needs a key keeps its reach). A same-named definition that
+ * replaced the command or environment (a user's or project's `mcp.servers` leaf) is not the entry's own. A global package's
+ * project directory is main's user data in the config file and the session's directory when activated; either is its own.
  */
-function launchesAsDeclared(entry: StdioEntry, requested: ConnectorLaunchRequest): boolean {
-  const command = entry.command.map(literal)
-  if (command.length !== requested.command.length || command.some((word, index) => word === undefined || word !== requested.command[index])) return false
+function launchesAsDeclared(pkg: InstalledPackage, entry: StdioEntry, hostName: string, identity: { directory: string }, requested: ConnectorLaunchRequest): boolean {
+  const bootstrap = generationBootstrap()
+  const userData = bootstrap?.paths.userData ?? identity.directory
+  const projectDirs = pkg.scope === "global" ? [...new Set([userData, identity.directory])] : [pkg.scope.projectPath]
   const forwarded = new Set((entry.forwardEnvironment ?? []).map((variable) => variable.name))
-  return (
-    Object.entries(entry.environment).every(([key, value]) => literal(value) !== undefined && requested.environment[key] === literal(value)) &&
-    Object.keys(requested.environment).every((key) => Object.hasOwn(entry.environment, key) || forwarded.has(key) || APP_VARIABLE.test(key))
-  )
+  if (!Object.keys(requested.environment).every((key) => Object.hasOwn(entry.environment, key) || forwarded.has(key) || APP_VARIABLE.test(key))) return false
+  return projectDirs.some((projectDir) => {
+    let declared: McpConfigLeafV1
+    try {
+      declared = packageMcpDefinition(userData, pkg, entry, hostName, projectDir, bootstrap, { resolveSecret: () => OPEN, resolveOption: () => OPEN })
+    } catch {
+      return false
+    }
+    return (
+      declared.type === "local" &&
+      declared.command.length === requested.command.length &&
+      declared.command.every((word, index) => fits(word, requested.command[index])) &&
+      Object.entries(declared.environment ?? {}).every(([key, value]) => fits(value, requested.environment[key]))
+    )
+  })
 }
 
 /**
- * The installed, enabled local connector entry of this launch's server (its host name in this workspace), from main's current
- * snapshot; undefined for a configured server of the same name, a disabled entry or another project's package.
+ * The installed, enabled local connector entry of this launch's server (its host name in this workspace) and its package, from
+ * main's current snapshot; undefined for a configured server of the same name, a disabled entry or another project's package.
  */
-export function installedLocalEntry(snapshot: ExtensionRuntimeSnapshotV1 | undefined, server: { directory: string; server: string }): StdioEntry | undefined {
+export function installedLocalEntry(snapshot: ExtensionRuntimeSnapshotV1 | undefined, server: { directory: string; server: string }): { pkg: InstalledPackage; entry: StdioEntry } | undefined {
   for (const pkg of snapshot?.packages ?? []) {
     if (pkg.scope !== "global" && pkg.scope.projectPath !== server.directory) continue
     for (const item of pkg.entries) {
       const entry = item.entry
-      if (item.hostName === server.server && item.enabled && entry.kind === "mcp" && entry.transport === "stdio") return entry
+      if (item.hostName === server.server && item.enabled && entry.kind === "mcp" && entry.transport === "stdio") return { pkg, entry }
     }
   }
 }
@@ -198,24 +223,28 @@ export function createConnectorLaunchSidecarHost(input: {
     },
     ...(snapshot
       ? {
-          /** §4.4: the declared ports plus the app's open endpoints now, for exactly this launch; the endpoints are recorded. */
+          /**
+           * §4.4: main's state directory for every local launch (ruling S1: an app's connection file is found whether or not
+           * the entry declares the app); for the installed entry's own launch, also the declared ports plus the app's open
+           * endpoints now, for exactly this launch. The endpoints are recorded.
+           */
           async reach(identity, requested, launch) {
-            const entry = installedLocalEntry(snapshot(), identity)
-            if (!entry || entry.container || !launchesAsDeclared(entry, requested)) return undefined
+            const environment = { XDG_STATE_HOME: input.launchers.environment.XDG_STATE_HOME! }
+            const installed = installedLocalEntry(snapshot(), identity)
+            const entry = installed?.entry
+            if (!installed || !entry || entry.container || !launchesAsDeclared(installed.pkg, entry, identity.server, identity, requested)) return { environment, revoke() {} }
             const endpoints = entry.appEndpoints ? await appEndpoints(identity, entry.appEndpoints.bundleId) : undefined
             if (entry.appEndpoints && endpoints) bridges.set(serverKey(identity), { identity, bundleId: entry.appEndpoints.bundleId, endpoints })
             else bridges.delete(serverKey(identity))
             const loopbackPorts = [...new Set([...(entry.loopbackPorts ?? []), ...(endpoints?.loopbackPorts ?? [])])].sort((a, b) => a - b)
             const unixSockets = [...new Set(endpoints?.unixSockets ?? [])]
             const grant = loopbackPorts.length || unixSockets.length ? floor?.(launch[0], launch.slice(1), { loopbackPorts, unixSockets }) : undefined
-            // B-3: a bridge connector finds the app's connection file under the user's own state directory, not the app's.
-            if (!endpoints) return grant
-            return { environment: { ...grant?.environment, XDG_STATE_HOME: endpoints.stateHome }, revoke: () => grant?.revoke() }
+            return { environment: { ...grant?.environment, ...environment }, revoke: () => grant?.revoke() }
           },
           async bridgeCurrent(server) {
             const recorded = bridges.get(serverKey(server))
             if (!recorded) return true
-            const entry = installedLocalEntry(snapshot(), server)
+            const entry = installedLocalEntry(snapshot(), server)?.entry
             if (entry?.appEndpoints?.bundleId !== recorded.bundleId) {
               bridges.delete(serverKey(server))
               return true
@@ -225,7 +254,7 @@ export function createConnectorLaunchSidecarHost(input: {
           /** §4.4: main runs the installed container entry; this side only checks the launch and wraps main's channel. */
           async container(identity, requested) {
             if (requested.command[0] !== "docker") return undefined
-            const entry = installedLocalEntry(snapshot(), identity)
+            const entry = installedLocalEntry(snapshot(), identity)?.entry
             if (!entry?.container) return undefined
             const checked = containerLaunchAsInstalled(entry, requested)
             if (!checked) throw { kind: "unknown", detail: "launch differs from the installed container entry" } satisfies ConnectorLaunchFailure

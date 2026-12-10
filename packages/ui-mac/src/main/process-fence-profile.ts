@@ -43,6 +43,7 @@
 import { createHash } from "node:crypto"
 import { statSync } from "node:fs"
 import { dirname, isAbsolute, join, posix, resolve, win32 } from "node:path"
+import { FENCE_TEMP_ROOTS } from "../../../util/src/codepuppy-fence-temp-roots"
 import { defaultPolicyBaseDir } from "../../../ext/src/policy/resolver"
 import { layoutPaths, USER_DATA_LAYOUT } from "./user-data-layout"
 
@@ -422,8 +423,8 @@ export function renderProcessFenceProfile(input: ProcessFenceProfileInput): stri
     `  (subpath "${join(dataHome, "opencode")}")               ; W4`,
     `  (subpath "${join(cacheHome, "opencode")}")               ; W5`,
     `  (regex #"^${homeRe}/\\.zsh_history")                       ; W8`,
-    `  (subpath "/private/tmp")                               ; W11`,
-    `  (subpath "/private/var/folders")                       ; W12`,
+    `  (subpath "${FENCE_TEMP_ROOTS.W11}")                               ; W11`,
+    `  (subpath "${FENCE_TEMP_ROOTS.W12}")                       ; W12`,
     `  (literal "/dev/null") (literal "/dev/stdout") (literal "/dev/stderr")   ; W13`,
     `  (literal "/dev/tty") (regex #"^/dev/fd/")              ; W14`,
     `  (literal "/dev/ptmx") (regex #"^/dev/ttys")            ; W15`,

@@ -974,6 +974,7 @@ export async function spawnLocalServer(
     required: desktopResourcesRequired(resourceSource),
     pins: readPinnedFiles(),
     packageManagerEnv: fence?.cacheEnv ?? {},
+    stateHome: mainStateHome(),
     log: (line) => getLogger()?.warn(line),
   })
   const bootstrap = buildCodePuppyBootstrap({
@@ -1267,8 +1268,8 @@ export async function spawnLocalServer(
     }
   })()
   const appEndpoints = listening
-    ? createAppEndpoints({ listeningProcesses: listening, bundleId: async (path) => (await appBundles.bundleInfo(path))?.bundleId, fenceWritable: bundleWrites, stateHome: mainStateHome() })
-    : async () => ({ loopbackPorts: [], unixSockets: [], stateHome: mainStateHome() })
+    ? createAppEndpoints({ listeningProcesses: listening, bundleId: async (path) => (await appBundles.bundleInfo(path))?.bundleId, fenceWritable: bundleWrites })
+    : async () => ({ loopbackPorts: [], unixSockets: [] })
   const connectorMain = launcher
     ? openConnectorLaunchMain({
         sidecarGeneration: String(options.generation ?? 0),

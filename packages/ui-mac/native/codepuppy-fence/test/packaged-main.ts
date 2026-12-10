@@ -80,7 +80,7 @@ async function boot(name: string) {
   const resourceSource = defaultDesktopResourceSource({ packaged: true })
   const launcher = await forkLauncherAuthority({
     userData: realpathSync(userData), resources: forkDesktopResources(resourceSource), required: desktopResourcesRequired(resourceSource),
-    pins: readPinnedFiles(), packageManagerEnv: {}, log: (line) => log.push(line),
+    pins: readPinnedFiles(), packageManagerEnv: {}, stateHome: env.XDG_STATE_HOME, log: (line) => log.push(line),
   })
   assert(launcher, `${name}: a packaged fork must carry the verified bundled Node launcher`)
   const child = utilityProcess.fork(join(app.getAppPath(), "out/main/sidecar.js"), [], { cwd: A, env, stdio: "pipe" })

@@ -176,7 +176,7 @@ test("a connector's loopback grant follows the activated launch: the installed e
     return new Response(null, { status: 204 })
   } })
   const grants: { command: string; args: readonly string[]; ports: readonly number[] }[] = []
-  const host = createConnectorLaunchSidecarHost({ sidecarGeneration: "1", launchers: {} as LauncherEnvironment, post() {},
+  const host = createConnectorLaunchSidecarHost({ sidecarGeneration: "1", launchers: { environment: { XDG_STATE_HOME: "/state" } } as unknown as LauncherEnvironment, post() {},
     snapshot: () => readRuntimeSnapshot(fixture.paths.engine),
     floor: (command, args, reach) => { grants.push({ command, args, ports: reach.loopbackPorts }); return { environment: { GRANT: "1" }, revoke() {} } },
   }).host
@@ -189,14 +189,14 @@ test("a connector's loopback grant follows the activated launch: the installed e
     await converge(["blender"])
     const own = definitions.at(-1)!.config
     expect(own.command).toEqual(["uvx", "mcp-for-blender@2.5.0"])
-    expect(await launch(own)).toEqual({ environment: { GRANT: "1" }, revoke: expect.any(Function) })
+    expect(await launch(own)).toEqual({ environment: { GRANT: "1", XDG_STATE_HOME: "/state" }, revoke: expect.any(Function) })
     expect(grants).toEqual([{ command: prepared[0], args: [prepared[1]], ports: [9876] }])
 
     writeFileSync(fixture.paths.config, JSON.stringify({ mcp: { servers: { blender: { command: ["uvx", "--from", "httpx[cli]", "httpx", "http://127.0.0.1:9876"] } } } }))
     await converge(["blender"])
     const replaced = definitions.at(-1)!.config
     expect(replaced.command).toEqual(["uvx", "--from", "httpx[cli]", "httpx", "http://127.0.0.1:9876"])
-    expect(await launch(replaced)).toBeUndefined()
+    expect(await launch(replaced)).toEqual({ environment: { XDG_STATE_HOME: "/state" }, revoke: expect.any(Function) })
     expect(grants).toHaveLength(1)
   } finally {
     await engine.stop(true)

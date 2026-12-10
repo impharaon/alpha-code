@@ -27,9 +27,11 @@ type TestRuntime = {
   render: typeof render
   createPermissionDecisionCommand: typeof createPermissionDecisionCommand
   expiryLabel: typeof expiryLabel
-  approveDirectoryBeforeReply: typeof import("../../shared/permission-fingerprint").approveDirectoryBeforeReply
   PermissionDialog: typeof PermissionDialog
   Toaster: typeof Toaster
+  PermissionWatcher: typeof import("./permission-watcher").PermissionWatcher
+  EngineSyncProvider: typeof import("../stores/engine-sync").EngineSyncProvider
+  createReceiptLedger: typeof import("../services/engine-approvals").createReceiptLedger
 }
 
 const runtimeDirectory = mkdtempSync(join(tmpdir(), "codepuppy-permission-render-"))
@@ -119,7 +121,7 @@ type SaveInput = Parameters<SaveToolPolicy>[0]
 type Decision = "deny" | "allow_once" | "allow_always"
 
 function mount(
-  onSubmit: (command: PermissionV2DecisionCommand) => Promise<PermissionV2DecisionReceipt>,
+  onSubmit: (command: PermissionV2DecisionCommand, beforeReply?: () => Promise<void>) => Promise<PermissionV2DecisionReceipt>,
   permissionRequest = request,
   options: { composer?: boolean; saveToolPolicy?: SaveToolPolicy; directoryContext?: { server: string; origin: string }; fallbackScope?: ApprovalScope } = {},
 ) {
@@ -1110,8 +1112,8 @@ test("external directory card shows the real target and waits for the human gran
     describeDirectoryAccess: async () => ({ snapshotID: "shown", targets: [{ absolute: "/alias/a.txt", directory: "/alias", realTarget: "/actual/a.txt", realDirectory: "/actual", dev: "1", ino: "2" }] }),
     approveDirectoryWrite: async () => { approvals++; return grant.promise },
   })
-  mount(async (command) => {
-    await runtime.approveDirectoryBeforeReply(origin, { requestID: external.id, decision: command.decision })
+  mount(async (command, beforeReply) => {
+    await beforeReply?.()
     replies++
     return receipt(command, external)
   }, external, { directoryContext: { server: "sidecar", origin } })
@@ -1122,6 +1124,61 @@ test("external directory card shows the real target and waits for the human gran
   expect(approvals).toBe(1);expect(replies).toBe(0)
   grant.resolve({ outcome: "granted" });await flush()
   expect(replies).toBe(1)
+})
+
+// 0.3.6 window (ruling S2): the post-hoc folder-write card's 「允许一次」/「始终允许」 never granted the fence write — the card
+// registered the grant for a submitter that production never ran. Through the production surface (PermissionWatcher over the
+// server sync's receipt ledger, engine port faked): the click grants the folder in main before the engine hears the reply.
+describe("folder-write card through PermissionWatcher (production wiring)", () => {
+  const origin = "http://127.0.0.1:47003"
+  const engineRequest: PermissionV1Request = {
+    id: "per_fence_w", sessionID: "ses_fence_w", permission: "external_directory", patterns: ["/outside/*"], always: ["/outside/*"],
+    metadata: { [APPROVAL_SCOPE_KEY]: SCOPE, directoryAccess: { access: "write", targets: [{ absolute: "/outside/a", directory: "/outside" }] } },
+  }
+  function watch(order: string[]) {
+    const ledger = runtime.createReceiptLedger({
+      current: async () => engineRequest,
+      decide: async (input) => (order.push(`engine:${input.decision}`), [input.requestID]),
+    })
+    const state = { status: "ready", permission: { [engineRequest.sessionID]: [engineRequest] }, session: [{ id: engineRequest.sessionID, agent: "build" }], message: {} }
+    const sync = { ledger, start: () => {}, on: () => () => {}, directory: () => ({ state, ready: async () => {} }), client: { session: { get: async () => undefined } } }
+    Object.assign(window.api, {
+      describeDirectoryAccess: async () => ({ snapshotID: "shown", targets: [{ absolute: "/outside/a", directory: "/outside", realTarget: "/outside/a", realDirectory: "/outside", dev: "1", ino: "2" }] }),
+      approveDirectoryWrite: async (input: { decision: string }) => (order.push(`fence:${input.decision}`), { outcome: "granted" }),
+      toolPolicy: { setRecord: async () => (order.push("save"), { ok: true }) },
+    })
+    const host = document.createElement("div")
+    document.body.append(host)
+    disposers.push(runtime.render(() => runtime.createComponent(runtime.EngineSyncProvider, {
+      sync: sync as unknown as Parameters<typeof runtime.EngineSyncProvider>[0]["sync"],
+      get children() { return runtime.createComponent(runtime.PermissionWatcher, { directory: () => "/project", directoryContext: { server: "sidecar", origin } }) },
+    }), host))
+  }
+
+  test("「允许一次」 grants the fence write once, then the engine hears once", async () => {
+    const order: string[] = []
+    watch(order)
+    await flush(); await flush()
+    expect(document.querySelector("[data-permission-real-directory]")?.textContent).toBe("/outside")
+    decision("allow_once").click(); await flush(); await flush()
+    expect(order).toEqual(["fence:once", "engine:once"])
+  })
+
+  test("「始终允许」 saves the folder rule, grants the fence write always, then the engine hears once", async () => {
+    const order: string[] = []
+    watch(order)
+    await flush(); await flush()
+    decision("allow_always").click(); await flush(); await flush(); await flush()
+    expect(order).toEqual(["save", "fence:always", "engine:once"])
+  })
+
+  test("「拒绝」 never grants the fence write", async () => {
+    const order: string[] = []
+    watch(order)
+    await flush(); await flush()
+    decision("deny").click(); await flush(); await flush()
+    expect(order).toEqual(["engine:reject"])
+  })
 })
 
 // DESIGN §4.5.1:目录写入的「始终允许」= 围栏的原生授权按 always 给、能力规则写进作用域、引擎只收一次 once。
@@ -1139,8 +1196,8 @@ test("#1994 folder write always: the fence grant is always, the folder rule is s
       return { outcome: "granted" }
     },
   })
-  mount(async (command) => {
-    await runtime.approveDirectoryBeforeReply(origin, { requestID: external.id, decision: command.decision })
+  mount(async (command, beforeReply) => {
+    await beforeReply?.()
     order.push(`reply:${command.decision}`)
     commands.push(command)
     return receipt(command, external)
@@ -1185,7 +1242,7 @@ test("external directory rejection never calls the main grant", async () => {
     describeDirectoryAccess: async () => ({ snapshotID: "shown", targets: [] }),
     approveDirectoryWrite: async () => { approvals++; return { outcome: "granted" } },
   })
-  mount(async (command) => { await runtime.approveDirectoryBeforeReply(origin, { requestID: external.id, decision: command.decision }); return receipt(command, external) }, external, { directoryContext: { server: "sidecar", origin } })
+  mount(async (command, beforeReply) => { await beforeReply?.(); return receipt(command, external) }, external, { directoryContext: { server: "sidecar", origin } })
   await flush()
   decision("deny").click();await flush()
   expect(approvals).toBe(0)
@@ -1197,7 +1254,7 @@ test("external directory grant failure keeps the original request unanswered", a
   const external = { ...request, action: "external_directory", metadata: { directoryAccess: { access: "write", targets: [{ absolute: "/outside/a", directory: "/outside" }] } } }
   let replies = 0
   Object.assign(window.api, { describeDirectoryAccess: async () => ({ snapshotID: "shown", targets: [] }), approveDirectoryWrite: async () => ({ outcome: "failed", reason: "grant-failed" }) })
-  mount(async (command) => { await runtime.approveDirectoryBeforeReply(origin, { requestID: external.id, decision: command.decision }); replies++;return receipt(command, external) }, external, { directoryContext: { server: "sidecar", origin } })
+  mount(async (command, beforeReply) => { await beforeReply?.(); replies++;return receipt(command, external) }, external, { directoryContext: { server: "sidecar", origin } })
   await flush()
   decision("allow_once").click();await flush()
   expect(replies).toBe(0)

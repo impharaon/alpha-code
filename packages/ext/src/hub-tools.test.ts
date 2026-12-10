@@ -93,6 +93,13 @@ test("A3 tool contract is IDs only with source search, no secrets or routes", ()
   expect(fields("codepuppy_hub_create")).toEqual(["searchId", "name", "description", "files", "scope", "appEndpoints", "loopbackPorts", "setup"])
   expect(fields("codepuppy_hub_status")).toEqual(["id", "kind"])
   expect(fields("codepuppy_diagnostics")).toEqual([])
+  // Ruling S1: every local connector reads the user's state folder; appEndpoints is only the app's changing ports and sockets.
+  // A connection file the app writes stays the sign to declare it (it means the port changes).
+  for (const name of ["codepuppy_hub_install", "codepuppy_hub_create"]) {
+    const described = ((list.find((tool) => tool.name === name)!.input as { properties: Record<string, { description: string }> }).properties.appEndpoints!).description
+    expect(described).toContain("connection file the app writes")
+    expect(described).not.toMatch(/state folder/)
+  }
   for (const tool of list)
     for (const key of fields(tool.name)) expect(key).not.toMatch(/secret|token|password|url|path|route|grant/i)
 })

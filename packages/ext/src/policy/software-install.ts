@@ -1,9 +1,9 @@
 // #2000 (owner 2026-12-08): installing software onto this Mac asks once in 自动, on the ordinary approval card; 「始终允许」
 // saves the command grant and later installs run without asking. Counted: anything installed globally — brew install
-// (formula or cask), npm / pnpm / bun with -g, yarn global add, pipx install, uv tool install, go / cargo / gem install,
-// MacPorts / App Store installs, pip install --user, and download-and-run installers (`curl … | sh`, `bash -c "$(curl …)"`,
-// `bash <(curl …)`, `curl -o f … && sh f`, `curl … > f && sh f`). Not counted: project-local installs (npm install, pip
-// install into the project's venv, bun add) and one-off runs (npx, uvx, bunx, pipx run, uv tool run).
+// (formula or cask), npm / pnpm / bun with -g, yarn global add, pipx install and pipx ensurepath, uv tool install,
+// go / cargo / gem install, MacPorts / App Store installs, pip install --user, and download-and-run installers (`curl … | sh`,
+// `bash -c "$(curl …)"`, `bash <(curl …)`, `curl -o f … && sh f`, `curl … > f && sh f`). Not counted: project-local installs
+// (npm install, pip install into the project's venv, bun add) and one-off runs (npx, uvx, bunx, pipx run, uv tool run).
 //
 // Input is the shell request's resources as the engine scanned them (`core/src/shell/parse.ts`): one simple command each,
 // with a pipeline's stages and a substitution's inner command as separate resources. A script handed to a shell as text

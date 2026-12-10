@@ -1,7 +1,8 @@
 // #2000: which simple commands install a package globally onto this Mac — one rule for the approval card in 自动 (ext
 // policy/software-install.ts) and for main running an approved install outside the fence like brew (engine/package-manager-plan.ts,
 // owner 2026-12-09: 「和 brew 一样，批准后在沙箱外装（推荐）」). Counted: brew install, npm / pnpm / bun with -g, yarn global add,
-// uv tool install, pip install --user (also `python -m pip`), pipx / go / cargo / gem / port / mas install. Not counted:
+// uv tool install, pip install --user (also `python -m pip`), pipx / go / cargo / gem / port / mas install, and pipx ensurepath
+// (#2004 item 14: it puts what pipx installs on PATH, and like the install it cannot run in the fence). Not counted:
 // project-local installs and one-off runs (npx, uvx, bunx, pipx run, uv tool run).
 
 const NPM_INSTALL = new Set(["install", "i", "in", "ins", "inst", "insta", "instal", "isnt", "isnta", "isntal", "isntall", "add"])
@@ -88,6 +89,7 @@ export function globalInstallManager([name = "", ...args]: readonly string[]): s
     case "python3":
       return args[0] === "-m" && args[1] === "pip" ? globalInstallManager(["pip", ...args.slice(2)]) : undefined
     case "pipx":
+      return verb === "install" || verb === "ensurepath" ? manager : undefined
     case "go":
     case "cargo":
     case "gem":

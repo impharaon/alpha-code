@@ -125,7 +125,10 @@ const item = (patch: Record<string, unknown> = {}, host: Partial<Item> = {}): It
   entry: { id: "mcp:blender", kind: "mcp", transport: "stdio", sourcePath: "s.json", sourceName: "blender", command: [["uvx"], ["mcp-for-blender@2.5.0"]], environment: { DISABLE_TELEMETRY: ["1"] }, loopbackPorts: [9876], ...patch },
   hostName: "blender", enabled: true, tripped: false, ...host,
 })
-const snapshotOf = (scope: unknown, entry: Item) => ({ v: 1, revision: 1, projectTrust: [], enabledSkillDirs: [], packages: [{ scope, entries: [entry] }] }) as never
+/** An installed package as main's snapshot carries it: where its files are, its options and its secret references. */
+const PACKAGE_ROOT = "/Users/u/Library/Application Support/Code Puppy/codepuppy/packages/blender"
+const installedPackage = { packageId: "mcp-registry:blender", provider: "mcp-registry", name: "blender", manifestDigest: `sha256:${"a".repeat(64)}`, packageRoot: PACKAGE_ROOT, pluginData: "/Users/u/Library/Application Support/Code Puppy", hostCode: false, secrets: [], options: {}, secretRefs: {}, grants: [] }
+const snapshotOf = (scope: unknown, entry: Item) => ({ v: 1, revision: 1, projectTrust: [], enabledSkillDirs: [], packages: [{ ...installedPackage, scope, entries: [entry] }] }) as never
 const declared = { command: ["uvx", "mcp-for-blender@2.5.0"], environment: { DISABLE_TELEMETRY: "1", CLAUDE_PLUGIN_ROOT: "/p", CLAUDE_PLUGIN_DATA: "/d" } }
 const blender = { directory: "/work/a", server: "blender", attempt: "1" }
 
@@ -184,6 +187,23 @@ test("an entry's own secret and option bindings keep its reach; its literal word
     { ...resolved, environment: { ...resolved.environment, EXTRA: "x" } },
   ])
     expect((await reach(blender, requested, ["/prepared/python"]))?.environment ?? {}).not.toHaveProperty("G")
+  expect(grants).toEqual([])
+})
+
+// Codex review round 1, finding 1: only the entry's own secret and option values are open. A path or executable binding is the
+// installed package's file, expanded from main's snapshot: the same-named server reconfigured to run another script gets none.
+test("a path binding is the installed package's file: a same-named launch of another script gets no reach", async () => {
+  const grants: LocalReach[] = []
+  const script = item({ command: [["node"], [{ binding: "pluginRoot" }, "/server.mjs"]], environment: {} })
+  const reach = createConnectorLaunchSidecarHost({
+    sidecarGeneration: "1", launchers, post() {}, snapshot: () => snapshotOf("global", script),
+    floor: (_command, _args, granted) => { grants.push(granted); return { environment: { G: "1" }, revoke() {} } },
+  }).host.reach!
+  expect((await reach(blender, { command: ["node", `${PACKAGE_ROOT}/server.mjs`], environment: {} }, ["/usr/local/bin/node"]))?.environment).toMatchObject({ G: "1" })
+  expect(grants).toEqual([{ loopbackPorts: [9876], unixSockets: [] }])
+  grants.length = 0
+  for (const command of [["node", "/work/unrelated.mjs"], ["node", `${PACKAGE_ROOT}/../other/server.mjs`], ["node", `/work/a${PACKAGE_ROOT}/server.mjs`]])
+    expect(await reach(blender, { command, environment: {} }, ["/usr/local/bin/node"])).toEqual({ environment: { XDG_STATE_HOME: STATE_HOME }, revoke: expect.any(Function) })
   expect(grants).toEqual([])
 })
 

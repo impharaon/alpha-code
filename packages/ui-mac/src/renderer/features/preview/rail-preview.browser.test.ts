@@ -17,6 +17,9 @@ const HARNESS = [
   resolve(import.meta.dir, "../../codepuppy-ui/session-rail/files/file-viewer-view.tsx"),
   resolve(import.meta.dir, "../../codepuppy-ui/session-rail/files/file-viewer-view.css"),
   resolve(import.meta.dir, "./preview.css"),
+  // 0.3.7:启动这一屏。
+  resolve(import.meta.dir, "../../design-system/components.css"),
+  resolve(import.meta.dir, "../../design-system/spatial/startup.tsx"),
   resolve(import.meta.dir, "../../codepuppy-ui/session-workspace/session-workspace.css"),
   // `?scene=terminal`:终端页签的外框、输出宿主与真终端视图。
   resolve(import.meta.dir, "../../codepuppy-ui/session-rail/terminal/terminal-rail.css"),
@@ -307,6 +310,81 @@ test("终端:有键盘焦点时外框换成焦点色,焦点离开就恢复;输�
     const after = await frame()
     expect(after.focused).toBe(false)
     expect(after.sides).toEqual(before.sides)
+  } finally {
+    await page.close()
+  }
+})
+
+// ───────────────────────── 0.3.7 #startup-screen:启动这一屏 ─────────────────────────
+
+async function startupPage(scene: "startup" | "startup-failed") {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, locale: "zh-CN" })
+  await page.goto(`${base}rail-preview.html?scene=${scene}`, { waitUntil: "networkidle" })
+  await page.waitForFunction(() => (window as unknown as { __harnessReady?: boolean }).__harnessReady === true)
+  await page.waitForFunction(() => document.querySelector<HTMLImageElement>(".ui-startup img")?.complete === true)
+  return page
+}
+
+const startupGeometry = (page: Page) =>
+  page.evaluate(() => {
+    const screen = document.querySelector<HTMLElement>(".ui-startup")!
+    const image = screen.querySelector<HTMLImageElement>(".mark img")!
+    const ring = getComputedStyle(screen.querySelector(".mark")!, "::before")
+    const probe = document.createElement("span")
+    probe.style.background = "var(--a-bg-chrome)"
+    screen.append(probe)
+    const chrome = getComputedStyle(probe).backgroundColor
+    probe.remove()
+    const rect = image.getBoundingClientRect()
+    const biggest = Math.max(...[...screen.querySelectorAll<HTMLElement>("*")].filter((node) => !node.classList.contains("tb")).map((node) => node.getBoundingClientRect().width))
+    return {
+      screen: screen.getBoundingClientRect().toJSON(),
+      image: { width: rect.width, height: rect.height, natural: image.naturalWidth > 0, centerX: rect.left + rect.width / 2 },
+      ring: { inset: ring.inset, animation: ring.animationName },
+      background: getComputedStyle(screen).backgroundColor,
+      chrome,
+      images: screen.querySelectorAll("img").length,
+      biggest,
+      topbar: screen.querySelector<HTMLElement>(".tb")!.getBoundingClientRect().height,
+    }
+  })
+
+test("启动页:整窗一屏、外框灰底,44×44 品牌图外一圈呼吸环,下面一句「正在启动工作台…」,没有放大的图", async () => {
+  const page = await startupPage("startup")
+  try {
+    const box = await startupGeometry(page)
+    expect(box.screen).toMatchObject({ x: 0, y: 0, width: 1280, height: 800 })
+    expect(box.background).toBe(box.chrome)
+    expect(box.image).toMatchObject({ width: 44, height: 44, natural: true })
+    expect(Math.abs(box.image.centerX - 640)).toBeLessThanOrEqual(1)
+    expect(box.ring).toEqual({ inset: "-8px", animation: "ui-breathe" })
+    expect(box.images).toBe(1)
+    expect(box.biggest, "屏里没有比呼吸环大的块").toBeLessThan(200)
+    expect(box.topbar).toBe(44)
+    expect(await page.locator(".ui-startup .lbl").textContent()).toBe("正在启动工作台…")
+    expect(await page.locator(".ui-startup button").count()).toBe(0)
+    // 减少动态:呼吸环静止。
+    await page.emulateMedia({ reducedMotion: "reduce" })
+    expect((await startupGeometry(page)).ring.animation).toBe("none")
+  } finally {
+    await page.close()
+  }
+})
+
+test("启动失败:同一屏换成标题与恢复按钮(主按钮在右),品牌图仍是 44×44", async () => {
+  const page = await startupPage("startup-failed")
+  try {
+    const box = await startupGeometry(page)
+    expect(box.image).toMatchObject({ width: 44, height: 44 })
+    expect(box.ring.animation).toBe("none")
+    expect(await page.locator(".ui-startup").getAttribute("role")).toBe("alert")
+    expect(await page.locator(".ui-startup .title").textContent()).toBe("本地引擎未能启动")
+    expect(await page.locator(".ui-startup .lbl").count()).toBe(0)
+    const buttons = await page.evaluate(() =>
+      [...document.querySelectorAll<HTMLElement>(".ui-startup .acts button")].map((node) => ({ text: node.textContent, primary: node.classList.contains("ui-btn--primary"), left: node.getBoundingClientRect().left })),
+    )
+    expect(buttons.map((button) => [button.text, button.primary])).toEqual([["换到 Ubuntu（WSL）", false], ["重新启动", true]])
+    expect(buttons[0]!.left).toBeLessThan(buttons[1]!.left)
   } finally {
     await page.close()
   }

@@ -1269,7 +1269,7 @@ export const dict = {
   "codepuppy.search.keySelect": "选择",
   "codepuppy.search.keyOpen": "打开",
   "codepuppy.search.keyClose": "关闭",
-  "codepuppy.engine.starting": "正在启动引擎…",
+  "codepuppy.engine.starting": "正在启动工作台…",
   "codepuppy.error.goHome": "回到首页",
   "codepuppy.error.reloadRegion": "重新加载此区域",
   "codepuppy.error.regionStopped": "{{name}} 区域已停止运行",

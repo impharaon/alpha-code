@@ -1288,7 +1288,7 @@ export const dict = {
   "codepuppy.search.keySelect": "Select",
   "codepuppy.search.keyOpen": "Open",
   "codepuppy.search.keyClose": "Close",
-  "codepuppy.engine.starting": "Starting engine…",
+  "codepuppy.engine.starting": "Starting workspace…",
   "codepuppy.error.goHome": "Go to home",
   "codepuppy.error.reloadRegion": "Reload this area",
   "codepuppy.error.regionStopped": "{{name}} stopped running",

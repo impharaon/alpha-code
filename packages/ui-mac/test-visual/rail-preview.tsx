@@ -7,6 +7,7 @@ import { render } from "solid-js/web"
 import "../src/renderer/design-system/components.css"
 import "../src/renderer/codepuppy-ui/session-workspace/session-workspace.css"
 import { createPreviewStore } from "../src/renderer/features/preview"
+import { Button, StartupScreen } from "../src/renderer/design-system"
 import { setRightPanelOpen } from "../src/renderer/codepuppy-ui/session-workspace/right-panel-state"
 import { WorkspaceRightPanel } from "../src/renderer/codepuppy-ui/session-workspace/session-workspace-shell"
 import type { NativePlacement } from "../src/shared/native-view"
@@ -110,8 +111,33 @@ harness.__openPreview = (relPath) => preview.open({ kind: "WorkspaceFile", works
 harness.__openInlinePreview = url => preview.open({ kind: "InlineMedia", workspace: { serverKey: identity.serverKey, directory }, sessionID: identity.sessionID, partID: "inline-image", name: "内联图片", mime: "image/png", url })
 setRightPanelOpen(true)
 
+// `?scene=startup` / `?scene=startup-failed`:启动这一屏(0.3.7 #startup-screen / #startup-failed)—— 生产 StartupScreen 与它的样式,
+// 品牌图是仓库里那张真 PNG。
+const startupScene = new URLSearchParams(location.search).get("scene")
+const startup =
+  startupScene === "startup" || startupScene === "startup-failed"
+    ? () => (
+        <div class="ui-root">
+          <StartupScreen
+            mark={png}
+            label="正在启动工作台…"
+            failed={startupScene === "startup-failed"}
+            title="本地引擎未能启动"
+            actions={
+              <>
+                <Button variant="ghost">换到 Ubuntu（WSL）</Button>
+                <Button variant="primary" icon="refresh">
+                  重新启动
+                </Button>
+              </>
+            }
+          />
+        </div>
+      )
+    : undefined
+
 render(
-  () => (
+  () => startup?.() ?? (
     <div class="ui-root a-ui" style={{ position: "fixed", inset: "0", display: "flex" }}>
       <div style={{ flex: "1" }} />
       <div class="a-swk-root" style={{ display: "flex", width: "900px" }}>

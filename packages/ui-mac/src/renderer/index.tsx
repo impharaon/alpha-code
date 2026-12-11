@@ -25,7 +25,7 @@ import { useTheme } from "./stores/theme"
 import { useWindowWorkspace } from "./stores/window-workspace"
 import { requestComposer } from "./stores/composer-channel"
 import type { Platform, PlatformStorage } from "./services/platform"
-import { RootShell, ShellRoutes, AppShell, WorkspaceTerminal, leaveBeforeDelete, setShellMode } from "./shell"
+import { RootShell, ShellRoutes, AppShell, EngineStarting, WorkspaceTerminal, leaveBeforeDelete, setShellMode } from "./shell"
 import { recordWorkspaceOpen } from "./codepuppy-ui/workspace-writable"
 import { requestPreview } from "./features/preview"
 import { SessionInfo } from "./features/memory"
@@ -34,7 +34,6 @@ import { RestoredMemoryRouter, rememberRoute } from "./reload-place"
 import { automationRunOpener, registerRunArtifactOpener } from "./automations/automation-state"
 import { createDeepLinkConsumer, createDeepLinkPublisher, deepLinkEvent, makeEventListener } from "./deep-link-bridge"
 import { CODEPUPPY_THEME, CODEPUPPY_THEME_ID } from "./theme-codepuppy"
-import { Splash } from "./logo-codepuppy"
 import { markStartupTimeline } from "./startup-timeline"
 import { sessionSwitchStarted } from "./session-switch-timing"
 import { Button, EmptyState } from "./design-system"
@@ -189,12 +188,8 @@ render(() => {
   })
   const ready = () => !sidecar.loading && !defaultServer.loading
 
-  const splash = (
-    <div class="ui-root ui-engine-gate" data-engine-gate="starting">
-      <Splash class="w-16 h-20 opacity-50 animate-pulse" />
-      <div class="mt-4 text-xs opacity-50">{t("codepuppy.engine.starting")}</div>
-    </div>
-  )
+  // 与引擎连接门的「启动中」同一个画面(0.3.7 #startup-screen):从这里到工作台出现只有一屏。
+  const splash = <EngineStarting />
 
   return (
     <ContractHealthProvider>

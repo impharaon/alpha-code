@@ -36,6 +36,8 @@ Bun.plugin({
     // 定制中心经旧依赖链带进 Vite 的 `?worker&url` 导入;本用例不跑 worker,给一个空地址。
     builder.onResolve({ filter: /\?worker&url$/ }, (args) => ({ path: args.path, namespace: "worker-url-stub" }))
     builder.onLoad({ filter: /.*/, namespace: "worker-url-stub" }, () => ({ contents: 'export default ""', loader: "js" }))
+    // 启动这一屏引用品牌图 PNG(Vite 里是资源地址);bun 没有 .png 的加载器,只跑引擎连接门这几条时会把它当 JS 解析。
+    builder.onLoad({ filter: /\.png$/ }, (args) => ({ contents: `export default ${JSON.stringify(args.path)}`, loader: "js" }))
   },
 })
 
@@ -2184,7 +2186,7 @@ describe("引擎连接门", () => {
     return { engine: engine as never, set, calls }
   }
 
-  test("冷启动显示正在启动;从未就绪且连不上给重试、重启本地引擎与换到别的服务器,工作台不挂", async () => {
+  test("冷启动显示启动这一屏;从未就绪且连不上,同一屏换成标题与「重新启动」,有别的服务器时多「换到 …」,工作台不挂", async () => {
     const shell = await import("../src/renderer/shell/index")
     const gate = gateEngine()
     let built = 0
@@ -2200,12 +2202,17 @@ describe("引擎连接门", () => {
         },
       }),
     )
-    expect(host.querySelector('[data-engine-gate="starting"]')).not.toBeNull()
-    expect(text(host)).toContain("正在启动本地引擎")
+    // 0.3.7 #startup-screen:与窗口启动引导同一个 StartupScreen —— 一张 44×44 品牌图、一句状态,没有别的图。
+    const screen = host.querySelector('[data-engine-gate="starting"] .ui-startup')
+    expect(screen).not.toBeNull()
+    expect([...host.querySelectorAll("img")].map((img) => [img.getAttribute("width"), img.getAttribute("height")])).toEqual([["44", "44"]])
+    expect(text(screen!.querySelector(".lbl"))).toBe("正在启动工作台…")
+    expect(host.querySelectorAll("button")).toHaveLength(0)
     gate.set("unreachable", false)
     await flush()
-    expect(host.querySelector('[data-engine-gate="unreachable"]')).not.toBeNull()
-    expect([...host.querySelectorAll("button")].map((button) => text(button))).toEqual(["重试", "重启本地引擎", "换到 工作站"])
+    expect(host.querySelector('[data-engine-gate="unreachable"] .ui-startup.is-failed')).toBe(screen)
+    expect(text(screen!.querySelector(".title"))).toBe("本地引擎未能启动")
+    expect([...host.querySelectorAll("button")].map((button) => text(button))).toEqual(["换到 工作站", "重新启动"])
     expect(host.querySelector("[data-test-workbench]")).toBeNull()
     expect(built).toBe(0)
     // #1951:「换到 …」是用户明确选服务器 ⇒ 同时改用户在浏览的服务器(choose),不只是活动服务器。
@@ -2276,7 +2283,7 @@ describe("连接门的动作(UX-06)", () => {
     win.api = saved
   })
 
-  test("「重启本地引擎」只重启引擎进程:不杀引擎、不退出重开应用;按钮原地转圈到结果回来", async () => {
+  test("「重新启动」只重启本机引擎进程:不杀引擎、不退出重开应用;按钮原地转圈到结果回来", async () => {
     const calls = { retry: 0, relaunch: 0, kill: 0 }
     let finish: ((ok: boolean) => void) | undefined
     stubApi({
@@ -2286,13 +2293,13 @@ describe("连接门的动作(UX-06)", () => {
     })
     const gate = gateEngine()
     await shellGate(gate)
-    click(button("重启本地引擎"))
+    click(button("重新启动"))
     await flush()
     expect(calls).toEqual({ retry: 1, relaunch: 0, kill: 0 })
-    expect(button("重启本地引擎")?.getAttribute("aria-busy")).toBe("true")
+    expect(button("重新启动")?.getAttribute("aria-busy")).toBe("true")
     finish!(true)
     await flush()
-    expect(button("重启本地引擎")?.getAttribute("aria-busy")).toBeNull()
+    expect(button("重新启动")?.getAttribute("aria-busy")).toBeNull()
     expect(gate.calls.checks).toBe(1)
   })
 
@@ -2304,31 +2311,33 @@ describe("连接门的动作(UX-06)", () => {
     mount(() => [ds.Toaster(), shell.EngineGate({ engine: gate.engine, children: document.createElement("div") })])
     gate.set("unreachable", false)
     await flush()
-    click(button("重启本地引擎"))
+    click(button("重新启动"))
     await flush(50)
     expect(text(document.body)).toContain("没能重启本地引擎")
-    expect(button("重启本地引擎")?.getAttribute("aria-busy")).toBeNull()
+    expect(button("重新启动")?.getAttribute("aria-busy")).toBeNull()
   })
 
-  test("看的是别的服务器:不给「重启本地引擎」,只给重试", async () => {
+  test("看的是别的服务器:标题「连不上引擎」带它的地址,只给重试,不给「重新启动」", async () => {
     const gate = gateEngine({ local: false })
     await shellGate(gate, async () => true)
+    expect(text(host.querySelector(".ui-startup .title"))).toBe("连不上引擎")
+    expect(text(host.querySelector(".ui-startup .lbl.err"))).toBe("10.0.0.2:4096")
     expect(button("重试")).toBeDefined()
-    expect(button("重启本地引擎")).toBeUndefined()
+    expect(button("重新启动")).toBeUndefined()
   })
 
   // 复审 7:后台自动化引擎也在本机回环地址上(isLocal 为真),但 retry-engine 重启的是内置引擎 —— 看自动化会话时
   // 给这个按钮,点了重启的是另一台。
-  test("看的是后台自动化引擎的会话:不给「重启本地引擎」", async () => {
+  test("看的是后台自动化引擎的会话:不给「重新启动」", async () => {
     const gate = gateEngine({ current: { type: "http", http: { url: "http://127.0.0.1:52011" }, displayName: "自动化" } })
     await shellGate(gate, async () => true)
     expect(button("重试")).toBeDefined()
-    expect(button("重启本地引擎")).toBeUndefined()
+    expect(button("重新启动")).toBeUndefined()
   })
 
   test("「重试」点了原地转圈,探活回来再恢复", async () => {
     let answer: ((ok: boolean) => void) | undefined
-    const gate = gateEngine({ check: () => new Promise<boolean>((resolve) => (answer = resolve)) })
+    const gate = gateEngine({ local: false, check: () => new Promise<boolean>((resolve) => (answer = resolve)) })
     await shellGate(gate)
     click(button("重试"))
     await flush()

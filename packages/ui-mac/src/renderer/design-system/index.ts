@@ -25,6 +25,7 @@ export * from "./spatial/app-shell"
 export * from "./spatial/sidebar"
 export * from "./spatial/layout"
 export * from "./spatial/surfaces"
+export * from "./spatial/startup"
 
 // Tier 3 无领域模式
 export * from "./patterns/settings"

@@ -1270,6 +1270,7 @@ export type ElectronAPI = {
   // alpha account (balance / membership / usage) read from the alpha-platform (B) account-server
   // using the main-held JWT. The renderer gets only the resolved summary, never the token.
   account: {
+    onRefresh: (cb: () => void) => () => void
     summary: () => Promise<AccountResult<AccountSummary>>
     transactions: (limit?: number) => Promise<AccountResult<{ transactions: AccountTransaction[] }>>
     /** design §4.6:近 7 日 token 与钱包花费(分),main 用 summary.usageSeries 与钱包域账本按日聚合。 */

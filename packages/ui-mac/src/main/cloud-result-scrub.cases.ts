@@ -48,6 +48,7 @@ mock.module("./logging", () => ({
   getLogger: () => ({ log: () => {}, warn: () => {}, error: () => {}, info: () => {}, debug: () => {} }),
 }))
 mock.module("./codepuppy-auth", () => ({
+  getAuthState: () => ({ status: "logged-out" }),
   getAccessToken: () => "tok.gate1113",
   getAccessTokenIdentity: () => ({ ok: true, token: "tok.gate1113", tenantId: "t_gate", subject: "u_gate" }),
   // #1551:cloud-ipc 的交付 tracker 读身份代(本 harness 不跑交付,只需让 import 解析)。

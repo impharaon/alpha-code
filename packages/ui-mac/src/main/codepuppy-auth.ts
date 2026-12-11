@@ -611,6 +611,7 @@ async function completeAuth(parsed: URL) {
   // ① Learn gateway/account/cloud locations from alpha-web's current token response so a moved
   // backend can update clients without a desktop release.
   if (tokens.endpoints) setDiscoveredEndpoints(tokens.endpoints)
+  const previousIdentity = getAuthIdentityTag()
   const loginNow = Date.now()
   const loginExpiresAt = usableExpiresAt(tokens.expires_in, loginNow)
   stored = {
@@ -633,7 +634,7 @@ async function completeAuth(parsed: URL) {
   }
   tokenGeneration++
   authIdentityEpoch++
-  onIdentityChanged()
+  if (previousIdentity !== getAuthIdentityTag()) onIdentityChanged()
   // 登录自带 structural respawn(下方);清掉上一身份留下的未应用标记,
   // 否则新身份会挂在旧身份的 recovering 上。
   unappliedRenewalGeneration = null

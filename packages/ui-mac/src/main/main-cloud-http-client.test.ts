@@ -211,10 +211,10 @@ describe("H3 identity epoch (#601)", () => {
     expect(h.refreshes()).toBe(0)
   })
 
-  test("an archive send whose pinned identity epoch has already passed sends nothing", async () => {
+  test.each(["archive_access", "platform_access"] as const)("a %s send whose pinned identity epoch has passed sends nothing", async (tokenDomain) => {
     const h = harness()
     h.state.epoch = 2
-    const send = h.client.send({ tokenDomain: "archive_access", token: "tok.a.archive", expectedEpoch: 1 }, "https://web.test/t", {})
+    const send = h.client.send({ tokenDomain, purpose: "account.read", token: "tok.a.archive", expectedEpoch: 1 }, "https://web.test/t", {})
     await expect(send).rejects.toMatchObject({ name: "CloudAuthError", code: "not-authenticated" })
     expect(h.sent).toHaveLength(0)
   })

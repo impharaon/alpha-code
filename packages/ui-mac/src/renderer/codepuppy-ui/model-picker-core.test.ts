@@ -579,3 +579,11 @@ describe("品牌图标:品牌从目录来,经固定映射落到现有图标集(#
     expect(modelBrandOf({ providerID: catalog.platformProvider.id, id: "qwen4-max" }, null)).toBeUndefined()
   })
 })
+
+test("free users with zero wallet balance can use platform models; errors and debt cannot", async () => {
+  const { accountSummaryUsable } = await import("./model-picker-core")
+  expect(accountSummaryUsable({ plan: { status: "none" }, balanceFen: 0 })).toBe(true)
+  expect(accountSummaryUsable({ plan: { status: "none" } })).toBe(true)
+  expect(accountSummaryUsable({ balanceFen: -1 })).toBe(false)
+  expect(accountSummaryUsable({ error: "network" })).toBe(false)
+})

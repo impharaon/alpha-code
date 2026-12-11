@@ -1,19 +1,57 @@
-// 应用内钱包窗口。充值页是门户网站，不是桌面里的支付 SDK：这个窗口没有 preload，
-// 因此页面碰不到应用桥。桌面持有的登录凭证不会写进这个窗口的 cookie，用户往往要在页面里再登录一次。
-// 付款结果也不会回调进应用；关闭窗口后回到主窗口时，账户面板按已有的「打开过充值页」规则重取余额。
 import { BrowserWindow, session, shell, type Event } from "electron"
 import { resolveEndpoints } from "./codepuppy-endpoints"
+import { getAuthIdentityEpoch, getAuthState } from "./codepuppy-auth"
+import { mainCloudHttp } from "./main-cloud-http"
+import { getLogger } from "./logging"
 
 const WALLET_PARTITION = "persist:codepuppy-wallet"
 
 let current: BrowserWindow | undefined
+let clearing = Promise.resolve()
+
+function refreshAccount() {
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (win !== current && !win.webContents.isDestroyed()) win.webContents.send("account-refresh")
+  }
+}
+
+async function loadWallet(win: BrowserWindow, url: string) {
+  await clearing
+  if (getAuthState().status === "logged-in" && ["/wallet", "/account"].includes(new URL(url).pathname)) {
+    const expectedEpoch = getAuthIdentityEpoch()
+    try {
+      const web = new URL(resolveEndpoints().web)
+      const res = await mainCloudHttp().send(
+        { tokenDomain: "platform_access", purpose: "account.read", expectedEpoch },
+        new URL("/api/auth/desktop-session", web).href,
+        { method: "POST", timeoutMs: 8000 },
+      )
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const cookie = (res.headers.getSetCookie?.() ?? [res.headers.get("set-cookie") ?? ""])
+        .flatMap(header => header.split(/,(?=\s*alpha_session=)/))
+        .map(header => /(?:^|;\s*)alpha_session=([^;]+)/.exec(header)?.[1]).find(Boolean)
+      const body: unknown = await res.json()
+      if (!cookie || !body || typeof body !== "object" || !("ok" in body) || body.ok !== true) throw new Error("invalid desktop session")
+      const expirationDate = "expiresAt" in body ? (typeof body.expiresAt === "string" ? Date.parse(body.expiresAt) / 1000 : typeof body.expiresAt === "number" ? body.expiresAt / 1000 : undefined) : undefined
+      if (getAuthState().status === "logged-in" && getAuthIdentityEpoch() === expectedEpoch && !win.isDestroyed()) {
+        await session.fromPartition(WALLET_PARTITION).cookies.set({
+          url: web.origin, name: "alpha_session", value: cookie, httpOnly: true, secure: web.protocol === "https:", sameSite: "lax", path: "/",
+          ...(expirationDate && Number.isFinite(expirationDate) ? { expirationDate } : {}),
+        })
+      }
+    } catch {
+      getLogger().warn("wallet: desktop session exchange failed; opening web login")
+    }
+  }
+  if (!win.isDestroyed()) await win.loadURL(url)
+}
 
 /** 登出、换账号、清数据:关掉钱包窗口并清掉它的 cookie / 存储，上一个账号的钱包登录不得留给下一个账号。 */
 export function resetWalletSession(): void {
   const open = current
   current = undefined
   if (open && !open.isDestroyed()) open.destroy()
-  void session.fromPartition(WALLET_PARTITION).clearStorageData().catch(() => {
+  clearing = session.fromPartition(WALLET_PARTITION).clearStorageData().catch(() => {
     /* 分区清理失败不挡住登出本身 */
   })
 }
@@ -42,11 +80,11 @@ function externalize(url: string): void {
   }
 }
 
-export function openWalletWindow(url: string): void {
+export async function openWalletWindow(url: string): Promise<void> {
   if (!walletNavigationAllowed(url)) return
   const existing = current
   if (existing && !existing.isDestroyed()) {
-    void existing.loadURL(url)
+    await loadWallet(existing, url)
     if (existing.isMinimized()) existing.restore()
     existing.show()
     existing.focus()
@@ -72,7 +110,9 @@ export function openWalletWindow(url: string): void {
   current = win
   win.on("closed", () => {
     if (current === win) current = undefined
+    refreshAccount()
   })
+  win.webContents.on("did-finish-load", refreshAccount)
   // 同源弹窗折回钱包页；第三方支付站点交给系统浏览器。
   win.webContents.setWindowOpenHandler(({ url: next }) => {
     if (walletNavigationAllowed(next)) {
@@ -89,5 +129,5 @@ export function openWalletWindow(url: string): void {
   }
   win.webContents.on("will-navigate", navigate)
   win.webContents.on("will-redirect", navigate)
-  void win.loadURL(url)
+  await loadWallet(win, url)
 }

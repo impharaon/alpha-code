@@ -110,6 +110,12 @@ export function AccountUsagePage(props: { now?: () => number }) {
     ),
   )
 
+  createEffect(on(accountSummary, (value) => {
+    if (!value || identity() === undefined) return
+    void refetchDaily()
+    void refetchLedger()
+  }, { defer: true }))
+
   const columns: DataColumn<LedgerRow>[] = [
     // 按记账时刻本身排序(同一分钟里的两笔也分得出先后);导出写到秒的完整时间;表里只显示月日时分。
     { key: "createdAt", label: "时间", sortable: true, dim: true, render: (row) => <span class="cp-num">{ledgerTime(row.createdAt)}</span>, csv: (row) => row.at },
@@ -154,7 +160,7 @@ export function AccountUsagePage(props: { now?: () => number }) {
                           查看套餐
                         </Button>
                       </Show>
-                      <Button variant="secondary" size="sm" icon="external" onClick={() => void accountIdentity.openAccount()}>
+                      <Button variant="secondary" size="sm" icon="external" onClick={() => openBilling(accountIdentity.openAccount)}>
                         管理账户
                       </Button>
                     </>

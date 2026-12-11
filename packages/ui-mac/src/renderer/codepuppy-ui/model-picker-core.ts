@@ -290,3 +290,9 @@ function platformAvailability(
   if (!model?.enabled || model.status === "deprecated") return { kind: "unavailable", reason: t("codepuppy.model.unavailable") }
   return { kind: "available" }
 }
+
+/** Free allowance is metered by the platform; only a negative wallet balance blocks locally. */
+export function accountSummaryUsable(result: unknown): boolean {
+  if (!result || typeof result !== "object" || "error" in result) return false
+  return ((result as { balanceFen?: number }).balanceFen ?? 0) >= 0
+}

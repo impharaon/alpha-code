@@ -411,7 +411,7 @@ export function registerCloudIpcHandlers() {
       page === "overflow" || page === "account"
         ? new URL("/account", web).href
         : new URL(`${CODEPUPPY_PATHS.wallet}?tab=${page === "subscription" ? "subscription" : "recharge"}`, web).href
-    openWalletWindow(url)
+    return openWalletWindow(url)
   })
   // The existing input.diff/code-review route is grandfathered and does not mint an upload manifest.
   // #1897:定制中心派发带上结果目录,受理即由主进程跟踪到产物落盘(与原生 `cloud_dispatch` 同一个 tracker),

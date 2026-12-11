@@ -4769,9 +4769,9 @@ describe("#679 生产 picker 呈现平台双倍数 / 不可用两态", () => {
   })
 
   test("平台行同时有运行态时,行尾恰好是 [运行态, 计价二态] 两段,有序且不多不少", async () => {
-    // 余额为零 ⇒ 每个平台行都有 reason。旧实现是 `reason ?? 档位`,于是价格整个消失。
+    // 欠费 ⇒ 每个平台行都有 reason，计价仍须显示。
     const mounted = await openPicker({
-      account: async () => ({ ...summary, balanceFen: 0, plan: { id: "none", status: "none" } }),
+      account: async () => ({ ...summary, balanceFen: -1, plan: { id: "none", status: "none" } }),
     })
     await waitFor(() => expect(rowFor("claude-fable-5.2").textContent).toContain(zh["codepuppy.model.needsCredit"]))
     expectPlatformRows(zh, (id) => [zh["codepuppy.model.needsCredit"], pair(id, zh)])
@@ -5687,17 +5687,17 @@ describe("alpha-code#1739 composer and picker follow the account summary without
     window.dispatchEvent(new Event("focus"))
     await flush()
   }
-  const unsubscribed = (): AccountSummary => ({
+  const inDebt = (): AccountSummary => ({
     ...summary,
-    balanceFen: 0,
+    balanceFen: -1,
     plan: { id: "none", status: "none" },
   })
 
   afterEach(() => setSystemTime())
 
-  test("④ the send gate opens once the refetch returns a subscription, with no login event", async () => {
+  test("the send gate opens for a free zero-balance account after debt clears, with no login event", async () => {
     at(0)
-    let current: AccountSummary = unsubscribed()
+    let current: AccountSummary = inDebt()
     let reads = 0
     let authReads = 0
     installApi({
@@ -5724,9 +5724,9 @@ describe("alpha-code#1739 composer and picker follow the account summary without
     const send = mounted.host.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!
     await waitFor(() => expect(reads).toBeGreaterThan(0))
     for (let attempt = 0; attempt < 20; attempt++) await flush()
-    expect(send.disabled).toBe(true) // 未订阅、没余额:账户服务说不能用平台模型
+    expect(send.disabled).toBe(true) // 欠费时仍不能使用平台模型
 
-    current = summary
+    current = { ...inDebt(), balanceFen: 0 }
     const readsBefore = reads
     const authBefore = authReads
     at(31)
@@ -5771,7 +5771,7 @@ describe("alpha-code#1739 composer and picker follow the account summary without
 
   test("an account change that arrives before the model list has loaded is applied when the chain finishes", async () => {
     at(0)
-    let current: AccountSummary = unsubscribed()
+    let current: AccountSummary = inDebt()
     let reads = 0
     installApi({
       account: async () => {
@@ -5813,7 +5813,7 @@ describe("alpha-code#1739 composer and picker follow the account summary without
     installApi({
       account: async () => {
         reads++
-        return unsubscribed()
+        return inDebt()
       },
       extras: { cloud: { openBillingPage: async (page: string) => void opened.push(page) } },
     })
@@ -5842,7 +5842,7 @@ describe("alpha-code#1739 composer and picker follow the account summary without
 
   test("the open picker's account rows follow the same refetch", async () => {
     at(0)
-    let current: AccountSummary = unsubscribed()
+    let current: AccountSummary = inDebt()
     installApi({ account: async () => current })
     resetComposerModelProjection()
     const mounted = mount(() =>
@@ -5857,7 +5857,7 @@ describe("alpha-code#1739 composer and picker follow the account summary without
     const platformRow = () => document.body.querySelector<HTMLButtonElement>('.a-mpp-row[data-group="platform"]')
     await waitFor(() => expect(platformRow()?.textContent).toContain(zh["codepuppy.model.needsCredit"]))
 
-    current = summary
+    current = { ...inDebt(), balanceFen: 0 }
     at(31)
     await refocus()
     await waitFor(() => expect(platformRow()?.textContent).not.toContain(zh["codepuppy.model.needsCredit"]))

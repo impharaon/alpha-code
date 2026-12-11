@@ -21,6 +21,10 @@ const opened: string[] = []
 // #1895 U1:显式上传的文件选择框被打开了几次(未知 kind 必须在它之前就被拒)。
 let pickerOpens = 0
 const walletLoads: string[] = []
+let authLoggedIn = false
+let authEpoch = 1
+const walletCookies: Record<string, unknown>[] = []
+let desktopExchange = async () => new Response(JSON.stringify({ ok: true, expiresAt: "2027-01-01T00:00:00Z" }), { headers: { "set-cookie": "alpha_session=desktop-session; Path=/; HttpOnly; Secure; SameSite=Lax" } })
 
 const walletWindows: WalletBrowserWindow[] = []
 /** 被清空存储的会话分区名(session.fromPartition(name).clearStorageData())。 */
@@ -50,6 +54,7 @@ class WalletBrowserWindow {
     },
   }
   loadURL(url: string) {
+    order.push("wallet:load")
     walletLoads.push(url)
   }
   isDestroyed() {
@@ -122,6 +127,7 @@ mock.module("electron", () => ({
   },
   session: {
     fromPartition: (name: string) => ({
+      cookies: { set: async (cookie: Record<string, unknown>) => { order.push("wallet:cookie"); walletCookies.push(cookie) } },
       clearStorageData: async () => {
         clearedPartitions.push(name)
       },
@@ -197,7 +203,8 @@ mock.module("./codepuppy-user-workspace", () => ({
 }))
 mock.module("./codepuppy-auth", () => ({
   getAccessTokenIdentity: async () => ({ error: "unused" }),
-  getAuthIdentityEpoch: () => 1,
+  getAuthState: () => ({ status: authLoggedIn ? "logged-in" : "logged-out" }),
+  getAuthIdentityEpoch: () => authEpoch,
   getAuthIdentityTag: () => "acct",
   // #1897:cloud-ipc 的原生云工具执行面读云能力就绪态(本 harness 不跑原生云工具,只需让 import 解析)。
   cloudAccessState: () => "logged-out",
@@ -213,6 +220,16 @@ mock.module("./codepuppy-upload", () => ({
     cancel: () => ({ status: "cancelled" }),
     clear: () => {},
   }),
+}))
+
+mock.module("./main-cloud-http", () => ({
+  mainCloudHttp: () => ({ send: async (auth: unknown, url: string, init: RequestInit) => {
+    order.push("wallet:exchange")
+    expect(auth).toEqual({ tokenDomain: "platform_access", purpose: "account.read", expectedEpoch: authEpoch })
+    expect(new URL(url).pathname).toBe("/api/auth/desktop-session")
+    expect(init.method).toBe("POST")
+    return desktopExchange()
+  } }),
 }))
 
 const { registerCloudIpcHandlers } = await import("./cloud-ipc")
@@ -255,6 +272,8 @@ test("REQ-232 AC5 billing actions open the resolved portal pages in the in-app w
 })
 
 beforeEach(() => {
+  authLoggedIn = false
+  walletCookies.length = 0
   walletWindows.splice(0).forEach((win) => win.closed?.())
   opened.length = 0
   order.length = 0
@@ -580,4 +599,23 @@ describe("wallet window security", () => {
       })
     }
   })
+})
+
+test("wallet exchanges desktop login before loading and ignores an identity changed during exchange", async () => {
+  authLoggedIn = true
+  await handlers.get("cloud-open-billing-page")!({}, "recharge")
+  expect(order.slice(-3)).toEqual(["wallet:exchange", "wallet:cookie", "wallet:load"])
+  expect(walletCookies[0]).toMatchObject({ name: "alpha_session", value: "desktop-session", httpOnly: true, sameSite: "lax", path: "/", secure: true, expirationDate: 1798761600 })
+  walletCookies.length = 0
+  desktopExchange = async () => {
+    authEpoch++
+    return new Response('{"ok":true}', { headers: { "set-cookie": "alpha_session=late" } })
+  }
+  await handlers.get("cloud-open-billing-page")!({}, "account")
+  expect(walletCookies).toEqual([])
+  desktopExchange = async () => new Response("", { status: 401 })
+  await handlers.get("cloud-open-billing-page")!({}, "recharge")
+  expect(walletLoads.at(-1)).toContain("wallet?tab=recharge")
+  walletWindows.at(-1)!.closed?.()
+  expect(sent.filter(item => item.channel === "account-refresh")).toHaveLength(2)
 })

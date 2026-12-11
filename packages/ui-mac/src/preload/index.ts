@@ -397,6 +397,11 @@ const api: ElectronAPI = {
     },
   },
   account: {
+    onRefresh: (cb) => {
+      const handler = () => cb()
+      ipcRenderer.on("account-refresh", handler)
+      return () => ipcRenderer.removeListener("account-refresh", handler)
+    },
     summary: () => ipcRenderer.invoke("account-summary"),
     transactions: (limit) => ipcRenderer.invoke("account-transactions", limit),
     dailyUsage: (days) => ipcRenderer.invoke("account-daily-usage", days),

@@ -88,6 +88,7 @@ mock.module("./codepuppy-cloud-events", () => ({
   },
 }))
 mock.module("./codepuppy-auth", () => ({
+  getAuthState: () => ({ status: "logged-out" }),
   getAccessTokenIdentity: async () => ({ error: "unused" }),
   getAuthIdentityEpoch: () => 0,
   getAuthIdentityTag: () => undefined,

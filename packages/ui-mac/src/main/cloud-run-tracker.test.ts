@@ -379,7 +379,9 @@ describe("a saved run awaiting its session survives a restart", () => {
     const awaiting = { runs: undefined as unknown }
     const before = harness({ pending, awaiting })
     before.tracker.track({ directory: projectDir, runId: RUN, origin })
+    expect(before.tracker.pendingSessions()).toEqual([origin.sessionID])
     await before.settled()
+    expect(before.tracker.pendingSessions()).toEqual([origin.sessionID])
     expect(before.last()?.delivery.status).toBe("saved")
     expect(before.ready).toEqual([run()])
     expect(awaiting.runs).toEqual([run()])
@@ -397,6 +399,7 @@ describe("a saved run awaiting its session survives a restart", () => {
     after.tracker.admissionSettled("/elsewhere", RUN)
     expect(awaiting.runs).toEqual([run()])
     after.tracker.admissionSettled(projectDir, RUN)
+    expect(after.tracker.pendingSessions()).toEqual([])
     expect(awaiting.runs).toEqual([])
     const third = harness({ pending, awaiting })
     third.tracker.replayAwaitingAdmission()

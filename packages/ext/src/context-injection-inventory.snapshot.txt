@@ -1,10 +1,6 @@
 Code Puppy context injections (packages/ext + packages/ui-mac) — unit: UTF-8 bytes; limit enforced at registration, over-limit throws (never truncates)
 id                                                        kind      sink                   bytes   limit  used
 agent.codepuppy-ask.description                           text      agent-description        130    1024   13%
-agent.codepuppy-automation-standard.description           text      agent-description         98    1024   10%
-agent.codepuppy-automation-standard.prompt                text      system                   441    8192    5%
-agent.codepuppy-automation.description                    text      agent-description         93    1024    9%
-agent.codepuppy-automation.prompt                         text      system                   391    8192    5%
 agent.codepuppy-readonly.description                      text      agent-description        108    1024   11%
 agent.codepuppy-readonly.prompt                           text      system                   296    8192    4%
 agent.codepuppy-unsandboxed.description                   text      agent-description        123    1024   12%
@@ -160,7 +156,7 @@ rebrand.identity-meta                                     rebrand   system      
 rebrand.identity-trinity                                  rebrand   system                    97     512   19%
 rebrand.tool-use-meta                                     rebrand   system                    33     512    6%
 rebrand.worktree-hint                                     rebrand   system                   245     512   48%
-fragments: 160; injected bytes: 40014; declared limits total: 224256
+fragments: 156; injected bytes: 38991; declared limits total: 205824
 references (paths / verbs / definitions supplied by others — carry no Code Puppy text, not counted):
   ref.mcp                /mcp               MCP server 定义(type / url / oauth / headers):项目 MCP 经 ext 的 mcp.transform 补缺;ui-mac 主进程直写配置(codepuppy-config-injection.ts / mcp-default-deny.ts / ext-disabled-injection.ts);工具表是远端 server 的字。#1897:桌面不再注入云 MCP
   ref.schema             /$schema           ui-mac 无继承 config 时种下的 JSON Schema URL(codepuppy-config-injection.ts:91)
@@ -170,4 +166,4 @@ references (paths / verbs / definitions supplied by others — carry no Code Pup
   ref.provider           /provider          模型菜单:npm / 展示名 / baseURL / {file:} 密钥引用 / 档位 options(codepuppy-models.ts;模型与展示数据在已应用目录,BYOK 的 baseURL 在 byok-adapters.ts);展示名只进 picker,不进模型上下文
 context-bearing plugin hooks and transforms (OpenCode 2, from packages/plugin/src/promise): tool.execute.before, tool.execute.progress, tool.execute.after, session.prompt, session.context, session.compaction, session.generate, session.title, session.http.request, session.experimental.ws.send, session.experimental.idle, shell.capture, aisdk.language, agent.transform, command.transform, mcp.transform, skill.transform, tool.transform, reference.transform, websearch.transform, artifact.transform
 instruction files (ui-mac main writes them into cfg.instructions; engine session/instruction.ts reads them into the system segment; identity has one row per reachable capability shape): instruction.codepuppy-behavior, instruction.codepuppy-identity, instruction.codepuppy-identity+cloudReady, instruction.codepuppy-identity+websearch, instruction.codepuppy-identity+websearch+cloudReady
-ui-mac agents (main writes cfg.agent.<name>.{prompt,description}; prompt replaces the base system prompt at llm/request.ts:64 — an agent without a prompt keeps the base prompt; description enters the subagent list): agent.codepuppy-automation.prompt, agent.codepuppy-automation.description, agent.codepuppy-readonly.prompt, agent.codepuppy-readonly.description, agent.codepuppy-automation-standard.prompt, agent.codepuppy-automation-standard.description, agent.codepuppy-unsandboxed.description, agent.codepuppy-ask.description
+ui-mac agents (main writes cfg.agent.<name>.{prompt,description}; prompt replaces the base system prompt at llm/request.ts:64 — an agent without a prompt keeps the base prompt; description enters the subagent list): agent.codepuppy-readonly.prompt, agent.codepuppy-readonly.description, agent.codepuppy-unsandboxed.description, agent.codepuppy-ask.description

@@ -1773,21 +1773,30 @@ test("automation spawn has its own bootstrap database and service and does not c
 })
 
 // Integration: the automation owner uses the same spawn composition and fails without selecting interactive.
-test("automation engine coalesces on-demand starts and rejects a failed preflight without an interactive fork", async () => {
-  const { createAutomationEngine } = await import("./automation-engine")
-  const published: Array<string | undefined> = []
-  const options = () => ({ userDataPath, healthCheck: async () => true, planFence: fakePlanFence, fork: fakeFork })
-  const unavailable = createAutomationEngine({ options, preflight: async () => false, publish: connection => { published.push(connection?.url) } })
-  await expect(unavailable.connection()).rejects.toThrow("runtime-unavailable")
-  expect(forkCalls).toHaveLength(0)
-  const automation = createAutomationEngine({ options, preflight: async () => true, publish: connection => { published.push(connection?.url) } })
+test("primary interactive spawn publishes unattended registrations and accepts their acknowledgements", async () => {
+  const { unattendedRuns } = await import("./codepuppy-unattended")
+  const { parseUnattendedLive, buildUnattendedAck } = await import("./codepuppy-sidecar-messages")
+  class PrimaryChild extends FakeChild {
+    override postMessage(message: { type: string }) {
+      super.postMessage(message)
+      const live = parseUnattendedLive(message)
+      if (live) queueMicrotask(() => this.emit("message", buildUnattendedAck(live.seq, live.nonce)))
+    }
+  }
+  const child = new PrimaryChild()
+  const result = await spawnLocalServer("127.0.0.1", 4098, "password", { userDataPath, healthCheck: async () => true, planFence: fakePlanFence, fork: (() => child) as never })
   try {
-    const connections = await Promise.all([automation.connection(), automation.connection()])
-    expect(connections[0]).toBe(connections[1])
-    expect(startCalls).toHaveLength(1)
-    expect(startCalls[0]!.bootstrap.purpose).toBe("automation")
-    expect(published.filter(Boolean)).toHaveLength(1)
-  } finally { await automation.stop() }
+    await result.health.wait
+    vi.useFakeTimers()
+    const registered = unattendedRuns.register("ses_primary", { agent: "build", promptID: "msg_primary" })
+    await new Promise(resolve => setImmediate(resolve))
+    vi.advanceTimersByTime(20_000)
+    expect(await registered).toBe(true)
+  } finally {
+    vi.useRealTimers()
+    unattendedRuns.unregister("ses_primary")
+    await result.listener.stop()
+  }
 })
 
 // Integration: the actual spawn listener must stop the child even when checkpoint persistence fails.

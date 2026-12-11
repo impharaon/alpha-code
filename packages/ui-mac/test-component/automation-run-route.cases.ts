@@ -81,7 +81,7 @@ function mountRoutes(primaryRoutes: Parameters<typeof engineFixture.fakeEngine>[
   const automation = engineFixture.fakeEngine(automationRoutes)
   const fetch = ((input: RequestInfo | URL, init?: RequestInit) =>
     (new URL(String(input instanceof Request ? input.url : input)).origin === AUTOMATION_URL ? automation : primary).fetch(input, init)) as typeof globalThis.fetch
-  const server = createEngineServer({ defaultServer: "sidecar" as never, servers: () => [engineFixture.SIDECAR], client: { fetch } })
+  const server = createEngineServer({ defaultServer: "sidecar" as never, servers: () => [engineFixture.SIDECAR, { type: "http", http: { url: AUTOMATION_URL } }], client: { fetch } })
   const seen = { route: undefined as undefined | (() => Route), navigate: (_href: string) => {}, mounts: 0 }
   const Probe = (props: { route: () => Route }) => {
     const navigate = router.useNavigate()
@@ -123,15 +123,16 @@ function mountRoutes(primaryRoutes: Parameters<typeof engineFixture.fakeEngine>[
 const signInWindow = () => document.querySelector<HTMLElement>("[data-stage-oauth]")?.closest<HTMLElement>('[role="dialog"], [role="alertdialog"]') ?? null
 
 describe("打开自动化运行会话到得了那段会话", () => {
-  test("面板点「打开会话」⇒ 路由落在后台自动化引擎的那段会话;活动服务器换过去,用户在浏览的服务器不变;对话模式", async () => {
+  test("面板点「打开会话」⇒ 主引擎打开运行会话，不新增服务器", async () => {
     const { server, where } = mountRoutes()
     await waitFor(() => expect(where()).toEqual({ kind: "home", serverKey: undefined, id: undefined }))
     setShellMode("automations")
     const open = automationRunOpener()
     expect(open, "路由出口应登记打开方式").toBeDefined()
-    open!({ serverKey: AUTOMATION_URL, url: AUTOMATION_URL }, "ses_run")
-    await waitFor(() => expect(where()).toEqual({ kind: "session", serverKey: AUTOMATION_URL, id: "ses_run" }))
-    expect(server.key).toBe(AUTOMATION_URL as never)
+    open!({ serverKey: "sidecar", url: engineFixture.SIDECAR.http.url }, "ses_run")
+    await waitFor(() => expect(where()).toEqual({ kind: "session", serverKey: "sidecar", id: "ses_run" }))
+    expect(server.key).toBe("sidecar" as never)
+    expect(server.list).toHaveLength(2)
     expect(server.primaryKey).toBe("sidecar" as never)
     expect(shellMode()).toBe("chat")
   })

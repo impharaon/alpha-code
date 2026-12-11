@@ -1,3 +1,4 @@
+import { waitForSessionCloudRuns } from "./cloud-ipc"
 // REQ-024(A2)—— LLM 辅助解析:一句话 → {name, schedule, prompt}。只在确定性规则
 // (shared/automation-nl.ts)解析不出时由用户显式点击触发(省 token);临时会话一次抽取后即删,
 // 不污染会话列表。执行链只走 SDK(ADR-002);预览确认流不变 —— LLM 产物只是填表,存前仍过
@@ -25,7 +26,7 @@ const noSchedule = (reason: string): LlmParseResult => ({ ok: false, code: "auto
 const unavailable = (reason: string): LlmParseResult => ({ ok: false, code: "automation-parse-unavailable", reason })
 
 const EXTRACT_INSTRUCTION = `你是一个定时任务解析器。把用户的一句话拆成 JSON(只输出 JSON,不要任何其它文字/代码块围栏):
-{"name":"<8字内任务名>","schedule":{"kind":"cron","expr":"<5字段 cron(分 时 日 月 周)>"} 或 {"kind":"interval","everyMinutes":<数字,≥5>},"prompt":"<给执行 agent 的任务指令,保留用户意图,不含时间信息>"}
+{"name":"<8字内任务名>","schedule":{"kind":"cron","expr":"<5字段 cron(分 时 日 月 周)>"} 或 {"kind":"interval","everyMinutes":<数字,≥1>},"prompt":"<给执行 agent 的任务指令,保留用户意图,不含时间信息>"}
 规则:能用 cron 表达就用 cron;模糊时间取合理值(如「饭点前」= 11:30);解析不出周期就输出 {"error":"<一句原因>"}。
 用户输入:`
 
@@ -35,7 +36,7 @@ function sane(parsed: unknown): parsed is { name: string; schedule: AutomationSc
   const sc = p.schedule as Record<string, unknown> | undefined
   if (!sc) return false
   if (sc.kind === "cron") return typeof sc.expr === "string" && sc.expr.trim().split(/\s+/).length === 5
-  if (sc.kind === "interval") return typeof sc.everyMinutes === "number" && sc.everyMinutes >= 5
+  if (sc.kind === "interval") return typeof sc.everyMinutes === "number" && Number.isFinite(sc.everyMinutes) && sc.everyMinutes >= 1
   return false
 }
 
@@ -60,7 +61,7 @@ export async function llmParseAutomation(text: string, projectDir: string): Prom
     if (!await unattendedRuns.register(sessionID, { promptID })) return unavailable("引擎未确认无人值守会话")
     let reply: string
     try {
-      reply = await promptAndWait(client, { sessionID, text: EXTRACT_INSTRUCTION + text, id: promptID })
+      reply = await promptAndWait(client, { sessionID, text: EXTRACT_INSTRUCTION + text, id: promptID }, undefined, (id, signal) => waitForSessionCloudRuns(client, id, signal))
     } catch {
       return unavailable("模型调用失败")
     }

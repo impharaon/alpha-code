@@ -1,3 +1,4 @@
+export { setComposerModel } from "../codepuppy-ui/composer-state"
 // [#969] 「云档拒绝在用户那一行长什么样」闸门的 harness。
 //
 // 挂的是**生产自动化模式**本体(左栏 + 主区页面,零替身)+ 真 `@solidjs/router`。替身只剩最外围的
@@ -312,7 +313,7 @@ export const openedRuns: Array<{ serverKey: string; url: string; sessionID: stri
 /** [#1951] 窗口登记的「打开运行产物」收到了什么(生产里由始终挂着的 Window 登记)。 */
 export const openedArtifacts: Array<Parameters<RunArtifactOpener>[0]> = []
 
-export function AutomationRefusalHarness(): JSX.Element {
+export function AutomationRefusalHarness(props: { projectDir?: string } = {}): JSX.Element {
   openedRuns.length = 0
   openedArtifacts.length = 0
   onCleanup(registerAutomationRunOpener((connection, sessionID) => openedRuns.push({ ...connection, sessionID })))
@@ -324,7 +325,7 @@ export function AutomationRefusalHarness(): JSX.Element {
       <Toaster />
       {/* 生产外壳只在自动化模式下挂主区页面(Esc 退出模式 ⇒ 页面卸下)。 */}
       <Show when={automationOpen()}>
-        <AutomationsPage />
+        <AutomationsPage projectDir={props.projectDir} />
       </Show>
       {/* [#994] 真 toast 视口:删除/开关失败的提示落在这里,判据读它的 DOM */}
       <ToastViewport />

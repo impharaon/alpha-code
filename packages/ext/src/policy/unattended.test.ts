@@ -16,6 +16,8 @@ test("registered build lineage includes child subagents but excludes concurrent 
   expect(await state.unattendedProfile("ses_child", "explore", session)).toBe("standard")
   expect(await state.unattendedProfile("ses_grandchild", "general", session)).toBe("standard")
   expect(await state.unattendedProfile("ses_interactive", "build", session)).toBeUndefined()
+  expect(await state.unattendedProfile("missing", "build", async () => { throw Error("session removed") })).toBeUndefined()
+
 })
 
 test("foreign root prompts retire the whole unattended lineage until main registers a new turn", async () => {
@@ -35,7 +37,7 @@ test("foreign root prompts retire the whole unattended lineage until main regist
 test("T2 不论初值都钉住:后续 ask 成 deny,allow 不生效", () => {
   for (const initial of ["allow", "ask", "deny"]) {
     const event = { effect: initial, message: "existing denial" }
-    holdUnattendedDeny(event, "none", "install", () => {})
+    holdUnattendedDeny(event, "install", () => {})
     expect(event.effect).toBe(initial === "ask" ? "deny" : initial)
     event.effect = "allow"
     expect(event.effect).toBe(initial === "ask" ? "deny" : initial)

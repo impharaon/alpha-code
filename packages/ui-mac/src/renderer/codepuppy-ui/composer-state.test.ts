@@ -115,8 +115,6 @@ describe("filterAgents — 内部档永不可见(用户报障 2026-07-07)", () =
     { name: "build", mode: "primary" },
     { name: "plan", mode: "primary" },
     { name: "general", mode: "subagent" },
-    { name: "codepuppy-automation", mode: "primary" },
-    { name: "codepuppy-automation-standard", mode: "primary" },
     { name: "codepuppy-readonly", mode: "primary" },
     { name: "compaction", mode: "primary", hidden: true },
     { name: "custom-mine", mode: "all", description: "我的" },

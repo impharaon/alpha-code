@@ -32,10 +32,10 @@ export function createUnattendedState() {
         seen.add(current)
         const entry = live.get(current)
         if (entry) {
-          const agent = current === sessionID ? requestAgent ?? (await session(current)).agent : entry.agent
+          const agent = current === sessionID ? requestAgent ?? (await session(current).catch(() => undefined))?.agent : entry.agent
           return entry.agent === "build" && agent === "build" ? "standard" : "none"
         }
-        current = (await session(current)).parentID
+        current = (await session(current).catch(() => undefined))?.parentID
       }
     },
   }

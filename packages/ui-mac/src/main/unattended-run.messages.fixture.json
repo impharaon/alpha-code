@@ -1143,7 +1143,79 @@
   ],
   "forms": [
     {
-      "id": "frm_1da994ebd001BqgXFW0kSTfpyI",
+      "id": "frm_263b88ed3001Z8H1Cp9sXSW7uL",
+      "sessionID": "ses_d9c477192ffe5fiNN0hmGjsGd6",
+      "title": "elicitor is requesting input",
+      "metadata": {
+        "kind": "mcp-elicitation",
+        "server": "elicitor",
+        "message": "More input"
+      },
+      "fields": [
+        {
+          "key": "answer",
+          "title": "answer",
+          "required": true,
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "frm_263b88fb5001RNLmqHFAxlHRbK",
+      "sessionID": "ses_d9c47706fffe2VzEJ7XKTa6ePV",
+      "title": "elicitor is requesting input",
+      "metadata": {
+        "kind": "mcp-elicitation",
+        "server": "elicitor",
+        "elicitationID": "e4ec4475-4828-4f90-920d-440ec395174c",
+        "message": "Authorize"
+      },
+      "fields": [
+        {
+          "key": "elicitation",
+          "type": "external",
+          "url": "http://127.0.0.1:1/authorize"
+        }
+      ]
+    },
+    {
+      "id": "frm_263b890f6001CCob5iwIN51szI",
+      "sessionID": "ses_d9c476f30ffeysNK6flxcymQQO",
+      "title": "elicitor is requesting input",
+      "metadata": {
+        "kind": "mcp-elicitation",
+        "server": "elicitor",
+        "message": "More input"
+      },
+      "fields": [
+        {
+          "key": "answer",
+          "title": "answer",
+          "required": true,
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "frm_263b89271001l7czBq65IQfa9z",
+      "sessionID": "ses_d9c476db9ffePbwl6diQPRSJ2T",
+      "title": "elicitor is requesting input",
+      "metadata": {
+        "kind": "mcp-elicitation",
+        "server": "elicitor",
+        "message": "More input"
+      },
+      "fields": [
+        {
+          "key": "answer",
+          "title": "answer",
+          "required": true,
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "frm_263b8929d001uS99Tu3nUYliY7",
       "sessionID": "global",
       "title": "elicitor is requesting input",
       "metadata": {
@@ -1161,26 +1233,8 @@
       ]
     },
     {
-      "id": "frm_1da994fe80012siqAnXOnT2iuZ",
-      "sessionID": "global",
-      "title": "elicitor is requesting input",
-      "metadata": {
-        "kind": "mcp-elicitation",
-        "server": "elicitor",
-        "elicitationID": "05324565-5354-406a-a676-6fd65bcf900f",
-        "message": "Authorize"
-      },
-      "fields": [
-        {
-          "key": "elicitation",
-          "type": "external",
-          "url": "http://127.0.0.1:1/authorize"
-        }
-      ]
-    },
-    {
-      "id": "frm_1da99510e0016n5ZDKGCP2K7Ja",
-      "sessionID": "global",
+      "id": "frm_263b8943f001Cdv4Ct3u4E3lpW",
+      "sessionID": "ses_d9c476be6ffd6R2OxcDOCNf6T6",
       "title": "elicitor is requesting input",
       "metadata": {
         "kind": "mcp-elicitation",
@@ -1196,5 +1250,124 @@
         }
       ]
     }
-  ]
+  ],
+  "sessions": [
+    {
+      "id": "ses_d9c476c0bffePAZtOBbAQrlV2w",
+      "projectID": "3369e89ee0e4b368104bf542c1827666a7766f6b",
+      "agent": "build",
+      "model": {
+        "id": "m",
+        "providerID": "codepuppy",
+        "variant": "default"
+      },
+      "cost": 0,
+      "tokens": {
+        "input": 0,
+        "output": 0,
+        "reasoning": 0,
+        "cache": {
+          "read": 0,
+          "write": 0
+        }
+      },
+      "outcome": "succeeded",
+      "time": {
+        "created": 1796969370613,
+        "updated": 1796969370935,
+        "busy": 1796969370616,
+        "idle": 1796969370936
+      },
+      "title": "⏱ 自动化 · 无人值守证据",
+      "metadata": {
+        "codepuppyDefaultAgent": "build",
+        "codepuppyOutputStyle": null
+      },
+      "location": {
+        "directory": "/private/var/folders/9m/lxt29cf574n04rxx3t6s3gs00000gn/T/cp-test-YKJ546/tmp/cp-engine-sandbox-gte6as/projects/unattended-1"
+      }
+    },
+    {
+      "id": "ses_d9c476be6ffd6R2OxcDOCNf6T6",
+      "parentID": "ses_d9c476c0bffePAZtOBbAQrlV2w",
+      "projectID": "3369e89ee0e4b368104bf542c1827666a7766f6b",
+      "agent": "general",
+      "model": {
+        "id": "m",
+        "providerID": "codepuppy",
+        "variant": "default"
+      },
+      "cost": 0,
+      "tokens": {
+        "input": 0,
+        "output": 0,
+        "reasoning": 0,
+        "cache": {
+          "read": 0,
+          "write": 0
+        }
+      },
+      "outcome": "succeeded",
+      "time": {
+        "created": 1796969370650,
+        "updated": 1796969370910,
+        "busy": 1796969370654,
+        "idle": 1796969370911
+      },
+      "title": "子任务补充信息",
+      "metadata": {
+        "codepuppyDefaultAgent": "build",
+        "codepuppyOutputStyle": null
+      },
+      "location": {
+        "directory": "/private/var/folders/9m/lxt29cf574n04rxx3t6s3gs00000gn/T/cp-test-YKJ546/tmp/cp-engine-sandbox-gte6as/projects/unattended-1"
+      }
+    },
+    {
+      "id": "ses_d9c477192ffe5fiNN0hmGjsGd6",
+      "projectID": "3369e89ee0e4b368104bf542c1827666a7766f6b",
+      "agent": "build",
+      "model": {
+        "id": "m",
+        "providerID": "codepuppy",
+        "variant": "default"
+      },
+      "cost": 0,
+      "tokens": {
+        "input": 0,
+        "output": 0,
+        "reasoning": 0,
+        "cache": {
+          "read": 0,
+          "write": 0
+        }
+      },
+      "outcome": "succeeded",
+      "time": {
+        "created": 1796969369198,
+        "updated": 1796969369482,
+        "busy": 1796969369201,
+        "idle": 1796969369484
+      },
+      "title": "⏱ 自动化 · 无人值守证据",
+      "metadata": {
+        "codepuppyDefaultAgent": "build",
+        "codepuppyOutputStyle": null
+      },
+      "location": {
+        "directory": "/private/var/folders/9m/lxt29cf574n04rxx3t6s3gs00000gn/T/cp-test-YKJ546/tmp/cp-engine-sandbox-gte6as/projects/unattended-1"
+      }
+    }
+  ],
+  "ownershipProvenance": {
+    "command": "cd packages/ui-mac && bun test ./src/main/unattended-run.engine.cases.ts",
+    "selection": "真实消息中的 assistant 与 idle;真实 form.created 表单；sessions 仅保留表单轮询用到的根/子会话原始记录",
+    "sourceHashes": {
+      "packages/ext/src/policy/gate.ts": "a97252b34799d8fd1b12c930bb5dbbc233168ca5cfbd14609083dda0f33cbba7",
+      "packages/ext/src/policy/index.ts": "c42f7c4abaaf484838c1f7bfda62125a56e9c76a29968645a8ad5f23f40a9337",
+      "packages/ext/src/policy/display.ts": "cf7256bc81ae9ad2356e239c16901c1284a98e08b635e2db24c58b4ffce51801",
+      "packages/ui-mac/src/main/automation-scheduler.ts": "698cb2b57c0be33699ddb2c1454c18e169ef278c668fda26a4ff9c1f7b902cc5",
+      "packages/ui-mac/src/main/automation-elicitation.ts": "71e7f41e3c17de750b2457064559b6bb09b6d7addf2e848dbb23f919e9c86764"
+    }
+  }
 }

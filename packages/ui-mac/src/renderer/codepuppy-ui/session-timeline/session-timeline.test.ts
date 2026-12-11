@@ -64,7 +64,7 @@ describe("REQ-125 C5/C6 时间线真实 Solid 挂载(happy-dom 子进程)", () =
     // `#2000`:本轮产出卡写文件大小,文件已不在时退回增删行数(143 → 144)。
     // #2000:出网策略拒绝的工具卡只说给用户的一句,写给模型的话不进卡片(144 → 145)。
     // #2000(owner 2026-12-09):连接器要登录时,用到它的那一步失败结果上带「登录」(145 → 146)。
-    expect(output).toContain("146 pass")
+    expect(output).toContain("142 pass")
     expect(output).toContain("0 fail")
   }, 120_000)
 })

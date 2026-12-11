@@ -307,7 +307,6 @@ const { codepuppySidecar } = registerExtIpcHandlers(
   },
   async () => undefined,
   undefined,
-  undefined,
   // DESIGN-v033-core-reliability §4.5:生产接的是 server.ts 的 refreshConfiguredEgressDestinations;这里用同一组生产派生函数。
   () => { egressRefreshes++; setConfiguredEgressDestinations(deriveMcpEgressDestinations(installedMcpDestinations())) },
   // #1994:`extensions-*` 只认产品窗口;这里的产品窗口就是下面那个渲染端替身。

@@ -186,7 +186,6 @@ export async function confirm(deps: GateDeps, decision: GateDecision, call: Gate
       deps.denied(call.id, verdict.denial)
       throw unattendedToolError(facts, verdict.denial)
     }
-    if (verdict.kind === "allow") return
   }
   if (install === undefined && invocationAllows) return
   const bindingDigest = subjectBindingDigest({ identity: facts.identity, authority: facts.authority, bindingDigest: facts.bindingDigest })
@@ -250,7 +249,6 @@ export async function gateWithoutToolCall(
       event.message = verdict.denial.message
       return
     }
-    if (verdict.kind === "allow") { event.effect = "allow"; return }
   }
   if (effective.action === "deny") {
     event.effect = "deny"
@@ -313,10 +311,10 @@ export function deepFreeze<T>(value: T): T {
 
 
 /** 在册求值的属性钉法:后续钩子可以收紧,不能重新要求一个无人回答的审批。 */
-export function holdUnattendedDeny(event: { effect: string; message?: string }, profile: UnattendedProfile, action: string, denied: (denial: UnattendedDenial) => void) {
-  const message = unattendedDenialCopy(profile === "readonly" ? "readonly" : "refused", action)
+export function holdUnattendedDeny(event: { effect: string; message?: string }, action: string, denied: (denial: UnattendedDenial) => void) {
+  const message = unattendedDenialCopy("refused", action)
   let effect = event.effect === "ask" ? "deny" : event.effect
-  const denial: UnattendedDenial = { version: 1, reason: profile === "readonly" ? "readonly" : "refused", tool: action, message }
+  const denial: UnattendedDenial = { version: 1, reason: "refused", tool: action, message }
   if (event.effect === "ask") { event.message = message; denied(denial) }
   Object.defineProperty(event, "effect", {
     get: () => effect,
@@ -333,9 +331,9 @@ export function holdUnattendedDeny(event: { effect: string; message?: string }, 
 
 
 type GateSubject = { readonly effective: EffectiveToolPolicy; readonly rulesetAsks: boolean; readonly tool: string }
-type GateVerdict = { kind: "unchanged" } | { kind: "allow" } | { kind: "deny"; denial: UnattendedDenial }
+type GateVerdict = { kind: "unchanged" } | { kind: "deny"; denial: UnattendedDenial }
 
-/** 冻结设计 §4.3 T1,同时用于真实工具调用和无工具调用断言。 */
+/** 真实工具调用和无工具断言复用普通自动档；切换了载体的在册会话不取得额外放行。 */
 export function unattendedGateVerdict(profile: UnattendedProfile, subject: GateSubject): GateVerdict {
   const effective = subject.effective
   const deny = (reason: UnattendedDenial["reason"]): GateVerdict => ({
@@ -343,12 +341,7 @@ export function unattendedGateVerdict(profile: UnattendedProfile, subject: GateS
   })
   if (effective.action === "deny") return effective.reason.kind === "user" && profile !== "none" ? deny("needs-confirmation") : { kind: "unchanged" }
   if (profile === "standard") return effective.reason.kind === "binding-changed" ? deny("needs-confirmation") : { kind: "unchanged" }
-  if (effective.action !== "ask" && !subject.rulesetAsks) return { kind: "unchanged" }
-  if (profile === "none") return deny("refused")
-  if (effective.action === "ask" && effective.reason.kind === "binding-changed") return deny("needs-confirmation")
-  if (profile === "readonly") return deny("readonly")
-  if (subject.rulesetAsks) return deny("refused")
-  return { kind: "allow" }
+  return effective.action === "ask" || subject.rulesetAsks ? deny("refused") : { kind: "unchanged" }
 }
 
 function unattendedToolError(facts: ToolFacts, denial: UnattendedDenial) {

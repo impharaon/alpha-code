@@ -40,7 +40,6 @@ import { ConfigNormalize } from "@opencode/core/config/normalize"
 import { CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID } from "../shared/codepuppy-config"
 import {
   ECOSYSTEM_COMPATIBILITY_PLUGIN,
-  AUTOMATION_SELF_MODIFYING_TOOLS,
   ENGINE_EXPERIMENTAL_FLAGS,
   UPSTREAM_ONLY_PLUGINS,
   injectCodePuppyConfig,
@@ -230,9 +229,9 @@ function assertInjectedFacts(content: string, userDataPath: string): void {
   // 白名单里的每个 id 必须真有节点定义,否则白名单是空头支票。
   expect(Object.keys(config.providers ?? {})).toEqual(expect.arrayContaining(["codepuppy", "deepseek-byok"]))
   expect(Object.keys(config.agents ?? {})).toEqual(
-    expect.arrayContaining(["codepuppy-automation", "codepuppy-readonly", "codepuppy-automation-standard", "codepuppy-ask", "codepuppy-unsandboxed"]),
+    expect.arrayContaining(["codepuppy-readonly", "codepuppy-ask", "codepuppy-unsandboxed"]),
   )
-  for (const agent of ["codepuppy-ask", "codepuppy-automation", "codepuppy-automation-standard"])
+  for (const agent of ["codepuppy-ask"])
     expect(allows(config.agents?.[agent]?.permissions, "tool-policy-default")).toBe("ask")
   // A6:BYOK 密钥以 {file:} ref 进 content,明文永不进;平台 provider 只带非凭据占位值(REQ-236 `#1562`)。
   expect(config.providers!.codepuppy.settings!.apiKey).toBe(PLATFORM_API_KEY_PLACEHOLDER)
@@ -356,7 +355,7 @@ describe("injectCodePuppyConfig —— 注入组合体的执行级闸门(#607)",
     doc.killSwitch = true
     const { config } = inject(EXT_DIR)
     const rulesets = [config.permissions ?? [], ...Object.values(config.agents ?? {}).map((agent) => agent.permissions ?? [])]
-    expect(rulesets.length).toBeGreaterThan(4)
+    expect(rulesets.length).toBe(4)
     for (const ruleset of rulesets) expect(() => Schema.decodeUnknownSync(Permission.Ruleset)(ruleset)).not.toThrow()
     const actions = rulesets.flat().map((rule) => rule.action)
     for (const legacy of ["bash", "task", "apply_patch"]) expect(actions).not.toContain(legacy)
@@ -378,18 +377,11 @@ describe("injectCodePuppyConfig —— 注入组合体的执行级闸门(#607)",
     expect([...UPSTREAM_ONLY_PLUGINS]).toEqual([...providers, ModelsDevPlugin.id, WellKnownPlugin.Plugin.id, BrowserPlugin.id, SkillPlugin.Plugin.id])
   })
 
-  // #1994 §4.1.2: the two unattended agents refuse the rehomed self-modifying tools (core schedule/check.ts FORBIDDEN_CODE_TOOLS);
-  // the read-only listings stay. Judged by core's own evaluate (wildcards, last match wins).
-  test("#1994: unattended agents refuse the rehomed self-modifying tools; the interactive ones do not", () => {
+  test("定时任务复用 build,不注入额外自动化助手", () => {
     const agents = inject(EXT_DIR).config.agents ?? {}
-    const effect = (agent: string, action: string) => Permission.evaluate(action, "*", (agents[agent]?.permissions ?? []) as never).effect
-    for (const agent of ["codepuppy-automation", "codepuppy-automation-standard"]) {
-      for (const tool of AUTOMATION_SELF_MODIFYING_TOOLS.filter((tool) => tool !== "codepuppy_worktree_remove")) expect([agent, tool, effect(agent, tool)]).toEqual([agent, tool, "deny"])
-      for (const tool of ["codepuppy_schedule_list", "codepuppy_worktree_list", "codepuppy_models"]) expect(effect(agent, tool)).not.toBe("deny")
-    }
-    // worktree_remove asks for `edit` (upstream options.permission): the read-only tier denies it, the writable tier allows editing.
-    expect(effect("codepuppy-automation", "edit")).toBe("deny")
-    expect(effect("codepuppy-ask", "codepuppy_session_move")).not.toBe("deny")
+    expect(Object.keys(agents)).toEqual(expect.arrayContaining(["codepuppy-readonly", "codepuppy-ask", "codepuppy-unsandboxed"]))
+    expect(agents["codepuppy-automation"]).toBeUndefined()
+    expect(agents["codepuppy-automation-standard"]).toBeUndefined()
   })
 
   test("OOR-1 / U1:五个实验开关显式写值 —— todo 开,其余四个关", () => {
@@ -445,19 +437,12 @@ describe("injectCodePuppyConfig —— 注入组合体的执行级闸门(#607)",
 
   test("`#1698` R6:CODEPUPPY_AUTOMATION_DISABLE / CODEPUPPY_READONLY_DISABLE(文档 switches)置位 ⇒ 对应助手不写;CODEPUPPY_IDENTITY_DISABLE / CODEPUPPY_BEHAVIOR_DISABLE ⇒ 对应说明文件不进 instructions(前两个此前被 sidecar 白名单丢掉,导出了也不生效)", () => {
     const base = inject(EXT_DIR).config
-    const automation = ["codepuppy-automation", "codepuppy-automation-standard"]
-    for (const name of [...automation, "codepuppy-readonly"]) expect(Object.keys(base.agents ?? {})).toContain(name)
+    expect(Object.keys(base.agents ?? {})).toContain("codepuppy-readonly")
     const instructions = (config: Injected) => ((config as { instructions?: string[] }).instructions ?? []).map((file) => path.basename(file))
     expect(instructions(base)).toEqual(expect.arrayContaining(["codepuppy-identity.md", "codepuppy-behavior.md"]))
-    setSwitch("automationDisabled")
-    const noAutomation = inject(EXT_DIR).config
-    for (const name of automation) expect(Object.keys(noAutomation.agents ?? {})).not.toContain(name)
-    expect(Object.keys(noAutomation.agents ?? {})).toContain("codepuppy-readonly")
-    doc.switches = {}
     setSwitch("readonlyDisabled")
     const noReadonly = inject(EXT_DIR).config
     expect(Object.keys(noReadonly.agents ?? {})).not.toContain("codepuppy-readonly")
-    expect(Object.keys(noReadonly.agents ?? {})).toEqual(expect.arrayContaining(automation))
     doc.switches = {}
     setSwitch("identityDisabled")
     expect(instructions(inject(EXT_DIR).config)).not.toContain("codepuppy-identity.md")
@@ -791,13 +776,13 @@ describe("`#1381` 远程 MCP 从真源注入;codepuppy.jsonc 与用户全局里�
 })
 
 
-test("interactive env read rules preserve automation denies", () => {
+test("交互档允许脱敏 env 读取，退役的自动化档不再注入", () => {
   givenLoggedInWithByok()
   const { config } = inject(EXT_DIR)
   for (const name of ["codepuppy-readonly", "codepuppy-ask"])
     expect(config.agents?.[name]?.permissions?.filter((rule) => rule.action === "read" && rule.resource.includes(".env"))).toEqual([])
   for (const name of ["codepuppy-automation", "codepuppy-automation-standard"])
-    expect(config.agents?.[name]?.permissions).toContainEqual({ action: "read", resource: "*.env*", effect: "deny" })
+    expect(config.agents?.[name]).toBeUndefined()
 })
 
 test("unsandboxed agent permits interactive external and env access, retains doom protection and hub read authority", () => {

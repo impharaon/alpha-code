@@ -1,12 +1,7 @@
 import { Schema } from "effect"
 
-/** 自动化载体和档位的唯一权威。 */
-export const AUTOMATION_PROFILES = {
-  "codepuppy-automation": "readonly",
-  "codepuppy-automation-standard": "standard",
-} as const satisfies Record<string, "readonly" | "standard">
-export type AutomationAgentID = keyof typeof AUTOMATION_PROFILES
-export type UnattendedProfile = (typeof AUTOMATION_PROFILES)[AutomationAgentID] | "none"
+/** 无人值守运行沿用 build;none 表示登记后切换了载体。 */
+export type UnattendedProfile = "standard" | "none"
 
 export const UNATTENDED_DENIAL_KEY = "codepuppyUnattendedDenial"
 export const UnattendedDenial = Schema.Struct({

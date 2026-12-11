@@ -77,13 +77,13 @@ const freshSession = async () => (await client.session.create({ location: { dire
 describe("OpenCode 2 上的「发一条、等跑完、拿回复」", () => {
   test("成功:返回模型这一轮说的话", async () => {
     model.status = 200
-    expect(await promptAndWait(client, { sessionID: await freshSession(), text: "hello" })).toBe(REPLY)
+    expect(await promptAndWait(client, { sessionID: await freshSession(), text: "hello" }, undefined, async () => false)).toBe(REPLY)
   }, 60_000)
 
   test("模型 400:抛错,原因来自引擎记下的失败", async () => {
     model.status = 400
     try {
-      await expect(promptAndWait(client, { sessionID: await freshSession(), text: "hello" })).rejects.toThrow(/engine turn failed/)
+      await expect(promptAndWait(client, { sessionID: await freshSession(), text: "hello" }, undefined, async () => false)).rejects.toThrow(/engine turn failed/)
     } finally {
       model.status = 200
     }

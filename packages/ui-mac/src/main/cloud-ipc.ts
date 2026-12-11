@@ -1,3 +1,4 @@
+import { scheduler } from "node:timers/promises"
 import type { EnginePurpose } from "../shared/host-code"
 import { createMainVideoService } from "./codepuppy-video-cloud"
 import { dispatchVideoUpload } from "./codepuppy-video-transport"
@@ -130,6 +131,31 @@ function afterRunSaved(directory: string, runId: string, saved: CloudRunManifest
   // #1551:面板据它提示「有一次新的云任务结果已回到本地」—— 列表 / 下载 / 登记有任何失败都不是这句话。
   if (saved.failures.length > 0) return
   broadcast("cloud-run-saved", { directory, runId })
+}
+
+/** 等该会话及其子会话派发的云任务交付、回流受理完成。 */
+export async function waitForSessionCloudRuns(client: import("./engine-client").EngineClient, sessionID: string, signal?: AbortSignal) {
+  let waited = false
+  const parents = new Map<string, string | undefined>()
+  async function belongs(candidate: string) {
+    const seen = new Set<string>()
+    while (!seen.has(candidate)) {
+      if (candidate === sessionID) return true
+      seen.add(candidate)
+      if (!parents.has(candidate)) parents.set(candidate, (await client.session.get({ sessionID: candidate }, { signal })).parentID)
+      const parent = parents.get(candidate)
+      if (!parent) return false
+      candidate = parent
+    }
+    return false
+  }
+  while (true) {
+    signal?.throwIfAborted()
+    const pending = await Promise.all(tracker.pendingSessions().map(belongs))
+    if (!pending.some(Boolean)) return waited
+    waited = true
+    await scheduler.wait(250, { signal })
+  }
 }
 
 let pendingStore: CloudRunTrackerDeps["pending"] | undefined

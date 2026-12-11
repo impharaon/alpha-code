@@ -5249,15 +5249,13 @@ describe("#1588 AC5 用户消息脚注:第一方模式写档名与色点,自建�
     })
   }
 
-  test("build / codepuppy-unsandboxed / codepuppy-ask / codepuppy-readonly / plan / codepuppy-automation(-standard) → 档名 + 色点;未知 agent 原样", async () => {
+  test("build / codepuppy-unsandboxed / codepuppy-ask / codepuppy-readonly / plan → 档名 + 色点;未知 agent 原样", async () => {
     const agents = [
       "build",
       "codepuppy-unsandboxed",
       "codepuppy-ask",
       "codepuppy-readonly",
       "plan",
-      "codepuppy-automation",
-      "codepuppy-automation-standard",
       "my-helper",
       "constructor",
     ]
@@ -5275,8 +5273,6 @@ describe("#1588 AC5 用户消息脚注:第一方模式写档名与色点,自建�
       { head: "请求审批", tier: "ask" },
       { head: "只读", tier: "readonly" },
       { head: "计划", tier: "plan" },
-      { head: "自动化任务", tier: "automation" },
-      { head: "自动化任务", tier: "automation" },
       { head: "发往 my-helper", tier: null },
       { head: "发往 constructor", tier: null },
     ])
@@ -5371,8 +5367,6 @@ describe("#1649 对话小字", () => {
     ["codepuppy-ask", "请求审批"], ["alpha-ask", "请求审批"],
     ["codepuppy-readonly", "只读"], ["alpha-readonly", "只读"],
     ["plan", "计划"],
-    ["codepuppy-automation", "自动化任务"], ["alpha-automation", "自动化任务"],
-    ["codepuppy-automation-standard", "自动化任务"], ["alpha-automation-standard", "自动化任务"],
     ["my-helper", "my-helper"], ["alpha-my-helper", "alpha-my-helper"],
   ]) {
     test(`#1649 ${agent === label ? "AC2 自建助手保留原名" : "AC1 新旧第一方档名"}: ${agent} 用户小字与回答脚注一致`, async () => {

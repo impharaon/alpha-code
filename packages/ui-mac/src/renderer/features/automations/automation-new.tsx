@@ -1,3 +1,4 @@
+import { composerModel } from "../../codepuppy-ui/composer-state"
 // 新建自动化(#shell-automations「新建」帧):一句话描述即可创建 —— 句子里认出的时间直接变成下面可改的「时间」一行;
 // 模板一点就填好一句;「接下来」列出接下来三次运行;取消 / 创建在右下。
 import { createMemo, createSignal, For, onCleanup, Show } from "solid-js"
@@ -27,13 +28,13 @@ const templates = (): Template[] => [
 /** AI 识别出的名称、周期与指令(只对识别时那一句有效;句子一改就作废)。 */
 type Recognized = { forText: string; name: string; prompt: string; schedule: AutomationTask["schedule"] }
 
-export function AutomationNewForm(props: { onCreated: (id: string) => void; onCancel: () => void }) {
+export function AutomationNewForm(props: { projectDir?: string; onCreated: (id: string) => void; onCancel: () => void }) {
   const [auth, setAuth] = createSignal<AuthState>({ status: "logged-out", mode: "byok" })
   onCleanup(subscribeAuthState(setAuth))
 
   const [text, setText] = createSignal("")
   const [templateName, setTemplateName] = createSignal<string>()
-  const [draft, setDraft] = createSignal<PlanDraft>({ plan: DEFAULT_PLAN, execution: "local", projectDir: "", notify: true })
+  const [draft, setDraft] = createSignal<PlanDraft>({ plan: DEFAULT_PLAN, execution: "local", projectDir: props.projectDir ?? "", notify: true })
   const [recognized, setRecognized] = createSignal<Recognized>()
   const [recognizing, setRecognizing] = createSignal(false)
   const [error, setError] = createSignal("")
@@ -101,7 +102,7 @@ export function AutomationNewForm(props: { onCreated: (id: string) => void; onCa
       name: name.trim(),
       nlText: text().trim(),
       schedule: scheduleFromPlan(value.plan),
-      target: { projectDir: value.projectDir },
+      target: { projectDir: value.projectDir, ...(composerModel() ? { model: `${composerModel()!.providerID}/${composerModel()!.id}` } : {}) },
       prompt: prompt.trim(),
       execution: value.execution,
       budget: { maxDurationMin: AUTOMATION_DEFAULTS.maxDurationMin },

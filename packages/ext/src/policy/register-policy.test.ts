@@ -1958,18 +1958,17 @@ describe("safe file tools", () => {
     expect(failure(missing)?.message).toContain("File not found:")
   }))
 
-  for (const registered of [false, true]) it.live(`automation protected reads retain their original deny (${registered})`, () => Effect.gen(function* () {
+  for (const registered of [false, true]) it.live(`unattended build uses the same masked protected read (${registered})`, () => Effect.gen(function* () {
     const location = yield* Location.Service
-    fs.writeFileSync(path.join(location.directory, ".env"), `KEY=${randomUUID()}\n`)
+    fs.writeFileSync(path.join(location.directory, ".env"), `TOKEN=fixture-unattended-secret\n`)
     const unattended = createUnattendedState()
-    const { session } = yield* setup({ internal: [ReadTool.Plugin], records: NEUTRAL, unattended, inside: async (ctx) => {
-      await ctx.agent.transform((editor: import("@opencode/plugin/promise/agent").AgentEditor) => editor.update("codepuppy-automation" as never, (draft) => { draft.permissions.push(ALLOW_ALL, { action: "read", resource: "*.env*", effect: "deny" }) }))
-    } })
-    if (registered) unattended.install(buildUnattendedLive({ seq: 1, nonce: "fixture", sessions: [{ sessionID: session.id, promptID: "msg_automation", agent: "codepuppy-automation" }] }))
-    const result = yield* (yield* (yield* Tool.Service).snapshot([ALLOW_ALL])).execute({ sessionID: session.id, agent: "codepuppy-automation", messageID: "msg_automation", call: { type: "tool-call", id: "read_automation", name: "read", input: { path: ".env" } } } as never).pipe(Effect.exit)
-    expect(Exit.isFailure(result)).toBe(true)
+    const { session } = yield* setup({ internal: [ReadTool.Plugin], records: NEUTRAL, unattended })
+    if (registered) unattended.install(buildUnattendedLive({ seq: 1, nonce: "fixture", sessions: [{ sessionID: session.id, promptID: "msg_automation", agent: "build" }] }))
+    const result = yield* (yield* (yield* Tool.Service).snapshot([ALLOW_ALL])).execute({ sessionID: session.id, agent: "build", messageID: "msg_automation", call: { type: "tool-call", id: "read_automation", name: "read", input: { path: ".env" } } } as never).pipe(Effect.exit)
+    expect(Exit.isSuccess(result)).toBe(true)
     expect(yield* (yield* Permission.Service).list()).toEqual([])
-    expect(JSON.stringify(result)).not.toContain("KEY=[REDACTED]")
+    expect(JSON.stringify(result)).toContain("TOKEN=[REDACTED]")
+    expect(JSON.stringify(result)).not.toContain("fixture-unattended-secret")
   }))
 
   it.live("paginated env views preserve long multiline slots and external aliases", () => Effect.gen(function* () {
@@ -3089,7 +3088,7 @@ describe("#2000 software installs ask once in 自动; a saved grant answers them
   // C1 review round 1: main runs a global install outside the fence only with this call's approval (install-approval.ts): the
   // policy hands it over for a card the user answers and for a saved 「始终允许」, never for a call nobody was asked about — an
   // unattended run in 自动 (owner 2026-12-09: automations run in 自动; nobody is there to answer a card, so it keeps the fence).
-  it.live("C1 review an install's approval reaches main from an answered card or a saved grant, never from an unattended run", () =>
+  it.live("C1 review an install's approval reaches main from a card or saved grant, including unattended build", () =>
     Effect.gen(function* () {
       const { takeInstallApproval } = yield* Effect.promise(() => import("./install-approval"))
       fs.rmSync(rulesFile(), { force: true })
@@ -3127,7 +3126,7 @@ describe("#2000 software installs ask once in 自动; a saved grant answers them
         unattended.install(buildUnattendedLive({ seq: 1, nonce: "fixture", sessions: [{ sessionID: automated.id, promptID: "msg_automation", agent: "build" }] }))
         yield* assertShell(automated.id, "call_unattended", ["pipx install cowsay==6.1"], ["pipx install *"], "msg_automation")
         expect(yield* (yield* Permission.Service).list()).toEqual([])
-        expect(approval(automated.id, "call_unattended", "msg_automation")).toEqual([])
+        expect(approval(automated.id, "call_unattended", "msg_automation")).toEqual([["pipx", "install", "cowsay==6.1"]])
       } finally {
         fs.rmSync(rulesFile(), { force: true })
       }

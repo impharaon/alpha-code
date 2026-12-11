@@ -5,7 +5,7 @@ summary: 桌面主进程记着「此刻正在跑的无人值守会话」(本地�
 kind: tech-design
 status: approved
 spec: SPEC-unattended-run-permissions
-spec_version: 2
+spec_version: 5
 review:
   rounds: 3           # R1 Codex gpt-6.1-sol xhigh 会话 01a1d2c7,审 46ce5f39f6,BLOCK 1+6;R2 会话 01a1d2de,审 3b94f766ea,BLOCK 1+2;R3 会话 01a1d2ec,审 c815d4c620,BLOCK 1+3;处置见 §10
   reviewed_sha: "c815d4c620"
@@ -18,6 +18,26 @@ review_after: 2027-05-13
 # DESIGN-unattended-run-permissions｜没人在场的任务不再空等批准 技术设计
 
 本文只写决定:契约、落点、失败处理、裁决。改哪些文件、提交顺序与测试归实现会话的 plan.md。§3、§7 已退役,编号不复用。
+
+## 0. 现行实施增量（规格 v5 / 0.3.7 Slice C2）
+
+依据本轮 IMPLEMENT 交接；产品授权和原话见 [规格 v5](spec.md)。本节替代下方旧设计中对应机制；其余历史审查与来源保留。
+
+- `index.ts` 将调度器和解析入口接到主 `serverReady`，按目标目录在主引擎调用 `createManagedMcpConvergence`；删除第二引擎所有者和重复 Hub sidecar。`server.ts` 在 interactive 连接上发布/确认无人值守名单。
+- 调度器建会话固定 `agent: "build"`，保留 `target.model`，每轮附两行无人值守说明；不注入专用自动化 agent 或 shell 黑名单。
+- `unattendedProfile` 沿 `parentID` 查主进程名单；并发交互会话不命中。权限 evaluate 先执行正常 build 路径与持久规则，最后将剩余 ask 钉为立即拒绝；每次询问和助手发起安装继续要求先配置允许条件。
+- 启用任务目录经 `userOpened.register` 登记，并在执行前 await `grantWrite`。出网活动沿同一会话谱系取得 allow；密钥安全视图、视频能力与交互 build 同源。
+- `watchAutomationElicitations` 轮询 250ms，只取消归属于根会话或后代的 MCP 表单，忽略 global、归属不明及并发交互表单。
+- 本地 FIFO 一次执行一项，Map 合并同任务的排队触发；唤醒只补当前周期。取消 daily cap、5 分钟下限与失败熔断。运行期间的新触发可保留一个待执行项。
+- 成功路径不读取拒绝投影；失败路径仍保留具名原因。`promptAndWait` 等待运行中的后台作业及云任务交付/回流，随后读取最终回合消息。
+- 宿主代码重载在进入重启队列前等待自动化空闲，不阻塞账号切换或手动重启。主引擎退出/停止先 abort 当前任务，释放队列并保存失败记录。
+- 运行目标为 `local-session / interactive`；左栏过滤自动化标题，运行详情仍通过主引擎打开会话。无旧记录迁移。
+
+### 实施核实的待上游 seam
+
+真实并发引擎回归发现：同一连接上的旧协议 `elicitation/create` 无请求关联时，`core/src/mcp/client.ts` 将多个调用会话归为 `ambiguous`，`mcp/index.ts` 将其表单发布到 `global`。main 无法从该表单证明所属任务；取消它违反交互会话隔离，不取消则无人值守调用继续等待。当前实现严格保留 global 表单。需要 orchestrator 处分 MCP 请求归属/连接归属契约；本轮没有扩展 core 授权，也没有绕过归属判断。证据为 `unattended-run.engine.cases.ts` 的同主引擎并发回归。
+
+## 历史设计与审查记录（被上节替代的条款不再生效）
 
 ## 1. 基线
 

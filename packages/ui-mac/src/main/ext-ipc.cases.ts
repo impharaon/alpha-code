@@ -87,7 +87,7 @@ describe("plugin folder picker — CODEPUPPY_OPEN_DIR (#1850)", () => {
   test("#1994 extensions-* handlers reject a subframe, a non-product window and an unwired product check", async () => {
     initCodePuppyEnvironment({ userDataPath, isPackaged: false, channel: "dev", appDataDir: userDataPath })
     ledger = packageStoreFixture(userDataPath)
-    registerExtIpcHandlers(userDataPath, "dev", async () => { throw new Error("no engine in this unit") }, join(userDataPath, "home"), undefined, async () => undefined, undefined, undefined, undefined, (id) => id === 1)
+    registerExtIpcHandlers(userDataPath, "dev", async () => { throw new Error("no engine in this unit") }, join(userDataPath, "home"), undefined, async () => undefined, undefined, undefined, (id) => id === 1)
     const channels = [...handlers.keys()].filter((channel) => channel.startsWith("extensions-"))
     expect(channels.length).toBeGreaterThanOrEqual(10)
     const main = {}

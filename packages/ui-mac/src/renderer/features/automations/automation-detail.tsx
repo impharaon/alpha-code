@@ -2,7 +2,7 @@
 // 立即运行 / 停止本次、更多(删除);下面三个关键数字;页签 运行记录 / 任务内容 / 设置。设置与任务内容逐行自动保存,
 // 行尾显示保存中 / 已保存 / 没保存成功(带重试)。
 import { createEffect, createMemo, createSignal, on, onCleanup, Show } from "solid-js"
-import { AUTOMATION_DEFAULTS, automationRunBlockCopy, type AutomationEdit, type AutomationRunRecord } from "../../../shared/automation-types"
+import { automationRunBlockCopy, type AutomationEdit, type AutomationRunRecord } from "../../../shared/automation-types"
 import type { AuthState } from "../../../preload/types"
 import { subscribeAuthState } from "../../auth-recovery"
 import { recordWorkspaceOpen } from "../../codepuppy-ui/workspace-writable"
@@ -321,7 +321,7 @@ export function AutomationDetail(props: { task: ListedTask; onDeleted: () => voi
     <Show
       when={task().running}
       fallback={
-        <Tooltip content={cloud() ? t("codepuppy.auto.runNowLocalHint") : t("codepuppy.auto.runNowHint", { cap: AUTOMATION_DEFAULTS.dailyRunCap })}>
+        <Tooltip content={cloud() ? t("codepuppy.auto.runNowLocalHint") : t("codepuppy.auto.runNowHint")}>
           <Button size="sm" variant="secondary" icon="play" loading={starting()} data-automation-run-now={task().id} onClick={runNow}>
             {cloud() ? t("codepuppy.auto.runNowLocal") : t("codepuppy.auto.runNow")}
           </Button>

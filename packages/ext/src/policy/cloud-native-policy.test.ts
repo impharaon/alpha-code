@@ -41,7 +41,7 @@ describe("P3 无人值守判定不读档位豁免", () => {
   for (const name of ["cloud_dispatch", "cloud_image_generate", "cloud_status", "cloud_account_status"])
     test(name, () => {
       const subject = { effective: effective(name), rulesetAsks: false, tool: name }
-      expect(unattendedGateVerdict("readonly", subject)).toMatchObject({ kind: "deny", denial: { reason: "readonly" } })
+      expect(unattendedGateVerdict("none", subject)).toMatchObject({ kind: "deny", denial: { reason: "refused" } })
       expect(unattendedGateVerdict("standard", subject)).toEqual({ kind: "unchanged" })
     })
 })

@@ -7,7 +7,7 @@ import { AutomationDetail } from "./automation-detail"
 import { AutomationNewForm } from "./automation-new"
 import "./automations-page.css"
 
-export function AutomationsPage() {
+export function AutomationsPage(props: { projectDir?: string }) {
   onCleanup(watchAutomations())
   const view = createMemo(() => resolveAutomationView(automationList.tasks(), automationList.status() === "loading"))
   const taskId = () => {
@@ -37,7 +37,7 @@ export function AutomationsPage() {
       <div class="cp-auto-page" role="region" data-top-level-page="automation" aria-label="自动化" ref={(element) => (pageRoot = element)}>
         <Switch>
           <Match when={view()?.kind === "new"}>
-            <AutomationNewForm onCreated={(id) => showAutomation({ kind: "task", id })} onCancel={cancelNew} />
+            <AutomationNewForm projectDir={props.projectDir} onCreated={(id) => showAutomation({ kind: "task", id })} onCancel={cancelNew} />
           </Match>
           <Match when={taskId()} keyed>
             {(id) => (

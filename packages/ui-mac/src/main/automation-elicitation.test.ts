@@ -11,6 +11,8 @@ const logging = await import("./logging")
 const directory = "/workspace/有空格 的项目"
 // form.created 的真实 form/URL 输入,由真实 SDK 请求经过引擎生成,不是手写表单替身。
 const forms = fixture.forms as unknown as FormInfo[]
+const sessions = fixture.sessions
+const sessionID = forms[0]!.sessionID
 const warnings: unknown[][] = []
 let restore: () => void
 beforeEach(() => {
@@ -31,7 +33,7 @@ async function until(condition: () => boolean) {
   while (!condition()) await setImmediate()
 }
 
-test("最不利轮询相位仍在虚拟 250 ms 取消表单,global 请求带项目位置", async () => {
+test("最不利轮询相位仍在虚拟 250 ms 取消表单,有归属的请求带项目位置", async () => {
   let present = false
   let listed = 0
   let cancelled = 0
@@ -50,7 +52,7 @@ test("最不利轮询相位仍在虚拟 250 ms 取消表单,global 请求带项�
     present = false
     return new Response(null, { status: 204 })
   }) as typeof fetch)
-  const watcher = watchAutomationElicitations(client, directory)
+  const watcher = watchAutomationElicitations(client, directory, sessionID)
   await until(() => vi.getTimerCount() === 1)
   present = true
   vi.advanceTimersByTime(249)
@@ -64,35 +66,40 @@ test("最不利轮询相位仍在虚拟 250 ms 取消表单,global 请求带项�
   const list = requests.find((request) => request.method === "GET")!
   expect(new URL(list.url).searchParams.get("location[directory]")).toBe(directory)
   const cancel = requests.find((request) => request.method === "DELETE")!
-  expect(new URL(cancel.url).pathname).toBe(`/api/session/global/form/${forms[0]!.id}`)
+  expect(new URL(cancel.url).pathname).toBe(`/api/session/${sessionID}/form/${forms[0]!.id}`)
   expect(cancel.headers.get("x-opencode-directory")).toBe(encodeURIComponent(directory))
   await watcher.stop()
   expect(vi.getTimerCount()).toBe(0)
 })
 
-test("已有表单立即取消;多表单与重复 id 不产生重叠轮询或重复取消", async () => {
+test("子会话表单立即取消，交互/global 表单保留；重复 id 不重复取消", async () => {
+  const child = forms.find(form => sessions.some(session => session.id === form.sessionID && session.parentID))!
+  const owner = sessions.find(session => session.id === child.sessionID)!.parentID!
   let lists = 0
   const waiting: Array<ReturnType<typeof Promise.withResolvers<Response>>> = []
   const client = engineClient({ url: "http://127.0.0.1:1", password: null }, (async (
     input: string | URL | Request,
     init?: RequestInit,
   ) => {
+    if (init?.method === "GET" && new URL(String(input)).pathname.includes("/api/session/")) {
+      return Response.json({ data: sessions.find(session => new URL(String(input)).pathname.endsWith(session.id)) })
+    }
     if (init?.method === "GET") {
       lists++
       return Response.json({
         location: { directory },
-        data: [forms[0], forms[0], forms[1], { ...forms[2], metadata: { kind: "other" } }],
+        data: [child, child, forms[0], forms.find(form => form.sessionID === "global"), { ...forms[2], metadata: { kind: "other" } }],
       })
     }
     const reply = Promise.withResolvers<Response>()
     waiting.push(reply)
     return reply.promise
   }) as typeof fetch)
-  const watcher = watchAutomationElicitations(client, directory)
-  await until(() => waiting.length === 2)
+  const watcher = watchAutomationElicitations(client, directory, owner)
+  await until(() => waiting.length === 1)
   vi.advanceTimersByTime(1000)
   expect(lists).toBe(1)
-  expect(waiting).toHaveLength(2)
+  expect(waiting).toHaveLength(1)
   for (const reply of waiting) reply.resolve(new Response(null, { status: 204 }))
   await until(() => watcher.connector === "elicitor")
   await watcher.stop()
@@ -111,7 +118,7 @@ test("取消的已结束/不存在竞争忽略,其它失败只日志且不伪造
       init?.method === "GET"
         ? Response.json({ location: { directory }, data: [forms[0]] })
         : Response.json({ _tag: tag, id: forms[0]!.id, message: "fixture settled" }, { status })) as typeof fetch)
-    const watcher = watchAutomationElicitations(client, directory)
+    const watcher = watchAutomationElicitations(client, directory, sessionID)
     await until(() => vi.getTimerCount() === 1)
     expect(watcher.connector).toBeUndefined()
     expect(warnings).toHaveLength(status === 500 ? 1 : 0)
@@ -132,7 +139,7 @@ test("停止会中断在途列表请求,之后不会再访问引擎或挂到任�
       init?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true }),
     )
   }) as typeof fetch)
-  const watcher = watchAutomationElicitations(client, directory)
+  const watcher = watchAutomationElicitations(client, directory, sessionID)
   await entered.promise
   await watcher.stop()
   vi.advanceTimersByTime(10_000)
@@ -153,7 +160,7 @@ test("停止同样收妥在途取消,不把已结束运行的响应带到下一�
       init?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true }),
     )
   }) as typeof fetch)
-  const watcher = watchAutomationElicitations(client, directory)
+  const watcher = watchAutomationElicitations(client, directory, sessionID)
   await entered.promise
   await watcher.stop()
   expect(watcher.connector).toBeUndefined()

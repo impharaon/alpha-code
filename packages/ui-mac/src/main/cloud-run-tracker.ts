@@ -311,6 +311,9 @@ export function createCloudRunTracker(deps: CloudRunTrackerDeps) {
   }
 
   return {
+    pendingSessions() {
+      return [...new Set([...inflight.keys()].flatMap(key => states.get(key)?.sessionID ? [states.get(key)!.sessionID!] : []).concat(awaitingRuns().map(run => run.sessionID)))]
+    },
     /** 开始(或加入在途的)交付。origin 只由已受理的第一方 dispatch 传入;先写者胜。 */
     track(input: { directory: string; runId: string; origin?: CloudRunOrigin }) {
       if (input.origin) {

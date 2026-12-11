@@ -296,3 +296,18 @@ R4 修正回执:
 - 已核:Codex(GPT-6),核对 r4 指定输入 `64a8355ee4` 与本轮两个测试修复提交。已知装配失败均已修复;整体回执为 PARTIAL,core 15 条双树同红的冻结语义/未接管上游测试冲突仍待编排器明确处置,不将它们改成放行项,也不把整包失败报为全绿。网络项沿派发 b 类原处置,不新增待办机制。
 - 已定勿重开:#1713 的策略删除、#1699 的已审权限与消息/shell 边界、#1698 的启动文档/R33、#1700 的字段和适配器合同均不改。没有新增生产限制、启动值、依赖、takeover 或协议转换。下一步:编排器处置 core 四个文件的 15 条基线失败后再决定 full gate。本轮没有 push/PR,没有运行 gate/bin/check。
 - 偏离与范围:冲突外必要测试文件为 ext-project-adopt(旧锚)、permission-mount-ratchet(真实测试宿主扫描范围及回归)、cloud-websearch-kill(缺 stub)、PermissionDialog(JUnit 标题编码);均由本轮装配验证直接证明,理由与结果见上。登记只同步计数器测得的 1 行;业务回执只续记本 plan,索引由 generator 检查。本轮约 63 分钟(03:25–04:28 UTC),含 ui-mac 两轮完整运行约 34.6 分钟,没有扩大到 core 冻结行为或上游测试接管。无新增 OPTIONAL 或设计限制提案。
+
+
+## 0.3.7 Slice C2：单主引擎真实自动档
+
+- 依据：本轮 r1 增量交接，SSO 消费 alpha-web `85b0011`；定时任务消费规格 v5 与本轮冻结实施决定。
+- 核对：Phase: IMPLEMENT；Codex / GPT-6，按交接直接实施。
+- 顺序：提交 4 同步 refresh-token SSO；提交 5 收口正常 build 权限、谱系、脱敏/视频/出网；提交 6 移除第二引擎和专用 agent，接主引擎、目录授权、FIFO/唤醒、表单隔离与会话列表。
+- 文件：交接中列出的 main/ext 模块及既有测试；同调用链补充 `cloud-run-tracker.ts`（后台云工作等待）、`shared/automation-*`（退役限额/熔断）、`windows.ts`（移除第二连接）、`shell/app-shell.tsx`（传当前目录）、schema 拒绝合同及 agent 文字库存消费者。不改包依赖。
+- 风险与证明：并发交互表单隔离用真实主引擎运行验证；已保存权限用真实权限服务验证；FIFO、停止/重启和空闲等待由既有执行入口验证；后台 shell 与云交付使用各自所有者的检查；agent 退役由配置注入及搜网/感知 parity 检查。
+- 验证：仅相关测试与 `affected-tests --list` 选中集合（并发≤2），交回前一次 `bin/check --static`。详细命令与退出码见执行回执。
+- 偏离：无新产品决定；为完成已授权 AC 同步上述必要消费者，未迁移旧任务/记录。历史计划保留为实施来源。
+
+- 实证阻点：并发旧协议 MCP 表单被 core 标成 global，不能在 main 安全归属；保留具名失败回归，交 orchestrator 决定 MCP seam 的最小修正，不增加目录级取消或第二引擎。
+
+- 同调用链补充：`shell/root.tsx` 使用主引擎已有 server key 打开运行记录，避免把主引擎再登记成“后台自动化”HTTP 连接；`renderer/i18n/{zh,en}.ts` 移除运行按钮对每日上限的承诺；配置/时间线/启动记录快照与测试的 agent 清单随退役同步。

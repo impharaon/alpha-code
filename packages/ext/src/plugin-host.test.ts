@@ -47,9 +47,9 @@ import type { Plugin } from "@opencode/plugin"
 import { subscribeDocumentChecks } from "./document-check"
 import type { DeferredDocumentCheck, DocumentHost } from "../../util/src/codepuppy-document"
 import { codepuppyOfficeInstallCommand } from "../../ui-mac/src/shared/office-advisories"
-import CodePuppyExt, { PROCESS_STATE_KEY } from "./plugin"
+import CodePuppyExt, { PROCESS_STATE_KEY, processState } from "./plugin"
 import { codePuppyWebSearchFailureOf } from "./exa-websearch"
-import { buildHubInstallReply, buildHubInstallSubjectReply, buildHubRequestReply, buildHubViewReply, buildSourcesSearchReply } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
+import { buildUnattendedLive, buildHubInstallReply, buildHubInstallSubjectReply, buildHubRequestReply, buildHubViewReply, buildSourcesSearchReply } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
 import type { InstallSubjectV1 } from "../../ui-mac/src/main/plugin-sources"
 import { activate, it, packageIt, recordingMcp } from "./plugin-host.harness"
 import { testEffect } from "../../core/test/lib/effect.ts"
@@ -632,7 +632,7 @@ const hubHost = (options: { manifest: boolean }) =>
       id: "test.injected-tier-agents",
       async setup(context) {
         await context.agent.transform((editor) => {
-          for (const [id, effect] of [["build", "allow"], ["codepuppy-ask", "ask"], ["codepuppy-automation-standard", "ask"]] as const)
+          for (const [id, effect] of [["build", "allow"], ["codepuppy-ask", "ask"]] as const)
             editor.update(id as never, (item) => void item.permissions.push({ action: "*", resource: "*", effect: "allow" } as never, { action: "tool-policy-default", resource: "*", effect } as never))
         })
       },
@@ -741,10 +741,12 @@ itWithPermission.live("I-10 an assistant install asks once in every interactive 
   expect(installs).toHaveLength(3)
 
   // 自动化(无人在场)agent:照现有规则直接停下并写明原因,不出卡、不提交
-  const automation = yield* hubInstall("codepuppy-automation-standard")
+  const automated = yield* (yield* Sessions.Service).create({ location: { directory: (yield* Location.Service).directory }, agent: "build" } as never)
+  processState().hubBridge.unattended.install(buildUnattendedLive({ seq: 1, nonce: "install", sessions: [{ sessionID: automated.id, agent: "build", promptID: "msg_prompt" }] }))
+  const automation = yield* hubInstall("build", "once", "codepuppy_hub_install", { id: "mcp:github" }, automated.id)
   expect(automation.asks).toEqual([])
   expect(Exit.isFailure(automation.exit)).toBe(true)
-  expect(JSON.stringify(automation.exit)).toContain("Permission denied: codepuppy_hub_install")
+  expect(JSON.stringify(automation.exit)).toContain("始终允许")
 
   // #1994 R-4:main 核实不了的编号不拒绝 —— 照样出这一张卡,只是不写名称与来源(时间线显示「来源待核实」);拒绝 ⇒ 不提交
   const unknown = yield* hubInstall("build", "reject", "codepuppy_hub_install", { id: "cand_never_searched" })
@@ -1774,10 +1776,12 @@ itWithPermission.live("D3/I-10 installing the user's own plugin asks once in eve
   expect(ask.asks[0]!.metadata.codepuppyHub).toBeUndefined()
   expect(Exit.isSuccess(ask.exit)).toBe(true)
   expect(installs).toHaveLength(2)
-  const automation = yield* hubInstall("codepuppy-automation-standard", "once", "codepuppy_hub_create", input)
+  const automated = yield* (yield* Sessions.Service).create({ location: { directory: (yield* Location.Service).directory }, agent: "build" } as never)
+  processState().hubBridge.unattended.install(buildUnattendedLive({ seq: 1, nonce: "create", sessions: [{ sessionID: automated.id, agent: "build", promptID: "msg_prompt" }] }))
+  const automation = yield* hubInstall("build", "once", "codepuppy_hub_create", input, automated.id)
   expect(automation.asks).toEqual([])
   expect(Exit.isFailure(automation.exit)).toBe(true)
-  expect(JSON.stringify(automation.exit)).toContain("Permission denied: codepuppy_hub_create")
+  expect(JSON.stringify(automation.exit)).toContain("始终允许")
   // #1994 AC-03:没名字的草稿在出卡之前就被拒 —— 失败照样带上 Code Puppy 的来源快照(卡片写得出工具与来源)
   const unnamed = yield* hubInstall("build", "once", "codepuppy_hub_create", { ...input, name: " " })
   expect(unnamed.asks).toEqual([])
@@ -3927,8 +3931,8 @@ packageIt.live("an unattended real session keeps native elicitation cancellation
     const ext = yield* activateExtUntilFinished
     const sessions = yield* Sessions.Service
     const location = yield* Location.Service
-    const session = yield* sessions.create({ location: { directory: location.directory }, title: "Unattended elicitation", agent: "codepuppy-automation-standard", model: { providerID: "test", id: "picked" } } as never)
-    hubBridge.unattended.install(buildUnattendedLive({ seq: 1, nonce: "r17-elicitation", sessions: [{ sessionID: session.id, agent: "codepuppy-automation-standard", promptID: "msg_unattended_elicitation" }] }))
+    const session = yield* sessions.create({ location: { directory: location.directory }, title: "Unattended elicitation", agent: "build", model: { providerID: "test", id: "picked" } } as never)
+    hubBridge.unattended.install(buildUnattendedLive({ seq: 1, nonce: "r17-elicitation", sessions: [{ sessionID: session.id, agent: "build", promptID: "msg_unattended_elicitation" }] }))
     const mcp = yield* Mcp.Service
     const forms = yield* Form.Service
     yield* mcp.add("unattended-elicitation", new ConfigMCP.Local({ type: "local", protocol: "legacy", command: [process.execPath, join(import.meta.dir, "../../core/test/fixture/codepuppy-mcp-startup-stdio.ts")] }))

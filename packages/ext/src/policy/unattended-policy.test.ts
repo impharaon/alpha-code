@@ -1,3 +1,5 @@
+import { createCapabilityPolicyStore, capabilityRulesFile } from "../../../ui-mac/src/main/capability-policy-store"
+import { tryCodePuppyBootstrap } from "../../../util/src/codepuppy-bootstrap"
 // #1699:真实权限服务、Promise 适配器与执行链;逻辑时钟不前进,Asked 事件与结局竞争。
 import { canonicalJsonDigest } from "./store"
 import { expect } from "bun:test"
@@ -167,7 +169,7 @@ const setup = (
         })
         .pipe(Effect.exit)
     const immediate = (operation = execute()) => Effect.raceFirst(operation, Deferred.await(asked))
-    return { session, agent, counts, execute, immediate, store, snapshot, state, asked }
+    return { session, agent, counts, execute, immediate, store, snapshot, state, asked, account }
   })
 
 for (const ask of [false, true])
@@ -229,6 +231,22 @@ it.effect("Code Mode 子调用的第一条拒绝补在外层成功终态上", ()
     expect(Exit.isSuccess(result)).toBe(true)
     expect(result.value.metadata?.[UNATTENDED_DENIAL_KEY]).toMatchObject({ reason: "refused", tool: "mcp:unattended:code_write" })
     expect(host.counts.writes).toBe(0)
+  }),
+)
+
+it.effect("无人值守 build 的软件安装沿用已保存的始终允许，未授权命令立即拒绝", () =>
+  Effect.gen(function* () {
+    const host = yield* setup("standard")
+    const file = capabilityRulesFile(tryCodePuppyBootstrap()!.paths.userData)
+    const grants = createCapabilityPolicyStore({ file, account: () => host.account })
+    yield* Effect.promise(() => grants.add({ kind: "user", workspaceKey: "user-global" }, [{ action: "shell", resource: "npm install -g fixture-approved-package" }]))
+    const permission = yield* Permission.Service
+    for (const [command, allowed] of [["npm install -g fixture-approved-package", true], ["npm install -g fixture-unapproved-package", false]] as const) {
+      const result = yield* host.immediate(permission.assert({ sessionID: host.session.id, action: "shell", resources: [command], save: [command], metadata: {} }).pipe(Effect.exit))
+      expect(result).not.toBe("asked")
+      expect(Exit.isSuccess(result)).toBe(allowed)
+    }
+    expect(yield* permission.list()).toEqual([])
   }),
 )
 
@@ -386,7 +404,7 @@ it.effect("T1 allow 对无工具调用的原始 ask 与直接 return 不等价",
 // (embedded engine + packages/ext/dist/server.js): a policy-disabled tool came back as type "unknown" with no
 // codepuppyDisplay, where the source layout gives "tool.execution" with it.
 for (const layout of ["source", "separately bundled"] as const)
-  for (const denial of ["policy-disabled", "unattended readonly"] as const)
+  for (const denial of ["policy-disabled", "unattended switched agent"] as const)
     it.effect(`${layout} ext: the ${denial} denial reaches the engine as tool.execution with its metadata`, () =>
       Effect.gen(function* () {
         const gate = layout === "source" ? { ...sourceGate, createToolPolicyStore } : yield* Effect.promise(separatelyBundledExtPolicy)
@@ -397,7 +415,7 @@ for (const layout of ["source", "separately bundled"] as const)
         if (denial === "policy-disabled") yield* Effect.promise(() => store.setRecord({ selector: { level: "tool", canonical: "plugin::gated" }, state: "disabled" }))
         const deps = {
           protectedRoots: undefined as never,
-          profile: async () => (denial === "unattended readonly" ? ("readonly" as const) : undefined),
+          profile: async () => (denial === "unattended switched agent" ? ("none" as const) : undefined),
           denied: () => {},
           store,
           facts: async () => facts as never,
@@ -430,6 +448,6 @@ for (const layout of ["source", "separately bundled"] as const)
         const failure = Cause.squash((result as { cause: never }).cause) as InstanceType<typeof Tool.Error>
         expect(toSessionError(failure).type).toBe("tool.execution")
         expect(failure.metadata?.codepuppyDisplay).toMatchObject({ identity: facts.identity })
-        if (denial === "unattended readonly") expect(failure.metadata?.[UNATTENDED_DENIAL_KEY]).toMatchObject({ version: 1, reason: "readonly", tool: "gated" })
+        if (denial === "unattended switched agent") expect(failure.metadata?.[UNATTENDED_DENIAL_KEY]).toMatchObject({ version: 1, reason: "refused", tool: "gated" })
       }),
     )

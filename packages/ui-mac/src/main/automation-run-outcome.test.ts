@@ -17,21 +17,21 @@ const samples = fixture.examples as unknown as Array<{
 const sample = (scenario: string) => samples.find((item) => item.scenario === scenario)!
 
 test("真实直接拒绝与 Code Mode completed 的拒绝都能投影,正常成功不误报", () => {
-  expect(firstAutomationDenial(sample("default").messages, "standard")).toBeUndefined()
-  expect(firstAutomationDenial(sample("ask").messages, "standard")).toBeUndefined()
-  expect(firstAutomationDenial(sample("readonly").messages, "readonly")).toMatchObject({ reason: "readonly", tool: "echo", message: "这个任务是只读档,不能使用「echo」。" })
-  expect(firstAutomationDenial(sample("binding").messages, "standard")?.message).toContain("到 设置 → 工具 处理后")
+  expect(firstAutomationDenial(sample("default").messages)).toBeUndefined()
+  expect(firstAutomationDenial(sample("ask").messages)).toBeUndefined()
+  expect(firstAutomationDenial(sample("readonly").messages)).toMatchObject({ reason: "readonly", tool: "echo", message: "这个任务是只读档,不能使用「echo」。" })
+  expect(firstAutomationDenial(sample("binding").messages)?.message).toContain("到 设置 → 工具 处理后")
   for (const scenario of ["env", "subagent", "outside"])
-    expect(firstAutomationDenial(sample(scenario).messages, "standard")).toEqual({
+    expect(firstAutomationDenial(sample(scenario).messages)).toEqual({
       version: 1,
       reason: "refused",
       tool: scenario === "subagent" ? "subagent" : "read",
-      message: `自动化任务不能使用「${scenario === "subagent" ? "subagent" : "read"}」做这一步。`,
+      message: expect.stringContaining("始终允许"),
     })
 })
 
 test("按调用时间取第一条,坏 metadata 和非终态不会冒充拒绝", () => {
-  expect(firstAutomationDenial([...sample("binding").messages, ...sample("readonly").messages], "standard")?.message).toBe(
+  expect(firstAutomationDenial([...sample("binding").messages, ...sample("readonly").messages])?.message).toBe(
     "这个任务是只读档,不能使用「echo」。",
   )
   const messages = structuredClone(sample("readonly").messages)
@@ -41,7 +41,7 @@ test("按调用时间取第一条,坏 metadata 和非终态不会冒充拒绝", 
         if (part.type !== "tool" || part.state.status !== "completed") continue
         part.state.metadata = { codepuppyUnattendedDenial: { version: 99 } }
       }
-  expect(firstAutomationDenial(messages, "readonly")).toBeUndefined()
+  expect(firstAutomationDenial(messages)).toBeUndefined()
 })
 
 test("全量读取跟随真实游标,第二页不带 order,早期拒绝不会被 50 条回复窗口漏掉", async () => {
@@ -58,7 +58,7 @@ test("全量读取跟随真实游标,第二页不带 order,早期拒绝不会被
       return Response.json({ message: "Cursor cannot be combined with order" }, { status: 400 })
     return Response.json(pages[queries.length - 1])
   }) as typeof fetch)
-  expect((await readAutomationDenial(client, "ses_fixture", "standard"))?.message).toContain("「echo」需要你先确认")
+  expect((await readAutomationDenial(client, "ses_fixture"))?.message).toContain("「echo」需要你先确认")
   expect(queries).toHaveLength(3)
   expect(queries[0]!.get("order")).toBe("asc")
   expect(queries[1]!.get("cursor")).toBe(sample("default").cursor.next)
@@ -75,7 +75,7 @@ test("读取消息失败只记日志,不替运行编造拒绝", async () => {
     const client = engineClient({ url: "http://127.0.0.1:1", password: null }, (async () => {
       throw new Error("fixture read unavailable")
     }) as typeof fetch)
-    expect(await readAutomationDenial(client, "ses_fixture", "standard")).toBeUndefined()
+    expect(await readAutomationDenial(client, "ses_fixture")).toBeUndefined()
     expect(warnings).toHaveLength(1)
   } finally {
     logger.mockRestore()
@@ -97,7 +97,7 @@ test("投影沿用任务中断信号,在途读取不会拖过任务期限", asyn
         init?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true }),
       )
     }) as typeof fetch)
-    const result = readAutomationDenial(client, "ses_fixture", "standard", controller.signal)
+    const result = readAutomationDenial(client, "ses_fixture", controller.signal)
     await entered.promise
     controller.abort()
     expect(await result).toBeUndefined()

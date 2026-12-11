@@ -403,7 +403,7 @@ export const dict = {
   "codepuppy.auto.parseErrBlocked": "The content didn't pass the safety review",
   "codepuppy.auto.runNow": "Run now",
   "codepuppy.auto.runNowBusy": "Running…",
-  "codepuppy.auto.runNowHint": "Runs once; counts toward the daily limit of {{cap}}",
+  "codepuppy.auto.runNowHint": "Join the queue and run in order",
   "codepuppy.auto.runNowLocal": "Test run on this computer",
   "codepuppy.auto.runNowLocalHint": "Runs once on this computer; the cloud schedule is unchanged",
   "codepuppy.auto.runNowFailed": "Couldn't run",

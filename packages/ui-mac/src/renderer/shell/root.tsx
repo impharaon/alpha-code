@@ -256,12 +256,11 @@ function RouteOutlet(props: { render: (route: Accessor<Route>) => JSX.Element })
   onCleanup(
     registerAutomationRunOpener((connection, sessionID) => {
       setShellMode("chat")
-      const conn = { type: "http" as const, http: { url: connection.url }, displayName: "后台自动化" }
-      const key = ServerConnection.key(conn)
+      const key = connection.serverKey as typeof server.key
       const href = hrefFor.session(key, sessionID)
       if (key === server.key) return navigate(href)
       handOffRoute(key, href)
-      server.add(conn)
+      server.setActive(key)
     }),
   )
   const route = createMemo<Route | undefined>((previous) => {

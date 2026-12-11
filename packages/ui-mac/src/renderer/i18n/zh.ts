@@ -397,7 +397,7 @@ export const dict = {
   "codepuppy.auto.parseErrBlocked": "内容未通过安全审核",
   "codepuppy.auto.runNow": "立即运行",
   "codepuppy.auto.runNowBusy": "运行中…",
-  "codepuppy.auto.runNowHint": "跑一次，计入每日 {{cap}} 次上限",
+  "codepuppy.auto.runNowHint": "加入队列，按顺序运行",
   "codepuppy.auto.runNowLocal": "在本机试跑",
   "codepuppy.auto.runNowLocalHint": "在本机跑一次，不改云端排程",
   "codepuppy.auto.runNowFailed": "没能运行",

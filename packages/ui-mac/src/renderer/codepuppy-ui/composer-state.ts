@@ -37,7 +37,7 @@ export const PERM_MODES: readonly PermMode[] = ["readonly", "ask", "allow", "uns
 
 /** alpha 内部 agent —— 永不出现在任何用户可见选择列表(用户报障 2026-07-07:「为什么会出现这个」)。
  *  它们仍可被程序化 prompt(调度器/只读档/请求审批档),隐藏只影响列表。 */
-export const INTERNAL_AGENTS = new Set(["codepuppy-automation", "codepuppy-automation-standard", READONLY_AGENT, ASK_AGENT, UNSANDBOXED_AGENT])
+export const INTERNAL_AGENTS = new Set([READONLY_AGENT, ASK_AGENT, UNSANDBOXED_AGENT])
 
 /* #652:会话档位推送账本(recordPushedAgent / pushedAgentFor / DEFAULT_AGENT)随 v2 durable
  * 发送一起退役。它只为「v2 引擎无 per-prompt agent、档位是会话级属性」而存在:composer 发送前

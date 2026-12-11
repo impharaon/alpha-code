@@ -145,7 +145,6 @@ export function registerExtIpcHandlers(
   homeDir: string = homedir(),
   officialRuntime: { stop(): Promise<void>; refresh(): Promise<boolean> } | undefined,
   projectConfigView: (directory: string) => Promise<ProjectConfigView | undefined>,
-  awaitAutomation: () => Promise<EngineConnection> = () => Promise.reject(Error("runtime-unavailable")),
   /** #1897(ADR-055):原生云工具在 main 的执行面与就绪态(cloud-ipc,main/index.ts 接线);缺席 ⇒ not-authenticated / logged-out。 */
   cloud?: Parameters<typeof createCodePuppySidecarHost>[0]["cloud"],
   /** DESIGN-v033-core-reliability §4.5(#1919):托管 MCP 收敛之前热替换出网放行集(server.ts,main/index.ts 接线;失败即清空)。 */
@@ -304,7 +303,6 @@ const reloads = createReloadCoordinator({
     onChange: notifyHubViewChanged,
   })
 
-const automationReloads = createReloadCoordinator({ log: line => getLogger()?.log(line), onChange: () => {} })
 
 const hostCodeDefinitions = () => packagesStoreForRead(userDataPath)?.read(db => JSON.stringify(db.prepare("SELECT p.pkg,p.manifest_digest,p.desired_state,c.entry_id,c.enabled,c.tripped_at,c.runtime_digest FROM packages p JOIN components c ON c.pkg = p.pkg WHERE c.kind = 'opencode-plugin' ORDER BY p.pkg,c.entry_id").all()))
 let previousHostCodeDefinitions = hostCodeDefinitions()
@@ -333,7 +331,6 @@ setPackagesReload(scope => {
   const target = scope === "global" ? "global" as const : { directory: scope.project }
   if (hostCodeChanged) reloads.request({ origin: "host-code", scope: "global", items, reason: "host code changed" })
   else if (delta.rebuild) reloads.request({ origin: "ledger-commit", scope: target, items, reason: "package ledger committed" })
-  if (delta.rebuild) automationReloads.request({ origin: "ledger-commit", scope: target, items, reason: "package ledger committed" })
   notifyHubViewChanged()
 })
 
@@ -1169,18 +1166,6 @@ const sidecarHostDeps: Parameters<typeof createCodePuppySidecarHost>[0] = {
     ...(cloud ? { cloud } : {}),
   }
 const codepuppySidecarHost = createCodePuppySidecarHost(sidecarHostDeps)
-const automationSidecar = createCodePuppySidecarHost({ ...sidecarHostDeps,
-  view: createHubViewService({ ...hubViewDeps, awaitServer: awaitAutomation, projectMcpState: (name, directory) => probeProjectMcpActivation(name, directory, awaitAutomation) }),
-  requests: createHubRequestStages({ log: line => getLogger()?.warn(line), onChange: () => {} }),
-  reloads: automationReloads,
-  video: async request => {
-    const referencePath = request.action === "start" || request.action === "prepare" ? await verifyVideoCall(request, engineClient(await awaitAutomation()), videoCacheRoot("automation")) : undefined
-    const { handleVideoCloudRequest } = await import("./cloud-ipc")
-    return handleVideoCloudRequest(request, referencePath, "automation")
-  },
-  videoDisconnected: async () => { const { disconnectVideoCloud } = await import("./cloud-ipc"); await disconnectVideoCloud("automation") },
-  languageStatusChanged: () => {},
-})
 
 const codepuppySidecar = {
     ...codepuppySidecarHost,
@@ -1413,9 +1398,8 @@ ipcMain.handle("extensions-diagnostics", productHandler((_event: IpcMainInvokeEv
   const reloadModelCatalog = () => {
     const request = { origin: "model-catalog" as const, scope: "global" as const, items: [], reason: "model catalog updated" }
     reloads.request(request)
-    automationReloads.request(request)
   }
-  return { ledgerReady, recordDiagnostic, codepuppySidecar, automationSidecar, pluginSources, installFromSource, resolvePackageDeclarationsV1, resolveEffectiveCatalog, connectorWorkspace, reloadModelCatalog }
+  return { ledgerReady, recordDiagnostic, codepuppySidecar, pluginSources, installFromSource, resolvePackageDeclarationsV1, resolveEffectiveCatalog, connectorWorkspace, reloadModelCatalog }
 }
 
 /** #1994 R1 #4:产品窗口的主框架才算可信的调用方(与 ipc.ts 的 appRenderer 同一判据)。 */

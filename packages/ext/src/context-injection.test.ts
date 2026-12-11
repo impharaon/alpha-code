@@ -1085,7 +1085,7 @@ describe("③f agent 通路:登记形状 + 判官 explainAgentText", () => {
       withPrompt += 1
     }
     // 两种形状都真的在场(否则上面某一支是死代码,判官对那一支从没被证明过)
-    expect(withPrompt).toBeGreaterThanOrEqual(3)
+    expect(withPrompt).toBe(1)
     expect(withoutPrompt).toBeGreaterThanOrEqual(1)
     // 所有字两两不同(否则「集合相等」可能是同一段字登记了多次)
     const texts = UI_MAC_AGENT_NAMES.flatMap((n) => {

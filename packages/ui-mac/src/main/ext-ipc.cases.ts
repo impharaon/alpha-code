@@ -1,5 +1,5 @@
 import { packageStoreFixture } from "../../test-component/package-store-fixture"
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test"
 import { EventEmitter } from "node:events"
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -102,6 +102,27 @@ describe("plugin folder picker — CODEPUPPY_OPEN_DIR (#1850)", () => {
     handlers.clear()
     registerExtIpcHandlers(userDataPath, "dev", async () => { throw new Error("no engine in this unit") }, join(userDataPath, "home"), undefined, async () => undefined)
     await expect(Promise.resolve(handlers.get("extensions-status")!(product))).rejects.toThrow("untrusted sender")
+  })
+
+  test("hub view returns local facts while remote catalog refresh is still pending", async () => {
+    initCodePuppyEnvironment({ userDataPath, isPackaged: false, channel: "dev", appDataDir: userDataPath })
+    ledger = packageStoreFixture(userDataPath)
+    const remote = await import("./remote-catalog")
+    let release!: (value: import("./remote-catalog").RemoteCatalogResult) => void
+    let reads = 0
+    const refresh = spyOn(remote, "refreshRemoteCatalog").mockImplementation(() => {
+      reads++
+      return new Promise(resolve => { release = resolve })
+    })
+    try {
+      registerExtIpcHandlers(userDataPath, "dev", async () => { throw new Error("no engine in this unit") }, join(userDataPath, "home"), undefined, async () => undefined)
+      const result = await handlers.get("ext-hub-view")!({ sender: { id: 1 } })
+      expect(result).toMatchObject({ rows: expect.any(Array) })
+      expect(reads).toBe(1)
+    } finally {
+      release?.({ source: "none", error: "offline", reasonClass: "availability" })
+      refresh.mockRestore()
+    }
   })
 
   test("development: the variable short-circuits the dialog (control)", async () => {

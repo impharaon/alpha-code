@@ -321,7 +321,7 @@ const directory = join(root, "workspace")
 test("#1529 I4:同一目录,定制中心(IPC)与 agent(parentPort)读到逐行同档同原因", async () => {
   const hubView = handlers.get("ext-hub-view")
   if (!hubView) throw new Error("ext-hub-view handler was not registered")
-  const fromHub = (await hubView({ sender: { id: 1 } }, directory)) as { rows: Array<Record<string, unknown>> }
+  await hubView({ sender: { id: 1 } }, directory) // Start the nonblocking catalog refresh.
   const replies: Array<Record<string, unknown>> = []
   expect(
     codepuppySidecar.receive(
@@ -334,6 +334,8 @@ test("#1529 I4:同一目录,定制中心(IPC)与 agent(parentPort)读到逐行�
   for (let i = 0; i < 100 && replies.length === 0; i++) await new Promise((resolve) => setTimeout(resolve, 20))
   const reply = replies[0] as { id: number; view?: { rows: Array<Record<string, unknown>> } }
   expect(reply.id).toBe(41)
+  // Compare both readers after that background catalog update, at the same local snapshot.
+  const fromHub = (await hubView({ sender: { id: 1 } }, directory)) as { rows: Array<Record<string, unknown>> }
   const strip = (rows: Array<Record<string, unknown>>) => rows.map(({ agentNote: _note, ...rest }) => rest)
   expect(strip(reply.view!.rows)).toEqual(strip(fromHub.rows))
   const installed = fromHub.rows.find((row) => row.id === entry.id && row.scope === "global")

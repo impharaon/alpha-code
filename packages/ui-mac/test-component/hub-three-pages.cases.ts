@@ -2338,7 +2338,7 @@ test("#2000 the management page header carries the word, host, source and a 测�
     expect(q('[data-detail-tab="tools"] [data-tools-row="mcp:context7:get-library-docs"]')).toBeNull()
     // 没有调用记录:本周调用(连同七天走势)/ 平均用时 / 最近使用都不显示,工具表也没有「本周调用」一列(不拿 0 或「—」占位);
     // 工具数照清单显示。
-    await waitFor(() => expect(engine.calls.slice(engineCallsBefore).some((item) => item.path === "/api/session")).toBe(true))
+    expect(engine.calls.slice(engineCallsBefore).some((item) => item.path === "/api/session")).toBe(false)
     await new Promise((resolve) => setTimeout(resolve, 30))
     expect(qa("[data-detail-figures] dt").map((node) => node.textContent)).toEqual(["工具"])
     expect(q('[data-detail-figure="tools"]')?.textContent).toBe("2")
@@ -2385,9 +2385,10 @@ test("#2000 the connector's 工具 page is a table with 风险 from the server's
     service("context7", [tool("context7", "get-library-docs", { readOnlyHint: true })]),
   ] }
   const writes: unknown[] = []
+  const writeScopes: unknown[] = []
   const api = window.api as unknown as { toolPolicy: unknown }
   const previous = api.toolPolicy
-  api.toolPolicy = { inventory: async () => ({ ok: true as const, inventory: structuredClone(inventory), capabilities: [] }), setRecord: async (input: { record: unknown }) => { writes.push(input.record); return { ok: true } }, removeRecord: async () => ({ ok: true }), reset: async () => ({ ok: true }) }
+  api.toolPolicy = { inventory: async () => ({ ok: true as const, inventory: structuredClone(inventory), capabilities: [] }), setRecord: async (input: { record: unknown; scope?: unknown }) => { writeScopes.push(input.scope); writes.push(input.record); return { ok: true } }, removeRecord: async () => ({ ok: true }), reset: async () => ({ ok: true }) }
   // 引擎里存着的调用:两段对话,夹着别的连接器与内置工具的调用(不该出现)。新的那段在昨天和三天前的中午,旧的那段在八天前
   // (不在本周)。时刻都按本地日期定,七天走势每格是几次就是确定的。
   const now = Date.now()
@@ -2419,6 +2420,15 @@ test("#2000 the connector's 工具 page is a table with 风险 from the server's
     expect(qa('[data-package-detail] [role="tab"]').map((node) => node.textContent)).toEqual(["工具", "设置", "调用记录"])
     // 工具:一张表,只列这个连接器自己的工具;风险按提示,没提示的不标。
     await waitFor(() => expect(qa('[data-detail-tab="tools"] table.ui-table [data-tools-row]').map((node) => node.textContent)).toEqual(["create_issue", "delete_repo", "get_me", "列出仓库"]))
+    expect(qa("[data-detail-figures] dt").map((node) => node.textContent)).toEqual(["工具"])
+    const showTab = (label: string) => {
+      const node = qa('[data-package-detail] [role="tab"]').find(item => item.textContent === label)!
+      for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) node.dispatchEvent(new MouseEvent(type, { bubbles: true, button: 0 }))
+    }
+    showTab("调用记录")
+    await waitFor(() => expect(q('[data-detail-figure="week"]')?.textContent).toBe("3"))
+    showTab("工具")
+    await waitFor(() => expect(q('[data-detail-tab="tools"] [data-tools-row]')).toBeInstanceOf(HTMLElement))
     // 工具数(这个连接器自己的四个)/ 本周调用与七天走势(最早的在前,今天在最后)/ 平均用时(本周做完的那几次)/ 最近使用;
     // 工具表多一列本周调用(八天前那次不算)。
     await waitFor(() => expect(qa("[data-detail-figures] dt").map((node) => node.textContent)).toEqual(["工具", "本周调用", "平均用时", "最近使用"]))
@@ -2439,6 +2449,7 @@ test("#2000 the connector's 工具 page is a table with 风险 from the server's
     await waitFor(() => expect(qa("[role='option']").map((node) => node.textContent)).toEqual(["启用", "询问", "停用"]))
     click(qa("[role='option']").find((node) => node.textContent === "停用") ?? null)
     await waitFor(() => expect(writes).toEqual([{ selector: { level: "tool", canonical: "mcp:github:delete_repo" }, state: "disabled" }]))
+    expect(writeScopes).toEqual([{ kind: "user" }])
     // 搜索工具。
     const search = q<HTMLInputElement>('[data-detail-tab="tools"] .ui-table-bar input[type="search"]')!
     search.value = "repo"
@@ -2496,7 +2507,7 @@ test("#2000 R2 调用记录 reads only this project's conversations, and leaving
     // 清单里还没有这个连接器的服务:工具数不知道就不显示。
     await waitFor(() => expect(qa("[data-detail-figures] dt").map((node) => node.textContent)).toContain("本周调用"))
     expect(qa("[data-detail-figures] dt").map((node) => node.textContent)).not.toContain("工具")
-    expect(sessionLists().slice(listsBefore).map((item) => item.query.get("directory"))).toEqual(["/tmp/hub-project-control"])
+    expect(sessionLists().slice(listsBefore).map((item) => item.query.get("directory"))).toEqual(["/tmp/hub-project-control", "/tmp/hub-project-control"])
     expect(messageReads()).not.toContain("ses_other")
     // 离开这一页:挂住的那段读完之后,不再往下读别的对话。
     let release!: () => void

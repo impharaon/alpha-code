@@ -12,7 +12,7 @@ import type { CatalogEntry, CloudPipelineSpec, McpInstallSpec, PluginInstallSpec
 import type { InstallReceipt, ExtInventory, InstalledPackageV1 } from "../../preload/types"
 import type { PackageAuthorizationItemV1 } from "../../shared/package-admission"
 import { Button } from "../codepuppy-ui/Button"
-import { CodePuppySettingsTools } from "../codepuppy-ui/settings-tools"
+import { CodePuppySettingsTools, createToolsView } from "../codepuppy-ui/settings-tools"
 import "../codepuppy-ui/settings.css"
 import { hubRowFor, hubStateView, type ExtensionsApi, type HubAgent } from "./use-extensions"
 import { CloudFormBox } from "./cloud-form-box"
@@ -326,6 +326,8 @@ export function InstalledPackageDetail(props: {
   // 有了两行状态,账户段里授权与「未填」的密钥交给它;已填的密钥、设置与版本仍在账户段里改。
   const accountItems = () => (stageShown() ? items().filter((item) => item.kind !== "mcp-oauth" && !(item.kind === "secret" && !item.saved)) : items())
   const headerWord = () => { const status = stageStatus(); return status ? extensionStatusWord(status) : undefined }
+  const toolsView = createToolsView()
+  createEffect(() => toolsView.setScope(props.pack.effect?.kind === "project" ? "location" : "user"))
   const [detailTab, setDetailTab] = createSignal<"tools" | "settings" | "calls">("tools")
   // 「测试连接」= 已启用且连着工具时的重连;点过之后在连接进行中一直转圈,落定后放下。
   const testable = () => { const status = stageStatus(); return !!status && status.display.state === "enabled" && status.display.actions.includes("reconnect") || testHeld() }
@@ -338,10 +340,11 @@ export function InstalledPackageDetail(props: {
   const callOrigins = createMemo(() => props.pack.components.filter((component) => component.kind === "mcp").map((component) => component.name), [], { equals: (a, b) => a.join("\n") === b.join("\n") })
   let statsReading: AbortController | undefined
   onCleanup(() => statsReading?.abort())
+  createEffect(() => { if (detailTab() !== "calls") statsReading?.abort() })
   const [callStats] = createResource(
     () => {
       const api = props.engine?.()
-      return api && callOrigins().length > 0 ? { api, directory: props.directory, origins: callOrigins() } : undefined
+      return detailTab() === "calls" && api && callOrigins().length > 0 ? { api, directory: props.directory, origins: callOrigins() } : undefined
     },
     async (input) => {
       statsReading?.abort()
@@ -565,6 +568,7 @@ export function InstalledPackageDetail(props: {
                     active={detailTab() === "tools"}
                     directory={props.directory}
                     api={window.api.toolPolicy}
+                    view={toolsView}
                     onlyServices={(service) => props.pack.components.some((component) => component.kind === service.source && component.name === service.origin)}
                     onInventory={rememberInventory}
                     callsThisWeek={weeklyCalls()}

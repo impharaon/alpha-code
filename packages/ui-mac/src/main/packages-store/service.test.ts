@@ -101,3 +101,30 @@ test.each(["missing", "degraded"])("official connector recovery is empty with a 
   const { restoreCommittedOfficialConnectors } = await import("../official-connector-resources")
   expect(restoreCommittedOfficialConnectors()).toEqual([])
 })
+
+test("installed ledger reads reuse decoded graphs until a local write or external data_version change", async () => {
+  const { packageStoreFixture, seedInstalledPackage } = await import("../../../test-component/package-store-fixture")
+  const root = mkdtempSync(join(tmpdir(), "ledger-cache-")); roots.push(root)
+  const fixture = packageStoreFixture(root)
+  await seedInstalledPackage({ id: "mcp:cached", kind: "mcp", name: "cached" }, root)
+  const kernel = await import("@codepuppy/kernel")
+  const decode = spyOn(kernel, "decodePluginPackageV2")
+  try {
+    const first = installedPackages(root)
+    const decoded = decode.mock.calls.length
+    expect(decoded).toBe(1)
+    expect(installedPackages(root)).toBe(first)
+    expect(installedPackages(root)[0]!.manifest).toBe(first[0]!.manifest)
+    expect(decode.mock.calls.length).toBe(decoded)
+    await fixture.store.write(db => db.prepare("UPDATE packages SET desired_state='disabled'").run())
+    const local = installedPackages(root)
+    expect(local).not.toBe(first)
+    expect(local[0]!.enabled).toBe(false)
+    const external = new DatabaseSync(fixture.paths.packagesDb)
+    try { external.prepare("UPDATE packages SET desired_state='enabled'").run() } finally { external.close() }
+    expect(installedPackages(root)[0]!.enabled).toBe(true)
+    const after = decode.mock.calls.length
+    installedPackages(root)
+    expect(decode.mock.calls.length).toBe(after)
+  } finally { decode.mockRestore(); await fixture.close() }
+})

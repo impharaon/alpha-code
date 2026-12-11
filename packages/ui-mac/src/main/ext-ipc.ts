@@ -1054,8 +1054,29 @@ const inventoryQuery = createInventoryQuery({
     globalRoot: codepuppyGlobalRoot,
   })
 
+// Hub paints use the last local projection; network refresh publishes a change separately.
+let hubCatalog: Awaited<ReturnType<typeof resolveEffectiveCatalog>> | undefined
+let hubCatalogRefresh: Promise<void> | undefined
+let hubCatalogReadAt = 0
+const resolveHubCatalog = async () => {
+  if (!hubCatalog) {
+    const bundled = verifyCatalogSnapshot(bundledSnapshot as SignedCatalogSnapshot, "stable", Date.now())
+    if (!bundled) throw Error("Bundled V2 catalog verification failed")
+    hubCatalog = { entries: [], channel: "bundled", version: bundled.catalog.version }
+  }
+  if (!hubCatalogRefresh && Date.now() - hubCatalogReadAt > 30_000) {
+    hubCatalogReadAt = Date.now()
+    hubCatalogRefresh = Promise.resolve().then(resolveEffectiveCatalog).then(next => {
+      if (JSON.stringify(next) === JSON.stringify(hubCatalog)) return
+      hubCatalog = next
+      notifyHubViewChanged()
+    }).catch(() => getLogger().warn("hub: catalog refresh failed")).finally(() => { hubCatalogRefresh = undefined })
+  }
+  return hubCatalog
+}
+
 const hubViewDeps: Parameters<typeof createHubViewService>[0] = {
-    resolveCatalog: resolveEffectiveCatalog,
+    resolveCatalog: resolveHubCatalog,
     advisoryBlocked: () => new Set(listAdvisoryBlockedFacts(userDataPath).ids),
     seedDir: null,
     globalRoot: codepuppyGlobalRoot,

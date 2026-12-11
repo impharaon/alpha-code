@@ -134,6 +134,7 @@ export interface DeclaredTool {
   readonly description?: string
   readonly inputSchema: { readonly type: "object"; readonly [key: string]: unknown }
   readonly outputSchema?: Record<string, unknown>
+  readonly annotations?: Record<string, unknown>
 }
 
 const record = (value: unknown): value is Record<string, unknown> =>
@@ -162,6 +163,7 @@ export function listedFirstPartyTools(declared: DeclaredFirstParty | undefined):
         ...(typeof tool.description === "string" ? { description: tool.description } : {}),
         inputSchema: { ...tool.inputSchema, type: "object" },
         ...(record(tool.outputSchema) ? { outputSchema: tool.outputSchema } : {}),
+        ...(record(tool.annotations) ? { annotations: tool.annotations } : {}),
       },
     ]
   })

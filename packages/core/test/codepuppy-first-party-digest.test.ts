@@ -6,7 +6,7 @@ import { createHash } from "node:crypto"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { declaredFirstPartyTools } from "@opencode/core/mcp/codepuppy-first-party-mcp"
+import { declaredFirstPartyTools, declaredListedTools } from "@opencode/core/mcp/codepuppy-first-party-mcp"
 
 test("#2000 F7: repeated checks hash the protected code once; an edit is still refused", () => {
   const resources = fs.mkdtempSync(path.join(os.tmpdir(), "codepuppy-first-party-digest-"))
@@ -15,7 +15,7 @@ test("#2000 F7: repeated checks hash the protected code once; an edit is still r
     fs.mkdirSync(path.dirname(server), { recursive: true })
     fs.writeFileSync(server, "# bundled v1\n")
     const command = [process.execPath, path.join(resources, "fixture.js"), "--office"]
-    const tool = { name: "read_docx", description: "Read a Word document", inputSchema: { type: "object" } }
+    const tool = { name: "read_docx", title: "读取 Word 文档", annotations: { readOnlyHint: true, destructiveHint: false }, description: "Read a Word document", inputSchema: { type: "object" as const } }
     const manifest = path.join(resources, "office-mcp", "tools.json")
     fs.writeFileSync(
       manifest,
@@ -39,6 +39,7 @@ test("#2000 F7: repeated checks hash the protected code once; an edit is still r
     const entry = { type: "local", command }
 
     for (let check = 0; check < 3; check++) expect(declaredFirstPartyTools("office", entry, manifest, read)?.tools).toEqual([tool])
+    expect(declaredListedTools("office", entry, manifest, read)).toEqual([tool])
     expect(reads.filter((file) => file === server)).toHaveLength(1)
 
     fs.writeFileSync(server, "# bundled v2\n")

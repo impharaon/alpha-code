@@ -25,13 +25,18 @@
               "path"
             ],
             "additionalProperties": false
+          },
+          "title": "读取 Word 文档",
+          "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false
           }
         }
       ],
       "environment": {},
       "cwd": null,
       "codeSha256": {
-        "office-mcp/server.py": "efdfc2bd95c24b7dde1ba65a4f1c68c7a3e0f36db6976176cbea94db53a32858"
+        "office-mcp/server.py": "440017764f14aeae233000145e13b0a46c9ef7002b3c71cf1c0042c7896e8bc3"
       }
     },
     "excel": {
@@ -80,6 +85,11 @@
               "path"
             ],
             "additionalProperties": false
+          },
+          "title": "读取 Excel 表格",
+          "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false
           }
         },
         {
@@ -297,6 +307,11 @@
                 "$ref": "#/$defs/FindInspect"
               }
             ]
+          },
+          "title": "检查 Excel 工作簿",
+          "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false
           }
         },
         {
@@ -446,6 +461,11 @@
                 "$ref": "#/$defs/ReplaceEdit"
               }
             ]
+          },
+          "title": "编辑 Excel 表格",
+          "annotations": {
+            "readOnlyHint": false,
+            "destructiveHint": false
           }
         },
         {
@@ -484,6 +504,11 @@
               "operation"
             ],
             "additionalProperties": false
+          },
+          "title": "管理 Excel 对象",
+          "annotations": {
+            "readOnlyHint": false,
+            "destructiveHint": false
           }
         },
         {
@@ -500,13 +525,18 @@
               "path"
             ],
             "additionalProperties": false
+          },
+          "title": "重新计算 Excel 公式",
+          "annotations": {
+            "readOnlyHint": false,
+            "destructiveHint": false
           }
         }
       ],
       "environment": {},
       "cwd": null,
       "codeSha256": {
-        "office-mcp/server.py": "efdfc2bd95c24b7dde1ba65a4f1c68c7a3e0f36db6976176cbea94db53a32858"
+        "office-mcp/server.py": "440017764f14aeae233000145e13b0a46c9ef7002b3c71cf1c0042c7896e8bc3"
       }
     },
     "powerpoint": {
@@ -534,13 +564,18 @@
               "path"
             ],
             "additionalProperties": false
+          },
+          "title": "读取 PowerPoint 演示文稿",
+          "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false
           }
         }
       ],
       "environment": {},
       "cwd": null,
       "codeSha256": {
-        "office-mcp/server.py": "efdfc2bd95c24b7dde1ba65a4f1c68c7a3e0f36db6976176cbea94db53a32858"
+        "office-mcp/server.py": "440017764f14aeae233000145e13b0a46c9ef7002b3c71cf1c0042c7896e8bc3"
       }
     },
     "pdf": {
@@ -568,13 +603,18 @@
               "path"
             ],
             "additionalProperties": false
+          },
+          "title": "读取 PDF 文档",
+          "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false
           }
         }
       ],
       "environment": {},
       "cwd": null,
       "codeSha256": {
-        "office-mcp/server.py": "efdfc2bd95c24b7dde1ba65a4f1c68c7a3e0f36db6976176cbea94db53a32858"
+        "office-mcp/server.py": "440017764f14aeae233000145e13b0a46c9ef7002b3c71cf1c0042c7896e8bc3"
       }
     },
     "video": {

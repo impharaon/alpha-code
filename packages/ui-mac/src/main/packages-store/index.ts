@@ -60,6 +60,7 @@ export function openPackagesStore(input: {
   if (!existsSync(paths.packagesDb)) closeSync(openSync(paths.packagesDb, "wx", 0o600))
   chmodSync(paths.packagesDb, 0o600)
   const db = new DatabaseSync(paths.packagesDb)
+  let mutationVersion = 0
   try {
     const version = requireDatabaseVersion(db)
     db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")
@@ -100,6 +101,7 @@ export function openPackagesStore(input: {
     try {
       const result = fn()
       db.exec("COMMIT")
+      mutationVersion++
       return result
     } catch (cause) {
       db.exec("ROLLBACK")
@@ -327,7 +329,7 @@ export function openPackagesStore(input: {
     return closing
   }
 
-  return { mutate, write, read, recover, close }
+  return { mutate, write, read, recover, close, get mutationVersion() { return mutationVersion } }
 }
 
 function assertLedgerInvariants(db: Writer) {

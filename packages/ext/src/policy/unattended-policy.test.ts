@@ -4,7 +4,6 @@ import { expect } from "bun:test"
 import path from "node:path"
 import type { Context } from "@opencode/plugin/promise/plugin"
 import {
-  AUTOMATION_PROFILES,
   UNATTENDED_DENIAL_KEY,
   type UnattendedProfile,
 } from "../../../schema/src/codepuppy-unattended"
@@ -54,12 +53,12 @@ const setup = (
     const plugins = yield* Plugin.Service
     const state = createUnattendedState()
     const account = publishPolicyAccount("unattended")
-    const agent = Object.entries(AUTOMATION_PROFILES).find(([, profile]) => profile === selected)?.[0] ?? "build"
+    const agent = "build"
     const counts = { writes: 0 }
     yield* plugins.activate([
       promisePlugin("unattended-config", async (ctx: Context) => {
         await ctx.agent.transform((editor) => {
-          for (const name of [...Object.keys(AUTOMATION_PROFILES), "build"])
+          for (const name of ["build", "codepuppy-ask"])
             editor.update(name, (draft) =>
               draft.permissions.push(
                 allow,
@@ -172,24 +171,21 @@ const setup = (
   })
 
 for (const ask of [false, true])
-  it.effect(`标准档${ask ? "每次询问" : "默认询问"}的 MCP 工具直接执行,零 Asked`, () =>
+  it.effect(`自动档${ask ? "每次询问立即拒绝" : "普通允许照常执行"},零 Asked`, () =>
     Effect.gen(function* () {
       const host = yield* setup("standard", { ask })
       const result = yield* host.immediate()
       expect(result).not.toBe("asked")
-      expect(Exit.isSuccess(result)).toBe(true)
-      expect(host.counts.writes).toBe(1)
+      expect(Exit.isSuccess(result)).toBe(!ask)
+      expect(host.counts.writes).toBe(ask ? 0 : 1)
       const permission = yield* Permission.Service
       expect(yield* permission.list()).toEqual([])
     }),
   )
 
 for (const item of [
-  { profile: "readonly" as const, options: {}, reason: "readonly" },
-  { profile: "readonly" as const, options: { ask: true }, reason: "readonly" },
   { profile: "standard" as const, options: { disabled: true }, reason: "needs-confirmation" },
   { profile: "standard" as const, options: { changed: true }, reason: "needs-confirmation" },
-  { profile: "standard" as const, options: { agentAsk: true }, reason: "refused" },
   { profile: "none" as const, options: { ask: true }, reason: "refused" },
 ])
   it.effect(`${item.profile} ${JSON.stringify(item.options)} 立即具名拒绝,没有计时器推进或副作用`, () =>
@@ -225,13 +221,13 @@ it.effect("none 档初值 allow 被后续钩子改 ask 仍立即拒绝,无工具
 
 it.effect("Code Mode 子调用的第一条拒绝补在外层成功终态上", () =>
   Effect.gen(function* () {
-    const host = yield* setup("readonly")
+    const host = yield* setup("standard", { ask: true })
     const result = yield* host.immediate(
       host.execute("execute", { code: "return await tools.unattended.code_write({})" }),
     )
     expect(result).not.toBe("asked")
     expect(Exit.isSuccess(result)).toBe(true)
-    expect(result.value.metadata?.[UNATTENDED_DENIAL_KEY]).toMatchObject({ reason: "readonly", tool: "code_write" })
+    expect(result.value.metadata?.[UNATTENDED_DENIAL_KEY]).toMatchObject({ reason: "refused", tool: "mcp:unattended:code_write" })
     expect(host.counts.writes).toBe(0)
   }),
 )
@@ -277,7 +273,7 @@ it.effect("外来输入退出后旧快照不能重新授予自动化语义", () 
   }),
 )
 
-for (const selected of ["readonly", "standard"] as const)
+for (const selected of ["standard"] as const)
   it.effect(`${selected} 已启用的 MCP 工具照旧执行`, () =>
     Effect.gen(function* () {
       const host = yield* setup(selected)
@@ -310,7 +306,7 @@ it.effect("AC-04 配置禁止的读文件、子任务和项目外目录无计时
   }),
 )
 
-for (const selected of ["standard", "readonly", "none"] as const)
+for (const selected of ["standard", "none"] as const)
   it.effect(`${selected} 无工具调用的同类断言复用 T1,零 Asked`, () =>
     Effect.gen(function* () {
       const host = yield* setup(selected, { ask: true })
@@ -321,7 +317,7 @@ for (const selected of ["standard", "readonly", "none"] as const)
           .pipe(Effect.exit),
       )
       expect(result).not.toBe("asked")
-      expect(Exit.isSuccess(result)).toBe(selected === "standard")
+      expect(Exit.isFailure(result)).toBe(true)
       expect(host.counts.writes).toBe(0)
     }),
   )
@@ -330,7 +326,7 @@ it.effect("在册会话切换 agent 后仅按 none 拒绝,缺省 agent 也读真
   Effect.gen(function* () {
     const host = yield* setup("standard", { ask: true })
     const sessions = yield* Session.Service
-    yield* sessions.switchAgent({ sessionID: host.session.id, agent: "build" })
+    yield* sessions.switchAgent({ sessionID: host.session.id, agent: "codepuppy-ask" })
     const current = yield* sessions.get(host.session.id)
     const result = yield* host.immediate(
       host.snapshot
@@ -381,7 +377,7 @@ it.effect("T1 allow 对无工具调用的原始 ask 与直接 return 不等价",
         .pipe(Effect.exit),
     )
     expect(result).not.toBe("asked")
-    expect(Exit.isSuccess(result)).toBe(true)
+    expect(Exit.isFailure(result)).toBe(true)
     expect(host.counts.writes).toBe(0)
   }),
 )

@@ -268,7 +268,7 @@ export async function gateWithoutToolCall(
       [TOOL_POLICY_REQUEST_KEY]: { directory: deps.directory(), canonical, ...(bindingDigest ? { bindingDigest } : {}), askedBy },
     })
   event.effect = "ask"
-  holdAsk(event)
+  if (profile === undefined) holdAsk(event)
 }
 
 /**
@@ -342,6 +342,7 @@ export function unattendedGateVerdict(profile: UnattendedProfile, subject: GateS
     kind: "deny", denial: { version: 1, reason, tool: subject.tool, message: unattendedDenialCopy(reason, subject.tool) },
   })
   if (effective.action === "deny") return effective.reason.kind === "user" && profile !== "none" ? deny("needs-confirmation") : { kind: "unchanged" }
+  if (profile === "standard") return effective.reason.kind === "binding-changed" ? deny("needs-confirmation") : { kind: "unchanged" }
   if (effective.action !== "ask" && !subject.rulesetAsks) return { kind: "unchanged" }
   if (profile === "none") return deny("refused")
   if (effective.action === "ask" && effective.reason.kind === "binding-changed") return deny("needs-confirmation")

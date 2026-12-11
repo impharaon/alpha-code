@@ -42,6 +42,6 @@ describe("P3 无人值守判定不读档位豁免", () => {
     test(name, () => {
       const subject = { effective: effective(name), rulesetAsks: false, tool: name }
       expect(unattendedGateVerdict("readonly", subject)).toMatchObject({ kind: "deny", denial: { reason: "readonly" } })
-      expect(unattendedGateVerdict("standard", subject)).toEqual({ kind: "allow" })
+      expect(unattendedGateVerdict("standard", subject)).toEqual({ kind: "unchanged" })
     })
 })

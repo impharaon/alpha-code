@@ -132,7 +132,7 @@ export function createNetworkEgressActivity() {
       const seen = new Set<string>()
       let next: SessionRef | undefined = session
       while (next && connection === current && !seen.has(next.sessionID)) {
-        if (unattendedRuns.has(next.sessionID)) return "unknown"
+        if (unattendedRuns.has(next.sessionID)) return "allow"
         seen.add(next.sessionID)
         const bound = current.tiers.get(sessionRefKey(next))
         if (bound) return bound

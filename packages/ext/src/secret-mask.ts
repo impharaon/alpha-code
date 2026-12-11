@@ -11,7 +11,7 @@ import { createSecretStream } from "./secret-stream"
 import path from "node:path"
 import { Option, Schema } from "effect"
 import { secretRefreshClass, type SecretRefreshClass, type ToolFacts } from "./policy/identity"
-import { AUTOMATION_PROFILES, UNATTENDED_DENIAL_KEY, UnattendedDenial, unattendedDenialCopy, type UnattendedProfile } from "../../schema/src/codepuppy-unattended"
+import { UNATTENDED_DENIAL_KEY, UnattendedDenial, unattendedDenialCopy, type UnattendedProfile } from "../../schema/src/codepuppy-unattended"
 import { credentialValues, envAssignments, envSecret } from "./secret-values"
 import { projectSecretRead } from "./secret-read"
 import { isUtf8 } from "node:buffer"
@@ -633,7 +633,7 @@ export function createSecretMask(
             const state = stateOf(context, tool.id)
             if (state) state.publish = context.progress
             const facts = await readAccess.facts(tool.id)
-            if (facts?.identity.source === "builtin" && facts.identity.name === "read" && !Object.hasOwn(AUTOMATION_PROFILES, context.agent) && await readAccess.profile(context.sessionID, context.agent) === undefined) {
+            if (facts?.identity.source === "builtin" && facts.identity.name === "read") {
               const request = input as { path: string }
               const target = path.resolve(roots.directory, request.path)
               const file = await resolveProtectedFile(target, roots)

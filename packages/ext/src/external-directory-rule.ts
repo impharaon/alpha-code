@@ -12,7 +12,6 @@
 // 引擎按命令里的写法(`/tmp`、`$TMPDIR` 的 `/var/folders/…`)成资源,不解析符号链接,所以真实路径与 macOS 上 `/private` 外的写法都列。
 import { realpathSync } from "node:fs"
 import path from "node:path"
-import { AUTOMATION_PROFILES } from "../../schema/src/codepuppy-unattended"
 import type { ProtectedFiles } from "../../schema/src/codepuppy-protected-files"
 import type { ToolFacts } from "./policy/identity"
 import { toolCallKey } from "./policy/identity"
@@ -75,7 +74,7 @@ export function createExternalDirectoryRead() {
     begin: (call: { sessionID: string; messageID: string; id: string; agent: string }, facts: ToolFacts) => {
       reads.delete(toolCallKey(call))
       if (closing) return
-      if (facts.identity.source === "builtin" && facts.identity.name === "read" && !Object.hasOwn(AUTOMATION_PROFILES, call.agent))
+      if (facts.identity.source === "builtin" && facts.identity.name === "read")
         reads.set(toolCallKey(call), { agent: call.agent })
     },
     protect: (call: { sessionID: string; messageID: string; id: string }, file: ProtectedFiles.ProtectedFile) => {

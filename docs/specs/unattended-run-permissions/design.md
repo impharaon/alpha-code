@@ -33,9 +33,13 @@ review_after: 2027-05-13
 - 宿主代码重载在进入重启队列前等待自动化空闲，不阻塞账号切换或手动重启。主引擎退出/停止先 abort 当前任务，释放队列并保存失败记录。
 - 运行目标为 `local-session / interactive`；左栏过滤自动化标题，运行详情仍通过主引擎打开会话。无旧记录迁移。
 
-### 实施核实的待上游 seam
+### 共享 legacy MCP 会话归属（r2 已批准接缝）
 
-真实并发引擎回归发现：同一连接上的旧协议 `elicitation/create` 无请求关联时，`core/src/mcp/client.ts` 将多个调用会话归为 `ambiguous`，`mcp/index.ts` 将其表单发布到 `global`。main 无法从该表单证明所属任务；取消它违反交互会话隔离，不取消则无人值守调用继续等待。当前实现严格保留 global 表单。需要 orchestrator 处分 MCP 请求归属/连接归属契约；本轮没有扩展 core 授权，也没有绕过归属判断。证据为 `unattended-run.engine.cases.ts` 的同主引擎并发回归。
+编排器 r2 批准在 `core/src/mcp/client.ts` 收口：传统反向 `elicitation/create` 没有请求关联 ID，不能把已停在用户表单上的调用继续算作活跃候选。连接以 `awaitingElicitation` 标记挂起调用；候选只读未挂起调用，缺席时才回看完整在途集合。
+
+启用 elicitation 的 legacy 连接采用跨会话派发租约，覆盖工具、提示词和资源读取。同一 sessionID 的调用并行；异会话只等待另一会话未挂起的调用。进入表单或调用结束即让出名额，表单回答/取消后先重新取得该会话租约再回复服务器，避免第二次补充信息落到别的会话。取消会清理排队与重入名额。同会话并行调用的完成顺序可与补充信息相反，挂起名额随仍在途的同会话调用转交。现代协议继续按 in-band origin 直接归属。
+
+验证：`core/test/mcp.test.ts` 使用真实 SDK 反向请求验证并发、同会话并行、排队取消、挂起名额转交和二次提问；`unattended-run.engine.cases.ts` 验证共享主引擎上交互表单保持打开、无人值守表单归属于任务、被自动取消后任务正常完成。main 仍严格按 sessionID/parentID 取消，global 表单不被推断归属。
 
 ## 历史设计与审查记录（被上节替代的条款不再生效）
 

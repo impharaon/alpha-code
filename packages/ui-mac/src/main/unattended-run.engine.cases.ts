@@ -616,7 +616,11 @@ test("同一主引擎并发的交互会话表单不会被自动化取消", async
       }
       // MCP 客户端必须保留发起会话；global 无法安全归属，取消它可能影响交互会话。
       expect(concurrent.sessionID, "SEAM-CHANGE-NEEDED: concurrent MCP elicitation lost its session owner").not.toBe("global")
+      expect(concurrent.sessionID).toBe(live!.sessions[0]!.sessionID)
       expect((await client.form.list({ location: { directory } })).data.map(item => item.id)).toContain(form.id)
+      await run
+      expect(getAutomation(job.id)!.lastRun!.status).toBe("ok")
+      expect((await client.form.list({ location: { directory } })).data.map(item => item.id)).toEqual([form.id])
     } finally {
       stopAutomationRun(job.id)
       await run
@@ -664,6 +668,7 @@ test("投影夹具从上述真实运行消息导出,标注生产源码摘要", a
     })
   }
   const sources = [
+    "packages/core/src/mcp/client.ts",
     "packages/ext/src/policy/gate.ts",
     "packages/ext/src/policy/index.ts",
     "packages/ext/src/policy/display.ts",

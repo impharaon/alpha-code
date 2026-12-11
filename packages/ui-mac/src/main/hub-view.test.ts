@@ -1146,3 +1146,21 @@ describe("#1897 cloud bridge on the sidecar host", () => {
     expect(seen[2]!.connection).toBe(interactive)
   })
 })
+
+// Fast layer: main overlays presentation only; an unverified read-only hint never lowers the risk tag.
+test("connector declarations fill missing Hub copy and raise destructive risk without granting trust", async () => {
+  const { connectorToolPresentation } = await import("./hub-view")
+  const declared = [{ name: "read", title: "读取文档", description: "读取文档正文", readOnlyHint: true }, { name: "delete", title: "删除文档", destructiveHint: true }]
+  expect(connectorToolPresentation(declared, undefined)).toMatchObject([{ title: "读取文档", risk: "mid" }, { title: "删除文档", risk: "high" }])
+  const live = declared.map(tool => ({ canonical: "mcp:files:" + tool.name, identity: { source: "mcp" as const, origin: "files", name: tool.name }, technicalId: tool.name, authority: { kind: "not-asserted" as const }, effective: { state: "ask" as const, action: "ask" as const, reason: { kind: "default" as const, class: "third-party-mcp" as const } }, newlyDiscovered: false }))
+  expect(connectorToolPresentation(declared, live)).toMatchObject([{ title: "读取文档", description: "读取文档正文", risk: "mid" }, { risk: "high" }])
+  expect(connectorToolPresentation(declared, [{ ...live[0]!, title: "服务端中文名", annotations: { readOnlyHint: false, destructiveHint: true } }], { read: "本地化说明" })).toMatchObject([{ title: "服务端中文名", description: "本地化说明", risk: "high" }])
+  const w = await world("component-enabled")
+  const of = async () => (await w.service.status({ directory: w.projectDir })).find(item => item.components.some(component => component.name === "files"))!
+  expect((await of()).components[0]).toMatchObject({ enabled: true })
+  const { setComponentState } = await import("./packages-store/packages")
+  const { packagesStore } = await import("./packages-store/service")
+  const pkg = installedPackages().find(item => item.entries.some(component => component.hostName === "files"))!
+  await setComponentState(packagesStore(), userData, pkg.manifest.id, "global", pkg.entries[0]!.entry.id, false)
+  expect((await of()).components[0]).toMatchObject({ enabled: false, connection: { kind: "not_applicable" } })
+})

@@ -481,10 +481,10 @@ registerPackageCatalogReadIpcHandlers(
     () => refreshRemoteCatalog(userDataPath, registryChannel),
   )
 
-ipcMain.handle("ext-package-authorization", async (_event: IpcMainInvokeEvent, packageId: unknown) => {
+ipcMain.handle("ext-package-authorization", async (_event: IpcMainInvokeEvent, packageId: unknown, scopeKey: unknown) => {
     await ledgerReady
     if (typeof packageId !== "string") return { ok: false, reason: "invalid package identity" }
-    return readPackageAuthorizationV1(packageId, packageAdmissionDeps)
+    return readPackageAuthorizationV1(packageId, packageAdmissionDeps, typeof scopeKey === "string" ? scopeKey : "")
   })
 
 ipcMain.handle("ext-package-installed", (_event: IpcMainInvokeEvent, catalogId: unknown) => {
@@ -1287,8 +1287,11 @@ ipcMain.handle("extensions-cancel-prerequisite", productHandler(async (_event: I
 ipcMain.handle("extensions-reconnect", productHandler(async (_event: IpcMainInvokeEvent, input: unknown): Promise<PackageActionResult> => {
   const key = decodePackageScopeKey(input, ["componentId"])
   if (!key) return { ok: false, code: "invalid_input" }
-  if (!ledgerGraphOf(key)) return { ok: false, code: "not_found" }
-  await packageOperations.run({ targetKey: key.packageId, scopeKey: key.scopeKey }, "reconnecting", () => convergeManagedMcp(managedMcpNamesOf(codepuppyGlobalRoot(), key.packageId), undefined, { restart: true }))
+  const graph = ledgerGraphOf(key)
+  if (!graph) return { ok: false, code: "not_found" }
+  const names = [graph.root, ...graph.children].filter(node => node.kind === "mcp" && (key.componentId === undefined || node.componentId === key.componentId)).map(node => node.name)
+  if (!names.length) return { ok: false, code: "not_found" }
+  await packageOperations.run({ targetKey: key.packageId, scopeKey: key.scopeKey }, "reconnecting", () => convergeManagedMcp(names, graph.effect?.projectPath, { restart: true }))
   return actionResult(key)
 }))
 

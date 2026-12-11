@@ -1025,6 +1025,10 @@ test("unset plugin MCP environment variables preserve the source and report a na
   const resolved = bindPluginMcp({ ...input, resolveEnvironment: name => name === "PLUGIN_REMOTE_ENDPOINT" ? "https://example.com/mcp" : name === "GITHUB_PERSONAL_ACCESS_TOKEN" ? "invalid-local-token" : undefined })
   expect(resolved).toMatchObject({ type: "remote", url: "https://example.com/mcp", headers: { Authorization: "Bearer invalid-local-token" } })
   expect(() => bindPluginMcp({ ...input, resolveEnvironment: name => name === "PLUGIN_REMOTE_ENDPOINT" ? "https://example.com/mcp" : undefined })).toThrow("dependency-missing: GITHUB_PERSONAL_ACCESS_TOKEN")
+  // Controlled KR8 metadata over the pinned GitHub definition: an empty optional token omits the entire header.
+  const optional = { ...input, description: { ...converted.package, secrets: converted.package.secrets.map(need => ({ ...need, optional: true })) }, resolveEnvironment: (name: string) => name === "PLUGIN_REMOTE_ENDPOINT" ? "https://example.com/mcp" : undefined }
+  expect(bindPluginMcp(optional)).toMatchObject({ type: "remote", headers: {} })
+  expect(bindPluginMcp({ ...optional, resolveEnvironment: name => name === "PLUGIN_REMOTE_ENDPOINT" ? "https://example.com/mcp" : name === "GITHUB_PERSONAL_ACCESS_TOKEN" ? "optional-fixture-token" : undefined })).toMatchObject({ headers: { Authorization: "Bearer optional-fixture-token" } })
 })
 
 test("a nonlocal plain HTTP plugin connector fails by itself after the whole package installs", () => installerHarness(async h => {

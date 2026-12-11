@@ -43,7 +43,9 @@ export type ExtensionDisplayState =
   | "enabled" | "connecting" | "startup_isolated" | "error" | "unknown" | "inapplicable"
 
 /** `name`:连接器组件在引擎里的服务名(展示附加字段;问题提醒据此认出「这个连接器归某个已装包管」)。 */
-export type ExtensionComponentStatus = ExtensionReadiness & { componentId: string; kind: ExtensionComponentKind; name?: string }
+export type ExtensionComponentStatus = ExtensionReadiness & { componentId: string; kind: ExtensionComponentKind; enabled: boolean; name?: string; displayName?: string; shortDescription?: string; authKind?: "none" | "secret" | "oauth" | "local-app"; waitingAppName?: string;
+  tools?: readonly { name: string; title?: string; description?: string; annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean }; risk: "low" | "mid" | "high" }[]
+}
 
 export type ExtensionStatusProjectionV1 = PackageScopeKey & {
   v: 1
@@ -252,7 +254,11 @@ export function diagnosticProjection(raw: unknown): ExtensionStatusProjectionV1 
   for (const component of raw.components) {
     const value = diagnosticReadiness(component)
     if (!value || !isRecord(component) || !text(component.componentId, 256) || typeof component.kind !== "string" || !COMPONENT_KINDS.has(component.kind)) return
-    components.push({ ...value, componentId: component.componentId, kind: component.kind as ExtensionComponentKind, ...(text(component.name, 256) ? { name: component.name } : {}) })
+    components.push({ ...value, componentId: component.componentId, kind: component.kind as ExtensionComponentKind, enabled: component.enabled === true,
+      ...Object.fromEntries(["name", "displayName", "shortDescription", "waitingAppName"].flatMap(key => text(component[key], 1024) ? [[key, component[key]]] : [])),
+      ...(["none", "secret", "oauth", "local-app"].includes(String(component.authKind)) ? { authKind: component.authKind as ExtensionComponentStatus["authKind"] } : {}),
+      ...(Array.isArray(component.tools) ? { tools: component.tools.flatMap(tool => isRecord(tool) && text(tool.name, 256) && ["low", "mid", "high"].includes(String(tool.risk)) ? [{ name: tool.name, risk: tool.risk as "low" | "mid" | "high", ...(isRecord(tool.annotations) ? { annotations: { ...(typeof tool.annotations.readOnlyHint === "boolean" ? { readOnlyHint: tool.annotations.readOnlyHint } : {}), ...(typeof tool.annotations.destructiveHint === "boolean" ? { destructiveHint: tool.annotations.destructiveHint } : {}) } } : {}), ...(text(tool.title, 1024) ? { title: tool.title } : {}), ...(text(tool.description, 4096) ? { description: tool.description } : {}) }] : []) } : {}),
+    })
   }
   if (typeof raw.display.state !== "string" || !DISPLAY_STATES.has(raw.display.state) || !Array.isArray(raw.display.actions)) return
   return {

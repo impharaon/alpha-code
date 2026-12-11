@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import {
   aggregateReadiness,
+  diagnosticProjection,
   decodeCredentialValues,
   decodeInstallReference,
   decodePackageScopeKey,
@@ -70,4 +71,11 @@ describe("renderer input decoding", () => {
     expect(decodeCredentialValues({ TOKEN: "v" })).toEqual({ TOKEN: "v" })
     expect(decodeCredentialValues({ TOKEN: 1 })).toBeUndefined()
   })
+})
+
+// Fast layer: the sanitizer carries the connector contract and strips undeclared fields.
+test("connector enabled and Hub-only tool metadata survive the diagnostic whitelist", () => {
+  const raw = { v: 1, packageId: "package:multi", scopeKey: "", revision: 1, observedAt: 1, installed: true, enabled: true, operation: { kind: "idle" }, readiness: ready(), observation: "current", display: { state: "enabled", actions: ["details"] }, components: [{ ...ready(), componentId: "connector", kind: "mcp", enabled: false, displayName: "行情", shortDescription: "查询市场行情", authKind: "secret", waitingAppName: "金融终端", tools: [{ name: "quote", title: "查询行情", risk: "high", secret: "hidden" }], secret: "hidden" }] }
+  expect(diagnosticProjection(raw)?.components[0]).toMatchObject({ enabled: false, displayName: "行情", shortDescription: "查询市场行情", authKind: "secret", waitingAppName: "金融终端", tools: [{ name: "quote", title: "查询行情", risk: "high" }] })
+  expect(JSON.stringify(diagnosticProjection(raw))).not.toContain("hidden")
 })

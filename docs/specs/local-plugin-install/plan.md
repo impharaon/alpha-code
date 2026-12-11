@@ -2038,3 +2038,10 @@ U/E 分别在 packages/ui-mac、packages/ext 下执行 `bun test --max-concurren
 - 本轮安全检查点：Step 1 已提交 `047e92d354`（内核四文件 62 pass）；Step 2 的启停偏好、作用域鉴权（Hub 投影与保存写口，详情读口待 Step 3 接线）、单消费组件凭据关联已实现（main 五文件 160 pass）。来源指针而非可改的中文 label 绑定敏感选项与 `$package` need，存入同一 need ID 后可回读 configured；旧组件选择与整包 gate 分离。
 - 接缝待编排器裁决：`Mcp.Editor` 只接受 `Mcp.ServerConfig`（`packages/core/src/mcp/index.ts`），后者 schema 尚无 KR8 声明输入（ADR-047 的 S-12 接管范围只有 `RemoteConfig.transport`，插件 effect/promise MCP Editor 同用此公共类型）；既有冷启动 `DeclaredTool` 带完整 `inputSchema`，并以 `sameTool` / `listsDeclaration` 核验，而批准的 `declaredTools` 只有元数据。需要批准声明元数据进入引擎的类型通道，并确定缺少参数 schema 的声明在首次发现前如何供会话使用。未向配置夹带未知字段，未另读/重述 runtime snapshot，未借用 first-party 信任证明。按冻结接口规则暂停依赖此接缝的 Step 2 后续与 Step 3；本轮未改详情 UI 或并行 lane 文件。
 - 验证：`affected-tests --list` = `affected tests: 491 of 711 test files`；该集合首次执行 6796 pass / 6 skip / 1 fail，唯一失败为 `packaging-gate/packaging.test.ts` 的 `unsigned-package [dirty-tree]`（尚未提交本检查点）；提交后仅重跑这一个已知原因的文件。最终 Hub 投影整文件 46 pass；移除 optional 判定的控制臂 exit 1。`bin/check --static` exit 0（保留既有模块体积告警），UI typecheck exit 0 / 2283 files。没有 selector 配置变化，没有新增全 PR 必跑项。
+
+### r5 接缝裁决与接线
+
+- 核对：IMPLEMENT r5。按编排器裁决，KR8 `declaredTools` 只供 main/Hub 展示，不进入 MCP Editor，也不提供空参数 schema；沿用既有 local rememberedListings/retireLearned 生命周期，远程连接不改握手行为。
+- Step 2b：main 投影组件 enabled、中文展示与接入方式、工具元数据；未核验只读提示不降低风险，破坏性提示只抬高风险。重连按 scopeKey + componentId 选连接器；显式断开释放 demanded。同步协议默认说明为 auto。
+- Step 3：r1 已批帧不变；InstalledPackageDetail 拆到 extensions 独立模块，原入口重导出。复用既有 settings-tools 权限写口、digest/确认/失败处理，DataTable 增补分组行样式，Select 增补实际需要的 128px 触发器/弹层宽度，Dialog 增补已批 400px 尺寸，EntityDetailHeader 保留管理页标题聚焦。上述 design-system、settings-tools 与 preload 范围参数是同调用链必要接线，不增加引擎契约。
+- Step 2b 证据：projection / hub-view / package-mcp-activation / install-from-source / ext-ipc cases 五文件 154 pass；单连接器重连、未核验只读降档的移除控制各 exit 1。可选令牌缺失时省略 header/env，填写后恢复；运行时不改变命令或 URL 必需项。MCP Editor、IR 及远程握手未变。

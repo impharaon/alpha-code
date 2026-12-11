@@ -9,7 +9,7 @@ import { VIDEO_DECLARATION_ID } from "./video-service"
 import type { ExtensionRuntimeSnapshotV1 } from "./extension-runtime-snapshot"
 import { Schema, Option } from "effect"
 import { pluginDataDirectory, storedPluginOption } from "./installed-plugin-settings"
-import { renderPluginText, pluginOptionEnvironmentName, type Entry, type PluginPackageV2, type Text, type PackageTextBindings } from "@codepuppy/kernel"
+import { renderPluginText, pluginOptionEnvironmentName, optionSecretNeed, type Entry, type PluginPackageV2, type Text, type PackageTextBindings } from "@codepuppy/kernel"
 import type { McpConfigLeafV1 } from "./plugin-install"
 
 export class PluginMcpBindingError extends Error {
@@ -53,10 +53,11 @@ export function pluginMcpConfig(entry: Extract<Entry, { kind: "mcp" }>, bindings
   }, bindings)
 }
 
-function renderMcpConfig(entry: Extract<Entry, { kind: "mcp" }>, render: (text: Text) => string, bindings?: PackageTextBindings): McpConfigLeafV1 {
+function renderMcpConfig(entry: Extract<Entry, { kind: "mcp" }>, render: (text: Text) => string, bindings?: PackageTextBindings, variable: (text: Text) => string | undefined = render): McpConfigLeafV1 {
+  const variables = (fields: Record<string, Text>) => Object.fromEntries(Object.entries(fields).flatMap(([key, text]) => { const value = variable(text); return value === undefined ? [] : [[key, value]] }))
   const timing = { ...(entry.timeoutMs === undefined ? {} : { timeout: entry.timeoutMs }), ...(entry.timeouts ? { timeouts: entry.timeouts } : {}) }
   if (entry.transport !== "stdio") return {
-    type: "remote", transport: entry.transport, url: render(entry.url), headers: Object.fromEntries(Object.entries(entry.headers).map(([key, value]) => [key, render(value)])), ...timing,
+    type: "remote", transport: entry.transport, url: render(entry.url), headers: variables(entry.headers), ...timing,
     ...(entry.oauth === false ? { oauth: false } : entry.oauth?.oauth ? { oauth: {
       ...(entry.oauth.oauth.clientId ? { clientId: entry.oauth.oauth.clientId } : {}),
       ...(entry.oauth.oauth.clientSecret ? { clientSecret: render(entry.oauth.oauth.clientSecret) } : {}),
@@ -70,14 +71,14 @@ function renderMcpConfig(entry: Extract<Entry, { kind: "mcp" }>, render: (text: 
     return value === undefined ? [] : [[variable.name, value]]
   })) : {}
   return { type: "local", command: entry.command.map(render),
-    environment: { ...forwarded, ...Object.fromEntries(Object.entries(entry.environment).map(([key, value]) => [key, render(value)])) },
+    environment: { ...forwarded, ...variables(entry.environment) },
     ...(entry.forwardEnvironment ? { forwardEnvironment: entry.forwardEnvironment } : {}),
     ...(entry.cwd ? { cwd: render(entry.cwd) } : {}), ...timing,
   }
 }
 
 type PluginProcessSource = {
-  description: Pick<import("@codepuppy/kernel").PluginPackageV2, "options"> & Partial<Pick<import("@codepuppy/kernel").PluginPackageV2, "provider">>
+  description: Pick<import("@codepuppy/kernel").PluginPackageV2, "options"> & Partial<Pick<import("@codepuppy/kernel").PluginPackageV2, "provider" | "secrets">>
   /** The rendered entry's source name selects its first-party cache root. */
   sourceName?: string
   /**
@@ -171,7 +172,16 @@ export function pluginProcessConfig(input: PluginProcessSource) {
 
 export function bindPluginMcp(input: PluginProcessSource & { entry: Extract<Entry, { kind: "mcp" }> }): McpConfigLeafV1 {
   const process = pluginProcessConfig({ ...input, sourceName: input.entry.sourceName })
-  const config = renderMcpConfig(input.entry, process.render, process.bindings)
+  const optional = (text: Text, field: string): boolean => text.some(part => {
+    if (typeof part === "string") return false
+    if ("secret" in part) return (field === part.secret || field === "") && input.description.secrets?.some(need => need.id === part.secret && need.optional === true) === true
+    if ("option" in part) return (field === part.option || field === "") && optionSecretNeed({ secrets: input.description.secrets ?? [], options: input.description.options }, part.option)?.optional === true
+    return "environment" in part && part.environment.default !== undefined && optional(part.environment.default, part.environment.name === field ? "" : field)
+  })
+  const config = renderMcpConfig(input.entry, process.render, process.bindings, text => {
+    try { return process.render(text) }
+    catch (error) { if (error instanceof PluginMcpBindingError && optional(text, error.field)) return; throw error }
+  })
   if (config.type !== "local") return config
   selectMcpVersion(config, input.entry, input.settings.mcpVersions[input.entry.id])
   return { ...config, environment: { ...process.environment(), ...config.environment } }

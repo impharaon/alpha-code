@@ -1541,6 +1541,7 @@ export const layer = (options?: Options) =>
             Effect.gen(function* () {
               const entry = yield* requireServer(name)
               const waited = waitsForFirstUse(entry) // codepuppy(#2000 F9)
+              entry.demanded = false // An explicit disconnect releases this connector's idle first-use claim.
               entry.resourceWatches.detach()
               yield* releaseEntrySessions(entry)
               yield* entry.connection.stop

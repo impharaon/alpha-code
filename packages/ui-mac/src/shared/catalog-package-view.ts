@@ -72,10 +72,10 @@ export type CatalogPackageViewV1 = {
 export type InstalledPackageCapabilitiesV1 = {
   packageId: string
   scope: "global" | { project: string }
-  presentation: { displayName: string; description?: string; version: string }
+  presentation: { displayName: string; description?: string; version: string; license?: string }
   /** `name` = 账本里的 hostName(引擎看到的名字)。 */
-  components: Array<{ componentId: string; kind: "skill" | "agent" | "command" | "mcp" | "cloud"; name: string }>
+  components: Array<{ componentId: string; kind: "skill" | "agent" | "command" | "mcp" | "cloud"; name: string; displayName?: string; shortDescription?: string }>
   cloudEntries: Array<{ id: string; behavior: CloudBehaviorV1 | CloudPipelineBehavior }>
   /** 账本的密钥需求全是必需项(`SecretNeed` 没有可选之分)。 */
-  secretNeeds: Array<{ needId: string; label: string; componentId: string }>
+  secretNeeds: Array<{ needId: string; label: string; componentId: string; optional?: boolean }>
 }

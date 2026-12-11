@@ -64,7 +64,9 @@ export type PackageTextBindings = { pluginRoot: string; skillDir?: string; proje
 export type ToolRule = { tool: string; pattern?: string }
 export type ModelHint = { alias: string } | { providerID: string; modelID: string }
 export type ArgumentSyntax = "claude" | "codex" | "opencode" | "literal"
-export type SkillDisplay = { displayName?: string; shortDescription?: string; iconSmall?: RelPath; iconLarge?: RelPath; brandColor?: string; defaultPrompt?: string }
+export type ComponentDisplayV2 = { displayName?: string; shortDescription?: string }
+export type DeclaredToolV2 = { name: string; title?: string; description?: string; readOnlyHint?: boolean; destructiveHint?: boolean }
+export type SkillDisplay = ComponentDisplayV2 & { iconSmall?: RelPath; iconLarge?: RelPath; brandColor?: string; defaultPrompt?: string }
 export type McpToolDependency = { type: "mcp"; value: string; description?: string; transport?: "stdio" | "http" | "sse"; url?: Text }
 export type Invocation = {
   argumentHint?: string
@@ -89,6 +91,9 @@ export type SecretNeed = {
   id: string
   componentId: string
   label: string
+  description?: string
+  helpUrl?: string
+  optional?: boolean
   targets: { file: RelPath; pointer: string }[]
 }
 export type LoginNeed = {
@@ -138,7 +143,7 @@ export type LanguageServer = {
   maxRestarts?: number
   diagnostics: boolean
 }
-export type EntryBase = { id: string; sourcePath: RelPath; sourceName: string }
+export type EntryBase = { id: string; sourcePath: RelPath; sourceName: string; display?: ComponentDisplayV2 }
 export type Entry = EntryBase &
   (
     | {
@@ -153,6 +158,9 @@ export type Entry = EntryBase &
     | { kind: "command" | "agent"; instruction: Text; invocation: Invocation }
     | {
         kind: "mcp"
+        defaultEnabled?: boolean
+        declaredTools?: readonly DeclaredToolV2[]
+        localApp?: { name: string; bundleId?: string }
         transport: "stdio"
         officialRecipe?: "dbhub-readonly-v1" | "dbhub-readonly-v2"
         command: Text[]
@@ -179,6 +187,9 @@ export type Entry = EntryBase &
       }
     | {
         kind: "mcp"
+        defaultEnabled?: boolean
+        declaredTools?: readonly DeclaredToolV2[]
+        localApp?: { name: string; bundleId?: string }
         transport: "http" | "sse"
         officialRecipe?: "github-remote-v1"
         url: Text
@@ -201,7 +212,7 @@ export type Diagnostic = {
   sourceName?: string
   message: string
 }
-export const KERNEL_REVISION = 7
+export const KERNEL_REVISION = 8
 /** Desktop targets for native code (I-37: no darwin-x64). */
 export const TARGET_PLATFORMS = ["darwin-arm64", "win32-x64", "win32-arm64"] as const
 export type TargetPlatform = (typeof TARGET_PLATFORMS)[number]
@@ -282,6 +293,8 @@ export type PluginPackageV2 = {
 )
 /** Minimum grammar revision used by this package, independent of its declared requirement. */
 export function requiredKernelRevision(pkg: PluginPackageV2): number {
+  if (pkg.secrets.some(need => need.description !== undefined || need.helpUrl !== undefined || need.optional !== undefined) || pkg.entries.some(entry =>
+    entry.kind !== "skill" && entry.display !== undefined || entry.kind === "mcp" && (entry.defaultEnabled !== undefined || entry.declaredTools !== undefined || entry.localApp !== undefined))) return 8
   if (pkg.entries.some(entry => entry.kind === "mcp" && entry.transport === "stdio" && (entry.appEndpoints !== undefined || entry.container !== undefined))) return 7
   if (pkg.entries.some(entry => entry.kind === "mcp" && entry.transport === "stdio" && (entry.loopbackPorts !== undefined || entry.setup !== undefined))) return 6
   // `{ executable }` is valid only beside platformTrees, so platformTrees is the sole trigger.
@@ -420,7 +433,8 @@ function validEntryShape(value: unknown): value is EntryV2 {
     typeof value.sourceName !== "string"
   )
     return false
-  const base = ["id", "kind", "sourcePath", "sourceName"]
+  const base = ["id", "kind", "sourcePath", "sourceName", "display"]
+  if (value.kind !== "skill" && value.display !== undefined && (!object(value.display) || !keys(value.display, ["displayName", "shortDescription"]) || !Object.values(value.display).every(item => typeof item === "string"))) return false
   if (value.kind === "cloud") return keys(value, [...base, "behavior"]) && cloudBehavior(value.behavior)
   if (value.kind === "opencode-plugin") return keys(value, [...base, "target", "options"]) && openCodePluginTarget(value.target) &&
     (value.options === undefined || json(value.options))
@@ -438,6 +452,10 @@ function validEntryShape(value: unknown): value is EntryV2 {
     )
   }
   if (value.kind === "mcp") {
+    base.push("defaultEnabled", "declaredTools", "localApp")
+    if (value.defaultEnabled !== undefined && typeof value.defaultEnabled !== "boolean") return false
+    if (value.localApp !== undefined && (!object(value.localApp) || !keys(value.localApp, ["name", "bundleId"]) || typeof value.localApp.name !== "string" || !value.localApp.name || !optionalString(value.localApp.bundleId))) return false
+    if (value.declaredTools !== undefined && (!Array.isArray(value.declaredTools) || !value.declaredTools.every(tool => object(tool) && keys(tool, ["name", "title", "description", "readOnlyHint", "destructiveHint"]) && typeof tool.name === "string" && !!tool.name && optionalString(tool.title) && optionalString(tool.description) && (tool.readOnlyHint === undefined || typeof tool.readOnlyHint === "boolean") && (tool.destructiveHint === undefined || typeof tool.destructiveHint === "boolean")) || new Set(value.declaredTools.map(tool => tool.name)).size !== value.declaredTools.length)) return false
     if (value.timeouts !== undefined && (!object(value.timeouts) || !keys(value.timeouts, ["startupMs", "catalogMs", "executionMs"]) || !Object.values(value.timeouts).every(value => typeof value === "number" && Number.isFinite(value) && value >= 0))) return false
     if (value.forwardEnvironment !== undefined && (!Array.isArray(value.forwardEnvironment) || !value.forwardEnvironment.every(item => object(item) && keys(item, ["name", "source"]) && typeof item.name === "string" && (item.source === "local" || item.source === "remote")))) return false
     if (value.timeoutMs !== undefined && (!Number.isSafeInteger(value.timeoutMs) || Number(value.timeoutMs) < 0))

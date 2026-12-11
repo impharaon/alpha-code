@@ -1,4 +1,4 @@
-import type { EntryV2, PackagePathBinding, Text } from "./plugin-package"
+import type { EntryV2, PackagePathBinding, PluginPackageV2, Text } from "./plugin-package"
 
 /** Visit only Text slots, never arbitrary JSON options or language-server settings. */
 export function privilegedEntryBindings(entry: EntryV2): { binding: PackagePathBinding; path: string }[] {
@@ -67,3 +67,24 @@ function textExecutables(value: Text | undefined, path: string, commandItem: boo
 }
 
 function pointer(key: string): string { return key.replaceAll("~", "~0").replaceAll("/", "~1") }
+
+
+/** A package option keeps its original storage identity even when only one connector consumes it. */
+export function entrySecretNeeds(pkg: Pick<PluginPackageV2, "secrets" | "options">, entry: EntryV2) {
+  const referenced = new Set<string>()
+  const visit = (text: Text | undefined): void => {
+    for (const part of text ?? []) {
+      if (typeof part === "string") continue
+      if ("secret" in part) referenced.add(part.secret)
+      if ("environment" in part) visit(part.environment.default)
+      if ("option" in part) {
+        const key = "/userConfig/" + pointer(part.option)
+        const option = pkg.options?.[part.option]
+        if (typeof option?.default === "object") referenced.add(option.default.secret)
+        for (const need of pkg.secrets) if (need.componentId === "$package" && need.targets.some(target => target.pointer === key || target.pointer === key + "/default")) referenced.add(need.id)
+      }
+    }
+  }
+  for (const [, value] of entryTexts(entry)) visit(value)
+  return pkg.secrets.filter(need => need.componentId === entry.id || referenced.has(need.id))
+}

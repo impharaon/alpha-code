@@ -1,4 +1,4 @@
-import { KERNEL_REVISION, TARGET_PLATFORMS, pluginExecutableName, pluginRelativePath, pluginTreeDigest, validatePluginStructure } from "./plugin-package"
+import { KERNEL_REVISION, requiredKernelRevision, TARGET_PLATFORMS, pluginExecutableName, pluginRelativePath, pluginTreeDigest, validatePluginStructure } from "./plugin-package"
 import type { EntryV2, PluginPackageV2, TreeNode } from "./plugin-package"
 import { executableTextParts, privilegedEntryBindings } from "./package-path-bindings"
 
@@ -143,9 +143,10 @@ function decode(input: unknown): PackageDecodeResult {
   if (Array.isArray(input.secrets)) input.secrets.forEach((need, index) => {
     const path = "/secrets/" + index
     if (!record(need)) { errors.push(error("schema", path, "Invalid secret need")); return }
-    checkKeys(need, ["id", "componentId", "label", "targets"], path, errors)
+    checkKeys(need, ["id", "componentId", "label", "description", "helpUrl", "optional", "targets"], path, errors)
     if (typeof need.id !== "string" || typeof need.label !== "string" || typeof need.componentId !== "string" ||
       need.componentId !== "$package" && (!Array.isArray(input.entries) || !input.entries.some(entry => record(entry) && entry.id === need.componentId))) errors.push(error("schema", path, "Invalid secret identity"))
+    if (!optionalString(need.description) || !optionalString(need.helpUrl) || (need.optional !== undefined && typeof need.optional !== "boolean")) errors.push(error("schema", path, "Invalid secret metadata"))
     if (!Array.isArray(need.targets)) { errors.push(error("schema", path + "/targets", "Expected secret targets")); return }
     need.targets.forEach((target, index) => {
       if (!record(target)) { errors.push(error("schema", path + "/targets/" + index, "Invalid target")); return }
@@ -162,6 +163,8 @@ function decode(input: unknown): PackageDecodeResult {
     if (typeof item.path !== "string" || !optionalString(item.field) || !optionalString(item.sourceName) || typeof item.message !== "string" ||
       !["invalid-definition", "missing-entry", "unresolved-app-id", "native-js-plugin", "unavailable-trigger", "unsupported-host-capability", "unsupported-setting"].includes(String(item.code))) errors.push(error("schema", path, "Invalid diagnostic"))
   })
+  if (!errors.length && requiredKernelRevision(input as PluginPackageV2) === 8 && (input.requires as { kernelRevision: number }).kernelRevision < 8)
+    errors.push(error("schema", "/requires/kernelRevision", "Connector metadata requires kernel revision 8"))
   return errors.length ? { ok: false, errors } : { ok: true, value: input as PluginPackageV2 }
 }
 

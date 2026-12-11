@@ -22,7 +22,7 @@ test("tarball is deterministic and imports standalone with no node_modules", asy
     expect(await Bun.file(join(directory, "second/kernel-pin.json")).text()).toBe(firstPin)
     const pin: KernelDistributionPin = JSON.parse(firstPin)
     expect(pin).toEqual({
-      schema: "codepuppy.kernel-pin.v1", packageVersion, kernelRevision: 7,
+      schema: "codepuppy.kernel-pin.v1", packageVersion, kernelRevision: 8,
       alphaCodeCommit: Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: import.meta.dir }).stdout.toString().trim(),
       tarballFile, tarballSha256: "sha256:" + sha256Hex(await Bun.file(first).bytes()),
     })
@@ -49,7 +49,7 @@ test("tarball is deterministic and imports standalone with no node_modules", asy
       import { createHash } from "node:crypto";
       import { readFileSync } from "node:fs";
       import { KERNEL_REVISION, requiredKernelRevision, decodePluginPackageV2, sha256Hex, canonicalJsonBytes, decodePluginCatalogV2, convertBundledPlugin, convertPluginTree, targetPlatformOf, installedPackageTree, decodePlatformPayloadIndexV1 } from "./package/dist/index.js";
-      assert.equal(KERNEL_REVISION, 7);
+      assert.equal(KERNEL_REVISION, 8);
       assert.equal(targetPlatformOf("win32", "arm64"), "win32-arm64");
       assert.equal(typeof installedPackageTree, "function");
       assert.equal(typeof decodePlatformPayloadIndexV1, "function");
@@ -66,7 +66,7 @@ test("tarball is deterministic and imports standalone with no node_modules", asy
       assert.equal(requiredKernelRevision(localized), 4);
       assert.equal(decodePluginPackageV2(localized).ok, true);
       assert.equal(converted.package.entries[0].sourceName, "frontend-design");
-      const result = decodePluginCatalogV2({ schema: "codepuppy.plugin-catalog.v2", version: "1", generatedAt: "2026-11-30T00:00:00Z", kernelRevision: KERNEL_REVISION, packages: [{ id: "skill:sample", minKernelRevision: KERNEL_REVISION, manifest: converted.package }] });
+      const result = decodePluginCatalogV2({ schema: "codepuppy.plugin-catalog.v2", version: "1", generatedAt: "2026-11-30T00:00:00Z", kernelRevision: KERNEL_REVISION, packages: [{ id: "skill:sample", minKernelRevision: converted.package.requires.kernelRevision, manifest: converted.package }] });
       assert.equal(result.ok, true);
       assert.equal(result.usable.length, 1);
       assert.equal(typeof convertBundledPlugin, "function");

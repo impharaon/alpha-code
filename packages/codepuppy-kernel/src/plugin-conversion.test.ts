@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { join } from "node:path"
 import { captureFixture, captureStandardFixture, fixtureRoot } from "../../ui-mac/test-fixtures/plugin-helper/fixture"
-import { canonicalJson, convertPluginTree, convertMcpServerDefinition, convertBundledPlugin, decodePluginPackageV2, pinContainerImages, pluginInstructionDefinition, requiredKernelRevision, sha256Hex } from "./index"
+import { canonicalJson, convertPluginTree, convertMcpServerDefinition, convertBundledPlugin, decodePluginPackageV2, pinContainerImages, pluginInstructionDefinition, entrySecretNeeds, requiredKernelRevision, sha256Hex } from "./index"
 import type { Json, PluginIdentity, Capture, PluginPackageV2 } from "./index"
 import { manifest } from "../test/fixture"
 import githubRegistry from "../../ui-mac/test-fixtures/plugin-helper/registry/github-registry-version.json"
@@ -238,7 +238,11 @@ test("recorded v1 converter parity covers Claude, Codex, OpenCode, registry, ski
   // Keep the historical baselines after lane C removes that implementation; never regenerate from V2.
   const digest = (value: PluginPackageV2) => sha256Hex(new TextEncoder().encode(canonicalJson({
     ...Object.fromEntries(parity.fields.map(key => [key, value[key as keyof PluginPackageV2]])),
-    entries: value.entries.filter(entry => entry.kind !== "opencode-plugin"),
+    entries: value.entries.filter(entry => entry.kind !== "opencode-plugin").map(entry => {
+      if (entry.kind === "skill") return entry
+      const { display, ...legacy } = entry
+      return legacy // additive KR8 presentation is checked separately above
+    }),
     diagnostics: value.diagnostics.filter(item => item.code !== "native-js-plugin"),
   })))
   for (const name of ["claude:feature-dev", "claude:plugin-dev", "codex:temporal", "codex:openai-developers", "claude:hookify", "claude:pyright-lsp", "claude:learning-output-style"] as const)
@@ -262,5 +266,52 @@ test("OpenCode MCP conversion preserves OAuth callback URLs through strict V2 de
     const entry = converted.package.entries.find(entry => entry.kind === "mcp" && entry.sourceName === "callback")
     expect(entry).toMatchObject({ oauth: { oauth: { clientId: "public-client-id", scopes: ["read"], redirectUri } } })
     expect(decodePluginPackageV2(converted.package)).toMatchObject({ ok: true })
+  }
+})
+
+
+// Integration: plugin and remote endpoint come from pinned OpenAI/Registry samples; only our approved KR8 metadata and auth variants are overlaid.
+test("connector sidecar closes Claude Codex OpenCode and bundled factories without changing package secret identity", async () => {
+  const original = await captureStandardFixture("codex:openai-developers")
+  const document = JSON.parse(new TextDecoder().decode(await original.readFile(".mcp.json")))
+  expect(document.mcpServers).toBeDefined()
+  const recorded = { url: githubRegistry.server.remotes[0]!.url }
+  const servers = {
+    public: { ...recorded, title: "公开数据", note: "无需授权的数据" },
+    token: { ...recorded, headers: { Authorization: "Bearer ${user_config.token}" } },
+    login: { ...recorded },
+    local: { command: "npx", args: ["-y", "figma-developer-mcp@0.13.2", "--stdio"] },
+  }
+  const metadata = { schemaVersion: 1, connectors: {
+    public: { auth: { mode: "none" }, declaredTools: [{ name: "lookup", title: "查询", readOnlyHint: true }] },
+    token: { displayName: "令牌数据", shortDescription: "使用服务令牌查询", auth: { mode: "secret", header: "Authorization", label: "服务令牌", description: "只用于此服务", helpUrl: "https://example.test/token", optional: true } },
+    login: { auth: { mode: "oauth", required: true } },
+    local: { displayName: "本机连接", defaultEnabled: false, localApp: { name: "本机应用", loopbackPorts: [8123] } },
+  } }
+  for (const ecosystem of ["claude", "codex", "opencode"] as const) {
+    const base = await captureFixture(ecosystem === "opencode" ? "superpowers" : "plugins/frontend-design", {}, ecosystem === "codex" ? "claude" : ecosystem)
+    const source = { ...base.source, ecosystem }
+    const pluginPath = ecosystem === "claude" ? ".claude-plugin/plugin.json" : ecosystem === "codex" ? "plugin.json" : "package.json"
+    const changes = {
+      [pluginPath]: JSON.stringify({ name: "connector-sample", userConfig: { token: { type: "string", title: "token", sensitive: true } } }),
+      [ecosystem === "opencode" ? "opencode.json" : ".mcp.json"]: JSON.stringify(ecosystem === "opencode" ? { mcp: { servers: Object.fromEntries(Object.entries(servers).map(([name, server]) => [name, name === "local" ? { type: "local", command: ["npx", "-y", "figma-developer-mcp@0.13.2", "--stdio"] } : { ...server, type: "remote" }])) } } : { mcpServers: servers }),
+      ".codepuppy-plugin/connectors.json": JSON.stringify(metadata),
+    }
+    const captured = await captureFixture(ecosystem === "opencode" ? "superpowers" : "plugins/frontend-design", changes, ecosystem === "codex" ? "claude" : ecosystem)
+    const converted = await convertPluginTree({ ...captured, source }, identity)
+    expect(converted.package.provider).toBe(ecosystem === "claude" ? "claude-code" : ecosystem)
+    expect(converted.package.requires.kernelRevision).toBe(8)
+    expect(decodePluginPackageV2(converted.package)).toMatchObject({ ok: true })
+    const connectors = converted.package.entries.filter(entry => entry.kind === "mcp")
+    expect(connectors.find(entry => entry.sourceName === "public")).toMatchObject({ display: { displayName: "公开数据", shortDescription: "无需授权的数据" }, oauth: false, declaredTools: [{ name: "lookup", readOnlyHint: true }] })
+    const token = connectors.find(entry => entry.sourceName === "token")!
+    const needs = entrySecretNeeds(converted.package, token)
+    expect(needs).toHaveLength(1)
+    expect(needs[0]).toMatchObject({ componentId: "$package", label: "服务令牌", optional: true })
+    expect(converted.package.secrets).toHaveLength(1)
+    expect(connectors.find(entry => entry.sourceName === "login")).toMatchObject({ oauth: { required: true } })
+    expect(connectors.find(entry => entry.sourceName === "local")).toMatchObject({ defaultEnabled: false, localApp: { name: "本机应用" }, loopbackPorts: [8123] })
+    const bundled = { ...converted.package, provider: "bundled" as const, source: { kind: "bundled" as const, locator: "plugins/sample" } }
+    expect((await convertBundledPlugin({ ...captured, readFile: async () => new TextEncoder().encode(canonicalJson(bundled)) })).package).toEqual(bundled)
   }
 })

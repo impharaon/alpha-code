@@ -15,10 +15,35 @@ const KEYWORDS = new Set(
 
 const HASH_COMMENT = new Set(["python", "py", "bash", "sh", "shell", "zsh", "yaml", "yml", "toml", "ruby", "rb"])
 
-/** 按行分词;多行注释与多行字符串跨行保持状态。 */
+const MARKDOWN = new Set(["md", "markdown", "mdx"])
+
+/** Markdown 原文:只标标题行、围栏行与行内代码;正文是文字,不按程序语言着色(撇号、if、数字都不是语法)。 */
+function tokenizeMarkdown(lines: string[]): Token[][] {
+  let fenced = false
+  return lines.map((line) => {
+    if (/^[ \t]{0,3}(`{3,}|~{3,})/.test(line)) {
+      fenced = !fenced
+      return line ? [{ text: line, cls: "c" }] : []
+    }
+    if (fenced) return line ? [{ text: line, cls: "s" }] : []
+    if (/^[ \t]{0,3}#{1,6}(\s|$)/.test(line)) return [{ text: line, cls: "k" }]
+    const out: Token[] = []
+    let rest = line
+    for (let hit = /`[^`]+`/.exec(rest); hit; hit = /`[^`]+`/.exec(rest)) {
+      if (hit.index > 0) out.push({ text: rest.slice(0, hit.index) })
+      out.push({ text: hit[0], cls: "s" })
+      rest = rest.slice(hit.index + hit[0].length)
+    }
+    if (rest) out.push({ text: rest })
+    return out
+  })
+}
+
+/** 按行分词;多行注释与多行字符串跨行保持状态。Markdown 只标结构(见 tokenizeMarkdown)。 */
 export function tokenize(code: string, language = ""): Token[][] {
   const hashComments = HASH_COMMENT.has(language.toLowerCase())
   const lines = code.replace(/\r\n?/g, "\n").split("\n")
+  if (MARKDOWN.has(language.toLowerCase())) return tokenizeMarkdown(lines)
   let block: "comment" | "`" | undefined
   return lines.map((line) => {
     const out: Token[] = []

@@ -118,7 +118,7 @@ describe("REQ-108 file viewer real Solid mount", () => {
     ;(src as HTMLButtonElement).click()
     await flush()
     expect(host.querySelector("[data-codepuppy-fv-markdown]")).toBeNull()
-    expect(host.querySelector(".a-wb-code")!.textContent).toContain("# Hello")
+    expect(host.querySelector(".ui-code.view .src")!.textContent).toContain("# Hello")
     // 交互契约:切换模式不重新读取。
     expect(harness.calls.readChunk.length).toBe(readsBefore)
     expect(harness.calls.openRead).toEqual(["docs/arch.md"])
@@ -235,7 +235,7 @@ describe("REQ-108 file viewer real Solid mount", () => {
     harness.viewer().open("weird.txt")
     await flushTimers()
     expect(host.textContent).toContain("二进制")
-    expect(host.querySelector(".a-wb-code")).toBeNull()
+    expect(host.querySelector(".ui-code.view")).toBeNull()
   })
 
   test("unsupported format renders the honest card whose actions go through the guarded channels (AC6)", async () => {
@@ -914,18 +914,25 @@ describe("#1926 #1994 native document zoom through the preview menu", () => {
     expect(current(harness)).toEqual({ kind: "fit-width" })
   })
 
-  test("Markdown:源码 / 预览在菜单里切换,不重新读取;文件动作走查看器自己的通道", async () => {
+  // 0.3.7 #file-preview-md:「预览 | 源码」是页签栏的分段控件,读的是查看器登记的 markdownMode;「⋯」里不再重复这一项。
+  test("Markdown:源码 / 预览经登记的 markdownMode 切换,不重新读取;文件动作走查看器自己的通道", async () => {
     const harness = runtime.createViewerHarness({ files: { "docs/arch.md": { content: "# Hello\n\nWorld." } }, previewActions: true })
     const host = mount(harness.View)
     await flush()
     harness.viewer().open("docs/arch.md")
     await flushTimers()
-    expect(host.querySelector("[data-codepuppy-fv-markdown]")).not.toBeNull()
+    expect(host.querySelector("[data-codepuppy-fv-markdown] .ui-prose h1")!.textContent).toBe("Hello")
     const reads = harness.calls.openRead.length
-    await choose(harness, "显示源码")
+    type Mode = { current: () => string; set: (mode: "preview" | "source") => void }
+    const mode = () => (harness.previewStore() as { viewerActions: () => { markdownMode?: Mode } }).viewerActions().markdownMode!
+    expect((await menu(harness)).some((entry) => entry.label === "显示源码" || entry.label === "显示预览")).toBe(false)
+    mode().set("source")
+    await flush()
+    expect(mode().current()).toBe("source")
     expect(host.querySelector("[data-codepuppy-fv-markdown]")).toBeNull()
-    expect((await menu(harness)).some((entry) => entry.label === "显示预览")).toBe(true)
-    await choose(harness, "显示预览")
+    expect(host.querySelector(".ui-code.view .src")!.textContent).toContain("# Hello")
+    mode().set("preview")
+    await flush()
     expect(host.querySelector("[data-codepuppy-fv-markdown]")).not.toBeNull()
     expect(harness.calls.openRead.length).toBe(reads)
     await choose(harness, "保存到…")

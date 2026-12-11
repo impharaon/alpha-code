@@ -2636,8 +2636,6 @@ export const dict = {
   "codepuppy.preview.menu.revealFinder": "Show in Finder",
   "codepuppy.preview.menu.openDefault": "Open with default app",
   "codepuppy.preview.menu.openWindow": "Open in a separate window",
-  "codepuppy.preview.menu.showSource": "Show source",
-  "codepuppy.preview.menu.showPreview": "Show preview",
   "codepuppy.preview.zoom.toolbar": "Zoom",
   "codepuppy.preview.zoom.fitWidth": "Fit width",
   "codepuppy.preview.zoom.actualSize": "Actual size",

@@ -19,13 +19,60 @@ import { createEngineOutput, type TerminalSessions } from "../src/renderer/store
 import { createTerminalView, type TerminalView } from "../src/renderer/services/terminal-renderer"
 import type { CodePuppyTerminalEngineChannel } from "../src/renderer/codepuppy-ui/session-rail/terminal/terminal-rail-core"
 
-const SAMPLES: Record<string, string> = { "report.docx": docx, "deck.pptx": pptx, "sheet.xlsx": xlsx, "chart.png": png }
+const SAMPLES: Record<string, string> = { "report.docx": docx, "deck.pptx": pptx, "sheet.xlsx": xlsx, "chart.png": png, "docs/assets/price-bands.png": png }
+// 0.3.7 #file-preview-code / #file-preview-md:代码(含一行超宽)、6000 行的大文件与一份带表格、提示块、相对图片、远程图、代码块、链接的 Markdown。
+const WIDE = `export const ENTITLEMENT_MATRIX = { free: ["chat"], pro: ["chat", "cloud", "image"], team: ["chat", "cloud", "image", "admin", "audit", "export", "sso", "scim"] } as const // ${"x".repeat(160)}`
+const TEXT: Record<string, string> = {
+  "src/entitlement.ts": [
+    `import { plans } from "./plans"`,
+    ``,
+    `/** 判断账户能不能用某项云能力。 */`,
+    `export function canUse(plan: string, feature: string): boolean {`,
+    `  const allowed = plans[plan] ?? []`,
+    `  return allowed.includes(feature) && feature !== "admin"`,
+    `}`,
+    WIDE,
+    ...Array.from({ length: 44 }, (_, i) => `export const limit${i} = ${i * 10} // 第 ${i} 档`),
+  ].join("\n"),
+  "src/big.ts": Array.from({ length: 6000 }, (_, i) => `export const value${i + 1} = ${i + 1} // line ${i + 1}`).join("\n"),
+  "docs/季度复盘.md": [
+    "# 季度复盘：价格带与渠道",
+    "",
+    "300–500 元价格带贡献了本季度 **41%** 的销量,详见 [数据看板](https://example.com/board)。",
+    "",
+    "> [!NOTE]",
+    "> 西南门店数据截至 9 月 28 日,最后两天按日均补齐。",
+    "",
+    "## 各价格带销量",
+    "",
+    "| 价格带 | 销量（万件） | 占比 |",
+    "| --- | ---: | ---: |",
+    "| 200 元以下 | 22.3 | 9% |",
+    "| 300–500 元 | 101.4 | 41% |",
+    "",
+    "![价格带分布](./assets/price-bands.png)",
+    "",
+    "![追踪像素](https://tracker.example/pixel.png)",
+    "",
+    "## 怎么复现",
+    "",
+    "```sql",
+    "select price_band, sum(units) as units",
+    "from store_sales",
+    "group by price_band;",
+    "```",
+    "",
+    "- 在西南追加 40 家门店",
+    "- 1 月中旬前完成两场品牌直播专场",
+  ].join("\n"),
+}
 const directory = "/Users/me/orbit-web"
 const identity = { serverKey: "sidecar", directory, sessionID: "ses_1" }
 
-type Harness = { __placements: NativePlacement[]; __openPreview: (relPath: string) => void; __openInlinePreview: (url: `data:${string}`) => void; __harnessReady: boolean }
+type Harness = { __placements: NativePlacement[]; __links: string[]; __openPreview: (relPath: string) => void; __openInlinePreview: (url: `data:${string}`) => void; __harnessReady: boolean }
 const harness = window as unknown as Harness
 harness.__placements = []
+harness.__links = []
 
 const reads = new Map<string, Uint8Array>()
 let nextRead = 0
@@ -43,8 +90,9 @@ Object.defineProperty(window, "api", {
     workspaceFile: {
       openRead: async (_directory: string, relPath: string) => {
         const url = SAMPLES[relPath]
-        if (!url) return { ok: false, code: "not-found" }
-        const bytes = new Uint8Array(await (await fetch(url)).arrayBuffer())
+        const text = TEXT[relPath]
+        if (!url && text === undefined) return { ok: false, code: "not-found" }
+        const bytes = text !== undefined ? new TextEncoder().encode(text) : new Uint8Array(await (await fetch(url!)).arrayBuffer())
         const readId = `read_${++nextRead}`
         reads.set(readId, bytes)
         return { ok: true, readId, totalBytes: bytes.length }
@@ -71,6 +119,7 @@ Object.defineProperty(window, "api", {
       setZoom: () => ok({ ok: true }),
     },
     runArtifacts: { projectUsage: () => ok({ ok: false, reason: "harness" }) },
+    openLink: (href: string) => void harness.__links.push(href),
   },
 })
 

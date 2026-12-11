@@ -2607,8 +2607,6 @@ export const dict = {
   "codepuppy.preview.menu.revealFinder": "在访达中显示",
   "codepuppy.preview.menu.openDefault": "用默认应用打开",
   "codepuppy.preview.menu.openWindow": "在独立窗口打开",
-  "codepuppy.preview.menu.showSource": "显示源码",
-  "codepuppy.preview.menu.showPreview": "显示预览",
   "codepuppy.preview.zoom.toolbar": "缩放",
   "codepuppy.preview.zoom.fitWidth": "适合宽度",
   "codepuppy.preview.zoom.actualSize": "原始大小",

@@ -12,6 +12,7 @@
 
 import { createSignal } from "solid-js"
 import type { TimelineMediaSource } from "../../session-timeline/timeline-model"
+import { readWorkspaceBytes } from "../../../features/preview/preview-io"
 import {
   detectOoxmlContainer,
   OOXML_LIMITS,
@@ -357,6 +358,13 @@ export function createFileViewerState(io: FileViewerIO) {
     if (entry) io.saveCopy(entry.path)
   }
 
+  /**
+   * 同一工作区里另一个文件的全部字节(Markdown 的相对路径图片用,0.3.7 #file-preview-md):与主文件同一条受控读取通道,
+   * 超过图片上限按「太大」拒绝,不截断冒充完整。
+   */
+  const readBytes = (path: string) =>
+    readWorkspaceBytes({ openRead: (_directory, relPath) => io.openRead(relPath), readChunk: io.readChunk, closeRead: async (readId) => io.closeRead(readId) }, "", path, FILE_VIEWER_IMAGE_MAX_BYTES)
+
   /** 卸载清理(切会话经 keyed remount 也走这里)。 */
   const dispose = () => {
     abortRead()
@@ -376,6 +384,7 @@ export function createFileViewerState(io: FileViewerIO) {
     openExternal,
     reveal,
     saveCopy,
+    readBytes,
     dispose,
   }
 }

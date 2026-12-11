@@ -83,7 +83,7 @@ export function MdInlineView(props: { nodes: MdInline[] }) {
 }
 
 /** 远程图默认不发请求(REQ-095 AC#4);https 图可显式点击加载,其余永不可加载。 */
-function MdImage(props: { src: string | null; alt: string; blocked: "remote" | "unsafe" }) {
+function MdImage(props: { src: string | null; alt: string; blocked: "remote" | "unsafe" | "local" }) {
   const [loaded, setLoaded] = createSignal(false)
   return (
     <Show

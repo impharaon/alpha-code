@@ -14,6 +14,7 @@ const io = readFileSync(join(import.meta.dir, "file-viewer-io.ts"), "utf8")
 const wiring = readFileSync(join(import.meta.dir, "session-rail-files.tsx"), "utf8")
 const shell = readFileSync(join(import.meta.dir, "../../session-workspace/session-workspace-shell.tsx"), "utf8")
 const reviewView = readFileSync(join(import.meta.dir, "../review/review-panel-view.tsx"), "utf8")
+const markdownProse = readFileSync(join(import.meta.dir, "../../../features/preview/markdown-prose.tsx"), "utf8")
 
 describe("REQ-108 file viewer real Solid mount", () => {
   test("component cases run green in a real Solid+happy-dom mount", () => {
@@ -62,11 +63,14 @@ describe("REQ-108 AC2: renderer registry is the only format authority", () => {
 
   test("text content reuses the workbench content bricks (同一份净化模型渲染)", () => {
     expect(view).toContain(`from "../../artifact-workbench/renderers/content-views"`)
-    expect(view).toContain("parseMarkdownModel")
-    // 铁律:文本内容只经 Solid 文本节点 —— 查看器不得引入 innerHTML/iframe。
-    for (const token of ["innerHTML", "<iframe", "dangerously"]) {
-      expect({ token, present: view.includes(token) }).toEqual({ token, present: false })
-    }
+    // 0.3.7 #file-preview-md:Markdown 预览经 MarkdownProse 渲染,仍是同一份净化模型。
+    expect(view).toContain(`from "../../../features/preview/markdown-prose"`)
+    expect(markdownProse).toContain("parseMarkdownModel")
+    // 铁律:文本内容只经 Solid 文本节点 —— 查看器与 Markdown 正文都不得引入 innerHTML/iframe。
+    for (const [file, source] of Object.entries({ view, markdownProse }))
+      for (const token of ["innerHTML", "<iframe", "dangerously"]) {
+        expect({ file, token, present: source.includes(token) }).toEqual({ file, token, present: false })
+      }
   })
 })
 

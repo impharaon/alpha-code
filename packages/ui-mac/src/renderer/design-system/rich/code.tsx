@@ -1,5 +1,5 @@
-// CodeBlock / DiffViewer / CopyButton。着色只分五类,文本逐段放进 span(不经 innerHTML)。
-import { createMemo, createSignal, For, onCleanup, Show, type JSX } from "solid-js"
+// CodeBlock / CodeView / DiffViewer / CopyButton。着色只分五类,文本逐段放进 span(不经 innerHTML)。
+import { createMemo, createSignal, For, onCleanup, onMount, Show, type JSX } from "solid-js"
 import { IconButton } from "../primitives/button"
 import { parseUnifiedDiff, tokenize, type Token } from "./code-tokens"
 
@@ -54,6 +54,83 @@ export function CodeBlock(props: { code: string; language?: string; title?: stri
           </For>
         </code>
       </pre>
+    </div>
+  )
+}
+
+/** 文件视图的行高与上下留白(px):按行开窗靠固定行高算位置,CSS 的 .ui-code.view 用同一组数。 */
+const VIEW_LINE = 20
+const VIEW_PAD_TOP = 12
+const VIEW_PAD_BOTTOM = 24
+/** 视口上下各多画的行数;量到视口之前先画这么多行。 */
+const VIEW_OVERSCAN = 40
+const VIEW_FIRST_PAINT = 200
+const VIEW_TAB = 4
+
+/** 一行的显示宽度(按等宽字符计):制表符算 VIEW_TAB,全角 / 中日韩字符算两个。 */
+function columnsOf(line: string) {
+  let columns = 0
+  for (const ch of line) {
+    if (ch === "\t") columns += VIEW_TAB - (columns % VIEW_TAB)
+    else columns += /[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe4f\uff00-\uff60\uffe0-\uffe6]/.test(ch) ? 2 : 1
+  }
+  return columns
+}
+
+/**
+ * CodeView(CodeBlock 的文件视图变体,0.3.7 #file-preview-code):铺满所在区域,行号列等宽、不可选、横滚时停在左侧;
+ * 语法着色(`language` 为 null 时是纯文本);横纵双向滚动,长行不折;右上角浮着复制整份原文的按钮。
+ * 只画视口附近的行 —— 几万行的文件也只挂几十行的节点;横向宽度按最长的一行先撑开,纵向滚动时不跟着变。
+ */
+export function CodeView(props: { code: string; language: string | null; label: string; copyLabel?: string; onCopyError?: (message: string) => void }) {
+  const raw = createMemo(() => props.code.replace(/\r\n?/g, "\n").split("\n"))
+  const lines = createMemo<ReadonlyArray<ReadonlyArray<Token>>>(() => (props.language === null ? raw().map((text) => (text ? [{ text }] : [])) : tokenize(props.code, props.language)))
+  const widest = createMemo(() => raw().reduce((max, line) => Math.max(max, columnsOf(line)), 0))
+  const [view, setView] = createSignal({ top: 0, height: 0 })
+  let scroller!: HTMLDivElement
+  const measure = () => setView({ top: scroller.scrollTop, height: scroller.clientHeight })
+  onMount(() => {
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(scroller)
+    onCleanup(() => observer.disconnect())
+  })
+  const range = createMemo(() => {
+    const total = lines().length
+    const { top, height } = view()
+    if (height <= 0) return { start: 0, end: Math.min(total, VIEW_FIRST_PAINT) }
+    const start = Math.max(0, Math.floor((top - VIEW_PAD_TOP) / VIEW_LINE) - VIEW_OVERSCAN)
+    return { start: Math.min(start, total), end: Math.min(total, Math.ceil((top + height - VIEW_PAD_TOP) / VIEW_LINE) + VIEW_OVERSCAN) }
+  })
+  // 行号(数字)作键:滚动时留在窗口里的行原样保留,只增删进出窗口的那些。
+  const shown = createMemo(() => {
+    const { start, end } = range()
+    return Array.from({ length: end - start }, (_, index) => start + index)
+  })
+  const offset = () => `${VIEW_PAD_TOP + range().start * VIEW_LINE}px`
+  return (
+    <div class="ui-code-file">
+      <div class="code-scroll" ref={scroller} tabIndex={0} aria-label={props.label} onScroll={measure}>
+        <div class="ui-code view" style={{ height: `${lines().length * VIEW_LINE + VIEW_PAD_TOP + VIEW_PAD_BOTTOM}px` }}>
+          <div class="gutter" aria-hidden="true" style={{ "padding-top": offset() }}>
+            <For each={shown()}>{(index) => <span>{index + 1}</span>}</For>
+          </div>
+          <pre class="src" style={{ "padding-top": offset(), "min-width": `calc(${widest()}ch + 70px)` }}>
+            <code>
+              <For each={shown()}>
+                {(index) => (
+                  <span class="l">
+                    <Tokens tokens={lines()[index] ?? []} />
+                  </span>
+                )}
+              </For>
+            </code>
+          </pre>
+        </div>
+      </div>
+      <div class="pv-float">
+        <CopyButton text={() => props.code} label={props.copyLabel ?? "复制"} onError={props.onCopyError} />
+      </div>
     </div>
   )
 }

@@ -309,5 +309,6 @@ R4 修正回执:
 - 偏离：无新产品决定；为完成已授权 AC 同步上述必要消费者，未迁移旧任务/记录。历史计划保留为实施来源。
 
 - r2 接缝处置：编排器批准 core MCP 客户端维护挂起集合与跨会话派发租约；原并发回归增加任务正常完成和交互表单仍打开的断言。modern 路径与 main 严格归属检查保持原契约。
+- r2 关联测试同步：`core/test/codepuppy-mcp-runtime.test.ts` 原用例要求跨会话调用先互等再发布 global/ambiguous 表单，与已批准租约冲突；同文件改验两个精确 sessionID 的原生表单、前后包钩子归属与单进程复用。`docs/architecture/codepuppy-authority-registry.json` 仅机械同步该测试名称。额外文件属于执行规则允许的旧行为断言与注册表同步。
 
 - 同调用链补充：`shell/root.tsx` 使用主引擎已有 server key 打开运行记录，避免把主引擎再登记成“后台自动化”HTTP 连接；`renderer/i18n/{zh,en}.ts` 移除运行按钮对每日上限的承诺；配置/时间线/启动记录快照与测试的 agent 清单随退役同步。

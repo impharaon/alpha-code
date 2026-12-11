@@ -2867,7 +2867,7 @@
         },
         {
           "file": "packages/core/test/codepuppy-mcp-runtime.test.ts",
-          "name": "stdio cross-session elicitation only diagnoses ambiguous ownership and retains native forms"
+          "name": "stdio cross-session elicitation retains exact owners and native forms on one process"
         },
         {
           "file": "packages/core/test/codepuppy-mcp-runtime.test.ts",

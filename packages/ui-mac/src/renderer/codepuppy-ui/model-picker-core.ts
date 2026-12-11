@@ -291,8 +291,9 @@ function platformAvailability(
   return { kind: "available" }
 }
 
-/** Free allowance is metered by the platform; only a negative wallet balance blocks locally. */
+/** Subscription and free allowance admission are metered by the platform. */
 export function accountSummaryUsable(result: unknown): boolean {
   if (!result || typeof result !== "object" || "error" in result) return false
-  return ((result as { balanceFen?: number }).balanceFen ?? 0) >= 0
+  const summary = result as { plan?: { status?: string }; balanceFen?: number }
+  return summary.plan?.status === "active" || (summary.balanceFen ?? 0) >= 0
 }

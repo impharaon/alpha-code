@@ -10,6 +10,7 @@ export function PreviewImage(props: {
   inlineId?: string
   onError?: () => void
   openExternal?: () => void
+  saveCopy?: () => void
   registerActions?: RegisterViewerActions
 }) {
   let image!: HTMLImageElement
@@ -30,7 +31,7 @@ export function PreviewImage(props: {
     }
   }
   onMount(() => {
-    const stop = props.registerActions?.({ copyImage: () => void act("copy"), saveCopy: () => void act("save") })
+    const stop = props.registerActions?.({ copyImage: () => void act("copy"), saveCopy: props.saveCopy ?? (() => void act("save")) })
     onCleanup(() => stop?.())
   })
   return <>

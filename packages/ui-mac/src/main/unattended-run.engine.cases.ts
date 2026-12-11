@@ -170,7 +170,7 @@ await server.connect(new StdioServerTransport())
   client = engineClient({ url: running.url, username: "opencode", password: "cp-unattended" })
   store = await policyStore()
   const awaitServer = async () => ({ url: running.url, username: "opencode", password: "cp-unattended" })
-  startAutomationScheduler({ awaitServer, registerDirectory: () => {} })
+  startAutomationScheduler({ awaitServer, syncDirectories: () => {} })
   initAutomationLlm({ awaitServer })
   const connected = Promise.withResolvers<void>()
   formReader = (async () => {

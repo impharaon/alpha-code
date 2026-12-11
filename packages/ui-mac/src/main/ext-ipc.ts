@@ -59,7 +59,7 @@ import { validGitUrl, parseAgentImport } from "./ext-import-validate"
 
 import { randomUUID } from "node:crypto"
 import { pickedFiles } from "./ipc"
-import { readCachedCatalog, refreshRemoteCatalog, registerPackageCatalogReadIpcHandlers } from "./remote-catalog"
+import { readCachedCatalog, readLocalCatalog, refreshRemoteCatalog, registerPackageCatalogReadIpcHandlers } from "./remote-catalog"
 import { applyBuiltinPolicy, normalizeBuiltinPolicy, protectionInfo, readBuiltinPolicy, resetBuiltinPolicy } from "./codepuppy-builtin-policy"
 import { factoryDeniedSkills } from "../../../ext/src/factory-deny"
 import { detectExternalSources, discoverExternalCandidates, importSelectedCandidates } from "./ecosystem-import"
@@ -1053,13 +1053,17 @@ const inventoryQuery = createInventoryQuery({
 
 // Hub paints use the last local projection; network refresh publishes a change separately.
 let hubCatalog: Awaited<ReturnType<typeof resolveEffectiveCatalog>> | undefined
+let hubCatalogInitial: Promise<Awaited<ReturnType<typeof resolveEffectiveCatalog>>> | undefined
 let hubCatalogRefresh: Promise<void> | undefined
 let hubCatalogReadAt = 0
 const resolveHubCatalog = async () => {
   if (!hubCatalog) {
-    const bundled = verifyCatalogSnapshot(bundledSnapshot as SignedCatalogSnapshot, "stable", Date.now())
-    if (!bundled) throw Error("Bundled V2 catalog verification failed")
-    hubCatalog = { entries: [], channel: "bundled", version: bundled.catalog.version }
+    hubCatalogInitial ??= readLocalCatalog(userDataPath, registryChannel).catch(() => {
+      const bundled = verifyCatalogSnapshot(bundledSnapshot as SignedCatalogSnapshot, "stable", Date.now())
+      if (!bundled) throw Error("Bundled V2 catalog verification failed")
+      return { entries: [], channel: "bundled" as const, version: bundled.catalog.version }
+    })
+    hubCatalog = await hubCatalogInitial
   }
   if (!hubCatalogRefresh && Date.now() - hubCatalogReadAt > 30_000) {
     hubCatalogReadAt = Date.now()

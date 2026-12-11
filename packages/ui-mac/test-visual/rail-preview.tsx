@@ -22,7 +22,7 @@ const SAMPLES: Record<string, string> = { "report.docx": docx, "deck.pptx": pptx
 const directory = "/Users/me/orbit-web"
 const identity = { serverKey: "sidecar", directory, sessionID: "ses_1" }
 
-type Harness = { __placements: NativePlacement[]; __openPreview: (relPath: string) => void; __harnessReady: boolean }
+type Harness = { __placements: NativePlacement[]; __openPreview: (relPath: string) => void; __openInlinePreview: (url: `data:${string}`) => void; __harnessReady: boolean }
 const harness = window as unknown as Harness
 harness.__placements = []
 
@@ -107,6 +107,7 @@ const terminalChannel: CodePuppyTerminalEngineChannel = {
 
 const preview = createPreviewStore()
 harness.__openPreview = (relPath) => preview.open({ kind: "WorkspaceFile", workspace: { serverKey: identity.serverKey, directory }, relPath })
+harness.__openInlinePreview = url => preview.open({ kind: "InlineMedia", workspace: { serverKey: identity.serverKey, directory }, sessionID: identity.sessionID, partID: "inline-image", name: "内联图片", mime: "image/png", url })
 setRightPanelOpen(true)
 
 render(

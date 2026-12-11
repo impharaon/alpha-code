@@ -1105,22 +1105,21 @@ const main = Effect.gen(function* () {
   // 自动化(REQ-021 A1/ADR-022):IPC + 主进程调度器。执行链等 serverReady(与 renderer 同一
   // Deferred;respawn 后 url/password 不变故一次 await 长期有效)。应用未运行不执行(诚实边界)。
   registerAutomationIpcHandlers()
-  const registerAutomationDirectory = (directory: string) => {
-    const target = { server: LOCAL_SIDECAR_SERVER_KEY, directory }
-    fenceWorkspaces.userOpened.register(target)
-    void fenceWorkspaces.grantWrite(target, server).catch(error => logger.warn("automation: workspace grant failed", error))
+  const syncAutomationDirectories = (directories: readonly string[]) => {
+    fenceWorkspaces.setAutomationDirectories(directories)
+    for (const directory of directories)
+      void fenceWorkspaces.grantWrite({ server: LOCAL_SIDECAR_SERVER_KEY, directory }, server).catch(error => logger.warn("automation: workspace grant failed", error))
   }
-  const awaitAutomation = async (directory = codepuppyUserWorkspaceDir()) => {
-    registerAutomationDirectory(directory)
+  const awaitAutomation = async (directory: string) => {
     const ready = await Effect.runPromise(Deferred.await(serverReady))
     await fenceWorkspaces.grantWrite({ server: LOCAL_SIDECAR_SERVER_KEY, directory }, server)
     const converge = createManagedMcpConvergence({ purpose: "interactive", root: codepuppyGlobalRoot, awaitServer: async () => ready, directory: () => directory, userDataPath: () => app.getPath("userData"), credentialsPublished })
     await converge(installedPackages().flatMap(pkg => managedMcpNamesOf(codepuppyGlobalRoot(), pkg.manifest.id)))
     return ready
   }
-  startAutomationScheduler({ awaitServer: awaitAutomation, registerDirectory: registerAutomationDirectory })
-  initAutomationLlm({ awaitServer: awaitAutomation })
-  ipcMain.handle("automation-engine-connection", async () => { const connection = await awaitAutomation(); return { serverKey: LOCAL_SIDECAR_SERVER_KEY, url: connection.url } })
+  startAutomationScheduler({ awaitServer: awaitAutomation, syncDirectories: syncAutomationDirectories })
+  initAutomationLlm({ awaitServer: () => Effect.runPromise(Deferred.await(serverReady)) })
+  ipcMain.handle("automation-engine-connection", async () => { const connection = await Effect.runPromise(Deferred.await(serverReady)); return { serverKey: LOCAL_SIDECAR_SERVER_KEY, url: connection.url } })
   // REQ-131(#1130):Settings「工具」节 —— 引擎 tool policy 面经 main 出口(同一 serverReady)。
   registerToolPolicyIpcHandlers({ awaitServer: () => Effect.runPromise(Deferred.await(serverReady)) })
   // REQ-160(#1324):每轮对话结束后把这一轮上报到 alpha-web 的存档面。主进程自己订一条
@@ -1677,8 +1676,8 @@ const main = Effect.gen(function* () {
   // 早于最近一次已开始 fork 的请求丢弃(那次 fork 已重读全部环境与凭据)。
   const respawnQueue = createSidecarRespawnQueue(doRespawnSidecar, () => forkStartedGeneration)
   const respawnSidecar = async (trigger: SidecarRespawnTrigger) => {
-    if (trigger === "host-code") await waitForAutomationIdle()
-    return respawnQueue({ trigger, observedGeneration: forkStartedGeneration })
+    const restart = () => respawnQueue({ trigger, observedGeneration: forkStartedGeneration })
+    return trigger === "host-code" ? waitForAutomationIdle(restart) : restart()
   }
 
   requestSidecarRespawn = respawnSidecar // B5:崩溃自愈复用同一互斥/合并入口

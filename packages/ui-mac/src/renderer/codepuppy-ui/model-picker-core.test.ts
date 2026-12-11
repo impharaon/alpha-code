@@ -585,5 +585,6 @@ test("free users with zero wallet balance can use platform models; errors and de
   expect(accountSummaryUsable({ plan: { status: "none" }, balanceFen: 0 })).toBe(true)
   expect(accountSummaryUsable({ plan: { status: "none" } })).toBe(true)
   expect(accountSummaryUsable({ balanceFen: -1 })).toBe(false)
+  expect(accountSummaryUsable({ plan: { status: "active" }, balanceFen: -1 })).toBe(true)
   expect(accountSummaryUsable({ error: "network" })).toBe(false)
 })

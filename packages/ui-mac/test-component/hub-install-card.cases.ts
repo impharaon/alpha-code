@@ -280,11 +280,11 @@ test("other source failures on the card keep only the localized sentence", async
   expect(host.textContent).not.toContain("Selected source could not be captured")
 })
 
-test("A4 missing both identities shows connecting state; running search reports its actual query", async () => {
+test("A4 missing both identities fails an unconfirmed result; running search reports its actual query", async () => {
   const h = harness(null)
   const host = mount(row({ requestId: undefined, phase: "completed", result: "submitted; result pending" }))
   await flush()
-  expect(word(host)).toBe("正在连接工具")
+  expect(word(host)).toBe("未能安装")
   expect(h.reads).toHaveLength(0)
   const searching = mount(row({ requestId: undefined, operation: "search", name: "playwright" }))
   await flush()
@@ -374,7 +374,7 @@ test("R12 B2 missing installed projection uses localized connecting or failure s
     const h = harness(removed ? committed() : null, [])
     const host = mount(row({ phase: "completed", packageId: removed ? PACKAGE_ID : undefined, result: removed ? "Package was removed" : "not installed: source-unreachable" }))
     await flush()
-    expect(word(host)).toBe(removed ? "正在连接工具" : "未能安装")
+    expect(word(host)).toBe("未能安装")
     expect(host.textContent).not.toContain("not installed:")
     expect(host.textContent).not.toContain("正在安装")
     expect(host.textContent).not.toContain("正在生效")
@@ -382,6 +382,15 @@ test("R12 B2 missing installed projection uses localized connecting or failure s
     await new Promise(resolve => setTimeout(resolve, 1100))
     await flush()
     expect(h.reads).toHaveLength(reads)
+    disposers.pop()!()
+  }
+  for (const result of ["HUB_UNAVAILABLE", "the Customization Center could not answer (offline)", "not installed"]) {
+    harness(null, [])
+    const host = mount(row({ phase: "completed", packageId: undefined, result }))
+    await flush()
+    expect(word(host)).toBe("未能安装")
+    expect(host.querySelector('[data-state="installing"]')).toBeNull()
+    expect(host.textContent).not.toContain(result)
     disposers.pop()!()
   }
 })

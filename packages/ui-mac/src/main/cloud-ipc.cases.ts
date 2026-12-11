@@ -630,3 +630,24 @@ test("wallet exchanges desktop login before loading and ignores an identity chan
   walletWindows.at(-1)!.closed?.()
   expect(sent.filter(item => item.channel === "account-refresh")).toHaveLength(2)
 })
+
+
+// Integration: the awaiting payload is the production N5 fixture asserted above.
+test("cloud completion ignores deleted and foreign session lookup failures", async () => {
+  const { resumeCloudRunDelivery, waitForSessionCloudRuns } = await import("./cloud-ipc")
+  const awaiting = ["ses_deleted", "ses_foreign_child"].map(sessionID => ({ directory: "/proj", sessionID, runId: "job_abc", dir: "/proj/.alpha/runs/job_abc", files: ["artifacts/a.md"] }))
+  const stores = { pending: { read: () => [], write: () => {} }, awaiting: { read: () => awaiting, write: () => {} } }
+  resumeCloudRunDelivery(stores)
+  const queried: string[] = []
+  const client = { session: { get: async ({ sessionID }: { sessionID: string }) => {
+    queried.push(sessionID)
+    if (sessionID === "ses_foreign_child") return { parentID: "ses_wsl_parent" }
+    throw Error("session unavailable")
+  } } } as unknown as Parameters<typeof waitForSessionCloudRuns>[0]
+  try {
+    expect(await waitForSessionCloudRuns(client, "ses_scheduled")).toBe(false)
+    expect(queried.toSorted()).toEqual(["ses_deleted", "ses_foreign_child", "ses_wsl_parent"])
+  } finally {
+    resumeCloudRunDelivery({ ...stores, awaiting: { read: () => [], write: () => {} } })
+  }
+})

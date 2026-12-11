@@ -172,6 +172,8 @@ export function workspacesFromRendererTabs(sources: WorkspaceUnionSources): stri
 export type FenceWorkspaceTracker = {
   readonly truthPath: string
   readonly userOpened: UserOpenedRegistry
+  /** Enabled task targets grant eligibility without becoming user-opened projects. */
+  setAutomationDirectories(directories: readonly string[]): void
   /** Consumers only: this path never records an open, including on failure/retry. */
   grantWrite(input: WorkspaceWriteProbeRequest, sidecar: SidecarListener | null): Promise<Pick<WorkspaceWriteProbeResult, "grant" | "reason">>
   probeWrite(input: WorkspaceWriteProbeRequest, sidecar: SidecarListener | null): Promise<WorkspaceWriteProbeResult>
@@ -329,6 +331,8 @@ export function bootFenceWorkspaceTruth(input: BootFenceWorkspaceTruthInput): Fe
   }))
   const defaultWorkspace = checkWorkspaceDirectory(input.eligibility, codepuppyUserWorkspaceDir(process.env, input.eligibility.homeDir))
   const opened = new Set([...current, ...(defaultWorkspace.eligible ? [defaultWorkspace.directory] : [])])
+  const automated = new Set<string>()
+  const eligibleToWrite = (directory: string) => opened.has(directory) || automated.has(directory)
   const failed = new WeakMap<SidecarListener, Set<string>>()
 
   const recompute = () => {
@@ -385,12 +389,12 @@ export function bootFenceWorkspaceTruth(input: BootFenceWorkspaceTruthInput): Fe
     if (sidecar ? !sidecar.fenced : process.platform !== "darwin") return { outcome: "unknown", grant: "no-fence" }
     if (target.server !== LOCAL_SIDECAR_SERVER_KEY) return { outcome: "unknown", grant: "not-local" }
     const candidate = identity(target.directory)
-    if (!candidate.eligible && candidate.missing && opened.has(resolve(target.directory))) {
+    if (!candidate.eligible && candidate.missing && eligibleToWrite(resolve(target.directory))) {
       // Opened, but not on disk right now: nothing to grant, no sentence (unknown is not read-only); asked again later.
       if (sidecar) noteFailed(sidecar, resolve(target.directory))
       return { ...(sidecar && answerProbe ? await sidecar.probeWrite(target.directory) : { outcome: "unknown" as const }), grant: "failed" }
     }
-    if (!candidate.eligible || !opened.has(candidate.directory)) {
+    if (!candidate.eligible || !eligibleToWrite(candidate.directory)) {
       const reason = candidate.eligible ? "not-opened-by-you" : ineligibleReason(candidate.reason)
       return { ...(sidecar && answerProbe ? await sidecar.probeWrite(target.directory) : { outcome: "unknown" as const }), grant: "ineligible", reason }
     }
@@ -436,6 +440,18 @@ export function bootFenceWorkspaceTruth(input: BootFenceWorkspaceTruthInput): Fe
     truthPath,
     quarantined,
     userOpened,
+    setAutomationDirectories(directories) {
+      const next = new Set(directories.flatMap(directory => {
+        const candidate = identity(directory, true)
+        return candidate.eligible ? [candidate.directory] : []
+      }))
+      const changed = new Set([...automated, ...next].filter(directory => automated.has(directory) !== next.has(directory)))
+      automated.clear()
+      for (const directory of next) automated.add(directory)
+      for (const directory of changed) input.onWritableChanged({ server: LOCAL_SIDECAR_SERVER_KEY, directory })
+      // Issued OS grants remain in run-lifetime carry; a survivor may still write there.
+      // Removing a task only removes eligibility for new grants, never that security history.
+    },
     async grantWrite(target, sidecar) {
       const { grant, reason } = await settle(target, sidecar, false)
       return { grant, ...(reason ? { reason } : {}) }

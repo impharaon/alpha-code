@@ -266,7 +266,7 @@ function ImageContent(props: { registerActions?: RegisterViewerActions; state: F
       }
     >
       <figure class="a-fv-image" data-codepuppy-fv-image>
-        <PreviewImage src={src()} alt={props.state.current()?.name ?? ""} onError={() => setDecodeError(true)} registerActions={props.registerActions} openExternal={() => props.state.openExternal()} />
+        <PreviewImage src={src()} saveCopy={() => props.state.saveCopy()} alt={props.state.current()?.name ?? ""} onError={() => setDecodeError(true)} registerActions={props.registerActions} openExternal={() => props.state.openExternal()} />
       </figure>
     </Show>
   )

@@ -3,7 +3,7 @@ import { resourcesRoot } from "./runtime-resources"
 import bundledSnapshot from "../../resources/catalog-v2/snapshot.json"
 import { packagesStoreForRead } from "./packages-store/service"
 import { advanceCatalogSnapshot, type SignedCatalogSnapshot } from "./catalog-channels"
-import { BUILTIN_CATALOG_PUBKEY_B64, catalogVersionLess, readCachedTrust, readChannelLastKnownGood, refreshChannelCatalog, type ChannelClientDeps, type ChannelName, type DecodedCatalog, type FailureClass } from "./catalog-channels"
+import { BUILTIN_CATALOG_PUBKEY_B64, catalogVersionLess, readCachedTrust, readChannelLastKnownGood, refreshChannelCatalog, verifyCatalogSnapshot, type ChannelClientDeps, type ChannelName, type DecodedCatalog, type FailureClass } from "./catalog-channels"
 import { evaluateCatalogPackagesForHost, type PackageEvaluator, type PackageInstallabilityDeps } from "./package-installability"
 import type { CatalogPackageViewV1 } from "../shared/catalog-package-view"
 export { catalogVersionLess }
@@ -98,6 +98,22 @@ async function reconcileFirstPartyFromCatalog(userDataPath: string, catalog: Dec
   }
 }
 
+function withSeedCatalog(catalog: DecodedCatalog): DecodedCatalog {
+  const seeded = seedCatalogItems()
+  return { ...catalog, usable: [...catalog.usable, ...seeded.filter(item => !catalog.usable.some(remote => remote.manifest.id === item.manifest.id) && !catalog.needsNewerApp.includes(item.manifest.id)).map(item => ({ manifest: item.manifest }))] }
+}
+
+/** First Hub paint resolves verified disk/bundled data and preinstall packages without HTTP. */
+export async function readLocalCatalog(userDataPath: string, channel: ChannelName) {
+  const cached = readCachedCatalog(userDataPath, channel)
+  const bundled = cached ? undefined : verifyCatalogSnapshot(bundledSnapshot as SignedCatalogSnapshot, "stable", Date.now())
+  const verified = cached?.catalog ?? bundled?.catalog
+  if (!verified) throw Error("Bundled V2 catalog verification failed")
+  const catalog = withSeedCatalog(verified)
+  const evaluated = await evaluateCatalogPackagesForHost(catalog)
+  return { entries: [], channel: cached ? "cache" as const : "bundled" as const, version: catalog.version, packages: evaluated.views }
+}
+
 const inflightRefresh = new Map<string, Promise<RemoteCatalogResult>>()
 export async function refreshRemoteCatalog(
   userDataPath: string,
@@ -113,8 +129,7 @@ export async function refreshRemoteCatalog(
       // `#1889` channel 2: a refreshed catalog may carry newer first-party versions; upgrading them never blocks this result.
       void reconcileFirstPartyFromCatalog(userDataPath, result.catalog)
       // The preinstall seed's packages stay offered offline; the verified catalog's own entry wins.
-      const seeded = seedCatalogItems()
-      const catalog = { ...result.catalog, usable: [...result.catalog.usable, ...seeded.filter(item => !result.catalog.usable.some(remote => remote.manifest.id === item.manifest.id) && !result.catalog.needsNewerApp.includes(item.manifest.id)).map(item => ({ manifest: item.manifest }))] }
+      const catalog = withSeedCatalog(result.catalog)
       return evaluateRemoteCatalogPackages({ ...result, catalog }, deps)
     })
     .catch((error): RemoteCatalogResult => {

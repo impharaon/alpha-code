@@ -529,6 +529,8 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
       )
     }
 
+    // The auto probe runs before Client owns the transport; retain a local process exit there too.
+    if (config.type === "local") transport.onerror = client.onerror
     yield* Effect.tryPromise({
       try: (signal) => client.connect(transport, { timeout: timeout?.startup ?? DEFAULT_STARTUP_TIMEOUT, signal }),
       catch: (error) => error,
@@ -986,7 +988,7 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
     })
   return yield* new ConnectError({
     server,
-    message: safeExplain(error), // codepuppy(#1645): body-free, it becomes the failed status
+    message: config.type === "local" && lastError && STDIO_EXIT.test(lastError) ? lastError : safeExplain(error), // codepuppy(#1645): body-free, it becomes the failed status
     answered: !repeats(error),
     ...startFailure(error, config.type === "local" && options.prepared ? { ...config, command: options.prepared.command } : config), // codepuppy(#1563)
   })
@@ -1030,10 +1032,10 @@ function rejectsUnknownQuery(url: URL) {
   return url.hostname === "localhost" || url.hostname === "[::1]" || /^127(\.\d+){3}$/.test(url.hostname)
 }
 
-// Absent config is legacy: the SDK sends the plain initialize handshake with no discover probe.
+// Real connections negotiate modern first, then fall back to legacy; attached transports pin legacy.
 function negotiation(protocol: ConfigMCP.Protocol | undefined): VersionNegotiationOptions | undefined {
-  if (protocol === undefined || protocol === "legacy") return undefined
-  if (protocol === "auto") return { mode: "auto" }
+  if (protocol === "legacy") return undefined
+  if (protocol === undefined || protocol === "auto") return { mode: "auto" }
   return { mode: { pin: protocol } }
 }
 

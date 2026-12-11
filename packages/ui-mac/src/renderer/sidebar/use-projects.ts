@@ -131,7 +131,7 @@ function toSession(raw: any): CodePuppySession | undefined {
   // rendered inside their parent's view, matching opencode's sortedRootSessions.
   if (raw.parentID) return undefined
   if (raw.time?.archived) return undefined
-  if (typeof raw.title === "string" && raw.title.startsWith("⏱ 自动化 · ")) return undefined
+  if (typeof raw.title === "string" && raw.title.startsWith("⏱ 自动化")) return undefined
   return {
     id: raw.id,
     title: typeof raw.title === "string" && raw.title.length > 0 ? raw.title : "Untitled",

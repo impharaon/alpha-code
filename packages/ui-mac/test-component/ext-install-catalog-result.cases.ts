@@ -137,6 +137,11 @@ mock.module("../src/main/remote-catalog", () => ({
     reason: "unexpected remote asset download",
   }),
   readCachedCatalog: () => null,
+    readLocalCatalog: async () => {
+      const { evaluateCatalogPackagesForHost } = await import("../src/main/package-installability")
+      const local = catalogOverride ?? defaultCatalog
+      return { entries: [], channel: "cache", version: local.version, packages: (await evaluateCatalogPackagesForHost(local)).views }
+    },
   registerPackageCatalogReadIpcHandlers: (
     register: (channel: string, handler: IpcHandler) => void,
     refresh: () => Promise<unknown>,

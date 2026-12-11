@@ -1033,8 +1033,7 @@ test("falls back to legacy when a stdio server ignores the version probe", async
           new ConfigMCP.Local({
             type: "local",
             command: [process.execPath, path.join(import.meta.dir, "fixture/mcp-legacy-silent.ts")],
-            protocol: "auto",
-            // The probe waits out the startup timeout before falling back; Windows needs room to start Bun.
+            // The default auto probe waits out the startup timeout before falling back; Windows needs room to start Bun.
             timeout: new ConfigMCP.Timeout({ startup: 1_000 }),
           }),
           import.meta.dir,
@@ -1200,6 +1199,7 @@ for (const entry of [
         url: server.url + entry.query,
         codemode: entry.codemode,
         oauth: false,
+        protocol: "legacy", // This case counts legacy initialize retries; auto discovery is covered separately.
       })
       const error = yield* connect("resources", config, import.meta.dir).pipe(Effect.flip)
 
@@ -1242,6 +1242,7 @@ test("reconnects and retries a tool call after the MCP session expires", async (
 
 describe.each([
   ["legacy", undefined],
+  ["modern", undefined],
   ["modern", "2026-07-28"],
 ] as const)("MCP connection over the %s protocol", (era, protocol) => {
   test("exposes every connection operation", async () => {
@@ -2466,7 +2467,7 @@ testEffect(Layer.empty).live("keeps MCP config snapshots stable during an in-fli
     }).pipe(
       Effect.ensuring(Deferred.succeed(release, undefined)),
       Effect.provide(
-        resourceMcpLayer(new ConfigMCP.Remote({ type: "remote", url: server.url, oauth: false, disabled: true })),
+        resourceMcpLayer(new ConfigMCP.Remote({ type: "remote", url: server.url, oauth: false, disabled: true, protocol: "legacy" })),
       ),
     )
   }),
@@ -2687,7 +2688,7 @@ testEffect(Layer.empty).live("finishes an MCP connect whose caller is interrupte
     }).pipe(
       Effect.ensuring(Deferred.succeed(release, undefined)),
       Effect.provide(
-        resourceMcpLayer(new ConfigMCP.Remote({ type: "remote", url: server.url, oauth: false, disabled: true })),
+        resourceMcpLayer(new ConfigMCP.Remote({ type: "remote", url: server.url, oauth: false, disabled: true, protocol: "legacy" })),
       ),
     )
   }),
@@ -3630,7 +3631,7 @@ describe("MCP pool", () => {
       expect(captured.logs).toEqual([
         [
           "mcp pool ignored: server refused the shared connection",
-          { server: "resources", error: expect.stringContaining("Connection closed") },
+          { server: "resources", error: "MCP server process exited with code 1" },
         ],
       ])
     }).pipe(Effect.provide(captured.layer))

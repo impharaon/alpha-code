@@ -401,8 +401,6 @@ export function registerIpcHandlers(deps: Deps) {
     return { buffer, width: size.width, height: size.height }
   })
 
-  // Write text to the system clipboard from the main process. Unlike the renderer's async Clipboard
-  // API, this needs no transient user activation, so alpha actions (e.g. "复制对话") copy reliably.
   ipcMain.handle("image-action", async (_event, action: unknown, dataUrl: unknown, name: unknown) => {
     if ((action !== "copy" && action !== "save") || typeof dataUrl !== "string" || !dataUrl.startsWith("data:image/png;base64,")) return false
     const image = nativeImage.createFromDataURL(dataUrl)
@@ -413,6 +411,8 @@ export function registerIpcHandlers(deps: Deps) {
     await writeFile(picked.filePath, image.toPNG())
     return true
   })
+  // Write text to the system clipboard from the main process. Unlike the renderer's async Clipboard
+  // API, this needs no transient user activation, so alpha actions (e.g. "复制对话") copy reliably.
   ipcMain.handle("write-clipboard", (_event, text: string) => {
     clipboard.writeText(typeof text === "string" ? text : String(text ?? ""))
     return true

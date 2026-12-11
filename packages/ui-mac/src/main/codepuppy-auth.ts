@@ -441,12 +441,12 @@ export function getTokenGeneration(): number {
   return tokenGeneration
 }
 
-/** 外部 auth 身份代:登入/登出才推进(token 轮换不算)。#601 的账户驱动刷新锁据此解锁。 */
 /** Device-session exchange credential; main only, never part of AuthState or the sidecar environment. */
 export function getDesktopRefreshToken(): string | undefined {
   return stored.mode === "platform" ? stored.refreshToken : undefined
 }
 
+/** 外部 auth 身份代:登入/登出才推进(token 轮换不算)。#601 的账户驱动刷新锁据此解锁。 */
 export function getAuthIdentityEpoch(): number {
   return authIdentityEpoch
 }

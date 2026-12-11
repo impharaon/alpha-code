@@ -468,7 +468,7 @@ async function run() {
     createdAt: new Date().toISOString(),
   }
   assert(saveAutomation(task).ok, "automation fixture must validate")
-  startAutomationScheduler({ awaitServer: async () => ({ url, username: "opencode", password }), registerDirectory: () => {} })
+  startAutomationScheduler({ awaitServer: async () => ({ url, username: "opencode", password }), syncDirectories: () => {} })
   const originalHandle = ipcMain.handle.bind(ipcMain),
     registered = new Set<string>()
   ipcMain.handle = (channel, handler) => {

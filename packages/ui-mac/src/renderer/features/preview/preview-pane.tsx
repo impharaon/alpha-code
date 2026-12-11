@@ -158,7 +158,7 @@ function BytesView(props: { load: () => Promise<BytesResult>; name: string; stor
           media ? (
             <MediaPlayer src={src()} kind={media.kind} title={props.name} controller={(controller) => onCleanup(props.store.media.attach(controller))} />
           ) : (
-            <PreviewImage class="pv-image" src={src()} alt={props.name} registerActions={props.store.registerViewerActions} openExternal={() => props.store.viewerActions().openExternal?.()} />
+            <PreviewImage class="pv-image" src={src()} alt={props.name} saveCopy={props.store.viewerActions().saveCopy} registerActions={props.store.registerViewerActions} openExternal={() => props.store.viewerActions().openExternal?.()} />
           )
         }
       </Match>

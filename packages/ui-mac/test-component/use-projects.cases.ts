@@ -175,8 +175,9 @@ const firstGlobalPage = [
   SESSIONS["ses-root"],
   SESSIONS["ses-other-project"],
   sessionInfo("ses-scratch", SCRATCH, "global", "Engine scratch", 120),
+  sessionInfo("ses-automation-parse", "/Users/tester/Documents", "global", "⏱ 自动化解析(临时)", 131),
   sessionInfo("ses-automation", "/Users/tester/Documents", "global", "⏱ 自动化 · 每日巡检", 130),
-  ...Array.from({ length: 195 }, (_, index) => sessionInfo(`ses-filler-${index}`, `/repos/filler-${index}`, "git-filler", "filler", 50)),
+  ...Array.from({ length: 194 }, (_, index) => sessionInfo(`ses-filler-${index}`, `/repos/filler-${index}`, "git-filler", "filler", 50)),
 ]
 /** 按项目 id 列会话的请求(#2000 F1)。 */
 const projectPages: string[] = []

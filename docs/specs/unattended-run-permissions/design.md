@@ -23,14 +23,14 @@ review_after: 2027-05-13
 
 依据本轮 IMPLEMENT 交接；产品授权和原话见 [规格 v5](spec.md)。本节替代下方旧设计中对应机制；其余历史审查与来源保留。
 
-- `index.ts` 将调度器和解析入口接到主 `serverReady`，按目标目录在主引擎调用 `createManagedMcpConvergence`；删除第二引擎所有者和重复 Hub sidecar。`server.ts` 在 interactive 连接上发布/确认无人值守名单。
+- `index.ts` 将调度器和解析入口接到主 `serverReady`，仅在执行任务时按目标目录在主引擎调用 `createManagedMcpConvergence`；删除第二引擎所有者和重复 Hub sidecar。`server.ts` 在 interactive 连接上发布/确认无人值守名单。
 - 调度器建会话固定 `agent: "build"`，保留 `target.model`，每轮附两行无人值守说明；不注入专用自动化 agent 或 shell 黑名单。
 - `unattendedProfile` 沿 `parentID` 查主进程名单；并发交互会话不命中。权限 evaluate 先执行正常 build 路径与持久规则，最后将剩余 ask 钉为立即拒绝；每次询问和助手发起安装继续要求先配置允许条件。
-- 启用任务目录经 `userOpened.register` 登记，并在执行前 await `grantWrite`。出网活动沿同一会话谱系取得 allow；密钥安全视图、视频能力与交互 build 同源。
+- 启用或正在执行的任务目录在围栏属主中单独登记资格，执行前 await `grantWrite`；停用/删除后移除任务资格，用户实际打开的目录不受影响。已签发系统授权仍保留既有 run-lifetime carry 安全历史。读取运行记录和临时解析不发放写授权、不做连接器收敛。出网活动沿同一会话谱系取得 allow；密钥安全视图、视频能力与交互 build 同源。
 - `watchAutomationElicitations` 轮询 250ms，只取消归属于根会话或后代的 MCP 表单，忽略 global、归属不明及并发交互表单。
-- 本地 FIFO 一次执行一项，Map 合并同任务的排队触发；唤醒只补当前周期。取消 daily cap、5 分钟下限与失败熔断。运行期间的新触发可保留一个待执行项。
+- 本地 FIFO 一次执行一项，Map 合并同任务的排队触发；持续启用跨睡眠只补当前周期，重新启用/全部恢复从现在排期。once 任务在运行、排队和已触发后不重新武装。取消 daily cap、5 分钟下限与失败熔断。运行期间的新触发可保留一个待执行项。
 - 成功路径不读取拒绝投影；失败路径仍保留具名原因。`promptAndWait` 等待运行中的后台作业及云任务交付/回流，随后读取最终回合消息。
-- 宿主代码重载在进入重启队列前等待自动化空闲，不阻塞账号切换或手动重启。主引擎退出/停止先 abort 当前任务，释放队列并保存失败记录。
+- 宿主代码重载等当前运行结束，期间暂停 FIFO 新派发；重启回调结束后恢复队列，避免持续触发饿死重载。不阻塞账号切换或手动重启。主引擎退出/停止先 abort 当前任务，释放队列并保存失败记录。
 - 运行目标为 `local-session / interactive`；左栏过滤自动化标题，运行详情仍通过主引擎打开会话。无旧记录迁移。
 
 ### 共享 legacy MCP 会话归属（r2 已批准接缝）
@@ -38,6 +38,8 @@ review_after: 2027-05-13
 编排器 r2 批准在 `core/src/mcp/client.ts` 收口：传统反向 `elicitation/create` 没有请求关联 ID，不能把已停在用户表单上的调用继续算作活跃候选。连接以 `awaitingElicitation` 标记挂起调用；候选只读未挂起调用，缺席时才回看完整在途集合。
 
 启用 elicitation 的 legacy 连接采用跨会话派发租约，覆盖工具、提示词和资源读取。同一 sessionID 的调用并行；异会话只等待另一会话未挂起的调用。进入表单或调用结束即让出名额，表单回答/取消后先重新取得该会话租约再回复服务器，避免第二次补充信息落到别的会话。取消会清理排队与重入名额。同会话并行调用的完成顺序可与补充信息相反，挂起名额随仍在途的同会话调用转交。现代协议继续按 in-band origin 直接归属。
+
+r3 已批准未配置 `protocol` 的真实 stdio/HTTP 连接默认采用 `auto`：先协商 2026-07-28，旧服务由 SDK 回退到 2025；attached 传输保持显式 legacy。会话租约只在实际协商为 legacy 且启用 elicitation 的连接生效。auto 探测期的进程退出仍只报告退出码，不暴露 stderr。
 
 验证：`core/test/mcp.test.ts` 使用真实 SDK 反向请求验证并发、同会话并行、排队取消、挂起名额转交和二次提问；`unattended-run.engine.cases.ts` 验证共享主引擎上交互表单保持打开、无人值守表单归属于任务、被自动取消后任务正常完成。main 仍严格按 sessionID/parentID 取消，global 表单不被推断归属。
 

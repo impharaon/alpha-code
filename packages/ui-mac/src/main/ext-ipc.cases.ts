@@ -110,18 +110,29 @@ describe("plugin folder picker — CODEPUPPY_OPEN_DIR (#1850)", () => {
     const remote = await import("./remote-catalog")
     let release!: (value: import("./remote-catalog").RemoteCatalogResult) => void
     let reads = 0
+    const loadLocal = remote.readLocalCatalog
+    const localEntered = Promise.withResolvers<void>()
+    const localReady = Promise.withResolvers<Awaited<ReturnType<typeof remote.readLocalCatalog>>>()
+    const local = spyOn(remote, "readLocalCatalog").mockImplementation(() => { localEntered.resolve(); return localReady.promise })
     const refresh = spyOn(remote, "refreshRemoteCatalog").mockImplementation(() => {
       reads++
       return new Promise(resolve => { release = resolve })
     })
     try {
       registerExtIpcHandlers(userDataPath, "dev", async () => { throw new Error("no engine in this unit") }, join(userDataPath, "home"), undefined, async () => undefined)
-      const result = await handlers.get("ext-hub-view")!({ sender: { id: 1 } })
+      let painted = false
+      const paint = Promise.resolve(handlers.get("ext-hub-view")!({ sender: { id: 1 } })).then(result => { painted = true; return result })
+      await localEntered.promise
+      expect(painted).toBe(false)
+      expect(local).toHaveBeenCalledTimes(1)
+      localReady.resolve(await loadLocal(userDataPath, "stable"))
+      const result = await paint
       expect(result).toMatchObject({ rows: expect.any(Array) })
       expect(reads).toBe(1)
     } finally {
       release?.({ source: "none", error: "offline", reasonClass: "availability" })
       refresh.mockRestore()
+      local.mockRestore()
     }
   })
 

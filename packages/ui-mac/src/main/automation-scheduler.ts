@@ -1,8 +1,8 @@
 import { waitForSessionCloudRuns } from "./cloud-ipc"
 // 自动化调度器(REQ-021 A1.3/A1.4/A1.6,ADR-022)—— Electron 主进程,每任务单 timer:
 // 算下次触发 → setTimeout → 执行 → 重排。应用未运行不执行(UI 明示,不装后台常驻);
-// powerMonitor resume + 半小时兜底 tick 重算(睡眠错过按 catchUpPolicy:skip 丢弃);
-// 全局并发 1,overlap skip 记账;dailyRunCap(默认 24/日,跨重启持久)。
+// powerMonitor resume + 半小时兜底 tick 重算,持续启用的任务补当前周期;
+// 本机任务 FIFO 串行,宿主重载在当前运行结束后优先完成。
 //
 // 执行链只走 SDK(ADR-002):session.create(标题「⏱ 自动化 · <name>」)→ session.prompt
 // (一律用自动档助手,不读任务里存过的档位,owner 2026-12-09;阻塞到回复完成)→ 最终回复落 report.md + status.json
@@ -36,17 +36,28 @@ let awaitServer: ((directory: string) => Promise<AutomationServerInfo>) | null =
 const timers = new Map<string, ReturnType<typeof setTimeout>>()
 const plannedAt = new Map<string, number>()
 let runningTaskId: string | null = null
+let runningDirectory: string | null = null
 /** 正在运行的那一次从何时开始(毫秒),左栏与详情据此显示「运行中 · 已用时」。 */
 let runningSince: number | null = null
 /** 正在运行的那一次的「停止」:中断引擎那一轮并让这次运行记为 stopped。没在跑时为 null。 */
 let stopRunning: ((reason?: string) => void) | null = null
-let registerDirectory: ((directory: string) => void) | undefined
+let syncDirectories: ((directories: readonly string[]) => void) | undefined
+let enabledTasks: Set<string> | undefined
+let pausedAll = false
+let restarts = 0
 const pending = new Map<string, Promise<{ ok: true } | { ok: false; code: AutomationRunNowErrorCode; reason: string }>>()
 const idleWaiters = new Set<() => void>()
 let draining = false
 
-export function waitForAutomationIdle(): Promise<void> {
-  return draining ? new Promise(resolve => idleWaiters.add(resolve)) : Promise.resolve()
+export async function waitForAutomationIdle<T>(restart: () => Promise<T>): Promise<T> {
+  restarts++
+  try {
+    if (draining) await new Promise<void>(resolve => idleWaiters.add(resolve))
+    return await restart()
+  } finally {
+    restarts--
+    void drain()
+  }
 }
 
 export function interruptAutomationRun(): void {
@@ -79,14 +90,21 @@ function broadcast(event: AutomationEvent): void {
   }
 }
 
-export function startAutomationScheduler(deps: { awaitServer: (directory: string) => Promise<AutomationServerInfo>; registerDirectory: (directory: string) => void }): void {
+export function startAutomationScheduler(deps: { awaitServer: (directory: string) => Promise<AutomationServerInfo>; syncDirectories: (directories: readonly string[]) => void }): void {
   awaitServer = deps.awaitServer
-  registerDirectory = deps.registerDirectory
+  syncDirectories = deps.syncDirectories
   rearmAutomations()
   powerMonitor.on("resume", () => rearmAutomations())
   // 兜底 tick:长睡眠/时钟漂移下 setTimeout 可能滞后或被吞,半小时全量重排一次(幂等)。
   const tick = setInterval(() => rearmAutomations(), 30 * 60 * 1000)
   tick.unref()
+}
+
+function syncTaskDirectories(tasks = listAutomations()): void {
+  syncDirectories?.([...new Set([
+    ...tasks.filter(task => task.enabled && task.execution === "local").map(task => task.target.projectDir),
+    ...(runningDirectory ? [runningDirectory] : []),
+  ])])
 }
 
 /**
@@ -98,7 +116,11 @@ export function rearmAutomations(): void {
   timers.clear()
   const state = readAutomationState()
   const tasks = listAutomations()
-  for (const task of tasks) if (task.enabled && task.execution === "local") registerDirectory?.(task.target.projectDir)
+  const resumed = pausedAll && !state.pausedAll
+  const previouslyEnabled = enabledTasks
+  enabledTasks = new Set(tasks.filter(task => task.enabled).map(task => task.id))
+  pausedAll = state.pausedAll
+  syncTaskDirectories(tasks)
   if (state.pausedAll) {
     plannedAt.clear()
     broadcast({ type: "tasks-changed" })
@@ -110,17 +132,22 @@ export function rearmAutomations(): void {
     if (!task.enabled) continue
     if (task.execution === "cloud") continue // A3:云档由 B 侧 cron 执行,本地不排
     alive.add(task.id)
-    armTask(task, now)
+    const previous = resumed || (previouslyEnabled && !previouslyEnabled.has(task.id)) ? undefined
+      : plannedAt.get(task.id) ?? nextFire(task.schedule, new Date(task.lastRun?.at ?? task.createdAt), new Date(task.createdAt))?.getTime()
+    armTask(task, now, previous)
   }
   for (const id of [...plannedAt.keys()]) if (!alive.has(id)) plannedAt.delete(id)
   broadcast({ type: "tasks-changed" })
 }
 
-function armTask(task: AutomationTask, now: Date): void {
-  const prev = plannedAt.get(task.id) ?? nextFire(task.schedule, new Date(task.lastRun?.at ?? task.createdAt), new Date(task.createdAt))?.getTime()
+function armTask(task: AutomationTask, now: Date, previous: number | undefined): void {
+  if (task.schedule.kind === "once" && (runningTaskId === task.id || pending.has(task.id) || (task.lastRun && Date.parse(task.lastRun.at) >= Date.parse(task.schedule.at)))) {
+    plannedAt.delete(task.id)
+    return
+  }
   const anchor = new Date(task.createdAt)
   // 睡眠错过多个周期只补当前周期一次。
-  const { next, missed } = rescheduleAfterGap(task.schedule, prev ? new Date(prev) : null, now, anchor)
+  const { next, missed } = rescheduleAfterGap(task.schedule, previous === undefined ? null : new Date(previous), now, anchor)
   if (missed) getLogger().log("automation: catching up current period", { id: task.id })
   if (!next) {
     plannedAt.delete(task.id)
@@ -163,22 +190,24 @@ export function runAutomationNow(id: string): Promise<{ ok: true } | { ok: false
 const queue: Array<{ id: string; finish: (result: { ok: true } | { ok: false; code: AutomationRunNowErrorCode; reason: string }) => void }> = []
 
 async function drain(): Promise<void> {
-  if (draining) return
+  if (draining || restarts) return
   draining = true
   try {
-    while (queue.length) {
+    while (queue.length && !restarts) {
       const entry = queue.shift()!
       pending.delete(entry.id)
       const task = getAutomation(entry.id)
       if (!task) { entry.finish({ ok: false, code: "automation-run-not-found", reason: "task not found" }); continue }
       runningTaskId = task.id
+      runningDirectory = task.target.projectDir
+      syncTaskDirectories()
       runningSince = Date.now()
       const at = new Date().toISOString()
       broadcast({ type: "run-started", taskId: task.id, at })
       let record: AutomationRunRecord
       try { record = await executeTask(task) }
       catch (error) { record = { at, status: "failed", summary: error instanceof Error ? error.message : String(error) } }
-      finally { runningTaskId = null; runningSince = null; stopRunning = null }
+      finally { runningTaskId = null; runningDirectory = null; runningSince = null; stopRunning = null; syncTaskDirectories() }
       const fresh = getAutomation(task.id)
       if (fresh) {
         fresh.lastRun = record

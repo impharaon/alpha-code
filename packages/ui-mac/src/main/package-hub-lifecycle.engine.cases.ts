@@ -53,7 +53,7 @@ const reloadReports: ReloadReportMessage[] = []
 const isReloadReport = (message: unknown): message is ReloadReportMessage =>
   typeof message === "object" && message !== null && "type" in message && message.type === "codepuppy.reload.report"
 let toolCalls = 0
-let runtimeInitializes = 0
+let runtimeNegotiations = 0
 let root = ""
 let ledger: ReturnType<typeof import("../../test-component/package-store-fixture").packageStoreFixture>
 let initialPolicy = ""
@@ -120,7 +120,7 @@ beforeAll(async () => {
         return new Response(null, { status: 401, headers: { "www-authenticate": "Bearer" } })
       if (request.method === "POST") {
         const body = (await request.clone().json()) as { method?: string }
-        if (body.method === "initialize") runtimeInitializes++
+        if (body.method === "initialize" || body.method === "server/discover") runtimeNegotiations++
         if (body.method === "tools/call") toolCalls++
       }
       return echo.fetch(request)
@@ -370,7 +370,7 @@ test("real desktop package lifecycle asks twice, applies a busy switch, and remo
   await action("ext-save-package-secrets", { packageId: "package:github", secrets: { [prerequisiteId]: TOKEN } })
   await action("ext-set-package-state", { packageId: "package:github", state: "enabled" })
   await until(async () => (await mcpStatus("github")) === "connected", "GitHub fixture connection")
-  expect(runtimeInitializes).toBeGreaterThan(0)
+  expect(runtimeNegotiations).toBeGreaterThan(0)
   expect(locationReloads).toBe(beforeTokenReloads)
   await until(async () => (await githubTools()).length === 1, "connected tool registry")
   expect(await githubTools()).toHaveLength(1)
@@ -388,13 +388,13 @@ test("real desktop package lifecycle asks twice, applies a busy switch, and remo
   expect(await mcpStatus("github")).toBe("disabled")
   await until(async () => (await githubTools()).length === 0, "disabled GitHub tool inventory")
   expect(await githubTools()).toEqual([])
-  const disabledInitializes = runtimeInitializes
+  const disabledNegotiations = runtimeNegotiations
   const beforeDisabledTokenReloads = locationReloads
   await action("ext-save-package-secrets", { packageId: "package:github", secrets: { [prerequisiteId]: NEXT_TOKEN } })
   expect(await mcpStatus("github")).toBe("disabled")
   await until(async () => (await githubTools()).length === 0, "disabled GitHub tool inventory")
   expect(await githubTools()).toEqual([])
-  expect(runtimeInitializes).toBe(disabledInitializes)
+  expect(runtimeNegotiations).toBe(disabledNegotiations)
   expect(locationReloads).toBe(beforeDisabledTokenReloads)
   await action("ext-set-package-state", { packageId: "package:github", state: "enabled" })
   await until(async () => (await mcpStatus("github")) === "connected", "reenabled connector")

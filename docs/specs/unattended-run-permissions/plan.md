@@ -312,3 +312,12 @@ R4 修正回执:
 - r2 关联测试同步：`core/test/codepuppy-mcp-runtime.test.ts` 原用例要求跨会话调用先互等再发布 global/ambiguous 表单，与已批准租约冲突；同文件改验两个精确 sessionID 的原生表单、前后包钩子归属与单进程复用。`docs/architecture/codepuppy-authority-registry.json` 仅机械同步该测试名称。额外文件属于执行规则允许的旧行为断言与注册表同步。
 
 - 同调用链补充：`shell/root.tsx` 使用主引擎已有 server key 打开运行记录，避免把主引擎再登记成“后台自动化”HTTP 连接；`renderer/i18n/{zh,en}.ts` 移除运行按钮对每日上限的承诺；配置/时间线/启动记录快照与测试的 agent 清单随退役同步。
+
+
+### r3 审查修正
+
+- 依据/核对：IMPLEMENT r3（6 Major、4 Minor 与已批准 MCP auto 默认），继承 r2 接缝裁决。
+- 顺序：先回归调度一次性/恢复/重载优先级、云归属失败、图片原字节保存、终态安装卡、订阅负余额，再实现并用原宿主/真实引擎验证；按本轮要求合为一个提交。
+- 必要调用链：`process-fence-workspaces` 单独维护启用/执行任务资格，清理资格时不删除已签发系统授权的安全历史；`remote-catalog` 复用既有签名与种子属主，提供无 HTTP 的首次加载；预览宿主传递原生保存动作，测试场景暴露内联图片入口；子进程宿主同步新增用例数。既有 `remote-catalog` 替身补齐本地目录投影，原生围栏测试场景同步调度器参数；均为改动导出的直接消费者同步。
+- 验证：具名文件/用例与 `affected-tests --list` 选中集合（并发≤2），末次 `bin/check --static`。一次性 probe 对照及详细命令/退出码见本轮执行回执。
+- 偏离：仅必要同调用链与旧行为测试同步；协议重试计数、配置替换用例显式固定 legacy，以继续验证原始握手契约；默认 modern 与 legacy 回退另由真实 SDK 验证；安装生命周期的真实握手计数同时识别 discover 与 initialize，仍断言停用状态下零新增握手。无 UX 帧、无新增依赖或用户步骤。

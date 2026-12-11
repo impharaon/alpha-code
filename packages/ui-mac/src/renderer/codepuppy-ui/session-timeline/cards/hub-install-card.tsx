@@ -188,8 +188,9 @@ export function HubInstallCard(props: { row: HubInstallRow }) {
         action: outcome && FIND_AGAIN.has(outcome.code) ? { label: "在定制中心查找", run: () => openExtHubAt("connectors") } : undefined,
       }
     }
-    if (record?.stage === "submitted" || !pack)
+    if (record?.stage === "submitted" || (!pack && (call.phase === "running" || /^installed\b/i.test(call.result ?? ""))))
       return { ...base, state: "installing", tone: "running", pill: { tone: "running", text: "正在连接工具" } }
+    if (!pack) return { ...base, state: "failed", tone: "error", pill: { tone: "error", text: t("codepuppy.timeline.hub.installFailed") }, lines: [call.result === "Package was removed" ? "已移除" : installFailureReason(call.result)] }
     const presentation = installedPackagePresentation(pack)
     const word: ExtensionStatusWord | undefined = current.projection ? extensionStatusWord(current.projection) : undefined
     const tools = toolCountOf(current.projection)

@@ -142,7 +142,7 @@ export async function waitForSessionCloudRuns(client: import("./engine-client").
     while (!seen.has(candidate)) {
       if (candidate === sessionID) return true
       seen.add(candidate)
-      if (!parents.has(candidate)) parents.set(candidate, (await client.session.get({ sessionID: candidate }, { signal })).parentID)
+      if (!parents.has(candidate)) parents.set(candidate, (await client.session.get({ sessionID: candidate }, { signal }).catch(() => undefined))?.parentID)
       const parent = parents.get(candidate)
       if (!parent) return false
       candidate = parent

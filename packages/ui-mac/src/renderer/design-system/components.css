@@ -140,7 +140,7 @@
 .ui-tabs-root.fill { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 /* #1994 design §4.7:页签列表右侧的动作位(预览页签的「⋯」);底线挂在整条头部上。 */
 .ui-tabs-h { flex: none; display: flex; align-items: stretch; min-width: 0; box-shadow: inset 0 -1px 0 var(--a-border-faint); }
-.ui-tabs-h > .ui-tabs { flex: 1; min-width: 0; box-shadow: none; }
+.ui-tabs-h > .ui-tabs { flex: 1; min-width: 0; overflow: hidden; box-shadow: none; }
 .ui-tabs-acts { flex: none; display: flex; align-items: center; gap: 2px; padding-left: 4px; }
 .ui-tabs-acts:empty { display: none; }
 .ui-tabs-root.fill > [role="tabpanel"] { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; }
@@ -148,6 +148,10 @@
 .ui-tab:hover { color: var(--a-text); }
 .ui-tab[aria-selected="true"] { color: var(--a-text); font-weight: var(--a-weight-medium); }
 .ui-tab[aria-selected="true"]::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 2px; border-radius: 2px; background: var(--a-primary); }
+/* 可关的页签(右栏「预览」)在窄栏里先让位:标题省略,图标、角标与 × 不缩;常驻页签保持原宽(0.3.7 #file-preview-md)。 */
+.ui-tab.shrink { min-width: 0; flex: 0 1 auto; }
+.ui-tab > .ellipsis { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ui-tab > svg, .ui-tab > .x, .ui-tab > .ui-badge { flex: none; }
 .ui-tab .x { margin-left: 2px; color: var(--a-text-tertiary); border-radius: var(--a-radius-xs); }
 .ui-tab .x:hover { background: var(--a-overlay-hover); color: var(--a-text); }
 .ui-seg { display: inline-flex; align-items: center; gap: 2px; padding: 2px; border-radius: var(--a-radius-md); background: var(--a-bg-muted); }
@@ -977,6 +981,8 @@
 .ui-prose .tbl { margin: 4px 0 16px; overflow-x: auto; border: 1px solid var(--a-border); border-radius: var(--a-radius-md); }
 .ui-prose table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: var(--a-text-sm); font-variant-numeric: tabular-nums; }
 .ui-prose th, .ui-prose td { padding: 7px 12px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--a-border-faint); }
+.ui-prose th.ac, .ui-prose td.ac { text-align: center; }
+.ui-prose th.ar, .ui-prose td.ar { text-align: right; }
 .ui-prose tr:last-child td { border-bottom: 0; }
 .ui-prose th { background: var(--a-bg-subtle); font-size: var(--a-text-xs); font-weight: var(--a-weight-medium); color: var(--a-text-tertiary); white-space: nowrap; }
 .ui-prose .ui-callout { margin: 4px 0 16px; font-size: var(--a-text-sm); }

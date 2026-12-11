@@ -1,45 +1,24 @@
 // 右栏 Markdown 预览的正文(0.3.7 样张 #file-preview-md):同一份净化模型(REQ-095,只经 Solid 文本节点,不拼 HTML 字符串)按 Prose 排版 ——
 // 标题、GFM 表格、提示块(`> [!NOTE]` 等)、带复制的代码块、列表;链接一律交系统外部打开,绝不让窗口导航。
 // 图片:同一工作区里的相对路径经受控读取成对象 URL,换文件或卸载时 revoke;http(s) 远程图不发任何请求。
-import { createMemo, createResource, For, Match, onCleanup, Show, Switch, type JSX } from "solid-js"
+import { createMemo, createResource, For, Match, onCleanup, Show, Switch, untrack, type JSX } from "solid-js"
 import { Callout, CodeBlock, Icon, Prose, type CalloutTone } from "../../design-system"
 import { t } from "../../i18n"
-import { parseMarkdownModel, type MdBlock, type MdInline } from "../../codepuppy-ui/artifact-workbench/renderers/markdown-model"
+import { parseMarkdownModel, type MdAlign, type MdBlock, type MdInline } from "../../codepuppy-ui/artifact-workbench/renderers/markdown-model"
 import { viewerPlanFor } from "../../codepuppy-ui/session-rail/files/file-viewer-core"
-import { objectUrlOf, sanitizeSvg, type BytesResult } from "./preview-io"
+import { objectUrlOf, READ_CANCELLED, sanitizeSvg, type BytesResult } from "./preview-io"
+import { resolveMarkdownImage } from "./markdown-image-path"
+
+export { resolveMarkdownImage }
 
 export type MarkdownProseProps = {
   text: string
   /** 这份 Markdown 的工作区相对路径:相对图片按它所在的目录解析。 */
   path: string
-  /** 读同一工作区里另一个文件的全部字节(受控读取,有上限)。 */
-  read: (relPath: string) => Promise<BytesResult>
+  /** 读同一工作区里另一个文件的全部字节(受控读取,有上限);`signal` 取消即停读并关闭句柄。 */
+  read: (relPath: string, signal?: AbortSignal) => Promise<BytesResult>
   /** 网址(http/https/mailto)交给谁打开;缺省走系统外部打开。 */
   openLink?: (href: string) => void
-}
-
-/**
- * Markdown 里图片的相对地址 → 工作区相对路径。带协议的、绝对路径、越出项目根的一律不认;`?` / `#` 后缀去掉,
- * 百分号转义按 URL 规则还原。
- */
-export function resolveMarkdownImage(markdownPath: string, src: string): string | undefined {
-  let path = src.split(/[?#]/, 1)[0] ?? ""
-  try {
-    path = decodeURIComponent(path)
-  } catch {
-    return undefined
-  }
-  path = path.replace(/\\/g, "/")
-  if (!path || path.startsWith("/") || /^[a-z][a-z0-9+.-]*:/i.test(path)) return undefined
-  const parts = markdownPath.split("/").slice(0, -1)
-  for (const segment of path.split("/")) {
-    if (segment === "" || segment === ".") continue
-    if (segment === "..") {
-      if (parts.length === 0) return undefined
-      parts.pop()
-    } else parts.push(segment)
-  }
-  return parts.length > 0 ? parts.join("/") : undefined
 }
 
 const ALERT_TONE: Record<string, CalloutTone> = { NOTE: "info", IMPORTANT: "info", TIP: "success", WARNING: "warning", CAUTION: "error" }
@@ -57,17 +36,31 @@ function alertOf(blocks: MdBlock[]): { tone: CalloutTone; blocks: MdBlock[] } | 
   return { tone: ALERT_TONE[hit[1]!.toUpperCase()]!, blocks: inlines.length > 0 ? [{ kind: "paragraph", children: inlines }, ...blocks.slice(1)] : blocks.slice(1) }
 }
 
+/** GFM 列对齐 → 单元格的对齐类(没写 = 默认左对齐,不加类)。 */
+function alignClass(align: MdAlign | undefined) {
+  return align === "center" ? "ac" : align === "right" ? "ar" : undefined
+}
+
 type Context = { path: string; read: (relPath: string) => Promise<BytesResult>; openLink: (href: string) => void }
 
 export function MarkdownProse(props: MarkdownProseProps) {
+  const model = createMemo(() => parseMarkdownModel(props.text, { localImages: true }))
+  // 每份渲染出来的文档一个取消信号:换文件、内容变了、切到源码或卸载时取消,还没轮到的图片不再读,
+  // 正在读的那张在分块之间停下并关掉句柄 —— main 侧同时打开的读取有上限,不能让看不见的图片占着。
+  const reads = createMemo(() => {
+    model()
+    const controller = new AbortController()
+    onCleanup(() => controller.abort())
+    return controller.signal
+  })
   // 受控读取同时打开的数量有上限:图片一张一张读。
   let queue: Promise<unknown> = Promise.resolve()
   const read = (relPath: string) => {
-    const next = queue.then(() => props.read(relPath))
+    const signal = untrack(reads)
+    const next = queue.then((): Promise<BytesResult> | BytesResult => (signal.aborted ? { ok: false, reason: READ_CANCELLED } : props.read(relPath, signal)))
     queue = next.catch(() => undefined)
     return next
   }
-  const model = createMemo(() => parseMarkdownModel(props.text, { localImages: true }))
   const ctx: Context = { get path() { return props.path }, read, openLink: (href) => (props.openLink ? props.openLink(href) : window.api.openLink(href)) }
   return (
     <Prose label={props.path.split("/").pop()}>
@@ -128,14 +121,26 @@ function Blocks(props: { blocks: MdBlock[]; ctx: Context }): JSX.Element {
                 <table>
                   <thead>
                     <tr>
-                      <For each={block.header}>{(cell) => <th><Inlines nodes={cell} ctx={props.ctx} /></th>}</For>
+                      <For each={block.header}>
+                        {(cell, index) => (
+                          <th class={alignClass(block.align[index()])}>
+                            <Inlines nodes={cell} ctx={props.ctx} />
+                          </th>
+                        )}
+                      </For>
                     </tr>
                   </thead>
                   <tbody>
                     <For each={block.rows}>
                       {(row) => (
                         <tr>
-                          <For each={row}>{(cell) => <td><Inlines nodes={cell} ctx={props.ctx} /></td>}</For>
+                          <For each={row}>
+                            {(cell, index) => (
+                              <td class={alignClass(block.align[index()])}>
+                                <Inlines nodes={cell} ctx={props.ctx} />
+                              </td>
+                            )}
+                          </For>
                         </tr>
                       )}
                     </For>
@@ -235,14 +240,17 @@ function LocalPicture(props: { path: string; alt: string; ctx: Context }) {
     const plan = viewerPlanFor(props.path)
     const svg = /\.svg$/i.test(props.path)
     if (plan.kind !== "image" && !svg) return { reason: "不是图片" }
-    const result = await props.ctx.read(props.path)
+    // 读取被拒(含通道本身出错)只落成这张图的说明,不抛给外层边界。
+    const result = await props.ctx.read(props.path).catch((error: unknown): BytesResult => ({ ok: false, reason: error instanceof Error ? error.message : "读取失败" }))
+    // 已经卸载:不净化、不建对象 URL。
+    if (disposed) return { reason: READ_CANCELLED }
     if (!result.ok) return { reason: result.reason }
     const url = svg
       ? objectUrlOf(new TextEncoder().encode(sanitizeSvg(new TextDecoder().decode(result.bytes))), "image/svg+xml")
       : objectUrlOf(result.bytes, plan.kind === "image" ? plan.mime : "application/octet-stream")
     if (disposed) {
       URL.revokeObjectURL(url)
-      return { reason: "已关闭" }
+      return { reason: READ_CANCELLED }
     }
     made = url
     return { url }

@@ -164,6 +164,11 @@ describe("正常渲染 + 预算", () => {
     expect(m.blocks.some((b) => b.kind === "code" && b.lang === "js")).toBe(true)
     expect(m.truncated).toBe(false)
   })
+  test("GFM 表格列对齐原样带出(左 / 居中 / 右 / 没写)", () => {
+    const m = parseMarkdownModel(`| 渠道 | 状态 | 销量 | 备注 |\n| :-- | :-: | --: | --- |\n| 线上 | 正常 | 101.4 | 无 |\n`)
+    const table = m.blocks.find((b) => b.kind === "table")
+    expect(table?.kind === "table" && table.align).toEqual(["left", "center", "right", null])
+  })
   test("块数超限 → 截断 + 诚实标记", () => {
     const src = Array.from({ length: 50 }, (_, i) => `paragraph ${i}`).join("\n\n")
     const m = parseMarkdownModel(src, { maxBlocks: 10 })

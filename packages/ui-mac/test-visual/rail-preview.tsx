@@ -6,7 +6,7 @@
 import { render } from "solid-js/web"
 import "../src/renderer/design-system/components.css"
 import "../src/renderer/codepuppy-ui/session-workspace/session-workspace.css"
-import { createPreviewStore } from "../src/renderer/features/preview"
+import { createPreviewStore, SessionRightRail } from "../src/renderer/features/preview"
 import { Button, StartupScreen } from "../src/renderer/design-system"
 import { setRightPanelOpen } from "../src/renderer/codepuppy-ui/session-workspace/right-panel-state"
 import { WorkspaceRightPanel } from "../src/renderer/codepuppy-ui/session-workspace/session-workspace-shell"
@@ -35,6 +35,8 @@ const TEXT: Record<string, string> = {
     ...Array.from({ length: 44 }, (_, i) => `export const limit${i} = ${i * 10} // 第 ${i} 档`),
   ].join("\n"),
   "src/big.ts": Array.from({ length: 6000 }, (_, i) => `export const value${i + 1} = ${i + 1} // line ${i + 1}`).join("\n"),
+  // 名字很长的 Markdown:窄右栏里页签标题省略,不压到「预览 | 源码」与「⋯」上。
+  "docs/2026 年第三季度各渠道价格带复盘与下季度门店扩张计划.md": "# 长标题\n\n正文。",
   "docs/季度复盘.md": [
     "# 季度复盘：价格带与渠道",
     "",
@@ -126,6 +128,8 @@ Object.defineProperty(window, "api", {
 // `?scene=terminal`:终端页签挂一个真终端视图(生产 createEngineOutput + createTerminalView,Ghostty WASM 真画布),
 // 写一行提示符;没有 PTY,输入不去任何地方。脚条与 owner 0.3.5 截图同:运行中 · zsh · 沙箱开启。
 const terminalScene = new URLSearchParams(location.search).get("scene") === "terminal"
+// `?review=1`:会话右栏(生产 SessionRightRail)多一个「审查」页签,四个页签同排在默认 400px 宽里,量窄栏的页签栏。
+const reviewTab = new URLSearchParams(location.search).has("review")
 const views = new Map<string, TerminalView>()
 const terminalSessions = {
   all: () => [{ id: "pty_1", title: "Terminal 1", titleNumber: 1 }],
@@ -191,14 +195,25 @@ render(
       <div style={{ flex: "1" }} />
       <div class="a-swk-root" style={{ display: "flex", width: "900px" }}>
         <main style={{ flex: "1" }} />
-        <WorkspaceRightPanel
-          live={{ current: () => ({ identity, project: "orbit-web", title: "", activity: "idle" }), accepts: () => true }}
-          panels={{ files: () => null }}
-          terminalChannel={terminalScene ? () => terminalChannel : undefined}
-          sandbox={terminalScene ? () => true : undefined}
-          preview={preview}
-          files={{ listDir: async () => [] }}
-        />
+        {reviewTab ? (
+          <aside class="a-swk-rail-host" style={{ width: "400px" }}>
+            <SessionRightRail
+              store={preview}
+              review={() => null}
+              terminal={() => null}
+              files={{ workspace: { serverKey: identity.serverKey, directory }, sessionID: identity.sessionID, listDir: async () => [] }}
+            />
+          </aside>
+        ) : (
+          <WorkspaceRightPanel
+            live={{ current: () => ({ identity, project: "orbit-web", title: "", activity: "idle" }), accepts: () => true }}
+            panels={{ files: () => null }}
+            terminalChannel={terminalScene ? () => terminalChannel : undefined}
+            sandbox={terminalScene ? () => true : undefined}
+            preview={preview}
+            files={{ listDir: async () => [] }}
+          />
+        )}
       </div>
     </div>
   ),

@@ -28,9 +28,12 @@ export type MdBlock =
   | { kind: "code"; lang: string | null; text: string }
   | { kind: "blockquote"; children: MdBlock[] }
   | { kind: "list"; ordered: boolean; start: number | null; items: MdBlock[][] }
-  | { kind: "table"; header: MdInline[][]; rows: MdInline[][][] }
+  | { kind: "table"; header: MdInline[][]; rows: MdInline[][][]; align: MdAlign[] }
   | { kind: "hr" }
   | { kind: "rawhtml"; text: string } // 字面呈现(不解析、不执行)
+
+/** GFM 表格每列的对齐(`:--` / `:-:` / `--:`);null = 没写,按默认左对齐。 */
+export type MdAlign = "left" | "center" | "right" | null
 
 export type MarkdownModel = { blocks: MdBlock[]; truncated: boolean; blockCount: number }
 
@@ -142,6 +145,10 @@ function blockOf(tok: Token, budget: ParseContext): MdBlock | null {
         kind: "table",
         header: t.header.map((cell) => inlineChildren(cell.tokens, budget)),
         rows: t.rows.map((row) => row.map((cell) => inlineChildren(cell.tokens, budget))),
+        align: t.header.map((_, index) => {
+          const value = t.align[index]
+          return value === "left" || value === "center" || value === "right" ? value : null
+        }),
       }
     }
     case "hr":

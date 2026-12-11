@@ -360,10 +360,16 @@ export function createFileViewerState(io: FileViewerIO) {
 
   /**
    * 同一工作区里另一个文件的全部字节(Markdown 的相对路径图片用,0.3.7 #file-preview-md):与主文件同一条受控读取通道,
-   * 超过图片上限按「太大」拒绝,不截断冒充完整。
+   * 超过图片上限按「太大」拒绝,不截断冒充完整;`signal` 取消即停读并关闭句柄。
    */
-  const readBytes = (path: string) =>
-    readWorkspaceBytes({ openRead: (_directory, relPath) => io.openRead(relPath), readChunk: io.readChunk, closeRead: async (readId) => io.closeRead(readId) }, "", path, FILE_VIEWER_IMAGE_MAX_BYTES)
+  const readBytes = (path: string, signal?: AbortSignal) =>
+    readWorkspaceBytes(
+      { openRead: (_directory, relPath) => io.openRead(relPath), readChunk: io.readChunk, closeRead: async (readId) => io.closeRead(readId) },
+      "",
+      path,
+      FILE_VIEWER_IMAGE_MAX_BYTES,
+      signal,
+    )
 
   /** 卸载清理(切会话经 keyed remount 也走这里)。 */
   const dispose = () => {

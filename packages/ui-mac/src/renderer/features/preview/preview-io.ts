@@ -23,8 +23,21 @@ export function refusalText(code: FileViewerRefusal) {
   return REFUSAL_TEXT[code]
 }
 
-/** 有界读完一个工作区文件;超过读取总上限按「太大」拒绝,不截断冒充完整。 */
-export async function readWorkspaceBytes(api: WorkspaceReadApi, directory: string, relPath: string, maxBytes = FILE_VIEWER_READ_TOTAL_CAP): Promise<BytesResult> {
+/** 读取被调用方取消(切文件、切源码、卸载)时的结果:不再读,已开的读取句柄照常关闭。 */
+export const READ_CANCELLED = "已取消"
+
+/**
+ * 有界读完一个工作区文件;超过读取总上限按「太大」拒绝,不截断冒充完整。
+ * `signal` 取消后不再开新读取,分块之间也停下并关闭已开的句柄(main 侧同时打开的读取有上限)。
+ */
+export async function readWorkspaceBytes(
+  api: WorkspaceReadApi,
+  directory: string,
+  relPath: string,
+  maxBytes = FILE_VIEWER_READ_TOTAL_CAP,
+  signal?: AbortSignal,
+): Promise<BytesResult> {
+  if (signal?.aborted) return { ok: false, reason: READ_CANCELLED }
   const opened = await api.openRead(directory, relPath)
   if (!opened.ok) return { ok: false, reason: refusalText(opened.code) }
   try {
@@ -32,6 +45,7 @@ export async function readWorkspaceBytes(api: WorkspaceReadApi, directory: strin
     const bytes = new Uint8Array(opened.totalBytes)
     let offset = 0
     while (offset < opened.totalBytes) {
+      if (signal?.aborted) return { ok: false, reason: READ_CANCELLED }
       const chunk = await api.readChunk(opened.readId, offset, Math.min(FILE_VIEWER_CHUNK_BYTES, opened.totalBytes - offset))
       if (!chunk.ok) return { ok: false, reason: refusalText(chunk.code) }
       if (chunk.bytes.length === 0) break

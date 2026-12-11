@@ -57,11 +57,11 @@ export function Tabs<V extends string>(props: {
     <KTabs.List as={TabList} class="ui-tabs" aria-label={props.label}>
       <For each={props.items}>
         {(item) => (
-          <KTabs.Trigger value={item.value} class="ui-tab">
+          <KTabs.Trigger value={item.value} class="ui-tab" classList={{ shrink: !!item.onClose }}>
             <Show when={item.brand} fallback={<Show when={item.icon}>{(icon) => <Icon name={icon()} size={14} />}</Show>}>
               {(brand) => <BrandIcon name={brand()} size={16} />}
             </Show>
-            {item.label}
+            <span class="ellipsis">{item.label}</span>
             <Show when={item.active}>
               <StatusIndicator status="running" variant="only" label="运行中" />
             </Show>

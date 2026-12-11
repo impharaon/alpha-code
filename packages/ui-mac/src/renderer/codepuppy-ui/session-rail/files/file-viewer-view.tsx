@@ -180,7 +180,7 @@ function TextContent(props: { state: FileViewerState; phase: Extract<ViewerFileP
             <MarkdownProse
               text={props.phase.text}
               path={props.state.current()?.path ?? ""}
-              read={(relPath) => props.state.readBytes(relPath)}
+              read={(relPath, signal) => props.state.readBytes(relPath, signal)}
             />
           </div>
         </Match>

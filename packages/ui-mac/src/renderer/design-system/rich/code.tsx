@@ -1,5 +1,5 @@
 // CodeBlock / CodeView / DiffViewer / CopyButton。着色只分五类,文本逐段放进 span(不经 innerHTML)。
-import { createMemo, createSignal, For, onCleanup, onMount, Show, type JSX } from "solid-js"
+import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show, type JSX } from "solid-js"
 import { IconButton } from "../primitives/button"
 import { parseUnifiedDiff, tokenize, type Token } from "./code-tokens"
 
@@ -86,7 +86,8 @@ export function CodeView(props: { code: string; language: string | null; label: 
   const raw = createMemo(() => props.code.replace(/\r\n?/g, "\n").split("\n"))
   const lines = createMemo<ReadonlyArray<ReadonlyArray<Token>>>(() => (props.language === null ? raw().map((text) => (text ? [{ text }] : [])) : tokenize(props.code, props.language)))
   const widest = createMemo(() => raw().reduce((max, line) => Math.max(max, columnsOf(line)), 0))
-  const [view, setView] = createSignal({ top: 0, height: 0 })
+  // 只有纵向位置或视口高度变了才重算行窗口:横向滚动不动它。
+  const [view, setView] = createSignal({ top: 0, height: 0 }, { equals: (a, b) => a.top === b.top && a.height === b.height })
   let scroller!: HTMLDivElement
   const measure = () => setView({ top: scroller.scrollTop, height: scroller.clientHeight })
   onMount(() => {
@@ -95,13 +96,31 @@ export function CodeView(props: { code: string; language: string | null; label: 
     observer.observe(scroller)
     onCleanup(() => observer.disconnect())
   })
-  const range = createMemo(() => {
-    const total = lines().length
-    const { top, height } = view()
-    if (height <= 0) return { start: 0, end: Math.min(total, VIEW_FIRST_PAINT) }
-    const start = Math.max(0, Math.floor((top - VIEW_PAD_TOP) / VIEW_LINE) - VIEW_OVERSCAN)
-    return { start: Math.min(start, total), end: Math.min(total, Math.ceil((top + height - VIEW_PAD_TOP) / VIEW_LINE) + VIEW_OVERSCAN) }
-  })
+  // 同一个视图换了内容(切到另一份文件、源码重读):回到左上角,不停在上一份的滚动位置。
+  createEffect(
+    on(
+      () => props.code,
+      () => {
+        scroller.scrollTop = 0
+        scroller.scrollLeft = 0
+        measure()
+      },
+      { defer: true },
+    ),
+  )
+  const range = createMemo(
+    () => {
+      const total = lines().length
+      const { top, height } = view()
+      if (height <= 0) return { start: 0, end: Math.min(total, VIEW_FIRST_PAINT) }
+      const start = Math.max(0, Math.floor((top - VIEW_PAD_TOP) / VIEW_LINE) - VIEW_OVERSCAN)
+      return { start: Math.min(start, total), end: Math.min(total, Math.ceil((top + height - VIEW_PAD_TOP) / VIEW_LINE) + VIEW_OVERSCAN) }
+    },
+    undefined,
+    { equals: (a, b) => a.start === b.start && a.end === b.end },
+  )
+  // 行号列按全文最大行号的位数定宽(至少两位):滚过第 100 / 1000 行时代码不横移。
+  const gutterWidth = () => `calc(${Math.max(2, String(lines().length).length)}ch + 25px)`
   // 行号(数字)作键:滚动时留在窗口里的行原样保留,只增删进出窗口的那些。
   const shown = createMemo(() => {
     const { start, end } = range()
@@ -112,7 +131,7 @@ export function CodeView(props: { code: string; language: string | null; label: 
     <div class="ui-code-file">
       <div class="code-scroll" ref={scroller} tabIndex={0} aria-label={props.label} onScroll={measure}>
         <div class="ui-code view" style={{ height: `${lines().length * VIEW_LINE + VIEW_PAD_TOP + VIEW_PAD_BOTTOM}px` }}>
-          <div class="gutter" aria-hidden="true" style={{ "padding-top": offset() }}>
+          <div class="gutter" aria-hidden="true" style={{ "padding-top": offset(), "min-width": gutterWidth() }}>
             <For each={shown()}>{(index) => <span>{index + 1}</span>}</For>
           </div>
           <pre class="src" style={{ "padding-top": offset(), "min-width": `calc(${widest()}ch + 70px)` }}>

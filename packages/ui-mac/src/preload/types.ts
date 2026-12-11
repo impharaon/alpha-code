@@ -838,6 +838,7 @@ export type ElectronAPI = {
   /** win32 专用:弹原生应用菜单(frameless 无菜单栏的可见入口;非 win32 无 handler,调用即拒绝)。REQ-076。 */
   popupAppMenu: () => Promise<void>
   readClipboardImage: () => Promise<{ buffer: ArrayBuffer; width: number; height: number } | null>
+  imageAction: (action: "copy" | "save", dataUrl: string, name: string) => Promise<boolean>
   writeClipboard: (text: string) => Promise<boolean>
   pluginSessionViewed: (sessionId: string | undefined) => Promise<void>
   pluginSessionLeave: (input: Omit<Extract<import("../main/codepuppy-sidecar-messages").PackageSessionMessage, { action: "leave" }>, "id" | "type">) => Promise<void>

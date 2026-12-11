@@ -472,7 +472,10 @@ function publishWorkspaceWritable(change: WorkspaceWritableChanged) {
 }
 
 const main = Effect.gen(function* () {
-  contextMenu({ showSaveImageAs: true, showLookUpSelection: false, showSearchWithGoogle: false })
+  contextMenu({
+    showSaveImageAs: true, showCopyImage: true, showLookUpSelection: false, showSearchWithGoogle: false,
+    labels: { copy: "复制", cut: "剪切", paste: "粘贴", selectAll: "全选", copyImage: "复制图片", saveImageAs: "保存到…", copyImageAddress: "复制图片地址", inspect: "检查元素" },
+  })
 
   process.env.OPENCODE_DISABLE_EMBEDDED_WEB_UI = "true"
 

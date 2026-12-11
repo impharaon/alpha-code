@@ -241,6 +241,7 @@ const api: ElectronAPI = {
   openPath: (path, app) => ipcRenderer.invoke("open-path", path, app),
   popupAppMenu: () => ipcRenderer.invoke("popup-app-menu"),
   readClipboardImage: () => ipcRenderer.invoke("read-clipboard-image"),
+  imageAction: (action, dataUrl, name) => ipcRenderer.invoke("image-action", action, dataUrl, name),
   writeClipboard: (text: string) => ipcRenderer.invoke("write-clipboard", text) as Promise<boolean>,
   pluginSessionViewed: sessionId => ipcRenderer.invoke("plugin-session-viewed", sessionId),
   pluginSessionLeave: input => ipcRenderer.invoke("plugin-session-leave", input),

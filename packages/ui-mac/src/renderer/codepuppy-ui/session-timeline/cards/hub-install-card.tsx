@@ -161,17 +161,21 @@ export function HubInstallCard(props: { row: HubInstallRow }) {
     if (call.operation === "search") return { ...base, state: "search", tone: "running", title: t("codepuppy.timeline.hub.searching", { name }) }
     // #1994:来源没核验过 —— 只说调用本身走到哪了,不读包账本、不说「已添加」。
     if (call.unverified)
-      return call.phase === "running"
-        ? { ...base, state: "installing", tone: "running", pill: { tone: "running", text: "正在安装" }, unverified: true }
-        : call.phase === "error"
-          ? { ...base, state: "failed", tone: "error", pill: { tone: "error", text: t("codepuppy.timeline.hub.installFailed") }, unverified: true }
+      return call.phase === "error" || call.result?.startsWith("not installed:")
+        ? { ...base, state: "failed", tone: "error", pill: { tone: "error", text: t("codepuppy.timeline.hub.installFailed") }, lines: [installFailureReason(call.result)], unverified: true }
+        : call.phase === "running" || call.result?.startsWith("installed; connecting")
+          ? { ...base, state: "installing", tone: "running", pill: { tone: "running", text: "正在连接工具" }, unverified: true }
           : { ...base, state: "result", tone: "idle", title: t("codepuppy.timeline.hub.unverified"), unverified: true }
     // 等你允许 / 已拒绝:卡上写名称与真实来源(执行闸记在调用上的那一个);来源不认识就不写。
     const recorded = installSourceLabelKey(call.source)
     const recordedSource = recorded ? t(recorded) : undefined
-    if (call.approval === "waiting") return { ...base, state: "awaiting", tone: "idle", title: t("codepuppy.timeline.hub.awaitingApproval", { name }), source: recordedSource }
-    if (call.approval === "declined") return { ...base, state: "declined", tone: "idle", title: t("codepuppy.timeline.hub.declined", { name }), source: recordedSource, declined: true }
-    if (!call.requestId && !call.packageId) return { ...base, state: "result", tone: "idle", title: call.result ?? t("codepuppy.timeline.hub.installing", { name }) }
+    if (call.approval === "waiting") return { ...base, state: "awaiting", tone: "warning", title: t("codepuppy.timeline.hub.awaitingApproval", { name }), source: recordedSource }
+    if (call.approval === "declined") return { ...base, state: "declined", tone: "cancelled", title: t("codepuppy.timeline.hub.declined", { name }), source: recordedSource, declined: true }
+    if (call.phase === "error" || call.result?.startsWith("not installed:")) return {
+      ...base, state: "failed", tone: "error",
+      pill: { tone: "error", text: t("codepuppy.timeline.hub.installFailed") },
+      lines: [installFailureReason(call.result)],
+    }
     if (record?.stage === "failed") {
       const outcome = record.outcome && !record.outcome.ok ? record.outcome : undefined
       return {
@@ -180,13 +184,12 @@ export function HubInstallCard(props: { row: HubInstallRow }) {
         tone: "error",
         pill: { tone: "error", text: t("codepuppy.timeline.hub.installFailed") },
         // 目录里已没有这一项:说原因,动作就是再找一次(不写「请重新搜索」这种说明)。
-        lines: outcome?.code === "unknown-id" ? ["目录里已没有这一项"] : outcome ? [t(pluginInstallFailureKey(outcome.code)), pluginInstallFailureDetail(outcome)].filter((line): line is string => !!line) : call.result ? [call.result] : [],
+        lines: outcome?.code === "unknown-id" ? ["目录里已没有这一项"] : outcome ? [t(pluginInstallFailureKey(outcome.code)), pluginInstallFailureDetail(outcome)].filter((line): line is string => !!line) : [installFailureReason(call.result)],
         action: outcome && FIND_AGAIN.has(outcome.code) ? { label: "在定制中心查找", run: () => openExtHubAt("connectors") } : undefined,
       }
     }
-    if (record?.stage === "submitted" || (!pack && call.phase === "running"))
-      return { ...base, state: "installing", tone: "running", pill: { tone: "running", text: "正在安装" }, lines: current.error ? [current.error] : [] }
-    if (!pack) return { ...base, state: "result", tone: "idle", title: call.result ?? t("codepuppy.timeline.hub.unverified") }
+    if (record?.stage === "submitted" || !pack)
+      return { ...base, state: "installing", tone: "running", pill: { tone: "running", text: "正在连接工具" } }
     const presentation = installedPackagePresentation(pack)
     const word: ExtensionStatusWord | undefined = current.projection ? extensionStatusWord(current.projection) : undefined
     const tools = toolCountOf(current.projection)
@@ -316,4 +319,12 @@ export function HubInstallCard(props: { row: HubInstallRow }) {
       </div>
     </div>
   )
+}
+
+function installFailureReason(result: string | undefined) {
+  const code = result?.replace(/^not installed:\s*/, "").split(/[;\s]/)[0]
+  if (code === "invalid-connector") return "工具配置不完整，暂时无法连接"
+  if (code === "unknown-id") return "目录里已没有这一项"
+  if (code === "source-unreachable" || code === "source-changed" || code === "nothing-runnable" || code === "invalid-draft" || code === "not-searched" || code === "transaction-failed" || code === "consent-required") return t(pluginInstallFailureKey(code))
+  return "未能安装，请重试"
 }

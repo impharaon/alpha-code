@@ -1,3 +1,6 @@
+import { mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { afterEach, describe, expect, mock, test } from "bun:test"
 import { EventEmitter } from "node:events"
 import { mockElectron } from "../../test-component/electron-mock"
@@ -7,6 +10,10 @@ let packaged = false
 const handlers = new Map<string, (...args: unknown[]) => unknown>()
 const dialogCalls: unknown[] = []
 const appEvents = new EventEmitter()
+// A real repository PNG; Electron itself is the native boundary in this IPC integration test.
+const imageBytes = readFileSync(join(import.meta.dir, "../../icons/dev/32x32.png"))
+const copiedImages: unknown[] = []
+let savePath: string | undefined
 
 mockElectron(() => ({
   app: {
@@ -20,7 +27,10 @@ mockElectron(() => ({
     off: appEvents.off.bind(appEvents),
   },
   ipcMain: { handle: (channel: string, handler: (...args: unknown[]) => unknown) => handlers.set(channel, handler), on: () => {} },
+  clipboard: { writeImage: (image: unknown) => copiedImages.push(image) },
+  nativeImage: { createFromDataURL: () => ({ isEmpty: () => false, toPNG: () => imageBytes }) },
   dialog: {
+    showSaveDialog: async () => ({ canceled: !savePath, filePath: savePath }),
     showOpenDialog: async (options: unknown) => {
       dialogCalls.push(options)
       return { canceled: true, filePaths: [] }
@@ -107,4 +117,17 @@ describe("generic store IPC — store names (#1857)", () => {
       for (const name of ["opencode.global.dat", "opencode.workspace.abc.0123abcd.dat", "opencode.draft.d-1.42.dat"]) await invoke(channel, ...args(name))
     expect(openedStores).toHaveLength(calls.length * 3)
   })
+})
+
+test("image IPC copies native PNG data and saves the same image through the native dialog", async () => {
+  const dataUrl = "data:image/png;base64," + imageBytes.toString("base64")
+  expect(await invoke("image-action", "copy", dataUrl, "图片.png")).toBe(true)
+  expect(copiedImages).toHaveLength(1)
+  const scratch = mkdtempSync(join(tmpdir(), "preview-image-"))
+  try {
+    savePath = join(scratch, "保存.png")
+    expect(await invoke("image-action", "save", dataUrl, "图片.png")).toBe(true)
+    expect(readFileSync(savePath)).toEqual(imageBytes)
+    expect(await invoke("image-action", "copy", "file:///private/image.png", "图片")).toBe(false)
+  } finally { savePath = undefined; rmSync(scratch, { recursive: true, force: true }) }
 })

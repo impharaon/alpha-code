@@ -1,3 +1,4 @@
+import { PreviewImage } from "../../../features/preview/preview-image"
 /**
  * REQ-108(#244)—— 文件查看器的呈现层(已批帧:docs/design/2026-08-28-req108-rail-file-viewer)。
  *
@@ -232,7 +233,7 @@ function TextContent(props: { state: FileViewerState; phase: Extract<ViewerFileP
   )
 }
 
-function ImageContent(props: { state: FileViewerState; phase: Extract<ViewerFilePhase, { phase: "image" }> }) {
+function ImageContent(props: { registerActions?: RegisterViewerActions; state: FileViewerState; phase: Extract<ViewerFilePhase, { phase: "image" }> }) {
   let url: string | null = null
   const revoke = () => {
     if (url) URL.revokeObjectURL(url)
@@ -265,7 +266,7 @@ function ImageContent(props: { state: FileViewerState; phase: Extract<ViewerFile
       }
     >
       <figure class="a-fv-image" data-codepuppy-fv-image>
-        <img src={src()} alt={props.state.current()?.name ?? ""} onError={() => setDecodeError(true)} />
+        <PreviewImage src={src()} alt={props.state.current()?.name ?? ""} onError={() => setDecodeError(true)} registerActions={props.registerActions} openExternal={() => props.state.openExternal()} />
       </figure>
     </Show>
   )
@@ -510,7 +511,7 @@ export function FileViewerView(props: {
             <TextContent state={props.state} phase={phase() as Extract<ViewerFilePhase, { phase: "text" }>} />
           </Match>
           <Match when={phase()?.phase === "image"}>
-            <ImageContent state={props.state} phase={phase() as Extract<ViewerFilePhase, { phase: "image" }>} />
+            <ImageContent registerActions={props.registerActions} state={props.state} phase={phase() as Extract<ViewerFilePhase, { phase: "image" }>} />
           </Match>
           <Match when={phase()?.phase === "office"}>
             {(() => {

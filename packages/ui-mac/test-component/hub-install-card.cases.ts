@@ -167,7 +167,7 @@ test("A4 submitted -> committed -> the projection's word, with the real source, 
   const h = harness({ requestId: "request_context7", stage: "submitted" })
   const host = mount(row({ result: "installed; available" }))
   await flush()
-  expect(word(host)).toBe("正在安装")
+  expect(word(host)).toBe("正在连接工具")
   expect(host.querySelector(".ui-tool-h .nm")?.textContent).toBe("安装扩展")
   h.change({ record: committed(), projections: [status("connecting", { operation: "activating" })] })
   await flush()
@@ -280,11 +280,11 @@ test("other source failures on the card keep only the localized sentence", async
   expect(host.textContent).not.toContain("Selected source could not be captured")
 })
 
-test("A4 missing both identities only shows tool result; running search reports its actual query", async () => {
+test("A4 missing both identities shows connecting state; running search reports its actual query", async () => {
   const h = harness(null)
   const host = mount(row({ requestId: undefined, phase: "completed", result: "submitted; result pending" }))
   await flush()
-  expect(host.textContent).toContain("submitted; result pending")
+  expect(word(host)).toBe("正在连接工具")
   expect(h.reads).toHaveLength(0)
   const searching = mount(row({ requestId: undefined, operation: "search", name: "playwright" }))
   await flush()
@@ -369,12 +369,13 @@ test("A4 a projection that is still applying is reread without a notification", 
   expect(word(host)).toBe("已启用")
 })
 
-test("R12 B2 settled installs with neither package nor live stage show their tool result and stop polling", async () => {
+test("R12 B2 missing installed projection uses localized connecting or failure state and stops polling", async () => {
   for (const removed of [false, true]) {
     const h = harness(removed ? committed() : null, [])
     const host = mount(row({ phase: "completed", packageId: removed ? PACKAGE_ID : undefined, result: removed ? "Package was removed" : "not installed: source-unreachable" }))
     await flush()
-    expect(host.textContent).toContain(removed ? "Package was removed" : "not installed: source-unreachable")
+    expect(word(host)).toBe(removed ? "正在连接工具" : "未能安装")
+    expect(host.textContent).not.toContain("not installed:")
     expect(host.textContent).not.toContain("正在安装")
     expect(host.textContent).not.toContain("正在生效")
     const reads = h.reads.length
@@ -484,4 +485,23 @@ test("#2000 重连 on the card stays in place and busy while the tools connect, 
   expect(button()?.getAttribute("aria-busy")).toBeNull()
   expect(host.querySelector('[role="alert"]')?.textContent).toBe("没有连上，请稍后再试")
   expect(document.querySelector("[data-top-level-page='hub']")).toBeNull()
+})
+
+test("failed and connecting installs without request metadata never show raw diagnostics or idle rings", async () => {
+  harness(null, [])
+  for (const unverified of [undefined, true] as const) {
+    const failed = mount(row({ unverified, requestId: undefined, phase: "error", result: "not installed: invalid-connector; loopbackPorts must list ports" }))
+    await flush()
+    expect(failed.querySelector("[data-install-state]")?.getAttribute("data-install-state")).toBe("failed")
+    expect(word(failed)).toBe("未能安装")
+    expect(failed.querySelector(".ui-tool-h [data-status]")?.getAttribute("data-status")).toBe("error")
+    expect(failed.textContent).toContain("工具配置不完整")
+    expect(failed.textContent).not.toContain("not installed:")
+    expect(failed.textContent).not.toContain("loopbackPorts")
+    const connecting = mount(row({ unverified, requestId: undefined, phase: "completed", result: "installed; connecting (next: details)" }))
+    await flush()
+    expect(word(connecting)).toBe("正在连接工具")
+    expect(connecting.querySelector(".ui-tool-h [data-status]")?.getAttribute("data-status")).toBe("running")
+    expect(connecting.textContent).not.toContain("installed;")
+  }
 })

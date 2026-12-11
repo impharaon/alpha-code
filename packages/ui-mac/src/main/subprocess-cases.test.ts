@@ -26,7 +26,7 @@ const HOSTS: Host[] = [
   { title: "token renewal hot-applies credentials without restarting the engine; structural renewals confirm only on their own fork", cases: "src/main/credential-hot-apply.cases.ts", pass: 8, timeout: 120_000 },
   { title: "endpoint route authority cases", cases: "src/main/endpoint-route.cases.ts", pass: 8, args: ["--max-concurrency", "2"], timeout: 30_000 },
   { title: "plugin folder picker ignores CODEPUPPY_OPEN_DIR when packaged (#1850)", cases: "src/main/ext-ipc.cases.ts", pass: 3, timeout: 60_000 },
-  { title: "directory picker ignores CODEPUPPY_OPEN_DIR when packaged; generic store IPC opens only renderer stores (#1850, #1857)", cases: "src/main/ipc.cases.ts", pass: 4, timeout: 60_000 },
+  { title: "directory picker ignores CODEPUPPY_OPEN_DIR when packaged; generic store IPC opens only renderer stores (#1850, #1857)", cases: "src/main/ipc.cases.ts", pass: 5, timeout: 60_000 },
   { title: "automation moderation cases run green in an isolated child process", cases: "src/main/moderation-automation.cases.ts", pass: 16, timeout: 120_000 },
   { title: "plugin catalog default transport goes through the main cloud client: x-request-id, no authorization (#1895 R1)", cases: "src/main/remote-catalog-transport.cases.ts", pass: 3, timeout: 120_000 },
   // CSP 注入只在 darwin / win32(platform seam),别的平台那一条跳过。

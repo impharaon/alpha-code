@@ -178,6 +178,7 @@ export type AbsentOnPurposeKey =
   | "popupAppMenu"
   | "readClipboardImage"
   | "writeClipboard"
+  | "imageAction"
   | "showNotification"
   | "getWindowFocused"
   | "setWindowFocus"

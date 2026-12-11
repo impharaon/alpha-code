@@ -48,6 +48,7 @@ export function previewMenuEntries(store: PreviewStore): MenuEntry[] {
     )
   }
   const file: MenuEntry[] = []
+  if (actions.copyImage) file.push({ label: "复制图片", icon: "copy", onSelect: actions.copyImage })
   if (actions.quickLook) file.push({ label: t("codepuppy.preview.document.quickLook"), icon: "eye", onSelect: actions.quickLook })
   if (actions.saveCopy) file.push({ label: t("codepuppy.preview.menu.saveTo"), icon: "download", onSelect: actions.saveCopy })
   if (actions.reveal) {

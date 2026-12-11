@@ -18,6 +18,7 @@ export type PreviewViewerActions = {
   /** 原生载体的缩放:当前值与设定(main 拒绝时留在原值,由登记方负责)。 */
   zoom?: { current: () => RailPreviewZoom; set: (zoom: RailPreviewZoom) => void }
   quickLook?: () => void
+  copyImage?: () => void
   saveCopy?: () => void
   reveal?: () => void
   openExternal?: () => void

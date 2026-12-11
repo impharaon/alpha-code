@@ -135,6 +135,29 @@ test("图片:显示区铺满正文区,整张图在里面居中可见", async () 
     expect(box.image.right).toBeLessThanOrEqual(body.x + body.width)
     expect(box.image.bottom).toBeLessThanOrEqual(body.y + body.height)
     expect(Math.abs(box.image.x - body.x - (body.x + body.width - box.image.right)), "图片应水平居中").toBeLessThanOrEqual(1)
+    // Reuse the real image sample and real browser decoder/canvas for blob and data URL actions.
+    await page.evaluate(() => {
+      const received: Array<{ action: string; dataUrl: string; source: string }> = []
+      Object.assign(window, { __imageActions: received })
+      window.api.imageAction = async (action, dataUrl) => {
+        received.push({ action, dataUrl, source: document.querySelector<HTMLImageElement>(".a-fv-image img")!.src })
+        return true
+      }
+    })
+    for (const [index, label] of ["复制图片", "保存到…", "复制图片"].entries()) {
+      if (index === 2) await page.evaluate(() => {
+        const received = (window as unknown as { __imageActions: Array<{ dataUrl: string }> }).__imageActions
+        document.querySelector<HTMLImageElement>(".a-fv-image img")!.src = received[0]!.dataUrl
+      })
+      await page.getByRole("button", { name: "文件操作", exact: true }).click()
+      await page.getByRole("menuitem", { name: label, exact: true }).click()
+      await page.waitForFunction((count) => (window as unknown as { __imageActions: unknown[] }).__imageActions.length === count, index + 1)
+    }
+    const actions = await page.evaluate(() => (window as unknown as { __imageActions: Array<{ action: string; dataUrl: string; source: string }> }).__imageActions)
+    expect(actions.map(item => item.action)).toEqual(["copy", "save", "copy"])
+    expect(actions.map(item => item.source.split(":")[0])).toEqual(["blob", "blob", "data"])
+    expect(actions.every(item => item.dataUrl.startsWith("data:image/png;base64,"))).toBe(true)
+
   } finally {
     await page.close()
   }

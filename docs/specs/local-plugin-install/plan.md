@@ -2045,3 +2045,7 @@ U/E 分别在 packages/ui-mac、packages/ext 下执行 `bun test --max-concurren
 - Step 2b：main 投影组件 enabled、中文展示与接入方式、工具元数据；未核验只读提示不降低风险，破坏性提示只抬高风险。重连按 scopeKey + componentId 选连接器；显式断开释放 demanded。同步协议默认说明为 auto。
 - Step 3：r1 已批帧不变；InstalledPackageDetail 拆到 extensions 独立模块，原入口重导出。复用既有 settings-tools 权限写口、digest/确认/失败处理，DataTable 增补分组行样式，Select 增补实际需要的 128px 触发器/弹层宽度，Dialog 增补已批 400px 尺寸，EntityDetailHeader 保留管理页标题聚焦。上述 design-system、settings-tools 与 preload 范围参数是同调用链必要接线，不增加引擎契约。
 - Step 2b 证据：projection / hub-view / package-mcp-activation / install-from-source / ext-ipc cases 五文件 154 pass；单连接器重连、未核验只读降档的移除控制各 exit 1。可选令牌缺失时省略 header/env，填写后恢复；运行时不改变命令或 URL 必需项。MCP Editor、IR 及远程握手未变。
+
+- r5 Step 3 证据：`hub-three-pages` 的 r1 四接入方式用例覆盖单个连接器的密钥 need ID、第二个 OAuth 的登录/取消/退出、独立开关、分组风险与权限；既有详情安全视图及安装后凭据变更旅程保留。旧 `设置`/头部前提行的布局断言随已批帧替换，凭据存储、错误重试、范围与无重装断言不变。浏览器单次实测（生产组件）：1280/1440 × 明/暗四种组合，权限触发器与弹层均 128px、右边缘差 0、密钥框 400px、横溢出 0、运行错误 0。
+- r5 同调用链补充：`package-install-engine-reload.cases.ts` 的旧 Settings 定位同步到连接器页，`package-capabilities` 的云表单导出供混合包保留原有能力，纯云包仍复用原表单与门控；未新增页签或权限写口。
+- r5 最终局部检查：上述详情/Hub 两宿主 102 条通过，真实 main 安装旅程 13 条通过；UI typecheck exit 0 / 2284 files。返回按钮复用 Button，设计系统旧原生控件登记 19→17（机械同步）。模块告警保留：settings-tools 继续复用单一权限控制器，不为本片复制策略写逻辑；存量详情其余页面不在本片重构。

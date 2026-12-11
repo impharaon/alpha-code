@@ -583,8 +583,8 @@ export function createHubViewService(deps: HubViewDeps): HubViewService {
           const needs = pkg ? entrySecretNeeds(pkg.manifest, entry) : []
           item.authKind = entry.localApp ? "local-app" : needs.length ? "secret" : entry.transport !== "stdio" && entry.oauth !== false ? "oauth" : "none"
           if (entry.localApp && item.connection.kind !== "connected") item.waitingAppName = entry.localApp.name
-          const inventory = await reads.toolInventory()
-          const live = inventory.ok ? inventory.inventory.services.find(service => service.source === "mcp" && service.origin === node.name)?.tools : undefined
+          const inventory = componentEnabled && item.connection.kind === "connected" && (item.auth.kind === "not_required" || item.auth.kind === "authenticated") ? await reads.toolInventory() : undefined
+          const live = inventory?.ok ? inventory.inventory.services.find(service => service.source === "mcp" && service.origin === node.name)?.tools : undefined
           item.tools = connectorToolPresentation(entry.declaredTools, live, pkg?.manifest.presentation?.locales?.zh?.toolDescriptions)
         }
         if (read.observed) {

@@ -13,6 +13,8 @@
 // 未来成员),service / tool 层的启用写入携带 inventory 给出的**当前** bindingDigest,class 层不带 ——
 // 这条由 wire schema 在引擎侧再执行一次(400),本文件不是最后一道。
 // 横幅、确认条与开发者详情的样式随本组件导入(以前只由扩展详情导入,设置页靠它碰巧被打包)。
+import type { ExtensionComponentStatus } from "../../shared/extension-status-projection"
+import type { JSX } from "solid-js"
 import "./settings.css"
 import { createEffect, createMemo, createResource, createSignal, createUniqueId, For, on, onCleanup, Show } from "solid-js"
 import {
@@ -274,6 +276,8 @@ export function CodePuppySettingsTools(props: {
   callsThisWeek?: (tool: ToolPolicyInventoryToolV1) => number
   /** 读到清单时告诉嵌入方(扩展详情用它把调用记录里的工具名换成显示名)。 */
   onInventory?: (inventory: ToolPolicyInventoryV1) => void
+  connectors?: readonly ExtensionComponentStatus[]
+  connectorAction?: (connector: ExtensionComponentStatus) => JSX.Element
 }) {
   const view = props.view ?? createToolsView()
   const [load, setLoad] = createSignal<LoadState>({ state: "idle" })
@@ -798,6 +802,7 @@ export function CodePuppySettingsTools(props: {
   // ── #2000 连接器详情的「工具」页(样张 #hub-stage-enabled):一张表 —— 工具 / 风险 / 权限;
   // 表头搜索工具与「全部工具」(服务层设置),表尾「n / m 项」。写入走与设置页同一条 choose / setRecord。
   const [toolQuery, setToolQuery] = createSignal("")
+  const [connectorFilter, setConnectorFilter] = createSignal("all")
   const stateOptions = (enableBlocked: boolean) =>
     STATES.map((state) => ({ value: state, label: stateLabel(state), disabled: state === "enabled" && enableBlocked }))
   const hubServices = createMemo(() => groups().flatMap((group) => group.services.map((service) => ({ service, group }))))
@@ -835,11 +840,12 @@ export function CodePuppySettingsTools(props: {
         }
       >
         <DSSelect
+          width={props.connectors ? 128 : undefined}
           size="sm"
           hideLabel
           label={toolDisplayName(cell.tool)}
-          value={cell.tool.record?.state ?? cell.tool.effective.state}
-          options={stateOptions(cell.tool.bindingDigest === undefined)}
+          value={props.connectors ? cell.tool.record?.state ?? "inherit" : cell.tool.record?.state ?? cell.tool.effective.state}
+          options={props.connectors ? [{ value: "inherit", label: "跟随默认" }, ...stateOptions(cell.tool.bindingDigest === undefined).map(item => ({ ...item, label: item.value === "enabled" ? "始终启用" : item.value === "ask" ? "每次询问" : "停用" }))] : stateOptions(cell.tool.bindingDigest === undefined)}
           disabled={lockedBy(reason()) || readOnly() || isPending(keyOf(selector()))}
           onChange={(state) => choose(selector(), state, cell.tool.bindingDigest, cell.tool.record?.state)}
         />
@@ -853,7 +859,7 @@ export function CodePuppySettingsTools(props: {
     const inherited = (): ToolPolicyState => cell.group.record?.state ?? (cell.group.cls === "builtin" ? "enabled" : "ask")
     return (
       <span data-tools-service={`${cell.service.source}:${cell.service.origin}`}>
-        <span class="faint">{cell.named ? cell.service.origin : t("codepuppy.settings.toolsAll")}</span>
+        <span class="faint">{props.connectors ? "整组默认" : cell.named ? cell.service.origin : t("codepuppy.settings.toolsAll")}</span>
         <Show
           when={!rebind()}
           fallback={
@@ -869,11 +875,12 @@ export function CodePuppySettingsTools(props: {
           }
         >
           <DSSelect
+            width={props.connectors ? 128 : undefined}
             size="sm"
             hideLabel
             label={t("codepuppy.settings.toolsServiceLabel", { name: cell.service.origin })}
-            value={cell.service.record?.state ?? inherited()}
-            options={stateOptions(cell.service.bindingDigest === undefined)}
+            value={props.connectors ? cell.service.record?.state ?? "inherit" : cell.service.record?.state ?? inherited()}
+            options={props.connectors ? [{ value: "inherit", label: "自动免问" }, ...stateOptions(cell.service.bindingDigest === undefined).map(item => ({ ...item, label: item.value === "enabled" ? "始终启用" : item.value === "ask" ? "每次询问" : "停用" }))] : stateOptions(cell.service.bindingDigest === undefined)}
             disabled={readOnly() || isPending(keyOf(selector()))}
             onChange={(state) => choose(selector(), state, cell.service.bindingDigest, cell.service.record?.state)}
           />
@@ -882,7 +889,46 @@ export function CodePuppySettingsTools(props: {
     )
   }
 
+  const groupedRows = createMemo(() => (props.connectors ?? []).filter(connector => connectorFilter() === "all" || connector.componentId === connectorFilter()).flatMap(connector => {
+    const service = hubServices().find(item => item.service.origin === connector.name)
+    const ready = connector.enabled && connector.connection.kind === "connected" && (connector.auth.kind === "not_required" || connector.auth.kind === "authenticated")
+    const query = toolQuery().trim().toLowerCase()
+    const tools = ready ? (service?.service.tools ?? []).filter(tool => {
+      const copy = connector.tools?.find(item => item.name === tool.identity.name)
+      return !query || `${copy?.title ?? tool.title ?? ""} ${tool.identity.name} ${copy?.description ?? ""}`.toLowerCase().includes(query)
+    }) : []
+    if (query && !tools.length && !(connector.displayName ?? connector.name ?? "").toLowerCase().includes(query)) return []
+    return [{ key: "group:" + connector.componentId, name: connector.displayName ?? connector.name ?? "连接器", connector: connector.componentId, group: true }, ...tools.map(tool => ({ key: tool.canonical, name: connector.tools?.find(item => item.name === tool.identity.name)?.title ?? tool.title ?? tool.identity.name, connector: connector.componentId, group: false }))]
+  }))
+  const GroupedToolsTable = () => (
+    <div class="package-tools" data-tools-table>
+      <For each={hubServices()}>{({ service }) => <><ConfirmBar forKey={keyOf(serviceSelector(service))} /><RowAlert failureKey={keyOf(serviceSelector(service))} /></>}</For>
+      <For each={hubTools()}>{tool => <RowAlert failureKey={keyOf({ level: "tool", canonical: tool.canonical })} />}</For>
+      <DataTable label="工具" dense rows={groupedRows()} rowKey={row => row.key} rowClass={row => row.group ? "grp" : undefined}
+        title={<span class="package-tools-search"><SearchInput label="搜索工具" placeholder="搜索工具" value={toolQuery()} onChange={setToolQuery} /><Show when={(props.connectors?.length ?? 0) > 1}><DSSelect hideLabel size="sm" label="筛选连接器" value={connectorFilter()} onChange={setConnectorFilter} options={[{ value: "all", label: "全部连接器" }, ...(props.connectors ?? []).map(item => ({ value: item.componentId, label: item.displayName ?? item.name ?? "连接器" }))]} /></Show></span>}
+        columns={[
+          { key: "name", label: "工具", render: row => {
+            const connector = () => props.connectors?.find(item => item.componentId === row.connector)
+            const tool = () => hubTool(row.key)
+            const copy = () => connector()?.tools?.find(item => item.name === tool()?.identity.name)
+            return <Show when={!row.group} fallback={<span class="grp-h">{row.name}<span class="faint num">{connector()?.enabled && connector()?.connection.kind === "connected" ? connector()?.tools?.length : ""}</span></span>}><span><span class="nm"><span data-tools-row={row.key}>{row.name}</span><code class="id">{tool()?.identity.name}</code></span><span class="ds">{copy()?.description}</span></span></Show>
+          } },
+          { key: "risk", label: "风险", render: row => row.group ? undefined : (() => { const tool = hubTool(row.key); const connector = props.connectors?.find(item => item.componentId === row.connector); const risk = connector?.tools?.find(item => item.name === tool?.identity.name)?.risk ?? (tool?.annotations?.destructiveHint ? "high" : tool?.authority.kind !== "not-asserted" && tool?.annotations?.readOnlyHint ? "low" : "mid"); return <RiskTag level={risk} label={risk === "low" ? "只读" : risk === "high" ? "高危" : "修改"} /> })() },
+          { key: "permission", label: "权限", align: "right", render: row => {
+            const connector = () => props.connectors?.find(item => item.componentId === row.connector)
+            const service = () => hubServices().find(item => item.service.origin === connector()?.name)
+            return <span class="package-tool-permission"><Show when={row.group} fallback={<Show when={hubTool(row.key)}>{tool => <ToolPermission tool={tool()} />}</Show>}><Show when={connector()?.enabled && connector()?.connection.kind === "connected" && (connector()?.auth.kind === "authenticated" || connector()?.auth.kind === "not_required")} fallback={connector() && props.connectorAction?.(connector()!)}><Show when={service()}>{item => <ServicePermission service={item().service} group={item().group} named={false} />}</Show></Show></Show></span>
+          } },
+        ]}
+        footer={<span class="num">{groupedRows().filter(row => !row.group).length} / {hubTools().length} 项</span>}
+      />
+    </div>
+  )
+
   const HubToolsTable = () => (
+    <Show when={props.connectors} fallback={<LegacyHubToolsTable />}><GroupedToolsTable /></Show>
+  )
+  const LegacyHubToolsTable = () => (
     <div data-tools-table>
       <For each={hubServices()}>
         {({ service }) => (

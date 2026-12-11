@@ -63,7 +63,7 @@ export function installedPackageCapabilities(packageId: string, scope: "global" 
     packageId,
     scope: row.scope,
     presentation: { displayName: manifest.presentation?.displayName ?? manifest.name, ...(manifest.description ? { description: manifest.description } : {}), version: manifest.version ?? "", ...(manifest.presentation?.license ? { license: manifest.presentation.license } : {}) },
-    components: row.entries.flatMap(({ entry, hostName }) => entry.kind === "skill" || entry.kind === "agent" || entry.kind === "command" || entry.kind === "mcp" || entry.kind === "cloud" ? [{ componentId: entry.id, kind: entry.kind, name: hostName, ...entry.display }] : []),
+    components: row.entries.flatMap(({ entry, hostName }) => entry.kind === "skill" || entry.kind === "agent" || entry.kind === "command" || entry.kind === "mcp" || entry.kind === "cloud" ? [{ componentId: entry.id, kind: entry.kind, name: hostName, ...(entry.display?.displayName ? { displayName: entry.display.displayName } : {}), ...(entry.display?.shortDescription ? { shortDescription: entry.display.shortDescription } : {}) }] : []),
     cloudEntries: manifest.entries.flatMap(entry => entry.kind === "cloud" ? [{ id: entry.id, behavior: entry.behavior }] : []),
     secretNeeds: manifest.secrets.map(need => ({ needId: need.id, label: need.label, componentId: need.componentId, ...(need.optional === undefined ? {} : { optional: need.optional }) })),
   }

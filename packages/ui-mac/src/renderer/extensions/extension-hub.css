@@ -1979,3 +1979,34 @@
   color: var(--a-text-secondary);
   font-size: var(--a-text-sm);
 }
+
+/* Approved r1 extension package: EntityDetailHeader, one Tabs bar, SettingGroup connector/capability rows. */
+.package-detail .ui-entity .sum { color: var(--a-text-secondary); }
+.package-detail .ui-entity .meta { display: flex; flex-wrap: wrap; margin-top: 6px; font-size: var(--a-text-xs); color: var(--a-text-tertiary); }
+.package-detail .meta > span + span::before { content: "·"; margin: 0 8px; color: var(--a-text-disabled); }
+.package-tabs > .ui-tabs { position: sticky; top: 0; z-index: 2; background: var(--a-bg-canvas); margin: 20px 0; }
+.package-connector-row { display: grid; grid-template-columns: 32px minmax(0,1fr) minmax(128px,216px) 120px 32px; align-items: center; gap: 12px; padding: 10px 16px; min-height: 60px; border-bottom: 1px solid var(--a-border-faint); }
+.package-connector-row:last-child { border-bottom: 0; }
+.package-connector-row .lead { display: flex; align-items: center; justify-content: center; width: 32px; height: 32px; background: var(--a-bg-muted); border-radius: var(--a-radius-md); }
+.package-connector-row .tx { min-width: 0; }
+.package-connector-row .nm { display: flex; align-items: center; gap: 8px; }
+.package-connector-row .ds { font-size: var(--a-text-sm); color: var(--a-text-secondary); }
+.package-connector-row .st { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-size: var(--a-text-sm); }
+.package-connector-row .st > .faint { flex-basis: 100%; }
+.package-connector-row .act { display: flex; justify-content: flex-end; }
+.package-tools-search { display: flex; align-items: center; gap: 8px; }
+.package-tools .ui-table-bar .grow { min-width: 0; }
+.package-tools tr.grp td { background: var(--a-bg-subtle); }
+.package-tools .grp-h, .package-group-action { display: flex; align-items: center; gap: 8px; }
+.package-tools td:first-child .nm { display: flex; align-items: baseline; gap: 8px; font-weight: var(--a-weight-medium); }
+.package-tools .id, .package-id { font-family: var(--a-font-mono); font-size: var(--a-text-xs); color: var(--a-text-tertiary); }
+.package-tools .ds { display: block; color: var(--a-text-secondary); font-size: var(--a-text-sm); white-space: normal; }
+.package-tools th:last-child, .package-tools td:last-child { width: 160px; text-align: right; }
+.package-tool-permission { display: flex; justify-content: flex-end; align-items: center; }
+.package-tool-permission > [data-tools-service] { display: flex; align-items: center; gap: 8px; }
+.package-tool-permission .ui-field { flex: none; width: 128px; }
+.package-tool-permission .ui-select { width: 128px; justify-content: space-between; }
+.package-detail .num, .package-detail .ui-tab-count { font-variant-numeric: tabular-nums; }
+.package-capability-row .sg-row .ds { display: flex; gap: 8px; }
+
+.package-detail .codepuppy-ext-crumb-link { white-space: nowrap; }

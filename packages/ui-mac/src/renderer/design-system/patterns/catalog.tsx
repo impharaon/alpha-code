@@ -46,15 +46,12 @@ export function DirectoryRow(props: {
   )
 }
 
-export function EntityDetailHeader(props: { title: string; lead?: JSX.Element; badge?: JSX.Element; meta?: JSX.Element; actions?: JSX.Element }) {
+export function EntityDetailHeader(props: { title: string; lead?: JSX.Element; badge?: JSX.Element; meta?: JSX.Element; actions?: JSX.Element; titleRef?: (element: HTMLHeadingElement) => void }) {
   return (
     <header class="ui-entity">
       {props.lead}
       <div class="tx">
-        <h2>
-          {props.title}
-          {props.badge}
-        </h2>
+        <div class="title-row"><h2 ref={props.titleRef}>{props.title}</h2>{props.badge}</div>
         <Show when={props.meta}>
           <div class="sub">{props.meta}</div>
         </Show>

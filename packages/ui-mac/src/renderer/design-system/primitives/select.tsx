@@ -38,6 +38,7 @@ export function Select<V extends string>(props: {
   hideLabel?: boolean
   placeholder?: string
   size?: "sm" | "md"
+  width?: number
   disabled?: boolean
   /** 触发器上显示的文字(缺省 = 选中项的标签),例如选中「跟随整类」时触发器只写生效值。 */
   display?: string
@@ -65,7 +66,7 @@ export function Select<V extends string>(props: {
       )}
     >
       <KSelect.Label class={props.hideLabel ? "ui-sr" : "ui-label"}>{props.label}</KSelect.Label>
-      <KSelect.Trigger class={["ui-select", props.size === "sm" ? "sm" : ""].filter(Boolean).join(" ")}>
+      <KSelect.Trigger style={props.width ? { width: `${props.width}px` } : undefined} class={["ui-select", props.size === "sm" ? "sm" : ""].filter(Boolean).join(" ")}>
         <OptionMark option={selected()} />
         <KSelect.Value<SelectOption<V>> class="grow ellipsis">{(state) => props.display ?? state.selectedOption().label}</KSelect.Value>
         <KSelect.Icon class="chev">
@@ -73,7 +74,7 @@ export function Select<V extends string>(props: {
         </KSelect.Icon>
       </KSelect.Trigger>
       <KSelect.Portal>
-        <KSelect.Content class="ui-root ui-pop static">
+        <KSelect.Content style={props.width ? { width: `${props.width}px`, "min-width": `${props.width}px` } : undefined} class="ui-root ui-pop static">
           <KSelect.Listbox />
         </KSelect.Content>
       </KSelect.Portal>

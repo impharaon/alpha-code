@@ -64,6 +64,8 @@ let hubWarnings: string[] = []
 let inventoryError: { code: "integrity"; message: string } | undefined
 let installedPackages: InstalledPackageV1[] = []
 let packageAuthorizationItems: unknown[] = []
+const prerequisiteCancels: unknown[] = []
+const oauthResets: unknown[] = []
 let factorySkillIds: string[] = []
 let mcpStates: Record<string, { status: string; error?: string }> = {}
 let authOutcome = "connected"
@@ -178,7 +180,12 @@ Object.defineProperty(window, "api", {
           const status = (projections ?? []).find((item) => (item as { packageId: string }).packageId === input.packageId)
           return { ok: true as const, status }
         },
-        cancelPrerequisite: async () => ({ ok: false as const, code: "not_found" as const }),
+        cancelPrerequisite: async (input: unknown) => { prerequisiteCancels.push(input); return { ok: false as const, code: "not_found" as const } },
+        resetOAuthClient: async (input: { packageId: string; scopeKey: string; componentId?: string }) => {
+          oauthResets.push(input)
+          projections = projections?.map(item => { const value = item as { packageId: string; components: { componentId: string }[] }; return value.packageId === input.packageId ? { ...value, components: value.components.map(component => component.componentId === input.componentId ? { ...component, auth: { kind: "needs_auth" }, connection: { kind: "not_applicable" } } : component) } : value })
+          return { ok: true as const, status: projections?.[0] }
+        },
         // #2000:重连 —— 用例自己决定什么时候落定(reconnectPending)。
         reconnect: async (input: unknown) => {
           reconnects.push(input)
@@ -216,9 +223,9 @@ Object.defineProperty(window, "api", {
       setNativeSourceState: async (intent: unknown) => (nativeMain ? nativeMain.setState(intent) : { ok: false as const, reason: "no native main" }),
       packageAuthorization: async (packageId: string) => ({ ok: true, packageId, items: packageAuthorizationItems }),
       // §4.5 / R8:管理页的能力视图读包账本;本夹具的「账本」就是 installedPackages(组件名 = 账本 hostName)。
-      installedCapabilities: async (packageId: string) => {
+      installedCapabilities: async (packageId: string, scope: "global" | { project: string }) => {
         const pack = installedPackages.find((entry) => entry.packageId === packageId)
-        return pack ? { packageId, scope: "global" as const, presentation: { displayName: pack.displayName ?? pack.rootComponentName, version: pack.version ?? "" },
+        return pack ? { packageId, scope, presentation: { displayName: pack.displayName ?? pack.rootComponentName, version: pack.version ?? "" },
           components: pack.components.flatMap((component) => component.kind === "bundle" ? [] : [{ componentId: component.componentId, kind: component.kind, name: component.name }]), cloudEntries: [], secretNeeds: [] } : null
       },
       packageDetail: async (catalogId: string) => (remoteCatalog as { catalog?: { packages?: CatalogPackageViewV1[] } } | undefined)?.catalog?.packages?.find((view) => view.catalogId === catalogId) ?? null,
@@ -373,7 +380,7 @@ test("installed package management keeps token entry available after closing its
   await waitFor(() => expect(q('[data-menu-item="manage"]')).toBeInstanceOf(HTMLElement))
   click(q('[data-menu-item="manage"]'))
   await openSettingsTab()
-  expect(q(".codepuppy-ext-detail")?.textContent).toContain("关于")
+  expect(q(".ui-entity .meta")?.textContent).toContain("生效范围")
   const openToken = () => click(q(".codepuppy-ext-detail [data-package-secret]"))
   // 账户段在读到账户项之后才画。
   await waitFor(() => expect(q(".codepuppy-ext-detail [data-package-secret]")).toBeInstanceOf(HTMLElement))
@@ -452,6 +459,8 @@ function reset() {
   installedPackages = []
   factorySkillIds = []
   packageAuthorizationItems = []
+  prerequisiteCancels.splice(0)
+  oauthResets.splice(0)
   mcpStates = {}
   authOutcome = "connected"
   authPending = undefined
@@ -1001,22 +1010,19 @@ async function managePackage(packageId: string) {
   click(q(`[data-installed-package="${packageId}"] [data-more]`))
   await waitFor(() => expect(q('[data-menu-item="manage"]')).toBeInstanceOf(HTMLElement))
   click(q('[data-menu-item="manage"]'))
-  // #2000:管理页是「工具 / 设置」两页(样张 #hub-stage-status)。
+  // r1:管理页默认进入第一个有内容的能力页。
   await waitFor(() => expect(q('[data-package-detail] [data-detail-tab]')).toBeInstanceOf(HTMLElement))
   await openSettingsTab()
 }
-/** #2000:管理页的账户、能力与「关于」在「设置」页(样张 #hub-stage-status)。 */
-async function openDetailTab(label: "工具" | "设置") {
-  const tab = Array.from(document.querySelectorAll<HTMLElement>('[data-package-detail] [role="tab"]')).find((node) => node.textContent === label)!
+/** r1 统一顶层能力页签。 */
+async function openDetailTab(label: "连接器" | "工具" | "技能" | "助手" | "调用记录") {
+  const tab = Array.from(document.querySelectorAll<HTMLElement>('[data-package-detail] [role="tab"]')).find((node) => node.textContent?.startsWith(label))!
   for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) tab.dispatchEvent(new MouseEvent(type, { bubbles: true, button: 0 }))
-  await waitFor(() => expect(document.querySelector(`[data-package-detail] [data-detail-tab="${label === "工具" ? "tools" : "settings"}"]`)).toBeInstanceOf(HTMLElement))
+  await waitFor(() => expect(document.querySelector(`[data-package-detail] [data-detail-tab="${({ 连接器: "connectors", 工具: "tools", 技能: "skills", 助手: "agents", 调用记录: "calls" })[label]}"]`)).toBeInstanceOf(HTMLElement))
 }
 async function openSettingsTab() {
   await waitFor(() => expect(document.querySelector('[data-package-detail] [data-detail-tab]')).toBeInstanceOf(HTMLElement))
-  // 没有工具的包(只有技能、助手)没有页签,直接是设置。
-  const tab = Array.from(document.querySelectorAll<HTMLElement>('[data-package-detail] [role="tab"]')).find((node) => node.textContent === "设置")
-  if (tab) for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) tab.dispatchEvent(new MouseEvent(type, { bubbles: true, button: 0 }))
-  await waitFor(() => expect(document.querySelector('[data-package-detail] [data-detail-tab="settings"]')).toBeInstanceOf(HTMLElement))
+  expect(Array.from(document.querySelectorAll('[data-package-detail] [role="tab"]')).some(node => node.textContent === "设置")).toBe(false)
 }
 
 
@@ -1182,7 +1188,7 @@ test("#2000 detail 配置 edits the package's settings and connector versions in
   projections = [statusOf(entry.id, "disabled")]
   mount()
   await managePackage(entry.id)
-  const configure = () => qa("[data-package-detail] .codepuppy-ext-kv-row button").find((button) => button.textContent === "配置")
+  const configure = () => qa("[data-package-detail] [data-package-secret]").find((button) => button.textContent === "配置")
   await waitFor(() => expect(configure()).toBeInstanceOf(HTMLElement))
   click(configure()!)
   await waitFor(() => expect(q(`[data-stage-api-key="${entry.id}"]`)).toBeInstanceOf(HTMLElement))
@@ -1195,7 +1201,7 @@ test("#2000 detail 配置 edits the package's settings and connector versions in
   url.dispatchEvent(new Event("input", { bubbles: true }))
   await flush()
   click(q("[data-stage-save]"))
-  await waitFor(() => expect(credentialSaves).toEqual([{ packageId: entry.id, scopeKey: "", values: { "github#option:url": "http://localhost:4000", "github#version": "1.2.0" } }]))
+  await waitFor(() => expect(credentialSaves).toEqual([{ packageId: entry.id, scopeKey: "", componentId: entry.entries[0]!.id, values: { "github#option:url": "http://localhost:4000", "github#version": "1.2.0" } }]))
   expect(calls.packageSecrets).toEqual([])
 })
 
@@ -1227,8 +1233,12 @@ test("package management uses the existing permission editor and removes once wi
   mount()
   await managePackage(entry.id)
   // `#1724`:按类型列出名字,不是计数。
-  await waitFor(() => expect(componentNames("skill")).toEqual(entry.entries.filter((component) => component.kind === "skill").map((component) => component.sourceName)))
-  expect(componentNames("mcp")).toEqual(entry.entries.filter((component) => component.kind === "mcp").map((component) => component.sourceName))
+  if (entry.entries.some(component => component.kind === "skill" || component.kind === "command")) {
+    await openDetailTab("技能")
+    await waitFor(() => expect(componentNames("skill")).toEqual(entry.entries.filter(component => component.kind === "skill" || component.kind === "command").map(component => component.sourceName)))
+  }
+  await openDetailTab("连接器")
+  expect(qa("[data-connector]")).toHaveLength(entry.entries.filter(component => component.kind === "mcp").length)
   // #2000:权限在「工具」页里就是现成的工具设置,只列这个包自己的服务,没有整页的标题与说明。
   await openDetailTab("工具")
   expect(q('[data-detail-tab="tools"] [data-tools-live]')).toBeInstanceOf(HTMLElement)
@@ -1334,8 +1344,10 @@ test("openPackageManagement opens the requested installed identity from another 
   openPackageManagement(supabase.packageId)
   await waitFor(() => expect(q('[data-package-detail]')?.getAttribute("data-package-detail")).toBe(supabase.packageId))
   await openSettingsTab()
-  await waitFor(() => expect(componentNames("skill")).toEqual(supabase.components.filter((component) => component.kind === "skill").map((component) => component.name)))
-  expect(componentNames("mcp")).toEqual(supabase.components.filter((component) => component.kind === "mcp").map((component) => component.name))
+  await openDetailTab("技能")
+  await waitFor(() => expect(componentNames("skill")).toEqual(supabase.components.filter(component => component.kind === "skill" || component.kind === "command").map(component => component.name)))
+  await openDetailTab("连接器")
+  expect(qa("[data-connector]")).toHaveLength(supabase.components.filter(component => component.kind === "mcp").length)
   expect(calls.installPackage).toEqual([])
   expect(calls.packageState).toEqual([])
   openPackageManagement("package:removed")
@@ -1353,11 +1365,10 @@ test("#1994 package management shows the two stage rows from the projection and 
   mount("skills")
   await waitFor(() => expect(q(`[data-installed-package="${entry.id}"]`)).toBeInstanceOf(HTMLElement))
   openPackageManagement(entry.id, "connectors", undefined, "prompt_oauth")
-  await waitFor(() => expect(q("[data-stage-status]")).toBeInstanceOf(HTMLElement))
-  expect(q('[data-stage-row="account"]')?.textContent).toContain("需要登录")
-  expect(q('[data-stage-row="account"] [data-stage-action="authorize"]')?.textContent).toBe("登录")
-  expect(q('[data-stage-row="tools"]')?.textContent).toContain("登录后自动连接")
-  expect(q("[data-package-login]")).toBeNull()
+  await waitFor(() => expect(q("[data-connector]")).toBeInstanceOf(HTMLElement))
+  expect(q("[data-connector]")?.textContent).toContain("待登录")
+  expect(q("[data-package-login]")?.textContent).toBe("去登录")
+  expect(q("[data-stage-status]")).toBeNull()
   await waitFor(() => expect(q("[data-stage-oauth]")).toBeInstanceOf(HTMLElement))
   expect(q("[data-stage-oauth]")?.getAttribute("data-stage-phase")).toBe("intro")
   expect(calls.installPackage).toEqual([])
@@ -1367,6 +1378,7 @@ test("#1994 package management shows the two stage rows from the projection and 
 test("#1994 after saving the install-time key the next missing OAuth step opens from the updated projection", async () => {
   reset()
   const entry = await realInstalledPackage(1)
+  installedPackages[0]!.components.push({ componentId: "mcp:keyed", kind: "mcp", name: "keyed", required: true, desiredState: "enabled" })
   packageAuthorizationItems = [
     { kind: "secret", componentId: "mcp:keyed", prerequisiteId: "KEYED_TOKEN", serviceName: "keyed", label: "Keyed token", saved: false },
     { kind: "mcp-oauth", componentId: "mcp:supabase", prerequisiteId: "mcp:supabase#oauth", serviceName: "supabase", label: "Supabase", authenticated: false, status: "needs_auth" },
@@ -1650,7 +1662,7 @@ test("official credential dialogs reuse DSN and PAT help and report credential s
     projections = [{ ...statusOf(entry.id, "needs_config", { actions: ["configure"], components: [{ ...missing, componentId: entry.entries[0]!.id, kind: "mcp", name }] }), readiness: missing }]
     mount()
     await managePackage(entry.id)
-    click(q('[data-stage-row="key"] [data-stage-action="configure"]'))
+    click(q("[data-connector] [data-package-secret]"))
     await waitFor(() => expect(q('[data-stage-api-key] input[type="password"]')).toBeInstanceOf(HTMLInputElement))
     expect(q(".ui-dialog")?.textContent).toContain(zh[help])
     const input = q<HTMLInputElement>('[data-stage-api-key] input[type="password"]')!
@@ -2283,20 +2295,20 @@ test("#2000 the detail's 重连 stays in its row, busy, while the tools connect,
   reconnectPending = new Promise((resolve) => (settle = resolve))
   mount()
   await managePackage(entry.id)
-  const reconnect = () => q<HTMLButtonElement>('[data-stage-row="tools"] [data-stage-action="reconnect"]')
+  const reconnect = () => q<HTMLButtonElement>("[data-connector] [data-detail-test-connection]")
   await waitFor(() => expect(reconnect()?.textContent).toBe("重连"))
   click(reconnect())
   await waitFor(() => expect(reconnects).toHaveLength(1))
   projections = [at("connecting", { kind: "connecting" }, "reconnecting")]
   refreshHub()
-  await waitFor(() => expect(q('[data-stage-row="tools"]')?.textContent).toContain("正在连接"))
+  await waitFor(() => expect(q("[data-connector]")?.textContent).toContain("正在连接"))
   expect(reconnect()?.getAttribute("aria-busy")).toBe("true")
   settle()
   await new Promise((resolve) => setTimeout(resolve, 20))
   expect(reconnect()?.getAttribute("aria-busy")).toBe("true")
   projections = [at("enabled", { kind: "connected", toolCount: 4 })]
   refreshHub()
-  await waitFor(() => expect(q('[data-stage-row="tools"]')?.textContent).toContain("4 个工具可用"))
+  await waitFor(() => expect(q("[data-connector]")?.textContent).toContain("4 个工具"))
   expect(q('[data-stage-action][aria-busy="true"]')).toBeNull()
 })
 
@@ -2329,39 +2341,32 @@ test("#2000 the management page header carries the word, host, source and a 测�
     await waitFor(() => expect(q("[data-package-detail]")?.getAttribute("data-package-detail")).toBe(entry.id))
     expect(q(".codepuppy-ext-pagehd")).toBeNull()
     expect(q("[data-detail-search], .codepuppy-ext-search")).toBeNull()
-    await waitFor(() => expect(q("[data-detail-status]")?.textContent).toBe("已启用"))
-    expect(q("[data-detail-host]")?.textContent).toBe("api.githubcopilot.com")
-    expect(q("[data-detail-sub]")?.textContent).toContain("定制中心")
-    expect(qa('[data-package-detail] [role="tab"]').map((node) => node.textContent)).toEqual(["工具", "设置", "调用记录"])
-    await waitFor(() => expect(q('[data-detail-tab="tools"] [data-tools-row="mcp:github:list_repos"]')).toBeInstanceOf(HTMLElement))
-    expect(q('[data-detail-tab="tools"] [data-tools-row="mcp:github:create_issue"]')).toBeInstanceOf(HTMLElement)
-    expect(q('[data-detail-tab="tools"] [data-tools-row="mcp:context7:get-library-docs"]')).toBeNull()
-    // 没有调用记录:本周调用(连同七天走势)/ 平均用时 / 最近使用都不显示,工具表也没有「本周调用」一列(不拿 0 或「—」占位);
-    // 工具数照清单显示。
-    expect(engine.calls.slice(engineCallsBefore).some((item) => item.path === "/api/session")).toBe(false)
-    await new Promise((resolve) => setTimeout(resolve, 30))
-    expect(qa("[data-detail-figures] dt").map((node) => node.textContent)).toEqual(["工具"])
-    expect(q('[data-detail-figure="tools"]')?.textContent).toBe("2")
-    expect(q("[data-detail-figures] .ui-spark")).toBeNull()
-    expect(qa('[data-detail-tab="tools"] th').map((node) => node.textContent)).toEqual(["工具", "风险", "权限"])
-    // 已启用时工具连接一行只读,「测试连接」在页头。
-    expect(q('[data-stage-row="tools"] [data-stage-action="reconnect"]')).toBeNull()
-    const test = () => q<HTMLButtonElement>("[data-detail-test-connection]")
-    expect(test()?.textContent).toBe("测试连接")
+    await waitFor(() => expect(q("[data-detail-status]")?.textContent).toBe("已就绪"))
+    expect(q(".ui-entity .meta")?.textContent).toContain("我的所有项目")
+    expect(q(".ui-entity .meta")?.textContent).toContain("定制中心")
+    expect(qa('[data-package-detail] [role="tab"]').map(node => node.textContent)).toEqual(["连接器1", "工具2", "调用记录"])
+    expect(q("[data-detail-figures]")).toBeNull()
+    expect(engine.calls.slice(engineCallsBefore).some(item => item.path === "/api/session")).toBe(false)
+    const test = () => q<HTMLButtonElement>('[data-connector] [data-detail-test-connection]')
     click(test())
     await waitFor(() => expect(reconnects).toHaveLength(1))
     expect(test()?.getAttribute("aria-busy")).toBe("true")
     projections = [at("connecting", { kind: "connecting" }, "reconnecting")]
     refreshHub()
-    await waitFor(() => expect(q("[data-detail-status]")?.textContent).toBe("正在连接工具"))
-    expect(test()?.getAttribute("aria-busy")).toBe("true")
+    await waitFor(() => expect(q("[data-detail-status]")?.textContent).toBe("部分就绪 0 / 1 个连接器可用"))
     settle()
-    await new Promise((resolve) => setTimeout(resolve, 20))
+    await flush()
     expect(test()?.getAttribute("aria-busy")).toBe("true")
     projections = [at("enabled", { kind: "connected", toolCount: 2 })]
     refreshHub()
-    await waitFor(() => expect(q("[data-detail-status]")?.textContent).toBe("已启用"))
+    await waitFor(() => expect(q("[data-detail-status]")?.textContent).toBe("已就绪"))
     await waitFor(() => expect(test()?.getAttribute("aria-busy")).not.toBe("true"))
+    await openDetailTab("工具")
+    await waitFor(() => expect(q('[data-tools-row="mcp:github:list_repos"]')).toBeInstanceOf(HTMLElement))
+    expect(q('[data-tools-row="mcp:github:create_issue"]')).toBeInstanceOf(HTMLElement)
+    expect(q('[data-tools-row="mcp:context7:get-library-docs"]')).toBeNull()
+    expect(qa('[data-detail-tab="tools"] th').map(node => node.textContent)).toEqual(["工具", "风险", "权限"])
+
   } finally {
     api.toolPolicy = previous
   }
@@ -2417,36 +2422,25 @@ test("#2000 the connector's 工具 page is a table with 风险 from the server's
     mount()
     openPackageManagement(entry.id)
     await waitFor(() => expect(q("[data-package-detail]")?.getAttribute("data-package-detail")).toBe(entry.id))
-    expect(qa('[data-package-detail] [role="tab"]').map((node) => node.textContent)).toEqual(["工具", "设置", "调用记录"])
+    expect(qa('[data-package-detail] [role="tab"]').map((node) => node.textContent)).toEqual(["连接器1", "工具4", "调用记录"])
+    await openDetailTab("工具")
     // 工具:一张表,只列这个连接器自己的工具;风险按提示,没提示的不标。
     await waitFor(() => expect(qa('[data-detail-tab="tools"] table.ui-table [data-tools-row]').map((node) => node.textContent)).toEqual(["create_issue", "delete_repo", "get_me", "列出仓库"]))
-    expect(qa("[data-detail-figures] dt").map((node) => node.textContent)).toEqual(["工具"])
+    expect(qa("[data-detail-figures] dt").map((node) => node.textContent)).toEqual([])
     const showTab = (label: string) => {
-      const node = qa('[data-package-detail] [role="tab"]').find(item => item.textContent === label)!
+      const node = qa('[data-package-detail] [role="tab"]').find(item => item.textContent?.startsWith(label))!
       for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) node.dispatchEvent(new MouseEvent(type, { bubbles: true, button: 0 }))
     }
-    showTab("调用记录")
-    await waitFor(() => expect(q('[data-detail-figure="week"]')?.textContent).toBe("3"))
-    showTab("工具")
-    await waitFor(() => expect(q('[data-detail-tab="tools"] [data-tools-row]')).toBeInstanceOf(HTMLElement))
-    // 工具数(这个连接器自己的四个)/ 本周调用与七天走势(最早的在前,今天在最后)/ 平均用时(本周做完的那几次)/ 最近使用;
-    // 工具表多一列本周调用(八天前那次不算)。
-    await waitFor(() => expect(qa("[data-detail-figures] dt").map((node) => node.textContent)).toEqual(["工具", "本周调用", "平均用时", "最近使用"]))
-    expect(q('[data-detail-figure="tools"]')?.textContent).toBe("4")
-    expect(q('[data-detail-figure="week"]')?.textContent).toBe("3")
-    expect(q("[data-detail-figures] .ui-spark")?.getAttribute("aria-label")).toBe("最近 7 天每天的调用次数：0 · 0 · 0 · 1 · 0 · 2 · 0")
-    expect(q('[data-detail-figure="average"]')?.textContent).toBe("1.7 秒")
-    expect(q('[data-detail-figure="latest"]')?.textContent).toBe("昨天 12:00")
-    expect(qa('[data-detail-tab="tools"] th').map((node) => node.textContent)).toEqual(["工具", "风险", "本周调用", "权限"])
-    expect(qa('[data-detail-tab="tools"] [data-tools-calls]').map((node) => node.textContent)).toEqual(["1", "0", "1", "1"])
+    expect(q("[data-detail-figures]")).toBeNull()
+    expect(qa('[data-detail-tab="tools"] th').map(node => node.textContent)).toEqual(["工具", "风险", "权限"])
     const row = (name: string) => q(`[data-tools-row="mcp:github:${name}"]`)!.closest("tr")!
-    expect(["create_issue", "delete_repo", "get_me", "list_repos"].map((name) => row(name).querySelector(".ui-risk")?.textContent ?? "")).toEqual(["中", "高", "", "低"])
-    expect(row("delete_repo").querySelector(".ui-select")?.textContent).toContain("询问")
-    expect(q('[data-detail-tab="tools"] .ui-table-bar')?.textContent).toContain("全部工具")
+    expect(["create_issue", "delete_repo", "get_me", "list_repos"].map((name) => row(name).querySelector(".ui-risk")?.textContent ?? "")).toEqual(["修改", "高危", "修改", "修改"])
+    expect(row("delete_repo").querySelector(".ui-select")?.textContent).toContain("跟随默认")
+    expect(q('[data-detail-tab="tools"] .ui-table-bar')?.textContent).not.toContain("全部工具")
     expect(q('[data-detail-tab="tools"] .ui-table-foot')?.textContent).toBe("4 / 4 项")
     // 权限:改一行就写这一个工具的设置。
     row("delete_repo").querySelector(".ui-select")!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }))
-    await waitFor(() => expect(qa("[role='option']").map((node) => node.textContent)).toEqual(["启用", "询问", "停用"]))
+    await waitFor(() => expect(qa("[role='option']").map((node) => node.textContent)).toEqual(["跟随默认", "始终启用", "每次询问", "停用"]))
     click(qa("[role='option']").find((node) => node.textContent === "停用") ?? null)
     await waitFor(() => expect(writes).toEqual([{ selector: { level: "tool", canonical: "mcp:github:delete_repo" }, state: "disabled" }]))
     expect(writeScopes).toEqual([{ kind: "user" }])
@@ -2491,7 +2485,7 @@ test("#2000 R2 调用记录 reads only this project's conversations, and leaving
   const messageReads = () => engine.calls.filter((item) => /^\/api\/session\/[^/]+\/message$/.test(item.path)).map((item) => item.path.split("/")[3])
   const sessionLists = () => engine.calls.filter((item) => item.path === "/api/session")
   const tab = (label: string) => {
-    const node = qa('[data-package-detail] [role="tab"]').find((item) => item.textContent === label)!
+    const node = qa('[data-package-detail] [role="tab"]').find((item) => item.textContent?.startsWith(label))!
     for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) node.dispatchEvent(new MouseEvent(type, { bubbles: true, button: 0 }))
   }
   engine.state.sessions = [session("ses_other", "/tmp/other-project", now - 1_000), session("ses_here", "/tmp/hub-project-control", now - 5_000)]
@@ -2505,9 +2499,9 @@ test("#2000 R2 调用记录 reads only this project's conversations, and leaving
     await waitFor(() => expect(qa('[data-detail-tab="calls"] [data-call-tool]').map((node) => node.textContent)).toEqual(["list_repos"]))
     expect(qa('[data-detail-tab="calls"] [data-call-time]')).toHaveLength(1)
     // 清单里还没有这个连接器的服务:工具数不知道就不显示。
-    await waitFor(() => expect(qa("[data-detail-figures] dt").map((node) => node.textContent)).toContain("本周调用"))
+    expect(q("[data-detail-figures]")).toBeNull()
     expect(qa("[data-detail-figures] dt").map((node) => node.textContent)).not.toContain("工具")
-    expect(sessionLists().slice(listsBefore).map((item) => item.query.get("directory"))).toEqual(["/tmp/hub-project-control", "/tmp/hub-project-control"])
+    expect(sessionLists().slice(listsBefore).map((item) => item.query.get("directory"))).toEqual(["/tmp/hub-project-control"])
     expect(messageReads()).not.toContain("ses_other")
     // 离开这一页:挂住的那段读完之后,不再往下读别的对话。
     let release!: () => void
@@ -2738,7 +2732,7 @@ test("#2000 detail: a failed 重连 says it could not connect, 复制诊断码 c
   try {
     mount()
     await managePackage(entry.id)
-    const reconnect = () => q<HTMLButtonElement>('[data-stage-row="tools"] [data-stage-action="reconnect"]')
+    const reconnect = () => q<HTMLButtonElement>("[data-connector] [data-detail-test-connection]")
     await waitFor(() => expect(reconnect()).toBeInstanceOf(HTMLButtonElement))
     click(reconnect())
     await waitFor(() => expect(q("[data-stage-error]")?.textContent).toBe("没有连上，请稍后再试"))
@@ -2747,7 +2741,9 @@ test("#2000 detail: a failed 重连 says it could not connect, 复制诊断码 c
     const rejected = { auth: { kind: "client_config_error", code: "unrecognized_client_id", message: "client not registered" }, connection: { kind: "not_applicable" }, loaded: "loaded" }
     projections = [{ ...statusOf(entry.id, "error", { actions: ["reset_auth", "retry", "copy_diagnostic"], components: [mcpComponent("github", rejected)] }), readiness: rejected, displayName: "GitHub" }]
     refreshHub()
-    const copy = () => q<HTMLButtonElement>('[data-stage-action="copy_diagnostic"]')
+    await waitFor(() => expect(q("[data-connector] [data-package-login]")).toBeInstanceOf(HTMLButtonElement))
+    click(q("[data-connector] [data-package-login]"))
+    const copy = () => q<HTMLButtonElement>("[data-stage-copy-diagnostic]")
     await waitFor(() => expect(copy()?.textContent).toBe("复制诊断码"))
     click(copy())
     await waitFor(() => expect(copy()?.textContent).toBe("诊断码已复制"))
@@ -2854,4 +2850,82 @@ test("#2000 a connector the user added (not in the catalog) that failed to start
   expect(q("[data-status-word]", row())?.textContent).toBe("未能启用")
   click(button())
   await waitFor(() => expect(reconnects).toEqual([{ packageId: "mcp:my-server", scopeKey: "" }]))
+})
+
+// Component layer: the approved r1 connector examples use our main-owned wire contracts, not MCP schemas.
+test("r1 multi-connector tabs keep four auth modes, clicked credentials and grouped permission controls independent", async () => {
+  reset()
+  const entry = await realInstalledPackage(0)
+  const base = installedPackages[0]!.components.find(item => item.kind === "mcp")!
+  const nodes = [
+    { ...base, name: "market", componentId: "mcp:market" },
+    ...["news", "research", "pitchbook", "wind"].map(name => ({ ...base, componentId: "mcp:" + name, name, desiredState: name === "wind" ? "disabled" as const : "enabled" as const })),
+    { ...base, kind: "skill", componentId: "skill:report", name: "report" },
+    { ...base, kind: "agent", componentId: "agent:analyst", name: "analyst" },
+  ]
+  installedPackages[0] = { ...installedPackages[0]!, components: nodes }
+  const component = (name: string, displayName: string, authKind: string, auth: object, connected = false, enabled = true) => ({ componentId: "mcp:" + name, name, kind: "mcp", displayName, shortDescription: "为研究提供结构化数据", enabled, authKind, auth, loaded: "loaded", connection: connected ? { kind: "connected", toolCount: 2 } : { kind: "not_applicable" }, ...(name === "wind" ? { waitingAppName: "金融终端" } : {}), tools: name === "market" ? [{ name: "quote", title: "查询行情", description: "获取最新市场行情", risk: "mid" }, { name: "remove", title: "删除列表", description: "移除保存的列表", risk: "high" }] : [] })
+  const components = [component("market", "市场行情", "none", { kind: "not_required" }, true), component("news", "财经快讯", "secret", { kind: "needs_api_key", missingKeys: [{ id: "NEWS_TOKEN", label: "快讯访问令牌" }] }), component("research", "研究平台", "oauth", { kind: "needs_auth" }), component("pitchbook", "投研数据", "oauth", { kind: "needs_auth" }), component("wind", "本机终端", "local-app", { kind: "not_required" }, false, false)]
+  projections = [statusOf(entry.id, "enabled", { components })]
+  packageAuthorizationItems = [{ kind: "secret", componentId: "mcp:news", prerequisiteId: "NEWS_TOKEN", serviceName: "news", label: "快讯访问令牌", saved: false, helpUrl: "https://example.com/token" }, ...["research", "pitchbook"].map(name => ({ kind: "mcp-oauth", componentId: "mcp:" + name, prerequisiteId: name + "#oauth", serviceName: name, label: name, required: true, authenticated: false, status: "needs_auth" }))]
+  const api = window.api
+  const previous = api.toolPolicy
+  const originalCapabilities = api.ext.installedCapabilities
+  const digest = "sha256:" + "a".repeat(64)
+  api.toolPolicy = { inventory: async () => ({ ok: true, capabilities: [], inventory: { version: 1, partition: { account: "anonymous", workspace: "user-global" }, user: { status: "ok" }, managed: { status: "ok" }, classRecords: [], invalid: { count: 0, entries: [] }, services: [{ source: "mcp", origin: "market", class: "third-party-mcp", authority: { kind: "not-asserted" }, bindingDigest: digest, tools: ["quote", "remove"].map(name => ({ canonical: "mcp:market:" + name, identity: { source: "mcp", origin: "market", name }, technicalId: name, authority: { kind: "not-asserted" }, bindingDigest: digest, newlyDiscovered: false, effective: { state: "ask", action: "ask", reason: { kind: "default", class: "third-party-mcp" } } })) }] } }), setRecord: async () => ({ ok: true }), removeRecord: async () => ({ ok: true }), reset: async () => ({ ok: true }) }
+  api.ext.installedCapabilities = async () => ({ packageId: entry.id, scope: "global", presentation: { displayName: "金融投研", version: "1.2.0", license: "Apache-2.0" }, cloudEntries: [], secretNeeds: [], components: nodes.map(node => ({ ...node, kind: node.kind as "mcp" | "skill" | "agent", displayName: node.name === "report" ? "财报速读" : node.name === "analyst" ? "投研助手" : node.name, shortDescription: "为研究提供结构化数据" })) })
+  try {
+    pathname = hrefFor.directory("/tmp/hub-project-control")
+    mount()
+    await managePackage(entry.id)
+    expect(qa('[data-package-detail] [role="tablist"]')).toHaveLength(1)
+    expect(qa('[data-package-detail] [role="tab"]').map(node => node.textContent)).toEqual(["连接器5", "工具2", "技能1", "助手1", "调用记录"])
+    expect(q("[data-detail-status]")?.textContent).toBe("部分就绪 1 / 4 个连接器可用")
+    expect(qa("[data-connector]")).toHaveLength(5)
+    for (const word of ["免授权", "API 令牌", "网页登录", "本机应用"]) expect(q('[data-detail-tab="connectors"]')?.textContent).toContain(word)
+    click(q('[data-connector="mcp:news"] [data-package-secret]'))
+    await waitFor(() => expect(q(".ui-dialog")?.textContent).toContain("快讯访问令牌"))
+    expect(q(".ui-dialog")?.classList.contains("is-sm")).toBe(true)
+    expect(q("[data-get-api-key]")?.textContent).toBe("去获取密钥")
+    const token = q<HTMLInputElement>('[data-stage-api-key] input[type="password"]')!
+    token.value = "fixture-news-token"
+    token.dispatchEvent(new Event("input", { bubbles: true }))
+    click(q("[data-stage-save]"))
+    await waitFor(() => expect(credentialSaves.at(-1)).toEqual({ packageId: entry.id, scopeKey: "", componentId: "mcp:news", values: { NEWS_TOKEN: "fixture-news-token" } }))
+    await waitFor(() => expect(q("[data-stage-api-key]")).toBeNull())
+    click(q('[data-connector="mcp:pitchbook"] [data-package-login]'))
+    await waitFor(() => expect(q(".ui-dialog")?.textContent).toContain("投研数据"))
+    expect(q(".ui-dialog")?.textContent).not.toContain("研究平台")
+    click(q("[data-stage-cancel]"))
+    await waitFor(() => expect(prerequisiteCancels.at(-1)).toEqual({ packageId: entry.id, scopeKey: "", componentId: "mcp:pitchbook" }))
+    await waitFor(() => expect(q("[data-stage-oauth]")).toBeNull())
+    await openDetailTab("工具")
+    await waitFor(() => expect(qa(".package-tools tr.grp")).toHaveLength(5))
+    expect(qa(".package-tools [data-tools-row]").map(node => node.textContent)).toEqual(["查询行情", "删除列表"])
+    expect(qa(".package-tools .ui-risk").map(node => node.textContent)).toEqual(["修改", "高危"])
+    expect(q(".package-tools .ui-table-bar")?.textContent).not.toContain("整组默认")
+    expect(qa(".package-tools .package-tool-permission .ui-select").every(node => node.style.width === "128px")).toBe(true)
+    expect(q(".package-tools")?.textContent).toContain("已停用")
+    await openDetailTab("技能")
+    expect(qa("[data-package-component-name]").map(node => node.textContent)).toEqual(["report"])
+    expect(q('[data-detail-tab="skills"]')?.textContent).toContain("财报速读")
+    expect(q('[data-detail-tab="skills"] [data-connector]')).toBeNull()
+    expect(qa('[role="tab"][aria-selected="true"]').map(node => node.textContent)).toEqual(["技能1"])
+    await openDetailTab("助手")
+    expect(q('[data-detail-tab="agents"]')?.textContent).toContain("投研助手")
+    await openDetailTab("连接器")
+    const signedIn = components.map((component, index) => index === 3 ? { ...component, auth: { kind: "authenticated", accountLabel: "research@example.com" }, connection: { kind: "connected", toolCount: 0 } } : { ...component })
+    projections = [{ ...statusOf(entry.id, "enabled", { components: signedIn }), revision: 2 }]
+    refreshHub()
+    await waitFor(() => expect(q('[aria-label="投研数据账户操作"]')).toBeInstanceOf(HTMLElement))
+    q('[aria-label="投研数据账户操作"]')!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }))
+    await waitFor(() => expect(qa('[role="menuitem"]').some(node => node.textContent?.includes("退出登录"))).toBe(true))
+    const logout = qa('[role="menuitem"]').find(node => node.textContent?.includes("退出登录"))!
+    logout.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, button: 0, pointerType: "mouse" }))
+    click(logout)
+    await waitFor(() => expect(oauthResets).toEqual([{ packageId: entry.id, scopeKey: "", componentId: "mcp:pitchbook" }]))
+    const toggle = q<HTMLInputElement>('[data-connector="mcp:wind"] input')!
+    toggle.click()
+    await waitFor(() => expect(calls.setInstallState.at(-1)).toMatchObject({ type: "mcp", name: "wind", scope: "global", state: "enabled" }))
+  } finally { api.toolPolicy = previous; api.ext.installedCapabilities = originalCapabilities }
 })

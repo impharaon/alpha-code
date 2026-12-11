@@ -339,6 +339,7 @@ const extBridge: Record<string, unknown> = {
   },
   remoteCatalog: () => call("ext-remote-catalog"),
   packageDetail: (catalogId: unknown) => call("ext-package-detail", catalogId),
+  installedCapabilities: (packageId: string, scope: unknown) => call("ext-installed-capabilities", packageId, scope),
   packageInstalled: (catalogId: unknown) => call("ext-package-installed", catalogId),
   installedPackages: () => call("ext-installed-packages"),
   uninstallPackage: (packageId: string) => call("ext-uninstall-package", packageId),
@@ -349,7 +350,7 @@ const extBridge: Record<string, unknown> = {
     return result
   },
   setPackageState: (intent: unknown) => call("ext-set-package-state", intent),
-  packageAuthorization: (packageId: string) => call("ext-package-authorization", packageId),
+  packageAuthorization: (packageId: string, scopeKey?: string) => call("ext-package-authorization", packageId, scopeKey),
   savePackageSecrets: (intent: unknown) => call("ext-save-package-secrets", intent),
   setInstallState: async (intent: unknown) => {
     if (refuseState) return { ok: false, reason: "fixture write failure" }
@@ -443,12 +444,12 @@ async function waitFor(assertion: () => void | Promise<void>): Promise<void> {
   }
   throw failure
 }
-/** #2000(样张 #hub-stage-status):管理页的账户与密钥在「设置」页。 */
-async function openSettingsTab(): Promise<void> {
+/** r1 统一详情:连接器凭据在连接器页。 */
+async function openConnectorsTab(): Promise<void> {
   await waitFor(() => expect(document.querySelector('[data-package-detail] [data-detail-tab]')).toBeInstanceOf(HTMLElement))
-  const tab = Array.from(document.querySelectorAll<HTMLElement>('[data-package-detail] [role="tab"]')).find((node) => node.textContent === "设置")
+  const tab = Array.from(document.querySelectorAll<HTMLElement>('[data-package-detail] [role="tab"]')).find((node) => node.textContent?.startsWith("连接器"))
   if (tab) for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) tab.dispatchEvent(new MouseEvent(type, { bubbles: true, button: 0 }))
-  await waitFor(() => expect(document.querySelector('[data-package-detail] [data-detail-tab="settings"]')).toBeInstanceOf(HTMLElement))
+  await waitFor(() => expect(document.querySelector('[data-package-detail] [data-detail-tab="connectors"]')).toBeInstanceOf(HTMLElement))
 }
 function click(element: Element | null | undefined): void {
   expect(element).toBeInstanceOf(HTMLElement)
@@ -519,8 +520,8 @@ test("② MCP 包管理页保存密钥,不重装且不请求重载", async () =>
   click(q(`[data-installed-package="package:github"] [data-more]`))
   click(q('[data-menu-item="manage"]'))
   // U-27(#2000):还缺密钥的包装好即开、显示待配置;未填的密钥在头部状态行「填写密钥」里填(账户段只留已填的,#1994 §4.3.3)。
-  await waitFor(() => expect(q('[data-stage-row="key"] [data-stage-action="configure"]')).toBeInstanceOf(HTMLElement))
-  click(q('[data-stage-row="key"] [data-stage-action="configure"]'))
+  await waitFor(() => expect(q('[data-connector] [data-package-secret]')).toBeInstanceOf(HTMLElement))
+  click(q('[data-connector] [data-package-secret]'))
   // #2000 UX-03:管理页的「填写 / 更换」打开安装后同一个密钥框,经 main 的 extensions-save-credentials 存。
   await waitFor(() => expect(q('[data-stage-api-key] input[type="password"]')).toBeInstanceOf(HTMLInputElement))
   const input = q<HTMLInputElement>('[data-stage-api-key] input[type="password"]')!
@@ -548,7 +549,7 @@ test("I-11 replacing a remote connector credential applies it without a new gene
   await waitFor(() => expect(q(`[data-installed-package="package:github"] [data-more]`)).toBeInstanceOf(HTMLElement))
   click(q(`[data-installed-package="package:github"] [data-more]`))
   click(q('[data-menu-item="manage"]'))
-  await openSettingsTab()
+  await openConnectorsTab()
   await waitFor(() => expect(q('[data-package-secret]')).toBeInstanceOf(HTMLElement))
   click(q('[data-package-secret]'))
   // #2000 UX-03:管理页的「填写 / 更换」打开安装后同一个密钥框,经 main 的 extensions-save-credentials 存。

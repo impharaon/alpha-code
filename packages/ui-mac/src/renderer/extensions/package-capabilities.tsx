@@ -52,7 +52,7 @@ export function PrerequisiteBadges(props: { items: readonly PrerequisiteBadgeIte
 
 const KIND_ORDER = ["agent", "skill", "command", "mcp", "cloud"] as const
 
-function CloudEntryForm(props: { id: string; behavior: CloudBehaviorV1 | CloudPipelineBehavior; ready: boolean; recovering: boolean }) {
+export function CloudEntryForm(props: { id: string; behavior: CloudBehaviorV1 | CloudPipelineBehavior; ready: boolean; recovering: boolean }) {
   return (
     <Show
       when={"fields" in props.behavior ? (props.behavior as CloudBehaviorV1) : undefined}
@@ -83,7 +83,7 @@ export function PackageCapabilitiesSection(props: PackageCapabilitiesInput) {
   const mcpNames = () => (props.installed?.components ?? []).filter((component) => component.kind === "mcp").map((component) => component.name)
   const prerequisites = (): PrerequisiteBadgeItem[] =>
     props.installed
-      ? props.installed.secretNeeds.map((need) => ({ id: need.needId, label: need.label, required: true }))
+      ? props.installed.secretNeeds.map((need) => ({ id: need.needId, label: need.label, required: need.optional !== true }))
       : (props.view?.prerequisites.items ?? []).map((item) => ({ id: item.prerequisiteId, label: item.label, required: item.required }))
   const cloudForms = () => (
     <For each={cloudEntries()}>

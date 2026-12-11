@@ -23,6 +23,8 @@ let pickerOpens = 0
 const walletLoads: string[] = []
 let authLoggedIn = false
 let authEpoch = 1
+let desktopRefreshToken = "rt1.fixture.0.secret"
+let desktopRefreshes = 0
 const walletCookies: Record<string, unknown>[] = []
 let desktopExchange = async () => new Response(JSON.stringify({ ok: true, expiresAt: "2027-01-01T00:00:00Z" }), { headers: { "set-cookie": "alpha_session=desktop-session; Path=/; HttpOnly; Secure; SameSite=Lax" } })
 
@@ -203,6 +205,8 @@ mock.module("./codepuppy-user-workspace", () => ({
 }))
 mock.module("./codepuppy-auth", () => ({
   getAccessTokenIdentity: async () => ({ error: "unused" }),
+  getDesktopRefreshToken: () => desktopRefreshToken,
+  refreshTokens: async () => { desktopRefreshes++; desktopRefreshToken = "rt1.fixture.1.secret"; return { outcome: "refreshed", generation: 2 } },
   getAuthState: () => ({ status: authLoggedIn ? "logged-in" : "logged-out" }),
   getAuthIdentityEpoch: () => authEpoch,
   getAuthIdentityTag: () => "acct",
@@ -225,7 +229,9 @@ mock.module("./codepuppy-upload", () => ({
 mock.module("./main-cloud-http", () => ({
   mainCloudHttp: () => ({ send: async (auth: unknown, url: string, init: RequestInit) => {
     order.push("wallet:exchange")
-    expect(auth).toEqual({ tokenDomain: "platform_access", purpose: "account.read", expectedEpoch: authEpoch })
+    expect(auth).toEqual({ tokenDomain: "none", expectedEpoch: authEpoch })
+    expect(new Headers(init.headers).get("content-type")).toBe("application/json")
+    expect(JSON.parse(String(init.body))).toEqual({ refresh_token: desktopRefreshToken })
     expect(new URL(url).pathname).toBe("/api/auth/desktop-session")
     expect(init.method).toBe("POST")
     return desktopExchange()
@@ -606,6 +612,10 @@ test("wallet exchanges desktop login before loading and ignores an identity chan
   await handlers.get("cloud-open-billing-page")!({}, "recharge")
   expect(order.slice(-3)).toEqual(["wallet:exchange", "wallet:cookie", "wallet:load"])
   expect(walletCookies[0]).toMatchObject({ name: "alpha_session", value: "desktop-session", httpOnly: true, sameSite: "lax", path: "/", secure: true, expirationDate: 1798761600 })
+  desktopExchange = async () => desktopRefreshes === 0 ? new Response("", { status: 401 }) : new Response('{"ok":true}', { headers: { "set-cookie": "alpha_session=rotated" } })
+  await handlers.get("cloud-open-billing-page")!({}, "account")
+  expect(desktopRefreshes).toBe(1)
+  expect(walletCookies.at(-1)?.value).toBe("rotated")
   walletCookies.length = 0
   desktopExchange = async () => {
     authEpoch++
@@ -616,6 +626,7 @@ test("wallet exchanges desktop login before loading and ignores an identity chan
   desktopExchange = async () => new Response("", { status: 401 })
   await handlers.get("cloud-open-billing-page")!({}, "recharge")
   expect(walletLoads.at(-1)).toContain("wallet?tab=recharge")
+  expect(desktopRefreshes).toBe(2)
   walletWindows.at(-1)!.closed?.()
   expect(sent.filter(item => item.channel === "account-refresh")).toHaveLength(2)
 })

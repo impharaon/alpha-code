@@ -48,6 +48,8 @@ mock.module("./logging", () => ({
   getLogger: () => ({ log: () => {}, warn: () => {}, error: () => {}, info: () => {}, debug: () => {} }),
 }))
 mock.module("./codepuppy-auth", () => ({
+  getDesktopRefreshToken: () => undefined,
+  refreshTokens: async () => ({ outcome: "transient-failure", generation: 0 }),
   getAuthState: () => ({ status: "logged-out" }),
   getAccessToken: () => "tok.gate1113",
   getAccessTokenIdentity: () => ({ ok: true, token: "tok.gate1113", tenantId: "t_gate", subject: "u_gate" }),

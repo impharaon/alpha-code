@@ -28,7 +28,7 @@ export type CloudAuth =
   /** `token` 给定时用它、不续期(上传同意绑定在那张令牌上);`optional` 时缺令牌照发、不带凭据。 */
   | { tokenDomain: "platform_access"; purpose: RoutePurpose; token?: string; optional?: boolean; expectedEpoch?: number }
   | { tokenDomain: "archive_access"; token?: string; expectedEpoch?: number }
-  | { tokenDomain: "none" }
+  | { tokenDomain: "none"; expectedEpoch?: number }
 
 export type CloudSendInit = Omit<RequestInit, "signal"> & {
   /** 每次尝试各自的超时。 */
@@ -178,7 +178,7 @@ export function createMainCloudHttpClient(deps: MainCloudHttpDeps) {
     const optional = auth.tokenDomain === "platform_access" && auth.optional === true
     if (auth.tokenDomain !== "none" && !token && !optional) throw new CloudAuthError("not-authenticated")
     // 调用方钉住的身份代已经过去了:它取到的令牌属于上一个账号,一次都不发。
-    if (auth.tokenDomain !== "none" && auth.expectedEpoch !== undefined && auth.expectedEpoch !== epoch) {
+    if (auth.expectedEpoch !== undefined && auth.expectedEpoch !== epoch) {
       throw new CloudAuthError("not-authenticated")
     }
     const first = await attempt(target, init, token, requestId, epoch)

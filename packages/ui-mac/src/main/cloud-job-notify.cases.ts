@@ -88,6 +88,8 @@ mock.module("./codepuppy-cloud-events", () => ({
   },
 }))
 mock.module("./codepuppy-auth", () => ({
+  getDesktopRefreshToken: () => undefined,
+  refreshTokens: async () => ({ outcome: "transient-failure", generation: 0 }),
   getAuthState: () => ({ status: "logged-out" }),
   getAccessTokenIdentity: async () => ({ error: "unused" }),
   getAuthIdentityEpoch: () => 0,

@@ -1,6 +1,6 @@
 import { BrowserWindow, session, shell, type Event } from "electron"
 import { resolveEndpoints } from "./codepuppy-endpoints"
-import { getAuthIdentityEpoch, getAuthState } from "./codepuppy-auth"
+import { getAuthIdentityEpoch, getAuthState, getDesktopRefreshToken, refreshTokens } from "./codepuppy-auth"
 import { mainCloudHttp } from "./main-cloud-http"
 import { getLogger } from "./logging"
 
@@ -21,11 +21,24 @@ async function loadWallet(win: BrowserWindow, url: string) {
     const expectedEpoch = getAuthIdentityEpoch()
     try {
       const web = new URL(resolveEndpoints().web)
-      const res = await mainCloudHttp().send(
-        { tokenDomain: "platform_access", purpose: "account.read", expectedEpoch },
-        new URL("/api/auth/desktop-session", web).href,
-        { method: "POST", timeoutMs: 8000 },
-      )
+      const exchange = () => {
+        const token = getDesktopRefreshToken()
+        if (!token) throw new Error("desktop session credential unavailable")
+        return mainCloudHttp().send(
+          { tokenDomain: "none", expectedEpoch },
+          new URL("/api/auth/desktop-session", web).href,
+          { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ refresh_token: token }), timeoutMs: 8000 },
+        )
+      }
+      const first = await exchange()
+      const res = first.status === 401 && getAuthIdentityEpoch() === expectedEpoch
+        ? await (async () => {
+            await first.body?.cancel()
+            await refreshTokens()
+            if (getAuthIdentityEpoch() !== expectedEpoch) throw new Error("desktop session identity changed")
+            return exchange()
+          })()
+        : first
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const cookie = (res.headers.getSetCookie?.() ?? [res.headers.get("set-cookie") ?? ""])
         .flatMap(header => header.split(/,(?=\s*alpha_session=)/))

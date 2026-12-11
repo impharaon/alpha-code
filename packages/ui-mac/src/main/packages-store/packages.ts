@@ -320,7 +320,7 @@ export function installPackage(store: PackagesStore, userDataPath: string, input
             ? 0
             : componentStates?.has(entry.id)
               ? Number(componentStates.get(entry.id))
-              : (state?.enabled ?? 1),
+              : (state?.enabled ?? (entry.kind === "mcp" && entry.defaultEnabled === false ? 0 : 1)),
           entry.kind === "opencode-plugin" ? (prepared.runtime?.digest ?? null) : null,
           entry.kind === "opencode-plugin" ? canonicalJson(resources ?? []) : null,
           state?.crash_count ?? 0,
@@ -471,9 +471,6 @@ export function setPackageState(
       db.prepare(
         "UPDATE packages SET desired_state = ?, updated_at = ? WHERE package_id = ? AND scope = ? AND scope_key = ?",
       ).run(enabled ? "enabled" : "disabled", new Date().toISOString(), packageId, scope.scope, scope.scopeKey)
-      db.prepare(
-        "UPDATE components SET enabled = CASE WHEN kind <> 'opencode-plugin' THEN ? ELSE ? AND EXISTS (SELECT 1 FROM grants g JOIN packages p ON p.pkg = g.pkg WHERE g.pkg = components.pkg AND g.capability = 'host-code' AND g.manifest_digest = p.manifest_digest AND g.source_key = p.source_key) END WHERE pkg IN (SELECT pkg FROM packages WHERE package_id = ? AND scope = ? AND scope_key = ?)",
-      ).run(Number(enabled), Number(enabled), packageId, scope.scope, scope.scopeKey)
       return { value: undefined, afterCommit: packageAfterCommit(scope) }
     },
   )

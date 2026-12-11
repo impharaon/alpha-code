@@ -69,6 +69,14 @@ function textExecutables(value: Text | undefined, path: string, commandItem: boo
 function pointer(key: string): string { return key.replaceAll("~", "~0").replaceAll("/", "~1") }
 
 
+/** Sensitive option identity comes from its source pointer, never its editable display label. */
+export function optionSecretNeed(pkg: Pick<PluginPackageV2, "secrets" | "options">, key: string) {
+  const option = pkg.options?.[key]
+  const id = typeof option?.default === "object" ? option.default.secret : undefined
+  const source = "/userConfig/" + pointer(key)
+  return pkg.secrets.find(need => need.id === id || need.componentId === "$package" && need.targets.some(target => target.pointer === source || target.pointer === source + "/default"))
+}
+
 /** A package option keeps its original storage identity even when only one connector consumes it. */
 export function entrySecretNeeds(pkg: Pick<PluginPackageV2, "secrets" | "options">, entry: EntryV2) {
   const referenced = new Set<string>()
@@ -78,10 +86,8 @@ export function entrySecretNeeds(pkg: Pick<PluginPackageV2, "secrets" | "options
       if ("secret" in part) referenced.add(part.secret)
       if ("environment" in part) visit(part.environment.default)
       if ("option" in part) {
-        const key = "/userConfig/" + pointer(part.option)
-        const option = pkg.options?.[part.option]
-        if (typeof option?.default === "object") referenced.add(option.default.secret)
-        for (const need of pkg.secrets) if (need.componentId === "$package" && need.targets.some(target => target.pointer === key || target.pointer === key + "/default")) referenced.add(need.id)
+        const need = optionSecretNeed(pkg, part.option)
+        if (need) referenced.add(need.id)
       }
     }
   }

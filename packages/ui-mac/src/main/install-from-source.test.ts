@@ -825,12 +825,35 @@ test("plugin service settings save typed values and keep sensitive values out of
   const deps = { advisoryGate: () => ({ allowed: true as const }), root: () => h.root, userDataPath: h.temporary, casBaseRoot: () => h.temporary, environment: () => "dev" as const, loadVerifiedCatalog: async () => { throw Error("Direct package never loads catalog") } }
   for (const name of ["claude:grafana-mcp", "claude:langfuse-observability"]) {
     const capture = await captureStandardFixture(name)
-    const converted = await convertPluginTree(capture, pluginSourceIdentity(capture.source))
+    const original = await convertPluginTree(capture, pluginSourceIdentity(capture.source))
+    // Controlled KR8 display metadata over the pinned Grafana payload: labels must never own credential identity.
+    const converted = name.includes("grafana") ? { ...original, package: { ...original.package, requires: { kernelRevision: 8 }, secrets: original.package.secrets.map(need => ({ ...need, label: "服务访问令牌", description: "用于连接 Grafana", helpUrl: "https://grafana.com/docs/" })) } } : original
     h.sources.convertCandidate = async () => ({ ok: true, ...converted, capture, runtimeIdentity: undefined })
     const installed = await h.install(h.request(name, "settings_" + name.replace(/[^a-zA-Z0-9_]/g, "_")))
     if (!installed.ok) throw Error(installed.detail)
     const before = await readPackageAuthorizationV1(installed.packageId, deps)
     expect(before.ok && before.items.some(item => item.kind === "option")).toBe(true)
+    if (name.includes("grafana")) {
+      const { entrySecretNeeds } = await import("@codepuppy/kernel")
+      const { splitPackageCredentialValues } = await import("./package-admission")
+      const { installedPackages } = await import("./packages-store/queries")
+      const pkg = installedPackages().find(pkg => pkg.manifest.id === installed.packageId)!
+      const need = pkg.manifest.secrets.find(need => need.componentId === "$package")!
+      const consumers = pkg.entries.filter(item => entrySecretNeeds(pkg.manifest, item.entry).some(item => item.id === need.id))
+      expect(consumers).toHaveLength(1)
+      const graph = readPackageLedgerStateV1(h.root)
+      if (!before.ok || !graph.ok) throw Error("Expected installed package")
+      const component = graph.packageGraphs.find(graph => graph.packageId === installed.packageId)!.declarations!.find(item => item.hostName === consumers[0]!.hostName)!
+      const item = before.items.find(item => item.kind === "option" && item.sensitive)!
+      expect(item).toMatchObject({ componentId: component.componentId, prerequisiteId: need.id })
+      const split = splitPackageCredentialValues({ [need.id]: "fixture-clicked-connector-secret" }, before.items)!
+      expect(split.secrets).toEqual({})
+      expect(split.options).toEqual({ grafana_service_account_token: "fixture-clicked-connector-secret" })
+      expect(await savePackageSecretsV1({ packageId: installed.packageId, ...split }, deps)).toMatchObject({ ok: true })
+      const saved = installedPackages().find(pkg => pkg.manifest.id === installed.packageId)!
+      expect(saved.manifest.secrets.map(item => item.id)).toContain(need.id)
+      expect(await readPackageAuthorizationV1(installed.packageId, deps)).toMatchObject({ ok: true, items: expect.arrayContaining([expect.objectContaining({ prerequisiteId: need.id, configured: true })]) })
+    }
     const options = name.includes("grafana") ? { grafana_url: "http://localhost:3000", grafana_service_account_token: "fixture-secret-do-not-publish" } : { LANGFUSE_SECRET_KEY: "fixture-secret-do-not-publish", CC_LANGFUSE_DEBUG: false, CC_LANGFUSE_MAX_CHARS: 0, LANGFUSE_USER_ID: "" }
     expect(await savePackageSecretsV1({ packageId: installed.packageId, options }, deps)).toMatchObject({ ok: true })
     const after = await readPackageAuthorizationV1(installed.packageId, deps)

@@ -1088,7 +1088,7 @@ const hubViewDeps: Parameters<typeof createHubViewService>[0] = {
     awaitServer,
     // #1994 §4.3.1:操作只来自逐包变更;前置条件、host-code 运行态与 OAuth 终态并进同一份投影。
     operations: packageOperations,
-    packageAuthorization: (packageId) => readPackageAuthorizationV1(packageId, packageAdmissionDeps),
+    packageAuthorization: (packageId, scopeKey) => readPackageAuthorizationV1(packageId, packageAdmissionDeps, scopeKey),
     hostCodeView: (directory) => hostCodeSupervisor()?.view(directory) ?? [],
     authFailure: (key, componentId) => oauthAttempts.failure(key, componentId),
     // #1897:云表单卡片的就绪 = 云能力就绪 ∧ 原生 cloud_dispatch 在已实例化工具表里。
@@ -1221,7 +1221,7 @@ const installResultOf = async (outcome: unknown, operationId: string): Promise<I
   const installed = graph.ok ? graph.packageGraphs.find((item) => item.packageId === outcome.packageId) : undefined
   const authorization = await readPackageAuthorizationV1(outcome.packageId, packageAdmissionDeps).catch(() => undefined)
   const items = authorization?.ok ? authorization.items : []
-  const needsKey = items.some((item) => (item.kind === "secret" && !item.saved) || (item.kind === "option" && item.required && !item.configured))
+  const needsKey = items.some((item) => (item.kind === "secret" && !item.optional && !item.saved) || (item.kind === "option" && item.required && !item.configured))
   const needsLogin = items.some((item) => item.kind === "mcp-oauth" && accountSignInNeeded(item))
   return { status: "installed", packageId: outcome.packageId, scopeKey: installed?.effect?.projectPathHash ?? "", operationId, nextAction: needsKey ? "prompt_api_key" : needsLogin ? "prompt_oauth" : "none" }
 }
@@ -1251,7 +1251,7 @@ ipcMain.handle("extensions-save-credentials", productHandler(barrier(async (inpu
   const graph = ledgerGraphOf(key)
   if (!graph) return { ok: false, code: "not_found" }
   const projectDir = graph.effect?.kind === "project" ? graph.effect.projectPath : undefined
-  const authorization = await readPackageAuthorizationV1(key.packageId, packageAdmissionDeps)
+  const authorization = await readPackageAuthorizationV1(key.packageId, packageAdmissionDeps, key.scopeKey)
   const split = splitPackageCredentialValues(values, authorization.ok ? authorization.items : [])
   if (!split) return { ok: false, code: "invalid_input" }
   try {

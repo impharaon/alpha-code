@@ -317,6 +317,25 @@ describe("hub-view 三档状态(§2.5)", () => {
     expect(await of()).toMatchObject({ display: { state: "enabled" }, readiness: { auth: { kind: "authenticated" } } })
   })
 
+  // Integration layer: projection uses scoped authorization; an optional credential never blocks readiness.
+  test("optional connector credentials do not block readiness and authorization reads carry the package scope", async () => {
+    let optional = true
+    let componentId = ""
+    const scopes: string[] = []
+    const w = await world("optional-key", { packageAuthorization: async (packageId, scopeKey) => {
+      scopes.push(scopeKey)
+      return { ok: true, packageId, items: [{ kind: "secret", componentId, prerequisiteId: "optional-token", serviceName: "files", label: "访问令牌", optional, saved: false }] }
+    } })
+    const files = installedPackages().find(pkg => pkg.entries.some(item => item.hostName === "files"))!.manifest.id
+    const of = async () => (await w.service.status({ directory: w.projectDir })).find(item => item.packageId === files)!
+    componentId = (await of()).components[0]!.componentId
+    expect(await of()).toMatchObject({ display: { state: "enabled" }, readiness: { auth: { kind: "not_required" } } })
+    optional = false
+    expect(await of()).toMatchObject({ display: { state: "needs_config" }, readiness: { auth: { kind: "needs_api_key", missingKeys: [{ id: "optional-token" }] } } })
+    expect(scopes.length).toBeGreaterThan(0)
+    expect(scopes.every(scope => scope === "")).toBe(true)
+  })
+
   // U-27: a connector that needs a key installs the same way from any source — on and shown 待配置 with 「连接」 until the key is
   // saved. A catalog install used to land 已停用, so the user had to turn the switch on as well before 「连接」 appeared.
   test("U-27 a catalog package that needs a key installs on and shows 待配置 until the key is saved", async () => {

@@ -95,7 +95,7 @@ export type HubViewDeps = {
   /** #1994 §4.3.1:逐包用户 / 助手操作的唯一账本;缺席(测试宿主)= 全部 idle。重载在途**不是**卡片状态输入。 */
   operations?: ActivePackageOperations
   /** #1994 §4.3.1:包的前置条件(密钥 / 选项 / 连接器账户)与 host-code 运行态;缺席 = 无此事实。 */
-  packageAuthorization?(packageId: string): Promise<PackageAuthorizationResultV1>
+  packageAuthorization?(packageId: string, scopeKey: string): Promise<PackageAuthorizationResultV1>
   hostCodeView?(directory?: string): readonly HostCodeRuntimeView[]
   /** #1994 D-1:main 跟踪到的 OAuth 尝试终态(componentKey → 失败);缺席 = 无。 */
   authFailure?(key: PackageScopeKey, componentId: string): ConnectorAuthFailure | undefined
@@ -555,7 +555,7 @@ export function createHubViewService(deps: HubViewDeps): HubViewService {
       const runtime = nodes.some((node) => node.kind === "plugin") ? undefined : hostCode.find((item) => item.packageId === key.packageId && item.scopeKey === key.scopeKey)
       if (query.kind && !nodes.some((node) => (node.kind === "plugin" ? "opencode-plugin" : node.kind) === query.kind) && !(runtime && query.kind === "opencode-plugin")) continue
       const enabled = packageNodeRecord(graph, graph.root, state.records)?.desiredState !== "disabled"
-      const authorization = enabled ? await deps.packageAuthorization?.(graph.packageId).catch(() => undefined) : undefined
+      const authorization = enabled ? await deps.packageAuthorization?.(graph.packageId, key.scopeKey).catch(() => undefined) : undefined
       let observed = true
       const components: ExtensionComponentStatus[] = []
       for (const node of nodes) {
@@ -615,7 +615,7 @@ export function createHubViewService(deps: HubViewDeps): HubViewService {
   ): Promise<{ readiness: ExtensionReadiness; observed: boolean }> {
     const items = authorization?.ok ? authorization.items.filter((item) => item.componentId === node.componentId) : []
     const missingKeys = items.flatMap((item) =>
-      (item.kind === "secret" && !item.saved) || (item.kind === "option" && item.required && !item.configured) ? [{ id: item.prerequisiteId, label: item.label }] : [],
+      (item.kind === "secret" && !item.optional && !item.saved) || (item.kind === "option" && item.required && !item.configured) ? [{ id: item.prerequisiteId, label: item.label }] : [],
     )
     const oauth = items.find((item) => item.kind === "mcp-oauth")
     const failure = deps.authFailure?.(key, node.componentId)

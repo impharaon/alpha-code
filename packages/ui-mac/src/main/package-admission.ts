@@ -160,10 +160,10 @@ async function commit(prepared: PreparedCatalog, deps: PackageAdmissionDeps, sco
   const root = prepared.manifest.entries[0]
   return { ok: true, kind: root ? componentKind(root) : "bundle", name: root?.sourceName ?? prepared.manifest.name, manifestDigest: result.manifestDigest, installed: prepared.manifest.entries.map(entry => entry.id), skipped: [], activateMcp: [], ...(result.enabled ? {} : { installedDisabled: true as const }) }
 }
-export async function readPackageAuthorizationV1(packageId: unknown, deps: PackageAdmissionDeps): Promise<PackageAuthorizationResultV1> {
+export async function readPackageAuthorizationV1(packageId: unknown, deps: PackageAdmissionDeps, scopeKey?: string): Promise<PackageAuthorizationResultV1> {
   if (typeof packageId !== "string") return { ok: false, reason: "Invalid package identity" }
-  const graph = packageView().packageGraphs.find(graph => graph.packageId === packageId)
-  const installed = installedPackages().find(pkg => pkg.manifest.id === packageId)
+  const graph = packageView().packageGraphs.find(graph => graph.packageId === packageId && (scopeKey === undefined || (graph.effect?.projectPathHash ?? "") === scopeKey))
+  const installed = installedPackages().find(pkg => pkg.manifest.id === packageId && (scopeKey === undefined || pkg.scopeKey === scopeKey))
   if (!graph || !installed) return { ok: false, reason: "Package is not installed" }
   const rows = packagesStore().read(db => db.prepare("SELECT secret_id,credential_path FROM package_secrets WHERE pkg = ?").all(installed.pkg))
   const catalogItems: import("../shared/package-admission").PackageAuthorizationItemV1[] = []
@@ -175,7 +175,7 @@ export async function readPackageAuthorizationV1(packageId: unknown, deps: Packa
   }
   return { ok: true, packageId, items: [
     ...catalogItems,
-    ...installed.manifest.secrets.filter(need => need.componentId !== "$package").map(need => ({ kind: "secret" as const, componentId: graph.declarations?.find(declaration => declaration.hostName === installed.entries.find(item => item.entry.id === need.componentId)?.hostName)?.componentId ?? need.componentId, prerequisiteId: need.id, serviceName: installed.entries.find(item => item.entry.id === need.componentId)?.hostName ?? installed.manifest.name, label: need.label, saved: rows.some(row => row.secret_id === need.id && existsSync(String(row.credential_path))) })),
+    ...installed.manifest.secrets.filter(need => need.componentId !== "$package").map(need => ({ kind: "secret" as const, componentId: graph.declarations?.find(declaration => declaration.hostName === installed.entries.find(item => item.entry.id === need.componentId)?.hostName)?.componentId ?? need.componentId, prerequisiteId: need.id, serviceName: installed.entries.find(item => item.entry.id === need.componentId)?.hostName ?? installed.manifest.name, label: need.label, ...(need.description ? { description: need.description } : {}), ...(need.helpUrl ? { helpUrl: need.helpUrl } : {}), ...(need.optional === undefined ? {} : { optional: need.optional }), saved: rows.some(row => row.secret_id === need.id && existsSync(String(row.credential_path))) })),
     ...pluginOptionAuthorization(deps.root(), graph), ...await pluginVersionAuthorization(deps.root(), graph, deps.versionSuggestion),
   ] }
 }

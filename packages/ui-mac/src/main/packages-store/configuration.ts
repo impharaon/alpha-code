@@ -1,4 +1,4 @@
-import { canonicalJson } from "@codepuppy/kernel"
+import { canonicalJson, optionSecretNeed } from "@codepuppy/kernel"
 
 import { packagesStore } from "./service"
 import { installedPackages } from "./queries"
@@ -26,7 +26,7 @@ export function savePackageConfiguration(userDataPath: string, input: { packageI
         const option = installed.manifest.options?.[key]
         if (!option || typeof value !== option.type || typeof value === "number" && !Number.isFinite(value)) throw Error("Invalid package option: " + key)
         if (!option.sensitive) { options[key] = value as string | number | boolean; continue }
-        const need = installed.manifest.secrets.find(need => need.componentId === "$package" && need.label === key)
+        const need = optionSecretNeed(installed.manifest, key)
         if (!need) throw Error("Undeclared sensitive package option")
         options[key] = { secret: need.id }
         values.set(need.id, String(value))

@@ -126,6 +126,8 @@ test("BC3 a real multi-secret MCP accepts partial account updates and preserves 
 
 test("BC3 saving project credentials keeps the global projection empty and preserves project scope", () => withPackage(false, async h => {
   expect(h.graph.effect?.kind).toBe("project")
+  expect(await readPackageAuthorizationV1(h.packageId, h.deps, "")).toMatchObject({ ok: false })
+  expect(await readPackageAuthorizationV1(h.packageId, h.deps, h.graph.effect!.projectPathHash)).toMatchObject({ ok: true, items: [{ componentId: h.declaration.componentId }] })
   const id = h.declaration.secretNeeds[0]!.needId
   expect(await savePackageSecretsV1({ packageId: h.packageId, projectDir: h.graph.effect!.projectPath, secrets: { [id]: "bc3-project-invalid-token" } }, h.deps)).toEqual({ ok: true })
   const { packageEngineDocument } = await import("./packages-store/projections")

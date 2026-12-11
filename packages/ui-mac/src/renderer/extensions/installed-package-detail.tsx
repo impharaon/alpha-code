@@ -66,8 +66,9 @@ export function InstalledPackageDetail(props: {
       ? value
       : undefined
   }
+  const catalogSourced = () => props.pack.source?.kind === "catalog" || props.pack.origin === "catalog"
   const [catalogView] = createResource(
-    () => (installed()?.cloudEntries.length ? props.pack.packageId : undefined),
+    () => (installed()?.cloudEntries.length || catalogSourced() ? props.pack.packageId : undefined),
     (id) => extIpc.packageDetail(id),
   )
   const [authorization, { refetch }] = createResource(
@@ -666,7 +667,7 @@ export function InstalledPackageDetail(props: {
               <PackageCapabilitiesSection
                 packageId={props.pack.packageId}
                 view={catalogView() ?? null}
-                catalogSourced={props.pack.source?.kind === "catalog" || props.pack.origin === "catalog"}
+                catalogSourced={catalogSourced()}
                 installed={installed() ?? undefined}
                 cloudReady={props.cloudReady ?? false}
                 cloudRecovering={props.cloudRecovering ?? false}
@@ -676,6 +677,11 @@ export function InstalledPackageDetail(props: {
         }
       >
         <Tabs class="package-tabs" label={props.label} value={tab()} onChange={setTab} items={tabs()} />
+      </Show>
+      <Show when={!cloudOnly() && catalogSourced() && !catalogView.loading && catalogView() === null}>
+        <span data-package-catalog-gone="">
+          <InlineNotice tone="warning">{t("codepuppy.ext.packageCatalogGone")}</InlineNotice>
+        </span>
       </Show>
       <For each={installedPackagePresentation(props.pack).notRunning}>
         {(item) => (

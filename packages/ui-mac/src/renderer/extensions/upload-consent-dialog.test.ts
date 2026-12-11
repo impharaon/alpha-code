@@ -569,7 +569,7 @@ test("package authorization and the installed card display skills without a bund
   await flush()
   // `#1724`:按类型列出名字,不再是「1 个技能」这样的计数。
   const group = host.querySelector('[data-package-component-group="skill"]')!
-  expect(group.querySelector(".k")?.textContent).toBe(zh["codepuppy.ext.tabSkills"])
+  expect(host.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toBe("技能1")
   expect(Array.from(group.querySelectorAll("[data-package-component-name]"), node => node.textContent)).toEqual(["source-skill"])
   expect(host.textContent).not.toContain(zh["codepuppy.ext.packageComponentCount"].replace("{{count}}", "1").replace("{{kind}}", zh["codepuppy.ext.tabSkills"]))
   expect(host.querySelector("[data-package-catalog-gone]")?.textContent).toBe(zh["codepuppy.ext.packageCatalogGone"])

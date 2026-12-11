@@ -1184,7 +1184,7 @@ describe("#shell-automations 任务详情", () => {
     const running = { ...localTask("auto-live"), running: true, runningSince: Date.now() - 134_000 }
     await openTask([running], "auto-live")
     const header = query(".cp-auto-page .ui-entity")
-    expect(text(header.querySelector("h2 .ui-status"))).toMatch(/^运行中 02:1[45]$/)
+    expect(text(header.querySelector(".title-row .ui-status"))).toMatch(/^运行中 02:1[45]$/)
     expect(header.querySelector("[data-automation-run-now]")).toBeNull()
     const stop = query<HTMLButtonElement>("[data-automation-stop='auto-live']")
     expect(text(stop)).toBe("停止本次")

@@ -2049,3 +2049,6 @@ U/E 分别在 packages/ui-mac、packages/ext 下执行 `bun test --max-concurren
 - r5 Step 3 证据：`hub-three-pages` 的 r1 四接入方式用例覆盖单个连接器的密钥 need ID、第二个 OAuth 的登录/取消/退出、独立开关、分组风险与权限；既有详情安全视图及安装后凭据变更旅程保留。旧 `设置`/头部前提行的布局断言随已批帧替换，凭据存储、错误重试、范围与无重装断言不变。浏览器单次实测（生产组件）：1280/1440 × 明/暗四种组合，权限触发器与弹层均 128px、右边缘差 0、密钥框 400px、横溢出 0、运行错误 0。
 - r5 同调用链补充：`package-install-engine-reload.cases.ts` 的旧 Settings 定位同步到连接器页，`package-capabilities` 的云表单导出供混合包保留原有能力，纯云包仍复用原表单与门控；未新增页签或权限写口。
 - r5 最终局部检查：上述详情/Hub 两宿主 102 条通过，真实 main 安装旅程 13 条通过；UI typecheck exit 0 / 2284 files。返回按钮复用 Button，设计系统旧原生控件登记 19→17（机械同步）。模块告警保留：settings-tools 继续复用单一权限控制器，不为本片复制策略写逻辑；存量详情其余页面不在本片重构。
+- r5 关联集：`affected-tests --list` scope 为 `affected tests: 499 of 711 test files`，全部执行一次为 6854 pass / 6 skip / 3 fail。两项与本轮详情迁移有关（共享标题徽标定位、技能页签定位及原有目录下架提示）已修正，两个文件定向全量复验 92 pass。其余唯一失败为未改动的 `packages/core/test/codepuppy-project-watch.test.ts`「with main's switch off, a project file publishes nothing」：20000ms 超时，报告耗时 960698.94ms；未重跑、未扩查监听器，交编排器处理运行环境/监听测试。打包两条关联检查通过。
+- r5 迁移同步补充：上述两个 renderer 现有测试仅同步共享页头与统一能力页签定位；原停止运行、技能列表、授权计划与目录缺失断言保留。原生包目录说明缺失时继续显示原有提示，不删除原有行为。未改并行 lane 的入口、预览与文件查看器。
+- r5 最后复验：迁移两文件 92 pass；详情安全视图 18 条与 Hub 84 条再次通过。安装旅程此前 13 pass，末次宿主再验超时（180000ms 限制、报告 1019089.21ms），随后测试临时目录清理 EACCES；按第二个不同用例红灯的环境处理规则，不再重跑，不将本轮报告为全绿。

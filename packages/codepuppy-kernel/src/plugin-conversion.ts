@@ -300,7 +300,7 @@ function pluginDefinitions(files: ReadonlyMap<string, Uint8Array>, source: Sourc
     if (!parsed) { diagnostics.push({ path, code: "invalid-definition", message: "Markdown definition is invalid" }); continue }
     const kind = located.kind
     if (kind === "agent" && parsed.data.hooks !== undefined) scopedHooks.push({ path, value: parsed.data.hooks, scope: { kind, entryId: kind + ":" + path } })
-    entries.push({ kind, id: kind + ":" + path, sourcePath: path, sourceName: located.sourceName, ...((typeof parsed.data.title === "string" || typeof parsed.data.description === "string") ? { display: { ...(typeof parsed.data.title === "string" ? { displayName: parsed.data.title } : {}), ...(typeof parsed.data.description === "string" ? { shortDescription: parsed.data.description } : {}) } } : {}), instruction: pluginText(instruction, "instruction"), invocation: invocation(parsed.data, kind === "agent" ? "literal" : opencode ? "opencode" : codex ? "codex" : "claude", path, diagnostics) })
+    entries.push({ kind, id: kind + ":" + path, sourcePath: path, sourceName: located.sourceName, ...(typeof parsed.data.title === "string" ? { display: { displayName: parsed.data.title } } : {}), instruction: pluginText(instruction, "instruction"), invocation: invocation(parsed.data, kind === "agent" ? "literal" : opencode ? "opencode" : codex ? "codex" : "claude", path, diagnostics) })
   }
   const defaults: PluginDefaults = {}
   const hookFiles = new Set<string>()
@@ -435,7 +435,7 @@ function pluginDefinitions(files: ReadonlyMap<string, Uint8Array>, source: Sourc
       }
     }
     const text = (value: string, pointer: string, sensitive = false) => credentialText(value, {
-      componentId: id, file: definition.path, pointer, sensitive: sensitive || Boolean(auth?.mode === "secret" && [auth.env, auth.header].some(key => typeof key === "string" && pointer.endsWith("/" + escapePointer(key)))), needs, credentials,
+      componentId: id, file: definition.path, pointer, sensitive: sensitive || Boolean(auth?.mode === "secret" && [typeof auth.header === "string" ? auth.header : auth.env].some(key => typeof key === "string" && pointer.endsWith("/" + escapePointer(key)))), needs, credentials,
       replace: (replacement) => { replacePointer(documents.get(definition.path)!, pointer, replacement); changed.add(definition.path) },
     })
     const entry = mcpEntry(definition, id, text)
@@ -957,7 +957,7 @@ function applyConnectorMetadata(entry: Extract<EntryV2, { kind: "mcp" }>, metada
   if (auth.mode !== "secret") return
   if (entry.transport !== "stdio") entry.oauth = false
   const referenced = entrySecretNeeds({ secrets: [...needs.values()], options }, entry)
-  const key = auth.env ?? auth.header
+  const key = typeof auth.header === "string" ? auth.header : auth.env
   const matching = typeof key === "string" ? referenced.filter(need => need.targets.some(target => target.file === entry.sourcePath && target.pointer.endsWith("/" + escapePointer(key)))) : referenced
   const existing = matching.length === 1 ? matching[0] : referenced.length === 1 ? referenced[0] : undefined
   if (!existing) throw Error("Secret authentication must reference one declared credential")

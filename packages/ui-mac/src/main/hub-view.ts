@@ -35,7 +35,7 @@ import { unattendedRuns } from "./codepuppy-unattended"
 //
 // 状态词与会话无关(I4)。会话 / agent 的权限只进 ext 侧应答的 agentNote,且只对技能行。
 
-import { entrySecretNeeds, type DeclaredToolV2 } from "@codepuppy/kernel"
+import { pluginInstructionDefinition, entrySecretNeeds, type DeclaredToolV2 } from "@codepuppy/kernel"
 import { realpathSync } from "node:fs"
 import { isAbsolute, join, relative } from "node:path"
 import { engineClient, type EngineClient } from "./engine-client"
@@ -77,8 +77,8 @@ import {
 } from "../shared/extension-status-projection"
 
 /** Display-only metadata: declarations never become executable schemas or permission authority. */
-export function connectorToolPresentation(declared: readonly DeclaredToolV2[] | undefined, live: readonly ToolPolicyInventoryToolV1[] | undefined, descriptions?: Readonly<Record<string, string>>): NonNullable<ExtensionComponentStatus["tools"]> {
-  if (!live) return declared?.map(tool => ({ name: tool.name, title: tool.title, description: descriptions?.[tool.name] ?? tool.description, annotations: { readOnlyHint: tool.readOnlyHint, destructiveHint: tool.destructiveHint }, risk: tool.destructiveHint === true ? "high" : "mid" })) ?? []
+export function connectorToolPresentation(declared: readonly DeclaredToolV2[] | undefined, live: readonly ToolPolicyInventoryToolV1[] | undefined, descriptions?: Readonly<Record<string, string>>): ExtensionComponentStatus["tools"] {
+  if (!live) return declared?.map(tool => ({ name: tool.name, title: tool.title, description: descriptions?.[tool.name] ?? tool.description, annotations: { readOnlyHint: tool.readOnlyHint, destructiveHint: tool.destructiveHint }, risk: tool.destructiveHint === true ? "high" : "mid" }))
   return live.map(tool => {
     const copy = declared?.find(item => item.name === tool.identity.name)
     const annotations = { readOnlyHint: copy?.readOnlyHint, destructiveHint: copy?.destructiveHint, ...tool.annotations }
@@ -578,7 +578,8 @@ export function createHubViewService(deps: HubViewDeps): HubViewService {
         const componentEnabled = enabled && packageNodeRecord(graph, node, state.records)?.desiredState !== "disabled"
         const entry = pkg?.entries.find(item => item.hostName === node.name)?.entry
         const read = componentEnabled ? await componentReadiness(graph, node, key, authorization, reads, hostCode, directory, project) : { readiness: NOT_APPLICABLE, observed: true }
-        const item: ExtensionComponentStatus = { ...read.readiness, componentId: node.componentId, enabled: componentEnabled, ...(entry?.display?.displayName ? { displayName: entry.display.displayName } : {}), ...(entry?.display?.shortDescription ? { shortDescription: entry.display.shortDescription } : {}), kind: (node.kind === "plugin" ? "opencode-plugin" : node.kind) as ExtensionComponentStatus["kind"], ...(node.kind === "mcp" ? { name: node.name } : {}) }
+        const shortDescription = entry?.display?.shortDescription ?? (entry?.kind === "agent" || entry?.kind === "command" ? pluginInstructionDefinition(entry.instruction).description : undefined)
+        const item: ExtensionComponentStatus = { ...read.readiness, componentId: node.componentId, enabled: componentEnabled, ...(entry?.display?.displayName ? { displayName: entry.display.displayName } : {}), ...(shortDescription ? { shortDescription } : {}), kind: (node.kind === "plugin" ? "opencode-plugin" : node.kind) as ExtensionComponentStatus["kind"], ...(node.kind === "mcp" ? { name: node.name } : {}) }
         if (entry?.kind === "mcp") {
           const needs = pkg ? entrySecretNeeds(pkg.manifest, entry) : []
           item.authKind = entry.localApp ? "local-app" : needs.length ? "secret" : entry.transport !== "stdio" && entry.oauth !== false ? "oauth" : "none"
@@ -620,7 +621,7 @@ export function createHubViewService(deps: HubViewDeps): HubViewService {
         readiness,
         components,
         observation: observed ? "current" : "unavailable",
-        display: nodes.filter(node => node.kind === "mcp").length > 1 && enabled ? { state: "enabled", actions: ["details"] } : projectExtensionDisplay({ installed: true, enabled, readiness }),
+        display: projectExtensionDisplay({ installed: true, enabled, readiness }),
         displayName: graph.displayName ?? graph.root.name,
         surface: (graph.root.kind as string) === "bundle" ? "package" : "native",
       })

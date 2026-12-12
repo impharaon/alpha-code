@@ -387,11 +387,10 @@ export async function upgradePreservingPreferences(store: PackagesStore, userDat
         db.prepare("SELECT entry_id, kind, enabled FROM components WHERE pkg = ?").all(row.pkg as number)
           .map((component) => [String(component.entry_id), { kind: String(component.kind), enabled: component.enabled === 1 }]),
       )
-      const added = row.desired_state === "enabled" && isPackageReadyToEnable(manifest)
       return {
         componentStates: new Map(manifest.entries.map((entry) => {
           const old = components.get(entry.id)
-          return [entry.id, old?.kind === entry.kind ? old.enabled : added] as const
+          return [entry.id, old?.kind === entry.kind ? old.enabled : isPackageReadyToEnable(manifest) && !(entry.kind === "mcp" && entry.defaultEnabled === false)] as const
         })),
       }
     },

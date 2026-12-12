@@ -2052,3 +2052,11 @@ U/E 分别在 packages/ui-mac、packages/ext 下执行 `bun test --max-concurren
 - r5 关联集：`affected-tests --list` scope 为 `affected tests: 499 of 711 test files`，全部执行一次为 6854 pass / 6 skip / 3 fail。两项与本轮详情迁移有关（共享标题徽标定位、技能页签定位及原有目录下架提示）已修正，两个文件定向全量复验 92 pass。其余唯一失败为未改动的 `packages/core/test/codepuppy-project-watch.test.ts`「with main's switch off, a project file publishes nothing」：20000ms 超时，报告耗时 960698.94ms；未重跑、未扩查监听器，交编排器处理运行环境/监听测试。打包两条关联检查通过。
 - r5 迁移同步补充：上述两个 renderer 现有测试仅同步共享页头与统一能力页签定位；原停止运行、技能列表、授权计划与目录缺失断言保留。原生包目录说明缺失时继续显示原有提示，不删除原有行为。未改并行 lane 的入口、预览与文件查看器。
 - r5 最后复验：迁移两文件 92 pass；详情安全视图 18 条与 Hub 84 条再次通过。安装旅程此前 13 pass，末次宿主再验超时（180000ms 限制、报告 1019089.21ms），随后测试临时目录清理 EACCES；按第二个不同用例红灯的环境处理规则，不再重跑，不将本轮报告为全绿。
+
+
+### C3b R1 审查修复收据
+
+- 核对：IMPLEMENT；依据 `6e5ed0bc671c1a2a524d4e21df61fb08b3cc3a2b` 与本轮编排器已裁定的 4 Major、5 Minor 及 KR7 简化。已核：Codex（GPT-6）；先以 `d2dbc14575` 留下红灯回归，再修复状态投影、更新开关、包级配置入口、可选密钥、审批继承文案、工具计数回退与安装结果的范围读取。
+- KR7：agent/command 描述继续由 `pluginInstructionDefinition(entry.instruction).description` 投影；仅显式 title 才写 displayName。真实 feature-dev/plugin-dev 保持 `requiredKernelRevision <= 7`，历史转换 parity 不再剥除 display。连接器 auth 保留有效性前置检查，header 优先级在注入、敏感识别及元数据应用中一致；无效侧车与原始条目逐项相等。
+- 定向验证（全部 Bun 1.4.4、`--max-concurrency 2`）：kernel `src/plugin-conversion.test.ts` 14 pass；ui-mac `src/main/{hub-view,packages-store/store,install-from-source}.test.ts` 153 pass；`test-component/hub-three-pages.cases.ts` 85 pass、`ext-package-detail-wiring.cases.ts` 18 pass、`package-account-dialog.cases.ts` 19 pass，均 exit 0。新增用例沿用模块/组件现有文件与真实 pinned fixtures，生产依赖由 literal imports 可追踪；宿主预期条数 84→85 为机械同步。按本次 brief 未运行 full suite 或 affected-tests 扫描。
+- 文档影响仅为本片验证收据；无设计/公共契约/迁移变更。范围补充：`queries.ts` 为 KR7 描述消费者、`subprocess-cases.test.ts` 为组件宿主计数，均为指定调用链所需。2026-12-12 接续验证（Codex，GPT-6）：确认仅 11 个 R1 文件修改，`git diff --check` exit 0；Bun 1.4.4 下以 `caffeinate -i` 包装复跑 `bin/check --static`，exit 1（报告总耗时 1038.1s）。类型检查及其余静态步骤通过；census 的 authority registry 5 pass，另三文件 50 pass / 1 fail，未修改的 `src/main/north-star-guard.test.ts` 中「#1668:roundtrip carve-out 已撤」用例超过 120000ms 限时（报告 1015500.69ms）。未重跑、未运行 full suite 或 affected-tests；该超时及既有模块体积告警交回编排器，不在此片扩大修复，静态门禁 exit 0 尚未取得。

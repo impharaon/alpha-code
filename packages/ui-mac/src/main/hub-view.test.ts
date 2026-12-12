@@ -1180,3 +1180,25 @@ test("enabled multi-connector packages retain missing-key readiness", async () =
   const projected = (await w.service.status({ directory: w.projectDir })).find(item => item.packageId === manifest.id)!
   expect(projected).toMatchObject({ enabled: true, display: { state: "needs_config" }, readiness: { auth: { kind: "needs_api_key" } } })
 })
+
+// Integration: KR7 Markdown remains the source of agent/command descriptions in both host read models.
+test("instruction descriptions reach installed capabilities and status without copied display metadata", async () => {
+  const { convertPluginTree, pluginInstructionDefinition } = await import("@codepuppy/kernel")
+  const { captureStandardFixture } = await import("../../test-fixtures/plugin-helper/fixture")
+  const { installedPackageCapabilities } = await import("./packages-store/queries")
+  const w = await world("instruction-copy")
+  const capture = await captureStandardFixture("claude:feature-dev")
+  const converted = await convertPluginTree(capture, { id: "package:instruction-copy", ownership: { authored: "recorded upstream", curated: false, distributed: "third-party", supportTier: "community" } })
+  await installPackage(ledger!.store, userData, { manifest: converted.package, scope: "global", readFile: async path => converted.replacements.get(path) ?? capture.readFile(path) })
+  const capabilities = installedPackageCapabilities(converted.package.id, "global")!
+  const projected = (await w.service.status({ directory: w.projectDir })).find(item => item.packageId === converted.package.id)!
+  for (const entry of converted.package.entries) {
+    if (entry.kind !== "agent" && entry.kind !== "command") continue
+    const description = pluginInstructionDefinition(entry.instruction).description
+    expect(description).toBeTruthy()
+    expect(entry.display).toBeUndefined()
+    const component = capabilities.components.find(component => component.componentId === entry.id)!
+    expect(component.shortDescription).toBe(description)
+    expect(projected.components.find(item => item.kind === entry.kind && item.shortDescription === description)).toBeDefined()
+  }
+})

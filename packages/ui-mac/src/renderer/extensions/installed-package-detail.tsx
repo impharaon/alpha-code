@@ -88,7 +88,7 @@ export function InstalledPackageDetail(props: {
   const [busy, setBusy] = createSignal<ReadonlySet<string>>(new Set())
   const [tested, setTested] = createSignal<ReadonlySet<string>>(new Set())
   type Dialog =
-    | { kind: "key"; connector: ExtensionComponentStatus; chain?: boolean }
+    | { kind: "key"; connector?: ExtensionComponentStatus; chain?: boolean }
     | { kind: "oauth"; connector: ExtensionComponentStatus; chain?: boolean; failure?: ConnectorAuthFailure }
   const [dialog, setDialog] = createSignal<Dialog & { packageId: string; scopeKey: string }>()
   const connectorItems = (connector: ExtensionComponentStatus) =>
@@ -133,6 +133,11 @@ export function InstalledPackageDetail(props: {
         }
       }),
   )
+  const packageItems = () => items().filter(item => !connectors().some(connector => connectorItems(connector).includes(item)))
+  const packageNeedsConfiguration = () => packageItems().some(item =>
+    (item.kind === "secret" && !item.optional && !item.saved) || (item.kind === "option" && item.required && !item.configured),
+  )
+  const openPackageKey = (chain = false) => setDialog({ ...key(), kind: "key", chain })
   createEffect(() => {
     const remaining = [...tested()].filter(
       (id) =>
@@ -151,11 +156,13 @@ export function InstalledPackageDetail(props: {
   const headerText = () =>
     props.pack.desiredState === "disabled"
       ? "已停用"
-      : connectors().length
-        ? readyCount() === enabled().length
-          ? "已就绪"
-          : `部分就绪 ${readyCount()} / ${enabled().length} 个连接器可用`
-        : "已就绪"
+      : connectors().length && enabled().length === 0
+        ? "全部停用"
+        : connectors().length
+          ? readyCount() === enabled().length
+            ? "已就绪"
+            : `部分就绪 ${readyCount()} / ${enabled().length} 个连接器可用`
+          : "已就绪"
   const authWord = (connector: ExtensionComponentStatus) =>
     ({ none: "免授权", secret: "API 令牌", oauth: "网页登录", "local-app": "本机应用" })[connector.authKind ?? "none"]
   const stateWord = (connector: ExtensionComponentStatus) =>
@@ -341,10 +348,12 @@ export function InstalledPackageDetail(props: {
           )
         : ["needs_auth", "auth_expired"].includes(connector.auth.kind),
     )
-    if (!target) return
+    if (!target && !(props.stagePrompt === "prompt_api_key" && packageItems().length)) return
     chainDone.clear()
-    if (props.stagePrompt === "prompt_api_key") openKey(target, true)
-    else openLogin(target, true)
+    if (props.stagePrompt === "prompt_api_key") {
+      if (target) openKey(target, true)
+      else openPackageKey(true)
+    } else if (target) openLogin(target, true)
     props.onStagePromptConsumed?.()
   })
   const chainDone = new Set<string>()
@@ -352,7 +361,7 @@ export function InstalledPackageDetail(props: {
     if (JSON.stringify([value.packageId, value.scopeKey]) !== owner()) return
     await refetch()
     if (!value.chain) return
-    chainDone.add(value.connector.componentId)
+    chainDone.add(value.connector?.componentId ?? "$package")
     const fresh = await extensionsIpc()
       ?.status({ id: props.pack.packageId })
       .catch(() => undefined)
@@ -623,7 +632,7 @@ export function InstalledPackageDetail(props: {
           <span data-detail-status={status()?.display.state}>
             <StatusIndicator
               status={
-                props.pack.desiredState === "disabled"
+                props.pack.desiredState === "disabled" || (connectors().length > 0 && enabled().length === 0)
                   ? "idle"
                   : enabled().length === readyCount()
                     ? "success"
@@ -657,8 +666,18 @@ export function InstalledPackageDetail(props: {
             </div>
           </>
         }
-        actions={props.menu}
+        actions={<>
+          <Show when={packageItems().length > 0}>
+            <Button variant="ghost" size="sm" data-package-options="" onClick={() => openPackageKey()}>包选项与密钥</Button>
+          </Show>
+          {props.menu}
+        </>}
       />
+      <Show when={packageNeedsConfiguration()}>
+        <span data-package-options-required="">
+          <InlineNotice tone="warning"><Button variant="secondary" size="sm" onClick={() => openPackageKey()}>配置选项</Button></InlineNotice>
+        </span>
+      </Show>
       <Show
         when={!cloudOnly()}
         fallback={
@@ -699,17 +718,17 @@ export function InstalledPackageDetail(props: {
       </Show>
       <Show when={keyDialog()} keyed>
         {(value) => {
-          const related = () => connectorItems(value.connector)
+          const related = () => value.connector ? connectorItems(value.connector) : packageItems()
           return (
             <PackageApiKeyDialog
               open
               width="sm"
               packageId={value.packageId}
               scopeKey={value.scopeKey}
-              componentId={value.connector.componentId}
-              label={value.connector.displayName ?? props.label}
+              componentId={value.connector?.componentId}
+              label={value.connector?.displayName ?? props.label}
               keys={related().flatMap((item) =>
-                item.kind === "secret" ? [{ id: item.prerequisiteId, label: item.label }] : [],
+                item.kind === "secret" ? [{ id: item.prerequisiteId, label: item.label, optional: item.optional }] : [],
               )}
               settings={related().filter((item) => item.kind === "option" || item.kind === "mcp-version")}
               getKeyUrl={
@@ -717,7 +736,7 @@ export function InstalledPackageDetail(props: {
                   (item.kind === "secret" || item.kind === "option") && item.helpUrl ? [item.helpUrl] : [],
                 )[0] ?? packageKeyUrl(props.pack.packageId, props.pack.source, related())
               }
-              prerequisite={value.connector.auth.kind === "needs_api_key"}
+              prerequisite={value.connector ? value.connector.auth.kind === "needs_api_key" : packageNeedsConfiguration()}
               onClose={() => {
                 if (dialog() === value) setDialog(undefined)
               }}

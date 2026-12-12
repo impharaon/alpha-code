@@ -880,7 +880,7 @@ export function CodePuppySettingsTools(props: {
             hideLabel
             label={t("codepuppy.settings.toolsServiceLabel", { name: cell.service.origin })}
             value={props.connectors ? cell.service.record?.state ?? "inherit" : cell.service.record?.state ?? inherited()}
-            options={props.connectors ? [{ value: "inherit", label: "自动免问" }, ...stateOptions(cell.service.bindingDigest === undefined).map(item => ({ ...item, label: item.value === "enabled" ? "始终启用" : item.value === "ask" ? "每次询问" : "停用" }))] : stateOptions(cell.service.bindingDigest === undefined)}
+            options={props.connectors ? [{ value: "inherit", label: `默认（${inherited() === "enabled" ? "免问" : inherited() === "ask" ? "询问" : "停用"}）` }, ...stateOptions(cell.service.bindingDigest === undefined).map(item => ({ ...item, label: item.value === "enabled" ? "始终启用" : item.value === "ask" ? "每次询问" : "停用" }))] : stateOptions(cell.service.bindingDigest === undefined)}
             disabled={readOnly() || isPending(keyOf(selector()))}
             onChange={(state) => choose(selector(), state, cell.service.bindingDigest, cell.service.record?.state)}
           />

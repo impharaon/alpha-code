@@ -1,7 +1,7 @@
 import type { InstallRecordV2 } from "../../shared/installed-package-view"
 import { packageScope } from "./packages"
 import { packageInstallChannel, readInstallMetadata } from "../../shared/package-install-metadata"
-import { decodePluginPackageV2, type PluginPackageV2 } from "@codepuppy/kernel"
+import { pluginInstructionDefinition, decodePluginPackageV2, type PluginPackageV2 } from "@codepuppy/kernel"
 import { dirname, join } from "node:path"
 import { layoutPaths } from "../user-data-layout"
 import { desktopUserDataPath } from "../user-data-path"
@@ -63,7 +63,11 @@ export function installedPackageCapabilities(packageId: string, scope: "global" 
     packageId,
     scope: row.scope,
     presentation: { displayName: manifest.presentation?.displayName ?? manifest.name, ...(manifest.description ? { description: manifest.description } : {}), version: manifest.version ?? "", ...(manifest.presentation?.license ? { license: manifest.presentation.license } : {}) },
-    components: row.entries.flatMap(({ entry, hostName }) => entry.kind === "skill" || entry.kind === "agent" || entry.kind === "command" || entry.kind === "mcp" || entry.kind === "cloud" ? [{ componentId: entry.id, kind: entry.kind, name: hostName, ...(entry.display?.displayName ? { displayName: entry.display.displayName } : {}), ...(entry.display?.shortDescription ? { shortDescription: entry.display.shortDescription } : {}) }] : []),
+    components: row.entries.flatMap(({ entry, hostName }) => {
+      if (entry.kind !== "skill" && entry.kind !== "agent" && entry.kind !== "command" && entry.kind !== "mcp" && entry.kind !== "cloud") return []
+      const shortDescription = entry.display?.shortDescription ?? (entry.kind === "agent" || entry.kind === "command" ? pluginInstructionDefinition(entry.instruction).description : undefined)
+      return [{ componentId: entry.id, kind: entry.kind, name: hostName, ...(entry.display?.displayName ? { displayName: entry.display.displayName } : {}), ...(shortDescription ? { shortDescription } : {}) }]
+    }),
     cloudEntries: manifest.entries.flatMap(entry => entry.kind === "cloud" ? [{ id: entry.id, behavior: entry.behavior }] : []),
     secretNeeds: manifest.secrets.map(need => ({ needId: need.id, label: need.label, componentId: need.componentId, ...(need.optional === undefined ? {} : { optional: need.optional }) })),
   }

@@ -1219,7 +1219,7 @@ const installResultOf = async (outcome: unknown, operationId: string): Promise<I
     return { status: "failed", code: outcome.code === "unknown-id" || outcome.code === "not-searched" ? "unknown_entry" : outcome.code === "source-changed" ? "source_changed" : outcome.code === "consent-required" ? "denied" : outcome.code === "invalid-draft" || outcome.code === "nothing-runnable" ? "invalid_package" : "io" }
   const graph = readPackageLedgerStateV1(codepuppyGlobalRoot(), { sideEffectFree: true })
   const installed = graph.ok ? graph.packageGraphs.find((item) => item.packageId === outcome.packageId) : undefined
-  const authorization = await readPackageAuthorizationV1(outcome.packageId, packageAdmissionDeps).catch(() => undefined)
+  const authorization = await readPackageAuthorizationV1(outcome.packageId, packageAdmissionDeps, installed?.effect?.projectPathHash ?? "").catch(() => undefined)
   const items = authorization?.ok ? authorization.items : []
   const needsKey = items.some((item) => (item.kind === "secret" && !item.optional && !item.saved) || (item.kind === "option" && item.required && !item.configured))
   const needsLogin = items.some((item) => item.kind === "mcp-oauth" && accountSignInNeeded(item))

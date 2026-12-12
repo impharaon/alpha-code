@@ -76,7 +76,7 @@ export function PackageApiKeyDialog(props: {
   scopeKey: string
   componentId?: string
   label: string
-  keys: readonly { id: string; label: string }[]
+  keys: readonly { id: string; label: string; optional?: boolean }[]
   /** 服务设置与连接器版本(管理页「配置」);没有就只填密钥。 */
   settings?: readonly PackageSettingItem[]
   getKeyUrl?: string
@@ -98,7 +98,7 @@ export function PackageApiKeyDialog(props: {
     setFailure(undefined)
   }))
   const settings = () => props.settings ?? []
-  const complete = () => props.keys.length + settings().length > 0 && props.keys.every((key) => (values()[key.id] ?? "").trim().length > 0)
+  const complete = () => props.keys.length + settings().length > 0 && props.keys.every((key) => key.optional === true || (values()[key.id] ?? "").trim().length > 0)
   const key = () => ({ packageId: props.packageId, scopeKey: props.scopeKey, ...(props.componentId ? { componentId: props.componentId } : {}) })
   const set = (id: string, value: string) => {
     setValues((current) => ({ ...current, [id]: value }))
@@ -108,7 +108,7 @@ export function PackageApiKeyDialog(props: {
   const settingValue = (item: PackageSettingItem) => values()[item.prerequisiteId] ?? (item.kind === "mcp-version" ? item.value : item.value === undefined ? "" : String(item.value))
   // 设置只送改过的那几项;连接器版本总带上当前选择(与旧设置框同一语义:留空 = 用原命令)。
   const payload = () => ({
-    ...Object.fromEntries(props.keys.map((item) => [item.id, values()[item.id]!.trim()])),
+    ...Object.fromEntries(props.keys.flatMap((item) => (values()[item.id] ?? "").trim() ? [[item.id, values()[item.id]!.trim()]] : [])),
     ...Object.fromEntries(settings().flatMap((item) => (item.kind === "mcp-version" || values()[item.prerequisiteId] !== undefined ? [[item.prerequisiteId, settingValue(item)]] : []))),
   })
   const cancel = async () => {
@@ -173,7 +173,7 @@ export function PackageApiKeyDialog(props: {
             <Input
               label={props.width === "sm" && item.label !== item.id && !/^[A-Z][A-Z0-9_]*$/.test(item.label) ? item.label : keyLabel(item)}
               description={keyHint(item)}
-              required
+              required={item.optional !== true}
               type={shown()[item.id] ? "text" : "password"}
               value={values()[item.id] ?? ""}
               onChange={(value) => set(item.id, value)}

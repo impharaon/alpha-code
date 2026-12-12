@@ -2931,7 +2931,7 @@ test("r1 multi-connector tabs keep four auth modes, clicked credentials and grou
     projections = [{ ...statusOf(entry.id, "enabled", { components: components.map(component => ({ ...component, enabled: false })) }), revision: 3 }]
     refreshHub()
     await waitFor(() => expect(q("[data-detail-status]")?.textContent).toBe("全部停用"))
-    expect(q("[data-detail-status] .ui-status")?.classList.contains("is-success")).toBe(false)
+    expect(q("[data-detail-status] .ui-status")?.getAttribute("data-status")).toBe("idle")
   } finally { api.toolPolicy = previous; api.ext.installedCapabilities = originalCapabilities }
 })
 
@@ -2946,6 +2946,7 @@ test("package options and root secrets stay discoverable without a connector or 
   const root = converted.package.secrets.find(need => need.componentId === "$package")!
   expect(root).toBeDefined()
   const entry = await realInstalledPackage(0)
+  projections = [statusOf(entry.id, "enabled")]
   installedPackages[0] = { ...installedPackages[0]!, components: [{ componentId: "skill:observability", kind: "skill", name: "observability", required: true, desiredState: "enabled" }] }
   packageAuthorizationItems = [
     { kind: "secret", componentId: "$package", prerequisiteId: root.id, label: root.label, saved: false },

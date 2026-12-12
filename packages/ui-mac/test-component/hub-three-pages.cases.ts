@@ -2906,6 +2906,7 @@ test("r1 multi-connector tabs keep four auth modes, clicked credentials and grou
     expect(q(".package-tools .ui-table-bar")?.textContent).not.toContain("整组默认")
     expect(qa(".package-tools .package-tool-permission .ui-select").every(node => node.style.width === "128px")).toBe(true)
     expect(q(".package-tools")?.textContent).toContain("已停用")
+    expect(q(".package-tools .package-tool-permission")?.textContent).toContain("默认（询问）")
     await openDetailTab("技能")
     expect(qa("[data-package-component-name]").map(node => node.textContent)).toEqual(["report"])
     expect(q('[data-detail-tab="skills"]')?.textContent).toContain("财报速读")
@@ -2927,5 +2928,46 @@ test("r1 multi-connector tabs keep four auth modes, clicked credentials and grou
     const toggle = q<HTMLInputElement>('[data-connector="mcp:wind"] input')!
     toggle.click()
     await waitFor(() => expect(calls.setInstallState.at(-1)).toMatchObject({ type: "mcp", name: "wind", scope: "global", state: "enabled" }))
+    projections = [{ ...statusOf(entry.id, "enabled", { components: components.map(component => ({ ...component, enabled: false })) }), revision: 3 }]
+    refreshHub()
+    await waitFor(() => expect(q("[data-detail-status]")?.textContent).toBe("全部停用"))
+    expect(q("[data-detail-status] .ui-status")?.classList.contains("is-success")).toBe(false)
   } finally { api.toolPolicy = previous; api.ext.installedCapabilities = originalCapabilities }
+})
+
+// Component integration: actual Langfuse userConfig conversion supplies the root secret and options.
+test("package options and root secrets stay discoverable without a connector or settings tab", async () => {
+  reset()
+  const { captureStandardFixture } = await import("../test-fixtures/plugin-helper/fixture")
+  const { convertPluginTree } = await import("@codepuppy/kernel")
+  const capture = await captureStandardFixture("claude:langfuse-observability")
+  const converted = await convertPluginTree(capture, { id: "claude:langfuse-observability", ownership: { authored: "recorded upstream", curated: false, distributed: "third-party", supportTier: "community" } })
+  expect(converted.package.entries.some(entry => entry.kind === "mcp")).toBe(false)
+  const root = converted.package.secrets.find(need => need.componentId === "$package")!
+  expect(root).toBeDefined()
+  const entry = await realInstalledPackage(0)
+  installedPackages[0] = { ...installedPackages[0]!, components: [{ componentId: "skill:observability", kind: "skill", name: "observability", required: true, desiredState: "enabled" }] }
+  packageAuthorizationItems = [
+    { kind: "secret", componentId: "$package", prerequisiteId: root.id, label: root.label, saved: false },
+    { kind: "secret", componentId: "$package", prerequisiteId: "optional-token", label: "可选令牌", optional: true, saved: false },
+    { kind: "option", componentId: "$package", prerequisiteId: "base-url", label: "服务地址", type: "string", sensitive: false, required: false, configured: true, value: "https://cloud.langfuse.com" },
+  ]
+  mount("skills")
+  await managePackage(entry.id)
+  expect(qa('[data-package-detail] [role="tab"]').some(tab => tab.textContent === "设置")).toBe(false)
+  expect(q("[data-package-options-required]")?.textContent).toContain("配置选项")
+  click(q("[data-package-options]"))
+  await waitFor(() => expect(q("[data-stage-api-key]")).toBeInstanceOf(HTMLElement))
+  expect(q(".ui-dialog")?.textContent).toContain("服务地址")
+  const input = q<HTMLInputElement>('[data-stage-api-key] input[type="password"]')!
+  input.value = "langfuse-root-token"
+  input.dispatchEvent(new Event("input", { bubbles: true }))
+  expect(q<HTMLButtonElement>("[data-stage-save]")?.disabled).toBe(false)
+  click(q("[data-stage-save]"))
+  await waitFor(() => expect(credentialSaves.at(-1)).toEqual({ packageId: entry.id, scopeKey: "", values: { [root.id]: "langfuse-root-token" } }))
+  await waitFor(() => expect(q("[data-stage-api-key]")).toBeNull())
+  openPackageManagement(entry.id, "skills", undefined, "prompt_api_key")
+  await waitFor(() => expect(q("[data-stage-api-key]")).toBeInstanceOf(HTMLElement))
+  click(q("[data-stage-cancel]"))
+  await waitFor(() => expect(q("[data-stage-api-key]")).toBeNull())
 })

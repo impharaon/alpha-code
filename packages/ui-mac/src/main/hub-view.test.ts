@@ -1150,6 +1150,7 @@ describe("#1897 cloud bridge on the sidecar host", () => {
 // Fast layer: main overlays presentation only; an unverified read-only hint never lowers the risk tag.
 test("connector declarations fill missing Hub copy and raise destructive risk without granting trust", async () => {
   const { connectorToolPresentation } = await import("./hub-view")
+  expect(connectorToolPresentation(undefined, undefined)).toBeUndefined()
   const declared = [{ name: "read", title: "读取文档", description: "读取文档正文", readOnlyHint: true }, { name: "delete", title: "删除文档", destructiveHint: true }]
   expect(connectorToolPresentation(declared, undefined)).toMatchObject([{ title: "读取文档", risk: "mid" }, { title: "删除文档", risk: "high" }])
   const live = declared.map(tool => ({ canonical: "mcp:files:" + tool.name, identity: { source: "mcp" as const, origin: "files", name: tool.name }, technicalId: tool.name, authority: { kind: "not-asserted" as const }, effective: { state: "ask" as const, action: "ask" as const, reason: { kind: "default" as const, class: "third-party-mcp" as const } }, newlyDiscovered: false }))
@@ -1163,4 +1164,19 @@ test("connector declarations fill missing Hub copy and raise destructive risk wi
   const pkg = installedPackages().find(item => item.entries.some(component => component.hostName === "files"))!
   await setComponentState(packagesStore(), userData, pkg.manifest.id, "global", pkg.entries[0]!.entry.id, false)
   expect((await of()).components[0]).toMatchObject({ enabled: false, connection: { kind: "not_applicable" } })
+})
+
+// Integration: use the recorded MCP Registry package with two connectors in the canonical ledger.
+test("enabled multi-connector packages retain missing-key readiness", async () => {
+  const { convertMcpServerDefinition } = await import("@codepuppy/kernel")
+  const { default: registry } = await import("../../test-fixtures/plugin-helper/registry/github-registry-version.json")
+  let componentId = ""
+  const w = await world("multi-key", { packageAuthorization: async packageId => ({ ok: true, packageId, items: [{ kind: "secret", componentId, prerequisiteId: "TOKEN", serviceName: "second", label: "Token", saved: false }] }) })
+  const converted = convertMcpServerDefinition(registry.server, { kind: "mcp-registry", locator: "https://registry.modelcontextprotocol.io" }, { id: "package:multi-key", ownership: { authored: "recorded registry fixture", curated: false, distributed: "third-party", supportTier: "community" } })
+  const first = converted.package.entries.find(entry => entry.kind === "mcp")!
+  const manifest = { ...converted.package, entries: [first, { ...first, id: "mcp:second", sourceName: "second" }] }
+  await installPackage(ledger!.store, userData, { manifest, scope: "global", readFile: async path => converted.replacements.get(path)! })
+  componentId = (await w.service.status({ directory: w.projectDir })).find(item => item.packageId === manifest.id)!.components[1]!.componentId
+  const projected = (await w.service.status({ directory: w.projectDir })).find(item => item.packageId === manifest.id)!
+  expect(projected).toMatchObject({ enabled: true, display: { state: "needs_config" }, readiness: { auth: { kind: "needs_api_key" } } })
 })

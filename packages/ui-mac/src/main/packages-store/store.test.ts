@@ -733,19 +733,26 @@ test("package toggles preserve connector choices and initial defaultEnabled", as
   await setPackageState(f.store, f.root, manifest.id, "global", false)
   await setPackageState(f.store, f.root, manifest.id, "global", true)
   expect(choices()).toEqual([1, 0])
+  await upgradePreservingPreferences(f.store, f.root, { manifest: { ...manifest, entries: [...manifest.entries, { ...first, id: first.id + "-third", sourceName: first.sourceName + "-third", defaultEnabled: false }] }, scope: "global", readFile: async path => converted.replacements.get(path)! })
+  expect(choices()).toEqual([1, 0, 0])
 })
 
-test("an update of a package the user turned off keeps it off, including components new in that version", async () => {
+test("an update while disabled preserves component choices for re-enabling the package", async () => {
   const f = fixture()
-  const v1 = skillPackage("package:off", "1.0.0", ["alpha"])
+  const v1 = skillPackage("package:off", "1.0.0", ["alpha", "beta"])
   await installPackage(f.store, f.root, { ...v1, scope: "global", componentNames: exactComponentNames(v1.manifest), desiredState: "enabled" })
+  await setComponentState(f.store, f.root, v1.manifest.id, "global", "skill:beta", false)
   await setPackageState(f.store, f.root, v1.manifest.id, "global", false)
-  await upgradePreservingPreferences(f.store, f.root, { ...skillPackage("package:off", "2.0.0", ["alpha", "beta"]), scope: "global" })
+  await upgradePreservingPreferences(f.store, f.root, { ...skillPackage("package:off", "2.0.0", ["alpha", "beta", "gamma"]), scope: "global" })
   expect(f.store.read(db => db.prepare("SELECT desired_state FROM packages").get()?.desired_state)).toBe("disabled")
   expect(f.store.read(db => db.prepare("SELECT entry_id, enabled FROM components ORDER BY entry_id").all())).toEqual([
     { entry_id: "skill:alpha", enabled: 1 },
     { entry_id: "skill:beta", enabled: 0 },
+    { entry_id: "skill:gamma", enabled: 1 },
   ])
+  expect(f.store.read(db => extensionRuntimeSnapshot(db, f.root, "/engine-data")).packages[0]!.entries.every(item => !item.enabled)).toBe(true)
+  await setPackageState(f.store, f.root, v1.manifest.id, "global", true)
+  expect(f.store.read(db => extensionRuntimeSnapshot(db, f.root, "/engine-data")).packages[0]!.entries.map(item => [item.entry.id, item.enabled])).toEqual([["skill:alpha", true], ["skill:beta", false], ["skill:gamma", true]])
   await expect(upgradePreservingPreferences(f.store, f.root, { ...skillPackage("package:absent", "1.0.0", ["alpha"]), scope: "global" })).rejects.toThrow("not installed")
 })
 

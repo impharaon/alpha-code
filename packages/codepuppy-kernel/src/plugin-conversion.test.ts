@@ -22,6 +22,7 @@ test("pure adapters preserve real Claude, Codex, skill, hooks, LSP and styles", 
     const result = await convertPluginTree(capture, identity)
     expect(result.package.entries.length).toBeGreaterThan(0)
     expect(result.package.provider).toBe(name.startsWith("codex:") ? "codex" : "claude-code")
+    if (name === "claude:feature-dev" || name === "claude:plugin-dev") expect(requiredKernelRevision(result.package)).toBeLessThanOrEqual(7)
     const decoded = decodePluginPackageV2(result.package)
     expect(decoded, name).toMatchObject({ ok: true })
     expect(JSON.parse(canonicalJson(result.package))).toEqual(result.package)
@@ -238,11 +239,7 @@ test("recorded v1 converter parity covers Claude, Codex, OpenCode, registry, ski
   // Keep the historical baselines after lane C removes that implementation; never regenerate from V2.
   const digest = (value: PluginPackageV2) => sha256Hex(new TextEncoder().encode(canonicalJson({
     ...Object.fromEntries(parity.fields.map(key => [key, value[key as keyof PluginPackageV2]])),
-    entries: value.entries.filter(entry => entry.kind !== "opencode-plugin").map(entry => {
-      if (entry.kind === "skill") return entry
-      const { display, ...legacy } = entry
-      return legacy // additive KR8 presentation is checked separately above
-    }),
+    entries: value.entries.filter(entry => entry.kind !== "opencode-plugin"),
     diagnostics: value.diagnostics.filter(item => item.code !== "native-js-plugin"),
   })))
   for (const name of ["claude:feature-dev", "claude:plugin-dev", "codex:temporal", "codex:openai-developers", "claude:hookify", "claude:pyright-lsp", "claude:learning-output-style"] as const)
@@ -278,13 +275,13 @@ test("connector sidecar closes Claude Codex OpenCode and bundled factories witho
   const recorded = { url: githubRegistry.server.remotes[0]!.url }
   const servers = {
     public: { ...recorded, title: "公开数据", note: "无需授权的数据" },
-    token: { ...recorded, headers: { Authorization: "Bearer ${user_config.token}" } },
+    token: { ...recorded, headers: { Authorization: "Bearer ${user_config.token}", UNUSED_TOKEN: "${UNUSED_TOKEN}" } },
     login: { ...recorded },
     local: { command: "npx", args: ["-y", "figma-developer-mcp@0.13.2", "--stdio"] },
   }
   const metadata = { schemaVersion: 1, connectors: {
     public: { auth: { mode: "none" }, declaredTools: [{ name: "lookup", title: "查询", readOnlyHint: true }] },
-    token: { displayName: "令牌数据", shortDescription: "使用服务令牌查询", auth: { mode: "secret", header: "Authorization", label: "服务令牌", description: "只用于此服务", helpUrl: "https://example.test/token", optional: true } },
+    token: { displayName: "令牌数据", shortDescription: "使用服务令牌查询", auth: { mode: "secret", header: "Authorization", env: "UNUSED_TOKEN", label: "服务令牌", description: "只用于此服务", helpUrl: "https://example.test/token", optional: true } },
     login: { auth: { mode: "oauth", required: true } },
     local: { displayName: "本机连接", defaultEnabled: false, localApp: { name: "本机应用", loopbackPorts: [8123] } },
   } }
@@ -306,12 +303,29 @@ test("connector sidecar closes Claude Codex OpenCode and bundled factories witho
     expect(connectors.find(entry => entry.sourceName === "public")).toMatchObject({ display: { displayName: "公开数据", shortDescription: "无需授权的数据" }, oauth: false, declaredTools: [{ name: "lookup", readOnlyHint: true }] })
     const token = connectors.find(entry => entry.sourceName === "token")!
     const needs = entrySecretNeeds(converted.package, token)
-    expect(needs).toHaveLength(1)
-    expect(needs[0]).toMatchObject({ componentId: "$package", label: "服务令牌", optional: true })
-    expect(converted.package.secrets).toHaveLength(1)
+    expect(needs).toHaveLength(2)
+    expect(needs.find(need => need.componentId === "$package")).toMatchObject({ label: "服务令牌", optional: true })
+    expect(converted.package.diagnostics).not.toContainEqual(expect.objectContaining({ field: "/connectors/token" }))
+    expect(converted.package.secrets).toHaveLength(2)
     expect(connectors.find(entry => entry.sourceName === "login")).toMatchObject({ oauth: { required: true } })
     expect(connectors.find(entry => entry.sourceName === "local")).toMatchObject({ defaultEnabled: false, localApp: { name: "本机应用" }, loopbackPorts: [8123] })
     const bundled = { ...converted.package, provider: "bundled" as const, source: { kind: "bundled" as const, locator: "plugins/sample" } }
     expect((await convertBundledPlugin({ ...captured, readFile: async () => new TextEncoder().encode(canonicalJson(bundled)) })).package).toEqual(bundled)
+  }
+})
+
+// Integration: overlay invalid sidecar metadata on the recorded OpenAI MCP definition.
+test("invalid connector auth metadata leaves the original OAuth and credential fields intact", async () => {
+  const base = await captureStandardFixture("codex:openai-developers")
+  const original = JSON.parse(new TextDecoder().decode(await base.readFile(".mcp.json")))
+  const name = Object.keys(original.mcpServers)[0]!
+  const baseline = (await convertPluginTree(base, identity)).package.entries.find(entry => entry.kind === "mcp")!
+  for (const mode of ["none", "secret"]) {
+    const bytes = new TextEncoder().encode(JSON.stringify({ schemaVersion: 1, connectors: { [name]: { defaultEnabled: "invalid", auth: { mode, ...(mode === "secret" ? { header: "Authorization" } : {}) } } } }))
+    const path = ".codepuppy-plugin/connectors.json"
+    const converted = await convertPluginTree({ ...base, nodes: [...base.nodes, { kind: "file", path, mode: 0o644, bytes: bytes.length, digest: `sha256:${sha256Hex(bytes)}` }], readFile: async file => file === path ? bytes : base.readFile(file) }, identity)
+    const entry = converted.package.entries.find(entry => entry.kind === "mcp")!
+    expect(entry).toEqual(baseline)
+    expect(converted.package.diagnostics).toContainEqual(expect.objectContaining({ field: "/connectors/" + name, code: "invalid-definition" }))
   }
 })

@@ -106,14 +106,13 @@ export const COMPUTER_USE_TOOLS: Readonly<Record<string, ComputerUseToolSpec>> =
   set_agent_cursor_motion: { class: "act" },
   set_agent_cursor_theme: { class: "act" },
   set_agent_cursor_badge: { class: "act" },
-  // 实测导出里设计表之外的动作:虚拟显示器、强杀进程、改驱动配置、录制与回放、(已弃用的)ffmpeg 安装。
+  // 实测导出里设计表之外的动作:虚拟显示器、强杀进程、改驱动配置、录制与回放。
   agent_display: { class: "act" },
   kill_app: { class: "act", destructive: true },
   set_config: { class: "act" },
   start_recording: { class: "act" },
   stop_recording: { class: "act" },
   replay_trajectory: { class: "act" },
-  install_ffmpeg: { class: "act" },
   // 浏览器页面交互(可触达外部网页)
   page: { class: "page" },
   browser_prepare: { class: "page" },
@@ -129,10 +128,11 @@ export const COMPUTER_USE_TOOLS: Readonly<Record<string, ComputerUseToolSpec>> =
 }
 
 /**
- * §4.3 第 1 条:物理屏蔽,不进工具清单,运行期调用 `-32601`。除设计列出的四个外,0.73.7 的 cua-perception(AGPL)入口是这两个名字:
- * `install_extension`(唯一可装的扩展就是 perception)与 `parse_visual_regions`(跑在它上面)—— BR-07 / 规格「不包括」。
+ * §4.3 第 1 条:物理屏蔽,不进工具清单,运行期调用 `-32601`。除设计列出的四个外,0.73.7 还有三个:
+ * cua-perception(AGPL)的入口 `install_extension`(唯一可装的扩展就是 perception)与 `parse_visual_regions`(跑在它上面)——
+ * BR-07 / 规格「不包括」;`install_ffmpeg` 经系统包管理器(brew / winget / apt)在围栏外下载安装未钉版本的 ffmpeg —— 随包工具不出网取可执行文件。
  */
-export const COMPUTER_USE_BLOCKED_TOOLS: readonly string[] = ["history_status", "history_query", "check_for_update", "connect", "install_extension", "parse_visual_regions"]
+export const COMPUTER_USE_BLOCKED_TOOLS: readonly string[] = ["history_status", "history_query", "check_for_update", "connect", "install_extension", "parse_visual_regions", "install_ffmpeg"]
 const BLOCKED_PREFIXES = ["perception_"] as const
 
 export function isComputerUseBlockedTool(name: string): boolean {

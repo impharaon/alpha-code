@@ -54,7 +54,7 @@ describe("classification of the real cua-driver export", () => {
 describe("runtime rules", () => {
   test("only table names that are not blocked are callable", () => {
     expect(isComputerUseExposedTool("get_window_state")).toBe(true)
-    for (const name of ["history_query", "check_for_update", "connect", "perception_parse", "constructor", "toString", "made_up"]) expect(isComputerUseExposedTool(name), name).toBe(false)
+    for (const name of ["history_query", "check_for_update", "connect", "install_extension", "parse_visual_regions", "install_ffmpeg", "perception_parse", "constructor", "toString", "made_up"]) expect(isComputerUseExposedTool(name), name).toBe(false)
   })
 
   test("file-output arguments are stripped from a call; everything else stays", () => {

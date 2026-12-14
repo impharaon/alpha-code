@@ -19,5 +19,6 @@ classification, bridge-server and declaration tests.
     (upstream's no-runtime inspection, prepare_desktop_environment false), managed zero-telemetry / zero-update-check
     environment with a throwaway state directory; $HOME/.cua-driver absent before and after;
   · 63 tools; screenshot_out_file on get_window_state and get_desktop_state; include_screenshot on get_window_state,
-    get_browser_state and verify_state; check_for_update, install_extension and parse_visual_regions present (blocked).
+    get_browser_state and verify_state; check_for_update, install_extension, parse_visual_regions and install_ffmpeg present
+    (blocked; 59 exposed).
 Regenerate after a driver bump with the same function and re-run the classification tests.

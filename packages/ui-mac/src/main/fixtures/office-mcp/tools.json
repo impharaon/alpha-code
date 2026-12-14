@@ -2672,8 +2672,8 @@
       "environment": {},
       "cwd": null,
       "codeSha256": {
-        "cua-mcp/server.js": "b27c5b07eb30b1c3785597173dfc28d9103b5164a6518d63fcc2b287a74fc3f5",
-        "cua-mcp/tools-schema.json": "7263a572b5dacfd7aa1aad64e959f59771075b0d4e5f9386ff56d56f882bd314",
+        "cua-mcp/server.js": "7e348f3a79118de3fe0c15a32c547dc12438977f63202e43db2bf98ca81e0133",
+        "cua-mcp/tools-schema.json": "5fcca1d7c2d32e7f8c6be96eb7a6121501d3c6e5053702fe12bb4f10d117bc8b",
         "cua-driver/cua-driver": "3bca0ed6c628c17e58d0d4fdb14b9a73defdc573994da4aac02513b80e773b05"
       },
       "tools": [
@@ -4334,30 +4334,6 @@
             "required": [
               "keys"
             ],
-            "type": "object"
-          },
-          "annotations": {
-            "readOnlyHint": false,
-            "destructiveHint": false,
-            "idempotentHint": false,
-            "openWorldHint": false
-          }
-        },
-        {
-          "name": "install_ffmpeg",
-          "description": "DEPRECATED, removed in the first release after 26 Nov 2026. Instead: install ffmpeg with your package manager (brew install ffmpeg, winget install Gyan.FFmpeg, or apt/dnf/pacman install ffmpeg). Install the ffmpeg binary used by start_recording's video capture (Linux/Windows; macOS records natively and needs no ffmpeg). Two-step and confirmed: called without `confirm` it only REPORTS the exact install command for this platform's package manager; pass `confirm: true` to actually run it. No-op if ffmpeg is already on PATH. ffmpeg is run as a separate process, never linked into the driver.",
-          "inputSchema": {
-            "additionalProperties": false,
-            "properties": {
-              "confirm": {
-                "description": "Run the install command. Without it, only the planned command is reported.",
-                "type": "boolean"
-              },
-              "session": {
-                "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it.",
-                "type": "string"
-              }
-            },
             "type": "object"
           },
           "annotations": {

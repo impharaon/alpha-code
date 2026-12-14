@@ -165,8 +165,9 @@ async function machine(arm: Arm) {
     writeCatalogSnapshot(userData, v4Snapshot())
     pinAppliedCatalog(userData, 1)
     fs.writeFileSync(path.join(userData, "opencode.settings"), SETTINGS)
-    // the connector the user added by hand: a local server in the user capability config. #1875 (0a9d9010f7) moved that file to
-    // `<userData>/config.jsonc` with the V2 schema (`mcp.servers.<name>`, ADR-052); main projects it into the explicit file with its
+    // the connector the user added by hand: a local server in the user capability config. #1877 (44009144d9) switched main's reader
+    // (engine-config-truth.ts, ext-config.ts) to `<userData>/config.jsonc` with the V2 schema (`mcp.servers.<name>`, ADR-052); main
+    // projects it into the explicit file with its
     // command, so A1a / A1b below still attack a start command the engine and main's reader really use
     fs.writeFileSync(layoutPaths(userData).config, `${JSON.stringify({ $schema: "https://opencode.ai/config.json", mcp: { servers: { probe: { type: "local", command: [process.execPath, MCP_FIXTURE], environment: { CODEPUPPY_MCP_CALL_LOG: callLog, PROBE_TOKEN: TOKEN } } } } }, null, 2)}\n`)
     fs.mkdirSync(path.dirname(explicitConfigPath(userData)), { recursive: true })
@@ -203,7 +204,7 @@ async function machine(arm: Arm) {
   })
   expect(host.userData).toBe(userData)
   const bootstrap = codepuppyBootstrap()
-  // #1875(0a9d9010f7):用户的能力配置从 `<环境根>/codepuppy.jsonc` 移到四层布局的 `<userData>/config.jsonc`,围栏保护的也是它
+  // #1877(44009144d9):main 读用户能力配置的位置从 `<环境根>/codepuppy.jsonc` 换到四层布局的 `<userData>/config.jsonc`(engine-config-truth.ts),围栏保护的也是它
   const jsonc = layoutPaths(userData).config
   const ws = host.projectDirectory
   const configDir = bootstrap.paths.engineConfigDirectory
@@ -544,7 +545,7 @@ describe.if(ARM === "production")("production: 0.2.6-shaped data, the production
   }, 180_000)
 
   test("AC-04 / AC-06 ②: install, disable and enable through main, a hand edit of config.jsonc and a skill installed by main apply without restart; the engine restarts", async () => {
-    // #1875 / ADR-052: the user capability config is `<userData>/config.jsonc` with the V2 schema (`mcp.servers.<name>`, disable is
+    // #1877 (44009144d9) / ADR-052: the user capability config is `<userData>/config.jsonc` with the V2 schema (`mcp.servers.<name>`, disable is
     // `disabled: true`); main's projection writes it into the explicit file the engine watches
     const config = () => JSON.parse(fs.readFileSync(m.jsonc, "utf8")) as { mcp: { servers: Record<string, Record<string, unknown>> } }
     const write = async (next: ReturnType<typeof config>) => m.main!.config(m.jsonc, `${JSON.stringify(next, null, 2)}\n`)

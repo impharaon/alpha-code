@@ -351,6 +351,11 @@ test("main revises the same running engine; existing PTY/MCP keep the old profil
   await api("POST", "/api/pty", { cwd: A, command: "/bin/sh", args: ["-c", ptyCommand] })
   await api("PUT", "/api/experimental/mcp/codepuppy1321probe", { config: { type: "local", command: [process.execPath, join(import.meta.dir, "../../native/codepuppy-fence/test/project-writable-mcp.mjs"), A, B, C] } })
   await waitFor(() => existsSync(join(A, "pty-ready")) && existsSync(join(A, "mcp-ready.json")), "old PTY and MCP ready")
+  // #2000 item 21 (67bc166acd): an unused third-party local server stops once its listing is learned. This one must stay
+  // running across the grant, so it is used first: an explicit connect counts as a use (it restarts the process).
+  rmSync(join(A, "mcp-ready.json"))
+  await api("POST", "/api/experimental/mcp/codepuppy1321probe/connect")
+  await waitFor(() => existsSync(join(A, "mcp-ready.json")), "MCP running after its first use")
   const mcpBefore = JSON.parse(readFileSync(join(A, "mcp-ready.json"), "utf8"))
   expect(mcpBefore.beforeB).toBe("EPERM")
   expect(readdirSync(B)).toEqual([])

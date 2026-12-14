@@ -299,3 +299,102 @@ describe("#1994 external import drawer", () => {
     expect(calls.converges).toEqual([["pkg_cand_a", "pkg_cand_b"]])
   })
 })
+
+// I-05:Codex 的 config.toml MCP、~/.codex/skills 与已装插件;Claude 独立的命令与助手;项目作用域同时列出项目里的同类来源。
+describe("I-05 more import sources", () => {
+  const home = () => path.join(tmp, "home")
+  const project = () => path.join(tmp, "work")
+  const write = (file: string, value: unknown) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, typeof value === "string" ? value : JSON.stringify(value))
+  }
+  const md = (frontmatter: string, body: string) => `---\n${frontmatter}\n---\n${body}\n`
+  const captureOf = (draft: ReturnType<typeof detectExternalSources>[number] | undefined) => {
+    if (!draft || !("capture" in draft.origin)) throw new Error("expected a captured source")
+    return draft.origin.capture
+  }
+  const text = (bytes: Uint8Array | undefined) => new TextDecoder().decode(bytes)
+
+  test("Codex config.toml: enabled MCP servers become one source; only that table is copied and literal credentials become secret needs", async () => {
+    // Table and key names from a real ~/.codex/config.toml; values are test values.
+    write(path.join(home(), ".codex", "config.toml"), [
+      'model = "gpt-5"', "", '[projects."/work"]', 'trust_level = "trusted"', "",
+      '[plugins."github@openai-curated"]', "enabled = false", "",
+      "[mcp_servers.playwright]", 'command = "npx"', 'args = ["@playwright/mcp@0.0.40"]', "",
+      "[mcp_servers.tide]", 'url = "https://mcp.example.com/mcp"', "", "[mcp_servers.tide.http_headers]", 'Authorization = "Bearer sk-live-456"', "",
+      "[mcp_servers.node_repl]", 'command = "node"', 'args = ["repl.js"]', 'env_vars = ["NODE_PATH"]', "startup_timeout_sec = 20", "",
+      "[mcp_servers.node_repl.env]", 'SEARCH_API_KEY = "sk-env-789"', "",
+      "[mcp_servers.computer-use]", 'command = "computer-use"', "enabled = false", "",
+    ].join("\n"))
+    const drafts = detectExternalSources(home(), "codex")
+    expect(drafts.map((draft) => draft.name)).toEqual(["playwright、tide、node_repl"])
+    const capture = captureOf(drafts[0])
+    const bytes = text(await capture.readFile(".mcp.json"))
+    for (const absent of ["gpt-5", "trusted", "github", "computer-use"]) expect(bytes).not.toContain(absent)
+    const { convertPluginTree } = await import("@codepuppy/kernel")
+    const converted = await convertPluginTree(capture)
+    expect(converted.package.provider).toBe("codex")
+    expect(converted.package.entries.map((entry) => entry.kind + ":" + entry.sourceName)).toEqual(["mcp:playwright", "mcp:tide", "mcp:node_repl"])
+    expect(converted.package.entries[2]).toMatchObject({ forwardEnvironment: [{ name: "NODE_PATH", source: "local" }], timeouts: { startupMs: 20_000 } })
+    expect(converted.package.secrets.map((need) => need.label).sort()).toEqual(["Authorization", "SEARCH_API_KEY"])
+    const published = text(converted.replacements.get(".mcp.json"))
+    expect(published).not.toContain("sk-live-456")
+    expect(published).not.toContain("sk-env-789")
+    expect([...converted.privateCredentials.values()].map(text).sort()).toEqual(["sk-env-789", "sk-live-456"])
+    write(path.join(home(), ".codex", "config.toml"), "[mcp_servers.broken\ncommand = 1\n")
+    expect(detectExternalSources(home(), "codex")).toEqual([])
+  })
+
+  test("Codex: ~/.codex/skills beside ~/.agents/skills (same name listed once, system skills skipped) and enabled plugins from the plugin cache", () => {
+    write(path.join(home(), ".agents", "skills", "lint", "SKILL.md"), md("name: lint\ndescription: l", "Lint."))
+    write(path.join(home(), ".codex", "skills", "lint", "SKILL.md"), md("name: lint\ndescription: l", "Lint."))
+    write(path.join(home(), ".codex", "skills", "review", "SKILL.md"), md("name: review\ndescription: r", "Review."))
+    write(path.join(home(), ".codex", "skills", ".system", "imagegen", "SKILL.md"), md("name: imagegen\ndescription: i", "Image."))
+    write(path.join(home(), ".codex", "config.toml"), '[plugins."github@openai-curated"]\nenabled = true\n\n[plugins."sentry@openai-curated"]\nenabled = false\n\n[plugins."gone@openai-curated"]\nenabled = true\n\n[plugins."../escape@openai-curated"]\nenabled = true\n')
+    // Real cache layout: ~/.codex/plugins/cache/<marketplace>/<plugin>/<version>/, sometimes beside a symlink to that version.
+    const github = path.join(home(), ".codex", "plugins", "cache", "openai-curated", "github", "0722921d")
+    write(path.join(github, ".codex-plugin", "plugin.json"), { name: "github" })
+    fs.symlinkSync(github, path.join(path.dirname(github), "latest"))
+    write(path.join(home(), ".codex", "plugins", "cache", "openai-curated", "sentry", "1.0.0", ".codex-plugin", "plugin.json"), { name: "sentry" })
+    expect(detectExternalSources(home(), "codex").map((draft) => [draft.name, "dir" in draft.origin ? draft.origin.dir : "captured"])).toEqual([
+      ["github", github],
+      ["lint", path.join(home(), ".agents", "skills", "lint")],
+      ["review", path.join(home(), ".codex", "skills", "review")],
+    ])
+  })
+
+  test("Claude: standalone ~/.claude/commands and ~/.claude/agents are one source each; a file that is an installed plugin's own is not listed again", async () => {
+    const plugin = path.join(home(), ".claude", "plugins", "cache", "official", "feature-dev", "1.0.0")
+    write(path.join(plugin, "commands", "feature-dev.md"), md("description: Feature", "Build it."))
+    write(path.join(home(), ".claude", "plugins", "installed_plugins.json"), { version: 2, plugins: { "feature-dev@claude-plugins-official": [{ scope: "user", installPath: plugin }] } })
+    write(path.join(home(), ".claude", "commands", "review.md"), md("description: Review", "Review the diff."))
+    write(path.join(home(), ".claude", "commands", "frontend", "component.md"), md("description: Component", "Make a component."))
+    fs.symlinkSync(path.join(plugin, "commands", "feature-dev.md"), path.join(home(), ".claude", "commands", "feature-dev.md"))
+    write(path.join(home(), ".claude", "agents", "writer.md"), md("name: writer\ndescription: Writes docs", "Write."))
+    const drafts = detectExternalSources(home(), "claude")
+    expect(drafts.map((draft) => draft.name)).toEqual(["feature-dev", "frontend/component、review", "writer"])
+    const { convertPluginTree } = await import("@codepuppy/kernel")
+    const commands = await convertPluginTree(captureOf(drafts[1]))
+    expect(commands.package.entries.map((entry) => entry.kind + ":" + entry.sourceName)).toEqual(["command:frontend/component", "command:review"])
+    const agents = await convertPluginTree(captureOf(drafts[2]))
+    expect(agents.package.entries.map((entry) => entry.kind + ":" + entry.sourceName)).toEqual(["agent:writer"])
+    expect(new Set([commands.package.name, agents.package.name]).size).toBe(2)
+  })
+
+  test("project scope also lists the project's own sources; a project skill wins over a same-named one in the home folder", () => {
+    write(path.join(home(), ".claude", "skills", "graphify", "SKILL.md"), md("name: graphify\ndescription: g", "Home."))
+    write(path.join(project(), ".claude", "skills", "graphify", "SKILL.md"), md("name: graphify\ndescription: g", "Project."))
+    write(path.join(project(), ".claude", "skills", "notes", "SKILL.md"), md("name: notes\ndescription: n", "Notes."))
+    write(path.join(project(), ".claude", "commands", "ship.md"), md("description: Ship", "Ship it."))
+    write(path.join(project(), ".claude", "agents", "editor.md"), md("name: editor\ndescription: Edits", "Edit."))
+    write(path.join(project(), ".mcp.json"), { mcpServers: { docs: { type: "http", url: "https://docs.example.com/mcp" } } })
+    write(path.join(project(), ".codex", "config.toml"), '[mcp_servers.local]\ncommand = "node"\nargs = ["x.js"]\n')
+    write(path.join(project(), ".agents", "skills", "proj-lint", "SKILL.md"), md("name: proj-lint\ndescription: p", "Lint."))
+    expect(detectExternalSources(home(), "claude").map((draft) => draft.name)).toEqual(["graphify"])
+    expect(detectExternalSources(home(), "codex")).toEqual([])
+    const claude = detectExternalSources(home(), "claude", project())
+    expect(claude.map((draft) => draft.name).sort()).toEqual(["docs", "editor", "graphify", "notes", "ship"])
+    expect(claude.find((draft) => draft.name === "graphify")?.origin).toEqual({ dir: path.join(project(), ".claude", "skills", "graphify") })
+    expect(detectExternalSources(home(), "codex", project()).map((draft) => draft.name).sort()).toEqual(["local", "proj-lint"])
+  })
+})

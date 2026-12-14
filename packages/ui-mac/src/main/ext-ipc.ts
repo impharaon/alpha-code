@@ -1342,7 +1342,7 @@ ipcMain.handle("extensions-discover-external-candidates", productHandler(async (
   const scope = isRecord(input) ? decodeExtensionScope(input.scope) : undefined
   if (!source || !scope) return []
   const scopeKey = scope.kind === "project" ? scopeKeyOf(scope.directory) : ""
-  const candidates = await discoverExternalCandidates(detectExternalSources(homedir(), source), {
+  const candidates = await discoverExternalCandidates(detectExternalSources(homedir(), source, scope.kind === "project" ? scope.directory : undefined), {
     prepare: async (origin) => {
       const prepared = await pluginSources.prepareCapture("dir" in origin ? await pluginSources.captureFolder(origin.dir) : origin.capture)
       if (prepared.kind !== "package") return

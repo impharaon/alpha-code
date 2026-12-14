@@ -347,6 +347,7 @@ test("unavailable consent transport returns a visible domain failure without lea
 // 词只取那一张表;在这个文件夹里不适用的 Git、已启用的、已隔离的(由隔离横幅说)都不出现。点过的动作在跑完前一直转圈。
 // owner 2026-12-09「这样改（推荐）」:需要登录的提醒不挂在每个会话顶上(定制中心与顶栏「问题」照旧;助手真用到它时那一步上有「登录」)。
 // Red on 169c8671c8: the session top showed 「Supabase 需要登录 登录」.
+// I-30:「登录失败」同一条规则 —— 不挂在会话顶上;「未能启用」照旧在。Red on a5e55c7785: 「Notion 登录失败登录」仍在顶上。
 test("the conversation lists each connector that needs attention once, with the word table's sentence and action; sign-in reminders stay out", async () => {
   const projection = (packageId: string, displayName: string, state: string, components: unknown[], surface?: "native") => ({
     v: 1, packageId, scopeKey: "", revision: 1, observedAt: 0, installed: true, enabled: true, operation: { kind: "idle" },
@@ -359,6 +360,8 @@ test("the conversation lists each connector that needs attention once, with the 
     projection("mcp:files", "Files", "authorized_disconnected", [mcp("files", { kind: "not_required" }, { kind: "disconnected", canReconnect: true })], "native"),
     projection("mcp:git", "Git", "inapplicable", [mcp("git", { kind: "not_required" }, { kind: "inapplicable", reason: "not_git_repo" })], "native"),
     projection("package:github", "GitHub", "enabled", [mcp("github", { kind: "authenticated" }, { kind: "connected", toolCount: 3 })]),
+    projection("package:notion", "Notion", "error", [mcp("notion", { kind: "client_config_error", code: "invalid_client", message: "client rejected" }, { kind: "not_applicable" })]),
+    projection("package:linear", "Linear", "error", [mcp("linear", { kind: "not_required" }, { kind: "not_applicable" })]),
   ]
   const reconnects: unknown[] = []
   let settle!: () => void
@@ -381,7 +384,7 @@ test("the conversation lists each connector that needs attention once, with the 
   const node = mount(() => solid.createComponent(ExtensionProblemNotices, { directory: "/work/app" }))
   await flush()
   const notices = [...node.querySelectorAll("[data-extension-problem]")]
-  expect(notices.map((notice) => notice.textContent), "需要登录的提醒仍挂在会话顶上").toEqual(["Files 工具未连接重连"])
+  expect(notices.map((notice) => notice.textContent), "需要登录 / 登录失败的提醒仍挂在会话顶上").toEqual(["Files 工具未连接重连", "Linear 未能启用查看"])
   expect(node.textContent).not.toContain("Git")
   expect(node.querySelector('[data-problem-action="authorize"]')).toBeNull()
   const reconnect = node.querySelector<HTMLButtonElement>('[data-problem-action="reconnect"]')!

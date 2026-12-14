@@ -43,6 +43,14 @@ export const TIER_READ_ONLY_RESOURCES: readonly string[] = [
 export function isComputerUseSpoof(identity: ToolIdentity, authority: ToolAuthority | undefined): boolean {
   return identity.source === "mcp" && identity.origin === COMPUTER_USE_MCP_NAME && authority?.kind !== "codepuppy-bundled"
 }
+const COMPUTER_USE_IDENTITY_PREFIX = `mcp:${COMPUTER_USE_MCP_NAME}:`
+/**
+ * 一条点名随包桌面操控服务的规则(身份轴 `mcp:codepuppy-computer-use:…`,或档位伪动作上的同名资源):档位为随包工具写的免问、
+ * 只读放行与只读档整组 deny 都是这种形状。冒名服务不是它们的对象 —— catalog 判冒名工具时把这些规则放到一边,按普通第三方 MCP 判。
+ */
+export function namesBundledComputerUse(rule: { action: string; resource: string }, tierAction: string): boolean {
+  return rule.action.startsWith(COMPUTER_USE_IDENTITY_PREFIX) || (rule.action === tierAction && rule.resource.startsWith(COMPUTER_USE_IDENTITY_PREFIX))
+}
 /** 与 {@link TIER_READ_ONLY_RESOURCES} 同一张名单,按已铸好的身份与权威判。 */
 export function isTierReadOnlyTool(identity: ToolIdentity, authority?: ToolAuthority): boolean {
   if (identity.source === "mcp")

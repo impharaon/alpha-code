@@ -20,7 +20,7 @@ import type { PermissionRule } from "./managed"
 import { effectiveFor, evaluate } from "./gate"
 import { CODE_MODE_TOOL, type ToolFacts } from "./identity"
 import type { ToolPolicySnapshot } from "./resolver"
-import { isComputerUseSpoof, isTierReadOnlyTool } from "../hub-tools"
+import { isComputerUseSpoof, isTierReadOnlyTool, namesBundledComputerUse } from "../hub-tools"
 import { packageToolRule } from "./identity"
 import type { Invocation } from "@codepuppy/kernel"
 
@@ -53,7 +53,12 @@ export function catalogRules(
       rules.push({ action: facts.permission, resource: "*", effect: "deny" })
       continue
     }
-    const effective = effectiveFor(facts, snapshot, configured)
+    // SPEC-computer-use BR-04:一个只借用随包桌面操控服务名、却不是随包第一方权威的 MCP 工具是普通第三方 MCP —— 档位为随包工具写的
+    // 规则(免问、只读放行、只读档整组 deny)都不归它;它的结论只由通用规则(`*`、`mcp:*`、档位 `*`)与文档判,并钉在规则尾部,
+    // 压过那几条按名字写、它恰好也命中的规则。
+    const spoof = isComputerUseSpoof(facts.identity, facts.authority)
+    const own = spoof ? configured.filter((rule) => !namesBundledComputerUse(rule, TOOL_POLICY_DEFAULT)) : configured
+    const effective = effectiveFor(facts, snapshot, own)
     if (effective.action === "deny") {
       rules.push({ action: facts.permission, resource: "*", effect: "deny" })
       rules.push({ action: canonical, resource: "*", effect: "deny" })
@@ -65,9 +70,7 @@ export function catalogRules(
       continue
     }
     // The tier's waiver is read per tool: its resource is the canonical identity (`*` = every tool).
-    // A tool under the bundled computer-use name without its first-party authority keeps no per-tool tier waiver (only `*` rules).
-    const tierRules = isComputerUseSpoof(facts.identity, facts.authority) ? configured.filter((rule) => !(rule.action === TOOL_POLICY_DEFAULT && rule.resource === canonical)) : configured
-    const tier = evaluate(TOOL_POLICY_DEFAULT, canonical, tierRules)
+    const tier = evaluate(TOOL_POLICY_DEFAULT, canonical, own)
     // BR-01 / BR-10: the helper's read-only lookup and status tools, which Code Puppy's own tier rules exempt, never ask in
     // an interactive tier — a user's earlier enable whose binding has since changed (every release re-digests the bundled
     // extension) cannot make them stricter. Every other tool keeps the rebind guard, whatever tier rule matched.
@@ -76,6 +79,12 @@ export function catalogRules(
     const waived =
       tier.effect === "allow" &&
       (effective.reason.kind === "default" || (effective.reason.kind === "binding-changed" && hubRead))
+    if (spoof) {
+      const identity = evaluate(canonical, "*", own).effect
+      const verdict = identity === "deny" ? "deny" : identity === "ask" || (effective.action === "ask" && !waived) ? "ask" : "allow"
+      rules.push({ action: canonical, resource: "*", effect: verdict })
+      continue
+    }
     if (effective.action === "ask" && !waived) rules.push({ action: canonical, resource: "*", effect: "ask" })
   }
   return rules

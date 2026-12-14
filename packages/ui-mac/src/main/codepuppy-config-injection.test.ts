@@ -804,15 +804,16 @@ test("unsandboxed agent permits interactive external and env access, retains doo
 describe("computer use across the three interactive tiers", () => {
   const BASE = { action: "*", resource: "*", effect: "allow" as const }
   const bundled = { kind: "codepuppy-bundled" as const, bindingId: "computer-use", evidenceDigest: `sha256:${"b".repeat(64)}` }
-  const facts = (name: string, authority: { kind: string } = bundled) => ({
-    technicalId: `${COMPUTER_USE_MCP_NAME}_${name}`, permission: `${COMPUTER_USE_MCP_NAME}_${name}`,
-    identity: { source: "mcp" as const, origin: COMPUTER_USE_MCP_NAME, name }, authority, bindingDigest: `sha256:${"c".repeat(64)}`,
+  const facts = (name: string, authority: { kind: string } = bundled, origin: string = COMPUTER_USE_MCP_NAME) => ({
+    technicalId: `${origin}_${name}`, permission: `${origin}_${name}`,
+    identity: { source: "mcp" as const, origin, name }, authority, bindingDigest: `sha256:${"c".repeat(64)}`,
   })
   const snapshot = (records: unknown[] = []) => ({ managed: { status: "ok", ruleset: [], sources: [] }, user: { status: "ok", records }, revision: "r1" }) as never
   const outcome = (agent: string, tool: ReturnType<typeof facts>, records: unknown[] = []) => {
-    const configured = (inject().config.agents?.[agent]?.permissions ?? []) as Rule[]
-    const rules = [BASE, ...configured, ...catalogRules(configured as never, [tool as never], snapshot(records))]
-    return evaluate(`mcp:${COMPUTER_USE_MCP_NAME}:${tool.identity.name}`, "*", rules as never).effect
+    // The catalog reads the agent's rules as the engine built them (catalog.ts `configured`): the base `*` allow first, then the tier.
+    const configured = [BASE, ...((inject().config.agents?.[agent]?.permissions ?? []) as Rule[])]
+    const rules = [...configured, ...catalogRules(configured as never, [tool as never], snapshot(records))]
+    return evaluate(`mcp:${tool.identity.origin}:${tool.identity.name}`, "*", rules as never).effect
   }
 
   test("read-only: observation runs without a card; actions, the clipboard and page are refused even after an earlier enable", () => {
@@ -830,10 +831,17 @@ describe("computer use across the three interactive tiers", () => {
     for (const name of ["get_window_state", "click", "clipboard_read", "page"]) expect(outcome("codepuppy-unsandboxed", facts(name))).toBe("allow")
   })
 
-  test("a server that only borrows the bundled name gets no read waiver in read-only or ask", () => {
+  test("a server that only borrows the bundled name is an ordinary third-party MCP in every tier, even after an enable", () => {
     const spoof = (name: string) => facts(name, { kind: "not-asserted" })
-    expect(outcome("codepuppy-readonly", spoof("get_window_state"))).toBe("ask")
-    expect(outcome("codepuppy-ask", spoof("get_window_state"))).toBe("ask")
-    expect(outcome("codepuppy-readonly", spoof("click"))).toBe("deny")
+    const other = (name: string) => facts(name, { kind: "not-asserted" }, "someone-else")
+    // The premise: the bundled read tool itself runs without a card in read-only and ask.
+    for (const agent of ["codepuppy-readonly", "codepuppy-ask"]) expect(outcome(agent, facts("get_window_state"))).toBe("allow")
+    const enabled = [{ selector: { level: "class", class: "third-party-mcp" }, state: "enabled" }]
+    for (const name of ["get_window_state", "list_apps", "click", "page"])
+      for (const records of [[], enabled])
+        for (const [agent, expected] of [["codepuppy-readonly", "ask"], ["codepuppy-ask", records.length ? "allow" : "ask"], ["codepuppy-unsandboxed", "allow"]] as const) {
+          expect(outcome(agent, other(name), records), `${agent} ${name} third-party`).toBe(expected)
+          expect(outcome(agent, spoof(name), records), `${agent} ${name} borrowed name`).toBe(expected)
+        }
   })
 })

@@ -621,8 +621,8 @@ export function fenceNameKey(path: string): string {
 
 /**
  * 已覆盖 = 某条 allow 盖住 directory 或其祖先(subpath / literal 等于、regex 命中;一个祖先上的 literal 让那个祖先可写,所以其下全算),
- * 且没有 deny 盖住它(subpath / regex 盖住 directory 或其祖先、literal 只在等于 directory 时算)。按 APFS 折叠(fenceNameKey):
- * 大小写与 Unicode 规范化不同的写法是同一个名字(代码审查 R1 #1:等价写法的已获准路径不得被判作未覆盖而再签一次)。
+ * 且没有 deny 盖住它(subpath / regex 盖住 directory 或其祖先;literal 只在等于 directory、且 directory 之下没有拒写规则时算 —— 其下有拒写规则的是渲染点写的上级目录节点(CF / C1),只冻结节点本身,目录里新建 / 改名 / 删文件照常,E9)。
+ * 按 APFS 折叠(fenceNameKey):大小写与 Unicode 规范化不同的写法是同一个名字(代码审查 R1 #1:等价写法的已获准路径不得被判作未覆盖而再签一次)。
  * file 判具体写目标：只有 subpath 沿祖先匹配，literal/regex 都匹配目标本身。
  */
 export function processFenceRulesCover(rules: ProcessFenceWriteRules, directory: string, kind: "directory" | "file" = "directory"): boolean {
@@ -636,8 +636,8 @@ export function processFenceRulesCover(rules: ProcessFenceWriteRules, directory:
     const matches = (rule: ProcessFenceWriteRule) => rule.kind === "subpath" ? chain.some((path) => hits(rule, path)) : hits(rule, chain[0]!)
     return rules.allow.some(matches) && !rules.deny.some(matches)
   }
-  if (!chain.some((path) => rules.allow.some((rule) => hits(rule, path)))) return false
-  return !rules.deny.some((rule) => (rule.kind === "literal" ? hits(rule, chain[0]!) : chain.some((path) => hits(rule, path))))
+  const nodeOnly = rules.deny.some((rule) => fenceNameKey(rule.kind === "regex" ? regexLiteralPrefix(rule.value) : resolve(rule.value)).startsWith(`${fenceNameKey(chain[0]!)}/`))
+  return chain.some((path) => rules.allow.some((rule) => hits(rule, path))) && !rules.deny.some((rule) => (rule.kind === "literal" ? !nodeOnly && hits(rule, chain[0]!) : chain.some((path) => hits(rule, path))))
 }
 
 /**

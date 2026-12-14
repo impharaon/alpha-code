@@ -606,21 +606,41 @@ describe("签发判定的唯一来源:本代 apply 的 profile 解析回写规�
     expect(processFenceWriteRules(`${profile}(allow file-read* (subpath "/x"))\n(deny file-read-data (literal "/y"))\n`)).toEqual(processFenceWriteRules(profile))
   })
 
-  test("覆盖判定:在 allow 下、且不在任何 deny 下才算覆盖;subpath / regex deny 盖住目录或其祖先,literal deny 只在等于目录时算;大小写折叠", () => {
+  test("覆盖判定:在 allow 下、且不在任何 deny 下才算覆盖;subpath / regex deny 盖住目录或其祖先,literal deny 等于目录时算 —— 除非目录下还有拒写规则(上级目录节点只冻结节点本身);大小写折叠", () => {
     const rules = processFenceWriteRules(renderProcessFenceProfile(base))
     // Inside an allow root (any depth, any letter case) or under a regex row ⇒ covered; a sibling sharing a prefix ⇒ not.
-    for (const covered of ["/Users/alpha/code-puppy", "/Users/alpha/code-puppy/deep/x", "/USERS/ALPHA/CODE-PUPPY/x", "/private/tmp/p", "/Users/alpha/.zsh_history-dir/p", `${USER_DATA}/uv-cache`])
+    // userData itself sits under W3 and is frozen only as an ancestor node of the protected rows (上级目录节点) ⇒ covered.
+    for (const covered of ["/Users/alpha/code-puppy", "/Users/alpha/code-puppy/deep/x", "/USERS/ALPHA/CODE-PUPPY/x", "/private/tmp/p", "/Users/alpha/.zsh_history-dir/p", `${USER_DATA}/uv-cache`, USER_DATA])
       expect(processFenceRulesCover(rules, covered), covered).toBe(true)
     for (const outside of ["/Users/alpha/code-puppy2", "/Users/alpha/proj", "/Users/alpha", "/tmp/p", "/Users/alpha/Library/Application Support"])
       expect(processFenceRulesCover(rules, outside), outside).toBe(false)
-    // 受保护位置与其内(W3 罩着 userData,受保护集把其中几处拿回来);userData 本身被 literal 冻结 ⇒ 不算覆盖(多签一次,X1 盖不过受保护集)
-    for (const denied of [`${USER_DATA}/state/engine`, `${USER_DATA}/state/engine/x`, `${USER_DATA}/STATE/engine/a`, `${USER_DATA}/state/ui/default.dat`, USER_DATA])
+    // 受保护位置与其内(W3 罩着 userData,受保护集把其中几处拿回来)
+    for (const denied of [`${USER_DATA}/state/engine`, `${USER_DATA}/state/engine/x`, `${USER_DATA}/STATE/engine/a`, `${USER_DATA}/state/ui/default.dat`])
       expect(processFenceRulesCover(rules, denied), denied).toBe(false)
+    // E9 (SPEC #1735 §6, project-writable.engine.cases.ts): approving the folder that contains a protected config location. The
+    // granted profile puts the folder under W1; the CF ancestor block freezes only the folder node, so writes inside it are allowed
+    // (covered), while the protected location inside the same ancestor stays refused (not covered). The node itself, judged as a
+    // write target, is still frozen.
+    const container = `${HOME}/user-config`
+    const e9 = processFenceWriteRules(renderProcessFenceProfile({ ...base, workspaces: [...base.workspaces, container], configFence: [...CF, { kind: "subpath", path: join(container, "opencode") }] }))
+    expect(e9.deny).toContainEqual({ kind: "literal", value: container })
+    for (const [directory, kind, covered] of [
+      [container, "directory", true],
+      [join(container, "other-app"), "directory", true],
+      [join(container, "opencode"), "directory", false],
+      [join(container, "opencode", "plugin"), "directory", false],
+      [container, "file", false],
+    ] as const)
+      expect(processFenceRulesCover(e9, directory, kind), `${kind} ${directory}`).toBe(covered)
     // A literal on an ancestor makes that ancestor writable, so everything below it counts as covered — an allow literal.
     expect(processFenceRulesCover({ allow: [{ kind: "literal", value: "/Users/alpha/p" }], deny: [] }, "/Users/alpha/p/q")).toBe(true)
     // …while a literal deny freezes only the node itself
     expect(processFenceRulesCover({ allow: [{ kind: "subpath", value: "/a" }], deny: [{ kind: "literal", value: "/a/b" }] }, "/a/b/c")).toBe(true)
+    // A literal deny with no deny rule below it stands for a file or a link ⇒ the path is not covered; one that freezes an
+    // ancestor of a deny rule (an 上级目录节点) ⇒ covered, the rule below it is not.
     expect(processFenceRulesCover({ allow: [{ kind: "subpath", value: "/a" }], deny: [{ kind: "literal", value: "/a/b" }] }, "/a/b")).toBe(false)
+    for (const [directory, covered] of [["/a/b", true], ["/a/b/c", false], ["/A/B/C/d", false]] as const)
+      expect(processFenceRulesCover({ allow: [{ kind: "subpath", value: "/a" }], deny: [{ kind: "subpath", value: "/a/b/c" }, { kind: "literal", value: "/a/b" }] }, directory), directory).toBe(covered)
     expect(processFenceRulesCover({ allow: [], deny: [] }, "/a")).toBe(false)
     // APFS treats another letter case and another Unicode normalization as the same name (code review R1 #1): an NFD
     // spelling of an NFC root — or the reverse, or either in another case — is that root, on the allow and the deny side.

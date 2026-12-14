@@ -837,9 +837,10 @@ describeDarwin("planProcessFence", () => {
     expect(rules.deny).toContainEqual({ kind: "literal", value: `${HOME}/proj-a/conf/cp.env` })
     expect(processFenceRulesCover(rules, `${HOME}/proj-a/conf/other`)).toBe(true)
     expect(processFenceRulesCover(rules, `${HOME}/proj-a/src`)).toBe(true)
-    // 路径上的目录节点本身(运行期放行按既有上级目录节点处理:走签发路径)
-    expect(processFenceRulesCover(rules, `${HOME}/proj-a/conf`)).toBe(false)
-    expect(processFenceRulesCover(rules, `${HOME}/proj-a`)).toBe(false)
+    // 路径上的目录节点本身:只冻结节点,里面照常可写 ⇒ 已覆盖(E9,不再签一次必然失败的批准);那份文件本身照旧被拒
+    expect(processFenceRulesCover(rules, `${HOME}/proj-a/conf`)).toBe(true)
+    expect(processFenceRulesCover(rules, `${HOME}/proj-a`)).toBe(true)
+    expect(processFenceRulesCover(rules, `${HOME}/proj-a/conf/cp.env`, "file")).toBe(false)
   })
 
   test("修订 2 A:一个来源 —— 计划器与主进程读的是同一份:相对路径按主进程当前目录解析,loadCodePuppySecrets 读的正是 userEnvFile 给的那份", () => {
@@ -868,7 +869,7 @@ describeDarwin("planProcessFence", () => {
   })
 
   // 实现期修订 2 B:上级目录节点沿真实路径与配置路径(未解析)各算一遍 —— 配置路径上住在项目里的软链节点与它上面的项目文件夹也冻结
-  test("修订 2 B:XDG_CONFIG_HOME 是项目里的软链 ⇒ 链节点本身与它上面的项目文件夹进上级目录块;规则只有真实路径;项目本身照常可写,只是走签发路径", () => {
+  test("修订 2 B:XDG_CONFIG_HOME 是项目里的软链 ⇒ 链节点本身与它上面的项目文件夹进上级目录块;规则只有真实路径;项目本身照常可写,覆盖判定算已覆盖(E9)", () => {
     const link = `${HOME}/proj-a/cfglink`
     const realpath = (p: string) => (p === link || p.startsWith(`${link}/`) ? `${HOME}/real-cfg${p.slice(link.length)}` : p)
     const h = harness({ realpath })
@@ -884,8 +885,10 @@ describeDarwin("planProcessFence", () => {
     expect(rules.deny.filter((rule) => rule.value.startsWith(`${link}/`))).toEqual([])
     expect(new Set(rules.deny.map((rule) => `${rule.kind}:${rule.value}`)).size).toBe(rules.deny.length)
     expect(plan.workspaces).toContain(`${HOME}/proj-a`)
-    expect(processFenceRulesCover(rules, `${HOME}/proj-a`)).toBe(false)
+    expect(processFenceRulesCover(rules, `${HOME}/proj-a`)).toBe(true)
     expect(processFenceRulesCover(rules, `${HOME}/proj-a/src`)).toBe(true)
+    // 链节点本身之下没有拒写规则 ⇒ 照旧不算覆盖
+    expect(processFenceRulesCover(rules, link)).toBe(false)
     expect(plan.configFenceRoots).toContain(`${HOME}/real-cfg/opencode`)
   })
 

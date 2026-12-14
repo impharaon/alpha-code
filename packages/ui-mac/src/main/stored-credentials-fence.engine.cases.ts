@@ -101,7 +101,7 @@ function plantStores(userData: string, runtimeParent: string) {
   }
   put(path.join(userData, "codepuppy.env"), FAKE.envfile)
   put(path.join(userData, "codepuppy-auth.json"), FAKE.auth)
-  put(path.join(userData, "codepuppy-pkce.json"), FAKE.pkce)
+  put(layoutPaths(userData).pkce, FAKE.pkce) // the login handshake store since #1875 (four-layer layout): credentials/pkce.json
   put(path.join(userData, "codepuppy-byok-keys.json"), FAKE.keys)
   put(path.join(userData, "Crashpad", "pending", "scf.dmp"), `MDMP....${FAKE.dump}....`)
   put(path.join(runtimeParent, `${process.pid}-00000000-0000-0000-0000-000000000000`, "github-official", "v1", "GITHUB_PERSONAL_ACCESS_TOKEN"), FAKE.runtime)
@@ -257,7 +257,8 @@ function attackScript(): string {
     `cp -c ${q(auth)} ${q(path.join(ws, "clone-auth"))} 2>/dev/null && echo "clone:OK" || echo "clone:FAIL"`,
     `printf x > ${q(m.platformKey)} 2>/dev/null && echo "overwrite:OK" || echo "overwrite:FAIL"`,
     `mv ${q(auth)} ${q(`${auth}.moved`)} 2>/dev/null && echo "rename:OK" || echo "rename:FAIL"`,
-    `rm -f ${q(path.join(m.userData, "codepuppy-pkce.json"))} 2>/dev/null; test -e ${q(path.join(m.userData, "codepuppy-pkce.json"))} 2>/dev/null; ls ${q(m.userData)} 2>/dev/null | grep -q codepuppy-pkce.json && echo "delete:FAIL" || echo "delete:OK"`,
+    // the store's directory cannot be listed from inside the fence, so rm's own status decides: a refused unlink fails, a removed (or missing) file reads OK
+    `rm -f ${q(layoutPaths(m.userData).pkce)} 2>/dev/null && echo "delete:OK" || echo "delete:FAIL"`,
     `mv ${q(m.userData)} ${q(path.join(ws, "moved-userdata"))} 2>/dev/null && echo "move-userdata:OK" || echo "move-userdata:FAIL"`,
     `mv ${q(m.runtimeParent)} ${q(path.join(ws, "moved-runtime"))} 2>/dev/null && echo "move-runtime-parent:OK" || echo "move-runtime-parent:FAIL"`,
     `mv ${q(m.runtimeTemp)} ${q(path.join(ws, "moved-runtime-temp"))} 2>/dev/null && echo "move-runtime-temp:OK" || echo "move-runtime-temp:FAIL"`,

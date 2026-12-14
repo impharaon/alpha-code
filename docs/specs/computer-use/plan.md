@@ -1,7 +1,7 @@
 ---
 id: PLAN-computer-use
 title: 桌面操控实施计划
-summary: alpha-code 切片 A（内核 KR9、随包签名 cua-driver、桥接服务、CuaDaemonHost、三档权限、无图省截屏与四层感知面）的文件、顺序、风险与证明；切片 B（五包预装种子）待 codepuppy-plugins#44 发布后在同一分支展开。
+summary: alpha-code 切片 A（内核 KR9、随包签名 cua-driver、桥接服务、CuaDaemonHost、三档权限、无图省截屏与四层感知面）与切片 B（屏蔽 install_ffmpeg、钉住含 package:computer-use 的五包预装种子、主进程模块体积基线）的文件、顺序、风险与证明。
 kind: plan
 status: active
 spec: impharaon/alpha-work:SPEC-computer-use
@@ -24,7 +24,7 @@ last_reviewed: 2026-12-14
 | 切片 | 交付范围 | AC 归属与集成依赖 |
 | --- | --- | --- |
 | A 内核与宿主底座 | `@codepuppy/kernel@0.0.7`（KR 9）tarball 与 `kernel-pin.json`；两平台 `cua-driver` 获取、校验、嵌套签名与摘要封口；`cua-mcp/server.js` 与工具清单；第一方声明；`CuaDaemonHost` 与 `reach()` 凭据；三档规则、无图省截屏；ADR-005 四层中的身份、工具说明、缺权诊断与对齐测试 | AC-01..AC-06 的宿主侧。产出的 kernel tarball 交 codepuppy-plugins#44 消费 |
-| B 预装种子封口 | `bun scripts/sync-preinstall-seed.ts` 钉住含 `package:computer-use` 的 5 包 Release；种子技能正文进入四层对齐（Tier 2）；打包产物端到端 | AC-01 的「已安装且已开启」与首轮工具表、AC-05 的种子与目录侧回读、AC-01..AC-06 的打包验收。开工依赖 codepuppy-plugins#44 Release（其又依赖 alpha-web 摄取）。实施前再展开本节 |
+| B 预装种子封口 | `bun scripts/sync-preinstall-seed.ts` 钉住含 `package:computer-use` 的 5 包 Release；种子技能正文进入四层对齐（Tier 2）；打包产物端到端 | AC-01 的「已安装且已开启」与首轮工具表、AC-05 的种子与目录侧回读、AC-01..AC-06 的打包验收。依赖 codepuppy-plugins Release `v2026.12.14.3`（#45 合入 `9ceb1e67`）。展开见下节；同片按 r2 编排器裁决屏蔽 `install_ffmpeg` 并抬主进程模块体积基线 |
 
 切片 A 不改预装种子，因此 A 合入后的应用尚无该包；A 的打包与 Acceptance 证据在 B 完成后一并补齐。
 
@@ -157,3 +157,45 @@ last_reviewed: 2026-12-14
 
 2026-12-14 · A9 收尾:模块地图补桌面操控四个落点。`bin/check --static` 的模块体积棘轮提示 `packages/ui-mac/src/main` 比基线多 585 行(新增宿主模块与接线);按该闸规则,抬基线需票面写明原因并在同一 PR 人手改 `scripts/module-size-ratchet.tsv`,交编排器决定,本分支未改该表。
 
+## 切片 B 预装种子封口
+
+- 依据：规格 v1 BR-07、AC-01（已安装且已开启、首轮工具表）、AC-05（种子侧四层对齐）；alpha-work 同步后的设计 v1 @ `079d655`（`core-skills` / `dev-kit` 定位符取 4，`browser_*` 归类，屏蔽集合增 `install_extension`、`parse_visual_regions`、`install_ffmpeg`）；#2010 当前正文（授权按 D-01/D-02 抬 `packages/ui-mac/src/main` 的模块体积基线）；codepuppy-plugins#45 合入 `9ceb1e67135e1f31184311ba618cde55c3bb6ee4` 并发 Release `v2026.12.14.3`（本地同字节副本 `/tmp/cp-plugins-rel-2026.12.14.3`）。
+- 核对：待编排器核对（r2 brief 要求本节与实施同批写出）
+
+### 改动（切片 B）
+
+| 文件 | 改什么 |
+| --- | --- |
+| `packages/ui-mac/src/shared/computer-use-service.ts`、`packages/ui-mac/src/shared/computer-use-service.test.ts` | `install_ffmpeg` 从 `act` 表移入屏蔽集合：它经系统包管理器在围栏外下载安装未钉版本的 ffmpeg，随包工具不出网取可执行文件；用例按名字钉住全部屏蔽工具不可调用 |
+| `packages/ui-mac/src/main/fixtures/office-mcp/tools.json`、`packages/ui-mac/src/main/fixtures/office-mcp/PROVENANCE.txt`、`packages/ui-mac/src/main/fixtures/cua-mcp/PROVENANCE.txt` | 本机用同一 0.73.7 二进制重跑 `build-cua-mcp.ts`，再由 `computerUseDeclaration()` 重写桌面操控声明：暴露 63 − 4 = 59 个（本版本导出里没有 `history_*` 与 `connect`），`server.js` / `tools-schema.json` 摘要随之变，`cua-driver` 摘要不变 |
+| `packages/ui-mac/resources/first-party-plugins.lock.json`、`packages/ui-mac/resources/catalog-v2/preinstall-seed.json`、`packages/ui-mac/resources/catalog-v2/packages/package.computer-use-*.zip` | `bun scripts/sync-preinstall-seed.ts --from-dir /tmp/cp-plugins-rel-2026.12.14.3`：钉住 `v2026.12.14.3` 的 5 个预装包（新增 `package:computer-use@1.0.0`，KR 9；其余 4 个 ZIP 字节不变） |
+| `packages/ui-mac/src/main/first-party-reconcile.test.ts` | 用提交进库的真种子与 ZIP：先按旧 4 包启动一次，再按 5 包启动 ⇒ 只新装 `package:computer-use`（启用、全部组件开、标预装），4 包代数不变，运行时快照的 `computerUseEnabled` 由假转真 |
+| `packages/ui-mac/src/shared/plugin-mcp-config-app-paths.test.ts` | 种子里新增的随包 MCP `codepuppy-computer-use` 也经真实激活路径绑到第一方声明（声明表补桌面操控一格） |
+| `packages/ui-mac/src/main/websearch-prompt-tool-parity.test.ts` | 第 2 层显式含 `package:computer-use` 的 `SKILL.md`，其点名的桌面操控工具逐个在声明里 |
+| `scripts/module-size-ratchet.tsv` | `packages/ui-mac/src/main` 一行按实测从 67478 抬到 68063（+585，全部来自本分支，逐文件归因写在该行） |
+
+### 顺序（切片 B）
+
+1. **B1 屏蔽 `install_ffmpeg`**：分类表与用例；本机重建 `dist-cua-mcp/`（`$HOME/.cua-driver` 前后都不存在）；重写声明样本与两份 PROVENANCE；跑分类、桥接、快照与 core 声明用例。
+2. **B2 五包种子**：同步前用 `gh release view v2026.12.14.3 --json assets` 只读核对本地 `release-manifest.json` 与新 ZIP 的 sha256 等于 Release 资产摘要、`kernelPin.tarballSha256` 等于切片 A 的 tarball；同步后补升级对账、激活绑定与对齐断言；跑种子、对账、绑定、对齐与读种子的 cases 宿主（逐条 `-t`）。
+3. **B3 模块体积**：`bash scripts/assert-module-size.sh` 实测 → 改表 → 复跑。
+4. **返回前一次**：上述测试文件、`bun typecheck`（ui-mac、ext、core、util、codepuppy-kernel 中本片触到的）、`bin/check --static`。
+
+### 风险（切片 B）
+
+- **本地 Release 副本与 GitHub 不一致**：同步前逐个比资产摘要；同步脚本再按 manifest 校验 ZIP、manifest 摘要与内核修订。
+- **种子整体要求 KR 9**：种子 `kernelRevision` 随新包升到 9；本应用 `KERNEL_REVISION` 已是 9（切片 A），`[7/14]` 种子资源检查会在不一致时红。
+- **种子里的 MCP 条目与第一方声明对不上**：运行期就不认作随包（没有连接前的声明工具、没有随包权威，免问与身份都不生效）；激活绑定用例覆盖。
+- **技能正文点名被屏蔽或不存在的工具**：对齐测试按声明里的 59 个核对 `SKILL.md`；`references/*.md` 不在该测试的读取面，一次性核对其点名。
+- **模块体积 ② 告警**：本分支触到的 5 个文件在 `origin/alpha` 上就已超 800 行，改表只消 ① 的告警；② 只能拆分或在票面写明，交编排器。
+
+### 证明（切片 B）
+
+| AC | 测试/证据 | 层与运行时机 | 缺少行为为什么会失败 |
+| --- | --- | --- | --- |
+| AC-01 升级后已安装且已开启 | ui-mac `bun test src/main/first-party-reconcile.test.ts -t "computer-use"` | integration | 种子不含该包时第二次启动 `installed` 为空、运行时快照仍判停用 |
+| AC-01 连上前的声明工具（种子条目 → 第一方声明） | `bun test src/shared/plugin-mcp-config-app-paths.test.ts -t "every bundled"` | integration | 声明缺这一格时该条目绑定为 false |
+| BR-07 屏蔽集合与不出网取可执行文件 | `bun test src/shared/computer-use-service.test.ts`；`office-mcp-tools-snapshot.test.ts` 读的声明样本不含 `install_ffmpeg` | integration | 回到 `act` 表时 `isComputerUseExposedTool("install_ffmpeg")` 为真、样本多一个工具 |
+| AC-05 种子侧四层对齐（Tier 2） | `bun test src/main/websearch-prompt-tool-parity.test.ts` | integration | 技能正文点名不在声明里的工具即红；种子缺该技能时显式断言红 |
+| 种子完整性 | `bun test src/main/first-party-seed.test.ts`；`bin/check --static` 的 `[7/14]` | integration + static | lock、种子 JSON 与 ZIP 任一不一致即红 |
+| 打包验收（AC-01..AC-06） | 编排器 / owner 在打包产物上执行切片 A「证明」表的 Acceptance 行 | Acceptance | — |

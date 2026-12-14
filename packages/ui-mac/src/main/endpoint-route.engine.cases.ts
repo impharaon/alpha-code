@@ -59,6 +59,7 @@ mock.module("./network-egress-proxy", () => ({ startEgressPolicyProxy: async (de
 } }))
 const { initCodePuppyEnvironment } = await import("./codepuppy-environment")
 const { initEndpoints, currentRoute, relayConfigured, noteRelayFailureSignal } = await import("./codepuppy-endpoints")
+const { setMainOutboundFetch } = await import("./main-outbound")
 const { spawnLocalServer } = await import("./server")
 const { creditDanglingSweepForSpawn } = await import("./dangling-sweep-latch")
 const { syncSecretFiles } = await import("./codepuppy-secret-files")
@@ -168,6 +169,16 @@ async function startFixture(label: string, options: { directOnly?: boolean; look
     // dial maps fixture hosts to loopback; no production hostname reaches DNS.
     return originalFetch(input, { ...init, proxy: `http://127.0.0.1:${proxy!.port}`, tls: { rejectUnauthorized: false } })
   }) as typeof fetch
+  // Main's health probe takes main's own transport (production: Electron's net), never the engine's policy proxy, which since
+  // #1897 refuses the cloud host. Only the fixture's host-to-loopback mapping is shared.
+  setMainOutboundFetch((async (input: Request | string | URL, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : String(input))
+    const port = dialPorts.get(url.hostname)
+    if (!port) throw new Error("nonfixture network refused")
+    if (url.pathname === "/health") probes++
+    log("main.fetch.start", { host: url.hostname, path: url.pathname })
+    return originalFetch(`https://127.0.0.1:${port}${url.pathname}${url.search}`, { ...init, tls: { rejectUnauthorized: false } })
+  }) as typeof fetch)
   fs.mkdirSync(userData)
   fs.writeFileSync(path.join(userData, "settings.json"), JSON.stringify({ v: 1 }))
   writeLayerFile(layoutPaths(userData).discoveredEndpoints, JSON.stringify({ schema_version: 1, ...CODEPUPPY_ENDPOINTS, ...(options.directOnly ? {} : preferred) }))

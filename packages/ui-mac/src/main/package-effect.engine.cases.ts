@@ -29,6 +29,7 @@ import { packageAfterCommit, packageScope } from "./packages-store/packages"
 import { createManagedMcpConvergence, managedMcpNamesOf } from "./package-mcp-activation"
 import { uninstallPackageV1 } from "./ext-package-uninstall"
 import { NEUTRALIZED_MCP_SERVER } from "./mcp-default-deny"
+import { resolveVerifiedPackageV1 } from "./package-installability"
 import type { EngineConnection } from "./engine-authorization"
 import { writeFactoryConfig, writeUserEngineConfig, watchExplicitSources } from "./engine-explicit-config"
 import { credentialsPublished } from "./sidecar-credentials"
@@ -298,8 +299,9 @@ test("catalog item is usable only in project A and leaves both projects' config 
   const native: PlannerDeps = {
     ...h.planner,
     resolveEntry: async (id) => id === entry.id ? { entry, channel: "bundled", catalogVersion: entry.version! } : null,
-    resolvePackage: unexpected,
-    root: () => h.root, userDataPath: h.userData, loadVerifiedCatalog: async () => ({ source: "bundled", catalog: catalogFixture() }),
+    // Re-enabling a catalog package re-verifies it against the same verified catalog (ext-ipc resolvePackage).
+    resolvePackage: async (id, version) => ({ ...resolveVerifiedPackageV1(catalogFixture(), id, version), channel: "bundled" as const }),
+    root: () => h.root, userDataPath: h.userData, loadVerifiedCatalog: async () => ({ source: "bundled", catalog: catalogFixture(), snapshotDigest: "a".repeat(64) }),
 
   }
   const apply = h.apply

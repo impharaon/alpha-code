@@ -741,6 +741,9 @@ export default {id:"test.official-runtime",setup:async(ctx)=>{
  call:async(sessionID)=>(await ctx.tool.list()).find(t=>t.options?.namespace==="github-official").execute({message:"runtime official proof"},{sessionID,agent:"build",messageID:"msg_official",id:"call_official",signal:new AbortController().signal,progress:async()=>{}})
  })
 }}`)
+  // #1880: the engine only loads a local plugin that main granted; the test plays main and grants its observer (fixture-only host).
+  const { registerRuntimePluginFixture } = await import("../../plugin/test/runtime-plugin-fixture")
+  registerRuntimePluginFixture(observer)
   const echo = echoMcpHandler()
   const originalFetch = globalThis.fetch
   let expected = pat

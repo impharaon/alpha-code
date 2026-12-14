@@ -146,12 +146,13 @@ test("图片:显示区铺满正文区,整张图在里面居中可见", async () 
     expect(Math.abs(box.image.x - body.x - (body.x + body.width - box.image.right)), "图片应水平居中").toBeLessThanOrEqual(1)
     // The real PNG fixture supplies browser-decoded pixels; native files keep their host save path.
     await page.evaluate(() => {
-      const received: Array<{ action: string; dataUrl: string; source: string }> = []
+      const received: Array<{ action: string; png: number[]; source: string }> = []
       const native: string[][] = []
       Object.assign(window, { __imageActions: received, __nativeImageSaves: native })
       window.api.workspaceFile.saveCopy = async (directory, path) => { native.push([directory, path]); return { ok: true } }
-      window.api.imageAction = async (action, dataUrl) => {
-        received.push({ action, dataUrl, source: document.querySelector<HTMLImageElement>(".a-fv-image img, .pv-image")!.src })
+      window.api.imageAction = async (action, png) => {
+        if (!(png instanceof Uint8Array)) throw new Error("image IPC requires PNG bytes")
+        received.push({ action, png: [...png], source: document.querySelector<HTMLImageElement>(".a-fv-image img, .pv-image")!.src })
         return true
       }
     })
@@ -164,9 +165,14 @@ test("图片:显示区铺满正文区,整张图在里面居中可见", async () 
     await action("保存到…")
     expect(await page.evaluate(() => (window as unknown as { __nativeImageSaves: string[][] }).__nativeImageSaves)).toEqual([["/Users/me/orbit-web", "chart.png"]])
     expect(await page.evaluate(() => (window as unknown as { __imageActions: unknown[] }).__imageActions.length)).toBe(1)
-    await page.evaluate(() => {
-      const received = (window as unknown as { __imageActions: Array<{ dataUrl: `data:${string}` }>; __openInlinePreview: (url: `data:${string}`) => void })
-      received.__openInlinePreview(received.__imageActions[0]!.dataUrl)
+    await page.evaluate(async () => {
+      const received = (window as unknown as { __imageActions: Array<{ png: number[] }>; __openInlinePreview: (url: `data:${string}`) => void })
+      const url = await new Promise<`data:${string}`>((resolve) => {
+        const reader = new FileReader()
+        reader.onload = () => resolve(reader.result as `data:${string}`)
+        reader.readAsDataURL(new Blob([new Uint8Array(received.__imageActions[0]!.png)], { type: "image/png" }))
+      })
+      received.__openInlinePreview(url)
     })
     await page.locator(".pv-image").waitFor()
     await action("保存到…")
@@ -177,10 +183,18 @@ test("图片:显示区铺满正文区,整张图在里面居中可见", async () 
     })
     await action("保存到…")
     await page.waitForFunction(() => (window as unknown as { __imageActions: unknown[] }).__imageActions.length === 3)
-    const actions = await page.evaluate(() => (window as unknown as { __imageActions: Array<{ action: string; dataUrl: string; source: string }> }).__imageActions)
+    const actions = await page.evaluate(() => (window as unknown as { __imageActions: Array<{ action: string; png: number[]; source: string }> }).__imageActions)
     expect(actions.map(item => item.action)).toEqual(["copy", "save", "save"])
     expect(actions.map(item => item.source.split(":")[0])).toEqual(["blob", "data", "blob"])
-    expect(actions.every(item => item.dataUrl.startsWith("data:image/png;base64,"))).toBe(true)
+    for (const item of actions) {
+      expect(item.png.length).toBeGreaterThan(8)
+      expect(item.png.slice(0, 8)).toEqual([137, 80, 78, 71, 13, 10, 26, 10])
+    }
+    // A null canvas result still reaches the existing failure notice without invoking IPC.
+    await page.evaluate(() => { HTMLCanvasElement.prototype.toBlob = (callback) => callback(null) })
+    await action("保存到…")
+    await page.getByText("图片操作未完成，请重试", { exact: true }).waitFor()
+    expect(await page.evaluate(() => (window as unknown as { __imageActions: unknown[] }).__imageActions.length)).toBe(3)
 
   } finally {
     await page.close()

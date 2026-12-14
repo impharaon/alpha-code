@@ -48,6 +48,7 @@ import { registerStartupTimelineIpc } from "./startup-timeline"
 import type { FenceWorkspaceTracker } from "./process-fence-workspaces"
 import { parseWorkspaceTarget } from "./workspace-write-probe"
 import { LOCAL_SIDECAR_SERVER_KEY } from "./process-fence-profile"
+import { FILE_VIEWER_IMAGE_MAX_BYTES } from "../shared/file-viewer"
 
 const pickerFilters = (ext?: string[]) => {
   if (!ext || ext.length === 0) return undefined
@@ -401,14 +402,16 @@ export function registerIpcHandlers(deps: Deps) {
     return { buffer, width: size.width, height: size.height }
   })
 
-  ipcMain.handle("image-action", async (_event, action: unknown, dataUrl: unknown, name: unknown) => {
-    if ((action !== "copy" && action !== "save") || typeof dataUrl !== "string" || !dataUrl.startsWith("data:image/png;base64,")) return false
-    const image = nativeImage.createFromDataURL(dataUrl)
+  ipcMain.handle("image-action", async (_event, action: unknown, png: unknown, name: unknown) => {
+    if ((action !== "copy" && action !== "save") || !(png instanceof Uint8Array) || png.byteLength < 8 || png.byteLength > FILE_VIEWER_IMAGE_MAX_BYTES) return false
+    const buffer = Buffer.from(png)
+    if (!buffer.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return false
+    const image = nativeImage.createFromBuffer(buffer)
     if (image.isEmpty()) return false
     if (action === "copy") { clipboard.writeImage(image); return true }
     const picked = await dialog.showSaveDialog({ title: "保存图片", defaultPath: basename(typeof name === "string" && name ? name : "图片").replace(/\.[^.]+$/, "") + ".png", filters: [{ name: "PNG 图片", extensions: ["png"] }] })
     if (picked.canceled || !picked.filePath) return true
-    await writeFile(picked.filePath, image.toPNG())
+    await writeFile(picked.filePath, buffer)
     return true
   })
   // Write text to the system clipboard from the main process. Unlike the renderer's async Clipboard

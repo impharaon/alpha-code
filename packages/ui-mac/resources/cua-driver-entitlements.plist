@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <!-- DESIGN-computer-use §6:随包 cua-driver 单独签名;只加 Apple Events(浏览器 / 应用自动化,首次由系统弹一次授权框),其余同宿主收紧集合之外不放任何项。 -->
+  <key>com.apple.security.automation.apple-events</key><true/>
+</dict></plist>

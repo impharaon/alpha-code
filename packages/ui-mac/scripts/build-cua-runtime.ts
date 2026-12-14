@@ -22,7 +22,7 @@ import { fileURLToPath } from "node:url"
 import { downloadBuildAsset, type BuildDownloadPin } from "./build-download"
 import { CUA_DRIVER_BUILD_DIR } from "./bundled-runtimes.manifest"
 import { videoBinaryTarget, type LauncherPlatform } from "../src/shared/binary-target"
-import { CUA_DRIVER_LICENSE_FILES, cuaDriverExecutable, cuaDriverRuntimeFiles } from "../src/shared/computer-use-service"
+import { COMPUTER_USE_DECLARATION_ID, CUA_DRIVER_LICENSE_FILES, CUA_DRIVER_RESOURCE_DIR, cuaDriverExecutable, cuaDriverResourcePath, cuaDriverRuntimeFiles } from "../src/shared/computer-use-service"
 
 const packageDir = resolve(dirname(fileURLToPath(import.meta.url)), "..")
 
@@ -102,7 +102,7 @@ export function installCuaDriver(input: {
 }
 
 /**
- * 打包各阶段的核对(bundled-runtimes.ts 按 `cua-runtime` 分派):目录里只有可执行文件与两份许可、许可字节与钉住值一致、
+ * 打包各阶段的核对(bundled-runtimes.ts 按 `cua-runtime` 分派):目录里只有可执行文件与两份许可(许可字节在安装时已按钉住值核过)、
  * 可执行文件是目标平台的(mac 上还要可执行位)。`declaration` 给出时(afterPack / afterSign),第一方声明里该可执行文件的
  * 摘要必须等于磁盘上的字节 —— 签名改了字节而没封口(finalizeCuaSignatures)就红。
  */
@@ -114,10 +114,6 @@ export function checkCuaRuntime(root: string, target: CuaTarget, declaration?: s
   const files = readdirSync(root).sort()
   if (files.join("\n") !== cuaDriverRuntimeFiles(platform).join("\n")) problems.push(`cua-driver: ${root} holds ${files.join(", ")}`)
   for (const file of files) if (PERCEPTION.test(file)) problems.push(`cua-driver: extension file ${file} must not ship`)
-  for (const name of CUA_DRIVER_LICENSE_FILES) {
-    const file = join(root, name)
-    if (existsSync(file) && sha256(file) !== CUA_DRIVER_LICENSE_PINS[name].sha256) problems.push(`cua-driver: ${name} differs from the pinned license text`)
-  }
   const binary = join(root, executable)
   if (existsSync(binary)) {
     if (videoBinaryTarget(readFileSync(binary)) !== target) problems.push(`cua-driver: ${executable} is not a ${target} executable`)
@@ -134,10 +130,33 @@ export function checkCuaRuntime(root: string, target: CuaTarget, declaration?: s
 function readDeclaredDigest(declaration: string, platform: "darwin" | "win32"): string | undefined {
   try {
     const manifest = JSON.parse(readFileSync(declaration, "utf8")) as { formats?: Record<string, { codeSha256?: Record<string, string> }> }
-    return manifest.formats?.["codepuppy-computer-use"]?.codeSha256?.[`cua-driver/${cuaDriverExecutable(platform)}`]
+    return manifest.formats?.[COMPUTER_USE_DECLARATION_ID]?.codeSha256?.[cuaDriverResourcePath(platform)]
   } catch {
     return undefined
   }
+}
+
+/**
+ * electron-builder mac `sign` 的 optionsForFile:只对 `Contents/Resources/cua-driver/cua-driver` 换上它自己的 entitlements(Apple Events)
+ * 与 Hardened Runtime;宿主 entitlements.plist 不动(DESIGN-computer-use §6)。别的文件 ⇒ undefined。
+ */
+export function cuaDriverSigningOptions(file: string, app: string, entitlements: string) {
+  if (resolve(file) !== resolve(app, "Contents", "Resources", CUA_DRIVER_RESOURCE_DIR, cuaDriverExecutable("darwin"))) return
+  return { entitlements, hardenedRuntime: true }
+}
+
+/**
+ * 签名改了随包可执行文件的字节:在外层封口前(mac 在 sign 回调里轮到 .app 时,Windows 在 afterSign)把第一方声明里它的摘要
+ * 换成签名后的字节,checkCuaRuntime 与引擎的 declaredFirstPartyBinding 都按这一份核对。声明里没有桌面操控条目 ⇒ 抛(不悄悄跳过)。
+ */
+export function finalizeCuaSignatures(resources: string, platform: "darwin" | "win32" = process.platform === "win32" ? "win32" : "darwin") {
+  const declarationPath = join(resources, "office-mcp", "tools.json")
+  const declaration = JSON.parse(readFileSync(declarationPath, "utf8")) as { formats?: Record<string, { codeSha256?: Record<string, string> }> }
+  const entry = declaration.formats?.[COMPUTER_USE_DECLARATION_ID]
+  if (!entry?.codeSha256) throw new Error(`${declarationPath} has no ${COMPUTER_USE_DECLARATION_ID} declaration`)
+  const key = cuaDriverResourcePath(platform)
+  entry.codeSha256[key] = sha256(join(resources, ...key.split("/")))
+  writeFileSync(declarationPath, `${JSON.stringify(declaration, null, 2)}\n`)
 }
 
 export async function buildCuaRuntime(options: { target?: CuaTarget; root?: string } = {}): Promise<{ dir: string; reused: boolean }> {

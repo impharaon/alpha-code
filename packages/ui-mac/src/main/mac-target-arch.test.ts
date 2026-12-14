@@ -19,6 +19,7 @@ import { Arch } from "electron-builder"
 import { buildPackageManagerHelper } from "../../scripts/build-package-manager-helper"
 import { PACKAGE_MANAGER_HELPER } from "./package-manager-helper"
 import { writeVideoRuntimeFixture } from "./fixtures/video/runtime"
+import { writeCuaRuntimeFixture } from "./fixtures/cua-mcp/runtime"
 import { writeLauncherFixture } from "../../test-component/connector-launcher-fixture"
 import { EXECUTION_FILE_WORKER } from "../../scripts/bundled-runtimes.manifest"
 
@@ -468,6 +469,8 @@ async function packagedResources(opts: { arch: TargetArch; unpack: boolean; mode
   }
   await writeVideoRuntimeFixture(path.join(resources, "video-mcp"), "darwin-arm64")
   await writeVideoRuntimeFixture(path.join(dir, "app/resources/video-mcp"), "win32-x64")
+  writeCuaRuntimeFixture(resources, "darwin-arm64")
+  writeCuaRuntimeFixture(path.join(dir, "app/resources"), "win32-x64")
   return { resources, appOutDir: path.join(dir, "app") }
 }
 

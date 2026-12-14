@@ -10,7 +10,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 
-import { CUA_DRIVER_PINS, checkCuaRuntime, installCuaDriver, type CuaDriverPin, type CuaTarget } from "../../scripts/build-cua-runtime"
+import { CUA_DRIVER_PINS, checkCuaRuntime, cuaDriverSigningOptions, finalizeCuaSignatures, installCuaDriver, type CuaDriverPin, type CuaTarget } from "../../scripts/build-cua-runtime"
 
 const dirs: string[] = []
 afterEach(() => dirs.splice(0).forEach((dir) => fs.rmSync(dir, { recursive: true, force: true })))
@@ -112,7 +112,6 @@ describe("installCuaDriver", () => {
 })
 
 describe("checkCuaRuntime", () => {
-  // 许可文件在这里是测试样本,不等于钉住的上游原文 —— 所以「许可原文」一项恒被点名(下一格单独断言它),其余各项各验一格。
   function runtime(target: CuaTarget) {
     const { file, member } = archive(target)
     const { files, pins } = licenses()
@@ -120,12 +119,13 @@ describe("checkCuaRuntime", () => {
     installCuaDriver({ target, archive: file, pin: pinFor(file, member), licenses: files, licensePins: pins, dir })
     return dir
   }
-  const withoutLicenseFindings = (problems: string[]) => problems.filter((line) => !line.includes("pinned license text"))
 
-  test("只有可执行文件与两份许可、平台与执行位正确 ⇒ 除许可原文外无问题;多一个扩展文件、平台不符、无执行位都点名", () => {
+  test("只有可执行文件与两份许可、平台与执行位正确 ⇒ 无问题;多一个扩展文件、少一份许可、平台不符、无执行位都点名", () => {
     const dir = runtime("darwin-arm64")
-    expect(withoutLicenseFindings(checkCuaRuntime(dir, "darwin-arm64"))).toEqual([])
-    expect(checkCuaRuntime(dir, "darwin-arm64").some((line) => line.includes("LICENSE differs from the pinned license text"))).toBe(true)
+    expect(checkCuaRuntime(dir, "darwin-arm64")).toEqual([])
+    fs.renameSync(path.join(dir, "LICENSE"), path.join(dir, "LICENSE.bak"))
+    expect(checkCuaRuntime(dir, "darwin-arm64").some((line) => line.includes("holds"))).toBe(true)
+    fs.renameSync(path.join(dir, "LICENSE.bak"), path.join(dir, "LICENSE"))
     expect(checkCuaRuntime(dir, "win32-x64").some((line) => line.includes("holds"))).toBe(true)
     fs.chmodSync(path.join(dir, "cua-driver"), 0o644)
     expect(checkCuaRuntime(dir, "darwin-arm64")).toContain("cua-driver: cua-driver is not executable")
@@ -142,10 +142,39 @@ describe("checkCuaRuntime", () => {
     const write = (digest: string) =>
       fs.writeFileSync(declaration, JSON.stringify({ formats: { "codepuppy-computer-use": { codeSha256: { "cua-driver/cua-driver": digest } } } }))
     write(sha256(path.join(dir, "cua-driver")))
-    expect(withoutLicenseFindings(checkCuaRuntime(dir, "darwin-arm64", declaration))).toEqual([])
+    expect(checkCuaRuntime(dir, "darwin-arm64", declaration)).toEqual([])
     fs.appendFileSync(path.join(dir, "cua-driver"), "signature")
-    expect(withoutLicenseFindings(checkCuaRuntime(dir, "darwin-arm64", declaration)).some((line) => line.includes("declaration digest"))).toBe(true)
+    expect(checkCuaRuntime(dir, "darwin-arm64", declaration).some((line) => line.includes("declaration digest"))).toBe(true)
     fs.writeFileSync(declaration, "{}")
-    expect(withoutLicenseFindings(checkCuaRuntime(dir, "darwin-arm64", declaration)).some((line) => line.includes("declaration digest missing"))).toBe(true)
+    expect(checkCuaRuntime(dir, "darwin-arm64", declaration).some((line) => line.includes("declaration digest missing"))).toBe(true)
+  })
+})
+
+describe("signing (DESIGN-computer-use §6)", () => {
+  test("only Resources/cua-driver/cua-driver gets the cua entitlements and hardened runtime; the file grants Apple Events and nothing else", () => {
+    const app = "/dist/mac-arm64/Code Puppy.app"
+    const entitlements = path.join(import.meta.dir, "..", "..", "resources", "cua-driver-entitlements.plist")
+    expect(cuaDriverSigningOptions(`${app}/Contents/Resources/cua-driver/cua-driver`, app, entitlements)).toEqual({ entitlements, hardenedRuntime: true })
+    for (const other of [`${app}/Contents/Resources/connector-launchers/node/bin/node`, `${app}/Contents/Resources/cua-driver/LICENSE`, `${app}/Contents/MacOS/Code Puppy`])
+      expect(cuaDriverSigningOptions(other, app, entitlements)).toBeUndefined()
+    const keys = [...fs.readFileSync(entitlements, "utf8").matchAll(/<key>([^<]+)<\/key>/g)].map((match) => match[1])
+    expect(keys).toEqual(["com.apple.security.automation.apple-events"])
+  })
+
+  test("finalize: the declaration digest follows the signed bytes; without a computer-use declaration it fails", () => {
+    const resources = tmp()
+    fs.mkdirSync(path.join(resources, "cua-driver"))
+    fs.mkdirSync(path.join(resources, "office-mcp"))
+    const binary = path.join(resources, "cua-driver", "cua-driver")
+    fs.writeFileSync(binary, executable("darwin-arm64"))
+    const declaration = path.join(resources, "office-mcp", "tools.json")
+    fs.writeFileSync(declaration, JSON.stringify({ formats: { word: { codeSha256: { "office-mcp/server.py": "a".repeat(64) } }, "codepuppy-computer-use": { codeSha256: { "cua-mcp/server.js": "b".repeat(64), "cua-driver/cua-driver": sha256(binary) } } } }))
+    fs.appendFileSync(binary, "signature")
+    finalizeCuaSignatures(resources, "darwin")
+    const after = JSON.parse(fs.readFileSync(declaration, "utf8"))
+    expect(after.formats["codepuppy-computer-use"].codeSha256).toEqual({ "cua-mcp/server.js": "b".repeat(64), "cua-driver/cua-driver": sha256(binary) })
+    expect(after.formats.word).toEqual({ codeSha256: { "office-mcp/server.py": "a".repeat(64) } })
+    fs.writeFileSync(declaration, JSON.stringify({ formats: {} }))
+    expect(() => finalizeCuaSignatures(resources, "darwin")).toThrow(/no codepuppy-computer-use declaration/)
   })
 })

@@ -142,3 +142,13 @@ last_reviewed: 2026-12-14
 ### 偏离记录
 
 2026-12-14 · A1：设计 §4.1 第 2 条的定位符表只列了 `office-mcp`、`video-mcp`、`cua-mcp`，而已发货的预装种子还有两个随包定位符 `core-skills`、`dev-kit`（`packages/ui-mac/resources/catalog-v2/preinstall-seed.json`，均声明 `requires.kernelRevision: 4`）。按表外回退到 `KERNEL_REVISION` 的规则，它们会被算成 9：codepuppy-plugins `tooling/validate-contract.mjs:283-284` 要求声明值等于 `requiredKernelRevision`，`tooling/build-release.mjs:127` 用它发 `minKernelRevision`，结果是这两个包在插件仓过不了门、在 KR≤8 客户端里被归入需要新版应用，与设计 G-06 / D-03「其余包不受影响」相反。处置：表里补上这两个定位符，取它们现有的 4，其余语义按设计不变；新增内核用例钉住四个现有定位符仍为 4。设计正文需由 alpha-work 补登这两行。
+
+2026-12-14 · 提交顺序:A1 → A2 → A6 → A7 → A8 → A9(身份部分)→ A3 → A4/A5 → A9(对齐测试)。原因:`finalizeCuaSignatures` 与 afterPack 摘要核对都要第一方声明条目,而声明与分类测试要等真实导出样本(本机到 GitHub 约 45 KB/s,72 MB 归档下载约 50 分钟,标准下载器每次 10 分钟预算下不完;改用可续传 curl 下到临时目录、按 sha256 放进同一构建缓存)。各单元内容与计划相同。
+
+2026-12-14 · A6(`5a30bc2d8b`):缺权判定按上游自己的恢复提示(`recovery_hint.rs:468`)在同一代理里只读调用 `check_permissions {prompt:false}`,用其 `structuredContent.accessibility / screen_recording` 判缺哪一项;探出什么都不缺 ⇒ 原结果照常交回(上游别的拒绝不当隐私问题)。宿主测试的工具结果取自上游 tag 的线上形状(`fixtures/cua-mcp/wire-samples.json` + `PROVENANCE.txt`),PR 测试不运行真驱动(会弹隐私框)。
+
+2026-12-14 · A8(`3f29eea885`):编排器裁决 1 的落点 —— `isTierReadOnlyTool(identity, authority)` 对 MCP 要求 `codepuppy-bundled` 权威;`catalog.ts` 对冒名(同服务名、非随包权威)的工具摘掉按名字写的档位免问(`*` 规则照旧,全部批准档不变)。纯文本省截屏放在新模块 `packages/ext/src/computer-use-hooks.ts`(注入 facts / seesImages,单测可判),`plugin.ts` 只接一行;计划原写在 `plugin-host.test.ts`。三档结论测试放在 `codepuppy-config-injection.test.ts`,用真注入的档位规则加 ext 生产的 `catalogRules` / `evaluate` 求值。
+
+2026-12-14 · A9(`e808fbef52`):身份第三个能力键让最长形状到 1,148 B,超过 `CAP_IDENTITY` 1,024 B,改为 1,280(登记簿的报错原文即此处置);库存快照随之重排列宽。throat 矩阵 8 → 16 组(加桌面操控包启停),快照按 `writeRuntimeSnapshot` 同形写在生产路径。
+
+2026-12-14 · A3:打包阶段的 `cua-runtime` 检查不再比许可字节(安装时已按钉住值核过;打包夹具离线拿不到原文),保留文件集合、零 perception、目标平台与声明摘要。为此补 `fixtures/cua-mcp/runtime.ts`(与视频夹具同形),`mac-target-arch.test.ts` 的打包夹具与 `release-source.test.ts` 的配置装载闭包清单机械同步。`mac.extendInfo` 两条用途说明为中文用户语言。

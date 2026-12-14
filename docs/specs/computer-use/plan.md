@@ -155,3 +155,5 @@ last_reviewed: 2026-12-14
 
 2026-12-14 · A4:真实导出(0.73.7 darwin-arm64)有 63 个工具,比设计 §4.3 表多出 23 个,按 §4.3 注「显式归类、零隐式放行」逐个归入:`browser_*` 十个归 `page`(`browser_download` 标 destructive);`kill_app`(destructive)、`agent_display`、`set_config`、`start_recording`、`stop_recording`、`replay_trajectory`、`install_ffmpeg` 归 `act`;`get_config`、`get_recording_state`、`health_report` 与 Windows 的 `debug_window_info` 归 `observe`。屏蔽集合补两个:`install_extension`(唯一可装的扩展就是 perception)与 `parse_visual_regions`(跑在它上面)—— 这是本版本 cua-perception(AGPL)的实际入口,依据 BR-07 与规格「不包括」;设计写的 `perception_*` 前缀在本版本没有对应名字,保留。`include_screenshot` 实际在 `get_window_state`、`get_browser_state`、`verify_state` 三个上;`screenshot_out_file` 在 `get_window_state`、`get_desktop_state` 上,构建期已剥,`get_window_state.include_screenshot` 的说明文字仍提到它一次(运行期宿主照剥)。暴露 60 个。导出走 `list-tools` + `describe`(读码定位 2),`$HOME/.cua-driver` 前后都不存在。
 
+2026-12-14 · A9 收尾:模块地图补桌面操控四个落点。`bin/check --static` 的模块体积棘轮提示 `packages/ui-mac/src/main` 比基线多 585 行(新增宿主模块与接线);按该闸规则,抬基线需票面写明原因并在同一 PR 人手改 `scripts/module-size-ratchet.tsv`,交编排器决定,本分支未改该表。
+

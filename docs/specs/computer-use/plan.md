@@ -1,0 +1,144 @@
+---
+id: PLAN-computer-use
+title: 桌面操控实施计划
+summary: alpha-code 切片 A（内核 KR9、随包签名 cua-driver、桥接服务、CuaDaemonHost、三档权限、无图省截屏与四层感知面）的文件、顺序、风险与证明；切片 B（五包预装种子）待 codepuppy-plugins#44 发布后在同一分支展开。
+kind: plan
+status: active
+spec: impharaon/alpha-work:SPEC-computer-use
+design: impharaon/alpha-work:DESIGN-computer-use
+owners: [owner]
+last_reviewed: 2026-12-14
+---
+
+# PLAN-computer-use｜桌面操控实施计划
+
+本文件属于 `impharaon/alpha-code`，执行票为 [#2010](https://github.com/impharaon/alpha-code/issues/2010)。规格与设计由 `impharaon/alpha-work` 拥有：
+
+- [规格 v1：docs/specs/computer-use/spec.md](https://github.com/impharaon/alpha-work/blob/6987cffbcf599734a952523601bdcd6207c82330/docs/specs/computer-use/spec.md)（下称「规格」）。
+- [设计 v1：docs/specs/computer-use/design.md](https://github.com/impharaon/alpha-work/blob/6987cffbcf599734a952523601bdcd6207c82330/docs/specs/computer-use/design.md)，含 §10 的 D-01..D-05（下称「设计」）。
+
+读码基线为 alpha-code `a5e55c7785`；上游读码基线为 `trycua/cua` tag `cua-driver-rs-v0.73.7`（commit `fb3fb6b9a05ac64c9a3775e226814aab2718a0c9`）。本文件不重述冻结决定，只写落点、顺序、风险与证明。交付状态仍在 Issue / Alpha Delivery。
+
+## 切片总览
+
+| 切片 | 交付范围 | AC 归属与集成依赖 |
+| --- | --- | --- |
+| A 内核与宿主底座 | `@codepuppy/kernel@0.0.7`（KR 9）tarball 与 `kernel-pin.json`；两平台 `cua-driver` 获取、校验、嵌套签名与摘要封口；`cua-mcp/server.js` 与工具清单；第一方声明；`CuaDaemonHost` 与 `reach()` 凭据；三档规则、无图省截屏；ADR-005 四层中的身份、工具说明、缺权诊断与对齐测试 | AC-01..AC-06 的宿主侧。产出的 kernel tarball 交 codepuppy-plugins#44 消费 |
+| B 预装种子封口 | `bun scripts/sync-preinstall-seed.ts` 钉住含 `package:computer-use` 的 5 包 Release；种子技能正文进入四层对齐（Tier 2）；打包产物端到端 | AC-01 的「已安装且已开启」与首轮工具表、AC-05 的种子与目录侧回读、AC-01..AC-06 的打包验收。开工依赖 codepuppy-plugins#44 Release（其又依赖 alpha-web 摄取）。实施前再展开本节 |
+
+切片 A 不改预装种子，因此 A 合入后的应用尚无该包；A 的打包与 Acceptance 证据在 B 完成后一并补齐。
+
+## 切片 A 内核与宿主底座
+
+- 依据：规格 v1 BR-01..BR-08、AC-01..AC-06（宿主侧）；设计 §2 G-01..G-10、§4.1–§4.3、§5、§6、§8 第 2 行、§10 D-01..D-05 @ `6987cffbcf599734a952523601bdcd6207c82330`；alpha-code#2010 当前正文。界面完全复用既有定制中心、工具卡与审批卡，不出稿。
+- 核对：<待编排器核对>
+
+### 读码定位（影响落点，不是设计变更）
+
+1. **工具声明清单的真实位置**：产品实例只在忽略输出 `packages/ui-mac/out/generated-inputs/office-mcp/tools.json`（`scripts/gen-office-mcp-tools.ts:20`，#1882 R-04），入库的是测试样本 `src/main/fixtures/office-mcp/tools.json`（带 `PROVENANCE.txt`）。`resources/office-mcp/tools.json` 不存在；本片改生成器与样本。
+2. **工具定义从哪来**：Office 在构建机上运行已构建的 office-runtime Python 取 `tools_for()`；视频直接 import 入库的 TS 定义。两平台各在本平台构建（Windows 包只在 `windows-latest` runner 上打，`.github/workflows/codepuppy-windows-build.yml:1-8`），因此不存在交叉构建取定义的问题。桌面操控在本平台构建节点里运行刚校验过的 `cua-driver`：先 `list-tools` 取名，再对每个名字 `describe <name>` 取说明与 `input_schema`（上游 `inspect_tools_without_runtime`，`prepare_desktop_environment: false`，`cua-driver/src/main.rs:305-319,550-557`）。不用 `mcp --direct` 的 `tools/list`：它经 `build_driver` 置 `prepare_desktop_environment: true`（同文件 `:274-281`），可能在构建机上触发隐私授权。导出进程注入与运行期相同的零遥测 / 零版本检查环境，并把 `CUA_DRIVER_RS_HOME` 与 `XDG_*_HOME` 指向临时目录。PR 测试不执行二进制，只用一次真实导出的样本。
+3. **上游归档布局**（`.github/workflows/cd-rust-cua-driver.yml` @ `fb3fb6b9`，`:1056-1076`、`:580-596`）：`darwin-arm64.tar.gz` 是 universal 二进制，顶层目录 `cua-driver-rs-0.73.7-darwin-arm64/`，内含 `cua-driver`、`cua-cursor-theme`、dylib、Node runtime、头文件、`CuaDriver.app`、`LICENSE`、`THIRD_PARTY_NOTICES.md`。只取 `cua-driver` 与两份许可文件；不随包 `CuaDriver.app`（隐私授权归属必须留在宿主，D-01）。`windows-x86_64-binary.zip` 无顶层目录、**不含许可文件**，只取 `cua-driver.exe`；`cua-driver-uia.exe` 是 UIAccess 工作进程，按用户安装位置无法获得 UIAccess，不随包，后台投递不可用时由驱动如实返回 `background_unavailable`（AC-02）。Windows 的许可文件另按 sha256 钉住 tag commit 的原文件：`LICENSE.md` `c0779290c1d4783169aa3dbfb55feb505e563ef8a004bbf55298ceffcfbda8d9`（MIT，1069 B）、`libs/cua-driver/rust/THIRD_PARTY_NOTICES.md` `5860ee54b73d3d84f8af8a3c3fc996739755297d91e259314416378548ee8f6d`（9965 B，无 AGPL / perception 字样）。两平台统一用这两份钉住文件，不各取各的。
+4. **缺权的上游线上码**：`structuredContent.code` 或 `structuredContent.refusal.code` 取 `accessibility_permission_denied`、`screen_recording_permission_denied`、`tcc_permission_denied`、`permissions_pending`、`permission_required`（`cua-driver-core/src/server.rs:198-210`）。宿主只按这些码判缺权，不解析文案。
+5. **内核**：`requiredKernelRevision`（`codepuppy-kernel/src/plugin-package.ts:295-307`）今天不看随包定位符；office / video 包因 `presentation.locales` 已到 4，表驱动后要求不变。`KERNEL_REVISION` 被 `plugin-package.fast.test.ts:317`、`tarball.test.ts:25,52` 钉成 8。打 tarball 要求干净工作树并记录 HEAD（`scripts/build-kernel-tarball.ts:20-28`），产物落在忽略的 `packages/codepuppy-kernel/dist/`。
+6. **第一方声明匹配**：`codepuppy-first-party-mcp.ts:20-55` 的通用匹配已支持 `{codepuppyNode}` + `{codepuppyResources}/…` + `{workspace}` 三段模板（视频同形，只多缓存槽），`binding` 在模板含 Node 槽时生成（`:104-111`）。预期 core 源码不改，以测试证明。
+7. **ext 钩子**：`execute.before` 事件有 `sessionID`、无模型（`packages/plugin/src/promise/tool.ts:39-46`）；按 `context.session.get` 取会话模型、`modelFacts(...).image` 判能否看图（`plugin-package-hooks.ts:338,444` 同一取法）。工具身份按 `policy.factsFor` 判（`plugin.ts:224-227` 的 `isVideoFrames` 同一判法：`source === "mcp"`、`authority.kind === "codepuppy-bundled"`、`origin === "codepuppy-computer-use"`）。
+8. **提交后通知**：`packages-store/service.ts:25-26` 只有 `engineProjection`（调 `syncExplicitConfig`），没有订阅接口；身份文件只在 fork 时写（`engine-explicit-config.ts:390-393`），包提交后走 `watchExplicitSources` 的 `refresh`（`:139-153`）。
+9. **免问只读名单**唯一权威是 ext `hub-tools.ts:31` 的 `TIER_READ_ONLY_RESOURCES`（`isTierReadOnlyTool` `:36-40` 只认 `plugin` 来源）；「只读」档规则序在 `codepuppy-config-injection.ts:313-331`，`ASK_AGENT` 只经 `tool-policy-default` 档位伪动作免问（`:376`，由 `policy/catalog.ts:67-77` 的 `waived` 生效）。
+10. **主进程↔引擎请求**的唯一协议在 `packages/util/src/codepuppy-connector-launch.ts:505-560`（alpha 自有文件，ADR-043 谓词命中）；主进程应答在 `connector-launch-host.ts:142-153`，输入装配在 `connector-launch-generation.ts:116` 与 `server.ts:1270-1279`。
+
+### 改动
+
+路径相对本仓。标「同调用链」的是 brief 范围表之外、但同一条调用链必须改的文件。
+
+| 文件 | 改什么 |
+| --- | --- |
+| `packages/codepuppy-kernel/src/plugin-package.ts`、`package.json`（0.0.7）、`bun.lock`（机械同步） | 设计 §4.1 第 2 条的 `KERNEL_REVISION = 9` 与 `BUNDLED_LOCATOR_KERNEL_REVISION`，`requiredKernelRevision` 读表后与其余特征取最大值 |
+| `packages/codepuppy-kernel/src/plugin-package.fast.test.ts`、`tarball.test.ts` | 旧值 8 的断言改 9；新增 cua-mcp → 9、office-mcp / video-mcp 要求不变、未知定位符 → 当前修订号的用例 |
+| `packages/ui-mac/src/shared/computer-use-service.ts`（新） | 唯一权威：声明 ID、MCP 名、定位符、`COMPUTER_USE_SERVICE_COMMAND`；设计 §4.3 的穷举分类表（类别、注解、是否接受可选 `include_screenshot`）与屏蔽集合；导出原始定义的分类 / 剥离纯函数（未分类即抛、剥 `*_out_file`）；`computerUseEnabled(snapshot)`；缺权诊断与断连提示原文；宿主协议 `CuaHostCallRequestV1` / `CuaHostCallResponseV1` 及其严格解码 |
+| `packages/ui-mac/src/shared/computer-use-service.test.ts`（新模块的测试） | 分类全集、未知名失败、屏蔽工具与 `*_out_file` 剥离、注解、`include_screenshot` 标记与 schema 一致性、启用判定、协议解码 |
+| `packages/ui-mac/scripts/build-cua-runtime.ts`（新） | 两个归档 + 两份许可文件的钉住表（URL、sha256，复用 `build-download.ts` 的缓存与校验）；只解出读码定位 3 的成员到 `native/cua-driver/build/<mac-arm64｜win-x64>/`，成员缺失、文件名含 `perception`、目标架构不符（复用 `src/shared/binary-target.ts` 的 `videoBinaryTarget`）即删半成品并抛；导出 `checkCuaRuntime`、`cuaDriverSigningOptions`、`finalizeCuaSignatures`（签名后重算声明里 `cua-driver/cua-driver[.exe]` 的摘要） |
+| `packages/ui-mac/src/main/build-cua-runtime.test.ts`（新模块的测试） | sha 不符、成员缺失、含 perception、架构不符的失败；暂存树只含预期文件；签名选项只命中 cua 二进制路径；封口重写声明摘要 |
+| `packages/ui-mac/scripts/bundled-runtimes.manifest.ts`、`bundled-runtimes.ts`、`src/main/bundled-runtimes.manifest.test.ts` | 构建节点 `cua-runtime`、`cua-mcp`（依赖 `cua-runtime`），`office-mcp-tools` 增依赖这两个；资源 `cua-driver-<target>`（三个阶段都跑新检查 `cua-runtime`）与 `cua-mcp`（`server.js`、`tools-schema.json` 必需）；`verifyBundledRuntimes` 分派 `cua-runtime` |
+| `packages/ui-mac/scripts/target-arch.ts` | 仅当 `checkCuaRuntime` 需复用其 Mach-O / 构建目录导出时再导出构建目录常量；不需要则不动 |
+| `packages/ui-mac/resources/cua-driver-entitlements.plist`（新）、`electron-builder.config.ts` | 设计 §6 的子二进制 entitlements；mac `sign` 的 `optionsForFile` 加 `cuaDriverSigningOptions`，外层封口前调 `finalizeCuaSignatures`；Windows `afterSign` 同样调用；`mac.extendInfo` 补两个用途说明。宿主 `entitlements.plist` 不动 |
+| `packages/ui-mac/.gitignore`（同调用链）、`resources/NOTICE.txt` | 忽略 `native/cua-driver/build/` 与 `dist-cua-mcp/`；NOTICE 增 cua-driver（MIT）一节，指向随包两份许可文件 |
+| `packages/ui-mac/scripts/build-cua-mcp.ts`（新） | 把 `resources/cua-mcp/server.ts` 打成 `dist-cua-mcp/server.js`；在本平台运行 `cua-driver list-tools` / `describe`（读码定位 2），经共享分类函数写 `dist-cua-mcp/tools-schema.json` |
+| `packages/ui-mac/resources/cua-mcp/server.ts`（新） | 设计 §4.2 第 2 条的桥接：`initialize` / `tools/list` 从同目录 `tools-schema.json` 返回，不声明 skills 能力，`skills/*` 与屏蔽 / 未知工具返回 `-32601`；`tools/call` 经 `CODEPUPPY_CUA_ENDPOINT` + `CODEPUPPY_CUA_TOKEN` 发换行 JSON，带上 `_meta["ai.opencode/sessionID"]`；宿主拒绝转成 `isError` 结果 |
+| `packages/ui-mac/src/main/cua-mcp-server.test.ts`（新模块的测试） | 用真 MCP 客户端 SDK 经 stdio 驱动构建出的 server：握手与列表不连宿主端点；skills 不可用；调用携带令牌与会话；宿主拒绝变成工具错误 |
+| `packages/ui-mac/src/main/fixtures/cua-mcp/describe-darwin.json` + `PROVENANCE.txt`（新） | 一次真实导出的 `list-tools` + 每个 `describe` 原文（darwin），供分类与声明测试使用；记录命令、二进制 sha 与日期 |
+| `packages/ui-mac/scripts/gen-office-mcp-tools.ts`、`src/main/fixtures/office-mcp/tools.json` + `PROVENANCE.txt`、`src/main/office-mcp-tools-snapshot.test.ts` | `formats["codepuppy-computer-use"]`：命令 = `COMPUTER_USE_SERVICE_COMMAND`、`environment: {}`、`cwd: null`、`codeSha256` 覆盖 `cua-mcp/server.js`、`cua-mcp/tools-schema.json`、`cua-driver/cua-driver[.exe]`，工具取自 `tools-schema.json`；样本由真实生成器重写；轻量用例核对样本命令与分类结果，构建产物用例沿用 `CODEPUPPY_TEST_BUILD_OUTPUTS=1` 边界 |
+| `packages/core/test/codepuppy-mcp-runtime.test.ts` | 桌面操控声明（三段模板、三份受保护文件）在连上前给出声明工具；改命令、改环境或改任一受保护字节即不再认作第一方。`packages/core/src/mcp/codepuppy-first-party-mcp.ts` 预期不改，若真需改，回写偏离记录 |
+| `packages/ui-mac/src/main/cua-daemon-host.ts`（新） | 设计 §4.2 第 1、3 条与 §5：恒定端点（Darwin 私有目录 + 长度断言，Win32 回环端口）、令牌签发与吊销、启用态与白名单核对、运行期剥离 `*_out_file`、单飞拉起 `serve`、按 `(generation, sessionID)` 的 `mcp --embedded` 代理（MCP 客户端 SDK 经 stdio）、空闲回收、受控环境白名单（清除外部危险变量）、缺权码映射、一次性系统注册与设置页、≥1500 ms 后换代、断连不重放写动作、`epoch` 取消、`stop()` 收尾。可执行文件路径、Electron `systemPreferences` / `shell`、时钟由构造参数注入 |
+| `packages/ui-mac/src/main/cua-daemon-host.test.ts` + `fixtures/cua-mcp/fake-cua-driver.ts`（新） | 假驱动只模拟进程生命周期（记录 argv / env / stdin、按测试指令退出），工具结果原样回放从真二进制采到的线上样本；见证明表 |
+| `packages/util/src/codepuppy-connector-launch.ts`（同调用链） | 新请求 `{ operation: "cua-host-grant"; identity }` 与吊销通知，及其严格解析 |
+| `packages/ui-mac/src/main/connector-launch-sidecar.ts`、`connector-launch-sidecar.test.ts` | `reach()`：已核验的 `codepuppy-computer-use`（`launchesAsDeclared` + 第一方声明绑定）向主进程取 `{ endpoint, token }`；Darwin 经 `floor` 只放行宿主套接字；经 `grantEnvironment` 注入两个变量；`revoke` 发吊销。其余条目行为不变 |
+| `packages/ui-mac/src/main/connector-launch-host.ts`、`connector-launch-generation.ts`、`server.ts`（同调用链）、`connector-launch-generation.test.ts` | 主进程应答 `cua-host-grant` 并处理吊销；把 `CuaDaemonHost` 的签发函数装进 host 输入（与 `appEndpoints` 同一装配点） |
+| `packages/ui-mac/src/main/packages-store/service.ts`（同调用链）、`packages-store/service.test.ts` | 提交后监听注册（与 `engineProjection` 同时机）；`CuaDaemonHost` 订阅 |
+| `packages/ui-mac/src/main/index.ts` | 启动时只建监听不派生；`quitCleanup` 与 `SIGINT` / `SIGTERM` 并入 `cuaDaemonHost.stop()`（设计 §5 第 2 条） |
+| `packages/ext/src/hub-tools.ts`、`hub-tools.test.ts` | `TIER_READ_ONLY_RESOURCES` 追加桌面操控纯只读工具的规范身份（名单取自共享分类表）；`isTierReadOnlyTool` 认 `mcp` 来源下的这一来源 |
+| `packages/ui-mac/src/main/codepuppy-config-injection.ts`、`codepuppy-config-injection.test.ts` | `READONLY_AGENT` 在 `mcp:*` ask 之后、`readOnlyAllow` 之前写通配 deny |
+| `packages/ext/src/policy/register-policy.test.ts` | 三档行为：见证明表 AC-03 |
+| `packages/ext/src/plugin.ts`、`plugin-host.test.ts` | 现有 `execute.before` 内，看不了图的会话对桌面操控中标记接受截图的工具、且未显式传值时置 `include_screenshot: false`（判定为共享纯函数） |
+| `packages/ui-mac/src/main/codepuppy-identity.ts`、`codepuppy-identity.fast.test.ts` | 新能力字段 `computerUse`：启用时一行说明本会话可用 `codepuppy-computer-use_*`，停用时无此行 |
+| `packages/ui-mac/src/main/engine-explicit-config.ts`（同调用链）、`engine-explicit-config.test.ts` | fork 时与包提交后的 `refresh` 都按运行时快照的 `computerUseEnabled` 重写身份文件 |
+| `packages/ext/src/context-injection.ts`、`context-injection-inventory.snapshot.txt`（机械同步） | 能力字段域加 `computerUse`；缺权诊断与断连提示登记为 `tool-failure` 片段 |
+| `packages/ui-mac/src/main/websearch-prompt-tool-parity.test.ts` | 工具引用正则覆盖 `codepuppy-computer-use_[a-z0-9_]+`；登记工具集并入声明样本里的桌面操控工具；身份文件按包启停投影；缺权诊断点名的工具都在表内且含 ADR-005 §5 三要素 |
+| `docs/architecture/modules.md`、本文件 | 新目录 `resources/cua-mcp/`、`native/cua-driver/` 与 `src/main/cua-daemon-host.ts` 的职责与权威引用；首个实施提交填核对行 |
+
+### 顺序
+
+每步迭代只跑在改的 case（`bun test <file> -t '<case>'`），步末完整跑该步改到行为的测试文件一次。所有命令在对应包目录执行。
+
+1. **A1 内核 KR 9**：内核源码、版本号、`bun.lock` 与两个内核测试文件。提交后在干净工作树执行 `bun run --cwd packages/codepuppy-kernel pack`，记录输出路径与 `dist/kernel-pin.json`（`kernelRevision: 9`、tarball sha256），作为交 codepuppy-plugins#44 的产物写进返回，不入库。之后各步不再改内核目录。
+2. **A2 运行时获取**：`build-cua-runtime.ts`、清单 / 执行分派、`.gitignore`、NOTICE 与测试。随后一次性在本机执行 `bun ./scripts/build-cua-runtime.ts` 真实下载校验 darwin 归档，记录 sha、解出成员、无 perception 文件名的输出（Windows 归档只做 sha 校验与成员列表，不在本机执行）。
+3. **A3 签名接线**：entitlements、`electron-builder.config.ts`、签名选项与封口用例。
+4. **A4 工具导出与分类**：`computer-use-service.ts` 与测试、`build-cua-mcp.ts` 的导出部分；用 A2 的真二进制一次性导出 `describe-darwin.json` 样本（命令与输出写进 `PROVENANCE.txt`）。Windows 专有工具名按上游 tag 的 `platform-windows` 工具注册源码只读核对后补入分类表，由 Windows 构建作可执行证明。
+5. **A5 桥接与第一方声明**：`resources/cua-mcp/server.ts`、打包部分、桥接测试、生成器与样本重写、快照测试、core 声明用例。
+6. **A6 宿主守护**：`cua-daemon-host.ts`、假驱动与测试（只依赖注入，不接线）。
+7. **A7 接线**：协议、`reach()`、主进程应答与装配、提交后监听、`index.ts` 收尾链，及相应测试。
+8. **A8 权限与省截屏**：`hub-tools.ts`、注入规则、策略测试、ext 钩子与宿主测试。
+9. **A9 四层感知面与文档**：身份能力、显式文件刷新、上下文登记与库存快照、对齐测试、模块地图、本文件偏离记录。
+10. **返回前一次**：`affected-tests --list` 选出的全部文件跑一遍，补跑 grep 到的直接消费者（导入 / mock 了改动导出的、枚举构建节点 / 资源 / 声明格式 / 免问名单 / 能力字段的测试）；`bun typecheck` 在 `packages/codepuppy-kernel`、`packages/ui-mac`、`packages/ext`、`packages/util` 各跑一次；`bin/check --static` 一次。不跑全量、不跑 `gate run`。
+
+每个提交不超过 15 个文件；A2、A7 若超出就按「先模块后接线」再拆。本切片是新增能力，没有先红再修的缺陷；实施中若确认既有缺陷，单独记录。
+
+### 风险
+
+- **构建时导出触发授权或出网**：只走 `list-tools` / `describe`（无运行时、不准备桌面环境），并注入零遥测、零版本检查与临时状态目录；一次性导出时用 `lsof -nP -p <pid> -i` 与临时目录列表确认无外连、`$HOME/.cua-driver` 不出现。若上游这两条子命令在该版本仍拉起首启登记进程，由环境变量关闭；关不掉则返回阻塞，不改用别的路径。
+- **`describe` 是人读文本**：严格解析（`name:` / `description:` / `input_schema:` 三段，schema 必须是 JSON），任何偏离都使构建失败；样本来自真实输出。导出的名字集合与守护进程运行期 `tools/list` 的一致性，在打包冒烟里对照一次（切片 B）。
+- **Windows 工具集只能在 Windows 上实测**：分类表按上游源码补齐两平台名字；Windows 构建遇到未分类名会失败——这是设计要的 fail-closed，处置是补表，不放宽。
+- **上游说明文字提到被屏蔽的工具或落盘参数**：一次性导出后统计出现次数并记在 `PROVENANCE.txt`；宿主与桥接都剥参数，屏蔽工具返回 `-32601`。若数量影响模型用法，作为观察返回，不在本片改写上游说明。
+- **重新签名覆盖上游签名**：上游二进制带 Cua 的签名与 entitlements（含 application-identifier）；electron-builder 以 `--force` 重签。A3 后一次性执行 `bun run --cwd packages/ui-mac package:mac`（ad-hoc），用 `codesign -d --entitlements :- …/Contents/Resources/cua-driver/cua-driver` 确认只剩设计要求的那一项，并让 afterPack / afterSign 的 `cua-runtime` 检查实际跑一次。签名公证与 Windows 签名链由编排器在发布构建中验收。
+- **`cua-cursor-theme` 未随包**：读码只见 `cursor-theme` CLI 调用它；若一次性冒烟显示 `set_agent_cursor_theme` 工具也需要它，同一提交补入成员与检查并记偏离。
+- **身份冒名**：免问只读规则按 `mcp:codepuppy-computer-use:<tool>` 写；实施时用一条测试确认第三方 MCP 用同名服务键安装后，其工具不会拿到这一来源（宿主名 / 归属如何派生）。若能拿到，作为设计观察返回，不自行加限制。
+- **kernel-pin 记录的 commit**：`alphaCodeCommit` 是分支上的 A1 提交；squash 合入后该 hash 不在 `alpha` 上。tarball 字节与 commit 无关，是否在合入后重打由编排器定。
+- **在测试里起真驱动会弹系统授权框**：PR 测试一律用假驱动 + 真实线上样本；真 TCC 流程、焦点不被抢、多会话真实操作只作 Acceptance。
+
+### 证明
+
+命令在所示包目录执行；case 写进所列模块的测试文件。层：fast = 快门；integration = 受影响 PR 与夜间；build-output = `CODEPUPPY_TEST_BUILD_OUTPUTS=1` 时运行（既有边界）；one-time = 记录命令与输出；Acceptance = 打包产物上由编排器 / owner 执行（切片 B 之后）。
+
+| AC | 测试/证据 | 层与运行时机 | 缺少行为为什么会失败 |
+| --- | --- | --- | --- |
+| AC-01 冷启动零进程、静态工具表 | ui-mac `bun test src/main/cua-daemon-host.test.ts -t "no spawn"`：构造宿主并签发令牌后假驱动零启动；`bun test src/main/cua-mcp-server.test.ts -t "static"`：握手与 `tools/list` 期间宿主端点零连接，列表等于 `tools-schema.json` | integration | 若构造或签发就拉起守护，假驱动记录到 `serve`；若桥接在列表时连宿主，端点桩记录到连接 |
+| AC-01 连上前已有声明工具 | core `bun test test/codepuppy-mcp-runtime.test.ts -t "computer use"`：声明匹配给出工具；改受保护字节 / 命令 / 环境后不再认作第一方 | integration | 模板或摘要不在声明里则无声明工具；只按名字认则篡改用例被接受 |
+| AC-01 已安装且已开启、首轮工具表 | 切片 B 的种子测试与打包 Acceptance | Acceptance | —（本片不改种子） |
+| AC-02 会话隔离、断连不重放、平台边界 | `cua-daemon-host.test.ts`：两个 sessionID 各一个代理、同会话复用、换代关闭旧代理；写类调用中途代理退出返回中断提示且不重发；回放真实 `background_unavailable` 样本时原样作为结构化结果返回 | integration | 共用代理时假驱动只见一个 `mcp` 进程；重放时同一调用被发两次；结构化码被吞或抛出则断言失败 |
+| AC-02 真机操作与焦点 | macOS / Windows 打包冒烟：两个会话操作目标窗口、核对后置状态、前台应用不变 | Acceptance | — |
+| AC-03 三档与跨档硬拒 | ext `bun test src/policy/register-policy.test.ts -t "computer use"`：只读档 `click` / `clipboard_read` / `page` 硬拒，同会话先批准再切只读仍拒；三档纯只读工具不弹卡；请求审批档 `click` 出标准审批；全部批准档直接执行。ui-mac `bun test src/main/codepuppy-config-injection.test.ts -t "computer use"`：通配 deny 位于 `mcp:*` ask 之后、`readOnlyAllow` 之前 | integration | 无通配 deny 时动作工具落到 ask；顺序颠倒时纯只读也被拒；名单缺失时只读档读也弹卡 |
+| AC-03 不落盘、无远端技能确认条 | `computer-use-service.test.ts -t "strip"`：导出 schema 无 `*_out_file`；`cua-daemon-host.test.ts -t "out_file"`：调用带该参数时假驱动收到的入参没有它；`cua-mcp-server.test.ts -t "skills"`：无 skills 能力、`skills/*` 为 `-32601` | integration | 只剥一层时另一层的用例收到 / 暴露该参数；声明 skills 能力时客户端会走技能同意 |
+| AC-03 纯文本模型省截屏 | ext `bun test src/plugin-host.test.ts -t "include_screenshot"`：看不了图的模型对接受截图的工具注入 `false`；能看图或显式传 `true` 时不改；非桌面操控工具不改 | integration | 无钩子时入参不含该字段；不判模型时多模态会话也被关截图 |
+| AC-04 缺权引导与免重启 | `cua-daemon-host.test.ts -t "permission"`：回放真实缺权码后返回诊断原文，辅助功能注册与设置页各只调用一次（重复调用不再调用）；注入时钟过 1500 ms 后下一次调用以 `generation + 1` 重新拉起并成功 | integration | 无映射时缺权当普通错误；无一次性标记时注册被重复调用；无换代时假驱动不见新 `serve` |
+| AC-04 停包与退出零残留 | `cua-daemon-host.test.ts -t "lifecycle"`：提交后监听报停用 → 在途启动完成后自毁、全部子进程结束；`stop()` 后无子进程且私有目录删除；`stdin` 管道保持打开且两个存活变量在 env 中。`packages-store/service.test.ts -t "listener"`：提交后通知只在发布快照之后触发一次 | integration | 无 epoch 时迟到的启动留下进程；不并入收尾链时子进程存活；无存活管道时父进程被杀后子进程不退 |
+| AC-04 真实授权与父进程被杀 | macOS 打包：未授权首调、勾选后「继续」、`kill -9` 主进程后 `pgrep -f cua-driver` 为空 | Acceptance | — |
+| AC-05 宿主侧四层对齐 | ui-mac `bun test src/main/websearch-prompt-tool-parity.test.ts`、`src/main/codepuppy-identity.fast.test.ts`、`src/main/engine-explicit-config.test.ts -t "computer use"`；ext `bun test src/context-injection.test.ts` | parity / engine-explicit：integration；identity：fast | 正则不认连字符名时引用漏检；包停用后身份仍说可用、启用后没写；诊断点名不存在的工具或缺要素即红；未登记片段时库存比对失败 |
+| AC-05 目录 / 插件仓三关 | codepuppy-plugins 与 alpha-web 的门禁；本仓只交 kernel tarball（A1 一次性记录） | one-time + 他仓 | — |
+| AC-06 获取、许可与洁净 | `bun test src/main/build-cua-runtime.test.ts`：sha 不符、成员缺失、含 perception、架构不符均失败，暂存树只含二进制与两份许可；`bun test src/main/bundled-runtimes.manifest.test.ts -t "cua"`：两平台资源与三阶段检查在场。A2 一次性真实下载输出 | integration + one-time | 去掉校验时坏归档被接受；漏许可或混入扩展文件时检查不拒 |
+| AC-06 签名、摘要封口与零遥测 | `build-cua-runtime.test.ts -t "signing"`：签名选项只命中 cua 二进制、entitlements 只含设计那一项；签名后封口重写声明摘要。`cua-daemon-host.test.ts -t "environment"`：`serve` 与 `mcp` 都带零遥测 / 零版本检查 / 状态目录变量，不带 `--no-automation-prompts`，外部危险变量被清除。A3 一次性 ad-hoc 打包与 `codesign` 输出 | integration + one-time | 不封口时 afterSign 检查报摘要不符；漏任一环境变量时断言失败 |
+| AC-06 公证、Windows 签名链、运行期零出网与 `$HOME/.cua-driver` | 签名发布构建与 Windows workflow；打包后运行守护处理一次调用，查外连与目录 | Acceptance | — |
+
+本片返回前的相关集即上表文件加第 10 步 grep 到的直接消费者，逐个列入返回。构建产物用例（真二进制导出、真生成器重渲染）只在 `CODEPUPPY_TEST_BUILD_OUTPUTS=1` 下跑一次并记录输出。
+
+### 偏离记录
+
+暂无。

@@ -314,7 +314,9 @@ if (ARM === "production")
     // a token-bearing connector enabled / disabled through main's convergence (the direct-apply path resolves its own token from main's table)
     const connection = { url: running.url, username: "opencode", password: `cp-${NAME}` }
     const enabled = (await m.main!.request({ op: "converge", root: m.globalRoot, server: "beta", state: "enabled", connection, directory: m.host.projectDirectory, userData: m.userData })) as Array<{ status: string }>
-    expect(enabled.some((result) => result.status === "connected")).toBe(true)
+    // The engine starts an added connector in the background (#1963), so convergence reports it as right after the add; the dump below
+    // is what proves it came up on its token.
+    expect(enabled.map((result) => result.status)).toEqual([expect.stringMatching(/^(pending|connected)$/)])
     for (let i = 0; i < 200 && !dumped().some((line) => line.env.TOKEN === FAKE.beta); i++) await Bun.sleep(50)
     expect(dumped().some((line) => line.env.TOKEN === FAKE.beta)).toBe(true)
     const disabled = (await m.main!.request({ op: "converge", root: m.globalRoot, server: "beta", state: "disabled", connection, directory: m.host.projectDirectory, userData: m.userData })) as Array<{ status: string }>

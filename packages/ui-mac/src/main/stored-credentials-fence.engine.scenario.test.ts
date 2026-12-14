@@ -6,7 +6,9 @@ import { expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import { mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
+import { restoreWritable } from "./packages-store"
 import { startSandboxDenialStream, type StreamedLogEvent } from "../../test-component/sandbox-denial-stream"
 
 type Rule = { kind: "subpath" | "literal" | "regex"; value: string }
@@ -39,6 +41,9 @@ test.skipIf(process.platform !== "darwin")("C1 真引擎:三档里 shell 与读�
         stderr: "pipe",
       })
       const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited])
+      // The arm's package store sealed what it installed read-only (packages-store trees.ts); the run's temp root cannot be removed with
+      // such a tree in it (ENOTEMPTY). The arm has exited: its trees become removable again.
+      restoreWritable(tmpdir())
       if (judged.has(arm)) {
         streamed[arm] = await stream!.stop()
         stream = undefined

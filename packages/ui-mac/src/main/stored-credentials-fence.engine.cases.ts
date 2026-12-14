@@ -345,6 +345,8 @@ if (ARM === "production")
     const lines = () => fs.readFileSync(m.dump, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as { env: Record<string, string | null> })
     const before = lines().length
     running = await m.host.start()
+    // #2000 item 21: alpha's listing is known from the earlier cases, so it starts only on a use; an explicit connect is one.
+    expect((await running.send("POST", "/api/experimental/mcp/alpha/connect")).status).toBeLessThan(300)
     for (let i = 0; i < 200 && !lines().slice(before).some((line) => line.env.TOKEN === FAKE.connector); i++) await Bun.sleep(50)
     expect(lines().slice(before).some((line) => line.env.TOKEN === FAKE.connector)).toBe(true)
   }, 240_000)

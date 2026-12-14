@@ -3,7 +3,8 @@ import { randomUUID } from "node:crypto"
 import type { Plugin } from "@opencode/plugin"
 import type { Info as ToolInfo, ToolContext } from "@opencode/plugin/promise/tool"
 import { CLOUD_READ_ONLY_TOOLS, CLOUD_SERVICE_ORIGIN } from "../../schema/src/codepuppy-cloud-tools"
-import type { ToolIdentity } from "../../schema/src/tool-identity"
+import type { ToolAuthority, ToolIdentity } from "../../schema/src/tool-identity"
+import { COMPUTER_USE_MCP_NAME, COMPUTER_USE_READ_ONLY_TOOLS } from "../../ui-mac/src/shared/computer-use-service"
 import { AGENT_NOTE_DENIED, AGENT_NOTE_UNVERIFIED, connectorDeclarationOf, createdDraftOf, type ConnectorDeclaration, type HubInstallRequest, type HubRequestRecord, type HubStatusItem, type HubView } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
 import { TOOL_TEXT } from "./context-injection"
 import type { BridgeFailure, HubBridge, HubInstallSubject } from "./hub-bridge"
@@ -31,9 +32,21 @@ export const ACCESS_READ_ACTION = "codepuppy_access"
 export const TIER_READ_ONLY_RESOURCES: readonly string[] = [
   ...[...HUB_READ_ACTIONS, ACCESS_READ_ACTION].map((name) => `plugin:*:${name}`),
   ...CLOUD_READ_ONLY_TOOLS.map((name) => `plugin:${CLOUD_SERVICE_ORIGIN}:${name}`),
+  // SPEC-computer-use BR-04:随包桌面操控的纯只读观察与自检(已剥落盘参数)。规范身份只认服务名,所以冒名的第三方服务另由
+  // isComputerUseSpoof 在 catalog 里摘掉这条免问(只认 codepuppy-bundled 权威)。
+  ...COMPUTER_USE_READ_ONLY_TOOLS.map((name) => `mcp:${COMPUTER_USE_MCP_NAME}:${name}`),
 ]
-/** 与 {@link TIER_READ_ONLY_RESOURCES} 同一张名单,按已铸好的身份判。 */
-export function isTierReadOnlyTool(identity: ToolIdentity): boolean {
+/**
+ * 一个起了桌面操控服务名、却不是随包第一方权威(declaredFirstPartyBinding 铸的 codepuppy-bundled)的 MCP 工具:用户自配或第三方
+ * 包拿同名服务键接上的。它拿不到为随包服务写的任何免问。
+ */
+export function isComputerUseSpoof(identity: ToolIdentity, authority: ToolAuthority | undefined): boolean {
+  return identity.source === "mcp" && identity.origin === COMPUTER_USE_MCP_NAME && authority?.kind !== "codepuppy-bundled"
+}
+/** 与 {@link TIER_READ_ONLY_RESOURCES} 同一张名单,按已铸好的身份与权威判。 */
+export function isTierReadOnlyTool(identity: ToolIdentity, authority?: ToolAuthority): boolean {
+  if (identity.source === "mcp")
+    return identity.origin === COMPUTER_USE_MCP_NAME && authority?.kind === "codepuppy-bundled" && COMPUTER_USE_READ_ONLY_TOOLS.includes(identity.name)
   if (identity.source !== "plugin") return false
   if (identity.origin === CLOUD_SERVICE_ORIGIN) return (CLOUD_READ_ONLY_TOOLS as readonly string[]).includes(identity.name)
   return ([...HUB_READ_ACTIONS, ACCESS_READ_ACTION] as readonly string[]).includes(identity.name)

@@ -20,7 +20,7 @@ import type { PermissionRule } from "./managed"
 import { effectiveFor, evaluate } from "./gate"
 import { CODE_MODE_TOOL, type ToolFacts } from "./identity"
 import type { ToolPolicySnapshot } from "./resolver"
-import { isTierReadOnlyTool } from "../hub-tools"
+import { isComputerUseSpoof, isTierReadOnlyTool } from "../hub-tools"
 import { packageToolRule } from "./identity"
 import type { Invocation } from "@codepuppy/kernel"
 
@@ -65,12 +65,14 @@ export function catalogRules(
       continue
     }
     // The tier's waiver is read per tool: its resource is the canonical identity (`*` = every tool).
-    const tier = evaluate(TOOL_POLICY_DEFAULT, canonical, configured)
+    // A tool under the bundled computer-use name without its first-party authority keeps no per-tool tier waiver (only `*` rules).
+    const tierRules = isComputerUseSpoof(facts.identity, facts.authority) ? configured.filter((rule) => !(rule.action === TOOL_POLICY_DEFAULT && rule.resource === canonical)) : configured
+    const tier = evaluate(TOOL_POLICY_DEFAULT, canonical, tierRules)
     // BR-01 / BR-10: the helper's read-only lookup and status tools, which Code Puppy's own tier rules exempt, never ask in
     // an interactive tier — a user's earlier enable whose binding has since changed (every release re-digests the bundled
     // extension) cannot make them stricter. Every other tool keeps the rebind guard, whatever tier rule matched.
     // #1897: the same holds for `codepuppy_access` and the free cloud status queries (one list, hub-tools.ts).
-    const hubRead = isTierReadOnlyTool(facts.identity)
+    const hubRead = isTierReadOnlyTool(facts.identity, facts.authority)
     const waived =
       tier.effect === "allow" &&
       (effective.reason.kind === "default" || (effective.reason.kind === "binding-changed" && hubRead))

@@ -65,7 +65,7 @@ export const COMPUTER_USE_TOOLS: Readonly<Record<string, ComputerUseToolSpec>> =
   get_screen_size: { class: "observe" },
   list_apps: { class: "observe" },
   list_windows: { class: "observe" },
-  get_window_state: { class: "observe" },
+  get_window_state: { class: "observe", screenshot: true },
   get_accessibility_tree: { class: "observe" },
   get_desktop_state: { class: "observe" },
   get_cursor_position: { class: "observe" },

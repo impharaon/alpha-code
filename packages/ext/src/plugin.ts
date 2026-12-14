@@ -54,6 +54,7 @@ import { Skill } from "../../schema/src/skill"
 import { AbsolutePath } from "../../schema/src/schema"
 import { enabledPluginBinDirectories, managedMcpAllowedHere, managedSkillAllowedHere, managedSkillIdentity } from "./package-scope"
 import { modelFacts } from "./model-facts"
+import { createComputerUseHooks } from "./computer-use-hooks"
 import {
   documentSessionActive,
   publishedDocumentHost,
@@ -316,8 +317,19 @@ export const CodePuppyExt: Plugin.Plugin = {
         error,
       })
 
+      // SPEC-computer-use BR-06:看不了图的模型调随包桌面操控时默认不截图(会话所选模型,缺省时取默认模型;查不到 ⇒ 不改)。
+      const computerUse = createComputerUseHooks({
+        facts: (tool) => policy.factsFor(tool),
+        seesImages: async (sessionID) => {
+          const session = await context.session.get({ sessionID: sessionID as never }).catch(() => undefined)
+          const model = session?.model ?? (await context.model.default().catch(() => undefined))?.data
+          return model ? (await modelFacts(context, model).catch(() => undefined))?.image : undefined
+        },
+      })
+
       // ── 执行钩子(P7)────────────────────────────────────────────────────────────────────────
       await context.tool.hook("execute.before", async (event) => {
+        await computerUse.beforeExecute(event)
         // #223 R3→R5 / L5r / ADR-046 D3:web search 逃生开关 —— 抛出即拒掉这次调用(2.x 只有 execute.before 允许失败,抛出被
         // 转成 Tool.Error,只结束这一次调用)。命中面:原生 `cloud_web_search`、2.x 内置的 `websearch` 与按名字认出的第三方搜网工具。
         // 理由与边界见 web-search-kill-switch.ts。

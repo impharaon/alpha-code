@@ -160,7 +160,7 @@ last_reviewed: 2026-12-14
 ## 切片 B 预装种子封口
 
 - 依据：规格 v1 BR-07、AC-01（已安装且已开启、首轮工具表）、AC-05（种子侧四层对齐）；alpha-work 同步后的设计 v1 @ `079d655`（`core-skills` / `dev-kit` 定位符取 4，`browser_*` 归类，屏蔽集合增 `install_extension`、`parse_visual_regions`、`install_ffmpeg`）；#2010 当前正文（授权按 D-01/D-02 抬 `packages/ui-mac/src/main` 的模块体积基线）；codepuppy-plugins#45 合入 `9ceb1e67135e1f31184311ba618cde55c3bb6ee4` 并发 Release `v2026.12.14.3`（本地同字节副本 `/tmp/cp-plugins-rel-2026.12.14.3`）。
-- 核对：待编排器核对（r2 brief 要求本节与实施同批写出）
+- 核对：`14081d4817` · Orchestrator (Gemini 4) · 通过
 
 ### 改动（切片 B）
 
@@ -209,3 +209,13 @@ last_reviewed: 2026-12-14
 2026-12-14 · B3（`b1b3df3bbb`）：改表后 ① 棘轮为 0 告警。② 仍点名 5 个文件，它们在 `origin/alpha` 上就已超 800 行，本分支各加几行：`plugin-package.ts` 854→870、`context-injection.ts` 1002→1009、`plugin.ts` 804→816、`index.ts` 1735→1758、`server.ts` 1667→1674。按该闸规则只能拆分或在票面写明，交编排器决定，本分支未拆。
 
 2026-12-14 · 文档：`bin/check --static` 的 `[8/14]` 只查改过的 Markdown；`docs/architecture/modules.md` 在切片 A 里改过，其中一行仍链到 #2007 已删除的 `automation-engine.ts`（`origin/alpha` 上已断）。只把这一句改成现在的入口 `automation-scheduler.ts`（本机任务 FIFO 串行跑在主引擎上），同一行其余说法未动。
+
+2026-12-14 · r3（Codex R1 审查修复，1 Blocker / 7 Major / 1 Minor）：
+- **Blocker 冒名服务**：`packages/ext/src/policy/catalog.ts` 与 `packages/ext/src/hub-tools.ts`（新增 `namesBundledComputerUse`）—— 不带 `codepuppy-bundled` 权威、却叫 `codepuppy-computer-use` 的工具，判定时先把点名随包服务的规则（`mcp:codepuppy-computer-use:*` 身份规则与档位里以它为资源的条目）放到一边，按普通第三方 MCP 判，再把结论钉在尾部。判据改为把真实底座规则（`* allow`）一起交给 `catalogRules`：`packages/ui-mac/src/main/codepuppy-config-injection.test.ts`（三档 × 四个工具名：只读档询问、请求审批档询问 / 按服务开启后放行、全部批准档放行；真随包的 `get_window_state` 在只读与请求审批两档放行）与 `packages/ext/src/policy/register-policy.test.ts`（真引擎：只读档下冒名的 `get_window_state` 弹出一次询问、驳回后零执行）。已知坏：换回 HEAD 的 `catalog.ts`，前者只读档冒名得 `allow`，后者没有询问、直接执行。
+- **Major 1 嵌套输出文件参数**：`packages/ui-mac/src/shared/computer-use-service.ts` 递归剥掉对象与数组里任何 `*_out_file` 键，`classifyComputerUseTools` 递归删掉嵌套 schema 的同名属性与 `required` 项；判据在 `packages/ui-mac/src/shared/computer-use-service.test.ts` 与 `packages/ui-mac/src/main/cua-daemon-host.test.ts`（`run_steps` 的 `observe` 与 `steps[].args` 两处都到不了驱动）。
+- **Major 2/3/4 宿主**：`packages/ui-mac/src/main/cua-daemon-host.ts` —— 进入调用时记下代数，每个 `await`（退役、拉起、建代理、调用、缺权探测）之后复核「包仍启用且代数未变」，否则收尾并回 `package_disabled`；退役与拉起串行，晚到的旧代就绪被丢弃；直接调 `check_permissions` 报缺权时同样一次性注册 / 打开设置并标记换代；新增 `releaseSession`。`packages/ui-mac/src/main/plugin-session-lifecycle.ts` 在会话删除 / 归档时回调，`packages/ui-mac/src/main/server.ts` 接到宿主。判据：`cua-daemon-host.test.ts` 三条（已知坏：HEAD 宿主 13 过 3 红）与 `packages/ui-mac/src/main/hub-view.test.ts` 一条接线。观察：按本轮裁决逐字实现，调用已发给驱动、返回前包被关掉时回 `package_disabled`，该动作可能已执行，结果不再交给模型。
+- **Major 5 拒绝码**：`packages/ui-mac/resources/cua-mcp/server.ts` 的 `withWireCode` 在 `structuredContent.code` / `refusal.code` 没出现在任何文字块时追加一行 `[code: …]`；判据 `packages/ui-mac/src/main/cua-mcp-server.test.ts`（`background_unavailable`、`permission_denied`；已在文字里的不重复）。core 把 `isError` 结果只拼文字块交给模型是上游行为，由 `packages/core/test/mcp.test.ts`「fails the call when MCP reports isError」钉住，未改。重建 `dist-cua-mcp/` 后重写声明样本 `packages/ui-mac/src/main/fixtures/office-mcp/tools.json` 与 `PROVENANCE.txt`：只有 `cua-mcp/server.js` 摘要变。
+- **Major 6 缓存命中复核**：`packages/ui-mac/scripts/build-cua-runtime.ts` 戳记改为 JSON（归档钉住值 + 三个文件装入时的 sha256），命中时逐个比对磁盘字节，不符就从缓存归档重解；判据 `packages/ui-mac/src/main/build-cua-runtime.test.ts`（两平台：改一字节、改许可、旧文本戳记、换归档钉住值都不复用）。已知坏：去掉磁盘比对后两条红。本机已有构建目录的旧文本戳记会在下次构建时重解一次。
+- **Major 7 Windows 打包阶段**：`packages/ui-mac/scripts/bundled-runtimes.ts` —— electron-builder 拷 extraResources 时就给 `.exe` 签名（早于 afterPack），所以 win32 的 afterPack 只核文件集合、PE 目标与零扩展，摘要留给 `finalizeCuaSignatures` 之后的 afterSign；mac 的 afterPack 照旧比摘要。判据 `packages/ui-mac/src/main/bundled-runtimes.manifest.test.ts`（win32：拷贝时签名 → afterPack 过 → 未封口的 afterSign 红 → 封口后过；mac：签名前 afterPack 过、改字节后红）。已知坏：换回 HEAD 的条件，win32 afterPack 报摘要不符。观察（读码，未实跑）：视频运行时（`checkVideoRuntime` 比 `runtime.json` 里含 `helpers/*.exe` 的摘要）与启动器（`checkLauncherBundle`）在 win32 afterPack 也比摘要，CI 签名的 Windows 包会遇到同一先后次序；它们早于 #2010，本轮未改，交编排器。
+- **Minor 1 对齐扫描面**：`packages/ui-mac/src/main/websearch-prompt-tool-parity.test.ts` 读每个种子包 `skills/` 树下的全部 `.md`（含 `references/*.md`），第 1 层加入第一方声明里桌面操控工具的说明。扩面后点出 `package:office` 的 `WORKFLOW.md` 写的 `codepuppy_office.OfficeExcel`：它是 Office 脚本导入的 Python 类，与已豁免的 `from codepuppy_office import` 同一模块，按该写法加入 `NOT_TOOL_FORMS` 并在判官自检里钉住；调用式的 `codepuppy_office` 仍会被点名。上文「风险（切片 B）」里「`references/*.md` 不在该测试的读取面」从此不再成立。
+- `scripts/module-size-ratchet.tsv`：`packages/ui-mac/src/main` 一行 68063 → 68158（+95：`cua-daemon-host.ts` +81、`plugin-session-lifecycle.ts` +13、`server.ts` +1）。

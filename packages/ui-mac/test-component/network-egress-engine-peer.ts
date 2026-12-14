@@ -4,6 +4,7 @@ import { codepuppyEngine, type Running } from "./codepuppy-engine"
 import { serveCredentialsFromOutside } from "./credential-table"
 import { codepuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import { applyProcessFence } from "../src/main/process-fence-apply"
+import { buildPackageManagerControlReply, buildWriteScopeReply } from "../src/main/codepuppy-sidecar-messages"
 import { writeFileSync } from "node:fs"
 import { join } from "node:path"
 
@@ -40,7 +41,21 @@ server.setRequestHandler("tools/list", async () => ({ tools: [] }))
 await server.connect(new StdioServerTransport())
 `)
 const listeners: Array<(event: { data: unknown }) => void> = []
-const post = (message: unknown) => process.send?.(message)
+// Production main answers every ext request (hub-view.ts receive); one left unanswered waits the hub bridge's 20 s timeout.
+// This stand-in answers the two a fenced Shell sends with "unavailable", the result the ext falls back to on that timeout:
+// the package-manager authorization (the Shell keeps its original spawn) and the write scope (the engine's own ask stands,
+// no refused-write card).
+const standInReply = (message: unknown) => {
+  const request = message as { type?: unknown; id?: unknown }
+  if (typeof request?.id !== "number") return
+  if (request.type === "codepuppy.package-manager.request") return buildPackageManagerControlReply(request.id, { ok: false, error: "unavailable" })
+  if (request.type === "codepuppy.write-scope.request") return buildWriteScopeReply(request.id, { error: "unavailable" })
+}
+const post = (message: unknown) => {
+  const reply = standInReply(message)
+  if (reply) { queueMicrotask(() => listeners.forEach((listener) => listener({ data: reply }))); return }
+  process.send?.(message)
+}
 ;(process as unknown as { parentPort: unknown }).parentPort = {
   postMessage: post,
   on: (_event: string, listener: (event: { data: unknown }) => void) => listeners.push(listener),

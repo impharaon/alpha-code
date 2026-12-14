@@ -25,7 +25,9 @@ export function PreviewImage(props: {
       const context = canvas.getContext("2d")
       if (!context) throw new Error("image canvas unavailable")
       context.drawImage(image, 0, 0)
-      if (!await window.api.imageAction(action, canvas.toDataURL("image/png"), props.alt)) setFailed(true)
+      const png = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"))
+      if (!png) throw new Error("image encoding failed")
+      if (!await window.api.imageAction(action, new Uint8Array(await png.arrayBuffer()), props.alt)) setFailed(true)
     } catch {
       setFailed(true)
     }

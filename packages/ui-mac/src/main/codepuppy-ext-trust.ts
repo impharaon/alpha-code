@@ -9,7 +9,8 @@
 // 决策(granted/denied)都落盘 —— 拒绝 = 该项目仅文本类(skill/agent 说明字段/command)生效,且不再重复弹。
 // 版本化:告知内容实质变更时 bump EXTENSIONS_CONSENT_VERSION → 旧决策失效、重新弹。
 
-import { WITHHELD_KINDS, type WithheldItem } from "@opencode/schema/codepuppy-project-config"
+import { WITHHELD_KINDS, type NativeFileKind, type WithheldItem } from "@opencode/schema/codepuppy-project-config"
+import type { NativeSourceRowV1 } from "../shared/native-source-view"
 import { PROJECT_HIDDEN_DIR } from "../shared/project-hidden-dir"
 import { parseProjectJsonc } from "../shared/project-jsonc"
 import type { ProjectTrustEntry } from "./project-trust-truth"
@@ -89,5 +90,16 @@ export function projectExecutableRows(exec: ProjectExecutables, withheld: readon
       return name
     })
     return names.length ? [`· ${labels[index]}:${names.join("、")}`] : []
+  })
+}
+
+const NATIVE_LABELS: ReadonlyArray<readonly [NativeFileKind, string]> = [["skill", "技能"], ["command", "命令"], ["agent", "助手"], ["mcp", "连接器(MCP)"], ["plugin", "插件"]]
+
+/** I-47:定制中心卡上点「允许」而项目没有可执行物时,确认框列出项目里等待同意的本机条目(每类一行,与上面同一格式)。 */
+export function projectNativeRows(rows: readonly NativeSourceRowV1[]): string[] {
+  const waiting = rows.filter((row) => row.scope === "project" && row.consent === "awaiting-consent" && !row.removed)
+  return NATIVE_LABELS.flatMap(([kind, label]) => {
+    const names = [...new Set(waiting.filter((row) => row.kind === kind).map((row) => (kind === "command" ? `/${row.entry}` : row.entry)))]
+    return names.length ? [`· ${label}:${names.join("、")}`] : []
   })
 }

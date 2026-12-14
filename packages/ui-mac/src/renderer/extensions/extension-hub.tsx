@@ -2765,7 +2765,7 @@ export function ExtensionHub(props: {
     if (!directory || allowing()) return
     setAllowing(true)
     try {
-      const result = await extIpc.trustCheck(directory)
+      const result = await extIpc.trustCheck(directory, "hub-allow")
       if (result.persistError) {
         pushToast({ kind: "error", title: t("codepuppy.ext.trustPersistFailed"), detail: t("codepuppy.ext.trustPersistDetail") })
         return

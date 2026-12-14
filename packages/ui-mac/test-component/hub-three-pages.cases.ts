@@ -268,7 +268,7 @@ Object.defineProperty(window, "api", {
       },
       hubView: async () => ({ directory: "/", rows: hubRows, warnings: hubWarnings }),
       // 项目同意:与打开项目时同一个确认,main 记下这一项目的决定(这里直接答「允许了」)。
-      trustCheck: async (directory: string) => { calls.trustCheck.push(directory); return { prompted: true, granted: true } },
+      trustCheck: async (directory: string, origin?: string) => { calls.trustCheck.push(`${directory}#${origin}`); return { prompted: true, granted: true } },
       // 技能 / 助手详情:生产的 main 读法(严格解码 + 包账本条目),这里只替换账本那一跳。
       entityDetail: async (ref: unknown) => {
         calls.entityDetail.push(ref)
@@ -2159,7 +2159,7 @@ test("native project rows show consent words and the manage page writes the full
       expect(q("[data-more]", projectRow()!)).toBeNull()
       expect(q("[data-native-allow]", projectRow()!)?.textContent).toBe("允许")
       click(q("[data-native-allow]", projectRow()!))
-      await waitFor(() => expect(calls.trustCheck).toEqual([project]))
+      await waitFor(() => expect(calls.trustCheck).toEqual([`${project}#hub-allow`]))
       await waitFor(() => expect(calls.reloadRequest).toEqual([expect.objectContaining({ reason: "project trusted" })]))
     } else {
       // 已拒绝的项目:开关照常可拨,状态仍是项目同意那一词

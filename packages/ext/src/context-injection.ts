@@ -37,7 +37,7 @@
 // (`codepuppy-behavior.ts` 是一个字符串,`codepuppy-identity.ts` 是两个纯函数;测试钉住它们保持零 import ——
 // 否则 ext 的自包含 bundle 会把 main 世界拖进引擎,ADR-006)。ui-mac 生产代码不 import 本登记簿:
 // 它写自己的常量,咽喉在 ui-mac 那边跑真注入后逐字比对(`#1305` 起是整份 config 的一道,见下)。
-// identity 随能力探测变长(4 种形状,327–729 B):对 `CodePuppyCapabilities` 的每个布尔组合跑**生产**
+// identity 随能力探测变长(8 种形状,568–1,148 B):对 `CodePuppyCapabilities` 的每个布尔组合跑**生产**
 // `buildCodePuppyIdentity` 各登记一条 —— 域常量按接口键集类型锁死,加一个能力字段而没扩域即 typecheck 红。
 //
 // 第六处也在 ui-mac(`#1299`,REQ-157 的最后一块):主进程经 `cfg.agent.<name>.{prompt,description}` 写进三个
@@ -59,6 +59,7 @@
 import { CODEPUPPY_AGENT_TEXT, type CodePuppyAgentText } from "../../ui-mac/src/main/codepuppy-agents"
 import { CODEPUPPY_BEHAVIOR_MD } from "../../ui-mac/src/main/codepuppy-behavior"
 import { buildCodePuppyIdentity, type CodePuppyCapabilities } from "../../ui-mac/src/main/codepuppy-identity"
+import { COMPUTER_USE_DISABLED_NOTE, COMPUTER_USE_INTERRUPTED_NOTE, COMPUTER_USE_PERMISSION_NOTES } from "../../ui-mac/src/shared/computer-use-service"
 import { CLOUD_NATIVE_TOOLS } from "../../schema/src/codepuppy-cloud-tools"
 import { PROJECT_HIDDEN_DIR } from "../../ui-mac/src/shared/project-hidden-dir"
 import {
@@ -219,7 +220,8 @@ const CAP_DESCRIPTION = 1024
 const CAP_BODY = 8192
 // `#1296`:identity 说明(产品名 + 本会话能力事实)按设计要小,且每个会话、每个模型都带 —— 1 KiB 顶。
 // 2026-09-08 实测最大形状(两项能力全开)729 B = 71%;再加一行能力事实(~150 B)仍在顶内。
-const CAP_IDENTITY = 1024
+// SPEC-computer-use BR-08:第三个能力键 computerUse 让最长形状(三项全开)到 1,148 B;上限随之放到 1,280。
+const CAP_IDENTITY = 1280
 
 // ── ui-mac instructions 通路(`#1296`)────────────────────────────────────────────
 // identity 正文是 caps 的函数。域 = `CodePuppyCapabilities` 的键集(**类型锁**:`Record<keyof Required<…>, true>`
@@ -230,6 +232,7 @@ const CAP_IDENTITY = 1024
 const IDENTITY_CAPS_DOMAIN: Record<keyof Required<CodePuppyCapabilities>, true> = Object.freeze({
   websearch: true,
   cloudReady: true,
+  computerUse: true,
 })
 
 /**
@@ -623,6 +626,10 @@ function toolFailureFragments(): (TemplateFragment | TextFragment | WrapperFragm
     defineText({ id: WRITE_REFUSED_ID, sink: "tool-failure", text: WRITE_REFUSED_NOTE, maxBytes: CAP_DESCRIPTION }),
     defineText({ id: WRITE_APPROVED_RETRY_ID, sink: "tool-failure", text: WRITE_APPROVED_RETRY_NOTE, maxBytes: CAP_DESCRIPTION }),
     defineText({ id: NOTHING_PRODUCED_ID, sink: "tool-failure", text: NOTHING_PRODUCED_NOTE, maxBytes: CAP_DESCRIPTION }),
+    // SPEC-computer-use BR-08(ADR-005 第 3 层):main 的桌面操控宿主经桥接交回模型的缺权引导、中途断开与包已关的话(computer-use-service.ts)。
+    ...Object.entries(COMPUTER_USE_PERMISSION_NOTES).map(([item, text]) => defineText({ id: `tool-failure.computer-use.permission.${item}`, sink: "tool-failure", text, maxBytes: CAP_DESCRIPTION })),
+    defineText({ id: "tool-failure.computer-use.interrupted", sink: "tool-failure", text: COMPUTER_USE_INTERRUPTED_NOTE, maxBytes: CAP_DESCRIPTION }),
+    defineText({ id: "tool-failure.computer-use.disabled", sink: "tool-failure", text: COMPUTER_USE_DISABLED_NOTE, maxBytes: CAP_DESCRIPTION }),
     ...(Object.entries(POLICY_DENY_DETAIL) as [PolicyDenyReason, string | undefined][]).map(([reason, detail]) =>
       defineTemplate({
         id: policyDenyId(reason),

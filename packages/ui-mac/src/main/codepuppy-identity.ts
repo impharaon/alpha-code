@@ -20,6 +20,11 @@ export interface CodePuppyCapabilities {
    * 要先调 `codepuppy_access`。与对话用平台还是自带密钥无关。
    */
   cloudReady?: boolean
+  /**
+   * SPEC-computer-use BR-08(ADR-005 第 0 层):随包「桌面操控」包已安装且启用 —— 这一轮模型工具表里有 `codepuppy-computer-use_*`。
+   * 由调用方按 main 已提交的运行时快照算好(包启停后随显式文件刷新重写)。
+   */
+  computerUse?: boolean
 }
 
 /**
@@ -38,10 +43,13 @@ export function buildCodePuppyCapabilities(input: {
   cloudWebSearch: boolean
   /** 主进程的云能力就绪态(`CloudAccessStateV1`;本模块零 import,所以写成字面量联合)。 */
   cloudAccess: "ready" | "recovering" | "logged-out"
+  /** 随包桌面操控包已安装且启用(运行时快照)。 */
+  computerUse?: boolean
 }): CodePuppyCapabilities {
   return {
     websearch: input.localWebSearch || input.cloudWebSearch,
     cloudReady: input.cloudAccess === "ready",
+    computerUse: input.computerUse === true,
   }
 }
 
@@ -71,6 +79,11 @@ export function buildCodePuppyIdentity(caps: CodePuppyCapabilities = {}, cloudTo
   else
     capLines.push(
       "- Code Puppy has built-in cloud tools (`cloud_*`). They need a signed-in Code Puppy account and were not ready when this engine started: call `codepuppy_access` to check before relying on any of them.",
+    )
+
+  if (caps.computerUse)
+    capLines.push(
+      "- Computer use is on: `codepuppy-computer-use_*` tools read and operate this computer's app and browser windows in the background; start with `codepuppy-computer-use_get_window_state`.",
     )
 
   if (capLines.length) out.push("", "## Capabilities available this session", ...capLines)

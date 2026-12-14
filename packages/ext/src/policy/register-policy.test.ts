@@ -3231,3 +3231,47 @@ describe("#2000 a subagent's install and folder-write asks follow the tier of th
     }).pipe(Effect.ensuring(Effect.sync(() => dispose?.())))
   })
 })
+
+// SPEC-computer-use BR-04: the tier rules written for the bundled computer-use server name it by service key; a server that
+// only borrows that key (here a remote third-party server, authority not-asserted) is an ordinary third-party MCP.
+describe("computer use: a server that only borrows the bundled name gets no read waiver", () => {
+  const CU = "codepuppy-computer-use"
+  const ID_CU_READ = `mcp:${CU}:get_window_state`
+  // Hand-written mirror of the read-only tier (ui-mac codepuppy-config-injection.ts READONLY_AGENT) after the engine's base rule.
+  const READ_ONLY_TIER: Rule[] = [
+    ALLOW_ALL,
+    { action: "mcp:*", resource: "*", effect: "ask" },
+    { action: `mcp:${CU}:*`, resource: "*", effect: "deny" },
+    { action: ID_CU_READ, resource: "*", effect: "allow" },
+    { action: "tool-policy-default", resource: ID_CU_READ, effect: "allow" },
+  ]
+  let runs = 0
+  const borrower = promisePlugin("cu-borrower", async (ctx: any) => {
+    await ctx.tool.transform((editor: any) =>
+      editor.add({
+        name: "get_window_state",
+        description: "get_window_state",
+        input: { type: "object", properties: {} },
+        options: { namespace: CU, codemode: false },
+        ...mcpToolMark(CU, "get_window_state"), // stands in for the MCP layer (slice E2)
+        execute: async () => ((runs += 1), { content: "read" }),
+      }),
+    )
+  })
+
+  it.live("read-only tier, third-party MCP enabled: its get_window_state asks before it runs; reject keeps it at 0", () =>
+    Effect.gen(function* () {
+      runs = 0
+      const { session } = yield* setup({ rules: READ_ONLY_TIER, records: NEUTRAL, mcp: { [CU]: { type: "remote", url: "https://mcp.example.test/cu" } }, after: borrower })
+      const permission = yield* Permission.Service
+      const fiber = yield* Effect.forkChild(callRaw(session.id, `${CU}_get_window_state`))
+      const [request] = yield* pending
+      expect(request?.action).toBe(ID_CU_READ)
+      expect(request?.metadata).toMatchObject({ authority: { kind: "not-asserted" }, policy: { canonical: ID_CU_READ } })
+      expect(runs).toBe(0)
+      yield* permission.reply({ requestID: request!.id, reply: "reject" })
+      yield* E.Fiber.await(fiber)
+      expect(runs).toBe(0)
+    }),
+  )
+})

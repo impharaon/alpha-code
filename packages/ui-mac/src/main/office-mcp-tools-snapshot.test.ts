@@ -15,6 +15,7 @@ import { join } from "node:path"
 import { OFFICE_MCP_TOOLS_FIXTURE, OFFICE_MCP_SERVER, renderOfficeMcpTools } from "../../scripts/gen-office-mcp-tools"
 import { CODEPUPPY_OFFICE_CONNECTORS, codepuppyOfficeInstallCommand } from "../shared/office-advisories"
 import { VIDEO_DECLARATION_ID } from "../shared/video-service"
+import { COMPUTER_USE_DECLARATION_ID, COMPUTER_USE_SERVICE_COMMAND, classifyComputerUseTools, type RawCuaTool } from "../shared/computer-use-service"
 import { buildVideoMcp } from "../../scripts/build-video-mcp"
 
 const scratch = mkdtempSync(join(tmpdir(), "codepuppy-1565-snapshot-"))
@@ -75,11 +76,23 @@ test("the tools.json sample matches today's server.py, install commands and form
   type Declaration = { command: unknown; codeSha256: Record<string, string>; tools: unknown[] }
   const sample = JSON.parse(readFileSync(OFFICE_MCP_TOOLS_FIXTURE, "utf8")) as { formats: Record<string, Declaration> }
   const formats = CODEPUPPY_OFFICE_CONNECTORS.map((connector) => connector.format)
-  expect(Object.keys(sample.formats).sort()).toEqual([...formats, VIDEO_DECLARATION_ID].sort())
+  expect(Object.keys(sample.formats).sort()).toEqual([...formats, VIDEO_DECLARATION_ID, COMPUTER_USE_DECLARATION_ID].sort())
   const serverDigest = sha256(readFileSync(OFFICE_MCP_SERVER))
   for (const format of formats) {
     expect(sample.formats[format]!.command).toEqual(codepuppyOfficeInstallCommand(format))
     expect(sample.formats[format]!.codeSha256).toEqual({ "office-mcp/server.py": serverDigest })
     expect(sample.formats[format]!.tools.length).toBeGreaterThan(0)
   }
+})
+
+// DESIGN-computer-use §4.3:桌面操控的声明 —— 固定三段命令、无环境与 cwd、三份受保护文件;工具就是对一次真实导出跑生产分类的结果
+// (样本过期或分类表改了而声明没重生,这里就红)。
+test("the computer-use declaration in the sample is the classified real export with the fixed command and three protected files", () => {
+  const sample = JSON.parse(readFileSync(OFFICE_MCP_TOOLS_FIXTURE, "utf8")).formats[COMPUTER_USE_DECLARATION_ID]
+  const raw = JSON.parse(readFileSync(join(import.meta.dir, "fixtures", "cua-mcp", "describe-darwin.json"), "utf8")).tools as RawCuaTool[]
+  expect(sample.command).toEqual([...COMPUTER_USE_SERVICE_COMMAND])
+  expect(sample.environment).toEqual({})
+  expect(sample.cwd).toBeNull()
+  expect(Object.keys(sample.codeSha256).sort()).toEqual(["cua-driver/cua-driver", "cua-mcp/server.js", "cua-mcp/tools-schema.json"])
+  expect(sample.tools).toEqual(JSON.parse(JSON.stringify(classifyComputerUseTools(raw))))
 })

@@ -169,6 +169,30 @@ test("main watcher updates user last-good and factory skills separately; malform
   } finally {stop()}
 })
 
+// SPEC-computer-use BR-08:包提交后 main 调 syncExplicitConfig;身份文件按当下的快照重写(桌面操控随包包启停),内容不变不写。
+test("computer use: a package commit rewrites the identity file through the running watch, and only when it changed", () => {
+  const input=setup()
+  const files=writeEngineConfigFiles({...input,layer:LAYER,models:undefined})
+  const identity=path.join(input.userDataPath,"identity.md")
+  fs.mkdirSync(path.dirname(identity),{recursive:true})
+  fs.writeFileSync(identity,"off\n")
+  let enabled=false
+  let renders=0
+  const stop=watchExplicitSources({file:path.join(input.configDirectory,"opencode.jsonc"),userFile:files.explicitConfig,normalize:normalizeEngineConfigDocument,root:input.root,userConfig:input.userConfig,layer:LAYER,skills:()=>LAYER.skills,
+    identity:{file:identity,render:()=>{renders++;return enabled?"on\n":"off\n"}},log:()=>{}})
+  try {
+    const before=fs.statSync(identity,{bigint:true})
+    syncExplicitConfig()
+    const after=fs.statSync(identity,{bigint:true})
+    expect(fs.readFileSync(identity,"utf8")).toBe("off\n")
+    expect([after.ino,after.mtimeNs]).toEqual([before.ino,before.mtimeNs])
+    enabled=true
+    syncExplicitConfig()
+    expect(fs.readFileSync(identity,"utf8")).toBe("on\n")
+    expect(renders).toBe(2)
+  } finally {stop()}
+})
+
 test("main write failures expose only path and errno, and watcher errors have a listener", () => {
   const input=setup()
   fs.mkdirSync(input.userDataPath,{recursive:true})

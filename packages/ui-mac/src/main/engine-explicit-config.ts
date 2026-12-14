@@ -19,6 +19,8 @@ import type { CloudAccessStateV1 } from "../shared/cloud-native-bridge"
 import { CLOUD_NATIVE_TOOLS } from "@opencode/schema/codepuppy-cloud-tools"
 import { CODEPUPPY_BEHAVIOR_MD } from "./codepuppy-behavior"
 import { buildCodePuppyCapabilities, buildCodePuppyIdentity } from "./codepuppy-identity"
+import { computerUseEnabled } from "../shared/computer-use-service"
+import { readRuntimeSnapshot } from "../shared/extension-runtime-snapshot-read"
 import { applyWebSearchDenies, CLOUD_WEB_SEARCH_TOOL_ID, LOCAL_WEB_SEARCH_TOOL_ID } from "./cloud-web-search"
 import { migrateEngineGlobalConfig } from "./engine-global-config"
 import { environmentFromMutableRoot } from "./codepuppy-environment"
@@ -133,11 +135,22 @@ export function watchExplicitSources(input: {
   userConfig?: string
   layer: ExplicitLayer
   skills: () => string[]
+  /** SPEC-computer-use BR-08:身份文件随包启停重写(其余能力事实是 fork 时的)。 */
+  identity?: { file: string; render: () => string }
   log: (line: string) => void
 }): () => void {
   let timer: ReturnType<typeof setTimeout> | undefined
   let lastWritten = readUser(input.file)
+  let lastIdentity = input.identity && readUser(input.identity.file)
   const refresh = () => {
+    if (input.identity) {
+      try {
+        const text = input.identity.render()
+        if (text !== lastIdentity) { writeLayerFile(input.identity.file, text); lastIdentity = text }
+      } catch (error) {
+        input.log(`[codepuppy] could not rewrite ${input.identity.file}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
     let userError: string | undefined
     try { const result = writeUserEngineConfig(input.userFile, input.userConfig, input.normalize, input.root, input.purpose); userError = result.userError; result.diagnostics?.forEach(input.log) } catch (error) { input.log(`[codepuppy] could not rewrite ${input.userFile}: ${error instanceof Error ? error.message : String(error)}`); return }
     if (userError) input.log(`[alpha-code#1667] ${input.userConfig} is not valid (${userError}); keeping the previous engine config`)
@@ -385,12 +398,17 @@ export function writeEngineConfigForFork(
   const denyProbe: Parameters<typeof applyWebSearchDenies>[0] = {}
   applyWebSearchDenies(denyProbe, { killSwitch: bootstrap.webSearch.killSwitch }, () => {})
   const denied = (tool: string) => denyProbe.permissions?.some(rule => rule.action === tool && rule.effect === "deny") === true
-  const instructions = [
-    // `#1897`(ADR-005 第 0 层):能力事实取自本轮模型工具表 —— 原生云工具恒注册,被拒的(kill-switch 下的 cloud_web_search)不列。
-    ...(!bootstrap.switches.identityDisabled ? [[layoutPaths(bootstrap.paths.userData).identity, buildCodePuppyIdentity(
-      buildCodePuppyCapabilities({ localWebSearch: !denied(LOCAL_WEB_SEARCH_TOOL_ID), cloudWebSearch: !denied(CLOUD_WEB_SEARCH_TOOL_ID) && cloudReady, cloudAccess }),
+  // `#1897`(ADR-005 第 0 层):能力事实取自本轮模型工具表 —— 原生云工具恒注册,被拒的(kill-switch 下的 cloud_web_search)不列。
+  // SPEC-computer-use BR-08:桌面操控随包包的启停在 fork 后也会变,所以身份文件按快照现算,包提交后由显式文件刷新重写(watch.identity)。
+  const identity = bootstrap.switches.identityDisabled ? undefined : {
+    file: layoutPaths(bootstrap.paths.userData).identity,
+    render: () => buildCodePuppyIdentity(
+      buildCodePuppyCapabilities({ localWebSearch: !denied(LOCAL_WEB_SEARCH_TOOL_ID), cloudWebSearch: !denied(CLOUD_WEB_SEARCH_TOOL_ID) && cloudReady, cloudAccess, computerUse: computerUseEnabled(readRuntimeSnapshot(root)) }),
       CLOUD_NATIVE_TOOLS.filter((name) => !denied(name)),
-    )]] : []),
+    ),
+  }
+  const instructions = [
+    ...(identity ? [[identity.file, identity.render()]] : []),
     ...(!bootstrap.switches.behaviorDisabled ? [[layoutPaths(bootstrap.paths.userData).behavior, CODEPUPPY_BEHAVIOR_MD]] : []),
   ]
   for (const [name, body] of instructions) writeLayerFile(name!, body!)
@@ -399,6 +417,6 @@ export function writeEngineConfigForFork(
   const files = writeEngineConfigFiles({ purpose: bootstrap.purpose, userDataPath: bootstrap.paths.userData, root, normalize, configDirectory: bootstrap.paths.engineConfigDirectory, ...(userConfig ? { userConfig } : {}), layer, models })
   return {
     files,
-    watch: { purpose: bootstrap.purpose, file: path.join(bootstrap.paths.engineConfigDirectory, "opencode.jsonc"), userFile: files.explicitConfig, normalize, root, ...(userConfig ? { userConfig } : {}), layer, skills: () => explicitSkillDirs(factoryDirs, layoutPaths(bootstrap.paths.userData).engine) },
+    watch: { purpose: bootstrap.purpose, file: path.join(bootstrap.paths.engineConfigDirectory, "opencode.jsonc"), userFile: files.explicitConfig, normalize, root, ...(userConfig ? { userConfig } : {}), layer, skills: () => explicitSkillDirs(factoryDirs, layoutPaths(bootstrap.paths.userData).engine), ...(identity ? { identity } : {}) },
   }
 }

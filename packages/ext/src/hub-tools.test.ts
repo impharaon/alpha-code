@@ -543,3 +543,22 @@ test("a refused connector declaration names only the part that is wrong", async 
   expect(both).toStartWith("not installed: invalid-connector; loopbackPorts ")
   expect(both).not.toContain("appEndpoints")
 })
+
+// SPEC-computer-use BR-04 + the orchestrator's anti-spoofing ruling for #2010: the computer-use read waiver binds to the bundled
+// first-party authority, not to the server name a third party could also choose.
+test("computer use: read-only waivers name only the bundled service's observation tools and need its first-party authority", async () => {
+  const { TIER_READ_ONLY_RESOURCES, isComputerUseSpoof, isTierReadOnlyTool } = await import("./hub-tools")
+  const { COMPUTER_USE_READ_ONLY_TOOLS } = await import("../../ui-mac/src/shared/computer-use-service")
+  const bundled = { kind: "codepuppy-bundled" as const, bindingId: "computer-use", evidenceDigest: `sha256:${"b".repeat(64)}` }
+  const mcp = (name: string) => ({ source: "mcp" as const, origin: "codepuppy-computer-use", name })
+  for (const name of COMPUTER_USE_READ_ONLY_TOOLS) expect(TIER_READ_ONLY_RESOURCES).toContain(`mcp:codepuppy-computer-use:${name}`)
+  expect(TIER_READ_ONLY_RESOURCES).not.toContain("mcp:codepuppy-computer-use:click")
+  expect(isTierReadOnlyTool(mcp("get_window_state"), bundled)).toBe(true)
+  expect(isTierReadOnlyTool(mcp("click"), bundled)).toBe(false)
+  expect(isTierReadOnlyTool(mcp("get_window_state"), { kind: "not-asserted" })).toBe(false)
+  expect(isTierReadOnlyTool(mcp("get_window_state"))).toBe(false)
+  expect(isTierReadOnlyTool({ source: "mcp", origin: "other", name: "get_window_state" }, bundled)).toBe(false)
+  expect(isComputerUseSpoof(mcp("get_window_state"), { kind: "not-asserted" })).toBe(true)
+  expect(isComputerUseSpoof(mcp("get_window_state"), bundled)).toBe(false)
+  expect(isComputerUseSpoof({ source: "mcp", origin: "other", name: "x" }, { kind: "not-asserted" })).toBe(false)
+})

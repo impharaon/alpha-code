@@ -2,7 +2,7 @@
 // mappings, pack-stage rejection and the packaged video inventory. No build, download or builder run.
 import { expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join, relative, resolve } from "node:path"
 import {
@@ -11,6 +11,7 @@ import {
   runtimeFilterPatterns,
   runtimeOnlyFiles,
   selectBundledBuilds,
+  selectBundledResources,
   type BundledResource,
   type BundledRuntimeManifest,
   type DesktopTarget,
@@ -53,6 +54,24 @@ test("prebuild order follows the declared edges, each node once, for both target
     ],
   }
   expect(selectBundledBuilds({ manifest: reordered, target: mac }).map((node) => node.id)).toEqual(["c", "a", "b"])
+})
+
+// DESIGN-computer-use §6: the bundled cua-driver ships per target, from its own build node, checked at every pack stage.
+test("cua-driver: one resource per target with the executable and both licenses, checked before pack, after pack and after sign", () => {
+  for (const [target, key, executable] of [[mac, "darwin-arm64", "cua-driver"], [win, "win32-x64", "cua-driver.exe"]] as const) {
+    const cua = selectBundledResources({ manifest: bundledRuntimes, target }).filter((item) => item.destination === "cua-driver")
+    expect(cua.map((item) => item.id)).toEqual([`cua-driver-${key}`])
+    expect(cua[0]!.build).toEqual(["cua-runtime"])
+    expect([...cua[0]!.requiredFiles].sort()).toEqual(["LICENSE", "THIRD_PARTY_NOTICES.md", executable].sort())
+    expect(cua[0]!.checks).toEqual(["beforePack", "afterPack", "afterSign"].map((stage) => ({ stage, check: "cua-runtime" })))
+    expect(selectBundledBuilds({ manifest: bundledRuntimes, target }).some((node) => node.id === "cua-runtime")).toBe(true)
+    // The bridge ships beside it; the declaration generator runs after both (its digests cover them).
+    const bridge = selectBundledResources({ manifest: bundledRuntimes, target }).find((item) => item.destination === "cua-mcp")!
+    expect([bridge.source, [...bridge.requiredFiles]]).toEqual(["dist-cua-mcp", ["server.js", "tools-schema.json"]])
+    const ids = selectBundledBuilds({ manifest: bundledRuntimes, target }).map((node) => node.id)
+    expect(ids.indexOf("cua-runtime")).toBeLessThan(ids.indexOf("cua-mcp"))
+    expect(ids.indexOf("cua-mcp")).toBeLessThan(ids.indexOf("office-mcp-tools"))
+  }
 })
 
 test("the graph rejects a cycle, a missing dependency and a duplicate id", () => {
@@ -170,6 +189,46 @@ test("pack stages reject a missing required file and a required file the runtime
     resources: [resource({ id: "r", source: "build", destination: "r" }), resource({ id: "s", source: "other", destination: "r" })],
   }
   await expect(verifyBundledRuntimes({ manifest: overlap, target: mac, stage: "beforePack", packageDir: dir })).rejects.toThrow("both ship r/entry.js")
+})
+
+// DESIGN-computer-use §6 on Windows: electron-builder Authenticode-signs every .exe while it copies extraResources, before afterPack
+// (app-builder-lib winPackager createTransformerForExtraFiles); the declaration digest is sealed in afterSign.
+test("cua-driver pack stages: win32 afterPack accepts an exe signed during copy; afterSign needs the sealed digest; mac afterPack still compares", async () => {
+  const { finalizeCuaSignatures } = await import("../../scripts/build-cua-runtime")
+  const sha256 = (file: string) => new Bun.CryptoHasher("sha256").update(readFileSync(file)).digest("hex")
+  const pack = (target: DesktopTarget, executable: string, header: Uint8Array) => {
+    const dir = temp()
+    const resourcesDir = join(dir, "Resources")
+    const item = selectBundledResources({ manifest: bundledRuntimes, target }).find((entry) => entry.destination === "cua-driver")!
+    const manifest: BundledRuntimeManifest = { builds: [], resources: [item] }
+    const binary = join(resourcesDir, "cua-driver", executable)
+    write(binary)
+    writeFileSync(binary, header)
+    chmodSync(binary, 0o755)
+    for (const name of ["LICENSE", "THIRD_PARTY_NOTICES.md"]) write(join(resourcesDir, "cua-driver", name), name)
+    // The declaration as gen-office-mcp-tools wrote it: the digest of the unsigned build output.
+    write(join(resourcesDir, "office-mcp", "tools.json"), JSON.stringify({ formats: { "codepuppy-computer-use": { codeSha256: { [`cua-driver/${executable}`]: sha256(binary) } } } }))
+    const sign = () => writeFileSync(binary, Buffer.concat([Buffer.from(header), Buffer.from("authenticode signature")]))
+    const verify = (stage: "afterPack" | "afterSign") => verifyBundledRuntimes({ manifest, target, stage, packageDir: dir, resourcesDir })
+    return { resourcesDir, sign, verify }
+  }
+  const pe = new Uint8Array(4096)
+  pe.set([0x4d, 0x5a])
+  new DataView(pe.buffer).setUint32(60, 64, true)
+  pe.set([0x50, 0x45, 0x00, 0x00, 0x64, 0x86], 64)
+  const windows = pack(win, "cua-driver.exe", pe)
+  windows.sign()
+  await windows.verify("afterPack")
+  await expect(windows.verify("afterSign")).rejects.toThrow("declaration digest")
+  finalizeCuaSignatures(windows.resourcesDir, "win32")
+  await windows.verify("afterSign")
+
+  const machO = new Uint8Array(4096)
+  machO.set([0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01])
+  const macos = pack(mac, "cua-driver", machO)
+  await macos.verify("afterPack")
+  macos.sign()
+  await expect(macos.verify("afterPack")).rejects.toThrow("declaration digest")
 })
 
 // #1891: the bundled Node launcher runs the unpacked file worker and resolves nothing inside app.asar.

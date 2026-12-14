@@ -9,6 +9,8 @@ import { normalizeEngineConfigDocument, checkEngineConfigDocument } from "../../
 // 产品改动另记出处:`#1994`(SPEC-desktop-sole-authority-and-ux BR-01,owner 2026-12-07「整套方案批准。」)—— 注入的 `plugins` 多出
 // `-opencode.skill`(上游 OpenCode / Report 技能退役,蒸馏进 Code Puppy 技能);两个自动化档的权限多出改名归口的会改东西的
 // `codepuppy_schedule_*` / `codepuppy_session_*` / `codepuppy_worktree_*` 的 deny。
+// 产品改动另记出处:`#2010`(SPEC-computer-use BR-04,owner U-04「确认」)—— 注入的 agent 权限多出随包桌面操控的规则:只读档的
+// `mcp:codepuppy-computer-use:*` deny 上限,以及只读观察工具的身份放行与 `tool-policy-default` 免问条目。
 //
 // 供数方全是生产的:main 的 `preferAppEnv` + `spawnLocalServer`(假 fork 记下交给 sidecar 的 env 与 start 消息;围栏计划与出网代理端口
 // 由测试给定,同 server.test.ts)→「sidecar 这一步」(sidecar.ts 顶层取 parentPort,结构上不能 import;这里照它 `start()` 的顺序做:

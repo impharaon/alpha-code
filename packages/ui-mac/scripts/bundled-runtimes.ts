@@ -153,8 +153,12 @@ export async function verifyBundledRuntimes(input: {
         await checkVideoRuntime(root, launcherTarget)
       } else if (check === "cua-runtime") {
         const { checkCuaRuntime } = await import("./build-cua-runtime")
-        // 第一方声明的摘要只在包内核对(构建目录旁没有声明):afterPack 时等于未签名字节,afterSign 时等于封口后的字节。
-        const declaration = input.stage === "beforePack" ? undefined : path.join(input.resourcesDir!, "office-mcp", "tools.json")
+        // 第一方声明的摘要只在包内核对(构建目录旁没有声明)。mac:afterPack 时还没签名,等于未签名字节;签名在 sign 回调里封口。
+        // Windows:electron-builder 拷 extraResources 时就给每个 .exe 做了 Authenticode 签名(早于 afterPack,app-builder-lib
+        // winPackager createTransformerForExtraFiles),声明要到 afterSign 才封口 —— 所以 win32 的 afterPack 只核文件集合、PE 目标
+        // 与零扩展,摘要留给 afterSign(finalizeCuaSignatures 之后)。
+        const sealed = input.stage === "afterSign" || (input.stage === "afterPack" && input.target.platform !== "win32")
+        const declaration = sealed ? path.join(input.resourcesDir!, "office-mcp", "tools.json") : undefined
         const found = checkCuaRuntime(root, launcherTarget, declaration)
         if (found.length) throw new Error(found.join("\n"))
       } else if (check === "engine-assets") {

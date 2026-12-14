@@ -10,7 +10,17 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 
-import { CUA_DRIVER_PINS, checkCuaRuntime, cuaDriverSigningOptions, finalizeCuaSignatures, installCuaDriver, type CuaDriverPin, type CuaTarget } from "../../scripts/build-cua-runtime"
+import {
+  CUA_DRIVER_PINS,
+  checkCuaRuntime,
+  cuaDriverSigningOptions,
+  cuaRuntimeReusable,
+  finalizeCuaSignatures,
+  installCuaDriver,
+  writeCuaRuntimeStamp,
+  type CuaDriverPin,
+  type CuaTarget,
+} from "../../scripts/build-cua-runtime"
 
 const dirs: string[] = []
 afterEach(() => dirs.splice(0).forEach((dir) => fs.rmSync(dir, { recursive: true, force: true })))
@@ -148,6 +158,52 @@ describe("checkCuaRuntime", () => {
     fs.writeFileSync(declaration, "{}")
     expect(checkCuaRuntime(dir, "darwin-arm64", declaration).some((line) => line.includes("declaration digest missing"))).toBe(true)
   })
+})
+
+describe("cache reuse (cuaRuntimeReusable)", () => {
+  for (const target of ["darwin-arm64", "win32-x64"] as const) {
+    test(`${target}: an untouched build dir is reused; tampered bytes, a swapped license, an old text stamp or a new archive pin re-extract`, () => {
+      const { file, member } = archive(target)
+      const { files, pins } = licenses()
+      const pin = pinFor(file, member)
+      const root = tmp()
+      const dir = path.join(root, "build")
+      const stamp = `${dir}.stamp`
+      const binary = path.join(dir, target === "win32-x64" ? "cua-driver.exe" : "cua-driver")
+      const fresh = () => {
+        fs.rmSync(dir, { recursive: true, force: true })
+        installCuaDriver({ target, archive: file, pin, licenses: files, licensePins: pins, dir })
+        writeCuaRuntimeStamp(dir, target, stamp, pin)
+      }
+      const reusable = () => cuaRuntimeReusable(dir, target, stamp, pin, pins)
+
+      fresh()
+      expect(reusable()).toBe(true)
+
+      // Same size, same file header, one byte changed past the header: the shape check alone would pass.
+      const bytes = fs.readFileSync(binary)
+      bytes[bytes.length - 1] ^= 0xff
+      fs.writeFileSync(binary, bytes)
+      expect(checkCuaRuntime(dir, target)).toEqual([])
+      expect(reusable()).toBe(false)
+
+      fresh()
+      fs.appendFileSync(path.join(dir, "LICENSE"), "\nedited\n")
+      expect(reusable()).toBe(false)
+
+      fresh()
+      fs.appendFileSync(path.join(dir, "THIRD_PARTY_NOTICES.md"), "\nedited\n")
+      expect(reusable()).toBe(false)
+
+      // The stamp an older build wrote: archive and license pins as text lines, no binary digest.
+      fresh()
+      fs.writeFileSync(stamp, [pin.archive.sha256, pins.LICENSE.sha256, pins["THIRD_PARTY_NOTICES.md"].sha256].join("\n"))
+      expect(reusable()).toBe(false)
+
+      fresh()
+      expect(cuaRuntimeReusable(dir, target, stamp, { ...pin, archive: { ...pin.archive, sha256: "0".repeat(64) } }, pins)).toBe(false)
+    })
+  }
 })
 
 describe("signing (DESIGN-computer-use §6)", () => {

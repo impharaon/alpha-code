@@ -159,22 +159,52 @@ export function finalizeCuaSignatures(resources: string, platform: "darwin" | "w
   writeFileSync(declarationPath, `${JSON.stringify(declaration, null, 2)}\n`)
 }
 
+/**
+ * 戳记(放在构建目录旁边,不进包):装进去时归档的钉住值,与当时三个文件(可执行文件 + 两份许可)的 sha256。
+ * 可执行文件的摘要来自刚按钉住值校验过的归档,许可的摘要就是钉住值。
+ */
+type CuaRuntimeStamp = { archive: string; files: Record<string, string> }
+
+export function writeCuaRuntimeStamp(dir: string, target: CuaTarget, stamp: string, pin: CuaDriverPin = CUA_DRIVER_PINS[target]) {
+  const files = Object.fromEntries(cuaDriverRuntimeFiles(platformOf(target)).map((name) => [name, sha256(join(dir, name))]))
+  writeFileSync(stamp, `${JSON.stringify({ archive: pin.archive.sha256, files } satisfies CuaRuntimeStamp)}\n`)
+}
+
+/**
+ * 每次构建都核对一遍:归档钉住值没变,两份许可的字节等于钉住值,可执行文件的字节等于装进去时记下的摘要,目录形状也对。
+ * 任一不符(换了钉住值、被改过、被替换、戳记读不出)⇒ false,调用方从按 sha256 校验过的缓存归档重新解出。
+ */
+export function cuaRuntimeReusable(
+  dir: string,
+  target: CuaTarget,
+  stamp: string,
+  pin: CuaDriverPin = CUA_DRIVER_PINS[target],
+  licensePins: Record<string, BuildDownloadPin> = CUA_DRIVER_LICENSE_PINS,
+): boolean {
+  let recorded: Partial<CuaRuntimeStamp> | undefined
+  try { recorded = JSON.parse(readFileSync(stamp, "utf8")) } catch { return false }
+  if (recorded?.archive !== pin.archive.sha256 || checkCuaRuntime(dir, target).length > 0) return false
+  for (const name of cuaDriverRuntimeFiles(platformOf(target))) {
+    const expected = licensePins[name]?.sha256 ?? recorded.files?.[name]
+    if (!expected || recorded.files?.[name] !== expected || sha256(join(dir, name)) !== expected) return false
+  }
+  return true
+}
+
 export async function buildCuaRuntime(options: { target?: CuaTarget; root?: string } = {}): Promise<{ dir: string; reused: boolean }> {
   const target = options.target ?? hostTarget()
   if (!target) throw new Error(`the bundled cua-driver builds on darwin-arm64 or win32-x64 hosts, not ${process.platform}-${process.arch}`)
   const pin = CUA_DRIVER_PINS[target]
   const dir = cuaDriverBuildDir(target, options.root)
-  // 戳记放在目录旁边(不进包):记着装进去的是哪组 sha256,钉住值变了就重装。
   const stamp = `${dir}.stamp`
-  const expected = [pin.archive.sha256, ...CUA_DRIVER_LICENSE_FILES.map((name) => CUA_DRIVER_LICENSE_PINS[name].sha256)].join("\n")
-  const reused = readText(stamp) === expected && checkCuaRuntime(dir, target).length === 0
+  const reused = cuaRuntimeReusable(dir, target, stamp, pin)
   if (!reused) {
     const archive = (await downloadBuildAsset({ component: "cua-driver", pin: pin.archive })).path
     const licenses: Record<string, string> = {}
     for (const name of CUA_DRIVER_LICENSE_FILES)
       licenses[name] = (await downloadBuildAsset({ component: "cua-driver-license", pin: CUA_DRIVER_LICENSE_PINS[name] })).path
     installCuaDriver({ target, archive, pin, licenses, dir })
-    writeFileSync(stamp, expected)
+    writeCuaRuntimeStamp(dir, target, stamp, pin)
   }
   const problems = checkCuaRuntime(dir, target)
   if (problems.length) throw new Error(problems.join("\n"))
@@ -199,10 +229,6 @@ function tarRun(args: string[]) {
 
 function sha256(file: string) {
   return createHash("sha256").update(readFileSync(file)).digest("hex")
-}
-
-function readText(file: string) {
-  return existsSync(file) ? readFileSync(file, "utf8") : undefined
 }
 
 if (import.meta.main) {

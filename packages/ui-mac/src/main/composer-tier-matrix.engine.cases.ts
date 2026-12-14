@@ -60,6 +60,9 @@ const protectedPaths: Record<ProtectedFiles.ProtectedPathVariable, string> = {
 Object.assign(process.env, protectedPaths)
 const FACTORY_SKILLS = path.join(sandbox.root, "factory-skills")
 const MCP_CALLS = path.join(sandbox.root, "tiers-mcp-calls.log")
+// Directories the "outside the workspace" cases read must sit outside every FENCE temp root: #2006 (9d860f57cb) lets
+// the temp roots through external_directory, and the sandbox lives under TMPDIR. Test-unique, removed in afterAll (I-08).
+const OUTSIDE_ROOT = path.join(import.meta.dir, "../../../../node_modules/.cache", `tiers-outside-${process.pid}`)
 const BUILD = "build"
 const ASK = "codepuppy-ask"
 const READONLY = "codepuppy-readonly"
@@ -123,6 +126,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await running?.close().catch(() => undefined)
   model.stop()
+  fs.rmSync(OUTSIDE_ROOT, { recursive: true, force: true })
 })
 
 /**
@@ -250,7 +254,7 @@ describe("能力轴:真注入的三档规则 + 引擎底座 + ext 的 evaluate �
   test("R2 工作区外的目录:全部批准 / 请求审批先问,只读拒绝;引擎的工具输出目录、临时目录与出厂技能目录在前两档放行,只读档仍拒绝", async () => {
     const { Global } = await import("@opencode/util/global")
     const dirs = {
-      outside: `${path.join(sandbox.root, "outside")}/*`,
+      outside: `${path.join(OUTSIDE_ROOT, "outside")}/*`,
       toolOutput: `${path.join(Global.Path.data, "tool-output", "ses_x")}/*`,
       tmp: `${path.join(fs.realpathSync(Global.Path.tmp), "work")}/*`,
       skill: `${path.join(FACTORY_SKILLS, "probe-skill")}/*`,
@@ -693,7 +697,8 @@ describe("protected files", () => {
       })
     })
     test(`protected files ordinary outside read ${name}`, async () => {
-      const file = path.join(fs.mkdtempSync(path.join(sandbox.root, "ordinary-outside-")), "plain.txt")
+      fs.mkdirSync(OUTSIDE_ROOT, { recursive: true })
+      const file = path.join(fs.mkdtempSync(path.join(OUTSIDE_ROOT, "ordinary-outside-")), "plain.txt")
       fs.writeFileSync(file, "ordinary-outside-content\n")
       await protectedRow(tier, {}, async (row) => {
         const asked = await row.call("read", { path: file })
@@ -1139,7 +1144,7 @@ describe("R2:用户在四处写的 external_directory 放行照 v1 胜出(全部
     await settled
     return "ask"
   }
-  const allowedDir = path.join(sandbox.root, "user-allowed")
+  const allowedDir = path.join(OUTSIDE_ROOT, "user-allowed")
   const userRule = { permission: { external_directory: { [`${allowedDir}/*`]: "allow" } } }
 
   // #1994 BR-01:桌面宿主不读项目 opencode.json(项目已允许也一样)—— 写在那里的放行到不了引擎,照旧先问;只读仍拒绝。
@@ -1173,7 +1178,7 @@ describe("R2:用户在四处写的 external_directory 放行照 v1 胜出(全部
         const got: Record<string, Outcome> = {}
         for (const tier of TIERS) got[tier] = await outcomeOn(engine, host.projectDirectory, tier, `${allowedDir}/*`)
         expect(got).toEqual(expected({ build: outcome, "codepuppy-ask": outcome, "codepuppy-readonly": "deny" }))
-        expect(await outcomeOn(engine, host.projectDirectory, BUILD, `${path.join(sandbox.root, "not-allowed")}/*`)).toBe("ask")
+        expect(await outcomeOn(engine, host.projectDirectory, BUILD, `${path.join(OUTSIDE_ROOT, "not-allowed")}/*`)).toBe("ask")
       } finally {
         await engine.close()
       }
@@ -1184,7 +1189,7 @@ describe("R2:用户在四处写的 external_directory 放行照 v1 胜出(全部
   // 工作区外的文件(read 工具先断言 external_directory)。结局看引擎的待批列表(询问)与模型下一次收到的工具消息(放行 = 文件内容到了模型,
   // 拒绝 = 具名拒绝)。已知的坏(改之前实测):规则等第一句普通 prompt 才注册 ⇒ 全部批准与请求审批两档直接放行。
   test("第一句是 /goal(经 session.synthetic 起第一轮)⇒ 读工作区外的文件:全部批准直接读,请求审批先问,只读拒绝", async () => {
-    const outsideDir = path.join(sandbox.root, "goal-outside")
+    const outsideDir = path.join(OUTSIDE_ROOT, "goal-outside")
     fs.mkdirSync(outsideDir, { recursive: true })
     const outsideFile = path.join(outsideDir, "note.txt")
     const CONTENT = `cp-goal-outside-${crypto.randomUUID()}`

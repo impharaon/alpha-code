@@ -3,10 +3,14 @@ import { beforeAll, describe, expect, test } from "bun:test"
 import { join } from "node:path"
 import { statSync } from "node:fs"
 import { spawnSync } from "node:child_process"
-import { installOfficeExcel, officeRuntimeDir } from "../../scripts/build-office-runtime"
+import { buildOfficeRuntime, installOfficeExcel } from "../../scripts/build-office-runtime"
 import { officePythonPath } from "../shared/document-resources"
-const runtime = officeRuntimeDir(process.arch === "arm64" ? "arm64" : "x64")
-beforeAll(() => installOfficeExcel(runtime))
+// Build (or reuse) the runtime like office-mcp.test.ts: a fresh clone has no native/office-runtime, and
+// installOfficeExcel only syncs the Excel module into a runtime that must already exist.
+let runtime: string
+beforeAll(async () => {
+  runtime = (await buildOfficeRuntime({ arch: process.arch === "x64" ? "x64" : "arm64" })).dir
+}, 900_000)
 function run(body: string) {
   const result = spawnSync(officePythonPath(runtime, process.platform), ["-I", "-B", "-c", `
 import json,tempfile,zipfile

@@ -9,6 +9,8 @@ import { Card } from "../src/renderer/codepuppy-ui/Card"
 import { KeyValueList } from "../src/renderer/codepuppy-ui/KeyValueList"
 import producer from "../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/producer/account-status.json"
 import accepted from "../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/producer/cloud-job-accepted.json"
+// 与生产外壳同口径:设计系统组件样式在根部导入一次(`#1986` 起旧式管线分支用设计系统的 Button / Textarea)。
+import "../src/renderer/design-system/components.css"
 import "../src/renderer/codepuppy-ui/base.css"
 import "../src/renderer/extensions/extension-hub.css"
 import "../src/renderer/sidebar/account-popover.css"
@@ -99,7 +101,17 @@ function Scene() {
           <CloudFormBox cloud={form} ready={ready} />
         ) : (
           // `#1897`:旧式管线条目(原 CloudDispatchBox)并入 CloudFormBox 的 `spec` 分支。
-          <CloudFormBox spec={{ pipelineKind: box === "code-review" ? "code-review" : "research", budgetDefaults: { max_iter: 3 } } as never} ready={ready} />
+          // `#1986` 起文本字段只由 `inputContract` 生成(CloudPipelineSpec 必填);research 带它自己的一个问题字段。
+          <CloudFormBox
+            spec={
+              {
+                pipelineKind: box === "code-review" ? "code-review" : "research",
+                budgetDefaults: { max_iter: 3 },
+                inputContract: box === "code-review" ? [] : [{ field: "input.question", description: "调研问题", required: true }],
+              } as never
+            }
+            ready={ready}
+          />
         )}
       </div>
     </div>

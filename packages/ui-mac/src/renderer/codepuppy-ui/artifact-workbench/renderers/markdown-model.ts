@@ -8,7 +8,8 @@
 //   · 链接:仅 http/https/mailto 保留 href(渲染端仍只经系统外部打开);javascript:/data:/file:/
 //     vbscript:/相对路径 → href 剥除,只显示文本;
 //   · 图片:默认**不发请求**(REQ-095 AC#4 追踪图);https 远程图保留 URL 供用户显式点击加载,
-//     其余(data:/http:/相对)标记 unsafe,永不可加载;
+//     其余(data:/http:/相对)标记 unsafe,永不可加载;调用方显式 `localImages` 时,相对路径标 local、
+//     保留原文,交给宿主按自己的受控读取解析(右栏文件预览:同一工作区内的受控读取,0.3.7 #file-preview-md);
 //   · 块数上限:超限截断 + 诚实 truncated 标记。
 
 import { marked, type Token, type Tokens } from "marked"
@@ -19,7 +20,7 @@ export type MdInline =
   | { kind: "codespan"; text: string }
   | { kind: "br" }
   | { kind: "link"; href: string | null; children: MdInline[] }
-  | { kind: "image"; src: string | null; alt: string; blocked: "remote" | "unsafe" }
+  | { kind: "image"; src: string | null; alt: string; blocked: "remote" | "unsafe" | "local" }
 
 export type MdBlock =
   | { kind: "heading"; depth: number; children: MdInline[] }
@@ -27,9 +28,12 @@ export type MdBlock =
   | { kind: "code"; lang: string | null; text: string }
   | { kind: "blockquote"; children: MdBlock[] }
   | { kind: "list"; ordered: boolean; start: number | null; items: MdBlock[][] }
-  | { kind: "table"; header: MdInline[][]; rows: MdInline[][][] }
+  | { kind: "table"; header: MdInline[][]; rows: MdInline[][][]; align: MdAlign[] }
   | { kind: "hr" }
   | { kind: "rawhtml"; text: string } // 字面呈现(不解析、不执行)
+
+/** GFM 表格每列的对齐(`:--` / `:-:` / `--:`);null = 没写,按默认左对齐。 */
+export type MdAlign = "left" | "center" | "right" | null
 
 export type MarkdownModel = { blocks: MdBlock[]; truncated: boolean; blockCount: number }
 
@@ -46,19 +50,24 @@ export function safeLinkHref(href: unknown): string | null {
   }
 }
 
-/** 图片策略:https 远程图可由用户显式点击加载("remote");其余一律不可加载("unsafe")。 */
-export function imagePolicy(src: unknown): { src: string | null; blocked: "remote" | "unsafe" } {
+/**
+ * 图片策略:https 远程图可由用户显式点击加载("remote");`local` 时不带协议、不以 / 或 \ 开头的相对路径
+ * 原样交给宿主("local",宿主自己决定能不能读);其余一律不可加载("unsafe")。
+ */
+export function imagePolicy(src: unknown, opts?: { local?: boolean }): { src: string | null; blocked: "remote" | "unsafe" | "local" } {
   if (typeof src !== "string" || src.length === 0) return { src: null, blocked: "unsafe" }
   try {
     const u = new URL(src)
     if (u.protocol === "https:") return { src, blocked: "remote" }
   } catch {
-    /* relative / malformed */
+    if (opts?.local && !/^[\\/]/.test(src)) return { src, blocked: "local" }
   }
   return { src: null, blocked: "unsafe" }
 }
 
-function inlineChildren(tokens: Token[] | undefined, budget: { left: number }): MdInline[] {
+type ParseContext = { left: number; localImages: boolean }
+
+function inlineChildren(tokens: Token[] | undefined, budget: ParseContext): MdInline[] {
   if (!tokens) return []
   const out: MdInline[] = []
   for (const tok of tokens) {
@@ -92,7 +101,7 @@ function inlineChildren(tokens: Token[] | undefined, budget: { left: number }): 
       }
       case "image": {
         const img = tok as Tokens.Image
-        const policy = imagePolicy(img.href)
+        const policy = imagePolicy(img.href, { local: budget.localImages })
         out.push({ kind: "image", src: policy.src, alt: img.text ?? "", blocked: policy.blocked })
         break
       }
@@ -108,7 +117,7 @@ function inlineChildren(tokens: Token[] | undefined, budget: { left: number }): 
   return out
 }
 
-function blockOf(tok: Token, budget: { left: number }): MdBlock | null {
+function blockOf(tok: Token, budget: ParseContext): MdBlock | null {
   switch (tok.type) {
     case "heading": {
       const h = tok as Tokens.Heading
@@ -136,6 +145,10 @@ function blockOf(tok: Token, budget: { left: number }): MdBlock | null {
         kind: "table",
         header: t.header.map((cell) => inlineChildren(cell.tokens, budget)),
         rows: t.rows.map((row) => row.map((cell) => inlineChildren(cell.tokens, budget))),
+        align: t.header.map((_, index) => {
+          const value = t.align[index]
+          return value === "left" || value === "center" || value === "right" ? value : null
+        }),
       }
     }
     case "hr":
@@ -152,7 +165,7 @@ function blockOf(tok: Token, budget: { left: number }): MdBlock | null {
   }
 }
 
-function blocksOf(tokens: Token[], budget: { left: number }): MdBlock[] {
+function blocksOf(tokens: Token[], budget: ParseContext): MdBlock[] {
   const out: MdBlock[] = []
   for (const tok of tokens) {
     if (budget.left <= 0) break
@@ -165,7 +178,7 @@ function blocksOf(tokens: Token[], budget: { left: number }): MdBlock[] {
   return out
 }
 
-export function parseMarkdownModel(source: string, opts?: { maxBlocks?: number }): MarkdownModel {
+export function parseMarkdownModel(source: string, opts?: { maxBlocks?: number; localImages?: boolean }): MarkdownModel {
   const maxBlocks = Math.max(1, opts?.maxBlocks ?? MARKDOWN_MAX_BLOCKS)
   let tokens: Token[]
   try {
@@ -174,7 +187,7 @@ export function parseMarkdownModel(source: string, opts?: { maxBlocks?: number }
     // lexer 失败:诚实降级为单块纯文本(绝不半解析)。
     return { blocks: [{ kind: "code", lang: null, text: source }], truncated: false, blockCount: 1 }
   }
-  const budget = { left: maxBlocks }
+  const budget: ParseContext = { left: maxBlocks, localImages: opts?.localImages === true }
   const blocks = blocksOf(tokens, budget)
   return { blocks, truncated: budget.left <= 0, blockCount: blocks.length }
 }

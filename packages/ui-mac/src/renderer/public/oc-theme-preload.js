@@ -9,7 +9,10 @@
     localStorage.removeItem("opencode-theme-css-dark")
   }
 
-  var scheme = localStorage.getItem("opencode-color-scheme") || "system"
+  // 用户在设置里选的配色(stores/theme.tsx 的 codepuppy.theme.color-scheme)优先;旧键只作回退。
+  // 启动这一屏在 JS 包加载前就要按它取底色,否则选了深色的人冷启动先闪一下浅色。
+  var scheme = localStorage.getItem("codepuppy.theme.color-scheme") || localStorage.getItem("opencode-color-scheme") || "system"
+  if (scheme !== "light" && scheme !== "dark") scheme = "system"
   var isDark = scheme === "dark" || (scheme === "system" && matchMedia("(prefers-color-scheme: dark)").matches)
   var mode = isDark ? "dark" : "light"
 

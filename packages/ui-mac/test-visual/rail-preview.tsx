@@ -6,7 +6,8 @@
 import { render } from "solid-js/web"
 import "../src/renderer/design-system/components.css"
 import "../src/renderer/codepuppy-ui/session-workspace/session-workspace.css"
-import { createPreviewStore } from "../src/renderer/features/preview"
+import { createPreviewStore, SessionRightRail } from "../src/renderer/features/preview"
+import { Button, StartupScreen } from "../src/renderer/design-system"
 import { setRightPanelOpen } from "../src/renderer/codepuppy-ui/session-workspace/right-panel-state"
 import { WorkspaceRightPanel } from "../src/renderer/codepuppy-ui/session-workspace/session-workspace-shell"
 import type { NativePlacement } from "../src/shared/native-view"
@@ -18,13 +19,62 @@ import { createEngineOutput, type TerminalSessions } from "../src/renderer/store
 import { createTerminalView, type TerminalView } from "../src/renderer/services/terminal-renderer"
 import type { CodePuppyTerminalEngineChannel } from "../src/renderer/codepuppy-ui/session-rail/terminal/terminal-rail-core"
 
-const SAMPLES: Record<string, string> = { "report.docx": docx, "deck.pptx": pptx, "sheet.xlsx": xlsx, "chart.png": png }
+const SAMPLES: Record<string, string> = { "report.docx": docx, "deck.pptx": pptx, "sheet.xlsx": xlsx, "chart.png": png, "docs/assets/price-bands.png": png }
+// 0.3.7 #file-preview-code / #file-preview-md:代码(含一行超宽)、6000 行的大文件与一份带表格、提示块、相对图片、远程图、代码块、链接的 Markdown。
+const WIDE = `export const ENTITLEMENT_MATRIX = { free: ["chat"], pro: ["chat", "cloud", "image"], team: ["chat", "cloud", "image", "admin", "audit", "export", "sso", "scim"] } as const // ${"x".repeat(160)}`
+const TEXT: Record<string, string> = {
+  "src/entitlement.ts": [
+    `import { plans } from "./plans"`,
+    ``,
+    `/** 判断账户能不能用某项云能力。 */`,
+    `export function canUse(plan: string, feature: string): boolean {`,
+    `  const allowed = plans[plan] ?? []`,
+    `  return allowed.includes(feature) && feature !== "admin"`,
+    `}`,
+    WIDE,
+    ...Array.from({ length: 44 }, (_, i) => `export const limit${i} = ${i * 10} // 第 ${i} 档`),
+  ].join("\n"),
+  "src/big.ts": Array.from({ length: 6000 }, (_, i) => `export const value${i + 1} = ${i + 1} // line ${i + 1}`).join("\n"),
+  // 名字很长的 Markdown:窄右栏里页签标题省略,不压到「预览 | 源码」与「⋯」上。
+  "docs/2026 年第三季度各渠道价格带复盘与下季度门店扩张计划.md": "# 长标题\n\n正文。",
+  "docs/季度复盘.md": [
+    "# 季度复盘：价格带与渠道",
+    "",
+    "300–500 元价格带贡献了本季度 **41%** 的销量,详见 [数据看板](https://example.com/board)。",
+    "",
+    "> [!NOTE]",
+    "> 西南门店数据截至 9 月 28 日,最后两天按日均补齐。",
+    "",
+    "## 各价格带销量",
+    "",
+    "| 价格带 | 销量（万件） | 占比 |",
+    "| --- | ---: | ---: |",
+    "| 200 元以下 | 22.3 | 9% |",
+    "| 300–500 元 | 101.4 | 41% |",
+    "",
+    "![价格带分布](./assets/price-bands.png)",
+    "",
+    "![追踪像素](https://tracker.example/pixel.png)",
+    "",
+    "## 怎么复现",
+    "",
+    "```sql",
+    "select price_band, sum(units) as units",
+    "from store_sales",
+    "group by price_band;",
+    "```",
+    "",
+    "- 在西南追加 40 家门店",
+    "- 1 月中旬前完成两场品牌直播专场",
+  ].join("\n"),
+}
 const directory = "/Users/me/orbit-web"
 const identity = { serverKey: "sidecar", directory, sessionID: "ses_1" }
 
-type Harness = { __placements: NativePlacement[]; __openPreview: (relPath: string) => void; __openInlinePreview: (url: `data:${string}`) => void; __harnessReady: boolean }
+type Harness = { __placements: NativePlacement[]; __links: string[]; __openPreview: (relPath: string) => void; __openInlinePreview: (url: `data:${string}`) => void; __harnessReady: boolean }
 const harness = window as unknown as Harness
 harness.__placements = []
+harness.__links = []
 
 const reads = new Map<string, Uint8Array>()
 let nextRead = 0
@@ -42,8 +92,9 @@ Object.defineProperty(window, "api", {
     workspaceFile: {
       openRead: async (_directory: string, relPath: string) => {
         const url = SAMPLES[relPath]
-        if (!url) return { ok: false, code: "not-found" }
-        const bytes = new Uint8Array(await (await fetch(url)).arrayBuffer())
+        const text = TEXT[relPath]
+        if (!url && text === undefined) return { ok: false, code: "not-found" }
+        const bytes = text !== undefined ? new TextEncoder().encode(text) : new Uint8Array(await (await fetch(url!)).arrayBuffer())
         const readId = `read_${++nextRead}`
         reads.set(readId, bytes)
         return { ok: true, readId, totalBytes: bytes.length }
@@ -70,12 +121,15 @@ Object.defineProperty(window, "api", {
       setZoom: () => ok({ ok: true }),
     },
     runArtifacts: { projectUsage: () => ok({ ok: false, reason: "harness" }) },
+    openLink: (href: string) => void harness.__links.push(href),
   },
 })
 
 // `?scene=terminal`:终端页签挂一个真终端视图(生产 createEngineOutput + createTerminalView,Ghostty WASM 真画布),
 // 写一行提示符;没有 PTY,输入不去任何地方。脚条与 owner 0.3.5 截图同:运行中 · zsh · 沙箱开启。
 const terminalScene = new URLSearchParams(location.search).get("scene") === "terminal"
+// `?review=1`:会话右栏(生产 SessionRightRail)多一个「审查」页签,四个页签同排在默认 400px 宽里,量窄栏的页签栏。
+const reviewTab = new URLSearchParams(location.search).has("review")
 const views = new Map<string, TerminalView>()
 const terminalSessions = {
   all: () => [{ id: "pty_1", title: "Terminal 1", titleNumber: 1 }],
@@ -110,20 +164,56 @@ harness.__openPreview = (relPath) => preview.open({ kind: "WorkspaceFile", works
 harness.__openInlinePreview = url => preview.open({ kind: "InlineMedia", workspace: { serverKey: identity.serverKey, directory }, sessionID: identity.sessionID, partID: "inline-image", name: "内联图片", mime: "image/png", url })
 setRightPanelOpen(true)
 
+// `?scene=startup` / `?scene=startup-failed`:启动这一屏(0.3.7 #startup-screen / #startup-failed)—— 生产 StartupScreen 与它的样式,
+// 品牌图是仓库里那张真 PNG。
+const startupScene = new URLSearchParams(location.search).get("scene")
+const startup =
+  startupScene === "startup" || startupScene === "startup-failed"
+    ? () => (
+        <div class="ui-root">
+          <StartupScreen
+            mark={png}
+            label="正在启动工作台…"
+            failed={startupScene === "startup-failed"}
+            title="本地引擎未能启动"
+            actions={
+              <>
+                <Button variant="ghost">换到 Ubuntu（WSL）</Button>
+                <Button variant="primary" icon="refresh">
+                  重新启动
+                </Button>
+              </>
+            }
+          />
+        </div>
+      )
+    : undefined
+
 render(
-  () => (
+  () => startup?.() ?? (
     <div class="ui-root a-ui" style={{ position: "fixed", inset: "0", display: "flex" }}>
       <div style={{ flex: "1" }} />
       <div class="a-swk-root" style={{ display: "flex", width: "900px" }}>
         <main style={{ flex: "1" }} />
-        <WorkspaceRightPanel
-          live={{ current: () => ({ identity, project: "orbit-web", title: "", activity: "idle" }), accepts: () => true }}
-          panels={{ files: () => null }}
-          terminalChannel={terminalScene ? () => terminalChannel : undefined}
-          sandbox={terminalScene ? () => true : undefined}
-          preview={preview}
-          files={{ listDir: async () => [] }}
-        />
+        {reviewTab ? (
+          <aside class="a-swk-rail-host" style={{ width: "400px" }}>
+            <SessionRightRail
+              store={preview}
+              review={() => null}
+              terminal={() => null}
+              files={{ workspace: { serverKey: identity.serverKey, directory }, sessionID: identity.sessionID, listDir: async () => [] }}
+            />
+          </aside>
+        ) : (
+          <WorkspaceRightPanel
+            live={{ current: () => ({ identity, project: "orbit-web", title: "", activity: "idle" }), accepts: () => true }}
+            panels={{ files: () => null }}
+            terminalChannel={terminalScene ? () => terminalChannel : undefined}
+            sandbox={terminalScene ? () => true : undefined}
+            preview={preview}
+            files={{ listDir: async () => [] }}
+          />
+        )}
       </div>
     </div>
   ),

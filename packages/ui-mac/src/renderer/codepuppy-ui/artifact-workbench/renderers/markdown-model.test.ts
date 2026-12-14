@@ -85,6 +85,19 @@ describe("imagePolicy(追踪图默认不发请求,REQ-095 AC#4)", () => {
       expect(imagePolicy(bad)).toEqual({ src: null, blocked: "unsafe" })
     }
   })
+  // 0.3.7 #file-preview-md:右栏文件预览显式要相对路径图片(交给同一工作区的受控读取);协议、绝对、协议相对与 data: 仍不可加载。
+  test("显式 local:相对路径原样交给宿主,其余不变", () => {
+    for (const rel of ["./chart.png", "../assets/diagram.svg", "img/a b.png"]) expect(imagePolicy(rel, { local: true })).toEqual({ src: rel, blocked: "local" })
+    for (const bad of ["/etc/x.png", "\\\\host\\x.png", "//t.example/1px.gif", "http://t.example/1px.gif", "data:image/png;base64,AAAA", "file:///x.png", "C:\\x.png"])
+      expect(imagePolicy(bad, { local: true })).toEqual({ src: null, blocked: "unsafe" })
+    const off = parseMarkdownModel(`![a](./chart.png)`)
+    const on = parseMarkdownModel(`![a](./chart.png) ![b](https://t.example/b.png)`, { localImages: true })
+    expect(collectInlines(off.blocks).filter((n) => n.kind === "image")).toEqual([{ kind: "image", src: null, alt: "a", blocked: "unsafe" }])
+    expect(collectInlines(on.blocks).filter((n) => n.kind === "image")).toEqual([
+      { kind: "image", src: "./chart.png", alt: "a", blocked: "local" },
+      { kind: "image", src: "https://t.example/b.png", alt: "b", blocked: "remote" },
+    ])
+  })
 })
 
 describe("恶意 corpus(#187 审计追加:script/SVG/URL/CSS/事件属性/mXSS)", () => {
@@ -150,6 +163,11 @@ describe("正常渲染 + 预算", () => {
     expect(m.blocks.some((b) => b.kind === "table")).toBe(true)
     expect(m.blocks.some((b) => b.kind === "code" && b.lang === "js")).toBe(true)
     expect(m.truncated).toBe(false)
+  })
+  test("GFM 表格列对齐原样带出(左 / 居中 / 右 / 没写)", () => {
+    const m = parseMarkdownModel(`| 渠道 | 状态 | 销量 | 备注 |\n| :-- | :-: | --: | --- |\n| 线上 | 正常 | 101.4 | 无 |\n`)
+    const table = m.blocks.find((b) => b.kind === "table")
+    expect(table?.kind === "table" && table.align).toEqual(["left", "center", "right", null])
   })
   test("块数超限 → 截断 + 诚实标记", () => {
     const src = Array.from({ length: 50 }, (_, i) => `paragraph ${i}`).join("\n\n")

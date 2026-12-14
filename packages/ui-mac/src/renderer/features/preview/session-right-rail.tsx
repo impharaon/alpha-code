@@ -1,8 +1,8 @@
 // 会话右栏(ADR-058 决定 1,AC-05):三个常驻页签「审查 | 文件 | 终端」+ 至多一个动态「预览」页签。
 // 没有单独的「产物」页签:产物在文件页签的「本次产出」里。审查与终端的正文由外壳传入(各自已有权威);
 // 文件与预览在这里。
-import { createMemo, onCleanup, type JSX } from "solid-js"
-import { DropdownMenu, Icon, isMacPlatform, Tabs, type BrandName, type IconName, type MenuEntry, type TabItem } from "../../design-system"
+import { createMemo, onCleanup, Show, type JSX } from "solid-js"
+import { DropdownMenu, Icon, isMacPlatform, SegmentedControl, Tabs, type BrandName, type IconName, type MenuEntry, type TabItem } from "../../design-system"
 import { viewerPlanFor } from "../../codepuppy-ui/session-rail/files/file-viewer-core"
 import { t } from "../../i18n"
 import { enterModal } from "../../codepuppy-ui/modal-presence"
@@ -17,6 +17,7 @@ import "./preview.css"
 /**
  * 预览页签栏的「⋯」(#1994 design §4.7):前后切换 · 缩放 · 文件动作 · 按格式的专属项。
  * 只列当前查看器登记了的动作;没有的不出现,不伪造。没有快捷键(不占 ⌘[ / ⌘])。
+ * Markdown 的「预览 | 源码」不在这里:它是页签栏「⋯」左边的分段控件(0.3.7 #file-preview-md)。
  */
 export function previewMenuEntries(store: PreviewStore): MenuEntry[] {
   const actions = store.viewerActions()
@@ -57,15 +58,6 @@ export function previewMenuEntries(store: PreviewStore): MenuEntry[] {
   }
   if (actions.openExternal) file.push({ label: t("codepuppy.preview.menu.openDefault"), icon: "external", onSelect: actions.openExternal })
   if (actions.openWindow) file.push({ label: t("codepuppy.preview.menu.openWindow"), icon: "maximize", onSelect: actions.openWindow })
-  const markdown = actions.markdownMode
-  if (markdown) {
-    const source = markdown.current() === "source"
-    file.push({
-      label: source ? t("codepuppy.preview.menu.showPreview") : t("codepuppy.preview.menu.showSource"),
-      icon: source ? "eye" : "code",
-      onSelect: () => markdown.set(source ? "preview" : "source"),
-    })
-  }
   if (file.length > 0) entries.push({ kind: "separator" }, ...file)
   return entries
 }
@@ -163,11 +155,35 @@ export function SessionRightRail(props: SessionRightRailProps) {
         fill
         trailing={
           props.store.tab() === "preview" && props.store.previewOpen() ? (
-            <PreviewFileMenu store={props.store} />
+            <>
+              <MarkdownModeControl store={props.store} />
+              <PreviewFileMenu store={props.store} />
+            </>
           ) : undefined
         }
       />
     </div>
+  )
+}
+
+/** Markdown 的「预览 | 源码」(0.3.7 #file-preview-md):放在页签栏右侧、「⋯」旁边,正文上方不多一行;只有查看器登记了两种模式时出现。 */
+function MarkdownModeControl(props: { store: PreviewStore }) {
+  const markdown = () => props.store.viewerActions().markdownMode
+  return (
+    <Show when={markdown()}>
+      {(mode) => (
+        <SegmentedControl
+          size="sm"
+          label={t("codepuppy.fileViewer.modeLabel")}
+          value={mode().current()}
+          onChange={(value) => mode().set(value)}
+          items={[
+            { value: "preview", label: t("codepuppy.fileViewer.modePreview") },
+            { value: "source", label: t("codepuppy.fileViewer.modeSource") },
+          ]}
+        />
+      )}
+    </Show>
   )
 }
 

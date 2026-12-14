@@ -118,7 +118,7 @@ describe("REQ-108 file viewer real Solid mount", () => {
     ;(src as HTMLButtonElement).click()
     await flush()
     expect(host.querySelector("[data-codepuppy-fv-markdown]")).toBeNull()
-    expect(host.querySelector(".a-wb-code")!.textContent).toContain("# Hello")
+    expect(host.querySelector(".ui-code.view .src")!.textContent).toContain("# Hello")
     // 交互契约:切换模式不重新读取。
     expect(harness.calls.readChunk.length).toBe(readsBefore)
     expect(harness.calls.openRead).toEqual(["docs/arch.md"])
@@ -235,7 +235,7 @@ describe("REQ-108 file viewer real Solid mount", () => {
     harness.viewer().open("weird.txt")
     await flushTimers()
     expect(host.textContent).toContain("二进制")
-    expect(host.querySelector(".a-wb-code")).toBeNull()
+    expect(host.querySelector(".ui-code.view")).toBeNull()
   })
 
   test("unsupported format renders the honest card whose actions go through the guarded channels (AC6)", async () => {
@@ -914,18 +914,25 @@ describe("#1926 #1994 native document zoom through the preview menu", () => {
     expect(current(harness)).toEqual({ kind: "fit-width" })
   })
 
-  test("Markdown:源码 / 预览在菜单里切换,不重新读取;文件动作走查看器自己的通道", async () => {
+  // 0.3.7 #file-preview-md:「预览 | 源码」是页签栏的分段控件,读的是查看器登记的 markdownMode;「⋯」里不再重复这一项。
+  test("Markdown:源码 / 预览经登记的 markdownMode 切换,不重新读取;文件动作走查看器自己的通道", async () => {
     const harness = runtime.createViewerHarness({ files: { "docs/arch.md": { content: "# Hello\n\nWorld." } }, previewActions: true })
     const host = mount(harness.View)
     await flush()
     harness.viewer().open("docs/arch.md")
     await flushTimers()
-    expect(host.querySelector("[data-codepuppy-fv-markdown]")).not.toBeNull()
+    expect(host.querySelector("[data-codepuppy-fv-markdown] .ui-prose h1")!.textContent).toBe("Hello")
     const reads = harness.calls.openRead.length
-    await choose(harness, "显示源码")
+    type Mode = { current: () => string; set: (mode: "preview" | "source") => void }
+    const mode = () => (harness.previewStore() as { viewerActions: () => { markdownMode?: Mode } }).viewerActions().markdownMode!
+    expect((await menu(harness)).some((entry) => entry.label === "显示源码" || entry.label === "显示预览")).toBe(false)
+    mode().set("source")
+    await flush()
+    expect(mode().current()).toBe("source")
     expect(host.querySelector("[data-codepuppy-fv-markdown]")).toBeNull()
-    expect((await menu(harness)).some((entry) => entry.label === "显示预览")).toBe(true)
-    await choose(harness, "显示预览")
+    expect(host.querySelector(".ui-code.view .src")!.textContent).toContain("# Hello")
+    mode().set("preview")
+    await flush()
     expect(host.querySelector("[data-codepuppy-fv-markdown]")).not.toBeNull()
     expect(harness.calls.openRead.length).toBe(reads)
     await choose(harness, "保存到…")
@@ -933,5 +940,76 @@ describe("#1926 #1994 native document zoom through the preview menu", () => {
     expect(harness.calls.saveCopy).toEqual(["docs/arch.md"])
     // #2000「打开文件用」:Markdown 是文本,交给设置里的编辑器(main 侧按设置决定,没设就是系统默认)。
     expect(harness.calls.openExternal).toEqual(["docs/arch.md [text]"])
+  })
+
+  // 0.3.7 #file-preview-md(C3a r1):相对图片一张一张读;切到源码 / 换文件 / 卸载就取消 ——
+  // 正在读的那张在分块之间停下并关掉句柄(main 侧同时打开的读取最多 4 个),还没轮到的不再打开,也不建对象 URL。
+  test("Markdown 图片:切到源码时取消读取 —— 在读的那张停在分块之间并关句柄,排队的不再打开", async () => {
+    const big = new Uint8Array(300 * 1024)
+    big.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    const harness = runtime.createViewerHarness({
+      files: {
+        "docs/a.md": { content: "# 图\n\n![一](one.png)\n\n![二](two.png)\n" },
+        "docs/one.png": { content: big },
+        "docs/two.png": { content: big },
+      },
+      gated: true,
+      previewActions: true,
+    })
+    const created: string[] = []
+    const createObjectURL = URL.createObjectURL
+    URL.createObjectURL = (blob: Blob) => {
+      created.push(blob.type)
+      return "blob:test"
+    }
+    try {
+      const host = mount(harness.View)
+      await flush()
+      harness.viewer().open("docs/a.md")
+      await flushTimers()
+      harness.releaseChunk()
+      await flushTimers()
+      await flushTimers()
+      expect(host.querySelector("[data-codepuppy-fv-markdown] h1")!.textContent).toBe("图")
+      expect(harness.calls.openRead).toEqual(["docs/a.md", "docs/one.png"])
+      const image = harness.calls.readChunk.find((call) => call.readId !== harness.calls.readChunk[0]!.readId)!.readId
+      type Mode = { set: (mode: "preview" | "source") => void }
+      ;(harness.previewStore() as { viewerActions: () => { markdownMode?: Mode } }).viewerActions().markdownMode!.set("source")
+      await flush()
+      harness.releaseChunk()
+      await flushTimers()
+      await flushTimers()
+      expect(harness.calls.readChunk.filter((call) => call.readId === image), "第一块之后不再读").toHaveLength(1)
+      expect(harness.calls.closeRead, "句柄已关").toContain(image)
+      expect(harness.calls.openRead, "排队的第二张不再打开").not.toContain("docs/two.png")
+      expect(created, "卸载后不建对象 URL").toEqual([])
+    } finally {
+      URL.createObjectURL = createObjectURL
+    }
+  })
+
+  test("Markdown 链接:javascript: 地址不成为可点的链接,http(s) 交给系统打开", async () => {
+    const harness = runtime.createViewerHarness({
+      files: { "docs/links.md": { content: "[坏](javascript:alert(1)) 与 [好](https://example.com/a)\n" } },
+    })
+    const opened: string[] = []
+    const api = (window as unknown as { api: Record<string, unknown> }).api
+    const openLink = api.openLink
+    api.openLink = (href: string) => void opened.push(href)
+    try {
+      const host = mount(harness.View)
+      await flush()
+      harness.viewer().open("docs/links.md")
+      await flushTimers()
+      const prose = host.querySelector("[data-codepuppy-fv-markdown] .ui-prose")!
+      expect(prose.textContent).toContain("坏")
+      const anchors = [...prose.querySelectorAll("a")]
+      expect(anchors.map((a) => a.getAttribute("href"))).toEqual(["https://example.com/a"])
+      expect(prose.innerHTML).not.toContain("javascript:")
+      anchors[0]!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }))
+      expect(opened).toEqual(["https://example.com/a"])
+    } finally {
+      api.openLink = openLink
+    }
   })
 })

@@ -1,5 +1,5 @@
 import { writeLayerFile } from "./layer-file"
-import { readRuntimeSnapshot, skillProjectionLeaf } from "../shared/extension-runtime-snapshot-read"
+import { readRuntimeSnapshot, runtimeSnapshotPath, skillProjectionLeaf } from "../shared/extension-runtime-snapshot-read"
 import { pluginText } from "@codepuppy/kernel"
 import { layoutPaths } from "./user-data-layout"
 import { normalizeEngineConfigDocument } from "@opencode/core/config/codepuppy-document-check"
@@ -391,6 +391,19 @@ function givenFullStack() {
 }
 
 /** 换一份干净的 userData 与 config 起点(同一测试内多轮注入时,读到的必须是这一轮写出的文件)。 */
+/** main 已发布的运行时快照里有随包 package:computer-use、其服务条目启用(结构与 writeRuntimeSnapshot 写出的同形)。 */
+function givenComputerUseInstalled() {
+  publishMainBootstrap({ userData, factorySkillDirs })
+  const file = runtimeSnapshotPath(codepuppyBootstrap().paths.globalRoot)
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  const entry = { id: "mcp:codepuppy-computer-use", kind: "mcp", sourcePath: "README.md", sourceName: "codepuppy-computer-use", transport: "stdio",
+    command: [[{ binding: "bundledNode" }], [{ binding: "appResources" }, "/cua-mcp/server.js"], [{ binding: "projectDir" }]], environment: {} }
+  fs.writeFileSync(file, JSON.stringify({ v: 1, revision: 1, projectTrust: [], enabledSkillDirs: [], packages: [{
+    packageId: "package:computer-use", name: "computer-use", provider: "bundled", scope: "global", packageRoot: path.join(userData, "pkg"), pluginData: userData,
+    manifestDigest: `sha256:${"a".repeat(64)}`, hostCode: false, entries: [{ entry, hostName: "codepuppy-computer-use", enabled: true, tripped: false }],
+    secrets: [], options: {}, secretRefs: {}, grants: [] }] }))
+}
+
 function freshRound() {
   cloudAccess = "logged-out"
   userData = fs.mkdtempSync(path.join(tmp, "ud-"))
@@ -496,19 +509,22 @@ describe("ui-mac 整份 config 咽喉:injectCodePuppyConfig 交给引擎的 cont
     }
   })
 
-  test("能力矩阵 8 组 env:每组零点名;生产写出的 identity 形状集合 == 登记簿的 identity 变体集合(双向,正文逐字)", () => {
+  test("能力矩阵 16 组(8 组 env × 桌面操控包启停):每组零点名;生产写出的 identity 形状集合 == 登记簿的 identity 变体集合(双向,正文逐字)", () => {
     const seen = new Map<string, string>()
     for (const websearchDisabled of [false, true])
       for (const keyless of [false, true])
-        for (const cloud of [false, true]) {
+        for (const cloud of [false, true])
+        for (const computerUse of [false, true]) {
           freshRound()
+          // SPEC-computer-use BR-08:桌面操控那一格取自 main 已发布的运行时快照(随包包已装且启用)。
+          if (computerUse) givenComputerUseInstalled()
           delete process.env.CODEPUPPY_WEBSEARCH_DISABLE
           if (websearchDisabled) process.env.CODEPUPPY_WEBSEARCH_DISABLE = "1"
           // `#1667`:`OPENCODE_ENABLE_EXA` 在 2.x 无读者(清点表 E2),本地腿在不在场不再取决于它 —— 这一维照旧遍历,
           // 证明设不设它 identity 都一样(注入面不再读它)。
           process.env.OPENCODE_ENABLE_EXA = keyless ? "1" : "0"
           if (cloud) givenPlatformPays()
-          const label = JSON.stringify({ websearchDisabled, keyless, cloud })
+          const label = JSON.stringify({ websearchDisabled, keyless, cloud, computerUse })
           const r = run()
           expect(r.bad, label).toEqual([])
           const identityId = r.explained.find((id) => id.startsWith(IDENTITY_FRAGMENT_ID))
@@ -517,6 +533,7 @@ describe("ui-mac 整份 config 咽喉:injectCodePuppyConfig 交给引擎的 cont
           expect(identityCapsFromId(identityId!), label).toEqual({
             websearch: !websearchDisabled,
             cloudReady: cloud,
+            computerUse,
           })
           seen.set(identityId!, fs.readFileSync(r.instructions.find((f) => f.endsWith("codepuppy-identity.md"))!, "utf8"))
         }

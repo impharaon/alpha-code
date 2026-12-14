@@ -83,13 +83,20 @@ export function EngineStarting(props: { gate?: "starting" | "unreachable"; faile
 }
 
 /** 远程引擎连不上时那一行:它的地址(主机:端口);解析不了就原样。 */
+/**
+ * 「连不上引擎」那一行显示的 `主机:端口`。只切出地址里的主机段做展示(去掉协议、账号、路径、查询与默认端口),
+ * 不在这里再解析一遍网址 —— 路由与深链的解码只有清单一个主人(route-authority-ratchet)。
+ */
 function addressOf(conn: { http: { url: string } } | undefined) {
   if (!conn) return undefined
-  try {
-    return new URL(conn.http.url).host
-  } catch {
-    return conn.http.url
-  }
+  const url = conn.http.url
+  const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(url)
+  if (!scheme) return url
+  const authority = url.slice(scheme[0].length).split(/[/?#]/, 1)[0] ?? ""
+  const host = authority.slice(authority.lastIndexOf("@") + 1).toLowerCase()
+  const port = scheme[1]!.toLowerCase() === "https" ? ":443" : scheme[1]!.toLowerCase() === "http" ? ":80" : undefined
+  const shown = port && host.endsWith(port) ? host.slice(0, -port.length) : host
+  return shown || url
 }
 
 /**

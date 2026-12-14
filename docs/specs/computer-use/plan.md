@@ -223,3 +223,8 @@ last_reviewed: 2026-12-14
 2026-12-14 · PR 门修复（8,524 条里 2 条红，均由本分支引起）：
 - `packages/ext/src/plugin.ts`：`execute.before` 钩子里 `assertWebSearchToolAllowed` 回到第一句，`computerUse.beforeExecute` 排在它之后（`packages/ui-mac/src/main/websearch-copies.test.ts`「云侧最终闸是 ext 执行钩子的第一句」要求闸前只有注释）。两者互不依赖：前者只对搜网工具抛出，后者只处理桌面操控工具。
 - 线上 `https://codepuppy.cn/catalog/v2/` 已发 `2026-12-14.2`（26 个包，新增随包 `package:computer-use`）。`bun scripts/sync-catalog-snapshot.mjs` 验签后重写离线快照 `packages/ui-mac/resources/catalog-v2/snapshot.json` 与 `packages/ui-mac/src/renderer/extensions/codepuppy-catalog.snapshot.json`；`packages/ui-mac/src/main/remote-catalog.test.ts` 的包数 25 → 26，非随包（加 office-mcp）的 22 不变 —— `package:computer-use` 是 `bundled`、定位符 `cua-mcp`。
+
+
+2026-12-14 · PR 门第 2 批修复（合入 `origin/alpha` 之后首次跑到的两条）：
+- `packages/ui-mac/src/main/keychain-boot-order.test.ts`：变异副本的锚点跟上 `index.ts` 现在的 electron 导入行（切片 A 为缺权引导加了 `systemPreferences`）。
+- `packages/ui-mac/src/main/bootstrap-launch-parity.engine.cases.ts` 与 `packages/ui-mac/src/main/bootstrap-launch-parity.record.json`：按文件头已有的「产品改动另记出处」写法记下 `#2010`（SPEC-computer-use BR-04，owner U-04「确认」），记录文件由生产启动实跑一次重写（临时写入行已删）。diff 只有新增、没有删改：只读档一条 `mcp:codepuppy-computer-use:*` deny，以及 19 个只读观察工具在各档的身份放行与 `tool-policy-default` 免问条目，没有别的动作。

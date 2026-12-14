@@ -348,7 +348,7 @@ test("E5 running engine confines credentials to the intended host and path on bo
       expect(calls.length).toBeGreaterThan(0)
       expect(calls.every((item) => item.credential === "byok")).toBe(true)
     }
-    expect(f.wire.filter((item) => item.credential === "model").every((item) => item.host === "model-relay.test" || item.host === new URL(CODEPUPPY_ENDPOINTS.platform).hostname)).toBe(true)
+    expect(f.wire.filter((item) => item.credential === "model").every((item) => item.host === new URL(preferred.platform).hostname || item.host === new URL(CODEPUPPY_ENDPOINTS.platform).hostname)).toBe(true)
   } finally { await f.close() }
 }, 30_000)
 

@@ -166,3 +166,36 @@ for (const viewport of [{ width: 1280, height: 800 }, { width: 900, height: 600 
     }
   })
 }
+
+// #1810:一条消息带多张图,靠近时间线顶部的第二张缩略图打开的预览上半截被裁掉(浮层贴在缩略图上方,被时间线的滚动区 /
+// 这一行的绘制隔离裁掉),图片只露出底部一截。不管预览以什么形态出现,它里面那张图都要整张可见、整个在窗口里,
+// 下方写出文件名与像素。按图片地址找预览里的那张图(不是缩略图本身),不按某个组件的类名。
+test("#1810 多张图里靠近顶部的第二张:打开的预览里整张图可见、不被时间线裁掉,名字与像素都在", async () => {
+  const page = await openScene("portrait,landscape", { width: 1280, height: 800 })
+  try {
+    const thumb = page.locator(".a-tl-attach-thumbs .a-att-thumb").nth(1)
+    const near = await thumb.evaluate((node) => node.getBoundingClientRect().top - node.closest(".a-tl-scroll")!.getBoundingClientRect().top)
+    // 缩略图上方到时间线顶边放不下一张预览(以前的浮层最高 360,加名字一行):正是被裁的那种位置。
+    expect(near, "第二张缩略图上方空间够放预览 —— 本次测量作废").toBeLessThan(300)
+    await thumb.click()
+    const shown = await page.waitForFunction(() => {
+      const src = document.querySelectorAll<HTMLImageElement>(".a-tl-attach-thumbs img")[1]!.src
+      const big = [...document.querySelectorAll<HTMLImageElement>("img")].find((img) => img.src === src && !img.closest(".a-att-thumb"))
+      if (!big?.complete || !big.naturalWidth) return false
+      big.dataset.previewImage = ""
+      return big.getAnimations({ subtree: true }).length === 0 && (big.closest("[role]")?.getAnimations({ subtree: true }).length ?? 0) === 0
+    })
+    await shown.dispose()
+    const big = await measure(page, "img[data-preview-image]")
+    expectWhole(big, "预览里的图")
+    expect(big.inViewport, "预览里的图越出窗口").toBe(true)
+    // 像素在大图载入后才写出来:给它最多 2 秒。
+    const caption = () => page.locator("img[data-preview-image]").evaluate((img) => img.closest("[role]")?.textContent ?? "")
+    await page.waitForFunction(() => document.querySelector("img[data-preview-image]")?.closest("[role]")?.textContent?.includes("×"), undefined, { timeout: 2_000 }).catch(() => undefined)
+    const text = await caption()
+    expect(text).toContain("landscape-2.png")
+    expect(text).toContain("1600 × 900")
+  } finally {
+    await page.close()
+  }
+}, 20_000)

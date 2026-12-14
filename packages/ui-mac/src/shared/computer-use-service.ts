@@ -60,6 +60,7 @@ export type ComputerUseToolClass = "observe" | "act" | "page"
 type ComputerUseToolSpec = { readonly class: ComputerUseToolClass; readonly screenshot?: true; readonly destructive?: true; readonly idempotent?: true }
 
 export const COMPUTER_USE_TOOLS: Readonly<Record<string, ComputerUseToolSpec>> = {
+  // 纯只读观察与自检(无落盘副作用;`*_out_file` 已剥)
   get_guide: { class: "observe" },
   check_permissions: { class: "observe" },
   get_screen_size: { class: "observe" },
@@ -70,11 +71,17 @@ export const COMPUTER_USE_TOOLS: Readonly<Record<string, ComputerUseToolSpec>> =
   get_desktop_state: { class: "observe" },
   get_cursor_position: { class: "observe" },
   zoom: { class: "observe" },
-  verify_state: { class: "observe" },
-  get_browser_state: { class: "observe" },
+  verify_state: { class: "observe", screenshot: true },
+  get_browser_state: { class: "observe", screenshot: true },
   get_agent_cursor_state: { class: "observe" },
   get_session: { class: "observe" },
   list_sessions: { class: "observe" },
+  // 实测导出里设计表之外的只读自检(0.73.7):配置、录制状态、诊断(macOS 上不跑会弹框的采集);Windows 的窗口诊断。
+  get_config: { class: "observe" },
+  get_recording_state: { class: "observe" },
+  health_report: { class: "observe" },
+  debug_window_info: { class: "observe" },
+  // 剪贴板、桌面动作与复合执行
   clipboard_read: { class: "act", idempotent: true },
   clipboard_write: { class: "act" },
   click: { class: "act" },
@@ -99,11 +106,33 @@ export const COMPUTER_USE_TOOLS: Readonly<Record<string, ComputerUseToolSpec>> =
   set_agent_cursor_motion: { class: "act" },
   set_agent_cursor_theme: { class: "act" },
   set_agent_cursor_badge: { class: "act" },
+  // 实测导出里设计表之外的动作:虚拟显示器、强杀进程、改驱动配置、录制与回放、(已弃用的)ffmpeg 安装。
+  agent_display: { class: "act" },
+  kill_app: { class: "act", destructive: true },
+  set_config: { class: "act" },
+  start_recording: { class: "act" },
+  stop_recording: { class: "act" },
+  replay_trajectory: { class: "act" },
+  install_ffmpeg: { class: "act" },
+  // 浏览器页面交互(可触达外部网页)
   page: { class: "page" },
+  browser_prepare: { class: "page" },
+  browser_navigate: { class: "page" },
+  browser_click: { class: "page" },
+  browser_pointer: { class: "page" },
+  browser_type: { class: "page" },
+  browser_select: { class: "page" },
+  browser_dialog: { class: "page" },
+  browser_motion_policy: { class: "page" },
+  browser_set_input_files: { class: "page" },
+  browser_download: { class: "page", destructive: true },
 }
 
-/** §4.3 第 1 条:物理屏蔽,不进工具清单,运行期调用 `-32601`。 */
-export const COMPUTER_USE_BLOCKED_TOOLS: readonly string[] = ["history_status", "history_query", "check_for_update", "connect"]
+/**
+ * §4.3 第 1 条:物理屏蔽,不进工具清单,运行期调用 `-32601`。除设计列出的四个外,0.73.7 的 cua-perception(AGPL)入口是这两个名字:
+ * `install_extension`(唯一可装的扩展就是 perception)与 `parse_visual_regions`(跑在它上面)—— BR-07 / 规格「不包括」。
+ */
+export const COMPUTER_USE_BLOCKED_TOOLS: readonly string[] = ["history_status", "history_query", "check_for_update", "connect", "install_extension", "parse_visual_regions"]
 const BLOCKED_PREFIXES = ["perception_"] as const
 
 export function isComputerUseBlockedTool(name: string): boolean {

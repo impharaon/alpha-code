@@ -152,3 +152,6 @@ last_reviewed: 2026-12-14
 2026-12-14 · A9(`e808fbef52`):身份第三个能力键让最长形状到 1,148 B,超过 `CAP_IDENTITY` 1,024 B,改为 1,280(登记簿的报错原文即此处置);库存快照随之重排列宽。throat 矩阵 8 → 16 组(加桌面操控包启停),快照按 `writeRuntimeSnapshot` 同形写在生产路径。
 
 2026-12-14 · A3:打包阶段的 `cua-runtime` 检查不再比许可字节(安装时已按钉住值核过;打包夹具离线拿不到原文),保留文件集合、零 perception、目标平台与声明摘要。为此补 `fixtures/cua-mcp/runtime.ts`(与视频夹具同形),`mac-target-arch.test.ts` 的打包夹具与 `release-source.test.ts` 的配置装载闭包清单机械同步。`mac.extendInfo` 两条用途说明为中文用户语言。
+
+2026-12-14 · A4:真实导出(0.73.7 darwin-arm64)有 63 个工具,比设计 §4.3 表多出 23 个,按 §4.3 注「显式归类、零隐式放行」逐个归入:`browser_*` 十个归 `page`(`browser_download` 标 destructive);`kill_app`(destructive)、`agent_display`、`set_config`、`start_recording`、`stop_recording`、`replay_trajectory`、`install_ffmpeg` 归 `act`;`get_config`、`get_recording_state`、`health_report` 与 Windows 的 `debug_window_info` 归 `observe`。屏蔽集合补两个:`install_extension`(唯一可装的扩展就是 perception)与 `parse_visual_regions`(跑在它上面)—— 这是本版本 cua-perception(AGPL)的实际入口,依据 BR-07 与规格「不包括」;设计写的 `perception_*` 前缀在本版本没有对应名字,保留。`include_screenshot` 实际在 `get_window_state`、`get_browser_state`、`verify_state` 三个上;`screenshot_out_file` 在 `get_window_state`、`get_desktop_state` 上,构建期已剥,`get_window_state.include_screenshot` 的说明文字仍提到它一次(运行期宿主照剥)。暴露 60 个。导出走 `list-tools` + `describe`(读码定位 2),`$HOME/.cua-driver` 前后都不存在。
+

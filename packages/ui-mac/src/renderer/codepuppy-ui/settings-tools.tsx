@@ -111,6 +111,11 @@ const BUILTIN_TOOLS: Readonly<Record<string, { key: I18nKey; icon: IconName }>> 
   list_mcp_resources: { key: "codepuppy.settings.toolName.mcpResources", icon: "layers" },
   read_mcp_resource: { key: "codepuppy.settings.toolName.mcpResource", icon: "layers" },
 }
+/** 技能 / 助手文件里写的内置工具名(`Read`、`Bash`、`WebSearch`…)→ 与工具设置里同一个可读名;不认得返回 undefined。 */
+export const builtinToolTitle = (name: string): string | undefined => {
+  const key = name.toLowerCase()
+  return Object.hasOwn(BUILTIN_TOOLS, key) ? t(BUILTIN_TOOLS[key]!.key) : undefined
+}
 const builtinTool = (tool: ToolPolicyInventoryToolV1) =>
   tool.identity.source === "builtin" && Object.hasOwn(BUILTIN_TOOLS, tool.identity.name) ? BUILTIN_TOOLS[tool.identity.name] : undefined
 const toolTitle = (tool: ToolPolicyInventoryToolV1) => {

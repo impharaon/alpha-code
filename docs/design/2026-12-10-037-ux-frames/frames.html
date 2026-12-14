@@ -1,0 +1,1027 @@
+<!doctype html>
+<html lang="zh-Hans" data-theme="light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Code Puppy · 0.3.7 样张（评审稿 2026-12-10）</title>
+<link rel="stylesheet" href="../2026-12-04-ux-v2-samples/tokens.css" />
+<link rel="stylesheet" href="../2026-12-07-1994-ux-convergence/design.css" />
+<link rel="stylesheet" href="design.css" />
+<script src="../2026-12-04-ux-v2-samples/ui.js"></script>
+<style>
+  /* 画框外的评审外壳(工具条、标题、演示开关、对照容器),不属于产品界面 */
+  html { scroll-behavior: smooth; }
+  body { margin: 0; background: var(--a-bg-subtle); }
+  .fx-bar { position: sticky; top: 0; z-index: 2000; display: flex; align-items: center; gap: 16px; height: 52px; padding: 0 24px; background: color-mix(in srgb, var(--a-bg-canvas) 90%, transparent); backdrop-filter: blur(14px); box-shadow: inset 0 -1px 0 var(--a-border); }
+  .fx-bar b { font-size: var(--a-text-md); font-weight: 600; white-space: nowrap; }
+  .fx-bar nav { display: flex; gap: 2px; overflow: hidden; min-width: 0; }
+  .fx-bar nav a { padding: 6px 8px; border-radius: var(--a-radius-sm); color: var(--a-text-secondary); text-decoration: none; font-size: var(--a-text-xs); white-space: nowrap; }
+  .fx-bar nav a:hover { background: var(--a-overlay-hover); color: var(--a-text); }
+  .fx-bar .end { margin-left: auto; display: flex; align-items: center; gap: 8px; flex: none; }
+  .fx { padding: 24px 48px 96px; }
+  .fx-intro { max-width: 1440px; margin-bottom: 8px; }
+  .fx-intro h1 { margin: 0 0 12px; font-size: var(--a-text-2xl); font-weight: 600; letter-spacing: -0.015em; }
+  .fx-rel { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; max-width: 1440px; }
+  .fx-rel > div { padding: 12px 14px; border-radius: var(--a-radius-lg); background: var(--a-bg-canvas); box-shadow: inset 0 0 0 1px var(--a-border); font-size: var(--a-text-sm); color: var(--a-text-secondary); line-height: 1.6; }
+  .fx-rel b { display: block; margin-bottom: 4px; color: var(--a-text); font-size: var(--a-text-base); }
+  .fx-rel ul { margin: 0; padding-left: 18px; }
+  .fx-sec { scroll-margin-top: 64px; margin-top: 56px; }
+  .fx-sec > h2 { display: flex; align-items: baseline; gap: 12px; margin: 0 0 6px; font-size: var(--a-text-xl); font-weight: 600; }
+  .fx-sec > h2 code, .fx-h3 code { font-family: var(--a-font-mono); font-size: var(--a-text-xs); font-weight: 400; color: var(--a-text-tertiary); }
+  .fx-note { margin: 0 0 14px; max-width: 1440px; font-size: var(--a-text-sm); color: var(--a-text-secondary); }
+  .fx-frame { display: block; width: fit-content; scroll-margin-top: 64px; }
+  .fx-h3 { display: flex; align-items: center; gap: 10px; margin: 40px 0 12px; font-size: var(--a-text-lg); font-weight: 600; scroll-margin-top: 64px; }
+  .fx-no { display: inline-flex; align-items: center; justify-content: center; min-width: 26px; height: 22px; padding: 0 7px; border-radius: var(--a-radius-full); background: var(--a-primary); color: var(--a-primary-fg); font-size: var(--a-text-xs); font-weight: 600; font-variant-numeric: tabular-nums; }
+  .fx-demo { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin: 0 0 12px; font-size: var(--a-text-xs); color: var(--a-text-tertiary); }
+  .fx-row { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 24px; max-width: 1440px; margin-top: 24px; }
+  .cmp { margin: 0; padding: 14px 20px 20px; border-radius: var(--a-radius-xl); background: var(--a-bg-canvas); box-shadow: 0 0 0 1px var(--a-border), var(--a-shadow-sm); }
+  .cmp > figcaption { display: flex; align-items: center; gap: 8px; min-height: 20px; margin: 0 0 12px; font-size: var(--a-text-xs); color: var(--a-text-tertiary); }
+  .cmp.sub { background: var(--a-bg-subtle); }
+  .cmp .ui-startup { position: relative; inset: auto; width: 520px; height: 300px; border-radius: var(--a-radius-lg); box-shadow: inset 0 0 0 1px var(--a-border-faint); }
+  body.is-1280 .fr { width: 1280px; height: 800px; }
+</style>
+</head>
+<body class="ui-root">
+<!-- 本稿补充的图标(lucide 同网格同描边);其余来自 V2 的 ui.js -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-building" viewBox="0 0 24 24"><path d="M6 22V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v18Z"/><path d="M6 12H4a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h2"/><path d="M18 9h2a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2"/><path d="M10 6h4"/><path d="M10 10h4"/><path d="M10 14h4"/><path d="M10 18h4"/></symbol>
+  <symbol id="i-scan" viewBox="0 0 24 24"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/></symbol>
+  <symbol id="i-eye-off" viewBox="0 0 24 24"><path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/></symbol>
+  <symbol id="i-newspaper" viewBox="0 0 24 24"><path d="M15 18h-5"/><path d="M18 14h-8"/><path d="M4 22h16a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2H8a2 2 0 0 0-2 2v16a2 2 0 0 1-4 0v-9a2 2 0 0 1 2-2h2"/><rect width="8" height="4" x="10" y="6" rx="1"/></symbol>
+  <symbol id="i-trending-up" viewBox="0 0 24 24"><path d="M16 7h6v6"/><path d="m22 7-8.5 8.5-5-5L2 17"/></symbol>
+  <symbol id="i-briefcase" viewBox="0 0 24 24"><path d="M16 20V4a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v16"/><rect width="20" height="14" x="2" y="6" rx="2"/></symbol>
+</svg>
+
+<header class="fx-bar">
+  <b>0.3.7 样张</b>
+  <nav>
+    <a href="#multi-connector-detail">扩展包</a><a href="#multi-connector-tools">工具</a><a href="#multi-connector-skills">技能</a><a href="#multi-connector-agents">助手</a><a href="#multi-connector-calls">调用记录</a><a href="#hub-skills-list">技能频道</a><a href="#hub-agents-list">助手频道</a><a href="#hub-skill-detail">技能详情</a><a href="#hub-agent-detail">助手详情</a><a href="#startup-screen">启动页</a><a href="#file-preview-code-and-md">代码与文档预览</a>
+  </nav>
+  <div class="end">
+    <div class="ui-seg sm" role="radiogroup" aria-label="画框尺寸"><button class="ui-seg-item" role="radio" data-set-size="1440" aria-checked="true">1440×900</button><button class="ui-seg-item" role="radio" data-set-size="1280" aria-checked="false">1280×800</button></div>
+    <div class="ui-seg sm" role="radiogroup" aria-label="主题"><button class="ui-seg-item" role="radio" data-set-theme="light" aria-checked="true"><i data-i="sun" class="s12"></i>浅色</button><button class="ui-seg-item" role="radio" data-set-theme="dark" aria-checked="false"><i data-i="moon" class="s12"></i>深色</button></div>
+  </div>
+</header>
+
+<main class="fx">
+  <div class="fx-intro">
+    <h1>扩展包详情 · 定制中心频道 · 启动页 · 右栏代码与文档预览</h1>
+    <div class="fx-rel" aria-label="与上一稿的关系">
+      <div><b>与上一稿的关系 · 继承</b>沿用 2026-12-04 V2 已批样张的令牌与组件、2026-12-07 交互收敛稿（#1994）的外壳几何、唯一「预览」页签、页签栏「⋯」菜单、铺满的预览正文与常显滚动条。没有新的视觉主题。</div>
+      <div><b>改变</b><ul><li>扩展包详情：头部下面只有一排页签——连接器、工具、技能、助手、调用记录，每样东西只出现在一个页签里；没有的类别不出页签</li><li>来源、版本、许可证、生效范围收进头部一行，取消「设置」页签</li><li>「工具」页签：按连接器分组，权限下拉统一四字、同宽、同一条右边线</li><li>定制中心四个频道同一套写法：技能、助手频道只列单个技能 / 助手，每张卡片一句真实用途与来源；技能、助手详情沿用扩展包的头部、元信息行与一排页签</li><li>左栏底部标题改为「已安装扩展包」，它数的是扩展包，与频道里技能、助手的个数不会对不上</li><li>启动只有一屏，与引擎连接门同一个画面</li><li>代码、Markdown 有自己的阅读排版；图片菜单全部中文</li></ul></div>
+      <div><b>新增到组件库</b><ul><li><span class="mono">StartupScreen</span>：启动与引擎连接门共用</li><li><span class="mono">Prose</span>：Markdown 编辑排版</li><li>增量：连接器行、接入方式标签、表格分组行、能力行、代码文件视图</li></ul>样式全部在 <span class="mono">design.css</span>，只消费已有 <span class="mono">--a-*</span>。</div>
+    </div>
+  </div>
+
+  <!-- ═════════════ 1 扩展包详情 ═════════════ -->
+  <section class="fx-sec" id="multi-connector-detail">
+    <h2>多连接器扩展包 · 「连接器」页签（默认） <code>#multi-connector-detail</code></h2>
+    <p class="fx-note">头部说清整体就绪度与来源；下面一排页签。连接器只在这个页签里：每个连接器一行，做什么、怎么接入、现在怎样、下一步按哪个，开关只管这一个。</p>
+    <div class="fx-demo"><span>评审演示</span>
+      <div class="ui-seg sm" role="radiogroup" aria-label="示例扩展包"><button class="ui-seg-item" role="radio" data-scn="A" aria-checked="true">金融投研（四种接入方式）</button><button class="ui-seg-item" role="radio" data-scn="B" aria-checked="false">办公文档（预装，四个本机连接器）</button></div>
+      <div class="ui-seg sm" role="radiogroup" aria-label="PitchBook 账户" data-only-scn="A"><button class="ui-seg-item" role="radio" data-pb="connected" aria-checked="true">PitchBook 已登录</button><button class="ui-seg-item" role="radio" data-pb="needs_login" aria-checked="false">PitchBook 待登录</button></div>
+    </div>
+    <div class="fx-frame" data-shot="pack-detail">
+      <div class="fr" data-mode="extensions" data-pack-frame="detail" data-tab="conns"><div class="box"><div class="main"></div></div></div>
+    </div>
+
+    <h3 class="fx-h3" id="multi-connector-key"><span class="fx-no">1·2</span>点「填写密钥」：只为这一个连接器弹一个小框 <code>#multi-connector-key</code></h3>
+    <div class="fx-frame" data-shot="pack-key">
+      <div class="fr" data-mode="extensions" data-pack-frame="key" data-fixed-scn="A" data-tab="conns" data-pb-state="needs_login">
+        <div class="box"><div class="main"></div></div>
+        <div class="ui-scrim">
+          <div class="ui-dialog compact" role="dialog" aria-modal="true" aria-labelledby="dlg-news">
+            <div class="ui-dialog-h"><span class="ui-logo sm"><i data-i="newspaper" class="s16"></i></span><div><h3 id="dlg-news">付费财经快讯</h3></div><button class="ui-iconbtn x" aria-label="关闭"><i data-i="x"></i></button></div>
+            <div class="ui-dialog-b">
+              <div class="ui-field">
+                <label class="ui-label" for="news-key">财经快讯 API 令牌</label>
+                <div class="ui-input is-focus"><input id="news-key" type="password" value="fnx-live-7Qe2b81c94af0d36" autocomplete="off" spellcheck="false" /><button class="ui-iconbtn sm tail" data-eye aria-label="显示密钥" aria-pressed="false"><i data-i="eye" class="s14"></i></button></div>
+              </div>
+            </div>
+            <div class="ui-dialog-f"><button class="ui-btn ui-btn--ghost ui-btn--sm left">去获取密钥<i data-i="arrow-up-right" class="s14"></i></button><button class="ui-btn ui-btn--secondary ui-btn--sm">取消</button><button class="ui-btn ui-btn--primary ui-btn--sm">保存</button></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ═════════════ 2 工具页签 ═════════════ -->
+  <section class="fx-sec" id="multi-connector-tools">
+    <h2>「工具」页签 · 按连接器分组，权限一条竖线对齐 <code>#multi-connector-tools</code></h2>
+    <p class="fx-note">搜索和连接器筛选都在左侧；每组组头右侧是「整组默认」。组头和每个工具的权限下拉同宽、同一条右边线。</p>
+    <div class="fx-demo"><span>评审演示</span>
+      <div class="ui-seg sm" role="radiogroup" aria-label="示例扩展包"><button class="ui-seg-item" role="radio" data-scn="A" aria-checked="true">金融投研</button><button class="ui-seg-item" role="radio" data-scn="B" aria-checked="false">办公文档</button></div>
+    </div>
+    <div class="fx-frame" data-shot="pack-tools">
+      <div class="fr" data-mode="extensions" data-pack-frame="tools" data-tab="tools" data-open-select="1"><div class="box"><div class="main"></div></div></div>
+    </div>
+  </section>
+
+  <!-- ═════════════ 3 技能 / 助手 / 调用记录页签 ═════════════ -->
+  <div id="multi-connector-settings" aria-hidden="true"></div>
+  <section class="fx-sec" id="multi-connector-skills">
+    <h2>「技能」页签 <code>#multi-connector-skills</code></h2>
+    <p class="fx-note">每个技能一行：中文名、淡色标识、一句它能做什么。原「设置」页签取消：来源、版本、许可证、生效范围移到头部一行。</p>
+    <div class="fx-demo"><span>评审演示</span>
+      <div class="ui-seg sm" role="radiogroup" aria-label="示例扩展包"><button class="ui-seg-item" role="radio" data-scn="A" aria-checked="true">金融投研</button><button class="ui-seg-item" role="radio" data-scn="B" aria-checked="false">办公文档</button></div>
+    </div>
+    <div class="fx-frame" data-shot="pack-skills">
+      <div class="fr" data-mode="extensions" data-pack-frame="skills" data-tab="skills"><div class="box"><div class="main"></div></div></div>
+    </div>
+  </section>
+
+  <section class="fx-sec" id="multi-connector-agents">
+    <h2>「助手」页签 <code>#multi-connector-agents</code></h2>
+    <p class="fx-note">页签只在扩展包里真有这类能力时出现：办公文档没有助手，它的页签栏里就没有「助手」。</p>
+    <div class="fx-frame" data-shot="pack-agents">
+      <div class="fr" data-mode="extensions" data-pack-frame="agents" data-fixed-scn="A" data-tab="agents"><div class="box"><div class="main"></div></div></div>
+    </div>
+  </section>
+
+  <section class="fx-sec" id="multi-connector-calls">
+    <h2>「调用记录」页签 <code>#multi-connector-calls</code></h2>
+    <p class="fx-note">最近的工具调用：时间、连接器、工具、结果、耗时。办公文档示例是还没有调用时的空状态。</p>
+    <div class="fx-demo"><span>评审演示</span>
+      <div class="ui-seg sm" role="radiogroup" aria-label="示例扩展包"><button class="ui-seg-item" role="radio" data-scn="A" aria-checked="true">金融投研</button><button class="ui-seg-item" role="radio" data-scn="B" aria-checked="false">办公文档（空）</button></div>
+    </div>
+    <div class="fx-frame" data-shot="pack-calls">
+      <div class="fr" data-mode="extensions" data-pack-frame="calls" data-tab="calls"><div class="box"><div class="main"></div></div></div>
+    </div>
+  </section>
+
+  <!-- ═════════════ 4 定制中心四个频道:列表与详情 ═════════════ -->
+  <section class="fx-sec" id="hub-skills-list">
+    <h2>定制中心 · 「技能」频道 <code>#hub-skills-list</code></h2>
+    <p class="fx-note">频道里只有单个技能：扩展包带来的技能各占一张卡片，标出来自哪个扩展包；自己导入的标「本机全局」，项目里的标「当前项目」。推荐都已安装时整组不出现。</p>
+    <div class="fx-frame" data-shot="hub-skills-list">
+      <div class="fr" data-mode="extensions" data-hub="skills-list"><div class="box"><div class="main"></div></div></div>
+    </div>
+
+    <h3 class="fx-h3" id="hub-agents-list"><span class="fx-no">4·2</span>「助手」频道：同一套列表，推荐已全部安装所以没有推荐组 <code>#hub-agents-list</code></h3>
+    <div class="fx-frame" data-shot="hub-agents-list">
+      <div class="fr" data-mode="extensions" data-hub="agents-list"><div class="box"><div class="main"></div></div></div>
+    </div>
+  </section>
+
+  <section class="fx-sec" id="hub-skill-detail">
+    <h2>技能详情 · 头部、元信息行、一排页签 <code>#hub-skill-detail</code></h2>
+    <p class="fx-note">与扩展包详情同一套写法。页签：指令说明（默认）、工具与依赖、附带文件；没有内容的页签不出现。</p>
+    <div class="fx-frame" data-shot="hub-skill-detail">
+      <div class="fr" data-mode="extensions" data-hub="skill-detail"><div class="box"><div class="main"></div></div></div>
+    </div>
+  </section>
+
+  <section class="fx-sec" id="hub-agent-detail">
+    <h2>助手详情 · 它能用哪些工具、带哪些技能 <code>#hub-agent-detail</code></h2>
+    <p class="fx-note">页签：角色设定（默认）、工具与权限、预载技能。工具表与扩展包「工具」页签同一套列：风险三档，权限列 128 宽、右对齐。</p>
+    <div class="fx-frame" data-shot="hub-agent-detail">
+      <div class="fr" data-mode="extensions" data-hub="agent-detail"><div class="box"><div class="main"></div></div></div>
+    </div>
+  </section>
+
+  <!-- ═════════════ 5 启动页 ═════════════ -->
+  <section class="fx-sec" id="startup-screen">
+    <h2>启动页 · 一屏到底 <code>#startup-screen</code></h2>
+    <p class="fx-note">打开应用到工作台出现，只有这一个画面：与外壳同一底色和红绿灯位置，可拖动窗口；就绪后工作台原地出现。</p>
+    <div class="fx-frame" data-shot="startup">
+      <div class="fr startup" aria-label="启动中">
+        <div class="ui-startup" role="status" aria-live="polite">
+          <div class="tb"><div class="tl"><i></i><i></i><i></i></div></div>
+          <div class="mark"><img src="../../../packages/ui-mac/src/renderer/brand/brand-mark.png" alt="Code Puppy" width="44" height="44" /></div>
+          <div class="lbl">正在启动工作台…</div>
+        </div>
+      </div>
+    </div>
+
+    <h3 class="fx-h3" id="startup-failed"><span class="fx-no">5·2</span>本地引擎没起来：同一屏换成标题和一个按钮 <code>#startup-failed</code></h3>
+    <div class="fx-frame" data-shot="startup-failed">
+      <div class="fr startup" aria-label="未能启动">
+        <div class="ui-startup is-failed" role="alert">
+          <div class="tb"><div class="tl"><i></i><i></i><i></i></div></div>
+          <div class="mark"><img src="../../../packages/ui-mac/src/renderer/brand/brand-mark.png" alt="" width="44" height="44" /></div>
+          <div class="title">本地引擎未能启动</div>
+          <div class="acts"><button class="ui-btn ui-btn--primary"><i data-i="refresh" class="s14"></i>重新启动</button></div>
+        </div>
+      </div>
+    </div>
+    <div class="fx-row">
+      <figure class="cmp sub" data-shot="startup-variants">
+        <figcaption>同一画面的另外两种情况</figcaption>
+        <div style="display:flex;gap:16px">
+          <div class="ui-startup is-failed" role="group" aria-label="还有其他可用的引擎">
+            <div class="mark"><img src="../../../packages/ui-mac/src/renderer/brand/brand-mark.png" alt="" width="44" height="44" /></div>
+            <div class="title">本地引擎未能启动</div>
+            <div class="acts"><button class="ui-btn ui-btn--ghost">换到 Ubuntu（WSL）</button><button class="ui-btn ui-btn--primary"><i data-i="refresh" class="s14"></i>重新启动</button></div>
+          </div>
+          <div class="ui-startup is-failed" role="group" aria-label="连接的是远程引擎">
+            <div class="mark"><img src="../../../packages/ui-mac/src/renderer/brand/brand-mark.png" alt="" width="44" height="44" /></div>
+            <div class="title">连不上引擎</div>
+            <div class="lbl err mono">dev-box.local:4096</div>
+            <div class="acts"><button class="ui-btn ui-btn--primary"><i data-i="refresh" class="s14"></i>重试</button></div>
+          </div>
+        </div>
+      </figure>
+    </div>
+  </section>
+
+  <!-- ═════════════ 6 右栏代码、Markdown 与图片预览 ═════════════ -->
+  <section class="fx-sec" id="file-preview-code-and-md">
+    <h2>右栏预览 · 代码、Markdown 与图片 <code>#file-preview-code-and-md</code></h2>
+    <p class="fx-note">仍是唯一的「预览」页签，页签下方直接是内容。代码用行号与语法着色，Markdown 用阅读排版，图片的菜单全部中文。</p>
+
+    <h3 class="fx-h3" id="file-preview-code"><span class="fx-no">6A</span>代码文件 <code>#file-preview-code</code></h3>
+    <div class="fx-frame" data-shot="pv-code">
+      <div class="fr" data-mode="chat" data-rail="open" data-active="修正额度判断" data-title="codepuppy|修正额度判断">
+        <div class="box">
+          <div class="main" data-chat="code"></div>
+          <aside class="rr w480" aria-label="右栏" data-rr="code" data-ttl="file-code|entitlement.ts">
+            <div class="pv code">
+              <div class="pv-float"><button class="ui-iconbtn sm" aria-label="复制全部代码"><i data-i="copy" class="s14"></i></button></div>
+              <div class="code-scroll" data-scroll-check data-allow-clip tabindex="0" aria-label="entitlement.ts">
+                <div class="ui-code view" data-code="ts"></div>
+              </div>
+            </div>
+          </aside>
+        </div>
+      </div>
+    </div>
+
+    <h3 class="fx-h3" id="file-preview-md"><span class="fx-no">6B</span>Markdown：「预览 | 源码」在页签栏右侧 <code>#file-preview-md</code></h3>
+    <div class="fx-frame" data-shot="pv-md">
+      <div class="fr" data-mode="chat" data-rail="open" data-active="整理季度复盘" data-title="codepuppy|整理季度复盘">
+        <div class="box">
+          <div class="main" data-chat="md"></div>
+          <aside class="rr wide" aria-label="右栏" data-rr="md" data-ttl="file-text|季度复盘.md">
+            <div class="pv md" data-md-pane="preview">
+              <div class="pv-fill ui-scrollable" data-scroll-check tabindex="0" aria-label="季度复盘.md">
+                <article class="ui-prose">
+                  <h1>季度复盘：价格带与渠道</h1>
+                  <div class="meta">市场研究部 · 更新于 12 月 9 日</div>
+                  <h2>结论</h2>
+                  <p>300–500 元价格带贡献了本季度 <b>41%</b> 的销量，比上季度高 5 个百分点；直播渠道占比升到 34%，是增长最快的渠道。</p>
+                  <div class="ui-callout"><i data-i="info" class="s16"></i><div>西南门店数据截至 9 月 28 日，最后两天按日均补齐。</div></div>
+                  <h2>各价格带销量</h2>
+                  <table>
+                    <thead><tr><th>价格带</th><th class="r">销量（万件）</th><th class="r">占比</th><th class="r">环比</th></tr></thead>
+                    <tbody>
+                      <tr><td>200 元以下</td><td class="r">22.3</td><td class="r">9%</td><td class="r">−3.1</td></tr>
+                      <tr><td>200–300 元</td><td class="r">94.0</td><td class="r">38%</td><td class="r">−1.6</td></tr>
+                      <tr><td>300–500 元</td><td class="r">101.4</td><td class="r">41%</td><td class="r">+5.0</td></tr>
+                      <tr><td>800 元以上</td><td class="r">29.7</td><td class="r">12%</td><td class="r">−0.3</td></tr>
+                    </tbody>
+                  </table>
+                  <h3>300–500 元为什么涨</h3>
+                  <p>主要来自入门款升级：老用户换机时有 62% 选择了这一档。两家竞品停产同档产品后，9 月渠道库存基本清空。</p>
+                  <figure>
+                    <div class="img">
+                      <svg viewBox="0 0 420 180" width="100%" role="img" aria-label="价格带分布柱状图" style="display:block"><g style="fill:var(--a-paper-ink-3)" font-size="10"><text x="16" y="20">销量占比</text></g><line x1="16" x2="404" y1="150" y2="150" style="stroke:var(--a-paper-line)"/><g style="fill:var(--a-paper-fill-2)"><rect x="40" y="128" width="56" height="22" rx="3"/><rect x="128" y="58" width="56" height="92" rx="3"/><rect x="304" y="120" width="56" height="30" rx="3"/></g><rect x="216" y="48" width="56" height="102" rx="3" style="fill:var(--a-paper-accent)"/><g style="fill:var(--a-paper-ink-2)" font-size="10" text-anchor="middle"><text x="68" y="166">200 以下</text><text x="156" y="166">200–300</text><text x="244" y="166">300–500</text><text x="332" y="166">800 以上</text></g><g style="fill:var(--a-paper-ink)" font-size="10" font-weight="600" text-anchor="middle"><text x="68" y="122">9%</text><text x="156" y="52">38%</text><text x="244" y="42">41%</text><text x="332" y="114">12%</text></g></svg>
+                    </div>
+                    <figcaption><i data-i="image" class="s12"></i>价格带分布<span class="mono">assets/price-bands.png</span></figcaption>
+                  </figure>
+                  <h2>怎么复现</h2>
+                  <div class="ui-code">
+                    <div class="ui-code-h"><i data-i="database" class="s14"></i>SQL<div class="acts"><button class="ui-iconbtn sm" aria-label="复制代码"><i data-i="copy" class="s14"></i></button></div></div>
+                    <pre data-allow-clip tabindex="0" aria-label="SQL 代码"><span class="ln"><span class="no">1</span><span><span class="k">select</span> price_band, <span class="f">sum</span>(units) <span class="k">as</span> units</span></span><span class="ln"><span class="no">2</span><span><span class="k">from</span> store_sales</span></span><span class="ln"><span class="no">3</span><span><span class="k">where</span> sold_at <span class="k">between</span> <span class="s">'2026-07-01'</span> <span class="k">and</span> <span class="s">'2026-09-30'</span></span></span><span class="ln"><span class="no">4</span><span><span class="k">group by</span> price_band;</span></span></pre>
+                  </div>
+                  <h2>下季度要做的</h2>
+                  <ul><li>在西南追加 40 家门店，优先 300–500 元价格带的陈列</li><li>1 月中旬前完成两场品牌直播专场</li><li>跟进品牌甲 12 月 12 日前后的年终促销</li></ul>
+                </article>
+              </div>
+            </div>
+            <div class="pv code" data-md-pane="source" hidden>
+              <div class="pv-float"><button class="ui-iconbtn sm" aria-label="复制全部内容"><i data-i="copy" class="s14"></i></button></div>
+              <div class="code-scroll" data-scroll-check data-allow-clip tabindex="0" aria-label="季度复盘.md 源码">
+                <div class="ui-code view md-src" data-code="md"></div>
+              </div>
+            </div>
+          </aside>
+        </div>
+      </div>
+    </div>
+
+    <h3 class="fx-h3" id="file-preview-image"><span class="fx-no">6C</span>图片：右键菜单与「⋯」菜单都是中文 <code>#file-preview-image</code></h3>
+    <div class="fx-frame" data-shot="pv-image">
+      <div class="fr" data-mode="chat" data-rail="open" data-active="季度市场调研报告" data-title="codepuppy|季度市场调研报告">
+        <div class="box">
+          <div class="main" data-chat="img"></div>
+          <aside class="rr w480" aria-label="右栏" data-rr="img" data-ttl="image|价格带分布.png">
+            <div class="pv img">
+              <div class="stage">
+                <div class="img-wrap">
+                <div class="img" tabindex="0" role="img" aria-label="价格带分布.png">
+                  <svg viewBox="0 0 640 400" width="100%" style="display:block" aria-hidden="true"><rect width="640" height="400" style="fill:var(--a-paper-bg)"/><g style="fill:var(--a-paper-ink)" font-size="20" font-weight="600"><text x="36" y="52">价格带分布</text></g><g style="fill:var(--a-paper-ink-3)" font-size="13"><text x="36" y="76">第三季度 · 销量占比</text></g><line x1="36" x2="604" y1="330" y2="330" style="stroke:var(--a-paper-line)" stroke-width="1.5"/><g style="fill:var(--a-paper-fill-2)"><rect x="72" y="296" width="88" height="34" rx="5"/><rect x="200" y="156" width="88" height="174" rx="5"/><rect x="456" y="276" width="88" height="54" rx="5"/></g><rect x="328" y="138" width="88" height="192" rx="5" style="fill:var(--a-paper-accent)"/><g style="fill:var(--a-paper-ink-2)" font-size="13" text-anchor="middle"><text x="116" y="356">200 以下</text><text x="244" y="356">200–300</text><text x="372" y="356">300–500</text><text x="500" y="356">800 以上</text></g><g style="fill:var(--a-paper-ink)" font-size="14" font-weight="600" text-anchor="middle"><text x="116" y="286">9%</text><text x="244" y="146">38%</text><text x="372" y="128">41%</text><text x="500" y="266">12%</text></g></svg>
+                </div>
+                <div class="ui-pop ui-menu ctx" role="menu" aria-label="图片右键菜单" >
+                <button class="ui-option" role="menuitem" tabindex="-1"><i data-i="copy" class="s14"></i>复制图片</button>
+                <button class="ui-option" role="menuitem" tabindex="-1"><i data-i="download" class="s14"></i>保存到…</button>
+                <button class="ui-option" role="menuitem" tabindex="-1"><i data-i="eye" class="s14"></i>快速查看<span class="kbd"><span class="ui-kbd">空格</span></span></button>
+                <div class="ui-pop-sep" role="separator"></div>
+                <button class="ui-option" role="menuitem" tabindex="-1"><i data-i="folder-open" class="s14"></i>在访达中显示</button>
+                <button class="ui-option" role="menuitem" tabindex="-1"><i data-i="external" class="s14"></i>用默认应用打开</button>
+                </div>
+              </div>
+              </div>
+            </div>
+          </aside>
+        </div>
+      </div>
+    </div>
+    <div class="fx-row">
+      <figure class="cmp sub" data-shot="pv-image-more">
+        <figcaption>同一张图，点页签栏「⋯」</figcaption>
+        <div class="ui-pop ui-menu static" role="menu" aria-label="图片更多操作" style="width:240px">
+          <button class="ui-option" role="menuitem" tabindex="-1"><i data-i="copy" class="s14"></i>复制图片</button>
+          <button class="ui-option" role="menuitem" tabindex="-1"><i data-i="download" class="s14"></i>保存到…</button>
+          <button class="ui-option" role="menuitem" tabindex="-1"><i data-i="eye" class="s14"></i>快速查看<span class="kbd"><span class="ui-kbd">空格</span></span></button>
+          <button class="ui-option" role="menuitem" tabindex="-1"><i data-i="folder-open" class="s14"></i>在访达中显示</button>
+          <button class="ui-option" role="menuitem" tabindex="-1"><i data-i="external" class="s14"></i>用默认应用打开</button>
+          <div class="ui-pop-sep" role="separator"></div>
+          <button class="ui-option" role="menuitem" tabindex="-1"><i data-i="arrow-left" class="s14"></i>上一个文件</button>
+          <button class="ui-option" role="menuitem" tabindex="-1"><i data-i="arrow-right" class="s14"></i>下一个文件</button>
+          <div class="ui-pop-sep" role="separator"></div>
+          <button class="ui-option" role="menuitem" tabindex="-1"><i data-i="maximize" class="s14"></i>适合宽度</button>
+          <button class="ui-option" role="menuitem" tabindex="-1"><i data-i="scan" class="s14"></i>原始大小</button>
+          <button class="ui-option" role="menuitem" tabindex="-1"><i data-i="zoom-out" class="s14"></i>缩小<span class="kbd"><span class="ui-kbd">⌘</span><span class="ui-kbd">−</span></span></button>
+          <button class="ui-option" role="menuitem" tabindex="-1"><i data-i="zoom-in" class="s14"></i>放大<span class="kbd"><span class="ui-kbd">⌘</span><span class="ui-kbd">+</span></span></button>
+        </div>
+      </figure>
+      <figure class="cmp sub" data-shot="pv-code-more">
+        <figcaption>代码与 Markdown 文件的「⋯」</figcaption>
+        <div class="ui-pop ui-menu static" role="menu" aria-label="文件更多操作" style="width:240px">
+          <button class="ui-option" role="menuitem" tabindex="-1"><i data-i="copy" class="s14"></i>复制全部内容</button>
+          <button class="ui-option" role="menuitem" tabindex="-1"><i data-i="link" class="s14"></i>复制文件路径</button>
+          <button class="ui-option" role="menuitem" tabindex="-1"><i data-i="folder-open" class="s14"></i>在访达中显示</button>
+          <button class="ui-option" role="menuitem" tabindex="-1"><i data-i="external" class="s14"></i>用默认应用打开</button>
+          <div class="ui-pop-sep" role="separator"></div>
+          <button class="ui-option" role="menuitem" tabindex="-1"><i data-i="arrow-left" class="s14"></i>上一个文件</button>
+          <button class="ui-option" role="menuitem" tabindex="-1"><i data-i="arrow-right" class="s14"></i>下一个文件</button>
+        </div>
+      </figure>
+    </div>
+  </section>
+</main>
+
+<!-- 示例文件原文:由下方脚本逐行着色后放进代码视图 -->
+<script type="text/plain" id="src-ts">// 计算这次请求能不能走平台额度，以及还剩多少
+import { z } from "zod"
+import type { Account, Plan } from "./account"
+
+export const QuotaUnit = z.enum(["credit", "request"])
+export type QuotaUnit = z.infer<typeof QuotaUnit>
+
+const MONTHLY_CREDITS: Record<Plan, number> = {
+  free: 200,
+  pro: 5_000,
+  team: 20_000,
+}
+
+export interface Entitlement {
+  plan: Plan
+  remaining: number
+  resetsAt: Date
+  canUseCloud: boolean
+}
+
+export function entitlementFor(account: Account, now = new Date()): Entitlement {
+  const used = account.usage.filter((u) => u.at >= startOfMonth(now)).reduce((sum, u) => sum + u.credits, 0)
+  const total = MONTHLY_CREDITS[account.plan] + account.topUp
+  const remaining = Math.max(0, total - used)
+  return {
+    plan: account.plan,
+    remaining,
+    resetsAt: startOfNextMonth(now),
+    canUseCloud: remaining > 0 && !account.suspended,
+  }
+}
+
+export function startOfMonth(d: Date): Date {
+  return new Date(d.getFullYear(), d.getMonth(), 1)
+}
+
+export function startOfNextMonth(d: Date): Date {
+  return new Date(d.getFullYear(), d.getMonth() + 1, 1)
+}
+
+/** 剩余低于两成时提醒一次，同一个月不重复 */
+export function shouldWarn(e: Entitlement, lastWarnedAt?: Date): boolean {
+  const total = MONTHLY_CREDITS[e.plan]
+  if (e.remaining > total * 0.2) return false
+  if (!lastWarnedAt) return true
+  return lastWarnedAt < startOfMonth(new Date())
+}
+
+export function formatRemaining(e: Entitlement, unit: QuotaUnit = "credit"): string {
+  const n = unit === "credit" ? e.remaining : Math.floor(e.remaining / 10)
+  return `${n.toLocaleString("zh-CN")} ${unit === "credit" ? "点" : "次"}`
+}</script>
+<script type="text/plain" id="src-md"># 季度复盘：价格带与渠道
+
+市场研究部 · 更新于 12 月 9 日
+
+## 结论
+
+300–500 元价格带贡献了本季度 **41%** 的销量，比上季度高 5 个百分点；直播渠道占比升到 34%，是增长最快的渠道。
+
+> [!NOTE]
+> 西南门店数据截至 9 月 28 日，最后两天按日均补齐。
+
+## 各价格带销量
+
+| 价格带 | 销量（万件） | 占比 | 环比 |
+| --- | ---: | ---: | ---: |
+| 200 元以下 | 22.3 | 9% | −3.1 |
+| 200–300 元 | 94.0 | 38% | −1.6 |
+| 300–500 元 | 101.4 | 41% | +5.0 |
+| 800 元以上 | 29.7 | 12% | −0.3 |
+
+### 300–500 元为什么涨
+
+主要来自入门款升级：老用户换机时有 62% 选择了这一档。
+
+![价格带分布](assets/price-bands.png)
+
+## 怎么复现
+
+```sql
+select price_band, sum(units) as units
+from store_sales
+where sold_at between '2026-07-01' and '2026-09-30'
+group by price_band;
+```
+
+## 下季度要做的
+
+- 在西南追加 40 家门店，优先 300–500 元价格带的陈列
+- 1 月中旬前完成两场品牌直播专场
+- 跟进品牌甲 12 月 12 日前后的年终促销</script>
+
+<script>
+/*
+ * 样张外壳:为每个画框生成顶栏、窄轨与上下文左栏(与 #1994 同一结构),扩展包页面与代码视图由数据生成,并接上演示交互。
+ * 放在 body 末尾同步执行,早于 ui.js 的图标渲染;动态更新的部分直接写 <svg><use>,不依赖再次渲染。
+ */
+(function () {
+  "use strict";
+  const ic = (n, c = "s14") => `<svg class="ic ${c}" aria-hidden="true"><use href="#i-${n}"/></svg>`;
+  const br = (n, c = "s16") => `<svg class="brand ${c}" aria-hidden="true"><use href="#b-${n}"/></svg>`;
+  const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+  const kbd = (...k) => `<span class="ui-kbds">${k.map((x) => `<span class="ui-kbd">${x}</span>`).join("")}</span>`;
+  const on = (cur, name) => (cur === name ? " is-on" : "");
+  const SEARCH = `<div class="cs-search">${ic("search")}搜索…${kbd("⌘", "K")}</div>`;
+  const dot = (tone, label) => `<span class="ui-status ${tone} only" role="img" aria-label="${label}"><i class="d"></i></span>`;
+  const sel = (label, cls = "", aria = "") => `<button class="ui-select sm ${cls}" aria-haspopup="listbox" aria-expanded="false"${aria ? ` aria-label="${aria}"` : ""}>${label}${ic("chevrons-up-down", "s14 chev")}</button>`;
+
+  // ── 数据:两个示例扩展包 ──
+  const PACKS = {
+    A: {
+      name: "金融投研", logo: ic("trending-up", "s24"), sum: "行情、财报、快讯与投研账户，一处接入",
+      conns: [
+        { id: "mkt", nm: "实时行情与财报", lead: ic("activity", "s16"), ds: "A 股、港股、美股的实时行情与季度财报", auth: "免授权", state: "connected", tools: 6, on: true },
+        { id: "news", nm: "付费财经快讯", lead: ic("newspaper", "s16"), ds: "全天候快讯与公司重大事件提醒", auth: "API 令牌", state: "needs_key", on: true },
+        { id: "pb", nm: "PitchBook 投研账户", lead: ic("building", "s16"), ds: "一级市场融资、估值与投资机构数据", auth: "网页登录", state: "connected", tools: 4, account: "zian@firm.com", on: true },
+        { id: "wind", nm: "本机金融终端", lead: ic("monitor", "s16"), ds: "读取本机 Wind 终端里的行情与研报", auth: "本机应用", state: "waiting_app", on: false },
+      ],
+      tools: {
+        mkt: { def: "自动免问", rows: [
+          ["查询实时行情", "get_quote", "按代码查最新价、涨跌幅与成交量", "low", "始终启用"],
+          ["查询历史 K 线", "get_kline", "取日、周、月 K 线与复权价格", "low"],
+          ["查询财务报表", "get_financials", "利润表、资产负债表与现金流量表", "low"],
+          ["查询公司公告", "list_announcements", "按日期列出定期报告与临时公告", "low"],
+          ["筛选股票", "screen_stocks", "按市值、估值、行业等条件筛出股票", "low"],
+          ["导出到表格", "export_to_sheet", "把查询结果写进工作区里的 Excel 文件", "mid", "每次询问"],
+        ] },
+        pb: { def: "自动免问", rows: [
+          ["搜索公司", "search_companies", "按名称、行业或地区找到公司", "low"],
+          ["查看融资记录", "get_deals", "历轮融资金额、估值与投资方", "low"],
+          ["保存到我的列表", "save_to_list", "把公司加进你在 PitchBook 的收藏列表", "mid"],
+          ["删除我的列表", "delete_list", "删掉你在 PitchBook 的一个收藏列表", "high", "停用"],
+        ] },
+      },
+      skills: [["财报速读", "codepuppy-finance-earnings-brief", "读一份财报，提炼收入、利润与业绩指引的变化"], ["同行对比", "codepuppy-finance-peer-compare", "选几家同行，生成估值与增速对比表"]],
+      agents: [["投研分析师", "codepuppy-finance-analyst", "拆解基本面，交叉核对财报与一级市场估值"]],
+      meta: ["定制中心", "v1.2.0", "Apache-2.0", "生效范围：我的所有项目"],
+      // 调用记录:[时间, 连接器 id, 工具名, 结果, 耗时]
+      calls: [
+        ["今天 14:32", "mkt", "查询实时行情", "ok", "0.8 秒"],
+        ["今天 14:31", "mkt", "查询财务报表", "ok", "1.2 秒"],
+        ["今天 14:30", "pb", "查看融资记录", "ok", "2.4 秒"],
+        ["今天 14:28", "mkt", "导出到表格", "denied", "—"],
+        ["今天 11:05", "mkt", "筛选股票", "fail", "30.0 秒"],
+        ["今天 11:04", "pb", "搜索公司", "ok", "1.6 秒"],
+        ["昨天 17:42", "mkt", "查询历史 K 线", "ok", "0.9 秒"],
+        ["昨天 17:40", "mkt", "查询公司公告", "ok", "1.1 秒"],
+      ],
+    },
+    B: {
+      name: "办公文档", logo: ic("file-text", "s24"), sum: "读取与编辑工作区里的 Word、Excel、PowerPoint 和 PDF",
+      conns: [
+        { id: "word", nm: "Word 文档", lead: br("word", "s16"), ds: "读取 .docx 的正文、表格与批注", auth: "免授权", state: "connected", tools: 1, on: true },
+        { id: "excel", nm: "Excel 表格", lead: br("excel", "s16"), ds: "读取、编辑工作表，保留公式与格式", auth: "免授权", state: "connected", tools: 5, on: true },
+        { id: "ppt", nm: "PowerPoint 演示", lead: br("ppt", "s16"), ds: "读取每页幻灯片的文字与备注", auth: "免授权", state: "connected", tools: 1, on: true },
+        { id: "pdf", nm: "PDF 文档", lead: br("pdf", "s16"), ds: "按页读取 PDF 的文字与表格", auth: "免授权", state: "connected", tools: 1, on: true },
+      ],
+      tools: {
+        word: { def: "自动免问", rows: [["读取 Word 文档", "read_docx", "取出正文、标题层级、表格与批注", "low"]] },
+        excel: { def: "自动免问", rows: [
+          ["读取表格", "read_xlsx", "读出指定工作表的单元格内容", "low"],
+          ["查看工作表结构", "excel_inspect", "列出工作表、命名区域与公式", "low"],
+          ["编辑单元格与公式", "excel_edit", "改写单元格，保存前先留一份原样", "mid", "每次询问"],
+          ["管理图表与透视表", "excel_objects", "新建或调整图表、数据透视表", "mid"],
+          ["重新计算公式", "excel_recalculate", "重算全部公式并写回结果", "mid"],
+        ] },
+        ppt: { def: "自动免问", rows: [["读取演示文稿", "read_pptx", "按页取出文字、备注与版式名称", "low"]] },
+        pdf: { def: "自动免问", rows: [["读取 PDF", "read_pdf", "按页取出文字和表格", "low"]] },
+      },
+      skills: [["文档主题", "codepuppy-document-theme-factory", "为 Word 和 PPT 套用统一的字体、配色与版式"], ["表格整理", "codepuppy-office-xlsx", "清洗表格、补齐公式，并核对计算结果"]],
+      agents: [],
+      meta: ["随应用内置", "v1.4.0", "MIT", "生效范围：我的所有项目"],
+      calls: [],
+    },
+  };
+  const RISK = { low: ["low", "只读"], mid: ["mid", "修改"], high: ["high", "高危"] };
+  const risk = (r) => `<span class="ui-risk ${RISK[r][0]}"><span class="bars"><i></i><i></i><i></i></span>${RISK[r][1]}</span>`;
+
+  // ── 连接器行:状态列与动作列按状态生成 ──
+  function connParts(c) {
+    const st = c.on ? c.state : "off";
+    const more = (name, items) => `<div class="ui-anchor"><button class="ui-iconbtn" aria-label="${name} 更多操作" aria-haspopup="menu" aria-expanded="false" data-menu>${ic("more", "s16")}</button><div class="ui-pop ui-menu at-down-end" role="menu" aria-label="${name} 更多操作" hidden>${items}</div></div>`;
+    const opt = (i, t, cls = "") => `<button class="ui-option${cls}" role="menuitem" tabindex="-1">${ic(i)}${t}</button>`;
+    switch (st) {
+      case "connected": return {
+        st: `<div class="st1">${dot("success", "正常")}<b>已连接</b><span class="faint"><span class="num">${c.tools}</span> 个工具</span></div>${c.account ? `<div class="st2">${c.account}</div>` : ""}`,
+        act: c.account ? more(c.nm, opt("refresh", "测试连接") + opt("user", "切换账户") + `<div class="ui-pop-sep" role="separator"></div>` + opt("log-out", "退出登录", " danger")) : `<button class="ui-btn ui-btn--ghost ui-btn--sm">${ic("refresh")}测试连接</button>`,
+      };
+      case "needs_key": return { st: `<div class="st1">${dot("warning", "需要处理")}<b>待填密钥</b></div>`, act: `<button class="ui-btn ui-btn--secondary ui-btn--sm" data-open-key>${ic("key")}填写密钥</button>` };
+      case "needs_login": return { st: `<div class="st1">${dot("warning", "需要处理")}<b>待登录</b></div>`, act: `<button class="ui-btn ui-btn--secondary ui-btn--sm" data-login>去登录${ic("arrow-up-right")}</button>` };
+      case "waiting_app": return { st: `<div class="st1"><span class="ui-status pending only" role="img" aria-label="等待中"><i class="d"></i></span><b>等待打开 Wind 终端</b></div>`, act: "" };
+      default: return { st: `<div class="st1">${dot("idle", "已停用")}<span class="faint">已停用</span></div>`, act: "" };
+    }
+  }
+  function connRow(c) {
+    const p = connParts(c);
+    return `<div class="sr-row${c.on ? "" : " is-off"}" data-conn="${c.id}">
+      <span class="lead">${c.lead}</span>
+      <div class="l"><div class="t"><span class="nm">${c.nm}</span><span class="ui-badge auth">${c.auth}</span></div><div class="s">${c.ds}</div></div>
+      <div class="st">${p.st}</div>
+      <div class="act">${p.act}</div>
+      <div class="sw"><span class="ui-switch" role="switch" tabindex="0" aria-checked="${c.on}" aria-label="启用 ${c.nm}"></span></div>
+    </div>`;
+  }
+  function badge(conns) {
+    const enabled = conns.filter((c) => c.on), ok = enabled.filter((c) => c.state === "connected");
+    if (!enabled.length) return `<span class="ui-status pill xs" data-badge><i class="d"></i>全部停用</span>`;
+    if (ok.length === enabled.length) return `<span class="ui-status pill xs success" data-badge><i class="d"></i>已就绪</span>`;
+    return `<span class="ui-status pill xs warning" data-badge><i class="d"></i>部分就绪<span class="num">${ok.length} / ${enabled.length}</span> 个连接器可用</span>`;
+  }
+
+  // ── 「工具」页签:按连接器分组的表格;权限下拉统一四字、同宽,权限列右对齐 ──
+  const GROUP_OPTS = ["自动免问", "始终启用", "每次询问", "停用"];
+  const TOOL_OPTS = ["跟随默认", "始终启用", "每次询问", "停用"];
+  const isReady = (P, c) => c.on && c.state === "connected" && P.tools[c.id];
+  const readyTools = (P, conns) => conns.reduce((n, c) => n + (isReady(P, c) ? P.tools[c.id].rows.length : 0), 0);
+  function toolsPanel(P, conns, openSelect) {
+    let n = 0, total = 0, body = "";
+    for (const c of conns) {
+      const g = P.tools[c.id];
+      const ready = isReady(P, c);
+      const head = `<div class="grp-h">${c.lead}${c.nm}${ready ? `<span class="cnt"><span class="num">${g.rows.length}</span> 个工具</span>` : ""}</div>`;
+      if (!ready) {
+        const p = connParts(c);
+        body += `<tr class="grp"><td>${head}</td><td colspan="2" class="perm"><div class="grp-pending">${p.st.replace(/<div class="st2">.*<\/div>/, "")}${p.act ? p.act.replace("ui-btn--sm", "ui-btn--xs") : ""}</div></td></tr>`;
+        continue;
+      }
+      body += `<tr class="grp"><td colspan="2">${head}</td><td class="perm"><div class="grp-def">整组默认${sel(g.def, "perm", c.nm + " 整组默认权限")}</div></td></tr>`;
+      g.rows.forEach(([nm, id, ds, r, perm]) => {
+        total++;
+        const first = openSelect && n++ === 0;
+        const cur = perm || "跟随默认";
+        const cell = sel(cur, `perm${perm ? "" : " inherit"}${first ? " is-open" : ""}`, nm + " 权限");
+        const pop = first ? `<div class="ui-pop ui-menu at-down-end perm-list" role="listbox" aria-label="${nm} 权限">${TOOL_OPTS.map((o) => `<div class="ui-option${o === cur ? " is-active" : ""}" role="option" aria-selected="${o === cur}" tabindex="-1">${o}${o === cur ? `<span class="ck">${ic("check")}</span>` : ""}</div>`).join("")}</div>` : "";
+        body += `<tr data-tool><td class="tool indent" data-title-check><div class="nm">${nm}<span class="id">${id}</span></div><div class="ds">${ds}</div></td><td>${risk(r)}</td><td class="perm">${first ? `<div class="ui-anchor">${cell.replace('aria-expanded="false"', 'aria-expanded="true"')}${pop}</div>` : cell}</td></tr>`;
+      });
+    }
+    return `<div class="ui-table-wrap" data-tools-table>
+      <div class="ui-table-bar"><div class="ui-input ui-input--search" style="width:220px;height:28px">${ic("search")}<span>搜索工具</span></div>${sel(`${ic("plug", "s14 muted")}全部连接器`, "", "按连接器筛选")}</div>
+      <table class="ui-table">
+        <thead><tr><th>工具</th><th style="width:96px">风险</th><th class="perm">权限</th></tr></thead>
+        <tbody>${body}</tbody>
+      </table>
+      <div class="ui-table-foot"><span class="num">${total} 个工具</span></div>
+    </div>`;
+  }
+
+  // ── 「技能」「助手」页签:能力行(中文名 + 淡色标识 + 一行介绍) ──
+  const capPanel = (items, icon) => `<div class="sg cap">${items.map(([nm, slug, ds]) => `<div class="sr-row" data-cap><span class="lead">${ic(icon)}</span><div class="l"><div class="t" data-title-check>${nm}<span class="slug">${slug}</span></div><div class="s">${ds}</div></div></div>`).join("")}</div>`;
+
+  // ── 「调用记录」页签:最近的工具调用;没有时是空状态 ──
+  const CALL = { ok: ["success", "成功"], fail: ["error", "失败"], denied: ["idle", "已拒绝"] };
+  function callsPanel(P, conns) {
+    if (!P.calls.length) return `<div class="sg" data-calls-empty><div class="ui-empty"><span class="art">${ic("history", "s20")}</span><h4>还没有调用记录</h4></div></div>`;
+    const name = (id) => conns.find((c) => c.id === id);
+    return `<div class="ui-table-wrap" data-calls>
+      <table class="ui-table">
+        <thead><tr><th style="width:128px">时间</th><th style="width:220px">连接器</th><th>工具</th><th style="width:104px">状态</th><th class="n" style="width:88px">耗时</th></tr></thead>
+        <tbody>${P.calls.map(([t, cid, tool, r, dur]) => { const c = name(cid); return `<tr data-call><td class="when num">${t}</td><td class="cn">${c.lead}${c.nm}</td><td>${tool}</td><td><span class="ui-status ${CALL[r][0]}"><i class="d"></i>${CALL[r][1]}</span></td><td class="n${dur === "—" ? " dim" : ""}">${dur}</td></tr>`; }).join("")}</tbody>
+      </table>
+      <div class="ui-table-foot"><span>最近 <span class="num">${P.calls.length}</span> 次调用</span></div>
+    </div>`;
+  }
+
+  // ── 页签:只列这个扩展包真有的类别;计数与页签内容同源 ──
+  function tabsOf(P, conns) {
+    return [
+      ["conns", "连接器", conns.length, conns.length > 0],
+      ["tools", "工具", readyTools(P, conns), Object.keys(P.tools).length > 0],
+      ["skills", "技能", P.skills.length, P.skills.length > 0],
+      ["agents", "助手", P.agents.length, P.agents.length > 0],
+      ["calls", "调用记录", null, true],
+    ].filter((t) => t[3]);
+  }
+
+  // ── 一个扩展包的整页:头部(名称 · 就绪度 · 一句用途 · 元信息行)+ 唯一一排页签 ──
+  function packPage(key, frame, uid) {
+    const P = PACKS[key];
+    const conns = P.conns.map((c) => ({ ...c }));
+    if (frame.dataset.pbState) conns.forEach((c) => { if (c.id === "pb") { c.state = frame.dataset.pbState; delete c.tools; delete c.account; } });
+    const tabs = tabsOf(P, conns);
+    const tab = tabs.some((t) => t[0] === frame.dataset.tab) ? frame.dataset.tab : "conns";
+    const menuItems = `<button class="ui-option" role="menuitem" tabindex="-1">${ic("refresh")}检查更新</button><button class="ui-option" role="menuitem" tabindex="-1">${ic("pause-circle")}停用整个扩展包</button><div class="ui-pop-sep" role="separator"></div><button class="ui-option danger" role="menuitem" tabindex="-1">${ic("trash")}卸载</button>`;
+    const panels = {
+      conns: () => `<div class="sg conn" data-conns>${conns.map(connRow).join("")}</div>`,
+      tools: () => toolsPanel(P, conns, frame.dataset.openSelect === "1" && key === "A"),
+      skills: () => capPanel(P.skills, "book"),
+      agents: () => capPanel(P.agents, "bot"),
+      calls: () => callsPanel(P, conns),
+    };
+    return `<div class="page ui-scrollable" data-scn-pane="${key}"${key !== "A" && !frame.dataset.fixedScn ? " hidden" : ""} data-pack="${key}" data-uid="${uid}"><div class="page-in fluid">
+      <div class="ui-entity">
+        <span class="ui-logo lg">${P.logo}</span>
+        <div class="tx"><h2>${P.name}${badge(conns)}</h2><div class="sub"><span class="sum">${P.sum}</span></div><div class="meta">${P.meta.map((m) => `<span>${m}</span>`).join("")}</div></div>
+        <div class="acts"><div class="ui-anchor"><button class="ui-iconbtn bordered" aria-label="${P.name} 更多操作" aria-haspopup="menu" aria-expanded="false" data-menu>${ic("more", "s16")}</button><div class="ui-pop ui-menu at-down-end" role="menu" aria-label="${P.name} 更多操作" hidden>${menuItems}</div></div></div>
+      </div>
+      <div class="ui-tabs pack sticky" role="tablist" aria-label="${P.name} 内容" data-panels="${uid}" data-tabs>
+        ${tabs.map(([id, label, cnt]) => `<span class="ui-tab" role="tab" tabindex="${id === tab ? 0 : -1}" aria-selected="${id === tab}" data-panel="${id}">${label}${cnt === null ? "" : `<span class="cnt" data-tab-count="${id}">${cnt}</span>`}</span>`).join("")}
+      </div>
+      ${tabs.map(([id]) => `<div data-panel-of="${uid}" data-panel="${id}" role="tabpanel"${id === tab ? "" : " hidden"}>${panels[id]()}</div>`).join("")}
+    </div></div>`;
+  }
+  const STATE = new WeakMap();
+
+  // ── 左栏 ──
+  // 左栏底部数的是扩展包(单个技能、助手、连接器也是一个包);频道页里数的是技能、助手本身,两者不会对不上
+  const INSTALLED = [["i", "trending-up", "金融投研", "warn", "部分就绪"], ["i", "file-text", "办公文档"], ["i", "package", "开发工具包"], ["b", "github", "GitHub"], ["b", "linear", "Linear"], ["b", "notion", "Notion"], ["b", "slack", "Slack"], ["b", "figma", "Figma"], ["b", "gmail", "Gmail"], ["b", "drive", "Google Drive"], ["b", "sqlite", "SQLite"], ["i", "database", "DBHub"], ["b", "chrome", "浏览器"], ["b", "vscode", "VS Code"], ["b", "libreoffice", "LibreOffice"], ["i", "notebook", "每日总结"], ["i", "cloud", "Cloudflare Workers 部署"], ["i", "gauge", "Web 性能诊断", "off"], ["i", "layers", "前端架构师"], ["i", "database", "数据分析师"], ["i", "server", "Docker 容器"]];
+  function hubSide(a) {
+    const mark = (st, label) => st === "warn" ? `<span class="ui-status warning xs"><i class="d"></i>${label}</span>` : st === "off" ? dot("idle", "已停用") : dot("success", "已启用");
+    const row = ([k, icon, name, st, label]) => `<div class="cs-item${on(a, name)}" data-name="${name}">${k === "b" ? br(icon) : ic(icon)}<span class="lbl">${name}</span>${mark(st, label)}</div>`;
+    const cat = (i, n) => `<div class="cs-item${on(a, n)}" data-cat="${n}">${ic(i)}<span class="lbl">${n}</span></div>`;
+    return `<aside class="cs" aria-label="定制左栏"><div class="cs-h"><b>定制</b></div>${SEARCH}
+      <div class="cs-body ui-scrollable" data-scroll-check>${cat("plug", "连接器")}${cat("book", "技能")}${cat("bot", "助手")}${cat("package", "扩展包")}
+      <div class="cs-sec"><span class="grow">已安装扩展包</span><span class="num" style="padding-right:8px" data-installed-count>${INSTALLED.length}</span></div>${INSTALLED.map(row).join("")}</div></aside>`;
+  }
+  function chatSide(a) {
+    const s = (name, meta) => `<div class="cs-item sub${on(a, name)}"><span class="lbl">${name}</span><span class="meta">${meta}</span></div>`;
+    const g = (name, meta) => `<div class="cs-item${on(a, name)}">${ic("message")}<span class="lbl">${name}</span><span class="meta">${meta}</span></div>`;
+    const proj = (name, open) => `<div class="cs-item">${ic(open ? "folder-open" : "folder")}<span class="lbl">${name}</span></div>`;
+    const body = `<div class="cs-sec"><span class="grow">项目</span><button class="ui-iconbtn sm" aria-label="添加项目">${ic("plus")}</button></div>`
+      + proj("codepuppy", true) + s("修正额度判断", "刚刚") + s("整理季度复盘", "8 分钟") + s("季度市场调研报告", "1 小时") + s("修复登录回调超时", "昨天")
+      + proj("alpha-platform") + proj("品牌设计稿")
+      + `<div class="cs-sec"><span class="grow">对话</span></div>` + g("整理市场数据", "2 小时") + g("周末旅行计划", "3 天") + g("解释 Rust 生命周期", "11-28");
+    return `<aside class="cs" aria-label="对话左栏"><div class="cs-h"><img class="mark" src="../../../packages/ui-mac/src/renderer/brand/brand-mark.png" alt="" /><b>Code Puppy</b><span class="grow"></span><button class="ui-iconbtn" aria-label="新对话">${ic("pencil")}</button></div>${SEARCH}<div class="cs-body ui-scrollable">${body}</div></aside>`;
+  }
+
+  // ── 定制中心频道与详情(技能、助手):与扩展包详情同一套头部、元信息行、一排页签与 128 宽权限列 ──
+  const FIN = PACKS.A, OFF = PACKS.B;
+  const HUB = {
+    skills: {
+      title: "技能", kind: "skill", search: "搜索技能",
+      add: [["folder-open", "导入技能文件夹"], ["git-branch", "从 Git 仓库添加"]],
+      groups: [
+        ["已安装", [
+          { icon: "layers", nm: "Photoshop 图层处理", src: "当前项目", ds: "按图层批量导出切图，保留透明通道", pending: true },
+          { icon: "chart", nm: FIN.skills[0][0], src: "来自 金融投研", ds: FIN.skills[0][2] },
+          { icon: "table", nm: FIN.skills[1][0], src: "来自 金融投研", ds: FIN.skills[1][2] },
+          { icon: "file-text", nm: OFF.skills[0][0], src: "来自 办公文档", ds: OFF.skills[0][2] },
+          { icon: "file-sheet", nm: OFF.skills[1][0], src: "来自 办公文档", ds: OFF.skills[1][2] },
+          { icon: "git-pr", nm: "代码审查清单", src: "来自 开发工具包", ds: "按改动类型检查边界、并发与错误处理" },
+          { icon: "notebook", nm: "每日总结", src: "本机全局", ds: "把今天的对话和提交整理成一页日报" },
+          { icon: "cloud", nm: "Cloudflare Workers 部署", src: "本机全局", ds: "构建、预览并发布 Workers，可回滚" },
+          { icon: "gauge", nm: "Web 性能诊断", src: "本机全局", ds: "测核心性能指标，找出拖慢首屏的资源", off: true },
+        ]],
+        ["推荐技能", [
+          { b: "pdf", nm: "PDF 表单填写", ds: "识别表单字段，按资料逐项填好", rec: true },
+          { icon: "chart", nm: "数据图表", ds: "把表格画成柱状、折线或散点图", rec: true },
+          { icon: "mic", nm: "会议纪要", ds: "从转写稿整理决定、待办和负责人", rec: true },
+        ]],
+      ],
+    },
+    agents: {
+      title: "助手", kind: "agent", search: "搜索助手",
+      add: [["file-text", "导入助手文件（.md）"], ["git-branch", "从 Git 仓库添加"]],
+      groups: [
+        ["已安装", [
+          { icon: "activity", nm: FIN.agents[0][0], src: "来自 金融投研", ds: FIN.agents[0][2], badge: "子任务" },
+          { icon: "shield-check", nm: "代码安全审计", src: "来自 开发工具包", ds: "检查依赖漏洞、密钥泄露与危险调用", badge: "子任务" },
+          { icon: "layers", nm: "前端架构师", src: "本机全局", ds: "拆分组件，梳理状态与数据流向", badge: "子任务" },
+          { icon: "database", nm: "数据分析师", src: "本机全局", ds: "写 SQL 查数，结论配上图表", badge: "子任务" },
+          { icon: "compass", nm: "代码探索", src: "系统内置", ds: "快速定位文件、函数与调用关系", badge: "子任务" },
+          { icon: "bot", nm: "通用任务", src: "系统内置", ds: "处理多步骤的调研与修改", badge: "子任务" },
+        ]],
+        // 推荐的助手都已安装:这一组不出现
+        ["推荐助手", []],
+      ],
+    },
+  };
+  const opt = (i, t, cls = "") => `<button class="ui-option${cls}" role="menuitem" tabindex="-1">${ic(i)}${t}</button>`;
+  const SEP = `<div class="ui-pop-sep" role="separator"></div>`;
+  const moreMenu = (name, items, cls = "ui-iconbtn", label = ic("more", "s16")) => `<div class="ui-anchor"><button class="${cls}" aria-label="${name} 更多操作" aria-haspopup="menu" aria-expanded="false" data-menu>${label}</button><div class="ui-pop ui-menu at-down-end" role="menu" aria-label="${name} 更多操作" hidden>${items}</div></div>`;
+  function card(it, kind) {
+    const logo = it.b ? br(it.b, "s20") : ic(it.icon, "s20");
+    const state = it.pending ? `<span class="ui-status pill xs warning"><i class="d"></i>待允许</span>` : it.off ? `<span class="ui-status pill xs"><i class="d"></i>已停用</span>` : "";
+    const act = it.rec ? `<button class="ui-iconbtn" aria-label="添加 ${it.nm}">${ic("plus")}</button>`
+      : it.pending ? `<button class="ui-btn ui-btn--secondary ui-btn--sm" data-allow>允许</button>`
+      : moreMenu(it.nm, opt("eye", "查看详情") + opt("folder-open", "在访达中显示") + SEP + (it.off ? opt("play", "启用") : opt("pause-circle", "停用")));
+    return `<div class="ui-dir${it.off ? " is-off" : ""}" data-card data-kind="${kind}"><span class="ui-logo">${logo}</span>
+      <div class="tx"><div class="nm"><span class="t">${it.nm}</span>${it.src ? `<span class="ui-badge src">${it.src}</span>` : ""}${it.badge ? `<span class="ui-badge">${it.badge}</span>` : ""}${state}</div><div class="ds">${it.ds}</div></div>
+      <div class="act">${act}</div></div>`;
+  }
+  function hubList(key) {
+    const H = HUB[key];
+    const groups = H.groups.filter(([, items]) => items.length).map(([g, items]) => `<div class="sec-h">${g}<span class="cnt" data-group-count>${items.length}</span></div><div class="ui-catalog">${items.map((it) => card(it, H.kind)).join("")}</div>`).join("");
+    const add = `<div class="ui-anchor"><button class="ui-btn ui-btn--primary ui-btn--pill" aria-haspopup="menu" aria-expanded="false" data-menu>添加${ic("chevron-down")}</button><div class="ui-pop ui-menu at-down-end" role="menu" aria-label="添加${H.title}" hidden>${H.add.map(([i, t]) => opt(i, t)).join("")}</div></div>`;
+    return `<div class="page ui-scrollable" data-hub-list="${H.kind}"><div class="page-in fluid">
+      <div class="page-h"><h1>${H.title}</h1><div class="acts"><div class="ui-input ui-input--search ui-input--pill" style="width:240px">${ic("search")}<span>${H.search}</span></div>${add}<button class="ui-btn ui-btn--ghost ui-btn--pill">${ic("refresh")}检查更新</button></div></div>
+      ${groups}
+    </div></div>`;
+  }
+
+  // ── 详情页共用:返回链接 + EntityDetailHeader(名称、徽标、状态、一句用途、元信息行、开关与 ⋯)+ 一排页签 ──
+  function entityPage({ kind, back, icon, name, badge, sum, meta, menu, tabs, tab, uid }) {
+    return `<div class="page ui-scrollable" data-entity="${kind}" data-uid="${uid}"><div class="page-in fluid">
+      <nav class="ui-crumbs back" aria-label="返回"><a href="#${back[1]}">${ic("chevron-left")}${back[0]}</a></nav>
+      <div class="ui-entity">
+        <span class="ui-logo lg">${ic(icon, "s24")}</span>
+        <div class="tx"><h2>${name}${badge ? `<span class="ui-badge">${badge}</span>` : ""}<span class="ui-status pill xs success" data-ent-pill><i class="d"></i>已启用</span></h2><div class="sub"><span class="sum">${sum}</span></div><div class="meta">${meta.map((m) => `<span>${m}</span>`).join("")}</div></div>
+        <div class="acts"><span class="ui-switch" role="switch" tabindex="0" aria-checked="true" aria-label="启用 ${name}" data-ent-switch></span>${moreMenu(name, menu, "ui-iconbtn bordered")}</div>
+      </div>
+      <div class="ui-tabs pack sticky" role="tablist" aria-label="${name} 内容" data-panels="${uid}" data-tabs>
+        ${tabs.map(([id, label, cnt]) => `<span class="ui-tab" role="tab" tabindex="${id === tab ? 0 : -1}" aria-selected="${id === tab}" data-panel="${id}">${label}${cnt === null ? "" : `<span class="cnt" data-tab-count="${id}">${cnt}</span>`}</span>`).join("")}
+      </div>
+      ${tabs.map(([id, , , html]) => `<div data-panel-of="${uid}" data-panel="${id}" role="tabpanel"${id === tab ? "" : " hidden"}>${html}</div>`).join("")}
+    </div></div>`;
+  }
+  // 权限只读:定义在技能 / 助手文件里,与可改的权限下拉同宽、同一条右边线
+  const RULE = { allow: ["success", "允许"], ask: ["pending", "每次询问"], deny: ["cancelled", "禁止"] };
+  const rule = (r) => `<span class="ui-rule"><span class="ui-status ${RULE[r][0]}"><i class="d"></i></span>${RULE[r][1]}</span>`;
+  const grpRow = (lead, nm, right = "", attrs = "") => `<tr class="grp"${attrs}><td>${`<div class="grp-h">${lead}${nm}</div>`}</td><td colspan="2" class="perm">${right ? `<div class="grp-pending">${right}</div>` : ""}</td></tr>`;
+  const toolRow = ([nm, id, ds, r, pr]) => `<tr data-tool><td class="tool indent" data-title-check><div class="nm">${nm}<span class="id">${id}</span></div><div class="ds">${ds}</div></td><td>${risk(r)}</td><td class="perm">${rule(pr)}</td></tr>`;
+  const ruleTable = (body) => `<div class="ui-table-wrap" data-tools-table><table class="ui-table"><thead><tr><th>工具</th><th style="width:96px">风险</th><th class="perm">权限</th></tr></thead><tbody>${body}</tbody></table></div>`;
+  const connected = `<div class="st1">${dot("success", "正常")}<b>已连接</b></div>`;
+
+  function skillDetail(fr, uid) {
+    const [nm, slug, ds] = FIN.skills[0];
+    const tools = grpRow(ic("activity", "s16"), "实时行情与财报", connected, " data-dep")
+      + toolRow(["查询财务报表", "get_financials", "取利润表、资产负债表与现金流量表", "low", "allow"])
+      + grpRow(ic("terminal", "s16"), "本机命令")
+      + toolRow(["运行提取脚本", "python3 scripts/parse_filing.py", "从年报 PDF 抽出分部收入与关键科目", "mid", "ask"]);
+    const files = `<div class="sg file">${[["file-code", "scripts/parse_filing.py", "从年报 PDF 抽出分部收入与关键科目", "6 KB"], ["file-text", "references/gaap-metrics.md", "各项指标的口径与计算公式", "12 KB"]].map(([i, f, d, sz]) => `<div class="sr-row" data-file><span class="lead">${ic(i)}</span><div class="l"><div class="t mono">${f}</div><div class="s">${d}</div></div><div class="r"><span class="val num">${sz}</span><button class="ui-iconbtn" aria-label="预览 ${f.split("/").pop()}">${ic("eye")}</button></div></div>`).join("")}</div>`;
+    const doc = `<article class="ui-prose in-page">
+      <h2>什么时候用</h2><p>给出公司名称、股票代码或一份财报文件，想快速知道这一季发生了什么。</p>
+      <h2>步骤</h2><ol><li>用 <code>get_financials</code> 取最近四个季度的利润表、资产负债表与现金流量表</li><li>有年报 PDF 时，运行 <code>scripts/parse_filing.py</code> 抽出分部收入</li><li>计算同比、环比，标出变化超过 10% 的科目</li><li>引用业绩会上的指引，把「公司的说法」和「数据显示的」分开写</li></ol>
+      <h2>输出格式</h2>
+      <table><thead><tr><th>指标</th><th class="r">本季</th><th class="r">同比</th><th>说明</th></tr></thead><tbody><tr><td>营业收入</td><td class="r">128.4 亿</td><td class="r">+12.6%</td><td>云业务贡献过半</td></tr><tr><td>毛利率</td><td class="r">41.2%</td><td class="r">−1.8 pt</td><td>硬件收入占比上升</td></tr></tbody></table>
+      <div class="ui-callout">${ic("info", "s16")}<div>指标口径以 <code>references/gaap-metrics.md</code> 为准。</div></div>
+    </article>`;
+    const tabs = [["doc", "指令说明", null, doc], ["tools", "工具与依赖", 3, ruleTable(tools)], ["files", "附带文件", 2, files]];
+    return entityPage({
+      kind: "skill", back: ["技能", "hub-skills-list"], icon: "chart", name: nm, sum: ds, uid, tab: fr.dataset.tab || "doc", tabs,
+      meta: [`来自扩展包：<a href="#multi-connector-detail">金融投研</a>`, `调用方式：<span class="mono">/${slug}</span> 或自动调用`, "生效范围：我的所有项目"],
+      menu: opt("folder-open", "在访达中显示") + opt("copy", "复制调用命令") + SEP + opt("package", "查看所属扩展包"),
+    });
+  }
+  function agentDetail(fr, uid) {
+    const [nm, slug, ds] = FIN.agents[0];
+    const tools = grpRow(ic("cpu", "s16"), "内置工具")
+      + toolRow(["读取与搜索文件", "read · glob · grep", "打开、查找与搜索工作区里的文件", "low", "allow"])
+      + toolRow(["联网搜索", "websearch", "搜索网页并读取结果摘要", "low", "allow"])
+      + toolRow(["编辑文件", "edit · write", "修改或新建工作区里的文件", "mid", "deny"])
+      + toolRow(["运行终端命令", "shell", "在本机终端执行命令", "high", "deny"])
+      + grpRow(ic("activity", "s16"), "实时行情与财报", connected)
+      + toolRow(["查询类工具", "5 个", "行情、K 线、财报、公告与选股", "low", "allow"])
+      + toolRow(["导出到表格", "export_to_sheet", "把查询结果写进工作区里的 Excel 文件", "mid", "ask"])
+      + grpRow(ic("building", "s16"), "PitchBook 投研账户", connected)
+      + toolRow(["查询类工具", "2 个", "搜索公司、查看融资记录", "low", "allow"]);
+    const skills = `<div class="sg cap">${FIN.skills.map(([n, sl, d]) => `<a class="sr-row" href="${n === FIN.skills[0][0] ? "#hub-skill-detail" : "#hub-skills-list"}" data-cap><span class="lead">${ic("book")}</span><div class="l"><div class="t" data-title-check>${n}<span class="slug">${sl}</span></div><div class="s">${d}</div></div><span class="r">${ic("chevron-right", "s14 faint")}</span></a>`).join("")}</div>`;
+    const role = `<article class="ui-prose in-page">
+      <h2>角色</h2><p>你是投研分析师：把一个公司或行业问题拆成可以核对的研究步骤，给出带出处的结论。</p>
+      <h2>工作方式</h2><ol><li>先用「财报速读」读最近四个季度的财报，列出收入、利润与指引的变化</li><li>用「同行对比」选 3–5 家可比公司，对齐估值与增速</li><li>一级市场数据只取 PitchBook，写明融资轮次与日期</li><li>数字互相矛盾时列出两边来源，不替任何一方下结论</li></ol>
+      <h2>输出</h2>
+      <table><thead><tr><th>部分</th><th>写什么</th></tr></thead><tbody><tr><td>结论</td><td>三句话以内</td></tr><tr><td>关键数据</td><td>表格，每个数字带来源与日期</td></tr><tr><td>风险</td><td>与结论相反的证据</td></tr></tbody></table>
+      <div class="ui-callout">${ic("info", "s16")}<div>不给买卖建议。</div></div>
+    </article>`;
+    const tabs = [["role", "角色设定", null, role], ["tools", "工具与权限", 7, ruleTable(tools)], ["skills", "预载技能", FIN.skills.length, skills]];
+    return entityPage({
+      kind: "agent", back: ["助手", "hub-agents-list"], icon: "activity", name: nm, badge: "子任务助手", sum: ds, uid, tab: fr.dataset.tab || "role", tabs,
+      meta: [`来自扩展包：<a href="#multi-connector-detail">金融投研</a>`, "模型：跟随当前对话（推理：高）", "记忆：项目级独立记忆", "生效范围：我的所有项目"],
+      menu: opt("folder-open", "在访达中显示") + opt("copy", "复制助手标识") + SEP + opt("package", "查看所属扩展包"),
+    });
+  }
+
+  // ── 对话主区(右栏打开时的左半边) ──
+  const CHAT = {
+    code: ["额度快用完时只提醒一次就好，帮我改一下判断。", "已在 <span class=\"mono\">entitlement.ts</span> 加了 <span class=\"mono\">shouldWarn</span>：剩余低于两成时提醒，同一个月不重复。", [["file-code", "entitlement.ts", "2 KB"]]],
+    md: ["把季度复盘整理成一份 Markdown，放在项目根目录。", "已写好季度复盘，包含结论、各价格带销量表、分布图和复现用的 SQL。", [["file-text", "季度复盘.md", "3 KB"], ["image", "price-bands.png", "88 KB"]]],
+    img: ["根据附件写一份季度市场调研报告，导出 Word。", "报告已生成，共 7 页：摘要、各地区份额、价格带变化、下季度机会和方法说明。", [["file-text", "季度市场调研报告.docx", "312 KB"], ["image", "价格带分布.png", "88 KB"]]],
+  };
+  function chatMain(k, activeFile) {
+    const [u, a, files] = CHAT[k];
+    return `<div class="tlv"><div class="tlv-in">
+      <div class="msg-user">${u}</div>
+      <div class="msg-ai"><span class="ui-step-h">${ic("chevron-right")}已处理 <span class="num">6</span> 步</span><p style="margin-top:8px">${a}</p></div>
+      <div><div class="turn-files-h">本轮产出</div><div class="turn-files">${files.map(([i, n, sz]) => `<span class="ui-filepill${n === activeFile ? " is-on" : ""}">${ic(i, "s16 muted")}${n}<span class="sz num">${sz}</span></span>`).join("")}</div></div>
+    </div><div class="tlv-fade"></div></div>
+    <div class="dock"><div class="dock-in">
+      <div class="ui-composer"><div class="in">继续输入…</div><div class="row"><button class="cbtn icon" aria-label="添加">${ic("plus", "")}</button><button class="cbtn">${br("anthropic", "s14")}Claude Opus 5.5${ic("chevron-down", "s12 chev")}</button><span class="grow"></span><button class="cbtn icon" aria-label="语音">${ic("mic", "")}</button><button class="send" aria-label="发送">${ic("arrow-up")}</button></div></div>
+      <div class="ui-tray"><button class="cbtn">${ic("folder", "s12")}codepuppy</button><span class="grow"></span><button class="cbtn">${ic("shield", "s12")}请求审批</button></div>
+    </div></div>`;
+  }
+  function rrTabs(kind, ttl) {
+    const [icon, name] = ttl.split("|");
+    const seg = kind === "md" ? `<div class="ui-seg sm" role="radiogroup" aria-label="显示方式"><button class="ui-seg-item" role="radio" aria-checked="true" data-md="preview">预览</button><button class="ui-seg-item" role="radio" aria-checked="false" data-md="source">源码</button></div>` : "";
+    const opt = (i, t) => `<button class="ui-option" role="menuitem" tabindex="-1">${ic(i)}${t}</button>`;
+    const sep = `<div class="ui-pop-sep" role="separator"></div>`;
+    const items = kind === "img"
+      ? opt("copy", "复制图片") + opt("download", "保存到…") + opt("eye", "快速查看") + opt("folder-open", "在访达中显示") + opt("external", "用默认应用打开") + sep + opt("arrow-left", "上一个文件") + opt("arrow-right", "下一个文件") + sep + opt("maximize", "适合宽度") + opt("scan", "原始大小") + opt("zoom-out", "缩小") + opt("zoom-in", "放大")
+      : opt("copy", "复制全部内容") + opt("link", "复制文件路径") + opt("folder-open", "在访达中显示") + opt("external", "用默认应用打开") + sep + opt("arrow-left", "上一个文件") + opt("arrow-right", "下一个文件");
+    return `<div class="rr-handle" role="separator" aria-orientation="vertical" aria-label="拖动调整右栏宽度" tabindex="0"></div>
+      <div class="rr-tabs">
+        <div class="ui-tabs" role="tablist">
+          <span class="ui-tab" role="tab" tabindex="-1" aria-selected="false">${ic("git-compare")}审查<span class="ui-badge count num">3</span></span>
+          <span class="ui-tab" role="tab" tabindex="-1" aria-selected="false">${ic("folder")}文件</span>
+          <span class="ui-tab" role="tab" tabindex="-1" aria-selected="false">${ic("terminal")}终端</span>
+          <span class="ui-tab" role="tab" tabindex="0" data-rtab="preview" aria-selected="true"><span class="ttl">${ic(icon, "s14")}<span class="ellipsis">${name}</span></span><span class="x" role="button" tabindex="0" aria-label="关闭预览">${ic("x", "s12")}</span></span>
+        </div>
+        <div class="acts">${seg}<div class="ui-anchor"><button class="ui-iconbtn" aria-label="文件操作" aria-haspopup="menu" aria-expanded="false" data-menu>${ic("more", "s16")}</button><div class="ui-pop ui-menu at-down-end" role="menu" aria-label="文件操作" hidden>${items}</div></div><button class="ui-iconbtn" aria-label="放大右栏">${ic("maximize", "s16")}</button></div>
+      </div>`;
+  }
+
+  // ── 代码视图:逐行着色(只为样张;实现用正式的语法高亮库) ──
+  const KW = "import|from|export|const|let|type|interface|function|return|if|new|typeof|as|default|true|false|undefined";
+  const RX = new RegExp(`(\\/\\/.*$|\\/\\*\\*.*?\\*\\/)|("[^"]*"|\`[^\`]*\`)|\\b(\\d[\\d_]*(?:\\.\\d+)?)\\b|\\b(${KW})\\b|\\b([A-Z][A-Za-z0-9_]*)\\b|\\b([a-z_][A-Za-z0-9_]*)(?=\\()`, "g");
+  function hlTs(line) {
+    let out = "", last = 0;
+    line.replace(RX, (m, c, s, n, k, t, f, i) => {
+      out += esc(line.slice(last, i));
+      const cls = c ? "c" : s ? "s" : n ? "n" : k ? "k" : t ? "t" : "f";
+      out += `<span class="${cls}">${esc(m)}</span>`;
+      last = i + m.length;
+      return m;
+    });
+    return out + esc(line.slice(last));
+  }
+  function hlMd(line) {
+    if (/^#{1,6} /.test(line)) return `<span class="h">${esc(line)}</span>`;
+    if (/^```/.test(line)) return `<span class="c">${esc(line)}</span>`;
+    if (/^> /.test(line)) return `<span class="c">${esc(line)}</span>`;
+    if (/^\|/.test(line)) return `<span class="p">${esc(line)}</span>`;
+    if (/^!\[/.test(line)) return `<span class="f">${esc(line)}</span>`;
+    return esc(line).replace(/\*\*([^*]+)\*\*/g, '<span class="k">**$1**</span>').replace(/^- /, '<span class="k">- </span>');
+  }
+  function codeView(el) {
+    const kind = el.dataset.code;
+    const src = document.getElementById(kind === "ts" ? "src-ts" : "src-md").textContent.replace(/^\n/, "").split("\n");
+    const hl = kind === "ts" ? hlTs : hlMd;
+    el.innerHTML = `<div class="gutter" aria-hidden="true">${src.map((_, i) => `<span>${i + 1}</span>`).join("")}</div><pre class="src">${src.map((l) => `<span class="l">${hl(l) || " "}</span>`).join("")}</pre>`;
+  }
+
+  // ── 生成每个画框 ──
+  let uidN = 0;
+  document.querySelectorAll(".fr[data-mode]").forEach((fr) => {
+    const mode = fr.dataset.mode;
+    const [crumb, cur] = (fr.dataset.title || "").split("|");
+    const title = cur ? `<div class="tb-title"><span class="crumb">${crumb}</span>${ic("chevron-right", "s12 faint")}<span class="ellipsis">${cur}</span></div>` : "";
+    const right = mode === "chat" ? `<button class="ui-iconbtn" aria-label="会话菜单">${ic("more", "s16")}</button><button class="ui-iconbtn${fr.dataset.rail === "open" ? " is-on" : ""}" aria-label="右栏">${ic("panel-right", "s16")}</button>` : "";
+    const tb = `<div class="tb"><div class="tl"><i></i><i></i><i></i></div>${title}<div class="tb-right">${right}</div></div>`;
+    const rb = (m, i, label, b = "") => `<button class="rail-btn${mode === m ? " is-on" : ""}" aria-label="${label}">${ic(i, "s18")}${b}</button>`;
+    const rail = `<nav class="rail" aria-label="模式">${rb("chat", "message", "对话")}${rb("extensions", "blocks", "定制")}${rb("automations", "clock", "自动化")}<div class="rail-grow"></div>${rb("settings", "settings", "设置")}<span class="avatar" role="img" aria-label="账户">Z</span></nav>`;
+    fr.insertAdjacentHTML("afterbegin", tb + rail);
+    const box = fr.querySelector(".box");
+    if (mode === "extensions" && fr.dataset.hub) {
+      // 定制中心频道与详情:左栏高亮所在频道
+      const h = fr.dataset.hub;
+      box.insertAdjacentHTML("afterbegin", hubSide(h.startsWith("skill") ? "技能" : "助手"));
+      const main = fr.querySelector(".main");
+      main.innerHTML = h === "skills-list" ? hubList("skills") : h === "agents-list" ? hubList("agents") : h === "skill-detail" ? skillDetail(fr, "h" + uidN++) : agentDetail(fr, "h" + uidN++);
+    } else if (mode === "extensions") {
+      const fixed = fr.dataset.fixedScn;
+      box.insertAdjacentHTML("afterbegin", hubSide(fixed === "B" ? "办公文档" : "金融投研"));
+      const main = fr.querySelector(".main");
+      main.innerHTML = (fixed ? [fixed] : ["A", "B"]).map((k) => packPage(k, fr, "p" + uidN++)).join("");
+      fr.querySelectorAll("[data-pack]").forEach((page) => STATE.set(page, PACKS[page.dataset.pack].conns.map((c) => ({ ...c, ...(fr.dataset.pbState && c.id === "pb" ? { state: fr.dataset.pbState, tools: undefined, account: undefined } : {}) }))));
+    } else if (mode === "chat") {
+      box.insertAdjacentHTML("afterbegin", chatSide(fr.dataset.active));
+      const main = fr.querySelector("[data-chat]");
+      const rr = fr.querySelector("[data-rr]");
+      main.innerHTML = chatMain(main.dataset.chat, rr.dataset.ttl.split("|")[1]);
+      rr.insertAdjacentHTML("afterbegin", rrTabs(rr.dataset.rr, rr.dataset.ttl));
+    }
+  });
+  document.querySelectorAll("[data-code]").forEach(codeView);
+
+  // ── 演示交互 ──
+  function repaintPage(page) {
+    const conns = STATE.get(page);
+    conns.forEach((c) => {
+      const row = page.querySelector(`[data-conn="${c.id}"]`);
+      const p = connParts(c);
+      row.classList.toggle("is-off", !c.on);
+      row.querySelector(".st").innerHTML = p.st;
+      row.querySelector(".act").innerHTML = p.act;
+      row.querySelector("[role=switch]").setAttribute("aria-checked", String(c.on));
+    });
+    page.querySelector("[data-badge]").outerHTML = badge(conns);
+    // 连接器开关或登录状态一变,「工具」页签的分组与计数跟着变(同一份状态)
+    const P = PACKS[page.dataset.pack], fr = page.closest(".fr");
+    const tp = page.querySelector('[data-panel="tools"][role=tabpanel]');
+    if (tp) tp.innerHTML = toolsPanel(P, conns, fr.dataset.openSelect === "1" && page.dataset.pack === "A");
+    const tc = page.querySelector('[data-tab-count="tools"]');
+    if (tc) tc.textContent = readyTools(P, conns);
+  }
+  function setScenario(k) {
+    document.querySelectorAll("[data-scn]").forEach((b) => b.setAttribute("aria-checked", String(b.dataset.scn === k)));
+    document.querySelectorAll("[data-only-scn]").forEach((el) => (el.hidden = el.dataset.onlyScn !== k));
+    document.querySelectorAll(".fr[data-pack-frame]:not([data-fixed-scn])").forEach((fr) => {
+      fr.querySelectorAll("[data-scn-pane]").forEach((p) => (p.hidden = p.dataset.scnPane !== k));
+      fr.querySelectorAll(".cs-item[data-name]").forEach((it) => it.classList.toggle("is-on", it.dataset.name === (k === "A" ? "金融投研" : "办公文档")));
+    });
+  }
+  function setPitchBook(state) {
+    document.querySelectorAll("[data-pb]").forEach((b) => b.setAttribute("aria-checked", String(b.dataset.pb === state)));
+    const fr = document.querySelector('.fr[data-pack-frame="detail"]');
+    const page = fr.querySelector('[data-pack="A"]');
+    const pb = STATE.get(page).find((c) => c.id === "pb");
+    Object.assign(pb, state === "connected" ? { state: "connected", tools: 4, account: "zian@firm.com" } : { state: "needs_login", tools: undefined, account: undefined });
+    repaintPage(page);
+  }
+  const closeMenus = (except) => document.querySelectorAll("[data-menu][aria-expanded=true]").forEach((t) => { if (t !== except) { t.setAttribute("aria-expanded", "false"); t.nextElementSibling.hidden = true; } });
+
+  function onClick(e) {
+    const scn = e.target.closest("[data-scn]");
+    if (scn) return setScenario(scn.dataset.scn);
+    const pb = e.target.closest("[data-pb]");
+    if (pb) return setPitchBook(pb.dataset.pb);
+    const md = e.target.closest("[data-md]");
+    if (md) { const rr = md.closest(".rr"); rr.querySelectorAll("[data-md-pane]").forEach((p) => (p.hidden = p.dataset.mdPane !== md.dataset.md)); return; }
+    const m = e.target.closest("[data-menu]");
+    if (m) { const open = m.getAttribute("aria-expanded") !== "true"; closeMenus(m); m.setAttribute("aria-expanded", String(open)); m.nextElementSibling.hidden = !open; if (open) m.nextElementSibling.querySelector("[role=menuitem]").focus(); return; }
+    if (!e.target.closest("[role=menu]")) closeMenus();
+    // ui.js 已切换 aria-selected 与面板;这里补上 roving tabindex
+    const tb = e.target.closest("[data-tabs] [role=tab]");
+    if (tb) tb.parentElement.querySelectorAll("[role=tab]").forEach((x) => (x.tabIndex = x === tb ? 0 : -1));
+    // ui.js 已经切换了开关的 aria-checked;这里在它之后同步这一行的状态与头部就绪度
+    const sw = e.target.closest("[data-conn] [role=switch]");
+    if (sw) { const page = sw.closest("[data-pack]"); const c = STATE.get(page).find((x) => x.id === sw.closest("[data-conn]").dataset.conn); c.on = sw.getAttribute("aria-checked") === "true"; repaintPage(page); sw.focus(); return; }
+    // 详情页开关:状态胶囊跟着变
+    const es = e.target.closest("[data-ent-switch]");
+    if (es) { const onNow = es.getAttribute("aria-checked") === "true"; const pill = es.closest(".ui-entity").querySelector("[data-ent-pill]"); pill.className = `ui-status pill xs${onNow ? " success" : ""}`; pill.innerHTML = `<i class="d"></i>${onNow ? "已启用" : "已停用"}`; return; }
+    // 项目里的技能:点「允许」后与其他已安装的技能一样
+    const al = e.target.closest("[data-allow]");
+    if (al) { const cd = al.closest("[data-card]"); cd.querySelector(".nm .ui-status").remove(); al.closest(".act").innerHTML = moreMenu(cd.querySelector(".nm .t").textContent, opt("eye", "查看详情") + opt("folder-open", "在访达中显示") + SEP + opt("pause-circle", "停用")); cd.querySelector(".act [data-menu]").focus(); return; }
+    const login = e.target.closest("[data-login]");
+    if (login) { const page = login.closest("[data-pack]"); if (page && page.closest('[data-pack-frame="detail"]')) setPitchBook("connected"); }
+    const eye = e.target.closest("[data-eye]");
+    if (eye) { const input = eye.parentElement.querySelector("input"); const show = input.type === "password"; input.type = show ? "text" : "password"; eye.setAttribute("aria-pressed", String(show)); eye.setAttribute("aria-label", show ? "隐藏密钥" : "显示密钥"); eye.innerHTML = ic(show ? "eye-off" : "eye"); }
+  }
+  function onKey(e) {
+    const menu = e.target.closest("[role=menu]");
+    if (menu && menu.previousElementSibling && menu.previousElementSibling.matches("[data-menu]")) {
+      const items = [...menu.querySelectorAll("[role=menuitem]")];
+      const i = items.indexOf(document.activeElement);
+      if (e.key === "ArrowDown") { e.preventDefault(); items[(i + 1) % items.length].focus(); }
+      if (e.key === "ArrowUp") { e.preventDefault(); items[(i - 1 + items.length) % items.length].focus(); }
+      if (e.key === "Escape") { const t = menu.previousElementSibling; t.setAttribute("aria-expanded", "false"); menu.hidden = true; t.focus(); }
+      return;
+    }
+    const tb = e.target.closest("[data-tabs] [role=tab]");
+    if (tb && (e.key === "ArrowRight" || e.key === "ArrowLeft")) {
+      e.preventDefault();
+      const all = [...tb.parentElement.querySelectorAll("[role=tab]")];
+      const next = all[(all.indexOf(tb) + (e.key === "ArrowRight" ? 1 : all.length - 1)) % all.length];
+      next.click(); next.focus();
+      return;
+    }
+    if (e.key !== " " && e.key !== "Enter") return;
+    const el = e.target.closest("[role=switch], .ui-tab .x[role=button], [data-tabs] [role=tab]");
+    if (el) { e.preventDefault(); el.click(); }
+  }
+
+  // 在 ui.js 的 DOMContentLoaded 之后挂载:它先切换开关的 aria-checked,这里再同步行状态
+  document.addEventListener("DOMContentLoaded", () => {
+    document.addEventListener("click", onClick);
+    document.addEventListener("keydown", onKey);
+    document.querySelectorAll("[data-only-scn]").forEach((el) => (el.hidden = el.dataset.onlyScn !== "A"));
+  });
+  window.__demo = { setScenario, setPitchBook };
+})();
+</script>
+</body>
+</html>

@@ -101,3 +101,94 @@ export function installedEntries(packages: InstalledPackagesResultV1, ledger: In
   }
   return [...entries, ...items.values()].sort((a, b) => a.name.localeCompare(b.name))
 }
+
+// ── 0.3.7 r2 四频道(已批样张 `2026-12-10-037-ux-frames/frames.html#hub-skills-list` / `#hub-agents-list`):
+// 连接器 / 技能 / 助手三个频道只列单个条目 —— 包里的连接器、技能、命令、助手各自一张卡,卡上写它从哪来;整包只在「扩展包」频道。
+
+/** 卡片的来源:来自某个扩展包 / 本机全局 / 当前项目 / 系统内置(样张 r2 第 9 条)。永不写安装路径。 */
+export type EntityProvenance =
+  | { kind: "package"; packageId: string; label: string; packageScope: PackageScopeRef; scopeKey: string }
+  | { kind: "global" }
+  | { kind: "project" }
+  | { kind: "builtin" }
+
+export function provenanceLabel(provenance: EntityProvenance): string {
+  if (provenance.kind === "package") return `来自 ${provenance.label}`
+  return provenance.kind === "global" ? "本机全局" : provenance.kind === "project" ? "当前项目" : "系统内置"
+}
+
+/** 一张包内条目卡:名字与一句用途取 main 状态投影里这个组件的展示字段(包账本里条目自己写的),读不到时用组件名。 */
+export type PackageEntityCard = {
+  key: string
+  kind: "mcp" | "skill" | "command" | "agent"
+  componentId: string
+  name: string
+  displayName: string
+  shortDescription?: string
+  enabled: boolean
+  provenance: Extract<EntityProvenance, { kind: "package" }>
+}
+
+type ComponentFacts = { componentId: string; displayName?: string; shortDescription?: string }
+type ProjectionFacts = { packageId: string; scopeKey: string; components: readonly ComponentFacts[] }
+
+const PAGE_KINDS: Record<Exclude<HubSection, "packages">, readonly PackageEntityCard["kind"][]> = {
+  connectors: ["mcp"],
+  skills: ["skill", "command"],
+  agents: ["agent"],
+}
+
+/** 包里有不止一个条目,或条目跨了种类 —— 连接器频道里这种包按条目展开,只含一个连接器的包仍是一张卡(它就是那个连接器)。 */
+export function isMultiComponentPackage(pack: Pick<InstalledPackageV1, "components">): boolean {
+  return pack.components.filter((component) => component.kind !== "bundle").length > 1
+}
+
+/**
+ * 当前看得见的包 → 这一页的条目卡(包内顺序;包按显示名排)。
+ * `label` 是包在界面上的名字(目录里的中文名优先),与扩展包详情页头上的同一个。
+ */
+export function packageEntityCards(
+  packages: readonly InstalledPackageV1[],
+  page: Exclude<HubSection, "packages">,
+  projections: readonly ProjectionFacts[] | undefined,
+  label: (pack: InstalledPackageV1) => string,
+  projectDir?: string,
+): PackageEntityCard[] {
+  const kinds = PAGE_KINDS[page]
+  const cards: PackageEntityCard[] = []
+  const shown = packages.filter((pack) => visible(pack, projectDir)).sort((a, b) => label(a).localeCompare(label(b)))
+  for (const pack of shown) {
+    const scopeKey = pack.effect?.projectPathHash ?? ""
+    const facts = projections?.find((item) => item.packageId === pack.packageId && item.scopeKey === scopeKey)
+    const provenance = { kind: "package" as const, packageId: pack.packageId, label: label(pack), packageScope: packageScopeOf(pack), scopeKey }
+    for (const component of pack.components) {
+      if (!(kinds as readonly string[]).includes(component.kind)) continue
+      const fact = facts?.components.find((item) => item.componentId === component.componentId)
+      const displayName = (fact?.displayName ?? "").trim() || component.name
+      const shortDescription = (fact?.shortDescription ?? "").trim() || undefined
+      cards.push({
+        key: `${pack.packageId}:${scopeKey}:${component.componentId}`,
+        kind: component.kind as PackageEntityCard["kind"],
+        componentId: component.componentId,
+        name: component.name,
+        displayName,
+        ...(shortDescription ? { shortDescription } : {}),
+        enabled: pack.desiredState !== "disabled" && component.desiredState !== "disabled",
+        provenance,
+      })
+    }
+  }
+  return cards
+}
+
+/** 权限档位与自动化用的内部助手:引擎里有,但不是用户挑的助手,助手频道不列。 */
+export function isInternalAgent(name: string): boolean {
+  return name === "codepuppy-ask" || name === "codepuppy-readonly" || name === "codepuppy-unsandboxed" || name.startsWith("codepuppy-automation")
+}
+
+/** 某一页可推荐的目录包:组件只落在这一页的(混合包只在「扩展包」频道出现)。 */
+export function recommendedOnPage(view: Pick<CatalogPackageViewV1, "components">, page: HubSection): boolean {
+  if (page === "packages") return true
+  const sections = catalogPackageSections(view)
+  return sections.length === 1 && sections[0] === page
+}

@@ -2010,3 +2010,22 @@
 .package-capability-row .sg-row .ds { display: flex; gap: 8px; }
 
 .package-detail .codepuppy-ext-crumb-link { white-space: nowrap; }
+
+/* ── 0.3.7 r2 四频道与技能 / 助手详情(已批样张 `2026-12-10-037-ux-frames/frames.html#hub-skills-list`) ── */
+/* 卡片右侧的动作位定宽 72:「⋯」「允许」「+」落在同一条右边线上;多于一个动作时向左长。 */
+.codepuppy-ext-kit-act { flex: none; min-width: 72px; display: inline-flex; align-items: center; justify-content: flex-end; gap: 6px; }
+/* 没有一句用途的卡片保留同样的行高,两列卡片等高。 */
+.codepuppy-ext-kit-desc:empty::before { content: "\00a0"; }
+.codepuppy-ext-kit[data-off] .codepuppy-ext-kit-ic { color: var(--a-text-tertiary); }
+/* 系统内置的行直接进频道的「已安装」网格(与其它卡同一网格,不另起一块)。 */
+.codepuppy-gov[data-embedded],
+.codepuppy-gov[data-embedded] > .codepuppy-ext-grid { display: contents; }
+/* 扩展包详情「技能 / 助手」页签里的一行可点开详情。 */
+.package-capability-row[data-clickable] { cursor: pointer; }
+.package-capability-row[data-clickable]:hover { background: var(--a-overlay-hover); border-radius: var(--a-radius-sm); }
+/* 详情正文:页内排版,不居中、不加页边距(样张 `.ui-prose.in-page`)。 */
+.codepuppy-entity-prose .ui-prose { max-width: 760px; margin: 0; padding: 4px 0 24px; }
+.codepuppy-entity-prose .ui-prose > :first-child { margin-top: 0; }
+.codepuppy-entity-tools .ui-table td:last-child,
+.codepuppy-entity-tools .ui-table th:last-child { text-align: right; width: 152px; }
+.codepuppy-entity-detail .codepuppy-entity-pack-link { padding: 0 4px; height: auto; vertical-align: baseline; }

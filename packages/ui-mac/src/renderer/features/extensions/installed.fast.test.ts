@@ -3,7 +3,7 @@
 import { describe, expect, test } from "bun:test"
 import type { InstallLedgerView, InstallReceipt, InstalledPackageV1, InstalledPackagesResultV1 } from "../../../preload/types"
 import type { CatalogPackageViewV1 } from "../../../shared/catalog-package-view"
-import { catalogPackageSections, findManagedPackage, installedEntries, packageLabel, packageOwnerKey, packageOwners, packageSections, sectionOfType } from "./installed"
+import { catalogPackageSections, findManagedPackage, installedEntries, isInternalAgent, isMultiComponentPackage, packageEntityCards, packageLabel, packageOwnerKey, packageOwners, packageSections, provenanceLabel, recommendedOnPage, sectionOfType } from "./installed"
 
 const HASH = "0123456789abcdef0123456789abcdef"
 const pack = (packageId: string, components: Array<[string, string]>, extra: Partial<InstalledPackageV1> = {}): InstalledPackageV1 => ({
@@ -151,5 +151,66 @@ describe("归属、分区与名字", () => {
     expect(packageLabel({ displayName: "Chrome DevTools", rootComponentName: "chrome-devtools" }, "目录名")).toBe("Chrome DevTools")
     expect(packageLabel({ displayName: "  ", rootComponentName: "chrome-devtools" }, "目录名")).toBe("目录名")
     expect(packageLabel({ displayName: null, rootComponentName: "chrome-devtools" })).toBe("chrome-devtools")
+  })
+})
+
+// 0.3.7 r2 四频道(样张 #hub-skills-list / #hub-agents-list):技能、助手、连接器频道只列单个条目,包里的条目各成一张卡并写明来自哪个包。
+describe("packageEntityCards / 四频道条目卡", () => {
+  const finance = pack("package:finance", [["bundle", "bundle--global--package:finance"], ["mcp", "finance-market"], ["mcp", "pitchbook"], ["skill", "filing"], ["skill", "peers"], ["agent", "analyst"], ["command", "brief"]], { displayName: "金融投研" })
+  const projections = [{ packageId: "package:finance", scopeKey: "", components: [
+    { componentId: "skill:filing", displayName: "财报速读", shortDescription: "读最近四个季度的财报,列出变化" },
+    { componentId: "agent:analyst", displayName: "投研分析师" },
+  ] }]
+  const label = (item: InstalledPackageV1) => item.displayName ?? item.rootComponentName
+
+  test("技能频道:包里的技能与命令各一张卡,名字与用途取状态投影,读不到用组件名;来源写「来自 包名」", () => {
+    const cards = packageEntityCards([finance, devtools], "skills", projections, label)
+    expect(cards.map((card) => [card.kind, card.displayName, card.shortDescription ?? null, provenanceLabel(card.provenance)])).toEqual([
+      ["skill", "财报速读", "读最近四个季度的财报,列出变化", "来自 金融投研"],
+      ["skill", "peers", null, "来自 金融投研"],
+      ["command", "brief", null, "来自 金融投研"],
+    ])
+    // 卡片永远是单个条目:整包与包根都不成卡。
+    expect(cards.some((card) => card.name.startsWith("bundle--"))).toBe(false)
+    expect(cards[0]!.provenance).toEqual({ kind: "package", packageId: "package:finance", label: "金融投研", packageScope: { kind: "global" }, scopeKey: "" })
+  })
+
+  test("助手频道只列助手;连接器频道列包里的每个连接器;别的项目的包不出现,当前项目的包带项目作用域", () => {
+    expect(packageEntityCards([finance], "agents", projections, label).map((card) => card.displayName)).toEqual(["投研分析师"])
+    expect(packageEntityCards([finance, devtools], "connectors", projections, label).map((card) => card.name)).toEqual(["chrome-devtools", "finance-market", "pitchbook"])
+    expect(packageEntityCards([elsewhere, here], "skills", undefined, label, "/work/app").map((card) => [card.name, card.provenance.scopeKey])).toEqual([["here-skill", "h-app"]])
+    expect(packageEntityCards([elsewhere, here], "skills", undefined, label, undefined)).toEqual([])
+  })
+
+  test("停用的包或停用的条目卡上是停用", () => {
+    const off = pack("package:off", [["skill", "a"], ["skill", "b"]], { desiredState: "disabled" })
+    expect(packageEntityCards([off], "skills", undefined, label).map((card) => card.enabled)).toEqual([false, false])
+    const one = pack("package:one", [["skill", "a"], ["skill", "b"]])
+    one.components[1]!.desiredState = "disabled"
+    expect(packageEntityCards([one], "skills", undefined, label).map((card) => card.enabled)).toEqual([true, false])
+  })
+
+  test("来源标签只有四种写法,没有安装路径", () => {
+    expect([{ kind: "global" }, { kind: "project" }, { kind: "builtin" }].map((item) => provenanceLabel(item as never))).toEqual(["本机全局", "当前项目", "系统内置"])
+  })
+
+  test("连接器频道按条目展开的包:包根之外有不止一个条目;只含一个连接器的包仍是一张卡", () => {
+    expect(isMultiComponentPackage(finance)).toBe(true)
+    expect(isMultiComponentPackage(office)).toBe(true)
+    expect(isMultiComponentPackage(devtools)).toBe(false)
+    expect(isMultiComponentPackage(pack("package:gh", [["bundle", "bundle--global--package:gh"], ["mcp", "github"]]))).toBe(false)
+  })
+
+  test("内部档位助手与自动化助手不在助手频道里", () => {
+    expect(["codepuppy-ask", "codepuppy-readonly", "codepuppy-unsandboxed", "codepuppy-automation", "codepuppy-automation-standard", "build", "explore", "analyst"].filter((name) => !isInternalAgent(name))).toEqual(["build", "explore", "analyst"])
+  })
+
+  test("推荐组只放组件全落在这一页的目录包;混合包只在扩展包频道", () => {
+    const view = (kinds: string[]) => ({ components: kinds.map((kind, index) => ({ componentId: `${kind}:${index}`, kind: kind as never, role: index === 0 ? "root" : "leaf", required: true, included: true, skipReasonCode: null })) }) as Pick<CatalogPackageViewV1, "components">
+    expect(recommendedOnPage(view(["skill", "skill"]), "skills")).toBe(true)
+    expect(recommendedOnPage(view(["mcp", "skill"]), "skills")).toBe(false)
+    expect(recommendedOnPage(view(["mcp", "skill"]), "connectors")).toBe(false)
+    expect(recommendedOnPage(view(["mcp", "skill"]), "packages")).toBe(true)
+    expect(recommendedOnPage(view(["agent"]), "agents")).toBe(true)
   })
 })

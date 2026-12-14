@@ -1,0 +1,195 @@
+/*
+ * Code Puppy 桌面端 · 0.3.7 评审稿(2026-12-10)· 组件增量
+ *
+ * 只消费 ../2026-12-04-ux-v2-samples/tokens.css 的 --a-*,不在这里重新声明任何 --a-*。
+ * 继承 ../2026-12-07-1994-ux-convergence/design.css(ScrollArea、StatusIndicator 胶囊、KeyValueCard 行式、DropdownMenu 锚点、
+ * DocumentPreviewFrame 铺满等增量),本文件只追加本稿新增的部分;每段注释写明它属于哪个标准组件。
+ */
+
+/* ── SettingGroup · 连接器行(ConnectorRow):名称 + 一行用途 + 接入方式标签 | 状态列 | 动作 + 开关 ──
+ * 状态列固定宽度,四个连接器的状态与动作上下对齐,扫一眼就能比较。 */
+.sg.conn { overflow: visible; }
+.sg.conn .sr-row { display: grid; grid-template-columns: 32px minmax(0, 1fr) 216px 120px 32px; gap: 12px; min-height: 60px; padding: 10px 16px; }
+.sg.conn .sr-row .lead { display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px; border-radius: var(--a-radius-md); background: var(--a-bg-muted); color: var(--a-text-secondary); }
+.sg.conn .sr-row .lead .brand { width: 18px; height: 18px; }
+.sg.conn .sr-row .t { min-width: 0; }
+.sg.conn .sr-row .t .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sg.conn .sr-row .s { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sg.conn .sr-row .st { display: flex; flex-direction: column; justify-content: center; min-width: 0; font-size: var(--a-text-sm); color: var(--a-text); white-space: nowrap; }
+.sg.conn .sr-row .st1 { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.sg.conn .sr-row .st1 b { font-weight: var(--a-weight-medium); }
+.sg.conn .sr-row .st2 { padding-left: 14px; font-size: var(--a-text-xs); color: var(--a-text-tertiary); overflow: hidden; text-overflow: ellipsis; }
+.sg.conn .sr-row .st .spin { color: var(--a-info); }
+.sg.conn .sr-row .act { display: flex; justify-content: flex-end; }
+.sg.conn .sr-row .sw { display: flex; justify-content: flex-end; }
+.sg.conn .sr-row.is-off .lead { background: none; box-shadow: inset 0 0 0 1px var(--a-border-faint); color: var(--a-text-tertiary); }
+
+/* ── Badge · 接入方式标签(免授权 / API 令牌 / 网页登录 / 本机应用)与来源标签(来自 某扩展包 / 本机全局 / 当前项目 / 系统内置):中性描边,只陈述事实,不表态 ── */
+.ui-badge.auth, .ui-badge.src { height: 18px; padding: 0 6px; border-radius: var(--a-radius-xs); background: none; box-shadow: inset 0 0 0 1px var(--a-border); color: var(--a-text-secondary); font-weight: var(--a-weight-normal); }
+
+/* ── EntityDetailHeader:就绪度胶囊里的计数用等宽数字;第三行是淡色元信息(来源 · 版本 · 许可证 · 生效范围),取代原「设置」页签 ── */
+.ui-entity .ui-status.pill .num { font-weight: var(--a-weight-medium); }
+.ui-entity .sub .sum { color: var(--a-text-secondary); font-size: var(--a-text-base); }
+.ui-entity .meta { margin-top: 6px; display: flex; align-items: center; font-size: var(--a-text-xs); color: var(--a-text-tertiary); white-space: nowrap; }
+.ui-entity .meta > span + span::before { content: "·"; margin: 0 8px; color: var(--a-text-disabled); }
+.ui-entity .meta a { color: var(--a-text-secondary); text-decoration: underline; text-decoration-color: var(--a-border-strong); text-underline-offset: 2px; }
+.ui-entity .meta a:hover { color: var(--a-text); text-decoration-color: currentColor; }
+.ui-entity .meta .mono { font-size: var(--a-text-2xs); color: var(--a-text-secondary); }
+.ui-entity h2 .ui-badge { font-weight: var(--a-weight-normal); }
+/* 详情页的返回链接:在头部上方,点回所在频道 */
+.ui-crumbs.back { margin: -8px 0 12px -4px; }
+.ui-crumbs.back a { display: inline-flex; align-items: center; gap: 2px; }
+.ui-crumbs.back .ic { width: 14px; height: 14px; color: currentColor; }
+
+/* ── Tabs · 详情页的唯一一排页签(扩展包、技能、助手共用):紧贴头部,吸顶;只列真有内容的类别,计数用淡色等宽数字 ── */
+.ui-tabs.sticky { position: sticky; top: 0; z-index: 2; background: var(--a-bg-canvas); }
+.ui-tabs.pack { margin: 20px 0 20px; }
+.ui-tab .cnt { color: var(--a-text-tertiary); font-weight: var(--a-weight-normal); font-variant-numeric: tabular-nums; }
+
+/* ── DataTable · 分组行(连接器分组):组名 + 工具数 + 状态,右侧「整组默认」选择 ── */
+.ui-table tr.grp td { height: 40px; background: var(--a-bg-subtle); border-bottom: 1px solid var(--a-border-faint); }
+.ui-table tbody tr.grp:hover td { background: var(--a-bg-subtle); }
+.ui-table tr.grp + tr td, .ui-table tr.grp td { }
+.ui-table tbody tr:not(.grp) + tr.grp td { border-top: 1px solid var(--a-border); }
+.ui-table .grp-h { display: flex; align-items: center; gap: 8px; font-weight: var(--a-weight-medium); }
+.ui-table .grp-h .brand { width: 16px; height: 16px; }
+.ui-table .grp-h .cnt { font-weight: var(--a-weight-normal); color: var(--a-text-tertiary); font-size: var(--a-text-sm); }
+.ui-table .grp-def { display: flex; align-items: center; justify-content: flex-end; gap: 8px; font-size: var(--a-text-xs); color: var(--a-text-tertiary); }
+/* 工具单元格:中文名 + 一行结果说明 + 淡色工具标识 */
+.ui-table td.tool { height: auto; padding-top: 9px; padding-bottom: 9px; white-space: normal; }
+.ui-table td.tool .nm { display: flex; align-items: baseline; gap: 8px; font-weight: var(--a-weight-medium); }
+.ui-table td.tool .id { font-family: var(--a-font-mono); font-size: var(--a-text-2xs); font-weight: var(--a-weight-normal); color: var(--a-text-tertiary); }
+.ui-table td.tool .ds { margin-top: 1px; font-size: var(--a-text-sm); color: var(--a-text-secondary); line-height: var(--a-leading-snug); }
+.ui-table td.tool.indent { padding-left: 36px; }
+/* 权限选择:组头与每个工具同一个固定宽度、同一条右边线(权限列右对齐);跟随整组时文字变淡 */
+.ui-select.perm { width: 128px; justify-content: space-between; }
+.ui-table th.perm, .ui-table td.perm { width: 160px; text-align: right; }
+.ui-pop.perm-list { min-width: 0; width: 128px; text-align: left; }
+.ui-select.inherit { color: var(--a-text-tertiary); box-shadow: inset 0 0 0 1px var(--a-border-faint); }
+.ui-table .grp-pending { display: flex; align-items: center; justify-content: flex-end; gap: 10px; }
+.ui-table .grp-pending .st1 { display: flex; align-items: center; gap: 6px; font-size: var(--a-text-sm); }
+.ui-table .grp-pending .st1 b { font-weight: var(--a-weight-medium); }
+
+/* ── RiskTag:按工具注解的三档(只读 / 修改 / 高危),复用 low / mid / high 三种色 ── */
+.ui-risk { min-width: 44px; }
+
+/* ── SettingGroup · 能力行(「技能」「助手」页签):中文名 + 淡色标识 + 一行介绍 ── */
+.sg.cap .sr-row { min-height: 56px; }
+.sg.cap .sr-row .lead { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: var(--a-radius-sm); background: var(--a-bg-muted); color: var(--a-text-secondary); flex: none; }
+.sg.cap .sr-row .t .slug { font-family: var(--a-font-mono); font-size: var(--a-text-2xs); font-weight: var(--a-weight-normal); color: var(--a-text-tertiary); }
+.sg.cap .sr-row .s { font-size: var(--a-text-sm); color: var(--a-text-secondary); }
+
+/* ── DataTable · 调用记录:连接器列带图标,耗时右对齐等宽 ── */
+.ui-table td.cn { color: var(--a-text-secondary); }
+.ui-table td.cn .ic, .ui-table td.cn .brand { vertical-align: -3px; margin-right: 8px; color: var(--a-text-tertiary); }
+.ui-table td.when { color: var(--a-text-secondary); }
+
+/* ── Dialog · 凭据框(只为这一个连接器):紧凑,底栏左侧是获取入口 ── */
+.ui-dialog.compact { width: 400px; }
+.ui-dialog .for { margin-top: 2px; font-size: var(--a-text-sm); color: var(--a-text-tertiary); }
+.ui-dialog-f .ui-btn--ghost.left { margin-right: auto; padding-left: 6px; }
+
+/* ── StartupScreen(新增标准组件):启动与引擎连接门共用的一屏 ──
+ * 背景、红绿灯安全区、拖拽区与外壳顶栏相同,就绪后原地换成工作台,没有跳变。 */
+.fr.startup { display: block; }
+.ui-startup { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; background: var(--a-bg-chrome); color: var(--a-text); -webkit-app-region: drag; }
+.ui-startup .tb { position: absolute; }
+.ui-startup .mark { position: relative; width: 44px; height: 44px; }
+.ui-startup .mark img { position: relative; z-index: 1; display: block; width: 44px; height: 44px; border-radius: 11px; box-shadow: var(--a-shadow-sm); }
+/* 呼吸环:一圈发丝线随启动缓慢起伏;不发光,不报进度 */
+.ui-startup .mark::before { content: ""; position: absolute; inset: -8px; border-radius: 17px; box-shadow: inset 0 0 0 1px var(--a-border); animation: ui-breathe 2.4s var(--a-ease) infinite; }
+.ui-startup .lbl { margin-top: 4px; font-size: 13px; color: var(--a-text-secondary); letter-spacing: 0.01em; }
+.ui-startup .acts { display: flex; gap: 8px; margin-top: 4px; -webkit-app-region: no-drag; }
+.ui-startup.is-failed .mark::before { animation: none; box-shadow: inset 0 0 0 1px var(--a-border-faint); }
+.ui-startup.is-failed .mark img { filter: grayscale(1); opacity: 0.7; }
+.ui-startup .title { font-size: var(--a-text-md); font-weight: var(--a-weight-semibold); color: var(--a-text); }
+.ui-startup .lbl.err { margin-top: -10px; }
+@keyframes ui-breathe { 0%, 100% { transform: scale(1); opacity: 0.9; } 50% { transform: scale(1.06); opacity: 0.35; } }
+@media (prefers-reduced-motion: reduce) { .ui-startup .mark::before { animation: none; } }
+
+/* ── CodeBlock · 文件视图变体(右栏「预览」):铺满、行号不可选并以分隔线隔开、右上角悬浮复制、横纵双向滚动 ── */
+.pv.code { background: var(--a-code-bg); position: relative; }
+.ui-code.view { flex: 0 0 auto; min-width: 100%; min-height: 100%; display: flex; overflow: visible; border: 0; border-radius: 0; background: var(--a-code-bg); font-size: 12px; line-height: 20px; }
+.ui-code.view .gutter { flex: none; padding: 12px 0 24px; border-right: 1px solid var(--a-border-faint); background: var(--a-code-bg); color: var(--a-text-tertiary); text-align: right; user-select: none; font-variant-numeric: tabular-nums; }
+.ui-code.view .gutter span { display: block; padding: 0 10px 0 14px; }
+.ui-code.view .src { flex: 1 0 auto; margin: 0; padding: 12px 0 24px; overflow: visible; }
+.ui-code.view .src span.l { display: block; padding: 0 56px 0 14px; white-space: pre; color: var(--a-text); }
+.ui-code.view .src span.l.hl { background: var(--a-overlay-hover); }
+.ui-code .t { color: var(--a-syntax-function); }
+.ui-code .p { color: var(--a-text-secondary); }
+.code-scroll { flex: 1; min-height: 0; display: flex; align-items: flex-start; overflow: auto; }
+.code-scroll::-webkit-scrollbar { width: 10px; height: 10px; }
+.code-scroll::-webkit-scrollbar-thumb { border: 3px solid transparent; border-radius: 5px; background: var(--a-border-strong); background-clip: padding-box; }
+.code-scroll::-webkit-scrollbar-corner { background: transparent; }
+.ui-code.view .gutter { position: sticky; left: 0; z-index: 1; }
+/* 悬浮复制:常驻、低调,悬停变实 */
+.pv-float { position: absolute; top: 8px; right: 18px; z-index: 3; display: flex; gap: 2px; padding: 2px; border-radius: var(--a-radius-md); background: color-mix(in srgb, var(--a-surface) 86%, transparent); box-shadow: var(--a-shadow-xs), inset 0 0 0 1px var(--a-border-faint); backdrop-filter: blur(8px); }
+
+/* ── Prose(新增标准组件):Markdown 的编辑排版 —— 标题层级、行距、GFM 表格、提示块、代码块、相对路径图片 ── */
+.pv.md { background: var(--a-bg-canvas); }
+.ui-prose { max-width: 720px; margin: 0 auto; padding: 28px 32px 56px; font-size: var(--a-text-md); line-height: 1.75; color: var(--a-text); }
+.ui-prose h1 { margin: 0 0 6px; font-size: 22px; font-weight: var(--a-weight-semibold); line-height: 1.35; letter-spacing: -0.01em; }
+.ui-prose h2 { margin: 28px 0 10px; padding-bottom: 6px; font-size: var(--a-text-lg); font-weight: var(--a-weight-semibold); line-height: 1.4; box-shadow: inset 0 -1px 0 var(--a-border-faint); }
+.ui-prose h3 { margin: 20px 0 6px; font-size: var(--a-text-md); font-weight: var(--a-weight-semibold); }
+.ui-prose p { margin: 0 0 12px; }
+.ui-prose .meta { margin: 0 0 20px; font-size: var(--a-text-sm); color: var(--a-text-tertiary); }
+.ui-prose ul { margin: 0 0 12px; padding-left: 20px; }
+.ui-prose li + li { margin-top: 4px; }
+.ui-prose code { padding: 1px 5px; border-radius: var(--a-radius-xs); background: var(--a-bg-muted); font-family: var(--a-font-mono); font-size: 0.88em; }
+.ui-prose table { width: 100%; margin: 4px 0 16px; border-collapse: separate; border-spacing: 0; border: 1px solid var(--a-border); border-radius: var(--a-radius-md); overflow: hidden; font-size: var(--a-text-sm); font-variant-numeric: tabular-nums; }
+.ui-prose th, .ui-prose td { padding: 7px 12px; text-align: left; border-bottom: 1px solid var(--a-border-faint); }
+.ui-prose tr:last-child td { border-bottom: 0; }
+.ui-prose th { background: var(--a-bg-subtle); font-size: var(--a-text-xs); font-weight: var(--a-weight-medium); color: var(--a-text-tertiary); }
+.ui-prose .r { text-align: right; }
+.ui-prose .ui-callout { margin: 4px 0 16px; font-size: var(--a-text-sm); }
+.ui-prose .ui-code { margin: 4px 0 16px; }
+.ui-prose .ui-code pre { padding: 10px 0; overflow-x: auto; }
+.ui-prose figure { margin: 4px 0 18px; }
+.ui-prose figure .img { overflow: hidden; border-radius: var(--a-radius-md); box-shadow: inset 0 0 0 1px var(--a-border); background: var(--a-paper-bg); }
+.ui-prose figcaption { display: flex; align-items: center; gap: 8px; margin-top: 6px; font-size: var(--a-text-xs); color: var(--a-text-tertiary); }
+.ui-prose figcaption .mono { color: var(--a-text-tertiary); }
+/* 源码视图:同一文件的 Markdown 原文,用 CodeBlock 文件视图 */
+.md-src .src span.l .h { color: var(--a-syntax-keyword); font-weight: var(--a-weight-semibold); }
+
+/* ── 图片查看:居中、按右栏宽度适配;底色是浅棋盘以便看出透明区域 ── */
+.pv.img { position: relative; background-color: var(--a-bg-canvas); background-image: linear-gradient(45deg, var(--a-bg-subtle) 25%, transparent 25%), linear-gradient(-45deg, var(--a-bg-subtle) 25%, transparent 25%), linear-gradient(45deg, transparent 75%, var(--a-bg-subtle) 75%), linear-gradient(-45deg, transparent 75%, var(--a-bg-subtle) 75%); background-size: 16px 16px; background-position: 0 0, 0 8px, 8px -8px, -8px 0; }
+.pv.img .stage { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; padding: 24px; }
+.pv.img .stage .img { width: 100%; border-radius: 4px; overflow: hidden; background: var(--a-paper-bg); box-shadow: var(--a-shadow-md); }
+.pv.img .img-wrap { position: relative; width: 100%; max-width: 432px; }
+.pv.img .ctx { position: absolute; z-index: var(--a-z-dropdown); left: 14%; top: 58%; }
+
+/* ── 右栏页签栏:预览页签标题可省略;Markdown 的「预览 | 源码」与「⋯」同排靠右 ── */
+.rr-tabs { min-width: 0; }
+.rr-tabs .ui-tabs { min-width: 0; flex: 1 1 auto; overflow: hidden; }
+.rr-tabs .ui-tab[data-rtab="preview"] { min-width: 0; flex: 0 1 auto; }
+.rr-tabs .ui-tab .ttl { min-width: 0; }
+.rr-tabs .acts { flex: none; align-items: center; gap: 4px; }
+.rr-tabs .acts .ui-seg { margin-right: 2px; }
+.rr-tabs .ui-anchor .ui-pop { width: 220px; }
+
+/* ── 菜单项:右侧快捷键 ── */
+.ui-menu .ui-option .kbd { font-variant-numeric: tabular-nums; }
+
+/* ── CatalogCard / DirectoryRow · 频道列表(技能、助手):每张卡片一项,名称 + 来源标签 + 状态,一句真实用途;动作位定宽,两列卡片等高等宽 ── */
+.sec-h .cnt { font-weight: var(--a-weight-normal); color: var(--a-text-tertiary); font-variant-numeric: tabular-nums; }
+[data-hub-list] .ui-dir .nm .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+[data-hub-list] .ui-dir .act { flex: none; width: 72px; display: flex; justify-content: flex-end; }
+[data-hub-list] .ui-dir.is-off .ui-logo { color: var(--a-text-tertiary); box-shadow: inset 0 0 0 1px var(--a-border-faint); }
+
+/* ── 只读权限(技能 / 助手文件里写定的规则):与可改的权限下拉同为 128 宽、同一条右边线,没有箭头、没有描边 ── */
+.ui-rule { display: inline-flex; align-items: center; gap: 6px; width: 128px; height: 28px; padding: 0 10px; border-radius: var(--a-radius-sm); background: var(--a-bg-subtle); font-size: var(--a-text-sm); color: var(--a-text); white-space: nowrap; vertical-align: middle; }
+.ui-rule .ui-status { flex: none; }
+
+/* ── Prose · 详情页里的变体:与页面内容左对齐,不再居中留白 ── */
+.ui-prose.in-page { max-width: 760px; margin: 0; padding: 4px 0 24px; }
+.ui-prose.in-page > :first-child { margin-top: 0; }
+.ui-prose ol { margin: 0 0 12px; padding-left: 22px; }
+.ui-prose ol li + li { margin-top: 4px; }
+
+/* ── SettingGroup · 能力行做链接(预载技能 → 技能详情);附带文件行:文件名等宽,右侧大小与预览 ── */
+a.sr-row { color: inherit; text-decoration: none; cursor: pointer; }
+a.sr-row:hover { background: var(--a-overlay-hover); }
+.sg.cap .sr-row .r { color: var(--a-text-tertiary); }
+.sg.file .sr-row .lead { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: var(--a-radius-sm); background: var(--a-bg-muted); color: var(--a-text-secondary); flex: none; }
+.sg.file .sr-row .t.mono { font-family: var(--a-font-mono); font-size: var(--a-text-sm); font-weight: var(--a-weight-normal); }
+.sg.file .sr-row .s { font-size: var(--a-text-sm); color: var(--a-text-secondary); }

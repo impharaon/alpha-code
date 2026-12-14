@@ -22,6 +22,7 @@ import { rendererCatalogFixture } from "../test-fixtures/catalog-v2/fixture"
 const bundledCatalog = await rendererCatalogFixture()
 import { DEFAULT_BUILTIN_POLICY } from "../src/main/codepuppy-builtin-policy"
 import { evaluatePackageForHost, packageActionForReason } from "../src/main/package-installability"
+import { decodeHubEntityRef, packageEntityDetail } from "../src/main/hub-entity-detail"
 import type { CatalogPackageViewV1 } from "../src/shared/catalog-package-view"
 import type { InstalledPackageV1 } from "../src/preload/types"
 import { dict as zh } from "../src/renderer/i18n/zh"
@@ -95,6 +96,8 @@ let builtinConfirm: string[] = []
 // D6 片 6b:本机文件条目走 main 的真实实现(createNativeSources + 临时账本),只替换引擎列表、项目同意与重载出口。
 type NativeMain = ReturnType<(typeof import("../src/main/native-sources"))["createNativeSources"]>
 let nativeMain: NativeMain | undefined
+/** 技能 / 助手详情读的包账本行(main 的 `packageEntityDetail` 照生产形状读它)。 */
+let entityRows: unknown[] = []
 const calls = {
   importSkillFolder: 0,
   filePicker: [] as Array<{ title?: string }>,
@@ -111,6 +114,8 @@ const calls = {
   reloadRequest: [] as unknown[],
   auth: [] as string[],
   links: [] as string[],
+  trustCheck: [] as string[],
+  entityDetail: [] as unknown[],
 }
 
 // 引擎(对面是引擎的 HTTP 服务):真原生客户端经 `fakeEngine` 的 `fetch` 打到内存路由 —— MCP 列表按引擎真实形状
@@ -135,7 +140,7 @@ const engine = fakeEngine([
     return Response.json({ data: [...(engine.state.messages[m[1]!] ?? [])].reverse(), cursor: {} })
   }],
   ["GET", /^\/api\/mcp$/, () => Response.json({ data: Object.entries(mcpStates).map(([name, status]) => ({ name, status })) })],
-  ["GET", /^\/api\/agent$/, () => Response.json({ data: [agentInfo("build", "primary"), { ...agentInfo("docs-writer", "subagent", "写文档:报告、规范、设计说明。"), permissions: [{ action: "edit", resource: "*", effect: "ask" }] }] })],
+  ["GET", /^\/api\/agent$/, () => Response.json({ data: [agentInfo("build", "primary"), agentInfo("codepuppy-ask", "primary"), { ...agentInfo("docs-writer", "subagent", "写文档:报告、规范、设计说明。"), permissions: [{ action: "edit", resource: "*", effect: "ask" }] }] })],
   ["POST", /^\/api\/experimental\/mcp\/[^/]+\/(connect|disconnect)$/, () => new Response(null, { status: 204 })],
 ])
 const windowAuth = {
@@ -262,6 +267,14 @@ Object.defineProperty(window, "api", {
         return { ok: false as const, canceled: true, detail: "canceled" }
       },
       hubView: async () => ({ directory: "/", rows: hubRows, warnings: hubWarnings }),
+      // 项目同意:与打开项目时同一个确认,main 记下这一项目的决定(这里直接答「允许了」)。
+      trustCheck: async (directory: string) => { calls.trustCheck.push(directory); return { prompted: true, granted: true } },
+      // 技能 / 助手详情:生产的 main 读法(严格解码 + 包账本条目),这里只替换账本那一跳。
+      entityDetail: async (ref: unknown) => {
+        calls.entityDetail.push(ref)
+        const decoded = decodeHubEntityRef(ref)
+        return decoded?.source === "package" ? packageEntityDetail(decoded, entityRows as never) : { ok: false as const, reason: "not-found" as const }
+      },
       reloadRequest: async (input: unknown) => { calls.reloadRequest.push(input); return { ok: true as const, generation: 1 } },
       onSourcesSearchProgress: () => () => {},
       onHubViewChanged: (listener: () => void) => { hubListeners.add(listener); return () => { hubListeners.delete(listener) } },
@@ -307,7 +320,7 @@ async function waitFor(assertion: () => void) {
   throw failure
 }
 
-test("catalog package owns one installed row across pages with its switch in the menu", async () => {
+test("catalog package owns one whole-package row (扩展包 channel, switch in its menu); 技能 lists its skills one card each (0.3.7 r2)", async () => {
   reset()
   const { hubPackageFixture } = await import("./hub-package.fixture")
   const sample = hubPackageFixture()
@@ -330,11 +343,18 @@ test("catalog package owns one installed row across pages with its switch in the
   // A separate project-independent skill is a control: package filtering must not swallow it.
   receipts.push(receipt("skill:safe-refactor", "safe-refactor", "skill"))
   mount("skills")
-  await waitFor(() => expect(q('[data-installed-package="package:supabase"]')).toBeInstanceOf(HTMLElement))
+  // 0.3.7 r2:技能频道列包里的每个技能(一张卡一个技能,写明来自哪个包),整包卡只在「扩展包」频道。
+  await waitFor(() => expect(qa('[data-group="installed"] [data-entity-package="package:supabase"]').map((card) => card.getAttribute("data-entity-name"))).toEqual(["supabase-postgres-best-practices", "supabase"]))
+  for (const card of qa('[data-entity-package="package:supabase"]')) expect(q(".ui-badge.src", card)?.textContent).toBe("来自 supabase")
+  expect(q('[data-installed-package="package:supabase"]')).toBeNull()
   expect(qa('[data-installed-row="skill:supabase"]')).toHaveLength(1)
   expect(q('[data-installed-row="skill:supabase-postgres-best-practices"]')).toBeNull()
   expect(q('[data-installed-row="skill:safe-refactor"]')).toBeInstanceOf(HTMLElement)
-  expect(q('[data-group="project"] [data-installed-row="skill:supabase"]')?.textContent).toContain("supabase")
+  // 项目里的与全局的同在「已安装」一组,靠来源标签区分。
+  expect(q('[data-group="installed"] [data-installed-row="skill:supabase"]')?.textContent).toContain("supabase")
+  expect(q('[data-group="installed"] [data-installed-row="skill:supabase"] .ui-badge.src')?.textContent).toBe("当前项目")
+  setHubSection("packages")
+  await waitFor(() => expect(q('[data-installed-package="package:supabase"]')).toBeInstanceOf(HTMLElement))
   const row = q('[data-installed-package="package:supabase"]')!
   expect(qa("button", row).map((button) => button.getAttribute("data-more") ?? "")).toEqual(["package:package:supabase"])
   click(q("[data-more]", row))
@@ -411,7 +431,7 @@ async function openMenu(trigger: Element | null) {
   return qa("[data-menu] [data-menu-item]").map((item) => item.getAttribute("data-menu-item"))
 }
 
-function mount(section: "connectors" | "skills" | "agents" = "connectors") {
+function mount(section: "connectors" | "skills" | "agents" | "packages" = "connectors") {
   setSidebarCollapsed(true)
   setHubSection(section)
   const root = document.createElement("div")
@@ -474,7 +494,8 @@ function reset() {
   leaveApplying = false
   calls.importSkillFolder = 0
   nativeMain = undefined
-  for (const list of [calls.filePicker, calls.installCatalog, calls.setInstallState, calls.uninstall, calls.builtinApply, calls.builtinConfirmed, calls.installPackage, calls.packageState, calls.packageSecrets, calls.packageRemove, calls.reloadRequest, calls.auth, calls.links]) list.length = 0
+  entityRows = []
+  for (const list of [calls.filePicker, calls.installCatalog, calls.setInstallState, calls.uninstall, calls.builtinApply, calls.builtinConfirmed, calls.installPackage, calls.packageState, calls.packageSecrets, calls.packageRemove, calls.reloadRequest, calls.auth, calls.links, calls.trustCheck, calls.entityDetail]) list.length = 0
 }
 afterAll(async () => {
   reset()
@@ -542,33 +563,33 @@ test("AC1 定制中心顶层是「连接器」「技能」「助手」「扩展�
   expect(q("[data-group='cloud']")).toBeInstanceOf(HTMLElement)
 })
 
-test("AC2 每页只有标题、一行副标题、搜索框和「添加 ▾」;来源 / 许可证筛选、说明框、页脚说明与「尚未完成审核分级」整段都不再渲染", async () => {
+test("AC2 / 0.3.7 r2 每页只有标题、搜索框、「添加 ▾」与「检查更新」:标题下没有说明副标题,没有「推荐 / 系统」分段;来源 / 许可证筛选、说明框、页脚说明与「尚未完成审核分级」整段都不再渲染", async () => {
   reset()
   mount()
-  for (const [key, sub, placeholder] of [
-    ["connectors", "codepuppy.ext.connectorsSub", "codepuppy.ext.searchConnectors"],
-    ["skills", "codepuppy.ext.skillsSub", "codepuppy.ext.searchSkills"],
-    ["agents", "codepuppy.ext.agentsSub", "codepuppy.ext.searchAgents"],
+  for (const [key, placeholder] of [
+    ["connectors", "codepuppy.ext.searchConnectors"],
+    ["skills", "codepuppy.ext.searchSkills"],
+    ["agents", "codepuppy.ext.searchAgents"],
+    ["packages", "codepuppy.ext.searchPackages"],
   ] as const) {
     click(q(`[data-tab="${key}"]`))
-    await waitFor(() => expect(q(".codepuppy-ext-ph-desc")?.textContent).toBe(zh[sub]))
+    await waitFor(() => expect(q<HTMLInputElement>(".codepuppy-ext-pagehd input[type='search']")?.placeholder).toBe(zh[placeholder]))
     const head = q(".codepuppy-ext-pagehd")!
-    // #2000(冻结稿 2026-12-04 #shell-hub):搜索框写这一页的名字。
-    expect(q<HTMLInputElement>("input[type='search']", head)?.placeholder).toBe(zh[placeholder])
     expect(q("[data-more='add']", head)?.textContent).toBe(zh["codepuppy.ext.add"])
-    // 页上不再有筛选条、说明框;技能页「推荐 / 系统」两个分段都看一遍。
-    for (const segment of key === "connectors" ? [null] : ["recommended", "system"]) {
-      if (segment) click(q(`[data-segment="${segment}"]`))
-      await flush()
-      expect(html(q(".codepuppy-ext-filters, .codepuppy-ext-fchip, .codepuppy-ext-callout, .codepuppy-ext-group-note, .codepuppy-ext-hero"))).toBeNull()
-      // 筛选条与「未分级」组头是短标签:判「没有哪个元素整段就是它」。
-      for (const gone of ["codepuppy.ext.filterSource", "codepuppy.ext.filterLicense", "codepuppy.ext.filterAll", "codepuppy.ext.ungradedGroup"] as const)
-        expect(leavesSaying(zh[gone]), `${key}/${segment ?? "-"} 还在渲染 ${gone}`).toEqual([])
-      // 说明框与页脚说明是整段话:判子串。
-      const text = document.body.textContent ?? ""
-      for (const gone of ["codepuppy.ext.ungradedNote", "codepuppy.ext.compatNote", "codepuppy.builtin.note", "codepuppy.ext.agentsNote", "codepuppy.ext.heroSub", "codepuppy.ext.pluginNote", "codepuppy.ext.createViaChatBody"] as const)
-        expect(text, `${key}/${segment ?? "-"} 还在渲染 ${gone}`).not.toContain(zh[gone])
-    }
+    // 标题下面直接是分组:没有说明副标题,也没有游离的「推荐」「系统」分段条。
+    expect(html(q(".codepuppy-ext-ph-desc"))).toBeNull()
+    expect(html(q("[data-segment]"))).toBeNull()
+    for (const sub of ["codepuppy.ext.connectorsSub", "codepuppy.ext.skillsSub", "codepuppy.ext.agentsSub", "codepuppy.ext.packagesSub"] as const)
+      expect(document.body.textContent, `${key} 还在渲染 ${sub}`).not.toContain(zh[sub])
+    await flush()
+    expect(html(q(".codepuppy-ext-filters, .codepuppy-ext-fchip, .codepuppy-ext-callout, .codepuppy-ext-group-note, .codepuppy-ext-hero"))).toBeNull()
+    // 筛选条与「未分级」组头是短标签:判「没有哪个元素整段就是它」。
+    for (const gone of ["codepuppy.ext.filterSource", "codepuppy.ext.filterLicense", "codepuppy.ext.filterAll", "codepuppy.ext.ungradedGroup", "codepuppy.ext.tabFeatured", "codepuppy.ext.segSystem"] as const)
+      expect(leavesSaying(zh[gone]), `${key} 还在渲染 ${gone}`).toEqual([])
+    // 说明框与页脚说明是整段话:判子串。
+    const text = document.body.textContent ?? ""
+    for (const gone of ["codepuppy.ext.ungradedNote", "codepuppy.ext.compatNote", "codepuppy.builtin.note", "codepuppy.ext.agentsNote", "codepuppy.ext.heroSub", "codepuppy.ext.pluginNote", "codepuppy.ext.createViaChatBody"] as const)
+      expect(text, `${key} 还在渲染 ${gone}`).not.toContain(zh[gone])
   }
 })
 
@@ -585,8 +606,8 @@ test("AC3 列表行 = 图标 + 名称 + 一行描述 + 一个动作,双列排布
       expect(q(":scope > .codepuppy-ext-kit-ic", row)).toBeInstanceOf(HTMLElement)
       expect(q(":scope > .codepuppy-ext-kit-body > .codepuppy-ext-kit-ttl > b", row)?.textContent?.length).toBeGreaterThan(0)
       expect(q(":scope > .codepuppy-ext-kit-body > .codepuppy-ext-kit-desc", row)).toBeInstanceOf(HTMLElement)
-      // 恰好一个动作:一颗按钮,或一个「…」。
-      expect(qa(":scope > button, :scope > .codepuppy-ext-more", row).length, row.textContent ?? "").toBe(1)
+      // 恰好一个动作:一颗按钮,或一个「…」(0.3.7 r2:放在定宽 72 的动作位里)。
+      expect(qa(":scope > button, :scope > .codepuppy-ext-more, :scope > .codepuppy-ext-kit-act > button, :scope > .codepuppy-ext-kit-act > .codepuppy-ext-more", row).length, row.textContent ?? "").toBe(1)
       expect(html(q(".codepuppy-ext-chip, .codepuppy-ext-meta, .codepuppy-ext-type-pill, .codepuppy-ext-ver, .codepuppy-ext-package-state, .codepuppy-ext-verify-chip", row))).toBeNull()
     }
     for (const gone of ["codepuppy.ext.sourceOfficial", "codepuppy.ext.sourceCommunity", "codepuppy.ext.sourceCodePuppy", "codepuppy.ext.packageVerdictCompatible", "codepuppy.ext.packagePrerequisiteReady", "codepuppy.ext.metaCloudExec", "codepuppy.ext.packageSourceRemote", "codepuppy.ext.packageSourceBuiltin", "codepuppy.ext.metaRestart", "codepuppy.ext.factoryBuiltin"] as const)
@@ -595,16 +616,15 @@ test("AC3 列表行 = 图标 + 名称 + 一行描述 + 一个动作,双列排布
   }
 })
 
-test("AC4 「添加 ▾」里是从文件夹导入 / 从 Git 地址导入 / 自定义连接器 / 导入助手,各自打开原来那个导入窗口", async () => {
+test("AC4 / 0.3.7 r2 「添加 ▾」跟着当前频道:连接器 = 自定义连接器 / 文件夹 / Git / 本机其他工具,技能 = 文件夹 / Git,助手 = 助手文件 / Git;各自打开原来那个导入窗口", async () => {
   reset()
-  mount("skills")
+  mount("connectors")
   const items = await openMenu(q("[data-more='add']"))
-  expect(items).toEqual(["folder", "git", "custom-connector", "agent", "external"])
+  expect(items).toEqual(["custom-connector", "folder", "git", "external"])
   expect(qa("[data-menu] [data-menu-item]").map((item) => item.textContent)).toEqual([
+    zh["codepuppy.ext.customMcp"],
     zh["codepuppy.ext.importFolder"],
     zh["codepuppy.ext.importGit"],
-    zh["codepuppy.ext.customMcp"],
-    zh["codepuppy.ext.importAgent"],
     "从本机其他工具导入",
   ])
   // 文件夹 → main 的目录选择 + 导入(与原「导入」页的文件夹卡同一个入口)。
@@ -623,12 +643,19 @@ test("AC4 「添加 ▾」里是从文件夹导入 / 从 Git 地址导入 / 自�
   await waitFor(() => expect(q("[role='dialog']")?.textContent).toContain(zh["codepuppy.ext.customMcpTitle"]))
   click(qa("[role='dialog'] .a-dialog-footer .a-btn")[0]!)
   await waitFor(() => expect(html(q("[role='dialog']"))).toBeNull())
-  // 导入助手 → 选 .md 文件(随后是原来那个映射预览窗口)。
-  await openMenu(q("[data-more='add']"))
+  // 技能频道只有技能的来源。
+  click(q("[data-tab='skills']"))
+  await waitFor(() => expect(q<HTMLInputElement>(".codepuppy-ext-pagehd input[type='search']")?.placeholder).toBe(zh["codepuppy.ext.searchSkills"]))
+  expect(await openMenu(q("[data-more='add']"))).toEqual(["folder", "git", "external"])
+  click(q("[data-more='add']"))
+  await waitFor(() => expect(html(q("[data-menu]"))).toBeNull())
+  // 助手频道:导入助手 → 选 .md 文件(随后是原来那个映射预览窗口)。
+  click(q("[data-tab='agents']"))
+  await waitFor(() => expect(q<HTMLInputElement>(".codepuppy-ext-pagehd input[type='search']")?.placeholder).toBe(zh["codepuppy.ext.searchAgents"]))
+  expect(await openMenu(q("[data-more='add']"))).toEqual(["agent", "git", "external"])
   click(q("[data-menu-item='agent']"))
   await waitFor(() => expect(calls.filePicker).toEqual([{ title: zh["codepuppy.ext.importAgentPick"], extensions: ["md"] } as never]))
 })
-
 
 // #1994 §4.3.4(样张 #hub-import):外部导入只在用户点「添加 ▾ → 从本机其他工具导入」时出现;打开时一项都不勾,
 // 已安装的那行不能选,计数是项数与组件数,0 项时主按钮不可点;导入只交 main 给的候选编号。
@@ -667,16 +694,17 @@ test("#1994 从本机其他工具导入:抽屉打开时一项都不勾,已安装
   await waitFor(() => expect(q("[data-external-import]")).toBeNull())
 })
 
-test("AC5 每页顶部「已安装」一组,已装行的「…」含停用 / 移除 / 设置;应用自带的技能与助手在「系统」分段,隐藏 / 停用 / 自定义仍可用", async () => {
+test("AC5 / 0.3.7 r2 每页第一组是「已安装」:单独装的、应用自带的技能与内置命令、应用自带的助手都在这一组,带来源标签;已装行的「…」含停用 / 移除 / 设置,内置的隐藏 / 停用 / 自定义仍可用", async () => {
   reset()
   receipts = [receipt("skill:conventional-commits", "conventional-commits", "skill")]
   inventoryRows = [inventoryRow("skill:conventional-commits", "conventional-commits", "skill", "enabled")]
   factorySkillIds = ["skill-creator", "agent-creator", "cloud-capabilities"]
   mount("skills")
   await waitFor(() => expect(q("[data-group='installed'] [data-installed-row='skill:conventional-commits']")).toBeInstanceOf(HTMLElement))
-  // 「已安装」是这一页的第一组。
-  expect(q(".codepuppy-ext-ph-desc + .codepuppy-ext-grp .codepuppy-ext-grp-toggle")?.textContent).toContain(zh["codepuppy.ext.tabInstalled"])
+  // 「已安装」是这一页的第一组,标题下面直接是它。
+  expect(q(".codepuppy-ext-center .codepuppy-ext-grp .codepuppy-ext-grp-toggle")?.textContent).toContain(zh["codepuppy.ext.tabInstalled"])
   const row = q("[data-installed-row='skill:conventional-commits']")!
+  expect(q(".ui-badge.src", row)?.textContent).toBe("本机全局")
   expect(await openMenu(q("[data-more]", row))).toEqual(["disable", "remove", "settings"])
   expect(qa("[data-menu] [data-menu-item]").map((item) => item.textContent)).toEqual([
     zh["codepuppy.ext.turnOff"],
@@ -695,32 +723,37 @@ test("AC5 每页顶部「已安装」一组,已装行的「…」含停用 / 移
   expect(html(q("[data-entry='skill:conventional-commits']"))).toBeNull()
   expect(html(q("[data-entry='skill:skill-creator']"))).toBeNull()
 
-  // 技能页「系统」:出厂内置技能 + 内置命令,命令的「…」是「自定义」。
-  click(q("[data-segment='system']"))
-  await waitFor(() => expect(q("[data-factory-skill='skill-creator']")).toBeInstanceOf(HTMLElement))
+  // 出厂内置技能与内置命令在「已安装」里,标「系统内置」;命令的「…」是「自定义」。
+  await waitFor(() => expect(q("[data-group='installed'] [data-factory-skill='skill-creator']")).toBeInstanceOf(HTMLElement))
   // 应用自己起名的出厂技能显示中文名,id 只留在悬停提示里(技术详情才写 id)。
   await waitFor(() => expect(q("[data-factory-skill='agent-creator']")).toBeInstanceOf(HTMLElement))
   expect(q("[data-factory-skill='agent-creator'] b")!.textContent).toBe("助手创建助手")
   expect(q("[data-factory-skill='agent-creator'] b")!.getAttribute("title")).toBe("agent-creator")
+  expect(q("[data-factory-skill='agent-creator'] .ui-badge.src")?.textContent).toBe("系统内置")
   expect(q("[data-factory-skill='cloud-capabilities'] b")!.textContent).toBe("云端能力")
-  await waitFor(() => expect(qa("[data-builtin-command]").map((n) => n.getAttribute("data-builtin-command"))).toEqual(["init", "review"]))
+  await waitFor(() => expect(qa("[data-group='installed'] [data-builtin-command]").map((n) => n.getAttribute("data-builtin-command"))).toEqual(["init", "review"]))
+  expect(q("[data-builtin-command='init'] .ui-badge.src")?.textContent).toBe("系统内置")
   expect(await openMenu(q("[data-builtin-command='init'] [data-more]"))).toEqual(["override"])
   click(q("[data-menu-item='override']"))
   await waitFor(() => expect(q('.ui-dialog textarea')).toBeInstanceOf(HTMLElement))
   click(q('.ui-dialog [aria-label="关闭"]'))
   await waitFor(() => expect(q('.ui-dialog')).toBeNull())
 
-  // 助手页「系统」:应用自带的助手,「…」= 隐藏 / 停用 / 自定义,点下去真的写治理。
+  // 助手频道:应用自带的助手在「已安装」里标「系统内置」,「…」= 隐藏 / 停用 / 自定义 / 恢复默认设置,点下去真的写治理;
+  // 没有名单模式条,内部档位助手(codepuppy-ask 等)不列。
   click(q("[data-tab='agents']"))
-  click(q("[data-segment='system']"))
-  await waitFor(() => expect(q("[data-builtin-agent='build']")).toBeInstanceOf(HTMLElement))
-  expect(await openMenu(q("[data-builtin-agent='build'] [data-more]"))).toEqual(["hide", "disable", "override"])
+  await waitFor(() => expect(q("[data-group='installed'] [data-builtin-agent='build']")).toBeInstanceOf(HTMLElement))
+  expect(q("[data-builtin-agent='build'] .ui-badge.src")?.textContent).toBe("系统内置")
+  expect(html(q(".codepuppy-gov-bar"))).toBeNull()
+  expect(html(q("[data-builtin-agent='codepuppy-ask']"))).toBeNull()
+  expect(html(q("[data-own-agent='codepuppy-ask']"))).toBeNull()
+  expect(await openMenu(q("[data-builtin-agent='build'] [data-more]"))).toEqual(["hide", "disable", "override", "reset"])
   click(q("[data-menu-item='hide']"))
   await waitFor(() => expect(calls.builtinApply.length).toBe(1))
   expect((calls.builtinApply[0] as { agents: { hide: string[] } }).agents.hide).toEqual(["build"])
-  // 自己在对话里建的助手在助手页「已安装」组。
-  click(q("[data-segment='recommended']"))
+  // 自己在对话里建的助手在同一组,标「本机全局」。
   expect(q("[data-group='installed'] [data-own-agent='docs-writer']")).toBeInstanceOf(HTMLElement)
+  expect(q("[data-own-agent='docs-writer'] .ui-badge.src")?.textContent).toBe("本机全局")
 })
 
 test("AC6 需要令牌的扩展包仍可直接添加,安装与令牌填写分开", async () => {
@@ -757,7 +790,7 @@ test("AC6 需要令牌的扩展包仍可直接添加,安装与令牌填写分开
 
 // 目录在线时只发扩展包(条目为空):每个包按组件种类放到对应页 —— 纯技能包在技能页(按目录分类成组),纯助手包在助手页,
 // 带连接器的包在连接器页,混合包出现在它组件落到的每一页;已装的纯技能包也只在技能页。
-test("catalog and installed packages show on the page of their component kinds, not all under connectors", async () => {
+test("catalog and installed packages show on the page of their component kinds; mixed packages only on 扩展包 (0.3.7 r2)", async () => {
   reset()
   const manifests = catalogFixture().usable.map((item) => item.manifest)
   const views = await Promise.all(["mcp:git", "skill:conventional-commits", "agent:bug-triage", "package:supabase"].map((id) => evaluatePackageForHost(manifests.find((manifest) => manifest.id === id)!)))
@@ -775,21 +808,29 @@ test("catalog and installed packages show on the page of their component kinds, 
   receipts = canvasComponents.map((component) => receipt(component.componentId, component.name, component.kind))
   const cards = () => qa("[data-package-card]").map((card) => card.getAttribute("data-package-card"))
   try {
+    // 0.3.7 r2:连接器 / 技能 / 助手频道只推荐组件全落在这一页的包;混合包(supabase:技能 + 连接器)只在「扩展包」频道。
     mount("connectors")
-    await waitFor(() => expect(cards()).toEqual(["mcp:git", "package:supabase"]))
-    expect(qa('[data-group="packages"] [data-package-card]').map((card) => card.getAttribute("data-package-card"))).toEqual(["mcp:git", "package:supabase"])
+    await waitFor(() => expect(cards()).toEqual(["mcp:git"]))
+    expect(qa('[data-group="packages"] [data-package-card]').map((card) => card.getAttribute("data-package-card"))).toEqual(["mcp:git"])
     expect(q('[data-installed-package="skill:canvas-design"]')).toBeNull()
 
     click(q('[data-tab="skills"]'))
-    await waitFor(() => expect(cards()).toEqual(["skill:conventional-commits", "package:supabase"]))
-    expect(q('[data-group-id="dev"] [data-package-card="skill:conventional-commits"]')).toBeInstanceOf(HTMLElement)
-    expect(q('[data-group-id="other"] [data-package-card="package:supabase"]')).toBeInstanceOf(HTMLElement)
-    expect(q('[data-group="installed"] [data-installed-package="skill:canvas-design"]')).toBeInstanceOf(HTMLElement)
+    await waitFor(() => expect(cards()).toEqual(["skill:conventional-commits"]))
+    expect(q('[data-group-id="recommended"] .codepuppy-ext-grp-toggle')?.textContent).toContain("推荐技能")
+    expect(q('[data-group="recommended"] [data-package-card="skill:conventional-commits"]')).toBeInstanceOf(HTMLElement)
+    // 已装的纯技能包按技能成卡,技能频道没有整包卡。
+    expect(q('[data-group="installed"] [data-entity-package="skill:canvas-design"]')).toBeInstanceOf(HTMLElement)
+    expect(q('[data-installed-package="skill:canvas-design"]')).toBeNull()
 
     click(q('[data-tab="agents"]'))
     await waitFor(() => expect(cards()).toEqual(["agent:bug-triage"]))
     expect(q('[data-group="recommended"] [data-package-card="agent:bug-triage"]')).toBeInstanceOf(HTMLElement)
     expect(q('[data-installed-package="skill:canvas-design"]')).toBeNull()
+
+    click(q('[data-tab="packages"]'))
+    await waitFor(() => expect(cards()).toEqual(["mcp:git", "skill:conventional-commits", "agent:bug-triage", "package:supabase"]))
+    expect(q('[data-group-id="recommended"] .codepuppy-ext-grp-toggle')?.textContent).toContain("推荐扩展包")
+    expect(q('[data-group="installed"] [data-installed-package="skill:canvas-design"]')).toBeInstanceOf(HTMLElement)
   } finally {
     remoteCatalog = previousCatalog
   }
@@ -844,10 +885,12 @@ test("AC5 每页「已安装」组上的「全部更新」只更新这一页的�
   expect(calls.installCatalog).toEqual([])
   click(qa("[role='dialog'] .a-dialog-footer .a-btn")[0]!)
   await waitFor(() => expect(html(q("[role='dialog']"))).toBeNull())
-  // 技能页的「全部更新」只更新技能,不弹连接器的确认框。
+  // 技能页的「全部更新」只更新技能,不弹连接器的确认框;0.3.7 r2:四个频道的「全部更新」都在页头。
   click(q("[data-tab='skills']"))
-  await waitFor(() => expect(updateAll()).toBeInstanceOf(HTMLElement))
-  click(updateAll())
+  await waitFor(() => expect(q(".codepuppy-ext-pagehd input[type='search']")?.getAttribute("placeholder")).toBe(zh["codepuppy.ext.searchSkills"]))
+  await waitFor(() => expect(headerUpdateAll()).toBeInstanceOf(HTMLElement))
+  expect(updateAll()).toBeNull()
+  click(headerUpdateAll())
   await waitFor(() => expect(calls.installCatalog).toEqual([expect.objectContaining({ catalogId: "skill:conventional-commits" })]))
   expect(html(q("[role='dialog']"))).toBeNull()
 })
@@ -1006,6 +1049,9 @@ async function realInstalledPackage(index: number, state: "enabled" | "disabled"
 }
 const componentNames = (kind: string) => qa(`[data-package-detail] [data-package-component-group="${kind}"] [data-package-component-name]`).map((node) => node.textContent)
 async function managePackage(packageId: string) {
+  // 0.3.7 r2:含不止一个条目的扩展包只在「扩展包」频道成一张整包卡(连接器 / 技能 / 助手频道列包里的条目)。
+  await flush()
+  if (!q(`[data-installed-package="${packageId}"]`)) setHubSection("packages")
   await waitFor(() => expect(q(`[data-installed-package="${packageId}"]`)).toBeInstanceOf(HTMLElement))
   click(q(`[data-installed-package="${packageId}"] [data-more]`))
   await waitFor(() => expect(q('[data-menu-item="manage"]')).toBeInstanceOf(HTMLElement))
@@ -1331,7 +1377,8 @@ test("openPackageManagement opens the requested installed identity from another 
   const supabase = installedPackages[0]!
   installedPackages = [github, supabase]
   receipts = installedPackages.flatMap((pack) => pack.components.map((component) => receipt(component.componentId, component.name, component.kind)))
-  mount("skills")
+  // 0.3.7 r2:整包卡在「扩展包」频道。
+  mount("packages")
   await waitFor(() => expect(q('[data-installed-package="package:supabase"]')).toBeInstanceOf(HTMLElement))
   expect(typeof openPackageManagement).toBe("function")
   openPackageManagement(github.packageId)
@@ -1362,7 +1409,7 @@ test("#1994 package management shows the two stage rows from the projection and 
   packageAuthorizationItems = [{ kind: "mcp-oauth", componentId: "mcp:supabase", prerequisiteId: "mcp:supabase#oauth", serviceName: "supabase", label: "Supabase", authenticated: false, status: "needs_auth" }]
   const readiness = { auth: { kind: "needs_auth" }, connection: { kind: "not_applicable" }, loaded: "loaded" }
   projections = [{ v: 1, packageId: entry.id, scopeKey: "", revision: 1, observedAt: 0, installed: true, enabled: true, operation: { kind: "idle" }, readiness, components: [{ ...readiness, componentId: "mcp:supabase", kind: "mcp" }], observation: "current", display: { state: "needs_auth", actions: ["authorize"] }, displayName: "Supabase" }]
-  mount("skills")
+  mount("packages")
   await waitFor(() => expect(q(`[data-installed-package="${entry.id}"]`)).toBeInstanceOf(HTMLElement))
   openPackageManagement(entry.id, "connectors", undefined, "prompt_oauth")
   await waitFor(() => expect(q("[data-connector]")).toBeInstanceOf(HTMLElement))
@@ -1389,7 +1436,7 @@ test("#1994 after saving the install-time key the next missing OAuth step opens 
   const projection = (components: unknown[], readiness: unknown, display: unknown) => ({ v: 1, packageId: entry.id, scopeKey: "", revision: 1, observedAt: 0, installed: true, enabled: true, operation: { kind: "idle" }, readiness, components, observation: "current", display, displayName: "Supabase" })
   projections = [projection([{ ...needsKey, componentId: "mcp:keyed", kind: "mcp" }, { ...needsAuth, componentId: "mcp:supabase", kind: "mcp" }], needsKey, { state: "needs_config", actions: ["configure", "get_api_key"] })]
   projectionsAfterSave = [projection([{ ...ready, componentId: "mcp:keyed", kind: "mcp" }, { ...needsAuth, componentId: "mcp:supabase", kind: "mcp" }], needsAuth, { state: "needs_auth", actions: ["authorize"] })]
-  mount("skills")
+  mount("packages")
   await waitFor(() => expect(q(`[data-installed-package="${entry.id}"]`)).toBeInstanceOf(HTMLElement))
   openPackageManagement(entry.id, "connectors", undefined, "prompt_api_key")
   await waitFor(() => expect(q("[data-stage-api-key]")).toBeInstanceOf(HTMLElement))
@@ -1501,7 +1548,7 @@ test("#1908 F06 / #1973 左栏「已安装」只列包的显示名与独立条�
     side.id = "sidebar-host"
     document.body.append(side)
     disposals.push(render(() => createComponent(ExtensionsSidebar, { get projectDir() { return projectDir() }, onSearch: () => {} }), side))
-    const installedNames = () => qa('#sidebar-host section[aria-label="已安装"] .cs-item .lbl').map((node) => node.textContent)
+    const installedNames = () => qa('#sidebar-host section[aria-label="已安装扩展包"] .cs-item .cs-hit > .lbl').map((node) => node.textContent)
 
     await waitFor(() => expect(installedNames()).toEqual(["git", label]))
     expect(installedNames().join(" ")).not.toContain(HASH)
@@ -1529,7 +1576,7 @@ test("#1908 F06 / #1973 左栏「已安装」只列包的显示名与独立条�
     await waitFor(() => expect(installedNames()).toEqual(["git", "Later Pack", label]))
 
     // 点包:主区打开这个包的管理页,焦点落在管理页标题上(键盘与读屏从这里开始)。
-    const item = qa('#sidebar-host section[aria-label="已安装"] .cs-item').find((node) => node.querySelector(".lbl")?.textContent === label)
+    const item = qa('#sidebar-host section[aria-label="已安装扩展包"] .cs-item').find((node) => node.querySelector(".lbl")?.textContent === label)
     click(item?.querySelector(".cs-hit") ?? null)
     await waitFor(() => expect(q("[data-package-detail]")?.getAttribute("data-package-detail")).toBe(entry.id))
     await waitFor(() => expect((document.activeElement as HTMLElement | null)?.hasAttribute("data-manage-heading")).toBe(true))
@@ -1540,15 +1587,13 @@ test("#1908 F06 / #1973 左栏「已安装」只列包的显示名与独立条�
   }
 })
 
-test("#1908 换分类(左栏、⌘K、「查看」)清掉本页搜索、回到「推荐」分段,不停在旧的搜索结果上", async () => {
+test("#1908 换分类(左栏、⌘K、「查看」)清掉本页搜索、离开详情页,不停在旧的搜索结果上(0.3.7 r2:频道没有「推荐 / 系统」分段)", async () => {
   reset()
   mount("skills")
-  await waitFor(() => expect(q('[data-segment="system"]')).toBeInstanceOf(HTMLElement))
-  click(q('[data-segment="system"]'))
-  await waitFor(() => expect(q('[data-segment="system"]')?.hasAttribute("data-on")).toBe(true))
+  await waitFor(() => expect(q(".codepuppy-ext-pagehd")).toBeInstanceOf(HTMLElement))
   setHubSection("agents")
-  await waitFor(() => expect(q('[data-segment="recommended"]')?.hasAttribute("data-on")).toBe(true))
-  expect(q('[data-segment="system"]')?.hasAttribute("data-on")).toBe(false)
+  await waitFor(() => expect(q<HTMLInputElement>(".codepuppy-ext-pagehd input[type='search']")?.placeholder).toBe(zh["codepuppy.ext.searchAgents"]))
+  expect(html(q("[data-segment]"))).toBeNull()
 
   const { createPluginSources } = await import("../src/main/plugin-sources")
   const { fixtureFetch } = await import("../test-fixtures/plugin-helper/source-fetch")
@@ -1564,7 +1609,7 @@ test("#1908 换分类(左栏、⌘K、「查看」)清掉本页搜索、回到�
     setHubSection("connectors")
     await waitFor(() => expect(html(q("[data-source-candidate]"))).toBeNull())
     expect(q<HTMLInputElement>('input[type="search"]')!.value).toBe("")
-    expect(q(".codepuppy-ext-ph-desc")?.textContent).toBe(zh["codepuppy.ext.connectorsSub"])
+    expect(q<HTMLInputElement>('input[type="search"]')!.placeholder).toBe(zh["codepuppy.ext.searchConnectors"])
     expect(q("[data-group='bundles']")).toBeInstanceOf(HTMLElement)
   } finally {
     Object.assign(window.api.ext, previous)
@@ -1599,7 +1644,7 @@ test("#1908 同一个包装在全局与本项目:openPackageManagement 与左栏
   side.id = "sidebar-host"
   document.body.append(side)
   disposals.push(render(() => createComponent(ExtensionsSidebar, { projectDir: "/work/app", onSearch: () => {} }), side))
-  const rows = () => qa('#sidebar-host section[aria-label="已安装"] .cs-item')
+  const rows = () => qa('#sidebar-host section[aria-label="已安装扩展包"] .cs-item')
   await waitFor(() => expect(rows().map((row) => row.querySelector(".lbl")?.textContent)).toEqual(["Dual", "Dual"]))
   const projectRow = rows().find((row) => row.querySelector(".meta")?.textContent === "本项目")
   click(projectRow?.querySelector(".cs-hit") ?? null)
@@ -1633,13 +1678,14 @@ test("#1908 先定好分区与目标再打开定制中心:它一打开就在目�
 test("#1908 指向的包已不在:不停在管理页;之后从列表里点开别的包,焦点不被旧的指向抢到标题上", async () => {
   reset()
   const entry = await realInstalledPackage(1)
-  mount("connectors")
+  mount("packages")
   await waitFor(() => expect(q(`[data-installed-package="${entry.id}"]`)).toBeInstanceOf(HTMLElement))
-  openPackageManagement("package:removed")
+  openPackageManagement("package:removed", "packages")
   await flush()
   await flush()
   expect(html(q("[data-package-detail]"))).toBeNull()
 
+  await waitFor(() => expect(q(`[data-installed-package="${entry.id}"]`)).toBeInstanceOf(HTMLElement))
   click(q(`[data-installed-package="${entry.id}"] [data-more]`))
   await waitFor(() => expect(q('[data-menu-item="manage"]')).toBeInstanceOf(HTMLElement))
   click(q('[data-menu-item="manage"]'))
@@ -1688,7 +1734,9 @@ test.each([undefined, { kind: "project" as const, projectPath: "/project/alpha",
     components: [{ componentId: "user:scope-display", kind: "skill", name: "scope-display", required: true, desiredState: "enabled" }],
   }]
   receipts = [receipt("user:scope-display", "scope-display", "skill")]
-  mount("skills")
+  // 扩展包频道只列全局包与当前项目的包。
+  if (effect) pathname = hrefFor.directory(effect.projectPath)
+  mount("packages")
   await waitFor(() => expect(q('[data-installed-package="mine:scope-display"]')).toBeInstanceOf(HTMLElement))
   click(q('[data-installed-package="mine:scope-display"] [data-more]'))
   await waitFor(() => expect(q('[data-menu-item="manage"]')).toBeInstanceOf(HTMLElement))
@@ -1701,7 +1749,6 @@ test("D4 factory plugin helper has its shipped name and purpose without an insta
   reset()
   factorySkillIds = ["plugin-helper"]
   mount("skills")
-  click(q('[data-segment="system"]'))
   await waitFor(() => expect(q('[data-factory-skill="plugin-helper"]')).toBeInstanceOf(HTMLElement))
   const row = q('[data-factory-skill="plugin-helper"]')!
   expect(q("b", row)?.textContent).toBe("插件助手")
@@ -1724,7 +1771,7 @@ test("D4 created source stays My plugin through its package row, management and 
     components: [{ componentId: "user:photoshop-report", kind: "skill", name: "photoshop-report", required: true, desiredState: "enabled" }],
   }]
   receipts = [receipt("user:photoshop-report", "photoshop-report", "skill")]
-  mount("skills")
+  mount("packages")
   await waitFor(() => expect(q('[data-installed-package]')?.textContent).toContain("我的插件"))
   expect(q('[data-installed-package]')?.textContent).not.toContain("官方")
   await managePackage(packageId)
@@ -2040,12 +2087,15 @@ test("native file rows show directory, menu switch, removal group and rejoin", a
   const row = () => q('[data-group="installed"] [data-native-entry="review-pr"]')
   await waitFor(() => expect(row()).toBeInstanceOf(HTMLElement))
   expect(q("[data-native-name]", row()!)?.textContent).toBe("review-pr")
-  expect(q("[data-native-directory]", row()!)?.textContent).toBe("~/.claude/skills")
+  expect(q("[data-native-directory]", row()!)?.getAttribute("data-native-directory")).toBe("~/.claude/skills")
+  // 0.3.7 r2:卡上写来源「本机全局 / 当前项目」,不写安装目录(目录留在悬停提示与详情页里)。
+  expect(q("[data-native-directory]", row()!)?.textContent).toBe("本机全局")
+  expect(row()!.textContent).not.toContain("~/.claude")
   expect(q("[data-native-directory] i", row()!)).toBeNull()
   expect(row()!.textContent).toContain("审查拉取请求")
   const commandRow = q('[data-group="installed"] [data-native-entry="release-notes"]')!
   expect(q("[data-native-name]", commandRow)?.textContent).toBe("/release-notes")
-  expect(q("[data-native-directory]", commandRow)?.textContent).toBe("~/.config/opencode")
+  expect(q("[data-native-directory]", commandRow)?.getAttribute("data-native-directory")).toBe("~/.config/opencode")
   // 「…」菜单与包同一组:开启开关 / 管理 / 移除
   click(q("[data-more]", row()!))
   await waitFor(() => expect(q('[role="switch"]')).toBeInstanceOf(HTMLElement))
@@ -2094,20 +2144,30 @@ test("native project rows show consent words and the manage page writes the full
     const projectRow = () => q('[data-group="project"] [data-native-entry="notify-on-finish.js"]')
     await waitFor(() => expect(projectRow()).toBeInstanceOf(HTMLElement))
     expect(q("[data-native-name]", projectRow()!)?.textContent).toBe("notify-on-finish")
-    expect(q("[data-native-directory]", projectRow()!)?.textContent).toBe(".opencode")
+    expect(q("[data-native-directory]", projectRow()!)?.getAttribute("data-native-directory")).toBe(".opencode")
+    expect(q("[data-native-directory]", projectRow()!)?.textContent).toBe("当前项目")
     expect(projectRow()!.textContent).toContain(consent === "consent-denied" ? "项目同意已拒绝" : "等待项目同意")
     expect(projectRow()!.textContent).toContain("插件")
     const db = q('[data-group="project"] [data-native-entry="staging-db"]')!
-    expect(q("[data-native-directory]", db)?.textContent).toBe(".codepuppy")
+    expect(q("[data-native-directory]", db)?.getAttribute("data-native-directory")).toBe(".codepuppy")
     expect(db.textContent).toContain("连接器")
     const global = q('[data-group="installed"] [data-native-entry="postgres-local"]')!
-    expect(q("[data-native-directory]", global)?.textContent).toBe("~/.config/opencode")
+    expect(q("[data-native-directory]", global)?.getAttribute("data-native-directory")).toBe("~/.config/opencode")
     expect(global.textContent).not.toContain("等待项目同意")
-    // 未被允许项目里的开关照常可拨,状态仍是项目同意那一词
-    click(q("[data-more]", projectRow()!))
-    await waitFor(() => expect(q('[role="switch"]')).toBeInstanceOf(HTMLElement))
-    click(q('[role="switch"]'))
-    await waitFor(() => expect(projectRow()?.textContent).toContain(consent === "consent-denied" ? "项目同意已拒绝" : "等待项目同意"))
+    if (consent === "awaiting-consent") {
+      // 0.3.7 r2:等待同意的项目条目,卡上就是「允许」(与打开项目时同一个项目同意确认,不是另一套)。
+      expect(q("[data-more]", projectRow()!)).toBeNull()
+      expect(q("[data-native-allow]", projectRow()!)?.textContent).toBe("允许")
+      click(q("[data-native-allow]", projectRow()!))
+      await waitFor(() => expect(calls.trustCheck).toEqual([project]))
+      await waitFor(() => expect(calls.reloadRequest).toEqual([expect.objectContaining({ reason: "project trusted" })]))
+    } else {
+      // 已拒绝的项目:开关照常可拨,状态仍是项目同意那一词
+      click(q("[data-more]", projectRow()!))
+      await waitFor(() => expect(q('[role="switch"]')).toBeInstanceOf(HTMLElement))
+      click(q('[role="switch"]'))
+      await waitFor(() => expect(projectRow()?.textContent).toContain("项目同意已拒绝"))
+    }
     // 管理页:来源 = 本机文件 + 完整路径;生效范围按目录
     click(projectRow())
     await waitFor(() => expect(q("[data-native-detail]")).toBeInstanceOf(HTMLElement))
@@ -2536,7 +2596,7 @@ test("#2000 left rail: four categories, an installed count, brand icons, and eac
   side.id = "sidebar-host"
   document.body.append(side)
   disposals.push(render(() => createComponent(ExtensionsSidebar, { projectDir: "/work/app", onSearch: () => {} }), side))
-  const item = (label: string) => qa('#sidebar-host section[aria-label="已安装"] .cs-item').find((row) => row.querySelector(".lbl")?.textContent === label)
+  const item = (label: string) => qa('#sidebar-host section[aria-label="已安装扩展包"] .cs-item').find((row) => row.querySelector(".lbl")?.textContent === label)
   await waitFor(() => expect(item("Blender Bridge")?.querySelector("[data-rail-status]")?.textContent).toBe("需要登录"))
   // 四类货架(样张 #shell-hub):连接器 / 技能 / 助手 / 扩展包,分类上不挂数字;已安装段头带数量。
   expect(qa("#sidebar-host .cs-item .lbl").slice(0, 4).map((node) => node.textContent)).toEqual(["连接器", "技能", "助手", "扩展包"])
@@ -2579,7 +2639,7 @@ test("#2000 left rail follows the engine like the list: a package's tail appears
   side.id = "sidebar-host"
   document.body.append(side)
   disposals.push(render(() => createComponent(ExtensionsSidebar, { server: () => server, onSearch: () => {} }), side))
-  const railItem = () => qa('#sidebar-host section[aria-label="已安装"] .cs-item').find((row) => row.querySelector(".lbl")?.textContent === entry.presentation!.displayName!)
+  const railItem = () => qa('#sidebar-host section[aria-label="已安装扩展包"] .cs-item').find((row) => row.querySelector(".lbl")?.textContent === entry.presentation!.displayName!)
   await waitFor(() => expect(railItem()).toBeInstanceOf(HTMLElement))
   await waitFor(() => expect(q(`[data-installed-package="${entry.id}"]`)).toBeInstanceOf(HTMLElement))
   // 让两边的引擎事件流都接上。
@@ -2673,7 +2733,6 @@ test("#2000 built-ins: disabling build and restoring defaults ask in an in-app d
   }) as typeof window.confirm
   try {
     mount("skills")
-    click(q("[data-segment='system']"))
     await waitFor(() => expect(q("[data-factory-skill='codepuppy-diagnostics']")).toBeInstanceOf(HTMLElement))
     expect(q("[data-factory-skill='codepuppy-diagnostics'] b")!.textContent).toBe("故障诊断")
     expect(q("[data-factory-skill='skill-creator'] b")!.textContent).toBe("技能创建助手")
@@ -2694,7 +2753,6 @@ test("#2000 built-ins: disabling build and restoring defaults ask in an in-app d
 
     // 停用 build:先在应用内问,点「禁用」才写治理(并带上已确认)。
     click(q("[data-tab='agents']"))
-    click(q("[data-segment='system']"))
     await waitFor(() => expect(q("[data-builtin-agent='build']")).toBeInstanceOf(HTMLElement))
     await openMenu(q("[data-builtin-agent='build'] [data-more]"))
     click(q("[data-menu-item='disable']"))
@@ -2708,8 +2766,9 @@ test("#2000 built-ins: disabling build and restoring defaults ask in an in-app d
     expect(calls.builtinConfirmed[1]).toBe(true)
     await waitFor(() => expect(q('.ui-dialog')).toBeNull())
 
-    // 恢复默认:同样在应用内问。
-    click([...document.querySelectorAll<HTMLButtonElement>(".codepuppy-gov-bar button")].find((button) => button.textContent === "恢复默认设置")!)
+    // 恢复默认:同样在应用内问(0.3.7 r2:没有名单模式条,在内置助手的「⋯」里)。
+    await openMenu(q("[data-builtin-agent='build'] [data-more]"))
+    click(q("[data-menu-item='reset']"))
     await waitFor(() => expect(q('.ui-dialog')!.textContent).toContain("恢复全部内置功能的默认设置？"))
     expect(calls.builtinReset).toBe(0)
     click(confirmIn()!)
@@ -2972,4 +3031,186 @@ test("package options and root secrets stay discoverable without a connector or 
   await waitFor(() => expect(q("[data-stage-api-key]")).toBeInstanceOf(HTMLElement))
   click(q("[data-stage-cancel]"))
   await waitFor(() => expect(q("[data-stage-api-key]")).toBeNull())
+})
+
+
+// ── 0.3.7 r2 四频道与技能 / 助手详情(已批样张 `docs/design/2026-12-10-037-ux-frames/frames.html`
+//    #hub-skills-list / #hub-agents-list / #hub-skill-detail / #hub-agent-detail)──────────────────────────────
+async function financeFixture() {
+  const fs = await import("node:fs")
+  const os = await import("node:os")
+  const path = await import("node:path")
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "hub-finance-")))
+  fs.mkdirSync(path.join(root, "skills/filing/scripts"), { recursive: true })
+  fs.writeFileSync(path.join(root, "skills/filing/SKILL.md"), "---\nname: filing\n---\nbody\n")
+  fs.writeFileSync(path.join(root, "skills/filing/scripts/parse.py"), "print(1)\n")
+  const invocation = (extra: Record<string, unknown> = {}) => ({ fork: false, userInvocable: true, implicitInvocation: true, allowedTools: [], deniedTools: [], arguments: [], argumentSyntax: "claude", paths: [], preloadSkills: [], ...extra })
+  entityRows = [{
+    manifest: { id: "package:finance", name: "finance", presentation: { displayName: "金融投研" } },
+    scope: "global", scopeKey: "", root, enabled: true,
+    entries: [
+      { hostName: "filing", enabled: true, entry: {
+        id: "s1", kind: "skill", sourcePath: "skills/filing/SKILL.md", sourceName: "filing", directory: "skills/filing",
+        instruction: ["---\nname: filing\ndescription: 读最近四个季度的财报\n---\n## 步骤\n运行 ", { binding: "skillDir" }, "/scripts/parse.py,令牌 ", { secret: "API_TOKEN" }, "\n"],
+        invocation: invocation({ allowedTools: [{ tool: "mcp__market__get_financials" }], availableTools: [{ tool: "Bash", pattern: "python3 *" }] }),
+        display: { displayName: "财报速读" }, dependencies: [], mcpDependencies: ["market"],
+      } },
+      { hostName: "analyst", enabled: true, entry: {
+        id: "a1", kind: "agent", sourcePath: "agents/analyst.md", sourceName: "analyst",
+        instruction: ["---\ndescription: 拆解研究问题\n---\n## 角色\n你是投研分析师:把问题拆成可以核对的研究步骤。\n"],
+        invocation: invocation({ model: { alias: "sonnet" }, effort: "high", memory: "project", allowedTools: [{ tool: "Read" }], deniedTools: [{ tool: "Bash" }], availableTools: [{ tool: "Read" }, { tool: "Edit" }], preloadSkills: ["filing"] }),
+        display: { displayName: "投研分析师" },
+      } },
+      { hostName: "finance-market", enabled: true, entry: { id: "m1", kind: "mcp", sourcePath: ".mcp.json", sourceName: "market", transport: "stdio", command: ["market"], environment: {} } },
+    ],
+  }]
+  installedPackages = [{
+    packageId: "package:finance", installedGraphDigest: "sha256:" + "f".repeat(64), displayName: "金融投研", rootComponentName: "bundle--global--package:finance",
+    version: "1.0.0", origin: "catalog", desiredState: "enabled",
+    components: [
+      { componentId: "package:finance", kind: "bundle", name: "bundle--global--package:finance", required: true, desiredState: "enabled" },
+      { componentId: "s1", kind: "skill", name: "filing", required: true, desiredState: "enabled" },
+      { componentId: "a1", kind: "agent", name: "analyst", required: true, desiredState: "enabled" },
+      { componentId: "m1", kind: "mcp", name: "finance-market", required: true, desiredState: "enabled" },
+    ],
+  }]
+  const ready = { auth: { kind: "not_required" }, connection: { kind: "connected", toolCount: 1 }, loaded: "loaded" }
+  projections = [{ ...statusOf("package:finance", "enabled", { components: [
+    { componentId: "s1", kind: "skill", enabled: true, displayName: "财报速读", shortDescription: "读最近四个季度的财报", ...ready },
+    { componentId: "a1", kind: "agent", enabled: true, displayName: "投研分析师", shortDescription: "拆解研究问题", ...ready },
+    { componentId: "m1", kind: "mcp", name: "finance-market", enabled: true, displayName: "实时行情与财报", ...ready },
+  ] }), displayName: "金融投研" }]
+  return root
+}
+async function selectTab(root: ParentNode, label: string) {
+  const tab = qa('[role="tab"]', root).find((node) => node.textContent?.startsWith(label))!
+  for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) tab.dispatchEvent(new MouseEvent(type, { bubbles: true, button: 0 }))
+  await waitFor(() => expect(tab.getAttribute("aria-selected")).toBe("true"))
+}
+const rules = (root: ParentNode) => qa("[data-entity-tools] .ui-rule", root).map((node) => node.textContent)
+
+test("0.3.7 r2 技能 / 助手频道列包里的单个条目(来自 包名),不出现整包卡;技能详情:一排页签、指令说明不带文件头、工具与依赖用只读权限、附带文件", async () => {
+  reset()
+  await financeFixture()
+  mount("skills")
+  const card = () => q('[data-group="installed"] [data-entity-card="skill"][data-entity-name="filing"]')
+  await waitFor(() => expect(card()).toBeInstanceOf(HTMLElement))
+  expect(q("b", card()!)?.textContent).toBe("财报速读")
+  expect(q(".ui-badge.src", card()!)?.textContent).toBe("来自 金融投研")
+  expect(q(".codepuppy-ext-kit-desc", card()!)?.textContent).toBe("读最近四个季度的财报")
+  // 整包卡只在「扩展包」频道;技能频道里也不出现这个包的助手或连接器。
+  expect(html(q('[data-installed-package="package:finance"]'))).toBeNull()
+  expect(qa('[data-entity-package="package:finance"]').map((node) => node.getAttribute("data-entity-name"))).toEqual(["filing"])
+  // 动作位定宽(72):已安装卡是「⋯」,住在动作位里。
+  expect(q(":scope > .codepuppy-ext-kit-act [data-more]", card()!)).toBeInstanceOf(HTMLElement)
+  expect(await openMenu(q("[data-more]", card()!))).toEqual(["view", "state", "package"])
+  click(q("[data-menu-item='view']"))
+
+  await waitFor(() => expect(q('[data-entity-detail="skill"] [data-entity-body="skill"]')).toBeInstanceOf(HTMLElement))
+  expect(calls.entityDetail).toEqual([{ source: "package", kind: "skill", packageId: "package:finance", scopeKey: "", name: "filing" }])
+  const detail = q('[data-entity-detail="skill"]')!
+  expect(q("h2", detail)?.textContent).toBe("财报速读")
+  expect(q("[data-entity-provenance='package']", detail)?.textContent).toBe("来自 金融投研")
+  expect(q("[data-entity-summary]", detail)?.textContent).toBe("读最近四个季度的财报")
+  expect(q(".codepuppy-ext-crumb-link", detail)?.textContent).toBe("技能")
+  // 与扩展包详情同一套:一排页签,附带文件有几个写几个。
+  expect(qa('[role="tab"]', detail).map((tab) => tab.textContent)).toEqual(["指令说明", "工具与依赖2", "附带文件1"])
+  const body = q("[data-entity-body='skill']", detail)!
+  expect(q("h2", body)?.textContent).toBe("步骤")
+  expect(body.textContent).toContain("{secret:API_TOKEN}")
+  expect(body.textContent).not.toContain("name: filing")
+  await selectTab(detail, "工具与依赖")
+  await waitFor(() => expect(rules(detail)).toEqual(["每次询问", "允许"]))
+  // 组头:内置工具一组、连接器按它的名字一组;权限列是只读的 128 宽规则,不是下拉。
+  expect(qa("[data-entity-tools] .grp-h", detail).map((node) => node.textContent)).toEqual(["内置工具", "实时行情与财报"])
+  expect(q("[data-entity-tools] [data-entity-tool='Bash(python3 *)']", detail)?.textContent).toContain(zh["codepuppy.settings.toolName.shell"])
+  expect(html(q("[data-entity-tools] select, [data-entity-tools] .ui-select", detail))).toBeNull()
+  await selectTab(detail, "附带文件")
+  await waitFor(() => expect(q("[data-entity-files]", detail)?.textContent).toContain("scripts/parse.py"))
+  expect(q("[data-entity-files]", detail)?.textContent).not.toContain("SKILL.md")
+  // 返回回到技能频道。
+  click(q("[data-entity-back]"))
+  await waitFor(() => expect(card()).toBeInstanceOf(HTMLElement))
+  expect(html(q("[data-entity-detail]"))).toBeNull()
+})
+
+test("0.3.7 r2 助手详情:角色设定取包里助手自己的指令(不为空)、模型与记忆写成人话、工具与权限分组只读、预载技能点进技能详情;来自扩展包的链接打开那个扩展包", async () => {
+  reset()
+  await financeFixture()
+  mount("agents")
+  const card = () => q('[data-group="installed"] [data-entity-card="agent"][data-entity-name="analyst"]')
+  await waitFor(() => expect(card()).toBeInstanceOf(HTMLElement))
+  expect(q("b", card()!)?.textContent).toBe("投研分析师")
+  expect(q(".ui-badge.src", card()!)?.textContent).toBe("来自 金融投研")
+  click(card())
+  await waitFor(() => expect(q('[data-entity-detail="agent"] [data-entity-body="agent"]')).toBeInstanceOf(HTMLElement))
+  const detail = q('[data-entity-detail="agent"]')!
+  expect(q("h2", detail)?.textContent).toBe("投研分析师")
+  expect(qa('[role="tab"]', detail).map((tab) => tab.textContent)).toEqual(["角色设定", "工具与权限3", "预载技能1"])
+  expect(q("[data-entity-body='agent']", detail)?.textContent).toContain("你是投研分析师")
+  expect(q("[data-entity-body='agent']", detail)?.textContent).not.toContain("description:")
+  expect(q("[data-entity-model]", detail)?.textContent).toBe("模型：sonnet（推理：高）")
+  expect(detail.textContent).toContain("记忆：项目级独立记忆")
+  await selectTab(detail, "工具与权限")
+  await waitFor(() => expect(rules(detail)).toEqual(["允许", "每次询问", "禁止"]))
+  expect(qa("[data-entity-tools] .grp-h", detail).map((node) => node.textContent)).toEqual(["内置工具"])
+  // 预载技能:一行一个技能,点进那个技能的详情。
+  await selectTab(detail, "预载技能")
+  await waitFor(() => expect(q("[data-entity-skill='filing']", detail)?.textContent).toContain("财报速读"))
+  click(q("[data-entity-skill='filing'] .ui-dir-hit", detail))
+  await waitFor(() => expect(q('[data-entity-detail="skill"] h2')?.textContent).toBe("财报速读"))
+  // 来自扩展包:点包名打开它的扩展包详情。
+  click(q("[data-entity-open-package]"))
+  await waitFor(() => expect(q("[data-package-detail]")?.getAttribute("data-package-detail")).toBe("package:finance"))
+  expect(html(q("[data-entity-detail]"))).toBeNull()
+})
+
+test("0.3.7 r2 扩展包详情「技能 / 助手」页签里点一行打开它的详情,返回回到这个扩展包", async () => {
+  reset()
+  await financeFixture()
+  mount("packages")
+  await managePackage("package:finance")
+  await openDetailTab("助手")
+  await waitFor(() => expect(q("[data-package-capability='analyst']")).toBeInstanceOf(HTMLElement))
+  click(q("[data-package-capability='analyst'] [data-package-capability-open]"))
+  await waitFor(() => expect(q('[data-entity-detail="agent"] h2')?.textContent).toBe("投研分析师"))
+  // 返回链接写扩展包的名字,点它回到扩展包详情,不回频道。
+  expect(q("[data-entity-back]")?.textContent).toBe("金融投研")
+  click(q("[data-entity-back]"))
+  await waitFor(() => expect(q("[data-package-detail]")?.getAttribute("data-package-detail")).toBe("package:finance"))
+  expect(html(q("[data-entity-detail]"))).toBeNull()
+  // 技能页签同样可点(整行)。
+  await openDetailTab("技能")
+  click(q("[data-package-capability='filing']"))
+  await waitFor(() => expect(q('[data-entity-detail="skill"] h2')?.textContent).toBe("财报速读"))
+  expect(q("[data-entity-back]")?.textContent).toBe("金融投研")
+})
+
+test("0.3.7 r2 左栏「已安装扩展包」每个已装的包 / 独立条目只列一次,不随当前分类变;包含不止一种条目的包也只占一行", async () => {
+  reset()
+  await financeFixture()
+  receipts = [receipt("mcp:git", "git", "mcp"), receipt("skill:notes", "notes", "skill")]
+  mount("connectors")
+  const { ExtensionsSidebar } = await import("../src/renderer/features/extensions/index")
+  const side = document.createElement("div")
+  side.id = "sidebar-host"
+  document.body.append(side)
+  disposals.push(render(() => createComponent(ExtensionsSidebar, { projectDir: "/work/app", onSearch: () => {} }), side))
+  const names = () => qa('#sidebar-host section[aria-label="已安装扩展包"] .cs-item .cs-hit > .lbl').map((node) => node.textContent)
+  await waitFor(() => expect(names()).toEqual(["git", "notes", "金融投研"]))
+  expect(q("#sidebar-host [data-installed-count]")?.textContent).toBe("3")
+  for (const section of ["skills", "agents", "packages", "connectors"] as const) {
+    setHubSection(section)
+    await flush()
+    expect(names(), section).toEqual(["git", "notes", "金融投研"])
+  }
+})
+
+test("0.3.7 r2 详情页的只读权限与扩展包详情可改的权限下拉同宽(128),右边线对齐", async () => {
+  const fs = await import("node:fs")
+  const path = await import("node:path")
+  const css = (file: string) => fs.readFileSync(path.join(import.meta.dir, "../src/renderer", file), "utf8")
+  expect(css("design-system/components.css")).toMatch(/\.ui-rule \{[^}]*width: 128px/)
+  expect(css("extensions/extension-hub.css")).toMatch(/\.package-tool-permission \.ui-select \{[^}]*width: 128px/)
+  expect(css("extensions/extension-hub.css")).toMatch(/\.codepuppy-ext-kit-act \{[^}]*min-width: 72px/)
 })

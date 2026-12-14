@@ -6,7 +6,7 @@ kind: design
 status: active
 owners:
   - alpha-code product and design maintainers
-last_reviewed: 2026-12-04
+last_reviewed: 2026-12-13
 review_after: 2027-01-16
 ---
 
@@ -77,6 +77,24 @@ Quick Look, save copy, open externally, isolated badge) · MediaPlayer (chapters
 `seekTo`) / Timestamp · ToolCallCard (provenance badge, status, collapsible output)
 · TerminalView · Callout · ComposerSurface / AttachmentChip (upload ring) /
 QueuedInputsBar / ComposerTray.
+
+## 0.3.7 additions (owner approved 2026-12-11 / 2026-12-13)
+
+From the approved [0.3.7 frames](../2026-12-10-037-ux-frames/self-check.md); the
+rendered authority for these units is that frames file.
+
+| Unit | Source | Frame | Contract |
+| --- | --- | --- | --- |
+| **StartupScreen** (spatial) | [`spatial/startup.tsx`](../../../packages/ui-mac/src/renderer/design-system/spatial/startup.tsx) | [`#startup-screen`](../2026-12-10-037-ux-frames/frames.html#startup-screen) · [`#startup-failed`](../2026-12-10-037-ux-frames/frames.html#startup-failed) | the one screen from launch to workbench; 44×44 brand mark with a slow hairline pulse, one status line, no fake progress; failed state swaps in a title, an optional detail line and actions |
+| **CodeView** (rich, CodeBlock file variant) | [`rich/code.tsx`](../../../packages/ui-mac/src/renderer/design-system/rich/code.tsx) | [`#file-preview-code`](../2026-12-10-037-ux-frames/frames.html#file-preview-code) | fills its area; fixed unselectable line-number column; syntax classes (plain text when `language` is null); both-axis scroll, no wrap; floating copy button; renders only the lines near the viewport |
+| **Badge `src`** (source badge) | [`components.css`](../../../packages/ui-mac/src/renderer/design-system/components.css) (`.ui-badge.src`) | [`#hub-skills-list`](../2026-12-10-037-ux-frames/frames.html#hub-skills-list) | outlined 18px badge naming where an entry comes from: 来自 包名 / 本机全局 / 当前项目 / 系统内置; never a raw path |
+| **Rule cell** (read-only permission) | [`components.css`](../../../packages/ui-mac/src/renderer/design-system/components.css) (`.ui-rule`) | [`#hub-skill-detail`](../2026-12-10-037-ux-frames/frames.html#hub-skill-detail) | 128px read-only cell (`StatusIndicator` dot + 允许 / 每次询问 / 禁止), the same width and right edge as the pack detail's editable permission menu |
+
+Pages composed from them: [`HubEntityDetail`](../../../packages/ui-mac/src/renderer/extensions/hub-entity-detail.tsx)
+(skill / agent detail: `EntityDetailHeader` + `Tabs` + `DataTable` + the preview
+feature's [`MarkdownProse`](../../../packages/ui-mac/src/renderer/features/preview/markdown-prose.tsx)) and
+[`InstalledPackageDetail`](../../../packages/ui-mac/src/renderer/extensions/installed-package-detail.tsx); see
+[`../PAGE-MAP.md`](../PAGE-MAP.md) for the surfaces.
 
 ## Transitional — `codepuppy-ui/` (until the Layer 2–5 migration)
 

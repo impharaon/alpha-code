@@ -5,6 +5,7 @@ import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import solidPlugin from "vite-plugin-solid"
 import { defineConfig } from "vite"
+import { VISUAL_RISKS } from "./risk-fixtures"
 
 const providersStub = fileURLToPath(new URL("./providers-stub.ts", import.meta.url))
 
@@ -25,5 +26,7 @@ export default defineConfig({
     },
     solidPlugin(),
   ],
+  // `#1314` 批准面板的 `?risk=` 场景:分类在 Node 侧算(见 risk-fixtures.ts)。
+  define: { __CODEPUPPY_VISUAL_RISKS__: JSON.stringify(VISUAL_RISKS) },
   server: { host: "127.0.0.1", port: 5199, strictPort: true, fs: { allow: [fileURLToPath(new URL("../../..", import.meta.url))] } },
 })

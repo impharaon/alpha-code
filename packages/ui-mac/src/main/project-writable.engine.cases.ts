@@ -17,6 +17,7 @@ import { createWorkspaceWritableTracker } from "../renderer/codepuppy-ui/workspa
 import { workspaceReadonlyMessage } from "../renderer/codepuppy-ui/workspace-writable"
 import { setLocale } from "../renderer/i18n"
 import { credentialLayout } from "./codepuppy-secret-files"
+import type { WriteApprovalKind } from "../shared/directory-write-approval"
 
 const run = process.env.CODEPUPPY_WRITABLE_TEST_ROOT!
 const A = join(run, "A"), B = join(run, "B"), C = join(run, "C"), D = join(run, "D"), E = join(run, "rewritten")
@@ -128,6 +129,9 @@ async function write(directory: string, name: string) {
 let addon = ""
 let useProductionPlanner = false
 let preparedPlan: Awaited<ReturnType<typeof planProcessFence>> | undefined
+// #1872 (4ea3f8e21b) moved runtime write grants onto `revise`: main re-plans the running engine's fence with the granted
+// entries (server.ts makePlan) instead of respawning. Both planners below supply it as production's planner does.
+const grantedOf = (granted: ReadonlyMap<string, WriteApprovalKind>, kind: WriteApprovalKind) => [...granted].filter(([, entry]) => entry === kind).map(([path]) => path)
 async function boot() {
   connection = undefined
   resetDanglingSweepLatchForTests(); creditDanglingSweepForSpawn()
@@ -138,11 +142,15 @@ async function boot() {
     // Both planners take main's carried run set from the spawn input, as the production planner does.
     planFence: (input) => {
       const carried = input.carriedWorkspaces
-      if (useProductionPlanner) return preparedPlan = planProcessFence({standaloneConfigDirectory: join(protectedHome, ".config", "opencode"), engineStorage: { ...resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { XDG_STATE_HOME: join(install, "state") }, home: (() => protectedHome)(), userDataPath: install }), database: resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { XDG_STATE_HOME: join(install, "state") }, home: (() => protectedHome)(), userDataPath: install }).database, config: join(protectedHome, ".config", "opencode") },  userDataPath: install, sidecarEnv: { XDG_STATE_HOME: join(install, "state") }, egressProxyPort: modelProxy.port!, addon: { packaged: true, resourcesPath: run, moduleDir: run, exists: existsSync }, carriedWorkspaces: carried, engineConfigDirectory: join(protectedHome, ".config", "opencode"), homebrewFence: [], credentialStores: credentialLayout({ userDataPath: install }).fence }, {
+      const plan = (carriedWorkspaces: readonly string[], carriedNewPaths?: readonly string[]) => planProcessFence({standaloneConfigDirectory: join(protectedHome, ".config", "opencode"), engineStorage: { ...resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { XDG_STATE_HOME: join(install, "state") }, home: (() => protectedHome)(), userDataPath: install }), database: resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { XDG_STATE_HOME: join(install, "state") }, home: (() => protectedHome)(), userDataPath: install }).database, config: join(protectedHome, ".config", "opencode") },  userDataPath: install, sidecarEnv: { XDG_STATE_HOME: join(install, "state") }, egressProxyPort: modelProxy.port!, addon: { packaged: true, resourcesPath: run, moduleDir: run, exists: existsSync }, carriedWorkspaces, carriedNewPaths, engineConfigDirectory: join(protectedHome, ".config", "opencode"), homebrewFence: [], credentialStores: credentialLayout({ userDataPath: install }).fence }, {
         homeDir: () => protectedHome, appStateRoot: () => join(run, "state"), codepuppyGlobalRoot: () => join(install, "state/env/dev"), defaultWorkspace: () => A,
         readWorkspaces: () => readWorkspaceTruthOrThrow(truthPath, { readFileSync }), realpath: realpathSync.native, isDirectory: (path) => { try { return readdirSync(path) !== undefined } catch { return false } },
         mkdirp: (path) => { mkdirSync(path, { recursive: true }) }, compile: () => ({ ok: true }), log: (line) => { log.push(line) },
       })
+      if (useProductionPlanner) {
+        preparedPlan = plan(carried)
+        return { ...preparedPlan, revise: (granted) => ({ profile: plan([...carried, ...grantedOf(granted, "directory")], grantedOf(granted, "new-path")).profile }) }
+      }
       const workspaces = [...new Set([A, ...readWorkspaceTruthOrThrow(truthPath, { readFileSync }), ...carried])]
       // SPEC-engine-config-fence:手渲染这一臂同样带生产的受保护配置集(生产计划器那一步落真实路径、预建目录)
       const roots = resolveEngineRoots({}, join(install, "home"))
@@ -151,7 +159,8 @@ async function boot() {
         {standaloneConfigDirectory: join(run, "user-config", "opencode"),  userDataPath: install, appStateRoot: join(run, "state"), codepuppyGlobalRoot: join(install, "state/env/dev"), engineConfigDirectory: join(run, "user-config", "opencode"), roots },
         { realpath: (path) => realpathSync.native(path), mkdirp: (path) => { mkdirSync(path, { recursive: true }) } },
       )
-      return { addonPath: addon, workspaces, configFenceRoots: fenceSet.configFenceRoots, profile: renderProcessFenceProfile({ workspaces, codepuppyGlobalRoot: join(install, "state/env/dev"), userDataPath: install, stateHome: join(install, "state"), roots, egressProxyPort: modelProxy.port!, configFence: fenceSet.configFence, homebrewFence: [], credentialStores: planCredentialStores(credentialLayout({ userDataPath: install }).fence, { realpath: (path) => realpathSync.native(path) }) }) }
+      const render = (granted: ReadonlyMap<string, WriteApprovalKind> = new Map()) => renderProcessFenceProfile({ workspaces: [...new Set([...workspaces, ...grantedOf(granted, "directory")])], newPaths: grantedOf(granted, "new-path"), codepuppyGlobalRoot: join(install, "state/env/dev"), userDataPath: install, stateHome: join(install, "state"), roots, egressProxyPort: modelProxy.port!, configFence: fenceSet.configFence, homebrewFence: [], credentialStores: planCredentialStores(credentialLayout({ userDataPath: install }).fence, { realpath: (path) => realpathSync.native(path) }) })
+      return { addonPath: addon, workspaces, configFenceRoots: fenceSet.configFenceRoots, profile: render(), revise: (granted) => ({ profile: render(granted) }) }
     },
     fork: ((_file: string, _args: string[], options: { env: Record<string, string> }) => {
       const peer = new EventEmitter() as EventEmitter & { pid: number; stdout: unknown; stderr: unknown; postMessage: (message: { type: string; id?: number; directory?: string; revision?: number; granted?: string[] }) => void; kill: () => void }

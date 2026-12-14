@@ -6,12 +6,15 @@ import { join } from "node:path"
 import { KERNEL_REVISION, type PluginPackageV2 } from "@codepuppy/kernel"
 import { agentZip, catalogFixture, catalogWithPackages } from "../../test-fixtures/catalog-v2/fixture"
 import { packageStoreFixture } from "../../test-component/package-store-fixture"
+import { readRuntimeSnapshot } from "../shared/extension-runtime-snapshot-read"
+import { COMPUTER_USE_PACKAGE_ID, computerUseEnabled } from "../shared/computer-use-service"
 import { reconcilePreinstalledPackages, reconcileRemoteFirstPartyUpdates, type FirstPartyWarning } from "./first-party-reconcile"
-import { PREINSTALL_SEED_SCHEMA, type PreinstallSeedManifestV1, type PreinstallSeedPackage } from "./first-party-seed"
+import { PREINSTALL_SEED_SCHEMA, readPreinstallSeed, seedPackageFiles, type PreinstallSeedManifestV1, type PreinstallSeedPackage } from "./first-party-seed"
 import { commitCatalogPackage, prepareCatalogPackage } from "./packages-store/catalog"
 import { hasPreinstalledTombstone, setComponentState, uninstallPackage, upgradePreservingPreferences } from "./packages-store/packages"
 import { installedPackages } from "./packages-store/queries"
 import { packagesStore } from "./packages-store/service"
+import { layoutPaths } from "./user-data-layout"
 
 let directory: string
 let ledger: ReturnType<typeof packageStoreFixture>
@@ -47,6 +50,30 @@ test("channel 1: a fresh seed package is installed enabled, every component on, 
   const again = await reconcile(seedOf(manifest))
   expect(again.report).toMatchObject({ installed: [], upgraded: [], skipped: [{ packageId: manifest.id, reason: "not-newer" }] })
   expect(installedPackages()[0]!.generation).toBe(1)
+})
+
+test("channel 1: the shipped seed adds package:computer-use, enabled, to an installation that already has the four earlier packages", async () => {
+  // `#2010` slice B: the committed seed and its ZIPs, not a fixture. Starting the new app over the previous four-package
+  // installation installs the fifth package with every component on and leaves the four untouched.
+  const resources = join(import.meta.dir, "../../resources")
+  const seed = readPreinstallSeed(resources)
+  const readSeedFiles = (item: PreinstallSeedPackage) => seedPackageFiles(resources, item)
+  const earlier = seed.packages.filter(item => item.id !== COMPUTER_USE_PACKAGE_ID)
+  expect(earlier.map(item => item.id).sort()).toEqual(["package:core-skills", "package:dev-kit", "package:office", "package:video"])
+  expect((await reconcile({ ...seed, packages: earlier }, readSeedFiles)).report.installed.sort()).toEqual(earlier.map(item => item.id).sort())
+  const generations = new Map(installedPackages().map(pkg => [pkg.manifest.id, pkg.generation]))
+  expect(computerUseEnabled(readRuntimeSnapshot(layoutPaths(userDataPath()).engine))).toBe(false)
+
+  const { report, warnings } = await reconcile(seed, readSeedFiles)
+  expect(warnings).toEqual([])
+  expect(report).toMatchObject({ installed: [COMPUTER_USE_PACKAGE_ID], upgraded: [], failed: [] })
+  expect(report.skipped).toEqual(earlier.map(item => ({ packageId: item.id, reason: "not-newer" })))
+  const computerUse = installedPackages().find(pkg => pkg.manifest.id === COMPUTER_USE_PACKAGE_ID)!
+  expect([computerUse.manifest.version, computerUse.enabled, computerUse.entries.every(item => item.enabled)]).toEqual(["1.0.0", true, true])
+  expect(preinstalledFlag(COMPUTER_USE_PACKAGE_ID)).toBe(1)
+  for (const [id, generation] of generations) expect(installedPackages().find(pkg => pkg.manifest.id === id)?.generation, id).toBe(generation)
+  // What the host, the engine projection and the identity file read: the runtime snapshot now says computer use is on.
+  expect(computerUseEnabled(readRuntimeSnapshot(layoutPaths(userDataPath()).engine))).toBe(true)
 })
 
 test("channel 1: a package the user removed leaves a tombstone and is never reinstalled", async () => {

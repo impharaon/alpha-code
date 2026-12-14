@@ -84,7 +84,7 @@ import { publishMainBootstrap, unpublishTestBootstrap } from "../../test-compone
 import { writeComputerUseRuntimeSnapshot } from "./fixtures/cua-mcp/runtime"
 import { runtimeSnapshotPath } from "../shared/extension-runtime-snapshot-read"
 import { OFFICE_MCP_TOOLS_FIXTURE } from "../../scripts/gen-office-mcp-tools"
-import { COMPUTER_USE_DECLARATION_ID, COMPUTER_USE_DISABLED_NOTE, COMPUTER_USE_INTERRUPTED_NOTE, COMPUTER_USE_MCP_NAME, COMPUTER_USE_PERMISSION_NOTES } from "../shared/computer-use-service"
+import { COMPUTER_USE_DECLARATION_ID, COMPUTER_USE_DISABLED_NOTE, COMPUTER_USE_INTERRUPTED_NOTE, COMPUTER_USE_MCP_NAME, COMPUTER_USE_PACKAGE_ID, COMPUTER_USE_PERMISSION_NOTES } from "../shared/computer-use-service"
 import { handOverCredentials } from "../../test-component/credential-table"
 
 type CloudAccess = "ready" | "recovering" | "logged-out"
@@ -620,6 +620,9 @@ describe("A2 · 文字与权限键:模型可见文字、2.x 规则与第一方�
       for (const [arg, desc] of Object.entries(text.args)) tiers.tool_text!.push([`TOOL_TEXT.${tool}.args.${arg}`, desc])
     }
     tiers.skills = await seedSkillTexts()
+    // `#2010` 切片 B:预装种子里的桌面操控技能正文在第 2 层,且点名的是随包桌面操控工具(下面逐个核对已声明)。
+    expect(tiers.skills.filter(([file, text]) => file.startsWith(`${COMPUTER_USE_PACKAGE_ID}:`) && text.includes(`${COMPUTER_USE_MCP_NAME}_`)).map(([file]) => file))
+      .toEqual([`${COMPUTER_USE_PACKAGE_ID}:skills/computer-use/SKILL.md`])
     tiers.return!.push(["CLOUD_RUN_RETURN_TEMPLATE", CLOUD_RUN_RETURN_TEMPLATE])
     // ADR-005 第 3 层:桌面操控宿主交回模型的缺权 / 断开 / 包已关的话。
     for (const [item, text] of Object.entries(COMPUTER_USE_PERMISSION_NOTES)) tiers.return!.push([`COMPUTER_USE_PERMISSION_NOTES.${item}`, text])

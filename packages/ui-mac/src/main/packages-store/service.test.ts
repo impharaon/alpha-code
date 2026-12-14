@@ -1,5 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test"
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
@@ -7,7 +7,7 @@ import { layoutPaths } from "../user-data-layout"
 import { configureMainEngineStorage } from "../../../test-component/codepuppy-bootstrap-fixture"
 import { installedPackages, readPackageLedgerStateV1 } from "./queries"
 import { collectInventory } from "../ext-inventory"
-import { initializePackagesStore, packagesStore, closePackagesStore } from "./service"
+import { initializePackagesStore, onPackagesCommitted, packagesStore, closePackagesStore } from "./service"
 import { PACKAGES_DB_VERSION } from "./schema"
 
 const roots: string[] = []
@@ -127,4 +127,23 @@ test("installed ledger reads reuse decoded graphs until a local write or externa
     installedPackages(root)
     expect(decode.mock.calls.length).toBe(after)
   } finally { decode.mockRestore(); await fixture.close() }
+})
+
+// DESIGN-computer-use §5 第 2 条: a commit that publishes the runtime snapshot tells its listeners once, after the snapshot exists
+// (the computer-use host stops its driver when the package goes); a commit without an engine projection tells no one.
+test("listener: committed package changes reach listeners once, after the snapshot is published", async () => {
+  const { packageStoreFixture } = await import("../../../test-component/package-store-fixture")
+  const root = mkdtempSync(join(tmpdir(), "ledger-listener-")); roots.push(root)
+  const fixture = packageStoreFixture(root)
+  const seen: boolean[] = []
+  const stop = onPackagesCommitted(() => seen.push(existsSync(layoutPaths(root).runtimeSnapshot)))
+  try {
+    await fixture.store.mutate("set-state", async () => {}, () => ({ value: undefined, afterCommit: [{ kind: "runtime-snapshot" }, { kind: "engine-projection" }] }))
+    expect(seen).toEqual([true])
+    await fixture.store.mutate("save-config", async () => {}, () => ({ value: undefined, afterCommit: [{ kind: "gc" }] }))
+    expect(seen).toHaveLength(1)
+    stop()
+    await fixture.store.mutate("set-state", async () => {}, () => ({ value: undefined, afterCommit: [{ kind: "engine-projection" }] }))
+    expect(seen).toHaveLength(1)
+  } finally { stop(); await fixture.close() }
 })

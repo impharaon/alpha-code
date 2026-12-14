@@ -366,7 +366,16 @@ function wireCode(result: { structuredContent?: unknown }): string | undefined {
   return undefined
 }
 
-/** main 的唯一实例:`<resources>/cua-driver` 与受管运行目录由 index.ts 在启动时给出。 */
+/** main 的唯一实例(index.ts 启动时装上,退出链停掉);每代引擎的启动授权从这里取。 */
+let current: CuaDaemonHost | undefined
+export function installCuaDaemonHost(host: CuaDaemonHost | undefined) {
+  current = host
+}
+export function currentCuaDaemonHost(): CuaDaemonHost | undefined {
+  return current
+}
+
+/** 受管运行目录(CUA_DRIVER_RS_HOME / XDG_*_HOME):连接器运行时根下的第一方缓存区。 */
 export function cuaRuntimeDirectory(connectorRuntime: string) {
   const dir = path.join(connectorRuntime, "first-party-cache", "codepuppy-computer-use")
   mkdirSync(dir, { recursive: true })

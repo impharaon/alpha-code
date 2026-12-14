@@ -1,5 +1,6 @@
 // 桌面操控(SPEC-computer-use / DESIGN-computer-use §4)的唯一声明:随包服务的名字、命令模板与随包文件位置。
 // 纯声明叶:运行期零 import(bundled-runtimes.manifest.ts 在 plain node 下装载它;main、ext、构建脚本与测试都从这里取)。
+import type { ExtensionRuntimeSnapshotV1 } from "./extension-runtime-snapshot"
 
 /** §4.1:声明 ID 与 MCP 名统一为同一个值(引擎侧工具名前缀 `codepuppy-computer-use_`)。 */
 export const COMPUTER_USE_DECLARATION_ID = "codepuppy-computer-use"
@@ -14,6 +15,17 @@ export const COMPUTER_USE_SERVICE_COMMAND = [
   "{codepuppyResources}/cua-mcp/server.js",
   "{workspace}",
 ] as const
+
+/**
+ * `package:computer-use` 已安装且其服务条目启用(未熔断):守护宿主只在此时执行调用,身份文件只在此时写桌面操控能力。
+ * 判据是 main 已提交的运行时快照(唯一来源)。
+ */
+export function computerUseEnabled(snapshot: Pick<ExtensionRuntimeSnapshotV1, "packages"> | undefined): boolean {
+  return (snapshot?.packages ?? []).some((pkg) =>
+    pkg.packageId === COMPUTER_USE_PACKAGE_ID && pkg.provider === "bundled" &&
+    pkg.entries.some(({ entry, enabled, tripped }) => enabled && !tripped && entry.kind === "mcp" && entry.sourceName === COMPUTER_USE_MCP_NAME),
+  )
+}
 
 /** 资源根下的两个目录:桥接服务与随包原生运行时。 */
 export const CUA_MCP_RESOURCE_DIR = "cua-mcp"

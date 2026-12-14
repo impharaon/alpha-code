@@ -13,6 +13,12 @@ let currentUserData: string | undefined
 let degraded: PackagesStoreError | undefined
 let initializationClose: Promise<void> | undefined
 let reload: ((scope: "global" | { project: string }) => void) | undefined
+/** Called after each commit has published its runtime snapshot (e.g. the computer-use host stops when its package goes). */
+const committed = new Set<() => void>()
+export function onPackagesCommitted(listener: () => void): () => void {
+  committed.add(listener)
+  return () => void committed.delete(listener)
+}
 
 /** `platform` is the host whose build the runtime snapshot names; this computer's when absent. */
 export function initializePackagesStore(userDataPath: string, pluginDataHome: string, log: (line: string) => void, platform?: TargetPlatform) {
@@ -23,7 +29,10 @@ export function initializePackagesStore(userDataPath: string, pluginDataHome: st
     store = openPackagesStore({ userDataPath, pluginDataHome,
       credentialPush: async () => { credentialStoreWritten(); await credentialsPublished() },
       runtimeSnapshot: db => { projectBuiltinPolicy(db, userDataPath); writeRuntimeSnapshot(db, userDataPath, pluginDataHome, platform) },
-      engineProjection: () => { syncExplicitConfig() },
+      engineProjection: () => {
+        syncExplicitConfig()
+        for (const listener of committed) listener()
+      },
       projectProjection: (db, scopeKey, savedPath) => {
         const projectPath = savedPath ?? db.prepare("SELECT project_path FROM packages WHERE scope_key = ? UNION SELECT project_path FROM project_trust WHERE scope_key = ? LIMIT 1").get(scopeKey, scopeKey)?.project_path
         if (typeof projectPath !== "string" || realpathSync(projectPath) !== projectPath) throw new PackagesStoreError("scope-moved", "Installed project identity has moved")

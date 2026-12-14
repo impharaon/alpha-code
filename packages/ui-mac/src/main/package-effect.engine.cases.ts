@@ -28,6 +28,7 @@ import { packageAfterCommit, packageScope } from "./packages-store/packages"
 
 import { createManagedMcpConvergence, managedMcpNamesOf } from "./package-mcp-activation"
 import { uninstallPackageV1 } from "./ext-package-uninstall"
+import { NEUTRALIZED_MCP_SERVER } from "./mcp-default-deny"
 import type { EngineConnection } from "./engine-authorization"
 import { writeFactoryConfig, writeUserEngineConfig, watchExplicitSources } from "./engine-explicit-config"
 import { credentialsPublished } from "./sidecar-credentials"
@@ -241,9 +242,10 @@ test("project MCP activates only in matching Locations and scope narrowing revok
     await h.apply("claude:playwright")
     await until(() => h.rpc("tools"), (items) => items.includes("browser_close"))
     // Later/rebuilt Locations must consume the globally disabled leaf through ext's own scope transform.
-    // `#1724`: a package-runner (npx) server reaches the engine as a native `mcp.servers` entry (startup-only timeout).
+    // DESIGN-v033-core-reliability R29: the project file holds only the neutral entry; the definition reaches the engine solely
+    // through managed convergence (the tool above is live).
     expect(JSON.parse(readFileSync(h.file, "utf8")).mcp?.servers?.[mcpName]).toBeUndefined()
-    expect(parse(readFileSync(join(h.slot.projectDirectory, ".codepuppy", "codepuppy.jsonc"), "utf8")).mcp.servers[mcpName].type).toBe("local")
+    expect(parse(readFileSync(join(h.slot.projectDirectory, ".codepuppy", "codepuppy.jsonc"), "utf8")).mcp.servers[mcpName]).toEqual(NEUTRALIZED_MCP_SERVER)
     await h.client.location.reload()
     await h.apply("claude:playwright")
     await until(() => h.rpc("tools"), (items) => items.includes("browser_close"))

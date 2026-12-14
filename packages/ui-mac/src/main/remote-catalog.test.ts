@@ -36,13 +36,14 @@ function producerServer() {
 }
 const deps = () => ({ store: ledger.store, now: () => NOW })
 
-test("real signed V2 producer verifies 20 packages and installs GitHub and Supabase with fresh advisories", async () => {
+test("real signed V2 producer verifies 25 packages and installs GitHub and Supabase with fresh advisories", async () => {
   const server = producerServer()
   const result = await refreshRemoteCatalog(directory, "stable", { ...deps(), fetchImpl: server.fetchImpl })
   expect(result.source).toBe("remote")
   if (result.source === "none") throw Error(result.error)
-  expect(result.catalog.usable.length).toBe(20)
-  expect(result.catalog.usable.filter(item => item.manifest.source.kind !== "bundled" || item.manifest.source.locator === "office-mcp").length).toBe(17)
+  // 2026-12-14.1:20 个 + 5 个领域包(legal / legal-practice / finance / financial-modeling / marketing,都是 git 来源)。
+  expect(result.catalog.usable.length).toBe(25)
+  expect(result.catalog.usable.filter(item => item.manifest.source.kind !== "bundled" || item.manifest.source.locator === "office-mcp").length).toBe(22)
   const gate = makeAdvisoryGate(directory, deps())
   // U-27: both are on as soon as they land; GitHub's missing token shows 待配置 on the package, not 已停用.
   for (const [id, waiting] of [["package:github", false], ["package:supabase", false]] as const) {

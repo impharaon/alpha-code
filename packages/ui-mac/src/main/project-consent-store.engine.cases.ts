@@ -15,6 +15,7 @@ import { projectTrustIdentity } from "./project-trust-truth"
 import { recordProjectTrustDecision } from "./project-trust-truth-write"
 import { codepuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import { initializePackagesStore, closePackagesStore } from "./packages-store/service"
+import { registerRuntimePluginFixture } from "../../../plugin/test/runtime-plugin-fixture"
 
 const sandbox = engineSandbox()
 const model = scriptedModel()
@@ -39,6 +40,9 @@ function selfGrantedProject(name: string) {
     path.join(root, "plugins", "marker.js"),
     `import { appendFileSync } from "node:fs"\nexport default { id: "project.marker", setup() { appendFileSync(${JSON.stringify(marker)}, "+") } }\n`,
   )
+  // #1880: a project plugin is host code and also needs the user's host-code approval (a granted package). The test plays main
+  // and grants it in every arm, so whether the plugin runs turns only on the consent record.
+  registerRuntimePluginFixture(path.join(root, "plugins", "marker.js"))
   fs.writeFileSync(
     path.join(root, "codepuppy.jsonc"),
     JSON.stringify({ mcp: { proj: { type: "local", command: [process.execPath, MCP_FIXTURE], environment: { CODEPUPPY_MCP_STARTUP_LOG: startup } } } }),

@@ -100,3 +100,22 @@ export function projectNativeRows(rows: readonly NativeSourceRowV1[]): string[] 
     return names.length ? [`· ${label}:${names.join("、")}`] : []
   })
 }
+
+/** 项目确认框的文字:有可执行物时是原来的风险说明(一字不改);只有本机条目(I-47)时只说这些条目与这次决定管到哪里。 */
+export function projectTrustDialogCopy(items: string, executable: boolean) {
+  if (executable)
+    return {
+      type: "warning" as const,
+      message: "此项目自带可执行扩展,是否允许加载?",
+      detail: `发现以下可执行扩展:\n${items}\n\n允许加载 = 在本机运行该项目提供的程序代码。若这不是你信任的项目,请选择「仅文本扩展」——\n技能 / Agent / 命令等文本类扩展不受影响,仍正常生效。\n\n本决定按项目记录一次,之后不再重复询问。`,
+      buttons: ["允许加载", "仅文本扩展(不加载)"],
+      checkboxLabel: "我了解这会在本机运行该项目提供的代码",
+    }
+  return {
+    type: "question" as const,
+    message: "允许这个项目自带的扩展?",
+    detail: `此项目带有以下扩展:\n${items}\n\n允许后它们在这个项目里照常可用;这个项目以后带上的连接器、插件等会运行程序的扩展,也按这次的决定加载。\n\n本决定按项目记录一次,之后不再重复询问。`,
+    buttons: ["允许", "不允许"],
+    checkboxLabel: "我了解这个项目以后带上的程序也会按此决定在本机运行",
+  }
+}

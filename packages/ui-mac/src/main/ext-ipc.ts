@@ -18,7 +18,7 @@ import { connectorPackageRunner } from "@opencode/util/codepuppy-command-head"
 import { engineClient } from "./engine-client"
 import type { PackageGraphV1 } from "../shared/installed-package-view"
 import type { ProjectConfigView } from "@opencode/schema/codepuppy-project-config"
-import { projectExecutableRows, projectNativeRows } from "./codepuppy-ext-trust"
+import { projectExecutableRows, projectNativeRows, projectTrustDialogCopy } from "./codepuppy-ext-trust"
 
 
 // Extension Hub IPC handlers (main process). Mirrors ipc.ts's ipcMain.handle pattern. Three thin
@@ -644,23 +644,9 @@ ipcMain.handle("ext-trust-check", (event: IpcMainInvokeEvent, requestedDirectory
     const rows = executable.length || origin !== "hub-allow" ? executable
       : projectNativeRows(await nativeSources.rows(directory).catch((error: unknown) => (getLogger().warn(`[req060-trust] native source bindings unreadable: ${String(error)}`), [])))
     if (!rows.length) return { prompted: false, granted: false }
-    const items = rows.join("\n")
     const parent = BrowserWindow.fromWebContents(event.sender) ?? undefined
-    const opts = {
-      type: "warning" as const,
-      title: "项目自带扩展加载确认(首次)",
-      message: "此项目自带可执行扩展,是否允许加载?",
-      detail:
-        `发现以下可执行扩展:\n${items}\n\n` +
-        "允许加载 = 在本机运行该项目提供的程序代码。若这不是你信任的项目,请选择「仅文本扩展」——\n" +
-        "技能 / Agent / 命令等文本类扩展不受影响,仍正常生效。\n\n" +
-        "本决定按项目记录一次,之后不再重复询问。",
-      buttons: ["允许加载", "仅文本扩展(不加载)"],
-      defaultId: 1,
-      cancelId: 1,
-      checkboxLabel: "我了解这会在本机运行该项目提供的代码",
-      checkboxChecked: false,
-    }
+    const { type, message, detail, buttons, checkboxLabel } = projectTrustDialogCopy(rows.join("\n"), executable.length > 0)
+    const opts = { type, title: "项目自带扩展加载确认(首次)", message, detail, buttons, defaultId: 1, cancelId: 1, checkboxLabel, checkboxChecked: false }
     const res = parent ? await dialog.showMessageBox(parent, opts) : await dialog.showMessageBox(opts)
     const granted = res.response === 0 && res.checkboxChecked
     // 「允许」但未勾知情确认 = 未决(不落盘,下次再弹)——落 denied 会把手滑变成永久拒绝。

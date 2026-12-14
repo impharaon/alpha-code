@@ -350,7 +350,21 @@ test("I-47 只有本机项目技能、命令、助手的项目:卡上点「允�
   answer = { response: 0, checkboxChecked: true }
   expect(await trustCheck(dir, "hub-allow")).toEqual({ prompted: true, granted: true })
   expect(shown).toHaveLength(1)
-  expect(shown[0]!.detail).toBe(detailFor(["· 技能:notes", "· 命令:/ship", "· 助手:writer"]))
+  // 没有可执行物:文案只说这些条目与这次决定的后果,不说「可执行扩展」,也不说「技能不受影响」。
+  expect(shown[0]).toEqual({
+    type: "question",
+    title: "项目自带扩展加载确认(首次)",
+    message: "允许这个项目自带的扩展?",
+    detail:
+      "此项目带有以下扩展:\n· 技能:notes\n· 命令:/ship\n· 助手:writer\n\n" +
+      "允许后它们在这个项目里照常可用;这个项目以后带上的连接器、插件等会运行程序的扩展,也按这次的决定加载。\n\n" +
+      "本决定按项目记录一次,之后不再重复询问。",
+    buttons: ["允许", "不允许"],
+    defaultId: 1,
+    cancelId: 1,
+    checkboxLabel: "我了解这个项目以后带上的程序也会按此决定在本机运行",
+    checkboxChecked: false,
+  })
   expect(recorded(dir)).toMatchObject({ version: 1, granted: true })
   expect((await nativeRows(dir)).map((row) => row.consent)).toEqual([undefined, undefined, undefined])
   expect(await trustCheck(dir, "hub-allow")).toEqual({ prompted: false, granted: true })

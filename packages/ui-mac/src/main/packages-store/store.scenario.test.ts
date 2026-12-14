@@ -47,7 +47,13 @@ test.skipIf(process.platform !== "darwin")("real engine consumes only the runtim
     expect(existsSync(rendezvous)).toBe(true)
     const connection = JSON.parse(readFileSync(rendezvous, "utf8"))
     const names = JSON.parse(readFileSync(paths.runtimeSnapshot, "utf8")).packages.flatMap((pkg: { entries: { hostName: string; entry: { kind: string } }[] }) => pkg.entries.filter(item => item.entry.kind === "mcp").map(item => item.hostName))
-    const convergence = await createManagedMcpConvergence({ root: () => paths.engine, userDataPath: () => userData, directory: () => connection.directory, awaitServer: async () => connection, credentialsPublished: async () => {} })(names)
+    const converge = createManagedMcpConvergence({ root: () => paths.engine, userDataPath: () => userData, directory: () => connection.directory, awaitServer: async () => connection, credentialsPublished: async () => {} })
+    let convergence = await converge(names)
+    // #2000 F3 (6a7c948ce5): a round no longer waits for the connector it enabled to finish starting; until then it reads pending
+    for (let attempt = 0; attempt < 80 && !convergence.some(item => item.status === "connected"); attempt++) {
+      await Bun.sleep(250)
+      convergence = await converge(names)
+    }
     expect(convergence.map(item => item.status)).toContain("connected")
     writeFileSync(rendezvous + ".ack", "ready")
     const [stdout, stderr, code] = await output

@@ -218,6 +218,8 @@ export type HostOptions = {
   sandbox: EngineSandbox
   name: string
   userDataPath?: string
+  /** The package ledger at `userDataPath` is owned by another process (a scenario's main): this host never opens it. */
+  ledgerOwnedElsewhere?: boolean
   modelBaseURL: string
   egressProxy?: string
   directModelProxyBaseURL?: string
@@ -393,7 +395,7 @@ export function codepuppyEngine(options: HostOptions) {
       writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialLayout({ userDataPath: userData }).tables), normalizeEngineConfigDocument)
       installedMcp = true
     }
-    if (fs.existsSync(layoutPaths(userData).packagesDb)) initializePackagesStore(userData, path.join(userData, "data"), console.warn)
+    if (!options.ledgerOwnedElsewhere && fs.existsSync(layoutPaths(userData).packagesDb)) initializePackagesStore(userData, path.join(userData, "data"), console.warn)
   }
   const start = async (): Promise<Running> => {
     await prepare()

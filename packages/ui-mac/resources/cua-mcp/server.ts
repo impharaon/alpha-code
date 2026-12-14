@@ -54,6 +54,20 @@ export function callHost(host: CuaHostEndpoint, request: Omit<CuaHostCallRequest
   })
 }
 
+/**
+ * 引擎把 `isError` 的结果只按文字块拼成失败信息交给模型,`structuredContent` 不进去(core tool/mcp.ts)。驱动的线上码
+ * (`structuredContent.code` 或 `structuredContent.refusal.code`,如 `background_unavailable`)不在任何文字块里时,补一行
+ * `[code: …]`,模型才分得清是哪一类拒绝。别的字段不动。
+ */
+export function withWireCode(result: Record<string, unknown>): Record<string, unknown> {
+  const structured = result.structuredContent as { code?: unknown; refusal?: { code?: unknown } | null } | undefined
+  const code = typeof structured?.code === "string" ? structured.code : typeof structured?.refusal?.code === "string" ? structured.refusal.code : undefined
+  if (!code) return result
+  const content = Array.isArray(result.content) ? (result.content as Record<string, unknown>[]) : []
+  if (content.some((part) => part.type === "text" && typeof part.text === "string" && part.text.includes(code))) return result
+  return { ...result, content: [...content, { type: "text", text: `[code: ${code}]` }] }
+}
+
 export function createComputerUseServer(input: { tools: readonly ComputerUseToolDefinition[]; host: CuaHostEndpoint | undefined }) {
   const names = new Set(input.tools.map((tool) => tool.name))
   const server = new Server({ name: "codepuppy-computer-use", version: "1.0.0" }, { capabilities: { tools: {} } })
@@ -67,7 +81,7 @@ export function createComputerUseServer(input: { tools: readonly ComputerUseTool
     const args = (request.params.arguments ?? {}) as Record<string, unknown>
     try {
       const response = await callHost(input.host, { ...(sessionID ? { sessionID } : {}), name, arguments: args }, context.mcpReq.signal)
-      if (response.ok) return response.result as never
+      if (response.ok) return withWireCode(response.result) as never
       return { content: [{ type: "text", text: response.message }], structuredContent: { code: response.code }, isError: true } as never
     } catch (error) {
       return { content: [{ type: "text", text: `Computer use is unavailable: ${error instanceof Error ? error.message : String(error)}` }], isError: true } as never

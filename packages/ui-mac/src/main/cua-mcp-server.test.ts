@@ -92,6 +92,27 @@ describe("bridge server", () => {
     expect(refused).toMatchObject({ isError: true, content: [{ type: "text", text: "请打开辅助功能" }], structuredContent: { code: "permission_required" } })
   })
 
+  test("a driver refusal's wire code reaches the text the engine hands the model (background_unavailable, refusal.code)", async () => {
+    const samples = JSON.parse(readFileSync(path.join(import.meta.dir, "fixtures", "cua-mcp", "wire-samples.json"), "utf8")) as Record<string, Record<string, unknown>>
+    const answers: Record<string, Record<string, unknown>> = {
+      press_key: samples.background_unavailable!,
+      click: samples.authorization_refusal!,
+      hotkey: { content: [{ type: "text", text: "background_unavailable: window is not frontmost" }], isError: true, structuredContent: { code: "background_unavailable" } },
+    }
+    const host = await hostStub((request) => ({ ok: true, result: answers[request.name as string]! }))
+    const { client } = await connect(host)
+    // What core tool/mcp.ts gives the model for an isError result: the text blocks only, joined (upstream pins that in
+    // packages/core/test/mcp.test.ts "fails the call when MCP reports isError"; structuredContent never reaches the model).
+    const engineText = (result: Awaited<ReturnType<typeof client.callTool>>) =>
+      (result.content as { type: string; text?: string }[]).flatMap((part) => (part.type === "text" ? [part.text!] : [])).join("\n")
+    const pressed = await client.callTool({ name: "press_key", arguments: { key: "a" } })
+    expect(pressed).toMatchObject({ isError: true, structuredContent: { code: "background_unavailable" } })
+    expect(engineText(pressed)).toBe("private prose\n[code: background_unavailable]")
+    expect(engineText(await client.callTool({ name: "click", arguments: {} }))).toBe("private prose\n[code: permission_denied]")
+    // Already named in the text: nothing is added.
+    expect((await client.callTool({ name: "hotkey", arguments: {} })).content).toEqual(answers.hotkey!.content)
+  })
+
   test("without the launch grant the server still lists tools, and a call says it is not connected", async () => {
     const { client } = await connect(undefined)
     expect((await client.listTools()).tools.length).toBeGreaterThan(0)

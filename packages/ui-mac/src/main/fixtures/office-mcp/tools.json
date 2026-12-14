@@ -2672,7 +2672,7 @@
       "environment": {},
       "cwd": null,
       "codeSha256": {
-        "cua-mcp/server.js": "7e348f3a79118de3fe0c15a32c547dc12438977f63202e43db2bf98ca81e0133",
+        "cua-mcp/server.js": "77292f843d6c0a75a77f3593f5e62fa318e8d9ea4f184eddbea37a4b72228a6b",
         "cua-mcp/tools-schema.json": "5fcca1d7c2d32e7f8c6be96eb7a6121501d3c6e5053702fe12bb4f10d117bc8b",
         "cua-driver/cua-driver": "3bca0ed6c628c17e58d0d4fdb14b9a73defdc573994da4aac02513b80e773b05"
       },

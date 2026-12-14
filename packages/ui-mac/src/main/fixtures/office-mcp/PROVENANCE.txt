@@ -13,3 +13,6 @@ over the real build outputs (dist-cua-mcp from build-cua-mcp.ts, native/cua-driv
 its tools are the classified src/main/fixtures/cua-mcp/describe-darwin.json export.
 2026-12-14 (#2010 slice B): install_ffmpeg moved to the blocked set; dist-cua-mcp rebuilt with build-cua-mcp.ts and the
 codepuppy-computer-use declaration regenerated the same way (59 exposed tools; cua-driver digest unchanged).
+2026-12-14 (#2010 r3): resources/cua-mcp/server.ts now appends a `[code: …]` text line to a driver refusal whose structured code
+no text block carries; dist-cua-mcp rebuilt with build-cua-mcp.ts and the codepuppy-computer-use declaration regenerated the same
+way (only the cua-mcp/server.js digest changed; tools-schema.json and the cua-driver digest are unchanged).

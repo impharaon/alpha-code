@@ -199,3 +199,13 @@ last_reviewed: 2026-12-14
 | AC-05 种子侧四层对齐（Tier 2） | `bun test src/main/websearch-prompt-tool-parity.test.ts` | integration | 技能正文点名不在声明里的工具即红；种子缺该技能时显式断言红 |
 | 种子完整性 | `bun test src/main/first-party-seed.test.ts`；`bin/check --static` 的 `[7/14]` | integration + static | lock、种子 JSON 与 ZIP 任一不一致即红 |
 | 打包验收（AC-01..AC-06） | 编排器 / owner 在打包产物上执行切片 A「证明」表的 Acceptance 行 | Acceptance | — |
+
+### 偏离记录（切片 B）
+
+2026-12-14 · B1（`9222ee542a`）：声明样本按计划由 `computerUseDeclaration()` 在重建的 `dist-cua-mcp/` 上重写（59 个）。`office-mcp-tools-snapshot.test.ts` 的两条构建产物用例（`CODEPUPPY_TEST_BUILD_OUTPUTS=1`）要求本机已构建 office-runtime 解释器，本工作树没有，未跑；默认用例通过。
+
+2026-12-14 · B2（`f9d401040e`）：同步前核对通过 —— 本地 `release-manifest.json`（`196a31d0…`）与 `package.computer-use-1.0.0.zip`（`76585008…`）的 sha256 等于 Release 资产摘要，`kernelPin.tarballSha256` 等于切片 A 的 tarball。两条新判据各做一次已知坏：第二次启动仍喂旧 4 包种子 ⇒ 升级用例红；声明表去掉桌面操控一格 ⇒ 绑定为 false。只改声明格的键名不会红，因为第一方匹配按命令模板加受保护文件摘要，与格名无关。`references/*.md` 不在对齐测试的读取面，一次性核对：技能树里点名的 38 个桌面操控工具都在 59 个声明里，没有点名被屏蔽的工具。`affected-tests --list` 因内核与种子改动选中很宽的集合，按「不跑整包」只跑了读种子的直接消费者：`ext-install-planner`、`plugin-sources`、`document-generation`、`cloud-form-box`、`ext-curation-view`、`upload-consent-dialog`、`locale-regression`、`ext-ipc` 六个测试文件之外，再加 renderer / main 两张 cases 宿主表里读种子的五行（逐条 `-t`）。
+
+2026-12-14 · B3（`b1b3df3bbb`）：改表后 ① 棘轮为 0 告警。② 仍点名 5 个文件，它们在 `origin/alpha` 上就已超 800 行，本分支各加几行：`plugin-package.ts` 854→870、`context-injection.ts` 1002→1009、`plugin.ts` 804→816、`index.ts` 1735→1758、`server.ts` 1667→1674。按该闸规则只能拆分或在票面写明，交编排器决定，本分支未拆。
+
+2026-12-14 · 文档：`bin/check --static` 的 `[8/14]` 只查改过的 Markdown；`docs/architecture/modules.md` 在切片 A 里改过，其中一行仍链到 #2007 已删除的 `automation-engine.ts`（`origin/alpha` 上已断）。只把这一句改成现在的入口 `automation-scheduler.ts`（本机任务 FIFO 串行跑在主引擎上），同一行其余说法未动。

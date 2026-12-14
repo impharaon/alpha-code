@@ -28,7 +28,7 @@ const handles = () => {
 test("the real engine serves snapshot entries with zero package-ledger descriptors", async () => {
   await assertEngineSandboxed(sandbox)
   const model = scriptedModel()
-  const host = codepuppyEngine({ sandbox, name: "package-snapshot-only", userDataPath: userData, modelBaseURL: model.baseURL })
+  const host = codepuppyEngine({ sandbox, name: "package-snapshot-only", userDataPath: userData, ledgerOwnedElsewhere: true, modelBaseURL: model.baseURL })
   const engine = await host.start()
   try {
     const rendezvous = process.env.CODEPUPPY_LEDGER_PROOF_CONNECTION!

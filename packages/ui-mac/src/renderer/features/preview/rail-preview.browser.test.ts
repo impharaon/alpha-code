@@ -77,15 +77,20 @@ function railBody(page: Page) {
   })
 }
 
-/** 等到最后一次放置认领了右栏预览,且边界不再变(ResizeObserver 合帧后的终值)。 */
-async function settledPlacement(page: Page) {
+/**
+ * 等到最后一次放置认领了右栏预览,且边界不再变(ResizeObserver 合帧后的终值)。
+ * 给了 `before`(上一步的终值)就先等边界离开它:动作刚发出、新放置还没到时,旧值连读两次也是「不再变」,
+ * 机器忙时会把动作前的边界当成结果(nightly 2026-12-13 实测:拖宽后读回的仍是拖宽前的宽度)。
+ */
+async function settledPlacement(page: Page, before?: { x: number; y: number; width: number; height: number }) {
+  const previous = before ? JSON.stringify(before) : undefined
   let last = ""
   for (let i = 0; i < 40; i++) {
     const current = await page.evaluate(() => {
       const placement = (window as unknown as { __placements: Array<{ host: string | null; targetId: string | null; cssBounds: unknown }> }).__placements.at(-1)
       return placement?.host === "railPreview" && placement.targetId ? JSON.stringify(placement.cssBounds) : ""
     })
-    if (current && current === last) return JSON.parse(current) as { x: number; y: number; width: number; height: number }
+    if (current && current === last && current !== previous) return JSON.parse(current) as { x: number; y: number; width: number; height: number }
     last = current
     await page.waitForTimeout(50)
   }
@@ -107,14 +112,14 @@ for (const file of NATIVE) {
 
       // 窗口变矮:放置跟着正文区的高度。
       await page.setViewportSize({ width: 1280, height: 640 })
-      const shorter = await settledPlacement(page)
+      const shorter = await settledPlacement(page, first)
       const shorterBody = await railBody(page)
       expect(shorter).toEqual({ x: shorterBody.x + GRIP, y: shorterBody.y, width: shorterBody.width - GRIP, height: shorterBody.height })
 
       // 键盘把右栏拖宽一格(16px):放置跟着变宽、左缘跟着左移。
       await page.locator(".a-swk-rail-grip").focus()
       await page.keyboard.press("ArrowLeft")
-      const wider = await settledPlacement(page)
+      const wider = await settledPlacement(page, shorter)
       expect(wider.width).toBe(shorter.width + 16)
       expect(wider.x).toBe(shorter.x - 16)
 

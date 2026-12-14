@@ -188,8 +188,10 @@ describe("#1314 风险标签 · 真浏览器", () => {
     expect(after.scrolled).toBeGreaterThan(0)
     expect(after.top).toBe(before.top)
     expect(after.visible).toBe(true)
-    // 极高风险 + 外发:说明句在正文最上面。
-    expect(await page.locator(".a-permission-panel-description").innerText()).toBe("可能把密钥或私人数据发到外部")
+    // #2000(6a7c948ce5,冻结稿 #unified-permissions-and-settings):审批卡不再有说明段落 —— 极高风险 + 外发也只靠标签表达
+    // (与 PermissionDialog.test.ts「极高风险 + 数据外发」同一判据)。
+    expect(await page.locator(".a-permission-panel-description").count()).toBe(0)
+    expect(await page.locator("[data-codepuppy-permission-panel]").innerText()).not.toContain("可能把密钥或私人数据发到外部")
     // 读屏:对话框的可读名称 = 标题 + 档位(Playwright 按浏览器的可访问性计算)。
     expect(await page.getByRole("dialog", { name: "允许这次操作吗？ 极高风险" }).count()).toBe(1)
     await page.screenshot({ path: resolve(evidence, "approval-440-long-scrolled.png") })

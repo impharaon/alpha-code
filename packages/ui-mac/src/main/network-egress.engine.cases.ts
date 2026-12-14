@@ -216,13 +216,16 @@ beforeAll(async () => {
   void (async () => { for await (const chunk of child.stderr as ReadableStream<Uint8Array>) stderr += new TextDecoder().decode(chunk) })()
   void (async () => { for await (const chunk of child.stdout as ReadableStream<Uint8Array>) stderr += new TextDecoder().decode(chunk) })()
   await preparation
+  // #1877(44009144d9)起测试引擎的全局根是 `<userData>/state/engine`,不再是 `<base>/env/<env>`;与 main 一样先发布启动文档(带渠道),
+  // environmentFromMutableRoot 才按它给出状态根 —— 否则返回 undefined。
+  publishTestBootstrap({ globalRoot: prepared.globalRoot, userData: prepared.userData, registryChannel: "dev" })
   const base = environmentFromMutableRoot(prepared.globalRoot)!
-  siteFile = egressGrantTruthPath(base.casBaseRoot)
-  passFile = egressPassPath(base.casBaseRoot)
+  // #1875 起这两个真源按 userData 的四层布局取路径(egress-grant-records.ts 用 desktopUserDataPath()),不再按状态根。
+  siteFile = egressGrantTruthPath(prepared.userData)
+  passFile = egressPassPath(prepared.userData)
   mkdirSync(dirname(siteFile), { recursive: true })
   writeEgressGrantTruth(siteFile, [], writeLayerFile)
   symlinkSync(siteFile, join(prepared.project, "sites-link"))
-  publishTestBootstrap({ globalRoot: prepared.globalRoot, userData: prepared.userData })
   renewService()
   buildFenceAddon({ out: join(outside, "codepuppy-fence", "codepuppy_fence.node"), buildId: `egress-${process.pid}` })
   const plan = planProcessFence({standaloneConfigDirectory: prepared.config, engineStorage: { ...resolveEngineStoragePaths({ packaged: false, channel: "dev", env: prepared.env, home: (() => prepared.sandbox.home)(), userDataPath: prepared.userData }), database: resolveEngineStoragePaths({ packaged: false, channel: "dev", env: prepared.env, home: (() => prepared.sandbox.home)(), userDataPath: prepared.userData }).database, config: prepared.config },  userDataPath: prepared.userData, sidecarEnv: prepared.env, addon: { packaged: true, resourcesPath: outside, moduleDir: outside, exists: existsSync }, egressProxyPort: proxy.port, carriedWorkspaces: [], engineConfigDirectory: prepared.config, homebrewFence: [], credentialStores: credentialLayout({ userDataPath: prepared.userData }).fence }, {

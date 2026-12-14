@@ -47,8 +47,13 @@ test.skipIf(process.platform !== "darwin")("real engine consumes only the runtim
     expect(existsSync(rendezvous)).toBe(true)
     const connection = JSON.parse(readFileSync(rendezvous, "utf8"))
     const names = JSON.parse(readFileSync(paths.runtimeSnapshot, "utf8")).packages.flatMap((pkg: { entries: { hostName: string; entry: { kind: string } }[] }) => pkg.entries.filter(item => item.entry.kind === "mcp").map(item => item.hostName))
-    const convergence = await createManagedMcpConvergence({ root: () => paths.engine, userDataPath: () => userData, directory: () => connection.directory, awaitServer: async () => connection, credentialsPublished: async () => {} })(names)
-    expect(convergence.map(item => item.status)).toContain("connected")
+    const converge = createManagedMcpConvergence({ root: () => paths.engine, userDataPath: () => userData, directory: () => connection.directory, awaitServer: async () => connection, credentialsPublished: async () => {} })
+    // #2000 F3 (6a7c948ce5): a round no longer waits for the connector it enabled to finish starting, so it may still read
+    // pending. Production runs one round per reload (reload-coordinator.ts) and never re-converges to wait; the engine side
+    // (store.engine.cases.ts) polls /api/mcp read-only until the connector reads connected.
+    const convergence = await converge(names)
+    expect(names.length).toBeGreaterThan(0)
+    for (const name of names) expect(["pending", "connected"]).toContain(convergence.find(item => item.name === name)?.status)
     writeFileSync(rendezvous + ".ack", "ready")
     const [stdout, stderr, code] = await output
 

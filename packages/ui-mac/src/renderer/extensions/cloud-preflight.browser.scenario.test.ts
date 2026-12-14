@@ -74,12 +74,13 @@ function measure(page: Page) {
 const FRAME = {
   // r3 #form-ok / #legacy-ok:卡片四行 25.5、卡片 128、能发提示条 54.5;目录表单与输入框分支在按钮行里(间距 10),
   // 代码审查在按钮行之前(卡片→提示条 8、提示条→按钮 14)。
-  ok: { card: 128, row: 25.5, banner: 54.5 },
+  // 0.3.6(67bc166acd,INT-web-ux-greenfield I-24)产品取消 5 小时额度,卡片去掉那一行:三行,128 − 25.5。
+  ok: { card: 128 - 25.5, row: 25.5, banner: 54.5 },
   // r3 #form-wallet:没有会员两行卡片 77,两行说明的提示条 72.9。
   wallet: { card: 77, row: 25.5, banner: 72.9 },
   // D1(owner 2026-11-13)的新状态:warning、一行说明、没有按钮 —— 与 r3 #form-suspended / #legacy-suspended
-  // 同形,帧实测卡片 128、提示条 54.5,间距同上。
-  uncopied: { card: 128, row: 25.5, banner: 54.5 },
+  // 同形,帧实测卡片 128、提示条 54.5,间距同上;同上去掉 5 小时额度一行(I-24)。
+  uncopied: { card: 128 - 25.5, row: 25.5, banner: 54.5 },
 }
 
 for (const box of ["form", "legacy", "code-review"] as const) {
@@ -209,7 +210,8 @@ for (const theme of ["light", "dark"] as const) {
         near(m.height, 164.5)
         expect(m.rows.slice(0, 4).every((height) => Math.abs(height - 25.5) <= 0.5)).toBe(true)
         near(m.rows[4]!, 36.5)
-        expect(m.pendingFont).toBe(state === "pending" ? "11.5px" : null)
+        // 稿上是 11.5px;#1909(1c5e8bc9a9,ADR-057 唯一令牌源)把 --a-text-xs 定为 12px。
+        expect(m.pendingFont).toBe(state === "pending" ? "12px" : null)
       } finally {
         await page.close()
       }

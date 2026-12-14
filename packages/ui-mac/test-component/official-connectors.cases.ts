@@ -1,6 +1,7 @@
 import { layoutPaths } from "../src/main/user-data-layout"
 import { configureMainEngineStorage, testBootstrap, testLaunchers } from "./codepuppy-bootstrap-fixture"
 import { __resetForkBootstrapsForTests, recordForkBootstrap } from "../src/main/fork-bootstrap"
+import { __resetCodePuppyBootstrapForTests } from "@opencode/util/codepuppy-bootstrap"
 import { writeLayerFile } from "../src/main/layer-file"
 import { testEgressDial } from "./egress-upstream-fixture"
 import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test"
@@ -112,6 +113,9 @@ beforeEach(() => {
   installGenerationFence(iso)
   ledger = packageStoreFixture(join(home, "userData"))
   // `#1889`: main projects DBHub with the Node of the fork's bootstrap (fork-bootstrap.ts); these cases fork no sidecar.
+  // This process plays main, and main never publishes a bootstrap into its own process (only the sidecar does,
+  // sidecar-bootstrap-gate.ts). The store fixture's published sidecar document would otherwise outrank the recorded fork.
+  __resetCodePuppyBootstrapForTests()
   recordForkBootstrap(testBootstrap({ globalRoot: root, userData: join(home, "userData"), launchers: testLaunchers(iso) }))
 })
 afterEach(async () => {

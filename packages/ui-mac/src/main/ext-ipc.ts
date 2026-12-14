@@ -641,12 +641,8 @@ ipcMain.handle("ext-trust-check", (event: IpcMainInvokeEvent, requestedDirectory
     }
     const executable = [...projectExecutableRows(exec, view.withheld), ...installedPackages().filter(pkg => pkg.scope !== "global" && pkg.scope.project === directory).flatMap(pkg => pkg.entries.filter(item => ["mcp", "hook", "lsp", "monitor", "opencode-plugin"].includes(item.entry.kind)).map(item => item.entry.sourceName))]
     // I-47:打开会话时只问可执行物(只有技能的项目不弹框);用户在定制中心卡上点「允许」时,项目里等待同意的本机条目也由同一个框问一次。
-    const rows = executable.length || origin !== "hub-allow"
-      ? executable
-      : projectNativeRows(await nativeSources.rows(directory).catch((error: unknown) => {
-          getLogger().warn(`[req060-trust] native source bindings unreadable: ${error instanceof Error ? error.message : String(error)}`)
-          return []
-        }))
+    const rows = executable.length || origin !== "hub-allow" ? executable
+      : projectNativeRows(await nativeSources.rows(directory).catch((error: unknown) => (getLogger().warn(`[req060-trust] native source bindings unreadable: ${String(error)}`), [])))
     if (!rows.length) return { prompted: false, granted: false }
     const items = rows.join("\n")
     const parent = BrowserWindow.fromWebContents(event.sender) ?? undefined

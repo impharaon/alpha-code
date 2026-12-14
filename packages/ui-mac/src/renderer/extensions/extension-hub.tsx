@@ -665,6 +665,9 @@ export function ExtensionHub(props: {
     }
     return result
   }
+  // I-07: a failed install names the reason the installer (or the IPC call) reported, after the localised sentence.
+  const withReason = (text: string, detail?: string) => (detail ? text + " " + t("codepuppy.ext.sourceFailureDetail", { detail }) : text)
+  const installFailureText = (result: Extract<SourceInstallResult, { ok: false }>) => result.message ?? withReason(t(pluginInstallFailureKey(result.code)), result.detail)
   const runPrepareSource = async (input: PreparePluginSourceInputV1) => {
     if (importBusy()) return
     setImportErr("")
@@ -672,7 +675,7 @@ export function ExtensionHub(props: {
     try {
       const result = await extIpc.preparePluginSource(input)
       if (!result.ok) {
-        if (!result.canceled) setImportErr(t(input.kind === "git" ? "codepuppy.ext.sourceGitFailed" : "codepuppy.ext.sourceFolderFailed") + (result.detail ? " " + t("codepuppy.ext.sourceFailureDetail", { detail: result.detail }) : ""))
+        if (!result.canceled) setImportErr(withReason(t(input.kind === "git" ? "codepuppy.ext.sourceGitFailed" : "codepuppy.ext.sourceFolderFailed"), result.detail))
         return
       }
       if (result.prepared.kind === "marketplace") {
@@ -683,13 +686,13 @@ export function ExtensionHub(props: {
       const installed = await installSourceChoice({ id: result.prepared.candidateId })
       if (!installed) return
       if (!installed.ok) {
-        setImportErr(installed.message ?? t(pluginInstallFailureKey(installed.code)))
+        setImportErr(installFailureText(installed))
         return
       }
       setImportDialog(null)
       flash(t("codepuppy.ext.packageAddedName", { name: installed.displayName }), "success")
-    } catch {
-      setImportErr(t("codepuppy.ext.sourceInstallFailed"))
+    } catch (error) {
+      setImportErr(withReason(t("codepuppy.ext.sourceInstallFailed"), error instanceof Error ? error.message.replace(/^Error invoking remote method '[^']*': (?:Error: )?/, "") : undefined))
     } finally {
       setImportBusy(false)
     }
@@ -747,7 +750,7 @@ export function ExtensionHub(props: {
     try {
       const failure = check.upgrade.kind === "catalog"
         ? await installCatalogPackage(check.upgrade.catalogId).then((result) => !result || result.ok ? undefined : "message" in result && typeof result.message === "string" ? result.message : extensionError(result.reason, "codepuppy.ext.error.installPackage"))
-        : await installSourceChoice({ id: check.upgrade.candidateId }).then((result) => !result || result.ok ? undefined : result.message ?? t(pluginInstallFailureKey(result.code)))
+        : await installSourceChoice({ id: check.upgrade.candidateId }).then((result) => !result || result.ok ? undefined : installFailureText(result))
       if (failure) {
         setPackErr((prev) => ({ ...prev, [packageId]: failure }))
         return

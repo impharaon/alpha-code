@@ -1170,6 +1170,23 @@ function relevance(name: string, display: string, description: string, query: st
   if (names.some((value) => value.includes(target))) return 2
   return description.toLowerCase().includes(target) ? 1 : 0
 }
+/**
+ * I-07: a GitHub plugin address as a person pastes it — `owner/repo`, `https://github.com/owner/repo[.git]`, either with
+ * `#<branch|tag|commit>`, or `…/tree/<ref>[/<subdirectory>]`. Anything else is not a GitHub address (undefined).
+ */
+export function parseGitHubSource(text: string): { repository: string; ref: string; path: string } | undefined {
+  const value = text.trim()
+  const hash = value.indexOf("#")
+  const address = hash < 0 ? value : value.slice(0, hash)
+  const named = hash < 0 ? undefined : value.slice(hash + 1)
+  if (named !== undefined && !/^(?!-)(?!.*\.\.)[\w.-]+(?:\/[\w.-]+)*$/.test(named)) return
+  const url = URL.parse(/^[\w.-]+\/[\w.-]+$/.test(address) ? "https://github.com/" + address : address)
+  if (!url || url.protocol !== "https:" || url.hostname !== "github.com" || url.username || url.password || url.port || url.search) return
+  const parts = url.pathname.split("/").filter(Boolean)
+  if (parts.length > 2 && (parts[2] !== "tree" || !parts[3] || named !== undefined)) return
+  const repository = githubRepository("https://github.com/" + parts.slice(0, 2).join("/"))
+  return repository && parts.length >= 2 ? { repository, ref: parts[3] ?? named ?? "HEAD", path: parts.slice(4).join("/") } : undefined
+}
 function githubRepository(value: string): string | undefined {
   const url = URL.parse(value)
   if (!url || url.protocol !== "https:" || url.hostname !== "github.com" || url.username || url.password || url.port || url.search || url.hash) return

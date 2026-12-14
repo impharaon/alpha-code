@@ -9,7 +9,7 @@ test("real extension IPC preserves installation behavior and exposes degraded re
   try {
     const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited])
     expect(code, stdout + stderr).toBe(0)
-    expect(stdout + stderr).toMatch(/\b34 pass\b/)
+    expect(stdout + stderr).toMatch(/\b35 pass\b/)
     expect(stdout + stderr).toMatch(/\b0 fail\b/)
   } finally { clearTimeout(timer) }
 }, 65000)

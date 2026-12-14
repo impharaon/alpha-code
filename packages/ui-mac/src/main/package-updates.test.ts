@@ -1,5 +1,5 @@
 import { expect, mock, spyOn, test } from "bun:test"
-import { cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fixtureCommit, fixtureRoot } from "../../test-fixtures/plugin-helper/fixture"
@@ -157,4 +157,46 @@ test("repeated Git and marketplace update checks refetch mutable refs and retain
   for (const ref of ["HEAD", "refs/heads/main"]) expect(fetched.filter(url => url === `https://codeload.github.com/obra/superpowers/tar.gz/${ref}`)).toHaveLength(2)
   expect(fetched.filter(url => url === `https://codeload.github.com/obra/superpowers/tar.gz/${tree.commit}`)).toHaveLength(1)
   expect(fetched.filter(url => url === "https://codeload.github.com/anthropics/claude-plugins-official/tar.gz/HEAD")).toHaveLength(2)
+})
+
+// I-07:装的是 Git 仓库里的一个插件,而该仓库同时用 marketplace 清单列出多个插件 —— 按插件键(包 ID local:<键>)找回那一个。
+test("a Git package whose repository lists several plugins in a marketplace manifest is found again by its plugin key", async () => {
+  const head = fetchLatest({ "https://codeload.github.com/anthropics/claude-plugins-official/tar.gz/HEAD": "https://codeload.github.com/anthropics/claude-plugins-official/tar.gz/refs/heads/main" })
+  const git = (commit: string): PackageSourceV1 => ({ kind: "git", repository: "https://github.com/anthropics/claude-plugins-official", commit, path: "" })
+  const h = checker([graphOf("local:frontend-design", git("b".repeat(40)))], head)
+  const [update] = await h.check()
+  expect(update).toMatchObject({ status: "available", installed: "b".repeat(12), latest: fixtureCommit.slice(0, 12), upgrade: { kind: "candidate" } })
+  if (update?.status !== "available" || update.upgrade.kind !== "candidate") throw Error("expected an available candidate update")
+  const converted = await h.sources.convertCandidate(update.upgrade.candidateId)
+  expect(converted.ok && converted.package.name).toBe("frontend-design")
+  expect(await checker([graphOf("local:frontend-design", git(fixtureCommit))], head).check()).toMatchObject([{ status: "current" }])
+})
+
+test("a local folder marketplace entry is behind after its own plugin changed on disk, and the upgrade candidate carries the new content", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "update-local-market-"))
+  try {
+    for (const name of ["frontend-design", "design-notes"]) cpSync(join(fixtureRoot, "plugins/frontend-design"), join(directory, "plugins", name), { recursive: true })
+    writeFileSync(join(directory, "plugins/design-notes/.claude-plugin/plugin.json"), JSON.stringify({ name: "design-notes", description: "notes" }))
+    mkdirSync(join(directory, ".claude-plugin"), { recursive: true })
+    writeFileSync(join(directory, ".claude-plugin/marketplace.json"), JSON.stringify({ name: "mine", owner: { name: "me" }, plugins: [
+      { name: "frontend-design", source: "./plugins/frontend-design", description: "design" },
+      { name: "design-notes", source: "./plugins/design-notes", description: "notes" },
+    ] }))
+    const probe = createPluginSources({ catalog: async () => [], fetch: fixtureFetch })
+    const prepared = await probe.prepareCapture(await probe.captureFolder(directory))
+    if (prepared.kind !== "marketplace") throw Error("expected a marketplace")
+    const installed = await probe.convertCandidate(prepared.entries.find(entry => entry.pluginKey === "design-notes")!.id)
+    if (!installed.ok) throw Error("fixture must convert")
+    const graph = graphOf("local:design-notes", { kind: "local-folder", path: directory }, pluginContentDigest(installed.package))
+    expect(await checker([graph], fixtureFetch).check()).toMatchObject([{ status: "current" }])
+    writeFileSync(join(directory, "plugins/frontend-design/added-elsewhere.md"), "# other plugin\n")
+    expect(await checker([graph], fixtureFetch).check()).toMatchObject([{ status: "current" }])
+    writeFileSync(join(directory, "plugins/design-notes/added-after-install.md"), "# new\n")
+    const h = checker([graph], fixtureFetch)
+    const [update] = await h.check()
+    if (update?.status !== "available" || update.upgrade.kind !== "candidate") throw Error("expected an available candidate update")
+    const next = await h.sources.convertCandidate(update.upgrade.candidateId)
+    expect(next.ok && next.package.name).toBe("design-notes")
+    expect(next.ok && pluginContentDigest(next.package)).not.toBe(pluginContentDigest(installed.package))
+  } finally { rmSync(directory, { recursive: true, force: true }) }
 })

@@ -116,7 +116,7 @@ import { accountSignInNeeded } from "../shared/package-admission"
 
 import { createPackageUpdateChecker } from "./package-updates"
 import { missingPackagePrograms } from "./package-preflight"
-import { candidateRuntime, createPluginSources, installedPackageIdentity, suggestPluginVersion, type PreparePluginSourceResultV1 } from "./plugin-sources"
+import { candidateRuntime, createPluginSources, installedPackageIdentity, parseGitHubSource, suggestPluginVersion, type PreparePluginSourceResultV1 } from "./plugin-sources"
 import { locateCommandSource } from "./plugin-command-source"
 import { locatedFiles } from "./plugin-command-fence"
 import { capturedPluginAdmission, createSourceInstaller, installCatalogFromSource, installedConnectorDeclaration } from "./install-from-source"
@@ -793,8 +793,9 @@ const preparePluginSource = async (input: unknown): Promise<PreparePluginSourceR
     if (raw.kind !== "git" || typeof raw.url !== "string" || !Object.keys(raw).every(key => key === "kind" || key === "url"))
       return { ok: false, detail: "Invalid source selection" }
     try {
-      const url = new URL(raw.url)
-      if (url.hostname !== "github.com") {
+      const github = parseGitHubSource(raw.url)
+      if (github) return { ok: true, prepared: await pluginSources.prepareCapture(await pluginSources.captureGit(github.repository, github.ref, github.path)) }
+      if (URL.parse(raw.url)?.hostname !== "github.com") {
         if (!validGitUrl(raw.url)) return { ok: false, detail: "This address is not a supported Git repository" }
         const cloned = await cloneSkillGitToTmp(raw.url)
         if (!cloned.ok) return { ok: false, detail: sourceFailureDetail(new Error(cloned.reason), "Git source preparation failed: the source could not be read as a plugin package or marketplace") }
@@ -806,12 +807,7 @@ const preparePluginSource = async (input: unknown): Promise<PreparePluginSourceR
           return { ok: true, prepared: await pluginSources.prepareCapture({ ...folder, source: { kind: "git", locator: raw.url as string, repository: raw.url as string, commit, pluginPath: "" } }) }
         } finally { cloned.cleanup() }
       }
-      const parts = url.pathname.replace(/\/$/, "").split("/").filter(Boolean)
-      if (url.protocol !== "https:" || url.hostname !== "github.com" || url.username || url.password || url.search || url.hash || parts.length < 2 || (parts.length > 2 && (parts[2] !== "tree" || !parts[3])))
-        return { ok: false, detail: "This address is not a supported Git repository" }
-      const repository = "https://github.com/" + parts.slice(0, 2).join("/").replace(/\.git$/, "")
-      const capture = await pluginSources.captureGit(repository, parts[3] ?? "HEAD", parts.slice(4).join("/"))
-      return { ok: true, prepared: await pluginSources.prepareCapture(capture) }
+      return { ok: false, detail: "This address is not a supported Git repository" }
     } catch (error) {
       return { ok: false, detail: sourceFailureDetail(error, "Git source preparation failed: the source could not be read as a plugin package or marketplace") }
     }

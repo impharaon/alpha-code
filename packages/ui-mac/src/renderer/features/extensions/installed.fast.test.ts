@@ -205,9 +205,15 @@ describe("packageEntityCards / 四频道条目卡", () => {
     expect(["codepuppy-ask", "codepuppy-readonly", "codepuppy-unsandboxed", "codepuppy-automation", "codepuppy-automation-standard", "build", "explore", "analyst"].filter((name) => !isInternalAgent(name))).toEqual(["build", "explore", "analyst"])
   })
 
-  test("推荐组只放组件全落在这一页的目录包;混合包只在扩展包频道", () => {
-    const view = (kinds: string[]) => ({ components: kinds.map((kind, index) => ({ componentId: `${kind}:${index}`, kind: kind as never, role: index === 0 ? "root" : "leaf", required: true, included: true, skipReasonCode: null })) }) as Pick<CatalogPackageViewV1, "components">
-    expect(recommendedOnPage(view(["skill", "skill"]), "skills")).toBe(true)
+  test("连接器 / 技能 / 助手频道只推荐单组件的目录包;多组件包(哪怕全是技能)与混合包只在扩展包频道", () => {
+    const view = (kinds: string[], skipped = 0) => ({ components: kinds.map((kind, index) => ({ componentId: `${kind}:${index}`, kind: kind as never, role: index === 0 ? "root" : "leaf", required: true, included: index < kinds.length - skipped, skipReasonCode: null })) }) as Pick<CatalogPackageViewV1, "components">
+    expect(recommendedOnPage(view(["skill"]), "skills")).toBe(true)
+    expect(recommendedOnPage(view(["skill", "skill"]), "skills")).toBe(false)
+    expect(recommendedOnPage(view(["skill", "skill"]), "packages")).toBe(true)
+    expect(recommendedOnPage(view(["agent", "agent", "agent"]), "agents")).toBe(false)
+    expect(recommendedOnPage(view(["mcp", "mcp"]), "connectors")).toBe(false)
+    // 只计入会装的组件:跳过一个之后只剩一个技能 ⇒ 是单个技能
+    expect(recommendedOnPage(view(["skill", "skill"], 1), "skills")).toBe(true)
     expect(recommendedOnPage(view(["mcp", "skill"]), "skills")).toBe(false)
     expect(recommendedOnPage(view(["mcp", "skill"]), "connectors")).toBe(false)
     expect(recommendedOnPage(view(["mcp", "skill"]), "packages")).toBe(true)

@@ -3214,3 +3214,75 @@ test("0.3.7 r2 详情页的只读权限与扩展包详情可改的权限下拉�
   expect(css("extensions/extension-hub.css")).toMatch(/\.package-tool-permission \.ui-select \{[^}]*width: 128px/)
   expect(css("extensions/extension-hub.css")).toMatch(/\.codepuppy-ext-kit-act \{[^}]*min-width: 72px/)
 })
+
+test("0.3.7 r2 预载技能在别的包里或是本机文件:点那一行打开它自己的技能详情;哪儿都找不到的不给打开", async () => {
+  reset()
+  await financeFixture()
+  // 助手预载三个技能:本包的 filing、另一个已装包里的 drafting、本机文件里的 review-pr,外加一个哪儿都没有的 ghost。
+  const analyst = (entityRows[0] as { entries: { entry: { invocation: { preloadSkills: string[] } } }[] }).entries[1]!.entry
+  analyst.invocation.preloadSkills = ["filing", "drafting", "review-pr", "ghost"]
+  installedPackages = [...installedPackages, {
+    packageId: "package:writing", installedGraphDigest: "sha256:" + "e".repeat(64), displayName: "写作", rootComponentName: "bundle--global--package:writing",
+    version: "1.0.0", origin: "catalog", desiredState: "enabled",
+    components: [
+      { componentId: "package:writing", kind: "bundle", name: "bundle--global--package:writing", required: true, desiredState: "enabled" },
+      { componentId: "w1", kind: "skill", name: "drafting", required: true, desiredState: "enabled" },
+    ],
+  }]
+  const skill = `${nativeHome}/.claude/skills/review-pr/SKILL.md`
+  await nativeFixture()
+  await nativeMain!.sync("/work/any", [{ file: skill, kind: "skill", entry: "review-pr", active: true }])
+  mount("agents")
+  const card = () => q('[data-group="installed"] [data-entity-card="agent"][data-entity-name="analyst"]')
+  await waitFor(() => expect(card()).toBeInstanceOf(HTMLElement))
+  const openAgent = async () => {
+    click(card())
+    await waitFor(() => expect(q('[data-entity-detail="agent"] [data-entity-body="agent"]')).toBeInstanceOf(HTMLElement))
+    await selectTab(q('[data-entity-detail="agent"]')!, "预载技能")
+    await waitFor(() => expect(q("[data-entity-skill='drafting']")).toBeInstanceOf(HTMLElement))
+  }
+  await openAgent()
+  // 能打开的三行带打开动作;ghost 不可点。
+  expect(qa("[data-entity-skill][data-entity-skill-open]").map((node) => node.getAttribute("data-entity-skill"))).toEqual(["filing", "drafting", "review-pr"])
+  expect(q("[data-entity-skill='ghost'] .ui-dir-hit")).toBeNull()
+  // 别的包里的技能:引用指向那个包(不是助手自己的包)。
+  click(q("[data-entity-skill='drafting'] .ui-dir-hit"))
+  await waitFor(() => expect(calls.entityDetail.at(-1)).toEqual({ source: "package", kind: "skill", packageId: "package:writing", scopeKey: "", name: "drafting" }))
+  click(q("[data-entity-back]"))
+  await waitFor(() => expect(card()).toBeInstanceOf(HTMLElement))
+  // 本机文件里的技能:引用指向那份文件。
+  await openAgent()
+  click(q("[data-entity-skill='review-pr'] .ui-dir-hit"))
+  await waitFor(() => expect(calls.entityDetail.at(-1)).toEqual({ source: "native", kind: "skill", file: skill, entry: "review-pr" }))
+})
+
+test("0.3.7 r2 含不止一个技能的目录包是整个扩展包:技能频道的推荐与页内搜索都不出整包卡,只在「扩展包」频道出现", async () => {
+  reset()
+  const manifests = catalogFixture().usable.map((item) => item.manifest)
+  const views = await Promise.all(["skill:conventional-commits", "bundle:design"].map((id) => evaluatePackageForHost(manifests.find((manifest) => manifest.id === id)!)))
+  const design = manifests.find((manifest) => manifest.id === "bundle:design")!
+  const previousCatalog = remoteCatalog
+  remoteCatalog = { source: "remote", catalog: { version: "hub-multi-skill", entries: [], packages: views } }
+  const previousSearch = window.api.ext.sourcesSearch
+  Object.assign(window.api.ext, { sourcesSearch: async (query: string) => ({ searchId: "page-search", query, sources: [], candidates: [] }) })
+  const cards = () => qa("[data-package-card]").map((card) => card.getAttribute("data-package-card"))
+  try {
+    mount("skills")
+    await waitFor(() => expect(cards()).toEqual(["skill:conventional-commits"]))
+    expect(q('[data-package-card="bundle:design"]')).toBeNull()
+    const input = q<HTMLInputElement>('input[type="search"]')!
+    input.value = design.presentation!.displayName!
+    input.dispatchEvent(new Event("input", { bubbles: true }))
+    // 进入搜索态(列表换成搜索结果);本页搜索结果里没有这张整包卡 —— 它不是单个技能。
+    await waitFor(() => expect(q('[data-group-id="recommended"]')).toBeNull())
+    await flush()
+    expect(q("[data-page-search-results] [data-package-card='bundle:design']")).toBeNull()
+    input.value = ""
+    input.dispatchEvent(new Event("input", { bubbles: true }))
+    click(q('[data-tab="packages"]'))
+    await waitFor(() => expect(cards()).toEqual(["skill:conventional-commits", "bundle:design"]))
+  } finally {
+    remoteCatalog = previousCatalog
+    Object.assign(window.api.ext, { sourcesSearch: previousSearch })
+  }
+})

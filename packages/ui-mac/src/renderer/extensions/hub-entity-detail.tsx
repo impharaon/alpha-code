@@ -81,7 +81,8 @@ export function HubEntityDetail(props: {
   /** 来自扩展包的条目:点来源回到那个扩展包的详情。 */
   onOpenPackage?: () => void
   /** 预载技能的一行:打开那个技能的详情;没有就不可点。 */
-  onOpenSkill?: (name: string) => void
+  /** 预载技能行:能打开那个技能的详情就给一个打开动作,找不到就不给(行不可点)。 */
+  openSkill?: (name: string) => (() => void) | undefined
   /** 扩展包在界面上的名字(与频道卡片、扩展包详情页头同一个);缺席用 main 给的名字。 */
   packageName?: string
   /** 连接器服务名 → 用户认得的名字(状态投影里的展示名)。 */
@@ -172,13 +173,13 @@ export function HubEntityDetail(props: {
             <CatalogCard label="预载技能" columns={1}>
               <For each={value.preloadSkills}>
                 {(skill) => (
-                  <span data-entity-skill={skill.name}>
+                  <span data-entity-skill={skill.name} data-entity-skill-open={props.openSkill?.(skill.name) ? "" : undefined}>
                     <DirectoryRow
                       name={skill.displayName}
                       description={skill.displayName === skill.name ? undefined : skill.name}
                       lead={<span class="codepuppy-ext-kit-ic"><Icon name="book" size={16} /></span>}
-                      onOpen={props.onOpenSkill ? () => props.onOpenSkill!(skill.name) : undefined}
-                      action={props.onOpenSkill ? <Icon name="chevron-right" size={14} /> : undefined}
+                      onOpen={props.openSkill?.(skill.name)}
+                      action={props.openSkill?.(skill.name) ? <Icon name="chevron-right" size={14} /> : undefined}
                     />
                   </span>
                 )}

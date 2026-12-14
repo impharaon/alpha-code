@@ -186,9 +186,12 @@ export function isInternalAgent(name: string): boolean {
   return name === "codepuppy-ask" || name === "codepuppy-readonly" || name === "codepuppy-unsandboxed" || name.startsWith("codepuppy-automation")
 }
 
-/** 某一页可推荐的目录包:组件只落在这一页的(混合包只在「扩展包」频道出现)。 */
+/**
+ * 某一页可推荐的目录包:连接器 / 技能 / 助手频道只列单个条目 —— 只含一个组件、且落在这一页的包;
+ * 含不止一个组件的包(哪怕全是技能)是整个扩展包,只在「扩展包」频道出现。
+ */
 export function recommendedOnPage(view: Pick<CatalogPackageViewV1, "components">, page: HubSection): boolean {
   if (page === "packages") return true
   const sections = catalogPackageSections(view)
-  return sections.length === 1 && sections[0] === page
+  return view.components.filter((component) => component.included).length === 1 && sections.length === 1 && sections[0] === page
 }

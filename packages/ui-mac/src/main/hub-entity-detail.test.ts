@@ -5,7 +5,8 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import type { EntryV2 } from "@codepuppy/kernel"
-import { decodeHubEntityRef, packageEntityDetail } from "./hub-entity-detail"
+import { decodeHubEntityRef, nativeEntityDetail, packageEntityDetail } from "./hub-entity-detail"
+import type { NativeSourceRowV1 } from "../shared/native-source-view"
 
 const roots: string[] = []
 afterEach(() => { for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }) })
@@ -74,4 +75,72 @@ test("renderer refs decode strictly", () => {
   expect(decodeHubEntityRef({ source: "native", kind: "plugin", file: "/x/a.js", entry: "a" })).toBeUndefined()
   expect(decodeHubEntityRef({ source: "package", kind: "skill", packageId: "p", name: "a" })).toBeUndefined()
   expect(decodeHubEntityRef(null)).toBeUndefined()
+})
+
+const nativeRow = (file: string, kind: "skill" | "agent", entry: string) =>
+  ({ file, kind, entry, scope: "global", directoryLabel: "~", desiredState: "enabled", removed: false, applying: false }) as unknown as NativeSourceRowV1
+const tmp = () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "hub-native-")))
+  roots.push(root)
+  return root
+}
+
+test("bundled files: a link out of the skill directory lists nothing outside it, a link cycle stops, nothing is silently capped", () => {
+  const root = tmp()
+  const outside = path.join(root, "outside")
+  fs.mkdirSync(path.join(outside, "secrets"), { recursive: true })
+  fs.writeFileSync(path.join(outside, "id_rsa"), "PRIVATE")
+  fs.writeFileSync(path.join(outside, "secrets/token.txt"), "TOKEN")
+  const skill = path.join(root, "skills/filing")
+  fs.mkdirSync(path.join(skill, "deep/a/b/c/d/e/f/g"), { recursive: true })
+  fs.writeFileSync(path.join(skill, "SKILL.md"), "---\nname: filing\n---\nbody\n")
+  fs.writeFileSync(path.join(skill, "deep/a/b/c/d/e/f/g/leaf.txt"), "x")
+  for (let i = 0; i < 205; i++) fs.writeFileSync(path.join(skill, `f${String(i).padStart(3, "0")}.txt`), "y")
+  fs.symlinkSync(path.join(outside, "id_rsa"), path.join(skill, "key"))
+  fs.symlinkSync(path.join(outside, "secrets"), path.join(skill, "linked"))
+  fs.symlinkSync(skill, path.join(skill, "deep/loop"))
+  const result = nativeEntityDetail(nativeRow(path.join(skill, "SKILL.md"), "skill", "filing"))
+  expect(result.ok).toBe(true)
+  if (!result.ok) return
+  const listed = result.detail.bundledFiles.map((file) => file.path)
+  expect(listed.some((name) => name.startsWith("key") || name.startsWith("linked") || name.includes("loop"))).toBe(false)
+  expect(listed).toContain("deep/a/b/c/d/e/f/g/leaf.txt")
+  expect(listed.filter((name) => /^f\d{3}\.txt$/.test(name))).toHaveLength(205)
+})
+
+test("native detail reads the whole file (no 256 KiB cut) and projects OpenCode 2 permissions and nested permission objects", () => {
+  const root = tmp()
+  const agent = path.join(root, "agents/reviewer.md")
+  fs.mkdirSync(path.dirname(agent), { recursive: true })
+  const tail = "末尾一句"
+  fs.writeFileSync(agent, [
+    "---",
+    "description: 审代码",
+    "permissions:",
+    "  - action: edit",
+    '    resource: "*"',
+    "    effect: deny",
+    "  - action: bash",
+    '    resource: "git diff*"',
+    "    effect: allow",
+    "permission:",
+    "  bash:",
+    '    "*": ask',
+    '    "git status*": allow',
+    "  webfetch: deny",
+    "---",
+    "x".repeat(300 * 1024) + tail,
+    "",
+  ].join("\n"))
+  const result = nativeEntityDetail(nativeRow(agent, "agent", "reviewer"))
+  expect(result.ok).toBe(true)
+  if (!result.ok) return
+  expect(result.detail.body.endsWith(tail + "\n")).toBe(true)
+  expect(result.detail.rules).toEqual([
+    { tool: "bash", rule: "ask" },
+    { tool: "bash", pattern: "git status*", rule: "allow" },
+    { tool: "webfetch", rule: "deny" },
+    { tool: "edit", rule: "deny" },
+    { tool: "bash", pattern: "git diff*", rule: "allow" },
+  ])
 })

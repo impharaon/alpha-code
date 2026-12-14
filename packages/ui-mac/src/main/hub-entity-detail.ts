@@ -2,7 +2,7 @@
 // 从文件头补一句用途。只读包账本里的条目或调用方已核对过的账本绑定文件;不执行、不改任何文件。
 // 正文:包条目取 `pluginInstructionDefinition(entry.instruction).body`(助手在引擎里的 system 是空串,不能从引擎读),
 // 渲染时路径绑定写回占位、密钥只留 `{secret:名}`;本机 .md 去掉文件头,配置文件里声明的条目取它的 system / prompt / template。
-import { closeSync, fstatSync, openSync, readSync, readdirSync, realpathSync, statSync } from "node:fs"
+import { closeSync, fstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync } from "node:fs"
 import { basename, dirname, join, relative, sep } from "node:path"
 import { pluginInstructionDefinition, pluginToolRules, renderPluginText, type EntryV2, type Invocation, type ModelHint, type ToolRule } from "@codepuppy/kernel"
 import { parseMarkdown } from "@codepuppy/kernel/markdown"
@@ -10,10 +10,8 @@ import { parseJsonc } from "@codepuppy/kernel/parsers"
 import type { HubEntityDetailResultV1, HubEntityDetailV1, HubEntityRefV1, HubEntityToolRuleV1 } from "../shared/hub-entity-detail"
 import type { NativeSourceRowV1 } from "../shared/native-source-view"
 
-const MAX_DOCUMENT_BYTES = 256 * 1024
+/** 只给列表卡片读文件头那一段用;详情读整份文件、列全部附带文件,不截断。 */
 const MAX_HEADER_BYTES = 16 * 1024
-const MAX_BUNDLED_FILES = 200
-const MAX_BUNDLED_DEPTH = 6
 
 type PackageRow = {
   manifest: { id: string; name: string; presentation?: { displayName?: string; locales?: Partial<Record<string, { displayName: string }>> } }
@@ -80,8 +78,12 @@ export function packageEntityDetail(ref: Extract<HubEntityRefV1, { source: "pack
 /** 账本绑定过、调用方核对过可见的本机文件:.md 去掉文件头;配置文件里声明的条目读它的字段。 */
 export function nativeEntityDetail(row: NativeSourceRowV1): HubEntityDetailResultV1 {
   if (row.kind !== "skill" && row.kind !== "command" && row.kind !== "agent") return { ok: false, reason: "not-found" }
-  const text = boundedRead(row.file, MAX_DOCUMENT_BYTES)
-  if (text === undefined) return { ok: false, reason: "unreadable" }
+  let text: string
+  try {
+    text = readFileSync(row.file, "utf8")
+  } catch {
+    return { ok: false, reason: "unreadable" }
+  }
   const kind = row.kind === "agent" ? "agent" : "skill"
   const declared = row.file.endsWith(".md") ? markdownFields(text) : documentFields(text, row.kind, row.entry)
   if (!declared) return { ok: false, reason: "unreadable" }
@@ -172,7 +174,8 @@ function nativeAgentFacts(data: Record<string, unknown>): Pick<HubEntityDetailV1
 
 /**
  * 本机文件里的工具规则:Claude 的 allowed-tools / disallowed-tools / tools(只列出能用 ⇒ 每次询问)/ disallowedTools,
- * OpenCode 的 permission(工具 → allow / ask / deny)与 tools(工具 → 开 / 关)。读不懂的值不列。
+ * OpenCode 的 permission(工具 → allow / ask / deny,或工具 → { 模式 → allow / ask / deny })与 tools(工具 → 开 / 关),
+ * 以及 OpenCode 2 的 permissions([{ action, resource?, effect }],resource 为 `*` 即整个工具)。读不懂的值不列。
  */
 function nativeRules(data: Record<string, unknown>): HubEntityToolRuleV1[] {
   const parsed = (value: unknown) => pluginToolRules(value, () => {})
@@ -181,9 +184,19 @@ function nativeRules(data: Record<string, unknown>): HubEntityToolRuleV1[] {
     ...(isRecord(data.tools) ? [] : parsed(data.tools).map((rule) => ({ ...rule, rule: "ask" as const }))),
     ...parsed(data["disallowed-tools"] ?? data.disallowedTools).map((rule) => ({ ...rule, rule: "deny" as const })),
   ]
+  const verdict = (value: unknown): value is HubEntityToolRuleV1["rule"] => value === "allow" || value === "ask" || value === "deny"
   if (isRecord(data.permission))
-    for (const [tool, value] of Object.entries(data.permission))
-      if (value === "allow" || value === "ask" || value === "deny") rules.push({ tool, rule: value })
+    for (const [tool, value] of Object.entries(data.permission)) {
+      if (verdict(value)) rules.push({ tool, rule: value })
+      else if (isRecord(value))
+        for (const [pattern, rule] of Object.entries(value)) if (verdict(rule)) rules.push({ tool, ...(pattern === "*" ? {} : { pattern }), rule })
+    }
+  if (Array.isArray(data.permissions))
+    for (const item of data.permissions)
+      if (isRecord(item) && typeof item.action === "string" && item.action && verdict(item.effect)) {
+        const pattern = typeof item.resource === "string" && item.resource && item.resource !== "*" ? item.resource : undefined
+        rules.push({ tool: item.action, ...(pattern ? { pattern } : {}), rule: item.effect })
+      }
   if (isRecord(data.tools))
     for (const [tool, value] of Object.entries(data.tools))
       if (typeof value === "boolean" && !rules.some((rule) => rule.tool === tool)) rules.push({ tool, rule: value ? "ask" : "deny" })
@@ -211,7 +224,7 @@ function documentFields(text: string, kind: "skill" | "command" | "agent", entry
   return { data: item, body }
 }
 
-/** 技能目录里的文件(不含 SKILL.md 本身):真实路径必须在 `boundary` 里,数量与深度有上限。 */
+/** 技能目录里的文件(不含 SKILL.md 本身):每一项的真实路径都必须在 `boundary` 里(指到外面的链接不列),走过的目录不再走(链接成环也会停)。 */
 function bundledFiles(directory: string, boundary: string, skip: string): { path: string; bytes: number }[] {
   let root: string
   let limit: string
@@ -223,8 +236,8 @@ function bundledFiles(directory: string, boundary: string, skip: string): { path
   }
   if (root !== limit && !root.startsWith(limit + sep)) return []
   const found: { path: string; bytes: number }[] = []
+  const visited = new Set<string>([root])
   const walk = (current: string, depth: number) => {
-    if (depth > MAX_BUNDLED_DEPTH || found.length >= MAX_BUNDLED_FILES) return
     let names: string[]
     try {
       names = readdirSync(current).sort()
@@ -232,17 +245,23 @@ function bundledFiles(directory: string, boundary: string, skip: string): { path
       return
     }
     for (const name of names) {
-      if (found.length >= MAX_BUNDLED_FILES) return
       if (name.startsWith(".") || name === "node_modules") continue
       const full = join(current, name)
       if (depth === 0 && name === skip) continue
+      let real: string
       let info: ReturnType<typeof statSync>
       try {
-        info = statSync(full)
+        real = realpathSync(full)
+        info = statSync(real)
       } catch {
         continue
       }
-      if (info.isDirectory()) walk(full, depth + 1)
+      if (real !== limit && !real.startsWith(limit + sep)) continue
+      if (info.isDirectory()) {
+        if (visited.has(real)) continue
+        visited.add(real)
+        walk(full, depth + 1)
+      }
       else if (info.isFile()) found.push({ path: relative(root, full).split(sep).join("/"), bytes: info.size })
     }
   }

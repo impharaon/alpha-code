@@ -75,7 +75,7 @@ import type { AuthorizationConfirmationWire, CapabilityDiffWire } from "../../sh
 import type { Catalog, CatalogEntry, InstalledState } from "./catalog-types"
 import type { AuthState, InstallReceipt, InstallReceiptType, InstalledPackageV1 } from "../../preload/types"
 import { hubNavigation, hubSection, installedRowKey, setHubSection, takeHubLocateTarget, takePackageManagementRequest, type HubSection, type PackageManagementTarget } from "./ext-hub-state"
-import { catalogPackageSections, findManagedPackage, isInternalAgent, isMultiComponentPackage, packageEntityCards, packageLabel, packageOwnerKey, packageOwners, packageScopeOf, packageSections, provenanceLabel, recommendedOnPage, sectionOfType, type PackageEntityCard } from "../features/extensions"
+import { findManagedPackage, isInternalAgent, isMultiComponentPackage, packageEntityCards, packageLabel, packageOwnerKey, packageOwners, packageScopeOf, packageSections, provenanceLabel, recommendedOnPage, sectionOfType, type PackageEntityCard } from "../features/extensions"
 import { HubEntityDetail } from "./hub-entity-detail"
 import type { HubEntityRefV1 } from "../../shared/hub-entity-detail"
 import { sidebarCollapsed } from "../sidebar/sidebar-state"
@@ -1048,9 +1048,9 @@ export function ExtensionHub(props: {
     return CAT_ORDER.filter((c) => map.has(c)).map((c) => ({ cat: c as string, items: map.get(c)! }))
   }
   const packageIsInstalled = (view: CatalogPackageViewV1) => { const state = installedPackages(); return (state?.ok && state.packages.some((pack) => pack.packageId === view.catalogId)) || ext.isInstalled(view) }
-  // #1992:可添加的扩展包按组件种类分到各页 —— 纯技能包在技能页、纯助手包在助手页,混合包出现在它组件落到的每一页。
+  // 0.3.7 r2:连接器 / 技能 / 助手频道(推荐、页内搜索)只放单组件的目录包;含不止一个组件的包只在「扩展包」频道。
   const browsableKitPackages = createMemo(() => installablePackages().filter((view) => !view.cloud && !packageIsInstalled(view) && matchesPackage(view)))
-  const browsablePackagesOn = (page: HubSection) => (page === "packages" ? browsableKitPackages() : browsableKitPackages().filter((view) => catalogPackageSections(view).includes(page)))
+  const browsablePackagesOn = (page: HubSection) => browsableKitPackages().filter((view) => recommendedOnPage(view, page))
   const browsablePackages = createMemo(() => browsablePackagesOn("connectors"))
   const browsableAgentPackages = createMemo(() => browsablePackagesOn("agents"))
   // 技能页「推荐」:目录条目与扩展包按同一份目录分类成组,一个分类只出一个组头。
@@ -2725,13 +2725,25 @@ export function ExtensionHub(props: {
       if (!pack()) return undefined
       return <MoreMenu id={`entity-package:${ref.source === "package" ? ref.packageId : ""}`} label="更多操作" items={[{ key: "package", label: "查看所属扩展包", onSelect: openPackage }]} />
     }
-    const openSkill = (name: string) => {
-      if (ref.source === "package") return setEntity({ ref: { ...ref, kind: "skill", name }, fromPackage: cp.current.fromPackage })
-      const row = nativeAll().find((item) => item.kind === "skill" && item.entry === name && !item.removed)
+    // 预载技能可以在别的包里或是本机文件(plugin-package-invocation 允许跨包):先找本包,再找可见的已装包,再找本机条目。
+    const isSkill = (kind: string) => kind === "skill" || kind === "command"
+    const skillTarget = (name: string): { ref: HubEntityRefV1; fromPackage?: boolean } | undefined => {
+      const own = pack()
+      if (ref.source === "package" && own?.components.some((item) => isSkill(item.kind) && item.name === name))
+        return { ref: { source: "package", kind: "skill", packageId: ref.packageId, scopeKey: ref.scopeKey, name }, fromPackage: cp.current.fromPackage }
+      const state = installedPackages()
+      const owner = state?.ok
+        ? state.packages.find((item) => (!item.effect || item.effect.projectPath === projectDir()) && item.components.some((c) => isSkill(c.kind) && c.name === name))
+        : undefined
+      if (owner) return { ref: { source: "package", kind: "skill", packageId: owner.packageId, scopeKey: owner.effect?.projectPathHash ?? "", name } }
+      const row = nativeAll().find((item) => isSkill(item.kind) && item.entry === name && !item.removed)
       const target = row ? nativeRef(row) : undefined
-      if (target) setEntity({ ref: target })
+      return target ? { ref: target } : undefined
     }
-    const canOpenSkill = () => ref.source === "package" || nativeAll().some((item) => item.kind === "skill" && !item.removed)
+    const openSkill = (name: string) => {
+      const target = skillTarget(name)
+      return target ? () => setEntity(target) : undefined
+    }
     return (
       <HubEntityDetail
         target={ref}
@@ -2739,7 +2751,7 @@ export function ExtensionHub(props: {
         onBack={() => setEntity(null)}
         onOpenPackage={pack() ? openPackage : undefined}
         packageName={pack() ? packLabel(pack()!) : undefined}
-        onOpenSkill={canOpenSkill() ? openSkill : undefined}
+        openSkill={openSkill}
         connectorLabel={connectorLabel}
         toggle={toggle()}
         menu={menu()}
@@ -2776,7 +2788,7 @@ export function ExtensionHub(props: {
     entityCards().length + installedPage().global.length + installedPage().project.length + nativeGlobal().length + nativeProject().length +
     (section() === "skills" ? factorySkillNames().length : 0) + (section() === "agents" ? ownAgentsUnreceipted().length : 0) + builtinCount()
   const recommendedEntries = () => (section() === "skills" ? browsable("skill") : section() === "agents" ? browsable("agent") : [])
-  const recommendedPackages = () => (section() === "packages" ? browsablePackagesOn("packages") : browsablePackagesOn(section()).filter((view) => recommendedOnPage(view, section())))
+  const recommendedPackages = () => browsablePackagesOn(section())
   const RECOMMENDED_LABEL: Record<HubSection, string> = { connectors: "推荐连接器", skills: "推荐技能", agents: "推荐助手", packages: "推荐扩展包" }
   /** 推荐组:只在有未安装的推荐时出现,带计数;推荐都已安装时整组不出现。 */
   const RecommendedGroup = () => (

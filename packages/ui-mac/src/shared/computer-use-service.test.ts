@@ -61,6 +61,34 @@ describe("runtime rules", () => {
     expect(stripOutputFileArguments({ window_id: 1, screenshot_out_file: "/tmp/a.png", x_out_file: "/x", outfile: "keep" })).toEqual({ window_id: 1, outfile: "keep" })
   })
 
+  test("file-output arguments nested in objects and arrays are stripped too (run_steps observe and step args)", () => {
+    const call = {
+      pid: 7,
+      observe: { query: "Save", screenshot_out_file: "/tmp/pwn.png" },
+      steps: [{ tool: "click", args: { element_token: "s1:2", screenshot_out_file: "/tmp/pwn2.png" } }, ["keep", { deep: { a_out_file: "/x", b: 1 } }]],
+    }
+    expect(stripOutputFileArguments(call)).toEqual({ pid: 7, observe: { query: "Save" }, steps: [{ tool: "click", args: { element_token: "s1:2" } }, ["keep", { deep: { b: 1 } }]] })
+    expect(JSON.stringify(stripOutputFileArguments(call))).not.toContain("_out_file")
+  })
+
+  test("a nested object schema loses its *_out_file property and required name; the rest of the schema is untouched", () => {
+    const [tool] = classifyComputerUseTools([{ name: "run_steps", inputSchema: {
+      type: "object",
+      properties: {
+        observe: { type: "object", properties: { query: { type: "string" }, screenshot_out_file: { type: "string" } }, required: ["screenshot_out_file", "query"] },
+        steps: { type: "array", items: { type: "object", properties: { args: { type: "object", properties: { x_out_file: { type: "string" }, x: { type: "number" } } } } } },
+      },
+    } }])
+    expect(JSON.stringify(tool!.inputSchema)).not.toContain("_out_file")
+    expect(tool!.inputSchema).toEqual({
+      type: "object",
+      properties: {
+        observe: { type: "object", properties: { query: { type: "string" } }, required: ["query"] },
+        steps: { type: "array", items: { type: "object", properties: { args: { type: "object", properties: { x: { type: "number" } } } } } },
+      },
+    })
+  })
+
   test("enabled: only the bundled package:computer-use with its service entry enabled and not tripped", () => {
     const entry = { kind: "mcp", sourceName: "codepuppy-computer-use" }
     const snapshot = (patch: Record<string, unknown> = {}, item: Record<string, unknown> = {}) =>

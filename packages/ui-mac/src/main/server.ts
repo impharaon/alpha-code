@@ -1535,7 +1535,8 @@ export async function spawnLocalServer(
   if (!exited) {
     const client = engineClient({ url: `http://${hostname}:${port}`, username: null, password })
     detachDocuments = documents?.attach((message) => child.postMessage(message))
-    pluginNotifications = watchPluginSessionNotifications(client)
+    // SPEC-computer-use §5:删除 / 归档的会话立即结束它的桌面操控代理(不等五分钟空闲回收)。
+    pluginNotifications = watchPluginSessionNotifications(client, (sessionId) => currentCuaDaemonHost()?.releaseSession(sessionId))
     const detachUnattended = purpose === "interactive" ? unattendedRuns.attach(postCodePuppy) : undefined
     const detachHost = options.codepuppySidecar?.attach(postCodePuppy, purpose === "interactive" ? options.generation : undefined, {
       session: async (ref) => {

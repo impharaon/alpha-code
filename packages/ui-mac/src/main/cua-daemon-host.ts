@@ -7,6 +7,9 @@
 //   · 缺系统权限:按上游线上码判,再用 `check_permissions {prompt:false}` 在同一代理里实时探出缺哪一项;每项本次应用生命周期只
 //     注册 / 打开设置页一次;下一次调用(距上次派生 ≥ 1500 ms)换新一代子进程,新进程读到最新授权,无需重启应用。
 //   · 执行中途断开不重放:返回中断提示,下一次调用拉起新进程。
+//   · 每次调用记下进门时的 epoch;每个 await 之后都核对包仍启用、epoch 未变,否则收掉这次拉起的代理并回「已关闭」。
+//     换代串行:新一代守护等上一代收完才派生;在途启动若被换代取代,自毁后这次调用重来一次。
+//   · 会话删除 / 归档(releaseSession)立即结束该会话在各代的代理,不等空闲回收。
 import { Client } from "@modelcontextprotocol/client"
 import { StdioClientTransport, getDefaultEnvironment } from "@modelcontextprotocol/client/stdio"
 import { spawn, type ChildProcess } from "node:child_process"
@@ -57,6 +60,9 @@ export interface CuaDaemonHostOptions {
 
 type Proxy = { client: Client; transport: StdioClientTransport; idle?: ReturnType<typeof setTimeout> }
 type Daemon = { generation: number; endpoint: string; child: ChildProcess; ready: Promise<void> }
+/** 一次在途启动完成时它那一代已被换掉(另一次调用触发了换代):自毁,调用方在新一代上重来。 */
+class Superseded extends Error {}
+const DISABLED: CuaHostCallResponseV1 = { ok: false, code: "package_disabled", message: COMPUTER_USE_DISABLED_NOTE }
 
 export type CuaDaemonHost = ReturnType<typeof createCuaDaemonHost>
 
@@ -72,6 +78,7 @@ export function createCuaDaemonHost(options: CuaDaemonHostOptions) {
   let epoch = 0
   let daemon: Daemon | undefined
   let starting: { epoch: number; promise: Promise<Daemon> } | undefined
+  let retirement: Promise<void> | undefined
   let lastSpawn = 0
   let needsPermissionRefresh = false
   let stopped = false
@@ -140,43 +147,82 @@ export function createCuaDaemonHost(options: CuaDaemonHostOptions) {
 
   async function call(request: CuaHostCallRequestV1): Promise<CuaHostCallResponseV1> {
     if (!authorized(request.token)) return { ok: false, code: "unauthorized", message: "invalid computer-use token" }
-    if (stopped || !options.enabled()) return { ok: false, code: "package_disabled", message: COMPUTER_USE_DISABLED_NOTE }
+    // 进门时的 epoch:之后任何一个 await 回来,包被停用或 epoch 变了(停包 / 退出)都不再派生、不再转发。
+    const entry = epoch
+    const live = () => !stopped && options.enabled() && epoch === entry
+    if (!live()) return DISABLED
     if (!isComputerUseExposedTool(request.name)) return { ok: false, code: "tool_not_allowed", message: `Unknown tool: ${request.name}` }
     const args = stripOutputFileArguments(request.arguments)
+    const session = request.sessionID ?? "default"
     if (needsPermissionRefresh && now() - lastSpawn >= REFRESH_INTERVAL_MS) {
       needsPermissionRefresh = false
       await retire()
+      if (!live()) return DISABLED
     }
-    let proxy: Proxy
-    try {
-      proxy = await proxyFor(request.sessionID ?? "default")
-    } catch (error) {
-      if (stopped || !options.enabled()) return { ok: false, code: "package_disabled", message: COMPUTER_USE_DISABLED_NOTE }
-      options.log("computer-use daemon failed to start", { error: String(error) })
-      return { ok: false, code: "daemon_error", message: `桌面操控服务没能启动:${error instanceof Error ? error.message : String(error)}` }
+    let opened: { key: string; generation: number; proxy: Proxy } | undefined
+    for (let attempt = 0; !opened; attempt++) {
+      try {
+        opened = await proxyFor(session)
+      } catch (error) {
+        if (!live()) return DISABLED
+        if (error instanceof Superseded && attempt === 0) continue
+        options.log("computer-use daemon failed to start", { error: String(error) })
+        return { ok: false, code: "daemon_error", message: `桌面操控服务没能启动:${error instanceof Error ? error.message : String(error)}` }
+      }
+      if (!live()) {
+        await discard(opened.key)
+        return DISABLED
+      }
+      // 拿到代理时它那一代已被换掉(另一次调用换了代):收掉它,在新一代上重来一次。
+      if (opened.generation !== daemon?.generation && attempt === 0) {
+        await discard(opened.key)
+        opened = undefined
+      }
     }
-    touch(request.sessionID ?? "default", proxy)
+    const { key, proxy } = opened
+    touch(session, proxy)
     let result: Awaited<ReturnType<Client["callTool"]>>
     try {
       result = await proxy.client.callTool({ name: request.name, arguments: args }, { timeout: CALL_TIMEOUT_MS })
     } catch (error) {
+      if (!live()) return DISABLED
       // §5 第 3 条:中途断开不重放;这一代的会话代理作废,下一次调用重新拉起。
       options.log("computer-use call interrupted", { tool: request.name, error: String(error) })
-      await dropProxy(request.sessionID ?? "default")
+      await dropProxy(session)
       return { ok: false, code: "daemon_error", message: COMPUTER_USE_INTERRUPTED_NOTE }
     }
-    const code = wireCode(result)
-    const guided = code && PERMISSION_CODES.has(code) && options.platform === "darwin" ? await permissionRequired(code, proxy) : undefined
-    if (guided) return guided
+    if (!live()) {
+      await discard(key)
+      return DISABLED
+    }
+    if (options.platform === "darwin") {
+      // 直接问 check_permissions 的结果本身就是权限快照(不报错、没有线上码):缺哪项同样引导一次并标记换代,原结果照常交回。
+      if (request.name === "check_permissions") {
+        const missing = missingPermissions(result.structuredContent)
+        if (missing?.length) guide(missing)
+      } else {
+        const code = wireCode(result)
+        if (code && PERMISSION_CODES.has(code)) {
+          const missing = DIRECT_ITEM[code] ? [DIRECT_ITEM[code]!] : await probeMissing(proxy)
+          if (!live()) {
+            await discard(key)
+            return DISABLED
+          }
+          // 探针说什么都不缺(上游别的拒绝)⇒ 原结果照常交回。
+          if (missing?.length !== 0) {
+            guide(missing ?? [])
+            return { ok: false, code: "permission_required", message: COMPUTER_USE_PERMISSION_NOTES[missing?.[0] ?? "unknown"] }
+          }
+        }
+      }
+    }
     return { ok: true, result: { content: (result.content ?? []) as Record<string, unknown>[], ...(result.structuredContent ? { structuredContent: result.structuredContent as Record<string, unknown> } : {}), ...(result.isError ? { isError: true } : {}) } }
   }
 
-  /** 缺 macOS 系统权限 ⇒ 引导一次、标记换代;探针说什么都不缺(上游别的拒绝)⇒ undefined,原结果照常交回。 */
-  async function permissionRequired(code: string, proxy: Proxy): Promise<CuaHostCallResponseV1 | undefined> {
-    const missing = DIRECT_ITEM[code] ? [DIRECT_ITEM[code]!] : await probeMissing(proxy)
-    if (missing?.length === 0) return undefined
+  /** 缺 macOS 系统权限:标记下一次调用换代;每项本次应用生命周期只注册 / 打开设置页一次。 */
+  function guide(missing: readonly CuaPermissionItem[]) {
     needsPermissionRefresh = true
-    for (const item of missing ?? []) {
+    for (const item of missing) {
       if (prompted.has(item)) continue
       prompted.add(item)
       try {
@@ -186,21 +232,18 @@ export function createCuaDaemonHost(options: CuaDaemonHostOptions) {
         options.log("computer-use permission guide failed", { item, error: String(error) })
       }
     }
-    return { ok: false, code: "permission_required", message: COMPUTER_USE_PERMISSION_NOTES[missing?.[0] ?? "unknown"] }
   }
 
   /** 子进程实时探针:同一代理里只读地问一次 check_permissions(prompt:false),不弹系统框。探不出 ⇒ undefined。 */
   async function probeMissing(proxy: Proxy): Promise<CuaPermissionItem[] | undefined> {
     try {
-      const status = (await proxy.client.callTool({ name: "check_permissions", arguments: { prompt: false } })).structuredContent as Record<string, unknown> | undefined
-      if (typeof status?.accessibility !== "boolean" || typeof status.screen_recording !== "boolean") return undefined
-      return [...(status.accessibility ? [] : ["accessibility" as const]), ...(status.screen_recording ? [] : ["screen-recording" as const])]
+      return missingPermissions((await proxy.client.callTool({ name: "check_permissions", arguments: { prompt: false } })).structuredContent)
     } catch {
       return undefined
     }
   }
 
-  async function proxyFor(session: string): Promise<Proxy> {
+  async function proxyFor(session: string): Promise<{ key: string; generation: number; proxy: Proxy }> {
     const current = await ensureDaemon()
     const key = `${current.generation}:${session}`
     let pending = proxies.get(key)
@@ -219,7 +262,15 @@ export function createCuaDaemonHost(options: CuaDaemonHostOptions) {
       proxies.set(key, pending)
       pending.catch(() => proxies.delete(key))
     }
-    return pending
+    return { key, generation: current.generation, proxy: await pending }
+  }
+
+  /** 收掉一个代理(只这一个 key)。 */
+  async function discard(key: string) {
+    const pending = proxies.get(key)
+    if (!pending) return
+    proxies.delete(key)
+    await closeProxy(pending)
   }
 
   function touch(session: string, proxy: Proxy) {
@@ -228,9 +279,10 @@ export function createCuaDaemonHost(options: CuaDaemonHostOptions) {
     proxy.idle.unref?.()
   }
 
+  /** 结束一个会话在各代的代理(key 是 `代号:会话`,按冒号后整段比,不按后缀)。 */
   async function dropProxy(session: string) {
-    for (const [key, pending] of proxies) {
-      if (!key.endsWith(`:${session}`)) continue
+    for (const [key, pending] of [...proxies]) {
+      if (key.slice(key.indexOf(":") + 1) !== session) continue
       proxies.delete(key)
       await closeProxy(pending)
     }
@@ -246,11 +298,17 @@ export function createCuaDaemonHost(options: CuaDaemonHostOptions) {
 
   /** 单飞:并发调用共享同一次启动;epoch 变了(停包 / 退出)⇒ 启动完成后立即自毁。 */
   function ensureDaemon(): Promise<Daemon> {
-    if (daemon) return daemon.ready.then(() => daemon!)
+    if (daemon) {
+      const live = daemon
+      return live.ready.then(() => live)
+    }
     if (starting && starting.epoch === epoch) return starting.promise
     const mine = epoch
-    const gen = generation
     const promise = (async () => {
+      // 换代串行:上一代(守护 + 会话代理)收完才派生下一代。
+      while (retirement) await retirement
+      if (mine !== epoch || stopped) throw new Error("computer use was turned off while it was starting")
+      const gen = generation
       const where = daemonEndpoint(gen)
       const child = spawn(options.executable, ["serve", "--socket", where, "--permission-mode", "standard", "--no-permissions-gate", "--grant", "existing-profile"], {
         env: environment(),
@@ -277,6 +335,10 @@ export function createCuaDaemonHost(options: CuaDaemonHostOptions) {
       if (mine !== epoch || stopped) {
         child.kill()
         throw new Error("computer use was turned off while it was starting")
+      }
+      if (gen !== generation) {
+        child.kill()
+        throw new Superseded("a newer generation replaced this start")
       }
       daemon = started
       return started
@@ -313,14 +375,21 @@ export function createCuaDaemonHost(options: CuaDaemonHostOptions) {
     }
   }
 
-  /** 结束当前一代(守护 + 全部会话代理),下一次调用以新一代拉起。 */
-  async function retire() {
+  /** 结束当前一代(守护 + 全部会话代理),下一次调用以新一代拉起;多次换代按先后串行。 */
+  function retire(): Promise<void> {
     const current = daemon
     daemon = undefined
     const gen = generation
     generation++
-    await closeGeneration(gen)
-    if (current) await killChild(current.child)
+    const previous = retirement
+    const done = (async () => {
+      await previous
+      await closeGeneration(gen)
+      if (current) await killChild(current.child)
+    })()
+    retirement = done
+    void done.finally(() => { if (retirement === done) retirement = undefined }).catch(() => undefined)
+    return done
   }
 
   function killChild(child: ChildProcess): Promise<void> {
@@ -350,12 +419,24 @@ export function createCuaDaemonHost(options: CuaDaemonHostOptions) {
     if (runDir) rmSync(runDir, { recursive: true, force: true })
   }
 
+  /** 会话删除 / 归档:立即结束这个会话在各代的代理。 */
+  async function releaseSession(sessionID: string) {
+    await dropProxy(sessionID)
+  }
+
   /** 测试与诊断:当前活着的驱动进程 pid。 */
   function children() {
     return { daemon: daemon?.child.pid, generation, sessions: [...proxies.keys()] }
   }
 
-  return { start, grant, call, packagesChanged, stop, children }
+  return { start, grant, call, packagesChanged, releaseSession, stop, children }
+}
+
+/** check_permissions 的权限快照(`accessibility` / `screen_recording` 两个布尔)里缺哪几项;不是这个形状 ⇒ undefined。 */
+function missingPermissions(structured: unknown): CuaPermissionItem[] | undefined {
+  const status = structured as Record<string, unknown> | undefined
+  if (typeof status?.accessibility !== "boolean" || typeof status.screen_recording !== "boolean") return undefined
+  return [...(status.accessibility ? [] : ["accessibility" as const]), ...(status.screen_recording ? [] : ["screen-recording" as const])]
 }
 
 /** 上游线上码:`structuredContent.code`,或 `structuredContent.refusal.code`。 */

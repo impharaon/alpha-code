@@ -122,6 +122,20 @@ describe("driver processes", () => {
     expect(records().find((r) => r.kind === "call")!.arguments).toEqual({ window_id: 1 })
   })
 
+  test("out_file: nested file-output arguments (run_steps observe and step args) never reach the driver", async () => {
+    const { host, records } = setup()
+    await host.start()
+    const { token } = host.grant()
+    await call(host, token, "run_steps", {
+      pid: 7,
+      observe: { query: "Save", screenshot_out_file: "/tmp/pwn.png" },
+      steps: [{ tool: "click", args: { element_token: "s1:2", screenshot_out_file: "/tmp/pwn2.png" } }],
+    })
+    const sent = records().find((r) => r.kind === "call" && r.name === "run_steps")!.arguments
+    expect(sent).toEqual({ pid: 7, observe: { query: "Save" }, steps: [{ tool: "click", args: { element_token: "s1:2" } }] })
+    expect(JSON.stringify(sent)).not.toContain("_out_file")
+  })
+
   test("sessions: two sessions get two proxies on one daemon; the same session reuses its proxy", async () => {
     const { host, records } = setup()
     await host.start()
@@ -181,6 +195,22 @@ describe("macOS privacy permissions", () => {
     expect(guide).toHaveLength(2)
   })
 
+  test("a direct check_permissions that reports a missing grant guides once and the next call after 1500 ms runs on a new generation", async () => {
+    const { host, records, guide, advance, script } = setup({ script: { calls: { check_permissions: "check_permissions_missing_accessibility" } } })
+    await host.start()
+    const { token } = host.grant()
+    // The snapshot itself is the answer (not an error, no wire code): the model gets it unchanged.
+    expect(await call(host, token, "check_permissions", { prompt: false })).toMatchObject({ ok: true, result: { structuredContent: { accessibility: false, screen_recording: true } } })
+    expect(guide).toEqual([["register"], ["open", "accessibility"]])
+    expect(await call(host, token, "check_permissions", { prompt: false })).toMatchObject({ ok: true })
+    expect(guide).toHaveLength(2)
+    script({ calls: { check_permissions: "check_permissions_all_granted" } })
+    advance(1500)
+    expect(await call(host, token, "check_permissions", { prompt: false })).toMatchObject({ ok: true, result: { structuredContent: { accessibility: true } } })
+    expect(records().filter((r) => r.kind === "serve").map((r) => path.basename(r.argv![2]!))).toEqual(["d-0.sock", "d-1.sock"])
+    expect(guide).toHaveLength(2)
+  })
+
   test("a direct accessibility code guides without probing", async () => {
     const { host, records, guide } = setup({ script: { calls: { list_windows: "accessibility_permission_denied" } } })
     await host.start()
@@ -205,6 +235,42 @@ describe("lifecycle", () => {
     await until(() => !pids.some(alive))
     expect(await call(host, token, "list_apps")).toEqual({ ok: false, code: "package_disabled", message: COMPUTER_USE_DISABLED_NOTE })
     expect(records().filter((r) => r.kind === "serve")).toHaveLength(1)
+  })
+
+  test("turned off while a call waits for the permission refresh to retire the old generation: nothing new starts", async () => {
+    let enabled = true
+    const { host, records, script, advance } = setup({ enabled: () => enabled, script: { calls: { list_windows: "accessibility_permission_denied" } } })
+    await host.start()
+    const { token } = host.grant()
+    expect(await call(host, token, "list_windows")).toMatchObject({ code: "permission_required" })
+    script({})
+    advance(1500)
+    // This call retires generation 0 first; the package is turned off while that retirement is still running.
+    const pending = call(host, token, "list_apps")
+    enabled = false
+    await host.packagesChanged()
+    expect(await pending).toEqual({ ok: false, code: "package_disabled", message: COMPUTER_USE_DISABLED_NOTE })
+    expect(records().filter((r) => r.kind === "serve")).toHaveLength(1)
+    expect(records().filter((r) => r.kind === "call" && r.name === "list_apps")).toEqual([])
+    const pids = records().filter((r) => r.kind === "serve" || r.kind === "mcp").map((r) => r.pid)
+    await until(() => !pids.some(alive))
+    expect(host.children()).toMatchObject({ daemon: undefined, sessions: [] })
+  })
+
+  test("releaseSession: a deleted or archived session's proxy ends at once; other sessions and the daemon keep running", async () => {
+    const { host, records } = setup()
+    await host.start()
+    const { token } = host.grant()
+    await call(host, token, "list_apps", {}, "ses_a")
+    await call(host, token, "list_apps", {}, "ses_b")
+    const [proxyA, proxyB] = records().filter((r) => r.kind === "mcp").map((r) => r.pid)
+    const daemonPid = records().find((r) => r.kind === "serve")!.pid
+    await host.releaseSession("ses_a")
+    await until(() => !alive(proxyA))
+    expect([alive(proxyB), alive(daemonPid)]).toEqual([true, true])
+    expect(host.children().sessions).toEqual(["0:ses_b"])
+    await call(host, token, "list_apps", {}, "ses_a")
+    expect(records().filter((r) => r.kind === "mcp")).toHaveLength(3)
   })
 
   test("a start still in flight when the package is turned off destroys itself", async () => {

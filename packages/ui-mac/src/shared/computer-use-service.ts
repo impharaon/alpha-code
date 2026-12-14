@@ -153,8 +153,32 @@ export const COMPUTER_USE_READ_ONLY_TOOLS: readonly string[] = Object.entries(CO
 /** 任何以 `_out_file` 结尾的入参都是落盘路径(G-03):构建期从 schema 剥掉,运行期从调用入参剥掉。 */
 const OUTPUT_FILE = /_out_file$/
 
+const isPlainRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value)
+
+/**
+ * 运行期入参:每一层的 `*_out_file` 都剥掉 —— 嵌套对象与数组里的也算(`run_steps` 的 `observe` 与每步 `args` 会原样转给上游的
+ * 读窗口实现,同样能落盘)。
+ */
 export function stripOutputFileArguments(args: Record<string, unknown>): Record<string, unknown> {
-  return Object.fromEntries(Object.entries(args).filter(([key]) => !OUTPUT_FILE.test(key)))
+  return stripOutputFileValue(args) as Record<string, unknown>
+}
+function stripOutputFileValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stripOutputFileValue)
+  if (!isPlainRecord(value)) return value
+  return Object.fromEntries(Object.entries(value).filter(([key]) => !OUTPUT_FILE.test(key)).map(([key, item]) => [key, stripOutputFileValue(item)]))
+}
+/** 工具 schema:每一层对象定义里的 `*_out_file` 属性及其 `required` 名一并去掉(嵌套的 `properties` / `items` / 组合子也算)。 */
+function stripOutputFileSchema(node: unknown): unknown {
+  if (Array.isArray(node)) return node.map(stripOutputFileSchema)
+  if (!isPlainRecord(node)) return node
+  return Object.fromEntries(
+    Object.entries(node).map(([key, item]): [string, unknown] => {
+      if (key === "properties" && isPlainRecord(item))
+        return [key, Object.fromEntries(Object.entries(item).filter(([name]) => !OUTPUT_FILE.test(name)).map(([name, sub]) => [name, stripOutputFileSchema(sub)]))]
+      if (key === "required" && Array.isArray(item)) return [key, item.filter((name) => typeof name !== "string" || !OUTPUT_FILE.test(name))]
+      return [key, stripOutputFileSchema(item)]
+    }),
+  )
 }
 
 /** 上游一个工具的原始定义(`describe` 的说明与 `input_schema`)。 */
@@ -193,9 +217,8 @@ export function classifyComputerUseTools(raw: readonly RawCuaTool[]): ComputerUs
     const spec = COMPUTER_USE_TOOLS[tool.name]
     if (!spec || !Object.hasOwn(COMPUTER_USE_TOOLS, tool.name)) throw new Error(`unclassified cua-driver tool: ${tool.name}`)
     if (tool.inputSchema.type !== "object") throw new Error(`cua-driver tool ${tool.name}: input schema is not an object`)
-    const properties = Object.fromEntries(Object.entries((tool.inputSchema.properties ?? {}) as Record<string, unknown>).filter(([key]) => !OUTPUT_FILE.test(key)))
-    const required = Array.isArray(tool.inputSchema.required) ? (tool.inputSchema.required as unknown[]).filter((key) => typeof key !== "string" || !OUTPUT_FILE.test(key)) : undefined
-    const inputSchema = { ...tool.inputSchema, type: "object" as const, properties, ...(required ? { required } : {}) }
+    const stripped = stripOutputFileSchema(tool.inputSchema) as Record<string, unknown>
+    const inputSchema = { ...stripped, type: "object" as const, properties: (stripped.properties ?? {}) as Record<string, unknown> }
     if (hasOptionalScreenshot(inputSchema) !== (spec.screenshot === true))
       throw new Error(`cua-driver tool ${tool.name}: include_screenshot is ${hasOptionalScreenshot(inputSchema) ? "present" : "absent"} but the table says otherwise`)
     out.push({ name: tool.name, ...(tool.description ? { description: tool.description } : {}), inputSchema, annotations: annotationsOf(spec) })

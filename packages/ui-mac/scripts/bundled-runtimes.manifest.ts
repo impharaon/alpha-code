@@ -5,7 +5,7 @@
 import { join } from "node:path"
 import { CONNECTOR_LAUNCHER_BUILD_DIR } from "../src/shared/connector-launchers-manifest.ts"
 import { DOCUMENT_ASSET_BUILD_DIR, OFFICE_RUNTIME_BUILD_DIR } from "../src/shared/document-build-paths.ts"
-import { CUA_DRIVER_RESOURCE_DIR, cuaDriverRuntimeFiles } from "../src/shared/computer-use-service.ts"
+import { CUA_DRIVER_RESOURCE_DIR, CUA_MCP_RESOURCE_DIR, CUA_MCP_SERVER_FILE, CUA_MCP_TOOLS_FILE, cuaDriverRuntimeFiles } from "../src/shared/computer-use-service.ts"
 import type { DesktopTarget } from "../src/shared/desktop-target.ts"
 
 /** 本期出包的两个目标(§4.1),定义在纯类型叶 src/shared/desktop-target.ts;构建契约与资源解析都向下 type import 它。 */
@@ -106,6 +106,7 @@ export const bundledRuntimes: BundledRuntimeManifest = {
     build("video-runtime", ["bun", "./scripts/build-video-runtime.ts"]),
     build("video-mcp", ["bun", "./scripts/build-video-mcp.ts"]),
     build("cua-runtime", ["bun", "./scripts/build-cua-runtime.ts"]),
+    build("cua-mcp", ["bun", "./scripts/build-cua-mcp.ts"], ["cua-runtime"]),
     build("icons", ["bun", "./scripts/copy-icons.ts"]),
     build("metainfo", ["bun", "./scripts/copy-metainfo.ts"]),
     build("db-expected", ["bun", "./scripts/gen-db-expected.ts"]),
@@ -114,7 +115,7 @@ export const bundledRuntimes: BundledRuntimeManifest = {
     build("package-manager-helper", ["bun", "./scripts/build-package-manager-helper.ts"], ["fence-addon"]),
     build("office-runtime", ["bun", "./scripts/build-office-runtime.ts"]),
     build("document-assets", ["bun", "./scripts/build-document-assets.ts"], ["office-runtime"]),
-    build("office-mcp-tools", ["bun", "./scripts/gen-office-mcp-tools.ts"], ["office-runtime", "video-mcp", "video-runtime"]),
+    build("office-mcp-tools", ["bun", "./scripts/gen-office-mcp-tools.ts"], ["office-runtime", "video-mcp", "video-runtime", "cua-runtime", "cua-mcp"]),
     build("ripgrep", ["bun", "./scripts/build-ripgrep.ts"]),
     build("ext", ["bun", "run", "build"], [], "../ext"),
     build("engine", ["bun", "./scripts/build-engine.ts"]),
@@ -152,6 +153,10 @@ export const bundledRuntimes: BundledRuntimeManifest = {
       nodeModulesSubpaths: ["node_modules"], requiredFiles: ["runtime.json"], runtimeFiles: runtimeOnlyFiles,
       checks: [{ stage: "beforePack", check: "video-runtime" }, { stage: "afterPack", check: "video-runtime" }, { stage: "afterSign", check: "video-runtime" }],
     })),
+    resource({
+      id: "cua-mcp", build: ["cua-mcp"], source: "dist-cua-mcp", destination: CUA_MCP_RESOURCE_DIR,
+      requiredFiles: [CUA_MCP_SERVER_FILE, CUA_MCP_TOOLS_FILE],
+    }),
     ...BOTH.map((key) => resource({
       id: `cua-driver-${key}`, targets: [key], build: ["cua-runtime"],
       source: join(CUA_DRIVER_BUILD_DIR, launcherDir(key)), destination: CUA_DRIVER_RESOURCE_DIR,

@@ -65,6 +65,12 @@ test("cua-driver: one resource per target with the executable and both licenses,
     expect([...cua[0]!.requiredFiles].sort()).toEqual(["LICENSE", "THIRD_PARTY_NOTICES.md", executable].sort())
     expect(cua[0]!.checks).toEqual(["beforePack", "afterPack", "afterSign"].map((stage) => ({ stage, check: "cua-runtime" })))
     expect(selectBundledBuilds({ manifest: bundledRuntimes, target }).some((node) => node.id === "cua-runtime")).toBe(true)
+    // The bridge ships beside it; the declaration generator runs after both (its digests cover them).
+    const bridge = selectBundledResources({ manifest: bundledRuntimes, target }).find((item) => item.destination === "cua-mcp")!
+    expect([bridge.source, [...bridge.requiredFiles]]).toEqual(["dist-cua-mcp", ["server.js", "tools-schema.json"]])
+    const ids = selectBundledBuilds({ manifest: bundledRuntimes, target }).map((node) => node.id)
+    expect(ids.indexOf("cua-runtime")).toBeLessThan(ids.indexOf("cua-mcp"))
+    expect(ids.indexOf("cua-mcp")).toBeLessThan(ids.indexOf("office-mcp-tools"))
   }
 })
 

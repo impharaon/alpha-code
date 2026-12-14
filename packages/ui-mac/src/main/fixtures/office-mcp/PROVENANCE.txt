@@ -7,3 +7,7 @@ product copy at c2328c4638 (2026-11-30), then moved here from resources/office-m
 Not a product resource: the product instance exists only in the ignored out/generated-inputs/office-mcp/tools.json
 (prebuild) and its staged copy under out/generated-resources/. Daily builds never write back to this file;
 office-mcp-tools-snapshot.test.ts checks it still matches a fresh render of server.py.
+
+2026-12-14 (#2010): the codepuppy-computer-use declaration was added by scripts/gen-office-mcp-tools.ts computerUseDeclaration()
+over the real build outputs (dist-cua-mcp from build-cua-mcp.ts, native/cua-driver/build/mac-arm64 from build-cua-runtime.ts);
+its tools are the classified src/main/fixtures/cua-mcp/describe-darwin.json export.

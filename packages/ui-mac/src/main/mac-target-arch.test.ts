@@ -463,7 +463,7 @@ async function packagedResources(opts: { arch: TargetArch; unpack: boolean; mode
   if (process.platform === "darwin") buildPackageManagerHelper(path.join(resources, "codepuppy-fence", PACKAGE_MANAGER_HELPER))
   // #1882: the other files the bundled-runtime manifest requires at afterPack; their own checks are covered elsewhere.
   fs.writeFileSync(path.join(resources, "codepuppy-fence", "codepuppy_fence.node"), thin(opts.arch))
-  for (const file of ["office-runtime/bin/python3", "video-mcp/server.js", "video-mcp/speech-worker.js", "office-mcp/tools.json", "office-mcp/server.py", "codepuppy-ext/server.js", "codepuppy-ext/bundled-tools.json"]) {
+  for (const file of ["office-runtime/bin/python3", "video-mcp/server.js", "video-mcp/speech-worker.js", "office-mcp/tools.json", "office-mcp/server.py", "codepuppy-ext/server.js", "codepuppy-ext/bundled-tools.json", "cua-mcp/server.js", "cua-mcp/tools-schema.json"]) {
     fs.mkdirSync(path.dirname(path.join(resources, file)), { recursive: true })
     fs.writeFileSync(path.join(resources, file), "")
   }

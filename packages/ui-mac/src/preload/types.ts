@@ -969,6 +969,8 @@ export type ElectronAPI = {
     /** D6 片 6b:本机文件条目行(main 的安全视图);`projectDir` 缺席 = 没打开项目,只列全局目录。 */
     nativeSources: (projectDir?: string) => Promise<import("../shared/native-source-view").NativeSourceRowsResultV1>
     setNativeSourceState: (intent: import("../shared/native-source-view").NativeSourceActionV1) => Promise<import("../shared/native-source-view").NativeSourceActionResultV1>
+    /** 0.3.7 r2:定制中心单个技能 / 助手的详情(包里的条目或看得见的本机绑定;只读,密钥只留占位)。 */
+    entityDetail: (ref: import("../shared/hub-entity-detail").HubEntityRefV1) => Promise<import("../shared/hub-entity-detail").HubEntityDetailResultV1>
     installPackage: (packageId: string) => Promise<PackageActionResultV1>
     setPackageState: (intent: { packageId: string; state: "enabled" | "disabled" }) => Promise<PackageActionResultV1>
     packageAuthorization: (packageId: string, scopeKey?: string) => Promise<PackageAuthorizationResultV1>

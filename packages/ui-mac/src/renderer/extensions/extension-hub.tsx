@@ -75,7 +75,9 @@ import type { AuthorizationConfirmationWire, CapabilityDiffWire } from "../../sh
 import type { Catalog, CatalogEntry, InstalledState } from "./catalog-types"
 import type { AuthState, InstallReceipt, InstallReceiptType, InstalledPackageV1 } from "../../preload/types"
 import { hubNavigation, hubSection, installedRowKey, setHubSection, takeHubLocateTarget, takePackageManagementRequest, type HubSection, type PackageManagementTarget } from "./ext-hub-state"
-import { catalogPackageSections, findManagedPackage, packageLabel, packageOwnerKey, packageOwners, packageScopeOf, packageSections, sectionOfType } from "../features/extensions"
+import { findManagedPackage, isInternalAgent, isMultiComponentPackage, packageEntityCards, packageLabel, packageOwnerKey, packageOwners, packageScopeOf, packageSections, provenanceLabel, recommendedOnPage, sectionOfType, type PackageEntityCard } from "../features/extensions"
+import { HubEntityDetail } from "./hub-entity-detail"
+import type { HubEntityRefV1 } from "../../shared/hub-entity-detail"
 import { sidebarCollapsed } from "../sidebar/sidebar-state"
 import { parseFailureCode } from "@opencode/schema/codepuppy-net-failure"
 import { extensionError, mcpFailureReason, catalogDescription, iconFor, iconForRow, MoreMenu, PackageLogo, typeLabel, Svg, HubIc, KitIc, lineIconFor, RowStatus, type MoreMenuItem } from "./ext-presentation"
@@ -119,11 +121,11 @@ type ManageRow = {
 }
 
 // `#1594`:三个页签(批准稿 `#hub-tabs`)。每页的副标题、搜索占位,以及「已安装」组收哪几类安装物。
-const TABS: { key: HubSection; labelKey: string; subKey: string; searchKey: string }[] = [
-  { key: "connectors", labelKey: "codepuppy.ext.tabConnectors", subKey: "codepuppy.ext.connectorsSub", searchKey: "codepuppy.ext.searchConnectors" },
-  { key: "skills", labelKey: "codepuppy.ext.tabSkills", subKey: "codepuppy.ext.skillsSub", searchKey: "codepuppy.ext.searchSkills" },
-  { key: "agents", labelKey: "codepuppy.ext.tabAgents", subKey: "codepuppy.ext.agentsSub", searchKey: "codepuppy.ext.searchAgents" },
-  { key: "packages", labelKey: "codepuppy.ext.tabPackages", subKey: "codepuppy.ext.packagesSub", searchKey: "codepuppy.ext.searchPackages" },
+const TABS: { key: HubSection; labelKey: string; searchKey: string }[] = [
+  { key: "connectors", labelKey: "codepuppy.ext.tabConnectors", searchKey: "codepuppy.ext.searchConnectors" },
+  { key: "skills", labelKey: "codepuppy.ext.tabSkills", searchKey: "codepuppy.ext.searchSkills" },
+  { key: "agents", labelKey: "codepuppy.ext.tabAgents", searchKey: "codepuppy.ext.searchAgents" },
+  { key: "packages", labelKey: "codepuppy.ext.tabPackages", searchKey: "codepuppy.ext.searchPackages" },
 ]
 // Connector grouping order (catalog `category`). "other" catches anything unmapped.
 const CAT_ORDER = ["dev", "office", "research", "china-office", "design", "other"] as const
@@ -252,6 +254,7 @@ export function ExtensionHub(props: {
       }
       if (action === "remove") {
         if (managedNativeKey() === id) setManagedNativeKey(null)
+        if (entity()?.ref.source === "native") setEntity(null)
         pushToast({ kind: "success", title: t("codepuppy.ext.packageRemovedName", { name: nativeName(row) }), detail: t("codepuppy.ext.nativeRemovedHint") })
       }
       if (action === "rejoin") pushToast({ kind: "success", title: t("codepuppy.ext.nativeRejoined", { name: nativeName(row) }) })
@@ -262,7 +265,7 @@ export function ExtensionHub(props: {
   }
   const nativeMenu = (row: NativeSourceRowV1): MoreMenuItem[] => [
     { key: "native-state", label: t("codepuppy.ext.turnOn"), checked: row.desiredState === "enabled", disabled: nativeBusy()[nativeKey(row)], onSelect: () => void runNative(row, row.desiredState === "enabled" ? "disable" : "enable") },
-    { key: "manage", label: t("codepuppy.ext.packageManage"), onSelect: () => { setDetail(null); setManagedPackageId(null); setManagedNativeKey(nativeKey(row)) } },
+    { key: "manage", label: t("codepuppy.ext.packageManage"), onSelect: () => { setDetail(null); setEntity(null); setManagedPackageId(null); setManagedNativeKey(nativeKey(row)) } },
     { key: "remove-native", label: t("codepuppy.ext.remove"), danger: true, disabled: nativeBusy()[nativeKey(row)], onSelect: () => void runNative(row, "remove") },
   ]
   /** 名称旁的一个状态词:正在生效 → 项目两态 → 已关闭(已移除的行不写状态)。 */
@@ -482,6 +485,9 @@ export function ExtensionHub(props: {
   )
   // REQ-019 T2:详情页目标(catalog 条目或引擎 agent)。非空 = 当前 tab 内下钻显示详情页。
   const [detail, setDetail] = createSignal<DetailTarget | null>(null)
+  // 0.3.7 r2:技能详情 / 助手详情(频道卡片、扩展包详情的「技能 / 助手」页签、预载技能都开这一页)。
+  // `fromPackage`:从扩展包详情点进来 —— 返回回到那个扩展包。
+  const [entity, setEntity] = createSignal<{ ref: HubEntityRefV1; fromPackage?: boolean } | null>(null)
   // 管理页的目标:包 id 加作用域(#1908:同一个包装在全局与本项目时两份分得清;只知道 id 的入口不带作用域)。
   const [managedTarget, setManagedTarget] = createSignal<PackageManagementTarget | null>(null)
   const managedPackageId = () => managedTarget()?.packageId ?? null
@@ -785,8 +791,6 @@ export function ExtensionHub(props: {
   }
   const runImportDialog = () => runPrepareSource({ kind: "git", url: importInput().trim() })
 
-  // 技能 / 助手页的「推荐 / 系统」分段(批准稿 `#hub-skills`)。
-  const [segment, setSegment] = createSignal<"recommended" | "system">("recommended")
   // Tab navigation always leaves the detail page (a detail is a drill-down of its tab).
   // `#1594`:搜索是本页的(占位写「搜索连接器 / 技能 / 助手」),换页就清空,分段回到「推荐」。
   const gotoSection = (key: HubSection) => {
@@ -794,7 +798,7 @@ export function ExtensionHub(props: {
     setManagedPackageId(null)
     setManagedNativeKey(null)
     setQuery("")
-    setSegment("recommended")
+    setEntity(null)
     setHubSection(key)
   }
   // #1908 F03:每一次从外面进入定制中心或切换分类(左栏、⌘K、页签、「查看」……都经 ext-hub-state 计一次导航)都离开
@@ -807,7 +811,7 @@ export function ExtensionHub(props: {
       setManagedPackageId(null)
       setManagedNativeKey(null)
       setQuery("")
-      setSegment("recommended")
+      setEntity(null)
       setFocusManaged(false)
       const target = takePackageManagementRequest()
       if (!target) return
@@ -876,6 +880,7 @@ export function ExtensionHub(props: {
     if (!props.open()) {
       closePackageAuthz()
       setDetail(null)
+      setEntity(null)
       setManagedPackageId(null)
       setManagedNativeKey(null)
       setQuery("")
@@ -1043,9 +1048,9 @@ export function ExtensionHub(props: {
     return CAT_ORDER.filter((c) => map.has(c)).map((c) => ({ cat: c as string, items: map.get(c)! }))
   }
   const packageIsInstalled = (view: CatalogPackageViewV1) => { const state = installedPackages(); return (state?.ok && state.packages.some((pack) => pack.packageId === view.catalogId)) || ext.isInstalled(view) }
-  // #1992:可添加的扩展包按组件种类分到各页 —— 纯技能包在技能页、纯助手包在助手页,混合包出现在它组件落到的每一页。
+  // 0.3.7 r2:连接器 / 技能 / 助手频道(推荐、页内搜索)只放单组件的目录包;含不止一个组件的包只在「扩展包」频道。
   const browsableKitPackages = createMemo(() => installablePackages().filter((view) => !view.cloud && !packageIsInstalled(view) && matchesPackage(view)))
-  const browsablePackagesOn = (page: HubSection) => (page === "packages" ? browsableKitPackages() : browsableKitPackages().filter((view) => catalogPackageSections(view).includes(page)))
+  const browsablePackagesOn = (page: HubSection) => browsableKitPackages().filter((view) => recommendedOnPage(view, page))
   const browsablePackages = createMemo(() => browsablePackagesOn("connectors"))
   const browsableAgentPackages = createMemo(() => browsablePackagesOn("agents"))
   // 技能页「推荐」:目录条目与扩展包按同一份目录分类成组,一个分类只出一个组头。
@@ -1557,6 +1562,7 @@ export function ExtensionHub(props: {
           </div>
           <div class="codepuppy-ext-kit-desc">{catalogDescription(e)}</div>
         </div>
+        <Act>
         <Show when={!installingNow()} fallback={<InstallingPill text={stage()[e.id] === "checking" ? t("codepuppy.ext.stageChecking") : "正在安装"} />}>
         <Show
           when={!archivedNow() && !retiredNow()}
@@ -1586,6 +1592,7 @@ export function ExtensionHub(props: {
           </button>
         </Show>
         </Show>
+        </Act>
       </div>
     )
   }
@@ -1635,6 +1642,7 @@ export function ExtensionHub(props: {
             {packageCopy(view().presentation).description}
           </div>
         </div>
+        <Act>
         <Show when={!installingNow()} fallback={<InstallingPill text="正在安装" />}>
         <button
           class="codepuppy-ext-add"
@@ -1649,6 +1657,7 @@ export function ExtensionHub(props: {
           <Show when={view().action.kind === "update-codepuppy"} fallback={<HubIc name="plus" />}>{t("codepuppy.ext.packageActionUpdateCodePuppy")}</Show>
         </button>
         </Show>
+        </Act>
       </div>
     )
   }
@@ -1663,10 +1672,13 @@ export function ExtensionHub(props: {
         <div class="codepuppy-ext-kit-body">
           <div class="codepuppy-ext-kit-ttl">
             <b title={a.name}>{a.name}</b>
+            <Src text="本机全局" kind="global" />
           </div>
           <div class="codepuppy-ext-kit-desc">{a.description ?? t("codepuppy.ext.agentNoDesc")}</div>
         </div>
-        <MoreMenu id={`agent:${a.name}`} items={[{ key: "settings", label: t("codepuppy.ext.rowSetup"), onSelect: () => openAgentDetail(a) }]} />
+        <Act>
+          <MoreMenu id={`agent:${a.name}`} items={[{ key: "settings", label: "查看详情", onSelect: () => openAgentDetail(a) }]} />
+        </Act>
       </div>
     )
   }
@@ -1699,12 +1711,15 @@ export function ExtensionHub(props: {
         <div class="codepuppy-ext-kit-body">
           <div class="codepuppy-ext-kit-ttl">
             <b title={cp.name}>{entry()?.displayName ?? factoryDisplayName(cp.name)}</b>
+            <Src text="系统内置" kind="builtin" />
           </div>
           <div class="codepuppy-ext-kit-desc">{entry() ? catalogDescription(entry()!) : t(cp.name === "plugin-helper" ? "codepuppy.ext.pluginHelperDescription" : "codepuppy.ext.factoryBuiltin")}</div>
         </div>
-        <Show when={entry()}>
-          {(e) => <MoreMenu id={`factory:${cp.name}`} items={[{ key: "settings", label: t("codepuppy.ext.rowSetup"), onSelect: () => openEntryDetail(e()) }]} />}
-        </Show>
+        <Act>
+          <Show when={entry()}>
+            {(e) => <MoreMenu id={`factory:${cp.name}`} items={[{ key: "settings", label: "查看详情", onSelect: () => openEntryDetail(e()) }]} />}
+          </Show>
+        </Act>
       </div>
     )
   }
@@ -1738,6 +1753,12 @@ export function ExtensionHub(props: {
       .filter((pack) => (section() === "packages" || packageSections(pack).includes(section())) && (!q || packLabel(pack).toLowerCase().includes(q)))
       .sort((a, b) => (a.packageId === top ? -1 : b.packageId === top ? 1 : packLabel(a) < packLabel(b) ? -1 : 1))
   })
+  // 扩展包频道:全局的一组、当前项目的一组;别的项目的包不出现。
+  const globalPackages = () => orderedPackages().filter((pack) => !pack.effect)
+  const projectPackages = () => orderedPackages().filter((pack) => !!pack.effect && pack.effect.projectPath === projectDir())
+  /** 页内搜索里成整张包卡的:扩展包频道全部;连接器频道只含一个连接器的;技能 / 助手频道一张都没有(它们列条目)。 */
+  const searchPackageRows = () =>
+    section() === "packages" ? orderedPackages() : section() === "connectors" ? orderedPackages().filter((pack) => !isMultiComponentPackage(pack)) : []
   const localSearchPackages = createMemo(() => {
     const state = installedPackages()
     return state?.ok ? state.packages.filter(pack =>
@@ -1900,6 +1921,7 @@ export function ExtensionHub(props: {
           {/* #2000(样张 #hub-stage-install):已安装卡只有名称、状态词与一行说明;原因与原文在详情页与问题入口里。 */}
           <div class="codepuppy-ext-kit-desc">{description()}</div>
         </div>
+        <Act>
         <Show when={availableUpdate()}>
           {(update) => (
             <button
@@ -1936,6 +1958,7 @@ export function ExtensionHub(props: {
           label={t("codepuppy.ext.packageManageName", { name: packLabel(pack()) })}
           items={[...accountItem(), ...packageMenu(pack())]}
         />
+        </Act>
       </div>
     )
     }
@@ -1952,7 +1975,7 @@ export function ExtensionHub(props: {
         data-native-kind={row().kind}
         data-native-entry={row().entry}
         data-clickable={row().removed ? undefined : ""}
-        onClick={() => { if (!row().removed) { setDetail(null); setManagedPackageId(null); setManagedNativeKey(id()) } }}
+        onClick={() => openNativeRow(row())}
       >
         <span class="codepuppy-ext-kit-ic">
           <Show when={row().kind !== "mcp"} fallback={<HubIc name="db" size={18} />}>
@@ -1962,8 +1985,9 @@ export function ExtensionHub(props: {
         <div class="codepuppy-ext-kit-body">
           <div class="codepuppy-ext-kit-ttl">
             <b data-native-name="">{nativeName(row())}</b>
+            {/* 0.3.7 r2:来源标签写「本机全局 / 当前项目」,不写安装目录;完整路径在悬停提示与详情页里。 */}
             <Tooltip label={row().file}>
-              <span class="codepuppy-ext-st" data-native-directory="">{row().directoryLabel}</span>
+              <span class="ui-badge src" data-provenance={row().scope} data-native-directory={row().directoryLabel}>{row().scope === "project" ? "当前项目" : "本机全局"}</span>
             </Tooltip>
             <NativeStatus row={row()} />
           </div>
@@ -1972,9 +1996,28 @@ export function ExtensionHub(props: {
             {(error) => <p class="codepuppy-ext-card-err" role="alert">{error()}</p>}
           </Show>
         </div>
+        <Act>
         <Show
           when={row().removed}
-          fallback={<MoreMenu id={`native:${id()}`} label={t("codepuppy.ext.packageManageName", { name: nativeName(row()) })} items={nativeMenu(row())} />}
+          fallback={
+            <Show
+              when={row().consent === "awaiting-consent" && !row().applying}
+              fallback={<MoreMenu id={`native:${id()}`} label={t("codepuppy.ext.packageManageName", { name: nativeName(row()) })} items={nativeMenu(row())} />}
+            >
+              <UiButton
+                size="sm"
+                variant="secondary"
+                data-native-allow=""
+                loading={allowing()}
+                onClick={(event: MouseEvent) => {
+                  event.stopPropagation()
+                  void allowProject()
+                }}
+              >
+                允许
+              </UiButton>
+            </Show>
+          }
         >
           <Tooltip label={t("codepuppy.ext.nativeRejoin")}>
             <button
@@ -1992,6 +2035,7 @@ export function ExtensionHub(props: {
             </button>
           </Tooltip>
         </Show>
+        </Act>
       </div>
     )
   }
@@ -2269,6 +2313,9 @@ export function ExtensionHub(props: {
         <div class="codepuppy-ext-kit-body">
           <div class="codepuppy-ext-kit-ttl">
             <b title={managed() ? undefined : row.name}>{managed()?.displayName ?? row.displayName}</b>
+            <Show when={row.type === "skill" || row.type === "command" || row.type === "agent"}>
+              <Src text={row.receipt.scope === "project" ? "当前项目" : "本机全局"} kind={row.receipt.scope === "project" ? "project" : "global"} />
+            </Show>
             <Show when={managedWord()} fallback={
               <Show when={!projectMcpView() && !launchPresentation() && line().err}>
                 <RowStatus tone="err" text={t("codepuppy.ext.statusFailed")} />
@@ -2439,10 +2486,10 @@ export function ExtensionHub(props: {
   const installedPage = createMemo(() => installedFor(section()))
   // #2000(样张 #hub-stage-install / #shell-hub):连接器页只有目录分组 —— 目录里列着的已装项留在目录里它原来的位置
   // (名称、状态词、⋯),装上之后不挪走;目录里没有位置的(自己添加的、本机导入的、目录已不再提供的)才在「已安装」组里。
-  const placedPack = (catalogId: string) => (section() === "connectors" ? orderedPackages().find((pack) => pack.packageId === catalogId && !pack.effect) : undefined)
+  const placedPack = (catalogId: string) => (section() === "connectors" ? orderedPackages().find((pack) => pack.packageId === catalogId && !pack.effect && !isMultiComponentPackage(pack)) : undefined)
   const placedRow = (catalogId: string) => (section() === "connectors" && !placedPack(catalogId) ? installedPage().global.find((row) => row.receipt.id === catalogId) : undefined)
   const connectorPackageViews = createMemo(() =>
-    installablePackages().filter((view) => !view.cloud && matchesPackage(view) && catalogPackageSections(view).includes("connectors") && (!packageIsInstalled(view) || !!placedPack(view.catalogId))),
+    installablePackages().filter((view) => !view.cloud && matchesPackage(view) && (packageIsInstalled(view) ? !!placedPack(view.catalogId) : recommendedOnPage(view, "connectors"))),
   )
   const connectorEntries = (type: CatalogEntry["type"]) => {
     // 同一个 id 既是目录条目又是扩展包视图时,已装的那张只在扩展包视图的位置出现一次。
@@ -2453,15 +2500,19 @@ export function ExtensionHub(props: {
   }
   const connectorGroups = createMemo(() => groupByCategory([...connectorEntries("mcp"), ...connectorEntries("plugin")]))
   const placedIds = createMemo(() => new Set(section() === "connectors" ? [...connectorGroups().flatMap((group) => group.items.map((e) => e.id)), ...connectorPackageViews().map((view) => view.catalogId)] : []))
-  const unplacedPackages = () => orderedPackages().filter((pack) => !(placedIds().has(pack.packageId) && placedPack(pack.packageId) === pack))
+  const unplacedPackages = () => orderedPackages().filter((pack) => !isMultiComponentPackage(pack) && !(placedIds().has(pack.packageId) && placedPack(pack.packageId) === pack))
   const unplacedRows = () => installedPage().global.filter((row) => !(placedIds().has(row.receipt.id) && placedRow(row.receipt.id) === row))
-  const unplacedCount = () => unplacedPackages().length + unplacedRows().length + nativeGlobal().length
+  const unplacedCount = () => unplacedPackages().length + entityCards().length + unplacedRows().length + nativeGlobal().length
   const pageUpgradablePackages = () => orderedPackages().filter((pack) => updateChecks()[pack.packageId]?.status === "available")
   const pageHasUpdates = () => updatable().some((r) => sectionOfType(r.type) === section()) || pageUpgradablePackages().length > 0
   const ownAgentsUnreceipted = createMemo(() => {
     const q = query().trim().toLowerCase()
+    // 包里的助手与本机文件里的助手各有自己的卡(带来源),这里不再列第二遍;内部档位助手不列。
+    const state = installedPackages()
+    const packaged = new Set(state?.ok ? state.packages.flatMap((pack) => pack.components.filter((item) => item.kind === "agent").map((item) => item.name)) : [])
+    const nativeAgents = new Set(nativeAll().filter((row) => row.kind === "agent").map((row) => row.entry))
     return ownAgents().filter(
-      (a) => !ext.store.receipts.some((r) => r.type === "agent" && r.name === a.name) && (!q || matchesAgent(a)),
+      (a) => !isInternalAgent(a.name) && !packaged.has(a.name) && !nativeAgents.has(a.name) && !ext.store.receipts.some((r) => r.type === "agent" && r.name === a.name) && (!q || matchesAgent(a)),
     )
   })
   // 出厂技能按显示名也能搜到(UX-13/UX-01:中文名是用户看到的那个)。
@@ -2489,15 +2540,27 @@ export function ExtensionHub(props: {
     section() === "skills"
       ? BUILTIN_COMMANDS.filter((name) => searchMatchesBuiltin(`/${name}`)).length
       : section() === "agents"
-        ? ext.store.agents.filter((agent) => agent.native !== false && searchMatchesBuiltin(agent.name)).length
+        ? ext.store.agents.filter((agent) => agent.native !== false && !isInternalAgent(agent.name) && searchMatchesBuiltin(agent.name)).length
         : 0
   const pageSearchCount = () =>
-    orderedPackages().length + installedPage().global.length + installedPage().project.length + pageSearchNative().length + pageSearchFactory().length + pageSearchAgents().length +
+    searchPackageRows().length + entityCards().length + installedPage().global.length + installedPage().project.length + pageSearchNative().length + pageSearchFactory().length + pageSearchAgents().length +
     pageSearchCatalog().entries.length + pageSearchCatalog().packages.length + pageSearchBuiltinCount()
   const crossSearchPackages = () => localSearchPackages().filter((pack) => !orderedPackages().some((shown) => shown.packageId === pack.packageId))
   const crossSearchAgents = () => (section() === "agents" ? [] : ownAgentsUnreceipted())
   // 「添加 ▾」(批准稿 `#hub-add`,取代「导入」页签):每一项打开的都是原来那个导入窗口,窗口本身不改。
-  const addItems = (): MoreMenuItem[] => [
+  // 0.3.7 r2(样张 #hub-skills-list / #hub-agents-list):菜单跟着当前频道 —— 技能频道导入技能文件夹 / Git,
+  // 助手频道导入助手文件 / Git,连接器频道多一个自定义连接器,扩展包频道是整包的来源。
+  const ADD_ON_PAGE: Record<HubSection, readonly string[]> = {
+    connectors: ["custom-connector", "folder", "git", "external"],
+    skills: ["folder", "git", "external"],
+    agents: ["agent", "git", "external"],
+    packages: ["folder", "git", "external"],
+  }
+  const addItems = (): MoreMenuItem[] => {
+    const all = allAddItems()
+    return ADD_ON_PAGE[section()].flatMap((key) => all.filter((item) => item.key === key))
+  }
+  const allAddItems = (): MoreMenuItem[] => [
     { key: "folder", label: t("codepuppy.ext.importFolder"), disabled: importBusy(), onSelect: () => void runImportFolder() },
     {
       key: "git",
@@ -2521,22 +2584,261 @@ export function ExtensionHub(props: {
     { key: "agent", label: t("codepuppy.ext.importAgent"), disabled: agentBusy(), onSelect: () => void runPickAgentFile() },
     { key: "external", label: EXTERNAL_IMPORT_COPY.menu, onSelect: () => setExternalImportOpen(true) },
   ]
-  // `pageActions = false`:连接器页把「检查更新」「全部更新」放在页头(#2000 裁决),这一组只列卡片。
-  const InstalledGroup = (cp: { count?: number; pageActions?: boolean; children: JSX.Element }) => (
-    <Group
-      id="installed"
-      label={t("codepuppy.ext.tabInstalled")}
-      count={cp.count}
-      aside={
-        <Show when={cp.pageActions !== false && orderedPackages().length > 0}>
-          <button class="codepuppy-ext-link" data-check-updates="" disabled={checkingUpdates()} onClick={() => void runCheckUpdates()}>
-            {checkingUpdates() ? t("codepuppy.ext.checkingUpdates") : t("codepuppy.ext.checkUpdates")}
-          </button>
+  // ── 0.3.7 r2 四频道(已批样张 `2026-12-10-037-ux-frames/frames.html#hub-skills-list` / `#hub-agents-list`)──────────
+  // 连接器 / 技能 / 助手频道只列单个条目:包里的条目各成一张卡,卡上写它从哪来(来自 包名 / 本机全局 / 当前项目 / 系统内置);
+  // 整包只在「扩展包」频道。点卡片开技能详情 / 助手详情,包里的连接器开它所在扩展包的详情。
+  const packOf = (packageId: string, scopeKey: string) => {
+    const state = installedPackages()
+    return state?.ok ? state.packages.find((pack) => pack.packageId === packageId && (pack.effect?.projectPathHash ?? "") === scopeKey) : undefined
+  }
+  const entityCards = createMemo((): PackageEntityCard[] => {
+    const state = installedPackages()
+    const page = section()
+    if (!state?.ok || page === "packages") return []
+    // 连接器频道:只含一个连接器的包就是那个连接器,照旧一张包卡;包里不止一个条目时按连接器展开。
+    const packs = page === "connectors" ? state.packages.filter(isMultiComponentPackage) : state.packages
+    const cards = packageEntityCards(packs, page, ext.store.projections, (pack) => packLabel(pack), projectDir())
+    const q = query().trim().toLowerCase()
+    return q ? cards.filter((card) => `${card.displayName} ${card.name} ${card.shortDescription ?? ""}`.toLowerCase().includes(q)) : cards
+  })
+  /** 连接器服务名 → 状态投影里的展示名(详情页工具表的组头)。 */
+  const connectorLabel = (name: string) =>
+    ext.store.projections?.flatMap((item) => item.components).find((component) => component.kind === "mcp" && component.name === name)?.displayName
+  const nativeRef = (row: NativeSourceRowV1): HubEntityRefV1 | undefined =>
+    row.kind === "skill" || row.kind === "command" || row.kind === "agent"
+      ? { source: "native", kind: row.kind, file: row.file, entry: row.entry, ...(row.scope === "project" && projectDir() ? { projectDir: projectDir()! } : {}) }
+      : undefined
+  const openNativeRow = (row: NativeSourceRowV1) => {
+    if (row.removed) return
+    setDetail(null)
+    setManagedPackageId(null)
+    const ref = nativeRef(row)
+    if (ref) setEntity({ ref })
+    else setManagedNativeKey(nativeKey(row))
+  }
+  const cardRef = (card: PackageEntityCard): HubEntityRefV1 | undefined =>
+    card.kind === "skill" || card.kind === "agent" ? { source: "package", kind: card.kind, packageId: card.provenance.packageId, scopeKey: card.provenance.scopeKey, name: card.name } : undefined
+  const openCardPackage = (card: PackageEntityCard) => {
+    const pack = packOf(card.provenance.packageId, card.provenance.scopeKey)
+    if (!pack) return
+    setDetail(null)
+    setEntity(null)
+    managePackage(pack)
+  }
+  const openCard = (card: PackageEntityCard) => {
+    const ref = cardRef(card)
+    if (!ref) return openCardPackage(card)
+    setDetail(null)
+    setEntity({ ref })
+  }
+  const [componentBusy, setComponentBusy] = createSignal<Record<string, boolean>>({})
+  const componentKey = (pack: InstalledPackageV1, kind: string, name: string) => `${pack.packageId}:${pack.effect?.projectPathHash ?? ""}:${kind}:${name}`
+  /** 包里一个条目的启停(与扩展包详情里连接器的开关同一条写闸)。 */
+  const runComponentToggle = async (pack: InstalledPackageV1, kind: InstallReceiptType, name: string, enabled: boolean) => {
+    const key = componentKey(pack, kind, name)
+    if (componentBusy()[key]) return
+    setComponentBusy((current) => ({ ...current, [key]: true }))
+    try {
+      const result = await extIpc.setInstallState({ type: kind, name, ...(pack.effect ? { scope: "project" as const, projectDir: pack.effect.projectPath } : { scope: "global" as const }), state: enabled ? "enabled" : "disabled" })
+      if (!result.ok) flash(extensionError(result.reason, "codepuppy.ext.error.toggle"), "error")
+      await refetchPackages()
+      void ext.refresh()
+    } finally {
+      setComponentBusy((current) => ({ ...current, [key]: false }))
+    }
+  }
+  const CARD_ICON: Record<PackageEntityCard["kind"], "plug" | "zap" | "bot" | "terminal"> = { mcp: "plug", skill: "zap", command: "terminal", agent: "bot" }
+  /** 卡片右侧定宽 72 的动作位(样张 r2 第 4 条):已安装是「⋯」,项目里待允许的是「允许」,推荐的是「+」。 */
+  const Act = (cp: { children: JSX.Element }) => <span class="codepuppy-ext-kit-act">{cp.children}</span>
+  /** 来源标签:来自 包名 / 本机全局 / 当前项目 / 系统内置;永不写安装路径。 */
+  const Src = (cp: { text: string; kind: string }) => <span class="ui-badge src" data-provenance={cp.kind}>{cp.text}</span>
+  const EntityCardRow = (cp: { card: PackageEntityCard }) => {
+    const card = () => cp.card
+    const pack = () => packOf(card().provenance.packageId, card().provenance.scopeKey)
+    const busyNow = () => { const owner = pack(); return owner ? !!componentBusy()[componentKey(owner, card().kind, card().name)] : false }
+    return (
+      <div
+        class="codepuppy-ext-kit"
+        data-clickable=""
+        data-entity-card={card().kind}
+        data-entity-name={card().name}
+        data-entity-package={card().provenance.packageId}
+        data-off={card().enabled ? undefined : ""}
+        onClick={() => openCard(card())}
+      >
+        <span class="codepuppy-ext-kit-ic"><Icon name={CARD_ICON[card().kind]} size={18} /></span>
+        <div class="codepuppy-ext-kit-body">
+          <div class="codepuppy-ext-kit-ttl">
+            <b>{card().displayName}</b>
+            <Src text={provenanceLabel(card().provenance)} kind="package" />
+            <Show when={!card().enabled}><RowStatus tone="off" text="已停用" /></Show>
+          </div>
+          <div class="codepuppy-ext-kit-desc">{card().shortDescription ?? (card().displayName === card().name ? "" : card().name)}</div>
+        </div>
+        <Act>
+          <MoreMenu
+            id={`entity:${card().key}`}
+            label={`${card().displayName} 更多操作`}
+            items={[
+              ...(cardRef(card()) ? [{ key: "view", label: "查看详情", onSelect: () => openCard(card()) }] : []),
+              {
+                key: "state",
+                label: card().enabled ? "停用" : "启用",
+                disabled: busyNow() || !pack(),
+                separatorAfter: true,
+                onSelect: () => { const owner = pack(); if (owner) void runComponentToggle(owner, card().kind, card().name, !card().enabled) },
+              },
+              { key: "package", label: "查看所属扩展包", onSelect: () => openCardPackage(card()) },
+            ]}
+          />
+        </Act>
+      </div>
+    )
+  }
+  /** 技能详情 / 助手详情的页面:开关、⋯ 与「来自扩展包」的去处由这里接上。 */
+  const EntityPage = (cp: { current: { ref: HubEntityRefV1; fromPackage?: boolean } }) => {
+    const ref = cp.current.ref
+    const pack = () => (ref.source === "package" ? packOf(ref.packageId, ref.scopeKey) : undefined)
+    const component = () => (ref.source === "package" ? pack()?.components.find((item) => item.kind === ref.kind && item.name === ref.name) : undefined)
+    const native = () => (ref.source === "native" ? nativeAll().find((row) => row.file === ref.file && row.kind === ref.kind && row.entry === ref.entry) : undefined)
+    const crumb = () => (cp.current.fromPackage && pack() ? packLabel(pack()!) : sectionLabel())
+    const openPackage = () => {
+      const owner = pack()
+      if (!owner) return
+      setEntity(null)
+      if (!cp.current.fromPackage) managePackage(owner)
+    }
+    const toggle = () => {
+      const owner = pack()
+      const item = component()
+      if (owner && item) {
+        const checked = owner.desiredState !== "disabled" && item.desiredState !== "disabled"
+        return { checked, busy: !!componentBusy()[componentKey(owner, item.kind, item.name)], onChange: (on: boolean) => void runComponentToggle(owner, item.kind as InstallReceiptType, item.name, on) }
+      }
+      const row = native()
+      if (row) return { checked: row.desiredState === "enabled", busy: !!nativeBusy()[nativeKey(row)], onChange: (on: boolean) => void runNative(row, on ? "enable" : "disable") }
+      return undefined
+    }
+    const menu = () => {
+      const row = native()
+      if (row) return <MoreMenu id={`entity-native:${nativeKey(row)}`} label={`${nativeName(row)} 更多操作`} items={nativeMenu(row).filter((item) => item.key !== "native-state")} />
+      if (!pack()) return undefined
+      return <MoreMenu id={`entity-package:${ref.source === "package" ? ref.packageId : ""}`} label="更多操作" items={[{ key: "package", label: "查看所属扩展包", onSelect: openPackage }]} />
+    }
+    // 预载技能可以在别的包里或是本机文件(plugin-package-invocation 允许跨包):先找本包,再找可见的已装包,再找本机条目。
+    const isSkill = (kind: string) => kind === "skill" || kind === "command"
+    const skillTarget = (name: string): { ref: HubEntityRefV1; fromPackage?: boolean } | undefined => {
+      const own = pack()
+      if (ref.source === "package" && own?.components.some((item) => isSkill(item.kind) && item.name === name))
+        return { ref: { source: "package", kind: "skill", packageId: ref.packageId, scopeKey: ref.scopeKey, name }, fromPackage: cp.current.fromPackage }
+      const state = installedPackages()
+      const owner = state?.ok
+        ? state.packages.find((item) => (!item.effect || item.effect.projectPath === projectDir()) && item.components.some((c) => isSkill(c.kind) && c.name === name))
+        : undefined
+      if (owner) return { ref: { source: "package", kind: "skill", packageId: owner.packageId, scopeKey: owner.effect?.projectPathHash ?? "", name } }
+      const row = nativeAll().find((item) => isSkill(item.kind) && item.entry === name && !item.removed)
+      const target = row ? nativeRef(row) : undefined
+      return target ? { ref: target } : undefined
+    }
+    const openSkill = (name: string) => {
+      const target = skillTarget(name)
+      return target ? () => setEntity(target) : undefined
+    }
+    return (
+      <HubEntityDetail
+        target={ref}
+        crumb={crumb()}
+        onBack={() => setEntity(null)}
+        onOpenPackage={pack() ? openPackage : undefined}
+        packageName={pack() ? packLabel(pack()!) : undefined}
+        openSkill={openSkill}
+        connectorLabel={connectorLabel}
+        toggle={toggle()}
+        menu={menu()}
+      />
+    )
+  }
+  // 项目里等待同意的本机条目:卡上就是「允许」(与打开项目时同一个项目同意确认框,由 main 记录这一项目的决定)。
+  const [allowing, setAllowing] = createSignal(false)
+  const allowProject = async () => {
+    const directory = projectDir()
+    if (!directory || allowing()) return
+    setAllowing(true)
+    try {
+      const result = await extIpc.trustCheck(directory)
+      if (result.persistError) {
+        pushToast({ kind: "error", title: t("codepuppy.ext.trustPersistFailed"), detail: t("codepuppy.ext.trustPersistDetail") })
+        return
+      }
+      if (result.granted) {
+        await extIpc.reloadRequest({ origin: "ledger-commit", scope: "global", items: [], reason: "project trusted" }).catch(() => null)
+        pushToast({ kind: "success", title: t("codepuppy.ext.trustGranted") })
+      }
+      await refetchNative()
+    } catch {
+      flash(t("codepuppy.ext.trustPersistFailed"), "error")
+    } finally {
+      setAllowing(false)
+    }
+  }
+  // 频道里的「已安装」一组:项目里的与全局的同在一组,靠来源标签区分(样张 r2 第 12 条)。
+  const builtinCount = () =>
+    section() === "skills" ? BUILTIN_COMMANDS.length : section() === "agents" ? ext.store.agents.filter((agent) => agent.native !== false && !isInternalAgent(agent.name)).length : 0
+  const channelInstalledCount = () =>
+    entityCards().length + installedPage().global.length + installedPage().project.length + nativeGlobal().length + nativeProject().length +
+    (section() === "skills" ? factorySkillNames().length : 0) + (section() === "agents" ? ownAgentsUnreceipted().length : 0) + builtinCount()
+  const recommendedEntries = () => (section() === "skills" ? browsable("skill") : section() === "agents" ? browsable("agent") : [])
+  const recommendedPackages = () => browsablePackagesOn(section())
+  const RECOMMENDED_LABEL: Record<HubSection, string> = { connectors: "推荐连接器", skills: "推荐技能", agents: "推荐助手", packages: "推荐扩展包" }
+  /** 推荐组:只在有未安装的推荐时出现,带计数;推荐都已安装时整组不出现。 */
+  const RecommendedGroup = () => (
+    <Show when={recommendedEntries().length + recommendedPackages().length > 0}>
+      <Group id="recommended" label={RECOMMENDED_LABEL[section()]} count={recommendedEntries().length + recommendedPackages().length}>
+        <div class="codepuppy-ext-grid" data-group="recommended">
+          <For each={recommendedEntries()}>{(e) => <EntryRow e={e} />}</For>
+          <For each={recommendedPackages()}>{(view) => <PackageRow view={view} />}</For>
+        </div>
+      </Group>
+    </Show>
+  )
+  /** 技能 / 助手频道的「已安装」:包里的条目、单独装的、本机文件(全局与当前项目)、自己建的助手、系统内置。 */
+  const ChannelInstalled = (cp: { part: "commands" | "agents" }) => (
+    <Show
+      when={channelInstalledCount() > 0}
+      fallback={
+        <Show when={ext.store.ready}>
+          <p class="codepuppy-ext-man-empty">{t("codepuppy.ext.empty")}</p>
         </Show>
       }
-      actionLabel={cp.pageActions !== false && pageHasUpdates() ? t("codepuppy.ext.updateAll") : undefined}
-      onAction={() => void runUpdateAll()}
     >
+      <InstalledGroup count={channelInstalledCount()}>
+        <div class="codepuppy-ext-grid" data-group="installed" data-hub-list={section() === "skills" ? "skill" : "agent"}>
+          <For each={entityCards()}>{(card) => <EntityCardRow card={card} />}</For>
+          <For each={installedPage().global}>{(row) => <InstalledRow row={row} />}</For>
+          <For each={installedPage().project}>{(row) => <InstalledRow row={row} />}</For>
+          <For each={nativeProject()}>{(row) => <NativeRow row={row} />}</For>
+          <For each={nativeGlobal()}>{(row) => <NativeRow row={row} />}</For>
+          <Show when={section() === "agents"}>
+            <For each={ownAgentsUnreceipted()}>{(a) => <AgentRow a={a} />}</For>
+          </Show>
+          <Show when={section() === "skills"}>
+            <For each={factorySkillNames()}>{(name) => <FactorySkillRow name={name} />}</For>
+          </Show>
+          <BuiltinControlsPanel
+            part={cp.part}
+            embedded
+            agents={ext.store.agents}
+            requestReload={() => ext.requestEngineReload("built-in policy changed")}
+            reloadAgents={ext.reloadAgents}
+            flash={flash}
+          />
+        </div>
+      </InstalledGroup>
+    </Show>
+  )
+  // 「检查更新」「全部更新」在页头(0.3.7 r2:四个频道同一处),这一组只列卡片;计数等于卡片数。
+  const InstalledGroup = (cp: { id?: string; label?: string; count?: number; children: JSX.Element }) => (
+    <Group id={cp.id ?? "installed"} label={cp.label ?? t("codepuppy.ext.tabInstalled")} count={cp.count}>
       {cp.children}
     </Group>
   )
@@ -2562,16 +2864,6 @@ export function ExtensionHub(props: {
       </div>
     </Show>
   )
-  const Segments = () => (
-    <div class="codepuppy-ext-seg" role="tablist">
-      <button role="tab" data-segment="recommended" data-on={segment() === "recommended" ? "" : undefined} onClick={() => setSegment("recommended")}>
-        {t("codepuppy.ext.tabFeatured")}
-      </button>
-      <button role="tab" data-segment="system" data-on={segment() === "system" ? "" : undefined} onClick={() => setSegment("system")}>
-        {t("codepuppy.ext.segSystem")}
-      </button>
-    </div>
-  )
   const NoMatches = (cp: { when: boolean }) => (
     <Show when={searching() && cp.when}>
       <EmptyState title={t("codepuppy.ext.noResults")} />
@@ -2587,7 +2879,7 @@ export function ExtensionHub(props: {
             <div class="codepuppy-ext-center">
               {/* 列表页页头(冻结稿 `.phd`):页签 + 本页搜索 +「添加 ▾」。#2000(样张 #hub-stage-status):详情 / 管理页
                   不带这条工具条,只有面包屑回到列表。 */}
-              <Show when={!detail() && !managedPackageId() && !managedNative()}>
+              <Show when={!detail() && !managedPackageId() && !managedNative() && !entity()}>
               <header class="codepuppy-ext-pagehd">
                 {/* #1908:侧栏展开时分类由左栏切换,主区不再给第二套入口;收起侧栏时页签回来。按宽度的临时收起只在对话模式里
                     生效(#2000),定制中心的左栏只看用户自己收没收。 */}
@@ -2620,14 +2912,15 @@ export function ExtensionHub(props: {
                       // 搜索结果在列表页;在管理页 / 详情页里开始搜就回到列表。
                       if (ev.currentTarget.value.trim()) {
                         setDetail(null)
+                        setEntity(null)
                         setManagedPackageId(null)
                         setManagedNativeKey(null)
                       }
                     }}
                   />
                 </label>
-                {/* #2000(裁决):连接器页的已装项在目录里原位,没有「已安装」组头 ——「检查更新」「全部更新」(AC5)放在页头。 */}
-                <Show when={section() === "connectors" && !searching() && (orderedPackages().length > 0 || pageHasUpdates())}>
+                {/* #2000(裁决)/ 0.3.7 r2:四个频道的「检查更新」「全部更新」(AC5)都在页头,位置一致。 */}
+                <Show when={!searching() && (orderedPackages().length > 0 || pageHasUpdates())}>
                   <span class="codepuppy-ext-pagehd-acts">
                     <Show when={orderedPackages().length > 0}>
                       <UiButton variant="ghost" size="sm" data-check-updates="" disabled={checkingUpdates()} onClick={() => void runCheckUpdates()}>
@@ -2658,9 +2951,9 @@ export function ExtensionHub(props: {
               </Show>
 
               <Show
-                when={!detail() && !managedPackageId() && !managedNative()}
+                when={!detail() && !managedPackageId() && !managedNative() && !entity()}
                 fallback={
-                  <Show when={!managedNative()} fallback={<Show when={managedNative()}>{(row) => <NativeSourceDetail
+                  <Show when={entity()} keyed fallback={<Show when={!managedNative()} fallback={<Show when={managedNative()}>{(row) => <NativeSourceDetail
                     row={row()}
                     label={nativeName(row())}
                     description={nativeDescription(row())}
@@ -2696,12 +2989,13 @@ export function ExtensionHub(props: {
                     sessionBusyFor={(id) => sessionBusy() === id}
                     onSessionToggle={runSessionToggle}
                   />}</Show>}>
-                    {(pack) => <><Show when={runtimePlugins.rows().find(item => item.packageId === pack().packageId && item.scopeKey === (pack().effect?.projectPathHash ?? ""))}>{item => <RuntimePluginRow item={item()} status={projectionFor(ext.store.projections, item().packageId, item().scopeKey)} changed={refreshRuntimePlugins} />}</Show><InstalledPackageDetail pack={pack()} label={packLabel(pack())} crumb={sectionLabel()} cloudReady={cloudReady()} cloudRecovering={cloudRecovering()} description={managedDescription(pack())} ext={ext} directory={projectDir()} menu={<MoreMenu id={`manage:${pack().packageId}`} label={t("codepuppy.ext.packageManageName", { name: packLabel(pack()) })} items={packageMenu(pack())} />} error={packErr()[pack().packageId]} stagePrompt={stagePrompt()?.packageId === pack().packageId ? stagePrompt()!.action : undefined} onStagePromptConsumed={() => setStagePrompt(undefined)} onBack={() => setManagedPackageId(null)} engine={() => props.server()?.client.api} /></>}
+                    {(pack) => <><Show when={runtimePlugins.rows().find(item => item.packageId === pack().packageId && item.scopeKey === (pack().effect?.projectPathHash ?? ""))}>{item => <RuntimePluginRow item={item()} status={projectionFor(ext.store.projections, item().packageId, item().scopeKey)} changed={refreshRuntimePlugins} />}</Show><InstalledPackageDetail pack={pack()} label={packLabel(pack())} crumb={sectionLabel()} cloudReady={cloudReady()} cloudRecovering={cloudRecovering()} description={managedDescription(pack())} ext={ext} directory={projectDir()} menu={<MoreMenu id={`manage:${pack().packageId}`} label={t("codepuppy.ext.packageManageName", { name: packLabel(pack()) })} items={packageMenu(pack())} />} error={packErr()[pack().packageId]} stagePrompt={stagePrompt()?.packageId === pack().packageId ? stagePrompt()!.action : undefined} onStagePromptConsumed={() => setStagePrompt(undefined)} onBack={() => setManagedPackageId(null)} onOpenEntity={(kind, name) => setEntity({ ref: { source: "package", kind, packageId: pack().packageId, scopeKey: pack().effect?.projectPathHash ?? "", name }, fromPackage: true })} engine={() => props.server()?.client.api} /></>}
                   </Show>
+                  </Show>}>
+                    {(current) => <EntityPage current={current} />}
                   </Show>
                 }
               >
-                <p class="codepuppy-ext-ph-desc">{t(currentTab().subKey as never)}</p>
                 {/* B11:导入失败行内呈现(文件夹 / 助手文件走这里;Git 与自定义连接器的失败落在各自窗口内) */}
                 <Show when={importErr() && !importDialog()}>
                   <p class="codepuppy-ext-import-err">{importErr()}</p>
@@ -2721,9 +3015,10 @@ export function ExtensionHub(props: {
                   <For each={runtimePlugins.rows().filter(item => !orderedPackages().some(pack => pack.packageId === item.packageId && (pack.effect?.projectPathHash ?? "") === item.scopeKey) && (!query().trim() || item.name.toLowerCase().includes(query().trim().toLowerCase())))}>{item => <RuntimePluginRow item={item} status={projectionFor(ext.store.projections, item.packageId, item.scopeKey)} changed={refreshRuntimePlugins} />}</For>
                   <Skeleton />
                   <Show when={unplacedCount() > 0}>
-                  <InstalledGroup count={unplacedCount()} pageActions={false}>
+                  <InstalledGroup count={unplacedCount()}>
                     <div class="codepuppy-ext-grid" data-group="installed">
                       <For each={unplacedPackages()}>{(pack) => <InstalledPackageRow pack={pack} />}</For>
+                      <For each={entityCards()}>{(card) => <EntityCardRow card={card} />}</For>
                       <For each={unplacedRows()}>{(row) => <InstalledRow row={row} />}</For>
                       <For each={nativeGlobal()}>{(row) => <NativeRow row={row} />}</For>
                     </div>
@@ -2810,134 +3105,49 @@ export function ExtensionHub(props: {
                   />
                 </Show>
 
-                {/* ░░ 技能 ░░ */}
+                {/* ░░ 技能 ░░(0.3.7 r2 样张 #hub-skills-list):已安装 N(单个技能,项目的与全局的同组,来源标签区分)+ 推荐技能 N。 */}
                 <Show when={section() === "skills"}>
                   <Skeleton />
-                  <Show
-                    when={installedPage().global.length > 0 || orderedPackages().length > 0 || nativeGlobal().length > 0}
-                    fallback={
-                      <Show when={ext.store.ready && !searching()}>
-                        <p class="codepuppy-ext-man-empty">
-                          {ext.factorySkills().length > 0 ? t("codepuppy.ext.skillsEmptyHint") : t("codepuppy.ext.empty")}
-                        </p>
-                      </Show>
-                    }
-                  >
-                    <InstalledGroup count={orderedPackages().length + installedPage().global.length + nativeGlobal().length}>
-                      <div class="codepuppy-ext-grid" data-group="installed">
-                        <For each={orderedPackages()}>{(pack) => <InstalledPackageRow pack={pack} />}</For>
-                        <For each={installedPage().global}>{(row) => <InstalledRow row={row} />}</For>
-                        <For each={nativeGlobal()}>{(row) => <NativeRow row={row} />}</For>
-                      </div>
-                    </InstalledGroup>
-                  </Show>
-                  <ProjectGroup />
-                  <Segments />
-                  <Show when={segment() === "recommended"}>
-                    <For each={skillGroups()}>
-                      {(g) => (
-                        <Group id={g.cat} label={catLabel(g.cat)} count={g.items.length + g.packages.length}>
-                          <div class="codepuppy-ext-grid" data-group={g.cat}>
-                            <For each={g.items}>{(e) => <EntryRow e={e} />}</For>
-                            <For each={g.packages}>{(view) => <PackageRow view={view} />}</For>
-                          </div>
-                        </Group>
-                      )}
-                    </For>
-                    <NoMatches when={skillGroups().length === 0 && installedPage().global.length === 0 && orderedPackages().length === 0} />
-                  </Show>
-                  {/* 「系统」= 应用自带的技能与内置命令(原「已安装 → 应用自带的功能」);隐藏 / 停用 / 自定义收进「…」。 */}
-                  <Show when={segment() === "system"}>
-                    <Show when={factorySkillNames().length > 0}>
-                      <div class="codepuppy-ext-grid" data-group="system">
-                        <For each={factorySkillNames()}>{(name) => <FactorySkillRow name={name} />}</For>
-                      </div>
-                    </Show>
-                    <BuiltinControlsPanel
-                      part="commands"
-                      agents={ext.store.agents}
-                      requestReload={() => ext.requestEngineReload("built-in policy changed")}
-                      reloadAgents={ext.reloadAgents}
-                      flash={flash}
-                    />
-                  </Show>
+                  <ChannelInstalled part="commands" />
+                  <NativeRemovedGroup />
+                  <RecommendedGroup />
                 </Show>
 
-                {/* ░░ 助手 ░░(REQ-018 T7 / ADR-014 O2:Agent 作一等原语) */}
-                {/* ░░ 扩展包(#2000,样张 #shell-hub 第四类)░░ 已装的包在上,可添加的包在下;行与其它页同一种。 */}
+                {/* ░░ 扩展包(#2000,样张 #shell-hub 第四类)░░ 整包只在这里:已安装(全局 / 当前项目)在上,推荐扩展包在下。 */}
                 <Show when={section() === "packages"}>
                   <PackageFeedback />
-                  <Show when={orderedPackages().length > 0}>
-                    <InstalledGroup count={orderedPackages().length}>
+                  <Show when={globalPackages().length > 0}>
+                    <InstalledGroup count={globalPackages().length}>
                       <div class="codepuppy-ext-grid" data-group="installed">
-                        <For each={orderedPackages()}>{(pack) => <InstalledPackageRow pack={pack} />}</For>
+                        <For each={globalPackages()}>{(pack) => <InstalledPackageRow pack={pack} />}</For>
                       </div>
                     </InstalledGroup>
                   </Show>
-                  <Show when={browsablePackagesOn("packages").length > 0}>
-                    <div class="codepuppy-ext-grid" data-group="recommended">
-                      <For each={browsablePackagesOn("packages")}>{(view) => <PackageRow view={view} />}</For>
-                    </div>
+                  <Show when={projectDir() && projectPackages().length > 0}>
+                    <InstalledGroup id="installed-project" label={`${t("codepuppy.ext.scopeProjectGroup")} · ${projectLabel(projectDir()!)}`} count={projectPackages().length}>
+                      <div class="codepuppy-ext-grid" data-group="project">
+                        <For each={projectPackages()}>{(pack) => <InstalledPackageRow pack={pack} />}</For>
+                      </div>
+                    </InstalledGroup>
                   </Show>
-                  <Show when={ext.store.ready && !searching() && orderedPackages().length === 0 && browsablePackagesOn("packages").length === 0}>
+                  <RecommendedGroup />
+                  <Show when={ext.store.ready && globalPackages().length + projectPackages().length + recommendedPackages().length === 0}>
                     <p class="codepuppy-ext-man-empty">{t("codepuppy.ext.empty")}</p>
                   </Show>
                 </Show>
+
+                {/* ░░ 助手 ░░(样张 #hub-agents-list):已安装 N(单个助手;系统内置的标「系统内置」,不列内部档位助手)+ 推荐助手 N。 */}
                 <Show when={section() === "agents"}>
                   <Skeleton />
-                  <Show
-                    when={installedPage().global.length > 0 || ownAgentsUnreceipted().length > 0 || orderedPackages().length > 0 || nativeGlobal().length > 0}
-                    fallback={
-                      <Show when={ext.store.ready && !searching()}>
-                        <p class="codepuppy-ext-man-empty">
-                          {ext.factorySkills().length > 0 ? t("codepuppy.ext.agentsEmptyHint") : t("codepuppy.ext.empty")}
-                        </p>
-                      </Show>
-                    }
-                  >
-                    <InstalledGroup count={orderedPackages().length + installedPage().global.length + ownAgentsUnreceipted().length + nativeGlobal().length}>
-                      <div class="codepuppy-ext-grid" data-group="installed">
-                        <For each={orderedPackages()}>{(pack) => <InstalledPackageRow pack={pack} />}</For>
-                        <For each={installedPage().global}>{(row) => <InstalledRow row={row} />}</For>
-                        <For each={ownAgentsUnreceipted()}>{(a) => <AgentRow a={a} />}</For>
-                        <For each={nativeGlobal()}>{(row) => <NativeRow row={row} />}</For>
-                      </div>
-                    </InstalledGroup>
-                  </Show>
-                  <ProjectGroup />
-                  <Segments />
-                  <Show when={segment() === "recommended"}>
-                    <Show when={browsable("agent").length > 0 || browsableAgentPackages().length > 0}>
-                      <div class="codepuppy-ext-grid" data-group="recommended">
-                        <For each={browsable("agent")}>{(e) => <EntryRow e={e} />}</For>
-                        <For each={browsableAgentPackages()}>{(view) => <PackageRow view={view} />}</For>
-                      </div>
-                    </Show>
-                    <NoMatches
-                      when={
-                        browsable("agent").length === 0 &&
-                        browsableAgentPackages().length === 0 &&
-                        installedPage().global.length === 0 &&
-                        orderedPackages().length === 0 &&
-                        ownAgentsUnreceipted().length === 0
-                      }
-                    />
-                  </Show>
-                  {/* 「系统」= build、plan 等应用自带的助手(REQ-037 内置治理);隐藏 / 停用 / 自定义收进「…」。 */}
-                  <Show when={segment() === "system"}>
-                    <BuiltinControlsPanel
-                      part="agents"
-                      agents={ext.store.agents}
-                      requestReload={() => ext.requestEngineReload("built-in policy changed")}
-                      reloadAgents={ext.reloadAgents}
-                      flash={flash}
-                    />
-                  </Show>
+                  <ChannelInstalled part="agents" />
+                  <NativeRemovedGroup />
+                  <RecommendedGroup />
                 </Show>
                 </>}>
                   <Show when={pageSearchCount() > 0}>
                     <div class="codepuppy-ext-grid" data-page-search-results={section()}>
-                      <For each={orderedPackages()}>{(pack) => <InstalledPackageRow pack={pack} />}</For>
+                      <For each={searchPackageRows()}>{(pack) => <InstalledPackageRow pack={pack} />}</For>
+                      <For each={entityCards()}>{(card) => <EntityCardRow card={card} />}</For>
                       <For each={installedPage().global}>{(row) => <InstalledRow row={row} />}</For>
                       <For each={installedPage().project}>{(row) => <InstalledRow row={row} />}</For>
                       <For each={pageSearchNative()}>{(row) => <NativeRow row={row} />}</For>

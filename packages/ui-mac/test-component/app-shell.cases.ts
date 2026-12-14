@@ -707,9 +707,10 @@ describe("外壳", () => {
     await flush(20)
     const extensions = host.querySelector('.ui-shell-slot[data-mode="extensions"]')
     expect(extensions?.querySelector('.ui-feature-host[data-feature="extensions"] > [data-top-level-page="hub"]')).not.toBeNull()
-    // 停在连接器页:主区是这一页的副标题。侧栏展开时分类只在左栏(主区不再给第二套页签,#1908),
-    // 「连接器」这个词因此从左栏读,不从主区读。
-    expect(text(extensions?.querySelector(".codepuppy-ext-ph-desc"))).toBe("让助手使用外部工具和服务。")
+    // 停在连接器页:页头是标题与这一页的搜索框,标题下不再有说明副标题(0.3.7 r2,frames.html#hub-skills-list)。
+    // 侧栏展开时分类只在左栏(主区不再给第二套页签,#1908),「连接器」这个词因此从左栏读,不从主区读。
+    expect((extensions?.querySelector('input[type="search"]') as HTMLInputElement | null)?.placeholder).toBe("搜索连接器")
+    expect(extensions?.querySelector(".codepuppy-ext-ph-desc")).toBeNull()
     expect(extensions?.querySelector(".codepuppy-ext-tabs")).toBeNull()
     expect(text(host.querySelector('aside.cs[aria-label="定制中心"]'))).toContain("连接器")
   })

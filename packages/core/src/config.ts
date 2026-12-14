@@ -339,7 +339,7 @@ export const layer = (options?: Options) =>
           ...projectSupplementary,
           ...content,
           ...managedSettings,
-        ], [...explicit, ...content, ...managedSettings]) // codepuppy(ADR-049; D6: Code Puppy's own and system/MDM entries are not native sources)
+        ], [...globalSupplementary, ...explicit, ...content, ...managedSettings]) // codepuppy(ADR-049; D6: Code Puppy's own — its OPENCODE_CONFIG_DIR included — and system/MDM entries are not native sources)
       })
 
       const initial = yield* ConfigDiscovery.discover(options)

@@ -26,6 +26,7 @@ function world(input: { consent?: "granted" | "awaiting-consent" | "consent-deni
     consent: () => input.consent ?? "granted",
     pending: () => state.pending,
     defaultDirectory: () => path.join(base, "workspace"),
+    ownRoots: () => [path.join(base, "user-data")],
     requestReload: (reason) => void reloads.push(reason),
     log: () => {},
   })
@@ -72,6 +73,44 @@ test("native actions write only the ledger, request a reload and report applying
   expect(await w.native.setState({ file, kind: "skill", entry: "review", action: "delete" })).toMatchObject({ ok: false })
   expect(await w.native.setState({ file, kind: "hook", entry: "review", action: "disable" })).toMatchObject({ ok: false })
   expect(w.reloads).toHaveLength(3)
+})
+
+// 0.3.7 C3c:Code Puppy 自己的引擎全局目录(userData/state/engine/engine-global,出厂 /init、/review)不是用户的本机条目 ——
+// 0.3.6 已经落账的旧绑定也不再列出;引擎列表没给说明的本机文件从文件头补一句真实用途,不写类型名。
+test("native rows hide Code Puppy's own engine-global bindings and read a missing description from the file header", async () => {
+  const w = world()
+  const factory = path.join(w.base, "user-data/state/engine/engine-global/commands/init.md")
+  fs.mkdirSync(path.dirname(factory), { recursive: true })
+  fs.writeFileSync(factory, "INIT")
+  const skill = path.join(w.home, ".claude/skills/deploy/SKILL.md")
+  fs.mkdirSync(path.dirname(skill), { recursive: true })
+  fs.writeFileSync(skill, "---\nname: deploy\ndescription: 构建、预览并发布 Workers\n---\n# 部署\n")
+  await w.native.sync(w.project, [{ file: factory, kind: "command", entry: "init", active: true }, { file: skill, kind: "skill", entry: "deploy", active: true }])
+  const rows = await w.native.rows(w.project)
+  expect(rows.map((row) => [row.entry, row.description ?? null])).toEqual([["deploy", "构建、预览并发布 Workers"]])
+  expect(await w.native.detail({ source: "native", kind: "command", file: factory, entry: "init" })).toEqual({ ok: false, reason: "not-found" })
+})
+
+test("native detail reads only a visible binding: header stripped, rules and bundled files listed", async () => {
+  const w = world()
+  const skill = path.join(w.home, ".claude/skills/report/SKILL.md")
+  fs.mkdirSync(path.join(path.dirname(skill), "scripts"), { recursive: true })
+  fs.writeFileSync(skill, "---\nname: report\ndescription: 读财报\nallowed-tools: Read, Grep\ndisallowed-tools: Bash\n---\n## 步骤\n1. 读\n")
+  fs.writeFileSync(path.join(path.dirname(skill), "scripts/parse.py"), "print(1)\n")
+  const unbound = path.join(w.home, ".claude/skills/other/SKILL.md")
+  fs.mkdirSync(path.dirname(unbound), { recursive: true })
+  fs.writeFileSync(unbound, "---\nname: other\n---\nsecret plan\n")
+  await w.native.sync(w.project, [{ file: skill, kind: "skill", entry: "report", active: true }])
+  const result = await w.native.detail({ source: "native", kind: "skill", file: skill, entry: "report", projectDir: w.project })
+  expect(result.ok).toBe(true)
+  if (!result.ok) return
+  expect(result.detail.body).toBe("## 步骤\n1. 读\n")
+  expect(result.detail.body).not.toContain("description:")
+  expect(result.detail).toMatchObject({ kind: "skill", name: "report", shortDescription: "读财报", provenance: { kind: "global" }, enabled: true, command: "/report" })
+  expect(result.detail.rules).toEqual([{ tool: "Read", rule: "allow" }, { tool: "Grep", rule: "allow" }, { tool: "Bash", rule: "deny" }])
+  expect(result.detail.bundledFiles).toEqual([{ path: "scripts/parse.py", bytes: 9 }])
+  // 没落账、没见过的文件:不读
+  expect(await w.native.detail({ source: "native", kind: "skill", file: unbound, entry: "other", projectDir: w.project })).toEqual({ ok: false, reason: "not-found" })
 })
 
 test("native directory labels and scope follow where the file was discovered", () => {

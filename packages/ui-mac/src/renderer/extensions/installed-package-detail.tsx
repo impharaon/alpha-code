@@ -41,6 +41,8 @@ export function InstalledPackageDetail(props: {
   stagePrompt?: "prompt_api_key" | "prompt_oauth"
   onStagePromptConsumed?: () => void
   onBack: () => void
+  /** 0.3.7 r2:「技能 / 助手」页签里点一行 → 打开那个技能 / 助手的详情(返回回到这个扩展包)。 */
+  onOpenEntity?: (kind: "skill" | "agent", name: string) => void
   engine?: () => EngineApi | undefined
 }) {
   const scopeKey = () => props.pack.effect?.projectPathHash ?? ""
@@ -401,7 +403,12 @@ export function InstalledPackageDetail(props: {
       <SettingGroup>
         <For each={capabilityItems(kind)}>
           {(item) => (
-            <div class="package-capability-row">
+            <div
+              class="package-capability-row"
+              data-package-capability={item.name}
+              data-clickable={props.onOpenEntity && item.kind !== "command" ? "" : undefined}
+              onClick={() => props.onOpenEntity && item.kind !== "command" && props.onOpenEntity(item.kind as "skill" | "agent", item.name)}
+            >
               <SettingRow
                 title={("displayName" in item && item.displayName) || item.name}
                 description={
@@ -415,6 +422,22 @@ export function InstalledPackageDetail(props: {
                   </>
                 }
                 lead={<Icon name={kind === "skill" ? "book" : "user"} size={18} />}
+                control={
+                  props.onOpenEntity && item.kind !== "command" ? (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      aria-label={`查看 ${("displayName" in item && item.displayName) || item.name}`}
+                      data-package-capability-open=""
+                      onClick={(event: MouseEvent) => {
+                        event.stopPropagation()
+                        props.onOpenEntity!(item.kind as "skill" | "agent", item.name)
+                      }}
+                    >
+                      <Icon name="chevron-right" size={14} />
+                    </Button>
+                  ) : undefined
+                }
               />
             </div>
           )}

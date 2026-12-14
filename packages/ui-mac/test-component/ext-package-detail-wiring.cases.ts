@@ -417,8 +417,9 @@ async function mountHarness(options?: {
     },
   })
 
-  // `#1594`:扩展包与 Code Puppy 云两组都在连接器页(原「推荐」「云能力」页已收进来)。
-  setHubSection("connectors")
+  // 0.3.7 r2:整张目录包卡(含多组件包)都在「扩展包」频道;连接器频道只列单个连接器。
+  // Code Puppy 云那一组仍在连接器页,要它的用例自己切过去。
+  setHubSection("packages")
   const root = document.createElement("div")
   root.id = "root"
   root.className = "a-ui"
@@ -443,7 +444,7 @@ async function mountHarness(options?: {
   })
   await waitFor(() => {
     expect(browseResults.length).toBeGreaterThan(0)
-    expectInstallablePackageCards(options?.withCloud ? [CLOUD_PACKAGE_ID] : [])
+    expectInstallablePackageCards()
   })
   return {
     browseResults,
@@ -1153,6 +1154,9 @@ describe("package detail production renderer path", () => {
   // 目录不再列出这个包时(`packageDetail` 为 null)表单与组件名照常,说明区如实说「目录里已没有」。
   test("#1955 an installed cloud package's management page renders its cloud form from the ledger, also once the catalog stops listing it", async () => {
     const harness = await mountHarness({ withCloud: true })
+    // Code Puppy 云那一组在连接器页。
+    setHubSection("connectors")
+    await waitFor(() => expect(document.querySelector(`[data-package-card="${CLOUD_PACKAGE_ID}"]`)).toBeInstanceOf(HTMLElement))
     await installDirect(harness, CLOUD_PACKAGE_ID)
     await openManagement(CLOUD_PACKAGE_ID)
     await waitFor(() => expect(document.querySelector(`[data-package-detail="${CLOUD_PACKAGE_ID}"] [data-cloud-form]`)).toBeInstanceOf(HTMLElement))

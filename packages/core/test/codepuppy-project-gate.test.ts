@@ -713,6 +713,30 @@ describe("D6 原生来源不纳管系统目录与技能索引", () => {
     expect(CodePuppyProjectGate.nativeSkill(f.project, sysSkill, "sys")).toBe(true)
   }))
 
+  // 0.3.7 C3c:Code Puppy 自己的 OPENCODE_CONFIG_DIR(engine-global:出厂 /init、/review、同步过去的技能目录)不是用户的原生来源。
+  it.live("Code Puppy's own global config directory entries stay outside native bindings", () => run(async () => {
+    await using f = await fixture({
+      "global/opencode.json": { mcp: { servers: { factory: { type: "local", command: ["factory"] } } } },
+      "global/plugins/factory.js": "export default {}",
+      "global/commands/init.md": "INIT",
+      "global/skills/factory/SKILL.md": "---\nname: factory\ndescription: shipped\n---\nbody\n",
+      "home/work/project/.opencode/plugins/own.js": "export default {}",
+    })
+    const globalCommand = path.join(f.global, "commands/init.md")
+    const globalSkill = path.join(f.global, "skills/factory/SKILL.md")
+    const main = nativeMain([off(globalCommand, "command", "init"), off(globalSkill, "skill", "factory")])
+    CodePuppyProjectGate.install({ trusted: () => true, nativeSources: (input) => main.sync(input) })
+    const entries = await Effect.runPromise(entriesOf(f))
+    expect(main.calls.flat().some((source) => source.file.startsWith(f.global + path.sep))).toBe(false)
+    expect(main.calls.flat().some((source) => source.entry === "own.js")).toBe(true)
+    const globalEntry = entries.find((item) => item.type === "directory" && item.path === f.global)!
+    await Effect.runPromise(CodePuppyProjectGate.observe(f.project, "command", Effect.sync(() => {
+      expect(CodePuppyProjectGate.markdown(f.project, globalEntry, "command")(globalCommand, "INIT")).toBe("INIT")
+    })))
+    expect(main.calls.flat().some((source) => source.file === globalCommand)).toBe(false)
+    expect(CodePuppyProjectGate.nativeSkill(f.project, globalSkill, "factory")).toBe(true)
+  }))
+
   it.live("skills pulled from an HTTP skill index are not native bindings", () => run(async () => {
     await using f = await fixture({
       "cache/indexed/SKILL.md": "---\nname: indexed\ndescription: from index\n---\nbody\n",

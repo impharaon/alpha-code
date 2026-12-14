@@ -192,6 +192,7 @@ export function testNativeMain() {
     consent: (directory) => (engineProjectTrust(directory) ? "granted" : "awaiting-consent"),
     pending: () => false,
     defaultDirectory: () => "/",
+    ownRoots: () => [codepuppyBootstrap().paths.userData],
     requestReload: () => {},
     log: () => {},
   }))

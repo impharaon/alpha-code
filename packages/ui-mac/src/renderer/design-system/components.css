@@ -998,3 +998,9 @@
 .ui-prose figure img { display: block; max-width: 100%; height: auto; margin: 0 auto; }
 .ui-prose figcaption { display: flex; align-items: center; gap: 8px; margin-top: 6px; font-size: var(--a-text-xs); color: var(--a-text-tertiary); }
 .ui-prose .img-off { display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px; border-radius: var(--a-radius-sm); background: var(--a-bg-muted); color: var(--a-text-tertiary); font-size: var(--a-text-xs); }
+
+/* 0.3.7 r2 增量(已批样张 `docs/design/2026-12-10-037-ux-frames/design.css`):卡片 / 详情头上的来源标签,与技能 / 助手文件里定义的只读权限
+   (宽度与可改的权限下拉同为 128,右边线对齐)。 */
+.ui-badge.src { height: 18px; padding: 0 6px; border-radius: var(--a-radius-xs); background: none; box-shadow: inset 0 0 0 1px var(--a-border); color: var(--a-text-secondary); font-weight: var(--a-weight-normal); }
+.ui-rule { display: inline-flex; align-items: center; gap: 6px; width: 128px; height: 28px; padding: 0 10px; box-sizing: border-box; border-radius: var(--a-radius-sm); background: var(--a-bg-subtle); font-size: var(--a-text-sm); color: var(--a-text); white-space: nowrap; vertical-align: middle; }
+.ui-rule .ui-status { flex: none; color: inherit; }

@@ -41,4 +41,6 @@ export const LOCAL_PACKAGE_READ_CHANNELS = {
   checkPackageUpdates: "ext-check-package-updates",
   /** 安装前核对包里的连接器与语言服务要启动的程序,本机缺哪些(不执行任何程序)。 */
   preflightPackageSource: "ext-preflight-package-source",
+  /** 定制中心单个技能 / 助手的详情(包账本里的条目或看得见的本机绑定;只读)。 */
+  entityDetail: "ext-entity-detail",
 } as const

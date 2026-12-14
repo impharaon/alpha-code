@@ -1,11 +1,11 @@
-// 定制中心的上下文左栏:连接器 / 技能 / 助手 / 扩展包四类 + 当前类的已安装列表(#1911 3A,AC-02,已批样张 #shell-hub;
+// 定制中心的上下文左栏:连接器 / 技能 / 助手 / 扩展包四类 + 「已安装扩展包」列表(#1911 3A,AC-02,已批样张 #shell-hub;
 // #2000 冻结稿 `2026-12-07-1994-ux-convergence/frames.html#hub-stage-status` 的左栏一列)。
 // 分类与主区页签是同一个状态(`ext-hub-state` 的 hubSection);已安装列表与 ⌘K 读同一份投影(installed.ts):
 // 包以显示名成一条、点开它的管理页;独立安装的条目点开由主区定位到那一行。当前项目一变、别处装卸了东西
 // (main 的 hub-view-changed),列表自己重读(#1908 F06,#1973)。
 // 每一条的尾巴只读 main 的状态投影、词只取 `extension-status-word.ts` 那一张表:已启用 = 绿点,要处理 = 黄/红一个词,
 // 只有正在被操作的那一条转圈。
-import { createMemo, createSignal, For, on, onCleanup, Show, createEffect } from "solid-js"
+import { createSignal, For, on, onCleanup, Show, createEffect } from "solid-js"
 import { hubSection, installedRowKey, openExtHubAt, openPackageManagement, setHubSection, type HubSection } from "../../extensions/ext-hub-state"
 import { Button, ContextualSidebar, EmptyState, Icon, SidebarBody, SidebarHeader, SidebarItem, SidebarSearchTrigger, SidebarSection, StatusIndicator, type IconName } from "../../design-system"
 import { brandOf } from "../../extensions/brand-of"
@@ -86,10 +86,8 @@ export function ExtensionsSidebar(props: { projectDir?: string; server?: () => S
   createEffect(on(() => props.projectDir, () => void refresh()))
   onCleanup(extIpc.onHubViewChanged(() => void refresh()))
 
-  // 「扩展包」一类列出全部已装的包;其余各类按包 / 条目落到的页。
-  const inSection = createMemo(() =>
-    installed().filter((entry) => (hubSection() === "packages" ? entry.kind === "package" : entry.sections.includes(hubSection()))),
-  )
+  // 0.3.7 r2(样张 #hub-skills-list 左栏):「已安装扩展包」不随当前分类变,每个已装的包 / 独立条目只列一次;
+  // 点包打开它的扩展包详情,点独立条目由它所在的频道定位到那一行。
   const open = (entry: InstalledEntry) => {
     if (entry.kind === "package") openPackageManagement(entry.packageId, hubSection(), entry.packageScope)
     else openExtHubAt(entry.sections[0], installedRowKey(entry.type, entry.name))
@@ -109,7 +107,7 @@ export function ExtensionsSidebar(props: { projectDir?: string; server?: () => S
             />
           )}
         </For>
-        <SidebarSection title="已安装" actions={<Show when={!failed()}><span class="num" data-installed-count="">{inSection().length}</span></Show>}>
+        <SidebarSection title="已安装扩展包" actions={<Show when={!failed()}><span class="num" data-installed-count="">{installed().length}</span></Show>}>
           <Show
             when={!failed()}
             fallback={
@@ -120,8 +118,8 @@ export function ExtensionsSidebar(props: { projectDir?: string; server?: () => S
               />
             }
           >
-            <Show when={inSection().length > 0} fallback={<EmptyState icon="package" title="这一类还没有安装" />}>
-              <For each={inSection()}>
+            <Show when={installed().length > 0} fallback={<EmptyState icon="package" title="还没有安装扩展包" />}>
+              <For each={installed()}>
                 {(entry) => {
                   const projection = () => projectionOfEntry(entry, status.projections())
                   const label = () => projection()?.displayName ?? entry.name

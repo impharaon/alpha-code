@@ -588,6 +588,9 @@ test("④ `#1529` AC3:ext 报告重载失败 ⇒ 已安装列表如实「待重�
   await installBundleThroughUi(BUNDLE_PENDING_NAME)
   expect(reloadRequests.length).toBe(reloadsBefore)
   // DESIGN-v033-core-reliability §4.4 (#1919 R1): a newly installed skill-bearing package hot-loads its skills; the install posts no reload.
+  // 0.3.7 r2:supabase 是多组件包(连接器 + 技能),整张包卡在「扩展包」频道。
+  setHubSection("packages")
+  await waitFor(() => expect(q('[data-package-card="package:supabase"]')).toBeInstanceOf(HTMLElement))
   click(q('[data-package-card="package:supabase"] .codepuppy-ext-add'))
   await waitFor(() => expect(desktopResults.get("package:supabase")).toMatchObject({ ok: true }))
   expect(ledgerPackageIds()).toContain("package:supabase")
@@ -610,11 +613,12 @@ test("④ `#1529` AC3:ext 报告重载失败 ⇒ 已安装列表如实「待重�
     )
   // `#1594`:已装行分在三页各自的「已安装」组(技能、命令进技能页,助手进助手页,其余进连接器页)。
   // 夹具自检:列表上真的有没核验通过的已装行(引擎替身答不出技能 / agent / 命令清单),否则下面那几条恒成立。
-  setHubSection("connectors")
+  // 0.3.7 r2:多组件包的已装整包行在「扩展包」频道;连接器 / 技能 / 助手频道列它的单个条目。
+  setHubSection("packages")
   await waitFor(() => expect(q('[data-installed-package="package:supabase"]')?.textContent).toContain("未能启用"))
   let pendingRows = 0
   let failedPackages = 0
-  for (const page of ["connectors", "skills", "agents"] as const) {
+  for (const page of ["connectors", "skills", "agents", "packages"] as const) {
     setHubSection(page)
     await flush()
     await waitFor(() => {

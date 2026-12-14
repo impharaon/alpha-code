@@ -14,6 +14,7 @@ import type { HubAgent } from "./use-extensions"
 import { t } from "../i18n"
 import { extIpc } from "./ext-ipc"
 import { AlertDialog, Button, Dialog, Textarea } from "../design-system"
+import { isInternalAgent } from "../features/extensions/installed"
 
 /** 引擎内置 command(REQ-037 机制核实面;上游冻结,变更随 sync retro 复核)。 */
 export const BUILTIN_COMMANDS = ["init", "review"]
@@ -31,6 +32,8 @@ export function BuiltinControlsPanel(props: {
   part?: "agents" | "commands"
   /** 定制中心搜索时:只列名字里有这段字的项,不带名单模式与「恢复默认设置」;一项都不匹配就什么都不画(#2000 UX-01)。 */
   query?: string
+  /** 0.3.7 r2(样张 #hub-agents-list):行直接进频道的「已安装」网格,标「系统内置」;没有名单模式条,「恢复默认设置」在每行的「⋯」里。 */
+  embedded?: boolean
   agents: HubAgent[]
   /** 请 ext 调度器重载(等会话空闲);false = 请求没被受理。 */
   requestReload: () => Promise<boolean>
@@ -64,7 +67,8 @@ export function BuiltinControlsPanel(props: {
     for (const n of gov().agents.hide) names.add(n)
     for (const n of gov().agents.disable) names.add(n)
     const q = props.query?.trim().toLowerCase()
-    return [...names].filter((name) => !q || name.toLowerCase().includes(q)).sort()
+    // 权限档位与自动化用的内部助手不是用户挑的助手,不列(样张 r2:助手频道不露内部档位助手)。
+    return [...names].filter((name) => !isInternalAgent(name) && (!q || name.toLowerCase().includes(q))).sort()
   })
   const commandNames = () => {
     const q = props.query?.trim().toLowerCase()
@@ -175,8 +179,8 @@ export function BuiltinControlsPanel(props: {
   const listed = () => (showAgents() ? agentNames().length : 0) + (showCommands() ? commandNames().length : 0)
   return (
     <Show when={!searching() || listed() > 0}>
-    <div class="codepuppy-gov" data-builtin-search={searching() ? "" : undefined}>
-      <Show when={showAgents() && !searching()}>
+    <div class="codepuppy-gov" data-builtin-search={searching() ? "" : undefined} data-embedded={props.embedded ? "" : undefined}>
+      <Show when={showAgents() && !searching() && !props.embedded}>
         <div class="codepuppy-gov-bar">
           <span class="codepuppy-gov-mode">
             <button data-on={g().mode === "denylist" ? "" : undefined} disabled={busy()} onClick={() => switchMode("denylist")}>
@@ -222,11 +226,15 @@ export function BuiltinControlsPanel(props: {
                   <div class="codepuppy-ext-kit-body">
                     <div class="codepuppy-ext-kit-ttl">
                       <b class="codepuppy-ext-man-name">{name}</b>
+                      <Show when={props.embedded}>
+                        <span class="ui-badge src" data-provenance="builtin">系统内置</span>
+                      </Show>
                     </div>
                     <div class="codepuppy-ext-kit-desc" title={prot() ?? undefined}>
-                      {prot() ? `${t("codepuppy.builtin.protected")} · ${prot()}` : state()}
+                      {prot() ? `${t("codepuppy.builtin.protected")} · ${prot()}` : props.embedded && state() === t("codepuppy.ext.builtinAgentLabel") ? (props.agents.find((a) => a.name === name)?.description ?? state()) : state()}
                     </div>
                   </div>
+                  <span class="codepuppy-ext-kit-act">
                   <Show when={!prot()}>
                     <MoreMenu
                       id={`builtin-agent:${name}`}
@@ -242,9 +250,11 @@ export function BuiltinControlsPanel(props: {
                           label: t("codepuppy.builtin.override"),
                           onSelect: () => setAgentEdit({ name, prompt: String(g().agents.override[name]?.prompt ?? "") }),
                         },
+                        ...(props.embedded ? [{ key: "reset", label: t("codepuppy.builtin.reset"), danger: true, onSelect: () => setResetAsked(true) }] : []),
                       ]}
                     />
                   </Show>
+                  </span>
                 </div>
               )
             }}
@@ -264,11 +274,15 @@ export function BuiltinControlsPanel(props: {
                   <div class="codepuppy-ext-kit-body">
                     <div class="codepuppy-ext-kit-ttl">
                       <b class="codepuppy-ext-man-name">/{name}</b>
+                      <Show when={props.embedded}>
+                        <span class="ui-badge src" data-provenance="builtin">系统内置</span>
+                      </Show>
                     </div>
                     <div class="codepuppy-ext-kit-desc" title={t("codepuppy.builtin.cmdNote")}>
                       {overridden() ? t("codepuppy.builtin.stateOverridden") : t("codepuppy.ext.typeCommand")}
                     </div>
                   </div>
+                  <span class="codepuppy-ext-kit-act">
                   <MoreMenu
                     id={`builtin-command:${name}`}
                     disabled={busy()}
@@ -280,6 +294,7 @@ export function BuiltinControlsPanel(props: {
                       },
                     ]}
                   />
+                  </span>
                 </div>
               )
             }}
